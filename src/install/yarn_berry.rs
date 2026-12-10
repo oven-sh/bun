@@ -7,6 +7,7 @@ use bun_core::strings;
 use bun_paths::{Path, from_portable, portable, without_trailing_sep};
 use bun_semver as semver;
 use bun_semver::String;
+use bun_sort::SharedSort;
 use bun_sys::Fd;
 
 use crate::bin::Bin;
@@ -2077,7 +2078,7 @@ fn object_expr_from<'a>(entries: &mut dyn Iterator<Item = (&'a [u8], Expr)>) -> 
 
 fn sorted_object(map: &StringArrayHashMap<Box<[u8]>>) -> Expr {
     let mut pairs: Vec<(&[u8], &[u8])> = map.iter().map(|(k, v)| (&**k, &**v)).collect();
-    pairs.sort_unstable();
+    pairs.shared_sort();
     object_expr(pairs.into_iter().map(|(k, v)| (k, string_expr(v))))
 }
 
@@ -2204,7 +2205,7 @@ fn edit_package_json(
             .filter(|(k, m)| !k.is_empty() && m.count() > 0)
             .map(|(k, _)| &**k)
             .collect();
-        named.sort_unstable();
+        named.shared_sort();
         let has_key = |json: &Expr, key: &[u8]| {
             json.get(key).is_some()
                 || json

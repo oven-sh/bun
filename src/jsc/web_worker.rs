@@ -51,11 +51,13 @@ use core::marker::PhantomData;
 use core::mem::ManuallyDrop;
 use core::ptr::NonNull;
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::Arc;
 use std::thread::JoinHandle;
 
 use bun_core::{EncodedSlice, String as BunString, Timespec, TimespecMockMode, WTFStringImpl};
 use bun_event_loop::EventLoopTimer::{EventLoopTimer, Tag as TimerTag};
 use bun_io::KeepAlive;
+use bun_options_types::schema::api::TransformOptions;
 use bun_resolver::StandaloneModuleGraph as _;
 
 use crate::virtual_machine::{self, VirtualMachine, runtime_hooks};
@@ -145,7 +147,8 @@ pub struct WebWorker {
 /// Copied from the parent VM on its thread at `new Worker()`; consumed by
 /// `run()` on the worker thread.
 struct WorkerVmInit {
-    transform_options: bun_options_types::schema::api::TransformOptions,
+    transform_options: TransformOptions,
+    cli_args: Arc<TransformOptions>,
     env_loader: bun_dotenv::Loader,
     proxy_env_slots: jsc::rare_data::ProxyEnvSlots,
 }
@@ -521,6 +524,7 @@ impl WebWorker {
         proxy_env_slots.sync_into(&mut env_loader.map);
         let init = WorkerVmInit {
             transform_options,
+            cli_args: Arc::clone(parent.transpiler.get().options.cli_args()),
             env_loader,
             proxy_env_slots,
         };
@@ -923,6 +927,7 @@ impl WebWorker {
     fn run(&self, init: WorkerVmInit) -> i32 {
         let WorkerVmInit {
             transform_options,
+            cli_args,
             mut env_loader,
             proxy_env_slots,
         } = init;
@@ -941,6 +946,7 @@ impl WebWorker {
             }
             let options = virtual_machine::Options {
                 args: transform_options,
+                cli_args: Some(cli_args),
                 env_loader: Some(NonNull::from(&mut env_loader)),
                 graph: crate::virtual_machine::standalone_module_graph(),
                 ..Default::default()
@@ -1445,6 +1451,30 @@ enum Unresolved {
     Logged,
 }
 
+/// The module of this executable that a Worker or `fork()` starts with `specifier`.
+pub fn find_module_in_executable(vm: &VirtualMachine, specifier: &[u8]) -> Option<&'static [u8]> {
+    // A program compiled ahead of time whose build ran below the embedded root: a relative specifier names what lay in
+    // that folder, as under `bun run`, before it names what the root holds.
+    let resolver = &vm.transpiler.get().resolver;
+    if let Some(module) = resolver.resolve_embedded_entry_point_from_working_directory(specifier)
+        && let Some(entry) = crate::compiled_program::find_entry_point_by_module_path(module)
+    {
+        return Some(crate::compiled_program::module_key(entry));
+    }
+    // In a `bun build --compile` executable, a relative specifier names an embedded entry point (relative to the
+    // embedded root) before it names a file on disk, and an absolute one may be an embedded path in either syntax
+    // (`new URL("./w.ts", import.meta.url)`).
+    if let Some(graph) = vm.standalone_module_graph
+        && let Some(name) = graph.resolve(graph.base_public_path_with_default_suffix(), specifier)
+    {
+        return Some(name);
+    }
+    // The file of the first entry point has the name of the executable, and its module the name of its source.
+    let module = resolver.resolve_embedded_entry_point(specifier)?;
+    let entry = crate::compiled_program::find_entry_point_by_module_path(module)?;
+    Some(crate::compiled_program::module_key(entry))
+}
+
 /// Resolve a worker entry-point specifier to a path the module loader can
 /// consume. The returned slice is BORROWED — it aliases `str`, `dot_slash`, the
 /// standalone module graph, or the resolver's arena; the caller must NOT
@@ -1466,28 +1496,10 @@ fn resolve_entry_point_specifier<'s>(
         });
     }
 
-    // A program compiled ahead of time whose build ran below the embedded root: a relative specifier names what lay in
-    // that folder, as under `bun run`, before it names what the root holds.
+    if let Some(module) = find_module_in_executable(parent, str) {
+        return Ok(module);
+    }
     let resolver = &parent.transpiler.get().resolver;
-    if let Some(module) = resolver.resolve_embedded_entry_point_from_working_directory(str)
-        && let Some(entry) = crate::compiled_program::find_entry_point_by_module_path(module)
-    {
-        return Ok(crate::compiled_program::module_key(entry));
-    }
-    // In a `bun build --compile` executable, a relative specifier names an embedded entry point (relative to the
-    // embedded root) before it names a file on disk, and an absolute one may be an embedded path in either syntax
-    // (`new URL("./w.ts", import.meta.url)`).
-    if let Some(graph) = parent.standalone_module_graph
-        && let Some(name) = graph.resolve(graph.base_public_path_with_default_suffix(), str)
-    {
-        return Ok(name);
-    }
-    // The file of the first entry point has the name of the executable, and its module the name of its source.
-    if let Some(module) = resolver.resolve_embedded_entry_point(str)
-        && let Some(entry) = crate::compiled_program::find_entry_point_by_module_path(module)
-    {
-        return Ok(crate::compiled_program::module_key(entry));
-    }
 
     // The disk does not answer to `a\b` for what the executable holds as `a/b`. A compiled program does as `bun run`.
     if let Some(graph) = parent.standalone_module_graph

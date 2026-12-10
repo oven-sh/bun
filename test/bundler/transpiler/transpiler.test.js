@@ -4149,6 +4149,17 @@ class Foo {
     );
   });
 
+  it("every label in a row before a loop names the loop", () => {
+    expectPrinted_("a: b: while (true) { continue a; }", "a:\n  b:\n    while (true) {\n      continue a;\n    }");
+    expectPrinted_("a: b: for (x of y) { continue a; }", "a:\n  b:\n    for (x of y) {\n      continue a;\n    }");
+    expectPrinted_(
+      "a: b: c: for (x in y) { continue b; }",
+      "a:\n  b:\n    c:\n      for (x in y) {\n        continue b;\n      }",
+    );
+    expectParseError("a: b: { while (true) continue a; }", 'Cannot "continue" to label a');
+    expectParseError("a: if (x) b: while (true) continue a;", 'Cannot "continue" to label a');
+  });
+
   it("class static blocks", () => {
     expectPrinted_("class Foo { static {} }", "class Foo {\n  static {}\n}");
     expectPrinted_("class Foo { static {} x = 1 }", "class Foo {\n  static {}\n  x = 1;\n}");

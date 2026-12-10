@@ -12,14 +12,14 @@
  * re-extraction after a failed patch doesn't re-download.
  */
 
-import { existsSync, mkdirSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { basename, isAbsolute, join, resolve } from "node:path";
+import { reportingReads } from "./codegen.ts";
 import { ar, cc, cxx, link, nasm, pch, type PrecompiledHeader } from "./compile.ts";
 import type { Config } from "./config.ts";
 import { assert } from "./error.ts";
 import { computeSourceIdentity, fetchCliPath } from "./fetch-cli.ts";
 import { computeDepFlags, computeTargetLinkFlags } from "./flags.ts";
-import { writeIfChanged } from "./fs.ts";
 import type { Graph } from "./graph.ts";
 import { quote, quoteArgs } from "./shell.ts";
 import { toolIdentityFile } from "./tools.ts";
@@ -32,11 +32,11 @@ import { toolIdentityFile } from "./tools.ts";
  * Identity is commit + patch-content, NOT disk content, so hand-edits to
  * vendor/<dep>/*.c are preserved.
  */
-function invalidateStaleSource(refStamp: string, commit: string, patchPaths: string[]): void {
+function invalidateStaleSource(n: Graph, refStamp: string, commit: string, patchPaths: string[]): void {
   if (!existsSync(refStamp)) return;
   // A missing patch fails the fetch, with a clear error.
   const patchContents = patchPaths.map(p => (existsSync(p) ? readFileSync(p, "utf8") : "<missing>"));
-  if (readFileSync(refStamp, "utf8").trim() !== computeSourceIdentity(commit, patchContents)) rmSync(refStamp);
+  if (readFileSync(refStamp, "utf8").trim() !== computeSourceIdentity(commit, patchContents)) n.remove(refStamp);
 }
 
 // ───────────────────────────────────────────────────────────────────────────
@@ -54,10 +54,11 @@ export type Source =
       /**
        * Commit sha or tag. Both work for github archive URLs
        * (`/archive/<ref>.tar.gz`). Prefer commit shas — tags can move,
-       * breaking the identity hash. A tag works, but be aware a retag
-       * will silently change what we fetch.
+       * and then the fetch fails on `sha256`.
        */
       commit: string;
+      /** Of the files of the archive, before patches: `sha256OfTree` in download.ts. A fetch that fails on it prints it. */
+      sha256: string;
     }
   | {
       /**
@@ -106,8 +107,10 @@ export type Source =
        * affect which tarball you need).
        */
       identity: string;
+      /** What the download must hash to. */
+      sha256?: string;
       /**
-       * Absolute path of the file that pins the download's sha256 (format:
+       * Instead of `sha256`: absolute path of the file that pins the download's sha256 (format:
        * `pinnedSha256` in download.ts). The fetch fails if it has no line for
        * `url`, or if the download hashes to something else.
        */
@@ -231,9 +234,7 @@ export interface DirectBuild {
   sources: Array<string | DirectSource>;
   /**
    * Compile sources as C++ even when they're .c files. Uses cxxflags from
-   * computeDepFlags and prepends `-x c++`. Mimalloc needs this — its public
-   * headers are read by both C++ TUs and the allocator implementation, and
-   * C/C++ can disagree on struct layout for trailing flexible arrays.
+   * computeDepFlags and prepends `-x c++`.
    */
   lang?: "c" | "cxx";
   /**
@@ -260,12 +261,14 @@ export interface DirectBuild {
   /** Include dirs relative to srcDir (no -I prefix). "." for the root. */
   includes?: string[];
   /**
-   * Headers written to buildDir/deps/<name>/ at configure time, from filename
+   * Headers, and other files that configure knows, in buildDir/deps/<name>/: from filename
    * to contents; buildDir is added to -I so sources find them. For
    * autotools-style `#include "config.h"` where we hand-write the answers
    * instead of probing.
    */
   headers?: Record<string, string>;
+  /** Files in buildDir/deps/<name>/ that an earlier configuration left, and that would still be found. Absolute. */
+  stale?: string[];
   /**
    * Build-time host tool that generates headers the library sources
    * include. Compiled WITHOUT sanitizers — it runs once on the build
@@ -291,7 +294,7 @@ export interface DirectBuild {
    * reference to one of these symbols (llvm-nm over the objects, once they
    * exist). Names are matched with and without the Mach-O leading
    * underscore. The use so far: deps whose allocations bun routes to
-   * mimalloc must not reach the C library's allocator behind its back, see
+   * src/malloc must not reach the C library's allocator behind its back, see
    * LIBC_ALLOCATION_SYMBOLS. Skipped when llvm-nm was not found (cfg.nm).
    */
   forbidUndefined?: readonly string[];
@@ -299,10 +302,10 @@ export interface DirectBuild {
 
 /**
  * The C library's heap entry points, for `DirectBuild.forbidUndefined`. Linux
- * and macOS redirect these to mimalloc for the whole link (deps/mimalloc.ts);
- * on Windows a dep reaches mimalloc only through its own allocator hooks, and
- * a stray malloc() lands on the C runtime heap without anything failing, so
- * the objects are the one place this is checkable.
+ * (src/global_allocator) and macOS (MimallocOverrideDarwin.cpp) redirect these
+ * to src/malloc for the whole link; on Windows a dep reaches it only through its
+ * own allocator hooks, and a stray malloc() lands on the C runtime heap without
+ * anything failing, so the objects are the one place this is checkable.
  */
 export const LIBC_ALLOCATION_SYMBOLS: readonly string[] = [
   "malloc",
@@ -372,7 +375,6 @@ export type DepName =
   | "lolhtml"
   | "lsqpack"
   | "lsquic"
-  | "mimalloc"
   | "nodejs"
   | "rust-argon2"
   | "sqlite"
@@ -484,11 +486,11 @@ export function registerDepRules(n: Graph, cfg: Config): void {
   const stream = { name: "$name" };
 
   // Fetch: downloads github archive tarball, extracts, patches, writes .ref.
-  // The command encodes: name, repo, commit, dest path, cache path, and patch
+  // The command encodes: name, repo, commit, pin, dest path, cache path, and patch
   // files. If any of those change, the command changes, and the fetch
   // re-runs. The fetch script is also an implicit input.
   n.rule("dep_fetch", {
-    command: `${cfg.jsRuntime} ${fetchCli} dep $name $repo $commit $dest $cache $patches`,
+    command: `${cfg.jsRuntime} ${fetchCli} dep $name $repo $commit $sha256 $dest $cache $patches`,
     description: "fetch $name",
     stream,
     pool: "dep",
@@ -502,7 +504,7 @@ export function registerDepRules(n: Graph, cfg: Config): void {
   // $rm_paths: space-separated paths (relative to dest) to delete after
   // extraction. Trailing positional args to fetch-cli, may be empty.
   n.rule("dep_fetch_prebuilt", {
-    command: `${cfg.jsRuntime} ${fetchCli} prebuilt $name $url $dest $identity $sha256sums $rm_paths`,
+    command: `${cfg.jsRuntime} ${fetchCli} prebuilt $name $url $dest $identity $pin $rm_paths`,
     description: "fetch $name (prebuilt)",
     stream,
     pool: "dep",
@@ -529,11 +531,12 @@ export function registerDepRules(n: Graph, cfg: Config): void {
   });
 
   // DirectBuild `gen` steps.
-  n.rule("dep_gen", {
-    command: "$cmd",
-    description: "gen $desc",
-    cwd: "$cwd",
-    stream,
+  const generator = { description: "gen $desc", cwd: "$cwd", stream };
+  n.rule("dep_gen", { command: "$cmd", ...generator });
+  n.rule("dep_gen_bun", {
+    command: `${q(cfg.bun)} ${reportingReads(cfg, "bun")} $cmd`,
+    reportsReads: true,
+    ...generator,
   });
 
   // DirectBuild.forbidUndefined: llvm-nm over the dep's objects, listed in a
@@ -762,7 +765,7 @@ function emitFetch(
   const refStamp = resolve(srcDir, ".ref");
   const patchPaths = patches.map(p => resolve(cfg.cwd, p));
 
-  invalidateStaleSource(refStamp, source.commit, patchPaths);
+  invalidateStaleSource(n, refStamp, source.commit, patchPaths);
 
   n.build({
     outputs: [refStamp],
@@ -778,6 +781,7 @@ function emitFetch(
       name,
       repo: source.repo,
       commit: source.commit,
+      sha256: quote(source.sha256, cfg.host.os === "windows"),
       dest: srcDir,
       cache: resolve(cfg.cacheDir, "tarballs"),
       // Pass patches space-separated. Shell-safe because patch paths are
@@ -824,12 +828,14 @@ function emitPrebuilt(
     return inc === "." ? destDir : resolve(destDir, inc);
   });
 
+  const pin = source.sha256 ?? source.sha256sums;
+
   // Outputs: stamp + all libs and files. Stamp is the explicit output; the
   // rest are implicit (so deleting them correctly retriggers fetch).
   n.build({
     outputs: [stamp],
     // .sha256: a checkout with no pin for this version can have filled the shared cache since.
-    implicitOutputs: [...libs, ...files, ...(source.sha256sums !== undefined ? [resolve(destDir, ".sha256")] : [])],
+    implicitOutputs: [...libs, ...files, ...(pin !== undefined ? [resolve(destDir, ".sha256")] : [])],
     rule: "dep_fetch_prebuilt",
     inputs: [],
     // Not download.ts: it has a lot of shared helpers — editing
@@ -840,7 +846,7 @@ function emitPrebuilt(
       url: source.url,
       dest: destDir,
       identity: source.identity,
-      sha256sums: source.sha256sums !== undefined ? quote(source.sha256sums, cfg.host.os === "windows") : "-",
+      pin: quote(pin ?? "-", cfg.host.os === "windows"),
       // Space-separated relative paths. No quoting needed — paths are
       // under our control (include/node/openssl etc.), no spaces.
       rm_paths: (source.rmAfterExtract ?? []).join(" "),
@@ -857,9 +863,7 @@ function emitPrebuilt(
     const { lib, symbols } = provides.requireDefined;
     assert(provides.libs.includes(lib), `${name}: requireDefined.lib ${lib} is not one of its libs`);
     assert(symbols.length > 0, `${name}: requireDefined.symbols is empty`);
-    const buildDir = depBuildDir(cfg, name);
-    mkdirSync(buildDir, { recursive: true });
-    checks.push(resolve(buildDir, ".defined-symbols-checked"));
+    checks.push(resolve(depBuildDir(cfg, name), ".defined-symbols-checked"));
     n.build({
       outputs: checks,
       rule: "dep_check_defined",
@@ -976,12 +980,10 @@ function emitDirect(
   // contents change).
   const headers = Object.entries(spec.headers ?? {});
   const needsBuildDirInc = headers.length > 0 || spec.codegen !== undefined;
-  if (headers.length > 0) {
-    mkdirSync(buildDir, { recursive: true });
-    for (const [h, body] of headers) {
-      writeIfChanged(resolve(buildDir, h), body === "" ? "/* stub — generated at configure */\n" : body);
-    }
+  for (const [h, body] of headers) {
+    n.file(resolve(buildDir, h), body === "" ? "/* stub — generated at configure */\n" : body);
   }
+  for (const path of spec.stale ?? []) n.remove(path);
 
   // ─── Codegen (optional) ───
   let generatedHeader: string | undefined;
@@ -1020,6 +1022,7 @@ function emitDirect(
       outputs: [generatedHeader],
       rule: "dep_codegen",
       inputs: [toolExe],
+      implicitInputs: argv.filter(a => a !== generatedHeader),
       vars: {
         name,
         cwd: srcDir,
@@ -1042,7 +1045,7 @@ function emitDirect(
     const abs = resolve(srcDir, path);
     // .asm → nasm() (NASM syntax, x64). .c/.S → cc() (clang's
     // integrated assembler handles .S), prepending `-x c++` when lang:"cxx"
-    // forces a C source through the C++ frontend (mimalloc). Everything
+    // forces a C source through the C++ frontend. Everything
     // else (.cc/.cpp/.cxx) → cxx().
     if (path.endsWith(".asm")) {
       return nasm(n, cfg, abs, { flags: [...(spec.nasmflags ?? []), ...extra], orderOnlyInputs: orderOnly });
@@ -1072,15 +1075,16 @@ function emitDirect(
   const steps = spec.steps ?? [];
   for (const step of steps) {
     if (step.kind === "exe") continue;
+    const byBun = step.cmd[0] === cfg.bun;
     n.build({
       outputs: step.outputs,
       ...(step.implicitOutputs !== undefined && { implicitOutputs: step.implicitOutputs }),
-      rule: "dep_gen",
+      rule: byBun ? "dep_gen_bun" : "dep_gen",
       inputs: step.inputs,
       orderOnlyInputs: orderOnly,
       ...(step.env !== undefined && { env: step.env }),
       stdoutIsOutput: step.stdout === true,
-      vars: { name, cwd: step.cwd, desc: step.desc, cmd: quoteArgs(step.cmd, hostWin) },
+      vars: { name, cwd: step.cwd, desc: step.desc, cmd: quoteArgs(step.cmd.slice(Number(byBun)), hostWin) },
     });
   }
 
@@ -1196,7 +1200,6 @@ function emitForbidUndefined(
   assert(symbols.length > 0, `${name}: forbidUndefined is empty`);
   if (cfg.nm === undefined) return [];
 
-  mkdirSync(buildDir, { recursive: true });
   const stamp = resolve(buildDir, ".undefined-symbols-checked");
   n.build({
     outputs: [stamp],

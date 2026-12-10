@@ -12,16 +12,6 @@ export const membersChangingNothing: Readonly<Record<string, Members>> = {
     getters: {},
     accessors: {},
   },
-  "%DebugHTTPSServer%": {
-    methods: {},
-    getters: {},
-    accessors: {},
-  },
-  "%DebugHTTPServer%": {
-    methods: {},
-    getters: {},
-    accessors: {},
-  },
   "%HTTPSServer%": {
     methods: {},
     getters: {},

@@ -11,7 +11,7 @@ import { type ChildProcess, type SpawnOptions, spawn, spawnSync } from "node:chi
 import { hash } from "node:crypto";
 import { type Stats, mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { constants, getPriority, setPriority } from "node:os";
-import { dirname, join } from "node:path";
+import { dirname, join, sep } from "node:path";
 import type { Readable } from "node:stream";
 import { BuildLog, type Ran } from "./build-log.ts";
 import { includedFile, isSystemInclude, parseDepfile } from "./depfile.ts";
@@ -34,6 +34,8 @@ export interface BuildOptions {
   progress: Progress;
 }
 
+type Halves = [a: number, b: number];
+
 interface File {
   id: number;
   path: string;
@@ -43,9 +45,12 @@ interface File {
   /** -1 when there is no such file. */
   mtime: number;
   size: number;
+  isDirectory: boolean;
   /** Two halves of a hash of the path, the mtime and the size; for a phony, the sum of its inputs'. */
   a: number;
   b: number;
+  /** `a` and `b` once the mtime has lost its fraction of a second. Only a command that runs asks for it. */
+  truncated: Halves | undefined;
   /** Its producer is done with it. */
   ready: boolean;
   waiting: Task[];
@@ -138,14 +143,20 @@ export async function build(
       seen: -1,
       mtime: NaN,
       size: NaN,
+      isDirectory: false,
       a: 0,
       b: 0,
+      truncated: undefined,
       ready: false,
       waiting: [],
       writer: undefined,
       failed: false,
     });
   const fileAt = (path: string): File => fileById(log.id(path));
+
+  /** A dry run goes by what configure's files would be. */
+  const unwrittenFiles = () => (options.dryRun ? graph.unwritten() : new Set<string>());
+  let unwritten = unwrittenFiles();
 
   /** Advances whenever a command has written something, which may be more than it declares. */
   let epoch = 0;
@@ -155,6 +166,7 @@ export async function build(
     file.seen = epoch;
     if (file.producer?.rule === "phony") {
       [file.a, file.b] = sum(tasks.get(file.producer)!.reads);
+      file.truncated = undefined;
       return file;
     }
     let stat: Stats | undefined;
@@ -163,23 +175,60 @@ export async function build(
     } catch {
       // A name from a depfile can be anything. What cannot be looked at is as good as missing.
     }
-    const mtime = stat?.mtimeMs ?? -1;
+    const mtime = !unwritten.has(file.path)
+      ? (stat?.mtimeMs ?? -1)
+      : graph.files.get(file.path) === undefined
+        ? -1
+        : Infinity;
     const size = stat?.size ?? -1;
     if (mtime !== file.mtime || size !== file.size) {
-      const digest = hash("sha1", `${mtime} ${size} ${file.path}`, "buffer");
+      file.isDirectory = stat?.isDirectory() === true;
       file.mtime = mtime;
       file.size = size;
-      file.a = digest.readInt32LE(0);
-      file.b = digest.readInt32LE(4);
+      [file.a, file.b] = halves(file, file.isDirectory ? entriesOf(file).join("\n") : `${mtime} ${size}`);
+      file.truncated = undefined;
     }
     return file;
   }
 
-  function sum(list: File[], [a, b] = [0, 0]): [number, number] {
+  function halves(file: File, state: string): Halves {
+    const digest = hash("sha1", `${state} ${file.path}`, "buffer");
+    return [digest.readInt32LE(0), digest.readInt32LE(4)];
+  }
+
+  function truncated(file: File): Halves {
+    if (file.producer?.rule === "phony") return sumTruncated(tasks.get(file.producer)!.reads);
+    if (file.isDirectory) return [file.a, file.b];
+    return halves(file, `${Math.floor(file.mtime / 1000) * 1000} ${file.size}`);
+  }
+
+  /** What was added to a directory or taken from it counts, not an editor's swap file or what the build writes. */
+  function entriesOf(directory: File): string[] {
+    try {
+      return readdirSync(directory.path)
+        .filter(name => !name.startsWith("."))
+        .map(name => join(directory.path, name))
+        .filter(path => !graph.makes(path))
+        .sort();
+    } catch {
+      return [];
+    }
+  }
+
+  function sum(list: File[], [a, b]: Halves = [0, 0]): Halves {
     for (const file of list) {
       look(file);
       a = (a + file.a) | 0;
       b = (b + file.b) | 0;
+    }
+    return [a, b];
+  }
+
+  function sumTruncated(list: File[], [a, b]: Halves = [0, 0]): Halves {
+    for (const file of list) {
+      look(file).truncated ??= truncated(file);
+      a = (a + file.truncated![0]) | 0;
+      b = (b + file.truncated![1]) | 0;
     }
     return [a, b];
   }
@@ -218,8 +267,10 @@ export async function build(
     const discovered = ran.discovered.map(fileById);
     const gone = task.outputs.find(missing) ?? discovered.find(missing);
     if (gone !== undefined) return `${name(gone)} is missing`;
-    if (ran.wrote !== undefined && ran.wrote !== sum(task.outputs).join()) return "something else wrote its output";
-    if (sum(discovered, sum(task.reads)).join() === ran.inputs) return undefined;
+    if (ran.wrote !== undefined && ![ran.wrote, ran.wroteTruncated].includes(sum(task.outputs).join())) {
+      return "something else wrote its output";
+    }
+    if ([ran.inputs, ran.inputsTruncated].includes(sum(discovered, sum(task.reads)).join())) return undefined;
     const newer = (file: File) => file.mtime >= ran.build + ran.start;
     const changed = task.reads.find(newer) ?? discovered.find(newer);
     return changed !== undefined
@@ -388,6 +439,7 @@ export async function build(
   function makeGraphAgain(): void {
     assert(++graphs <= MAX_GRAPHS, `${[...deciders.keys()].map(name).join(", ")} change with every configure`);
     graph = configureAgain();
+    unwritten = unwrittenFiles();
     epoch++;
     deciders = decidersOfGraph();
   }
@@ -516,9 +568,11 @@ export async function build(
 
     const hashOfCommand = commandHash(task);
     const reads = sum(task.reads);
+    const readsTruncated = sumTruncated(task.reads);
     task.startedOn = reads.join();
-    const isCompiler = edge.depfile !== undefined || rule.showIncludes === true;
-    const startedOnDisk = isCompiler ? filesystemTime() : Infinity;
+    const saysWhatItRead = edge.depfile !== undefined || rule.showIncludes === true;
+    const isCompiler = saysWhatItRead && rule.reportsReads !== true;
+    const startedOnDisk = saysWhatItRead ? filesystemTime() : Infinity;
     const startedAt = log.now();
     const released: Ran["released"] = [];
     const included = new Set<string>();
@@ -553,18 +607,29 @@ export async function build(
 
     const record = () => {
       const declared = new Set([...task.reads, ...task.outputs]);
-      const discovered = [...new Set([...included, ...takeDepfile(edge)].map(p => fileAt(graph.abs(p))))].filter(
+      // What a generator reads in the build directory and nothing is known to write there, it wrote itself.
+      const isScratch = (path: string) =>
+        rule.reportsReads === true &&
+        (path + sep).startsWith(graph.buildDir + sep) &&
+        graph.producer(path) === undefined &&
+        !graph.files.has(path);
+      const said = [...included, ...takeDepfile(edge, rule.reportsReads === true)].map(p => graph.abs(p));
+      const discovered = [...new Set(said.filter(p => !isScratch(p)).map(fileAt))].filter(
         // A directory can have a phony's name.
         file => !declared.has(file) && file.producer?.rule !== "phony",
       );
       // These are only known now. One that was written since the start may have been read before or after.
-      const raced = (file: File) => look(file).mtime > startedOnDisk;
+      const isNew = (path: string) => (statSync(path, { throwIfNoEntry: false })?.mtimeMs ?? 0) > startedOnDisk;
+      const raced = (file: File) =>
+        look(file).mtime > startedOnDisk && (!file.isDirectory || entriesOf(file).some(isNew));
       log.finished({
         outputs: ids(task.outputs),
         command: hashOfCommand,
         inputs: discovered.some(raced) ? undefined : sum(discovered, reads).join(),
         discovered: ids(discovered),
         wrote: isCompiler ? sum(task.outputs).join() : undefined,
+        inputsTruncated: sumTruncated(discovered, readsTruncated).join(),
+        wroteTruncated: isCompiler ? sumTruncated(task.outputs).join() : undefined,
         build: log.build,
         start: startedAt,
         end: log.now(),
@@ -696,14 +761,15 @@ function touch(path: string): void {
 }
 
 /** What the edge's depfile lists, which is in the log from here on. An assembler given no `#include` writes none. */
-function takeDepfile(edge: Edge): string[] {
+function takeDepfile(edge: Edge, required: boolean): string[] {
   if (edge.depfile === undefined) return [];
   let text: string;
   try {
     text = readFileSync(edge.depfile, "utf8");
   } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "ENOENT") return [];
-    throw error;
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+    assert(!required, "the command did not say what it read", { hint: "It has to run in the process it starts as" });
+    return [];
   }
   const read = parseDepfile(text, edge.depfile);
   rmSync(edge.depfile);

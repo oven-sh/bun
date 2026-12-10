@@ -351,6 +351,7 @@ impl<'p> Checker<'p, '_> {
         let Some(base_prop) = base_prop else {
             if has_override && !self.stands_below_undeclared_class(sym) {
                 let at = self.span_of_overrider(file, member);
+                let base = self.base_type_with_this(sym, base);
                 match self.suggested_member(base_type, name) {
                     Some(suggestion) => {
                         let suggestion = self.prop_to_string(suggestion);
@@ -371,12 +372,19 @@ impl<'p> Checker<'p, '_> {
             return;
         };
         let at = self.span_of_overrider(file, member);
+        let base = self.base_type_with_this(sym, base);
         if !is_abstract {
             let must = if member.param.is_some() { 4115 } else { 4114 };
             self.error_at(at, code(must), &[Arg::Type(base)]);
         } else if member.flags.contains(Flags::ABSTRACT) {
             self.error_at(at, 4116, &[Arg::Type(base)]);
         }
+    }
+
+    /// `baseWithThis` of `checkClassLikeDeclaration`
+    fn base_type_with_this(&mut self, sym: Sym, base: TypeId) -> TypeId {
+        let this_argument = self.this_argument_for_base_type(sym, base);
+        self.type_with_this_argument(base, this_argument)
     }
 
     /// `GetErrorRangeForNode` for the argument of `checkMemberForOverrideModifier`.

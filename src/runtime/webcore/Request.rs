@@ -14,7 +14,7 @@ use crate::webcore::fetch::request_init::{self, HeadersInit, InitSources};
 use crate::webcore::jsc::{HTTPHeaderName, JSGlobalObject, JSValue, JsError, JsRef, JsResult};
 use crate::webcore::{AbortSignal, Blob, CookieMap, FetchHeaders, ReadableStream, Response};
 use bun_alloc::AllocError;
-use bun_core::{Output, fmt as bun_fmt};
+use bun_core::fmt as bun_fmt;
 use bun_core::{String as BunString, StringView, strings};
 use bun_http_jsc::fetch_enums_jsc::{
     fetch_cache_mode_to_js, fetch_redirect_to_js, fetch_request_mode_to_js,
@@ -184,6 +184,22 @@ impl Request {
         self.headers.set(headers);
     }
 
+    /// Copies the URL and headers out of `req`, which is `None` for HTTP/2 and HTTP/3.
+    pub(crate) fn detach_uws_request(&self, req: Option<&bun_uws::Request>) {
+        if self.ensure_url().is_err() {
+            self.url.set(BunString::EMPTY);
+        }
+
+        // we have to clone the request headers here since they will soon belong to a different request
+        if !self.has_fetch_headers()
+            && let Some(req) = req
+        {
+            self.set_fetch_headers(Some(HeadersRef::create_from_uws(req)));
+        }
+
+        self.request_context.get().detach_request();
+    }
+
     /// Returns the headers of the request. If the headers are not already cached, it will create a new FetchHeaders object.
     /// If the headers are empty, it will look at request_context to get the headers.
     /// If the headers are empty and request_context is null, it will create an empty FetchHeaders object.
@@ -196,11 +212,9 @@ impl Request {
             return Ok(headers);
         }
 
-        if let Some(req) = self.request_context.get().get_request() {
+        if let Some(req) = AnyRequestContext::get_request(&self.request_context) {
             // we have a request context, so we can get the headers from it
-            self.headers.set(Some(HeadersRef::create_from_uws(
-                req.cast::<core::ffi::c_void>(),
-            )));
+            self.headers.set(Some(HeadersRef::create_from_uws(req)));
         } else {
             // we don't have a request context, so we need to create an empty headers object
             let mut headers = HeadersRef::create_empty();
@@ -229,11 +243,9 @@ impl Request {
 
     pub(crate) fn get_fetch_headers_unless_empty(&self) -> Option<&FetchHeaders> {
         if self.headers.get().is_none() {
-            if let Some(req) = self.request_context.get().get_request() {
+            if let Some(req) = AnyRequestContext::get_request(&self.request_context) {
                 // we have a request context, so we can get the headers from it
-                self.headers.set(Some(HeadersRef::create_from_uws(
-                    req.cast::<core::ffi::c_void>(),
-                )));
+                self.headers.set(Some(HeadersRef::create_from_uws(req)));
             }
         }
 
@@ -255,10 +267,8 @@ impl Request {
         global_this: &JSGlobalObject,
     ) -> JsResult<Option<HeadersRef>> {
         if self.headers.get().is_none() {
-            if let Some(uws_req) = self.request_context.get().get_request() {
-                self.headers.set(Some(HeadersRef::create_from_uws(
-                    uws_req.cast::<core::ffi::c_void>(),
-                )));
+            if let Some(uws_req) = AnyRequestContext::get_request(&self.request_context) {
+                self.headers.set(Some(HeadersRef::create_from_uws(uws_req)));
             }
         }
 
@@ -279,9 +289,7 @@ impl Request {
             if let Some(value) = headers.fast_get(HTTPHeaderName::ContentType) {
                 return Some(value.to_utf8());
             }
-        } else if let Some(req) = self.request_context.get().get_request() {
-            // S008: `uws::Request` is an `opaque_ffi!` ZST handle — safe deref.
-            let req = bun_opaque::opaque_deref(req);
+        } else if let Some(req) = AnyRequestContext::get_request(&self.request_context) {
             if let Some(value) = req.header(b"content-type") {
                 return Some(bun_core::Utf8Bytes::Borrowed(value));
             }
@@ -456,9 +464,7 @@ impl Request {
             let mut formatter = bun_jsc::IndentScope::new(&mut *formatter);
 
             formatter.write_indent(writer)?;
-            writer.write_str(
-                Output::pretty_fmt::<ENABLE_ANSI_COLORS>("<r>method<d>:<r> \"").as_ref(),
-            )?;
+            bun_core::write_pretty!(writer, ENABLE_ANSI_COLORS, "<r>method<d>:<r> \"")?;
 
             // Wire-form token (e.g. "M-SEARCH"), not the Rust Debug variant identifier.
             write!(writer, "{}", bstr::BStr::new(self.method.as_bytes()))?;
@@ -469,19 +475,9 @@ impl Request {
             writer.write_str("\n")?;
 
             formatter.write_indent(writer)?;
-            writer
-                .write_str(Output::pretty_fmt::<ENABLE_ANSI_COLORS>("<r>url<d>:<r> ").as_ref())?;
+            bun_core::write_pretty!(writer, ENABLE_ANSI_COLORS, "<r>url<d>:<r> ")?;
             self.ensure_url().map_err(|_| core::fmt::Error)?;
-            write!(
-                writer,
-                "{}",
-                format_args!(
-                    "{}{}{}",
-                    Output::pretty_fmt::<ENABLE_ANSI_COLORS>("\"<b>"),
-                    self.url.get(),
-                    Output::pretty_fmt::<ENABLE_ANSI_COLORS>("<r>\""),
-                )
-            )?;
+            bun_core::write_pretty!(writer, ENABLE_ANSI_COLORS, "\"<b>{}<r>\"", self.url.get())?;
             formatter
                 .print_comma::<_, ENABLE_ANSI_COLORS>(writer)
                 .expect("unreachable");
@@ -489,9 +485,7 @@ impl Request {
 
             if params_object.is_cell() {
                 formatter.write_indent(writer)?;
-                writer.write_str(
-                    Output::pretty_fmt::<ENABLE_ANSI_COLORS>("<r>params<d>:<r> ").as_ref(),
-                )?;
+                bun_core::write_pretty!(writer, ENABLE_ANSI_COLORS, "<r>params<d>:<r> ")?;
                 formatter
                     .print_as::<_, ENABLE_ANSI_COLORS>(
                         bun_jsc::FormatTag::Private,
@@ -507,9 +501,7 @@ impl Request {
             }
 
             formatter.write_indent(writer)?;
-            writer.write_str(
-                Output::pretty_fmt::<ENABLE_ANSI_COLORS>("<r>headers<d>:<r> ").as_ref(),
-            )?;
+            bun_core::write_pretty!(writer, ENABLE_ANSI_COLORS, "<r>headers<d>:<r> ")?;
             let headers_js = self
                 .ensure_fetch_headers(formatter.global_this())
                 .map_err(js_err)?
@@ -646,9 +638,7 @@ impl Request {
             return url.byte_slice().len();
         }
 
-        if let Some(req) = self.request_context.get().get_request() {
-            // S008: `uws::Request` is an `opaque_ffi!` ZST handle — safe deref.
-            let req = bun_opaque::opaque_deref(req);
+        if let Some(req) = AnyRequestContext::get_request(&self.request_context) {
             let req_url = Self::request_target_path(req.url());
             if !req_url.is_empty() && req_url[0] == b'/' {
                 if let Some(host) = req
@@ -738,9 +728,7 @@ impl Request {
             return Ok(());
         }
 
-        if let Some(req) = self.request_context.get().get_request() {
-            // S008: `uws::Request` is an `opaque_ffi!` ZST handle — safe deref.
-            let req = bun_opaque::opaque_deref(req);
+        if let Some(req) = AnyRequestContext::get_request(&self.request_context) {
             let req_url = Self::request_target_path(req.url());
             if !req_url.is_empty() && req_url[0] == b'/' {
                 if let Some(host) = req

@@ -37,7 +37,7 @@ mod preallocate {
 }
 
 pub(crate) type FilenameStoreBacking =
-    allocators::BSSStringListPtr<{ preallocate::counts::FILES * 2 }, { 64 + 1 }>;
+    &'static allocators::BSSStringList<{ preallocate::counts::FILES * 2 }, { 64 + 1 }>;
 pub(crate) type EntryStoreBacking = allocators::BSSList<Entry, { preallocate::counts::FILES * 2 }>;
 
 // Per-monomorphization singleton storage, emitted at the declare site via
@@ -297,28 +297,8 @@ pub mod dir_entry {
 
     impl EntryStore {
         #[inline]
-        pub(crate) fn instance() -> *mut EntryStoreBacking {
-            // returns the raw `*mut` singleton. Do NOT
-            // materialize a `&'static mut` here — concurrent callers would alias.
+        pub(crate) fn instance() -> &'static EntryStoreBacking {
             super::entry_store_backing()
-        }
-        /// Reserve an `Entry` slot in the store and return its uninitialized
-        /// storage. The caller MUST fully initialize every field before any
-        /// other code observes the slot (the index is already accounted in
-        /// `used` so a later read past the watermark would see uninit bytes).
-        ///
-        /// This is the in-place-construction primitive for the `readdir` hot
-        /// loop: `Entry` is ~168 bytes and the by-value `append` above forces a
-        /// stack temporary + memcpy that Rust does not reliably NRVO across
-        /// the call boundary. Reserving the slot first lets the per-field
-        /// writes lower straight into the destination.
-        #[inline(always)]
-        pub(crate) fn append_uninit()
-        -> core::result::Result<*mut core::mem::MaybeUninit<Entry>, bun_alloc::AllocError> {
-            // SAFETY: `instance()` is the live `'static` `bss_list!` singleton;
-            // `BSSList::append_uninit` takes `*mut Self` and serializes on its
-            // own inner mutex.
-            unsafe { EntryStoreBacking::append_uninit(Self::instance()) }
         }
     }
 
@@ -350,6 +330,12 @@ pub struct DirEntry {
 }
 
 impl DirEntry {
+    /// A build takes no listing but its own: another one can have run while its plugins wrote files.
+    #[inline]
+    pub(crate) fn is_stale_for(&self, generation: Generation) -> bool {
+        generation != 0 && self.generation != generation
+    }
+
     pub(crate) fn init(dir: &'static [u8], generation: Generation) -> DirEntry {
         DirEntry {
             dir,
@@ -448,54 +434,34 @@ impl DirEntry {
                 }
             }
 
-            // Reserve the destination slot first so each field write below
-            // lowers straight into the store —
-            // avoids a ~168-byte `Entry` stack temporary + memcpy per entry.
-            let slot = dir_entry::EntryStore::append_uninit()?;
-            // SAFETY: `slot` is a freshly-reserved uninit cell exclusively
-            // owned by this thread (`append_uninit` bumped the index under the
-            // store's inner mutex). Every field is written exactly once below
-            // before the cell is observed via `&Entry`.
-            unsafe {
-                use core::ptr::addr_of_mut;
-                let p = (*slot).as_mut_ptr();
-                // name_slice only lives for the duration of the iteration.
-                addr_of_mut!((*p).base_).write(strings::StringOrTinyString::init_append_if_needed(
-                    name_slice,
-                    filename_store,
-                )?);
-                // `name_lc` is already lowercase. When the basename has no uppercase bytes (the
-                // common case on Linux), `copy_lowercase_if_needed` returns the
-                // *input slice unchanged* — so `name_lc` points at the same bytes
-                // `base_` just interned. Detect that and copy `base_` instead of
-                // a second `init_append_if_needed`: `StringOrTinyString` is `Copy`
-                // (a 32-byte memcpy for inline ≤31B names), and for longer names
-                // this reuses the single `FilenameStore` slot rather than
-                // appending the same bytes twice.
-                let base_lowercase = if core::ptr::eq(name_lc.as_ptr(), name_slice.as_ptr()) {
-                    (*p).base_
-                } else {
-                    strings::StringOrTinyString::init_append_if_needed(name_lc, filename_store)?
-                };
-                addr_of_mut!((*p).base_lowercase_).write(base_lowercase);
-                addr_of_mut!((*p).dir).write(self.dir);
-                addr_of_mut!((*p).mutex).write(Mutex::new());
+            let slot = dir_entry::EntryStore::instance().append_uninit()?;
+            // name_slice only lives for the duration of the iteration.
+            let base_ =
+                strings::StringOrTinyString::init_append_if_needed(name_slice, filename_store)?;
+            // `name_lc` aliases `name_slice` if the name has no uppercase bytes: reuse `base_`.
+            let base_lowercase_ = if core::ptr::eq(name_lc.as_ptr(), name_slice.as_ptr()) {
+                base_
+            } else {
+                strings::StringOrTinyString::init_append_if_needed(name_lc, filename_store)?
+            };
+            slot.write(Entry {
+                base_,
+                base_lowercase_,
+                dir: self.dir,
+                mutex: Mutex::new(),
                 // Call "stat" lazily for performance. The "@material-ui/icons" package
                 // contains a directory with over 11,000 entries in it and running "stat"
                 // for each entry was a big performance issue for that package.
-                addr_of_mut!((*p).need_stat).write(AtomicBool::new(found_kind.is_none()));
-                addr_of_mut!((*p).cache).write(core::cell::Cell::new(EntryCache {
+                need_stat: AtomicBool::new(found_kind.is_none()),
+                cache: core::cell::Cell::new(EntryCache {
                     symlink: Interned::EMPTY,
                     // if found_kind is null, we have set need_stat above, so we
                     // store an arbitrary kind
                     kind: found_kind.unwrap_or(EntryKind::File),
                     fd: Fd::INVALID,
-                }));
-                addr_of_mut!((*p).abs_path).write(OnceLock::new());
-                // SAFETY: the slot is initialized and never freed, moved or handed out again;
-                // only its interior-mutable fields are written from here on.
-                &*p
-            }
+                }),
+                abs_path: OnceLock::new(),
+            })
         };
 
         // PERF: the

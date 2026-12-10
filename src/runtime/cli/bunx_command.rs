@@ -17,7 +17,6 @@ use bun_install::bin::bin_target_in_package;
 use bun_install::dependency::{self, VersionTag};
 use bun_install::postinstall_optimizer;
 use bun_install::update_request::{self, UpdateRequest};
-use bun_options_types::context::SILENT;
 use bun_parsers::json;
 use bun_paths::{self, DELIMITER, Path, from_portable, without_trailing_sep};
 use bun_resolver::fs::RealFS;
@@ -280,7 +279,10 @@ impl Options {
                 } else {
                     // Skipping it would make the value of `--flag value` the package that is downloaded and run.
                     Output::err_generic(
-                        "bunx has no <b>{}<r> flag. Flags for the package go after its name.",
+                        bun_core::pretty_str!(
+                            stderr,
+                            "bunx has no <b>{}<r> flag. Flags for the package go after its name."
+                        ),
                         (BStr::new(positional),),
                     );
                     Global::exit(1);
@@ -779,7 +781,10 @@ impl BunxCommand {
     fn exit_if_no_bin<T>(found: crate::Result<T>, package_name: &[u8]) -> crate::Result<T> {
         if matches!(found, Err(crate::Error::NoBinFound)) {
             Output::err_generic(
-                "could not determine executable to run for package <b>{}<r>",
+                bun_core::pretty_str!(
+                    stderr,
+                    "could not determine executable to run for package <b>{}<r>"
+                ),
                 format_args!("{}", BStr::new(package_name)),
             );
             Global::exit(1);
@@ -798,7 +803,7 @@ impl BunxCommand {
         let package_name = BStr::new(package_name);
         Output::err(
             err,
-            "could not find the bin of <b>{}<r>: {}",
+            bun_core::pretty_str!(stderr, "could not find the bin of <b>{}<r>: {}"),
             (package_name, bun_core::fmt::quote(file)),
         );
         if is_in_node_modules {
@@ -852,7 +857,7 @@ impl BunxCommand {
 
     pub(crate) fn exec(ctx: &mut ContextData, argv: &[&'static ZStr]) -> crate::Result<()> {
         // Don't log stuff
-        SILENT.store(true);
+        ctx.args.silent = true;
 
         let opts = Options::parse(ctx, argv)?;
 
@@ -1207,7 +1212,10 @@ impl BunxCommand {
             Self::cache_dir(env_loader, configured_cache, &package_fmt, true)
         else {
             Output::err_generic(
-                "failed to create private cache directory. Set <b>BUN_INSTALL_CACHE_DIR<r> to a directory you own.",
+                bun_core::pretty_str!(
+                    stderr,
+                    "failed to create private cache directory. Set <b>BUN_INSTALL_CACHE_DIR<r> to a directory you own."
+                ),
                 (),
             );
             Global::exit(1);
@@ -1457,7 +1465,10 @@ impl BunxCommand {
 
         if let (Some(_), Some(binary_name)) = (opts.specified_package, opts.binary_name) {
             Output::err_generic(
-                "Package <b>{}<r> does not provide a binary named <b>{}<r>",
+                bun_core::pretty_str!(
+                    stderr,
+                    "Package <b>{}<r> does not provide a binary named <b>{}<r>"
+                ),
                 (BStr::new(&update_request.name), BStr::new(binary_name)),
             );
             bun_core::prettyln!(
@@ -1466,7 +1477,10 @@ impl BunxCommand {
             );
         } else {
             Output::err_generic(
-                "could not determine executable to run for package <b>{}<r>",
+                bun_core::pretty_str!(
+                    stderr,
+                    "could not determine executable to run for package <b>{}<r>"
+                ),
                 format_args!("{}", BStr::new(&update_request.name)),
             );
         }

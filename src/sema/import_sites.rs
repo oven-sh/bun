@@ -37,7 +37,7 @@ pub use exported_paths::ExportedPath;
 pub use import_uses::find_imports_of_unused_names;
 pub use jsx::{
     AutomaticJsx, JsxCallee, JsxImport, JsxImportSet, JsxMode, KeyAttribute, find_key_attribute,
-    has_static_children, is_ignored_key, jsx_callee, jsx_children,
+    has_static_children, is_ignored_key, is_named_key, jsx_callee, jsx_children,
 };
 pub use macro_calls::{macro_callee, macro_import_symbols};
 pub use made_requires::{
@@ -254,6 +254,7 @@ pub(crate) struct ImportScan<'s> {
     pub folders_entered: &'s [(ExprId, Atom)],
     pub reads_below_working_folder: &'s [(ExprId, Atom)],
     pub named_paths: &'s [NamedPath],
+    pub kept_paths: &'s [(ExprId, Atom)],
     pub paths_created: &'s [Atom],
     pub web_assembly_names: &'s [(ExprId, Atom)],
     pub reading_functions: &'s [SymbolId],

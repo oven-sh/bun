@@ -1,12 +1,14 @@
 use super::{FileId, Files, Module, ModuleTrees, ModuleWithTrees};
 use crate::check::aot::BuiltinTypeSymbols;
 use crate::hir::ListBlock;
-use crate::session::ArenaBox;
+use crate::session::{ArenaBox, Session};
+use crate::util::memory::ReplacedBlock;
 use bun_threading::Guarded;
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
+use std::ops::Range;
 use std::ptr::NonNull;
-use std::sync::atomic::Ordering::{Relaxed, SeqCst};
+use std::sync::atomic::Ordering::{Acquire, Relaxed, SeqCst};
 use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU8, AtomicU32, AtomicU64, AtomicUsize};
 
 const WORDS: usize = 4;
@@ -75,7 +77,13 @@ struct Tasks {
 struct UnreadBlock {
     time: u64,
     session: u64,
-    block: NonNull<u8>,
+    block: Unread,
+}
+
+enum Unread {
+    Allocation(NonNull<u8>),
+    /// The addresses of a part of one.
+    Part(Range<usize>),
 }
 
 // SAFETY: `watch_no_more` takes the cells of a program out before the program ends.
@@ -137,12 +145,16 @@ impl<'s> ModuleCell<'s> {
 
     #[inline(always)]
     pub(crate) fn trees(&self) -> &ModuleTrees<'s> {
-        let trees = self.unwatched.load(Relaxed);
+        let trees = self.unwatched.load(Acquire);
         if trees.is_null() {
             return self.read_watched();
         }
-        // SAFETY: it points into `module`. `let_go` writes only while it is null, the `unsafe` methods of `Files` only while nothing reads.
+        // SAFETY: it points into `module`, or to a copy that never changes. `let_go` writes only while it is null, the `unsafe` methods of `Files` only while nothing reads.
         unsafe { &*trees }
+    }
+
+    pub(super) fn read_from_now_on(&self, copy: &'s ModuleTrees<'s>) {
+        (self.unwatched).store(std::ptr::from_ref(copy).cast_mut(), SeqCst);
     }
 
     pub(super) fn trees_mut(&mut self) -> &mut ModuleTrees<'s> {
@@ -179,7 +191,9 @@ impl<'s> ModuleCell<'s> {
     }
 
     fn end_watch(&self) {
-        self.unwatched.store(self.module.trees.get(), SeqCst);
+        // A file that isn't watched may be read through a copy (`read_from_now_on`).
+        let (watched, trees) = (std::ptr::null_mut(), self.module.trees.get());
+        let _ = (self.unwatched).compare_exchange(watched, trees, SeqCst, SeqCst);
     }
 
     #[cold]
@@ -266,10 +280,6 @@ impl<'s> ModuleCell<'s> {
                 block.bytes().fill(0xA5);
             }
         }
-        if trees.hir.owns_its_lists() {
-            // SAFETY: as above, and no other program shares the cells of a file that owns its lists.
-            unsafe { trees.hir.clear_caches() };
-        }
         trees.hir.free_long_lists();
         trees.bound.free_long_lists();
         self.state.store(GONE, SeqCst);
@@ -278,6 +288,7 @@ impl<'s> ModuleCell<'s> {
     fn is_read_without_reference(&self) -> bool {
         self.is_read_by_every_task
             || !self.is_closed
+            || self.imports_from_unresolved_reexports
             // Not `facts.has_export_stars`, which stays set after `free_tree`.
             || !self.trees().bound.export_stars.is_empty()
             || BuiltinTypeSymbols::can_list_declarations_of(&self.trees().hir)
@@ -506,20 +517,34 @@ impl Drop for ReadingWithoutKeeping {
     }
 }
 
-/// Frees `block` when every task that has begun by now has ended.
+/// Frees `block` after the tasks running now have ended. Returns `block` unless `set_readers_are_tasks` is in effect.
+pub(crate) fn free_after_tasks<'a, 's>(
+    block: ReplacedBlock<'a, &'s Session>,
+) -> Result<(), ReplacedBlock<'a, &'s Session>> {
+    let Some(session) = block.allocator().number_if_readers_are_tasks() else {
+        return Err(block);
+    };
+    release_after_tasks(session, [Unread::Allocation(block.into_non_null())]);
+    Ok(())
+}
+
+/// Gives the whole pages in `parts` back to the system after the tasks running now have ended.
 ///
 /// # Safety
-/// `block` was allocated in an arena of the session with this number, and only tasks that have begun by now may still be
-/// reading it.
-pub(crate) unsafe fn free_after_tasks(session: u64, block: NonNull<u8>) {
+/// They are addresses in allocations of `session` that outlast those tasks, and nothing else reads them.
+pub(super) unsafe fn discard_after_tasks(session: &Session, parts: Vec<Range<usize>>) {
+    release_after_tasks(session.number(), parts.into_iter().map(Unread::Part));
+}
+
+fn release_after_tasks(session: u64, blocks: impl IntoIterator<Item = Unread>) {
     let mut tasks = TASKS.lock();
     let time = tasks.time;
     tasks.time += 1;
-    tasks.unread.push_back(UnreadBlock {
+    (tasks.unread).extend(blocks.into_iter().map(|block| UnreadBlock {
         time,
         session,
         block,
-    });
+    }));
     HAS_UNREAD_BLOCKS.store(true, SeqCst);
 }
 
@@ -610,8 +635,15 @@ impl Drop for ReadingTask {
             (ripe, unread)
         };
         for UnreadBlock { block, .. } in unread {
-            // SAFETY: `free_after_tasks`: every task that could read it has ended, and its session hasn't.
-            unsafe { bun_alloc::mimalloc::mi_free(block.as_ptr().cast()) };
+            match block {
+                // SAFETY: `block` was owned by a `ReplacedBlock`, and a session allocates with mimalloc. Every task that
+                // could read it has ended (`set_readers_are_tasks`), and its session hasn't (`forget_blocks_of`).
+                Unread::Allocation(block) => unsafe {
+                    bun_alloc::mimalloc::mi_free(block.as_ptr().cast())
+                },
+                // SAFETY: the contract of `discard_after_tasks`, and `forget_blocks_of` again.
+                Unread::Part(addresses) => unsafe { bun_alloc::discard_whole_pages(addresses) },
+            }
         }
         for (_, module) in ripe {
             // SAFETY: `watch_no_more` of its program waits for `RELEASING_RIPE_CELLS`.

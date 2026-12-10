@@ -75,10 +75,9 @@ pub(crate) fn options_from_bundler<'r>(
                 && !input.bundle_options.is_library,
         },
         lists_modules: input.bundle_options.metafile,
-        // An obfuscated executable shows no name.
         minifies_identifiers: input.bundle_options.minify_identifiers
-            && !input.bundle_options.keep_names
-            && !input.aot.hides_names(),
+            && !input.bundle_options.keep_names,
+        minifies_whitespace: input.bundle_options.minify_whitespace,
     })
 }
 
@@ -91,7 +90,7 @@ fn report_unsupported_options(options: &BundleOptions<'_>, log: &Log) -> bool {
         hot_module_reloading, ignore_module_resolution_errors, disable_transpilation, repl_mode,
         react_compiler_parse_test_pragmas,
         loaders: _, jsx: _, react_compiler: _, react_compiler_filter: _, root_dir: _, preserve_symlinks: _,
-        tsconfig_override: _, main_fields: _, transform_options: _, external: _, packages: _,
+        tsconfig_override: _, main_fields: _, transform_options: _, cli_args: _, external: _, packages: _,
         extension_order: _, main_field_extension_order: _, no_macros: _, custom_conditions: _,
         entry_naming: _, compile_entry_point_name: _, force_node_env: _,
         emit_decorator_metadata: _, experimental_decorators: _, use_define_for_class_fields: _,
@@ -337,14 +336,12 @@ pub(crate) fn in_memory_files_by_path<'f>(
     let working_directory = from_native(working_directory);
     let mut files: Vec<_> = file_map.map.iter().collect();
     files.shared_sort_unstable_by(|a, b| a.0[..].cmp(&b.0[..]));
-    (files.into_iter())
-        .map(|(key, contents)| {
-            (
-                in_memory_path(&working_directory, key),
-                (&key[..], &contents[..]),
-            )
-        })
-        .collect()
+    let mut by_path = BTreeMap::new();
+    for (key, contents) in files {
+        let path = in_memory_path(&working_directory, key);
+        by_path.insert(path, (&key[..], &contents[..]));
+    }
+    by_path
 }
 
 // Unlike elsewhere in this file, `working_directory` is in the checker's format.

@@ -35,7 +35,7 @@ $ sudo pacman -S base-devel cmake git go libiconv libtool make pkg-config python
 ```
 
 ```bash#Fedora
-$ sudo dnf install clang23 llvm23 lld23 cmake git golang libtool pkg-config ruby libatomic-static libstdc++-static sed unzip which libicu-devel 'perl(Math::BigInt)'
+$ sudo dnf install clang23 llvm23 lld23 cmake git golang libtool pkg-config ruby libatomic-static libstdc++-static sed unzip which libicu-devel
 ```
 
 ```bash#openSUSE Tumbleweed
@@ -282,7 +282,7 @@ $ bun sync-webkit-source
 $ bun run build:local
 ```
 
-`bun run build:local` compiles JSC in the same build graph as Bun itself (no separate CMake build), so one command builds both, and on subsequent runs only what a changed WebKit source affects is rebuilt. JSC's code generators need `ruby`, `python3` and `perl` in your `PATH`. To keep the clone somewhere else, or share one between worktrees, set `BUN_WEBKIT_PATH` to it. `bun run build:local --target=jsc` builds the `jsc` shell at `./build/debug-local/jsc`.
+`bun run build:local` compiles JSC in the same build graph as Bun itself (no separate CMake build), so one command builds both, and on subsequent runs only what a changed WebKit source affects is rebuilt. JSC's code generators need `ruby`, `python3` and `perl` in your `PATH` (on Fedora, also the package `perl(Math::BigInt)`). To keep the clone somewhere else, or share one between worktrees, set `BUN_WEBKIT_PATH` to it. `bun run build:local --target=jsc` builds the `jsc` shell at `./build/debug-local/jsc`.
 
 The build output goes to `./build/debug-local` (instead of `./build/debug`), so you'll need to update a couple of places:
 
@@ -347,6 +347,14 @@ If you see this error when compiling, run:
 
 ```bash
 $ xcode-select --install
+```
+
+### macOS release builds download an SDK
+
+A release build links with WebKit's LLVM bitcode, which names the macOS SDK it was compiled against. If your SDK is newer, the build downloads that version from Apple once (about 60 MB, needs `xz`), because the link warns wherever the two versions meet. To use your own:
+
+```bash
+$ export MACOS_SDK_PATH=$(xcrun --show-sdk-path)
 ```
 
 ### Cannot find `libatomic.a`

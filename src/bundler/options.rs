@@ -672,10 +672,12 @@ impl ESMConditions {
         let mut require_condition_map = ConditionsMap::default();
         let mut style_condition_map = ConditionsMap::default();
 
-        let addon_extra = if allow_addons { 1 } else { 0 };
-        default_condition_amp.reserve(defaults.len() + 2 + addon_extra + conditions.len());
-        import_condition_map.reserve(defaults.len() + 2 + addon_extra + conditions.len());
-        require_condition_map.reserve(defaults.len() + 2 + addon_extra + conditions.len());
+        // "module-sync" goes with "node": the file is an ES module that `require()` can load.
+        let module_sync = defaults.contains(&b"node".as_slice());
+        let extra = usize::from(allow_addons) + usize::from(module_sync);
+        default_condition_amp.reserve(defaults.len() + 2 + extra + conditions.len());
+        import_condition_map.reserve(defaults.len() + 2 + extra + conditions.len());
+        require_condition_map.reserve(defaults.len() + 2 + extra + conditions.len());
         style_condition_map.reserve(defaults.len() + 2 + conditions.len());
 
         import_condition_map.insert(b"import".as_slice(), ());
@@ -693,6 +695,12 @@ impl ESMConditions {
             import_condition_map.insert(*default, ());
             require_condition_map.insert(*default, ());
             style_condition_map.insert(*default, ());
+        }
+
+        if module_sync {
+            default_condition_amp.insert(b"module-sync".as_slice(), ());
+            import_condition_map.insert(b"module-sync".as_slice(), ());
+            require_condition_map.insert(b"module-sync".as_slice(), ());
         }
 
         if allow_addons {
@@ -1210,6 +1218,8 @@ pub struct BundleOptions<'a> {
     /// pointer-clone instead of a deep clone of the (large) struct —
     /// workers never mutate it.
     pub transform_options: std::sync::Arc<api::TransformOptions>,
+    /// `None` if `transform_options` are the command's arguments.
+    pub cli_args: Option<std::sync::Arc<api::TransformOptions>>,
     pub(crate) polyfill_node_globals: bool,
     pub transform_only: bool,
     pub load_tsconfig_json: bool,
@@ -1457,6 +1467,7 @@ impl<'a> BundleOptions<'a> {
             defines_loaded: self.defines_loaded,
             env: self.env.clone(),
             transform_options: std::sync::Arc::clone(&self.transform_options),
+            cli_args: self.cli_args.clone(),
             polyfill_node_globals: self.polyfill_node_globals,
             transform_only: self.transform_only,
             load_tsconfig_json: self.load_tsconfig_json,
@@ -1606,6 +1617,11 @@ impl<'a> BundleOptions<'a> {
         self.loaders.get(ext).copied().unwrap_or(Loader::File)
     }
 
+    /// `ContextData::args` of the command that started the process.
+    pub fn cli_args(&self) -> &std::sync::Arc<api::TransformOptions> {
+        self.cli_args.as_ref().unwrap_or(&self.transform_options)
+    }
+
     pub(crate) fn from_api(
         log: &bun_ast::Log,
         transform: api::TransformOptions,
@@ -1642,6 +1658,7 @@ impl<'a> BundleOptions<'a> {
             out_extensions: StringHashMap::default(), // filled below
             env: Env::default(),
             transform_options: std::sync::Arc::clone(&transform),
+            cli_args: None,
             css_chunking: false,
             min_chunk_size: None,
             fold_chunks: true,
@@ -1791,8 +1808,9 @@ impl<'a> BundleOptions<'a> {
         {
             // conditions:
             // 1. defaults
-            // 2. node-addons
-            // 3. user conditions
+            // 2. module-sync
+            // 3. node-addons
+            // 4. user conditions
             opts.conditions = ESMConditions::init(
                 Target::default_conditions_map()[opts.target],
                 transform.allow_addons.unwrap_or(true),

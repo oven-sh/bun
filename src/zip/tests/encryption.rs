@@ -2,7 +2,7 @@
 
 use std::slice::{from_raw_parts, from_raw_parts_mut};
 
-use bun_zip::{Checksum, Contents, Encryption, Kind, Problem, Reader, method};
+use bun_zip::{Checksum, Contents, Encryption, Problem, Reader, method};
 
 use crate::build::*;
 use crate::contents::{each_method, in_pieces};
@@ -126,8 +126,7 @@ macro_rules! returns {
 }
 
 returns! {
-    0: CRYPTO_library_init ERR_clear_error ERR_load_BIO_strings OpenSSL_add_all_algorithms SSL_load_error_strings
-        mi_free mi_malloc mi_realloc mi_usable_size;
+    0: CRYPTO_library_init ERR_clear_error ERR_load_BIO_strings OpenSSL_add_all_algorithms SSL_load_error_strings;
     1: SSL_library_init;
     // An `&EVP_MD` is pointer-aligned.
     8: EVP_sha1;
@@ -259,7 +258,7 @@ fn what_is_behind_the_stream_is_authenticated() {
         let read = in_pieces(&mut reader, &Sparse::<601>::of(&bytes), contents, 1000);
         assert_eq!(
             read.map_err(Failure::problem),
-            Err(Problem::WrongAuthenticationCode)
+            Err(Problem::DamagedOrWrongPassword)
         );
     }
 }
@@ -283,8 +282,7 @@ fn any_change_shows() {
             assert_eq!(out, b"-");
             match error.problem {
                 Problem::WrongPassword => assert!(at < contents.offset as usize),
-                Problem::DamagedOrWrongPassword => assert!(!is_authenticated),
-                problem => assert!(is_authenticated && problem.kind() == Kind::CorruptEntry),
+                problem => assert_eq!(problem, Problem::DamagedOrWrongPassword),
             }
         }
         assert!(in_pieces(&mut reader, &bytes[..], contents, 10).unwrap() == text);

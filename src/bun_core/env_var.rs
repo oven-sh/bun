@@ -214,8 +214,8 @@ new!(pub NODE_DISABLE_COMPILE_CACHE: string, "NODE_DISABLE_COMPILE_CACHE", {});
 // Set by `bunx` for the `bun add` it spawns, to the directory that `bun add` installs into.
 // A command that inherits it but runs in any other directory ignores it.
 new!(pub BUN_INTERNAL_BUNX_INSTALL: string, "BUN_INTERNAL_BUNX_INSTALL", {});
-// Set by `bun run` for a script named `check`, `lint` or `format`: the packages whose script of that
-// name is running. In those, `bun check` is the type checker and not the script again.
+// Set by `bun run`: the scripts that are running. In a package whose script `check` is one of them,
+// `bun check` is the type checker and not the script again.
 new!(pub BUN_INTERNAL_SCRIPTS_OF_COMMANDS: string, "BUN_INTERNAL_SCRIPTS_OF_COMMANDS", {});
 // What a Bun that has `bun check` and not the other two sets in its place. Only read.
 new!(pub BUN_INTERNAL_CHECK_SCRIPTS: string, "BUN_INTERNAL_CHECK_SCRIPTS", {});

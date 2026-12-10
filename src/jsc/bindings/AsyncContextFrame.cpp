@@ -151,12 +151,9 @@ extern "C" JSC::EncodedJSValue AsyncContextFrame__callbackOf(JSC::EncodedJSValue
     return stored;
 }
 
-extern "C" JSC::EncodedJSValue AsyncContextFrame__withoutStores(JSGlobalObject* globalObject, JSC::EncodedJSValue stored)
+static NEVER_INLINE JSC::EncodedJSValue withoutStoresIfFrame(JSGlobalObject* globalObject, JSC::EncodedJSValue stored)
 {
-    JSValue value = JSValue::decode(stored);
-    if (!value.isCell() || value.asCell()->type() == JSFunctionType) [[likely]]
-        return stored;
-    auto* wrapper = dynamicDowncast<AsyncContextFrame>(value);
+    auto* wrapper = dynamicDowncast<AsyncContextFrame>(JSValue::decode(stored));
     if (!wrapper)
         return stored;
     auto* global = defaultGlobalObject(globalObject);
@@ -164,6 +161,14 @@ extern "C" JSC::EncodedJSValue AsyncContextFrame__withoutStores(JSGlobalObject* 
     if (graphFrame.isUndefined())
         return JSValue::encode(wrapper->callback.get());
     return JSValue::encode(AsyncContextFrame::create(global->vm(), global->AsyncContextFrameStructure(), wrapper->callback.get(), graphFrame));
+}
+
+extern "C" JSC::EncodedJSValue AsyncContextFrame__withoutStores(JSGlobalObject* globalObject, JSC::EncodedJSValue stored)
+{
+    JSValue value = JSValue::decode(stored);
+    if (!value.isCell() || value.asCell()->type() == JSFunctionType || value.asCell()->type() == JSPromiseType) [[likely]]
+        return stored;
+    return withoutStoresIfFrame(globalObject, stored);
 }
 
 extern "C" JSC::EncodedJSValue AsyncContextFrame__withCurrentStores(JSGlobalObject* globalObject, JSC::EncodedJSValue stored)

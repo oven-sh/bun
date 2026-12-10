@@ -1055,7 +1055,15 @@ impl EventLoop {
         unsafe { &*self.native_immediates.as_ptr() }.len()
     }
 
+    #[inline(always)]
     fn run_native_immediates(&self, vm: &VirtualMachine) {
+        if self.native_immediate_count() != 0 {
+            self.run_queued_native_immediates(vm);
+        }
+    }
+
+    #[inline(never)]
+    fn run_queued_native_immediates(&self, vm: &VirtualMachine) {
         // SAFETY: the borrow ends before the callback runs.
         while let Some(callback) = unsafe { &mut *self.native_immediates.as_ptr() }.pop_front() {
             let context = crate::ContextId::NONE;

@@ -245,8 +245,14 @@ export function getStdinStream(
   // Both in one tick, as in the stream layer: when 'error' throws because nothing listens, no 'close' listener runs after it. Node exits there.
   function emitErrorAndClose(err) {
     const state = stream._readableState;
-    state.errorEmitted = true;
-    stream.emit("error", err);
+    // The stream layer read process.nextTick when it loaded. When the program replaced it since, the layer's tick came first.
+    if (!state.errorEmitted) {
+      state.errorEmitted = true;
+      stream.emit("error", err);
+    } else if (!state.closeEmitted) {
+      // That tick threw.
+      return;
+    }
     state.closeEmitted = true;
     stream.emit("close", true);
   }

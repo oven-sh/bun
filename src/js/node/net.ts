@@ -1916,7 +1916,7 @@ function Socket(options?): void {
 
   this[kSetNoDelay] = Boolean(noDelay);
   this[kSetKeepAlive] = Boolean(keepAlive);
-  this[kSetKeepAliveInitialDelay] = ~~(keepAliveInitialDelay / 1000);
+  this[kSetKeepAliveInitialDelay] = keepAliveInitialDelay === undefined ? 0 : ~~(keepAliveInitialDelay / 1000);
 
   this[khandlers] = SocketHandlers;
   this[kDestroyOnRead] = false;

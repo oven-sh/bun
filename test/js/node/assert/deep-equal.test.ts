@@ -1234,6 +1234,16 @@ describe("util.isDeepStrictEqual", () => {
   });
 });
 
+test("a Symbol.toStringTag getter that replaces the one of typed arrays runs", () => {
+  class Tagged extends Uint8Array {
+    get [Symbol.toStringTag](): never {
+      throw new Error("from the getter");
+    }
+  }
+  expect(() => assert.deepEqual(new Tagged(1), new Tagged(1))).toThrow("from the getter");
+  expect(() => assert.deepStrictEqual(new Tagged(1), new Tagged(1))).toThrow("from the getter");
+});
+
 describe("detached ArrayBuffer", () => {
   function detached() {
     const buf = new ArrayBuffer(4);

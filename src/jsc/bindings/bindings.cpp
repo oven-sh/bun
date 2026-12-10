@@ -1357,6 +1357,23 @@ static NEVER_INLINE bool isErrorForNode(JSC::JSGlobalObject* globalObject, JSObj
     return object->type() == ErrorInstanceType || JSObject::defaultHasInstance(globalObject, object, globalObject->errorPrototype());
 }
 
+namespace JSC {
+JSC_DECLARE_HOST_FUNCTION(typedArrayViewProtoGetterFuncToStringTag);
+}
+
+// The engine does not cache a tag that comes from a getter, and making two costs more than comparing short arrays.
+static NEVER_INLINE bool shareBuiltInTypedArrayTag(JSC::JSGlobalObject* globalObject, JSObject* typedArray, JSObject* other)
+{
+    if (typedArray->structureID() != other->structureID() || typedArray->structure()->cachedSpecialProperty(CachedSpecialPropertyKey::ToStringTag))
+        return false;
+    VM& vm = globalObject->vm();
+    PropertySlot slot(typedArray, PropertySlot::InternalMethodType::VMInquiry, &vm);
+    if (!typedArray->getPropertySlot(globalObject, vm.propertyNames->toStringTagSymbol, slot) || !slot.isAccessor() || slot.slotBase() == typedArray)
+        return false;
+    auto* getter = dynamicDowncast<JSFunction>(slot.getterSetter()->getter());
+    return getter && getter->isHostFunction() && getter->nativeFunction() == toTagged(typedArrayViewProtoGetterFuncToStringTag);
+}
+
 // node's wellKnownConstructors set (lib/internal/util/comparisons.js), matched for any realm.
 static bool isWellKnownConstructor(JSValue value)
 {
@@ -1593,9 +1610,11 @@ bool Bun__deepEquals(JSC::JSGlobalObject* globalObject, JSValue v1, JSValue v2, 
                     }
                 }
             }
-            JSString* tag1 = objectPrototypeToString(globalObject, protoCheck1);
+            bool haveBuiltInTag = isTypedArrayType(c1->type()) && shareBuiltInTypedArrayTag(globalObject, protoCheck1, protoCheck2);
             RETURN_IF_EXCEPTION(scope, false);
-            JSString* tag2 = objectPrototypeToString(globalObject, protoCheck2);
+            JSString* tag1 = haveBuiltInTag ? nullptr : objectPrototypeToString(globalObject, protoCheck1);
+            RETURN_IF_EXCEPTION(scope, false);
+            JSString* tag2 = haveBuiltInTag ? nullptr : objectPrototypeToString(globalObject, protoCheck2);
             RETURN_IF_EXCEPTION(scope, false);
             if (tag1 != tag2) {
                 bool sameTag = tag1->equal(globalObject, tag2);

@@ -187,8 +187,18 @@ impl Tu {
     }
     #[cold]
     pub(crate) fn note_declaration_of_builtin(&mut self, id: u32) {
-        if self.is_builtin(id) {
-            let before = self.idents[id].sym;
+        const EVERYWHERE: [&str; 4] = ["builtin_", "sync_", "atomic_", "c11_"];
+        // GCC has these in its headers.
+        const OFF_LINUX: [&str; 15] = [
+            "crc32", "rbit", "nop", "yield", "wf", "sev", "clrex", "dmb", "dsb", "isb", "prefetch",
+            "lzcnt", "rdtsc", "read", "write",
+        ];
+        let (before, rest) = (self.idents[id].sym, &self.name(id)[2..]);
+        let begins_with = |all: &[&str]| all.iter().any(|it| rest.starts_with(it.as_bytes()));
+        let may_be = self.syms[before].kind == SY_BUILTIN
+            || begins_with(&EVERYWHERE)
+            || (!self.g.options.target.is_linux() && begins_with(&OFF_LINUX));
+        if may_be && self.is_builtin(id) {
             self.declared_builtins.entry(id).or_insert(before);
         }
     }

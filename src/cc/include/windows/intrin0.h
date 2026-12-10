@@ -209,7 +209,7 @@ __forceinline double _CopyDoubleFromInt64(long long __v) { return __builtin_bit_
 __forceinline float _CopyFloatFromInt32(int __v) { return __builtin_bit_cast(float, __v); }
 __forceinline int _CopyInt32FromFloat(float __v) { return __builtin_bit_cast(int, __v); }
 __forceinline long long _CopyInt64FromDouble(double __v) { return __builtin_bit_cast(long long, __v); }
-#define __bun_cc_parts_of_register(r) "n"(2 | (r) >> 14 & 1), "n"((r) >> 11 & 7), "n"((r) >> 7 & 15), "n"((r) >> 3 & 15), "n"((r) & 7)
+#define __bun_cc_parts_of_register(r) "in"(2 | (r) >> 14 & 1), "in"((r) >> 11 & 7), "in"((r) >> 7 & 15), "in"((r) >> 3 & 15), "in"((r) & 7)
 __forceinline long long _ReadStatusReg(int __r)
 {
     long long __v;

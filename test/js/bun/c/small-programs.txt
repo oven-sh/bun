@@ -45,7 +45,7 @@ int main(void) { printf("%x ", x.f[2].b); x.f[2].b = 7; printf("%x %d\n", after,
 #include <stdio.h>
 enum { A = 1, B = 7 };
 __attribute__((noinline)) int g(void) { static int n = sizeof(enum { A = 5 }); return n * 100 + A; }
-__attribute__((noinline)) int h(void) { static int a = sizeof(({ static long y = 9; y; })); static int b = 3; return a * 100 + b; }
+__attribute__((noinline)) int h(void) { static int a = sizeof(({ static long long y = 9; y; })); static int b = 3; return a * 100 + b; }
 int p(enum { X, B } e) { return B; }
 #ifdef DIES
 __attribute__((noinline)) int f(void) { static int n = sizeof(struct T { int a, b; }); struct T t = {1, 2}; return n + t.b; }
@@ -1935,3 +1935,15 @@ int main(void) { __atomic_exchange(&x, &v, &v, 5); printf("%lld %lld\n", x.c, v.
 __asm__(".data\n.balign 4\n.globl both, _both\nboth: _both: .long 7\n.text\n");
 extern int both;
 int main(void) { printf("%d\n", both); }
+//// linux: functions named like those in the headers of GCC
+//// 1 1 7 5
+#include <stdio.h>
+int __pause(void), __nop(void), __rold(int, int), __clz(int);
+int main(void) { printf("%d %d %d %d\n", __pause(), __nop(), __rold(3, 4), __clz(5)); }
+int a(void) { return 1; }
+int b(int x, int y) { return x + y; }
+int c(int x) { return x; }
+int __pause(void) __attribute__((alias("a")));
+int __nop(void) __attribute__((alias("a")));
+int __rold(int, int) __attribute__((alias("b")));
+int __clz(int) __attribute__((alias("c")));

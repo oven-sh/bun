@@ -278,7 +278,10 @@ impl Tu {
         let is_wrapper = b.state & B_INLINE != 0
             && b.bytes <= MOST_BYTES_OF_WRAPPER
             && b.dir < self.g.first_system_dir;
-        let may_have_to = (fl & SF_ALWAYS_INLINE != 0 || is_wrapper) && self.may_need_constants();
+        let is_own = |it: &Vec<u8>| it.starts_with(crate::pp::OWN_HEADERS);
+        let may_have_to = (fl & SF_ALWAYS_INLINE != 0 || is_wrapper)
+            && (self.g.include_dirs.get(b.dir as usize).is_some_and(is_own)
+                || self.may_need_constants());
         let before = self.f.flags;
         if fl & SF_ALWAYS_INLINE != 0 && o.counts {
             self.f.flags |= FN_PUTS_OFF;

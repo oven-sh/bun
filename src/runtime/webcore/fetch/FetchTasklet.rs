@@ -1994,6 +1994,9 @@ impl FetchTasklet {
         }
         let global_this = self.global_this;
         let wrapper = response.clone().wrap(&global_this);
+        if jsc::js_threads::enabled() {
+            crate::dispatch::fold(Response::cache_head(&wrapper, &global_this));
+        }
         let response_js = wrapper.to_js();
         response_js.ensure_still_alive();
         self.response = jsc::Weak::<FetchTasklet>::create(

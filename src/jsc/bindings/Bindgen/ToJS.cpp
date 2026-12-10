@@ -72,8 +72,11 @@ EncodedJSValue createBoundFunctionReplacement(JSGlobalObject* globalObject, unsi
 {
     VM& vm = getVM(globalObject);
     auto& cached = uncheckedDowncast<Zig::GlobalObject>(globalObject)->m_bindgenAdditions.m_boundFunctionReplacementStructure;
-    if (!cached)
-        cached.set(vm, globalObject, BoundFunctionReplacement::createStructure(vm, globalObject));
+    if (!cached) {
+        Structure* structure = BoundFunctionReplacement::createStructure(vm, globalObject);
+        publicationFence();
+        cached.set(vm, globalObject, structure);
+    }
     NativeExecutable* executable = vm.getHostFunction(function, ImplementationVisibility::Public, NoIntrinsic, callHostFunctionAsConstructor, nullptr, length, name);
     return JSValue::encode(BoundFunctionReplacement::create(vm, globalObject, cached.get(), executable));
 }
@@ -87,6 +90,7 @@ static NEVER_INLINE Structure* createReturnedDictionaryStructure(VM& vm, Zig::Gl
         structure = Structure::addPropertyTransition(vm, structure, memberNames[i], 0, offset);
         RELEASE_ASSERT(offset == static_cast<PropertyOffset>(i));
     }
+    publicationFence();
     cached.set(vm, globalObject, structure);
     return structure;
 }

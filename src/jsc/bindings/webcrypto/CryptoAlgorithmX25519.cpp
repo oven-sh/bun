@@ -23,7 +23,7 @@
 #if ENABLE(WEB_CRYPTO)
 
 #include "CryptoKeyOKP.h"
-#include "ScriptExecutionContext.h"
+#include "GeneratedDomContext.h"
 #include <openssl/curve25519.h>
 #include <wtf/CryptographicUtilities.h>
 

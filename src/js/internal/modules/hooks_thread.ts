@@ -416,7 +416,7 @@ function start(loaders: string[]) {
   }
   const lock = new Int32Array(new SharedArrayBuffer(4));
   const { port1: port, port2 } = new MessageChannel();
-  const WebWorker = $cpp("Worker.cpp", "createNodeWorkerConstructor") as any;
+  const WebWorker = $bindgen("Worker.bind.ts", "nodeWorkerConstructor") as any;
   const token = {} as { $isModuleHooksThread: boolean };
   $putByIdDirectPrivate(token, "isModuleHooksThread", true);
   const worker = new WebWorker(

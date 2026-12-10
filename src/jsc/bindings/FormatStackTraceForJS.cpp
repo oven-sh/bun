@@ -2,7 +2,7 @@
 
 #include "FormatStackTraceForJS.h"
 #include "ZigGlobalObject.h"
-#include "JSDOMException.h"
+#include "DOMExceptionBinding.h"
 #include "helpers.h"
 
 #include "JavaScriptCore/ArgList.h"

@@ -3497,6 +3497,7 @@ impl<'a> Resolver<'a> {
                 return Err(err.into());
             }
         };
+        let close_dir = bun_sys::CloseOnDrop::new(open_dir);
 
         if let Some(cached_entry) = rfs!().entries.at_index(cached_dir_entry_result.index) {
             if let Fs::file_system::real_fs::EntriesOption::Entries(entries) = cached_entry {
@@ -3553,7 +3554,7 @@ impl<'a> Resolver<'a> {
             }
 
             if self.store_fd {
-                new_entry.fd = open_dir;
+                new_entry.fd = close_dir.into_raw();
             }
             // NOTE: see `dir_info_cached_maybe_log` — `DirEntry.data` holds a `NonNull`,
             // so a zeroed slot is UB; box `new_entry` directly for the fresh case.

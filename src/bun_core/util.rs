@@ -3428,6 +3428,14 @@ pub fn argv() -> Argv {
     Argv(argv_view())
 }
 
+/// Empty until the first `argv()` has returned. For the crash handler, which may have interrupted that call.
+pub fn argv_if_initialized() -> Argv {
+    match ARGV.load(core::sync::atomic::Ordering::Acquire).is_null() {
+        true => Argv(&[]),
+        false => argv(),
+    }
+}
+
 // ─── BUN_OPTIONS argv injection ──────────────────────────────────────────────
 /// Number of arguments injected into `argv` by the `BUN_OPTIONS` environment
 /// variable. Set once during single-threaded startup (`init_argv`).

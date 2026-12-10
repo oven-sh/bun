@@ -1,7 +1,7 @@
 //! Gives the system the free parts of an idle thread's pages.
 
 use core::sync::atomic::AtomicUsize;
-use core::sync::atomic::Ordering::Relaxed;
+use core::sync::atomic::Ordering::{Relaxed, SeqCst};
 
 use crate::arena::Home;
 use crate::cell::Plain;
@@ -36,6 +36,8 @@ struct Sweep {
     thread: &'static Thread,
     /// Leaves the slabs that were allocated from in this epoch, too.
     is_busy: bool,
+    /// Otherwise nobody reads the thread's inbox while it sleeps.
+    is_parked: bool,
     ends_epoch: bool,
     left_something: bool,
 }
@@ -46,6 +48,7 @@ pub(crate) fn run(thread: &'static Thread, is_busy: bool, should_stop: &dyn Fn()
     let mut sweep = Sweep {
         thread,
         is_busy,
+        is_parked: !core::ptr::eq(thread, os::tls::get()),
         ends_epoch: now >= thread.next_epoch_at.get(),
         left_something: false,
     };
@@ -57,7 +60,7 @@ pub(crate) fn run(thread: &'static Thread, is_busy: bool, should_stop: &dyn Fn()
         shard.retire_cursors();
         let pages = shard.pages_to_sweep().take_while(|_| !should_stop());
         pages.for_each(|page| sweep.page(shard, page));
-        let is_due = |page: &Page| has_changed(page) && !sweep.keeps_orphan(page);
+        let is_due = |page: &Page| !sweep.keeps_orphan(page);
         orphans::for_each(shard.heap(), should_stop, is_due, punch_holes);
     }
     thread.spares.release_all();
@@ -85,13 +88,14 @@ fn count_epoch(thread: &Thread) {
 }
 
 fn has_changed(page: &Page) -> bool {
-    !page.is_swept.get() || page.has_remote.get()
+    !page.is_swept.get() || page.has_remote.load(SeqCst)
 }
 
 /// For a page that the caller holds, or that is in a shard of the thread being swept.
 #[expect(unsafe_code)]
 fn punch_holes(page: &'static Page) {
-    page.is_swept.set(true);
+    // A remote free either sees this, or is seen by whoever reads `has_remote` after it.
+    page.is_swept.store(true, SeqCst);
     if Opt::PurgeHoles.is_on() && Opt::PurgeDelay.get() >= 0 {
         // SAFETY: only its thread or its holder allocates in a page or releases it.
         unsafe { page.punch_holes() };
@@ -100,17 +104,20 @@ fn punch_holes(page: &'static Page) {
 
 impl Sweep {
     fn page(&mut self, shard: &Shard, page: &'static Page) {
-        if !has_changed(page) || self.keeps(page) {
+        let must_leave = !self.is_parked && page.destination().is_some();
+        if !must_leave && (!has_changed(page) || self.keeps(page)) {
             return;
         }
-        if page.destination().is_none_or(|it| it.0 == List::FULL) {
+        if must_leave || page.destination().is_none_or(|it| it.0 == List::FULL) {
             return orphans::abandon_for_now(shard.remove(page), self.thread.number.get());
         }
         punch_holes(page);
         // The next local free files the page, which clears `is_swept`.
         page.countdown().set(1);
-        if page.has_remote.get() {
+        if page.has_remote.load(SeqCst) {
+            // This clears it too, and a remote free in a slab only asks for another sweep while it is set.
             shard.file(page);
+            self.left_something = true;
         }
     }
 

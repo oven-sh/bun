@@ -683,6 +683,7 @@ export const notCalled: Record<string, string> = {
     ofOneModule("internal/util/inspect"),
   "native:NewCppFunction:UtilInspect.cpp:jsFunctionPreviewEntries": ofOneModule("internal/util/inspect"),
   "native:NewCppFunction:WebLocks.cpp:jsFunctionWebLocksQuery": ofOneModule("internal/locks"),
+  "native:Bindgen:WebSocket.bind.ts:remoteAddress": ofOneModule("ws"),
   "native:Bindgen:ffi.bind.ts:linkLibrary": ofOneModule("bun:ffi"),
   "native:Bindgen:ffi.bind.ts:openLibrary": ofOneModule("bun:ffi"),
   "native:Bindgen:ffi.bind.ts:printSource": ofOneModule("bun:ffi"),

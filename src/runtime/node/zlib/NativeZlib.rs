@@ -182,7 +182,11 @@ pub(crate) use _impl::NativeZlib;
 
 enum State {
     Deflate(Box<Deflater>),
-    Inflate(Box<Inflater>),
+    Inflate {
+        inflater: Box<Inflater>,
+        /// `options.rejectGarbageAfterEnd`: what follows a gzip member stays in the input, and `zlib.ts` refuses it.
+        reject_garbage_after_end: bool,
+    },
 }
 
 /// Input for a deflater, until it is worth the way to another thread.
@@ -232,8 +236,6 @@ pub(crate) struct Context {
     level: c_int,
     /// With a smaller one, it depends on the room that a call has how far back a match may reach.
     has_largest_window: bool,
-    /// `options.rejectGarbageAfterEnd`: what follows a gzip member stays in the input, and `zlib.ts` refuses it.
-    reject_garbage_after_end: bool,
     dictionary: Vec<u8>,
     put_aside: PutAside,
     max_put_aside: usize,
@@ -275,7 +277,6 @@ impl Context {
             flush: Flush::None,
             level: 0,
             has_largest_window: false,
-            reject_garbage_after_end: false,
             dictionary: Vec::new(),
             put_aside: PutAside::default(),
             max_put_aside: 0,
@@ -301,7 +302,6 @@ impl Context {
         self.has_emitted_part_of_member = false;
         self.max_put_aside = 1 << window_bits.min(mem_level.saturating_add(7)).clamp(0, 15);
         self.dictionary = dictionary.to_vec();
-        self.reject_garbage_after_end = reject_garbage_after_end;
 
         let window_bits = match self.mode {
             GZIP | GUNZIP => window_bits.saturating_add(16),
@@ -328,7 +328,10 @@ impl Context {
                 };
                 State::Deflate(Deflater::new(container, options)?)
             }
-            _ => State::Inflate(Box::new(Inflater::from_zlib_window_bits(window_bits)?)),
+            _ => State::Inflate {
+                inflater: Box::new(Inflater::from_zlib_window_bits(window_bits)?),
+                reject_garbage_after_end,
+            },
         });
 
         match self.set_dictionary() {
@@ -352,7 +355,7 @@ impl Context {
             (DEFLATE | DEFLATERAW, Some(State::Deflate(deflater))) => {
                 deflater.set_dictionary(&self.dictionary)
             }
-            (INFLATERAW, Some(State::Inflate(inflater))) => {
+            (INFLATERAW, Some(State::Inflate { inflater, .. })) => {
                 inflater.set_dictionary(&self.dictionary)
             }
             _ => Ok(()),
@@ -407,7 +410,7 @@ impl Context {
     fn step(&mut self, input: &mut &[u8], mut out: BorrowedCursor<'_, u8>) -> Result<(), Error> {
         const Z_NEED_DICT: c_int = 2;
         let failed = |error| zlib_error(error, "Zlib error");
-        let inflater = match &mut self.state {
+        let (inflater, reject_garbage_after_end) = match &mut self.state {
             None => return Err(failed(bun_zlib::Error::Internal)),
             Some(State::Deflate(deflater)) => {
                 let written = out.written();
@@ -423,7 +426,10 @@ impl Context {
                 }
                 return status.map(drop).map_err(failed);
             }
-            Some(State::Inflate(inflater)) => inflater,
+            Some(State::Inflate {
+                inflater,
+                reject_garbage_after_end,
+            }) => (inflater, *reject_garbage_after_end),
         };
         let mut gives_dictionary = self.mode != NodeMode::INFLATERAW;
         loop {
@@ -451,7 +457,7 @@ impl Context {
                 // Another member of the archive, or trailing garbage. Trailing zero bytes are padding.
                 inflate::Status::StreamEnd
                     if self.mode == NodeMode::GUNZIP
-                        && !self.reject_garbage_after_end
+                        && !reject_garbage_after_end
                         && input.first().is_some_and(|&byte| byte != 0) =>
                 {
                     inflater.reset();
@@ -528,7 +534,7 @@ impl CompressionContext for Context {
                 Ok(()) => Ok(0),
                 Err(error) => Err(zlib_error(error, "Zlib error")),
             }),
-            State::Inflate(inflater) => {
+            State::Inflate { inflater, .. } => {
                 let left = inflate_all(inflater, input, out, max, is_gzip, &self.dictionary);
                 if left.is_none() {
                     inflater.reset();
@@ -581,7 +587,7 @@ impl CompressionContext for Context {
         match (self.mode, &mut self.state) {
             (NodeMode::UNZIP, _) => {}
             (_, Some(State::Deflate(deflater))) => deflater.reset(),
-            (_, Some(State::Inflate(inflater))) => inflater.reset(),
+            (_, Some(State::Inflate { inflater, .. })) => inflater.reset(),
             (_, None) => {
                 return Err(zlib_error(
                     bun_zlib::Error::Internal,

@@ -271,7 +271,7 @@ static NEVER_INLINE JSC::JSValue generateInternalModuleFromText(JSC::JSGlobalObj
 
     // A builtin module is the realm's, whichever script is first to load it: what its top level
     // makes (an http Agent, say) is not the Bun.ModuleGraph's that happened to need it first.
-    Bun::ModuleGraphContextScope realmContext(*defaultGlobalObject(globalObject)->scriptExecutionContext());
+    Bun::ModuleGraphContextScope realmContext(defaultGlobalObject(globalObject));
     JSC::MarkedArgumentBuffer argList;
     JSValue result = JSC::profiledCall(
         globalObject,
@@ -324,7 +324,7 @@ JSC::JSValue generateInternalModule(JSC::JSGlobalObject* globalObject, JSC::VM& 
 #if ENABLE(AOT)
     // The JavaScript of a module stays when its feature is removed. Its native functions throw.
     if (vm.hasCompiledCode() && JSC::AOT::hasBuiltinModule(globalObject, id)) {
-        Bun::ModuleGraphContextScope realmContext(*defaultGlobalObject(globalObject)->scriptExecutionContext());
+        Bun::ModuleGraphContextScope realmContext(defaultGlobalObject(globalObject));
         return JSC::AOT::evaluateBuiltinModule(globalObject, id);
     }
 #endif

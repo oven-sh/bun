@@ -841,22 +841,10 @@ function listenersController() {
   };
 }
 
-const getEventListenersForEventTarget = $newCppFunction(
-  "JSEventTargetNode.cpp",
-  "jsFunctionNodeEventsGetEventListeners",
-  1,
-);
+const getEventListenersForEventTarget = $bindgen("EventTarget.bind.ts", "getEventListeners");
 
-const getMaxListenersOfEventTarget = $newCppFunction(
-  "JSEventTargetNode.cpp",
-  "jsFunctionEventTargetGetMaxListeners",
-  1,
-);
-const setMaxListenersOfEventTarget = $newCppFunction(
-  "JSEventTargetNode.cpp",
-  "jsFunctionEventTargetSetMaxListeners",
-  2,
-);
+const getMaxListenersOfEventTarget = $bindgen("EventTarget.bind.ts", "getMaxListeners");
+const setMaxListenersOfEventTarget = $bindgen("EventTarget.bind.ts", "setMaxListeners");
 
 function getEventListeners(emitter, type) {
   if ($isCallable(emitter?.listeners)) {
@@ -887,11 +875,7 @@ function setMaxListeners(n = defaultMaxListeners, ...eventTargets) {
 }
 Object.defineProperty(setMaxListeners, "name", { __proto__: null, value: "setMaxListeners" });
 
-const jsEventTargetGetEventListenersCount = $newCppFunction(
-  "JSEventTarget.cpp",
-  "jsEventTargetGetEventListenersCount",
-  2,
-);
+const countEventListenersOfEventTarget = $bindgen("EventTarget.bind.ts", "countEventListeners");
 
 function listenerCount(emitter, type) {
   if ($isCallable(emitter.listenerCount)) {
@@ -899,7 +883,7 @@ function listenerCount(emitter, type) {
   }
 
   // EventTarget
-  const evt_count = jsEventTargetGetEventListenersCount(emitter, type);
+  const evt_count = countEventListenersOfEventTarget(emitter, type);
   if (evt_count !== undefined) return evt_count;
 
   throw $ERR_INVALID_ARG_TYPE("emitter", ["EventEmitter", "EventTarget"], emitter);

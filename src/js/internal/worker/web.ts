@@ -1,5 +1,10 @@
 // --experimental-web-worker. The Worker object, postMessage() and the events of the global scope are native.
 // https://html.spec.whatwg.org/multipage/workers.html
+const { converters, createDictionaryConverter, createEnumConverter } = require("internal/webidl");
+
+const resolveWorkerURL = $bindgen("node_util_binding.bind.ts", "resolveWorkerURL");
+const scriptOfURL = $bindgen("node_util_binding.bind.ts", "scriptOfURL");
+const workerWithoutScript = $bindgen("Worker.bind.ts", "workerWithoutScript");
 const { addEventListener, removeEventListener, dispatchEvent } = EventTarget.prototype;
 
 interface Script {
@@ -12,7 +17,32 @@ interface Script {
   name: string;
 }
 
-/** The end of `new Worker()`. As in Node.js, a Worker of node:worker_threads owns the thread. */
+/** That of its script, if this is such a worker. */
+let urlOfThread: string | undefined;
+
+/** https://html.spec.whatwg.org/multipage/workers.html#dom-worker */
+function construct(newTarget: Function, scriptURL: unknown, init: any) {
+  const named = (what: string) => ({ context: `Failed to construct 'Worker': ${what}` });
+  function option(key: string, convert: import("internal/webidl").Converter) {
+    const value = init?.[key];
+    return value === undefined ? value : convert(value, named(`${key} in Argument 2`));
+  }
+  const text = converters.DOMString(scriptURL, named("Argument 1"));
+  createDictionaryConverter([])(init, named("Argument 2"));
+  option("credentials", createEnumConverter("RequestCredentials", ["same-origin", "omit", "include"]));
+  const name = option("name", converters.DOMString) ?? "";
+  const type = option("type", createEnumConverter("WorkerType", ["classic", "module"])) ?? "classic";
+  const url = resolveWorkerURL(text, urlOfThread);
+  const isFile = url[0] === "f";
+  if (isFile) return start(newTarget, url, undefined, type, name);
+  const source = scriptOfURL(url, true);
+  if (source !== undefined) return start(newTarget, url, source, type, name);
+  const { prototype } = newTarget;
+  const worker = workerWithoutScript(url);
+  return $isObject(prototype) ? Object.setPrototypeOf(worker, prototype) : worker;
+}
+
+/** As in Node.js, a Worker of node:worker_threads owns the thread. */
 function start(newTarget: Function, url: string, source: string | undefined, type: Script["type"], name: string) {
   const filename = source === undefined ? require("node:url").fileURLToPath(url) : url;
   const script: Script = { kind: "web", filename, url, source, type, name };
@@ -30,7 +60,8 @@ function start(newTarget: Function, url: string, source: string | undefined, typ
 }
 
 function installGlobalScope({ url, type, name, source }: Script) {
-  const { evaluateScript, scriptOfURL } = require("internal/worker/bootstrap");
+  const { evaluateScript } = require("internal/worker/bootstrap");
+  urlOfThread = url;
   const scope: any = globalThis;
   const { postMessage } = scope;
   const navigatorOfThread: any = require("internal/options").startedAsNode()
@@ -155,7 +186,7 @@ function installGlobalScope({ url, type, name, source }: Script) {
       const records = strings.map(string => {
         const href = URL.parse(string, url)?.href;
         if (href === undefined) throw new DOMException(`Failed to parse URL: ${string}`, "SyntaxError");
-        return { href, text: href.startsWith("file:") ? undefined : scriptOfURL(href) };
+        return { href, text: href.startsWith("file:") ? undefined : scriptOfURL(href, false) };
       });
       for (const { href, text = href.startsWith("file:") ? readFile(href) : undefined } of records) {
         if (text === undefined) throw new DOMException(`Failed to load script: ${href}`, "NetworkError");
@@ -188,4 +219,4 @@ function installGlobalScope({ url, type, name, source }: Script) {
   addEventListener.$call(scope, "message", () => {});
 }
 
-export default { start, installGlobalScope };
+export default { construct, installGlobalScope };

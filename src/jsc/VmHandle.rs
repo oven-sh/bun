@@ -594,6 +594,12 @@ impl<T> VmBound<T> {
     pub fn get<'a>(&'a self, vm: &'a VirtualMachine) -> Option<&'a T> {
         Arc::ptr_eq(&self.handle.0, &vm.handle_ref().0).then(|| &*self.value)
     }
+
+    /// As [`get`](Self::get). The value is then leaked.
+    pub fn into_inner(self, vm: &VirtualMachine) -> Option<T> {
+        let Self { handle, value } = self;
+        (handle == *vm.handle_ref()).then(|| core::mem::ManuallyDrop::into_inner(value))
+    }
 }
 
 // ── Test suite only: deterministic late completions ───────────────────────
@@ -767,12 +773,6 @@ pub unsafe extern "C" fn Bun__VmHandle__retainRef(r: *const Shared) {
 pub unsafe extern "C" fn Bun__VmHandle__release(r: *const Shared) {
     // SAFETY: fn contract.
     drop(unsafe { VmHandle::from_ref(r) });
-}
-
-/// Any thread (WebCore's `postTaskTo` / `postTaskConcurrently`).
-#[unsafe(no_mangle)]
-pub extern "C" fn Bun__VmHandle__post(r: &Shared, task: crate::cpp_task::CppTask) {
-    drop(r.post::<crate::CppTask>(task));
 }
 
 /// The JS thread, or the collector's while the JS thread is stopped.

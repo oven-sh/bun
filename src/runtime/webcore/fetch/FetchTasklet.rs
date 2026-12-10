@@ -17,6 +17,7 @@ use bun_jsc::bindgen::{JsLocal, JsScope};
 use bun_jsc::bun_string_jsc;
 use bun_jsc::debugger::AsyncTaskTracker;
 use bun_jsc::virtual_machine::VirtualMachine;
+use bun_jsc::webcore::{FetchTimes, Performance};
 use bun_jsc::{self as jsc, GlobalRef, JSGlobalObject, JSValue, JsCell, JsResult, StrongOptional};
 use bun_ptr::{AliasableBox, RefPtr};
 use bun_threading::{Mutex, MutexGuard};
@@ -1287,8 +1288,8 @@ impl FetchTasklet {
                 // would forward-depend on bun_runtime; reconstruct the trivial
                 // mapping at the call site (per AbortSignal.rs note).
                 let out = match reason {
-                    jsc::abort_signal::AbortReason::Common(r) => BodyValueError::AbortReason(r),
-                    jsc::abort_signal::AbortReason::Js(v) => {
+                    jsc::AbortReason::Common(r) => BodyValueError::AbortReason(r),
+                    jsc::AbortReason::Js(v) => {
                         BodyValueError::JSValue(StrongOptional::create(v, &self.global_this))
                     }
                 };
@@ -2260,7 +2261,9 @@ impl FetchTasklet {
         if this.is_waiting_request_stream_start {
             if let HTTPRequestBody::ReadableStream(stream_ref) = &this.request_body {
                 this.is_waiting_request_stream_start = false;
-                if let Some(stream) = stream_ref.get() {
+                if let Some(stream) = stream_ref.get()
+                    && this.global_this.bun_vm().script_allowed()
+                {
                     crate::dispatch::fold(stream.cancel_with_reason(&this.global_this, reason));
                 }
             }
@@ -2739,41 +2742,21 @@ impl FetchTasklet {
     }
 }
 
-/// The `resource` entry of the performance timeline. Mirrors `FetchResourceTiming` in Performance.cpp.
-#[repr(C)]
-#[derive(Default)]
-struct ResourceTimes {
-    start: f64,
-    response_start: f64,
-    response_end: f64,
-    encoded_body_size: f64,
-    decoded_body_size: f64,
-    status: u32,
-}
-
+/// The `resource` entry of the performance timeline.
 struct ResourceTiming {
     origin: std::time::Instant,
-    times: ResourceTimes,
-}
-
-unsafe extern "C" {
-    safe fn Bun__Performance__wantsResourceTimings(global: &JSGlobalObject) -> bool;
-    safe fn Bun__Performance__addFetchTiming(
-        global: &JSGlobalObject,
-        url: &BunString,
-        times: &ResourceTimes,
-    );
+    times: FetchTimes,
 }
 
 impl ResourceTiming {
     #[inline]
     fn start(vm: &VirtualMachine) -> Option<Box<Self>> {
-        if !vm.node_timing.is_observed() || !Bun__Performance__wantsResourceTimings(vm.global()) {
+        if !vm.node_timing.is_observed() || !Performance::wants_fetch_times(vm.global()) {
             return None;
         }
         let mut timing = Box::new(Self {
             origin: vm.origin_timer,
-            times: ResourceTimes::default(),
+            times: FetchTimes::default(),
         });
         timing.times.start = timing.now();
         Some(timing)
@@ -2802,7 +2785,7 @@ impl ResourceTiming {
     /// Runs no script.
     fn publish(&self, global: &JSGlobalObject, url: &[u8]) {
         if self.times.status != 0 && global.bun_vm().script_allowed() {
-            Bun__Performance__addFetchTiming(global, &BunString::clone_utf8(url), &self.times);
+            Performance::add_fetch_times(global, url, &self.times);
         }
     }
 }

@@ -1,7 +1,9 @@
 #include "root.h"
 #include <JavaScriptCore/StrongInlines.h>
 #include "BunClientData.h"
+#include <JavaScriptCore/JSWeakMapInlines.h>
 #include <JavaScriptCore/Weak.h>
+#include <JavaScriptCore/WeakInlines.h>
 #include <JavaScriptCore/Strong.h>
 
 namespace Bun {
@@ -117,4 +119,31 @@ extern "C" JSC::EncodedJSValue Bun__WeakRef__get(Bun::WeakRef* weakRef)
         return JSC::JSValue::encode(cell);
     }
     return JSC::encodedJSValue();
+}
+
+extern "C" JSC::WeakImpl* JSC__WeakImpl__allocate(JSC::JSCell* cell) { return JSC::WeakSet::allocate(cell); }
+
+extern "C" JSC::EncodedJSValue JSC__WeakImpl__get(JSC::WeakImpl* weak)
+{
+    return weak->state() == JSC::WeakImpl::Live ? JSC::JSValue::encode(weak->jsValue()) : JSC::encodedJSValue();
+}
+
+extern "C" void JSC__WeakImpl__deallocate(JSC::WeakImpl* weak) { JSC::WeakSet::deallocate(weak); }
+
+// The second entry stays for as long as anything else keeps `value` alive.
+extern "C" JSC::JSObject* JSC__JSWeakMap__createEphemeron(JSC::JSGlobalObject* globalObject, JSC::JSObject* owner, JSC::JSObject* value)
+{
+    auto& vm = JSC::getVM(globalObject);
+    auto* map = JSC::JSWeakMap::create(vm, JSC::JSWeakMap::createStructure(vm, globalObject, JSC::jsNull()));
+    map->set(vm, owner, value);
+    map->set(vm, value, value);
+    return map;
+}
+
+extern "C" JSC::EncodedJSValue JSC__JSWeakMap__valueOfEphemeron(JSC::JSObject* ephemeron)
+{
+    JSC::MarkedArgumentBuffer keyAndValue;
+    if (auto* map = dynamicDowncast<JSC::JSWeakMap>(ephemeron))
+        map->takeSnapshot(keyAndValue, 1);
+    return keyAndValue.at(1).isObject() ? JSC::JSValue::encode(keyAndValue.at(1)) : JSC::encodedJSValue();
 }

@@ -450,31 +450,8 @@ pub(crate) fn inspect<'a>(
 
 // HOST_EXPORT(Bun__inspect_singleline, c)
 pub(crate) fn bun_inspect_singleline(global_this: &JSGlobalObject, value: JSValue) -> BunString {
-    let mut array: Vec<u8> = Vec::new();
-    if ConsoleObject::format2(
-        ConsoleObject::MessageLevel::Debug,
-        global_this,
-        core::slice::from_ref(&value),
-        &mut array,
-        ConsoleObject::FormatOptions {
-            enable_colors: false,
-            add_newline: false,
-            flush: false,
-            max_depth: u16::MAX,
-            quote_strings: true,
-            ordered_properties: false,
-            single_line: true,
-            ..Default::default()
-        },
-    )
-    .is_err()
-    {
-        return BunString::EMPTY;
-    }
-    if global_this.has_exception() {
-        return BunString::EMPTY;
-    }
-    BunString::clone_utf8(&array)
+    ConsoleObject::inspect_single_line(global_this, value)
+        .map_or(BunString::EMPTY, |text| BunString::clone_utf8(&text))
 }
 
 fn get_inspect(global_object: &JSGlobalObject, _: &JSObject) -> JSValue {

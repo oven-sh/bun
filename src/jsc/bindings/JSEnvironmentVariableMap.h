@@ -1,3 +1,5 @@
+#pragma once
+
 #include "root.h"
 #include "SharedEnvStore.h"
 
@@ -78,10 +80,5 @@ JSC::JSValue createSharedEnvironmentVariablesMap(Zig::GlobalObject* globalObject
 // (JSEnvironmentVariableMap and the file-local JSSharedEnvMap), so structured
 // clone can allowlist them without exposing the latter's declaration.
 bool isProcessEnv(JSC::JSGlobalObject*, JSC::JSObject*);
-
-// SHARE_ENV store for a worker spawned from `globalObject`: the spawner's existing store,
-// else a fresh one seeded from its `process.env` (then swapped to a write-through view).
-// Returns null if seeding threw.
-RefPtr<SharedEnvStore> ensureSharedEnvStoreForWorker(Zig::GlobalObject* globalObject);
 
 }

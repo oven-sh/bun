@@ -75,7 +75,7 @@ function createEnumConverter(name: string, values: string[]): Converter {
 
 /** `members` are in the order in which Web IDL reads them: by key, those of the base dictionary first. */
 function createDictionaryConverter(members: DictionaryMember[]): Converter {
-  members = members.map(member => ({ defaultValue: undefined, ...member }));
+  for (let i = 0; i < members.length; i++) members[i] = { defaultValue: undefined, ...members[i] };
   return (value, options = kEmptyObject) => {
     if (value != null && !$isObject(value)) throw makeException("cannot be converted to a dictionary", options);
     const dictionary = { __proto__: null };

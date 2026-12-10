@@ -21,7 +21,7 @@
 #include "JSDOMGlobalObjectInlines.h"
 #include "JSDOMOperation.h"
 #include "JSDOMWrapperCache.h"
-#include "ScriptExecutionContext.h"
+#include "GeneratedDomContext.h"
 #include "WebCoreJSClientData.h"
 #include <JavaScriptCore/FrameTracers.h>
 #include <JavaScriptCore/FunctionPrototype.h>
@@ -58,7 +58,7 @@
 #include "isBuiltinModule.h"
 #include "VectorSizeLimit.h"
 #include "WebCoreJSBuiltins.h"
-#include "Worker.h"
+#include "GeneratedGlobalScope.h"
 
 extern "C" bool isBunTest;
 
@@ -114,7 +114,7 @@ ImportMetaObject* ImportMetaObject::createFromSpecifier(JSC::JSGlobalObject* glo
 {
     if (specifier.startsWith("data:"_s) || isURLFromModuleHooks(defaultGlobalObject(globalObject), specifier)) [[unlikely]]
         return create(globalObject, specifier);
-    if (specifier.startsWith("blob:"_s) && !WebCore::webWorkerURLOfThread(defaultGlobalObject(globalObject)).isNull()) [[unlikely]]
+    if (specifier.startsWith("blob:"_s) && Bun::Bindgen::Generated::JSGlobalScope::isOfExperimentalWebWorker(globalObject)) [[unlikely]]
         return create(globalObject, specifier);
 
     auto index = specifier.find('?');

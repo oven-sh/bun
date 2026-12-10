@@ -25,11 +25,7 @@ const BufferPrototype = Buffer.prototype;
 // A smaller Buffer is taken for one that Node would have cut out of its pool.
 const kBufferPoolBypassThreshold = 4096;
 
-const abortSignal: (signal: AbortSignal, reason: unknown) => void = $newCppFunction(
-  "JSAbortSignal.cpp",
-  "jsFunctionAbortSignalWithReason",
-  2,
-);
+const abortSignal = $bindgen("EventTarget.bind.ts", "abortWithReason");
 
 // Cached resolved promise to avoid allocating a new one on every sync fast-path.
 const kResolvedPromise = Promise.$resolve();

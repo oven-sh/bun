@@ -15,7 +15,7 @@
 #include <bun-uws/src/App.h>
 #include <bun-uws/src/Http3Response.h>
 #include <bun-uws/src/Http2Context.h>
-#include "ScriptExecutionContext.h"
+#include "GeneratedDomContext.h"
 #include "AsyncContextFrame.h"
 #include <JavaScriptCore/LazyPropertyInlines.h>
 #include <JavaScriptCore/VMTrapsInlines.h>

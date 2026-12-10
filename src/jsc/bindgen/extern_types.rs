@@ -1,9 +1,12 @@
 //! Rust side of `src/jsc/bindings/Bindgen/Extern*.h`. The generated conversion that reads a value takes ownership.
 
 use core::ffi::{c_uint, c_void};
+use core::ptr::NonNull;
 
-use super::{JsHeap, JsLocal};
-use crate::{JSGlobalObject, JSValue};
+use bun_core::ffi::FfiSlice;
+
+use super::{Callable, JsHeap, JsLocal, Maybe};
+use crate::{JSGlobalObject, JSObject, JSValue};
 
 /// `WTF::StringImpl*` carrying one ref, or null.
 pub type ExternString = *mut bun_core::WTFStringImplStruct;
@@ -197,6 +200,38 @@ unsafe extern "C" {
         global: &JSGlobalObject,
         class_index: u32,
     ) -> JSValue;
+    pub(super) safe fn Bun__Bindgen__mayHaveToStop(heap: &JsHeap<'_>) -> bool;
+    pub(super) safe fn Bun__Bindgen__isWithinHeapLimit(heap: &JsHeap<'_>) -> bool;
+    pub(super) safe fn Bun__Bindgen__defaultGlobalObject<'h, 'a>(
+        heap: &'h JsHeap<'a>,
+    ) -> &'h JsHeap<'a>;
+    pub(super) safe fn JSC__JSObject__realmMayBeNull(
+        object: JsLocal<'_, JSObject>,
+    ) -> Option<NonNull<JSGlobalObject>>;
+    pub(super) safe fn JSC__JSObject__callDirectly<'a>(
+        function: JsLocal<'a, Callable>,
+        heap: &JsHeap<'a>,
+        this: JsLocal<'a>,
+        arguments: &FfiSlice<'_, JSValue>,
+    ) -> Maybe<'a>;
+    pub(super) safe fn JSC__JSObject__callOrReport<'a>(
+        function: JsLocal<'a, Callable>,
+        global: &JSGlobalObject,
+        this: JsLocal<'a>,
+        arguments: &FfiSlice<'_, JSValue>,
+        is_stopped: &mut bool,
+    ) -> Maybe<'a>;
+    pub(super) fn JSC__JSObject__forEachWithIteratorMethod(
+        iterable: JsLocal<'_, JSObject>,
+        global: &JSGlobalObject,
+        method: JsLocal<'_, Callable>,
+        context: *mut c_void,
+        callback: *const c_void,
+    );
+    pub(super) safe fn JSC__createStackOverflowError(heap: &JsHeap<'_>) -> JSValue;
+    /// `unthrown`, or what is pending if that is empty. False if it took a termination.
+    pub(super) safe fn WebCore__reportException(global: &JSGlobalObject, unthrown: JSValue)
+    -> bool;
     pub(super) fn Bun__Bindgen__globalObjectOf(wrapper: *mut c_void) -> *mut JSGlobalObject;
     pub(super) fn Bun__Bindgen__notifyInitialized(
         global: *mut JSGlobalObject,

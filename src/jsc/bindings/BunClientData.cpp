@@ -1,7 +1,6 @@
 #include "root.h"
 
 #include "BunClientData.h"
-#include "WorkerMessagingProxy.h"
 #include "WebCoreJSBuiltins.h"
 
 #include "ExtendedDOMClientIsoSubspaces.h"
@@ -28,7 +27,7 @@
 #include "StrongRootBlock.h"
 #include "IsolatedModuleCache.h"
 #include "GCPerformanceEntries.h"
-#include "JSDOMException.h"
+#include "DOMExceptionBinding.h"
 
 namespace WebCore {
 using namespace JSC;
@@ -103,13 +102,12 @@ JSVMClientData::~JSVMClientData()
 
     m_normalWorld = nullptr;
 }
-void JSVMClientData::create(VM* vm, void* bunVM, WorkerMessagingProxy* worker)
+void JSVMClientData::create(VM* vm, void* bunVM, WorkerKind workerKind)
 {
     auto provider = WebCore::createBuiltinsSourceProvider();
     JSVMClientData* clientData = new JSVMClientData(*vm, provider);
     clientData->bunVM = bunVM;
-    clientData->m_isWorkerVM = !!worker;
-    clientData->m_isNodeWorkerVM = worker && worker->options().kind == WorkerOptions::Kind::Node;
+    clientData->m_workerKind = workerKind;
     clientData->vmHandle = adoptRef(Bun__VmHandle__retain(bunVM));
     clientData->vmHandleState = Bun__VmHandle__stateAddress(clientData->vmHandle.get());
     vm->deferredWorkTimer->onAddPendingWork = [clientData](Ref<JSC::DeferredWorkTimer::Ticket>&& ticket, JSC::DeferredWorkTimer::WorkType kind) -> void {
@@ -124,7 +122,9 @@ void JSVMClientData::create(VM* vm, void* bunVM, WorkerMessagingProxy* worker)
 
     vm->clientData = clientData; // ~VM deletes this pointer.
     clientData->m_normalWorld = DOMWrapperWorld::create(*vm);
-    Bun::applyResourceLimits(*vm, worker ? worker->options().resourceLimits : Bun::WorkerResourceLimits {});
+    // A worker does it with its own limits, before it runs script.
+    if (workerKind == WorkerKind::None)
+        Bun::applyResourceLimits(*vm, {});
 
     vm->heap.addMarkingConstraint(makeUnique<WebCore::DOMGCOutputConstraint>(*vm, clientData->heapData()));
 
@@ -276,15 +276,7 @@ DOMClientIsoSubspaces::~DOMClientIsoSubspaces()
 void JSVMClientData::reconcileWeakReferencesAtGCEnd(JSC::VM& vm, JSC::CollectionScope collectionScope)
 {
     Bun::JSCTaskScheduler::cancelWorkOfDeadRealms(this, vm);
-
-    auto& subspaces = heapData().subspaces();
-    for (auto* subspace : { subspaces.m_subspaceForDOMException, subspaces.m_subspaceForQuotaExceededError }) {
-        if (!subspace)
-            continue;
-        subspace->forEachMarkedCell([&](JSC::HeapCell* cell, JSC::HeapCell::Kind) {
-            static_cast<JSDOMException*>(cell)->reconcileWeakReferencesAtGCEnd(vm, collectionScope);
-        });
-    }
+    Bun::reconcileStacksOfDOMExceptionsAtGCEnd(vm, collectionScope);
 }
 
 void JSVMClientData::setDecoderStringTable(std::span<const uint8_t> bytes)

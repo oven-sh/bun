@@ -8,8 +8,7 @@
 #include "FormatStackTraceForJS.h"
 #include "InternalModuleRegistry.h"
 #include "ModuleLoader.h"
-#include "ScriptExecutionContext.h"
-#include "WorkerMessagingProxy.h"
+#include "GeneratedDomContext.h"
 #include "ZigGlobalObject.h"
 #include <JavaScriptCore/Interpreter.h>
 #include <wtf/Condition.h>
@@ -22,7 +21,8 @@ extern "C" void bun_restore_stdio();
 
 extern "C" bool Bun__VM__hasReferencedHandles(void* bunVM);
 
-extern "C" void WebWorker__forEachChildMessagingProxy(void* bunVM, void* context, void (*)(void*, WebCore::WorkerMessagingProxy*));
+extern "C" void WebWorker__forEachRunningChild(void* bunVM, void* context, void (*)(void* context, uint32_t identifier, WTF::StringImpl* name, bool keepsParentAlive));
+extern "C" void WebWorker__interruptRunningChildren(void* bunVM);
 
 extern "C" void JSC__VM__notifyNeedInterrupt(JSC::VM* vm)
 {
@@ -103,15 +103,14 @@ bool didWorkerRespondToProcessTimeout(WebCore::ScriptExecutionContextIdentifier 
     return workersThatResponded().contains(context);
 }
 
-// Only `--process-timeout` runs this.
+// Only `--process-timeout` and reports run this.
 #pragma clang attribute push(__attribute__((minsize)), apply_to = function)
 
-static Vector<Ref<WebCore::WorkerMessagingProxy>> runningWorkers(Zig::GlobalObject* globalObject)
+Vector<RunningWorker> runningWorkers(Zig::GlobalObject* globalObject)
 {
-    Vector<Ref<WebCore::WorkerMessagingProxy>> workers;
-    WebWorker__forEachChildMessagingProxy(globalObject->bunVM(), &workers, [](void* context, WebCore::WorkerMessagingProxy* proxy) {
-        if (!proxy->isClosingOrClosed())
-            static_cast<decltype(workers)*>(context)->append(*proxy);
+    Vector<RunningWorker> workers;
+    WebWorker__forEachRunningChild(globalObject->bunVM(), &workers, [](void* context, uint32_t identifier, StringImpl* name, bool keepsParentAlive) {
+        static_cast<decltype(workers)*>(context)->append({ identifier, name, keepsParentAlive });
     });
     return workers;
 }
@@ -119,10 +118,10 @@ static Vector<Ref<WebCore::WorkerMessagingProxy>> runningWorkers(Zig::GlobalObje
 static void waitForWorkersToRespond(Zig::GlobalObject* globalObject)
 {
     auto workers = runningWorkers(globalObject);
+    WebWorker__interruptRunningChildren(globalObject->bunVM());
     for (auto& worker : workers) {
-        worker->requestInterrupt();
-        WebCore::ScriptExecutionContext::postTaskTo(worker->workerContextIdentifier(), [](WebCore::ScriptExecutionContext& context) {
-            handleProcessTimeoutIfExpired(context.vm());
+        WebCore::ScriptExecutionContext::postTaskTo(worker.context, [](WebCore::ScriptExecutionContext& context) {
+            handleProcessTimeoutIfExpired(context.globalObject()->vm());
         });
     }
     Locker locker { timeoutLock };
@@ -137,10 +136,10 @@ static JSValue describeWorkers(Zig::GlobalObject* globalObject)
     auto& vm = JSC::getVM(globalObject);
     MarkedArgumentBuffer lines;
     for (auto& worker : runningWorkers(globalObject)) {
-        if (!worker->keepsParentAlive())
+        if (!worker.keepsParentAlive)
             continue;
-        auto& name = worker->options().name;
-        auto thread = worker->workerContextIdentifier() - 1;
+        auto& name = worker.name;
+        auto thread = worker.context - 1;
         lines.append(jsString(vm, name.isEmpty() ? makeString("Worker (thread "_s, thread, ')') : makeString("Worker (thread "_s, thread, ", name '"_s, name, "')"_s)));
     }
     return constructArray(globalObject, static_cast<ArrayAllocationProfile*>(nullptr), lines);
@@ -218,7 +217,7 @@ extern "C" void Bun__ProcessTimeout__start(Zig::GlobalObject* globalObject, uint
             timeoutPhase.store(Phase::Fired);
             vmOfMainThread->notifyNeedShellTimeoutCheck();
             WebCore::ScriptExecutionContext::postTaskTo(context, [](WebCore::ScriptExecutionContext& context) {
-                handleProcessTimeoutIfExpired(context.vm());
+                handleProcessTimeoutIfExpired(context.globalObject()->vm());
             });
             waitWhile(Phase::Fired, MonotonicTime::now() + responseGrace);
             if (timeoutPhase.load() == Phase::Fired) {

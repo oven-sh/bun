@@ -139,4 +139,20 @@ private:
     const WTF::ASCIILiteral m_message;
 };
 
+// A value of the wrong type throws `TypeError: Type error`.
+struct WebIDLMemberContext : Detail::ContextBase<WebIDLMemberContext> {
+    using ElementContext = Detail::ElementOf<WebIDLMemberContext>;
+
+    auto source() const
+    {
+        return "member"_s;
+    }
+
+    template<typename String>
+    void throwGenericTypeError(JSC::JSGlobalObject& global, JSC::ThrowScope& scope, String&&) const
+    {
+        JSC::throwTypeError(&global, scope);
+    }
+};
+
 }

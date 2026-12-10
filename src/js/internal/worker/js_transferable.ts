@@ -1,5 +1,5 @@
 // https://github.com/nodejs/node/blob/v26.12.1/lib/internal/worker/js_transferable.js
-const setTransferMode = $newCppFunction("StructuredClone.cpp", "jsFunctionMarkTransferMode", 2);
+const setTransferMode = $newCppFunction("StructuredCloneBinding.cpp", "jsFunctionMarkTransferMode", 2);
 
 const kClone = Symbol("messaging_clone_symbol");
 const kDeserialize = Symbol("messaging_deserialize_symbol");

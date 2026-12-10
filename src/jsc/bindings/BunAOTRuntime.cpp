@@ -105,6 +105,7 @@ void requireCellCage()
         return;
     if (auto result = JSC::MarkedBlockCage::require(); !result)
         exitForCageError(result.error());
+    mi_let_exclusive_arenas_fail();
 #endif
 }
 

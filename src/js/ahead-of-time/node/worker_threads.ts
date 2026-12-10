@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/node/worker_threads.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 9eacda051b3e8191a25ed1d841c39cb284d21df8084e7ae7c254366da69407ba.
+// Written against that file with the SHA-256 426ae61ab5133152b6771037829d04d24d12b38808af6b492d946d479016f772.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 declare const self: EventTarget & {
@@ -77,7 +77,7 @@ const {
   13: _MessagePort,
   14: MessageChannel,
   15: BroadcastChannel,
-} = $cpp("Worker.cpp", "createNodeWorkerThreadsBinding") as [
+} = $bindgen("Worker.bind.ts", "binding") as [
   unknown,
   number,
   (port: unknown) => unknown,
@@ -230,7 +230,7 @@ function setupWorkerStdio(stdio) {
   (globalThis as unknown as { console: unknown }).console = new Console(stdoutStream, stderrStream);
 }
 
-// SerializedScriptValue.cpp does not call internal/worker/transfer_hooks in a compiled program.
+// In a compiled program, StructuredCloneBinding.cpp marks no object for internal/worker/transfer_hooks.
 // Emulation of Node's JSTransferable protocol (kTransfer/kTransferList/kDeserialize) for
 // objects like FileHandle that are not natively transferable in Bun. On send, each such
 // object in the transferList is replaced inside workerData by a serializable marker object;
@@ -538,7 +538,7 @@ function fakeParentPort() {
     },
   });
 
-  const postMessage = $newCppFunction("Worker.cpp", "jsFunctionPostMessage", 1);
+  const postMessage = $bindgen("Worker.bind.ts", "postMessageToParent");
   Object.defineProperty(fake, "postMessage", {
     __proto__: null,
     value(...args: [any, any]) {
@@ -862,7 +862,7 @@ class Worker extends EventEmitter {
         options = { ...options, shareEnv: undefined } as NodeWorkerOptions;
       }
       // Also the intrinsic constructor. Read here, so that importing this module is not starting a worker.
-      const WebWorker = $cpp("Worker.cpp", "createNodeWorkerConstructor") as WebWorkerConstructor;
+      const WebWorker = $bindgen("Worker.bind.ts", "nodeWorkerConstructor") as WebWorkerConstructor;
       this.#worker = new WebWorker(filename, options as Bun.WorkerOptions, this);
       // Create the readables eagerly so the worker's writev is ack'd even when
       // worker.stdout/stderr is never touched; only captured streams ref their

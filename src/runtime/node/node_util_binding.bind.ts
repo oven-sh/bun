@@ -51,6 +51,21 @@ export const bodyOfDataURL = b.fn({
   throws: true,
 });
 
+/** For `--experimental-web-worker`: a `file:`, `data:` or `blob:` URL. The default `base` is the working directory. */
+export const resolveWorkerURL = b.fn({
+  args: { text: b.string.usv, base: b.string.optional },
+  returns: b.string,
+  capability: "js",
+  throws: true,
+});
+
+/** The text of a `data:` or `blob:` URL that holds JavaScript. */
+export const scriptOfURL = b.fn({
+  args: { url: b.string.utf8, allowsBlobWithoutType: b.bool },
+  returns: b.string.optional,
+  capability: "js",
+});
+
 export const normalizeEncoding = b.fn({
   args: { encoding: b.string.loose },
   returns: b.any,

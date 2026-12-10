@@ -30,7 +30,7 @@ function evalModule(source: string, print: boolean, mayBeTypeScript: boolean) {
       throw originalError;
     }
   }
-  const { evaluateModule } = $cpp("Worker.cpp", "createNodeWorkerBootstrapBinding") as any;
+  const { evaluateModule } = $cpp("ModuleHooks.cpp", "Bun::createEvaluateSourceBinding") as any;
   return evaluateModule(path, source).$then(undefined, (error: any) => {
     const reworded = require("internal/util/syntax_error").messageInModuleScope(error);
     if (reworded !== undefined) {

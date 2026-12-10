@@ -5,7 +5,7 @@ use bun_core::strings::EncodingNonAscii;
 use bun_core::{String as BunString, StringView, strings};
 use bun_jsc::bindgen::{self, JsHeap, JsLocal};
 use bun_jsc::virtual_machine::VirtualMachine;
-use bun_jsc::{JSValue, bun_string_jsc};
+use bun_jsc::{DOMExceptionCode, JSValue, bun_string_jsc};
 use bun_sys::UV_E;
 
 use crate::generated_bindgen::node_util_binding::UVError;
@@ -297,31 +297,65 @@ fn is_javascript_mime_type(serialized: &[u8]) -> bool {
     )
 }
 
-/// The text of a `data:` or `blob:` URL that holds JavaScript. Dead for any other URL.
-#[unsafe(no_mangle)]
-extern "C" fn Bun__scriptOfURL(
-    global: &bun_jsc::JSGlobalObject,
-    url: &BunString,
+fn url_of_working_directory<'a>(cx: &mut bindgen::JsScope<'a>) -> bindgen::Result<'a, BunString> {
+    let cwd = super::path_ffi::call_original_cwd(cx)?;
+    let mut path = cwd.to_js().to_bun_string(cx.global())?.to_owned_slice();
+    if path.last() != Some(&bun_paths::SEP) {
+        path.push(bun_paths::SEP);
+    }
+    Ok(bun_url::file_url_from_string(&BunString::clone_utf8(&path)))
+}
+
+pub(crate) fn resolve_worker_url<'a>(
+    cx: &mut bindgen::JsScope<'a>,
+    text: &BunString,
+    base: Option<BunString>,
+) -> bindgen::Result<'a, BunString> {
+    let url = match base {
+        Some(base) => bun_url::join(&base, text),
+        None => match bun_url::href_from_string(text) {
+            url if url.is_dead() => bun_url::join(&url_of_working_directory(cx)?, text),
+            url => url,
+        },
+    };
+    if url.is_dead() {
+        let message = format_args!("Failed to parse URL: {text}");
+        return Err(cx
+            .heap
+            .dom_exception(DOMExceptionCode::SyntaxError, message));
+    }
+    let schemes = [b"file:", b"data:", b"blob:"];
+    if !schemes.iter().any(|it| url.starts_with_ascii(*it)) {
+        let message = format_args!("Worker scripts must be file:, data: or blob: URLs: {url}");
+        return Err(cx
+            .heap
+            .dom_exception(DOMExceptionCode::NotSupportedError, message));
+    }
+    Ok(url)
+}
+
+pub(crate) fn script_of_url(
+    cx: &mut bun_jsc::bindgen::JsScope<'_>,
+    url: &[u8],
     allows_blob_without_type: bool,
-) -> BunString {
+) -> Option<BunString> {
     use crate::webcore::BlobExt as _;
     let decode = |bytes: &[u8]| BunString::clone_utf8(strings::without_utf8_bom(bytes));
-    let url = url.to_utf8();
-    let Some(blob_id) = url.slice().strip_prefix(b"blob:") else {
-        return process_data_url(url.slice())
+    let Some(blob_id) = url.strip_prefix(b"blob:") else {
+        return process_data_url(url)
             .filter(|data| is_javascript_mime_type(&data.mime_type))
-            .map_or(BunString::DEAD, |data| decode(&data.body));
+            .map(|data| decode(&data.body));
     };
     let end = strings::index_of_char_usize(blob_id, b'#').unwrap_or(blob_id.len());
     crate::webcore::object_url_registry::ObjectURLRegistry::singleton()
-        .resolve_and_dupe(&blob_id[..end], global)
+        .resolve_and_dupe(&blob_id[..end], cx.global())
         .filter(|blob| !blob.needs_to_read_file() && !blob.is_s3())
         .filter(|blob| match blob.content_type() {
             b"" => allows_blob_without_type,
             given => bun_http_types::MimeType::serialize_mime_type(given)
                 .is_some_and(|it| is_javascript_mime_type(&it)),
         })
-        .map_or(BunString::DEAD, |blob| decode(blob.shared_view()))
+        .map(|blob| decode(blob.shared_view()))
 }
 
 pub(crate) fn normalize_encoding<'a>(heap: &JsHeap<'a>, encoding: &BunString) -> JsLocal<'a> {

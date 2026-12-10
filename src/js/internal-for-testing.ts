@@ -308,6 +308,7 @@ export const bindgen = $bindgen("bindgen_test.bind.ts", "add") && {
   TestError: $bindgen("bindgen_test.bind.ts", "TestError"),
   TestReadOnly: $bindgen("bindgen_test.bind.ts", "TestReadOnly"),
   TestMemberFunctions: $bindgen("bindgen_test.bind.ts", "TestMemberFunctions"),
+  exerciseNative: $bindgen("bindgen_test.bind.ts", "exerciseNative"),
   TestBoundThis: $bindgen("bindgen_test.bind.ts", "TestBoundThis"),
   TestProtoCaller: $bindgen("bindgen_test.bind.ts", "TestProtoCaller"),
   TestCallable: $bindgen("bindgen_test.bind.ts", "TestCallable"),
@@ -319,6 +320,20 @@ export const bindgen = $bindgen("bindgen_test.bind.ts", "add") && {
   makeSquareWrapper: $bindgen("bindgen_test.bind.ts", "makeSquareWrapper"),
   shapeFromJS: $bindgen("bindgen_test.bind.ts", "shapeFromJS"),
   droppedShapes: $bindgen("bindgen_test.bind.ts", "droppedShapes"),
+  looseLocalEcho: $bindgen("bindgen_test.bind.ts", "looseLocalEcho"),
+  usvLocalEcho: $bindgen("bindgen_test.bind.ts", "usvLocalEcho"),
+  isSameAtom: $bindgen("bindgen_test.bind.ts", "isSameAtom"),
+  isBlue: $bindgen("bindgen_test.bind.ts", "isBlue"),
+  TestAnimal: $bindgen("bindgen_test.bind.ts", "TestAnimal"),
+  TestDog: $bindgen("bindgen_test.bind.ts", "TestDog"),
+  makeDog: $bindgen("bindgen_test.bind.ts", "makeDog"),
+  tricksOf: $bindgen("bindgen_test.bind.ts", "tricksOf"),
+  droppedAnimals: $bindgen("bindgen_test.bind.ts", "droppedAnimals"),
+  privateOptions: $bindgen("bindgen_test.bind.ts", "privateOptions"),
+  clampedInteger: $bindgen("bindgen_test.bind.ts", "clampedInteger"),
+  finiteDouble: $bindgen("bindgen_test.bind.ts", "finiteDouble"),
+  looseFiniteDouble: $bindgen("bindgen_test.bind.ts", "looseFiniteDouble"),
+  privateOptionsFromBuiltin: () => $bindgen("bindgen_test.bind.ts", "privateOptions")({ $kResistStopPropagation: 1 }),
   TestNote: $bindgen("bindgen_test.bind.ts", "TestNote"),
   TestRefCountedNote: $bindgen("bindgen_test.bind.ts", "TestRefCountedNote"),
   isNoteFromJSDirect: $bindgen("bindgen_test.bind.ts", "isNoteFromJSDirect"),
@@ -960,7 +975,7 @@ export const structuredCloneAdvanced: (
   forTransfer: boolean,
   forStorage: boolean,
   serializationContext: SerializationContext,
-) => any = $newCppFunction("StructuredClone.cpp", "jsFunctionStructuredCloneAdvanced", 5);
+) => any = $bindgen("StructuredClone.bind.ts", "structuredCloneAdvanced");
 
 export const isASANEnabled: () => boolean = $newCppFunction("InternalForTesting.cpp", "jsFunction_isASANEnabled", 0);
 

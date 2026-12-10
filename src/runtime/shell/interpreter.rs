@@ -1390,7 +1390,7 @@ impl VarArgv {
                         self.vm_args_utf8.reserve(argv.len());
                         for arg in argv {
                             self.vm_args_utf8
-                                .push(crate::node::process::worker_option_string(*arg).into_utf8());
+                                .push(crate::node::process::worker_option_string(arg).into_utf8());
                         }
                     }
                     out.extend_from_slice(self.vm_args_utf8[int as usize].slice());

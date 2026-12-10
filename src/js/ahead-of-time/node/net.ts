@@ -2128,7 +2128,7 @@ function kConnectDispatch(self: $Node.Socket, req: ConnectReq, opts: NativeConne
   return 0;
 }
 
-// SerializedScriptValue.cpp calls no [kTransfer]() in a compiled program, so no prototype is marked as transferable.
+// Structured clone calls no [kTransfer]() in a compiled program, so no prototype is marked as transferable.
 const transferable = require("internal/worker/js_transferable");
 const kDeserialize: typeof transferable.kDeserialize = transferable.kDeserialize;
 const kOwnedSocket: typeof transferable.kOwnedSocket = transferable.kOwnedSocket;

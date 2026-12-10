@@ -23,7 +23,7 @@ JSC::JSValue Bun::createNodeFFIBinding(Zig::GlobalObject* globalObject)
 #include "JSBufferEncodingType.h"
 #include "NodeExeImportsWindows.h"
 #include "NodeValidator.h"
-#include "SerializedScriptValue.h"
+#include "ObjectBindings.h"
 #include <JavaScriptCore/CustomGetterSetter.h>
 #include <JavaScriptCore/FFICallbackThunk.h>
 #include <JavaScriptCore/FFIConversions.h>
@@ -1398,7 +1398,7 @@ JSC_DEFINE_HOST_FUNCTION(ffiToBuffer, (JSGlobalObject * globalObject, CallFrame*
     if (callFrame->argument(2).isFalse()) {
         auto* wrapper = view->possiblySharedJSBuffer(globalObject);
         RETURN_IF_EXCEPTION(scope, {});
-        WebCore::markAsUntransferable(vm, *wrapper);
+        Bun::markAsUntransferable(vm, *wrapper);
     }
     return JSValue::encode(view);
 }

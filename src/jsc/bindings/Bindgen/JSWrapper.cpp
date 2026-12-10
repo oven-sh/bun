@@ -3,6 +3,7 @@
 #include <JavaScriptCore/FunctionPrototype.h>
 #include <JavaScriptCore/HeapAnalyzer.h>
 #include <JavaScriptCore/JSCInlines.h>
+#include <JavaScriptCore/OwedOutOfMemoryError.h>
 
 namespace Bun::Bindgen {
 using namespace JSC;
@@ -11,22 +12,51 @@ STATIC_ASSERT_ISO_SUBSPACE_SHARABLE(JSClassConstructor, InternalFunction);
 STATIC_ASSERT_IS_TRIVIALLY_DESTRUCTIBLE(JSClassConstructor);
 static_assert(Counts::maxCellSize <= MarkedSpace::largeCutoff);
 
-NEVER_INLINE GCClient::IsoSubspace* createSubspaceForClass(VM& vm, unsigned classIndex, size_t cellSize)
+NEVER_INLINE GCClient::IsoSubspace* createSubspaceForClass(VM& vm, unsigned classIndex, size_t cellSize, const HeapCellType& (*cellType)())
 {
+    using CellType = WebCore::SubspaceForInit::CellType;
     return WebCore::subspaceForImplSlow(
         vm,
-        WebCore::SubspaceForInit { static_cast<unsigned>(cellSize), JSDestructibleObject::numberOfLowerTierPreciseCells, WebCore::SubspaceForInit::CellType::Destructible, false },
+        WebCore::SubspaceForInit { static_cast<unsigned>(cellSize), JSDestructibleObject::numberOfLowerTierPreciseCells, cellType ? CellType::Custom : CellType::Destructible, false },
         WebCore::SubspaceSlots {
             OBJECT_OFFSETOF(WebCore::ExtendedDOMClientIsoSubspaces, m_clientSubspaceForBindgenClass) + classIndex * sizeof(GCClient::IsoSubspace*),
             OBJECT_OFFSETOF(WebCore::ExtendedDOMIsoSubspaces, m_subspaceForBindgenClass) + classIndex * sizeof(IsoSubspace*),
         },
-        nullptr);
+        cellType);
+}
+
+bool JSErrorWrapper::captureStack(VM& vm, bool isConstructing)
+{
+    JSCell* subclassCaller = nullptr;
+    if (isConstructing && vm.topCallFrame->newTarget() != vm.topCallFrame->jsCallee())
+        subclassCaller = vm.topCallFrame->newTarget().asCell();
+    Base::finishCreation(vm, String(), JSValue(), nullptr, TypeNothing, !isConstructing, subclassCaller);
+    return m_returnAddresses || (m_stackTrace && !m_stackTrace->isEmpty());
+}
+
+void JSErrorWrapper::addStackHeader(const String& header)
+{
+    String stack = tryMakeString(header, m_stackString);
+    Locker locker { cellLock() };
+    m_stackString = stack.isNull() ? header : stack;
+    m_stackStringIsFramesOnly = false;
 }
 
 void analyzeInternalField(JSCell* cell, HeapAnalyzer& analyzer, JSValue field, ASCIILiteral name)
 {
     if (field && field.isCell())
         analyzer.analyzePropertyNameEdge(cell, field.asCell(), Identifier::fromString(cell->vm(), name).impl());
+}
+
+void analyzeInternalField(JSCell* cell, HeapAnalyzer& analyzer, JSCellButterfly* slots, ASCIILiteral name)
+{
+    if (!slots)
+        return;
+    analyzeInternalField(cell, analyzer, JSValue(slots), name);
+    for (unsigned i = 0; i < slots->length(); ++i) {
+        if (JSValue value = slots->toButterfly()->contiguous().atUnsafe(i).get(); value && value.isCell())
+            analyzer.analyzeIndexEdge(slots, value.asCell(), i);
+    }
 }
 
 const ClassInfo JSClassConstructor::s_info = { "Function"_s, &Base::s_info, nullptr, nullptr, CREATE_METHOD_TABLE(JSClassConstructor) };
@@ -130,4 +160,39 @@ extern "C" void Bun__Bindgen__setInternalField(JSC::JSGlobalObject* globalObject
 {
     auto* field = reinterpret_cast<JSC::WriteBarrier<JSC::Unknown>*>(reinterpret_cast<uint8_t*>(cell) + offset);
     field->set(JSC::getVM(globalObject), cell, JSC::JSValue::decode(value));
+}
+
+extern "C" JSC::JSGlobalObject* Bun__Bindgen__defaultGlobalObject(JSC::JSGlobalObject* globalObject) { return defaultGlobalObject(globalObject); }
+
+extern "C" JSC::JSGlobalObject* JSC__JSObject__realmMayBeNull(JSC::JSObject* object) { return object->realmMayBeNull(); }
+
+extern "C" bool Bun__Bindgen__mayHaveToStop(JSC::JSGlobalObject* globalObject)
+{
+    auto& traps = globalObject->vm().traps();
+    return traps.maybeNeedHandling() | traps.needsOutOfMemoryError();
+}
+
+extern "C" bool Bun__Bindgen__isWithinHeapLimit(JSC::JSGlobalObject* globalObject)
+{
+    auto& vm = JSC::getVM(globalObject);
+    auto scope = DECLARE_THROW_SCOPE(vm);
+    return !throwOutOfMemoryErrorIfOwed(vm, globalObject, scope);
+}
+
+extern "C" JSC::EncodedJSValue JSC__JSCellButterfly__tryCreate(JSC::JSGlobalObject* globalObject, uint32_t count)
+{
+    return JSC::JSValue::encode(JSC::JSCellButterfly::tryCreate(JSC::getVM(globalObject), JSC::CopyOnWriteArrayWithContiguous, count));
+}
+
+extern "C" uint32_t JSC__JSCellButterfly__length(JSC::JSCellButterfly* slots) { return slots->length(); }
+
+extern "C" JSC::EncodedJSValue JSC__JSCellButterfly__get(JSC::JSCellButterfly* slots, uint32_t index)
+{
+    return index < slots->length() ? JSC::JSValue::encode(slots->toButterfly()->contiguous().atUnsafe(index).get()) : JSC::EncodedJSValue {};
+}
+
+extern "C" void JSC__JSCellButterfly__set(JSC::JSCellButterfly* slots, JSC::JSGlobalObject* globalObject, uint32_t index, JSC::EncodedJSValue value)
+{
+    RELEASE_ASSERT(index < slots->length());
+    slots->toButterfly()->contiguous().atUnsafe(index).set(JSC::getVM(globalObject), slots, JSC::JSValue::decode(value));
 }

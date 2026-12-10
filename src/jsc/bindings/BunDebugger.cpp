@@ -18,7 +18,7 @@
 #include <wtf/SetForScope.h>
 #include <wtf/Condition.h>
 #include <wtf/NeverDestroyed.h>
-#include "ScriptExecutionContext.h"
+#include "GeneratedDomContext.h"
 #include "debug-helpers.h"
 #include "BunInjectedScriptHost.h"
 #include "NodeCommandLine.h"
@@ -29,7 +29,6 @@
 
 #include "BunString.h"
 #include "NodeVM.h"
-#include "WorkerMessagingProxy.h"
 #include "vm/NodeVMRunTermination.h"
 #include <JavaScriptCore/Completion.h>
 #include <JavaScriptCore/JSModuleRecord.h>
@@ -55,12 +54,11 @@ static void drainInProcessInspectorWhilePaused(Zig::GlobalObject*);
 static void finishDeferredInProcessDetach(Zig::GlobalObject*);
 static void ensureBunInspectorController(Zig::GlobalObject*);
 extern "C" bool WebWorker__parentRequestedStop(void* bunVM);
-extern "C" WebCore::WorkerMessagingProxy* WebWorker__getMessagingProxy(void* bunVM);
 extern "C" BunString Debugger__mappingsOfLoadedModule(const BunString* path, BunString* source);
 
 class BunInspectorConnection;
 
-static WebCore::ScriptExecutionContext* debuggerScriptExecutionContext = nullptr;
+static ScriptExecutionContextIdentifier debuggerContextIdentifier = 0;
 static WTF::Lock inspectorConnectionsLock = WTF::Lock();
 static WTF::HashMap<ScriptExecutionContextIdentifier, Vector<RefPtr<BunInspectorConnection>, 8>>* inspectorConnections = nullptr;
 
@@ -150,7 +148,7 @@ NEVER_INLINE void inspectorDidDestroyVMContext(VM& vm, unsigned identifier)
     defaultGlobalObject(vm)->scriptExecutionContext()->postTask([identifier](ScriptExecutionContext& context) {
         auto params = JSON::Object::create();
         params->setInteger("id"_s, identifier);
-        sendToFrontends(context.jsGlobalObject(), "Bun.contextDestroyed"_s, WTF::move(params));
+        sendToFrontends(context.globalObject(), "Bun.contextDestroyed"_s, WTF::move(params));
     });
 }
 
@@ -372,8 +370,7 @@ static void dispatchToInspector(Zig::GlobalObject* globalObject, String&& messag
     }
 
     if (message == "Bun.reportConsoleCalls"_s) {
-        auto* proxy = WebWorker__getMessagingProxy(globalObject->bunVM());
-        if (!proxy || proxy->options().kind != WorkerOptions::Kind::Node)
+        if (!WebCore::clientData(vm)->isNodeWorkerVM())
             return;
         auto scope = DECLARE_TOP_EXCEPTION_SCOPE(vm);
         BUN_LOAD_INTERNAL_MODULE(globalObject, InternalInspectorWorkerConsole, "node:inspector");
@@ -527,7 +524,7 @@ public:
         auto pending = ConnectionStatus::Pending;
         if (!this->status.compare_exchange_strong(pending, ConnectionStatus::Connected))
             return;
-        this->globalObject = context.jsGlobalObject();
+        this->globalObject = context.globalObject();
         ensureBunInspectorController(static_cast<Zig::GlobalObject*>(globalObject));
         this->keepAlive.setActive(this->shouldRefEventLoop);
         globalObject->setInspectable(true);
@@ -859,10 +856,10 @@ public:
         if (this->debuggerThreadMessageScheduledCount++ != 0)
             return;
         auto task = [connection = Ref { *this }](ScriptExecutionContext& context) {
-            connection->receiveMessagesOnDebuggerThread(context, static_cast<Zig::GlobalObject*>(context.jsGlobalObject()));
+            connection->receiveMessagesOnDebuggerThread(context, static_cast<Zig::GlobalObject*>(context.globalObject()));
         };
         if (!frontendContextIdentifier) {
-            debuggerScriptExecutionContext->postTaskConcurrently(WTF::move(task));
+            ScriptExecutionContext::postTaskTo(debuggerContextIdentifier, WTF::move(task));
             return;
         }
         ScriptExecutionContext::postTaskTo(frontendContextIdentifier, WTF::move(task));
@@ -885,7 +882,7 @@ public:
 
         if (this->jsThreadMessageScheduledCount++ == 0) {
             ScriptExecutionContext::postTaskTo(scriptExecutionContextIdentifier, [connection = Ref { *this }](ScriptExecutionContext& context) {
-                connection->receiveMessagesOnInspectorThread(context, static_cast<Zig::GlobalObject*>(context.jsGlobalObject()), true);
+                connection->receiveMessagesOnInspectorThread(context, static_cast<Zig::GlobalObject*>(context.globalObject()), true);
             });
         }
     }
@@ -901,7 +898,7 @@ public:
 
         if (this->jsThreadMessageScheduledCount++ == 0) {
             ScriptExecutionContext::postTaskTo(scriptExecutionContextIdentifier, [connection = Ref { *this }](ScriptExecutionContext& context) {
-                connection->receiveMessagesOnInspectorThread(context, static_cast<Zig::GlobalObject*>(context.jsGlobalObject()), true);
+                connection->receiveMessagesOnInspectorThread(context, static_cast<Zig::GlobalObject*>(context.globalObject()), true);
             });
         }
     }
@@ -914,6 +911,7 @@ public:
     WTF::Lock jsThreadMessagesLock = WTF::Lock();
     std::atomic<uint32_t> jsThreadMessageScheduledCount { 0 };
 
+    // The one it connected to.
     JSC::JSGlobalObject* globalObject { nullptr };
     // 0 for one that only hears of the workers that start.
     ScriptExecutionContextIdentifier scriptExecutionContextIdentifier;
@@ -1245,10 +1243,8 @@ static void ensureBunInspectorController(Zig::GlobalObject* globalObject)
     }
 }
 
-extern "C" void Bun__ensureDebugger(ScriptExecutionContextIdentifier scriptId, bool pauseOnStart)
+extern "C" void Bun__ensureDebugger(JSC::JSGlobalObject* globalObject, bool pauseOnStart)
 {
-
-    auto* globalObject = ScriptExecutionContext::getScriptExecutionContext(scriptId)->jsGlobalObject();
     ensureBunInspectorController(static_cast<Zig::GlobalObject*>(globalObject));
 
     globalObject->setInspectable(true);
@@ -1271,11 +1267,11 @@ extern "C" void Bun__ensureDebugger(ScriptExecutionContextIdentifier scriptId, b
 extern "C" NEVER_INLINE void BunDebugger__willHotReload()
 {
     JSC_BEGIN_REMOVABLE_ENTRY_POINT(Inspector, ReturnDefault, void)
-    if (debuggerScriptExecutionContext == nullptr) {
+    if (!debuggerContextIdentifier) {
         return;
     }
 
-    debuggerScriptExecutionContext->postTaskConcurrently([](ScriptExecutionContext& context) {
+    ScriptExecutionContext::postTaskTo(debuggerContextIdentifier, [](ScriptExecutionContext& context) {
         Locker<Lock> locker(inspectorConnectionsLock);
         for (auto& connections : *inspectorConnections) {
             for (auto& connection : connections.value) {
@@ -1290,11 +1286,11 @@ extern "C" NEVER_INLINE void BunDebugger__willHotReload()
 // https://github.com/nodejs/node/tree/main/src/inspector
 extern "C" void BunDebugger__notifyWaitingForDebugger(uint32_t scriptId)
 {
-    if (debuggerScriptExecutionContext == nullptr) {
+    if (!debuggerContextIdentifier) {
         return;
     }
 
-    debuggerScriptExecutionContext->postTaskConcurrently([scriptId](ScriptExecutionContext& context) {
+    ScriptExecutionContext::postTaskTo(debuggerContextIdentifier, [scriptId](ScriptExecutionContext& context) {
         Locker<Lock> locker(inspectorConnectionsLock);
         for (auto& connection : inspectorConnections->get(static_cast<ScriptExecutionContextIdentifier>(scriptId))) {
             if (connection->isNodeCDP) {
@@ -1384,35 +1380,27 @@ enum class WorkerStart : uint8_t {
     WaitsAndBreaks,
 };
 
-extern "C" WorkerStart BunDebugger__howWorkerStarts(Zig::GlobalObject* globalObject)
+extern "C" WorkerStart BunDebugger__howWorkerStarts(bool isAskedToWait)
 {
     if (!Bun::isDebuggerAdmitted())
         return WorkerStart::Unobserved;
-    auto start = WorkerStart::Unobserved;
-    auto& options = WebWorker__getMessagingProxy(globalObject->bunVM())->options();
-    if (options.execArgv) {
-        for (auto& argument : *options.execArgv) {
-            StringView name = StringView(argument).left(argument.find('='));
-            if (name == "--inspect-brk"_s || name == "--inspect-wait"_s)
-                start = WorkerStart::Waits;
-        }
-    }
+    auto start = isAskedToWait ? WorkerStart::Waits : WorkerStart::Unobserved;
     Locker<Lock> locker(inspectorConnectionsLock);
     for (auto& watcher : workerRegistry().watchers)
         start = std::max(start, watcher->preventShutdown ? WorkerStart::WaitsAndBreaks : WorkerStart::Observed);
-    return options.evalMode ? std::min(start, WorkerStart::Waits) : start;
+    return start;
 }
 
-extern "C" void BunDebugger__workerStarts(Zig::GlobalObject* globalObject, const BunString* path, bool waits)
+// `path` is empty for `eval: true`.
+extern "C" void BunDebugger__workerStarts(Zig::GlobalObject* globalObject, const BunString* path, const StringImpl* name, bool waits)
 {
-    auto& options = WebWorker__getMessagingProxy(globalObject->bunVM())->options();
     auto contextId = globalObject->scriptExecutionContext()->identifier();
     String pathString = path->toWTFString();
     InspectableWorker worker {
         contextId,
-        makeString("[worker "_s, contextId - 1, ']', options.name.isEmpty() ? ""_s : " "_s, StringView(options.name)),
-        options.evalMode ? emptyString() : pathString.startsWith("data:"_s) ? pathString.isolatedCopy()
-                                                                            : URL::fileURLWithFileSystemPath(pathString).string().isolatedCopy(),
+        makeString("[worker "_s, contextId - 1, ']', name ? " "_s : ""_s, StringView(name)),
+        pathString.isEmpty() ? emptyString() : pathString.startsWith("data:"_s) ? pathString.isolatedCopy()
+                                                                                : URL::fileURLWithFileSystemPath(pathString).string().isolatedCopy(),
     };
     waitingForConnection = waits;
     {
@@ -1438,7 +1426,7 @@ static Ref<BunInspectorConnection> createConnectionFromThisThread(JSGlobalObject
     connection->jsBunDebuggerOnMessageFunction = { JSC::getVM(globalObject), onMessage };
     connection->isNodeCDP = true;
     auto* context = defaultGlobalObject(globalObject)->scriptExecutionContext();
-    if (context != debuggerScriptExecutionContext) {
+    if (context->identifier() != debuggerContextIdentifier) {
         connection->frontendContextIdentifier = context->identifier();
         if (!frontendsOfThisThread)
             frontendsOfThisThread = new Connections;
@@ -1652,10 +1640,10 @@ extern "C" void Debugger__clearDebugEnd();
 // runs while it is closed).
 static bool postNodeInspectorControlMessage(NodeInspectorState& state, const String& message)
 {
-    if (!debuggerScriptExecutionContext)
+    if (!debuggerContextIdentifier)
         return false;
 
-    debuggerScriptExecutionContext->postTaskConcurrently([state = Ref { state }, message = message.isolatedCopy()](ScriptExecutionContext& context) {
+    ScriptExecutionContext::postTaskTo(debuggerContextIdentifier, [state = Ref { state }, message = message.isolatedCopy()](ScriptExecutionContext& context) {
         JSC::JSValue controlCallback;
         {
             Locker<Lock> locker(state->lock);
@@ -1663,7 +1651,7 @@ static bool postNodeInspectorControlMessage(NodeInspectorState& state, const Str
         }
         if (!controlCallback || !controlCallback.isCallable())
             return;
-        auto* globalObject = context.jsGlobalObject();
+        auto* globalObject = context.globalObject();
         auto& vm = globalObject->vm();
         auto scope = DECLARE_TOP_EXCEPTION_SCOPE(vm);
         MarkedArgumentBuffer arguments;
@@ -1703,7 +1691,7 @@ static void closeServerOfWorker(ScriptExecutionContextIdentifier context)
     };
     if (!postNodeInspectorControlMessage(*state, "{\"type\":\"close\"}"_s))
         return forget();
-    debuggerScriptExecutionContext->postTaskConcurrently([forget = WTF::move(forget)](ScriptExecutionContext&) { forget(); });
+    ScriptExecutionContext::postTaskTo(debuggerContextIdentifier, [forget = WTF::move(forget)](ScriptExecutionContext&) { forget(); });
 }
 
 // node:inspector.open(): starts (or reopens) the debugger-thread server and returns its ws:// URL;
@@ -2169,8 +2157,8 @@ JSC_DEFINE_HOST_FUNCTION(jsFunctionIsAcceptingInspectorConnections, (JSGlobalObj
 
 extern "C" void Bun__startJSDebuggerThread(Zig::GlobalObject* debuggerGlobalObject, ScriptExecutionContextIdentifier scriptId, const BunString* portOrPathString, int isAutomatic, bool isUrlServer, bool isNodeInspector, bool enableNodeCDP)
 {
-    if (!debuggerScriptExecutionContext)
-        debuggerScriptExecutionContext = debuggerGlobalObject->scriptExecutionContext();
+    if (!debuggerContextIdentifier)
+        debuggerContextIdentifier = debuggerGlobalObject->scriptExecutionContext()->identifier();
 
     JSC::VM& vm = debuggerGlobalObject->vm();
     auto scope = DECLARE_TOP_EXCEPTION_SCOPE(vm);
@@ -2206,9 +2194,9 @@ extern "C" void Bun__startJSDebuggerThread(Zig::GlobalObject* debuggerGlobalObje
 // inspector.open() when another thread has started the debugger thread.
 extern "C" void BunDebugger__serveOnDebuggerThread(ScriptExecutionContextIdentifier scriptId, const BunString* url)
 {
-    debuggerScriptExecutionContext->postTaskConcurrently([scriptId, url = url->toWTFString().isolatedCopy()](ScriptExecutionContext& context) {
+    ScriptExecutionContext::postTaskTo(debuggerContextIdentifier, [scriptId, url = url->toWTFString().isolatedCopy()](ScriptExecutionContext& context) {
         BunString urlString = Bun::toString(url);
-        Bun__startJSDebuggerThread(static_cast<Zig::GlobalObject*>(context.jsGlobalObject()), scriptId, &urlString, 0, false, true, false);
+        Bun__startJSDebuggerThread(static_cast<Zig::GlobalObject*>(context.globalObject()), scriptId, &urlString, 0, false, true, false);
     });
 }
 

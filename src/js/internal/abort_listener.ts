@@ -3,14 +3,13 @@ const { resistStopPropagation } = require("internal/shared");
 
 // To name the native function would keep Event, and all it leads to, in every compiled program that loads node:events.
 function callThroughSignal(signal: AbortSignal, listener: (event?: object) => void) {
-  const call = signal.$callAbortListener;
-  if (call === undefined) listener();
-  else call(signal, listener);
+  if (signal.$callAbortListener === undefined) listener();
+  else signal.$callAbortListener(listener);
 }
 
 const callAbortListener = IS_COMPILED_AHEAD_OF_TIME
   ? callThroughSignal
-  : $newCppFunction("JSEventTargetNode.cpp", "jsFunctionCallAbortListener", 2);
+  : $bindgen("EventTarget.bind.ts", "callAbortListener");
 
 function addAbortListener(signal: AbortSignal, listener: (event?: object) => void): Disposable {
   if (signal === undefined) {

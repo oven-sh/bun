@@ -10,6 +10,7 @@ import {
   getterHostFunctionName,
   getterSymbolName,
   hasThunk,
+  isConstantConfigurable,
   methodHostFunctionName,
   methodSymbolName,
   pathOfBoundNamespace,
@@ -26,6 +27,7 @@ import {
   FunctionDefinition,
   Getter,
   InternalFieldAccessor,
+  LocalStringType,
   Method,
   OptionalType,
   RefType,
@@ -60,6 +62,7 @@ import {
   type BuiltinPath,
   type CallMode,
   type Capability,
+  type ClassColumns,
   type DirectEntrySpec,
   type DirectForm,
   type DirectParameterSpec,
@@ -90,6 +93,7 @@ interface Joins {
   placements: ReadonlyMap<string, BuiltinPath>;
   /** What the files of the table declare themselves. */
   writtenMembers: ReadonlySet<BuiltinPath>;
+  writtenClasses: ReadonlyMap<BuiltinPath, ClassColumns>;
   /** The features that the files of the table give an entry. The functions of a namespace leave with the `$bindgen` that hands them out. */
   writtenFeatureUses: ReadonlyMap<BuiltinPath, readonly FeatureUseSpec[]>;
   nativeBindings: ReadonlySet<BuiltinPath>;
@@ -382,7 +386,7 @@ function capabilityOf(signature: Signature, result: TypeSpec, converted: readonl
   if (iteratesOperand(signature)) return "js";
   const touchesNoCell =
     isImmediate(result) && args.every(({ type }, index) => leavesCellsAlone(type, converted[index]));
-  return capability === "none" && !touchesNoCell ? "heap" : capability;
+  return capability === "none" && (!touchesNoCell || signature.checksTermination) ? "heap" : capability;
 }
 
 // A member of a class that runs JavaScript reads and writes whatever that does, and nothing is said of it beside that.
@@ -431,12 +435,46 @@ function createField(
       signature.throws ||
       isHeld(signature) ||
       signature.requiredArguments > 0 ||
+      signature.checksTermination ||
       args.some(({ type }) => type.canRefuse),
     uses,
     reads: columns.reads ?? (isOfClass && capability === "js" ? undefined : externalState),
     writes: pinsBytes && writes && !writes.includes("TypedArrayStorage") ? [...writes, "TypedArrayStorage"] : writes,
     implementation: columns.implementation ?? b.hostCall,
   };
+}
+
+// Compiled code passes `undefined` for an operand that a row requires and the call lacks, and the host function would count it.
+function createFieldsOfShortCall(
+  { args, requiredArguments }: Signature,
+  // mergeMembers() in build-entries.ts would give `never` to the rows that return `any`.
+  { this: receiver, returns }: DeclaredField,
+): DeclaredField[] {
+  if (requiredArguments === 0) return [];
+  const required = args.slice(0, requiredArguments);
+  const types = required.map((arg): [string, b.TableType] => [arg.name, arg === required.at(-1) ? b.notPassed : b.any]);
+  return [
+    {
+      this: receiver,
+      args: Object.fromEntries(types),
+      returns,
+      capability: "heap",
+      throws: true,
+      implementation: b.hostCall,
+    },
+  ];
+}
+
+function dispatchShortCall(
+  { signatures: [{ requiredArguments }] }: FunctionDefinition,
+  otherwise: DispatchDeclaration,
+): DispatchDeclaration {
+  if (requiredArguments === 0) return otherwise;
+  const branches = [
+    { tested: b.notPassed.spec, then: { signature: 0 } },
+    { tested: typeOfKind("other"), then: otherwise },
+  ];
+  return { argument: requiredArguments - 1, branches };
 }
 
 export function signatureOfBindgen(
@@ -573,7 +611,10 @@ function collectFunction(
       signature.requiredArguments > 0 || signature.rejects ? null : thunkOf(signature),
     ),
   );
-  const fields = overloads.flatMap(overload => overload.fields);
+  const fields = [
+    ...createFieldsOfShortCall(fn.signatures[0], overloads[0].fields[0]),
+    ...overloads.flatMap(overload => overload.fields),
+  ];
   // Nobody has read a member of a class of which the schema says nothing but that it is there.
   const isUnread = fn.signatures.every(
     signature =>
@@ -598,7 +639,7 @@ function collectFunction(
   return setMemberParts(isUnderPrototype ? b.method(path, written) : b.fn(path, written), {
     length: fn.length,
     // The last overload of a member that nobody has read is for the receivers that are no instances, which no argument tells.
-    dispatches: isUnread ? [] : [{ mode: "Call", root: dispatchOfBindgen(fn, dispatchWithin) }],
+    dispatches: isUnread ? [] : [{ mode: "Call", root: dispatchShortCall(fn, dispatchOfBindgen(fn, dispatchWithin)) }],
   });
 }
 
@@ -759,18 +800,27 @@ function cachedFieldOf(type: ClassType, accessor: Getter | InternalFieldAccessor
   return isConfigurable ? null : accessor.internalField;
 }
 
+/** Rust can store nothing else in a field that has a type. */
+function typeReadFromField(type: ClassType, { internalField, ifEmpty }: InternalFieldAccessor): TypeSpec | null {
+  const held = type.internalFieldClasses.get(internalField)?.typeOfJSValue;
+  if (held === undefined) return null;
+  if (held instanceof LocalStringType) return held.resultType;
+  return { type: "Union", members: [held.resultType, (ifEmpty === null ? b.strictNull : b.undefined).spec] };
+}
+
 function collectAccessor(type: ClassType, accessor: Getter | InternalFieldAccessor, path: BuiltinPath): Declaration[] {
   const getter = accessor instanceof Getter ? accessor : null;
   const isStatic = getter?.isStatic ?? false;
   const columns = getter?.columns ?? {};
   const cachedField = cachedFieldOf(type, accessor);
-  const isRead = getter !== null && saysResult(getter.type);
+  const typeOfField = accessor instanceof InternalFieldAccessor ? typeReadFromField(type, accessor) : null;
+  const isRead = typeOfField !== null || (getter !== null && saysResult(getter.type));
   const runsNoJavaScript = isRead || cachedField !== null || (getter !== null && getter.capability !== "js");
   const symbolColumns = symbolColumnsOfAccessor(type, accessor);
   if (!runsNoJavaScript && Object.keys(columns).length === 0) {
     return [createStructureMember(path, "Accessor", null, symbolColumns)];
   }
-  const written = getter === null ? b.any.spec : getter.type.resultType;
+  const written = getter === null ? (typeOfField ?? b.any.spec) : getter.type.resultType;
   const result = accessor.internalField === undefined ? written : computeCachedResult(written);
   const isPure = getter?.isPure ?? false;
   const touchesNoCell = getter !== null && getter.capability === "none" && !getter.passThis && isImmediate(result);
@@ -803,9 +853,9 @@ function collectAccessor(type: ClassType, accessor: Getter | InternalFieldAccess
 }
 
 /** A property that can be redefined may hold something else. */
-function collectConstant(type: ClassType, constant: Constant, path: BuiltinPath): Declaration[] {
-  const isConfigurable = constant.configurable ?? type.configurable;
-  return b.method(path, isConfigurable ? b.property(b.any) : b.constant(constant.value));
+function collectConstant(type: ClassType, constant: Constant, path: BuiltinPath, isStatic: boolean): Declaration[] {
+  const field = isConstantConfigurable(type, constant) ? b.property(b.any) : b.constant(constant.value);
+  return declareMember(path, isStatic, field);
 }
 
 function collectBuiltin(type: ClassType, builtin: Builtin, path: BuiltinPath): Declaration[] {
@@ -826,14 +876,15 @@ function directEntryOfMethod(type: ClassType, fn: FunctionDefinition): DirectEnt
 
 function collectClassMember(type: ClassType, member: ClassMember, path: BuiltinPath, isStatic: boolean): Declaration[] {
   if (member instanceof Getter || member instanceof InternalFieldAccessor) return collectAccessor(type, member, path);
-  if (member instanceof Constant) return collectConstant(type, member, path);
+  if (member instanceof Constant) return collectConstant(type, member, path, isStatic);
   if (!(member instanceof FunctionDefinition)) return collectBuiltin(type, member, path);
   const methods = member.signatures as readonly Method[];
   if (methods.some(method => method.privateSymbol !== undefined)) return [];
   if (isStatic) return collectFunction(member, path, null, signature => methodSymbolName(type, signature as Method));
   if (!hasInstanceReceiver(type)) return collectFunction(member, path, null, () => null);
-  // The host function answers undefined or a rejected promise for a receiver that is no instance, and the thunk takes an instance.
-  if (methods[0].invalidThis === "undefined" || methods[0].rejects)
+  // The host function takes a receiver that is no instance.
+  const { invalidThis, standInForThis, rejects } = methods[0];
+  if (invalidThis === "undefined" || invalidThis === "accept" || standInForThis !== undefined || rejects)
     return collectFunction(member, path, b.any.parameter, () => null, type.name);
   // The thunk of a function that `protoCaller` calls takes other arguments, and its host function reads the callee, which a frame of values lacks.
   if (type.protoCaller !== undefined) return collectFunction(member, path, type.parameterType, () => null, type.name);
@@ -879,8 +930,64 @@ function collectConstruction(type: ClassType, construction: Construction): Decla
   return isLongest ? field : { ...field, args: { ...field.args, $next: b.notPassed } };
 }
 
+function collectConstructions(type: ClassType): DeclaredField[] {
+  const fields = type.constructions.map(construction => collectConstruction(type, construction));
+  return fields.length === 0 ? [] : [...createFieldsOfShortCall(type.constructions[0], fields[0]), ...fields];
+}
+
+function dispatchOfConstructor(construct: FunctionDefinition): DispatchDeclaration {
+  const { signatures } = construct;
+  const first = signatures[0].requiredArguments === 0 ? 0 : 1;
+  const within = (signature: Signature) => ({ signature: first + signatures.indexOf(signature) });
+  return dispatchShortCall(construct, dispatchOfBindgen(construct, within));
+}
+
+const byName = (left: ClassMember, right: ClassMember) => compareBytes(left.name, right.name);
+
+/** `$bindgen` of the class is its constructor, which the realm makes at the first request. */
+function collectConstructorBinding(type: ClassType, path: BuiltinPath, { nativeBindings }: Joins): Declaration[] {
+  const binding = pathOfConstructorBinding(type);
+  if (!nativeBindings.has(binding)) return [];
+  return b.static(binding, {
+    getter: b.builtin(path),
+    capability: "heap",
+    implementation: b.generic,
+    runsUnseenCode: false,
+  });
+}
+
+const partsOfConstructor = ({ construct }: ClassType): Pick<MemberDeclaration, "length" | "dispatches"> => ({
+  length: construct?.length ?? null,
+  dispatches: construct === null ? [] : [{ mode: "Construct", root: dispatchOfConstructor(construct) }],
+});
+
+/** Of a global class that a file of the table declares. A row written by hand wins, and data/own-properties.txt has the method for util.inspect. */
+function completeWrittenClass(type: ClassType, { hasPrototype = true }: ClassColumns, joins: Joins): Declaration[] {
+  const { name } = type;
+  const isLeft = (path: BuiltinPath) => !joins.writtenMembers.has(path);
+  const collectSide = (side: "static" | "proto", members: readonly ClassMember[]) =>
+    members.toSorted(byName).flatMap(member => {
+      const path = pathOfMember(name, side, member.name);
+      const isCollected = isLeft(path) && member.name !== "@@inspectCustom";
+      return isCollected ? collectClassMember(type, member, path, side === "static") : [];
+    });
+  const tag = pathOfMember(name, "proto", "@@toStringTag");
+  return [
+    ...collectConstructorBinding(type, name, joins),
+    // Where nothing is said of the instances, nothing is said of what making one starts.
+    ...(hasPrototype && isLeft(name)
+      ? setMemberParts(b.construction(name, collectConstructions(type)), partsOfConstructor(type))
+      : []),
+    ...(hasPrototype && isLeft(tag) ? b.method(tag, b.property(b.enumeration([name]))) : []),
+    ...(hasPrototype ? collectSide("proto", type.protoMembers) : []),
+    ...collectSide("static", type.staticMembers),
+  ];
+}
+
 function collectClass(type: ClassType, joins: Joins): Declaration[] {
   const { construct, name, cpp } = type;
+  const written = joins.writtenClasses.get(name);
+  if (written !== undefined) return completeWrittenClass(type, written, joins);
   const { path, constructorPath } = pathOfClass(type, joins);
   const prototypeBase = prototypeBaseOf(type);
   const ofInstances = hasInstanceReceiver(type);
@@ -895,27 +1002,14 @@ function collectClass(type: ClassType, joins: Joins): Declaration[] {
       ? `globalObject->m_bindgenAdditions.m_classes[${cpp}::classIndex].getConcurrently()`
       : undefined,
     hasConstructor: construct !== null,
-    construct: type.constructions.map(construction => collectConstruction(type, construction)),
+    construct: collectConstructions(type),
     prototypeListsAllMembers: true,
   });
-  const byName = (left: ClassMember, right: ClassMember) => compareBytes(left.name, right.name);
-  const binding = pathOfConstructorBinding(type);
   return [
-    // `$bindgen` of the class is its constructor, which the realm makes at the first request.
-    ...(joins.nativeBindings.has(binding)
-      ? b.static(binding, {
-          getter: b.builtin(path),
-          capability: "heap",
-          implementation: b.generic,
-          runsUnseenCode: false,
-        })
-      : []),
+    ...collectConstructorBinding(type, path, joins),
     ...setMemberParts(
       declared.map(declaration => (declaration.declares === "Class" ? { ...declaration, name } : declaration)),
-      {
-        length: construct?.length ?? null,
-        dispatches: construct === null ? [] : [{ mode: "Construct", root: dispatchOfBindgen(construct) }],
-      },
+      partsOfConstructor(type),
     ),
     ...(prototypeBase === null ? [] : b.inherits(joinPath([path, "prototype"]), prototypeBase)),
     // setup${name}ClassStructure() in bindgen-emit.ts puts these on the prototype beside the members of the schema, and nothing else.
@@ -1061,8 +1155,10 @@ export async function collectBindgen(
   writtenMembers: ReadonlySet<BuiltinPath>,
   writtenFeatureUses: ReadonlyMap<BuiltinPath, readonly FeatureUseSpec[]>,
   problems: Problems,
+  writtenClasses: ReadonlyMap<BuiltinPath, ClassColumns> = new Map(),
 ): Promise<CollectedSchemas> {
-  const joins: Joins = { placements, writtenMembers, writtenFeatureUses, nativeBindings: findNativeBindings() };
+  const nativeBindings = findNativeBindings();
+  const joins: Joins = { placements, writtenMembers, writtenClasses, writtenFeatureUses, nativeBindings };
   // A type is named by the file that exports it, and another file may use it.
   const loaded: { file: string; schema: SchemaFile }[] = [];
   for (const source of [...sources].sort(compareBytes)) {

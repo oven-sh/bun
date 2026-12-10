@@ -2,7 +2,6 @@
 #include "Bindgen/ExternTraits.h"
 #include "Bindgen/SchemaStrings.h"
 #include "BunClientData.h"
-#include "JSAbortSignal.h"
 #include "JSBuffer.h"
 #include "JSDOMURL.h"
 #include "JSFetchHeaders.h"
@@ -174,11 +173,6 @@ extern "C" EncodedJSValue Bun__Bindgen__constructArrayFromValues(JSGlobalObject*
 }
 
 // What a thunk holds a result to that is declared as an instance of a class without a `.bind.ts` file. The value is not empty.
-extern "C" bool Bun__Bindgen__isAbortSignal(EncodedJSValue value)
-{
-    return !!dynamicDowncast<WebCore::JSAbortSignal>(JSValue::decode(value));
-}
-
 extern "C" bool Bun__Bindgen__isArrayBuffer(EncodedJSValue value)
 {
     auto* buffer = dynamicDowncast<JSArrayBuffer>(JSValue::decode(value));

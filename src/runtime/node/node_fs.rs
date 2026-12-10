@@ -1248,7 +1248,7 @@ mod _async_tasks {
     // `ReadFile`/`WriteFile` carry an `AbortSignal` field — opt them in so the
     // `const _ = assert!(…::HAVE_ABORT_SIGNAL)` invariants in `async_` hold and
     // `signal()` exposes it to `AsyncFSTask::run_from_js_thread`.
-    // SAFETY: as for `impl_fs_argument!`; the `AbortSignal` ref is thread-safe.
+    // SAFETY: as for `impl_fs_argument!`; the pool only asks the `AbortSignal` for `aborted()`, and the job is dropped on the JS thread.
     unsafe impl ThreadIsolatedArg for args::ReadFile<'static> {}
     // SAFETY: see above.
     unsafe impl ThreadIsolatedArg for args::WriteFile<'static> {}
@@ -9472,9 +9472,8 @@ fn map_rm_errno_narrow(e: E) -> E {
     }
 }
 
-/// The message that carried this descriptor to another thread was dropped. `descriptor` is the number that JavaScript saw.
-#[unsafe(no_mangle)]
-pub(crate) extern "C" fn Bun__closeTransferredDescriptor(descriptor: i64, is_socket: bool) {
+#[bun_core::define_linked(bun_jsc)]
+fn __bun_close_transferred_descriptor(descriptor: i64, is_socket: bool) {
     #[cfg(windows)]
     if is_socket {
         let _ = FD::from_system(descriptor as usize as *mut core::ffi::c_void)

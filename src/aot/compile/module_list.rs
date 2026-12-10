@@ -272,7 +272,7 @@ impl Collector<'_, '_> {
         let mut names: Vec<Vec<u8>> = exports
             .map(|export| self.atoms.bytes(export.name).to_vec())
             .collect();
-        names.shared_sort_unstable();
+        names.shared_sort_by(|a, b| strings::order_utf16(a, b));
         names.dedup();
         names
     }

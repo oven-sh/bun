@@ -27,7 +27,7 @@ fn parse_worker_environment(text: &[u8]) -> node_options::Parsed {
 #[optimize(size)]
 pub(crate) fn check_worker_options(
     environment: Option<&[u8]>,
-    exec_argv: &[bun_core::WTFStringImpl],
+    exec_argv: &[bun_core::SharedString],
 ) -> Option<Vec<u8>> {
     bun_removable_features::removable_definition!(NodeWorker, check_worker_options);
     let refuse_permission = |parsed: node_options::Parsed| {
@@ -76,7 +76,7 @@ pub(crate) fn with_thread_options<T>(
 
 fn with_options_of_worker<T>(
     environment: Option<&[u8]>,
-    exec_argv: Option<&[bun_core::WTFStringImpl]>,
+    exec_argv: Option<&[bun_core::SharedString]>,
     read: impl FnOnce(Options<'_>) -> T,
 ) -> T {
     if environment.is_none() && exec_argv.is_none() {
@@ -109,7 +109,7 @@ pub(crate) fn gate_builtins_of_worker(vm: &VirtualMachine) {
 #[optimize(size)]
 pub(crate) fn limits_of_worker(
     environment: Option<&[u8]>,
-    exec_argv: Option<&[bun_core::WTFStringImpl]>,
+    exec_argv: Option<&[bun_core::SharedString]>,
 ) -> WorkerLimits {
     bun_removable_features::removable_definition!(Worker, limits_of_worker);
     with_options_of_worker(environment, exec_argv, |options| WorkerLimits {

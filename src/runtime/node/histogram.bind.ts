@@ -8,7 +8,6 @@ const nodeClass = {
   construct: "illegal",
   configurable: true,
   enumerable: false,
-  gettersThrowInvalidThis: true,
   nodeInvalidThis: true,
 } as const;
 const bigInt = { getter: b.u64.asBigInt } as const;

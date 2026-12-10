@@ -933,13 +933,14 @@ __attribute__((minsize)) static WTF::String generateHeapProfile(JSC::VM& vm)
     return output.toString();
 }
 
-static WTF::String generateHeapSnapshotV8(JSC::VM& vm)
+static WTF::String generateHeapSnapshotV8(JSC::VM& vm, bool exposesNumericValues)
 {
     vm.ensureHeapProfiler();
     auto& heapProfiler = *vm.heapProfiler();
     heapProfiler.clearSnapshots();
 
     JSC::BunV8HeapSnapshotBuilder builder(heapProfiler);
+    builder.setExposesNumericValues(exposesNumericValues);
     WTF::String json = builder.json();
     heapProfiler.clearSnapshots();
     return json;
@@ -953,8 +954,8 @@ extern "C" BunString Bun__generateHeapProfile(JSC::VM* vm)
     return Bun::toStringRef(result).leak();
 }
 
-extern "C" BunString Bun__generateHeapSnapshotV8(JSC::VM* vm)
+extern "C" BunString Bun__generateHeapSnapshotV8(JSC::VM* vm, bool exposesNumericValues)
 {
-    WTF::String result = Bun::generateHeapSnapshotV8(*vm);
+    WTF::String result = Bun::generateHeapSnapshotV8(*vm, exposesNumericValues);
     return Bun::toStringRef(result).leak();
 }

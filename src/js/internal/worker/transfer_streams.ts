@@ -4,7 +4,7 @@ const { kDeserialize, kTransfer, kTransferList } = require("internal/worker/js_t
 const { SafeWeakMap } = require("internal/primordials");
 
 const setSidesOfTransformStream = $newCppFunction(
-  "StructuredClone.cpp",
+  "StructuredCloneBinding.cpp",
   "jsFunctionSetSidesOfTransferredTransformStream",
   3,
 );

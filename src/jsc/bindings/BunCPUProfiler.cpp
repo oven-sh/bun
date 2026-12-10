@@ -997,6 +997,11 @@ __attribute__((minsize)) void stopCPUProfiler(JSC::VM& vm, WTF::String* outJSON,
 
 } // namespace Bun
 
+extern "C" bool Bun__isCPUProfilerRunning()
+{
+    return Bun::isCPUProfilerRunning();
+}
+
 extern "C" void Bun__startCPUProfiler(JSC::VM* vm)
 {
     Bun::startCPUProfiler(*vm);

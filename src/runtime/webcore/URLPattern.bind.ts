@@ -50,6 +50,8 @@ const matches = {
 export const URLPattern = b.class({
   rustPath: "crate::webcore::URLPattern",
   webIDL: true,
+  nodeInvalidThis: "illegalInvocation",
+  errorCodeIfCalled: "ERR_CONSTRUCT_CALL_REQUIRED",
   construct: [
     { args: { input, options }, ...constructs },
     { args: { input, baseURL: URLPatternBaseURL, options }, ...constructs, rustName: "constructor_with_base_url" },

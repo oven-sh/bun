@@ -77,7 +77,7 @@ Error.prototype : constructor/wc message/wc name/wc toString/wc
 EvalError : length/? name/? prototype/-
 EvalError.prototype : constructor/wc message/wc name/wc
 Event : AT_TARGET/- BUBBLING_PHASE/- CAPTURING_PHASE/- NONE/- length/c name/c prototype/-
-Event.prototype : @@toStringTag/c AT_TARGET/- BUBBLING_PHASE/- CAPTURING_PHASE/- NONE/- bubbles/ac cancelBubble/ac cancelable/ac composed/ac composedPath/wc constructor/wc currentTarget/ac defaultPrevented/ac eventPhase/ac initEvent/wc preventDefault/wc returnValue/ac srcElement/ac stopImmediatePropagation/wc stopPropagation/wc target/ac timeStamp/ac type/ac
+Event.prototype : @@toStringTag/c AT_TARGET/- BUBBLING_PHASE/- CAPTURING_PHASE/- NONE/- bubbles/ac cancelBubble/ac cancelable/ac composed/ac composedPath/wc constructor/wc currentTarget/ac defaultPrevented/ac eventPhase/ac initEvent/wc isTrusted/a preventDefault/wc returnValue/ac srcElement/ac stopImmediatePropagation/wc stopPropagation/wc target/ac timeStamp/ac type/ac
 EventTarget : length/c name/c prototype/-
 EventTarget.prototype : @@toStringTag/c addEventListener/wc constructor/wc dispatchEvent/wc removeEventListener/wc
 File : length/c name/c prototype/-

@@ -270,7 +270,9 @@ impl FileLowering<'_, '_, '_, '_> {
                 StmtKind::Expr(expression) => {
                     members.push(self.find_member_of_emitted_enum(expression, object)?);
                 }
-                StmtKind::Return(returned) if self.symbol_named_by(returned) == Some(object) => {
+                StmtKind::Return(returned)
+                    if returned.is_some() && self.symbol_named_by(returned) == Some(object) =>
+                {
                     returns_object = true;
                 }
                 _ => return None,

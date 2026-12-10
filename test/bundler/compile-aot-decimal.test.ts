@@ -451,6 +451,26 @@ describe.concurrent("literals", () => {
     expect(result).toEqual({ stdout: "-1 1.5\n", stderr: "", exitCode: 0 });
   });
 
+  test.skipIf(locksEnvironment)("but not in a file on disk that it forks: bun goes by the variables", async () => {
+    const sources = {
+      "main.js": `
+        import { fork } from "node:child_process";
+        if (process.send) throw new Error("the program again");
+        for (const env of [{}, { BUN_JSC_useDecimal: "1", BUN_JSC_useDecimalLiterals: "1" }]) {
+          const child = fork("child.js", { env: { ...process.env, ...env } }).on("message", it => console.log(it));
+          await new Promise(resolve => child.on("close", resolve));
+        }
+      `,
+      "child.js": `
+        let literal;
+        try { literal = eval("1.50m"); } catch (error) { literal = error.name; }
+        process.send(typeof Decimal + " " + String(literal), () => process.disconnect());
+      `,
+    };
+    const result = await compileAndRun([], sources, literals);
+    expect(result).toEqual({ stdout: "undefined SyntaxError\nfunction 1.5\n", stderr: "", exitCode: 0 });
+  });
+
   test.skipIf(!!unsupported)("--aot", async () => {
     expect(await runCompiled(files, literals)).toEqual({ stdout: printed, stderr: "", exitCode: 0 });
   });
@@ -503,6 +523,62 @@ describe.concurrent("literals", () => {
 
     test.skipIf(!!unsupported)("--aot", async () => {
       expect(await runCompiled(sources, literals)).toEqual(expected);
+    });
+  });
+
+  describe.skipIf(!!unsupported)("--aot: toString() gives the text of a function that does the same", () => {
+    const expressions = {
+      "-(true ? 1m : 0)": "TypeError",
+      "-(null ?? -1m)": "TypeError",
+      "-(1m || 2)": "TypeError",
+      "-((true && 1m) || 2)": "TypeError",
+      "-(true || false ? 1m : 0)": "TypeError",
+      "- -(false ? 0 : (1m ?? 2))": "TypeError",
+      "-((true ? (1m as any) : 0) as any)": "TypeError",
+      "-(true && 1m)!": "TypeError",
+      "-(1m)": "-1",
+      "true ? -1m : 0": "-1",
+    };
+    const functions = Object.keys(expressions).map(expression => `() => ${expression}`);
+    const shown = `function (c, g) {
+      1m; -2m; c ? 1m : g(); g(), -1m;
+      return [- -1m, -(true ? -1m : 0), -(true && (null ?? 1m)), -(true && 1m)!, -(true ? (1m as any) : 0)];
+    }`;
+    // A minified executable has the functions of a file as Bun prints them, or all of them as they are written.
+    const sources = {
+      ...Object.fromEntries([shown, ...functions].map((it, i) => [`${i}.ts`, `export default [${it}];`])),
+      "main.js": `
+        ${[shown, ...functions].map((_, i) => `import f${i} from "./${i}.ts";`).join("\n")}
+        const run = f => { try { return String(f()); } catch (error) { return error.name; } };
+        console.log(String(f0[0]));
+        for (const [f] of [${functions.map((_, i) => `f${i + 1}`)}]) console.log(run(f), run((0, eval)(String(f))));
+        try { run.missing(run.never ? -(true ? 1m : 0) : -1m); } catch (error) { console.log(error.message); }
+      `,
+    };
+    const expected = (text: string) => ({
+      stdout: [
+        text,
+        ...Object.values(expressions).map(result => `${result} ${result}`),
+        "run.missing is not a function. (In 'run.missing(run.never ? -(0, 1m) : -1m)', 'run.missing' is undefined)",
+        "",
+      ].join("\n"),
+      stderr: "",
+      exitCode: 0,
+    });
+
+    test("as it is written", async () => {
+      expect(await runCompiled(sources, literals)).toEqual(
+        expected(`function(c, g) {
+      1m; -2m; c ? 1m : g(); g(), -1m;
+      return [- -1m, -(0, -1m), -(0, (1m)), -(0, 1m), -(0, (1m))];
+    }`),
+      );
+    });
+
+    test.skipIf(isMacOS)("--minify-whitespace", async () => {
+      expect(await compileAndRun(["--aot", "--minify-whitespace"], sources, literals)).toEqual(
+        expected("function(c,g){c||g();g();return[- -1m,-(0,-1m),-(0,1m),-(0,1m),-(0,1m)]}"),
+      );
     });
   });
 });

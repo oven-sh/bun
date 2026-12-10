@@ -191,6 +191,7 @@ struct Printer<'f, 'a, 'c, 'p, 's> {
     minifies_syntax: bool,
     gaps: u32,
     end_of_number: usize,
+    place_of_decimal: (usize, usize),
     start: usize,
     start_of_statement: usize,
     start_of_arrow_body: usize,
@@ -244,6 +245,7 @@ impl<'f, 'a, 'c, 'p, 's> Printer<'f, 'a, 'c, 'p, 's> {
             file,
             gaps: 0,
             end_of_number: usize::MAX,
+            place_of_decimal: (0, 0),
             start,
             start_of_statement: usize::MAX,
             start_of_arrow_body: usize::MAX,
@@ -262,6 +264,7 @@ impl<'f, 'a, 'c, 'p, 's> Printer<'f, 'a, 'c, 'p, 's> {
             minifies_syntax: false,
             gaps: 0,
             end_of_number: usize::MAX,
+            place_of_decimal: (0, 0),
             start: 0,
             start_of_statement: usize::MAX,
             start_of_arrow_body: usize::MAX,
@@ -955,8 +958,26 @@ impl Printer<'_, '_, '_, '_, '_> {
             UnOp::PreInc => self.operator(b"++"),
             UnOp::PreDec => self.operator(b"--"),
         }
+        let start_of_operand = self.text.len();
+        self.place_of_decimal = (0, 0);
         self.expression(operand, Level::Prefix.below(), Around::default());
+        if op == UnOp::Minus && self.place_of_decimal == (start_of_operand, self.text.len()) {
+            self.after_sign_and_decimal(start, operand);
+        }
         (start, wraps)
+    }
+
+    /// `-1m` is a literal, and `-(true ? 1m : 0)` is none.
+    #[cold]
+    fn after_sign_and_decimal(&mut self, start: usize, operand: ExprId) {
+        if self.file.hir.decimal_literal(operand).is_some() {
+            self.place_of_decimal.0 = start;
+            return;
+        }
+        let literal = self.text.split_off(self.place_of_decimal.0);
+        self.print(b"(0, ");
+        self.text.extend_from_slice(literal.trim_ascii_start());
+        self.text.push(b')');
     }
 
     fn expression(&mut self, expression: ExprId, level: Level, mut around: Around) {
@@ -1022,6 +1043,7 @@ impl Printer<'_, '_, '_, '_, '_> {
                 self.text
                     .extend_from_slice(self.file.queries.atom_bytes(text));
                 self.text.push(b'm');
+                self.place_of_decimal = (start.0, self.text.len());
                 start
             }
             ExprKind::Regex { .. } => {

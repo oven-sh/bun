@@ -119,6 +119,7 @@ impl Printer<'_, '_, '_, '_, '_> {
         if replaced[..behind]
             .last()
             .is_some_and(|part| calls_without_this(&part))
+            && !(self.file.decisions()).is_decimal_literal_in_bun_run(hir, operand)
         {
             return;
         }
@@ -272,7 +273,7 @@ impl Printer<'_, '_, '_, '_, '_> {
                 ExprKind::Binary { op, left, .. } => {
                     matches!(self.find_left_constant(op, left), Some((_, false)))
                 }
-                _ => false,
+                _ => hir.decimal_literal(expression).is_some(),
             }
     }
 

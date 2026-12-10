@@ -249,20 +249,24 @@ impl Finder<'_, '_> {
 
     fn add_operator_printed_as_one_operand(&mut self, expression: ExprId) {
         let hir = self.hir;
+        let start = start_inside_parentheses(hir, expression);
+        let would_be_literal = self.would_be_signed_decimal_literal(expression);
         let Some(kept) = self.find_operand_kept(expression) else {
             if let ExprKind::Binary { left, right, .. } = hir[expression].kind {
+                if would_be_literal {
+                    self.replace(start, start, Box::new(*b"0, "));
+                }
                 self.leave_out(end_of_expr(hir, left), end_of_expr(hir, right));
             }
             return;
         };
         let in_front: &[u8] = if self.opened.contains(&expression) {
             b"("
-        } else if self.would_be_reference(expression, kept) {
+        } else if would_be_literal || self.would_be_reference(expression, kept) {
             b"0, "
         } else {
             b""
         };
-        let start = start_inside_parentheses(hir, expression);
         self.replace(start, start_of(hir, kept), in_front.into());
         self.leave_out(end_of_expr(hir, kept), hir[expression].end);
         for operator in self.find_operators_that_would_end_head_of_loop(expression, kept) {
@@ -466,6 +470,20 @@ impl Finder<'_, '_> {
             }
             _ => false,
         }
+    }
+
+    /// `-(1m)` is a literal, and `-(true ? 1m : 0)` is none.
+    fn would_be_signed_decimal_literal(&self, expression: ExprId) -> bool {
+        let hir = self.hir;
+        let mut operand = expression;
+        while let Parent::Expr(parent) = self.bound.parent_of_expr(operand) {
+            if hir.type_assertion_operand(parent) != Some(operand) {
+                return matches!(hir[parent].kind, ExprKind::Unary { op, .. } if op == UnOp::Minus)
+                    && (self.decisions).is_decimal_literal_in_bun_run(hir, expression);
+            }
+            operand = parent;
+        }
+        false
     }
 
     fn find_operators_that_would_end_head_of_loop(

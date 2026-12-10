@@ -349,6 +349,7 @@ pub struct ImageEditor<'a> {
     format: ExecutableFormat,
     architecture: Architecture,
     spans: Vec<MappedSpan>,
+    kept_slots: usize,
 }
 
 impl<'a> ImageEditor<'a> {
@@ -368,7 +369,18 @@ impl<'a> ImageEditor<'a> {
             format,
             architecture,
             spans,
+            kept_slots: 0,
         })
+    }
+
+    /// Cuts leave the slots free that the sections of a payload with compiled code take.
+    pub fn keep_room_for_code(&mut self) {
+        self.kept_slots = match self.format {
+            // The slots are the program headers that a template is linked with.
+            ExecutableFormat::Elf => 0,
+            // The code, and the data behind it.
+            ExecutableFormat::MachO | ExecutableFormat::Pe => 2,
+        };
     }
 
     pub fn format(&self) -> ExecutableFormat {
@@ -410,11 +422,12 @@ impl<'a> ImageEditor<'a> {
 
     pub fn cut_model(&self) -> CutModel {
         let bytes: &[u8] = &**self.bytes;
-        match self.format {
+        let model = match self.format {
             ExecutableFormat::Elf => elf_ranges::cut_model(bytes),
             ExecutableFormat::MachO => macho_ranges::cut_model(bytes),
             ExecutableFormat::Pe => pe_ranges::cut_model(bytes),
-        }
+        };
+        model.keep_slots(self.kept_slots)
     }
 
     /// Where a cut takes slots of a table that has few, what an earlier cut took out of the file is there again, as zeros, and its

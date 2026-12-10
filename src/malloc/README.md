@@ -53,14 +53,20 @@ The scavenger's thread purges slices that stay free, within `purge_delay`. A thr
 `mi_on_thread_idle_start`, and the scavenger _sweeps_ it while it sleeps: it releases the thread's empty pages and discards
 the free parts of the others (`sweep.rs`).
 
+On Linux and Windows, purged memory reads as zeros without being resident, so `calloc` does not touch it. On macOS only
+memory that was never used does. Mapping over part of an arena there is no substitute: the old pages stay in their VM object, and
+`MADV_FREE_REUSABLE` silently does nothing for an object that two map entries share.
+
 A purge of many slices also discards their bitmaps and page records. They stay mapped, and a stale reference reads
 zeros. The records of heaps and threads are only kept for reuse.
 
 ## Running out of address space
 
+An allocation that fails is tried once more after a collection.
+
 4 MiB of the first arena are kept for slabs, and used when nothing else is left. JavaScript can catch the failure of a large
-buffer, and the garbage collector then needs small blocks that it cannot do without. Another 4 MiB are kept for records,
-which are never put in an arena.
+buffer, and the garbage collector then needs small blocks that it cannot do without. They stay committed, so that a
+commit limit cannot refuse them. Another 4 MiB are kept for records, which are never put in an arena.
 
 ## Locks
 

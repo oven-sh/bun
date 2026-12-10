@@ -791,6 +791,8 @@ fn bind_scanned_modules(
             owners_behind_import_calls: imports.owners_behind_import_calls,
             holders: imports.holders,
             holders_by_call: OnceLock::new(),
+            names_of_dynamic_stars: OnceLock::new(),
+            requests_by_target: OnceLock::new(),
             answer_members: imports.answer_members,
             names_read_on_answers: imports.names_read_on_answers,
             exports,

@@ -15,8 +15,12 @@ const answersTimer = { this: [table.returned] };
 // The handle of the native timer holds the wrapper again. Only the firing takes it out, as `this` of the callback of that timer, which the entry that stored the callback says.
 const keepsTimer = { this: [table.returned, table.storedIn(table.nativeCell("Timeout.wrapper"))] };
 
+// See across_threads.rs.
+const threads = "any";
+
 const chainable = {
   returns: b.self,
+  threads,
   passThis: true,
   answersThis: true,
   invalidThis: "undefined",
@@ -24,10 +28,17 @@ const chainable = {
 } as const;
 const ref = { ...chainable, rustName: "do_ref" } as const;
 const unref = { ...chainable, rustName: "do_unref" } as const;
-const destroyed = { getter: b.bool, pure: true } as const;
-const hasRef = { returns: b.bool, invalidThis: "undefined", uses: inspectsTimer } as const;
-const dispose = { capability: "js", invalidThis: "undefined", name: "", uses: inspectsTimer } as const;
-const toPrimitive = { returns: b.u64, invalidThis: "undefined", name: "", uses: inspectsTimer } as const;
+const destroyed = { getter: b.bool, pure: true, threads } as const;
+const hasRef = { returns: b.bool, invalidThis: "undefined", uses: inspectsTimer, threads } as const;
+const dispose = {
+  capability: "js",
+  passThis: true,
+  invalidThis: "undefined",
+  name: "",
+  uses: inspectsTimer,
+  threads,
+} as const;
+const toPrimitive = { returns: b.u64, invalidThis: "undefined", name: "", uses: inspectsTimer, threads } as const;
 
 export const Timeout = b.class({
   rustPath: "crate::timer::TimeoutObject",
@@ -38,16 +49,16 @@ export const Timeout = b.class({
   proto: {
     _destroyed: destroyed,
     _idleStart: { getter: b.any, setter: { capability: "js" }, passThis: true },
-    _idleTimeout: { setter: true, internalField: "idleTimeout" },
-    _onTimeout: { getter: b.any, setter: { capability: "js" }, passThis: true },
-    _repeat: { setter: true, internalField: "repeat" },
+    _idleTimeout: { setter: true, internalField: "idleTimeout", threads },
+    _onTimeout: { getter: b.any, setter: { capability: "js" }, passThis: true, threads },
+    _repeat: { setter: true, internalField: "repeat", threads },
     close: { ...chainable, capability: "js" },
     hasRef,
     ref,
     refresh: { ...chainable, capability: "js", uses: keepsTimer },
     unref,
     "@@dispose": dispose,
-    "@@toPrimitive": { ...toPrimitive, throws: true },
+    "@@toPrimitive": { ...toPrimitive, passThis: true, throws: true },
   },
 });
 
@@ -58,7 +69,7 @@ export const Immediate = b.class({
   internalFields: ["arguments", "callback"],
   proto: {
     _destroyed: destroyed,
-    hasRef,
+    hasRef: { ...hasRef, passThis: true },
     ref,
     unref,
     "@@dispose": dispose,

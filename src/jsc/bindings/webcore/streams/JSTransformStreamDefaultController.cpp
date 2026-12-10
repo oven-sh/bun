@@ -119,7 +119,7 @@ JSC_DEFINE_HOST_FUNCTION(jsTransformStreamDefaultControllerPrototype_inspectCust
     auto scope = DECLARE_THROW_SCOPE(vm);
     JSValue thisValue = callFrame->thisValue().toThis(lexicalGlobalObject, JSC::ECMAMode::strict());
     auto* thisObject = dynamicDowncast<JSTransformStreamDefaultController>(thisValue);
-    if (!thisObject || Bun::isOfOtherThread(thisObject->vm(), thisObject)) [[unlikely]]
+    if (!thisObject || Bun::belongsToAnotherThread(thisObject)) [[unlikely]]
         return JSValue::encode(thisValue);
     JSObject* data = constructEmptyObject(lexicalGlobalObject);
     Bun::putDirectNamed(vm, data, "stream"_s, thisObject->m_stream.get() ? JSValue(thisObject->m_stream.get()) : jsUndefined());
@@ -230,7 +230,7 @@ JSC_DEFINE_HOST_FUNCTION(jsWebStreamsHandler_onTSPerformTransformRejected, (JSGl
 
 JSC_DEFINE_CUSTOM_GETTER(jsTransformStreamDefaultControllerPrototypeGetter_desiredSize, (JSGlobalObject * globalObject, EncodedJSValue thisValue, PropertyName))
 {
-    if (Bun::throwIfStreamOfOtherThread(globalObject, JSValue::decode(thisValue))) [[unlikely]]
+    if (Bun::throwIfOfAnotherThread(globalObject, JSValue::decode(thisValue))) [[unlikely]]
         return {};
     auto& vm = getVM(globalObject);
     auto scope = DECLARE_THROW_SCOPE(vm);
@@ -248,7 +248,7 @@ JSC_DEFINE_CUSTOM_GETTER(jsTransformStreamDefaultControllerPrototypeGetter_desir
 
 JSC_DEFINE_HOST_FUNCTION(jsTransformStreamDefaultControllerPrototypeFunction_enqueue, (JSGlobalObject * globalObject, CallFrame* callFrame))
 {
-    if (Bun::throwIfStreamOfOtherThread(globalObject, callFrame->thisValue())) [[unlikely]]
+    if (Bun::throwIfOfAnotherThread(globalObject, callFrame->thisValue())) [[unlikely]]
         return {};
     auto& vm = getVM(globalObject);
     auto scope = DECLARE_THROW_SCOPE(vm);
@@ -262,7 +262,7 @@ JSC_DEFINE_HOST_FUNCTION(jsTransformStreamDefaultControllerPrototypeFunction_enq
 
 JSC_DEFINE_HOST_FUNCTION(jsTransformStreamDefaultControllerPrototypeFunction_error, (JSGlobalObject * globalObject, CallFrame* callFrame))
 {
-    if (Bun::throwIfStreamOfOtherThread(globalObject, callFrame->thisValue())) [[unlikely]]
+    if (Bun::throwIfOfAnotherThread(globalObject, callFrame->thisValue())) [[unlikely]]
         return {};
     auto& vm = getVM(globalObject);
     auto scope = DECLARE_THROW_SCOPE(vm);
@@ -276,7 +276,7 @@ JSC_DEFINE_HOST_FUNCTION(jsTransformStreamDefaultControllerPrototypeFunction_err
 
 JSC_DEFINE_HOST_FUNCTION(jsTransformStreamDefaultControllerPrototypeFunction_terminate, (JSGlobalObject * globalObject, CallFrame* callFrame))
 {
-    if (Bun::throwIfStreamOfOtherThread(globalObject, callFrame->thisValue())) [[unlikely]]
+    if (Bun::throwIfOfAnotherThread(globalObject, callFrame->thisValue())) [[unlikely]]
         return {};
     auto& vm = getVM(globalObject);
     auto scope = DECLARE_THROW_SCOPE(vm);

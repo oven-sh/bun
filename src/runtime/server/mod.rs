@@ -422,6 +422,7 @@ impl<'a> DispatchedRequest<'a> {
 
 impl Drop for DispatchedRequest<'_> {
     fn drop(&mut self) {
+        let _locker = self.head_lock.lock();
         self.request_context.get().detach_request();
     }
 }

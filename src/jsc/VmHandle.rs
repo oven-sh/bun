@@ -165,6 +165,10 @@ impl Shared {
             self.notify();
         } else {
             el.wakeup();
+            if crate::js_threads::enabled() {
+                // SAFETY: as in `event_loop`.
+                unsafe { crate::js_threads::runner::did_post_task(self.hot.vm) };
+            }
         }
     }
 

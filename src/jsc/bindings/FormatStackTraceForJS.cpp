@@ -618,7 +618,7 @@ static JSValue computeErrorInfoToJSValueWithoutSkipping(JSC::VM& vm, Vector<Stac
     auto scope = DECLARE_THROW_SCOPE(vm);
 
     auto isInsideCallback = [&]() -> bool& {
-        return Bun::isOfOtherThread(vm, globalObject) ? Bun::BindingsOfThread::of(vm).isInsideErrorPrepareStackTraceCallback : globalObject->isInsideErrorPrepareStackTraceCallback;
+        return Bun::belongsToAnotherThread(globalObject) ? Bun::BindingsOfThread::of(vm).isInsideErrorPrepareStackTraceCallback : globalObject->isInsideErrorPrepareStackTraceCallback;
     };
 
     // Error.prepareStackTrace - https://v8.dev/docs/stack-trace-api#customizing-stack-traces

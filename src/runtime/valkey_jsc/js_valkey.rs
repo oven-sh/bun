@@ -696,9 +696,9 @@ impl JSValkeyClient {
         ))
     }
 
-    /// The script that created the client is gone (its `Bun.ModuleGraph` was disposed).
+    /// The script that created the client is gone (its `Bun.ModuleGraph` was disposed, or its `Thread` is ending).
     fn context_stopped(&self) -> bool {
-        !self.vm.is_context_live(self.context)
+        !self.vm.is_context_live(self.context) || self.vm.is_ending_js_thread.get()
     }
 
     pub(crate) fn reconnect(self: &RefPtr<Self>, object: Object<'_>) {

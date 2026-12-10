@@ -3416,7 +3416,7 @@ export interface FunctionField extends Omit<SignatureOptions, "rustPath" | "cppS
   /** Before that, this Rust function is asked for an instance to take the place of `this`: `fn(&JsHeap<'a>, JsLocal<'a>) -> Option<JsWrapper<'a, Self>>`. */
   standInForThis?: string;
   /** Defaults to the class's. */
-  threads?: Threads;
+  threads?: MemberThreads;
   /** Defaults to the class's. */
   enumerable?: boolean;
   /** Key the function by this private builtin name (`$name` in src/js) instead of a string. */
@@ -3502,7 +3502,7 @@ export interface GetterField extends SignatureColumns, EntryColumns {
   /** For a static getter: JavaScript sees a data property, whose value is what the getter returns at each read. */
   looksLikeData?: boolean;
   /** Defaults to the class's. */
-  threads?: Threads;
+  threads?: MemberThreads;
 }
 
 /** An accessor that reads an internal field in C++, without calling Rust. With `setter: true` it also stores any value assigned to it. */
@@ -3533,11 +3533,13 @@ export interface ConstantField {
 /** Several functions are the overloads of one. `rustName` tells their Rust functions apart. A key that starts with `@@` is a well-known symbol: `@@iterator` is `Symbol.iterator`. `@@inspectCustom` is `Symbol.for("nodejs.util.inspect.custom")`. */
 export type Field =
   FunctionField | readonly FunctionField[] | GetterField | InternalFieldField | BuiltinField | ConstantField;
-/** Who may use the struct of an instance that threads share: the thread that made it, one thread at a time, or all at once. */
-export type Threads = "owner" | "locked" | "any";
+/** Who may use the struct of an instance: "Threads" in docs/project/bindgen.mdx. */
+export type ClassThreads = "owner" | "locked" | "any" | "claimed";
+export type MemberThreads = "owner" | "locked" | "any" | "forwarded";
 
-function checkedThreads(threads: Threads | undefined): Threads | undefined {
-  assert([undefined, "owner", "locked", "any"].includes(threads), 'threads is "owner", "locked" or "any"');
+function checkedThreads<T extends string>(threads: T | undefined, ...more: T[]): T | undefined {
+  const allowed = ["owner", "locked", "any", ...more];
+  assert(threads === undefined || allowed.includes(threads), `threads is one of ${allowed.join(", ")}`);
   return threads;
 }
 
@@ -3600,9 +3602,7 @@ export interface ClassOptions extends ClassTableColumns {
   /** The struct's method that calls every native function of `proto`. It receives a pointer to the function. */
   protoCaller?: string;
   /** Defaults to `"owner"`. */
-  threads?: Threads;
-  /** With `threads: "locked"`: a `Cell<bool>` of the struct. While it is false, an instance is for its owner only. */
-  sharedWhile?: string;
+  threads?: ClassThreads;
   /** Traits to bring into scope, for members that are trait methods. */
   rustTraits?: readonly string[];
   /** The `Deref` target of the struct, whose methods implement the members. */
@@ -3690,7 +3690,7 @@ export class Method extends Signature {
   readonly answersThis: boolean;
   readonly invalidThis: "throw" | "throwAsNode" | "undefined" | "accept";
   readonly standInForThis: string | undefined;
-  readonly threads: Threads | undefined;
+  readonly threads: MemberThreads | undefined;
   readonly enumerable: boolean | undefined;
   readonly privateSymbol: string | undefined;
   readonly functionName: string | undefined;
@@ -3742,7 +3742,7 @@ export class Method extends Signature {
     );
     this.invalidThis = options.invalidThis ?? "throw";
     this.standInForThis = options.standInForThis === undefined ? undefined : memberRustName(options.standInForThis);
-    this.threads = checkedThreads(options.threads);
+    this.threads = checkedThreads(options.threads, "forwarded");
     this.enumerable = options.enumerable;
     this.privateSymbol = options.privateSymbol;
     assert(!(this.privateSymbol && wellKnownSymbol(name)), `${name}: an @@ key has no privateSymbol`);
@@ -3816,7 +3816,7 @@ export class Getter {
   readonly configurable: boolean | undefined;
   readonly isPure: boolean;
   readonly looksLikeData: boolean;
-  readonly threads: Threads | undefined;
+  readonly threads: MemberThreads | undefined;
   readonly columns: SignatureColumns & EntryColumns;
   readonly enumerable: boolean | undefined;
   constructor(name: string, options: GetterField, isStatic = false, sharedThis = false) {
@@ -3989,8 +3989,7 @@ export class ClassType extends NamedType {
   readonly rustTarget: string;
   readonly forBind: boolean;
   readonly protoCaller: string | undefined;
-  readonly threads: Threads;
-  readonly sharedWhile: string | undefined;
+  readonly threads: ClassThreads;
   readonly illegalConstructor: boolean;
   /** The native functions of the prototype. The signatures of each are `Method`s. */
   readonly functions: readonly FunctionDefinition[];
@@ -4038,7 +4037,6 @@ export class ClassType extends NamedType {
       "forBind",
       "protoCaller",
       "threads",
-      "sharedWhile",
       "rustTraits",
       "rustTarget",
       "prototypeBase",
@@ -4063,9 +4061,8 @@ export class ClassType extends NamedType {
     this.webIDL = options.webIDL ?? false;
     this.hasOwnStruct = options.rustPath !== undefined;
     assert(!this.base || options.threads === undefined, "threads: a class with extends has what its base has");
-    this.threads = this.base?.threads ?? checkedThreads(options.threads) ?? "owner";
-    this.sharedWhile = options.sharedWhile === undefined ? undefined : memberRustName(options.sharedWhile);
-    assert(this.sharedWhile === undefined || options.threads === "locked", 'sharedWhile is for threads: "locked"');
+    this.threads = this.base?.threads ?? checkedThreads(options.threads, "claimed") ?? "owner";
+    assert(options.threads !== "claimed" || options.refCounted, 'threads: a "claimed" class is refCounted');
     if (this.base) {
       assert(!this.base.final, "extends: the base has final: false");
       assert(!this.base.refCounted && !this.base.forBind, "extends: the base is not refCounted or forBind");

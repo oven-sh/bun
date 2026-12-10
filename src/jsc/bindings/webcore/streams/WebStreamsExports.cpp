@@ -34,7 +34,7 @@ static JSReadableStream* toReadableStream(Zig::GlobalObject* globalObject, Throw
 {
     JSValue streamValue = JSValue::decode(encodedStream);
     auto* stream = dynamicDowncast<JSReadableStream>(streamValue);
-    if (Bun::throwIfStreamOfOtherThread(globalObject, stream)) [[unlikely]]
+    if (Bun::throwIfOfAnotherThread(globalObject, stream)) [[unlikely]]
         return {};
     if (!stream) [[unlikely]]
         Bun::ERR::INVALID_ARG_TYPE(scope, globalObject, "stream"_s, "ReadableStream"_s, streamValue);
@@ -54,14 +54,14 @@ using Bun::Bindgen::Generated::JSFileInternalReadableStreamSource;
 static JSReadableStream* streamOfThisThread(EncodedJSValue value)
 {
     auto* stream = dynamicDowncast<JSReadableStream>(JSValue::decode(value));
-    return stream && Bun::isOfOtherThread(stream->vm(), stream) ? nullptr : stream;
+    return stream && Bun::belongsToAnotherThread(stream) ? nullptr : stream;
 }
 
 // A JSReadableStream's tag and native source. Pure: no scope, no traps, no script.
 static int32_t tagOfStream(JSReadableStream* stream, void** ptr)
 {
     // An errored stream reads as a JS stream: its readers get the stored error, which the native source does not have.
-    if (stream->m_state == ReadableStreamState::Errored || Bun::isOfOtherThread(stream->vm(), stream))
+    if (stream->m_state == ReadableStreamState::Errored || Bun::belongsToAnotherThread(stream))
         return 0;
     // The RAW handle slot, not nativePtrForJS(): a transferred stream still tags.
     JSValue handle = stream->m_nativePtr.get();
@@ -111,7 +111,7 @@ extern "C" int32_t ReadableStreamTag__tagged(Zig::GlobalObject* globalObject, JS
     auto& vm = JSC::getVM(globalObject);
 
     if (auto* stream = dynamicDowncast<JSReadableStream>(object))
-        return Bun::throwIfStreamOfOtherThread(globalObject, stream) ? -1 : tagOfStream(stream, ptr);
+        return Bun::throwIfOfAnotherThread(globalObject, stream) ? -1 : tagOfStream(stream, ptr);
 
     auto scope = DECLARE_THROW_SCOPE(vm);
     if (!isNonHostAsyncGeneratorFunction(object)) {
@@ -130,7 +130,7 @@ extern "C" int32_t ReadableStreamTag__tagged(Zig::GlobalObject* globalObject, JS
 extern "C" bool ReadableStream__tee(JSC::EncodedJSValue possibleReadableStream, Zig::GlobalObject* globalObject, JSC::EncodedJSValue* possibleReadableStream1, JSC::EncodedJSValue* possibleReadableStream2)
 {
     auto* stream = dynamicDowncast<JSReadableStream>(JSValue::decode(possibleReadableStream));
-    if (Bun::throwIfStreamOfOtherThread(globalObject, stream)) [[unlikely]]
+    if (Bun::throwIfOfAnotherThread(globalObject, stream)) [[unlikely]]
         return false;
     if (!stream) [[unlikely]]
         return false;
@@ -381,7 +381,7 @@ extern "C" JSC::EncodedJSValue ReadableStream__textDecodeFrom(Zig::GlobalObject*
     auto& vm = JSC::getVM(globalObject);
     auto scope = DECLARE_THROW_SCOPE(vm);
     auto* source = dynamicDowncast<JSReadableStream>(JSValue::decode(sourceValue));
-    if (Bun::throwIfStreamOfOtherThread(globalObject, source)) [[unlikely]]
+    if (Bun::throwIfOfAnotherThread(globalObject, source)) [[unlikely]]
         return {};
     if (!source) [[unlikely]]
         return throwVMTypeError(globalObject, scope, "Expected a ReadableStream"_s);

@@ -1229,7 +1229,7 @@ JSValue JSReadableSinkController::assignToStream(JSGlobalObject* globalObject, J
     auto* stream = dynamicDowncast<JSReadableStream>(possibleReadableStream);
     if (!stream) [[unlikely]]
         return JSC::Exception::create(vm, createTypeError(globalObject, "Expected a ReadableStream"_s));
-    if (Bun::throwIfStreamOfOtherThread(globalObject, stream)) [[unlikely]] {
+    if (Bun::throwIfOfAnotherThread(globalObject, stream)) [[unlikely]] {
         auto scope = DECLARE_TOP_EXCEPTION_SCOPE(vm);
         JSC::Exception* exception = scope.exception();
         scope.clearExceptionExceptTermination();

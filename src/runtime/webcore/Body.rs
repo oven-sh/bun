@@ -333,7 +333,7 @@ impl Action {
             Action::GetFormData(_) => body.use_as_any_blob(),
             _ => body.use_as_any_blob_allow_non_utf8_string(),
         };
-        match self {
+        jsc::bindgen::threads::without_locks(|| match self {
             Action::GetText => blob.to_string(cx, Lifetime::Transfer),
             Action::GetJSON => blob.to_json(cx),
             Action::GetArrayBuffer => blob.to_array_buffer(cx, Lifetime::Transfer),
@@ -343,7 +343,7 @@ impl Action {
                 webcore::form_data::FormData::to_js(cx.global(), blob.slice(), &encoding)
             }
             Action::None | Action::GetBlob => unreachable!(),
-        }
+        })
     }
 }
 
@@ -1176,16 +1176,28 @@ impl Value {
             *self = Value::Blob(internal_blob.to_blob(cx.global()));
         }
 
-        if let Value::Blob(b) = self {
-            if b.store().is_some_and(blob::store_yields_bytes_once) {
-                // A pipe or other fd yields its bytes once: read it as one
-                // stream and tee that.
-                self.to_readable_stream(cx)?;
-                return self.locked_stream_to_tee(cx, None);
-            }
+        if self.yields_bytes_once() {
+            // A pipe or other fd yields its bytes once: read it as one
+            // stream and tee that.
+            self.to_readable_stream(cx)?;
+            return self.locked_stream_to_tee(cx, None);
         }
 
         Ok(None)
+    }
+
+    /// To clone such a body turns it into a stream.
+    pub(crate) fn yields_bytes_once(&self) -> bool {
+        matches!(self, Value::Blob(it) if it.store().is_some_and(blob::store_yields_bytes_once))
+    }
+
+    pub(crate) fn snapshot(&mut self, global: &JSGlobalObject) -> Value {
+        match self {
+            Value::Used => return Value::Used,
+            Value::InternalBlob(bytes) => *self = Value::Blob(bytes.to_blob(global)),
+            _ => {}
+        }
+        self.dupe(global)
     }
 
     fn dupe(&self, global: &JSGlobalObject) -> Value {
@@ -1610,4 +1622,32 @@ fn handle_body_error(value: &mut Value, global_object: &JSGlobalObject) -> Optio
     let js = err.to_js(global_object);
     *value = Value::Used;
     Some(JSPromise::rejected_promise(global_object, js).to_js())
+}
+
+/// For a caller that would take a `Request` or `Response` that it cannot cast for any other object.
+#[inline]
+pub(crate) fn refuse_if_of_another_thread(global: &JSGlobalObject, value: JSValue) -> JsResult<()> {
+    use crate::generated_bindgen::response::{js_Request, js_Response};
+    if jsc::js_threads::enabled()
+        && ((js_Request::is_instance(value) && !value.is::<webcore::Request>())
+            || (js_Response::is_instance(value) && !value.is::<webcore::Response>()))
+    {
+        return value.throw_belongs_to_another_thread(global);
+    }
+    Ok(())
+}
+
+/// `value`, or a copy if it is a `Request` or `Response` that to cast would claim.
+pub(crate) fn for_printing(global: &JSGlobalObject, value: JSValue) -> JsResult<JSValue> {
+    use bun_removable_features::call_removable;
+    use jsc::bindgen::threads::if_shared;
+    if_shared(value, |it| {
+        call_removable!(Bodies, Abort, webcore::Request::snapshot, it, global)
+    })
+    .or_else(|| {
+        if_shared(value, |it| {
+            call_removable!(Bodies, Abort, webcore::Response::snapshot, it, global)
+        })
+    })
+    .unwrap_or(Ok(value))
 }

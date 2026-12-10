@@ -263,6 +263,7 @@ export const ExpectMatcherContext = b.class({
 /** `this.utils` in a matcher of `expect.extend()`. Its functions are own properties, which ignore `this`. */
 export const ExpectMatcherUtils = b.class({
   rustPath: "crate::test_runner::ExpectMatcherUtils",
+  threads: "locked",
   internalFields: ["equalityTesters", "equals", "state", "snapshotSerializers", "toSatisfy"],
 });
 

@@ -783,6 +783,8 @@ function getReservations(): FinalizationRegistry<Scope> {
 }
 
 function releaseDropped(scope: Scope) {
+  // Its thread has ended, and closed the connection.
+  if (USES_THREADS && require("internal/threads").isOfAnotherThread(scope)) return;
   release.$call(scope);
 }
 

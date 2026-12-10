@@ -353,7 +353,7 @@ impl FileLowering<'_, '_, '_, '_> {
         let of_jsx: FxHashSet<(u32, u32)> = stretches_of_jsx.iter().copied().collect();
         let is_printed_anyway = |part: &ReplacedText| {
             let is_punctuation =
-                part.start == part.end && matches!(&*part.text, b";" | b";;" | b"(" | b")");
+                part.start == part.end && matches!(&*part.text, b";" | b";;" | b"(" | b")" | b" ");
             is_punctuation || of_jsx.contains(&(part.start, part.end))
         };
         let mut replaced: Vec<&ReplacedText> = (replaced.iter())

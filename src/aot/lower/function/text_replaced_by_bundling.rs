@@ -70,6 +70,14 @@ impl Finder<'_, '_> {
         self.hir.text.get(offset as usize).copied()
     }
 
+    /// `return!0?a:b` must not become `returna`.
+    fn keep_apart_from_keyword(&mut self, start: u32) {
+        let in_front = self.byte_at(start.wrapping_sub(1));
+        if in_front.is_some_and(|byte| byte.is_ascii_lowercase()) {
+            self.replace(start, start, Box::new(*b" "));
+        }
+    }
+
     fn add_branches_of_statements(&mut self) {
         let (hir, bound, decisions) = (self.hir, self.bound, self.decisions);
         let declared = self.find_names_declared_in_branches();
@@ -263,6 +271,7 @@ impl Finder<'_, '_> {
             b""
         };
         let start = start_inside_parentheses(hir, expression);
+        self.keep_apart_from_keyword(start);
         self.replace(start, start_of(hir, kept), in_front.into());
         self.leave_out(end_of_expr(hir, kept), hir[expression].end);
         for operator in self.find_operators_that_would_end_head_of_loop(expression, kept) {
@@ -593,6 +602,7 @@ impl Finder<'_, '_> {
             } else if printed.iter().all(u8::is_ascii_digit) && self.byte_at(end) == Some(b'.') {
                 printed.push(b' ');
             }
+            self.keep_apart_from_keyword(start);
             self.replace(start, end, printed.into_boxed_slice());
         }
     }

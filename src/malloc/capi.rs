@@ -372,7 +372,6 @@ pub unsafe extern "C" fn mi_manage_os_memory_ex(
         is_pinned,
         is_zero,
         is_exclusive,
-        is_adopted: true,
     };
     // SAFETY: caller contract.
     *out = unsafe { Arena::adopt(start.expose_provenance(), size, traits) };

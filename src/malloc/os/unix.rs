@@ -316,30 +316,6 @@ pub(crate) unsafe fn discard(start: usize, size: usize) -> Purged {
     }
 }
 
-/// Replaces the range with pages that hold zeros and take no memory until they are touched. No advice does that on macOS.
-pub(crate) unsafe fn remap(_start: usize, _size: usize) -> Option<Purged> {
-    cfg_select! {
-        all(target_os = "macos", not(miri)) => {
-            unsafe extern "C" {
-                static mut mach_task_self_: u32;
-                fn mach_vm_allocate(task: u32, address: &mut u64, size: u64, flags: c_int)
-                -> c_int;
-            }
-            // The range becomes a region of its own, which the system does not merge with its neighbors.
-            if _size < 1 << 20 {
-                return None;
-            }
-            const VM_FLAGS_FIXED_OVERWRITE: c_int = 0x4000;
-            let flags = VM_FLAGS_FIXED_OVERWRITE | tag();
-            let (mut address, size) = (_start as u64, _size as u64);
-            // SAFETY: the range is whole pages that `reserve` mapped, and nothing uses it.
-            let result = unsafe { mach_vm_allocate(mach_task_self_, &mut address, size, flags) };
-            (result == libc::KERN_SUCCESS).then_some(Purged::Zeroed)
-        }
-        _ => None,
-    }
-}
-
 /// Unless `at_once`, the system takes the memory when it needs it.
 pub(crate) unsafe fn purge(start: usize, size: usize, at_once: bool) -> Purged {
     // SAFETY: the caller can do without the contents.

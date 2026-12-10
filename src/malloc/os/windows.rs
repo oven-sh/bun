@@ -296,10 +296,6 @@ pub(crate) unsafe fn discard(start: usize, size: usize) -> Purged {
     Purged::Undefined
 }
 
-pub(crate) unsafe fn remap(_start: usize, _size: usize) -> Option<Purged> {
-    None
-}
-
 pub(crate) unsafe fn purge(start: usize, size: usize, decommit: bool) -> Purged {
     // SAFETY: the caller can do without the contents.
     unsafe {

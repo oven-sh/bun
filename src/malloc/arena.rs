@@ -101,7 +101,6 @@ pub struct Arena {
     starts_uncommitted: bool,
     is_pinned: bool,
     is_exclusive: bool,
-    is_adopted: bool,
     next: Link<Arena>,
 }
 
@@ -111,8 +110,6 @@ pub(crate) struct Traits {
     pub(crate) is_pinned: bool,
     pub(crate) is_zero: bool,
     pub(crate) is_exclusive: bool,
-    /// Its mapping is somebody else's, and must not be replaced.
-    pub(crate) is_adopted: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -361,7 +358,6 @@ impl Arena {
             starts_uncommitted: !traits.is_committed,
             is_pinned: traits.is_pinned,
             is_exclusive: traits.is_exclusive,
-            is_adopted: traits.is_adopted,
             next: Link::none(),
         })?;
         all().last().map_or(&FIRST, |it| &it.next).set(Some(arena));
@@ -390,7 +386,6 @@ impl Arena {
             is_pinned: large.is_some(),
             is_zero: true,
             is_exclusive: false,
-            is_adopted: false,
         };
         let set_aside = GROUP * usize::from(LAST_RESORT.get().is_none() && size >= 8 * GROUP);
         let Some(arena) = Arena::add(start, size - set_aside, traits) else {
@@ -645,12 +640,8 @@ impl Arena {
         for run in bits::runs(mask) {
             let start = self.start + index * GROUP + run.start * SLICE;
             let (size, mask) = (run.len() * SLICE, bits::range(run.start, run.end));
-            let at_once = Opt::PurgeDecommits.is_on();
             // SAFETY: the slices are in the arena, and only the caller can hand them out.
-            let purged = unsafe {
-                let remapped = (at_once && !self.is_adopted).then(|| os::remap(start, size));
-                (remapped.flatten()).unwrap_or_else(|| os::purge(start, size, at_once))
-            };
+            let purged = unsafe { os::purge(start, size, Opt::PurgeDecommits.is_on()) };
             if takes_bitmaps {
                 map::records(start, run.len()).for_each(|it| _ = it.give_back_bitmap());
             }
@@ -917,17 +908,12 @@ pub(crate) unsafe fn release(span: Span, contents: Contents) {
 /// The range must be whole system pages whose contents nothing needs.
 #[expect(unsafe_code)]
 pub(crate) unsafe fn discard(start: usize, size: usize) -> bool {
-    let arena = containing(start);
-    if arena.is_some_and(|arena| arena.is_pinned) {
+    if containing(start).is_some_and(|arena| arena.is_pinned) {
         return false;
     }
     stats::did_purge(size);
-    let may_remap = arena.is_none_or(|arena| !arena.is_adopted);
     // SAFETY: caller contract.
-    unsafe {
-        (may_remap && os::remap(start, size).is_some())
-            || os::discard(start, size) != os::Purged::Undefined
-    }
+    unsafe { os::discard(start, size) != os::Purged::Undefined }
 }
 
 #[cfg(all(test, not(miri)))]
@@ -945,7 +931,6 @@ mod tests {
             is_pinned: true,
             is_zero: true,
             is_exclusive: true,
-            is_adopted: true,
         };
         // SAFETY: nothing touches the slices of an arena that no heap has.
         let arena = unsafe { Arena::adopt(1 << 45, 200 * GROUP, traits) }.unwrap();
@@ -1005,7 +990,6 @@ mod tests {
             is_pinned: false,
             is_zero: true,
             is_exclusive: true,
-            is_adopted: true,
         };
         let start = os::reserve(0, 16 * GROUP, false).unwrap();
         // SAFETY: the range was just reserved.

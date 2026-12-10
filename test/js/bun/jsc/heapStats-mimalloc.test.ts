@@ -531,7 +531,7 @@ describe.concurrent.skipIf(isASAN)("the native allocator", () => {
 
   // A debug build writes a canary behind each block.
   test.skipIf(isDebug).each([1024, 4096, 16384, 262144])(
-    "takes no memory for an untouched Uint32Array(%d), new or reused",
+    "takes no memory for an untouched Uint32Array(%d), and gives back a freed one",
     async length => {
       await using proc = Bun.spawn({
         cmd: [
@@ -549,20 +549,26 @@ describe.concurrent.skipIf(isASAN)("the native allocator", () => {
           arrays = undefined;
           Bun.gc(true);
           for (const deadline = Date.now() + 3000; megabytes() - start > 32 && Date.now() < deadline; ) await Bun.sleep(20);
+          const freed = megabytes() - start;
           arrays = allocate();
           const reused = megabytes() - start;
-          console.log(JSON.stringify({ fresh, filled, reused, hasOldBytes: arrays.some(array => array.includes(1)) }));
+          console.log(JSON.stringify({ fresh, filled, freed, reused, hasOldBytes: arrays.some(array => array.includes(1)) }));
           `,
         ],
         env: bunEnv,
         stderr: "inherit",
       });
-      const [{ fresh, filled, reused, hasOldBytes }, exitCode] = await Promise.all([proc.stdout.json(), proc.exited]);
+      const [{ fresh, filled, freed, reused, hasOldBytes }, exitCode] = await Promise.all([
+        proc.stdout.json(),
+        proc.exited,
+      ]);
       expect(hasOldBytes).toBe(false);
       // Of 128 MB.
       expect(fresh).toBeLessThan(64);
       expect(filled).toBeGreaterThan(64);
-      expect(reused).toBeLessThan(64);
+      expect(freed).toBeLessThan(48);
+      // macOS does not zero purged memory, so calloc has to.
+      if (!isMacOS) expect(reused).toBeLessThan(64);
       expect(exitCode).toBe(0);
     },
   );

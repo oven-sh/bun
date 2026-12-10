@@ -350,6 +350,7 @@ impl AnyRoute {
         init_ctx: &mut ServerInitContext,
     ) -> JsResult<Option<AnyRoute>> {
         use bun_collections::zig_hash_map::MapEntry as StdEntry;
+        argument.refuse_if_of_another_thread(init_ctx.global, js_HTMLBundle::is_instance)?;
         if let Some(html_bundle) = js_HTMLBundle::ref_from_js(argument) {
             return Ok(Some(removable_body_behind_value!(Bundler, {
                 let entry = init_ctx

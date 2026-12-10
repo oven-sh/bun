@@ -74,6 +74,20 @@ const cases = {
     assert.throws(() => made.transformSync("1"), refusal("Transpiler"));
   },
 
+  async "an instance of another thread is refused as an argument"() {
+    const claimed = new Request("http://a/", { method: "POST", body: streamOf("a") });
+    const image = new Bun.Image(new Uint8Array(1));
+    using session = new Bun.FetchSession();
+    await onThread(async () => {
+      using server = Bun.serve({ port: 0, fetch: () => new Response() });
+      const router = new Bun.FileSystemRouter({ dir: process.cwd(), style: "nextjs" });
+      assert.throws(() => server.requestIP(claimed), refusal("Request"));
+      assert.throws(() => router.match(claimed), refusal("Request"));
+      assert.throws(() => new Response(image), refusal("Image"));
+      await assert.rejects(async () => fetch(server.url, { session }), refusal("FetchSession"));
+    });
+  },
+
   async "any thread can print any instance"() {
     using server = Bun.serve({ port: 0, fetch: () => new Response("a") });
     const channel = new BroadcastChannel("a");
@@ -158,6 +172,7 @@ const cases = {
       same([blob.size, blob.type, await blob.json()], [10, "a/b", { a: "é" }]);
       same(await new Blob([blob.slice(1, 4), blob.slice(-1)]).text(), '"a"}');
       same((await new Response(step & 1 ? [blob] : blob.stream()).bytes()).length, 10);
+      URL.revokeObjectURL(URL.createObjectURL(blob));
       same(Bun.hash(blob), Bun.hash('{"a":"é"}'));
       if (step < 3) same(await (await archive.files()).get("a.json").json(), { a: "é" });
     });
@@ -201,9 +216,9 @@ const cases = {
   async "a Request or Response goes to the thread that claims it"() {
     using server = Bun.serve({ port: 0, fetch: async it => new Response(it.headers.get("a") + (await it.text())) });
     const request = new Request(server.url, { method: "POST", body: "body" });
-    request.headers.set("a", "header ");
-    same(await onThread(async () => (await fetch(request)).text()), "header body");
-    same([request.method, request.headers.get("a")], ["POST", "header "]);
+    request.headers.set("a", "header:");
+    same(await onThread(async () => (await fetch(request)).text()), "header:body");
+    same([request.method, request.headers.get("a")], ["POST", "header:"]);
     await assert.rejects(async () => fetch(request), refusal("Request"));
 
     const response = await onThread(() => new Response("text", { status: 202, headers: { a: "b" } }));

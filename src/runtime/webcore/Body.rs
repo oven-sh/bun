@@ -910,6 +910,10 @@ impl Value {
                 ));
             }
 
+            value.refuse_if_of_another_thread(
+                global_this,
+                crate::generated_bindgen::image::js_Image::is_instance,
+            )?;
             if let Some(image) = value.as_class_ref::<crate::image::Image>() {
                 // Body init is synchronous, so encode now and wrap as a Blob
                 // with the right MIME type. The off-thread path is still

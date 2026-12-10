@@ -10,12 +10,12 @@ use core::sync::atomic::{AtomicU16, Ordering};
 
 use crate as jsc;
 use crate::virtual_machine::VirtualMachine;
-use crate::{EventType, JSGlobalObject, JSValue, JsResult, StringJsc as _};
+use crate::{EventType, JSGlobalObject, JSValue, JsResult, StringJsc as _, js_threads};
 use bun_collections::HashMap;
 use bun_core::io::WriterStorage;
 use bun_core::output::Destination;
 use bun_core::{EncodedSlice, String as BunString, strings};
-use bun_core::{Output, StackCheck, js_threads};
+use bun_core::{Output, StackCheck};
 
 /// Thin facade over `bun_js_parser::lexer` / `bun_js_printer` so the call
 /// sites below can use the `JSLexer.isLatin1Identifier` /

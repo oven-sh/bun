@@ -274,8 +274,8 @@ impl S3Client {
         let env_creds = crate::webcore::fetch::s3_credentials_from_env(
             global
                 .bun_vm()
-                .as_mut()
                 .transpiler
+                .get()
                 .env_mut()
                 .get_s3_credentials(),
         );
@@ -405,16 +405,7 @@ impl S3Client {
             }
         };
         let options = opt_js(options.to_js());
-        // `Blob::new` heap-promotes and marks `ref_count = 1` so
-        // the JSS3File wrapper's `finalize` knows to free the blob.
-        let blob = crate::webcore::blob::Blob::new(self.construct_blob(global, path, options)?);
-        // `to_js` runs `calculate_estimated_byte_size()`
-        // before wrapping the heap Blob in a JSS3File so JSC sees the correct
-        // GC pressure. Route through `BlobExt::to_js` (the `&self` impl, which
-        // hands the heap pointer to the wrapper), same as `S3File::construct_internal_js`.
-        // SAFETY: `blob` is a freshly leaked `*mut Blob` from `Blob::new`;
-        // `to_js` hands ownership of that pointer to the C++ wrapper.
-        Ok(unsafe { &mut *blob }.to_js(global))
+        Ok(self.construct_blob(global, path, options)?.into_js(global))
     }
 
     pub(crate) fn presign(&self, cx: &mut JsScope<'_>, args: &[JsLocal<'_>]) -> JsResult<JSValue> {
@@ -506,7 +497,7 @@ impl S3Client {
             return Err(global
                 .err(
                     ErrorCode::MISSING_ARGS,
-                    format_args!("Expected a Blob-y thing to write"),
+                    format_args!("Expected data to write: a string, ArrayBuffer, TypedArray, Blob, Response or Request"),
                 )
                 .throw());
         }
@@ -584,7 +575,7 @@ impl S3Client {
     ) -> JsResult<JSValue> {
         let cx = cx.js_thread();
         let global = cx.global();
-        let error_message = "Expected a S3 or path to upload";
+        let error_message = "Expected an S3 file or a path to upload to";
         let path_or_blob = S3File::parse_s3_path_or_blob(global, path.to_js(), error_message)?;
 
         let data = data.to_js();
@@ -592,7 +583,7 @@ impl S3Client {
             return Err(global
                 .err(
                     ErrorCode::MISSING_ARGS,
-                    format_args!("Expected a Blob-y thing to upload"),
+                    format_args!("Expected data to upload: a string, ArrayBuffer, TypedArray, Blob, Response or Request"),
                 )
                 .throw());
         }
@@ -615,8 +606,12 @@ impl S3Client {
     pub(crate) fn static_presign(cx: &mut JsScope<'_>, args: &[JsLocal<'_>]) -> JsResult<JSValue> {
         let global = cx.global();
         let (path, options) = presign_args(args);
-        let blob =
-            S3File::s3_blob_from_js(global, path, options, "Expected a S3 or path to presign")?;
+        let blob = S3File::s3_blob_from_js(
+            global,
+            path,
+            options,
+            "Expected an S3 file or a path to presign",
+        )?;
         S3File::get_presign_url_from(&blob, global, options)
     }
 
@@ -630,7 +625,7 @@ impl S3Client {
             cx.global(),
             path.to_js(),
             opt_js(options.to_js()),
-            "Expected a S3 or path to check if it exists",
+            "Expected an S3 file or a path to check if it exists",
         )?;
         S3File::S3BlobStatTask::exists(&cx, &blob)
     }
@@ -642,7 +637,7 @@ impl S3Client {
     ) -> JsResult<JSValue> {
         let cx = cx.js_thread();
         let global = cx.global();
-        let error_message = "Expected a S3 or path to get size";
+        let error_message = "Expected an S3 file or a path to get the size of";
         let mut blob = match S3File::parse_s3_path_or_blob(global, path.to_js(), error_message)? {
             crate::webcore::node_types::PathOrBlob::Blob(blob) => {
                 return Ok(JSValue::js_number(blob.get_size()));
@@ -663,7 +658,7 @@ impl S3Client {
             cx.global(),
             path.to_js(),
             options,
-            "Expected a S3 or path to delete",
+            "Expected an S3 file or a path to delete",
         )?;
         let store = blob.store.get().as_ref().unwrap().clone();
         store.data.as_s3().unlink(store.clone(), &cx, options)
@@ -692,7 +687,7 @@ impl S3Client {
             cx.global(),
             path.to_js(),
             opt_js(options.to_js()),
-            "Expected a S3 or path to get size",
+            "Expected an S3 file or a path to get the size of",
         )?;
         S3File::S3BlobStatTask::stat(&cx, &blob)
     }
@@ -711,8 +706,8 @@ impl S3Client {
         let existing_credentials = crate::webcore::fetch::s3_credentials_from_env(
             global
                 .bun_vm()
-                .as_mut()
                 .transpiler
+                .get()
                 .env_mut()
                 .get_s3_credentials(),
         );

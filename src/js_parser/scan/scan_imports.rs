@@ -13,8 +13,6 @@ use bun_crash_handler::handle_oom::handle_oom;
 #[derive(Default)]
 pub(crate) struct ImportScanner<'a> {
     pub stmts: &'a mut [Stmt],
-    pub kept_import_equals: bool,
-    pub removed_import_equals: bool,
 }
 
 // `StoreStr` literal helper — keeps `Some(raw_str(b"…"))` ergonomic at the
@@ -27,24 +25,13 @@ fn raw_str(s: &'static [u8]) -> js_ast::StoreStr {
 impl<'a> ImportScanner<'a> {
     // Only the parser P is handled here — the bundler scans imports via its own
     // path and does not go through this function.
-    pub(crate) fn scan<
-        'p,
-        const TYPESCRIPT: bool,
-        const SCAN_ONLY: bool,
-        const HOT_MODULE_RELOADING_TRANSFORMATIONS: bool,
-    >(
-        p: &mut P<'p, TYPESCRIPT, SCAN_ONLY>,
+    pub(crate) fn scan<'p, const TYPESCRIPT: bool>(
+        p: &mut P<'p, '_, TYPESCRIPT>,
         stmts: &'a mut [Stmt],
         will_transform_to_common_js: bool,
-        // Const generics can't gate a param type on a const, so use Option and
-        // debug-assert presence matches the const.
         mut hot_module_reloading_context: Option<&mut ConvertESMExportsForHmr>,
     ) -> Result<ImportScanner<'a>, crate::Error> {
-        debug_assert_eq!(
-            HOT_MODULE_RELOADING_TRANSFORMATIONS,
-            hot_module_reloading_context.is_some()
-        );
-
+        let is_hot_module_reloading = hot_module_reloading_context.is_some();
         let mut scanner = ImportScanner::default();
         let mut stmts_end: usize = 0;
         // `arena` (p.arena) dropped — see §Allocators (AST crate).
@@ -344,8 +331,7 @@ impl<'a> ImportScanner<'a> {
                             }
                             // Follow the chain of replacements to the live symbol.
                             let link = js_ast::symbol::follow_symbols(&p.symbols, name_ref);
-                            // SAFETY: arena-owned slice valid for 'p.
-                            let name = symbol.original_name.slice();
+                            let name = symbol.original_name;
                             let member = p
                                 .module_scope()
                                 .get_member_with_hash(name, js_ast::Scope::get_member_hash(name));
@@ -357,6 +343,12 @@ impl<'a> ImportScanner<'a> {
                                 }
                             }
                         }
+                    }
+
+                    if record!().kind == js_ast::ImportKind::Dynamic {
+                        stmts[stmts_end] = p.lower_import_to_dynamic(st, stmt.loc);
+                        stmts_end += 1;
+                        continue;
                     }
 
                     if st.default_name.is_some() {
@@ -416,8 +408,7 @@ impl<'a> ImportScanner<'a> {
                                 // Make sure the printer prints this as a property access
                                 let symbol: &mut Symbol =
                                     &mut p.symbols[name_ref.inner_index() as usize];
-                                // SAFETY: `original_name` is an arena-owned slice valid for 'p.
-                                let original_name = symbol.original_name.slice();
+                                let original_name = symbol.original_name;
 
                                 symbol.namespace_alias =
                                     Some(bun_alloc::ast_box(G::NamespaceAlias {
@@ -538,8 +529,7 @@ impl<'a> ImportScanner<'a> {
                                 .contains(import_record::Flags::CONTAINS_IMPORT_STAR)
                                 || !st.star_name_loc.is_empty()
                             {
-                                // SAFETY: arena-owned slice valid for 'p.
-                                let original_name = symbol.original_name.slice();
+                                let original_name = symbol.original_name;
                                 symbol.namespace_alias =
                                     Some(bun_alloc::ast_box(G::NamespaceAlias {
                                         namespace_ref,
@@ -602,11 +592,8 @@ impl<'a> ImportScanner<'a> {
                 js_ast::StmtData::SFunction(st) => {
                     if st.func.flags.contains(bun_ast::flags::Function::IsExport) {
                         if let Some(name) = st.func.name {
-                            // SAFETY: arena-owned slice valid for 'p.
-                            let original_name: &'p [u8] = p.symbols
-                                [name.ref_.inner_index() as usize]
-                                .original_name
-                                .slice();
+                            let original_name =
+                                p.symbols[name.ref_.inner_index() as usize].original_name;
                             p.record_export(name.loc, original_name, name.ref_)?;
                         } else {
                             p.log().add_range_error(
@@ -623,11 +610,8 @@ impl<'a> ImportScanner<'a> {
                 js_ast::StmtData::SClass(st) => {
                     if st.is_export {
                         if let Some(name) = st.class.class_name {
-                            // SAFETY: arena-owned slice valid for 'p.
-                            let original_name: &'p [u8] = p.symbols
-                                [name.ref_.inner_index() as usize]
-                                .original_name
-                                .slice();
+                            let original_name =
+                                p.symbols[name.ref_.inner_index() as usize].original_name;
                             p.record_export(name.loc, original_name, name.ref_)?;
                         } else {
                             p.log().add_range_error(
@@ -671,14 +655,8 @@ impl<'a> ImportScanner<'a> {
                                         == 0
                                     {
                                         p.ignore_usage(id.ref_);
-
-                                        scanner.removed_import_equals = true;
                                         continue;
-                                    } else {
-                                        scanner.kept_import_equals = true;
                                     }
-                                } else {
-                                    scanner.kept_import_equals = true;
                                 }
                             }
                         }
@@ -712,7 +690,7 @@ impl<'a> ImportScanner<'a> {
                     // exports.default =
                     // But only if it's anonymous
                     // This monomorphization is the parser `P` only (see fn-level TODO).
-                    if !HOT_MODULE_RELOADING_TRANSFORMATIONS && will_transform_to_common_js {
+                    if !is_hot_module_reloading && will_transform_to_common_js {
                         let expr = core::mem::take(&mut st.value).to_expr();
                         // Arena allocation that persists in the AST.
                         let export_default_args = p.arena.alloc_slice_fill_default::<Expr>(2);
@@ -769,7 +747,7 @@ impl<'a> ImportScanner<'a> {
                         p.import_records.items_mut()[st.import_record_index as usize]
                             .flags
                             .insert(import_record::Flags::CONTAINS_IMPORT_STAR);
-                    } else if !HOT_MODULE_RELOADING_TRANSFORMATIONS {
+                    } else if !is_hot_module_reloading {
                         // "export * from 'path'"
                         // (HMR lowering may merge the statement: `convert_stmt` lists the record it keeps)
                         p.export_star_import_records.push(st.import_record_index);
@@ -822,18 +800,15 @@ impl<'a> ImportScanner<'a> {
                 _ => {}
             }
 
-            if HOT_MODULE_RELOADING_TRANSFORMATIONS {
-                hot_module_reloading_context
-                    .as_mut()
-                    .unwrap()
-                    .convert_stmt(p, stmt)?;
+            if let Some(context) = &mut hot_module_reloading_context {
+                context.convert_stmt(p, stmt)?;
             } else {
                 stmts[stmts_end] = stmt;
                 stmts_end += 1;
             }
         }
 
-        if !HOT_MODULE_RELOADING_TRANSFORMATIONS {
+        if !is_hot_module_reloading {
             scanner.stmts = &mut stmts[0..stmts_end];
         }
 

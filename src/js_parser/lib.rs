@@ -10,6 +10,8 @@ pub mod function_identities;
 pub use error::Error;
 pub use error::Result as CrateResult;
 
+pub enum LinkedSignatures {}
+
 // ─── module layout (see docs/REFACTOR_BUN_AST.md) ───────────────────────────
 pub mod parser;
 // Re-export parser-helper types at crate root so p.rs can `use crate::{...}`.
@@ -26,14 +28,17 @@ pub mod scan;
 pub mod typescript;
 pub mod visit;
 
+pub use lower::import_meta_glob::*;
 pub use p::P;
-pub use parse::parse_entry::{Options as ParserOptions, Parser};
+pub use parse::parse_entry::{
+    CacheLookup, Options as ParserOptions, ParsedForCache, Parser, TranspilerCache,
+};
 
-// Full impl lives in *_jsc; this stub re-exposes the JSC-free constants and a
-// placeholder `MacroContext` so lower-tier crates (bundler, transpiler) that
-// only need the namespace strings / a context handle stay unblocked.
+// The part of macros that needs no JSC. The rest is in `bun_js_parser_jsc::Macro`.
 #[allow(non_snake_case)]
 pub mod Macro {
+    use bun_collections::StringArrayHashMap;
+
     pub const NAMESPACE: &[u8] = b"macro";
     pub const NAMESPACE_WITH_COLON: &[u8] = b"macro:";
 
@@ -42,111 +47,59 @@ pub mod Macro {
         str_.starts_with(NAMESPACE_WITH_COLON)
     }
 
-    /// `JSValue` is `#[repr(transparent)] i64` (PORTING.md §JSC types). This
-    /// newtype carries the encoded bits at the lowest tier that needs them so
-    /// `Transpiler::ParseOptions.macro_js_ctx` and `MacroContext.javascript_object`
-    /// share one canonical type without `bun_js_parser` / `bun_bundler` taking a
-    /// `bun_jsc` dep. Higher tiers convert with `JSValue(ctx.0)` / `MacroJSCtx(v.0)`.
-    #[repr(transparent)]
-    #[derive(Copy, Clone, Eq, PartialEq, Debug)]
-    pub struct MacroJSCtx(pub i64);
-    impl MacroJSCtx {
-        /// Spec `default_macro_js_value` = `JSValue.zero`.
-        pub const ZERO: Self = MacroJSCtx(0);
-    }
-    impl Default for MacroJSCtx {
-        #[inline]
-        fn default() -> Self {
-            Self::ZERO
-        }
+    #[derive(Clone, Copy)]
+    pub struct MacroContext<'a> {
+        /// A `bun_bundler::Transpiler`, which this crate cannot name.
+        transpiler: *mut (),
+        /// Where the resolver of `transpiler` reports to while it looks for the macro.
+        pub resolver_log: &'a bun_ast::Log,
+        /// A structured clone, for every call.
+        pub last_argument: Option<&'a [u8]>,
     }
 
-    /// Lower-tier handle for `js_parser_jsc::Macro::MacroContext`.
-    ///
-    /// Real fields (`env`, `macros`, `remap`, `resolver`, `bump`) reference
-    /// `Transpiler` and JSC types that live in crates which depend on
-    /// `bun_js_parser`. To break the dep cycle the higher-tier `_jsc` crate
-    /// owns that state behind `data`; the visit pass reaches it via
-    /// link-time-resolved `extern "Rust"` fns so `visitExpr.rs` avoids an
-    /// upward import. `javascript_object` is surfaced here so
-    /// `Transpiler::parse` can thread `this_parse.macro_js_ctx` through
-    /// without this crate depending on `bun_jsc::JSValue`.
-    pub struct MacroContext {
-        /// Encoded `JSC.JSValue` (the caller-supplied macro JS context).
-        /// `bun_js_parser_jsc` reinterprets the bits as a `JSValue`.
-        pub javascript_object: MacroJSCtx,
-        /// Opaque pointer to the higher-tier macro-runner state
-        /// (resolver/env/macros/remap/bump). Allocated by `init`, freed by
-        /// `deinit`; `bun_js_parser` never dereferences it.
-        pub data: *mut core::ffi::c_void,
-    }
-    impl Default for MacroContext {
-        #[inline]
-        fn default() -> Self {
-            Self {
-                javascript_object: MacroJSCtx::ZERO,
-                data: core::ptr::null_mut(),
-            }
-        }
-    }
-    unsafe extern "Rust" {
-        /// Defined `#[no_mangle]` in `bun_js_parser_jsc::Macro`. `transpiler`
-        /// is `*mut bun_bundler::Transpiler<'_>` — erased because this crate
-        /// cannot name it (dep-cycle).
-        // NOT `safe fn`: callee derefs `transpiler` as `&mut Transpiler<'_>` —
-        // caller must guarantee it is non-null, exclusively borrowed, and of
-        // that exact concrete type.
-        fn __bun_macro_context_init(transpiler: *mut core::ffi::c_void) -> MacroContext;
-        // NOT `safe fn`: when non-null, `data` must be the exact `Box::into_raw`
-        // value produced by `__bun_macro_context_init` and uniquely owned
-        // (callee `Box::from_raw`s it → double-free / aliasing UB otherwise).
-        fn __bun_macro_context_deinit(data: *mut core::ffi::c_void);
-        // All args are safe Rust-ABI types (refs/slices/by-value); the only
-        // raw pointer involved is `ctx.data`, which is a struct invariant
-        // maintained by `init`/`Default` — not a caller precondition. The
-        // `#[no_mangle]` body in `bun_js_parser_jsc` is itself a safe `pub fn`.
-        safe fn __bun_macro_context_call(
-            ctx: &mut MacroContext,
+    // Defined in `bun_js_parser_jsc::Macro`.
+    bun_core::declare_linked! {
+        fn __bun_macro_context_call(
+            ctx: MacroContext<'_>,
+            arena: &bun_alloc::Arena,
             import_record_path: &[u8],
             source_dir: &[u8],
-            log: &mut bun_ast::Log,
+            log: &bun_ast::Log,
             source: &bun_ast::Source,
             import_range: bun_ast::Range,
             caller: bun_ast::Expr,
             function_name: &[u8],
         ) -> Result<bun_ast::Expr, crate::Error>;
-        // NOT `safe fn`: callee derefs `data` unconditionally as
-        // `&MacroContext` — caller must guarantee non-null + produced by
-        // `__bun_macro_context_init` + the backing `Transpiler.options` table
-        // outlives the returned `'static` borrow.
-        fn __bun_macro_context_get_remap(
-            data: *mut core::ffi::c_void,
-            path: &[u8],
-        ) -> Option<&'static MacroRemapEntry>;
-        // No raw-pointer args; the body is a safe `pub fn` in
-        // `bun_js_parser_jsc`. See [`collect_vm_garbage`] for the call-site
-        // contract.
-        safe fn __bun_macro_collect_vm_garbage();
     }
 
-    /// Sweep this thread's bundler-macro VM so JS-wrapper-owned native boxes
-    /// (e.g. a `new Bun.Transpiler()` constructed inside a macro body) are
-    /// finalized before the worker thread's TLS root vanishes. Only call from
-    /// `bun_bundler::ThreadPool::Worker::deinit` after both per-worker
-    /// `MacroContext` boxes are freed — every other `MacroContext::deinit`
-    /// path is either inside JS execution or inside a GC sweep, where
-    /// re-entering `run_gc(true)` is unsound.
-    #[inline]
-    pub fn collect_vm_garbage() {
-        __bun_macro_collect_vm_garbage();
-    }
-    impl MacroContext {
+    impl<'a> MacroContext<'a> {
+        /// # Safety
+        /// `transpiler` is a `bun_bundler::Transpiler` that is live for `'a`, and nothing else
+        /// uses its resolver, or writes to its options, at the time the parser calls a macro.
+        pub unsafe fn new(
+            transpiler: *mut (),
+            resolver_log: &'a bun_ast::Log,
+            last_argument: Option<&'a [u8]>,
+        ) -> Self {
+            Self {
+                transpiler,
+                resolver_log,
+                last_argument,
+            }
+        }
+
+        pub fn transpiler(self) -> *mut () {
+            self.transpiler
+        }
+
+        /// The strings of the result are in `arena`.
         #[inline]
-        pub fn call(
-            &mut self,
+        pub(crate) fn call(
+            self,
+            arena: &bun_alloc::Arena,
             import_record_path: &[u8],
             source_dir: &[u8],
-            log: &mut bun_ast::Log,
+            log: &bun_ast::Log,
             source: &bun_ast::Source,
             import_range: bun_ast::Range,
             caller: bun_ast::Expr,
@@ -154,6 +107,7 @@ pub mod Macro {
         ) -> Result<bun_ast::Expr, crate::Error> {
             __bun_macro_context_call(
                 self,
+                arena,
                 import_record_path,
                 source_dir,
                 log,
@@ -163,54 +117,10 @@ pub mod Macro {
                 function_name,
             )
         }
-        /// `T` is always `bun_bundler::Transpiler<'_>`; generic so callers in
-        /// `bun_bundler`/`bun_runtime` compile without `bun_js_parser` taking
-        /// an upward dep on the bundler. The `_jsc` crate reads the concrete
-        /// type back inside `__bun_macro_context_init`.
-        #[inline]
-        pub fn init<T>(transpiler: &mut T) -> Self {
-            // SAFETY: `transpiler` is a live `&mut T` (exclusive, non-null,
-            // aligned) for the duration of the call; the callee casts it back to
-            // `&mut Transpiler<'_>` and only reads/borrows fields — it does not
-            // retain the pointer past return (the boxed state it allocates owns
-            // its own data).
-            unsafe {
-                __bun_macro_context_init(
-                    core::ptr::from_mut(transpiler).cast::<core::ffi::c_void>(),
-                )
-            }
-        }
-        /// Free the boxed higher-tier state behind `data`. Its arena backs the
-        /// strings of every `Expr` its macros returned, so only call once the
-        /// ASTs that hold them are printed.
-        #[inline]
-        pub fn deinit(self) {
-            // SAFETY: `self.data` is either null (callee no-ops) or the exact
-            // `Box::into_raw` produced by `__bun_macro_context_init`; `self` is
-            // taken by value so this is the unique owner and no double-free is
-            // possible.
-            unsafe { __bun_macro_context_deinit(self.data) }
-        }
-        /// Returns `'static` so callers can keep the result across `&mut self`
-        /// parser calls without a borrowck conflict; the table lives in
-        /// `Transpiler.options` which outlives every parse.
-        #[inline]
-        pub(crate) fn get_remap(&self, path: &[u8]) -> Option<&'static MacroRemapEntry> {
-            if self.data.is_null() {
-                return None;
-            }
-            // SAFETY: `self.data` is non-null (checked above) and was produced by
-            // `__bun_macro_context_init`, so it points at a live `Macro::Data`
-            // whose remap table the callee borrows. The table is owned by
-            // `Transpiler.options` (process-lifetime), justifying the `'static`
-            // return.
-            unsafe { __bun_macro_context_get_remap(self.data, path) }
-        }
     }
 
-    /// Values are owned (`Box<[u8]>`) so callers can populate without `unsafe`
-    /// lifetime-extension casts; matches `bun_resolver::package_json::MacroImportReplacementMap`.
-    pub type MacroRemapEntry = bun_collections::StringArrayHashMap<Box<[u8]>>;
+    /// Matches `bun_resolver::package_json::MacroMap`.
+    pub type MacroRemap = StringArrayHashMap<StringArrayHashMap<Box<[u8]>>>;
 }
 use bun_ast::{Ast, Ref};
 
@@ -240,9 +150,7 @@ pub enum AlreadyBundled {
 }
 
 /// `impl EqlParser for P` — moved out of `bun_ast::expr` (next to `P`).
-impl<'a, const IS_TS: bool, const SCAN: bool> bun_ast::expr::EqlParser
-    for crate::p::P<'a, IS_TS, SCAN>
-{
+impl<'a, const IS_TS: bool> bun_ast::expr::EqlParser for crate::p::P<'a, '_, IS_TS> {
     #[inline]
     fn arena(&self) -> &bun_alloc::Arena {
         self.arena
@@ -265,6 +173,7 @@ pub mod defines_table;
 pub mod defines {
     use bun_collections::{StringArrayHashMap, StringHashMap};
     use bun_core::strings;
+    use bun_sort::SharedSort;
 
     use bun_ast::E;
     use bun_ast::StoreRef;
@@ -607,9 +516,9 @@ pub mod defines {
             if defines.is_empty() && env_defines.is_empty() && drop.is_empty() {
                 return None;
             }
-            defines.sort_unstable();
-            env_defines.sort_unstable();
-            drop.sort_unstable();
+            defines.shared_sort();
+            env_defines.shared_sort();
+            drop.shared_sort();
             drop.dedup();
 
             let mut hasher = bun_wyhash::Wyhash::init(0);
@@ -710,6 +619,7 @@ pub mod renamer {
     use bun_ast::scope::Scope;
     use bun_ast::symbol::{INVALID_NESTED_SCOPE_SLOT, SlotNamespace, Symbol};
     use bun_collections::VecExt;
+    use bun_sort::SortByNumber;
 
     pub(crate) fn assign_nested_scope_slots(
         _arena: &bun_alloc::Arena,
@@ -732,8 +642,7 @@ pub mod renamer {
             symbols[ref_.inner_index() as usize].nested_scope_slot = VALID_SLOT;
         }
 
-        for child in module_scope.children.slice() {
-            // `StoreRef<Scope>: Deref<Target = Scope>` — safe arena-backed deref.
+        for child in module_scope.children() {
             slot_counts.union_max(assign_nested_scope_slots_helper(
                 &mut sorted_members,
                 child,
@@ -770,7 +679,7 @@ pub mod renamer {
             for member in scope.members.values() {
                 sorted_members.push(member.ref_.inner_index());
             }
-            sorted_members.sort_unstable();
+            sorted_members.sort_numbers();
 
             // Assign slots for this scope's symbols. Only do this if the slot is
             // not already assigned. Nested scopes have copies of symbols from parent
@@ -804,8 +713,7 @@ pub mod renamer {
 
         // Assign slots for the symbols of child scopes
         let mut slot_counts = slot;
-        for child in scope.children.slice() {
-            // `StoreRef<Scope>: Deref<Target = Scope>` — safe arena-backed deref.
+        for child in scope.children() {
             slot_counts.union_max(assign_nested_scope_slots_helper(
                 sorted_members,
                 child,

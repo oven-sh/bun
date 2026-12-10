@@ -11,6 +11,7 @@
 #include <utility>
 
 #include "InternalModuleRegistryConstants.h"
+#include "IsolatedModuleCache.h"
 #include "ModuleGraph.h"
 #include "ZigSourceProvider.h"
 #include "wtf/Forward.h"
@@ -60,11 +61,18 @@ static void maybeAddCodeCoverage(JSC::VM& vm, const JSC::SourceCode& code)
 // which allows reloading code without recompiling bindings.
 
 static std::atomic<unsigned> s_internalModulesFromBytecode { 0 };
+static std::atomic<unsigned> s_internalModulesFromSource { 0 };
 
 // bun:internal-for-testing: how many internal modules this process created from embedded bytecode rather than source.
 JSC_DEFINE_HOST_FUNCTION(jsInternalModulesLoadedFromBytecode, (JSC::JSGlobalObject*, JSC::CallFrame*))
 {
     return JSValue::encode(jsNumber(s_internalModulesFromBytecode.load(std::memory_order_relaxed)));
+}
+
+// bun:internal-for-testing: how many times this process made an internal module's executable from its source.
+JSC_DEFINE_HOST_FUNCTION(jsInternalModulesCompiledFromSource, (JSC::JSGlobalObject*, JSC::CallFrame*))
+{
+    return JSValue::encode(jsNumber(s_internalModulesFromSource.load(std::memory_order_relaxed)));
 }
 
 // The debugger's module is no part of the program, so Options::crashIfInterpreterIsUsed() must not report it. The debugger never starts with Options::disallowNonStaticCode().
@@ -170,7 +178,7 @@ static String internalModuleSource(uint32_t id)
     if (!contents) {
         printf("\nFATAL: bun-debug failed to load bundled version of \"%s\" at \"%s\" (was it deleted?)\n"
                "Please re-compile Bun to continue.\n\n",
-            moduleName.utf8().legacyCStringPointer(), file.utf8().legacyCStringPointer());
+            makeUTF8CString(moduleName).legacyCStringPointer(), makeUTF8CString(file).legacyCStringPointer());
         CRASH();
     }
     return WTF::String::fromUTF8(contents.value());
@@ -194,22 +202,32 @@ static NEVER_INLINE JSC::JSValue generateInternalModuleFromText(JSC::JSGlobalObj
         RELEASE_AND_RETURN(throwScope, {});
     }
     String moduleName = internalModuleString(m.nameOffset, m.nameLength);
-    SourceCode source = makeInternalModuleSource(internalModuleSource(id), moduleName, internalModuleString(m.urlOffset, m.urlLength), internalModuleProvenance(id));
-    maybeAddCodeCoverage(vm, source);
-
+    SourceCode source;
     UnlinkedFunctionExecutable* executable = nullptr;
-    const uint8_t* cachedBytes = nullptr;
-    size_t cachedSize = 0;
-    uint32_t cachedEntryOffset = 0;
-    if (Bun__standaloneInternalModuleBytecode(::bunVM(globalObject), id, &cachedBytes, &cachedSize, &cachedEntryOffset)) {
-        executable = JSC::decodeBuiltinFunction(vm, embeddedBytecode({ const_cast<uint8_t*>(cachedBytes), cachedSize }, cachedEntryOffset), *source.provider(), bun_internal_modules_header.sourceStamp);
-        if (executable)
-            s_internalModulesFromBytecode.fetch_add(1, std::memory_order_relaxed);
-    }
-    if (!executable) {
-        JSC::BuiltinSourceMetadata metadata { static_cast<unsigned>(source.length()), static_cast<unsigned>(strlen("function (")), 0, static_cast<int>(strlen("})\n")), false, true };
-        executable = createBuiltinExecutable(vm, source, metadata, Identifier::fromString(vm, moduleName), ImplementationVisibility::Public, ConstructorKind::None, ConstructAbility::CannotConstruct, InlineAttribute::None);
-        prefillSourceProviderCache(vm, source, id);
+    const bool outlivesGlobal = IsolatedModuleCache::canUse(vm, ::bunVM(globalObject));
+    if (auto* cached = outlivesGlobal ? IsolatedModuleCache::lookupInternalModule(vm, id) : nullptr) {
+        source = cached->source;
+        executable = cached->executable.get();
+    } else {
+        source = makeInternalModuleSource(internalModuleSource(id), moduleName, internalModuleString(m.urlOffset, m.urlLength), internalModuleProvenance(id));
+        maybeAddCodeCoverage(vm, source);
+
+        const uint8_t* cachedBytes = nullptr;
+        size_t cachedSize = 0;
+        uint32_t cachedEntryOffset = 0;
+        if (Bun__standaloneInternalModuleBytecode(::bunVM(globalObject), id, &cachedBytes, &cachedSize, &cachedEntryOffset)) {
+            executable = JSC::decodeBuiltinFunction(vm, embeddedBytecode({ const_cast<uint8_t*>(cachedBytes), cachedSize }, cachedEntryOffset), *source.provider(), bun_internal_modules_header.sourceStamp);
+            if (executable)
+                s_internalModulesFromBytecode.fetch_add(1, std::memory_order_relaxed);
+        }
+        if (!executable) {
+            JSC::BuiltinSourceMetadata metadata { static_cast<unsigned>(source.length()), static_cast<unsigned>(strlen("function (")), 0, static_cast<int>(strlen("})\n")), false, true };
+            executable = createBuiltinExecutable(vm, source, metadata, Identifier::fromString(vm, moduleName), ImplementationVisibility::Public, ConstructorKind::None, ConstructAbility::CannotConstruct, InlineAttribute::None);
+            prefillSourceProviderCache(vm, source, id);
+            s_internalModulesFromSource.fetch_add(1, std::memory_order_relaxed);
+        }
+        if (outlivesGlobal)
+            IsolatedModuleCache::insertInternalModule(vm, id, source, executable);
     }
 
     JSFunction* func = JSFunction::create(vm, globalObject, executable->link(vm, nullptr, source), static_cast<JSC::JSGlobalObject*>(globalObject));
@@ -221,7 +239,7 @@ static NEVER_INLINE JSC::JSValue generateInternalModuleFromText(JSC::JSGlobalObj
 
     // A builtin module is the realm's, whichever script is first to load it: what its top level
     // makes (an http Agent, say) is not the Bun.ModuleGraph's that happened to need it first.
-    Bun::ModuleGraphContextScope realmContext(*defaultGlobalObject(globalObject)->scriptExecutionContext());
+    Bun::ModuleGraphContextScope realmContext(defaultGlobalObject(globalObject));
     JSC::MarkedArgumentBuffer argList;
     JSValue result = JSC::profiledCall(
         globalObject,
@@ -231,10 +249,6 @@ static NEVER_INLINE JSC::JSValue generateInternalModuleFromText(JSC::JSGlobalObj
         globalObject, JSC::MarkedArgumentBuffer());
 
     RETURN_IF_EXCEPTION(throwScope, {});
-    ASSERT(
-        result && result.isCell() && dynamicDowncast<JSObject>(result),
-        "Expected \"%s\" to export a JSObject. Bun is going to crash.",
-        moduleName.utf8().legacyCStringPointer());
     return result;
 }
 
@@ -277,8 +291,8 @@ JSC::JSValue generateInternalModule(JSC::JSGlobalObject* globalObject, JSC::VM& 
 {
 #if ENABLE(AOT)
     // The JavaScript of a module stays when its feature is removed. Its native functions throw.
-    if (JSC::AOT::hasBuiltinModule(globalObject, id)) {
-        Bun::ModuleGraphContextScope realmContext(*defaultGlobalObject(globalObject)->scriptExecutionContext());
+    if (vm.hasCompiledCode() && JSC::AOT::hasBuiltinModule(globalObject, id)) {
+        Bun::ModuleGraphContextScope realmContext(defaultGlobalObject(globalObject));
         return JSC::AOT::evaluateBuiltinModule(globalObject, id);
     }
 #endif
@@ -287,7 +301,7 @@ JSC::JSValue generateInternalModule(JSC::JSGlobalObject* globalObject, JSC::VM& 
         return {};
     }
 #if ENABLE(AOT)
-    if (JSC::AOT::refusesLibraryText(globalObject)) [[unlikely]] {
+    if (vm.hasCompiledCode() && JSC::AOT::rejectsLibrarySource(globalObject)) [[unlikely]] {
         throwModuleNotCompiledError(globalObject, id, Bun::ErrorCode::ERR_MODULE_NOT_FOUND);
         return {};
     }
@@ -375,7 +389,8 @@ JSValue InternalModuleRegistry::requireId(JSGlobalObject* globalObject, VM& vm, 
         value = createInternalModuleById(globalObject, vm, id);
         RETURN_IF_EXCEPTION(throwScope, {});
         internalField(id).set(vm, this, value);
-        JSC::AOT::hostDidLoadBuiltinModule(globalObject, id, value);
+        if (vm.hasCompiledCode()) [[unlikely]]
+            JSC::AOT::hostDidLoadBuiltinModule(globalObject, id, value);
     }
     return value;
 }
@@ -385,31 +400,60 @@ JSValue DeclaredModuleLoad::requireField(Zig::GlobalObject* globalObject, Intern
     return globalObject->internalModuleRegistry()->requireId(globalObject, globalObject->vm(), field);
 }
 
+bool DeclaredModuleLoad::canLoad(Zig::GlobalObject* globalObject, InternalModuleRegistry::Field field)
+{
+    uint32_t id = field;
+    return id >= InternalModuleRegistryConstants::moduleCount || !globalObject->vm().hasCompiledCode() || !JSC::AOT::rejectsLibrarySource(globalObject) || JSC::AOT::hasBuiltinModule(globalObject, id);
+}
+
 // The build compiles the module for a program that uses the built-in, whether or not the program can import the module by name.
 JSValue DeclaredModuleLoad::requireOnBehalfOf(Zig::GlobalObject* globalObject, InternalModuleRegistry::Field field, ASCIILiteral builtin)
 {
-    uint32_t id = field;
-    if (id < InternalModuleRegistryConstants::moduleCount && JSC::AOT::refusesLibraryText(globalObject) && !JSC::AOT::hasBuiltinModule(globalObject, id)) [[unlikely]] {
-        JSC::AOT::throwBuiltinNotCompiled(globalObject, builtin);
+    if (!canLoad(globalObject, field)) [[unlikely]] {
+        // What is loaded for a method that prints its own object is the printer of node:util.
+        JSC::AOT::throwBuiltinNotCompiled(globalObject, builtin == "Startup"_s ? "util.inspect"_s : builtin);
         return {};
     }
     return requireField(globalObject, field);
 }
 
+JSValue DeclaredModuleLoad::requireModuleOnBehalfOf(Zig::GlobalObject* globalObject, InternalModuleRegistry::Field field, ASCIILiteral builtin)
+{
+    JSValue module = requireOnBehalfOf(globalObject, field, builtin);
+    if (module && globalObject->vm().hasCompiledCode()) [[unlikely]]
+        JSC::AOT::willExposeBuiltinModuleToNativeCode(globalObject, field);
+    return module;
+}
+
+JSValue DeclaredModuleLoad::requireExportOnBehalfOf(Zig::GlobalObject* globalObject, InternalModuleRegistry::Field field, ASCIILiteral builtin, ASCIILiteral exportName)
+{
+    auto& vm = globalObject->vm();
+    auto scope = DECLARE_THROW_SCOPE(vm);
+    JSValue module = requireOnBehalfOf(globalObject, field, builtin);
+    RETURN_IF_EXCEPTION(scope, {});
+    RELEASE_ASSERT(module.isObject());
+    if (vm.hasCompiledCode()) [[unlikely]]
+        JSC::AOT::willExposeBuiltinExportToNativeCode(globalObject, field, exportName);
+    RELEASE_AND_RETURN(scope, asObject(module)->get(globalObject, Identifier::fromString(vm, exportName)));
+}
+
 JSValue DeclaredModuleLoad::requireNamedAtRunTime(Zig::GlobalObject* globalObject, InternalModuleRegistry::Field field, ErrorCode ifNotInExecutable)
 {
     uint32_t id = field;
-    if (id < InternalModuleRegistryConstants::moduleCount && !JSC::AOT::hasBuiltinModule(globalObject, id)) {
+    if (id < InternalModuleRegistryConstants::moduleCount && !(globalObject->vm().hasCompiledCode() && JSC::AOT::hasBuiltinModule(globalObject, id))) {
         if (auto feature = InternalModuleRegistryConstants::moduleFeatures[id]; feature && JSC::isFeatureRemoved(*feature)) [[unlikely]] {
             throwRemovedModuleError(globalObject, *feature, id, ifNotInExecutable);
             return {};
         }
-        if (JSC::AOT::refusesLibraryText(globalObject)) [[unlikely]] {
+        if (globalObject->vm().hasCompiledCode() && JSC::AOT::rejectsLibrarySource(globalObject)) [[unlikely]] {
             throwModuleNotCompiledError(globalObject, id, ifNotInExecutable);
             return {};
         }
     }
-    return requireField(globalObject, field);
+    JSValue module = requireField(globalObject, field);
+    if (module && globalObject->vm().hasCompiledCode()) [[unlikely]]
+        JSC::AOT::willExposeBuiltinModuleToNativeCode(globalObject, field);
+    return module;
 }
 
 JSValue DeclaredModuleLoad::requireForCommandLine(Zig::GlobalObject* globalObject, InternalModuleRegistry::Field field)
@@ -470,10 +514,9 @@ static bool encodeInternalModule(const String& text, const String& moduleName, c
     RefPtr<JSC::CachedBytecode> result = JSC::encodeBuiltinFunction(vm, executable, source, sourceStamp, externalStrings, JSC::BytecodeCacheUpdatable::No);
     if (!result)
         return false;
-    result->ref();
     *bytes = result->span().data();
     *size = result->size();
-    *handle = result.get();
+    *handle = result.leakRef();
     return true;
 }
 
@@ -560,7 +603,7 @@ namespace Bun {
 // bun:internal-for-testing: the bytecode `bun build --compile --bytecode` would embed for a builtin module, and the
 // external string table it would embed beside it -- either for internal module number `index` (null past the last
 // one), or for `source` written in builtin syntax under `name`.
-static bool collectCapturedVariables(JSC::VM& vm, const SourceCode& source, const String& moduleName, UncheckedKeyHashSet<RefPtr<UniquedStringImpl>>& captured)
+static bool collectCapturedVariables(JSC::VM& vm, const SourceCode& source, const String& moduleName, HashSet<RefPtr<UniquedStringImpl>>& captured)
 {
     UnlinkedFunctionExecutable* executable = createInternalModuleExecutable(vm, source, moduleName);
     ParserError error;
@@ -591,8 +634,8 @@ static String checkLazyFunctionTable(JSC::VM& vm, uint32_t id, unsigned& lazyFun
     if (!lazyFunctionCount)
         return {};
 
-    UncheckedKeyHashSet<RefPtr<UniquedStringImpl>> capturedWhenParsed;
-    UncheckedKeyHashSet<RefPtr<UniquedStringImpl>> capturedWhenPrefilled;
+    HashSet<RefPtr<UniquedStringImpl>> capturedWhenParsed;
+    HashSet<RefPtr<UniquedStringImpl>> capturedWhenPrefilled;
     if (!collectCapturedVariables(vm, parsed, moduleName, capturedWhenParsed) || !collectCapturedVariables(vm, prefilled, moduleName, capturedWhenPrefilled))
         return makeString(moduleName, ": does not parse"_s);
     for (auto& name : capturedWhenParsed) {

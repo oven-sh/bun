@@ -10,14 +10,14 @@ Bun's event loop is built on top of **uSockets** (a cross-platform event loop ba
 
 ### 1. Task Queue (`src/jsc/Task.rs`)
 
-A tagged pointer union containing various async task types (file I/O, network requests, timers, etc.). Tasks are queued by various subsystems and drained by the main event loop.
+A tag and a one-word payload, for various async task types (file I/O, network requests, timers, etc.). Tasks are queued by various subsystems and drained by the main event loop.
 
 ### 2. Immediate Tasks (`event_loop.rs:14-15`)
 
 Two separate queues for `setImmediate()`:
 
-- **`immediate_tasks`**: Tasks to run on the current tick
-- **`next_immediate_tasks`**: Tasks to run on the next tick
+- **`immediate_tasks`**: What `setImmediate` pushes to, and the next tick takes
+- **`next_immediate_tasks`**: The empty buffer that replaces it then
 
 This prevents infinite loops when `setImmediate` is called within a `setImmediate` callback.
 
@@ -228,6 +228,8 @@ Runs after microtasks to batch operations:
 
 The queue maintains a map of `(pointer, task_fn)` pairs and runs each task. If a task returns `true`, it remains in the queue for the next drain; if `false`, it's removed.
 
+A task that can call JavaScript sets `vm.deferred_task_called_js` (the HTTP/2 drain of `Bun.serve` resumes a stream's `pull()`). The checkpoint then runs the nextTick callbacks and microtasks once more, so that they do not wait for the next timer or I/O event. A deferred task that is posted during the pass or by those jobs, or that the removal of another task moves, may wait for the next checkpoint. The loop does not block before it.
+
 ## I/O Polling Integration
 
 ### uSockets Event Loop (`epoll_kqueue.c:251-320`)
@@ -272,16 +274,14 @@ When I/O becomes ready (socket readable/writable, file descriptor ready):
 3. The callback may:
    - Directly execute JavaScript (must use `EventLoop.enter()/exit()`)
    - Enqueue a task to the concurrent task queue for later processing
-   - Update internal state and return (e.g., `FilePoll.onUpdate()`)
+   - Update internal state and return (e.g., a `BufferedReader` filling its buffer)
 4. If JavaScript is called via `enter()/exit()`, microtasks are drained when `entered_event_loop_count` reaches 0
 
 **Important**: I/O callbacks don't automatically get the microtask draining behavior - they must explicitly wrap JS calls in `enter()/exit()` or use `runCallback()` to ensure proper microtask handling. This is why some I/O operations enqueue tasks to the concurrent queue instead of running JavaScript directly.
 
 ## setTimeout and setInterval Ordering
 
-Timers are handled differently based on platform:
-
-### POSIX (`event_loop.rs:396`)
+### Draining (`jsc_hooks.rs`)
 
 ```rust
 ctx.timer.drain_timers(ctx);
@@ -292,10 +292,6 @@ Timers are drained after I/O polling. Each timer callback:
 1. Is wrapped in `enter()`/`exit()`
 2. Triggers microtask draining after execution
 3. Can enqueue new tasks
-
-### Windows
-
-Uses the uv_timer_t mechanism integrated into the uSockets loop.
 
 ### Timer vs. setImmediate Ordering
 
@@ -319,16 +315,16 @@ This is because:
 The event loop uses a counter to track when to drain microtasks:
 
 ```rust
-pub fn enter(&mut self) {
-    self.entered_event_loop_count += 1;
+pub fn enter(&self) {
+    self.entered_event_loop_count.update(|count| count + 1);
 }
 
-pub fn exit(&mut self) {
-    let count = self.entered_event_loop_count;
+pub fn exit(&self) {
+    let count = self.entered_event_loop_count.get();
     if count == 1 && !self.vm_ref().is_inside_deferred_task_queue.get() {
         let _ = self.drain_microtasks();
     }
-    self.entered_event_loop_count -= 1;
+    self.entered_event_loop_count.update(|count| count - 1);
 }
 ```
 

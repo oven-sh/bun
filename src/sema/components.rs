@@ -5,6 +5,7 @@
 
 use crate::program::FileId;
 use crate::session::Arena;
+use bun_sort::SortByNumber;
 
 pub struct Component<'s> {
     /// In program order.
@@ -13,6 +14,9 @@ pub struct Component<'s> {
     pub level: u32,
     /// Indices in `Components::all` of the other components that its files import, without duplicates.
     pub imports: &'s [u32],
+    /// The first file in program order that leads here. An importer can come before this component if it's in an import cycle:
+    /// what the last file of a cycle imports can come after the first one.
+    pub first_importer: FileId,
 }
 
 pub struct Components<'s> {
@@ -28,6 +32,14 @@ impl<'s> Components<'s> {
         all: &[],
         of_file: &[],
     };
+
+    /// True if `file` imports a file that comes after it in program order, directly or through other files. Only files that
+    /// import each other do.
+    pub fn imports_later_file(&self, file: FileId) -> bool {
+        let component = self.of_file.get(file.idx());
+        let component = component.and_then(|&at| self.all.get(at as usize));
+        component.is_some_and(|component| component.files.last() != Some(&file))
+    }
 
     /// `order`: the program's files in program order. `imports(file)`: the files that `file` refers to, in any order,
     /// possibly with duplicates.
@@ -46,7 +58,7 @@ impl<'s> Components<'s> {
             let imports = imports(file).into_iter();
             let nodes = imports.filter_map(|imported| node_of.get(imported.idx()).copied());
             let mut edges: Vec<u32> = nodes.filter(|&node| node != u32::MAX).collect();
-            edges.sort_unstable();
+            edges.sort_numbers();
             edges.dedup();
             edges
         };
@@ -68,8 +80,14 @@ impl<'s> Components<'s> {
                 }
             }
         }
+        let mut first_importers: Vec<usize> = numbered.iter().map(|nodes| nodes[0]).collect();
+        for number in (0..numbered.len()).rev() {
+            for &imported in &imports[number] {
+                first_importers[imported] = first_importers[imported].min(first_importers[number]);
+            }
+        }
         let mut in_program_order: Vec<usize> = (0..numbered.len()).collect();
-        in_program_order.sort_unstable_by_key(|&number| numbered[number][0]);
+        in_program_order.sort_by_u64(|&number| numbered[number][0] as u64);
         let mut index_of = vec![0u32; numbered.len()];
         for (index, &number) in in_program_order.iter().enumerate() {
             index_of[number] = index as u32;
@@ -78,6 +96,7 @@ impl<'s> Components<'s> {
             files: arena.alloc_slice_fill_iter(numbered[number].iter().map(|&node| order[node])),
             level: levels[number],
             imports: arena.alloc_slice_fill_iter(imports[number].iter().map(|&it| index_of[it])),
+            first_importer: order[first_importers[number]],
         };
         let index_of_node = |&node: &u32| match number_of.get(node as usize) {
             Some(&number) => index_of[number as usize],
@@ -93,6 +112,15 @@ impl<'s> Components<'s> {
 /// Tarjan's algorithm, without recursion. Returns each node's component number, and each component's nodes in ascending
 /// order. A component has a higher number than every component it has an edge to.
 pub fn strongly_connected_components(edges: &[Vec<u32>]) -> (Vec<u32>, Vec<Vec<usize>>) {
+    strongly_connected_components_of(edges.len(), |node| edges[node].as_slice(), None)
+}
+
+/// `strongly_connected_components` of `count` nodes whose edges lie where `edges_of` finds them. `no_edge`: an entry that stands for no edge.
+pub fn strongly_connected_components_of<'e>(
+    count: usize,
+    edges_of: impl Fn(usize) -> &'e [u32],
+    no_edge: Option<u32>,
+) -> (Vec<u32>, Vec<Vec<usize>>) {
     const NOT_VISITED: u32 = u32::MAX;
     #[derive(Clone)]
     struct Node {
@@ -105,13 +133,13 @@ pub fn strongly_connected_components(edges: &[Vec<u32>]) -> (Vec<u32>, Vec<Vec<u
         lowlink: 0,
         is_on_stack: false,
     };
-    let mut nodes = vec![not_visited; edges.len()];
-    let mut component_of = vec![0u32; edges.len()];
+    let mut nodes = vec![not_visited; count];
+    let mut component_of = vec![0u32; count];
     let mut components: Vec<Vec<usize>> = Vec::new();
     let (mut stack, mut visited) = (Vec::new(), 0u32);
     // A node in progress, and how many of its edges have been followed.
     let mut in_progress: Vec<(usize, usize)> = Vec::new();
-    for root in 0..edges.len() {
+    for root in 0..count {
         if nodes[root].index != NOT_VISITED {
             continue;
         }
@@ -123,8 +151,11 @@ pub fn strongly_connected_components(edges: &[Vec<u32>]) -> (Vec<u32>, Vec<Vec<u
                 visited += 1;
                 stack.push(node);
             }
-            if let Some(&next) = edges[node].get(followed) {
+            if let Some(&next) = edges_of(node).get(followed) {
                 in_progress.last_mut().unwrap().1 += 1;
+                if Some(next) == no_edge {
+                    continue;
+                }
                 let next = next as usize;
                 if nodes[next].index == NOT_VISITED {
                     in_progress.push((next, 0));
@@ -144,7 +175,7 @@ pub fn strongly_connected_components(edges: &[Vec<u32>]) -> (Vec<u32>, Vec<Vec<u
                     nodes[member].is_on_stack = false;
                     component_of[member] = components.len() as u32;
                 }
-                component.sort_unstable();
+                component.sort_numbers();
                 components.push(component);
             }
         }

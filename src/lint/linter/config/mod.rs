@@ -82,6 +82,7 @@ use crate::paths;
 use crate::rule::{Frameworks, Meta, Plugin};
 use crate::runner::RuleEntry;
 use bun_glob::Candidate;
+use bun_sort::SortByNumber;
 use cache::Cache;
 pub use eslintrc::{Eslint8, LegacyFailure, LegacyFile, LegacyKind, LegacyOptions, LoadLegacy};
 pub use flat::{ConfigError, LoadLocatedPlugin, NamedPlugin};
@@ -562,7 +563,7 @@ impl Heads {
             }
         };
         let mut extensions: Vec<u64> = elements().flat_map(extensions_of).copied().collect();
-        extensions.sort_unstable();
+        extensions.sort_numbers();
         extensions.dedup();
         let by_extension = extensions.iter().map(|&it| (it, for_extension(Some(it))));
         heads.by_extension = by_extension.collect();
@@ -946,7 +947,7 @@ pub struct ShadowedBuiltinPlugin<'c> {
 /// [`schema::validate_js`].
 fn oxlint_js_options_error(rule: &js_plugin::Rule, options: &[Json], lines: &[u8]) -> Vec<u8> {
     let start: &[u8] = b"Failed to setup JS plugin options:\nError: ";
-    let takes_none = match &rule.schema {
+    let takes_none = match &rule.about().schema {
         js_plugin::Schema::None => true,
         js_plugin::Schema::Json(Json::Array(items)) => items.is_empty(),
         _ => false,

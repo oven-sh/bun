@@ -7,7 +7,7 @@
 //!
 //! `#[unsafe(no_mangle)] extern "C"` thunks are emitted by
 //! `src/codegen/generate-host-exports.ts` from the `// HOST_EXPORT(Sym, c)`
-//! markers; the bodies take safe `&mut VirtualMachine` / `&BunString` borrows.
+//! markers; the bodies take safe `&VirtualMachine` / `&BunString` borrows.
 
 use core::ffi::c_void;
 
@@ -17,7 +17,7 @@ use bun_jsc::virtual_machine::VirtualMachine;
 use bun_sourcemap::parsed_source_map::AnySourceProvider;
 use bun_sourcemap::{SourceContentPtr, SourceProvider};
 
-bun_opaque::opaque_ffi! {
+bun_opaque::opaque_handle! {
     /// Opaque handle to the C++ `Bake::SourceProvider` for production-build
     /// sources (`BakeSourceProvider.cpp`).
     pub(crate) struct BakeSourceProvider;
@@ -44,8 +44,8 @@ unsafe extern "C" {
     safe fn DevServerSourceProvider__getSourceMapJSON(
         this: &DevServerSourceProvider,
     ) -> DevServerSourceMapData;
-    safe fn BakeGlobalObject__isBakeGlobalObject(global: &JSGlobalObject) -> bool;
-    fn BakeGlobalObject__getPerThreadData(global: &JSGlobalObject) -> *mut c_void;
+    /// Null if `global` is not a `Bake::GlobalObject`.
+    safe fn BakeGlobalObject__getPerThreadData(global: &JSGlobalObject) -> *mut c_void;
 }
 
 impl SourceProvider for BakeSourceProvider {
@@ -66,13 +66,12 @@ impl SourceProvider for BakeSourceProvider {
         // The VM the provider was created in, not the calling thread's: a stack trace may be remapped from the collector
         // thread, which has no VM of its own (its end phase runs with the JS thread parked, so nothing here races it).
         // SAFETY: the provider does not outlive its VM, and the VM's `global` is live as long as the VM is.
-        let global =
-            unsafe { &*(*BakeSourceProvider__getBunVM(self).cast::<VirtualMachine>()).global };
-        if !BakeGlobalObject__isBakeGlobalObject(global) {
-            return None;
-        }
-        // SAFETY: `global` is a `Bake::GlobalObject` (checked above).
-        let pt = unsafe { BakeGlobalObject__getPerThreadData(global) };
+        let global = unsafe {
+            &*(*BakeSourceProvider__getBunVM(self).cast::<VirtualMachine>())
+                .global
+                .get()
+        };
+        let pt = BakeGlobalObject__getPerThreadData(global);
         if pt.is_null() {
             // `m_perThreadData` is null between VM init and `PerThread::attach`;
             // no bundled outputs exist yet, so fall back to disk.
@@ -122,7 +121,7 @@ impl SourceProvider for DevServerSourceProvider {
 
 // HOST_EXPORT(Bun__addBakeSourceProviderSourceMap, c)
 pub(crate) fn add_bake_source_provider_source_map(
-    vm: &mut VirtualMachine,
+    vm: &VirtualMachine,
     opaque_source_provider: *mut c_void,
     specifier: &BunString,
 ) {
@@ -139,7 +138,7 @@ pub(crate) fn add_bake_source_provider_source_map(
 
 // HOST_EXPORT(Bun__removeBakeSourceProviderSourceMap, c)
 pub(crate) fn remove_bake_source_provider_source_map(
-    vm: &mut VirtualMachine,
+    vm: &VirtualMachine,
     opaque_source_provider: *mut c_void,
     specifier: &BunString,
 ) {
@@ -150,7 +149,7 @@ pub(crate) fn remove_bake_source_provider_source_map(
 
 // HOST_EXPORT(Bun__addDevServerSourceProvider, c)
 pub(crate) fn add_dev_server_source_provider(
-    vm: &mut VirtualMachine,
+    vm: &VirtualMachine,
     opaque_source_provider: *mut c_void,
     specifier: &BunString,
 ) {
@@ -167,7 +166,7 @@ pub(crate) fn add_dev_server_source_provider(
 
 // HOST_EXPORT(Bun__removeDevServerSourceProvider, c)
 pub(crate) fn remove_dev_server_source_provider(
-    vm: &mut VirtualMachine,
+    vm: &VirtualMachine,
     opaque_source_provider: *mut c_void,
     specifier: &BunString,
 ) {

@@ -7,6 +7,7 @@ use crate::token::T;
 use bun_sema::atom::{Atom, known};
 use bun_sema::hir::*;
 
+#[inline]
 fn binary_operator(token: T) -> BinOp {
     match token {
         T::Plus => BinOp::Add,
@@ -85,7 +86,10 @@ fn can_be_type_arguments_with_an_error(
     let mut from = (failed_at as usize).saturating_sub(less_than);
     // An unexpected word is left for the enclosing construct. Only a list accepts it, as its next element after a
     // missing comma.
-    if failed_token.is_identifier_or_keyword() && !is_inside_type_list(statement, from) {
+    if failed_token.is_identifier_or_keyword()
+        && !is_inside_type_list(statement, from)
+        && !is_at_return_type(statement, from)
+    {
         from = statement.len();
     }
     while let Some(found) = statement
@@ -108,6 +112,15 @@ fn source_range_of(f: &FileBuilder, e: ExprId) -> (u32, u32) {
         (_, Some(unparenthesized)) => (unparenthesized.pos, unparenthesized.end),
         _ => (0, 0),
     }
+}
+
+/// True if offset `end` of `text`, which is the source of some types, follows a `new` without parameters, or the `)` of
+/// what may be parameters. After reporting what's missing there, TypeScript continues with the return type.
+fn is_at_return_type(text: &[u8], end: usize) -> bool {
+    let before = text.get(..end).unwrap_or(text).trim_ascii_end();
+    let is_in_word = |c: &u8| c.is_ascii_alphanumeric() || b"_$".contains(c) || *c >= 0x80;
+    before.ends_with(b")")
+        || (before.strip_suffix(b"new")).is_some_and(|rest| !rest.last().is_some_and(is_in_word))
 }
 
 /// True if offset `end` of `text`, which is the source of some types, is inside a tuple, an object type or a parameter
@@ -189,7 +202,7 @@ fn assignment_operator(token: T) -> Option<BinOp> {
     })
 }
 
-impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
+impl<const GENERAL: bool> Parser<'_, GENERAL> {
     #[inline(always)]
     pub(crate) fn add_expr(&mut self, kind: ExprKind, pos: u32, end: u32) -> ExprId {
         let id = ExprId(self.f.exprs.len() as u32);
@@ -248,6 +261,22 @@ impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
     pub(crate) fn note_await_as_a_name(&mut self) {
         if self.recovers() && !self.options.dialect.oxc {
             self.has_await_identifier = true;
+        }
+        // It's an operator in the computed names of an exported class.
+        if self.has_context(ctx::IN_NAMESPACE) {
+            self.leave_await_to_recovery();
+        }
+    }
+
+    /// Call for an `await` that the parse of a module's text in the await context can read in another way.
+    #[cold]
+    pub(crate) fn leave_await_to_recovery(&mut self) {
+        if !self.recovers()
+            && !self.names_are_in_context_of_module()
+            && !self.options.dialect.oxc
+            && !self.is_ecmascript
+        {
+            self.reject(Rejection::Unsupported);
         }
     }
 
@@ -387,7 +416,11 @@ impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
         let kind = match self.token() {
             T::Identifier => ExprKind::Ident(self.note_identifier(self.lx.atom, self.lx.start)),
             T::String => ExprKind::String(self.lx.atom),
-            T::Number => ExprKind::Number(self.f.number(self.lx.number)),
+            T::Number => {
+                let number = self.f.numbers.len() as u32;
+                self.f.numbers.push(self.lx.number);
+                ExprKind::Number(number)
+            }
             T::This => ExprKind::This,
             T::True => ExprKind::True,
             T::False => ExprKind::False,
@@ -397,6 +430,7 @@ impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
         Some(self.token_expr(kind))
     }
 
+    #[inline(never)]
     fn assignment_expression_slow(&mut self, allow_return_type: bool) -> ExprId {
         if self.is_too_deep() {
             return ExprId::NONE;
@@ -426,7 +460,13 @@ impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
             }
             _ => {}
         }
-        let expression = self.binary_expression(0);
+        let expression = match self.token().opens_primary_expression() {
+            true => {
+                let operand = self.operand_from_primary_expression(start);
+                self.binary_expression_rest(0, operand, start)
+            }
+            false => self.binary_expression(0),
+        };
         self.assignment_expression_rest(expression, (start, full), allow_return_type)
     }
 
@@ -527,6 +567,7 @@ impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
     /// At an `await` or `yield` that could be a name here. It's still parsed as the keyword if a word or a literal
     /// follows. TypeScript's checker reports that. oxc's parser reports it too, even in JavaScript, but treats the
     /// `await` of `await in a` as a name.
+    #[inline(never)]
     fn suspends_outside_context(&mut self) -> bool {
         if !self.options.dialect.oxc {
             return !self.is_ecmascript && self.next_is_word_or_literal_on_same_line();
@@ -570,6 +611,7 @@ impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
     }
 
     /// `parseYieldExpression`
+    #[inline(never)]
     fn yield_expression(&mut self) -> ExprId {
         let start = self.pos();
         self.next();
@@ -732,11 +774,15 @@ impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
                         };
                     left = self.finish_expr(kind, start);
                     // "Stop if the precedence of the next operator is too high": in `a + b as T * c`
-                    // the `as T` could not be erased.
+                    // the `as T` could not be erased, and typescript-go reports the `*`. `bun run` reads
+                    // `(a + b) * c`, as TypeScript 6 does.
                     if self.token() == T::GreaterThan {
                         self.lx.rescan_greater_than();
                     }
-                    if self.token().binary_precedence() > last_precedence && !self.is_flow() {
+                    if self.token().binary_precedence() > last_precedence
+                        && !self.is_flow()
+                        && !self.options.compiles
+                    {
                         return left;
                     }
                 }
@@ -865,6 +911,9 @@ impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
             | T::Void
             | T::Await => {}
             T::LessThan if !self.options.is_jsx => {}
+            token if token.opens_primary_expression() => {
+                return self.operand_from_primary_expression(start);
+            }
             _ => {
                 let expression = self.update_expression();
                 return self.rest_of_power(start, expression);
@@ -910,6 +959,14 @@ impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
             return self.binary_expression_rest(precedence, base, start);
         }
         base
+    }
+
+    /// `parseUnaryExpressionOrHigher`, where `T::opens_primary_expression`: the functions between it and
+    /// `parsePrimaryExpression` only look at the token, and each would be on the stack once per level of nesting.
+    #[inline(always)]
+    fn operand_from_primary_expression(&mut self, start: u32) -> ExprId {
+        let primary = self.primary_expression();
+        self.rest_of_operand(start, primary)
     }
 
     /// What `parseUnaryExpressionOrHigher` does after `parsePrimaryExpression`.
@@ -1050,7 +1107,9 @@ impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
                 let had_plain = self.has_plain_top_level_await;
                 self.note_await();
                 // Outside the await context it's a name, except before a word or a literal.
-                if self.has_context(ctx::TOP_LEVEL) && !self.next_is_word_or_literal_on_same_line()
+                if self.first_parse_is_off()
+                    && self.has_context(ctx::TOP_LEVEL)
+                    && !self.next_is_word_or_literal_on_same_line()
                 {
                     self.has_await_identifier = true;
                     self.has_plain_top_level_await = had_plain;
@@ -1935,7 +1994,10 @@ impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
                 self.call_specifier(argument, SpecifierKind::RequireCall);
             }
         }
-        let type_args = self.f.store_list(type_args);
+        let type_args = match type_args.is_empty() {
+            true => ListAt::EMPTY,
+            false => self.f.store_list(type_args),
+        };
         let call = self.f.add_call(Call {
             callee,
             args,
@@ -2031,7 +2093,7 @@ impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
         }
     }
 
-    /// `parsePrimaryExpression`
+    /// `parsePrimaryExpression`. What nests is kept out of line, so this has no frame while it's parsed.
     #[inline]
     pub(crate) fn primary_expression(&mut self) -> ExprId {
         match self.token() {
@@ -2097,6 +2159,7 @@ impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
     }
 
     /// `parseParenthesizedExpression`
+    #[inline(never)]
     fn parenthesized_expression(&mut self) -> ExprId {
         let open = self.pos();
         self.next();
@@ -2137,6 +2200,7 @@ impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
     }
 
     /// `parseArrayLiteralExpression`
+    #[inline(never)]
     fn array_literal(&mut self) -> ExprId {
         let start = self.pos();
         self.next();
@@ -2168,6 +2232,7 @@ impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
     }
 
     /// `parseTemplateExpression`, and a template without substitutions.
+    #[inline(never)]
     fn template_expression(&mut self) -> ExprId {
         // A `NoSubstitutionTemplateLiteral` is a string.
         if self.token() == T::NoSubstitutionTemplate {
@@ -2205,7 +2270,7 @@ impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
             let at = (self.lx.start + 1, self.lx.end.saturating_sub(closer));
             return oxc::bad_escape_in_template(&mut self.f.diagnostics, at);
         }
-        match self.recovers() {
+        match self.recovers() || self.lx.takes_legacy_escapes_in_templates() {
             true => self.lx.rescan_template_without_tag(),
             false => self.report(),
         }
@@ -2266,8 +2331,16 @@ impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
         }
         let parts = self.s.ids.get(base..).unwrap_or_default();
         let start = self.f.ids.len() as u32;
-        self.f.ids.extend(parts.iter().skip(1).step_by(2));
-        self.f.ids.extend(parts.iter().step_by(2));
+        if let Some((&head, spans)) = parts.split_first() {
+            let (spans, _) = spans.as_chunks::<2>();
+            for &[expression, _] in spans {
+                self.f.ids.push(expression);
+            }
+            self.f.ids.push(head);
+            for &[_, text] in spans {
+                self.f.ids.push(text);
+            }
+        }
         let count = (parts.len() / 2) as u32;
         self.s.ids.truncate(base);
         self.take_template_parts(parts_base);
@@ -2353,6 +2426,7 @@ impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
     }
 
     /// `parseNewExpressionOrNewDotTarget`
+    #[inline(never)]
     fn new_expression(&mut self) -> ExprId {
         if self.is_too_deep() {
             return ExprId::NONE;
@@ -2360,15 +2434,7 @@ impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
         let start = self.pos();
         self.next();
         if self.eat(T::Dot) {
-            // `checkGrammarMetaProperty`
-            if self.lx.text() != b"target" && !self.lx.has_escape {
-                let at = (self.lx.start, self.lx.end);
-                let args = [self.lx.text(), b"new", b"target"];
-                self.flag_early_error(17012, at, &args);
-            }
-            let (name, _) = self.identifier_name();
-            self.f.rare_syntax |= rare::NEW_TARGET;
-            return self.finish_expr(ExprKind::NewTarget(name), start);
+            return self.new_target(start);
         }
         let callee_start = self.pos();
         let is_import_call = self.token() == T::Import && self.peek() == T::OpenParen;
@@ -2412,6 +2478,20 @@ impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
             oxc::new_import(&mut self.f.diagnostics, at);
         }
         self.finish_expr(ExprKind::New(call), start)
+    }
+
+    /// `parseNewExpressionOrNewDotTarget`, after the dot of the `new.` at `start`.
+    #[inline(never)]
+    fn new_target(&mut self, start: u32) -> ExprId {
+        // `checkGrammarMetaProperty`
+        if self.lx.text() != b"target" {
+            let at = (self.lx.start, self.lx.end);
+            let args = [self.lx.text(), b"new", b"target"];
+            self.flag_early_error(17012, at, &args);
+        }
+        let (name, _) = self.identifier_name();
+        self.f.rare_syntax |= rare::NEW_TARGET;
+        self.finish_expr(ExprKind::NewTarget(name), start)
     }
 
     /// `parseNewExpressionOrNewDotTarget`, at the `?.` after `new callee`.

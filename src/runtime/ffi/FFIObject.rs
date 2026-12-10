@@ -2,7 +2,6 @@ use core::ffi::c_void;
 
 use bun_jsc::bindgen::{JsLocal, JsScope};
 use bun_jsc::bun_string_jsc;
-use bun_jsc::host_fn::DomCall;
 use bun_jsc::{self as jsc, ArrayBuffer, JSFunction, JSGlobalObject, JSObject, JSValue, JsResult};
 
 use crate::generated_bindgen::{ffi, ffi_object};
@@ -10,70 +9,35 @@ use crate::generated_bindgen::{ffi, ffi_object};
 /// Reinterpret a user-supplied raw address (from `bun:ffi` JS land) as a
 /// JSC typed-array bytes deallocator. Centralized so the `usize → fn ptr`
 /// reinterpretation lives in one place.
-///
-/// # Safety
-/// `addr` must be either `0` or the address of a function with signature
-/// `extern "C" fn(*mut c_void, *mut c_void)`. This is user-supplied via
-/// `bun:ffi`; a bad value will crash when JSC invokes it.
 #[inline(always)]
-unsafe fn deallocator_from_addr(addr: usize) -> jsc::JSTypedArrayBytesDeallocator {
+fn deallocator_from_addr(addr: usize) -> jsc::JSTypedArrayBytesDeallocator {
     // SAFETY: `JSTypedArrayBytesDeallocator` is
     // `Option<unsafe extern "C" fn(*mut c_void, *mut c_void)>`, which under
     // the null-pointer optimisation is layout-compatible with a single
     // pointer-sized word — exactly `usize` here. `0` round-trips to `None`.
+    // Any other word is a valid `unsafe fn` pointer.
     unsafe { core::mem::transmute::<usize, jsc::JSTypedArrayBytesDeallocator>(addr) }
 }
 
 /// Frees nothing. `JSBuffer__bufferFromPointerAndLengthAndDeinit` asserts a non-null
 /// deallocator for `len > 0`, so a borrowed view supplies this instead of `None`.
-unsafe extern "C" fn noop_bytes_deallocator(_ptr: *mut c_void, _ctx: *mut c_void) {}
-
-/// Unlike `JSValue::create_buffer` (which hard-codes `MarkedArrayBuffer_deallocator`),
-/// this passes the caller's deallocator through so FFI bytes are only freed when asked.
-#[inline]
-fn create_buffer_with_ctx(
-    global: &JSGlobalObject,
-    slice: &mut [u8],
-    ctx: *mut c_void,
-    callback: jsc::JSTypedArrayBytesDeallocator,
-) -> JsResult<JSValue> {
-    unsafe extern "C" {
-        fn JSBuffer__bufferFromPointerAndLengthAndDeinit(
-            global: *const JSGlobalObject,
-            ptr: *mut u8,
-            len: usize,
-            ctx: *mut c_void,
-            deallocator: jsc::JSTypedArrayBytesDeallocator,
-        ) -> JSValue;
-    }
-    // SAFETY: `global` is live; `slice` stays valid for the Buffer's lifetime.
-    // `callback` controls disposal (a no-op when the storage stays caller-owned).
-    jsc::call_zero_is_throw(global, || unsafe {
-        JSBuffer__bufferFromPointerAndLengthAndDeinit(
-            global,
-            slice.as_mut_ptr(),
-            slice.len(),
-            ctx,
-            callback,
-        )
-    })
-}
+extern "C" fn noop_bytes_deallocator(_ptr: *mut c_void, _ctx: *mut c_void) {}
 
 // ── Put helpers from ZigGeneratedCode.cpp; each installs a host fn over its `*__slowpath` export ──
 unsafe extern "C" {
-    fn FFI__ptr__put(global: *mut JSGlobalObject, value: JSValue);
-    fn Reader__u8__put(global: *mut JSGlobalObject, value: JSValue);
-    fn Reader__u16__put(global: *mut JSGlobalObject, value: JSValue);
-    fn Reader__u32__put(global: *mut JSGlobalObject, value: JSValue);
-    fn Reader__ptr__put(global: *mut JSGlobalObject, value: JSValue);
-    fn Reader__i8__put(global: *mut JSGlobalObject, value: JSValue);
-    fn Reader__i16__put(global: *mut JSGlobalObject, value: JSValue);
-    fn Reader__i32__put(global: *mut JSGlobalObject, value: JSValue);
-    fn Reader__i64__put(global: *mut JSGlobalObject, value: JSValue);
-    fn Reader__u64__put(global: *mut JSGlobalObject, value: JSValue);
-    fn Reader__intptr__put(global: *mut JSGlobalObject, value: JSValue);
-    fn Reader__f32__put(global: *mut JSGlobalObject, value: JSValue);
-    fn Reader__f64__put(global: *mut JSGlobalObject, value: JSValue);
+    safe fn FFI__ptr__put(global: &JSGlobalObject, object: &JSObject);
+    safe fn Reader__u8__put(global: &JSGlobalObject, object: &JSObject);
+    safe fn Reader__u16__put(global: &JSGlobalObject, object: &JSObject);
+    safe fn Reader__u32__put(global: &JSGlobalObject, object: &JSObject);
+    safe fn Reader__ptr__put(global: &JSGlobalObject, object: &JSObject);
+    safe fn Reader__i8__put(global: &JSGlobalObject, object: &JSObject);
+    safe fn Reader__i16__put(global: &JSGlobalObject, object: &JSObject);
+    safe fn Reader__i32__put(global: &JSGlobalObject, object: &JSObject);
+    safe fn Reader__i64__put(global: &JSGlobalObject, object: &JSObject);
+    safe fn Reader__u64__put(global: &JSGlobalObject, object: &JSObject);
+    safe fn Reader__intptr__put(global: &JSGlobalObject, object: &JSObject);
+    safe fn Reader__f32__put(global: &JSGlobalObject, object: &JSObject);
+    safe fn Reader__f64__put(global: &JSGlobalObject, object: &JSObject);
 }
 
 fn new_cstring(
@@ -105,12 +69,6 @@ unsafe extern "C" {
     safe fn Bun__FFI__CStringConstructor(global: &JSGlobalObject) -> JSValue;
 }
 
-const DOM_CALL: DomCall = DomCall {
-    class_name: "FFI",
-    function_name: "ptr",
-    put: FFI__ptr__put,
-};
-
 pub(crate) fn to_js(global_object: &JSGlobalObject) -> JSValue {
     let fields: [(&str, jsc::JSHostFn); 8] = [
         ("viewSource", ffi::Bun__FFI__viewSource),
@@ -138,8 +96,10 @@ pub(crate) fn to_js(global_object: &JSGlobalObject) -> JSValue {
         Bun__FFI__CStringConstructor(global_object),
     );
 
-    // SAFETY: `put` is the C++-side `FFI__ptr__put` helper; global_object is live.
-    unsafe { (DOM_CALL.put)(std::ptr::from_ref(global_object).cast_mut(), object) };
+    FFI__ptr__put(
+        global_object,
+        object.get_object().expect("infallible: just created"),
+    );
     object.put(global_object, b"read", reader::to_js(global_object));
 
     object
@@ -148,111 +108,26 @@ pub(crate) fn to_js(global_object: &JSGlobalObject) -> JSValue {
 pub(crate) mod reader {
     use super::*;
 
-    // Same shape as `DOM_CALL` above: the descriptor only needs the `put` extern.
-    const DOM_CALLS: &[(&str, DomCall)] = &[
-        (
-            "u8",
-            DomCall {
-                class_name: "Reader",
-                function_name: "u8",
-                put: super::Reader__u8__put,
-            },
-        ),
-        (
-            "u16",
-            DomCall {
-                class_name: "Reader",
-                function_name: "u16",
-                put: super::Reader__u16__put,
-            },
-        ),
-        (
-            "u32",
-            DomCall {
-                class_name: "Reader",
-                function_name: "u32",
-                put: super::Reader__u32__put,
-            },
-        ),
-        (
-            "ptr",
-            DomCall {
-                class_name: "Reader",
-                function_name: "ptr",
-                put: super::Reader__ptr__put,
-            },
-        ),
-        (
-            "i8",
-            DomCall {
-                class_name: "Reader",
-                function_name: "i8",
-                put: super::Reader__i8__put,
-            },
-        ),
-        (
-            "i16",
-            DomCall {
-                class_name: "Reader",
-                function_name: "i16",
-                put: super::Reader__i16__put,
-            },
-        ),
-        (
-            "i32",
-            DomCall {
-                class_name: "Reader",
-                function_name: "i32",
-                put: super::Reader__i32__put,
-            },
-        ),
-        (
-            "i64",
-            DomCall {
-                class_name: "Reader",
-                function_name: "i64",
-                put: super::Reader__i64__put,
-            },
-        ),
-        (
-            "u64",
-            DomCall {
-                class_name: "Reader",
-                function_name: "u64",
-                put: super::Reader__u64__put,
-            },
-        ),
-        (
-            "intptr",
-            DomCall {
-                class_name: "Reader",
-                function_name: "intptr",
-                put: super::Reader__intptr__put,
-            },
-        ),
-        (
-            "f32",
-            DomCall {
-                class_name: "Reader",
-                function_name: "f32",
-                put: super::Reader__f32__put,
-            },
-        ),
-        (
-            "f64",
-            DomCall {
-                class_name: "Reader",
-                function_name: "f64",
-                put: super::Reader__f64__put,
-            },
-        ),
+    const PUT_FNS: [extern "C" fn(&JSGlobalObject, &JSObject); 12] = [
+        Reader__u8__put,
+        Reader__u16__put,
+        Reader__u32__put,
+        Reader__ptr__put,
+        Reader__i8__put,
+        Reader__i16__put,
+        Reader__i32__put,
+        Reader__i64__put,
+        Reader__u64__put,
+        Reader__intptr__put,
+        Reader__f32__put,
+        Reader__f64__put,
     ];
 
     pub(crate) fn to_js(global_this: &JSGlobalObject) -> JSValue {
-        let obj = JSValue::create_empty_object(global_this, DOM_CALLS.len());
-        for (_, dc) in DOM_CALLS {
-            // SAFETY: `put` is a C++-side helper; global_this is live for the call.
-            unsafe { (dc.put)(std::ptr::from_ref(global_this).cast_mut(), obj) };
+        let obj = JSValue::create_empty_object(global_this, PUT_FNS.len());
+        let object = obj.get_object().expect("infallible: just created");
+        for put in PUT_FNS {
+            put(global_this, object);
         }
         obj
     }
@@ -637,8 +512,7 @@ pub(crate) fn to_array_buffer<'a>(
     let mut ctx: Option<*mut c_void> = None;
     if let Some(callback_value) = deallocator.map(JsLocal::to_js) {
         if let Some(callback_ptr) = get_cptr(callback_value) {
-            // SAFETY: user-supplied raw fn pointer address.
-            callback = unsafe { deallocator_from_addr(callback_ptr) };
+            callback = deallocator_from_addr(callback_ptr);
 
             if let Some(ctx_value) = deallocator_context.map(JsLocal::to_js) {
                 if let Some(ctx_ptr) = get_cptr(ctx_value) {
@@ -656,8 +530,7 @@ pub(crate) fn to_array_buffer<'a>(
         }
     } else if let Some(callback_value) = deallocator_context.map(JsLocal::to_js) {
         if let Some(callback_ptr) = get_cptr(callback_value) {
-            // SAFETY: user-supplied raw fn pointer address.
-            callback = unsafe { deallocator_from_addr(callback_ptr) };
+            callback = deallocator_from_addr(callback_ptr);
         } else if !callback_value.is_empty_or_undefined_or_null() {
             return Err(global_this.throw_invalid_arguments(format_args!(
                 "Expected callback to be a C pointer (number or BigInt)"
@@ -665,18 +538,20 @@ pub(crate) fn to_array_buffer<'a>(
         }
     }
 
+    let array_buffer = ArrayBuffer {
+        ptr,
+        len,
+        byte_len: len,
+        typed_array_type: jsc::JSType::ArrayBuffer,
+        ..Default::default()
+    };
     // SAFETY: ptr/len came from get_ptr_slice; FFI-owned memory. The
     // `bun:ffi` user asserts the pointer stays valid for the object's
     // lifetime and that their finalization callback/ctx pair, if
     // provided, is sound to invoke once at GC — `toArrayBuffer(ptr,
     // ...)` is an inherently trusting FFI API.
     unsafe {
-        let slice = core::slice::from_raw_parts_mut(ptr, len);
-        ArrayBuffer::from_bytes(slice, jsc::JSType::ArrayBuffer).to_js_with_context(
-            global_this,
-            ctx.unwrap_or(core::ptr::null_mut()),
-            callback,
-        )
+        array_buffer.to_js_with_context(global_this, ctx.unwrap_or(core::ptr::null_mut()), callback)
     }
 }
 
@@ -688,6 +563,15 @@ pub(crate) fn to_buffer<'a>(
     deallocator_context: Option<JsLocal<'a>>,
     deallocator: Option<JsLocal<'a>>,
 ) -> JsResult<JSValue> {
+    unsafe extern "C" {
+        fn JSBuffer__bufferFromPointerAndLengthAndDeinit(
+            global: *const JSGlobalObject,
+            ptr: *mut u8,
+            len: usize,
+            ctx: *mut c_void,
+            deallocator: jsc::JSTypedArrayBytesDeallocator,
+        ) -> JSValue;
+    }
     let global_this = cx.global();
     let (ptr, len) = get_ptr_slice(
         global_this,
@@ -699,8 +583,7 @@ pub(crate) fn to_buffer<'a>(
     let mut ctx: Option<*mut c_void> = None;
     if let Some(callback_value) = deallocator.map(JsLocal::to_js) {
         if let Some(callback_ptr) = get_cptr(callback_value) {
-            // SAFETY: user-supplied raw fn pointer address.
-            callback = unsafe { deallocator_from_addr(callback_ptr) };
+            callback = deallocator_from_addr(callback_ptr);
 
             if let Some(ctx_value) = deallocator_context.map(JsLocal::to_js) {
                 if let Some(ctx_ptr) = get_cptr(ctx_value) {
@@ -718,8 +601,7 @@ pub(crate) fn to_buffer<'a>(
         }
     } else if let Some(callback_value) = deallocator_context.map(JsLocal::to_js) {
         if let Some(callback_ptr) = get_cptr(callback_value) {
-            // SAFETY: user-supplied raw fn pointer address.
-            callback = unsafe { deallocator_from_addr(callback_ptr) };
+            callback = deallocator_from_addr(callback_ptr);
         } else if !callback_value.is_empty_or_undefined_or_null() {
             return Err(global_this.throw_invalid_arguments(format_args!(
                 "Expected callback to be a C pointer (number or BigInt)"
@@ -727,16 +609,22 @@ pub(crate) fn to_buffer<'a>(
         }
     }
 
-    // SAFETY: ptr/len came from get_ptr_slice; caller-owned FFI memory.
-    let slice = unsafe { core::slice::from_raw_parts_mut(ptr, len) };
     // No finalizer means borrow: the noop deallocator keeps GC from freeing
     // caller-owned storage (oven-sh/bun#35405).
-    create_buffer_with_ctx(
-        global_this,
-        slice,
-        ctx.unwrap_or(core::ptr::null_mut()),
-        callback.or(Some(noop_bytes_deallocator)),
-    )
+    let callback = callback.or(Some(noop_bytes_deallocator));
+    // SAFETY: ptr/len came from get_ptr_slice; the `bun:ffi` user asserts that this
+    // caller-owned FFI memory stays valid for the Buffer's lifetime. `callback`
+    // controls disposal (a no-op when the storage stays caller-owned).
+    // The user also asserts that their callback is sound to invoke once with `ctx`.
+    jsc::call_zero_is_throw(global_this, || unsafe {
+        JSBuffer__bufferFromPointerAndLengthAndDeinit(
+            global_this,
+            ptr,
+            len,
+            ctx.unwrap_or(core::ptr::null_mut()),
+            callback,
+        )
+    })
 }
 
 pub(crate) fn getter(global_object: &JSGlobalObject, _: &JSObject) -> JSValue {

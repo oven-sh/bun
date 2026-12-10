@@ -56,8 +56,7 @@ fn parser_err_to_js(
                 ..Default::default()
             },
         ),
-        // The document, not the input length, overflowed the parser's u32
-        // block offsets, so an `input.byteLength` bound would be misleading.
+        // The blocks are over their cap, so an `input.byteLength` bound would be misleading.
         ParserError::TooManyBlocks => global_this
             .err(
                 bun_jsc::ErrCode::OUT_OF_RANGE,
@@ -1579,7 +1578,7 @@ pub(crate) enum TagIndex {
     Br = 29,
 }
 
-// `JSGlobalObject` is `#[repr(C)]` with `UnsafeCell<[u8; 0]>`, so `&JSGlobalObject`
+// `JSGlobalObject` is `#[repr(C)]` with `UnsafeCell<[usize; 0]>`, so `&JSGlobalObject`
 // is ABI-identical to a non-null pointer; all other params are value types.
 unsafe extern "C" {
     safe fn BunMarkdownTagStrings__getTagString(global: &JSGlobalObject, index: u8) -> JSValue;

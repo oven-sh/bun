@@ -1,5 +1,4 @@
 use core::any::Any;
-use core::ffi::c_char;
 
 use bun_boringssl_sys as boring_ssl;
 use bun_jsc::ErrorCode;
@@ -24,7 +23,6 @@ const EVP_MAX_MD_SIZE_USIZE: usize = boring_ssl::EVP_MAX_MD_SIZE as usize;
 fn crypto_error<'a>(heap: &JsHeap<'a>, code: u32) -> bindgen::Error<'a> {
     // SAFETY: makes an `Error`.
     let error = create_crypto_error(unsafe { heap.global() }, code);
-    boring_ssl::ERR_clear_error();
     bindgen::Error::from_value(JsLocal::new(heap, error))
 }
 
@@ -117,41 +115,35 @@ pub(crate) enum CryptoHasher {
     Zig(CryptoHasherZig),
 }
 
+// HOST_EXPORT(Bun__CryptoHasherExtern__getByName, c)
+pub(crate) fn get_by_name(name: &[u8]) -> Option<Box<crate::crypto::crypto_hasher::CryptoHasher>> {
+    if let Some(inner) = CryptoHasherZig::init(name) {
+        return Some(Box::new(CryptoHasher::Zig(inner)));
+    }
+
+    let algorithm = evp::lookup_ignore_case(name)?;
+
+    match algorithm {
+        evp::Algorithm::Ripemd160
+        | evp::Algorithm::Blake2b256
+        | evp::Algorithm::Blake2b512
+        | evp::Algorithm::Sha512_224 => {
+            if let Some(md) = algorithm.md() {
+                return Some(Box::new(CryptoHasher::Evp(Box::new(EVP::init(
+                    algorithm, md,
+                )))));
+            }
+        }
+        _ => {
+            return None;
+        }
+    }
+
+    None
+}
+
 impl CryptoHasher {
     // ── Extern: For using only CryptoHasherZig in c++ ──────────────────────
-
-    #[unsafe(no_mangle)]
-    pub(crate) extern "C" fn Bun__CryptoHasherExtern__getByName(
-        name_bytes: *const c_char,
-        name_len: usize,
-    ) -> Option<Box<CryptoHasher>> {
-        // SAFETY: caller passes a valid (ptr,len) byte slice
-        let name = unsafe { bun_core::ffi::slice(name_bytes.cast::<u8>(), name_len) };
-
-        if let Some(inner) = CryptoHasherZig::init(name) {
-            return Some(Box::new(CryptoHasher::Zig(inner)));
-        }
-
-        let algorithm = evp::lookup_ignore_case(name)?;
-
-        match algorithm {
-            evp::Algorithm::Ripemd160
-            | evp::Algorithm::Blake2b256
-            | evp::Algorithm::Blake2b512
-            | evp::Algorithm::Sha512_224 => {
-                if let Some(md) = algorithm.md() {
-                    return Some(Box::new(CryptoHasher::Evp(Box::new(EVP::init(
-                        algorithm, md,
-                    )))));
-                }
-            }
-            _ => {
-                return None;
-            }
-        }
-
-        None
-    }
 
     #[unsafe(no_mangle)]
     pub(crate) extern "C" fn Bun__CryptoHasherExtern__getFromOther(
@@ -239,10 +231,12 @@ impl CryptoHasher {
     fn update<'a>(&mut self, heap: &JsHeap<'a>, input: &[u8]) -> bindgen::Result<'a, ()> {
         match self {
             CryptoHasher::Evp(evp) => evp.update(input),
-            CryptoHasher::Hmac(hmac) => hmac
-                .as_mut()
-                .ok_or_else(|| Self::hmac_consumed(heap))?
-                .update(input),
+            CryptoHasher::Hmac(hmac) => {
+                let hmac = hmac.as_mut().ok_or_else(|| Self::hmac_consumed(heap))?;
+                if hmac.update(input) {
+                    return Ok(());
+                }
+            }
             CryptoHasher::Zig(zig) => {
                 zig.update(input);
                 return Ok(());
@@ -387,7 +381,7 @@ impl CryptoHasher {
         finish(
             heap,
             output,
-            EVP_MAX_MD_SIZE_USIZE,
+            self.get_byte_length(heap)? as usize,
             JsHeap::create_buffer,
             |out| {
                 Ok(match self {

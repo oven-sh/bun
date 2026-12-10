@@ -30,6 +30,7 @@ fn import_pattern<'a>(prefix: &'a str, directory: &'a str) -> ComputedCodeReques
         directory: directory.as_bytes(),
         kind: Import,
         form: CodeImportForm::Static,
+        site: Default::default(),
     }
 }
 
@@ -40,10 +41,7 @@ fn with_search<T>(
 ) -> T {
     let session = Session::new();
     let options = Options::default();
-    let code = CodeOptions {
-        max_computed_candidates: 7,
-        ..CodeOptions::bun_run(b"/p")
-    };
+    let code = CodeOptions::bun_run(b"/p");
     let resolver = Resolver::for_compile(&session, host, &options, &code);
     run(&mut CandidateSearch::new(&resolver, *request))
 }
@@ -283,6 +281,7 @@ fn candidates_are_sorted_and_unique() {
         ComputedCandidate::File(CodeFile {
             path,
             host_module: host_module.map(HostModuleId),
+            required: None,
         })
     };
     let module = |id: u32| ComputedCandidate::HostModule(HostModuleId(id));
@@ -325,10 +324,9 @@ fn search_starts_in_request_directory_or_working_directory() {
 
 #[test]
 #[cfg_attr(miri, ignore)]
-fn search_has_limit_and_extension_orders_of_options() {
+fn search_has_extension_orders_of_options() {
     let host = MemoryHost::new(&[]);
     with_search(&host, &import_pattern("./", "/p"), |search| {
-        assert_eq!(search.limit, 7);
         assert_eq!(search.extensions, extensions_of(Import));
     });
     let required = ComputedCodeRequest {
@@ -364,6 +362,7 @@ fn specifier_is_resolved_once() {
         let file = CodeFile {
             path: b"/p/a.ts",
             host_module: None,
+            required: None,
         };
         let candidate = ComputedCandidate::File(file);
         assert_eq!(search.candidates, [candidate]);
@@ -378,6 +377,7 @@ fn spellings_are_sorted_and_name_sorted_candidates() {
         ComputedCandidate::File(CodeFile {
             path,
             host_module: None,
+            required: None,
         })
     };
     let module = ComputedCandidate::HostModule(HostModuleId(4));

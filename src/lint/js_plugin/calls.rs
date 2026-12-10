@@ -18,6 +18,7 @@ use crate::estree::{Dialect, NodeType};
 use crate::selector::Selector;
 use crate::utils::sort;
 use bun_core::strings::Utf16OffsetTable;
+use bun_sort::SortByNumber;
 
 const NONE: u32 = u32::MAX;
 /// Set in a call's first word if the rest of the word is an event's index.
@@ -138,8 +139,8 @@ fn write(tree: Tree, keys: &[Key], events: &[u32], wants_all_events: bool, out: 
             Key::Event(_) => {}
         }
     }
-    enter.matches.sort_unstable();
-    exit.matches.sort_unstable();
+    enter.matches.sort_numbers();
+    exit.matches.sort_numbers();
 
     let types = tree.types;
     let count = types.len() as u32;
@@ -284,9 +285,7 @@ pub(super) fn listen<'a>(
         let length = (out.len() - tree_start) as u32;
         out[start + 4..start + 8].copy_from_slice(&length.to_le_bytes());
     }
-    if let Some(writer) = writer
-        && nodes.is_none()
-    {
-        *nodes = Some(writer.into_numbered());
+    if let Some(writer) = writer {
+        nodes.get_or_insert(writer.into_numbered());
     }
 }

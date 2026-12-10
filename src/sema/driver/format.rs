@@ -6,12 +6,11 @@
 use crate::{Category, Diagnostic, Report, TaskOutput};
 use bstr::{BStr, BString, ByteSlice};
 use bun_core::strings;
-use bun_paths::platform::Posix;
-use bun_paths::resolve_path::dirname;
-use bun_sema::resolve::get_relative_path_from_directory;
+use bun_sema::resolve::{get_relative_path_from_directory, parent_directory};
 use bun_sema::util::FxHashMap;
 use bun_sema::util::SharedSort;
 use std::io::Write;
+use std::time::Duration;
 
 macro_rules! alloc_print {
     ($($arg:tt)*) => {
@@ -253,7 +252,7 @@ fn count_by_file<'a>(
         by_file[at].1 += 1;
     }
     // The sort is stable, so the projects stay in build order.
-    by_file.shared_sort_by(|a, b| a.0.path.cmp(&b.0.path));
+    by_file.shared_sort_by_as_go(|a, b| a.0.path.cmp(&b.0.path));
     by_file
 }
 
@@ -691,6 +690,31 @@ pub(crate) fn is_about_bun_types(d: &Diagnostic) -> bool {
     }
 }
 
+/// `--timing`: the files that took longest to check, the longest first.
+pub fn write_slowest_files(out: &mut Vec<u8>, report: &Report, style: &Style) {
+    const SHOWN: usize = 10;
+    let mut time_of: FxHashMap<&[u8], Duration> = FxHashMap::default();
+    for (path, time) in &report.times_of_files {
+        *time_of.entry(path).or_default() += *time;
+    }
+    let mut slowest: Vec<(&[u8], Duration)> = time_of.into_iter().collect();
+    slowest.shared_sort_by_as_go(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(b.0)));
+    slowest.truncate(SHOWN);
+    if slowest.is_empty() {
+        return;
+    }
+    out.extend_from_slice(b"  slowest files:\n");
+    let times = slowest.iter();
+    let times: Vec<BString> = times
+        .map(|(_, time)| alloc_print!("{:.1}ms", time.as_secs_f64() * 1000.0))
+        .collect();
+    let width = times[0].len();
+    for ((path, _), time) in slowest.iter().zip(&times) {
+        let path = relative_path(path, style.cwd, style);
+        let _ = writeln!(out, "    {time:>width$}  {path}");
+    }
+}
+
 /// Warnings, notes, the error count, then a per-file error count for every file.
 pub fn write_summary(out: &mut Vec<u8>, report: &Report, style: &Style) {
     let in_files =
@@ -715,7 +739,7 @@ pub fn write_summary(out: &mut Vec<u8>, report: &Report, style: &Style) {
         let manifest = relative_path(&it.manifest, style.cwd, style);
         let cwd_flag = match it.is_cwd_manifest {
             true => BString::default(),
-            false => alloc_print!(" --cwd={}", BStr::new(dirname::<Posix>(&manifest))),
+            false => alloc_print!(" --cwd={}", BStr::new(parent_directory(&manifest))),
         };
         pretty!(
             out,
@@ -779,6 +803,19 @@ pub fn write_summary(out: &mut Vec<u8>, report: &Report, style: &Style) {
         );
     }
     let errors = report.error_count();
+    let skipped = report.files_with_no_check.min(report.files_checked);
+    let files_checked = report.files_checked - skipped;
+    let only_skipped =
+        skipped > 0 && files_checked == 0 && errors == 0 && report.incomplete.is_empty();
+    let skipped_files = plural(skipped, b"file", b"files");
+    if skipped > 0 && !only_skipped {
+        pretty!(
+            out,
+            style.color,
+            "<blue>note<r><d>:<r> Skipped type checking {} because noCheck is on.\n",
+            skipped_files
+        );
+    }
     let took = bun_core::output::Elapsed {
         colors: style.color,
         ms: (report.load_time + report.check_time).as_secs_f64() * 1000.0,
@@ -788,7 +825,17 @@ pub fn write_summary(out: &mut Vec<u8>, report: &Report, style: &Style) {
         0 => BString::default(),
         n => alloc_print!(" across {}", plural(n, b"project", b"projects")),
     };
-    let checked = plural(report.files_checked, b"file", b"files");
+    if only_skipped {
+        pretty!(
+            out,
+            style.color,
+            "Skipped type checking {} because noCheck is on. No syntax errors.<d>{}<r>\n",
+            skipped_files,
+            took
+        );
+        return;
+    }
+    let checked = plural(files_checked, b"file", b"files");
     if errors == 0 && !report.incomplete.is_empty() {
         pretty!(
             out,

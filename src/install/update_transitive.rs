@@ -14,7 +14,6 @@ use crate::lockfile::package::PackageColumns as _;
 use crate::lockfile::{Lockfile, PackageIndexEntry};
 use crate::npm::PackageManifest;
 use crate::package_manager::Options::LogLevel;
-use crate::package_manager::ROOT_PACKAGE_JSON_PATH;
 use crate::package_manager_real::populate_manifest_cache::{self, Packages};
 use crate::package_manager_real::{
     PackageUpdateInfo, WorkspacePackageJSONCache, enqueue_dependency_with_main,
@@ -267,7 +266,7 @@ fn redirect(lockfile: &mut Lockfile, pairs: Vec<(PackageID, PackageID)>, direct_
                 continue;
             };
             if range
-                .npm()
+                .npm
                 .version
                 .satisfies(pkg_res[new as usize].npm().version, buf, buf)
             {
@@ -472,10 +471,10 @@ pub(crate) fn enqueue_peer_rows(
 
 /// Pending log lines go to stderr; `--silent` drops everything but errors. An error among them fails the install here, because the reset below hides it from `install_with_manager`.
 fn print_log(manager: &PackageManager) -> crate::Result<()> {
-    let log = manager.log_mut();
+    let log = manager.log;
     let failed = log.has_errors();
     if manager.options.log_level != LogLevel::Silent || failed {
-        log.print(core::ptr::from_mut(Output::error_writer()))?;
+        log.print(Output::error_writer())?;
     }
     log.reset();
     if failed {
@@ -588,7 +587,7 @@ fn text(value: impl core::fmt::Display) -> Box<[u8]> {
 }
 
 fn sort_dedup_rows(rows: &mut Vec<Row>) {
-    index_sort::sort_vec_unstable_by(rows, |a, b| a.cmp(b));
+    index_sort::sort_slice_unstable_by(rows, |a, b| a.cmp(b));
     rows.dedup_by(|a, b| a.name == b.name && a.from == b.from && a.to == b.to);
 }
 
@@ -707,7 +706,7 @@ pub(crate) fn print_kept_patched(manager: &mut PackageManager) {
 /// `bun update`, once everything is resolved: a dependency whose source could not be read kept the package of bun.lock (`Scratch::refreshing`), which the warning about the failed read does not say. Each such package gets the line that `warn_unchecked` prints for a package whose manifest could not be fetched. A command that has failed by now saves nothing, and gets no such line.
 pub(crate) fn warn_unchecked_sources(manager: &PackageManager) {
     if manager.subcommand != crate::Subcommand::Update
-        || manager.log_mut().has_errors()
+        || manager.log.has_errors()
         || manager.update_requests.iter().any(|request| request.failed)
     {
         return;
@@ -723,8 +722,8 @@ pub(crate) fn warn_unchecked_sources(manager: &PackageManager) {
             )
         })
         .collect();
-    index_sort::sort_vec_unstable_by(&mut kept, |a, b| a.cmp(b));
-    let log = manager.log_mut();
+    index_sort::sort_slice_unstable_by(&mut kept, |a, b| a.cmp(b));
+    let log = manager.log;
     for (name, resolution) in kept {
         log.add_warning_fmt(
             None,
@@ -741,26 +740,22 @@ pub(crate) fn warn_unchecked_sources(manager: &PackageManager) {
 /// Returns the source of the root package.json and its `patchedDependencies` object.
 fn root_patched_dependencies<'a>(
     cache: &'a mut WorkspacePackageJSONCache,
-    log: &mut bun_ast::Log,
+    log: &bun_ast::Log,
+    root_package_json_path: &[u8],
     root_dir: &[u8],
 ) -> Option<(&'a bun_ast::Source<'a>, bun_ast::Expr)> {
-    // SAFETY: written once inside `PackageManager::init` on this thread; only read afterwards.
-    let mut path: &[u8] = unsafe { ROOT_PACKAGE_JSON_PATH.read() }.as_bytes();
-    let mut path_buf = bun_paths::path_buffer_pool::get();
     // Auto-install does not call `init`, so the path is empty. It uses the package.json next to the
     // lockfile that it loaded.
-    if path.is_empty() {
-        path = bun_paths::resolve_path::join_abs_string_buf::<bun_paths::platform::Auto>(
-            root_dir,
-            &mut path_buf.0,
-            &[b"package.json"],
-        );
-    }
+    let path = if root_package_json_path.is_empty() {
+        bun_paths::Path::resolve(&[root_dir, b"package.json"])
+    } else {
+        bun_paths::Path::from(root_package_json_path)
+    };
     let opts = GetJsonOptions {
         init_reset_store: false,
         ..Default::default()
     };
-    let GetJsonResult::Entry(entry) = cache.get_with_path(log, path, opts) else {
+    let GetJsonResult::Entry(entry) = cache.get_with_path(log, &path, opts) else {
         return None;
     };
     let patched = entry.root.get_object(b"patchedDependencies")?;
@@ -770,11 +765,15 @@ fn root_patched_dependencies<'a>(
 /// The `patchedDependencies` keys, read from the root package.json because the lockfile only stores
 /// their hashes.
 pub(crate) fn patched_dependency_keys(manager: &mut PackageManager) -> Vec<Box<[u8]>> {
-    let log = manager.log_mut();
+    let log = manager.log;
+    let path = manager.root_package_json_path.as_bytes();
     let root_dir = manager.root_dir.dir;
-    let Some((_, patched)) =
-        root_patched_dependencies(&mut manager.workspace_package_json_cache, log, root_dir)
-    else {
+    let Some((_, patched)) = root_patched_dependencies(
+        &mut manager.workspace_package_json_cache,
+        log,
+        path,
+        root_dir,
+    ) else {
         return Vec::new();
     };
     let mut keys: Vec<Box<[u8]>> = Vec::with_capacity(patched.property_count());
@@ -785,7 +784,7 @@ pub(crate) fn patched_dependency_keys(manager: &mut PackageManager) -> Vec<Box<[
 /// A `patchedDependencies` key without a version matches no package, so its patch is never applied.
 #[cold]
 fn warn_patch_key_without_version(
-    log: &mut bun_ast::Log,
+    log: &bun_ast::Log,
     source: &bun_ast::Source,
     key_loc: bun_ast::Loc,
     name: &[u8],
@@ -828,11 +827,15 @@ pub(crate) fn warn_orphaned_patches(manager: &mut PackageManager) {
     {
         return;
     }
-    let log = manager.log_mut();
+    let log = manager.log;
+    let path = manager.root_package_json_path.as_bytes();
     let root_dir = manager.root_dir.dir;
-    let Some((source, patched)) =
-        root_patched_dependencies(&mut manager.workspace_package_json_cache, log, root_dir)
-    else {
+    let Some((source, patched)) = root_patched_dependencies(
+        &mut manager.workspace_package_json_cache,
+        log,
+        path,
+        root_dir,
+    ) else {
         return;
     };
     let mut keys: Vec<(Box<[u8]>, bun_ast::Loc)> = Vec::with_capacity(patched.property_count());
@@ -937,7 +940,13 @@ fn newest_allowed(manager: &mut PackageManager, pkg_id: PackageID) -> Option<Box
             continue;
         };
         let Some(found) = manifest
-            .find_for_dependency(&range, buf, min_age, excludes)
+            .find_for_range(
+                range.literal.slice(buf),
+                &range.npm.version,
+                buf,
+                min_age,
+                excludes,
+            )
             .unwrap()
         else {
             continue;
@@ -962,47 +971,47 @@ fn warn_unchecked(
     if unchecked.is_empty() {
         return;
     }
-    let log = manager.log_mut();
+    let log = manager.log;
     let silent = manager.options.log_level == LogLevel::Silent;
-    let mut used = DynamicBitSet::init_empty(log.msgs.len()).unwrap_or_oom();
-    for (name, version) in unchecked {
-        let reason = log
-            .msgs
-            .iter()
-            .enumerate()
-            .skip(msgs_before)
-            .find(|(_, msg)| msg.kind == bun_ast::Kind::Warn && mentions(&msg.data.text, name));
-        if let Some((i, _)) = reason {
-            used.set(i);
+    log.msgs.with_taken(|msgs| {
+        let mut used = DynamicBitSet::init_empty(msgs.len()).unwrap_or_oom();
+        for (name, version) in unchecked {
+            let reason =
+                msgs.iter().enumerate().skip(msgs_before).find(|(_, msg)| {
+                    msg.kind == bun_ast::Kind::Warn && mentions(&msg.data.text, name)
+                });
+            if let Some((i, _)) = reason {
+                used.set(i);
+            }
+            if silent {
+                continue;
+            }
+            match reason {
+                Some((_, msg)) => bun_core::warn!(
+                    "{}@{} was not checked for updates: {}",
+                    BStr::new(name),
+                    BStr::new(version),
+                    BStr::new(&msg.data.text)
+                ),
+                None => bun_core::warn!(
+                    "{}@{} was not checked for updates",
+                    BStr::new(name),
+                    BStr::new(version)
+                ),
+            }
         }
-        if silent {
-            continue;
+        let consumed = used.count();
+        if consumed == 0 {
+            return;
         }
-        match reason {
-            Some((_, msg)) => bun_core::warn!(
-                "{}@{} was not checked for updates: {}",
-                BStr::new(name),
-                BStr::new(version),
-                BStr::new(&msg.data.text)
-            ),
-            None => bun_core::warn!(
-                "{}@{} was not checked for updates",
-                BStr::new(name),
-                BStr::new(version)
-            ),
-        }
-    }
-    let consumed = used.count();
-    if consumed == 0 {
-        return;
-    }
-    let mut i = 0usize;
-    log.msgs.retain(|_| {
-        let keep = !used.is_set(i);
-        i += 1;
-        keep
+        let mut i = 0usize;
+        msgs.retain(|_| {
+            let keep = !used.is_set(i);
+            i += 1;
+            keep
+        });
+        log.warnings.update(|n| n.saturating_sub(consumed as u32));
     });
-    log.warnings = log.warnings.saturating_sub(consumed as u32);
 }
 
 /// The fetch failures name the package as a URL segment (`/` + name, `/` encoded as `%2f`) or after `manifest `, followed by a space, an escape, or the end.
@@ -1187,9 +1196,9 @@ fn plan_edges(
             let dep_id = dep_id as DependencyID;
             let inst = &mut instances[instance as usize];
             let literal = (no_overrides
-                && match dep.version.tag {
-                    DependencyVersionTag::Npm => !dep.version.npm().is_alias,
-                    DependencyVersionTag::DistTag => true,
+                && match &dep.version.value {
+                    dependency::Value::Npm(npm) => !npm.is_alias,
+                    dependency::Value::DistTag(_) => true,
                     _ => false,
                 })
             .then_some(dep.version.literal);
@@ -1204,9 +1213,9 @@ fn plan_edges(
             let Some(version) = dedupe::effective_version(lockfile, dep_id, dep) else {
                 continue;
             };
-            let names = match version.tag {
-                DependencyVersionTag::Npm => version.npm().name,
-                DependencyVersionTag::DistTag => version.dist_tag().name,
+            let names = match &version.value {
+                dependency::Value::Npm(npm) => npm.name,
+                dependency::Value::DistTag(dist_tag) => dist_tag.name,
                 _ => continue,
             };
             if !names.eql(pkg_names[inst.pkg_id as usize], buf, buf) {
@@ -1228,7 +1237,7 @@ fn plan_edges(
     }
 
     let ids: Vec<PackageID> = instances.iter().map(|inst| inst.pkg_id).collect();
-    let msgs_before = manager.log_mut().msgs.len();
+    let msgs_before = manager.log.msgs.len();
     populate_manifest_cache::populate_manifest_cache(manager, Packages::Exact(&ids))?;
 
     let cache_ctx = manager.manifest_disk_cache_ctx();
@@ -1266,7 +1275,7 @@ fn plan_edges(
         let manifest_buf: &[u8] = &manifest.string_buf;
         let pins_before = pins.len();
         for want in &inst.wants {
-            let to = if want.version.tag == DependencyVersionTag::Npm {
+            let to = if want.version.tag() == DependencyVersionTag::Npm {
                 let Some(found) = manifest
                     .find_for_dependency(&want.version, buf, min_age, excludes)
                     .unwrap()
@@ -1308,7 +1317,7 @@ fn plan_edges(
             moved.push(inst.pkg_id);
         }
     }
-    index_sort::sort_vec_unstable_by(&mut unchecked, |a, b| a.cmp(b));
+    index_sort::sort_slice_unstable_by(&mut unchecked, |a, b| a.cmp(b));
     warn_unchecked(manager, msgs_before, &unchecked);
     print_log(manager)?;
 

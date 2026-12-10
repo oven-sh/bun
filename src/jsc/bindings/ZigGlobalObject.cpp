@@ -5,7 +5,6 @@
 #include "BunModuleRegistry.h"
 #include "BuiltinModuleKeys.h"
 #include "IsolatedModuleCache.h"
-#include "MessagePort.h"
 #include "helpers.h"
 #include "JavaScriptCore/AOTHost.h"
 #include "JavaScriptCore/ArgList.h"
@@ -16,6 +15,7 @@
 #include "JavaScriptCore/TopExceptionScope.h"
 #include "JavaScriptCore/ClassInfo.h"
 #include "JavaScriptCore/CodeBlock.h"
+#include "JavaScriptCore/CodeCache.h"
 #include "JavaScriptCore/Completion.h"
 #include "JavaScriptCore/DeferredWorkTimer.h"
 #include "JavaScriptCore/Error.h"
@@ -27,6 +27,7 @@
 #include "JavaScriptCore/GetterSetter.h"
 #include "JavaScriptCore/GlobalObjectMethodTable.h"
 #include "JavaScriptCore/Heap.h"
+#include "JavaScriptCore/HelperThreadPool.h"
 #include "JavaScriptCore/MarkedBlockCage.h"
 #include "JavaScriptCore/DeferGCInlines.h"
 #include "JavaScriptCore/Identifier.h"
@@ -67,9 +68,9 @@
 #include "JavaScriptCore/StackFrame.h"
 #include "JavaScriptCore/StackVisitor.h"
 #include "JavaScriptCore/VM.h"
-#include "AddEventListenerOptions.h"
 #include "AsyncContextFrame.h"
 #include "BunClientData.h"
+#include "bun_malloc.h"
 #include "BunObject.h"
 #include "GeneratedBlob.h"
 #include "GeneratedBunObject.h"
@@ -79,64 +80,54 @@
 #include "GeneratedResolveMessage.h"
 #include "GeneratedResponse.h"
 #include "GeneratedTextDecoder.h"
+#include "GeneratedURLPattern.h"
 #include "BunPlugin.h"
 #include "BunProcess.h"
 #include "BunSecureContextCache.h"
 #include "NodeV8.h"
-#include "ProcessIdentifier.h"
-#include "GlobalEventScope.h"
+#include "GeneratedGlobalScope.h"
+#include "GeneratedPerformance.h"
+#include "GeneratedMessagePort.h"
+#include "GeneratedStructuredClone.h"
+#include "GeneratedWebSocket.h"
+#include "GeneratedWorker.h"
 #include "CallSite.h"
 #include "CallSitePrototype.h"
 #include "FormatStackTraceForJS.h"
 #include "JSCommonJSModule.h"
 #include "JSCommonJSExtensions.h"
-#include "ConsoleObject.h"
+#include <JavaScriptCore/ConsoleClient.h>
 #include "DOMWrapperWorld-class.h"
 #include "ErrorStackTrace.h"
 #include "IDLTypes.h"
 #include "ImportMetaObject.h"
+#include <wtf/SetForScope.h>
 #include "JS2Native.h"
-#include "JSAbortAlgorithm.h"
-#include "JSAbortController.h"
-#include "JSAbortSignal.h"
 #include "streams/JSCompressionStream.h"
 #include "streams/JSDecompressionStream.h"
-#include "JSBroadcastChannel.h"
 #include "JSBuffer.h"
 #include "streams/JSByteLengthQueuingStrategy.h"
-#include "JSCloseEvent.h"
 #include "JSCommonJSExtensions.h"
 #include "streams/JSCountQueuingStrategy.h"
-#include "JSCustomEvent.h"
 #include "JSDOMConvertBase.h"
 #include "JSDOMConvertUnion.h"
-#include "JSDOMException.h"
+#include "GeneratedDOMException.h"
+#include "GeneratedEvent.h"
+#include "GeneratedEventTarget.h"
 #include "JSDOMGuardedObject.h"
 #include "JSDOMFile.h"
 #include "JSDOMFormData.h"
+#include "JSDOMOperation.h"
 #include "JSDOMURL.h"
 #include "JSEnvironmentVariableMap.h"
-#include "JSErrorEvent.h"
-#include "JSEvent.h"
 #include "JSEventEmitter.h"
-#include "JSEventListener.h"
-#include "JSEventTarget.h"
 #include "JSFetchHeaders.h"
 #include "JSFFIFunction.h"
 #include "JSFFICString.h"
 #include "webcore/JSMIMEParams.h"
 #include "webcore/JSMIMEType.h"
-#include "JSMessageChannel.h"
-#include "JSMessageEvent.h"
-#include "JSMessagePort.h"
 #include "JSNextTickQueue.h"
 #include "JSSocketHandlers.h"
-#include "JSPerformance.h"
-#include "JSPerformanceEntry.h"
-#include "JSPerformanceMark.h"
-#include "JSPerformanceMeasure.h"
-#include "JSPerformanceObserver.h"
-#include "JSPerformanceObserverEntryList.h"
 #include "streams/JSReadableByteStreamController.h"
 #include "streams/JSReadableStream.h"
 #include "streams/JSReadableStreamBYOBReader.h"
@@ -156,12 +147,9 @@
 #include "streams/JSTextDecoderStream.h"
 #include "streams/JSTransformStream.h"
 #include "streams/JSTransformStreamDefaultController.h"
-#include "JSURLPattern.h"
 #include "JSURLSearchParams.h"
 #include "JSWasmStreamingCompiler.h"
 #include <JavaScriptCore/WebAssemblyCompileOptions.h>
-#include "JSWebSocket.h"
-#include "JSWorker.h"
 #include "streams/JSWritableStream.h"
 #include "streams/JSWritableStreamDefaultController.h"
 #include "streams/JSWritableStreamDefaultWriter.h"
@@ -175,14 +163,12 @@
 #include "NativePromiseContext.h"
 #include "napi.h"
 #include "NodeHTTP.h"
+#include "NodeDiagnosticsChannel.h"
 #include "NodeVM.h"
-#include "Performance.h"
 #include "ProcessBindingConstants.h"
 #include "ProcessBindingTTYWrap.h"
 #include "streams/BunStreamConsumers.h"
 #include "streams/WebStreamsInternals.h"
-#include "SerializedScriptValue.h"
-#include "StructuredClone.h"
 #include "WebCoreJSBuiltins.h"
 #include "webcrypto/JSCryptoKey.h"
 #include "webcrypto/JSSubtleCrypto.h"
@@ -193,11 +179,9 @@
 #include "ErrorCode.h"
 #include "v8/shim/GlobalInternals.h"
 #include "EventLoopTask.h"
+#include "SharedEnvStore.h"
 #include "NodeModuleModule.h"
 #include <JavaScriptCore/JSCBytecodeCacheVersion.h>
-#include "JSPerformanceServerTiming.h"
-#include "JSPerformanceResourceTiming.h"
-#include "JSPerformanceTiming.h"
 #include "JSX509Certificate.h"
 #include "JSSign.h"
 #include "JSVerify.h"
@@ -221,7 +205,6 @@
 #include "ProcessBindingHTTPParser.h"
 #include "node/NodeTimers.h"
 #include "JSConnectionsList.h"
-#include "JSHTTPParser.h"
 #include <exception>
 #include <mutex>
 #include "JSBunRequest.h"
@@ -289,9 +272,11 @@ extern "C" long Bun__crashHandlerFromJSCFrame(void*, void*, void*, void*);
 // bun_icu_default_locale.cpp
 extern "C" void Bun__ensureICUDefaultLocale();
 
-// LintHost.cpp
 namespace Bun {
+// LintHost.cpp
 JSC::JSObject* createLintHost(JSC::VM&, JSC::JSGlobalObject*);
+// LintNodes.cpp
+void noteImportCallForLint(Zig::GlobalObject*);
 }
 
 // BunAOTRuntime.cpp
@@ -348,7 +333,9 @@ extern "C" bool Bun__isOptionThatCompiledCodeDoesNotTake(const char* entry)
 }
 #endif
 
-extern "C" void JSCInitialize(const char* envp[], size_t envc, void (*onCrash)(const char* ptr, size_t length), bool evalMode, bool oneShotStartup, bool shortLivedGlobals, bool runsCompiledCode, bool locksBuiltins, bool isCompiler)
+static_assert(!JSC::HelperThreadPool::countsEnteredVMs, "Bun's JavaScriptCore keeps no count of entered VMs: see HelperThreadPool.h");
+
+extern "C" void JSCInitialize(const char* envp[], size_t envc, void (*onCrash)(FfiSlice<char>), bool evalMode, bool oneShotStartup, bool shortLivedGlobals, bool runsCompiledCode, bool locksBuiltins, bool isCompiler)
 {
     static std::once_flag jsc_init_flag;
     // NOLINTBEGIN
@@ -374,6 +361,9 @@ extern "C" void JSCInitialize(const char* envp[], size_t envc, void (*onCrash)(c
             JSC::Options::machExceptionHandlerSandboxPolicy = JSC::Options::SandboxPolicy::Allow;
 #endif
         JSC::MarkedBlockCage::setExhaustionHandler(Bun__outOfMemory);
+#if OS(LINUX)
+        JSC::MarkedBlockCage::setCommitsOnDemand(!mi_os_has_overcommit());
+#endif
         JSC::MarkedBlockCage::setLastReserveHandler([](JSC::VM&) { WebWorker__endForExhaustedHeap(Bun__getVM()); });
         JSC::initialize([&] {
 #if defined(BUN_DISABLE_WEBASSEMBLY)
@@ -391,7 +381,7 @@ extern "C" void JSCInitialize(const char* envp[], size_t envc, void (*onCrash)(c
             // the global `Loader` would let user code dereference a non-object
             // and trip JSValue::synthesizePrototype's isSymbol() debug assert.
             JSC::Options::exposeInternalModuleLoader() = false;
-            JSC::Options::useSharedArrayBuffer() = true;
+            JSC::Options::alwaysUseSharedArrayBuffer() = true;
             JSC::Options::useJITCage() = false;
 #if defined(BUN_DISABLE_SHADOW_REALM)
             JSC::Options::useShadowRealm() = false;
@@ -405,6 +395,7 @@ extern "C" void JSCInitialize(const char* envp[], size_t envc, void (*onCrash)(c
             // JSC's allocation-budgeted pacing is now the primary eden driver; engage it sooner (GarbageCollectionController.rs).
             JSC::Options::largeHeapSize() = 8 * 1024 * 1024;
             JSC::Options::useAsyncStackTrace() = true;
+            JSC::Options::useAwaitDictionary() = true;
             JSC::Options::useExplicitResourceManagement() = true;
             JSC::Options::useImportDefer() = true;
             JSC::Options::useTemporal() = true;
@@ -415,6 +406,8 @@ extern "C" void JSCInitialize(const char* envp[], size_t envc, void (*onCrash)(c
             JSC::Options::useWasmMemory64() = false;
             // Node.js defaults Error.stackTraceLimit to 10.
             JSC::Options::defaultErrorStackTraceLimit() = DEFAULT_ERROR_STACK_TRACE_LIMIT;
+            // As in Node, where V8's --js-nonextensible-applies-to-private is off: a frozen object takes a private name. BUN_JSC_useNonExtensibleAppliesToPrivate=1 turns the rule on, but not in a compiled executable.
+            JSC::Options::useNonExtensibleAppliesToPrivate() = false;
 #if OS(WINDOWS)
             // oven-sh/WebKit#553 starts the MarkedBlock warm-up helper thread from
             // the allocation slow path once the heap has ramped; on Windows that
@@ -429,16 +422,7 @@ extern "C" void JSCInitialize(const char* envp[], size_t envc, void (*onCrash)(c
 #endif
 
             if (oneShotStartup) {
-                // One-shot invocations (`bun -e ...` / `bun --print ...`) run a
-                // trivial amount of JavaScript and then exit; they never reach a
-                // long-running event loop. Creating the JSC worker threads that
-                // VM construction otherwise spawns eagerly — the concurrent JIT
-                // worklist thread and the Heap parallel-marking helpers — is pure
-                // overhead here (clone3 + faulting fresh thread stacks) and none
-                // of those threads do useful work before the process exits. Run
-                // the DFG/FTL on the executing thread and use a single GC marker.
-                // A `BUN_JSC_<option>` environment override below can still flip
-                // either knob back on for debugging.
+                // `bun -e` and `bun --print` exit before a helper thread of JSC would pay for its start.
                 JSC::Options::useConcurrentJIT() = false;
                 JSC::Options::numberOfGCMarkers() = 1;
             }
@@ -448,7 +432,7 @@ extern "C" void JSCInitialize(const char* envp[], size_t envc, void (*onCrash)(c
                 JSC::Options::thresholdForFTLOptimizeAfterWarmUp() = 1000000;
             }
 
-            // The front end and the passes are Bun's own, so a build does not verify the program between them. Bun's tests do.
+            // The front end and the engine are Bun's own, so a build does not verify the program between them. Bun's tests do.
             JSC::Options::verifyAOTProgram() = false;
             Bun::saveBackEndOptionDefaults();
             if (envc > 0) [[likely]] {
@@ -470,10 +454,10 @@ extern "C" void JSCInitialize(const char* envp[], size_t envc, void (*onCrash)(c
 
 #if defined(BUN_LOCKED_ENVIRONMENT)
                     if (runsCompiledCode && !isOptionThatCompiledCodeTakesFromEnvironment(env + 8)) [[unlikely]]
-                        onCrash(env, strcspn(env, "="));
+                        onCrash({ env, strcspn(env, "=") });
 #endif
                     if (!JSC::Options::setOption(env + 8)) [[unlikely]] {
-                        onCrash(env, strlen(env));
+                        onCrash({ env, strlen(env) });
                     }
                 }
             }
@@ -492,7 +476,7 @@ extern "C" void JSCInitialize(const char* envp[], size_t envc, void (*onCrash)(c
             if (Bun::isCodeGenerationFromStringsStrict()) [[unlikely]]
                 JSC::Options::disallowNonStaticCode() = true;
             if (Bun::isCodeGenerationStrictOnlyBesideCompiledProgram()) [[unlikely]]
-                JSC::Options::disallowNonStaticCodeOnlyBesideCompiledCode() = true;
+                JSC::Options::disallowNonStaticCodeOnlyWithCompiledCode() = true;
             if (JSC::isFeatureRemoved(JSC::RemovableFeature::Interpreter)) [[unlikely]] {
                 JSC::Options::functionOverrides() = nullptr;
                 JSC::Options::validateBytecode() = false;
@@ -505,12 +489,12 @@ extern "C" void JSCInitialize(const char* envp[], size_t envc, void (*onCrash)(c
             // After the loop: BUN_JSC_useShadowRealm=1 does not bring it back.
             JSC::Options::useShadowRealm() = false;
 #endif
-            if (runsCompiledCode || locksBuiltins)
+            if (runsCompiledCode || locksBuiltins || JSC::isFeatureRemoved(JSC::RemovableFeature::ShadowRealm))
                 JSC::Options::useShadowRealm() = false;
             // This is the only assertOptionsAreCoherent() rule that BUN_JSC_* can break, and that assertion aborts.
             if (JSC::Options::useWasm() && !JSC::Options::useWasmIPInt() && !(JSC::Options::useBBQJIT() && JSC::Options::useJIT())) [[unlikely]] {
                 constexpr auto message = "BUN_JSC_useWasmIPInt=0 (needs useJIT and useBBQJIT, or BUN_JSC_useWasm=0)"_s;
-                onCrash(message.characters(), message.length());
+                onCrash({ message.characters(), message.length() });
             }
             JSC::Options::assertOptionsAreCoherent();
         }); // end JSC::initialize lambda
@@ -530,18 +514,53 @@ extern "C" void JSCInitialize(const char* envp[], size_t envc, void (*onCrash)(c
     // NOLINTEND
 }
 
+// As in JSCInitialize.
+static void letEnvironmentDecideAboutJIT(const char* envp[], size_t envc)
+{
+    for (size_t i = 0; i < envc; i++) {
+        auto variable = WTF::StringView::fromLatin1(envp[i]);
+        for (auto prefix : { "BUN_JSC_useConcurrentJIT="_s, "BUN_JSC_thresholdFor"_s }) {
+            if (variable.startsWithIgnoringASCIICase(prefix))
+                JSC::Options::setOption(envp[i] + 8, false);
+        }
+    }
+}
+
 // As many VMs as cores, each busy on its own thread: there is no core left for threads that compile beside them. With 16 VMs on
 // 16 cores these took 10 % more time and 2.3 times the memory.
 // After JSCInitialize and before the first VM: nothing reads the option before it, and its constructor freezes the options.
-extern "C" void JSC__useOptionsForVMPerThread(const char* envp[], size_t envc)
+extern "C" void JSC__useOptionsForVMPerThread(const char* envp[], size_t envc, bool areShortLived)
 {
     RELEASE_ASSERT(!g_jscConfig.isPermanentlyFrozen());
     JSC::Options::useConcurrentJIT() = false;
-    // BUN_JSC_useConcurrentJIT wins, as in JSCInitialize.
-    for (size_t i = 0; i < envc; i++) {
-        if (WTF::StringView::fromLatin1(envp[i]).startsWithIgnoringASCIICase("BUN_JSC_useConcurrentJIT="_s))
-            JSC::Options::setOption(envp[i] + 8, false);
-    }
+    // Each VM compiles the same functions again, and waits for it.
+    JSC::Options::thresholdForOptimizeAfterWarmUp() *= areShortLived ? 32 : 4;
+    JSC::Options::thresholdForOptimizeAfterLongWarmUp() *= areShortLived ? 32 : 4;
+    JSC::Options::thresholdForOptimizeSoon() *= areShortLived ? 32 : 4;
+    JSC::Options::thresholdForFTLOptimizeAfterWarmUp() *= areShortLived ? 300 : 30;
+    JSC::Options::thresholdForFTLOptimizeSoon() *= areShortLived ? 300 : 30;
+    letEnvironmentDecideAboutJIT(envp, envc);
+}
+
+// The last tier takes tens of megabytes to compile rules that are done before it pays. When to call it: as above.
+extern "C" void JSC__useOptionsForFewLintVMs(const char* envp[], size_t envc)
+{
+    RELEASE_ASSERT(!g_jscConfig.isPermanentlyFrozen());
+    JSC::Options::thresholdForFTLOptimizeAfterWarmUp() *= 8;
+    JSC::Options::thresholdForFTLOptimizeSoon() *= 8;
+    letEnvironmentDecideAboutJIT(envp, envc);
+}
+
+// A configuration runs once, and most of it is done before compiled code would pay. When to call it: as above.
+extern "C" void JSC__useOptionsForConfiguration(const char* envp[], size_t envc)
+{
+    RELEASE_ASSERT(!g_jscConfig.isPermanentlyFrozen());
+    JSC::Options::thresholdForJITAfterWarmUp() *= 4;
+    JSC::Options::thresholdForJITSoon() *= 4;
+    JSC::Options::thresholdForOptimizeAfterWarmUp() *= 10;
+    JSC::Options::thresholdForOptimizeAfterLongWarmUp() *= 10;
+    JSC::Options::thresholdForOptimizeSoon() *= 10;
+    letEnvironmentDecideAboutJIT(envp, envc);
 }
 
 extern "C" void* Bun__getVM();
@@ -568,6 +587,7 @@ void updateOnEachMicrotaskTick(JSC::VM&);
 
 static thread_local bool newNextTickQueueWaitsForMicrotaskToEnd;
 
+// Runs after every microtask while it is installed. JSC calls it once per request, and a request ends as its call begins: one is made before it is installed, and here when it stays.
 static void checkIfNextTickWasCalledDuringMicrotask(JSC::VM& vm)
 {
     auto* globalObject = defaultGlobalObject();
@@ -575,18 +595,26 @@ static void checkIfNextTickWasCalledDuringMicrotask(JSC::VM& vm)
     bool drainsNextTickQueue = std::exchange(newNextTickQueueWaitsForMicrotaskToEnd, false);
     if (!Bun::waitsForMicrotasksThatBeganWithoutAsyncContextTracking())
         globalObject->resetOnEachMicrotaskTick();
+    else
+        vm.requestMicrotaskTickCallback();
     if (!drainsNextTickQueue)
         return;
     if (auto queue = globalObject->m_nextTickQueue.get())
         queue->drain(vm, globalObject);
 }
 
+static void installMicrotaskTickCallback(JSC::VM& vm)
+{
+    vm.requestMicrotaskTickCallback();
+    vm.setMicrotaskTickCallback(&checkIfNextTickWasCalledDuringMicrotask);
+}
+
 void Bun::updateOnEachMicrotaskTick(JSC::VM& vm)
 {
     if (newNextTickQueueWaitsForMicrotaskToEnd || waitsForMicrotasksThatBeganWithoutAsyncContextTracking())
-        vm.setOnEachMicrotaskTick(&checkIfNextTickWasCalledDuringMicrotask);
+        installMicrotaskTickCallback(vm);
     else
-        vm.setOnEachMicrotaskTick(nullptr);
+        vm.setMicrotaskTickCallback(nullptr);
 }
 
 GlobalObject* GlobalObject::create(JSC::VM& vm, JSC::Structure* structure)
@@ -626,13 +654,13 @@ JSC::Structure* GlobalObject::createStructure(JSC::VM& vm)
 
 void Zig::GlobalObject::resetOnEachMicrotaskTick()
 {
-    this->vm().setOnEachMicrotaskTick(nullptr);
+    this->vm().setMicrotaskTickCallback(nullptr);
 }
 
 extern "C" void Bun__didCreateNextTickQueue(JSC::VM* vm)
 {
     newNextTickQueueWaitsForMicrotaskToEnd = true;
-    vm->setOnEachMicrotaskTick(&checkIfNextTickWasCalledDuringMicrotask);
+    installMicrotaskTickCallback(*vm);
 }
 
 extern "C" size_t Bun__reported_memory_size;
@@ -658,7 +686,7 @@ Zig::GlobalObject* defaultGlobalObject(JSC::VM& vm)
 
 static constexpr int32_t contextOfMacros = std::numeric_limits<int32_t>::max();
 
-static const JSC::GlobalObjectMethodTable& methodTableOfProgram(int32_t executionContextId)
+const JSC::GlobalObjectMethodTable& methodTableOfProgram(int32_t executionContextId)
 {
     if (Bun__hasStandaloneModuleGraph())
         return Zig::StandaloneGlobalObject::globalObjectMethodTable();
@@ -673,7 +701,7 @@ static const JSC::GlobalObjectMethodTable& methodTableOfProgram(int32_t executio
     return Zig::GlobalObject::globalObjectMethodTable();
 }
 
-extern "C" JSC::JSGlobalObject* Zig__GlobalObject__create(void* console_client, int32_t executionContextId, bool miniMode, bool evalMode, void* worker_ptr)
+extern "C" JSC::JSGlobalObject* Zig__GlobalObject__create(int32_t executionContextId, bool miniMode, bool evalMode, WorkerKind workerKind)
 {
     auto heapSize = miniMode ? JSC::HeapType::Small : JSC::HeapType::Large;
     RefPtr<JSC::VM> vmPtr = JSC::VM::tryCreate(heapSize);
@@ -715,7 +743,7 @@ extern "C" JSC::JSGlobalObject* Zig__GlobalObject__create(void* console_client, 
     // Every JS VM's RunLoop should use Bun's RunLoop implementation
     ASSERT(vmPtr->runLoop().kind() == WTF::RunLoop::Kind::Bun);
 
-    WebCore::JSVMClientData::create(&vm, Bun__getVM(), static_cast<WebCore::WorkerMessagingProxy*>(worker_ptr));
+    WebCore::JSVMClientData::create(&vm, Bun__getVM(), workerKind);
 
     const auto createGlobalObject = [&]() -> Zig::GlobalObject* {
         if (executionContextId == contextOfMacros || executionContextId > 1) [[unlikely]] {
@@ -753,7 +781,6 @@ extern "C" JSC::JSGlobalObject* Zig__GlobalObject__create(void* console_client, 
         BUN_PANIC("Failed to allocate JavaScript global object. Did your computer run out of memory?");
     }
 
-    globalObject->setConsole(console_client);
     globalObject->isThreadLocalDefaultGlobalObject = true;
     setDefaultGlobalObject(vm, globalObject);
     JSC::gcProtect(globalObject);
@@ -775,72 +802,16 @@ extern "C" JSC::JSGlobalObject* Zig__GlobalObject__create(void* console_client, 
     vm.setOnComputeErrorInfoJSValue(computeErrorInfoWrapperToJSValue);
     vm.setComputeLineColumnWithSourcemap(computeLineColumnWithSourcemap);
 
-    if (executionContextId > -1) {
-        const auto initializeWorker = [&](WebCore::WorkerMessagingProxy& worker) -> void {
-            auto& options = worker.options();
-
-            if (options.env.has_value()) {
-                auto scope = DECLARE_TOP_EXCEPTION_SCOPE(vm);
-                HashMap<String, String> map = *std::exchange(options.env, std::nullopt);
-                auto size = map.size();
-
-                // In theory, a GC could happen before we finish putting all the properties on the object.
-                // So we use a MarkedArgumentBuffer to ensure that the strings are not collected and we immediately put them on the object.
-                MarkedArgumentBuffer strings;
-                strings.ensureCapacity(size);
-                for (const auto& value : map.values()) {
-                    strings.append(jsString(vm, value));
-                }
-
-#if OS(WINDOWS)
-                JSC::JSObject* env = size
-                    ? JSC::constructEmptyObject(globalObject, globalObject->objectPrototype(), size >= JSFinalObject::maxInlineCapacity ? JSFinalObject::maxInlineCapacity : size)
-                    : JSC::constructEmptyObject(globalObject);
-#else
-                // Same exotic object as the main thread so writes inside the
-                // worker coerce to string, reject symbol keys, and validate
-                // defineProperty like Node's EnvSetter/EnvDefiner.
-                auto* envStructure = Bun::JSEnvironmentVariableMap::createStructure(vm, globalObject, globalObject->objectPrototype());
-                auto* env = Bun::JSEnvironmentVariableMap::create(vm, envStructure);
-#endif
-                size_t i = 0;
-                for (auto k : map) {
-                    // Numeric env keys hit putDirectIndex → defineOwnProperty (declares a
-                    // ThrowScope). Seeded values are JSStrings, so this throws only on OOM
-                    // or under a termination already requested for this starting worker.
-#if OS(WINDOWS)
-                    env->putDirectMayBeIndex(globalObject, JSC::Identifier::fromString(vm, WTF::move(k.key)), strings.at(i++));
-#else
-                    env->putInitialValue(globalObject, JSC::Identifier::fromString(vm, WTF::move(k.key)), strings.at(i++));
-#endif
-                    if (scope.exception()) [[unlikely]]
-                        break;
-                }
-                globalObject->m_processEnvObject.set(vm, globalObject, env);
-            } else if (options.sharedEnvStore) {
-                // worker_threads SHARE_ENV: join the env tree the spawning thread
-                // resolved. Consumed like options.env, and published on the context
-                // before the view, which resolves its store through the context.
-                RefPtr<Bun::SharedEnvStore> store = std::exchange(options.sharedEnvStore, nullptr);
-                globalObject->scriptExecutionContext()->setSharedEnvStore(*store);
-                globalObject->m_processEnvObject.set(vm, globalObject, Bun::createSharedEnvironmentVariablesMap(globalObject).getObject());
-            }
-
-            // Ensure that the TerminationException singleton is constructed. Workers need this so
-            // that we can request their termination from another thread. For the main thread, we
-            // can delay this until we are actually requesting termination (until and unless we ever
-            // do need to request termination from another thread).
-            //
-            // Execution is forbidden by the exit path (GlobalObject::forbidExecution), not by any
-            // TerminationException: node:vm {timeout} and breakOnSigint terminate transiently and the
-            // worker keeps running afterwards.
-            vm.ensureTerminationException();
-        };
-
-        if (auto* worker = static_cast<WebCore::WorkerMessagingProxy*>(worker_ptr)) {
-            initializeWorker(*worker);
-        }
-    }
+    // Ensure that the TerminationException singleton is constructed. Workers need this so
+    // that we can request their termination from another thread. For the main thread, we
+    // can delay this until we are actually requesting termination (until and unless we ever
+    // do need to request termination from another thread).
+    //
+    // Execution is forbidden by the exit path (GlobalObject::forbidExecution), not by any
+    // TerminationException: node:vm {timeout} and breakOnSigint terminate transiently and the
+    // worker keeps running afterwards.
+    if (workerKind != WorkerKind::None)
+        vm.ensureTerminationException();
 
     return globalObject;
 }
@@ -848,7 +819,7 @@ extern "C" JSC::JSGlobalObject* Zig__GlobalObject__create(void* console_client, 
 // Create a fresh Zig::GlobalObject on the *same* JSC::VM as `oldGlobal`, then unprotect
 // the old one so GC can reclaim its module graph. Used by `bun test --isolate` to give
 // each test file a clean global without paying for a new JSC::VM.
-extern "C" JSC::JSGlobalObject* Zig__GlobalObject__createForTestIsolation(Zig::GlobalObject* oldGlobal, void* console_client)
+extern "C" JSC::JSGlobalObject* Zig__GlobalObject__createForTestIsolation(Zig::GlobalObject* oldGlobal)
 {
     JSC::VM& vm = oldGlobal->vm();
     JSC::JSLockHolder locker(vm);
@@ -868,14 +839,12 @@ extern "C" JSC::JSGlobalObject* Zig__GlobalObject__createForTestIsolation(Zig::G
     // The old global's workers, ports, channels and sockets were stopped by the runtime
     // (Zig__GlobalObject__stopActiveDOMObjectsForTestIsolation) before its sweeps and before this.
     auto* oldContext = oldGlobal->scriptExecutionContext();
-    ASSERT(oldContext->activeDOMObjectsAreStopped());
+    ASSERT(oldContext->isStopped());
 
     // The new global must inherit the old one's ScriptExecutionContext identifier so that
     // `Bun.isMainThread` (identifier == 1) and cross-thread task dispatch keep working.
     // Move the old context to a fresh identifier first to free the slot.
-    const auto inheritedId = oldContext->identifier();
-    oldContext->removeFromContextsMap();
-    oldContext->regenerateIdentifier();
+    const auto inheritedId = oldContext->giveUpIdentifier();
 
     auto* structure = Zig::GlobalObject::createStructure(vm);
     if (!structure) [[unlikely]] {
@@ -886,7 +855,6 @@ extern "C" JSC::JSGlobalObject* Zig__GlobalObject__createForTestIsolation(Zig::G
         BUN_PANIC("Failed to allocate global object for test isolation");
     }
 
-    globalObject->setConsole(console_client);
     globalObject->isThreadLocalDefaultGlobalObject = true;
     setDefaultGlobalObject(vm, globalObject);
     JSC::gcProtect(globalObject);
@@ -898,11 +866,11 @@ extern "C" JSC::JSGlobalObject* Zig__GlobalObject__createForTestIsolation(Zig::G
     // new global and adopt the refs before unprotecting the old one.
     globalObject->adoptNapiEnvsForTestIsolation(oldGlobal);
 
-    // The swap replaces this thread's ScriptExecutionContext. If the thread had
+    // If the thread had
     // joined a worker_threads SHARE_ENV tree, carry it over (store + the
     // write-through process.env) so it doesn't silently leave the tree.
-    if (auto* sharedEnvStore = oldContext->sharedEnvStore()) {
-        globalObject->scriptExecutionContext()->setSharedEnvStore(*sharedEnvStore);
+    if (oldGlobal->m_sharedEnvStore) {
+        globalObject->m_sharedEnvStore = oldGlobal->m_sharedEnvStore;
         globalObject->m_processEnvObject.set(vm, globalObject, Bun::createSharedEnvironmentVariablesMap(globalObject).getObject());
     }
 
@@ -910,6 +878,11 @@ extern "C" JSC::JSGlobalObject* Zig__GlobalObject__createForTestIsolation(Zig::G
     // they would keep it (and everything it loaded) alive for the rest of the run.
     oldGlobal->onLoadPlugins.clear();
     oldGlobal->onResolvePlugins.clear();
+    // If JSC's CodeCache holds fewer entries than a file loads modules, each file evicts what the next one needs.
+    // Capped because an entry keeps 20 to 100 KB of unlinked and Baseline code alive.
+    size_t loadedModules = oldGlobal->moduleLoader()->moduleMap().size() + oldGlobal->requireMap()->size();
+    if (size_t entries = std::min<size_t>(2 * loadedModules, 16384); entries > vm.codeCache()->workingSetMaxEntries())
+        vm.codeCache()->setWorkingSetMaxEntries(entries);
     // Drop the finished file's module registry and require.cache now rather than whenever the
     // old global happens to die. JSC's CodeCache and Bun's RuntimeTranspilerCache are VM/process
     // scoped and survive.
@@ -972,14 +945,98 @@ static bool isModuleLoadSettled(JSC::ModuleRegistryEntry* entry)
     return record->moduleEnvironmentMayBeNull() != nullptr;
 }
 
+// Lets the next importer load them again. Returns "\nnote: " lines naming the modules the others were stuck on.
+extern "C" [[ZIG_EXPORT(nothrow)]] __attribute__((minsize)) BunString Bun__evictUnfinishedModules(Zig::GlobalObject* globalObject)
+{
+    auto& vm = JSC::getVM(globalObject);
+    auto* loader = Bun::testFileModuleLoader(globalObject);
+
+    Vector<JSC::Identifier> unfinished;
+    Vector<std::pair<int64_t, String>> awaiting;
+    Vector<String> fetching;
+    Bun::forEachModuleRegistrySpecifier(loader, [&](UniquedStringImpl* specifier, JSC::ModuleRegistryEntry* entry) {
+        if (isModuleLoadSettled(entry))
+            return;
+        auto key = JSC::Identifier::fromUid(vm, specifier);
+        auto* cyclic = dynamicDowncast<JSC::CyclicModuleRecord>(entry->record());
+        if (!entry->record())
+            fetching.append(key.string());
+        else if (cyclic && cyclic->status() == JSC::CyclicModuleRecord::Status::EvaluatingAsync && cyclic->hasTLA() && !cyclic->pendingAsyncDependencies().value_or(0)) {
+            int64_t order = loader->asyncEvaluationOrderForKey(key);
+            size_t index = awaiting.size();
+            while (index && awaiting[index - 1].first > order)
+                --index;
+            awaiting.insert(index, std::pair { order, key.string() });
+        }
+        unfinished.append(WTF::move(key));
+    });
+#if ENABLE(AOT)
+    // A compiled module that another imports by a statement is in no registry.
+    if (Bun::hasCompiledModules()) {
+        JSC::AOT::forEachTLASuspendedModule(globalObject, [&](int64_t order, const String& specifier) {
+            if (awaiting.containsIf([&](auto& entry) { return entry.second == specifier; }))
+                return;
+            size_t index = awaiting.size();
+            while (index && awaiting[index - 1].first > order)
+                --index;
+            awaiting.insert(index, std::pair { order, specifier });
+        });
+        const auto& plugins = globalObject->onLoadPlugins;
+        for (const auto& factory : plugins.compiledMockFactories.span().subspan(plugins.stashedFactoryCount)) {
+            // The loader fetches nothing for an import() of the mocked module itself.
+            if (!factory.isAwaitedByImporter || factory.patched->status() != JSC::JSPromise::Status::Pending)
+                continue;
+            String path = JSC::AOT::moduleFilePath(JSC::AOT::ModuleID(factory.module));
+            if (!fetching.contains(path))
+                fetching.append(path);
+        }
+    }
+#endif
+    for (auto& key : unfinished)
+        loader->removeEntry(key);
+
+    // Some of them were queued in modulesToEvictOnceLoaded, so flush that now.
+    auto scope = DECLARE_TOP_EXCEPTION_SCOPE(vm);
+    Bun::evictModulesThatHaveLoaded(globalObject);
+    if (scope.exception()) [[unlikely]]
+        (void)scope.tryClearException();
+
+    std::sort(fetching.begin(), fetching.end(), WTF::codePointCompareLessThan);
+
+    constexpr size_t maxNotes = 5;
+    size_t count = 0;
+    StringBuilder notes;
+    for (auto& [order, specifier] : awaiting) {
+        if (count++ < maxNotes) {
+            notes.append("\nnote: unsettled top-level await in "_s);
+            notes.appendQuotedJSONString(specifier);
+        }
+    }
+    for (auto& specifier : fetching) {
+        if (count++ < maxNotes) {
+            notes.append("\nnote: an onLoad() plugin or a mock.module() factory never settled for "_s);
+            notes.appendQuotedJSONString(specifier);
+        }
+    }
+    if (count > maxNotes)
+        notes.append("\nnote: and "_s, count - maxNotes, " more"_s);
+    return Bun::toStringRef(notes.toString()).leak();
+}
+
 // The loader whose registry require.cache / require() of `requirer` (a CommonJS module, or
-// undefined) reads: its Bun.ModuleGraph's — null once that is disposed — or the global object's.
+// undefined) reads: its Bun.ModuleGraph's — null once that is disposed — or else the running test file's.
 static JSC::JSModuleLoader* moduleLoaderOfRequirer(JSC::JSGlobalObject* globalObject, JSValue requirer)
 {
     auto* module = dynamicDowncast<Bun::JSCommonJSModule>(requirer);
     if (auto* graph = module ? module->moduleGraph() : nullptr)
         return graph->disposed() ? nullptr : graph->loader();
-    return globalObject->moduleLoader();
+    return Bun::testFileModuleLoader(defaultGlobalObject(globalObject));
+}
+
+// The files of a compiled program are modules of the realm. A Bun.ModuleGraph has modules of its own, and its require.cache shows those alone.
+static bool seesCompiledModules(JSC::JSGlobalObject* globalObject, JSValue requirer)
+{
+    return Bun::hasCompiledModules() && moduleLoaderOfRequirer(globalObject, requirer) == globalObject->moduleLoader();
 }
 
 // A key that is not an atom already names no module, and does not become one.
@@ -1005,6 +1062,13 @@ JSC_DEFINE_HOST_FUNCTION(functionEsmNamespaceForCjs, (JSC::JSGlobalObject * glob
     RETURN_IF_EXCEPTION(scope, {});
     if (!record)
         return JSValue::encode(jsUndefined());
+    if (Bun::isRecordOfCompiledModule(record)) [[unlikely]] {
+        WTF::String key = asString(callFrame->argument(0))->value(globalObject);
+        RETURN_IF_EXCEPTION(scope, {});
+        JSValue compiled = Bun::loadCompiledModuleNamespace(defaultGlobalObject(globalObject), key);
+        RETURN_IF_EXCEPTION(scope, {});
+        return JSValue::encode(compiled ? compiled : jsUndefined());
+    }
     auto* ns = record->getModuleNamespace(globalObject, false);
     RETURN_IF_EXCEPTION(scope, {});
     return JSValue::encode(ns);
@@ -1016,6 +1080,11 @@ JSC_DEFINE_HOST_FUNCTION(functionEsmRegistryHasEvaluated, (JSC::JSGlobalObject *
     auto scope = DECLARE_THROW_SCOPE(vm);
     auto* record = evaluatedModuleRecord(globalObject, callFrame->argument(0), callFrame->argument(1));
     RETURN_IF_EXCEPTION(scope, {});
+    if (!record && callFrame->argument(0).isString() && seesCompiledModules(globalObject, callFrame->argument(1))) {
+        WTF::String key = asString(callFrame->argument(0))->value(globalObject);
+        RETURN_IF_EXCEPTION(scope, {});
+        return JSValue::encode(jsBoolean(Bun::isEvaluatedCompiledFile(defaultGlobalObject(globalObject), key)));
+    }
     return JSValue::encode(jsBoolean(!!record));
 }
 
@@ -1044,7 +1113,7 @@ JSC_DEFINE_HOST_FUNCTION(functionRequireCacheWillSet, (JSC::JSGlobalObject * glo
     auto& vm = JSC::getVM(globalObject);
     auto scope = DECLARE_THROW_SCOPE(vm);
     JSValue keyValue = callFrame->argument(0);
-    if (!Bun::hasCompiledModules() || !keyValue.isString() || moduleLoaderOfRequirer(globalObject, callFrame->argument(2)) != globalObject->moduleLoader())
+    if (!keyValue.isString() || !seesCompiledModules(globalObject, callFrame->argument(2)))
         return JSValue::encode(jsUndefined());
     WTF::String key = asString(keyValue)->value(globalObject);
     RETURN_IF_EXCEPTION(scope, {});
@@ -1053,9 +1122,40 @@ JSC_DEFINE_HOST_FUNCTION(functionRequireCacheWillSet, (JSC::JSGlobalObject * glo
     return JSValue::encode(jsUndefined());
 }
 
+JSC_DEFINE_HOST_FUNCTION(functionRequireCacheDidDelete, (JSC::JSGlobalObject * globalObject, JSC::CallFrame* callFrame))
+{
+    auto scope = DECLARE_THROW_SCOPE(JSC::getVM(globalObject));
+    JSValue keyValue = callFrame->argument(0);
+    if (!keyValue.isString() || !seesCompiledModules(globalObject, callFrame->argument(1)))
+        return JSValue::encode(jsUndefined());
+    WTF::String key = asString(keyValue)->value(globalObject);
+    RETURN_IF_EXCEPTION(scope, {});
+    Bun::didDeleteRequireCacheEntry(uncheckedDowncast<Zig::GlobalObject>(globalObject), key);
+    RETURN_IF_EXCEPTION(scope, {});
+    return JSValue::encode(jsUndefined());
+}
+
+JSC_DEFINE_HOST_FUNCTION(functionRequireCacheCompiledEntry, (JSC::JSGlobalObject * globalObject, JSC::CallFrame* callFrame))
+{
+    auto scope = DECLARE_THROW_SCOPE(JSC::getVM(globalObject));
+    JSValue keyValue = callFrame->argument(0);
+    if (!keyValue.isString() || !seesCompiledModules(globalObject, callFrame->argument(1)))
+        return JSValue::encode(jsUndefined());
+    WTF::String key = asString(keyValue)->value(globalObject);
+    RETURN_IF_EXCEPTION(scope, {});
+    if (callFrame->argument(2).isTrue())
+        return JSValue::encode(jsBoolean(Bun::isLibraryModuleInRequireCache(defaultGlobalObject(globalObject), key)));
+    JSValue entry = Bun::compiledRequireCacheEntry(defaultGlobalObject(globalObject), key);
+    RETURN_IF_EXCEPTION(scope, {});
+    return JSValue::encode(entry ? entry : jsUndefined());
+}
+
 JSC_DEFINE_HOST_FUNCTION(functionIsHiddenFromRequireCache, (JSC::JSGlobalObject * globalObject, JSC::CallFrame* callFrame))
 {
     if (!Bun::hasCompiledModules()) [[likely]]
+        return JSValue::encode(jsBoolean(false));
+    // A file can come back from the disk there: the cache shows it, as plain's does.
+    if (Bun::requireCacheListsCompiledFiles())
         return JSValue::encode(jsBoolean(false));
     if (!callFrame->argumentCount())
         return JSValue::encode(jsBoolean(true));
@@ -1065,7 +1165,8 @@ JSC_DEFINE_HOST_FUNCTION(functionIsHiddenFromRequireCache, (JSC::JSGlobalObject 
     auto scope = DECLARE_THROW_SCOPE(JSC::getVM(globalObject));
     WTF::String key = asString(keyValue)->value(globalObject);
     RETURN_IF_EXCEPTION(scope, {});
-    return JSValue::encode(jsBoolean(Bun::isCompiledModule(key)));
+    std::optional<bool> isHidden = Bun::isHiddenFromRequireCache(key);
+    return JSValue::encode(isHidden ? jsBoolean(*isHidden) : jsUndefined());
 }
 
 JSC_DEFINE_HOST_FUNCTION(functionEsmRegistryEvaluatedKeys, (JSC::JSGlobalObject * globalObject, JSC::CallFrame* callFrame))
@@ -1073,10 +1174,20 @@ JSC_DEFINE_HOST_FUNCTION(functionEsmRegistryEvaluatedKeys, (JSC::JSGlobalObject 
     auto& vm = JSC::getVM(globalObject);
     auto scope = DECLARE_THROW_SCOPE(vm);
     JSC::MarkedArgumentBuffer keys;
+    HashSet<String> seen;
+    auto add = [&](const String& key) {
+        if (seen.add(key).isNewEntry)
+            keys.append(jsString(vm, key));
+    };
     if (auto* loader = moduleLoaderOfRequirer(globalObject, callFrame->argument(0))) {
         Bun::forEachModuleRegistrySpecifier(loader, [&](UniquedStringImpl* specifier, JSC::ModuleRegistryEntry* entry) {
-            if (isModuleEvaluated(entry->record()))
-                keys.append(jsString(vm, String { specifier }));
+            if (isModuleEvaluated(entry->record()) && !Bun::isRecordOfCompiledFile(entry->record()))
+                add(String { specifier });
+        });
+    }
+    if (seesCompiledModules(globalObject, callFrame->argument(0))) {
+        Bun::forEachEvaluatedCompiledFile(defaultGlobalObject(globalObject), [&](const String& path) {
+            add(path);
         });
     }
     if (keys.hasOverflowed()) [[unlikely]] {
@@ -1108,10 +1219,12 @@ JSC_DEFINE_HOST_FUNCTION(functionEsmLoadSync, (JSC::JSGlobalObject * lexicalGlob
         if (compiled)
             return JSValue::encode(compiled);
     }
-    bool entryExistedBefore = false;
-    if (auto* entry = loader->registryEntry(key)) {
-        entryExistedBefore = true;
+    auto* entryBefore = loader->registryEntry(key);
+    if (auto* entry = entryBefore) {
         if (isModuleEvaluated(entry->record()) || isModuleEvaluatingSync(entry->record())) {
+            // A mock answers for a module of native code that compiled code has imported: the entry is the image's, and so is its namespace object.
+            if (Bun::isRecordOfCompiledModule(entry->record())) [[unlikely]]
+                RELEASE_AND_RETURN(scope, JSValue::encode(entry->record()->moduleNamespaceObject(globalObject)));
             auto* ns = entry->record()->getModuleNamespace(globalObject, false);
             RETURN_IF_EXCEPTION(scope, {});
             return JSValue::encode(ns);
@@ -1131,6 +1244,8 @@ JSC_DEFINE_HOST_FUNCTION(functionEsmLoadSync, (JSC::JSGlobalObject * lexicalGlob
     case JSPromise::Status::Rejected: {
         promise->markAsHandled();
         JSValue error = promise->result();
+        Bun::evictModulesThatHaveLoaded(globalObject);
+        RETURN_IF_EXCEPTION(scope, {});
         scope.throwException(globalObject, error);
         return {};
     }
@@ -1160,13 +1275,16 @@ JSC_DEFINE_HOST_FUNCTION(functionEsmLoadSync, (JSC::JSGlobalObject * lexicalGlob
         // outer import() is mid-load, or the module is EvaluatingAsync from a
         // prior import), removing it would force a second evaluation and a
         // second namespace object once that outer load completes.
-        if (!entryExistedBefore)
+        if (!entryBefore)
             loader->removeEntry(key); // takes the loader's cellLock itself
         return JSValue::encode(throwException(globalObject, scope, Bun::createAsyncModuleRequiredError(globalObject, keyString)));
     }
     }
 
+    // Evaluation may have evicted the entry (vi.resetModules()), so fall back to the one from before.
     auto* entry = loader->registryEntry(key);
+    if (!entry)
+        entry = entryBefore;
     if (!entry || !entry->record()) [[unlikely]]
         return throwVMTypeError(globalObject, scope, makeString("require() failed to evaluate module \""_s, keyString, "\". This is an internal consistentency error."_s));
 
@@ -1187,7 +1305,11 @@ JSC_DEFINE_HOST_FUNCTION(functionEsmLoadSync, (JSC::JSGlobalObject * lexicalGlob
         }
     }
 
+    if (Bun::isRecordOfCompiledModule(record)) [[unlikely]]
+        RELEASE_AND_RETURN(scope, JSValue::encode(record->moduleNamespaceObject(globalObject)));
     auto* ns = record->getModuleNamespace(globalObject, false);
+    RETURN_IF_EXCEPTION(scope, {});
+    Bun::evictModulesThatHaveLoaded(globalObject);
     RETURN_IF_EXCEPTION(scope, {});
     return JSValue::encode(ns);
 }
@@ -1204,19 +1326,6 @@ JSC_DEFINE_HOST_FUNCTION(functionEsmLoadSync, (JSC::JSGlobalObject * lexicalGlob
         return JSC::JSValue::encode(WebCore::JS##ConstructorName::getConstructor(lexicalGlobalObject->vm(), uncheckedDowncast<Zig::GlobalObject>(lexicalGlobalObject))); \
     }
 
-String GlobalObject::defaultAgentClusterID()
-{
-    return makeString(WebCore::Process::identifier().toUInt64(), "-default"_s);
-}
-
-String GlobalObject::agentClusterID() const
-{
-    // TODO: workers
-    // if (is<SharedWorkerGlobalScope>(scriptExecutionContext()))
-    //     return makeString(WProcess::identifier().toUInt64(), "-sharedworker");
-    return defaultAgentClusterID();
-}
-
 namespace Zig {
 
 using namespace WebCore;
@@ -1229,11 +1338,15 @@ JSGlobalObject* GlobalObject::deriveShadowRealmGlobalObject(JSGlobalObject* glob
     // concurrent marker from walking the new global while finishCreation/init
     // is still populating it.
     JSC::DeferGC deferGC(vm);
+    const JSC::GlobalObjectMethodTable* methodTable = &Zig::GlobalObject::globalObjectMethodTable();
+    if (vm.hasCompiledCode() && Bun::compiledProgramRunsInSeveralRealmsAtOnce()) [[unlikely]]
+        methodTable = globalObject->globalObjectMethodTable();
     Zig::GlobalObject* shadow = Zig::GlobalObject::create(
         vm,
         Zig::GlobalObject::createStructure(vm),
-        ScriptExecutionContext::generateIdentifier());
-    shadow->setConsole(shadow);
+        ScriptExecutionContext::generateIdentifier(),
+        methodTable);
+    defaultGlobalObject(vm)->addDerivedRealm(shadow);
 
     return shadow;
 }
@@ -1393,12 +1506,9 @@ GlobalObject::GlobalObject(JSC::VM& vm, JSC::Structure* structure, const JSC::Gl
     , m_constructors(makeUnique<WebCore::DOMConstructors>())
     , m_world(static_cast<JSVMClientData*>(vm.clientData)->normalWorld())
     , m_builtinInternalFunctions(makeUnique<WebCore::JSBuiltinInternalFunctions>(vm))
-    , m_scriptExecutionContext(new WebCore::ScriptExecutionContext(&vm, this))
-    , globalEventScope(adoptRef(*new Bun::GlobalEventScope(m_scriptExecutionContext)))
+    , m_scriptExecutionContext(WebCore::ScriptExecutionContext::createForRealm(this, 1))
 {
-    // m_scriptExecutionContext = globalEventScope.m_context;
     mockModule = Bun::JSMockModule::create(this);
-    globalEventScope->m_context = m_scriptExecutionContext;
 }
 
 GlobalObject::GlobalObject(JSC::VM& vm, JSC::Structure* structure, WebCore::ScriptExecutionContextIdentifier contextId, const JSC::GlobalObjectMethodTable* methodTable)
@@ -1407,18 +1517,14 @@ GlobalObject::GlobalObject(JSC::VM& vm, JSC::Structure* structure, WebCore::Scri
     , m_constructors(makeUnique<WebCore::DOMConstructors>())
     , m_world(static_cast<JSVMClientData*>(vm.clientData)->normalWorld())
     , m_builtinInternalFunctions(makeUnique<WebCore::JSBuiltinInternalFunctions>(vm))
-    , m_scriptExecutionContext(new WebCore::ScriptExecutionContext(&vm, this, contextId))
-    , globalEventScope(adoptRef(*new Bun::GlobalEventScope(m_scriptExecutionContext)))
+    , m_scriptExecutionContext(WebCore::ScriptExecutionContext::createForRealm(this, contextId))
 {
-    // m_scriptExecutionContext = globalEventScope.m_context;
     mockModule = Bun::JSMockModule::create(this);
-    globalEventScope->m_context = m_scriptExecutionContext;
 }
 
 GlobalObject::~GlobalObject()
 {
     m_scriptExecutionContext->globalObjectDestroyed();
-    m_scriptExecutionContext->deref();
 }
 
 void GlobalObject::destroy(JSCell* cell)
@@ -1428,7 +1534,7 @@ void GlobalObject::destroy(JSCell* cell)
 
 WebCore::ScriptExecutionContext* GlobalObject::scriptExecutionContext() const
 {
-    return m_scriptExecutionContext;
+    return m_scriptExecutionContext.ptr();
 }
 
 WebCore::ScriptExecutionContext* GlobalObject::currentScriptExecutionContext()
@@ -1437,7 +1543,7 @@ WebCore::ScriptExecutionContext* GlobalObject::currentScriptExecutionContext()
         if (auto* graph = Bun::currentModuleGraph(this))
             return &graph->context();
     }
-    return m_scriptExecutionContext;
+    return m_scriptExecutionContext.ptr();
 }
 
 void GlobalObject::reportUncaughtExceptionAtEventLoop(JSGlobalObject* globalObject,
@@ -1452,6 +1558,9 @@ void GlobalObject::promiseRejectionTracker(JSGlobalObject* obj, JSC::JSPromise* 
     JSC::JSPromiseRejectionOperation operation)
 {
     auto* globalObj = static_cast<GlobalObject*>(obj);
+    // Only the thread's default realm runs handleRejectedPromises(). Rejections in a retired test file's realm are dropped with it.
+    if (!globalObj->isThreadLocalDefaultGlobalObject && !Bun::isRetiredTestIsolationRealm(globalObj)) [[unlikely]]
+        globalObj = defaultGlobalObject(obj->vm());
 
     switch (operation) {
     case JSPromiseRejectionOperation::Reject:
@@ -1465,11 +1574,6 @@ void GlobalObject::promiseRejectionTracker(JSGlobalObject* obj, JSC::JSPromise* 
             Bun__handleHandledPromise(globalObj, promise);
         break;
     }
-}
-
-void GlobalObject::setConsole(void* console)
-{
-    this->setConsoleClient(new Bun::ConsoleObject(console));
 }
 
 JSC_DEFINE_CUSTOM_GETTER(errorConstructorPrepareStackTraceGetter,
@@ -1504,7 +1608,7 @@ JSC_DEFINE_CUSTOM_SETTER(errorConstructorPrepareStackTraceSetter,
 
 // onmessage/onerror are CustomValue properties, so JSC invokes these callbacks
 // with the property receiver as thisValue, which is not necessarily the global
-// object: `new Proxy(globalThis, {}).onmessage = fn` passes the Proxy.
+// object: the global of `vm.createContext(globalThis)` as a Reflect.set receiver.
 static Zig::GlobalObject* globalObjectForEventHandler(JSC::JSGlobalObject* lexicalGlobalObject, JSC::EncodedJSValue thisValue)
 {
     if (auto* globalObject = dynamicDowncast<Zig::GlobalObject>(JSValue::decode(thisValue)))
@@ -1512,52 +1616,62 @@ static Zig::GlobalObject* globalObjectForEventHandler(JSC::JSGlobalObject* lexic
     return defaultGlobalObject(lexicalGlobalObject);
 }
 
-JSC_DEFINE_CUSTOM_GETTER(globalOnMessage,
-    (JSC::JSGlobalObject * lexicalGlobalObject, JSC::EncodedJSValue thisValue,
-        JSC::PropertyName))
+using Bun::Bindgen::Generated::JSGlobalScope;
+
+JSC_DEFINE_CUSTOM_GETTER(globalOnMessage, (JSC::JSGlobalObject * lexicalGlobalObject, JSC::EncodedJSValue thisValue, JSC::PropertyName))
 {
-    Zig::GlobalObject* thisObject = globalObjectForEventHandler(lexicalGlobalObject, thisValue);
-    return JSValue::encode(eventHandlerAttribute(thisObject->eventTarget(), eventNames().messageEvent, thisObject->world()));
+    return JSValue::encode(JSGlobalScope::onmessage(globalObjectForEventHandler(lexicalGlobalObject, thisValue)));
 }
 
-JSC_DEFINE_CUSTOM_GETTER(globalOnError,
-    (JSC::JSGlobalObject * lexicalGlobalObject, JSC::EncodedJSValue thisValue,
-        JSC::PropertyName))
+JSC_DEFINE_CUSTOM_GETTER(globalOnError, (JSC::JSGlobalObject * lexicalGlobalObject, JSC::EncodedJSValue thisValue, JSC::PropertyName))
 {
-    Zig::GlobalObject* thisObject = globalObjectForEventHandler(lexicalGlobalObject, thisValue);
-    return JSValue::encode(eventHandlerAttribute(thisObject->eventTarget(), eventNames().errorEvent, thisObject->world()));
+    return JSValue::encode(JSGlobalScope::onerror(globalObjectForEventHandler(lexicalGlobalObject, thisValue)));
 }
 
-JSC_DEFINE_CUSTOM_SETTER(setGlobalOnMessage,
-    (JSC::JSGlobalObject * lexicalGlobalObject, JSC::EncodedJSValue thisValue,
-        JSC::EncodedJSValue encodedValue, JSC::PropertyName property))
+JSC_DEFINE_CUSTOM_SETTER(setGlobalOnMessage, (JSC::JSGlobalObject * lexicalGlobalObject, JSC::EncodedJSValue thisValue, JSC::EncodedJSValue value, JSC::PropertyName))
 {
-    auto& vm = JSC::getVM(lexicalGlobalObject);
-    JSValue value = JSValue::decode(encodedValue);
-    auto* thisObject = globalObjectForEventHandler(lexicalGlobalObject, thisValue);
-    setEventHandlerAttribute<JSEventListener>(thisObject->eventTarget(), eventNames().messageEvent, value, *thisObject);
-    vm.writeBarrier(thisObject, value);
-    ensureStillAliveHere(value);
+    JSGlobalScope::setOnmessage(globalObjectForEventHandler(lexicalGlobalObject, thisValue), JSValue::decode(value));
     return true;
 }
 
-JSC_DEFINE_CUSTOM_SETTER(setGlobalOnError,
-    (JSC::JSGlobalObject * lexicalGlobalObject, JSC::EncodedJSValue thisValue,
-        JSC::EncodedJSValue encodedValue, JSC::PropertyName property))
+JSC_DEFINE_CUSTOM_SETTER(setGlobalOnError, (JSC::JSGlobalObject * lexicalGlobalObject, JSC::EncodedJSValue thisValue, JSC::EncodedJSValue value, JSC::PropertyName))
 {
-    auto& vm = JSC::getVM(lexicalGlobalObject);
-    JSValue value = JSValue::decode(encodedValue);
-    auto* thisObject = globalObjectForEventHandler(lexicalGlobalObject, thisValue);
-    setEventHandlerAttribute<JSEventListener>(thisObject->eventTarget(), eventNames().errorEvent, value, *thisObject);
-    vm.writeBarrier(thisObject, value);
-    ensureStillAliveHere(value);
+    JSGlobalScope::setOnerror(globalObjectForEventHandler(lexicalGlobalObject, thisValue), JSValue::decode(value));
     return true;
 }
 
-WebCore::EventTarget& GlobalObject::eventTarget()
+extern "C" EncodedJSValue Zig__GlobalObject__performanceObject(JSGlobalObject* lexicalGlobalObject)
 {
-    return globalEventScope;
+    auto* globalObject = defaultGlobalObject(lexicalGlobalObject);
+    return JSValue::encode(globalObject->m_performanceObject.getInitializedOnMainThread(globalObject));
 }
+
+extern "C" EncodedJSValue Zig__GlobalObject__globalScope(JSGlobalObject* globalObject) { return JSValue::encode(defaultGlobalObject(globalObject)->m_globalScope.get()); }
+
+extern "C" void Zig__GlobalObject__setGlobalScope(JSGlobalObject* lexicalGlobalObject, JSObject* globalScope)
+{
+    auto* globalObject = defaultGlobalObject(lexicalGlobalObject);
+    globalObject->m_globalScope.set(globalObject->vm(), globalObject, globalScope);
+}
+
+extern "C" Zig::GlobalObject* Zig__GlobalObject__fromReceiver(JSGlobalObject* lexicalGlobalObject, EncodedJSValue encodedReceiver)
+{
+    JSValue receiver = JSValue::decode(encodedReceiver).toThis(lexicalGlobalObject, ECMAMode::strict());
+    if (receiver.isUndefinedOrNull())
+        return dynamicDowncast<Zig::GlobalObject>(lexicalGlobalObject);
+    auto* proxy = dynamicDowncast<JSGlobalProxy>(receiver);
+    return proxy && proxy->target() ? dynamicDowncast<Zig::GlobalObject>(proxy->target()) : nullptr;
+}
+
+extern "C" Zig::GlobalObject* Zig__GlobalObject__fromValue(EncodedJSValue value) { return dynamicDowncast<Zig::GlobalObject>(JSValue::decode(value)); }
+
+extern "C" void JSC__AOT__noteGlobalObjectStoodInForReceiverOfEvents(JSGlobalObject* globalObject)
+{
+    if (globalObject->vm().hasCompiledCode()) [[unlikely]]
+        AOT::noteGlobalObjectStoodInForReceiverOfEvents(globalObject);
+}
+
+extern "C" EncodedJSValue Zig__GlobalObject__utilInspectFunction(JSGlobalObject* globalObject) { return JSValue::encode(defaultGlobalObject(globalObject)->utilInspectFunction()); }
 
 JSC_DEFINE_CUSTOM_GETTER(JSBuffer_getter,
     (JSC::JSGlobalObject * lexicalGlobalObject, JSC::EncodedJSValue thisValue,
@@ -1566,38 +1680,24 @@ JSC_DEFINE_CUSTOM_GETTER(JSBuffer_getter,
     return JSC::JSValue::encode(uncheckedDowncast<Zig::GlobalObject>(lexicalGlobalObject)->JSBufferConstructor());
 }
 
+JSC_DEFINE_CUSTOM_GETTER(AbortSignal_getter,
+    (JSC::JSGlobalObject * lexicalGlobalObject, JSC::EncodedJSValue thisValue,
+        JSC::PropertyName))
+{
+    return JSC::JSValue::encode(Bun::Bindgen::Generated::JSAbortSignal::getConstructor(lexicalGlobalObject->vm(), lexicalGlobalObject));
+}
+
 // This macro defines the getter needed for ZigGlobalObject.lut.h
 // "<ClassName>ConstructorCallback" is a PropertyCallback
 // it also defines "<ClassName>_getter" which is the getter for a JSC::CustomGetterSetter
-WEBCORE_GENERATED_CONSTRUCTOR_GETTER(AbortController);
-WEBCORE_GENERATED_CONSTRUCTOR_GETTER(AbortSignal);
-WEBCORE_GENERATED_CONSTRUCTOR_GETTER(BroadcastChannel);
 WEBCORE_GENERATED_CONSTRUCTOR_GETTER(ByteLengthQueuingStrategy)
-WEBCORE_GENERATED_CONSTRUCTOR_GETTER(CloseEvent);
 WEBCORE_GENERATED_CONSTRUCTOR_GETTER(CompressionStream);
 WEBCORE_GENERATED_CONSTRUCTOR_GETTER(CountQueuingStrategy)
 WEBCORE_GENERATED_CONSTRUCTOR_GETTER(CryptoKey);
-WEBCORE_GENERATED_CONSTRUCTOR_GETTER(CustomEvent);
 WEBCORE_GENERATED_CONSTRUCTOR_GETTER(DecompressionStream);
-WEBCORE_GENERATED_CONSTRUCTOR_GETTER(DOMException);
 WEBCORE_GENERATED_CONSTRUCTOR_GETTER(DOMFormData);
 WEBCORE_GENERATED_CONSTRUCTOR_GETTER(DOMURL);
-WEBCORE_GENERATED_CONSTRUCTOR_GETTER(ErrorEvent);
-WEBCORE_GENERATED_CONSTRUCTOR_GETTER(Event);
-WEBCORE_GENERATED_CONSTRUCTOR_GETTER(EventTarget);
 WEBCORE_GENERATED_CONSTRUCTOR_GETTER(FetchHeaders);
-WEBCORE_GENERATED_CONSTRUCTOR_GETTER(MessageChannel);
-WEBCORE_GENERATED_CONSTRUCTOR_GETTER(MessageEvent);
-WEBCORE_GENERATED_CONSTRUCTOR_GETTER(MessagePort);
-WEBCORE_GENERATED_CONSTRUCTOR_GETTER(Performance);
-WEBCORE_GENERATED_CONSTRUCTOR_GETTER(PerformanceEntry);
-WEBCORE_GENERATED_CONSTRUCTOR_GETTER(PerformanceMark);
-WEBCORE_GENERATED_CONSTRUCTOR_GETTER(PerformanceMeasure);
-WEBCORE_GENERATED_CONSTRUCTOR_GETTER(PerformanceObserver);
-WEBCORE_GENERATED_CONSTRUCTOR_GETTER(PerformanceObserverEntryList)
-WEBCORE_GENERATED_CONSTRUCTOR_GETTER(PerformanceResourceTiming)
-WEBCORE_GENERATED_CONSTRUCTOR_GETTER(PerformanceServerTiming)
-WEBCORE_GENERATED_CONSTRUCTOR_GETTER(PerformanceTiming)
 WEBCORE_GENERATED_CONSTRUCTOR_GETTER(ReadableByteStreamController)
 WEBCORE_GENERATED_CONSTRUCTOR_GETTER(ReadableStream)
 WEBCORE_GENERATED_CONSTRUCTOR_GETTER(ReadableStreamBYOBReader)
@@ -1610,10 +1710,7 @@ WEBCORE_GENERATED_CONSTRUCTOR_GETTER(TextEncoderStream);
 WEBCORE_GENERATED_CONSTRUCTOR_GETTER(TextDecoderStream);
 WEBCORE_GENERATED_CONSTRUCTOR_GETTER(TransformStream)
 WEBCORE_GENERATED_CONSTRUCTOR_GETTER(TransformStreamDefaultController)
-WEBCORE_GENERATED_CONSTRUCTOR_GETTER(URLPattern);
 WEBCORE_GENERATED_CONSTRUCTOR_GETTER(URLSearchParams);
-WEBCORE_GENERATED_CONSTRUCTOR_GETTER(WebSocket);
-WEBCORE_GENERATED_CONSTRUCTOR_GETTER(Worker);
 WEBCORE_GENERATED_CONSTRUCTOR_GETTER(WritableStream);
 WEBCORE_GENERATED_CONSTRUCTOR_GETTER(WritableStreamDefaultController);
 WEBCORE_GENERATED_CONSTRUCTOR_GETTER(WritableStreamDefaultWriter);
@@ -1636,6 +1733,14 @@ JSC_DEFINE_HOST_FUNCTION(functionSetSelf,
     //   < 123
     //   > Object.getOwnPropertyDescriptor(globalThis, "self")
     //   < {value: 123, writable: true, enumerable: true, configurable: true}
+    // A compiled program whose build saw nothing that replaces `self` has locked the name, and putDirect() of a locked name does nothing and says nothing.
+    // The definition does the same to a name that is not locked, and throws what `globalThis.self = 123` throws for one that is.
+    if (Bun::hasCompiledModules()) [[unlikely]] {
+        auto scope = DECLARE_THROW_SCOPE(vm);
+        globalObject->methodTable()->defineOwnProperty(globalObject, globalObject, WebCore::builtinNames(vm).selfPublicName(), JSC::PropertyDescriptor(value, 0), true);
+        RETURN_IF_EXCEPTION(scope, {});
+        return JSValue::encode(value);
+    }
     globalObject->putDirect(vm, WebCore::builtinNames(vm).selfPublicName(), value, 0);
     return JSValue::encode(value);
 }
@@ -1817,7 +1922,7 @@ extern "C" JSC::EncodedJSValue ArrayBuffer__fromSharedMemfd(int64_t fd, JSC::JSG
 #endif
 }
 
-extern "C" JSC::EncodedJSValue Bun__createArrayBufferForCopy(JSC::JSGlobalObject* globalObject, const void* ptr, size_t len)
+extern "C" [[ZIG_EXPORT(zero_is_throw)]] JSC::EncodedJSValue Bun__createArrayBufferForCopy(JSC::JSGlobalObject* globalObject, [[ZIG_NONNULL]] const void* ptr, size_t len)
 {
     auto scope = DECLARE_THROW_SCOPE(globalObject->vm());
     auto arrayBuffer = JSC::ArrayBuffer::tryCreateUninitialized(len, 1);
@@ -1860,7 +1965,7 @@ extern "C" JSC::EncodedJSValue Bun__allocArrayBufferForCopy(JSC::JSGlobalObject*
     return JSValue::encode(buf);
 }
 
-extern "C" JSC::EncodedJSValue Bun__createUint8ArrayForCopy(JSC::JSGlobalObject* globalObject, const void* ptr, size_t len, bool isBuffer)
+extern "C" [[ZIG_EXPORT(zero_is_throw)]] JSC::EncodedJSValue Bun__createUint8ArrayForCopy(JSC::JSGlobalObject* globalObject, [[ZIG_NONNULL]] const void* ptr, size_t len, bool isBuffer)
 {
     VM& vm = globalObject->vm();
     auto scope = DECLARE_THROW_SCOPE(vm);
@@ -1869,7 +1974,7 @@ extern "C" JSC::EncodedJSValue Bun__createUint8ArrayForCopy(JSC::JSGlobalObject*
     JSC::JSUint8Array* array = JSC::JSUint8Array::createUninitialized(globalObject, subclassStructure, len);
     RETURN_IF_EXCEPTION(scope, {});
 
-    if (len > 0 && ptr != nullptr)
+    if (len > 0)
         memcpy(array->vector(), ptr, len);
 
     RELEASE_AND_RETURN(scope, JSValue::encode(array));
@@ -1976,84 +2081,6 @@ JSC_DEFINE_HOST_FUNCTION(functionCreateUninitializedArrayBuffer,
     RELEASE_AND_RETURN(scope, JSValue::encode(JSC::JSArrayBuffer::create(globalObject->vm(), globalObject->arrayBufferStructure(JSC::ArrayBufferSharingMode::Default), WTF::move(arrayBuffer))));
 }
 
-static inline JSC::EncodedJSValue jsFunctionAddEventListenerBody(JSC::JSGlobalObject* lexicalGlobalObject, JSC::CallFrame* callFrame, Zig::GlobalObject* castedThis)
-{
-    auto& vm = JSC::getVM(lexicalGlobalObject);
-    auto throwScope = DECLARE_THROW_SCOPE(vm);
-    UNUSED_PARAM(throwScope);
-    UNUSED_PARAM(callFrame);
-    auto& impl = castedThis->globalEventScope;
-    if (callFrame->argumentCount() < 2) [[unlikely]]
-        return throwVMError(lexicalGlobalObject, throwScope, createNotEnoughArgumentsError(lexicalGlobalObject));
-    EnsureStillAliveScope argument0 = callFrame->uncheckedArgument(0);
-    auto type = convert<IDLAtomStringAdaptor<IDLDOMString>>(*lexicalGlobalObject, argument0.value());
-    RETURN_IF_EXCEPTION(throwScope, {});
-    EnsureStillAliveScope argument1 = callFrame->uncheckedArgument(1);
-    auto listener = convert<IDLNullable<IDLEventListener<JSEventListener>>>(*lexicalGlobalObject, argument1.value(), *castedThis, [](JSC::JSGlobalObject& lexicalGlobalObject, JSC::ThrowScope& scope) { throwArgumentMustBeObjectError(lexicalGlobalObject, scope, 1, "listener"_s, "EventTarget"_s, "addEventListener"_s); });
-    RETURN_IF_EXCEPTION(throwScope, {});
-    EnsureStillAliveScope argument2 = callFrame->argument(2);
-    auto options = argument2.value().isUndefined() ? false : convert<IDLUnion<IDLDictionary<AddEventListenerOptions>, IDLBoolean>>(*lexicalGlobalObject, argument2.value());
-    RETURN_IF_EXCEPTION(throwScope, {});
-    auto result = JSValue::encode(WebCore::toJS<IDLUndefined>(*lexicalGlobalObject, throwScope, [&]() -> decltype(auto) { return impl->addEventListenerForBindings(WTF::move(type), WTF::move(listener), WTF::move(options)); }));
-    RETURN_IF_EXCEPTION(throwScope, {});
-    vm.writeBarrier(&static_cast<JSObject&>(*castedThis), argument1.value());
-    return result;
-}
-
-JSC_DEFINE_HOST_FUNCTION(jsFunctionAddEventListener, (JSGlobalObject * lexicalGlobalObject, CallFrame* callFrame))
-{
-    return jsFunctionAddEventListenerBody(lexicalGlobalObject, callFrame, dynamicDowncast<Zig::GlobalObject>(lexicalGlobalObject));
-}
-
-static inline JSC::EncodedJSValue jsFunctionRemoveEventListenerBody(JSC::JSGlobalObject* lexicalGlobalObject, JSC::CallFrame* callFrame, Zig::GlobalObject* castedThis)
-{
-    auto& vm = JSC::getVM(lexicalGlobalObject);
-    auto throwScope = DECLARE_THROW_SCOPE(vm);
-    UNUSED_PARAM(throwScope);
-    UNUSED_PARAM(callFrame);
-    auto& impl = castedThis->globalEventScope;
-    if (callFrame->argumentCount() < 2) [[unlikely]]
-        return throwVMError(lexicalGlobalObject, throwScope, createNotEnoughArgumentsError(lexicalGlobalObject));
-    EnsureStillAliveScope argument0 = callFrame->uncheckedArgument(0);
-    auto type = convert<IDLAtomStringAdaptor<IDLDOMString>>(*lexicalGlobalObject, argument0.value());
-    RETURN_IF_EXCEPTION(throwScope, {});
-    EnsureStillAliveScope argument1 = callFrame->uncheckedArgument(1);
-    auto listener = convert<IDLNullable<IDLEventListener<JSEventListener>>>(*lexicalGlobalObject, argument1.value(), *castedThis, [](JSC::JSGlobalObject& lexicalGlobalObject, JSC::ThrowScope& scope) { throwArgumentMustBeObjectError(lexicalGlobalObject, scope, 1, "listener"_s, "EventTarget"_s, "removeEventListener"_s); });
-    RETURN_IF_EXCEPTION(throwScope, {});
-    EnsureStillAliveScope argument2 = callFrame->argument(2);
-    auto options = argument2.value().isUndefined() ? false : convert<IDLUnion<IDLDictionary<EventListenerOptions>, IDLBoolean>>(*lexicalGlobalObject, argument2.value());
-    RETURN_IF_EXCEPTION(throwScope, {});
-    auto result = JSValue::encode(WebCore::toJS<IDLUndefined>(*lexicalGlobalObject, throwScope, [&]() -> decltype(auto) { return impl->removeEventListenerForBindings(WTF::move(type), WTF::move(listener), WTF::move(options)); }));
-    RETURN_IF_EXCEPTION(throwScope, {});
-    vm.writeBarrier(&static_cast<JSObject&>(*castedThis), argument1.value());
-    return result;
-}
-
-JSC_DEFINE_HOST_FUNCTION(jsFunctionRemoveEventListener, (JSGlobalObject * lexicalGlobalObject, CallFrame* callFrame))
-{
-    return jsFunctionRemoveEventListenerBody(lexicalGlobalObject, callFrame, dynamicDowncast<Zig::GlobalObject>(lexicalGlobalObject));
-}
-
-static inline JSC::EncodedJSValue jsFunctionDispatchEventBody(JSC::JSGlobalObject* lexicalGlobalObject, JSC::CallFrame* callFrame, Zig::GlobalObject* castedThis)
-{
-    auto& vm = JSC::getVM(lexicalGlobalObject);
-    auto throwScope = DECLARE_THROW_SCOPE(vm);
-    UNUSED_PARAM(throwScope);
-    UNUSED_PARAM(callFrame);
-    auto& impl = castedThis->globalEventScope;
-    if (callFrame->argumentCount() < 1) [[unlikely]]
-        return throwVMError(lexicalGlobalObject, throwScope, createNotEnoughArgumentsError(lexicalGlobalObject));
-    EnsureStillAliveScope argument0 = callFrame->uncheckedArgument(0);
-    auto event = convert<IDLInterface<Event>>(*lexicalGlobalObject, argument0.value(), [](JSC::JSGlobalObject& lexicalGlobalObject, JSC::ThrowScope& scope) { throwArgumentTypeError(lexicalGlobalObject, scope, 0, "event"_s, "EventTarget"_s, "dispatchEvent"_s, "Event"_s); });
-    RETURN_IF_EXCEPTION(throwScope, {});
-    RELEASE_AND_RETURN(throwScope, JSValue::encode(WebCore::toJS<IDLBoolean>(*lexicalGlobalObject, throwScope, impl->dispatchEventForBindings(*event))));
-}
-
-JSC_DEFINE_HOST_FUNCTION(jsFunctionDispatchEvent, (JSGlobalObject * lexicalGlobalObject, CallFrame* callFrame))
-{
-    return jsFunctionDispatchEventBody(lexicalGlobalObject, callFrame, dynamicDowncast<Zig::GlobalObject>(lexicalGlobalObject));
-}
-
 JSC_DEFINE_CUSTOM_GETTER(getterSubtleCrypto, (JSGlobalObject * lexicalGlobalObject, EncodedJSValue thisValue, PropertyName attributeName))
 {
     // Node brand-checks the receiver: Crypto.prototype.subtle on anything but
@@ -2115,7 +2142,6 @@ JSC_DEFINE_HOST_FUNCTION(functionNavigatorGetHardwareConcurrency, (JSC::JSGlobal
 
 JSC_DECLARE_HOST_FUNCTION(makeGetterTypeErrorForBuiltins);
 JSC_DECLARE_HOST_FUNCTION(makeDOMExceptionForBuiltins);
-JSC_DECLARE_HOST_FUNCTION(isAbortSignal);
 JSC_DECLARE_HOST_FUNCTION(jsBunPeekPromiseStatus);
 JSC_DECLARE_HOST_FUNCTION(jsBunPeekPromiseSettledValue);
 JSC_DECLARE_HOST_FUNCTION(jsBunPokePromiseAsHandled);
@@ -2163,41 +2189,6 @@ JSC_DEFINE_HOST_FUNCTION(makeDOMExceptionForBuiltins, (JSGlobalObject * globalOb
     EXCEPTION_ASSERT(!scope.exception() || vm.hasPendingTerminationException());
 
     return JSValue::encode(value);
-}
-
-JSC_DEFINE_HOST_FUNCTION(addAbortAlgorithmToSignal, (JSGlobalObject * globalObject, CallFrame* callFrame))
-{
-    ASSERT(callFrame);
-    ASSERT(callFrame->argumentCount() == 2);
-
-    auto& vm = JSC::getVM(globalObject);
-    auto* abortSignal = dynamicDowncast<JSAbortSignal>(callFrame->uncheckedArgument(0));
-    if (!abortSignal) [[unlikely]]
-        return JSValue::encode(JSValue(JSC::JSValue::JSFalse));
-
-    Ref<AbortAlgorithm> abortAlgorithm = JSAbortAlgorithm::create(vm, callFrame->uncheckedArgument(1).getObject());
-
-    auto algorithmIdentifier = AbortSignal::addAbortAlgorithmToSignal(abortSignal->wrapped(), WTF::move(abortAlgorithm));
-    return JSValue::encode(JSC::jsNumber(algorithmIdentifier));
-}
-
-JSC_DEFINE_HOST_FUNCTION(removeAbortAlgorithmFromSignal, (JSGlobalObject*, CallFrame* callFrame))
-{
-    ASSERT(callFrame);
-    ASSERT(callFrame->argumentCount() == 2);
-
-    auto* abortSignal = dynamicDowncast<JSAbortSignal>(callFrame->uncheckedArgument(0));
-    if (!abortSignal) [[unlikely]]
-        return JSValue::encode(JSValue(JSC::JSValue::JSFalse));
-
-    AbortSignal::removeAbortAlgorithmFromSignal(abortSignal->wrapped(), callFrame->uncheckedArgument(1).asUInt32());
-    return JSValue::encode(JSC::jsUndefined());
-}
-
-JSC_DEFINE_HOST_FUNCTION(isAbortSignal, (JSGlobalObject*, CallFrame* callFrame))
-{
-    ASSERT(callFrame->argumentCount() == 1);
-    return JSValue::encode(jsBoolean(callFrame->uncheckedArgument(0).inherits<JSAbortSignal>()));
 }
 
 // JSPromise lost its JSInternalFieldObjectImpl<2> layout in WebKit, so the
@@ -2283,6 +2274,20 @@ extern "C" JSC::EncodedJSValue Bun__Jest__testModuleObject(Zig::GlobalObject* gl
     return JSValue::encode(object);
 }
 
+extern "C" JSC::EncodedJSValue Bun__Jest__createVitestModuleObject(JSC::JSGlobalObject*);
+extern "C" JSC::EncodedJSValue Bun__Jest__vitestModuleObject(Zig::GlobalObject* globalObject)
+{
+    auto& vm = JSC::getVM(globalObject);
+    auto scope = DECLARE_THROW_SCOPE(vm);
+    auto& cached = globalObject->nativeModuleDefaultObject(NativeModuleDefaultSlot::BunTestVitest);
+    if (!cached) {
+        JSValue created = JSValue::decode(Bun__Jest__createVitestModuleObject(globalObject));
+        RETURN_IF_EXCEPTION(scope, {});
+        cached.set(vm, globalObject, created.getObject());
+    }
+    return JSValue::encode(cached.get());
+}
+
 extern "C" napi_env ZigGlobalObject__makeNapiEnvForFFI(Zig::GlobalObject* globalObject)
 {
     return globalObject->makeNapiEnvForFFI();
@@ -2292,7 +2297,7 @@ extern "C" JSC::EncodedJSValue CryptoObject__create(JSGlobalObject*);
 JSC_DEFINE_CUSTOM_GETTER(moduleNamespacePrototypeGetESModuleMarker, (JSGlobalObject * globalObject, JSC::EncodedJSValue encodedThisValue, PropertyName))
 {
     JSValue thisValue = JSValue::decode(encodedThisValue);
-    if (thisValue.isCell() && JSC::AOT::isModuleNamespace(thisValue.asCell()))
+    if (thisValue.isCell() && globalObject->vm().hasCompiledCode() && JSC::AOT::isModuleNamespace(thisValue.asCell()))
         return JSC::JSValue::encode(JSC::AOT::hasESModuleMarker(thisValue.asCell()) ? jsBoolean(true) : jsUndefined());
     JSModuleNamespaceObject* moduleNamespaceObject = dynamicDowncast<JSModuleNamespaceObject>(thisValue);
     if (!moduleNamespaceObject || moduleNamespaceObject->m_hasESModuleMarker != WTF::TriState::True) {
@@ -2306,7 +2311,7 @@ JSC_DEFINE_CUSTOM_SETTER(moduleNamespacePrototypeSetESModuleMarker, (JSGlobalObj
 {
     auto& vm = JSC::getVM(globalObject);
     JSValue thisValue = JSValue::decode(encodedThisValue);
-    if (thisValue.isCell() && JSC::AOT::isModuleNamespace(thisValue.asCell())) {
+    if (thisValue.isCell() && vm.hasCompiledCode() && JSC::AOT::isModuleNamespace(thisValue.asCell())) {
         JSC::AOT::setESModuleMarker(thisValue.asCell(), JSValue::decode(encodedValue).toBoolean(globalObject));
         return true;
     }
@@ -2414,7 +2419,7 @@ JSC_DEFINE_CUSTOM_GETTER(getDebugIDs, (JSGlobalObject * globalObject, EncodedJSV
 {
     auto& vm = JSC::getVM(globalObject);
     JSObject* debugIDs = constructEmptyObject(globalObject);
-    debugIDs->putDirect(vm, Identifier::fromString(vm, makeString("Error\n    at "_s, Zig::externalSourceMapFileURL(), ":1:1"_s)), jsString(vm, buildIDAsUUID()));
+    debugIDs->putDirect(vm, Identifier::fromString(vm, makeString("Error\n    at "_s, Zig::externalSourceMapDisplayPath(), ":1:1"_s)), jsString(vm, buildIDAsUUID()));
     if (JSObject* holder = JSValue::decode(thisValue).getObject())
         holder->putDirect(vm, property, debugIDs, PropertyAttribute::DontEnum | 0);
     return JSValue::encode(debugIDs);
@@ -2426,8 +2431,12 @@ void GlobalObject::finishCreation(VM& vm)
     Base::finishCreation(vm);
     ASSERT(inherits(info()));
 
+    setConsoleClient(WebCore::clientData(vm)->consoleClient());
+
     if (Bun::codeGenerationFromStrings() != Bun::CodeGenerationFromStrings::Allowed) [[unlikely]]
         setEvalEnabled(false, Bun::codeGenerationFromStringsDisallowedMessage());
+    if (Bun::isCodeGenerationDisallowedByFlags()) [[unlikely]]
+        JSC::AOT::disallowEvaluation(this);
 
     m_bindgenAdditions.initialize();
     m_markdownTagStrings.initialize();
@@ -2515,11 +2524,6 @@ void GlobalObject::finishCreation(VM& vm)
         { OBJECT_OFFSETOF(GlobalObject, m_JSConnectionsListClassStructure), [](LazyClassStructure::Initializer& init) {
              BUN_BEGIN_REMOVABLE_ENTRY_POINT(HttpParser, Abort, void)
              setupConnectionsListClassStructure(init);
-             BUN_END_REMOVABLE_ENTRY_POINT
-         } },
-        { OBJECT_OFFSETOF(GlobalObject, m_JSHTTPParserClassStructure), [](LazyClassStructure::Initializer& init) {
-             BUN_BEGIN_REMOVABLE_ENTRY_POINT(HttpParser, Abort, void)
-             setupHTTPParserClassStructure(init);
              BUN_END_REMOVABLE_ENTRY_POINT
          } },
         { OBJECT_OFFSETOF(GlobalObject, m_JSStatsClassStructure), [](LazyClassStructure::Initializer& init) {
@@ -2659,7 +2663,10 @@ void GlobalObject::finishCreation(VM& vm)
          } },
         { OBJECT_OFFSETOF(GlobalObject, m_JSS3FileStructure), [](const LazyProperty<JSGlobalObject, Structure>::Initializer& init) {
              BUN_BEGIN_REMOVABLE_ENTRY_POINT(S3Client, Abort, void)
-             init.set(Bun::createJSS3FileStructure(init.vm, init.owner));
+             auto* structure = Bun::createJSS3FileStructure(init.vm, init.owner);
+             init.set(structure);
+             if (init.vm.hasCompiledCode()) [[unlikely]]
+                 JSC::AOT::hostDidCreateStructure(init.owner, structure);
              BUN_END_REMOVABLE_ENTRY_POINT
          } },
         { OBJECT_OFFSETOF(GlobalObject, m_S3ErrorStructure), [](const LazyProperty<JSGlobalObject, Structure>::Initializer& init) {
@@ -2798,7 +2805,7 @@ void GlobalObject::finishCreation(VM& vm)
          } },
         { OBJECT_OFFSETOF(GlobalObject, m_NativePromiseContextStructure), [](const LazyProperty<JSGlobalObject, Structure>::Initializer& init) {
              // One feature for each kind of context the cell holds (NativePromiseContext::Tag).
-             runBodySharedByFeatures<Bun::Feature::Serve, Bun::Feature::HtmlRewriter, Bun::Feature::S3Client, Bun::Feature::Cron>([&]() ALWAYS_INLINE_LAMBDA {
+             runBodySharedByFeatures<Bun::Feature::Serve, Bun::Feature::HtmlRewriter, Bun::Feature::S3Client, Bun::Feature::Bundler>([&]() ALWAYS_INLINE_LAMBDA {
                  init.set(Bun::NativePromiseContext::createStructure(init.vm, init.owner));
              });
          } },
@@ -2888,23 +2895,21 @@ void GlobalObject::finishCreation(VM& vm)
              init.set(obj);
          } },
         { OBJECT_OFFSETOF(GlobalObject, m_bunObject), [](const LazyProperty<JSGlobalObject, JSObject>::Initializer& init) {
-             init.set(Bun::createBunObject(init.vm, init.owner));
+             JSObject* bunObject = Bun::createBunObject(init.vm, init.owner);
+             init.set(bunObject);
+             // As for `process` below: require("bun") comes to the object without the name.
+             if (init.vm.hasCompiledCode()) [[unlikely]]
+                 JSC::AOT::hostDidCreateGlobalMember(init.owner, JSC::Identifier::fromString(init.vm, "Bun"_s).impl(), bunObject);
          } },
         { OBJECT_OFFSETOF(GlobalObject, m_JSBunRequestParamsPrototype), [](const LazyProperty<JSGlobalObject, JSObject>::Initializer& init) {
              init.set(Bun::createJSBunRequestParamsPrototype(init.vm, static_cast<Zig::GlobalObject*>(init.owner)));
          } },
         { OBJECT_OFFSETOF(GlobalObject, m_subtleCryptoObject), [](const LazyProperty<JSGlobalObject, JSObject>::Initializer& init) {
              auto& global = *static_cast<Zig::GlobalObject*>(init.owner);
-
-             if (!global.m_subtleCrypto) {
-                 global.m_subtleCrypto = &WebCore::SubtleCrypto::create(global.scriptExecutionContext()).leakRef();
-             }
-
-             init.set(toJS<IDLInterface<SubtleCrypto>>(*init.owner, global, global.m_subtleCrypto).getObject());
+             init.set(toJSNewlyCreated(init.owner, &global, SubtleCrypto::create(global.scriptExecutionContext())).getObject());
          } },
         { OBJECT_OFFSETOF(GlobalObject, m_performanceObject), [](const LazyProperty<JSGlobalObject, JSObject>::Initializer& init) {
-             auto* globalObject = static_cast<Zig::GlobalObject*>(init.owner);
-             init.set(toJS(init.owner, globalObject, globalObject->performance().get()).getObject());
+             init.set(asObject(Bun::Bindgen::Generated::JSPerformance::createForRealm(init.owner)));
          } },
         { OBJECT_OFFSETOF(GlobalObject, m_requireFunctionUnbound), [](const LazyProperty<JSGlobalObject, JSObject>::Initializer& init) {
              init.set(
@@ -3035,10 +3040,6 @@ void GlobalObject::finishCreation(VM& vm)
         [](const Initializer<JSWeakMap>& init) {
             init.set(JSWeakMap::create(init.vm, init.owner->weakMapStructure()));
         });
-    m_moduleSourceValueMap.initLater(
-        [](const Initializer<JSWeakMap>& init) {
-            init.set(JSWeakMap::create(init.vm, init.owner->weakMapStructure()));
-        });
     m_moduleGraphFrameStructure.initLater(
         [](const Initializer<Structure>& init) {
             init.set(Bun::createModuleGraphFrameStructure(init.vm, init.owner));
@@ -3056,6 +3057,9 @@ void GlobalObject::finishCreation(VM& vm)
                 *globalObject, Bun::Process::createStructure(init.vm, init.owner, WebCore::JSEventEmitter::prototype(init.vm, *globalObject)));
 
             init.set(process);
+            // The global object adds its `process` at the first read of the name. A program may come to the object without it: import process from "node:process".
+            if (init.vm.hasCompiledCode()) [[unlikely]]
+                JSC::AOT::hostDidCreateGlobalMember(init.owner, JSC::Identifier::fromString(init.vm, "process"_s).impl(), process);
         });
 
     m_streamsRuntime.initialize(this);
@@ -3097,6 +3101,12 @@ void GlobalObject::finishCreation(VM& vm)
 #endif
 
     ASSERT(classInfo());
+}
+
+void GlobalObject::didCreateDOMConstructor(JSC::JSObject* constructor)
+{
+    if (vm().hasCompiledCode()) [[unlikely]]
+        JSC::AOT::hostDidCreateConstructor(this, constructor);
 }
 
 void GlobalObject::didCreateDOMStructure(JSC::Structure* structure)
@@ -3219,7 +3229,7 @@ JSC_DEFINE_HOST_FUNCTION(jsFunctionToClass, (JSC::JSGlobalObject * globalObject,
     prototype->putDirect(vm, vm.propertyNames->constructor, target, PropertyAttribute::DontEnum | 0);
 
 #if ENABLE(AOT)
-    if (JSC::AOT::CompiledCallee::isCompiledCallee(target)) {
+    if (target->vm().hasCompiledCode() && JSC::AOT::CompiledCallee::isCompiledCallee(target)) {
         target->methodTable()->setPrototype(target, globalObject, base, true);
         RETURN_IF_EXCEPTION(scope, {});
         JSC::AOT::CompiledCallee::setPrototypeProperty(vm, target, prototype, PropertyAttribute::DontEnum | 0);
@@ -3227,12 +3237,6 @@ JSC_DEFINE_HOST_FUNCTION(jsFunctionToClass, (JSC::JSGlobalObject * globalObject,
         String ownName = JSC::AOT::CompiledCallee::name(target);
         JSC::AOT::CompiledCallee::setNameProperty(globalObject, target, jsString(vm, ownName), PropertyAttribute::ReadOnly | PropertyAttribute::DontEnum);
         RETURN_IF_EXCEPTION(scope, {});
-        if (name.isString()) {
-            String stored = asString(name)->value(globalObject);
-            RETURN_IF_EXCEPTION(scope, {});
-            if (!stored.isEmpty() && stored != ownName)
-                JSC::AOT::CompiledCallee::showNameUntilLookedFor(vm, target, stored);
-        }
         return JSValue::encode(jsUndefined());
     }
 #endif
@@ -3272,10 +3276,7 @@ JSC::JSFunction* GlobalObject::utilInspectFunction()
 
     auto& vm = this->vm();
     auto scope = DECLARE_THROW_SCOPE(vm);
-    JSValue inspectModule = BUN_REQUIRE_INTERNAL_MODULE(this, InternalUtilInspect, "Startup", "inspect"_s);
-    RETURN_IF_EXCEPTION(scope, nullptr);
-    RELEASE_ASSERT(inspectModule.isObject());
-    JSValue inspectValue = asObject(inspectModule)->get(this, Identifier::fromString(vm, "inspect"_s));
+    JSValue inspectValue = BUN_REQUIRE_INTERNAL_MODULE(this, InternalUtilInspect, "Startup", "inspect"_s);
     RETURN_IF_EXCEPTION(scope, nullptr);
     auto* inspect = dynamicDowncast<JSFunction>(inspectValue);
     if (!inspect) [[unlikely]] {
@@ -3338,14 +3339,47 @@ JSC::JSObject* GlobalObject::processEnvObject()
 
 JSC::GCClient::IsoSubspace* GlobalObject::subspaceForImpl(JSC::VM& vm)
 {
-    return WebCore::subspaceForImpl<GlobalObject, WebCore::UseCustomHeapCellType::Yes>(vm, BUN_SUBSPACE_SLOTS(m_clientSubspaceForWorkerGlobalScope, m_subspaceForWorkerGlobalScope),
-        [](auto& server) -> JSC::HeapCellType& { return server.m_heapCellTypeForJSWorkerGlobalScope; });
+    return WebCore::subspaceForImpl<GlobalObject, WebCore::UseCustomHeapCellType::Yes>(vm, BUN_SUBSPACE_SLOTS(m_clientSubspaceForWorkerGlobalScope, m_subspaceForWorkerGlobalScope));
 }
 
 JSValue GlobalObject_getGlobalThis(VM& vm, JSObject* globalObject)
 {
     return uncheckedDowncast<Zig::GlobalObject>(globalObject)->globalThis();
 }
+
+// `@natives`. Builtins in src/js read Blob, URL, ... (nativeGlobals in src/codegen/replacements.ts) from here, since user code can patch globalThis.
+class NativeGlobals final : public JSC::JSNonFinalObject {
+public:
+    using Base = JSC::JSNonFinalObject;
+    static constexpr unsigned StructureFlags = Base::StructureFlags | JSC::OverridesGetOwnPropertySlot | JSC::GetOwnPropertySlotIsImpureForPropertyAbsence;
+
+    DECLARE_INFO;
+
+    template<typename CellType, JSC::SubspaceAccess>
+    static JSC::GCClient::IsoSubspace* subspaceFor(JSC::VM& vm)
+    {
+        STATIC_ASSERT_ISO_SUBSPACE_SHARABLE(NativeGlobals, Base);
+        return &vm.plainObjectSpace();
+    }
+
+    static NativeGlobals* create(JSC::VM& vm, JSC::JSGlobalObject* globalObject)
+    {
+        auto* structure = JSC::Structure::create(vm, globalObject, jsNull(), JSC::TypeInfo(JSC::ObjectType, StructureFlags), info());
+        auto* object = new (NotNull, JSC::allocateCell<NativeGlobals>(vm)) NativeGlobals(vm, structure);
+        object->finishCreation(vm);
+        // Otherwise each lazy putDirect makes a new Structure, per global object, and deopts code compiled against the last one.
+        object->convertToDictionary(vm);
+        return object;
+    }
+
+    static bool getOwnPropertySlot(JSC::JSObject*, JSC::JSGlobalObject*, JSC::PropertyName, JSC::PropertySlot&);
+
+private:
+    NativeGlobals(JSC::VM& vm, JSC::Structure* structure)
+        : Base(vm, structure)
+    {
+    }
+};
 
 void GlobalObject::addBuiltinGlobals(JSC::VM& vm)
 {
@@ -3367,9 +3401,6 @@ void GlobalObject::addBuiltinGlobals(JSC::VM& vm)
     static constexpr PrivateFunction privateFunctions[] = {
         { BuiltinName::k_makeGetterTypeError, 2, makeGetterTypeErrorForBuiltins },
         { BuiltinName::k_makeDOMException, 2, makeDOMExceptionForBuiltins },
-        { BuiltinName::k_addAbortAlgorithmToSignal, 2, addAbortAlgorithmToSignal },
-        { BuiltinName::k_removeAbortAlgorithmFromSignal, 2, removeAbortAlgorithmFromSignal },
-        { BuiltinName::k_isAbortSignal, 1, isAbortSignal },
         { BuiltinName::k_peekPromiseStatus, 1, jsBunPeekPromiseStatus },
         { BuiltinName::k_peekPromiseSettledValue, 1, jsBunPeekPromiseSettledValue },
         { BuiltinName::k_pokePromiseAsHandled, 1, jsBunPokePromiseAsHandled },
@@ -3381,6 +3412,8 @@ void GlobalObject::addBuiltinGlobals(JSC::VM& vm)
         { BuiltinName::k_esmRegistryHasEvaluated, 2, functionEsmRegistryHasEvaluated },
         { BuiltinName::k_requireCacheWillSet, 3, functionRequireCacheWillSet },
         { BuiltinName::k_isHiddenFromRequireCache, 1, functionIsHiddenFromRequireCache },
+        { BuiltinName::k_requireCacheDidDelete, 2, functionRequireCacheDidDelete },
+        { BuiltinName::k_requireCacheCompiledEntry, 2, functionRequireCacheCompiledEntry },
         { BuiltinName::k_esmLoadSync, 2, functionEsmLoadSync },
         { BuiltinName::k_makeErrorWithCode, 2, jsFunctionMakeErrorWithCode },
         { BuiltinName::k_toClass, 1, jsFunctionToClass },
@@ -3397,6 +3430,7 @@ void GlobalObject::addBuiltinGlobals(JSC::VM& vm)
     staticGlobals.append(GlobalPropertyInfo(builtinNames.internalModuleRegistryPrivateName(), this->internalModuleRegistry(), PropertyAttribute::DontDelete | PropertyAttribute::ReadOnly));
     staticGlobals.append(GlobalPropertyInfo(builtinNames.processBindingConstantsPrivateName(), this->processBindingConstants(), PropertyAttribute::DontDelete | PropertyAttribute::ReadOnly));
     staticGlobals.append(GlobalPropertyInfo(builtinNames.requireMapPrivateName(), this->requireMap(), PropertyAttribute::DontDelete | PropertyAttribute::ReadOnly | 0));
+    staticGlobals.append(GlobalPropertyInfo(builtinNames.nativesPrivateName(), NativeGlobals::create(vm, this), PropertyAttribute::DontDelete | PropertyAttribute::ReadOnly));
     addStaticGlobals(staticGlobals.mutableSpan());
 
     // TODO: most/all of these private properties can be made as static globals.
@@ -3487,6 +3521,11 @@ void GlobalObject::addBuiltinGlobals(JSC::VM& vm)
     consoleObject->putDirectCustomAccessor(vm, Identifier::fromString(vm, "Console"_s), CustomGetterSetter::create(vm, getConsoleConstructor, nullptr), PropertyAttribute::CustomValue | 0);
     consoleObject->putDirectCustomAccessor(vm, Identifier::fromString(vm, "_stdout"_s), CustomGetterSetter::create(vm, getConsoleStdout, nullptr), PropertyAttribute::DontEnum | PropertyAttribute::CustomValue | 0);
     consoleObject->putDirectCustomAccessor(vm, Identifier::fromString(vm, "_stderr"_s), CustomGetterSetter::create(vm, getConsoleStderr, nullptr), PropertyAttribute::DontEnum | PropertyAttribute::CustomValue | 0);
+    // A test's console in Jest and Vitest has none. Where there is one, React's development build reads into the props of what it renders.
+    if (isBunTest) {
+        consoleObject->deleteProperty(this, Identifier::fromString(vm, "timeStamp"_s));
+        RETURN_IF_EXCEPTION(scope, );
+    }
 }
 
 // ===================== start conditional builtin globals =====================
@@ -3761,9 +3800,9 @@ extern "C" void JSGlobalObject__clearTerminationException(JSC::JSGlobalObject* g
     }
 }
 
-extern "C" [[ZIG_EXPORT(check_slow)]] void Bun__performTask(Zig::GlobalObject* globalObject, WebCore::EventLoopTask* task)
+extern "C" void Bun__performTask(Zig::GlobalObject* globalObject, WebCore::EventLoopTask* task)
 {
-    task->performTask(*globalObject->scriptExecutionContext());
+    std::unique_ptr<WebCore::EventLoopTask> { task }->performTask(*globalObject->scriptExecutionContext());
 }
 
 extern "C" void Bun__deleteEventLoopTask(WebCore::EventLoopTask* task)
@@ -3772,18 +3811,6 @@ extern "C" void Bun__deleteEventLoopTask(WebCore::EventLoopTask* task)
     // Ref<> it holds) so queued cross-thread tasks don't pin their owner
     // past VM teardown.
     delete task;
-}
-
-RefPtr<Performance> GlobalObject::performance()
-{
-    if (!m_performance) {
-        auto* context = this->scriptExecutionContext();
-        double nanoTimeOrigin = Bun__readOriginTimerStart(this->bunVM());
-        auto timeOrigin = MonotonicTime::fromRawSeconds(nanoTimeOrigin / 1000.0);
-        m_performance = Performance::create(context, timeOrigin);
-    }
-
-    return m_performance;
 }
 
 extern "C" void Bun__handleRejectedPromise(Zig::GlobalObject* JSGlobalObject, JSC::JSPromise* promise, JSC::EncodedJSValue rejectionOwner);
@@ -3831,12 +3858,7 @@ void GlobalObject::visitAdditionalChildrenInGCThread(Visitor& visitor)
     GlobalObject* thisObject = this;
     ASSERT_GC_OBJECT_INHERITS(thisObject, info());
 
-    thisObject->globalEventScope->visitJSEventListeners(visitor);
-
     thisObject->m_aboutToBeNotifiedRejectedPromises.visit(thisObject, visitor);
-
-    ScriptExecutionContext* context = thisObject->scriptExecutionContext();
-    visitor.addOpaqueRoot(context);
 }
 
 DEFINE_VISIT_ADDITIONAL_CHILDREN_IN_GC_THREAD(GlobalObject);
@@ -3938,6 +3960,13 @@ JSC::Identifier GlobalObject::moduleLoaderResolve(JSGlobalObject* jsGlobalObject
     Zig::GlobalObject* globalObject = static_cast<Zig::GlobalObject*>(jsGlobalObject);
     auto& vm = globalObject->vm();
     auto scope = DECLARE_THROW_SCOPE(vm);
+    const bool isImportCall = std::exchange(globalObject->onLoadPlugins.isResolvingImportCall, false) || (vm.hasCompiledCode() && globalObject->onLoadPlugins.hasVirtualModules() && JSC::AOT::isResolvingImportCall(vm));
+
+    bool isImportStatement = !std::exchange(globalObject->onResolvePlugins.isResolvingImportCall, false);
+#if ENABLE(AOT)
+    if (vm.hasCompiledCode() && JSC::AOT::isResolvingImportCall(vm))
+        isImportStatement = false;
+#endif
 
     // JSC asks this way about the key of a top-level load (JSModuleLoader::loadModule), which is resolved already.
     if (!useImportMap)
@@ -3947,7 +3976,7 @@ JSC::Identifier GlobalObject::moduleLoaderResolve(JSGlobalObject* jsGlobalObject
     if (key.isString()) {
         auto moduleName = uncheckedDowncast<JSString>(key)->value(globalObject);
         RETURN_IF_EXCEPTION(scope, {});
-        if (!globalObject->onLoadPlugins.hasVirtualModules() && !Bun__hasPlugins(globalObject)) {
+        if (!globalObject->onLoadPlugins.hasVirtualModules() && globalObject->onResolvePlugins.isEmpty()) {
             Latin1CString narrowed;
             std::span<const Latin1Character> chars;
             if (moduleName->is8Bit())
@@ -3984,31 +4013,63 @@ JSC::Identifier GlobalObject::moduleLoaderResolve(JSGlobalObject* jsGlobalObject
             referrerString = makeString('/', referrerString);
     }
 
-    if (globalObject->onLoadPlugins.hasVirtualModules()) {
-        if (auto resolvedString = globalObject->onLoadPlugins.resolveVirtualModule(keyString, referrerString)) {
-            return Identifier::fromString(vm, resolvedString.value());
-        }
+    // Not implied by hasVirtualModules(), since a factory keeps running after Bun.plugin.clearAll() removes every mock.
+    bool moduleMocksRun = !globalObject->onLoadPlugins.runningModuleMocks.isEmpty();
+    if (!isImportCall && !keyString.isEmpty() && !keyString[0] && Bun::moduleMockImportsByKey(globalObject, referrerString)) [[unlikely]]
+        return Identifier::fromString(vm, moduleMocksRun ? Bun::keyOfImportWhileModuleMocksRun(globalObject, keyString.substring(1), referrerString, true) : keyString.substring(1));
+    WTF::String resolved;
+    bool hasModuleMocks = globalObject->onLoadPlugins.hasVirtualModules();
+    if (hasModuleMocks) {
+        if (auto resolvedString = globalObject->onLoadPlugins.resolveVirtualModule(keyString, referrerString))
+            resolved = resolvedString.value();
     } else {
         ASSERT(!globalObject->onLoadPlugins.mustDoExpensiveRelativeLookup);
     }
 
-    ErrorableString res;
-    BunString keyZ = Bun::toString(keyString);
-    BunString referrerZ = Bun::toString(referrerString);
-    BunString queryZ = BunStringEmpty;
-    Zig__GlobalObject__resolve(&res, globalObject, &keyZ, &referrerZ, &queryZ);
-    RETURN_IF_EXCEPTION(scope, {});
-    if (!res.success) {
-        throwException(scope, res.result.err, globalObject);
-        return {};
-    }
-    auto resolved = res.result.value.transferToWTFString();
-    auto query = queryZ.transferToWTFString();
+    if (resolved.isNull()) {
+        ErrorableString res;
+        BunString keyZ = Bun::toString(keyString);
+        BunString referrerZ = Bun::toString(referrerString);
+        Bun::OwnedString queryZ;
+        SetForScope importStatement(globalObject->onResolvePlugins.isResolvingImportStatement, isImportStatement);
+        Zig__GlobalObject__resolve(&res, globalObject, &keyZ, &referrerZ, &queryZ);
+        RETURN_IF_EXCEPTION(scope, {});
+        if (!res.success) {
+            throwException(scope, res.result.err, globalObject);
+            return {};
+        }
+        resolved = res.result.value.transferToWTFString();
+        auto query = queryZ.transferToWTFString();
 
-    if (!query.isEmpty()) {
-        return Identifier::fromString(vm, makeString(resolved, query));
+        if (!query.isEmpty())
+            resolved = makeString(resolved, query);
     }
-    return Identifier::fromString(vm, resolved);
+    if (hasModuleMocks) [[unlikely]]
+        resolved = Bun::packageImportKey(globalObject, resolved, referrerString, true);
+    if (moduleMocksRun) [[unlikely]]
+        resolved = Bun::keyOfImportWhileModuleMocksRun(globalObject, resolved, referrerString, true);
+    Identifier resolvedKey = Identifier::fromString(vm, resolved);
+    if (hasModuleMocks) [[unlikely]] {
+        Bun::evictModuleThatNothingFetches(globalObject, resolvedKey);
+        RETURN_IF_EXCEPTION(scope, {});
+    }
+    // Only module mocks need these, and only the end of a test file is sure to clear them.
+    if (isImportCall && globalObject->m_lazyTestModuleObject.isInitialized()) [[unlikely]] {
+        globalObject->onLoadPlugins.keyOfImportCall = resolved;
+        if (globalObject->onLoadPlugins.loadRoots.add(resolved).isNewEntry)
+            globalObject->onLoadPlugins.hasNewLoad = true;
+    }
+    if (Bun::hasCompiledModules()) [[unlikely]] {
+        Bun::willResolveImport(globalObject, resolved, referrer);
+        RETURN_IF_EXCEPTION(scope, {});
+#if ENABLE(AOT)
+        if (JSC::AOT::isResolvingImportCallWithoutAttributes(vm)) {
+            Bun::throwIfOnlyTyped(globalObject, resolved, keyString, referrerString, false);
+            RETURN_IF_EXCEPTION(scope, {});
+        }
+#endif
+    }
+    return resolvedKey;
 }
 
 JSC::Identifier StandaloneGlobalObject::moduleLoaderResolve(JSGlobalObject* globalObject, JSModuleLoader* loader, JSValue key, JSValue referrer, RefPtr<JSC::ScriptFetcher> fetcher, bool useImportMap)
@@ -4023,10 +4084,15 @@ JSC::Identifier StandaloneGlobalObject::moduleLoaderResolve(JSGlobalObject* glob
                 auto span = view->span8();
                 size_t canonicalLength = 0;
                 if (const Latin1Character* canonical = Bun__standaloneModuleKey(span.data(), span.size(), &canonicalLength)) {
+                    auto scope = DECLARE_THROW_SCOPE(globalObject->vm());
                     // The graph's spelling is the printed specifier's on POSIX; on Windows it fixes the separator form.
-                    if (canonicalLength == span.size() && !memcmp(canonical, span.data(), canonicalLength))
-                        return Identifier::fromString(globalObject->vm(), string->tryGetValue());
-                    return Identifier::fromString(globalObject->vm(), String({ canonical, canonicalLength }));
+                    bool isCanonical = canonicalLength == span.size() && !memcmp(canonical, span.data(), canonicalLength);
+                    Identifier resolved = isCanonical ? Identifier::fromString(globalObject->vm(), string->tryGetValue()) : Identifier::fromString(globalObject->vm(), String({ canonical, canonicalLength }));
+                    if (Bun::hasCompiledModules()) [[unlikely]] {
+                        Bun::willResolveImport(zigGlobalObject, resolved.string(), referrer);
+                        RETURN_IF_EXCEPTION(scope, {});
+                    }
+                    return resolved;
                 }
             }
         }
@@ -4034,26 +4100,14 @@ JSC::Identifier StandaloneGlobalObject::moduleLoaderResolve(JSGlobalObject* glob
     return GlobalObject::moduleLoaderResolve(globalObject, loader, key, referrer, WTF::move(fetcher), useImportMap);
 }
 
-JSC::JSPromise* GlobalObject::moduleLoaderImportModule(JSGlobalObject* jsGlobalObject,
+JSC::JSPromise* GlobalObject::importModuleWithLoader(Zig::GlobalObject* globalObject,
     JSModuleLoader* loader,
     JSString* moduleNameValue,
-    RefPtr<JSC::ScriptFetchParameters> parameters,
-    const SourceOrigin& sourceOrigin,
-    bool deferred)
+    RefPtr<JSC::ScriptFetchParameters>&& parameters,
+    const SourceOrigin& sourceOrigin)
 {
-    UNUSED_PARAM(deferred);
-    auto* globalObject = static_cast<Zig::GlobalObject*>(jsGlobalObject);
-
     VM& vm = JSC::getVM(globalObject);
     auto scope = DECLARE_THROW_SCOPE(vm);
-
-    {
-        JSC::JSPromise* result = NodeVM::importModule(globalObject, moduleNameValue, parameters, sourceOrigin);
-        RETURN_IF_EXCEPTION(scope, nullptr);
-        if (result) {
-            return result;
-        }
-    }
 
     // import() from code of a disposed Bun.ModuleGraph does not load into the graph's (dropped)
     // registry. Called by the host (a function of the graph it still holds) it rejects. Run by the
@@ -4067,7 +4121,6 @@ JSC::JSPromise* GlobalObject::moduleLoaderImportModule(JSGlobalObject* jsGlobalO
     if (scope.exception()) [[unlikely]]
         return JSC::JSPromise::rejectedPromiseWithCaughtException(globalObject, scope);
 
-    // Not `auto` (GCOwnedDataScope): importModule below can drive moduleLoaderFetch synchronously; see that function for why no scope may be live.
     WTF::String moduleName = moduleNameValue->value(globalObject);
     RETURN_IF_EXCEPTION(scope, nullptr);
 
@@ -4091,17 +4144,27 @@ JSC::JSPromise* GlobalObject::moduleLoaderImportModule(JSGlobalObject* jsGlobalO
     }
 
     auto referrer = JSC::Identifier::fromString(vm, sourceOriginStringHolder);
+    globalObject->onLoadPlugins.isResolvingImportCall = globalObject->onLoadPlugins.hasVirtualModules();
+    globalObject->onResolvePlugins.isResolvingImportCall = true;
     JSC::Identifier key = loader->resolve(globalObject, JSC::Identifier::fromString(vm, moduleName), referrer, nullptr, /* useImportMap */ true);
+    globalObject->onResolvePlugins.isResolvingImportCall = false;
     if (scope.exception()) [[unlikely]]
         return JSC::JSPromise::rejectedPromiseWithCaughtException(globalObject, scope);
 
     if (Bun::hasCompiledModules() && !Bun::moduleGraphOfLoader(globalObject, loader)) [[unlikely]] {
-        Bun::willRequire(globalObject, moduleNameValue, JSC::AOT::LoadByName::Import);
+        Bun::willRequire(globalObject, moduleNameValue, JSC::AOT::LoadKind::Import);
         if (scope.exception()) [[unlikely]]
             return JSC::JSPromise::rejectedPromiseWithCaughtException(globalObject, scope);
+        JSC::AOT::ModuleRequesterScope requesterScope(globalObject, Bun::requesterForUncompiledImportCall(sourceOriginStringHolder));
         JSC::JSPromise* imported = Bun::importCompiledModule(globalObject, key.string(), parameters.get(), referrerAsyncOrder);
         if (scope.exception()) [[unlikely]]
             return JSC::JSPromise::rejectedPromiseWithCaughtException(globalObject, scope);
+#if ENABLE(AOT)
+        if (imported && globalObject->m_lazyTestModuleObject.isInitialized()) [[unlikely]] {
+            Bun::didStartDynamicImport(globalObject, imported, std::exchange(globalObject->onLoadPlugins.keyOfImportCall, {}));
+            RETURN_IF_EXCEPTION(scope, nullptr);
+        }
+#endif
         if (imported)
             return imported;
     }
@@ -4112,7 +4175,41 @@ JSC::JSPromise* GlobalObject::moduleLoaderImportModule(JSGlobalObject* jsGlobalO
     }
 
     ASSERT(result);
+    if (globalObject->m_lazyTestModuleObject.isInitialized()) [[unlikely]] {
+        Bun::didStartDynamicImport(globalObject, result, std::exchange(globalObject->onLoadPlugins.keyOfImportCall, {}));
+        RETURN_IF_EXCEPTION(scope, nullptr);
+    }
     return result;
+}
+
+JSC::JSPromise* GlobalObject::moduleLoaderImportModule(JSGlobalObject* jsGlobalObject,
+    JSModuleLoader* loader,
+    JSString* moduleNameValue,
+    RefPtr<JSC::ScriptFetchParameters> parameters,
+    const SourceOrigin& sourceOrigin,
+    bool deferred)
+{
+    UNUSED_PARAM(deferred);
+    auto* globalObject = static_cast<Zig::GlobalObject*>(jsGlobalObject);
+
+    VM& vm = JSC::getVM(globalObject);
+    auto scope = DECLARE_THROW_SCOPE(vm);
+    Bun::noteImportCallForLint(globalObject);
+
+    {
+        JSC::JSPromise* result = NodeVM::importModule(globalObject, moduleNameValue, parameters, sourceOrigin);
+        RETURN_IF_EXCEPTION(scope, nullptr);
+        if (result) {
+            return result;
+        }
+    }
+
+    if (JSObject* hook = globalObject->diagnosticsHook(Bun::DiagnosticsHook::ModuleImport)) [[unlikely]] {
+        RELEASE_AND_RETURN(scope, Bun::traceImportCall(globalObject, hook, moduleNameValue, sourceOrigin, [&] {
+            return importModuleWithLoader(globalObject, loader, moduleNameValue, WTF::move(parameters), sourceOrigin);
+        }));
+    }
+    RELEASE_AND_RETURN(scope, importModuleWithLoader(globalObject, loader, moduleNameValue, WTF::move(parameters), sourceOrigin));
 }
 
 static JSC::JSPromise* rejectedInternalPromise(JSC::JSGlobalObject* globalObject, JSC::JSValue value)
@@ -4132,7 +4229,7 @@ static JSC::JSPromise* resolvedInternalPromise(JSC::JSGlobalObject* globalObject
 }
 
 JSC::JSPromise* GlobalObject::moduleLoaderFetch(JSGlobalObject* globalObject,
-    JSModuleLoader* loader, JSValue key, const WTF::String&,
+    JSModuleLoader* loader, JSValue key, const WTF::String& referrer,
     RefPtr<JSC::ScriptFetchParameters> parameters, RefPtr<JSC::ScriptFetcher>)
 {
     auto& vm = JSC::getVM(globalObject);
@@ -4141,7 +4238,6 @@ JSC::JSPromise* GlobalObject::moduleLoaderFetch(JSGlobalObject* globalObject,
 
     auto moduleKeyJS = key.toString(globalObject);
     RETURN_IF_EXCEPTION(scope, {});
-    // Not `auto` (GCOwnedDataScope): fetchESMSourceCode can transpile the main entry synchronously and spin the event loop for an async macro, during which IncrementalSweeper asserts no scope is live with entryScope null.
     WTF::String moduleKey = moduleKeyJS->value(globalObject);
     if (scope.exception()) [[unlikely]]
         return rejectedInternalPromise(globalObject, scope.exception()->value());
@@ -4153,12 +4249,9 @@ JSC::JSPromise* GlobalObject::moduleLoaderFetch(JSGlobalObject* globalObject,
     if (Bun::hasCompiledModules() && !Bun::moduleGraphOfLoader(globalObject, loader)) [[unlikely]] {
         // The loader keeps parameters of the type alone for an import() without attributes, and fetches with them where a require() takes over a load in flight.
         bool hasImportAttributes = parameters && (parameters->type() != ScriptFetchParameters::Type::JavaScript || !parameters->attributes().isEmpty());
-        JSC::JSPromise* compiled = Bun::compiledModuleSource(static_cast<Zig::GlobalObject*>(globalObject), moduleKey, hasImportAttributes);
-        if (scope.exception()) [[unlikely]] {
-            JSPromise* rejected = JSPromise::create(vm, globalObject->promiseStructure());
-            rejected->markAsHandled();
-            return rejected->rejectWithCaughtException(vm, scope);
-        }
+        JSC::AOT::ModuleRequesterScope requesterScope(globalObject, Bun::requesterForImporter(referrer));
+        JSC::JSPromise* compiled = Bun::compiledModuleSource(static_cast<Zig::GlobalObject*>(globalObject), moduleKey, hasImportAttributes ? parameters.get() : nullptr, referrer);
+        RETURN_IF_EXCEPTION(scope, nullptr);
         if (compiled)
             return compiled;
     }
@@ -4181,6 +4274,47 @@ JSC::JSPromise* GlobalObject::moduleLoaderFetch(JSGlobalObject* globalObject,
     auto typeAttribute = Bun::toString(typeAttributeString);
     ErrorableResolvedSource res;
 
+    using EntryStatus = JSC::ModuleRegistryEntry::Status;
+    const auto isBeingFetched = [&](JSC::ModuleRegistryEntry* entry) {
+        return !entry->record() && entry->ensureFetchPromise(globalObject)->status() == JSC::JSPromise::Status::Pending;
+    };
+
+    // An onLoad() callback or mock factory run by this fetch can require() a module that imports this one and re-enter the fetch.
+    // JSC treats a New entry as never requested, so mark it Fetching first.
+    auto& plugins = static_cast<Zig::GlobalObject*>(globalObject)->onLoadPlugins;
+    bool runsScript = plugins.hasVirtualModules() || !plugins.isEmpty();
+    JSC::ModuleRegistryEntry* entry = loader->getRegisteredMayBeNull(JSC::Identifier::fromString(vm, moduleKey), parameters ? parameters->type() : ScriptFetchParameters::Type::JavaScript);
+    bool isFirstFetch = entry && entry->status() == EntryStatus::New;
+    if (isFirstFetch && runsScript)
+        entry->setStatus(EntryStatus::Fetching);
+
+    // Throw instead of returning a rejected promise, which would settle the entry's fetch promise for every load waiting on it.
+    // After a throw JSC leaves the entry New and each later importer would refetch, so the first fetch records the error on the entry.
+    const auto didThrow = [&]() -> JSC::JSPromise* {
+        if (!isFirstFetch || entry->status() != (runsScript ? EntryStatus::Fetching : EntryStatus::New) || !isBeingFetched(entry))
+            return nullptr;
+        entry->setStatus(EntryStatus::New);
+        JSC::Exception* exception = scope.exception();
+        if (scope.tryClearException()) {
+            entry->setFetchError(globalObject, exception->value());
+            scope.throwException(globalObject, exception);
+        }
+        return nullptr;
+    };
+
+    // JSC settles the entry's fetch promise with any settled promise returned here, even if a re-entrant fetch already did.
+    // In that case return a promise that never settles. Otherwise put the status back to New, which is what JSC expects.
+    const auto unlessFetchedMeanwhile = [&](JSC::JSPromise* promise) -> JSC::JSPromise* {
+        if (!runsScript || !entry)
+            return promise;
+        if (isBeingFetched(entry)) {
+            if (isFirstFetch && entry->status() == EntryStatus::Fetching)
+                entry->setStatus(EntryStatus::New);
+            return promise;
+        }
+        return promise->status() == JSC::JSPromise::Status::Pending ? promise : JSC::JSPromise::create(vm, globalObject->promiseStructure());
+    };
+
     // require(esm) needs the entire dependency graph to load without yielding
     // to microtasks. The async fetch path goes through the transpiler thread
     // pool; route to the synchronous fetch instead so the returned promise is
@@ -4196,12 +4330,13 @@ JSC::JSPromise* GlobalObject::moduleLoaderFetch(JSGlobalObject* globalObject,
             &moduleKeyBun,
             &source,
             typeAttributeString.isEmpty() ? nullptr : &typeAttribute);
-        RETURN_IF_EXCEPTION(scope, rejectedInternalPromise(globalObject, scope.exception()->value()));
+        if (scope.exception()) [[unlikely]]
+            return didThrow();
         if (auto* promise = dynamicDowncast<JSC::JSPromise>(result))
-            return promise;
+            return unlessFetchedMeanwhile(promise);
         if (result && result.inherits<JSC::JSSourceCode>())
-            return resolvedInternalPromise(globalObject, result);
-        return rejectedInternalPromise(globalObject, result ? result : JSC::jsUndefined());
+            return unlessFetchedMeanwhile(resolvedInternalPromise(globalObject, result));
+        return unlessFetchedMeanwhile(rejectedInternalPromise(globalObject, result ? result : JSC::jsUndefined()));
     }
 
     JSValue result = Bun::fetchESMSourceCodeAsync(
@@ -4213,16 +4348,19 @@ JSC::JSPromise* GlobalObject::moduleLoaderFetch(JSGlobalObject* globalObject,
         &source,
         typeAttributeString.isEmpty() ? nullptr : &typeAttribute);
 
-    RETURN_IF_EXCEPTION(scope, rejectedInternalPromise(globalObject, scope.exception()->value()));
+    if (scope.exception()) [[unlikely]]
+        return didThrow();
     ASSERT(result);
     if (auto* promise = dynamicDowncast<JSC::JSPromise>(result)) {
-        return promise;
+        // JSC doesn't add a registry entry for the module passed to import() until this settles.
+        if (!entry && plugins.loadRoots.contains(moduleKey) && !plugins.moduleMocksBeingLoaded.contains(moduleKey))
+            plugins.loadRootFetches.set(moduleKey, JSC::Strong<JSC::JSObject> { vm, promise });
+        return unlessFetchedMeanwhile(promise);
     }
-    return rejectedInternalPromise(globalObject, result);
+    return unlessFetchedMeanwhile(rejectedInternalPromise(globalObject, result));
 }
 
 extern "C" JSModuleRecord* zig__ModuleInfoDeserialized__toJSModuleRecord(JSGlobalObject*, VM&, JSModuleLoader*, const Identifier&, const SourceCode&, bun_ModuleInfoDeserialized*);
-extern "C" void zig__ModuleInfoDeserialized__deinit(bun_ModuleInfoDeserialized*);
 
 // Synchronous fetch through Bun's loader (embedded modules are bytecode-backed and builtins are in-process, so neither
 // needs the transpiler thread).
@@ -4253,7 +4391,6 @@ static void releaseModuleInfo(Zig::GlobalObject* globalObject, JSSourceCode* jsS
     auto* provider = transpiledModuleProvider(jsSourceCode);
     // Same ownership rule as Bun__analyzeTranspiledModule: a provider shared across globals keeps its module_info.
     if (provider && !Bun::IsolatedModuleCache::canUse(globalObject->vm(), globalObject->bunVM())) {
-        zig__ModuleInfoDeserialized__deinit(provider->m_moduleInfo);
         provider->m_moduleInfo = nullptr;
     }
 }
@@ -4295,7 +4432,7 @@ static JSModuleRecord* createEmbeddedModuleRecord(Zig::GlobalObject* globalObjec
 {
     VM& vm = globalObject->vm();
     if (auto* provider = transpiledModuleProvider(source))
-        return zig__ModuleInfoDeserialized__toJSModuleRecord(globalObject, vm, loader, key, source->sourceCode(), provider->m_moduleInfo);
+        return zig__ModuleInfoDeserialized__toJSModuleRecord(globalObject, vm, loader, key, source->sourceCode(), provider->m_moduleInfo.get());
     uint32_t moduleIndex = PrelinkedModuleGraph::noModule;
     PrelinkedModuleGraph* graph = prelinkedGraphFor(globalObject, key.string(), moduleIndex);
     if (!graph || source->sourceCode().provider()->sourceType() != JSC::SourceProviderSourceType::BunTranspiledModule)
@@ -4671,12 +4808,15 @@ JSC::JSObject* GlobalObject::moduleLoaderCreateImportMetaProperties(JSGlobalObje
 {
     auto* importMeta = Zig::ImportMetaObject::create(globalObject, key);
     importMeta->setModuleGraph(globalObject->vm(), Bun::moduleGraphOfLoader(globalObject, loader));
+    // A module that the loader holds has a record. Only the engine asks without one, for a module of the executable.
+    importMeta->isOfCompiledModule = !record && Bun::hasCompiledModules();
     return importMeta;
 }
 
 extern "C" bool Bun__VM__entryEvaluationStarted(void*);
 extern "C" BunString Bun__VM__entryRootKey(void*);
 extern "C" void Bun__VM__noteEntryEvaluationStarted(void*);
+extern "C" bool Bun__isMainThreadVM();
 
 // A module body is about to run. That means "the entry's graph is linked and executing" only if it is
 // part of the entry root's own evaluation — the root's record is Evaluating (or beyond) from the moment
@@ -4696,6 +4836,8 @@ static void noteModuleEvaluation(Zig::GlobalObject* globalObject, JSModuleLoader
     if (!cyclic || cyclic->status() < JSC::CyclicModuleRecord::Status::Evaluating)
         return;
     Bun__VM__noteEntryEvaluationStarted(bunVM);
+    if (Bun__isMainThreadVM())
+        globalObject->processObject()->openChannelOfClusterWorker(globalObject);
 }
 
 // The body of a compiled module starts without moduleLoaderEvaluate(), so a starting Worker asks after each turn of its event loop.
@@ -4896,34 +5038,12 @@ void GlobalObject::adoptNapiEnvsForTestIsolation(GlobalObject* oldGlobal)
     m_napiEnvs.appendVector(std::exchange(oldGlobal->m_napiEnvs, {}));
 }
 
-void GlobalObject::setNodeWorkerEnvironmentData(JSMap* data) { m_nodeWorkerEnvironmentData.set(vm(), this, data); }
-void GlobalObject::setNodeWorkerStdioPorts(JSObject* ports) { m_nodeWorkerStdioPorts.set(vm(), this, ports); }
-void GlobalObject::setNodeWorkerEntryEvaluatedHook(JSObject* hook)
-{
-    if (hook)
-        m_nodeWorkerEntryEvaluatedHook.set(vm(), this, hook);
-    else
-        m_nodeWorkerEntryEvaluatedHook.clear();
-}
-
 extern "C" void Bun__InspectorConnection__disconnectAllOnExit(Zig::GlobalObject*);
-
-void GlobalObject::setNodeParentPort(WebCore::MessagePort* port)
-{
-    m_nodeParentPort = port;
-}
-
-void GlobalObject::nodeWorkerEntryDidSettle()
-{
-    m_nodeWorkerEntrySettled = true;
-    if (m_nodeParentPort)
-        m_nodeParentPort->entrySettled();
-}
 
 void GlobalObject::prepareForDestruction()
 {
     auto& vm = this->vm();
-    auto* context = m_scriptExecutionContext;
+    auto* context = m_scriptExecutionContext.ptr();
 
     // Whatever was queued before exit began does not resurrect during teardown: process.exit()
     // runs 'exit' handlers and nothing after them (Node), and a worker's stop phase dispatches
@@ -4938,10 +5058,10 @@ void GlobalObject::prepareForDestruction()
     context->markTerminating();
     WebCore::clientData(vm)->deferredWorkTimer.markShuttingDown();
 
-    // WorkerOrWorkletGlobalScope::prepareForDestruction(): stop every ActiveDOMObject (workers are
+    // WorkerOrWorkletGlobalScope::prepareForDestruction(): stop every active object (workers are
     // asked to terminate, ports/channels/sockets close without dispatching) and strip listeners,
     // while script can still run.
-    context->prepareForDestruction();
+    context->prepareForDestruction(this);
 }
 
 void GlobalObject::clearDOMGuardedObjects()
@@ -4969,7 +5089,7 @@ void GlobalObject::forbidExecution()
 
     // WorkerOrWorkletScriptController::forbidExecution() + scheduleExecutionTermination(): no script
     // past this point. executionForbidden is what the native→JS boundary (Bun__JSValue__call,
-    // JSEventListener via isJSExecutionForbidden) and JSC's microtask drain consult; the
+    // event listeners via isJSExecutionForbidden) and JSC's microtask drain consult; the
     // termination request unwinds anything JSC enters internally, which needs the exception
     // object to exist (a main-thread VM never materialized it before this).
     vm.ensureTerminationException();
@@ -5014,12 +5134,32 @@ extern "C" void Zig__GlobalObject__forbidExecution(Zig::GlobalObject* globalObje
     globalObject->forbidExecution();
 }
 
-// `bun test --isolate`: the file that just finished is being retired on a live VM. Its context's
+void GlobalObject::addDerivedRealm(JSC::JSGlobalObject* realm)
+{
+    if (!isBunTest)
+        return;
+    if (m_derivedRealms.size() == m_derivedRealms.capacity())
+        m_derivedRealms.removeAllMatching([](auto& derived) { return !derived; });
+    m_derivedRealms.append(JSC::Weak<JSC::JSGlobalObject>(realm));
+}
+
+static void stopActiveDOMObjectsOfDerivedRealms(Zig::GlobalObject* globalObject)
+{
+    auto& vm = JSC::getVM(globalObject);
+    for (size_t i = 0; i < globalObject->m_derivedRealms.size(); ++i) {
+        JSC::Strong<JSC::JSGlobalObject> derived(vm, globalObject->m_derivedRealms[i].get());
+        if (auto* shadowRealm = dynamicDowncast<Zig::GlobalObject>(derived.get()))
+            shadowRealm->scriptExecutionContext()->prepareForDestruction(shadowRealm);
+    }
+}
+
+// `bun test --isolate`: the file that just finished is being retired on a live VM. Its contexts'
 // workers, ports, channels and sockets are stopped before anything else of the file is swept.
 extern "C" void Zig__GlobalObject__stopActiveDOMObjectsForTestIsolation(Zig::GlobalObject* globalObject)
 {
     Bun::retireWebViewsForTestIsolation(globalObject);
-    globalObject->scriptExecutionContext()->prepareForDestruction();
+    globalObject->scriptExecutionContext()->prepareForDestruction(globalObject);
+    stopActiveDOMObjectsOfDerivedRealms(globalObject);
 }
 
 // `bun test --isolate`: JSC drops microtasks queued against the finished file's realm from here on
@@ -5029,6 +5169,23 @@ extern "C" void Zig__GlobalObject__stopActiveDOMObjectsForTestIsolation(Zig::Glo
 extern "C" void Zig__GlobalObject__retireForTestIsolation(Zig::GlobalObject* globalObject)
 {
     globalObject->setMicrotaskRunnability(JSC::QueuedTaskResult::Discard);
+    // Again, to catch realms that close handlers created since the first pass.
+    stopActiveDOMObjectsOfDerivedRealms(globalObject);
+    for (auto& derived : std::exchange(globalObject->m_derivedRealms, {})) {
+        if (derived)
+            derived->setMicrotaskRunnability(JSC::QueuedTaskResult::Discard);
+    }
+}
+
+// `bun test --isolate=modules`: the global object is kept, but realms the finished file created from it are retired.
+extern "C" void Zig__GlobalObject__retireDerivedRealmsForTestIsolation(Zig::GlobalObject* globalObject)
+{
+    Bun::retireWebViewsForTestIsolation(globalObject);
+    stopActiveDOMObjectsOfDerivedRealms(globalObject);
+    for (auto& derived : std::exchange(globalObject->m_derivedRealms, {})) {
+        if (derived)
+            derived->setMicrotaskRunnability(JSC::QueuedTaskResult::Discard);
+    }
 }
 
 extern "C" bool Bun__JSValue__isFromRetiredTestIsolationRealm(JSC::EncodedJSValue encodedValue)
@@ -5040,14 +5197,13 @@ extern "C" void Zig__GlobalObject__destructOnExit(Zig::GlobalObject* globalObjec
 {
     BUN_BEGIN_REMOVABLE_ENTRY_POINT(Worker, Abort, void)
     auto& vm = JSC::getVM(globalObject);
-    ASSERT(globalObject->scriptExecutionContext()->activeDOMObjectsAreStopped());
+    ASSERT(globalObject->scriptExecutionContext()->isStopped());
     vm.entryScope = nullptr;
     Ref context = *globalObject->scriptExecutionContext();
     Ref<WTF::RunLoop> runLoop = vm.runLoop();
 
     Bun__InspectorConnection__disconnectAllOnExit(globalObject);
-    // Deferred promises / callbacks (DOMGuardedObject) hold JSC::Weak handles and observe the
-    // context; the context outlives ~VM here, so their handles are cleared now, with the heap
+    // Deferred promises (DOMGuardedObject) hold JSC::Weak handles, which are cleared with the heap
     // alive — WebCore's ~WorkerOrWorkletScriptController does the same right before its VM goes.
     globalObject->clearDOMGuardedObjects();
     gcUnprotect(globalObject);
@@ -5055,15 +5211,21 @@ extern "C" void Zig__GlobalObject__destructOnExit(Zig::GlobalObject* globalObjec
 
     destroyVM(vm);
     runLoop->threadWillExit();
-    // `context` is released here, after ~VM: contextDestroyed() reaches observers at a defined
-    // point on this thread instead of from inside a GC destructor.
+    // `context` is released here, after ~VM, instead of from inside a GC destructor.
     BUN_END_REMOVABLE_ENTRY_POINT
+}
+
+// As Node runs its worker bootstrap before user code.
+extern "C" void Bun__loadNodeWorkerThreadsModule(JSC::JSGlobalObject* lexicalGlobalObject)
+{
+    auto* globalObject = defaultGlobalObject(lexicalGlobalObject);
+    BUN_LOAD_INTERNAL_MODULE(globalObject, NodeWorkerThreads, "native:Bindgen:Worker.bind.ts:nodeWorkerConstructor");
 }
 
 extern "C" void WebWorker__teardownJSCVM(Zig::GlobalObject* globalObject)
 {
     auto& vm = JSC::getVM(globalObject);
-    ASSERT(globalObject->scriptExecutionContext()->activeDOMObjectsAreStopped());
+    ASSERT(globalObject->scriptExecutionContext()->isStopped());
     Ref context = *globalObject->scriptExecutionContext();
 
     vm.deleteAllCode(JSC::DeleteAllCodeEffort::PreventCollectionAndDeleteAllCode);
@@ -5079,6 +5241,36 @@ extern "C" void WebWorker__teardownJSCVM(Zig::GlobalObject* globalObject)
 
 const JSC::ClassInfo GlobalObject::s_info = { "GlobalObject"_s, &Base::s_info, &bunGlobalObjectTable, nullptr,
     CREATE_METHOD_TABLE(GlobalObject) };
+
+const JSC::ClassInfo NativeGlobals::s_info = { "NativeGlobals"_s, &Base::s_info, nullptr, nullptr, CREATE_METHOD_TABLE(NativeGlobals) };
+
+bool NativeGlobals::getOwnPropertySlot(JSC::JSObject* object, JSC::JSGlobalObject* lexicalGlobalObject, JSC::PropertyName propertyName, JSC::PropertySlot& slot)
+{
+    if (Base::getOwnPropertySlot(object, lexicalGlobalObject, propertyName, slot))
+        return true;
+
+    const JSC::HashTableValue* entry = bunGlobalObjectTable.entry(propertyName);
+    if (!entry)
+        return false;
+
+    auto& vm = JSC::getVM(lexicalGlobalObject);
+    JSC::JSGlobalObject* globalObject = object->globalObject();
+    char* fields = std::bit_cast<char*>(globalObject);
+    JSValue value;
+    if (entry->attributes() & PropertyAttribute::CellProperty)
+        value = std::bit_cast<JSC::LazyCellProperty*>(fields + entry->lazyCellPropertyOffset())->get(globalObject);
+    else if (entry->attributes() & PropertyAttribute::ClassStructure)
+        value = std::bit_cast<JSC::LazyClassStructure*>(fields + entry->lazyClassStructureOffset())->constructor(globalObject);
+    else if (entry->attributes() & PropertyAttribute::PropertyCallback)
+        value = entry->lazyPropertyCallback()(vm, globalObject);
+    else if (entry->attributes() & PropertyAttribute::Function)
+        value = JSC::JSFunction::create(vm, globalObject, entry->functionLength(), String(propertyName.publicName()), entry->function(), JSC::ImplementationVisibility::Public, entry->intrinsic());
+    if (!value)
+        return false;
+
+    object->putDirect(vm, propertyName, value, PropertyAttribute::DontDelete | PropertyAttribute::ReadOnly);
+    return Base::getOwnPropertySlot(object, lexicalGlobalObject, propertyName, slot);
+}
 
 } // namespace Zig
 

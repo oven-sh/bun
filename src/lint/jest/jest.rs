@@ -24,6 +24,7 @@ use bun_lint_oxlint::codegen::Codegen;
 use bun_lint_oxlint::hash_order::UnresolvedOrder;
 use bun_lint_oxlint::import::{common_js_require, import_entries};
 use bun_lint_oxlint::regex_flags::rust_regex;
+use bun_sort::SortByNumber;
 use smallvec::SmallVec;
 use std::cell::OnceCell;
 
@@ -670,7 +671,7 @@ fn collect_possible_jest_call_node<'a>(
     // A test file has hundreds of calls, so sort plain integer keys instead of calling a comparator.
     let keys = found.calls.iter().enumerate();
     let mut keys: Vec<u128> = keys.map(|(at, it)| it.span.sort_key(0, at)).collect();
-    keys.sort();
+    keys.sort_numbers();
     let mut order: Vec<u32> = keys.iter().map(|&key| key as u32).collect();
     utils::sort::apply_permutation_in_place(&mut found.calls, &mut order);
     found

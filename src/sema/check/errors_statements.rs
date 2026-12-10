@@ -123,9 +123,6 @@ fn parts_outside(range: (u32, u32), mut holes: Vec<(u32, u32)>) -> Vec<(u32, u32
     parts
 }
 
-/// The diagnostics of binder.go. The binder visits every node, whether or not the checker does. 1184 isn't included:
-/// the binder only reports it for `export as namespace`, and wherever it's reported here it comes from the checker
-/// (`reportObviousModifierErrors`).
 pub(super) fn is_binder_diagnostic(code: u32) -> bool {
     matches!(
         code,
@@ -210,8 +207,17 @@ impl Checker<'_, '_> {
 
     /// Marks `start` to `end` as a range `checkSourceFile` never visits. Diagnostics that a pass reports there are
     /// removed.
-    pub(super) fn never_check(&self, start: u32, end: u32) {
-        self.never_checked.borrow_mut().push((start, end));
+    pub(super) fn never_check(&self, file: FileId, start: u32, end: u32) {
+        // Not where a query checks an expression of another file.
+        if self.task.file == Some(file) {
+            self.never_checked.borrow_mut().push((start, end));
+        }
+    }
+
+    /// The ranges of `never_check` in the file that was checked last, where `Files::brings_declarations`. In a build they hold
+    /// the code that it leaves out.
+    pub fn never_checked_ranges(&self) -> &[(u32, u32)] {
+        &self.never_checked_in_last_file
     }
 
     /// `checkStrictModeWithStatement`, `checkStrictModeLabeledStatement`: 1101 1344. The binder visits every node,
@@ -315,6 +321,7 @@ impl Checker<'_, '_> {
         let specifiers = hir.specifier_expressions.iter().copied();
         for specifier in specifiers.chain(required.filter(|e| e.is_some())) {
             self.never_check(
+                file,
                 self.start_of(file, specifier),
                 self.end_of_expr(file, specifier),
             );
@@ -333,7 +340,7 @@ impl Checker<'_, '_> {
         let mut visited = Vec::new();
         self.ranges_visited_by_queries(file, node, &mut visited);
         for (from, to) in parts_outside(range, visited) {
-            self.never_check(from, to);
+            self.never_check(file, from, to);
         }
     }
 
@@ -400,7 +407,20 @@ impl Checker<'_, '_> {
         if let StmtKind::Return(e) = hir[s].kind
             && e.is_some()
         {
-            self.never_check(self.start_of(file, e), hir[s].loc.end);
+            // `checkAndAggregateReturnExpressionTypes` skips the `await`, so a query can visit the
+            // operand alone.
+            let operand = match hir[e].kind {
+                ExprKind::Await(operand)
+                    if (self.enclosing_fn(file, Parent::Stmt(s)))
+                        .is_some_and(|func| hir[func].flags.contains(Flags::ASYNC)) =>
+                {
+                    let start = self.start_of(file, e);
+                    self.never_check(file, start, self.start_of(file, operand));
+                    operand
+                }
+                _ => e,
+            };
+            self.leave_unvisited(file, operand);
         }
         None
     }
@@ -543,7 +563,10 @@ impl Checker<'_, '_> {
         // `checkGrammarForDisallowedTrailingComma`: in a file without syntax errors no other comma can follow the last
         // declaration.
         let end = self.end_of_var_decl_list(file, decls);
-        let comma = skip_trivia(&hir.text, end as usize) as u32;
+        let comma = match hir.text.get(end as usize) {
+            Some(b';') => end,
+            _ => skip_trivia(&hir.text, end as usize) as u32,
+        };
         if hir.text.get(comma as usize) == Some(&b',') {
             return self.early_grammar_error_at((file, comma, comma + 1), 1009, &[]);
         }
@@ -584,7 +607,7 @@ impl Checker<'_, '_> {
         s: StmtId,
         decls: Span<VarDeclId>,
     ) {
-        if !self.check_grammar_modifiers(file, s)
+        if (self.hir(file).stmt_modifiers(s).is_empty() || !self.check_grammar_modifiers(file, s))
             && !self.check_grammar_variable_declaration_list(file, s, decls)
         {
             self.check_grammar_for_disallowed_block_scoped_variable_statement(file, s, decls);
@@ -698,11 +721,32 @@ impl Checker<'_, '_> {
 
     /// `checkAwaitExpression`, before the operand.
     pub(super) fn check_grammar_await_expression(&mut self, file: FileId, e: ExprId) {
+        if self.is_in_body_of_async_function(file, e) {
+            return;
+        }
         let hir = self.hir(file);
         let start = hir[e].pos;
         if is_word_at(&hir.text, start as usize, b"await") {
             let end = |c: &Self| c.end_inside_parentheses(file, e);
             self.check_grammar_await_or_await_using(file, hir.node(e), start, end, true);
+        }
+    }
+
+    /// True if only expressions and statements are between `e` and the body of an `async` function: `await` is always
+    /// allowed there.
+    fn is_in_body_of_async_function(&self, file: FileId, e: ExprId) -> bool {
+        let (hir, bound) = (self.hir(file), self.bound(file));
+        let mut at = bound.parent_of_expr(e);
+        loop {
+            at = match at {
+                Parent::Expr(above) => bound.parent_of_expr(above),
+                Parent::Stmt(above) if above.is_some() => bound.parent_of_stmt(above),
+                Parent::VarInit(declaration) => Parent::Stmt(bound.var_stmt[declaration.idx()]),
+                Parent::Prop(property) => Parent::Expr(bound.prop_owner[property.idx()]),
+                Parent::Case(case) => Parent::Stmt(bound.case_stmt[case.idx()]),
+                Parent::FnBody(function) => return hir[function].flags.contains(Flags::ASYNC),
+                _ => return false,
+            };
         }
     }
 
@@ -797,7 +841,7 @@ impl Checker<'_, '_> {
     pub(super) fn is_effective_external_module(&self, file: FileId) -> bool {
         let (module, kind) = (self.files().module(file), self.module_options(file).module);
         // `isCommonJSContainingModuleKind`
-        module.hir.has_module_syntax
+        module.facts.has_module_syntax
             || (kind == ModuleKind::CommonJs || kind.is_node()) && module.is_commonjs()
     }
 
@@ -957,11 +1001,20 @@ impl Checker<'_, '_> {
     /// diagnostics are kept. Runs after all passes.
     pub(super) fn remove_diagnostics_in_unchecked_ranges(&mut self, file: FileId) {
         let hir = self.hir(file);
+        // Whether something has resolved the type node depends on which files were checked before.
+        let is_unvisited = |start| {
+            let mut nodes = self.unvisited_type_nodes.iter();
+            nodes.any(|&node| (hir[node].pos..hir[node].end).contains(&start))
+        };
+        if (self.reported.iter()).any(|d| d.file == file && is_unvisited(d.start)) {
+            self.discard_task_unless_it_sees_earlier_visits(file);
+        }
         let discarded = self.ranges_checked_discarding(file);
         let never_checked = [&self.never_checked.borrow()[..], &discarded[..]].concat();
+        let mut drops_discarded = false;
         if !never_checked.is_empty() {
             self.reported.retain(|d| {
-                d.file != file
+                let is_kept = d.file != file
                     || !(never_checked.iter()).any(|&(from, to)| (from..to).contains(&d.start))
                     || d.by_emit
                     || d.by_another_node
@@ -976,8 +1029,14 @@ impl Checker<'_, '_> {
                             parsed.kind,
                             DiagnosticKind::Grammar | DiagnosticKind::Checker
                         ) && (parsed.start, parsed.code) == (d.start, d.code)
-                    })
+                    });
+                drops_discarded |=
+                    !is_kept && (discarded.iter()).any(|&(from, to)| (from..to).contains(&d.start));
+                is_kept
             });
+        }
+        if drops_discarded {
+            self.discard_task_unless_first();
         }
     }
 

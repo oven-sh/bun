@@ -20,19 +20,15 @@ enum class JSPromiseRejectionOperation : unsigned;
 } // namespace JSC
 
 namespace WebCore {
-class MessagePort;
 class ScriptExecutionContext;
 class DOMGuardedObject;
 class EventLoopTask;
 class DOMWrapperWorld;
-class GlobalEventScope;
-class SubtleCrypto;
-class EventTarget;
-class Performance;
 class JSBuiltinInternalFunctions;
 } // namespace WebCore
 
 namespace Bun {
+class SharedEnvStore;
 class InternalModuleRegistry;
 class HandleScopeImpl;
 class JSNextTickQueue;
@@ -68,6 +64,7 @@ struct node_module;
 #include "BunMarkdownTagStrings.h"
 #include "BunGlobalScope.h"
 #include "RejectedPromiseQueue.h"
+#include "DiagnosticsHook.h"
 #include <js_native_api.h>
 #include <node_api.h>
 #include "Bindgen/AdditionsToGlobalObject.h"
@@ -82,9 +79,6 @@ class JSMockFunction;
 }
 
 namespace WebCore {
-class GlobalEventScope;
-class SubtleCrypto;
-class EventTarget;
 }
 
 extern "C" void Bun__reportError(JSC::JSGlobalObject*, JSC::EncodedJSValue);
@@ -92,16 +86,11 @@ extern "C" void Bun__reportUnhandledError(JSC::JSGlobalObject*, JSC::EncodedJSVa
 
 extern "C" bool Bun__VirtualMachine__isShuttingDown(void* /* BunVM */);
 
-#if OS(WINDOWS)
-#include <uv.h>
-extern "C" uv_loop_t* Bun__ZigGlobalObject__uvLoop(void* /* BunVM */);
-#endif
-
 namespace Zig {
 
 class JSCStackTrace;
 
-using DOMGuardedObjectSet = UncheckedKeyHashSet<WebCore::DOMGuardedObject*>;
+using DOMGuardedObjectSet = HashSet<WebCore::DOMGuardedObject*>;
 
 class GlobalObject : public Bun::GlobalScope {
     using Base = Bun::GlobalScope;
@@ -173,6 +162,7 @@ public:
         return structure;
     }
     void didCreateDOMStructure(JSC::Structure*);
+    void didCreateDOMConstructor(JSC::JSObject*);
     const WebCore::DOMConstructors& constructors() const
     {
         ASSERT(!Thread::mayBeGCThread());
@@ -212,7 +202,6 @@ public:
 
     static ScriptExecutionStatus scriptExecutionStatus(JSGlobalObject*, JSObject*);
     static void promiseRejectionTracker(JSGlobalObject*, JSC::JSPromise*, JSC::JSPromiseRejectionOperation);
-    void setConsole(void* console);
     JSC::Structure* FFIFunctionStructure() const { return m_JSFFIFunctionStructure.getInitializedOnMainThread(this); }
     JSC::Structure* NapiClassStructure() const { return m_NapiClassStructure.getInitializedOnMainThread(this); }
 
@@ -273,7 +262,6 @@ public:
     JSC::JSFunction* modulePrototypeUnderscoreCompileFunction() const { return m_modulePrototypeUnderscoreCompileFunction.getInitializedOnMainThread(this); }
     JSC::JSFunction* requireESMFromHijackedExtension() const { return m_commonJSRequireESMFromHijackedExtensionFunction.getInitializedOnMainThread(this); }
 
-    Structure* NodeVMGlobalObjectStructure() const { return m_cachedNodeVMGlobalObjectStructure.getInitializedOnMainThread(this); }
     JSObject* lazyTestModuleObject() const { return m_lazyTestModuleObject.getInitializedOnMainThread(this); }
     Structure* CommonJSModuleObjectStructure() const { return m_commonJSModuleObjectStructure.getInitializedOnMainThread(this); }
     Structure* JSSocketAddressDTOStructure() const { return m_JSSocketAddressDTOStructure.getInitializedOnMainThread(this); }
@@ -287,8 +275,6 @@ public:
     Structure* AsyncContextFrameStructure() const { return m_asyncBoundFunctionStructure.getInitializedOnMainThread(this); }
 
     JSWeakMap* vmModuleContextMap() const { return m_vmModuleContextMap.getInitializedOnMainThread(this); }
-    // Maps a JSSourceCode to the value its synthetic module exports (ObjectModule.cpp).
-    JSWeakMap* moduleSourceValueMap() const { return m_moduleSourceValueMap.getInitializedOnMainThread(this); }
 
     // Made with the first Bun.ModuleGraph (ModuleGraph.cpp).
     bool hasModuleGraphs() const { return !!m_moduleGraphs; }
@@ -308,12 +294,9 @@ public:
 
     bool hasProcessObject() const { return m_processObject.isInitialized(); }
 
-    RefPtr<WebCore::Performance> performance();
-    WebCore::Performance* existingPerformance() const { return m_performance.get(); }
-
     // VM teardown, in order: forbidExecution() (clear microtasks and module caches, forbid script,
     // request termination) -> prepareForDestruction() (fence cross-thread producers, stop every
-    // ActiveDOMObject, strip listeners) -> the caller's own sweeps and child joins.
+    // active object, strip listeners) -> the caller's own sweeps and child joins.
     void prepareForDestruction();
     void forbidExecution();
 
@@ -325,23 +308,12 @@ public:
     uint8_t drainMicrotasks();
 
     void handleRejectedPromises();
+    size_t holdRejectedPromises() { return m_aboutToBeNotifiedRejectedPromises.hold(this); }
+    void releaseRejectedPromises(size_t mark) { m_aboutToBeNotifiedRejectedPromises.release(this, mark); }
     ALWAYS_INLINE void* bunVM() const { return m_bunVM; }
-#if OS(WINDOWS)
-    uv_loop_t* uvLoop() const
-    {
-        return Bun__ZigGlobalObject__uvLoop(m_bunVM);
-    }
-#endif
     bool isThreadLocalDefaultGlobalObject = false;
 
     JSObject* subtleCrypto() { return m_subtleCryptoObject.getInitializedOnMainThread(this); }
-
-    WebCore::EventTarget& eventTarget();
-
-    WebCore::ScriptExecutionContext* m_scriptExecutionContext;
-    Ref<Bun::GlobalEventScope> globalEventScope;
-    RefPtr<WebCore::MessagePort> m_nodeParentPort;
-    bool m_nodeWorkerEntrySettled { false };
 
     void resetOnEachMicrotaskTick();
 
@@ -363,6 +335,11 @@ public:
     {
         return m_nativeModuleDefaults[static_cast<size_t>(slot)];
     }
+
+    using DiagnosticsHooksArray = std::array<WriteBarrier<JSObject>, static_cast<size_t>(Bun::DiagnosticsHook::Count)>;
+    // Null while nobody is subscribed.
+    JSObject* diagnosticsHook(Bun::DiagnosticsHook hook) const { return m_diagnosticsHooks[static_cast<size_t>(hook)].get(); }
+    void setDiagnosticsHook(Bun::DiagnosticsHook hook, JSObject* function) { m_diagnosticsHooks[static_cast<size_t>(hook)].setMayBeNull(vm(), this, function); }
 
     // Macro for doing something with each member of GlobalObject that has to be visited by the
     // garbage collector. To use, define a macro taking three arguments (visibility, type, and
@@ -422,6 +399,7 @@ public:
     /* WriteBarrier<Unknown> m_JSBunDebuggerValue; */                                                        \
     V(private, ThenablesArray, m_thenables)                                                                  \
     V(private, NativeModuleDefaultsArray, m_nativeModuleDefaults)                                            \
+    V(private, DiagnosticsHooksArray, m_diagnosticsHooks)                                                    \
                                                                                                              \
     /* Error.prepareStackTrace */                                                                            \
     V(public, WriteBarrier<JSC::Unknown>, m_errorConstructorPrepareStackTraceValue)                          \
@@ -431,15 +409,8 @@ public:
     /* handle scope, as the NAPI function may move them off the stack, and they would then be collected. */  \
     V(public, JSC::WriteBarrier<Bun::HandleScopeImpl>, m_currentHandleScopeImpl)                             \
                                                                                                              \
-    /* Supports getEnvironmentData() and setEnvironmentData(), and is cloned into newly-created */           \
-    /* Workers. Initialized in createNodeWorkerThreadsBinding. */                                            \
-    V(private, WriteBarrier<JSMap>, m_nodeWorkerEnvironmentData)                                             \
-    /* setupMainThreadPort's drain callback; run once by WebWorker__entrySettled */                          \
-    /* after entry-module evaluation. Stored here (not on globalThis) so user code can't clobber it. */      \
-    V(private, WriteBarrier<JSObject>, m_nodeWorkerEntryEvaluatedHook)                                       \
-    /* node:worker_threads worker: { stdin?, stdout, stderr } MessagePorts from the parent Worker; */        \
-    /* process.stdin/stdout/stderr are built over these lazily (BunProcess.cpp constructStd*). */            \
-    V(private, WriteBarrier<JSObject>, m_nodeWorkerStdioPorts)                                               \
+    /* src/jsc/webcore/GlobalScope.rs creates it. */                                                         \
+    V(public, WriteBarrier<JSObject>, m_globalScope)                                                         \
     V(private, LazyPropertyOfGlobalObject<Structure>, m_moduleGraphFrameStructure)                           \
                                                                                                              \
     /* The original, unmodified Error.prepareStackTrace. */                                                  \
@@ -513,7 +484,6 @@ public:
     V(public, LazyClassStructure, m_JSMIMETypeClassStructure)                                                \
                                                                                                              \
     V(public, LazyClassStructure, m_JSConnectionsListClassStructure)                                         \
-    V(public, LazyClassStructure, m_JSHTTPParserClassStructure)                                              \
                                                                                                              \
     V(private, LazyPropertyOfGlobalObject<Structure>, m_jsonlParseResultStructure)                           \
     V(private, LazyPropertyOfGlobalObject<Structure>, m_pendingVirtualModuleResultStructure)                 \
@@ -530,14 +500,12 @@ public:
     V(public, LazyPropertyOfGlobalObject<Structure>, m_JSBufferSubclassStructure)                            \
     V(private, LazyPropertyOfGlobalObject<Structure>, m_JSResizableOrGrowableSharedBufferSubclassStructure)  \
     V(private, LazyPropertyOfGlobalObject<JSWeakMap>, m_vmModuleContextMap)                                  \
-    V(private, LazyPropertyOfGlobalObject<JSWeakMap>, m_moduleSourceValueMap)                                \
     V(private, WriteBarrier<JSObject>, m_lazyRequireCacheObject)                                             \
     V(public, LazyPropertyOfGlobalObject<Bun::JSCommonJSExtensions>, m_lazyRequireExtensionsObject)          \
     V(private, LazyPropertyOfGlobalObject<JSObject>, m_lazyTestModuleObject)                                 \
     V(public, LazyPropertyOfGlobalObject<JSObject>, m_testMatcherUtilsObject)                                \
     /* Bun::LintHost, for the JavaScript plugins of `bun lint` */                                            \
     V(public, LazyPropertyOfGlobalObject<JSObject>, m_lintHost)                                              \
-    V(public, LazyPropertyOfGlobalObject<Structure>, m_cachedNodeVMGlobalObjectStructure)                    \
     V(private, LazyPropertyOfGlobalObject<Structure>, m_commonJSModuleObjectStructure)                       \
     V(private, LazyPropertyOfGlobalObject<Structure>, m_JSSocketAddressDTOStructure)                         \
     V(private, LazyPropertyOfGlobalObject<Structure>, m_JSReactElementStructure)                             \
@@ -623,16 +591,9 @@ public:
 
     JSFunction* nativeMicrotaskTrampoline() const { return m_nativeMicrotaskTrampoline.getInitializedOnMainThread(this); }
 
-    String agentClusterID() const;
-    static String defaultAgentClusterID();
-
     BunPlugin::OnLoad onLoadPlugins {};
     BunPlugin::OnResolve onResolvePlugins {};
 
-    // This increases the cache hit rate for JSC::VM's SourceProvider cache
-    // It also avoids an extra allocation for the SourceProvider
-    // The key is a pointer to the source code
-    WTF::UncheckedKeyHashMap<uintptr_t, Ref<JSC::SourceProvider>> sourceProviderMap;
     size_t reloadCount = 0;
 
     void reload();
@@ -651,42 +612,24 @@ public:
     JSObject* cryptoObject() const { return m_cryptoObject.getInitializedOnMainThread(this); }
     JSObject* JSDOMFileConstructor() const { return m_JSDOMFileConstructor.getInitializedOnMainThread(this); }
 
-    JSMap* nodeWorkerEnvironmentData() { return m_nodeWorkerEnvironmentData.get(); }
-    JSObject* nodeWorkerStdioPorts() { return m_nodeWorkerStdioPorts.get(); }
-    void setNodeWorkerStdioPorts(JSObject* ports);
-    void setNodeWorkerEnvironmentData(JSMap* data);
-    // node:worker_threads parentPort — the transferred MessagePort entangled with the parent
-    // Worker's public port. Messages it dispatches are mirrored onto globalEventScope so the
-    // Web Worker style (`self.onmessage` / global addEventListener) keeps working under a node Worker.
-    void setNodeParentPort(WebCore::MessagePort*);
-    WebCore::MessagePort* nodeParentPort() const { return m_nodeParentPort.get(); }
-    // A node worker's parentPort delivers nothing until the entry module has evaluated (node's
-    // ordering; a message must not run — or throw — while the entry that handles it is loading).
-    bool nodeWorkerEntrySettled() const { return m_nodeWorkerEntrySettled; }
-    void nodeWorkerEntryDidSettle();
-    JSObject* nodeWorkerEntryEvaluatedHook() { return m_nodeWorkerEntryEvaluatedHook.get(); }
-    void setNodeWorkerEntryEvaluatedHook(JSObject* hook);
-
     Bun::MarkdownTagStrings& markdownTagStrings() { return m_markdownTagStrings; }
 
     void finishCreation(JSC::VM&);
 
 private:
     void addBuiltinGlobals(JSC::VM&);
+    static JSC::JSPromise* importModuleWithLoader(GlobalObject*, JSC::JSModuleLoader*, JSC::JSString* moduleNameValue, RefPtr<JSC::ScriptFetchParameters>&&, const JSC::SourceOrigin&);
 
     friend class WebCore::JSBuiltinInternalFunctions;
     JSC::WriteBarrier<JSC::Structure> m_domStructures[static_cast<size_t>(WebCore::DOMStructureSlot::Count)];
     Lock m_gcLock;
     Ref<WebCore::DOMWrapperWorld> m_world;
-    RefPtr<WebCore::Performance> m_performance { nullptr };
 
 public:
     // De-optimization once `require("module")._resolveFilename` is written to
     bool hasOverriddenModuleResolveFilenameFunction = false;
     // De-optimization once `require("module").wrapper` or `require("module").wrap` is written to
     bool hasOverriddenModuleWrapper = false;
-    // De-optimization once `require("module").runMain` is written to
-    bool hasOverriddenModuleRunMain = false;
 
     // node:crypto deprecation warnings are emitted at most once per realm, like Node, whose
     // flags live in per-realm module state (lib/internal/crypto/keys.js). They must not be
@@ -711,15 +654,23 @@ public:
     napi_env makeNapiEnvForFFI();
     void adoptNapiEnvsForTestIsolation(GlobalObject* oldGlobal);
 
+    // Once this thread joins a `worker_threads` SHARE_ENV tree, every thread of which holds the same store.
+    RefPtr<Bun::SharedEnvStore> m_sharedEnvStore;
+
+    // `bun test` only. ShadowRealm and node:vm realms created while this was the thread's global, so --isolate can retire them with it.
+    WTF::Vector<JSC::Weak<JSC::JSGlobalObject>> m_derivedRealms;
+    void addDerivedRealm(JSC::JSGlobalObject*);
+
 private:
     DOMGuardedObjectSet m_guardedObjects WTF_GUARDED_BY_LOCK(m_gcLock);
-    WebCore::SubtleCrypto* m_subtleCrypto = nullptr;
 
     // Promises rejected while they had no handler, awaiting handleRejectedPromises()
     // after the microtask drain, each with whose rejection it is as decided when it
     // happened: a Bun.ModuleGraph, or null for the global object's own code.
     // Guarded by cellLock() (visited on the GC thread).
     Bun::RejectedPromiseQueue m_aboutToBeNotifiedRejectedPromises;
+
+    const Ref<WebCore::ScriptExecutionContext> m_scriptExecutionContext;
 };
 
 class EvalGlobalObject : public GlobalObject {
@@ -829,7 +780,5 @@ extern "C" JSC::EncodedJSValue ZigGlobalObject__readableStreamToText(Zig::Global
 extern "C" JSC::EncodedJSValue ZigGlobalObject__readableStreamToArrayBuffer(Zig::GlobalObject* globalObject, JSC::EncodedJSValue readableStreamValue);
 extern "C" JSC::EncodedJSValue ZigGlobalObject__readableStreamToBytes(Zig::GlobalObject* globalObject, JSC::EncodedJSValue readableStreamValue);
 extern "C" JSC::EncodedJSValue ZigGlobalObject__readableStreamToJSON(Zig::GlobalObject* globalObject, JSC::EncodedJSValue readableStreamValue);
-extern "C" JSC::EncodedJSValue ZigGlobalObject__readableStreamToJSONSource(Zig::GlobalObject* globalObject, JSC::EncodedJSValue readableStreamValue);
-extern "C" JSC::EncodedJSValue ZigGlobalObject__readableStreamToBlob(Zig::GlobalObject* globalObject, JSC::EncodedJSValue readableStreamValue);
 
 #endif

@@ -4,19 +4,17 @@ import { existsSync } from "node:fs";
 import { join } from "node:path";
 
 import { resolveConfig, type Config, type PartialConfig, type Toolchain } from "../../scripts/build/config.ts";
-import { mimalloc } from "../../scripts/build/deps/mimalloc.ts";
 import { webkit } from "../../scripts/build/deps/webkit.ts";
 import { fetchCliPath } from "../../scripts/build/fetch-cli.ts";
 import {
   computeDepFlags,
   computeFlags,
   computeHardeningFlags,
+  extraFlagsFor,
+  fileOverrides,
   hardeningFlags,
-  safeStackDependencies,
-  safeStackFlags,
 } from "../../scripts/build/flags.ts";
 import { cargoBuildInvocation } from "../../scripts/build/rust.ts";
-import type { DirectBuild } from "../../scripts/build/source.ts";
 
 function mockToolchain(overrides: Partial<Toolchain> = {}): Toolchain {
   return {
@@ -80,9 +78,6 @@ function everyFlagOf(cfg: Config) {
     dependencyCxx: dependencies.cxxflags,
     link: own.ldflags,
     rust: cargoBuildInvocation(cfg).env.CARGO_ENCODED_RUSTFLAGS.split("\x1f"),
-    allocator: Object.entries((mimalloc.build(cfg) as DirectBuild).defines ?? {}).map(
-      ([name, value]) => name + "=" + value,
-    ),
   };
 }
 
@@ -102,25 +97,16 @@ const compilerFlags = [
   "-DBUN_HARDENED=1",
   "-DENABLE_AOT_POSITION_INDEPENDENT_IMAGE=1",
 ];
-const namesAllocatorReads = (cfg: Config) =>
-  everyFlagOf(cfg)
-    .allocator.find(define => define.startsWith("MI_GETENV_ALLOWED="))
-    ?.slice("MI_GETENV_ALLOWED=".length)
-    .split(",");
 // Written out a second time on purpose: a name that prints, writes a file or changes what is checked does not get in by one edit.
 const namesOfSizesAndPace = [
   "mimalloc_allow_thp",
   "mimalloc_arena_eager_commit",
   "mimalloc_arena_purge_mult",
   "mimalloc_arena_reserve",
-  "mimalloc_generic_collect",
   "mimalloc_minimal_purge_size",
-  "mimalloc_page_full_retain",
   "mimalloc_purge_decommits",
   "mimalloc_purge_delay",
   "mimalloc_purge_holes",
-  "mimalloc_purge_holes_eager_zero",
-  "mimalloc_purge_holes_full_every",
   "mimalloc_purge_holes_large_floor",
   "mimalloc_purge_holes_large_floor_epochs",
   "mimalloc_purge_holes_min_interval",
@@ -148,8 +134,12 @@ test("--hardened=on gives every C and C++ source, every crate and the link its m
   }
   expect(flags.rust).toEqual(expect.arrayContaining(rustFlags));
   expect(flags.link).toEqual(expect.arrayContaining(linkFlags));
-  expect(flags.allocator).toContain("MI_SECURE=1");
-  expect(namesAllocatorReads(cfg)).toEqual(namesOfSizesAndPace);
+});
+
+test("the allocator reads only sizes and pace from a locked environment", async () => {
+  const source = await Bun.file(new URL("../../src/malloc/options.rs", import.meta.url)).text();
+  const [, table] = /const ALLOWED_IN_LOCKED_ENVIRONMENT: [^=]*= &\[([^\]]*)\]/.exec(source)!;
+  expect(table.match(/\w+/g)).toEqual(namesOfSizesAndPace as RegExpMatchArray);
 });
 
 test("a build without --hardened has none of them", () => {
@@ -158,9 +148,8 @@ test("a build without --hardened has none of them", () => {
   const flags = everyFlagOf(cfg);
   expect(computeHardeningFlags(cfg)).toEqual([]);
   const all = Object.values(flags).flat();
-  for (const flag of [...compilerFlags, ...rustFlags, ...linkFlags, "MI_SECURE=1"]) expect(all).not.toContain(flag);
+  for (const flag of [...compilerFlags, ...rustFlags, ...linkFlags]) expect(all).not.toContain(flag);
   expect(flags.c).toContain("-fno-stack-protector");
-  expect(namesAllocatorReads(cfg)).toBeUndefined();
 });
 
 test("only --require-mdwe=off lets a hardened build's executables start on a kernel without PR_SET_MDWE", () => {
@@ -177,15 +166,12 @@ test("only --lock-environment=off lets tests steer a hardened build by the envir
   const locked = linuxConfig({ hardened: true }, String(dir));
   expect(everyFlagOf(locked).rust).toContain("--cfg=bun_locked_environment");
   expect(everyFlagOf(locked).cxx).toContain("-DBUN_LOCKED_ENVIRONMENT=1");
-  // What the first compiles calls a function of each of the other two.
-  expect(namesAllocatorReads(locked)).toEqual(namesOfSizesAndPace);
   for (const cfg of [
     linuxConfig({ hardened: true, lockEnvironment: false }, String(dir)),
     linuxConfig({}, String(dir)),
   ]) {
     expect(everyFlagOf(cfg).rust).not.toContain("--cfg=bun_locked_environment");
     expect(everyFlagOf(cfg).cxx).not.toContain("-DBUN_LOCKED_ENVIRONMENT=1");
-    expect(namesAllocatorReads(cfg)).toBeUndefined();
   }
   expect(() => linuxConfig({ lockEnvironment: true }, String(dir))).toThrow(
     "lockEnvironment=true requires hardened=true",
@@ -241,9 +227,8 @@ test("a hardened build fails by a sentence where the prebuilt WebKit was compile
   const asked = (partial: PartialConfig) =>
     webkit.provides(linuxConfig({ webkit: "prebuilt", ...partial }, String(dir))).requireDefined;
   const symbols = ["JSC__AOT__mapsGuardedPages", "JSC__AOT__startsOnlyWhereItsFileCanBeRead"];
-  expect(asked({ hardened: true, aot: true })).toEqual({ lib: "lib/libJavaScriptCore.a", symbols });
-  expect(asked({ hardened: true, aot: false, lto: true })).toBeUndefined();
-  expect(asked({ aot: true })).toBeUndefined();
+  expect(asked({ hardened: true })).toEqual({ lib: "lib/libJavaScriptCore.a", symbols });
+  expect(asked({})).toBeUndefined();
 
   async function check(lib: string) {
     const stamp = join(String(dir), lib + ".stamp");
@@ -274,6 +259,20 @@ test("_FORTIFY_SOURCE is left out where nothing is optimized or ASan checks the 
   }
 });
 
+// -mtune keeps the fortified wrappers out of line. WebKit's .github/scripts/lanes.mjs leaves it out too.
+test("a build for arm64 names no processor to tune for, hardened or not", () => {
+  using dir = tempDir("build-hardened-flags-tune", {});
+  const tunes = (cfg: Config) =>
+    Object.values(everyFlagOf(cfg)).flatMap(list => list.filter(flag => /^-(mtune|Ztune-cpu)=/.test(flag)));
+  const hardened = linuxConfig({ hardened: true, arch: "aarch64" }, String(dir));
+  expect(tunes(hardened)).toEqual([]);
+  for (const list of [everyFlagOf(hardened).c, everyFlagOf(hardened).dependencyCxx]) {
+    expect(list).toContain("-D_FORTIFY_SOURCE=2");
+    expect(list).toContain("-march=armv8-a+crc");
+  }
+  expect(tunes(linuxConfig({ arch: "aarch64" }, String(dir)))).toEqual([]);
+});
+
 test("--hardened=on is refused where nothing can be hardened", () => {
   using dir = tempDir("build-hardened-flags-refused", {});
   for (const partial of [
@@ -293,23 +292,29 @@ test("--hardened=on strips with llvm-strip, which keeps PT_GNU_RELRO, or not at 
   expect(linuxConfig({}, String(dir), mockToolchain({ llvmStrip: undefined })).strip).toEndWith("strip");
 });
 
-const librariesThatCallBackIntoJavaScript = ["boringssl", "cares", "lsquic", "lsqpack", "sqlite", "tinycc"];
-
-test("the libraries that never call back into JavaScript keep their arrays on a second stack", () => {
+test("the kernels of Brotli, DEFLATE and zstd, which never call back into JavaScript, keep their arrays on a second stack", () => {
   using dir = tempDir("build-hardened-flags-safe-stack", {});
   const on = linuxConfig({ hardened: true }, String(dir));
   const off = linuxConfig({}, String(dir));
-  expect(safeStackDependencies).toContain("zlib");
-  for (const name of safeStackDependencies) {
-    expect(safeStackFlags(on, name)).toEqual(["-fsanitize=safe-stack"]);
-    expect(safeStackFlags(off, name)).toEqual([]);
-  }
-  for (const name of [...librariesThatCallBackIntoJavaScript, "mimalloc", "WebKit"])
-    expect(safeStackFlags(on, name)).toEqual([]);
-  expect(everyFlagOf(on).cxx).toContain("-DBUN_SAFE_STACK=1");
-  expect(everyFlagOf(on).dependencyC).not.toContain("-fsanitize=safe-stack");
-  expect(Object.values(everyFlagOf(off)).flat()).not.toContain("-DBUN_SAFE_STACK=1");
   const withAddressSanitizer = linuxConfig({ hardened: true, asan: true }, String(dir));
-  expect(safeStackFlags(withAddressSanitizer, "zlib")).toEqual([]);
+  const filesWithIt = (cfg: Config) => [
+    ...new Set(
+      fileOverrides.map(it => it.file).filter(file => extraFlagsFor(cfg, file).includes("-fsanitize=safe-stack")),
+    ),
+  ];
+  expect(filesWithIt(on)).toEqual([
+    "src/jsc/bindings/highway_brotli_quick.cpp",
+    "src/jsc/bindings/highway_inflate.cpp",
+    "src/jsc/bindings/highway_deflate.cpp",
+    "src/jsc/bindings/highway_zstd_stages.cpp",
+    "src/jsc/bindings/highway_zstd.cpp",
+    "src/jsc/bindings/highway_zstd_ladder.cpp",
+  ]);
+  expect(filesWithIt({ ...on, debug: true })).toEqual(filesWithIt(on));
+  expect(filesWithIt(off)).toEqual([]);
+  expect(filesWithIt(withAddressSanitizer)).toEqual([]);
+  expect(everyFlagOf(on).cxx).toContain("-DBUN_SAFE_STACK=1");
+  expect(Object.values(everyFlagOf(on)).flat()).not.toContain("-fsanitize=safe-stack");
+  expect(Object.values(everyFlagOf(off)).flat()).not.toContain("-DBUN_SAFE_STACK=1");
   expect(everyFlagOf(withAddressSanitizer).cxx).not.toContain("-DBUN_SAFE_STACK=1");
 });

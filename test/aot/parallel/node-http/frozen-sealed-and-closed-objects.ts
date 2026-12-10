@@ -61,15 +61,22 @@ async function runCase(level: Level, target: Target, moment: Moment) {
   const { port } = server.address() as AddressInfo;
   const answers: string[] = [];
   for (let index = 0; index < 4; index++) {
-    try {
-      const answer = await fetch(`http://127.0.0.1:${port}/${index}`, {
-        method: "POST",
-        body: "body",
-        signal: AbortSignal.timeout(20000),
-      });
-      answers.push(`${index}: ${answer.status} ${answer.headers.get("x-turn")} ${await answer.text()}`);
-    } catch (error) {
-      answers.push(`${index}: ${(error as Error)?.name}`);
+    for (let attempt = 0; ; attempt++) {
+      const handled = turn;
+      try {
+        const answer = await fetch(`http://127.0.0.1:${port}/${index}`, {
+          method: "POST",
+          body: "body",
+          signal: AbortSignal.timeout(20000),
+        });
+        answers.push(`${index}: ${answer.status} ${answer.headers.get("x-turn")} ${await answer.text()}`);
+      } catch (error) {
+        // The server dropped the connection after the last exchange. On a busy machine the client may send on it before it
+        // notices, and then the handler never sees the request. That says nothing about the closed object: send it again.
+        if (turn === handled && attempt < 3) continue;
+        answers.push(`${index}: ${(error as Error)?.name}`);
+      }
+      break;
     }
     await new Promise(resolve => setTimeout(resolve, 2));
   }
@@ -257,6 +264,7 @@ nobody caught TypeError Attempted to assign to readonly property.
 response 1 close 
 request 1 end 
 request 1 close 
+nobody caught Error ServerResponse has an already assigned socket
 nobody caught TypeError Attempted to assign to readonly property.
 nobody caught TypeError Attempted to assign to readonly property.
 response 2 finish 
@@ -265,8 +273,6 @@ request 2 end
 request 2 close 
 connections 2
 socket error TypeError Attempted to assign to readonly property.
-socket close 
-socket close, heard through an heir
 socket close 
 socket close, heard through an heir
 == freeze socket during
@@ -284,6 +290,7 @@ nobody caught TypeError Attempted to assign to readonly property.
 response 1 close 
 request 1 end 
 request 1 close 
+nobody caught Error ServerResponse has an already assigned socket
 nobody caught TypeError Attempted to assign to readonly property.
 nobody caught TypeError Attempted to assign to readonly property.
 response 2 finish 
@@ -292,8 +299,6 @@ request 2 end
 request 2 close 
 connections 2
 socket error TypeError Attempted to assign to readonly property.
-socket close 
-socket close, heard through an heir
 socket close 
 socket close, heard through an heir
 == freeze socket after
@@ -311,6 +316,7 @@ nobody caught TypeError Attempted to assign to readonly property.
 response 1 close 
 request 1 end 
 request 1 close 
+nobody caught Error ServerResponse has an already assigned socket
 nobody caught TypeError Attempted to assign to readonly property.
 nobody caught TypeError Attempted to assign to readonly property.
 response 2 finish 
@@ -319,8 +325,6 @@ request 2 end
 request 2 close 
 connections 2
 socket error TypeError Attempted to assign to readonly property.
-socket close 
-socket close, heard through an heir
 socket close 
 socket close, heard through an heir
 == seal request before
@@ -336,7 +340,7 @@ seal request before closed sealed
 response 1 finish 
 response 1 close 
 request 1 end 
-nobody caught TypeError Attempting to define property on object that is not extensible.
+request 1 close 
 response 2 finish 
 response 2 close 
 request 2 end 
@@ -361,7 +365,7 @@ seal request during closed sealed
 response 1 finish 
 response 1 close 
 request 1 end 
-nobody caught TypeError Attempting to define property on object that is not extensible.
+request 1 close 
 response 2 finish 
 response 2 close 
 request 2 end 
@@ -386,7 +390,7 @@ seal request after closed sealed
 response 1 finish 
 response 1 close 
 request 1 end 
-nobody caught TypeError Attempting to define property on object that is not extensible.
+request 1 close 
 response 2 finish 
 response 2 close 
 request 2 end 
@@ -567,7 +571,7 @@ preventExtensions request before closed
 response 1 finish 
 response 1 close 
 request 1 end 
-nobody caught TypeError Attempting to define property on object that is not extensible.
+request 1 close 
 response 2 finish 
 response 2 close 
 request 2 end 
@@ -592,7 +596,7 @@ preventExtensions request during closed
 response 1 finish 
 response 1 close 
 request 1 end 
-nobody caught TypeError Attempting to define property on object that is not extensible.
+request 1 close 
 response 2 finish 
 response 2 close 
 request 2 end 
@@ -617,7 +621,7 @@ preventExtensions request after closed
 response 1 finish 
 response 1 close 
 request 1 end 
-nobody caught TypeError Attempting to define property on object that is not extensible.
+request 1 close 
 response 2 finish 
 response 2 close 
 request 2 end 

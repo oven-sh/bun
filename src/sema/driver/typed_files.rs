@@ -14,7 +14,8 @@ use bun_sema::program::FileId;
 use bun_sema::resolve::{Dialect, ScriptKind};
 use bun_sema::session::Session;
 use bun_sema::types::TypeId;
-use bun_sema::util::{FxHashMap, FxHashSet};
+use bun_sema::util::{FxHashMap, FxHashSet, SharedSort};
+use bun_sort::SortByNumber;
 
 struct Source<'a> {
     path: &'a [u8],
@@ -129,7 +130,7 @@ fn is_covered(sorted_ranges: &[(u32, u32)], start: u32, end: u32) -> bool {
 }
 
 fn merged(mut ranges: Vec<(u32, u32)>) -> Vec<(u32, u32)> {
-    ranges.sort_unstable();
+    ranges.sort_numbers();
     let mut merged: Vec<(u32, u32)> = Vec::new();
     for range in ranges {
         match merged.last_mut() {
@@ -157,6 +158,16 @@ fn parse<'s>(
     } else {
         ScriptKind::Ts
     };
+    parse_as(kind, session, atoms, path, text)
+}
+
+fn parse_as<'s>(
+    kind: ScriptKind,
+    session: &'s Session,
+    atoms: &Interner<'s>,
+    path: &[u8],
+    text: &[u8],
+) -> Result<File<'s>, TypedFilesError> {
     let file = bun_sema_parser::summarize_as(
         Dialect::default(),
         session.arena(),
@@ -693,6 +704,39 @@ impl<'a, 's> Syntax<'a, 's> {
         lists
     }
 
+    fn type_arguments_in_expressions(&self) -> Vec<u32> {
+        let file = self.file;
+        let lists = file.exprs.iter().filter_map(|expr| match expr.kind {
+            ExprKind::Call(call) | ExprKind::New(call) | ExprKind::TaggedTemplate(call) => {
+                Some(file[call].type_args)
+            }
+            ExprKind::Instantiation { type_args, .. } => Some(type_args),
+            _ => None,
+        });
+        let mut starts: Vec<u32> = lists
+            .filter_map(|list| Some(self.type_arguments_span(file.list_at(list))?.0))
+            .collect();
+        starts.sort_numbers();
+        starts
+    }
+
+    fn comparisons(&self, sorted_operators: Option<&[u32]>) -> Vec<(u32, u32)> {
+        let file = self.file;
+        let comparisons = (0..file.exprs.len()).filter_map(|index| {
+            let expr = ExprId(index as u32);
+            let ExprKind::Binary { op, left, right } = file[expr].kind else {
+                return None;
+            };
+            let (start, end) = self.outer_span(left);
+            let is_wanted = match sorted_operators {
+                Some(operators) => operators.binary_search(&self.after_trivia(end)).is_ok(),
+                None => matches!(op, BinOp::Lt) && self.parentheses(expr).is_empty(),
+            };
+            is_wanted.then(|| (start, self.outer_span(right).1))
+        });
+        comparisons.collect()
+    }
+
     fn missing_line_breaks(&self) -> Vec<u32> {
         let file = self.file;
         let statements = self.statement_lists().into_iter().map(|list| {
@@ -714,7 +758,7 @@ impl<'a, 's> Syntax<'a, 's> {
                 on_one_line.map(|(_, after)| after.0).collect::<Vec<u32>>()
             })
             .collect();
-        starts.sort_unstable();
+        starts.sort_numbers();
         starts.dedup();
         starts
     }
@@ -1167,7 +1211,7 @@ impl<'a, 's> Syntax<'a, 's> {
                 ranges.push((property.pos, node.pos));
             }
         }
-        ranges.sort_by_key(|range| (range.0, std::cmp::Reverse(range.1)));
+        ranges.shared_sort_by_key(|range| (range.0, std::cmp::Reverse(range.1)));
         let mut outermost: Vec<(u32, u32)> = Vec::new();
         for range in ranges {
             match outermost.last() {
@@ -1294,8 +1338,14 @@ impl Mappings {
                 entries.push((generated_offset as u32, source as u32, original as u32));
             }
         }
-        entries.sort_by_key(|entry| entry.0);
+        entries.shared_sort_by_key(|entry| entry.0);
         Ok(Mappings { entries })
+    }
+
+    fn move_behind(&mut self, sorted_offsets: &[u32]) {
+        for entry in &mut self.entries {
+            entry.0 += sorted_offsets.partition_point(|&offset| offset <= entry.0) as u32;
+        }
     }
 
     fn original(&self, generated: u32) -> Option<(u32, u32)> {
@@ -1356,7 +1406,7 @@ impl Insertions {
     }
 
     fn apply(mut self, javascript: &[u8]) -> Vec<u8> {
-        self.list.sort_by_key(|a| (a.0, a.1, a.2));
+        self.list.shared_sort_by_key(|a| (a.0, a.1, a.2));
         let mut text = Vec::with_capacity(javascript.len() * 2);
         let append = |text: &mut Vec<u8>, bytes: &[u8]| {
             let is_word_byte =
@@ -1381,7 +1431,7 @@ impl Insertions {
 
 fn outermost_only(mut slots: Vec<Slot>, regions: &[(u32, u32)]) -> Vec<Slot> {
     slots.retain(|slot| slot.end > slot.start);
-    slots.sort_by_key(|slot| (slot.start, std::cmp::Reverse(slot.end)));
+    slots.shared_sort_by_key(|slot| (slot.start, std::cmp::Reverse(slot.end)));
     let mut retained: Vec<Slot> = Vec::new();
     let mut covered = 0;
     for slot in slots {
@@ -2187,7 +2237,7 @@ fn link(
             .iter()
             .map(|(&name, found)| (name, found))
             .collect();
-        in_order.sort_by_key(|(_, found)| {
+        in_order.shared_sort_by_key(|(_, found)| {
             found
                 .names
                 .first()
@@ -2664,7 +2714,7 @@ fn link(
                     );
                 }
             }
-            edits.sort();
+            edits.shared_sort();
             edits.dedup_by_key(|edit| edit.0);
             for edit in edits.iter_mut().filter(|edit| {
                 nested_names[index].contains(&edit.2[..])
@@ -2679,7 +2729,7 @@ fn link(
         all_edits.push(edits);
     }
 
-    shadowed.sort();
+    shadowed.shared_sort();
     shadowed.dedup();
     if !shadowed.is_empty() {
         linked.hoisted.extend_from_slice(
@@ -2775,7 +2825,7 @@ fn link(
             .iter()
             .map(|&(index, statement)| (index, StmtId(statement))),
     );
-    hoisted_statements.sort();
+    hoisted_statements.shared_sort();
     hoisted_statements.dedup();
     drop(names);
     drop(declared);
@@ -2830,6 +2880,52 @@ fn link(
     linked
 }
 
+fn with_comparisons_in_parentheses<'s>(
+    session: &'s Session,
+    atoms: &Interner<'s>,
+    path: &[u8],
+    javascript: &[u8],
+    mappings: &mut Mappings,
+) -> Result<(Vec<u8>, File<'s>), TypedFilesError> {
+    let typescript_path = [path, b".ts"].concat();
+    let mut text = javascript.to_vec();
+    loop {
+        let as_typescript = parse(session, atoms, &typescript_path, &text);
+        let type_arguments = as_typescript.as_ref().ok().map(|file| {
+            let syntax = Syntax { file, text: &text };
+            syntax.type_arguments_in_expressions()
+        });
+        if type_arguments.as_ref().is_some_and(Vec::is_empty) {
+            return Ok((text, as_typescript?));
+        }
+        let as_javascript = parse_as(ScriptKind::Js, session, atoms, path, &text)?;
+        let comparisons = Syntax {
+            file: &as_javascript,
+            text: &text,
+        }
+        .comparisons(type_arguments.as_deref());
+        if comparisons.is_empty() {
+            return Err(TypedFilesError::NotTypeScript {
+                path: typescript_path,
+                offset: match as_typescript {
+                    Err(TypedFilesError::NotTypeScript { offset, .. }) => offset,
+                    _ => type_arguments.map_or(0, |starts| starts[0]),
+                },
+            });
+        }
+        let mut insertions = Insertions { list: Vec::new() };
+        for &(start, end) in &comparisons {
+            insertions.add(start, Order::Open(0), b"(".to_vec());
+            insertions.add(end, Order::Close(0), b")".to_vec());
+        }
+        let ends = comparisons.iter().flat_map(|&(start, end)| [start, end]);
+        let mut offsets: Vec<u32> = ends.collect();
+        offsets.sort_numbers();
+        mappings.move_behind(&offsets);
+        text = insertions.apply(&text);
+    }
+}
+
 fn add_types(
     path: &[u8],
     javascript: &[u8],
@@ -2840,7 +2936,9 @@ fn add_types(
     let session = Session::new();
     let atoms = Interner::new_in(&session);
     let mut mappings = Mappings::decode(mappings, javascript, sources)?;
-    let mut output_file = parse(&session, &atoms, &[path, b".ts"].concat(), javascript)?;
+    let (javascript, mut output_file) =
+        with_comparisons_in_parentheses(&session, &atoms, path, javascript, &mut mappings)?;
+    let javascript = &javascript[..];
     let line_breaks = Syntax {
         file: &output_file,
         text: javascript,
@@ -2852,9 +2950,7 @@ fn add_types(
     }
     let javascript = &insertions.apply(javascript)[..];
     if !line_breaks.is_empty() {
-        for entry in &mut mappings.entries {
-            entry.0 += line_breaks.partition_point(|&offset| offset <= entry.0) as u32;
-        }
+        mappings.move_behind(&line_breaks);
         output_file = parse(&session, &atoms, &[path, b".ts"].concat(), javascript)?;
     }
     let output = Syntax {
@@ -3001,6 +3097,7 @@ fn add_types(
     transfer.type_enum_and_namespace_objects();
     transfer.copy_statements();
     transfer.copy_directives();
+    transfer.load_what_javascript_loads();
     transfer.copy_members();
     transfer.finish()
 }
@@ -3527,6 +3624,36 @@ impl<'a> Transfer<'_, 'a, '_> {
         }
     }
 
+    fn load_what_javascript_loads(&mut self) {
+        let (javascript, output, file) = (self.javascript, self.output, self.output.file);
+        let nested = output.nested_names();
+        let used: FxHashSet<&[u8]> = (output.used_names())
+            .map(|at| output.word(at))
+            .filter(|name| !nested.contains(name))
+            .collect();
+        let imports = file.imports.iter();
+        for import in imports.filter(|import| !import.type_only && !import.is_deferred) {
+            let named = import.named.iter().map(|specifier| file[specifier].pos);
+            let default = import.default.is_some().then_some(import.default_pos);
+            let namespace = import.namespace.is_some().then_some(import.namespace_pos);
+            let is_bare = !import.has_named_imports && default.is_none() && namespace.is_none();
+            let mut names = named.chain(default).chain(namespace);
+            if is_bare || names.any(|at| used.contains(output.word(at))) {
+                continue;
+            }
+            let from = output.after_trivia(import.clause_end);
+            let specifier = output.after_trivia(output.token_end(from));
+            let statement = &file[import.stmt];
+            let loaded = &javascript[specifier as usize..statement.loc.end as usize];
+            let end: &[u8] = if loaded.ends_with(b";") { b" " } else { b"; " };
+            self.insertions.add(
+                statement.start,
+                Order::MemberStart,
+                [&b"import "[..], loaded, end].concat(),
+            );
+        }
+    }
+
     fn type_enum_and_namespace_objects(&mut self) {
         let (output, mappings, linked) = (self.output, self.mappings, self.linked);
         let (output_file, insertions) = (output.file, &mut self.insertions);
@@ -3733,7 +3860,7 @@ impl<'a> Transfer<'_, 'a, '_> {
             .iter()
             .map(|&(generated, source, original)| (source, original, generated))
             .collect();
-        by_original.sort_unstable();
+        by_original.sort_numbers();
         let mut ignored: Vec<usize> = Vec::new();
         let templates: Vec<(usize, usize)> = (self.output.file.exprs.iter())
             .filter(|expr| javascript.get(expr.pos as usize) == Some(&b'`'))
@@ -3825,7 +3952,7 @@ impl<'a> Transfer<'_, 'a, '_> {
                     .map_or(javascript.len(), |length| line + length + 1);
             }
         }
-        ignored.sort_unstable();
+        ignored.sort_numbers();
         ignored.dedup();
         for line in ignored {
             let indent = javascript[line..]
@@ -4012,14 +4139,12 @@ const TYPED_EXTENSIONS: [(&[u8], &[u8]); 3] = [
     (b".cjs", b".aot.cts"),
 ];
 
-/// `index.aot.ts` for `index.js`.
 pub fn typed_path_beside(javascript: &[u8]) -> Option<Vec<u8>> {
     TYPED_EXTENSIONS
         .iter()
         .find_map(|(from, to)| Some([javascript.strip_suffix(*from)?, *to].concat()))
 }
 
-/// `index.js` for `index.aot.ts`.
 pub fn javascript_path_beside(typed: &[u8]) -> Option<Vec<u8>> {
     TYPED_EXTENSIONS
         .iter()
@@ -4139,9 +4264,9 @@ impl ModuleTypes {
 
 fn is_project_source(checker: &Checker<'_, '_>, file: FileId) -> bool {
     let module = checker.p.files.module(file);
-    (matches!(module.hir.kind, FileKind::Ts | FileKind::Tsx)
-        || module.hir.kind == FileKind::Declaration && !module.is_lib && module.is_module())
-        && !module.hir.is_js
+    (matches!(module.facts.kind, FileKind::Ts | FileKind::Tsx)
+        || module.facts.kind == FileKind::Declaration && !module.is_lib && module.is_module())
+        && !module.facts.is_js
         && !module.is_from_external_library
 }
 
@@ -4442,7 +4567,7 @@ pub fn module_types(checker: &mut Checker<'_, '_>, file: FileId) -> Option<Modul
             };
             if let ModuleName::String(_) = hir[declared].name
                 && let [_, specifier @ .., _] = syntax.word(hir[declared].name_pos)
-                && let Some(path) = services.resolve_module_name(specifier).and_then(&is_source)
+                && let Some(path) = services.resolve_module_name(specifier).and_then(is_source)
             {
                 augmented_modules.push((statement.start, path));
             }
@@ -4609,7 +4734,6 @@ fn typed_outputs(
     Ok(found)
 }
 
-/// Rewrites `./chunk.js` to `./chunk.aot.ts` where `chunk.js` is one of `outputs`.
 fn import_typed_outputs(
     typed_path: &[u8],
     text: &[u8],
@@ -4638,7 +4762,7 @@ fn import_typed_outputs(
             ))
         })
         .collect();
-    replacements.sort_unstable();
+    replacements.shared_sort_unstable();
     replacements.dedup();
     let mut rewritten = text.to_vec();
     for (start, end, specifier) in replacements.into_iter().rev() {
@@ -4663,7 +4787,7 @@ pub fn annotate_implicit_any(
             _ => None,
         })
         .collect();
-        places.sort_unstable();
+        places.shared_sort_unstable();
         places.dedup();
         let mut written = text.clone();
         for &(at, annotation) in places.iter().rev().filter(|place| place.0 <= text.len()) {

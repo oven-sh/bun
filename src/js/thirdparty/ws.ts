@@ -5,18 +5,20 @@
 
 const EventEmitter = require("node:events");
 
-const {
-  createWebSocket,
-  createWebSocketOverStream,
-  detach,
-  feed,
-  remoteAddress,
-  sendFrame: clientSendFrame,
-  setRef,
-  streamClosed,
-} = $cpp("JSWebSocket.cpp", "createWebSocketBindingForWs") as NativeClientBinding;
-const upgradeWebSocket = $bindgen("node_http_binding.bind.ts", "upgradeNodeHTTPResponseToWebSocket") as (
-  response: unknown,
+const createWebSocket = $bindgen("WebSocket.bind.ts", "createWebSocket") as NativeClientBinding["createWebSocket"];
+const createWebSocketOverStream = $bindgen(
+  "WebSocket.bind.ts",
+  "createWebSocketOverStream",
+) as NativeClientBinding["createWebSocketOverStream"];
+const detach = $bindgen("WebSocket.bind.ts", "detach") as NativeClientBinding["detach"];
+const feed = $bindgen("WebSocket.bind.ts", "feed") as NativeClientBinding["feed"];
+const remoteAddress = $bindgen("WebSocket.bind.ts", "remoteAddress") as NativeClientBinding["remoteAddress"];
+const clientSendFrame = $bindgen("WebSocket.bind.ts", "sendFrame") as NativeClientBinding["sendFrame"];
+const setRef = $bindgen("WebSocket.bind.ts", "setRef") as NativeClientBinding["setRef"];
+const streamClosed = $bindgen("WebSocket.bind.ts", "streamClosed") as NativeClientBinding["streamClosed"];
+const upgradeSocketToWebSocket = $bindgen("node_http_binding.bind.ts", "upgradeSocketToWebSocket") as (
+  server: unknown,
+  socketHandle: unknown,
   websocket: WebSocket,
   handlers: ServerHandlers,
   handshake: string,
@@ -24,6 +26,9 @@ const upgradeWebSocket = $bindgen("node_http_binding.bind.ts", "upgradeNodeHTTPR
   flags: number,
   deflate: NativeStreamOptions["deflate"],
 ) => NativeServer | undefined;
+const closedWithAllDataSent = $bindgen("node_http_binding.bind.ts", "closedWithAllDataSent") as (
+  socketHandle: unknown,
+) => boolean;
 const serverSendFrame = $bindgen("node_http_binding.bind.ts", "sendWebSocketFrame") as (
   handle: NativeServer,
   data: string | Buffer | Blob,
@@ -177,7 +182,6 @@ type NativeClient = globalThis.WebSocket;
 type NativeServer = import("bun").ServerWebSocket<WebSocket>;
 
 interface NativeTlsOptions {
-  __proto__?: object | null;
   servername?: string;
   [option: string]: unknown;
 }
@@ -232,7 +236,7 @@ interface NativeClientBinding {
     fin: boolean,
     compress: boolean,
     // False if the connection has ended, so nothing was sent. Its 'close' is queued behind the current task.
-  ): false | undefined;
+  ): boolean;
   setRef(ws: NativeClient, ref: boolean): void;
   remoteAddress(ws: NativeClient): { address: string; family: "IPv4" | "IPv6"; port: number } | undefined;
 }
@@ -268,7 +272,7 @@ interface ClientHandlers extends Omit<ServerHandlers, "close"> {
 interface ServerSocket extends NetSocket {
   authorized?: boolean;
   encrypted?: boolean;
-  _httpMessage?: $Node.ServerResponse | null;
+  _httpMessage: $Node.ServerResponse | null | undefined;
   [kInternalSocketData]?: unknown;
   [kWebSocket]?: WebSocket;
 }
@@ -418,9 +422,10 @@ type WebSocketDuplex = Duplex;
 // node:http is almost the entire cost of require("ws"); load it on first use.
 let http: HttpModule | undefined;
 let kHeaderSource: symbol | undefined;
-let kClosedWithUnsentData: symbol | undefined;
-let kHasQueuedReads: symbol | undefined;
-let kRememberPeer: symbol | undefined;
+let kLeaveHttp: symbol | undefined;
+let serverSymbol: symbol | undefined;
+// `_socket._handle` as it was at the upgrade. net.Socket drops it when the connection closes.
+const kSocketHandle = Symbol("kSocketHandle");
 function lazyHttp(): HttpModule {
   return (http ??= require("node:http"));
 }
@@ -1182,20 +1187,13 @@ class WebSocket extends EventEmitter {
   setSocket(socket: ServerSocket, head: Buffer, options: SetSocketOptions): boolean {
     const maxPayload = Math.max(options.maxPayload | 0, 0);
 
-    // node:http does this itself for an 'upgrade' listener, but handleUpgrade() can also be called from a 'request' one.
-    if (this._isServer) socket[(kRememberPeer ??= require("internal/http").kRememberPeer as symbol)]?.();
-
-    // The native server socket only sees data received after it adopts the connection. If handleUpgrade() was called
-    // late, node:http may already have read frames into `head` or `socket`'s buffer, or be about to push them or the
-    // peer's FIN into that buffer, so use the stream transport.
-    if (
-      options[kResponse] &&
-      head.length === 0 &&
-      socket.readableLength === 0 &&
-      !socket[(kHasQueuedReads ??= require("internal/http").kHasQueuedReads as symbol)]
-    ) {
-      const native = upgradeWebSocket(
+    // The native WebSocket only sees what arrives after it adopts the connection. The stream transport takes frames that are in `head` or in the socket's buffer.
+    let native: NativeServer | undefined;
+    if (options[kResponse] && head.length === 0 && socket.readableLength === 0) {
+      this[kSocketHandle] = socket._handle;
+      native = upgradeSocketToWebSocket(
         options[kResponse],
+        this[kSocketHandle],
         this,
         serverHandlers,
         options[kHandshake],
@@ -1203,9 +1201,9 @@ class WebSocket extends EventEmitter {
         (this._autoPong ? 1 : 0) | (options.skipUTF8Validation ? 2 : 0),
         nativeDeflateParams(this),
       );
-
-      if (native === undefined) return false;
-
+      if (native === undefined && socket.destroyed) return false;
+    }
+    if (native !== undefined) {
       this[kNative] = native;
       this[kTransport] = NATIVE_SERVER;
     } else {
@@ -1237,13 +1235,14 @@ class WebSocket extends EventEmitter {
 
     socket.on("close", socketOnClose);
     socket.on("error", socketOnError);
+    // On the native transport it comes once the connection has closed.
+    socket.on("end", socketOnEnd);
 
     if (this[kTransport] === STREAM) {
       if (socket.setNoDelay) socket.setNoDelay();
       if (head.length > 0) socket.unshift(head);
 
       socket.on("data", socketOnData);
-      socket.on("end", socketOnEnd);
     }
 
     this._readyState = OPEN;
@@ -1395,7 +1394,7 @@ class WebSocket extends EventEmitter {
     } else if (transport === NATIVE_CLIENT) {
       const sent = clientSendFrame(this[kNative] as NativeClient, data, opcode, !!fin, !!compress);
       this[kFirstFragment] = !!fin;
-      scheduleSendCallback(this, sent === false || (this[kNative] as NativeClient).bufferedAmount !== 0, cb);
+      scheduleSendCallback(this, !sent || (this[kNative] as NativeClient).bufferedAmount !== 0, cb);
     } else {
       this[kWriteCallback] = cb ? waitingCallback(cb) : undefined;
       try {
@@ -1597,10 +1596,7 @@ function settleCallbacks(websocket: WebSocket, failed: boolean): void {
 // Once the closing handshake is done, uWS keeps writing what is queued but no longer reports a drain. So when the socket
 // closes, callbacks can still be waiting for data that was written.
 function wroteEverything(websocket: WebSocket): boolean {
-  if (websocket[kTransport] !== NATIVE_SERVER) return false;
-
-  kClosedWithUnsentData ??= require("internal/http").kClosedWithUnsentData as symbol;
-  return websocket._socket![kClosedWithUnsentData] === false;
+  return websocket[kTransport] === NATIVE_SERVER && closedWithAllDataSent(websocket[kSocketHandle]);
 }
 
 function runCallbacks(callbacks: WaitingCallback[], start: number, err: Error | null): void {
@@ -1683,11 +1679,12 @@ function destroySocket(websocket: WebSocket): void {
 }
 
 function setCloseTimer(websocket: WebSocket): void {
-  websocket._closeTimer = setTimeout(destroySocket, websocket._closeTimeout, websocket);
+  // A bare `setTimeout` here is the native function, which fake timers don't replace. They do reach the npm package's timers.
+  websocket._closeTimer = globalThis.setTimeout(destroySocket, websocket._closeTimeout, websocket);
 }
 
 // lib/receiver.js errors by code: [constructor, message, has "Invalid WebSocket frame: " prefix, status code].
-// The native client's codes and status codes come from `ErrorCode::info()` in src/http_jsc/websocket_client.rs.
+// The native client's codes and status codes come from `ErrorCode::info()` in src/runtime/webcore/websocket/websocket_client.rs.
 const receiverErrors = {
   __proto__: null,
   WS_ERR_EXPECTED_FIN: [RangeError, "FIN must be set", true, 1002],
@@ -1712,7 +1709,7 @@ const receiverErrors = {
 } as const;
 type ReceiverErrorCode = Exclude<keyof typeof receiverErrors, "__proto__">;
 
-// Indexed by uWS::WebSocketFailureKind.
+// Indexed by Failure::for_ws_package() (src/websocket/reader.rs).
 const serverFailures: (ReceiverErrorCode | undefined)[] = [
   undefined,
   "WS_ERR_EXPECTED_MASK",
@@ -1827,7 +1824,7 @@ const serverHandlers: ServerHandlers = {
   // `code` is one of:
   // - the status code of the peer's Close frame (1005 if it had none), which the native side already echoed
   // - 1006 if the connection ended without a Close frame
-  // - a negated uWS::WebSocketFailureKind if the native side failed the connection, with the detail in `reason`
+  // - a negated key of serverFailures if the native side failed the connection, with the detail in `reason`
   close(code, reason) {
     if (code < 0) receiverOnError(this, createReceiverError(serverFailures[-code]!, reason.toString()));
     else receiverOnConclude(this, code, reason);
@@ -1864,7 +1861,7 @@ const clientHandlers: ClientHandlers = {
     }
 
     // node:http drops the request's timeout once the response is an upgrade, even if an 'upgrade' listener throws.
-    clearTimeout(this[kHandshakeTimer]);
+    globalThis.clearTimeout(this[kHandshakeTimer]);
 
     if (this.listenerCount("upgrade") > 0) {
       const res = makeHandshakeResponse(statusCode, statusMessage, rawHeaders);
@@ -1911,7 +1908,7 @@ const clientHandlers: ClientHandlers = {
     }
   },
   open() {
-    clearTimeout(this[kHandshakeTimer]);
+    globalThis.clearTimeout(this[kHandshakeTimer]);
     this._socket = new ClientSocket(this[kNative] as NativeClient);
     this._readyState = OPEN;
 
@@ -1944,7 +1941,7 @@ const clientHandlers: ClientHandlers = {
     // Connecting failed. Emit the error that node:http would pass to `req.on('error')`.
     const native = this[kNative] as NativeClient;
 
-    clearTimeout(this[kHandshakeTimer]);
+    globalThis.clearTimeout(this[kHandshakeTimer]);
     // `_req` is already null if the socket closed after validateUpgrade() accepted the 101 but before 'open'.
     const req = this._req;
     if (req) removeAbortListener(req);
@@ -1965,7 +1962,7 @@ const clientHandlers: ClientHandlers = {
   close() {
     if (this[kTransport] === STREAM) return;
 
-    clearTimeout(this._closeTimer!);
+    globalThis.clearTimeout(this._closeTimer!);
     this.emitClose();
   },
   write(chunk) {
@@ -2005,6 +2002,7 @@ function socketOnClose(this: ServerSocket): void {
   const websocket = this[kWebSocket]!;
 
   this.removeListener("close", socketOnClose);
+  this.removeListener("end", socketOnEnd);
 
   websocket._readyState = CLOSING;
 
@@ -2012,24 +2010,22 @@ function socketOnClose(this: ServerSocket): void {
     const native = websocket[kNative] as NativeClient;
 
     this.removeListener("data", socketOnData);
-    this.removeListener("end", socketOnEnd);
 
     // The socket closed with unread data in its buffer, which may include the Close frame.
     const { readableLength } = this;
+    const closeFrameSent = websocket._closeFrameSent;
 
     if (!this.readableEnded && !websocket._closeFrameReceived && !websocket._errorEmitted && readableLength) {
-      const closeFrameSent = websocket._closeFrameSent;
-
       feed(native, this.read(readableLength) as Buffer);
-      websocket._closeFrameSent = closeFrameSent;
     }
 
     streamClosed(native);
+    websocket._closeFrameSent = closeFrameSent;
   }
 
   this[kWebSocket] = undefined;
 
-  clearTimeout(websocket._closeTimer!);
+  globalThis.clearTimeout(websocket._closeTimer!);
   websocket.emitClose();
 }
 
@@ -2127,9 +2123,7 @@ function keepIdentityError(websocket: WebSocket, tls: NativeTlsOptions): NativeT
   // The handshake calls it from the event loop, which doesn't have the AsyncLocalStorage context of `new WebSocket()`.
   const asyncContext = $getInternalField($asyncContext, 0);
 
-  // Inherit from `tls` instead of copying it, so that getters and inherited options keep working.
-  return {
-    __proto__: tls,
+  return require("internal/shared").withMembers(tls, {
     checkServerIdentity: (hostname: string, cert: unknown) => {
       const verdict =
         asyncContext === $getInternalField($asyncContext, 0)
@@ -2138,7 +2132,7 @@ function keepIdentityError(websocket: WebSocket, tls: NativeTlsOptions): NativeT
       if (enforced) websocket[kIdentityError] = verdict;
       return verdict;
     },
-  };
+  });
 }
 
 function connectError(dialled: string, error: NativeError): Error {
@@ -2596,7 +2590,7 @@ class ClientRequest extends EventEmitter {
       return this;
     }
 
-    clearTimeout(this[kWebSocket][kHandshakeTimer]);
+    globalThis.clearTimeout(this[kWebSocket][kHandshakeTimer]);
     removeAbortListener(this);
 
     const { res } = this;
@@ -3040,7 +3034,7 @@ function initAsClient(
       ? keepIdentityError(websocket, require("internal/tls").unsealPfxForNative(proxyTls))
       : proxyTls;
     nativeOptions.proxy =
-      wrapped === proxyTls ? proxy : ({ __proto__: proxy, tls: wrapped } as unknown as ProxyOptions);
+      wrapped === proxyTls ? proxy : require("internal/shared").withMembers(proxy as ProxyOptions, { tls: wrapped });
     // For connectError(). The caller may change or reuse its `proxy` object before the connection fails. A redirect
     // comes here again with the same `proxy`.
     if (websocket._redirects === 0) {
@@ -3093,7 +3087,7 @@ function initAsClient(
 
   // Start the timer now so it also covers a `finishRequest` that calls `req.end()` late or never.
   if (handshakeTimeout) {
-    websocket[kHandshakeTimer] = setTimeout(handshakeOnTimeout, handshakeTimeout, websocket);
+    websocket[kHandshakeTimer] = globalThis.setTimeout(handshakeOnTimeout, handshakeTimeout, websocket);
   }
 
   // Connecting throws on an invalid header. Let that propagate only while the constructor is still on the stack, i.e.
@@ -3103,7 +3097,7 @@ function initAsClient(
     if (opts.finishRequest) opts.finishRequest(req, websocket);
     else req.end();
   } catch (err) {
-    clearTimeout(websocket[kHandshakeTimer]);
+    globalThis.clearTimeout(websocket[kHandshakeTimer]);
     removeAbortListener(req);
     throw err;
   } finally {
@@ -3372,6 +3366,10 @@ class WebSocketServer extends EventEmitter {
     head: Buffer,
     cb: UpgradeCallback,
   ): ServerSocket | void {
+    // While the body of the request is incomplete, node:http gives 'upgrade' a wrapper that hides what arrives. The WebSocket takes the connection itself.
+    const requestSocket = req.socket;
+    if (wrapsNativeConnection(requestSocket, socket)) socket = requestSocket;
+
     // Destroy the socket if the client has already sent a FIN packet.
     if (!socket.readable || !socket.writable) return socket.destroy();
 
@@ -3449,10 +3447,22 @@ class WebSocketServer extends EventEmitter {
 // Returns the connection's native response if `socket` is the node:http socket itself and `req` arrived on it.
 // Returns undefined for a wrapper around the socket, so the stream transport is used and the wrapper sees every byte.
 // A `req` that node:http didn't create (e.g. a framework's own request object) is assumed to belong to `socket`.
+function wrapsNativeConnection(connection: ServerSocket | undefined, socket: ServerSocket): boolean {
+  if (connection == null || connection === socket) return false;
+  const { kHandle, kUpgradeStream } = require("internal/http");
+  return (connection[kUpgradeStream] as unknown) === socket && connection[kHandle] !== undefined;
+}
+
 function nativeResponse(req: ServerRequest, socket: ServerSocket): unknown {
-  const response = socket[kInternalSocketData];
-  const headerSource = req[(kHeaderSource ??= require("internal/http").kHeaderSource)];
-  return headerSource === undefined || headerSource === response ? response : undefined;
+  const server = socket.server;
+  const leaveHttp = server?.[(kLeaveHttp ??= require("internal/http").kLeaveHttp)];
+  if (leaveHttp === undefined) return undefined;
+  if (req[(kHeaderSource ??= require("internal/http").kHeaderSource)] !== undefined && req.socket !== socket)
+    return undefined;
+  // handleUpgrade() can be called from a 'request' listener, or before the body of the request has ended.
+  leaveHttp.$call(server, socket, req);
+  // undefined once the server has closed: the stream transport takes a connection that outlived it.
+  return server![(serverSymbol ??= require("internal/http").serverSymbol)];
 }
 
 function addListeners(server: HttpServer, map: Dictionary<(...args: any[]) => void>): () => void {

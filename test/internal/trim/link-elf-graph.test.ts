@@ -1,5 +1,5 @@
 import { expect, setDefaultTimeout, test } from "bun:test";
-import { isMusl, tempDir } from "harness";
+import { isCI, isMusl, tempDir } from "harness";
 import { closeSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { ArchiveCache } from "../../../scripts/build/trim/archive.ts";
@@ -22,7 +22,8 @@ import {
 } from "./link-elf-support.ts";
 import { entryCalling, mixingFunction, run, skipNotice, start } from "./toy-program.ts";
 
-setDefaultTimeout(60_000);
+// CI has a limit of its own.
+if (!isCI) setDefaultTimeout(60_000);
 
 const testFile = "link-elf-graph.test.ts";
 if (!canLink) skipNotice(testFile, linkSkipReason);
@@ -118,6 +119,106 @@ describeLink("the graph reader", () => {
     expect(failures).toEqual([]);
     expect(graph.output).toContain(".toy_loaded");
     expect(graph.output).not.toContain(".toy_notes");
+  });
+
+  test("follows a reference to an object without bytes to nothing, whatever stands at its address", async () => {
+    using dir = tempDir("trim-elf-reader", {
+      ...files,
+      "more.c": `
+        struct nothing {};
+        extern const struct nothing handle;
+        __attribute__((noinline)) static int takes(const struct nothing* at, int x) { __asm__("" : "+r"(at)); return x + (at != 0); }
+        int more(int x) { return takes(&handle, x); }
+      `,
+      // One file, so that the linker lays the two sections side by side.
+      "handle.c": String.raw`
+        __asm__(".section .rodata.handle,\"a\",@progbits\n.globl handle\n.type handle,@object\n.size handle,0\nhandle:\n"
+                ".section .rodata.neighbour,\"a\",@progbits\n.globl neighbour\n.type neighbour,@object\n.size neighbour,8\nneighbour:\n.quad 7\n.text\n");
+      `,
+    });
+    const folder = String(dir);
+    const linkedObjects = [...objects, "handle"];
+    await compileObjects(folder, linkedObjects);
+    // Nothing names the neighbour, and the linker would drop it.
+    const link = { name: "second", output: "hand", objects: linkedObjects, linkFlags: ["-Wl,--undefined=neighbour"] };
+    const { executable, map, log } = await linkByHand(folder, link);
+    const addressOf = (section: string) =>
+      new RegExp(String.raw`^ +([0-9a-f]+) .*:\(\.rodata\.${section}\)$`, "m").exec(readFileSync(map, "latin1"))?.[1];
+    expect(addressOf("handle")).toBeDefined();
+    expect(addressOf("handle")).toBe(addressOf("neighbour"));
+    const { graph, failures } = readElfGraph(executable, map, log);
+    expect(failures).toEqual([]);
+    const neighbour = graph.section.indexOf(".rodata.neighbour");
+    expect(neighbour).toBeGreaterThanOrEqual(0);
+    const reaches = (node: number) =>
+      graph.successors.subarray(graph.successorStart[node]!, graph.successorStart[node + 1]!).includes(neighbour);
+    expect(graph.section.filter((_, node) => reaches(node))).toEqual([]);
+  });
+
+  const constants = (name: string, text: string, unique = "") =>
+    `.section .rodata.${name},"aR",@progbits${unique}\n${text}`;
+  const weakLabel = constants("weak", ".weak label\nlabel:\n.quad 7\n");
+  const neighbour = constants("neighbour", ".quad 9\n.addrsig\n");
+
+  test.each([
+    {
+      title: "at the end of a section to that section",
+      first: "",
+      second: constants("ended", ".globl label\n.quad 8\nlabel:\n") + neighbour,
+      adjacent: ["ended", "neighbour"],
+      reached: ["ended"],
+    },
+    {
+      title: "at the end of a section to that section where it replaces a weak one",
+      first: weakLabel,
+      second: constants("ended", ".globl label\n.quad 8\nlabel:\n") + neighbour,
+      adjacent: ["ended", "neighbour"],
+      reached: ["weak", "ended"],
+    },
+    {
+      title: "at the end of the second section of a name to that section",
+      first: "",
+      second:
+        constants("twice", ".quad 6\n", ",unique,1") +
+        constants("twice", ".globl label\n.quad 8\nlabel:\n", ",unique,2") +
+        neighbour,
+      adjacent: ["twice", "neighbour"],
+      reached: ["twice", "twice"],
+    },
+    {
+      title: "at the start of a section to that section, right behind the section of the weak one that it replaces",
+      first: weakLabel,
+      second: constants("started", ".globl label\nlabel:\n.quad 8\n") + neighbour,
+      adjacent: ["weak", "started"],
+      reached: ["weak", "started"],
+    },
+    {
+      title: "to the section that its own was folded into, right behind the section of the weak one that it replaces",
+      first: weakLabel + neighbour,
+      second: constants("folded", ".globl label\nlabel:\n.quad 9\n.addrsig\n"),
+      adjacent: ["weak", "neighbour"],
+      reached: ["weak", "neighbour"],
+    },
+  ])("follows a reference to a label without a size $title", async ({ first, second, adjacent, reached }) => {
+    using dir = tempDir("trim-elf-reader", {
+      ...files,
+      "more.c": `extern const char label[]; int more(int x) { return label[x]; }`,
+      "first.c": `__asm__(${JSON.stringify(first + ".text\n")});`,
+      "second.c": `__asm__(${JSON.stringify(second + ".text\n")});`,
+    });
+    const folder = String(dir);
+    const linkedObjects = [...objects, "first", "second"];
+    await compileObjects(folder, linkedObjects);
+    const link = { name: "second", output: "hand", objects: linkedObjects };
+    const { executable, map, log } = await linkByHand(folder, link);
+    const { graph, failures } = readElfGraph(executable, map, log);
+    expect(failures).toEqual([]);
+    const nodeOf = (name: string) => graph.section.lastIndexOf(`.rodata.${name}`);
+    const [front, behind] = adjacent.map(nodeOf) as [number, number];
+    expect(graph.address[front]! + graph.size[front]!).toBe(graph.address[behind]!);
+    const more = graph.section.indexOf(".text.more");
+    const successors = graph.successors.subarray(graph.successorStart[more]!, graph.successorStart[more + 1]!);
+    expect(Array.from(successors, node => graph.section[node])).toEqual(reached.map(name => `.rodata.${name}`));
   });
 
   test("reports a reference to a section the map does not list", async () => {

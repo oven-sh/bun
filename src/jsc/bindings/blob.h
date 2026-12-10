@@ -4,6 +4,8 @@
 #include "JSDOMGlobalObject.h"
 #include "JSDOMWrapper.h"
 #include "BunClientData.h"
+#include <JavaScriptCore/Weak.h>
+#include <JavaScriptCore/WeakInlines.h>
 
 namespace WebCore {
 
@@ -20,7 +22,6 @@ extern "C" void* Blob__dupeFromJS(JSC::EncodedJSValue impl);
 extern "C" void* Blob__dupe(void* impl);
 // Borrows the bytes of the Blob that `value` holds: a Blob, or a `Bun.build()` output. Writes `ptr` and `len` only for `InMemory`. `ptr` is only valid while `value` is alive.
 extern "C" BlobBytes Blob__sharedView(JSC::EncodedJSValue value, const uint8_t** ptr, size_t* len);
-extern "C" void* Blob__fromBytes(JSC::JSGlobalObject* globalThis, const void* ptr, size_t len);
 extern "C" void Blob__ref(void* impl);
 extern "C" void Blob__deref(void* impl);
 
@@ -69,11 +70,6 @@ public:
         return createAdopted(Blob__dupeFromJS(JSValue::encode(impl)));
     }
 
-    static RefPtr<Blob> create(std::span<const uint8_t> bytes, JSC::JSGlobalObject* globalThis)
-    {
-        return createAdopted(Blob__fromBytes(globalThis, bytes.data(), bytes.size()));
-    }
-
     static RefPtr<Blob> create(void* ptr)
     {
         return createAdopted(Blob__dupe(ptr));
@@ -88,6 +84,10 @@ public:
     {
         m_fileName = fileName;
     }
+
+    // The JS object handed out for this FormData entry, so reads keep returning the same one while script still holds it.
+    JSC::JSObject* wrapper() const { return m_wrapper.get(); }
+    void setWrapper(JSC::JSObject* wrapper) { m_wrapper = JSC::Weak<JSC::JSObject>(wrapper); }
 
     size_t memoryCost() const;
 
@@ -108,6 +108,7 @@ private:
 
     BlobRefPtr m_impl;
     String m_fileName;
+    JSC::Weak<JSC::JSObject> m_wrapper;
 };
 
 JSC::JSValue toJS(JSC::JSGlobalObject*, JSDOMGlobalObject*, Blob&);

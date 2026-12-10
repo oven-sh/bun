@@ -2,17 +2,24 @@
 
 use super::instantiate::PropInstantiation;
 use super::relate::Ternary;
+use super::shortcuts::task_fact;
 use super::*;
 use crate::atom::is_reserved_member_name;
 use crate::bind::{Decl, FnOwner, MemberOwner, Parent, SymbolId};
 use crate::table::Handle;
 use crate::util::{PositionSet, SharedSort, in_order_of_decimal_text};
+use bun_collections::index_sort;
+use bun_sort::SortByNumber;
 use smallvec::{SmallVec, smallvec};
 
 #[path = "unlisted_intersections.rs"]
 mod unlisted;
 use unlisted::Constituents;
 pub(super) use unlisted::UnlistedIntersections;
+
+#[path = "class_members_by_name.rs"]
+mod by_name;
+pub(super) use by_name::ClassMembersByName;
 
 #[path = "sibling_intersections.rs"]
 mod siblings;
@@ -117,8 +124,8 @@ impl<P: std::ops::DerefMut<Target = [u32]>> Names<P> {
     }
 }
 
-/// Two cache lines. The fields a lookup by name reads are in the first.
-#[repr(C, align(64))]
+/// The fields a lookup by name reads are in the first 32 bytes, so they share a cache line.
+#[repr(C, align(32))]
 pub struct Resolved<'s> {
     names: Names<ArenaBox<'s, [u32]>>,
     pub shape: Listed<'s>,
@@ -127,6 +134,8 @@ pub struct Resolved<'s> {
     /// Only meaningful with more than `FEW` properties: true if all their names are distinct.
     has_distinct_names: bool,
 }
+
+const _: () = assert!(size_of::<Resolved<'static>>() == 96);
 
 /// Every field is listed so that adding one is a compile error. The fields other than `shape` are derived from it, so
 /// they aren't visited.
@@ -195,7 +204,11 @@ impl<'s> Resolved<'s> {
 
     #[inline]
     pub fn prop(&self, name: Atom) -> Option<&Prop<'s>> {
-        self.position(name).map(|at| &self.shape.props[at])
+        let props = &self.shape.props;
+        if props.len() > FEW {
+            return self.names.find(props, name).map(|at| &props[at]);
+        }
+        props.iter().find(|p| p.name == name)
     }
 
     #[inline]
@@ -310,7 +323,7 @@ impl CachedMembers {
 
 /// A shape, and its handle in the store if it's final.
 #[derive(Copy, Clone)]
-struct Built<'p> {
+pub(super) struct Built<'p> {
     resolved: &'p Resolved<'p>,
     store_handle: Option<Handle>,
 }
@@ -473,9 +486,13 @@ pub(super) enum MembersInPlace {
 }
 
 /// See `Checker::index_infos_in_instantiation`.
-pub(super) struct IndexInfosInInstantiation {
+pub(super) struct IndexInfosInInstantiation<'p> {
     /// The type whose members are being resolved.
     pub(super) ty: TypeId,
+    /// The call is `resolveObjectTypeMembers`, which assigns nothing until it has the index infos.
+    is_reference: bool,
+    /// The members that an inner call for a reference has assigned.
+    assigned: Option<Built<'p>>,
     /// The results of `instantiate` since `instantiateIndexInfos` began, each with a flag for
     /// whether it read members that were in place. Older results aren't read, because `ty` counts
     /// as `{}` in the meantime and tsgo's only instantiation cache is that of the active mappers.
@@ -483,6 +500,12 @@ pub(super) struct IndexInfosInInstantiation {
     /// Only used in the outermost entry: the number of `Checker::members_in_place_hits` that were
     /// hits on a type in this stack (`note_no_members_in_place`).
     hits: u64,
+}
+
+#[derive(Clone)]
+pub(super) struct FlowContainers {
+    constructor: Option<MemberId>,
+    static_blocks: std::rc::Rc<[MemberId]>,
 }
 
 /// A call of `resolveDeclaredMembers`. See `Checker::declared_index_infos_in_progress`.
@@ -537,6 +560,44 @@ pub(super) struct SpreadSymbolOptions {
     pub(super) resolves: bool,
 }
 
+/// `symbol` and `objectFlags` of `getSpreadType`, for the type of an object literal.
+#[derive(Copy, Clone)]
+pub(super) struct SymbolOfSpread {
+    /// See `Shape::symbol_declared_at`.
+    pub(super) declared_at: (FileId, u32, ExprId),
+    /// See `Shape::mapper`.
+    pub(super) mapper: MapperId,
+    pub(super) object_flags: ObjectFlags,
+}
+
+impl SymbolOfSpread {
+    pub(super) fn put_on(self, shape: &mut Shape) {
+        if self.is_non_inferrable() {
+            shape.literal = Literalness::Partial;
+        }
+        shape.contains_widening_type |= self.contains_widening_type();
+        shape.symbol_declared_at = Some(self.declared_at);
+        shape.mapper = self.mapper;
+    }
+
+    /// True if `put_on` would change nothing.
+    pub(super) fn is_on(self, shape: &StoredShape) -> bool {
+        (!self.is_non_inferrable() || shape.literal == Literalness::Partial)
+            && (!self.contains_widening_type() || shape.contains_widening_type)
+            && shape.symbol_declared_at == Some(self.declared_at)
+            && shape.mapper == self.mapper
+    }
+
+    fn is_non_inferrable(self) -> bool {
+        self.object_flags.contains(ObjectFlags::NON_INFERRABLE_TYPE)
+    }
+
+    fn contains_widening_type(self) -> bool {
+        self.object_flags
+            .contains(ObjectFlags::CONTAINS_WIDENING_TYPE)
+    }
+}
+
 /// Collects properties by name, in the order they are first seen.
 struct Builder<'s> {
     shape: Shape<'s>,
@@ -551,6 +612,25 @@ struct Builder<'s> {
     has_non_property_symbols: bool,
     /// The call of `resolveDeclaredMembers` that collects them.
     declaring: Option<Declaring>,
+    /// The entry of `Checker::declared_names` with the names of the members whose names are dynamic.
+    declared_names: Option<usize>,
+}
+
+/// The names `getMembersOfSymbol(symbol)` gave the members of a class or interface whose names are dynamic. `None` if it
+/// isn't late-bindable. See `Checker::declared_names`.
+pub(super) struct DeclaredNames {
+    symbol: Sym,
+    /// The names by the file and the expression between the brackets, in that order.
+    names: Vec<(FileId, ExprId, Option<Atom>)>,
+}
+
+impl DeclaredNames {
+    fn get(&self, file: FileId, e: ExprId) -> Option<Option<Atom>> {
+        let at = self
+            .names
+            .binary_search_by_key(&(file, e), |it| (it.0, it.1));
+        at.ok().map(|at| self.names[at].2)
+    }
 }
 
 impl<'s> Builder<'s> {
@@ -561,6 +641,7 @@ impl<'s> Builder<'s> {
             computed_names: Vec::new(),
             has_non_property_symbols: false,
             declaring: None,
+            declared_names: None,
         }
     }
     /// A builder that adds to `shape`.
@@ -586,7 +667,11 @@ impl<'s> Builder<'s> {
         self.position(name).is_some()
     }
     fn reserve(&mut self, more: usize) {
-        self.shape.props.reserve_exact(more);
+        // Each declaration, base type or constituent adds its own, and the arena keeps what is reallocated.
+        match self.shape.props.is_empty() {
+            true => self.shape.props.reserve_exact(more),
+            false => self.shape.props.reserve(more),
+        }
         let all = self.shape.props.len() + more;
         if all > FEW && all * 2 > self.names.slots.len() {
             self.reserve_names(all);
@@ -716,6 +801,30 @@ impl<'s> IntersectionBuilder<'s> {
     }
 }
 
+/// What `copy_for_heir` keeps from one property of a base type, whose members have the mapper `mapper`, to the next.
+struct Composed {
+    /// The mapper of the most recent property that had its own mapper, and whether that property is a member.
+    from: MapperId,
+    is_member: bool,
+    /// That mapper's composition with `mapper`, and whether `maps_to_deep_references` holds for it.
+    both: MapperId,
+    is_deep: bool,
+    /// Whether it holds for `mapper`, if that was asked.
+    is_base_deep: Option<bool>,
+}
+
+impl Composed {
+    fn new(mapper: MapperId) -> Composed {
+        Composed {
+            from: MapperId::IDENTITY,
+            is_member: true,
+            both: mapper,
+            is_deep: false,
+            is_base_deep: None,
+        }
+    }
+}
+
 impl<'p, 's> Checker<'p, 's> {
     /// `getTypeArguments` for a reference to a class or interface, an array type or a tuple type.
     #[inline]
@@ -753,38 +862,13 @@ impl<'p, 's> Checker<'p, 's> {
         let scope = self.begin_scope();
         if !self.enter(Query::TypeArguments(ty)) {
             let _ = self.end_scope_as(scope, true);
-            // `errorType` for all of `n.TypeParameters()`, including the outer type parameters of
-            // the declaration.
-            let count = match self.data(ty) {
-                TypeData::Ref { target, .. } => {
-                    let declared = self.declared_type(*target);
-                    match self.resolved_type_arguments(declared) {
-                        Some(parameters) => parameters.len(),
-                        // The declared type failed too, so the native stack is exhausted. The
-                        // length still has to be right, because callers index into the list: an
-                        // array type has an element type.
-                        None => {
-                            self.outer_type_params_of_symbol(*target).len()
-                                + self.local_type_params_of_symbol(*target).len()
-                        }
-                    }
-                }
-                TypeData::Tuple { flags, .. } => flags.len(),
-                _ => 0,
-            };
-            return self.provisional_type_arguments(ty, &vec![TypeId::ERROR; count]);
+            return self.error_type_arguments(ty);
         }
         let declared = self.type_arguments_from_node(ty, file, node);
+        self.circular_type_arguments.retain(|&it| it != ty);
         let is_frame_cacheable = self.leave(Query::TypeArguments(ty)).is_ok();
         if self.left_a_cycle {
             // `popTypeResolution` fails.
-            let errors = self.list_of(std::iter::repeat_n(TypeId::ERROR, declared.len()));
-            let stored = (self.end_scope_as(scope, false)).unwrap_or_else(|_| self.cycle_result());
-            let resolved: &'p [TypeId] = (self
-                .p
-                .resolved_type_arguments
-                .insert_ref(&self.task, ty, errors, stored))
-            .1;
             let at = (
                 file,
                 self.hir(file)[node].pos,
@@ -795,7 +879,12 @@ impl<'p, 's> Checker<'p, 's> {
                 _ => self.new_diagnostic(at, 4110, &[]),
             };
             self.add_diagnostic_of(Some(Query::TypeArguments(ty)), err);
-            return resolved;
+            let errors = self.list_of(std::iter::repeat_n(TypeId::ERROR, declared.len()));
+            let stored = (self.end_scope_as(scope, false)).unwrap_or_else(|_| self.cycle_result());
+            let resolved_type_arguments = &self.p.resolved_type_arguments;
+            return resolved_type_arguments
+                .insert_ref(&self.task, ty, errors, stored)
+                .1;
         }
         // `c.instantiateTypes(typeArguments, d.mapper)`. It may request the type arguments of `ty`
         // again, which is not a cycle. tsgo recurses until `instantiationDepth == 100`, every level
@@ -819,6 +908,44 @@ impl<'p, 's> Checker<'p, 's> {
             }
             Err(_) => self.provisional_type_arguments(ty, &instantiated),
         }
+    }
+
+    /// `errorType` for all of `n.TypeParameters()`, including the outer type parameters of the
+    /// declaration.
+    fn error_type_arguments(&mut self, ty: TypeId) -> &'p [TypeId] {
+        let count = match self.data(ty) {
+            TypeData::Ref { target, .. } => {
+                let declared = self.declared_type(*target);
+                match self.resolved_type_arguments(declared) {
+                    Some(parameters) => parameters.len(),
+                    // The declared type failed too, so the native stack is exhausted. The length
+                    // still has to be right, because callers index into the list: an array type has
+                    // an element type.
+                    None => {
+                        self.outer_type_params_of_symbol(*target).len()
+                            + self.local_type_params_of_symbol(*target).len()
+                    }
+                }
+            }
+            TypeData::Tuple { flags, .. } => flags.len(),
+            _ => 0,
+        };
+        self.provisional_type_arguments(ty, &vec![TypeId::ERROR; count])
+    }
+
+    /// `getTypeArguments` in `resolveTypeReferenceMembers`. While the type arguments are being
+    /// resolved, the first request fails, and the members are installed with the error type for each
+    /// of them.
+    fn type_arguments_of_members(&mut self, ty: TypeId) -> &'p [TypeId] {
+        if !self.is_resolving(Query::TypeArguments(ty)) {
+            return self.type_arguments(ty);
+        }
+        if self.circular_type_arguments.contains(&ty) {
+            self.note_members_in_place();
+            return self.error_type_arguments(ty);
+        }
+        self.circular_type_arguments.push(ty);
+        self.type_arguments(ty)
     }
 
     /// Returns `arguments` for a result about `ty` that isn't cacheable. They're stored as the
@@ -845,21 +972,6 @@ impl<'p, 's> Checker<'p, 's> {
             }),
             _ => ty,
         }
-    }
-
-    /// `ty` for callers outside inference, where `NoInfer<T>`, by itself or in a union, is just
-    /// `T`.
-    pub(super) fn without_no_infer(&mut self, ty: TypeId) -> TypeId {
-        if !self.has_type_variables(ty) {
-            return ty;
-        }
-        self.map_type(ty, |c, m| match *c.data(m) {
-            TypeData::Substitution {
-                base,
-                constraint: TypeId::UNKNOWN,
-            } => base,
-            _ => m,
-        })
     }
 
     /// `isNoInferType`
@@ -909,6 +1021,14 @@ impl<'p, 's> Checker<'p, 's> {
 
     /// `getActualTypeVariable`
     pub(super) fn actual_type_variable(&mut self, ty: TypeId) -> TypeId {
+        if !self.is_kind(ty, tf::SUBSTITUTION | tf::INDEXED_ACCESS) {
+            return ty;
+        }
+        self.actual_type_variable_of_access(ty)
+    }
+
+    #[inline(never)]
+    fn actual_type_variable_of_access(&mut self, ty: TypeId) -> TypeId {
         let is_substitution = |c: &Self, t: TypeId| c.is_kind(t, tf::SUBSTITUTION);
         match *self.data(ty) {
             TypeData::Substitution { base, .. } => self.actual_type_variable(base),
@@ -941,7 +1061,7 @@ impl<'p, 's> Checker<'p, 's> {
         }
     }
 
-    fn shape_memo(&mut self, key: TypeId, build: impl FnOnce(&mut Self) -> Shape<'s>) -> Built<'p> {
+    fn shape_memo(&mut self, key: TypeId, build: impl FnMut(&mut Self) -> Shape<'s>) -> Built<'p> {
         self.shape_memo_or(key, build, |_| Shape::new_in(self.arena))
     }
 
@@ -963,17 +1083,46 @@ impl<'p, 's> Checker<'p, 's> {
         }
     }
 
-    fn cache_shape(&mut self, key: TypeId, mut shape: Shape<'s>, stored: Stored) -> Built<'p> {
-        shape.props.shrink_to_fit();
-        shape.call.shrink_to_fit();
-        shape.construct.shrink_to_fit();
-        shape.index.shrink_to_fit();
-        let resolved = Resolved::new(shape);
+    fn cache_shape(&mut self, key: TypeId, shape: Shape<'s>, stored: Stored) -> Built<'p> {
+        self.cache_resolved(key, Resolved::new(shape), stored)
+    }
+
+    fn cache_resolved(&mut self, key: TypeId, resolved: Resolved<'s>, stored: Stored) -> Built<'p> {
         let (shape_handle, resolved) =
             (self.p.shapes).insert_ref(&self.task, key, resolved, stored);
         Built {
             resolved,
             store_handle: Some(shape_handle),
+        }
+    }
+
+    /// `shape_memo` for a synthesized type. Its members are the lists of its own `shape`, so nothing is built, and none
+    /// of the requests in the meantime that `shape_memo_bound` answers can occur.
+    fn members_of_synthesized_type(&mut self, key: TypeId, shape: &StoredShape) -> Built<'p> {
+        if let Some(shape_handle) = self.p.shapes.handle(&self.task, &key) {
+            return Built {
+                resolved: self.p.shapes.at(&self.task, shape_handle),
+                store_handle: Some(shape_handle),
+            };
+        }
+        if let Some(built) = self.provisionally_cached_shape(Query::Shape(key)) {
+            return built;
+        }
+        if !self.enter(Query::Shape(key)) {
+            return self.provisional_shape(Shape::new_in(self.arena));
+        }
+        // SAFETY: `shape` is boxed in the record of `key` and never changes. A published record lives as long as the
+        // session. A task's own record lives until `Task::drop_everything`, which also drops every entry under its id,
+        // and no such entry is shared. Provisional members don't outlive the file.
+        let resolved = Resolved::of(unsafe { Listed::lent_by(shape) }, self.arena);
+        match self.leave(Query::Shape(key)) {
+            Ok(stored) => self.cache_resolved(key, resolved, stored),
+            Err(open) => {
+                let built = self.provisional_members(resolved);
+                let raw = std::ptr::from_ref(built.resolved) as usize as u64;
+                self.cache_provisionally(Query::Shape(key), raw, open);
+                built
+            }
         }
     }
 
@@ -1005,10 +1154,10 @@ impl<'p, 's> Checker<'p, 's> {
     fn shape_memo_or(
         &mut self,
         key: TypeId,
-        build: impl FnOnce(&mut Self) -> Shape<'s>,
-        meanwhile: impl FnOnce(&mut Self) -> Shape<'s>,
+        mut build: impl FnMut(&mut Self) -> Shape<'s>,
+        mut meanwhile: impl FnMut(&mut Self) -> Shape<'s>,
     ) -> Built<'p> {
-        self.shape_memo_bound(MemberBinding::Late, key, build, meanwhile)
+        self.shape_memo_bound(MemberBinding::Late, key, &mut build, &mut meanwhile)
     }
 
     /// `binding` is `MemberBinding::Early` if `build` resolves the members from `earlySymbols` and
@@ -1017,8 +1166,8 @@ impl<'p, 's> Checker<'p, 's> {
         &mut self,
         binding: MemberBinding,
         key: TypeId,
-        build: impl FnOnce(&mut Self) -> Shape<'s>,
-        meanwhile: impl FnOnce(&mut Self) -> Shape<'s>,
+        build: &mut dyn FnMut(&mut Self) -> Shape<'s>,
+        meanwhile: &mut dyn FnMut(&mut Self) -> Shape<'s>,
     ) -> Built<'p> {
         if let Some(shape_handle) = self.p.shapes.handle(&self.task, &key) {
             return Built {
@@ -1046,7 +1195,9 @@ impl<'p, 's> Checker<'p, 's> {
         {
             self.task.hold_back();
             self.close_cycle(0);
+            self.resolving_members_again = Some(key);
             let mut shape = build(self);
+            self.resolving_members_again = None;
             // `resolveAnonymousTypeMembers` computes the index signatures of the static side of a
             // class before its signatures.
             if let TypeData::Anon {
@@ -1059,10 +1210,11 @@ impl<'p, 's> Checker<'p, 's> {
             }
             return self.provisional_shape(shape);
         }
+        // `getResolvedSignature` resets `resolutionStart`, but not `ObjectFlagsMembersResolved`.
         let mut resolved_before = self.members_resolved_before_base_types.iter();
         if let Some(&(_, resolved, _)) = resolved_before.find(|it| it.0 == key)
             && let TypeData::Ref { target, .. } = *self.data(key)
-            && self.stack[self.resolution_start..].contains(&Query::Bases(target))
+            && self.stack[self.first_base_types_start..].contains(&Query::Bases(target))
         {
             self.note_members_in_place();
             return Built {
@@ -1083,8 +1235,17 @@ impl<'p, 's> Checker<'p, 's> {
             || binding == MemberBinding::Late && self.is_late_binding(key)
         {
             self.note_members_in_place_of(key);
+            self.resolving_members_again = Some(key);
             let shape = meanwhile(self);
-            return self.provisional_shape(shape);
+            self.resolving_members_again = None;
+            let built = self.provisional_shape(shape);
+            if let TypeData::Ref { target, .. } = *self.data(key)
+                && let Some(at) = (self.base_types_so_far.iter()).rposition(|it| it.0 == target)
+            {
+                self.members_resolved_before_base_types
+                    .push((key, built.resolved, at));
+            }
+            return built;
         }
         if let Some(built) = self.provisionally_cached_shape(Query::Shape(key)) {
             return built;
@@ -1146,7 +1307,7 @@ impl<'p, 's> Checker<'p, 's> {
     /// members. It assigns the early-bound symbols to its links first, and neither it nor
     /// `resolveStructuredTypeMembers` has a guard, so a request in the meantime resolves `ty`'s
     /// members from the early-bound symbols.
-    fn is_late_binding(&self, ty: TypeId) -> bool {
+    pub(super) fn is_late_binding(&self, ty: TypeId) -> bool {
         if self.late_binding.is_empty() {
             return false;
         }
@@ -1218,17 +1379,46 @@ impl<'p, 's> Checker<'p, 's> {
     /// `symbol.Members` is nil. The links are nil too, so the names are bound again. The outer
     /// call's table replaces this one, and nothing recomputes what was derived from this one, so
     /// re-entering a query here is no reason to roll those results back.
+    ///
+    /// The members of an interface that extends `sym` are such a result, unless the interface has a
+    /// `thisType`. The members that are resolved here are then those of a reference with another
+    /// `this` argument, and the checks of its declaration look at those of its declared type.
     fn resolve_members_from_nil_links(
         &mut self,
         ty: TypeId,
         sym: Sym,
         under: MapperId,
     ) -> Shape<'s> {
+        self.resolving_members_again = None;
         let dropped = self.save_drops_reported();
+        let has_this_type = self.resolves_members_with_this_type(sym);
+        let tainted = (!has_this_type).then(|| self.save_tainted());
         let (binding, bases) = (MemberBinding::Late, BaseMembers::Inherited);
         let shape = self.build_declared_shape(sym, under, binding, bases, None, Some(ty));
         self.restore_drops_reported(dropped);
+        if let Some(tainted) = tainted {
+            self.restore_tainted(tainted);
+        }
         shape
+    }
+
+    /// True if a computed name in `sym` that is being bound resolves the members of a class, or of an interface that has
+    /// a `thisType`.
+    fn resolves_members_with_this_type(&mut self, sym: Sym) -> bool {
+        let side = (self.files().canonical(sym), false);
+        let mut binding = self.late_binding.iter();
+        let height = binding.find(|it| (it.1, it.2) == side).map_or(0, |it| it.0);
+        let in_progress = self.stack.get(height..).unwrap_or_default().iter();
+        let targets: SmallVec<[Sym; 8]> = in_progress
+            .filter_map(|query| match *query {
+                Query::Shape(ty) => match *self.data(ty) {
+                    TypeData::Ref { target, .. } => Some(target),
+                    _ => None,
+                },
+                _ => None,
+            })
+            .collect();
+        targets.into_iter().any(|target| self.has_this_type(target))
     }
 
     /// `getMembersOfSymbol(sym)` in `getTypeFromTypeLiteralOrFunctionOrConstructorTypeNode`: the
@@ -1261,6 +1451,33 @@ impl<'p, 's> Checker<'p, 's> {
             });
         }
         self.members_not_recent(ty)
+    }
+
+    #[inline]
+    fn recent_members_of(&self, ty: TypeId) -> Option<Members<'p>> {
+        let recent = self.recent_members[ty.0 as usize % RECENT_MEMBERS];
+        match recent.resolved {
+            Some(resolved) if recent.ty == ty => Some(Members {
+                resolved,
+                mapper: recent.mapper,
+            }),
+            _ => None,
+        }
+    }
+
+    #[inline(never)]
+    fn stored_members(&mut self, ty: TypeId) -> Option<Members<'p>> {
+        let known = self.p.members.get(&self.task, &ty)?;
+        let resolved = self.p.shapes.at(&self.task, known.shape);
+        self.recent_members[ty.0 as usize % RECENT_MEMBERS] = RecentMembers {
+            resolved: Some(resolved),
+            ty,
+            mapper: known.mapper,
+        };
+        Some(Members {
+            resolved,
+            mapper: known.mapper,
+        })
     }
 
     /// `members` for a type that wasn't queried recently.
@@ -1432,11 +1649,20 @@ impl<'p, 's> Checker<'p, 's> {
                 })
             }
             &TypeData::Ref { target, .. } => {
+                if let Some(assigned) = self.members_assigned_by_inner_call(ty) {
+                    self.note_no_members_in_place();
+                    return Some((assigned, MapperId::IDENTITY));
+                }
+                if let Some(&members) = self.members_up_to_a_limit.get(&ty) {
+                    self.note_state_was_read();
+                    return Some((members, MapperId::IDENTITY));
+                }
                 let declared = self.declared_type(target);
                 if !matches!(self.data(declared), TypeData::Ref { .. }) {
                     return None;
                 }
-                let (params, args) = (self.type_arguments(declared), self.type_arguments(ty));
+                let params = self.type_arguments(declared);
+                let args = self.type_arguments_of_members(ty);
                 // Compared by value, because `args` can be provisional while the final arguments
                 // are stored.
                 let are_provisional = self.resolved_type_arguments(ty) != Some(args);
@@ -1450,13 +1676,9 @@ impl<'p, 's> Checker<'p, 's> {
                     params.len().min(args.len())
                 };
                 let mut pairs: SmallVec<[(TypeId, TypeId); 8]> = SmallVec::new();
-                pairs.extend(
-                    params
-                        .iter()
-                        .copied()
-                        .zip(args.iter().copied())
-                        .take(actual),
-                );
+                for (&param, &arg) in params.iter().zip(args).take(actual) {
+                    pairs.push((param, arg));
+                }
                 pairs.push((self.intern(TypeData::ThisParam(target)), this));
                 let mapper = self.types().mapper_of(&pairs);
                 let binding = match self.gets_early_symbols_permanently(target, ty) {
@@ -1531,12 +1753,15 @@ impl<'p, 's> Checker<'p, 's> {
                 } else {
                     (declared, MapperId::IDENTITY)
                 };
+                if this == ty {
+                    self.references_in_resolution.push((ty, false));
+                }
                 // `getResolvedMembersOrExportsOfSymbol`: while the late-bound names are being
                 // resolved, the members with literal names are available.
                 let mut resolved = self.shape_memo_bound(
                     binding,
                     key,
-                    |c| {
+                    &mut |c| {
                         if are_provisional && key == ty {
                             c.mark_tainted_from(c.frames.len() - 1);
                         }
@@ -1546,7 +1771,7 @@ impl<'p, 's> Checker<'p, 's> {
                         let bases = BaseMembers::Inherited;
                         c.build_declared_shape(target, under, binding, bases, Some(key), Some(ty))
                     },
-                    |c| {
+                    &mut |c| {
                         // `resolveObjectTypeMembers`: the declared members, then the base types,
                         // then the members of those.
                         let is_bound = !c.is_late_binding(key);
@@ -1578,7 +1803,19 @@ impl<'p, 's> Checker<'p, 's> {
                 } else {
                     mapper
                 };
-                Some((resolved, outer))
+                if this != ty {
+                    return Some((resolved, outer));
+                }
+                let has_index_infos = !resolved.resolved.shape.index.is_empty();
+                let members = match outer == MapperId::IDENTITY || !has_index_infos {
+                    true => (resolved, outer),
+                    false => self.instantiate_declared_index_infos(ty, target, resolved, outer),
+                };
+                self.references_in_resolution.pop();
+                for reference in &mut self.references_in_resolution {
+                    reference.1 |= reference.0 == ty;
+                }
+                Some(members)
             }
             &TypeData::Anon { origin, mapper } => {
                 if let Origin::Mapped(file, node) = origin {
@@ -1649,9 +1886,21 @@ impl<'p, 's> Checker<'p, 's> {
                         }
                         list.push(sig);
                     }
-                    if let [(file, func)] = decls[..] {
-                        let symbol = c.bound(file).symbol_of_function(c.hir(file), func);
-                        shape = c.with_expandos(shape, file, symbol);
+                    if let Some(&(file, func)) = decls.first() {
+                        let bound = c.bound(file);
+                        let symbol = bound.symbol_of_function(c.hir(file), func);
+                        // `lateBindMember` creates a symbol without exports.
+                        let has_exports =
+                            symbol.is_some() && bound.symbol(symbol).exports.is_some();
+                        let is_of_symbol = |&(of, func): &(FileId, FnId)| {
+                            of == file && bound.symbol_of_function(c.hir(file), func) == symbol
+                        };
+                        if has_exports
+                            && decls.iter().all(is_of_symbol)
+                            && !c.is_late_bound_function(file, func, symbol)
+                        {
+                            shape = c.with_expandos(shape, file, symbol);
+                        }
                     }
                     shape
                 });
@@ -1665,7 +1914,7 @@ impl<'p, 's> Checker<'p, 's> {
                 ))
             }
             TypeData::Synth(shape) => {
-                let resolved = self.shape_memo(ty, |_| (**shape).clone_in(self.arena));
+                let resolved = self.members_of_synthesized_type(ty, shape);
                 Some((resolved, MapperId::IDENTITY))
             }
             &TypeData::ReverseMapped { source, mapped, of } => {
@@ -1674,8 +1923,9 @@ impl<'p, 's> Checker<'p, 's> {
                 Some((resolved, MapperId::IDENTITY))
             }
             TypeData::Tuple { flags, .. } => {
-                self.count_instantiation_of_tuple_base_type(flags);
-
+                if !self.tuples_with_known_length.contains(&ty) {
+                    self.count_instantiation_of_tuple_base_type(flags, 1);
+                }
                 self.tuple_members(ty, ty)
             }
             // Its properties. See `structured_members`.
@@ -1691,7 +1941,7 @@ impl<'p, 's> Checker<'p, 's> {
     /// `resolveAnonymousTypeMembers` is instantiating them.
     pub(super) fn has_no_members_in_place(&mut self, ty: TypeId) -> bool {
         let mut in_progress = self.index_infos_in_instantiation.iter();
-        let is_in_progress = in_progress.any(|it| it.ty == ty);
+        let is_in_progress = in_progress.any(|it| it.ty == ty && !it.is_reference);
         if is_in_progress {
             self.note_no_members_in_place();
         }
@@ -1724,19 +1974,10 @@ impl<'p, 's> Checker<'p, 's> {
         if declared.index.is_empty() {
             return (target, mapper);
         }
-        let (scope, in_place) = (self.begin_scope(), self.members_in_place_hits);
-        let (limit_hits, hit_at) = (self.instantiation_limit_hits, self.members_in_place_hit_at);
-        self.index_infos_in_instantiation
-            .push(IndexInfosInInstantiation {
-                ty,
-                instantiations: FxHashMap::default(),
-                hits: 0,
-            });
-        let values: SmallVec<[TypeId; 2]> = (declared.index.iter())
-            .map(|info| self.instantiate(info.value, mapper))
-            .collect();
-        let popped = self.index_infos_in_instantiation.pop();
-        let marks = self.members_in_place_hits - in_place;
+        let limit_hits = self.instantiation_limit_hits;
+        let declared_values = declared.index.iter().map(|info| info.value);
+        let (values, scope, marks) =
+            self.instantiate_values_of_index_infos(ty, false, declared_values, mapper);
         if marks == 0 {
             let is_valid_for_every_caller = self.instantiation_limit_hits == limit_hits
                 && self.index_infos_in_instantiation.is_empty();
@@ -1752,30 +1993,39 @@ impl<'p, 's> Checker<'p, 's> {
             }
             return (target, mapper);
         }
-        if self.index_infos_in_instantiation.is_empty()
-            && popped.is_some_and(|outermost| outermost.hits == marks)
-            && self.non_cacheable_mark() == (scope.counters.0 + marks, scope.counters.1)
-        {
-            // The only members read in place are the ones that are complete now, and no caller has
-            // seen the marks.
-            self.members_in_place_hits = in_place;
-            (self.cycles, self.members_in_place_hit_at) = (scope.counters.0, hit_at);
-        }
-        let mut shape = declared.clone_in(self.arena);
-        for prop in &mut shape.props {
+        let values: SmallVec<[(usize, TypeId); 2]> = values.into_iter().enumerate().collect();
+        self.members_with_values_of_index_infos(ty, target, mapper, &values, scope)
+    }
+
+    /// The members of `target` under `mapper`, computed since `scope` began, where the index infos at some positions have
+    /// these value types. They're stored under `key`.
+    fn members_with_values_of_index_infos(
+        &mut self,
+        key: TypeId,
+        target: Built<'p>,
+        mapper: MapperId,
+        values: &[(usize, TypeId)],
+        scope: Scope,
+    ) -> (Built<'p>, MapperId) {
+        let mut shape = target.resolved.shape.clone_in(self.arena);
+        let (props, call, construct, index) = shape.lists_mut();
+        for prop in props {
             self.instantiate_prop(prop, mapper);
         }
-        for sig in shape.call.iter_mut().chain(shape.construct.iter_mut()) {
+        for sig in call.iter_mut().chain(construct) {
             *sig = self.instantiate_sig(*sig, mapper);
         }
-        for (info, value) in shape.index.iter_mut().zip(values) {
-            info.value = value;
+        for (i, info) in index.iter_mut().enumerate() {
+            info.value = match values.iter().find(|it| it.0 == i) {
+                Some(&(_, value)) => value,
+                None => self.instantiate(info.value, mapper),
+            };
         }
         let own = Resolved::of(shape, self.arena);
         let built = match self.end_scope(scope) {
             Ok(stored) if target.store_handle.is_some() => {
                 let (shape_handle, resolved) =
-                    (self.p.shapes).insert_ref(&self.task, ty, own, stored);
+                    (self.p.shapes).insert_ref(&self.task, key, own, stored);
                 Built {
                     resolved,
                     store_handle: Some(shape_handle),
@@ -1786,13 +2036,157 @@ impl<'p, 's> Checker<'p, 's> {
         (built, MapperId::IDENTITY)
     }
 
+    /// `instantiateIndexInfos` in `resolveObjectTypeMembers` of `ty`, a reference to `target` that is its own `this`,
+    /// whose members are those of `declared` under `mapper`. No member of `ty` is assigned yet. So a value type that needs
+    /// them begins the call again, and that ends at `instantiationDepth == 100`. Returns the members of `ty`.
+    ///
+    /// FOR SPEED, a reference shares the members of its target, and each reader instantiates the value type it reads.
+    /// `ty` only gets its own members if the call began again.
+    fn instantiate_declared_index_infos(
+        &mut self,
+        ty: TypeId,
+        target: Sym,
+        declared: Built<'p>,
+        mapper: MapperId,
+    ) -> (Built<'p>, MapperId) {
+        let mut infos: SmallVec<[(usize, TypeId); 2]> = SmallVec::new();
+        for (i, info) in declared.resolved.shape.index.iter().enumerate() {
+            if self.types().instantiation_class(info.value) == InstantiationClass::Other
+                && let Some((file, member)) = info.declaration
+                && self.is_declared_member(target, file, member)
+            {
+                infos.push((i, info.value));
+            }
+        }
+        // Once a call inside this one has assigned the members, they're in place.
+        if infos.is_empty() || self.references_in_resolution.contains(&(ty, true)) {
+            return (declared, mapper);
+        }
+        let values = infos.iter().map(|it| it.1);
+        let (values, scope, _) = self.instantiate_values_of_index_infos(ty, true, values, mapper);
+        let began_again = self.references_in_resolution.last() == Some(&(ty, true));
+        let is_inner = (self.index_infos_in_instantiation.iter()).any(|it| it.ty == ty);
+        if !began_again && !is_inner {
+            _ = self.end_scope(scope);
+            return (declared, mapper);
+        }
+        let values: SmallVec<[(usize, TypeId); 2]> = (infos.iter().zip(&values))
+            .map(|(it, &value)| (it.0, value))
+            .collect();
+        if !is_inner {
+            let key = match self.declared_type(target) == ty {
+                true => self.type_with_this_argument(ty, ty),
+                false => ty,
+            };
+            let (members, mapper) =
+                self.members_with_values_of_index_infos(key, declared, mapper, &values, scope);
+            if members.store_handle.is_none() {
+                self.members_up_to_a_limit.insert(ty, members);
+            }
+            return (members, mapper);
+        }
+        // The inherited index infos are instantiated once those of `target` are in place.
+        for reference in &mut self.references_in_resolution {
+            reference.1 |= reference.0 == ty;
+        }
+        let unstored = Built {
+            resolved: declared.resolved,
+            store_handle: None,
+        };
+        let (assigned, mapper) =
+            self.members_with_values_of_index_infos(ty, unstored, mapper, &values, scope);
+        for caller in &mut self.index_infos_in_instantiation {
+            if caller.ty == ty {
+                caller.assigned = Some(assigned);
+            }
+        }
+        self.note_no_members_in_place();
+        (assigned, mapper)
+    }
+
+    fn members_assigned_by_inner_call(&self, ty: TypeId) -> Option<Built<'p>> {
+        let mut in_progress = self.index_infos_in_instantiation.iter();
+        in_progress.find(|it| it.ty == ty)?.assigned
+    }
+
+    /// Instantiates the value types of the index signatures of `ty` while it's in `index_infos_in_instantiation`. Also
+    /// returns the scope that began before that and how often members in place were read in it.
+    fn instantiate_values_of_index_infos(
+        &mut self,
+        ty: TypeId,
+        is_reference: bool,
+        values: impl Iterator<Item = TypeId>,
+        mapper: MapperId,
+    ) -> (SmallVec<[TypeId; 2]>, Scope, u64) {
+        let (scope, in_place) = (self.begin_scope(), self.members_in_place_hits);
+        let hit_at = self.members_in_place_hit_at;
+        self.index_infos_in_instantiation
+            .push(IndexInfosInInstantiation {
+                ty,
+                is_reference,
+                assigned: None,
+                instantiations: FxHashMap::default(),
+                hits: 0,
+            });
+        // `resolveObjectTypeMembers` creates a mapper, so nothing is in the cache of the active one.
+        let outer = match is_reference {
+            true => self.take_instantiations_under_active_mappers(),
+            false => Vec::new(),
+        };
+        let values = values.map(|it| self.instantiate(it, mapper)).collect();
+        if is_reference {
+            self.take_instantiations_under_active_mappers();
+            self.instantiations_up_to_a_limit.extend(outer);
+        }
+        let popped = self.index_infos_in_instantiation.pop();
+        let marks = self.members_in_place_hits - in_place;
+        if marks != 0
+            && self.index_infos_in_instantiation.is_empty()
+            && popped.is_some_and(|outermost| outermost.hits == marks)
+            && self.non_cacheable_mark() == (scope.counters.0 + marks, scope.counters.1)
+        {
+            // The only members read in place are the ones that are complete now, and no caller has
+            // seen the marks.
+            self.members_in_place_hits = in_place;
+            (self.cycles, self.members_in_place_hit_at) = (scope.counters.0, hit_at);
+        }
+        (values, scope, marks)
+    }
+
+    /// Removes the entries of `instantiations_up_to_a_limit` that are valid under an active mapper.
+    fn take_instantiations_under_active_mappers(
+        &mut self,
+    ) -> Vec<((TypeId, MapperId), (u32, TypeId, Option<u64>))> {
+        let entries = &mut self.instantiations_up_to_a_limit;
+        let taken = (entries.iter())
+            .filter(|(_, value)| value.0 != 0)
+            .map(|(&key, &value)| (key, value))
+            .collect();
+        entries.retain(|_, value| value.0 == 0);
+        taken
+    }
+
+    /// True if a declaration of `sym` contains `member`.
+    fn is_declared_member(&self, sym: Sym, file: FileId, member: MemberId) -> bool {
+        (self.files().decls_of(sym)).into_iter().any(|(at, decl)| {
+            let members = match at == file {
+                true => decl.members_of_class_or_interface(self.hir(file)),
+                false => None,
+            };
+            members.is_some_and(|members| members.iter().any(|it| it == member))
+        })
+    }
+
     /// The identity mapper over the same type parameters.
     fn identity_of(&mut self, mapper: MapperId) -> MapperId {
         let mapping = self.types().mapping(mapper);
         if mapping.iter().all(|p| p.0 == p.1) {
             return mapper;
         }
-        let pairs: SmallVec<[(TypeId, TypeId); 8]> = mapping.iter().map(|p| (p.0, p.0)).collect();
+        let mut pairs: SmallVec<[(TypeId, TypeId); 8]> = SmallVec::new();
+        for pair in mapping {
+            pairs.push((pair.0, pair.0));
+        }
         self.types().mapper_of(&pairs)
     }
 
@@ -1849,11 +2243,24 @@ impl<'p, 's> Checker<'p, 's> {
             && self.bound(file).symbol_of_expr(obj).is_none()
             && let Some(global) = self.files().global(known::Symbol, SymFlags::VALUE)
         {
-            let constructor = self.type_of_symbol(global);
-            if let Some(ty) = self.type_of_property(constructor, name)
-                && let Some(found) = self.property_name_of_type(ty)
-            {
-                return Some(found);
+            if let Some(found) = self.name_of_declared_member_in_progress(file, e) {
+                return found;
+            }
+            // If `Symbol` has no such property, this requests the members of `Function` and `Object`, which may be what
+            // the name is a member of.
+            if self.symbol_names_in_progress.contains(&(file, e)) {
+                self.task.hold_back();
+                self.close_cycle(0);
+            } else {
+                self.symbol_names_in_progress.push((file, e));
+                let constructor = self.type_of_symbol(global);
+                let ty = self.type_of_property(constructor, name);
+                self.symbol_names_in_progress.pop();
+                if let Some(ty) = ty
+                    && let Some(found) = self.property_name_of_type(ty)
+                {
+                    return Some(found);
+                }
             }
         }
         let ty = self.check_computed_property_name(file, e);
@@ -1898,6 +2305,19 @@ impl<'p, 's> Checker<'p, 's> {
 
     /// `getPropertyNameFromType`: the property a value of type `ty` names when used as a key.
     pub fn property_name_of_type(&mut self, ty: TypeId) -> Option<Atom> {
+        fn push_decimal(text: &mut Vec<u8>, number: u32) {
+            let mut digits = [0; 10];
+            let (mut at, mut rest) = (digits.len(), number);
+            loop {
+                at -= 1;
+                digits[at] = b'0' + (rest % 10) as u8;
+                rest /= 10;
+                if rest == 0 {
+                    break;
+                }
+            }
+            text.extend_from_slice(&digits[at..]);
+        }
         match *self.data(ty) {
             TypeData::StringLit { value, .. }
             | TypeData::EnumLit {
@@ -1910,14 +2330,21 @@ impl<'p, 's> Checker<'p, 's> {
                 ..
             } => Some(self.number_name(f64::from_bits(bits))),
             TypeData::UniqueSymbol { symbol, name } => {
-                let mut text = self.atoms().bytes(name).to_vec();
+                let written = self.atoms().bytes(name);
+                let mut text = Vec::with_capacity(written.len() + "@.m".len() + 2 * 10);
+                text.extend_from_slice(written);
                 match symbol {
                     UniqueSymbolDeclaration::Variable(variable) => {
-                        let id = format!("@{}.{}", variable.file.0, variable.id.0);
-                        text.extend_from_slice(id.as_bytes());
+                        text.push(b'@');
+                        push_decimal(&mut text, variable.file.0);
+                        text.push(b'.');
+                        push_decimal(&mut text, variable.id.0);
                     }
                     UniqueSymbolDeclaration::Member(file, member) => {
-                        text.extend_from_slice(format!("@{}.m{}", file.0, member.0).as_bytes());
+                        text.push(b'@');
+                        push_decimal(&mut text, file.0);
+                        text.extend_from_slice(b".m");
+                        push_decimal(&mut text, member.0);
                     }
                     UniqueSymbolDeclaration::SymbolConstructor => {}
                 }
@@ -1931,10 +2358,17 @@ impl<'p, 's> Checker<'p, 's> {
         let intern = || self.atoms().intern(&crate::atom::number_to_string(n));
         // FOR SPEED: every element of an array literal with a contextual type looks up the name of
         // its index.
-        let index = n as usize;
-        if index as f64 != n || index >= 256 {
-            return intern();
+        let index = n as i32;
+        if f64::from(index) != n || !(0..256).contains(&index) {
+            let bits = n.to_bits();
+            let mut names = self.names_of_other_numbers.borrow_mut();
+            let known = &mut names[(bits.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 56) as usize];
+            if known.0 != bits || known.1 == Atom::NONE {
+                *known = (bits, intern());
+            }
+            return known.1;
         }
+        let index = index as usize;
         let mut names = self.names_of_small_numbers.borrow_mut();
         if names.len() <= index {
             names.resize(index + 1, Atom::NONE);
@@ -1970,13 +2404,16 @@ impl<'p, 's> Checker<'p, 's> {
         let mut group_indexes = FxHashMap::<Atom, usize>::default();
         for m in members.iter() {
             let member = &hir[m];
-            if (has_static_side && member.flags.contains(Flags::STATIC)) != want_static {
+            let is_constructor = member.kind == MemberKind::Constructor;
+            let is_static = member.flags.contains(Flags::STATIC);
+            // `bindParameter` declares the properties of a constructor for the instance, also where it's `static`.
+            if (has_static_side && is_static && !is_constructor) != want_static {
                 continue;
             }
             let is_dynamic = matches!(member.key, PropKey::Computed(e) if is_dynamic_name(hir, e));
             // `getResolvedMembersOrExportsOfSymbol`: `isStatic == HasStaticModifier(member)`, no
             // matter what declares the member.
-            if is_dynamic && (early || member.flags.contains(Flags::STATIC) != want_static) {
+            if is_dynamic && (early || is_static != want_static) {
                 continue;
             }
             // `getDeclarationName`: a private name outside every class is `InternalSymbolNameMissing`, and
@@ -1992,7 +2429,14 @@ impl<'p, 's> Checker<'p, 's> {
                 | MemberKind::Method
                 | MemberKind::Getter
                 | MemberKind::Setter => {
-                    let Some(name) = self.declared_member_name(file, member.key) else {
+                    let known = match (b.declared_names, member.key) {
+                        (Some(at), PropKey::Computed(e)) if is_dynamic => {
+                            self.declared_names[at].get(file, e)
+                        }
+                        _ => None,
+                    };
+                    let name = known.unwrap_or_else(|| self.declared_member_name(file, member.key));
+                    let Some(name) = name else {
                         b.computed_names.push((file, m));
                         // `getMembersOfSymbol`: the instance member table also contains the type
                         // parameters.
@@ -2091,10 +2535,7 @@ impl<'p, 's> Checker<'p, 's> {
                     }
                 }
                 MemberKind::Constructor => {
-                    if want_static {
-                        continue;
-                    }
-                    b.has_non_property_symbols = true;
+                    b.has_non_property_symbols |= !is_static;
                     for p in hir[member.func].params.iter() {
                         let param = &hir[p];
                         if !param.flags.contains(Flags::PARAMETER_PROPERTY) {
@@ -2125,10 +2566,22 @@ impl<'p, 's> Checker<'p, 's> {
                         if symbol.is_none() {
                             continue;
                         }
+                        let source = PropSource::Symbol(self.files().sym(file, symbol));
+                        // `ValueDeclaration` is the first of several declarations. A later one adds its `?`.
+                        if let Some(i) = b.position(name)
+                            && b.shape.props[i].source == source
+                        {
+                            let optional =
+                                flags & (PropFlags::OPTIONAL | PropFlags::WITHOUT_OPTIONALITY);
+                            if !b.shape.props[i].flags.contains(PropFlags::OPTIONAL) {
+                                b.shape.props[i].flags |= optional;
+                            }
+                            continue;
+                        }
                         b.add(Prop {
                             name,
                             flags,
-                            source: PropSource::Symbol(self.files().sym(file, symbol)),
+                            source,
                             mapper: MapperId::IDENTITY,
                             name_type: TypeId::UNRESOLVED,
                         });
@@ -2208,10 +2661,16 @@ impl<'p, 's> Checker<'p, 's> {
                     let existing_prop = &mut b.shape.props[i];
                     let mut other = prop.flags;
                     // A parameter property and a member with the same name are one symbol.
-                    // `symbol.ValueDeclaration` determines its flags.
-                    if matches!(files.value_declaration(sym), Some((_, Decl::Member(_)))) {
+                    // `getDeclarationModifierFlagsFromSymbol`: the getter or `symbol.ValueDeclaration`
+                    // determines its flags.
+                    if list
+                        .iter()
+                        .any(|&(f, m)| self.hir(f)[m].kind == MemberKind::Getter)
+                        || matches!(files.value_declaration(sym), Some((_, Decl::Member(_))))
+                    {
                         other = std::mem::replace(&mut existing_prop.flags, other);
                     }
+                    existing_prop.flags |= other & (PropFlags::ACCESSOR | PropFlags::WRITE_ONLY);
                     if other.contains(PropFlags::OPTIONAL)
                         && !existing_prop.flags.contains(PropFlags::OPTIONAL)
                     {
@@ -2295,7 +2754,7 @@ impl<'p, 's> Checker<'p, 's> {
                 flags |= PropFlags::WITHOUT_OPTIONALITY;
             }
         }
-        if list.iter().all(|d| kind(d) == MemberKind::Setter) {
+        if symbol_flags & SymFlags::ACCESSOR == SymFlags::SET_ACCESSOR {
             flags |= PropFlags::WRITE_ONLY;
         }
         // `isReadonlySymbol`
@@ -2498,7 +2957,7 @@ impl<'p, 's> Checker<'p, 's> {
     /// `isStaticPrivateIdentifierProperty`
     pub(super) fn is_static_private_name(&self, prop: &Prop) -> bool {
         matches!(self.value_declaration_of_prop(prop), Some((file, Decl::Member(m))) if {
-            let member = &self.hir(file)[m];
+            let member = &self.trees_of_any_file(file).hir[m];
             matches!(member.key, PropKey::Private(_)) && member.flags.contains(Flags::STATIC)
         })
     }
@@ -2530,13 +2989,20 @@ impl<'p, 's> Checker<'p, 's> {
                 _ => {}
             }
         }
+        if matches!(prop.source, PropSource::Symbol(_))
+            && !(prop.flags)
+                .intersects(PropFlags::METHOD | PropFlags::ACCESSOR | PropFlags::WRITE_ONLY)
+            && !matches!(self.atoms().bytes(prop.name), [b'#' | 0xFE, ..])
+        {
+            return true;
+        }
         let (mut in_class, mut is_private) = (false, false);
         scan_declarations(self, &prop.source, &mut in_class, &mut is_private);
         // `createUnionOrIntersectionProperty`: a property that several members of an intersection
         // have is never a method.
         let kinds = match prop.source {
-            PropSource::Intersected(..) => PropFlags::ACCESSOR,
-            _ => PropFlags::METHOD | PropFlags::ACCESSOR,
+            PropSource::Intersected(..) => PropFlags::ACCESSOR | PropFlags::WRITE_ONLY,
+            _ => PropFlags::METHOD | PropFlags::ACCESSOR | PropFlags::WRITE_ONLY,
         };
         !in_class || !is_private && !prop.flags.intersects(kinds)
     }
@@ -2678,7 +3144,7 @@ impl<'p, 's> Checker<'p, 's> {
             return None;
         };
         let mut pairs: SmallVec<[(TypeId, TypeId); 8]> = SmallVec::new();
-        let arguments = self.type_arguments(ty);
+        let arguments = self.type_arguments_of_members(ty);
         for (i, &argument) in (0..).zip(arguments) {
             let parameter = self.intern(TypeData::Marker(Marker::TupleElement(i)));
             pairs.push((parameter, argument));
@@ -2776,54 +3242,18 @@ impl<'p, 's> Checker<'p, 's> {
             None => self.members(base),
         };
         let Some(members) = members else { return };
+        // Nothing that uses them is kept, and in a long chain of base types they'd take gigabytes.
+        if self.rejects_every_query() {
+            return;
+        }
         let mapper = members.mapper;
         b.reserve(members.shape().props.len());
-        // The mapper of the most recent property that had its own mapper, whether that property is
-        // a member, and the mapper's composition with `mapper`.
-        let mut composed = (MapperId::IDENTITY, true, mapper);
+        let mut composed = Composed::new(mapper);
         for prop in &members.shape().props {
             if b.has(prop.name) {
                 continue;
             }
-            let mut prop = prop.clone_in(self.arena);
-            if self.types().separate_key(&prop).is_some() {
-                self.compose_mapper_of_prop(&mut prop, mapper);
-                // The composed mapper includes the property's key, so no other property shares it.
-                composed = (MapperId::IDENTITY, true, mapper);
-                b.add_new(prop);
-                continue;
-            }
-            match &mut prop.source {
-                PropSource::Type(t) | PropSource::Copy(t, ..) => *t = self.instantiate(*t, mapper),
-                // `instantiateSymbol` returns the symbol unchanged. A symbol that it instantiated
-                // for a base type has a mapper.
-                PropSource::Symbol(_) if prop.flags.contains(PropFlags::THISLESS) => {}
-                &mut PropSource::Symbol(sym)
-                    if prop.mapper == MapperId::IDENTITY
-                        && self.is_thisless_for_this_mapper(sym) =>
-                {
-                    prop.flags |= PropFlags::THISLESS;
-                }
-                source => {
-                    let is_member = matches!(source, PropSource::Symbol(_));
-                    if prop.mapper == MapperId::IDENTITY {
-                        prop.mapper = mapper;
-                    } else {
-                        if (prop.mapper, is_member) != (composed.0, composed.1) {
-                            // A member's mapper maps the type parameters of the class or interface
-                            // that declares it, and `mapper` maps those of `base`, which the
-                            // declaration can't mention. A plain composition would grow with every
-                            // level.
-                            let both = match is_member {
-                                true => self.map_mapper(prop.mapper, mapper),
-                                false => self.compose(prop.mapper, mapper),
-                            };
-                            composed = (prop.mapper, is_member, both);
-                        }
-                        prop.mapper = composed.2;
-                    }
-                }
-            }
+            let prop = self.copy_for_heir(prop, mapper, &mut composed);
             b.add_new(prop);
         }
         let members = match self.data(base) {
@@ -2850,12 +3280,80 @@ impl<'p, 's> Checker<'p, 's> {
         }
     }
 
+    /// The copy of `prop` that an heir gets. `prop` is a property of a base type whose members have `mapper`. `composed`
+    /// is for the properties of that base type.
+    #[inline]
+    fn copy_for_heir(
+        &mut self,
+        prop: &Prop,
+        mapper: MapperId,
+        composed: &mut Composed,
+    ) -> Prop<'s> {
+        let mut prop = prop.clone_in(self.arena);
+        if self.types().separate_key(&prop).is_some() {
+            self.compose_mapper_of_prop(&mut prop, mapper);
+            // The composed mapper includes the property's key, so no other property shares it.
+            *composed = Composed::new(mapper);
+            return prop;
+        }
+        match &mut prop.source {
+            PropSource::Type(t) | PropSource::Copy(t, ..) => *t = self.instantiate(*t, mapper),
+            // `instantiateSymbol` returns the symbol unchanged. A symbol that it instantiated
+            // for a base type has a mapper.
+            PropSource::Symbol(_) if prop.flags.contains(PropFlags::THISLESS) => {}
+            &mut PropSource::Symbol(sym)
+                if prop.mapper == MapperId::IDENTITY && self.is_thisless_for_this_mapper(sym) =>
+            {
+                prop.flags |= PropFlags::THISLESS;
+            }
+            source => {
+                let is_member = matches!(source, PropSource::Symbol(_));
+                if prop.mapper == MapperId::IDENTITY {
+                    prop.mapper = mapper;
+                    if is_member {
+                        let is_deep = *(composed.is_base_deep)
+                            .get_or_insert_with(|| self.maps_to_deep_references(mapper));
+                        prop.flags.set(PropFlags::HAS_DEEP_MAPPER, is_deep);
+                    }
+                } else {
+                    if (prop.mapper, is_member) != (composed.from, composed.is_member) {
+                        // A member's mapper maps the type parameters of the class or interface
+                        // that declares it, and `mapper` maps those of `base`, which the
+                        // declaration can't mention. A plain composition would grow with every
+                        // level.
+                        // No level gets lost where what it refers to is instantiated.
+                        let is_deep = prop.flags.contains(PropFlags::HAS_DEEP_MAPPER);
+                        let both = match is_member {
+                            true => self.map_mapper_for_member(prop.mapper, mapper, is_deep),
+                            false => self.compose(prop.mapper, mapper),
+                        };
+                        composed.is_deep =
+                            is_member && (is_deep || self.maps_to_deep_references(both));
+                        (composed.from, composed.is_member) = (prop.mapper, is_member);
+                        composed.both = both;
+                    }
+                    prop.mapper = composed.both;
+                    prop.flags.set(PropFlags::HAS_DEEP_MAPPER, composed.is_deep);
+                }
+            }
+        }
+        prop
+    }
+
     /// True if, for the class or interface `sym`, "the members of a base type, instantiated" can
     /// differ from "the members of the instantiated base type". That's the case if a base type is a
     /// type parameter (`isValidBaseType`), a generic intersection, which `getReducedType` can turn
     /// into `never`, a tuple with a `...T` (`createNormalizedTupleType`), or an instantiation of
     /// such a class or interface with a generic type argument.
     fn inherits_from_type_arguments(&mut self, sym: Sym) -> bool {
+        self.inherits_from_type_arguments_past(sym, &mut Default::default())
+    }
+
+    fn inherits_from_type_arguments_past(
+        &mut self,
+        sym: Sym,
+        asked: &mut crate::util::FxHashSet<Sym>,
+    ) -> bool {
         for &base in self.base_types(sym).iter() {
             let is_keyed_by_arguments = match self.data(base) {
                 TypeData::TypeParam(..) => true,
@@ -2866,7 +3364,8 @@ impl<'p, 's> Checker<'p, 's> {
                 &TypeData::Ref { target, .. } => {
                     target != sym
                         && self.has_type_variables(base)
-                        && self.inherits_from_type_arguments(target)
+                        && asked.insert(target)
+                        && self.inherits_from_type_arguments_past(target, asked)
                 }
                 _ => false,
             };
@@ -2925,10 +3424,21 @@ impl<'p, 's> Checker<'p, 's> {
     }
 
     fn has_base_type_among(&mut self, sym: Sym, types: &[TypeId]) -> bool {
+        self.has_base_type_among_past(sym, types, &mut Default::default())
+    }
+
+    fn has_base_type_among_past(
+        &mut self,
+        sym: Sym,
+        types: &[TypeId],
+        asked: &mut crate::util::FxHashSet<Sym>,
+    ) -> bool {
         for &base in self.base_types(sym).iter() {
             let is_among = types.contains(&base)
                 || matches!(*self.data(base), TypeData::Ref { target, .. }
-                    if target != sym && self.has_base_type_among(target, types));
+                    if target != sym
+                        && asked.insert(target)
+                        && self.has_base_type_among_past(target, types, asked));
             if is_among {
                 return true;
             }
@@ -2949,6 +3459,9 @@ impl<'p, 's> Checker<'p, 's> {
         in_place: Option<TypeId>,
         resolving: Option<TypeId>,
     ) -> Shape<'s> {
+        let is_again = self.resolving_members_again.take().is_some_and(
+            |key| matches!(*self.data(key), TypeData::Ref { target, .. } if target == sym),
+        );
         let mut b = Builder::new_in(self.arena);
         let declaring = Declaring {
             symbol: sym,
@@ -2957,10 +3470,24 @@ impl<'p, 's> Checker<'p, 's> {
         b.declaring = Some(declaring);
         let binding = self.binding_of_side(sym, false, binding);
         let is_late = binding == MemberBinding::Late;
-        if is_late {
+        // `declaredMembersResolved`: `declaredMembers` is in place, so no name is bound again.
+        if is_late && is_again {
+            b.declared_names = (self.declared_names.iter()).rposition(|it| it.symbol == sym);
+        }
+        let may_pass_by_lists_above = self.class_members_by_name.is_on
+            && is_late
+            && under == MapperId::IDENTITY
+            && base_members == BaseMembers::Inherited
+            && self.resolves_no_members();
+        let binds_names = is_late && b.declared_names.is_none();
+        if binds_names {
             self.declared_members_in_progress.push(declaring);
         }
-        let reads_names = is_late && self.begin_late_binding(sym, false);
+        let reads_names = binds_names && self.begin_late_binding(sym, false);
+        if binds_names {
+            b.declared_names = self.bind_declared_names(sym);
+        }
+        let has_declared_names = binds_names && b.declared_names.is_some();
         for (file, decl) in self.files().decls_of(sym) {
             let Some(members) = decl.members_of_class_or_interface(self.hir(file)) else {
                 continue;
@@ -2976,7 +3503,7 @@ impl<'p, 's> Checker<'p, 's> {
         if reads_names {
             self.late_binding.pop();
         }
-        if is_late {
+        if binds_names {
             self.declared_members_in_progress.pop();
         }
         self.add_index_signatures_of_computed_names(&mut b);
@@ -3006,7 +3533,8 @@ impl<'p, 's> Checker<'p, 's> {
             self.resolving_at_base_types.pop();
         }
         let own = b.shape.props.len();
-        let inherits = base_members == BaseMembers::Inherited;
+        let inherits = base_members == BaseMembers::Inherited
+            && !(may_pass_by_lists_above && self.inherit_from_plain_classes(&mut b, sym));
         self.inheriting.extend(in_place.zip(resolving));
         for base in bases.iter().copied().filter(|_| inherits) {
             let base = self.instantiate(base, under);
@@ -3014,6 +3542,9 @@ impl<'p, 's> Checker<'p, 's> {
         }
         if in_place.is_some() {
             self.inheriting.pop();
+        }
+        if has_declared_names {
+            self.declared_names.pop();
         }
         // `getNamedMembers`: the members declared here, then the inherited ones, each in the order
         // of `compareSymbols`.
@@ -3024,6 +3555,59 @@ impl<'p, 's> Checker<'p, 's> {
         };
         self.get_named_members(&mut b.shape.props, |i| i < own, &ranges);
         b.shape
+    }
+
+    /// Adds an entry for `sym` to `declared_names`, unless no member of its instance side has a dynamic name.
+    fn bind_declared_names(&mut self, sym: Sym) -> Option<usize> {
+        let mut names = Vec::new();
+        for (file, decl) in self.files().decls_of(sym) {
+            let hir = self.hir(file);
+            let Some(members) = decl.members_of_class_or_interface(hir) else {
+                continue;
+            };
+            for m in members.iter() {
+                let member = &hir[m];
+                let is_named = matches!(
+                    member.kind,
+                    MemberKind::Property
+                        | MemberKind::Method
+                        | MemberKind::Getter
+                        | MemberKind::Setter
+                );
+                if is_named
+                    && !member.flags.contains(Flags::STATIC)
+                    && let PropKey::Computed(e) = member.key
+                    && is_dynamic_name(hir, e)
+                    && self.is_declaration_of_symbol(sym, file, decl)
+                {
+                    names.push((file, e, self.declared_member_name(file, member.key)));
+                }
+            }
+        }
+        if names.is_empty() {
+            return None;
+        }
+        names.sort_by_number(|it| (it.0, it.1));
+        self.declared_names
+            .push(DeclaredNames { symbol: sym, names });
+        Some(self.declared_names.len() - 1)
+    }
+
+    /// The name `[e]` of a member of a class or interface whose members are being resolved. Looking it up again may request
+    /// those members.
+    #[inline]
+    fn name_of_declared_member_in_progress(
+        &mut self,
+        file: FileId,
+        e: ExprId,
+    ) -> Option<Option<Atom>> {
+        let mut in_progress = self.declared_names.iter().rev();
+        let found = in_progress.find_map(|it| it.get(file, e))?;
+        if !self.declared_index_infos_in_progress.is_empty() {
+            self.task.hold_back();
+            self.close_cycle(0);
+        }
+        Some(found)
     }
 
     /// `getNamedMembers`: sorts `props` into the order in which TypeScript stores a resolved type's
@@ -3042,23 +3626,27 @@ impl<'p, 's> Checker<'p, 's> {
             return;
         }
         let atoms = &self.atoms();
-        let mut keyed = Vec::with_capacity(props.len());
-        for (i, prop) in props.drain(..).enumerate() {
+        let mut keys = Vec::with_capacity(props.len());
+        for (i, prop) in props.iter().enumerate() {
             let is_outside =
-                !is_contained(i) && !self.is_within_ranges_of_declarations(&prop, ranges);
-            let (is_undeclared, declaration_position) = self.order_of_property(&prop);
-            keyed.push((
-                (
-                    is_outside,
-                    is_undeclared,
-                    declaration_position,
-                    atoms.bytes(prop.name),
-                ),
-                prop,
+                !is_contained(i) && !self.is_within_ranges_of_declarations(prop, ranges);
+            let (is_undeclared, declaration_position) = self.order_of_property(prop);
+            keys.push((
+                is_outside,
+                is_undeclared,
+                declaration_position,
+                atoms.bytes(prop.name),
             ));
         }
-        keyed.shared_sort_by(|x, y| x.0.cmp(&y.0));
-        props.extend(keyed.into_iter().map(|entry| entry.1));
+        props.shrink_to_fit();
+        if keys.is_sorted() {
+            return;
+        }
+        let mut order = index_sort::identity(keys.len());
+        index_sort::sort_indices(&mut order, &mut |x, y| {
+            keys[x as usize].cmp(&keys[y as usize])
+        });
+        index_sort::apply_permutation_in_place(props.as_mut_slice(), &mut order);
     }
 
     /// `Loc` of each declaration of the class or interface `sym`.
@@ -3120,20 +3708,17 @@ impl<'p, 's> Checker<'p, 's> {
             || self.files().parts(whole).contains(&own_symbol)
     }
 
-    /// The declaration of class `sym` that has the `extends` clause.
+    /// `GetClassLikeDeclarationOfSymbol(sym)`, if it has an `extends` clause.
     fn extending_declaration(&self, sym: Sym) -> Option<(FileId, ClassId)> {
-        self.files()
-            .decls_of(sym)
-            .into_iter()
-            .find_map(|(file, decl)| match decl {
-                Decl::Class(c)
-                    if self.hir(file)[c].extends.is_some()
-                        && self.is_declaration_of_symbol(sym, file, decl) =>
-                {
-                    Some((file, c))
-                }
-                _ => None,
-            })
+        if !self.files().flags(sym).contains(SymFlags::CLASS) {
+            return None;
+        }
+        let class = |(file, decl)| match decl {
+            Decl::Class(c) => Some((file, c)),
+            _ => None,
+        };
+        (self.files().decls_of(sym).into_iter().find_map(class))
+            .filter(|&(file, c)| self.hir(file)[c].extends.is_some())
     }
 
     /// `getBaseConstructorTypeOfClass`: the type of the expression in the `extends` clause of class
@@ -3174,7 +3759,7 @@ impl<'p, 's> Checker<'p, 's> {
         // `resolveStructuredTypeMembers`: the members of a class need its base constructor type, so
         // a cycle is detected here.
         let _ = self.members(constructor);
-        self.quick_initializers.pop();
+        self.pop_quick_initializer();
         let is_frame_cacheable = self.leave(Query::BaseConstructor(class)).is_ok();
         if self.left_a_cycle {
             let stored = (self.end_scope_as(scope, false)).unwrap_or_else(|_| self.cycle_result());
@@ -3290,7 +3875,12 @@ impl<'p, 's> Checker<'p, 's> {
     /// is "the implementation of an overloaded function", which isn't a signature itself. It "has a
     /// body and the previous node is of the same kind and immediately precedes" it: "has the same
     /// parent and ends where the implementation starts", or is synthesized from an `@overload` tag.
-    fn is_implementation_after(&self, file: FileId, previous: MemberId, m: MemberId) -> bool {
+    pub(super) fn is_implementation_after(
+        &self,
+        file: FileId,
+        previous: MemberId,
+        m: MemberId,
+    ) -> bool {
         let (hir, bound) = (self.hir(file), self.bound(file));
         has_body(&hir[hir[m].func])
             && bound.member_owner[previous.idx()] == bound.member_owner[m.idx()]
@@ -3314,6 +3904,12 @@ impl<'p, 's> Checker<'p, 's> {
     /// `hasBaseType`: true if `ty` is any instantiation of `sym` or has one as a base type. This is
     /// why `class C<T> extends C<T[]>` has no base type.
     pub(super) fn has_base(&mut self, ty: TypeId, sym: Sym) -> bool {
+        let by_name = &self.class_members_by_name;
+        let passes_by_stored_ancestries =
+            by_name.is_on && !by_name.with_stored_ancestry.contains(&sym);
+        let mut is_all_stored = by_name.is_on;
+        // Whether all that was visited is one row: each class but the last has the next as its one base type.
+        let mut is_one_row = by_name.is_on;
         // FOR SPEED: a target that several paths lead to is visited once.
         let mut seen: SmallVec<[Sym; 16]> = SmallVec::new();
         // The targets seen after the first 16.
@@ -3323,8 +3919,20 @@ impl<'p, 's> Checker<'p, 's> {
         while let Some(next) = todo.pop() {
             match *self.data(next) {
                 TypeData::Ref { target, .. } => {
-                    if target == sym {
+                    let is_known = self.class_members_by_name.is_on
+                        && (self.class_members_by_name.rows_known).contains(&(target, sym));
+                    if target == sym || is_known {
+                        if is_one_row && is_all_stored {
+                            let below = seen.into_iter().chain(seen_later);
+                            let known = below.map(|class| (class, sym));
+                            self.class_members_by_name.rows_known.extend(known);
+                        }
                         return true;
+                    }
+                    if passes_by_stored_ancestries
+                        && (self.class_members_by_name.with_stored_ancestry).contains(&target)
+                    {
+                        continue;
                     }
                     let is_new = !seen.contains(&target)
                         && if seen.len() < seen.inline_size() {
@@ -3334,7 +3942,10 @@ impl<'p, 's> Checker<'p, 's> {
                             seen_later.insert(target)
                         };
                     if is_new {
-                        todo.extend(self.base_types(target).iter().rev().copied());
+                        let bases = self.base_types(target);
+                        is_all_stored &= matches!(bases, List::Permanent(_));
+                        is_one_row &= bases.len() == 1;
+                        todo.extend(bases.iter().rev().copied());
                     }
                 }
                 // `getBaseTypes` of a tuple target is `getTupleBaseType`.
@@ -3346,9 +3957,16 @@ impl<'p, 's> Checker<'p, 's> {
                     let elems = self.type_arguments(next);
                     todo.push(self.tuple_base_type(elems, flags, readonly));
                 }
-                TypeData::Intersection(ref parts) => todo.extend(parts.iter().rev().copied()),
+                TypeData::Intersection(ref parts) => {
+                    is_one_row = false;
+                    todo.extend(parts.iter().rev().copied());
+                }
                 _ => {}
             }
+        }
+        if is_all_stored {
+            let visited = seen.into_iter().chain(seen_later);
+            (self.class_members_by_name.with_stored_ancestry).extend(visited);
         }
         false
     }
@@ -3387,9 +4005,14 @@ impl<'p, 's> Checker<'p, 's> {
                 }
             }
         }
-        // `resolveBaseTypesOfInterface`
+        // `resolveBaseTypesOfInterface`. The local symbol of an exported interface doesn't have its flag, but has its
+        // declaration.
+        let is_interface = self.files().flags(sym).contains(SymFlags::INTERFACE);
         for (file, decl) in self.files().decls_of(sym) {
             let Decl::Interface(i) = decl else { continue };
+            if !is_interface {
+                continue;
+            }
             let hir = self.hir(file);
             for node in hir.ids(hir[i].extends) {
                 // A base that isn't of the form `A.B<C>` has the error type (2499), which is
@@ -3401,6 +4024,7 @@ impl<'p, 's> Checker<'p, 's> {
                     continue;
                 }
                 let base = self.type_from_node(file, node);
+                let base = self.base_of_interface_without_bun_types(base);
                 let valid = self.as_base_type(base, |checker, _, _| {
                     let at = (file, hir[node].pos, checker.end_of_type_node(file, node));
                     checker.error_at(at, 2312, &[]);
@@ -3436,7 +4060,13 @@ impl<'p, 's> Checker<'p, 's> {
             // See `base_types_in_progress`.
             Err(_) => match self.p.base_types.get_ref(&self.task, &sym) {
                 Some(known) => List::Permanent(known),
-                None => List::Own(bases),
+                // `data.baseTypesResolved = true`, where `getBaseConstructorTypeOfClass` finds the cycle.
+                None if in_cycle && bases.is_empty() => {
+                    let stored = self.cycle_result();
+                    let bases = self.list(&bases);
+                    List::Permanent(self.p.base_types.insert_ref(&self.task, sym, bases, stored))
+                }
+                None => List::from(bases),
             },
         };
         // `popTypeResolution`: they were requested again while being resolved. The error is
@@ -3477,7 +4107,7 @@ impl<'p, 's> Checker<'p, 's> {
         // `return data.resolvedBaseTypes`
         let mut in_progress = self.base_types_so_far.iter().rev();
         let so_far = in_progress.find(|it| it.0 == sym);
-        let so_far = so_far.map_or_else(List::default, |it| List::Own(it.1.clone()));
+        let so_far = so_far.map_or_else(List::default, |it| List::from(it.1.clone()));
         let (Some(own), Some(head)) = (own, head) else {
             return so_far;
         };
@@ -3493,7 +4123,9 @@ impl<'p, 's> Checker<'p, 's> {
             Some((_, first)) if first != sym => {
                 let height = self.stack.len();
                 let resolution_start = std::mem::replace(&mut self.resolution_start, height);
+                let outer = std::mem::replace(&mut self.first_base_types_start, height);
                 self.base_types(first);
+                self.first_base_types_start = outer;
                 self.resolution_start = resolution_start;
                 let known = self.p.base_types.get_ref(&self.task, &sym);
                 known.map_or_else(List::default, |known| List::Permanent(known))
@@ -3708,7 +4340,9 @@ impl<'p, 's> Checker<'p, 's> {
         };
         let hir = self.hir(file);
         let constructor = self.base_constructor_type_of_class(class);
-        if for_default_constructor && constructor == TypeId::ANY && self.lacks_bun_types() {
+        // Such a class hands all that it is given to a constructor that nothing is known of. `tsc` lets it take nothing.
+        let takes_anything = self.lacks_bun_types() || self.is_in_compile_build(file);
+        if for_default_constructor && constructor == TypeId::ANY && takes_anything {
             return (true, vec![self.construct_signature_of_undeclared_class()]);
         }
         let sigs = self.signatures(constructor, true);
@@ -3738,7 +4372,7 @@ impl<'p, 's> Checker<'p, 's> {
             rest: true,
             declaration: None,
         }];
-        self.types().intern_sig(SigData::Synth {
+        self.types().intern_synth_sig(SynthSig {
             type_params: ArenaBox::empty(),
             params: self.list(&params),
             ret: TypeId::ANY,
@@ -3766,10 +4400,30 @@ impl<'p, 's> Checker<'p, 's> {
                 origin: Origin::ObjectLiteral(file, e, ..),
                 ..
             } => {
-                if let ExprKind::Object(props) = self.hir(file)[e].kind {
-                    for p in props.iter() {
+                let hir = self.hir(file);
+                let ExprKind::Object(props) = hir[e].kind else {
+                    return;
+                };
+                let mut may_repeat = props.len() > 1;
+                for p in props.iter() {
+                    if !matches!(hir[p].kind, PropKind::Init | PropKind::Shorthand) {
                         self.resolve_member_of_literal(file, p, is_widening);
+                        continue;
                     }
+                    let member = self.type_of_literal_prop(file, p);
+                    if !self.contains_object_or_array_literal(member) {
+                        continue;
+                    }
+                    if may_repeat {
+                        if let Some(named) = self.named_members_if_names_repeat(file, props) {
+                            for p in named {
+                                self.resolve_member_of_literal(file, p, is_widening);
+                            }
+                            return;
+                        }
+                        may_repeat = false;
+                    }
+                    self.resolve_spread_symbols_in(member, is_widening);
                 }
             }
             TypeData::Synth(shape) => {
@@ -3797,6 +4451,43 @@ impl<'p, 's> Checker<'p, 's> {
             }
             _ => {}
         }
+    }
+
+    /// `getNamedMembers` of the `propertiesTable` of an object literal with the members `props`. `None` if each has a name
+    /// of its own. The last member of a name stays, and comes where the first one does.
+    fn named_members_if_names_repeat(
+        &mut self,
+        file: FileId,
+        props: Span<PropId>,
+    ) -> Option<Vec<PropId>> {
+        let hir = self.hir(file);
+        let is_accessor = |p: PropId| matches!(hir[p].kind, PropKind::Getter | PropKind::Setter);
+        let has_many = props.len() > 8;
+        let mut indexes = FxHashMap::<Atom, usize>::default();
+        let mut names = SmallVec::<[Option<Atom>; 8]>::new();
+        let mut named = SmallVec::<[PropId; 8]>::new();
+        for p in props.iter() {
+            let name = self.name_of_literal_member(file, p);
+            let first = match name {
+                None => None,
+                Some(name) if has_many => {
+                    let index = *indexes.entry(name).or_insert(named.len());
+                    (index < named.len()).then_some(index)
+                }
+                Some(_) => names.iter().position(|&other| other == name),
+            };
+            match first {
+                // The two accessors of a symbol.
+                Some(first) if !is_accessor(p) || !is_accessor(named[first]) => named[first] = p,
+                _ => {
+                    named.push(p);
+                    if !has_many {
+                        names.push(name);
+                    }
+                }
+            }
+        }
+        (named.len() < props.len()).then(|| named.into_vec())
     }
 
     /// `resolve_spread_symbols` for the property declared by `p`, a member of an object literal.
@@ -3848,10 +4539,14 @@ impl<'p, 's> Checker<'p, 's> {
         !later.any(|q| self.name_of_literal_member(file, q) == name)
     }
 
+    fn contains_object_or_array_literal(&self, ty: TypeId) -> bool {
+        let flags = self.types().object_flags(ty);
+        flags.contains(ObjectFlags::CONTAINS_OBJECT_OR_ARRAY_LITERAL)
+    }
+
     /// Continues `resolve_spread_symbols` with `member`, a property's type.
     fn resolve_spread_symbols_in(&mut self, member: TypeId, is_widening: bool) {
-        let flags = self.types().object_flags(member);
-        if !flags.contains(ObjectFlags::CONTAINS_OBJECT_OR_ARRAY_LITERAL) {
+        if !self.contains_object_or_array_literal(member) {
             return;
         }
         if is_widening {
@@ -3876,8 +4571,13 @@ impl<'p, 's> Checker<'p, 's> {
             TypeData::Synth(shape) => shape.literal.is_of_expression() && !shape.is_regular,
             _ => false,
         };
-        if is_fresh {
-            self.resolve_spread_symbols(ty, false);
+        if !is_fresh || self.task_facts.has(ty, task_fact::HAS_REGULAR_TYPE) {
+            return;
+        }
+        let before = self.non_cacheable_mark();
+        self.resolve_spread_symbols(ty, false);
+        if before == self.non_cacheable_mark() {
+            self.task_facts.add(ty, task_fact::HAS_REGULAR_TYPE);
         }
     }
 
@@ -4125,7 +4825,9 @@ impl<'p, 's> Checker<'p, 's> {
                 }
                 let own = b.shape.props.len();
                 // `declare function C(): T` next to `declare class C`.
-                b.shape.call = self.sigs_of_function_declarations(sym);
+                if self.files().flags(sym).contains(SymFlags::FUNCTION) {
+                    b.shape.call = self.sigs_of_function_declarations(sym);
+                }
                 if declared_prototype.is_none() {
                     let instance = self.get_type_of_prototype_property(sym);
                     b.add_new(Prop {
@@ -4268,8 +4970,11 @@ impl<'p, 's> Checker<'p, 's> {
                 return b.shape;
             }
             Origin::Module(sym) => {
+                // `setStructuredTypeMembers` assigns `properties` after `getNamedMembers`, which resolves the aliases.
+                let entry = (origin, MembersInPlace::Empty, self.stack.len());
+                self.anonymous_members_in_place.push(entry);
                 for &(name, export) in self.files().exports_of_module(sym) {
-                    if name == known::export_equals || !self.symbol_is_value(export) {
+                    if !self.symbol_is_value(export) {
                         continue;
                     }
                     b.add(Prop {
@@ -4280,6 +4985,7 @@ impl<'p, 's> Checker<'p, 's> {
                         name_type: TypeId::UNRESOLVED,
                     });
                 }
+                self.anonymous_members_in_place.pop();
             }
             // `cloneTypeAsModuleType` over `getTypeWithSyntheticDefaultImportType`: the properties, never the signatures.
             Origin::Namespace {
@@ -4518,6 +5224,24 @@ impl<'p, 's> Checker<'p, 's> {
         b.shape
     }
 
+    /// True if `func`, declared as `symbol`, is a method with a late-bound name.
+    pub(super) fn is_late_bound_function(
+        &mut self,
+        file: FileId,
+        func: FnId,
+        symbol: SymbolId,
+    ) -> bool {
+        match self.hir(file).data(self.hir(file).node(func)) {
+            NodeData::Member(m) => self.is_late_bound(file, m),
+            NodeData::Prop(p) => {
+                let key = self.hir(file)[p].key;
+                self.bound(file).symbol(symbol).name == known::computed
+                    && self.declared_member_name(file, key).is_some()
+            }
+            _ => false,
+        }
+    }
+
     /// Adds the properties declared by `this.name = value` in JavaScript that have no other
     /// declaration.
     fn add_this_properties(
@@ -4592,6 +5316,40 @@ impl<'p, 's> Checker<'p, 's> {
         }
     }
 
+    /// `createTupleTargetType`: the type of `length` in a tuple type.
+    fn length_of_elements(&mut self, flags: &[ElemFlags]) -> TypeId {
+        let fixed = Self::fixed_length(flags);
+        if fixed != flags.len() {
+            return TypeId::NUMBER;
+        }
+        // The minimum length is the number of required elements, regardless of their positions.
+        let min = flags
+            .iter()
+            .filter(|f| f.contains(ElemFlags::REQUIRED))
+            .count();
+        let lengths: SmallVec<[TypeId; 4]> = (min..=fixed)
+            .map(|n| self.number_literal(n as f64, false))
+            .collect();
+        self.union(&lengths)
+    }
+
+    /// The type of `length` in `ty`, if that's a tuple type whose members aren't known. A type that counts requests the
+    /// length of one tuple type after another, and their members would take time and memory.
+    pub(super) fn type_of_tuple_length(&mut self, ty: TypeId) -> Option<TypeId> {
+        let TypeData::Tuple { flags, .. } = self.data(ty) else {
+            return None;
+        };
+        if !self.unresolved_members.is_empty() || self.p.members.get(&self.task, &ty).is_some() {
+            return None;
+        }
+        // Types that count reach the limit where they do in TypeScript if the index infos aren't included, and earlier if they
+        // are.
+        if self.tuples_with_known_length.insert(ty) {
+            self.count_instantiation_of_tuple_base_type(flags, 0);
+        }
+        Some(self.length_of_elements(flags))
+    }
+
     /// `createTupleTargetType`, and the members `resolveObjectTypeMembers` inherits from `Array`,
     /// in which `this` is the tuple, or the type that represents it.
     fn build_tuple_shape(
@@ -4637,20 +5395,7 @@ impl<'p, 's> Checker<'p, 's> {
                 name_type: TypeId::UNRESOLVED,
             });
         }
-        let length = if fixed == flags.len() {
-            // `createTupleTargetType`: the minimum length is the number of required elements,
-            // regardless of their positions.
-            let min = flags
-                .iter()
-                .filter(|f| f.contains(ElemFlags::REQUIRED))
-                .count();
-            let lengths: SmallVec<[TypeId; 4]> = (min..=fixed)
-                .map(|n| self.number_literal(n as f64, false))
-                .collect();
-            self.union(&lengths)
-        } else {
-            TypeId::NUMBER
-        };
+        let length = self.length_of_elements(flags);
         b.add(Prop {
             name: known::length,
             flags: if readonly {
@@ -4884,6 +5629,35 @@ impl<'p, 's> Checker<'p, 's> {
         (part, union, queried_type, members)
     }
 
+    /// The constituents of the intersection `whole`, each with the type that's `this` in its members. A type variable
+    /// whose constraint is an intersection with a tuple is replaced by the constituents of that intersection. `this` in
+    /// their members is the type variable, which the members of the constraint itself can't express, because a tuple has
+    /// no slot for it.
+    fn constituents_with_this(
+        &mut self,
+        whole: TypeId,
+        parts: &[TypeId],
+    ) -> SmallVec<[(TypeId, TypeId); 8]> {
+        let mut constituents = SmallVec::new();
+        for &part in parts {
+            if self.is_deferred(part) {
+                let apparent = self.apparent_type(part);
+                if let TypeData::Intersection(members) = self.data(apparent)
+                    && self.has_tuple(members)
+                {
+                    constituents.extend(members.iter().map(|&member| (part, member)));
+                    continue;
+                }
+            }
+            constituents.push((whole, part));
+        }
+        constituents
+    }
+
+    fn has_tuple(&self, types: &[TypeId]) -> bool {
+        types.iter().any(|&ty| self.is_tuple(ty))
+    }
+
     /// `resolveIntersectionTypeMembers`
     fn resolve_intersection_type_members(&mut self, whole: TypeId, parts: &[TypeId]) -> Shape<'s> {
         let mut shape = Shape::new_in(self.arena);
@@ -4970,9 +5744,9 @@ impl<'p, 's> Checker<'p, 's> {
     ) -> (Shape<'s>, Option<Constituents<'p>>) {
         let mut properties = IntersectionBuilder::new_in(self.arena);
         let mut waiting = may_wait.then(Constituents::new);
-        for &constituent in parts {
+        for (this_argument, constituent) in self.constituents_with_this(whole, parts) {
             let (part, union, queried_type, Some(members)) =
-                self.members_of_constituent(whole, constituent)
+                self.members_of_constituent(this_argument, constituent)
             else {
                 continue;
             };
@@ -5046,7 +5820,7 @@ impl<'p, 's> Checker<'p, 's> {
             members_seen.clear();
             list.retain(|it| match it.source {
                 PropSource::Symbol(sym) if self.is_uninstantiated_member(it, sym) => {
-                    members_seen.insert((sym, it.flags.difference(PropFlags::THISLESS)))
+                    members_seen.insert((sym, it.flags.difference(PropFlags::OF_INHERITANCE)))
                 }
                 _ => true,
             });
@@ -5061,8 +5835,11 @@ impl<'p, 's> Checker<'p, 's> {
                 // The type is the intersection of their types, and such a variable's type has no
                 // `undefined`.
                 let has_variable = !list.iter().all(|p| is_member(&p));
-                prop.flags
-                    .set(PropFlags::WITHOUT_OPTIONALITY, optional && has_variable);
+                let without_optionality = has_variable || every(PropFlags::WITHOUT_OPTIONALITY);
+                prop.flags.set(
+                    PropFlags::WITHOUT_OPTIONALITY,
+                    optional && without_optionality,
+                );
                 prop.flags
                     .set(PropFlags::READONLY, every(PropFlags::READONLY));
                 prop.flags.set(PropFlags::METHOD, every(PropFlags::METHOD));
@@ -5214,7 +5991,7 @@ impl<'p, 's> Checker<'p, 's> {
 
     /// `getSpreadType`: `{ ...left, ...right }`
     pub fn spread(&mut self, left: TypeId, right: TypeId) -> TypeId {
-        self.get_spread_type(left, right, false, &mut 0)
+        self.get_spread_type(left, right, false, &mut 0, None)
     }
 
     /// `getSpreadSymbol(prop, readonly)` for `prop`, a property of a type whose members have the
@@ -5304,13 +6081,15 @@ impl<'p, 's> Checker<'p, 's> {
         }
     }
 
-    /// `getSpreadType`. `readonly` is set in a const context. For `rank`, see `Shape::spread_rank`.
+    /// `getSpreadType`. `readonly` is set in a const context. For `rank`, see `Shape::spread_rank`. `symbol` is given in
+    /// the last call for an object literal. See `with_symbol_of_literal`.
     pub(super) fn get_spread_type(
         &mut self,
         left: TypeId,
         right: TypeId,
         readonly: bool,
         rank: &mut u32,
+        symbol: Option<SymbolOfSpread>,
     ) -> TypeId {
         if self.is_any(left) || self.is_any(right) {
             return if left == TypeId::UNRESOLVED || right == TypeId::UNRESOLVED {
@@ -5337,7 +6116,7 @@ impl<'p, 's> Checker<'p, 's> {
             self.members_in_map_type_order(left, &mut members);
             let spread: Vec<TypeId> = members
                 .into_iter()
-                .map(|p| self.get_spread_type(p, right, readonly, rank))
+                .map(|p| self.get_spread_type(p, right, readonly, rank, symbol))
                 .collect();
             return self.union(&spread);
         }
@@ -5350,7 +6129,7 @@ impl<'p, 's> Checker<'p, 's> {
             self.members_in_map_type_order(right, &mut members);
             let spread: Vec<TypeId> = members
                 .into_iter()
-                .map(|p| self.get_spread_type(left, p, readonly, rank))
+                .map(|p| self.get_spread_type(left, p, readonly, rank, symbol))
                 .collect();
             return self.union(&spread);
         }
@@ -5374,7 +6153,7 @@ impl<'p, 's> Checker<'p, 's> {
                 && self.is_non_generic_object_type(right)
             {
                 let mut parts = others.to_vec();
-                parts.push(self.get_spread_type(last, right, readonly, rank));
+                parts.push(self.get_spread_type(last, right, readonly, rank, symbol));
                 return self.intersection(&parts);
             }
             return self.intersection(&[left, right]);
@@ -5393,7 +6172,29 @@ impl<'p, 's> Checker<'p, 's> {
                 ty
             })
         };
+        let copies_right_alone = left == TypeId::EMPTY_OBJECT
+            && *rank == 0
+            && symbol.is_none()
+            && self.can_keep_copies_of_types_by_spread();
+        let kept = match copies_right_alone {
+            true => self
+                .copies_of_types_by_spread
+                .get(&(right, readonly))
+                .copied(),
+            false => None,
+        };
+        if let Some(kept) = kept
+            && !cfg!(debug_assertions)
+        {
+            *rank += 1;
+            return kept;
+        }
+        let mark = self.mark_of_what_a_copy_by_spread_read();
         let (Some(l), Some(r)) = (members_of(self, left), members_of(self, right)) else {
+            debug_assert!(
+                kept.is_none() || mark != self.mark_of_what_a_copy_by_spread_read(),
+                "the copy of a type by spread was kept, and the members it was made of are not to be had"
+            );
             return TypeId::UNRESOLVED;
         };
         let mut b = Builder::new_in(self.arena);
@@ -5527,8 +6328,10 @@ impl<'p, 's> Checker<'p, 's> {
             match b.position(prop.name) {
                 Some(i) if prop.flags.contains(PropFlags::OPTIONAL) => b.shape.props[i] = copy,
                 // A later property goes last.
-                _ => {
-                    b.remove(prop.name);
+                earlier => {
+                    if earlier.is_some() {
+                        b.remove(prop.name);
+                    }
                     b.add_new(copy);
                 }
             }
@@ -5559,13 +6362,78 @@ impl<'p, 's> Checker<'p, 's> {
         b.shape.created_from = Some((left, right));
         b.shape.spread_rank = *rank;
         *rank += 1;
-        self.synth(b.shape)
+        if let Some(symbol) = symbol {
+            symbol.put_on(&mut b.shape);
+        }
+        let made = self.synth(b.shape);
+        debug_assert!(
+            kept.is_none_or(|kept| kept == made)
+                || mark != self.mark_of_what_a_copy_by_spread_read(),
+            "the copy of a type by spread that was kept is not the one that is made"
+        );
+        if copies_right_alone
+            && mark == self.mark_of_what_a_copy_by_spread_read()
+            && self.can_keep_copies_of_types_by_spread()
+        {
+            self.copies_of_types_by_spread
+                .insert((right, readonly), made);
+        }
+        made
+    }
+
+    /// False while `members` may answer with less than a type's whole members: an instantiation or a composition of
+    /// members is under way, or the members of some type are being resolved (see `shape_memo_bound`: one of its ways,
+    /// declared index signatures in progress, raises no count). `copies_of_types_by_spread` is neither read nor
+    /// written then.
+    fn can_keep_copies_of_types_by_spread(&self) -> bool {
+        self.instantiation_depth == 0
+            && self.index_infos_in_instantiation.is_empty()
+            && self.unresolved_members.is_empty()
+            && self.declared_index_infos_in_progress.is_empty()
+            && self.anonymous_members_in_place.is_empty()
+            && self.members_resolved_before_base_types.is_empty()
+            && self.base_types_so_far.is_empty()
+            && self.inheriting.is_empty()
+            && self.late_binding.is_empty()
+            && self.provisional.is_empty()
+            && !self.has_links_of_instantiated_symbols()
+            && self.never_in_progress.is_empty()
+            && !self.stack.iter().any(|q| matches!(q, Query::Shape(_)))
+    }
+
+    /// Unchanged over a computation that made no query and read nothing provisional: members of a type in progress
+    /// are handed out in front of any query, and raise `cycles` and `members_in_place_hits`, not `work`. What is
+    /// answered for the time being without any of the three (the limit of instantiation in its reporting arm among
+    /// them) holds its result back in the task.
+    fn mark_of_what_a_copy_by_spread_read(&self) -> (u64, (u64, u64), u64, u64) {
+        (
+            self.work,
+            self.non_cacheable_mark(),
+            self.members_in_place_hits,
+            self.task.held_back(),
+        )
     }
 
     // ───────────────────────────── reading ─────────────────────────────
 
     /// The type of `prop`, which was found in a type whose mapper is `outer`.
     pub fn type_of_prop(&mut self, prop: &Prop, outer: MapperId) -> TypeId {
+        self.type_of_prop_as::<true>(prop, outer)
+    }
+
+    /// `type_of_prop` if that's a unit type. No function type is one, so this avoids instantiating them: an array has
+    /// dozens of methods, and a type is never freed.
+    pub(super) fn unit_type_of_prop(&mut self, prop: &Prop, outer: MapperId) -> Option<TypeId> {
+        let ty = self.type_of_prop_as::<false>(prop, outer);
+        self.is_unit(ty).then_some(ty)
+    }
+
+    #[inline(always)]
+    fn type_of_prop_as<const INSTANTIATES_FUNCTIONS: bool>(
+        &mut self,
+        prop: &Prop,
+        outer: MapperId,
+    ) -> TypeId {
         let mut adds_undefined = false;
         let mut own_mapper = prop.mapper;
         // `base` is `links.resolvedType` of the instantiated symbol: the mapper has been applied.
@@ -5582,9 +6450,9 @@ impl<'p, 's> Checker<'p, 's> {
             PropSource::Symbol(sym) => {
                 let optionality = PropFlags::OPTIONAL | PropFlags::WITHOUT_OPTIONALITY;
                 adds_undefined = prop.flags & optionality == PropFlags::OPTIONAL;
-                let linked_type = match self.instantiated_symbol_links.is_empty() {
-                    true => None,
-                    false => {
+                let linked_type = match self.has_links_of_instantiated_symbols() {
+                    false => None,
+                    true => {
                         cold_path();
                         self.link_of_instantiated_symbol(prop, *sym, outer)
                     }
@@ -5601,6 +6469,7 @@ impl<'p, 's> Checker<'p, 's> {
                                 *sym,
                                 outer,
                                 target_type,
+                                work,
                             );
                         }
                         target_type
@@ -5608,33 +6477,7 @@ impl<'p, 's> Checker<'p, 's> {
                 }
             }
             PropSource::Intersected(whole, parts) => {
-                let key = (*whole, prop.name);
-                if let Some(known) = self.p.intersected_props.get(&self.task, &key) {
-                    known
-                } else {
-                    let scope = self.begin_scope();
-                    let mut types: SmallVec<[TypeId; 4]> = SmallVec::new();
-                    let is_union = self.is_union(*whole);
-                    for part in parts.iter() {
-                        let ty = self.type_of_prop(part, MapperId::IDENTITY);
-                        let single = (&parts[0], types.first());
-                        if is_union || !Self::is_merged_instantiation(single, (part, ty)) {
-                            types.push(ty);
-                        }
-                    }
-                    let all = match types[..] {
-                        _ if is_union => self.union(&types),
-                        // An intersection of one aliased intersection would lose the alias.
-                        [only] => only,
-                        _ => self.intersection(&types),
-                    };
-                    if let Ok(stored) = self.end_scope_by_counters(scope) {
-                        self.p
-                            .intersected_props
-                            .insert(&self.task, key, all, stored);
-                    }
-                    all
-                }
+                self.type_of_intersected_prop(prop, *whole, parts)
             }
         };
         let is_changed =
@@ -5651,26 +6494,127 @@ impl<'p, 's> Checker<'p, 's> {
         let ty = if is_instantiated {
             // `getTypeOfInstantiatedSymbol`: for an inherited member, the mapper of the base type
             // that `resolveObjectTypeMembers` has instantiated.
-            let mapper = self.compose(own_mapper, outer);
-            self.type_of_instantiated_symbol(base, mapper)
+            let mapper = self.compose_for_member(prop, own_mapper, outer);
+            if !INSTANTIATES_FUNCTIONS && self.skip_instantiation_of_function(base, mapper) {
+                return base;
+            }
+            self.type_of_instantiated_symbol(prop.name, base, mapper)
         } else {
             base
         };
-        let ty = if prop.flags.contains(PropFlags::WIDEN) {
+        let ty = if !(prop.flags).intersects(PropFlags::WIDEN | PropFlags::REGULAR) {
+            ty
+        } else if prop.flags.contains(PropFlags::WIDEN) {
             cold_path();
             let widened = self.get_widened_type(ty);
             self.widened_type_of_literal_member(prop, widened)
-        } else if prop.flags.contains(PropFlags::REGULAR) {
+        } else {
             cold_path();
             self.regular_type_of_resolved_object_literal(ty)
-        } else {
-            ty
         };
         if adds_undefined {
             self.cached_optional_property(ty)
         } else {
             ty
         }
+    }
+
+    #[inline(never)]
+    fn type_of_intersected_prop(&mut self, prop: &Prop, whole: TypeId, parts: &[Prop]) -> TypeId {
+        let key = (whole, prop.name);
+        if let Some(known) = self.p.intersected_props.get(&self.task, &key) {
+            return known;
+        }
+        let scope = self.begin_scope();
+        let mut types: SmallVec<[TypeId; 4]> = SmallVec::new();
+        let is_union = self.is_union(whole);
+        let grown = self.types_of_property_of_grown_union(whole, prop, parts);
+        match grown {
+            Some(so_far_and_added) => types.extend(so_far_and_added),
+            None if let Some(left) = self.type_of_property_of_union_less_a_member(whole, prop) => {
+                types.push(left);
+            }
+            None => {
+                for part in parts.iter() {
+                    let ty = self.type_of_prop(part, MapperId::IDENTITY);
+                    let single = (&parts[0], types.first());
+                    if is_union || !Self::is_merged_instantiation(single, (part, ty)) {
+                        types.push(ty);
+                    }
+                }
+            }
+        }
+        let all = match types[..] {
+            _ if is_union => self.union(&types),
+            // An intersection of one aliased intersection would lose the alias.
+            [only] => only,
+            _ => self.intersection(&types),
+        };
+        if let Ok(stored) = self.end_scope_by_counters(scope) {
+            self.p
+                .intersected_props
+                .insert(&self.task, key, all, stored);
+        }
+        all
+    }
+
+    fn type_of_property_of_union_less_a_member(
+        &mut self,
+        whole: TypeId,
+        prop: &Prop,
+    ) -> Option<TypeId> {
+        let loss = *self.unions_less_a_member.get(&whole)?;
+        if loss.name != prop.name {
+            return None;
+        }
+        let key = (loss.from, prop.name);
+        let so_far = self.p.intersected_props.get(&self.task, &key)?;
+        let TypeData::Union(members) = self.data(so_far) else {
+            return None;
+        };
+        let literals = tf::STRING_LITERAL | tf::NUMBER_LITERAL | tf::BIGINT_LITERAL;
+        if members.len() != self.parts(loss.from).len()
+            || self.types().member_flags(so_far) & !literals != 0
+            || self.types().has_fresh_literal(so_far)
+            || !self.contains_type(members, loss.key)
+        {
+            return None;
+        }
+        Some(self.filter(so_far, |_, m| m != loss.key))
+    }
+
+    /// For `prop`, the property of the union `whole` that combines `parts`: the type of that property of the union that
+    /// `whole` has grown from (`Growth`), and the type of the part that has come with the new member. Their union is the
+    /// union of the types of `parts`: all of them are object types, which no reduction of literal types touches.
+    fn types_of_property_of_grown_union(
+        &mut self,
+        whole: TypeId,
+        prop: &Prop,
+        parts: &[Prop],
+    ) -> Option<[TypeId; 2]> {
+        let growth = *self.grown_unions.get(&whole)?;
+        // Each member has a part of its own, at its own place. What stands for the members that lack the name comes last.
+        if prop
+            .flags
+            .intersects(PropFlags::READ_PARTIAL | PropFlags::WRITE_PARTIAL)
+            || parts.len() != self.parts(whole).len()
+        {
+            return None;
+        }
+        let key = (growth.from, prop.name);
+        let so_far = self.p.intersected_props.get(&self.task, &key)?;
+        // They're in the order of their flags.
+        let [first, .., last] = *self.parts(so_far) else {
+            return None;
+        };
+        if self.flags(first) != tf::OBJECT
+            || self.flags(last) != tf::OBJECT
+            || self.has_named_unions(so_far)
+        {
+            return None;
+        }
+        let added = self.type_of_prop(&parts[growth.at], MapperId::IDENTITY);
+        (self.flags(added) == tf::OBJECT).then_some([so_far, added])
     }
 
     /// `m.MapsThisOnly() && isThisless(symbol)`: true if `instantiateSymbol` returns `sym`, a member of a class or
@@ -5698,11 +6642,19 @@ impl<'p, 's> Checker<'p, 's> {
         let Some((file, Decl::Member(m))) = self.files().value_declaration(sym) else {
             return false;
         };
-        let (hir, bound) = (self.hir(file), self.bound(file));
+        let trees = self.trees_of_any_file(file);
+        let (hir, bound) = (&trees.hir, &trees.bound);
         let (type_params, owner) = match bound.member_owner[m.idx()] {
             MemberOwner::Class(c) => (hir[c].type_params, bound.class_symbol[c.idx()]),
             MemberOwner::Interface(i) => (hir[i].type_params, bound.interface_symbol[i.idx()]),
-            _ => return false,
+            // Its mapper has the same sources in every instantiation.
+            MemberOwner::TypeLiteral(literal) => {
+                let declared = self.type_from_node(file, literal);
+                return matches!(*self.data(declared), TypeData::Anon { mapper, .. }
+                    if self.maps_this_only(mapper))
+                    && self.is_thisless(sym);
+            }
+            MemberOwner::None => return false,
         };
         if !type_params.is_empty() || owner.is_none() {
             return false;
@@ -5712,7 +6664,7 @@ impl<'p, 's> Checker<'p, 's> {
             && self.outer_type_params_of_symbol(owner).is_empty()
     }
 
-    /// `isThisless`, for a member of a class or interface.
+    /// `isThisless`, for a member of a class, an interface or a type literal.
     fn is_thisless(&mut self, sym: Sym) -> bool {
         let declarations = self.declarations_of_property(sym);
         let [(file, Decl::Member(m))] = declarations[..] else {
@@ -5879,6 +6831,7 @@ impl<'p, 's> Checker<'p, 's> {
             Some(ty) => ty,
             None => {
                 let mut types = Vec::with_capacity(declarations.len());
+                let mut listed: crate::util::FxHashSet<TypeId> = Default::default();
                 let mut declared = None;
                 for (i, &declaration) in declarations.iter().enumerate() {
                     let Some((of, e)) = assignment_declaration(declaration) else {
@@ -5920,7 +6873,10 @@ impl<'p, 's> Checker<'p, 's> {
                             assignment_declaration_kind(hir, e),
                             JsDeclarationKind::ExportsProperty(_)
                         );
-                    if !is_ignored && !types.contains(&assigned) {
+                    if is_ignored {
+                        continue;
+                    }
+                    if !crate::util::is_listed(&types, &mut listed, assigned) {
                         types.push(assigned);
                     }
                 }
@@ -5967,7 +6923,7 @@ impl<'p, 's> Checker<'p, 's> {
     }
 
     /// `getThisClassAndSymbolTable`: the class whose member contains `e`, an assignment to `this.name`.
-    fn class_of_this_property(&self, file: FileId, e: ExprId) -> Option<ClassId> {
+    pub(super) fn class_of_this_property(&self, file: FileId, e: ExprId) -> Option<ClassId> {
         let bound = self.bound(file);
         let member = match self.this_container(file, e)? {
             Ok(func) => match bound.fns[func.idx()].owner {
@@ -5997,10 +6953,10 @@ impl<'p, 's> Checker<'p, 's> {
     /// `getTypeOfPropertyOfType`: unlike in a property access, no index signature substitutes for a
     /// missing property, and `any` has no properties.
     pub(super) fn type_of_property_of_type(&mut self, ty: TypeId, name: Atom) -> Option<TypeId> {
-        match self.type_of_property_or_index_signature(ty, name)? {
-            (_, Found::ByIndex) => None,
-            (found, _) => Some(found),
+        if self.has_any_flag(ty) {
+            return None;
         }
+        self.find_declared_property(ty, name, Access::Read).ok()
     }
 
     /// `getTypeOfPropertyOrIndexSignatureOfType`, plus which of the two it found. A property that
@@ -6110,7 +7066,7 @@ impl<'p, 's> Checker<'p, 's> {
             &PropSource::Symbol(sym) => {
                 let flags = self.files().flags(sym);
                 if flags.contains(SymFlags::ASSIGNMENT) {
-                    return (self.assignments_of_symbol(sym).iter())
+                    return (self.calls_among_assignments_of_symbol(sym).iter())
                         .any(|&(file, e)| self.is_readonly_assignment_declaration(file, e));
                 }
                 // `Object.defineProperty(exports, "name", descriptor)`
@@ -6440,7 +7396,7 @@ impl<'p, 's> Checker<'p, 's> {
             return self.type_of_prop(prop, outer);
         };
         let ty = self.write_type_of_accessors(prop, (file, node), name_pos);
-        let mapper = self.compose(prop.mapper, outer);
+        let mapper = self.compose_for_member(prop, prop.mapper, outer);
         self.instantiate(ty, mapper)
     }
 
@@ -6507,6 +7463,27 @@ impl<'p, 's> Checker<'p, 's> {
             _ => ty,
         };
         self.get_widened_type(ty)
+    }
+
+    fn flow_containers_of_class(&mut self, file: FileId, class: ClassId) -> FlowContainers {
+        if let Some(found) = self.flow_containers_of_classes.get(&(file, class)) {
+            return found.clone();
+        }
+        let hir = self.hir(file);
+        let constructor = hir[class].members.iter().find(|&m| {
+            hir[m].kind == MemberKind::Constructor && !matches!(hir[hir[m].func].body, FnBody::None)
+        });
+        let static_blocks = hir[class]
+            .members
+            .iter()
+            .filter(|&m| hir[m].kind == MemberKind::StaticBlock && hir[m].func.is_some());
+        let found = FlowContainers {
+            constructor,
+            static_blocks: static_blocks.collect(),
+        };
+        self.flow_containers_of_classes
+            .insert((file, class), found.clone());
+        found
     }
 
     pub(super) fn type_of_members_uncached(&mut self, members: &[(FileId, MemberId)]) -> TypeId {
@@ -6643,10 +7620,9 @@ impl<'p, 's> Checker<'p, 's> {
                     let initial = inherited.unwrap_or(TypeId::UNDEFINED);
                     let mut has_flow_container = false;
                     if !member.flags.contains(Flags::STATIC) {
-                        if let Some(constructor) = hir[c].members.iter().find(|&m| {
-                            hir[m].kind == MemberKind::Constructor
-                                && !matches!(hir[hir[m].func].body, FnBody::None)
-                        }) {
+                        if let Some(constructor) =
+                            self.flow_containers_of_class(file, c).constructor
+                        {
                             has_flow_container = true;
                             if let Some(ty) = self.flow_type_in_constructor_from(
                                 file,
@@ -6661,9 +7637,8 @@ impl<'p, 's> Checker<'p, 's> {
                     } else {
                         // `getFlowTypeInStaticBlocks`: the first static block whose flow type is
                         // more than null or undefined.
-                        for block in hir[c].members.iter().filter(|&m| {
-                            hir[m].kind == MemberKind::StaticBlock && hir[m].func.is_some()
-                        }) {
+                        let static_blocks = self.flow_containers_of_class(file, c).static_blocks;
+                        for &block in static_blocks.iter() {
                             has_flow_container = true;
                             if let Some(ty) = self.flow_type_in_constructor_from(
                                 file,
@@ -6910,10 +7885,14 @@ impl<'p, 's> Checker<'p, 's> {
     /// of a type parameter.
     #[inline]
     pub fn apparent_type(&mut self, ty: TypeId) -> TypeId {
-        if self.is_plain_object_type(ty) || self.is_union(ty) && !self.is_boolean(ty) {
+        if self.is_plain_object_type(ty) {
+            return ty;
+        }
+        let flags = self.flags(ty);
+        if flags & tf::UNION != 0 && flags & tf::BOOLEAN == 0 {
             ty
         } else {
-            self.apparent_type_of_other(ty)
+            self.apparent_type_of_other(ty, flags)
         }
     }
 
@@ -6925,12 +7904,12 @@ impl<'p, 's> Checker<'p, 's> {
     }
 
     /// `apparent_type` for a type whose apparent type may differ from it.
-    fn apparent_type_of_other(&mut self, ty: TypeId) -> TypeId {
+    fn apparent_type_of_other(&mut self, ty: TypeId, flags: u32) -> TypeId {
         // An unconstrained type parameter has the base constraint `unknown`. The original type is passed as the `this`
         // argument (`getTypeWithThisArgument`, `getApparentTypeOfIntersectionType`), so in inherited members `this` is
         // `ty` itself.
         let original_type = ty;
-        let ty = if self.is_deferred(ty) {
+        let ty = if flags & (tf::INSTANTIABLE_NON_PRIMITIVE | tf::INDEX) != 0 {
             let constraint = self.base_constraint(ty);
             self.type_with_this_argument(constraint, original_type)
         } else {
@@ -6949,10 +7928,22 @@ impl<'p, 's> Checker<'p, 's> {
                     return ty;
                 }
                 let apparent = self.apparent_type_of_intersection_type(ty, original_type);
-                // References that could have become one type and haven't are left unchanged too.
+                // References that could have become one type and haven't are left unchanged too. So is an intersection
+                // with a tuple, which has no slot for the `this` argument: the members are those of the constituents'
+                // apparent types either way (`members_of_constituent`).
                 let is_unchanged = self.is_intersection(apparent)
-                    && self.types().can_become_one_reference(members);
-                return if is_unchanged { ty } else { apparent };
+                    && (self.types().can_become_one_reference(members)
+                        || members.iter().any(|&member| self.is_tuple(member)));
+                if is_unchanged {
+                    return ty;
+                }
+                // Among the constraints that `apparent` consists of, a tuple would be one of its members.
+                return match self.data(apparent) {
+                    TypeData::Intersection(constraints) if self.has_tuple(constraints) => self
+                        .apparent_type_with_tuple_constraints(members, apparent, original_type)
+                        .unwrap_or(apparent),
+                    _ => apparent,
+                };
             }
             TypeData::Intrinsic(Intrinsic::String)
             | TypeData::StringLit { .. }
@@ -6982,6 +7973,39 @@ impl<'p, 's> Checker<'p, 's> {
             _ => return ty,
         };
         self.plain_global_ref(wrapper)
+    }
+
+    /// The apparent type of an intersection of `members`, some of which are type variables constrained to a tuple or
+    /// to an intersection with one. `this` in the members of their constraint is the type variable, for which a tuple has
+    /// no slot, so the type variable itself is the constituent (`constituents_with_this`). `None` if there's no such type
+    /// variable, or if `apparent`, where they are replaced by their constraints, reduces to `never`: the reduction doesn't
+    /// compare the properties of a constraint like `["a"] & { 0: 1 }` in a type variable.
+    fn apparent_type_with_tuple_constraints(
+        &mut self,
+        members: &[TypeId],
+        apparent: TypeId,
+        this_argument: TypeId,
+    ) -> Option<TypeId> {
+        let mut has_tuple_constraint = false;
+        let mut has_intersection_constraint = false;
+        let mut parts = Vec::with_capacity(members.len());
+        for &member in members {
+            let part = self.type_with_this_argument_ex(member, this_argument, true);
+            let is_tuple_variable = self.is_deferred(member)
+                && match self.data(part) {
+                    TypeData::Intersection(members) => self.has_tuple(members),
+                    _ => self.is_tuple(part),
+                };
+            has_tuple_constraint |= is_tuple_variable;
+            has_intersection_constraint |= is_tuple_variable && self.is_intersection(part);
+            parts.push(if is_tuple_variable { member } else { part });
+        }
+        if !has_tuple_constraint
+            || has_intersection_constraint && self.reduced(apparent) == TypeId::NEVER
+        {
+            return None;
+        }
+        Some(self.intersection(&parts))
     }
 
     /// `resolved_base_constraint`, with `unknown` for a type that has no constraint.
@@ -7155,6 +8179,16 @@ impl<'p, 's> Checker<'p, 's> {
         if let Some((known, _)) = self.known_constraint(ty) {
             return known;
         }
+        // What is stored about a node or a symbol is found by whoever requests it next, so it must not depend on whether lowering
+        // requested it first.
+        if self.answers_lowering
+            && matches!(data, TypeData::Cond { .. })
+            && !self.stack.iter().any(|q| q.syntax().is_some())
+            && self.has_costly_base_constraint(ty)
+        {
+            self.cut_constraint_short();
+            return None;
+        }
         if let Some(raw) = self.provisional(Query::Constraint(ty)) {
             return (raw != 0).then(|| TypeId(raw as u32 - 1));
         }
@@ -7220,7 +8254,7 @@ impl<'p, 's> Checker<'p, 's> {
             // Another frame of `ty` can be in progress below a `resolution_start` barrier. Its
             // first read was a miss, so it learns of the cycle at its own `leave`. The mark stays
             // for that frame too.
-            let is_in_flight = self.stack.contains(&Query::Constraint(ty));
+            let is_in_flight = self.is_in_flight(Query::Constraint(ty));
             match marked {
                 Some(marked) if !is_in_flight => {
                     self.constraints_marked_circular.swap_remove(marked);
@@ -7228,6 +8262,9 @@ impl<'p, 's> Checker<'p, 's> {
                 None if is_in_flight => self.constraints_marked_circular.push(ty),
                 _ => {}
             }
+            // The flag waits for the commit. A result that follows from it must too: a task that finds the result has no reason
+            // to evaluate the constraint, so it wouldn't come around to it.
+            self.task.stop_writing_immediately();
             // The value of an inner evaluation above a `resolution_start` barrier stays, if one was stored. It gets the flag.
             let known = self.known_constraint(ty);
             let known = known.and_then(|(known, _)| known);
@@ -7241,7 +8278,7 @@ impl<'p, 's> Checker<'p, 's> {
         }
         match left {
             // An outer frame of `ty` may give the entry the flag.
-            Ok(stored) if self.stack.contains(&Query::Constraint(ty)) => {
+            Ok(stored) if self.is_in_flight(Query::Constraint(ty)) => {
                 self.store_constraint(ty, result, cuts, stored.held_back());
             }
             Ok(stored) => self.store_constraint(ty, result, cuts, stored),
@@ -7356,6 +8393,12 @@ impl<'p, 's> Checker<'p, 's> {
 
     /// The property `name` of an object type, an intersection, or the wrapper type of a primitive.
     pub fn prop_ref(&mut self, ty: TypeId, name: Atom) -> Option<(&'p Prop<'p>, MapperId)> {
+        if self.class_members_by_name.is_on
+            && self.recent_members_of(ty).is_none()
+            && let Some(answer) = self.property_of_unlisted_class(ty, name, true)
+        {
+            return answer;
+        }
         let members = if self.is_intersection(ty) {
             match self.members_for_a_name(ty) {
                 Some(members) => members,
@@ -7444,6 +8487,32 @@ impl<'p, 's> Checker<'p, 's> {
             .collect()
     }
 
+    /// The `assignments_of_symbol` that are calls, like `Object.defineProperty(f, "name", descriptor)`. One name may be
+    /// assigned to at thousands of places, and each of them asks.
+    fn calls_among_assignments_of_symbol(&mut self, sym: Sym) -> SmallVec<[(FileId, ExprId); 2]> {
+        let declarations = self.declarations_of_property(sym);
+        let permanent = match declarations {
+            List::Permanent(permanent) if permanent.len() > 4 => Some(permanent.as_ptr() as usize),
+            _ => None,
+        };
+        if let Some(known) = permanent.and_then(|list| self.calls_among_assignments.get(&list)) {
+            return known.clone();
+        }
+        let call = |&(file, decl): &(FileId, Decl)| match decl {
+            Decl::Expando(e) | Decl::ThisProperty(e)
+                if matches!(self.hir(file)[e].kind, ExprKind::Call(_)) =>
+            {
+                Some((file, e))
+            }
+            _ => None,
+        };
+        let calls: SmallVec<[(FileId, ExprId); 2]> = declarations.iter().filter_map(call).collect();
+        if let Some(list) = permanent {
+            self.calls_among_assignments.insert(list, calls.clone());
+        }
+        calls
+    }
+
     /// The `symbol.Declarations` that are members of classes, interfaces and type literals.
     pub(super) fn members_of_symbol(&mut self, sym: Sym) -> SmallVec<[(FileId, MemberId); 2]> {
         members_among(&self.declarations_of_property(sym))
@@ -7456,6 +8525,11 @@ impl<'p, 's> Checker<'p, 's> {
 
     /// `prop.ValueDeclaration`
     pub(super) fn value_declaration_of_prop(&self, prop: &Prop) -> Option<(FileId, Decl)> {
+        match prop.source {
+            PropSource::Symbol(sym) => return self.files().value_declaration(sym),
+            PropSource::Literal(file, p) => return Some((file, Decl::Property(p))),
+            _ => {}
+        }
         match *Self::value_declaration(prop)? {
             PropSource::Symbol(sym) => self.files().value_declaration(sym),
             PropSource::Literal(file, p) => Some((file, Decl::Property(p))),
@@ -7584,10 +8658,16 @@ impl<'p, 's> Checker<'p, 's> {
     }
 
     /// `is_never_intersection` for an intersection.
+    #[inline]
     fn is_empty_intersection(&mut self, ty: TypeId) -> bool {
         if let Some(known) = self.p.never_intersections.get(&self.task, &ty) {
             return known;
         }
+        self.examine_intersection(ty)
+    }
+
+    #[inline(never)]
+    fn examine_intersection(&mut self, ty: TypeId) -> bool {
         // `ObjectFlagsIsNeverIntersectionComputed` is set before the properties are examined, so a recursive query gets `false`.
         let in_progress = &self.never_in_progress;
         if let Some(at) = in_progress.iter().position(|&it| it == ty) {
@@ -7596,6 +8676,7 @@ impl<'p, 's> Checker<'p, 's> {
             self.close_cycle_above(self.never_in_progress_from[nth.count()]);
             return false;
         }
+        let began_at = self.work;
         let scope = self.begin_scope();
         self.never_in_progress.push(ty);
         self.never_in_progress_from.push(self.stack.len());
@@ -7611,7 +8692,11 @@ impl<'p, 's> Checker<'p, 's> {
             for &member in members.iter() {
                 if self.is_instantiable(member) {
                     let apparent = self.apparent_type(member);
-                    has_union |= self.is_union(apparent);
+                    let is_union = self.is_union(apparent);
+                    has_union |= is_union;
+                    if !is_union && matches!(self.data(member), TypeData::Cond { .. }) {
+                        self.members(apparent);
+                    }
                 }
             }
             // A union's properties are created when they're listed, each with the types of the properties it combines,
@@ -7679,8 +8764,29 @@ impl<'p, 's> Checker<'p, 's> {
                 }
                 (self.p.never_intersections).insert(&self.task, ty, is_never, stored)
             }
+            // `ObjectFlagsIsNeverIntersectionComputed` stays set.
+            Err(_) if !self.has_member_with_this_type(ty) => {
+                match self.stored_in_cycle_since(began_at) {
+                    Some(stored) => {
+                        (self.p.never_intersections).insert(&self.task, ty, is_never, stored)
+                    }
+                    None => is_never,
+                }
+            }
             Err(_) => is_never,
         }
+    }
+
+    /// True if `this` is an intersection that `getApparentTypeOfIntersectionType` passes to one of its members as the `this`
+    /// argument.
+    fn has_member_with_this_type(&mut self, this: TypeId) -> bool {
+        let TypeData::Intersection(parts) = self.data(this) else {
+            return false;
+        };
+        parts.iter().any(|&part| {
+            matches!(self.data(part), TypeData::Tuple { .. })
+                || self.type_with_this_argument(part, this) != part
+        })
     }
 
     /// `getReducedType(getApparentType(ty))` for an intersection `ty` whose properties
@@ -7705,12 +8811,8 @@ impl<'p, 's> Checker<'p, 's> {
         let TypeData::Intersection(parts) = self.data(ty) else {
             return;
         };
-        let this_argument = ty;
-        let is_another_type = parts.iter().any(|&part| {
-            matches!(self.data(part), TypeData::Tuple { .. })
-                || self.type_with_this_argument(part, this_argument) != part
-                || self.apparent_type(part) != part
-        });
+        let is_another_type = self.has_member_with_this_type(ty)
+            || parts.iter().any(|&part| self.apparent_type(part) != part);
         if !is_another_type {
             return;
         }
@@ -8014,7 +9116,7 @@ impl<'p, 's> Checker<'p, 's> {
             && matches!(single.source, PropSource::Symbol(_))
             && single.source == prop.source
             && (single.flags ^ prop.flags)
-                .difference(PropFlags::THISLESS)
+                .difference(PropFlags::OF_INHERITANCE)
                 .is_empty()
     }
 
@@ -8145,41 +9247,49 @@ impl<'p, 's> Checker<'p, 's> {
 
     /// `reduced` for an intersection or a union with one among its members.
     fn reduced_members(&mut self, ty: TypeId) -> TypeId {
+        match self.p.never_intersections.get(&self.task, &ty) {
+            Some(true) => return TypeId::NEVER,
+            Some(false) => return ty,
+            None => {}
+        }
         match self.data(ty) {
-            TypeData::Intersection(_) if self.is_empty_intersection(ty) => TypeId::NEVER,
-            TypeData::Union(members) => {
-                if let Some(known) = self.reduced_unions.get(ty) {
-                    return known;
-                }
-                let before = self.non_cacheable_mark();
-                // The first intersection computes the facts, the second finds that recomputing them leaves no trace,
-                // and only the third saves work.
-                let is_large = |m: &&TypeId| matches!(self.data(**m), TypeData::Intersection(parts) if parts.len() > FEW_MEMBERS);
-                let has_three = members.iter().filter(is_large).nth(2).is_some();
-                let facts = has_three.then(|| self.facts_for_siblings());
-                let outer = std::mem::replace(&mut self.sibling_intersections, facts);
-                // `getReducedUnionType` builds a union of the remaining members. Unlike `filterType`, it drops the
-                // origin, so `A | (X & Y)` is printed as the members of the alias `A`.
-                let mut kept: SmallVec<[TypeId; 8]> = SmallVec::new();
-                for &member in members.iter() {
-                    if !self.is_never_intersection(member) {
-                        kept.push(member);
-                    }
-                }
-                let reduced = match kept.len() == members.len() {
-                    true => ty,
-                    false => self.union(&kept),
-                };
-                self.sibling_intersections = outer;
-                // A member that's being reduced counts as not `never` for now, and doesn't change any counter.
-                let is_in_progress = |member: &TypeId| self.never_in_progress.contains(member);
-                if self.non_cacheable_mark() == before && !members.iter().any(is_in_progress) {
-                    self.reduced_unions.insert(ty, reduced);
-                }
-                reduced
-            }
+            TypeData::Intersection(_) if self.examine_intersection(ty) => TypeId::NEVER,
+            TypeData::Union(members) => self.reduced_union(ty, members),
             _ => ty,
         }
+    }
+
+    #[inline(never)]
+    fn reduced_union(&mut self, ty: TypeId, members: &[TypeId]) -> TypeId {
+        if let Some(known) = self.reduced_unions.get(ty) {
+            return known;
+        }
+        let before = self.non_cacheable_mark();
+        // The first intersection computes the facts, the second finds that recomputing them leaves no trace,
+        // and only the third saves work.
+        let is_large = |m: &&TypeId| matches!(self.data(**m), TypeData::Intersection(parts) if parts.len() > FEW_MEMBERS);
+        let has_three = members.iter().filter(is_large).nth(2).is_some();
+        let facts = has_three.then(|| self.facts_for_siblings());
+        let outer = std::mem::replace(&mut self.sibling_intersections, facts);
+        // `getReducedUnionType` builds a union of the remaining members. Unlike `filterType`, it drops the
+        // origin, so `A | (X & Y)` is printed as the members of the alias `A`.
+        let mut kept: SmallVec<[TypeId; 8]> = SmallVec::new();
+        for &member in members.iter() {
+            if !self.is_never_intersection(member) {
+                kept.push(member);
+            }
+        }
+        let reduced = match kept.len() == members.len() {
+            true => ty,
+            false => self.union(&kept),
+        };
+        self.sibling_intersections = outer;
+        // A member that's being reduced counts as not `never` for now, and doesn't change any counter.
+        let is_in_progress = |member: &TypeId| self.never_in_progress.contains(member);
+        if self.non_cacheable_mark() == before && !members.iter().any(is_in_progress) {
+            self.reduced_unions.insert(ty, reduced);
+        }
+        reduced
     }
 
     /// The type of `ty.name`. `None` if there's no such property.
@@ -8227,22 +9337,10 @@ impl<'p, 's> Checker<'p, 's> {
         name: Atom,
         access: Access,
     ) -> Option<(TypeId, Found)> {
-        if self.is_any(apparent_type) {
-            return Some((apparent_type, Found::Property));
-        }
-        let skips = self.is_const_enum_object(apparent_type);
-        if let Some((prop, mapper)) = self.get_property_of_type_ex(apparent_type, name, skips) {
-            let found = if access == Access::Written {
-                self.write_type_of_prop(prop, mapper)
-            } else {
-                self.type_of_prop(prop, mapper)
-            };
-            return Some((found, Found::Property));
-        }
-        let apparent = self.reduced_apparent_type(apparent_type);
-        if self.is_any(apparent) {
-            return Some((apparent, Found::Property));
-        }
+        let apparent = match self.find_declared_property(apparent_type, name, access) {
+            Ok(found) => return Some((found, Found::Property)),
+            Err(apparent) => apparent,
+        };
         // `!ast.IsPrivateIdentifier(right)`: no index signature substitutes for the `#x` of a class. And nothing is
         // written through an index signature of a type parameter's constraint.
         if self.atoms().is_private_symbol_name(name)
@@ -8255,6 +9353,32 @@ impl<'p, 's> Checker<'p, 's> {
         let members = self.members_for_index_infos(apparent)?;
         let info = self.applicable_index_info_for_name(&members, name)?;
         Some((info.value, Found::ByIndex))
+    }
+
+    /// The type of the property `name` of `apparent_type` itself, or the reduced apparent type that has none.
+    fn find_declared_property(
+        &mut self,
+        apparent_type: TypeId,
+        name: Atom,
+        access: Access,
+    ) -> Result<TypeId, TypeId> {
+        let is_plain_object = self.is_plain_object_type(apparent_type);
+        if !is_plain_object && self.is_any(apparent_type) {
+            return Ok(apparent_type);
+        }
+        let skips = is_plain_object && self.is_const_enum_object_by_record(apparent_type);
+        if let Some((prop, mapper)) = self.get_property_of_type_ex(apparent_type, name, skips) {
+            return Ok(if access == Access::Written {
+                self.write_type_of_prop(prop, mapper)
+            } else {
+                self.type_of_prop(prop, mapper)
+            });
+        }
+        let apparent = self.reduced_apparent_type(apparent_type);
+        if self.is_any(apparent) {
+            return Ok(apparent);
+        }
+        Err(apparent)
     }
 
     /// `getRestTypeOfTupleType` of the apparent type of `ty`, if that is a tuple: the type of its
@@ -8290,6 +9414,7 @@ impl<'p, 's> Checker<'p, 's> {
     }
 
     /// `getPropertyOfType`
+    #[inline]
     pub(super) fn get_property_of_type(
         &mut self,
         ty: TypeId,
@@ -8326,15 +9451,93 @@ impl<'p, 's> Checker<'p, 's> {
         name: Atom,
         skip_object_function_property_augment: bool,
     ) -> Option<(&'p Prop<'p>, MapperId)> {
-        let holder = self.property_holder_for_a_name(ty);
-        if self.is_deferred(ty)
-            && let PropertyHolder::Members(apparent, _) | PropertyHolder::Unlisted(apparent) =
-                holder
-            && let Some(found) = self.property_of_only_tuple_constituent(ty, apparent, name)
+        let skips = skip_object_function_property_augment;
+        let is_own_apparent_type = self.is_plain_object_type(ty);
+        let apparent = match is_own_apparent_type {
+            true => ty,
+            false => self.reduced_apparent_type_of_other(ty),
+        };
+        let recent = self.recent_members_of(apparent);
+        let recent = recent.or_else(|| self.stored_members(apparent));
+        if recent.is_none()
+            && self.class_members_by_name.is_on
+            && let Some(answer) = self.property_of_unlisted_class(apparent, name, skips)
         {
-            return Some(found);
+            return answer;
         }
-        self.property_of_holder(holder, name, skip_object_function_property_augment)
+        let recent = recent.filter(|_| self.unresolved_members.is_empty());
+        let members = if is_own_apparent_type {
+            recent.or_else(|| self.members(apparent))
+        } else {
+            let kind = self.flags(apparent);
+            if kind & tf::UNION != 0 {
+                return self.property_of_holder(PropertyHolder::Union(apparent), name, skips);
+            }
+            if kind & tf::INTERSECTION != 0 {
+                let listed = self.members_for_a_name(apparent);
+                if self.is_deferred(ty)
+                    && let Some(found) = self.property_of_only_tuple_constituent(ty, apparent, name)
+                {
+                    return Some(found);
+                }
+                if listed.is_none() {
+                    return self.property_of_holder(
+                        PropertyHolder::Unlisted(apparent),
+                        name,
+                        skips,
+                    );
+                }
+                listed
+            } else {
+                match recent {
+                    Some(_) if ty == apparent || !self.is_tuple(apparent) => recent,
+                    _ => self.members_of_apparent_type(ty, apparent),
+                }
+            }
+        };
+        let found = self.property_of_members(apparent, members?, name, skips);
+        // `getNamedMembers` resolves the aliases that a module exports once `resolved.members` has the exports.
+        if found.is_none()
+            && let TypeData::Anon {
+                origin: Origin::Module(module),
+                ..
+            } = *self.data(apparent)
+            && self.is_in_flight(Query::Shape(apparent))
+            && let Some(export) = self.files().export(module, name)
+            && self.symbol_is_value(export)
+        {
+            let mut shape = Shape::new_in(self.arena);
+            shape.props.push(Prop {
+                name,
+                flags: self.export_flags(export),
+                source: PropSource::Symbol(export),
+                mapper: MapperId::IDENTITY,
+                name_type: TypeId::UNRESOLVED,
+            });
+            let resolved = self.provisional_shape(shape).resolved;
+            return (resolved.prop(name)).map(|prop| (prop, MapperId::IDENTITY));
+        }
+        found
+    }
+
+    #[inline]
+    fn property_of_members(
+        &mut self,
+        apparent: TypeId,
+        members: Members<'p>,
+        name: Atom,
+        skip_object_function_property_augment: bool,
+    ) -> Option<(&'p Prop<'p>, MapperId)> {
+        if self.is_type_only_member(apparent, name) {
+            return None;
+        }
+        if let Some(prop) = members.resolved.prop(name) {
+            return Some((prop, members.mapper));
+        }
+        if skip_object_function_property_augment {
+            return None;
+        }
+        self.property_in_type(apparent, &members, name)
     }
 
     /// Returns the property `name` of the tuple in the intersection `apparent`, if no other constituent has that property.
@@ -8432,6 +9635,17 @@ impl<'p, 's> Checker<'p, 's> {
         self.holder_of_apparent_type(ty, apparent)
     }
 
+    pub(super) fn property_holder_for_every_name(
+        &mut self,
+        ty: TypeId,
+    ) -> Option<PropertyHolder<'p>> {
+        let apparent = self.reduced_apparent_type(ty);
+        let depends_on_name = self.is_deferred(ty)
+            || self.is_intersection(apparent)
+            || matches!(self.data(apparent), TypeData::Ref { .. });
+        (!depends_on_name).then(|| self.holder_of_apparent_type(ty, apparent))
+    }
+
     /// `apparent` is `getReducedApparentType(ty)`.
     #[inline(always)]
     fn holder_of_apparent_type(&mut self, ty: TypeId, apparent: TypeId) -> PropertyHolder<'p> {
@@ -8444,8 +9658,7 @@ impl<'p, 's> Checker<'p, 's> {
         }
     }
 
-    /// The rest of `getPropertyOfTypeEx`. Both halves are inlined so that `get_property_of_type_ex`, which every property access
-    /// goes through, doesn't pass a `PropertyHolder` through memory.
+    /// The rest of `getPropertyOfTypeEx`.
     #[inline(always)]
     pub(super) fn property_of_holder(
         &mut self,
@@ -8462,13 +9675,8 @@ impl<'p, 's> Checker<'p, 's> {
                     .then_some((prop, MapperId::IDENTITY))
             }
             PropertyHolder::Members(apparent, members) => {
-                if self.is_type_only_member(apparent, name) {
-                    return None;
-                }
-                if skip_object_function_property_augment {
-                    return Some((members.resolved.prop(name)?, members.mapper));
-                }
-                self.property_in_type(apparent, &members, name)
+                let skips = skip_object_function_property_augment;
+                self.property_of_members(apparent, members, name, skips)
             }
             PropertyHolder::Unlisted(apparent) => {
                 let skips = skip_object_function_property_augment;
@@ -8481,7 +9689,10 @@ impl<'p, 's> Checker<'p, 's> {
     /// The members with the index signatures `getIndexInfosOfType(ty)` returns: for a union, those
     /// that `resolveUnionTypeMembers` has set.
     pub(super) fn members_for_index_infos(&mut self, ty: TypeId) -> Option<Members<'p>> {
-        let ty = self.reduced_apparent_type(ty);
+        if self.is_plain_object_type(ty) {
+            return self.structured_members(ty);
+        }
+        let ty = self.reduced_apparent_type_of_other(ty);
         if !matches!(self.data(ty), TypeData::Union(_)) {
             return self.structured_members(ty);
         }
@@ -8602,6 +9813,11 @@ impl<'p, 's> Checker<'p, 's> {
             let known: &'p [SigId] = known;
             return List::Permanent(known);
         }
+        self.signatures_on_cache_miss(ty, construct)
+    }
+
+    #[inline(never)]
+    fn signatures_on_cache_miss(&mut self, ty: TypeId, construct: bool) -> List<'p, SigId> {
         let scope = self.begin_scope();
         let signatures = self.signatures_uncached(ty, construct);
         let ended = self.end_scope_by_counters(scope);
@@ -8624,7 +9840,7 @@ impl<'p, 's> Checker<'p, 's> {
             };
             return List::Permanent(known);
         }
-        List::Own(signatures.to_vec())
+        List::from(signatures.to_vec())
     }
 
     /// `resolveUnionTypeMembers`: the call signatures, the construct signatures and the index
@@ -8633,11 +9849,14 @@ impl<'p, 's> Checker<'p, 's> {
     fn resolve_union_type_members(
         &mut self,
         ty: TypeId,
-        meanwhile: impl FnOnce(&mut Self) -> Shape<'s>,
+        meanwhile: impl FnMut(&mut Self) -> Shape<'s>,
     ) -> Members<'p> {
         let built = self.shape_memo_or(
             ty,
             |c| {
+                if let Some(grown) = c.members_of_grown_union(ty) {
+                    return grown;
+                }
                 // `t.Types()` are in the order of `CompareTypes`.
                 let parts = c.parts(ty);
                 Shape {
@@ -8655,6 +9874,74 @@ impl<'p, 's> Checker<'p, 's> {
         }
     }
 
+    /// What `resolveUnionTypeMembers` sets for a union that has grown by a member (`Growth`), made of what it has set for
+    /// the union that `ty` has grown from, where that is one call signature that combines one of each member, without type
+    /// parameters and `this` types, and the new member has one that matches. `None`: `resolveUnionTypeMembers` makes it.
+    fn members_of_grown_union(&mut self, ty: TypeId) -> Option<Shape<'s>> {
+        let growth = *self.grown_unions.get(&ty)?;
+        let so_far = self.resolved_union_type_members(growth.from)?.resolved;
+        let ([combined], [], []) = (
+            &so_far.shape.call[..],
+            &so_far.shape.construct[..],
+            &so_far.shape.index[..],
+        ) else {
+            return None;
+        };
+        let SigData::Synth(SynthSig {
+            type_params,
+            params,
+            ret: TypeId::UNRESOLVED,
+            this: None,
+            of,
+            is_union: true,
+        }) = self.types().sig(*combined)
+        else {
+            return None;
+        };
+        let fewer = self.parts(growth.from);
+        // The signature that is cloned comes first in `of`, whichever member has it: only where that's the first member are
+        // they in the order of the members. The first member without a construct signature ends the search for those.
+        if growth.at == 0
+            || !type_params.is_empty()
+            || of.len() != fewer.len()
+            || *self.signatures(fewer[0], false) != [of[0]]
+            || !self.signatures(fewer[0], true).is_empty()
+        {
+            return None;
+        }
+        let [added] = *self.signatures(growth.added, false) else {
+            return None;
+        };
+        let is_function = self.is_global_ref(growth.added, known::Function, 0);
+        if is_function.is_some() || of.contains(&added) {
+            return None;
+        }
+        let matching =
+            self.find_matching_signature(&[added], of[0], PartialMatch::No, IgnoreReturnTypes::Yes);
+        if matching.is_none() || self.sig_this_type(added).is_some() {
+            return None;
+        }
+        let mut all = of.to_vec();
+        all.insert(growth.at, added);
+        let so_far = *combined;
+        let combined = self.types().intern_synth_sig(SynthSig {
+            type_params: ArenaBox::empty(),
+            params: self.list(params),
+            ret: TypeId::UNRESOLVED,
+            this: None,
+            of: self.list(&all),
+            is_union: true,
+        });
+        self.grown_signatures.insert(combined, (so_far, added));
+        // `getUnionIndexInfos`
+        let apparent = self.apparent_type(growth.added);
+        self.structured_members(apparent);
+        Some(Shape {
+            call: vec_from_iter_in([combined], self.arena),
+            ..Shape::new_in(self.arena)
+        })
+    }
+
     /// The members that `resolveUnionTypeMembers` has set for the union `ty`
     /// (`ObjectFlagsMembersResolved`). Resolves nothing.
     pub(super) fn resolved_union_type_members(&self, ty: TypeId) -> Option<Members<'p>> {
@@ -8666,32 +9953,40 @@ impl<'p, 's> Checker<'p, 's> {
     }
 
     fn signatures_uncached(&mut self, ty: TypeId, construct: bool) -> Vec<SigId, &'s Arena> {
+        let (declared, mapper) = self.uninstantiated_signatures(ty, construct);
+        let mut instantiated = Vec::with_capacity_in(declared.len(), self.arena);
+        instantiated.extend((declared.iter()).map(|&sig| self.instantiate_sig(sig, mapper)));
+        instantiated
+    }
+
+    /// The call or construct signatures of `ty`, and the mapper that `signatures` instantiates each of them with.
+    /// Instantiating a signature doesn't change its declaration.
+    pub(super) fn uninstantiated_signatures(
+        &mut self,
+        ty: TypeId,
+        construct: bool,
+    ) -> (&'p [SigId], MapperId) {
         // `getReducedApparentType`: an intersection that reduces to `never` has no signatures.
-        let ty = self.reduced_apparent_type(ty);
+        let is_own_apparent_type = self.is_plain_object_type(ty);
+        let ty = match is_own_apparent_type {
+            true => ty,
+            false => self.reduced_apparent_type_of_other(ty),
+        };
         // `resolveUnionTypeMembers`: cached per union. Combining the signatures of many members is
         // quadratic in them.
-        if self.is_union(ty) {
-            let resolved = self.resolve_union_type_members(ty, |c| Shape::new_in(c.arena));
-            return if construct {
-                resolved.resolved.shape.construct.to_vec_in(self.arena)
-            } else {
-                resolved.resolved.shape.call.to_vec_in(self.arena)
+        if !is_own_apparent_type && self.is_union(ty) {
+            let members = self.resolve_union_type_members(ty, |c| Shape::new_in(c.arena));
+            let shape = members.shape();
+            return match construct {
+                true => (&shape.construct[..], MapperId::IDENTITY),
+                false => (&shape.call[..], MapperId::IDENTITY),
             };
         }
-        let Some(members) = self.structured_members(ty) else {
-            return Vec::new_in(self.arena);
-        };
-        let sigs = if construct {
-            members.construct_signatures()
-        } else {
-            members.call_signatures()
-        };
-        let mut instantiated = Vec::with_capacity_in(sigs.len(), self.arena);
-        instantiated.extend(
-            sigs.iter()
-                .map(|&s| self.instantiate_sig(s, members.mapper)),
-        );
-        instantiated
+        match (self.structured_members(ty), construct) {
+            (Some(members), true) => (members.construct_signatures(), members.mapper),
+            (Some(members), false) => (members.call_signatures(), members.mapper),
+            (None, _) => (&[], MapperId::IDENTITY),
+        }
     }
 
     /// `getUnionSignatures`, over the signatures of each of `parts`.
@@ -8705,7 +10000,7 @@ impl<'p, 's> Checker<'p, 's> {
                     .is_global_ref(part, known::Function, 0)
                     .is_some_and(|args| args.is_empty())
             {
-                vec![self.types().intern_sig(SigData::Synth {
+                vec![self.types().intern_synth_sig(SynthSig {
                     type_params: ArenaBox::empty(),
                     params: ArenaBox::empty(),
                     ret: TypeId::ERROR,
@@ -8840,7 +10135,7 @@ impl<'p, 's> Checker<'p, 's> {
                 // `createUnionSignature`: a clone of `sig`, which comes first.
                 let mut of = vec![sig];
                 of.extend(matching.iter().copied().filter(|&m| m != sig));
-                result.push(self.types().intern_sig(SigData::Synth {
+                result.push(self.types().intern_synth_sig(SynthSig {
                     type_params: ArenaBox::empty(),
                     params: self.list(&params),
                     ret: TypeId::UNRESOLVED,
@@ -8906,6 +10201,7 @@ impl<'p, 's> Checker<'p, 's> {
             return Some(vec![sig]);
         }
         let mut result = Vec::with_capacity(lists.len());
+        let mut listed = crate::util::FxHashSet::default();
         for (i, list) in lists.iter().enumerate() {
             let matching = if i == list_index {
                 sig
@@ -8924,7 +10220,7 @@ impl<'p, 's> Checker<'p, 's> {
                     )?,
                 }
             };
-            if !result.contains(&matching) {
+            if !crate::util::is_listed(&result, &mut listed, matching) {
                 result.push(matching);
             }
         }
@@ -8979,10 +10275,11 @@ impl<'p, 's> Checker<'p, 's> {
         if source == target {
             return Ternary::TRUE;
         }
-        let (sp, tp) = (self.sig_params(source), self.sig_params(target));
         // `isMatchingSignature`
-        let (source_least, target_least) =
-            (self.min_argument_count(&sp), self.min_argument_count(&tp));
+        let mut sp = self.sig_params_for_comparison(source);
+        let mut tp = self.sig_params_for_comparison(target);
+        let source_least = self.min_argument_count_for_comparison(source, &mut sp);
+        let target_least = self.min_argument_count_for_comparison(target, &mut tp);
         let same_shape = self.parameter_count(&sp) == self.parameter_count(&tp)
             && source_least == target_least
             && self.has_effective_rest_parameter(&sp) == self.has_effective_rest_parameter(&tp);
@@ -9112,7 +10409,7 @@ impl<'p, 's> Checker<'p, 's> {
             SigData::WithReturn { sig: inner, .. } => self.outer_mapper_of_sig(inner),
             // The type parameters of a union signature are those of the first constituent signature
             // that has any.
-            SigData::Synth { ref of, .. } => {
+            SigData::Synth(SynthSig { of, .. }) => {
                 for &part in of.iter() {
                     if !self.sig_type_params(part).is_empty() {
                         return self.outer_mapper_of_sig(part);
@@ -9318,15 +10615,15 @@ impl<'p, 's> Checker<'p, 's> {
         };
         // `left.composite != nil && left.composite.isUnion`, regardless of `is_union`.
         let mut of: Vec<SigId> = match self.types().sig(left) {
-            SigData::Synth {
+            SigData::Synth(SynthSig {
                 of: members,
                 is_union: true,
                 ..
-            } if members.len() > 1 => members.to_vec(),
+            }) if members.len() > 1 => members.to_vec(),
             _ => vec![left],
         };
         of.push(composite_member);
-        self.types().intern_sig(SigData::Synth {
+        self.types().intern_synth_sig(SynthSig {
             type_params: self.list(&type_params),
             params: self.list(&params),
             ret: TypeId::UNRESOLVED,

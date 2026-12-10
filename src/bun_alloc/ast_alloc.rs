@@ -58,9 +58,9 @@ pub struct AstAllocState {
     bump_cursor: usize,
     /// Spill target for allocations the chunk can't serve. Set by the
     /// installing scope from its own arena ([`Self::set_spill_heap`]); the
-    /// installer guarantees the heap outlives the installed window. Null when
+    /// installer guarantees the heap outlives the installed window. `None` when
     /// the installer has no arena — `owned_spill` is then created lazily.
-    spill: *mut mimalloc::Heap,
+    spill: Option<&'static mimalloc::Heap>,
     /// Backing storage for `spill` when no borrowed target was provided.
     owned_spill: Option<MimallocArena>,
     /// Inline small-allocation buffer.
@@ -76,7 +76,7 @@ impl AstAllocState {
         // `bump_chunk` is `MaybeUninit` and may stay uninitialised.
         unsafe {
             (&raw mut (*p).bump_cursor).write(0);
-            (&raw mut (*p).spill).write(core::ptr::null_mut());
+            (&raw mut (*p).spill).write(None);
             (&raw mut (*p).owned_spill).write(None);
             boxed.assume_init()
         }
@@ -87,7 +87,7 @@ impl AstAllocState {
     #[inline]
     pub fn reset(&mut self) {
         self.bump_cursor = 0;
-        self.spill = core::ptr::null_mut();
+        self.spill = None;
         self.owned_spill = None;
     }
 
@@ -95,12 +95,12 @@ impl AstAllocState {
     /// must outlive the installed window. Called on every install so an arena
     /// reset between installs is picked up.
     #[inline]
-    pub fn set_spill_heap(&mut self, heap: *mut mimalloc::Heap) {
+    pub fn set_spill_heap(&mut self, heap: &'static mimalloc::Heap) {
         debug_assert!(
             self.owned_spill.is_none(),
             "AstAllocState: switching an owned spill heap to a borrowed one would strand its contents"
         );
-        self.spill = heap;
+        self.spill = Some(heap);
     }
 
     /// Carve `size` bytes at `align` (a power of two `<= MI_MAX_ALIGN_SIZE`)
@@ -139,12 +139,12 @@ impl AstAllocState {
     /// [`Self::set_spill_heap`], or a lazily created owned heap when none was
     /// provided.
     #[inline]
-    fn heap_ptr(&mut self) -> *mut mimalloc::Heap {
-        if !self.spill.is_null() {
-            return self.spill;
+    fn heap_ptr(&mut self) -> &'static mimalloc::Heap {
+        if let Some(heap) = self.spill {
+            return heap;
         }
         let heap = self.owned_spill.insert(MimallocArena::new()).heap_ptr();
-        self.spill = heap;
+        self.spill = Some(heap);
         heap
     }
 }
@@ -158,6 +158,11 @@ impl AstAllocState {
 /// allocation, so it must stay a bare `__thread` slot.
 #[thread_local]
 static AST_ALLOC: Cell<Option<Box<AstAllocState>>> = Cell::new(None);
+
+/// Unique among running threads.
+pub(crate) fn thread_key() -> usize {
+    core::ptr::from_ref(&AST_ALLOC).addr()
+}
 
 // One-slot recycler so a per-job `acquire_state`/`release_state` pair doesn't
 // pay a 16 KB malloc each time. Uses `thread_local!` (unlike `AST_ALLOC`) so
@@ -224,7 +229,7 @@ pub fn reset_active_state() {
 /// [`AstAllocState::set_spill_heap`] on the *installed* state. No-op when no
 /// state is installed.
 #[inline]
-pub fn set_active_spill_heap(heap: *mut mimalloc::Heap) {
+pub fn set_active_spill_heap(heap: &'static mimalloc::Heap) {
     if let Some(state) = active_state() {
         state.set_spill_heap(heap);
     }
@@ -266,28 +271,12 @@ impl ScopedAstAlloc {
     /// Install a state whose spill allocations land in `spill_heap`, which
     /// must stay live (and not be reset) for the guard's entire lifetime.
     #[inline]
-    pub fn with_spill(spill_heap: *mut mimalloc::Heap) -> Self {
+    pub fn with_spill(spill_heap: &'static mimalloc::Heap) -> Self {
         let mut state = acquire_state();
         state.set_spill_heap(spill_heap);
         Self {
             prev: swap_state(Some(state)),
         }
-    }
-
-    /// Uninstall the scope's state and return it **without** bulk-freeing it,
-    /// restoring the previous occupant exactly as `drop` would. For callers
-    /// that hand the parsed AST to an async consumer: small `AstVec`s live in
-    /// the state's inline chunk, so the returned box must be kept alive until
-    /// the consumer is done with the AST.
-    #[inline]
-    pub fn take_state(self) -> Option<Box<AstAllocState>> {
-        let mut this = core::mem::ManuallyDrop::new(self);
-        let installed = swap_state(this.prev.take());
-        debug_assert!(
-            installed.is_some(),
-            "ScopedAstAlloc state was uninstalled by someone else"
-        );
-        installed
     }
 }
 impl Drop for ScopedAstAlloc {
@@ -351,11 +340,7 @@ fn heap_alloc(layout: Layout) -> *mut u8 {
             return p;
         }
     }
-    // SAFETY: `heap_ptr` returns the live spill heap owned by `state`, which
-    // is owned by the thread-local for the duration of this call.
-    unsafe {
-        mimalloc::mi_heap_malloc_auto_align(state.heap_ptr(), layout.size(), layout.align()).cast()
-    }
+    mimalloc::mi_heap_malloc_auto_align(state.heap_ptr(), layout.size(), layout.align()).cast()
 }
 
 // SAFETY:
@@ -378,7 +363,7 @@ fn heap_alloc(layout: Layout) -> *mut u8 {
 //   block + `memcpy` rather than `mi_realloc`: when no state is installed we
 //   cannot tell whether `ptr` is a global-fallback `mi_malloc` block head or a
 //   bump-chunk interior pointer from a since-exited AST scope on another
-//   thread (`BundleV2::clone_ast` does exactly this), so passing it to
+//   thread (`BundleV2::create_linker_graph` does exactly this), so passing it to
 //   `mi_realloc` would be unsound. The old block is abandoned (same leak
 //   semantics as `deallocate` — and under a state it, like every other block,
 //   is reclaimed when the owner resets the state).
@@ -408,12 +393,10 @@ unsafe impl Allocator for AstAlloc {
         // Mirrors `MimallocArena::allocate_zeroed`.
         let p: *mut u8 = match active_state() {
             None => mimalloc::mi_zalloc_auto_align(layout.size(), layout.align()).cast(),
-            // SAFETY: `heap_ptr` returns the live spill heap owned by the
-            // installed state; see `heap_alloc`.
-            Some(state) => unsafe {
-                mimalloc::mi_heap_zalloc_auto_align(state.heap_ptr(), layout.size(), layout.align())
+            Some(state) => {
+                mimalloc::mi_heap_zalloc_aligned(state.heap_ptr(), layout.size(), layout.align())
                     .cast()
-            },
+            }
         };
         alloc_result(p, layout.size())
     }
@@ -491,6 +474,9 @@ unsafe impl Allocator for AstAlloc {
     }
 }
 
+// `Vec::{drain, splice, extract_if}` require it of any allocator but `Global`.
+impl core::alloc::AllocatorNightly for AstAlloc {}
+
 // ── AstVec construction helpers ──────────────────────────────────────────
 // `Vec<T, A>` has no `Default` / `From<&[T]>` for non-`Global` `A`, so the
 // 81 `DeclList::default()` / `::from_slice()` etc. call sites need these.
@@ -519,10 +505,7 @@ impl AstAlloc {
         v
     }
 
-    /// Move `items` element-wise into a fresh AST-heap allocation. Replaces
-    /// both `VecExt::from_owned_slice` (`Box<[T]>` → `Vec`) and
-    /// `VecExt::from_bump_slice` (leaked `&mut [T]` → `Vec`): in either case
-    /// the source storage is on the wrong heap, so a copy is unavoidable.
+    /// Moves the items of `iter` into a fresh AST-heap allocation.
     #[inline]
     pub fn vec_from_iter<T, I: IntoIterator<Item = T>>(iter: I) -> AstVec<T> {
         let iter = iter.into_iter();

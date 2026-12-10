@@ -38,13 +38,13 @@ using namespace JSC;
     macro(WritableStreamDefaultWriter) \
     macro(_events) \
     macro(abort) \
-    macro(addAbortAlgorithmToSignal) \
-    macro(armedTimeout) \
     macro(arrayBuffer) \
     macro(asUint8Array) \
+    macro(asymmetricMatch) \
     macro(atimeMs) \
     macro(attributes) \
     macro(autoAllocateChunkSize) \
+    macro(bareStandardStreamPrototypes) \
     macro(basename) \
     macro(birthtimeMs) \
     macro(blob) \
@@ -63,13 +63,16 @@ using namespace JSC;
     macro(ctimeMs) \
     macro(data) \
     macro(decode) \
+    macro(defaultTimeout) \
     macro(dest) \
     macro(detail) \
     macro(dirname) \
+    macro(document) \
     macro(domain) \
     macro(drain) \
     macro(encoding) \
     macro(end) \
+    macro(env) \
     macro(errno) \
     macro(esmLoadSync) \
     macro(esmNamespaceForCjs) \
@@ -85,13 +88,13 @@ using namespace JSC;
     macro(fastPath) \
     macro(fatal) \
     macro(fd) \
+    macro(fdIsWriteOnly) \
     macro(filename) \
     macro(flush) \
     macro(format) \
     macro(globScan) \
     macro(globScanSync) \
     macro(handleEvent) \
-    macro(hasWaitingResponses) \
     macro(headers) \
     macro(highWaterMark) \
     macro(host) \
@@ -99,6 +102,7 @@ using namespace JSC;
     macro(hostname) \
     macro(httpOnly) \
     macro(ignoreBOM) \
+    macro(ignoresNonReadEvents) \
     macro(importer) \
     macro(inherits) \
     macro(initialExports) \
@@ -106,8 +110,8 @@ using namespace JSC;
     macro(internalMessage) \
     macro(internalModuleRegistry) \
     macro(internalRequire) \
-    macro(isAbortSignal) \
     macro(isAbsolute) \
+    macro(isEqualNode) \
     macro(isOpen) \
     macro(isPrepared) \
     macro(isUncloneable) \
@@ -116,6 +120,7 @@ using namespace JSC;
     macro(json) \
     macro(kResistStopPropagation) \
     macro(lazy) \
+    macro(lightStandardStreams) \
     macro(lineText) \
     macro(loadEsmIntoCjs) \
     macro(main) \
@@ -135,6 +140,9 @@ using namespace JSC;
     macro(mtimeMs) \
     macro(napiDlopenHandle) \
     macro(napiWrappedContents) \
+    macro(natives) \
+    macro(nodeName) \
+    macro(nodeType) \
     macro(normalize) \
     macro(onClose) \
     macro(onDrain) \
@@ -143,14 +151,12 @@ using namespace JSC;
     macro(originalLine) \
     macro(overridableRequire) \
     macro(ownReadableState) \
-    macro(ownWritableState) \
     macro(parse) \
     macro(partitioned) \
     macro(path) \
     macro(paths) \
     macro(peekPromiseSettledValue) \
     macro(peekPromiseStatus) \
-    macro(pipelinedResponses) \
     macro(pokePromiseAsHandled) \
     macro(port) \
     macro(prev) \
@@ -162,12 +168,13 @@ using namespace JSC;
     macro(rawHeaders) \
     macro(read) \
     macro(readable) \
-    macro(readableMark) \
     macro(readableType) \
     macro(redirect) \
     macro(relative) \
-    macro(removeAbortAlgorithmFromSignal) \
+    macro(requestListener) \
     macro(require) \
+    macro(requireCacheCompiledEntry) \
+    macro(requireCacheDidDelete) \
     macro(requireCacheWillSet) \
     macro(isHiddenFromRequireCache) \
     macro(requireCommonJS) \
@@ -198,6 +205,7 @@ using namespace JSC;
     macro(textEncoderStreamEncoder) \
     macro(toClass) \
     macro(toNamespacedPath) \
+    macro(traceRequire) \
     macro(transform) \
     macro(type) \
     macro(updateRef) \
@@ -207,7 +215,6 @@ using namespace JSC;
     macro(webStreamClosedPromise) \
     macro(webStreamControllerError) \
     macro(writable) \
-    macro(writableMark) \
     macro(writableType) \
     macro(write) \
     macro(writer) \
@@ -218,17 +225,13 @@ using namespace JSC;
 // Among the names above: those that only src/js reads and writes, never native code. A property under one of them is an
 // ordinary property that nothing lists: a Proxy reads and writes it on its target, without a trap. Keep this list sorted.
 #define BUN_MODULE_PRIVATE_IDENTIFIERS_EACH_PROPERTY_NAME(macro) \
-    macro(armedTimeout) \
     macro(exchange) \
-    macro(hasWaitingResponses) \
+    macro(ignoresNonReadEvents) \
     macro(isOpen) \
     macro(isPrepared) \
     macro(ownReadableState) \
-    macro(ownWritableState) \
-    macro(pipelinedResponses) \
-    macro(readableMark) \
-    macro(resumeUnlessFlowing) \
-    macro(writableMark)
+    macro(requestListener) \
+    macro(resumeUnlessFlowing)
 
 class BunBuiltinNames {
     WTF_MAKE_NONCOPYABLE(BunBuiltinNames);

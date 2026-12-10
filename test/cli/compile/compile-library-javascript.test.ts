@@ -63,10 +63,10 @@ const tsconfig = JSON.stringify({
   },
 });
 
-describe.concurrent("bun compile --library with JavaScript sources", () => {
+describe.concurrent("bun build --library with JavaScript sources", () => {
   test("infers the declaration files, and reads JSDoc", async () => {
     using dir = tempDir("library-javascript", sources);
-    const built = await bun(String(dir), "compile", "--library");
+    const built = await bun(String(dir), "build", "--library");
     expect(built.stderr).toBe("");
     expect(built.exitCode).toBe(0);
     const dist = join(String(dir), "dist");
@@ -96,7 +96,7 @@ describe.concurrent("bun compile --library with JavaScript sources", () => {
     });
     const built = await bun(
       join(String(dir), "library"),
-      "compile",
+      "build",
       "--library",
       "--format=cjs",
       "--outdir",
@@ -140,7 +140,7 @@ export const wrong: string = distance(origin, origin);
     });
     const built = await bun(
       join(String(dir), "library"),
-      "compile",
+      "build",
       "--library",
       "--outdir",
       "../app/node_modules/points",

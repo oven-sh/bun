@@ -97,8 +97,8 @@ pub(crate) fn view(
                 };
                 let str: &[u8] = bump.alloc_slice_copy(&str);
                 let source = &bun_ast::Source::init_path_string(b"package.json", str);
-                let mut pkg_log = bun_ast::Log::init();
-                let Ok(pkg_json) = JSON::parse_utf8(source, &mut pkg_log, &bump) else {
+                let pkg_log = bun_ast::Log::init();
+                let Ok(pkg_json) = JSON::parse_utf8(source, &pkg_log, &bump) else {
                     break 'from_package_json;
                 };
                 if let Some(name) = string_of(&pkg_json, &bump, b"name").filter(|n| !n.is_empty()) {
@@ -131,38 +131,38 @@ pub(crate) fn view(
 
     let mut response_buf = MutableString::init(2048)?;
     let header_buf: &[u8] = headers.content.written_slice();
-    let mut req =
-        manager.registry_request(http::Method::GET, url, headers.entries, header_buf, b"");
+    let href = url.href;
+    let req = manager.registry_request(http::Method::GET, url, headers.entries, header_buf, b"");
 
-    let res = match manager.send_with_retries(&mut req, &mut response_buf) {
+    let res = match manager.send_with_retries(req, &mut response_buf) {
         Ok(r) => r,
         Err(err) => {
-            Output::err(err, "view request failed to send", ());
+            Output::err(err, "could not send the request to the registry", ());
             Global::crash();
         }
     };
 
     if res.status_code() >= 400 {
-        npm::response_error::<false>(&req, &res, Some((name, version)), &mut response_buf)?;
+        npm::response_error::<false>(href, &res, Some((name, version)), &mut response_buf)?;
     }
 
-    let mut log = bun_ast::Log::init();
+    let log = bun_ast::Log::init();
     let source = &bun_ast::Source::init_path_string(b"view.json", response_buf.list.as_slice());
-    let json: ast::Expr = match JSON::parse_utf8(source, &mut log, &bump) {
+    let json: ast::Expr = match JSON::parse_utf8(source, &log, &bump) {
         Ok(j) => j,
         Err(err) => {
             Output::err(err, "failed to parse response body as JSON", ());
             Global::crash();
         }
     };
-    if log.errors > 0 {
-        log.print(std::ptr::from_mut(Output::error_writer()))?;
+    if log.has_errors() {
+        log.print(Output::error_writer())?;
         Global::crash();
     }
 
     let parsed_manifest = match PackageManifest::parse(
-        scope,
-        &mut log,
+        scope.manifest_cache_key(),
+        &log,
         response_buf.list.as_slice(),
         name,
         b"",  // last_modified (not needed for view)
@@ -218,7 +218,10 @@ pub(crate) fn view(
                         // The registry controls this value. `Expr::set` below requires an object.
                         if !value.is_object() {
                             Output::err_generic(
-                                "failed to parse package manifest: version <b>{}<r> is not an object",
+                                bun_core::pretty_str!(
+                                    stderr,
+                                    "failed to parse package manifest: version <b>{}<r> is not an object"
+                                ),
                                 (bun_fmt::quote(version_str),),
                             );
                             Global::exit(1);
@@ -241,7 +244,10 @@ pub(crate) fn view(
             print_json_error(error, spec_, None);
         } else if is_dist_tag {
             Output::err_generic(
-                "Package <b>{}<r> with tag <b>{}<r> not found, but package exists",
+                bun_core::pretty_str!(
+                    stderr,
+                    "Package <b>{}<r> with tag <b>{}<r> not found, but package exists"
+                ),
                 (bun_fmt::quote(name), bun_fmt::quote(version)),
             );
 
@@ -265,7 +271,7 @@ pub(crate) fn view(
             }
         } else {
             Output::err_generic(
-                "No version of <b>{}<r> satisfying <b>{}<r> found",
+                bun_core::pretty_str!(stderr, "No version of <b>{}<r> satisfying <b>{}<r> found"),
                 (bun_fmt::quote(name), bun_fmt::quote(version)),
             );
 
@@ -312,10 +318,9 @@ pub(crate) fn view(
             }
         }
         bun_collections::index_sort::sort_slice_by(&mut keys, |a, b| a.0.order(b.0, a.1, b.1));
-        let keys: Vec<ast::Expr> = keys.into_iter().map(|(_, _, key)| key).collect();
         let versions_array = ast::Expr::init(
             ast::E::Array {
-                items: ast::ExprNodeList::from_owned_slice(keys.into_boxed_slice()),
+                items: bun_alloc::AstAlloc::vec_from_iter(keys.into_iter().map(|(_, _, key)| key)),
                 ..Default::default()
             },
             bun_ast::Loc { start: -1 },
@@ -361,7 +366,7 @@ pub(crate) fn view(
                 } else {
                     for &field in fields {
                         Output::err_generic(
-                            "Property <b>{}<r> not found",
+                            bun_core::pretty_str!(stderr, "Property <b>{}<r> not found"),
                             format_args!("{}", BStr::new(field)),
                         );
                     }

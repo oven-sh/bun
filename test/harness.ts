@@ -7,17 +7,16 @@
 
 import * as numeric from "_util/numeric.ts";
 import { gc as bunGC, sleepSync, spawnSync, unsafe, which } from "bun";
-import { heapStats } from "bun:jsc";
-import { beforeAll, describe, expect } from "bun:test";
+import { generateHeapSnapshotForDebugging, heapStats } from "bun:jsc";
+import { beforeAll, describe, expect, test } from "bun:test";
 import { execSync } from "child_process";
 import { readdir, writeFile } from "fs/promises";
 import fs, { closeSync, openSync } from "node:fs";
 import os from "node:os";
 import { dirname, isAbsolute, join, sep } from "path";
 import { locksEnvironment } from "./aot/hardened";
-import "./aot/harness/without-installing-packages";
-
-export const BREAKING_CHANGES_BUN_1_2 = false;
+import { ownTemporaryFolder } from "./aot/harness/temporary-folders";
+import { temporaryFolderThatInstalls } from "./aot/harness/without-installing-packages";
 
 export const isMacOS = process.platform === "darwin";
 export const isLinux = process.platform === "linux";
@@ -53,7 +52,6 @@ export const libcFamily: "glibc" | "musl" =
 export const isMusl = isLinux && libcFamily === "musl";
 export const isGlibc = isLinux && libcFamily === "glibc";
 export const isBuildKite = process.env.BUILDKITE === "true";
-export const isVerbose = process.env.DEBUG === "1";
 
 // Use these to mark a test as flaky or broken.
 // This will help us keep track of these tests.
@@ -102,6 +100,7 @@ export const bunEnv: NodeJS.Dict<string> = {
   // Tests drive `bun update --interactive` by writing keystrokes to a pipe;
   // the real command refuses on non-TTY stdin. Bypass that gate under test.
   BUN_INTERNAL_INTERACTIVE_ASSUME_TTY: "1",
+  BUN_INTERNAL_CHECK_COMPRESSION: process.env.BUN_INTERNAL_CHECK_COMPRESSION || "1",
   BUN_GARBAGE_COLLECTOR_LEVEL: process.env.BUN_GARBAGE_COLLECTOR_LEVEL || "0",
   BUN_FEATURE_FLAG_EXPERIMENTAL_BAKE: "1",
   BUN_DEBUG_linkerctx: "0",
@@ -442,6 +441,83 @@ export async function expectMaxObjectTypeCount(
   expect(heapStats().objectTypeCounts[type] ?? 0).toBeLessThanOrEqual(count);
 }
 
+/** Reachability from GC roots, read from the debugging heap snapshot, which has no entry for conservative stack roots.
+ *  So unlike "was it finalized?", it only reports cells that something in the heap really holds.
+ *  Fixtures embed it as `${Heap}` with `generateHeapSnapshotForDebugging` from "bun:jsc" in scope. */
+export class Heap {
+  readonly #className = new Map<number, string>();
+  readonly #label = new Map<number, string>();
+  readonly #idOfAddress = new Map<bigint, number>();
+  /** Reachable cell -> [parent cell, edge] on a shortest path from a root. Roots map to undefined. */
+  readonly #reachedFrom = new Map<number, [number, string] | undefined>();
+  readonly #rootReason = new Map<number, string>();
+
+  /** `followers: false` skips "roots" that are only marked because another cell is (a WeakMap value for a marked key,
+   *  a cell its WeakHandleOwner keeps). The snapshot has no edge from that other cell, which only the stack may hold,
+   *  so also query the cells they depend on. */
+  constructor({ followers = true } = {}) {
+    const { nodes, edges, roots, nodeClassNames, edgeTypes, edgeNames, labels } =
+      generateHeapSnapshotForDebugging() as any;
+    for (let i = 0; i < nodes.length; i += 7) {
+      this.#className.set(nodes[i], nodeClassNames[nodes[i + 2]]);
+      if (labels[nodes[i + 4]]) this.#label.set(nodes[i], labels[nodes[i + 4]]);
+      this.#idOfAddress.set(BigInt(nodes[i + 5]), nodes[i]);
+    }
+    const outgoing = new Map<number, [number, string][]>();
+    for (let i = 0; i < edges.length; i += 4) {
+      const type = edgeTypes[edges[i + 2]];
+      const name = type === "Property" || type === "Variable" ? edgeNames[edges[i + 3]] : edges[i + 3];
+      let list = outgoing.get(edges[i]);
+      if (!list) outgoing.set(edges[i], (list = []));
+      list.push([edges[i + 1], type + ":" + name]);
+    }
+    const queue: number[] = [];
+    for (let i = 0; i < roots.length; i += 3) {
+      const reason = String(labels[roots[i + 1]] ?? roots[i + 1]);
+      // DOMGCOutput roots (e.g. a marked EventTarget's listeners) duplicate edges their owner already has.
+      if (this.#reachedFrom.has(roots[i]) || reason.includes("DOMGCOutput")) continue;
+      const isOnItsOwn = reason === "WeakSets" && String(labels[roots[i + 2]]).includes("pending activity");
+      if (!followers && (reason === "Output" || reason === "WeakSets") && !isOnItsOwn) continue;
+      this.#rootReason.set(roots[i], reason);
+      this.#reachedFrom.set(roots[i], undefined);
+      queue.push(roots[i]);
+    }
+    for (let i = 0; i < queue.length; i++)
+      for (const [child, edge] of outgoing.get(queue[i]) ?? [])
+        if (!this.#reachedFrom.has(child)) (this.#reachedFrom.set(child, [queue[i], edge]), queue.push(child));
+  }
+
+  /** Shortest path from a root to the cell at `address`, or undefined if no root reaches it. */
+  pathTo(address: bigint): string | undefined {
+    const id = this.#idOfAddress.get(address);
+    if (id === undefined || !this.#reachedFrom.has(id)) return undefined;
+    const describe = (cell: number) =>
+      this.#className.get(cell) + (this.#label.has(cell) ? "(" + this.#label.get(cell) + ")" : "");
+    const path: string[] = [];
+    let at = id;
+    for (let step = this.#reachedFrom.get(at); step; at = step[0], step = this.#reachedFrom.get(at))
+      path.unshift(`-${step[1]}-> ${describe(at)}`);
+    return [`root(${this.#rootReason.get(at)}) ${describe(at)}`, ...path].join(" ");
+  }
+
+  pathsTo(type: string): string[] {
+    const paths: string[] = [];
+    for (const [address, id] of this.#idOfAddress)
+      if (this.#className.get(id) === type && this.#reachedFrom.has(id)) paths.push(this.pathTo(address)!);
+    return paths;
+  }
+
+  counts(types: string[]): Record<string, number> {
+    const counts = Object.fromEntries(types.map(type => [type, 0]));
+    for (const id of this.#reachedFrom.keys()) {
+      const name = this.#className.get(id)!;
+      if (name in counts) counts[name]++;
+    }
+    return counts;
+  }
+}
+
+
 // ASAN's quarantine pins freed blocks and keeps RSS at peak.
 export function withoutAsanQuarantine(env: NodeJS.Dict<string>): NodeJS.Dict<string> {
   return {
@@ -655,22 +731,25 @@ export function tempDirWithFiles(
   basename: string,
   filesOrAbsolutePathToCopyFolderFrom: DirectoryTree | string,
 ): string {
-  const base = fs.mkdtempSync(join(fs.realpathSync.native(os.tmpdir()), basename + "_"));
+  const base = ownTemporaryFolder(fs.mkdtempSync(join(fs.realpathSync.native(os.tmpdir()), basename + "_")));
   makeTreeSync(base, filesOrAbsolutePathToCopyFolderFrom);
   return base;
 }
 
+// On Windows a process that was just killed can hold the folder for a moment: a child that a job
+// object ends after its parent, for one. The folder is busy then. A program in it that has not quite ended may not be removed.
+const isHeldByEndingProcess = (error: any) => isWindows && (error?.code === "EBUSY" || error?.code === "EPERM");
+
 class DisposableString extends String {
   [Symbol.dispose]() {
-    // On Windows a process that was just killed can hold the folder for a moment: a child that a job
-    // object ends after its parent, for one. `rmSync` does not act on `maxRetries`.
+    // `rmSync` does not act on `maxRetries`.
     const deadline = Date.now() + 5000;
     while (true) {
       try {
         fs.rmSync(this + "", { recursive: true, force: true });
         return;
       } catch (error: any) {
-        if (!isWindows || error?.code !== "EBUSY" || Date.now() > deadline) throw error;
+        if (!isHeldByEndingProcess(error) || Date.now() > deadline) throw error;
         sleepSync(50);
       }
     }
@@ -681,7 +760,7 @@ class DisposableString extends String {
       try {
         return await fs.promises.rm(this + "", { recursive: true, force: true });
       } catch (error: any) {
-        if (!isWindows || error?.code !== "EBUSY" || Date.now() > deadline) throw error;
+        if (!isHeldByEndingProcess(error) || Date.now() > deadline) throw error;
         await Bun.sleep(50);
       }
     }
@@ -694,6 +773,16 @@ export function tempDir(
 ): string & DisposableString & AsyncDisposable {
   const base = tempDirWithFiles(basename, filesOrAbsolutePathToCopyFolderFrom);
 
+  return new DisposableString(base) as string & DisposableString & AsyncDisposable;
+}
+
+/** `tempDir`, but with no node_modules folder above it. Auto-install is off in the other temporary folders. */
+export function autoInstallTempDir(
+  basename: string,
+  filesOrAbsolutePathToCopyFolderFrom: DirectoryTree | string,
+): string & DisposableString & AsyncDisposable {
+  const base = ownTemporaryFolder(fs.mkdtempSync(join(temporaryFolderThatInstalls(), basename + "_")));
+  makeTreeSync(base, filesOrAbsolutePathToCopyFolderFrom);
   return new DisposableString(base) as string & DisposableString & AsyncDisposable;
 }
 
@@ -721,6 +810,68 @@ export function substDrive(dir: string): Disposable & { root: string } {
     }
   }
   throw new Error("no free drive letter for subst");
+}
+
+const withoutProcFd = ["unshare", "-Urm", "sh", "-c", 'mount -t tmpfs none /proc/$$/fd && exec "$@"', "sh"];
+
+/** Whether `dirWithoutFdPaths` works here. */
+export function canHideFdPaths(): boolean {
+  // diskpart needs elevation, as does `net session`.
+  const cmd = isWindows ? ["net", "session"] : [...withoutProcFd, "true"];
+  return (
+    (isWindows || (isLinux && Bun.which("unshare") !== null)) &&
+    Bun.spawnSync({ cmd, stdio: ["ignore", "ignore", "ignore"] }).exitCode === 0
+  );
+}
+
+/**
+ * A place where the system can't say which path an open file has. On Linux, what runs behind `cmd` has an empty
+ * `/proc/self/fd`. On Windows, `dir` is a junction into a volume that has neither a drive letter nor a mount folder,
+ * which takes a few seconds to make and to remove.
+ */
+export function dirWithoutFdPaths(): Disposable & { dir: string; cmd: string[] } {
+  using stack = new DisposableStack();
+  let dir = String(stack.use(tempDir("no-fd-paths", {})));
+  if (isWindows) {
+    const run = (...cmd: string[]) => Bun.spawnSync({ cmd, stdio: ["ignore", "pipe", "pipe"] });
+    const script = join(dir, "diskpart.txt");
+    const diskpart = (...lines: string[]) => {
+      fs.writeFileSync(script, lines.join("\r\n") + "\r\n");
+      const deadline = Date.now() + 30_000;
+      let result;
+      // 11: nothing ran, because the Virtual Disk service is stopping after another diskpart.
+      do result = run("diskpart", "/s", script);
+      while (result.exitCode === 11 && Date.now() < deadline);
+      if (result.exitCode !== 0) throw new Error(`diskpart exited with ${result.exitCode}: ${result.stdout}`);
+    };
+    const vdisk = `vdisk file="${join(dir, "disk.vhd")}"`;
+    const label = basename(dir);
+    stack.defer(() => diskpart(`select ${vdisk}`, "detach vdisk"));
+    diskpart(
+      `create ${vdisk} maximum=256 type=expandable`,
+      `select ${vdisk}`,
+      "attach vdisk",
+      "create partition primary",
+      `format fs=ntfs label="${label}" quick`,
+    );
+    // `*** NO MOUNT POINTS ***`, in the language of the system.
+    const volume = Array.from(
+      `${run("mountvol").stdout}`.matchAll(/(\\\\\?\\Volume\{.{36}\}\\)\s+\*\*\*/g),
+      match => match[1],
+    ).find(volume => run("fsutil", "fsinfo", "volumeinfo", volume).stdout.includes(label));
+    if (!volume) throw new Error("the new volume is missing or has a name");
+    // Not to the root: Windows can take such a junction for a mount folder.
+    const junction = join(dir, "volume");
+    fs.mkdirSync(volume + "folder");
+    // `fs.symlinkSync` only makes junctions to drive letters.
+    if (run("cmd.exe", "/d", "/c", "mklink", "/J", junction, volume + "folder").exitCode !== 0) {
+      throw new Error("mklink failed");
+    }
+    stack.defer(() => fs.rmdirSync(junction));
+    dir = junction;
+  }
+  const kept = stack.move();
+  return { dir, cmd: isWindows ? [] : withoutProcFd, [Symbol.dispose]: () => kept.dispose() };
 }
 
 export function tempDirWithFilesAnon(filesOrAbsolutePathToCopyFolderFrom: DirectoryTree | string): string {
@@ -763,7 +914,7 @@ export function unprivilegedSpawnOptions(dir: string): { uid?: number; gid?: num
     for (const entry of fs.readdirSync(dir, { recursive: true, encoding: "utf8" })) {
       fs.lchownSync(join(dir, entry), NOBODY, NOBODY);
     }
-    const tmp = fs.realpathSync(os.tmpdir());
+    const tmp = fs.realpathSync(temporaryFolderThatInstalls());
     for (let parent = dirname(fs.realpathSync(dir)); parent !== dirname(parent); parent = dirname(parent)) {
       const mode = fs.statSync(parent).mode & 0o7777;
       if (mode & 0o001) continue;
@@ -1753,7 +1904,7 @@ export function mergeWindowEnvs(envs: Record<string, string | undefined>[]) {
 }
 
 export function tmpdirSync(pattern: string = "bun.test."): string {
-  return fs.mkdtempSync(join(fs.realpathSync.native(os.tmpdir()), pattern));
+  return ownTemporaryFolder(fs.mkdtempSync(join(fs.realpathSync.native(os.tmpdir()), pattern)));
 }
 
 export async function runBunInstall(
@@ -1986,7 +2137,9 @@ export function isGlibcVersionAtLeast(version: string): boolean {
   if (!glibcVersion) {
     return false;
   }
-  return Bun.semver.satisfies(glibcVersion, `>=${version}`);
+  // glibc reports two parts ("2.39"), which is not a semver version: satisfies() answers false for it.
+  const semver = /^\d+\.\d+$/.test(glibcVersion) ? `${glibcVersion}.0` : glibcVersion;
+  return Bun.semver.satisfies(semver, `>=${version}`);
 }
 
 let macOSVersion: string | undefined;
@@ -2044,18 +2197,6 @@ export function forceGuardMalloc(env) {
   } else {
     console.warn("Guard malloc is not available on this platform for some reason.");
   }
-}
-
-export function fileDescriptorLeakChecker() {
-  const initial = getMaxFD();
-  return {
-    [Symbol.dispose]() {
-      const current = getMaxFD();
-      if (current > initial) {
-        throw new Error(`File descriptor leak detected: ${current} (current) > ${initial} (initial)`);
-      }
-    },
-  };
 }
 
 /**
@@ -2132,6 +2273,24 @@ Object.defineProperty(globalThis, "gc", {
 export function waitForFileToExist(path: string, interval_ms: number) {
   while (!fs.existsSync(path)) {
     sleepSync(interval_ms);
+  }
+}
+
+/** Linux only. `state` is the third field of `/proc/<pid>/task/<tid>/stat`: "T" is stopped, "Z" is a zombie. */
+export async function untilEveryThreadIs(state: string, pid: number) {
+  const states = () =>
+    fs.readdirSync(`/proc/${pid}/task`).map(tid => {
+      try {
+        const stat = fs.readFileSync(`/proc/${pid}/task/${tid}/stat`, "utf8");
+        return stat[stat.lastIndexOf(")") + 2];
+      } catch {
+        return "X";
+      }
+    });
+  const deadline = performance.now() + 30_000;
+  while (states().some(other => other !== state)) {
+    if (performance.now() > deadline) throw new Error(`threads of ${pid}: ${states()}`);
+    await Bun.sleep(1);
   }
 }
 
@@ -2225,7 +2384,7 @@ export async function hostedGitRepository(cloneUrls: string[], files: Record<str
     return stdout.trim();
   };
   await git("-c", "init.defaultBranch=main", "init", "--quiet");
-  await git("add", "-A");
+  await git("add", "-A", "--force");
   await git("-c", "commit.gpgsign=false", "commit", "--quiet", "-m", "init");
   const key = `url.${Bun.pathToFileURL(String(dir)).href}.insteadOf`;
   const config: Record<string, string> = { GIT_ALLOW_PROTOCOL: "file", GIT_CONFIG_COUNT: `${cloneUrls.length}` };
@@ -2487,6 +2646,27 @@ export function compileFixture(sourcePath: string, options: { flags?: string[] }
 
 export const rss: () => number = process.memoryUsage.rss;
 
+/**
+ * The `test` of a file that judges by the memory of its own process. ASAN's quarantine keeps freed blocks resident, so
+ * under ASAN the file runs again in a child without one, and its tests are skipped in this process.
+ */
+export function testThatMeasuresOwnMemory(file: string): typeof test {
+  if (!isASAN || process.env.ASAN_OPTIONS?.includes("quarantine_size_mb=0")) return test;
+  test(
+    "in a child without ASAN's quarantine",
+    async () => {
+      await using child = Bun.spawn({
+        cmd: [bunExe(), "test", "--timeout=270000", file],
+        env: withoutAsanQuarantine(bunEnv),
+        stdio: ["ignore", "inherit", "inherit"],
+      });
+      expect(await child.exited).toBe(0);
+    },
+    270_000,
+  );
+  return test.skip as typeof test;
+}
+
 /** Read exactly `len` bytes from `fd` at absolute `offset`. */
 export function preadExact(fd: number, offset: number, len: number): Buffer {
   const buf = Buffer.alloc(len);
@@ -2645,4 +2825,39 @@ export function integersThatNeedRounding(): [string, bigint][] {
   add("0x", Buffer.alloc(100, "0").toString() + "b3c8bf81fdf2247");
   add("0x", "b3c8_bf81_fdf2_247");
   return cases;
+}
+
+/**
+ * For what a timeout of `node:vm` does to a callback. `run` spawns a script that starts with `prelude`, in which
+ * `withTimeout(f)` calls `f` and prints the code of the error, and `hang()` waits for the timeout.
+ * A timeout that comes before `hang()` proves nothing, so `run` is called again with a longer one.
+ */
+export async function withVmTimeout<T extends { exitCode: number }>(run: (prelude: string) => Promise<T>): Promise<T> {
+  const tooEarly = 75;
+  for (let timeout = 100; ; timeout *= 4) {
+    const result = await run(`
+      const vm = require("node:vm");
+      let deadline, hangs;
+      const withTimeout = f => {
+        const [script, context] = [new vm.Script("f()"), vm.createContext({ f })];
+        [deadline, hangs] = [performance.now() + ${timeout}, false];
+        try {
+          script.runInContext(context, { timeout: ${timeout} });
+        } catch (error) {
+          if (error.code !== "ERR_SCRIPT_EXECUTION_TIMEOUT") throw error;
+          if (!hangs) process.exit(${tooEarly});
+          console.log(error.code);
+        } finally {
+          deadline = undefined;
+        }
+      };
+      const hang = () => {
+        if (deadline === undefined) throw new Error("hang() outside of withTimeout()");
+        if (performance.now() >= deadline) process.exit(${tooEarly});
+        hangs = true;
+        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0);
+      };
+    `);
+    if (result.exitCode !== tooEarly || timeout > 5000) return result;
+  }
 }

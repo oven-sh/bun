@@ -4,6 +4,7 @@
 
 use bun_ast::{E, Expr, ExprData, G, ToJSError};
 use bun_collections::VecExt;
+use bun_core::ffi::FfiSlice;
 use bun_core::{StackCheck, String as BunString, strings};
 use bun_jsc::{JSGlobalObject, JSValue, JsError, StringJsc as _};
 
@@ -174,14 +175,8 @@ unsafe extern "C" {
 /// rejected, i.e. WTF-8 carrying a lone surrogate from a JSON `\uD800`-style
 /// escape. Decoded the way every other WTF-8 string in the runtime is.
 #[unsafe(no_mangle)]
-extern "C" fn Bun__JSONRows__wtf8ToJS(
-    global: &JSGlobalObject,
-    ptr: *const u8,
-    len: usize,
-) -> JSValue {
-    // SAFETY: the C++ caller passes a live tape string.
-    let bytes = unsafe { core::slice::from_raw_parts(ptr, len) };
-    match utf8_bytes_to_js(bytes, global) {
+extern "C" fn Bun__JSONRows__wtf8ToJS(global: &JSGlobalObject, bytes: FfiSlice<'_>) -> JSValue {
+    match utf8_bytes_to_js(bytes.as_slice(), global) {
         Ok(value) => value,
         // Only the string's to_js can fail here (JSError): the
         // exception is pending and the caller RETURN_IF_EXCEPTIONs on empty.
@@ -228,15 +223,7 @@ pub fn toml_datetime_to_js(
     kind: E::TomlDateTimeKind,
 ) -> bun_jsc::JsResult<JSValue> {
     debug_assert!(text.is_ascii());
-    // SAFETY: `text` is a live slice for the duration of the call.
-    unsafe {
-        bun_jsc::cpp::Bun__Temporal__fromDateTimeLiteral(
-            global,
-            text.as_ptr(),
-            text.len(),
-            kind as u8,
-        )
-    }
+    bun_jsc::cpp::Bun__Temporal__fromDateTimeLiteral(global, text, kind as u8)
 }
 
 fn utf8_bytes_to_js(bytes: &[u8], global: &JSGlobalObject) -> Result<JSValue, ToJSError> {

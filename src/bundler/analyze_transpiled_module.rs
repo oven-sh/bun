@@ -1,7 +1,3 @@
-use core::ptr::NonNull;
-
-use bun_core;
-
 // ──────────────────────────────────────────────────────────────────────────
 // Re-exports from the printer crate
 //
@@ -267,15 +263,6 @@ impl ModuleInfoDeserialized {
         self.table.get(id)
     }
 
-    /// Consumes the heap allocation containing `self`.
-    ///
-    /// # Safety
-    /// `this` must have been produced by one of the constructors below.
-    pub(crate) unsafe fn deinit(this: *mut ModuleInfoDeserialized) {
-        // SAFETY: caller contract — see fn doc above.
-        drop(unsafe { bun_core::heap::take(this) });
-    }
-
     /// The self-contained form (a module's own string table followed by its
     /// body, as the runtime transpiler cache stores it). The bytes are copied
     /// once; the record views the copy.
@@ -437,7 +424,7 @@ impl<'a> ModuleInfoStringTable<'a> {
 }
 
 /// The executable's module-info string table: `u32 count` then one `u32`
-/// slot per string, each resolved by `JSC__IdentifierArray__setFromSlot`
+/// slot per string, each resolved by `JSC__Identifier__setFromSlot`
 /// exactly as the bytecode cache resolves its own string slots — up to three
 /// Latin-1 characters inline (tag 1), an ordinal into the executable's
 /// bytecode string table (tag 2), or the empty string (tag 3). Built by
@@ -539,13 +526,10 @@ impl ModuleInfoExt for ModuleInfo {
 }
 
 // zig__renderDiff, zig__ModuleInfoDeserialized__toJSModuleRecord, and the
-// JSModuleRecord/IdentifierArray opaques: see bun_bundler_jsc::analyze_jsc
+// JSModuleRecord/Identifier handles: see bun_bundler_jsc::analyze_jsc
 
+/// C++ gives back the `Box` it took from `ResolvedSource.module_info`, never null.
 #[unsafe(no_mangle)]
-extern "C" fn zig__ModuleInfoDeserialized__deinit(info: *mut ModuleInfoDeserialized) {
-    // SAFETY: C++ caller passes a non-null pointer obtained from `create` or
-    // `ModuleInfoExt::into_deserialized`.
-    let info = unsafe { NonNull::new(info).unwrap_unchecked() };
-    // SAFETY: `info` is a valid, exclusively-owned pointer; `deinit` is its only destructor.
-    unsafe { ModuleInfoDeserialized::deinit(info.as_ptr()) }
+extern "C" fn zig__ModuleInfoDeserialized__deinit(info: Box<ModuleInfoDeserialized>) {
+    drop(info);
 }

@@ -37,7 +37,7 @@ impl Default for Case<'_> {
     }
 }
 
-fn default_options<'a>(log: &mut Log) -> BundleOptions<'a> {
+fn default_options<'a>(log: &Log) -> BundleOptions<'a> {
     Fs::FileSystem::init(None).ok().expect("file system");
     let transform = api::TransformOptions {
         target: Some(api::Target::bun),
@@ -79,10 +79,9 @@ fn convert<R>(
 }
 
 fn errors(log: &Log) -> Vec<String> {
-    let messages = log.msgs.iter();
-    messages
-        .map(|message| bstr::BStr::new(&message.data.text).to_string())
-        .collect()
+    let text = |message: &bun_ast::Msg| bstr::BStr::new(&message.data.text).to_string();
+    log.msgs
+        .with_taken(|messages| messages.iter().map(text).collect())
 }
 
 fn convert_code(configure: impl FnOnce(&mut BundleOptions<'_>)) -> CodeOptions {
@@ -99,14 +98,15 @@ fn options_about_what_can_be_removed_are_passed_on() {
             result.expect("options").removable
         })
     };
-    let plain = convert_removable(|_| {});
+    // The options of the harness are those of `bun run`, which minifies syntax.
+    let plain = convert_removable(|options| options.minify_syntax = false);
     assert_eq!(plain, RemovableOptions::default());
     let ignoring = convert_removable(|options| options.ignore_dce_annotations = true);
     assert!(ignoring.ignores_pure_annotations && !ignoring.jsx_has_side_effects);
     let with_side_effects = convert_removable(|options| options.jsx.side_effects = true);
     assert!(with_side_effects.jsx_has_side_effects && !with_side_effects.ignores_pure_annotations);
     let minifying = convert_removable(|options| options.minify_syntax = true);
-    assert_eq!(minifying, plain);
+    assert!(minifying.is_told_to_minify_syntax && !minifying.has_no_bundle);
 }
 
 #[test]
@@ -152,7 +152,7 @@ fn byte_lists(texts: &[&str]) -> Vec<Vec<u8>> {
 fn set_framework(options: &mut BundleOptions<'_>) {
     let built_in_modules = bun_collections::StringArrayHashMap::new();
     let framework = Framework::new(built_in_modules, None, None, Vec::new());
-    options.framework = Some(Box::leak(Box::new(framework)));
+    options.framework = Some(Arc::new(framework));
 }
 
 fn set_root_and_compile_name(options: &mut BundleOptions<'_>) {
@@ -171,11 +171,10 @@ fn default_options_convert() {
             assert!(log.msgs.is_empty());
             assert_eq!(
                 options.code.conditions,
-                byte_lists(&["bun", "node", "node-addons", "aot"])
+                byte_lists(&["bun", "node", "module-sync", "node-addons", "aot"])
             );
             assert_eq!(options.load.loaders, default_loaders());
             assert_eq!(options.load.project_root, b"/project");
-            assert!(options.load.runs_macros);
             assert!(!options.load.omits_builtin_modules);
             assert!(!options.load.runs_tests);
             assert_eq!(options.paths.module_prefix, b"/$bunfs/root/");
@@ -212,7 +211,7 @@ fn unsupported_values_report_argument() {
         (|o| o.server_components = true, "--server-components"),
         (
             |o| o.allow_unresolved = AllowUnresolved::None,
-            "--allow-unresolved",
+            "--reject-unresolved",
         ),
         (
             |o| o.macro_remap.put(b"a", Default::default()).expect("oom"),
@@ -351,7 +350,7 @@ fn custom_conditions_append_once() {
     });
     assert_eq!(
         code.conditions,
-        byte_lists(&["bun", "node", "node-addons", "aot", "custom"])
+        byte_lists(&["bun", "node", "module-sync", "node-addons", "aot", "custom"])
     );
     assert_eq!(
         code.custom_conditions,
@@ -368,7 +367,10 @@ fn disabled_addons_remove_condition() {
             ..Default::default()
         });
     });
-    assert_eq!(code.conditions, byte_lists(&["bun", "node", "aot"]));
+    assert_eq!(
+        code.conditions,
+        byte_lists(&["bun", "node", "module-sync", "aot"])
+    );
 }
 
 #[test]
@@ -380,6 +382,14 @@ fn symbolic_link_option_is_copied() {
 
 #[test]
 #[cfg_attr(miri, ignore)]
+fn ignoring_annotations_ignores_declared_side_effects() {
+    assert!(!convert_code(|_| {}).ignores_declared_side_effects);
+    let ignoring = convert_code(|options| options.ignore_dce_annotations = true);
+    assert!(ignoring.ignores_declared_side_effects);
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
 fn written_configuration_path_is_absolute() {
     assert_eq!(convert_code(|_| {}).tsconfig_override, None);
     let code = convert_code(|options| {
@@ -387,13 +397,6 @@ fn written_configuration_path_is_absolute() {
     });
     let expected = b"/project/config/tsconfig.build.json".to_vec();
     assert_eq!(code.tsconfig_override, Some(expected));
-}
-
-#[test]
-#[cfg_attr(miri, ignore)]
-fn computed_candidate_limit_stays_default() {
-    let default_limit = CodeOptions::bun_run(b"/project").max_computed_candidates;
-    assert_eq!(convert_code(|_| {}).max_computed_candidates, default_limit);
 }
 
 #[test]
@@ -443,12 +446,8 @@ fn node_env_decides_jsx_development() {
 
 #[test]
 #[cfg_attr(miri, ignore)]
-fn macros_and_react_compiler_follow_options() {
-    let load = convert_load(|options| {
-        options.no_macros = true;
-        options.react_compiler = ReactCompilerMode::Ssr;
-    });
-    assert!(!load.runs_macros);
+fn react_compiler_follows_option() {
+    let load = convert_load(|options| options.react_compiler = ReactCompilerMode::Ssr);
     assert_eq!(load.react_compiler, ReactCompilerMode::Ssr);
     assert_eq!(
         convert_load(|_| {}).react_compiler,
@@ -611,8 +610,82 @@ fn single_entry_point_directory_is_root() {
 
 #[test]
 #[cfg_attr(miri, ignore)]
+fn root_does_not_lie_inside_node_modules() {
+    let cases: [(&[u8], &[u8], &[u8]); 5] = [
+        (
+            b"node_modules/kit/dist/main.mjs",
+            b"/project",
+            b"node_modules/kit/dist/main.mjs",
+        ),
+        (
+            b"node_modules/main.mjs",
+            b"/project",
+            b"node_modules/main.mjs",
+        ),
+        (
+            b"apps/x/node_modules/a/node_modules/kit/main.mjs",
+            b"/project/apps/x",
+            b"node_modules/a/node_modules/kit/main.mjs",
+        ),
+        (
+            b"not_node_modules/kit/main.mjs",
+            b"/project/not_node_modules/kit",
+            b"main.mjs",
+        ),
+        (
+            b"/node_modules/kit/main.mjs",
+            b"/node_modules/kit",
+            b"main.mjs",
+        ),
+    ];
+    for (entry_point, root_directory, name) in cases {
+        let paths = convert_paths(&[entry_point], |_| {});
+        assert_eq!(paths.root_directory, root_directory);
+        assert_eq!(paths.entry_point_names[0], name);
+    }
+}
+
+#[test]
+fn root_right_under_a_root_of_the_file_system_stays_an_absolute_path() {
+    let cases: [(&str, &str); 2] = [
+        ("/node_modules/kit", "/node_modules/kit"),
+        ("/project/node_modules/kit", "/project"),
+    ];
+    for (directory, root_directory) in cases {
+        let widened = widen_out_of_packages(directory.as_bytes());
+        assert_eq!(widened, root_directory.as_bytes(), "{directory}");
+    }
+}
+
+#[test]
+fn root_is_widened_to_assets_below_the_working_directory() {
+    let cases: [(&str, &str, &str, &str); 8] = [
+        ("/project", "/project/src", "data", "/project"),
+        ("/project", "/project/src", "data/", "/project"),
+        ("/project", "/project/src/a", "src/data", "/project/src"),
+        ("/project", "/project/src", "/other/data", "/project/src"),
+        ("/project", "/other", "data", "/other"),
+        ("/a/project", "/a/project", "/a/project/", "/a"),
+        ("/a/project/", "/a/project", "/a/project/", "/a/project"),
+        ("/", "/project/src", "data", "/project/src"),
+    ];
+    for (working_directory, entry_directory, asset, root_directory) in cases {
+        let widened = widen_to_assets(
+            working_directory.as_bytes(),
+            entry_directory.into(),
+            &[asset.as_bytes().into()],
+        );
+        assert_eq!(widened, root_directory.as_bytes(), "{asset}");
+    }
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
 fn common_entry_point_directory_is_root() {
-    let cases: [(&[&[u8]], &[u8]); 6] = [
+    let cases: [(&[&[u8]], &[u8]); 9] = [
+        (&[b"a.ts", b"."], b"/project"),
+        (&[b"src/a.ts", b"./src"], b"/project/src"),
+        (&[b"src/lib/b.ts", b"./src/"], b"/project/src"),
         (&[b"src/a.ts", b"lib/b.ts"], b"/project"),
         (&[b"src/a.ts", b"src/lib/b.ts"], b"/project/src"),
         (&[b"src/lib/b.ts", b"src/a.ts"], b"/project/src"),

@@ -7,6 +7,7 @@
 //!
 //! - `AppendVec`: a vector that any thread can append to and read without a lock.
 //! - `LocalVec`: the same for one thread, without atomic read-modify-write operations.
+//! - `TypedArena`: an `AppendVec` without `get`, whose `alloc` returns `&mut T`.
 //! - `Segmented`: an `AppendVec` or a `LocalVec` with fixed-size chunks.
 //! - `Cells`: atomic integers for a growing range of indices, initially all zero.
 //! - `Newest`: the newest of a series of slices of cells, read without a lock.
@@ -20,8 +21,8 @@ use std::marker::PhantomData;
 use std::mem::MaybeUninit;
 use std::ops::Range;
 use std::ptr::{NonNull, null_mut, slice_from_raw_parts_mut};
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicPtr, AtomicU16, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Once, OnceLock};
 
 /// Makes its owner `Send` if `E` is `Send`, and `Sync` if `E` is `Send + Sync`, because one thread
 /// can add an element through a shared reference that another thread reads or drops. `OnceLock` has
@@ -96,9 +97,20 @@ impl<E, const FIRST: u32, A: Allocator + Clone> Chunks<E, FIRST, A> {
     /// Returns the address of element `index`. If its chunk isn't allocated yet, `make` allocates it.
     #[inline]
     fn slot_or_install(&self, index: u32, make: fn(usize, A) -> Box<[E], A>) -> *mut E {
+        self.slot_or_install_in_range(index, || true, make)
+    }
+
+    #[inline]
+    fn slot_or_install_in_range(
+        &self,
+        index: u32,
+        is_in_range: impl FnOnce() -> bool,
+        make: fn(usize, A) -> Box<[E], A>,
+    ) -> *mut E {
         let Located { chunk, offset } = Self::locate(index);
         let mut base = self.bases[chunk].load(Ordering::Acquire);
         if base.is_null() {
+            assert!(is_in_range(), "the index is out of range");
             base = self.install(chunk, make);
         }
         base.wrapping_add(offset)
@@ -138,10 +150,18 @@ impl<E, const FIRST: u32, A: Allocator + Clone> Chunks<E, FIRST, A> {
 
     /// Frees the chunks that are longer than `longest`.
     fn release(&mut self, longest: usize) {
-        for (chunk, base) in self.bases.iter_mut().enumerate().take(32) {
-            let len = Self::len_of(chunk);
+        for (chunk, base) in self
+            .bases
+            .iter_mut()
+            .enumerate()
+            .take((32 - FIRST) as usize)
+        {
             let base = base.get_mut();
-            if len > longest && !base.is_null() {
+            if base.is_null() {
+                continue;
+            }
+            let len = Self::len_of(chunk);
+            if len > longest {
                 let first = std::mem::replace(base, null_mut()).wrapping_add(len);
                 #[cfg(bun_asan)]
                 {
@@ -215,10 +235,10 @@ unsafe impl Length for Cell<u32> {
 const FIRST_CHUNK_BITS: u32 = 10;
 
 /// A vector that's appended to through a shared reference. Its elements never move.
-pub struct Stable<T, L: Length, A: Allocator + Clone = Global> {
-    chunks: Chunks<MaybeUninit<T>, FIRST_CHUNK_BITS, A>,
-    /// Elements below `len` are initialized, except those that an in-progress `push` or a caller of
-    /// `reserve` hasn't written yet.
+pub struct Stable<T, L: Length, A: Allocator + Clone = Global, const FIRST: u32 = FIRST_CHUNK_BITS>
+{
+    chunks: Chunks<MaybeUninit<T>, FIRST, A>,
+    /// Elements below `len` are initialized, except those that an in-progress `push` hasn't written yet.
     len: L,
 }
 
@@ -230,13 +250,18 @@ pub type AppendVec<T, A = Global> = Stable<T, AtomicU32, A>;
 /// Single-threaded. It can be cleared and reused.
 pub type LocalVec<T, A = Global> = Stable<T, Cell<u32>, A>;
 
-impl<T, L: Length, A: Allocator + Clone + Default> Default for Stable<T, L, A> {
+/// A `LocalVec` whose first chunk has 16 elements.
+pub type SmallLocalVec<T> = Stable<T, Cell<u32>, Global, 4>;
+
+impl<T, L: Length, A: Allocator + Clone + Default, const FIRST: u32> Default
+    for Stable<T, L, A, FIRST>
+{
     fn default() -> Self {
         Self::new_in(A::default())
     }
 }
 
-impl<T, L: Length, A: Allocator + Clone> Stable<T, L, A> {
+impl<T, L: Length, A: Allocator + Clone, const FIRST: u32> Stable<T, L, A, FIRST> {
     pub fn new() -> Self
     where
         A: Default,
@@ -260,40 +285,22 @@ impl<T, L: Length, A: Allocator + Clone> Stable<T, L, A> {
     #[inline]
     pub fn push(&self, value: T) -> u32 {
         let index = self.len.add(1);
-        // SAFETY: `add` returns each index to only one call, and this call hasn't returned it yet.
-        unsafe { self.write(index, value) };
+        let slot = (self.chunks).slot_or_install(index, Box::new_uninit_slice_in);
+        // SAFETY: the slot is inside its chunk. `add` returns each index to only one call, and this
+        // call hasn't returned it yet, so nothing else accesses the slot.
+        unsafe { slot.write(MaybeUninit::new(value)) };
         index
     }
 
-    /// Reserves `count` more elements and returns the index of the first.
-    ///
-    /// # Safety
-    /// The caller must pass each of the indices to `write` before the vector is dropped or drained,
-    /// and may pass an index to `get` only after writing it.
-    pub unsafe fn reserve(&self, count: u32) -> u32 {
-        self.len.add(count)
-    }
-
-    /// Initializes element `index`.
-    ///
-    /// # Safety
-    /// The index must come from `reserve` and be written only once, and no other thread may access
-    /// the element at the same time.
-    #[inline]
-    pub unsafe fn write(&self, index: u32, value: T) {
-        let slot = (self.chunks).slot_or_install(index, Box::new_uninit_slice_in);
-        // SAFETY: the slot is inside its chunk, and only this call accesses it. Its old contents
-        // are uninitialized, so overwriting them leaks nothing.
-        unsafe { slot.write(MaybeUninit::new(value)) };
-    }
-
-    /// Returns element `index`, which must have been returned by `push` or passed to `write`. An
+    /// Returns element `index`, which must have been returned by `push`. An
     /// `AppendVec` checks that only in debug builds, because the comparison would add three
     /// instructions to the checker's most frequent operation.
     #[inline]
     pub fn get(&self, index: u32) -> &T {
         if L::IS_CHECKED {
-            assert!(index < self.len.get());
+            if index >= self.len.get() {
+                out_of_bounds();
+            }
         } else {
             debug_assert!(index < self.len.get());
         }
@@ -326,34 +333,30 @@ impl<T, L: Length, A: Allocator + Clone> Stable<T, L, A> {
     }
 }
 
-impl<T, L: Length, A: Allocator + Clone> Drop for Stable<T, L, A> {
+impl<T, L: Length, A: Allocator + Clone, const FIRST: u32> Drop for Stable<T, L, A, FIRST> {
     fn drop(&mut self) {
         self.clear();
     }
 }
 
-/// A vector that several threads fill. One thread reserves a range of elements, then
-/// each reserved element is written exactly once, by any thread.
-pub(crate) trait Fill<T> {
-    /// # Safety
-    /// See `Stable::reserve`.
-    unsafe fn reserve(&self, count: u32) -> u32;
+/// An `AppendVec` without `get`, so `alloc` returns the only borrow of the new element.
+pub(crate) struct TypedArena<T>(AppendVec<T>);
 
-    /// # Safety
-    /// See `Stable::write`.
-    unsafe fn write(&self, index: u32, value: T);
-}
-
-impl<T, L: Length, A: Allocator + Clone> Fill<T> for Stable<T, L, A> {
-    unsafe fn reserve(&self, count: u32) -> u32 {
-        // SAFETY: the caller upholds the contract of `Stable::reserve`.
-        unsafe { Stable::reserve(self, count) }
+impl<T> TypedArena<T> {
+    pub(crate) fn new() -> Self {
+        TypedArena(AppendVec::new())
     }
 
-    #[inline]
-    unsafe fn write(&self, index: u32, value: T) {
-        // SAFETY: the caller upholds the contract of `Stable::write`.
-        unsafe { Stable::write(self, index, value) }
+    #[allow(clippy::mut_from_ref)]
+    pub(crate) fn alloc(&self, value: T) -> &mut T {
+        let index = self.0.push(value);
+        // SAFETY: `push` has initialized the element and returns its index only to this call. Only
+        // `drain` and `drop` access it again, and they need `&mut self`.
+        unsafe { (*self.0.chunks.slot(index)).assume_init_mut() }
+    }
+
+    pub(crate) fn drain(&mut self, take: impl FnMut(u32, T)) {
+        self.0.drain(take);
     }
 }
 
@@ -393,7 +396,7 @@ pub(crate) struct Segmented<'a, T, L: Length, A: Allocator + Clone = Global> {
     /// Used by `get_layered`, indexed like `directories`. A number refers to an element only if it's
     /// below its limit. An unused entry's limit is 0, which rejects every number.
     limits: [L; 4],
-    /// Same as the `len` field of `Stable`.
+    /// Elements below `len` are initialized, except those that `push` or `add_placeholders` hasn't written yet.
     len: L,
     alloc: A,
     /// Borrow of the shared vector passed to `layer_over`.
@@ -470,9 +473,10 @@ impl<T, L: Length, A: Allocator + Clone> Segmented<'_, T, L, A> {
     #[inline]
     fn slot(&self, index: u32) -> *mut MaybeUninit<T> {
         let segment = self.segment((index >> SEGMENT_BITS) as usize);
-        (segment.expect("the index is out of range"))
-            .load(Ordering::Relaxed)
-            .wrapping_add(index as usize % SEGMENT)
+        let Some(segment) = segment else {
+            out_of_bounds();
+        };
+        (segment.load(Ordering::Relaxed)).wrapping_add(index as usize % SEGMENT)
     }
 
     /// Allocates the segment for element `index`. If several threads race here, the first to
@@ -520,11 +524,23 @@ impl<T, L: Length, A: Allocator + Clone> Segmented<'_, T, L, A> {
         let index = self.len.add(1);
         // SAFETY: `add` returns each index to only one call, and this call hasn't returned it yet,
         // so nothing else accesses the element.
-        unsafe { Fill::write(self, index, value) };
+        unsafe { self.write(index, value) };
         if L::IS_CHECKED {
             self.limits[1].add(1);
         }
         index
+    }
+
+    /// SAFETY: nothing else accesses element `index` during the call, and no reference to it is live.
+    #[inline]
+    unsafe fn write(&self, index: u32, value: T) {
+        let segment = self.segment((index >> SEGMENT_BITS) as usize);
+        if segment.is_none_or(|segment| segment.load(Ordering::Acquire).is_null()) {
+            self.install(index);
+        }
+        // SAFETY: the segment is allocated, and only this call accesses the element. The old
+        // contents, which may be uninitialized, aren't dropped.
+        unsafe { self.slot(index).write(MaybeUninit::new(value)) };
     }
 
     /// Returns element `index`, which must have been returned by `push` or passed to `write`. A
@@ -532,7 +548,9 @@ impl<T, L: Length, A: Allocator + Clone> Segmented<'_, T, L, A> {
     #[inline]
     pub(crate) fn get(&self, index: u32) -> &T {
         if L::IS_CHECKED {
-            assert!(index < self.len.get());
+            if index >= self.len.get() {
+                out_of_bounds();
+            }
         } else {
             debug_assert!(index < self.len.get());
         }
@@ -585,23 +603,6 @@ impl<T, L: Length, A: Allocator + Clone> Drop for Segmented<'_, T, L, A> {
     }
 }
 
-impl<T, L: Length, A: Allocator + Clone> Fill<T> for Segmented<'_, T, L, A> {
-    unsafe fn reserve(&self, count: u32) -> u32 {
-        self.len.add(count)
-    }
-
-    #[inline]
-    unsafe fn write(&self, index: u32, value: T) {
-        let segment = self.segment((index >> SEGMENT_BITS) as usize);
-        if segment.is_none_or(|segment| segment.load(Ordering::Acquire).is_null()) {
-            self.install(index);
-        }
-        // SAFETY: the segment is allocated, and only this call accesses the element. The old
-        // contents, which may be uninitialized, aren't dropped.
-        unsafe { self.slot(index).write(MaybeUninit::new(value)) };
-    }
-}
-
 /// A run of consecutive placeholder elements in one `Segmented`. Only the owner of this value can
 /// replace them.
 pub(crate) struct Placeholders<'a> {
@@ -637,7 +638,14 @@ impl<'a> Placeholders<'a> {
         self.next == self.end
     }
 
+    #[cfg(any(test, feature = "test_support"))]
+    #[inline]
+    pub(crate) fn len(&self) -> usize {
+        (self.end - self.next) as usize
+    }
+
     /// Returns the index of the first remaining placeholder.
+    #[inline]
     pub(crate) fn first(&self) -> Option<u32> {
         (!self.is_empty()).then_some(self.next)
     }
@@ -678,10 +686,16 @@ impl<T> Clone for Elements<'_, T> {
 impl<T> Copy for Elements<'_, T> {}
 
 impl<T, A: Allocator + Clone> Segmented<'_, T, AtomicU32, A> {
-    /// Appends `count` placeholders made by `new`. Any thread may call this.
-    pub(crate) fn add_placeholders(&self, count: u32, new: impl Fn() -> T) -> Placeholders<'_> {
-        // SAFETY: the loop below writes every reserved index before any of them escapes this call.
-        let next = unsafe { self.reserve(count) };
+    /// Appends `count` placeholders made by `new`. Any thread may call this. `when_reserved` is called as soon as the
+    /// length counts them, before they are written.
+    pub(crate) fn add_placeholders(
+        &self,
+        count: u32,
+        when_reserved: impl FnOnce(),
+        new: impl Fn() -> T,
+    ) -> Placeholders<'_> {
+        let next = self.len.add(count);
+        when_reserved();
         for index in next..next + count {
             // SAFETY: the index was reserved above, so no other thread writes this slot, and it's
             // written exactly once.
@@ -740,7 +754,9 @@ impl<'a, T, A: Allocator + Clone> Segmented<'a, T, Cell<u32>, A> {
     pub(crate) fn get_layered(&self, number: u32) -> &T {
         let which = (number >> 30) as usize;
         // Before `layer_over`, `limits[0]` is 0, so this rejects every number without `OWN`.
-        assert!(number < self.limits[which].get());
+        if number >= self.limits[which].get() {
+            out_of_bounds();
+        }
         let segment =
             (self.directories[which].get()).wrapping_add((number >> SEGMENT_BITS) as usize);
         // SAFETY: the directory that the number selects has an entry for every number below the
@@ -751,6 +767,13 @@ impl<'a, T, A: Allocator + Clone> Segmented<'a, T, Cell<u32>, A> {
             (*start.wrapping_add(number as usize % SEGMENT)).assume_init_ref()
         }
     }
+}
+
+/// Trees, types and lists are indexed in thousands of places, and the panic of a slice takes 20 bytes in each.
+#[cold]
+#[inline(never)]
+pub(crate) fn out_of_bounds() -> ! {
+    panic!("index out of bounds in the type checker")
 }
 
 // ───────────────────────────── cells ─────────────────────────────
@@ -797,154 +820,127 @@ macro_rules! zeroed {
 }
 zeroed!(AtomicU16, AtomicU32, AtomicU64);
 
-/// One bit per page of an array of cells that starts out all zero. The bit is set once anything on the page has been
-/// written. A reader that finds the bit clear treats the cell as zero without loading it. So a page that was never
-/// written is never read either. It doesn't use a cache line or a page table entry, and its first write is its first
-/// page fault. Reading it first would cost a second page fault (see `touch_pages`).
-///
-/// `index`, here and below, is the index of a cell in the array. An array longer than a page starts at a page boundary.
-trait WrittenPages<C: Zeroed> {
-    fn words(&self) -> &[AtomicU64];
+/// The cells of `1 << GRANULE_BITS` neighboring indices stand side by side in a granule, which is made when the first of them is written.
+const GRANULE_BITS: u32 = 6;
+const GRANULE_MASK: u32 = (1 << GRANULE_BITS) - 1;
+const FIRST_CELLS_BITS: u32 = 12;
+const FIRST_DIRECTORY_BITS: u32 = FIRST_CELLS_BITS - GRANULE_BITS;
 
-    #[inline(always)]
-    fn word_and_bit(index: usize) -> (usize, u64) {
-        let page = index / (SMALLEST_PAGE / size_of::<C>());
-        (page / 64, 1 << (page % 64))
-    }
-
-    /// True if the page of cell `index` may have been written. Always true for a cell past the end of the bitmap.
-    #[inline(always)]
-    fn may_be_written(&self, index: usize) -> bool {
-        let (word, bit) = Self::word_and_bit(index);
-        (self.words().get(word)).is_none_or(|word| word.load(Ordering::Relaxed) & bit != 0)
-    }
-
-    /// Marks the page of `cell` as written. Call this before writing to `cell`, which must be the cell at `index`.
-    #[inline(always)]
-    fn note_write(&self, index: usize, cell: &C) {
-        let (word, bit) = Self::word_and_bit(index);
-        if let Some(word) = self.words().get(word)
-            && word.load(Ordering::Relaxed) & bit == 0
-        {
-            note_first_write(word, bit, cell);
-        }
-    }
+/// Granules, numbered from 1 in the order in which they were made. A page holds only granules that were written.
+struct Granules<C, A: Allocator + Clone> {
+    cells: Chunks<C, FIRST_CELLS_BITS, A>,
+    made: AtomicU32,
 }
 
-/// Writes to the page before setting its bit, so that no reader loads from the page first.
-#[cold]
-fn note_first_write<C: Zeroed>(word: &AtomicU64, bit: u64, cell: &C) {
-    cell.touch();
-    word.fetch_or(bit, Ordering::Relaxed);
+impl<C: Zeroed, A: Allocator + Clone> Granules<C, A> {
+    fn new_in(alloc: A) -> Self {
+        Granules {
+            cells: Chunks::new_in(alloc),
+            made: AtomicU32::new(0),
+        }
+    }
+
+    /// The cell of `index` in the granule `number`, which a directory's entry named.
+    #[inline(always)]
+    fn cell(&self, number: u32, index: u32) -> &C {
+        // SAFETY: `add` allocated the chunk before it published the number, and only the drop frees it.
+        unsafe {
+            &*self
+                .cells
+                .slot(((number - 1) << GRANULE_BITS) | (index & GRANULE_MASK))
+        }
+    }
+
+    /// `cell`, for a reader that nothing has ordered behind `add`: `None` if it doesn't see the granule's chunk.
+    #[inline(always)]
+    fn cell_if_seen(&self, number: u32, index: u32) -> Option<&C> {
+        let Located { chunk, offset } = Chunks::<C, FIRST_CELLS_BITS, A>::locate(
+            ((number - 1) << GRANULE_BITS) | (index & GRANULE_MASK),
+        );
+        let base = self.cells.bases[chunk].load(Ordering::Relaxed);
+        // SAFETY: the address is inside the chunk, which `zeroed_slice_in` initialized and only the drop frees.
+        (!base.is_null()).then(|| unsafe { &*base.wrapping_add(offset) })
+    }
+
+    /// Makes a granule for `entry`, which names none. Of several threads the first wins, and the others' granules stay unused.
+    #[cold]
+    fn add(&self, entry: &AtomicU32) -> u32 {
+        let number = self.made.fetch_add(1, Ordering::Relaxed) + 1;
+        assert!(number < 1 << (32 - GRANULE_BITS), "too many granules");
+        self.cells
+            .slot_or_install((number - 1) << GRANULE_BITS, C::zeroed_slice_in);
+        // A cell is read before it's written. See `touch_pages`.
+        self.cell(number, 0).touch();
+        self.cell(number, GRANULE_MASK).touch();
+        match entry.compare_exchange(0, number, Ordering::AcqRel, Ordering::Acquire) {
+            Ok(_) => number,
+            Err(named) => named,
+        }
+    }
 }
 
 /// Cells for a fixed range of indices, initially all zero.
-///
-/// The memory starts out uninitialized. The first thread that writes to a page of cells zeroes that page, so creating
-/// the cells costs nothing, and a page that's never written is never resident. The allocator's zeroed memory isn't a
-/// substitute. If any part of a block is reused memory, the allocator clears the whole block on the calling thread.
-pub struct FixedCells<C, A: Allocator = Global> {
-    cells: Box<[MaybeUninit<C>], A>,
-    /// One bit per page of `cells`, set once the page is zeroed.
-    zeroed: Box<[AtomicU64], A>,
-    /// One per page of `cells`. Of the threads that find the bit clear, one zeroes the page and the others wait.
-    zeroing: Box<[Once], A>,
+pub struct FixedCells<C, A: Allocator + Clone = Global> {
+    /// For each `1 << GRANULE_BITS` indices the number of their granule, or 0.
+    directory: Box<[AtomicU32], A>,
+    granules: Granules<C, A>,
 }
 
 impl<C: Zeroed, A: Allocator + Clone> FixedCells<C, A> {
-    const PER_PAGE: usize = SMALLEST_PAGE / size_of::<C>();
-
     pub fn new_in(len: usize, alloc: A) -> Self {
-        let pages = len.div_ceil(Self::PER_PAGE);
-        let mut zeroing = Vec::with_capacity_in(pages, alloc.clone());
-        zeroing.resize_with(pages, Once::new);
         FixedCells {
-            cells: Box::new_uninit_slice_in(len, alloc.clone()),
-            zeroed: AtomicU64::zeroed_slice_in(pages.div_ceil(64), alloc),
-            zeroing: zeroing.into_boxed_slice(),
+            directory: AtomicU32::zeroed_slice_in(len.div_ceil(1 << GRANULE_BITS), alloc.clone()),
+            granules: Granules::new_in(alloc),
         }
-    }
-
-    /// The load is `Acquire` so that a thread that sees the bit set also sees the zeros.
-    #[inline(always)]
-    fn is_zeroed(&self, page: usize) -> bool {
-        let word = self.zeroed.get(page / 64);
-        word.is_some_and(|word| word.load(Ordering::Acquire) & (1 << (page % 64)) != 0)
-    }
-
-    #[cold]
-    fn zero(&self, page: usize) {
-        self.zeroing[page].call_once(|| {
-            let cells = &self.cells[page * Self::PER_PAGE..];
-            let cells = &cells[..cells.len().min(Self::PER_PAGE)];
-            // SAFETY: the cells are inside the allocation. Only this thread accesses them, because nothing else does
-            // before the bit is set. A cell is written through a shared reference, like any atomic.
-            unsafe { cells.as_ptr().cast_mut().write_bytes(0, cells.len()) };
-            self.zeroed[page / 64].fetch_or(1 << (page % 64), Ordering::Release);
-        });
     }
 
     /// Returns the cell at `index`, or `None` if the cell is known to be zero.
     #[inline]
     pub fn existing(&self, index: usize) -> Option<&C> {
-        // SAFETY: its page is zeroed, and all zero bytes are a valid `C`.
-        (self.is_zeroed(index / Self::PER_PAGE))
-            .then(|| unsafe { self.cells[index].assume_init_ref() })
+        let number = self.directory[index >> GRANULE_BITS].load(Ordering::Acquire);
+        (number != 0).then(|| self.granules.cell(number, index as u32))
     }
 
     /// Returns the cell at `index` for writing.
     #[inline]
     pub fn cell(&self, index: usize) -> &C {
-        let (cell, page) = (&self.cells[index], index / Self::PER_PAGE);
-        if !self.is_zeroed(page) {
-            self.zero(page);
+        let entry = &self.directory[index >> GRANULE_BITS];
+        let mut number = entry.load(Ordering::Acquire);
+        if number == 0 {
+            number = self.granules.add(entry);
         }
-        // SAFETY: as in `existing`.
-        unsafe { cell.assume_init_ref() }
+        self.granules.cell(number, index as u32)
     }
 
-    /// Iterates over the pages that have been written.
-    #[cfg(test)]
-    pub fn written(&self) -> impl Iterator<Item = &[C]> {
-        let pages = self.cells.chunks(Self::PER_PAGE).enumerate();
-        let written = pages.filter(|&(page, _)| self.is_zeroed(page));
-        // SAFETY: as in `existing`.
-        written.map(|(_, cells)| unsafe { cells.assume_init_ref() })
-    }
-
-    /// Iterates over the cells in `range` that are on written pages, each with its index.
+    /// Iterates over the cells in `range` that are in granules that have been written, each with its index.
     #[inline]
     pub fn written_in(&self, range: Range<usize>) -> impl Iterator<Item = (usize, &C)> {
-        let pages = range.start / Self::PER_PAGE..range.end.div_ceil(Self::PER_PAGE);
-        let written = pages.filter(|&page| self.is_zeroed(page));
-        written.flat_map(move |page| {
-            let first = range.start.max(page * Self::PER_PAGE);
-            let cells = &self.cells[first..range.end.min((page + 1) * Self::PER_PAGE)];
-            // SAFETY: as in `existing`.
-            (first..).zip(unsafe { cells.assume_init_ref() })
+        let (start, end) = (range.start, range.end);
+        let runs = start >> GRANULE_BITS..end.div_ceil(1 << GRANULE_BITS);
+        runs.flat_map(move |run| {
+            let number = self.directory[run].load(Ordering::Acquire);
+            let first = start.max(run << GRANULE_BITS);
+            let last = if number == 0 {
+                first
+            } else {
+                end.min((run + 1) << GRANULE_BITS)
+            };
+            (first..last).map(move |index| (index, self.granules.cell(number, index as u32)))
         })
     }
+
+    #[cfg(test)]
+    fn granules_made(&self) -> u32 {
+        self.granules.made.load(Ordering::Relaxed)
+    }
 }
-
-const FIRST_CELLS_BITS: u32 = 12;
-
-/// Length of `Cells::written`. 256 words cover 16.7 million four-byte cells, about as many as a large program has
-/// types.
-const WRITTEN_WORDS: usize = 256;
 
 /// Cells for a growing range of indices, initially all zero. `C` is an atomic integer, because a
 /// cell is only ever accessed through a shared reference.
 pub struct Cells<C, A: Allocator + Clone = Global> {
-    chunks: Chunks<C, FIRST_CELLS_BITS, A>,
-    /// Indexed by `Located::offset`. With that numbering, every chunk's first cell is still the first cell of a page.
-    written: Box<[AtomicU64], A>,
-}
-
-impl<C: Zeroed, A: Allocator + Clone> WrittenPages<C> for Cells<C, A> {
-    #[inline(always)]
-    fn words(&self) -> &[AtomicU64] {
-        &self.written
-    }
+    /// For each `1 << GRANULE_BITS` indices the number of their granule, or 0.
+    directory: Chunks<AtomicU32, FIRST_DIRECTORY_BITS, A>,
+    granules: Granules<C, A>,
 }
 
 impl<C: Zeroed + Sync, A: Allocator + Clone + Default> Default for Cells<C, A> {
@@ -956,8 +952,8 @@ impl<C: Zeroed + Sync, A: Allocator + Clone + Default> Default for Cells<C, A> {
 impl<C: Zeroed + Sync, A: Allocator + Clone> Cells<C, A> {
     pub fn new_in(alloc: A) -> Self {
         Cells {
-            written: AtomicU64::zeroed_slice_in(WRITTEN_WORDS, alloc.clone()),
-            chunks: Chunks::new_in(alloc),
+            directory: Chunks::new_in(alloc.clone()),
+            granules: Granules::new_in(alloc),
         }
     }
 
@@ -977,40 +973,41 @@ impl<C: Zeroed + Sync, A: Allocator + Clone> Cells<C, A> {
 
     #[inline(always)]
     fn existing_loaded(&self, index: u32, order: Ordering) -> Option<&C> {
-        let Located { chunk, offset } = Chunks::<C, FIRST_CELLS_BITS, A>::locate(index);
-        if !self.may_be_written(offset) {
-            return None;
-        }
-        let base = self.chunks.bases[chunk].load(order);
+        let Located { chunk, offset } =
+            Chunks::<AtomicU32, FIRST_DIRECTORY_BITS, A>::locate(index >> GRANULE_BITS);
+        let base = self.directory.bases[chunk].load(order);
         if base.is_null() {
             return None;
         }
         // SAFETY: the address is inside the chunk, which `zeroed_slice_in` initialized and only the drop frees.
-        Some(unsafe { &*base.wrapping_add(offset) })
+        let number = unsafe { &*base.wrapping_add(offset) }.load(order);
+        if number == 0 {
+            return None;
+        }
+        self.granules.cell_if_seen(number, index)
     }
 
-    /// Returns the cell at `index` for writing, and allocates its chunk if needed.
+    /// Returns the cell at `index` for writing, and makes its granule if needed.
     #[inline]
     pub fn cell(&self, index: u32) -> &C {
-        // SAFETY: as in `existing`.
-        let cell = unsafe { &*self.chunks.slot_or_install(index, C::zeroed_slice_in) };
-        let offset = Chunks::<C, FIRST_CELLS_BITS, A>::locate(index).offset;
-        self.note_write(offset, cell);
-        cell
+        let is_in_range = || index.checked_add(1 << FIRST_CELLS_BITS).is_some();
+        let make = AtomicU32::zeroed_slice_in;
+        let entry =
+            self.directory
+                .slot_or_install_in_range(index >> GRANULE_BITS, is_in_range, make);
+        // SAFETY: as in `existing_loaded`.
+        let entry = unsafe { &*entry };
+        let mut number = entry.load(Ordering::Acquire);
+        if number == 0 {
+            assert!(is_in_range(), "the index is out of range");
+            number = self.granules.add(entry);
+        }
+        self.granules.cell(number, index)
     }
 
-    /// Iterates over the allocated chunks.
     #[cfg(test)]
-    pub fn allocated(&self) -> impl Iterator<Item = &[C]> {
-        (self.chunks.bases.iter().enumerate()).filter_map(|(chunk, base)| {
-            let base = base.load(Ordering::Acquire);
-            if base.is_null() {
-                return None;
-            }
-            let len = Chunks::<C, FIRST_CELLS_BITS, A>::len_of(chunk);
-            // SAFETY: the chunk starts `len` after its base and has `len` cells. See `existing`.
-            Some(unsafe { std::slice::from_raw_parts(base.wrapping_add(len), len) })
-        })
+    fn granules_made(&self) -> u32 {
+        self.granules.made.load(Ordering::Relaxed)
     }
 }
 
@@ -1180,6 +1177,30 @@ pub struct Newest<C, A: Allocator + Clone = Global, S: Series<C, A> = Fixed<C, 1
     owns: Owns<C>,
 }
 
+/// Owns the block of a slice that `Newest` replaced. Has no `Drop`: earlier readers may still borrow the slice.
+pub struct ReplacedBlock<'a, A> {
+    block: NonNull<u8>,
+    alloc: &'a A,
+}
+
+impl<'a, A> ReplacedBlock<'a, A> {
+    pub(crate) fn allocator(&self) -> &'a A {
+        self.alloc
+    }
+
+    pub(crate) fn into_non_null(self) -> NonNull<u8> {
+        self.block
+    }
+}
+
+/// `Alloc::free_when_unread`
+pub type FreeWhenUnread<A> = fn(ReplacedBlock<'_, A>) -> Result<(), ReplacedBlock<'_, A>>;
+
+/// The slices that a reader may still be using are freed with the whole `Newest`.
+pub(crate) fn free_with_all<A>(block: ReplacedBlock<'_, A>) -> Result<(), ReplacedBlock<'_, A>> {
+    Err(block)
+}
+
 impl<C: Zeroed, A: Allocator + Clone + Default, S: Series<C, A>> Default for Newest<C, A, S> {
     fn default() -> Self {
         Self::new_in(A::default())
@@ -1212,15 +1233,27 @@ impl<C: Zeroed, A: Allocator + Clone, S: Series<C, A>> Newest<C, A, S> {
         if newest.0.is_null() {
             return &[];
         }
-        // SAFETY: `replace` stored this address and length after it initialized that many cells. Only `free_retired`
-        // frees them, and only after they're retired.
+        // SAFETY: `replace` stored this address and length after it initialized that many cells. Once they're replaced,
+        // `free_retired` frees them, or the owner of the `ReplacedBlock` does after the last borrow has ended.
         unsafe { std::slice::from_raw_parts(newest.first(), newest.len()) }
     }
 
     /// Replaces the newest slice of `series` with `len` zeroed cells. `len` must be a power of two. `fill` stores into
     /// the new cells before any reader sees them. Only one thread at a time may replace a given series, so the caller
     /// must either lock the series or have exclusive use of the `Newest`.
+    #[cfg(test)]
     pub fn replace(&self, series: usize, len: usize, fill: impl FnOnce(&[C])) -> &[C] {
+        self.replace_and_free(series, len, free_with_all, fill)
+    }
+
+    /// `replace`, which frees the older slice with `free_when_unread` if that can.
+    pub fn replace_and_free(
+        &self,
+        series: usize,
+        len: usize,
+        free_when_unread: FreeWhenUnread<A>,
+        fill: impl FnOnce(&[C]),
+    ) -> &[C] {
         assert!(len.is_power_of_two());
         let layout = Slice::<C>::layout(len);
         let Ok(block) = self.alloc.allocate_zeroed(layout) else {
@@ -1232,7 +1265,13 @@ impl<C: Zeroed, A: Allocator + Clone, S: Series<C, A>> Newest<C, A, S> {
         touch_pages(cells);
         fill(cells);
         let old = (self.newest.entry(series)).swap(Slice::new(first, len).0, Ordering::Release);
-        self.retire(Slice(old));
+        let old = Slice(old);
+        if let Some(block) = NonNull::new(old.first()) {
+            let (block, alloc) = (block.cast(), &self.alloc);
+            if free_when_unread(ReplacedBlock { block, alloc }).is_err() {
+                self.retire(old);
+            }
+        }
         cells
     }
 }
@@ -1371,6 +1410,22 @@ mod tests {
     }
 
     #[test]
+    fn threads_mutate_what_they_allocated_in_a_typed_arena() {
+        let mut arena = TypedArena::<Box<u32>>::new();
+        std::thread::scope(|scope| {
+            for _ in 0..3 {
+                scope.spawn(|| {
+                    let values: Vec<_> = (0..MANY / 3).map(|_| arena.alloc(Box::new(0))).collect();
+                    values.into_iter().for_each(|value| **value += 1);
+                });
+            }
+        });
+        let mut sum = 0;
+        arena.drain(|_, value| sum += *value);
+        assert_eq!(sum, MANY / 3 * 3);
+    }
+
+    #[test]
     #[should_panic]
     fn a_local_vector_checks_the_index() {
         let vec = LocalVec::<u32>::new();
@@ -1399,6 +1454,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(panic = "unwind")]
     fn panic_during_drain_leaks_but_never_double_frees() {
         let alive = AtomicUsize::new(0);
         let mut vec = LocalVec::<Counted>::new();
@@ -1505,101 +1561,173 @@ mod tests {
     }
 
     #[test]
-    fn threads_write_indices_reserved_by_one_thread() {
-        const THREADS: u32 = 4;
-        const EACH: u32 = if cfg!(miri) { 300 } else { 5_000 };
-        let vec = AppendVec::<Box<u32>>::new();
-        vec.push(Box::new(u32::MAX));
-        // SAFETY: every reserved index is written exactly once below, before it's read.
-        let first = unsafe { vec.reserve(THREADS * EACH) };
-        assert_eq!(first, 1);
-        std::thread::scope(|scope| {
-            for thread in 0..THREADS {
-                let vec = &vec;
-                scope.spawn(move || {
-                    for index in (first + thread..first + THREADS * EACH).step_by(THREADS as usize)
-                    {
-                        // SAFETY: the threads write disjoint indices of the reserved range.
-                        unsafe { vec.write(index, Box::new(index)) };
-                    }
-                });
-            }
-        });
-        for index in first..vec.len() {
-            assert_eq!(**vec.get(index), index);
-        }
-    }
-
-    #[test]
     fn cells_start_at_zero_and_exist_once_written() {
         let cells = Cells::<AtomicU64>::default();
         assert!(cells.existing(0).is_none());
         assert!(cells.existing(u32::MAX).is_none());
         assert!(cells.existing(1 << 30).is_none());
-        assert_eq!(cells.allocated().count(), 0);
+        assert_eq!(cells.granules_made(), 0);
         cells.cell(5000).store(9, Ordering::Relaxed);
         assert!(cells.existing(0).is_none());
         assert_eq!(cells.existing(5000).unwrap().load(Ordering::Relaxed), 9);
         assert_eq!(cells.existing(5001).unwrap().load(Ordering::Relaxed), 0);
-        // Another page of the chunk that's allocated now. Only the page's bit says that it was never written.
-        let other_page = 5000 + 2 * (SMALLEST_PAGE / size_of::<AtomicU64>()) as u32;
-        assert!(cells.existing(other_page).is_none());
-        assert!(cells.existing_acquire(other_page).is_none());
-        assert_eq!(cells.cell(other_page).load(Ordering::Relaxed), 0);
-        assert!(cells.existing(other_page).is_some());
-        let lengths: Vec<usize> = cells.allocated().map(<[_]>::len).collect();
-        assert_eq!(lengths, [1 << (FIRST_CELLS_BITS + 1)]);
-        let all = cells.allocated().flatten();
-        assert_eq!(all.map(|it| it.load(Ordering::Relaxed)).sum::<u64>(), 9);
+        // The neighboring granule. Only the directory says that it was never written.
+        let other_granule = 5000 + (1 << GRANULE_BITS);
+        assert!(cells.existing(other_granule).is_none());
+        assert!(cells.existing_acquire(other_granule).is_none());
+        assert_eq!(cells.cell(other_granule).load(Ordering::Relaxed), 0);
+        assert!(cells.existing(other_granule).is_some());
+        assert_eq!(cells.granules_made(), 2);
+        assert_eq!(cells.existing(5000).unwrap().load(Ordering::Relaxed), 9);
     }
 
     #[test]
-    fn fixed_cells_start_at_zero_and_exist_once_their_page_is_written() {
-        const PER_PAGE: usize = SMALLEST_PAGE / size_of::<AtomicU32>();
-        const LEN: usize = 2 * PER_PAGE + 3;
-        let cells = FixedCells::<AtomicU32>::new_in(LEN, Global);
-        assert!((0..LEN).all(|index| cells.existing(index).is_none()));
-        assert_eq!(cells.written().count(), 0);
-        cells.cell(2 * PER_PAGE + 1).store(9, Ordering::Relaxed);
-        assert!(cells.existing(2 * PER_PAGE - 1).is_none());
-        let last: Vec<u32> = (2 * PER_PAGE..LEN)
-            .map(|index| cells.existing(index).unwrap().load(Ordering::Relaxed))
-            .collect();
-        assert_eq!(last, [0, 9, 0]);
-        assert_eq!(cells.cell(0).load(Ordering::Relaxed), 0);
-        let lengths: Vec<usize> = cells.written().map(<[_]>::len).collect();
-        assert_eq!(lengths, [PER_PAGE, 3]);
+    fn a_reader_that_sees_the_number_of_a_granule_but_not_its_chunk_finds_nothing() {
+        let cells = Cells::<AtomicU32>::default();
+        // SAFETY: `slot_or_install` returns an entry of the directory's own chunk.
+        unsafe {
+            &*cells
+                .directory
+                .slot_or_install(0, AtomicU32::zeroed_slice_in)
+        }
+        .store(1, Ordering::Relaxed);
+        assert!(cells.existing(5).is_none());
+        assert!(cells.existing_acquire(5).is_none());
+    }
+
+    #[test]
+    fn cells_written_far_apart_stand_side_by_side() {
+        const FARTHEST: u32 = if cfg!(miri) { 1 << 22 } else { 1 << 27 };
+        let cells = Cells::<AtomicU32>::default();
+        let places: Vec<usize> = [7u32, 1 << 20, FARTHEST]
+            .map(|index| std::ptr::from_ref(cells.cell(index & !GRANULE_MASK)) as usize)
+            .to_vec();
+        let granule = size_of::<AtomicU32>() << GRANULE_BITS;
         assert_eq!(
-            FixedCells::<AtomicU64>::new_in(0, Global).written().count(),
-            0
+            places,
+            [places[0], places[0] + granule, places[0] + 2 * granule]
+        );
+        let fixed = FixedCells::<AtomicU32>::new_in(1 << 20, Global);
+        let first = std::ptr::from_ref(fixed.cell(0)) as usize;
+        assert_eq!(
+            std::ptr::from_ref(fixed.cell((1 << 20) - 1)) as usize,
+            first + 2 * granule - size_of::<AtomicU32>()
         );
     }
 
     #[test]
-    fn written_in_skips_unwritten_pages_and_clips_to_the_range() {
-        const PER_PAGE: usize = SMALLEST_PAGE / size_of::<AtomicU32>();
-        let cells = FixedCells::<AtomicU32>::new_in(3 * PER_PAGE, Global);
-        assert_eq!(cells.written_in(0..3 * PER_PAGE).count(), 0);
-        cells.cell(PER_PAGE - 1).store(7, Ordering::Relaxed);
-        cells.cell(2 * PER_PAGE).store(8, Ordering::Relaxed);
-        // Starts inside the first page, crosses the unwritten second page, and ends inside the third.
-        let found: Vec<(usize, u32)> = (cells.written_in(PER_PAGE - 2..2 * PER_PAGE + 2))
-            .map(|(index, cell)| (index, cell.load(Ordering::Relaxed)))
+    fn fixed_cells_start_at_zero_and_exist_once_their_granule_is_written() {
+        const PER_GRANULE: usize = 1 << GRANULE_BITS;
+        const LEN: usize = 2 * PER_GRANULE + 3;
+        let cells = FixedCells::<AtomicU32>::new_in(LEN, Global);
+        assert!((0..LEN).all(|index| cells.existing(index).is_none()));
+        assert_eq!(cells.granules_made(), 0);
+        cells.cell(2 * PER_GRANULE + 1).store(9, Ordering::Relaxed);
+        assert!(cells.existing(2 * PER_GRANULE - 1).is_none());
+        let last: Vec<u32> = (2 * PER_GRANULE..LEN)
+            .map(|index| cells.existing(index).unwrap().load(Ordering::Relaxed))
             .collect();
-        let expected = [
-            (PER_PAGE - 2, 0),
-            (PER_PAGE - 1, 7),
-            (2 * PER_PAGE, 8),
-            (2 * PER_PAGE + 1, 0),
-        ];
-        assert_eq!(found, expected);
-        assert_eq!(cells.written_in(PER_PAGE..2 * PER_PAGE).count(), 0);
-        assert_eq!(cells.written_in(5..5).count(), 0);
-        assert_eq!(cells.written_in(0..3 * PER_PAGE).count(), 2 * PER_PAGE);
+        assert_eq!(last, [0, 9, 0]);
+        assert_eq!(cells.cell(0).load(Ordering::Relaxed), 0);
+        assert_eq!(cells.granules_made(), 2);
+        let none = FixedCells::<AtomicU64>::new_in(0, Global);
+        assert_eq!(none.written_in(0..0).count(), 0);
     }
 
     #[test]
-    fn threads_race_to_write_to_a_page_first() {
+    fn written_in_skips_unwritten_granules_and_clips_to_the_range() {
+        const PER_GRANULE: usize = 1 << GRANULE_BITS;
+        let cells = FixedCells::<AtomicU32>::new_in(3 * PER_GRANULE, Global);
+        assert_eq!(cells.written_in(0..3 * PER_GRANULE).count(), 0);
+        cells.cell(PER_GRANULE - 1).store(7, Ordering::Relaxed);
+        cells.cell(2 * PER_GRANULE).store(8, Ordering::Relaxed);
+        // Starts inside the first granule, crosses the unwritten second granule, and ends inside the third.
+        let found: Vec<(usize, u32)> = (cells.written_in(PER_GRANULE - 2..2 * PER_GRANULE + 2))
+            .map(|(index, cell)| (index, cell.load(Ordering::Relaxed)))
+            .collect();
+        let expected = [
+            (PER_GRANULE - 2, 0),
+            (PER_GRANULE - 1, 7),
+            (2 * PER_GRANULE, 8),
+            (2 * PER_GRANULE + 1, 0),
+        ];
+        assert_eq!(found, expected);
+        assert_eq!(cells.written_in(PER_GRANULE..2 * PER_GRANULE).count(), 0);
+        assert_eq!(cells.written_in(5..5).count(), 0);
+        assert_eq!(
+            cells.written_in(0..3 * PER_GRANULE).count(),
+            2 * PER_GRANULE
+        );
+    }
+
+    #[test]
+    fn sixteen_threads_come_to_one_granule_at_once() {
+        const THREADS: u32 = 16;
+        const ROUNDS: u32 = if cfg!(miri) { 2 } else { 500 };
+        const FIRST: u32 = 16 << GRANULE_BITS;
+        const SHARED: u32 = FIRST + GRANULE_MASK;
+        for _ in 0..ROUNDS {
+            let growing = Cells::<AtomicU32>::default();
+            let fixed = FixedCells::<AtomicU32>::new_in(32 << GRANULE_BITS, Global);
+            let start = Barrier::new(THREADS as usize);
+            let places: Vec<[usize; 2]> = std::thread::scope(|scope| {
+                let threads: Vec<_> = (0..THREADS)
+                    .map(|thread| {
+                        let (growing, fixed, start) = (&growing, &fixed, &start);
+                        scope.spawn(move || {
+                            start.wait();
+                            // A reader finds no granule or a whole one: no cell holds more than the writers have added.
+                            for index in FIRST..=SHARED {
+                                let found = [
+                                    growing.existing_acquire(index),
+                                    fixed.existing(index as usize),
+                                ];
+                                for cell in found.into_iter().flatten() {
+                                    assert!(cell.load(Ordering::Relaxed) <= THREADS);
+                                }
+                            }
+                            growing.cell(FIRST + thread).fetch_add(1, Ordering::Relaxed);
+                            fixed
+                                .cell((FIRST + thread) as usize)
+                                .fetch_add(1, Ordering::Relaxed);
+                            let shared = [growing.cell(SHARED), fixed.cell(SHARED as usize)];
+                            shared.map(|cell| {
+                                cell.fetch_add(1, Ordering::Relaxed);
+                                std::ptr::from_ref(cell) as usize
+                            })
+                        })
+                    })
+                    .collect();
+                threads
+                    .into_iter()
+                    .map(|thread| thread.join().unwrap())
+                    .collect()
+            });
+            // Every thread was given the same cell, whichever thread's granule the directory names.
+            assert!(places.iter().all(|place| *place == places[0]));
+            for index in FIRST..=SHARED {
+                let expected = if index == SHARED {
+                    THREADS
+                } else {
+                    u32::from(index - FIRST < THREADS)
+                };
+                assert_eq!(
+                    growing.existing(index).unwrap().load(Ordering::Relaxed),
+                    expected
+                );
+                assert_eq!(
+                    fixed
+                        .existing(index as usize)
+                        .unwrap()
+                        .load(Ordering::Relaxed),
+                    expected
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn threads_race_to_write_to_a_granule_first() {
         const THREADS: usize = 4;
         const ROUNDS: u32 = if cfg!(miri) { 2 } else { 200 };
         for _ in 0..ROUNDS {
@@ -1616,8 +1744,8 @@ mod tests {
                     });
                 }
             });
-            let all = cells.written().flatten();
-            let sum: u64 = all.map(|it| it.load(Ordering::Relaxed)).sum();
+            let all = cells.written_in(0..1_000);
+            let sum: u64 = all.map(|(_, it)| it.load(Ordering::Relaxed)).sum();
             assert_eq!(sum, 4 * THREADS as u64);
             assert_eq!(cells.cell(7).load(Ordering::Relaxed), THREADS as u64);
         }
@@ -1661,7 +1789,8 @@ mod tests {
                     assert_eq!(cell.load(Ordering::Relaxed), thread + 1);
                 }
             }
-            assert_eq!(cells.allocated().count(), 3);
+            // A thread that loses the race for a directory's entry leaves its granule unused.
+            assert!(cells.granules_made() >= 3);
         }
     }
 
@@ -1795,8 +1924,7 @@ mod tests {
         let blocks = AtomicUsize::new(0);
         let vec = Segmented::<Box<u32>, AtomicU32, _>::new_in(Counting(&blocks));
         vec.push(Box::new(u32::MAX));
-        // SAFETY: every reserved index is written exactly once below, before it's read.
-        let first = unsafe { vec.reserve(THREADS * EACH) };
+        let first = vec.len.add(THREADS * EACH);
         assert_eq!(first, 1);
         std::thread::scope(|scope| {
             for thread in 0..THREADS {
@@ -1874,7 +2002,7 @@ mod tests {
                 let store = &store;
                 scope.spawn(move || {
                     for _ in 0..ROUNDS {
-                        let mut mine = store.add_placeholders(64, || u64::MAX);
+                        let mut mine = store.add_placeholders(64, || {}, || u64::MAX);
                         let first = mine.first().unwrap();
                         // The last placeholder is never replaced.
                         for index in first..first + 63 {
@@ -1903,7 +2031,7 @@ mod tests {
     fn replacing_a_placeholder_in_another_vector_panics() {
         let [one, other] = [(), ()].map(|()| Segmented::<u64, AtomicU32>::new_in(Global));
         other.push(1);
-        let placeholder = one.add_placeholders(1, || 0).take_first().unwrap();
+        let placeholder = one.add_placeholders(1, || {}, || 0).take_first().unwrap();
         other.replace(placeholder, 2);
     }
 
@@ -1983,7 +2111,7 @@ mod tests {
                 });
             }
         });
-        // One chunk each, plus the page bits of `cells`. A thread that loses the race frees its chunk immediately.
+        // One chunk each, plus the directory of `cells`. A thread that loses the race frees its chunk immediately.
         assert_eq!(count(), 3);
         drop((cells, vec));
         assert_eq!(count(), 0);

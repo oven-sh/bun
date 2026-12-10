@@ -7,6 +7,7 @@ import { once } from "node:events";
 import net from "node:net";
 import type { Duplex } from "node:stream";
 import tls from "node:tls";
+import { untilRefused } from "../../../_util/until-refused";
 
 export const GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 export const KEY = "dGhlIHNhbXBsZSBub25jZQ==";
@@ -29,6 +30,8 @@ export type FrameOptions = {
   rsv2?: boolean;
   rsv3?: boolean;
   mask?: boolean;
+  /** The key of a masked frame; unused without `mask`. Without one, a payload above 64 KiB gets the all-zero key. */
+  key?: readonly [number, number, number, number];
   /** Overrides the length in the frame header, to lie about the payload size. */
   declaredLength?: number;
 };
@@ -87,8 +90,8 @@ export function encodeFrame(opcode: number, payload: Payload = "", options: Fram
   }
   if (!mask) return Buffer.concat([Buffer.from(head), body]);
   // An all-zero mask key leaves the payload unchanged, so large payloads skip the XOR loop.
-  if (body.length > 65536) return Buffer.concat([Buffer.from(head), Buffer.alloc(4), body]);
-  const key = [0x11, 0x22, 0x33, 0x44];
+  if (!options.key && body.length > 65536) return Buffer.concat([Buffer.from(head), Buffer.alloc(4), body]);
+  const key = options.key ?? [0x11, 0x22, 0x33, 0x44];
   const masked = Buffer.allocUnsafe(body.length);
   for (let i = 0; i < body.length; i++) masked[i] = body[i] ^ key[i & 3];
   return Buffer.concat([Buffer.from(head), Buffer.from(key), masked]);
@@ -442,12 +445,24 @@ export async function createPeer(options: PeerOptions = {}) {
   };
 }
 
-/** A port with nothing listening on it. */
+const heldPorts: net.Socket[] = [];
+
+/**
+ * A port with nothing listening on it. The accepted end of a connection that stays open has it, so no other server is
+ * given it. It is not the port of the connecting end: the system may give that one to the client that dials it, which
+ * is then connected to itself.
+ */
 export async function closedPort(): Promise<number> {
   const server = net.createServer().listen(0, "127.0.0.1");
   await once(server, "listening");
   const { port } = server.address() as net.AddressInfo;
-  await new Promise(resolve => server.close(resolve));
+  const accepted = once(server, "connection");
+  const holder = net.connect(port, "127.0.0.1");
+  const [[peer]] = await Promise.all([accepted, once(holder, "connect")]);
+  server.unref();
+  server.close();
+  for (const socket of [holder, peer]) heldPorts.push(socket.on("error", () => {}).unref());
+  await untilRefused(port);
   return port;
 }
 

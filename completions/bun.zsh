@@ -597,6 +597,7 @@ _bun_build_completion() {
         '--splitting[Whether to enable code splitting (requires --outdir)]' \
         '--compile[generating a standalone binary from a TypeScript or JavaScript file]' \
         '--dts[Write declaration files (.d.ts), and each output file with its types kept (.aot.ts), to --outdir]' \
+        '--library[Build a package to publish\: JavaScript, .d.ts files and a package.json]' \
         '--format[Specifies the module format to be used in the generated bundles]: :->format' &&
         ret=0
 
@@ -802,9 +803,11 @@ _bun_compile_completion() {
         '--compile-exec-argv[Prepend arguments to the executable'"'"'s execArgv]:compile-exec-argv' \
         '--disallow-code-generation-from-strings[In the executable, eval() and new Function() throw]' \
         '--explain[List the code that compiled to a slow path]' \
-        '--aot-log-type-mismatches[Log every value that does not match its declared type]' \
         '--aot-huge-heap[Remove the 32 GB heap limit per thread]' \
         '--aot-allow-code-from-disk[Let import() and require() load code from disk at run time]' \
+        '--aot-harden[Make a bug in the compiler harder to turn into a memory bug]:aot-harden' \
+        '--aot-order[Lay the executable out by order files that runs of it wrote]:aot-order:_files' \
+        '--aot-record-order[Build an executable that writes an order file when it runs]' \
         '--obfuscate[Strip function names and source locations from the executable and write them to a source map]' \
         '--compile-inspector[Let a debugger attach to the executable]' \
         '--compile-in-place[Keep modules at their paths on disk. The executable only runs on the machine that built it]' \
@@ -812,8 +815,7 @@ _bun_compile_completion() {
         '--no-aot[Bundle the JavaScript into the executable instead of compiling it to machine code]' \
         '--trim[Remove the Bun and Node.js APIs your code never calls from the executable]' \
         '--trim-locales[Keep only these locales, such as en,de-AT. Implies --trim]:trim-locales' \
-        '--library[Build a package to publish instead of an executable]' \
-        '--outdir[With --library\: the folder the package is written to]:outdir:_files -/' \
+        '--outdir[With --target=browser\: the folder the HTML files are written to]:outdir:_files -/' \
         '--no-script[Run this command even if the project has a compile script]' \
         '--cwd[Set the working directory]:cwd:_files -/' \
         '--help[Print this help menu]' \
@@ -833,7 +835,8 @@ _bun_check_completion() {
         '--no-pretty[One line per error]' \
         '--all[Show every error]' \
         '--threads[Number of threads]:threads' \
-        '--timing[Print load and check times]' \
+        '--no-follow-imports[Report only the errors of the files you name]' \
+        '--timing[Print load and check times, and the slowest files]' \
         '--cwd[Set the working directory]:cwd:_files -/' \
         '--no-script[Run the type checker even if the project has a check script]' \
         '--aot[Also report the errors bun compile would report for these entry points]' \

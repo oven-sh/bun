@@ -7,12 +7,11 @@
 //!
 //! `pretty_fmt!` itself (the `<red>…<r>` → ANSI substitution) is necessarily a proc-macro.
 
-use core::cell::{Cell, RefCell};
-use core::ffi::c_int;
+use core::cell::Cell;
 use core::fmt;
 // `#[macro_export]` macros land at crate root; re-import so order-of-definition
 // inside this module doesn't matter for the early call sites.
-use crate::{pretty, pretty_error, pretty_errorln};
+use crate::{pretty, pretty_error};
 use core::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 
 use crate::Global;
@@ -26,75 +25,6 @@ use crate::Mutex;
 // MOVE_DOWN: io::Writer → bun_core (move-in pass) — re-exported as crate::io::Writer.
 use crate::io;
 
-// ──────────────────────────────────────────────────────────────────────────
-// Output sink (CYCLEBREAK §Debug-hook / §Dispatch cold path)
-//
-// `bun_sys::{File, QuietWrite, file::QuietWriter, make_path, create_file,
-// deprecated::BufferedReader}` are higher-tier I/O primitives that `bun_core`
-// cannot name. The `bun_dispatch::link_interface!` `OutputSink[Sys]` (declared
-// at crate root) provides the seam; `bun_sys` supplies the `Sys` arm.
-// ──────────────────────────────────────────────────────────────────────────
-
-pub(crate) use crate::OutputSink;
-
-#[inline]
-pub(crate) fn output_sink() -> OutputSink {
-    OutputSink::SYS
-}
-
-/// Opaque handle to a `bun_sys::file::QuietWriter`. bun_core treats it as a
-/// POD blob; bun_sys casts back to the concrete type. Contract: bun_sys only
-/// stashes the raw fd in slot 0 (see `qw_fd`/`qw_set_fd` in bun_sys), so the
-/// blob just needs pointer size/alignment — keep `[*mut (); 4]` in sync with
-/// that consumer if either side changes.
-#[derive(Clone, Copy)]
-#[repr(C)]
-pub struct QuietWriter {
-    _opaque: [*mut (); 4],
-}
-impl QuietWriter {
-    pub const ZEROED: Self = Self {
-        _opaque: [core::ptr::null_mut(); 4],
-    };
-
-    #[inline]
-    pub fn adapt_to_new_api(self, buf: &mut [u8]) -> QuietWriterAdapter {
-        output_sink().quiet_writer_adapt(self, buf.as_mut_ptr(), buf.len())
-    }
-    #[inline]
-    pub(crate) fn context_handle(&self) -> Fd {
-        output_sink().quiet_writer_fd(self)
-    }
-    /// One `write(2)` loop for all of `bytes`. Returns `false` when the fd
-    /// rejected them, so the caller can stop trying.
-    #[inline]
-    pub(crate) fn write_all(&mut self, bytes: &[u8]) -> bool {
-        output_sink().quiet_writer_write_all(self, bytes)
-    }
-}
-
-/// Opaque adapter wrapping a QuietWriter and exposing `crate::io::Writer`.
-/// Layout contract: bun_sys's concrete `SysQuietWriterAdapter` must fit in
-/// these 64 bytes with `io::Writer` as its first field; const-asserted on the
-/// bun_sys side next to that struct.
-#[repr(C, align(8))]
-pub struct QuietWriterAdapter {
-    _opaque: [u8; 64],
-}
-impl QuietWriterAdapter {
-    /// Zeroed placeholder; caller must overwrite via `adapt_to_new_api` before use.
-    #[inline]
-    pub const fn uninit() -> Self {
-        Self { _opaque: [0u8; 64] }
-    }
-    #[inline]
-    pub fn new_interface(&mut self) -> &mut io::Writer {
-        // SAFETY: erased <bun_sys::QuietWrite>::Adapter; bun_sys guarantees
-        // the io::Writer is the first field (repr(C)).
-        unsafe { &mut *std::ptr::from_mut::<Self>(self).cast::<io::Writer>() }
-    }
-}
-
 /// Opaque file handle. Replaces `bun_sys::File` in this crate.
 /// repr matches `bun_sys::File` (transparent over a single Fd).
 #[derive(Clone, Copy)]
@@ -102,7 +32,6 @@ impl QuietWriterAdapter {
 pub struct File(pub Fd);
 
 impl File {
-    pub(crate) const ZEROED: Self = Self(Fd::INVALID);
     #[inline]
     pub(crate) const fn fd(self) -> Fd {
         self.0
@@ -111,21 +40,14 @@ impl File {
     pub(crate) fn handle(self) -> Fd {
         self.0
     }
-    /// `bun_sys::File::stderr()` via the sink (T0-safe).
     #[inline]
     pub fn stderr() -> Self {
-        output_sink().stderr()
+        File(Fd::stderr())
     }
-    #[inline]
-    pub fn quiet_writer(self) -> QuietWriter {
-        output_sink().quiet_writer_from_fd(self.0)
-    }
-    /// Write all bytes (best-effort; routes through QuietWriter so errors are
-    /// swallowed). Progress.rs uses this.
+    /// Write all bytes (best-effort: errors are swallowed). Progress.rs uses this.
     #[inline]
     pub(crate) fn write_all(self, bytes: &[u8]) -> crate::CrateResult<()> {
-        let mut qw = self.quiet_writer();
-        let _ = output_sink().quiet_writer_write_all(&mut qw, bytes);
+        let _ = crate::__bun_sys_write_all_to_stdio(self.0, bytes);
         Ok(())
     }
     #[inline]
@@ -159,44 +81,6 @@ pub fn argv() -> impl Iterator<Item = &'static [u8]> {
     crate::util::argv().into_iter()
 }
 
-/// `bun.Output.debugWarn` — yellow `debug warn:` prefix to stderr in debug
-/// builds, through the Bun output sink (so colour/redirect logic applies),
-/// followed by an explicit flush.
-///
-/// Function form takes a single [`PrettyFmtInput`] payload — callers pass
-/// `format_args!("template {}", x)` (the dominant convention across the
-/// codebase) or a bare `&str`. The payload is rendered first, then
-/// `<tag>`-rewritten. For the compile-time-literal fast path use the macro form.
-#[inline]
-pub fn debug_warn(payload: impl PrettyFmtInput) {
-    if crate::env::IS_DEBUG {
-        let buf = payload.into_pretty_buf(enable_ansi_colors_stderr());
-        pretty_errorln!("<yellow>debug warn<r><d>:<r> {}", buf);
-        flush();
-    }
-}
-
-/// `bun.Output.warn` — yellow `warn:` prefix to stderr, flushed.
-#[inline]
-pub fn warn(payload: impl PrettyFmtInput) {
-    let buf = payload.into_pretty_buf(enable_ansi_colors_stderr());
-    pretty_errorln!("<r><yellow>warn<r><d>:<r> {}", buf);
-    flush();
-}
-
-/// `Output.prettyErrorln` — function form. Performs `<tag>` → ANSI rewrite on
-/// the rendered payload (using stderr's colour state), writes to stderr, and
-/// appends `\n` if the rendered output does not already end in one. Macro
-/// form: `crate::pretty_errorln!`.
-#[inline]
-pub fn pretty_errorln(payload: impl PrettyFmtInput) {
-    let buf = payload.into_pretty_buf(enable_ansi_colors_stderr());
-    write_bytes(Destination::Stderr, &buf);
-    if buf.0.last() != Some(&b'\n') {
-        write_bytes(Destination::Stderr, b"\n");
-    }
-}
-
 /// `bun.Output.Source.Stdio.restore` — restore terminal to cooked mode on exit.
 /// Thin alias over [`crate::output::stdio::restore`] (the real impl, also in
 /// this crate).
@@ -216,15 +100,21 @@ use crate::env as Environment;
 // ──────────────────────────────────────────────────────────────────────────
 
 // These are threadlocal so we don't have stdout/stderr writing on top of each other
+#[thread_local]
+static SOURCE: Source = Source::new();
 thread_local! {
-    static SOURCE: RefCell<Source> = const { RefCell::new(Source::ZEROED) };
     static SOURCE_SET: Cell<bool> = const { Cell::new(false) };
 }
 
+#[cfg(not(windows))]
+type AtomicFd = AtomicI32;
+#[cfg(windows)]
+type AtomicFd = core::sync::atomic::AtomicU64;
+
 // These are not threadlocal so we avoid opening stdout/stderr for every thread
 // Guarded by STDOUT_STREAM_SET (write-once at startup before threads).
-static STDERR_STREAM: crate::RacyCell<StreamType> = crate::RacyCell::new(StreamType::ZEROED);
-static STDOUT_STREAM: crate::RacyCell<StreamType> = crate::RacyCell::new(StreamType::ZEROED);
+static STDERR_STREAM: AtomicFd = AtomicFd::new(Fd::INVALID.0);
+static STDOUT_STREAM: AtomicFd = AtomicFd::new(Fd::INVALID.0);
 static STDOUT_STREAM_SET: AtomicBool = AtomicBool::new(false);
 
 // Track which stdio descriptors are TTYs (0=stdin, 1=stdout, 2=stderr).
@@ -253,95 +143,42 @@ pub type StreamType = File;
 pub type StreamType = io::FixedBufferStream; // wasm32 is not built yet; FixedBufferStream is unported.
 
 pub struct Source {
-    pub(crate) stdout_buffer: [u8; 4096],
-    pub(crate) stderr_buffer: [u8; 4096],
-    pub(crate) buffered_stream_backing: QuietWriterAdapter,
-    pub(crate) buffered_error_stream_backing: QuietWriterAdapter,
+    buffered_stream: io::WriterStorage<4096>,
+    buffered_error_stream: io::WriterStorage<4096>,
 
-    pub(crate) stream_backing: QuietWriterAdapter,
-    pub(crate) error_stream_backing: QuietWriterAdapter,
-
-    pub(crate) raw_stream: StreamType,
-    pub(crate) raw_error_stream: StreamType,
+    stream: io::WriterStorage<0>,
+    error_stream: io::WriterStorage<0>,
 }
 
 impl Source {
-    // Field-wise placeholder value for the pre-`init()` thread_local slot.
-    // Every field is overwritten by `init()` before use.
-    //
-    // The pre-init stream placeholder is cfg-split because the two
-    // `StreamType` aliases have different const surfaces: native
-    // `File::ZEROED` is `Fd::INVALID`, so a pre-init read fails loudly
-    // instead of aliasing fd 0; `FixedBufferStream` has no `ZEROED` const,
-    // so the wasm32 arm spells out the empty stream field-wise.
-    #[cfg(not(target_arch = "wasm32"))]
-    const ZEROED_STREAM: StreamType = StreamType::ZEROED;
-    #[cfg(target_arch = "wasm32")]
-    const ZEROED_STREAM: StreamType = StreamType {
-        buf: core::ptr::null_mut(),
-        len: 0,
-        pos: 0,
-    };
-
-    pub(crate) const ZEROED: Self = Self {
-        stdout_buffer: [0u8; 4096],
-        stderr_buffer: [0u8; 4096],
-        buffered_stream_backing: QuietWriterAdapter::uninit(),
-        buffered_error_stream_backing: QuietWriterAdapter::uninit(),
-        stream_backing: QuietWriterAdapter::uninit(),
-        error_stream_backing: QuietWriterAdapter::uninit(),
-        raw_stream: Self::ZEROED_STREAM,
-        raw_error_stream: Self::ZEROED_STREAM,
-    };
-
-    /// Accessors replacing the self-referential `*std.Io.Writer` fields.
-    #[inline]
-    pub(crate) fn buffered_stream(&mut self) -> &mut io::Writer {
-        self.buffered_stream_backing.new_interface()
-    }
-    #[inline]
-    pub(crate) fn buffered_error_stream(&mut self) -> &mut io::Writer {
-        self.buffered_error_stream_backing.new_interface()
-    }
-    #[inline]
-    pub(crate) fn stream(&mut self) -> &mut io::Writer {
-        self.stream_backing.new_interface()
-    }
-    #[inline]
-    pub(crate) fn error_stream(&mut self) -> &mut io::Writer {
-        self.error_stream_backing.new_interface()
+    /// The thread's slot before `init`: what is written is dropped instead of going to fd 0.
+    const fn new() -> Self {
+        Self {
+            buffered_stream: io::WriterStorage::new(Fd::INVALID),
+            buffered_error_stream: io::WriterStorage::new(Fd::INVALID),
+            stream: io::WriterStorage::new(Fd::INVALID),
+            error_stream: io::WriterStorage::new(Fd::INVALID),
+        }
     }
 
-    // The out-param shape is load-bearing: `out` is the pre-allocated
-    // thread_local slot, and the adapters built below capture raw pointers
-    // into `out.stdout_buffer`/`out.stderr_buffer`. Returning `Self` by value
-    // would move the struct after those pointers were captured and dangle them.
-    pub(crate) fn init(out: &mut Source, stream: StreamType, err_stream: StreamType) {
+    #[inline]
+    fn get() -> &'static Source {
+        // SAFETY: a `#[thread_local]` is never dropped and lasts as long as its thread, which the
+        // reference cannot leave: `Source` is not `Sync`.
+        unsafe { &*core::ptr::from_ref(&SOURCE) }
+    }
+
+    fn init(stream: StreamType, err_stream: StreamType) {
         if crate::env::IS_DEBUG && bun_alloc::USE_MIMALLOC && !SOURCE_SET.get() {
-            bun_alloc::mimalloc::mi_option_set(bun_alloc::mimalloc::Option::show_errors, 1);
+            bun_alloc::mimalloc::Opt::ShowErrors.set(1);
         }
         SOURCE_SET.set(true);
 
-        out.raw_stream = stream;
-        out.raw_error_stream = err_stream;
-        // stdout_buffer / stderr_buffer left uninitialized (overwritten by adapter writes)
-
-        // Construct the backings directly and expose accessors instead of
-        // storing interior pointers.
-        out.buffered_stream_backing = out
-            .raw_stream
-            .quiet_writer()
-            .adapt_to_new_api(&mut out.stdout_buffer);
-        out.buffered_error_stream_backing = out
-            .raw_error_stream
-            .quiet_writer()
-            .adapt_to_new_api(&mut out.stderr_buffer);
-
-        out.stream_backing = out.raw_stream.quiet_writer().adapt_to_new_api(&mut []);
-        out.error_stream_backing = out
-            .raw_error_stream
-            .quiet_writer()
-            .adapt_to_new_api(&mut []);
+        let source = Source::get();
+        source.buffered_stream.reset(stream.fd());
+        source.buffered_error_stream.reset(err_stream.fd());
+        source.stream.reset(stream.fd());
+        source.error_stream.reset(err_stream.fd());
     }
 
     pub fn configure_thread() {
@@ -349,10 +186,10 @@ impl Source {
             return;
         }
         debug_assert!(STDOUT_STREAM_SET.load(Ordering::Relaxed));
-        // SAFETY: STDOUT_STREAM/STDERR_STREAM are write-once before any thread calls this.
-        SOURCE.with_borrow_mut(|s| unsafe {
-            Source::init(s, STDOUT_STREAM.read(), STDERR_STREAM.read())
-        });
+        Source::init(
+            File(Fd(STDOUT_STREAM.load(Ordering::Relaxed))),
+            File(Fd(STDERR_STREAM.load(Ordering::Relaxed))),
+        );
         crate::StackCheck::configure_thread();
     }
 
@@ -377,10 +214,10 @@ impl Source {
             return;
         }
         debug_assert!(STDOUT_STREAM_SET.load(Ordering::Relaxed));
-        // SAFETY: STDOUT_STREAM/STDERR_STREAM are write-once before any thread calls this.
-        SOURCE.with_borrow_mut(|s| unsafe {
-            Source::init(s, STDOUT_STREAM.read(), STDERR_STREAM.read())
-        });
+        Source::init(
+            File(Fd(STDOUT_STREAM.load(Ordering::Relaxed))),
+            File(Fd(STDERR_STREAM.load(Ordering::Relaxed))),
+        );
         // Intentionally NOT calling `crate::StackCheck::configure_thread()`.
     }
 
@@ -419,7 +256,7 @@ impl Source {
     }
 
     pub(crate) fn set_init(stdout: StreamType, stderr: StreamType) {
-        SOURCE.with_borrow_mut(|s| Source::init(s, stdout, stderr));
+        Source::init(stdout, stderr);
 
         SOURCE_SET.set(true);
         if !STDOUT_STREAM_SET.load(Ordering::Relaxed) {
@@ -450,11 +287,8 @@ impl Source {
                     .store(enable_color.unwrap_or(is_stderr_tty), Ordering::Relaxed);
             }
 
-            // SAFETY: write-once init guarded by STDOUT_STREAM_SET above.
-            unsafe {
-                STDOUT_STREAM.write(stdout);
-                STDERR_STREAM.write(stderr);
-            }
+            STDOUT_STREAM.store(stdout.0.0, Ordering::Relaxed);
+            STDERR_STREAM.store(stderr.0.0, Ordering::Relaxed);
         }
     }
 }
@@ -467,18 +301,7 @@ pub mod windows_stdio {
     // MOVE_DOWN: bun_sys::windows → crate::windows_sys (T0 leaf shim).
     use crate::windows_sys as w;
     use crate::windows_sys::kernel32 as c;
-
-    // `HANDLE` is an opaque kernel handle (kernel32 validates and returns 0 on
-    // a non-console handle); `&mut DWORD` is ABI-identical to `LPDWORD` (thin
-    // non-null pointer). The reference type encodes the only pointer-validity
-    // precondition, so `safe fn` discharges the link-time proof. (`c::Get/Set
-    // ConsoleMode` from `bun_windows_sys` still take `*mut DWORD`; redeclared
-    // locally so the startup/restore paths below are plain calls.)
-    #[link(name = "kernel32")]
-    unsafe extern "system" {
-        safe fn GetConsoleMode(hConsoleHandle: w::HANDLE, lpMode: &mut w::DWORD) -> w::BOOL;
-        safe fn SetConsoleMode(hConsoleHandle: w::HANDLE, dwMode: w::DWORD) -> w::BOOL;
-    }
+    use c::{GetConsoleMode, SetConsoleMode};
 
     /// At program start, we snapshot the console modes of standard in, out, and err
     /// so that we can restore them at program exit if they change. Restoration is
@@ -497,17 +320,15 @@ pub mod windows_stdio {
         restore();
     }
 
-    pub(crate) fn restore() {
-        // SAFETY: PEB access is sound on Windows; handles are valid for process
-        // lifetime. `peb()` returns a raw pointer because the OS/CRT mutate the
-        // PEB out-of-band (`SetStdHandle`, …), so we must not materialize a
-        // long-lived `&` — read the handle fields through raw-pointer deref.
-        let (stdin, stdout, stderr) = unsafe {
-            let pp = (*w::peb()).ProcessParameters;
-            ((*pp).hStdInput, (*pp).hStdOutput, (*pp).hStdError)
-        };
+    pub fn restore_stdin_mode() {
+        if let Some([Some(mode), ..]) = CONSOLE_MODE.get() {
+            let _ = SetConsoleMode(Fd::stdin().native(), *mode);
+        }
+    }
 
-        let handles = [stdin, stdout, stderr];
+    pub(crate) fn restore() {
+        let pp = crate::fd::windows_process_parameters();
+        let handles = [pp.hStdInput, pp.hStdOutput, pp.hStdError];
         let modes = CONSOLE_MODE.get().copied().unwrap_or([None; 3]);
         for (mode, handle) in modes.iter().zip(handles.iter()) {
             if let Some(m) = *mode {
@@ -526,8 +347,6 @@ pub mod windows_stdio {
     }
 
     pub(crate) fn init() {
-        w::libuv::uv_disable_stdio_inheritance();
-
         let stdin = w::GetStdHandle(w::STD_INPUT_HANDLE).unwrap_or(w::INVALID_HANDLE_VALUE);
         let stdout = w::GetStdHandle(w::STD_OUTPUT_HANDLE).unwrap_or(w::INVALID_HANDLE_VALUE);
         let stderr = w::GetStdHandle(w::STD_ERROR_HANDLE).unwrap_or(w::INVALID_HANDLE_VALUE);
@@ -551,8 +370,6 @@ pub mod windows_stdio {
         } else {
             Fd::INVALID
         });
-        #[cfg(debug_assertions)]
-        fd_internals::WINDOWS_CACHED_FD_SET.store(true, Ordering::Relaxed);
 
         // SAFETY: BUFFERED_STDIN is a static initialized at startup before use.
         unsafe {
@@ -651,10 +468,7 @@ pub mod stdio {
     /// With one of these flags `bun run` and `bun test` compile the program and then replace this process with one that runs it (`exec_self`).
     #[cfg(any(target_os = "linux", target_os = "android"))]
     fn compiles_in_place(arg: &[u8]) -> bool {
-        matches!(
-            arg,
-            b"--aot" | b"--debug-aot" | b"--aot-log-type-mismatches"
-        )
+        matches!(arg, b"--aot" | b"--debug-aot")
     }
 
     pub fn init() {
@@ -674,7 +488,7 @@ pub mod stdio {
         Source::set_init(stdout, stderr);
 
         // `ENABLE_LOGS` gates every reader, but initialize under
-        // `debug_assertions` too so `SCOPED_FILE_WRITER` is never observed
+        // `debug_assertions` too so `SCOPED_FD` is never observed
         // zeroed if a `#[cfg(debug_assertions)]` path reaches it in
         // release-asan/release-assertions. Cheap (one static write).
         if cfg!(debug_assertions) || Environment::ENABLE_LOGS {
@@ -975,49 +789,34 @@ pub fn panic(args: fmt::Arguments<'_>) -> ! {
 
 pub fn raw_error_writer() -> StreamType {
     debug_assert!(SOURCE_SET.get());
-    SOURCE.with_borrow(|s| s.raw_error_stream)
+    File(Source::get().error_stream.fd())
 }
 
 // Possible perf follow-up: migrate callers of these unbuffered accessors to
 // the buffered writer.
-//
-// TODO: these accessors hand out a `&'static mut` to a thread-local
-// `Source` field, and callers only use it briefly. Returning `&'static mut`
-// is *unsound* if two are alive at once — a known-unsound shim until callers
-// migrate to `with_error_writer(|w| ..)`.
-//
-// `source_writer_escape` centralises the escape: one `unsafe` for all five
-// public `*_writer*()` accessors (nonnull-asref reduction: 5 sites → 1).
-#[inline]
-fn source_writer_escape(project: fn(&mut Source) -> &mut io::Writer) -> &'static mut io::Writer {
+pub fn error_writer() -> &'static io::Writer {
     debug_assert!(SOURCE_SET.get());
-    let p: *mut io::Writer = SOURCE.with_borrow_mut(|s| std::ptr::from_mut(project(s)));
-    // SAFETY: pointer escapes the RefCell borrow; the thread-local `Source`
-    // backing field has a stable address once `Source::init` has run, and the
-    // returned `&'static mut` is used briefly with no two live at once (see
-    // TODO above — known-unsound shim until callers migrate).
-    unsafe { &mut *p }
+    &Source::get().error_stream
 }
 
-pub fn error_writer() -> &'static mut io::Writer {
-    source_writer_escape(Source::error_stream)
-}
-
-pub fn error_writer_buffered() -> &'static mut io::Writer {
-    source_writer_escape(Source::buffered_error_stream)
+pub fn error_writer_buffered() -> &'static io::Writer {
+    debug_assert!(SOURCE_SET.get());
+    &Source::get().buffered_error_stream
 }
 
 pub fn raw_writer() -> StreamType {
     debug_assert!(SOURCE_SET.get());
-    SOURCE.with_borrow(|s| s.raw_stream)
+    File(Source::get().stream.fd())
 }
 
-pub fn writer() -> &'static mut io::Writer {
-    source_writer_escape(Source::stream)
+pub fn writer() -> &'static io::Writer {
+    debug_assert!(SOURCE_SET.get());
+    &Source::get().stream
 }
 
-pub fn writer_buffered() -> &'static mut io::Writer {
-    source_writer_escape(Source::buffered_stream)
+pub fn writer_buffered() -> &'static io::Writer {
+    debug_assert!(SOURCE_SET.get());
+    &Source::get().buffered_stream
 }
 
 pub fn reset_terminal() {
@@ -1026,29 +825,22 @@ pub fn reset_terminal() {
     if !stderr && !stdout {
         return;
     }
-    SOURCE.with_borrow_mut(|s| {
-        if stderr {
-            let _ = s.error_stream().write_all(b"\x1B[2J\x1B[3J\x1B[H");
-        } else {
-            let _ = s.stream().write_all(b"\x1B[2J\x1B[3J\x1B[H");
-        }
-    });
+    let writer = if stderr { error_writer() } else { writer() };
+    let _ = writer.write_all(b"\x1B[2J\x1B[3J\x1B[H");
 }
 
 pub fn reset_terminal_all() {
     // Reached from `reload_process`, which any thread may call. A thread that
-    // never ran `Source::configure_thread` has zeroed writers, not stdio.
+    // never ran `Source::configure_thread` has no file descriptors to write to.
     if !SOURCE_SET.get() {
         return;
     }
-    SOURCE.with_borrow_mut(|s| {
-        if ENABLE_ANSI_COLORS_STDERR.load(Ordering::Relaxed) {
-            let _ = s.error_stream().write_all(b"\x1B[2J\x1B[3J\x1B[H");
-        }
-        if ENABLE_ANSI_COLORS_STDOUT.load(Ordering::Relaxed) {
-            let _ = s.stream().write_all(b"\x1B[2J\x1B[3J\x1B[H");
-        }
-    });
+    if ENABLE_ANSI_COLORS_STDERR.load(Ordering::Relaxed) {
+        let _ = error_writer().write_all(b"\x1B[2J\x1B[3J\x1B[H");
+    }
+    if ENABLE_ANSI_COLORS_STDOUT.load(Ordering::Relaxed) {
+        let _ = writer().write_all(b"\x1B[2J\x1B[3J\x1B[H");
+    }
 }
 
 /// Write buffered stdout & stderr to the terminal.
@@ -1057,26 +849,8 @@ pub fn reset_terminal_all() {
 #[inline(never)]
 pub fn flush() {
     if Environment::IS_NATIVE && SOURCE_SET.get() {
-        // Same re-entrancy hazard as with_dest_writer: drop the RefCell borrow
-        // before calling into the writer so a flush triggered from inside a
-        // print (or vice-versa) doesn't BorrowMutError.
-        let (bs, bes): (*mut io::Writer, *mut io::Writer) = SOURCE.with_borrow_mut(|s| {
-            (
-                std::ptr::from_mut::<io::Writer>(s.buffered_stream()),
-                std::ptr::from_mut::<io::Writer>(s.buffered_error_stream()),
-            )
-        });
-        // SAFETY: see with_dest_writer — pointers target thread-local backing
-        // fields with stable addresses once Source::init has run. We call the
-        // vtable fn pointer directly with the raw `*mut` (no `&mut Writer`
-        // formed) so a re-entrant print/flush from inside the drain cannot
-        // alias an outstanding exclusive borrow.
-        unsafe {
-            let _ = ((*bs).flush)(bs);
-            let _ = ((*bes).flush)(bes);
-        }
-        // let _ = s.stream().flush();
-        // let _ = s.error_stream().flush();
+        let _ = writer_buffered().flush();
+        let _ = error_writer_buffered().flush();
     }
 }
 
@@ -1214,93 +988,29 @@ pub fn print_start_end_stdout(start: i128, end: i128) {
 // ──────────────────────────────────────────────────────────────────────────
 // Print routing
 //
-// `print` / `printError` / `pretty*` are called from thousands of sites with
-// distinct format strings. They used to be `noinline`, which forced
-// one ~400-byte function body per (fmt, args-type) pair — about 2,650 of them,
-// or ~1 MB of .text in release builds. The bodies were nearly identical: pick
-// buffered-vs-unbuffered writer, then `Writer.print(fmt, args)`.
-//
-// Now the public entry points are `inline` and bottom out in two non-generic
-// helpers (`destWriter`, `writeBytes`). The only per-call-site code is either
-// a `writeBytes` call (when `args` is empty — ~40% of sites) or one
-// `Writer.print` call. The buffering branch lives in `destWriter` so each
-// site formats once instead of twice.
+// `print_to` is inline and ends in `write_bytes` or `write_args`.
 // ──────────────────────────────────────────────────────────────────────────
 
-/// Pick the active writer for `dest`, honoring `enable_buffering`. Non-generic
-/// so the buffering branch isn't duplicated into every call site.
-///
-/// Hands `f` a **raw** `*mut io::Writer`, not a `&mut`. `f` may call into
-/// `write_fmt`, which evaluates user `Display` impls that can re-enter this
-/// module (e.g. `debug_warn` → `print_to`, or `flush()`). If we materialized a
-/// `&mut io::Writer` here, the re-entrant call would produce a second `&mut`
-/// aliasing the first while it is still live — UB. So this hands out a raw
-/// pointer with no exclusivity contract, and callers must route writes
-/// through the vtable fn pointers directly (see `write_fmt_raw`).
-#[inline(never)]
-fn with_dest_writer<R>(dest: Destination, f: impl FnOnce(*mut io::Writer) -> R) -> R {
-    debug_assert!(SOURCE_SET.get());
-    let buffering = ENABLE_BUFFERING.load(Ordering::Relaxed);
-    // Load the writer pointer and *drop the RefCell borrow* before invoking `f`;
-    // holding the `with_borrow_mut` guard across re-entry panics with BorrowMutError.
-    let w: *mut io::Writer = SOURCE.with_borrow_mut(|s| match dest {
-        Destination::Stdout => std::ptr::from_mut(if buffering {
-            s.buffered_stream()
-        } else {
-            s.stream()
-        }),
-        Destination::Stderr => std::ptr::from_mut(if buffering {
-            s.buffered_error_stream()
-        } else {
-            s.error_stream()
-        }),
-    });
-    // SAFETY: `w` points into a `QuietWriterAdapter` field of the thread-local
-    // `Source`, whose address is stable for the thread's lifetime once
-    // `Source::init` has run (asserted via SOURCE_SET above). These same raw
-    // pointers are handed out by `writer()`/`error_writer()`. This is the
-    // established pattern, not a lifetime extension of borrowed data.
-    // We pass the raw pointer through unchanged; `f` is responsible for not
-    // forming a `&mut` that outlives a single non-reentrant vtable call.
-    f(w)
-}
-
-/// Write `args` through a raw `*mut io::Writer` without ever forming a
-/// `&mut io::Writer`, so re-entrant writes from inside `Display` impls don't
-/// alias an outstanding exclusive borrow.
-///
-/// SAFETY: `w` must point to a live `io::Writer` for the duration of the call
-/// (guaranteed by `with_dest_writer`'s thread-local-stability invariant).
-unsafe fn write_fmt_raw(w: *mut io::Writer, args: fmt::Arguments<'_>) {
-    struct Raw(*mut io::Writer);
-    impl fmt::Write for Raw {
-        fn write_str(&mut self, s: &str) -> fmt::Result {
-            // SAFETY: `self.0` is the `w` passed to `write_fmt_raw`, valid per
-            // the caller's contract. We read the `write_all` vtable fn pointer
-            // via raw-pointer field projection (no intermediate `&`/`&mut`
-            // Writer) and call it with the raw `*mut` — any re-entrant write
-            // sees only another raw pointer, never an aliased `&mut`.
-            unsafe {
-                let f = (*self.0).write_all;
-                let _ = f(self.0, s.as_bytes());
-            }
-            Ok(())
-        }
+/// Pick the active writer for `dest`, honoring `enable_buffering`.
+fn dest_writer(dest: Destination) -> &'static io::Writer {
+    match (dest, ENABLE_BUFFERING.load(Ordering::Relaxed)) {
+        (Destination::Stdout, true) => writer_buffered(),
+        (Destination::Stdout, false) => writer(),
+        (Destination::Stderr, true) => error_writer_buffered(),
+        (Destination::Stderr, false) => error_writer(),
     }
-    let _ = fmt::Write::write_fmt(&mut Raw(w), args);
 }
 
 /// Single shared write path for pre-formatted bytes.
 #[inline(never)]
 fn write_bytes(dest: Destination, bytes: &[u8]) {
-    with_dest_writer(dest, |w| {
-        // SAFETY: `w` is valid per `with_dest_writer`; call the vtable fn
-        // directly with the raw pointer so no `&mut Writer` is formed.
-        unsafe {
-            let f = (*w).write_all;
-            let _ = f(w, bytes);
-        }
-    });
+    let _ = dest_writer(dest).write_all(bytes);
+}
+
+/// Single shared write path for what is still to be formatted.
+#[inline(never)]
+fn write_args(dest: Destination, args: fmt::Arguments<'_>) {
+    let _ = dest_writer(dest).print(args);
 }
 
 #[inline]
@@ -1318,12 +1028,7 @@ pub fn print_to(dest: Destination, args: fmt::Arguments<'_>) {
         return write_bytes(dest, s.as_bytes());
     }
     // There's not much we can do if this errors. Especially if it's something like BrokenPipe.
-    with_dest_writer(dest, |w| {
-        // SAFETY: `w` is valid per `with_dest_writer`; `write_fmt_raw` routes
-        // through the vtable without forming a `&mut Writer`, so `Display`
-        // impls that re-enter `print_to`/`flush` cannot alias.
-        unsafe { write_fmt_raw(w, args) };
-    });
+    write_args(dest, args);
 }
 
 /// Print to stdout, but only in debug builds.
@@ -1396,7 +1101,7 @@ impl ScopedLogger {
         let mut env_key = vec![0u8; key_len + 1]; // +1 NUL
         env_key[..prefix.len()].copy_from_slice(prefix);
         env_key[prefix.len()..key_len].copy_from_slice(tag);
-        let key = crate::ZStr::from_buf(&env_key, key_len);
+        let key = crate::ZStr::from_slice_with_nul(&env_key);
 
         if let Some(val) = crate::getenv_z_any_case(key) {
             self.really_disable.store(val == b"0", Ordering::Relaxed);
@@ -1471,9 +1176,9 @@ impl ScopedLogger {
         let mut line = scoped_debug_writer::LineBuffer::new();
         let _ = fmt::Write::write_fmt(&mut line, args);
 
-        let mut out = scoped_writer();
+        let fd = scoped_fd();
         let _lock = scoped_debug_writer::WRITE_LOCK.lock();
-        if !out.write_all(line.as_bytes()) {
+        if crate::__bun_sys_write_all_to_stdio(fd, line.as_bytes()).is_err() {
             // Write failure → disable scope.
             self.really_disable.store(true, Ordering::Relaxed);
         }
@@ -1554,7 +1259,7 @@ macro_rules! scoped_log {
 /// ```
 ///
 /// The two-arg form skips `declare_scope!` and just forwards to an existing
-/// `ScopedLogger` static (by path) — for hand-declared statics (keyword tagnames)
+/// `ScopedLogger` static (by path) — for hand-declared statics
 /// or scopes that live in another module.
 //
 // Nested-macro `$` escaping uses the "`$` token smuggle" so caller crates do
@@ -1619,48 +1324,8 @@ pub fn clear_to_end() {
 // </r> - reset
 // <r> - reset
 
-/// Lowercase lookup wrapper. The table
-/// itself lives in `bun_output_tags` (shared with the `pretty_fmt!` proc-macro
-/// so there is exactly one copy).
-pub mod color_map {
-    #[inline]
-    pub fn get(name: &[u8]) -> Option<&'static str> {
-        bun_output_tags::color_for_bytes(name)
-    }
-}
-
 pub use ansi::{BOLD, DIM, RESET};
 pub use bun_output_tags::{ansi, ansi_b};
-
-/// Write to stdout with `<tag>` color expansion.
-/// Function form: performs the `<tag>` → ANSI rewrite at runtime on the rendered
-/// payload (using stdout's colour state). Prefer the `pretty!` macro for literal
-/// templates so the rewrite happens at compile time.
-///
-/// `inline(always)`: with plain `#[inline]` the `<core::fmt::Arguments>`
-/// monomorphization materializes once in `bun_runtime` and every other crate's
-/// single startup-banner call jumps to that island, dragging a cold .text page
-/// into the install/no-op fault-around set. Forcing the body into each caller
-/// keeps it next to the call site (and the body is two calls — cheap).
-#[inline(always)]
-pub fn pretty(payload: impl PrettyFmtInput) {
-    let buf = payload.into_pretty_buf(enable_ansi_colors_stdout());
-    write_bytes(Destination::Stdout, &buf);
-}
-
-/// `bun.Output.prettyln(fmt, args)` — `pretty()` with a trailing newline.
-/// Function form: performs the `<tag>` → ANSI rewrite at runtime on the rendered
-/// payload and appends `\n` if the result does not already end in one.
-/// Prefer the `prettyln!` macro for literal templates.
-/// `inline(always)` for the same .text-layout reason as [`pretty`].
-#[inline(always)]
-pub fn prettyln(payload: impl PrettyFmtInput) {
-    let buf = payload.into_pretty_buf(enable_ansi_colors_stdout());
-    write_bytes(Destination::Stdout, &buf);
-    if buf.0.last() != Some(&b'\n') {
-        write_bytes(Destination::Stdout, b"\n");
-    }
-}
 
 /// Compile-time `<tag>` → ANSI escape rewriter.
 ///
@@ -1669,95 +1334,24 @@ pub fn prettyln(payload: impl PrettyFmtInput) {
 ///
 /// `pretty_fmt!("<red>{s}<r>", true)`  → `"\x1b[31m{}\x1b[0m"`
 /// `pretty_fmt!("<red>{s}<r>", false)` → `"{}"`
-///
-/// The reference algorithm is `pretty_fmt_runtime` below (the proc-macro is
-/// tested against it).
 pub use bun_core_macros::pretty_fmt;
 
-/// Input accepted by [`pretty_fmt`]: either a `&str`/`&[u8]` template or a
-/// pre-formatted `&fmt::Arguments<'_>` (which is first rendered to a string
-/// then `<tag>`-rewritten — used by `Custom Inspect`-style call sites that
-/// build the template via `format_args!`).
-pub trait PrettyFmtInput {
-    fn into_pretty_buf(self, is_enabled: bool) -> PrettyBuf;
-}
-impl PrettyFmtInput for &str {
-    #[inline]
-    fn into_pretty_buf(self, is_enabled: bool) -> PrettyBuf {
-        PrettyBuf(pretty_fmt_runtime(self.as_bytes(), is_enabled))
-    }
-}
-impl PrettyFmtInput for &[u8] {
-    #[inline]
-    fn into_pretty_buf(self, is_enabled: bool) -> PrettyBuf {
-        PrettyBuf(pretty_fmt_runtime(self, is_enabled))
-    }
-}
-impl PrettyFmtInput for &fmt::Arguments<'_> {
-    #[inline]
-    fn into_pretty_buf(self, is_enabled: bool) -> PrettyBuf {
-        // Render the `Arguments` first, then rewrite `<tag>` markers.
-        let rendered = std::format!("{}", self);
-        PrettyBuf(pretty_fmt_runtime(rendered.as_bytes(), is_enabled))
-    }
-}
-impl PrettyFmtInput for fmt::Arguments<'_> {
-    #[inline]
-    fn into_pretty_buf(self, is_enabled: bool) -> PrettyBuf {
-        (&self).into_pretty_buf(is_enabled)
-    }
-}
-
-/// `Output.prettyFmt` — runtime `<tag>` → ANSI rewrite. Const-generic
-/// `ENABLE_ANSI_COLORS` lets callers do
-/// `Output::pretty_fmt::<ENABLE_ANSI_COLORS>("…")`.
-///
-/// For a runtime bool (e.g. from `enable_ansi_colors_stderr()`), see
-/// [`pretty_fmt_rt`].
-#[inline]
-pub fn pretty_fmt<const ENABLE_ANSI_COLORS: bool>(input: impl PrettyFmtInput) -> PrettyBuf {
-    input.into_pretty_buf(ENABLE_ANSI_COLORS)
-}
-
-/// Runtime-bool form of [`pretty_fmt`] for call sites that don't have a
-/// const-generic colour flag (crash handler, dynamic templates).
-#[inline]
-pub fn pretty_fmt_rt(input: impl PrettyFmtInput, is_enabled: bool) -> PrettyBuf {
-    input.into_pretty_buf(is_enabled)
-}
-
-/// Owned ANSI-rewritten buffer; derefs to `[u8]` so it can be passed to
-/// `write_all(&buf)` directly, and implements `Display` so it can be used in
-/// `write!(w, "{}", pretty_fmt::<true>("…"))`.
-#[repr(transparent)]
-pub struct PrettyBuf(pub Vec<u8>);
-impl core::ops::Deref for PrettyBuf {
-    type Target = [u8];
-    #[inline]
-    fn deref(&self) -> &[u8] {
-        &self.0
-    }
-}
-impl AsRef<[u8]> for PrettyBuf {
-    #[inline]
-    fn as_ref(&self) -> &[u8] {
-        &self.0
-    }
-}
-impl AsRef<str> for PrettyBuf {
-    #[inline]
-    fn as_ref(&self) -> &str {
-        // SAFETY: contents are ANSI escape bytes (pure ASCII) interleaved with
-        // verbatim runs of a `&'static str` template — both UTF-8 by
-        // construction.
-        unsafe { core::str::from_utf8_unchecked(&self.0) }
-    }
-}
-impl fmt::Display for PrettyBuf {
-    #[inline]
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_ref())
-    }
+/// The colored or the plain expansion of [`pretty_fmt!`], as a `&'static str`. `stdout`, `stderr` or a `bool` says which.
+#[macro_export]
+macro_rules! pretty_str {
+    (stdout, $fmt:expr $(,)?) => {
+        $crate::pretty_str!($crate::output::enable_ansi_colors_stdout(), $fmt)
+    };
+    (stderr, $fmt:expr $(,)?) => {
+        $crate::pretty_str!($crate::output::enable_ansi_colors_stderr(), $fmt)
+    };
+    ($colors:expr, $fmt:expr $(,)?) => {
+        if $colors {
+            $crate::pretty_fmt!($fmt, true)
+        } else {
+            $crate::pretty_fmt!($fmt, false)
+        }
+    };
 }
 
 // ── FmtTuple ──────────────────────────────────────────────────────────────
@@ -1833,12 +1427,8 @@ impl_fmt_tuple!(0 A, 1 B, 2 C, 3 D, 4 E, 5 F, 6 G, 7 H);
 /// Substitute `{}` / `{s}` / `{d}` / `{any}` / `{f}` placeholders in `template`
 /// with successive entries from `args`. `{{` / `}}` are emitted as literal
 /// braces. The spec inside any other `{...}` is ignored.
-fn substitute_template(
-    template: &[u8],
-    args: &dyn FmtTuple,
-    f: &mut dyn fmt::Write,
-) -> fmt::Result {
-    let t = template;
+fn substitute_template(template: &str, args: &dyn FmtTuple, f: &mut dyn fmt::Write) -> fmt::Result {
+    let t = template.as_bytes();
     let mut i = 0usize;
     let mut argi = 0usize;
     while i < t.len() {
@@ -1875,129 +1465,25 @@ fn substitute_template(
             i += 2;
             continue;
         }
-        // Literal run: copy raw bytes verbatim up to the next brace, no UTF-8
-        // processing. Templates are not required to be valid UTF-8; the bytes
-        // pass through to the sink unchanged.
         let mut j = i + 1;
         while j < t.len() && t[j] != b'{' && t[j] != b'}' {
             j += 1;
         }
-        let run = &t[i..j];
-        // SAFETY: not actually guaranteed — templates may contain non-UTF-8
-        // bytes and we deliberately pass them through unvalidated, accepting
-        // the technically-invalid `&str`. Every sink below this Display impl
-        // forwards `write_str` bytes untouched, so the bytes reach the fd
-        // verbatim; do not add a UTF-8-inspecting sink to this path.
-        f.write_str(unsafe { std::str::from_utf8_unchecked(run) })?;
+        f.write_str(&template[i..j])?;
         i = j;
     }
     Ok(())
 }
 
 /// `Display` adapter pairing a runtime template with a [`FmtTuple`].
-pub struct TemplateDisplay<'a> {
-    template: Vec<u8>,
+struct TemplateDisplay<'a> {
+    template: &'a str,
     args: &'a dyn FmtTuple,
 }
 impl fmt::Display for TemplateDisplay<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        substitute_template(&self.template, self.args, f)
+        substitute_template(self.template, self.args, f)
     }
-}
-
-/// Runtime `<tag>` → ANSI rewrite *with* a positional-argument tuple
-/// substituted at each `{}` / `{s}` / `{d}` placeholder. Returns a `Display`
-/// impl so callers can `write!(w, "{}", pretty_fmt_args(fmt, true, &(a, b)))`.
-///
-/// Port of `Output.prettyFmt` + `print` fused for the dynamic-template case
-/// (crash_handler builds the template at runtime).
-pub(crate) fn pretty_fmt_args<'a>(
-    fmt: &str,
-    is_enabled: bool,
-    args: &'a dyn FmtTuple,
-) -> TemplateDisplay<'a> {
-    TemplateDisplay {
-        template: pretty_fmt_runtime(fmt.as_bytes(), is_enabled),
-        args,
-    }
-}
-
-/// Runtime `<tag>` → ANSI rewriter, used for testing the proc-macro and for
-/// the rare dynamic case.
-///
-/// Colour table lives in `bun_output_tags`; the state machine is kept duplicated
-/// vs `bun_core_macros::rewrite` because the two intentionally diverge in the
-/// `{` arm (proc-macro rewrites specs `{s}`→`{}`; this side copies braces
-/// verbatim) and on unknown tags (proc-macro errors; this side emits `""`).
-pub fn pretty_fmt_runtime(fmt: &[u8], is_enabled: bool) -> Vec<u8> {
-    let mut out = Vec::with_capacity(fmt.len() * 4);
-    let mut i = 0usize;
-    while i < fmt.len() {
-        match fmt[i] {
-            b'\\' => {
-                i += 1;
-                if i < fmt.len() {
-                    match fmt[i] {
-                        b'<' | b'>' => {
-                            out.push(fmt[i]);
-                            i += 1;
-                        }
-                        _ => {
-                            out.push(b'\\');
-                            out.push(fmt[i]);
-                            i += 1;
-                        }
-                    }
-                }
-            }
-            b'>' => {
-                i += 1;
-            }
-            b'{' => {
-                while i < fmt.len() && fmt[i] != b'}' {
-                    out.push(fmt[i]);
-                    i += 1;
-                }
-            }
-            b'<' => {
-                i += 1;
-                let mut is_reset = i < fmt.len() && fmt[i] == b'/';
-                if is_reset {
-                    i += 1;
-                }
-                let start = i;
-                while i < fmt.len() && fmt[i] != b'>' {
-                    i += 1;
-                }
-                let color_name = &fmt[start..i];
-                let color_str: &str = 'picker: {
-                    if let Some(lit) = color_map::get(color_name) {
-                        break 'picker lit;
-                    } else if color_name == b"r" {
-                        is_reset = true;
-                        break 'picker "";
-                    } else {
-                        // Unknown tag: the `pretty_fmt!` proc-macro rejects
-                        // this at its call sites; this runtime path drops the
-                        // tag.
-                        break 'picker "";
-                    }
-                };
-                if is_enabled {
-                    out.extend_from_slice(if is_reset {
-                        RESET.as_bytes()
-                    } else {
-                        color_str.as_bytes()
-                    });
-                }
-            }
-            _ => {
-                out.push(fmt[i]);
-                i += 1;
-            }
-        }
-    }
-    out
 }
 
 #[doc(hidden)]
@@ -2028,12 +1514,9 @@ pub const fn _needs_nl(fmt: &str) -> &'static str {
 #[doc(hidden)]
 #[inline]
 pub fn _scoped_use_ansi() -> bool {
-    ENABLE_ANSI_COLORS_STDOUT.load(Ordering::Relaxed) && SOURCE_SET.get() && {
-        // SAFETY: `SCOPED_FILE_WRITER` is `QuietWriter::ZEROED` until startup
-        // init; `QuietWriter` is Copy POD so reading it is always sound.
-        let sw = unsafe { scoped_debug_writer::SCOPED_FILE_WRITER.read() };
-        sw.context_handle() == raw_writer().handle()
-    }
+    ENABLE_ANSI_COLORS_STDOUT.load(Ordering::Relaxed)
+        && SOURCE_SET.get()
+        && Fd(scoped_debug_writer::SCOPED_FD.load(Ordering::Relaxed)) == raw_writer().handle()
 }
 
 /// Internal: bind each `$arg` exactly once into a `match` tuple, then dispatch
@@ -2367,7 +1850,8 @@ macro_rules! debug_warn {
 /// Accepts anything
 /// implementing `ErrName` (impl'd for `&[u8]`, `&str`, `bun_core::Error`, `bun_sys::Error`,
 /// and any `#[derive(strum::IntoStaticStr)]` enum).
-// Literal tags go through the same runtime rendering as everything else.
+///
+/// `fmt` is not searched for `<tag>` markup. Pass `pretty_str!(stderr, "..")` for color.
 //
 // By-value `error_name` is intentional: callers pass `"EACCES"` / `b"tag"` /
 // `bun_core::Error` (Copy) and `bun_sys::Error` (non-Copy, consumed). Taking
@@ -2383,8 +1867,8 @@ pub fn err(error_name: impl ErrName, fmt: &str, args: impl FmtTuple) {
 #[inline(never)]
 fn err_erased(error_name: &dyn ErrName, fmt: &str, args: &dyn FmtTuple) {
     // Rendered into a `{}` arg: strip a trailing \n, pretty_errorln! adds exactly one.
-    let fmt = fmt.strip_suffix('\n').unwrap_or(fmt);
-    let body = &pretty_fmt_args(fmt, enable_ansi_colors_stderr(), args);
+    let template = fmt.strip_suffix('\n').unwrap_or(fmt);
+    let body = &TemplateDisplay { template, args };
 
     if let Some(e) = error_name.as_sys_err_info() {
         // MOVE_DOWN: bun_sys::coreutils_error_map → bun_core (move-in pass).
@@ -2424,7 +1908,7 @@ pub fn err_tag(tag: &str, body: core::fmt::Arguments<'_>) {
 }
 
 /// `Output.errGeneric` — function form. `<red>error<r>:` prefix to stderr with
-/// a `<tag>`-rewritten template + positional args.
+/// a template + positional args, as in [`err`].
 #[allow(clippy::needless_pass_by_value)] // by-value for call-site ergonomics, as `err`
 #[inline]
 pub fn err_generic(fmt: &str, args: impl FmtTuple) {
@@ -2433,10 +1917,10 @@ pub fn err_generic(fmt: &str, args: impl FmtTuple) {
 
 #[inline(never)]
 fn err_generic_erased(fmt: &str, args: &dyn FmtTuple) {
-    let fmt = fmt.strip_suffix('\n').unwrap_or(fmt);
+    let template = fmt.strip_suffix('\n').unwrap_or(fmt);
     pretty_errorln!(
         "<r><red>error<r><d>:<r> {}",
-        pretty_fmt_args(fmt, enable_ansi_colors_stderr(), args),
+        TemplateDisplay { template, args },
     );
 }
 
@@ -2485,8 +1969,8 @@ impl ErrName for crate::CrateError {
 pub mod scoped_debug_writer {
     use super::*;
 
-    pub(crate) static SCOPED_FILE_WRITER: crate::RacyCell<QuietWriter> =
-        crate::RacyCell::new(QuietWriter::ZEROED);
+    /// Written once in `stdio::init`, before other threads start, so `Relaxed` suffices.
+    pub(crate) static SCOPED_FD: AtomicFd = AtomicFd::new(0);
 
     /// Every scope writes to the same fd. Held across the `write(2)` loop of
     /// one line so a short write cannot let another thread's line in.
@@ -2564,29 +2048,18 @@ pub fn disable_scoped_debug_writer() {
     scoped_debug_writer::DISABLE_INSIDE_LOG.set(scoped_debug_writer::DISABLE_INSIDE_LOG.get() + 1);
 }
 
-unsafe extern "C" {
-    /// No preconditions; returns the calling process's PID.
-    safe fn getpid() -> c_int;
-}
-
 fn init_scoped_debug_writer_at_startup() {
     debug_assert!(SOURCE_SET.get());
 
     if let Some(path) = env_var::BUN_DEBUG.get() {
         if !path.is_empty() && path != b"0" && path != b"false" {
-            // MOVE_DOWN: bun_paths::dirname → bun_core (bundled with SEP/PathBuffer move-in).
-            if let Some(dir) = crate::dirname(path) {
-                let _ = output_sink().make_path(Fd::cwd(), dir);
-            }
-
-            // do not use libuv through this code path, since it might not be initialized yet.
             use std::io::Write as _;
             let mut pid = Vec::new();
-            write!(&mut pid, "{}", getpid()).expect("failed to allocate path");
+            write!(&mut pid, "{}", crate::ffi::getpid()).expect("failed to allocate path");
 
             let path_fmt = strings::replace_owned(path, b"{pid}", &pid);
 
-            let fd: Fd = match output_sink().create_file(Fd::cwd(), &path_fmt) {
+            let fd: Fd = match crate::__bun_sys_create_file(Fd::cwd(), &path_fmt) {
                 Ok(fd) => fd,
                 Err(open_err) => panic(format_args!(
                     "Failed to open file for debug output: {} ({})",
@@ -2594,33 +2067,24 @@ fn init_scoped_debug_writer_at_startup() {
                     bstr::BStr::new(path),
                 )),
             };
-            // SAFETY: single-threaded startup.
-            unsafe {
-                scoped_debug_writer::SCOPED_FILE_WRITER
-                    .write(output_sink().quiet_writer_from_fd(fd));
-            }
+            scoped_debug_writer::SCOPED_FD.store(fd.0, Ordering::Relaxed);
             return;
         }
     }
 
-    // SAFETY: single-threaded startup.
-    unsafe {
-        scoped_debug_writer::SCOPED_FILE_WRITER
-            .write(output_sink().quiet_writer_from_fd(SOURCE.with_borrow(|s| s.raw_stream).0));
-    }
+    scoped_debug_writer::SCOPED_FD.store(Source::get().stream.fd().0, Ordering::Relaxed);
 }
 
-fn scoped_writer() -> QuietWriter {
+fn scoped_fd() -> Fd {
     // All callers are already gated on `Environment::ENABLE_LOGS`; this is a
     // Debug-build self-check (release-asan/release-assertions enable
     // `debug_assertions` with `ENABLE_LOGS == false`, so keying on
     // `debug_assertions` would turn it into a guaranteed abort there).
     #[cfg(bun_debug)]
     if !Environment::ENABLE_LOGS {
-        unreachable!("scopedWriter() should only be called in debug mode");
+        unreachable!("scoped_fd() should only be called in debug mode");
     }
-    // SAFETY: initialized in init_scoped_debug_writer_at_startup; QuietWriter is Copy POD.
-    unsafe { scoped_debug_writer::SCOPED_FILE_WRITER.read() }
+    Fd(scoped_debug_writer::SCOPED_FD.load(Ordering::Relaxed))
 }
 
 /// Print a red error message with "error: " as the prefix. For custom prefixes see `err()`
@@ -2643,7 +2107,7 @@ pub fn err_fmt(formatter: impl fmt::Display) {
 // Stdin readers (CYCLEBREAK §Dispatch cold path)
 //
 // The concrete `File.Reader` lives in bun_sys; bun_core routes
-// the underlying `read(2)` through the [`OutputSinkVTable::read`] slot so the
+// the underlying `read(2)` through `__bun_sys_read` so the
 // `prompt`/`init`/`publish` callers can read stdin without naming bun_sys.
 // ──────────────────────────────────────────────────────────────────────────
 
@@ -2696,7 +2160,7 @@ impl BufferedStdin {
             let remaining = dest.len() - written;
             if remaining >= self.buf.len() {
                 // Large dest tail: bypass the buffer.
-                let n = output_sink().read(self.fd, &mut dest[written..])?;
+                let n = crate::__bun_sys_read(self.fd, &mut dest[written..])?;
                 if n == 0 {
                     return Ok(written);
                 }
@@ -2706,7 +2170,7 @@ impl BufferedStdin {
                 }
                 continue;
             }
-            self.end = output_sink().read(self.fd, &mut self.buf)?;
+            self.end = crate::__bun_sys_read(self.fd, &mut self.buf)?;
             self.start = 0;
             if self.end == 0 {
                 return Ok(written);
@@ -2762,7 +2226,7 @@ impl StdinReader {
     #[inline]
     pub fn take_byte(&mut self) -> crate::CrateResult<u8> {
         let mut one = [0u8; 1];
-        match output_sink().read(self.fd, &mut one)? {
+        match crate::__bun_sys_read(self.fd, &mut one)? {
             0 => Err(crate::CrateError::EndOfStream),
             _ => Ok(one[0]),
         }
@@ -2781,8 +2245,7 @@ pub fn stdin_reader() -> StdinReader {
 ///
 /// Returns `*mut` (not `&'static mut`) to avoid handing out two live aliasing
 /// `&mut` to the same static (PORTING.md §Forbidden); callers materialise the
-/// `&mut` at the use site. Matches the other self-ref escapes in this module
-/// (`writer()`, `error_writer()`, …).
+/// `&mut` at the use site.
 ///
 /// SAFETY: the static is single-threaded by construction (only ever touched
 /// from the main JS/CLI thread while blocked on user input).
@@ -2816,21 +2279,18 @@ pub const SYNCHRONIZED_END: &str = "\x1b[?2026l";
 
 /// https://gist.github.com/christianparpart/d8a62cc1ab659194337d73e399004036
 pub fn synchronized() -> Synchronized {
-    Synchronized::begin()
+    #[cfg(unix)]
+    {
+        print(format_args!("{}", SYNCHRONIZED_START));
+    }
+    Synchronized(())
 }
 
-pub struct Synchronized;
+#[must_use]
+pub struct Synchronized(());
 
-impl Synchronized {
-    pub(crate) fn begin() -> Synchronized {
-        #[cfg(unix)]
-        {
-            print(format_args!("{}", SYNCHRONIZED_START));
-        }
-        Synchronized
-    }
-
-    pub fn end(self) {
+impl Drop for Synchronized {
+    fn drop(&mut self) {
         #[cfg(unix)]
         {
             print(format_args!("{}", SYNCHRONIZED_END));
@@ -2910,10 +2370,8 @@ mod output_macro_tests {
 
 #[cfg(test)]
 mod pretty_fmt_tests {
-    //! Parity checks between the `pretty_fmt!` proc-macro (compile-time) and
-    //! `pretty_fmt_runtime`. Guards against the
-    //! macro leaking raw `<r>`/`<b>` markup into help text.
-    use super::{RESET, pretty_fmt_runtime};
+    //! Guards against `pretty_fmt!` leaking raw `<r>`/`<b>` markup into help text.
+    use super::{RESET, TemplateDisplay};
     use bun_core_macros::pretty_fmt;
 
     #[test]
@@ -2969,17 +2427,17 @@ mod pretty_fmt_tests {
     }
 
     #[test]
-    fn pretty_fmt_args_preserves_multibyte_utf8() {
-        let s = format!(
-            "{}",
-            super::pretty_fmt_args("<r><cyan>↑<r> {s} →<r> {s}\n", false, &("a", "b"))
-        );
-        assert_eq!(s, "↑ a → b\n");
-        let s = format!(
-            "{}",
-            super::pretty_fmt_args("<cyan>↑<r> {s} →<r>", true, &("a",))
-        );
-        assert_eq!(s, "\x1b[36m↑\x1b[0m a →\x1b[0m");
+    fn a_template_preserves_multibyte_utf8() {
+        let render = |colors: bool| {
+            let template = crate::pretty_str!(colors, "<cyan>↑<r> {s} →<r> {s}");
+            TemplateDisplay {
+                template,
+                args: &("a", "<b>"),
+            }
+            .to_string()
+        };
+        assert_eq!(render(false), "↑ a → <b>");
+        assert_eq!(render(true), "\x1b[36m↑\x1b[0m a →\x1b[0m <b>");
     }
 
     #[test]
@@ -2999,34 +2457,6 @@ mod pretty_fmt_tests {
         assert_eq!(
             OFF,
             "Bun is a fast JavaScript runtime, package manager, bundler, and test runner. ({})\n",
-        );
-    }
-
-    #[test]
-    fn macro_matches_runtime() {
-        // Spot-check macro output against the runtime reference for the
-        // help-text shapes that matter.
-        macro_rules! check {
-            ($s:literal) => {{
-                assert_eq!(
-                    pretty_fmt!($s, true).as_bytes(),
-                    pretty_fmt_runtime($s.as_bytes(), true).as_slice(),
-                    "enabled mismatch for {:?}",
-                    $s,
-                );
-                assert_eq!(
-                    pretty_fmt!($s, false).as_bytes(),
-                    pretty_fmt_runtime($s.as_bytes(), false).as_slice(),
-                    "disabled mismatch for {:?}",
-                    $s,
-                );
-            }};
-        }
-        check!("<b>Usage<r>: <b><green>bun init<r> <cyan>[flags]<r> <blue>[\\<folder\\>]<r>\n");
-        check!("<r><d>[<b>{d:>.2}ms<r><d>]<r>");
-        check!("<r><red>error<r><d>:<r> ");
-        check!(
-            "  <b><blue>link<r>      <d>[\\<package\\>]<r>          Register or link a local npm package\n"
         );
     }
 }

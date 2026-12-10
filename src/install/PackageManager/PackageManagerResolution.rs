@@ -73,9 +73,7 @@ impl PackageManager {
 
     pub(crate) fn assign_resolution(&mut self, dependency_id: DependencyID, package_id: PackageID) {
         // reshaped for borrowck — capture lengths before mutable borrows.
-        debug_assert!(
-            (dependency_id as usize) < self.lockfile.buffers.resolutions.as_slice().len()
-        );
+        debug_assert!((dependency_id as usize) < self.lockfile.buffers.resolutions.len());
         debug_assert!((package_id as usize) < self.lockfile.packages.len());
         // debug_assert!(self.lockfile.buffers.resolutions.as_slice()[dependency_id as usize] == invalid_package_id);
         self.lockfile.take_refreshing(dependency_id);
@@ -97,9 +95,7 @@ impl PackageManager {
         package_id: PackageID,
     ) {
         // reshaped for borrowck — capture lengths before mutable borrows.
-        debug_assert!(
-            (dependency_id as usize) < self.lockfile.buffers.resolutions.as_slice().len()
-        );
+        debug_assert!((dependency_id as usize) < self.lockfile.buffers.resolutions.len());
         debug_assert!((package_id as usize) < self.lockfile.packages.len());
         debug_assert!(
             self.lockfile.buffers.resolutions.as_slice()[dependency_id as usize]
@@ -161,13 +157,15 @@ impl PackageManager {
                         Output::flush();
                     }
                     // A row whose entry exists failed on the entry's version, not on the catalog.
-                    let missing_entry = failed_dep.version.tag == dependency::Tag::Catalog
-                        && lockfile
-                            .catalogs
-                            .get_ref(string_buf, *failed_dep.version.catalog(), failed_dep.name)
-                            .is_none();
-                    if missing_entry && root_has_workspaces.is_none() {
-                        let log = self.log_mut();
+                    let missing_from = match &failed_dep.version.value {
+                        dependency::Value::Catalog(catalog) => (lockfile.catalogs)
+                            .get_ref(string_buf, *catalog, failed_dep.name)
+                            .is_none()
+                            .then_some(catalog),
+                        _ => None,
+                    };
+                    if missing_from.is_some() && root_has_workspaces.is_none() {
+                        let log = self.log;
                         root_has_workspaces = Some(
                             match self.workspace_package_json_cache.get_with_path(
                                 log,
@@ -181,7 +179,9 @@ impl PackageManager {
                             },
                         );
                     }
-                    if missing_entry && root_has_workspaces == Some(true) {
+                    if let Some(catalog) = missing_from
+                        && root_has_workspaces == Some(true)
+                    {
                         // `bun add --catalog` refuses the name of the root and of a workspace.
                         let can_add = failed_dep.name_hash
                             != lockfile.packages.items_name_hash()[0]
@@ -189,7 +189,7 @@ impl PackageManager {
                         let name = bstr::BStr::new(failed_dep.name.slice(string_buf));
                         let literal =
                             bun_core::fmt::for_terminal(failed_dep.version.literal.fmt(string_buf));
-                        let catalog_name = failed_dep.version.catalog().slice(string_buf);
+                        let catalog_name = catalog.slice(string_buf);
                         let is_default = catalog_name.is_empty() || catalog_name == b"default";
                         let catalog_exists = is_default
                             || lockfile
@@ -200,7 +200,10 @@ impl PackageManager {
                                 .any(|k| k.slice(string_buf) == catalog_name);
                         if !catalog_exists {
                             Output::err_generic(
-                                "<b>{}@{}<r>: there is no catalog named \"{}\" in the root package.json",
+                                bun_core::pretty_str!(
+                                    stderr,
+                                    "<b>{}@{}<r>: there is no catalog named \"{}\" in the root package.json"
+                                ),
                                 (
                                     name,
                                     literal,
@@ -208,13 +211,16 @@ impl PackageManager {
                                 ),
                             );
                         } else if is_default {
-                            Output::err_generic("<b>{}@{}<r> not in catalog", (name, literal));
+                            Output::err_generic(
+                                bun_core::pretty_str!(stderr, "<b>{}@{}<r> not in catalog"),
+                                (name, literal),
+                            );
                             if can_add {
                                 bun_core::pretty_errorln!("  bun add --catalog {}", name);
                             }
                         } else {
                             Output::err_generic(
-                                "<b>{}@{}<r> not in catalog \"{}\"",
+                                bun_core::pretty_str!(stderr, "<b>{}@{}<r> not in catalog \"{}\""),
                                 (name, literal, bstr::BStr::new(catalog_name)),
                             );
                             if can_add {
@@ -229,18 +235,20 @@ impl PackageManager {
                         || strings::eql_long(
                             failed_dep.name.slice(string_buf),
                             failed_dep.version.literal.slice(string_buf),
-                            true,
                         )
                     {
                         Output::err_generic(
-                            "<b>{}<r><d> failed to resolve<r>",
+                            bun_core::pretty_str!(stderr, "<b>{}<r><d> failed to resolve<r>"),
                             (bun_core::fmt::for_terminal(
                                 failed_dep.version.literal.fmt(string_buf),
                             ),),
                         );
                     } else {
                         Output::err_generic(
-                            "<b>{}<r><d>@<b>{}<r><d> failed to resolve<r>",
+                            bun_core::pretty_str!(
+                                stderr,
+                                "<b>{}<r><d>@<b>{}<r><d> failed to resolve<r>"
+                            ),
                             (
                                 bun_core::fmt::for_terminal(bstr::BStr::new(
                                     failed_dep.name.slice(string_buf),

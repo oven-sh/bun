@@ -1,15 +1,18 @@
 /**
- * `--webkit=local` (scripts/build/deps/webkit.ts): a WebKit checkout compiled in bun's own ninja graph, described from
+ * `--webkit=local` (scripts/build/deps/webkit.ts): a WebKit checkout compiled in bun's own graph, described from
  * the checkout's own file lists. CI links the prebuilt WebKit, so nothing else exercises this. Configure-time only: no
- * compiler or ninja runs, and the "checkout" is a few files with the shape of WebKit's.
+ * compiler runs, and the "checkout" is a few files with the shape of WebKit's.
  */
 import { describe, expect, test } from "bun:test";
 import { isWindows, tempDir } from "harness";
-import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
-import { join, relative, resolve } from "node:path";
+import { appendFileSync, mkdirSync, readdirSync, writeFileSync } from "node:fs";
+import { basename, dirname, join, relative, resolve } from "node:path";
 
+import { generateBuildOptionsRs } from "../../scripts/build/buildOptionsRs.ts";
 import { cxx } from "../../scripts/build/compile.ts";
 import { resolveConfig, type Config, type PartialConfig, type Toolchain } from "../../scripts/build/config.ts";
+import { allDeps } from "../../scripts/build/deps/index.ts";
+import { lsqpack } from "../../scripts/build/deps/lsqpack.ts";
 import {
   jscPrograms,
   prebuiltHasProgramObjects,
@@ -17,13 +20,16 @@ import {
   webkitAotFile,
   webkitEngineSources,
   webkitJSCPath,
+  webkitSha256Sums,
   webkitTestAotPath,
   type WebKitAotFile,
 } from "../../scripts/build/deps/webkit.ts";
 import { BuildError } from "../../scripts/build/error.ts";
-import { Ninja, readManifest } from "../../scripts/build/ninja.ts";
+import { Graph } from "../../scripts/build/graph.ts";
 import { getProfile } from "../../scripts/build/profiles.ts";
 import { registerAllRules } from "../../scripts/build/rules.ts";
+import { cargoBuildInvocation } from "../../scripts/build/rust.ts";
+import { quote } from "../../scripts/build/shell.ts";
 import {
   depSource,
   resolveDep,
@@ -33,6 +39,7 @@ import {
   type GenStep,
   type ResolvedDep,
 } from "../../scripts/build/source.ts";
+import { generateUnifiedSources } from "../../scripts/build/unified.ts";
 
 /** A fully-populated fake toolchain; resolveConfig never spawns any of these. */
 function mockToolchain(): Toolchain {
@@ -96,7 +103,7 @@ describe("which builds compile WebKit", () => {
     if (source.kind !== "prebuilt") throw new Error(`a ${source.kind} source`);
     const objects = (name: string) => `lib/lib${name}-objects.a`;
 
-    expect(webkit.provides(cfg).contentsDecideGraph).toBe(true);
+    expect(source.contentsDecideGraph).toBe(true);
     expect(prebuiltHasProgramObjects(cfg)).toBe(false);
     expect(jscPrograms(cfg)).toEqual([]);
     expect(webkit.provides(cfg).files).not.toContain(objects("testaot"));
@@ -109,16 +116,27 @@ describe("which builds compile WebKit", () => {
     expect(prebuiltHasProgramObjects(cfg)).toBe(false);
     writeFileSync(join(source.destDir!, objects("testaot")), "");
     expect(prebuiltHasProgramObjects(cfg)).toBe(true);
+    const icuCode = ["lib/libicui18n.a", "lib/libicuuc.a"];
+    expect(webkit.provides(cfg).libs.filter(lib => lib.includes("icu"))).toEqual(["lib/libicudata.a"]);
+    // The ICU of the tarball keeps its data compressed. The objects hold what reads it, which only has a weak reference.
     expect(
-      jscPrograms(cfg).map(({ name, sources, libs }) => [name, sources.map(s => relative(buildDir, s)), libs]),
+      jscPrograms(cfg).map(({ name, sources, libs, ldflags }) => [
+        name,
+        sources.map(s => relative(buildDir, s)),
+        libs,
+        ldflags.at(-1),
+      ]),
     ).toEqual(
       ["jsc", "testaot"].map(name => [
         name,
         [join("deps", "WebKit", "programs", name, "OutOfMemory.cpp")],
-        [join(source.destDir!, objects(name))],
+        [objects(name), ...icuCode].map(lib => join(source.destDir!, lib)),
+        "-Wl,--undefined=bun_icu_maybe_decompress",
       ]),
     );
-    expect(webkit.provides(cfg).files).toEqual(expect.arrayContaining([objects("jsc"), objects("testaot")]));
+    expect(webkit.provides(cfg).files).toEqual(
+      expect.arrayContaining([objects("jsc"), objects("testaot"), ...icuCode]),
+    );
     expect([webkitJSCPath(cfg), webkitTestAotPath(cfg)]).toEqual([join(buildDir, "jsc"), join(buildDir, "testaot")]);
   });
 
@@ -258,12 +276,10 @@ const checkout = {
     set(JavaScriptCore_OBJECT_LUT_SOURCES runtime/MapPrototype.cpp)
     list(APPEND JavaScriptCore_SOURCES \${JavaScriptCore_DERIVED_SOURCES_DIR}/JSCBuiltins.cpp)
     set(LLINT_ASM llint/LowLevelInterpreter.asm)
-    set(OFFLINE_ASM offlineasm/asm.rb)
     set(GENERATOR generator/main.rb)
     set(JavaScriptCore_BUILTINS_SOURCES \${JAVASCRIPTCORE_DIR}/builtins/MapPrototype.js)
     set(JavaScriptCore_PUBLIC_FRAMEWORK_HEADERS API/JSBase.h)
     set(JavaScriptCore_PRIVATE_FRAMEWORK_HEADERS \${JavaScriptCore_DERIVED_SOURCES_DIR}/Bytecodes.h runtime/JSObject.h)
-    set(JavaScriptCore_INSPECTOR_PROTOCOL_SCRIPTS \${JAVASCRIPTCORE_DIR}/inspector/scripts/generate.py)
     set(JavaScriptCore_INSPECTOR_DOMAINS \${JAVASCRIPTCORE_DIR}/inspector/protocol/Runtime.json)
     WEBKIT_INCLUDE_CONFIG_FILES_IF_EXISTS()
     include(aot/AOT.cmake)`,
@@ -307,6 +323,7 @@ const checkout = {
     set(JavaScriptCore_AOT_TEST_SOURCES aot/tests/testaot.cpp)
     set(JavaScriptCore_AOT_PROGRAM_SOURCES aot/runtime/AOTNoFeatureRemoved.cpp)
     set(JavaScriptCore_AOT_SHELL_SOURCES aot/tests/AOTShell.cpp)
+    set(JavaScriptCore_AOT_STAND_IN_HOST_TEST_SOURCES aot/tests/host/AOTNativeTestsOfStandInHost.cpp)
     function(AOT_CHECK_SOURCE_LISTS)
         if (NO SUCH OPERATOR)
         endif ()
@@ -323,7 +340,14 @@ const checkout = {
   "Source/JavaScriptCore/aot/ir/generator/package.json": "",
   "Source/JavaScriptCore/aot/ir/AOTValue.cpp": "",
   "Source/JavaScriptCore/aot/runtime/AOTNoFeatureRemoved.cpp": "",
+  "Source/JavaScriptCore/aot/runtime/generator/forced-jumps-fixtures/leaves-by-no-forced-jump.txt": "",
+  "Source/JavaScriptCore/inspector/scripts/generate-inspector-protocol-bindings.py": "",
+  "Source/JavaScriptCore/inspector/scripts/codegen/models.py": "",
+  "Source/JavaScriptCore/inspector/scripts/codegen/preprocess.pl": "",
+  "Source/JavaScriptCore/offlineasm/asm.rb": "",
+  "Source/JavaScriptCore/offlineasm/generate_offset_extractor.rb": "",
   "Source/JavaScriptCore/aot/tests/AOTShell.cpp": "",
+  "Source/JavaScriptCore/aot/tests/host/AOTNativeTestsOfStandInHost.cpp": "",
   "Source/JavaScriptCore/aot/tests/testaot.cpp": "",
   "Source/JavaScriptCore/b3/testb3_1.cpp": "",
   "Source/JavaScriptCore/b3/testb3_bun_loops.cpp": "",
@@ -404,8 +428,7 @@ describe.skipIf(Bun.which(python) === null)("the graph of a checkout", () => {
     expect(group("bmalloc")).toEqual({
       // Heap.cpp is listed twice; cmake compiles it once.
       sources: ["bmalloc/bmalloc/Heap.cpp", "bmalloc/libpas/as_cxx.c", "bmalloc/libpas/pas.c"],
-      // The mimalloc bun links, not WebKit's vendored copy.
-      includes: ["B/", "bmalloc/", "bmalloc/bmalloc", "vendor/mimalloc/include"],
+      includes: ["B/", "bmalloc/", "bmalloc/bmalloc", "bmalloc/mimalloc/mimalloc/include"],
     });
     expect(spec.groups!.find(g => g.name === "bmalloc")!.sources[1]).toMatchObject({ lang: "cxx" });
     // No Objective-C++: nothing in the JSCOnly port refers to it.
@@ -485,6 +508,21 @@ describe.skipIf(Bun.which(python) === null)("the graph of a checkout", () => {
     expect(attributesIn("Debug")).toEqual([]);
   });
 
+  test("a release build does not unroll loops of unknown trip count in the sources of aot/ compiled for speed", () => {
+    const sourcesWithFlagIn = (buildType: "Debug" | "Release") => {
+      const { spec, short } = describeBuild({ asan: false, buildType });
+      const sources = spec.groups!.find(g => g.name === "JavaScriptCore")!.sources;
+      return sources.flatMap(s =>
+        typeof s !== "string" && (s.cflags ?? []).includes("-mllvm=-unroll-runtime=false") ? [short(s.path)] : [],
+      );
+    };
+    expect(sourcesWithFlagIn("Release")).toEqual([
+      "B/JavaScriptCore/DerivedSources/unified-sources/UnifiedSource-of-8-1.cpp",
+      "B/JavaScriptCore/DerivedSources/aot/AOTBuiltinTableEngineBindings.cpp",
+    ]);
+    expect(sourcesWithFlagIn("Debug")).toEqual([]);
+  });
+
   test("--unified-sources=off compiles each source of aot/ by itself", () => {
     const { sources } = describeBuild({ asan: false, unifiedSources: false }).group("JavaScriptCore");
     expect(sources).toContain("JSC/aot/ir/AOTValue.cpp");
@@ -517,9 +555,13 @@ describe.skipIf(Bun.which(python) === null)("the graph of a checkout", () => {
     expect(headers["cmakeconfig.h"]).not.toContain("ENABLE_SHADOW_REALM");
     expect(headers["cmakeconfig.h"]).not.toContain("ENABLE_FFI");
     delete headers["cmakeconfig.h"];
+    expect(headers["JavaScriptCore/DerivedSources/unified-sources/UnifiedSource-1.cpp"]).toStartWith(
+      `#include "runtime/JSObject.cpp"`,
+    );
+    for (const name of Object.keys(headers)) if (name.includes("unified-sources")) delete headers[name];
     expect(headers).toEqual({
       "bmalloc/Headers/bmalloc/bmalloc.h": "bmalloc/bmalloc/bmalloc.h",
-      "bmalloc/Headers/bmalloc/mimalloc.h": "vendor/mimalloc/include/mimalloc.h",
+      "bmalloc/Headers/bmalloc/mimalloc.h": "bmalloc/mimalloc/mimalloc/include/mimalloc.h",
       "bmalloc/Headers/bmalloc/pas_private.h": "bmalloc/libpas/pas_private.h",
       "JavaScriptCore/Headers/JavaScriptCore/JSBase.h": "JSC/API/JSBase.h",
       "JavaScriptCore/PrivateHeaders/JavaScriptCore/Bytecodes.h": "B/JavaScriptCore/DerivedSources/Bytecodes.h",
@@ -527,7 +569,45 @@ describe.skipIf(Bun.which(python) === null)("the graph of a checkout", () => {
     });
   });
 
-  test("generators run on the listed inputs, and what configure read reconfigures", () => {
+  test("what an earlier configuration left in the way is named, and left for the build to remove", () => {
+    using local = checkOut({ os: "linux", arch: "x64" }, checkout);
+    const B = join(local.cfg.buildDir, "deps", "WebKit", "JavaScriptCore");
+    const left = [join(B, "Headers", "JavaScriptCore", "Gone.h"), join(B, "DerivedSources", "aot", "AOTDump.cpp")];
+    for (const file of left) {
+      mkdirSync(dirname(file), { recursive: true });
+      writeFileSync(file, "");
+    }
+    const before = readdirSync(local.cfg.buildDir, { recursive: true });
+    expect((webkit.build(local.cfg) as DirectBuild).stale).toEqual(left);
+    jscPrograms(local.cfg);
+    expect(readdirSync(local.cfg.buildDir, { recursive: true })).toEqual(before);
+  });
+
+  test("the bundler runs again when it or one of its lists has changed", () => {
+    using local = checkOut({ os: "linux", arch: "x64" }, checkout);
+    const { cfg } = local;
+    const record = join(cfg.buildDir, "deps", "WebKit", "unified-sources.json");
+    const headers = () => (webkit.build(cfg) as DirectBuild).headers!;
+    const bundles = () => Object.entries(headers()).filter(([name]) => name.endsWith(".cpp"));
+    const remembered = () => bundles().filter(([, text]) => text.includes("Remembered")).length;
+    mkdirSync(dirname(record), { recursive: true });
+    writeFileSync(record, headers()["unified-sources.json"].replaceAll("#include", "#Remembered"));
+    expect(remembered()).toBe(4);
+
+    const source = join(cfg.localDeps.WebKit!, "Source");
+    appendFileSync(join(source, "JavaScriptCore", "Sources.txt"), "runtime/New.cpp\n");
+    expect(remembered()).toBe(3);
+    appendFileSync(join(source, "WTF", "Scripts", "generate-unified-source-bundles.py"), "\n");
+    expect(remembered()).toBe(0);
+  });
+
+  test("a list of sources to compile one by one is not remembered: which of them exist is not in its key", () => {
+    const runs = (unifiedSources: boolean) =>
+      Object.keys(JSON.parse(describeBuild({ unifiedSources }).spec.headers!["unified-sources.json"])).length;
+    expect([runs(true), runs(false)]).toEqual([4, 1]);
+  });
+
+  test("generators run on the listed inputs", () => {
     const { spec, short } = describeBuild({});
     const outputs = spec.steps!.flatMap(s => (s.kind === "exe" ? [s.output] : s.outputs)).map(short);
     expect(outputs).toContain("B/JavaScriptCore/DerivedSources/MapPrototype.lut.h");
@@ -538,26 +618,18 @@ describe.skipIf(Bun.which(python) === null)("the graph of a checkout", () => {
     expect(facts.inputs.map(short)).toEqual(
       expect.arrayContaining(["JSC/aot/image/generator/runtime-facts.ts", "JSC/aot/ir/AOTValue.cpp"]),
     );
+    const inputsOf = (output: string) =>
+      spec.steps!.flatMap(s => (s.kind !== "exe" && s.outputs.some(o => basename(o) === output) ? s.inputs : []));
+    expect(inputsOf("LLIntAssembly.h").map(short)).toContain("JSC/offlineasm/generate_offset_extractor.rb");
+    expect(inputsOf("InspectorProtocolObjects.h").map(short)).toEqual(
+      expect.arrayContaining([
+        "JSC/inspector/scripts/codegen/models.py",
+        "JSC/inspector/scripts/codegen/preprocess.pl",
+      ]),
+    );
     // bun's own compiles wait for the generated headers, not for the LLInt chain or any object.
     expect(spec.consumerOutputs!.map(short)).toContain("B/JavaScriptCore/DerivedSources/Bytecodes.h");
     expect(spec.consumerOutputs!.map(short)).not.toContain("B/JavaScriptCore/DerivedSources/LLIntAssembly.h");
-    expect(spec.configureInputs!.map(short)).toEqual(
-      expect.arrayContaining([
-        "bmalloc/CMakeLists.txt",
-        "WTF/wtf/CMakeLists.txt",
-        "WTF/wtf/PlatformJSCOnly.cmake",
-        "JSC/CMakeLists.txt",
-        "JSC/inspector/remote/Socket.cmake",
-        "JSC/Sources.txt",
-        "JSC/inspector/remote/SourcesSocket.txt",
-        "JSC/ucd",
-        "JSC/aot/AOT.cmake",
-        "JSC/aot/Sources.txt",
-        "JSC/aot",
-        "JSC/aot/ir",
-        "JSC/b3",
-      ]),
-    );
   });
 
   test("what Bun's generators read and write in the checkout comes from its lists", () => {
@@ -623,6 +695,11 @@ describe.skipIf(Bun.which(python) === null)("the graph of a checkout", () => {
         "a listed file that does not exist",
         { "aot/tests/AOTShell.cpp": undefined },
         "aot/tests/AOTShell.cpp: listed, and there is no such file",
+      ],
+      [
+        "a listed file of the stand-in host that does not exist",
+        { "aot/tests/host/AOTNativeTestsOfStandInHost.cpp": undefined },
+        "aot/tests/host/AOTNativeTestsOfStandInHost.cpp: listed, and there is no such file",
       ],
       [
         "a path in a list where it does not belong",
@@ -693,7 +770,7 @@ describe.skipIf(Bun.which(python) === null)("the graph of a checkout", () => {
     using local = checkOut({}, checkout);
     const { cfg, short } = local;
     const programs = jscPrograms(cfg);
-    // Each defines what mimalloc calls when memory runs out, which Bun's run time defines for Bun.
+    // Each defines what the allocator calls when memory runs out, which Bun's run time defines for Bun.
     const isOutOfMemoryHook = (source: string) => source.endsWith("OutOfMemory.cpp");
     for (const { name, sources } of programs) {
       expect(sources.filter(isOutOfMemoryHook).map(short)).toEqual([`B/programs/${name}/OutOfMemory.cpp`]);
@@ -704,6 +781,9 @@ describe.skipIf(Bun.which(python) === null)("the graph of a checkout", () => {
         [
           "JSC/jsc.cpp",
           "JSC/tools/JSDollarVMShell.cpp",
+          "JSC/shell/StructuredClone.cpp",
+          "JSC/shell/Worker.cpp",
+          "JSC/shell/WorkerChannel.cpp",
           "B/programs/jsc/AOTShell.cpp",
           "B/programs/jsc/AOTNoFeatureRemoved.cpp",
         ],
@@ -720,23 +800,59 @@ describe.skipIf(Bun.which(python) === null)("the graph of a checkout", () => {
 
     // A source of several programs is a stub in each that forwards to it.
     const forwarded = programs
-      .flatMap(p => p.sources)
-      .filter(source => short(source).startsWith("B/") && !isOutOfMemoryHook(source))
-      .map(stub => readFileSync(stub, "utf8").replace(/^#include "(.*)"\n$/, (_, path) => short(path)));
+      .flatMap(p => Object.entries(p.files))
+      .filter(([source]) => !isOutOfMemoryHook(source))
+      .map(([, stub]) => stub.replace(/^#include "(.*)"\n$/, (_, path) => short(path)));
     expect([...new Set(forwarded)]).toEqual(["JSC/aot/tests/AOTShell.cpp", "JSC/aot/runtime/AOTNoFeatureRemoved.cpp"]);
 
     // So bun.ts can compile each program's sources with that program's flags: no object has two edges.
-    const n = new Ninja({ buildDir: cfg.buildDir });
+    const n = new Graph({ buildDir: cfg.buildDir });
     registerAllRules(n, cfg);
     for (const program of programs) {
       expect(program.cxxflags).toContain(`-DBUILDING_${program.name}`);
       for (const source of program.sources) cxx(n, cfg, source, { flags: program.cxxflags });
     }
   });
+
+  test("only the programs link the code of the ICU of a prebuilt WebKit, and read its data with Bun's decoder", () => {
+    using local = checkOut({}, checkout);
+    const { cfg, short } = local;
+    const saved = process.env.BUN_ICU_ROOT;
+    const rustFlags = () => cargoBuildInvocation(cfg).env.CARGO_ENCODED_RUSTFLAGS.split("\x1f");
+    try {
+      delete process.env.BUN_ICU_ROOT;
+      expect(rustFlags()).toContain("--cfg=bun_system_icu");
+      process.env.BUN_ICU_ROOT = join("/somewhere", "icu");
+      expect(rustFlags()).not.toContain("--cfg=bun_system_icu");
+      const icuLib = (name: string) => join("/somewhere", "icu", "lib", name);
+      expect((webkit.build(cfg) as DirectBuild).libs).toEqual([icuLib("libicudata.a")]);
+      for (const { libs } of jscPrograms(cfg)) expect(libs).toEqual([icuLib("libicui18n.a"), icuLib("libicuuc.a")]);
+      const reading = jscPrograms(cfg).filter(program => program.rustCrates !== undefined);
+      expect(
+        reading.map(({ name, sources, rustCrates }) => [
+          name,
+          sources.map(short).filter(source => source.endsWith("ICUData.cpp")),
+          rustCrates,
+        ]),
+      ).toEqual(["jsc", "testaot"].map(name => [name, [`B/programs/${name}/ICUData.cpp`], ["bun_icu_data"]]));
+    } finally {
+      if (saved === undefined) delete process.env.BUN_ICU_ROOT;
+      else process.env.BUN_ICU_ROOT = saved;
+    }
+  });
 });
 
 describe("DirectBuild groups and steps", () => {
-  // build.ninja spells paths with the host's separator; the expectations are written with `/`.
+  test.each([false, true])("what uses a dep without sources waits for its fetch, archiveDeps: %p", archiveDeps => {
+    using dir = tempDir("build-direct-headers", {});
+    const cfg = { ...linux({ buildDir: join(String(dir), "build"), archiveDeps }), vendorDir: String(dir) };
+    const n = new Graph({ buildDir: cfg.buildDir });
+    registerAllRules(n, cfg);
+    const { outputs } = resolveDep(n, cfg, lsqpack, new Map<DepName, ResolvedDep>())!;
+    expect(outputs).toContain(join(String(dir), "lsqpack", ".ref"));
+  });
+
+  // The graph spells paths with the host's separator; the expectations are written with `/`.
   test.skipIf(isWindows)("become compile, generator and link edges ordered by the files they name", () => {
     using dir = tempDir("build-direct-groups", {
       "src/a.cpp": "",
@@ -746,11 +862,11 @@ describe("DirectBuild groups and steps", () => {
     });
     const root = String(dir);
     const buildDir = join(root, "build");
-    const cfg = linux({ buildDir, asan: false, localDeps: `zstd=${join(root, "src")}` });
-    const out = join(buildDir, "deps", "zstd");
+    const cfg = linux({ buildDir, asan: false, localDeps: `lsquic=${join(root, "src")}` });
+    const out = join(buildDir, "deps", "lsquic");
     const dep: Dependency = {
-      name: "zstd",
-      source: () => ({ kind: "github-archive", repo: "x/y", commit: "0" }),
+      name: "lsquic",
+      source: () => ({ kind: "github-archive", repo: "x/y", commit: "0", sha256: "" }),
       build: () => ({
         kind: "direct",
         sources: [],
@@ -783,47 +899,159 @@ describe("DirectBuild groups and steps", () => {
       }),
       provides: () => ({ libs: [], includes: [] }),
     };
-    const n = new Ninja({ buildDir });
+    const n = new Graph({ buildDir });
     registerAllRules(n, cfg);
     const resolved = resolveDep(n, cfg, dep, new Map<DepName, ResolvedDep>())!;
     const rel = (p: string) => relative(buildDir, p);
 
     // The tool's object is not bun's; the generated header is order-only for consumers.
-    expect(resolved.objects.map(rel)).toEqual(["obj/vendor/zstd/a.cpp.o", "obj/vendor/zstd/b.c.o"]);
+    expect(resolved.objects.map(rel)).toEqual(["obj/vendor/lsquic/a.cpp.o", "obj/vendor/lsquic/b.c.o"]);
     expect(resolved.libs).toEqual(["/outside/libicu.a"]);
-    expect(resolved.generatedHeaders.map(rel)).toEqual(["deps/zstd/gen.h"]);
+    expect(resolved.generatedHeaders.map(rel)).toEqual(["deps/lsquic/gen.h"]);
     expect(resolved.outputs).toEqual([]);
 
-    const lines = n
-      .toString()
-      .replace(/ \$\n +/g, " ")
-      .split("\n");
-    /** The build statement of `output`, absolute-path aliases dropped, with its variables. */
     const edge = (output: string) => {
-      const at = lines.findIndex(l => l.startsWith(`build ${output}`));
-      const vars: string[] = [];
-      for (let i = at + 1; lines[i]?.startsWith("  "); i++) vars.push(lines[i]!.trim());
-      return { line: lines[at]!.replace(/ \| \S+(?=: )/, ""), vars: vars.join("\n") };
+      const { rule, inputs, orderOnlyInputs } = n.target(output);
+      return { rule, inputs: inputs.map(rel), orderOnly: orderOnlyInputs.map(rel) };
     };
-    expect(edge("deps/zstd/gen.h").line).toBe("build deps/zstd/gen.h: dep_gen deps/zstd/bin/tool");
-    expect(edge("deps/zstd/gen.h").vars).toContain(`opts = --cwd=${out} --env=K=V --stdout=${join(out, "gen.h")}`);
-    expect(edge("deps/zstd/gen.h").vars).toContain("cmd = ruby gen.rb");
-    expect(edge("deps/zstd/bin/tool").line).toStartWith("build deps/zstd/bin/tool: link obj/vendor/zstd/tool.cpp.o |");
-    expect(edge("deps/zstd/.lib-ready").line).toBe("build deps/zstd/.lib-ready: phony deps/zstd/gen.h");
-    expect(edge("pch/prefix.h.hxx.pch").line).toEndWith("|| pch/.dir deps/zstd/.lib-ready");
-    expect(edge("obj/vendor/zstd/a.cpp.o").line).toContain(": cxx_pch ");
-    expect(edge("obj/vendor/zstd/a.cpp.o").line).toEndWith("|| obj/.dir deps/zstd/.lib-ready");
-    expect(edge("obj/vendor/zstd/a.cpp.o").vars).toContain("-DLIB -std=c++23");
-    expect(edge("obj/vendor/zstd/b.c.o").vars).toStartWith("cflags = -x c++ ");
-    expect(edge("lib").line).toBe("build lib: phony obj/vendor/zstd/a.cpp.o obj/vendor/zstd/b.c.o");
+    expect(edge("deps/lsquic/gen.h")).toEqual({ rule: "dep_gen", inputs: ["deps/lsquic/bin/tool"], orderOnly: [] });
+    const setUp = isWindows ? `cd /d ${out} && set "K=V"` : `cd ${out} && export K=V`;
+    expect(n.commandLine(n.target("deps/lsquic/gen.h"))).toBe(`${setUp} && ruby gen.rb > ${join(out, "gen.h")}`);
+    expect(edge("deps/lsquic/bin/tool")).toEqual({
+      rule: "link",
+      inputs: ["obj/vendor/lsquic/tool.cpp.o"],
+      orderOnly: [],
+    });
+    expect(edge("deps/lsquic/.lib-ready")).toEqual({ rule: "phony", inputs: ["deps/lsquic/gen.h"], orderOnly: [] });
+    expect(edge("pch/prefix.h.hxx.pch").orderOnly).toEqual(["deps/lsquic/.lib-ready"]);
+    expect(edge("obj/vendor/lsquic/a.cpp.o")).toEqual({
+      rule: "cxx_pch",
+      inputs: ["../src/a.cpp"],
+      orderOnly: ["deps/lsquic/.lib-ready"],
+    });
+    expect(n.target("obj/vendor/lsquic/a.cpp.o").vars.cxxflags).toContain("-DLIB -std=c++23");
+    expect(n.target("obj/vendor/lsquic/b.c.o").vars.cflags).toStartWith("-x c++ ");
+    expect(edge("lib")).toEqual({
+      rule: "phony",
+      inputs: ["obj/vendor/lsquic/a.cpp.o", "obj/vendor/lsquic/b.c.o"],
+      orderOnly: [],
+    });
   });
+});
+
+describe("what a generator reads", () => {
+  test("is reported by the scripts that bun or node runs, and declared for a dependency's own tool", () => {
+    using dir = tempDir("build-generator-reads", { "src/a.c": "" });
+    const buildDir = join(String(dir), "build");
+    const cfg = linux({ buildDir, localDeps: `lsquic=${join(String(dir), "src")}` });
+    const step = (name: string, runtime: string) => ({
+      outputs: [join(buildDir, name)],
+      inputs: [],
+      cmd: [runtime, "gen"],
+      cwd: buildDir,
+      desc: name,
+    });
+    const dep: Dependency = {
+      name: "lsquic",
+      source: () => ({ kind: "github-archive", repo: "x/y", commit: "0", sha256: "" }),
+      build: () => ({
+        kind: "direct",
+        sources: ["a.c"],
+        codegen: { tool: "tool.c", args: ["in.h", "$out"], output: "out.h" },
+        steps: [step("by-bun", cfg.bun), step("by-ruby", "ruby")],
+      }),
+      provides: () => ({ libs: [], includes: [] }),
+    };
+    const n = new Graph({ buildDir });
+    registerAllRules(n, cfg);
+    resolveDep(n, cfg, dep, new Map<DepName, ResolvedDep>());
+    for (const rule of ["codegen", "codegen_bun"] as const) {
+      n.build({ outputs: [rule], inputs: [], rule, vars: { cwd: buildDir, desc: rule, args: "gen" } });
+    }
+    const reports = (output: string) => {
+      const edge = n.target(output);
+      return [n.ruleOf(edge).reportsReads === true, n.commandLine(edge).includes("report-reads.ts")];
+    };
+    for (const output of ["by-bun", "codegen", "codegen_bun"]) expect(reports(output)).toEqual([true, true]);
+    expect(reports("by-ruby")).toEqual([false, false]);
+    expect(n.target(join("deps", "lsquic", "out.h")).implicitInputs).toEqual([join(String(dir), "src", "in.h")]);
+  });
+});
+
+describe("what configure leaves for the build to write", () => {
+  test("a fetch of another commit, what a dependency names, and bundles that are no more are removed", () => {
+    using dir = tempDir("build-stale", {
+      "vendor/lsquic/.ref": "another commit",
+      "build/left.h": "",
+      "build/unified/UnifiedSource-gone-0.cpp": "",
+    });
+    const at = (path: string) => join(String(dir), path);
+    const cfg = { ...linux({ buildDir: at("build") }), vendorDir: at("vendor") };
+    const dep: Dependency = {
+      name: "lsquic",
+      source: () => ({ kind: "github-archive", repo: "x/y", commit: "0", sha256: "" }),
+      build: () => ({ kind: "direct", sources: [], stale: [at("build/left.h")] }),
+      provides: () => ({ libs: [], includes: [] }),
+    };
+    const n = new Graph({ buildDir: cfg.buildDir });
+    registerAllRules(n, cfg);
+    resolveDep(n, cfg, dep, new Map<DepName, ResolvedDep>());
+    generateUnifiedSources(n, cfg, []);
+    expect(n.unwritten()).toEqual(
+      new Set(["vendor/lsquic/.ref", "build/left.h", "build/unified/UnifiedSource-gone-0.cpp"].map(at)),
+    );
+  });
+
+  test("a local debug build keeps its first revision, whatever one build is given", () => {
+    const first = Buffer.alloc(40, "a").toString();
+    using dir = tempDir("build-revision", { "git-revision": `${first}\n` });
+    const pinned = (partial: PartialConfig) => {
+      const cfg = linux({ buildDir: String(dir), ...partial });
+      const n = new Graph({ buildDir: cfg.buildDir });
+      generateBuildOptionsRs(n, cfg);
+      return [cfg.revision, n.files.get(join(cfg.buildDir, "git-revision"))];
+    };
+    const { BUILDKITE_COMMIT, GITHUB_SHA, GIT_SHA } = process.env;
+    const saved = Object.entries({ BUILDKITE_COMMIT, GITHUB_SHA, GIT_SHA });
+    try {
+      for (const [name] of saved) delete process.env[name];
+      expect(pinned({})).toEqual([first, `${first}\n`]);
+      expect(pinned({ buildType: "Release" })).toEqual([expect.not.stringContaining(first), undefined]);
+      process.env.GIT_SHA = "given";
+      expect(pinned({})).toEqual(["given", undefined]);
+    } finally {
+      for (const [name, value] of saved) {
+        if (value === undefined) delete process.env[name];
+        else process.env[name] = value;
+      }
+    }
+  });
+});
+
+test("every fetch of a dependency is given a pin", () => {
+  using dir = tempDir("build-pins", {});
+  const cfg = linux({ buildDir: join(String(dir), "build") });
+  const n = new Graph({ buildDir: cfg.buildDir });
+  registerAllRules(n, cfg);
+  const resolved = new Map<DepName, ResolvedDep>();
+  for (const dep of allDeps) {
+    const result = resolveDep(n, cfg, dep, resolved);
+    if (result !== null) resolved.set(dep.name, result);
+  }
+  const fetches = n.edges.filter(edge => edge.rule.startsWith("dep_fetch") && edge.vars.name !== "WebKit");
+  expect(fetches.length).toBeGreaterThan(5);
+  expect(fetches.map(edge => [edge.vars.name, edge.vars.sha256 ?? edge.vars.pin])).toEqual(
+    fetches.map(edge => [edge.vars.name, expect.stringMatching(/^[0-9a-f]{64}$/)]),
+  );
+  const headers = fetches.find(edge => edge.vars.name === "nodejs")!;
+  expect(headers.implicitOutputs.map(output => basename(output))).toEqual([".sha256"]);
 });
 
 describe("Provides.files", () => {
   function graph() {
     const dir = tempDir("build-provides-files", {});
     const cfg = linux({ buildDir: join(String(dir), "build") });
-    const n = new Ninja({ buildDir: cfg.buildDir });
+    const n = new Graph({ buildDir: cfg.buildDir });
     registerAllRules(n, cfg);
     return { cfg, n, [Symbol.dispose]: () => dir[Symbol.dispose]() };
   }
@@ -831,7 +1059,7 @@ describe("Provides.files", () => {
   test("are outputs of the prebuilt's fetch, and no compile waits for them", () => {
     using g = graph();
     const resolved = resolveDep(g.n, g.cfg, webkit, new Map<DepName, ResolvedDep>())!;
-    const fetch = readManifest(g.n.toString()).edges.find(edge => edge.rule === "dep_fetch_prebuilt")!;
+    const fetch = g.n.edges.find(edge => edge.rule === "dep_fetch_prebuilt")!;
     expect(fetch.implicitOutputs).toContain(webkitAotFile(g.cfg, "AOTSchema.def"));
     expect(fetch.implicitOutputs).toContain(
       join(webkitAotFile(g.cfg, "builtins-generated"), "AOTBuiltinEngineDeclarations.json"),
@@ -840,16 +1068,32 @@ describe("Provides.files", () => {
     expect(resolved.outputs).toEqual(resolved.libs);
   });
 
+  test("come from a fetch that is given the pins, and runs again when they change", () => {
+    using g = graph();
+    resolveDep(g.n, g.cfg, webkit, new Map<DepName, ResolvedDep>());
+    const fetch = g.n.edges.find(edge => edge.rule === "dep_fetch_prebuilt")!;
+    expect(fetch.implicitInputs).toContain(webkitSha256Sums);
+    expect(fetch.implicitOutputs.some(output => basename(output) === ".sha256")).toBe(true);
+    expect(fetch.vars.pin).toBe(quote(webkitSha256Sums, g.cfg.host.os === "windows"));
+  });
+
+  test("decide the graph, which is made again once WebKit's tarball is fetched", () => {
+    using g = graph();
+    resolveDep(g.n, g.cfg, webkit, new Map<DepName, ResolvedDep>());
+    const fetch = g.n.edges.find(edge => edge.rule === "dep_fetch_prebuilt")!;
+    expect([...g.n.decidedBy.keys()]).toEqual(fetch.outputs);
+  });
+
   test("are only for a prebuilt source", () => {
     using g = graph();
     const dep: Dependency = {
-      name: "zstd",
-      source: () => ({ kind: "github-archive", repo: "x/y", commit: "0" }),
+      name: "lsquic",
+      source: () => ({ kind: "github-archive", repo: "x/y", commit: "0", sha256: "" }),
       build: () => ({ kind: "direct", sources: [] }),
       provides: () => ({ libs: [], includes: [], files: ["COPYING"] }),
     };
     expect(() => resolveDep(g.n, g.cfg, dep, new Map<DepName, ResolvedDep>())).toThrow(
-      "zstd: Provides.files is for a prebuilt source",
+      "lsquic: Provides.files is for a prebuilt source",
     );
   });
 });

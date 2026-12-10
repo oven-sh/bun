@@ -47,8 +47,26 @@ export const expectedMessage = b.fn({
   returns: b.usize,
 });
 
-export const TestColor = b.enumeration(["red", ["green", "lime"], "blue"]);
+export const looseLocalEcho = b.fn({
+  args: { text: b.string.loose.local },
+  returns: b.string.local,
+  capability: "heap",
+  rustPath: "crate::bindgen_test::local_echo",
+});
+export const usvLocalEcho = b.fn({
+  args: { text: b.string.usv.local },
+  returns: b.string.local,
+  capability: "heap",
+  rustPath: "crate::bindgen_test::local_echo",
+});
+export const isSameAtom = b.fn({
+  args: { a: b.string.atom, b: b.string.atom.refusingSymbolAsNode },
+  returns: b.bool,
+});
+
+export const TestColor = b.enumeration(["red", ["green", "lime"], "blue"], { toJS: true });
 export const nextColor = b.fn({ args: { color: TestColor }, returns: TestColor });
+export const isBlue = b.fn({ args: { name: b.string.atom }, returns: b.bool, capability: "heap" });
 
 export const TestOptions = b.dictionary({
   count: b.i32.default(1),
@@ -268,6 +286,7 @@ export const TestRefCounted = b.class({
   rustPath: "crate::bindgen_test::TestRefCounted",
   refCounted: true,
   finalize: true,
+  thisValue: "this_value",
   construct: { args: { value: b.i32.default(0) } },
   internalFields: ["listener"],
   proto: {
@@ -278,7 +297,7 @@ export const TestRefCounted = b.class({
     /** Calls the listener, which may call back into this object, then returns the value. */
     notify: { returns: b.i32, capability: "js", throws: true, passThis: true },
     /** Makes Rust hold a ref until `TestRefCounted.release()`. */
-    keep: {},
+    keep: { passThis: true },
     "@@dispose": {},
     "@@toPrimitive": { returns: b.i32, name: "", rustName: "get_value" },
     valueOrUndefined: { returns: b.i32, invalidThis: "undefined", rustName: "get_value" },
@@ -290,6 +309,8 @@ export const TestRefCounted = b.class({
   static: {
     /** The instance kept by `keep()`, as `[value, finalized]`. */
     kept: { returns: b.array(b.i32) },
+    /** The object of that instance, or `undefined` if it was collected. */
+    keptObject: { returns: b.any, capability: "heap" },
     release: {},
     alive: { returns: b.usize },
     /** `object.value` read through `from_js`, or `null` if `object` is not an instance. */
@@ -358,8 +379,13 @@ export const TestMemberFunctions = b.class({
     fail: { capability: "js", throws: true, passThis: true },
     /** The same promise on every call. */
     promise: { returns: b.any, capability: "js", passThis: true },
+    /** `[lengthOf(text), self(), callCount() by another name]` */
+    measure: { args: { text: b.string.local }, returns: b.any, capability: "js", throws: true, passThis: true },
   },
   calledFromCpp: {
+    lengthOf: { static: true, args: { text: b.string.local }, returns: b.u32 },
+    self: { returns: b.any, capability: "heap", passThis: true, rustName: "itself" },
+    calls: { returns: b.u32, rustName: "call_count" },
     callCount: { returns: b.u32 },
     sum: { args: { bytes: b.byteSpan }, returns: b.u32 },
     failInRust: { capability: "heap", throws: true },
@@ -370,8 +396,36 @@ export const TestMemberFunctions = b.class({
     noteInCpp: { returns: b.any },
     failInCpp: { throws: true },
     promiseInCpp: { capability: "heap", returns: b.any },
+    measureInCpp: { args: { text: b.any }, returns: b.any, throws: true },
   },
 });
+
+/** `b.native`. `BindgenTest.cpp` has the C++. */
+export const TestNative = b.native({
+  rustPath: "crate::bindgen_test::TestNative",
+  cpp: "Bun::BindgenTestNative",
+  weak: true,
+  calledFromCpp: {
+    create: { static: true, args: { text: b.string }, returns: b.self },
+    /** Null for an empty text. */
+    tryCreate: { static: true, args: { text: b.string }, returns: b.self.nullable },
+    liveCount: { static: true, returns: b.u32 },
+    length: { returns: b.u32, rustName: "len" },
+    isSame: { args: { other: b.self }, returns: b.bool, passThis: true },
+    /** `liveCount()` once C++ has let go of `shared()`. */
+    outliveHolder: { returns: b.u32, capability: "js" },
+    isObject: { static: true, args: { value: b.any }, returns: b.bool, capability: "heap" },
+    realm: { static: true, returns: b.globalObject, capability: "heap" },
+    run: { static: true, args: { task: b.cppTask }, capability: "js" },
+    discard: { static: true, args: { task: b.cppTask } },
+  },
+  calledFromRust: {
+    exercise: { args: { value: b.any.orAbsent, bytes: b.byteSpan }, returns: b.any.orAbsent, capability: "js" },
+    shared: { returns: b.self },
+    releaseShared: {},
+  },
+});
+export const exerciseNative = b.fn({ args: { value: b.any.falsyAsNull }, returns: b.any, capability: "js" });
 
 const note = {
   estimatedSize: true,
@@ -402,6 +456,36 @@ export const TestBoundThis = b.class({
     /** Says how many times it was computed. */
     label: { getter: b.string, cache: true },
     plus: { args: { other: b.i32 }, returns: b.i32 },
+  },
+});
+
+const calledByProtoCaller = { returns: b.any, capability: "js", throws: true } as const;
+
+/** `protoCaller`: a call returns `[this, callee, argument count, what the function returned]`. */
+export const TestProtoCaller = b.class({
+  rustPath: "crate::bindgen_test::TestProtoCaller",
+  construct: {},
+  protoCaller: "describe_call",
+  proto: {
+    /** How many calls `describe_call` made. */
+    calls: { getter: b.u32 },
+    first: { ...calledByProtoCaller, args: { first: b.any } },
+    /** How many arguments follow the first. */
+    rest: { ...calledByProtoCaller, args: { first: b.any, rest: b.any.variadic } },
+    fail: calledByProtoCaller,
+  },
+  static: {
+    second: { args: { first: b.i32, second: b.i32 }, returns: b.i32 },
+  },
+});
+
+/** `callInstance` */
+export const TestCallable = b.class({
+  rustPath: "crate::bindgen_test::TestCallable",
+  construct: { args: { value: b.i32 } },
+  callInstance: { args: { other: b.i32 }, returns: b.i32 },
+  proto: {
+    value: { getter: b.i32 },
   },
 });
 
@@ -450,6 +534,63 @@ export const shapeFromJS = b.fn({ args: { shape: b.any }, returns: b.array(b.boo
 /** How many were dropped. */
 export const droppedShapes = b.fn({ returns: b.usize });
 
+/** `structSize`, `own`, typed internal fields, and what becomes of a `this` that is not an instance. */
+export const TestAnimal = b.class({
+  rustPath: "crate::bindgen_test::TestAnimal",
+  final: false,
+  structSize: 16,
+  construct: { args: { legs: b.u32 } },
+  internalFields: { name: b.string.atom, friend: b.instance(() => TestAnimal), anything: b.any },
+  own: { isAlive: { getter: b.bool } },
+  proto: {
+    legs: { getter: b.u32 },
+    name: { internalField: "name" },
+    friend: { internalField: "friend", ifEmpty: null },
+    hiddenFriend: { internalField: "friend", enumerable: false },
+    meet: {
+      args: { name: b.string.atom, friend: b.instance(() => TestAnimal).nullable, anything: b.any },
+      capability: "heap",
+      passThis: true,
+    },
+    /** The three fields, as Rust reads them. */
+    fields: { returns: b.any, capability: "heap", throws: true, passThis: true, enumerable: false },
+    /** A number counts as an animal with four. */
+    legsOfStandIn: { returns: b.u32, rustName: "get_legs", standInForThis: "four_legged_for_number" },
+    receiver: { returns: b.any, capability: "heap", invalidThis: "accept" },
+  },
+  static: { KINGDOM: { constant: 7 }, born: { getter: b.u32, looksLikeData: true } },
+});
+/** `extends` with a `rustPath`, and `rustTarget` without `refCounted`. */
+export const TestDog = b.class({
+  rustPath: "crate::bindgen_test::TestDogBox",
+  rustTarget: "crate::bindgen_test::TestDog",
+  extends: TestAnimal,
+  construct: { args: { tricks: b.u32 }, passStructure: true, capability: "heap" },
+  internalFields: { toy: b.object, onBark: b.callable, pack: b.jsArray },
+  proto: {
+    tricks: { getter: b.u32 },
+    toy: { internalField: "toy" },
+    pack: { internalField: "pack" },
+    keep: { args: { toy: b.object, onBark: b.callable, pack: b.jsArray }, capability: "heap", passThis: true },
+    bark: { returns: b.any, capability: "js", throws: true, passThis: true },
+  },
+});
+export const makeDog = b.fn({ args: { tricks: b.u32 }, returns: b.instance(() => TestDog), capability: "heap" });
+export const tricksOf = b.fn({ args: { animal: b.instance(() => TestAnimal) }, returns: b.u32.nullable });
+/** A letter for each struct, in the order in which they were dropped. */
+export const droppedAnimals = b.fn({ returns: b.string.utf8 });
+
+export const TestPrivateOptions = b.dictionary(
+  { shown: b.i32.optional, kResistStopPropagation: { type: b.i32.optional, private: true, rustName: "hidden" } },
+  { webIDL: true },
+);
+export const privateOptions = b.fn({
+  args: { options: TestPrivateOptions },
+  returns: b.array(b.bool),
+  requiredArguments: 1,
+  webIDL: true,
+});
+
 /** `token.id` read through `from_js`, or `null` if `token` is not an instance. */
 export const tokenIdFromJS = b.fn({ args: { token: b.any }, returns: b.u32.nullable });
 /** Whether `from_js_direct` takes the value as a `TestNote` or a `TestRefCountedNote`. */
@@ -481,10 +622,10 @@ export const readPromisePtr = b.fn({
   args: { context: b.promisePtr("core::sync::atomic::AtomicI32") },
   returns: b.i32,
 });
-/** A new `NativePromiseContext` cell with a pointer to the same static. */
+/** A new `NativePromiseContext` cell with the only ref on a `TestRefCounted` that holds 42. */
 export const makeNativePromiseContext = b.fn({ returns: b.any, capability: "js" });
 export const readNativePromiseContext = b.fn({
-  args: { context: b.nativePromiseContext("core::sync::atomic::AtomicI32") },
+  args: { context: b.nativePromiseContext("crate::bindgen_test::TestRefCounted") },
   returns: b.i32.nullable,
 });
 export const primes = b.value({ returns: b.array(b.u32) });
@@ -616,6 +757,21 @@ export const requiredFiniteLater = b.fn({
 
 export const integerOrBigInt = b.fn({ args: { value: b.u32.allowBigInt }, returns: b.u32 });
 export const looseInteger = b.fn({ args: { value: b.u16.loose }, returns: b.u16 });
+export const clampedInteger = b.fn({
+  args: { value: b.u16.clamp },
+  returns: b.u16,
+  rustPath: "crate::bindgen_test::loose_integer",
+});
+export const finiteDouble = b.fn({
+  args: { time: b.f64.finite },
+  returns: b.f64,
+  rustPath: "crate::bindgen_test::time_value",
+});
+export const looseFiniteDouble = b.fn({
+  args: { time: b.f64.loose.finite },
+  returns: b.f64,
+  rustPath: "crate::bindgen_test::time_value",
+});
 export const looseIntegerOrBigInt = b.fn({ args: { value: b.u16.loose.allowBigInt }, returns: b.u16 });
 export const looseDoubleOrBigInt = b.fn({ args: { value: b.f64.loose.allowBigInt }, returns: b.f64 });
 /** In decimal: a number does not hold every `u64`. */

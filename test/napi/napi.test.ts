@@ -13,6 +13,7 @@ import {
   mergeWindowEnvs,
   nodeExeMatchingAbi,
   tempDir,
+  withoutAsanQuarantine,
 } from "harness";
 import { dirname, join } from "path";
 
@@ -435,6 +436,21 @@ describe.concurrent.skipIf(!canBuildNodeAddons())("napi", () => {
     });
   });
 
+  describe("napi_create_string_utf16", () => {
+    it("reads from an odd address", async () => {
+      const output = await checkSameOutput("test_napi_create_string_utf16_unaligned", []);
+      expect(output.split(/\r?\n/)).toEqual(["odd", "odd address"]);
+    });
+  });
+
+  describe("napi_get_boolean", () => {
+    // Node returns no boolean for these.
+    it("treats any non-zero byte as true", async () => {
+      const output = await runOn(bunExe(), "test_napi_get_boolean_bytes", []);
+      expect(output.match(/^\d+: \d/gm)).toEqual(["0: 0", "1: 1", "2: 1", "128: 1", "255: 1"]);
+    });
+  });
+
   describe("napi_create_external_buffer", () => {
     it("handles empty/null data without throwing", async () => {
       const result = await checkSameOutput("test_napi_create_external_buffer_empty", []);
@@ -529,21 +545,17 @@ describe.concurrent.skipIf(!canBuildNodeAddons())("napi", () => {
     });
 
     // The JS thread parks without heap access during an idle collection, so its end phase runs on the collector thread.
-    it.skipIf(isWindows)(
-      "an idle collection on the collector thread runs the finalizers on the JS thread",
-      async () => {
-        const result = await runOn(bunExe(), "test_external_buffer_finalized_by_idle_collection", [], {
-          BUN_IDLE_GC_SECONDS: "1",
-          BUN_GC_TIMER_DISABLE: undefined,
-          BUN_GC_TIMER_INTERVAL: undefined,
-          BUN_GC_RUNS_UNTIL_SKIP_RELEASE_ACCESS: "0",
-        } as any);
-        expect(result).toStartWith(
-          "experimental: finalized=true finalizedOffThread=0\ndeferred: finalized=true finalizedOffThread=0\n",
-        );
-      },
-      30_000,
-    );
+    it("an idle collection on the collector thread runs the finalizers on the JS thread", async () => {
+      const result = await runOn(bunExe(), "test_external_buffer_finalized_by_idle_collection", [], {
+        BUN_IDLE_GC_SECONDS: "1",
+        BUN_GC_TIMER_DISABLE: undefined,
+        BUN_GC_TIMER_INTERVAL: undefined,
+        BUN_GC_RUNS_UNTIL_SKIP_RELEASE_ACCESS: "0",
+      } as any);
+      expect(result).toStartWith(
+        "experimental: finalized=true finalizedOffThread=0\ndeferred: finalized=true finalizedOffThread=0\n",
+      );
+    }, 30_000);
 
     it("a worker's buffers reach the parent as copies and are finalized by the worker's env teardown", async () => {
       const result = await checkSameOutput("test_external_buffer_worker_exit", []);
@@ -781,6 +793,31 @@ describe.concurrent.skipIf(!canBuildNodeAddons())("napi", () => {
         "resolved to undefined",
       ]);
     });
+    it("completes in the next file of bun test --isolate", async () => {
+      const prelude = `
+        import { expect, test } from "bun:test";
+        const addon = require(${JSON.stringify(join(__dirname, "napi-app/build/Debug/napitests.node"))});
+      `;
+      using dir = tempDir("napi-isolate-async-work", {
+        "a.test.ts": `${prelude} test("queue", () => addon.queue_held_async_work());`,
+        "b.test.ts": `${prelude}
+          test("complete", async () => {
+            while (addon.release_held_async_work() === -1) await new Promise(setImmediate);
+            expect(addon.release_held_async_work()).toBe(0);
+          });
+        `,
+      });
+      await using proc = spawn({
+        cmd: [bunExe(), "test", "--isolate", "./a.test.ts", "./b.test.ts"],
+        env: bunEnv,
+        cwd: String(dir),
+        stdout: "ignore",
+        stderr: "pipe",
+      });
+      const [stderr, exitCode] = await Promise.all([proc.stderr.text(), proc.exited]);
+      expect(stderr).toContain(" 2 pass");
+      expect(exitCode).toBe(0);
+    });
   });
 
   describe("napi_threadsafe_function", () => {
@@ -887,6 +924,28 @@ describe.concurrent.skipIf(!canBuildNodeAddons())("napi", () => {
       );
     });
 
+    it.each([
+      [["unref on a thread"], false],
+      [["unref", "ref on a thread"], true],
+      [["unref on a thread", "ref on a thread"], true],
+      [["unref on a thread", "ref"], true],
+      [["unref", "ref on a thread", "unref"], false],
+    ])("%j keeps the process alive: %p", async (calls, keptAlive) => {
+      const result = await checkSameOutput("test_threadsafe_function_ref_and_unref", calls);
+      expect(result.split(/\r?\n/)).toEqual([...calls.map(call => `${call}: 0`), ...(keptAlive ? ["kept alive"] : [])]);
+    });
+
+    it("lets the process exit after an unref on a thread when nothing wakes the loop", async () => {
+      const env = { BUN_GC_TIMER_DISABLE: "1" };
+      expect(await checkSameOutput("test_threadsafe_function_unref_before_poll", [], env)).toBe("0");
+    });
+
+    // Node races with its main loop here.
+    it("lets the process exit after an unref from another worker", async () => {
+      const result = await runOn(bunExe(), "test_threadsafe_function_unref_from_worker", []);
+      expect(result.match(/^resolved.+\w/gm)).toEqual(["resolved to 0"]);
+    });
+
     // After napi_tsfn_abort nothing queued runs any more: each item goes back
     // to call_js with a null env and js_callback (the documented "free this"
     // signal), then the function finalizes.
@@ -906,7 +965,7 @@ describe.concurrent.skipIf(!canBuildNodeAddons())("napi", () => {
     // An addon's own threads outlive the worker that created the threadsafe
     // function (next-swc's tokio pool does this): the last call and the last
     // release land after the worker's VM, and its event loop, are gone.
-    // MIMALLOC_PURGE_DELAY=0 makes a stale event-loop pointer fault instead of
+    // MIMALLOC_PURGE_DELAY=0 makes a stale pointer into the worker's VM fault instead of
     // reading recycled memory that still happens to look intact.
     it("survives the last call and release after the creating worker is gone", async () => {
       // Both threadsafe functions are finalized at worker teardown; a later call
@@ -2022,7 +2081,7 @@ describe.concurrent.skipIf(!canBuildNodeAddons())("napi", () => {
   // BUN_JSC_slowPathAllocsBetweenGCs collects every few slow-path allocations. maxBuffer is the last option
   // Bun.spawnSync reads, so the collection that follows the drop runs once it is past them. Bun.gc() leaves every free
   // list empty, so what it allocates from there on takes the slow path, whatever ran before.
-  it.skipIf(isWindows)("async work queued by a finalizer during Bun.spawnSync keeps the event loop alive", async () => {
+  it("async work queued by a finalizer during Bun.spawnSync keeps the event loop alive", async () => {
     const code = `
       const addon = require(${JSON.stringify(join(__dirname, "napi-app/build/Debug/test_queue_async_work_in_finalizer_experimental.node"))});
       // In a frame of its own: an object left in a register of this one would outlive the drop.
@@ -2063,10 +2122,8 @@ describe.concurrent.skipIf(!canBuildNodeAddons())("napi", () => {
 
   // The other way around: the ref a finalizer gave up was taken off the loop being waited on, so the thread's loop
   // kept it and the process never exited.
-  it.skipIf(isWindows)(
-    "a threadsafe function unref'd by a finalizer during Bun.spawnSync lets go of the event loop",
-    async () => {
-      const code = `
+  it("a threadsafe function unref'd by a finalizer during Bun.spawnSync lets go of the event loop", async () => {
+    const code = `
       const addon = require(${JSON.stringify(join(__dirname, "napi-app/build/Debug/test_queue_async_work_in_finalizer_experimental.node"))});
       (() => { globalThis.held = Array.from({ length: 3 }, () => addon.makeThreadsafeFunction()); })();
       let finalizedBeforeDrop;
@@ -2082,20 +2139,19 @@ describe.concurrent.skipIf(!canBuildNodeAddons())("napi", () => {
       });
       console.log(JSON.stringify({ finalizedBeforeDrop, finalizedDuringCall: addon.finalized() }));
     `;
-      await using proc = spawn({
-        cmd: [bunExe(), "-e", code],
-        env: { ...bunEnv, BUN_JSC_slowPathAllocsBetweenGCs: "3" },
-        stdout: "pipe",
-        stderr: "pipe",
-      });
-      const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
-      expect({ stdout: stdout.trim(), stderr, exitCode }).toEqual({
-        stdout: JSON.stringify({ finalizedBeforeDrop: 0, finalizedDuringCall: 3 }),
-        stderr: "",
-        exitCode: 0,
-      });
-    },
-  );
+    await using proc = spawn({
+      cmd: [bunExe(), "-e", code],
+      env: { ...bunEnv, BUN_JSC_slowPathAllocsBetweenGCs: "3" },
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    expect({ stdout: stdout.trim(), stderr, exitCode }).toEqual({
+      stdout: JSON.stringify({ finalizedBeforeDrop: 0, finalizedDuringCall: 3 }),
+      stderr: "",
+      exitCode: 0,
+    });
+  });
 
   it("napi_reference_unref can be called from finalizers in regular modules", async () => {
     // This test ensures that napi_reference_unref can be called during GC
@@ -2241,11 +2297,12 @@ describe.skipIf(!canBuildNodeAddons())("napi_create_string_latin1", () => {
       process.exit(growthMB > Number(process.env.THRESHOLD_MB) ? 1 : 0);
     `;
     // 300 iterations * 256 KiB = 75 MB if every WTFStringImpl leaks.
-    // ASAN's quarantine inflates RSS; widen the threshold there.
+    // ASAN's quarantine would hold all 75 MB of what was freed, as if it had leaked: it is off.
+    // What is left of ASAN inflates RSS; widen the threshold there.
     const thresholdMB = isASAN ? 48 : 24;
     await using proc = Bun.spawn({
       cmd: [bunExe(), "--smol", "-e", fixture],
-      env: { ...bunEnv, THRESHOLD_MB: String(thresholdMB) },
+      env: { ...withoutAsanQuarantine(bunEnv), THRESHOLD_MB: String(thresholdMB) },
       stdout: "pipe",
       stderr: "pipe",
     });
@@ -2376,8 +2433,7 @@ describe.skipIf(!canBuildNodeAddons())("cleanup hooks", () => {
     `;
 
     // Returns stdout as a sorted list of lines. The addons print with printf(),
-    // which on Windows ends lines with \r\n and buffers each addon's output in
-    // its own CRT until exit, so only the set of lines is stable there.
+    // which on Windows ends lines with \r\n.
     async function run(code: string, env: Record<string, string>) {
       await using proc = spawn({
         cmd: [bunExe(), "-e", code],

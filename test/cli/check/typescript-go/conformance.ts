@@ -1,5 +1,6 @@
 import { afterAll, expect, test } from "bun:test";
 import { bunEnv, bunExe, isASAN, isDebug, tempDir } from "harness";
+import { readdirSync, readFileSync } from "node:fs";
 import { availableParallelism } from "node:os";
 import { join } from "node:path";
 
@@ -37,7 +38,15 @@ export function conformance(shard: number, shards: number) {
   const bundle = () =>
     (written ??= (async () => {
       const path = join(String(dir), "bundle.txt");
-      await Bun.write(path, Bun.zstdDecompressSync(await Bun.file(join(import.meta.dir, "bundle.zst")).bytes()));
+      const files = [Bun.zstdDecompressSync(await Bun.file(join(import.meta.dir, "bundle.zst")).bytes())];
+      // If two files have the same path, the last one counts.
+      const overrides = join(import.meta.dir, "overrides");
+      for (const name of readdirSync(overrides)) {
+        const bytes = readFileSync(join(overrides, name));
+        const header = `=== ${reference}/submodule/compiler/${name} ${bytes.length}\n`;
+        files.push(Buffer.from(header), bytes, Buffer.from("\n"));
+      }
+      await Bun.write(path, Buffer.concat(files));
       return path;
     })());
   const runWith = async (...flags: string[]) => {
@@ -86,14 +95,15 @@ export function conformance(shard: number, shards: number) {
     10 * 60_000,
   );
 
-  // A task can be discarded, by timing, and its file checked again. Whatever the first visit has shared by then stays.
+  // Which file is checked first depends on timing. A task can be discarded, by timing, and its file checked again. Whatever the first
+  // visit has shared by then stays.
   // `bun build --compile --aot` lowers a file with the types of the visit that counts, so they are compared too.
   test.concurrent.skipIf(isSkipped)(
-    "Errors, Types, Symbols: the same if every file's first visit is discarded and the file is checked again",
+    "Errors, Types, Symbols: the same if the last file is checked first and every file's first visit is discarded",
     async () => {
       // Each run uses every core, so they take turns.
       await run();
-      const stdout = await runWith("--discard-first-visits", "--types-and-symbols");
+      const stdout = await runWith("--last-file-first", "--discard-first-visits", "--types-and-symbols");
       expect(stdout.split("\n").filter(line => line.startsWith("FAIL "))).toEqual([]);
       for (const kind of ["Errors", "Types", "Symbols"]) {
         expect(stdout).toMatch(new RegExp(`100\\.00%  of \\d+ ${kind}, byte for byte`));

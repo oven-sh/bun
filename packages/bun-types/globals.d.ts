@@ -1337,7 +1337,79 @@ interface ImportMetaEnv {
   [key: string]: string | undefined;
 }
 
-interface ImportMeta {
+declare module "bun" {
+  /** Options for {@link ImportMeta.glob} */
+  interface ImportMetaGlobOptions {
+    /**
+     * Import the modules with `import` statements instead of `() => import()`
+     *
+     * @default false
+     */
+    eager?: boolean;
+    /**
+     * Import this export, such as `"default"`, instead of the module namespace object
+     */
+    import?: string;
+    /**
+     * Query string to append to each import path
+     */
+    query?: string | Record<string, string | number | boolean>;
+    /**
+     * The directory that relative patterns and the result's keys are relative
+     * to. It starts with `./` or `../` (from the importing file) or `/` (from the
+     * project root).
+     */
+    base?: string;
+    /**
+     * Also match dotfiles and files in `node_modules`
+     *
+     * @default false
+     */
+    exhaustive?: boolean;
+  }
+
+  namespace __internal {
+    // `ImportMeta` inherits `glob` so that another package's `ImportMeta.glob`, such as
+    // the one in `vite/client`, overrides it no matter which of the two is loaded first.
+    interface ImportMetaGlob {
+      /**
+       * Import every module that matches a glob pattern. Compatible with
+       * [Vite's `import.meta.glob`](https://vite.dev/guide/features#glob-import).
+       *
+       * Bun's transpiler and bundler replace the call with an object literal, so
+       * the arguments must be literals.
+       *
+       * @example
+       * ```ts
+       * const pages = import.meta.glob("./pages/*.tsx");
+       * // {
+       * //   "./pages/about.tsx": () => import("./pages/about.tsx"),
+       * //   "./pages/home.tsx": () => import("./pages/home.tsx"),
+       * // }
+       * ```
+       */
+      glob<TModule = unknown>(
+        pattern: string | string[],
+        options?: Bun.ImportMetaGlobOptions & { eager?: false },
+      ): Record<string, () => Promise<TModule>>;
+      /**
+       * @example
+       * ```ts
+       * const pages = import.meta.glob("./pages/*.tsx", { eager: true });
+       * // import * as about from "./pages/about.tsx";
+       * // import * as home from "./pages/home.tsx";
+       * // { "./pages/about.tsx": about, "./pages/home.tsx": home }
+       * ```
+       */
+      glob<TModule = unknown>(
+        pattern: string | string[],
+        options: Bun.ImportMetaGlobOptions & { eager: true },
+      ): Record<string, TModule>;
+    }
+  }
+}
+
+interface ImportMeta extends Bun.__internal.ImportMetaGlob {
   /**
    * `file://` url string for the current module.
    *
@@ -1367,6 +1439,9 @@ interface ImportMeta {
    * ```ts
    * import.meta.env === process.env
    * ```
+   *
+   * Under `bun test`, it's a view of `process.env` that also has Vite's `MODE`,
+   * `DEV`, `PROD`, `SSR` and `BASE_URL`.
    */
   readonly env: Bun.Env & NodeJS.ProcessEnv & ImportMetaEnv;
 
@@ -1480,6 +1555,54 @@ interface PromiseConstructor {
    * @returns A promise that resolves with the function's result
    */
   try<T, A extends any[] = []>(fn: (...args: A) => T | PromiseLike<T>, ...args: A): Promise<T>;
+
+  /**
+   * Wait for every value of an object, like `Promise.all` does for the elements of a list.
+   *
+   * The returned promise fulfills with a new object without a prototype. It holds each
+   * fulfilled value under the key of its promise, in the order of the keys. If a promise
+   * rejects, the returned promise rejects with that reason.
+   *
+   * Only own enumerable properties are read. Their keys can be strings or symbols.
+   *
+   * @example
+   * ```ts
+   * const { user, posts } = await Promise.allKeyed({
+   *   user: fetchUser(id),
+   *   posts: fetchPosts(id),
+   * });
+   * ```
+   *
+   * @param promises - An object whose values are promises or plain values
+   * @returns A promise of an object with the same keys and the fulfilled values
+   */
+  allKeyed<T extends object>(promises: T): Promise<{ -readonly [K in keyof T]: Awaited<T[K]> }>;
+
+  /**
+   * Wait until every value of an object has settled, like `Promise.allSettled` does for
+   * the elements of a list.
+   *
+   * The returned promise fulfills with a new object without a prototype. Under the key of
+   * each promise it holds `{ status: "fulfilled", value }` or `{ status: "rejected", reason }`.
+   * A rejection of one of the promises does not reject the returned promise.
+   *
+   * Only own enumerable properties are read. Their keys can be strings or symbols.
+   *
+   * @example
+   * ```ts
+   * const results = await Promise.allSettledKeyed({
+   *   user: fetchUser(id),
+   *   posts: fetchPosts(id),
+   * });
+   * if (results.posts.status === "rejected") console.error(results.posts.reason);
+   * ```
+   *
+   * @param promises - An object whose values are promises or plain values
+   * @returns A promise of an object with the same keys and the outcome of each value
+   */
+  allSettledKeyed<T extends object>(
+    promises: T,
+  ): Promise<{ -readonly [K in keyof T]: PromiseSettledResult<Awaited<T[K]>> }>;
 }
 
 interface Navigator {
@@ -1944,6 +2067,7 @@ declare var Response: Bun.__internal.UseLibDomIfAvailable<
      *
      * @param body Value to serialize with `JSON.stringify`
      * @param init Options for the response
+     * @throws {TypeError} If `JSON.stringify(body)` returns `undefined`, as it does for `undefined`, a symbol or a function
      * @link https://github.com/whatwg/fetch/issues/1389
      */
     json(body?: any, init?: ResponseInit | number): Response;
@@ -2099,6 +2223,10 @@ interface BunFetchRequestInit extends RequestInit {
    * default (h2 is offered iff the flag is on). `"h2"`, `"h3"` and `"h1"`
    * are aliases.
    *
+   * Without this option, a request the server refuses over HTTP/2 with
+   * `HTTP_1_1_REQUIRED` before sending a response is sent again over
+   * HTTP/1.1, unless its body is a stream.
+   *
    * Requires `https`. Not part of the Fetch API specification.
    * @experimental
    */
@@ -2109,6 +2237,11 @@ interface BunFetchRequestInit extends RequestInit {
    * body is not decompressed and the `Content-Encoding` header is preserved.
    * This can improve performance when you handle compressed data yourself or
    * forward it as-is.
+   *
+   * If the response ends before the compressed data does, Bun gives you the
+   * bytes it decoded. To reject such a response, pass `false` and pipe the body
+   * through a `DecompressionStream`.
+   *
    * Not part of the Fetch API specification.
    *
    * @default true

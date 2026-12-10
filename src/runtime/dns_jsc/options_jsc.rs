@@ -1,15 +1,18 @@
 //! `from_js`/`to_js` for `GetAddrInfo` and its nested option types, plus
-//! `address_to_js`/`addr_info_to_js_array`. The pure types stay in `src/dns/`.
+//! `results_to_js`. The pure types stay in `src/dns/`.
 
+use bun_jsc::bindgen::JsHeap;
 use bun_jsc::{JSGlobalObject, JSValue, JsResult, StringJsc as _};
 
 use bun_dns::OptionsFromJsError as FromJSError;
+use bun_dns::address_to_string;
 use bun_dns::{
-    BACKEND_LABEL, Backend, FAMILY_MAP, Family, GetAddrInfoResult as GaiResult, Options,
-    PROTOCOL_MAP, Protocol, ResultAny, SOCKET_TYPE_MAP, SocketType,
+    BACKEND_LABEL, Backend, FAMILY_MAP, Family, GetAddrInfoResult as GaiResult, Options, Order,
+    PROTOCOL_MAP, Protocol, SOCKET_TYPE_MAP, SocketType,
 };
-use bun_dns::{addr_info_count, address_to_string};
 
+use crate::dns_jsc::answer_jsc::{array, to_js_result};
+use crate::generated_bindgen::answer_jsc::LookupAddress;
 use crate::generated_bindgen::dns::{AddrInfoHint, LookupOptions};
 
 pub(crate) fn options_from_js(value: &LookupOptions<'_>) -> Result<Options, FromJSError> {
@@ -106,78 +109,36 @@ fn backend_from_js(label: &[u8]) -> Result<Backend, FromJSError> {
         .ok_or(FromJSError::InvalidBackend)
 }
 
-pub(crate) fn result_any_to_js(
-    this: &ResultAny,
+pub(crate) fn results_to_js(list: &[GaiResult], global: &JSGlobalObject) -> JsResult<JSValue> {
+    JSValue::create_array_from_iter(global, list.iter(), |item| result_to_js(item, global))
+}
+
+/// The addresses as strings. Unlike in Node.js, a link-local one keeps its zone id, without which it cannot be reached.
+pub(crate) fn addresses_to_js(
+    list: &[GaiResult],
+    order: Order,
     global: &JSGlobalObject,
-) -> JsResult<Option<JSValue>> {
-    Ok(match this {
-        ResultAny::Addrinfo(addrinfo) => {
-            // LIFETIMES.tsv: GetAddrInfo.Result.Any.addrinfo is FFI → *mut libc::addrinfo
-            // (nullable raw pointer, no Option wrapper).
-            let addrinfo: *mut super::netc::addrinfo = *addrinfo;
-            if addrinfo.is_null() {
-                return Ok(None);
-            }
-            // SAFETY: addrinfo is a non-null *mut libc::addrinfo owned by the
-            // resolver; valid for the duration of this call.
-            Some(addr_info_to_js_array(unsafe { &*addrinfo }, global)?)
-        }
-        ResultAny::List(list) => 'brk: {
-            let array = JSValue::create_empty_array(global, list.len())?;
-            let items: &[GaiResult] = list.as_slice();
-            for (i, item) in (0_u32..).zip(items.iter()) {
-                array.put_index(global, i, result_to_js(item, global)?)?;
-            }
-            break 'brk Some(array);
-        }
+) -> JsResult<JSValue> {
+    let is_first = |it: &&GaiResult| match order {
+        Order::Verbatim => true,
+        Order::Ipv4first => it.address.family() == super::netc::AF_INET as _,
+        Order::Ipv6first => it.address.family() == super::netc::AF_INET6 as _,
+    };
+    let sorted = (list.iter().filter(is_first)).chain(list.iter().filter(|it| !is_first(it)));
+    array(global, sorted, |it| {
+        address_to_string(&it.address).into_js(global)
     })
 }
 
 pub(crate) fn result_to_js(this: &GaiResult, global: &JSGlobalObject) -> JsResult<JSValue> {
-    let obj = JSValue::create_empty_object(global, 3);
-    obj.put(global, b"address", address_to_js(&this.address, global)?);
-    obj.put(
-        global,
-        b"family",
-        // `bun_sys::net::Address` exposes `.family() -> i32`.
-        match this.address.family() {
-            f if f == super::netc::AF_INET as _ => JSValue::js_number(4.0),
-            f if f == super::netc::AF_INET6 as _ => JSValue::js_number(6.0),
-            _ => JSValue::js_number(0.0),
+    let result = LookupAddress {
+        address: address_to_string(&this.address),
+        family: match this.address.family() {
+            f if f == super::netc::AF_INET as _ => 4,
+            f if f == super::netc::AF_INET6 as _ => 6,
+            _ => 0,
         },
-    );
-    obj.put(global, b"ttl", JSValue::js_number(f64::from(this.ttl)));
-    Ok(obj)
-}
-
-pub(crate) fn address_to_js(
-    // `bun_dns::Address` is the `bun_sys::net::Address` sockaddr wrapper.
-    address: &bun_dns::Address,
-    global: &JSGlobalObject,
-) -> JsResult<JSValue> {
-    address_to_string(address).into_js(global)
-}
-
-fn addr_info_to_js_array(
-    addr_info: &super::netc::addrinfo,
-    global: &JSGlobalObject,
-) -> JsResult<JSValue> {
-    let array = JSValue::create_empty_array(global, addr_info_count(addr_info) as usize)?;
-
-    {
-        let mut j: u32 = 0;
-        let mut current: *const super::netc::addrinfo = addr_info;
-        // SAFETY: `current` walks the getaddrinfo(3) singly-linked result list;
-        // each node and its `ai_next` are valid until freeaddrinfo is called by
-        // the owner (which outlives this call).
-        while let Some(this_node) = unsafe { current.as_ref() } {
-            if let Some(result) = GaiResult::from_addr_info(this_node) {
-                array.put_index(global, j, result_to_js(&result, global)?)?;
-                j += 1;
-            }
-            current = this_node.ai_next;
-        }
-    }
-
-    Ok(array)
+        ttl: this.ttl,
+    };
+    to_js_result(result.into_js(JsHeap::from_global(global)), global)
 }

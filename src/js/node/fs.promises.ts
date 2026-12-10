@@ -45,12 +45,14 @@ function watch(filename: string | Buffer | URL, options: $Node.WatchOptions & { 
     filename: string | Buffer | Error | undefined;
   };
 
-  if (filename instanceof URL) {
-    throw new TypeError("Watch URLs are not supported yet");
-  } else if (Buffer.isBuffer(filename)) {
-    filename = filename.toString();
-  } else if (typeof filename !== "string") {
-    throw $ERR_INVALID_ARG_TYPE("filename", ["string", "Buffer", "URL"], filename);
+  if (typeof filename !== "string") {
+    if (Buffer.isBuffer(filename)) {
+      filename = filename.toString();
+    } else {
+      const path = require("internal/url").toPathIfFileURL(filename);
+      if (typeof path !== "string") throw $ERR_INVALID_ARG_TYPE("filename", ["string", "Buffer", "URL"], filename);
+      filename = path;
+    }
   }
   let nextEventResolve: (() => void) | null = null;
   if (typeof options === "string") {
@@ -301,6 +303,30 @@ const _appendFile = fs.appendFile.bind(fs);
 
 type TailParameters<F> = F extends (first: any, ...rest: infer Rest) => any ? Rest : never;
 
+// The native call takes the number alone. A collected handle closes it.
+async function withHandle(fn, handle, args) {
+  try {
+    return await fn(handle[kFd], ...args);
+  } finally {
+    // Reading it here keeps the handle in this function's frame across the await.
+    void handle[kFd];
+  }
+}
+
+function writeFileTo(fdOrPath, ...args: TailParameters<typeof _writeFile>) {
+  if (
+    !$isTypedArrayView(args[0]) &&
+    typeof args[0] !== "string" &&
+    ($isCallable(args[0]?.[Symbol.iterator]) || $isCallable(args[0]?.[Symbol.asyncIterator]))
+  ) {
+    $debug("fs.promises.writeFile async iterator slow path!");
+    // Node accepts an arbitrary async iterator here
+    // @ts-expect-error
+    return writeFileAsyncIterator(fdOrPath, ...args);
+  }
+  return _writeFile(fdOrPath, ...args);
+}
+
 // Argument validation must run at the first .next(), not at call time: Node's
 // fs/promises glob is an async generator whose body constructs Glob lazily.
 async function* glob(pattern, options) {
@@ -310,7 +336,7 @@ async function* glob(pattern, options) {
 const exports = {
   access: asyncWrap(fs.access, "access"),
   appendFile: async function (fileHandleOrFdOrPath, ...args: TailParameters<typeof _appendFile>) {
-    fileHandleOrFdOrPath = fileHandleOrFdOrPath?.[kFd] ?? fileHandleOrFdOrPath;
+    if (fileHandleOrFdOrPath?.[kFd] !== undefined) return withHandle(_appendFile, fileHandleOrFdOrPath, args);
     return _appendFile(fileHandleOrFdOrPath, ...args);
   },
   close: asyncWrap(fs.close, "close"),
@@ -366,22 +392,12 @@ const exports = {
   write: asyncWrap(fs.write, "write"),
   readdir: asyncWrap(fs.readdir, "readdir"),
   readFile: async function (fileHandleOrFdOrPath, ...args: TailParameters<typeof _readFile>) {
-    fileHandleOrFdOrPath = fileHandleOrFdOrPath?.[kFd] ?? fileHandleOrFdOrPath;
+    if (fileHandleOrFdOrPath?.[kFd] !== undefined) return withHandle(_readFile, fileHandleOrFdOrPath, args);
     return _readFile(fileHandleOrFdOrPath, ...args);
   },
   writeFile: async function (fileHandleOrFdOrPath, ...args: TailParameters<typeof _writeFile>) {
-    fileHandleOrFdOrPath = fileHandleOrFdOrPath?.[kFd] ?? fileHandleOrFdOrPath;
-    if (
-      !$isTypedArrayView(args[0]) &&
-      typeof args[0] !== "string" &&
-      ($isCallable(args[0]?.[Symbol.iterator]) || $isCallable(args[0]?.[Symbol.asyncIterator]))
-    ) {
-      $debug("fs.promises.writeFile async iterator slow path!");
-      // Node accepts an arbitrary async iterator here
-      // @ts-expect-error
-      return writeFileAsyncIterator(fileHandleOrFdOrPath, ...args);
-    }
-    return _writeFile(fileHandleOrFdOrPath, ...args);
+    if (fileHandleOrFdOrPath?.[kFd] !== undefined) return withHandle(writeFileTo, fileHandleOrFdOrPath, args);
+    return writeFileTo(fileHandleOrFdOrPath, ...args);
   },
   readlink: asyncWrap(fs.readlink, "readlink"),
   realpath: asyncWrap(fs.realpathNative, "realpath"),

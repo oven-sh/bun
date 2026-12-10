@@ -1,7 +1,7 @@
 /**
  * The per-crate Rust build (scripts/build/rust/) re-implements the parts of cargo that sit between a unit graph
  * and a rustc process: reading manifests (toml.ts), turning a unit into an argv/env (units.ts), and, at build time,
- * parsing build-script directives and rewriting rustc's dep-info into a ninja depfile (run.ts). These are the pure
+ * parsing build-script directives and rewriting rustc's dep-info into a depfile (run.ts). These are the pure
  * pieces; each is checked against fixed input with the exact output expected.
  */
 import { describe, expect, test } from "bun:test";
@@ -159,11 +159,10 @@ function manifestIn(dir: string, over: Partial<RustcUnitManifest>): RustcUnitMan
     env: {},
     output: join(dir, "deps", "libdemo-0123.rlib"),
     rmeta: join(dir, "deps", "libdemo-0123.rmeta"),
-    rmetaNinjaName: join("deps", "libdemo-0123.rmeta"),
     binDestination: undefined,
     linkArgSelectors: ["all"],
     depInfo: join(dir, "deps", "demo-0123.d"),
-    depfile: join(dir, "deps", "demo-0123.d.ninja"),
+    depfile: join(dir, "deps", "demo-0123.d.edge"),
     buildScriptOutput: undefined,
     depBuildScriptOutputs: [],
     phases: undefined,
@@ -196,16 +195,11 @@ describe("writeDepfile", () => {
     writeDepfile(unit);
     const abs = (p: string) => join(root, p).replace(/ /g, "\\ ");
     expect(readFileSync(unit.depfile, "utf8")).toBe(
-      [
-        `${unit.output}: ${abs("src/lib.rs")} ${abs("src/with space.rs")} ${join(root, "deps", "libdep-9.rmeta")}`,
-        `${abs("src/lib.rs")}:`,
-        `${abs("src/with space.rs")}:`,
-        ``,
-      ].join("\n"),
+      `${unit.output}: ${abs("src/lib.rs")} ${abs("src/with space.rs")} ${join(root, "deps", "libdep-9.rmeta")}\n`,
     );
   });
 
-  test("refuses dep-info with no rule for the output: ninja would never rebuild the crate", () => {
+  test("refuses dep-info with no rule for the output: the crate would never be rebuilt", () => {
     using dir = tempDir("rust-depfile-norule", {});
     const root = String(dir);
     mkdirSync(join(root, "deps"));
@@ -269,7 +263,6 @@ describe("rustcInvocation", () => {
       manifestIn(String(dir), {
         kind: "bin",
         rmeta: undefined,
-        rmetaNinjaName: undefined,
         linkArgSelectors: ["all", "bins", "bin=my-bin"],
         buildScriptOutput: join(String(dir), "own.json"),
       }),
@@ -446,7 +439,7 @@ describe("buildRustGraph + unitManifest", () => {
     const m = unitManifest(context(graph), bin) as RustcUnitManifest;
     expect(m.kind).toBe("bin");
     expect(m.binDestination).toBe("/build/codegen/my-bin.exe");
-    expect(m.rmetaNinjaName).toBeUndefined();
+    expect(m.rmeta).toBeUndefined();
     expect(m.linkArgSelectors).toEqual(["all", "bins", "bin=my-bin"]);
     expect(m.env.CARGO_BIN_NAME).toBe("my-bin");
     expect(m.env.CARGO_PRIMARY_PACKAGE).toBe("1");
@@ -454,7 +447,7 @@ describe("buildRustGraph + unitManifest", () => {
 
     const depManifest = unitManifest(context(graph), dep) as RustcUnitManifest;
     expect(depManifest.binDestination).toBeUndefined();
-    expect(depManifest.rmetaNinjaName).toBe(join("rust-target/shim", triple, "deps", `libdep_a-${dep.hash}.rmeta`));
+    expect(depManifest.rmeta).toBe(join("/build/rust-target/shim", triple, "deps", `libdep_a-${dep.hash}.rmeta`));
     expect(depManifest.linkArgSelectors).toEqual(["all"]);
     expect(depManifest.args).toEqual(DEP_ARGS(dep));
   });
@@ -496,6 +489,9 @@ describe("buildRustGraph + unitManifest", () => {
     // The root is named like every other library: by its crate and its hash.
     expect(abort.root.output).toBe(join("/build/rust-target", triple, "deps", `libmy_root-${abort.root.hash}.rlib`));
     expect(linkedRlibs(abort).map(u => u.crateName)).toEqual(["my_root", "std", "panic_abort"]);
+    // Another program can link a part of the graph.
+    const std = abort.units.find(u => u.crateName === "std")!;
+    expect(linkedRlibs(abort, std).map(u => u.crateName)).toEqual(["std", "panic_abort"]);
 
     const unwind = buildRustGraph(plan("unwind"), "/build/rust-target");
     expect(linkedRlibs(unwind).map(u => u.crateName)).toEqual(["my_root", "std", "panic_unwind"]);
@@ -516,5 +512,59 @@ describe("buildRustGraph + unitManifest", () => {
     const flagged = buildRustGraph(planWith(["-Ctarget-cpu=native"]), "/build/rust-target/shim").units[0];
     expect(flagged.hash).not.toBe(plain.hash);
     expect(flagged.symbolHash).toBe(plain.symbolHash);
+    expect(flagged.cargoHash).toBe(plain.cargoHash);
+  });
+
+  const unitsOf = (plan: RustPlan) => buildRustGraph(plan, "/build/rust-target/shim").units;
+  const on = (index: number, name: string) => ({ index, extern_crate_name: name, public: false, noprelude: false });
+  /** What can change underneath `my-bin`. */
+  const underneath: [string, (units: UnitGraphUnit[]) => void][] = [
+    ["a dependency is taken away", units => (units[1].dependencies = [])],
+    ["a dependency gets a feature", units => (units[0].features = ["extra"])],
+    [
+      "a build script is added",
+      units => {
+        const target = { ...units[1].target, kind: ["custom-build"], name: "build-script-build" };
+        units.push(
+          { ...units[1], target, platform: null, dependencies: [] },
+          { ...units[1], target, mode: "run-custom-build", dependencies: [on(2, "build_script_build")] },
+        );
+        units[1].dependencies.push(on(3, "build_script_build"));
+      },
+    ],
+  ];
+
+  test.each(underneath)("a crate keeps its symbols, and no file name or cache, when %s", (_, change) => {
+    const binOf = (plan: RustPlan) => {
+      plan.unitGraph.units[1].profile = { ...profile, incremental: true };
+      const graph = buildRustGraph(plan, "/build/rust-target/shim");
+      const bin = graph.units[1];
+      const { args } = unitManifest(context(graph), bin) as RustcUnitManifest;
+      expect(args).toContain(`incremental=${join(targetDir, "incremental", bin.cargoHash)}`);
+      return bin;
+    };
+    const changed = planWith([]);
+    change(changed.unitGraph.units);
+    const [before, after] = [binOf(planWith([])), binOf(changed)];
+    expect(after.symbolHash).toBe(before.symbolHash);
+    expect(after.hash).not.toBe(before.hash);
+    expect(after.cargoHash).not.toBe(before.cargoHash);
+  });
+
+  test("builds of one crate that can meet in a rustc have their own symbols", () => {
+    const plan = planWith([]);
+    const { units } = plan.unitGraph;
+    const newer = { ...registry, id: registry.id.replace("1.2.3", "2.0.0"), version: "2.0.0" };
+    plan.packages[newer.id] = newer;
+    const before = unitsOf(plan)[0].symbolHash;
+    units.push(
+      { ...units[0], is_std: true },
+      { ...units[0], platform: null },
+      { ...units[0], pkg_id: newer.id },
+      { ...units[0], features: ["extra"] },
+    );
+    expect(unitsOf(plan)[0].symbolHash).toBe(before);
+    units.push({ ...units[0], dependencies: [on(4, "newer")] });
+    expect(new Set(unitsOf(plan).map(unit => unit.symbolHash)).size).toBe(units.length);
   });
 });

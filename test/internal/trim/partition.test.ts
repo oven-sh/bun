@@ -8,7 +8,10 @@ import type { Feature, FeatureModel } from "../../../scripts/build/trim/features
 import { EdgeKind, type PartitionFailure } from "../../../scripts/build/trim/partition.ts";
 import {
   describeFailures,
+  describeFiller,
+  describeSections,
   foldedEntryPointsHeading,
+  holeSizesWithoutFeatures,
   maxChainLength,
   maxPrintedFailures,
   writeReviewFiles,
@@ -222,6 +225,47 @@ describe("the partition", () => {
     expect(Array.from(result.isRoot)).toEqual([1, 1, 1]);
     expect(result.retained()).toEqual(["main", "orphan", "orphanTarget"]);
     expect(result.unexplainedBytes).toBe(0x4000);
+    expect(result.unexplained).toEqual([result.node("orphan"), result.node("orphanTarget")]);
+  });
+
+  test("sections are listed by where they lie and where they come from", () => {
+    const graph = {
+      size: Float64Array.of(0, 3_000_000, 1_000_000, 500_000),
+      output: [".text", ".rdata", ".rdata", ".text"],
+      object: ["main.obj", "C:\\build\\one.lib(a.obj)", "/build/two.a(b.o)", "C:\\build\\one.lib(a.obj)"],
+      section: [".text", ".rdata$r", ".rdata", ".text$x"],
+      names: [["main"], ["table", "alias"], [], ["handler"]],
+    };
+    expect(describeSections(graph, [1, 2, 3])).toEqual([
+      "by output section: .rdata 4.00 MB, .text 0.50 MB",
+      "by section: .rdata$r 3.00 MB, .rdata 1.00 MB, .text$x 0.50 MB",
+      "by input: one.lib(a.obj) 3.50 MB, two.a(b.o) 1.00 MB",
+      "3000000 bytes: one.lib(a.obj) .rdata$r table",
+      "1000000 bytes: two.a(b.o) .rdata",
+      "500000 bytes: one.lib(a.obj) .text$x handler",
+    ]);
+  });
+
+  test("ranges that can be cut and touch are one hole, and the smallest holes stay as filler", () => {
+    const range = (start: number, end: number, canBeCut = true) => ({
+      start,
+      end,
+      set: 1,
+      isCode: true,
+      canBeCut,
+      canBeFilled: true,
+    });
+    const sizes = holeSizesWithoutFeatures([
+      range(0x5000, 0x6000),
+      range(0x1000, 0x2000),
+      range(0x2000, 0x4000),
+      range(0x4000, 0x5000, false),
+    ]);
+    expect(sizes).toEqual([0x3000, 0x1000]);
+    const many = Array.from({ length: 80 }, (_, index) => (index + 1) * 10_000);
+    expect(describeFiller(many)).toBe(
+      "80 holes; left as filler by 39 cuts 8.61 MB, 60 cuts 2.10 MB, 78 cuts 0.03 MB, 156 cuts 0.00 MB",
+    );
   });
 
   test("a section that is live only by a flag is neither a root nor retained", () => {
@@ -240,18 +284,48 @@ describe("the partition", () => {
         guardA: { to: ["entryA"] },
         guardB: { to: ["entryB"] },
         guardC: { to: ["entryC"] },
-        entryA: { size: 16, to: ["sharedAB"] },
-        entryB: { to: ["sharedAB"] },
-        entryC: { size: 16 },
-        sharedAB: { size: 0x4000 },
+        entryA: { to: ["sharedAB", "sharedABC"] },
+        entryB: { to: ["sharedAB", "sharedABC"] },
+        entryC: { to: ["sharedABC"] },
+        sharedAB: { size: 16 },
+        sharedABC: { size: 0x4000 },
       },
       [...twoFeaturesGuards, ["guardC", "entryC", C]],
     );
     expect(result.failures).toEqual([]);
-    expect(result.exactFeatures("entryA")).toEqual([A]);
-    expect(result.features("entryA")).toEqual([A, B]);
-    expect(result.features("entryC")).toEqual([C]);
-    expect(result.groupOfSet.has(result.setOf[result.node("entryC")]!)).toBe(false);
+    expect(result.exactFeatures("sharedAB")).toEqual([A, B]);
+    expect(result.features("sharedAB")).toEqual([A, B, C]);
+
+    const alone = partitioned(
+      {
+        main: { root: true, to: ["guardA", "guardB"] },
+        guardA: { to: ["entryA"] },
+        guardB: { to: ["entryB"] },
+        entryA: { to: ["sharedAB"] },
+        entryB: { to: ["sharedAB"] },
+        sharedAB: { size: 16 },
+      },
+      twoFeaturesGuards,
+    );
+    expect(alone.features("sharedAB")).toEqual([A, B]);
+    expect(alone.groupOfSet.has(alone.setOf[alone.node("sharedAB")]!)).toBe(false);
+  });
+
+  test("the small set of one feature joins no superset, so its functions leave with it", () => {
+    const result = partitioned(
+      {
+        main: { root: true, to: ["guardA", "guardB"] },
+        guardA: { to: ["entryA"] },
+        guardB: { to: ["entryB"] },
+        entryA: { size: 16, to: ["sharedAB"] },
+        entryB: { to: ["sharedAB"] },
+        sharedAB: { size: 0x4000 },
+      },
+      twoFeaturesGuards,
+    );
+    expect(result.failures).toEqual([]);
+    expect(result.features("entryA")).toEqual([A]);
+    expect(result.groupOfSet.has(result.setOf[result.node("entryA")]!)).toBe(false);
   });
 
   test("groups of features that only the command line enters come first, and features with dependents come last", () => {
@@ -259,6 +333,7 @@ describe("the partition", () => {
     expect(result.failures).toEqual([]);
     expect(result.groups.map(group => result.sets[group.set])).toEqual([[Tools], [A], [B]]);
     expect(result.layoutRank[Tools]).toBe(0);
+    expect(result.groupsOutsidePrograms).toBe(1);
     expect(result.groups.map(group => result.groupOfSet.get(group.set))).toEqual([0, 1, 2]);
   });
 
@@ -397,22 +472,25 @@ describe("an address in a static table", () => {
   test("keeps a small function in its own set, while its small neighbors join a superset", () => {
     const result = partitioned(
       {
-        main: { root: true, to: ["table", "guardA", "guardB"] },
+        main: { root: true, to: ["table", "guardA", "guardB", "guardC"] },
         table: { output: tableOutput, to: ["listedA"] },
         guardA: { to: ["entryA"] },
         guardB: { to: ["entryB"] },
-        listedA: { size: 16, to: ["sharedAB"] },
-        entryA: { size: 16, to: ["sharedAB"] },
-        entryB: { to: ["sharedAB"] },
-        sharedAB: { size: 0x4000 },
+        guardC: { to: ["entryC"] },
+        listedA: { size: 16, to: ["sharedABC"] },
+        entryA: { to: ["sharedAB", "sharedABC"] },
+        entryB: { to: ["listedA", "sharedAB", "sharedABC"] },
+        entryC: { to: ["sharedABC"] },
+        sharedAB: { size: 16 },
+        sharedABC: { size: 0x4000 },
       },
-      [["table", "listedA", A, builtinOfA], ...twoFeaturesGuards],
+      [["table", "listedA", A, builtinOfA], ...twoFeaturesGuards, ["guardC", "entryC", C]],
     );
     expect(result.failures).toEqual([]);
-    expect(result.exactFeatures("entryA")).toEqual([A]);
-    expect(result.features("entryA")).toEqual([A, B]);
-    expect(result.exactFeatures("listedA")).toEqual([A]);
-    expect(result.features("listedA")).toEqual([A]);
+    expect(result.exactFeatures("sharedAB")).toEqual([A, B]);
+    expect(result.features("sharedAB")).toEqual([A, B, C]);
+    expect(result.exactFeatures("listedA")).toEqual([A, B]);
+    expect(result.features("listedA")).toEqual([A, B]);
   });
 });
 

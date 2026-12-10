@@ -116,7 +116,6 @@ pub use draft::{
 mod draft {
 
     use core::fmt;
-    use core::ptr;
 
     use bun_alloc::{AllocError, Arena, ArenaVec, ArenaVecExt as _};
     use bun_ast::E::Rope;
@@ -170,13 +169,13 @@ mod draft {
 
     enum PrepareResult<'bump> {
         Value(Expr),
-        Section(&'bump mut Rope),
+        Section(&'bump mut Rope<'bump>),
         Key(&'bump [u8]),
     }
 
     impl<'bump> PrepareResult<'bump> {
         bun_core::enum_unwrap!(PrepareResult, Value   => into fn into_value   -> Expr);
-        bun_core::enum_unwrap!(PrepareResult, Section => into fn into_section -> &'bump mut Rope);
+        bun_core::enum_unwrap!(PrepareResult, Section => into fn into_section -> &'bump mut Rope<'bump>);
         bun_core::enum_unwrap!(PrepareResult, Key     => into fn into_key     -> &'bump [u8]);
     }
 
@@ -239,7 +238,7 @@ mod draft {
                         let offset = i32::try_from(line.as_ptr() as usize - src.as_ptr() as usize)
                             .unwrap()
                             + 1;
-                        let section: &mut Rope = Self::prepare_str(
+                        let section: &mut Rope<'_> = Self::prepare_str(
                             env,
                             source_path,
                             Usage::Section,
@@ -422,9 +421,7 @@ mod draft {
                         };
                         offset += 1;
                     }
-                    // JSON.parse("") would throw; json::parse_utf8 returns the
-                    // shared EMPTY_OBJECT static, which a later [section] write
-                    // could then mutate. Fall through to the string path instead.
+                    // JSON.parse("") would throw; json::parse_utf8 returns an empty object.
                     if val.is_empty() {
                         break 'out;
                     }
@@ -434,10 +431,10 @@ mod draft {
                     // `bun_ast::expr`) so the rest of this body works
                     // against a single `ExprData`.
                     let src = Source::init_path_string(source_path, val);
-                    let mut log = Log::init();
+                    let log = Log::init();
                     // Try to parse it and if it fails will just treat it as a string
                     let json_val: Expr =
-                        match bun_parsers::json::parse_utf8_impl::<true>(&src, &mut log, bump) {
+                        match bun_parsers::json::parse_utf8_impl::<true>(&src, &log, bump) {
                             Ok(v) => v,
                             Err(_) => {
                                 // JSON parse failed (e.g., single-quoted string like '${VAR}')
@@ -532,7 +529,7 @@ mod draft {
 
                 // RopeT is *Rope when usage==Section, else unit. In Rust we just
                 // keep an Option<&mut Rope> and ignore it for non-section usages.
-                let mut rope: Option<&'a mut Rope> = None;
+                let mut rope: Option<&'a mut Rope<'a>> = None;
                 let mut rope_parts: usize = 0;
 
                 let mut i: usize = 0;
@@ -885,10 +882,10 @@ mod draft {
             Ok(None)
         }
 
-        fn single_str_rope(ropealloc: &'a Arena, str_: &[u8]) -> OOM<&'a mut Rope> {
+        fn single_str_rope(ropealloc: &'a Arena, str_: &[u8]) -> OOM<&'a mut Rope<'a>> {
             let rope = ropealloc.alloc(Rope {
                 head: Expr::init(E::EString::init(str_), Loc::EMPTY),
-                next: ptr::null_mut(),
+                next: None,
             });
             Ok(rope)
         }
@@ -897,33 +894,33 @@ mod draft {
             bump: &'a Arena,
             ropealloc: &'a Arena,
             unesc: &mut ArenaVec<'a, u8>,
-            existing_rope: &mut Option<&'a mut Rope>,
+            existing_rope: &mut Option<&'a mut Rope<'a>>,
         ) -> OOM<()> {
             let slice = bump.alloc_slice_copy(&unesc[..]);
             let expr = Expr::init(E::EString::init(slice), Loc::EMPTY);
             if let Some(r) = existing_rope.as_deref_mut() {
-                let _ = r.append(expr, ropealloc)?;
+                r.append(expr, ropealloc);
             } else {
                 *existing_rope = Some(ropealloc.alloc(Rope {
                     head: expr,
-                    next: ptr::null_mut(),
+                    next: None,
                 }));
             }
             unesc.clear();
             Ok(())
         }
 
-        fn str_to_rope(ropealloc: &'a Arena, key: &[u8]) -> OOM<&'a mut Rope> {
+        fn str_to_rope(ropealloc: &'a Arena, key: &[u8]) -> OOM<&'a mut Rope<'a>> {
             let Some(mut dot_idx) = next_dot(key) else {
                 let rope = ropealloc.alloc(Rope {
                     head: Expr::init(E::EString::init(key), Loc::EMPTY),
-                    next: ptr::null_mut(),
+                    next: None,
                 });
                 return Ok(rope);
             };
-            let rope_head: &'a mut Rope = ropealloc.alloc(Rope {
+            let rope_head: &'a mut Rope<'a> = ropealloc.alloc(Rope {
                 head: Expr::init(E::EString::init(&key[..dot_idx]), Loc::EMPTY),
-                next: ptr::null_mut(),
+                next: None,
             });
 
             let mut segments: usize = 1;
@@ -932,14 +929,12 @@ mod draft {
                     Some(n) if segments < MAX_SECTION_ROPE_SEGMENTS => dot_idx + 1 + n,
                     _ => {
                         let rest = &key[dot_idx + 1..];
-                        let _ = rope_head
-                            .append(Expr::init(E::EString::init(rest), Loc::EMPTY), ropealloc)?;
+                        rope_head.append(Expr::init(E::EString::init(rest), Loc::EMPTY), ropealloc);
                         break;
                     }
                 };
                 let part = &key[dot_idx + 1..next_dot_idx];
-                let _ =
-                    rope_head.append(Expr::init(E::EString::init(part), Loc::EMPTY), ropealloc)?;
+                rope_head.append(Expr::init(E::EString::init(part), Loc::EMPTY), ropealloc);
                 segments += 1;
                 dot_idx = next_dot_idx;
             }
@@ -1095,10 +1090,7 @@ mod draft {
                 bun_ast::ToSourceOptions { convert_bom: true },
             ) {
                 Ok(source) => {
-                    if source
-                        .check_parseable_len(&mut log, "INI document")
-                        .is_err()
-                    {
+                    if source.check_parseable_len(&log, "INI document").is_err() {
                         report_log(&mut log, diagnostics);
                         continue;
                     }
@@ -1111,7 +1103,7 @@ mod draft {
             bun_core::handle_oom(parse_npmrc_into(
                 install,
                 env,
-                &mut log,
+                &log,
                 &sources[source_idx],
                 source_idx as u32,
                 &mut configs,
@@ -1119,7 +1111,7 @@ mod draft {
             report_log(&mut log, diagnostics);
         }
 
-        resolve_url_auth(install, bunfig, &configs, &sources, &mut log);
+        resolve_url_auth(install, bunfig, &configs, &sources, &log);
         report_log(&mut log, diagnostics);
     }
 
@@ -1130,15 +1122,13 @@ mod draft {
             return;
         }
         if log.has_errors() {
-            let path: &[u8] = log
-                .msgs
-                .iter()
+            let path: &[u8] = (log.msgs.get_mut().iter())
                 .find(|msg| msg.kind == bun_ast::Kind::Err)
                 .and_then(|msg| msg.data.location.as_ref())
                 .map_or(b"", |loc| &loc.file);
             bun_core::warn!(
                 "Encountered {} while reading <b>{}<r>:\n\n",
-                if log.errors == 1 {
+                if log.errors.get() == 1 {
                     "an error"
                 } else {
                     "errors"
@@ -1146,9 +1136,7 @@ mod draft {
                 bstr::BStr::new(path),
             );
         }
-        let _ = log.print(std::ptr::from_mut::<bun_core::io::Writer>(
-            Output::error_writer(),
-        ));
+        let _ = log.print(Output::error_writer());
         log.reset();
     }
 
@@ -1291,7 +1279,7 @@ mod draft {
         bunfig: &BunInstall,
         configs: &[ConfigItem],
         sources: &[Source],
-        log: &mut Log,
+        log: &Log,
     ) {
         install.url_auth.clear();
         for ConfigItem {
@@ -1361,7 +1349,7 @@ mod draft {
     pub fn load_npmrc(
         install: &mut BunInstall,
         env: &DotEnvLoader,
-        log: &mut Log,
+        log: &Log,
         source: &Source,
     ) -> OOM<()> {
         let mut configs: Vec<ConfigItem> = Vec::new();
@@ -1375,7 +1363,7 @@ mod draft {
     fn parse_npmrc_into(
         install: &mut BunInstall,
         env: &DotEnvLoader,
-        log: &mut Log,
+        log: &Log,
         source: &Source,
         source_idx: u32,
         configs: &mut Vec<ConfigItem>,
@@ -1390,7 +1378,9 @@ mod draft {
         // We need to dupe all strings
         let out = &parser.out;
         // Relative paths in a `.npmrc` are resolved against the directory that contains it.
-        let dir = bun_core::dirname(source.path.text).unwrap_or_default();
+        let dir = bun_paths::dirname_or_root(source.path.text);
+        let resolve_path =
+            |path: &[u8]| BunInstall::resolve_path(dir, &bun_paths::from_portable(path));
 
         if let Some(query) = out.as_property(b"registry") {
             if let Some(str_) = query.expr.as_utf8_string_literal() {
@@ -1402,7 +1392,7 @@ mod draft {
 
         if let Some(query) = out.as_property(b"cache") {
             if let Some(str_) = query.expr.as_utf8_string_literal() {
-                install.cache_directory = Some(BunInstall::resolve_path(dir, str_));
+                install.cache_directory = Some(resolve_path(str_));
             } else if let Some(b) = query.expr.as_bool() {
                 install.disable_cache = Some(!b);
             }
@@ -1440,7 +1430,7 @@ mod draft {
 
         if let Some(query) = cafile {
             if let Some(cafile) = query.expr.as_string_cloned(bump)? {
-                install.cafile = Some(BunInstall::resolve_path(dir, cafile));
+                install.cafile = Some(resolve_path(cafile));
             }
         }
 
@@ -1618,7 +1608,7 @@ mod draft {
     /// to the shared `create_matcher` helper in `bun_install_types::NodeLinker`.
     fn pnpm_matcher_from_expr(
         expr: &Expr,
-        log: &mut Log,
+        log: &Log,
         source: &Source,
         bump: &Arena,
     ) -> Result<PnpmMatcher, FromExprError> {

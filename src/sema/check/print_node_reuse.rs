@@ -151,6 +151,7 @@ impl<'p> Printer<'_, 'p, '_> {
                 }
                 // An export of a module or a namespace.
                 (file, variable @ Decl::Var(_)) => Some((file, self.c.hir(file).node(variable))),
+                (file, Decl::ExportExpr(export)) => Some((file, self.c.hir(file).node(export))),
                 // Among assignment declarations, the first annotated one determines the type.
                 (file, Decl::Expando(first) | Decl::ThisProperty(first)) => {
                     let list = self.c.assignments_of_symbol(*symbol);
@@ -1433,7 +1434,8 @@ impl<'p> Printer<'_, 'p, '_> {
                     .into_iter()
                     .map(|parameter| self.c.type_param(file, parameter))
                     .collect();
-                let outer_scope = self.enter_new_scope(&[], &infer_type_parameters, None, false);
+                let mapper = MapperId::IDENTITY;
+                let outer_scope = self.enter_new_scope(&[], &infer_type_parameters, None, mapper);
                 let extends = self.visit_existing_type_node(file, extends, 0);
                 let yes = self.visit_existing_type_node(file, yes, 0);
                 self.leave_scope(&outer_scope);
@@ -1462,7 +1464,7 @@ impl<'p> Printer<'_, 'p, '_> {
             TypeNodeKind::Mapped(m) => {
                 let mapped = hir[m];
                 let key = self.c.type_param(file, mapped.param);
-                let outer_scope = self.enter_new_scope(&[], &[key], None, false);
+                let outer_scope = self.enter_new_scope(&[], &[key], None, MapperId::IDENTITY);
                 let name = self.type_parameter_to_name(key);
                 // The node builder sets `EFSingleLine` on its copy, not on what is inside. The
                 // transformer leaves the node unchanged.
@@ -1600,7 +1602,7 @@ impl<'p> Printer<'_, 'p, '_> {
             .iter()
             .map(|tp| self.c.declared_type_of_type_parameter(file, tp))
             .collect();
-        self.enter_new_scope(&parameters, &type_parameters, None, false)
+        self.enter_new_scope(&parameters, &type_parameters, None, MapperId::IDENTITY)
     }
 
     /// `trackExistingEntityName(node.Name())` for the `TypeParameterDeclaration` `tp`. A missing
@@ -2087,8 +2089,13 @@ impl<'p> Printer<'_, 'p, '_> {
             .rev()
             .find(|local| local.0 == first && meaning == SymFlags::VALUE);
         let there = match parameter {
-            Some(&(_, Some(parameter))) => Some(parameter),
-            Some(&(_, None)) => return here.is_some(),
+            Some(&(_, Some(parameter), _)) => Some(parameter),
+            Some(&(_, None, is_expanded)) => {
+                if here.is_some() && !is_expanded {
+                    self.report_entity_name(file, node);
+                }
+                return here.is_some();
+            }
             None => {
                 self.c
                     .note_use_of_tracked_name(at.file, at.scope, first, meaning);
@@ -2108,7 +2115,7 @@ impl<'p> Printer<'_, 'p, '_> {
             }
             (Some(there), None) => there,
             _ => {
-                self.report_inference_fallback(file, node);
+                self.report_entity_name(file, node);
                 return true;
             }
         };
@@ -2117,11 +2124,27 @@ impl<'p> Printer<'_, 'p, '_> {
             return false;
         }
         if !self.c.is_symbol_accessible_at(symbol, meaning, true, at) {
-            self.report_inference_fallback(file, node);
+            self.report_entity_name(file, node);
             return true;
         }
         self.track_symbol(symbol, meaning);
         false
+    }
+
+    /// `ReportInferenceFallback` for the entity name `node`. The parameter name in a type predicate isn't a node here, and
+    /// then `node` is the predicate.
+    fn report_entity_name(&mut self, file: FileId, node: hir::Node) {
+        let hir = self.c.hir(file);
+        match hir.data(node) {
+            NodeData::Type(predicate)
+                if matches!(hir[predicate].kind, TypeNodeKind::Predicate { .. }) =>
+            {
+                if let Some(tracker) = self.tracker.as_deref_mut() {
+                    tracker.report_predicate_parameter(self.c, file, predicate);
+                }
+            }
+            _ => self.report_inference_fallback(file, node),
+        }
     }
 
     /// `serializeTypeName` for the entity name `names` in `scope` of `file`. Returns `None` if its
@@ -2187,7 +2210,33 @@ impl Checker<'_, '_> {
             let names = self.tracked_names.entry(file).or_default();
             if !names.contains(&used) {
                 names.push(used);
+                self.note_import_of_later_file(file, scope, name, meaning);
             }
+        }
+    }
+
+    /// `tracked_names` is only for this task, and another task may check `file`.
+    fn note_import_of_later_file(
+        &mut self,
+        file: FileId,
+        scope: ScopeId,
+        name: Atom,
+        meaning: SymFlags,
+    ) {
+        let files = self.files();
+        let rank = |file: FileId| files.rank_of_file(file);
+        if !(self.task.file).is_some_and(|visited| rank(visited) < rank(file)) {
+            return;
+        }
+        let start = self.bound(file).scope_to_resolve_from(scope, name);
+        let lookup = &mut |_, entry: Option<Sym>, meaning: SymFlags| {
+            entry.filter(|&sym| files.means(sym, meaning))
+        };
+        if let Ok(Some(found)) = files.resolve_with(file, start, name, meaning, false, lookup)
+            && let Some(&part) = files.parts(found).iter().find(|part| part.file == file)
+            && files.flags(part).contains(SymFlags::ALIAS)
+        {
+            self.imports_referenced_in_later_files.insert(part);
         }
     }
 

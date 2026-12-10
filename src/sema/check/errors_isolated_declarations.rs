@@ -147,7 +147,7 @@ impl<'p, 's> Checker<'p, 's> {
     /// both in file order.
     pub(super) fn finish_isolated_declarations(&mut self, tx: Emit) {
         let (file, mut reported) = (tx.file, tx.reported);
-        reported.shared_sort_by(|a, b| {
+        reported.shared_sort_by_as_go(|a, b| {
             (a.start, a.end, a.code)
                 .cmp(&(b.start, b.end, b.code))
                 .then_with(|| a.args.cmp(&b.args))
@@ -167,7 +167,7 @@ impl<'p, 's> Checker<'p, 's> {
         }
         for mut one in all {
             if one.is_merged {
-                one.related.shared_sort_by(|a, b| {
+                one.related.shared_sort_by_as_go(|a, b| {
                     (a.file, a.start, a.end)
                         .cmp(&(b.file, b.start, b.end))
                         .then(a.code.cmp(&b.code))
@@ -727,6 +727,28 @@ impl<'p, 's> Checker<'p, 's> {
         }
     }
 
+    /// `iso_report` for the parameter name in `predicate`, which is its first word or the one after `asserts`.
+    pub(super) fn iso_report_predicate_parameter(&mut self, tx: &mut Emit, predicate: TypeNodeId) {
+        let hir = self.hir(tx.file);
+        let TypeNodeKind::Predicate { param, asserts, .. } = hir[predicate].kind else {
+            return;
+        };
+        let before = tx.reported.len();
+        self.iso_report(tx, hir.node(predicate));
+        // `iso_report` reports nothing for a child of a bound expando.
+        if tx.reported.len() > before
+            && let Some(reported) = tx.reported.last_mut().filter(|it| it.code == 9039)
+        {
+            if asserts {
+                let after = reported.start as usize + b"asserts".len();
+                reported.start = skip_trivia(&hir.text, after) as u32;
+            }
+            let name = self.atoms().bytes(param);
+            reported.end = reported.start + name.len() as u32;
+            reported.args = vec![name.to_vec()];
+        }
+    }
+
     // ───────────────────────────── types derived from the syntax (`pseudochecker/lookup.go`)
     // ─────────────────────────────
 
@@ -969,6 +991,10 @@ impl<'p, 's> Checker<'p, 's> {
             let prop = &hir[p];
             match (prop.kind, prop.key) {
                 (PropKind::Shorthand | PropKind::Spread, _) | (_, PropKey::Private(_)) => {
+                    errors.push(hir.node(p))
+                }
+                // A private name outside a class doesn't declare anything.
+                (_, PropKey::None) if hir.text.get(prop.pos as usize) == Some(&b'#') => {
                     errors.push(hir.node(p))
                 }
                 (_, PropKey::Computed(name))
@@ -1488,7 +1514,11 @@ impl<'p, 's> Checker<'p, 's> {
                     return None;
                 };
                 self.report_discarded_errors_of(file, e);
-                let ty = self.type_of_expr(file, e);
+                // A message of the check that's in progress prints this type.
+                let ty = match self.is_in_flight(Query::Expr(file, e)) {
+                    true => self.check_expression_uncached(file, e, CheckMode::TYPE_ONLY),
+                    false => self.type_of_expr(file, e),
+                };
                 let ty = self.regular(ty);
                 self.get_widened_type(ty)
             }
@@ -1573,6 +1603,42 @@ impl<'p, 's> Checker<'p, 's> {
                 .map(|p| self.iso_declaration_count(p))
                 .sum(),
             PropSource::Type(_) => 0,
+        }
+    }
+
+    /// `iso_declaration_count`, where an object literal of `file` may assign the name more than once. `counts` has what each
+    /// literal assigns.
+    fn iso_declaration_count_with_repeated(
+        &mut self,
+        prop: &Prop,
+        file: FileId,
+        counts: &mut FxHashMap<ExprId, FxHashMap<Atom, usize>>,
+    ) -> usize {
+        match &prop.source {
+            &PropSource::Literal(of, p)
+                if of == file && self.hir(file)[p].kind == PropKind::Init =>
+            {
+                let literal = self.bound(file).prop_owner[p.idx()];
+                let hir = self.hir(file);
+                let assigned = counts.entry(literal).or_insert_with(|| {
+                    let mut assigned = FxHashMap::default();
+                    if let ExprKind::Object(written) = hir[literal].kind {
+                        for p in written.iter().filter(|&p| hir[p].kind == PropKind::Init) {
+                            if let Some(name) = self.member_name(file, hir[p].key) {
+                                *assigned.entry(name).or_default() += 1;
+                            }
+                        }
+                    }
+                    assigned
+                });
+                assigned.get(&prop.name).copied().unwrap_or(1)
+            }
+            PropSource::Copy(_, of, _)
+            | PropSource::ReverseMapped(_, of)
+            | PropSource::Intersected(_, of) => (of.iter())
+                .map(|p| self.iso_declaration_count_with_repeated(p, file, counts))
+                .sum(),
+            _ => self.iso_declaration_count(prop),
         }
     }
 
@@ -1796,6 +1862,11 @@ impl<'p, 's> Checker<'p, 's> {
     ) -> bool {
         let file = tx.file;
         let hir = self.hir(file);
+        // `getPropertiesOfType`. A literal has a primitive type if the one around it assigns its name again.
+        let ty = match self.flags(ty) & tf::PRIMITIVE != 0 {
+            true => self.apparent_type(ty),
+            false => ty,
+        };
         let (props, mapper): (&[Prop], MapperId) = match self.members(ty) {
             Some(members) => (&members.shape().props[..], members.mapper),
             None => (&[], MapperId::IDENTITY),
@@ -1805,8 +1876,21 @@ impl<'p, 's> Checker<'p, 's> {
         for prop in props {
             declared += self.iso_declaration_count(prop);
         }
-        if elements.len() != declared {
-            return false;
+        let owners = &self.bound(file).prop_owner;
+        let literal = elements.first().map(|it| owners[it.prop.idx()]);
+        let is_of_another = |prop: &Prop| match prop.source {
+            PropSource::Literal(f, p) => f == file && Some(owners[p.idx()]) != literal,
+            _ => false,
+        };
+        if elements.len() != declared || props.iter().any(is_of_another) {
+            let mut counts = FxHashMap::default();
+            declared = 0;
+            for prop in props {
+                declared += self.iso_declaration_count_with_repeated(prop, file, &mut counts);
+            }
+            if elements.len() != declared {
+                return false;
+            }
         }
         let silent = EquivalenceOptions {
             is_optional_annotated: false,

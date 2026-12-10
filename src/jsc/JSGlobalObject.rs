@@ -1,18 +1,19 @@
-use core::ffi::{c_char, c_void};
+use core::ffi::{CStr, c_void};
 use core::fmt::Arguments;
 
 use crate::EncodedSliceJsc as _;
 use crate::Error as JscError;
 use crate::ErrorCode as NodeErrorCode;
 use crate::StringJsc as _;
+use crate::bindgen::{Callable, Error, JsHeap, JsLocal, JsScope, Maybe};
 use crate::bun_string_jsc::{ErrorKind, error_instance};
 use crate::error_code::ErrorBuilder;
 use crate::virtual_machine::VirtualMachine;
 use crate::{
-    CommonStrings, DOMExceptionCode, ErrorableString, Exception, JSValue, JsError, JsResult,
+    CommonStrings, DOMExceptionCode, ErrorableString, JSObject, JSValue, JsError, JsResult,
     MAX_SAFE_INTEGER, MIN_SAFE_INTEGER, VM,
 };
-use bun_core::EncodedSlice;
+use bun_core::{CStrRef, EncodedSlice};
 
 use bun_core::{Output, fmt as bun_fmt};
 use bun_core::{String as BunString, StringView};
@@ -25,7 +26,7 @@ use bun_core::{String as BunString, StringView};
 // sound under Stacked Borrows. Rust never reads or writes these bytes
 // directly; all access is via FFI.
 // ──────────────────────────────────────────────────────────────────────────────
-bun_opaque::opaque_ffi! { pub struct JSGlobalObject; }
+bun_opaque::opaque_handle! { pub struct JSGlobalObject; }
 
 /// VM-lifetime handle to a `JSGlobalObject`, stored as a raw pointer.
 ///
@@ -48,12 +49,6 @@ impl GlobalRef {
     #[inline(always)]
     pub fn new(global: &JSGlobalObject) -> Self {
         Self(bun_ptr::BackRef::new(global))
-    }
-
-    /// Raw FFI pointer (mut, matching `JSGlobalObject::as_ptr`).
-    #[inline(always)]
-    pub fn as_ptr(self) -> *mut JSGlobalObject {
-        self.0.as_ptr()
     }
 }
 
@@ -229,22 +224,18 @@ impl JSGlobalObject {
     fn ms_to_gregorian_date_time_impl(&self, ms: f64, local: bool) -> GregorianDateTime {
         crate::mark_binding();
         let mut dt = GregorianDateTime::default();
-        // SAFETY: FFI — &self is a valid JSGlobalObject*; out-param pointers are to live
-        // stack locals (`dt` fields) and remain valid for the duration of the call.
-        unsafe {
-            crate::cpp::raw::Bun__msToGregorianDateTime(
-                self.as_ptr(),
-                ms,
-                local,
-                &raw mut dt.year,
-                &raw mut dt.month,
-                &raw mut dt.day,
-                &raw mut dt.hour,
-                &raw mut dt.minute,
-                &raw mut dt.second,
-                &raw mut dt.weekday,
-            );
-        }
+        crate::cpp::Bun__msToGregorianDateTime(
+            self,
+            ms,
+            local,
+            &mut dt.year,
+            &mut dt.month,
+            &mut dt.day,
+            &mut dt.hour,
+            &mut dt.minute,
+            &mut dt.second,
+            &mut dt.weekday,
+        );
         dt
     }
 
@@ -291,30 +282,40 @@ impl JSGlobalObject {
         tz_id: u32,
     ) -> f64 {
         crate::mark_binding();
-        // SAFETY: FFI — &self is a valid JSGlobalObject*.
-        unsafe {
-            crate::cpp::raw::Bun__gregorianDateTimeToMSInZone(
-                self.as_ptr(),
-                year,
-                month,
-                day,
-                hour,
-                minute,
-                second,
-                millisecond,
-                tz_id,
-            )
-        }
+        crate::cpp::Bun__gregorianDateTimeToMSInZone(
+            self,
+            year,
+            month,
+            day,
+            hour,
+            minute,
+            second,
+            millisecond,
+            tz_id,
+        )
     }
 
     /// Resolve an IANA time-zone name to a `TimeZoneID` suitable for
     /// `*_in_zone`. Returns `None` if the name is not recognised.
     pub fn resolve_time_zone_id(name: &[u8]) -> Option<u32> {
         crate::mark_binding();
-        // SAFETY: FFI — `name` is a valid byte slice; len matches. The C++ side reads
-        // only `len` bytes and does not retain the pointer.
-        let id = unsafe { crate::cpp::raw::Bun__resolveTimeZoneID(name.as_ptr(), name.len()) };
+        let id = crate::cpp::Bun__resolveTimeZoneID(name);
         if id == u32::MAX { None } else { Some(id) }
+    }
+
+    /// The `TimeZoneID` that `Date` goes by.
+    pub fn local_time_zone_id(&self) -> u32 {
+        crate::cpp::Bun__localTimeZoneID(self)
+    }
+
+    /// The same on any thread, and without a cache.
+    pub fn process_time_zone_id() -> u32 {
+        crate::cpp::Bun__processTimeZoneID()
+    }
+
+    /// On any thread.
+    pub fn utc_offset_seconds_in_zone(ms: i64, tz_id: u32) -> i64 {
+        crate::cpp::Bun__utcOffsetNanosecondsInZone(ms, tz_id) / 1_000_000_000
     }
 
     pub fn throw_todo(&self, msg: &[u8]) -> JsError {
@@ -343,12 +344,15 @@ impl JSGlobalObject {
         JSValue::from_encoded(std::ptr::from_ref::<Self>(self) as usize)
     }
 
+    #[cold]
+    #[inline(never)]
     pub fn throw_invalid_arguments(&self, args: Arguments<'_>) -> JsError {
         let err = self.to_invalid_arguments(args);
         self.throw_value(err)
     }
 
-    #[inline]
+    #[cold]
+    #[inline(never)]
     pub fn throw_missing_arguments_value(&self, arg_names: &[&str]) -> JsError {
         match arg_names.len() {
             0 => unreachable!("requires at least one argument"),
@@ -516,19 +520,10 @@ impl JSGlobalObject {
 
     pub fn throw_invalid_scrypt_params(&self) -> JsError {
         let err = bun_boringssl::c::ERR_peek_last_error();
+        bun_boringssl::c::ERR_clear_error();
         if err != 0 {
             let mut buf = [0u8; 256];
-            // SAFETY: FFI — `buf` is a 256-byte stack buffer; `len` matches its capacity;
-            // ERR_error_string_n NUL-terminates within `len` bytes.
-            unsafe {
-                bun_boringssl::c::ERR_error_string_n(
-                    err,
-                    buf.as_mut_ptr().cast::<c_char>(),
-                    buf.len(),
-                )
-            };
-            // Slice up to the NUL terminator.
-            let msg = bun_core::slice_to_nul(&buf);
+            let msg = bun_boringssl::c::error_string(err, &mut buf);
             return self
                 .err(
                     JscError::CRYPTO_INVALID_SCRYPT_PARAMS,
@@ -547,10 +542,22 @@ impl JSGlobalObject {
     /// "The {argname} argument must be of type {typename}. Received {value}"
     ///
     /// Accepts `&str`, `&[u8]`, or `b"..."` for `argname`/`typename`.
+    #[inline]
     pub fn throw_invalid_argument_type_value(
         &self,
         argname: impl AsRef<[u8]>,
         typename: impl AsRef<[u8]>,
+        value: JSValue,
+    ) -> JsError {
+        self.throw_invalid_argument_type_value_bytes(argname.as_ref(), typename.as_ref(), value)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn throw_invalid_argument_type_value_bytes(
+        &self,
+        argname: &[u8],
+        typename: &[u8],
         value: JSValue,
     ) -> JsError {
         let actual_string_value = match Self::determine_specific_type(self, value) {
@@ -561,8 +568,8 @@ impl JSGlobalObject {
             JscError::INVALID_ARG_TYPE,
             format_args!(
                 "The \"{}\" argument must be of type {}. Received {}",
-                bstr::BStr::new(argname.as_ref()),
-                bstr::BStr::new(typename.as_ref()),
+                bstr::BStr::new(argname),
+                bstr::BStr::new(typename),
                 actual_string_value
             ),
         )
@@ -594,7 +601,9 @@ impl JSGlobalObject {
     /// `validators.throwErrInvalidArgType` —
     /// `The "<name>" property must be of type <expected>, got <actual>`
     /// where `<actual>` is the JS `typeof` (or `"array"` for arrays).
-    pub(crate) fn throw_invalid_property_type(
+    #[cold]
+    #[inline(never)]
+    pub fn throw_invalid_property_type(
         &self,
         name: impl AsRef<[u8]>,
         expected_type: &str,
@@ -667,39 +676,48 @@ impl JSGlobalObject {
         crate::cpp::JSC__JSGlobalObject__jsDateNow(self)
     }
 
-    pub(crate) fn run_on_load_plugins(
-        &self,
-        namespace_: &BunString,
-        path: &BunString,
-    ) -> JsResult<Option<JSValue>> {
-        crate::mark_binding();
-        let ns = (namespace_.length() > 0).then_some(namespace_);
-        let result = crate::from_js_host_call(self, || Bun__runOnLoadPlugins(self, ns, path))?;
-        if result.is_undefined_or_null() {
-            return Ok(None);
-        }
-        Ok(Some(result))
-    }
-
     pub(crate) fn run_on_resolve_plugins(
         &self,
         namespace_: &BunString,
         path: &BunString,
         source: &BunString,
+        source_namespace: &BunString,
+        resolve_dir: &BunString,
+        mode: crate::virtual_machine::ResolveMode,
     ) -> JsResult<Option<JSValue>> {
         crate::mark_binding();
         let ns = (namespace_.length() > 0).then_some(namespace_);
-        let result =
-            crate::from_js_host_call(self, || Bun__runOnResolvePlugins(self, ns, path, source))?;
+        let result = crate::from_js_host_call(self, || {
+            Bun__runOnResolvePlugins(
+                self,
+                ns,
+                path,
+                source,
+                source_namespace,
+                resolve_dir,
+                mode as u8,
+            )
+        })?;
         if result.is_undefined_or_null() {
             return Ok(None);
         }
         Ok(Some(result))
     }
 
+    /// Whether a module is loaded under `key`, as ESM or as CommonJS.
+    pub(crate) fn is_key_of_loaded_module(&self, key: &BunString) -> JsResult<bool> {
+        crate::from_js_host_call_generic(self, || Bun__isKeyOfLoadedModule(self, key))
+    }
+
     /// Whether an `onResolve` or `onLoad` is registered.
-    pub fn has_plugins(&self) -> bool {
+    pub(crate) fn has_plugins(&self) -> bool {
         Bun__hasPlugins(self)
+    }
+
+    /// Returns (an `onResolve` is registered in the `file` namespace, one is registered in another namespace).
+    pub(crate) fn has_on_resolve(&self) -> (bool, bool) {
+        let namespaces = Bun__onResolveNamespaces(self);
+        (namespaces & 1 != 0, namespaces & 2 != 0)
     }
 
     /// The key of the `build.module()` or `mock.module()` module that `specifier` names.
@@ -714,7 +732,7 @@ impl JSGlobalObject {
 
     /// Whether an `onLoad` would be called to load `key`.
     pub(crate) fn has_on_load(&self, key: &[u8]) -> JsResult<bool> {
-        let Some((namespace_, path)) = crate::module_loader::plugin_namespace_and_path(key) else {
+        let Some((namespace_, path)) = crate::module_loader::on_load_namespace_and_path(key) else {
             return Ok(false);
         };
         let namespace_ = StringView::from_bytes(namespace_);
@@ -765,34 +783,18 @@ impl JSGlobalObject {
         self.error_instance(ErrorKind::RangeError, args)
     }
 
-    pub(crate) fn create_dom_exception_instance(
-        &self,
-        code: DOMExceptionCode,
-        args: Arguments<'_>,
-    ) -> JSValue {
-        match args.as_str() {
-            Some(lit) => {
-                EncodedSlice::from_bytes(lit.as_bytes()).to_dom_exception_instance(self, code)
-            }
-            None => {
-                EncodedSlice::utf8(&self.error_message(args)).to_dom_exception_instance(self, code)
-            }
-        }
+    /// With `code: "ABORT_ERR"`. It has no `cause` if that is `undefined`.
+    pub(crate) fn create_node_abort_error(&self, cause: JSValue) -> JSValue {
+        Bun__wrapAbortError(self, cause)
     }
 
-    pub fn throw_sys_error(&self, opts: &SysErrOptions, message: Arguments<'_>) -> JsError {
+    pub fn throw_sys_error(&self, code: NodeErrorCode, message: Arguments<'_>) -> JsError {
         let err = self.create_error_instance(message);
         err.put(
             self,
             b"code",
-            EncodedSlice::latin1(<&'static str>::from(opts.code).as_bytes()).to_js(self),
+            EncodedSlice::latin1(<&'static str>::from(code).as_bytes()).to_js(self),
         );
-        if let Some(name) = opts.name {
-            err.put(self, b"name", EncodedSlice::latin1(name).to_js(self));
-        }
-        if let Some(errno) = opts.errno {
-            err.put(self, b"errno", JSValue::from(errno));
-        }
         self.throw_value(err)
     }
 
@@ -800,6 +802,8 @@ impl JSGlobalObject {
     ///
     /// Note: If you are throwing an error within somewhere in the Bun API,
     /// chances are you should be using `.err(...).throw()` instead.
+    #[cold]
+    #[inline(never)]
     pub fn throw(&self, args: Arguments<'_>) -> JsError {
         self.throw_value(self.create_error_instance(args))
     }
@@ -828,6 +832,8 @@ impl JSGlobalObject {
         JSC__JSGlobalObject__queueMicrotaskJob(self, function, first, second)
     }
 
+    #[cold]
+    #[inline(never)]
     pub fn throw_value(&self, value: JSValue) -> JsError {
         // A termination exception (e.g. stack overflow) may already be
         // pending. Don't try to override it — that would hit
@@ -838,14 +844,16 @@ impl JSGlobalObject {
         self.vm().throw_error(self, value)
     }
 
+    #[cold]
+    #[inline(never)]
     pub fn throw_type_error(&self, args: Arguments<'_>) -> JsError {
         let instance = self.create_type_error_instance(args);
         self.throw_value(instance)
     }
 
     pub fn throw_dom_exception(&self, code: DOMExceptionCode, args: Arguments<'_>) -> JsError {
-        let instance = self.create_dom_exception_instance(code, args);
-        self.throw_value(instance)
+        let heap = JsHeap::from_global(self);
+        heap.dom_exception(code, args).into_js_error(self)
     }
 
     #[allow(clippy::needless_pass_by_value)]
@@ -859,7 +867,7 @@ impl JSGlobalObject {
         // - We're incorrectly returning JSError from a function that did not throw.
         debug_assert!(err.name() != b"JSError");
 
-        self.throw(format_args!("{} {}", bstr::BStr::new(err.name()), fmt))
+        self.throw(format_args!("{}: {}", fmt, bstr::BStr::new(err.name())))
     }
 
     pub fn create_aggregate_error(
@@ -936,6 +944,8 @@ impl JSGlobalObject {
 
     /// Clears the current exception and returns that value. Requires compile-time
     /// proof of an exception via `JsError`.
+    #[cold]
+    #[inline(never)]
     pub fn take_exception(&self, proof: JsError) -> JSValue {
         match proof {
             JsError::Thrown => {}
@@ -963,6 +973,8 @@ impl JSGlobalObject {
 
     /// The taken exception as an error value; the VM's termination comes back as its (inert) cell —
     /// every reporter recognises and drops it.
+    #[cold]
+    #[inline(never)]
     pub fn take_error(&self, proof: JsError) -> JSValue {
         let exception = self.take_exception(proof);
         if exception.is_termination_exception() {
@@ -982,15 +994,6 @@ impl JSGlobalObject {
     }
 
     pub fn vm(&self) -> &VM {
-        // JSC guarantees the VM outlives the global object; `VM` is an opaque
-        // ZST handle so the deref is the centralised `opaque_ref` proof.
-        VM::opaque_ref(JSC__JSGlobalObject__vm(self))
-    }
-
-    /// Raw `*mut JSC::VM` for FFI predicates that take a VM pointer
-    /// (e.g. [`JSValue::as_exception`]). C++ does not write through it.
-    #[inline]
-    pub fn vm_ptr(&self) -> *mut VM {
         JSC__JSGlobalObject__vm(self)
     }
 
@@ -1004,35 +1007,12 @@ impl JSGlobalObject {
         JSC__JSGlobalObject__bunVM(self)
     }
 
-    /// What [`Self::bun_vm`] and [`Self::bun_vm_ptr`] assert: this global object
+    /// What [`Self::bun_vm`] asserts: this global object
     /// names `vm`, the calling thread's VM. Not asked once teardown has gone on
     /// to destroy the JSC VM: finalizers still come here, and the global object
     /// goes in no particular order with them.
-    fn names_bun_vm(&self, vm: *mut VirtualMachine) -> bool {
-        // SAFETY: the calling thread's VM, which outlives its JSC VM.
-        let global_is_going = unsafe { (*vm).regular_event_loop.global_is_going() };
-        global_is_going || self.bun_vm_unsafe() == vm.cast::<c_void>()
-    }
-
-    /// Raw-pointer variant of [`Self::bun_vm`]. Returns the per-thread
-    /// `*mut VirtualMachine` so callers that need to mutate VM fields don't
-    /// launder provenance through `&VirtualMachine -> *mut` (UB under Stacked
-    /// Borrows).
-    ///
-    /// Reads the thread-local directly (one `mov fs:[OFF]`) instead of calling
-    /// `JSC__JSGlobalObject__bunVM`: cross-language LTO does not inline that
-    /// C++ shim into Rust callers (905 out-of-line `callq` sites in the
-    /// release binary), and
-    /// the FFI result is provably the same singleton — debug-asserted below
-    /// and in [`Self::bun_vm`]. JS thread only; another thread reaches a VM
-    /// through its [`VmHandle`](crate::VmHandle), never through a global.
-    #[inline]
-    pub fn bun_vm_ptr(&self) -> *mut VirtualMachine {
-        debug_assert!(
-            self.names_bun_vm(VirtualMachine::get_mut_ptr()),
-            "bun_vm_ptr called off the JS thread",
-        );
-        VirtualMachine::get_mut_ptr()
+    fn names_bun_vm(&self, vm: &VirtualMachine) -> bool {
+        vm.event_loop.global_is_going() || core::ptr::eq(self.bun_vm_unsafe().cast(), vm)
     }
 
     /// Shared-reference accessor for the Bun `VirtualMachine`. Alias of
@@ -1045,19 +1025,15 @@ impl JSGlobalObject {
     /// Returns the Bun `VirtualMachine` owning this global as a safe
     /// `&'static`. The VM is a per-thread singleton allocated once in
     /// `VirtualMachine::init` and never freed while a global exists, so the
-    /// `'static` lifetime is sound. Mutation goes through
-    /// [`JsCell`](crate::JsCell)-wrapped fields or
-    /// [`VirtualMachine::as_mut`]; legacy raw-pointer paths use
-    /// [`Self::bun_vm_ptr`].
+    /// `'static` lifetime is sound.
     ///
     /// Reads the thread-local directly instead of calling
     /// `JSC__JSGlobalObject__bunVM` — cross-language LTO does not inline the
     /// C++ shim, and the two are address-equal by construction (asserted in
-    /// debug builds). JS thread only (see [`Self::bun_vm_ptr`]).
+    /// debug builds). JS thread only; another thread uses a [`VmHandle`](crate::VmHandle).
     #[inline]
     pub fn bun_vm(&self) -> &'static VirtualMachine {
-        #[cfg(debug_assertions)]
-        {
+        if cfg!(debug_assertions) {
             // if this fails
             // you most likely need to run
             //   make clean-jsc-bindings
@@ -1097,14 +1073,15 @@ impl JSGlobalObject {
         crate::call_zero_is_throw(self, || ZigGlobalObject__readableStreamToJSON(self, value))
     }
 
-    pub fn readable_stream_to_json_source(&self, value: JSValue) -> JsResult<JSValue> {
+    /// `blob()` of a body that is a stream. `content_type` is its owner's, or undefined.
+    pub fn readable_stream_to_body_blob(
+        &self,
+        value: JSValue,
+        content_type: JSValue,
+    ) -> JsResult<JSValue> {
         crate::call_zero_is_throw(self, || {
-            ZigGlobalObject__readableStreamToJSONSource(self, value)
+            ZigGlobalObject__readableStreamToBodyBlob(self, value, content_type)
         })
-    }
-
-    pub fn readable_stream_to_blob(&self, value: JSValue) -> JsResult<JSValue> {
-        crate::call_zero_is_throw(self, || ZigGlobalObject__readableStreamToBlob(self, value))
     }
 
     pub fn readable_stream_to_form_data(
@@ -1117,12 +1094,17 @@ impl JSGlobalObject {
         })
     }
 
-    /// Returns a freshly-created `napi_env` owned by this global, for use by
+    /// Returns a freshly-created `napi_env` on which C++ leaks a ref, for use by
     /// the FFI module. The concrete `NapiEnv` struct lives in `bun_runtime`
-    /// (which depends on `bun_jsc`), so this returns the raw pointer untyped;
-    /// callers in `bun_runtime` cast to `*mut NapiEnv`.
+    /// (which depends on `bun_jsc`), so this returns the raw pointer untyped.
     pub fn make_napi_env_for_ffi(&self) -> *mut c_void {
         ZigGlobalObject__makeNapiEnvForFFI(self)
+    }
+
+    /// Returns the `process.env` object, or `None` if JavaScript hasn't read `process.env` yet.
+    pub fn process_env_if_created(&self) -> Option<JSValue> {
+        let env = Bun__Process__getEnvObjectIfCreated(self);
+        (!env.is_empty()).then_some(env)
     }
 
     // returns false if it throws
@@ -1239,7 +1221,7 @@ impl JSGlobalObject {
     /// Throw an error from within the Bun runtime.
     ///
     /// The set of errors accepted by `err()` is defined in `ErrorCode.ts`.
-    pub fn err<'a>(&'a self, code: JscError, args: Arguments<'a>) -> ErrorBuilder<'a, Self> {
+    pub fn err<'a>(&'a self, code: JscError, args: Arguments<'a>) -> ErrorBuilder<'a> {
         ErrorBuilder {
             global: self,
             code,
@@ -1247,11 +1229,8 @@ impl JSGlobalObject {
         }
     }
 
-    pub(crate) fn create_for_test_isolation(
-        old_global: &JSGlobalObject,
-        console: *mut c_void,
-    ) -> *mut JSGlobalObject {
-        Zig__GlobalObject__createForTestIsolation(old_global, console)
+    pub(crate) fn create_for_test_isolation(old_global: &JSGlobalObject) -> *mut JSGlobalObject {
+        Zig__GlobalObject__createForTestIsolation(old_global)
     }
 
     pub fn to_type_error(&self, code: JscError, args: Arguments<'_>) -> JSValue {
@@ -1273,14 +1252,6 @@ impl JSGlobalObject {
 // see one nominal type (the previous local duplicate diverged from lib.rs).
 pub use crate::GregorianDateTime;
 
-// No `Default` derive — `code` has no default (only `errno`/`name` are
-// optional). Callers must always supply `code`.
-pub struct SysErrOptions {
-    pub code: NodeErrorCode,
-    pub errno: Option<i32>,
-    pub name: Option<&'static [u8]>,
-}
-
 // Unified with the crate-root definitions (lib.rs) — re-exported here so
 // `bun_jsc::js_global_object::{IntegerRange, ValidateObjectOpts}` keep
 // resolving for any caller that named them via this path. The previous local
@@ -1291,7 +1262,7 @@ pub use crate::{IntegerRange, ValidateObjectOpts};
 /// `bun.webcore.ScriptExecutionContext.Identifier` (ported here, not in
 /// `bun_runtime`, because `JSGlobalObject::script_execution_context_identifier`
 /// must return it without a forward dep). `bun_runtime::webcore` re-exports
-/// this and layers `global_object()` / `bun_vm()` accessors on top.
+/// this.
 #[repr(transparent)]
 #[derive(Copy, Clone, Eq, PartialEq, Hash)]
 pub struct ScriptExecutionContextIdentifier(pub u32);
@@ -1337,14 +1308,70 @@ extern "C" fn Zig__GlobalObject__resolve(
     }
 }
 
+bun_core::declare_scope!(importMetaResolve, visible);
+
 #[unsafe(no_mangle)]
-unsafe extern "C" fn Zig__GlobalObject__reportUncaughtException(
-    global: *const JSGlobalObject,
-    exception: *mut Exception,
-) -> JSValue {
+extern "C" fn Bun__importMetaResolve(
+    res: &mut ErrorableString,
+    global: &JSGlobalObject,
+    specifier: &BunString,
+    source: &BunString,
+    query: &mut BunString,
+) {
+    bun_core::scoped_log!(
+        importMetaResolve,
+        "source: {}, specifier: {}",
+        source,
+        specifier
+    );
+    match VirtualMachine::resolve_maybe_needs_trailing_slash::<true>(
+        global,
+        specifier,
+        source,
+        Some(query),
+        crate::virtual_machine::ResolveMode::EsmResolve,
+    ) {
+        Ok(Ok(path)) => *res = ErrorableString::ok(path),
+        Ok(Err(value)) => *res = ErrorableString::err(value),
+        Err(_) => debug_assert!(global.has_exception()),
+    }
+}
+
+/// `import.meta.resolve()` skips the resolver for a path or `file:` URL, so it runs `onResolve` plugins through this.
+/// Returns false when no plugin claims `specifier` or the plugin returns it unchanged.
+#[unsafe(no_mangle)]
+extern "C" fn Bun__resolveWithOnResolve(
+    res: &mut ErrorableString,
+    global: &JSGlobalObject,
+    specifier: &BunString,
+    source: &BunString,
+    query: &mut BunString,
+) -> bool {
     crate::mark_binding();
-    // SAFETY: C++ passes valid non-null pointers.
-    unsafe { VirtualMachine::report_uncaught_exception(&*global, &*exception) }
+    // Skip plugins when an `onResolve` callback is the caller, or a catch-all filter would recurse forever.
+    if global.bun_vm().is_in_on_resolve.get() {
+        return false;
+    }
+    let path_of_url = |string: &BunString| {
+        string
+            .starts_with_ascii(b"file://")
+            .then(|| bun_url::path_from_file_url(string))
+    };
+    let (specifier_path, source_path) = (path_of_url(specifier), path_of_url(source));
+    match VirtualMachine::resolve_with_on_resolve::<true>(
+        global,
+        specifier_path.as_ref().unwrap_or(specifier),
+        source_path.as_ref().unwrap_or(source),
+        Some(query),
+        crate::virtual_machine::ResolveMode::EsmResolve,
+        true,
+    ) {
+        Ok(None) => return false,
+        Ok(Some(Ok(path))) => *res = ErrorableString::ok(path),
+        Ok(Some(Err(value))) => *res = ErrorableString::err(value),
+        Err(_) => debug_assert!(global.has_exception()),
+    }
+    true
 }
 
 #[unsafe(no_mangle)]
@@ -1389,18 +1416,18 @@ unsafe extern "C" {
     // to a nullable `*const BunString` via the guaranteed null-pointer
     // optimization (C++ reads `nullptr` as "no namespace"); `&BunString` is a
     // non-null `*const BunString` borrow.
-    safe fn Bun__runOnLoadPlugins(
-        global: &JSGlobalObject,
-        namespace_: Option<&BunString>,
-        path: &BunString,
-    ) -> JSValue;
     safe fn Bun__runOnResolvePlugins(
         global: &JSGlobalObject,
         namespace_: Option<&BunString>,
         path: &BunString,
         source: &BunString,
+        source_namespace: &BunString,
+        resolve_dir: &BunString,
+        mode: u8,
     ) -> JSValue;
     safe fn Bun__hasPlugins(global: &JSGlobalObject) -> bool;
+    safe fn Bun__isKeyOfLoadedModule(global: &JSGlobalObject, key: &BunString) -> bool;
+    safe fn Bun__onResolveNamespaces(global: &JSGlobalObject) -> u8;
     safe fn Bun__resolveVirtualModule(
         global: &JSGlobalObject,
         specifier: &BunString,
@@ -1412,6 +1439,8 @@ unsafe extern "C" {
         path: &BunString,
     ) -> bool;
 
+    safe fn Bun__Process__getEnvObjectIfCreated(global_object: &JSGlobalObject) -> JSValue;
+    safe fn Bun__wrapAbortError(global: &JSGlobalObject, cause: JSValue) -> JSValue;
     safe fn Bun__Process__emitWarning(
         global_object: &JSGlobalObject,
         warning: JSValue,
@@ -1455,22 +1484,21 @@ unsafe extern "C" {
     -> JSValue;
     safe fn ZigGlobalObject__readableStreamToJSON(this: &JSGlobalObject, value: JSValue)
     -> JSValue;
-    safe fn ZigGlobalObject__readableStreamToJSONSource(
-        this: &JSGlobalObject,
-        value: JSValue,
-    ) -> JSValue;
     safe fn ZigGlobalObject__readableStreamToFormData(
         this: &JSGlobalObject,
         value: JSValue,
         content_type: JSValue,
     ) -> JSValue;
-    safe fn ZigGlobalObject__readableStreamToBlob(this: &JSGlobalObject, value: JSValue)
-    -> JSValue;
+    safe fn ZigGlobalObject__readableStreamToBodyBlob(
+        this: &JSGlobalObject,
+        value: JSValue,
+        content_type: JSValue,
+    ) -> JSValue;
 
     safe fn ZigGlobalObject__makeNapiEnvForFFI(this: &JSGlobalObject) -> *mut c_void;
 
     safe fn JSC__JSGlobalObject__bunVM(this: &JSGlobalObject) -> *mut c_void;
-    safe fn JSC__JSGlobalObject__vm(this: &JSGlobalObject) -> *mut VM;
+    safe fn JSC__JSGlobalObject__vm(this: &JSGlobalObject) -> &VM;
     safe fn JSC__JSGlobalObject__deleteModuleRegistryEntry(
         this: &JSGlobalObject,
         name_: &EncodedSlice,
@@ -1483,31 +1511,180 @@ unsafe extern "C" {
     safe fn JSGlobalObject__tryTakeException(this: &JSGlobalObject) -> JSValue;
 
     // safe: `JSGlobalObject` is an opaque `UnsafeCell`-backed ZST handle (`&` is
-    // ABI-identical to non-null `*const`); `console` is an opaque pointer C++
-    // stores into the new global (never dereferenced as Rust data here).
+    // ABI-identical to non-null `*const`).
     safe fn Zig__GlobalObject__createForTestIsolation(
         old_global: &JSGlobalObject,
-        console: *mut c_void,
     ) -> *mut JSGlobalObject;
 }
 
-impl ScriptExecutionContextIdentifier {
-    /// Returns `None` if the context referred to by `self` no longer exists.
-    pub(crate) fn global_object(self) -> Option<GlobalRef> {
-        // FFI call returns a valid pointer or null; the JSGlobalObject is owned
-        // by the VM and outlives any ScriptExecutionContext id pointing at it.
-        // `JSGlobalObject` is an opaque ZST handle so the deref is the
-        // centralised `opaque_ref` proof.
-        let p = ScriptExecutionContextIdentifier__getGlobalObject(self.0);
-        (!p.is_null()).then(|| GlobalRef::from(JSGlobalObject::opaque_ref(p)))
+unsafe extern "C" {
+    safe fn Zig__GlobalObject__performanceObject<'a>(heap: &JsHeap<'a>) -> JsLocal<'a, JSObject>;
+    safe fn Zig__GlobalObject__globalScope<'a>(heap: &JsHeap<'a>) -> Maybe<'a, JSObject>;
+    safe fn Zig__GlobalObject__setGlobalScope(heap: &JsHeap<'_>, scope: JsLocal<'_, JSObject>);
+    safe fn Zig__GlobalObject__fromReceiver<'h, 'a>(
+        heap: &'h JsHeap<'a>,
+        receiver: JsLocal<'a>,
+    ) -> Option<&'h JsHeap<'a>>;
+    safe fn Zig__GlobalObject__fromValue<'h, 'a>(value: JsLocal<'a>) -> Option<&'h JsHeap<'a>>;
+    safe fn JSC__AOT__noteGlobalObjectStoodInForReceiverOfEvents(heap: &JsHeap<'_>);
+    safe fn Zig__GlobalObject__utilInspectFunction(global: &JSGlobalObject) -> JSValue;
+    safe fn JSC__describeLimitOfHeap() -> BunString;
+    safe fn JSC__createErrorForLimitOfHeap<'a>(heap: &JsHeap<'a>) -> JsLocal<'a>;
+    safe fn Bun__createCodeGenerationFromStringsError<'a>(heap: &JsHeap<'a>) -> JsLocal<'a>;
+    safe fn Bun__validateArray(global: &JSGlobalObject, value: JsLocal<'_>, name: CStrRef<'static>);
+    safe fn Bun__validateObject(
+        global: &JSGlobalObject,
+        value: JsLocal<'_>,
+        name: CStrRef<'static>,
+    );
+    safe fn Bun__throwInvalidArgType(
+        global: &JSGlobalObject,
+        value: JsLocal<'_>,
+        name: CStrRef<'static>,
+        expected: CStrRef<'static>,
+    );
+    safe fn Bun__Process__emitWorkerEvent(global: &JSGlobalObject, worker: JsLocal<'_>);
+    safe fn Bun__loadNodeWorkerThreadsModule(global: &JSGlobalObject);
+}
+
+impl<'a> JsHeap<'a> {
+    /// The `performance` that the [default realm](Self::default_realm) starts with.
+    pub fn performance_object(&self) -> JsLocal<'a, JSObject> {
+        Zig__GlobalObject__performanceObject(self)
     }
 
+    /// What the [default realm](Self::default_realm) keeps for [`GlobalScope`](crate::webcore::GlobalScope).
+    #[inline]
+    pub(crate) fn global_scope_object(&self) -> Option<JsLocal<'a, JSObject>> {
+        Zig__GlobalObject__globalScope(self).get()
+    }
+
+    pub(crate) fn set_global_scope_object(&self, scope: JsLocal<'a, JSObject>) {
+        Zig__GlobalObject__setGlobalScope(self, scope);
+    }
+
+    /// The realm whose `globalThis` is `receiver`, or this one if there is no receiver. Not a `node:vm` context.
+    pub(crate) fn realm_of_global_receiver(&self, receiver: JsLocal<'a>) -> Option<&Self> {
+        Zig__GlobalObject__fromReceiver(self, receiver)
+    }
+
+    /// The realm whose [`global_object_value`](Self::global_object_value) is `value`. Not a `node:vm` context.
+    pub(crate) fn realm_of_global_object(&self, value: JsLocal<'a>) -> Option<&Self> {
+        Zig__GlobalObject__fromValue(value)
+    }
+
+    /// Empty if the heap has no limit of its own.
+    pub(crate) fn describe_limit(&self) -> BunString {
+        JSC__describeLimitOfHeap()
+    }
+
+    /// A `RangeError` that [describes the limit](Self::describe_limit).
+    pub(crate) fn create_error_for_limit(&self) -> JsLocal<'a> {
+        JSC__createErrorForLimitOfHeap(self)
+    }
+
+    #[cold]
+    pub(crate) fn code_generation_from_strings_error(&self) -> Error<'a> {
+        Error::from_value(Bun__createCodeGenerationFromStringsError(self))
+    }
+
+    /// For `--aot`: what the global object leads to may have been left out.
+    pub(crate) fn note_global_object_stood_in_for_receiver_of_events(&self) {
+        JSC__AOT__noteGlobalObjectStoodInForReceiverOfEvents(self);
+    }
+}
+
+impl<'a> JsScope<'a> {
+    /// `validateArray()` of Node's lib/internal/validators.js.
+    pub(crate) fn validate_array(
+        &mut self,
+        value: JsLocal<'a>,
+        name: &'static CStr,
+    ) -> JsResult<()> {
+        let global = self.global();
+        crate::call_check_slow(global, || Bun__validateArray(global, value, name.into()))
+    }
+
+    /// `validateObject()` of the same.
+    pub(crate) fn validate_object(
+        &mut self,
+        value: JsLocal<'a>,
+        name: &'static CStr,
+    ) -> JsResult<()> {
+        let global = self.global();
+        crate::call_check_slow(global, || Bun__validateObject(global, value, name.into()))
+    }
+
+    /// `throw new ERR_INVALID_ARG_TYPE(name, expected, value)`
+    #[cold]
+    pub fn throw_invalid_arg_type(
+        &mut self,
+        name: &'static CStr,
+        expected: &'static CStr,
+        value: JsLocal<'a>,
+    ) -> JsError {
+        let global = self.global();
+        let throw = || Bun__throwInvalidArgType(global, value, name.into(), expected.into());
+        crate::call_check_slow(global, throw).expect_err("it throws")
+    }
+
+    /// `process.emit("worker", worker)`, on the next tick.
+    pub(crate) fn emit_worker_event(&mut self, worker: JsLocal<'a>) -> JsResult<()> {
+        let global = self.global();
+        crate::call_check_slow(global, || Bun__Process__emitWorkerEvent(global, worker))
+    }
+
+    /// `require("node:worker_threads")`
+    pub(crate) fn load_node_worker_threads(&mut self) -> JsResult<()> {
+        let global = self.global();
+        crate::call_check_slow(global, || Bun__loadNodeWorkerThreadsModule(global))
+    }
+
+    pub(crate) fn util_inspect_function(&mut self) -> JsResult<JsLocal<'a, Callable>> {
+        let global = self.global();
+        let inspect =
+            crate::call_zero_is_throw(global, || Zig__GlobalObject__utilInspectFunction(global))?;
+        let inspect = JsLocal::new(&self.heap, inspect).as_callable();
+        Ok(inspect.expect("it is a function"))
+    }
+
+    /// `util.inspect(value, options)`, with `value` as the receiver.
+    pub(crate) fn util_inspect(
+        &mut self,
+        value: JsLocal<'a, JSObject>,
+        options: JsLocal<'a, JSObject>,
+    ) -> crate::bindgen::Result<'a, JsLocal<'a>> {
+        let arguments = [value.as_value(), options.as_value()];
+        (self.util_inspect_function()?).call(self.default_realm(), value, &arguments)
+    }
+}
+
+impl ScriptExecutionContextIdentifier {
+    /// Whether the context referred to by `self` still exists.
     pub fn valid(self) -> bool {
-        self.global_object().is_some()
+        crate::webcore::DomContext::exists(self.0)
+    }
+}
+
+impl<'a> JsScope<'a> {
+    /// `context` is what `AsyncLocalStorage` held at another time. `None` leaves it as it is.
+    #[inline]
+    pub fn with_async_context<R>(
+        &mut self,
+        context: Option<JsLocal<'a>>,
+        f: impl FnOnce(&mut Self) -> R,
+    ) -> R {
+        let previous = context.map(|it| Bun__AsyncContext__enter(&self.heap, it));
+        let result = f(self);
+        if let Some(previous) = previous {
+            Bun__AsyncContext__leave(&self.heap, previous);
+        }
+        result
     }
 }
 
 unsafe extern "C" {
-    // safe: by-value `u32` in, raw nullable pointer out (caller checks before deref).
-    safe fn ScriptExecutionContextIdentifier__getGlobalObject(id: u32) -> *mut JSGlobalObject;
+    /// The one to put back.
+    safe fn Bun__AsyncContext__enter<'a>(heap: &JsHeap<'a>, context: JsLocal<'a>) -> JsLocal<'a>;
+    safe fn Bun__AsyncContext__leave<'a>(heap: &JsHeap<'a>, previous: JsLocal<'a>);
 }

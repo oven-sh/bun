@@ -206,7 +206,7 @@ impl Stringifier {
         let buf = lockfile.buffers.string_bytes.as_slice();
         let deps_buf = lockfile.buffers.dependencies.as_slice();
         let resolution_buf = lockfile.buffers.resolutions.as_slice();
-        let pkgs = lockfile.packages.slice();
+        let pkgs = &lockfile.packages;
         let pkg_resolutions: &[Resolution] = pkgs.items_resolution();
         let pkg_metas: &[Meta] = pkgs.items_meta();
 
@@ -276,7 +276,7 @@ impl Stringifier {
         let extern_strings = lockfile.buffers.extern_strings.as_slice();
         let deps_buf = lockfile.buffers.dependencies.as_slice();
         let resolution_buf = lockfile.buffers.resolutions.as_slice();
-        let pkgs = lockfile.packages.slice();
+        let pkgs = &lockfile.packages;
         let pkg_dep_lists: &[DependencySlice] = pkgs.items_dependencies();
         let pkg_resolutions: &[Resolution] = pkgs.items_resolution();
         let pkg_names: &[String] = pkgs.items_name();
@@ -1688,7 +1688,7 @@ fn item_loc(source: &bun_ast::Source, key_loc: bun_ast::Loc, index: usize) -> bu
 fn parse_integrity(
     integrity_str: &[u8],
     lockfile_version: Version,
-    log: &mut bun_ast::Log,
+    log: &bun_ast::Log,
     source: &bun_ast::Source,
     key_loc: bun_ast::Loc,
     index: usize,
@@ -1728,7 +1728,7 @@ fn parse_catalog(
     catalog: &mut super::catalog_map::Map,
     rows: &[JSON::E::PropertyJSON],
     string_buf: &mut StringBuf<'_>,
-    log: &mut bun_ast::Log,
+    log: &bun_ast::Log,
     source: &bun_ast::Source,
     invalid: ParseError,
 ) -> Result<(), ParseError> {
@@ -1759,7 +1759,7 @@ fn parse_catalog(
             dep_name_hash,
             version_sliced.slice,
             &version_sliced,
-            &mut *log,
+            log,
             None,
         ) else {
             log.add_error(
@@ -1798,7 +1798,7 @@ pub(crate) fn parse_into_binary_lockfile(
     lockfile: &mut BinaryLockfile,
     root: JSON::Expr,
     source: &bun_ast::Source,
-    log: &mut bun_ast::Log,
+    log: &bun_ast::Log,
     manager: Option<&PackageManager>,
 ) -> Result<(), ParseError> {
     let at_value = |key_loc| value_loc_of(source, key_loc);
@@ -1961,7 +1961,7 @@ pub(crate) fn parse_into_binary_lockfile(
                         },
                         version_str,
                         &mut sbuf!(lockfile),
-                        &mut *log,
+                        log,
                     )
                     .map_err(|_| ParseError::OutOfMemory)?;
                 if !ok {
@@ -2020,7 +2020,7 @@ pub(crate) fn parse_into_binary_lockfile(
                         rule_target,
                         version_str,
                         &mut sbuf!(lockfile),
-                        &mut *log,
+                        log,
                     )
                     .map_err(|_| ParseError::OutOfMemory)?;
                 if !ok {
@@ -2225,7 +2225,7 @@ pub(crate) fn parse_into_binary_lockfile(
         let (off, len) = parse_append_dependencies(
             lockfile,
             &root_pkg_exr,
-            &mut *log,
+            log,
             source,
             &mut optional_peers_buf,
             &mut unresolved_rows,
@@ -2284,7 +2284,7 @@ pub(crate) fn parse_into_binary_lockfile(
             let (off, len) = parse_append_dependencies(
                 lockfile,
                 &value,
-                &mut *log,
+                log,
                 source,
                 &mut optional_peers_buf,
                 &mut unresolved_rows,
@@ -2457,9 +2457,7 @@ pub(crate) fn parse_into_binary_lockfile(
                 if registry_str.is_empty() {
                     let url = ExtractTarball::build_url(
                         configured_registry,
-                        &strings::StringOrTinyString::init(
-                            name.slice(lockfile.buffers.string_bytes.as_slice()),
-                        ),
+                        name.slice(lockfile.buffers.string_bytes.as_slice()),
                         res.npm().version,
                         lockfile.buffers.string_bytes.as_slice(),
                     )?;
@@ -2485,7 +2483,7 @@ pub(crate) fn parse_into_binary_lockfile(
                         continue;
                     }
 
-                    let pkgs = lockfile.packages.slice();
+                    let pkgs = &lockfile.packages;
                     let pkg_resolutions = pkgs.items_resolution();
                     let string_buf = lockfile.buffers.string_bytes.as_slice();
 
@@ -2577,7 +2575,7 @@ pub(crate) fn parse_into_binary_lockfile(
                         let (off, len) = parse_append_dependencies(
                             lockfile,
                             &deps_expr,
-                            &mut *log,
+                            log,
                             source,
                             &mut optional_peers_buf,
                             &mut unresolved_rows,
@@ -2765,7 +2763,7 @@ pub(crate) fn parse_into_binary_lockfile(
         lockfile.buffers.resolutions =
             vec![invalid_package_id; lockfile.buffers.dependencies.len()];
 
-        let pkgs = lockfile.packages.slice();
+        let pkgs = &lockfile.packages;
         let pkg_deps = pkgs.items_dependencies();
         let pkg_names = pkgs.items_name();
         let pkg_name_hashes = pkgs.items_name_hash();
@@ -2949,7 +2947,7 @@ pub(crate) fn parse_into_binary_lockfile(
                 let dep = &dependencies[dep_id as usize];
 
                 // A stripped `catalog:` edge (`CatalogMap::strip_reference`) stays unresolved, as in a fresh install.
-                if dep.version.tag == DependencyVersionTag::Uninitialized {
+                if dep.version.tag() == DependencyVersionTag::Uninitialized {
                     continue 'deps;
                 }
 
@@ -3033,8 +3031,8 @@ pub(crate) fn parse_into_binary_lockfile(
         lockfile.tag_workspace_links(link_workspace_packages);
 
         // The install reports a refused name itself, after it applies package.json.
-        let mut refused_names = bun_ast::Log::init();
-        if let Err(tree::SubtreeError::OutOfMemory) = lockfile.resolve(&mut refused_names) {
+        let refused_names = bun_ast::Log::init();
+        if let Err(tree::SubtreeError::OutOfMemory) = lockfile.resolve(&refused_names) {
             return Err(ParseError::OutOfMemory);
         }
     }
@@ -3157,7 +3155,7 @@ impl PeerRanges<'_> {
                     &lockfile.overrides,
                     string_buf,
                 ) && asks_for == name_hash
-                    && range.tag == DependencyVersionTag::Npm
+                    && range.tag() == DependencyVersionTag::Npm
                 {
                     rows.push((bun_wyhash::hash(range.literal.slice(string_buf)), id));
                 }
@@ -3191,10 +3189,9 @@ fn version_based_peer_range<'a>(
     // the path walk. The exemptions mirror
     // `enqueue_dependency_with_main_and_success_fn`: `npm:` aliases and
     // workspace-only edges are never overridden.
-    let overridable = !dep.behavior.is_workspace()
-        && (dep.version.tag != DependencyVersionTag::Npm || !dep.version.npm().is_alias);
+    let overridable = !dep.behavior.is_workspace() && !dep.version.is_npm_alias();
     // Overrides are applied before catalog resolution, so a catalog peer is overridden by its own name.
-    let override_name_hash = if dep.version.tag == DependencyVersionTag::Catalog {
+    let override_name_hash = if dep.version.tag() == DependencyVersionTag::Catalog {
         dep.name_hash
     } else {
         name_hash
@@ -3211,12 +3208,13 @@ pub(crate) fn peer_candidate_name_hash(
     range: &DependencyVersion,
     string_buf: &[u8],
 ) -> PackageNameHash {
-    let name = match range.tag {
-        DependencyVersionTag::Npm => range.npm().name,
-        DependencyVersionTag::DistTag => range.dist_tag().name,
-        DependencyVersionTag::Git => range.git().package_name,
-        DependencyVersionTag::Github => range.github().package_name,
-        DependencyVersionTag::Tarball => range.tarball().package_name,
+    let name = match &range.value {
+        DependencyVersionValue::Npm(npm) => npm.name,
+        DependencyVersionValue::DistTag(dist_tag) => dist_tag.name,
+        DependencyVersionValue::Git(repo) | DependencyVersionValue::Github(repo) => {
+            repo.package_name
+        }
+        DependencyVersionValue::Tarball(tarball) => tarball.package_name,
         _ => return dep.name_hash,
     };
     StringBuilder::string_hash(name.slice(string_buf))
@@ -3304,7 +3302,7 @@ fn dependency_resolution_failure(
     pkg_path: Option<&[u8]>,
     buf: &[u8],
     source: &bun_ast::Source,
-    log: &mut bun_ast::Log,
+    log: &bun_ast::Log,
     loc: bun_ast::Loc,
 ) -> ParseError {
     let behavior_str = if dep.behavior.contains(Behavior::DEV) {
@@ -3347,7 +3345,7 @@ fn dependency_resolution_failure(
 fn parse_append_dependencies(
     lockfile: &mut BinaryLockfile,
     obj: &Expr,
-    log: &mut bun_ast::Log,
+    log: &bun_ast::Log,
     source: &bun_ast::Source,
     optional_peers_buf: &mut HashMap<u64, ()>,
     // Receives the optional dependencies that `obj` lists as "unresolved".
@@ -3444,7 +3442,7 @@ fn parse_append_dependencies(
                         name.hash,
                         version_sliced.slice,
                         &version_sliced,
-                        &mut *log,
+                        log,
                         None,
                     ) {
                         Some(v) => v,
@@ -3504,10 +3502,9 @@ fn parse_append_dependencies(
                 name_hash,
                 behavior: Behavior::WORKSPACE,
                 version: DependencyVersion {
-                    tag: DependencyVersionTag::Workspace,
-                    value: DependencyVersionValue {
-                        workspace: sbuf!(lockfile).append(row.key.slice())?,
-                    },
+                    value: DependencyVersionValue::Workspace(
+                        sbuf!(lockfile).append(row.key.slice())?,
+                    ),
                     literal: String::default(),
                 },
             };

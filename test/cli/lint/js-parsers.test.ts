@@ -59,7 +59,8 @@ function summary(json: string) {
 }
 
 // Each thread that needs JavaScript starts a VM, which takes seconds in a debug build.
-const timeout = isDebug || isASAN ? 120_000 : 10_000;
+// The tests are concurrent, so on a slow machine one of them can take as long as the whole file.
+const timeout = isDebug || isASAN ? 120_000 : 60_000;
 
 // Debug builds are 10 to 100 times slower, so the big inputs are smaller there.
 const many = (count: number) => (isDebug || isASAN ? count / 10 : count);

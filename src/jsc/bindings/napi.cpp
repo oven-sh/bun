@@ -1,6 +1,7 @@
 #include "BunProcess.h"
 #include "headers.h"
 #include "BunClientData.h"
+#include "BunString.h"
 #include "node_api.h"
 #include "root.h"
 #include "JavaScriptCore/ConstructData.h"
@@ -41,6 +42,7 @@
 #include <JavaScriptCore/Completion.h>
 #include <JavaScriptCore/Error.h>
 #include <JavaScriptCore/ErrorInstance.h>
+#include <JavaScriptCore/ErrorInstanceInlines.h>
 #include <JavaScriptCore/Exception.h>
 #include <JavaScriptCore/ExceptionHelpers.h>
 #include <JavaScriptCore/ExceptionScope.h>
@@ -62,8 +64,8 @@
 #include <JavaScriptCore/BigIntObject.h>
 #include <JavaScriptCore/StringObject.h>
 #include <JavaScriptCore/JSWeakMapInlines.h>
-#include "ScriptExecutionContext.h"
-#include "SerializedScriptValue.h"
+#include "GeneratedDomContext.h"
+#include "ObjectBindings.h"
 
 #include "../modules/ObjectModule.h"
 
@@ -295,18 +297,20 @@ napi_get_last_error_info(napi_env env, const napi_extended_error_info** result)
     return napi_ok;
 }
 
-void Napi::NapiRefWeakHandleOwner::finalize(JSC::Handle<JSC::Unknown>, void* context)
+JSC::WeakHandleOwner::FinalizeResult Napi::NapiRefWeakHandleOwner::finalize(JSC::Handle<JSC::Unknown>, void* context)
 {
     auto* weakValue = reinterpret_cast<NapiRef*>(context);
     weakValue->callFinalizerFromGC();
+    return FinalizeResult::KeepImpl;
 }
 
-void Napi::NapiRefSelfDeletingWeakHandleOwner::finalize(JSC::Handle<JSC::Unknown>, void* context)
+JSC::WeakHandleOwner::FinalizeResult Napi::NapiRefSelfDeletingWeakHandleOwner::finalize(JSC::Handle<JSC::Unknown>, void* context)
 {
     auto* weakValue = reinterpret_cast<NapiRef*>(context);
     // The ref goes away right here, so the finalizer is queued as a copy that does not need it.
     weakValue->callFinalizer();
     delete weakValue;
+    return FinalizeResult::KeepImpl;
 }
 
 void NAPICallFrame::extract(size_t* argc, napi_value* argv, napi_value* this_arg, void** data, Zig::GlobalObject* globalObject)
@@ -770,10 +774,7 @@ void Napi::executePendingNapiModule(Zig::GlobalObject* globalObject, const napi_
         return;
     }
 
-    auto* meta = new Bun::NapiModuleMeta(dlopenHandle);
-
-    // TODO: think about the finalizer here
-    Bun::NapiExternal* napi_external = Bun::NapiExternal::create(vm, globalObject->NapiExternalStructure(), meta, nullptr, nullptr, env.ptr());
+    Bun::NapiExternal* napi_external = Bun::NapiExternal::create(vm, globalObject->NapiExternalStructure(), dlopenHandle, nullptr, nullptr, env.ptr());
 
     bool success = resultValue.getObject()->putDirect(vm, WebCore::builtinNames(vm).napiDlopenHandlePrivateName(), napi_external, JSC::PropertyAttribute::DontDelete | JSC::PropertyAttribute::ReadOnly);
     ASSERT(success);
@@ -873,10 +874,10 @@ extern "C" napi_status napi_wrap(napi_env env,
     }
 
     if (result) {
-        ref->weakValueRef.set(jsc_value, Napi::NapiRefWeakHandleOwner::weakValueHandleOwner(), ref);
+        ref->weakValueRef = JSC::Weak<JSCell>(jsc_object, &Napi::NapiRefWeakHandleOwner::weakValueHandleOwner(), ref);
         *result = toNapi(ref);
     } else {
-        ref->weakValueRef.set(jsc_value, Napi::NapiRefSelfDeletingWeakHandleOwner::weakValueHandleOwner(), ref);
+        ref->weakValueRef = JSC::Weak<JSCell>(jsc_object, &Napi::NapiRefSelfDeletingWeakHandleOwner::weakValueHandleOwner(), ref);
     }
 
     NAPI_RETURN_SUCCESS(env);
@@ -1468,8 +1469,13 @@ static napi_status createExternalString(napi_env env, Char* str, size_t length, 
         NAPI_RETURN_SUCCESS(env);
     }
 
-    Ref<WTF::ExternalStringImpl> impl = WTF::ExternalStringImpl::create({ reinterpret_cast<const ExternalChar*>(str), static_cast<unsigned int>(length) }, finalize_hint, [finalize_callback, env](void* hint, void* str, unsigned) {
+    bool isLong = length * sizeof(Char) >= Bun::minBytesOfSharedString;
+    if (isLong)
+        env->charactersOfAddons->add(str);
+    Ref<WTF::ExternalStringImpl> impl = WTF::ExternalStringImpl::create({ reinterpret_cast<const ExternalChar*>(str), static_cast<unsigned int>(length) }, finalize_hint, [finalize_callback, env = Ref { *env }, isLong](void* hint, void* str, unsigned) {
         NAPI_LOG("external string finalizer");
+        if (isLong)
+            env->charactersOfAddons->remove(str);
         env->doFinalizer(finalize_callback, str, hint);
     });
 
@@ -1586,7 +1592,7 @@ extern "C" JS_EXPORT napi_status node_api_get_module_file_name(napi_env env,
 {
     NAPI_PREAMBLE_NO_PENDING_CHECK(env);
     NAPI_CHECK_ARG(env, result);
-    *result = env->filename ? env->filename : "";
+    *result = env->filename ? env->filename.get() : "";
     NAPI_RETURN_SUCCESS(env);
 }
 
@@ -2404,7 +2410,7 @@ static void markExternalBufferUntransferable(Zig::GlobalObject* globalObject, JS
     auto scope = DECLARE_THROW_SCOPE(vm);
     auto* jsArrayBuffer = buffer->possiblySharedJSBuffer(globalObject);
     RETURN_IF_EXCEPTION(scope, );
-    WebCore::markAsUntransferable(vm, *jsArrayBuffer);
+    Bun::markAsUntransferable(vm, *jsArrayBuffer);
 }
 
 extern "C" napi_status napi_create_external_buffer(napi_env env, size_t length,
@@ -2489,7 +2495,7 @@ extern "C" napi_status napi_create_external_arraybuffer(napi_env env, void* exte
 
     auto* buffer = JSC::JSArrayBuffer::create(vm, globalObject->arrayBufferStructure(ArrayBufferSharingMode::Default), WTF::move(arrayBuffer));
     // See NapiExternalBufferDestructor.
-    WebCore::markAsUntransferable(vm, *buffer);
+    Bun::markAsUntransferable(vm, *buffer);
     // Arm only after successful creation so that if a future change makes
     // create() throw, the destructor runs disarmed and skips finalize_cb.
     destructorPtr->arm(external_data);

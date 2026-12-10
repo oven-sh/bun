@@ -10,8 +10,11 @@ use crate::check::aot::trust::Trust;
 use crate::check::aot::type_shape::{ShapeKind, TupleElement};
 use crate::hir::TypeNodeId;
 use crate::program::{FileId, Sym};
-use crate::types::{Origin, TypeData, TypeId};
+use crate::types::{
+    Literalness, Origin, Prop, PropFlags, PropSource, StoredShape, TypeData, TypeId,
+};
 use crate::util::FxHashMap;
+use bun_sort::SharedSort;
 
 impl<'c, 'p, 's> Queries<'c, 'p, 's> {
     pub(in crate::check::aot) fn compute_type_identity(
@@ -22,15 +25,26 @@ impl<'c, 'p, 's> Queries<'c, 'p, 's> {
     }
 
     pub(in crate::check::aot) fn compute_object_origin(&mut self, ty: TypeId) -> ObjectOrigin {
-        let ty = self.declared_type_of_this(ty);
+        let ty = self.resolve_object_type(ty);
         let data = self.c.data(ty);
         if let TypeData::Ref { target, .. } = data {
             return ObjectOrigin::Symbol(self.files().canonical(*target));
         }
-        if let Some((alias, _)) = self.c.alias_of_type(ty)
+        let alias = match self.c.stored_alias(ty) {
+            Some((alias, _)) => Some(*alias),
+            None => self.c.alias_symbol_of_type(ty),
+        };
+        if let Some(alias) = alias
             && is_top_level_alias(self, alias)
         {
             return ObjectOrigin::Symbol(alias);
+        }
+        if let TypeData::Synth(shape) = data
+            && is_made_by_a_check_of_a_literal(shape)
+            && let Some((file, _, expression)) = shape.symbol_declared_at
+            && expression.is_some()
+        {
+            return ObjectOrigin::ObjectLiteral { file, expression };
         }
         let TypeData::Anon { origin, .. } = data else {
             return ObjectOrigin::Computed;
@@ -50,6 +64,21 @@ impl<'c, 'p, 's> Queries<'c, 'p, 's> {
             Origin::GlobalThis => ObjectOrigin::Computed,
         }
     }
+}
+
+fn is_made_by_a_check_of_a_literal(shape: &StoredShape<'_>) -> bool {
+    let is_written_in_literal = |property: &Prop<'_>| {
+        property.flags.contains(PropFlags::DECLARED_IN_LITERAL)
+            || matches!(property.source, PropSource::Literal(..))
+    };
+    let mut properties = shape.props.iter();
+    shape.created_from.is_none()
+        && shape.props.iter().all(is_written_in_literal)
+        && match shape.literal {
+            Literalness::Literal | Literalness::Partial => !shape.props.is_empty(),
+            Literalness::No => properties.any(|property| property.flags.contains(PropFlags::WIDEN)),
+            _ => false,
+        }
 }
 
 fn is_top_level_scope(bound: &Bound<'_>, scope: ScopeId) -> bool {
@@ -106,7 +135,7 @@ impl Walk {
         if queries.c.is_stack_low() {
             return Err(GaveUp::Unresolved);
         }
-        let ty = queries.declared_type_of_this(ty);
+        let ty = queries.resolve_object_type(ty);
         match self.visits.get(&ty) {
             Some(&Visit::Pending { index }) => {
                 self.lowest_reference = lower_reference(self.lowest_reference, Some(index));
@@ -202,7 +231,7 @@ impl Walk {
             }
             let class_count = classes.len();
             classes.clone_from(&keys);
-            classes.sort_unstable();
+            classes.shared_sort();
             classes.dedup();
             if classes.len() == class_count {
                 break;
@@ -284,10 +313,7 @@ impl Walk {
             ShapeKind::Symbol => Ok(leaf(Tag::Symbol)),
             ShapeKind::AnyObject => Ok(leaf(Tag::AnyObject)),
             ShapeKind::Function(signatures) => {
-                let declaration = match signatures {
-                    &[signature] => queries.signature_declaration(signature),
-                    overloads => queries.first_overload(overloads),
-                };
+                let declaration = queries.declaration_of_signatures(signatures.declared);
                 let mut description = Description::new(Tag::Function);
                 description.word(u64::from(declaration.is_some()));
                 if let Some(declaration) = declaration {
@@ -311,6 +337,12 @@ impl Walk {
             ShapeKind::Class(class) => {
                 let mut description = class_description(queries, Tag::Class, class);
                 description.word(u64::from(queries.accepted_primitives(ty)?.bits()));
+                Ok(description.finish())
+            }
+            ShapeKind::ConstructorFunctionInstance(function) => {
+                let mut description = Description::new(Tag::ConstructorFunctionInstance);
+                description.file(queries, function.file);
+                description.word(u64::from(function.function.0));
                 Ok(description.finish())
             }
             ShapeKind::Object => self.describe_object(queries, ty),
@@ -416,7 +448,7 @@ impl Walk {
         for &member in members {
             keys.push(self.describe_part(queries, member)?);
         }
-        keys.sort_unstable();
+        keys.shared_sort();
         keys.dedup();
         let mut description = Description::new(Tag::Union);
         description.word(keys.len() as u64);
@@ -506,7 +538,7 @@ impl Walk {
             let source = self.describe_part(queries, source)?;
             pairs.push((source, self.describe_part(queries, target)?));
         }
-        pairs.sort_unstable();
+        pairs.shared_sort();
         description.word(pairs.len() as u64);
         for (source, target) in pairs {
             description.written(source);
@@ -532,7 +564,7 @@ impl Walk {
             let written = self.describe_written(queries, member.types.written)?;
             described.push((name, member.kind, member.is_optional, written));
         }
-        described.sort_by_key(|&(name, ..)| name);
+        described.shared_sort_by_key(|&(name, ..)| name);
         for (name, kind, is_optional, written) in described {
             description.member(name, kind, is_optional, written);
         }
@@ -541,7 +573,7 @@ impl Walk {
             let written = self.describe_written(queries, signature.types.written)?;
             index_keys.push((signature.key as u8, written));
         }
-        index_keys.sort_unstable();
+        index_keys.shared_sort();
         description.word(index_keys.len() as u64);
         for (key, written) in index_keys {
             description.word(u64::from(key));

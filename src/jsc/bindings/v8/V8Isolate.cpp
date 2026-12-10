@@ -7,6 +7,7 @@
 #include "v8_compatibility_assertions.h"
 #include <JavaScriptCore/Error.h>
 #include <JavaScriptCore/ErrorInstance.h>
+#include <JavaScriptCore/ErrorInstanceInlines.h>
 
 static_assert(offsetof(v8::Isolate, m_roots) == real_v8::internal::Internals::kIsolateRootsOffset, "Isolate roots array is at wrong offset");
 
@@ -135,9 +136,8 @@ void Isolate::RequestInterrupt(InterruptCallback callback, void* data)
         return;
     auto* request = new InterruptRequest { this, callback, data };
     JSC__JSGlobalObject__queueMicrotaskCallback(m_globalObject, request, [](void* ptr) {
-        auto* req = static_cast<InterruptRequest*>(ptr);
+        std::unique_ptr<InterruptRequest> req { static_cast<InterruptRequest*>(ptr) };
         req->callback(req->isolate, req->data);
-        delete req;
     });
 }
 

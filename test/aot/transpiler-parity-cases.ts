@@ -1,10 +1,11 @@
-// Bun's own tests of its transpiler, run as compiled code. transpiler-parity-<n>.test.ts each ask a few of the files listed here.
-import { afterAll, expect } from "bun:test";
+// Bun's own tests of its transpiler and its bundler, run as compiled code. transpiler-parity-<n>.test.ts each ask a few of the files listed here.
+import { expect } from "bun:test";
 import { existsSync, readFileSync, writeFileSync } from "fs";
 import { bunEnv, bunExe, tempDir } from "harness";
 import { basename, join } from "path";
-import { run as runCommand } from "./harness/run";
 import { slot } from "./harness/commands";
+import { run as runCommand } from "./harness/run";
+import { afterAll } from "./harness/default-timeout";
 import { beforeAll, describe, test } from "./supported";
 
 type CompileMode = "test file" | "child processes" | "bundles";
@@ -26,6 +27,7 @@ const files: { path: string; mode: CompileMode }[] = [
   { path: "test/js/bun/resolve/require-esm-transitive-tla.test.ts", mode: "child processes" },
   { path: "test/bundler/bundler_jsx.test.ts", mode: "bundles" },
   { path: "test/bundler/esbuild/ts.test.ts", mode: "bundles" },
+  { path: "test/bundler/bundler_dynamic_import_dce.test.ts", mode: "bundles" },
 ];
 
 const skipped: Record<string, string> = {
@@ -39,9 +41,8 @@ const skipped: Record<string, string> = {
     "its runner imports each case by a computed specifier (:190), so the cases would be interpreted, and its boilerplate adds a property to Function.prototype (:19-20), which is read-only in a compiled program",
 };
 
-const untypedPackages = "TS7016: the packages it imports have no type declarations";
+const untypedJsxRuntime = "TS7016: react/jsx-runtime, which an element stands for, has no type declarations";
 const undeclaredIntrinsicElements = "TS7026: nothing declares JSX.IntrinsicElements";
-const undeclaredGlobalProperty = "TS7017: nothing declares globalThis.$RefreshSig$";
 const fastRefresh = "bundler > a hook call in a method, with React Fast Refresh";
 const classFields = "tsconfig compilerOptions.useDefineForClassFields";
 const fieldOverridesAccessor = "TS2610: a field overrides an accessor of the base class";
@@ -49,13 +50,21 @@ const decorators = "ES Decorators";
 const decoratorExpressions = "ES Decorators > decorator expressions";
 const checkerSpeaksFirst = "the program is refused, in the words of the type checker and not of the parser";
 const untypedParameters = "TS7006: the parameters of the decorator have no types";
-const writtenAtRunTime =
-  "it imports a module that it writes while it runs, and compiled code loads no code that was not compiled with it";
+const dynamicImport = "bundler > dynamic_import_dce/";
+const callsThen = "as under `bun run`, `await import()` calls the export `then`, and in a bundle it doesn't";
+const storeThrows = "as under `bun run`, a store to the object of a module throws, and in a bundle it doesn't";
+const deadZone = "as under `bun run`, a read of an export in its dead zone throws, and in a bundle it doesn't";
+const requiredAgain =
+  "an ES module is required while a require() runs it: a read in the dead zone throws, where `bun run` gives an empty object";
 
-// path -> test name as `bun test` prints it -> the difference documented in docs/compiler/compatibility.mdx.
-// But for the modules written at run time it is the same one everywhere: a type error stops the build.
+// path -> test name as `bun test` prints it -> why it fails.
+// A type error stops the build.
 // In mode `bundles` a test with several entry points is one test per entry point, `<id>/<file name of the entry point>`.
 const expectedFailures: Record<string, Record<string, string>> = {
+  "test/bundler/transpiler/preserve-use-strict-cjs.test.ts": {
+    '"use strict"; after another directive preserves strict mode with the inspector enabled':
+      "--aot does not support the debugger (BUN_INSPECT) for a program that is compiled",
+  },
   "test/bundler/transpiler/ts-use-define-for-class-fields.test.ts": {
     [`${classFields} > false: computed literal keys use [[Set]] semantics`]: fieldOverridesAccessor,
     [`${classFields} > false: computed non-literal key keeps the class native`]:
@@ -66,10 +75,6 @@ const expectedFailures: Record<string, Record<string, string>> = {
     [`${classFields} > false: synthesizes constructor when none is declared`]: "TS2564: the field b has no initializer",
     [`${classFields} > true: keeps native class-field ([[Define]]) semantics`]: fieldOverridesAccessor,
     [`${classFields} > unset: keeps native class-field ([[Define]]) semantics`]: fieldOverridesAccessor,
-  },
-  "test/js/bun/resolve/esModule-annotation.test.js": {
-    "CJS exports the ESM wrapper cannot enumerate > ownKeys trap throws (__esModule: false)": writtenAtRunTime,
-    "CJS exports the ESM wrapper cannot enumerate > ownKeys trap throws (__esModule: true)": writtenAtRunTime,
   },
   "test/bundler/transpiler/es-decorators.test.ts": {
     [`${decorators} > accessor with TypeScript annotations > accessor with optional marker (?)`]:
@@ -83,20 +88,15 @@ const expectedFailures: Record<string, Record<string, string>> = {
     [`${decoratorExpressions} > repeated export around a decorator is rejected`]: checkerSpeaksFirst,
     [`${decoratorExpressions} > type arguments in decorator member expression are stripped`]:
       "TS1477: a property access follows an instantiation expression",
-    [`${decorators} > members stay where they are written > a read of the class name before its class decorators run is undefined`]:
-      "the read throws a ReferenceError, as it does natively: the name is not initialized yet",
   },
   "test/bundler/bundler_jsx.test.ts": {
-    "bundler > jsx/AutomaticFragmentNamedImportDev": untypedPackages,
-    "bundler > jsx/AutomaticFragmentNamedImportProd": untypedPackages,
-    "bundler > jsx/AutomaticLocalShadowDev": untypedPackages,
-    "bundler > jsx/AutomaticLocalShadowProd": untypedPackages,
+    "bundler > jsx/AutomaticFragmentNamedImportDev": untypedJsxRuntime,
+    "bundler > jsx/AutomaticLocalShadowDev": untypedJsxRuntime,
     "bundler > autoImportTreeShaking > jsx/AutoImportDroppedWhenJsxUnusedBundledCjs": undeclaredIntrinsicElements,
     "bundler > autoImportTreeShaking > jsx/AutoImportKeptWhenJsxUsedBundledCjs": undeclaredIntrinsicElements,
-    [`${fastRefresh} > jsx/FastRefreshClassStatementMethods.tsx`]: undeclaredGlobalProperty,
-    [`${fastRefresh} > jsx/FastRefreshClassExpressionMethod.tsx`]: undeclaredGlobalProperty,
-    [`${fastRefresh} > jsx/FastRefreshObjectMethodKeepsSuper.tsx`]: undeclaredGlobalProperty,
-    [`${fastRefresh} > jsx/FastRefreshFunctionsAroundAndInsideAMethod`]: undeclaredGlobalProperty,
+    [`${fastRefresh} > jsx/FastRefreshClassStatementMethods.tsx`]: "TS2339: the class C declares neither c nor v",
+    [`${fastRefresh} > jsx/FastRefreshSiblingSignaturesAreDistinct`]:
+      "TS2488: `make` does not return a list on every path",
   },
   "test/bundler/esbuild/ts.test.ts": {
     "bundler > ts/DeclareClassFields": "TS2304: nothing declares c, d, C and D",
@@ -106,11 +106,28 @@ const expectedFailures: Record<string, Record<string, string>> = {
     "bundler > ts/ImportVsLocalCollisionMixed": "TS2305: other.ts exports only `real`",
     "bundler > ts/TypeScriptDecoratorsSimpleCase": "TS7019: the rest parameter `args` has no type",
     "bundler > ts/ExportTypeSTAR": 'TS2307: there is no module "foo"',
-    "bundler > ts/ImportRewrittenExtensions": "TS2307: TypeScript does not resolve ./g.js to g.mts",
     "bundler > ts/EnumTreeShaking/sibling-enum-before.ts": "TS2450: the enum x is used before its declaration",
     "bundler > ts/EnumTreeShaking/namespace-before.ts": "TS2304: nothing declares y",
     "bundler > ts/EnumTreeShaking/namespace-after.ts": "TS2304: nothing declares y",
     "bundler > ts/EnumRulesFrom_TypeScript_5_0/not-supported.ts": "TS2304: nothing declares capture",
+  },
+  "test/bundler/bundler_dynamic_import_dce.test.ts": {
+    [`${dynamicImport}GatedRequireBuildTimeTrue`]: "TS2304: nothing declares FEATURE_ON",
+    [`${dynamicImport}MethodCallThisIsNarrowedNamespace`]:
+      "as under `bun run`, `this` has every export, and in a bundle it doesn't",
+    [`${dynamicImport}NoSplitThenableImportee`]: callsThen,
+    [`${dynamicImport}ElideThenExport_esm`]: callsThen,
+    [`${dynamicImport}ElideThenExport_esmMinify`]: callsThen,
+    [`${dynamicImport}InlineAwaitDotAssignBails`]: storeThrows,
+    [`${dynamicImport}InlineConstNsAssignBails`]: storeThrows,
+    [`${dynamicImport}ElideRequireDuringInitThroughCycleIsCopy_esm`]: deadZone,
+    [`${dynamicImport}ElideRequireDuringInitThroughCycleIsCopy_esmMinify`]: deadZone,
+    [`${dynamicImport}ElideRequireDuringInitCopiesEachForm_esm`]: requiredAgain,
+    [`${dynamicImport}ElideRequireDuringInitCopiesEachForm_esmMinify`]: requiredAgain,
+    [`${dynamicImport}RspackContextDynamicImportThis`]:
+      "it writes a module into the output folder after the build, and an executable has none",
+    [`${dynamicImport}ExternalReExportDestructureIsSnapshot_esm`]:
+      "its external package lies beside the bundle, where an executable doesn't look",
   },
 };
 
@@ -152,14 +169,14 @@ function wrapperPath() {
 }
 
 function commandFor(
-  path: string,
+  paths: string[],
   mode: CompileMode,
   log: string,
 ): { cmd: string[]; env: Record<string, string | undefined> } {
   switch (mode) {
     case "test file":
       return {
-        cmd: [bunExe(), "test", "--debug-aot", "--timeout=60000", path],
+        cmd: [bunExe(), "test", "--debug-aot", "--timeout=60000", ...paths],
         env: { ...bunEnv, BUN_AOT_VERBOSE: "1" },
       };
     case "child processes":
@@ -171,23 +188,25 @@ function commandFor(
           "--timeout=120000",
           "--preload",
           join(String(directory), "use-wrapper.ts"),
-          path,
+          ...paths,
         ],
         env: { ...bunEnv, AOT_PARITY_BUN: bunExe(), AOT_PARITY_WRAPPER: wrapperPath(), AOT_PARITY_LOG: log },
       };
     case "bundles":
       return {
-        cmd: [bunExe(), "test", "--timeout=120000", path],
+        cmd: [bunExe(), "test", "--timeout=120000", ...paths],
         env: { ...bunEnv, BUN_BUNDLER_TEST_AOT: "1" },
       };
   }
 }
 
-async function run(path: string, mode: CompileMode) {
-  const log = join(String(directory), basename(path) + ".log");
+async function run(paths: string[], mode: CompileMode, part?: RegExp) {
+  const log = join(String(directory), basename(paths[0]) + ".log");
   writeFileSync(log, "");
+  const { cmd, env } = commandFor(paths, mode, log);
   await using proc = Bun.spawn({
-    ...commandFor(path, mode, log),
+    cmd: part ? [...cmd, `--test-name-pattern=${part.source}`] : cmd,
+    env,
     cwd: repoRoot,
     stdin: "ignore",
     stdout: "pipe",
@@ -196,25 +215,48 @@ async function run(path: string, mode: CompileMode) {
     killSignal: "SIGKILL",
   });
   const [, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
-  // Once more than 20 tests pass, `bun test` prints every failure a second time before the summary.
-  const names = [...stderr.matchAll(/^\(fail\) (.+?)(?: \[[0-9.]+m?s\])?$/gm)].map(match => match[1]);
+  // What `bun test` prints about a test file stands behind a line with the file's path. Once more than 20 tests pass, it prints
+  // every failure a second time before the summary, under no file.
+  const about = new Map<string, string[]>(paths.map(path => [path, []]));
+  let lines = about.get(paths[0])!;
+  for (const line of stderr.split("\n"))
+    (lines = /^\d+ tests failed:$/.test(line) ? [] : (about.get(line.slice(0, -1)) ?? lines)).push(line);
   return {
     exitCode,
     signal: proc.signalCode,
-    stderr,
-    failed: [...new Set(names)].sort(),
-    passed: Number(stderr.match(/^ *([0-9]+) pass$/m)?.[1] ?? 0),
+    files: new Map(
+      [...about].map(([path, lines]) => {
+        const names = lines
+          .map(line => /^\(fail\) (.+?)(?: \[[0-9.]+m?s\])?$/.exec(line)?.[1])
+          .filter(name => name !== undefined);
+        return [
+          path,
+          {
+            lines,
+            failed: [...new Set(names)].sort(),
+            passed: lines.filter(line => line.startsWith("(pass) ")).length,
+          },
+        ];
+      }),
+    ),
     compiledRuns: readFileSync(log, "utf8").split("\n").filter(Boolean),
   };
 }
 
-async function check(path: string, mode: CompileMode) {
-  const { signal, stderr, passed, compiledRuns, ...ran } = await run(path, mode);
-  const failed = ran.failed.filter(name => !judgedByAClock.has(name));
-  const exitCode = failed.length === 0 && ran.failed.length > 0 ? 0 : ran.exitCode;
-  const lines = stderr.split("\n");
+async function check(path: string, mode: CompileMode, running: ReturnType<typeof run>, part?: RegExp) {
+  const { signal, files, compiledRuns, ...ran } = await running;
+  const { lines, passed, ...file } = files.get(path)!;
+  const failed = file.failed.filter(name => !judgedByAClock.has(name));
+  // The exit code is the run's. A file answers for it unless another file of the run has failed or has not run.
+  const isOfOthers = [...files].some(([other, { failed, passed }]) => other !== path && (failed.length > 0 || !passed));
+  const exitCode =
+    (failed.length === 0 && file.failed.length > 0) || (failed.length === 0 && passed > 0 && isOfOthers)
+      ? 0
+      : ran.exitCode;
   const tail = lines.slice(-60).join("\n");
-  const expected = Object.keys(expectedFailures[path] ?? {}).sort();
+  const expected = Object.keys(expectedFailures[path] ?? {})
+    .filter(name => part?.test(name) ?? true)
+    .sort();
   const groups = Object.keys(expectedFailuresOfGroups[path] ?? {});
   expect(
     {
@@ -246,8 +288,8 @@ async function check(path: string, mode: CompileMode) {
     ).toBe(true);
 }
 
-/** Asks the files named, each of which stands in `files`. */
-export function parity(paths: string[]) {
+/** Asks the files named, each of which stands in `files`. With `part`, only their tests whose names match it. */
+export function parity(paths: string[], part?: RegExp) {
   describe.concurrent("compile/aot/transpiler-parity", () => {
     beforeAll(async () => {
       directory = tempDir("transpiler-parity", { "wrapper.ts": wrapperSource, "use-wrapper.ts": preloadSource });
@@ -262,18 +304,22 @@ export function parity(paths: string[]) {
 
     // The limit also covers the wait for a free slot, at worst behind every other file.
     const queueTimeout = paths.length * runTimeout + 60_000;
-    for (const { path, mode } of files.filter(file => paths.includes(file.path))) {
-      test(path, () => slot(() => check(path, mode)), queueTimeout);
+    const asked = files.filter(file => paths.includes(file.path));
+    // The files that are compiled themselves are test files of one run: what they reach of test/harness.ts and of Bun's own code is compiled once.
+    const compiledThemselves = asked.filter(file => file.mode === "test file").map(file => file.path);
+    let oneRun: ReturnType<typeof run> | undefined;
+    for (const { path, mode } of asked) {
+      const running = () =>
+        mode === "test file"
+          ? (oneRun ??= slot(() => run(compiledThemselves, mode, part)))
+          : slot(() => run([path], mode, part));
+      test(path, () => check(path, mode, running(), part), queueTimeout);
     }
   });
 }
 
 /** What is left out and why, and that every file that is named is there. */
 export function theLists() {
-  for (const [path, reason] of Object.entries(skipped)) {
-    test.todo(`${path}: ${reason}`);
-  }
-
   test("every listed file exists", () => {
     const paths = [...files.map(file => file.path), ...Object.keys(skipped)];
     expect(paths.filter(path => !existsSync(join(repoRoot, path)))).toEqual([]);

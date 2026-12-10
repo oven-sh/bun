@@ -20,12 +20,15 @@
 
 pub use bun_alloc::{Arena, ArenaBox, ArenaVec, ArenaVecExt, transfer_arena, vec_from_iter_in};
 
-use crate::util::{AppendVec, FxBuild};
+use crate::util::FxBuild;
+use crate::util::memory::TypedArena;
 use bun_threading::Guarded;
 use std::alloc::{AllocError, Allocator, Layout};
 use std::any::Any;
+use std::cell::{Cell, UnsafeCell};
 use std::ptr::NonNull;
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::thread::ThreadId;
 
 /// `FxHashMap` in an arena.
@@ -43,13 +46,69 @@ pub fn set_in<K>(arena: &Arena) -> ArenaHashSet<'_, K> {
     ArenaHashSet::with_hasher_in(FxBuild, arena)
 }
 
+/// Gives the memory of the free blocks in the calling thread's heaps back to the system. A page with one block in use
+/// otherwise stays resident as a whole. Only the thread that owns a heap can do this. The allocator does it for a
+/// thread that parks, so this is for a thread that has work for a long time.
+pub fn give_back_free_memory() {
+    bun_alloc::mimalloc::mi_on_thread_idle();
+}
+
+/// Makes mimalloc return freed pages right away instead of caching them for reuse.
+pub fn stop_keeping_free_pages() {
+    bun_alloc::mimalloc::Opt::PurgeDelay.set(0);
+}
+
+/// Starts at 1.
+static NEXT_SESSION_NUMBER: AtomicU64 = AtomicU64::new(1);
+
+/// A thread allocates in turn for a program, for its resolver and for its checker.
+const ARENAS_REMEMBERED: usize = 4;
+
+thread_local! {
+    /// The `Session::number` of the sessions that this thread asked last, newest first, each with the thread's arena there.
+    static OWN_ARENAS: [Cell<(u64, *const Arena)>; ARENAS_REMEMBERED] =
+        const { [const { Cell::new((0u64, std::ptr::null::<Arena>())) }; ARENAS_REMEMBERED] };
+}
+
 /// Owns the arena of every thread that has allocated for one check.
 pub struct Session {
+    /// Sequence number among all sessions ever created. Another session may come to lie at the address of one that was dropped.
+    number: u64,
     /// An append-only linked list. Each thread appends its own node, so each arena is created by
     /// the thread that allocates in it.
     first: Link,
     /// Values passed to `keep`.
-    kept: AppendVec<Box<dyn Any + Send + Sync>>,
+    kept: TypedArena<Box<dyn Any + Send + Sync>>,
+    /// See `set_readers_are_tasks`.
+    are_readers_tasks: AtomicBool,
+}
+
+/// A session that its user empties once it's done with it, while others still refer to the slot.
+pub struct SessionSlot(UnsafeCell<Session>);
+
+// SAFETY: a `Session` is `Sync`, and by its contract `empty_in_parallel` runs while nothing else uses the slot.
+unsafe impl Sync for SessionSlot {}
+
+impl SessionSlot {
+    pub fn new() -> SessionSlot {
+        SessionSlot(UnsafeCell::new(Session::new()))
+    }
+
+    pub fn session(&self) -> &Session {
+        // SAFETY: `empty_in_parallel` runs only when no such reference is used again.
+        unsafe { &*self.0.get() }
+    }
+
+    /// Frees everything that was allocated in the session, on any thread, with the work of `Session::drop_in_parallel`.
+    /// Afterwards the session is like new.
+    ///
+    /// # Safety
+    /// No reference to the session or into its arenas is used again, and no other thread uses the slot during the call.
+    pub unsafe fn empty_in_parallel(&self, in_parallel: &dyn Fn(usize, &(dyn Fn(usize) + Sync))) {
+        // SAFETY: caller contract.
+        let session = unsafe { self.0.get().replace(Session::new()) };
+        session.drop_in_parallel(in_parallel);
+    }
 }
 
 type Link = OnceLock<Box<ThreadArena>>;
@@ -69,21 +128,62 @@ impl Default for Session {
 impl Session {
     pub fn new() -> Session {
         Session {
+            number: NEXT_SESSION_NUMBER.fetch_add(1, Ordering::Relaxed),
             first: OnceLock::new(),
-            kept: AppendVec::new(),
+            kept: TypedArena::new(),
+            are_readers_tasks: AtomicBool::new(false),
         }
     }
 
-    /// No thread has asked for an arena.
-    pub fn is_unused(&self) -> bool {
-        self.first.get().is_none()
+    /// From now on, a slice that a table replaces is freed once the tasks that may be reading it have ended.
+    ///
+    /// SAFETY: a slice that is passed to `free_after_tasks` before `clear_readers_are_tasks` is borrowed only while a
+    /// `ReadingTask` runs that began before the borrow and has not called `repin` since.
+    pub unsafe fn set_readers_are_tasks(&self) {
+        self.are_readers_tasks.store(true, Ordering::Relaxed);
+    }
+
+    pub fn clear_readers_are_tasks(&self) {
+        self.are_readers_tasks.store(false, Ordering::Relaxed);
+    }
+
+    pub(crate) fn number(&self) -> u64 {
+        self.number
+    }
+
+    pub(crate) fn number_if_readers_are_tasks(&self) -> Option<u64> {
+        (self.are_readers_tasks.load(Ordering::Relaxed)).then_some(self.number)
     }
 
     /// Returns the calling thread's arena, creating it on the thread's first call.
-    ///
-    /// The lookup is linear in the number of threads, so a task calls this once and stores the result.
-    #[inline(never)]
+    #[inline]
     pub fn arena(&self) -> &Arena {
+        OWN_ARENAS.with(|own| {
+            if own[0].get().0 != self.number {
+                self.remember_arena(own);
+            }
+            // SAFETY: the node that holds it is freed with the session, which is borrowed, and no other session has the number.
+            unsafe { &*own[0].get().1 }
+        })
+    }
+
+    /// Makes the arena the first one in `own`.
+    #[inline(never)]
+    fn remember_arena(&self, own: &[Cell<(u64, *const Arena)>; ARENAS_REMEMBERED]) {
+        if let Some(remembered) = own.iter().find(|it| it.get().0 == self.number) {
+            own[0].swap(remembered);
+            return;
+        }
+        let arena = self.find_arena();
+        for at in (1..own.len()).rev() {
+            own[at].set(own[at - 1].get());
+        }
+        own[0].set((self.number, std::ptr::from_ref(arena)));
+    }
+
+    /// The lookup is linear in the number of threads.
+    #[inline(never)]
+    fn find_arena(&self) -> &Arena {
         let thread = std::thread::current().id();
         let mut link = &self.first;
         loop {
@@ -110,10 +210,10 @@ impl Session {
 
     /// Takes ownership of a value that owns memory on the regular heap and drops it with the session.
     /// Use it for values the program refers to, since nothing drops the program.
-    pub fn keep<T: Send + Sync + 'static>(&self, value: T) -> &T {
-        let at = self.kept.push(Box::new(value));
-        let kept: &(dyn Any + Send + Sync) = &**self.kept.get(at);
-        kept.downcast_ref().expect("it was boxed as a `T`")
+    #[allow(clippy::mut_from_ref)]
+    pub fn keep<T: Send + Sync + 'static>(&self, value: T) -> &mut T {
+        let kept: &mut (dyn Any + Send + Sync) = &mut **self.kept.alloc(Box::new(value));
+        kept.downcast_mut().expect("it was boxed as a `T`")
     }
 
     /// Drops `sessions` in parallel right before the process exits and returns their memory to the OS immediately.
@@ -140,8 +240,7 @@ impl Session {
                 _ => kept.push(vec![value]),
             });
         }
-        // Make mimalloc return freed pages right away instead of caching them for reuse.
-        bun_alloc::mimalloc::mi_option_set(bun_alloc::mimalloc::Option::purge_delay, 0);
+        stop_keeping_free_pages();
         let (runs, count) = (kept.len(), kept.len() + arenas.len());
         let (kept, arenas) = (Guarded::new(kept), Guarded::new(arenas));
         in_parallel(count, &|index| {
@@ -162,6 +261,7 @@ impl Session {
     }
 
     pub fn drop_in_parallel(mut self, in_parallel: &dyn Fn(usize, &(dyn Fn(usize) + Sync))) {
+        crate::program::forget_blocks_of(self.number);
         /// How many kept values a thread drops at a time.
         const RUN: usize = 256;
         let mut arenas: Vec<Box<ThreadArena>> = Vec::new();
@@ -205,6 +305,7 @@ impl Drop for Session {
     /// sessions, because `mi_heap_destroy` detaches each thread's part of the heap under that
     /// thread's lock (`_mi_heap_detach_theaps`).
     fn drop(&mut self) {
+        crate::program::forget_blocks_of(self.number);
         let mut next = self.first.take();
         while let Some(mut node) = next {
             next = node.next.take();
@@ -291,6 +392,47 @@ mod tests {
     }
 
     #[test]
+    fn a_thread_gets_the_same_arena_of_each_of_more_sessions_than_it_remembers() {
+        let sessions: Vec<Session> = (0..2 * ARENAS_REMEMBERED + 1)
+            .map(|_| Session::new())
+            .collect();
+        let arena_of = |session: &Session| std::ptr::from_ref(session.arena());
+        let first: Vec<*const Arena> = sessions.iter().map(arena_of).collect();
+        for _ in 0..3 {
+            let again: Vec<*const Arena> = sessions.iter().map(arena_of).collect();
+            assert_eq!(again, first);
+            let last = sessions.last().unwrap();
+            assert_eq!(arena_of(last), arena_of(last));
+        }
+        assert!(sessions.iter().all(|session| session.thread_count() == 1));
+    }
+
+    #[test]
+    fn a_session_at_the_address_of_a_dropped_one_has_its_own_arena() {
+        let slot = SessionSlot::new();
+        slot.session().arena().alloc_slice_copy(&[1u32; 100]);
+        for _ in 0..3 {
+            // SAFETY: nothing refers to the session or into its arenas.
+            unsafe { slot.empty_in_parallel(&|count, work| (0..count).for_each(work)) };
+            assert_eq!(slot.session().thread_count(), 0);
+            assert_eq!(
+                *slot.session().arena().alloc_slice_copy(&[7u32; 100]),
+                [7; 100]
+            );
+            assert_eq!(slot.session().thread_count(), 1);
+        }
+    }
+
+    #[test]
+    fn a_session_that_moves_keeps_the_arenas_of_its_threads() {
+        let session = Session::new();
+        let own = std::ptr::from_ref(session.arena());
+        let moved = Box::new(session);
+        assert_eq!(own, std::ptr::from_ref(moved.arena()));
+        assert_eq!(moved.thread_count(), 1);
+    }
+
+    #[test]
     fn threads_that_start_together_each_get_their_own_arena() {
         let session = Session::new();
         let barrier = std::sync::Barrier::new(8);
@@ -333,7 +475,7 @@ mod tests {
     fn kept_values_are_dropped_with_the_session() {
         let counted = std::sync::Arc::new(());
         let session = Session::new();
-        let lists: Vec<&Vec<std::sync::Arc<()>>> = std::thread::scope(|scope| {
+        let lists: Vec<&mut Vec<std::sync::Arc<()>>> = std::thread::scope(|scope| {
             let spawned: Vec<_> = (1..5)
                 .map(|len| {
                     let (session, counted) = (&session, &counted);

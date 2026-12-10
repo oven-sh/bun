@@ -416,7 +416,7 @@ describe.each(adapters)("$adapter", ({ adapter, mockServer, beginCommand }) => {
             await reserved.unsafe("SELECT 'still reserved'");
             reserved.release();
             await sql.close();
-            console.log(JSON.stringify({ handled, reported }));
+            process.on("exit", () => console.log(JSON.stringify({ handled, reported })));
           `,
         ],
         env: bunEnv,

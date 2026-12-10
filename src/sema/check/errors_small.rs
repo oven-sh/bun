@@ -44,6 +44,19 @@ fn is_same_symbol<'p>(a: &Option<SymbolAtLocation<'p>>, b: &Option<SymbolAtLocat
 }
 
 impl<'p> Checker<'p, '_> {
+    /// True if `checkSourceFile` doesn't visit the declaration of `pat` because it's in the body of a `with` statement. A
+    /// query for the type of `pat` doesn't visit it either, unlike a function around it.
+    fn is_skipped_by_with_statement(&self, file: FileId, pat: PatId) -> bool {
+        let hir = self.hir(file);
+        if !hir.is_in_with(hir[pat].pos) {
+            return false;
+        }
+        let node = hir.node(pat);
+        let with = hir.find_ancestor(node, |n| hir.kind(n) == Kind::WithStatement);
+        let container = hir.get_containing_function_or_class_static_block(node);
+        with.is_some() && (container.is_none() || hir.start(container) < hir.start(with))
+    }
+
     /// `checkVarDeclaredNamesNotShadowed`: 2481. A `var` can't be hoisted past a `let` or a `const` of the same name.
     fn check_vars_not_shadowed(&mut self, file: FileId) {
         let (hir, bound) = (self.hir(file), self.bound(file));
@@ -51,6 +64,9 @@ impl<'p> Checker<'p, '_> {
             let PatKind::Ident(name) = hir[pat].kind else {
                 continue;
             };
+            if self.is_skipped_by_with_statement(file, pat) {
+                continue;
+            }
             let own = bound.pat_symbol[pat.idx()];
             let mut scope = written_in;
             // `namesShareScope`: in the body of a function, a module or a file.
@@ -168,7 +184,32 @@ impl<'p> Checker<'p, '_> {
             _ => None,
         };
         if is_and || body.is_some() {
-            self.check_known_truthy_types(file, left, left, body.unwrap_or(Node::NONE));
+            let body = body.unwrap_or(Node::NONE);
+            // Each `||` and `??` of a chain in the condition of an `if` comes here with what stands to its left.
+            match !is_and && self.files().is_compile_build() {
+                true => self.check_known_truthy_types_of_chain(file, left, body),
+                false => self.check_known_truthy_types(file, left, left, body),
+            }
+        }
+    }
+
+    /// FOR SPEED, in a build, where nobody holds the list of mistakes against tsgo's: `check_known_truthy_types` for the left operand of an operator of a chain
+    /// whose every operator comes here. What stands deeper than `LONG` operators was the left operand of one of them and was tested there. Without this, the n
+    /// operands of a chain take n * n tests.
+    fn check_known_truthy_types_of_chain(&mut self, file: FileId, whole: ExprId, body: Node) {
+        const LONG: u32 = 32;
+        let hir = self.hir(file);
+        let (mut test, mut passed) = (whole, 0);
+        self.check_known_truthy_type(file, test, whole, body);
+        while let ExprKind::Binary {
+            op: BinOp::Or | BinOp::Nullish,
+            left,
+            ..
+        } = hir[test].kind
+            && passed < LONG
+        {
+            (test, passed) = (left, passed + 1);
+            self.check_known_truthy_type(file, test, whole, body);
         }
     }
 
@@ -570,7 +611,7 @@ impl<'p> Checker<'p, '_> {
                     None => SymbolAtLocation::Anonymous(file, self.hir(file).node(function)),
                 }
             }
-            TypeData::Synth(ref shape) => match (shape.symbol, shape.symbol_declared_at) {
+            TypeData::Synth(ref shape) => match (shape.symbol(), shape.symbol_declared_at) {
                 (Some(symbol), _) => SymbolAtLocation::Symbol(symbol),
                 // `getSpreadType`, `getWidenedTypeOfObjectLiteral`
                 (None, Some((file, _, literal))) if literal.is_some() => {

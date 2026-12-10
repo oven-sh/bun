@@ -29,9 +29,8 @@ import {
 
 /** For each part of Bun that an option is declared to need, an option that needs it. */
 const optionThatNeeds: Record<string, string> = {
-  AotCompiler: "--aot",
+  AotCompiler: "--debug-aot",
   Bunfig: "--config",
-  Check: "--check",
   Fetch: "--fetch-preconnect",
   Inspector: "--inspect",
   Install: "--install",
@@ -93,8 +92,10 @@ test("every part of Bun that an option is declared to need has an option here", 
       seen.set(name, list + 1);
       (lists[list] ??= []).push(form);
     }
-    for (const list of lists)
-      expect({ list, ...(await worksLikeInTheUntrimmedExecutable("", list.join(" "))) }).toEqual({ list, ...hello });
+    const ran = await Promise.allSettled(lists.map(list => worksLikeInTheUntrimmedExecutable("", list.join(" "))));
+    expect(ran.map((result, index) => ({ list: lists[index], ...result }))).toEqual(
+      lists.map(list => ({ list, status: "fulfilled", value: hello })),
+    );
   });
 
   const needed = Object.values(optionThatNeeds);

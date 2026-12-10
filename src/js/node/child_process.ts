@@ -1,6 +1,6 @@
 // Hardcoded module "node:child_process"
 const EventEmitter = require("node:events");
-const { kHandle } = require("internal/shared");
+const { kHandle, builtinChannel } = require("internal/shared");
 const {
   validateBoolean,
   validateFunction,
@@ -13,6 +13,7 @@ const {
 
 var ObjectCreate = Object.create;
 var ObjectAssign = Object.assign;
+const ObjectKeys = Object.keys;
 var BufferConcat = Buffer.concat;
 var BufferIsEncoding = Buffer.isEncoding;
 
@@ -39,10 +40,16 @@ var NumberIsInteger = Number.isInteger;
 var ObjectHasOwn = Object.hasOwn;
 var StringPrototypeIncludes = String.prototype.includes;
 const StringPrototypeIndexOf = String.prototype.indexOf;
+const StringPrototypeSlice = String.prototype.slice;
 var StringPrototypeStartsWith = String.prototype.startsWith;
 var Uint8ArrayPrototypeIncludes = Uint8Array.prototype.includes;
 
 const MAX_BUFFER = 1024 * 1024;
+
+const childProcessChannel = builtinChannel("child_process");
+const spawnStartChannel = builtinChannel("tracing:child_process.spawn:start");
+const spawnEndChannel = builtinChannel("tracing:child_process.spawn:end");
+const spawnErrorChannel = builtinChannel("tracing:child_process.spawn:error");
 
 interface ExecException extends Error {
   cmd?: string;
@@ -68,15 +75,6 @@ interface SpawnSyncResult {
 }
 
 const kFromNode = Symbol("kFromNode");
-
-// Pass DEBUG_CHILD_PROCESS=1 to enable debug output
-if ($debug) {
-  $debug("child_process: debug mode on");
-  globalThis.__lastId = null;
-  globalThis.__getId = () => {
-    return globalThis.__lastId !== null ? globalThis.__lastId++ : 0;
-  };
-}
 
 // Sections:
 // 1. Exported child_process functions
@@ -683,6 +681,10 @@ function spawnSync(file, args, options?): SpawnSyncResult {
 
   return result;
 }
+const moduleToForkInExecutable: (path: string) => string | undefined = $bindgen(
+  "node_util_binding.bind.ts",
+  "moduleToForkInExecutable",
+);
 const etimedoutErrorCode: () => number = $bindgen("node_util_binding.bind.ts", "etimedoutErrorCode");
 const enobufsErrorCode: () => number = $bindgen("node_util_binding.bind.ts", "enobufsErrorCode");
 
@@ -837,7 +839,18 @@ function fork(modulePath, args: string[] | Record<string, unknown> | null = [], 
     }
   }
 
-  args = [...execArgv, modulePath, ...(args as string[])];
+  const env = options.env || process.env;
+  // With BUN_BE_BUN=1 an executable is `bun`, which takes the path of a file.
+  const ownModule =
+    typeof modulePath === "string" && options.execPath === process.execPath && !env.BUN_BE_BUN
+      ? moduleToForkInExecutable(modulePath)
+      : undefined;
+  if (ownModule) {
+    args = ["--bun-fork=" + ownModule, ...(args as string[])];
+  } else {
+    if (ownModule === "") options.env = { ...env, BUN_BE_BUN: "1" };
+    args = [...execArgv, modulePath, ...(args as string[])];
+  }
 
   if (typeof options.stdio === "string") {
     options.stdio = stdioStringToArray(options.stdio, "ipc");
@@ -1044,7 +1057,7 @@ function normalizeSpawnArguments(file, args, options?) {
       args = ["-c", command];
     }
   } else if (process.platform === "win32" && /\.(?:cmd|bat)[\s.]*$/i.exec(file) !== null) {
-    // CreateProcess routes .bat/.cmd through cmd.exe, which re-parses argv
+    // .bat/.cmd files run through cmd.exe, which re-parses argv
     // with shell metacharacter rules. Reject unless the caller explicitly
     // opted into shell semantics. Surface via the returned options so each
     // caller can deliver the error in its API-appropriate shape (synchronous
@@ -1134,10 +1147,24 @@ function parseEnvPairs(envPairs: string[] | undefined): Record<string, string> |
   if (!envPairs) return undefined;
   const resEnv = {};
   for (const line of envPairs) {
-    const [key, ...value] = line.split("=", 2);
-    resEnv[key] = value.join("=");
+    // A name can start with "=" on Windows.
+    const separator = StringPrototypeIndexOf.$call(line, "=", 1);
+    if (separator === -1) resEnv[line] = "";
+    else resEnv[StringPrototypeSlice.$call(line, 0, separator)] = StringPrototypeSlice.$call(line, separator + 1);
   }
   return resEnv;
+}
+
+/** A subscriber finds the environment where Node has it, and can change it there. */
+function publishSpawnStart(child: ChildProcess, options) {
+  const env = options[kBunEnv];
+  if (env) {
+    const envPairs: string[] = [];
+    for (const key of ObjectKeys(env)) $arrayPush(envPairs, `${key}=${env[key]}`);
+    options.envPairs = envPairs;
+    options[kBunEnv] = undefined;
+  }
+  spawnStartChannel.publish({ process: child, options });
 }
 
 //------------------------------------------------------------------------------
@@ -1155,11 +1182,18 @@ class ChildProcess extends EventEmitter {
 
   signalCode: string | null = null;
   exitCode: number | null = null;
-  spawnfile;
+  spawnfile: string | null = null;
   spawnargs;
   pid;
   channel;
   killed = false;
+
+  constructor() {
+    super();
+    if (childProcessChannel.hasSubscribers) {
+      childProcessChannel.publish({ process: this });
+    }
+  }
 
   [Symbol.dispose]() {
     if (!this.killed) {
@@ -1183,14 +1217,14 @@ class ChildProcess extends EventEmitter {
         this.#stdioOptions[0] = "destroyed";
       }
 
-      // If there was an error while spawning the subprocess, then we will never have any IO to drain.
-      if (err) {
-        if (this.#stdioOptions[1] === "pipe") this.#stdioOptions[1] = "destroyed";
-        if (this.#stdioOptions[2] === "pipe") this.#stdioOptions[2] = "destroyed";
-      }
-
       const stdout = this.#stdout,
         stderr = this.#stderr;
+
+      // If there was an error while spawning the subprocess, then we will never have any IO to drain.
+      if (err) {
+        if (stdout === undefined && this.#stdioOptions[1] === "pipe") this.#stdioOptions[1] = "destroyed";
+        if (stderr === undefined && this.#stdioOptions[2] === "pipe") this.#stdioOptions[2] = "destroyed";
+      }
 
       if (stdout === undefined) {
         this.#stdout = this.#getBunSpawnIo(1, true);
@@ -1236,12 +1270,8 @@ class ChildProcess extends EventEmitter {
   #getBunSpawnIo(i: 1 | 2, autoResume?: boolean): $Node.Readable | null | undefined;
   #getBunSpawnIo(i: number, autoResume?: boolean): StdioStream | null | undefined;
   #getBunSpawnIo(i: number, autoResume = false) {
-    if ($debug && !this.#handle) {
-      if (this.#handle === null) {
-        $debug("ChildProcess: getBunSpawnIo: this.#handle is null. This means the subprocess already exited");
-      } else {
-        $debug("ChildProcess: getBunSpawnIo: this.#handle is undefined");
-      }
+    if ($debug && this.#handle === null) {
+      $debug("ChildProcess: getBunSpawnIo: this.#handle is null. This means the subprocess already exited");
     }
 
     const handle = this.#handle;
@@ -1308,6 +1338,8 @@ class ChildProcess extends EventEmitter {
             const pipe = require("internal/streams/native-readable").constructNativeReadable(
               value as ReadableStream,
               {},
+              // Most children write a few lines, or nothing.
+              2048,
             );
             this.#closesNeeded++;
             pipe.once("close", () => this.#maybeClose());
@@ -1336,7 +1368,14 @@ class ChildProcess extends EventEmitter {
             // net.connect({fd}) -> usockets will close it on socket close.
             const fd = handle && handle.stdio[i];
             if (fd == null) return null;
-            return require("node:net").connect({ fd });
+            const net = require("node:net");
+            try {
+              return net.connect({ fd });
+            } catch (err) {
+              // The child runs already, so only this pipe fails. On Windows `fd` is a HANDLE, which fs can't close.
+              if (process.platform !== "win32") require("node:fs").closeSync(fd);
+              return new net.Socket().destroy(err as Error);
+            }
         }
         return null;
     }
@@ -1397,9 +1436,7 @@ class ChildProcess extends EventEmitter {
   }
 
   get connected(): boolean {
-    const handle = this.#handle;
-    if (handle === null) return false;
-    return handle!.connected ?? false;
+    return this.#handle?.connected ?? false;
   }
 
   get [kHandle]() {
@@ -1420,12 +1457,9 @@ class ChildProcess extends EventEmitter {
     // as UnownedFd from the start and Subprocess.finalize_streams never
     // double-closes it. Async path only: spawnSync never wraps extra fds in
     // net.Socket (no .stdio on Bun.spawnSync's result yet) and must keep
-    // them OwnedFd so finalize_streams still closes them. On Windows extra
-    // stdio is a libuv pipe handle with no raw-fd handoff, so leave as "pipe".
-    if (process.platform !== "win32") {
-      for (let i = 3; i < bunStdio.length; i++) {
-        if (bunStdio[i] === "pipe") bunStdio[i] = "socket-fd";
-      }
+    // them OwnedFd so finalize_streams still closes them.
+    for (let i = 3; i < bunStdio.length; i++) {
+      if (bunStdio[i] === "pipe") bunStdio[i] = "socket-fd";
     }
 
     const has_ipc = $isJSArray(stdio) && stdio.includes("ipc");
@@ -1438,24 +1472,19 @@ class ChildProcess extends EventEmitter {
       }
     }
 
-    var env = options[kBunEnv] || parseEnvPairs(envPairs) || process.env;
-
-    const detachedOption = options.detached;
     this.#stdioOptions = bunStdio;
     const stdioCount = stdio.length;
     const hasSocketsToEagerlyLoad = stdioCount >= 3;
 
     validateString(options.file, "options.file");
-    var file;
-    file = this.spawnfile = options.file;
+    this.spawnfile = options.file;
 
-    var spawnargs;
     if (options.args === undefined) {
-      spawnargs = this.spawnargs = [];
+      this.spawnargs = [];
       // how is this allowed?
     } else {
       validateArray(options.args, "options.args");
-      spawnargs = this.spawnargs = options.args;
+      this.spawnargs = options.args;
     }
     // What script of a disposed Bun.ModuleGraph starts does not start, and reports nothing: a
     // child without a handle, as after a failed spawn, but with no 'error' and no 'close'.
@@ -1469,17 +1498,20 @@ class ChildProcess extends EventEmitter {
       return;
     }
 
+    if (spawnStartChannel.hasSubscribers) publishSpawnStart(this, options);
+
     // normalizeSpawnargs has already prepended argv0 to the spawnargs array
     // Bun.spawn() expects cmd[0] to be the command to run, and argv0 to replace the first arg when running the command,
     // so we have to set argv0 to spawnargs[0] and cmd[0] to file
 
     try {
+      const spawnargs = options.args ?? [];
       this.#handle = Bun.spawn({
-        cmd: [file, ...Array.prototype.slice.$call(spawnargs, 1)],
+        cmd: [options.file, ...Array.prototype.slice.$call(spawnargs, 1)],
         stdio: bunStdio,
         cwd: options.cwd || undefined,
-        env: env,
-        detached: typeof detachedOption !== "undefined" ? !!detachedOption : false,
+        env: options[kBunEnv] || parseEnvPairs(options.envPairs) || process.env,
+        detached: !!options.detached,
         uid: options.uid,
         gid: options.gid,
         cgroup: options.cgroup,
@@ -1512,7 +1544,12 @@ class ChildProcess extends EventEmitter {
       }) as unknown as $Bindgen.Subprocess;
       this.pid = this.#handle!.pid;
 
+      if ($isJSArray(stdio)) stopReadingSharedStdio(stdio);
+
       $debug("ChildProcess: spawn", this.pid, spawnargs);
+
+      // Node publishes before it sets the pid.
+      if (spawnEndChannel.hasSubscribers) spawnEndChannel.publish({ process: this });
 
       process.nextTick(() => {
         this.emit("spawn");
@@ -1539,6 +1576,7 @@ class ChildProcess extends EventEmitter {
         }
       }
     } catch (ex) {
+      const publishes = spawnErrorChannel.hasSubscribers && this.#handle === undefined;
       const exCode =
         ex != null && typeof ex === "object" && Object.hasOwn(ex, "code") ? (ex as SystemError).code : undefined;
       if (
@@ -1552,22 +1590,24 @@ class ChildProcess extends EventEmitter {
         this.#handle = null;
         (ex as SystemError).syscall = "spawn " + this.spawnfile;
         (ex as SystemError).spawnargs = Array.prototype.slice.$call(this.spawnargs, 1);
-        process.nextTick(() => {
-          this.emit("error", ex);
-          this.emit("close", (ex as SystemError).errno ?? -1);
-        });
         if (exCode === "EMFILE" || exCode === "ENFILE") {
           // emfile/enfile error; in this case node does not initialize stdio streams.
           this.#stdioOptions[0] = "undefined";
           this.#stdioOptions[1] = "undefined";
           this.#stdioOptions[2] = "undefined";
         }
+        if (publishes) spawnErrorChannel.publish({ process: this, error: ex });
+        process.nextTick(() => {
+          this.emit("error", ex);
+          this.emit("close", (ex as SystemError).errno ?? -1);
+        });
       } else {
         if (exCode !== undefined) {
           // Node throws errors that are not in the deferred list above
           // synchronously, with `syscall: "spawn"` (no file appended).
           (ex as SystemError).syscall = "spawn";
         }
+        if (publishes) spawnErrorChannel.publish({ process: this, error: ex });
         throw ex;
       }
     }
@@ -1616,7 +1656,8 @@ class ChildProcess extends EventEmitter {
       // we don't need to because the native IPC layer calls the send callback on nextTick
       if (callback) {
         callback(err);
-      } else if (err) {
+      } else if (err && (err.code !== "EPIPE" || this.listenerCount("error") > 0)) {
+        // Unlike node, no 'error' that nobody listens for when the peer never took a message: it would end a program that only lost one.
         this.emit("error", err);
       }
     });
@@ -1686,6 +1727,7 @@ class ChildProcess extends EventEmitter {
     Object.defineProperties(this.prototype, {
       stdin: {
         get: function (this: ChildProcess) {
+          if (this.#handle === undefined) return undefined;
           const value = (this.#stdin ??= this.#getBunSpawnIo(0, false));
           // Define as own enumerable property on first access
           Object.defineProperty(this, "stdin", {
@@ -1701,6 +1743,7 @@ class ChildProcess extends EventEmitter {
       },
       stdout: {
         get: function (this: ChildProcess) {
+          if (this.#handle === undefined) return undefined;
           const value = (this.#stdout ??= this.#getBunSpawnIo(1, false));
           // Define as own enumerable property on first access
           Object.defineProperty(this, "stdout", {
@@ -1716,6 +1759,7 @@ class ChildProcess extends EventEmitter {
       },
       stderr: {
         get: function (this: ChildProcess) {
+          if (this.#handle === undefined) return undefined;
           const value = (this.#stderr ??= this.#getBunSpawnIo(2, false));
           // Define as own enumerable property on first access
           Object.defineProperty(this, "stderr", {
@@ -1731,6 +1775,7 @@ class ChildProcess extends EventEmitter {
       },
       stdio: {
         get: function (this: ChildProcess) {
+          if (this.#handle === undefined) return undefined;
           const value = (this.#stdioObject ??= this.#createStdioObject());
           // Define as own enumerable property on first access
           Object.defineProperty(this, "stdio", {
@@ -1792,6 +1837,18 @@ function streamFdOf(item): number | undefined {
   }
 
   return undefined;
+}
+
+// The child reads these sockets now, so the parent stops: https://github.com/nodejs/node/blob/v26.5.0/lib/internal/child_process.js#L477-L488
+function stopReadingSharedStdio(stdio) {
+  for (let i = 0; i < stdio.length; i++) {
+    const stream = stdio[i];
+    if (typeof stream !== "object" || stream === null) continue;
+    const readStop = stream[require("internal/net/symbols").kReadStop];
+    if (typeof readStop !== "function") continue;
+    readStop.$call(stream);
+    stream.pause();
+  }
 }
 
 function nodeToBun(item: string, index: number): Bun.Spawn.NodeStdio[number] {
@@ -2005,26 +2062,14 @@ function validatePath(path, propName = "path") {
 }
 
 function getValidatedPath(fileURLOrPath, propName = "path") {
-  const path = toPathIfFileURL(fileURLOrPath);
+  const path =
+    typeof fileURLOrPath === "string" ? fileURLOrPath : require("internal/url").toPathIfFileURL(fileURLOrPath);
   validatePath(path, propName);
   return path;
 }
 
 function isUint8Array(value) {
-  return typeof value === "object" && value !== null && value instanceof Uint8Array;
-}
-
-//------------------------------------------------------------------------------
-// Section 6. Random utilities
-//------------------------------------------------------------------------------
-
-function isURLInstance(fileURLOrPath) {
-  return fileURLOrPath != null && fileURLOrPath.href && fileURLOrPath.origin;
-}
-
-function toPathIfFileURL(fileURLOrPath) {
-  if (!isURLInstance(fileURLOrPath)) return fileURLOrPath;
-  return Bun.fileURLToPath(fileURLOrPath);
+  return typeof value === "object" && value !== null && require("node:util/types").isUint8Array(value);
 }
 
 //------------------------------------------------------------------------------

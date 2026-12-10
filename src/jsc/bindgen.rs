@@ -4,20 +4,40 @@ use core::cell::UnsafeCell;
 use core::ffi::c_void;
 use core::marker::{PhantomData, PhantomPinned};
 use core::ptr::NonNull;
+use core::sync::atomic::{AtomicBool, Ordering};
 
+use bun_core::Environment;
+
+use crate::js_value::Iteration;
+use crate::virtual_machine::VirtualMachine;
 use crate::{
-    ArrayBuffer, CommonString, ErrorCode, JSArray, JSGlobalObject, JSObject, JSString, JSValue,
-    JsError, JsThread, PinnedArrayBuffer, ThreadIsolated, ThreadIsolatedArg,
+    ArrayBuffer, CommonString, ErrorCode, ForEachCallback, JSArray, JSGlobalObject, JSObject,
+    JSString, JSValue, JsClass, JsError, JsThread, PinnedArrayBuffer, Stopped, Strong,
+    ThreadIsolated, ThreadIsolatedArg, WrapperGuard,
 };
 
+#[path = "bindgen/cells.rs"]
+mod cells;
+pub use cells::{
+    Collection, DirectValue, Fillable, Fresh, FreshIfFillable, Inherits, JsCellClass, JsHandle,
+    JsHidden, OrdinaryElements, Slots, WeakRealm, WeakValue, WeakWrapper,
+};
+pub(crate) use cells::{Maybe, OrEmpty};
 #[path = "bindgen/extern_types.rs"]
 pub mod extern_types;
+#[doc(hidden)]
+#[path = "bindgen/native.rs"]
+pub mod native;
+#[path = "bindgen/reg_exp.rs"]
+mod reg_exp;
+pub use reg_exp::{Captures, JsRegExp, RegExpObject};
 
 /// Makes `'a` invariant, so two calls' lifetimes never unify.
 type InvariantLifetime<'a> = PhantomData<fn(&'a ()) -> &'a ()>;
 type NotSend = PhantomData<*mut ()>;
-/// As `bun_opaque::opaque_ffi!`: a reference to it is a bare pointer to LLVM (no `noalias`).
-type OpaqueFfi = (UnsafeCell<[u8; 0]>, PhantomPinned);
+/// As `bun_opaque::opaque_handle!`: a shared reference to it is a bare pointer to LLVM (no `noalias`).
+#[repr(C)]
+struct OpaqueFfi(UnsafeCell<[usize; 0]>, PhantomData<PhantomPinned>);
 
 // ───────────────────────────── capabilities ─────────────────────────────
 
@@ -29,6 +49,8 @@ pub struct JsHeap<'a>(OpaqueFfi, InvariantLifetime<'a>, NotSend);
 #[repr(C)]
 pub struct JsScope<'a> {
     pub heap: JsHeap<'a>,
+    /// Makes `JsScope` `!UnsafeUnpin` (`PhantomData<PhantomPinned>` does not). Not in `JsHeap`, which must be FFI-safe.
+    _pin: PhantomPinned,
 }
 
 impl<'a> JsHeap<'a> {
@@ -36,7 +58,7 @@ impl<'a> JsHeap<'a> {
     #[inline(always)]
     fn global_object(&self) -> &JSGlobalObject {
         // SAFETY: a `JsHeap` only exists at the address of a live global (see `JsScope::with`).
-        unsafe { JSGlobalObject::opaque_ref_nn(core::ptr::from_ref(self).cast()) }
+        unsafe { &*core::ptr::from_ref(self).cast() }
     }
 
     /// For what takes the global object only to allocate or to throw.
@@ -64,13 +86,10 @@ impl<'a> JsHeap<'a> {
 
     /// Debug check: an empty result means an exception is pending. Any other means none is, except a termination.
     fn exception_presence_matches(&self, should_have_exception: bool) -> bool {
-        // SAFETY: the global object is live.
-        unsafe {
-            extern_types::Bun__Bindgen__exceptionPresenceMatches(
-                self.global_ptr(),
-                should_have_exception,
-            )
-        }
+        extern_types::Bun__Bindgen__exceptionPresenceMatches(
+            self.global_object(),
+            should_have_exception,
+        )
     }
 
     /// `owner` has come to own `size` more bytes since it was created. From `estimated_size` alone the GC learns that
@@ -80,6 +99,51 @@ impl<'a> JsHeap<'a> {
         self.global_object()
             .vm()
             .report_extra_memory_allocated(owner.0, size);
+    }
+
+    /// For a loop that can take long. `Err` once a timeout or `worker.terminate()` asks the script to stop.
+    #[inline]
+    pub fn check_termination(&self) -> crate::JsResult<()> {
+        #[cold]
+        fn check(heap: &JsHeap<'_>) -> crate::JsResult<()> {
+            heap.unless_thrown(|| ())
+        }
+        if extern_types::Bun__Bindgen__mayHaveToStop(self) {
+            return check(self);
+        }
+        Ok(())
+    }
+
+    /// The script is being unwound.
+    #[inline]
+    pub fn has_pending_termination(&self) -> bool {
+        self.global_object().has_pending_termination_exception()
+    }
+
+    /// As [`check_termination`](Self::check_termination), and throws if an allocation went over the limit of the heap.
+    #[inline]
+    pub fn check_before_allocating(&self) -> crate::JsResult<()> {
+        #[cold]
+        fn check(heap: &JsHeap<'_>) -> crate::JsResult<()> {
+            heap.check_termination()?;
+            heap.false_is_throw(|| extern_types::Bun__Bindgen__isWithinHeapLimit(heap))
+        }
+        if extern_types::Bun__Bindgen__mayHaveToStop(self) {
+            return check(self);
+        }
+        Ok(())
+    }
+
+    /// `self`, to allocate with the global object that has the classes of Bun. That of a `node:vm` context has none.
+    #[inline]
+    pub fn default_realm(&self) -> &JsHeap<'a> {
+        extern_types::Bun__Bindgen__defaultGlobalObject(self)
+    }
+
+    /// The global object itself, not the proxy that `globalThis` is.
+    #[inline]
+    pub fn global_object_value(&self) -> JsLocal<'a, JSObject> {
+        JsLocal::from_raw(self.global_object().to_js_value())
     }
 
     /// An array of what `convert`, a function of [`to_js`], makes of each item.
@@ -115,6 +179,15 @@ impl<'a> JsHeap<'a> {
     }
 
     #[inline]
+    pub fn create_array_of(
+        &self,
+        values: &crate::MarkedArgumentBuffer,
+        range: core::ops::Range<usize>,
+    ) -> Result<'a, JsLocal<'a, JSArray>> {
+        JsLocal::from_js_result(values.construct_array_of_range(self.global_object(), range))
+    }
+
+    #[inline]
     pub fn create_utf8_string(&self, utf8: &[u8]) -> Result<'a, JsLocal<'a, JSString>> {
         JsLocal::from_js_result(crate::bun_string_jsc::create_utf8_for_js(
             self.global_object(),
@@ -140,6 +213,29 @@ impl<'a> JsHeap<'a> {
         }
         self.try_copy_latin1(latin1)
             .ok_or_else(|| self.memory_allocation_failed())
+    }
+
+    #[inline]
+    pub fn create_string(&self, string: bun_core::String) -> Result<'a, JsLocal<'a, JSString>> {
+        JsLocal::from_js_result(crate::StringJsc::into_js(string, self.global_object()))
+    }
+
+    /// A string with a copy of `text`.
+    #[inline]
+    pub fn try_create_string(
+        &self,
+        text: bun_core::EncodedSlice<'_>,
+    ) -> core::result::Result<JsLocal<'a, JSString>, bun_alloc::AllocError> {
+        if !text.is_16bit() && !text.is_utf8() && text.len <= JSString::MAX_LENGTH {
+            return self
+                .try_copy_latin1(text.slice())
+                .ok_or(bun_alloc::AllocError);
+        }
+        let string = extern_types::Bun__Bindgen__tryCopyString(self.global_object(), &text);
+        if string.is_empty() {
+            return Err(bun_alloc::AllocError);
+        }
+        Ok(JsLocal::from_raw(string))
     }
 
     /// At most [`JSString::MAX_LENGTH`] characters. `None` when they cannot be allocated.
@@ -171,6 +267,17 @@ impl<'a> JsHeap<'a> {
         })
     }
 
+    /// A string that takes over the allocation of `latin1`. Its error is not thrown: a `&mut self` method can call it.
+    #[inline]
+    pub fn create_latin1_string_from_vec(
+        &self,
+        latin1: Vec<u8>,
+    ) -> Result<'a, JsLocal<'a, JSString>> {
+        crate::bun_string_jsc::try_owned_latin1_into_js(self.global_object(), latin1)
+            .map(JsLocal::from_raw)
+            .ok_or_else(|| self.string_too_long())
+    }
+
     /// A string that takes over the allocation of `utf16`. Its error is not thrown: a `&mut self` method can call it.
     #[inline]
     pub fn create_utf16_string_from_vec(
@@ -180,6 +287,11 @@ impl<'a> JsHeap<'a> {
         crate::bun_string_jsc::try_owned_utf16_into_js(self.global_object(), utf16)
             .map(JsLocal::from_raw)
             .ok_or_else(|| self.string_too_long())
+    }
+
+    #[inline]
+    pub fn empty_string(&self) -> JsLocal<'a, JSString> {
+        JsLocal::from_raw(JSValue::js_empty_string(self.global_object()))
     }
 
     /// One of the strings every global object has.
@@ -192,6 +304,31 @@ impl<'a> JsHeap<'a> {
     #[inline]
     pub fn create_empty_object(&self) -> JsLocal<'a, JSObject> {
         JsLocal::from_raw(JSValue::create_empty_object(self.global_object(), 0))
+    }
+
+    /// An object with these properties. A key that comes again keeps its place and takes the new value.
+    #[inline]
+    pub fn create_object<'key>(
+        &self,
+        properties: impl IntoIterator<Item = Result<'a, (PropertyKey<'key>, JsLocal<'a>)>>,
+    ) -> Result<'a, JsLocal<'a, JSObject>> {
+        let global = self.global_object();
+        let object = self.create_empty_object();
+        for property in properties {
+            match property? {
+                (PropertyKey::Index(index), value) => object.0.put_index(global, index, value.0)?,
+                (PropertyKey::Name(name), value) => {
+                    object.0.put_may_be_index(global, name, value.0)?
+                }
+            }
+        }
+        Ok(object)
+    }
+
+    #[inline]
+    pub fn create_date(&self, time_value: f64) -> JsLocal<'a> {
+        let time_value = JSValue::purify_nan(time_value);
+        JsLocal::from_raw(JSValue::from_date_number(self.global_object(), time_value))
     }
 
     /// A `Uint8Array` whose bytes are whatever the allocator left there.
@@ -254,6 +391,12 @@ impl<'a> JsHeap<'a> {
         Error::unthrown(self.global_object().create_range_error_instance(args))
     }
 
+    /// As [`error`](Self::error), a `SyntaxError`.
+    #[cold]
+    pub fn syntax_error(&self, args: core::fmt::Arguments<'_>) -> Error<'a> {
+        Error::unthrown(self.global_object().create_syntax_error_instance(args))
+    }
+
     /// As [`error`](Self::error), with a `code`, which also picks the class.
     #[cold]
     pub fn error_with_code(&self, code: ErrorCode, args: core::fmt::Arguments<'_>) -> Error<'a> {
@@ -264,6 +407,12 @@ impl<'a> JsHeap<'a> {
     #[cold]
     pub fn invalid_arguments(&self, args: core::fmt::Arguments<'_>) -> Error<'a> {
         self.error_with_code(ErrorCode::INVALID_ARG_TYPE, args)
+    }
+
+    /// What [`JSGlobalObject::throw_stack_overflow`] throws.
+    #[cold]
+    pub fn stack_overflow(&self) -> Error<'a> {
+        Error::unthrown(extern_types::JSC__createStackOverflowError(self))
     }
 
     /// What [`JSGlobalObject::throw_string_too_long`] throws.
@@ -279,6 +428,13 @@ impl<'a> JsHeap<'a> {
     }
 }
 
+/// For [`JsHeap::create_object`].
+#[derive(Clone, Copy)]
+pub enum PropertyKey<'key> {
+    Index(u32),
+    Name(&'key bun_core::String),
+}
+
 impl<'a> JsScope<'a> {
     /// # Safety
     /// `global` is this thread's live global object, JavaScript may run here (the engine or the event loop entered the
@@ -288,8 +444,89 @@ impl<'a> JsScope<'a> {
         global: *mut JSGlobalObject,
         f: impl for<'call> FnOnce(&mut JsScope<'call>) -> R,
     ) -> R {
-        // SAFETY: `JsScope` is zero-sized and `global` is non-null.
+        // SAFETY: `JsScope` is zero-sized and aligned like `global`, which is non-null.
         f(unsafe { &mut *global.cast::<JsScope<'_>>() })
+    }
+
+    /// For code that has the global object, with which anything can be done.
+    #[inline]
+    pub fn of<R>(
+        global: &JSGlobalObject,
+        f: impl for<'call> FnOnce(&mut JsScope<'call>) -> R,
+    ) -> R {
+        // SAFETY: whoever has `global` can run JavaScript without this.
+        unsafe { Self::with(global.as_mut_ptr(), f) }
+    }
+
+    /// # Safety
+    /// `global` is a global object of the same heap, and alive.
+    #[inline]
+    pub(crate) unsafe fn in_realm(&mut self, global: NonNull<JSGlobalObject>) -> &mut JsScope<'a> {
+        // SAFETY: as in `with`. The result borrows all of `self`.
+        unsafe { global.cast().as_mut() }
+    }
+
+    /// As [`JsHeap::default_realm`].
+    #[inline]
+    pub fn default_realm(&mut self) -> &mut JsScope<'a> {
+        let realm = NonNull::from(self.heap.default_realm().global_object());
+        // SAFETY: `self` is it or holds it, or the VM does.
+        unsafe { self.in_realm(realm) }
+    }
+
+    /// `self`, with the global object that `object` was created in. A WebAssembly GC object has none.
+    #[inline]
+    pub fn in_realm_of(&mut self, object: JsLocal<'a, JSObject>) -> Option<&mut JsScope<'a>> {
+        let realm = extern_types::JSC__JSObject__realmMayBeNull(object)?;
+        // SAFETY: the structure of `object` holds it.
+        Some(unsafe { self.in_realm(realm) })
+    }
+
+    /// As an uncaught exception. A termination is taken, and not reported.
+    #[cold]
+    pub fn report(&mut self, error: Error<'a>) -> core::result::Result<(), Stopped> {
+        let global = self.global();
+        let Error(state, ..) = error;
+        let unthrown = match state {
+            ErrorState::Pending(JsError::Thrown) => JSValue::ZERO,
+            ErrorState::Pending(JsError::OutOfMemory) => global.create_out_of_memory_error(),
+            ErrorState::Pending(JsError::Terminated) => return Err(Stopped),
+            ErrorState::ToThrow(value) => value,
+        };
+        if extern_types::WebCore__reportException(global, unthrown) {
+            Ok(())
+        } else {
+            Err(Stopped)
+        }
+    }
+
+    /// `catch {}`. A termination is taken.
+    #[cold]
+    pub fn catch(&mut self, error: JsError) -> core::result::Result<(), Stopped> {
+        match error {
+            JsError::Thrown if !self.global().clear_exception_except_termination() => {
+                self.take_termination()
+            }
+            JsError::Thrown | JsError::OutOfMemory => Ok(()),
+            JsError::Terminated => Err(Stopped),
+        }
+    }
+
+    /// `process.nextTick()` callbacks too. A termination is taken.
+    #[inline]
+    pub fn drain_microtasks(&mut self) -> core::result::Result<(), Stopped> {
+        let realm = self.default_realm();
+        let drained = realm.global().drain_microtasks_and_next_ticks();
+        drained.or_else(|stopped| realm.take_termination().and(Err(stopped)))
+    }
+
+    /// After a call of the older API that returns nothing.
+    #[inline]
+    pub fn take_termination(&mut self) -> core::result::Result<(), Stopped> {
+        if self.heap.has_pending_termination() {
+            return self.report(JsError::Thrown.into());
+        }
+        Ok(())
     }
 
     /// Anything can be done with a `&JSGlobalObject`, so it borrows the whole `JsScope`.
@@ -337,6 +574,10 @@ impl<'a> Error<'a> {
         Error(ErrorState::Pending(error), PhantomData, PhantomData)
     }
 
+    pub(crate) fn is_taken_termination(&self) -> bool {
+        matches!(self.0, ErrorState::Pending(JsError::Terminated))
+    }
+
     #[doc(hidden)]
     #[cold]
     #[inline(never)]
@@ -367,6 +608,13 @@ impl From<JsError> for Error<'_> {
         Error::pending(error)
     }
 }
+/// The thunk throws the termination again if there is script to unwind.
+impl From<Stopped> for Error<'_> {
+    #[cold]
+    fn from(_: Stopped) -> Self {
+        Error::pending(JsError::Terminated)
+    }
+}
 impl From<bun_alloc::AllocError> for Error<'_> {
     #[cold]
     fn from(error: bun_alloc::AllocError) -> Self {
@@ -388,6 +636,12 @@ impl<'a> IntoError<'a> for JsError {
     #[inline(always)]
     fn into_error(self, _: &JsHeap<'a>) -> Error<'a> {
         Error::pending(self)
+    }
+}
+impl<'a> IntoError<'a> for Stopped {
+    #[cold]
+    fn into_error(self, _: &JsHeap<'a>) -> Error<'a> {
+        self.into()
     }
 }
 impl<'a> IntoError<'a> for bun_sys::Error {
@@ -474,6 +728,20 @@ impl<'a, T> JsLocal<'a, T> {
         JsLocal::from_raw(self.0)
     }
 
+    /// As [`JSValue::as_class_ref`].
+    #[inline]
+    pub fn as_class_ref<C: JsClass>(self) -> Option<WrapperGuard<'a, C>> {
+        // The guard copies the value, which the call holds for 'a.
+        let WrapperGuard {
+            native, wrapper, ..
+        } = C::from_js(&self.0)?;
+        Some(WrapperGuard {
+            native,
+            wrapper,
+            _value: PhantomData,
+        })
+    }
+
     /// The collector sees the value up to here.
     #[doc(hidden)]
     #[inline(always)]
@@ -518,8 +786,74 @@ impl<'a> JsLocal<'a> {
     }
 
     #[inline]
+    pub fn is_undefined_or_null(self) -> bool {
+        self.0.is_undefined_or_null()
+    }
+
+    #[inline]
+    pub fn to_boolean(self) -> bool {
+        self.0.to_boolean()
+    }
+
+    /// `for (const item of self) each(item)`, up to the first `Err`.
+    pub fn try_for_each(
+        self,
+        cx: &mut JsScope<'a>,
+        mut each: impl FnMut(&mut JsScope<'a>, JsLocal<'a>) -> crate::JsResult<()>,
+    ) -> crate::JsResult<()> {
+        let global = cx.global();
+        self.0.try_for_each(global, |item| {
+            // SAFETY: as in `JsScope::with`. The loop has borrowed all of `cx`, and waits for this.
+            let cx = unsafe { &mut *global.as_mut_ptr().cast::<JsScope<'a>>() };
+            each(cx, JsLocal::from_raw(item))
+        })
+    }
+
+    /// Whether it is an object with a `Symbol.iterator` method. It throws if that is something else.
+    pub fn is_iterable(self, cx: &mut JsScope<'a>) -> crate::JsResult<bool> {
+        self.0.is_iterable(cx.global())
+    }
+
+    #[inline]
     pub fn as_callable(self) -> Option<JsLocal<'a, Callable>> {
         self.0.is_callable().then(|| JsLocal::from_raw(self.0))
+    }
+}
+
+impl<'a> JsLocal<'a, JSObject> {
+    /// As [`try_for_each`](JsLocal::try_for_each), once `self[Symbol.iterator]` has been read.
+    pub fn try_for_each_with(
+        self,
+        cx: &mut JsScope<'a>,
+        iterator_method: JsLocal<'a, Callable>,
+        mut each: impl FnMut(&mut JsScope<'a>, JsLocal<'a>) -> crate::JsResult<()>,
+    ) -> crate::JsResult<()> {
+        fn run<F: FnMut(JSValue) -> crate::JsResult<()>>(
+            iterable: JsLocal<'_, JSObject>,
+            global: &JSGlobalObject,
+            method: JsLocal<'_, Callable>,
+            each: F,
+        ) -> crate::JsResult<()> {
+            let mut iteration = Iteration::new(each);
+            let next: ForEachCallback<Iteration<F>> = Iteration::next;
+            // SAFETY: C++ calls `next` by this signature and with `iteration`, one call at a time, and keeps neither.
+            crate::call_check_slow(global, || unsafe {
+                extern_types::JSC__JSObject__forEachWithIteratorMethod(
+                    iterable,
+                    global,
+                    method,
+                    (&raw mut iteration).cast(),
+                    next as *const c_void,
+                );
+            })?;
+            iteration.result
+        }
+        let global = cx.global();
+        run(self, global, iterator_method, |item| {
+            // SAFETY: as in `try_for_each`.
+            let cx = unsafe { &mut *global.as_mut_ptr().cast::<JsScope<'a>>() };
+            each(cx, JsLocal::from_raw(item))
+        })
     }
 }
 
@@ -546,7 +880,7 @@ impl<'a> JsLocal<'a, JSString> {
         // SAFETY: a `JsLocal` is never empty, and this one is a `JSString`, whose value is its address.
         unsafe {
             core::hint::assert_unchecked(self.0.encoded() != 0);
-            JSString::opaque_ref_nn(self.0.encoded() as *const JSString)
+            &*(self.0.encoded() as *const JSString)
         }
     }
 
@@ -671,12 +1005,7 @@ impl<'a> JsLatin1<'a> {
                 .owner
                 .substrings_of_resolved(heap.global_object(), &offsets_and_lengths)
         };
-        // SAFETY: `JsLocal` is `repr(transparent)` over `JSValue`.
-        unsafe {
-            (&raw const substrings)
-                .cast::<[JsLocal<'a, JSString>; N]>()
-                .read()
-        }
+        substrings.map(JsLocal::from_raw)
     }
 
     /// `part` as a string: a [`substring`](Self::substring) if it is a slice of [`characters`](Self::characters), a copy if it lies elsewhere.
@@ -694,7 +1023,7 @@ impl<'a> JsLatin1<'a> {
 pub enum Callable {}
 
 impl<'a> JsLocal<'a, Callable> {
-    /// Runs JavaScript.
+    /// Runs JavaScript, for script that waits for the result: see [`JSValue::call_for_running_script`].
     pub fn call<T>(
         self,
         cx: &mut JsScope<'a>,
@@ -702,7 +1031,29 @@ impl<'a> JsLocal<'a, Callable> {
         args: &[JsLocal<'a>],
     ) -> Result<'a, JsLocal<'a>> {
         let args = JsLocal::to_js_slice(args);
-        JsLocal::from_js_result(self.0.call(cx.heap.global_object(), this.0, args))
+        JsLocal::from_js_result((self.0).call_for_running_script(cx.global(), this.0, args))
+    }
+
+    /// `None` if it threw, which is dealt with as by [`JsScope::report`].
+    #[inline]
+    pub fn call_or_report<T>(
+        self,
+        cx: &mut JsScope<'a>,
+        this: JsLocal<'a, T>,
+        args: &[JsLocal<'a>],
+    ) -> core::result::Result<Option<JsLocal<'a>>, Stopped> {
+        let mut is_stopped = false;
+        let result = extern_types::JSC__JSObject__callOrReport(
+            self,
+            cx.global(),
+            this.as_value(),
+            &JsLocal::to_js_slice(args).into(),
+            &mut is_stopped,
+        );
+        if is_stopped {
+            return Err(Stopped);
+        }
+        Ok(result.get())
     }
 }
 
@@ -713,10 +1064,12 @@ impl<'a> JsLocal<'a, BufferSource> {
     /// The bytes as they are now. A detached or out-of-bounds view is empty.
     #[inline]
     pub fn with_bytes<R>(self, heap: &JsHeap<'a>, f: impl FnOnce(&[u8]) -> R) -> R {
-        // SAFETY: `self` holds the buffer until `f` returns, and only JavaScript moves its bytes, which takes the `&mut JsScope` that `heap` borrows.
-        let result =
-            f(unsafe { extern_types::Bun__Bindgen__bytesOfBlobOrBuffer(self.0).get(heap) });
+        // SAFETY: `self` holds the buffer until `f` returns, and to free its bytes takes the `&mut JsScope` that `heap` borrows.
+        let bytes = unsafe { extern_types::Bun__Bindgen__bytesOfBlobOrBuffer(self.0).get(heap) };
+        let result = f(bytes);
         self.0.ensure_still_alive();
+        // A view that is `Fresh` can leave them to the collector.
+        core::hint::black_box(bytes.as_ptr());
         result
     }
 
@@ -736,15 +1089,15 @@ impl<'a> JsLocal<'a, BufferSource> {
 }
 
 /// # Safety
-/// `wrapped` is the `T` that a cell wraps, and something holds that cell for the call `heap` belongs to.
+/// `wrapped` is the ref that a cell holds, or a copy of it, and something holds that cell for the call `heap` belongs to.
 #[doc(hidden)]
 #[inline(always)]
-pub unsafe fn class_ref_from_extern<'a, T: crate::JsClass>(
-    wrapped: *mut c_void,
+pub unsafe fn class_ref_from_extern<'a, T: bun_ptr::AnyRefCounted>(
+    wrapped: &'a *mut c_void,
     _: &JsHeap<'a>,
-) -> &'a T {
-    // SAFETY: forwarded.
-    unsafe { &*wrapped.cast::<T>() }
+) -> &'a bun_ptr::RefPtr<T> {
+    // SAFETY: forwarded. `RefPtr` is a transparent pointer.
+    unsafe { &*core::ptr::from_ref(wrapped).cast() }
 }
 
 /// `b.bytes` with `held: "handle"`, for a function that can run JavaScript, which can detach, resize or free a buffer.
@@ -915,6 +1268,11 @@ impl PinnedBytes {
         // SAFETY: the string is thread-isolated, and the buffer pinned and GC-rooted.
         Ok(Self(unsafe { ThreadIsolated::new(pinned) }))
     }
+
+    /// Of a buffer that may be gone when the job is done.
+    pub fn is_copy(&self) -> bool {
+        matches!(&*self.0, Pinned::Buffer(buffer) if buffer.is_copy())
+    }
 }
 
 impl core::ops::Deref for PinnedBytes {
@@ -937,6 +1295,12 @@ impl core::ops::Deref for PinnedBytes {
 pub unsafe trait JsPayload: Sized + 'static {
     #[doc(hidden)]
     const PAYLOAD_OFFSET: usize;
+    /// No member takes `&mut self`.
+    #[doc(hidden)]
+    const SHARED_THIS: bool;
+    /// It is [`JsDerived`], so an object takes two payloads.
+    #[doc(hidden)]
+    const FOLLOWS_PAYLOAD_OF_BASE: bool = false;
     /// # Safety
     /// The caller writes the payload before anything else runs. A null `structure` is the class's own.
     #[doc(hidden)]
@@ -972,6 +1336,21 @@ pub unsafe trait JsPayload: Sized + 'static {
     }
 }
 
+/// A class with `extends` and a struct of its own.
+///
+/// # Safety
+/// Implemented by generated code only.
+pub unsafe trait JsDerived: JsPayload {
+    type Base: JsPayload;
+}
+
+/// # Safety
+/// Implemented by generated code only.
+pub unsafe trait JsInstance: JsPayload {
+    /// Of the class or of a subclass.
+    fn is_instance(value: JSValue) -> bool;
+}
+
 /// A class whose constructor creates the object itself: `passStructure`.
 ///
 /// # Safety
@@ -1005,6 +1384,40 @@ impl<'a, T: JsCreateWithStructure> JsStructure<'a, T> {
     pub fn create(self, heap: &JsHeap<'a>, wrapped: T::Wrapped) -> JsWrapper<'a, T> {
         // SAFETY: `from_extern`'s contract.
         unsafe { T::create_with_structure(heap, self.0, wrapped) }
+    }
+}
+
+/// # Safety
+/// Implemented by generated code only.
+pub unsafe trait JsStructureOnDemand: JsCreateWithStructure {
+    /// # Safety
+    /// `frame` is that of a call of the constructor.
+    #[doc(hidden)]
+    unsafe fn structure_for_new_target(
+        global: *mut JSGlobalObject,
+        frame: *mut c_void,
+    ) -> *mut c_void;
+}
+
+/// `new.target`, for `passStructure: "onDemand"`.
+pub struct JsNewTarget<'a, T>(*mut c_void, InvariantLifetime<'a>, PhantomData<*const T>);
+impl<'a, T: JsStructureOnDemand> JsNewTarget<'a, T> {
+    /// # Safety
+    /// `frame` is that of the call `heap` belongs to, which is one of the constructor.
+    #[doc(hidden)]
+    #[inline]
+    pub unsafe fn from_extern(frame: *mut c_void, _: &JsHeap<'a>) -> Self {
+        Self(frame, PhantomData, PhantomData)
+    }
+
+    /// Reads `new.target.prototype`.
+    #[inline]
+    pub fn structure(self, cx: &mut JsScope<'a>) -> crate::JsResult<JsStructure<'a, T>> {
+        let global = cx.heap.global_ptr();
+        // SAFETY: `from_extern`'s contract.
+        let find = || NonNull::new(unsafe { T::structure_for_new_target(global, self.0) });
+        let structure = cx.heap.null_is_throw(find)?.as_ptr();
+        Ok(JsStructure(structure, PhantomData, PhantomData))
     }
 }
 
@@ -1052,6 +1465,25 @@ pub unsafe fn set_internal_field_at(
     }
 }
 
+/// # Safety
+/// As [`internal_field_at`].
+#[doc(hidden)]
+#[inline]
+pub unsafe fn clear_internal_field_at(this_value: JSValue, offset: usize) {
+    let cell = this_value.encoded() as *mut JSValue;
+    // SAFETY: as above. What is no cell takes no barrier.
+    unsafe { cell.byte_add(offset).write(JSValue::ZERO) }
+}
+
+/// # Safety
+/// `value` is what [`JsHandle::into_raw`] made of an `H`, and something holds it for the call `heap` belongs to.
+#[doc(hidden)]
+#[inline]
+pub unsafe fn handle_from_extern<H: JsHandle>(value: JSValue, _: &JsHeap<'_>) -> H {
+    // SAFETY: forwarded.
+    unsafe { H::from_raw(value) }
+}
+
 /// The JS object that wraps a `T`.
 #[repr(transparent)]
 pub struct JsWrapper<'a, T>(
@@ -1076,6 +1508,22 @@ impl<'a, T> JsWrapper<'a, T> {
         JsWrapper(cell, PhantomData, PhantomData)
     }
 
+    /// # Safety
+    /// As [`from_extern`](Self::from_extern).
+    #[doc(hidden)]
+    #[inline]
+    pub unsafe fn from_extern_value(cell: JSValue, heap: &JsHeap<'a>) -> Self {
+        // SAFETY: forwarded. A cell value is its pointer.
+        unsafe { Self::from_extern(NonNull::new_unchecked(cell.encoded() as *mut c_void), heap) }
+    }
+
+    /// SAFETY: `T` is `refCounted`, and the object has its pointer at `offset`.
+    #[doc(hidden)]
+    pub unsafe fn wrapped_at(self, offset: usize) -> &'a T {
+        // SAFETY: forwarded. The object holds a ref.
+        unsafe { self.0.byte_add(offset).cast::<&'a T>().read() }
+    }
+
     #[inline(always)]
     pub fn as_value(self) -> JsLocal<'a, JSObject> {
         JsLocal::from_raw(self.to_js())
@@ -1084,6 +1532,13 @@ impl<'a, T> JsWrapper<'a, T> {
     #[inline(always)]
     pub fn to_js(self) -> JSValue {
         JSValue::from_cell(self.0.as_ptr())
+    }
+
+    /// `heap`, to allocate with the global object of the wrapper's class. The function that was called can be another realm's.
+    #[inline]
+    pub fn realm<'heap>(self, _: &'heap JsHeap<'a>) -> &'heap JsHeap<'a> {
+        // SAFETY: a `JsHeap` is a global object, and every structure that the cell takes holds this one.
+        unsafe { &*extern_types::Bun__Bindgen__globalObjectOf(self.0.as_ptr()).cast() }
     }
 }
 
@@ -1110,20 +1565,36 @@ impl<'a, T: JsPayload> JsWrapper<'a, T> {
         create_cell: impl FnOnce(*mut JSGlobalObject) -> NonNull<c_void>,
         payload: T,
     ) -> Self {
+        const { assert!(!T::FOLLOWS_PAYLOAD_OF_BASE) };
+        // SAFETY: forwarded.
+        unsafe { Self::from_extern(create_cell(heap.global_ptr()), heap).initialize(heap, payload) }
+    }
+
+    /// # Safety
+    /// The cell was just allocated, and nothing else in it is left to write.
+    #[inline]
+    unsafe fn initialize(self, heap: &JsHeap<'a>, payload: T) -> Self {
         // SAFETY: nothing runs between the allocation and the write, which cannot panic.
         unsafe {
-            let this = Self::from_extern(create_cell(heap.global_ptr()), heap);
-            this.payload().write(payload);
+            self.payload().write(payload);
             // Marking threads read such a payload, so a fence follows the write.
-            if let Some(size) = (*this.payload()).extra_memory_size() {
+            if let Some(size) = (*self.payload()).extra_memory_size() {
                 extern_types::Bun__Bindgen__notifyInitialized(
                     heap.global_ptr(),
-                    this.0.as_ptr(),
+                    self.0.as_ptr(),
                     size,
                 );
             }
-            this
         }
+        self
+    }
+
+    /// As [`JsLocal::as_class_ref`], for an object whose class is known.
+    pub fn payload_guard(self) -> WrapperGuard<'a, T> {
+        const { assert!(T::SHARED_THIS) };
+        // SAFETY: a `JsWrapper` is only used from a frame that holds its cell, which holds the payload.
+        // No member takes `&mut self`.
+        unsafe { WrapperGuard::from_parts(self.to_js(), self.payload_ptr()) }
     }
 
     /// # Safety
@@ -1146,15 +1617,93 @@ impl<'a, T: JsPayload> JsWrapper<'a, T> {
 
     #[inline(always)]
     fn payload(self) -> *mut T {
-        // SAFETY: generated offset inside the cell.
-        unsafe { self.0.as_ptr().byte_add(T::PAYLOAD_OFFSET).cast() }
+        self.payload_ptr().as_ptr()
     }
 
     /// The payload's address, which does not change. It is valid while the wrapper is alive.
     #[inline(always)]
     pub fn payload_ptr(self) -> NonNull<T> {
-        // SAFETY: inside the cell, which is not null.
-        unsafe { NonNull::new_unchecked(self.payload()) }
+        // SAFETY: generated offset inside the cell.
+        unsafe { self.0.byte_add(T::PAYLOAD_OFFSET).cast() }
+    }
+}
+
+impl<'a, T: JsDerived> JsWrapper<'a, T> {
+    /// # Safety
+    /// As [`create_with_structure`](Self::create_with_structure).
+    #[doc(hidden)]
+    #[inline]
+    pub unsafe fn create_derived(
+        heap: &JsHeap<'a>,
+        structure: *mut c_void,
+        base: T::Base,
+        payload: T,
+    ) -> Self {
+        // SAFETY: forwarded. Nothing runs between the allocation and the writes.
+        unsafe {
+            let this = Self::from_extern(T::create_cell(heap.global_ptr(), structure), heap);
+            this.base().payload().write(base);
+            this.initialize(heap, payload)
+        }
+    }
+
+    /// The same object.
+    #[inline]
+    pub fn base(self) -> JsWrapper<'a, T::Base> {
+        JsWrapper(self.0, PhantomData, PhantomData)
+    }
+}
+
+impl<'a, T> JsWrapper<'a, T> {
+    /// The same object, if it is an instance of that class too.
+    #[inline]
+    pub fn downcast<U: JsInstance>(self) -> Option<JsWrapper<'a, U>> {
+        self.as_value().as_wrapper()
+    }
+}
+
+impl<'a, T> JsLocal<'a, T> {
+    #[inline]
+    pub fn as_wrapper<U: JsInstance>(self) -> Option<JsWrapper<'a, U>> {
+        let cell = NonNull::new(self.0.encoded() as *mut c_void)?;
+        U::is_instance(self.0).then_some(JsWrapper(cell, PhantomData, PhantomData))
+    }
+}
+
+/// A [`JsWrapper`] that outlives its call, as a GC root. The accessors panic once the VM is closed: the rest of its teardown destroys rooted cells too.
+pub struct StrongWrapper<T>(Strong, PhantomData<*const T>);
+
+// SAFETY: a `Strong`.
+unsafe impl<T> crate::job::JsAffine for StrongWrapper<T> {}
+
+fn rooted_value(root: &Strong) -> JSValue {
+    assert!(VirtualMachine::get_or_null().is_some_and(|vm| !vm.closed()));
+    root.get()
+}
+
+impl<T: JsPayload> StrongWrapper<T> {
+    pub fn new(wrapper: JsWrapper<'_, T>, global: &JSGlobalObject) -> Self {
+        const { assert!(T::SHARED_THIS) };
+        Self(Strong::create(wrapper.to_js(), global), PhantomData)
+    }
+
+    pub fn to_js(&self) -> JSValue {
+        rooted_value(&self.0)
+    }
+
+    pub fn payload(&self) -> &T {
+        // SAFETY: `to_js` checked that the root holds. No borrow is used after a later teardown:
+        // `global_exit` does not return, and the caller of `exit_and_free` vouches for it. `new`
+        // checked that the payload is only ever shared.
+        unsafe { &*(self.to_js().encoded() as *const T).byte_add(T::PAYLOAD_OFFSET) }
+    }
+
+    /// The global object of the wrapper's class. In a `ShadowRealm` it is not the VM's.
+    pub fn global(&self) -> &JSGlobalObject {
+        // SAFETY: as `payload`. Every structure that the cell takes holds this global object.
+        unsafe {
+            &*extern_types::Bun__Bindgen__globalObjectOf(self.to_js().encoded() as *mut c_void)
+        }
     }
 }
 
@@ -1193,8 +1742,7 @@ pub mod to_js {
 
     #[inline]
     pub fn date<'a>(heap: &JsHeap<'a>, time_value: f64) -> Result<'a, JsLocal<'a>> {
-        let date = JSValue::from_date_number(heap.global_object(), JSValue::purify_nan(time_value));
-        Ok(JsLocal::from_raw(date))
+        Ok(heap.create_date(time_value))
     }
 
     #[inline(always)]
@@ -1240,7 +1788,7 @@ pub mod to_js {
 
     #[inline]
     pub fn string<'a>(heap: &JsHeap<'a>, value: bun_core::String) -> Result<'a, JsLocal<'a>> {
-        JsLocal::from_js_result(crate::StringJsc::into_js(value, heap.global_object()))
+        heap.create_string(value).map(JsLocal::as_value)
     }
 
     #[inline]
@@ -1340,11 +1888,14 @@ pub mod to_js {
     /// `index` is one into `Tables::enumerationValues`.
     #[doc(hidden)]
     #[inline]
-    pub unsafe fn enumeration_value<'a>(heap: &JsHeap<'a>, index: u32) -> Result<'a, JsLocal<'a>> {
+    pub unsafe fn enumeration_value<'a>(
+        heap: &JsHeap<'a>,
+        index: u32,
+    ) -> JsLocal<'a, crate::JSAtomString> {
         // SAFETY: forwarded; this cannot throw.
-        Ok(JsLocal::from_raw(unsafe {
+        JsLocal::from_raw(unsafe {
             extern_types::Bun__Bindgen__enumerationValueToJS(heap.global_ptr(), index)
-        }))
+        })
     }
 }
 
@@ -1372,22 +1923,90 @@ pub fn host_fn_return<'a, T, E: IntoError<'a>>(
     value
 }
 
-/// As [`host_fn_return`], for the constructor of a `refCounted` class: null if it failed.
+/// Whether this process holds native code to the types that `.bind.ts` files declare for its results.
+///
+/// An executable compiled ahead of time does: its code takes those types for proven. A build of Bun that asserts does, so that Bun's own tests find
+/// the native code that answers outside its type. Release `bun run` does not, and answers as it always has.
+///
+/// To hold every build of Bun to them, start this as `true`. Nothing else decides it.
+static HOLDS_RESULTS_TO_DECLARED_TYPES: AtomicBool = AtomicBool::new(Environment::CI_ASSERT);
+
+/// For [`crate::initialize`], which comes before any JavaScript.
+pub(crate) fn hold_results_to_declared_types() {
+    HOLDS_RESULTS_TO_DECLARED_TYPES.store(true, Ordering::Relaxed);
+}
+
+#[inline(always)]
+pub fn holds_results_to_declared_types() -> bool {
+    HOLDS_RESULTS_TO_DECLARED_TYPES.load(Ordering::Relaxed)
+}
+
+/// Holds what a thunk ends with to the type that its `.bind.ts` file declares. The empty value stands for a pending exception.
 #[doc(hidden)]
 #[inline(always)]
-pub fn host_fn_construct_return<'a, T, E: IntoError<'a>>(
+pub fn hold_to_declared_type<'a>(
     cx: &mut JsScope<'a>,
-    result: core::result::Result<*mut T, E>,
-) -> *mut c_void {
-    let wrapped: *mut c_void = match result {
-        Ok(wrapped) => wrapped.cast(),
+    returned: JSValue,
+    is_declared: impl FnOnce(JSValue) -> bool,
+    member: &'static str,
+    declared: &'static str,
+) -> JSValue {
+    if !holds_results_to_declared_types() || returned.is_empty() || is_declared(returned) {
+        return returned;
+    }
+    throw_outside_declared_type(cx, member, declared)
+}
+
+#[cold]
+#[inline(never)]
+fn throw_outside_declared_type<'a>(
+    cx: &mut JsScope<'a>,
+    member: &'static str,
+    declared: &'static str,
+) -> JSValue {
+    cx.heap
+        .type_error(format_args!(
+            "internal AOT error: type check failed: expected {declared} in the result of {member}. This is a bug in Bun, not in your code."
+        ))
+        .into_host_fn_return(cx)
+}
+
+/// As [`hold_to_declared_type`], for a value that Rust lays in the field a getter answers from. Compiled code reads that field itself, so a value
+/// outside the type must never lie there: the field is left empty, the next read asks the getter, and its thunk stops the program if the getter answers
+/// outside the type too. A build of Bun that asserts stops here, where the value comes from.
+#[doc(hidden)]
+#[inline(always)]
+pub fn hold_cached_to_declared_type(
+    value: JSValue,
+    is_declared: impl FnOnce(JSValue) -> bool,
+    member: &'static str,
+    declared: &'static str,
+) -> JSValue {
+    if !holds_results_to_declared_types() || value.is_empty() || is_declared(value) {
+        return value;
+    }
+    if Environment::CI_ASSERT {
+        panic!("{member} is declared as {declared}, and native code cached something else");
+    }
+    JSValue::ZERO
+}
+
+/// As [`host_fn_return`], for the constructor of a `refCounted` class: `None` if it failed.
+#[doc(hidden)]
+#[inline(always)]
+pub fn host_fn_construct_return<'a, T: bun_ptr::AnyRefCounted, E: IntoError<'a>>(
+    cx: &mut JsScope<'a>,
+    result: core::result::Result<bun_ptr::RefPtr<T>, E>,
+) -> Option<bun_ptr::RefPtr<T>> {
+    let wrapped = match result {
+        Ok(wrapped) => Some(wrapped),
         Err(error) => {
             error.into_error(&cx.heap).into_host_fn_return(cx);
-            core::ptr::null_mut()
+            None
         }
     };
     debug_assert!(
-        cx.heap.exception_presence_matches(wrapped.is_null()),
+        cx.heap.exception_presence_matches(wrapped.is_none()),
         "a constructor fails exactly when an exception is pending",
     );
     wrapped

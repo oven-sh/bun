@@ -6,6 +6,7 @@ const assert = require('node:assert');
 const {
   openSync,
   readFile,
+  writeSync,
 } = require('node:fs');
 const { Utf8Stream } = require('node:fs');
 const { join } = require('node:path');
@@ -19,6 +20,12 @@ if (isMainThread) {
 }
 function getTempFile() {
   return join(tmpdir.path, `fastutf8stream-${process.pid}-${Date.now()}-${fileCounter++}.log`);
+}
+
+// Bun: upstream leaves this to the thread pool, where it races with the close.
+function write(...args) {
+  const callback = args.pop();
+  setImmediate(callback, null, writeSync(...args));
 }
 
 runTests(false);
@@ -60,7 +67,7 @@ function runTests(sync) {
   {
     const dest = getTempFile();
     const fd = openSync(dest, 'w');
-    const stream = new Utf8Stream({ fd, sync, minLength: 5000 });
+    const stream = new Utf8Stream({ fd, sync, minLength: 5000, fs: { write } });
 
     assert.ok(stream.write('hello world\n'));
 

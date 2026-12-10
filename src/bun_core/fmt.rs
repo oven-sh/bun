@@ -1,8 +1,8 @@
 //! Formatter newtypes and Display impls.
 
+use bun_sort::SharedSort;
 use core::cell::Cell;
 use core::fmt::{self, Display, Formatter, Write as _};
-use core::ptr::NonNull;
 
 use crate::output as Output;
 // `strings` is the canonical `crate::strings` (lib.rs); `js_printer`/`js_lexer`
@@ -149,7 +149,6 @@ pub struct Table<
 > {
     pub(crate) column_names: &'a [&'a [u8]],
     pub(crate) column_inside_lengths: &'a [usize],
-    pub(crate) column_color: &'static str,
 }
 
 impl<'a, const L: usize, const R: usize, const C: bool> Table<'a, L, R, C> {
@@ -157,15 +156,10 @@ impl<'a, const L: usize, const R: usize, const C: bool> Table<'a, L, R, C> {
         enable_ansi_colors: C,
     };
 
-    pub fn init(
-        column_names: &'a [&'a [u8]],
-        column_inside_lengths: &'a [usize],
-        column_color: &'static str,
-    ) -> Self {
+    pub fn init(column_names: &'a [&'a [u8]], column_inside_lengths: &'a [usize]) -> Self {
         Self {
             column_names,
             column_inside_lengths,
-            column_color,
         }
     }
 
@@ -222,11 +216,7 @@ impl<'a, const L: usize, const R: usize, const C: bool> Table<'a, L, R, C> {
             for _ in 0..L {
                 crate::pretty!(" ");
             }
-            Output::pretty(format_args!(
-                "<b><{}>{}<r>",
-                self.column_color,
-                bstr::BStr::new(self.column_names[i]),
-            ));
+            crate::pretty!("<b><blue>{}<r>", bstr::BStr::new(self.column_names[i]));
             for _ in self.column_names[i].len()..(column_inside_length + R) {
                 crate::pretty!(" ");
             }
@@ -404,9 +394,7 @@ impl<const SHORT: bool> Display for IntegrityFormatter<SHORT> {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
         const BUF_LEN: usize = SHA512_DIGEST.div_ceil(3) * 4;
         let mut buf = [0u8; BUF_LEN];
-        let count =
-            bun_simdutf_sys::simdutf::base64::encode(&self.bytes[..SHA512_DIGEST], &mut buf, false);
-        let encoded = &buf[..count];
+        let encoded = crate::base64::standard_encode(&mut buf, &self.bytes);
         if SHORT {
             write!(
                 f,
@@ -505,70 +493,19 @@ pub fn substitute_named(template: &[u8], args: &[(&[u8], &[u8])]) -> Vec<u8> {
 
 type SharedTempBuffer = [u8; 32 * 1024];
 
-struct SharedTempBufferSlot(Cell<Option<NonNull<SharedTempBuffer>>>);
-impl Drop for SharedTempBufferSlot {
-    fn drop(&mut self) {
-        if let Some(p) = self.0.take() {
-            // SAFETY: produced by `heap::alloc_nn` in `SharedTempBufferBorrow::
-            // new` and parked here on borrow drop; the thread is exiting so no
-            // outstanding borrow holds it.
-            unsafe { crate::heap::destroy(p.as_ptr()) };
-        }
-    }
-}
-impl core::ops::Deref for SharedTempBufferSlot {
-    type Target = Cell<Option<NonNull<SharedTempBuffer>>>;
-    #[inline]
-    fn deref(&self) -> &Self::Target {
-        &self.0
-    }
-}
 thread_local! {
-    static SHARED_TEMP_BUFFER_PTR: SharedTempBufferSlot =
-        const { SharedTempBufferSlot(Cell::new(None)) };
+    static SHARED_TEMP_BUFFER: Cell<Option<Box<SharedTempBuffer>>> = const { Cell::new(None) };
 }
 
-/// RAII borrow of the thread-local shared temp buffer.
-///
-/// On construction: takes (or allocates) the buffer and nulls the thread-local
-/// cell so any recursive borrow allocates a fresh one instead of aliasing this
-/// one. On drop: restores the buffer to the cell, or frees it if recursion has
-/// already restored a different buffer.
-struct SharedTempBufferBorrow {
-    ptr: NonNull<SharedTempBuffer>,
-}
-
-impl SharedTempBufferBorrow {
-    fn new() -> Self {
-        let ptr = SHARED_TEMP_BUFFER_PTR.with(|cell| {
-            cell.take()
-                .unwrap_or_else(|| crate::heap::alloc_nn([0u8; 32 * 1024]))
-        });
-        Self { ptr }
-    }
-
-    #[inline]
-    fn chunk(&mut self) -> &mut SharedTempBuffer {
-        // SAFETY: this borrow uniquely owns the buffer for its lifetime; the
-        // thread-local cell was nulled on construction so recursion cannot alias it.
-        unsafe { self.ptr.as_mut() }
-    }
-}
-
-impl Drop for SharedTempBufferBorrow {
-    fn drop(&mut self) {
-        SHARED_TEMP_BUFFER_PTR.with(|c| {
-            if let Some(existing) = c.get() {
-                if existing != self.ptr {
-                    // Recursion restored a different buffer; free ours.
-                    // SAFETY: ptr was allocated via heap::alloc_nn and is uniquely owned by self.
-                    unsafe { crate::heap::destroy(self.ptr.as_ptr()) };
-                }
-            } else {
-                c.set(Some(self.ptr));
-            }
-        });
-    }
+/// Lends `f` the thread's temp buffer. The cell is empty meanwhile, so a recursive call allocates its own.
+fn with_shared_temp_buffer(f: impl FnOnce(&mut SharedTempBuffer) -> fmt::Result) -> fmt::Result {
+    let mut buffer = SHARED_TEMP_BUFFER
+        .with(|cell| cell.take())
+        .unwrap_or_else(crate::boxed_zeroed);
+    let result = f(&mut buffer);
+    // Frees the buffer that a recursive call has put back.
+    SHARED_TEMP_BUFFER.with(|cell| cell.set(Some(buffer)));
+    result
 }
 
 // ───────────────────────────────────────────────────────────────────────────
@@ -576,20 +513,19 @@ impl Drop for SharedTempBufferBorrow {
 // ───────────────────────────────────────────────────────────────────────────
 
 pub fn format_utf16_type(slice_: &[u16], writer: &mut impl fmt::Write) -> fmt::Result {
-    let mut borrow = SharedTempBufferBorrow::new();
-    let chunk = borrow.chunk();
+    with_shared_temp_buffer(|chunk| {
+        let mut slice = slice_;
 
-    let mut slice = slice_;
-
-    while !slice.is_empty() {
-        let result = strings::copy_utf16_into_utf8(chunk, slice);
-        if result.read == 0 || result.written == 0 {
-            break;
+        while !slice.is_empty() {
+            let result = strings::copy_utf16_into_utf8(chunk, slice);
+            if result.read == 0 || result.written == 0 {
+                break;
+            }
+            write_bytes(writer, &chunk[..result.written])?;
+            slice = &slice[result.read..];
         }
-        write_bytes(writer, &chunk[..result.written])?;
-        slice = &slice[result.read..];
-    }
-    Ok(())
+        Ok(())
+    })
 }
 
 pub(crate) fn format_utf16_type_with_path_options(
@@ -597,37 +533,36 @@ pub(crate) fn format_utf16_type_with_path_options(
     writer: &mut impl fmt::Write,
     opts: PathFormatOptions,
 ) -> fmt::Result {
-    let mut borrow = SharedTempBufferBorrow::new();
-    let chunk = borrow.chunk();
+    with_shared_temp_buffer(|chunk| {
+        let mut slice = slice_;
 
-    let mut slice = slice_;
-
-    while !slice.is_empty() {
-        let result = strings::copy_utf16_into_utf8(chunk, slice);
-        if result.read == 0 || result.written == 0 {
-            break;
-        }
-
-        let to_write = &chunk[..result.written];
-        if !opts.escape_backslashes && opts.path_sep == PathSep::Any {
-            write_bytes(writer, to_write)?;
-        } else {
-            let mut ptr = to_write;
-            while let Some(i) = crate::strings::index_of_any(ptr, b"\\/") {
-                let sep = opts.path_sep.apply(ptr[i]);
-                write_bytes(writer, &ptr[..i])?;
-                writer.write_char(sep as char)?;
-                if opts.escape_backslashes && sep == b'\\' {
-                    writer.write_char(sep as char)?;
-                }
-
-                ptr = &ptr[i + 1..];
+        while !slice.is_empty() {
+            let result = strings::copy_utf16_into_utf8(chunk, slice);
+            if result.read == 0 || result.written == 0 {
+                break;
             }
-            write_bytes(writer, ptr)?;
+
+            let to_write = &chunk[..result.written];
+            if !opts.escape_backslashes && opts.path_sep == PathSep::Any {
+                write_bytes(writer, to_write)?;
+            } else {
+                let mut ptr = to_write;
+                while let Some(i) = crate::strings::index_of_any(ptr, b"\\/") {
+                    let sep = opts.path_sep.apply(ptr[i]);
+                    write_bytes(writer, &ptr[..i])?;
+                    writer.write_char(sep as char)?;
+                    if opts.escape_backslashes && sep == b'\\' {
+                        writer.write_char(sep as char)?;
+                    }
+
+                    ptr = &ptr[i + 1..];
+                }
+                write_bytes(writer, ptr)?;
+            }
+            slice = &slice[result.read..];
         }
-        slice = &slice[result.read..];
-    }
-    Ok(())
+        Ok(())
+    })
 }
 
 #[inline]
@@ -700,6 +635,7 @@ impl Default for PathFormatOptions {
     }
 }
 
+/// Only Windows has two separators, so elsewhere a path is printed as is.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum PathSep {
     /// Keep paths separators as is.
@@ -708,17 +644,14 @@ pub enum PathSep {
     Auto,
     /// Replace all path separators with `/`.
     Posix,
-    /// Replace all path separators with `\`.
-    Windows,
 }
 
 impl PathSep {
     fn apply(self, found: u8) -> u8 {
         match self {
-            PathSep::Windows => b'\\',
-            PathSep::Posix => b'/',
-            PathSep::Auto => crate::SEP,
-            PathSep::Any => found,
+            PathSep::Posix if cfg!(windows) => b'/',
+            PathSep::Auto if cfg!(windows) => b'\\',
+            _ => found,
         }
     }
 }
@@ -778,7 +711,7 @@ impl fmt::Display for Raw<'_> {
 }
 
 // Canonical `SliceCursor` / `buf_print` / `buf_print_len` live in T0
-// `bun_alloc` so that crate can use them too; re-exported here for the
+// `bun_alloc`; re-exported here for the
 // `bun_core::fmt::` callers and extended with an `io::Write` face so the same
 // struct also serves as a fixed-buffer write sink for write-only sites.
 pub use bun_alloc::{SliceCursor, buf_print, buf_print_len};
@@ -813,8 +746,7 @@ pub fn buf_print_z<'a>(
     if n >= c.buf.len() {
         return Err(core::fmt::Error);
     }
-    c.buf[n] = 0;
-    Ok(crate::ZStr::from_buf(c.buf, n))
+    Ok(crate::ZStr::nul_terminate(c.buf, n))
 }
 
 /// [`buf_print`] that panics on overflow. Use when the
@@ -823,16 +755,6 @@ pub fn buf_print_z<'a>(
 #[track_caller]
 pub fn buf_print_infallible<'a>(buf: &'a mut [u8], args: core::fmt::Arguments<'_>) -> &'a [u8] {
     buf_print(buf, args).expect("buf_print: buffer too small")
-}
-
-/// [`buf_print_z`] that panics on overflow.
-#[inline]
-#[track_caller]
-pub fn buf_print_z_infallible<'a>(
-    buf: &'a mut [u8],
-    args: core::fmt::Arguments<'_>,
-) -> &'a crate::ZStr {
-    buf_print_z(buf, args).expect("buf_print_z: buffer too small")
 }
 
 // ════════════════════════════════════════════════════════════════════════════
@@ -1138,7 +1060,7 @@ impl RadixInteger {
 
 /// The integer whose digits, of `bits` bits each, are `digits`, as the nearest `f64`. `None` if there
 /// is no digit, or a byte that is none in that radix.
-fn parse_digits_of_bits(digits: &[u8], bits: u32) -> Option<f64> {
+pub fn parse_digits_of_bits(digits: &[u8], bits: u32) -> Option<f64> {
     let mut integer = RadixInteger::default();
     for &c in digits {
         integer.push_digit(bits, char::from(c).to_digit(1 << bits)?);
@@ -1239,13 +1161,7 @@ pub fn parse_f32(s: &[u8]) -> Option<f32> {
 /// use [`parse_int`] / [`parse_f64`].
 #[inline]
 pub fn parse_ascii<T: core::str::FromStr>(s: &[u8]) -> Option<T> {
-    if !s.is_ascii() {
-        return None;
-    }
-    // SAFETY: every byte < 0x80 ⇒ `s` is valid (ASCII ⊂ UTF-8).
-    unsafe { core::str::from_utf8_unchecked(s) }
-        .parse::<T>()
-        .ok()
+    s.as_ascii()?.as_str().parse().ok()
 }
 
 // ───────────────────────────────────────────────────────────────────────────
@@ -1253,28 +1169,28 @@ pub fn parse_ascii<T: core::str::FromStr>(s: &[u8]) -> Option<T> {
 // ───────────────────────────────────────────────────────────────────────────
 
 pub fn format_latin1(slice_: &[u8], writer: &mut impl fmt::Write) -> fmt::Result {
-    let mut borrow = SharedTempBufferBorrow::new();
-    let chunk = borrow.chunk();
-    let mut slice = slice_;
+    with_shared_temp_buffer(|chunk| {
+        let mut slice = slice_;
 
-    while let Some(i) = crate::strings::first_non_ascii_usize(slice) {
-        if i > 0 {
-            write_bytes(writer, &slice[..i])?;
-            slice = &slice[i..];
+        while let Some(i) = crate::strings::first_non_ascii_usize(slice) {
+            if i > 0 {
+                write_bytes(writer, &slice[..i])?;
+                slice = &slice[i..];
+            }
+            let take = chunk.len().min(slice.len());
+            let result = strings::copy_latin1_into_utf8(chunk, &slice[..take]);
+            if result.read == 0 || result.written == 0 {
+                break;
+            }
+            write_bytes(writer, &chunk[..result.written])?;
+            slice = &slice[result.read..];
         }
-        let take = chunk.len().min(slice.len());
-        let result = strings::copy_latin1_into_utf8(chunk, &slice[..take]);
-        if result.read == 0 || result.written == 0 {
-            break;
-        }
-        write_bytes(writer, &chunk[..result.written])?;
-        slice = &slice[result.read..];
-    }
 
-    if !slice.is_empty() {
-        write_bytes(writer, slice)?; // write the remaining bytes
-    }
-    Ok(())
+        if !slice.is_empty() {
+            write_bytes(writer, slice)?; // write the remaining bytes
+        }
+        Ok(())
+    })
 }
 
 // ───────────────────────────────────────────────────────────────────────────
@@ -1307,16 +1223,23 @@ pub enum URLProto {
 
 impl Display for URLFormatter<'_> {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
-        write!(
-            f,
-            "{}://",
-            match self.proto {
-                URLProto::Http => "http",
-                URLProto::Https => "https",
-                URLProto::Unix => "unix",
-                URLProto::Abstract => "abstract",
+        match self.proto {
+            URLProto::Http => f.write_str("http://")?,
+            URLProto::Https => f.write_str("https://")?,
+            URLProto::Unix => {
+                let path = self.hostname.unwrap_or(b"");
+                // Without a leading `/`, the URL parser reads the first segment as the host.
+                let host_len = strings::index_of_char_usize(path, b'/').unwrap_or(path.len());
+                f.write_str("unix://")?;
+                write_socket_path(f, &path[..host_len], true)?;
+                return write_socket_path(f, &path[host_len..], false);
             }
-        )?;
+            URLProto::Abstract => {
+                f.write_str("abstract://")?;
+                write_socket_path(f, self.hostname.unwrap_or(b""), true)?;
+                return f.write_str("/");
+            }
+        }
 
         if let Some(hostname) = self.hostname {
             let needs_brackets =
@@ -1330,10 +1253,6 @@ impl Display for URLFormatter<'_> {
             f.write_str("localhost")?;
         }
 
-        if self.proto == URLProto::Unix {
-            return Ok(());
-        }
-
         let is_port_optional = self.port.is_none()
             || (self.proto == URLProto::Https && self.port == Some(443))
             || (self.proto == URLProto::Http && self.port == Some(80));
@@ -1343,6 +1262,26 @@ impl Display for URLFormatter<'_> {
             write!(f, ":{}/", self.port.unwrap())
         }
     }
+}
+
+/// Percent-encodes `%` and every byte the URL parser rejects, strips, encodes or reads as a delimiter.
+fn write_socket_path(f: &mut Formatter<'_>, bytes: &[u8], is_host: bool) -> fmt::Result {
+    for &b in bytes {
+        let encode = match b {
+            0..=b' ' | 0x7F.. | b'#' | b'%' | b'<' | b'>' | b'?' | b'^' => true,
+            // Forbidden host code points.
+            b'/' | b':' | b'@' | b'[' | b'\\' | b']' | b'|' => is_host,
+            // The rest of the path percent-encode set.
+            b'"' | b'`' | b'{' | b'}' => !is_host,
+            _ => false,
+        };
+        if encode {
+            write!(f, "%{b:02X}")?;
+        } else {
+            f.write_char(b as char)?;
+        }
+    }
+    Ok(())
 }
 
 // ───────────────────────────────────────────────────────────────────────────
@@ -1965,7 +1904,7 @@ impl Display for QuickAndDirtyJavaScriptSyntaxHighlighter<'_> {
                 if self.opts.redact_sensitive_information {
                     return write!(writer, "{}", redacted_source(text));
                 } else {
-                    return write_bytes(writer, text);
+                    return write!(writer, "{}", bstr::BStr::new(text));
                 }
             }
         }
@@ -2842,16 +2781,13 @@ pub struct HexBytes<'a, const LOWER: bool>(pub &'a [u8]);
 impl<'a, const LOWER: bool> Display for HexBytes<'a, LOWER> {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
         let table = if LOWER {
-            &LOWER_HEX_TABLE
+            const { LOWER_HEX_TABLE.as_ascii().unwrap() }
         } else {
-            &UPPER_HEX_TABLE
+            const { UPPER_HEX_TABLE.as_ascii().unwrap() }
         };
-        let mut buf = [0u8; 2];
         for &b in self.0 {
-            buf[0] = table[(b >> 4) as usize];
-            buf[1] = table[(b & 0x0f) as usize];
-            // SAFETY: hex alphabet is ASCII.
-            f.write_str(unsafe { core::str::from_utf8_unchecked(&buf) })?;
+            let pair = [table[(b >> 4) as usize], table[(b & 0x0f) as usize]];
+            f.write_str(pair.as_str())?;
         }
         Ok(())
     }
@@ -3154,9 +3090,11 @@ pub struct TrimmedPrecisionFormatter<const PRECISION: usize> {
 
 impl<const PRECISION: usize> Display for TrimmedPrecisionFormatter<PRECISION> {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
-        let whole = self.num.trunc();
+        let scale = 10f64.powi(PRECISION as i32);
+        let num = (self.num * scale).round() / scale;
+        let whole = num.trunc();
         write!(f, "{}", whole)?;
-        let rem = self.num - whole;
+        let rem = num - whole;
         if rem != 0.0 {
             // buf size = "0." + PRECISION digits
             // Const-generic array length arithmetic is unstable, so use a small
@@ -3507,20 +3445,17 @@ pub fn int_as_bytes<T: ::itoa::Integer>(buf: &mut [u8], value: T) -> &[u8] {
 }
 
 /// NUL-terminated decimal `u64` → ASCII into a caller-owned scratch buffer,
-/// returning a [`CStr`] borrowing the head of `buf`.
+/// returning a [`ZStr`](crate::ZStr) borrowing the head of `buf`.
 ///
 /// Used when handing an integer to a C API that wants a `*const c_char`
-/// service/port string (e.g. `getaddrinfo`, `ares_getaddrinfo`). 21 bytes
+/// service/port string (e.g. `getaddrinfo`). 21 bytes
 /// covers `u64::MAX` (20 digits) + NUL; `u16`/`u32` callers widen via `as u64`.
 #[inline]
-pub fn itoa_z(buf: &mut [u8; 21], n: u64) -> &core::ffi::CStr {
+pub fn itoa_z(buf: &mut [u8; 21], n: u64) -> &crate::ZStr {
     let mut tmp = ItoaBuf::new();
     let s = tmp.format(n).as_bytes();
     buf[..s.len()].copy_from_slice(s);
-    buf[s.len()] = 0;
-    // SAFETY: itoa output is pure ASCII digits (no interior NUL); we just
-    // wrote a NUL terminator at `s.len()`.
-    unsafe { core::ffi::CStr::from_bytes_with_nul_unchecked(&buf[..=s.len()]) }
+    crate::ZStr::nul_terminate(buf, s.len())
 }
 
 /// Byte length of `n` formatted with the default `{}` Display. Used by
@@ -3922,7 +3857,7 @@ impl ContentHash {
     pub fn widen_to_distinguish(names: &mut [ContentHash]) -> bool {
         let mut order: Vec<usize> = (0..names.len()).collect();
         // Only equal-width names can print the same; sorting by width first keeps them adjacent.
-        order.sort_unstable_by_key(|&i| (names[i].len(), names[i].bytes()));
+        order.shared_sort_by_key(|&i| (names[i].len(), names[i].bytes()));
         let mut widened = false;
         for pair in order.windows(2) {
             let (a, b) = (names[pair[0]], names[pair[1]]);

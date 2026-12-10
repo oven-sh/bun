@@ -139,7 +139,7 @@ function classifyEdges(
   return { edgeKind, entryFeatures, isGuardedEntry, isSoftEntry, foldedEntryPoints, failures };
 }
 
-function findRoots(graph: SectionGraph, exportFeatures: number[]): { isRoot: Uint8Array; unexplainedBytes: number } {
+function findRoots(graph: SectionGraph, exportFeatures: number[]): { isRoot: Uint8Array; unexplained: number[] } {
   const isRoot = graph.isRoot.slice();
   const explanations: number[] = [];
   for (let node = 0; node < graph.count; node++) {
@@ -148,13 +148,13 @@ function findRoots(graph: SectionGraph, exportFeatures: number[]): { isRoot: Uin
     if (isRoot[node] !== 0 || isExported || graph.isLiveWithoutReference[node] !== 0) explanations.push(node);
   }
   const isExplained = reach(graph, explanations);
-  let unexplainedBytes = 0;
+  const unexplained: number[] = [];
   for (let node = 0; node < graph.count; node++) {
     if (isExplained[node] !== 0) continue;
     isRoot[node] = 1;
-    unexplainedBytes += graph.size[node]!;
+    unexplained.push(node);
   }
-  return { isRoot, unexplainedBytes };
+  return { isRoot, unexplained };
 }
 
 function findViolations(
@@ -284,7 +284,8 @@ function joinSmallSets(
   );
   const joinedSet = Uint32Array.from(sets.keys());
   for (let set = 1; set < sets.length; set++) {
-    if (bytes[set]! >= smallestGroupBytes) continue;
+    // A host function is refused by its address, so what one feature alone has leaves with that feature.
+    if (bytes[set]! >= smallestGroupBytes || sets[set]!.length === 1) continue;
     const superset = largeSets.find(({ members }) => sets[set]!.every(member => members.has(member)));
     if (superset !== undefined) joinedSet[set] = superset.set;
   }
@@ -345,7 +346,7 @@ export function partition(input: PartitionInput): Partition {
     .sort(ascending);
   const classification = classifyEdges(graph, entryPoints, exportFeatures, isCode);
   const { edgeKind, entryFeatures, isSoftEntry, foldedEntryPoints } = classification;
-  const { isRoot, unexplainedBytes } = findRoots(graph, exportFeatures);
+  const { isRoot, unexplained } = findRoots(graph, exportFeatures);
   const isRetained = reach(graph, nodesWith(isRoot), edgeKind);
   const violations = findViolations(graph, isRoot, isRetained, classification);
   const seeds = createSeeds(graph, isRetained, entryFeatures, exportFeatures);
@@ -365,6 +366,8 @@ export function partition(input: PartitionInput): Partition {
   const setRanks = rankSets(sets, layoutRank);
   const setOf = joinSmallSets(graph, exactSetOf, sets, setRanks, isSoftEntry);
   const { groups, groupOfSet } = orderGroups(graph, setOf, sets, setRanks, isMovable);
+  const outsidePrograms = new Set(model.features.filter(isOutsideCompiledPrograms).map(feature => feature.index));
+  const firstGroupInPrograms = groups.findIndex(({ set }) => sets[set]!.some(feature => !outsidePrograms.has(feature)));
   const minimumSizes = checkMinimumSizes(graph, model, groups, sets);
   const { removableBytes, featuresNearMinimum } = minimumSizes;
   return {
@@ -379,10 +382,12 @@ export function partition(input: PartitionInput): Partition {
     edges,
     layoutRank,
     groups,
+    groupsOutsidePrograms: firstGroupInPrograms < 0 ? groups.length : firstGroupInPrograms,
     groupOfSet,
     removableBytes,
     featuresNearMinimum,
-    unexplainedBytes,
+    unexplained,
+    unexplainedBytes: unexplained.reduce((sum, node) => sum + graph.size[node]!, 0),
     failures: [...classification.failures, ...violations, ...minimumSizes.failures],
   };
 }

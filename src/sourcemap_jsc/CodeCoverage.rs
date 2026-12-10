@@ -1,12 +1,14 @@
-use core::cell::UnsafeCell;
+use bun_sort::SortByNumber;
+use core::cell::RefCell;
 use core::ffi::{c_int, c_void};
-use core::ptr::NonNull;
 use std::borrow::Cow;
 
 use bun_collections::VecExt;
 use bun_collections::bit_set::DynamicBitSet;
+use bun_core::ffi::FfiSlice;
 use bun_core::{self, Utf8Bytes};
 use bun_jsc::{JSGlobalObject, JSValue, VM, bun_string_jsc};
+use bun_removable_features::{Feature, is_removed, removable_body_behind_value};
 use bun_sourcemap::{InternalSourceMap, Ordinal, ParsedSourceMap};
 
 type LinesHits = Vec<u32>;
@@ -91,10 +93,7 @@ impl<'a> Report<'a> {
         ignore_sourcemap_: bool,
     ) -> Option<Report<'a>> {
         bun_jsc::mark_binding();
-        // Use the raw `*mut VM` accessor instead of narrowing through `&VM` and
-        // casting back to `*mut` — C++ mutates the VM (controlFlowProfiler /
-        // functionHasExecutedCache), so we must preserve write provenance.
-        let vm = global_this.vm_ptr();
+        let vm = global_this.vm();
 
         let mut generator = Generator::default();
 
@@ -113,7 +112,7 @@ impl<'a> Report<'a> {
             }
         }
 
-        if generator.loads == 0 {
+        if generator.loads == 0 && byte_range_mapping.compiled.is_none() {
             return None;
         }
         if generator.loads > 1 {
@@ -292,7 +291,7 @@ impl MergedReport {
     fn dedupe(
         mut all: Vec<(ByteRange, bool)>,
     ) -> Result<(Vec<ByteRange>, Bitset), bun_alloc::AllocError> {
-        all.sort_unstable_by_key(|e| e.0);
+        all.sort_by_number(|e| e.0);
         all.dedup_by(|next, kept| {
             next.0 == kept.0 && {
                 kept.1 |= next.1;
@@ -328,11 +327,6 @@ impl MergedReport {
 
 pub mod text {
     use super::*;
-    // The `pretty_fmt!` macro only accepts literal `true`/`false` today,
-    // so call the runtime rewriter for the `ENABLE_COLORS` const-generic sites.
-    // PERF: runtime `pretty_fmt` allocates a small Vec per call — if hot,
-    // hoist into `const` once the proc-macro lands.
-    use bun_core::output::pretty_fmt;
 
     pub fn write_format_with_values<const ENABLE_COLORS: bool>(
         filename: &[u8],
@@ -345,9 +339,9 @@ pub mod text {
     ) -> bun_io::Result<()> {
         if ENABLE_COLORS {
             if failed {
-                writer.write_all(&pretty_fmt::<true>("<r><b><red>"))?;
+                writer.write_all(bun_core::pretty_fmt!("<r><b><red>", true).as_bytes())?;
             } else {
-                writer.write_all(&pretty_fmt::<true>("<r><b><green>"))?;
+                writer.write_all(bun_core::pretty_fmt!("<r><b><green>", true).as_bytes())?;
             }
         }
 
@@ -360,13 +354,13 @@ pub mod text {
             b' ',
             max_filename_length - filename.len() + usize::from(!indent_name),
         )?;
-        writer.write_all(&pretty_fmt::<ENABLE_COLORS>("<r><d> | <r>"))?;
+        writer.write_all(bun_core::pretty_str!(ENABLE_COLORS, "<r><d> | <r>").as_bytes())?;
 
         if ENABLE_COLORS {
             if vals.functions < failing.functions {
-                writer.write_all(&pretty_fmt::<true>("<b><red>"))?;
+                writer.write_all(bun_core::pretty_fmt!("<b><red>", true).as_bytes())?;
             } else {
-                writer.write_all(&pretty_fmt::<true>("<b><green>"))?;
+                writer.write_all(bun_core::pretty_fmt!("<b><green>", true).as_bytes())?;
             }
         }
 
@@ -380,13 +374,13 @@ pub mod text {
         //     // }
         // }
         // write!(writer, "{:>8.2}", vals.stmts * 100.0)?;
-        writer.write_all(&pretty_fmt::<ENABLE_COLORS>("<r><d> | <r>"))?;
+        writer.write_all(bun_core::pretty_str!(ENABLE_COLORS, "<r><d> | <r>").as_bytes())?;
 
         if ENABLE_COLORS {
             if vals.lines < failing.lines {
-                writer.write_all(&pretty_fmt::<true>("<b><red>"))?;
+                writer.write_all(bun_core::pretty_fmt!("<b><red>", true).as_bytes())?;
             } else {
-                writer.write_all(&pretty_fmt::<true>("<b><green>"))?;
+                writer.write_all(bun_core::pretty_fmt!("<b><green>", true).as_bytes())?;
             }
         }
 
@@ -404,9 +398,11 @@ pub mod text {
         base_path: &[u8],
         writer: &mut impl bun_io::Write,
     ) -> bun_io::Result<()> {
+        let relative;
         let mut filename: &[u8] = &report.source_url;
         if !base_path.is_empty() {
-            filename = bun_paths::resolve_path::relative(base_path, filename);
+            relative = bun_paths::Path::relative(base_path, filename);
+            filename = &relative;
         }
 
         write_format_with_values::<ENABLE_COLORS>(
@@ -419,7 +415,7 @@ pub mod text {
             true,
         )?;
 
-        writer.write_all(&pretty_fmt::<ENABLE_COLORS>("<r><d> | <r>"))?;
+        writer.write_all(bun_core::pretty_str!(ENABLE_COLORS, "<r><d> | <r>").as_bytes())?;
 
         let mut executable_lines_that_havent_been_executed = report
             .lines_which_have_executed
@@ -432,19 +428,16 @@ pub mod text {
 
         let mut iter = executable_lines_that_havent_been_executed.iterator::<true, true>();
 
-        // `concat!(pretty_fmt!(..), "{}")` requires a literal; split into a
-        // prefix `write_all` + plain `write!` so the const-generic `ENABLE_COLORS` can
-        // route through the runtime rewriter.
-        let red = pretty_fmt::<ENABLE_COLORS>("<red>");
-        let comma = pretty_fmt::<ENABLE_COLORS>("<r><d>,<r>");
+        let red = bun_core::pretty_str!(ENABLE_COLORS, "<red>");
+        let comma = bun_core::pretty_str!(ENABLE_COLORS, "<r><d>,<r>");
 
         let mut is_first = true;
         let mut emit =
             |writer: &mut dyn bun_io::Write, start: usize, end: usize| -> bun_io::Result<()> {
                 if !core::mem::take(&mut is_first) {
-                    writer.write_all(&comma)?;
+                    writer.write_all(comma.as_bytes())?;
                 }
-                writer.write_all(&red)?;
+                writer.write_all(red.as_bytes())?;
                 if start == end {
                     write!(writer, "{}", start + 1)
                 } else {
@@ -477,9 +470,11 @@ pub mod lcov {
         base_path: &[u8],
         writer: &mut impl bun_io::Write,
     ) -> bun_io::Result<()> {
+        let relative;
         let mut filename: &[u8] = &report.source_url;
         if !base_path.is_empty() {
-            filename = bun_paths::resolve_path::relative(base_path, filename);
+            relative = bun_paths::Path::relative(base_path, filename);
+            filename = &relative;
         }
 
         // TN: test name
@@ -539,10 +534,10 @@ pub mod lcov {
 
 unsafe extern "C" {
     fn CodeCoverage__withBlocksAndFunctions(
-        vm: *mut VM,
+        vm: &VM,
         source_id: i32,
         ctx: *mut c_void,
-        cb: extern "C" fn(&mut Generator, *const BasicBlockRange, usize, usize),
+        cb: extern "C" fn(&mut Generator, FfiSlice<'_, BasicBlockRange>, usize),
     ) -> bool;
 }
 
@@ -558,21 +553,12 @@ struct Generator {
 impl Generator {
     extern "C" fn do_(
         this: &mut Generator,
-        blocks_ptr: *const BasicBlockRange,
-        blocks_len: usize,
+        all: FfiSlice<'_, BasicBlockRange>,
         function_start_offset: usize,
     ) {
-        // The C++ side (CodeCoverage.cpp) invokes this callback with `(nullptr, 0, 0)` when
-        // basicBlocks is empty. `core::slice::from_raw_parts` requires a non-null, aligned
-        // pointer even for zero-length slices, so we must bail before constructing the slice.
-        if blocks_len == 0 {
-            return;
-        }
-        // SAFETY: blocks_len != 0, so blocks_ptr[0..blocks_len] is a valid contiguous C array
-        // provided by JSC for the duration of this synchronous callback.
-        let all = unsafe { core::slice::from_raw_parts(blocks_ptr, blocks_len) };
+        let all = all.as_slice();
         let blocks: &[BasicBlockRange] = &all[0..function_start_offset];
-        let function_blocks: &[BasicBlockRange] = &all[function_start_offset..blocks_len];
+        let function_blocks: &[BasicBlockRange] = &all[function_start_offset..];
 
         if blocks.is_empty() {
             return;
@@ -586,7 +572,7 @@ impl Generator {
 
 /// One range per `[start, end)`, executed if it executed under any SourceID.
 fn fold(ranges: &mut Vec<BasicBlockRange>) {
-    ranges.sort_unstable_by_key(|r| (r.start_offset, r.end_offset));
+    ranges.sort_by_number(|r| (r.start_offset, r.end_offset));
     ranges.dedup_by(|next, kept| {
         (next.start_offset, next.end_offset) == (kept.start_offset, kept.end_offset) && {
             kept.has_executed |= next.has_executed;
@@ -618,6 +604,217 @@ pub struct ByteRangeMapping {
     /// Of the text.
     source_hash: u64,
     pub source_url: Utf8Bytes<'static>,
+    /// `bun test --aot --coverage`: JSC has compiled no text of the file, or not every time it was loaded.
+    compiled: Option<CompiledCounts>,
+}
+
+/// How often the parts of a file ran as compiled code. The offsets count code units of the file as it is written, which is what the
+/// source map's original columns count.
+struct CompiledCounts {
+    blocks: Vec<CountedRange>,
+    /// Those that JSC would know of: a function is found when what is around it runs.
+    functions: Vec<CountedRange>,
+    /// Every function of the file, by where it starts.
+    all_functions: Vec<CompiledFunction>,
+    /// `(start of the value of a constant, start of a read of the constant)`, in that order.
+    reads_of_constants: Vec<(u32, u32)>,
+    /// Offset of the first unit of each line.
+    line_starts: Vec<u32>,
+}
+
+#[derive(Clone, Copy)]
+struct CompiledFunction {
+    range: CountedRange,
+    /// No other function starts between the start of this one and there.
+    end_of_head: u32,
+    is_known: bool,
+}
+
+impl CompiledCounts {
+    /// `ranges` has a line for each counter, in bytes of `text`: `b <start> <end>`; `f <start> <end> <counter of the code that makes the function> <end of head>`;
+    /// `s <start> <end> <counter>` for text that another counter counts as well; `e <start> <end> <counter of the code around it> <end of head>` for a function
+    /// that the transpiler makes and calls where it stands; `o <start> <end> <offset>` for text that the transpiler prints a second time where the text at the offset runs: it ran as often as the place that ran most;
+    /// `r <start> <end> <offset>` for the value of a constant that is read at the offset: see `PlacesOfMappings`.
+    fn parse(ranges: &[u8], counts: &[u64], text: &[u8]) -> Option<CompiledCounts> {
+        // By byte offset: how many code units are in front of it.
+        let units_before: Option<Vec<u32>> = (!text.is_ascii()).then(|| {
+            let mut before = Vec::with_capacity(text.len() + 1);
+            let mut units = 0u32;
+            for &byte in text {
+                before.push(units);
+                units += match byte {
+                    0x80..=0xBF => 0,
+                    0xF0..=0xFF => 2,
+                    _ => 1,
+                };
+            }
+            before.push(units);
+            before
+        });
+        let in_units = |offset: u32| match &units_before {
+            Some(before) => before
+                .get(offset as usize)
+                .or_else(|| before.last())
+                .copied()
+                .unwrap_or(0),
+            None => offset,
+        };
+        let count_of = |counter: usize| {
+            u32::try_from(counts.get(counter).copied().unwrap_or(0)).unwrap_or(u32::MAX)
+        };
+
+        let mut blocks = Vec::new();
+        let mut functions = Vec::new();
+        let mut all_functions = Vec::new();
+        let mut called_where_they_stand = Vec::new();
+        let mut printed_twice = Vec::new();
+        let mut reads_of_constants = Vec::new();
+        for (counter, line) in bun_core::strings::split(ranges, b"\n").enumerate() {
+            if line.is_empty() {
+                break;
+            }
+            let mut words = bun_core::strings::split(line, b" ");
+            let kind = words.next()?;
+            let mut number = || bun_core::fmt::parse_int::<u32>(words.next()?, 10).ok();
+            let mut range = CountedRange {
+                range: ByteRange {
+                    start: in_units(number()?),
+                    end: in_units(number()?),
+                },
+                count: count_of(counter),
+            };
+            match kind {
+                b"b" => blocks.push(range),
+                b"s" => {
+                    range.count = count_of(number()? as usize);
+                    blocks.push(range);
+                }
+                b"o" => printed_twice.push((range, in_units(number()?))),
+                b"r" => reads_of_constants.push((range.range.start, in_units(number()?))),
+                b"e" => {
+                    let is_known = count_of(number()? as usize) > 0;
+                    called_where_they_stand.push((range, in_units(number()?), is_known));
+                }
+                b"f" => {
+                    let is_known = count_of(number()? as usize) > 0;
+                    if is_known {
+                        functions.push(range);
+                    } else {
+                        blocks.push(range);
+                    }
+                    all_functions.push(CompiledFunction {
+                        range,
+                        end_of_head: in_units(number()?),
+                        is_known,
+                    });
+                }
+                _ => return None,
+            }
+        }
+
+        let mut line_starts = vec![0u32];
+        let mut bytes = text.iter().enumerate().peekable();
+        while let Some((i, &byte)) = bytes.next() {
+            let ends_line = match byte {
+                b'\r' => bytes.peek().is_none_or(|&(_, &next)| next != b'\n'),
+                b'\n' => true,
+                // U+2028 and U+2029
+                0xA8 | 0xA9 => i >= 2 && text[i - 2] == 0xE2 && text[i - 1] == 0x80,
+                _ => false,
+            };
+            if ends_line {
+                line_starts.push(in_units(u32::try_from(i + 1).ok()?));
+            }
+        }
+        if !called_where_they_stand.is_empty() || !printed_twice.is_empty() {
+            let counts = ExecutionCounts::new(&blocks, &functions);
+            for (mut range, end_of_head, is_known) in called_where_they_stand {
+                range.count = counts.at(range.range.start).unwrap_or(0);
+                if is_known {
+                    functions.push(range);
+                }
+                all_functions.push(CompiledFunction {
+                    range,
+                    end_of_head,
+                    is_known,
+                });
+            }
+            for (mut range, elsewhere) in printed_twice {
+                range.count = counts
+                    .at(range.range.start)
+                    .max(counts.at(elsewhere))
+                    .unwrap_or(0);
+                blocks.push(range);
+            }
+        }
+        blocks.sort_by_number(|block| (block.range, core::cmp::Reverse(block.count)));
+        functions.sort_by_number(|function| function.range);
+        all_functions.sort_by_number(|function| function.range.range);
+        reads_of_constants.sort_numbers();
+        Some(CompiledCounts {
+            blocks,
+            functions,
+            all_functions,
+            reads_of_constants,
+            line_starts,
+        })
+    }
+
+    fn offset_of(&self, position: bun_sourcemap::LineColumnOffset) -> Option<u32> {
+        let line = usize::try_from(position.lines.zero_based()).ok()?;
+        let column = u32::try_from(position.columns.zero_based()).ok()?;
+        self.line_starts.get(line)?.checked_add(column)
+    }
+}
+
+/// Where in the file as written the code runs that each mapping stands for, asked in the order of the mappings.
+///
+/// The transpiler prints the value of a constant in the place of a read, with the position of the value, unless it computes with it.
+/// So a mapping that comes from the value of a constant and goes back in the file stands for a read. What is printed comes in the
+/// order of the file, so the read lies between the places of the mappings around it. It is the last one there: what has been
+/// computed bears a position at or in front of what it was computed from. Where none lies there it is the last one in front:
+/// a constant on the left of `===` is printed on the right, and the value of `{ name }` behind its key.
+struct PlacesOfMappings<'a, T> {
+    reads_of_constants: &'a [(u32, u32)],
+    /// Of the last mapping that stands for the text it comes from.
+    previous: u32,
+    /// `(start of the value of a constant, what was handed in with the mapping)`: the mappings since then.
+    waiting: Vec<(u32, T)>,
+}
+
+impl<'a, T> PlacesOfMappings<'a, T> {
+    fn reads_of(&self, constant: u32) -> &'a [(u32, u32)] {
+        let reads = self.reads_of_constants;
+        let start = reads.partition_point(|read| read.0 < constant);
+        &reads[start..reads.partition_point(|read| read.0 <= constant)]
+    }
+
+    /// `found` gets the place of each mapping once, with what was handed in with it.
+    fn add(&mut self, original: u32, with: T, found: &mut impl FnMut(u32, T)) {
+        if original <= self.previous && !self.reads_of(original).is_empty() {
+            self.waiting.push((original, with));
+            return;
+        }
+        self.place_waiting(original, found);
+        self.previous = original;
+        found(original, with);
+    }
+
+    /// `next`: the place of the mapping behind those that wait.
+    fn place_waiting(&mut self, next: u32, found: &mut impl FnMut(u32, T)) {
+        let previous = self.previous;
+        let mut end = if next > previous { next } else { u32::MAX };
+        while let Some((constant, with)) = self.waiting.pop() {
+            let reads = self.reads_of(constant);
+            let behind = reads.partition_point(|read| read.1 <= previous);
+            let between = reads.partition_point(|read| read.1 < end);
+            let place = reads[between.max(behind).saturating_sub(1)].1;
+            if place > previous {
+                end = place;
+            }
+            found(place, with);
+        }
+    }
 }
 
 // Keys are already wyhashes (`bun_wyhash::hash` of the source URL — see
@@ -627,51 +824,13 @@ pub type ByteRangeMappingHashMap =
     bun_collections::HashMap<u64, ByteRangeMapping, bun_collections::IdentityContext<u64>>;
 
 thread_local! {
-    // Lazily-initialized per-thread map. Stored behind `Box` so the address of the
-    // `HashMap` is stable for the lifetime of the thread (extern "C" fns return
-    // `*mut ByteRangeMapping` pointing into it). The Box is **owned** by the
-    // thread-local — it is dropped on thread exit, never leaked (PORTING.md
-    // §Forbidden: no Box::leak).
-    static MAP: UnsafeCell<Option<Box<ByteRangeMappingHashMap>>> =
-        const { UnsafeCell::new(None) };
-}
-
-/// Returns a raw pointer to this thread's map, lazily creating it.
-/// The pointer is valid until thread exit (the Box is pinned in the thread-local
-/// slot and never moved or dropped earlier).
-fn thread_map() -> *mut ByteRangeMappingHashMap {
-    MAP.with(|cell| {
-        // SAFETY: thread-local; no other reference to this UnsafeCell can exist
-        // concurrently on this thread while we hold this exclusive borrow.
-        let slot = unsafe { &mut *cell.get() };
-        if slot.is_none() {
-            *slot = Some(Box::new(ByteRangeMappingHashMap::default()));
-        }
-        // SAFETY: just ensured Some above; Box deref gives stable address.
-        &raw mut **slot.as_mut().unwrap()
-    })
-}
-
-/// Returns a raw pointer to this thread's map if it has been created, else null.
-fn thread_map_opt() -> Option<NonNull<ByteRangeMappingHashMap>> {
-    MAP.with(|cell| {
-        // SAFETY: thread-local exclusive access.
-        let slot = unsafe { &mut *cell.get() };
-        slot.as_mut().map(|b| NonNull::from(&mut **b))
-    })
+    static MAP: RefCell<ByteRangeMappingHashMap> = RefCell::default();
 }
 
 impl ByteRangeMapping {
-    /// Read-only accessor
-    /// for the per-thread `ByteRangeMappingHashMap`. Returns `None` if no
-    /// coverage data was recorded on this thread.
-    ///
-    /// The pointer borrows the thread-local `Box`, which is pinned for the
-    /// thread's lifetime and never re-entered while the caller holds it
-    /// (single-threaded CLI report path). Callers reborrow per-access —
-    /// PORTING.md §Global mutable state.
-    pub fn map() -> Option<NonNull<ByteRangeMappingHashMap>> {
-        thread_map_opt()
+    /// Panics if `f` re-enters and mutates the map.
+    pub fn with_map<R>(f: impl FnOnce(&ByteRangeMappingHashMap) -> R) -> R {
+        MAP.with_borrow(f)
     }
 
     pub(crate) fn generate_report_from_blocks(
@@ -681,18 +840,20 @@ impl ByteRangeMapping {
         ignore_sourcemap: bool,
     ) -> Result<Report<'_>, bun_alloc::AllocError> {
         let source_url = self.source_url.slice();
+        let saved_source_map = || {
+            bun_jsc::VirtualMachine::VirtualMachine::get()
+                .source_mappings
+                .get(source_url)
+        };
         let source_map: Option<std::sync::Arc<ParsedSourceMap>> = if ignore_sourcemap {
             None
         } else {
-            bun_jsc::VirtualMachine::VirtualMachine::get()
-                .as_mut()
-                .source_mappings()
-                .get(source_url)
+            saved_source_map()
         };
 
         let mut blocks: Vec<CountedRange> =
             blocks.iter().filter_map(CountedRange::from_jsc).collect();
-        blocks.sort_unstable_by_key(|block| block.range);
+        blocks.sort_by_number(|block| block.range);
 
         let source_len = u32::try_from(self.executable_units.bit_length()).expect("int cast");
         let mut functions: Vec<CountedRange> = Vec::with_capacity(function_blocks.len());
@@ -711,10 +872,73 @@ impl ByteRangeMapping {
             }
             functions.push(function);
         }
-        functions.sort_unstable_by_key(|function| function.range);
+        functions.sort_by_number(|function| function.range);
 
         let counts = ExecutionCounts::new(&blocks, &functions);
         let mut lines = LineCounts::default();
+
+        // Compiled code knows where it stands in the file as written, so each mapping is asked after by where it comes from.
+        let compiled_counts = (self.compiled.as_ref())
+            .map(|compiled| ExecutionCounts::new(&compiled.blocks, &compiled.functions));
+        let source_map_of_compiled = match &self.compiled {
+            Some(_) => source_map.clone().or_else(saved_source_map),
+            None => None,
+        };
+        if let Some(counts) = &compiled_counts
+            && source_map_of_compiled.is_none()
+        {
+            // A `// @bun` file runs as it is written.
+            for (line, &start) in self.line_starts.iter().enumerate() {
+                let end = self.line_starts.get(line + 1).copied();
+                for offset in start..end.unwrap_or(source_len) {
+                    self.count_line(counts, offset, line, &mut lines);
+                }
+            }
+        }
+        if let (Some(compiled), Some(compiled_counts), Some(source_map)) = (
+            &self.compiled,
+            &compiled_counts,
+            source_map_of_compiled.as_deref(),
+        ) {
+            let mut previous_original = None;
+            let mut count_line = |place: u32, line: Option<(usize, u32)>| {
+                if let Some((line, from_text)) = line
+                    && let Some(count) = compiled_counts.at(place)
+                {
+                    // The file may have run from its text as well, and loads add up.
+                    lines.add(line, count.saturating_add(from_text));
+                }
+            };
+            let mut places = PlacesOfMappings {
+                reads_of_constants: &compiled.reads_of_constants,
+                previous: 0,
+                waiting: Vec::new(),
+            };
+            source_map.for_each_mapping(|mapping| {
+                // As below.
+                let original = (
+                    mapping.original.lines.zero_based(),
+                    mapping.original.columns.zero_based(),
+                );
+                if previous_original.replace(original) == Some(original) {
+                    return;
+                }
+                let Some(original) = compiled.offset_of(mapping.original) else {
+                    return;
+                };
+                let shown = if ignore_sourcemap {
+                    mapping.generated
+                } else {
+                    mapping.original
+                };
+                let line = (usize::try_from(shown.lines.zero_based()).ok())
+                    .zip(self.offset_of(mapping.generated))
+                    .filter(|&(_, offset)| self.executable_units.is_set(offset as usize))
+                    .map(|(line, offset)| (line, counts.at(offset).unwrap_or(0)));
+                places.add(original, line, &mut count_line);
+            });
+            places.place_waiting(0, &mut count_line);
+        }
 
         if let Some(source_map) = source_map.as_deref() {
             let mut previous_original = None;
@@ -755,6 +979,36 @@ impl ByteRangeMapping {
                 let (line, column) = self.line_and_column_of(function.range.start);
                 source_map.find_mapping(line, column).is_some()
             });
+        }
+
+        if let Some(compiled) = &self.compiled {
+            // A function that JSC has found in the text is one of the file's: the one whose head the start of JSC's range comes from, or the
+            // next one, where the transpiler maps no token of the head.
+            let mut of_file = compiled.all_functions.clone();
+            if let Some(source_map) = source_map_of_compiled.as_deref() {
+                functions.retain(|function| {
+                    let (line, column) = self.line_and_column_of(function.range.start);
+                    let Some(at) = source_map
+                        .find_mapping(line, column)
+                        .and_then(|mapping| compiled.offset_of(mapping.original))
+                    else {
+                        return true;
+                    };
+                    let after = of_file.partition_point(|it| it.range.range.start <= at);
+                    let index = match after.checked_sub(1) {
+                        Some(before) if at <= of_file[before].end_of_head => before,
+                        _ => after,
+                    };
+                    let Some(same) = of_file.get_mut(index) else {
+                        return true;
+                    };
+                    same.range.count = same.range.count.saturating_add(function.count);
+                    same.is_known = true;
+                    false
+                });
+            }
+            functions.extend(of_file.iter().filter(|it| it.is_known).map(|it| it.range));
+            blocks.extend_from_slice(&compiled.blocks);
         }
 
         let (executable_lines, lines_which_have_executed) = lines.bitsets()?;
@@ -824,22 +1078,40 @@ impl ByteRangeMapping {
             source_ids: vec![source_id],
             source_hash,
             source_url,
+            compiled: None,
         }
+    }
+
+    /// For a file that ran as compiled code. `transpiled` is what JSC would have compiled of `text`, and its source map is saved.
+    /// `ranges` and `counts`: `CompiledCounts::parse`.
+    pub fn add_compiled_file(
+        path: &[u8],
+        text: &[u8],
+        transpiled: &bun_core::String,
+        already_bundled: bool,
+        ranges: &[u8],
+        counts: &[u64],
+    ) {
+        let Some(compiled) = CompiledCounts::parse(ranges, counts, text) else {
+            return;
+        };
+        MAP.with_borrow_mut(|map| {
+            let path = &bun_core::StringView::from_bytes(path);
+            find_or_insert(map, path, transpiled, None, already_bundled).compiled = Some(compiled);
+        });
     }
 
     /// `scan` sets no brace. Those of an object literal are code, and the printer marks them.
     fn set_object_braces_executable(&mut self, text: &[u8], already_bundled: bool) {
         if already_bundled {
             // JSC compiles a `// @bun` file as written, so the original positions are in `text`.
-            if let Some(blob) = print_for_coverage(self.source_url.slice(), text) {
-                InternalSourceMap {
-                    data: blob.list.as_ptr(),
-                }
-                .for_each_object_brace(|brace| self.set_executable(brace.original));
+            if let Some(blob) = print_for_coverage(self.source_url.slice(), text)
+                && let Some(map) = InternalSourceMap::new(&blob.list)
+            {
+                map.for_each_object_brace(|brace| self.set_executable(brace.original));
             }
         } else if let Some(source_map) = bun_jsc::VirtualMachine::VirtualMachine::get()
-            .as_mut()
-            .source_mappings()
+            .source_mappings
             .get(self.source_url.slice())
         {
             source_map.for_each_object_brace(|brace| self.set_executable(brace.generated));
@@ -854,7 +1126,9 @@ impl ByteRangeMapping {
 }
 
 /// The `InternalSourceMap` from parsing and printing `text`, if both succeed.
+#[inline(never)]
 fn print_for_coverage(path: &[u8], text: &[u8]) -> Option<bun_core::MutableString> {
+    bun_removable_features::removable_definition!(TestCommand, print_for_coverage);
     let arena = bun_alloc::Arena::new();
     let mut ast_memory_allocator = bun_ast::ASTMemoryAllocator::borrowing(&arena);
     let _ast_scope = ast_memory_allocator.enter();
@@ -865,8 +1139,8 @@ fn print_for_coverage(path: &[u8], text: &[u8]) -> Option<bun_core::MutableStrin
     options.features.no_macros = true;
     options.features.top_level_await = true;
     let define = bun_js_parser::Define::default();
-    let mut log = bun_ast::Log::init();
-    let parser = bun_js_parser::Parser::init(options, &mut log, &source, &define, &arena).ok()?;
+    let log = bun_ast::Log::init();
+    let parser = bun_js_parser::Parser::init(options, &log, &source, &define, &arena).ok()?;
     let bun_js_parser::Result::Ast(mut ast) = parser.parse().ok()? else {
         return None;
     };
@@ -877,9 +1151,9 @@ fn print_for_coverage(path: &[u8], text: &[u8]) -> Option<bun_core::MutableStrin
             .into_iter()
             .collect(),
     );
-    let mut chunk = None;
-    // ASCII_ONLY = true: the chunk is an `InternalSourceMap`, not VLQ text.
-    bun_js_printer::print_ast::<_, true, true>(
+    let chunk = core::cell::Cell::new(None);
+    // `is_bun_platform`: the chunk is an `InternalSourceMap`, not VLQ text.
+    bun_js_printer::print_ast(
         &mut bun_js_printer::BufferPrinter::init(bun_js_printer::BufferWriter::init()),
         &arena,
         &ast,
@@ -887,12 +1161,14 @@ fn print_for_coverage(path: &[u8], text: &[u8]) -> Option<bun_core::MutableStrin
         &source,
         bun_js_printer::Options {
             code_coverage: true,
-            source_map_handler: Some(bun_js_printer::SourceMapHandler::for_(&mut chunk)),
+            source_map_handler: Some(&chunk),
             ..Default::default()
         },
+        /* is_bun_platform */ true,
+        /* generate_source_map */ true,
     )
     .ok()?;
-    Some(chunk?.buffer)
+    Some(chunk.into_inner()?.buffer)
 }
 
 /// `ByteRangeMapping::line_starts` and `executable_units`. Lines end where
@@ -957,8 +1233,8 @@ impl ExecutionCounts {
         let ranges: Vec<CountedRange> = blocks.iter().chain(functions).copied().collect();
         let mut by_start: Vec<usize> = (0..ranges.len()).collect();
         let mut by_end = by_start.clone();
-        by_start.sort_unstable_by_key(|&i| ranges[i].range.start);
-        by_end.sort_unstable_by_key(|&i| ranges[i].range.end);
+        by_start.sort_by_number(|&i| ranges[i].range.start);
+        by_end.sort_by_number(|&i| ranges[i].range.end);
 
         let key = |i: usize| (ranges[i].range.end - ranges[i].range.start, i);
         let mut open = std::collections::BTreeSet::new();
@@ -1028,11 +1304,27 @@ extern "C" fn ByteRangeMapping__generate(
     source_id: i32,
     already_bundled: bool,
 ) {
-    // SAFETY: thread_map() returns a pointer into this thread's owned Box<HashMap>;
-    // valid for the lifetime of the thread, and we are the only mutable accessor on
-    // this thread for the duration of this call.
-    let map = unsafe { &mut *thread_map() };
+    removable_body_behind_value!(CodeCoverage, {
+        MAP.with_borrow_mut(|map| {
+            find_or_insert(
+                map,
+                str_,
+                source_contents_str,
+                Some(source_id),
+                already_bundled,
+            );
+        });
+    })
+}
 
+/// The entry of the file with that text, which JSC knows under `source_id` too.
+fn find_or_insert<'a>(
+    map: &'a mut ByteRangeMappingHashMap,
+    str_: &bun_core::String,
+    source_contents_str: &bun_core::String,
+    source_id: Option<i32>,
+    already_bundled: bool,
+) -> &'a mut ByteRangeMapping {
     let source_url = str_.clone().into_utf8();
     let hash = bun_wyhash::hash(source_url.slice());
     let source_contents = source_contents_str.to_utf8();
@@ -1042,22 +1334,24 @@ extern "C" fn ByteRangeMapping__generate(
     if let Some(existing) = map.get_mut(&hash)
         && existing.source_hash == source_hash
     {
-        existing.source_ids.push(source_id);
-        return;
+        existing.source_ids.extend(source_id);
+        return existing;
     }
 
-    let mut new_value =
-        ByteRangeMapping::compute(source_contents_str, source_hash, source_id, source_url);
+    let mut new_value = ByteRangeMapping::compute(source_contents_str, source_hash, 0, source_url);
+    new_value.source_ids.clear();
+    new_value.source_ids.extend(source_id);
     // `node:inspector` turns the profiler on too. Nothing is marked for it.
     if bun_jsc::VirtualMachine::VirtualMachine::get()
-        .as_mut()
         .transpiler
+        .get()
         .options
         .code_coverage
     {
         new_value.set_object_braces_executable(source_contents.slice(), already_bundled);
     }
     map.insert(hash, new_value);
+    map.get_mut(&hash).unwrap()
 }
 
 /// For a provider that wraps another one. `module._compile()` wraps a text of its own.
@@ -1067,25 +1361,29 @@ extern "C" fn ByteRangeMapping__addSourceID(
     source_contents: &bun_core::String,
     source_id: i32,
 ) {
-    let Some(mut this) = find(source_url) else {
+    // `node:inspector` turns the profiler on too.
+    if is_removed(Feature::CodeCoverage) {
         return;
-    };
-    // SAFETY: pointer into the thread-local map, valid for this call.
-    let this = unsafe { this.as_mut() };
-    if this.source_hash == bun_wyhash::hash(source_contents.to_utf8().slice()) {
-        this.source_ids.push(source_id);
     }
+    removable_body_behind_value!(CodeCoverage, {
+        MAP.with_borrow_mut(|map| {
+            if let Some(this) = find(map, source_url)
+                && this.source_hash == bun_wyhash::hash(source_contents.to_utf8().slice())
+            {
+                this.source_ids.push(source_id);
+            }
+        });
+    })
 }
 
-fn find(path: &bun_core::String) -> Option<NonNull<ByteRangeMapping>> {
-    let slice = path.to_utf8();
-
-    let map_ptr = thread_map_opt()?;
-    // SAFETY: map_ptr points into this thread's owned Box; valid until thread exit.
-    let map = unsafe { &mut *map_ptr.as_ptr() };
-    let hash = bun_wyhash::hash(slice.slice());
-    let entry = map.get_mut(&hash)?;
-    Some(NonNull::from(entry))
+fn find<'a>(
+    map: &'a mut ByteRangeMappingHashMap,
+    path: &bun_core::String,
+) -> Option<&'a mut ByteRangeMapping> {
+    if map.is_empty() {
+        return None;
+    }
+    map.get_mut(&bun_wyhash::hash(path.to_utf8().slice()))
 }
 
 /// The table row of `source_url`. `undefined`: nothing compiled yet. `null`: not instrumented.
@@ -1095,35 +1393,26 @@ extern "C" fn ByteRangeMapping__findExecutedLines(
     source_url: &bun_core::String,
     ignore_sourcemap: bool,
 ) -> JSValue {
-    let Some(this_ptr) = find(source_url) else {
-        return JSValue::NULL;
-    };
-    // SAFETY: pointer into the thread-local map, valid for this call.
-    let this = unsafe { &*this_ptr.as_ptr() };
-
-    let Some(report) = Report::generate(global_this, this, ignore_sourcemap) else {
-        return JSValue::UNDEFINED;
-    };
-
-    let thresholds = Fraction::default();
-
-    // std.Io.Writer.Allocating → Vec<u8> byte buffer (bun_io::Write target).
     let mut buf: Vec<u8> = Vec::new();
-
-    if text::write_format::<false>(
-        &report,
-        source_url.utf8_byte_length(),
-        &report.fraction(&thresholds),
-        &thresholds,
-        b"",
-        &mut buf,
-    )
-    .is_err()
-    {
-        return global_this.throw_out_of_memory_value();
+    let written = MAP.with_borrow_mut(|map| {
+        let this = find(map, source_url).ok_or(JSValue::NULL)?;
+        let report =
+            Report::generate(global_this, this, ignore_sourcemap).ok_or(JSValue::UNDEFINED)?;
+        let thresholds = Fraction::default();
+        Ok(text::write_format::<false>(
+            &report,
+            source_url.utf8_byte_length(),
+            &report.fraction(&thresholds),
+            &thresholds,
+            b"",
+            &mut buf,
+        ))
+    });
+    match written {
+        Ok(Ok(())) => {}
+        Ok(Err(_)) => return global_this.throw_out_of_memory_value(),
+        Err(no_row) => return no_row,
     }
-
-    // flush is a no-op for Vec<u8> writer.
 
     let Ok(v) = bun_string_jsc::create_utf8_for_js(global_this, &buf) else {
         return JSValue::ZERO;
@@ -1144,3 +1433,4 @@ pub struct ByteRange {
     pub start: u32,
     pub end: u32,
 }
+bun_sort::number_key! { ByteRange: (u32, u32), |it| (it.start, it.end); }

@@ -1,3 +1,4 @@
+use bun_sort::SortByNumber;
 use core::ops::Range;
 
 use crate::error::TrimInternalError;
@@ -29,6 +30,17 @@ struct PlannedRemoval {
     dead_names: Vec<u32>,
 }
 
+/// What `remove_items` would return. Changes nothing.
+pub(crate) fn find_dead_ranges(
+    package: &[u8],
+    removed_items: &[Range<u32>],
+    tombstoned_items: &[Range<u32>],
+) -> Result<Vec<Range<u32>>, TrimInternalError> {
+    let removal = plan_removal(package, removed_items, tombstoned_items)
+        .ok_or(TrimInternalError::MalformedIcuData)?;
+    Ok(removal.dead_ranges)
+}
+
 /// Returns the byte ranges of `package` that nothing refers to any more: ascending, disjoint, adjacent ones merged, offsets from the first byte of `package`.
 pub(crate) fn remove_items(
     package: &mut [u8],
@@ -56,7 +68,7 @@ fn plan_removal(
     let tombstoned_spans = merge_adjacent(tombstoned_items.iter().cloned());
     let (tombstones, mut dead_ranges) = table.find_tombstones(package, &tombstoned_spans)?;
     dead_ranges.extend(table.find_dead_ranges(package, &removed_spans)?);
-    dead_ranges.sort_unstable_by_key(|range| range.start);
+    dead_ranges.sort_by_number(|range| range.start);
     let dead_names = table.find_dead_names(package, &removed_spans)?;
     Some(PlannedRemoval {
         table,

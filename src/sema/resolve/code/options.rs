@@ -20,12 +20,19 @@ pub struct CodeOptions {
     pub node_paths: Vec<Vec<u8>>,
     pub tsconfig_override: Option<Vec<u8>>,
     pub transpiles_by_working_directory: bool,
+    pub allows_es_module_mark: bool,
     pub jsx: JsxSettings,
     pub forced_jsx_development: Option<bool>,
-    pub max_computed_candidates: u32,
+    pub mocks_any_file: bool,
+    pub follows_paths_to_functions_of_other_files: bool,
+    pub builds_executable: bool,
+    pub entry_points_that_run_first: Vec<Vec<u8>>,
+    pub ignores_declared_side_effects: bool,
+    pub looks_for_type_errors: bool,
+    /// `bun check --aot`: also reports type errors in the TypeScript sources of dependencies.
+    pub checks_dependency_sources: bool,
 }
 
-/// The condition of `exports` and `imports` that names what `--aot` compiles.
 pub const AOT_CONDITION: &[u8] = b"aot";
 
 fn byte_strings(texts: &[&str]) -> Vec<Vec<u8>> {
@@ -50,7 +57,7 @@ impl CodeOptions {
     pub fn bun_run(working_directory: &[u8]) -> CodeOptions {
         let mut options = CodeOptions {
             working_directory: working_directory.to_vec(),
-            conditions: byte_strings(&["bun", "node", "node-addons"]),
+            conditions: byte_strings(&["bun", "node", "module-sync", "node-addons"]),
             custom_conditions: Vec::new(),
             prefers_module_field: false,
             extension_orders: ExtensionOrders::bun_run(),
@@ -58,9 +65,16 @@ impl CodeOptions {
             node_paths: Vec::new(),
             tsconfig_override: None,
             transpiles_by_working_directory: false,
+            allows_es_module_mark: false,
             jsx: JsxSettings::default(),
             forced_jsx_development: None,
-            max_computed_candidates: 1024,
+            mocks_any_file: false,
+            follows_paths_to_functions_of_other_files: false,
+            builds_executable: false,
+            entry_points_that_run_first: Vec::new(),
+            ignores_declared_side_effects: false,
+            looks_for_type_errors: false,
+            checks_dependency_sources: false,
         };
         options.add_custom_condition(AOT_CONDITION);
         options
@@ -164,7 +178,14 @@ mod tests {
         let mut without_aot = options.clone();
         without_aot.remove_condition(AOT_CONDITION);
         for kind in [EntryPoint, Import, Require] {
-            for condition in ["default", "bun", "node", "node-addons", "aot"] {
+            for condition in [
+                "default",
+                "bun",
+                "node",
+                "module-sync",
+                "node-addons",
+                "aot",
+            ] {
                 assert!(is_match(&options, condition, kind), "{condition}");
             }
             for condition in ["browser", "module", "types"] {
@@ -181,14 +202,9 @@ mod tests {
         for condition in ["worker", "bun", "worker"] {
             options.add_custom_condition(condition.as_bytes());
         }
-        let all = byte_strings(&["bun", "node", "node-addons", "aot", "worker"]);
+        let all = byte_strings(&["bun", "node", "module-sync", "node-addons", "aot", "worker"]);
         assert_eq!(options.conditions, all);
         let custom = byte_strings(&["aot", "worker", "bun"]);
         assert_eq!(options.custom_conditions, custom);
-    }
-
-    #[test]
-    fn computed_specifiers_have_a_limit() {
-        assert!(CodeOptions::bun_run(b"/p").max_computed_candidates > 0);
     }
 }

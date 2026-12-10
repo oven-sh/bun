@@ -89,13 +89,6 @@ impl Meta {
         self.has_install_script == HasInstallScript::Old
     }
 
-    // The only concrete builder type used in install is the lockfile
-    // `StringBuilder`, so take it directly instead of a placeholder trait that
-    // nothing implements.
-    pub(crate) fn count(&self, buf: &[u8], builder: &mut LockfileStringBuilder<'_>) {
-        builder.count(self.man_dir.slice(buf));
-    }
-
     pub(crate) fn init() -> Meta {
         Meta::default()
     }

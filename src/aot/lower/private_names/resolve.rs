@@ -16,7 +16,7 @@ impl FileLowering<'_, '_, '_, '_> {
             let own = layouts::own_fields(self, layout);
             let field = match declared.members {
                 PrivateMembers::Field(_) | PrivateMembers::AutoAccessor(_) => {
-                    own.find(layouts::private_key(self, layout, declared.name))
+                    own.find(layouts::private_key(self, layout, name))
                 }
                 PrivateMembers::Method(_) | PrivateMembers::Accessor { .. } => own.brand(),
             };
@@ -46,6 +46,7 @@ impl FileLowering<'_, '_, '_, '_> {
             class,
             member,
             holder,
+            written: None,
         }
     }
 }

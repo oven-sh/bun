@@ -5,6 +5,7 @@ use super::canonical::{
 use super::find::FindInput;
 use super::published::PUBLISHED_FUNCTIONS;
 use super::{PublishedFunction, Reference, Shape};
+use crate::builtins::ResolvedBuiltins;
 use bun_sema::atom::{Atom, Interner};
 use bun_sema::bind::{BindOptions, RuntimeBindOptions};
 use bun_sema::file_analysis::{FileInputs, analyze_file};
@@ -15,13 +16,18 @@ use bun_sema::module_format::DeclaredModuleType;
 use bun_sema::session::Session;
 use bun_sema::util::{FxHashMap, FxHashSet};
 use bun_sema_parser::{CompileParseOptions, parse_for_compile};
+use bun_sort::SharedSort;
+use bun_threading::Guarded;
 use std::borrow::Cow;
-use std::sync::OnceLock;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
 const MAX_PUBLISHED_BYTES: usize = 1 << 16;
 
+/// The number of parameters, the number of statements, the kind, and what it begins with.
 pub(super) type Signature = [u8; 4];
 
+#[derive(Clone)]
 pub(super) struct TableEntry {
     pub(super) shape: Shape,
     pub(super) references: Box<[Reference]>,
@@ -30,19 +36,77 @@ pub(super) struct TableEntry {
 #[derive(Default)]
 pub(super) struct Table {
     pub(super) entries: FxHashMap<Box<[u8]>, TableEntry>,
-    pub(super) signatures: FxHashSet<Signature>,
+    signatures: FxHashSet<Signature>,
     pub(super) max_bytes: usize,
+    /// The keys of `entries`, in ascending order.
+    pub(super) functions: Vec<Box<[u8]>>,
+}
+
+/// The signatures of the published functions, each with whether a function of the program has it too.
+pub(super) struct Signatures(FxHashMap<Signature, AtomicBool>);
+
+impl Signatures {
+    pub(super) fn of_published_functions() -> Signatures {
+        let published = PUBLISHED_FUNCTIONS.iter();
+        Signatures(
+            published
+                .map(|it| (it.signature, AtomicBool::new(false)))
+                .collect(),
+        )
+    }
+
+    /// Says that a function of the program has `signature`. True if a published function has it.
+    pub(super) fn note(&self, signature: Signature) -> bool {
+        let is_noted = self.0.get(&signature);
+        is_noted.inspect(|it| it.store(true, Relaxed)).is_some()
+    }
+
+    fn is_noted(&self, signature: Signature) -> bool {
+        self.0.get(&signature).is_some_and(|it| it.load(Relaxed))
+    }
 }
 
 impl Table {
-    pub(super) fn get() -> &'static Table {
-        static TABLE: OnceLock<Table> = OnceLock::new();
-        TABLE.get_or_init(|| Table::read(PUBLISHED_FUNCTIONS).0)
+    /// The published functions that a function of the program can be. There may be more: the table
+    /// for the application also serves for the library.
+    pub(super) fn get(signatures: &Signatures) -> Arc<Table> {
+        static NEWEST: Guarded<Option<Arc<Table>>> = Guarded::new(None);
+        let known = NEWEST.lock().clone().unwrap_or_default();
+        let is_missing = |signature: Signature| {
+            signatures.is_noted(signature) && !known.signatures.contains(&signature)
+        };
+        if !PUBLISHED_FUNCTIONS
+            .iter()
+            .any(|function| is_missing(function.signature))
+        {
+            return known;
+        }
+        let (mut table, _) = Table::read(&is_missing);
+        table.add(&known);
+        let table = Arc::new(table);
+        *NEWEST.lock() = Some(Arc::clone(&table));
+        table
     }
 
-    pub(super) fn read(published: &[PublishedFunction]) -> (Table, Vec<usize>) {
+    fn add(&mut self, other: &Table) {
+        self.signatures.extend(&other.signatures);
+        self.max_bytes = self.max_bytes.max(other.max_bytes);
+        let entries = other.entries.iter();
+        (self.entries).extend(entries.map(|(bytes, entry)| (bytes.clone(), entry.clone())));
+        self.functions = self.entries.keys().cloned().collect();
+        self.functions.shared_sort();
+    }
+
+    /// Reads the published functions whose signature `is_wanted`, and also returns those of them
+    /// that can't be used.
+    pub(super) fn read(is_wanted: &dyn Fn(Signature) -> bool) -> (Table, Vec<usize>) {
+        let published: Vec<(usize, &PublishedFunction)> = PUBLISHED_FUNCTIONS
+            .iter()
+            .enumerate()
+            .filter(|(_, function)| is_wanted(function.signature))
+            .collect();
         let mut source = String::new();
-        for function in published {
+        for (_, function) in &published {
             source.push_str("var published = ");
             source.push_str(function.text);
             source.push_str(";\n");
@@ -52,11 +116,9 @@ impl Table {
             let mut table = Table::default();
             let mut rejected = Vec::new();
             if hir.has_errors || hir.has_parse_diagnostics || hir.body.len() != published.len() {
-                return (table, (0..published.len()).collect());
+                return (table, published.iter().map(|it| it.0).collect());
             }
-            for (index, (function, statement)) in
-                published.iter().zip(hir.ids(hir.body)).enumerate()
-            {
+            for (&(index, function), statement) in published.iter().zip(hir.ids(hir.body)) {
                 let names: Vec<Atom> = function
                     .references
                     .iter()
@@ -66,11 +128,13 @@ impl Table {
                     file,
                     max_bytes: MAX_PUBLISHED_BYTES,
                     is_outer_name: &|name| names.contains(&name),
+                    known: None,
                 };
-                let root = find_published_function(hir, statement);
-                let canonical =
-                    root.and_then(|root| Some((root, canonical_function(&input, root)?)));
-                let Some((root, canonical)) = canonical else {
+                table.signatures.insert(function.signature);
+                let canonical = find_published_function(hir, statement)
+                    .filter(|&root| signature_of(hir, root) == function.signature)
+                    .and_then(|root| canonical_function(&input, root));
+                let Some(canonical) = canonical else {
                     rejected.push(index);
                     continue;
                 };
@@ -92,7 +156,6 @@ impl Table {
                     continue;
                 };
                 table.max_bytes = table.max_bytes.max(canonical.bytes.len());
-                table.signatures.insert(signature_of(hir, root));
                 let entry = TableEntry {
                     shape: function.shape,
                     references,
@@ -109,6 +172,8 @@ impl Table {
                     .entries
                     .insert(canonical.bytes.into_boxed_slice(), entry);
             }
+            table.functions = table.entries.keys().cloned().collect();
+            table.functions.shared_sort();
             (table, rejected)
         })
     }
@@ -128,7 +193,8 @@ pub(super) fn analyze<R>(
         experimental_decorators: false,
         every_file_is_a_module: false,
         reads_jsdoc: false,
-        keeps_function_directives: false,
+        accepts_legacy_octal: false,
+        ignores_pure_comments: false,
     };
     let mut hir = parse_for_compile(arena, &parse_options, source.as_bytes(), &atoms);
     hir.text = Cow::Borrowed(source.as_bytes());
@@ -137,8 +203,10 @@ pub(super) fn analyze<R>(
         runtime: Some(RuntimeBindOptions {
             jsx_factory_root: None,
             jsx_fragment_root: None,
+            jsx_paths: [None; 2],
             emits_decorator_metadata: false,
             hoists_top_level_variables: false,
+            object_prototype_takes_names: false,
         }),
         ..BindOptions::default()
     };
@@ -151,14 +219,19 @@ pub(super) fn analyze<R>(
         is_library: false,
         host_values: &[],
         jsx: JsxMode::Classic,
+        own_name: b"",
     };
     let (bound, analysis) = analyze_file(&mut hir, bind_options, &fold, file, &atoms, arena);
+    let builtins = ResolvedBuiltins::default();
     then(&FindInput {
         atoms: &atoms,
         hir: &hir,
         bound: &bound,
+        analysis: &analysis,
         decisions: &analysis.decisions,
+        builtins: &builtins,
         module_format: analysis.module_format,
+        names_added_to_builtins: &[],
         is_held_early: &|| true,
     })
 }

@@ -13,7 +13,7 @@ export const highlightJavaScript = (code: string) => fmtBinding(code, "highlight
 export const highlightJavaScriptRedacted = (code: string) => fmtBinding(code, "highlight-javascript-redacted");
 export const escapePowershell = (code: string) => fmtBinding(code, "escape-powershell");
 
-export const canonicalizeIP = $bindgen("cares_jsc.bind.ts", "canonicalizeIP");
+export const canonicalizeIP = $bindgen("answer_jsc.bind.ts", "canonicalizeIP");
 
 // Process-wide additions to the public keys no certificate chain may hold (blocked_spkis.cpp). `hash` is the SHA-256 of
 // a DER SubjectPublicKeyInfo.
@@ -23,6 +23,22 @@ export const addBlockedSPKIForTesting: (hash: ArrayBufferView) => void = $newCpp
   1,
 );
 export const clearBlockedSPKIsForTesting: () => void = $newCppFunction("NodeTLS.cpp", "clearBlockedSPKIsForTesting", 0);
+
+/** Lays the one function that runs when the process exits, in front of the listeners of 'exit'. */
+export const runWhenProcessExits: (run: () => void) => void = $newCppFunction(
+  "BunProcess.cpp",
+  "jsFunctionRunWhenProcessExits",
+  1,
+);
+
+// This thread's BoringSSL error queue. An API that returns with entries on it makes the next unrelated failure that
+// reads the queue report them. `put` adds BN_R_BITS_TOO_SMALL; `take` empties it and returns its entries, oldest first.
+export const putBoringSSLErrorForTesting: () => void = $newCppFunction("NodeTLS.cpp", "putBoringSSLErrorForTesting", 0);
+export const takeBoringSSLErrorQueueForTesting: () => string[] = $newCppFunction(
+  "NodeTLS.cpp",
+  "takeBoringSSLErrorQueueForTesting",
+  0,
+);
 
 // Runtime-dispatched SIMD xxHash3 kernel (src/jsc/bindings/xxhash3.cpp), driven
 // directly so tests can exercise the Highway path independent of Bun.hash.
@@ -38,7 +54,9 @@ export const xxHash3ForTesting: (view: ArrayBufferView, seed?: number | bigint) 
 // not found), a count, or for memmem/memrmem the offset with -1 = not found.
 // scannerRunStops fills `arg` with its three bitmaps and returns 0. lineStarts
 // fills `arg` with uint32 offsets and returns how many. oddBlocks fills `arg`
-// with uint64 words and returns 0.
+// with uint64 words and returns 0, and so does byteBits, for `byte`.
+// byteSetPrefixLength takes a set of 32 bytes.
+// Those for zstd are only there on x64, and return 1 or 0.
 export const highwayStringsForTesting: (
   op:
     | "indexOfChar"
@@ -59,9 +77,15 @@ export const highwayStringsForTesting: (
     | "memrmem16"
     | "scannerRunStops"
     | "lineStarts"
-    | "oddBlocks",
+    | "oddBlocks"
+    | "byteBits"
+    | "byteSetPrefixLength"
+    | "zstdIsQuicker"
+    | "zstdCountBytes"
+    | "zstdWriteCodes",
   haystack: Uint8Array,
   arg: number | Uint8Array,
+  byte?: number,
 ) => number = $newCppFunction("highway_strings_testing.cpp", "Bun__highwayStringsForTesting", 3);
 
 export const SQL = $cpp("JSSQLStatement.cpp", "createJSSQLStatementConstructor");
@@ -223,6 +247,14 @@ export const frameworkRouterInternals = {
   FrameworkRouter: $bindgen("filesystem_router.bind.ts", "FrameworkFileSystemRouter"),
 };
 
+export const declaredResults = {
+  declaredAsString: $bindgen("declared_results_testing.bind.ts", "declaredAsString") as (value: unknown) => string,
+  holdsResultsToDeclaredTypes: $bindgen(
+    "declared_results_testing.bind.ts",
+    "holdsResultsToDeclaredTypes",
+  ) as () => boolean,
+};
+
 // Only in a build with assertions: `isCompiled` in scripts/build/codegen.ts.
 export const bindgen = $bindgen("bindgen_test.bind.ts", "add") && {
   add: $bindgen("bindgen_test.bind.ts", "add"),
@@ -270,7 +302,10 @@ export const bindgen = $bindgen("bindgen_test.bind.ts", "add") && {
   TestError: $bindgen("bindgen_test.bind.ts", "TestError"),
   TestReadOnly: $bindgen("bindgen_test.bind.ts", "TestReadOnly"),
   TestMemberFunctions: $bindgen("bindgen_test.bind.ts", "TestMemberFunctions"),
+  exerciseNative: $bindgen("bindgen_test.bind.ts", "exerciseNative"),
   TestBoundThis: $bindgen("bindgen_test.bind.ts", "TestBoundThis"),
+  TestProtoCaller: $bindgen("bindgen_test.bind.ts", "TestProtoCaller"),
+  TestCallable: $bindgen("bindgen_test.bind.ts", "TestCallable"),
   TestNonFinal: $bindgen("bindgen_test.bind.ts", "TestNonFinal"),
   TestShape: $bindgen("bindgen_test.bind.ts", "TestShape"),
   TestSquare: $bindgen("bindgen_test.bind.ts", "TestSquare"),
@@ -279,6 +314,20 @@ export const bindgen = $bindgen("bindgen_test.bind.ts", "add") && {
   makeSquareWrapper: $bindgen("bindgen_test.bind.ts", "makeSquareWrapper"),
   shapeFromJS: $bindgen("bindgen_test.bind.ts", "shapeFromJS"),
   droppedShapes: $bindgen("bindgen_test.bind.ts", "droppedShapes"),
+  looseLocalEcho: $bindgen("bindgen_test.bind.ts", "looseLocalEcho"),
+  usvLocalEcho: $bindgen("bindgen_test.bind.ts", "usvLocalEcho"),
+  isSameAtom: $bindgen("bindgen_test.bind.ts", "isSameAtom"),
+  isBlue: $bindgen("bindgen_test.bind.ts", "isBlue"),
+  TestAnimal: $bindgen("bindgen_test.bind.ts", "TestAnimal"),
+  TestDog: $bindgen("bindgen_test.bind.ts", "TestDog"),
+  makeDog: $bindgen("bindgen_test.bind.ts", "makeDog"),
+  tricksOf: $bindgen("bindgen_test.bind.ts", "tricksOf"),
+  droppedAnimals: $bindgen("bindgen_test.bind.ts", "droppedAnimals"),
+  privateOptions: $bindgen("bindgen_test.bind.ts", "privateOptions"),
+  clampedInteger: $bindgen("bindgen_test.bind.ts", "clampedInteger"),
+  finiteDouble: $bindgen("bindgen_test.bind.ts", "finiteDouble"),
+  looseFiniteDouble: $bindgen("bindgen_test.bind.ts", "looseFiniteDouble"),
+  privateOptionsFromBuiltin: () => $bindgen("bindgen_test.bind.ts", "privateOptions")({ $kResistStopPropagation: 1 }),
   TestNote: $bindgen("bindgen_test.bind.ts", "TestNote"),
   TestRefCountedNote: $bindgen("bindgen_test.bind.ts", "TestRefCountedNote"),
   isNoteFromJSDirect: $bindgen("bindgen_test.bind.ts", "isNoteFromJSDirect"),
@@ -359,8 +408,7 @@ export const isolatedModuleCacheSourceType: (specifier: string) => string | null
 export const Dequeue = require("internal/fifo");
 
 // node lib/internal/util.js normalizeEncoding: nullish and '' mean utf8, and
-// non-strings are undefined; Bun's Rust binding does not fold 'utf-16le',
-// so the node edge cases are handled here.
+// non-strings are undefined; the node edge cases are handled here.
 const rustNormalizeEncoding: (encoding: string) => string | undefined = $bindgen(
   "node_util_binding.bind.ts",
   "normalizeEncoding",
@@ -370,7 +418,6 @@ function nodeNormalizeEncoding(enc: unknown) {
   if (enc == null) return "utf8";
   if (typeof enc !== "string") return undefined;
   const lower = enc.toLowerCase();
-  if (lower === "utf-16le") return "utf16le";
   // The Rust map also accepts Buffer-only names node's normalizeEncoding rejects.
   if (lower === "buffer" || lower === "utf16-le") return undefined;
   return rustNormalizeEncoding(enc);
@@ -601,9 +648,14 @@ export const exposedInternals = {
   // Node's internal/fixed_queue module IS the FixedQueue class.
   "internal/fixed_queue": require("internal/fixed_queue").FixedQueue,
   "internal/assert/myers_diff": require("internal/assert/myers_diff"),
-  // Bun's internal/errors only carries aggregateTwoErrors; the ERR_* hierarchy
-  // is native, not a JS `codes` table, so nothing else is exposed here.
-  "internal/errors": require("internal/errors"),
+  // Bun's internal/errors only carries aggregateTwoErrors, and DNSException is in
+  // internal/dns; the ERR_* hierarchy is native, not a JS `codes` table.
+  "internal/errors": {
+    ...require("internal/errors"),
+    get DNSException() {
+      return require("internal/dns").DNSException;
+    },
+  },
   // normalizeEncoding wraps the same Rust binding node:crypto and the
   // webstream adapters call; the rest are node's own JS helpers, ported
   // verbatim from lib/internal/util.js where Bun has no native equivalent.
@@ -736,10 +788,10 @@ export function storedOutgoingHeaders(message: any): Record<string, [string, unk
 }
 
 /**
- * The syscalls instrumented in bsd.c, plus non-syscall hooks whose failure
+ * The syscalls instrumented in bsd.cpp, plus non-syscall hooks whose failure
  * paths are otherwise unreachable without injection ("ssl_loop_buffer",
- * "poll_start", "session_buffer", "ssl_write"; see fault_inject.h for the per-hook
- * description). Arming anything else is rejected.
+ * "poll_start", "session_buffer", "ssl_write", "byte_stream_buffer"; see fault_inject.h for the
+ * per-hook description). Arming anything else is rejected.
  */
 export type SocketFaultSyscall =
   | "recv"
@@ -752,7 +804,8 @@ export type SocketFaultSyscall =
   | "ssl_loop_buffer"
   | "poll_start"
   | "session_buffer"
-  | "ssl_write";
+  | "ssl_write"
+  | "byte_stream_buffer";
 
 export type SocketFaultRule = {
   syscall: SocketFaultSyscall;
@@ -772,6 +825,9 @@ export type SocketFaultRule = {
     | "EINVAL"
     | "ENETUNREACH"
     | "EHOSTUNREACH"
+    | "EPROTOTYPE"
+    | "EMFILE"
+    | "EPERM"
     | number;
   /** clamp recv/send length to this many bytes; required and > 0 when action === "short" */
   bytes?: number;
@@ -779,7 +835,7 @@ export type SocketFaultRule = {
   after?: number;
   /** fire this many times then disarm; -1 = forever. Default 1. */
   repeat?: number;
-  /** match only this fd; -1 (default) = any. Rejected for "ssl_loop_buffer" and "session_buffer", which have no fd. */
+  /** match only this fd; -1 (default) = any. Rejected for the buffers, which have no fd. */
   fd?: number;
 };
 
@@ -792,13 +848,17 @@ export const socketFaultInjection = {
   clear: $bindgen("socket_body.bind.ts", "clearSocketFaults"),
 };
 
+/** Runs the uSockets timeout sweep of this thread's loop `count` times. The loop runs one every 4 seconds. */
+export const sweepSocketTimers = $bindgen("socket_body.bind.ts", "sweepSocketTimers");
+export const fakeLibraryTimers = $bindgen("FakeTimers.bind.ts", "fakeLibraryTimers");
+
 export const namedPipeInternals = {
   /**
    * Live native contexts behind sockets over Windows named pipes: one per
    * connecting or connected `Bun.connect({ unix: "\\\\.\\pipe\\..." })` socket and
    * one per accepted pipe client. Always 0 on other platforms.
    */
-  liveCount: $bindgen("socket_body.bind.ts", "namedPipeContextLiveCount"),
+  liveCount: $bindgen("socket_body.bind.ts", "namedPipeLiveCount"),
 };
 
 export const duplexTLSInternals = {
@@ -807,7 +867,7 @@ export const duplexTLSInternals = {
    * (`tls.connect({ socket: duplex })`, `new tls.TLSSocket(duplex)`): one per
    * socket, until the task that frees it after the close has run.
    */
-  liveCount: $bindgen("socket_body.bind.ts", "duplexUpgradeContextLiveCount"),
+  liveCount: $bindgen("socket_body.bind.ts", "upgradedDuplexLiveCount"),
 };
 type SerializationContext = "worker" | "window" | "postMessage" | "default";
 export const structuredCloneAdvanced: (
@@ -816,7 +876,7 @@ export const structuredCloneAdvanced: (
   forTransfer: boolean,
   forStorage: boolean,
   serializationContext: SerializationContext,
-) => any = $newCppFunction("StructuredClone.cpp", "jsFunctionStructuredCloneAdvanced", 5);
+) => any = $bindgen("StructuredClone.bind.ts", "structuredCloneAdvanced");
 
 export const isASANEnabled: () => boolean = $newCppFunction("InternalForTesting.cpp", "jsFunction_isASANEnabled", 0);
 
@@ -848,7 +908,7 @@ export const describeRejectedValuesWithoutScript: () => void = $newCppFunction(
   0,
 );
 
-/** Where the compiler's table of built-ins and this realm disagree, one message each. Empty: they agree, or this Bun has no compiler. */
+/** Where the compiler's table of built-ins and this realm disagree, one message each. Empty: they agree. */
 export const aotBuiltinMismatches: () => string[] = $newCppFunction(
   "InternalForTesting.cpp",
   "jsFunction_aotBuiltinMismatches",
@@ -894,6 +954,12 @@ export const privateGlobalFunctions: Record<string, (...operands: any[]) => unkn
 export const builtinFeatureUses: () => import("../../scripts/build/trim/types.ts").BuiltinEntry[] = $newCppFunction(
   "InternalForTesting.cpp",
   "jsFunction_builtinFeatureUses",
+  0,
+);
+/** In an executable compiled ahead of time: asks for every module of the library that the image holds, once. The path of each, and behind a blank what asking for it threw. */
+export const aotRunEveryLibraryModule: () => string[] = $newCppFunction(
+  "InternalForTesting.cpp",
+  "jsFunction_aotRunEveryLibraryModule",
   0,
 );
 /** The engine's `NameClass` of a property name, by the enumerator's name. */
@@ -958,21 +1024,22 @@ export const getEventLoopStats: () => {
   activeTasks: number;
   tasks: number;
   immediateTasks: number;
-  concurrentTasksEmpty: boolean;
   concurrentRef: number;
   numPolls: number;
   loopActive: boolean;
   eventLoopAlive: boolean;
-  /** usockets/libuv loop iterations so far (us_internal_loop_pre count). */
+  /** usockets loop iterations so far (us_internal_loop_pre count). */
   iteration: number;
+  /** The sockets the usockets timeout sweep runs for. Its timer is armed while this isn't 0. */
+  sweepTimerCount: number;
+  /** When the next sweep is due, in ns of the monotonic clock, or -1 while the timer is off. */
+  sweepDeadline: number;
 } = $bindgen("event_loop.bind.ts", "getActiveTasks");
 
 export const hostedGitInfo = {
   parseUrl: $bindgen("hosted_git_info_jsc.bind.ts", "parseUrl"),
   fromUrl: $bindgen("hosted_git_info_jsc.bind.ts", "fromUrl"),
 };
-
-export const translateUVErrorToE = $bindgen("error_jsc.bind.ts", "translateUVErrorToE");
 
 export const translateNtStatusToE = $bindgen("error_jsc.bind.ts", "translateNtStatusToE");
 
@@ -1023,6 +1090,8 @@ export const proxyInternals = {
   noProxyMatches: $bindgen("proxy_testing.bind.ts", "noProxyMatches"),
   /** The proxy an environment of exactly `env` selects for `url`, or null. */
   proxyFor: (env: Record<string, string>, url: string) => proxyFor(Object.entries(env).flat(), url),
+  /** How many CONNECT tunnels fetch() has open or pooled. */
+  tunnelLiveCount: $bindgen("proxy_testing.bind.ts", "tunnelLiveCount"),
   /** What the HTTP client's URL parser makes of `href`. */
   parseURL: $bindgen("proxy_testing.bind.ts", "parseURL") as (href: string) => {
     username: string;
@@ -1049,6 +1118,13 @@ export const byteStreamInternals = {
 export const internalModulesLoadedFromBytecode: () => number = $newCppFunction(
   "InternalModuleRegistry.cpp",
   "jsInternalModulesLoadedFromBytecode",
+  0,
+);
+
+// How many times this process parsed the source of an internal module (node:fs etc.).
+export const internalModulesCompiledFromSource: () => number = $newCppFunction(
+  "InternalModuleRegistry.cpp",
+  "jsInternalModulesCompiledFromSource",
   0,
 );
 

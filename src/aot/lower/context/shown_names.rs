@@ -1,25 +1,32 @@
+use bun_sort::SortByNumber;
 use std::iter::successors;
+use std::mem::take;
 
-use bun_builtin_sources::BundledName;
 use bun_sema::atom::{Atom, known};
-use bun_sema::bind::{Binding, Bound, ScopeId, ScopeKind, SymbolId};
-use bun_sema::hir::File;
+use bun_sema::bind::{
+    Binding, Bound, Decl, FunctionFlags, Parent, PrivateNameId, ScopeId, ScopeKind, SymbolId,
+};
+use bun_sema::fold::{TreeNode, push_children};
+use bun_sema::hir::{ExprId, ExprKind, File, PropKey, PropKind};
+use bun_sema::program::FileId;
+use bun_sema::program::Sym;
 use rustc_hash::FxHashMap;
+use smallvec::SmallVec;
 
 use super::{FileLowering, LoweringOptions, SourceKind};
 use crate::ir::StringId;
+use crate::load::test_runner_names::written_name_of_local;
+use crate::modules::ImportBinding;
 
-/// Under --minify-identifiers a binding that a bundle renames has a short name wherever its name is only shown: in `name` of a function, in a frame, in a message.
-/// An obfuscated executable shows no name of a function, and its source map takes those as they are written: only its messages have the short names.
 #[derive(Default)]
 pub(super) struct ShownNames {
     shortens_bindings: bool,
-    /// In order. A direct eval finds what they declare by what is written.
     scopes_around_evals: Vec<ScopeId>,
-    /// Those handed out so far. None: a function is shown by the name that is written.
-    short_function_names: Option<FxHashMap<SymbolId, StringId>>,
-    /// Of a module of Bun's own. In order of position.
-    bundled: &'static [BundledName],
+    short_binding_names: Vec<Option<StringId>>,
+    short_function_names: Option<FxHashMap<SymbolId, Option<StringId>>>,
+    symbols_of_copied_factories: Option<FxHashMap<u32, SymbolId>>,
+    pub(super) written_function_names: Vec<u8>,
+    pub(super) private_names: FxHashMap<(FileId, PrivateNameId), StringId>,
 }
 
 impl ShownNames {
@@ -28,39 +35,39 @@ impl ShownNames {
         source: SourceKind,
         hir: &File<'_>,
         bound: &Bound<'_>,
-        bundled: &'static [BundledName],
     ) -> ShownNames {
         let is_with = |kind| matches!(kind, ScopeKind::With(_));
         if !(options.minifies_identifiers || options.obfuscates)
             || source != SourceKind::Program
             || bound.scopes.iter().any(|scope| is_with(scope.kind))
         {
-            return ShownNames {
-                bundled,
-                ..ShownNames::default()
-            };
+            return ShownNames::default();
         }
         let parent_of = |&scope: &ScopeId| bound.runtime_parent_scope(hir, scope).some();
         let evals = bound.runtime.eval_scopes().iter();
         let mut scopes_around_evals: Vec<ScopeId> = evals
             .flat_map(|(_, eval)| successors(eval.scope.some(), parent_of))
             .collect();
-        scopes_around_evals.sort_unstable();
+        scopes_around_evals.sort_numbers();
         scopes_around_evals.dedup();
         ShownNames {
             shortens_bindings: true,
             scopes_around_evals,
+            short_binding_names: vec![None; FIRST_CHARACTERS.len()],
             short_function_names: options.minifies_identifiers.then(FxHashMap::default),
-            bundled,
+            ..ShownNames::default()
         }
     }
 }
+
+/// In front of the name that a minified build shows for a function, in the list of an obfuscated build, which shows none.
+pub(crate) const MARK_OF_MINIFIED_NAME: u8 = 1;
 
 const FIRST_CHARACTERS: &[u8; 54] = b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ_$";
 const LATER_CHARACTERS: &[u8; 64] =
     b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ_$0123456789";
 
-fn append_number(mut number: usize, text: &mut Vec<u8>) {
+pub(super) fn append_number(mut number: usize, text: &mut SmallVec<[u8; 24]>) {
     text.push(FIRST_CHARACTERS[number % FIRST_CHARACTERS.len()]);
     number /= FIRST_CHARACTERS.len();
     while number > 0 {
@@ -71,6 +78,45 @@ fn append_number(mut number: usize, text: &mut Vec<u8>) {
 }
 
 impl FileLowering<'_, '_, '_, '_> {
+    pub(in crate::lower) fn take_written_function_names(&mut self) -> Vec<u8> {
+        take(&mut self.shown_names.written_function_names)
+    }
+
+    pub(in crate::lower) fn add_written_function_names(&mut self, of_part: &[u8]) {
+        let listed = &mut self.shown_names.written_function_names;
+        listed.extend_from_slice(of_part);
+    }
+
+    pub(in crate::lower) fn list_written_name(&mut self, shown: &[u8], written: &[u8]) {
+        let listed = &mut self.shown_names.written_function_names;
+        for part in [shown, written] {
+            listed.extend_from_slice(part);
+            listed.push(0);
+        }
+    }
+
+    pub(in crate::lower) fn names_functions_by_keys(&self) -> bool {
+        !self.inputs.options.obfuscates || self.source != SourceKind::Program
+    }
+
+    /// The program evaluates a text as it is.
+    fn is_declared_in_known_evaluation(&self, symbol: SymbolId) -> bool {
+        let hir = self.hir;
+        if hir.known_evaluations.is_empty() {
+            return false;
+        }
+        let mut declarations = self.bound.symbol(symbol).decls.iter();
+        declarations.any(|&it| match it {
+            Decl::Var(pat) | Decl::Param(pat) | Decl::Require(pat) => {
+                hir.is_in_known_evaluation(hir[pat].pos)
+            }
+            Decl::Fn(function) => hir.is_in_known_evaluation(hir[function].start),
+            Decl::Class(class) => hir.is_in_known_evaluation(hir[class].start),
+            _ => false,
+        })
+    }
+
+    #[inline]
     fn find_shortened_symbol(&self, binding: Binding) -> Option<SymbolId> {
         let Binding::Symbol(symbol) = binding else {
             return None;
@@ -82,90 +128,187 @@ impl FileLowering<'_, '_, '_, '_> {
             && (names.scopes_around_evals.is_empty() || {
                 let scope = self.bound.symbol_scope(symbol);
                 scope.is_some() && names.scopes_around_evals.binary_search(&scope).is_err()
-            });
+            })
+            && !self.is_declared_in_known_evaluation(symbol);
         is_shortened.then_some(symbol)
     }
 
-    /// In a message. One of a few names, so that messages are alike as often as under the names of a bundle. None: the name is shown as it is written.
     pub(crate) fn short_binding_name(&mut self, binding: Binding) -> Option<StringId> {
-        let mut text = Vec::new();
-        self.append_short_binding_name(binding, &mut text)
-            .then(|| self.intern_bytes(&text))
+        let symbol = self.find_shortened_symbol(binding)?;
+        Some(self.intern_short_name(symbol))
+    }
+
+    fn intern_short_name(&mut self, symbol: SymbolId) -> StringId {
+        let number = symbol.idx() % FIRST_CHARACTERS.len();
+        if let Some(name) = self.shown_names.short_binding_names[number] {
+            return name;
+        }
+        let name = self.intern_bytes(&[FIRST_CHARACTERS[number]]);
+        self.shown_names.short_binding_names[number] = Some(name);
+        name
+    }
+
+    /// The name of a variable of another file, for the error where nothing has set it yet.
+    pub(crate) fn intern_name_of_variable(&mut self, variable: Sym, written: Atom) -> StringId {
+        match self.shown_names.shortens_bindings {
+            true => self.intern_short_name(variable.id),
+            false => self.intern_atom(written),
+        }
     }
 
     pub(crate) fn append_short_binding_name(&self, binding: Binding, text: &mut Vec<u8>) -> bool {
         let symbol = self.find_shortened_symbol(binding);
         if let Some(symbol) = symbol {
-            append_number(symbol.idx() % FIRST_CHARACTERS.len(), text);
+            text.push(FIRST_CHARACTERS[symbol.idx() % FIRST_CHARACTERS.len()]);
         }
         symbol.is_some()
     }
 
-    fn find_bundled_name(&self, position: u32) -> Option<&'static BundledName> {
-        let names = self.shown_names.bundled;
-        let found = names.binary_search_by_key(&position, |name| name.position);
-        Some(&names[found.ok()?])
-    }
-
-    /// Of a function or a class that has its name from the identifier at `position`. None: the name is what is written.
-    pub(crate) fn shown_function_name(
-        &mut self,
-        binding: Binding,
-        position: u32,
-    ) -> Option<StringId> {
-        match self.find_bundled_name(position) {
-            Some(BundledName { name, .. }) => Some(self.intern_bytes(name.as_deref()?)),
-            None => self.short_function_name(binding),
+    /// `names.f`, where `names` is the object of a module. It's a variable, and a bundle gives it a short name.
+    pub(crate) fn append_short_name_of_export(&self, access: ExprId, text: &mut Vec<u8>) -> bool {
+        let binding = self.inputs.modules.member_binding(self.file, access);
+        match binding {
+            Some(ImportBinding::Variable(variable)) if self.shown_names.shortens_bindings => {
+                text.push(FIRST_CHARACTERS[variable.id.idx() % FIRST_CHARACTERS.len()]);
+                true
+            }
+            _ => false,
         }
     }
 
-    /// Of an anonymous function or class behind the `export default` at `position`. None: it has no name.
-    pub(crate) fn default_export_name(&mut self, position: u32) -> Option<StringId> {
-        match self.find_bundled_name(position) {
-            Some(BundledName { name, .. }) => Some(self.intern_bytes(name.as_deref()?)),
-            None => Some(self.intern_atom(known::default)),
-        }
+    pub(crate) fn default_export_name(&mut self) -> Option<StringId> {
+        Some(self.intern_atom(known::default))
     }
 
-    /// No variable or property gives an anonymous function its name behind the `export default` at `position`: it has the name from the start.
-    pub(crate) fn is_default_export_name_its_own(&self, position: u32) -> bool {
-        self.find_bundled_name(position)
-            .is_none_or(|name| name.is_own_name)
-    }
-
-    /// The function whose own name is written at `position` is an anonymous one in a variable in the text that `bun run` evaluates.
-    pub(crate) fn is_anonymous_in_bundle(&self, position: u32) -> bool {
-        let name = self.find_bundled_name(position);
-        name.is_some_and(|name| !name.is_own_name)
-    }
-
-    pub(crate) fn intern_function_name(
-        &mut self,
-        binding: Binding,
-        written: Atom,
-        position: u32,
-    ) -> StringId {
-        match self.shown_function_name(binding, position) {
+    pub(crate) fn intern_function_name(&mut self, binding: Binding, written: Atom) -> StringId {
+        match self.short_function_name(binding) {
             Some(name) => name,
-            None => self.intern_atom(written),
+            None => self.intern_written_name(written),
         }
     }
 
-    /// No two bindings of the program give one name: a table with such names for keys holds.
-    fn short_function_name(&mut self, binding: Binding) -> Option<StringId> {
+    pub(crate) fn intern_variable_name(&mut self, symbol: SymbolId) -> StringId {
+        match self.short_function_name(Binding::Symbol(symbol)) {
+            Some(name) => name,
+            None => self.intern_atom(self.bound.symbol(symbol).name),
+        }
+    }
+
+    /// `value` is a function or a class that reads the name that it is written with.
+    fn reads_own_name(&self, value: ExprId, own_name: SymbolId) -> bool {
+        let (hir, bound) = (self.hir, self.bound);
+        let class = match hir[value].kind {
+            ExprKind::Fn(function) => {
+                let flags = bound.function_flags(function);
+                return flags.contains(FunctionFlags::MENTIONS_OWN_NAME);
+            }
+            ExprKind::Class(class) => class,
+            _ => return false,
+        };
+        let mut pending = vec![TreeNode::Class(class)];
+        while let Some(node) = pending.pop() {
+            if let TreeNode::Expr(expression) = node
+                && matches!(hir[expression].kind, ExprKind::Ident(_))
+                && bound.binding(expression) == Binding::Symbol(own_name)
+            {
+                return true;
+            }
+            push_children(hir, node, &mut pending);
+        }
+        false
+    }
+
+    /// The key that a function or a class, written as `value`, shows instead of its own name. The minifier of a build without
+    /// AOT leaves out a name that nothing reads.
+    pub(in crate::lower) fn find_key_shown_as_name(
+        &self,
+        value: ExprId,
+        own_name: Binding,
+    ) -> Option<Atom> {
+        let options = &self.inputs.options;
+        let minifies_syntax =
+            options.removable.is_told_to_minify_syntax && !options.removable.has_no_bundle;
+        let shows_keys = minifies_syntax && !options.obfuscates;
+        if !shows_keys || self.shown_names.short_function_names.is_none() {
+            return None;
+        }
+        let own_name = self.find_shortened_symbol(own_name)?;
+        let Parent::Prop(property) = self.bound.parent_of_expr(value) else {
+            return None;
+        };
+        let property = &self.hir[property];
+        let key = match (property.kind, property.key) {
+            (PropKind::Init, PropKey::Name(key)) if key != known::__proto__ => key,
+            _ => return None,
+        };
+        (!self.reads_own_name(value, own_name)).then_some(key)
+    }
+
+    fn find_position_of_declaration(&self, symbol: SymbolId) -> Option<u32> {
+        let hir = self.hir;
+        let mut declarations = self.bound.symbol(symbol).decls.iter();
+        declarations.find_map(|&it| match it {
+            Decl::Var(pat) | Decl::Param(pat) | Decl::Require(pat) => Some(hir[pat].pos),
+            Decl::Fn(function) => Some(hir[function].start),
+            Decl::Class(class) => Some(hir[class].start),
+            _ => None,
+        })
+    }
+
+    /// What is declared in a copy of a factory has the name that it has in the factory.
+    fn find_symbol_outside_copies(&mut self, symbol: SymbolId) -> SymbolId {
+        let hir = self.hir;
+        if hir.copied_factories.is_empty() {
+            return symbol;
+        }
+        let Some(position) = self.find_position_of_declaration(symbol) else {
+            return symbol;
+        };
+        let written = hir.written_position(position);
+        if written == position {
+            return symbol;
+        }
+        let mut written_symbols = self.shown_names.symbols_of_copied_factories.take();
+        let symbols = written_symbols.get_or_insert_with(|| {
+            let symbols = (0..self.bound.symbols.len() as u32).map(SymbolId);
+            let with_position = |it| Some((self.find_position_of_declaration(it)?, it));
+            symbols
+                .filter_map(with_position)
+                .filter(|&(position, _)| hir.is_in_factory_with_copies(position))
+                .collect()
+        });
+        let found = symbols.get(&written).copied().unwrap_or(symbol);
+        self.shown_names.symbols_of_copied_factories = written_symbols;
+        found
+    }
+
+    pub(crate) fn short_function_name(&mut self, binding: Binding) -> Option<StringId> {
         let names = self.shown_names.short_function_names.as_ref()?;
         let symbol = self.find_shortened_symbol(binding)?;
         if let Some(&name) = names.get(&symbol) {
-            return Some(name);
+            return name;
         }
-        let mut text = Vec::new();
+        let written_symbol = self.find_symbol_outside_copies(symbol);
+        if written_symbol != symbol {
+            let name = self.short_function_name(Binding::Symbol(written_symbol));
+            let names = self.shown_names.short_function_names.as_mut()?;
+            names.insert(symbol, name);
+            return name;
+        }
+        let shows_names = !self.inputs.options.obfuscates;
+        let mut text = SmallVec::new();
+        if !shows_names {
+            text.push(MARK_OF_MINIFIED_NAME);
+        }
         append_number(
             symbol.idx() * self.inputs.files.len() + self.file.idx(),
             &mut text,
         );
-        let name = self.intern_bytes(&text);
+        let name = shows_names.then(|| self.intern_bytes(&text));
+        let written = self.queries.atom_bytes(self.bound.symbol(symbol).name);
+        self.list_written_name(&text, written_name_of_local(written));
         let names = self.shown_names.short_function_names.as_mut()?;
         names.insert(symbol, name);
-        Some(name)
+        name
     }
 }

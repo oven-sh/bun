@@ -5,7 +5,7 @@ use crate::p::{P, ReactRefreshExportKind};
 use crate::parser::Runtime::ReplaceableExport;
 use crate::parser::{
     PrependTempRefsOpts, ReactRefresh, Ref, RelocateVarsMode, SideEffects, StmtsKind,
-    statement_cares_about_scope,
+    StrictModeFeature, statement_cares_about_scope,
 };
 use bun_alloc::{ArenaVec as BumpVec, ArenaVecExt as _};
 use bun_ast::ast_result::CommonJSExportValue;
@@ -39,13 +39,7 @@ fn list_to_stmts<'a>(list: StmtList<'a>) -> StmtNodeList {
 // a direct `impl P` block. The 30+ per-variant `s_*` helpers are private; only
 // `visit_and_append_stmt` is surfaced. Full draft body preserved under  mod _draft below.
 
-impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_ONLY> {
-    // Thin alias of `current_scope_mut()` kept for local readability.
-    #[inline(always)]
-    fn cur_scope(&mut self) -> &mut js_ast::Scope {
-        self.current_scope_mut()
-    }
-
+impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
     pub(crate) fn visit_and_append_stmt(
         &mut self,
         stmts: &mut StmtList<'a>,
@@ -53,7 +47,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
     ) -> Result<(), Error> {
         // Statements nest arbitrarily deep (e.g. hundreds of `{` blocks), and each
         // level stacks a `visit_stmts` + `s_*` frame, so guard here like
-        // `visit_expr_in_out` does for expressions.
+        // `visit_expr_as` does for expressions.
         if !self.stack_check.is_safe_to_recurse() || self.reported_stack_overflow.get() {
             self.report_stack_overflow(stmt.loc);
             return Ok(());
@@ -61,8 +55,8 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
 
         let p = self;
         // By default any statement ends the const local prefix
-        let was_after_after_const_local_prefix = p.cur_scope().is_after_const_local_prefix;
-        p.cur_scope().is_after_const_local_prefix = true;
+        let was_after_after_const_local_prefix = p.current_scope.is_after_const_local_prefix;
+        p.current_scope.is_after_const_local_prefix = true;
 
         // Borrowck: `Stmt::Data` is `Copy` (`StoreRef<T>` is a thin
         // `NonNull`); take a copy of the enum so the StoreRef payload can be DerefMut'd
@@ -71,16 +65,16 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
         let data_copy = stmt.data;
         match data_copy {
             StmtData::SDirective(_) | StmtData::SComment(_) | StmtData::SEmpty(_) => {
-                p.cur_scope().is_after_const_local_prefix = was_after_after_const_local_prefix;
+                p.current_scope.is_after_const_local_prefix = was_after_after_const_local_prefix;
                 stmts.push(*stmt);
                 Ok(())
             }
             StmtData::STypeScript(_) => {
-                p.cur_scope().is_after_const_local_prefix = was_after_after_const_local_prefix;
+                p.current_scope.is_after_const_local_prefix = was_after_after_const_local_prefix;
                 Ok(())
             }
             StmtData::SDebugger(_) => {
-                p.cur_scope().is_after_const_local_prefix = was_after_after_const_local_prefix;
+                p.current_scope.is_after_const_local_prefix = was_after_after_const_local_prefix;
                 if p.define.drop_debugger {
                     return Ok(());
                 }
@@ -284,7 +278,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
                 // Report a conflict here instead.
                 if TYPESCRIPT
                     && let Some(import) = p
-                        .current_scope()
+                        .current_scope
                         .get_member_with_hash(alias, js_ast::Scope::get_member_hash(alias))
                     && p.symbols[import.ref_.inner_index() as usize].kind
                         == js_ast::symbol::Kind::Import
@@ -318,7 +312,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
         let name = p.load_name_from_ref(data.namespace_ref);
 
         data.namespace_ref = p.new_symbol(js_ast::symbol::Kind::Other, name);
-        VecExt::append(&mut p.cur_scope().generated, data.namespace_ref);
+        VecExt::append(&mut p.current_scope.generated, data.namespace_ref);
         p.record_declared_symbol(data.namespace_ref);
 
         let items = data.items.slice_mut();
@@ -338,7 +332,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
 
                 let _name = p.load_name_from_ref(old_ref);
                 let ref_ = p.new_symbol(js_ast::symbol::Kind::Import, _name);
-                VecExt::append(&mut p.cur_scope().generated, ref_);
+                VecExt::append(&mut p.current_scope.generated, ref_);
                 p.record_declared_symbol(ref_);
                 // Compaction: items[..j] is the kept prefix; items[i] is dead
                 // after this iteration and the slice is truncated to `j` below.
@@ -354,7 +348,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
             for item in items.iter_mut() {
                 let _name = p.load_name_from_ref(item.name.ref_);
                 let ref_ = p.new_symbol(js_ast::symbol::Kind::Import, _name);
-                VecExt::append(&mut p.cur_scope().generated, ref_);
+                VecExt::append(&mut p.current_scope.generated, ref_);
                 p.record_declared_symbol(ref_);
                 item.name.ref_ = ref_;
             }
@@ -373,7 +367,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
         // "export * from 'path'"
         let name = p.load_name_from_ref(data.namespace_ref);
         data.namespace_ref = p.new_symbol(js_ast::symbol::Kind::Other, name);
-        VecExt::append(&mut p.cur_scope().generated, data.namespace_ref);
+        VecExt::append(&mut p.current_scope.generated, data.namespace_ref);
         p.record_declared_symbol(data.namespace_ref);
 
         // "export * as ns from 'path'"
@@ -474,12 +468,6 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
                 {
                     p.decorator_class_name = Some(js_ast::ClauseItem::DEFAULT_ALIAS);
                 }
-                if p.react_compiler.is_some()
-                    && let Some(in_hoc) = p.react_compiler_candidate_expr(expr)
-                {
-                    p.react_compiler_candidate_name = Some(js_ast::Ref::NONE);
-                    p.react_compiler_in_react_hoc = in_hoc;
-                }
                 // `--minify-syntax` drops an unused name. The value would then be named after the generated binding.
                 let expr_name = match expr.data {
                     js_ast::ExprData::EFunction(func) => func.func.name,
@@ -497,8 +485,6 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
                     }
                     _ => {}
                 }
-                p.react_compiler_candidate_name = None;
-                p.react_compiler_in_react_hoc = false;
                 p.decorator_class_name = prev_decorator_class_name;
 
                 if p.is_control_flow_dead {
@@ -521,7 +507,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
                         if !ident.ref_.is_source_contents_slice() {
                             let symbol = &p.symbols[ident.ref_.inner_index() as usize];
                             if symbol.kind == js_ast::symbol::Kind::Unbound {
-                                let original_name = symbol.original_name.slice();
+                                let original_name = symbol.original_name;
                                 if p.local_type_names.get(original_name).copied() == Some(true) {
                                     // the name points to a type — don't try to declare
                                     // this symbol, drop the statement.
@@ -543,18 +529,13 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
                 let should_emit_temp_var = p.options.features.react_fast_refresh
                     && match expr.data {
                         js_ast::ExprData::EArrow(_) => true,
-                        js_ast::ExprData::ECall(call) => match call.target.data {
-                            js_ast::ExprData::EIdentifier(id) => {
-                                id.ref_ == p.react_refresh.latest_signature_ref
-                            }
-                            _ => false,
-                        },
+                        js_ast::ExprData::ECall(_) => p.makes_react_component(*expr),
                         _ => false,
                     };
                 if should_emit_temp_var {
                     // declare a temporary ref for this
                     let temp_id = p.generate_temp_ref(Some(b"default_export"));
-                    VecExt::append(&mut p.cur_scope().generated, temp_id);
+                    VecExt::append(&mut p.current_scope.generated, temp_id);
 
                     let value_expr = *expr;
                     stmts.push(Stmt::alloc(
@@ -588,7 +569,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
                 }
 
                 // If there are lowered "using" declarations, change this into a "var"
-                if p.current_scope().parent.is_none() && p.will_wrap_module_in_try_catch_for_using {
+                if p.is_in_module_scope() && p.will_wrap_module_in_try_catch_for_using {
                     stmts.reserve(2);
 
                     let mut decls = G::DeclList::init_capacity(1);
@@ -673,13 +654,11 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
                             Some(core::ptr::NonNull::from(&mut react_hook_data));
 
                         if p.react_compiler.is_some() {
-                            p.react_compiler_candidate_name = Some(
-                                func.func
-                                    .name
-                                    .filter(|_| name != js_ast::ClauseItem::DEFAULT_ALIAS)
-                                    .map(|n| n.ref_)
-                                    .unwrap_or(js_ast::Ref::NONE),
-                            );
+                            p.react_compiler_candidate_name = func
+                                .func
+                                .name
+                                .filter(|_| name != js_ast::ClauseItem::DEFAULT_ALIAS)
+                                .map(|n| n.ref_);
                         }
                         let open_parens_loc = func.func.open_parens_loc;
                         func.func =
@@ -776,7 +755,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
                                         }
 
                                         let temp_id = p.generate_temp_ref(Some(b"default_export"));
-                                        VecExt::append(&mut p.cur_scope().generated, temp_id);
+                                        VecExt::append(&mut p.current_scope.generated, temp_id);
                                         break 'brk temp_id;
                                     };
 
@@ -987,7 +966,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
         let prev_hook_storage = p.react_refresh.hook_ctx_storage;
         p.react_refresh.hook_ctx_storage = Some(core::ptr::NonNull::from(&mut react_hook_data));
 
-        if p.react_compiler.is_some() && p.current_scope == p.module_scope {
+        if p.react_compiler.is_some() {
             p.react_compiler_candidate_name = data.func.name.map(|n| n.ref_);
         }
         let open_parens_loc = data.func.open_parens_loc;
@@ -1002,7 +981,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
             p.symbols[name_ref.inner_index() as usize].set_call_ignores_this(true);
         }
         let name_symbol = &p.symbols[name_ref.inner_index() as usize];
-        let original_name: &'a [u8] = name_symbol.original_name.slice();
+        let original_name = name_symbol.original_name;
         let remove_overwritten = name_symbol.remove_overwritten_function_declaration();
 
         // Handle exporting this function from a namespace
@@ -1104,7 +1083,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
                 ));
             }
 
-            if p.current_scope == p.module_scope {
+            if p.is_in_module_scope() {
                 // Restore hook_ctx_storage/is_control_flow_dead before propagating Err so the
                 // stack-local `react_hook_data` ptr is never left in p.react_refresh on the OOM path.
                 rr = p.handle_react_refresh_register(
@@ -1185,9 +1164,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
         if was_export_inside_namespace {
             let class_name = data.class.class_name.expect("infallible: name checked");
             let class_name_ref = class_name.ref_;
-            let original_name = p.symbols[class_name_ref.inner_index() as usize]
-                .original_name
-                .slice();
+            let original_name = p.symbols[class_name_ref.inner_index() as usize].original_name;
             stmts.push(Stmt::assign(
                 p.new_expr(
                     E::Dot {
@@ -1223,7 +1200,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
         // (this was from 'await using' syntax)
 
         // Local statements do not end the const local prefix
-        p.cur_scope().is_after_const_local_prefix = was_after_after_const_local_prefix;
+        p.current_scope.is_after_const_local_prefix = was_after_after_const_local_prefix;
 
         // visit_decls returns the surviving decl count; truncate `data.decls.len` to it.
         let new_len = if !(data.is_export && p.options.features.replace_exports.entries.len() > 0) {
@@ -1263,12 +1240,8 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
                             .expect("infallible: in namespace"),
                     );
                     // TODO: is it necessary to lowerAssign? why does esbuild do it _most_ of the time?
-                    // ToExprWrapper is Copy; pass by value to avoid borrowing `*p`
-                    // across `p.s(...)`. The `*mut P` ctx is derived from the live `&mut Self`
-                    // here so its provenance is a child of the active Unique borrow.
-                    let wrapper = p.to_expr_wrapper_namespace;
-                    let ctx = core::ptr::addr_of_mut!(*p).cast::<core::ffi::c_void>();
-                    let lhs = Binding::to_expr(&d.binding, ctx, wrapper);
+                    let lhs =
+                        Binding::to_expr(&d.binding, p.arena, p, Self::wrap_identifier_namespace);
                     stmts.push(p.s(
                         S::SExpr {
                             value: Expr::assign(lhs, val),
@@ -1319,32 +1292,20 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
 
         stmts.push(*stmt);
 
-        if p.options.features.react_fast_refresh && p.current_scope == p.module_scope {
+        if p.options.features.react_fast_refresh && p.is_in_module_scope() {
             for decl in data.decls.slice() {
                 'try_register: {
                     let Some(val) = decl.value else {
                         break 'try_register;
                     };
-                    match val.data {
-                        // Assigning a component to a local.
-                        js_ast::ExprData::EArrow(_) | js_ast::ExprData::EFunction(_) => {}
-
-                        // A wrapped component.
-                        js_ast::ExprData::ECall(call) => match call.target.data {
-                            js_ast::ExprData::EIdentifier(id) => {
-                                if id.ref_ != p.react_refresh.latest_signature_ref {
-                                    break 'try_register;
-                                }
-                            }
-                            _ => break 'try_register,
-                        },
-                        _ => break 'try_register,
+                    if !p.makes_react_component(val) {
+                        break 'try_register;
                     }
                     let id = match decl.binding.data {
                         js_ast::binding::Data::BIdentifier(b) => b.r#ref,
                         _ => break 'try_register,
                     };
-                    let original_name = p.symbols[id.inner_index() as usize].original_name.slice();
+                    let original_name = p.symbols[id.inner_index() as usize].original_name;
                     p.handle_react_refresh_register(
                         stmts,
                         original_name,
@@ -1365,7 +1326,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
                         js_ast::binding::Data::BIdentifier(b) => b.r#ref,
                         _ => break 'try_annotate,
                     };
-                    let original_name = p.symbols[id.inner_index() as usize].original_name.slice();
+                    let original_name = p.symbols[id.inner_index() as usize].original_name;
                     decl.value =
                         Some(p.wrap_value_for_server_component_reference(val, original_name));
                 }
@@ -1440,16 +1401,28 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
         p.push_scope_for_visit_pass(js_ast::scope::Kind::Label, stmt.loc)
             .expect("unreachable");
         let name = p.load_name_from_ref(data.name.ref_);
+        if js_lexer::is_strict_mode_reserved_word(name) {
+            p.mark_feature_under_kept_directive(
+                StrictModeFeature::ReservedWord,
+                js_lexer::range_of_identifier(p.source, data.name.loc),
+                name,
+            );
+        }
         let ref_ = p.new_symbol(js_ast::symbol::Kind::Label, name);
         data.name.ref_ = ref_;
-        p.cur_scope().label_ref = ref_;
-        match data.stmt.data {
+        p.current_scope.label_ref = ref_;
+        // Every label in a row before a loop names the loop.
+        let mut labeled = data.stmt;
+        while let StmtData::SLabel(label) = labeled.data {
+            labeled = label.stmt;
+        }
+        match labeled.data {
             StmtData::SFor(_)
             | StmtData::SForIn(_)
             | StmtData::SForOf(_)
             | StmtData::SWhile(_)
             | StmtData::SDoWhile(_) => {
-                p.cur_scope().label_stmt_is_loop = true;
+                p.current_scope.label_stmt_is_loop = true;
             }
             _ => {}
         }
@@ -1471,7 +1444,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
             && (p.options.features.minify_syntax && data.value.is_primitive_literal());
         p.stmt_expr_value = data.value.data;
 
-        let is_top_level = p.current_scope == p.module_scope && !p.is_inside_single_stmt_body;
+        let is_top_level = p.is_in_module_scope() && !p.is_inside_single_stmt_body;
         if p.should_unwrap_common_js_to_esm() {
             p.commonjs_named_exports_needs_conversion = if is_top_level {
                 u32::MAX
@@ -1480,17 +1453,8 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
             };
         }
 
-        if is_top_level
-            && p.react_compiler.is_some()
-            && let Some(in_hoc) = p.react_compiler_candidate_expr(&data.value)
-        {
-            p.react_compiler_candidate_name = Some(js_ast::Ref::NONE);
-            p.react_compiler_in_react_hoc = in_hoc;
-        }
         let this_expr_count_before = p.this_expr_count;
         p.visit_expr(&mut data.value);
-        p.react_compiler_candidate_name = None;
-        p.react_compiler_in_react_hoc = false;
 
         // `import(x);` / `await import(x);` / `[await] import(x).catch(..);` /
         // `require(x);` / `await require(x);` as a statement: the namespace is
@@ -1701,6 +1665,12 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
         }
 
         if let Some(val) = data.value.as_mut() {
+            val.any_in_tail_position(&mut |last| {
+                if let js_ast::ExprData::ENew(mut new) = last.data {
+                    new.is_in_tail_position = true;
+                }
+                false
+            });
             p.visit_expr(val);
 
             // "return undefined;" can safely just always be "return;"
@@ -1710,6 +1680,12 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
                     data.value = None;
                 }
             }
+        }
+
+        if let Some(returned) = data.value.as_mut()
+            && let Some(call) = p.keep_frame_for_returned_call(returned)
+        {
+            stmts.push(call);
         }
 
         stmts.push(*stmt);
@@ -1773,6 +1749,14 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
         stmt: &mut Stmt,
         data: &mut S::With,
     ) -> Result<(), Error> {
+        p.mark_feature_under_kept_directive(
+            StrictModeFeature::WithStatement,
+            bun_ast::Range {
+                loc: stmt.loc,
+                len: 4,
+            },
+            b"",
+        );
         p.visit_expr(&mut data.value);
 
         p.push_scope_for_visit_pass(js_ast::scope::Kind::With, data.body_loc)
@@ -2133,9 +2117,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
                         js_ast::binding::Data::BIdentifier(b) => b,
                         _ => unreachable!("for-of using must bind an identifier"),
                     };
-                    let id_original_name = p.symbols[id.r#ref.inner_index() as usize]
-                        .original_name
-                        .slice();
+                    let id_original_name = p.symbols[id.r#ref.inner_index() as usize].original_name;
                     let temp_ref = p.generate_temp_ref(Some(id_original_name));
 
                     let mut first_decls = G::DeclList::init_capacity(1);
@@ -2175,8 +2157,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
                     let visited_stmts = ctx.finalize(
                         p,
                         stmts_slice,
-                        p.will_wrap_module_in_try_catch_for_using
-                            && p.current_scope().parent.is_none(),
+                        p.will_wrap_module_in_try_catch_for_using && p.is_in_module_scope(),
                     );
                     if let StmtData::SBlock(mut b) = data.body.data {
                         b.stmts = list_to_stmts(visited_stmts);
@@ -2317,7 +2298,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
         // Do not end the const local prefix after TypeScript enums. We process
         // them first within their scope so that they are inlined into all code in
         // that scope. We don't want that to cause the const local prefix to end.
-        p.cur_scope().is_after_const_local_prefix = was_after_after_const_local_prefix;
+        p.current_scope.is_after_const_local_prefix = was_after_after_const_local_prefix;
 
         // Track cross-module enum constants during bundling. This
         // part of the code is different from esbuilt in that we are
@@ -2325,7 +2306,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
         // referencing, `esbuild` builds a separate hash map of hash
         // maps. We are avoiding that to reduce memory usage, since
         // enum inlining already uses alot of hash maps.
-        if p.current_scope == p.module_scope && p.options.bundle {
+        if p.is_in_module_scope() && p.options.bundle {
             p.top_level_enums.push(data.name.ref_);
         }
 
@@ -2356,7 +2337,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
         // ts_namespace is set for the enum scope (push_scope_for_visit_pass populated it
         // during the parse pass); exported_members is an arena-backed `StoreRef`.
         let mut exported_members: js_ast::StoreRef<js_ast::TSNamespaceMemberMap> =
-            p.cur_scope().ts_namespace.unwrap().exported_members;
+            p.current_scope.ts_namespace.unwrap().exported_members;
 
         // We normally don't fold numeric constants because they might increase code
         // size, but it's important to fold numeric constants inside enums since

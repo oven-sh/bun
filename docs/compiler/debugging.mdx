@@ -1,12 +1,12 @@
 ---
 title: "Test and debug a compiled program"
 sidebarTitle: "Testing and debugging"
-description: "Stack traces, source maps, crash reports and profiles of an executable, and how to check your program before you build it"
+description: "Stack traces, source maps, crash reports and profiles of an executable, and how to run your tests compiled"
 ---
 
 <Warning>Ahead-of-time compilation is experimental.</Warning>
 
-Stack traces, crash reports and profilers work on an executable built with [`bun compile`](/compiler/aot). Breakpoints don't. To use them, run your program from its source with `bun --inspect-brk ./app.ts`. If the problem only shows up in the executable, check [Compatibility](/compiler/compatibility).
+Stack traces, crash reports and profilers work on an executable built with [`bun compile`](/compiler/aot). Breakpoints don't, so debug your source with `bun --inspect-brk ./app.ts`. If the problem only shows up in the executable, check [Compatibility](/compiler/compatibility).
 
 ## Stack traces
 
@@ -26,21 +26,71 @@ bun compile ./repo.ts && ./repo
 
 ```txt
 RangeError: bad id -1
-      at find (/$bunfs/root/repo.ts:3:27)
-      at /$bunfs/root/repo.ts:7:12
+      at find (./repo.ts:3:27)
+      at ./repo.ts:7:12
 ```
 
-Stack traces have the file, line and column of your source code. You don't need a source map. The part after `/$bunfs/root/` is the path of the source file, relative to the directory where you ran the build. The executable doesn't hold the text of your files, so it prints no source excerpt above the message.
+Stack traces point to the file, line and column in your source code, without a source map. Paths are relative to the folder you ran the build in, like `./node_modules/pkg/index.js` or `../shared/log.ts`. Errors print without a source excerpt.
 
 ### Minified executables and external source maps
 
 ```bash terminal icon="terminal"
-bun compile --minify --sourcemap=external ./repo.ts
+bun compile --minify --sourcemap=external ./repo.ts && ./repo
 ```
 
-`--minify` shortens the names of functions, classes and variables. `--sourcemap=external` moves names, paths, lines and columns out of the executable and into `repo.map`, next to it. Every frame then points into `compiled.js`, as in `compiled.js:4:2`. That file doesn't exist. The line and column are a position in the map, and any source map library turns them back into your names, files and lines.
+```txt
+RangeError: bad id -1
+      at <anonymous> (./compiled.js:4:2)
+      at ./compiled.js:1:4
+```
 
-Keep the map of every build you deploy, and don't ship it.
+`--sourcemap=external` moves function names, paths, lines and columns out of the executable and into `repo.map`. Stack frames from your code then point into `compiled.js`, which isn't a real file. Any source map library can turn those positions back into your names, files and lines. Keep the map of every build you deploy, but leave it out of what you ship.
+
+Frames from built-in modules keep their names, like `at emit (node:events:3869:6)`.
+
+The flag also removes the source text of your functions, as [`--no-compile-function-source`](/compiler/size#make-it-smaller) does, so `handler.toString()` returns `function handler() { [native code] }`. `handler.name` still works, and `--minify` shortens it.
+
+### Keep every name out of the executable
+
+```bash terminal icon="terminal"
+bun compile --obfuscate ./repo.ts
+```
+
+`--obfuscate` does everything `--sourcemap=external` does, and sets the `name` of every function and class to `""`. Check code that reads names: a table keyed by `constructor.name` puts every class under one key. `__dirname` and `__filename` are paths [inside the executable](/compiler/compatibility#paths), not on the machine that built it. Property names and strings stay in the executable, because your program needs them at runtime. Private names, like `#count`, don't.
+
+### List the strings in the executable
+
+To check whether a word ended up in your executable, list its strings. Searching the raw bytes is unreliable, because Bun overlaps and compresses strings in the file, and turns some of them into machine code.
+
+```bash terminal icon="terminal"
+bun compile ./repo.ts
+bun build --aot-stored-strings ./repo > strings.bin
+bun build --aot-stored-strings-json ./repo > strings.jsonl
+```
+
+- `--aot-stored-strings` prints each string as UTF-8, followed by a zero byte.
+- `--aot-stored-strings-json` prints one JSON object per line, with the position of each string in the file.
+
+Both lists include strings that only exist inside machine code, like a `case` label or the other side of a `===`.
+
+The JSON output looks like this:
+
+```json
+{"type":"section","image":0,"section":"Text","offset":141190064,"length":88033}
+{"type":"string","image":0,"section":"Text","offset":141190065,"length":6,"encoding":"latin1","text":"bad id"}
+{"type":"uncovered","image":0,"section":"Text","offset":141190064,"length":1,"isZero":true}
+```
+
+| `type`      | What it is                                                                                                                                                                                           |
+| ----------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `image`     | The compiled program.                                                                                                                                                                                |
+| `section`   | A part of the image that contains strings.                                                                                                                                                           |
+| `string`    | A string. With a `latin1`, `utf16le` or `utf8` encoding, it's the `length` bytes at `offset`. With `coded` or `compressed`, those bytes are a compressed block that it can share with other strings. |
+| `uncovered` | Bytes in a section that don't belong to any string.                                                                                                                                                  |
+
+Both commands exit with code `1` if an uncovered byte isn't zero, and `2` if they can't read the file.
+
+The lists leave out Bun's own strings, embedded files, and single characters that your program compares as numbers.
 
 ### Use with Sentry
 
@@ -49,31 +99,161 @@ bun compile --minify --sourcemap=external ./src/index.ts --outfile dist/app
 sentry-cli sourcemaps upload --org my-org --project my-project dist
 ```
 
-`@sentry/bun` and `@sentry/node` work as they are. Sentry finds the map of an event by its debug ID, so you don't set a release or a URL prefix, and you don't run `sentry-cli sourcemaps inject`. Deploy `dist/app` without `app.map` and `app.map.js`.
+`@sentry/bun` and `@sentry/node` work unchanged. Sentry matches events to maps by debug ID, so you don't need a release, a URL prefix or `sentry-cli sourcemaps inject`. Deploy `dist/app` without `app.map` and `app.map.js`.
 
 ## Crash reports
 
-If the process crashes, Bun prints a report to stderr. It ends with the functions of your program that were running, innermost first, with file, line and column. The `Build ID:` line matches the ID that `bun compile` printed when you built it. Please [open an issue](https://github.com/oven-sh/bun/issues) with the report.
+If the process crashes, Bun prints a report to stderr that ends with a stack trace of your code. The `Build ID:` line matches the `build id` that `bun compile` printed. [Open an issue](https://github.com/oven-sh/bun/issues) with the report.
 
-## Run under the compiler's rules
+## Run your tests compiled
+
+```ts math.test.ts icon="/icons/typescript.svg"
+import { expect, test } from "bun:test";
+
+test("add", () => {
+  expect(1 + 2).toBe(3);
+});
+```
 
 ```bash terminal icon="terminal"
-bun run --aot ./app.ts
 bun test --aot
 ```
 
-Both commands check your program the way `bun compile` does, and exit with code `1` on anything that would stop the build. Then they run it from its source files with the JIT, with [built-in objects read-only](/compiler/compatibility#built-in-objects-are-read-only) as in an executable. Mocks, `--watch`, `--inspect` and `--coverage` work. The other [differences from `bun run`](/compiler/compatibility) don't show up, because the code that runs isn't compiled. To see those, build the executable and run it.
+```txt
+math.test.ts:
+(pass) add
+```
+
+`bun test --aot` compiles your test files, preloads and everything they import the way `bun compile` does, then runs the compiled code. Most [differences from `bun run`](/compiler/compatibility) show up in your tests as they would in the executable.
+
+`--isolate`, `--parallel`, `--rerun-each`, `--coverage` and snapshots work as in `bun test`. `--isolate=modules` runs like `--isolate`. `--watch`, `--hot` and `--inspect` exit with an error.
+
+`--shard=i/n` groups test files that import the same code, so it can split them differently from `bun test`. Every machine needs the same checkout, and the same `--timings` file if you pass one.
+
+### What differs from an executable
+
+A test run relaxes a few rules so that tests can work.
+
+|                                                            | In a test run                                                | In an executable                                                                         |
+| ---------------------------------------------------------- | ------------------------------------------------------------ | ---------------------------------------------------------------------------------------- |
+| Type errors                                                | Warnings. The tests still run                                | The build stops                                                                          |
+| Syntax errors and imports that don't resolve               | The test files that load the file fail                       | The build stops                                                                          |
+| Replacing exports and built-ins                            | Test code can, with [some limits](#what-a-test-cant-replace) | [Built-in objects are read-only](/compiler/compatibility#built-in-objects-are-read-only) |
+| Loading a file that wasn't compiled                        | Test code can, and the file runs from source                 | Throws without `--aot-allow-code-from-disk`                                              |
+| `delete require.cache[path]`, `resetModules()`             | The file loads again, from source                            | A module runs once                                                                       |
+| `import.meta.dir`                                          | The folder on disk. Nothing is embedded                      | A folder under `/$bunfs/root`                                                            |
+| `process.env.NODE_ENV`, `process.platform`, `process.arch` | Read at runtime, so tests can change them                    | Constants                                                                                |
+| `process.versions`, `process.release`, `process.isBun`     | Tests can change them                                        | Read-only                                                                                |
+| Errors                                                     | Print a source excerpt                                       | [No source excerpt](#stack-traces)                                                       |
+| Unused code                                                | Compiled and counted with `--coverage`                       | Removed                                                                                  |
+
+Some build errors, like a macro call (`TS100053`), stop the whole run before the first test.
+
+Tests don't cover embedded files, so also run the executable itself. If you build with `--aot-allow-code-from-disk`, pass it to `bun test --aot` too.
+
+At the end of a run, Bun lists every refused write to a built-in, every refused load and every compiled file that ran from source, even if your code caught the error.
+
+### What a test can't replace
+
+Only test code can replace built-in methods: test files, preloads and helpers that only tests import. A file that's part of your program throws the same `TypeError` as in the executable.
+
+A file is part of your program when:
+
+- `package.json` names it as an entry point.
+- Another program file in the test run imports it.
+- A file outside the test run imports it by a relative path. Aliases like `@/patch` don't count.
+
+Bun treats every other file as test code, and every file if you pass `--aot-allow-code-from-disk`. To mark a helper as test code yourself, add `import "bun:test"` to it or load it as a preload.
+
+The build also has to see which built-ins and exports your tests replace, spy on or mock. If it can't, the call throws a `TypeError` that shows what to write instead. This happens with names that are computed at runtime, as in `Object.prototype[name] = 1`, and in helpers that weren't compiled.
+
+Some members that the language looks up by itself can't be replaced at all:
+
+```ts iterator.test.ts icon="/icons/typescript.svg"
+import { test } from "bun:test";
+
+test("patched iterator", () => {
+  Array.prototype[Symbol.iterator] = Array.prototype.keys;
+});
+```
+
+```bash terminal icon="terminal"
+bun test --aot ./iterator.test.ts
+```
+
+```txt
+(fail) patched iterator
+1 write to read-only built-ins failed during this run, even where the error was caught. Code that continued after one may have left its work half done:
+  Cannot assign to Array.prototype[Symbol(Symbol.iterator)], at iterator.test.ts:4:9, while iterator.test.ts ran
+```
+
+| Throws a `TypeError`                                                                                           | Works, as in `bun test`                                                  |
+| -------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------ |
+| `Symbol.iterator` of arrays, strings and typed arrays. `next` of generators and of the iterators of built-ins. | `Symbol.iterator` of `Map` and `Set`. `values`, `keys` and `entries`.    |
+| `constructor` and `Symbol.species` of built-ins.                                                               | `map`, `slice`, `Array.from`, `then`.                                    |
+| `Symbol.match`, `Symbol.replace` and `Symbol.split` of `RegExp.prototype`.                                     | `exec` and `test`. `match`, `replace` and `split` of `String.prototype`. |
+| `Symbol.toPrimitive`, `Symbol.hasInstance` and an existing `Symbol.toStringTag`.                               | `toString`, `valueOf` and `toJSON`.                                      |
+| An index on a built-in prototype, like `Array.prototype[0]`. A symbol or a `then` on `Object.prototype`.       | A property with a name on `Object.prototype`.                            |
+| The prototype of a built-in, as in `Object.setPrototypeOf(Array.prototype, other)`.                            | A subclass, like `class List extends Array {}`.                          |
+
+Run tests that need one of these with plain `bun test`.
+
+### Module mocks
+
+`mock.module()`, `vi.mock()`, `jest.mock()` and `spyOn()` on a module's exports work as in [`bun test`](/test/mocks). The differences are in when files run:
+
+- After a mock starts or ends, `bun test` can run the files that import the mocked module again. With `--aot`, some of those files can't run twice, so they keep the values they already computed.
+- A mocked file can run more often than under `bun test`.
+- The original behind a mock, as from `vi.importActual()`, usually runs compiled. After `resetModules()`, it can run from source.
+- A mock of a CommonJS file ends with its test file. `bun test` can carry it over to later test files if a preload loaded the file with `require()`.
+
+At the end of the run, Bun lists the affected files that it knows about.
+
+## Run under the compiler's rules
+
+```ts patch.ts icon="/icons/typescript.svg"
+Array.prototype.push = () => 0;
+```
+
+```bash terminal icon="terminal"
+bun run --aot ./patch.ts
+```
+
+```txt
+error: TS100014: this assignment always throws: built-in objects are read-only in a compiled executable
+```
+
+`bun run --aot` runs the same checks as `bun compile` and exits with code `1` if the build would fail. Then it runs your source files with [read-only built-ins](/compiler/compatibility#built-in-objects-are-read-only). `--watch` and `--inspect` work.
+
+The code isn't compiled, so other [differences from `bun run`](/compiler/compatibility) don't show up. To see those, use `bun test --aot` or build the executable.
 
 ## Find the guards that fail
 
-```bash terminal icon="terminal"
-bun check --aot --explain=guards ./app.ts   # guards that can fail
-bun --aot-log-type-mismatches ./app.ts      # guards that do fail
+```ts total.ts icon="/icons/typescript.svg"
+function total(rows: { id: number }[]): number {
+  let sum = 0;
+  for (const row of rows) sum += row.id;
+  return sum;
+}
+console.log(total(JSON.parse(process.argv[2] ?? "[]")));
 ```
 
-A [guard](/compiler/types#when-a-value-doesnt-match-its-type) that fails doesn't change what your program does. It sends the function to its slow version, so look here when a hot function is slower than you expected.
+```bash terminal icon="terminal"
+bun check --aot --explain=guards ./total.ts
+```
 
-The first command reads your source and lists each guard that the compiler couldn't remove, with the reason and a fix. The second compiles your program and runs it. When a value doesn't match its declared type, it writes a line to stderr with the location, the declared type and the kind of value that arrived. `bun test` and `bun compile` take the flag too. A build that logs is slower, so don't benchmark it.
+```txt
+3 type guards can fail at run time. A guard checks the type of a value. If it fails, the result is the same, only slower.
+
+3 |   for (const row of rows) sum += row.id;
+                 ^
+note: If this isn't of the expected type, only this one operation runs slower
+   at total.ts:3:14
+
+Only a guard that fails in code that runs a lot is worth a fix. --explain shows where a value loses its type, and what to change.
+```
+
+A failing [guard](/compiler/types#when-a-value-doesnt-match-its-type) doesn't change what your program does. It slows down one operation, or moves the rest of the call to a slower version of the function. Check this report when a hot function is slower than you expect.
 
 ## Profiles
 
@@ -82,7 +262,9 @@ BUN_OPTIONS="--cpu-prof" ./app    # a .cpuprofile for Chrome DevTools or VS Code
 BUN_OPTIONS="--heap-prof" ./app   # a heap profile
 ```
 
-Both show your functions, classes and files by their names. `perf`, `gdb` and Instruments show addresses where your compiled code runs. On Linux, build with `--aot-symbols` to see function names there too.
+Both profiles show your functions, classes and files by name. `perf`, `gdb` and Instruments only show addresses for compiled code. On Linux, build with `--aot-symbols` to see function names there too.
+
+A heap snapshot can show fewer objects than under `bun run`, because the compiler removes variables that nothing reads.
 
 ## The inspector
 
@@ -91,4 +273,6 @@ bun compile --compile-inspector ./app.ts
 BUN_INSPECT="ws://127.0.0.1:6499/app" ./app
 ```
 
-The console, heap snapshots and CPU profiles work. Breakpoints, stepping and `debugger` statements don't. The flag makes the executable larger and slower, so leave it out of production builds.
+The console, heap snapshots and CPU profiles work. Breakpoints, stepping and `debugger` statements don't.
+
+Code that you run in the console can change globals and modules like `node:http`, and your compiled code sees the change. The compiler has to allow for that, so the executable is larger and slower. Leave the flag out of production builds.

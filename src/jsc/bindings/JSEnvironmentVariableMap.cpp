@@ -13,7 +13,6 @@
 #include <JavaScriptCore/JSStringInlines.h>
 #include <JavaScriptCore/DateInstance.h>
 #include <JavaScriptCore/JSCast.h>
-#include <JavaScriptCore/HeapIterationScope.h>
 #include <JavaScriptCore/MarkedSpaceInlines.h>
 #include <JavaScriptCore/SubspaceInlines.h>
 
@@ -28,7 +27,7 @@
 #include <JavaScriptCore/PropertyNameArray.h>
 #include <JavaScriptCore/PropertyDescriptor.h>
 #include "BunProcess.h"
-#include "ScriptExecutionContext.h"
+#include "GeneratedDomContext.h"
 #include "SharedEnvStore.h"
 #include "wtf/NeverDestroyed.h"
 #include "WebCoreJSBuiltins.h"
@@ -42,6 +41,7 @@ extern "C" void Bun__getEnvValueAt(JSGlobalObject* globalObject, size_t index, E
 extern "C" bool Bun__getEnvValue(JSGlobalObject* globalObject, const EncodedSlice* name, EncodedSlice* value);
 extern "C" void Bun__setEnvValue(JSGlobalObject* globalObject, const BunString* name, const BunString* value);
 extern "C" bool Bun__Node__ProcessPendingDeprecation;
+extern "C" bool isBunTest;
 
 namespace Bun {
 
@@ -49,11 +49,14 @@ using namespace WebCore;
 
 void invalidateLiveDateInstanceCaches(JSC::VM& vm)
 {
-    JSC::HeapIterationScope iterationScope(vm.heap);
-    vm.heap.dateInstanceSpace.forEachLiveCell([](JSC::HeapCell* cell, JSC::HeapCell::Kind) -> IterationStatus {
+    // HeapIterationScope stops every allocator, and resuming one leaves the address of its next cell on the stack.
+    auto& space = vm.heap.dateInstanceSpace;
+    space.forEachDirectory([](JSC::BlockDirectory& directory) { directory.stopAllocating(); });
+    space.forEachLiveCell([](JSC::HeapCell* cell, JSC::HeapCell::Kind) -> IterationStatus {
         static_cast<JSC::DateInstance*>(static_cast<JSC::JSCell*>(cell))->invalidateCachedLocalGregorianDateTime();
         return IterationStatus::Continue;
     });
+    space.forEachDirectory([](JSC::BlockDirectory& directory) { directory.resumeAllocating(); });
 }
 
 void resetDateCachesAfterTimeZoneChange(JSC::VM& vm)
@@ -142,7 +145,7 @@ static void setNativeEnvValue(JSGlobalObject* globalObject, const String& name, 
 static void applyTZFromString(JSGlobalObject*, const String&);
 static void applyTLSRejectFromString(JSGlobalObject*, const String&);
 static void applyVerboseFetchFromString(JSGlobalObject*, const String&);
-static bool shouldApplyTZSideEffect(JSGlobalObject*);
+static void applyTZDeleted(JSGlobalObject*);
 
 // TZ side effect for put() and jsProcessEnvCoerceForWrite, so delete-then-set
 // (which drops the CustomAccessor) still updates the process timezone like
@@ -260,6 +263,36 @@ bool JSEnvironmentVariableMap::putByIndex(JSCell* cell, JSGlobalObject* globalOb
     RELEASE_AND_RETURN(scope, Base::putByIndex(cell, globalObject, index, string, shouldThrow));
 }
 
+static bool isHandedBackByCompiledObjects(JSObject* environment, JSGlobalObject* globalObject, PropertyName propertyName)
+{
+    VM& vm = globalObject->vm();
+    if (!vm.hasCompiledCode()) [[likely]]
+        return false;
+    auto scope = DECLARE_THROW_SCOPE(vm);
+
+    auto* uid = propertyName.uid();
+    if (!uid || uid->isSymbol() || uid->isEmpty() || WTF::equal(uid, "TZ"_s) || WTF::equal(uid, "NODE_TLS_REJECT_UNAUTHORIZED"_s) || isProxyEnvVarName(vm, uid))
+        return false;
+    if (isValidOffset(environment->structure()->get(vm, propertyName)))
+        return false;
+
+    bool isBelowCompiledObject = false;
+    for (JSValue above = environment->getPrototypeDirect(); above.isObject(); above = asObject(above)->getPrototypeDirect()) {
+        JSObject* object = asObject(above);
+        Structure* structure = object->structure();
+        if (structure->isCompiledStructure())
+            isBelowCompiledObject = true;
+        else if (structure->typeInfo().overridesPut())
+            return false;
+        PropertySlot slot(environment, PropertySlot::InternalMethodType::Get);
+        bool hasProperty = object->methodTable()->getOwnPropertySlot(object, globalObject, propertyName, slot);
+        RETURN_IF_EXCEPTION(scope, false);
+        if (hasProperty)
+            return isBelowCompiledObject && !(slot.attributes() & PropertyAttribute::ReadOnlyOrAccessorOrCustomAccessorOrValue);
+    }
+    return isBelowCompiledObject;
+}
+
 bool JSEnvironmentVariableMap::defineOwnProperty(JSObject* object, JSGlobalObject* globalObject, PropertyName propertyName, const PropertyDescriptor& descriptor, bool shouldThrow)
 {
     VM& vm = globalObject->vm();
@@ -278,6 +311,15 @@ bool JSEnvironmentVariableMap::defineOwnProperty(JSObject* object, JSGlobalObjec
             && descriptor.enumerablePresent() && descriptor.enumerable())) {
         throwError(globalObject, scope, ErrorCode::ERR_INVALID_OBJECT_DEFINE_PROPERTY, "'process.env' only accepts a configurable, writable, and enumerable data descriptor"_s);
         return false;
+    }
+
+    bool isHandedBack = isHandedBackByCompiledObjects(object, globalObject, propertyName);
+    RETURN_IF_EXCEPTION(scope, false);
+    if (isHandedBack) [[unlikely]] {
+        JSString* string = coerceEnvValue(globalObject, scope, descriptor.value());
+        RETURN_IF_EXCEPTION(scope, false);
+        PropertyDescriptor variable(string, 0);
+        RELEASE_AND_RETURN(scope, JSObject::defineOwnProperty(object, globalObject, propertyName, variable, shouldThrow));
     }
 
     // Node's EnvDefiner delegates to EnvSetter (plain assignment). put() keeps TZ/proxy
@@ -343,10 +385,7 @@ bool JSEnvironmentVariableMap::deleteProperty(JSCell* cell, JSGlobalObject* glob
     // the CustomAccessor and existing Dates keep the old offset. put() handles re-set.
     auto* uid = propertyName.publicName();
     if (uid && WTF::equal(uid, "TZ"_s)) {
-        if (shouldApplyTZSideEffect(globalObject)) {
-            WTF::setTimeZoneOverride(String());
-            resetDateCachesAfterTimeZoneChange(vm);
-        }
+        applyTZDeleted(globalObject);
         auto* clientData = WebCore::clientData(vm);
         DeletePropertySlot dataSlot;
         Base::deleteProperty(cell, globalObject, clientData->builtinNames().dataPrivateName(), dataSlot);
@@ -360,9 +399,7 @@ bool JSEnvironmentVariableMap::deleteProperty(JSCell* cell, JSGlobalObject* glob
     RELEASE_AND_RETURN(scope, Base::deleteProperty(cell, globalObject, propertyName, slot));
 }
 
-extern "C" int Bun__getTLSRejectUnauthorizedValue();
 extern "C" void Bun__setTLSRejectUnauthorizedValue(int value);
-extern "C" int Bun__getVerboseFetchValue();
 extern "C" void Bun__setVerboseFetchValue(int value);
 
 ALWAYS_INLINE static Identifier NODE_TLS_REJECT_UNAUTHORIZED_PRIVATE_PROPERTY(VM& vm)
@@ -518,10 +555,7 @@ JSC_DEFINE_HOST_FUNCTION(jsProcessEnvResetForDelete, (JSGlobalObject * globalObj
     auto keyView = asString(key)->view(globalObject);
     RETURN_IF_EXCEPTION(scope, {});
     if (WTF::equal(keyView, "TZ"_s)) {
-        if (shouldApplyTZSideEffect(globalObject)) {
-            WTF::setTimeZoneOverride(String());
-            resetDateCachesAfterTimeZoneChange(vm);
-        }
+        applyTZDeleted(globalObject);
     } else if (WTF::equal(keyView, "NODE_TLS_REJECT_UNAUTHORIZED"_s)) {
         applyTLSRejectFromString(globalObject, String());
     }
@@ -588,12 +622,10 @@ static ALWAYS_INLINE void syncWindowsEnv(SharedEnvStore* store, const String& ke
 // Only the JS-visible `process.env` is shared; Bun's Zig-side env map (Bun.env,
 // fetch proxy resolution) is still snapshotted per worker.
 
-// The store for the tree this global belongs to, or null if it's in none. The
-// context can be gone during teardown, when a surviving process.env is read.
+// The store for the tree this global belongs to, or null if it's in none.
 static SharedEnvStore* sharedEnvStoreFor(Zig::GlobalObject* globalObject)
 {
-    auto* context = globalObject->scriptExecutionContext();
-    return context ? context->sharedEnvStore() : nullptr;
+    return globalObject->m_sharedEnvStore.get();
 }
 
 // Resolve via the object's own global, never the lexical one: a cross-realm read
@@ -703,6 +735,16 @@ static void applyTZFromString(JSGlobalObject* globalObject, const String& value)
     if (value.length() < 32 && WTF::setTimeZoneOverride(value))
         resetDateCachesAfterTimeZoneChange(JSC::getVM(globalObject));
 }
+extern "C" void Bun__VM__restoreTestTimeZone(void* bunVM);
+
+// `bun test` goes back to the zone it started with: $TZ, or UTC if that isn't set.
+static void applyTZDeleted(JSGlobalObject* globalObject)
+{
+    if (!isBunTest)
+        applyTZFromString(globalObject, String());
+    else if (shouldApplyTZSideEffect(globalObject))
+        Bun__VM__restoreTestTimeZone(bunVM(globalObject));
+}
 static void applyTLSRejectFromString(JSGlobalObject*, const String& value)
 {
     /* Node only treats the exact string "0" as disabling verification. */
@@ -803,9 +845,8 @@ bool JSSharedEnvMap::deleteProperty(JSCell* cell, JSGlobalObject* globalObject, 
     // existing Date instances keep the deleted zone's offset.
     String key(uid);
     String normalizedKey = SharedEnvStore::normalizeKey(key);
-    if (normalizedKey == "TZ"_s && shouldApplyTZSideEffect(globalObject)) {
-        WTF::setTimeZoneOverride(String());
-        resetDateCachesAfterTimeZoneChange(JSC::getVM(globalObject));
+    if (normalizedKey == "TZ"_s) {
+        applyTZDeleted(globalObject);
     } else if (normalizedKey == "NODE_TLS_REJECT_UNAUTHORIZED"_s) {
         applyTLSRejectFromString(globalObject, String());
     } else if (isProxyEnvVarName(JSC::getVM(globalObject), normalizedKey)) {
@@ -920,7 +961,10 @@ bool isProcessEnvClassInfo(const JSC::ClassInfo* classInfo)
     return classInfo == JSEnvironmentVariableMap::info() || classInfo == JSSharedEnvMap::info();
 }
 
-RefPtr<SharedEnvStore> ensureSharedEnvStoreForWorker(Zig::GlobalObject* globalObject)
+// SHARE_ENV store for a worker spawned from `globalObject`: the spawner's existing store,
+// else a fresh one seeded from its `process.env` (then swapped to a write-through view).
+// Returns null if seeding threw.
+static RefPtr<SharedEnvStore> ensureSharedEnvStoreForWorker(Zig::GlobalObject* globalObject)
 {
     VM& vm = globalObject->vm();
     auto scope = DECLARE_THROW_SCOPE(vm);
@@ -962,8 +1006,8 @@ RefPtr<SharedEnvStore> ensureSharedEnvStoreForWorker(Zig::GlobalObject* globalOb
     if (auto* existing = sharedEnvStoreFor(globalObject))
         return existing;
 
-    // Publish before creating the view, which resolves its store via the context.
-    globalObject->scriptExecutionContext()->setSharedEnvStore(store.get());
+    // Publish before creating the view, which resolves its store via the global object.
+    globalObject->m_sharedEnvStore = store.ptr();
 
     // Swap this global's process.env to the shared, write-through variant.
     auto* shared = createSharedEnvironmentVariablesMap(globalObject).getObject();
@@ -990,9 +1034,52 @@ RefPtr<SharedEnvStore> ensureSharedEnvStoreForWorker(Zig::GlobalObject* globalOb
     }
 
     // Compiled code keeps what the first read of process.env and of Bun.env gave.
-    JSC::AOT::hostDidReplaceProperty(globalObject, envIdentifier.impl());
+    if (globalObject->vm().hasCompiledCode()) [[unlikely]]
+        JSC::AOT::hostDidReplaceProperty(globalObject, envIdentifier.impl());
 
     return store;
+}
+
+extern "C" SharedEnvStore* Bun__SharedEnvStore__ensure(JSGlobalObject* globalObject) { return ensureSharedEnvStoreForWorker(defaultGlobalObject(globalObject)).leakRef(); }
+
+extern "C" void Bun__SharedEnvStore__deref(SharedEnvStore* store) { store->deref(); }
+
+extern "C" void Bun__SharedEnvStore__join(SharedEnvStore* store, JSGlobalObject* lexicalGlobalObject)
+{
+    auto* globalObject = defaultGlobalObject(lexicalGlobalObject);
+    // Publish before creating the view, which resolves its store via the global object.
+    globalObject->m_sharedEnvStore = store;
+    globalObject->m_processEnvObject.set(globalObject->vm(), globalObject, createSharedEnvironmentVariablesMap(globalObject).getObject());
+}
+
+extern "C" JSObject* Bun__ProcessEnv__ifCreated(JSGlobalObject* globalObject) { return defaultGlobalObject(globalObject)->m_processEnvObject.get(); }
+
+extern "C" void Bun__ProcessEnv__createFrom(JSGlobalObject* lexicalGlobalObject, FfiSlice<std::array<StringImpl*, 2>> variables)
+{
+    auto* globalObject = defaultGlobalObject(lexicalGlobalObject);
+    VM& vm = globalObject->vm();
+    auto scope = DECLARE_TOP_EXCEPTION_SCOPE(vm);
+#if OS(WINDOWS)
+    JSObject* env = variables.len
+        ? constructEmptyObject(globalObject, globalObject->objectPrototype(), std::min<size_t>(variables.len, JSFinalObject::maxInlineCapacity))
+        : constructEmptyObject(globalObject);
+#else
+    auto* env = JSEnvironmentVariableMap::create(vm, JSEnvironmentVariableMap::createStructure(vm, globalObject, globalObject->objectPrototype()));
+#endif
+    for (auto& [characters, value] : variables.span()) {
+        auto name = Identifier::fromString(vm, String(characters));
+        if (env->getDirect(vm, name))
+            continue;
+#if OS(WINDOWS)
+        env->putDirectMayBeIndex(globalObject, name, jsString(vm, String(value)));
+#else
+        env->putInitialValue(globalObject, name, jsString(vm, String(value)));
+#endif
+        // A name that is an index is defined as an element, which throws only when there is no memory.
+        if (scope.exception()) [[unlikely]]
+            break;
+    }
+    globalObject->m_processEnvObject.set(vm, globalObject, env);
 }
 
 JSObject* createEnvironmentVariablesMap(Zig::GlobalObject* globalObject)
@@ -1123,4 +1210,9 @@ JSObject* createEnvironmentVariablesMap(Zig::GlobalObject* globalObject)
     return object;
 #endif
 }
+}
+
+extern "C" JSC::EncodedJSValue Bun__Process__getEnvObjectIfCreated(JSC::JSGlobalObject* globalObject)
+{
+    return JSC::JSValue::encode(defaultGlobalObject(globalObject)->m_processEnvObject.get());
 }

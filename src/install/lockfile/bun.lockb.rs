@@ -156,7 +156,7 @@ pub(crate) fn save(
     *end_pos = stream.get_pos()?;
     stream.write_int_le(0u64)?;
 
-    if cfg!(debug_assertions) {
+    if cfg!(all(windows, debug_assertions)) {
         for res in this.packages.items_resolution() {
             let path = match res.tag {
                 ResolutionTag::Folder => res.folder(),
@@ -165,10 +165,7 @@ pub(crate) fn save(
                 ResolutionTag::Workspace => res.workspace(),
                 _ => continue,
             };
-            debug_assert!(!strings::contains_char(
-                this.str(path),
-                bun_paths::SEP_WINDOWS
-            ));
+            debug_assert!(!strings::contains_char(this.str(path), b'\\'));
         }
     }
 
@@ -316,19 +313,14 @@ fn fill_map<V: Copy>(
         return Err(crate::Error::InvalidLockfile);
     }
     map.ensure_total_capacity(values.len())?;
-    // SAFETY: capacity reserved above; both columns are fully
-    // overwritten by `copy_from_slice` before `re_index` reads them.
-    unsafe { map.set_entries_len(values.len()) };
-    map.keys_mut().copy_from_slice(keys);
-    map.values_mut().copy_from_slice(values);
-    map.re_index()?;
+    map.set_entries(keys, values.iter().copied());
     Ok(())
 }
 
 pub(crate) fn load(
     lockfile: &mut Lockfile,
     stream: &mut Stream,
-    log: &mut Log,
+    log: &Log,
     manager: Option<&PackageManager>,
 ) -> Result<SerializerLoadResult, Error> {
     let mut res = SerializerLoadResult::default();
@@ -448,7 +440,7 @@ pub(crate) fn load(
             .ensure_total_capacity(overrides_name_hashes.len())?;
         let override_versions_external: Vec<dependency::External> = buffers::read_array(stream)?;
         let mut context = dependency::Context {
-            log: &mut *log,
+            log,
             buffer: lockfile.buffers.string_bytes.as_slice(),
         };
         debug_assert_eq!(
@@ -504,7 +496,7 @@ pub(crate) fn load(
             existing_buf: string_bytes,
         };
         let mut context = dependency::Context {
-            log: &mut *log,
+            log,
             buffer: string_bytes,
         };
 
@@ -564,7 +556,7 @@ pub(crate) fn load(
         let string_bytes: &[u8] = buffers.string_bytes.as_slice();
         overrides.scoped.reserve(parents.len());
         let mut context = dependency::Context {
-            log: &mut *log,
+            log,
             buffer: string_bytes,
         };
         for ((parent, range), dep) in parents.iter().zip(ranges.iter()).zip(deps.iter()) {

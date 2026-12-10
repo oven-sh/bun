@@ -1,6 +1,9 @@
+use std::borrow::Cow;
+
 use bun_core::strings::EncodingNonAscii;
 use bun_core::{String as BunString, StringView, strings};
 use bun_jsc::bindgen::{self, JsHeap, JsLocal};
+use bun_jsc::virtual_machine::VirtualMachine;
 use bun_jsc::{JSValue, bun_string_jsc};
 use bun_sys::UV_E;
 
@@ -41,8 +44,7 @@ pub(crate) fn uv_translate_sys_error(errno: f64) -> i32 {
     }
     #[cfg(windows)]
     {
-        let uv_err = bun_libuv_sys::uv_translate_sys_error(n);
-        if uv_err != 0 { uv_err } else { -UV_E::INVAL }
+        bun_errno::uv_translate_sys_error(n)
     }
     #[cfg(not(windows))]
     {
@@ -58,6 +60,36 @@ pub(crate) fn uv_translate_sys_error(errno: f64) -> i32 {
 /// libuv's -4081. `UV_E` is the one table that is libuv-correct everywhere.
 pub(crate) fn ecanceled_error_code() -> i32 {
     -UV_E::CANCELED
+}
+
+pub(crate) fn module_to_fork_in_executable(path: &[u8]) -> Option<BunString> {
+    // A script that an executable runs as `bun`: what it starts is `bun` too, whatever environment it passes on.
+    if bun_core::env_var::feature_flag::BUN_BE_BUN::get().unwrap_or(false) {
+        return Some(BunString::EMPTY);
+    }
+    let vm = VirtualMachine::get();
+    let graph = vm.standalone_module_graph?;
+    if crate::cli::run_compiled::runs_compiled_code() {
+        return None;
+    }
+    let is_absolute = bun_paths::is_absolute(path);
+    let specifier = match is_absolute || path.starts_with(b"./") || path.starts_with(b"../") {
+        true => Cow::Borrowed(path),
+        false => Cow::Owned([b"./", path].concat()),
+    };
+    let module = bun_jsc::web_worker::find_module_in_executable(vm, &specifier).or_else(|| {
+        let entry = bun_jsc::compiled_program::find_entry_point_by_source_path(path)?;
+        Some(bun_jsc::compiled_program::module_key(entry))
+    });
+    if let Some(module) = module {
+        return Some(BunString::clone_utf8(module));
+    }
+    // `__filename` of a bundle is the path that the file had at the build, and the file may still lie there:
+    // `fork(__filename)` starts the program again.
+    if graph.compiled_program.is_none() && is_absolute {
+        return None;
+    }
+    Some(BunString::EMPTY)
 }
 
 /// `extractedSplitNewLines` for ASCII/Latin1 strings.
@@ -77,6 +109,16 @@ pub(crate) fn extracted_split_new_lines_fast_path_strings_only(
         EncodingNonAscii::Utf8 => strings::is_all_ascii(value.byte_slice())
             .then(|| split(value.byte_slice(), BunString::clone_utf8)),
     }
+}
+
+/// The numbers count from 0 without gaps.
+pub(crate) fn diff_numbers(actual: &[u8], expected: &[u8]) -> Vec<i32> {
+    let [a, b] =
+        [actual, expected].map(|it| bun_core::vec_from_bytes::<u32>(it).unwrap_or_default());
+    let distinct = a.iter().chain(&b).max().map_or(0, |&max| max as usize + 1);
+    let hunks = bun_text_diff::tokens::diff_ids(&a, &b, distinct, usize::MAX).unwrap_or_default();
+    let ends = |h: bun_text_diff::Hunk| [h.a_lo, h.a_hi, h.b_lo, h.b_hi].map(|end| end as i32);
+    hunks.into_iter().flat_map(ends).collect()
 }
 
 fn split<T: Copy + PartialEq + From<u8>>(
@@ -128,16 +170,12 @@ impl<'a, T: Copy + PartialEq + From<u8>> SplitNewlineIterator<'a, T> {
 }
 
 pub(crate) fn normalize_encoding<'a>(heap: &JsHeap<'a>, encoding: &BunString) -> JsLocal<'a> {
-    // SAFETY: the name of an encoding is a string the VM already has.
-    let global = unsafe { heap.global() };
     let found = if encoding.length() == 0 {
         Some(Encoding::Utf8)
     } else {
         Encoding::from_bun_string(encoding)
     };
-    found.map_or(JsLocal::UNDEFINED, |found| {
-        JsLocal::new(heap, found.to_js(global))
-    })
+    found.map_or(JsLocal::UNDEFINED, |found| found.to_js(heap))
 }
 
 pub(crate) fn parse_env<'a>(heap: &JsHeap<'a>, content: &[u8]) -> bindgen::Result<'a, JsLocal<'a>> {

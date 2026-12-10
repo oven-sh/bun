@@ -2,6 +2,7 @@ const { hideFromStack } = require("internal/shared");
 
 const RegExpPrototypeExec = RegExp.prototype.exec;
 const ArrayIsArray = Array.isArray;
+const StringPrototypeIncludes = String.prototype.includes;
 
 const tokenRegExp = /^[\^_`a-zA-Z\-0-9!#$%&'*+.|~]+$/;
 /**
@@ -77,6 +78,13 @@ function validateString(value: unknown, name: string): void {
   if (typeof value !== "string") throw $ERR_INVALID_ARG_TYPE(name, "string", value);
 }
 
+function validateStringWithoutNullBytes(value: unknown, name: string): void {
+  validateString(value, name);
+  if (StringPrototypeIncludes.$call(value, "\0")) {
+    throw $ERR_INVALID_ARG_VALUE(name, value, "must be a string without null bytes");
+  }
+}
+
 function validateFunction(value: unknown, name: string): void {
   if (typeof value !== "function") throw $ERR_INVALID_ARG_TYPE(name, "function", value);
 }
@@ -87,8 +95,11 @@ function validateBoolean(value: unknown, name: string): void {
 
 /** Validate a string-or-URL path and return it resolved to an absolute path string. */
 function getValidatedPath(p: string | URL): string {
-  if (p instanceof URL) return Bun.fileURLToPath(p);
-  if (typeof p !== "string") throw $ERR_INVALID_ARG_TYPE("path", "string or URL", p);
+  if (typeof p !== "string") {
+    const path = require("internal/url").toPathIfFileURL(p);
+    if (typeof path !== "string") throw $ERR_INVALID_ARG_TYPE("path", "string or URL", p);
+    return path;
+  }
   if (p.startsWith("file:")) return Bun.fileURLToPath(p);
   return require("node:path").resolve(p);
 }
@@ -105,14 +116,14 @@ function throwIfNullBytesInFileName(filename: string): void {
  * path.resolve, no "file:"-prefix string sniffing), and rejects null bytes.
  */
 function getValidatedFsPath(p: string | Uint8Array | URL, propName: string = "path"): string | Uint8Array {
-  if (p instanceof URL) p = Bun.fileURLToPath(p);
+  if (typeof p !== "string") p = require("internal/url").toPathIfFileURL(p);
   if (typeof p === "string") {
     if (p.indexOf("\u0000") !== -1) {
       throw $ERR_INVALID_ARG_VALUE(propName, p, "must be a string, Uint8Array, or URL without null bytes");
     }
     return p;
   }
-  if (p instanceof Uint8Array) {
+  if (require("node:util/types").isUint8Array(p)) {
     if (p.indexOf(0) !== -1) {
       throw $ERR_INVALID_ARG_VALUE(propName, p, "must be a string, Uint8Array, or URL without null bytes");
     }
@@ -121,8 +132,14 @@ function getValidatedFsPath(p: string | Uint8Array | URL, propName: string = "pa
   throw $ERR_INVALID_ARG_TYPE(propName, ["string", "Buffer", "URL"], p);
 }
 
+/** A Buffer can have one byte more than the `Uint32Array` that a zlib handle reports to can count. */
+function clampZlibChunkSize(chunkSize: number): number {
+  const max = 2 ** 32 - 1;
+  return chunkSize > max && chunkSize <= max + 1 ? max : chunkSize;
+}
+
 hideFromStack(validateLinkHeaderValue);
-hideFromStack(validateString, validateFunction, validateBoolean);
+hideFromStack(validateString, validateStringWithoutNullBytes, validateFunction, validateBoolean);
 hideFromStack(getValidatedPath, getValidatedFsPath, throwIfNullBytesInFileName);
 
 // Must match jsFunction_validateObject in NodeValidator.cpp. The values are node's:
@@ -145,6 +162,7 @@ export default {
   ) => void,
   validateLinkHeaderValue: validateLinkHeaderValue,
   checkIsHttpToken: checkIsHttpToken,
+  clampZlibChunkSize,
   /** `(value, name, min, max)` */
   validateInteger: $bindgen("node_validators.bind.ts", "validateInteger") as (
     value: unknown,
@@ -161,6 +179,8 @@ export default {
   ) => void,
   /** `(value, name)` */
   validateString,
+  /** `(value, name)` */
+  validateStringWithoutNullBytes,
   /** `(number, name)` */
   validateFiniteNumber: $bindgen("node_validators.bind.ts", "validateFiniteNumber") as (
     number: unknown,
@@ -218,7 +238,6 @@ export default {
     name: string,
     oneOf: readonly unknown[],
   ) => void,
-  isUint8Array: (value: unknown): value is Uint8Array => value instanceof Uint8Array,
   /** `(path)` — accepts a string or file URL, returns it resolved to an absolute path string */
   getValidatedPath,
   getValidatedFsPath,

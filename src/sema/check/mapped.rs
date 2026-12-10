@@ -10,6 +10,9 @@ use crate::resolve::{is_cased_since_unicode_16, to_lowercase_unicode_15, to_uppe
 use crate::util::SharedSort;
 use smallvec::SmallVec;
 
+/// How much stack `isGenericMappedType` of types from one declaration takes before it counts as having no end.
+const MOST_STACK_OF_GENERIC_MAPPED_TYPES: isize = 12 << 20;
+
 /// `accessNode` of `getIndexedAccessTypeOrUndefined`. `None` is an access produced by instantiation
 /// or by a constraint. `Other` is a name in a pattern, where nothing is reported yet.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -203,17 +206,25 @@ impl<'p, 's> Checker<'p, 's> {
             TypeData::Substitution { base, constraint } => {
                 self.generic_object_flags_of_all(&[base, constraint])
             }
-            _ => {
-                let flags = self.flags(ty);
-                (
-                    flags & tf::INSTANTIABLE_NON_PRIMITIVE != 0
-                        || self.is_generic_mapped_type(ty)
-                        || self.is_generic_tuple_type(ty),
-                    flags & (tf::INSTANTIABLE_NON_PRIMITIVE | tf::INDEX) != 0
-                        || self.is_generic_string_like_type(ty),
-                    self.is_mapped_type(ty),
-                )
+            TypeData::Anon {
+                origin: Origin::Mapped(file, node),
+                mapper,
+            } => (
+                self.is_mapped_type_generic(ty, file, node, mapper),
+                false,
+                true,
+            ),
+            TypeData::Tuple { .. } => (self.is_generic_tuple_type(ty), false, false),
+            TypeData::Template { .. } | TypeData::StringMapping { .. } => {
+                (false, self.is_generic_string_like_type(ty), false)
             }
+            TypeData::TypeParam(..)
+            | TypeData::ThisParam(_)
+            | TypeData::Marker(_)
+            | TypeData::IndexedAccess { .. }
+            | TypeData::Cond { .. } => (true, true, false),
+            TypeData::Keyof(_) => (false, true, false),
+            _ => (false, false, false),
         }
     }
 
@@ -257,7 +268,19 @@ impl<'p, 's> Checker<'p, 's> {
         mapper: MapperId,
     ) -> bool {
         let constraint = self.mapped_keys(ty);
-        if self.is_generic_index_type(constraint) {
+        let is_generic = if self.types().member_flags(constraint) & tf::OBJECT == 0 {
+            self.is_generic_index_type(constraint)
+        } else if self.mapped_types_with_object_keys.contains(&ty) {
+            // The keys of `ty` are `ty` itself, as in `type A = [...[{ [P in A[0]]: 1 }]]`.
+            // `isGenericMappedType` has no guard.
+            false
+        } else {
+            self.mapped_types_with_object_keys.push(ty);
+            let is_generic = self.is_generic_index_type(constraint);
+            self.mapped_types_with_object_keys.pop();
+            is_generic
+        };
+        if is_generic {
             return true;
         }
         // It's also generic if its `as` clause mentions something generic other than the key, so
@@ -279,8 +302,14 @@ impl<'p, 's> Checker<'p, 's> {
         }
         // In `{ [K in "a" as Z<T[]>]: 1 }`, every level is a different type from the same declaration.
         let is_in_progress = (self.generic_mapped_types_in_progress).contains(&(file, node));
+        if self.generic_mapped_types_in_progress.is_empty() {
+            self.stack_below_generic_mapped_types = self.stack_in_use();
+        }
         self.generic_mapped_types_in_progress.push((file, node));
-        let name = if is_in_progress && self.is_half_of_stack_in_use() {
+        let used = self.stack_in_use() - self.stack_below_generic_mapped_types;
+        let is_endless =
+            used > MOST_STACK_OF_GENERIC_MAPPED_TYPES.min(self.stack_limit as isize / 2);
+        let name = if is_in_progress && is_endless {
             self.generic_mapped_types_cut_short.push(ty);
             self.instantiation_count = 5_000_000;
             self.instantiation_too_deep()
@@ -606,6 +635,13 @@ impl<'p, 's> Checker<'p, 's> {
                     let key = self.key_of_assignment_declaration(file, e);
                     (file, (key, Default::default()))
                 }
+                // `export = x` is keyed by "x".
+                Some((file, Decl::ExportExpr(statement)))
+                    if let StmtKind::ExportAssign(e) = self.hir(file)[statement].kind
+                        && let ExprKind::Ident(name) = self.hir(file)[e].kind =>
+                {
+                    return Some(self.string_literal(name, false));
+                }
                 // An alias: `export { x as "0" }`.
                 None if !text.starts_with(crate::atom::SYMBOL_NAME_PREFIX) => {
                     return Some(self.string_literal(prop.name, false));
@@ -816,6 +852,31 @@ impl<'p, 's> Checker<'p, 's> {
         self.indexed_access_worker(obj, index, access_flags, access_node, None)
     }
 
+    /// The same for a property of an object pattern, whose name is `key`. Where `obj` has only a string index signature,
+    /// `key_into_string_index_only` turns `index` into `string`, and `getPropertyNameFromIndex` takes the name from the
+    /// node. So `{ toString }` is the method of `Object`, unlike `obj["toString"]`.
+    pub(super) fn indexed_access_of_property_in_pattern(
+        &mut self,
+        (obj, index): (TypeId, TypeId),
+        access_flags: AccessFlags,
+        access_node: AccessNode,
+        (file, key): (FileId, PropKey),
+    ) -> Option<TypeId> {
+        let is_named = match key {
+            PropKey::Computed(k) => hir::is_string_or_numeric_literal_like(self.hir(file), k),
+            _ => true,
+        };
+        let reduced = self.reduced(obj);
+        if is_named
+            && self.is_string_index_signature_only(reduced)
+            && let Some(name) = self.property_name_of_type(index)
+            && let Some((prop, mapper)) = self.get_property_of_type(reduced, name)
+        {
+            return Some(self.type_of_prop(prop, mapper));
+        }
+        self.indexed_access_of_binding_element(obj, index, access_flags, access_node)
+    }
+
     /// `getIndexedAccessTypeOrUndefined(obj, index, access_flags, nil, nil)`
     pub(super) fn indexed_access_with_flags(
         &mut self,
@@ -883,6 +944,25 @@ impl<'p, 's> Checker<'p, 's> {
         if let TypeData::Union(keys) = self.data(index)
             && !self.is_boolean(index)
         {
+            let read_at = match access_node {
+                AccessNode::ElementAccess(file, e)
+                    if !access_flags.intersects(AccessFlags::WRITING | AccessFlags::CONTEXTUAL) =>
+                {
+                    Some((file, e))
+                }
+                _ => None,
+            };
+            if let Some((file, e)) = read_at
+                && let Some(declared) = self.types_of_properties_under_keys.get(&(holder, index))
+            {
+                let declared = std::sync::Arc::clone(declared);
+                let types: SmallVec<[TypeId; 8]> = declared
+                    .iter()
+                    .map(|&ty| self.flow_type_of_reference(file, e, ty))
+                    .collect();
+                return Some(self.union_with_alias(&types, alias));
+            }
+            let cycles_before = self.cycles;
             let mut types: SmallVec<[TypeId; 8]> = SmallVec::with_capacity(keys.len());
             let mut was_missing_prop = false;
             for &key in keys.iter() {
@@ -906,6 +986,9 @@ impl<'p, 's> Checker<'p, 's> {
             if was_missing_prop {
                 return None;
             }
+            if read_at.is_some() && self.cycles == cycles_before {
+                self.keep_types_of_properties_under_keys(holder, index, &keys[..]);
+            }
             return Some(if access_flags.contains(AccessFlags::WRITING) {
                 self.intersection_with_alias(&types, alias)
             } else {
@@ -918,6 +1001,36 @@ impl<'p, 's> Checker<'p, 's> {
             access_node,
             access_flags,
         )
+    }
+
+    fn keep_types_of_properties_under_keys(
+        &mut self,
+        holder: TypeId,
+        index: TypeId,
+        keys: &[TypeId],
+    ) {
+        let cycles_before = self.cycles;
+        let mut seen = crate::util::FxHashSet::default();
+        let mut declared = Vec::new();
+        for &key in keys {
+            let Some(name) = self.property_name_of_type(key) else {
+                return;
+            };
+            let Some((prop, mapper)) = self.get_property_of_type(holder, name) else {
+                return;
+            };
+            let ty = self.type_of_prop(prop, mapper);
+            if ty == TypeId::UNRESOLVED {
+                return;
+            }
+            if seen.insert(ty) {
+                declared.push(ty);
+            }
+        }
+        if self.cycles == cycles_before {
+            self.types_of_properties_under_keys
+                .insert((holder, index), declared.into());
+        }
     }
 
     /// The start of `getIndexedAccessTypeOrUndefined`. If the reduced `obj` has only a string index
@@ -1074,6 +1187,19 @@ impl<'p, 's> Checker<'p, 's> {
         }
     }
 
+    /// What an object literal of an untyped file, or a union of them, holds under a name that it doesn't have: anything. See
+    /// `type_of_name_that_some_literals_have`.
+    fn type_under_name_in_literals(
+        &mut self,
+        literals: TypeId,
+        name: Option<Atom>,
+        access_flags: AccessFlags,
+    ) -> TypeId {
+        let name = name.filter(|_| !access_flags.contains(AccessFlags::WRITING));
+        let held = name.and_then(|name| self.type_of_name_that_some_literals_have(literals, name));
+        held.unwrap_or(TypeId::ANY)
+    }
+
     /// `getPropertyTypeForIndexType`. `object` is a reduced apparent type, and `holder` is what
     /// `apparent_type_or_type_variable` returns for it. The index pair is `indexType`, which isn't a union, and
     /// `fullIndexType`.
@@ -1094,6 +1220,13 @@ impl<'p, 's> Checker<'p, 's> {
             if access_flags.contains(AccessFlags::CONTEXTUAL) {
                 let ty = self.contextual_property(object, name);
                 return Some(ty.unwrap_or(TypeId::ANY));
+            }
+            if name == known::length
+                && access_expression.is_none()
+                && !access_flags.contains(AccessFlags::WRITING)
+                && let Some(length) = self.type_of_tuple_length(object)
+            {
+                return Some(length);
             }
             if let Some((prop, mapper)) = self.get_property_of_type(holder, name) {
                 if !access_flags.contains(AccessFlags::WRITING) {
@@ -1261,7 +1394,7 @@ impl<'p, 's> Checker<'p, 's> {
                 return Some(TypeId::NEVER);
             }
             if self.is_js_literal_type(object) {
-                return Some(TypeId::ANY);
+                return Some(self.type_under_name_in_literals(object, name, access_flags));
             }
             if let Some((file, e)) = access_expression
                 && !self.is_const_enum_object(object)
@@ -1303,7 +1436,9 @@ impl<'p, 's> Checker<'p, 's> {
                     && !access_flags.contains(AccessFlags::SUPPRESS_NO_IMPLICIT_ANY_ERROR)
                 {
                     let printed = self.apparent_type_of_intersection(object);
+                    let from = self.reported.len();
                     self.report_implicit_any_element((file, e), printed, (index, full_index), name);
+                    self.keep_reported_about_early_members(object, from);
                 }
                 return None;
             }
@@ -1313,7 +1448,7 @@ impl<'p, 's> Checker<'p, 's> {
             return Some(TypeId::UNDEFINED);
         }
         if self.is_js_literal_type(object) {
-            return Some(TypeId::ANY);
+            return Some(self.type_under_name_in_literals(object, name, access_flags));
         }
         if let Some(index_node) = self.span_of_index_node(access_node) {
             let is_bigint_literal = match access_node {
@@ -1468,7 +1603,7 @@ impl<'p, 's> Checker<'p, 's> {
             && (is_repeatable || !is_member)
         {
             // The call in progress will overwrite the entry.
-            if !is_repeatable && self.may_be_in_flight(q) && self.stack.contains(&q) {
+            if !is_repeatable && self.is_in_flight(q) {
                 self.note_cycle();
             }
             return known;
@@ -1500,7 +1635,7 @@ impl<'p, 's> Checker<'p, 's> {
             // If the query was in progress several times, the outermost one stores last.
             (Ok(stored), None) => {
                 let entry = (ty, is_repeatable);
-                let is_inner = self.may_be_in_flight(q) && self.stack.contains(&q);
+                let is_inner = self.is_in_flight(q);
                 let stored = match is_inner || !is_repeatable {
                     true => stored.held_back(),
                     false => stored,
@@ -1547,7 +1682,21 @@ impl<'p, 's> Checker<'p, 's> {
             let value = self.reduced(value);
             if value.is_never() || self.is_union(value) {
                 let distributed_over = mapper;
+                let filter = match for_constraint {
+                    true => None,
+                    false => self.filter_by_conditional(file, node, check_declared, mapper),
+                };
                 let map_member = |c: &mut Self, part: TypeId| {
+                    if let Some((extends_ty, keeps_assignable)) = filter
+                        && !c.has_any_flag(part)
+                        && part != TypeId::WILDCARD
+                        && !c.could_contain_type_variables(part)
+                    {
+                        return match c.is_assignable(part, extends_ty) == keeps_assignable {
+                            true => part,
+                            false => TypeId::NEVER,
+                        };
+                    }
                     let one = c.prepend_type_mapping(check_declared, part, distributed_over);
                     if for_constraint {
                         // The type arguments of the union that is distributed over.
@@ -1587,6 +1736,60 @@ impl<'p, 's> Checker<'p, 's> {
             for_constraint,
             alias,
         )
+    }
+
+    /// FOR SPEED: if the conditional type at `node` is `T extends U ? T : never` or `T extends U ? never : T`, like `Extract` and
+    /// `Exclude`, returns `U` and whether it keeps what is assignable to `U`. `T` is `check_declared`. No mapper is made for
+    /// each member of a union then.
+    fn filter_by_conditional(
+        &mut self,
+        file: FileId,
+        node: TypeNodeId,
+        check_declared: TypeId,
+        mapper: MapperId,
+    ) -> Option<(TypeId, bool)> {
+        let hir = self.hir(file);
+        let TypeNodeKind::Cond {
+            check,
+            extends,
+            yes,
+            no,
+        } = hir[node].kind
+        else {
+            return None;
+        };
+        let plain_name = |node: TypeNodeId| match hir[node].kind {
+            TypeNodeKind::Ref { name, args } if name.len() == 1 && args.is_empty() => {
+                hir.texts(name).next()
+            }
+            _ => None,
+        };
+        let is_never =
+            |node: TypeNodeId| matches!(hir[node].kind, TypeNodeKind::Keyword(Keyword::Never));
+        let checked = plain_name(check)?;
+        let keeps_assignable = is_never(no);
+        let kept = match keeps_assignable {
+            true => yes,
+            false if is_never(yes) => no,
+            false => return None,
+        };
+        if plain_name(kept) != Some(checked) {
+            return None;
+        }
+        let extends_declared = self.type_from_node(file, extends);
+        // Neither depends on a member that `T` stands for.
+        let is_other_type_param = extends_declared != check_declared
+            && self.flags(extends_declared) & tf::TYPE_PARAMETER != 0;
+        if !is_other_type_param && self.could_contain_type_variables(extends_declared) {
+            return None;
+        }
+        let extends_ty = self.instantiate(extends_declared, mapper);
+        let is_plain = extends_ty != TypeId::UNKNOWN
+            && extends_ty != TypeId::WILDCARD
+            && extends_ty != TypeId::UNRESOLVED
+            && !self.has_any_flag(extends_ty)
+            && !self.could_contain_type_variables(extends_ty);
+        is_plain.then_some((extends_ty, keeps_assignable))
     }
 
     /// Returns the element count of the tuple type node at `node`, if it has no optional or rest elements.
@@ -1638,7 +1841,19 @@ impl<'p, 's> Checker<'p, 's> {
                 return TypeId::UNRESOLVED;
             };
             // A cache hit skips the lookups below. A miss does them in tsgo's order and fills the cache afterwards.
-            let root = self.conditional_roots.get(&(file, node)).cloned();
+            let root = self.conditional_roots.get(&(file, node)).map(|root| {
+                let mut infer_params = SmallVec::new();
+                for &param in root.infer_params.iter() {
+                    infer_params.push(param);
+                }
+                ConditionalRoot {
+                    check_declared: root.check_declared,
+                    check_variable: root.check_variable,
+                    extends_declared: root.extends_declared,
+                    check_tuples: root.check_tuples,
+                    infer_params,
+                }
+            });
             let mark = self.non_cacheable_mark();
             let (check_declared, check_variable) = match &root {
                 Some(root) => (root.check_declared, root.check_variable),
@@ -1963,7 +2178,7 @@ impl<'p, 's> Checker<'p, 's> {
     // ───────────────────────────── mapped types ─────────────────────────────
 
     pub(super) fn mapped_decl(&self, file: FileId, node: TypeNodeId) -> &'p Mapped {
-        let hir = self.hir(file);
+        let hir = &self.trees_of_any_file(file).hir;
         let TypeNodeKind::Mapped(m) = hir[node].kind else {
             unreachable!("not a mapped type node")
         };
@@ -2033,9 +2248,36 @@ impl<'p, 's> Checker<'p, 's> {
             self.links.note_circular_mapped_constraint();
             return TypeId::ERROR;
         }
+        let outermost = self.active_mappers.serial_of_outermost();
+        if self.instantiation_limit_hits != 0
+            && let Some(&(under, known, tainted_under)) =
+                self.mapped_constraints_up_to_a_limit.get(&key)
+            && (under == 0 || under == outermost && tainted_under == self.serial_of_outermost())
+        {
+            // A cache hit records the same marks as recomputing it would.
+            self.instantiation_limit_hits += 1;
+            if under != 0 {
+                self.mark_tainted_by_limit();
+            }
+            return match (self.p.circular_mapped_constraints).get(&self.task, &key) {
+                Some(()) => TypeId::ERROR,
+                None => known,
+            };
+        }
+        let (hits, limits, cycles) = (self.instantiation_limit_hits, self.limits, self.cycles);
         self.mapped_constraints_in_progress
             .push((key, self.stack.len(), false));
         let constraint = self.instantiated_constraint_of_mapped_param(file, node, mapper);
+        let is_tainted = self.limits != limits;
+        if self.instantiation_limit_hits != hits
+            && self.instantiation_count < 5_000_000
+            && self.cycles == cycles
+            && (!is_tainted || outermost != 0)
+        {
+            let under = if is_tainted { outermost } else { 0 };
+            let entry = (under, constraint, self.serial_of_outermost());
+            (self.mapped_constraints_up_to_a_limit).insert(key, entry);
+        }
         // `!popTypeResolution()` in `getResolvedBaseConstraint`
         if (self.mapped_constraints_in_progress.pop()).is_some_and(|it| it.2) {
             (self.p.circular_mapped_constraints).insert(&self.task, key, (), Stored::new());
@@ -2486,9 +2728,7 @@ impl<'p, 's> Checker<'p, 's> {
             match mapped.optional {
                 // `getTemplateTypeFromMappedType` adds the optionality to the declared template type.
                 MappedModifier::Add => c.optional_property(ty),
-                MappedModifier::Remove if is_optional => {
-                    c.filter(ty, |_, m| !m.is_undefined() && m != TypeId::VOID)
-                }
+                MappedModifier::Remove if is_optional => c.type_with_ne_undefined(ty),
                 _ => ty,
             }
         };
@@ -2843,7 +3083,7 @@ impl<'p, 's> Checker<'p, 's> {
                     }
                 }
                 keys.extend(self.structured(m).index_infos().iter().map(|i| i.key));
-                List::Own(keys)
+                List::from(keys)
             }
             // A type that can be anything is iterated as if every string were a property name.
             _ if over_keyof && modifiers_ty.is_some_and(|ty| self.has_any_flag(ty)) => {
@@ -3001,7 +3241,7 @@ impl<'p, 's> Checker<'p, 's> {
             (self.p.mapped_types_with_errors).insert(&self.task, of, (), stored);
             // `resolveMappedTypeMembers` resolves the constraint type of `of` and the members of a
             // reverse mapped modifiers type before the symbol exists. See `circular_mapped_property`.
-            if let Some(at) = self.stack.iter().rposition(|in_progress| *in_progress == q) {
+            if let Some(at) = self.innermost_in_flight(q) {
                 let own = self.mapped_origin(of);
                 let mut constraints = self.mapped_constraints_in_progress.iter();
                 let is_through_members = constraints.any(|it| it.1 > at && Some(it.0) == own)
@@ -3057,8 +3297,13 @@ impl<'p, 's> Checker<'p, 's> {
                 (self.p.mapped_prop_types).insert(&self.task, (of, prop.name), ty, stored)
             }
             Err(open) => {
-                self.cache_provisionally(q, u64::from(ty.0), open);
-                ty
+                // `if links.resolvedType == nil`: the type that an inner evaluation above a `resolution_start` barrier has
+                // assigned stays.
+                let assigned = (self.p.mapped_prop_types).get(&self.task, &(of, prop.name));
+                assigned.unwrap_or_else(|| {
+                    self.cache_provisionally(q, u64::from(ty.0), open);
+                    ty
+                })
             }
         }
     }

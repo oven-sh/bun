@@ -34,9 +34,9 @@ pub struct UpdateRequest {
     pub(crate) is_aliased: bool,
     pub failed: bool,
     /// This must be cloned to handle when the AST store resets.
-    /// ARENA-owned (AST `Expr.Data` store) — raw pointer per LIFETIMES.tsv;
+    /// ARENA-owned (AST `Expr.Data` store);
     /// only valid while the store that allocated it is alive.
-    pub(crate) e_string: Option<*mut js_ast::E::String>,
+    pub(crate) e_string: Option<bun_ast::StoreRef<js_ast::E::String>>,
 }
 
 impl Default for UpdateRequest {
@@ -66,17 +66,11 @@ pub struct UpdateRequestIndex(
     >,
 );
 
-/// Park CLI-lifetime bytes in a process-lifetime static so LSan sees them as
-/// reachable. `UpdateRequest::name`/`version_buf` store raw `&'static`/
+/// Leaks `b`. `UpdateRequest::name`/`version_buf` store raw `&'static`/
 /// `RawSlice` views because they may later be repointed at lockfile buffers.
 fn anchor_cli_bytes(b: Box<[u8]>) -> &'static [u8] {
-    static ANCHOR: bun_threading::Guarded<Vec<Box<[u8]>>> = bun_threading::Guarded::new(Vec::new());
-    let ptr: *const [u8] = &raw const *b;
-    ANCHOR.lock().push(b);
-    // SAFETY: `b`'s heap allocation is owned by `ANCHOR` for the rest of the
-    // process. `Box<[u8]>` is a fat pointer; pushing it into the Vec moves
-    // only the pointer, not the heap data.
-    unsafe { &*ptr }
+    bun_core::asan::ignore_object(b.as_ptr().cast());
+    Box::leak(b)
 }
 
 impl UpdateRequest {
@@ -154,7 +148,7 @@ impl UpdateRequest {
 
     pub fn parse<'a>(
         pm: Option<&mut PackageManager>,
-        log: &mut Log,
+        log: &Log,
         positionals: &[&[u8]],
         update_requests: &'a mut Array,
         subcommand: Subcommand,
@@ -164,7 +158,7 @@ impl UpdateRequest {
     }
     pub fn parse_with_error<'a>(
         mut pm: Option<&mut PackageManager>,
-        log: &mut Log,
+        log: &Log,
         positionals: &[&[u8]],
         update_requests: &'a mut Array,
         subcommand: Subcommand,
@@ -175,19 +169,10 @@ impl UpdateRequest {
         // remove
         'outer: for positional in positionals {
             let mut input: Vec<u8> = strings::trim(positional, b" \n\r\t").to_vec();
-            {
-                // Replacing "\\\\" (2 bytes) with "/" (1 byte) never grows the string, so a
-                // buffer of `input.len` bytes is always sufficient. Previously this was a
-                // fixed `[2048]u8` stack array which overflowed for longer positionals.
-                let mut temp = vec![0u8; input.len()];
-                // `strings::replace` returns the replacement count.
-                let len = strings::replace(&input, b"\\\\", b"/", &mut temp);
-                let new_len = input.len() - len;
-                let input2 = &mut temp[..new_len];
-                bun_paths::resolve_path::platform_to_posix_in_place(input2);
-                input[..new_len].copy_from_slice(input2);
-                input.truncate(new_len);
+            if cfg!(windows) || !input.starts_with(b"/") {
+                input = strings::replace_owned(&input, b"\\\\", b"/");
             }
+            bun_paths::to_portable_in_place(&mut input);
             match subcommand {
                 Subcommand::Link | Subcommand::Unlink => {
                     if !input.starts_with(b"link:") {
@@ -232,7 +217,7 @@ impl UpdateRequest {
                 value,
                 None,
                 &SlicedString::init(input, value),
-                Some(&mut *log),
+                Some(log),
                 pm.as_deref_mut(),
             )
             .filter(|_| dependency::nameless_npm_alias(value).is_none()) else {
@@ -240,7 +225,7 @@ impl UpdateRequest {
             };
             // scp-style `user@host:path/repo`, where `user` was split off as the alias
             if alias.is_some_and(|alias| !strings::contains_char(alias, b'/'))
-                && version.tag == dependency::version::Tag::Git
+                && version.tag() == dependency::version::Tag::Git
             {
                 if let Some(ver) = Dependency::parse_with_optional_tag(
                     placeholder,
@@ -248,12 +233,12 @@ impl UpdateRequest {
                     input,
                     None,
                     &SlicedString::init(input, input),
-                    Some(&mut *log),
+                    Some(log),
                     pm.as_deref_mut(),
                 )
                 .filter(|ver| {
                     matches!(
-                        ver.tag,
+                        ver.tag(),
                         dependency::version::Tag::Git | dependency::version::Tag::Github
                     )
                 }) {
@@ -261,11 +246,11 @@ impl UpdateRequest {
                     version = ver;
                 }
             }
-            if match version.tag {
-                dependency::version::Tag::DistTag => {
-                    version.dist_tag().name.eql(placeholder, input, input)
+            if match &version.value {
+                dependency::Value::DistTag(dist_tag) => {
+                    dist_tag.name.eql(placeholder, input, input)
                 }
-                dependency::version::Tag::Npm => version.npm().name.eql(placeholder, input, input),
+                dependency::Value::Npm(npm) => npm.name.eql(placeholder, input, input),
                 _ => false,
             } {
                 return Err(unrecognised_format(log, positional, fatal));
@@ -298,7 +283,7 @@ impl UpdateRequest {
 }
 
 #[cold]
-fn unrecognised_format(log: &mut Log, positional: &[u8], fatal: bool) -> crate::Error {
+fn unrecognised_format(log: &Log, positional: &[u8], fatal: bool) -> crate::Error {
     let positional = bun_core::fmt::for_terminal(bstr::BStr::new(positional));
     if fatal {
         Output::err_generic(

@@ -3,11 +3,13 @@
 use super::aot::enum_constants::{
     ALL_RUN_TIME_INPUTS, READS_OTHER_FILE_OR_VARIABLE, run_time_inputs_of_operator,
 };
+use super::errors_aliases::SpecifierSite;
 use super::errors_enums_names::{Location, is_ambient_enum, is_declared_before_use};
 use super::errors_names_and_exports::fully_qualified_name_of;
 use super::*;
 use crate::bind::{Decl, PatParent, ScopeId, ScopeKind};
 use crate::util::SharedSort;
+use bun_core::strings;
 use smallvec::SmallVec;
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -30,6 +32,10 @@ impl Predicate {
 /// `signature.thisParameter` in `Checker::resolved_parameter_types`.
 const THIS_PARAMETER: u32 = u32::MAX;
 
+/// What `sig_params_early` passes as the number of parameters. The type of one that has a default or a pattern for a name, and no
+/// type annotation, isn't requested.
+const TO_COUNT: usize = usize::MAX - 1;
+
 /// The parameters whose types `sig_params_of_declaration` instantiates, besides a rest parameter.
 #[derive(Copy, Clone)]
 enum Read {
@@ -41,6 +47,7 @@ enum Read {
 
 impl Read {
     /// True if the result has the parameter at `index`.
+    #[inline]
     fn has(self, index: usize) -> bool {
         match self {
             Read::First(_) => true,
@@ -49,6 +56,7 @@ impl Read {
     }
 
     /// True if the caller reads the type of the parameter at `index`, which isn't a rest parameter.
+    #[inline]
     fn asks_for(self, index: usize) -> bool {
         match self {
             Read::First(count) => index < count,
@@ -474,8 +482,9 @@ enum Evaluating {
         text: Vec<u8>,
         result: Evaluated,
     },
-    /// A constant's initializer is being evaluated, for a use of the constant at this location.
-    Initializer(Location),
+    /// A constant's initializer is being evaluated, for a use of the constant at this location. The
+    /// number is `evaluations_of_the_moment` from before.
+    Initializer(Location, u32),
     /// A build leaves the entity name that is being evaluated to the run time.
     LeftToRunTime,
 }
@@ -495,6 +504,7 @@ impl<'p, 's> Checker<'p, 's> {
     pub(super) fn evaluate(&mut self, file: FileId, e: ExprId, location: Location) -> Evaluated {
         if self.is_stack_low() {
             self.bailed_out();
+            self.evaluations_of_the_moment += 1;
             return Evaluated::default();
         }
         let is_for_build = match location {
@@ -503,6 +513,7 @@ impl<'p, 's> Checker<'p, 's> {
         };
         let (mut file, mut e, mut location) = (file, e, location);
         let mut begun: SmallVec<[Evaluating; 4]> = SmallVec::new();
+        let mut begun_constants: SmallVec<[(FileId, VarDeclId); 4]> = SmallVec::new();
         'operand: loop {
             let hir = self.hir(file);
             let mut result = match hir.checked_kind(e) {
@@ -569,11 +580,19 @@ impl<'p, 's> Checker<'p, 's> {
                     match self.evaluate_entity(file, e, location) {
                         Entity::Result(result) => result,
                         Entity::Constant(of, d) => {
-                            self.constants_in_evaluation.push((of, d));
-                            begun.push(Evaluating::Initializer(location));
-                            (file, e) = (of, self.hir(of)[d].init);
-                            location = Location::Variable(of, d);
-                            continue;
+                            self.constants_in_evaluation.insert((of, d));
+                            let before = self.evaluations_of_the_moment;
+                            begun.push(Evaluating::Initializer(location, before));
+                            begun_constants.push((of, d));
+                            file = of;
+                            match self.evaluated_initializers.get(&(of, d, is_for_build)) {
+                                Some(&known) => known,
+                                None => {
+                                    e = self.hir(of)[d].init;
+                                    location = Location::Variable(of, d);
+                                    continue;
+                                }
+                            }
                         }
                     }
                 }
@@ -606,8 +625,8 @@ impl<'p, 's> Checker<'p, 's> {
                         };
                         let (hir, index) = (self.hir(file), index + 1);
                         let literal = hir.id_at(hir.template_texts(exprs), index);
-                        text.extend_from_slice(self.constant_text(value));
-                        text.extend_from_slice(self.atoms().bytes(literal));
+                        self.append_constant_text(&mut text, self.constant_text(value));
+                        self.append_constant_text(&mut text, self.atoms().bytes(literal));
                         template_result.resolved_other_files |= result.resolved_other_files;
                         template_result.has_external_references |= result.has_external_references;
                         template_result.run_time_inputs |= result.run_time_inputs;
@@ -624,11 +643,17 @@ impl<'p, 's> Checker<'p, 's> {
                         template_result.value = Some(EnumValue::String(self.atoms().intern(&text)));
                         result = template_result;
                     }
-                    Evaluating::Initializer(used_at) => {
-                        let constant = self.constants_in_evaluation.pop();
-                        if is_for_build
-                            && !self.is_const_inlined_by_transpiler(constant, used_at, result)
-                        {
+                    Evaluating::Initializer(used_at, before) => {
+                        let constant = begun_constants.pop();
+                        if let Some((of, d)) = constant {
+                            self.constants_in_evaluation.remove(&(of, d));
+                            // The same at every use, unless it was cut short by what else was in progress.
+                            if before == self.evaluations_of_the_moment {
+                                let key = (of, d, is_for_build);
+                                self.evaluated_initializers.insert(key, result);
+                            }
+                        }
+                        if is_for_build {
                             result.run_time_inputs |= READS_OTHER_FILE_OR_VARIABLE;
                         }
                         result = if used_at.file() != file {
@@ -661,7 +686,8 @@ impl<'p, 's> Checker<'p, 's> {
                     .and_then(|n| Evaluated::number(n).value)
             }
             (Some(a), Some(b), Some(BinOp::Add)) => {
-                let text = [self.constant_text(a), self.constant_text(b)].concat();
+                let mut text = self.constant_text(a).to_vec();
+                self.append_constant_text(&mut text, self.constant_text(b));
                 Some(EnumValue::String(self.atoms().intern(&text)))
             }
             _ => None,
@@ -725,7 +751,11 @@ impl<'p, 's> Checker<'p, 's> {
             Some((of, d)) if !self.constants_in_evaluation.contains(&(of, d)) => {
                 Entity::Constant(of, d)
             }
-            _ => no_value,
+            Some(_) => {
+                self.evaluations_of_the_moment += 1;
+                no_value
+            }
+            None => no_value,
         }
     }
 
@@ -743,11 +773,13 @@ impl<'p, 's> Checker<'p, 's> {
         let Some((declaration, declared @ (of, _))) = declaration.filter(|it| it.1 != used) else {
             let at = self.span_of_expr(file, e);
             self.error_at(at, 2565, &[Arg::Sym(symbol)]);
+            self.evaluations_of_the_moment += 1;
             return Evaluated::default();
         };
         if !is_declared_before_use(self, declared, location) {
             let at = self.span_of_expr(file, e);
             self.error_at(at, 2651, &[]);
+            self.evaluations_of_the_moment += 1;
             return Evaluated {
                 run_time_inputs: ALL_RUN_TIME_INPUTS,
                 ..Evaluated::number(0.0)
@@ -788,8 +820,13 @@ impl<'p, 's> Checker<'p, 's> {
             && member.0 > using.0
             && owner[using.idx()] == owner[member.idx()]
         {
+            self.evaluations_of_the_moment += 1;
             return Evaluated::default();
         }
+        if let Some(known) = self.p.enum_values.get(&self.task, &(file, member)) {
+            return known;
+        }
+        self.evaluations_of_the_moment += 1;
         self.get_enum_member_value(file, member)
     }
 }
@@ -961,18 +998,19 @@ impl<'p, 's> Checker<'p, 's> {
         mentioned: &Mentioned,
     ) -> MapperId {
         let mapper = self.identity_mapper_of_mentioned_in_scope(file, scope, pos, mentioned);
-        if mentioned.enclosing_infer_params.is_empty() {
+        self.with_infer_params(mapper, &mentioned.enclosing_infer_params)
+    }
+
+    /// `mapper`, which also maps each of `infer_params` to itself.
+    fn with_infer_params(&self, mapper: MapperId, infer_params: &[TypeId]) -> MapperId {
+        if infer_params.is_empty() {
             return mapper;
         }
         // They're in scope in the true branch.
         let mapping = self.types().mapping(mapper);
         let is_missing = |param: &&TypeId| !mapping.iter().any(|pair| pair.0 == **param);
         let mut pairs = mapping.to_vec();
-        pairs.extend(
-            (mentioned.enclosing_infer_params.iter())
-                .filter(is_missing)
-                .map(|&p| (p, p)),
-        );
+        pairs.extend(infer_params.iter().filter(is_missing).map(|&p| (p, p)));
         self.types().mapper(pairs)
     }
 
@@ -1081,24 +1119,8 @@ impl<'p, 's> Checker<'p, 's> {
     /// `@type` tags for which TypeScript has no annotation (`jsdoc_types`), and the `T` of `T=` and
     /// `...T`. `getTypeFromTypeNode` only resolves them as far as something requests, so a pass
     /// over all of a file's nodes skips what they contain.
-    pub(super) fn unchecked_jsdoc_types(&self, file: FileId) -> RangeSet {
-        let hir = self.hir(file);
-        if !hir.is_js {
-            return RangeSet::new(std::iter::empty());
-        }
-        let assigned = hir.jsdoc_types.iter().map(|assigned| assigned.1);
-        let operands = hir.types.iter().filter_map(|node| match node.kind {
-            TypeNodeKind::JSDoc {
-                ty,
-                kind: JSDocTypeKind::Optional | JSDocTypeKind::Variadic,
-                ..
-            } => Some(ty),
-            _ => None,
-        });
-        RangeSet::new(assigned.chain(operands).map(|ty| TextRange {
-            pos: hir[ty].pos,
-            end: hir[ty].end,
-        }))
+    pub(super) fn unchecked_jsdoc_types(&self, file: FileId) -> &'p RangeSet<Box<[TextRange]>> {
+        self.hir(file).unchecked_jsdoc_types()
     }
 
     /// `getAliasSymbolForTypeNode`: the type alias declaration whose body is `node`, which is in
@@ -1258,8 +1280,12 @@ impl<'p, 's> Checker<'p, 's> {
             return MapperId::IDENTITY;
         }
         // `getObjectTypeInstantiation`, `getTypeFromConditionalTypeNode`: the type a generic alias
-        // refers to depends on all of them, referenced or not.
-        if self.is_body_of_generic_alias(file, scope, node) {
+        // refers to depends on all of them, referenced or not. That of a type query has no alias.
+        let is_type_query = matches!(
+            self.hir(file)[node].kind,
+            TypeNodeKind::Typeof { .. } | TypeNodeKind::Import { .. }
+        );
+        if !is_type_query && self.is_body_of_generic_alias(file, scope, node) {
             return self.identity_mapper(file, scope);
         }
         let mut mentioned = Mentioned {
@@ -1269,7 +1295,7 @@ impl<'p, 's> Checker<'p, 's> {
         self.collect_mentions(file, node, &mut mentioned);
         self.collect_mentions_of_enclosing_extends_types(file, node, &mut mentioned);
         if is_in_conditional_type {
-            self.collect_enclosing_infer_params(file, node, &mut mentioned);
+            mentioned.enclosing_infer_params = self.enclosing_infer_params(file, node);
         }
         let mapper =
             self.identity_mapper_of_mentioned(file, scope, self.hir(file)[node].pos, &mentioned);
@@ -1295,11 +1321,16 @@ impl<'p, 's> Checker<'p, 's> {
         scope: ScopeId,
         decls: &[(FileId, FnId)],
     ) -> MapperId {
-        if self.type_params_in_scope(file, scope).is_empty() {
+        let enclosing_infer_params = match decls.first() {
+            Some(&(f, func)) => self.infer_params_around_signature(f, func),
+            None => SmallVec::new(),
+        };
+        if self.type_params_in_scope(file, scope).is_empty() && enclosing_infer_params.is_empty() {
             return MapperId::IDENTITY;
         }
         let mut mentioned = Mentioned {
             candidates: self.type_param_names_in_scope(file, scope),
+            enclosing_infer_params,
             ..Mentioned::default()
         };
         for &(f, func) in decls {
@@ -1357,6 +1388,88 @@ impl<'p, 's> Checker<'p, 's> {
         }
     }
 
+    /// `getTypeFromConditionalTypeNode` calls `isTypeParameterPossiblyReferenced` for each outer type parameter. That
+    /// resolves the names in the conditional type until one refers to the parameter, and reports the others. A type
+    /// node of TypeScript is checked anyway.
+    #[cold]
+    fn resolve_names_in_conditional_type(
+        &mut self,
+        file: FileId,
+        scope: ScopeId,
+        node: TypeNodeId,
+    ) {
+        let params = self.type_params_in_scope(file, scope);
+        if params.is_empty()
+            || self.bound(file).is_unchecked_type(node.idx())
+            || self.is_inferred_file(file)
+            || self.is_body_of_generic_alias(file, scope, node)
+        {
+            return;
+        }
+        let hir = self.hir(file);
+        let mut resolved = SmallVec::<[TypeNodeId; 8]>::new();
+        for &param in params {
+            let TypeData::TypeParam(declared_in, tp, _) = *self.data(param) else {
+                continue;
+            };
+            if declared_in != file || !self.type_param_has_one_declaration(file, tp) {
+                continue;
+            }
+            let id = self.bound(file).type_param_symbol[tp.idx()];
+            let container = hir.parent(hir.node(tp));
+            let mut names = Vec::new();
+            let mut around = hir.node(node);
+            while around.is_some() && around != container && hir.kind(around) != Kind::Block {
+                if let NodeData::Type(t) = hir.data(around)
+                    && let TypeNodeKind::Cond { extends, .. } = hir[t].kind
+                {
+                    collect_names_of_types(hir, hir.node(extends), &mut names);
+                }
+                around = hir.parent(around);
+            }
+            if around == container {
+                collect_names_of_types(hir, hir.node(node), &mut names);
+            }
+            for name in names {
+                let is_found = match hir[name].kind {
+                    TypeNodeKind::Ref { name: text, .. } => {
+                        if self.bound(file).is_unchecked_type(name.idx()) {
+                            continue;
+                        }
+                        let scope = self.bound(file).type_scope[name.idx()];
+                        let is_resolved = resolved.contains(&name);
+                        resolved.push(name);
+                        self.resolve_type_reference_name(file, scope, text, is_resolved)
+                            == Some(Sym { file, id })
+                    }
+                    TypeNodeKind::Typeof { expr, .. } if expr.is_some() => {
+                        let first = first_identifier(hir, expr);
+                        let bound = self.bound(file);
+                        let symbol = bound.symbol_of_expr(first);
+                        if matches!(hir[first].kind, ExprKind::This) {
+                            true
+                        } else if symbol.is_none() {
+                            // What another file declares isn't inside `container`.
+                            self.type_from_node(file, name);
+                            false
+                        } else {
+                            // `isNodeDescendantOf`
+                            (bound.symbol(symbol).decls.iter()).any(|&decl| {
+                                hir.find_ancestor(hir.node(decl), |it| it == container)
+                                    .is_some()
+                            })
+                        }
+                    }
+                    TypeNodeKind::Typeof { .. } => true,
+                    _ => false,
+                };
+                if is_found {
+                    break;
+                }
+            }
+        }
+    }
+
     /// True if a conditional type around `node` has an `infer` type.
     fn is_in_conditional_type_with_infer(&self, file: FileId, mut node: TypeNodeId) -> bool {
         let (hir, bound) = (self.hir(file), self.bound(file));
@@ -1371,12 +1484,30 @@ impl<'p, 's> Checker<'p, 's> {
         false
     }
 
-    fn collect_enclosing_infer_params(
+    /// `getOuterTypeParameters` for a function type or a member of a type literal: the `infer` type parameters of the
+    /// conditional types around it.
+    fn infer_params_around_signature(&mut self, file: FileId, func: FnId) -> SmallVec<[TypeId; 4]> {
+        use crate::bind::{FnOwner, MemberOwner};
+        let bound = self.bound(file);
+        if !bound.fns[func.idx()].is_in_conditional_type {
+            return SmallVec::new();
+        }
+        let node = match bound.fns[func.idx()].owner {
+            FnOwner::Type(function_type) => function_type,
+            FnOwner::Member(member) => match bound.member_owner[member.idx()] {
+                MemberOwner::TypeLiteral(literal) => literal,
+                _ => return SmallVec::new(),
+            },
+            _ => return SmallVec::new(),
+        };
+        self.enclosing_infer_params(file, node)
+    }
+
+    fn enclosing_infer_params(
         &mut self,
         file: FileId,
         mut node: TypeNodeId,
-        out: &mut Mentioned,
-    ) {
+    ) -> SmallVec<[TypeId; 4]> {
         let mut declared = Vec::new();
         while let Some(parent) = Self::type_node_parent(self.hir(file), node).some() {
             if let TypeNodeKind::Cond { extends, .. } = self.hir(file)[parent].kind {
@@ -1384,10 +1515,10 @@ impl<'p, 's> Checker<'p, 's> {
             }
             node = parent;
         }
-        for tp in declared {
-            let param = self.type_param(file, tp);
-            out.enclosing_infer_params.push(param);
-        }
+        declared
+            .into_iter()
+            .map(|tp| self.type_param(file, tp))
+            .collect()
     }
 
     fn collect_fn_mentions(&self, file: FileId, func: FnId, out: &mut Mentioned) {
@@ -1620,53 +1751,99 @@ impl<'p, 's> Checker<'p, 's> {
     /// declarations of a class, an interface or an alias, in order of first occurrence. Those with
     /// the same name are one type parameter.
     pub fn type_params_of_symbol(&self, sym: Sym) -> List<'p, TypeId> {
-        List::Own(self.local_type_params_of_symbol(sym).into_vec())
+        List::from(self.local_type_params_of_symbol(sym).into_vec())
     }
 
     /// Same, for callers that only read them.
     pub(super) fn local_type_params_of_symbol(&self, sym: Sym) -> SmallVec<[TypeId; 4]> {
-        if let Some((file, params)) = self.files().only_type_param_list(sym) {
-            let distinct = self.distinct_type_params(file, params);
-            return distinct.map(|tp| self.type_param(file, tp)).collect();
+        match self.files().only_type_param_list(sym) {
+            Some((file, params)) => self.types_of_distinct_type_params(file, params),
+            None => self.local_type_params_of_several_declarations(sym),
         }
-        let lists = self.files().type_param_lists(sym);
-        if let [(file, params)] = lists[..] {
-            let distinct = self.distinct_type_params(file, params);
-            return distinct.map(|tp| self.type_param(file, tp)).collect();
+    }
+
+    fn types_of_distinct_type_params(
+        &self,
+        file: FileId,
+        params: Span<TypeParamId>,
+    ) -> SmallVec<[TypeId; 4]> {
+        let hir = self.hir(file);
+        let mut types = SmallVec::new();
+        'params: for tp in params.iter() {
+            let name = hir[tp].name;
+            if name != Atom::NONE && name != known::empty {
+                for earlier in params.iter() {
+                    if earlier == tp {
+                        break;
+                    }
+                    if hir[earlier].name == name {
+                        continue 'params;
+                    }
+                }
+            }
+            types.push(self.type_param(file, tp));
+        }
+        types
+    }
+
+    #[inline(never)]
+    fn local_type_params_of_several_declarations(&self, sym: Sym) -> SmallVec<[TypeId; 4]> {
+        let files = self.files();
+        let lists = files.type_param_lists(sym);
+        if files.can_have_several_type_param_owners(sym, &lists) {
+            return self.local_type_params_by_owners(sym);
+        }
+        self.local_type_params_of_lists(&lists)
+    }
+
+    #[inline(never)]
+    fn local_type_params_by_owners(&self, sym: Sym) -> SmallVec<[TypeId; 4]> {
+        self.local_type_params_of_lists(&self.files().type_param_lists_and_owners(sym))
+    }
+
+    #[inline(always)]
+    fn local_type_params_of_lists<O: Copy + PartialEq>(
+        &self,
+        lists: &[(FileId, Span<TypeParamId>, O)],
+    ) -> SmallVec<[TypeId; 4]> {
+        if let [(file, params, _)] = *lists {
+            return self.types_of_distinct_type_params(file, params);
         }
         // Each declaration has its own type parameters here. They're taken from a single
         // declaration as far as it has them, so that whatever a constraint or a default references
         // is among them. That's the declaration with the most type parameters, and among those the
         // first that specifies defaults.
-        let mut best: Option<(FileId, Span<TypeParamId>, bool)> = None;
-        for &(file, params) in &lists {
+        let mut best: Option<(FileId, Span<TypeParamId>, O, bool)> = None;
+        for &(file, params, owner) in lists {
             let hir = self.hir(file);
             let has_defaults = params.iter().any(|tp| hir[tp].default.is_some());
-            if best.is_none_or(|(_, most, with_defaults)| {
+            if best.is_none_or(|(_, most, _, with_defaults)| {
                 params.len() > most.len()
                     || params.len() == most.len() && has_defaults && !with_defaults
             }) {
-                best = Some((file, params, has_defaults));
+                best = Some((file, params, owner, has_defaults));
             }
         }
-        let Some((best_file, best, _)) = best else {
+        let Some((best_file, best, best_owner, _)) = best else {
             return SmallVec::new();
         };
-        let mut all: SmallVec<[(Atom, TypeId); 4]> = SmallVec::new();
-        for &(file, params) in &lists {
+        let mut all: SmallVec<[(Atom, O, TypeId); 4]> = SmallVec::new();
+        for &(file, params, owner) in lists {
             for tp in params.iter() {
                 let name = self.hir(file)[tp].name;
-                if all.iter().any(|known| known.0 == name) {
+                if all.iter().any(|known| known.0 == name && known.1 == owner) {
                     continue;
                 }
-                let param = match best.iter().find(|&b| self.hir(best_file)[b].name == name) {
+                let is_best =
+                    |&b: &TypeParamId| owner == best_owner && self.hir(best_file)[b].name == name;
+                let param = match best.iter().find(is_best) {
                     Some(b) => self.type_param(best_file, b),
                     None => self.type_param(file, tp),
                 };
-                all.push((name, param));
+                all.push((name, owner, param));
             }
         }
-        all.into_iter().map(|known| known.1).collect()
+        all.into_iter().map(|known| known.2).collect()
     }
 
     /// `getOuterTypeParametersOfClassOrInterface`: the type parameters of the declarations that
@@ -1701,10 +1878,10 @@ impl<'p, 's> Checker<'p, 's> {
             return List::Permanent(all);
         }
         let others = all.iter().copied();
-        List::Own(
+        List::from(
             others
                 .filter(|&p| !matches!(self.data(p), TypeData::ThisParam(_)))
-                .collect(),
+                .collect::<Vec<_>>(),
         )
     }
 
@@ -1722,7 +1899,7 @@ impl<'p, 's> Checker<'p, 's> {
                 return List::Permanent(self.type_arguments(declared));
             }
         }
-        List::Own(self.local_type_params_of_symbol(sym).into_vec())
+        List::from(self.local_type_params_of_symbol(sym).into_vec())
     }
 
     pub(super) fn type_param_decl(&self, param: TypeId) -> Option<(FileId, &'p TypeParam)> {
@@ -2139,14 +2316,20 @@ impl<'p, 's> Checker<'p, 's> {
         if let Some(resolving) = in_progress.find(|resolving| resolving.0 == param) {
             resolving.2 = true;
             let height = resolving.1;
-            // The default that's requested twice is the circular one. With another default in between, which one that
-            // is depends on where the cycle was entered.
-            match self.defaults_in_progress.last() {
-                Some(innermost) if innermost.0 != param => {
-                    self.task.hold_back();
-                    self.close_cycle(height);
-                }
-                _ => self.close_cycle_above(height),
+            // The default that's requested twice is the circular one. With another default, a guarded query or a
+            // measurement of variances in between, whether it's this one depends on where the cycle was entered.
+            let innermost = self.defaults_in_progress.last();
+            let has_other_default = innermost.is_some_and(|innermost| innermost.0 != param);
+            let mut measurements = self.unfinished_measurements.iter();
+            let is_measuring = measurements.any(|it| it.stack_height >= height);
+            self.task.hold_back();
+            // The measurement gets its result all the same, and it's one that no other task may take before the commit.
+            self.has_uncommitted_measurement_cycle |= is_measuring;
+            if has_other_default
+                || is_measuring
+                || self.stack[height..].iter().any(|&q| is_guarded(q))
+            {
+                self.close_cycle(height);
             }
             return None;
         }
@@ -2312,14 +2495,24 @@ impl<'p, 's> Checker<'p, 's> {
 
     #[inline(never)]
     fn resolve_declared_type(&mut self, sym: Sym) -> TypeId {
+        let evaluations = self.evaluations.len();
+        if self.awaits_evaluations
+            && self.files().flags(sym).contains(SymFlags::TYPE_ALIAS)
+            && self.waits_for_evaluation(Query::Declared(sym), sym.file)
+            && let Some((known, _)) = self.p.declared_types.get(&self.task, &sym)
+        {
+            return known;
+        }
         loop {
             let ty = self.resolve_declared_type_once(sym);
             if self.unwind_to != self.stack.len()
                 || !self.retry_too_deep_query(Query::Declared(sym))
             {
+                self.evaluated(evaluations);
                 return ty;
             }
             if let Some((known, _)) = self.p.declared_types.get(&self.task, &sym) {
+                self.evaluated(evaluations);
                 return known;
             }
         }
@@ -2780,6 +2973,16 @@ impl<'p, 's> Checker<'p, 's> {
         self.atoms().bytes(atom)
     }
 
+    /// `text += more`. Two halves of a surrogate pair that meet are one character in a compiled program.
+    /// TypeScript's types keep them apart.
+    fn append_constant_text(&self, text: &mut Vec<u8>, more: &[u8]) {
+        if self.files().is_compile_build() {
+            strings::push_wtf8(text, more);
+        } else {
+            text.extend_from_slice(more);
+        }
+    }
+
     /// `isConstantVariable(symbol)` and the conditions `evaluateEntity` checks on its
     /// `ValueDeclaration`: a constant declared by an identifier, whose type is inferred from its
     /// initializer, declared before `location`.
@@ -2847,6 +3050,9 @@ impl<'p, 's> Checker<'p, 's> {
     // ───────────────────────────── type syntax ─────────────────────────────
 
     pub fn types_from_nodes(&mut self, file: FileId, nodes: IdList<TypeNodeId>) -> Vec<TypeId> {
+        if nodes.is_empty() {
+            return Vec::new();
+        }
         let hir = self.hir(file);
         hir.ids(nodes)
             .map(|n| self.type_from_node(file, n))
@@ -2881,8 +3087,14 @@ impl<'p, 's> Checker<'p, 's> {
 
     #[inline(never)]
     fn resolve_type_from_node(&mut self, file: FileId, node: TypeNodeId) -> TypeId {
+        let hir = self.hir(file);
+        // `checkWithStatement` doesn't check the body.
+        if !hir.with_bodies.is_empty() && hir.is_in_with(hir[node].pos) {
+            cold_path();
+            self.keep_until_checked();
+        }
         let q = Query::TypeNode(file, node);
-        let is_type_query = matches!(self.hir(file)[node].kind, TypeNodeKind::Typeof { .. });
+        let is_type_query = matches!(hir[node].kind, TypeNodeKind::Typeof { .. });
         // `getTypeFromTypeQueryNode` has no re-entrancy guard, and its operand is checked with
         // `flowLoopStack` as it is. A back edge of a loop that leads to the node again ends at that
         // loop, as in `recheck_in_flow_loop`.
@@ -2893,8 +3105,8 @@ impl<'p, 's> Checker<'p, 's> {
         }
         let provisional = self.provisional(q);
         let pushed_at = match provisional {
-            None if in_flow_loop && self.may_be_in_flight(q) => {
-                let first = self.stack.iter().rposition(|&it| it == q);
+            None if in_flow_loop => {
+                let first = self.innermost_in_flight(q);
                 first.and_then(|first| self.flow_loop_pushed_since(first))
             }
             _ => None,
@@ -2909,7 +3121,7 @@ impl<'p, 's> Checker<'p, 's> {
             self.taint_from(pushed_at);
         }
         if in_flow_loop {
-            self.quick_initializers.pop();
+            self.pop_quick_initializer();
         }
         if let Some(raw) = provisional {
             return TypeId(raw as u32);
@@ -2924,6 +3136,10 @@ impl<'p, 's> Checker<'p, 's> {
         let ty = self.with_alias_for_type_node(file, node, ty);
         if self.is_innermost_tainted() {
             self.keep_type_of_annotation_in_cycle(ty);
+            if let Some(frame) = self.frames.last() {
+                let from = (frame.reported_from as usize).min(self.reported.len());
+                self.reported_in_cycle = (frame.serial, self.reported[from..].to_vec());
+            }
         }
         match self.leave(Query::TypeNode(file, node)) {
             // If the node was in progress several times, the outermost frame stores last.
@@ -2947,7 +3163,17 @@ impl<'p, 's> Checker<'p, 's> {
                     None => {
                         self.left_frame = left_frame;
                         let q = Query::TypeNode(file, node);
-                        self.cache_provisionally(q, u64::from(ty.0), open);
+                        // It's assigned in a cycle as well.
+                        if ty != TypeId::UNRESOLVED
+                            && let Some(stored) = self.stored_in_cycle()
+                        {
+                            self.log_reported_in_cycle(q);
+                            self.p
+                                .type_node_types
+                                .rewrite(&self.task, (file, node), ty, stored);
+                        } else {
+                            self.cache_provisionally(q, u64::from(ty.0), open);
+                        }
                     }
                 }
             }
@@ -3096,7 +3322,7 @@ impl<'p, 's> Checker<'p, 's> {
         if self.types().is_from_type_node(ty) {
             return;
         }
-        if !ty.is_local() {
+        if self.keeps_flags_of_first_request(ty) {
             if !self.files.is_compile_build() {
                 return;
             }
@@ -3138,10 +3364,16 @@ impl<'p, 's> Checker<'p, 's> {
         let ty = (self.types()).as_first_request(FirstRequest::FROM_TYPE_NODE, || {
             self.deferred_type_reference(reference, alias)
         });
-        if ty.is_local() || self.files.is_compile_build() {
+        if !self.keeps_flags_of_first_request(ty) || self.files.is_compile_build() {
             self.types().mark_from_type_node(ty, first_new_type_id);
         }
         ty
+    }
+
+    /// True for a published type, and for one that is only task-local because of `keep_bodies_private`.
+    fn keeps_flags_of_first_request(&self, ty: TypeId) -> bool {
+        !ty.is_local()
+            || (self.task.file).is_some_and(|file| self.task.own.has_private_bodies(file))
     }
 
     /// `core.Map(node.Elements(), c.getTypeFromTypeNode)` for a tuple type node.
@@ -3275,8 +3507,9 @@ impl<'p, 's> Checker<'p, 's> {
                 })
             }
             TypeNodeKind::Object(members) => {
-                // `emptyTypeLiteralType`, unless it's the body of an alias.
-                if members.is_empty() {
+                // `emptyTypeLiteralType`, unless it's the body of an alias. That of a generic alias is instantiated like
+                // any other type literal.
+                if members.is_empty() && !self.is_body_of_generic_alias(file, scope, node) {
                     return match self.alias_for_type_node(file, scope, node) {
                         Some((alias, type_arguments)) => {
                             self.with_alias(TypeId::EMPTY_TYPE_LITERAL, alias, &type_arguments)
@@ -3292,15 +3525,30 @@ impl<'p, 's> Checker<'p, 's> {
                 })
             }
             TypeNodeKind::Mapped(m) => {
-                // `getTypeFromMappedTypeNode`: the constraint of the key is resolved eagerly,
-                // through its base constraint (`hasNonCircularBaseConstraint`), which detects a
-                // cycle through a type alias.
+                // `getTypeFromMappedTypeNode` sets `links.resolvedType` before it resolves the
+                // constraint of the key.
+                if (self.mapped_type_nodes_in_progress.iter()).any(|it| it.1 == (file, node)) {
+                    let mapper = self.identity_mapper_for_node(file, scope, node);
+                    return self.intern(TypeData::Anon {
+                        origin: Origin::Mapped(file, node),
+                        mapper,
+                    });
+                }
+                // The constraint is resolved eagerly, through the key's base constraint
+                // (`hasNonCircularBaseConstraint`), which detects a cycle through a type alias.
                 let key = self.type_param(file, hir[m].param);
+                let height = self.stack.len();
+                self.mapped_type_nodes_in_progress
+                    .push((height, (file, node)));
                 self.base_constraint(key);
+                self.mapped_type_nodes_in_progress.pop();
                 let mapper = self.identity_mapper_for_node(file, scope, node);
                 self.instantiate_mapped(file, node, mapper)
             }
             TypeNodeKind::Cond { .. } => {
+                if hir.is_js {
+                    self.resolve_names_in_conditional_type(file, scope, node);
+                }
                 let mapper = self.identity_mapper_for_node(file, scope, node);
                 self.conditional_type(file, node, mapper)
             }
@@ -3345,7 +3593,7 @@ impl<'p, 's> Checker<'p, 's> {
                 let resolutions = self.resolutions_below_type_node();
                 self.quick_initializers.push(resolutions);
                 let narrowed = self.type_of_expr(file, expr);
-                self.quick_initializers.pop();
+                self.pop_quick_initializer();
                 let narrowed = self.get_widened_type(narrowed);
                 // `checkPropertyAccessExpressionOrQualifiedName`: the missing name of `typeof a.`
                 // doesn't resolve to a property, so the result is the error type.
@@ -3373,15 +3621,20 @@ impl<'p, 's> Checker<'p, 's> {
                 {
                     return intended;
                 }
-                let names: SmallVec<[Atom; 4]> = hir.texts(name).collect();
+
                 // `resolveTypeReferenceName`: `getUnresolvedSymbolForEntityName`
                 // `NameResolver.Resolve`: for `const` the walk ends without an error at an `as const`.
                 let is_const_assertion = |n| matches!(hir.data(n), NodeData::Expr(e) if matches!(hir[e].kind, ExprKind::AsConst(_)));
                 let ignore_errors = self.bound(file).is_unchecked_type(node.idx())
-                    || names.first() == Some(&known::r#const)
+                    || hir.texts(name).next() == Some(known::r#const)
                         && (hir.find_ancestor(hir.node(node), is_const_assertion)).is_some();
                 let Some(sym) = self.resolve_type_reference_name(file, scope, name, ignore_errors)
                 else {
+                    // A type name in a comment of a package's JavaScript is no error if it does not resolve.
+                    if self.is_inferred_file(file) {
+                        return TypeId::ANY;
+                    }
+                    let names: SmallVec<[Atom; 4]> = hir.texts(name).collect();
                     let args = self.types_from_nodes(file, args);
                     return self.unresolved_name_type(&names, &args);
                 };
@@ -3472,7 +3725,21 @@ impl<'p, 's> Checker<'p, 's> {
             SymFlags::TYPE
         };
         let mode = files.mode_of_import(file, mode);
-        let inner_module_symbol = files.module_of_specifier_as(file, spec, mode)?;
+        let Some(inner_module_symbol) = files.module_of_specifier_as(file, spec, mode) else {
+            let range = hir[node].pos..hir[node].end;
+            let mut uses = hir.specifier_uses.iter();
+            if reports_errors
+                && hir.is_js
+                && let Some(&used) = uses.find(|it| it.spec == spec && range.contains(&it.pos))
+            {
+                if self.unchecked_jsdoc_types(file).contain(used.pos) {
+                    self.resolve_external_module(file, used, SpecifierSite::default());
+                } else {
+                    self.note_error_in(file);
+                }
+            }
+            return None;
+        };
         let module_symbol = self.resolve_external_module_symbol(inner_module_symbol);
         if name.is_empty() {
             let flags = match module_symbol {
@@ -3497,8 +3764,17 @@ impl<'p, 's> Checker<'p, 's> {
             };
             let merged_resolved_symbol = self.resolve_symbol(current_namespace);
             // `includeTypeOnlyMembers`: the object type of a module or namespace omits type-only exports, so look in the export table first.
-            let exported = (merged_resolved_symbol.symbol())
-                .and_then(|symbol| files.namespace_member(symbol, text));
+            let container = match merged_resolved_symbol.symbol() {
+                Some(symbol) if is_typeof => self.symbol_of_module_value(symbol),
+                symbol => symbol,
+            };
+            // `getPropertyOfType` resolves the members of the module's type, and with them the aliases that it exports. An alias
+            // in a JavaScript file may need types.
+            if is_typeof && container.is_some_and(|it| files.module(it.file).facts.is_js) {
+                let ty = self.type_of_alias_target(merged_resolved_symbol);
+                let _ = self.members(ty);
+            }
+            let exported = container.and_then(|symbol| files.namespace_member(symbol, text));
             let mut next = self.get_symbol(exported, meaning).map(AliasTarget::Symbol);
             if next.is_none() && is_typeof {
                 let ty = self.type_of_alias_target(merged_resolved_symbol);
@@ -3539,10 +3815,16 @@ impl<'p, 's> Checker<'p, 's> {
     ) -> Option<Sym> {
         let found = self.resolve_entity_name(file, scope, name, SymFlags::TYPE, ignore_errors)?;
         // `resolveEntityName` resolves an alias to the first symbol in the chain that has a type meaning.
-        let target = match self.combined_symbol_of_resolved_alias(found) {
-            Some(combined) => combined,
-            None => self.files().resolve_alias_as(found, SymFlags::TYPE)?,
+        let files = self.files();
+        let mut target = match files.flags(found).contains(SymFlags::ALIAS) {
+            true => files.resolve_alias_as_with(found, SymFlags::TYPE, &mut &mut *self)?,
+            false => found,
         };
+        if !files.flags(target).intersects(SymFlags::TYPE)
+            && let Some(alias) = self.alias_in_combined_symbol(target)
+        {
+            target = files.resolve_alias_as(alias, SymFlags::TYPE)?;
+        }
         // `getSymbol` only returns a symbol that has the requested meaning.
         self.files()
             .flags(target)
@@ -3610,7 +3892,10 @@ impl<'p, 's> Checker<'p, 's> {
     /// true if `typeParameters` is nil whatever the alias declares. `getDeclaredTypeOfTypeAlias` assigns it after a
     /// `popTypeResolution` that succeeds, so not while the alias is being resolved, and not after a cycle.
     fn type_alias_links(&mut self, sym: Sym) -> (TypeId, bool) {
-        let declared = self.declared_type(sym);
+        if let Some(known) = self.p.declared_types.get(&self.task, &sym) {
+            return known;
+        }
+        let declared = self.resolve_declared_type(sym);
         let has_no_type_parameters = match self.p.declared_types.get(&self.task, &sym) {
             Some((_, has_no_type_parameters)) => has_no_type_parameters,
             // `pushTypeResolution` has just failed.
@@ -3642,7 +3927,9 @@ impl<'p, 's> Checker<'p, 's> {
         let has_no_type_parameters = !is_class_or_interface
             && flags.contains(SymFlags::TYPE_ALIAS)
             && self.type_alias_links(sym).1;
-        let (least, most) = if has_no_type_parameters {
+        let declares_none = has_no_type_parameters
+            || (self.files().only_type_param_list(sym)).is_some_and(|list| list.1.is_empty());
+        let (least, most) = if declares_none {
             (0, 0)
         } else {
             self.files().type_argument_arity(sym)
@@ -3673,6 +3960,9 @@ impl<'p, 's> Checker<'p, 's> {
             }
         };
         if most == 0 {
+            if has_no_type_parameters {
+                self.keep_until_checked();
+            }
             self.error_at(at, 2315, &[Arg::Sym(sym)]);
             return None;
         }
@@ -4311,13 +4601,17 @@ impl<'p, 's> Checker<'p, 's> {
             let sym = self.files().sym(file, bound.class_symbol[class.idx()]);
             return self.sig_of_constructor(sym, file, class, func);
         }
-        let scope = self.bound(file).fns[func.idx()].scope;
+        let scope = bound.fns[func.idx()].scope;
         let parent = if scope.is_some() {
-            self.bound(file).scopes[scope.idx()].parent
+            bound.scopes[scope.idx()].parent
         } else {
             ScopeId::NONE
         };
-        let mapper = self.identity_mapper_with_adopted(file, parent);
+        let mut mapper = self.identity_mapper_with_adopted(file, parent);
+        if bound.fns[func.idx()].is_in_conditional_type {
+            let infer_params = self.infer_params_around_signature(file, func);
+            mapper = self.with_infer_params(mapper, &infer_params);
+        }
         self.types()
             .intern_sig(SigData::Decl { file, func, mapper })
     }
@@ -4418,15 +4712,19 @@ impl<'p, 's> Checker<'p, 's> {
     /// `sig_type_params` for a signature that wasn't queried recently.
     fn look_up_sig_type_params(&mut self, sig: SigId) -> List<'p, TypeId> {
         match self.types().sig(sig) {
-            SigData::Synth { type_params, .. } => return List::Permanent(type_params),
+            SigData::Synth(SynthSig { type_params, .. }) => return List::Permanent(type_params),
             SigData::WithReturn { sig: inner, .. } => return self.sig_type_params(*inner),
             // Most functions have none.
-            SigData::Decl { file, func, .. } if self.hir(*file)[*func].type_params.is_empty() => {
+            SigData::Decl { file, func, .. }
+                if self.trees_of_any_file(*file).hir[*func]
+                    .type_params
+                    .is_empty() =>
+            {
                 // `assignContextualParameterTypes`: `sig.typeParameters = context.typeParameters`
                 // It isn't final until the function is checked, so it isn't cached.
                 return match self.takes_context(*file, *func) {
                     Some(owner) if self.is_context_sensitive(*file, owner) => {
-                        List::Own(self.adopted_type_params(sig))
+                        List::from(self.adopted_type_params(sig))
                     }
                     _ => List::default(),
                 };
@@ -4443,7 +4741,7 @@ impl<'p, 's> Checker<'p, 's> {
             let cached = (self.p.sig_type_params).insert_ref(&self.task, sig, params, stored);
             return List::Permanent(cached.1);
         }
-        List::Own(params)
+        List::from(params)
     }
 
     #[inline(never)]
@@ -4483,7 +4781,7 @@ impl<'p, 's> Checker<'p, 's> {
                     .filter(|&tp| self.types().map(mapper, tp).is_none())
                     .collect()
             }
-            SigData::Synth { type_params, .. } => type_params.to_vec(),
+            SigData::Synth(SynthSig { type_params, .. }) => type_params.to_vec(),
             SigData::WithReturn { sig: inner, .. } => {
                 let inner = *inner;
                 self.sig_type_params(inner).into_vec()
@@ -4566,6 +4864,31 @@ impl<'p, 's> Checker<'p, 's> {
         self.sig_params_with_first(sig, usize::MAX)
     }
 
+    /// `sig_params` before TypeScript requests the types of the parameters. If the list can't be stored, or one of the
+    /// parameters has a default or a pattern for a name, and no type annotation, the caller has to request the ones it
+    /// reads (`request_compared_parameters`).
+    pub(super) fn sig_params_early(&mut self, sig: SigId) -> List<'p, SigParam> {
+        let recent = self.recent_sig_params[sig.0 as usize % RECENT_SIGS];
+        if recent.0 == sig {
+            return List::Permanent(recent.1);
+        }
+        let early = self.begin_early_parameter();
+        let params = self.look_up_sig_params(sig, TO_COUNT);
+        self.end_early_parameter(early);
+        if self.recent_sig_params[sig.0 as usize % RECENT_SIGS].0 == sig {
+            return params;
+        }
+        // Not a complete one.
+        match params {
+            List::Permanent(params)
+                if (params.iter()).any(|param| param.ty == TypeId::UNRESOLVED) =>
+            {
+                List::from(params.to_vec())
+            }
+            params => params,
+        }
+    }
+
     /// `sig_params` for a caller that reads the types of the first `count` parameters and of a rest
     /// parameter. tsgo instantiates a parameter's type when it's requested
     /// (`getTypeOfInstantiatedSymbol`), so hitting a limit in another parameter's type isn't an
@@ -4590,6 +4913,38 @@ impl<'p, 's> Checker<'p, 's> {
     ) -> Option<TypeId> {
         match params.get(index) {
             Some(param) if param.ty == TypeId::UNRESOLVED && !param.rest => {
+                self.type_of_open_parameter(sig, param, index)
+            }
+            _ => self.param_type_at(params, index),
+        }
+    }
+
+    #[inline(never)]
+    fn type_of_open_parameter(
+        &mut self,
+        sig: SigId,
+        param: &SigParam,
+        index: usize,
+    ) -> Option<TypeId> {
+        if (param.optional || param.name.is_none())
+            && let Some(requested) = self.request_undeclared_type_of_parameter(sig, param)
+        {
+            return Some(requested);
+        }
+        self.get_type_of_parameter(param);
+        Some(self.type_of_parameter_asked_for(sig, index))
+    }
+
+    /// The same for the contextual type of an argument. tsgo checks the arguments of a call that has the wrong number of them
+    /// when nothing is in progress (`checkNodeDeferred`), so it isn't a request.
+    pub(super) fn contextual_param_type_at(
+        &mut self,
+        sig: SigId,
+        params: &[SigParam],
+        index: usize,
+    ) -> Option<TypeId> {
+        match params.get(index) {
+            Some(param) if param.ty == TypeId::UNRESOLVED && !param.rest => {
                 self.get_type_of_parameter(param);
                 Some(self.type_of_parameter_asked_for(sig, index))
             }
@@ -4598,7 +4953,7 @@ impl<'p, 's> Checker<'p, 's> {
     }
 
     /// `getTypeOfSymbol(sig.parameters[index])`
-    fn type_of_parameter_asked_for(&mut self, sig: SigId, index: usize) -> TypeId {
+    pub(super) fn type_of_parameter_asked_for(&mut self, sig: SigId, index: usize) -> TypeId {
         if let Some(declared) = self.default_construct_base_sig(sig)
             && let SigData::Decl { file, func, mapper }
             | SigData::Construct {
@@ -4608,7 +4963,8 @@ impl<'p, 's> Checker<'p, 's> {
         {
             let target = self.instantiated_target(declared);
             let read = Read::Only(index);
-            let only = self.sig_params_of_declaration(file, func, mapper, target, read);
+            let hir = self.hir(file);
+            let only = self.sig_params_of_declaration(hir, file, func, mapper, target, read);
             return only.first().map_or(TypeId::UNRESOLVED, |param| param.ty);
         }
         TypeId::UNRESOLVED
@@ -4694,6 +5050,34 @@ impl<'p, 's> Checker<'p, 's> {
         }
     }
 
+    /// The same request for one that has a default or a pattern for a name, and no type annotation. Returns the answer.
+    #[inline(never)]
+    fn request_undeclared_type_of_parameter(
+        &mut self,
+        sig: SigId,
+        parameter: &SigParam,
+    ) -> Option<TypeId> {
+        let (file, p) = parameter.declaration?;
+        let declaration = &self.hir(file)[p];
+        let has_default = declaration.default.is_some();
+        if !(has_default || parameter.name.is_none()) || declaration.ty.is_some() {
+            return None;
+        }
+        let mapper = match *self.types().sig(sig) {
+            SigData::Decl { mapper, .. } | SigData::Construct { mapper, .. } => mapper,
+            _ => return None,
+        };
+        let requested = self.type_of_param(file, p);
+        if requested == TypeId::UNRESOLVED {
+            return None;
+        }
+        let declared = match Self::has_default_or_question_token(declaration) {
+            true => self.optional(requested),
+            false => requested,
+        };
+        Some(self.instantiate(declared, mapper))
+    }
+
     /// Records that tsgo has assigned `links.resolvedType` of the first `count` of `params`, the
     /// parameters of `sig`. Only recorded for those that `keep_closed_types_of_target` looks up:
     /// `sig` is an instantiation that has type parameters, and its mapper has left no type variable
@@ -4706,7 +5090,9 @@ impl<'p, 's> Checker<'p, 's> {
     ) {
         let (file, func, mapper) = match *self.types().sig(sig) {
             SigData::Decl { file, func, mapper }
-                if !self.hir(file)[func].type_params.is_empty() =>
+                if !self.trees_of_any_file(file).hir[func]
+                    .type_params
+                    .is_empty() =>
             {
                 (file, func, mapper)
             }
@@ -4788,7 +5174,7 @@ impl<'p, 's> Checker<'p, 's> {
             SigData::WithReturn { sig: inner, .. } => {
                 return self.sig_params_with_first(*inner, count);
             }
-            SigData::Synth { params, .. } => return self.cached_sig_params(sig, params),
+            SigData::Synth(SynthSig { params, .. }) => return self.cached_sig_params(sig, params),
             // Nothing is cached for these.
             SigData::DefaultConstruct { .. } => {
                 return match self.default_construct_base_sig(sig) {
@@ -4804,6 +5190,23 @@ impl<'p, 's> Checker<'p, 's> {
         if let Some(cached) = self.p.sig_params.get_ref(&self.task, &sig) {
             return self.cached_sig_params(sig, cached);
         }
+        self.sig_params_on_cache_miss(sig, count, (file, func, mapper))
+    }
+
+    #[inline(never)]
+    fn sig_params_on_cache_miss(
+        &mut self,
+        sig: SigId,
+        count: usize,
+        (file, func, mapper): (FileId, FnId, MapperId),
+    ) -> List<'p, SigParam> {
+        let trees = self.trees_of_any_file(file);
+        let may_infer = trees.bound.fns[func.idx()].may_infer_parameter_types;
+        let (count, is_counted) = match count {
+            TO_COUNT if may_infer && self.has_type_to_request(file, func) => (0, true),
+            TO_COUNT => (usize::MAX, false),
+            _ => (count, false),
+        };
         if count != usize::MAX
             && let Some(&(first, partial)) = self.partial_sig_params.get(&sig)
             && count.min(partial.len()) <= first
@@ -4812,27 +5215,208 @@ impl<'p, 's> Checker<'p, 's> {
         }
         let scope = self.begin_scope();
         let target = self.instantiated_target(sig);
-        let read = Read::First(count);
-        let params = self.sig_params_of_declaration(file, func, mapper, target, read);
+        let cut_around = std::mem::replace(&mut self.cut_parameters, 0);
+        let is_requested = may_infer
+            && target.is_none()
+            && count != usize::MAX
+            && (is_counted || self.has_type_to_request(file, func));
+        let params = match is_requested {
+            true => self.requested_sig_params(file, func, mapper, count),
+            false => {
+                let read = Read::First(count);
+                self.sig_params_of_declaration(&trees.hir, file, func, mapper, target, read)
+            }
+        };
+        let is_cut = std::mem::replace(&mut self.cut_parameters, cut_around) != 0;
         let first = (params.iter()).position(|param| param.ty == TypeId::UNRESOLVED);
         match (self.end_scope_by_counters(scope), first) {
-            (Ok(_), Some(first)) if count != usize::MAX => {
+            (Ok(_), Some(first)) if count != usize::MAX && !is_cut => {
                 let partial: &'p [SigParam] = params.leak();
                 self.partial_sig_params.insert(sig, (first, partial));
                 List::Permanent(partial)
             }
-            (Ok(stored), _) => {
+            (Ok(stored), _) if !is_cut => {
+                // Where such a type is requested it's requested before the list is, and a task that finds the list doesn't
+                // request it. So the list waits for the type.
+                let waits = may_infer
+                    && self.task.writes_immediately()
+                    && self.has_undeclared_type(&params);
+                let stored = if waits { stored.held_back() } else { stored };
                 let cached = (self.p.sig_params).insert_ref(&self.task, sig, params.into(), stored);
                 self.cached_sig_params(sig, cached.1)
             }
-            (Err(_), _) => List::Own(params.to_vec()),
+            _ => List::from(params.to_vec()),
         }
+    }
+
+    /// True if a parameter of `func` whose type isn't known has a default or a pattern for a name, and no type annotation, so that
+    /// finding its type may find a cycle. Also true if there's a rest parameter, whose type `getParameterCount` requests. False
+    /// for an immediately invoked function expression, see `sig_params_of_declaration`. Without a body, only a default counts.
+    #[inline(never)]
+    fn has_type_to_request(&self, file: FileId, func: FnId) -> bool {
+        let hir = self.hir(file);
+        let has_body = !matches!(hir[func].body, FnBody::None);
+        let is_requested = |p: ParamId| {
+            let param = &hir[p];
+            let may_need_request = has_body && param.flags.contains(Flags::REST)
+                || param.ty.is_none()
+                    && (param.default.is_some()
+                        || has_body
+                            && !matches!(
+                                hir[param.pat].kind,
+                                PatKind::Ident(_) | PatKind::Missing
+                            ));
+            may_need_request && (self.p.pat_types.get(&self.task, &(file, param.pat))).is_none()
+        };
+        (hir[func].params.iter()).any(is_requested)
+            && (self.bound(file))
+                .get_immediately_invoked_function_expression(hir, func)
+                .is_none()
+    }
+
+    /// True if `param_type_asked_at` requests the type of one of `params`.
+    #[inline]
+    pub(super) fn has_undeclared_type(&self, params: &[SigParam]) -> bool {
+        (params.iter())
+            .any(|param| (param.optional || param.name.is_none()) && self.is_type_undeclared(param))
+    }
+
+    /// The same for a caller that has a list of its own.
+    #[cold]
+    #[inline(never)]
+    pub(super) fn requests_each_parameter(&self, params: &[SigParam]) -> bool {
+        self.has_undeclared_type(params)
+    }
+
+    #[inline(never)]
+    fn is_type_undeclared(&self, param: &SigParam) -> bool {
+        param.declaration.is_some_and(|(file, p)| {
+            let declaration = &self.hir(file)[p];
+            declaration.ty.is_none() && (declaration.default.is_some() || param.name.is_none())
+        })
+    }
+
+    /// True if `links.resolvedType` of the parameter at `index` is nil after it has been requested, so that the next request may
+    /// find another type.
+    #[cold]
+    pub(super) fn is_type_of_parameter_unassigned(
+        &self,
+        params: &[SigParam],
+        index: usize,
+    ) -> bool {
+        let Some((file, p)) = params.get(index).and_then(|param| param.declaration) else {
+            return false;
+        };
+        let declaration = &self.hir(file)[p];
+        if declaration.ty.is_some() || !self.has_undeclared_type(params) {
+            return false;
+        }
+        match params[index].name.is_none() {
+            true => !self.is_parameter_symbol_resolved(file, p),
+            false => {
+                declaration.default.is_some()
+                    && (self.p.pat_types.get(&self.task, &(file, declaration.pat))).is_none()
+            }
+        }
+    }
+
+    /// `sig_params_of_declaration` for such a function and a caller that requests the types of the first `count` parameters.
+    /// TypeScript requests the type of a parameter where an argument is checked against it, or where `getMinArgumentCount` needs
+    /// it. Which cycle is found depends on that.
+    #[cold]
+    #[inline(never)]
+    fn requested_sig_params(
+        &mut self,
+        file: FileId,
+        func: FnId,
+        mapper: MapperId,
+        count: usize,
+    ) -> Vec<SigParam, &'s Arena> {
+        let hir = self.hir(file);
+        let len = hir[func].params.len();
+        let mut out = Vec::with_capacity_in(len, self.arena);
+        let is_untyped_in_js = self.is_untyped_signature_in_js_file(file, func);
+        let maps_this_only = self.maps_this_only(mapper);
+        for i in 0..len {
+            let parameter = self
+                .requested_parameter(file, func, i, count, is_untyped_in_js)
+                .unwrap_or_else(|| {
+                    let (mapper, read) = (MapperId::IDENTITY, Read::Only(i));
+                    self.sig_params_of_declaration(hir, file, func, mapper, None, read)[0]
+                });
+            let ty = self.instantiate_parameter(&parameter, mapper, maps_this_only, i < count);
+            out.push(SigParam { ty, ..parameter });
+        }
+        out
+    }
+
+    /// Returns the parameter of `func` at `i`, unless nothing has to be requested for its type, or it's known. The type of one at
+    /// `count` or later is `UNRESOLVED`, unless it's a rest parameter.
+    fn requested_parameter(
+        &mut self,
+        file: FileId,
+        func: FnId,
+        i: usize,
+        count: usize,
+        is_untyped_in_js: bool,
+    ) -> Option<SigParam> {
+        let hir = self.hir(file);
+        let p = self.declaration_of_parameter_symbol(file, func, hir[func].params.at(i));
+        let param = &hir[p];
+        let rest = param.flags.contains(Flags::REST);
+        let name = match hir[param.pat].kind {
+            PatKind::Ident(name) => name,
+            _ => Atom::NONE,
+        };
+        let has_default = param.default.is_some();
+        let is_optional = Self::has_default_or_question_token(param);
+        let is_known = (self.p.pat_types.get(&self.task, &(file, param.pat))).is_some();
+        if is_known || !rest && (param.ty.is_some() || !has_default && !name.is_none()) {
+            return None;
+        }
+        let ty = match rest || i < count {
+            true => {
+                let declared = self.type_of_param(file, p);
+                match is_optional {
+                    true => self.optional(declared),
+                    false => declared,
+                }
+            }
+            false => {
+                if has_default
+                    && !matches!(hir[func].body, FnBody::None)
+                    && self.task.commits()
+                    && !self.task.is_trusted_about_every_cycle()
+                    && !self.task.was_discarded()
+                {
+                    // Nothing requests it, but it may lead into a cycle that an earlier file enters. A task that finds it is
+                    // discarded. Without a body nothing checks the default, so only a request reports its errors.
+                    let cycles = self.cycles;
+                    let early = self.begin_early_parameter();
+                    self.type_of_param(file, p);
+                    self.end_early_parameter(early);
+                    if self.cycles != cycles {
+                        self.task.discard();
+                    }
+                }
+                TypeId::UNRESOLVED
+            }
+        };
+        Some(SigParam {
+            name,
+            ty,
+            optional: is_optional || is_untyped_in_js && !rest,
+            rest,
+            is_required_rest: false,
+            declaration: Some((file, p)),
+        })
     }
 
     /// `getSignatureFromDeclaration`: "Include parameter symbol instead of property symbol in the
     /// signature". `param.Symbol()` of a parameter property is the property, so `resolveName` looks
     /// its name up from `param`, in the locals of the constructor `func`. That finds the first
     /// parameter of that name. Returns the declaration of the symbol in the signature.
+    #[inline]
     fn declaration_of_parameter_symbol(&self, file: FileId, func: FnId, param: ParamId) -> ParamId {
         let (hir, bound) = (self.hir(file), self.bound(file));
         if hir[param].flags.contains(Flags::PARAMETER_PROPERTY)
@@ -4853,13 +5437,13 @@ impl<'p, 's> Checker<'p, 's> {
     #[inline(never)]
     fn sig_params_of_declaration(
         &mut self,
+        hir: &crate::hir::File<'s>,
         file: FileId,
         func: FnId,
         mapper: MapperId,
         target: Option<SigId>,
         read: Read,
     ) -> Vec<SigParam, &'s Arena> {
-        let hir = self.hir(file);
         let len = hir[func].params.len();
         let capacity = match read {
             Read::First(_) => len,
@@ -4926,11 +5510,11 @@ impl<'p, 's> Checker<'p, 's> {
         !parameter.name.is_none()
             && declaration.ty.is_some()
             && (self.p.pat_types.get(&self.task, &(file, declaration.pat))).is_some()
-            && !(self.may_be_in_flight(q) && self.stack.contains(&q))
+            && !self.is_in_flight(q)
     }
 
     /// `m.MapsThisOnly()`
-    fn maps_this_only(&self, mapper: MapperId) -> bool {
+    pub(super) fn maps_this_only(&self, mapper: MapperId) -> bool {
         matches!(
             self.types().mapping(mapper),
             &[(source, _)] if matches!(self.data(source), TypeData::ThisParam(_))
@@ -4960,36 +5544,44 @@ impl<'p, 's> Checker<'p, 's> {
         // TypeScript resolves a parameter's type when there's an argument to check against it. The
         // one caller of an immediately invoked function expression has `actual` arguments.
         let has_argument = actual.is_some_and(|actual| i < actual);
-        if !has_argument {
-            self.eager.push(self.stack.len());
-        }
+        let early = (!has_argument).then(|| self.begin_early_parameter());
         let declared = self.type_of_param(file, p);
-        if !has_argument {
-            self.eager.pop();
+        if let Some(early) = early {
+            self.end_early_parameter(early);
         }
         // `isOptionalParameter`: it has no other caller, so a parameter that gets no argument
         // is optional.
         let is_omitted = actual.is_some_and(|actual| i >= actual)
             && param.ty.is_none()
             && !param.flags.contains(Flags::REST);
-        let optional =
-            param.flags.contains(Flags::OPTIONAL) || param.default.is_some() || is_omitted;
+        let is_optional = Self::has_default_or_question_token(param) || is_omitted;
         // `getTypeOfParameter`: for callers, an optional parameter also accepts `undefined`.
-        let declared = if value_declaration.flags.contains(Flags::OPTIONAL)
-            || value_declaration.default.is_some()
-            || is_omitted
-        {
-            self.optional(declared)
-        } else {
-            declared
+        let ty = match Self::has_default_or_question_token(value_declaration) || is_omitted {
+            true => self.optional(declared),
+            false => declared,
         };
+        let rest = param.flags.contains(Flags::REST);
         SigParam {
             name,
-            ty: declared,
-            optional: optional || is_untyped_in_js && !param.flags.contains(Flags::REST),
-            rest: param.flags.contains(Flags::REST),
+            ty,
+            optional: is_optional || is_untyped_in_js && !rest,
+            rest,
             is_required_rest: false,
             declaration: Some((file, p)),
+        }
+    }
+
+    fn has_default_or_question_token(param: &crate::hir::Param) -> bool {
+        param.flags.contains(Flags::OPTIONAL) || param.default.is_some()
+    }
+
+    /// `isThislessVariableLikeDeclaration`: if a mapper `maps_this_only`, `instantiateSymbol` returns the parameter `p`
+    /// unchanged, whatever its type is.
+    pub(super) fn is_thisless_parameter(&self, file: FileId, p: ParamId) -> bool {
+        let hir = self.hir(file);
+        match hir[p].ty.is_some() {
+            true => super::errors_unused::is_thisless_type(hir, hir[p].ty),
+            false => hir[p].default.is_none(),
         }
     }
 
@@ -5002,18 +5594,11 @@ impl<'p, 's> Checker<'p, 's> {
         maps_this_only: bool,
         is_asked: bool,
     ) -> TypeId {
-        // `instantiateSymbol` returns a symbol that `isThisless` unchanged, whatever its type is
-        // (`isThislessVariableLikeDeclaration`).
-        if maps_this_only && let Some((file, p)) = declared.declaration {
-            let hir = self.hir(file);
-            let value_declaration = &hir[p];
-            let is_kept = match value_declaration.ty.is_some() {
-                true => super::errors_unused::is_thisless_type(hir, value_declaration.ty),
-                false => value_declaration.default.is_none(),
-            };
-            if is_kept {
-                return declared.ty;
-            }
+        if maps_this_only
+            && let Some((file, p)) = declared.declaration
+            && self.is_thisless_parameter(file, p)
+        {
+            return declared.ty;
         }
         if is_asked || declared.rest {
             return self.instantiate(declared.ty, mapper);
@@ -5150,13 +5735,16 @@ impl<'p, 's> Checker<'p, 's> {
     pub(super) fn derive_return_type(&mut self, sig: SigId) -> TypeId {
         match *self.types().sig(sig) {
             // `case sig.composite != nil`
-            SigData::Synth {
+            SigData::Synth(&SynthSig {
                 ret: TypeId::UNRESOLVED,
                 ref of,
                 is_union,
                 ref type_params,
                 ..
-            } if of.len() > 1 => self.resolve_return_type(sig, |c| {
+            }) if of.len() > 1 => self.resolve_return_type(sig, |c| {
+                if let Some(as_before) = c.return_type_of_grown_signature(sig) {
+                    return as_before;
+                }
                 let returns: Vec<TypeId> = of.iter().map(|&member| c.sig_return(member)).collect();
                 let combined = if is_union {
                     c.union_reduced(&returns)
@@ -5187,7 +5775,7 @@ impl<'p, 's> Checker<'p, 's> {
             } if self.is_optional_call_signature_of(of) => {
                 self.resolve_return_type(sig, |c| c.return_type_of_optional_call_signature(of))
             }
-            SigData::Synth { ret, .. } | SigData::WithReturn { ret, .. } => ret,
+            SigData::Synth(&SynthSig { ret, .. }) | SigData::WithReturn { ret, .. } => ret,
             // `case sig.target != nil`
             SigData::Decl { file, func, mapper } if self.is_instantiating(mapper) => self
                 .resolve_return_type(sig, |c| {
@@ -5204,6 +5792,15 @@ impl<'p, 's> Checker<'p, 's> {
                 self.instantiate(declared, mapper)
             }
         }
+    }
+
+    /// The return type of a signature that combines one signature more than another (`grown_signatures`), none with type
+    /// parameters, if the one more returns what one of the others returns: the same types are united and reduced.
+    fn return_type_of_grown_signature(&mut self, sig: SigId) -> Option<TypeId> {
+        let &(so_far, added) = self.grown_signatures.get(&sig)?;
+        let so_far = self.p.resolved_return_types.get(&self.task, &so_far)?;
+        let added = self.sig_return(added);
+        self.parts(so_far).contains(&added).then_some(so_far)
     }
 
     /// True if `WithReturn { sig: of, ret: UNRESOLVED }` is the clone that
@@ -5293,7 +5890,10 @@ impl<'p, 's> Checker<'p, 's> {
             if let Some((file, func, _)) = self.sig_decl(self.types().sig_origin(sig)) {
                 self.report_circular_return_type(Some(Query::ReturnOfSignature(sig)), file, func);
             }
-            return (self.p.resolved_return_types).insert(&self.task, sig, TypeId::ANY, stored);
+            // `sig.resolvedReturnType` is assigned only if it's nil.
+            let assigned = self.signature_return_types_assigned_within.remove(&sig);
+            let ty = assigned.unwrap_or(TypeId::ANY);
+            return (self.p.resolved_return_types).insert(&self.task, sig, ty, stored);
         }
         // `if sig.resolvedReturnType == nil`
         if let Some(resolved) = self.p.resolved_return_types.get(&self.task, &sig) {
@@ -5306,6 +5906,15 @@ impl<'p, 's> Checker<'p, 's> {
                     .insert(&self.task, sig, ty, stored);
             }
             Err(open) => {
+                // As `note_return_type_assigned_within` does.
+                if ty != TypeId::UNRESOLVED
+                    && self.is_in_flight(Query::ReturnOfSignature(sig))
+                    && self.stored_in_cycle().is_some()
+                {
+                    (self.signature_return_types_assigned_within)
+                        .entry(sig)
+                        .or_insert(ty);
+                }
                 self.cache_provisionally(Query::ReturnOfSignature(sig), u64::from(ty.0), open);
             }
         }
@@ -5332,12 +5941,18 @@ impl<'p, 's> Checker<'p, 's> {
     pub(super) fn sig_this_parameter(&mut self, sig: SigId) -> Option<(TypeId, SigId)> {
         let (file, func, mapper) = match *self.types().sig(sig) {
             SigData::WithReturn { sig: inner, .. } => return self.sig_this_parameter(inner),
-            SigData::Synth { this, .. } => return Some((this?, sig)),
+            SigData::Synth(&SynthSig { this, .. }) => return Some((this?, sig)),
             SigData::Decl { file, func, mapper } => (file, func, mapper),
             _ => return None,
         };
-        if self.hir(file)[func].this_param.is_some() {
+        let trees = self.trees_of_any_file(file);
+        let declaration = &trees.hir[func];
+        if declaration.this_param.is_some() {
+            let this_parameter = declaration.this_param;
             let declared = self.type_of_this_parameter(file, func);
+            if self.maps_this_only(mapper) && self.is_thisless_parameter(file, this_parameter) {
+                return Some((declared, sig));
+            }
             let ty = self.instantiate(declared, mapper);
             // `instantiateSymbol(sig.thisParameter, m)`, as for the parameters.
             if let Some(target) = self.instantiated_target(sig)
@@ -5352,7 +5967,7 @@ impl<'p, 's> Checker<'p, 's> {
         }
         // `getSignatureFromDeclaration`: "If only one accessor includes a this-type annotation, the
         // other behaves as if it had the same type annotation"
-        let other_kind = match self.hir(file)[func].kind {
+        let other_kind = match declaration.kind {
             FnKind::Getter => Some(FnKind::Setter),
             FnKind::Setter => Some(FnKind::Getter),
             _ => None,
@@ -5365,19 +5980,20 @@ impl<'p, 's> Checker<'p, 's> {
             let declared_by = self.sig_of_fn(of, other);
             return Some((self.instantiate(declared, mapper), declared_by));
         }
-        let takes_one_from_context = match self.bound(file).fns[func.idx()].owner {
+        let takes_one_from_context = match trees.bound.fns[func.idx()].owner {
             crate::bind::FnOwner::Expr(owner) => self.is_context_sensitive(file, owner),
             _ => false,
         };
-        if !takes_one_from_context {
+        // After type argument inference the contextual signature can be the function's own signature, or combine it
+        // with others. `assignContextualParameterTypes` hasn't assigned its `thisParameter` yet.
+        if !takes_one_from_context || self.this_parameters_in_progress.contains(&(file, func)) {
             return None;
         }
-        let contextual = self.assigned_contextual_signature(file, func)?;
-        // The contextual signature can be the function's own signature.
-        if (self.sig_decl(contextual)).is_some_and(|(f, g, _)| (f, g) == (file, func)) {
-            return None;
-        }
-        let (this, declared_by) = self.sig_this_parameter(contextual)?;
+        self.this_parameters_in_progress.push((file, func));
+        let contextual = self.assigned_contextual_signature(file, func);
+        let this = contextual.and_then(|contextual| self.sig_this_parameter(contextual));
+        self.this_parameters_in_progress.pop();
+        let (this, declared_by) = this?;
         Some((self.instantiate(this, mapper), declared_by))
     }
 
@@ -5393,9 +6009,9 @@ impl<'p, 's> Checker<'p, 's> {
     pub(super) fn derive_type_predicate(&mut self, sig: SigId) -> Option<Predicate> {
         let (file, func, mapper) = match *self.types().sig(sig) {
             SigData::WithReturn { sig: inner, .. } => return self.sig_predicate(inner),
-            SigData::Synth {
+            SigData::Synth(&SynthSig {
                 ref of, is_union, ..
-            } => {
+            }) => {
                 return match of[..] {
                     [] => None,
                     // `cloneSignature`, `instantiateSignatureEx`: the declaration, the target and
@@ -5407,7 +6023,7 @@ impl<'p, 's> Checker<'p, 's> {
             SigData::Decl { file, func, mapper } => (file, func, mapper),
             _ => return None,
         };
-        let hir = self.hir(file);
+        let hir = &self.trees_of_any_file(file).hir;
         let f = &hir[func];
         if f.ret.is_none() {
             return self.inferred_predicate(file, func).map(|mut p| {
@@ -5512,7 +6128,15 @@ impl<'p, 's> Checker<'p, 's> {
 
     /// `tryGetTypeAtPosition`: the parameter type for the argument at `index`, indexing into the
     /// rest parameter if `index` reaches it.
+    #[inline]
     pub fn param_type_at(&mut self, params: &[SigParam], index: usize) -> Option<TypeId> {
+        match params.get(index) {
+            Some(param) if !param.rest && !param.name.is_none() => Some(param.ty),
+            _ => self.param_type_at_slow(params, index),
+        }
+    }
+
+    fn param_type_at_slow(&mut self, params: &[SigParam], index: usize) -> Option<TypeId> {
         let last = params.last()?;
         if index < params.len() - usize::from(last.rest) {
             return Some(self.get_type_of_parameter(&params[index]));
@@ -5588,4 +6212,22 @@ impl<'p, 's> Checker<'p, 's> {
             }
         }
     }
+}
+
+/// The type references without type arguments and the type queries in `node`, in source order.
+fn collect_names_of_types(hir: &hir::File, node: Node, out: &mut Vec<TypeNodeId>) {
+    if let NodeData::Type(t) = hir.data(node) {
+        match hir[t].kind {
+            TypeNodeKind::Ref { args, .. } if args.is_empty() => {
+                out.push(t);
+                return;
+            }
+            TypeNodeKind::Typeof { .. } => out.push(t),
+            _ => {}
+        }
+    }
+    hir.for_each_child(node, &mut |child| {
+        collect_names_of_types(hir, child, out);
+        false
+    });
 }

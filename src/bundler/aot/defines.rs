@@ -1,10 +1,12 @@
 use bun_alloc::Arena;
 use bun_ast::expr::Data;
 use bun_ast::{Expr, Loc, Log};
+use bun_core::strings::contains_char;
 use bun_js_parser::defines::{Define as DefineTable, DefineData};
 use bun_sema::atom::{Atom, Interner};
 use bun_sema::fold::{Constant, Define, DefinePath, DefineRoot, DefineValue, FoldOptions};
 use bun_sema::hir_from_data::DataValue;
+use bun_sema::util::SharedSort;
 
 use super::data_values::{NotData, data_value_from_expr, report_not_data};
 use super::services::with_ast_scope;
@@ -17,16 +19,21 @@ struct DefineEntry<'d> {
 
 pub(crate) fn fold_options<'s>(
     options: &BundleOptions<'_>,
+    user_defined_names: &[Box<[u8]>],
     arena: &'s Arena,
     atoms: &Interner<'s>,
     log: &mut Log,
 ) -> FoldOptions<'s> {
     let table = &*options.define;
     let defines = with_ast_scope(|scratch| convert_defines(table, scratch, arena, atoms, log));
-    let dropped_calls = dropped_call_paths(&options.drop, arena, atoms);
+    let mut user_defined = paths_of_names(user_defined_names, arena, atoms);
+    let paths = defines.iter().map(|define| define.path);
+    user_defined.extend(paths.filter(|path| is_whole_path(path, atoms)));
+    let dropped_calls = paths_of_names(&options.drop, arena, atoms);
     let features = feature_atoms(options, atoms);
     FoldOptions {
         defines: arena.alloc_slice_copy(&defines),
+        user_defined: arena.alloc_slice_copy(&user_defined),
         dropped_calls: arena.alloc_slice_copy(&dropped_calls),
         features: arena.alloc_slice_copy(&features),
         preserves_unused_imports: options.trim_unused_imports == Some(false),
@@ -48,9 +55,28 @@ fn collect_define_entries(table: &DefineTable) -> Vec<DefineEntry<'_>> {
         .chain(dots)
         .filter(|entry| !entry.data.valueless())
         .collect();
-    entries.sort_by(|a, b| a.parts.cmp(&b.parts));
+    // The parser writes a path in place of a name as one name, and so does the React Compiler.
+    let whole_paths: Vec<DefineEntry<'_>> = entries
+        .iter()
+        .filter_map(|entry| find_whole_path(entry.data))
+        .collect();
+    entries.extend(whole_paths);
+    entries.shared_sort_by(|a, b| a.parts.cmp(&b.parts));
     entries.dedup_by(|later, first| later.parts == first.parts);
     entries
+}
+
+fn find_whole_path(data: &DefineData) -> Option<DefineEntry<'_>> {
+    let path = data.original_name.as_deref()?;
+    let is_path = matches!(data.value, Data::EIdentifier(_)) && contains_char(path, b'.');
+    is_path.then(|| DefineEntry {
+        parts: vec![path],
+        data,
+    })
+}
+
+fn is_whole_path(path: &DefinePath<'_>, atoms: &Interner<'_>) -> bool {
+    matches!(path.root, DefineRoot::Global(name) if contains_char(atoms.bytes(name), b'.'))
 }
 
 fn convert_defines<'s>(
@@ -140,20 +166,21 @@ fn define_value_from_data<'s>(value: &'s DataValue<'s>) -> DefineValue<'s> {
         DataValue::String(text) => DefineValue::Constant(Constant::String(text)),
         DataValue::BigInt(digits) => DefineValue::Constant(Constant::BigInt(digits)),
         DataValue::Array(_) | DataValue::Object(_) => DefineValue::Data(value),
+        DataValue::Temporal { .. } => unreachable!("only the parser of TOML makes one"),
     }
 }
 
-fn dropped_call_paths<'s>(
-    dropped: &[Box<[u8]>],
+fn paths_of_names<'s>(
+    names: &[Box<[u8]>],
     arena: &'s Arena,
     atoms: &Interner<'s>,
 ) -> Vec<DefinePath<'s>> {
-    let mut paths: Vec<Vec<&[u8]>> = dropped
+    let mut paths: Vec<Vec<&[u8]>> = names
         .iter()
         .filter(|item| !item.is_empty())
         .map(|item| bun_core::strings::split(item, b".").collect())
         .collect();
-    paths.sort_unstable();
+    paths.shared_sort_unstable();
     paths.dedup();
     paths
         .iter()
@@ -168,7 +195,7 @@ fn feature_atoms(options: &BundleOptions<'_>, atoms: &Interner<'_>) -> Vec<Atom>
         .flat_map(|flags| flags.keys())
         .map(|name| &**name)
         .collect();
-    names.sort_unstable();
+    names.shared_sort_unstable();
     names.iter().map(|name| atoms.intern(name)).collect()
 }
 
@@ -231,7 +258,7 @@ mod tests {
                 |options| configure(options, scratch),
                 |context| {
                     let mut log = Log::default();
-                    let options = fold_options(context.options(), arena, atoms, &mut log);
+                    let options = fold_options(context.options(), &[], arena, atoms, &mut log);
                     (options, log)
                 },
             )
@@ -252,7 +279,7 @@ mod tests {
             arena,
             atoms,
         );
-        assert_eq!(log.errors, 0);
+        assert_eq!(log.errors.get(), 0);
         options
     }
 
@@ -311,6 +338,10 @@ mod tests {
         let target = [atoms.intern(b"b"), atoms.intern(b"c")];
         assert_eq!(
             global_value(&options, &atoms, b"a"),
+            Some(DefineValue::GlobalPath(&target))
+        );
+        assert_eq!(
+            global_value(&options, &atoms, b"b.c"),
             Some(DefineValue::GlobalPath(&target))
         );
         assert_eq!(
@@ -386,7 +417,7 @@ mod tests {
     fn unusable_value_is_reported_and_left_out() {
         let session = Session::new();
         let atoms = Interner::new_in(&session);
-        let (options, log) = fold_configured(
+        let (options, mut log) = fold_configured(
             |options, scratch| {
                 let mut table = create_table(&[("LEVEL", "41")], &[], scratch);
                 let call = Expr::init(E::Call::default(), Loc::EMPTY);
@@ -402,9 +433,9 @@ mod tests {
             session.arena(),
             &atoms,
         );
-        assert_eq!(log.errors, 1);
+        assert_eq!(log.errors.get(), 1);
         assert_eq!(
-            &*log.msgs[0].data.text,
+            &*log.msgs.get_mut()[0].data.text,
             b"the --define value of \"config.BAD\" is not a plain value"
         );
         let config = DefineRoot::Global(atoms.intern(b"config"));

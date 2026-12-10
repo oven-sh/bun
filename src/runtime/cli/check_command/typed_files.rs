@@ -1,7 +1,5 @@
 use bstr::BStr;
 use bun_ast::LoaderHashTable;
-use bun_paths::platform::Auto;
-use bun_paths::resolve_path::join_abs_string;
 use bun_sema::check::Checker;
 use bun_sema::check::aot::{Effect, FileOrigin, effect_of};
 use bun_sema::config::{
@@ -11,6 +9,7 @@ use bun_sema::config::{
 use bun_sema::json::Json;
 use bun_sema::program::FileId;
 use bun_sema::session::Session;
+use bun_sema::util::SharedSort;
 use bun_sema_driver::host::{Disk, Provided, from_native};
 use bun_sema_driver::typed_files::{
     ModuleTypes, Output, annotate_implicit_any, build_typed_files, emitted_declarations_of,
@@ -55,7 +54,7 @@ pub(crate) struct TypedFiles {
     pub(crate) compiler_options: CompilerOptions,
 }
 
-pub(crate) fn warn_about_skipped_typed_files(option: &str, log: &mut bun_ast::Log) {
+pub(crate) fn warn_about_skipped_typed_files(option: &str, log: &bun_ast::Log) {
     log.add_warning_fmt(
         None,
         bun_ast::Loc::EMPTY,
@@ -91,7 +90,7 @@ impl NotedModuleTypes {
 
     pub(super) fn take(&self) -> Vec<ModuleTypes> {
         let mut noted = std::mem::take(&mut *self.0.lock());
-        noted.sort_by_key(|module| module.0);
+        noted.shared_sort_by_key(|module| module.0);
         noted.into_iter().map(|module| module.1).collect()
     }
 }
@@ -174,20 +173,25 @@ fn options_that_types_depend_on(project: &Project) -> CompilerOptions {
 fn options_of_sources(cwd: &[u8], tsconfig: Option<&[u8]>) -> CompilerOptions {
     let session = Session::new();
     let project = tsconfig.and_then(|tsconfig| {
-        let path = from_native(join_abs_string::<Auto>(cwd, &[tsconfig]));
+        let path = from_native(&bun_paths::Path::resolve(&[cwd, tsconfig]));
         let disk = Disk::with_already_read(1, Default::default(), &path);
         load_options_for_build(&disk, &session, &path).ok()
     });
-    match project {
+    let mut options = match project {
         Some(project) => options_that_types_depend_on(&project),
         None => vec![(b"strict".to_vec(), Json::Bool(true))],
+    };
+    let mut named = options.iter_mut();
+    if let Some((_, value)) = named.find(|option| option.0 == b"useDefineForClassFields") {
+        *value = Json::Bool(true);
     }
+    options
 }
 
 pub(crate) fn warn_unless_package_states(
     outdir: &[u8],
     compiler_options: &CompilerOptions,
-    log: &mut bun_ast::Log,
+    log: &bun_ast::Log,
 ) {
     let outdir = from_native(outdir);
     let disk = Disk::with_already_read(1, Default::default(), &outdir);
@@ -215,7 +219,7 @@ pub(crate) fn warn_unless_package_states(
 
 pub(crate) fn typed_files_for_build(
     asked: &TypedFilesRequest<'_>,
-    log: &mut bun_ast::Log,
+    log: &bun_ast::Log,
 ) -> TypedFiles {
     let &TypedFilesRequest {
         cwd,
@@ -347,7 +351,7 @@ pub(crate) fn typed_files_for_build(
         true => without_emitted_declarations,
         false => build_typed_files(outdir, &outputs, modules, &emitted_modules),
     };
-    let mut warn = |why: core::fmt::Arguments<'_>| {
+    let warn = |why: core::fmt::Arguments<'_>| {
         log.add_warning_fmt(
             None,
             bun_ast::Loc::EMPTY,
@@ -396,9 +400,10 @@ pub(crate) fn typed_files_for_build(
     if !report.incomplete.is_empty() {
         return warn(format_args!("they could not be type checked"));
     }
-    let typed_files = found.typed.into_iter().map(|(path, text)| TypedFile {
-        path: bundler_path(&path),
-        text,
+    // `typed` is in the order of `written`, whose paths have the bundler's spelling.
+    let typed_files = (found.typed.into_iter().zip(written)).filter_map(|((_, text), file)| {
+        let path = typed_path_beside(file.path)?;
+        Some(TypedFile { path, text })
     });
     TypedFiles {
         files: typed_files.collect(),

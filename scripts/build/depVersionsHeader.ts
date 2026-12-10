@@ -12,11 +12,10 @@
  * Source: cmake/tools/GenerateDependencyVersions.cmake
  */
 
-import { mkdirSync } from "node:fs";
 import { resolve } from "node:path";
 import { webkitVersionName, type Config } from "./config.ts";
 import { allDeps } from "./deps/index.ts";
-import { writeIfChanged } from "./fs.ts";
+import type { Graph } from "./graph.ts";
 import type { Source } from "./source.ts";
 
 /**
@@ -72,9 +71,9 @@ function computeVersions(cfg: Config): [string, string][] {
   versions.push(["ZIG", "04e7f6ac1e009525bc00934f20199c68f04e0a24"]);
 
   // NOTE: cmake's GenerateDependencyVersions.cmake also extracted semantic
-  // versions (LIBDEFLATE_VERSION="1.19", ZLIB_VERSION="1.2.8") from vendor
-  // headers. Those macros were never consumed — BunProcess.cpp only reads
-  // the _HASH (commit) macros for process.versions. The extraction is also
+  // versions (ZLIB_VERSION="1.2.8") from vendor headers. Those macros
+  // were never consumed — of this header BunProcess.cpp only reads the
+  // commit macros for process.versions. The extraction is also
   // a chicken-and-egg: it runs at configure time but vendor headers exist
   // only after fetch, so on a clean checkout the header content flips on
   // the second configure → spurious rebuild. Dropping the dead code.
@@ -85,7 +84,7 @@ function computeVersions(cfg: Config): [string, string][] {
 /**
  * Generate bun_dependency_versions.h at buildDir/. Returns the absolute path.
  */
-export function generateDepVersionsHeader(cfg: Config): string {
+export function generateDepVersionsHeader(n: Graph, cfg: Config): string {
   const outPath = resolve(cfg.buildDir, "bun_dependency_versions.h");
   const versions = computeVersions(cfg).filter(([, v]) => v !== "" && v !== "unknown");
 
@@ -110,7 +109,5 @@ export function generateDepVersionsHeader(cfg: Config): string {
     "",
   ];
 
-  mkdirSync(cfg.buildDir, { recursive: true });
-  writeIfChanged(outPath, lines.join("\n"));
-  return outPath;
+  return n.file(outPath, lines.join("\n"));
 }

@@ -135,6 +135,9 @@ fn describe_fn(info: &FnInfo, bound: &Bound<'_>, numbering: &Numbering) -> Strin
         end,
         exit,
         contains_this,
+        is_in_conditional_type,
+        is_context_sensitive,
+        may_infer_parameter_types,
     } = *info;
     let scope = numbering.scope(scope);
     let returns: Vec<StmtId> = bound.ids(returns).collect();
@@ -149,7 +152,10 @@ fn describe_fn(info: &FnInfo, bound: &Bound<'_>, numbering: &Numbering) -> Strin
             yields,
             end,
             exit,
-            contains_this
+            contains_this,
+            is_in_conditional_type,
+            is_context_sensitive,
+            may_infer_parameter_types
         )
     )
 }
@@ -204,8 +210,8 @@ fn describe(
 ) -> Vec<(&'static str, String)> {
     #[rustfmt::skip]
     let BoundIn {
-        ran_out_of_stack, is_unbound, is_bound_in_part, symbols, scopes, tables: _, entries, large_tables: _,
-        nested_names, ids,
+        block: _, ran_out_of_stack, is_unbound, is_bound_in_part, symbols, scopes, tables: _, entries, large_tables: _,
+        has_signature_that_names_a_local, nested_names, ids,
         file_symbol, export_stars, ambient_modules, pattern_ambient_modules, global_augmentations,
         redeclarations, umd_globals, specifiers, module_augmentations, ambient_specifiers,
         commonjs_indicator, module_exports_property, expr_symbol, expr_parent, expr_flow,
@@ -215,14 +221,14 @@ fn describe(
         class_symbol, class_owner, class_scope, interface_symbol, interface_scope,
         interface_contains_this, enum_scope, module_scope, alias_symbol, alias_scope, enum_symbol,
         enum_member_symbol, enum_member_owner, module_symbol, module_instance_state, var_stmt,
-        assignments, type_query_operands, unchecked_exprs,
+        assignments, type_query_operands, assignment_patterns, lists_assignment_patterns, unchecked_exprs,
         unchecked_types, infer_positions, expando_declarations, computed_symbols, case_stmt,
         stmt_flow, case_fallthrough, hoisted_vars, rejected_decorators, unused_labels, import_scope,
         import_equals_scope, export_scope, expr_scope: _, private_class,
         private_names_outside_class_bodies, classes_of_private_names, free_idents, alias_idents,
         arguments_objects, identifiers_in_parameters, jsdoc_param_errors,
         names_resolved_for_arguments, flow, flow_edges, flow_shared, flow_depth,
-        has_loop_types_that_depend_on_order, expr_kinds, expr_kind_counts, kind_counts,
+        has_loop_types_that_depend_on_order, has_calls_in_comma_expressions, expr_kinds, expr_kind_counts, kind_counts,
         runtime: _,
     } = bound;
 
@@ -284,7 +290,8 @@ fn describe(
     ));
 
     push_fields!(described, scalar_text: ran_out_of_stack, is_unbound, is_bound_in_part, file_symbol, commonjs_indicator,
-        module_exports_property, flow_depth, has_loop_types_that_depend_on_order);
+        module_exports_property, flow_depth, has_loop_types_that_depend_on_order, has_signature_that_names_a_local,
+        has_calls_in_comma_expressions, lists_assignment_patterns);
     push_fields!(described, list_text: entries, nested_names, export_stars, ambient_modules,
         pattern_ambient_modules, global_augmentations, redeclarations, umd_globals, specifiers,
         module_augmentations, ambient_specifiers, expr_parent, stmt_parent,
@@ -292,7 +299,7 @@ fn describe(
         type_param_symbol, requires_scope_change, fn_symbol, class_symbol, class_owner,
         interface_symbol, interface_contains_this, alias_symbol, enum_symbol, enum_member_symbol,
         enum_member_owner, module_symbol, module_instance_state, var_stmt, assignments,
-        type_query_operands, unchecked_exprs, unchecked_types,
+        type_query_operands, assignment_patterns, unchecked_exprs, unchecked_types,
         infer_positions, expando_declarations, case_stmt, case_fallthrough,
         rejected_decorators, unused_labels, private_names_outside_class_bodies,
         classes_of_private_names, arguments_objects, identifiers_in_parameters,

@@ -305,7 +305,8 @@ function checkForEmptyInterfaces(program: ts.Program) {
 
 /**
  * What the published types call the exports of each schema of the bindgen (docs/project/bindgen.mdx).
- * `null`: nothing, since JavaScript wraps them, they are not for users, or the file has only types.
+ * `null`: nothing, since JavaScript wraps them, they are not for users, the file has only types, or `@types/node`
+ * describes them as Node has them.
  * `Class<T>`: the constructor of a class of which only the instances, `T`, are published.
  */
 const PUBLISHED_AS: Record<string, string | null> = {
@@ -319,19 +320,27 @@ const PUBLISHED_AS: Record<string, string | null> = {
   "BunTest.bind.ts": null,
   "ByteStream.bind.ts": null,
   "BytecodeOrderRecorder.bind.ts": null,
+  "ChromeSocket.bind.ts": null,
   "Counters.bind.ts": null,
   "Crypto.bind.ts":
     'typeof Bun & { Crypto: Class<Omit<Crypto, "subtle">>; timingSafeEqual: typeof import("node:crypto").timingSafeEqual }',
   "CryptoHasher.bind.ts": "typeof Bun",
+  "DOMException.bind.ts": "typeof globalThis",
   "DevServer.bind.ts": null,
+  "DiffObject.bind.ts": "typeof Bun.diff",
+  "DomContext.bind.ts": null,
+  "Event.bind.ts": "typeof globalThis",
+  "EventTarget.bind.ts": "typeof globalThis",
   "FFIObject.bind.ts": null,
-  "FakeTimers.bind.ts": 'typeof import("bun:test").jest',
+  "FakeTimers.bind.ts":
+    'Jest & Pick<Vi, "getMockedSystemTime"> & OfFlavor<"jest", Jest> & OfFlavor<"vi", Vi> & { vitestUseFakeTimers: Vi["useFakeTimers"] }',
   "FetchSession.bind.ts": "typeof Bun",
   "FetchTasklet.bind.ts": null,
   "FileSink.bind.ts": null,
   "FormData.bind.ts": null,
   "FrameworkRouter.bind.ts": null,
   "Glob.bind.ts": "typeof Bun",
+  "GlobalScope.bind.ts": "typeof globalThis",
   "HTMLBundle.bind.ts": null,
   "HashObject.bind.ts": "typeof Bun.hash & { wyhash: typeof Bun.hash }",
   "Image.bind.ts": "typeof Bun",
@@ -344,11 +353,13 @@ const PUBLISHED_AS: Record<string, string | null> = {
   "Listener.bind.ts": null,
   "MarkdownObject.bind.ts": "typeof Bun.markdown",
   "MarkdownObjectInternals.bind.ts": null,
+  "MessagePort.bind.ts": null,
   "NodeHTTPResponse.bind.ts": null,
   "NodeModuleModule.bind.ts": null,
   "ObjectURLRegistry.bind.ts": null,
   "ParsedShellScript.bind.ts": null,
   "PasswordObject.bind.ts": "typeof Bun.password",
+  "Performance.bind.ts": null,
   "PostgresSQLConnection.bind.ts": null,
   "PostgresSQLQuery.bind.ts": null,
   "ReadableStream.bind.ts": null,
@@ -367,19 +378,23 @@ const PUBLISHED_AS: Record<string, string | null> = {
   "SocketAddress.bind.ts": null,
   "SocketConfig.bind.ts": null,
   "Stat.bind.ts": null,
+  "StructuredClone.bind.ts": 'typeof globalThis & typeof import("bun:jsc")',
   "TOMLObject.bind.ts": "typeof Bun.TOML",
   "Terminal.bind.ts": "typeof Bun",
   "TextDecoder.bind.ts": "{ TextDecoder: typeof TextDecoder }",
   "Timer.bind.ts": null,
   "Transpiler.bind.ts": "typeof Bun",
+  "URLPattern.bind.ts": '{ URLPattern: typeof import("node:url").URLPattern }',
   "UnsafeObject.bind.ts": "typeof Bun.unsafe",
   "UpgradedDuplex.bind.ts": null,
+  "WebSocket.bind.ts": "typeof globalThis",
+  "Worker.bind.ts": "typeof globalThis",
   "XMLObject.bind.ts": "typeof Bun.XML",
   "YAMLObject.bind.ts": "typeof Bun.YAML",
+  "answer_jsc.bind.ts": null,
   "bake_plugins.bind.ts": null,
   "bindgen_test.bind.ts": null,
   "bun_string_jsc.bind.ts": null,
-  "cares_jsc.bind.ts": null,
   "checker_queries_testing.bind.ts": null,
   "code_resolver_testing.bind.ts": null,
   "color_js.bind.ts": "typeof Bun",
@@ -387,11 +402,14 @@ const PUBLISHED_AS: Record<string, string | null> = {
   "cron.bind.ts": null,
   "csrf_jsc.bind.ts": "typeof Bun.CSRF",
   "css_internals.bind.ts": null,
+  "declared_results_testing.bind.ts": null,
   "dns.bind.ts": "typeof Bun.dns",
   "dns_internals.bind.ts": null,
+  "environment.bind.ts": null,
   "error_jsc.bind.ts": null,
   "event_loop.bind.ts": null,
   "expect.bind.ts": null,
+  "expect_deferred.bind.ts": null,
   "fetch.bind.ts":
     '{ fetch: typeof fetch; preconnect: typeof fetch.preconnect; sessionFetch: Bun.FetchSession["fetch"] }',
   "ffi.bind.ts": null,
@@ -415,6 +433,7 @@ const PUBLISHED_AS: Record<string, string | null> = {
   "js_bun_spawn_bindings.bind.ts": "typeof Bun",
   "jsc_hooks.bind.ts": null,
   "linear_fifo_testing.bind.ts": null,
+  "macros.bind.ts": null,
   "memory_pressure.bind.ts": null,
   "mysql.bind.ts": null,
   "napi_body.bind.ts": null,
@@ -425,19 +444,23 @@ const PUBLISHED_AS: Record<string, string | null> = {
   "node_fs_stat_watcher.bind.ts": null,
   "node_fs_watcher.bind.ts": null,
   "node_http_binding.bind.ts": null,
+  "node_http_parser.bind.ts": null,
   "node_net_binding.bind.ts": null,
   "node_os.bind.ts": null,
   "node_path.bind.ts": null,
+  "node_process.bind.ts": null,
   "node_quic_binding.bind.ts": null,
   "node_tls_binding.bind.ts": null,
   "node_util_binding.bind.ts": null,
   "node_validators.bind.ts": null,
+  "node_zip_binding.bind.ts": null,
   "node_zlib_binding.bind.ts": null,
   "npm_jsc.bind.ts": null,
   "pack_command.bind.ts": null,
   "parse_args.bind.ts": null,
   "patch_testing.bind.ts": null,
   "postgres.bind.ts": null,
+  "pretty_format.bind.ts": null,
   "prompt.bind.ts": "{ alert: typeof alert; confirm: typeof confirm; prompt: typeof prompt }",
   "proxy_testing.bind.ts": null,
   "quic.bind.ts": null,
@@ -452,12 +475,23 @@ const PUBLISHED_AS: Record<string, string | null> = {
   "socket_body.bind.ts": null,
   "sourcemap.bind.ts": null,
   "subprocess.bind.ts": null,
+  "test_context.bind.ts": null,
   "trim_testing.bind.ts": null,
   "udp_socket.bind.ts": null,
   "upgrade_command.bind.ts": null,
   "valkey.bind.ts": "typeof Bun",
+  "vi_utils.bind.ts": null,
+  "vi_wait.bind.ts": null,
   "virtual_machine_exports.bind.ts": null,
 };
+
+/** `jest` and `vi` each have their own function for these: `jestUseFakeTimers` and `viUseFakeTimers`. */
+const FAKE_TIMERS_TYPES = `
+type Jest = typeof import("bun:test").jest;
+type Vi = typeof import("bun:test").vi;
+type Flavored = "useFakeTimers" | "advanceTimersByTimeAsync" | "advanceTimersToNextTimerAsync" | "runAllTimersAsync" | "runOnlyPendingTimersAsync";
+type OfFlavor<Prefix extends string, T extends Record<Flavored, unknown>> = { [K in Flavored as \`\${Prefix}\${Capitalize<K>}\`]: T[K] };
+`;
 
 /**
  * Where the published types promise what the schema does not do: a call they allow has an argument
@@ -601,7 +635,9 @@ describe("@types/bun integration test", () => {
       pairs,
       `export type Published = {\n${Object.entries(PUBLISHED_AS)
         .map(([file, type]) => `  ${JSON.stringify(file)}: ${type};\n`)
-        .join("")}};\nexport type Schemas = $Bindgen.Exports;\ntype Class<T> = { new (): T; prototype: T };\n`,
+        .join(
+          "",
+        )}};\nexport type Schemas = $Bindgen.Exports;\ntype Class<T> = { new (): T; prototype: T };\n${FAKE_TIMERS_TYPES}`,
     );
     const program = ts.createProgram({
       rootNames: [join(BASE_FIXTURE_DIR, "node_modules", "bun-types", "index.d.ts"), join(dir, "Bindgen.d.ts"), pairs],
@@ -612,6 +648,11 @@ describe("@types/bun integration test", () => {
     for (const file of [source, program.getSourceFile(join(dir, "Bindgen.d.ts"))!]) {
       expect(ts.getPreEmitDiagnostics(program, file).map(diagnostic => diagnostic.messageText)).toEqual([]);
     }
+
+    const notPublished = (prefix: string, names: string) =>
+      names.split(" ").map(name => `${prefix}${name} is not published`);
+    // A published method that returns `void` is no function that returns `undefined`.
+    const takesEvent = ".dispatchEvent(event: Event): boolean: event takes Event, not Event";
 
     const checker = program.getTypeChecker();
     const [published, generated] = source.statements.map(statement => checker.getTypeAtLocation(statement));
@@ -629,6 +670,27 @@ describe("@types/bun integration test", () => {
     ).toEqual([
       // `undefined` for a Blob without a store or with bytes. What is published is a BunFile.
       "Blob.bind.ts: file().stat() is Promise<unknown> | undefined, not Promise<Stats>",
+      // Of `interface Error`.
+      "DOMException.bind.ts: new DOMException() has no stack, cause",
+      // `undefined` only with `maxEditLength`, which has an overload of its own. `arrays` does not write to its arguments.
+      "DiffObject.bind.ts: lines() is Change[] | undefined, not Change<string>[]",
+      "DiffObject.bind.ts: arrays<T>(oldArray: readonly T[], newArray: readonly T[], options?: (Options & { maxEditLength?: undefined; }) | undefined): Change<T[]>[]: oldArray takes any[], not readonly T[]",
+      "DiffObject.bind.ts: arrays<T>(oldArray: readonly T[], newArray: readonly T[], options?: Options | undefined): Change<T[]>[] | undefined: oldArray takes any[], not readonly T[]",
+      "DiffObject.bind.ts: hunks() is Hunk[] | undefined, not Hunk[]",
+      "DiffObject.bind.ts: createPatch() is string | undefined, not string",
+      // globals.d.ts does not declare these.
+      ...["new Event()", "new CloseEvent()", "new CustomEvent()", "CustomEvent.prototype", "new ErrorEvent()"].flatMap(
+        event => notPublished(`Event.bind.ts: ${event}.`, "initEvent NONE CAPTURING_PHASE AT_TARGET BUBBLING_PHASE"),
+      ),
+      ...notPublished(
+        "EventTarget.bind.ts: ",
+        "countEventListeners getEventListeners reportRejection reportRejectionOnNextTick",
+      ),
+      `EventTarget.bind.ts: new AbortController().signal${takesEvent}`,
+      // Only bun:internal-for-testing hands it out.
+      "FakeTimers.bind.ts: fakeLibraryTimers is not published",
+      // globals.d.ts does not declare it.
+      "GlobalScope.bind.ts: dispatchEvent is not published",
       // An S3File is a Blob with more members, which C++ adds and no schema describes.
       "S3Client.bind.ts: new S3Client().file() has no readable, bucket, presign",
       "S3Client.bind.ts: new S3Client().file().stat() is Promise<unknown> | undefined, not Promise<S3Stats>",
@@ -652,10 +714,29 @@ describe("@types/bun integration test", () => {
       "Sink.bind.ts: new NetworkSink().close is not published",
       "Sink.bind.ts: new NetworkSink()._getFd is not published",
       "Sink.bind.ts: new NetworkSink().sinkId is not published",
+      "StructuredClone.bind.ts: structuredCloneAdvanced is not published",
       // Published, and nothing has ever read it.
       "Transpiler.bind.ts: new Transpiler(options?: TranspilerOptions | undefined): Transpiler: options has no jsxOptimizationInline",
-      // `keepalive` and `duplex` are declared on Request but not implemented.
-      "filesystem_router.bind.ts: new FileSystemRouter().match(input: string | Request | Response): MatchedRoute | null: input has no keepalive, duplex",
+      // For the `ws` module.
+      ...notPublished(
+        "WebSocket.bind.ts: ",
+        "createWebSocket createWebSocketOverStream detach feed remoteAddress sendFrame setRef streamClosed",
+      ),
+      `WebSocket.bind.ts: new WebSocket()${takesEvent}`,
+      // For node:worker_threads.
+      ...notPublished(
+        "Worker.bind.ts: ",
+        "binding isMarkedAsUntransferable isMessagePortActive markAsUncloneable markAsUntransferable nodeWorkerConstructor postMessageToParent receiveMessageOnPort setEntryEvaluatedHook setParentPort setStdioPorts",
+      ),
+      // Published, and it has never been there.
+      "Worker.bind.ts: Worker has no data",
+      ...notPublished(
+        "Worker.bind.ts: new Worker().",
+        "getHeapSnapshot getHeapStatistics startCpuProfileInternal stopCpuProfileInternal cpuUsageInternal",
+      ),
+      `Worker.bind.ts: new Worker()${takesEvent}`,
+      // As `takesEvent`, for the `signal` of a Request.
+      "filesystem_router.bind.ts: new FileSystemRouter().match(input: string | Request | Response): MatchedRoute | null: input takes string | Request | Response, not string | Request | Response",
       // globals.d.ts does not declare these.
       "resolve_message.bind.ts: new BuildMessage().toJSON is not published",
       "resolve_message.bind.ts: new BuildMessage().column is not published",
@@ -670,15 +751,13 @@ describe("@types/bun integration test", () => {
       "resolve_message.bind.ts: new ResolveMessage().requireStack is not published",
       "resolve_message.bind.ts: new ResolveMessage().stack is not published",
       "resolve_message.bind.ts: new ResolveMessage().[Symbol.toPrimitive] is not published",
-      // Only compiled code calls it.
-      "response.bind.ts: constructJSONFromText is not published",
-      // As for `match` of FileSystemRouter.
+      // Declared on Request but not implemented.
       "response.bind.ts: new Request().clone() has no keepalive, duplex",
+      `response.bind.ts: new Request().clone().signal${takesEvent}`,
       // `undefined` once the socket is closed.
       "server.bind.ts: new ServerWebSocket().remoteAddress is string | undefined, not string",
       // `pendingDeclarations` in test/internal/source-lints/redis-client-types.test.ts.
       "valkey.bind.ts: new RedisClient().psubscribe is not published",
-      "valkey.bind.ts: new RedisClient().pubsub is not published",
       "valkey.bind.ts: new RedisClient().punsubscribe is not published",
       "valkey.bind.ts: new RedisClient().select is not published",
     ]);
@@ -761,6 +840,39 @@ describe("@types/bun integration test", () => {
            Bun.mmap("./data.bin", { offset: 4096 }) satisfies Uint8Array<ArrayBuffer>;
            Bun.mmap("./data.bin", { size: 1024 }) satisfies Uint8Array<ArrayBuffer>;`,
       });
+
+      await using proc = Bun.spawn({
+        cmd: [bunExe(), join(BASE_FIXTURE_DIR, "node_modules", "typescript", "bin", "tsc"), "-p", "."],
+        env: bunEnv,
+        cwd: checkDir,
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+
+      const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+
+      expect(stderr.trim()).toBe("");
+      expect(stdout.trim()).toBe("");
+      expect(exitCode).toBe(0);
+    });
+  });
+
+  // Runs on debug builds too, same as the Bun.mmap block above.
+  describe("import.meta.glob", () => {
+    // fixture/vite-client/client.d.ts also declares `ImportMeta.glob`, so it needs its own tsc program.
+    // tsc loads the declarations in `files` order.
+    test.each([
+      ["bun-types", ["bun-types.d.ts", "client.d.ts", "main.ts"]],
+      ["vite-client", ["client.d.ts", "bun-types.d.ts", "main.ts"]],
+    ])("has the type that vite/client declares when %s is loaded first", async (first, files) => {
+      const checkDir = join(TEMP_DIR, `import-meta-glob-check-${first}`);
+      const tsconfig = structuredClone(sourceTsconfig);
+      tsconfig.files = files.map(file => `vite-client/${file}`);
+      tsconfig.compilerOptions.skipLibCheck = false;
+      tsconfig.compilerOptions.typeRoots = [join(BASE_FIXTURE_DIR, "node_modules", "@types")];
+      await cp(join(FIXTURE_SOURCE_DIR, "vite-client"), join(checkDir, "vite-client"), { recursive: true });
+      await cp(join(FIXTURE_SOURCE_DIR, "utilities.ts"), join(checkDir, "utilities.ts"));
+      await Bun.write(join(checkDir, "tsconfig.json"), JSON.stringify(tsconfig, null, 2));
 
       await using proc = Bun.spawn({
         cmd: [bunExe(), join(BASE_FIXTURE_DIR, "node_modules", "typescript", "bin", "tsc"), "-p", "."],
@@ -1110,6 +1222,53 @@ describe("@types/bun integration test", () => {
           "message": "Cannot find name 'vi'.",
         },
       ],
+    });
+  });
+
+  // Runs on debug builds too, same as the Bun.mmap block above.
+  describe('"vitest" types', () => {
+    async function check(fixtureDir: string, types: string[], files: string[]) {
+      const tsconfig = structuredClone(sourceTsconfig);
+      tsconfig.files = files.map(file => `vitest/${file}`);
+      tsconfig.compilerOptions.lib = ["ESNext", "DOM"];
+      tsconfig.compilerOptions.types = types;
+      tsconfig.compilerOptions.skipLibCheck = false;
+      await Bun.write(join(fixtureDir, "tsconfig.vitest.json"), JSON.stringify(tsconfig, null, 2));
+
+      await using proc = Bun.spawn({
+        cmd: [bunExe(), join(fixtureDir, "node_modules", "typescript", "bin", "tsc"), "-p", "tsconfig.vitest.json"],
+        env: bunEnv,
+        cwd: fixtureDir,
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+
+      const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+      return { stdout: stdout.trim(), stderr: stderr.trim(), exitCode };
+    }
+
+    // Neither entry loads index.d.ts, so a project gets these types without Bun's globals.
+    test.each([
+      ["bun-types/vitest", ["api.ts", "patterns.ts", "differences.ts", "no-chai.ts"]],
+      ["bun-types/vitest-globals", ["globals.ts"]],
+    ])('%s declares the "vitest" module', async (entry, files) => {
+      expect(await check(BASE_FIXTURE_DIR, [entry], files)).toEqual({ stdout: "", stderr: "", exitCode: 0 });
+    });
+
+    test("assert and should use chai's types when @types/chai is installed", async () => {
+      const fixtureDir = await createIsolatedFixture(["@types/chai"]);
+      expect(await check(fixtureDir, ["bun-types/vitest"], ["chai.ts"])).toEqual({
+        stdout: "",
+        stderr: "",
+        exitCode: 0,
+      });
+    });
+
+    // An ambient declaration would override the types of an installed vitest package.
+    test('"types": ["bun"] doesn\'t declare the "vitest" module', async () => {
+      const { stdout, exitCode } = await check(BASE_FIXTURE_DIR, ["bun"], ["differences.ts"]);
+      expect(stdout).toContain("error TS2307: Cannot find module 'vitest'");
+      expect(exitCode).not.toBe(0);
     });
   });
 

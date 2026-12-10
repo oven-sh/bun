@@ -11,7 +11,7 @@ use super::explain_relation::RelationDiagnostic;
 use super::relate::Relation;
 use super::related::FileSpan;
 use super::*;
-use crate::bind::{FnOwner, Parent};
+use crate::bind::{Decl, FnOwner, Parent};
 
 /// `getImpliedConstraint`: reduces `[X] extends [Y]` to `X extends Y`, repeatedly. In tsgo's AST an element with a
 /// name, a `?` or a `...` isn't a tuple type node, and neither is a `ParenthesizedType`, so unwrapping stops there. A
@@ -233,8 +233,15 @@ impl Checker<'_, '_> {
         );
     }
 
-    /// `checkVariableLikeDeclaration` for a variable, starting at "validate the initializer".
-    pub(super) fn check_variable_initializer(&mut self, file: FileId, d: VarDeclId) {
+    /// `checkVariableLikeDeclaration` for a variable, starting at "validate the initializer". `type_of_name` is what
+    /// `getTypeOfSymbol` returned. `links.resolvedType` may be another type, if a loop's back edge led here again and assigned
+    /// it from what the loop had collected until then.
+    pub(super) fn check_variable_initializer(
+        &mut self,
+        file: FileId,
+        d: VarDeclId,
+        type_of_name: Option<TypeId>,
+    ) {
         let (hir, bound) = (self.hir(file), self.bound(file));
         let strict = self.p.files.options.strict_null_checks;
         let decl = &hir[d];
@@ -271,7 +278,10 @@ impl Checker<'_, '_> {
         if self.is_binding_pattern_in_ambient_or_type_node(file, decl.pat) {
             return;
         }
-        let target = self.type_of_pat(file, decl.pat);
+        let target = match type_of_name {
+            Some(ty) => ty,
+            None => self.type_of_pat(file, decl.pat),
+        };
         let target = self.convert_auto_to_any(target);
         let source = self.type_of_expr(file, decl.init);
         // `getESSymbolLikeTypeForNode`, `isValidESSymbolDeclaration`: for a `const` with an identifier name, in its own
@@ -338,6 +348,7 @@ impl Checker<'_, '_> {
         file: FileId,
         pat: PatId,
         default: ExprId,
+        type_of_name: Option<TypeId>,
     ) {
         if default.is_none() || self.is_in_parameter_without_body(file, pat) {
             return;
@@ -363,7 +374,10 @@ impl Checker<'_, '_> {
             && !matches!(hir[pat].kind, PatKind::Missing)
             && !(strict && Self::is_pattern_without_names(hir, pat))
         {
-            let target = self.type_of_pat(file, pat);
+            let target = match type_of_name {
+                Some(ty) => ty,
+                None => self.type_of_pat(file, pat),
+            };
             let at = (file, hir[pat].pos, self.end_of_pat(file, pat));
             self.check_initializer(file, default, target, at);
         }
@@ -400,13 +414,14 @@ impl Checker<'_, '_> {
         // `getTypeOfAccessors` for a property that shares its symbol with accessors.
         if self.bound(file).member_symbol[m.idx()].is_some() {
             let symbol = self.symbol_of_member(file, m);
-            let flags = self.files().flags(symbol);
-            let own = Some((file, crate::bind::Decl::Member(m)));
-            if flags.contains(SymFlags::PROPERTY)
-                && flags.intersects(SymFlags::ACCESSOR)
-                && self.files().value_declaration(symbol) == own
-            {
-                let target = self.type_of_symbol(symbol);
+            let target = match member.key {
+                PropKey::Computed(_) => self.type_shared_with_late_accessors(file, m, symbol),
+                _ if self.is_shared_with_accessors(file, m, symbol) => {
+                    Some(self.type_of_symbol(symbol))
+                }
+                _ => None,
+            };
+            if let Some(target) = target {
                 let at = (file, member.name_pos, self.end_of_member_name(file, m));
                 self.check_initializer(file, member.init, target, at);
                 return;
@@ -430,6 +445,67 @@ impl Checker<'_, '_> {
         self.check_initializer(file, member.init, target, at);
     }
 
+    /// True if `symbol` is the symbol of accessors too, and `m` is its value declaration.
+    fn is_shared_with_accessors(&self, file: FileId, m: MemberId, symbol: Sym) -> bool {
+        let flags = self.files().flags(symbol);
+        flags.contains(SymFlags::PROPERTY)
+            && flags.intersects(SymFlags::ACCESSOR)
+            && self.files().value_declaration(symbol) == Some((file, crate::bind::Decl::Member(m)))
+    }
+
+    /// `getTypeOfSymbol` of the symbol that `m`, a member of a class, shares with accessors of the same late-bound name.
+    /// `None` if there are none, or if `m` isn't its value declaration.
+    #[inline(never)]
+    fn type_shared_with_late_accessors(
+        &mut self,
+        file: FileId,
+        m: MemberId,
+        symbol: Sym,
+    ) -> Option<TypeId> {
+        let crate::bind::MemberOwner::Class(c) = self.bound(file).member_owner[m.idx()] else {
+            return None;
+        };
+        if !self.may_have_accessors(file, c) {
+            return None;
+        }
+        let (flags, value_declaration, _) = self.merged_symbol_of_property(symbol);
+        if !flags.contains(SymFlags::PROPERTY)
+            || !flags.intersects(SymFlags::ACCESSOR)
+            || value_declaration != Some((file, crate::bind::Decl::Member(m)))
+        {
+            return None;
+        }
+        let member = &self.hir(file)[m];
+        let name = self.member_name(file, member.key)?;
+        let class = self.class_sym(file, c);
+        let holder = match member.flags.contains(Flags::STATIC) {
+            true => self.type_of_symbol(class),
+            false => self.declared_type(class),
+        };
+        self.type_of_property(holder, name)
+    }
+
+    /// False if neither `c` nor another declaration of its symbol has an accessor.
+    fn may_have_accessors(&self, file: FileId, c: ClassId) -> bool {
+        if let Some((of, class, known)) = self.last_class_with_late_property.get()
+            && (of, class) == (file, c)
+        {
+            return known;
+        }
+        let (hir, bound) = (self.hir(file), self.bound(file));
+        let symbol = bound.symbol(bound.class_symbol[c.idx()]);
+        let mut members = hir[c].members.iter().map(|m| &hir[m]);
+        let found = symbol.flags.contains(SymFlags::MERGED)
+            || symbol.decls.len() > 1
+            || members.any(|it| {
+                matches!(it.kind, MemberKind::Getter | MemberKind::Setter)
+                    || it.flags.contains(Flags::ACCESSOR)
+            });
+        self.last_class_with_late_property
+            .set(Some((file, c, found)));
+        found
+    }
+
     /// True if `pat` is, or is part of, a parameter of a function without a body.
     fn is_in_parameter_without_body(&self, file: FileId, mut pat: PatId) -> bool {
         use crate::bind::PatParent;
@@ -451,6 +527,17 @@ impl Checker<'_, '_> {
         let (hir, bound) = (self.hir(file), self.bound(file));
         let param = &hir[p];
         let is_optional = param.flags.contains(Flags::OPTIONAL);
+        // `bindParameter` declares the property last, so that's the node's symbol.
+        if param.flags.contains(Flags::PARAMETER_PROPERTY) {
+            let declaration = Decl::ParameterProperty(p);
+            let property = bound.symbol_of_declaration(declaration);
+            if property.is_some() && bound.symbol(property).flags.intersects(SymFlags::ACCESSOR) {
+                let property = self.files().sym(file, property);
+                if self.files().value_declaration(property) == Some((file, declaration)) {
+                    return self.type_of_symbol(property);
+                }
+            }
+        }
         if param.ty.is_some() {
             let declared = self.type_from_node(file, param.ty);
             // `addOptionalityEx`: a `?` adds `undefined`. A default without a `?` doesn't.
@@ -908,14 +995,28 @@ impl Checker<'_, '_> {
         let hir = self.hir(file);
         let is_variable = self.is_type_variable(ty);
         let mut constraints: Vec<TypeId> = Vec::new();
-        let (mut above, mut covariant) = (hir.parent(hir.node(node)), true);
+        let (mut below, mut covariant) = (hir.node(node), true);
+        let mut steps = 0;
         loop {
+            // Few nodes are nested this deeply. In a chain of `A extends B ? C : ...` every node is, and walking from
+            // each of them to the statement takes quadratic time.
+            if steps == Self::MAX_FLOW_TYPE_STEPS {
+                let skip = self.skip_ancestors_without_flow_constraint(file, below, node);
+                below = skip.below;
+                covariant ^= skip.flips_variance;
+                if skip.node.is_some() {
+                    node = skip.node;
+                }
+            } else {
+                steps += 1;
+            }
+            let above = hir.parent(below);
             let parent = match hir.data(above) {
                 NodeData::Type(parent) => parent,
                 NodeData::Stmt(_) | NodeData::File | NodeData::None => break,
                 data => {
                     covariant ^= matches!(data, NodeData::Param(_));
-                    above = hir.parent(above);
+                    below = above;
                     continue;
                 }
             };
@@ -938,13 +1039,67 @@ impl Checker<'_, '_> {
             {
                 constraints.push(constraint);
             }
-            (node, above) = (parent, hir.parent(above));
+            (node, below) = (parent, above);
         }
         if constraints.is_empty() {
             return ty;
         }
         let constraint = self.intersection(&constraints);
         self.substitution_type(ty, constraint)
+    }
+
+    /// How many ancestors `conditional_flow_type_of_type` visits before it starts to skip.
+    const MAX_FLOW_TYPE_STEPS: u32 = 16;
+
+    /// Follows the ancestors of `start` for as long as `conditional_flow_type_of_type` has nothing to do at them but
+    /// to go on: up to the true branch of a conditional type, a child of a mapped type, or a child of the statement.
+    /// `node` is the type node that `start` is or that the walk passed last. The result is remembered for every node on
+    /// the way.
+    fn skip_ancestors_without_flow_constraint(
+        &mut self,
+        file: FileId,
+        start: Node,
+        mut node: TypeNodeId,
+    ) -> FlowTypeSkip {
+        let hir = self.hir(file);
+        let mut passed: Vec<Node> = Vec::new();
+        let mut below = start;
+        let mut skip = loop {
+            if let Some(&known) = self.flow_type_skips.get(&(file, below)) {
+                break known;
+            }
+            let above = hir.parent(below);
+            let is_passed = match hir.data(above) {
+                NodeData::Stmt(_) | NodeData::File | NodeData::None => false,
+                NodeData::Type(parent) => {
+                    let child = std::mem::replace(&mut node, parent);
+                    match hir[parent].kind {
+                        TypeNodeKind::Cond { yes, .. } => yes != child,
+                        TypeNodeKind::Mapped(_) => false,
+                        _ => true,
+                    }
+                }
+                _ => true,
+            };
+            if !is_passed {
+                break FlowTypeSkip {
+                    below,
+                    node: TypeNodeId::NONE,
+                    flips_variance: false,
+                };
+            }
+            passed.push(below);
+            below = above;
+        };
+        for &below in passed.iter().rev() {
+            match hir.data(hir.parent(below)) {
+                NodeData::Type(parent) if skip.node.is_none() => skip.node = parent,
+                NodeData::Param(_) => skip.flips_variance ^= true,
+                _ => {}
+            }
+            self.flow_type_skips.insert((file, below), skip);
+        }
+        skip
     }
 
     /// The mapped type arm of `getConditionalFlowTypeOfType`. If `node` is the template `X` of the mapped type
@@ -1021,11 +1176,11 @@ impl Checker<'_, '_> {
     ) -> Option<(u32, u32)> {
         let hir = self.hir(file);
         match hir[e].kind {
-            ExprKind::As { ty, .. } if hir.is_in_jsdoc(hir[ty].pos) => {
-                hir::parentheses_around(hir, e).first().map(|p| (p.1, p.2))
-            }
-            _ => None,
+            ExprKind::As { ty, .. } if hir.is_in_jsdoc(hir[ty].pos) => {}
+            ExprKind::AsConst(operand) if hir.is_reparsed_const_assertion(e, operand) => {}
+            _ => return None,
         }
+        hir::parentheses_around(hir, e).first().map(|p| (p.1, p.2))
     }
 
     /// `GetErrorRangeForNode` for `e`, the result of `getEffectiveCheckNode`. Its enclosing parentheses aren't part of
@@ -1313,7 +1468,7 @@ impl Checker<'_, '_> {
         if self.try_is_type_related_to(source, target, Relation::Assignable, false) == Ok(true) {
             return true;
         }
-        if error_node.is_none() {
+        if error_node.is_none() || self.task.was_discarded() {
             return false;
         }
         let output = diagnostic_output.as_deref_mut();
@@ -1598,6 +1753,9 @@ impl Checker<'_, '_> {
         {
             return true;
         }
+        if self.task.was_discarded() {
+            return false;
+        }
         let specific_source = if next.is_some() {
             self.check_expression_for_mutable_location_with_contextual_type(
                 file,
@@ -1686,7 +1844,8 @@ impl Checker<'_, '_> {
         self.maybe_type_of_kind(source, tf::UNDEFINED) && self.contains_missing_type(target)
     }
 
-    /// True if `getExactOptionalUnassignableProperties` returns any.
+    /// True if `getExactOptionalUnassignableProperties` returns any. That filters all properties of
+    /// `target`, and requests the type of each.
     pub(super) fn has_exact_optional_unassignable_properties(
         &mut self,
         source: TypeId,
@@ -1697,16 +1856,15 @@ impl Checker<'_, '_> {
         {
             return false;
         }
+        let mut has_any = false;
         for prop in self.properties_of_type(target) {
-            if let Some(source_property_type) = self.type_of_property_of_type(source, prop.name)
-                && let Some(target_property_type) = self.type_of_property_of_type(target, prop.name)
-                && self
-                    .is_exact_optional_property_mismatch(source_property_type, target_property_type)
-            {
-                return true;
+            let source_property_type = self.type_of_property_of_type(source, prop.name);
+            let target_property_type = self.type_of_property_of_type(target, prop.name);
+            if let (Some(source), Some(target)) = (source_property_type, target_property_type) {
+                has_any |= self.is_exact_optional_property_mismatch(source, target);
             }
         }
-        false
+        has_any
     }
 
     /// `getBestMatchingType`: the member of the union `target` that `source` is most likely meant for. `is_related_to`

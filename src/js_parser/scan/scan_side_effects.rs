@@ -35,10 +35,7 @@ impl SideEffects {
             && left != bun_ast::expr::PrimitiveType::Mixed
     }
 
-    pub(crate) fn simplify_boolean<'a, const TS: bool, const SCAN: bool>(
-        p: &P<'a, TS, SCAN>,
-        expr: Expr,
-    ) -> Expr {
+    pub(crate) fn simplify_boolean<'a, const TS: bool>(p: &P<'a, '_, TS>, expr: Expr) -> Expr {
         if !p.options.features.dead_code_elimination {
             return expr;
         }
@@ -47,10 +44,7 @@ impl SideEffects {
         result
     }
 
-    fn _simplify_boolean<'a, const TS: bool, const SCAN: bool>(
-        p: &P<'a, TS, SCAN>,
-        expr: &mut Expr,
-    ) {
+    fn _simplify_boolean<'a, const TS: bool>(p: &P<'a, '_, TS>, expr: &mut Expr) {
         loop {
             match &mut expr.data {
                 ExprData::EUnary(e) => {
@@ -118,11 +112,22 @@ impl SideEffects {
         )
     }
 
-    pub(crate) fn simplify_unused_expr<'a, const TS: bool, const SCAN: bool>(
-        p: &mut P<'a, TS, SCAN>,
+    pub(crate) fn simplify_unused_expr<'a, const TS: bool>(
+        p: &mut P<'a, '_, TS>,
         expr: Expr,
     ) -> Option<Expr> {
         if !p.options.features.dead_code_elimination {
+            // The parser made every directive an `S::Directive`, so this string is not one. It
+            // prints as a template literal: as a string at the head of a body it would be one.
+            // The mark goes on a copy, because an inlined constant shares its node.
+            if let ExprData::EString(string) = expr.data
+                && !string.prefer_template
+                && !p.options.keep_directives
+            {
+                let mut copy = string.shallow_clone();
+                copy.prefer_template = true;
+                return Some(p.new_expr(copy, expr.loc));
+            }
             return Some(expr);
         }
         if !p.stack_check.is_safe_to_recurse() || p.reported_stack_overflow.get() {
@@ -378,9 +383,7 @@ impl SideEffects {
                             }
                         }
 
-                        // G::Property is not Copy (Vec ts_decorators field), so swap
-                        // so the kept property lands at `end` without cloning.
-                        e_object.properties.slice_mut().swap(end, j);
+                        e_object.properties.copy_within(j..=j, end);
                         end += 1;
                     }
                     e_object.properties.shrink_retaining_capacity(end);
@@ -465,8 +468,8 @@ impl SideEffects {
     /// Inline equivalent of `Expr::join_all_with_comma_callback(slice, p, simplify_unused_expr, _)`.
     /// Hand-rolled because that helper takes `fn(&C, _)` and we need `&mut P` for the
     /// recursive `simplify_unused_expr` call.
-    fn join_all_simplified<'a, const TS: bool, const SCAN: bool>(
-        p: &mut P<'a, TS, SCAN>,
+    fn join_all_simplified<'a, const TS: bool>(
+        p: &mut P<'a, '_, TS>,
         items: &[Expr],
     ) -> Option<Expr> {
         let len = items.len();
@@ -495,8 +498,8 @@ impl SideEffects {
     }
 
     ///
-    fn simplify_unused_binary_comma_expr<'a, const TS: bool, const SCAN: bool>(
-        p: &mut P<'a, TS, SCAN>,
+    fn simplify_unused_binary_comma_expr<'a, const TS: bool>(
+        p: &mut P<'a, '_, TS>,
         expr: Expr,
     ) -> Option<Expr> {
         let ExprData::EBinary(root_bin) = expr.data else {
@@ -640,7 +643,7 @@ impl SideEffects {
                     return false;
                 }
 
-                local.decls = G::DeclList::move_from_list(decls);
+                local.decls = bun_alloc::AstAlloc::vec_from_iter(decls);
                 true
             }
 
@@ -710,8 +713,8 @@ impl SideEffects {
         }
     }
 
-    pub(crate) fn is_primitive_with_side_effects<'a, const TS: bool, const SCAN: bool>(
-        p: &P<'a, TS, SCAN>,
+    pub(crate) fn is_primitive_with_side_effects<'a, const TS: bool>(
+        p: &P<'a, '_, TS>,
         loc: bun_ast::Loc,
         data: &ExprData,
     ) -> bool {
@@ -779,8 +782,8 @@ impl SideEffects {
         }
     }
 
-    pub(crate) fn to_null_or_undefined<'a, const TS: bool, const SCAN: bool>(
-        p: &P<'a, TS, SCAN>,
+    pub(crate) fn to_null_or_undefined<'a, const TS: bool>(
+        p: &P<'a, '_, TS>,
         exp: &ExprData,
     ) -> Option<Known> {
         if !p.options.features.dead_code_elimination {
@@ -856,8 +859,8 @@ impl SideEffects {
         }
     }
 
-    pub(crate) fn to_boolean<'a, const TS: bool, const SCAN: bool>(
-        p: &P<'a, TS, SCAN>,
+    pub(crate) fn to_boolean<'a, const TS: bool>(
+        p: &P<'a, '_, TS>,
         exp: &ExprData,
     ) -> Option<Known> {
         if !p.options.features.dead_code_elimination {

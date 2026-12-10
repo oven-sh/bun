@@ -7,17 +7,7 @@ type Members = {
 };
 
 export const membersChangingNothing: Readonly<Record<string, Members>> = {
-  "%DNSResolver%": {
-    methods: {},
-    getters: {},
-    accessors: {},
-  },
-  "%DebugHTTPSServer%": {
-    methods: {},
-    getters: {},
-    accessors: {},
-  },
-  "%DebugHTTPServer%": {
+  "%ChannelWrap%": {
     methods: {},
     getters: {},
     accessors: {},
@@ -127,13 +117,6 @@ export const bindingsChangingNothing: Readonly<Record<string, Binding>> = {
     taken: [0, 1],
     refused: [],
   },
-  "native:NewCppFunction:JSEventTargetNode.cpp:jsFunctionNodeEventsGetEventListeners": {
-    functions: 1,
-    sets: 252,
-    returned: 4,
-    taken: [0, 1],
-    refused: [],
-  },
   "native:NewCppFunction:JSInspectorProfiler.cpp:jsFunction_isCPUProfilerRunning": {
     functions: 1,
     sets: 192,
@@ -167,20 +150,6 @@ export const bindingsChangingNothing: Readonly<Record<string, Binding>> = {
     sets: 316,
     returned: 5,
     taken: [0],
-    refused: [],
-  },
-  "native:NewCppFunction:NodeUtilTypesModule.cpp:jsFunctionIsDeepStrictEqual": {
-    functions: 1,
-    sets: 1065,
-    returned: 1065,
-    taken: [0, 1],
-    refused: [],
-  },
-  "native:NewCppFunction:NodeUtilTypesModule.cpp:jsFunctionPartialDeepStrictEqual": {
-    functions: 1,
-    sets: 360,
-    returned: 360,
-    taken: [0, 1],
     refused: [],
   },
   "native:NewCppFunction:decodeURIComponentSIMD.cpp:jsFunctionDecodeURIComponentSIMD": {

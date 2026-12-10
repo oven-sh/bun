@@ -41,6 +41,7 @@ mod resolved;
 mod schema;
 mod syntax;
 
+use bun_sort::SortByNumber;
 pub use config::{
     Config, ConfigError, FileConfig, LegacyFailure, LegacyFile, LegacyKind, LegacyOptions,
     LoadLegacy, LoadLocatedPlugin, LoadPlugin, NamedPlugin, ShadowedBuiltinPlugin,
@@ -425,7 +426,7 @@ impl<S: RuleSet> Linter<S> {
                 options_error = self.options_error(rule).map(Arc::from);
             }
         }
-        order.sort_by_key(|it| it.0);
+        order.sort_by_number(|it| it.0);
         let rules: Vec<Arc<S>> = order.iter().map(|it| Arc::clone(&it.2)).collect();
         let numbers: Vec<u16> = order.iter().map(|it| it.1.number).collect();
         Prepared {
@@ -606,6 +607,7 @@ impl<S: RuleSet> Linter<S> {
                 locator: &locator,
                 problems: &mut problems,
                 skipped: &mut result.skipped_rules,
+                js_plugins: options.js_plugins,
                 configured: Vec::new(),
                 by_other_name: Vec::new(),
             };
@@ -1394,6 +1396,7 @@ struct Inline<'i, 'c, 'a, S: RuleSet> {
     locator: &'i Locator<'a>,
     problems: &'i mut Vec<LintMessage>,
     skipped: &'i mut Vec<Box<[u8]>>,
+    js_plugins: Option<&'i js_plugin::Host<'i>>,
     /// The rules that a comment has already configured.
     configured: Vec<Named<'c>>,
     /// The subset of `configured` that was set [through the paired rule's name](Inline::set_by).
@@ -1570,6 +1573,9 @@ impl<'c, 'a, S: RuleSet> Inline<'_, 'c, 'a, S> {
             let Some(named) = self.find(comment, &id, is_turned_on) else {
                 continue;
             };
+            if let (Some(rule), Some(host)) = (named.js(), self.js_plugins) {
+                host.describe(rule);
+            }
             let given = match &value {
                 Json::Array(items) => items.get(1..).unwrap_or_default(),
                 _ => &[],

@@ -17,10 +17,11 @@ use bun_core::{self, FeatureFlags, Global, Output, env_var};
 use bun_jsc::RegularExpression;
 use bun_jsc::regular_expression::Flags as RegexFlags;
 use bun_options_types::code_coverage_options::Reporters as CoverageReporters;
-use bun_options_types::context::{Debugger, DebuggerEnable, HotReload, MacroOptions, Shard};
+use bun_options_types::context::{
+    Debugger, DebuggerEnable, HotReload, MacroOptions, Shard, TestEnvironment, TestGlobals,
+};
 use bun_options_types::schema::api;
-use bun_paths::platform;
-use bun_paths::resolve_path;
+use bun_paths::portable::from_portable_rooted;
 use bun_removable_features::{Feature, RuntimeRequirement, is_removed};
 
 use super::startup_options::{RequirementRow, RowName};
@@ -37,6 +38,46 @@ use crate::cli::{DefineColonList, LoaderColonList};
 #[inline]
 fn slice_to_owned(input: &[&[u8]]) -> Vec<Box<[u8]>> {
     input.iter().map(|s| Box::<[u8]>::from(*s)).collect()
+}
+
+/// Whether `bun test` takes the argument for a path. One such argument makes paths of all.
+pub(crate) fn reads_as_path_of_tests(argument: &[u8]) -> bool {
+    !bun_paths::is_package_path(argument) && !matches!(argument, b"." | b"..")
+}
+
+/// `bun test --files-from <list>`. Every line is a path, never a filter. A list
+/// with no paths is an error: with no positionals `bun test` runs everything.
+fn append_test_files_from(list: &[u8], positionals: &mut Vec<Box<[u8]>>) {
+    let contents = match bun_sys::File::read_from(bun_sys::Fd::cwd(), list) {
+        Ok(contents) => contents,
+        Err(err) => {
+            bun_core::pretty_errorln!(
+                "<r><red>error<r>: failed to read --files-from file <b>{}<r>: {}",
+                BStr::new(list),
+                err
+            );
+            Global::exit(1);
+        }
+    };
+    let before = positionals.len();
+    for line in strings::split(&contents, b"\n") {
+        let path = strings::trim(line, b" \t\r");
+        if path.is_empty() {
+            continue;
+        }
+        positionals.push(if reads_as_path_of_tests(path) {
+            path.into()
+        } else {
+            [b"./".as_slice(), path].concat().into()
+        });
+    }
+    if positionals.len() == before {
+        bun_core::pretty_errorln!(
+            "<r><red>error<r>: --files-from file <b>{}<r> lists no test files",
+            BStr::new(list)
+        );
+        Global::exit(1);
+    }
 }
 
 pub(crate) fn loader_resolver(input: &[u8]) -> crate::Result<api::Loader> {
@@ -183,10 +224,10 @@ const RUNTIME_PARAMS_: &[ParamType] = &[
         "--check                           Type check before running. Nothing runs if there are type errors. Alone: <b>bun check<r>"
     ),
     parse_param!(
-        "--aot                             Check the program like bun compile does, then run it with built-in objects read-only"
+        "--aot                             Check the program like bun compile does, then run it with built-in objects read-only. <b>bun test<r> compiles it and runs the compiled code"
     ),
     parse_param!(
-        "--aot-log-type-mismatches         Compile the program like bun compile, run it, and log every value that doesn't match its declared type"
+        "--aot-allow-code-from-disk        With --aot: let import() and require() load code from disk that wasn't compiled. The build takes longer"
     ),
     parse_param!(
         "--smol                            Use less memory, but run garbage collection more often"
@@ -339,6 +380,9 @@ const RUNTIME_PARAMS_: &[ParamType] = &[
     parse_param!("--trace-exit"),
     parse_param!("--expose-internals"),
     parse_param!("--stack-trace-limit <STR>"),
+    // node:net reads these two from `process.execArgv`.
+    parse_param!("--network-family-autoselection-attempt-timeout <STR>"),
+    parse_param!("--tls-keylog <STR>"),
     // For bun's own use and tests: no help text.
     parse_param!("--debug-aot"),
     parse_param!("--aot-huge-heap"),
@@ -396,8 +440,13 @@ pub(crate) const AUTO_PARAMS: &[ParamType] = concat_params!(
 
 pub(crate) const AUTO_REQUIREMENTS: [RuntimeRequirement; AUTO_PARAMS.len()] =
     startup_options::requirements_of(AUTO_PARAMS, AUTO_REQUIREMENT_ROWS);
+pub(crate) const UNHANDLED_REJECTIONS_PARAM: usize =
+    startup_options::index_of_long(AUTO_PARAMS, b"unhandled-rejections");
 pub(crate) const CODE_GENERATION_PARAM: usize =
     startup_options::index_of_long(AUTO_PARAMS, b"disallow-code-generation-from-strings");
+pub(crate) const BUNDLED_CA_PARAM: usize =
+    startup_options::index_of_long(AUTO_PARAMS, b"use-bundled-ca");
+pub(crate) const INSTALL_PARAM: usize = startup_options::index_of_long(AUTO_PARAMS, b"install");
 /// These need `Feature::HotReload` besides what their rows say.
 pub(crate) const HOT_RELOAD_PARAMS: [usize; 2] = [
     startup_options::index_of_long(AUTO_PARAMS, b"watch"),
@@ -424,13 +473,10 @@ pub(crate) const AUTO_REQUIREMENT_ROWS: &[RequirementRow] = {
         (Long(b"watch-kill-signal"), Nothing),
         (Long(b"hot"), RuntimeCode),
         (Long(b"no-clear-screen"), Nothing),
-        (Long(b"check"), RuntimeRequirement::Feature(Feature::Check)),
+        (Long(b"check"), Nothing),
+        (Long(b"aot"), Nothing),
         (
-            Long(b"aot"),
-            RuntimeRequirement::Feature(Feature::AotCompiler),
-        ),
-        (
-            Long(b"aot-log-type-mismatches"),
+            Long(b"aot-allow-code-from-disk"),
             RuntimeRequirement::Feature(Feature::AotCompiler),
         ),
         (Long(b"smol"), Nothing),
@@ -516,6 +562,11 @@ pub(crate) const AUTO_REQUIREMENT_ROWS: &[RequirementRow] = {
         (Long(b"tls-min-v1.3"), Nothing),
         (Long(b"tls-max-v1.2"), Nothing),
         (Long(b"tls-max-v1.3"), Nothing),
+        (
+            Long(b"network-family-autoselection-attempt-timeout"),
+            Nothing,
+        ),
+        (Long(b"tls-keylog"), Nothing),
         (
             Long(b"redis-preconnect"),
             RuntimeRequirement::Feature(Feature::Valkey),
@@ -665,16 +716,13 @@ pub(crate) const BUILD_ONLY_PARAMS: &[ParamType] = concat_params!(
             "--aot                            Compile JavaScript and TypeScript to machine code at build time. Requires --compile"
         ),
         parse_param!(
-            "--aot-log-type-mismatches        With --aot: the executable logs every value that doesn't match its declared type"
-        ),
-        parse_param!(
-            "--explain <STR>?...              With --aot: list the code that compiled to a slow path and how to fix it, worst first. Other reports: json, guards, guards-json, trim, missed-optimizations, allocations"
+            "--explain <STR>?...              With --aot: list the code that compiled to a slow path and how to fix it, worst first. Other reports: json, guards, guards-json, trim, allocations"
         ),
         parse_param!(
             "--aot-huge-heap                  With --aot: remove the 32 GB heap limit per thread. Uses more memory and runs slower"
         ),
         parse_param!(
-            "--no-compile-function-source     With --aot: don't embed function source code. fn.toString() returns [native code], and an eval() or new Function() call the compiler didn't find at build time throws"
+            "--no-compile-function-source     With --aot: don't embed function source code. fn.toString() returns [native code]"
         ),
         parse_param!(
             "--compile-in-place               With --aot: keep modules at their paths on disk and load anything that wasn't compiled from there. The executable only runs on the machine that built it"
@@ -686,41 +734,36 @@ pub(crate) const BUILD_ONLY_PARAMS: &[ParamType] = concat_params!(
             "--trim-locales <STR>...          Keep only these locales, such as en,de-AT. Implies --trim"
         ),
         parse_param!(
-            "--obfuscate                      With --aot: strip function names and source locations from the executable and write them to \\<outfile\\>.map. Same as --sourcemap=external"
+            "--obfuscate                      With --aot: strip function names and source locations from the executable and write them to \\<outfile\\>.map. The name of every function and class is empty"
         ),
         parse_param!(
             "--compile-inspector              With --aot: let a debugger attach to the executable (BUN_INSPECT, --inspect). Makes it larger and slower"
         ),
         parse_param!(
-            "--aot-allow-code-from-disk       With --aot: let import() and require() load code that isn't in the executable from disk at run time. Makes it larger and slower"
+            "--aot-allow-code-from-disk       With --aot: let import(), require() and new Worker() load code that isn't in the executable from disk at run time. Makes it larger and slower"
+        ),
+        parse_param!(
+            "--aot-harden <STR>...            With --aot: make a bug in the compiler harder to turn into a memory bug. Takes proof-checks, ignore-told-ranges. Runs slower"
         ),
         parse_param!(
             "--disallow-code-generation-from-strings <STR>?  In the executable, eval() and new Function() throw an EvalError. \"strict\" also blocks every other way to run code from a string. Requires --compile"
         ),
-        parse_param!("--aot-validate"),
         parse_param!("--aot-check <STR>..."),
-        parse_param!("--aot-disable <STR>..."),
-        parse_param!("--aot-only-passes <STR>"),
-        parse_param!("--aot-disable-in <STR>"),
-        parse_param!("--aot-limit <STR>"),
-        parse_param!("--aot-heat <STR>"),
-        parse_param!("--aot-flow <STR>"),
         parse_param!("--aot-testing <STR>..."),
-        parse_param!("--aot-sabotage <STR>"),
-        parse_param!("--aot-count-branches"),
-        parse_param!("--aot-count-arrivals"),
-        parse_param!("--aot-drop-guard <STR>"),
-        parse_param!("--aot-layout-seed <STR>"),
-        parse_param!("--aot-report <STR>"),
-        parse_param!("--aot-report-detail <STR>"),
-        parse_param!("--aot-list <STR>"),
-        parse_param!("--aot-verify-each-pass"),
         parse_param!("--aot-references <STR>"),
+        parse_param!("--aot-cpu <STR>"),
         parse_param!("--aot-threads <STR>"),
         parse_param!("--aot-erase-types"),
         parse_param!("--aot-refuse-code-from-disk"),
-        parse_param!("--aot-separate-programs"),
         parse_param!("--aot-out <STR>"),
+        parse_param!(
+            "--aot-order <STR>...             With --aot: lay code and data out by order file(s) that runs of an executable built by --aot-record-order wrote; comma-separated or repeated, most important first"
+        ),
+        parse_param!(
+            "--aot-record-order               With --aot: build an executable that writes an order file when it runs (BUN_AOT_ORDER_OUT)"
+        ),
+        parse_param!("--aot-stored-strings <STR>"),
+        parse_param!("--aot-stored-strings-json <STR>"),
         parse_param!("--aot-symbols"),
         parse_param!("--no-builtin-modules"),
         parse_param!("--trim-without <STR>..."),
@@ -769,7 +812,7 @@ pub(crate) const BUILD_ONLY_PARAMS: &[ParamType] = concat_params!(
             "--no-split-require               With --splitting and --target bun: keep a require()'d ESM file in the calling chunk instead of emitting a chunk loaded at the call"
         ),
         parse_param!(
-            "--no-module-preload              With --splitting and --target browser: don't emit <link rel=modulepreload> for the chunks an entry or import() loads"
+            "--no-module-preload              With --splitting and --target browser: don't emit \\<link rel=modulepreload\\> for the chunks an entry or import() loads"
         ),
         parse_param!(
             "--min-chunk-size <INT>           With --splitting, also fold side-effect-free chunks smaller than this many source bytes into a chunk more entry points load. Default: 0 (off); 16384 is a good value for browser builds"
@@ -810,6 +853,9 @@ pub(crate) const BUILD_ONLY_PARAMS: &[ParamType] = concat_params!(
         ),
         parse_param!(
             "--dts                            Write declaration files (.d.ts), and each output file with its types kept (.aot.ts), to --outdir. Implies --check"
+        ),
+        parse_param!(
+            "--library                        Build a package to publish: JavaScript, .d.ts files and a package.json, in --outdir (default: \"dist\")"
         ),
         parse_param!(
             "--emit-dce-annotations           Re-emit DCE annotations in bundles. Enabled by default unless --minify-whitespace is passed."
@@ -862,9 +908,6 @@ const BUILD_PARAMS: &[ParamType] =
     concat_params!(BUILD_ONLY_PARAMS, TRANSPILER_PARAMS_, BASE_PARAMS_);
 
 pub(crate) const COMPILE_ONLY_PARAMS: &[ParamType] = &[
-    parse_param!(
-        "--library                        Build a package to publish instead of an executable: JavaScript, .d.ts files and a package.json, in --outdir (default: \"dist\")"
-    ),
     parse_param!(
         "--no-aot                         Bundle the JavaScript into the executable instead of compiling it to machine code, like bun build --compile"
     ),
@@ -921,6 +964,9 @@ pub(crate) const TEST_ONLY_PARAMS: &[ParamType] = &[
         "--reporter-outfile <STR>         Output file path for the reporter format (required with --reporter)."
     ),
     parse_param!(
+        "--reporter-junit-suites <STR>    How --reporter=junit writes describe blocks: 'nested' (default) gives each block its own \\<testsuite\\>, 'flat' prefixes test names with the block names."
+    ),
+    parse_param!(
         "--dots                           Enable dots reporter. Shorthand for --reporter=dots."
     ),
     parse_param!(
@@ -934,7 +980,7 @@ pub(crate) const TEST_ONLY_PARAMS: &[ParamType] = &[
         "--changed <STR>?                 Only run test files affected by changed files according to git. Optionally pass a commit or branch to compare against."
     ),
     parse_param!(
-        "--isolate                        Run each test file in a fresh global object. Leaked handles from one file cannot affect another."
+        "--isolate <STR>?                 Run each test file in a fresh global object. Leaked handles from one file cannot affect another. \"modules\": keep the global object and load each file's modules afresh (faster; files can see each other's changes to globals)."
     ),
     parse_param!(
         "--no-isolate                     With --parallel: let each worker keep one global and module registry across the files it runs (faster; files can see each other's leftovers)."
@@ -949,6 +995,9 @@ pub(crate) const TEST_ONLY_PARAMS: &[ParamType] = &[
         "--test-worker                    (internal) Run as a --parallel worker, receiving files over IPC."
     ),
     parse_param!(
+        "--files-from <STR>...            Read test file paths from a file, one per line, besides those on the command line. For lists longer than a command line may be."
+    ),
+    parse_param!(
         "--shard <STR>                    Run a subset of test files, e.g. '--shard=1/3' runs the first of three shards. Useful for splitting tests across multiple CI jobs."
     ),
     parse_param!(
@@ -956,6 +1005,18 @@ pub(crate) const TEST_ONLY_PARAMS: &[ParamType] = &[
     ),
     parse_param!(
         "--update-timings                 After the run, write measured per-file durations to the first --timings file (only this shard's files under --shard; merged with what was read otherwise)."
+    ),
+    parse_param!(
+        "--environment <STR>              DOM for test files: 'node' (default, no DOM), 'jsdom' or 'happy-dom'. A '@vitest-environment' or '@jest-environment' comment in a file overrides it."
+    ),
+    parse_param!(
+        "--globals <STR>?                 Module that 'test', 'expect' and the other globals come from: 'bun' (default) uses \"vitest\" in files that import from it and \"bun:test\" elsewhere, 'vitest' uses it everywhere."
+    ),
+    parse_param!(
+        "--react-compiler                 Compile components and hooks with the React Compiler. Test files, preloads and node_modules are left alone"
+    ),
+    parse_param!(
+        "--no-compile-function-source     With --aot: don't embed function source code. fn.toString() returns [native code]"
     ),
 ];
 const TEST_PARAMS: &[ParamType] = concat_params!(
@@ -1067,16 +1128,6 @@ fn replace_pid_placeholder(name: &'static [u8]) -> &'static [u8] {
         }
     }
     out.leak()
-}
-
-use crate::generated_bindgen::node_tls_binding::CAStore;
-
-pub(crate) fn get_ca_store() -> CAStore {
-    match Global::ca_store() {
-        Global::CAStore::Bundled => CAStore::Bundled,
-        Global::CAStore::System => CAStore::System,
-        Global::CAStore::OpenSSL => CAStore::Openssl,
-    }
 }
 
 // ─── bunfig loading ──────────────────────────────────────────────────────────
@@ -1199,12 +1250,10 @@ pub(crate) fn parse(cmd: CommandTag, ctx: Context<'_>) -> crate::Result<api::Tra
             ctx.original_cwd = Some(Box::from(original_cwd));
             original_cwd
         };
-        let mut spill = Vec::new();
-        let out =
-            resolve_path::join_abs_string_spill::<platform::Loose>(base, &mut spill, &[cwd_arg]);
-        // `chdir` wants a NUL-terminated path, so dupe-Z once and reuse for both
-        // the `chdir` arg and the stored `absolute_working_dir`.
-        let out_z = bun_core::ZBox::from_bytes(out);
+        let out_z = bun_paths::Path::resolve(&[
+            base,
+            &bun_sys::typed_spelling(base, cwd_arg, from_portable_rooted),
+        ]);
         if let bun_sys::Result::Err(err) = bun_sys::chdir(&out_z) {
             Output::err(
                 err,
@@ -1227,7 +1276,7 @@ pub(crate) fn parse(cmd: CommandTag, ctx: Context<'_>) -> crate::Result<api::Tra
         // A deleted cwd must not abort the runtime (Node boots and lets
         // `process.cwd()` throw later); fall back to the executable's dir.
         let mut temp = bun_paths::path_buffer_pool::get();
-        Box::<[u8]>::from(bun_core::getcwd_or_exe_dir(&mut temp).as_bytes())
+        Box::<[u8]>::from(crate::cli::getcwd_or_exe_dir(&mut temp))
     } else {
         // Everything else (install/test/build/...) must not silently act on
         // whatever project happens to live above the executable.
@@ -1256,7 +1305,7 @@ pub(crate) fn parse(cmd: CommandTag, ctx: Context<'_>) -> crate::Result<api::Tra
         ctx.no_exit_on_error = args.flag(b"--no-exit-on-error");
         // Set before bunfig.toml is loaded so that `--silent` hides the warning about an unreadable
         // bunfig.toml. It is set again below so that the flag overrides `run.silent`.
-        ctx.debug.silent = args.flag(b"--silent");
+        ctx.args.silent = args.flag(b"--silent");
 
         if let Some(elide_lines) = args.option(b"--elide-lines") {
             if !elide_lines.is_empty() {
@@ -1265,7 +1314,7 @@ pub(crate) fn parse(cmd: CommandTag, ctx: Context<'_>) -> crate::Result<api::Tra
                     Ok(v) => Some(v),
                     Err(_) => {
                         bun_core::pretty_errorln!(
-                            "<r><red>error<r>: Invalid elide-lines: \"{}\"",
+                            "<r><red>error<r>: Invalid --elide-lines: \"{}\". Must be a non-negative integer",
                             BStr::new(elide_lines)
                         );
                         Global::exit(1);
@@ -1281,11 +1330,44 @@ pub(crate) fn parse(cmd: CommandTag, ctx: Context<'_>) -> crate::Result<api::Tra
 
     ctx.args.absolute_working_dir = Some(cwd);
     ctx.positionals = slice_to_owned(args.positionals());
+    if cmd == CommandTag::TestCommand {
+        let typed = ctx.positionals.len();
+        for list in args.options(b"--files-from") {
+            append_test_files_from(list, &mut ctx.positionals);
+        }
+        // Beside a path every argument is a path, and one that leads nowhere is passed over: the listed files would run as if the filter were not there.
+        let (typed, listed) = ctx.positionals.split_at(typed);
+        if !listed.is_empty()
+            && let Some(filter) = typed.iter().skip(1).find(|it| !reads_as_path_of_tests(it))
+        {
+            bun_core::pretty_errorln!(
+                "<r><red>error<r>: <b>{}<r> is a filter, and --files-from can't be combined with filters. To pass the file or folder of that name, write <b>./{}<r>",
+                BStr::new(filter),
+                BStr::new(filter)
+            );
+            Global::exit(1);
+        }
+    }
 
     if command::LOADS_CONFIG[cmd] {
         load_config_with_cmd_args(cmd, &args, ctx)?;
         if may_refuse_options {
-            startup_options::reject_unusable_bunfig_settings(ctx);
+            let named_file = args.option(b"--config").filter(|file| !file.is_empty());
+            startup_options::reject_unusable_bunfig_settings(ctx, named_file);
+        }
+    }
+
+    // So far these are `[bundle] entryPoints`. An AOT build expands patterns, in which `\` escapes.
+    for name in &mut ctx.args.entry_points {
+        let path: Box<[u8]> = match from_portable_rooted(name) {
+            rooted if name.starts_with(b"\\") && bun_sys::exists(&rooted) => rooted.into(),
+            _ => bun_paths::from_portable(name).into(),
+        };
+        let is_pattern = compile_options::is_aot_requested(cmd, &args)
+            && bun_glob::detect_glob_syntax(name)
+            && !bun_sys::exists_z(&bun_paths::Path::join(&[&path]));
+        if !is_pattern && !name.starts_with(b"data:") {
+            *name = path;
         }
     }
 
@@ -1321,12 +1403,11 @@ pub(crate) fn parse(cmd: CommandTag, ctx: Context<'_>) -> crate::Result<api::Tra
     }
 
     opts.tsconfig_override = args.option(b"--tsconfig-override").map(|ts| {
-        let mut spill = Vec::new();
-        Box::from(resolve_path::join_abs_string_spill::<platform::Auto>(
-            ctx.args.absolute_working_dir.as_deref().unwrap(),
-            &mut spill,
-            &[ts],
-        ))
+        let cwd = ctx.args.absolute_working_dir.as_deref().unwrap();
+        let spelling = bun_sys::typed_spelling(cwd, ts, bun_paths::from_portable);
+        let mut path = bun_paths::Path::resolve(&[cwd, &spelling]);
+        path.copy_trailing_sep_from(ts);
+        path.as_bytes().into()
     });
 
     opts.main_fields = slice_to_owned(args.options(b"--main-fields"));
@@ -1599,11 +1680,15 @@ pub(crate) fn parse(cmd: CommandTag, ctx: Context<'_>) -> crate::Result<api::Tra
                 }
             };
             // Treat depth=0 as maxInt(u16) for infinite depth
-            ctx.runtime_options.console_depth = Some(if depth == 0 { u16::MAX } else { depth });
+            opts.console_depth = Some(if depth == 0 { u16::MAX } else { depth });
         }
 
         if let Some(order) = args.option(b"--dns-result-order") {
             ctx.runtime_options.dns_result_order = order.into();
+            // `run_command` rejects an invalid value.
+            if let Some(order) = bun_dns::Order::from_string(order) {
+                bun_dns::Order::set_for_connect(order);
+            }
         }
 
         let has_cron_title = args.option(b"--cron-title");
@@ -1843,7 +1928,7 @@ pub(crate) fn parse(cmd: CommandTag, ctx: Context<'_>) -> crate::Result<api::Tra
     ctx.bundler_options.ignore_dce_annotations = args.flag(b"--ignore-dce-annotations");
 
     if is_build {
-        parse_build_command_options(cmd, &args, &mut opts, ctx, &mut diag);
+        parse_build_command_options(cmd, &args, &unknown_long_flags, &mut opts, ctx, &mut diag);
     }
 
     if opts.entry_points.is_empty() {
@@ -1888,7 +1973,7 @@ pub(crate) fn parse(cmd: CommandTag, ctx: Context<'_>) -> crate::Result<api::Tra
     if matches!(cmd, CommandTag::AutoCommand | CommandTag::RunCommand) {
         // "run.silent" in bunfig.toml
         if args.flag(b"--silent") {
-            ctx.debug.silent = true;
+            opts.silent = true;
         }
 
         if let Some(elide_lines) = args.option(b"--elide-lines") {
@@ -1898,7 +1983,7 @@ pub(crate) fn parse(cmd: CommandTag, ctx: Context<'_>) -> crate::Result<api::Tra
                     Ok(v) => Some(v),
                     Err(_) => {
                         bun_core::pretty_errorln!(
-                            "<r><red>error<r>: Invalid elide-lines: \"{}\"",
+                            "<r><red>error<r>: Invalid --elide-lines: \"{}\". Must be a non-negative integer",
                             BStr::new(elide_lines)
                         );
                         Global::exit(1);
@@ -1962,6 +2047,7 @@ pub(crate) fn parse(cmd: CommandTag, ctx: Context<'_>) -> crate::Result<api::Tra
         if cmd == CommandTag::BuildCommand
             && opts.entry_points.is_empty()
             && !ctx.bundler_options.bake
+            && !ctx.bundler_options.library
         {
             bun_core::prettyln!(
                 "<r><b>bun build <r><d>v{}<r>",
@@ -2001,11 +2087,7 @@ pub(crate) fn parse(cmd: CommandTag, ctx: Context<'_>) -> crate::Result<api::Tra
             api::MessageLevel::Warn => bun_ast::Level::Warn,
             _ => bun_ast::Level::Err,
         });
-        // SAFETY: `ctx.log` is the CLI log, owned by the caller and not yet
-        // shared with another thread.
-        unsafe {
-            (*ctx.log).level = bun_ast::DEFAULT_LOG_LEVEL.load();
-        }
+        ctx.log.level.set(bun_ast::DEFAULT_LOG_LEVEL.load());
     }
 
     if args.flag(b"--no-macros") {
@@ -2057,7 +2139,7 @@ fn parse_test_command_options(args: &clap::Args<clap::Help>, ctx: Context<'_>) {
                 Ok(v) => v,
                 Err(_) => {
                     bun_core::pretty_errorln!(
-                        "<r><red>error<r>: Invalid timeout: \"{}\"",
+                        "<r><red>error<r>: Invalid --timeout: \"{}\". Must be a non-negative integer (milliseconds)",
                         BStr::new(timeout_ms)
                     );
                     Output::flush();
@@ -2074,7 +2156,7 @@ fn parse_test_command_options(args: &clap::Args<clap::Help>, ctx: Context<'_>) {
                 Ok(v) => v,
                 Err(_) => {
                     bun_core::pretty_errorln!(
-                        "<r><red>error<r>: Invalid max-concurrency: \"{}\"",
+                        "<r><red>error<r>: Invalid --max-concurrency: \"{}\". Must be a non-negative integer",
                         BStr::new(max_concurrency)
                     );
                     Global::exit(1);
@@ -2112,6 +2194,17 @@ fn parse_test_command_options(args: &clap::Args<clap::Help>, ctx: Context<'_>) {
         ctx.test_options.reporter_outfile = Some(reporter_outfile.into());
     }
 
+    if let Some(name) = args.option(b"--reporter-junit-suites") {
+        let Some(suites) = bun_options_types::context::JunitSuites::from_name(name) else {
+            bun_core::pretty_errorln!(
+                "<r><red>error<r>: --reporter-junit-suites expects 'nested' or 'flat', received \"{}\"",
+                BStr::new(name)
+            );
+            Global::exit(1);
+        };
+        ctx.test_options.reporters.junit_suites = Some(suites);
+    }
+
     if let Some(reporter) = args.option(b"--reporter") {
         if reporter == b"junit" {
             // A `--parallel` worker only collects for the coordinator's file.
@@ -2145,7 +2238,8 @@ fn parse_test_command_options(args: &clap::Args<clap::Help>, ctx: Context<'_>) {
     }
 
     if let Some(dir) = args.option(b"--coverage-dir") {
-        ctx.test_options.coverage.reports_directory = Box::<[u8]>::from(dir);
+        ctx.test_options.coverage.reports_directory =
+            bun_sys::converted_spelling(dir, bun_paths::from_portable).into();
     }
 
     if !args.options(b"--path-ignore-patterns").is_empty() {
@@ -2210,23 +2304,17 @@ fn parse_test_command_options(args: &clap::Args<clap::Help>, ctx: Context<'_>) {
     }
     if let Some(name_pattern) = args.option(b"--test-name-pattern") {
         ctx.test_options.test_filter_pattern = Some(name_pattern.into());
-        let regex = match RegularExpression::init(
+        let Some(regex) = RegularExpression::init(
             &bun_core::StringView::from_bytes(name_pattern),
             RegexFlags::None,
-        ) {
-            Ok(r) => r,
-            Err(_) => {
-                bun_core::pretty_errorln!(
-                    "<r><red>error<r>: --test-name-pattern expects a valid regular expression but received {}",
-                    bun_core::fmt::QuotedFormatter { text: name_pattern },
-                );
-                Global::exit(1);
-            }
+        ) else {
+            bun_core::pretty_errorln!(
+                "<r><red>error<r>: --test-name-pattern expects a valid regular expression but received {}",
+                bun_core::fmt::QuotedFormatter { text: name_pattern },
+            );
+            Global::exit(1);
         };
-        // The compiled regex lives in `bun_jsc::RegularExpression` (T6); the
-        // T3 `TestOptions` field is type-erased to `NonNull<()>` to break the
-        // back-edge. High tier owns construction/destruction.
-        ctx.test_options.test_filter_regex = core::ptr::NonNull::new(regex.cast::<()>());
+        ctx.test_options.test_filter_regex = Some(regex.leak());
     }
     if let Some(since) = args.option(b"--changed") {
         ctx.test_options.changed = Some(since.into());
@@ -2291,6 +2379,31 @@ fn parse_test_command_options(args: &clap::Args<clap::Help>, ctx: Context<'_>) {
         );
         Global::exit(1);
     }
+    if let Some(name) = args.option(b"--environment") {
+        let Some(environment) = TestEnvironment::from_name(name) else {
+            bun_core::pretty_errorln!(
+                "<r><red>error<r>: --environment expects 'node', 'jsdom' or 'happy-dom', received \"{}\"",
+                BStr::new(name)
+            );
+            Global::exit(1);
+        };
+        ctx.test_options.environment = Some(environment);
+    }
+    // Vitest's --globals is a boolean, and Bun always defines the globals.
+    let globals = args.option(b"--globals");
+    if let Some(name) = globals.filter(|name| !matches!(*name, b"" | b"true" | b"false")) {
+        let Some(globals) = TestGlobals::from_name(name) else {
+            bun_core::pretty_errorln!(
+                "<r><red>error<r>: --globals expects 'bun' or 'vitest', received \"{}\"",
+                BStr::new(name)
+            );
+            Global::exit(1);
+        };
+        ctx.test_options.globals = Some(globals);
+    }
+    if args.flag(b"--react-compiler") {
+        ctx.test_options.react_compiler = Some(Default::default());
+    }
     ctx.test_options.update_snapshots = args.flag(b"--update-snapshots");
     ctx.test_options.run_todo = args.flag(b"--todo");
     ctx.test_options.only = args.flag(b"--only");
@@ -2298,7 +2411,19 @@ fn parse_test_command_options(args: &clap::Args<clap::Help>, ctx: Context<'_>) {
     ctx.test_options.concurrent = args.flag(b"--concurrent");
     ctx.test_options.randomize = args.flag(b"--randomize");
     let no_isolate = args.flag(b"--no-isolate");
-    ctx.test_options.isolate = args.flag(b"--isolate") && !no_isolate;
+    let isolate = args.option(b"--isolate");
+    ctx.test_options.isolate = isolate.is_some() && !no_isolate;
+    ctx.test_options.isolate_modules = match isolate {
+        None | Some(b"" | b"global") => false,
+        Some(b"modules") => !no_isolate,
+        Some(other) => {
+            bun_core::pretty_errorln!(
+                "<red>error<r>: --isolate expects \"global\" or \"modules\", received \"{}\"",
+                BStr::new(other)
+            );
+            Global::exit(1);
+        }
+    };
     ctx.test_options.test_worker = args.flag(b"--test-worker");
 
     if let Some(parallel_str) = args.option(b"--parallel") {
@@ -2340,12 +2465,13 @@ fn parse_test_command_options(args: &clap::Args<clap::Help>, ctx: Context<'_>) {
     }
 
     if let Some(seed_str) = args.option(b"--seed") {
-        ctx.test_options.randomize = true;
+        // A --parallel worker always gets --seed, so for a worker it doesn't imply --randomize.
+        ctx.test_options.randomize |= !ctx.test_options.test_worker;
         ctx.test_options.seed = match strings::parse_int::<u32>(seed_str, 10) {
             Ok(v) => Some(v),
             Err(_) => {
                 bun_core::pretty_errorln!(
-                    "<red>error<r>: Invalid seed value: {}",
+                    "<red>error<r>: Invalid --seed: {}. Must be a non-negative integer",
                     BStr::new(seed_str)
                 );
                 Global::exit(1);
@@ -2363,23 +2489,47 @@ fn parse_test_command_options(args: &clap::Args<clap::Help>, ctx: Context<'_>) {
 fn parse_build_command_options(
     cmd: CommandTag,
     args: &clap::Args<clap::Help>,
+    unknown_long_flags: &[clap::UnknownLongFlag<'_>],
     opts: &mut api::TransformOptions,
     ctx: Context<'_>,
     diag: &mut clap::Diagnostic,
 ) {
     bun_removable_features::removable_definition!(BuildCommand, parse_build_command_options);
-    let library = cmd == CommandTag::CompileCommand && args.flag(b"--library");
-    let compiles = args.flag(b"--compile") || (cmd == CommandTag::CompileCommand && !library);
+    let library = args.flag(b"--library");
+    let compiles = args.flag(b"--compile") || cmd == CommandTag::CompileCommand;
+    if library || cmd == CommandTag::CompileCommand {
+        let before = cli::script_or_command::count_before_command(args.positionals());
+        ctx.positionals.drain(..before);
+    }
     ctx.bundler_options.transform_only = args.flag(b"--no-bundle");
     ctx.bundler_options.check = args.flag(b"--check");
     if library {
+        if cmd == CommandTag::CompileCommand {
+            Output::err_generic(
+                "bun compile builds an executable. To build a package, run bun build --library",
+                (),
+            );
+            Global::exit(1);
+        }
         let unsupported = [
             ("--compile", args.flag(b"--compile")),
             ("--aot", args.flag(b"--aot")),
             ("--trim", args.flag(b"--trim")),
+            ("--bytecode", args.flag(b"--bytecode")),
+            ("--app", args.flag(b"--app")),
         ];
         if let Some((flag, _)) = unsupported.iter().find(|(_, is_set)| *is_set) {
             Output::err_generic("--library cannot be used with {}", format_args!("{}", flag));
+            Global::exit(1);
+        }
+        if let Some(flag) = unknown_long_flags.iter().find(|flag| {
+            !flag.is_from_bun_options
+                && cli::script_or_command::is_long_flag_about_scripts(flag.name)
+        }) {
+            Output::err_generic(
+                "--library builds one package, so it cannot be used with --{}. To run \"build\" scripts, use bun run",
+                (BStr::new(flag.name),),
+            );
             Global::exit(1);
         }
         if args.option(b"--outfile").is_some() {
@@ -2394,6 +2544,16 @@ fn parse_build_command_options(
             .is_some_and(|format| format != b"esm" && format != b"cjs")
         {
             Output::err_generic("--library only supports --format=esm and --format=cjs", ());
+            Global::exit(1);
+        }
+        if args
+            .option(b"--target")
+            .is_some_and(|target| !matches!(target, b"bun" | b"node" | b"browser"))
+        {
+            Output::err_generic(
+                "--library only supports --target=bun, --target=node and --target=browser",
+                (),
+            );
             Global::exit(1);
         }
         ctx.bundler_options.outdir = cli::compile_command::DEFAULT_LIBRARY_OUTDIR.into();
@@ -2498,7 +2658,7 @@ fn parse_build_command_options(
             opts.packages = Some(api::PackagesMode::External);
         } else {
             bun_core::pretty_errorln!(
-                "<r><red>error<r>: Invalid packages setting: \"{}\"",
+                "<r><red>error<r>: Invalid --packages: \"{}\". Must be \"bundle\" or \"external\"",
                 BStr::new(packages)
             );
             Global::crash();
@@ -2642,7 +2802,10 @@ fn parse_build_command_options(
             }
             _ => {
                 Output::err_generic(
-                    "Invalid value for --compile-jit-policy: \"{}\". Must be a number \\>= 1",
+                    bun_core::pretty_str!(
+                        stderr,
+                        "Invalid value for --compile-jit-policy: \"{}\". Must be a number \\>= 1"
+                    ),
                     format_args!("{}", BStr::new(jit_policy)),
                 );
                 Global::exit(1);
@@ -3007,7 +3170,7 @@ fn parse_build_command_options(
                 );
                 Global::exit(1);
             }
-            *slot = strings::concat(&[b"./", strings::remove_leading_dot_slash(value)]);
+            *slot = strings::concat(&[b"./", bun_paths::without_leading_dot_slash(value)]);
         }
     }
 
@@ -3033,7 +3196,7 @@ fn parse_build_command_options(
             opts.source_map = Some(api::SourceMapMode::Linked);
         } else {
             bun_core::pretty_errorln!(
-                "<r><red>error<r>: Invalid sourcemap setting: \"{}\"",
+                "<r><red>error<r>: Invalid --sourcemap: \"{}\". Must be \"none\", \"inline\", \"external\" or \"linked\"",
                 BStr::new(setting)
             );
             Global::crash();

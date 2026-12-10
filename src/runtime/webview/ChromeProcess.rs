@@ -49,6 +49,9 @@ pub(crate) struct ChromeProcess {
     process: ProcessHandle,
     /// Set by [`Bun__Chrome__retire`]: the exit is reaped but not reported to C++.
     retired: bool,
+    /// `kill` has sent its session a SIGKILL.
+    #[cfg(unix)]
+    group_killed: bool,
     #[cfg(windows)]
     pipes: WindowsPipes,
     /// The `--user-data-dir` that Bun made for this Chrome, deleted after `Drop` has killed. `None` on Windows.
@@ -86,6 +89,10 @@ static PID: AtomicI32 = AtomicI32::new(0);
 #[cfg(windows)]
 static TERMINATED_PID: AtomicI32 = AtomicI32::new(0);
 
+/// The process group that `Bun__Chrome__kill` has sent a SIGKILL, which can be on another thread than the reap.
+#[cfg(unix)]
+static KILLED_GROUP: AtomicI32 = AtomicI32::new(0);
+
 /// Generation of the Chrome in PID; stamped on every [`PipeEvent`].
 #[cfg(windows)]
 static GENERATION: AtomicU32 = AtomicU32::new(0);
@@ -104,7 +111,12 @@ extern "C" fn Bun__Chrome__kill() {
         return;
     }
     #[cfg(unix)]
-    bun_spawn::ffi::kill(pid, libc::SIGKILL);
+    {
+        bun_spawn::ffi::kill(pid, libc::SIGKILL);
+        if pid < 0 {
+            KILLED_GROUP.store(-pid, Ordering::SeqCst);
+        }
+    }
     #[cfg(windows)]
     {
         if let Some(state) = crate::jsc_hooks::try_runtime_state() {
@@ -209,9 +221,16 @@ impl ChromeProcess {
             return;
         };
         if let Some(profile) = chrome.profile.take() {
-            // It may have ended by itself, with its helpers still running. An empty group gives ESRCH.
             #[cfg(unix)]
-            bun_spawn::ffi::kill(-chrome.process.pid, libc::SIGKILL);
+            {
+                let pid = chrome.process.pid;
+                let by_id =
+                    KILLED_GROUP.compare_exchange(pid, 0, Ordering::SeqCst, Ordering::SeqCst);
+                // It may have ended by itself, with its helpers still running. A group that Bun has killed is gone, and its id may be another group's by now.
+                if !chrome.group_killed && by_id.is_err() {
+                    bun_spawn::ffi::kill(-pid, libc::SIGKILL);
+                }
+            }
             delete_off_thread(profile);
         }
         if chrome.retired {
@@ -234,12 +253,13 @@ impl ChromeProcess {
     }
 
     /// SIGKILL, of the whole session if the profile is a temporary one.
-    fn kill(&self) {
+    fn kill(&mut self) {
         #[cfg(unix)]
         if self.profile.is_some() {
             // Once reaped, the pid may be another process's.
             if !self.process.has_exited() {
                 bun_spawn::ffi::kill(-self.process.pid, libc::SIGKILL);
+                self.group_killed = true;
             }
             return;
         }
@@ -753,6 +773,7 @@ impl Endpoints {
         let chrome = AliasableBox::new(ChromeProcess {
             process,
             retired: false,
+            group_killed: false,
             profile,
         });
         let process = &chrome.process;

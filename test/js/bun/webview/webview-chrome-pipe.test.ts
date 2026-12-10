@@ -867,7 +867,8 @@ test.concurrent.skipIf(!isLinux)("only a browser with a temporary profile leaves
 
 // Outside bun's process group, a browser that does not act on the EOF of its
 // pipe (here: for 20 s) would outlive a bun that is killed. On Linux the kernel
-// kills it with the thread that spawned it.
+// kills it with the thread that spawned it. BUN_FEATURE_FLAG_NO_ORPHANS would
+// ask the kernel for the same for every child.
 test.concurrent.skipIf(!isLinux)("a browser with a temporary profile does not outlive a killed bun", async () => {
   using tmp = tempDir("webview-chrome-profile", {});
   await using proc = Bun.spawn({
@@ -883,7 +884,7 @@ test.concurrent.skipIf(!isLinux)("a browser with a temporary profile does not ou
       await new Promise(() => {});
     `,
     ],
-    env: { ...bunEnv, BUN_TMPDIR: String(tmp) },
+    env: { ...bunEnv, ...helperEnv, BUN_TMPDIR: String(tmp) },
     stdout: "pipe",
     stderr: "inherit",
   });

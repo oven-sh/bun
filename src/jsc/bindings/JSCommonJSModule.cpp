@@ -730,7 +730,7 @@ JSC_DEFINE_CUSTOM_GETTER(getterParent, (JSC::JSGlobalObject * globalObject, JSC:
         return JSValue::encode(jsUndefined());
     }
 
-    CellLocker threadLocker { thisObject };
+    ModuleLocker moduleLocker;
     if (thisObject->m_overriddenParent) {
         return JSValue::encode(thisObject->m_overriddenParent.get());
     }
@@ -906,7 +906,7 @@ JSC_DEFINE_CUSTOM_SETTER(setterParent,
         return false;
 
     JSValue decodedValue = JSValue::decode(value);
-    CellLocker threadLocker { thisObject };
+    ModuleLocker moduleLocker;
     thisObject->m_isParentStored = true;
 
     if (auto* parent = dynamicDowncast<JSCommonJSModule>(decodedValue)) {
@@ -1094,7 +1094,6 @@ JSC::Structure* JSCommonJSModule::createStructure(
 
 void JSCommonJSModule::setParent(JSC::VM& vm, JSCommonJSModule* parent)
 {
-    CellLocker threadLocker { this };
     m_parent = JSC::Weak<JSCommonJSModule>(parent);
     JSValue filename = parent->filename();
     m_parentFilename.setMayBeNull(vm, this, filename && filename.isString() ? asString(filename) : nullptr);
@@ -1102,14 +1101,12 @@ void JSCommonJSModule::setParent(JSC::VM& vm, JSCommonJSModule* parent)
 
 void JSCommonJSModule::clearParent()
 {
-    CellLocker threadLocker { this };
     m_parent = {};
     m_parentFilename.clear();
 }
 
 JSValue JSCommonJSModule::parentFilename() const
 {
-    CellLocker threadLocker { this };
     auto* parent = m_parent.get();
     return parent ? parent->filename() : JSValue(m_parentFilename.get());
 }
@@ -1243,6 +1240,7 @@ void JSCommonJSModule::createChildrenArray(JSC::JSGlobalObject* globalObject)
 size_t JSCommonJSModule::estimatedSize(JSC::JSCell* cell, JSC::VM& vm)
 {
     auto* thisObject = uncheckedDowncast<JSCommonJSModule>(cell);
+    SharedCellLocker threadLocker { thisObject };
     size_t additionalSize = 0;
     if (!thisObject->sourceCode.isNull() && !thisObject->sourceCode.view().isEmpty()) {
         additionalSize += thisObject->sourceCode.view().length();

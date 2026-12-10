@@ -37,7 +37,7 @@ describe("net.createServer(connectionListener)", () => {
     for (let i = 0; i < 2; i++) {
       const { promise, resolve } = Promise.withResolvers<net.Socket>();
       server.once("connection", resolve);
-      await using client = net.createConnection(address);
+      await using client = net.createConnection(address as any);
       await promise;
     }
     expect(onListen).toHaveBeenCalledTimes(2);
@@ -51,7 +51,7 @@ describe("net.createServer(connectionListener)", () => {
     const address = server.address();
     expect(address).not.toBeNull();
     expect(address).not.toBeTypeOf("string");
-    await using client = net.createConnection(address as net.AddressInfo, resolve);
+    await using client = net.createConnection(address as any, resolve);
     await promise;
     await Bun.sleep(1); // next event loop cycle
     expect(onListen).toHaveBeenCalled();
@@ -63,7 +63,7 @@ describe("net.Server", () => {
 
   it("extends EventEmitter", () => {
     expect(defaultServer).toBeInstanceOf(EventEmitter);
-    expect(net.Server.__proto__).toBe(EventEmitter);
+    expect((net.Server as any).__proto__).toBe(EventEmitter);
   });
 
   // @ts-expect-error -- Types lie. Server constructor is callable
@@ -103,13 +103,13 @@ describe("net.Server.prototype", () => {
   });
 
   it("has EventEmitter methods", () => {
-    expect(net.Server.prototype.__proto__).toBe(EventEmitter.prototype);
+    expect((net.Server.prototype as any).__proto__).toBe(EventEmitter.prototype);
     expect(net.Server.prototype).toMatchObject(EventEmitter.prototype);
   });
 }); // </net.Server.prototype>
 
 describe("new net.Server()", () => {
-  let server: net.Server;
+  let server: net.Server & Record<string, any>;
 
   beforeAll(() => {
     server = new net.Server();
@@ -157,6 +157,19 @@ describe("new net.Server()", () => {
 describe("server.address()", () => {
   let server: net.Server;
 
+  // Some tests check that address() reports the port passed to listen(). A fixed port
+  // can already be in use, so ask the OS for a free one.
+  async function getFreePort(host?: string): Promise<number> {
+    const probe = net.createServer();
+    await new Promise<void>((resolve, reject) => {
+      probe.once("error", reject);
+      probe.listen({ port: 0, host }, resolve);
+    });
+    const { port } = probe.address() as net.AddressInfo;
+    await new Promise<void>(resolve => probe.close(() => resolve()));
+    return port;
+  }
+
   beforeEach(() => {
     server = net.createServer(() => {});
   });
@@ -176,13 +189,13 @@ describe("server.address()", () => {
     });
 
     it("address defaults to ipv6 any address", () => {
-      const address = server.address();
+      const address = server.address() as net.AddressInfo;
       expect(address.address).toBe("::");
       expect(address.family).toBe("IPv6");
     });
 
     it("picks a random, valid port", () => {
-      const port = server.address().port;
+      const port = (server.address() as net.AddressInfo).port;
       expect(port).toBeTypeOf("number");
       expect(port).not.toBeNaN();
       expect(port).toBeGreaterThan(0);
@@ -191,29 +204,32 @@ describe("server.address()", () => {
   }); // </when the server listens to an unspecified port>
 
   it("when listening on a specified port, returns an AddressInfo object with the same port", async () => {
+    const port = await getFreePort();
     const { promise, resolve } = Promise.withResolvers<void>();
-    server.listen(6543, resolve);
+    server.listen(port, resolve);
     await promise;
-    expect(server.address()).toEqual({ address: "::", port: 6543, family: "IPv6" });
+    expect(server.address()).toEqual({ address: "::", port, family: "IPv6" });
   });
 
   // FIXME: hostname is not resolved
   it.skip("when server.listen(port, hostname), returns an AddressInfo object with the same port and hostname", async () => {
+    const port = await getFreePort("localhost");
     const { promise, resolve } = Promise.withResolvers<void>();
-    server.listen(1234, "localhost", resolve);
+    server.listen(port, "localhost", resolve);
     await promise;
     expect(server.address()).toEqual({
       address: "127.0.0.1",
-      port: 1234,
+      port,
       family: "IPv4",
     });
   });
 
   it("when listening on a specified host and port, returns an AddressInfo object with the same host and port", async () => {
+    const port = await getFreePort("127.0.0.1");
     const { promise, resolve } = Promise.withResolvers<void>();
-    server.listen({ port: 1234, host: "127.0.0.1" }, resolve);
+    server.listen({ port, host: "127.0.0.1" }, resolve);
     await promise;
-    expect(server.address()).toEqual({ address: "127.0.0.1", port: 1234, family: "IPv4" });
+    expect(server.address()).toEqual({ address: "127.0.0.1", port, family: "IPv4" });
   });
 }); // </server.address()>
 
@@ -273,7 +289,7 @@ describe("server.close()", () => {
           onError(e);
           resolve();
         });
-        client.connect(address as SocketConnectOpts, () => {
+        client.connect(address as unknown as SocketConnectOpts, () => {
           onConnect();
           resolve();
         });

@@ -3,26 +3,21 @@
 //! resizable (via `mi_heap_realloc_aligned`), so `Vec<T, &MimallocArena>`
 //! does **not** leak the old buffer on grow. `Drop`/`reset()` bulk-free the
 //! whole heap with `mi_heap_destroy`.
-//
-// PERF NOTE: a previous iteration layered a bump-chunk allocator and a cached
-// `mi_theap_t*` here. Reverted: the theap is per-OS-thread while
-// `MimallocArena: Send`, and the bump layer caused #53599's UAF when mimalloc
-// recycled a destroyed `mi_heap_t*` slot. Plain `mi_heap_malloc` is correct.
-// If `_mi_heap_theap` thrash resurfaces in profiles, the supported fix is
-// `mi_heap_set_default(heap)` for the parse scope, not manual theap caching.
 //!
 //! The bumpalo-compatible convenience methods (`alloc`, `alloc_slice_copy`,
-//! `alloc_slice_fill_*`, `alloc_str`, `alloc_layout`) are provided so that
+//! `alloc_slice_fill_*`, `alloc_layout`) are provided so that
 //! the `pub type Arena = MimallocArena` swap is mostly source-compatible
 //! with the previous `Arena = bumpalo::Bump` alias.
 
 use core::alloc::{AllocError, Allocator, Layout};
-use core::ffi::c_void;
+use core::cell::{Cell, UnsafeCell};
 use core::mem::MaybeUninit;
 use core::ptr::{self, NonNull};
 #[cfg(debug_assertions)]
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::AtomicU64;
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering, fence};
 
+use crate::ast_alloc::thread_key;
 use crate::mimalloc;
 
 // ── Debug-only thread-ownership guard ─────────────────────────────────────
@@ -57,7 +52,7 @@ fn debug_thread_stamp() -> u64 {
 /// `Vec<T, &MimallocArena>` / `Box<T, &MimallocArena>` with real per-allocation
 /// free + realloc — the thing `bumpalo::Bump` cannot do.
 pub struct MimallocArena {
-    heap: NonNull<mimalloc::Heap>,
+    heap: &'static mimalloc::Heap,
     /// `true` when `heap` came from `mi_heap_new()` and must be
     /// `mi_heap_destroy`ed on `Drop`/`reset()`. `false` when borrowing the
     /// process-wide `mi_heap_main()` (see [`Self::borrowing_default`]) — Drop
@@ -70,6 +65,314 @@ pub struct MimallocArena {
     /// Compiles out in release so the struct stays one pointer wide.
     #[cfg(debug_assertions)]
     owning_thread: AtomicU64,
+    /// For `alloc_block`. A field, so it moves with the arena, `reset` forgets it, and no other arena can find it.
+    filling: OwnerCell,
+}
+
+/// The head of a chunk that `MimallocArena::alloc_block` fills.
+#[repr(C, align(16))]
+pub struct BlockChunk {
+    /// The number of blocks in use, plus one while the arena allocates from the chunk.
+    users: AtomicUsize,
+    /// The thread that created the chunk. Only it accesses `holes`.
+    owner_thread: usize,
+    /// Freed ranges, newest first.
+    holes: Cell<[Hole; MAX_HOLES]>,
+    /// The arena allocates from another chunk now.
+    is_full: AtomicBool,
+    /// For each system page, the units of `UNIT` bytes in use. The chunk need not start at a page boundary.
+    page_units: [AtomicU32; MAX_PAGES],
+}
+
+/// Blocks start and end at multiples of this.
+const UNIT: usize = align_of::<BlockChunk>();
+const SMALLEST_PAGE: usize = 4096;
+const MAX_PAGES: usize = MimallocArena::CHUNK_SIZE / SMALLEST_PAGE + 1;
+
+/// Byte offsets from the start of the chunk.
+#[derive(Copy, Clone)]
+struct Hole {
+    start: u32,
+    end: u32,
+}
+
+const MAX_HOLES: usize = 8;
+
+impl Hole {
+    const NONE: Hole = Hole { start: 0, end: 0 };
+
+    fn size(self) -> usize {
+        (self.end - self.start) as usize
+    }
+}
+
+/// Returns whole pages to the system, discarding their contents.
+fn discard_pages(start: usize, size: usize) {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    const ADVICE: core::ffi::c_int = libc::MADV_DONTNEED;
+    #[cfg(target_os = "macos")]
+    const ADVICE: core::ffi::c_int = libc::MADV_FREE_REUSABLE;
+    #[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
+    // SAFETY: nothing reads the pages before writing to them. If the call fails, they do not change.
+    unsafe {
+        libc::madvise(start as *mut core::ffi::c_void, size, ADVICE);
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "android", target_os = "macos")))]
+    let _ = (start, size);
+}
+
+pub const CAN_DISCARD_PAGES: bool = cfg!(any(
+    target_os = "linux",
+    target_os = "android",
+    target_os = "macos"
+));
+
+/// Returns the whole pages at `addresses` to the system, if it `CAN_DISCARD_PAGES`.
+///
+/// # Safety
+/// The caller owns that memory and has exposed its provenance. Nothing reads it before writing to it.
+pub unsafe fn discard_whole_pages(addresses: core::ops::Range<usize>) {
+    if cfg!(debug_assertions) {
+        let first = ptr::with_exposed_provenance_mut::<u8>(addresses.start);
+        // SAFETY: caller contract.
+        unsafe { first.write_bytes(0xA5, addresses.len()) };
+    }
+    let page_size = crate::page_size();
+    let start = addresses.start.next_multiple_of(page_size);
+    let end = addresses.end / page_size * page_size;
+    if start < end {
+        discard_pages(start, end - start);
+    }
+}
+
+impl BlockChunk {
+    fn new() -> BlockChunk {
+        BlockChunk {
+            users: AtomicUsize::new(1),
+            owner_thread: thread_key(),
+            holes: Cell::new([Hole::NONE; MAX_HOLES]),
+            is_full: AtomicBool::new(false),
+            page_units: [const { AtomicU32::new(0) }; MAX_PAGES],
+        }
+    }
+
+    fn address(&self) -> usize {
+        ptr::from_ref(self).addr()
+    }
+
+    /// The numbers of the whole system pages after the header.
+    fn whole_pages(&self, page_size: usize) -> core::ops::Range<usize> {
+        let blocks = self.address() + size_of::<BlockChunk>();
+        blocks.div_ceil(page_size)..(self.address() + MimallocArena::CHUNK_SIZE) / page_size
+    }
+
+    fn units_in_page(&self, page: usize, page_size: usize) -> &AtomicU32 {
+        &self.page_units[page - self.address() / page_size]
+    }
+
+    /// Calls `each` with every page that overlaps `size` bytes at `start`, and the number of units in it.
+    fn for_each_page(
+        &self,
+        start: usize,
+        size: usize,
+        page_size: usize,
+        mut each: impl FnMut(usize, u32),
+    ) {
+        let (mut at, end) = (self.address() + start, self.address() + start + size);
+        while at < end {
+            let next = ((at / page_size + 1) * page_size).min(end);
+            each(at / page_size, ((next - at) / UNIT) as u32);
+            at = next;
+        }
+    }
+
+    fn add_block_units(&self, start: usize, size: usize) {
+        let page_size = crate::page_size();
+        self.for_each_page(start, size, page_size, |page, units| {
+            self.units_in_page(page, page_size)
+                .fetch_add(units, Ordering::Relaxed);
+        });
+    }
+
+    fn remove_block_units(&self, start: usize, size: usize) {
+        let page_size = crate::page_size();
+        self.for_each_page(start, size, page_size, |page, units| {
+            self.units_in_page(page, page_size)
+                .fetch_sub(units, Ordering::SeqCst);
+        });
+    }
+
+    /// Once the chunk is full, discards those of the pages without a block in use.
+    fn discard_empty_if_full(&self, pages: core::ops::Range<usize>, page_size: usize) {
+        // `stop_filling` sets the flag before it reads the counts, so whoever comes second of the two sees that a page is
+        // empty. The count is read only behind the flag: until the flag is set, the arena may lay another block into the
+        // page. From then on the counts only fall, so a page that is empty stays so.
+        if !self.is_full.load(Ordering::SeqCst) {
+            return;
+        }
+        let own = self.whole_pages(page_size);
+        let mut pages = pages.start.max(own.start)..pages.end.min(own.end);
+        let is_empty =
+            |page: usize| self.units_in_page(page, page_size).load(Ordering::SeqCst) == 0;
+        while let Some(first) = pages.find(|&page| is_empty(page)) {
+            let end = pages.find(|&page| !is_empty(page)).unwrap_or(pages.end);
+            discard_pages(first * page_size, (end - first) * page_size);
+        }
+    }
+
+    /// Called on the owner thread when it moves on to another chunk.
+    fn stop_filling(&self) {
+        self.is_full.store(true, Ordering::SeqCst);
+        let page_size = crate::page_size();
+        self.discard_empty_if_full(self.whole_pages(page_size), page_size);
+    }
+
+    /// A hole that does not fit in the list is not reused until the chunk is freed.
+    fn add_hole(&self, mut new: Hole) {
+        let mut holes = self.holes.get();
+        for hole in &mut holes {
+            if hole.end == new.start || new.end == hole.start {
+                (new.start, new.end) = (new.start.min(hole.start), new.end.max(hole.end));
+                *hole = Hole::NONE;
+            }
+        }
+        let place = holes.iter().position(|hole| hole.size() == 0);
+        holes[..=place.unwrap_or(MAX_HOLES - 1)].rotate_right(1);
+        holes[0] = new;
+        self.holes.set(holes);
+    }
+
+    /// Takes `size` bytes from the smallest hole that fits and returns their offset.
+    fn take_hole(&self, size: usize) -> Option<usize> {
+        if self.owner_thread != thread_key() {
+            return None;
+        }
+        let mut holes = self.holes.get();
+        let fits = holes.iter_mut().filter(|hole| hole.size() >= size);
+        let hole = fits.min_by_key(|hole| hole.size())?;
+        let start = hole.start;
+        hole.start += size as u32;
+        self.holes.set(holes);
+        Some(start as usize)
+    }
+
+    /// Frees the block. While the arena allocates from the chunk, it may reuse the bytes. Frees the chunk with its last
+    /// block. May be called on any thread.
+    ///
+    /// # Safety
+    /// Must be called once for each block from `alloc_block`, with the same `size`, while the arena is alive.
+    /// The block must not be used again.
+    pub unsafe fn free_block(chunk: NonNull<BlockChunk>, block: NonNull<u8>, size: usize) {
+        // SAFETY: caller contract.
+        unsafe { BlockChunk::begin_free(chunk, block, size) }.finish();
+    }
+
+    /// The first half of `free_block`: the block no longer counts.
+    ///
+    /// # Safety
+    /// As for `free_block`.
+    pub unsafe fn begin_free(
+        chunk: NonNull<BlockChunk>,
+        block: NonNull<u8>,
+        size: usize,
+    ) -> FreeInProgress {
+        // SAFETY: the caller's use keeps the chunk alive.
+        let head = unsafe { chunk.as_ref() };
+        let start = block.addr().get() - chunk.addr().get();
+        let size = size.next_multiple_of(UNIT);
+        if head.owner_thread == thread_key() {
+            head.add_hole(Hole {
+                start: start as u32,
+                end: (start + size) as u32,
+            });
+        }
+        head.remove_block_units(start, size);
+        FreeInProgress { chunk, start, size }
+    }
+
+    /// # Safety
+    /// Must be called once for each block, and once for the arena's own use.
+    unsafe fn stop_using(chunk: NonNull<BlockChunk>) {
+        // SAFETY: the caller's use has kept the chunk alive until now.
+        if unsafe { chunk.as_ref() }
+            .users
+            .fetch_sub(1, Ordering::Release)
+            != 1
+        {
+            return;
+        }
+        fence(Ordering::Acquire);
+        // SAFETY: it is the block that `alloc_block` allocated, and nobody uses it.
+        unsafe {
+            crate::basic::mi_free_checked(
+                chunk.as_ptr().cast(),
+                MimallocArena::CHUNK_SIZE,
+                align_of::<BlockChunk>(),
+            );
+        }
+    }
+}
+
+/// `BlockChunk::begin_free`. Keeps the chunk alive.
+#[must_use]
+pub struct FreeInProgress {
+    chunk: NonNull<BlockChunk>,
+    start: usize,
+    size: usize,
+}
+
+impl FreeInProgress {
+    pub fn finish(self) {
+        // SAFETY: the use of the block, which ends here, keeps the chunk alive.
+        unsafe {
+            let head = self.chunk.as_ref();
+            let page_size = crate::page_size();
+            let start = head.address() + self.start;
+            let pages = start / page_size..(start + self.size).div_ceil(page_size);
+            head.discard_empty_if_full(pages, page_size);
+            BlockChunk::stop_using(self.chunk);
+        }
+    }
+}
+
+#[derive(Copy, Clone)]
+struct Filling {
+    /// Null: none.
+    chunk: *mut BlockChunk,
+    /// In bytes, with the head.
+    used: usize,
+}
+
+impl Filling {
+    const NOTHING: Filling = Filling {
+        chunk: ptr::null_mut(),
+        used: 0,
+    };
+}
+
+/// What `alloc_block` fills. The thread that allocates in the arena reads and writes it, and no other.
+struct OwnerCell(UnsafeCell<Filling>);
+
+// SAFETY: only `alloc_block` and `reset` touch the cell. `alloc_block` is an allocation, which by the arena's contract only the owning
+// thread makes (`assert_owning_thread()` in debug builds), and `reset` takes `&mut self`.
+unsafe impl Sync for OwnerCell {}
+
+impl OwnerCell {
+    fn new(filling: Filling) -> OwnerCell {
+        OwnerCell(UnsafeCell::new(filling))
+    }
+
+    #[inline]
+    fn get(&self) -> Filling {
+        // SAFETY: no other thread is at the cell: see `Sync`.
+        unsafe { *self.0.get() }
+    }
+
+    #[inline]
+    fn set(&self, filling: Filling) {
+        // SAFETY: as in `get`.
+        unsafe { *self.0.get() = filling };
+    }
 }
 
 // SAFETY: mimalloc heaps are not generally thread-safe for allocation from
@@ -98,14 +401,12 @@ impl Default for MimallocArena {
 impl MimallocArena {
     #[inline]
     pub fn new() -> Self {
-        // SAFETY: FFI call with no preconditions.
-        let heap = unsafe { mimalloc::mi_heap_new() };
-        let heap = NonNull::new(heap).unwrap_or_else(|| crate::out_of_memory());
         Self {
-            heap,
+            heap: mimalloc::mi_heap_new().unwrap_or_else(|| crate::out_of_memory()),
             owns: true,
             #[cfg(debug_assertions)]
             owning_thread: AtomicU64::new(debug_thread_stamp()),
+            filling: OwnerCell::new(Filling::NOTHING),
         }
     }
 
@@ -121,18 +422,15 @@ impl MimallocArena {
     /// hot, short-lived path (e.g. `Bunfig::parse` on `bun -e ''` startup).
     #[inline]
     pub fn borrowing_default() -> Self {
-        // SAFETY: FFI call with no preconditions; `mi_heap_main()` returns the
-        // always-live process main heap (never null after mimalloc init).
-        let heap = unsafe { mimalloc::mi_heap_main() };
-        let heap = NonNull::new(heap).unwrap_or_else(|| crate::out_of_memory());
         Self {
-            heap,
+            heap: mimalloc::mi_heap_main(),
             owns: false,
             #[cfg(debug_assertions)]
             // `mi_heap_main()` is safe to allocate from on any thread, so the
             // owning-thread assert is disabled by stamping 0 — see
             // `assert_owning_thread`.
             owning_thread: AtomicU64::new(0),
+            filling: OwnerCell::new(Filling::NOTHING),
         }
     }
 
@@ -159,21 +457,10 @@ impl MimallocArena {
         }
     }
 
-    /// Raw `mi_heap_t*`.
-    ///
-    /// This is the sole accessor for the `heap` field. A `&Heap`-returning
-    /// accessor is intentionally **not** provided: `mimalloc::Heap` is an
-    /// opaque C handle whose internal state is mutated by every `mi_heap_*`
-    /// FFI call (alloc/realloc/free/collect), so holding a `&Heap` across any
-    /// such call would alias a mutated pointee. All access goes through the
-    /// raw pointer instead.
-    ///
-    /// SAFETY (invariant): `self.heap` is always a live heap obtained from
-    /// `mi_heap_new()` — non-null by `NonNull`, and destroyed exactly once in
-    /// `Drop`/`reset()`.
+    /// `Drop` and `reset()` destroy it.
     #[inline]
-    pub fn heap_ptr(&self) -> *mut mimalloc::Heap {
-        self.heap.as_ptr()
+    pub fn heap_ptr(&self) -> &'static mimalloc::Heap {
+        self.heap
     }
 
     /// Destroy the current heap (bulk-freeing all live allocations) and
@@ -183,8 +470,7 @@ impl MimallocArena {
     /// Any pointers previously returned by this arena are invalidated.
     ///
     /// `#[cold]` + `#[inline(never)]`: `mi_heap_destroy` does per-page
-    /// free-list/bitmap teardown (and, when mimalloc's stats are compiled in,
-    /// an `_mi_stats_merge_from` walk over `mi_stats_t`), so this is the slow
+    /// teardown, so this is the slow
     /// path. The hot path is `reset_retain_with_limit`'s retain branch — keep
     /// that lean by not letting this body inline up into it.
     #[cold]
@@ -199,9 +485,8 @@ impl MimallocArena {
         // are freed; replacing `self.heap` with a fresh heap restores the
         // invariant.
         unsafe { mimalloc::mi_heap_destroy(self.heap_ptr()) };
-        // SAFETY: FFI call with no preconditions.
-        let heap = unsafe { mimalloc::mi_heap_new() };
-        self.heap = NonNull::new(heap).unwrap_or_else(|| crate::out_of_memory());
+        self.filling.set(Filling::NOTHING);
+        self.heap = mimalloc::mi_heap_new().unwrap_or_else(|| crate::out_of_memory());
         // `&mut self` proves exclusive access; re-stamp the debug thread-lock
         // so an arena `Send`-moved to a worker and then reset there may
         // allocate on that worker.
@@ -277,32 +562,7 @@ impl MimallocArena {
     /// in this heap. Walks the heap's areas (not its individual blocks); cost
     /// is O(areas), which is cheap. Intended for GC `estimatedSize` reporting.
     pub fn allocated_bytes(&self) -> usize {
-        extern "C" fn visit(
-            _heap: *const mimalloc::Heap,
-            area: *const mimalloc::mi_heap_area_t,
-            _block: *mut c_void,
-            _block_size: usize,
-            arg: *mut c_void,
-        ) -> bool {
-            // SAFETY: mimalloc passes a valid `area` for each heap area when
-            // `visit_all_blocks == false`; `arg` is the `&mut usize` we passed.
-            unsafe {
-                let total = &mut *arg.cast::<usize>();
-                *total += (*area).used.saturating_mul((*area).full_block_size);
-            }
-            true
-        }
-        let mut total: usize = 0;
-        // SAFETY: `self.heap` is live; `visit` upholds the callback contract.
-        unsafe {
-            mimalloc::mi_heap_visit_blocks(
-                self.heap_ptr(),
-                false,
-                Some(visit),
-                (&raw mut total).cast(),
-            );
-        }
-        total
+        mimalloc::mi_heap_allocated_bytes(self.heap)
     }
 
     /// `mi_heap_malloc[_aligned]` on this
@@ -310,9 +570,71 @@ impl MimallocArena {
     #[inline]
     fn aligned_alloc(&self, len: usize, align: usize) -> *mut u8 {
         self.assert_owning_thread();
-        // SAFETY: `self.heap_ptr()` is live (`mi_heap_new()` or
-        // `mi_heap_main()`, see struct invariant).
-        unsafe { heap_alloc_maybe_aligned(self.heap_ptr(), len, align) }
+        mimalloc::mi_heap_malloc_auto_align(self.heap, len, align).cast()
+    }
+
+    /// The allocator gives a larger block a page of its own, as long as the block.
+    pub const MAX_SHARED_BLOCK: usize = 512 << 10;
+    /// As long as the allocator's longest shared pages.
+    const CHUNK_SIZE: usize = 4 << 20;
+
+    /// `size` bytes, aligned to 16, in a chunk that several blocks share.
+    ///
+    /// For blocks of many sizes that die at about the same time, which the allocator would round up and spread over pages.
+    ///
+    /// The memory is freed when `BlockChunk::free_block` was called for every block of the chunk and the arena
+    /// allocates from another, or with the arena. Must be called on the thread that allocates in the arena.
+    /// None: the block is too long to share a chunk, or several threads may allocate in the arena.
+    pub fn alloc_block(&self, size: usize) -> Option<(NonNull<u8>, NonNull<BlockChunk>)> {
+        if size > Self::MAX_SHARED_BLOCK || !self.owns {
+            return None;
+        }
+        self.assert_owning_thread();
+        let size = size.next_multiple_of(UNIT);
+        let mut filling = self.filling.get();
+        if let Some(chunk) = NonNull::new(filling.chunk) {
+            // SAFETY: the arena uses the chunk, so it is alive.
+            let head = unsafe { chunk.as_ref() };
+            if let Some(start) = head.take_hole(size) {
+                head.users.fetch_add(1, Ordering::Relaxed);
+                head.add_block_units(start, size);
+                // SAFETY: the hole is in the chunk.
+                return Some((unsafe { chunk.cast::<u8>().add(start) }, chunk));
+            }
+        }
+        if filling.chunk.is_null() || size > Self::CHUNK_SIZE - filling.used {
+            let chunk = self.aligned_alloc(Self::CHUNK_SIZE, align_of::<BlockChunk>());
+            #[expect(
+                clippy::cast_ptr_alignment,
+                reason = "asked for with the alignment of a BlockChunk on the line above"
+            )]
+            let chunk = NonNull::new(chunk.cast::<BlockChunk>())?;
+            // SAFETY: the block is long enough and aligned.
+            unsafe {
+                chunk.write(BlockChunk::new());
+            }
+            if let Some(full) = NonNull::new(filling.chunk) {
+                // SAFETY: the arena's own use, which ends here.
+                unsafe {
+                    full.as_ref().stop_filling();
+                    BlockChunk::stop_using(full);
+                }
+            }
+            filling = Filling {
+                chunk: chunk.as_ptr(),
+                used: size_of::<BlockChunk>(),
+            };
+        }
+        // SAFETY: the arena uses the chunk, so it is alive, and it has the room.
+        let (chunk, block) = unsafe {
+            let chunk = NonNull::new_unchecked(filling.chunk);
+            chunk.as_ref().users.fetch_add(1, Ordering::Relaxed);
+            chunk.as_ref().add_block_units(filling.used, size);
+            (chunk, chunk.cast::<u8>().add(filling.used))
+        };
+        filling.used += size;
+        self.filling.set(filling);
+        Some((block, chunk))
     }
 
     /// `mi_heap_realloc_aligned` on this arena's heap.
@@ -354,15 +676,6 @@ impl MimallocArena {
         }
     }
 
-    /// `bumpalo::Bump::alloc_str` parity.
-    #[inline]
-    #[allow(clippy::mut_from_ref)]
-    pub fn alloc_str(&self, s: &str) -> &mut str {
-        let bytes = self.alloc_slice_copy(s.as_bytes());
-        // SAFETY: copied from valid UTF-8.
-        unsafe { core::str::from_utf8_unchecked_mut(bytes) }
-    }
-
     /// `bumpalo::Bump::alloc_slice_copy` parity.
     #[inline]
     #[allow(clippy::mut_from_ref)]
@@ -379,14 +692,12 @@ impl MimallocArena {
 
     /// `bumpalo::Bump::alloc_slice_fill_default` parity.
     #[inline]
-    #[allow(clippy::mut_from_ref)]
     pub fn alloc_slice_fill_default<T: Default>(&self, len: usize) -> &mut [T] {
         self.alloc_slice_fill_with(len, |_| T::default())
     }
 
     /// `bumpalo::Bump::alloc_slice_fill_copy` parity.
     #[inline]
-    #[allow(clippy::mut_from_ref)]
     pub fn alloc_slice_fill_copy<T: Copy>(&self, len: usize, value: T) -> &mut [T] {
         self.alloc_slice_fill_with(len, |_| value)
     }
@@ -414,7 +725,6 @@ impl MimallocArena {
 
     /// `bumpalo::Bump::alloc_slice_fill_iter` parity.
     #[inline]
-    #[allow(clippy::mut_from_ref)]
     pub fn alloc_slice_fill_iter<T, I>(&self, iter: I) -> &mut [T]
     where
         I: IntoIterator<Item = T>,
@@ -492,10 +802,7 @@ unsafe impl Allocator for &MimallocArena {
     #[inline]
     fn allocate_zeroed(&self, layout: Layout) -> Result<NonNull<[u8]>, AllocError> {
         self.assert_owning_thread();
-        // SAFETY: `self.heap_ptr()` is live (struct invariant).
-        let p = unsafe {
-            mimalloc::mi_heap_zalloc_auto_align(self.heap_ptr(), layout.size(), layout.align())
-        };
+        let p = mimalloc::mi_heap_zalloc_aligned(self.heap, layout.size(), layout.align());
         alloc_result(p.cast(), layout.size())
     }
 
@@ -548,32 +855,11 @@ unsafe impl Allocator for &MimallocArena {
     }
 }
 
-/// Pick `mi_heap_malloc_aligned` only
-/// when `align > MI_MAX_ALIGN_SIZE`, otherwise the cheaper `mi_heap_malloc`,
-/// then debug-assert the returned block's usable size covers `len`.
-///
-/// SAFETY: `heap` must be a live `mi_heap_t*`.
-#[inline]
-unsafe fn heap_alloc_maybe_aligned(heap: *mut mimalloc::Heap, len: usize, align: usize) -> *mut u8 {
-    // SAFETY: caller guarantees `heap` is live.
-    let p = unsafe {
-        if mimalloc::must_use_aligned_alloc(align) {
-            mimalloc::mi_heap_malloc_aligned(heap, len, align)
-        } else {
-            mimalloc::mi_heap_malloc(heap, len)
-        }
-    };
-    #[cfg(debug_assertions)]
-    if !p.is_null() {
-        // SAFETY: `p` was just returned by mimalloc.
-        let usable = unsafe { mimalloc::mi_malloc_usable_size(p) };
-        debug_assert!(
-            usable >= len,
-            "mimalloc: allocated size is too small: {usable} < {len}"
-        );
-    }
-    p.cast()
-}
+// SAFETY: a copy of `&MimallocArena` names the same heap, so a block that was allocated through one
+// is freed through the other. Copying a reference does not unwind, and moving or dropping one does
+// not touch the heap. `core` has this only for `&A` where `A: Allocator`. `Rc` and `Arc` need it to
+// be `Clone`.
+unsafe impl core::alloc::AllocatorClone for &MimallocArena {}
 
 // ── ArenaVec helpers ─────────────────────────────────────────────────────
 

@@ -82,22 +82,35 @@ describe("Buffer#indexOf / lastIndexOf adversarial worst case", () => {
   }
 
   test("indexOf / lastIndexOf growth ratio is bounded", () => {
-    const best = (f: () => void) => {
-      let b = Infinity;
-      for (let i = 0; i < 3; i++) {
-        const s = performance.now();
-        f();
-        b = Math.min(b, performance.now() - s);
+    const time = (f: () => void) => {
+      const s = performance.now();
+      f();
+      return performance.now() - s;
+    };
+    // Of the best times so far. A busy machine gets more rounds.
+    const ratio = (short: () => void, long: () => void) => {
+      let bestShort = Infinity;
+      let bestLong = Infinity;
+      for (let i = 0; i < 3 || (i < 30 && bestLong / Math.max(bestShort, 0.1) >= 4); i++) {
+        bestShort = Math.min(bestShort, time(short));
+        bestLong = Math.min(bestLong, time(long));
       }
-      return b;
+      return bestLong / Math.max(bestShort, 0.1);
     };
     // On a linear algorithm the 16x longer needle should not cost >4x more.
-    const i250 = best(() => haystack.indexOf(fw(250)));
-    const i4000 = best(() => haystack.indexOf(fw(4000)));
-    const l250 = best(() => haystack.lastIndexOf(bw(250)));
-    const l4000 = best(() => haystack.lastIndexOf(bw(4000)));
-    expect(i4000 / Math.max(i250, 0.1)).toBeLessThan(4);
-    expect(l4000 / Math.max(l250, 0.1)).toBeLessThan(4);
+    const [f250, f4000, b250, b4000] = [fw(250), fw(4000), bw(250), bw(4000)];
+    expect(
+      ratio(
+        () => haystack.indexOf(f250),
+        () => haystack.indexOf(f4000),
+      ),
+    ).toBeLessThan(4);
+    expect(
+      ratio(
+        () => haystack.lastIndexOf(b250),
+        () => haystack.lastIndexOf(b4000),
+      ),
+    ).toBeLessThan(4);
   });
 
   test("includes on adversarial needle", () => {

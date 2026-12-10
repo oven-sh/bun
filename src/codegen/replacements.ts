@@ -1,7 +1,7 @@
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
 import NodeErrors from "../jsc/bindings/ErrorCode.ts";
-import jsclasses from "./../jsc/bindings/js_classes";
-import { sliceSourceCode } from "./builtin-parser";
-import { registerNativeCall } from "./generate-js2native";
+import jsclasses from "../jsc/bindings/js_classes.ts";
 
 // This is a list of extra syntax replacements to do. Kind of like macros
 // These are only run on code itself, not string contents or comments.
@@ -12,29 +12,31 @@ export const replacements: ReplacementRule[] = [
   { from: /\bexport\s*default/g, to: "$exports =" },
 ];
 
-let error_i = 0;
-for (let i = 0; i < NodeErrors.length; i++) {
-  const [code, _constructor, _name, ...other_constructors] = NodeErrors[i];
+/** `$<name>(` is `$makeErrorWithCode(<number>, `. The numbers are `Bun::ErrorCode` (generate-node-errors.ts). */
+export const numberedErrorCodes: readonly { name: string; number: number }[] = NodeErrors.flatMap(
+  ([code, _constructor, _name, ...otherConstructors]) => [
+    code,
+    ...otherConstructors.flatMap(constructor => (constructor == null ? [] : [`${code}_${constructor.name}`])),
+  ],
+).map((name, number) => ({ name, number }));
+
+/** `$inherits<name>(` is `$inherits(<number>, `. */
+export const numberedClasses: readonly { name: string; number: number }[] = jsclasses.map((name, number) => ({
+  name,
+  number,
+}));
+
+for (const { name, number } of numberedErrorCodes) {
   replacements.push({
-    from: new RegExp(`\\b\\__intrinsic__${code}\\(`, "g"),
-    to: `$makeErrorWithCode(${error_i}, `,
+    from: new RegExp(`\\b\\__intrinsic__${name}\\(`, "g"),
+    to: `$makeErrorWithCode(${number}, `,
   });
-  error_i += 1;
-  for (const con of other_constructors) {
-    if (con == null) continue;
-    replacements.push({
-      from: new RegExp(`\\b\\__intrinsic__${code}_${con.name}\\(`, "g"),
-      to: `$makeErrorWithCode(${error_i}, `,
-    });
-    error_i += 1;
-  }
 }
 
-for (let id = 0; id < jsclasses.length; id++) {
-  const name = jsclasses[id][0];
+for (const { name, number } of numberedClasses) {
   replacements.push({
     from: new RegExp(`\\b\\__intrinsic__inherits${name}\\(`, "g"),
-    to: `$inherits(${id}, `,
+    to: `$inherits(${number}, `,
   });
 }
 
@@ -59,8 +61,16 @@ export const globalsToPrefix = [
   "AbortSignal",
   "Array",
   "ArrayBuffer",
+  "BigInt64Array",
+  "BigUint64Array",
   "Buffer",
+  "Float16Array",
+  "Float32Array",
+  "Float64Array",
   "Infinity",
+  "Int16Array",
+  "Int32Array",
+  "Int8Array",
   "Promise",
   "ReadableByteStreamController",
   "ReadableStream",
@@ -70,7 +80,10 @@ export const globalsToPrefix = [
   "ReadableStreamDefaultReader",
   "TransformStream",
   "TransformStreamDefaultController",
+  "Uint16Array",
+  "Uint32Array",
   "Uint8Array",
+  "Uint8ClampedArray",
   "String",
   "RegExp",
   "WritableStream",
@@ -84,6 +97,50 @@ replacements.push({
   from: new RegExp(`\\bextends\\s+(${globalsToPrefix.join("|")})`, "g"),
   to: "extends __no_intrinsic__%1",
 });
+
+// Classes and objects in ZigGlobalObject.lut.txt. `Blob` becomes `@natives.Blob` (NativeGlobals, ZigGlobalObject.cpp).
+// Its functions are left out, except nativeFunctions: the one in `@natives` is not the one on globalThis.
+export const nativeGlobals = Array.from(
+  readFileSync(join(import.meta.dirname, "../jsc/bindings/ZigGlobalObject.lut.txt"), "utf8").matchAll(
+    /^ +(\w+) +(\S+) +(\S+)$/gm,
+  ),
+)
+  .filter(
+    ({ 2: value, 3: kind }) =>
+      /\b(CellProperty|ClassStructure)\b/.test(kind) || /ConstructorCallback$|::get\w+Constructor$/.test(value),
+  )
+  .map(({ 1: name }) => name)
+  .filter(name => !globalsToPrefix.includes(name) && name !== "Bun" && name !== "process");
+
+// What fake timers replace. As in Node, they don't stop the timers of builtin modules.
+// Only the bare name is `@natives.setTimeout`. `globalThis.setTimeout` is what script sees, for node:timers.
+export const nativeFunctions = [
+  "setTimeout",
+  "setInterval",
+  "setImmediate",
+  "clearTimeout",
+  "clearInterval",
+  "clearImmediate",
+  "queueMicrotask",
+];
+
+/** The defines for globalsToPrefix and nativeGlobals don't apply to `const { Blob } = globalThis`. */
+export function assertNoDestructuredGlobalThis(source: string, file: string) {
+  if (/}\s*=\s*globalThis\b/.test(source)) {
+    throw new Error(
+      `${file}: do not destructure globalThis, script may have replaced its properties. Write the bare name (\`Blob\`): the bundler turns it into a read that script cannot reach, see nativeGlobals in src/codegen/replacements.ts`,
+    );
+  }
+}
+
+/** --minify-syntax drops the `0,`: `bun run` would show a name where a debug build and a compiled program, which reads the file as it is written, show none. */
+export function assertNoStoredFunctionBehindComma(source: string, file: string) {
+  if (/[=:]\s*\(+\s*0\s*,\s*(?:(?:async\s+)?function\b|class\b|(?:async\s*)?(?:\([^()]*\)|[\w$]+)\s*=>)/.test(source)) {
+    throw new Error(
+      `${file}: do not write \`(0, function () {})\` for a function without a name: the bundler drops the \`0,\` and the function takes the name of the variable or the property it is stored to. Store it to a member (\`holder.method = function () {}\`): that gives no name`,
+    );
+  }
+}
 
 // These enums map to $<enum>IdToLabel and $<enum>LabelToId (ids start at 1)
 // Make sure to define in ./builtins.d.ts
@@ -127,173 +184,61 @@ export const enums = {
   ],
 };
 
-// These are passed to --define to the bundler
-const debug = process.argv[2] === "--debug=ON";
-export const define: Record<string, string> = {
-  "process.env.NODE_ENV": JSON.stringify(debug ? "development" : "production"),
-  "IS_BUN_DEVELOPMENT": String(debug),
+export interface Target {
+  debug: boolean;
+  /** As `process.platform` and `process.arch` have them. */
+  platform: string;
+  arch: string;
+}
 
-  "process.platform": JSON.stringify(Bun.env.TARGET_PLATFORM ?? process.platform),
-  "process.arch": JSON.stringify(Bun.env.TARGET_ARCH ?? process.arch),
+const constants = {
+  // `bun compile` replaces the value: false in an executable that refuses code that was not compiled into it.
+  "CAN_LOAD_CODE_AT_RUN_TIME": "true",
+  "CAN_LOAD_ADDONS_AT_RUN_TIME": "true",
+  // `bun compile` replaces the value: false for a program that never names node:cluster.
+  "CAN_BE_CLUSTER_WORKER": "true",
+  // `bun compile` replaces the value: false, but for a test run one of whose tests replaces a built-in function.
+  "CAN_REPLACE_BUILT_INS": "true",
+  // `bun compile` replaces the value: false, but for a test run one of whose tests replaces a built-in function. A name that is added to a prototype leaves it false.
+  "CAN_REPLACE_BUILT_IN_FUNCTIONS": "true",
+  // `bun compile` replaces the value: false for a program that asks `process` only for what Bun gives it.
+  "PROCESS_REACHES_CODE_ON_ITS_PROTOTYPES": "true",
+  // `bun compile` replaces the value: false for a program that cannot tell whether node:events was loaded.
+  "WARNINGS_LOAD_NODE_EVENTS": "true",
+  // `bun compile` replaces the value: false for a program that cannot load node:path, and so cannot have replaced its functions.
+  "CAN_LOAD_NODE_PATH": "true",
+  // `bun compile` replaces the value: true where these files are compiled ahead of time.
+  "IS_COMPILED_AHEAD_OF_TIME": "false",
 };
 
-// ------------------------------ //
+/** What the enums define, by the name without the `$`. */
+export const enumDefines: Record<string, string> = Object.fromEntries(
+  Object.entries(enums).flatMap(([name, keys]) => [
+    [`${name}IdToLabel`, "[" + keys.map(k => `"${k}"`).join(", ") + "]"],
+    [`${name}LabelToId`, "{" + keys.map((k, i) => `"${k}": ${i + 1}`).join(", ") + "}"],
+  ]),
+);
 
-for (const [name, keys] of Object.entries(enums)) {
-  define[`$${name}IdToLabel`] = "[" + keys.map(k => `"${k}"`).join(", ") + "]";
-  define[`$${name}LabelToId`] = "{" + keys.map((k, i) => `"${k}": ${i + 1}`).join(", ") + "}";
-}
-
-for (const name of globalsToPrefix) {
-  define[name] = "__intrinsic__" + name;
-}
-
-for (const key in define) {
-  if (key.startsWith("$")) {
-    define["__intrinsic__" + key.slice(1)] = define[key];
-    delete define[key];
-  }
+/** The bundler's `define`. */
+export function definesFor({ debug, platform, arch }: Target): Record<string, string> {
+  const define: Record<string, string> = {
+    "process.env.NODE_ENV": JSON.stringify(debug ? "development" : "production"),
+    "IS_BUN_DEVELOPMENT": String(debug),
+    ...constants,
+    "process.platform": JSON.stringify(platform),
+    "process.arch": JSON.stringify(arch),
+  };
+  for (const name of globalsToPrefix) define[name] = "__intrinsic__" + name;
+  for (const name of nativeGlobals) define[name] = define["globalThis." + name] = "__intrinsic__natives." + name;
+  for (const name of nativeFunctions) define[name] = "__intrinsic__natives." + name;
+  for (const [name, value] of Object.entries(enumDefines)) define["__intrinsic__" + name] = value;
+  return define;
 }
 
 export interface ReplacementRule {
   from: RegExp;
   to?: string;
   toRaw?: string;
-}
-
-export const function_replacements = [
-  "$debug",
-  "$assert",
-  "$rust",
-  "$newRustFunction",
-  "$cpp",
-  "$newCppFunction",
-  "$isPromiseFulfilled",
-  "$isPromiseRejected",
-  "$isPromisePending",
-  "$bindgenFn",
-];
-const function_regexp = new RegExp(`__intrinsic__(${function_replacements.join("|").replaceAll("$", "")})`);
-
-/** Applies source code replacements as defined in `replacements` */
-export function applyReplacements(src: string, length: number) {
-  let slice = src.slice(0, length);
-  let rest = src.slice(length);
-  slice = slice.replace(/([^a-zA-Z0-9_\$])\$([a-zA-Z0-9_]+\b)/gm, `$1__intrinsic__$2`);
-  for (const replacement of replacements) {
-    slice = slice.replace(
-      replacement.from,
-      replacement.toRaw ?? replacement.to!.replaceAll("$", "__intrinsic__").replaceAll("%", "$"),
-    );
-  }
-  let match;
-  if ((match = slice.match(function_regexp)) && rest.startsWith("(")) {
-    const name = match[1];
-    if (name === "debug") {
-      const innerSlice = sliceSourceCode(rest, true);
-      return [
-        slice.slice(0, match.index) + "(IS_BUN_DEVELOPMENT?$debug_log" + innerSlice.result + ":void 0)",
-        innerSlice.rest,
-        true,
-      ];
-    } else if (name === "assert") {
-      const checkSlice = sliceSourceCode(rest, true, undefined, true);
-      let rest2 = checkSlice.rest;
-      let extraArgs = "";
-      if (checkSlice.result.at(-1) === ",") {
-        const sliced = sliceSourceCode("(" + rest2.slice(1), true, undefined, false);
-        extraArgs = ", " + sliced.result.slice(1, -1);
-        rest2 = sliced.rest;
-      }
-      return [
-        slice.slice(0, match.index) +
-          "!(IS_BUN_DEVELOPMENT?$assert(" +
-          checkSlice.result.slice(1, -1) +
-          "," +
-          JSON.stringify(
-            checkSlice.result
-              .slice(1, -1)
-              .replace(/__intrinsic__/g, "$")
-              .trim(),
-          ) +
-          extraArgs +
-          "):void 0)",
-        rest2,
-        true,
-      ];
-    } else if (["rust", "cpp", "newRustFunction", "newCppFunction"].includes(name)) {
-      const kind = name.includes("ust") ? "rust" : "cpp";
-      const is_create_fn = name.startsWith("new");
-
-      const inner = sliceSourceCode(rest, true);
-      let args;
-      try {
-        const str =
-          "[" +
-          inner.result
-            .slice(1, -1)
-            .replaceAll("'", '"')
-            .replace(/,[\s\n]*$/s, "") +
-          "]";
-        args = JSON.parse(str);
-      } catch {
-        throw new Error(`Call is not known at bundle-time: '$${name}${inner.result}'`);
-      }
-      if (
-        args.length != (is_create_fn ? 3 : 2) ||
-        typeof args[0] !== "string" ||
-        typeof args[1] !== "string" ||
-        (is_create_fn && typeof args[2] !== "number")
-      ) {
-        if (is_create_fn) {
-          throw new Error(`$${name} takes three arguments, but got '$${name}${inner.result}'`);
-        } else {
-          throw new Error(`$${name} takes two string arguments, but got '$${name}${inner.result}'`);
-        }
-      }
-
-      const id = registerNativeCall(kind, args[0], args[1], is_create_fn ? args[2] : null);
-
-      return [slice.slice(0, match.index) + "__intrinsic__lazy(" + id + ")", inner.rest, true];
-    } else if (name === "isPromiseFulfilled" || name === "isPromiseRejected" || name === "isPromisePending") {
-      const inner = sliceSourceCode(rest, true);
-      // JSC::JSPromise::Status: Pending = 0, Fulfilled = 1, Rejected = 2.
-      const status = name === "isPromisePending" ? 0 : name === "isPromiseFulfilled" ? 1 : 2;
-      let args;
-      if (debug) {
-        // use a property on @lazy as a temporary holder for the expression. only in debug!
-        args = `($assert(__intrinsic__isPromise(__intrinsic__lazy.temp=${inner.result.slice(0, -1)}))),__intrinsic__peekPromiseStatus(__intrinsic__lazy.temp) === (__intrinsic__lazy.temp = undefined, ${status}))`;
-      } else {
-        args = `(__intrinsic__peekPromiseStatus${inner.result} === ${status})`;
-      }
-      return [slice.slice(0, match.index) + args, inner.rest, true];
-    } else if (name === "bindgenFn") {
-      const inner = sliceSourceCode(rest, true);
-      let args;
-      try {
-        const str =
-          "[" +
-          inner.result
-            .slice(1, -1)
-            .replaceAll("'", '"')
-            .replace(/,[\s\n]*$/s, "") +
-          "]";
-        args = JSON.parse(str);
-      } catch {
-        throw new Error(`Call is not known at bundle-time: '$${name}${inner.result}'`);
-      }
-      if (args.length != 2 || typeof args[0] !== "string" || typeof args[1] !== "string") {
-        throw new Error(`$${name} takes two string arguments, but got '$${name}${inner.result}'`);
-      }
-
-      const id = registerNativeCall("bind", args[0], args[1], null);
-
-      return [slice.slice(0, match.index) + "__intrinsic__lazy(" + id + ")", inner.rest, true];
-    } else {
-      throw new Error("Unknown preprocessor macro " + name);
-    }
-  }
-  return [slice, rest, false];
 }
 
 /** Applies source code replacements as defined in `globalReplacements` */

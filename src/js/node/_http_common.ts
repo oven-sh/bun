@@ -2,8 +2,82 @@
 // https://github.com/nodejs/node/blob/v26.3.0/lib/_http_common.js
 const { checkIsHttpToken } = require("internal/validators");
 const FreeList = require("internal/freelist");
-const { methods, allMethods, HTTPParser } = process.binding("http_parser");
+const { drainMicrotasks } = require("internal/http");
+interface HTTPParserError extends Error {
+  bytesParsed: number;
+  code: string;
+  reason: string;
+}
+
+interface HTTPParser {
+  _headers: string[];
+  _url: string;
+  socket: import("node:stream").Duplex | null;
+  incoming: import("node:http").IncomingMessage | null;
+  outgoing: import("node:http").ClientRequest | null;
+  maxHeaderPairs: number;
+  _consumed: boolean;
+  onIncoming: ((incoming: import("node:http").IncomingMessage, shouldKeepAlive: boolean) => number) | null;
+  joinDuplicateHeaders: boolean | null;
+  [callback: number]: Function | null;
+  close(): void;
+  free(): void;
+  remove(): void;
+  execute(data: ArrayBufferView): number | HTTPParserError | undefined;
+  finish(): HTTPParserError | undefined;
+  initialize(
+    type: number,
+    resource: object,
+    maxHeaderSize?: number,
+    lenientFlags?: number,
+    connections?: object | null,
+  ): void;
+  pause(): void;
+  resume(): void;
+  consume(handle: object): void;
+  unconsume(): void;
+  getCurrentBuffer(): Buffer | undefined;
+  duration(): number | undefined;
+  headersCompleted(): boolean | undefined;
+}
+
+interface HTTPParserConstructor {
+  new (): HTTPParser;
+  readonly prototype: HTTPParser;
+  readonly REQUEST: number;
+  readonly RESPONSE: number;
+  readonly kOnMessageBegin: number;
+  readonly kOnHeaders: number;
+  readonly kOnHeadersComplete: number;
+  readonly kOnBody: number;
+  readonly kOnMessageComplete: number;
+  readonly kOnExecute: number;
+  readonly kOnTimeout: number;
+  readonly kLenientNone: number;
+  readonly kLenientHeaders: number;
+  readonly kLenientChunkedLength: number;
+  readonly kLenientKeepAlive: number;
+  readonly kLenientTransferEncoding: number;
+  readonly kLenientVersion: number;
+  readonly kLenientDataAfterClose: number;
+  readonly kLenientOptionalLFAfterCR: number;
+  readonly kLenientOptionalCRLFAfterChunk: number;
+  readonly kLenientOptionalCRBeforeLF: number;
+  readonly kLenientSpacesAfterChunkSize: number;
+  readonly kLenientHeaderValueRelaxed: number;
+  readonly kLenientAll: number;
+}
+
+interface HTTPParserBinding {
+  methods: readonly string[];
+  allMethods: readonly string[];
+  HTTPParser: HTTPParserConstructor;
+  ConnectionsList: unknown;
+}
+
+const { methods, allMethods, HTTPParser } = process.binding("http_parser") as HTTPParserBinding;
 const incoming = require("node:_http_incoming");
+const { kHeaderSource } = require("internal/http");
 
 const { IncomingMessage, readStart, readStop } = incoming;
 
@@ -49,7 +123,7 @@ const validateHeaderValue = (name, value) => {
 
 // Node's `getOptionValue('--insecure-http-parser')`. The flag is fixed during
 // CLI parsing, so reading it once here is equivalent.
-const insecureHTTPParser = $newRustFunction("node_http_binding.rs", "getInsecureHTTPParser", 0)();
+const insecureHTTPParser = $bindgen("node_http_binding.bind.ts", "insecureHTTPParser");
 
 const kIncomingMessage = Symbol("IncomingMessage");
 const kSkipPendingData = Symbol("SkipPendingData");
@@ -68,6 +142,13 @@ const MAX_HEADER_PAIRS = 2000;
 // across multiple TCP packets or too large to be
 // processed in a single run. This method is also
 // called to process trailing HTTP headers.
+// Node makes kOnHeaders and kOnBody with MakeCallback(), which runs the ticks and microtasks when the read came from the handle. Its other callbacks skip them.
+function runTaskQueues(parser) {
+  // What the socket held did not come from the handle. A tick could hand the parser the rest of it, or the end, in the middle of this read.
+  const socket = parser.socket;
+  if (parser._consumed && socket.readableLength === 0 && !socket._readableState.ended) drainMicrotasks();
+}
+
 function parserOnHeaders(headers, url) {
   // Once we exceeded headers limit - stop collecting them
   const capacity = this.maxHeaderPairs - this._headers.length;
@@ -77,6 +158,7 @@ function parserOnHeaders(headers, url) {
     this._headers.push(...headers.slice(0, capacity));
   }
   this._url += url;
+  runTaskQueues(this);
 }
 
 // `headers` and `url` are set only if .onHeaders() has not been called for
@@ -111,6 +193,7 @@ function parserOnHeadersComplete(
   const ParserIncomingMessage = socket?.server?.[kIncomingMessage] || IncomingMessage;
 
   const incoming = (parser.incoming = new ParserIncomingMessage(socket));
+  incoming[kHeaderSource] = null;
   incoming.httpVersionMajor = versionMajor;
   incoming.httpVersionMinor = versionMinor;
   incoming.httpVersion = `${versionMajor}.${versionMinor}`;
@@ -142,13 +225,12 @@ function parserOnBody(b) {
   const stream = this.incoming;
 
   // If the stream has already been removed, then drop it.
-  if (stream === null || stream[kSkipPendingData]) return;
-
-  // Pretend this was the result of a stream._read call.
-  if (!stream._dumped) {
+  if (stream !== null && !stream[kSkipPendingData] && !stream._dumped && !stream.destroyed) {
+    // Pretend this was the result of a stream._read call.
     const ret = stream.push(b);
     if (!ret) readStop(this.socket);
   }
+  runTaskQueues(this);
 }
 
 function parserOnMessageComplete() {
@@ -165,6 +247,10 @@ function parserOnMessageComplete() {
       parser._headers = [];
       parser._url = "";
     }
+
+    // JS feeds this parser, so user frames can be on the stack and no queue has run. A read that the 'request' listener scheduled counts as begun.
+    const state = stream._readableState;
+    if (!parser._consumed && (state.resumeScheduled || state.readableListening)) stream._consuming = true;
 
     // For emit end event
     stream.push(null);
@@ -285,4 +371,5 @@ export default {
   isLenient,
   calculateLenientFlags,
   prepareError,
+  MAX_HEADER_PAIRS,
 };

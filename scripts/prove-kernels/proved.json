@@ -1,0 +1,72 @@
+{
+  "brotli_encoder": {
+    "src/highway/brotli.rs": "ed1442c35d42d7c3",
+    "src/jsc/bindings/highway_brotli.cpp": "07660766ba7aba22"
+  },
+  "brotli_quick": {
+    "src/highway/brotli_quick.rs": "8f320127b4d58ab0",
+    "src/jsc/bindings/highway_brotli_quick.cpp": "7b34c52375fb8402"
+  },
+  "brotli_(commands|enter|lengths|lists|machine|panics|rfc|trees|window|wrappers)": {
+    "src/highway/brotli_decoder.rs": "f8e3049345d2f13d",
+    "src/highway/brotli_decoder_arm64.s": "a56afe3da1967189",
+    "src/highway/brotli_decoder_x64.s": "9aedd3fb61de4f85",
+    "src/highway/brotli_lengths_x64.s": "a14a35e46becdc91"
+  },
+  "brotli_(panics|trees|window)": {
+    "src/brotli/context.rs": "090496d34f8dc712",
+    "src/brotli/decoder/bit_reader.rs": "2d4366355785705e",
+    "src/brotli/decoder/commands.rs": "b2dfaf80bff23751",
+    "src/brotli/decoder/commands/lanes.rs": "5c2a20b8e951443d",
+    "src/brotli/decoder/commands/portable.rs": "dce3531b68187f81",
+    "src/brotli/decoder/context_map.rs": "ab8ba9867bcae9d7",
+    "src/brotli/decoder/huffman.rs": "febd6dd8b097a3ec",
+    "src/brotli/decoder/mod.rs": "8a50bee9ac4934b6",
+    "src/brotli/decoder/prefix_code.rs": "2ad21e0b237c07bc",
+    "src/brotli/decoder/ring_buffer.rs": "bd34f873c5f2e655",
+    "src/brotli/dictionary.rs": "ff9bc12af1d324a5",
+    "src/brotli/error.rs": "463d775aa9fbd1fa",
+    "src/brotli/format.rs": "6333b3ffa37ee04c",
+    "src/brotli/memory.rs": "be43db3421163782",
+    "src/brotli/streaming.rs": "30c6c3511de66f4b",
+    "src/brotli/transform.rs": "49a34d5d2d9def1d"
+  },
+  "checksums": {
+    "src/highway/checksums.rs": "607a8f6898a67b24",
+    "src/jsc/bindings/highway_checksums.cpp": "75f616e0ada4ca5a"
+  },
+  "deflate\\w*": {
+    "src/highway/deflate.rs": "1dd25cea4a78b7b5",
+    "src/jsc/bindings/highway_deflate.cpp": "55b1ff3f66cf38eb"
+  },
+  "inflate\\w*": {
+    "src/highway/inflate.rs": "a32a1ba01de6526c",
+    "src/jsc/bindings/highway_inflate.cpp": "7807191ec244ad42"
+  },
+  "inflate|zlib": {
+    "src/highway/zlib.rs": "bcb29d7368f1aa09",
+    "src/jsc/bindings/highway_zlib.cpp": "63367f9d23bf4e32"
+  },
+  "zstd_encoder": {
+    "src/highway/zstd.rs": "51a471ce9cdc64d3",
+    "src/jsc/bindings/highway_zstd.cpp": "95db35b3737161ca"
+  },
+  "zstd_(encoder|search)": {
+    "src/highway/zstd_stages.rs": "066111e58fe5002e",
+    "src/jsc/bindings/highway_zstd_stages.cpp": "3ddaf84e45b7b604"
+  },
+  "zstd_ladder": {
+    "src/highway/zstd_ladder.rs": "c7b7ef9495138c38",
+    "src/jsc/bindings/highway_zstd_ladder.cpp": "1b5791129492cd4f"
+  },
+  "zstd_(checksum|literals|rfc|rust|sequences)\\w*": {
+    "src/highway/unzstd/checksum.rs": "c73d0a2083d013f7",
+    "src/highway/unzstd/literals.rs": "16603d39feba1bb2",
+    "src/highway/unzstd/mod.rs": "1e4b2afd57edf50a",
+    "src/highway/unzstd/sequences/aarch64.rs": "0c93cb3c50a6f036",
+    "src/highway/unzstd/sequences/mod.rs": "eb6610dd261c7d7b",
+    "src/highway/unzstd/sequences/tables.rs": "58a8d4ab1665e9f4",
+    "src/highway/unzstd/sequences/x86_64.rs": "89a66f2bc6b470c3",
+    "src/zstd/decoder/format.rs": "e23a1c7cda22b32c"
+  }
+}

@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/node/net.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 fb7c59ef7afcfd8692dff36360259c3b6e093bf5127d0b3fca8da71f0566954c.
+// Written against that file with the SHA-256 809c46ef2c30b3045d805142e7ea86a43e0949820598cfb115b6271184ef74c6.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // Hardcoded module "node:net"
@@ -65,8 +65,11 @@ const kUpgradeClientTLS: typeof netSymbols.kUpgradeClientTLS = netSymbols.kUpgra
 const kVerifyError: typeof netSymbols.kVerifyError = netSymbols.kVerifyError;
 const { addServerAbortSignalOption } = require("internal/net/server_abort_signal");
 const AsyncContextFrame = require("internal/async_context_frame");
-if (USES_THREADS)
-  require("internal/threads").definePerThread(readInProgress, () => ({ socket: undefined, chunk: undefined }));
+if (USES_THREADS) {
+  const nothing = () => undefined;
+  Object.$defineProperty(readInProgress, "socket", require("internal/threads").perThread(nothing));
+  Object.$defineProperty(readInProgress, "chunk", require("internal/threads").perThread(nothing));
+}
 
 type SocketHandle = $Node.SocketHandle<$Node.Socket>;
 type ListenerHandle = $Node.ListenerHandle;

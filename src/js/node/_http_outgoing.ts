@@ -429,6 +429,7 @@ OutgoingMessage.prototype.setTimeout = function setTimeout(msecs, callback) {
 // any messages, before ever calling this.  In that case, just skip
 // it, since something else is destroying this connection anyway.
 OutgoingMessage.prototype.destroy = function destroy(error) {
+  if (USES_THREADS) require("internal/threads").checkOwner(this, "An HTTP message");
   if (this.destroyed) {
     return this;
   }
@@ -934,6 +935,7 @@ ObjectDefineProperty(OutgoingMessage.prototype, "writableNeedDrain", {
 
 const crlf_buf = Buffer.from("\r\n");
 OutgoingMessage.prototype.write = function write(chunk, encoding, callback) {
+  if (USES_THREADS) require("internal/threads").checkOwner(this, "An HTTP message");
   if (typeof encoding === "function") {
     callback = encoding;
     encoding = null;
@@ -1130,6 +1132,7 @@ function onFinish(outmsg, err?) {
 }
 
 OutgoingMessage.prototype.end = function end(chunk, encoding, callback) {
+  if (USES_THREADS) require("internal/threads").checkOwner(this, "An HTTP message");
   if (typeof chunk === "function") {
     callback = chunk;
     chunk = null;
@@ -1286,6 +1289,7 @@ OutgoingMessage.prototype._flushOutput = function _flushOutput(socket) {
 };
 
 OutgoingMessage.prototype.flushHeaders = function flushHeaders() {
+  if (USES_THREADS) require("internal/threads").checkOwner(this, "An HTTP message");
   if (!this._header) {
     this._implicitHeader();
   }

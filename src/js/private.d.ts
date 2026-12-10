@@ -1461,6 +1461,7 @@ interface $BunModules {
   "internal/serialization_buffers": $ModuleValue<typeof import("./internal/serialization_buffers")>;
   "internal/serve_cli": $ModuleValue<typeof import("./internal/serve_cli")>;
   "internal/shared": $ModuleValue<typeof import("./internal/shared")>;
+  "internal/shared_events": $ModuleValue<typeof import("./internal/shared_events")>;
   "internal/sql/errors": $ModuleValue<typeof import("./internal/sql/errors")>;
   "internal/sql/mysql": $ModuleValue<typeof import("./internal/sql/mysql")>;
   "internal/sql/options": $ModuleValue<typeof import("./internal/sql/options")>;

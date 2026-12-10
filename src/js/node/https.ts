@@ -410,7 +410,12 @@ function Agent(options): void {
     map: {},
     list: [],
   };
-  if (USES_THREADS) require("internal/threads").definePerThread(this, () => ({ _sessionCache: { map: {}, list: [] } }));
+  if (USES_THREADS)
+    Object.$defineProperty(
+      this,
+      "_sessionCache",
+      require("internal/threads").perThread(() => ({ map: {}, list: [] })),
+    );
 }
 $toClass(Agent, "Agent", http.Agent);
 Agent.prototype.createConnection = createConnection;

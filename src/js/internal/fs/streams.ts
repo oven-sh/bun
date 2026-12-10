@@ -238,6 +238,9 @@ function ReadStream(this: FSStream, path, options): void {
   // such as highWaterMark and signal, and a throw there leaks the fd, as in Node.
   if (windowsHandle != null) this.fd = windowsHandleToFd(windowsHandle);
 
+  // That would take a tick of this thread, and another may be the one that reads process.stdin.
+  if (USES_THREADS && this.fd === 0 && this._construct === streamConstruct) this._construct = undefined;
+
   Readable.$call(this, options);
   return this as unknown as void;
 }

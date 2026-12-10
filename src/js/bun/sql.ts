@@ -641,6 +641,7 @@ function inCallerContext<Rest extends unknown[]>(
 }
 
 function begin(this: Client | Scope, distributed: boolean, optionsOrFn: unknown, fn?: unknown) {
+  if (USES_THREADS) require("internal/threads").checkOwner(this.pool, "An SQL client");
   const pool = this.pool;
   const reservation = this instanceof Scope ? this : null;
   if (reservation !== null ? !reservation.accepting : pool.closed) {
@@ -703,6 +704,7 @@ function beginInsideTransaction(this: Scope, method: string) {
 
 /// savepoint(fn), savepoint(name, fn), and the untyped savepoint(fn, name).
 function savepoint(this: Scope, nameOrFn: unknown, fnOrName?: unknown) {
+  if (USES_THREADS) require("internal/threads").checkOwner(this.pool, "An SQL client");
   let name: unknown;
   let callback: unknown;
   if ($isCallable(fnOrName)) {
@@ -746,6 +748,7 @@ function savepoint(this: Scope, nameOrFn: unknown, fnOrName?: unknown) {
 }
 
 async function closeTransaction(this: Scope, options?: CloseOptions) {
+  if (USES_THREADS) require("internal/threads").checkOwner(this.pool, "An SQL client");
   const grace = closeTimeoutMs(options) ?? 0;
   if (this.connection === null) {
     return;
@@ -781,6 +784,7 @@ function releaseDropped(scope: Scope) {
 
 /// Does not wait for the hand-back: the caller can be the callback of a transaction that it waits for.
 function release(this: Scope) {
+  if (USES_THREADS) require("internal/threads").checkOwner(this.pool, "An SQL client");
   if (this.accepting) {
     this.accepting = false;
     if (isIdle(this)) {
@@ -807,6 +811,7 @@ async function endReservation(scope: Scope, grace: number) {
 }
 
 async function closeReservation(this: Scope, options?: CloseOptions) {
+  if (USES_THREADS) require("internal/threads").checkOwner(this.pool, "An SQL client");
   const grace = closeTimeoutMs(options) ?? 0;
   if (this.accepting) {
     this.accepting = false;
@@ -844,6 +849,7 @@ function onReserveAbort(this: PendingReservation) {
 }
 
 function reserve(this: Client, options?: { signal?: AbortSignal }) {
+  if (USES_THREADS) require("internal/threads").checkOwner(this.pool, "An SQL client");
   const pool = this.pool;
   if (pool.closed) {
     return Promise.$reject(pool.connectionClosedError());
@@ -906,6 +912,7 @@ function listenUnsupported() {
 }
 
 async function listen(this: Client, channel: unknown, onnotify: unknown, onlisten: unknown) {
+  if (USES_THREADS) require("internal/threads").checkOwner(this.pool, "An SQL client");
   validateChannel(channel);
   validateCallback("onnotify", onnotify, false);
   validateCallback("onlisten", onlisten, true);
@@ -965,6 +972,7 @@ function onClientConnected(
 }
 
 function connectClient(this: Client, handle: Bun.SQL) {
+  if (USES_THREADS) require("internal/threads").checkOwner(this.pool, "An SQL client");
   const pool = this.pool;
   if (pool.closed) {
     return Promise.$reject(pool.connectionClosedError());
@@ -982,14 +990,17 @@ function connectScope(this: Scope, handle: Bun.SQL) {
 }
 
 async function closeClient(this: Client, options?: CloseOptions) {
+  if (USES_THREADS) require("internal/threads").checkOwner(this.pool, "An SQL client");
   await this.pool.close(options);
 }
 
 function flushClient(this: Client) {
+  if (USES_THREADS) require("internal/threads").checkOwner(this.pool, "An SQL client");
   return this.pool.flush();
 }
 
 function flushScope(this: Scope) {
+  if (USES_THREADS) require("internal/threads").checkOwner(this.pool, "An SQL client");
   const connection = this.connection;
   if (connection === null) {
     throw this.pool.connectionClosedError();

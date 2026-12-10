@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/node/_http_agent.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 d8fb50ec57cc754479481c6d6dbf69bde899d5eba4e799d5a8313a611bf830ab.
+// Written against that file with the SHA-256 c625978eb2ce10a80a746181d295ed9a18e93b7af7f0d7ab90527bcb5041f54b.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // This is a port of Node.js's lib/_http_agent.js
@@ -118,13 +118,17 @@ declare global {
 }
 
 // A socket belongs to the thread that connected it.
-function newPool() {
-  return {
-    requests: { __proto__: null },
-    sockets: { __proto__: null },
-    freeSockets: { __proto__: null },
-    totalSocketCount: 0,
-  };
+function giveEachThreadItsOwnPool(agent: object) {
+  const { perThread } = require("internal/threads");
+  const newTable = () => ({ __proto__: null });
+  Object.$defineProperty(agent, "requests", perThread(newTable));
+  Object.$defineProperty(agent, "sockets", perThread(newTable));
+  Object.$defineProperty(agent, "freeSockets", perThread(newTable));
+  Object.$defineProperty(
+    agent,
+    "totalSocketCount",
+    perThread(() => 0),
+  );
 }
 
 function Agent(this: $Node.Agent, options?: $Node.AgentOptions): void {
@@ -154,7 +158,7 @@ function Agent(this: $Node.Agent, options?: $Node.AgentOptions): void {
   this.scheduling = this.options.scheduling || "lifo";
   this.maxTotalSockets = this.options.maxTotalSockets!;
   this.totalSocketCount = 0;
-  if (USES_THREADS) require("internal/threads").definePerThread(this, newPool);
+  if (USES_THREADS) giveEachThreadItsOwnPool(this);
 
   this.agentKeepAliveTimeoutBuffer =
     typeof this.options.agentKeepAliveTimeoutBuffer === "number" &&

@@ -87,7 +87,7 @@ export function getStdioWriteStream(
     };
   }
 
-  if (USES_THREADS) require("internal/process/shared_stdio").serializeListenerChanges(stream);
+  if (USES_THREADS) require("internal/threads").exemptFromOwnerCheck(stream);
 
   stream._isStdio = true;
   stream.fd = fd;
@@ -181,6 +181,7 @@ export function getStdinStream(
 
   const ReadStream = isTTY ? require("node:tty").ReadStream : require("node:fs").ReadStream;
   const stream = new ReadStream(null, { fd, autoClose: false });
+  if (USES_THREADS) require("internal/threads").exemptFromOwnerCheck(stream);
 
   const originalOn = stream.on;
 

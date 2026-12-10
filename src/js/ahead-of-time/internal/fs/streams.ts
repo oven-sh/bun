@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/internal/fs/streams.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 e909f6701eb601b22ba6c81ef7d100acfceccac5121521f34ad1c8b0e27af83a.
+// Written against that file with the SHA-256 c18a1f757ec34cf602b5e91e4ba8bd35da8d0eb4523f26164d49a09883b163a8.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // fs.ReadStream and fs.WriteStream are lazily loaded to avoid importing 'node:stream' until required

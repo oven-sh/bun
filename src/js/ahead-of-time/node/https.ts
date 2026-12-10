@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/node/https.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 eeee8f1149c2fa20ba9ddcbb1ca77ec48e60481cf9f2681215d4ca888fa305cf.
+// Written against that file with the SHA-256 d62c8ceb89342c7e07a54b885b01dd12b942a17b39e3a7178359623b6db059ef.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // Hardcoded module "node:https"
@@ -414,7 +414,12 @@ function Agent(options): void {
     map: {},
     list: [],
   };
-  if (USES_THREADS) require("internal/threads").definePerThread(this, () => ({ _sessionCache: { map: {}, list: [] } }));
+  if (USES_THREADS)
+    Object.$defineProperty(
+      this,
+      "_sessionCache",
+      require("internal/threads").perThread(() => ({ map: {}, list: [] })),
+    );
 }
 $toClass(Agent, "Agent", http.Agent);
 Agent.prototype.createConnection = createConnection;

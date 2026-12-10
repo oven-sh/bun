@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/node/_http_outgoing.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 94875a195dac4a98249b006a5282ef04d1fc70aa9a3fc2ce2f06f256c4a001ac.
+// Written against that file with the SHA-256 6922ef4fd4edfc21972c423a52a7c89928328418d2d2b5145b96970768208ca3.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // Hardcoded module "node:_http_outgoing"
@@ -585,6 +585,7 @@ OutgoingMessage.prototype.setTimeout = function setTimeout(
 // any messages, before ever calling this.  In that case, just skip
 // it, since something else is destroying this connection anyway.
 OutgoingMessage.prototype.destroy = function destroy(this: $Node.OutgoingMessage, error?: Error | null) {
+  if (USES_THREADS) require("internal/threads").checkOwner(this, "An HTTP message");
   if (this.destroyed) {
     return this;
   }
@@ -2022,6 +2023,7 @@ OutgoingMessage.prototype.write = function write(
   encoding?: string | null | $Node.HttpWriteCallback,
   callback?: $Node.HttpWriteCallback | null,
 ) {
+  if (USES_THREADS) require("internal/threads").checkOwner(this, "An HTTP message");
   if (typeof encoding === "function") {
     callback = encoding;
     encoding = null;
@@ -2238,6 +2240,7 @@ OutgoingMessage.prototype.end = function end(
   encoding?: string | null | $Node.HttpWriteCallback,
   callback?: $Node.HttpWriteCallback | null,
 ) {
+  if (USES_THREADS) require("internal/threads").checkOwner(this, "An HTTP message");
   if (typeof chunk === "function") {
     callback = chunk;
     chunk = null;
@@ -2394,6 +2397,7 @@ OutgoingMessage.prototype._flushOutput = function _flushOutput(this: $Node.Outgo
 };
 
 OutgoingMessage.prototype.flushHeaders = function flushHeaders(this: $Node.OutgoingMessage) {
+  if (USES_THREADS) require("internal/threads").checkOwner(this, "An HTTP message");
   if (!this._header) {
     this._implicitHeader();
   }

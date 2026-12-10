@@ -524,6 +524,7 @@ ClientRequest.prototype.abort = function abort() {
 };
 
 ClientRequest.prototype.destroy = function destroy(err) {
+  if (USES_THREADS) require("internal/threads").checkOwner(this, "An HTTP message");
   if (this.destroyed) {
     return this;
   }

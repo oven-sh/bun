@@ -654,6 +654,9 @@ function getCallSites(frameCount = 10, options) {
   // Using kDefaultMaxCallStackSizeToCapture as reference
   validateInteger(frameCount, "frameCount", 1, 200);
 
+  if (USES_THREADS)
+    return prepareCallSites(undefined, require("internal/threads").captureCallSites(frameCount, getCallSites));
+
   // Capture with our own prepareStackTrace so a user-installed
   // Error.prepareStackTrace is never invoked, and so Error.stackTraceLimit
   // does not influence the number of frames returned.

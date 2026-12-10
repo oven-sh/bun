@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/internal/process/next_tick_queue.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 fa0ef880603e7b1f2c1eaf3eeda7ef57067771e67b89798068325703449c7f1d.
+// Written against that file with the SHA-256 5140c620becce9e8bbae42ae28fe6ba550a8a799e44221288f0f6c3d3c6dd6bf.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // process.nextTick, and what a built-in module calls in its place.
@@ -30,7 +30,7 @@ let startRing!: () => void;
 let isSetUp = false;
 // The main thread has one for good, and no other thread touches the ring. A constant of the module is read without a look at the global object.
 const asyncContext: typeof $asyncContext = USES_THREADS
-  ? $newCppFunction("JSNextTickQueue.cpp", "jsFunctionAsyncContextOfMainThread", 0)()
+  ? $newCppFunction("InternalThreads.cpp", "jsFunctionAsyncContextOfMainThread", 0)()
   : $asyncContext;
 
 function setUp(): void {

@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/node/_http_server.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 3e5e4cd522f037a0328ead7fef2ca2d36de55a9416952b11b4ee3478b9e9a8c5.
+// Written against that file with the SHA-256 ae9026cb9a8683b9f546267920f212fb48d554d3dd6e9e8c8d6eaf1c5f012886.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // Hardcoded module "node:_http_server"
@@ -5621,6 +5621,7 @@ ServerResponse.prototype.end = function (
   encoding?: string | null | $Node.HttpWriteCallback,
   callback?: $Node.HttpWriteCallback | null,
 ) {
+  if (USES_THREADS) require("internal/threads").checkOwner(this, "An HTTP message");
   const exchange = this.$exchange;
   // The short road is for a response as its class made it: no field of it has become an accessor, so what is read off it below runs no code of the program.
   if (
@@ -5858,6 +5859,7 @@ ServerResponse.prototype.write = function (
   encoding?: string | null | $Node.HttpWriteCallback,
   callback?: $Node.HttpWriteCallback | null,
 ) {
+  if (USES_THREADS) require("internal/threads").checkOwner(this, "An HTTP message");
   const exchange = this.$exchange;
   if (
     exchange === undefined ||
@@ -6301,6 +6303,7 @@ ServerResponse.prototype.assignSocket = function (this: $Node.ServerResponse, so
 };
 
 ServerResponse.prototype.destroy = function (this: $Node.ServerResponse, err?: Error | null) {
+  if (USES_THREADS) require("internal/threads").checkOwner(this, "An HTTP message");
   if (this.destroyed) return this;
   const handle = this[kHandle];
   this.destroyed = true;
@@ -6362,6 +6365,7 @@ function emitResponseFinishedThenClose(res: $Node.ServerResponse, callback: $Nod
 }
 
 ServerResponse.prototype.flushHeaders = function (this: $Node.ServerResponse) {
+  if (USES_THREADS) require("internal/threads").checkOwner(this, "An HTTP message");
   const exchange = this.$exchange;
   if (exchange === undefined || exchange.response !== this) spillStateReachedThrough(this);
   const handle = this[kHandle];

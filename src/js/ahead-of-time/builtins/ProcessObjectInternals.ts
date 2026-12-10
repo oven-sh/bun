@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/builtins/ProcessObjectInternals.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 35981534291060b28d321bb48fac979910556b8178f024b59fa5b1c9aefd2485.
+// Written against that file with the SHA-256 36e7af127a115f477f690bffaa1890d5824466f0d4ccb2768bd8142ead20adbd.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 /*
@@ -111,7 +111,7 @@ export function getStdioWriteStream(
     };
   }
 
-  if (USES_THREADS) require("internal/process/shared_stdio").serializeListenerChanges(stream);
+  if (USES_THREADS) require("internal/threads").exemptFromOwnerCheck(stream);
 
   stream._isStdio = true;
   stream.fd = fd;
@@ -200,6 +200,7 @@ export function getStdinStream(process: NodeJS.Process, fd: number, isTTY: boole
 
   const ReadStream = isTTY ? require("node:tty").ReadStream : require("node:fs").ReadStream;
   const stream: StdinStream = new ReadStream(null, { fd, autoClose: false });
+  if (USES_THREADS) require("internal/threads").exemptFromOwnerCheck(stream);
 
   const originalOn = stream.on;
 

@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/node/_http_client.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 a33bf2015780ba464bfd43e8e1b8708cddc5c5795a4e1db55f3504abd7df0d04.
+// Written against that file with the SHA-256 b3393eb0a15d1bff291f4ac1d7e79a821e4b9965b5f95710a43cfb95cbcb5d45.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // Hardcoded module "node:_http_client"
@@ -643,6 +643,7 @@ ClientRequest.prototype.abort = function abort(this: $Node.ClientRequest) {
 };
 
 ClientRequest.prototype.destroy = function destroy(this: $Node.ClientRequest, err?: Error | null) {
+  if (USES_THREADS) require("internal/threads").checkOwner(this, "An HTTP message");
   if (this.destroyed) {
     return this;
   }

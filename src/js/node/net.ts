@@ -63,8 +63,11 @@ const {
 } = require("internal/net/symbols");
 const { addServerAbortSignalOption } = require("internal/net/server_abort_signal");
 const AsyncContextFrame = require("internal/async_context_frame");
-if (USES_THREADS)
-  require("internal/threads").definePerThread(readInProgress, () => ({ socket: undefined, chunk: undefined }));
+if (USES_THREADS) {
+  const nothing = () => undefined;
+  Object.$defineProperty(readInProgress, "socket", require("internal/threads").perThread(nothing));
+  Object.$defineProperty(readInProgress, "chunk", require("internal/threads").perThread(nothing));
+}
 
 type SocketHandle = Socket<SocketInstance> & {
   setTypeOfService?(tos: number): number | undefined;

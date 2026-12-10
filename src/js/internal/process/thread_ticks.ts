@@ -1,5 +1,5 @@
 // process.nextTick on a thread of `new Thread()`. The ring of internal/process/tick_ring is the main thread's alone.
-const { tickQueueOfSpawnedThread, ofThread } = require("internal/threads");
+const { spawnedThread } = require("internal/threads");
 const asyncHooksTick = require("internal/async_hooks_tick");
 
 type TickCallback = import("./tick_ring").TickCallback;
@@ -10,25 +10,20 @@ interface QueuedTick {
   next: QueuedTick | undefined;
 }
 
-function newTicks(): { first: QueuedTick | undefined; last: QueuedTick | undefined } {
-  $putInternalField(tickQueueOfSpawnedThread(), 2, processTicksAndRejections);
-  return { first: undefined, last: undefined };
-}
-
 // JSNextTickQueue::drain() calls it again after a tick has thrown, and runs the microtasks.
 function processTicksAndRejections(): void {
-  const ticks = ofThread(newTicks);
-  const context = $asyncContext;
-  for (let tick: QueuedTick | undefined; (tick = ticks.first) !== undefined;) {
-    if ((ticks.first = tick.next) === undefined) ticks.last = undefined;
+  const thread = spawnedThread()!;
+  const { asyncContext } = thread;
+  for (let tick: QueuedTick | undefined; (tick = thread.firstTick) !== undefined;) {
+    if ((thread.firstTick = tick.next) === undefined) thread.lastTick = undefined;
     const { callback, args, frame } = tick.shown;
-    const restore = $getInternalField(context, 0);
-    $putInternalField(context, 0, frame);
+    const restore = $getInternalField(asyncContext, 0);
+    $putInternalField(asyncContext, 0, frame);
     if (args === undefined) callback();
     else callback.$apply(undefined, args);
-    $putInternalField(context, 0, restore);
+    $putInternalField(asyncContext, 0, restore);
   }
-  $putInternalField(tickQueueOfSpawnedThread(), 0, 0);
+  $putInternalField(thread.tickQueue, 0, 0);
 }
 
 function runInitHooks(shown: QueuedTick["shown"]): void {
@@ -48,14 +43,21 @@ function runInitHooks(shown: QueuedTick["shown"]): void {
 
 // `process._exiting` stops no tick here: an "exit" listener may join the thread.
 function queueTick(callback: TickCallback, args: unknown[] | undefined): void {
-  const shown = { callback, args, frame: $getInternalField($asyncContext, 0) };
+  const thread = spawnedThread()!;
+  const shown = { callback, args, frame: $getInternalField(thread.asyncContext, 0) };
   if (asyncHooksTick.tickInitHooks.length !== 0) runInitHooks(shown);
   const tick: QueuedTick = { shown, next: undefined };
-  const ticks = ofThread(newTicks);
-  if (ticks.last === undefined) ticks.first = tick;
-  else ticks.last.next = tick;
-  ticks.last = tick;
-  $putInternalField(tickQueueOfSpawnedThread(), 0, 1);
+  const { lastTick } = thread;
+  thread.lastTick = tick;
+  if (lastTick !== undefined) {
+    lastTick.next = tick;
+    return;
+  }
+  thread.firstTick = tick;
+  $putInternalField(thread.tickQueue, 2, processTicksAndRejections);
+  $putInternalField(thread.tickQueue, 0, 1);
 }
+
+export type { QueuedTick };
 
 export default { queueTick };

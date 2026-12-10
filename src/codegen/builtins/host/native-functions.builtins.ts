@@ -35,6 +35,24 @@ const writesToStandardDescriptor = {
   implementation: b.hostCall,
 } satisfies b.FunctionField;
 
+// Which thread runs the code is external state: an `await` can change it.
+const answersAsyncContext = {
+  returns: b.object,
+  capability: "none",
+  uses: { this: [b.returnedFrom(asyncContextCell)] },
+  reads: externalState,
+  implementation: b.hostCall,
+} satisfies b.FunctionField;
+
+const locksOrUnlocks = {
+  args: { object: b.any },
+  returns: b.undefined,
+  capability: "heap",
+  uses: { object: b.inspected },
+  writes: externalState,
+  implementation: b.hostCall,
+} satisfies b.FunctionField;
+
 const listsCertificates = {
   returns: newArrayOf(b.string),
   capability: "heap",
@@ -350,36 +368,39 @@ export default b.declarations(
   }),
   b.static(cpp("BunProcess.cpp", "Process_functionWriteToStandardOutputWithoutSink"), writesToStandardDescriptor),
   b.static(cpp("BunProcess.cpp", "Process_functionWriteToStandardErrorWithoutSink"), writesToStandardDescriptor),
-  b.static(cpp("JSNextTickQueue.cpp", "jsFunctionTickQueueOfSpawnedThread"), {
+  b.static(cpp("InternalThreads.cpp", "jsFunctionTickQueueOfSpawnedThread"), {
     returns: b.union(b.object, b.undefined),
     capability: "heap",
     uses: { this: [b.returnedFrom(tickQueueOfThreadCell)] },
     reads: externalState,
     implementation: b.hostCall,
   }),
-  b.static(cpp("JSNextTickQueue.cpp", "jsFunctionAsyncContextOfMainThread"), {
-    returns: b.object,
+  b.static(cpp("InternalThreads.cpp", "jsFunctionAsyncContextOfMainThread"), answersAsyncContext),
+  b.static(cpp("InternalThreads.cpp", "jsFunctionAsyncContextOfThisThread"), answersAsyncContext),
+  b.static(cpp("InternalThreads.cpp", "jsFunctionIsOnSpawnedThread"), {
+    returns: b.bool,
     capability: "none",
-    uses: { this: [b.returnedFrom(asyncContextCell)] },
+    reads: externalState,
     implementation: b.hostCall,
   }),
-  b.static(cpp("JSNextTickQueue.cpp", "jsFunctionCallExclusively"), {
-    args: { fn: b.any },
-    returns: b.undefined,
+  b.static(cpp("InternalThreads.cpp", "jsFunctionIsOfAnotherThread"), { ...testsKindOfCell, reads: externalState }),
+  b.static(cpp("InternalThreads.cpp", "jsFunctionLockForBuiltinModule"), locksOrUnlocks),
+  b.static(cpp("InternalThreads.cpp", "jsFunctionUnlockForBuiltinModule"), locksOrUnlocks),
+  b.static(cpp("InternalThreads.cpp", "jsFunctionThrowConcurrentAccessError"), {
+    args: { message: b.any },
+    returns: b.never,
+    ...operandCodeOnly,
+    uses: { message: converted },
+    implementation: b.hostCall,
+  }),
+  // The call sites are objects of a class that the table does not have.
+  b.static(cpp("FormatStackTraceForJS.cpp", "jsFunctionCaptureCallSites"), {
+    args: { limit: b.any, below: b.any },
+    returns: newArrayOf(b.instance("Object").unaliased),
     capability: "js",
     throws: true,
-    uses: {
-      fn: [
-        b.called({
-          afterwards: "TouchesOnlyWhatRowNames",
-          times: "Once",
-          this: b.undefined,
-          args: [],
-          result: "Ignored",
-        }),
-      ],
-    },
-    implementation: b.hostCall,
+    uses: { limit: converted, below: b.inspected },
+    implementation: b.generic,
   }),
   // Answers the handle of the native source that the stream holds, if it has one that nothing has read from.
   b.static(cpp("streams/BunStreamConsumers.cpp", "jsFunctionTransferToNativeReadableStream"), {

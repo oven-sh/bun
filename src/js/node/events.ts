@@ -340,8 +340,17 @@ const emitWithRejectionCapture = function emit(type, ...args) {
 
 EventEmitterPrototype.emit = emitWithoutRejectionCapture;
 
+function addListenerAmongThreads(target, type, fn, prepend): void {
+  if (target._events?.newListener !== undefined) target.emit("newListener", type, fn.listener ?? fn);
+  const handlers = require("internal/shared_events").add(target, type, fn, prepend);
+  if (handlers === undefined) return;
+  const m = _getMaxListeners(target);
+  if (m > 0 && handlers.length > m && !handlers.warned) overflowWarning(target, type, handlers);
+}
+
 function _addListener(target, type, fn, prepend) {
   checkListener(fn);
+  if (USES_THREADS) return addListenerAmongThreads(target, type, fn, prepend);
   var events = target._events;
   if (!events) {
     events = target._events = Object.create(null);
@@ -421,6 +430,14 @@ function _onceWrap(target, type, listener) {
   // Named `onceWrapper` so inspect/rawListeners() output tracks node's.
   const wrapped = function onceWrapper() {
     if (!fired) {
+      if (USES_THREADS) {
+        const { lock, unlock } = require("internal/threads");
+        lock(wrapped);
+        const hasFiredMeanwhile = fired;
+        fired = true;
+        unlock(wrapped);
+        if (hasFiredMeanwhile) return;
+      }
       fired = true;
       // Drop closure refs so anything that retains the fired wrapper (a cached
       // rawListeners() result, the COW array emit() is iterating) does not
@@ -456,6 +473,17 @@ EventEmitterPrototype.removeListener = function removeListener(type, listener) {
 
   const events = this._events;
   if (events === undefined) return this;
+
+  if (USES_THREADS) {
+    const removed = require("internal/shared_events").remove(
+      this,
+      type,
+      listener as $Node.Listener,
+      !!this[kShapeMode],
+    );
+    if (removed !== undefined && events.removeListener !== undefined) this.emit("removeListener", type, removed);
+    return this;
+  }
 
   const list = events[type];
   if (list === undefined) return this;
@@ -510,7 +538,9 @@ EventEmitterPrototype.removeAllListeners = function removeAllListeners(type) {
 
   // Not listening for removeListener, no need to emit
   if (events.removeListener === undefined) {
-    if (arguments.length === 0) {
+    if (USES_THREADS) {
+      require("internal/shared_events").removeAll(this, arguments.length === 0, type);
+    } else if (arguments.length === 0) {
       this._events = Object.create(null);
       this._eventsCount = 0;
     } else if (events[type] !== undefined) {
@@ -528,8 +558,12 @@ EventEmitterPrototype.removeAllListeners = function removeAllListeners(type) {
       this.removeAllListeners(key);
     }
     this.removeAllListeners("removeListener");
-    this._events = Object.create(null);
-    this._eventsCount = 0;
+    if (USES_THREADS) {
+      require("internal/shared_events").removeAll(this, true, undefined);
+    } else {
+      this._events = Object.create(null);
+      this._eventsCount = 0;
+    }
     this[kShapeMode] = false;
     return this;
   }
@@ -666,10 +700,13 @@ function on(emitter, event, options = kEmptyObject) {
   let error = null;
   let finished = false;
   let size = 0;
+  const sharedQueue = USES_THREADS ? new (require("internal/shared_events").EventQueue)() : undefined!;
 
   const iterator = Object.setPrototypeOf(
     {
       next() {
+        if (USES_THREADS) return sharedQueue.next(emitter, lowWatermark);
+
         // First, we consume all unread events
         if (size) {
           const value = unconsumedEvents.shift();
@@ -715,7 +752,7 @@ function on(emitter, event, options = kEmptyObject) {
       },
       [kWatermarkData]: {
         get size() {
-          return size;
+          return USES_THREADS ? sharedQueue.size : size;
         },
         get low() {
           return lowWatermark;
@@ -724,7 +761,7 @@ function on(emitter, event, options = kEmptyObject) {
           return highWatermark;
         },
         get isPaused() {
-          return paused;
+          return USES_THREADS ? sharedQueue.paused : paused;
         },
       },
     },
@@ -761,7 +798,8 @@ function on(emitter, event, options = kEmptyObject) {
   }
 
   function eventHandler(value) {
-    if (unconsumedPromises.isEmpty()) {
+    if (USES_THREADS) sharedQueue.push(value, emitter, highWatermark);
+    else if (unconsumedPromises.isEmpty()) {
       size++;
       if (!paused && size > highWatermark) {
         paused = true;
@@ -772,7 +810,8 @@ function on(emitter, event, options = kEmptyObject) {
   }
 
   function errorHandler(err) {
-    if (unconsumedPromises.isEmpty()) error = err;
+    if (USES_THREADS) sharedQueue.fail(err);
+    else if (unconsumedPromises.isEmpty()) error = err;
     else unconsumedPromises.shift().reject(err);
 
     closeHandler();
@@ -784,6 +823,7 @@ function on(emitter, event, options = kEmptyObject) {
     finished = true;
     paused = false;
     const doneResult = createIterResult(undefined, true);
+    if (USES_THREADS) sharedQueue.close(doneResult);
     while (!unconsumedPromises.isEmpty()) {
       unconsumedPromises.shift().resolve(doneResult);
     }

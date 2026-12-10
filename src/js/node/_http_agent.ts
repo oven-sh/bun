@@ -44,13 +44,17 @@ function freeSocketErrorListener(err) {
 
 type Agent = import("node:http").Agent;
 // A socket belongs to the thread that connected it.
-function newPool() {
-  return {
-    requests: { __proto__: null },
-    sockets: { __proto__: null },
-    freeSockets: { __proto__: null },
-    totalSocketCount: 0,
-  };
+function giveEachThreadItsOwnPool(agent: object) {
+  const { perThread } = require("internal/threads");
+  const newTable = () => ({ __proto__: null });
+  Object.$defineProperty(agent, "requests", perThread(newTable));
+  Object.$defineProperty(agent, "sockets", perThread(newTable));
+  Object.$defineProperty(agent, "freeSockets", perThread(newTable));
+  Object.$defineProperty(
+    agent,
+    "totalSocketCount",
+    perThread(() => 0),
+  );
 }
 
 function Agent(options): void {
@@ -80,7 +84,7 @@ function Agent(options): void {
   this.scheduling = this.options.scheduling || "lifo";
   this.maxTotalSockets = this.options.maxTotalSockets;
   this.totalSocketCount = 0;
-  if (USES_THREADS) require("internal/threads").definePerThread(this, newPool);
+  if (USES_THREADS) giveEachThreadItsOwnPool(this);
 
   this.agentKeepAliveTimeoutBuffer =
     typeof this.options.agentKeepAliveTimeoutBuffer === "number" &&

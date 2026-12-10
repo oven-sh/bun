@@ -152,6 +152,7 @@ cluster._setupWorker = function () {
 
 // `obj` is a net#Server or a dgram#Socket object.
 cluster._getServer = function (obj, options, cb) {
+  if (USES_THREADS) require("internal/threads").checkNotSpawned("Sharing a port with the cluster");
   let address = options.address;
 
   // Resolve unix socket paths to absolute paths. An abstract name (leading NUL) isn't a path.
@@ -221,6 +222,7 @@ function closeUnwantedHandle(_errno: unknown, handle?: { close(): void } | null)
 
 // For a server that binds its own socket. `track` makes worker.disconnect() close it too.
 cluster._trackServer = function (server, bind) {
+  if (USES_THREADS) require("internal/threads").checkNotSpawned("Sharing a port with the cluster");
   function track() {
     const handle = { [owner_symbol]: server, close: () => void handles.delete(handle) };
     handles.set(handle, handle);

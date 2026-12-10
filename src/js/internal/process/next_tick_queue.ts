@@ -26,7 +26,7 @@ let startRing!: () => void;
 let isSetUp = false;
 // The main thread has one for good, and no other thread touches the ring. A constant of the module is read without a look at the global object.
 const asyncContext: typeof $asyncContext = USES_THREADS
-  ? $newCppFunction("JSNextTickQueue.cpp", "jsFunctionAsyncContextOfMainThread", 0)()
+  ? $newCppFunction("InternalThreads.cpp", "jsFunctionAsyncContextOfMainThread", 0)()
   : $asyncContext;
 
 function setUp(): void {

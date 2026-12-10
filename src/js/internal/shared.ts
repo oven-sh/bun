@@ -196,20 +196,24 @@ function returnStackFrames(_err: unknown, frames: unknown[]) {
 function isInsideNodeModules(frameLimit: number): boolean {
   let prevLimit: unknown, prevPrepare: unknown;
   let frames: { getFileName(): string | null }[] | undefined;
-  try {
-    prevLimit = Error.stackTraceLimit;
-    prevPrepare = Error.prepareStackTrace;
-    Error.stackTraceLimit = frameLimit;
-    Error.prepareStackTrace = returnStackFrames;
-    const target: { stack?: unknown } = {};
-    ErrorCaptureStackTrace(target, isInsideNodeModules);
-    frames = target.stack as typeof frames;
-  } catch {
-  } finally {
+  if (USES_THREADS) {
+    frames = require("internal/threads").captureCallSites(frameLimit, isInsideNodeModules);
+  } else {
     try {
-      Error.stackTraceLimit = prevLimit as typeof Error.stackTraceLimit;
-      Error.prepareStackTrace = prevPrepare as typeof Error.prepareStackTrace;
-    } catch {}
+      prevLimit = Error.stackTraceLimit;
+      prevPrepare = Error.prepareStackTrace;
+      Error.stackTraceLimit = frameLimit;
+      Error.prepareStackTrace = returnStackFrames;
+      const target: { stack?: unknown } = {};
+      ErrorCaptureStackTrace(target, isInsideNodeModules);
+      frames = target.stack as typeof frames;
+    } catch {
+    } finally {
+      try {
+        Error.stackTraceLimit = prevLimit as typeof Error.stackTraceLimit;
+        Error.prepareStackTrace = prevPrepare as typeof Error.prepareStackTrace;
+      } catch {}
+    }
   }
   if (!$isJSArray(frames)) return false;
   try {

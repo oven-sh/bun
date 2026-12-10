@@ -124,10 +124,23 @@ const sharedStack: $Node.Domain[] = [];
 domain._stack = sharedStack;
 domain.active = null;
 if (USES_THREADS) {
-  const { definePerThread } = require("internal/threads");
+  const { perThread } = require("internal/threads");
   const initial = process.domain;
-  definePerThread(domain, () => ({ _stack: [], active: null }));
-  definePerThread(process, () => ({ domain: initial }));
+  Object.$defineProperty(
+    domain,
+    "_stack",
+    perThread(() => []),
+  );
+  Object.$defineProperty(
+    domain,
+    "active",
+    perThread(() => null),
+  );
+  Object.$defineProperty(
+    process,
+    "domain",
+    perThread(() => initial),
+  );
 }
 
 export default domain;

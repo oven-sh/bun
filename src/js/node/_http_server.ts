@@ -3716,6 +3716,7 @@ function toOutgoingChunk(res, chunk) {
 }
 
 ServerResponse.prototype.end = function (chunk, encoding, callback) {
+  if (USES_THREADS) require("internal/threads").checkOwner(this, "An HTTP message");
   const handle = this[kHandle];
   // A late end() gets the same answer whatever carries the response.
   if (!handle || this.finished) {
@@ -3871,6 +3872,7 @@ function flushPendingFinish(this: any) {
 }
 
 ServerResponse.prototype.write = function (chunk, encoding, callback) {
+  if (USES_THREADS) require("internal/threads").checkOwner(this, "An HTTP message");
   const handle = this[kHandle];
   // So does a late write().
   if (!handle || this.finished || this.destroyed) {
@@ -4175,6 +4177,7 @@ ServerResponse.prototype.assignSocket = function (socket) {
 };
 
 ServerResponse.prototype.destroy = function (err?: Error) {
+  if (USES_THREADS) require("internal/threads").checkOwner(this, "An HTTP message");
   if (this.destroyed) return this;
   const handle = this[kHandle];
   this.destroyed = true;
@@ -4234,6 +4237,7 @@ function emitResponseFinishedThenClose(res, callback) {
 }
 
 ServerResponse.prototype.flushHeaders = function () {
+  if (USES_THREADS) require("internal/threads").checkOwner(this, "An HTTP message");
   const handle = this[kHandle];
   if (!this._header) {
     if (this._implicitHeader === OriginalImplicitHeadFn) this.writeHead(this.statusCode);

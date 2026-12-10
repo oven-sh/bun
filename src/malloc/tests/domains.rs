@@ -112,7 +112,8 @@ fn limit_address_space(bytes: usize) {
 fn mapped_bytes() -> usize {
     let text = std::fs::read_to_string("/proc/self/statm").unwrap();
     let pages: usize = text.split(' ').next().unwrap().parse().unwrap();
-    pages * 4096
+    // SAFETY: no preconditions.
+    pages * unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as usize
 }
 
 /// The mappings in the window of a domain, as ranges.
@@ -455,9 +456,19 @@ fn at_the_limit_nothing_crosses_and_afterwards_all_can_go_on() {
 #[test]
 fn a_full_domain_leaves_room_for_the_others() {
     alone("a_full_domain_leaves_room_for_the_others", || {
-        for (gib, full) in [(1, 1), (4, 1), (4, 2), (32, 3)] {
+        let cases = [(1, 1), (4, 1), (4, 2), (32, 3)].into_iter();
+        for ((gib, full), can_read_proc) in cases.flat_map(|it| [(it, true), (it, false)]) {
             let left = in_child(|| {
                 limit_address_space(mapped_bytes() + gib * GIB);
+                if !can_read_proc {
+                    let none = libc::rlimit {
+                        rlim_cur: 0,
+                        rlim_max: 0,
+                    };
+                    // SAFETY: the pointer outlives the call.
+                    unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &raw const none) };
+                    assert!(std::fs::File::open("/proc/self/statm").is_err());
+                }
                 let buffers = mi_heap_new_in_domain(full).unwrap();
                 for size in (6..=28).rev().map(|it| 1 << it) {
                     while !mi_heap_malloc(buffers, size).is_null() {}
@@ -470,7 +481,7 @@ fn a_full_domain_leaves_room_for_the_others() {
                     (0..32).all(|_| !mi_heap_malloc(heap, MIB).is_null())
                 }
             });
-            assert_eq!(left, 0, "{gib} GiB, {full}");
+            assert_eq!(left, 0, "{gib} GiB, {full}, {can_read_proc}");
         }
     });
 }

@@ -194,7 +194,7 @@ pub(crate) fn open_index_sync<'a>(
 #[derive(Clone)]
 enum Headers {
     Read(Arc<Archive>, usize),
-    /// Of [`NewEntry::write_header`]. Not an `Arc<[u8]>`: a script chooses the bytes (`bun_alloc::domains`).
+    /// Of [`NewEntry::write_header`]. Not an `Arc<[u8]>`: a script chooses the bytes (`global_allocator/sorted.rs`).
     New(Arc<Box<[u8]>>),
 }
 

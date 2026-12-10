@@ -177,7 +177,8 @@ export interface Config {
    * The allocator, WebKit, Rust and Bun's C++ keep kinds of memory at addresses of their own ("Domains" in
    * src/malloc/README.md), and so do the cells of an ahead-of-time compiled program. Defines BUN_MALLOC_DOMAINS for C
    * and C++ and `bun_malloc_domains` for Rust. Off by default, whatever `hardened` is. All parts have it or none: a file
-   * with one of them left out does not link.
+   * with one of them left out does not link. The exception is `asan`: it links, but WebKit and Rust's global allocator
+   * use the sanitizer's allocator and keep nothing apart.
    */
   mallocDomains: boolean;
   /**

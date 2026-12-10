@@ -284,6 +284,22 @@ describe.concurrent("the heap of ArrayBuffer bytes", () => {
     },
   );
 
+  test.skipIf(!hasRangeInRelease)("buffers leave room for strings when no file descriptor is left", async () => {
+    const script = `
+      const { openSync } = require("fs");
+      let code;
+      try { for (;;) openSync("/dev/null", "r"); } catch (error) { code = error.code; }
+      const held = [];
+      for (let size = 2 ** 28; size >= 64; size /= 2) try { for (;;) held.push(new ArrayBuffer(size)); } catch {}
+      const strings = Array.from({ length: 32 }, (_, i) => String.fromCharCode(97 + i).repeat(2 ** 20));
+      held.length = 0;
+      Bun.gc(true);
+      console.log(JSON.stringify({ code, strings: strings.length }));
+    `;
+    const before = [...underLimit(4 * 1024), "sh", "-c", 'ulimit -n 256 && exec "$@"', "--"];
+    expect(await run(script, { before })).toEqual(prints({ code: "EMFILE", strings: 32 }));
+  });
+
   // Each reserves 4 GB of addresses, which the collector does not count: it has to be told when they run out.
   test.skipIf(!hasRangeInRelease)(
     "buffers that can grow and are dropped at once do not run out of addresses",

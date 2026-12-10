@@ -213,6 +213,8 @@ pub(crate) fn reserve(hint: usize, size: usize, commit: bool) -> Option<usize> {
 #[cfg(target_os = "linux")]
 fn address_space_left(mapped: Option<usize>) -> usize {
     const USUAL: usize = 128 << 20;
+    /// For each field of `/proc/self/statm`, what was in no domain when it was last read.
+    static OUTSIDE: [AtomicUsize; 6] = [const { AtomicUsize::new(0) }; 6];
     let limit = |resource| {
         let mut limit = MaybeUninit::<libc::rlimit>::zeroed();
         // SAFETY: `limit` is writable, and all zeros is an `rlimit`.
@@ -230,23 +232,25 @@ fn address_space_left(mapped: Option<usize>) -> usize {
     let mut buffer = [0; 128];
     let text = File::open(c"/proc/self/statm").map(|it| it.read(&mut buffer).len());
     let text = text.and_then(|length| core::str::from_utf8(&buffer[..length]).ok());
+    let inside: usize = domain::MAPPED.iter().map(|it| it.get()).sum();
     let left = |(limit, field): (Option<usize>, usize)| {
-        let limit = limit?;
+        let (limit, outside) = (limit?, &OUTSIDE[field]);
         let field = text.and_then(|it| it.split_ascii_whitespace().nth(field));
-        // Without `/proc`, or a file descriptor for it, the others keep a quarter.
+        // Without `/proc`, or a file descriptor for it, what is in no domain counts as at least a quarter.
         let used = match field.and_then(|it| it.parse::<usize>().ok()) {
             Some(pages) => {
-                let kept = USUAL.min(limit / 8).max(limit / 32);
-                let kept = match mapped {
-                    None => kept / 2,
-                    Some(mapped) if mapped <= kept / 2 => kept,
-                    Some(_) => kept + kept.min(limit / 16),
-                };
-                pages * page_size() + kept
+                outside.set((pages * page_size()).saturating_sub(inside));
+                pages * page_size()
             }
-            None => limit / 4,
+            None => inside + outside.get().max(limit / 4),
         };
-        Some(limit.saturating_sub(used))
+        let kept = USUAL.min(limit / 8).max(limit / 32);
+        let kept = match mapped {
+            None => kept / 2,
+            Some(mapped) if mapped <= kept / 2 => kept,
+            Some(_) => kept + kept.min(limit / 16),
+        };
+        Some(limit.saturating_sub(used + kept))
     };
     limits
         .into_iter()

@@ -53,7 +53,7 @@ struct Sending {
     etags: Vec<Box<[u8]>>,
 }
 
-/// Safe to put in a query string as it is. Not an `Rc<[u8]>`: a server chooses the bytes (`bun_alloc::domains`).
+/// Safe to put in a query string as it is. Not an `Rc<[u8]>`: a server chooses the bytes (`global_allocator/sorted.rs`).
 #[derive(Clone)]
 #[cfg_attr(test, derive(Debug, PartialEq))]
 pub struct UploadId(Rc<Box<[u8]>>);

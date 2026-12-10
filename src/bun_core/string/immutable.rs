@@ -409,11 +409,6 @@ pub fn contains_any(slice: &[u8], chars: &[u8]) -> bool {
     index_of_any(slice, chars).is_some()
 }
 
-pub fn index_of_any16(self_: &[u16], chars: &[u16]) -> Option<usize> {
-    // No multi-needle highway kernel for u16; `chars` is a short constant set.
-    self_.iter().position(|c| chars.iter().any(|d| d == c))
-}
-
 pub use contains as includes;
 
 /// Case-insensitive ASCII lookup in a comptime string map whose keys are

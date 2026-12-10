@@ -7,6 +7,7 @@ use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicUsize};
 
 use super::{ProcessInfo, Purged};
 use crate::cell::Plain;
+use crate::lock::Lock;
 use crate::options::Opt;
 use crate::thread::Thread;
 
@@ -301,7 +302,6 @@ pub(crate) unsafe fn discard(start: usize, size: usize) -> Purged {
                 if !cfg!(bun_asan) {
                     AtomicUsize::from_ptr(at(start)).set(0);
                 }
-                // No `MADV_FREE_REUSE` follows: it would charge the whole range again, touched or not.
                 _ = advise(start, size, libc::MADV_FREE_REUSABLE)
                     || advise(start, size, libc::MADV_DONTNEED);
                 false
@@ -316,13 +316,34 @@ pub(crate) unsafe fn discard(start: usize, size: usize) -> Purged {
     }
 }
 
+/// `protect` splits a map entry, and macOS may ignore another thread's advice until it is whole again.
+pub(crate) static DISCARD_LOCK: Lock = Lock::new();
+
+/// Like `discard`, but the range may fault until this returns.
+pub(crate) unsafe fn discard_unread(start: usize, size: usize) -> Purged {
+    let _guard = cfg!(target_os = "macos").then(|| DISCARD_LOCK.lock());
+    // SAFETY: the caller can do without the contents, and nothing uses the range.
+    unsafe {
+        let purged = discard(start, size);
+        // Until `MADV_FREE_REUSE`, a page that is written again does not count as the process's memory.
+        // That advice charges the pages that are mapped, touched or not, so they are unmapped first.
+        #[cfg(target_os = "macos")]
+        if protect(start, size) {
+            // The range just had this access, and macOS has no commit limit.
+            assert!(commit(start, size, true), "malloc: cannot restore access");
+            advise(start, size, libc::MADV_FREE_REUSE);
+        }
+        purged
+    }
+}
+
 /// Unless `at_once`, the system takes the memory when it needs it.
 pub(crate) unsafe fn purge(start: usize, size: usize, at_once: bool) -> Purged {
     // SAFETY: the caller can do without the contents.
     unsafe {
         match !at_once && advise(start, size, libc::MADV_FREE) {
             true => Purged::Undefined,
-            false => discard(start, size),
+            false => discard_unread(start, size),
         }
     }
 }

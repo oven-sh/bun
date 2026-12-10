@@ -28,6 +28,8 @@ mod free;
 mod global;
 mod heap;
 #[forbid(unsafe_code)]
+mod heap_pool;
+#[forbid(unsafe_code)]
 mod huge;
 #[forbid(unsafe_code)]
 mod inbox;

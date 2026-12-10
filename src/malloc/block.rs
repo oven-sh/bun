@@ -12,7 +12,7 @@ use crate::report::{self, Misuse, misuse};
 use crate::shard::Shard;
 use crate::slab::Cursor;
 use crate::thread::Thread;
-use crate::{bits, free, huge, os, sample};
+use crate::{bits, free, huge, os, profile, sample};
 
 pub(crate) const ENOMEM: i32 = 12;
 pub(crate) const EINVAL: i32 = 22;
@@ -296,6 +296,8 @@ unsafe fn resize(shard: &'static Shard, address: usize, found: Found, size: usiz
     let most_slack = (found.size / 2).min(u32::MAX as usize);
     let block_size = match found.kind {
         _ if (found.size - most_slack..=found.size).contains(&wanted) => Some(found.size),
+        // The profiler only samples new blocks.
+        _ if wanted > found.size && profile::is_on() => None,
         Kind::Slab(_) => None,
         Kind::Runs(runs) => runs.resize(shard, found, wanted),
         Kind::Huge => huge::resize(shard, found.page, wanted).map(|(block_size, cut_off)| {

@@ -44,6 +44,10 @@ pub(crate) fn allocate(
     zero: bool,
 ) -> Option<Block> {
     let class = class::of(size, align);
+    // The next sample comes after these, whether or not the fast path hands them out.
+    if class < SLABS.len() && shard.cursor(class).remaining() != 0 {
+        return shard.allocate(size, align, zero);
+    }
     let bit = 1 << class;
     let unsampled = match shard.sample_due.get() & bit {
         0 => bytes_until_sample(thread) / class::good_size(size),

@@ -593,6 +593,33 @@ describe.concurrent.skipIf(isASAN)("the native allocator", () => {
     expect(exitCode).toBe(0);
   });
 
+  test("memory that was given back counts as resident once it is used again", async () => {
+    await using proc = Bun.spawn({
+      cmd: [
+        bunExe(),
+        "-e",
+        `
+        const start = process.memoryUsage.rss();
+        const megabytes = () => (process.memoryUsage.rss() - start) / 2 ** 20;
+        const allocate = () => Array.from({ length: 128 }, () => new Uint8Array(2 ** 20).fill(1));
+        for (const array of allocate()) array.buffer.transfer(0);
+        Bun.gc(true);
+        for (const deadline = Date.now() + 3000; megabytes() > 32 && Date.now() < deadline; ) await Bun.sleep(20);
+        const freed = megabytes();
+        globalThis.arrays = allocate();
+        console.log(JSON.stringify({ freed, refilled: megabytes() }));
+        `,
+      ],
+      env: bunEnv,
+      stderr: "inherit",
+    });
+    const [{ freed, refilled }, exitCode] = await Promise.all([proc.stdout.json(), proc.exited]);
+    // Of 128 MB.
+    expect(freed).toBeLessThan(48);
+    expect(refilled).toBeGreaterThan(96);
+    expect(exitCode).toBe(0);
+  });
+
   test.skipIf(!isLinux)("ends the process if the first allocation is refused", async () => {
     await using proc = Bun.spawn({
       cmd: ["sh", "-c", `ulimit -c 0 && exec "$0" -e "console.log('ran')"`, bunExe()],
@@ -602,6 +629,32 @@ describe.concurrent.skipIf(isASAN)("the native allocator", () => {
     const [stdout, exitCode] = await Promise.all([proc.stdout.text(), proc.exited]);
     expect(stdout).toBe("");
     expect(exitCode).toBeGreaterThan(128);
+  });
+
+  // On Windows, JavaScriptCore reserves these by itself.
+  test.skipIf(isWindows)("gives back the address space of large resizable buffers", async () => {
+    await using proc = Bun.spawn({
+      cmd: [
+        bunExe(),
+        "-e",
+        `
+        import { heapStats } from "bun:jsc";
+        const reserved = () => heapStats().mimalloc.reserved.current / 2 ** 30;
+        const buffers = Array.from({ length: 200 }, () => new ArrayBuffer(1, { maxByteLength: 2 ** 30 }));
+        const before = reserved();
+        for (const buffer of buffers) buffer.transferToFixedLength(0);
+        Bun.gc(true);
+        console.log(JSON.stringify({ before, after: reserved() }));
+        `,
+      ],
+      env: bunEnv,
+      stderr: "inherit",
+    });
+    const [stdout, exitCode] = await Promise.all([proc.stdout.text(), proc.exited]);
+    const { before, after } = JSON.parse(stdout);
+    expect(before).toBeGreaterThan(200);
+    expect(after).toBeLessThan(100);
+    expect(exitCode).toBe(0);
   });
 
   // A page that is filled with blocks of one of these sizes has a gap left that is a little too short for another.

@@ -9,7 +9,7 @@ use crate::lock::Lock;
 use crate::meta::{self, Record};
 use crate::options::Opt;
 use crate::page::Page;
-use crate::{bitmap, bits, map, os, report, scavenger, stats};
+use crate::{bitmap, bits, heap_pool, map, os, report, scavenger, stats};
 
 /// A page's record has 32 bits for the number of its slice.
 pub(crate) const ADDRESS_LIMIT: usize = SLICE << 32;
@@ -19,6 +19,11 @@ const FALLBACK_SIZE: usize = 128 << 20;
 /// Leaves room to set `LAST_RESORT` aside.
 const SMALLEST_STEP: usize = if cfg!(miri) { GROUP } else { 8 * GROUP };
 const LARGEST_STEP: usize = 16 << 30;
+/// From this size on, a mapping of its own costs a block little.
+const VAST_BLOCK: usize = 8 * GROUP;
+/// Vast blocks add no arenas beyond this. Those stay for good, and a resizable `ArrayBuffer` claims its whole maximum.
+const ENOUGH_ARENAS: usize = 4 * LARGEST_STEP;
+const TRANSPARENT_HUGE_PAGE: usize = 2 << 20;
 const COMMIT_AHEAD: usize = 7;
 pub(crate) const LIGHT_UNITS: u64 = 0b1111;
 
@@ -39,6 +44,8 @@ struct Group {
     /// Purgeable since the last purge.
     aged: AtomicU64,
     is_a_home: AtomicBool,
+    /// Whether a released span may have used one of their records. A huge block only uses its first.
+    has_records: AtomicBool,
 }
 
 impl Record for Group {}
@@ -329,8 +336,14 @@ impl Group {
     /// The free granules that have unpurged slices, all of which are `aged`.
     fn due(&self, aged: u64, granule: usize) -> u64 {
         let (free, unpurged) = (self.available(Want::Any), self.unpurged());
-        bits::whole_groups(free & (aged | !unpurged), granule)
-            & bits::touched_groups(unpurged, granule)
+        let due = bits::whole_groups(free & (aged | !unpurged), granule)
+            & bits::touched_groups(unpurged, granule);
+        if !Opt::AllowThp.is_on() {
+            return due;
+        }
+        // The rest of a huge page became resident with them, and is never dirty unless it is used.
+        let clean = bits::whole_groups(free & !unpurged, granule);
+        due | (clean & bits::touched_groups(due, TRANSPARENT_HUGE_PAGE / SLICE))
     }
 }
 
@@ -633,6 +646,9 @@ impl Arena {
                 let own = (word.cast_signed() >> part.offset.min(63)).cast_unsigned();
                 (own << part.mask.trailing_zeros()) & part.mask
             };
+            if part.offset == 0 || span.slices <= 64 {
+                group.has_records.set(true);
+            }
             set_bits(&group.dirty, place(contents.resident));
             group.charge(part.mask);
             match contents.is_light {
@@ -657,7 +673,8 @@ impl Arena {
     fn purge_taken(&self, index: usize, mask: u64) {
         let group = &self.groups[index];
         // A few bitmaps free no system page, and their next thread would compete with their last for cache lines.
-        let takes_bitmaps = bits::count(mask) >= 16 || Opt::PurgeDelay.get() == 0;
+        let takes_bitmaps =
+            group.has_records.get() && (bits::count(mask) >= 16 || Opt::PurgeDelay.get() == 0);
         for run in bits::runs(mask) {
             let start = self.start + index * GROUP + run.start * SLICE;
             let (size, mask) = (run.len() * SLICE, bits::range(run.start, run.end));
@@ -688,8 +705,11 @@ impl Arena {
         let (start, records) = map::records_in_system_page(self.start + slice * SLICE)?;
         let (index, count) = (self.index_of(start), records.len());
         let is_clean = |it: Part| self.groups[it.group].dirty.get() & it.mask == 0;
-        let is_unused = index + count <= self.slices && parts(index, count).all(is_clean);
-        (is_unused && self.try_take(index, count)).then(|| {
+        let has_records = |it: Part| self.groups[it.group].has_records.get();
+        let is_due = index + count <= self.slices
+            && parts(index, count).all(is_clean)
+            && parts(index, count).any(has_records);
+        (is_due && self.try_take(index, count)).then(|| {
             if records.iter().all(Page::give_back_bitmap) {
                 meta::discard(records);
             }
@@ -742,13 +762,14 @@ pub(crate) fn purge(everything: bool) {
         return;
     }
     let granule = match Opt::MinimalPurgeSize.amount() {
-        0 if Opt::AllowThp.get() == 2 => 2 << 20,
+        0 if Opt::AllowThp.get() == 2 => TRANSPARENT_HUGE_PAGE,
         size => size.clamp(SLICE, GROUP).next_power_of_two(),
     };
     stats::ARENA_PURGES.fetch_add(1, Relaxed);
     for arena in all().filter(|arena| !arena.is_pinned) {
         arena.purge(everything, granule / SLICE);
     }
+    heap_pool::purge();
     let _guard = PURGE_LOCK.lock();
     bitmap::purge();
 }
@@ -796,6 +817,12 @@ fn search_again_or_grow(only: Option<&'static Arena>, slices: usize) -> Option<T
     if only.is_some() || step == 0 || Opt::DisallowOsAlloc.is_on() {
         return None;
     }
+    let shared = all()
+        .filter(|it| !it.is_exclusive)
+        .map(|it| it.slices * SLICE);
+    if slices * SLICE >= VAST_BLOCK && shared.sum::<usize>() >= ENOUGH_ARENAS {
+        return None;
+    }
     let needed = (slices + 1) * SLICE;
     let step = step.max(SMALLEST_STEP);
     // Arenas are never unmapped, so the step has to overtake a buffer that keeps growing.
@@ -818,7 +845,7 @@ pub(crate) fn claim(
 ) -> Option<Claim> {
     let is_too_large = least > 64 && least * SLICE > Opt::ArenaMaxObjectSize.amount();
     if only.is_none() && (is_too_large || Opt::DisallowArenaAlloc.is_on()) {
-        return map(least, SLICE);
+        return map_with_room(least);
     }
     let first = if may_stay_empty {
         Want::Sparse
@@ -831,7 +858,7 @@ pub(crate) fn claim(
     match taken.or_else(|| search_again_or_grow(only, least)) {
         Some((arena, (index, slices))) => arena.prepare(index, slices),
         None if only.is_some() => None,
-        None => map(least, SLICE),
+        None => map_with_room(least),
     }
 }
 
@@ -878,6 +905,15 @@ fn map(slices: usize, align: usize) -> Option<Claim> {
     stats::did_map(slices * SLICE);
     stats::COMMITTED.add(slices * SLICE);
     Some(Claim::untouched(Span { start, slices }))
+}
+
+/// Such a span cannot be extended, so a vast block that grows would otherwise be copied for every slice.
+#[cold]
+fn map_with_room(slices: usize) -> Option<Claim> {
+    let with_room = slices.next_multiple_of(GROUP / SLICE);
+    let claim =
+        (slices * SLICE >= VAST_BLOCK && with_room != slices).then(|| map(with_room, SLICE));
+    claim.flatten().or_else(|| map(slices, SLICE))
 }
 
 /// A span that is in no arena and that faults after `accessible` bytes, a multiple of the page size.
@@ -935,7 +971,7 @@ pub(crate) unsafe fn release(span: Span, contents: Contents) {
     stats::COMMITTED.sub(span.size());
 }
 
-/// Gives the system part of a claimed span, which stays accessible. Returns whether it holds zeros now.
+/// Gives the system part of a claimed span, which is still accessible afterwards. Returns whether it holds zeros now.
 ///
 /// # Safety
 /// The range must be whole system pages whose contents nothing needs.
@@ -946,7 +982,7 @@ pub(crate) unsafe fn discard(start: usize, size: usize) -> bool {
     }
     stats::did_purge(size);
     // SAFETY: caller contract.
-    unsafe { os::discard(start, size) != os::Purged::Undefined }
+    unsafe { os::discard_unread(start, size) != os::Purged::Undefined }
 }
 
 #[cfg(all(test, not(miri)))]
@@ -959,6 +995,7 @@ mod tests {
 
     #[test]
     fn a_search_skips_no_run_that_fits() {
+        crate::thread::init_process();
         let traits = Traits {
             is_committed: true,
             is_pinned: true,

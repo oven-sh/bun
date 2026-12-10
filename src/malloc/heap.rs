@@ -6,8 +6,9 @@ use core::sync::atomic::{AtomicBool, AtomicUsize};
 
 use crate::arena::Arena;
 use crate::cell::{Link, Plain};
+use crate::heap_pool::{self, Batch};
 use crate::lock::Lock;
-use crate::meta::{Pool, PoolLinks, Pooled, Record};
+use crate::meta::Record;
 use crate::orphans::{self, Orphans};
 use crate::page::Page;
 use crate::report::{Misuse, misuse};
@@ -18,7 +19,7 @@ use crate::{map, os};
 #[repr(C)]
 pub struct Heap {
     /// For the first thread that allocates. The main heap has its shards in the threads' records instead.
-    first: Shard,
+    pub(crate) first: Shard,
     /// Guards `others`, and which thread a shard is for.
     pub(crate) lock: Lock,
     pub(crate) is_alive: AtomicBool,
@@ -26,32 +27,26 @@ pub struct Heap {
     /// The only one to allocate from, if any.
     pub(crate) arena: Link<Arena>,
     pub(crate) sequence: AtomicUsize,
-    links: PoolLinks<Heap>,
+    pub(crate) batch: Link<Batch>,
     pub(crate) orphans: Orphans,
 }
 
 impl Record for Heap {}
-impl Pooled for Heap {
-    fn links(&self) -> &PoolLinks<Heap> {
-        &self.links
-    }
-}
 
 pub(crate) static MAIN: Heap = Heap::ZERO;
-pub(crate) static HEAPS: Pool<Heap> = Pool::ZERO;
 pub(crate) static CREATED: AtomicUsize = AtomicUsize::new(1);
 
-/// Alive or not.
+/// Alive or not. The caller has `heap_pool::LOCK`.
 pub(crate) fn all() -> impl Iterator<Item = &'static Heap> {
-    core::iter::once(&MAIN).chain(HEAPS.all())
+    core::iter::once(&MAIN).chain(heap_pool::unpurged())
 }
 
-/// In use or not.
+/// In use or not. The caller has `heap_pool::LOCK`.
 pub(crate) fn all_shards() -> impl Iterator<Item = &'static Shard> {
     let of_threads = THREADS.all().map(|thread| &thread.main);
-    HEAPS
-        .all()
+    heap_pool::unpurged()
         .map(|it| &it.first)
+        .chain([&heap_pool::TOTALS])
         .chain(of_threads)
         .chain(SHARDS.all())
 }
@@ -59,7 +54,7 @@ pub(crate) fn all_shards() -> impl Iterator<Item = &'static Shard> {
 impl Heap {
     pub(crate) fn new(arena: Option<&'static Arena>) -> Option<&'static Heap> {
         let spare = Thread::current()?.spare_heap.take();
-        let heap = spare.or_else(|| HEAPS.take())?;
+        let heap = spare.or_else(heap_pool::take)?;
         heap.arena.set(arena);
         heap.sequence.set(CREATED.fetch_add(1, Relaxed));
         heap.is_alive.set(true);
@@ -148,6 +143,7 @@ impl Heap {
 
     /// Makes orphans of the pages of an ending thread, unless the heap ended first.
     pub(crate) fn abandon(&'static self, shard: &'static Shard, thread: &'static Thread) {
+        let _no_purge = (!self.is_main()).then(|| heap_pool::LOCK.lock());
         let guard = self.lock.lock();
         if !(shard.heap.is(self) && shard.thread.is(thread)) {
             return;
@@ -205,7 +201,7 @@ impl Heap {
         if me.is_started() && me.spare_heap.get().is_none() {
             me.spare_heap.set(Some(self));
         } else {
-            HEAPS.put(self);
+            heap_pool::put(self);
         }
     }
 

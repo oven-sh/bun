@@ -14,6 +14,7 @@ use bun_malloc::*;
 
 const KIB: usize = 1024;
 const MIB: usize = 1024 * KIB;
+const GIB: usize = 1024 * MIB;
 const SLICE: usize = 64 * KIB;
 /// Some builds put this much after a block.
 const TRAILER: usize = 8;
@@ -62,6 +63,11 @@ fn on_another_thread<T: Send>(body: impl FnOnce() -> T + Send) -> T {
     thread::scope(|scope| scope.spawn(body).join().unwrap())
 }
 
+/// The scavenger goes through the orphans after a thread ends.
+fn without_sweeps_in_the_background() {
+    Opt::Scavenger.set(0);
+}
+
 fn statistic(name: &str) -> usize {
     let table = mi_stats().to_string();
     let words = table.split_ascii_whitespace().skip_while(|it| *it != name);
@@ -97,6 +103,7 @@ fn is_given_back_soon(blocks: &[usize]) -> bool {
 #[test]
 fn a_gap_is_reused_behind_a_page_with_a_shorter_one() {
     in_own_process(|| {
+        without_sweeps_in_the_background();
         // A page that is filled with blocks of 11 or 13 units has 9 or 12 left.
         for size in [44 * KIB, 52 * KIB, 176 * KIB, 208 * KIB] {
             for free_some in [free, |it: &[usize]| on_another_thread(|| free(it))] {
@@ -138,6 +145,7 @@ fn a_slab_that_two_threads_emptied_is_reused_for_another_size() {
 #[test]
 fn a_thread_does_not_take_the_pages_of_an_earlier_thread_with_its_record() {
     in_own_process(|| {
+        without_sweeps_in_the_background();
         let mut blocks = on_another_thread(|| allocate(20 * KIB, KIB));
         for (later, &block) in one_of_each_slab(&mut blocks, 0)[..300].iter().enumerate() {
             on_another_thread(|| {
@@ -171,6 +179,7 @@ fn what_is_freed_in_the_swept_pages_of_a_sleeping_thread_is_given_back() {
 #[test]
 fn what_is_freed_in_a_swept_orphan_is_given_back() {
     in_own_process(|| {
+        without_sweeps_in_the_background();
         let mut blocks = allocate(256, 16 * KIB);
         for offset in [16 * KIB, 32 * KIB, 48 * KIB] {
             let freed = one_of_each_slab(&mut blocks, offset);
@@ -249,6 +258,189 @@ fn the_blocks_of_short_lived_heaps_are_sampled_like_any_others() {
             // SAFETY: the block is not used.
             unsafe { mi_heap_destroy(heap) };
         }
+        let samples = statistic("malloc_guarded_count");
+        assert!((30..300).contains(&samples), "{samples}, not about 100");
+    });
+}
+
+fn page_faults() -> usize {
+    // SAFETY: zeros are a valid `rusage`, and the pointer outlives the call.
+    unsafe {
+        let mut usage = core::mem::zeroed();
+        libc::getrusage(libc::RUSAGE_THREAD, &raw mut usage);
+        usage.ru_minflt as usize
+    }
+}
+
+fn allocate_untouched(count: usize, size: usize) -> Vec<usize> {
+    let blocks = (0..count).map(|_| mi_malloc(size - TRAILER).expose_provenance());
+    blocks.inspect(|&it| assert_ne!(it, 0)).collect()
+}
+
+#[test]
+fn a_purge_does_not_touch_the_records_inside_a_huge_block() {
+    in_own_process(|| {
+        Opt::PurgeDelay.set(1_000_000);
+        free(&allocate_untouched(100, 64 * MIB));
+        let before = page_faults();
+        mi_collect(true);
+        let faults = page_faults() - before;
+        assert!(faults < 800, "{faults} for 1600 pages of records");
+    });
+}
+
+#[test]
+fn huge_blocks_do_not_leave_any_number_of_arenas_behind() {
+    in_own_process(|| {
+        for size in [64 * MIB, GIB] {
+            free(&allocate_untouched(256 * GIB / size, size));
+            assert!(statistic("reserved") < 100 * GIB, "blocks of {size} bytes");
+        }
+    });
+}
+
+#[test]
+fn a_block_outside_the_arenas_is_not_copied_for_each_slice_that_it_grows() {
+    in_own_process(|| {
+        Opt::ArenaMaxObjectSize.set(4096);
+        let (mut block, mut moves) = (mi_malloc(32 * MIB), 0);
+        for size in (32 * MIB..36 * MIB).step_by(SLICE) {
+            // SAFETY: the block is live, and only the new one is used.
+            let new = unsafe { mi_realloc(block, size) };
+            moves += usize::from(core::mem::replace(&mut block, new) != new);
+        }
+        assert!(!block.is_null() && moves <= 1, "{moves} moves");
+    });
+}
+
+#[test]
+fn a_block_outside_the_arenas_does_without_room_to_grow_at_a_limit() {
+    in_own_process(|| {
+        Opt::ArenaMaxObjectSize.set(4096);
+        free(&allocate(1, 16));
+        let sizes = std::fs::read_to_string("/proc/self/statm").unwrap();
+        let pages: usize = sizes
+            .split_ascii_whitespace()
+            .next()
+            .unwrap()
+            .parse()
+            .unwrap();
+        let bytes = (pages * page_size() + 35 * MIB) as libc::rlim_t;
+        let limit = libc::rlimit {
+            rlim_cur: bytes,
+            rlim_max: bytes,
+        };
+        // SAFETY: the pointer outlives the call.
+        let result = unsafe { libc::setrlimit(libc::RLIMIT_AS, &raw const limit) };
+        assert!(result == 0 && !mi_malloc(33 * MIB).is_null());
+    });
+}
+
+#[test]
+fn the_records_of_destroyed_heaps_are_given_back_and_reused() {
+    in_own_process(|| {
+        const HEAPS: usize = 4000;
+        let new = |_| {
+            let heap = mi_heap_new().unwrap();
+            assert!(!mi_heap_malloc(heap, 64).is_null());
+            assert!(!mi_heap_malloc(heap, 20 * KIB).is_null());
+            heap
+        };
+        let (mut records, mut kept) = (std::collections::BTreeSet::new(), Vec::new());
+        for _ in 0..3 {
+            let mut heaps: Vec<_> = (0..HEAPS).map(new).collect();
+            kept.extend((0..HEAPS / 200).map(|it| heaps.swap_remove(it * 100)));
+            let totals = || ["malloc_count", "malloc_requested"].map(statistic);
+            let (totals_before, bytes) = (totals(), mi_heap_allocated_bytes(heaps[0]));
+            let address = |it: &&Heap| core::ptr::from_ref(*it).expose_provenance();
+            let destroyed: Vec<_> = heaps.iter().map(address).collect();
+            // SAFETY: the blocks are not used.
+            heaps.iter().for_each(|it| unsafe { mi_heap_destroy(it) });
+            mi_collect(true);
+            assert_eq!(totals(), totals_before);
+            assert_eq!(statistic("heaps"), 1 + kept.len());
+            assert!(kept.iter().all(|it| mi_heap_allocated_bytes(it) == bytes));
+            assert!(count_resident(&destroyed) < HEAPS / 2);
+            records.extend(destroyed);
+        }
+        assert!(records.len() < HEAPS + 200);
+    });
+}
+
+#[test]
+fn the_free_parts_of_an_ended_threads_pages_are_given_back() {
+    in_own_process(|| {
+        // A second thread starts the scavenger.
+        free(&allocate(1, 16));
+        for size in [16 * KIB, 128 * KIB] {
+            assert!(is_given_back_soon(&on_another_thread(|| leave_gaps(size))));
+        }
+    });
+}
+
+#[test]
+fn the_recent_buffers_of_a_thread_that_swept_itself_are_given_back() {
+    in_own_process(|| {
+        free(&allocate(1, 16));
+        on_another_thread(|| {
+            let freed = leave_gaps(128 * KIB);
+            let start = std::time::Instant::now();
+            mi_on_thread_idle();
+            assert!(is_given_back_soon(&freed));
+            // Not before `purge_holes_min_interval`.
+            assert!(start.elapsed() > Duration::from_millis(90));
+        });
+    });
+}
+
+/// Returns the blocks that it freed.
+fn leave_gaps(size: usize) -> Vec<usize> {
+    let freed: Vec<_> = allocate(256, size).into_iter().step_by(2).collect();
+    free(&freed);
+    freed
+}
+
+#[test]
+fn a_purge_takes_what_a_transparent_huge_page_made_resident() {
+    in_own_process(|| {
+        Opt::AllowThp.set(1);
+        let block = allocate(1, MIB);
+        let unused = [block[0] + MIB + 2 * SLICE];
+        // SAFETY: it is in the arena, and stays zero. This stands in for a huge page where the system gives none.
+        unsafe { at::<u8>(unused[0]).write_volatile(0) };
+        free(&block);
+        mi_collect(true);
+        assert_eq!(count_resident(&unused), 0);
+    });
+}
+
+#[test]
+fn a_block_that_grew_is_in_the_profile() {
+    in_own_process(|| {
+        let name = std::env::temp_dir().join(format!("bun_malloc-{}", std::process::id()));
+        // SAFETY: the only other thread waits for this one.
+        unsafe { std::env::set_var("MIMALLOC_PROFILE", &name) };
+        Opt::ProfileSampleRate.set(32 * MIB as isize);
+        // SAFETY: the block is live, and not used again.
+        assert!(!unsafe { mi_realloc(mi_malloc(600 * KIB), 900 * MIB) }.is_null());
+        // This reaches `profile_alloc_interval`.
+        allocate_untouched(1, GIB);
+        let path = name.with_extension("0001.heap");
+        let profile = std::fs::read_to_string(&path).unwrap();
+        std::fs::remove_file(path).unwrap();
+        assert_eq!(profile.split_ascii_whitespace().nth(2), Some("2:"));
+    });
+}
+
+#[test]
+fn blocks_that_miss_the_fast_path_are_sampled_like_any_others() {
+    in_own_process(|| {
+        Opt::GuardedSampleRate.set(64 * KIB as isize);
+        let heaps: Vec<_> = (0..32).map(|_| mi_heap_new().unwrap()).collect();
+        let allocate_in_each = || heaps.iter().all(|it| !mi_heap_malloc(it, 56).is_null());
+        assert!(allocate_in_each());
+        // A thread only finds a few shards quickly in heaps where it was not the first.
+        on_another_thread(|| assert!((0..3200).all(|_| allocate_in_each())));
         let samples = statistic("malloc_guarded_count");
         assert!((30..300).contains(&samples), "{samples}, not about 100");
     });

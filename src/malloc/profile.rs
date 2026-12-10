@@ -178,6 +178,13 @@ impl Profile {
                 file.write(bytes);
             }
         }
+        #[cfg(windows)]
+        {
+            let mut maps = Text::new(&mut buffer);
+            maps.push(b"\nMAPPED_LIBRARIES:\n");
+            os::write_mapping(&mut maps).ok()?;
+            file.write(maps.finish()?);
+        }
         Some(())
     }
 }

@@ -26,10 +26,12 @@ static SPARE_LEFT: AtomicUsize = AtomicUsize::new(0);
 fn map_between_guards(size: usize) -> Option<usize> {
     let (guard, is_first) = (os::page_size(), END.get() == 0);
     let mapped = size + 2 * guard + if is_first { SPARE } else { 0 };
+    // At a commit limit, the slabs of the last resort still need bitmaps.
+    let committed = size + if is_first { CHUNK } else { 0 };
     let start = os::reserve(0, mapped, false)?;
     // SAFETY: both ranges are in the mapping that was just made.
     unsafe {
-        if !os::commit(start + guard, size, true) {
+        if !os::commit(start + guard, committed, true) {
             os::release(start, mapped);
             return None;
         }
@@ -100,6 +102,8 @@ pub(crate) unsafe trait Discardable {}
 unsafe impl Discardable for core::sync::atomic::AtomicU64 {}
 // SAFETY: it has nothing but atomic integers, flags and links.
 unsafe impl Discardable for crate::page::Page {}
+// SAFETY: so has this, also in its shard, rings and locks.
+unsafe impl Discardable for crate::heap::Heap {}
 
 pub(crate) fn store<T: Sync>(value: T) -> Option<&'static T> {
     // SAFETY: the memory is aligned, nobody else's and mapped for good.

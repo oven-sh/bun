@@ -679,11 +679,9 @@ impl SourceProvider for BundlerServices {
                 .resolver
         };
         with_ast_scope(|_| {
-            // The aliases of a program with one entry point are not written down.
-            if !wanted.runs_in_place && entry_points.len() > 1 {
-                names.path_aliases = resolver.find_path_aliases(&folders);
-            }
             if !wanted.runs_in_place {
+                // An alias comes ahead of the name of a package, which is written down for every executable.
+                names.path_aliases = resolver.find_path_aliases(&folders);
                 names.nearer = resolver.find_nearer_packages(&folders, root, levels);
                 names.that_lead_outside =
                     resolver.find_names_that_lead_outside(&files, &entry_points);

@@ -220,7 +220,7 @@ pub fn build(request: AotBuildRequest<'_, '_>) -> Result<AotBuild, AotBuildFailu
     let found_beside_engine = services.take_names_of_packages();
     let inputs_of_pages = services.take_inputs_of_pages();
     let embedded = services.shut_down();
-    let (package_names, path_aliases) = match &result {
+    let package_names = match &result {
         // A program that runs in place asks the disk, and one entry point is loaded by nobody.
         Ok(compilation) if !aot.runs_in_place && compilation.summary.entry_points.len() > 1 => {
             let summary = &compilation.summary;
@@ -236,10 +236,13 @@ pub fn build(request: AotBuildRequest<'_, '_>) -> Result<AotBuild, AotBuildFailu
             let written: Vec<BuildPaths<'_>> = written
                 .map(|it| paths(&it.source_path, &it.public_path))
                 .collect();
-            let names = list_written_names(&written, &entry_points);
-            (names, found_beside_engine.path_aliases)
+            list_written_names(&written, &entry_points)
         }
-        Ok(_) | Err(_) => (Vec::new(), Vec::new()),
+        Ok(_) | Err(_) => Vec::new(),
+    };
+    let path_aliases = match &result {
+        Ok(_) if !aot.runs_in_place => found_beside_engine.path_aliases,
+        Ok(_) | Err(_) => Vec::new(),
     };
     let package_names = match &result {
         Ok(_) if !aot.runs_in_place => {

@@ -2617,6 +2617,9 @@ mod tests {
                 assert_eq!(require(ROOT, b"patterned/data.js"), Unknown);
                 assert_eq!(require(ROOT, b"patterned/data/more"), Hidden);
                 assert_eq!(require(ROOT, b"patterned/dat"), Hidden);
+                // `"./": "./"` gives every path below the package.
+                assert!(is_given_by_key(b"/", b"/lib/any.js"));
+                assert!(!is_given_by_key(b"/lib/", b"/any.js"));
                 assert_eq!(require(ROOT, b"patterned/parts/.js"), Hidden);
                 assert_eq!(require(ROOT, b"patterned/parts/any.cjs"), Hidden);
                 assert_eq!(require(ROOT, b"patterned/lib/any.js"), Hidden);

@@ -23,6 +23,8 @@ async function build(cwd: string, program: string, entryPoints: string[], flags:
 
 const executable = (folder: string) => join(folder, isWindows ? "program.exe" : "program");
 
+// Every case builds in folders of its own, so the cases run beside one another.
+
 const reported = {
   "node_modules/pkg/package.json": `{ "name": "pkg", "version": "1.0.0", "type": "module", "exports": { ".": "./index.mjs" } }\n`,
   "node_modules/pkg/index.mjs": `export { default as Route } from "./src/route.mjs";\n`,
@@ -38,20 +40,23 @@ console.log("loaded, same class:", mod.default === Route);
 `,
 };
 
-test("a file of a package that is passed as another entry point leaves the name of the package found", async () => {
-  using dir = tempDir("aot-name-of-a-package-reported", reported);
-  using elsewhere = tempDir("aot-name-of-a-package-reported-runs", {});
-  const program = executable(String(elsewhere));
-  await build(String(dir), program, ["app/main.ts", "node_modules/pkg/src/route.mjs"]);
-  const found = {
-    stdout: "resolved: ../node_modules/pkg/index.mjs\nas joined: true\nloaded, same class: true\n",
-    stderr: "",
-    exitCode: 0,
-  };
-  expect(await run([program], String(elsewhere))).toEqual(found);
-  // Where the package lies on disk below the working directory, the answer is still the compiled file.
-  expect(await run([program], String(dir))).toEqual(found);
-});
+test.concurrent(
+  "a file of a package that is passed as another entry point leaves the name of the package found",
+  async () => {
+    using dir = tempDir("aot-name-of-a-package-reported", reported);
+    using elsewhere = tempDir("aot-name-of-a-package-reported-runs", {});
+    const program = executable(String(elsewhere));
+    await build(String(dir), program, ["app/main.ts", "node_modules/pkg/src/route.mjs"]);
+    const found = {
+      stdout: "resolved: ../node_modules/pkg/index.mjs\nas joined: true\nloaded, same class: true\n",
+      stderr: "",
+      exitCode: 0,
+    };
+    expect(await run([program], String(elsewhere))).toEqual(found);
+    // Where the package lies on disk below the working directory, the answer is still the compiled file.
+    expect(await run([program], String(dir))).toEqual(found);
+  },
+);
 
 const packages = {
   "node_modules/mainpkg/package.json": `{ "name": "mainpkg", "type": "module", "main": "./entry.mjs" }\n`,
@@ -180,7 +185,7 @@ const builds: Record<string, { entryPoints: string[]; flags?: string[]; names: s
 };
 
 for (const [name, { entryPoints, flags, names }] of Object.entries(builds)) {
-  test(`a name made at run time leads to the compiled file that bun run finds: ${name}`, async () => {
+  test.concurrent(`a name made at run time leads to the compiled file that bun run finds: ${name}`, async () => {
     using dir = tempDir("aot-name-of-a-package", { ...packages, "app/main.ts": asks });
     using elsewhere = tempDir("aot-name-of-a-package-runs", {});
     const cwd = String(dir);
@@ -205,12 +210,14 @@ for (const [name, { entryPoints, flags, names }] of Object.entries(builds)) {
 }
 
 // `Bun.resolveSync()` asks as `import` does unless its third argument is false, and the build warns where that kind of load finds a file that the executable lacks (TS100099).
-test("the build warns of a name whose kind of load finds a file that is not compiled, and of no other", async () => {
-  using dir = tempDir("aot-name-of-a-package-kinds", {
-    "node_modules/dual/package.json": `{ "name": "dual", "exports": { ".": { "import": "./es.mjs", "require": "./common.cjs" } } }\n`,
-    "node_modules/dual/es.mjs": `export const which = "es";\n`,
-    "node_modules/dual/common.cjs": packages["node_modules/dual/common.cjs"],
-    "main.ts": `import path from "node:path";
+test.concurrent(
+  "the build warns of a name whose kind of load finds a file that is not compiled, and of no other",
+  async () => {
+    using dir = tempDir("aot-name-of-a-package-kinds", {
+      "node_modules/dual/package.json": `{ "name": "dual", "exports": { ".": { "import": "./es.mjs", "require": "./common.cjs" } } }\n`,
+      "node_modules/dual/es.mjs": `export const which = "es";\n`,
+      "node_modules/dual/common.cjs": packages["node_modules/dual/common.cjs"],
+      "main.ts": `import path from "node:path";
 const common = require("dual");
 const ask = (find: () => string) => {
   try {
@@ -223,26 +230,27 @@ console.log("SAID", common.which);
 console.log("SAID", ask(() => Bun.resolveSync("dual", import.meta.dir, false)));
 console.log("SAID", ask(() => Bun.resolveSync("dual", import.meta.dir)));
 `,
-  });
-  using elsewhere = tempDir("aot-name-of-a-package-kinds-runs", {});
-  const program = executable(String(elsewhere));
-  const built = await run([bunExe(), "build", "--compile", "--aot", "main.ts", "--outfile", program], String(dir));
-  const warnings = built.stderr.split("\n").filter(line => line.startsWith("warn: ") || line.startsWith("   at "));
-  expect({ warnings, exitCode: built.exitCode }).toEqual({
-    warnings: [
-      expect.stringMatching(
-        /^warn: TS100099: This path names node_modules[\\/]dual[\\/]es\.mjs, which isn't in the executable/,
-      ),
-      expect.stringMatching(/main\.ts:12:\d+$/),
-    ],
-    exitCode: 0,
-  });
-  expect(await run([program], String(elsewhere))).toEqual({
-    stdout: "SAID common\nSAID node_modules/dual/common.cjs\nSAID ERR_MODULE_NOT_FOUND\n",
-    stderr: "",
-    exitCode: 0,
-  });
-});
+    });
+    using elsewhere = tempDir("aot-name-of-a-package-kinds-runs", {});
+    const program = executable(String(elsewhere));
+    const built = await run([bunExe(), "build", "--compile", "--aot", "main.ts", "--outfile", program], String(dir));
+    const warnings = built.stderr.split("\n").filter(line => line.startsWith("warn: ") || line.startsWith("   at "));
+    expect({ warnings, exitCode: built.exitCode }).toEqual({
+      warnings: [
+        expect.stringMatching(
+          /^warn: TS100099: This path names node_modules[\\/]dual[\\/]es\.mjs, which isn't in the executable/,
+        ),
+        expect.stringMatching(/main\.ts:12:\d+$/),
+      ],
+      exitCode: 0,
+    });
+    expect(await run([program], String(elsewhere))).toEqual({
+      stdout: "SAID common\nSAID node_modules/dual/common.cjs\nSAID ERR_MODULE_NOT_FOUND\n",
+      stderr: "",
+      exitCode: 0,
+    });
+  },
+);
 
 const asking = `const path = require("node:path");
 const ask = find => {
@@ -255,23 +263,30 @@ const ask = find => {
 `;
 
 // The program starts a Worker by the name of the package, so the build wrote down the file that the Worker starts from under that name too.
-test("a Worker that is started by the name of a package leaves the name where the package says", async () => {
-  using dir = tempDir("aot-name-of-a-package-worker", {
-    "node_modules/dual/package.json": JSON.stringify({
-      name: "dual",
-      exports: {
-        ".": { import: "./es.mjs", require: "./common.cjs" },
-        "./data": "./data.json",
-        "./notes/*": "./notes/*",
-      },
-    }),
-    "node_modules/dual/es.mjs": `postMessage("es");\n`,
-    "node_modules/dual/common.cjs": `exports.which = "common";\n`,
-    "node_modules/dual/data.json": `{}\n`,
-    "node_modules/dual/notes/a.txt": `a\n`,
-    "main.cjs": `${asking}const held = require("dual");
+test.concurrent(
+  "a Worker that is started by the name of a package leaves the name where the package says",
+  async () => {
+    using dir = tempDir("aot-name-of-a-package-worker", {
+      "node_modules/dual/package.json": JSON.stringify({
+        name: "dual",
+        exports: {
+          ".": { import: "./es.mjs", require: "./common.cjs" },
+          "./data": "./data.json",
+          "./notes/*": "./notes/*",
+        },
+      }),
+      "node_modules/dual/es.mjs": `postMessage("es");\n`,
+      "node_modules/dual/common.cjs": `exports.which = "common";\n`,
+      "node_modules/dual/data.json": `{}\n`,
+      "node_modules/dual/notes/a.txt": `a\n`,
+      // These "exports" give every path below the package.
+      "node_modules/whole/package.json": `{ "name": "whole", "exports": { ".": "./index.cjs", "./": "./" } }\n`,
+      "node_modules/whole/index.cjs": `exports.which = "whole";\n`,
+      "node_modules/whole/other.cjs": `exports.which = "other";\n`,
+      "main.cjs": `${asking}const held = require("dual");
 const [name, starts] = process.argv.slice(2);
 console.log("SAID", held.which, ask(() => require.resolve(name)));
+console.log("SAID", require("whole").which, ask(() => require.resolve(name.replace("dual", "whole") + "/other.cjs")));
 // What the "exports" give a file that is not compiled is left to the disk, and what they give nothing is not found.
 console.log("SAID", ask(() => require.resolve(name + "/data")), ask(() => require.resolve(name + "/notes/a.txt")), ask(() => require.resolve(name + "/es.mjs")));
 if (starts) {
@@ -282,85 +297,120 @@ if (starts) {
   };
 }
 `,
-  });
-  using elsewhere = tempDir("aot-name-of-a-package-worker-runs", {});
-  const cwd = String(dir);
-  const beside = {
-    stdout:
-      "SAID common node_modules/dual/common.cjs\nSAID node_modules/dual/data.json dual/notes/a.txt MODULE_NOT_FOUND\nSAID es\n",
-    stderr: "",
-    exitCode: 0,
-  };
-  expect(await run([bunExe(), "main.cjs", "dual", "starts"], cwd)).toEqual(beside);
-  const program = executable(String(elsewhere));
-  await build(cwd, program, ["main.cjs"]);
-  expect(await run([program, "dual", "starts"], cwd)).toEqual(beside);
-  expect(await run([program, "dual"], String(elsewhere))).toEqual({
-    stdout: "SAID common node_modules/dual/common.cjs\nSAID MODULE_NOT_FOUND MODULE_NOT_FOUND MODULE_NOT_FOUND\n",
-    stderr: "",
-    exitCode: 0,
-  });
-});
+    });
+    using elsewhere = tempDir("aot-name-of-a-package-worker-runs", {});
+    const cwd = String(dir);
+    const beside = {
+      stdout:
+        "SAID common node_modules/dual/common.cjs\nSAID whole node_modules/whole/other.cjs\nSAID node_modules/dual/data.json dual/notes/a.txt MODULE_NOT_FOUND\nSAID es\n",
+      stderr: "",
+      exitCode: 0,
+    };
+    expect(await run([bunExe(), "main.cjs", "dual", "starts"], cwd)).toEqual(beside);
+    const program = executable(String(elsewhere));
+    await build(cwd, program, ["main.cjs"]);
+    expect(await run([program, "dual", "starts"], cwd)).toEqual(beside);
+    expect(await run([program, "dual"], String(elsewhere))).toEqual({
+      stdout:
+        "SAID common node_modules/dual/common.cjs\nSAID whole MODULE_NOT_FOUND\nSAID MODULE_NOT_FOUND MODULE_NOT_FOUND MODULE_NOT_FOUND\n",
+      stderr: "",
+      exitCode: 0,
+    });
+  },
+);
 
 // The entry point lies in a folder of a workspace package, and the `node_modules` of the package holds another copy than the one further up. Between the root of the executable and
 // the folder that all its files lie below, a folder holds no compiled file, and the build asks there too.
-test("a copy of a package in a folder above the root of the executable is found ahead of the one further up", async () => {
-  const copy = (folder: string, version: number) => ({
-    [`${folder}/node_modules/dep/package.json`]: `{ "name": "dep", "main": "./v${version}.cjs" }\n`,
-    [`${folder}/node_modules/dep/v${version}.cjs`]: `exports.version = ${version};\n`,
-  });
-  using dir = tempDir("aot-name-of-a-package-workspace", {
-    ...copy(".", 1),
-    ...copy("packages/app", 2),
-    "node_modules/tool/package.json": `{ "name": "tool", "main": "./tool.cjs" }\n`,
-    "node_modules/tool/tool.cjs": `exports.version = require("dep").version;\nexports.find = name => require.resolve(name);\n`,
-    "packages/app/src/main.cjs": `${asking}const [dep, tool] = [require("dep"), require("tool")];
+test.concurrent(
+  "a copy of a package in a folder above the root of the executable is found ahead of the one further up",
+  async () => {
+    const copy = (folder: string, version: number) => ({
+      [`${folder}/node_modules/dep/package.json`]: `{ "name": "dep", "main": "./v${version}.cjs" }\n`,
+      [`${folder}/node_modules/dep/v${version}.cjs`]: `exports.version = ${version};\n`,
+    });
+    using dir = tempDir("aot-name-of-a-package-workspace", {
+      ...copy(".", 1),
+      ...copy("packages/app", 2),
+      "node_modules/tool/package.json": `{ "name": "tool", "main": "./tool.cjs" }\n`,
+      "node_modules/tool/tool.cjs": `exports.version = require("dep").version;\nexports.find = name => require.resolve(name);\n`,
+      "packages/app/src/main.cjs": `${asking}const [dep, tool] = [require("dep"), require("tool")];
 const name = process.argv[2];
 const from = found => path.relative(path.join(__dirname, "..", "..", ".."), found).replaceAll("\\\\", "/");
 console.log("SAID", dep.version, tool.version, from(require.resolve(name)), from(tool.find(name)));
 console.log("SAID", ask(() => Bun.resolveSync(name, __dirname)));
 `,
-  });
-  using elsewhere = tempDir("aot-name-of-a-package-workspace-runs", {});
-  const cwd = join(String(dir), "packages", "app");
-  const said = {
-    stdout: "SAID 2 1 packages/app/node_modules/dep/v2.cjs node_modules/dep/v1.cjs\nSAID node_modules/dep/v2.cjs\n",
-    stderr: "",
-    exitCode: 0,
-  };
-  expect(await run([bunExe(), join("src", "main.cjs"), "dep"], cwd)).toEqual(said);
-  const program = executable(String(elsewhere));
-  await build(cwd, program, [join("src", "main.cjs")]);
-  expect(await run([program, "dep"], String(elsewhere))).toEqual(said);
-});
+    });
+    using elsewhere = tempDir("aot-name-of-a-package-workspace-runs", {});
+    const cwd = join(String(dir), "packages", "app");
+    const said = {
+      stdout: "SAID 2 1 packages/app/node_modules/dep/v2.cjs node_modules/dep/v1.cjs\nSAID node_modules/dep/v2.cjs\n",
+      stderr: "",
+      exitCode: 0,
+    };
+    expect(await run([bunExe(), join("src", "main.cjs"), "dep"], cwd)).toEqual(said);
+    const program = executable(String(elsewhere));
+    await build(cwd, program, [join("src", "main.cjs")]);
+    expect(await run([program, "dep"], String(elsewhere))).toEqual(said);
+  },
+);
 
-// The "paths" of a tsconfig.json lead a name to a file of the project for the folders that the tsconfig.json applies to. A folder with a tsconfig.json of its own finds the package.
-test("a name that a tsconfig.json leads elsewhere still leads to the package from a folder with another tsconfig.json", async () => {
-  using dir = tempDir("aot-name-of-a-package-tsconfig", {
-    "tsconfig.json": `{ "compilerOptions": { "paths": { "aliased": ["./stub.ts"] } } }\n`,
-    "stub.ts": `export const which = "stub";\n`,
-    "node_modules/aliased/package.json": `{ "name": "aliased", "type": "module", "main": "./entry.mjs" }\n`,
-    "node_modules/aliased/entry.mjs": `export const which = "package";\n`,
-    "inner/tsconfig.json": `{}\n`,
-    "inner/asks.ts": `import path from "node:path";
-import { which } from "aliased";
-export const said = (name: string) => [which, path.basename(Bun.resolveSync(name, import.meta.dir))].join(" ");
+// The "paths" and the "baseUrl" of a tsconfig.json lead a name to a file of the project for the folders that the tsconfig.json applies to, ahead of a package of that name. A folder with a
+// tsconfig.json of its own finds the package.
+test.concurrent(
+  "a name that a tsconfig.json leads elsewhere leads there, and to the package from a folder with another tsconfig.json",
+  async () => {
+    using dir = tempDir("aot-name-of-a-package-tsconfig", {
+      "tsconfig.json": `{ "compilerOptions": { "baseUrl": "./src", "paths": { "aliased": ["../stub.ts"], "@lib/*": ["./lib-*.ts"] } } }\n`,
+      "stub.ts": `export const which = "stub";\n`,
+      "src/lib-a.ts": `export const which = "lib";\n`,
+      "src/based.ts": `export const which = "of the base";\n`,
+      "node_modules/aliased/package.json": `{ "name": "aliased", "type": "module", "main": "./entry.mjs" }\n`,
+      "node_modules/aliased/entry.mjs": `export const which = "package";\n`,
+      "node_modules/based/package.json": `{ "name": "based", "type": "module", "main": "./entry.mjs" }\n`,
+      "node_modules/based/entry.mjs": `export const which = "package";\n`,
+      "inner/tsconfig.json": `{}\n`,
+      "inner/asks.ts": `import path from "node:path";
+import { which as aliased } from "aliased";
+import { which as based } from "based";
+export const held = [aliased, based].join(" ");
+export const find = (name: string, from = import.meta.dir) => {
+  try {
+    return path.basename(Bun.resolveSync(name, from));
+  } catch (error) {
+    return (error as { code?: string }).code;
+  }
+};
 `,
-    "main.ts": `import { which } from "aliased";
-import { said } from "./inner/asks";
-console.log("SAID", which, said(process.argv[2]));
+      "main.ts": `import { which as aliased } from "aliased";
+import { which as lib } from "@lib/a";
+import { which as based } from "based";
+import { find, held } from "./inner/asks";
+console.log("SAID", aliased, "/", lib, "/", based, "/", held);
+for (const name of process.argv.slice(2)) console.log("SAID", name, find(name, import.meta.dir), find(name));
 `,
-  });
-  using elsewhere = tempDir("aot-name-of-a-package-tsconfig-runs", {});
-  const said = { stdout: "SAID stub package entry.mjs\n", stderr: "", exitCode: 0 };
-  expect(await run([bunExe(), "main.ts", "aliased"], String(dir))).toEqual(said);
-  const program = executable(String(elsewhere));
-  await build(String(dir), program, ["main.ts"]);
-  expect(await run([program, "aliased"], String(elsewhere))).toEqual(said);
-});
+    });
+    using elsewhere = tempDir("aot-name-of-a-package-tsconfig-runs", {});
+    const names = ["aliased", "@lib/a", "based"];
+    const said = {
+      stdout: [
+        "SAID stub / lib / of the base / package package",
+        "SAID aliased stub.ts entry.mjs",
+        "SAID @lib/a lib-a.ts ERR_MODULE_NOT_FOUND",
+        "SAID based based.ts entry.mjs",
+        "",
+      ].join("\n"),
+      stderr: "",
+      exitCode: 0,
+    };
+    expect(await run([bunExe(), "main.ts", ...names], String(dir))).toEqual(said);
+    const program = executable(String(elsewhere));
+    await build(String(dir), program, ["main.ts"]);
+    expect(await run([program, ...names], String(elsewhere))).toEqual(said);
+  },
+);
 
 // An obfuscated executable holds the path of no module that nobody reads. What the build writes down for a name is such a path, and here nobody makes a name.
-test("an obfuscated executable holds the path of no package whose name nobody makes", async () => {
+test.concurrent("an obfuscated executable holds the path of no package whose name nobody makes", async () => {
   using dir = tempDir("aot-name-of-a-package-obfuscated", {
     "main.cjs": `const { quiet } = require("quietFolder");\nconsole.log("SAID", quiet(1));\n`,
     "node_modules/quietFolder/package.json": `{ "name": "quietFolder", "main": "./quietBystander.js" }\n`,
@@ -375,24 +425,27 @@ test("an obfuscated executable holds the path of no package whose name nobody ma
 });
 
 // The keys of the "exports" of a package are no paths of modules, so an obfuscated executable keeps them where it keeps a name of the package.
-test("an obfuscated executable leaves to the disk what a key gives a file that is not compiled", async () => {
-  using dir = tempDir("aot-name-of-a-package-obfuscated-keys", {
-    "main.cjs": `${asking}const held = require("open");
+test.concurrent(
+  "an obfuscated executable leaves to the disk what a key gives a file that is not compiled",
+  async () => {
+    using dir = tempDir("aot-name-of-a-package-obfuscated-keys", {
+      "main.cjs": `${asking}const held = require("open");
 const name = process.argv[2];
 console.log("SAID", held.which, ask(() => require.resolve(name)), ask(() => require.resolve(name + "/notes/a.txt")), ask(() => require.resolve(name + "/index.cjs")));
 `,
-    "node_modules/open/package.json": `{ "name": "open", "exports": { ".": "./index.cjs", "./notes/*": "./notes/*" } }\n`,
-    "node_modules/open/index.cjs": `exports.which = "open";\n`,
-    "node_modules/open/notes/a.txt": `a\n`,
-  });
-  const cwd = String(dir);
-  const said = {
-    stdout: "SAID open node_modules/open/index.cjs open/notes/a.txt MODULE_NOT_FOUND\n",
-    stderr: "",
-    exitCode: 0,
-  };
-  expect(await run([bunExe(), "main.cjs", "open"], cwd)).toEqual(said);
-  const program = executable(join(cwd, "out"));
-  await build(cwd, program, ["main.cjs", "node_modules/open/index.cjs"], [buildFlags.obfuscate]);
-  expect(await run([program, "open"], cwd)).toEqual(said);
-});
+      "node_modules/open/package.json": `{ "name": "open", "exports": { ".": "./index.cjs", "./notes/*": "./notes/*" } }\n`,
+      "node_modules/open/index.cjs": `exports.which = "open";\n`,
+      "node_modules/open/notes/a.txt": `a\n`,
+    });
+    const cwd = String(dir);
+    const said = {
+      stdout: "SAID open node_modules/open/index.cjs open/notes/a.txt MODULE_NOT_FOUND\n",
+      stderr: "",
+      exitCode: 0,
+    };
+    expect(await run([bunExe(), "main.cjs", "open"], cwd)).toEqual(said);
+    const program = executable(join(cwd, "out"));
+    await build(cwd, program, ["main.cjs", "node_modules/open/index.cjs"], [buildFlags.obfuscate]);
+    expect(await run([program, "open"], cwd)).toEqual(said);
+  },
+);

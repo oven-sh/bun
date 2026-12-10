@@ -17,8 +17,8 @@
     }
   },
   "aot/the-name-of-a-package-leads-to-its-compiled-file-that-is-no-entry-point.test.ts": {
-    "default": 11000,
-    "asan": 44000
+    "default": 4000,
+    "asan": 16000
   },
   "aot/transpiler-parity-5.test.ts": {
     "default": 17000,

@@ -1017,13 +1017,13 @@ impl ExportsMap {
         .collect()
     }
 
-    /// The keys below the package, without their dot: `/feature`, `/parts/*`, and `/lib/` for a folder.
+    /// The keys below the package, without their dot: `/feature`, `/parts/*`, and `/lib/` for a folder, which is `/` for the folder of the package.
     pub fn keys_below_package(&self) -> Vec<&[u8]> {
         let EntryData::Map(map) = &self.root.data else {
             return Vec::new();
         };
         let keys = map.list.iter().map(|entry| &entry.key[..]);
-        keys.filter(|key| key.starts_with(b"./") && key.len() > 2)
+        keys.filter(|key| key.starts_with(b"./"))
             .map(|key| &key[1..])
             .collect()
     }
@@ -2388,5 +2388,12 @@ mod tests {
         };
         assert!(plain.subpaths_that_lead_to(b"/index.js").is_empty());
         assert!(plain.keys_below_package().is_empty());
+        // The folder of the package itself is a key of a folder too.
+        let open = ExportsMap {
+            root: map(&[(b".", text(b"./index.js")), (b"./", text(b"./"))]),
+        };
+        assert_eq!(open.subpaths_that_lead_to(b"/lib/a.js"), [b"/lib/a.js"]);
+        assert_eq!(open.keys_below_package(), [&b"/"[..]]);
+        assert!(open.written_subpaths().is_empty());
     }
 }

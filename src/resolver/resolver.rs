@@ -3574,7 +3574,8 @@ impl<'a> Resolver<'a> {
     ) -> Option<MatchStatus> {
         let abs_package_path: &[u8] =
             abs_path_in(bufs!(esm_absolute_package_path), &[node_path, esm.name])?;
-        let pkg_dir_info = self.dir_info_cached(abs_package_path).ok().flatten()?;
+        // No error for a directory that cannot be read: a file of this name can still be found.
+        let pkg_dir_info = self.read_dir_info_ignore_error(abs_package_path)?;
         if let Some(debug) = self.debug_logs.as_mut() {
             debug.add_note_fmt(format_args!(
                 "Checking for \"exports\" of the package in the NODE_PATH directory \"{}\"",

@@ -648,10 +648,10 @@ describe("NODE_PATH test", () => {
       expect(hidden.exitCode).toBe(1);
     });
 
-    // Mode 0711: a package in the directory can be opened by name, and the directory cannot be listed.
+    // Mode 0311: a package in the directory can be opened by name, and the owner cannot list the directory.
     it.skipIf(isWindows || isRoot)("is resolved through it in a directory that cannot be listed", async () => {
       using dir = tempDir("node-path-exports-unlisted", files());
-      chmodSync(join(String(dir), "first"), 0o711);
+      chmodSync(join(String(dir), "first"), 0o311);
       try {
         const specifiers = ["exports-pkg", "exports-pkg/api/types", "exports-pkg/lib/hidden.js"];
         const result = await bunRun(
@@ -667,6 +667,27 @@ describe("NODE_PATH test", () => {
         expect(result.exitCode).toBe(0);
       } finally {
         chmodSync(join(String(dir), "first"), 0o755);
+      }
+    });
+
+    it.skipIf(isWindows || isRoot)("a folder that cannot be read does not hide a file of its name", async () => {
+      using dir = tempDir("node-path-exports-unreadable", {
+        "first/utils/package.json": JSON.stringify({ exports: "./entry.js" }),
+        "first/utils/entry.js": `module.exports = "first/utils/entry.js";`,
+        "first/utils.js": `module.exports = "first/utils.js";`,
+        "app/entry.cjs": `console.log(require("utils"));`,
+      });
+      const entry = join(String(dir), "app", "entry.cjs");
+      const env = { NODE_PATH: nodePath(String(dir)) };
+      chmodSync(join(String(dir), "first", "utils"), 0o000);
+      try {
+        expect(await bunRun(["--no-install", entry], env)).toSpawn("first/utils.js");
+        const built = await bunRun(["build", "--target=bun", entry], env);
+        expect(built.stderr).toBe("");
+        expect(built.stdout).toContain(`"first/utils.js"`);
+        expect(built.exitCode).toBe(0);
+      } finally {
+        chmodSync(join(String(dir), "first", "utils"), 0o755);
       }
     });
 

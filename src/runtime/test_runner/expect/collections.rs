@@ -176,7 +176,10 @@ impl Expect {
         } else if expected.is_iterable(global)? {
             any_iterated(global, expected, move |item| item.jest_deep_equals(received, global))?
         } else {
-            return Err(throw_not_a_list(global));
+            return Err(global.throw(format_args!(
+                "Expected value must be an array or an iterable object: {}",
+                m.show(expected)
+            )));
         };
         if m.passes(matched) { m.pass() } else { m.fail_expected_to("be one of", expected, received) }
     }

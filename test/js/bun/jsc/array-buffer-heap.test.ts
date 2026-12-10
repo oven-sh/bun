@@ -661,9 +661,11 @@ describe.concurrent("the heap of ArrayBuffer bytes", () => {
   });
 
   // With a deallocator too: the library may go on using the memory until that is called.
-  test.skipIf(isASAN || !(isLinux || isMacOS))("a view of native memory that has a deallocator is a view of that memory", async () => {
-    using dir = tempDir("native-memory-with-deallocator", {
-      "library.c": `
+  test.skipIf(isASAN || !(isLinux || isMacOS))(
+    "a view of native memory that has a deallocator is a view of that memory",
+    async () => {
+      using dir = tempDir("native-memory-with-deallocator", {
+        "library.c": `
         void* malloc(unsigned long);
         void free(void*);
         int freed;
@@ -674,8 +676,8 @@ describe.concurrent("the heap of ArrayBuffer bytes", () => {
         int read_second(unsigned char* bytes) { return bytes[1]; }
         int count_freed(void) { return freed; }
       `,
-    });
-    const script = `
+      });
+      const script = `
       const { cc, ptr, toArrayBuffer, toBuffer } = require("bun:ffi");
       const { symbols } = cc({
         source: ${JSON.stringify(join(String(dir), "library.c"))},
@@ -701,9 +703,10 @@ describe.concurrent("the heap of ArrayBuffer bytes", () => {
         return { sameAddress, freed, seenByScript: bytes[0], seenByLibrary: symbols.read_second(native) };
       })));
     `;
-    const seen = { sameAddress: true, freed: 0, seenByScript: 9, seenByLibrary: 7 };
-    expect(await run(script)).toEqual(prints([seen, seen]));
-  });
+      const seen = { sameAddress: true, freed: 0, seenByScript: 9, seenByLibrary: 7 };
+      expect(await run(script)).toEqual(prints([seen, seen]));
+    },
+  );
 
   // Native code allocates a block in whatever way, and hands it to an ArrayBuffer to free. That is checked in one place.
   test.skipIf(!hasRange)("a block that native code hands over lies among bytes", async () => {

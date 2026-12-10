@@ -636,13 +636,15 @@ describe.concurrent.skipIf(isASAN)("the native allocator", () => {
   });
 
   // A system call fails where a load would end the process. With malloc domains no block is sampled.
-  test.skipIf(!isLinux || hasMallocDomains)("puts a guard page after a sampled block, and over it once it is freed", async () => {
-    using dir = tempDir("guarded-block", {});
-    await using proc = Bun.spawn({
-      cmd: [
-        bunExe(),
-        "-e",
-        `
+  test.skipIf(!isLinux || hasMallocDomains)(
+    "puts a guard page after a sampled block, and over it once it is freed",
+    async () => {
+      using dir = tempDir("guarded-block", {});
+      await using proc = Bun.spawn({
+        cmd: [
+          bunExe(),
+          "-e",
+          `
         import { ptr, toArrayBuffer } from "bun:ffi";
         import { openSync, writeSync } from "node:fs";
         const fd = openSync("out", "w");
@@ -659,15 +661,16 @@ describe.concurrent.skipIf(isASAN)("the native allocator", () => {
         buffer.transfer(0);
         console.log(JSON.stringify({ last, after, freed: read(0) }));
         `,
-      ],
-      cwd: String(dir),
-      env: { ...bunEnv, MIMALLOC_GUARDED_SAMPLE_RATE: "1", MIMALLOC_GUARDED_MIN: "77000" },
-      stderr: "inherit",
-    });
-    const [stdout, exitCode] = await Promise.all([proc.stdout.text(), proc.exited]);
-    expect(JSON.parse(stdout)).toEqual({ last: 1, after: "EFAULT", freed: "EFAULT" });
-    expect(exitCode).toBe(0);
-  });
+        ],
+        cwd: String(dir),
+        env: { ...bunEnv, MIMALLOC_GUARDED_SAMPLE_RATE: "1", MIMALLOC_GUARDED_MIN: "77000" },
+        stderr: "inherit",
+      });
+      const [stdout, exitCode] = await Promise.all([proc.stdout.text(), proc.exited]);
+      expect(JSON.parse(stdout)).toEqual({ last: 1, after: "EFAULT", freed: "EFAULT" });
+      expect(exitCode).toBe(0);
+    },
+  );
 
   test.skipIf(isWindows)("writes a heap profile for its owner alone, and not through a link", async () => {
     using dir = tempDir("native-heap-profile", { other: "intact" });

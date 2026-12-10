@@ -19,9 +19,9 @@ RefPtr<ArrayBuffer> tryCopySensitiveBytes(std::span<const uint8_t> bytes)
 #if BUSE(MIMALLOC_DOMAINS)
     // Among bytes from the start: what BoringSSL allocates would be moved there by ArrayBufferContents, with a destructor that does not clear it.
     std::call_once(once, [] { destructor.construct(createSharedTask<void(void*)>([](void* copy) {
-        OPENSSL_cleanse(copy, WTF::sizeFromHereToEndOfMallocedBlock(copy));
-        Gigacage::free(Gigacage::Primitive, copy);
-    })); });
+                                  OPENSSL_cleanse(copy, WTF::sizeFromHereToEndOfMallocedBlock(copy));
+                                  Gigacage::free(Gigacage::Primitive, copy);
+                              })); });
     auto* data = static_cast<uint8_t*>(Gigacage::tryMalloc(Gigacage::Primitive, size));
 #else
     std::call_once(once, [] { destructor.construct(createSharedTask<void(void*)>([](void* copy) { OPENSSL_free(copy); })); });

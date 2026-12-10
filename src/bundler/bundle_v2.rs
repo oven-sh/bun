@@ -1767,6 +1767,7 @@ pub mod bv2_impl {
             let mut ct = Transpiler::for_worker(this_transpiler, arena, this_transpiler.log());
 
             ct.options.target = Target::Browser;
+            ct.options.take_back_defines_left_to_runtime();
             // Don't inherit SSR mode from the server target: the SSR pass
             // drops hook setter bindings, which is invalid for browser code.
             if ct.options.react_compiler.is_ssr() {

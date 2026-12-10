@@ -41,7 +41,7 @@ const startsAProgram = {
   features: featuresOf("cli", "spawn", "native-code"),
 };
 
-const sendsACrashReport = ["fork", "execve"];
+const sendsACrashReport = ["posix_spawn"];
 
 const loadsNativeCode = {
   functions: ["dlopen", "dlmopen"],

@@ -19,7 +19,12 @@ for (const mock of ["vi.mock", "vi.doMock"]) {
       const call = `${mock}("tides", ${factory});`;
       using dir = tempDir("aot-mock-of-package", {
         "package.json": "{}\n",
-        "node_modules/tides/package.json": JSON.stringify({ name: "tides", version: "1.0.0", type: "module", main: "index.js" }),
+        "node_modules/tides/package.json": JSON.stringify({
+          name: "tides",
+          version: "1.0.0",
+          type: "module",
+          main: "index.js",
+        }),
         "node_modules/tides/index.js": `export const flood = "flood";\nexport const ebb = () => "ebb";\nexport const moon = "real";\n`,
         "harbor.ts": `import { ebb, flood, moon } from "tides";\nexport const report = () => [moon, flood, ebb()].join(", ");\n`,
         "setup.ts": `import { jest, vi } from "bun:test";

@@ -140,7 +140,6 @@ export const BroadcastChannel = b.class({
     "@@inspectCustom": {
       args: { depth: b.any, options: b.any },
       returns: b.string.local,
-      name: "anonymous",
       passThis: true,
       ...js,
     },

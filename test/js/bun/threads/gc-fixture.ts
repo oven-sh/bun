@@ -1,0 +1,169 @@
+import { heapStats, profile } from "bun:jsc";
+import assert from "node:assert";
+import { Session } from "node:inspector/promises";
+import { isMainThread, parentPort, Worker } from "node:worker_threads";
+
+const MB = 1024 * 1024;
+
+function inParallel<T>(count: number, fn: (index: number) => T): T[] {
+  return Array.from({ length: count }, (_, i) => new Thread(fn, i)).map(thread => thread.join());
+}
+
+function whileOthersAllocate<T>(fn: () => T): T {
+  const state = { stop: false };
+  const others = [0, 1].map(
+    () =>
+      new Thread(() => {
+        let last: unknown;
+        for (let i = 0; !Atomics.load(state, "stop"); i++) last = [new Headers({ i: `${i}` }), new URL(`a:${i}`)];
+        return last;
+      }),
+  );
+  try {
+    return fn();
+  } finally {
+    Atomics.store(state, "stop", true);
+    for (const thread of others) thread.join();
+  }
+}
+
+class Kept {}
+
+const cases: Record<string, () => unknown> = {
+  "statistics count the objects of every thread"() {
+    const kept = inParallel(3, () => Array.from({ length: 1000 }, (_, i) => [new Date(i), new Array(500).fill(i)]));
+    Bun.gc(true);
+    // One more than before, so that one of them has a heap that has never been collected.
+    const barrier = { arrived: 0 };
+    const read = () => [heapStats(), process.memoryUsage()] as const;
+    const results = inParallel(4, () => {
+      Atomics.add(barrier, "arrived", 1);
+      while (Atomics.load(barrier, "arrived") < 4) Atomics.wait(barrier, "arrived", barrier.arrived, 1);
+      return read();
+    });
+    for (const [stats, usage] of [read(), ...results]) {
+      assert(stats.objectTypeCounts.Date >= kept.flat().length);
+      for (const size of [stats.heapSize, stats.heapCapacity, usage.heapUsed, usage.heapTotal]) assert(size > 11 * MB);
+    }
+  },
+
+  "heap snapshots have the objects of every thread"() {
+    const kept = inParallel(3, () => Array.from({ length: 100 }, () => new Kept())).flat();
+    const count = () => {
+      const { snapshot, nodes, strings } = JSON.parse(Bun.generateHeapSnapshot("v8"));
+      const { node_fields, node_types } = snapshot.meta;
+      let result = 0;
+      for (let i = 0; i < nodes.length; i += node_fields.length)
+        if (node_types[0][nodes[i]] === "object" && strings[nodes[i + 1]] === "Kept") result++;
+      return result;
+    };
+    whileOthersAllocate(() => {
+      assert(new Thread(count).join() >= kept.length);
+      assert(count() >= kept.length);
+      assert(new Thread(() => Bun.generateHeapSnapshot()).join().nodeClassNames.includes("Kept"));
+    });
+  },
+
+  async "a thread that waits in its event loop frees its dead objects"() {
+    const holder: unknown[] = [];
+    const lock = new Lock();
+    const release = await lock.asyncHold();
+    const state = { filled: false };
+    Bun.gc(true);
+    const before = process.memoryUsage().heapTotal;
+    const thread = new Thread(() => {
+      for (let i = 0; i < 8000; i++) holder.push(new Array(500).fill(i));
+      Atomics.store(state, "filled", true);
+      Atomics.notify(state, "filled");
+      return lock.asyncHold(() => {});
+    });
+    Atomics.wait(state, "filled", false);
+    assert(process.memoryUsage().heapTotal > before + 24 * MB);
+    // Twice, in case it was not asleep the first time.
+    for (let round = 0; round < 2; round++) {
+      const limit = process.memoryUsage().heapTotal - 10 * MB;
+      holder.length -= 4000;
+      Bun.gc(true);
+      while (process.memoryUsage().heapTotal > limit) Bun.sleepSync(10);
+      Bun.sleepSync(round ? 0 : 200);
+    }
+    release();
+    await thread.asyncJoin();
+  },
+
+  async "threads collect while the main thread waits in its event loop"() {
+    const thread = new Thread(async () => {
+      const refs = Array.from({ length: 100 }, () => new WeakRef({}));
+      await new Promise(setImmediate);
+      Bun.gc(true);
+      return refs.filter(ref => ref.deref()).length;
+    });
+    assert((await thread.asyncJoin()) < 10);
+  },
+
+  "an error keeps its stack when its function has been collected"() {
+    const errors = inParallel(3, index =>
+      Array.from(
+        { length: 20 },
+        (_, i) => new Function(`return function gone${index}_${i}() { return [new Error] }`)()()[0],
+      ),
+    );
+    whileOthersAllocate(() => Bun.gc(true));
+    errors.forEach((list, index) => list.forEach((error, i) => assert(error.stack.includes(`gone${index}_${i}`))));
+  },
+
+  "the sampling profiler sees a function that another thread has made"() {
+    const spin = new Thread(() => {
+      return function spinHere() {
+        let last: unknown;
+        for (let i = 0; i < 50_000; i++) last = { i };
+        return last;
+      };
+    }).join();
+    const sample = () => {
+      while (!profile(spin, 100).functions.includes("spinHere"));
+    };
+    whileOthersAllocate(() => {
+      sample();
+      new Thread(sample).join();
+    });
+  },
+
+  async "precise coverage has a script that only another thread has run"() {
+    const session = new Session();
+    session.connect();
+    await session.post("Profiler.enable");
+    await session.post("Profiler.startPreciseCoverage", { callCount: true, detailed: true });
+    const covered = new Thread(() => {
+      const fn = require("node:vm").runInThisContext("(function covered() {})", { filename: "/covered.js" });
+      fn();
+      return fn;
+    }).join();
+    const { result } = await session.post("Profiler.takePreciseCoverage");
+    assert(result.some(script => script.url.endsWith(`/${covered.name}.js`)));
+  },
+
+  async "Workers end while their threads collect"() {
+    await Promise.all(
+      [0, 1].map(async () => {
+        const worker = new Worker(import.meta.filename);
+        await new Promise((resolve, reject) => worker.once("message", resolve).once("error", reject));
+        await worker.terminate();
+      }),
+    );
+  },
+};
+
+if (isMainThread) {
+  await cases[process.argv[2]]();
+  console.log("ok");
+} else {
+  whileOthersAllocate(() => {
+    const collector = new Thread(() => {
+      for (;;) Bun.gc(true);
+    });
+    Bun.gc(true);
+    parentPort!.postMessage("running");
+    collector.join();
+  });
+}

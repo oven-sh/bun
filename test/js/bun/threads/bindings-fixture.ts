@@ -1,9 +1,8 @@
 import { cc } from "bun:ffi";
 import { Database } from "bun:sqlite";
-import { mock } from "bun:test";
+import { mock, vi } from "bun:test";
 import assert from "node:assert/strict";
 import { createCipheriv, createHash, createHmac } from "node:crypto";
-import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { StringDecoder } from "node:string_decoder";
 import { MIMEType, isDeepStrictEqual } from "node:util";
@@ -21,7 +20,7 @@ function race<T>(fn: (thread: number) => T): T[] {
       new Thread(() => {
         Atomics.add(gate, "arrived", 1);
         Atomics.notify(gate, "arrived");
-        for (let seen; (seen = Atomics.load(gate, "arrived")) < THREADS; ) Atomics.wait(gate, "arrived", seen);
+        for (let seen; (seen = Atomics.load(gate, "arrived")) < THREADS;) Atomics.wait(gate, "arrived", seen);
         return fn(thread);
       }),
   ).map(it => it.join());
@@ -120,9 +119,12 @@ const cases: Record<string, () => unknown> = {
   },
 
   "one iterator gives each entry once"() {
-    const iterator = new URLSearchParams(Array.from({ length: STEPS }, (_, i) => ["k" + i, ""])).keys();
-    const keys = race(() => [...iterator]).flat();
-    assert.deepEqual([keys.length, new Set(keys).size], [STEPS, STEPS]);
+    const entries = Array.from({ length: STEPS * 5 }, (_, i): [string, string] => ["k" + i, "v"]);
+    for (const Collection of [URLSearchParams, Headers, Bun.CookieMap]) {
+      const iterator = new Collection(entries).keys();
+      const keys = race(() => [...iterator]).flat();
+      assert.deepEqual([keys.length, new Set(keys).size], [entries.length, entries.length]);
+    }
   },
 
   "FormData and cookies"() {
@@ -151,7 +153,7 @@ const cases: Record<string, () => unknown> = {
       () => parsed.push(new Response(form).formData()),
     );
     for (const copy of await Promise.all(parsed))
-      for (const [name, value] of copy) assert.equal(await new Response(value).text(), name);
+      for (const [name, value] of copy.entries()) assert.equal(await new Response(value).text(), name);
   },
 
   "hashes and ciphers"() {
@@ -265,6 +267,8 @@ const cases: Record<string, () => unknown> = {
     refusedElsewhere(
       () => process.chdir("."),
       () => process.dlopen({ exports: {} }, "addon.node"),
+      () => new Bun.WebView({ width: 1, height: 1 }),
+      () => vi.stubEnv("A", "a"),
     );
     assert.deepEqual(new Set(race(() => process.cwd())), new Set([process.cwd()]));
   },
@@ -342,13 +346,14 @@ const cases: Record<string, () => unknown> = {
   async "Node-API stays on the main thread"() {
     const compile = () =>
       cc({
-        source: join(import.meta.dir, "bindings-fixture.c"),
+        source: "addon.c",
         symbols: {
           make_counter: { args: ["napi_env"], returns: "napi_value" },
+          make_external: { args: ["napi_env"], returns: "napi_value" },
           watch: { args: ["napi_env", "napi_value"], returns: "napi_value" },
         },
       });
-    const { make_counter, watch } = compile().symbols as any;
+    const { make_counter, make_external, watch } = compile().symbols as any;
     const counter = make_counter();
     refusedElsewhere(compile, make_counter, counter);
 
@@ -362,11 +367,19 @@ const cases: Record<string, () => unknown> = {
       Bun.gc(true);
       await new Promise(setImmediate);
     }
+
+    // The last reference to the contents goes on another thread.
+    const externals: ArrayBuffer[] = Array.from({ length: 4 * objects.length }, () => make_external());
+    new Thread(() => externals.forEach(it => it.transfer(0))).join();
+    externals.length = 0;
+    while (counter() < 4 * objects.length) {
+      Bun.gc(true);
+      await new Promise(setImmediate);
+    }
   },
 
   async "a bundler plugin's promise is settled by another thread"() {
-    const elsewhere = <T>(value: T) =>
-      new Promise<T>(resolve => setImmediate(() => new Thread(() => resolve(value))));
+    const elsewhere = <T>(value: T) => new Promise<T>(resolve => setImmediate(() => new Thread(() => resolve(value))));
     const { outputs } = await Bun.build({
       entrypoints: ["virtual"],
       plugins: [
@@ -388,9 +401,10 @@ const cases: Record<string, () => unknown> = {
       refusedElsewhere(
         () => structuredClone(restricted),
         () => structuredClone({ restricted }),
-        () => Bun.deepEquals(restricted, make()),
         () => isDeepStrictEqual(make(), restricted),
       );
+      // The entries of a Map or a Set are not properties.
+      if (!("size" in restricted)) refusedElsewhere(() => Bun.deepEquals(restricted, make()));
       assert.deepEqual(structuredClone(restricted), make());
       assert.deepEqual(restricted, make());
       assert.equal(Bun.inspect(restricted), Bun.inspect(make()));

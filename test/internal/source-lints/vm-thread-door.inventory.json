@@ -58,6 +58,14 @@
   "src/jsc/hot_reloader.rs": {
     "thread spawn": 1
   },
+  "src/jsc/js_threads/runner.rs": {
+    "unsafe impl Send": [
+      "Group"
+    ],
+    "unsafe impl Sync": [
+      "Group"
+    ]
+  },
   "src/jsc/thread_isolated.rs": {
     "unsafe impl Send": [
       "ThreadIsolated<T>"
@@ -144,6 +152,11 @@
   "src/runtime/image/Image.rs": {
     "unsafe impl Send": [
       "PipelineTask"
+    ]
+  },
+  "src/runtime/ipc_host.rs": {
+    "unsafe impl Send": [
+      "MessageOfThread"
     ]
   },
   "src/runtime/napi/napi_body.rs": {

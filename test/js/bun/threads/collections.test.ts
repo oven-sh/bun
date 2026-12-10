@@ -9,6 +9,7 @@ const names = [
   "getOrInsert and delete have one winner",
   "iteration",
   "a shared iterator gives each entry once",
+  "an iterator helper closes its source once",
   "cloning and inspecting",
   "WeakRef keeps its target for the job of the thread that read it",
   "FinalizationRegistry calls back on its thread, then on the main thread",

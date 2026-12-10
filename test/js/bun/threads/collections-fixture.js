@@ -124,6 +124,24 @@ const cases = {
     }
   },
 
+  "an iterator helper closes its source once"() {
+    const closed = new Int32Array(new SharedArrayBuffer(steps * 20));
+    const helpers = range(closed.length).map(i =>
+      Iterator.from({ next: () => ({}), return: () => ({ value: Atomics.add(closed, i, 1) }) }).map(value => value),
+    );
+    inParallel(4, thread => {
+      for (let i = 0; i < helpers.length; ) {
+        try {
+          thread ? helpers[i].return() : helpers[i].next();
+          i++;
+        } catch (error) {
+          same(error.message, "Generator is executing");
+        }
+      }
+    });
+    for (const times of closed) same(times, 1);
+  },
+
   "cloning and inspecting"() {
     const printedKeys = collection =>
       Array.from(Bun.inspect(collection).matchAll(/^ +(\d+)[:,]/gm), match => +match[1]);

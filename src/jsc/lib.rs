@@ -539,6 +539,7 @@ pub fn initialize(options: InitializeOptions) {
             options.is_compiler,
         )
     };
+    js_threads::did_initialize_engine();
 }
 
 #[bun_core::define_linked(bun_yarr)]
@@ -1256,6 +1257,7 @@ pub use self::js_property_iterator::{
 pub mod event_loop;
 pub use self::event_loop as EventLoop;
 pub mod job;
+pub mod js_threads;
 pub use self::event_loop::{
     ConcurrentCppTask, ConcurrentTask, CppTask, DeferredTaskQueue, EventLoopHandle, EventLoopTask,
     GarbageCollectionController, MiniEventLoop, PosixSignalTask, Stopped, Task, WorkPool,

@@ -21,6 +21,10 @@ unsafe extern "C" {
     safe fn Bun__generateHeapSnapshotV8(vm: &VM) -> BunString;
 }
 
+pub(crate) fn generate_heap_snapshot_v8(vm: &VM) -> BunString {
+    Bun__generateHeapSnapshotV8(vm)
+}
+
 pub(crate) fn generate_and_write_profile(
     vm: &VM,
     config: &HeapProfilerConfig,
@@ -28,7 +32,7 @@ pub(crate) fn generate_and_write_profile(
     let profile_string = if config.text_format {
         Bun__generateHeapProfile(vm)
     } else {
-        Bun__generateHeapSnapshotV8(vm)
+        generate_heap_snapshot_v8(vm)
     };
 
     if profile_string.is_empty() {

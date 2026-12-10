@@ -109,6 +109,31 @@ console.log(Object.getPrototypeOf(heir).name === "__proto__");
 `,
 };
 
+const readInside = {
+  "app.ts": `const table = {
+  Unread: function UnreadOfTheTest() {},
+  UnreadClass: class UnreadClassOfTheTest {},
+  Hidden: function HiddenOfTheTest(HiddenOfTheTest: number) {
+    return HiddenOfTheTest;
+  },
+  Read: function ReadOfTheTest(count: number): number {
+    return count > 0 ? ReadOfTheTest(count - 1) : count;
+  },
+  ReadInside: function ReadInsideOfTheTest() {
+    return () => ReadInsideOfTheTest.length;
+  },
+  ReadClass: class ReadClassOfTheTest {
+    next() {
+      return new ReadClassOfTheTest();
+    }
+  },
+};
+const named = Object.entries(table).filter(([key, value]) => value.name === key);
+console.log(JSON.stringify(named.map(([key]) => key)));
+console.log(Object.values(table).filter(value => value.name.includes("OfTheTest")).length);
+`,
+};
+
 const written = [
   "NotFoundOfTheTest",
   "PointOfTheTest",
@@ -203,6 +228,22 @@ describe.concurrent("names that the program reads", () => {
           '"Inner {\\n  x: 1,\\n}"',
           "false",
         ]);
+      }),
+    buildLimit,
+  );
+
+  test.each([
+    ["--minify", ["--minify"], '["Unread","UnreadClass","Hidden"]'],
+    ["--aot --minify", ["--aot", "--minify"], '["Unread","UnreadClass","Hidden"]'],
+    ["--minify-identifiers", ["--minify-identifiers"], "[]"],
+    ["--aot --minify-identifiers", ["--aot", "--minify-identifiers"], "[]"],
+  ] as [string, string[], string][])(
+    "are short and not the keys where the functions and classes read their own names, built with %s",
+    (_, flags, keys) =>
+      slot(async () => {
+        using dir = tempDir("aot-names-read-inside", readInside);
+        const { stdout } = await run(String(dir), "app", flags);
+        expect(linesOf(stdout)).toEqual([keys, "0"]);
       }),
     buildLimit,
   );

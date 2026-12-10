@@ -4331,6 +4331,36 @@ fn keeps_reads_that_stores_rule_out() {
 const KNOWN_LOAD_NAMES: &[(&str, &str, &[&str])] = &[
     (
         "a.mjs",
+        "import path from 'node:path'; let file; if (process.env.FILE) file = './a.mjs'; await import(file ?? path.join(import.meta.dirname, 'b.mjs'));",
+        &["./a.mjs", "./b.mjs"],
+    ),
+    (
+        "a.mjs",
+        "import path from 'node:path'; let file; if (process.env.FILE) file = './a.mjs'; await import(file ? file : path.resolve(import.meta.dirname, 'b.mjs'));",
+        &["./a.mjs", "./b.mjs"],
+    ),
+    (
+        "a.cjs",
+        "const path = require('node:path'); let file; if (process.env.FILE) file = './a.json'; require(file || path.resolve(__dirname, 'b.json'));",
+        &["./a.json", "./b.json"],
+    ),
+    (
+        "a.mjs",
+        "import path from 'node:path'; let file; if (process.env.FILE) file = process.env.FILE; const load = (file = path.join(import.meta.dirname, 'b.mjs')) => import(file); load(file);",
+        &["./b.mjs"],
+    ),
+    (
+        "a.mjs",
+        "import path from 'node:path'; let file; if (process.env.FILE) file = './a.mjs'; await import(path.join(file ?? import.meta.dirname, 'b.mjs'));",
+        &["./b.mjs"],
+    ),
+    (
+        "a.mjs",
+        "import path from 'node:path'; let file; if (process.env.FILE) file = path.join(import.meta.dirname, 'a.mjs'); await import(path.join(import.meta.dirname, file ?? 'b.mjs'));",
+        &["./b.mjs"],
+    ),
+    (
+        "a.mjs",
         "import path from 'node:path'; import.meta.require(path.join(process.argv[2] ?? import.meta.dirname, 'a.json'));",
         &["./a.json"],
     ),

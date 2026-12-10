@@ -786,6 +786,45 @@ pub fn write_server_identity_mismatch_reason(
     }
 }
 
+#[derive(Copy, Clone, PartialEq, Eq)]
+pub enum AlpnOffer {
+    H1,
+    H2Only,
+    H1OrH2,
+}
+
+/// Sets SNI (when `hostname` is non-empty), the legacy-server-connect option,
+/// the ALPN protocol list for `offer`, and enables SCT/OCSP stapling. Called
+/// before a TLS socket's first handshake. It must run even when the hostname is an
+/// IP literal (with empty SNI) so ALPN is still advertised.
+pub fn configure_http_client_with_alpn(
+    ssl: &boring::SSL,
+    hostname: Option<bun_core::CStrRef<'_>>,
+    offer: AlpnOffer,
+) {
+    if let Some(hostname) = hostname.filter(|hostname| !hostname.to_cstr().is_empty()) {
+        boring::SSL_set_tlsext_host_name(ssl, hostname);
+    }
+    boring::SSL_clear_options(ssl, boring::SSL_OP_LEGACY_SERVER_CONNECT);
+    boring::SSL_set_options(ssl, boring::SSL_OP_LEGACY_SERVER_CONNECT);
+
+    const ALPN_H1: &[u8] = &[8, b'h', b't', b't', b'p', b'/', b'1', b'.', b'1'];
+    const ALPN_H2: &[u8] = &[2, b'h', b'2'];
+    const ALPN_H2_H1: &[u8] = &[
+        2, b'h', b'2', 8, b'h', b't', b't', b'p', b'/', b'1', b'.', b'1',
+    ];
+    let alpns: &'static [u8] = match offer {
+        AlpnOffer::H1 => ALPN_H1,
+        AlpnOffer::H1OrH2 => ALPN_H2_H1,
+        AlpnOffer::H2Only => ALPN_H2,
+    };
+    let accepted = ssl.set_alpn_protos(alpns);
+    debug_assert!(accepted);
+
+    boring::SSL_enable_signed_cert_timestamps(ssl);
+    boring::SSL_enable_ocsp_stapling(ssl);
+}
+
 pub fn check_server_identity(ssl_ptr: &mut boring::SSL, hostname: &[u8]) -> bool {
     ssl_ptr
         .peer_leaf_certificate()

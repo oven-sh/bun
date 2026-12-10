@@ -162,6 +162,18 @@ test("every Linux bake installs the pinned qemu-user where a verify-baseline ste
   }
 });
 
+test("the plugins the Packer template requires are the pinned ones", () => {
+  using dir = tempDir("ci-images", {});
+  const { source, version, sha256 } = pins.packerAzurePlugin;
+  expect(Object.keys(sha256).sort()).toEqual(["aarch64", "x64"]);
+  for (const image of images.filter(image => image.os === "windows")) {
+    const { directory } = generateImage(image, String(dir));
+    const template = readFileSync(join(directory, "image.pkr.hcl"), "utf8");
+    const required = [...template.matchAll(/source  = "(.+)"\n\s+version = "= (.+)"/g)].map(match => match.slice(1));
+    expect(required).toEqual([[source, version]]);
+  }
+});
+
 test("the record a Windows bake writes", () => {
   using dir = tempDir("ci-images", {});
   const image = images.find(image => image.os === "windows" && image.arch === "aarch64")!;

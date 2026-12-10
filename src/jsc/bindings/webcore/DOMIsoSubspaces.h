@@ -118,41 +118,18 @@ public:
     IsoSubspace* m_subspaceForWritableStream { nullptr };
     IsoSubspace* m_subspaceForWritableStreamDefaultController { nullptr };
     IsoSubspace* m_subspaceForWritableStreamDefaultWriter { nullptr };
-    IsoSubspace* m_subspaceForCloseEvent { nullptr };
-    IsoSubspace* m_subspaceForWebSocket { nullptr };
     IsoSubspace* m_subspaceForCryptoKey { nullptr };
     IsoSubspace* m_subspaceForSubtleCrypto { nullptr };
 
-    IsoSubspace* m_subspaceForBroadcastChannel { nullptr };
-    IsoSubspace* m_subspaceForCustomEvent { nullptr };
-
-    IsoSubspace* m_subspaceForMessageChannel { nullptr };
-    IsoSubspace* m_subspaceForMessageEvent { nullptr };
-    IsoSubspace* m_subspaceForMessagePort { nullptr };
     IsoSubspace* m_subspaceForTextDecoderStream { nullptr };
     IsoSubspace* m_subspaceForTextEncoder { nullptr };
     IsoSubspace* m_subspaceForTextEncoderStream { nullptr };
     IsoSubspace* m_subspaceForDOMFormData { nullptr };
     IsoSubspace* m_subspaceForDOMFormDataIterator { nullptr };
-    IsoSubspace* m_subspaceForPerformance { nullptr };
-    IsoSubspace* m_subspaceForPerformanceEntry { nullptr };
-    IsoSubspace* m_subspaceForPerformanceMark { nullptr };
-    IsoSubspace* m_subspaceForPerformanceMeasure { nullptr };
-    IsoSubspace* m_subspaceForPerformanceObserver { nullptr };
-    IsoSubspace* m_subspaceForPerformanceObserverEntryList { nullptr };
-    IsoSubspace* m_subspaceForPerformanceResourceTiming { nullptr };
-    IsoSubspace* m_subspaceForPerformanceServerTiming { nullptr };
-    IsoSubspace* m_subspaceForPerformanceTiming { nullptr };
-    IsoSubspace* m_subspaceForWorker { nullptr };
     IsoSubspace* m_subspaceForWorkerGlobalScope { nullptr };
 
     IsoSubspace* m_subspaceForBakeGlobalScope { nullptr };
 
-    IsoSubspace* m_subspaceForAbortController { nullptr };
-    IsoSubspace* m_subspaceForAbortSignal { nullptr };
-    IsoSubspace* m_subspaceForErrorEvent { nullptr };
-    IsoSubspace* m_subspaceForEvent { nullptr };
-    IsoSubspace* m_subspaceForEventTarget { nullptr };
     IsoSubspace* m_subspaceForEventEmitter { nullptr };
 
     IsoSubspace* m_subspaceForURLSearchParams { nullptr };
@@ -162,7 +139,6 @@ public:
     IsoSubspace* m_subspaceForCookieMap { nullptr };
     IsoSubspace* m_subspaceForCookieMapIterator { nullptr };
 
-    IsoSubspace* m_subspaceForDOMException { nullptr };
     IsoSubspace* m_subspaceForDOMURL { nullptr };
     IsoSubspace* m_subspaceForJSSign { nullptr };
     IsoSubspace* m_subspaceForJSVerify { nullptr };

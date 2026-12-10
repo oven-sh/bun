@@ -102,6 +102,12 @@ pub(crate) fn is_node_builtin(str: &[u8]) -> bool {
     bun_resolve_builtins::Alias::has(str, bun_ast::Target::Node, Default::default())
 }
 
+/// Whether `--external` names `specifier`, which `init_external_modules` adds the modules of Node.js to.
+pub fn is_marked_external(external: &ExternalModules, specifier: &[u8]) -> bool {
+    let package = external.package_of(specifier);
+    external.matches_pattern(specifier) || package.is_some_and(|it| !is_node_builtin(it))
+}
+
 pub(crate) const DEFAULT_WILDCARD_PATTERNS: &[(&[u8], &[u8])] = &[
     (b"/bun:", b""),
     // (b"/src:", b""),
@@ -672,10 +678,12 @@ impl ESMConditions {
         let mut require_condition_map = ConditionsMap::default();
         let mut style_condition_map = ConditionsMap::default();
 
-        let addon_extra = if allow_addons { 1 } else { 0 };
-        default_condition_amp.reserve(defaults.len() + 2 + addon_extra + conditions.len());
-        import_condition_map.reserve(defaults.len() + 2 + addon_extra + conditions.len());
-        require_condition_map.reserve(defaults.len() + 2 + addon_extra + conditions.len());
+        // "module-sync" goes with "node": the file is an ES module that `require()` can load.
+        let module_sync = defaults.contains(&b"node".as_slice());
+        let extra = usize::from(allow_addons) + usize::from(module_sync);
+        default_condition_amp.reserve(defaults.len() + 2 + extra + conditions.len());
+        import_condition_map.reserve(defaults.len() + 2 + extra + conditions.len());
+        require_condition_map.reserve(defaults.len() + 2 + extra + conditions.len());
         style_condition_map.reserve(defaults.len() + 2 + conditions.len());
 
         import_condition_map.insert(b"import".as_slice(), ());
@@ -693,6 +701,12 @@ impl ESMConditions {
             import_condition_map.insert(*default, ());
             require_condition_map.insert(*default, ());
             style_condition_map.insert(*default, ());
+        }
+
+        if module_sync {
+            default_condition_amp.insert(b"module-sync".as_slice(), ());
+            import_condition_map.insert(b"module-sync".as_slice(), ());
+            require_condition_map.insert(b"module-sync".as_slice(), ());
         }
 
         if allow_addons {
@@ -1134,6 +1148,26 @@ pub struct TypeChecked<'a, 'i> {
     /// The path, the text and the loader of each JavaScript, TypeScript and JSON file of the
     /// bundle, which the type checker takes instead of reading the file again.
     pub sources: &'i mut dyn Iterator<Item = (&'a [u8], &'a [u8], Loader)>,
+    /// `output_dir`
+    pub outdir: &'a [u8],
+    /// `None`: nothing is bundled.
+    pub root_dir: Option<&'a [u8]>,
+    /// Whether a module specifier stays an import. `None`: only types are imported, and no option names it.
+    pub is_external: &'i (dyn Fn(&[u8]) -> Option<bool> + Sync),
+    /// For the check to fill, if it emits declaration files.
+    pub declared_exports: &'i mut Vec<DeclaredExports>,
+}
+
+/// The values that `import` gets from the declaration file of an entry point. The linker names them in its output
+/// where the entry point's own exports are only known at run time.
+pub struct DeclaredExports {
+    /// One of `TypeChecked::entry_points`.
+    pub entry_point: Box<[u8]>,
+    pub names: Vec<Box<[u8]>>,
+    /// Their uses are inlined, so they can be values without code.
+    pub const_enums: Vec<Box<[u8]>>,
+    /// `export default`, which can be a type.
+    pub has_default_member: bool,
 }
 
 /// `BundleOptions::type_check`. Errors are added to `log`, or reported in another way. Returns
@@ -1800,8 +1834,9 @@ impl<'a> BundleOptions<'a> {
         {
             // conditions:
             // 1. defaults
-            // 2. node-addons
-            // 3. user conditions
+            // 2. module-sync
+            // 3. node-addons
+            // 4. user conditions
             opts.conditions = ESMConditions::init(
                 Target::default_conditions_map()[opts.target],
                 transform.allow_addons.unwrap_or(true),
@@ -1930,7 +1965,7 @@ pub mod bundle_options_defaults {
     }
 }
 
-pub use crate::output_file::OutputFile;
+pub use crate::output_file::{BundleExports, OutputFile};
 
 #[derive(Default)]
 pub struct TransformResult {

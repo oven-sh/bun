@@ -6,7 +6,7 @@
 //
 // C++: the out-of-line half of std::string and friends lives in libc++.1.dylib, so a buffer can be allocated in the
 // executable and released in the dylib, or the other way around. operator new and operator delete are therefore
-// exported (replacedOperatorNewSymbols in scripts/build/deps/mimalloc.ts): dyld binds every image in the process to
+// exported (replacedOperatorNewSymbols in scripts/build/darwin-allocator.ts): dyld binds every image in the process to
 // them. operator new looks at who called it: another image gets a block from the system allocator.
 //
 // free, realloc and operator delete look the pointer up and give a block that is not mimalloc's back to the zone that
@@ -21,7 +21,7 @@
 
 #if OS(DARWIN) && USE(BUN_MIMALLOC) && !ASAN_ENABLED
 
-#include "mimalloc.h"
+#include "bun_malloc.h"
 #include <algorithm>
 #include <atomic>
 #include <cstring>

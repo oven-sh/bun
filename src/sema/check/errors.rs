@@ -54,6 +54,27 @@ pub(super) struct UnusedImport {
 }
 
 impl Checked {
+    pub fn has_syntax_errors(&self) -> bool {
+        !self.syntactic.is_empty()
+    }
+
+    /// True if `finish_file` only returns what is in the file's buffer (`Program::has_buffered_diagnostics`).
+    pub fn has_no_diagnostics(&self) -> bool {
+        let Checked {
+            syntactic,
+            semantic,
+            declaration,
+            include,
+            expected_errors,
+            never_checked: _,
+            unused_private_members: _,
+            unused_imports: _,
+            declaration_file: _,
+        } = self;
+        let lists = [syntactic, declaration, include, expected_errors];
+        lists.into_iter().chain(semantic).all(Vec::is_empty)
+    }
+
     /// Moves the declaration diagnostics (`GetDeclarationDiagnostics`) into their own `Checked`, so that `finish_file`
     /// converts them separately. Returns `None` if there are none.
     pub fn take_declaration_diagnostics(&mut self) -> Option<Checked> {
@@ -165,7 +186,7 @@ impl Program<'_> {
             let mut used: Vec<u32> = used.filter(|&start| start != NO_DIRECTIVE).collect();
             used.shared_sort_unstable();
             // `FilterNoEmitSemanticDiagnostics` comes after the directives.
-            let no_emit = self.files.options.no_emit;
+            let no_emit = self.files.options.no_emit || self.files.options.is_only_checked;
             let keeps_early_errors = self.is_in_compile_build(file);
             out.retain(|d| {
                 (d.directive == NO_DIRECTIVE
@@ -328,12 +349,16 @@ impl Checker<'_, '_> {
         self.task
             .begin_file(file, !self.files().module(file).is_leaf);
         self.note_visited_trees(file);
+        if self.keeps_bodies_private && !self.files().module(file).is_leaf {
+            let trees = self.module_trees(file);
+            self.task.own.add_private_bodies(file, trees);
+        }
         self.provisional.clear();
         self.forget_rejected();
         self.forget_unwound();
         self.side_effect_free.get_mut().clear();
         self.context_sensitive_functions.get_mut().clear();
-        self.work_trap = WORK_TRAP_DISARMED;
+        self.task.work_trap.set(WORK_TRAP_DISARMED);
         self.limits_in_earlier_files += self.limits + self.instantiation_limit_hits;
         self.limits = 0;
         // tsgo never resets it. Once a module body gets 2563, each of its checkers stops reporting anything that needs
@@ -342,9 +367,11 @@ impl Checker<'_, '_> {
         self.outermost_comparison = None;
         self.checked_type_references.0 = None;
         self.instantiation_limit_hits = 0;
+        self.skipped_instantiations.clear();
         self.instantiations_up_to_a_limit.clear();
         self.mapped_constraints_up_to_a_limit.clear();
         self.members_up_to_a_limit.clear();
+        self.property_types_up_to_a_limit.clear();
         self.relations_cut_short.clear();
         self.variances_cut_short.clear();
         self.generic_mapped_types_cut_short.clear();
@@ -404,7 +431,9 @@ impl Checker<'_, '_> {
             let mut declaration = Vec::new();
             if self.expected == Requested::All {
                 self.emit_resolver_links = Default::default();
-                declaration = self.get_declaration_diagnostics(file);
+                if !self.files().is_earlier_output(file) {
+                    declaration = self.get_declaration_diagnostics(file);
+                }
             }
             self.is_type_checked = true;
             let mut checked = self.checked(syntactic, declaration);
@@ -421,11 +450,6 @@ impl Checker<'_, '_> {
             self.report_hir_diagnostics(file, &[DiagnosticKind::Grammar]);
         }
         self.report_hir_diagnostics(file, &[DiagnosticKind::Checker]);
-        // `checkUnmatchedJSDocParameters`
-        for &index in self.bound(file).jsdoc_param_errors.iter() {
-            let diagnostic = &hir.jsdoc_param_errors[index as usize].1;
-            self.add_diagnostic(Reported::from_hir(file, diagnostic));
-        }
         self.emit_resolver_links = Default::default();
         if self.emits_first() {
             let from = self.reported.len();
@@ -448,6 +472,7 @@ impl Checker<'_, '_> {
             self.is_type_checked = true;
             return self.checked(syntactic, Vec::new());
         }
+        self.check_unmatched_jsdoc_parameters(file);
         self.check_declare_modifiers(file);
         self.check_modules(file);
         self.report_unresolved_identifiers();
@@ -543,6 +568,24 @@ impl Checker<'_, '_> {
         }
         checked.semantic = Some(semantic);
         checked
+    }
+
+    /// `checkUnmatchedJSDocParameters`
+    fn check_unmatched_jsdoc_parameters(&mut self, file: FileId) {
+        let hir = self.hir(file);
+        for &index in self.bound(file).jsdoc_param_errors.iter() {
+            let (func, ref diagnostic) = hir.jsdoc_param_errors[index as usize];
+            if diagnostic.code == 8029 {
+                let node = hir.jsdoc_type(JsDocTypeOwner::Arguments(func));
+                if node.is_some() {
+                    let ty = self.type_from_node(file, node);
+                    if self.is_array(ty) {
+                        continue;
+                    }
+                }
+            }
+            self.add_diagnostic(Reported::from_hir(file, diagnostic));
+        }
     }
 
     /// True if `file`'s declaration transformer waits until every file is checked.
@@ -745,11 +788,11 @@ impl Checker<'_, '_> {
     fn check_modules(&mut self, file: FileId) {
         let hir = self.hir(file);
         let is_ambient = hir.kind == FileKind::Declaration;
-        // `getTypeFromImportTypeNode`
-        let ignored = self.types_of_aliased_exports(file);
+        // `getTypeFromImportTypeNode`. `resolve_import_type` does it for a type that's only resolved on request.
+        let unchecked = self.unchecked_jsdoc_types(file);
         for &specifier_use in &hir.specifier_uses {
             if specifier_use.kind == SpecifierKind::ImportType
-                && !ignored.contain(specifier_use.pos)
+                && !unchecked.contain(specifier_use.pos)
             {
                 let site = SpecifierSite {
                     is_ambient,
@@ -827,32 +870,6 @@ impl Checker<'_, '_> {
                 self.resolve_required_module(file, argument, spec);
             }
         }
-    }
-
-    /// The types of the `@type` tags on the assignments of `file` that declare an alias (`exports.a = b`). Nothing
-    /// resolves them.
-    fn types_of_aliased_exports(&self, file: FileId) -> RangeSet {
-        let (hir, bound) = (self.hir(file), self.bound(file));
-        let count = match hir.jsdoc_types.is_empty() {
-            true => 0,
-            false => bound.symbols.len(),
-        };
-        let symbols = (0..count).map(|i| bound.symbol(crate::bind::SymbolId(i as u32)));
-        let aliases = symbols
-            .filter(|symbol| symbol.flags & (SymFlags::VALUE | SymFlags::ALIAS) == SymFlags::ALIAS);
-        let annotations = aliases
-            .flat_map(|alias| alias.decls.iter())
-            .filter_map(|&decl| {
-                let (Decl::ModuleExports(e) | Decl::ExportsProperty(e)) = decl else {
-                    return None;
-                };
-                let annotation = hir.jsdoc_type(JsDocTypeOwner::Assign(e));
-                annotation.is_some().then(|| TextRange {
-                    pos: hir[annotation].pos,
-                    end: hir[annotation].end,
-                })
-            });
-        RangeSet::new(annotations)
     }
 
     /// `resolveExternalModuleName` for `argument`, the argument of `require(spec)`. Returns true if the module is
@@ -3255,7 +3272,7 @@ fn sort_key_of_first_declaration(files: &Files, sym: Sym) -> Option<(bool, u32, 
 }
 
 /// `getSpellingSuggestionForName`
-fn get_spelling_suggestion_for_name<'a>(
+pub(super) fn get_spelling_suggestion_for_name<'a>(
     files: &Files,
     name: &[u8],
     candidates: impl Iterator<Item = (&'a [u8], SpellingSuggestion)>,

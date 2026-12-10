@@ -249,7 +249,7 @@ impl Drop for Queries<'_, '_, '_> {
         self.c.rechecked_exprs.clear();
         self.c.rechecked_members.clear();
         self.c.forget_rejected();
-        self.c.work_trap = WORK_TRAP_DISARMED;
+        self.c.task.work_trap.set(WORK_TRAP_DISARMED);
     }
 }
 
@@ -285,10 +285,10 @@ impl<'c, 'p, 's> Queries<'c, 'p, 's> {
     #[inline]
     fn forget_what_a_question_leaves(&mut self) {
         // Nothing has been rejected if the trap isn't set. This is called several times for each question.
-        if self.c.work_trap != WORK_TRAP_DISARMED {
+        if self.c.task.work_trap.get() != WORK_TRAP_DISARMED {
             cold_path();
             self.c.forget_rejected();
-            self.c.work_trap = WORK_TRAP_DISARMED;
+            self.c.task.work_trap.set(WORK_TRAP_DISARMED);
         }
         debug_assert!(!self.c.has_rejected());
     }

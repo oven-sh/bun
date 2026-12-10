@@ -38,6 +38,8 @@ pub(super) const MULTILINE_OBJECT_LITERALS: u32 = 1 << 13;
 const FORBID_INDEXED_ACCESS_SYMBOL_REFERENCES: u32 = 1 << 14;
 pub(super) const WRITE_TYPE_PARAMETERS_IN_QUALIFIED_NAME: u32 = 1 << 15;
 pub(super) const WRITE_ARRAY_AS_GENERIC_TYPE: u32 = 1 << 16;
+/// TypeScript has no such flag: `NO_TRUNCATION` truncates after a million characters.
+pub(super) const ANY_LENGTH: u32 = 1 << 17;
 /// The flags that `typeToString` passes to `typeToStringEx`.
 pub(super) const TYPE_TO_STRING: u32 =
     ALLOW_UNIQUE_ES_SYMBOL_TYPE | USE_ALIAS_DEFINED_OUTSIDE_CURRENT_SCOPE;
@@ -1602,7 +1604,7 @@ impl<'p, 's> Printer<'_, 'p, 's> {
         } else {
             DEFAULT_MAXIMUM_TRUNCATION_LENGTH
         };
-        self.truncating = self.approximate_length > maximum;
+        self.truncating = self.approximate_length > maximum && self.flags & ANY_LENGTH == 0;
         self.truncating
     }
 
@@ -3746,7 +3748,7 @@ impl<'p, 's> Printer<'_, 'p, 's> {
         // An `InstantiationExpressionType` that's the type of its type query is printed as that query.
         if let TypeData::Synth(shape) = self.c.data(ty)
             && let Some(InstantiationExpression::TypeNode(file, node)) =
-                shape.instantiation_expression
+                shape.instantiation_expression()
             && matches!(self.c.hir(file)[node].kind, TypeNodeKind::Typeof { .. })
         {
             let declared = self.c.type_from_node(file, node);
@@ -3806,7 +3808,7 @@ impl<'p, 's> Printer<'_, 'p, 's> {
                 Identity::Instance(target)
             }
             TypeData::Synth(shape) => {
-                if let Some(symbol) = shape.symbol
+                if let Some(symbol) = shape.symbol()
                     && self.should_emit_type_of_symbol(symbol, SymFlags::VALUE)
                 {
                     return self.symbol_to_type_node(symbol, true, Vec::new());
@@ -3821,7 +3823,7 @@ impl<'p, 's> Printer<'_, 'p, 's> {
                     },
                     Some((file, pos, _)) => Identity::Declaration(file, pos),
                     // `getInstantiatedTypePart` creates a symbol.
-                    None => Identity::Type(shape.instantiation_target.unwrap_or(ty)),
+                    None => Identity::Type(shape.instantiation_target().unwrap_or(ty)),
                 }
             }
             _ => Identity::Type(ty),
@@ -5684,7 +5686,7 @@ impl<'p, 's> Printer<'_, 'p, 's> {
         let (file, func, composed) = self.c.sig_decl(signature)?;
         let mapper = match of.map(|of| self.c.data(of)) {
             // `resolveAnonymousTypeMembers`: `instantiateSignatures(.., t.mapper)`
-            Some(TypeData::Synth(shape)) if shape.instantiation_target.is_some() => shape.mapper,
+            Some(TypeData::Synth(shape)) if shape.instantiation_target().is_some() => shape.mapper,
             _ => match self.c.steps_of_sig_mapper(file, func, composed) {
                 Some((_, last)) => last,
                 None => composed,

@@ -128,16 +128,22 @@ function readRows(table: string, lines: string[], os: string): Row[] {
   return [...rows.values()];
 }
 
-function printTable(table: string, rows: Row[]): string {
+/** The `index` and the `indexMask` of a `HashTable`. */
+export function indexOfTable(keys: readonly string[]) {
   let buckets = 1;
-  while (buckets < rows.length * 2) buckets *= 2;
+  while (buckets < keys.length * 2) buckets *= 2;
   const index = Array.from({ length: buckets }, () => ({ value: -1, next: -1 }));
-  rows.forEach(({ key }, value) => {
+  keys.forEach((key, value) => {
     let entry = index[hashOf(key) & (buckets - 1)]!;
     while (entry.next !== -1) entry = index[entry.next]!;
     if (entry.value === -1) entry.value = value;
     else entry.next = index.push({ value, next: -1 }) - 1;
   });
+  return { index, mask: buckets - 1 };
+}
+
+function printTable(table: string, rows: Row[]): string {
+  const { index, mask } = indexOfTable(rows.map(row => row.key));
   // `seenPropertyAttributes` is a mask in the engine. `true` is 1 there, which is the bit of no attribute.
   const seen = rows.some(row => row.storage[0] === "GetterSetterType");
   return [
@@ -153,7 +159,7 @@ function printTable(table: string, rows: Row[]): string {
     "};",
     "",
     `static constinit const struct HashTable ${table} =`,
-    `    { ${rows.length}, ${buckets - 1}, ${seen}, nullptr, ${table}Values, ${table}Index };`,
+    `    { ${rows.length}, ${mask}, ${seen}, nullptr, ${table}Values, ${table}Index };`,
     "",
   ].join("\n");
 }

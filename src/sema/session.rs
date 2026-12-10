@@ -55,7 +55,7 @@ pub fn give_back_free_memory() {
 
 /// Makes mimalloc return freed pages right away instead of caching them for reuse.
 pub fn stop_keeping_free_pages() {
-    bun_alloc::mimalloc::mi_option_set(bun_alloc::mimalloc::Option::purge_delay, 0);
+    bun_alloc::mimalloc::Opt::PurgeDelay.set(0);
 }
 
 /// Starts at 1.
@@ -145,6 +145,10 @@ impl Session {
 
     pub fn clear_readers_are_tasks(&self) {
         self.are_readers_tasks.store(false, Ordering::Relaxed);
+    }
+
+    pub(crate) fn number(&self) -> u64 {
+        self.number
     }
 
     pub(crate) fn number_if_readers_are_tasks(&self) -> Option<u64> {

@@ -404,6 +404,11 @@ impl super::Program<'_> {
         (self.global_errors.lock()).insert((diagnostic.code, args.collect()));
     }
 
+    /// True if a task has reported a diagnostic in `file` that `finish_file` hasn't taken yet.
+    pub fn has_buffered_diagnostics(&self, file: FileId) -> bool {
+        !self.sink.by_file[file.idx()].lock().is_empty()
+    }
+
     /// Takes the diagnostics the tasks have reported in `file`.
     pub(super) fn take_buffer(&self, file: FileId) -> Vec<Reported> {
         std::mem::take(&mut *self.sink.by_file[file.idx()].lock())
@@ -648,6 +653,8 @@ impl Checker<'_, '_> {
                 self.starts_of_discarded_errors.push(diagnostic.start);
                 if let Some(from) = self.expressions_checked_again() {
                     self.mark_tainted_from(from);
+                } else if self.is_parameter_without_argument() {
+                    self.mark_tainted_from(self.frames.len() - 1);
                 }
             }
             return self.discarded.insert(diagnostic);
@@ -728,6 +735,8 @@ impl Checker<'_, '_> {
             (Query::Expr(file, e), _) if is_return_type_from_body || is_body(file, e) => {
                 let hir = self.hir(file);
                 is_parenthesized(hir, e)
+                    || matches!(requested_by, Some(Query::ReturnAtFirstLook(file, func))
+                        if self.infers_return_type_with_check_mode(file, func))
                     || !matches!(self.bound(file).parent_of_expr(e),
                         Parent::Stmt(s) if matches!(hir[s].kind, StmtKind::Return(_)))
             }
@@ -747,6 +756,28 @@ impl Checker<'_, '_> {
             _ => false,
         };
         is_checked_again.then_some(from)
+    }
+
+    /// True if the innermost query is for the type of an optional parameter that the call below it has no argument for.
+    /// TypeScript doesn't call `getTypeAtPosition` for it then, unless it's a rest parameter.
+    fn is_parameter_without_argument(&self) -> bool {
+        let [.., Query::Call(caller, call), Query::Pat(file, pat)] = self.stack[..] else {
+            return false;
+        };
+        let (hir, bound) = (self.hir(file), self.bound(file));
+        let crate::bind::PatParent::Param(p) = bound.pat_parent[pat.idx()] else {
+            return false;
+        };
+        let arguments = match self.hir(caller)[call].kind {
+            ExprKind::Call(c) | ExprKind::New(c) => self.hir(caller)[c].args,
+            _ => return false,
+        };
+        let index = p.0 - hir[bound.param_fn[p.idx()]].params.start;
+        let is_spread = |e: ExprId| matches!(self.hir(caller)[e].kind, ExprKind::Spread(_));
+        (hir.is_js || hir[p].flags.contains(Flags::OPTIONAL))
+            && !hir[p].flags.contains(Flags::REST)
+            && index as usize >= arguments.len()
+            && !self.hir(caller).ids(arguments).any(is_spread)
     }
 
     /// True if checking `whole` checks `part`, going only through expressions and object literal

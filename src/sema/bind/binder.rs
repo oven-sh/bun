@@ -357,6 +357,8 @@ pub(super) struct Binder<'f, 's> {
     chain_answers: std::cell::RefCell<Vec<u8>>,
     has_chain_answers: std::cell::Cell<bool>,
     has_decorated_statements: bool,
+    /// For `Bound::has_signature_that_names_a_local`. `resolve` sets it.
+    has_signature_that_names_a_local: std::cell::Cell<bool>,
     stack_check: bun_core::StackCheck,
 }
 
@@ -451,6 +453,7 @@ impl<'f, 's> Binder<'f, 's> {
             chain_answers: Default::default(),
             has_chain_answers: Default::default(),
             has_decorated_statements: has_decorated_statements(f),
+            has_signature_that_names_a_local: Default::default(),
             // Same limit as the parser. The checker walks whatever gets bound, and its time can be
             // quadratic or cubic in the depth.
             stack_check: bun_core::StackCheck::init()
@@ -2098,6 +2101,12 @@ impl<'f, 's> Binder<'f, 's> {
                 ) || b.is_visible_from(from, b.symbols[symbol.idx()].flags, SymFlags::VALUE))
             {
                 let local = &b.symbols[symbol.idx()];
+                if let ScopeKind::TypeParamList(_) | ScopeKind::Param(_) | ScopeKind::ReturnType(_) =
+                    from
+                    && !local.flags.contains(SymFlags::PARAMETER)
+                {
+                    self.has_signature_that_names_a_local.set(true);
+                }
                 let is_exported =
                     local.flags.contains(SymFlags::EXPORT_VALUE) && local.export_symbol.is_some();
                 return Some(if is_exported {
@@ -2138,6 +2147,7 @@ impl<'f, 's> Binder<'f, 's> {
                 && !(b.symbols[symbol.idx()].flags & SymFlags::VALUE)
                     .intersects(SymFlags::TYPE | SymFlags::FUNCTION_SCOPED_VARIABLE)
             {
+                self.has_signature_that_names_a_local.set(true);
                 return Some(symbol);
             }
             if name == known::arguments
@@ -2370,6 +2380,7 @@ impl<'f, 's> Binder<'f, 's> {
             }
         }
         self.idents = idents;
+        self.b.has_signature_that_names_a_local = self.has_signature_that_names_a_local.get();
         let assigned = std::mem::take(&mut self.assigned);
         for &expr in &assigned {
             let symbol = self.b.expr_symbol[expr.idx()];
@@ -3027,6 +3038,12 @@ impl<'f, 's> Binder<'f, 's> {
                 self.flow_call(e);
             }
         }
+    }
+
+    fn call_flow_of_comma_operand(&mut self, e: ExprId) {
+        let before = self.flow;
+        self.maybe_call_flow(e);
+        self.b.has_calls_in_comma_expressions |= self.flow != before;
     }
 
     fn switch(&mut self, id: StmtId, expr: ExprId, cases: Span<CaseId>) {
@@ -4024,14 +4041,19 @@ impl<'f, 's> Binder<'f, 's> {
                 self.pop_scope();
             }
         }
-        // `FullSignature`
-        if !self.f.jsdoc_types.is_empty() && self.f.jsdoc_type(JsDocTypeOwner::Fn(id)).is_some() {
-            if has_body_locals {
-                self.push_scope(ScopeKind::ReturnType(id), SymbolId::NONE);
-            }
-            self.jsdoc_type(JsDocTypeOwner::Fn(id));
-            if has_body_locals {
-                self.pop_scope();
+        if !self.f.jsdoc_types.is_empty() {
+            // `FullSignature`, `checkUnmatchedJSDocParameters`
+            for owner in [JsDocTypeOwner::Fn(id), JsDocTypeOwner::Arguments(id)] {
+                if self.f.jsdoc_type(owner).is_none() {
+                    continue;
+                }
+                if has_body_locals {
+                    self.push_scope(ScopeKind::ReturnType(id), SymbolId::NONE);
+                }
+                self.jsdoc_type(owner);
+                if has_body_locals {
+                    self.pop_scope();
+                }
             }
         }
         match f.body {
@@ -5711,11 +5733,11 @@ impl<'f, 's> Binder<'f, 's> {
             }
             // Each side of a comma may be a call that asserts something or never returns.
             if op == BinOp::Comma {
-                self.maybe_call_flow(left);
+                self.call_flow_of_comma_operand(left);
             }
             self.expr(right, me);
             if op == BinOp::Comma {
-                self.maybe_call_flow(right);
+                self.call_flow_of_comma_operand(right);
             }
             match self.b.parent_of_expr(node) {
                 Parent::Expr(parent) if node != root => node = parent,

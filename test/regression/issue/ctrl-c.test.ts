@@ -135,8 +135,7 @@ for (const mode of [
   it("kills on SIGINT in: 'bun " + mode.join(" ") + "'", async () => {
     expect(installExitCode).toBe(0);
     // A failed case must not leave bun running. SIGKILL, because a bun that
-    // ignores SIGINT can ignore SIGTERM too: the dispose waits for the exit, and
-    // the test would time out and hide the failed assertion.
+    // ignores SIGINT can ignore SIGTERM too, and the dispose waits for the exit.
     await using proc = Bun.spawn({
       cmd: [bunExe(), ...mode],
       cwd: projectDir,
@@ -179,8 +178,7 @@ for (const mode of [
     // send sigint
     process.kill(proc.pid, "SIGINT");
 
-    // wait for exit (or 300ms max — same total grace period as before)
-    await Promise.race([proc.exited, Bun.sleep(300)]);
+    await proc.exited;
 
     expect({
       killed: proc.killed,

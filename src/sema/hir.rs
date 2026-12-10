@@ -24,6 +24,7 @@ mod runtime_syntax;
 mod stretch;
 #[cfg(test)]
 mod tests;
+mod trimmable;
 
 pub use crate::check::aot::DiagnosticClass;
 pub use expr_flags::{ExprFlags, MemberKey, TemplatePart, kind_flags};
@@ -32,6 +33,8 @@ pub use runtime_syntax::{
     is_marked_as_commonjs, is_moved_to_file_start, is_proto_setter, parameter_properties,
 };
 pub use stretch::Stretch;
+pub(crate) use trimmable::Run;
+pub use trimmable::{Items, Trimmable};
 
 macro_rules! define_id {
     ($($name:ident),* $(,)?) => {$(
@@ -426,6 +429,8 @@ pub trait Storage {
     type Symbols: crate::bind::SymbolList;
     /// A list of nodes of a `FileIn`.
     type Nodes<T: 'static>: DerefMut<Target = [T]>;
+    /// A list that is mostly about function bodies.
+    type Trimmable<T: 'static>: Items<T>;
     /// A `BoundIn` list of ids that is only read by index.
     type Ids<T: Id>: Ids<T> + Default;
     /// A list that is empty in most files.
@@ -455,6 +460,7 @@ impl Storage for Growable {
     type List<T: 'static> = Vec<T>;
     type Symbols = Vec<crate::bind::GrowingSymbol>;
     type Nodes<T: 'static> = Vec<T>;
+    type Trimmable<T: 'static> = Vec<T>;
     type Ids<T: Id> = Vec<T>;
     type Few<T: 'static> = Vec<T>;
     type Map<K: 'static, V: 'static> = FxHashMap<K, V>;
@@ -475,6 +481,7 @@ impl<'s> Storage for InArena<'s> {
     type List<T: 'static> = Fixed<'s, T>;
     type Symbols = crate::bind::Symbols<'s>;
     type Nodes<T: 'static> = Fixed<'s, T>;
+    type Trimmable<T: 'static> = Trimmable<'s, T>;
     type Ids<T: Id> = Narrow<'s, T>;
     type Few<T: 'static> = ArenaFew<'s, T>;
     type Map<K: 'static, V: 'static> = FixedMap<'s, K, V>;
@@ -529,6 +536,8 @@ enum FixedOwner {
     Lent,
     /// A `&[T]`.
     Shared,
+    /// An empty slice, whose pointer only means something to `Trimmable`.
+    Trimmed,
 }
 
 /// What a `Fixed` stands for.
@@ -805,7 +814,7 @@ impl<T: Copy> Ids<T> for Vec<T> {
 /// `u32` otherwise.
 pub struct Narrow<'s, T> {
     /// Each id plus one, so `NONE` is 0. Empty if some id doesn't fit.
-    short: Fixed<'s, u16>,
+    pub(crate) short: Trimmable<'s, u16>,
     /// Empty if `short` is used.
     long: Fixed<'s, T>,
 }
@@ -813,7 +822,7 @@ pub struct Narrow<'s, T> {
 impl<T> Default for Narrow<'_, T> {
     fn default() -> Self {
         Narrow {
-            short: Fixed::default(),
+            short: Trimmable::default(),
             long: Fixed::default(),
         }
     }
@@ -836,7 +845,7 @@ impl<'s, T: Id> Narrow<'s, T> {
             |found: bool, &id: &T| found & (id.into().wrapping_add(1) <= u32::from(u16::MAX));
         if !list.iter().fold(true, all_fit) {
             return Narrow {
-                short: Fixed::default(),
+                short: Trimmable::default(),
                 long: copy_to_arena(list, arena),
             };
         }
@@ -844,7 +853,7 @@ impl<'s, T: Id> Narrow<'s, T> {
         let short = Fixed::owning(ArenaBox::from_iter_in(short, arena));
         list.clear();
         Narrow {
-            short,
+            short: short.into(),
             long: Fixed::default(),
         }
     }
@@ -870,7 +879,7 @@ impl<'s, T: Id> Narrow<'s, T> {
     ) -> Self {
         if !Self::all_fit(list) {
             return Narrow {
-                short: Fixed::default(),
+                short: Trimmable::default(),
                 long: block.take(list, arena),
             };
         }
@@ -878,14 +887,14 @@ impl<'s, T: Id> Narrow<'s, T> {
         let short = block.collect(short, arena);
         list.clear();
         Narrow {
-            short,
+            short: short.into(),
             long: Fixed::default(),
         }
     }
 
     pub(crate) fn shared(&'s self) -> Self {
         Narrow {
-            short: Fixed::shared(&self.short),
+            short: Fixed::shared(&self.short).into(),
             long: Fixed::shared(&self.long),
         }
     }
@@ -1238,7 +1247,12 @@ pub fn template_in(tagged_templates: &[(CallId, ExprId)], call: CallId) -> ExprI
 /// [`FileIn::name_pos`] for callers that only have the file's lists.
 #[inline]
 pub fn name_pos_in(exprs: &[Expr], far_names: &[(ExprId, u32)], e: ExprId) -> u32 {
-    match exprs.get(e.idx()) {
+    name_pos_of(exprs.get(e.idx()), far_names, e)
+}
+
+#[inline]
+fn name_pos_of(expr: Option<&Expr>, far_names: &[(ExprId, u32)], e: ExprId) -> u32 {
+    match expr {
         Some(&Expr {
             kind: ExprKind::Dot {
                 name_before_end, ..
@@ -2686,6 +2700,8 @@ pub enum JsDocTypeOwner {
     Assign(ExprId),
     /// `export default e`, `export = e`
     Export(StmtId),
+    /// The `arguments` of a function: the type of its last `@param` tag, if no parameter has the tag's name.
+    Arguments(FnId),
 }
 
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
@@ -2996,8 +3012,8 @@ pub struct CopiedFactory {
 /// The parser's output for one source file.
 #[derive(Default)]
 pub struct FileIn<S: Storage> {
-    pub exprs: S::Nodes<Expr>,
-    pub stmts: S::Nodes<Stmt>,
+    pub exprs: S::Trimmable<Expr>,
+    pub stmts: S::Trimmable<Stmt>,
     pub types: S::Nodes<TypeNode>,
     pub fns: S::Nodes<Func>,
     pub members: S::Nodes<Member>,
@@ -3160,7 +3176,8 @@ pub struct FileIn<S: Storage> {
     /// type literal is synthesized from (`GetTextOfJSDocComment`). Sorted.
     pub jsdoc_member_comments: S::Owning<(MemberId, Box<[u8]>)>,
     /// `checkUnmatchedJSDocParameters`, the part that only needs syntax: the function and the diagnostic for the name
-    /// in its `@param` tag. 8024 and 8032 apply unless the function references `arguments`. 8029 applies if it does.
+    /// in its `@param` tag. 8024 and 8032 apply unless the function references `arguments`. 8029 applies if it does and
+    /// the tag's type isn't an array (`JsDocTypeOwner::Arguments`).
     pub jsdoc_param_errors: S::Owning<(FnId, Diagnostic)>,
     /// The functions whose JSDoc comment has a `@param` tag with a name. `checkUnmatchedJSDocParameters` calls
     /// `containsArgumentsReference` for each of them. The functions in `jsdoc_param_errors` are among them, in the same
@@ -3183,9 +3200,9 @@ pub struct FileIn<S: Storage> {
     pub enums: S::Few<Enum>,
     pub enum_members: S::Few<EnumMember>,
     pub modules: S::Few<Module>,
-    pub props: S::Nodes<Prop>,
+    pub props: S::Trimmable<Prop>,
     pub var_decls: S::Nodes<VarDecl>,
-    pub calls: S::Nodes<Call>,
+    pub calls: S::Trimmable<Call>,
     pub cases: S::Nodes<Case>,
     pub jsx: S::Few<Jsx>,
     pub imports: S::Nodes<Import>,
@@ -3204,7 +3221,7 @@ pub struct FileIn<S: Storage> {
     /// node. In the order the parser encountered them, including those in syntax it abandoned.
     pub keyword_identifier_positions: S::Few<u32>,
     /// Parallel to `exprs`. Read it with `expr_flags`.
-    pub expr_flags: S::Nodes<ExprFlags>,
+    pub expr_flags: S::Trimmable<ExprFlags>,
     /// The parts of one template are contiguous. Read them with `template_parts`.
     pub template_parts: S::Nodes<TemplatePart>,
     /// Each `Template`, and each `String` that is the template of a tagged template, with the index of its first part.
@@ -3227,7 +3244,18 @@ pub type File<'s> = FileIn<InArena<'s>>;
 pub type FileBuilder = FileIn<Growable>;
 
 macro_rules! arenas {
-    ($($field:ident: $node:ident => $id:ident $(, $add:ident, $add_all:ident)?;)*) => {
+    (@node $list:expr, $index:expr) => {
+        match $list[..].get($index) {
+            Some(node) => node,
+            None => out_of_bounds(),
+        }
+    };
+    (@node $list:expr, $index:expr, trimmable) => {
+        &$list[$index]
+    };
+    ($(
+        $field:ident: $node:ident => $id:ident $([$trimmable:ident])? $(, $add:ident, $add_all:ident)?;
+    )*) => {
         impl FileBuilder {
             $($(
                 #[inline]
@@ -3250,10 +3278,7 @@ macro_rules! arenas {
                 type Output = $node;
                 #[inline]
                 fn index(&self, id: $id) -> &$node {
-                    match self.$field[..].get(id.idx()) {
-                        Some(node) => node,
-                        None => out_of_bounds(),
-                    }
+                    arenas!(@node self.$field, id.idx() $(, $trimmable)?)
                 }
             }
             impl<S: Storage> std::ops::IndexMut<$id> for FileIn<S> {
@@ -3267,8 +3292,8 @@ macro_rules! arenas {
 }
 
 arenas! {
-    exprs: Expr => ExprId;
-    stmts: Stmt => StmtId, add_stmt_node, add_stmt_nodes;
+    exprs: Expr => ExprId [trimmable];
+    stmts: Stmt => StmtId [trimmable], add_stmt_node, add_stmt_nodes;
     types: TypeNode => TypeNodeId, add_type_node, add_type_nodes;
     pats: Pat => PatId, add_pat_node, add_pat_nodes;
     pat_props: PatProp => PatPropId, add_pat_prop, add_pat_props;
@@ -3283,9 +3308,9 @@ arenas! {
     enum_members: EnumMember => EnumMemberId, add_enum_member, add_enum_members;
     modules: Module => ModuleId, add_module, add_modules;
     members: Member => MemberId, add_member, add_members;
-    props: Prop => PropId, add_prop, add_props;
+    props: Prop => PropId [trimmable], add_prop, add_props;
     var_decls: VarDecl => VarDeclId, add_var_decl, add_var_decls;
-    calls: Call => CallId, add_call, add_calls;
+    calls: Call => CallId [trimmable], add_call, add_calls;
     cases: Case => CaseId, add_case, add_cases;
     jsx: Jsx => JsxId, add_jsx, add_jsxs;
     imports: Import => ImportId, add_import, add_imports;
@@ -3338,7 +3363,7 @@ impl<S: Storage> FileIn<S> {
     /// Returns `node.Modifiers()` of the statement `s`.
     #[inline]
     pub fn stmt_modifiers(&self, s: StmtId) -> Span<ModifierId> {
-        match self.stmts.get(s.idx()) {
+        match self.stmts.item(s.idx()) {
             Some(statement) if statement.kind.may_have_modifiers() => self.find_stmt_modifiers(s),
             _ => Span::EMPTY,
         }
@@ -3715,7 +3740,7 @@ impl<S: Storage> FileIn<S> {
     /// Returns the position of the name in the `Dot` expression `e`.
     #[inline]
     pub fn name_pos(&self, e: ExprId) -> u32 {
-        name_pos_in(&self.exprs, &self.far_names, e)
+        name_pos_of(self.exprs.item(e.idx()), &self.far_names, e)
     }
 
     #[inline]
@@ -3980,8 +4005,6 @@ macro_rules! file_in_storage {
             unmatched_augments_tags: $few!($this.unmatched_augments_tags),
             ids: $long!($this.ids),
             numbers: $long!($this.numbers),
-            exprs: $long!($this.exprs),
-            stmts: $long!($this.stmts),
             types: $long!($this.types),
             pats: $long!($this.pats),
             pat_props: $long!($this.pat_props),
@@ -3996,9 +4019,7 @@ macro_rules! file_in_storage {
             enum_members: $few!($this.enum_members),
             modules: $few!($this.modules),
             members: $long!($this.members),
-            props: $long!($this.props),
             var_decls: $long!($this.var_decls),
-            calls: $long!($this.calls),
             cases: $long!($this.cases),
             jsx: $few!($this.jsx),
             imports: $long!($this.imports),
@@ -4013,7 +4034,6 @@ macro_rules! file_in_storage {
             bases: $this.bases,
             lazy: $lazy,
             keyword_identifier_positions: $few!($this.keyword_identifier_positions),
-            expr_flags: $long!($this.expr_flags),
             template_parts: $long!($this.template_parts),
             template_part_starts: $few!($this.template_part_starts),
             jsx_attribute_texts: $few!($this.jsx_attribute_texts),
@@ -4021,6 +4041,12 @@ macro_rules! file_in_storage {
             bigint_names: $few!($this.bigint_names),
             is_strict: $this.is_strict,
             is_strict_by_syntax: $this.is_strict_by_syntax,
+            // Last in the block, next to the binder's, so that `Files::trim_bodies` frees whole pages.
+            exprs: $long!($this.exprs).into(),
+            stmts: $long!($this.stmts).into(),
+            props: $long!($this.props).into(),
+            calls: $long!($this.calls).into(),
+            expr_flags: $long!($this.expr_flags).into(),
         }
     };
 }
@@ -4460,7 +4486,7 @@ impl<'s> File<'s> {
     }
 
     /// False for a file that several programs share, and for one without nodes.
-    fn owns_its_lists(&self) -> bool {
+    pub(crate) fn owns_its_lists(&self) -> bool {
         !self.lazy.block.is_empty()
     }
 
@@ -4468,7 +4494,7 @@ impl<'s> File<'s> {
     pub(crate) fn free_long_lists(&mut self) {
         self.clear_caches();
         macro_rules! empty {
-            ($($list:ident),*) => { $(self.$list = Fixed::default();)* };
+            ($($list:ident),*) => { $(self.$list = Default::default();)* };
         }
         long_lists!(empty);
         self.lazy.block = ListBlock::default();

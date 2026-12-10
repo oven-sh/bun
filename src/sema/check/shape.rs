@@ -124,8 +124,8 @@ impl<P: std::ops::DerefMut<Target = [u32]>> Names<P> {
     }
 }
 
-/// Two cache lines. The fields a lookup by name reads are in the first.
-#[repr(C, align(64))]
+/// The fields a lookup by name reads are in the first 32 bytes, so they share a cache line.
+#[repr(C, align(32))]
 pub struct Resolved<'s> {
     names: Names<ArenaBox<'s, [u32]>>,
     pub shape: Listed<'s>,
@@ -134,6 +134,8 @@ pub struct Resolved<'s> {
     /// Only meaningful with more than `FEW` properties: true if all their names are distinct.
     has_distinct_names: bool,
 }
+
+const _: () = assert!(size_of::<Resolved<'static>>() == 96);
 
 /// Every field is listed so that adding one is a compile error. The fields other than `shape` are derived from it, so
 /// they aren't visited.
@@ -579,7 +581,7 @@ impl SymbolOfSpread {
     }
 
     /// True if `put_on` would change nothing.
-    pub(super) fn is_on(self, shape: &Shape) -> bool {
+    pub(super) fn is_on(self, shape: &StoredShape) -> bool {
         (!self.is_non_inferrable() || shape.literal == Literalness::Partial)
             && (!self.contains_widening_type() || shape.contains_widening_type)
             && shape.symbol_declared_at == Some(self.declared_at)
@@ -1096,7 +1098,7 @@ impl<'p, 's> Checker<'p, 's> {
 
     /// `shape_memo` for a synthesized type. Its members are the lists of its own `shape`, so nothing is built, and none
     /// of the requests in the meantime that `shape_memo_bound` answers can occur.
-    fn members_of_synthesized_type(&mut self, key: TypeId, shape: &Shape) -> Built<'p> {
+    fn members_of_synthesized_type(&mut self, key: TypeId, shape: &StoredShape) -> Built<'p> {
         if let Some(shape_handle) = self.p.shapes.handle(&self.task, &key) {
             return Built {
                 resolved: self.p.shapes.at(&self.task, shape_handle),
@@ -1921,8 +1923,9 @@ impl<'p, 's> Checker<'p, 's> {
                 Some((resolved, MapperId::IDENTITY))
             }
             TypeData::Tuple { flags, .. } => {
-                self.count_instantiation_of_tuple_base_type(flags);
-
+                if !self.tuples_with_known_length.contains(&ty) {
+                    self.count_instantiation_of_tuple_base_type(flags, 1);
+                }
                 self.tuple_members(ty, ty)
             }
             // Its properties. See `structured_members`.
@@ -3240,7 +3243,7 @@ impl<'p, 's> Checker<'p, 's> {
         };
         let Some(members) = members else { return };
         // Nothing that uses them is kept, and in a long chain of base types they'd take gigabytes.
-        if self.waits_for_last_round() {
+        if self.rejects_every_query() {
             return;
         }
         let mapper = members.mapper;
@@ -5313,6 +5316,40 @@ impl<'p, 's> Checker<'p, 's> {
         }
     }
 
+    /// `createTupleTargetType`: the type of `length` in a tuple type.
+    fn length_of_elements(&mut self, flags: &[ElemFlags]) -> TypeId {
+        let fixed = Self::fixed_length(flags);
+        if fixed != flags.len() {
+            return TypeId::NUMBER;
+        }
+        // The minimum length is the number of required elements, regardless of their positions.
+        let min = flags
+            .iter()
+            .filter(|f| f.contains(ElemFlags::REQUIRED))
+            .count();
+        let lengths: SmallVec<[TypeId; 4]> = (min..=fixed)
+            .map(|n| self.number_literal(n as f64, false))
+            .collect();
+        self.union(&lengths)
+    }
+
+    /// The type of `length` in `ty`, if that's a tuple type whose members aren't known. A type that counts requests the
+    /// length of one tuple type after another, and their members would take time and memory.
+    pub(super) fn type_of_tuple_length(&mut self, ty: TypeId) -> Option<TypeId> {
+        let TypeData::Tuple { flags, .. } = self.data(ty) else {
+            return None;
+        };
+        if !self.unresolved_members.is_empty() || self.p.members.get(&self.task, &ty).is_some() {
+            return None;
+        }
+        // Types that count reach the limit where they do in TypeScript if the index infos aren't included, and earlier if they
+        // are.
+        if self.tuples_with_known_length.insert(ty) {
+            self.count_instantiation_of_tuple_base_type(flags, 0);
+        }
+        Some(self.length_of_elements(flags))
+    }
+
     /// `createTupleTargetType`, and the members `resolveObjectTypeMembers` inherits from `Array`,
     /// in which `this` is the tuple, or the type that represents it.
     fn build_tuple_shape(
@@ -5358,20 +5395,7 @@ impl<'p, 's> Checker<'p, 's> {
                 name_type: TypeId::UNRESOLVED,
             });
         }
-        let length = if fixed == flags.len() {
-            // `createTupleTargetType`: the minimum length is the number of required elements,
-            // regardless of their positions.
-            let min = flags
-                .iter()
-                .filter(|f| f.contains(ElemFlags::REQUIRED))
-                .count();
-            let lengths: SmallVec<[TypeId; 4]> = (min..=fixed)
-                .map(|n| self.number_literal(n as f64, false))
-                .collect();
-            self.union(&lengths)
-        } else {
-            TypeId::NUMBER
-        };
+        let length = self.length_of_elements(flags);
         b.add(Prop {
             name: known::length,
             flags: if readonly {
@@ -6394,6 +6418,22 @@ impl<'p, 's> Checker<'p, 's> {
 
     /// The type of `prop`, which was found in a type whose mapper is `outer`.
     pub fn type_of_prop(&mut self, prop: &Prop, outer: MapperId) -> TypeId {
+        self.type_of_prop_as::<true>(prop, outer)
+    }
+
+    /// `type_of_prop` if that's a unit type. No function type is one, so this avoids instantiating them: an array has
+    /// dozens of methods, and a type is never freed.
+    pub(super) fn unit_type_of_prop(&mut self, prop: &Prop, outer: MapperId) -> Option<TypeId> {
+        let ty = self.type_of_prop_as::<false>(prop, outer);
+        self.is_unit(ty).then_some(ty)
+    }
+
+    #[inline(always)]
+    fn type_of_prop_as<const INSTANTIATES_FUNCTIONS: bool>(
+        &mut self,
+        prop: &Prop,
+        outer: MapperId,
+    ) -> TypeId {
         let mut adds_undefined = false;
         let mut own_mapper = prop.mapper;
         // `base` is `links.resolvedType` of the instantiated symbol: the mapper has been applied.
@@ -6455,7 +6495,10 @@ impl<'p, 's> Checker<'p, 's> {
             // `getTypeOfInstantiatedSymbol`: for an inherited member, the mapper of the base type
             // that `resolveObjectTypeMembers` has instantiated.
             let mapper = self.compose_for_member(prop, own_mapper, outer);
-            self.type_of_instantiated_symbol(base, mapper)
+            if !INSTANTIATES_FUNCTIONS && self.skip_instantiation_of_function(base, mapper) {
+                return base;
+            }
+            self.type_of_instantiated_symbol(prop.name, base, mapper)
         } else {
             base
         };
@@ -8649,7 +8692,11 @@ impl<'p, 's> Checker<'p, 's> {
             for &member in members.iter() {
                 if self.is_instantiable(member) {
                     let apparent = self.apparent_type(member);
-                    has_union |= self.is_union(apparent);
+                    let is_union = self.is_union(apparent);
+                    has_union |= is_union;
+                    if !is_union && matches!(self.data(member), TypeData::Cond { .. }) {
+                        self.members(apparent);
+                    }
                 }
             }
             // A union's properties are created when they're listed, each with the types of the properties it combines,

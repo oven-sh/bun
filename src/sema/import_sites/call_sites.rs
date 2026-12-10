@@ -12,7 +12,7 @@ use super::made_requires::{
 };
 use super::named_paths::{
     add_forwarding_functions, collect_candidates, find_database_read, find_named_paths,
-    find_paths_created, is_relative_path,
+    find_paths_created, is_path_kept_for_later, is_relative_path,
 };
 use super::parameters::{find_names_exported_for, find_parameter_named};
 use super::{
@@ -782,13 +782,13 @@ fn read_path_given_to_create_require(
         paths_read.push((given, *path));
         return Ok(Some(ResolvedFrom::PathFromOwnFolder(*path)));
     };
-    let last = below.rsplit(|&byte| byte == b'/').next();
-    if matches!(last, Some(b"." | b"..")) {
+    let last = strings::after_last_char(below, b'/');
+    if matches!(last, b"." | b"..") {
         return Err(UnreadPath);
     }
     paths_read.push((given, *path));
     match last {
-        Some(name) if name.len() == below.len() => Ok(None),
+        _ if last.len() == below.len() => Ok(None),
         _ => Ok(Some(ResolvedFrom::PathFromOwnFolder(*path))),
     }
 }
@@ -912,6 +912,7 @@ pub(super) struct ScannedCalls {
     pub(super) folders_entered: Vec<(ExprId, Atom)>,
     pub(super) reads_below_working_folder: Vec<(ExprId, Atom)>,
     pub(super) named_paths: Vec<NamedPath>,
+    pub(super) kept_paths: Vec<(ExprId, Atom)>,
     pub(super) paths_created: Vec<Atom>,
     pub(super) web_assembly_names: Vec<(ExprId, Atom)>,
     pub(super) reading_functions: Vec<SymbolId>,
@@ -983,6 +984,8 @@ pub(super) fn scan_calls(inputs: &ScanInputs<'_, '_>, sites: &mut Vec<ImportSite
     let mut candidates = Vec::new();
     let mut known_operands: FxHashSet<ExprId> = FxHashSet::default();
     let mut named_paths = Vec::new();
+    let mut kept_operands = Vec::new();
+    let mut kept_paths = Vec::new();
     let mut created_operands = Vec::new();
     let mut paths_created = Vec::new();
     let mut web_assembly_names = Vec::new();
@@ -995,6 +998,9 @@ pub(super) fn scan_calls(inputs: &ScanInputs<'_, '_>, sites: &mut Vec<ImportSite
             && bound.parent_of_expr(call) != Parent::None
         {
             collect_candidates(inputs, call, &mut candidates, &mut created_operands);
+            if is_path_kept_for_later(inputs, call) {
+                kept_operands.push(call);
+            }
         }
         let Some(form) = find_call_form(hir, call) else {
             match hir.exprs[index].kind {
@@ -1279,6 +1285,12 @@ pub(super) fn scan_calls(inputs: &ScanInputs<'_, '_>, sites: &mut Vec<ImportSite
             find_named_paths(inputs, texts, candidate, &mut named_paths);
         }
     }
+    kept_operands.retain(|it| !known_operands.contains(it));
+    for operand in kept_operands {
+        let texts = texts_of_file.get_or_insert_with(create_texts);
+        let paths = texts.find_files_named(operand).into_iter();
+        kept_paths.extend(paths.map(|path| (operand, path)));
+    }
     reading_functions.shared_sort_unstable();
     reading_functions.dedup();
     if !reading_functions.is_empty() {
@@ -1333,6 +1345,7 @@ pub(super) fn scan_calls(inputs: &ScanInputs<'_, '_>, sites: &mut Vec<ImportSite
         folders_entered,
         reads_below_working_folder,
         named_paths,
+        kept_paths,
         paths_created,
         web_assembly_names,
         reading_functions,

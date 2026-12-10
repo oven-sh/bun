@@ -38,7 +38,7 @@ pub(crate) trait StoreExt {
         pathlike: PathLike<'static>,
         mime_type: Option<MimeType>,
         credentials: S3Credentials,
-    ) -> Result<RefPtr<Store>, crate::Error>
+    ) -> Result<Box<Store>, crate::Error>
     where
         Self: Sized;
     fn init_file(
@@ -47,7 +47,6 @@ pub(crate) trait StoreExt {
     ) -> Result<RefPtr<Store>, crate::Error>
     where
         Self: Sized;
-    fn serialize(&self, writer: &mut impl bun_io::Write) -> Result<(), crate::Error>;
 }
 
 pub(crate) trait S3Ext {
@@ -75,6 +74,7 @@ pub(crate) trait S3Ext {
 }
 
 pub(crate) trait FileExt {
+    fn serialize(&self, writer: &mut impl bun_io::Write) -> Result<(), crate::Error>;
     fn unlink(&self, cx: &bun_jsc::JsThread<'_>) -> JsResult<JSValue>;
 }
 
@@ -92,28 +92,24 @@ fn mime_from_path_ext(sliced: &[u8]) -> Option<MimeType> {
 
 impl StoreExt for Store {
     fn to_any_blob(this: &mut RefPtr<Store>) -> Option<super::Any> {
-        if this.has_one_ref() {
-            // SAFETY: no other ref is left, and nothing borrows from this one.
-            if let Data::Bytes(bytes) = unsafe { &mut (*this.as_ptr()).data } {
-                return Some(super::Any::from_owned_slice(bytes.take_vec()));
-            }
-        }
-
-        None
+        let Data::Bytes(bytes) = Store::get_mut(this)? else {
+            return None;
+        };
+        Some(super::Any::from_owned_slice(bytes.take_vec()))
     }
 
     fn init_s3(
         pathlike: PathLike<'static>,
         mime_type: Option<MimeType>,
         credentials: S3Credentials,
-    ) -> Result<RefPtr<Store>, crate::Error> {
+    ) -> Result<Box<Store>, crate::Error> {
         let path = pathlike.thread_isolated_copy();
 
         // Compute the extension-derived fallback before moving `path` into the
         // Store so we don't need to clone the owned PathLike.
         let mime_type = mime_type.or_else(|| mime_from_path_ext(path.slice()));
 
-        Ok(RefPtr::new(Store::new(
+        Ok(Box::new(Store::new(
             Data::S3(S3::init(path, mime_type, credentials)),
             bun_http_types::MimeType::NONE,
         )))
@@ -135,55 +131,24 @@ impl StoreExt for Store {
             bun_http_types::MimeType::NONE,
         )))
     }
+}
 
+impl FileExt for File {
     fn serialize(&self, writer: &mut impl bun_io::Write) -> Result<(), crate::Error> {
-        match &self.data {
-            Data::File(file) => {
-                let pathlike_tag: PathOrFileDescriptorSerializeTag =
-                    if matches!(file.pathlike, PathOrFileDescriptor::Fd(_)) {
-                        PathOrFileDescriptorSerializeTag::Fd
-                    } else {
-                        PathOrFileDescriptorSerializeTag::Path
-                    };
-                writer.write_int_le::<u8>(pathlike_tag as u8)?;
-
-                match &file.pathlike {
-                    PathOrFileDescriptor::Fd(fd) => {
-                        // Write the raw bytes of the FD wrapper. `bun_sys::Fd` is
-                        // `#[repr(transparent)]` over an integer (`i32` posix /
-                        // `u64` windows), so its native-endian byte image is
-                        // exactly the inner field's `to_ne_bytes()`.
-                        writer.write_all(&fd.0.to_ne_bytes())?;
-                    }
-                    PathOrFileDescriptor::Path(path) => {
-                        let path_slice = path.slice();
-                        writer.write_int_le::<u32>(path_slice.len() as u32)?;
-                        writer.write_all(path_slice)?;
-                    }
-                }
+        match &self.pathlike {
+            PathOrFileDescriptor::Fd(fd) => {
+                writer.write_int_le::<u8>(PathOrFileDescriptorSerializeTag::Fd as u8)?;
+                writer.write_all(&fd.0.to_ne_bytes())?;
             }
-            Data::S3(s3) => {
-                let pathlike_tag = PathOrFileDescriptorSerializeTag::Path;
-                writer.write_int_le::<u8>(pathlike_tag as u8)?;
-
-                let path_slice = s3.pathlike.slice();
-                writer.write_int_le::<u32>(path_slice.len() as u32)?;
-                writer.write_all(path_slice)?;
-            }
-            Data::Bytes(bytes) => {
-                let slice = bytes.slice();
-                writer.write_int_le::<u32>(slice.len() as u32)?;
-                writer.write_all(slice)?;
-
-                writer.write_int_le::<u32>(bytes.stored_name.len() as u32)?;
-                writer.write_all(&bytes.stored_name)?;
+            PathOrFileDescriptor::Path(path) => {
+                writer.write_int_le::<u8>(PathOrFileDescriptorSerializeTag::Path as u8)?;
+                writer.write_int_le::<u32>(path.slice().len() as u32)?;
+                writer.write_all(path.slice())?;
             }
         }
         Ok(())
     }
-}
 
-impl FileExt for File {
     fn unlink(&self, cx: &bun_jsc::JsThread<'_>) -> JsResult<JSValue> {
         match &self.pathlike {
             PathOrFileDescriptor::Path(path_like) => Ok(node_fs::async_::Unlink::schedule(
@@ -265,7 +230,7 @@ impl S3Ext for S3 {
     ) -> JsResult<JSValue> {
         if !list_options.is_empty_or_undefined_or_null() && !list_options.is_object() {
             return Err(cx.global().throw_invalid_arguments(format_args!(
-                "S3Client.listObjects() needs a S3ListObjectsOption as it's first argument"
+                "S3Client.list() expects an options object as its first argument"
             )));
         }
 

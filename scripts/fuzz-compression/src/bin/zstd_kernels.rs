@@ -98,13 +98,15 @@ fn stages(choices: &mut Choices<'_>, noise: &mut Noise) {
         );
         let short_len = match short_len {
             240..246 => 3 * (short_len - 240),
-            _ => (3 + short_len % 5).clamp(4, 6),
+            _ => 4 + short_len % 5,
         };
         Effort {
             is_single,
+            is_hasty: flags / 8 % 2 == 0,
             is_narrow,
             short_len,
             cut,
+            wide_below: flags & 0xF0,
             narrow_from,
             all_from,
             second_from,
@@ -583,11 +585,11 @@ fn sequences(choices: &mut Choices<'_>, noise: &mut Noise) {
     let (style, are_valid, bit_counts) = (
         choices.byte(),
         choices.flag(),
-        [29, 63].map(|most| choices.below(128).min(most)),
+        [30, 63].map(|most| choices.below(128).min(most)),
     );
-    let logs = from_fn(|_| {
+    let logs = [9, 8, 9].map(|most| {
         if style % 2 == 0 {
-            9 + u32::from(style >= 250)
+            most + u32::from(style >= 250)
         } else {
             noise.below(11) as u32
         }

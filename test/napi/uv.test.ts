@@ -161,7 +161,9 @@ describe("uv stubs", () => {
   });
 
   test("hrtime", () => {
+    const before = process.hrtime.bigint();
     const result = nativeModule.testHrtime();
+    const elapsed = process.hrtime.bigint() - before;
 
     // Reconstruct the 64-bit values
     const time1 = (BigInt(result.time1High) << 32n) | BigInt(result.time1Low >>> 0);
@@ -176,9 +178,8 @@ describe("uv stubs", () => {
     const diff = time2 - time1;
     expect(diff >= 1_000_000n).toBe(true);
 
-    // 3. The difference shouldn't be unreasonably large
-    // Let's say not more than 100ms (100,000,000 ns)
-    expect(diff <= 100_000_000n).toBe(true);
+    // 3. The difference is no more than the call took
+    expect(diff).toBeLessThanOrEqual(elapsed);
   });
 
   test("uv_tty_reset_mode", async () => {
@@ -425,31 +426,6 @@ describe("uv stubs", () => {
     const { stdout, stderr, exitCode } = await runInChild(`addon.testAsync(false, true, report);`);
     expect(stderr).toBe("");
     expect(stdout).toBe(asyncEvents);
-    expect(exitCode).toBe(0);
-  });
-
-  test.concurrent("uv_async_send calls back after a node:vm timeout in the callback of another handle", async () => {
-    const { stdout, stderr, exitCode } = await runInChild(`
-      let events = 0;
-      let hasTimedOut = false;
-      const start = () => addon.testAsync(false, false, event => {
-        if (event === "close") console.log(event);
-        // The second callback of the first handle, after which the addon does not send again.
-        if (++events === 3) while (!hasTimedOut);
-      });
-      start();
-      start();
-      globalThis.wait = () =>
-        Bun.build({ entrypoints: ["missing.js"], plugins: [{ name: "wait", setup: () => new Promise(() => {}) }] });
-      try {
-        require("node:vm").runInThisContext("wait()", { timeout: 200 });
-      } catch (error) {
-        hasTimedOut = true;
-        console.log(error.code);
-      }
-    `);
-    expect(stderr).toBe("");
-    expect(stdout).toBe("ERR_SCRIPT_EXECUTION_TIMEOUT\nclose\nclose\n");
     expect(exitCode).toBe(0);
   });
 

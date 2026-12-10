@@ -108,27 +108,10 @@ impl fmt::Display for Error {
 
 /// Win32 drops trailing dots and spaces, and takes `NUL.txt` for a device and `a:b` for a stream.
 fn is_safe_windows_component(component: &[u8]) -> bool {
-    if strings::contains_any(component, b":<>\"|?*")
+    !(strings::contains_any(component, b":<>\"|?*")
         || dependency::contains_control_character(component)
         || matches!(component[component.len() - 1], b'.' | b' ')
-    {
-        return false;
-    }
-    let stem_len = strings::index_of_char_usize(component, b'.').unwrap_or(component.len());
-    let stem = strings::trim_right(&component[..stem_len], b" ");
-    let is = |name: &[u8]| strings::eql_case_insensitive_ascii_check_length(stem, name);
-    if is(b"CON") || is(b"PRN") || is(b"AUX") || is(b"NUL") || is(b"CONIN$") || is(b"CONOUT$") {
-        return false;
-    }
-    // COM0-COM9, LPT0-LPT9 and their superscript forms (U+00B9, U+00B2, U+00B3)
-    let is_port = strings::has_prefix_case_insensitive(stem, b"COM")
-        || strings::has_prefix_case_insensitive(stem, b"LPT");
-    !(is_port
-        && match &stem[3..] {
-            [digit] => digit.is_ascii_digit(),
-            [0xC2, superscript] => matches!(superscript, 0xB9 | 0xB2 | 0xB3),
-            _ => false,
-        })
+        || bun_paths::portable::names_windows_device(component))
 }
 
 /// The check that every path in a pack goes through: joined to a directory, the path has to stay
@@ -843,7 +826,8 @@ fn create_index_link(cache_dir: Fd, cache_dir_path: &[u8], entry: &ZStr) {
 /// Restore the entries of the pack at `pack_path` that the cache does not have.
 pub fn unpack(pm: &mut PackageManager, pack_path: &[u8]) -> Result<UnpackSummary, Error> {
     let mut r = Reader::open(pack_path)?;
-    let cache_dir = pm.get_cache_directory().handle.fd();
+    let cache = pm.get_cache_directory();
+    let cache_dir = cache.handle.fd();
     let tmpdir = &pm.get_temporary_directory().handle;
     let staging_name = tmpname(b"unpack");
     sys::mkdirat(tmpdir, &staging_name, 0o700)?;
@@ -898,9 +882,6 @@ pub fn unpack(pm: &mut PackageManager, pack_path: &[u8]) -> Result<UnpackSummary
         return Ok(summary);
     }
 
-    let mut cache_dir_path_buf = bun_paths::path_buffer_pool::get();
-    let cache_dir_path: &[u8] = sys::get_fd_path(cache_dir, &mut cache_dir_path_buf)?;
-
     for (n, (name, tag)) in staged.iter().enumerate() {
         let from = staged_name(&mut staged_buf, n);
         let created = match rename_no_replace(staging.fd(), from, cache_dir, name) {
@@ -923,7 +904,7 @@ pub fn unpack(pm: &mut PackageManager, pack_path: &[u8]) -> Result<UnpackSummary
         }
         summary.created += 1;
         if *tag == ResolutionTag::Npm {
-            create_index_link(cache_dir, cache_dir_path, name);
+            create_index_link(cache_dir, &cache.path, name);
         }
     }
     Ok(summary)

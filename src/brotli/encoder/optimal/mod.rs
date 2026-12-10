@@ -4,11 +4,11 @@ mod finder;
 mod model;
 
 use core::cmp::Reverse;
-use core::hint::select_unpredictable;
+use core::hint::{black_box, select_unpredictable};
 
 use bun_highway::brotli::{
-    MATCH_RING, Matches, all_above, least_sum, lower, push_front, replace_matches, short_code_for,
-    spread_matches,
+    MATCH_RING, Matches, all_above, fill, least_sum, lower, push_front, replace_matches,
+    short_code_for, spread_matches,
 };
 use bun_highway::with_avx2;
 
@@ -48,9 +48,10 @@ const MAX_GAP: u32 = 4;
 
 /// Literals after the step whose number is in the low bits of the cost.
 #[derive(Clone, Copy)]
+#[repr(C)]
 struct Run {
-    cost: Cost,
     length: u32,
+    cost: Cost,
 }
 
 /// A command, but for the length of its copy.
@@ -116,13 +117,27 @@ pub(super) struct Optimal {
 struct Input<'a> {
     block: InputBlock<'a>,
     end: usize,
-    lut: &'static ContextLut,
+    parts: &'static Parts,
     /// Nothing starts at an offset unless it is cheaper than the next ones by so much.
     margin: Cost,
     /// The length of a match that spares the search for words.
     enough: i32,
     /// After more literals than this, it takes a word or a match that replaces 16 bits to start something.
     patience: u32,
+}
+
+impl Input<'_> {
+    /// Puts the context above each of the bytes that follow these.
+    #[inline(always)]
+    fn tagger(&self, [second_last, last]: [u8; 2]) -> impl FnMut(u8) -> u16 {
+        let parts = self.parts;
+        let mut contexts = parts[usize::from(second_last)] >> 16 | parts[usize::from(last)];
+        move |byte| {
+            let tagged = contexts as u16 & 0x3F00 | u16::from(byte);
+            contexts = contexts >> 16 | parts[usize::from(byte)];
+            tagged
+        }
+    }
 }
 
 #[inline(always)]
@@ -143,6 +158,18 @@ fn symbol_for(distance: usize) -> (usize, Cost) {
         (12 + 2 * bits + ((distance as u32 + 3) >> bits)) as usize,
         bits as Cost * BIT,
     )
+}
+
+/// What a byte adds to the contexts of the next two literals, in the high bytes of the two halves.
+type Parts = [u32; 256];
+
+const fn parts(mode: ContextMode) -> Parts {
+    let ([last, second_last], mut all, mut i) = (ContextLut::tables(mode), [0; _], 0);
+    while i < all.len() {
+        all[i] = u32::from_le_bytes([0, last[i], 0, second_last[i]]);
+        i += 1;
+    }
+    all
 }
 
 /// All but the middle third.
@@ -271,54 +298,42 @@ impl Paths {
         distance: usize,
         mut same: u32,
     ) {
-        with_avx2(
-            #[inline(always)]
-            || {
-                let (window, limit) = (input.block.window, end + LONG);
-                for _ in 0..4 {
-                    let gap = (same & same >> 1).trailing_zeros();
-                    if gap.wrapping_sub(1) >= MAX_GAP {
-                        return;
-                    }
-                    let (start, position) = (end + gap as usize, self.base.wrapping_add(end));
-                    let left = (input.end - position)
-                        .min(limit - end)
-                        .saturating_sub(gap as usize);
-                    let mut length = ((same >> gap).trailing_ones() as usize).min(left);
-                    if length + gap as usize == SPAN {
-                        length =
-                            window.match_length(position + gap as usize, distance, length, left);
-                    }
-                    if length < 2 {
-                        return;
-                    }
-                    let bytes: [u8; MAX_GAP as usize + 2] = window.bytes_at(position - 2);
-                    let (mut tagged, mut costs) = ([0; MAX_GAP as usize], [0; _]);
-                    for (tagged, &[second_last, last, byte]) in
-                        tagged.iter_mut().zip(bytes.array_windows())
-                    {
-                        *tagged =
-                            u16::from_le_bytes([byte, input.lut.context(last, second_last) as u8]);
-                    }
-                    self.model.literal_costs(&tagged, &mut costs);
-                    for (i, literal) in (0..).zip(costs) {
-                        cost += if i < gap { literal } else { 0 };
-                    }
-                    cost += self.command_cost(CODES + gap as usize, length);
-                    end = start + length;
-                    let old = self.costs[end % SPOTS];
-                    let is_known =
-                        self.steps[(old & STEP) as usize].last_distances[0] == distance as i32;
-                    if cost | STEP >= old + if is_known { 0 } else { 6 * BIT } {
-                        return;
-                    }
-                    cost = self.add_step(Run { cost, length: gap }, start, (0, false), 0);
-                    self.costs[end % SPOTS] = cost.min(old);
-                    self.furthest = self.furthest.max(end);
-                    same = self.same_after(input, end, distance);
-                }
-            },
-        );
+        let (window, limit) = (input.block.window, end + LONG);
+        for _ in 0..4 {
+            let gap = (same & same >> 1).trailing_zeros();
+            if gap.wrapping_sub(1) >= MAX_GAP {
+                return;
+            }
+            let (start, position) = (end + gap as usize, self.base.wrapping_add(end));
+            let left = (input.end - position)
+                .min(limit - end)
+                .saturating_sub(gap as usize);
+            let mut length = ((same >> gap).trailing_ones() as usize).min(left);
+            if length + gap as usize == SPAN {
+                length = window.match_length(position + gap as usize, distance, length, left);
+            }
+            if length < 2 {
+                return;
+            }
+            let [second_last, last, bytes @ ..]: [_; MAX_GAP as usize + 2] =
+                window.bytes_at(position - 2);
+            let (mut tag, mut costs) = (input.tagger([second_last, last]), [0; LANES]);
+            self.model.literal_costs(1, |i| tag(bytes[i]), &mut costs);
+            for (i, literal) in (0..MAX_GAP).zip(costs) {
+                cost += if i < gap { literal } else { 0 };
+            }
+            cost += self.command_cost(CODES + gap as usize, length);
+            end = start + length;
+            let old = self.costs[end % SPOTS];
+            let is_known = self.steps[(old & STEP) as usize].last_distances[0] == distance as i32;
+            if cost | STEP >= old + if is_known { 0 } else { 6 * BIT } {
+                return;
+            }
+            cost = self.add_step(Run { cost, length: gap }, start, (0, false), 0);
+            self.costs[end % SPOTS] = cost.min(old);
+            self.furthest = self.furthest.max(end);
+            same = self.same_after(input, end, distance);
+        }
     }
 
     /// For the batch that has `position`.
@@ -343,21 +358,17 @@ impl Paths {
                 );
                 let bytes = window.array_at(first);
                 find_prefixes(bytes, wanted, &mut self.words);
-                let literals = array_at_mut(&mut self.literals, first % SPOTS);
-                let [second_last, last] = first
+                let literals = array_at_mut::<_, BATCH>(&mut self.literals, first % SPOTS);
+                let before = first
                     .checked_sub(2)
                     .map_or([0; 2], |before| window.bytes_at(before));
-                let (mut context, [_, mut next]) = (
-                    input.lut.context(last, second_last) as u8,
-                    input.lut.parts(last),
-                );
-                for (tagged, &byte) in literals.iter_mut().zip(bytes) {
-                    *tagged = u16::from_le_bytes([byte, context]);
-                    let parts = input.lut.parts(byte);
-                    (context, next) = (parts[0] | next, parts[1]);
-                }
-                self.model.literal_costs(literals, &mut self.literal_costs);
-                self.batch_cost = self.literal_costs.iter().sum::<Cost>() as u32 / BIT as u32;
+                let mut tag = input.tagger(before);
+                let tagged = |i: usize| {
+                    literals[i] = tag(bytes[i]);
+                    literals[i]
+                };
+                let sum = (self.model).literal_costs(BATCH / 4, tagged, &mut self.literal_costs);
+                self.batch_cost = sum as u32 / BIT as u32;
             },
         );
     }
@@ -576,33 +587,45 @@ impl Paths {
         let mut offset = BATCH + start % BATCH;
         (self.base, self.origin, self.far, self.furthest) =
             (start.wrapping_sub(offset), offset, offset, offset);
-        self.costs[..2 * BATCH + REACH].fill(UNREACHED);
+        for costs in &mut self.costs.as_chunks_mut().0[..2 + REACH.div_ceil(BATCH)] {
+            fill(costs, UNREACHED);
+        }
         (self.step_count, self.tried, self.long) = (1, [0; 4], (0, Reverse(0)));
         self.steps[0].last_distances = commands.last_distances;
         let length = commands.pending_literals;
-        let mut run = Run {
-            cost: self.model.runs[length.min(RUNS - 1)],
-            length: length as u32,
-        };
+        // The cost is above the length, so that the lesser number is the better run.
+        let high = |cost: Cost| i64::from(cost) << 32;
+        let mut run = high(self.model.runs[length.min(RUNS - 1)]) + i64::from(length as u32);
         let stretch = (8 * self.model.commands_due).min(STRETCH);
         let mut stop = offset + stretch.min(input.end - start);
         let (mut deadline, mut pause) = (stop + stretch, stop.min(2 * BATCH));
-        let (one, margin) = (self.model.runs[1], input.margin + self.extra_margin);
+        let (one, margin) = (high(self.model.runs[1]), input.margin + self.extra_margin);
+        let (second, mut more) = (
+            self.model.longer_runs[1],
+            self.model.longer_runs[length.min(RUNS - 1)],
+        );
         loop {
             let (far, far_cost) = (self.far, self.costs[self.far % SPOTS]);
-            let (mut cost, mut is_passed_by);
+            let mut is_passed_by;
             macro_rules! advance {
                 () => {
-                    let longer =
-                        run.cost + self.model.longer_runs[(run.length as usize).min(RUNS - 1)];
-                    run.length = select_unpredictable(cost + one <= longer, 0, run.length) + 1;
-                    run.cost = longer.min(cost + one) + self.literal_costs[offset % BATCH];
+                    run += high(self.literal_costs[offset % BATCH]) + 1;
                     offset += 1;
                 };
             }
             loop {
-                cost = self.costs[offset % SPOTS];
-                let best = select_unpredictable(cost <= run.cost, Run { cost, length: 0 }, run);
+                let cost = high(self.costs[offset % SPOTS]);
+                let best = cost.min(run);
+                let going_on = (
+                    run + high(more),
+                    self.model.longer_runs[(run as u32 as usize + 1).min(RUNS - 1)],
+                );
+                (run, more) =
+                    select_unpredictable(cost + one <= going_on.0, (cost + one, second), going_on);
+                let best = Run {
+                    cost: (best >> 32) as Cost,
+                    length: best as u32,
+                };
                 self.best[offset % BATCH] = best;
                 let limit = best.cost + margin;
                 is_passed_by = !all_above(array_at(&self.costs, offset % SPOTS + 1), limit)
@@ -612,9 +635,11 @@ impl Paths {
                 }
                 advance!();
             }
+            // Leaves the registers to the loop above.
+            (offset, run, more) = black_box((offset, run, more));
             if offset >= pause {
                 if offset.is_multiple_of(BATCH) && self.base.wrapping_add(offset) < input.end {
-                    self.costs[offset + REACH..][..BATCH].fill(UNREACHED);
+                    fill(array_at_mut(&mut self.costs, offset + REACH), UNREACHED);
                     self.prepare(input, self.base.wrapping_add(offset), finder);
                 }
                 if offset >= stop
@@ -695,7 +720,7 @@ impl Paths {
         }
     }
 
-    #[inline(always)]
+    #[inline(never)]
     fn commit(
         &mut self,
         input: &Input<'_>,
@@ -770,7 +795,7 @@ impl Paths {
         if model.new_literals >= model.literals_due {
             let data = block.data_from(position);
             let ahead = if model.literals_due < 128 { 512 } else { 0 };
-            model.set_literal_costs(&count_bytes(&data[..data.len().min(ahead)]));
+            model.set_literal_costs(&data[..data.len().min(ahead)]);
         }
         model.set_totals();
         if model.new_commands >= model.commands_due {
@@ -880,10 +905,10 @@ impl Optimal {
             end: block.end(),
             patience: block.dictionary.map_or(12, |_| u32::MAX),
             enough: if is_quick { 8 } else { 12 },
-            lut: match (block.params.disable_literal_context_modeling, is_text) {
-                (true, _) => &ContextLut::ZEROS,
-                (_, true) => ContextMode::Utf8.lut(),
-                _ => ContextMode::Signed.lut(),
+            parts: match (block.params.disable_literal_context_modeling, is_text) {
+                (true, _) => &[0; _],
+                (_, true) => &const { parts(ContextMode::Utf8) },
+                _ => &const { parts(ContextMode::Signed) },
             },
             margin: if is_quick { 6 * BIT } else { BIT },
         };
@@ -904,10 +929,9 @@ impl Optimal {
             if core::mem::take(&mut is_first) {
                 paths.prepare(input, position, finder);
             } else {
-                paths.model.literal_costs(
-                    array_at(&paths.literals, position / BATCH * BATCH % SPOTS),
-                    &mut paths.literal_costs,
-                );
+                let tagged: &[_; BATCH] =
+                    array_at(&paths.literals, position / BATCH * BATCH % SPOTS);
+                (paths.model).literal_costs(BATCH / 4, |i| tagged[i], &mut paths.literal_costs);
             }
             let (end, mut last) = with_avx2(
                 #[inline(always)]
@@ -923,10 +947,7 @@ impl Optimal {
             } else if paths.lessons < 16 {
                 (paths.lessons, last.cost) = (paths.lessons + 1, 0);
             }
-            with_avx2(
-                #[inline(always)]
-                || paths.commit(input, end, last, commands),
-            )?;
+            paths.commit(input, end, last, commands)?;
             position = paths.base.wrapping_add(end);
         }
         commands.try_reserve(1)

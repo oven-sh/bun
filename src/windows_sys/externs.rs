@@ -1094,6 +1094,7 @@ impl NTSTATUS {
     /// `STATUS_END_OF_FILE` — `NtReadFile` past EOF.
     pub const END_OF_FILE: NTSTATUS = NTSTATUS(0xC000_0011);
     pub const CANCELLED: NTSTATUS = NTSTATUS(0xC000_0120);
+    pub const INVALID_CONNECTION: NTSTATUS = NTSTATUS(0xC000_0140);
     pub const DATATYPE_MISALIGNMENT: NTSTATUS = NTSTATUS(0x8000_0002);
     pub const PIPE_BROKEN: NTSTATUS = NTSTATUS(0xC000_014B);
     pub const PIPE_CLOSING: NTSTATUS = NTSTATUS(0xC000_00B1);
@@ -1174,7 +1175,18 @@ pub mod ws2_32 {
             service_len: u32,
             flags: c_int,
         ) -> c_int;
+        pub fn GetNameInfoW(
+            address: *const sockaddr,
+            address_len: socklen_t,
+            node: *mut u16,
+            node_len: u32,
+            service: *mut u16,
+            service_len: u32,
+            flags: c_int,
+        ) -> c_int;
     }
+
+    pub const NI_NAMEREQD: c_int = 0x04;
 
     /// `SOCKADDR_STORAGE` (`ws2def.h`). 128 bytes, 8-aligned.
     #[repr(C)]

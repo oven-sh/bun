@@ -259,12 +259,12 @@ impl<'a> ProcessHandle<'a> {
 bun_spawn::link_impl_ProcessExit! {
     FilterRunHandle for ProcessHandle<'static> => |this| {
         // The Process is never freed; the program exits when all scripts finish.
-        on_process_exit(status, _rusage) => {
+        on_process_exit(status, _rusage) => bun_removable_features::removable_body_behind_value!(Tools, {
             let info = (*this).process.as_mut().unwrap();
             info.status = status;
             info.end_time = Some(Instant::now());
             (*this).output.shared.has_exits.set(true);
-        },
+        }),
     }
 }
 
@@ -306,11 +306,17 @@ impl<'a> State<'a> {
         self.remaining_scripts += 1;
         // SAFETY: the process-lifetime DotEnv loader; nothing else reaches it during `start`.
         let env = unsafe { &mut *self.env };
-        if self.handles[index].start(self.shell_bin, env).is_err() {
+        if let Err(err) = self.handles[index].start(self.shell_bin, env) {
             if self.shared.needs_redraw.get() {
                 let _ = self.redraw(false);
             }
-            bun_core::pretty_errorln!("<r><red>error<r>: Failed to start process");
+            let config = self.handles[index].output.config;
+            bun_core::pretty_errorln!(
+                "<r><red>error<r>: Failed to start <b>{}<r> in {}: {}",
+                bun_core::fmt::escape_control_chars(&config.script_name),
+                bun_core::fmt::escape_control_chars(&config.package_name),
+                bstr::BStr::new(err.name()),
+            );
             Global::exit(1);
         }
     }

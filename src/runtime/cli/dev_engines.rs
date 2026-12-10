@@ -267,7 +267,7 @@ pub(crate) fn check_project(cwd: &[u8]) {
     };
     let source = bun_ast::Source::init_path_string(path.as_bytes(), contents.as_slice());
     let bump = bun_alloc::Arena::new();
-    let Ok(package_json) = json::parse_package_json_utf8(&source, &mut bun_ast::Log::init(), &bump)
+    let Ok(package_json) = json::parse_package_json_utf8(&source, &bun_ast::Log::init(), &bump)
     else {
         return;
     };

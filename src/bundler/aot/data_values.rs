@@ -39,6 +39,8 @@ enum PropertyKey<'e> {
     Number(f64),
     Boolean(bool),
     Null,
+    Array(&'e E::Array),
+    Object,
 }
 
 enum Step<'e> {
@@ -247,6 +249,8 @@ fn property_key(key: &Expr) -> Result<PropertyKey<'_>, NotData> {
             Ok(PropertyKey::Boolean(boolean.value))
         }
         Data::ENull(_) => Ok(PropertyKey::Null),
+        Data::EArray(array) => Ok(PropertyKey::Array(array.get())),
+        Data::EObject(_) => Ok(PropertyKey::Object),
         _ => Err(NotData::Expression),
     }
 }
@@ -261,8 +265,42 @@ fn property_key_text<'t>(
         PropertyKey::Boolean(true) => b"true",
         PropertyKey::Boolean(false) => b"false",
         PropertyKey::Null => b"null",
+        PropertyKey::Object => b"[object Object]",
+        PropertyKey::Array(array) => {
+            let mut text = Vec::new();
+            join_items(array, &mut Vec::new(), scratch, &mut text)?;
+            return Ok(Cow::Owned(text));
+        }
     };
     Ok(Cow::Borrowed(keyword))
+}
+
+/// The text of a list that YAML has as a key, as Array.prototype.toString() gives it.
+fn join_items(
+    array: &E::Array,
+    open: &mut Vec<*const E::Array>,
+    scratch: &Arena,
+    text: &mut Vec<u8>,
+) -> Result<(), NotData> {
+    let address = core::ptr::from_ref(array);
+    if open.contains(&address) {
+        return Ok(());
+    }
+    open.push(address);
+    for (index, item) in array.items.iter().enumerate() {
+        if index > 0 {
+            text.push(b',');
+        }
+        if let Data::EMissing(_) | Data::EUndefined(_) | Data::ENull(_) = item.data {
+            continue;
+        }
+        match property_key(item)? {
+            PropertyKey::Array(inner) => join_items(inner, open, scratch, text)?,
+            key => text.extend_from_slice(&property_key_text(key, scratch)?),
+        }
+    }
+    open.pop();
+    Ok(())
 }
 
 fn string_text<'t>(string: &'t E::EString, scratch: &'t Arena) -> Result<Cow<'t, [u8]>, NotData> {

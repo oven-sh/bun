@@ -1,5 +1,8 @@
 import { describe, expect, test } from "bun:test";
 import { bunEnv, bunExe, isASAN, isDebug, tls as tlsCert } from "harness";
+import { once } from "node:events";
+import http2 from "node:http2";
+import net from "node:net";
 import path from "node:path";
 
 // The spawned fixtures finish in well under a second in release but take
@@ -12,18 +15,51 @@ const ASAN_MULTIPLIER = isDebug ? 10 : isASAN ? 3 : 1;
 // and dangled if a re-entrant JS callback inserted a new stream and triggered
 // a rehash. Streams are now heap-allocated and stored by pointer, so *Stream
 // is stable for the lifetime of the H2FrameParser regardless of map growth.
-// The first three tests cover the call sites where this was observed under ASAN.
+// These tests cover call sites where this was observed under ASAN.
 
-test("session.request() from a stream 'timeout' listener during forEachStream does not UAF on hashmap rehash", async () => {
-  await using proc = Bun.spawn({
-    cmd: [bunExe(), "--smol", path.join(import.meta.dir, "node-http2-foreach-rehash.fixture.js")],
-    env: bunEnv,
-    stdout: "pipe",
-    stderr: "pipe",
-  });
-  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
-  expect({ stdout: stdout.trim(), exitCode, stderr }).toMatchObject({ stdout: "OK", exitCode: 0 });
-});
+test(
+  "session.request() from a stream 'aborted' listener during forEachStream does not UAF on hashmap rehash",
+  async () => {
+    const script = /* js */ `
+    const http2 = require("node:http2");
+    const { duplexPair } = require("node:stream");
+
+    const [transport, peer] = duplexPair();
+    peer.resume();
+    const client = http2.connect("http://localhost", { createConnection: () => transport });
+    const counts = { aborted: 0, opened: 0, closed: 0 };
+    function open() {
+      const req = client.request({ ":method": "POST" });
+      if (!req.pending) counts.opened++;
+      return req.on("close", () => counts.closed++);
+    }
+    client.on("connect", () => {
+      for (let i = 0; i < 24; i++) {
+        // The transport's close cancels every stream from inside forEachStream().
+        open().on("aborted", () => {
+          counts.aborted++;
+          for (let j = 0; j < 4; j++) open();
+        });
+      }
+      transport.destroy();
+    });
+    process.on("exit", () => console.log(JSON.stringify(counts)));
+  `;
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), "--smol", "-e", script],
+      env: bunEnv,
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    expect({ stdout: stdout.trim(), exitCode, stderr }).toEqual({
+      stdout: JSON.stringify({ aborted: 24, opened: 120, closed: 120 }),
+      exitCode: 0,
+      stderr: "",
+    });
+  },
+  10_000 * ASAN_MULTIPLIER,
+);
 
 test(
   "http2 client request() does not hold *Stream across user-controlled options getters",
@@ -105,11 +141,11 @@ test(
   10_000 * ASAN_MULTIPLIER,
 );
 
-// handle_received_stream_id holds the just-created Stream across the JS streamStart
-// callback. JS reached from inside that callback (here: EventEmitter.prototype.on, called
-// by the Http2Stream constructor) can close the stream and re-enter parser.read(), whose
-// deferred-close drain must not free it yet. The parser is driven directly because the hook
-// must observe the window inside the native callback, before setStreamContext runs.
+// JS reached from inside the streamStart callback (here: EventEmitter.prototype.on, called by the
+// Http2Stream constructor) can close the new stream and re-enter parser.read(), which forgets
+// closed streams. The native caller still holds the stream and used to write its context through
+// a dangling pointer (ASAN: heap-use-after-free). The parser is driven directly because the hook
+// must observe the window inside the native callback.
 test(
   "closing the new stream and re-entering read() inside the streamStart callback does not UAF",
   async () => {
@@ -137,8 +173,8 @@ test(
       if (armed && ev === "pause") {
         armed = false;
         hooked = true;
-        parser.rstStream(2, 8 /* NGHTTP2_CANCEL */); // queue the new stream's deferred close
-        parser.read(Buffer.from("PRI * HTTP/2.0\\r\\n\\r\\nSM\\r\\n\\r\\n")); // must not drain it
+        parser.rstStream(2, 8 /* NGHTTP2_CANCEL */);
+        parser.read(Buffer.from("PRI * HTTP/2.0\\r\\n\\r\\nSM\\r\\n\\r\\n"));
       }
       return origOn.call(this, ev, fn);
     };
@@ -154,35 +190,13 @@ test(
       console.error("unexpected stream id: " + id);
       process.exit(1);
     }
-    // The close must have been deferred, not drained inside the callback: the native
-    // entry is still alive (pre-fix this throws "Invalid stream id" on every build
-    // tier because the drain freed it), and no context may have been installed for
-    // the closed stream.
+    // No context may have been installed for the closed stream, which would pin the dead Http2Stream.
     let ctx;
     try {
       ctx = parser.getStreamContext(2);
-    } catch (e) {
-      console.error("getStreamContext threw: " + e.message);
-      process.exit(1);
-    }
+    } catch {}
     if (ctx !== undefined) {
       console.error("context installed for closed stream");
-      process.exit(1);
-    }
-    // One read outside the callback runs the deferred drain; the entry must actually go away.
-    parser.read(Buffer.alloc(0));
-    let drained = false;
-    try {
-      parser.getStreamContext(2);
-    } catch (e) {
-      if (e.message !== "Invalid stream id") {
-        console.error("unexpected getStreamContext error: " + e.message);
-        process.exit(1);
-      }
-      drained = true;
-    }
-    if (!drained) {
-      console.error("deferred close never drained");
       process.exit(1);
     }
     session.destroy();
@@ -201,6 +215,56 @@ test(
   },
   10_000 * ASAN_MULTIPLIER,
 );
+
+// Opening this many streams takes minutes in an unoptimized build.
+test.skipIf(isDebug || isASAN)("the CPU time of a request does not follow the number of open streams", async () => {
+  const [HEADERS, SETTINGS, PING] = [1, 4, 6];
+  let answers = true;
+  await using server = net.createServer({ noDelay: true }, socket => {
+    socket.on("error", () => {}).write(Buffer.from([0, 0, 0, SETTINGS, 0, 0, 0, 0, 0]));
+    let unread = Buffer.alloc(0);
+    let at = "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n".length;
+    socket.on("data", chunk => {
+      unread = Buffer.concat([unread, chunk]);
+      for (let end; at + 9 <= unread.length && (end = at + 9 + unread.readUIntBE(at, 3)) <= unread.length; at = end) {
+        const [type, id, payload] = [unread[at + 3], unread.subarray(at + 5, at + 9), unread.subarray(at + 9, end)];
+        if (type === PING) socket.write(Buffer.from([0, 0, 8, PING, 1, ...id, ...payload]));
+        // ":status: 204", END_STREAM | END_HEADERS
+        if (type === HEADERS && answers) socket.write(Buffer.from([0, 0, 1, HEADERS, 5, ...id, 0x89]));
+      }
+      if (at <= unread.length) [unread, at] = [unread.subarray(at), 0];
+    });
+  });
+  await once(server.listen(0, "127.0.0.1"), "listening");
+  const { port } = server.address() as net.AddressInfo;
+  const session = http2.connect(`http://127.0.0.1:${port}`, { maxSessionMemory: 1000 });
+  async function cpuTimeOfRequest() {
+    const times: number[] = [];
+    for (let run = 0; run < 3; run++) {
+      const before = process.cpuUsage();
+      let [requests, spent] = [0, 0];
+      // Windows reports CPU time in 15.6 ms ticks.
+      while (spent < 100_000) {
+        for (let i = 0; i < 100; i++, requests++) await once(session.request().resume(), "close");
+        const { user, system } = process.cpuUsage(before);
+        spent = user + system;
+      }
+      times.push(spent / requests);
+    }
+    return Math.min(...times);
+  }
+  try {
+    await once(session, "remoteSettings");
+    const alone = await cpuTimeOfRequest();
+    answers = false;
+    for (let i = 0; i < 40_000; i++) session.request().on("error", () => {});
+    await new Promise(pong => session.ping(pong));
+    answers = true;
+    expect((await cpuTimeOfRequest()) / alone).toBeLessThan(3);
+  } finally {
+    session.destroy();
+  }
+});
 
 test("http2 client write callback that opens new streams during flushQueue does not UAF", async () => {
   await using proc = Bun.spawn({
@@ -232,6 +296,83 @@ test(
   },
   10_000 * ASAN_MULTIPLIER,
 );
+
+describe.concurrent("a transport's write() that", () => {
+  const prelude = /* js */ `
+    const http2 = require("node:http2");
+    const { once } = require("node:events");
+    const { Duplex } = require("node:stream");
+    let inNextWrite;
+    const transport = onWrite =>
+      new Duplex({
+        read() {},
+        write(chunk, encoding, callback) {
+          onWrite?.(chunk);
+          const hook = inNextWrite;
+          inNextWrite = undefined;
+          hook?.();
+          callback();
+        },
+      });
+    async function connect(socket, send) {
+      const session = http2.connect("http://localhost", { createConnection: () => socket });
+      await once(session, "connect");
+      const settingsAndAck = Buffer.from([0, 0, 0, 4, 0, 0, 0, 0, 0, 0, 0, 0, 4, 1, 0, 0, 0, 0]);
+      await Promise.all([once(session, "localSettings"), send(settingsAndAck)]);
+      await new Promise(setImmediate);
+      return session;
+    }
+    const connectDuplex = (duplex = transport()) => connect(duplex, bytes => duplex.push(bytes));
+  `;
+  async function run(body: string, env = bunEnv) {
+    await using proc = Bun.spawn({ cmd: [bunExe(), "-e", prelude + body], env, stdout: "pipe", stderr: "pipe" });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    return { stdout: stdout.trim(), stderr, exitCode };
+  }
+
+  test(
+    "destroys the stream leaves the rest of its DATA unqueued",
+    async () => {
+      const result = await run(/* js */ `
+      const session = await connectDuplex();
+      const req = session.request({ ":method": "POST" });
+      await new Promise(setImmediate);
+      inNextWrite = () => req.destroy();
+      req.write(Buffer.alloc(65535 + 40000));
+      await once(req, "close");
+      console.log(session.state.outboundQueueSize);
+      session.destroy();
+    `);
+      expect(result).toEqual({ stdout: "0", stderr: "", exitCode: 0 });
+    },
+    10_000 * ASAN_MULTIPLIER,
+  );
+
+  test(
+    "destroys the stream gets no more of its queued DATA",
+    async () => {
+      const result = await run(/* js */ `
+      let written = 0;
+      const duplex = transport(chunk => (written += chunk.length));
+      const session = await connectDuplex(duplex);
+      const req = session.request({ ":method": "POST" });
+      req.end(Buffer.alloc(65535 + 100000));
+      while (session.state.outboundQueueSize === 0) await new Promise(setImmediate);
+      await new Promise(setImmediate);
+      written = 0;
+      inNextWrite = () => req.destroy();
+      const windowUpdate = id => [0, 0, 4, 8, 0, 0, 0, 0, id, 0, 16, 0, 0];
+      duplex.push(Buffer.from([...windowUpdate(0), ...windowUpdate(1)]));
+      await once(req, "close");
+      while (session.state.outboundQueueSize > 0) await new Promise(setImmediate);
+      console.log(written < 50000);
+      session.destroy();
+    `);
+      expect(result).toEqual({ stdout: "true", stderr: "", exitCode: 0 });
+    },
+    10_000 * ASAN_MULTIPLIER,
+  );
+});
 
 describe.concurrent("re-entering a session from its Duplex transport's _write", () => {
   const prelude = /* js */ `
@@ -340,13 +481,7 @@ describe.concurrent("re-entering a session from its Duplex transport's _write", 
       return { session, socket, duplex, encrypt, close };
     }
     function isAllocated(session, streamId) {
-      try {
-        session[Symbol.for("::bunhttp2native::")].getStreamContext(streamId);
-        return true;
-      } catch (e) {
-        if (e.message !== "Invalid stream id") throw e;
-        return false;
-      }
+      return session[Symbol.for("::bunhttp2native::")].getStreamContext(streamId) !== undefined;
     }
     const post = { ":method": "POST", ":path": "/" };
     const hpackGet = Buffer.from([0x82, 0x86, 0x84, 0x41, 0x01, 0x61]);
@@ -413,7 +548,7 @@ describe.concurrent("re-entering a session from its Duplex transport's _write", 
       await once(req, "error");
       console.log(pings, isAllocated(session, 3));
       duplex.push(records[1]);
-      await until(() => pings === 2);
+      await until(() => pings === 2 && !isAllocated(session, 3));
       console.log(pings, isAllocated(session, 3));
       close();
     `);
@@ -584,6 +719,7 @@ describe.concurrent("re-entering a session from its Duplex transport's _write", 
       write();
       await once(req, "error");
       a.duplex.push(ping());
+      await until(() => !isAllocated(a.session, 1));
       console.log(isAllocated(a.session, 1));
       a.session.destroy();
       b.session.destroy();

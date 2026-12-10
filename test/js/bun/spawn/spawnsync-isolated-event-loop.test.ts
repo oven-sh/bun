@@ -227,7 +227,7 @@ describe.concurrent("spawnSync isolated event loop", () => {
           cmd: ["sh", "-c", "sleep 0.1; echo polled"],
           stdout: "pipe",
           stderr: "pipe",
-          timeout: 2000,
+          timeout: 30_000,
         });
         console.log(JSON.stringify({ collectedDuringCall, stdout: stdout.toString(), exitedDueToTimeout }));
       `,

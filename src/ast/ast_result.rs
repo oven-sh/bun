@@ -65,7 +65,7 @@ pub struct Ast<'a> {
     pub parts: PartList<'a>,
     // This list may be mutated later, so we should store the capacity
     pub symbols: SymbolList<'a>,
-    pub module_scope: Scope,
+    pub module_scope: Scope<'a>,
     pub char_freq: Option<bun_alloc::AstBox<CharFreq>>,
     pub scope_uses: ScopeUseList,
     pub exports_ref: Ref,
@@ -203,6 +203,7 @@ pub struct ScopeUseSpan {
     pub first: u32,
     pub last: u32,
 }
+bun_sort::number_key! { ScopeUseSpan: (u32, u32, u32), |it| (it.symbol, it.first, it.last); }
 
 impl ScopeUseSpan {
     pub const fn whole_file(symbol: u32) -> ScopeUseSpan {

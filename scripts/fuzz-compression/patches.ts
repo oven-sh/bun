@@ -11,8 +11,12 @@ const marks = ["forbid", "allow", "forget"].map(it => `fuzz_${it}`);
 const declaresMarks = declares(`void ${marks.map(it => `${it}(const void*, size_t)`)}`);
 
 const worksInPlaceSooner: Patches = {
-  "src/brotli/encoder/quick.rs": [["1 << 16..1 << 25", "1 << 9..1 << 25"]],
-  "scripts/fuzz-compression/src/bin/brotli.rs": [["COPIED_BELOW: usize = 1 << 16", "COPIED_BELOW: usize = 1 << 9"]],
+  "src/brotli/encoder/quick.rs": [
+    ["1 << 16..1 << 25", "1 << 9..1 << 25"],
+    ["32_000", "9_000"],
+  ],
+  "src/brotli/encoder/params.rs": [["window_bits.min(16)", "window_bits.min(12)"]],
+  "scripts/fuzz-compression/src/bin/brotli.rs": [["COPIED_UP_TO: usize = 1 << 16", "COPIED_UP_TO: usize = 1 << 12"]],
 };
 
 const oneByte = (word: string) => `[](uint64_t it) { return it & 0x21 ? it : it & 0xFF; }(${word})`;
@@ -21,18 +25,18 @@ export const weak: Patches[] = [
   worksInPlaceSooner,
   {
     [kernels("brotli_quick")]: [
-      ["entry = ShiftUp(hash, up) + position;", "entry = position;"],
+      ["entry = ShiftUp(hash, up) + (position", "entry = (position"],
       ["entry = ShiftUp(hash, up) + base +", "entry = base +"],
       [
-        "const auto index = hn::ShiftRight<8>(hash) & mask[t]",
-        "$& & hn::Set(d, input.bytes[at] % 2 ? ~0u : 0x13u << input.bytes[at] % 7)",
+        "offset = hn::ShiftRight<6>(hash) & mask[t]",
+        "$& & hn::Set(d, input.bytes[at] % 2 ? ~0u : 0x4Cu << input.bytes[at] % 7)",
       ],
+      [/\* factor >> 16\)/g, "* factor >> 16 & 0x9C0Full << 32)"],
       ["near >> (64 - settings.seam_bits)", "$& & 15"],
       ["hash >> (64 - settings.landmark_bits)", "$& & 3"],
     ],
     [kernels("brotli")]: [
-      ["(hash << bits) + (kIota", "(kIota"],
-      ["(hash << bits) + r.from + place", "r.from + place"],
+      [/\(hash << bits\) \+ /g, ""],
       ["shift = 32 - rung.size_bits,", "shift = std::max(32 - rung.size_bits, w.bytes[kSpan] % 2 ? 0u : 27u),"],
     ],
     "src/brotli/encoder/*.rs": [
@@ -43,18 +47,21 @@ export const weak: Patches[] = [
     [kernels("deflate")]: [
       declares("size_t fuzz_case_len"),
       ["constexpr uint32_t tagMask = 0 - maxDistance;", "#define tagMask ~(~0u >> fuzz_case_len % 4)"],
+      ["std::popcount(tagMask)", "17"],
+      ["vsriq_n_u32(gram[i].raw,", "vsriq_n_u32(gram[i].raw & tagMask,"],
       [/table\.mask/g, "($& & (32u << fuzz_case_len / 4 % 16) - 1)"],
     ],
     [kernels("zstd_stages")]: [
       [
-        "const auto one = [bytes = reinterpret_cast<uintptr_t>",
-        "const auto one = [&c, bytes = reinterpret_cast<uintptr_t>",
+        "const auto prepare = [bytes = reinterpret_cast<uintptr_t>",
+        "const auto prepare = [&c, bytes = reinterpret_cast<uintptr_t>",
       ],
       [
         "reinterpret_cast<const void*>(bytes + index)",
         inFront("c.origin + (index - c.index)", "c.base + (index - c.index)"),
       ],
-      ["hash = word * kMultiplier", `hash = ${oneByte("word")} * kMultiplier`],
+      ["hash = word * factor", `hash = ${oneByte("word")} * factor`],
+      ["(Load<uint64_t>(bytes + at) & mask)", oneByte("Load<uint64_t>(bytes + at) & mask")],
       ["(Load<uint64_t>(bytes + at) & short_mask)", oneByte("Load<uint64_t>(bytes + at) & short_mask")],
       ["Load<uint64_t>(bytes + at) * kMultiplier", `${oneByte("Load<uint64_t>(bytes + at)")} * kMultiplier`],
     ],
@@ -78,12 +85,13 @@ export const chance: Patches[] = [
       if (dice & 1) {
         const uint32_t idle = dice & 14 ? 0 : dice >> 4 & 15;
         const auto bit = [&](int it) { return (dice >> it & 1) != 0; };
-        trend = { dice >> 8 & 255, idle, uint16_t(34 + (dice >> 12) % 376), bit(16), bit(17), bit(18), trend.is_text, bit(19), !idle && bit(20) };
+        trend = { dice >> 8 & 255, idle, bit(21) ? ~0u : 0, uint16_t(34 + (dice >> 12) % 376), uint8_t(dice >> 22 & 15), bit(16), bit(17), bit(18), trend.is_text, bit(19), !idle && bit(20) };
       }
       const bool is_probe =`,
       ],
       [": kChunk);", ": dice >> 30 ? 40 + (dice >> 21 & 511) : kChunk);"],
       ["c.start) == 128)", "c.start) == 128 >> c.base % 8)"],
+      ["at + 128);;", "at + (128 >> c.base % 8));;"],
       ["|| !is_same(from, candidate))", "|| !is_same(from, candidate) || (c.base & 8 && c.end - at < 24))"],
     ],
     [kernels("zstd_ladder")]: [
@@ -119,7 +127,8 @@ export const small: Patches[] = [
       ["(10.., 0) => window_bits.clamp(MIN_BLOCK_BITS, 18)", "(10.., 0) => window_bits.clamp(11, 13)"],
       ["(10.., bits) => bits.clamp(MIN_BLOCK_BITS as i32, 18)", "(10.., bits) => (bits - 5).clamp(11, 13)"],
       ["let block_bits = match", "let window_bits = window_bits.min(if quality >= 10 { 14 } else { 30 }); $&"],
-      ["(2 | 3, _) => 16", "(2 | 3, _) => 13"],
+      ["(..4, _) => 16", "(..4, _) => 13"],
+      ["least.max(1 << params.window_bits)", "least.max(1 << (params.window_bits - 8))"],
       ["(_, 0) => 16", "(_, 0) => 14"],
       [".clamp(1 << 17, MAX_HISTORY)", ".clamp(1 << 12, MAX_HISTORY)"],
       ["MAX_HISTORY: usize = 1 << 29", "MAX_HISTORY: usize = 1 << 15"],
@@ -212,19 +221,19 @@ export const gaps: Patches[] = [
       withGaps("ParseScratch", { members: ["paths[0]", "paths[1]"] }),
       withGaps("WriteScratch"),
       ["union Scratch {", "struct Scratch {"],
-      ["3210 * 64", "8000 * 64"],
-      ["settled = state.settled;\n    while (at < end) {", "$& fuzz_forget(&both, sizeof(Scratch));"],
+      ["3210 * 64", "9000 * 64"],
+      [/^    while \(at < end\) \{(?=\n.*Pending)/gm, "$& fuzz_forget(&both, sizeof(Scratch));"],
       [/^.*DISPATCH.*\*scratch.*$/gm, "fuzz_forget(scratch, sizeof(Scratch));\n$&"],
       [/^.*DISPATCH.*\*scratch.*$/gm, forbids("scratch->parse.Gaps(how), scratch->write.Gaps(how)")],
     ],
     "src/highway/brotli_quick.rs": [
       ['unsafe extern "C" {', `$& ${marks.map(it => `safe fn ${it}(start: *const u8, len: usize);`).join("")}`],
-      ["SCRATCH_LINES: usize = 3210", "SCRATCH_LINES: usize = 8000"],
+      ["SCRATCH_LINES: usize = 3210", "SCRATCH_LINES: usize = 9000"],
       ["room / 64 * 15", "$& + 4 * 16"],
       [
         "self.room / 64 * start);",
         `(self.room / 64 + 4) * start + 4);
-        for (start, len) in [(0, 4), (4, 4), (8, 1), (9, 4), (13, 2)] {
+        for (start, len) in [(8, 1), (9, 4), (13, 2)] {
           fuzz_forbid(part(start).wrapping_sub(4).cast(), 256);
           fuzz_forbid(part(start).wrapping_add(self.room / 64 * len).cast(), 256);
         }`,
@@ -234,13 +243,14 @@ export const gaps: Patches[] = [
         "let (raw, at) = (input.raw(), self.parsed);",
         `$& let (room, Mark { commands, literals, .. }) = (self.room, self.state().now);
         let [commands, literals] = [commands as usize, literals as usize];
-        fuzz_forget(memory.commands.wrapping_add(commands).cast(), 8 * (room / 2 - commands));
-        fuzz_forget(memory.distances.wrapping_add(commands).cast(), 8 * (room / 2 - commands));
+        fuzz_forbid(memory.codes.wrapping_add(8 * CODES_LINES + room).cast(), 256);
+        fuzz_forget(memory.codes.cast(), 64 * CODES_LINES);
+        fuzz_forget(memory.codes.wrapping_add(8 * CODES_LINES + 2 * commands).cast(), 8 * (room - 2 * commands));
         fuzz_forget(memory.literal_ends.wrapping_add(commands).cast(), 2 * (room / 2 - commands));
         fuzz_forget(memory.literals.wrapping_add(literals).cast(), 4 * (room - 8 - literals));
-        fuzz_forget(memory.packed.cast(), 2 * room);`,
+        fuzz_forget(memory.items.wrapping_add(literals + 2 * commands).cast(), 2 * (room - literals - 2 * commands));`,
       ],
-      ["(1 << bits) + 16", "$& + 64"],
+      ["(1 << bits) + 32", "$& + 64"],
       ["offset += size;", "$& fuzz_forbid(table.wrapping_add(size - 64).cast(), 256);"],
       ["(self.state.indexed, self.state.table_bits) =", renews("tables", 4)],
     ],
@@ -261,7 +271,8 @@ export const gaps: Patches[] = [
     ],
     "src/highway/brotli.rs": [["= 11270", "= 12000"]],
     [kernels("deflate")]: [
-      withGaps("Scratch"),
+      withGaps("Found"),
+      withGaps("Scratch", { members: ["found"] }),
       withGaps("Ladder"),
       [/static_assert\(sizeof\((Scratch|Ladder)\).*/g, ""],
       [
@@ -339,6 +350,7 @@ export const msan: Patches[] = [
       ["#if HWY_ARCH_X86_64\n\n// The index goes", "#if 0\n//"],
       ['asm volatile("" : "+x"(v.raw));', ""],
     ],
+    [kernels("zstd_stages")]: [['asm("" : "+x"(part));', ""]],
   },
 ];
 

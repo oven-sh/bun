@@ -775,7 +775,9 @@ pub struct SecurityScanSubprocess<'a> {
 
 bun_spawn::link_impl_ProcessExit! {
     SecurityScan for SecurityScanSubprocess<'static> => |this| {
-        on_process_exit(status, rusage) => (*this).on_process_exit(status, rusage),
+        on_process_exit(status, rusage) => bun_removable_features::removable_body_behind_value!(Install, {
+            (*this).on_process_exit(status, rusage)
+        }),
     }
 }
 
@@ -1089,9 +1091,9 @@ impl<'a> SecurityScanSubprocess<'a> {
         let json_source =
             bun_ast::Source::init_path_string("ipc-message.json", self.ipc_data.as_slice());
 
-        let mut temp_log = bun_ast::Log::init();
+        let temp_log = bun_ast::Log::init();
 
-        let parsed = match crate::bun_json::ParsedJson::parse_json(&json_source, &mut temp_log) {
+        let parsed = match crate::bun_json::ParsedJson::parse_json(&json_source, &temp_log) {
             Ok(e) => e,
             Err(e) => {
                 Output::err_generic("Security scanner sent invalid JSON: {}", (e.name(),));
@@ -1138,17 +1140,26 @@ impl<'a> SecurityScanSubprocess<'a> {
                     let name = BStr::new(security_scanner);
                     if !bun_paths::is_package_path(security_scanner) {
                         Output::err_generic(
-                            "Security scanner '{}' is configured in bunfig.toml but the file could not be found.\n  <d>Please check that the file exists and the path is correct.<r>",
+                            bun_core::pretty_str!(
+                                stderr,
+                                "Security scanner '{}' is configured in bunfig.toml but the file could not be found.\n  <d>Please check that the file exists and the path is correct.<r>"
+                            ),
                             (name,),
                         );
                     } else if is_retry {
                         Output::err_generic(
-                            "Security scanner '{}' could not be found after installation attempt.\n  <d>If this is a local file, please check that the file exists and the path is correct.<r>",
+                            bun_core::pretty_str!(
+                                stderr,
+                                "Security scanner '{}' could not be found after installation attempt.\n  <d>If this is a local file, please check that the file exists and the path is correct.<r>"
+                            ),
                             (name,),
                         );
                     } else {
                         Output::err_generic(
-                            "Security scanner '{}' is configured in bunfig.toml but is not installed.\n  <d>To install it, run: bun add --dev {}<r>",
+                            bun_core::pretty_str!(
+                                stderr,
+                                "Security scanner '{}' is configured in bunfig.toml but is not installed.\n  <d>To install it, run: bun add --dev {}<r>"
+                            ),
                             (name, name),
                         );
                     }

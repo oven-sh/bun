@@ -11,6 +11,7 @@ use bun_sema::import_sites::{ImportSiteKind, ImportSpecifier};
 use bun_sema::program::{CodeAnswer, FileId, Files};
 use bun_sema::resolve::join;
 use bun_sema::util::{FxHashMap, FxHashSet};
+use bun_sort::SortByNumber;
 use smallvec::SmallVec;
 
 fn without_extension(path: &[u8]) -> &[u8] {
@@ -188,7 +189,7 @@ pub(super) fn list_what_made_names_may_find(
     for file in require_in_their_bodies {
         found.extend(found_by_name.iter().map(|&named| (file, named)));
     }
-    found.sort_unstable();
+    found.sort_numbers();
     found.dedup();
     found
 }
@@ -236,7 +237,7 @@ pub(super) fn list_texts_that_spell_files(
     let code_files = files.compiled_files().iter().filter(|&&file| is_code(file));
     let mut found: Vec<(FileId, Vec<TextThatSpellsFile>)> =
         code_files.map(|&file| (file, Vec::new())).collect();
-    found.sort_unstable_by_key(|of_file| of_file.0);
+    found.sort_by_number(|of_file| of_file.0);
     for_each_mut(&mut found, input.in_parallel, &|(file, texts)| {
         *texts = find_files_spelled_by(files, &files_by_spelling, *file);
     });

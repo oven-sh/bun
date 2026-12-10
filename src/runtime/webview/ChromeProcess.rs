@@ -38,9 +38,7 @@ use bun_output::{declare_scope, scoped_log};
 use bun_paths::{self, Path};
 use bun_ptr::{AliasableBox, CellExt as _};
 use bun_spawn::SpawnResultExt as _;
-use bun_spawn::{
-    self, EventLoopHandle, ProcessExit, ProcessExitKind, ProcessHandle, SpawnOptions, Status, Stdio,
-};
+use bun_spawn::{self, EventLoopHandle, ProcessExit, ProcessHandle, SpawnOptions, Status, Stdio};
 use bun_sys::{self, Fd, File};
 use bun_which::which;
 
@@ -174,7 +172,9 @@ unsafe extern "C" fn Bun__Chrome__ensure(
 
 bun_spawn::link_impl_ProcessExit! {
     ChromeProcess for ChromeProcess => |this| {
-        on_process_exit(status, _rusage) => ChromeProcess::on_exit(this, &status),
+        on_process_exit(status, _rusage) => bun_removable_features::removable_body_behind_value!(WebView, {
+            ChromeProcess::on_exit(this, &status)
+        }),
     }
 }
 
@@ -623,7 +623,7 @@ impl Endpoints {
         });
         let process = &chrome.process;
         // SAFETY: `chrome` owns `process`, whose `Drop` detaches the handler.
-        let handler = unsafe { ProcessExit::new(ProcessExitKind::ChromeProcess, chrome.as_ptr()) };
+        let handler = unsafe { ProcessExit::of(chrome.as_ptr()) };
         process.set_exit_handler(handler);
         if let Err(e) = process.watch() {
             scoped_log!(Chrome, "watch failed: {}", e);
@@ -718,7 +718,7 @@ impl Endpoints {
         }
 
         // SAFETY: `chrome` owns `process`, whose `Drop` detaches the handler.
-        let handler = unsafe { ProcessExit::new(ProcessExitKind::ChromeProcess, self_ptr) };
+        let handler = unsafe { ProcessExit::of(self_ptr) };
         process.set_exit_handler(handler);
         process.disable_keeping_event_loop_alive();
         PID.store(process.pid, Ordering::Relaxed);
@@ -962,7 +962,7 @@ fn read_dev_tools_active_port(out_buf: &mut Vec<u8>) -> Option<()> {
 /// The file can be stale — Chrome crashed without cleaning up, or was
 /// restarted with a different browser-id. The subsequent WS connect
 /// fails with a close code; C++ falls back to spawn in that case
-/// (m_wasAutoDetected gate in wsOnClose). We don't pre-validate here
+/// (m_wasAutoDetected gate in onWebSocketClose). We don't pre-validate here
 /// because that'd need a network round-trip which defeats the file.
 ///
 /// # Safety

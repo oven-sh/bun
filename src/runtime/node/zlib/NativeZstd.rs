@@ -412,6 +412,8 @@ mod _impl {
     }
 
     impl CompressionContext for Context {
+        const FIRST_BLOCK_LEN: usize = 128 * 1024 - 1;
+
         fn can_do_all_work(&self, in_len: usize) -> bool {
             match &self.state {
                 Some(State::Compress(it)) => {
@@ -448,8 +450,18 @@ mod _impl {
 
         fn quick_input_len(&self) -> Option<usize> {
             match &self.state {
-                Some(State::Compress(state)) if state.may_be_slow => None,
-                _ => Some(4096),
+                Some(State::Compress(state)) => (!state.may_be_slow).then_some(4096),
+                _ => Some(6144),
+            }
+        }
+
+        fn can_just_copy(&mut self, in_len: usize, out_len: usize) -> bool {
+            match &self.state {
+                None => false,
+                Some(State::Compress(it)) => {
+                    self.flush == EndDirective::Continue && in_len < it.encoder.room_in_block()
+                }
+                Some(State::Decompress(it)) => it.decoder.only_copies(in_len, out_len),
             }
         }
 

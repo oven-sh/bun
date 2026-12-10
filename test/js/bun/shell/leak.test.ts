@@ -84,6 +84,10 @@ describe.concurrent("fd leak", () => {
               // Run the GC, because the interpreter closes file descriptors when it
               // deinitializes when its finalizer is called
               Bun.gc(true);
+              // The thread pool closes them.
+              for (const end = Date.now() + 10_000; getFDCount() - baseline > threshold && Date.now() < end; ) {
+                await Bun.sleep(1);
+              }
               const after = getFDCount();
               if (after - baseline > threshold) {
                 console.error('FD leak detected:', after - baseline, 'leaked (threshold:', threshold, ')');

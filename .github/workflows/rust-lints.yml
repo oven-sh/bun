@@ -58,7 +58,7 @@ jobs:
           llvm-version: ${{ env.LLVM_VERSION_MAJOR }}
           toolchain: ${{ env.RUSTUP_TOOLCHAIN }}
           components: clippy
-          ninja-targets: codegen clone-lolhtml clone-rust-argon2
+          targets: codegen clone-lolhtml clone-rust-argon2
           webkit-generators-only: "1"
 
       - name: cargo clippy
@@ -91,7 +91,7 @@ jobs:
           llvm-version: ${{ env.LLVM_VERSION_MAJOR }}
           toolchain: ${{ env.RUSTUP_TOOLCHAIN }}
           components: miri rust-src
-          ninja-targets: codegen clone-lolhtml clone-rust-argon2
+          targets: codegen clone-lolhtml clone-rust-argon2
           webkit-generators-only: "1"
 
       - name: cargo miri test
@@ -156,7 +156,7 @@ jobs:
           toolchain: ${{ env.MORDANT_TOOLCHAIN }}
           # What building against rustc's own crates (`rustc_private`) needs.
           components: rustc-dev llvm-tools-preview
-          ninja-targets: codegen clone-lolhtml clone-rust-argon2
+          targets: codegen clone-lolhtml clone-rust-argon2
           webkit-generators-only: "1"
 
       - name: Restore the mordant binaries

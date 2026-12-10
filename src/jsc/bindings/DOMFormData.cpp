@@ -33,29 +33,23 @@
 #include "URLSearchParams.h"
 #include "VectorSizeLimit.h"
 #include "wtf/DebugHeap.h"
-#include <wtf/URLParser.h>
 
 namespace WebCore {
 
 DEFINE_ALLOCATOR_WITH_HEAP_IDENTIFIER(DOMFormData);
 
-DOMFormData::DOMFormData(ScriptExecutionContext* context)
-    : ContextDestructionObserver(context)
+Ref<DOMFormData> DOMFormData::create()
 {
+    return adoptRef(*new DOMFormData);
 }
 
-Ref<DOMFormData> DOMFormData::create(ScriptExecutionContext* context)
-{
-    return adoptRef(*new DOMFormData(context));
-}
-
-ExceptionOr<Ref<DOMFormData>> DOMFormData::create(ScriptExecutionContext* context, StringView urlEncodedString)
+ExceptionOr<Ref<DOMFormData>> DOMFormData::create(StringView urlEncodedString)
 {
     auto form = URLSearchParams::parseURLEncodedForm(urlEncodedString);
     if (form.hasException())
         return form.releaseException();
 
-    auto newFormData = adoptRef(*new DOMFormData(context));
+    auto newFormData = create();
     for (auto& entry : form.returnValue()) {
         auto result = newFormData->append(entry.key, entry.value);
         if (result.hasException()) [[unlikely]]
@@ -63,18 +57,6 @@ ExceptionOr<Ref<DOMFormData>> DOMFormData::create(ScriptExecutionContext* contex
     }
 
     return newFormData;
-}
-
-String DOMFormData::toURLEncodedString()
-{
-    WTF::URLParser::URLEncodedForm form;
-    form.reserveInitialCapacity(m_items.size());
-    for (auto& item : m_items) {
-        if (auto value = std::get_if<String>(&item.data))
-            form.append({ item.name, *value });
-    }
-
-    return WTF::URLParser::serialize(form);
 }
 
 extern "C" void DOMFormData__forEach(DOMFormData* form, void* context, void (*callback)(void* context, EncodedSlice*, void*, EncodedSlice*, uint8_t))

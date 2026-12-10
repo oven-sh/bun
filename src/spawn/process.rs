@@ -68,19 +68,7 @@ pub use bun_spawn_sys::{
 /// tracked process exits and stays readable until the fd is closed, so a
 /// plain level-triggered watch is sufficient: when the event fires we
 /// `wait4(WNOHANG)`, and on success we close the pidfd (which removes it
-/// from epoll).
-///
-/// `EPOLLONESHOT` is actively harmful here: the kernel disarms the fd the
-/// instant `epoll_wait` returns it — before user-space has dispatched it.
-/// If a poll callback then re-enters `us_loop_run_bun_tick` (e.g.
-/// `expect(p).resolves` → `waitForPromise` → `autoTick`, or any other
-/// `waitForPromise` path), the inner tick overwrites the shared
-/// `loop->ready_polls`/`num_ready_polls`/`current_ready_poll` and the outer
-/// dispatch silently skips its remaining events. A dropped one-shot pidfd
-/// event is unrecoverable: the fd is disarmed with no re-arm path, so the
-/// process's `'exit'` arrives only when the next unrelated timer wakes the
-/// loop. Level-triggered makes a dropped slot harmless — the next
-/// `epoll_wait` just returns it again. `rewatch_posix` still re-registers
+/// from epoll). `rewatch_posix` still re-registers
 /// defensively if `wait4` returns 0, which is a harmless `CTL_MOD`.
 ///
 /// macOS/FreeBSD watch the pid via `EVFILT_PROC` + `NOTE_EXIT`, which is
@@ -1121,8 +1109,7 @@ pub mod waiter_thread_posix {
         WaiterThreadPosix::reload_handlers();
         let mut active = Vec::new();
 
-        #[allow(unused_labels)]
-        'outer: loop {
+        loop {
             INSTANCE.js_process.loop_(&mut active);
 
             #[cfg(any(target_os = "linux", target_os = "android"))]
@@ -1139,7 +1126,7 @@ pub mod waiter_thread_posix {
                 // Consume the pending eventfd
                 let mut buf = [0u8; 8];
                 if bun_sys::read(efd, &mut buf).unwrap_or(0) > 0 {
-                    continue 'outer;
+                    continue;
                 }
 
                 let _ = bun_core::poll_once(&mut polls, i32::MAX);
@@ -1615,7 +1602,7 @@ mod spawn_process_body {
 
         #[cfg(unix)]
         unsafe extern "C" {
-            // All by-value c_int/pid_t args; the kernel validates fd/pid/signal —
+            // All by-value c_int/pid_t args; the kernel validates fd/pid —
             // no memory-safety preconditions, so `safe fn` (Rust 2024) discharges
             // the link-time proof here and callers need no unsafe block.
             safe fn tcgetpgrp(fd: c_int) -> libc::pid_t;
@@ -1624,8 +1611,6 @@ mod spawn_process_body {
             #[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
             safe fn getppid() -> libc::pid_t;
             safe fn isatty(fd: c_int) -> c_int;
-            #[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
-            safe fn raise(sig: c_int) -> c_int;
             /// No args; returns -1/errno on failure. macOS-only caller below.
             #[cfg(target_os = "macos")]
             safe fn kqueue() -> c_int;
@@ -1679,7 +1664,7 @@ mod spawn_process_body {
                 Self::ttou_blocked(self.prev);
                 // SIGTSTP is not in `Bun__registerSignalsForForwarding`'s set, so
                 // default disposition (stop) applies and we suspend right here.
-                let _ = raise(libc::SIGTSTP);
+                bun_core::signal::raise(libc::SIGTSTP);
                 // — resumed by the shell's SIGCONT —
                 if tcgetpgrp(0) == getpgrp() {
                     Self::ttou_blocked(self.script_pgid);

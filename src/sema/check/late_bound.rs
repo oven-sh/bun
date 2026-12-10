@@ -22,6 +22,7 @@ pub(super) enum LateBoundConflict {
 
 /// A symbol with `CheckFlagsLate`. If `combineSymbolTables` merged it with an early-bound symbol,
 /// this is the clone of the early-bound symbol instead.
+#[derive(Clone)]
 struct LateBoundSymbol {
     /// `symbol.Flags`
     flags: SymFlags,
@@ -36,6 +37,7 @@ struct LateBoundSymbol {
 
 /// The symbols that `getResolvedMembersOrExportsOfSymbol` adds to the binder's table for one side
 /// of a container (members or exports).
+#[derive(Clone)]
 pub(super) struct LateBoundSymbols {
     symbols: Vec<LateBoundSymbol>,
     /// Maps a declaration to its symbol's index in `symbols`.
@@ -533,7 +535,18 @@ impl<'p, 's> Checker<'p, 's> {
         let mut conflicts = Vec::new();
         // A call that started over hasn't stored anything in the links either, so only the outermost call is recorded.
         let is_outermost = !self.late_binding.iter().any(|it| (it.1, it.2) == side);
+        let can_start_over =
+            !is_static && !computed.is_empty() && !files.has_members_table(container);
         if is_outermost {
+            if can_start_over
+                && let Some(index) =
+                    (self.p.members_bound_in_several_calls).get(&self.task, &container)
+            {
+                let known = self.p.late_bound_tables.lock()[index as usize].clone();
+                let known: LateBoundMembers = Some(std::rc::Rc::new(known));
+                self.late_bound_members.insert(side, known.clone());
+                return known;
+            }
             self.late_binding
                 .push((self.stack.len(), container, is_static));
         }
@@ -653,13 +666,15 @@ impl<'p, 's> Checker<'p, 's> {
                 }
             }
         }
-        // This table replaces the one from a call that started over, but keeps the conflicts that call reported.
-        if let Some(Some(replaced)) = self.late_bound_members.get(side) {
+        // This table replaces the one from a call that started over, but keeps the conflicts that call reported, and
+        // the declarations that call bound keep its symbols.
+        let replaced = self.late_bound_members.get(side).cloned().flatten();
+        if let Some(replaced) = &replaced {
             conflicts.extend(replaced.conflicts.iter().cloned());
         }
         let is_empty = late.is_empty() && bound_by_another_call.is_empty();
         let late: LateBoundMembers = (!is_empty).then(|| {
-            let symbol_of = late
+            let mut symbol_of: FxHashMap<(FileId, Decl), u32> = late
                 .iter()
                 .zip(0..)
                 .flat_map(|(symbol, index)| {
@@ -668,6 +683,13 @@ impl<'p, 's> Checker<'p, 's> {
                 })
                 .chain(unlisted)
                 .collect();
+            if let Some(replaced) = &replaced {
+                let first = late.len() as u32;
+                late.extend(replaced.symbols.iter().cloned());
+                for (&declaration, &index) in &replaced.symbol_of {
+                    symbol_of.entry(declaration).or_insert(first + index);
+                }
+            }
             std::rc::Rc::new(LateBoundSymbols {
                 symbols: late,
                 symbol_of,
@@ -677,6 +699,19 @@ impl<'p, 's> Checker<'p, 's> {
             })
         });
         self.late_bound_members.insert(side, late.clone());
+        if is_outermost
+            && can_start_over
+            && let Some(late) = &late
+            && !late.bound_by_another_call.is_empty()
+        {
+            let index = {
+                let mut tables = self.p.late_bound_tables.lock();
+                tables.push(LateBoundSymbols::clone(late));
+                tables.len() as u32 - 1
+            };
+            let table = &self.p.members_bound_in_several_calls;
+            table.insert(&self.task, container, index, Stored::new());
+        }
         late
     }
 }

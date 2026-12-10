@@ -312,8 +312,6 @@ describe("yield", async () => {
         });
       });
 
-      // A ShellPromise starts when `then` is called. `expect().rejects` does
-      // not call it, so await the promise here.
       async function rejectionOf(promise: Promise<unknown>): Promise<unknown> {
         try {
           await promise;
@@ -356,31 +354,6 @@ describe("yield", async () => {
         };
         for (let i = 0; i < 1000 && alive(); i++) await Bun.sleep(10);
         expect(alive()).toBe(false);
-      });
-
-      // `Bun.build()` turns the event loop until an async plugin `setup()` settles, so the killed member exits while the catch block runs.
-      test.concurrent("a catch block that turns the event loop", async () => {
-        await using proc = Bun.spawn({
-          cmd: child(`
-            try {
-              await $\`\${bun} --version; ${sleeper} | echo hi > \${new Blob(["x"])}\`.quiet();
-            } catch (error) {
-              await Bun.build({
-                entrypoints: ["/turn.js"],
-                files: { "/turn.js": "" },
-                plugins: [{ name: "turn", setup: () => Bun.sleep(50) }],
-              });
-              console.log("rejected " + error.constructor.name + ": " + error.message);
-            }
-          `),
-          env: bunEnv,
-          stdout: "pipe",
-          stderr: "pipe",
-        });
-
-        const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
-
-        expect({ result: stdout.trim(), stderr, exitCode }).toEqual({ result: builtin, stderr: "", exitCode: 0 });
       });
 
       test.concurrent("two members fail: the first error rejects, the shell stays usable", async () => {

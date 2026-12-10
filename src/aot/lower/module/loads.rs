@@ -58,7 +58,9 @@ enum ComputedLoad {
         looks_in_cache: bool,
         is_read_by_transpiler: bool,
     },
-    Import,
+    Import {
+        options: Option<ValueId>,
+    },
     Resolve,
 }
 
@@ -238,6 +240,11 @@ impl FileLowering<'_, '_, '_, '_> {
             && self.is_path_from_own_directory(argument)
     }
 
+    fn is_path_of_file_left_on_disk(&self, name: Atom, module: ModuleRef) -> bool {
+        let (sources, name) = (self.inputs.sources, self.queries.atom_bytes(name));
+        matches!(module, ModuleRef::File(file) if sources.is_path_of_file_left_on_disk(name, file))
+    }
+
     fn is_name_for_transpiler_alone(&self, name: Atom) -> bool {
         Alias::bun_prefixed_builtin(self.queries.atom_bytes(name)).is_some()
     }
@@ -398,14 +405,17 @@ fn lower_written_import(
             lowering.lower_arguments_for_effect(args, 2);
             lowering.set_position(position);
             let referrer = lowering.file.module_id();
-            let load = ComputedLoad::Import;
+            let load = ComputedLoad::Import { options };
             let analysis = &lowering.file.compiled.analysis;
             let site = analysis.import_site_index(ImportSiteKind::ImportCall(call));
             let written = site.map_or(ImportSpecifier::Unknown, |site| {
                 analysis.import_sites[site].specifier
             });
             let name = (node, written);
-            if options.is_none() {
+            let mut names = analysis.alternatives_of(&written).iter();
+            let is_choice = names.all(|it| matches!(it, ImportSpecifier::Constant(_)));
+            // The loader finds what a test has written to the file. It also knows which type asked for the file first.
+            if options.is_none() || (is_choice && !modules.runs_tests()) {
                 return lowering.emit_computed_load(load, referrer, name, specifier, candidates);
             }
             lowering.emit_behind_test_of_name(load, name, specifier, &mut |this, is_path_alone| {
@@ -2290,7 +2300,7 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
         emit_load: &mut dyn FnMut(&mut Self, bool) -> ValueId,
     ) -> ValueId {
         let why = match load {
-            ComputedLoad::Require { .. } | ComputedLoad::Import if node.is_some() => {
+            ComputedLoad::Require { .. } | ComputedLoad::Import { .. } if node.is_some() => {
                 let files = self.file.queries.files();
                 (self.file.inputs.modules).find_why_name_is_path_alone(files, self.file.file, node)
             }
@@ -2309,7 +2319,7 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
         };
         let written = self.file.intern_bytes(&written);
         self.continue_in(other);
-        if !matches!(load, ComputedLoad::Import) {
+        if !matches!(load, ComputedLoad::Import { .. }) {
             let error = self.emit_refusal_of_other_path(written, b"MODULE_NOT_FOUND");
             self.builder.throw(error);
             self.continue_in(whole_path);
@@ -2377,7 +2387,7 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
         // import() and process.getBuiltinModule() ask none of them.
         let asks_nobody = matches!(
             load,
-            ComputedLoad::Import
+            ComputedLoad::Import { .. }
                 | ComputedLoad::Require {
                     looks_in_cache: false,
                     ..
@@ -2574,7 +2584,9 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
                 let spelling = self.file.intern_atom(written);
                 self.emit_require_of_candidate(module, spelling)
             }
-            ComputedLoad::Import => self.emit_import_through_facade(spelled.module, None),
+            ComputedLoad::Import { options } => {
+                self.emit_import_through_facade(spelled.module, options)
+            }
             ComputedLoad::Resolve => {
                 self.emit_resolve_of_name(spelled.spelling, None, spelled.module, false)
             }
@@ -2594,7 +2606,7 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
         let is_object =
             candidates.form == ResolvedForm::UrlObject && !candidates.spelled_modules.is_empty();
         let (text, specifier) = match load {
-            ComputedLoad::Import if is_object => {
+            ComputedLoad::Import { .. } if is_object => {
                 let text = self.emit_text_of_imported_object(answer, result, done);
                 (text, text)
             }
@@ -2627,8 +2639,9 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
                 true => self.file.find_url_of_source(spelled.module),
                 false => None,
             };
-            if url_of_source.is_some() || (!is_url && self.file.has_source_path_of(spelled.module))
-            {
+            let has_path_on_disk = self.file.has_source_path_of(spelled.module)
+                || (self.file).is_path_of_file_left_on_disk(spelled.spelling, spelled.module);
+            if url_of_source.is_some() || (!is_url && has_path_on_disk) {
                 self.continue_in(other);
                 let other_answer = match url_of_source {
                     Some(url) => self.emit_text(&url),
@@ -2711,9 +2724,9 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
                 all_are_known,
                 no_library_module,
             ),
-            ComputedLoad::Import => (self.builder).import_dynamic(
+            ComputedLoad::Import { options } => (self.builder).import_dynamic(
                 specifier,
-                None,
+                options,
                 referrer,
                 all_are_known,
                 no_library_module,
@@ -2861,6 +2874,10 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
             && let ModuleRef::File(file) = module
             && let Some(path) = self.file.inputs.sources.source_path(file)
         {
+            return self.emit_text(&path);
+        }
+        if !is_url && self.file.is_path_of_file_left_on_disk(name, module) {
+            let path = bun_paths::Path::resolve(&[self.file.queries.atom_bytes(name)]);
             return self.emit_text(&path);
         }
         self.emit_path_in_program(name, given, module, is_url)

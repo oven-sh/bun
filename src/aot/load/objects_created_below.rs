@@ -7,6 +7,7 @@ use bun_sema::hir::{
 };
 use bun_sema::resolve::TreeChange;
 use bun_sema::session::Arena;
+use bun_sort::SortByNumber;
 use rustc_hash::FxHashMap;
 
 use crate::load::react_compiler::module_items::finish_file;
@@ -225,7 +226,7 @@ impl Finder<'_, '_> {
                 prototypes.remove(&symbol);
             }
         }
-        parents.sort_unstable_by_key(|parent| parent.0);
+        parents.sort_by_number(|parent| parent.0);
         prototypes.retain(|_, prototype| {
             let mentions = &mut prototype.mentions;
             mentions.retain(|mention| {
@@ -289,7 +290,7 @@ pub(crate) fn construct_objects_created_below<'s>(
     if prototypes.is_empty() {
         return TreeChange::Unchanged;
     }
-    prototypes.sort_unstable_by_key(|it| it.declaration.0);
+    prototypes.sort_by_number(|it| it.declaration.0);
     let body: Vec<StmtId> = hir.ids(hir.body).collect();
     let mut file = FileBuilder::from_file(hir);
     let mut statements = Vec::with_capacity(body.len() + prototypes.len());

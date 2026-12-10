@@ -38,7 +38,7 @@ class Block(Function):
     def __init__(self, source, function, detected=()):
         """`function` is a part of the symbol. `detected` are features that the processor has on top of its own."""
         self.name = self.source_name = f"asm {function}"
-        image = clang_image("x64", source, CPUS["x64"][0], *CLANG_FLAGS)
+        image = clang_image("x64", source, CPUS["x64"], *CLANG_FLAGS)
         [self.code] = [it for it in image.blocks if function in it.function and it.end - it.start > 8]
         self.code.features.update(detected)
         self.registers = [it.replace("%", "") for it in self.code.operands]
@@ -98,5 +98,5 @@ class Block(Function):
     def differences(self, parallel):
         code = {it.detail.code: it.detail for block in self.blocks.values() for it in block if it.text}
         harness = difftest.build_harness(x64)
-        results = parallel(lambda it: difftest.difference(x64, harness, it, 200), list(code.values()))
+        results = parallel(lambda it: difftest.difference(x64, harness, it, 200), list(code.values()), True)
         return (f"{it.text}: {difference}" for it, difference in results if difference)

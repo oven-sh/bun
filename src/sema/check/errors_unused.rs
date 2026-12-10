@@ -11,7 +11,7 @@ use crate::bind::{
     ScopeKind, SymbolId,
 };
 use crate::program::SymbolTable;
-use crate::util::SharedSort;
+use crate::util::{FxHashSet, SharedSort};
 
 /// The meanings a name was resolved with.
 const VALUE: u8 = 1;
@@ -85,6 +85,34 @@ enum PropertyRead {
 }
 
 impl Checker<'_, '_> {
+    /// `resolveEntityName` when a query resolves `alias`, an `export { a }`, `export = a` or `export default a`. A
+    /// misplaced one isn't checked, so nothing else references `a`.
+    pub(super) fn note_name_in_export(&mut self, alias: Sym) {
+        let Some((file, decl)) = self.files().declaration_of_alias_symbol(alias) else {
+            return;
+        };
+        let (hir, bound) = (self.hir(file), self.bound(file));
+        let (scope, name) = match decl {
+            Decl::ExportSpec(item) if !hir[hir[item].export].has_module_specifier => {
+                (bound.export_scope[hir[item].export.idx()], hir[item].local)
+            }
+            Decl::ExportExpr(s) => {
+                let (StmtKind::ExportDefault(e) | StmtKind::ExportAssign(e)) = hir[s].kind else {
+                    return;
+                };
+                match (hir[e].kind, bound.expr_scope.get(&e)) {
+                    (ExprKind::Ident(name), Some(&scope)) if !is_parenthesized(hir, e) => {
+                        (scope, name)
+                    }
+                    _ => return,
+                }
+            }
+            _ => return,
+        };
+        let names = self.tracked_names.entry(file).or_default();
+        names.push((scope, name, SymFlags::all()));
+    }
+
     pub(super) fn check_unused(&mut self, file: FileId) {
         let options = self.module_options(file);
         let (locals, parameters) = (options.no_unused_locals, options.no_unused_parameters);
@@ -143,6 +171,13 @@ impl Checker<'_, '_> {
         let index = self.exprs_by_kind(file);
         self.note_identifiers(file, &index, &mut u);
         u.note_references();
+        // `getExportsOfModule` resolves an `export =`, which can be in a block.
+        let equals = self
+            .files()
+            .export(self.files().file_symbol(file), known::export_equals);
+        if let Some(equals) = equals {
+            self.note_name_in_export(equals);
+        }
         self.note_module_references(file, &mut u);
         self.note_unresolved_type_references(file, &mut u);
         self.note_untyped_signature_parameters(file, &mut u);
@@ -265,6 +300,9 @@ impl Checker<'_, '_> {
             {
                 continue;
             }
+            if self.value_of_other_declaration(file, e).is_some() {
+                continue;
+            }
             if bound.symbol(symbol).flags.intersects(SymFlags::VALUE) {
                 u.referenced[symbol.idx()] |= VALUE;
                 continue;
@@ -285,6 +323,38 @@ impl Checker<'_, '_> {
             );
             if let Some(found) = found {
                 u.note_use(found, VALUE);
+            }
+        }
+        // `checkAndReportErrorForExtendingInterface` resolves the base of a class whose first name isn't a value with
+        // `resolveEntityName`.
+        for class in &hir.classes {
+            let mut first = class.extends;
+            let (mut meaning, mut bit) = (SymFlags::INTERFACE, TYPE);
+            while first.is_some()
+                && let ExprKind::Dot { obj, .. } = hir[first].kind
+            {
+                first = obj;
+                (meaning, bit) = (SymFlags::NAMESPACE, NAMESPACE);
+            }
+            if first.is_some()
+                && let ExprKind::Ident(name) = hir[first].kind
+                && !bound.is_unchecked(first.idx())
+                && !u.is_unchecked(first)
+                && (bound.symbol_of_expr(first).some())
+                    .is_none_or(|symbol| u.referenced[symbol.idx()] & VALUE == 0)
+                && self
+                    .get_entity_name_for_extending_interface(file, first)
+                    .is_some()
+            {
+                let scope = self.enclosing_scope_of_expr(file, first);
+                let value = SymFlags::VALUE | SymFlags::EXPORT_VALUE;
+                if self
+                    .files()
+                    .resolve_name(file, scope, name, value)
+                    .is_none()
+                {
+                    u.note_name(scope, name, meaning, bit);
+                }
             }
         }
         // `containsArgumentsReference` also passes it a declaration's name, and such a name is never a write
@@ -521,12 +591,13 @@ impl Checker<'_, '_> {
                 self.note_qualified_name(file, u, key);
             }
         }
+        let mut evaluated = FxHashSet::default();
         // `checkTemplateExpression`
         for &e in index.of(ExprTag::Template) {
             let is_tagged = matches!(bound.parent_of_expr(e), Parent::Expr(parent)
                 if matches!(hir[parent].kind, ExprKind::TaggedTemplate(call) if hir.template_of(call) == e));
             if !is_tagged && is_checked(u, e) {
-                self.note_evaluated(file, u, e, Location::Expr(file, e));
+                self.note_evaluated(file, u, &mut evaluated, e, Location::Expr(file, e));
             }
         }
         // `checkBinaryLikeExpression`: the right operand of a shift.
@@ -545,14 +616,15 @@ impl Checker<'_, '_> {
                 continue;
             };
             if matches!(op, BinOp::Shl | BinOp::Shr | BinOp::UShr) && is_checked(u, e) {
-                self.note_evaluated(file, u, right, Location::Expr(file, right));
+                let location = Location::Expr(file, right);
+                self.note_evaluated(file, u, &mut evaluated, right, location);
             }
         }
         // `computeConstantEnumMemberValue`
         for (i, member) in hir.enum_members.iter().enumerate() {
             if member.init.is_some() {
                 let location = Location::Member(file, EnumMemberId(i as u32));
-                self.note_evaluated(file, u, member.init, location);
+                self.note_evaluated(file, u, &mut evaluated, member.init, location);
             }
         }
     }
@@ -569,14 +641,28 @@ impl Checker<'_, '_> {
         }
     }
 
-    /// The names that `evaluate(e, location)` resolves. It visits what `evaluate` visits, except that a constant's
-    /// initializer is only visited once.
-    fn note_evaluated(&mut self, file: FileId, u: &mut Unused, e: ExprId, location: Location) {
+    /// The names that `evaluate(e, location)` resolves. It visits what `evaluate` visits, except what is in `evaluated`,
+    /// and adds that. An expression is there with the declaration that it is evaluated for, if any. An operand of
+    /// another evaluated expression has the same declarations before it as that one.
+    fn note_evaluated(
+        &mut self,
+        file: FileId,
+        u: &mut Unused,
+        evaluated: &mut FxHashSet<(ExprId, Option<Node>)>,
+        e: ExprId,
+        location: Location,
+    ) {
         let hir = self.hir(file);
-        let mut constants = smallvec::SmallVec::<[VarDeclId; 4]>::new();
         let mut operands = smallvec::SmallVec::<[(ExprId, Location); 8]>::new();
         operands.push((e, location));
         while let Some((e, location)) = operands.pop() {
+            let declaration = match location {
+                Location::Expr(..) => None,
+                Location::Member(..) | Location::Variable(..) => Some(location.node(hir)),
+            };
+            if !evaluated.insert((e, declaration)) {
+                continue;
+            }
             match hir.checked_kind(e) {
                 ExprKind::Unary {
                     op:
@@ -621,9 +707,7 @@ impl Checker<'_, '_> {
                         self.resolve_entity_name_expression(file, e, SymFlags::VALUE)
                         && let Some((of, d)) = self.constant_variable_declaration(symbol, location)
                         && of == file
-                        && !constants.contains(&d)
                     {
-                        constants.push(d);
                         operands.push((hir[d].init, Location::Variable(of, d)));
                     }
                 }
@@ -750,7 +834,7 @@ impl Checker<'_, '_> {
             .params
             .iter()
             .filter(|p| p.flags.contains(Flags::PRIVATE));
-        let names: crate::util::FxHashSet<Atom> = private
+        let names: FxHashSet<Atom> = private
             .filter_map(|m| m.key.name())
             .chain(parameters.filter_map(|p| match hir[p.pat].kind {
                 PatKind::Ident(name) => Some(name),
@@ -2203,7 +2287,7 @@ impl Checker<'_, '_> {
     fn check_unused_locals_and_parameters(&mut self, u: &Unused<'_, '_>, scope: ScopeId) {
         let (hir, bound, file) = (u.hir, u.bound, u.file);
         let mut variable_parents: Vec<Node> = Vec::new();
-        let mut import_clauses: Vec<(Node, Node)> = Vec::new();
+        let mut import_clauses: Vec<(Node, Node, SymbolId)> = Vec::new();
         for &(name, local) in bound.table(bound.scopes[scope.idx()].locals) {
             // A missing name is a syntax error inside its declaration, so `reportUnused` drops its diagnostic.
             if name == known::empty || name.is_none() {
@@ -2233,15 +2317,14 @@ impl Checker<'_, '_> {
                         if !u.starts_with_underscore(name) {
                             // `importClauseFromImported`
                             let is_clause = |n: Node| hir.kind(n) == Kind::ImportClause;
-                            import_clauses
-                                .push((hir.find_ancestor(declaration, is_clause), declaration));
+                            let clause = hir.find_ancestor(declaration, is_clause);
+                            import_clauses.push((clause, declaration, local));
                         }
                     }
                     // `IsAmbientModule`
                     Kind::ModuleDeclaration
                         if matches!(decl, Decl::Module(m)
                             if !matches!(hir[m].name, ModuleName::Ident(_))) => {}
-                    // `export default function f() {}`
                     Kind::FunctionDeclaration
                     | Kind::ClassDeclaration
                     | Kind::InterfaceDeclaration
@@ -2250,20 +2333,7 @@ impl Checker<'_, '_> {
                     | Kind::EnumDeclaration
                     | Kind::ModuleDeclaration
                     | Kind::ImportEqualsDeclaration
-                    | Kind::ExportSpecifier
-                        if !hir
-                            .flags(declaration)
-                            .intersects(Flags::EXPORT | Flags::DEFAULT)
-                            || matches!(
-                                decl,
-                                Decl::Alias(_)
-                                    | Decl::Enum(_)
-                                    | Decl::Module(_)
-                                    | Decl::ImportEquals(_)
-                            ) =>
-                    {
-                        self.report_unused_local(u, declaration, name)
-                    }
+                    | Kind::ExportSpecifier => self.report_unused_local(u, declaration, name),
                     _ => {}
                 }
             }
@@ -2312,13 +2382,19 @@ impl Checker<'_, '_> {
             let declaration_count = usize::from(import.default.is_some())
                 + usize::from(import.namespace.is_some())
                 + import.named.len();
-            if declaration_count > 1 && declaration_count == unuseds.len() {
-                let at = (file, hir[stmt].start, self.end_of_stmt(file, stmt));
+            let is_whole = declaration_count > 1 && declaration_count == unuseds.len();
+            let start = hir[stmt].start;
+            if is_whole {
+                let at = (file, start, self.end_of_stmt(file, stmt));
                 self.report_unused(u, clause, false, at, 6192, &[]);
-            } else {
-                for &(_, unused) in unuseds {
-                    self.report_unused_local(u, unused, hir.text(hir.name(unused)));
-                }
+            }
+            for &(_, unused, id) in unuseds {
+                self.report_unused_local(u, unused, hir.text(hir.name(unused)));
+                self.unused_imports.push(super::errors::UnusedImport {
+                    symbol: Sym { file, id },
+                    start: hir.start(hir.name(unused)),
+                    declaration: is_whole.then_some(start),
+                });
             }
         }
     }
@@ -2449,10 +2525,9 @@ impl Checker<'_, '_> {
                         continue;
                     }
                     let symbol = self.symbol_of_member(file, m);
-                    // Already reported on the getter.
+                    // Already reported on the getter. `member.Symbol()` is the binder's symbol.
                     if member.kind == MemberKind::Setter
-                        && self
-                            .flags_of_property(symbol)
+                        && (bound.symbol(bound.member_symbol[i]).flags)
                             .contains(SymFlags::GET_ACCESSOR)
                     {
                         continue;

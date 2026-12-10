@@ -1,4 +1,3 @@
-use bun_sema::atom::Atom;
 use bun_sema::bind::{CodeUnit, PrivateNameId};
 use bun_sema::check::aot::ClassMemberSource;
 use bun_sema::hir::{ClassId, Flags, MemberId, ParamId, PatKind, PropKey};
@@ -80,7 +79,10 @@ impl FileLowering<'_, '_, '_, '_> {
     fn find_named_field(&mut self, layout: LayoutId, member: MemberId) -> Option<u32> {
         let key = match self.hir.runtime_member_key(member) {
             PropKey::Name(name) => self.name_key(name),
-            PropKey::Private(name) => layouts::private_key(self, layout, name),
+            PropKey::Private(_) => {
+                let name = self.bound.private_name_of_member(member)?;
+                layouts::private_key(self, layout, name)
+            }
             PropKey::Computed(_) | PropKey::None => return None,
         };
         self.find_field(layout, key)
@@ -107,13 +109,9 @@ impl FileLowering<'_, '_, '_, '_> {
         let Some(states) = states else {
             return SmallVec::new();
         };
-        let bound = files.bound(home);
         let states = states.states_of_owner(owner).iter();
-        let names: SmallVec<[Atom; 4]> = states
-            .map(|state| bound.symbol(state.symbol).name)
-            .collect();
-        let fields = names.into_iter().map(|name| Field {
-            key: Some(layouts::private_key(self, layout, name)),
+        let fields = states.map(|state| Field {
+            key: Some(layouts::private_state_key(self, layout, home, state.symbol)),
             declared: DeclaredType::untyped(),
             flags: FieldFlags::IS_PRIVATE | FieldFlags::IS_HIDDEN,
             ..Field::default()
@@ -339,7 +337,6 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
 
     fn name_under_private_name(&mut self, class: ClassId, name: PrivateNameId) -> GivenName {
         let layout = self.file.own_class_layout(class);
-        let name = self.file.bound.private_name(name).name;
         PropertyName::Constant(layouts::private_key(self.file, layout, name)).into()
     }
 

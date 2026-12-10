@@ -412,7 +412,7 @@ impl Image {
         let (width, height, opt) = (width.to_js(), height.to_js(), options.to_js());
         if !width.is_number() {
             return Err(
-                global.throw_invalid_arguments(format_args!("resize(width, height?, options?)"))
+                global.throw_invalid_arguments(format_args!("image.resize() expects a width in pixels as its first argument: resize(width, height?, options?)"))
             );
         }
         // 0x3FFF² is the max_pixels default; capping each side at 0x3FFFF (≈262k)
@@ -533,6 +533,7 @@ impl Image {
                     ..Default::default()
                 });
         enc.format = fmt;
+        enc.max_bytes = None;
         if options.is_object() {
             if let Some(q) = options.get(global, "quality")? {
                 if q.is_number() {
@@ -560,6 +561,16 @@ impl Image {
             }
             if let Some(p) = options.get(global, "progressive")? {
                 enc.progressive = p.to_boolean();
+            }
+            if fmt == codecs::Format::Jpeg
+                && let Some(m) = options.get(global, "maxBytes")?
+            {
+                if !(m.is_number() && m.as_number() >= 0.0) {
+                    return Err(global.throw_invalid_arguments(format_args!(
+                        "jpeg(): options.maxBytes must be a number >= 0"
+                    )));
+                }
+                enc.max_bytes = Some(coerce_int!(u64, m.as_number(), 0.0, 1e15));
             }
         }
         self.update_pipeline(|p| p.output = Some(enc));

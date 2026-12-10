@@ -441,7 +441,7 @@ C.propTypes = {
 // Most of the paths tried while resolving an import don't exist: `./b.tsx`, `./b.d.ts`, `./b/package.json`.
 test("looking up a missing file doesn't get slower as the directory gets larger", async () => {
   const count = 6_000;
-  async function cpu(pathOf: (i: number) => string) {
+  function project(pathOf: (i: number) => string) {
     // oxlint tries `.js` and other extensions before `.ts`.
     const files: Record<string, string> = {
       ".oxlintrc.json": `{ "plugins": ["import"], "categories": { "correctness": "off" }, "rules": { "import/default": "error" } }`,
@@ -450,8 +450,10 @@ test("looking up a missing file doesn't get slower as the directory gets larger"
       const other = relative(dirname(pathOf(i)), pathOf((i * 7 + 3) % count));
       files[`${pathOf(i)}.ts`] = `import a from "./${other.replaceAll("\\", "/")}";\nexport default a;\n`;
     }
-    using dir = tempDir("bun-lint-rules", files);
-    await using proc = spawn({ cmd: [bunExe(), "lint", "."], env, cwd: String(dir), stdout: "pipe", stderr: "pipe" });
+    return tempDir("bun-lint-rules", files);
+  }
+  async function cpu(cwd: string) {
+    await using proc = spawn({ cmd: [bunExe(), "lint", "."], env, cwd, stdout: "pipe", stderr: "pipe" });
     const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
     expect({ output: (stdout + stderr).trim().replace(/ \[.*/, ""), exitCode }).toEqual({
       output: `✓ No problems in ${count} files`,
@@ -459,6 +461,13 @@ test("looking up a missing file doesn't get slower as the directory gets larger"
     });
     return Number(proc.resourceUsage()!.cpuTime.user);
   }
-  const [together, apart] = [await cpu(i => `module${i}`), await cpu(i => `${i % 50}/module${i}`)];
+  using one = project(i => `module${i}`);
+  using many = project(i => `${i % 50}/module${i}`);
+  // In turns, and added up: Windows counts in ticks of 15.6 ms, and a run takes about five.
+  let [together, apart] = [0, 0];
+  for (let i = 0; i < (isWindows ? 5 : 1); i++) {
+    together += await cpu(String(one));
+    apart += await cpu(String(many));
+  }
   expect(together / apart).toBeLessThan(3);
 });

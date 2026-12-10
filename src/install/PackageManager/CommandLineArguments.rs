@@ -24,15 +24,6 @@ use std::sync::OnceLock;
 
 use super::package_manager_options as Options;
 
-/// `Output.pretty(text, .{})` — single-pass `<tag>` → ANSI rewrite of a help
-/// template to stdout. Don't wrap in `format_args!`: a second rewrite pass
-/// would delete the already-unescaped `\<name\>` placeholders as unknown tags.
-#[inline]
-#[allow(clippy::disallowed_methods)] // template is a runtime &str parameter
-fn pretty_help(text: &str) {
-    Output::pretty(text);
-}
-
 /// `--cpu` / `--os` / `--libc`. Unlike in a package.json array, an unknown name is fatal.
 fn parse_platform_flag<T: Npm::NegatableEnum>(
     values: &[&[u8]],
@@ -992,15 +983,20 @@ impl CommandLineArguments {
 
         let (intro_text, params, outro_text): (&str, ParamTable, &str) = match subcommand {
             Subcommand::Install => (
-                r"
+                bun_core::pretty_str!(
+                    stdout,
+                    r"
 <b>Usage<r>: <b><green>bun install<r> <cyan>[flags]<r> <blue>\<name\><r><d>@\<version\><r>
 <b>Alias<r>: <b><green>bun i<r>
 
   Install the dependencies listed in package.json.
 
-<b>Flags:<r>",
+<b>Flags:<r>"
+                ),
                 INSTALL_PARAMS,
-                r"
+                bun_core::pretty_str!(
+                    stdout,
+                    r"
 
 <b>Examples:<r>
   <d>Install the dependencies for the current project<r>
@@ -1010,18 +1006,24 @@ impl CommandLineArguments {
   <b><green>bun install<r> <cyan>--production<r>
 
 Full documentation is available at <magenta>https://bun.com/docs/cli/install<r>.
-",
+"
+                ),
             ),
             Subcommand::Update => (
-                r"
+                bun_core::pretty_str!(
+                    stdout,
+                    r"
 <b>Usage<r>: <b><green>bun update<r> <cyan>[flags]<r> <blue>\<name\><r><d>@\<version\><r>
 <b>Alias<r>: <b><green>bun up<r>
 
   Update dependencies to their most recent versions within the version range in package.json.
 
-<b>Flags:<r>",
+<b>Flags:<r>"
+                ),
                 UPDATE_PARAMS,
-                r"
+                bun_core::pretty_str!(
+                    stdout,
+                    r"
 
 <b>Examples:<r>
   <d>Update all dependencies:<r>
@@ -1050,17 +1052,23 @@ Full documentation is available at <magenta>https://bun.com/docs/cli/install<r>.
   <b><green>bun update<r> <cyan>--depth 0<r>
 
 Full documentation is available at <magenta>https://bun.com/docs/cli/update<r>.
-",
+"
+                ),
             ),
             Subcommand::Patch => (
-                r"
+                bun_core::pretty_str!(
+                    stdout,
+                    r"
 <b>Usage<r>: <b><green>bun patch<r> <cyan>[flags or options]<r> <blue>\<package\><r><d>@\<version\><r>
 
   Prepare a package for patching, or generate and save a patch.
 
-<b>Flags:<r>",
+<b>Flags:<r>"
+                ),
                 PATCH_PARAMS,
-                r"
+                bun_core::pretty_str!(
+                    stdout,
+                    r"
 
 <b>Examples:<r>
   <d>Prepare jquery for patching<r>
@@ -1073,17 +1081,23 @@ Full documentation is available at <magenta>https://bun.com/docs/cli/update<r>.
   <b><green>bun patch --patches-dir 'my-patches' 'node_modules/jquery'<r>
 
 Full documentation is available at <magenta>https://bun.com/docs/install/patch<r>.
-",
+"
+                ),
             ),
             Subcommand::PatchCommit => (
-                r"
+                bun_core::pretty_str!(
+                    stdout,
+                    r"
 <b>Usage<r>: <b><green>bun patch-commit<r> <cyan>[flags or options]<r> <blue>\<directory\><r>
 
   Generate a patch out of a directory and save it. This is equivalent to <b><green>bun patch --commit<r>.
 
-<b>Flags:<r>",
+<b>Flags:<r>"
+                ),
                 PATCH_COMMIT_PARAMS,
-                r#"
+                bun_core::pretty_str!(
+                    stdout,
+                    r#"
 
 <b>Examples:<r>
   <d>Generate a patch in the default "./patches" directory for changes in "./node_modules/jquery"<r>
@@ -1093,19 +1107,25 @@ Full documentation is available at <magenta>https://bun.com/docs/install/patch<r
   <b><green>bun patch-commit --patches-dir 'my-patches' 'node_modules/jquery'<r>
 
 Full documentation is available at <magenta>https://bun.com/docs/install/patch<r>.
-"#,
+"#
+                ),
             ),
             Subcommand::Pm => return PackageManagerCommand::print_help(),
             Subcommand::Add => (
-                r"
+                bun_core::pretty_str!(
+                    stdout,
+                    r"
 <b>Usage<r>: <b><green>bun add<r> <cyan>[flags]<r> <blue>\<package\><r><d>\<@version\><r>
 <b>Alias<r>: <b><green>bun a<r>
 
   Add a new dependency to package.json and install it.
 
-<b>Flags:<r>",
+<b>Flags:<r>"
+                ),
                 ADD_PARAMS,
-                r"
+                bun_core::pretty_str!(
+                    stdout,
+                    r"
 
 <b>Examples:<r>
   <d>Add a dependency from the npm registry<r>
@@ -1126,18 +1146,24 @@ Full documentation is available at <magenta>https://bun.com/docs/install/patch<r
   <b><green>bun add<r> <cyan>--catalog=testing<r> <blue>vitest<r>
 
 Full documentation is available at <magenta>https://bun.com/docs/cli/add<r>.
-",
+"
+                ),
             ),
             Subcommand::Remove => (
-                r"
+                bun_core::pretty_str!(
+                    stdout,
+                    r"
 <b>Usage<r>: <b><green>bun remove<r> <cyan>[flags]<r> <blue>[\<packages\>]<r>
 <b>Alias<r>: <b><green>bun r<r>
 
   Remove a package from package.json and uninstall from node_modules.
 
-<b>Flags:<r>",
+<b>Flags:<r>"
+                ),
                 REMOVE_PARAMS,
-                r"
+                bun_core::pretty_str!(
+                    stdout,
+                    r"
 
 <b>Examples:<r>
   <d>Remove a dependency<r>
@@ -1147,17 +1173,23 @@ Full documentation is available at <magenta>https://bun.com/docs/cli/add<r>.
   <b><green>bun remove<r> <blue>zod<r> <cyan>--filter<r> <blue>api<r>
 
 Full documentation is available at <magenta>https://bun.com/docs/cli/remove<r>.
-",
+"
+                ),
             ),
             Subcommand::Link => (
-                r#"
+                bun_core::pretty_str!(
+                    stdout,
+                    r#"
 <b>Usage<r>: <b><green>bun link<r> <cyan>[flags]<r> <blue>[\<packages\>]<r>
 
   Register a local directory as a "linkable" package, or link a "linkable" package to the current project.
 
-<b>Flags:<r>"#,
+<b>Flags:<r>"#
+                ),
                 LINK_PARAMS,
-                r"
+                bun_core::pretty_str!(
+                    stdout,
+                    r"
 
 <b>Examples:<r>
   <d>Register the current directory as a linkable package.<r>
@@ -1171,34 +1203,46 @@ Full documentation is available at <magenta>https://bun.com/docs/cli/remove<r>.
   <b><green>bun link<r> <cyan>--save<r> <blue>\<package\><r>
 
 Full documentation is available at <magenta>https://bun.com/docs/cli/link<r>.
-",
+"
+                ),
             ),
             Subcommand::Unlink => (
-                r#"
+                bun_core::pretty_str!(
+                    stdout,
+                    r#"
 <b>Usage<r>: <b><green>bun unlink<r> <cyan>[flags]<r>
 
   Unregister the current directory as a "linkable" package.
 
-<b>Flags:<r>"#,
+<b>Flags:<r>"#
+                ),
                 UNLINK_PARAMS,
-                r"
+                bun_core::pretty_str!(
+                    stdout,
+                    r"
 
 <b>Examples:<r>
   <d>Unregister the current directory as a linkable package.<r>
   <b><green>bun unlink<r>
 
 Full documentation is available at <magenta>https://bun.com/docs/cli/unlink<r>.
-",
+"
+                ),
             ),
             Subcommand::Outdated => (
-                r"
+                bun_core::pretty_str!(
+                    stdout,
+                    r"
 <b>Usage<r>: <b><green>bun outdated<r> <cyan>[flags]<r> <blue>[filter]<r>
 
   Display outdated dependencies for each matching workspace.
 
-<b>Flags:<r>",
+<b>Flags:<r>"
+                ),
                 OUTDATED_PARAMS,
-                r#"
+                bun_core::pretty_str!(
+                    stdout,
+                    r#"
 
 <b>Examples:<r>
   <d>Display outdated dependencies in the current workspace.<r>
@@ -1215,33 +1259,45 @@ Full documentation is available at <magenta>https://bun.com/docs/cli/unlink<r>.
   <b><green>bun outdated<r> <blue>"!is-even"<r>
 
 Full documentation is available at <magenta>https://bun.com/docs/cli/outdated<r>.
-"#,
+"#
+                ),
             ),
             Subcommand::Pack => (
-                r"
+                bun_core::pretty_str!(
+                    stdout,
+                    r"
 <b>Usage<r>: <b><green>bun pm pack<r> <cyan>[flags]<r>
 
   Create a tarball for the current project.
 
-<b>Flags:<r>",
+<b>Flags:<r>"
+                ),
                 PACK_PARAMS,
-                r"
+                bun_core::pretty_str!(
+                    stdout,
+                    r"
 
 <b>Examples:<r>
   <b><green>bun pm pack<r>
 
 Full documentation is available at <magenta>https://bun.com/docs/cli/pm#pack<r>.
-",
+"
+                ),
             ),
             Subcommand::Publish => (
-                r"
+                bun_core::pretty_str!(
+                    stdout,
+                    r"
 <b>Usage<r>: <b><green>bun publish<r> <cyan>[flags]<r> <blue>[dist]<r>
 
   Publish a package to the npm registry.
 
-<b>Flags:<r>",
+<b>Flags:<r>"
+                ),
                 PUBLISH_PARAMS,
-                r"
+                bun_core::pretty_str!(
+                    stdout,
+                    r"
 
 <b>Examples:<r>
   <d>Display files that would be published, without publishing to the registry.<r>
@@ -1263,18 +1319,24 @@ Full documentation is available at <magenta>https://bun.com/docs/cli/pm#pack<r>.
   <b><green>bun publish<r> <cyan>--filter '@scope/*'<r>
 
 Full documentation is available at <magenta>https://bun.com/docs/cli/publish<r>.
-",
+"
+                ),
             ),
             Subcommand::Audit => (
-                r"
+                bun_core::pretty_str!(
+                    stdout,
+                    r"
 <b>Usage<r>: <b><green>bun audit<r> <cyan>[flags]<r>
 
   Check installed packages for vulnerabilities.
   <b><green>bun audit fix<r> upgrades vulnerable packages to the lowest safe version that still satisfies every dependent's range.
 
-<b>Flags:<r>",
+<b>Flags:<r>"
+                ),
                 &[AUDIT_HELP_PARAMS],
-                r"
+                bun_core::pretty_str!(
+                    stdout,
+                    r"
 
 <b>Examples:<r>
   <d>Check the current project's packages for vulnerabilities.<r>
@@ -1293,17 +1355,23 @@ Full documentation is available at <magenta>https://bun.com/docs/cli/publish<r>.
   <b><green>bun audit fix --latest<r>
 
 Full documentation is available at <magenta>https://bun.com/docs/install/audit<r>.
-",
+"
+                ),
             ),
             Subcommand::Info => (
-                r"
+                bun_core::pretty_str!(
+                    stdout,
+                    r"
 <b>Usage<r>: <b><green>bun info<r> <cyan>[flags]<r> <blue>\<package\><r><d>[@\<version\>]<r> <d>[\<property\>...]<r>
 
   View package metadata from the registry.
 
-<b>Flags:<r>",
+<b>Flags:<r>"
+                ),
                 INFO_PARAMS,
-                r"
+                bun_core::pretty_str!(
+                    stdout,
+                    r"
 
 <b>Examples:<r>
   <d>Display metadata for the 'react' package<r>
@@ -1320,17 +1388,23 @@ Full documentation is available at <magenta>https://bun.com/docs/install/audit<r
   <b><green>bun info<r> <blue>react<r> version <cyan>--json<r>
 
 Full documentation is available at <magenta>https://bun.com/docs/cli/info<r>.
-",
+"
+                ),
             ),
             Subcommand::Why => (
-                r"
+                bun_core::pretty_str!(
+                    stdout,
+                    r"
 <b>Usage<r>: <b><green>bun why<r> <cyan>[flags]<r> <blue>\<package\><r>
 
   Explain why a package is installed.
 
-<b>Flags:<r>",
+<b>Flags:<r>"
+                ),
                 WHY_PARAMS,
-                r#"
+                bun_core::pretty_str!(
+                    stdout,
+                    r#"
 
 <b>Examples:<r>
   <d>$<r> <b><green>bun why<r> <blue>react<r>
@@ -1338,17 +1412,23 @@ Full documentation is available at <magenta>https://bun.com/docs/cli/info<r>.
   <d>$<r> <b><green>bun why<r> <blue>"*-lodash"<r> <cyan>--top<r>
 
 Full documentation is available at <magenta>https://bun.com/docs/cli/why<r>.
-"#,
+"#
+                ),
             ),
             Subcommand::Dedupe => (
-                r"
+                bun_core::pretty_str!(
+                    stdout,
+                    r"
 <b>Usage<r>: <b><green>bun dedupe<r> <cyan>[flags]<r>
 
   Remove duplicate versions from bun.lock by re-resolving dependency ranges onto versions that are already in the lockfile, then install.
 
-<b>Flags:<r>",
+<b>Flags:<r>"
+                ),
                 &[DEDUPE_HELP_PARAMS],
-                r"
+                bun_core::pretty_str!(
+                    stdout,
+                    r"
 
 <b>Examples:<r>
   <d>Remove duplicate versions and install<r>
@@ -1364,17 +1444,23 @@ Full documentation is available at <magenta>https://bun.com/docs/cli/why<r>.
   <b><green>bun dedupe<r> <cyan>--lockfile-only<r>
 
 Full documentation is available at <magenta>https://bun.com/docs/pm/cli/dedupe<r>.
-",
+"
+                ),
             ),
             Subcommand::Prune => (
-                r"
+                bun_core::pretty_str!(
+                    stdout,
+                    r"
 <b>Usage<r>: <b><green>bun prune<r> <cyan>[flags]<r>
 
   Remove packages from node_modules that are not in bun.lock. With <cyan>--production<r>, also remove packages that are only needed by devDependencies.
 
-<b>Flags:<r>",
+<b>Flags:<r>"
+                ),
                 &[PRUNE_HELP_PARAMS],
-                r"
+                bun_core::pretty_str!(
+                    stdout,
+                    r"
 
 <b>Examples:<r>
   <d>Remove packages that are not in bun.lock from node_modules<r>
@@ -1393,12 +1479,13 @@ Full documentation is available at <magenta>https://bun.com/docs/pm/cli/dedupe<r
   <b><green>bun prune<r> <cyan>--production --filter app<r>
 
 Full documentation is available at <magenta>https://bun.com/docs/pm/cli/prune<r>.
-",
+"
+                ),
             ),
         };
-        pretty_help(intro_text);
+        Output::print(format_args!("{intro_text}"));
         clap::simple_help(&params.concat());
-        pretty_help(outro_text);
+        Output::print(format_args!("{outro_text}"));
         Output::flush();
     }
 
@@ -1543,7 +1630,7 @@ Full documentation is available at <magenta>https://bun.com/docs/pm/cli/prune<r>
                 if let (clap::Error::InvalidArgument, Some(flag)) = (err, diag.long()) {
                     let command: &'static str = subcommand.into();
                     Output::err_generic(
-                        "bun {} has no <b>--{}<r> flag.",
+                        bun_core::pretty_str!(stderr, "bun {} has no <b>--{}<r> flag."),
                         (command, bstr::BStr::new(flag)),
                     );
                     bun_core::note!("Run 'bun {} --help' for more information", command);
@@ -1926,12 +2013,18 @@ Full documentation is available at <magenta>https://bun.com/docs/pm/cli/prune<r>
         if subcommand == Subcommand::Patch && cli.positionals.len() < 2 {
             if let PatchOpts::Commit { .. } = cli.patch {
                 Output::err_generic(
-                    "Missing path to the package directory containing your changes.\n  <d>Usage:<r> bun patch --commit <cyan>node_modules/\\<package\\><r>",
+                    bun_core::pretty_str!(
+                        stderr,
+                        "Missing path to the package directory containing your changes.\n  <d>Usage:<r> bun patch --commit <cyan>node_modules/\\<package\\><r>"
+                    ),
                     (),
                 );
             } else {
                 Output::err_generic(
-                    "Missing package name to patch.\n  <d>Usage:<r> bun patch <cyan>\\<package\\><r><d>[@\\<version\\>]<r>",
+                    bun_core::pretty_str!(
+                        stderr,
+                        "Missing package name to patch.\n  <d>Usage:<r> bun patch <cyan>\\<package\\><r><d>[@\\<version\\>]<r>"
+                    ),
                     (),
                 );
             }
@@ -1941,7 +2034,10 @@ Full documentation is available at <magenta>https://bun.com/docs/pm/cli/prune<r>
 
         if subcommand == Subcommand::PatchCommit && cli.positionals.len() < 2 {
             Output::err_generic(
-                "Missing path to the package directory containing your changes.\n  <d>Usage:<r> bun patch-commit <cyan>node_modules/\\<package\\><r>",
+                bun_core::pretty_str!(
+                    stderr,
+                    "Missing path to the package directory containing your changes.\n  <d>Usage:<r> bun patch-commit <cyan>node_modules/\\<package\\><r>"
+                ),
                 (),
             );
             bun_core::note!("Run 'bun patch-commit --help' for more information");

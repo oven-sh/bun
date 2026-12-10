@@ -1,7 +1,7 @@
 /**
  * Configure-time model of the Rust build: every compilation unit from the plan
  * (`plan.ts`) with its rustc argv, environment, outputs and edges resolved —
- * the data `emit.ts` turns into ninja edges and `run.ts` executes.
+ * the data `emit.ts` turns into edges and `run.ts` executes.
  *
  * The rules for turning a cargo unit into a rustc command line are cargo's
  * (`cargo::core::compiler::{build_base_args, build_deps_args, lto,
@@ -9,8 +9,9 @@
  * choice is not obvious. What is deliberately different from cargo:
  *
  * - Layout: `<buildDir>/rust-target/{host,<triple>}/{deps,build,incremental}`, without
- *   the profile level of cargo's `target/` tree; the two per-unit hashes (symbols, file names)
- *   follow cargo's split but are computed here rather than being cargo's values.
+ *   the profile level of cargo's `target/` tree; the per-unit hashes are computed here rather
+ *   than being cargo's values.
+ * - `-C metadata` does not cover the dependencies (`symbolHash`). The incremental directory does instead.
  * - Diagnostics: human-readable straight from rustc for units that are not
  *   pipelined; JSON (rendered by `run.ts`) only where the metadata artifact
  *   notification is needed.
@@ -69,9 +70,12 @@ export interface RustUnit {
   /**
    * 16 hex digits: `-C metadata` (rustc mixes it into every symbol). Like cargo's `c_metadata` it leaves the
    * rustflags out, so an instrumented and an optimized PGO build — or any two builds differing only in flags — mangle
-   * identically; and std crates hash by their path inside the sysroot, not relative to the checkout.
+   * identically; and std crates hash by their path inside the sysroot, not relative to the checkout. Unlike cargo's
+   * it leaves the dependencies out too: an order file or a profile names the symbols of an earlier commit.
    */
   symbolHash: string;
+  /** 16 hex digits: cargo's `c_metadata`, which covers the dependencies. */
+  cargoHash: string;
 
   // ─── derived paths (absolute) ───
   /** `--out-dir` */
@@ -151,6 +155,7 @@ export function buildRustGraph(plan: RustPlan, dir: string): RustGraph {
       buildScript: undefined,
       hash: "",
       symbolHash: "",
+      cargoHash: "",
       outDir: "",
       output: "",
       rmeta: undefined,
@@ -181,10 +186,10 @@ export function buildRustGraph(plan: RustPlan, dir: string): RustGraph {
     }
   });
 
-  // Hashes, computed topologically over the DAG. `symbolHash` (→ `-C metadata`) must differ wherever two builds
-  // of one crate name can meet in a link — host vs target, sysroot std vs build-std std, feature sets — and must
-  // *not* differ between builds meant to have identical symbols (PGO generate/use), so it excludes the rustflags.
-  // `hash` (→ file names) additionally covers the rustflags. cargo: compute_metadata's c_metadata vs unit_id.
+  // `symbolHash` (→ `-C metadata`) must differ wherever two builds of one crate name can meet in a link — host vs
+  // target, sysroot std vs build-std std, feature sets — and must *not* differ between builds meant to have
+  // identical symbols. `hash` (→ file names), computed topologically over the DAG, additionally covers the
+  // rustflags and the dependencies (cargo: compute_metadata's unit_id).
   // A package from a registry is named by its id (source URL + name + version), also when it is one of std's
   // dependencies: those live under $CARGO_HOME, and a path to them would put the machine's directory layout into
   // every symbol name. Path packages are named by their manifest's path inside what contains them.
@@ -199,7 +204,7 @@ export function buildRustGraph(plan: RustPlan, dir: string): RustGraph {
   const identity = (unit: RustUnit): unknown[] => {
     const u = g.units[unit.index]!;
     return [
-      3, // bump to invalidate every artifact
+      4, // bump to invalidate every artifact
       packageKey(unit),
       u.target.name,
       u.target.kind,
@@ -218,10 +223,10 @@ export function buildRustGraph(plan: RustPlan, dir: string): RustGraph {
     if (unit.hash !== "") return;
     for (const d of unit.deps) hashesOf(d.unit);
     if (unit.buildScript !== undefined) hashesOf(unit.buildScript);
-    unit.symbolHash = digest([
+    unit.cargoHash = digest([
       ...identity(unit),
-      unit.deps.map(d => [d.externName, d.unit.symbolHash]),
-      unit.buildScript?.symbolHash ?? null,
+      unit.deps.map(d => [d.externName, d.unit.cargoHash]),
+      unit.buildScript?.cargoHash ?? null,
     ]);
     unit.hash = digest([
       ...identity(unit),
@@ -231,6 +236,10 @@ export function buildRustGraph(plan: RustPlan, dir: string): RustGraph {
     ]);
   };
   for (const unit of units) hashesOf(unit);
+  for (const [own, alike] of Map.groupBy(units, unit => digest(identity(unit)))) {
+    // cargo can plan a crate twice, on different dependencies.
+    for (const unit of alike) unit.symbolHash = alike.length === 1 ? own : unit.cargoHash;
+  }
 
   // Paths. File names come from `rustc --print file-names` for the unit's platform (cargo: TargetInfo::rustc_outputs).
   for (const unit of units) {
@@ -273,7 +282,7 @@ export function buildRustGraph(plan: RustPlan, dir: string): RustGraph {
       case "build-script-run": {
         unit.outDir = join(pdir, "build", pkgDir);
         unit.scriptOutDir = join(unit.outDir, "out");
-        // What run.ts writes after parsing the script's stdout: the directives, as JSON. restat'd, so
+        // What run.ts writes after parsing the script's stdout: the directives, as JSON. Only if changed, so
         // dependents only rebuild when the directives (not merely the run) changed.
         unit.output = join(unit.outDir, "output.json");
         break;
@@ -310,9 +319,9 @@ interface ManifestCommon {
   crateName: string;
   cwd: string;
   env: Record<string, string>;
-  /** The file ninja knows this unit by: rlib (lib), dylib (proc-macro), executable (build-script), output.json (build-script-run). */
+  /** The file the graph knows this unit by: rlib (lib), dylib (proc-macro), executable (build-script), output.json (build-script-run). */
   output: string;
-  /** The ninja depfile run.ts writes for the unit's edge. */
+  /** The depfile run.ts writes for the unit's edge. */
   depfile: string;
   /**
    * The dynamic-library search path for the process (proc-macro dylibs, anything a build script loads): the variable
@@ -330,8 +339,6 @@ export interface RustcUnitManifest extends ManifestCommon {
   args: string[];
   /** lib units: the `.rmeta` the same rustc produces ahead of `output`. */
   rmeta: string | undefined;
-  /** lib units: the name ninja knows the `.rmeta` by (its path from the build directory), which is what an early-output announcement has to say. */
-  rmetaNinjaName: string | undefined;
   /** bin units: where run.ts copies `output` once rustc has linked it (a second output of the edge). */
   binDestination: string | undefined;
   /** Which of the build script's `rustc-link-arg*` directives apply to this target (cargo `LinkArgTarget`). */
@@ -362,7 +369,7 @@ export interface BuildScriptRunManifest extends ManifestCommon {
     /**
      * `rerun-if-env-changed`: the variables the script named on its last run, with the values configure saw.
      * Configure runs before every build, so a changed value changes this manifest and reruns the script — cargo's
-     * behaviour, minus builds that bypass configure and invoke ninja directly.
+     * behaviour.
      */
     trackedEnv: Record<string, string>;
   };
@@ -441,7 +448,7 @@ function rustcUnitManifest(ctx: ManifestContext, unit: RustUnit): RustcUnitManif
 
   args.push("--crate-name", unit.crateName, `--edition=${unit.edition}`, src);
   // cargo's own choice for every unit: run.ts renders the diagnostics, and a library's metadata artifact message is
-  // what it turns into ninja's early-output announcement.
+  // what it turns into the early-output announcement.
   args.push("--error-format=json", "--json=diagnostic-rendered-ansi,artifacts,future-incompat");
   for (const t of unit.crateTypes) args.push("--crate-type", t);
   // cargo: dep-info,metadata,link for rlib-only libs (pipelining), dep-info,link for everything that links.
@@ -504,9 +511,10 @@ function rustcUnitManifest(ctx: ManifestContext, unit: RustUnit): RustcUnitManif
   if (!isHost) args.push("--target", unit.platform);
   const linker = isHost ? ctx.linker.host : ctx.linker.target;
   if (linker !== undefined) args.push("-C", `linker=${linker}`);
-  // cargo: incremental for path packages only, and never when CI is set.
+  // cargo: incremental for path packages only, and never when CI is set. rustc keeps one cache for each
+  // `-C metadata` in a directory: branches with different dependencies would take turns replacing it.
   if (p.incremental && local && !cfg.ci)
-    args.push("-C", `incremental=${join(graph.dir, unit.platform, "incremental")}`);
+    args.push("-C", `incremental=${join(graph.dir, unit.platform, "incremental", unit.cargoHash)}`);
   const strip = stripArg(p.strip);
   if (strip !== undefined) args.push("-C", `strip=${strip}`);
   if (unit.isStd) args.push("-Z", "force-unstable-if-unmarked");
@@ -568,11 +576,10 @@ function rustcUnitManifest(ctx: ManifestContext, unit: RustUnit): RustcUnitManif
     env,
     output: unit.output,
     rmeta: unit.rmeta,
-    rmetaNinjaName: unit.rmeta === undefined ? undefined : relative(cfg.buildDir, unit.rmeta),
     binDestination: unit.kind === "bin" ? ctx.binDestination : undefined,
     linkArgSelectors: unit.kind === "bin" ? ["all", "bins", `bin=${unit.targetName}`] : ["all"],
     depInfo: unit.depInfo,
-    depfile: `${unit.depInfo}.ninja`,
+    depfile: `${unit.depInfo}.edge`,
     buildScriptOutput: unit.buildScript?.output,
     // cargo build_scripts.to_link: the package's own script, then those of linkable dependencies on the *same*
     // platform — a proc-macro's (host) subgraph contributes its dylib, not its native search paths.

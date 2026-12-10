@@ -221,7 +221,7 @@ impl Diagnostics {
         let numbers = parse_codes(written);
         if numbers.is_empty() {
             const REASON: &[u8] =
-                b"it names no warning. Write the codes after it, as in // bun-ignore TS100064";
+                b"it doesn't name a warning. Write the codes after it, as in // bun-ignore TS100064";
             if let Some(message) = complain(REASON).filter(|_| can_complain) {
                 self.add_message(Code::IgnoreCommentSilencesNothing.number(), message);
             }
@@ -245,7 +245,7 @@ impl Diagnostics {
                 Some(format!("TS{number} can't be silenced"))
             } else if can_be_silenced(number) {
                 options.should_report_stale.then(|| {
-                    format!("the build reports no TS{number} on the line that it applies to")
+                    format!("the build reports no TS{number} on the line it applies to")
                 })
             } else {
                 Some(format!(

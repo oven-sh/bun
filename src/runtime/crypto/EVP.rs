@@ -242,12 +242,7 @@ impl EVP {
                 return Some(EVP::init(algorithm, md));
             }
 
-            // strum's `<&'static str>::from(algorithm)` is NOT NUL-terminated, so use the
-            // explicit `tag_cstr()` table for the C-string FFI.
-            // SAFETY: FFI into BoringSSL; EVP_get_digestbyname expects a NUL-terminated
-            // C string, which `tag_cstr()` guarantees.
-            let md = unsafe { boringssl::EVP_get_digestbyname(algorithm.tag_cstr().as_ptr()) };
-            if let Some(md) = md {
+            if let Some(md) = boringssl::EVP_get_digestbyname(algorithm.tag_cstr().into()) {
                 return Some(EVP::init(algorithm, md));
             }
         }

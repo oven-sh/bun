@@ -219,7 +219,7 @@ impl Heap {
 
     fn orphan_pages(&self) -> impl Iterator<Item = &'static Page> {
         let rings = (self.orphans.rings.iter()).take_while(|_| self.orphans.were_any.get());
-        rings.flat_map(|ring| ring.iter())
+        rings.flatten().flat_map(|ring| ring.iter())
     }
 
     /// Frees every block. The main heap is never destroyed.

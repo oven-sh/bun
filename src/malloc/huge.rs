@@ -36,7 +36,7 @@ pub(crate) fn block_at(page: &Page, at: usize) -> Option<(u16, usize)> {
 }
 
 fn create(shard: &Shard, claim: &Claim, offset: usize, size: usize, sample: u64) -> Option<Block> {
-    let page = shard.create_page(HUGE, claim.span)?;
+    let page = shard.create_page(HUGE, claim.span, claim.contents)?;
     os::asan::poison(claim.span.start, offset);
     page.word(LIVE).set(1);
     page.word(OFFSET).set(offset as u64);

@@ -696,8 +696,7 @@ fn holes_do_not_use_up_the_mappings_that_the_system_allows() {
                 )
             };
             assert!(other != libc::MAP_FAILED);
-            println!("{count} mappings");
-            assert!(is_usable && count < 40_000);
+            assert!(is_usable && count < 40_000, "{count} mappings");
         },
     );
 }

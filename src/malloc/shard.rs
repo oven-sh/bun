@@ -2,7 +2,7 @@
 
 use core::num::NonZeroUsize;
 use core::sync::atomic::Ordering::SeqCst;
-use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64};
+use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize};
 
 use crate::arena::{self, Contents, Span};
 use crate::cell::{Link, Plain};
@@ -50,6 +50,8 @@ pub(crate) struct Shard {
     pub(crate) last_foreign: [Link<Page>; CLASSES],
     /// How many frees in a row followed the first in each of those.
     pub(crate) streaks: [AtomicU8; CLASSES],
+    /// Slices that were not resident, since `will_grow` last went through the slabs.
+    growth: AtomicUsize,
     pub(crate) pages_created: [AtomicU32; HUGE + 1],
     pub(crate) large_bytes_allocated: [AtomicU64; HUGE - SLAB_CLASSES + 1],
 }
@@ -150,9 +152,33 @@ impl Shard {
         Some(self.make_current(page, class))
     }
 
+    /// A countdown leaves out what other threads freed since it was set, so a slab can empty without anyone noticing.
+    #[inline(never)]
+    fn will_grow(&self, slices: usize) {
+        const LEAST_SLICES: usize = 16;
+        const SLABS_PER_SLICE: usize = 32;
+        let rings = (0..SLAB_CLASSES).map(|class| self.ring(List::of_slabs(class)));
+        let growth = self.growth.get() + slices;
+        self.growth.set(growth);
+        if growth >= LEAST_SLICES && growth * SLABS_PER_SLICE >= rings.clone().map(Ring::len).sum()
+        {
+            self.growth.set(0);
+            let shared = rings.flat_map(Ring::iter).filter(|it| it.has_remote.get());
+            shared.for_each(|page| self.file(page));
+        }
+    }
+
     /// The caller holds the page.
     #[inline]
-    pub(crate) fn create_page(&self, class: usize, span: Span) -> Option<&'static Page> {
+    pub(crate) fn create_page(
+        &self,
+        class: usize,
+        span: Span,
+        contents: Contents,
+    ) -> Option<&'static Page> {
+        if contents.resident == 0 {
+            self.will_grow(span.slices);
+        }
         let created = &self.pages_created[class];
         created.set(created.get().wrapping_add(1));
         Page::create(self.heap(), class, span)
@@ -189,7 +215,7 @@ impl Shard {
             // Single slices start again from the lowest addresses, where they split the fewest runs.
             me.homes[0].leave();
         }
-        let page = self.adopt(self.create_page(class, span)?);
+        let page = self.adopt(self.create_page(class, span, contents)?);
         let added = &self.cursor(class).pages_added;
         added.set(added.get().saturating_add(1));
         Some((self.make_current(page, class), contents))
@@ -242,6 +268,8 @@ impl Shard {
                 heavy_classes.set(heavy_classes.get() | (u64::from(cursor.is_heavy()) << class));
             }
             cursor.pages_added.set(0);
+            // The sample was to come after the blocks that the cursor had left.
+            self.sample_due.set(self.sample_due.get() & !(1 << class));
         }
         self.unlink(page);
         page.set_list(List::HELD);

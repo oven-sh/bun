@@ -5890,10 +5890,12 @@ JSC::EncodedJSValue JSC__JSValue__toError_(JSC::EncodedJSValue JSValue0)
 
 #pragma mark - JSC::VM
 
-// The collector scans its own frames. Their unwritten words, such as the home space of Windows x64, hold what earlier calls left there.
-static NEVER_INLINE void clearUnusedStack()
+// sanitizeStack only clears below the frames that call it, and those have slots that they never write,
+// like the argument home space on Windows x64. A cell's address left there keeps the cell alive.
+extern "C" NEVER_INLINE SUPPRESS_ASAN void Bun__zeroStackBelow()
 {
-    volatile uintptr_t words[1024];
+    // The frames down to the collector take 2.3 KB in a debug build.
+    volatile uintptr_t words[3584 / sizeof(uintptr_t)];
     for (auto& word : words)
         word = 0;
 }
@@ -5904,7 +5906,8 @@ static NEVER_INLINE void collectInClearedFrame(JSC::Heap& heap)
     heap.collectNow(JSC::Sync, JSC::CollectionScope::Full);
 }
 
-size_t JSC__VM__runGC(JSC::VM* vm, bool sync)
+// Its frame has to lie on what VM::run_gc() zeroed.
+NEVER_INLINE size_t JSC__VM__runGC(JSC::VM* vm, bool sync)
 {
     JSC::JSLockHolder lock(vm);
 
@@ -5924,7 +5927,7 @@ size_t JSC__VM__runGC(JSC::VM* vm, bool sync)
         vm->heap.completeAllJITPlans();
         vm->heap.deleteAllUnlinkedCodeBlocks(JSC::PreventCollectionAndDeleteAllCode);
         WebCore::clientData(*vm)->isForcingCollection = true;
-        clearUnusedStack();
+        Bun__zeroStackBelow();
         collectInClearedFrame(vm->heap);
         WebCore::clientData(*vm)->isForcingCollection = false;
 #if IS_MALLOC_DEBUGGING_ENABLED && OS(DARWIN)
@@ -5932,6 +5935,7 @@ size_t JSC__VM__runGC(JSC::VM* vm, bool sync)
 #endif
     } else {
         vm->heap.deleteAllUnlinkedCodeBlocks(JSC::DeleteAllCodeIfNotCollecting);
+        Bun__zeroStackBelow();
         vm->heap.collectSync(JSC::CollectionScope::Full);
     }
 

@@ -2556,7 +2556,6 @@ export function normalizeBunSnapshot(snapshot: string, optionalDir?: string) {
       // This needs to come before the other version replacements
       .replace(/Bun v[\d.]+(?:-[\w.]+)?(?:\+[\w]+)?(?:\s+\([^)]+\))?/g, "Bun v<bun-version>")
       .replaceAll(Bun.version_with_sha, "<version> (<revision>)")
-      .replaceAll(Bun.version, "<bun-version>")
       .replaceAll(Bun.revision, "<revision>")
       .trim()
   );

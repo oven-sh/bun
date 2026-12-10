@@ -23,6 +23,8 @@
 #include <JavaScriptCore/SubspaceInlines.h>
 #include <wtf/StdLibExtras.h>
 
+extern "C" void Bun__zeroStackBelow();
+
 namespace Bun {
 
 using namespace JSC;
@@ -115,6 +117,7 @@ JSC_DEFINE_HOST_FUNCTION(functionQueryObjects, (JSGlobalObject * globalObject, C
 
     MarkedArgumentBuffer objects;
     if (prototype.isObject()) {
+        Bun__zeroStackBelow();
         JSC__VM__runGC(&vm, true);
         HeapIterationScope iterationScope(vm.heap);
         vm.heap.objectSpace().forEachLiveCell(iterationScope, [&](HeapCell* cell, HeapCell::Kind kind) {

@@ -234,7 +234,8 @@ pub mod debug {
             if !self.address_map.contains_key(&m.base_address) {
                 let obj_di = Box::new(Module {
                     base_address: m.base_address,
-                    name: m.name,
+                    // SAFETY: an object with a frame on the stack is loaded.
+                    name: unsafe { m.name() }.into(),
                 });
                 self.address_map.insert(m.base_address, obj_di);
             }
@@ -314,8 +315,9 @@ pub mod debug {
 
     #[cfg(not(any(target_vendor = "apple", windows)))]
     fn lookup_module_name_dl(address: usize) -> Option<Box<[u8]>> {
-        bun_sys::elf::find_loaded_module(address)
-            .map(|m| bun_paths::basename(&m.name).to_vec().into_boxed_slice())
+        let module = bun_sys::elf::find_loaded_module(address)?;
+        // SAFETY: an object with a frame on the stack is loaded.
+        Some(bun_paths::basename(unsafe { module.name() }).into())
     }
 
     #[cfg(target_vendor = "apple")]
@@ -2615,21 +2617,19 @@ mod draft {
         "unknown"
     };
 
-    struct StackLine {
+    struct StackLine<'a> {
         address: i32,
         // None -> from bun.exe
-        object: Option<Box<[u8]>>,
-        // Box<[u8]> rather than a borrowed slice into caller's `name_bytes`,
-        // since the only caller writes into a stack buffer and the value is consumed immediately.
+        object: Option<&'a [u8]>,
     }
 
-    impl StackLine {
+    impl<'a> StackLine<'a> {
         /// `None` implies the trace is not known.
-        fn from_address(addr: usize, name_bytes: &mut [u8]) -> Option<StackLine> {
+        fn from_address(addr: usize, name_bytes: &'a mut [u8]) -> Option<StackLine<'a>> {
             if let Some(address) = crate::compiled_frames::offset_in_code(addr.saturating_sub(1)) {
                 return Some(StackLine {
                     address,
-                    object: Some(crate::compiled_frames::object_name(false)),
+                    object: Some(crate::compiled_frames::OBJECT_NAME),
                 });
             }
 
@@ -2654,8 +2654,8 @@ mod draft {
 
                     object: if name != image_path.as_slice() {
                         let basename = bun_paths::basename(name);
-                        Some(Box::<[u8]>::from(
-                            &*strings::convert_utf16_to_utf8_in_buffer(name_bytes, basename),
+                        Some(&*strings::convert_utf16_to_utf8_in_buffer(
+                            name_bytes, basename,
                         ))
                     } else {
                         None
@@ -2735,7 +2735,10 @@ mod draft {
             }
         }
 
-        fn write_encoded(self_: Option<&StackLine>, writer: &mut impl Write) -> crate::Result<()> {
+        fn write_encoded(
+            self_: Option<&StackLine<'_>>,
+            writer: &mut impl Write,
+        ) -> crate::Result<()> {
             let Some(known) = self_ else {
                 writer.write_all(b"_")?;
                 return Ok(());
@@ -2792,14 +2795,14 @@ mod draft {
 
         let mut name_bytes: [u8; 1024] = [0; 1024];
 
-        let mut names_build = true;
+        let mut name_with_build = crate::compiled_frames::object_name_with_build();
         for &addr in opts.trace {
             let mut line = StackLine::from_address(addr, &mut name_bytes);
             let is_compiled =
                 crate::compiled_frames::offset_in_code(addr.saturating_sub(1)).is_some();
-            if let Some(line) = line.as_mut().filter(|_| is_compiled && names_build) {
-                line.object = Some(crate::compiled_frames::object_name(true));
-                names_build = false;
+            let name = name_with_build.take_if(|_| is_compiled);
+            if let (Some(line), Some(name)) = (&mut line, &name) {
+                line.object = Some(name);
             }
             StackLine::write_encoded(line.as_ref(), writer)?;
         }
@@ -3015,23 +3018,8 @@ mod draft {
                 cmd_line.const_slice().as_ptr().cast(),
                 core::ptr::null(),
             ];
-            // SAFETY: fork is async-signal-safe; we're already in the crash path
-            let result = unsafe { libc::fork() };
-            match result {
-                // child
-                0 => {
-                    let _ = bun_sys::close(bun_sys::Fd::stdin());
-                    let _ = bun_sys::close(bun_sys::Fd::stdout());
-                    // SAFETY: argv is NUL-terminated array of NUL-terminated strings; environ is the
-                    // process environment block
-                    unsafe {
-                        libc::execve(argv[0], argv.as_ptr(), bun_core::c_environ());
-                    }
-                    Global::_exit(0);
-                }
-                // success and failure cases: ignore the result
-                _ => {}
-            }
+            // SAFETY: argv is a NULL-terminated array of NUL-terminated strings.
+            unsafe { bun_sys::start_process_after_crash(&argv) };
         }
     }
 

@@ -430,7 +430,7 @@ test("unresolvable hostname rejects with the resolver error", async () => {
       `const out = [];
        const report = p => p.then(
          () => "resolved",
-         ({ name, code, syscall, hostname, message }) => ({ name, code, syscall, hostname, message }),
+         ({ name, code, syscall, hostname, message, cause }) => ({ name, code, syscall, hostname, message, cause: cause.message }),
        );
        for (let i = 0; i < 3; i++) {
          out.push(await report(fetch("http://" + ${JSON.stringify(host)} + "/")));
@@ -460,7 +460,8 @@ test("unresolvable hostname rejects with the resolver error", async () => {
     code: "ENOTFOUND",
     syscall: "getaddrinfo",
     hostname,
-    message: `getaddrinfo ENOTFOUND ${hostname}`,
+    message: "fetch failed",
+    cause: `getaddrinfo ENOTFOUND ${hostname}`,
   });
   // `out` is the raw stdout if it is not JSON (the subprocess crashed), so the
   // failure diff shows what the child actually printed alongside stderr.
@@ -520,7 +521,7 @@ test("error on redirect", async () => {
     fetch(`http://localhost:${(server.address() as net.AddressInfo).port}`, {
       redirect: "error",
     }),
-  ).rejects.toThrow(/UnexpectedRedirect/);
+  ).rejects.toMatchObject({ name: "TypeError", message: "fetch failed", code: "UnexpectedRedirect" });
 });
 
 test("Receiving non-Latin1 headers", async () => {

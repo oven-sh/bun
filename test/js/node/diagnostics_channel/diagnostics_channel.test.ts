@@ -2428,7 +2428,9 @@ describe("undici:* of fetch()", () => {
     const [url, options, server] = await setUp();
     using __ = server;
     using published = recordRequests((event, { error }) => [event, error]);
-    const error = await fetch(url, options).catch(error => error);
+    const rejection = await fetch(url, options).catch(error => error);
+    // As in Node.js, fetch() wraps a network error that the channels have as it is.
+    const error = rejection.cause ?? rejection;
     expect(published.log).toEqual([
       ["request:create", undefined],
       ["client:beforeConnect", undefined],

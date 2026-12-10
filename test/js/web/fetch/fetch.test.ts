@@ -1991,14 +1991,21 @@ it("URL credentials survive a same-origin redirect whose Location leaves them ou
   ]);
 });
 
-it("connection failures reject with an errno-style code that the message starts with", async () => {
+it("connection failures reject with an errno-style code that the message of the cause starts with", async () => {
   using dead = await deadPort();
   const refused = await fetch(`http://127.0.0.1:${dead.port}/`).catch(e => e);
-  expect({ name: refused.name, code: refused.code, syscall: refused.syscall, message: refused.message }).toEqual({
+  expect({
+    name: refused.name,
+    code: refused.code,
+    syscall: refused.syscall,
+    message: refused.message,
+    cause: refused.cause.message,
+  }).toEqual({
     name: "TypeError",
     code: "ECONNREFUSED",
     syscall: "connect",
-    message: "ECONNREFUSED: Unable to connect. Is the computer able to access the url?",
+    message: "fetch failed",
+    cause: "ECONNREFUSED: Unable to connect. Is the computer able to access the url?",
   });
 
   // A name with several addresses, none of which accepts: the path Windows reports differently.
@@ -2016,10 +2023,11 @@ it("connection failures reject with an errno-style code that the message starts 
       method: "POST",
       body: "not retried",
     }).catch(e => e);
-    expect({ name: reset.name, code: reset.code, message: reset.message }).toEqual({
+    expect({ name: reset.name, code: reset.code, message: reset.message, cause: reset.cause.message }).toEqual({
       name: "TypeError",
       code: "ECONNRESET",
-      message:
+      message: "fetch failed",
+      cause:
         "ECONNRESET: The socket connection was closed unexpectedly. For more information, pass `verbose: true` in the second argument to fetch()",
     });
   } finally {
@@ -2028,9 +2036,10 @@ it("connection failures reject with an errno-style code that the message starts 
 
   using looping = Bun.serve({ port: 0, fetch: req => Response.redirect(req.url, 302) });
   const tooMany = await fetch(looping.url, { maxRedirects: 2 }).catch(e => e);
-  expect({ code: tooMany.code, message: tooMany.message }).toEqual({
+  expect({ code: tooMany.code, message: tooMany.message, cause: tooMany.cause.message }).toEqual({
     code: "TooManyRedirects",
-    message:
+    message: "fetch failed",
+    cause:
       "TooManyRedirects: The response redirected too many times. For more information, pass `verbose: true` in the second argument to fetch()",
   });
 });
@@ -2329,7 +2338,10 @@ describe("maxRedirects", () => {
   });
 
   it("rejects once the chain exceeds maxRedirects", async () => {
-    expect(fetch(`${server.url}hop/0`, { maxRedirects: 2 })).rejects.toThrow("redirected too many times");
+    await expect(fetch(`${server.url}hop/0`, { maxRedirects: 2 })).rejects.toMatchObject({
+      name: "TypeError",
+      code: "TooManyRedirects",
+    });
   });
 
   it("follows the chain when maxRedirects is large enough", async () => {

@@ -1799,7 +1799,7 @@ describe("clone() of a body that fails mid-stream", () => {
         expect(result).toEqual({
           received: sent,
           outcome: "rejected",
-          error: expect.stringContaining("The socket connection was closed unexpectedly"),
+          error: "TypeError: terminated",
         });
       } finally {
         for (const socket of accepted) socket.destroy();

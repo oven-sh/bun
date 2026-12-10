@@ -407,9 +407,22 @@ Bun's fetch implementation includes several specific error cases:
 
 - Using a request body with GET/HEAD methods throws an error (which is expected for the fetch API)
 - Using the `proxy` and `unix` options together throws an error
-- Connection failures reject with a `TypeError` whose `code` is the socket error (`ECONNREFUSED`, `ECONNRESET`, `ETIMEDOUT`, `ENOTFOUND`, ...). The message starts with the code.
-- TLS certificate validation failures when `rejectUnauthorized` is true (or undefined)
+- Network failures reject with a `TypeError`, as in Node.js (see below)
+- TLS certificate validation fails when `rejectUnauthorized` is true (or undefined). This is also a network failure
 - S3 operations may throw specific errors related to authentication or permissions
+
+When a request fails on the network, the `message` of the `TypeError` is `"fetch failed"`. When the response headers had already arrived and reading the body fails, it is `"terminated"`. What went wrong is the error's `cause`, whose `code` is the socket error (`ECONNREFUSED`, `ECONNRESET`, `ETIMEDOUT`, `ENOTFOUND`, ...), the certificate error (`DEPTH_ZERO_SELF_SIGNED_CERT`, ...) or a code of Bun's own (`TooManyRedirects`, ...). The `TypeError` has the same `code`.
+
+```ts
+try {
+  await fetch("http://localhost:1/");
+} catch (error) {
+  error.message; // "fetch failed"
+  error.code; // "ECONNREFUSED"
+  error.cause.code; // "ECONNREFUSED"
+  error.cause.message; // "ECONNREFUSED: Unable to connect. Is the computer able to access the url?"
+}
+```
 
 ### Content-Type handling
 

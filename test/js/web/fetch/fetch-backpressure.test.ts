@@ -2582,10 +2582,18 @@ describe.concurrent("fetch() receive backpressure — streaming consumer shapes"
         () => null,
         e => e,
       );
-      expect({ name: err?.name, code: err?.code, message: err?.message, partial: total < declared, foreign }).toEqual({
+      expect({
+        name: err?.name,
+        code: err?.code,
+        message: err?.message,
+        cause: err?.cause?.message,
+        partial: total < declared,
+        foreign,
+      }).toEqual({
         name: "TypeError",
         code: "ECONNRESET",
-        message:
+        message: "terminated",
+        cause:
           "ECONNRESET: The socket connection was closed unexpectedly. For more information, pass `verbose: true` in the second argument to fetch()",
         partial: true,
         foreign: 0,

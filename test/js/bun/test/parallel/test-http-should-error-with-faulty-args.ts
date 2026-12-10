@@ -31,5 +31,6 @@ try {
   expect(true).toBe("unreacheable" as any);
 } catch (err: any) {
   expect(err.code).toBe("FailedToOpenSocket");
-  expect(err.message).toBe("FailedToOpenSocket: Was there a typo in the url or port?");
+  expect(err.message).toBe("fetch failed");
+  expect(err.cause.message).toBe("FailedToOpenSocket: Was there a typo in the url or port?");
 }

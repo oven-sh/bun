@@ -4266,7 +4266,6 @@ async function main(): Promise<void> {
   for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"] as const) {
     process.on(signal, () => onExit(signal));
   }
-  // Before the first folder is made: the listener that the first folder sets forgets the list of folders that are gone.
   process.on("exit", removeTemporaryFoldersAtExit);
 
   let doRunTests = true;

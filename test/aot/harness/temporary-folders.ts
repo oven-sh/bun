@@ -3,7 +3,8 @@
 //
 // Each process lists the folders it makes in a file of its own, in `bun-test-temporary-folders` beside them. A process that
 // makes its first folder removes what the lists of dead processes name. A process that has removed all its folders takes its
-// list along when it exits.
+// list along when it exits. Where a folder is still there as the exit begins, the list stays, also when the process then removes
+// the folder: what was at work in it may still run.
 import {
   closeSync,
   existsSync,
@@ -109,7 +110,8 @@ export function ownTemporaryFolder(folder: string): string {
       removeFoldersOfDeadProcesses(lists, namespace);
       const path = join(lists, `${process.pid}-${startOf(process.pid)}-${namespace}`);
       list = { file: openSync(path, "a"), path, folders: [] };
-      if (!listsOfThisProcess.size) process.on("exit", forgetListsOfRemovedFolders);
+      // Ahead of a listener that removes the folders: see the top of the file.
+      if (!listsOfThisProcess.size) process.prependListener("exit", forgetListsOfRemovedFolders);
       listsOfThisProcess.set(lists, list);
     }
     writeSync(list.file, folder + "\n");
@@ -130,7 +132,7 @@ function forgetListsOfRemovedFolders() {
 /**
  * Removes the folders that this process has made and that are still there. Answers those that are gone, and those that are
  * left with the error of each. removeOwnFoldersWhenStopped() calls it at the exit. A program that answers signals itself, as
- * scripts/runner.node.ts does, calls it in a listener of "exit" that it sets before its first folder.
+ * scripts/runner.node.ts does, calls it in a listener of "exit".
  */
 export function removeOwnFolders() {
   const removed: string[] = [];

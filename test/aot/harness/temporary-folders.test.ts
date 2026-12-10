@@ -1,7 +1,18 @@
 import { expect, test } from "bun:test";
 import { bunEnv, bunExe, isMacOS, isWindows, nodeExe, tempDir, unprivilegedSpawnOptions } from "harness";
-import { appendFileSync, chmodSync, existsSync, readdirSync, symlinkSync, utimesSync } from "node:fs";
-import { basename, join } from "node:path";
+import {
+  appendFileSync,
+  chmodSync,
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  readdirSync,
+  rmSync,
+  symlinkSync,
+  utimesSync,
+  writeFileSync,
+} from "node:fs";
+import { basename, dirname, join } from "node:path";
 import { without } from "./capabilities";
 
 const program = (end: string) => `
@@ -186,6 +197,10 @@ test.concurrent.skipIf(isWindows || !!without("Node.js 24.2 or newer"))(
         await new Promise(() => {});
       `,
     });
+    // The runner has its list in /tmp, whatever TMPDIR says. This is disposed after the runner, which leaves the list as it
+    // ends.
+    let listsOfRunner = (): string[] => [];
+    using _ = { [Symbol.dispose]: () => listsOfRunner().forEach(list => rmSync(list, { force: true })) };
     await using runner = Bun.spawn({
       cmd: [
         nodeExe()!,
@@ -213,12 +228,58 @@ test.concurrent.skipIf(isWindows || !!without("Node.js 24.2 or newer"))(
     expect(untilItWaits).toMatch(/waits in .*buntmp-.*\n/);
     const [, folder] = /waits in (.*)\n/.exec(untilItWaits)!;
     expect(existsSync(join(folder, "node_modules"))).toBe(true);
+    listsOfRunner = () =>
+      readdirSync(listsIn(dirname(folder)))
+        .filter(name => name.startsWith(`${runner.pid}-`))
+        .map(name => join(listsIn(dirname(folder)), name))
+        .filter(list => readFileSync(list, "utf8") === `${folder}\n`);
     runner.kill("SIGTERM");
     const [said, exitCode] = await Promise.all([printed.atTheEnd(), runner.exited]);
 
     expect(said).toContain("Received SIGTERM, exiting...");
     expect(said).toContain(`Removed 1 temporary folder: ${folder}\n`);
     expect({ exitCode, folder: existsSync(folder) }).toEqual({ exitCode: 1, folder: false });
+    // The process of the file may outlive the runner and make the folder again, so the list of the runner goes on naming it.
+    expect(listsOfRunner()).toHaveLength(1);
+  },
+);
+
+// The runner of the tests starts a file before it answers a signal that came while it was busy. The signal does not reach the
+// process of that file, which may go on in its folder after the runner has removed it.
+test.concurrent.skipIf(isWindows)(
+  "a folder that comes back after its program removed it at the exit goes with the next process",
+  async () => {
+    using dir = tempDir("temporary-folders-comes-back", {});
+    const temporary = String(dir);
+
+    const program = startIn(
+      temporary,
+      `process.on("exit", () => void folders.removeOwnFolders());
+       rmSync(own("done"), { recursive: true });
+       own("under-way");`,
+    );
+    const [printed, exitCode] = await Promise.all([program.stdout.text(), program.exited]);
+    const [done, underWay] = printed.split("\n");
+    expect({
+      exitCode,
+      underWay: existsSync(underWay),
+      lists: readdirSync(listsIn(temporary)).map(name => readFileSync(join(listsIn(temporary), name), "utf8")),
+    }).toEqual({ exitCode: 0, underWay: false, lists: [`${done}\n${underWay}\n`] });
+
+    mkdirSync(underWay);
+    writeFileSync(join(underWay, "executable"), "x");
+    setListsBackBy20Minutes(temporary);
+    // The next process has removed its folder before its exit, so it takes its own list along.
+    const next = startIn(
+      temporary,
+      `process.on("exit", () => void folders.removeOwnFolders());
+       rmSync(own("first"), { recursive: true });`,
+    );
+    expect(await Promise.all([next.stdout.text(), next.exited])).toEqual([expect.stringContaining("first-"), 0]);
+    expect({ underWay: existsSync(underWay), lists: readdirSync(listsIn(temporary)) }).toEqual({
+      underWay: false,
+      lists: [],
+    });
   },
 );
 
@@ -300,8 +361,10 @@ test.skipIf(isWindows)(
       exitCode: 3,
       folders: [false, true],
     });
-    // The list names the folder that is left, for the next process.
-    expect(readdirSync(listsIn(temporary))).toHaveLength(1);
+    // The list goes on naming both, for the next process.
+    expect(readdirSync(listsIn(temporary)).map(name => readFileSync(join(listsIn(temporary), name), "utf8"))).toEqual([
+      `${gone}\n${kept}\n`,
+    ]);
   },
 );
 

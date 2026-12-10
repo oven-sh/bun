@@ -46,3 +46,30 @@ test.concurrent.each([
   expect(await run([executable, ...nameAtRunTime], String(withoutPackage))).toEqual(everywhere);
   expect(await run([executable, ...nameAtRunTime], String(withOtherPackage))).toEqual(everywhere);
 });
+
+// A package that the build leaves outside is loaded from disk where the executable runs, and so is "undici".
+test("a package left outside with --external is the one on disk, or the built-in module where there is none", async () => {
+  using dir = tempDir("aot-bare-undici-external", {
+    ...undici("on disk"),
+    "entry.cjs": `
+      const say = m => m.marker ?? (typeof m.request === "function" ? "built-in" : "unknown");
+      console.log(say(require("undici")), say(require(require.resolve("undici", { paths: [__dirname] }))));
+    `,
+  });
+  const command = [bunExe(), "build", "--compile", "--aot", "--external", "undici", "entry.cjs", "--outfile", "out"];
+  const build = await run(command, String(dir));
+  expect({ stderr: build.stderr, exitCode: build.exitCode }).toEqual({
+    stderr: expect.not.stringContaining("error:"),
+    exitCode: 0,
+  });
+
+  using withoutPackage = tempDir("aot-bare-undici-external-runs", {});
+  const executable = join(String(dir), "out");
+  expect(await run([executable], String(dir))).toEqual({ stdout: "on disk on disk\n", stderr: "", exitCode: 0 });
+  // The folder that the program gives is the project's, which has the package.
+  expect(await run([executable], String(withoutPackage))).toEqual({
+    stdout: "built-in on disk\n",
+    stderr: "",
+    exitCode: 0,
+  });
+});

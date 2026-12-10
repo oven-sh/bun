@@ -1424,7 +1424,7 @@ impl<'a> Resolver<'a> {
                 }
                 // With folders given, the executable has not been asked yet: resolve_without_symlinks() asks it from each.
                 if !looks_from_given_folders
-                    && let Some(fallback) = this.fallback_before_disk(import_path, kind)
+                    && let Some(fallback) = this.fallback_before_disk(source_dir, import_path, kind)
                 {
                     return ResultUnion::Success(Self::result_of_builtin(fallback, kind));
                 }
@@ -1632,9 +1632,15 @@ impl<'a> Resolver<'a> {
 
     /// `fallback_builtin` for a compiled program that runs no code from disk, once the executable has been asked:
     /// a package that such a program finds on disk is one that it cannot load, so the disk is not searched.
-    fn fallback_before_disk(&self, name: &[u8], kind: ast::ImportKind) -> Option<HardcodedAlias> {
+    /// A name that the build left outside (`--external`) is loaded from disk, so the disk is searched for it.
+    fn fallback_before_disk(
+        &self,
+        source_dir: &[u8],
+        name: &[u8],
+        kind: ast::ImportKind,
+    ) -> Option<HardcodedAlias> {
         let program = self.standalone_module_graph?.compiled_program()?;
-        if program.allows_code_from_disk {
+        if program.allows_code_from_disk || program.leaves_outside(source_dir, name) {
             return None;
         }
         self.fallback_builtin(name, kind)
@@ -2173,7 +2179,7 @@ impl<'a> Resolver<'a> {
 
             if let Some(custom_paths) = self.custom_dir_paths {
                 bun_core::hint::cold();
-                let stands_in = self.fallback_before_disk(import_path, kind);
+                let stands_in = self.fallback_before_disk(source_dir, import_path, kind);
                 for custom_path in custom_paths {
                     let custom_utf8 = custom_path.to_utf8();
                     // From each folder in its turn. From a folder on disk: the disk, as in an executable built without --aot, then what the executable

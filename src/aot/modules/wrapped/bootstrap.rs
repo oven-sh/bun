@@ -437,10 +437,14 @@ impl Finder<'_, '_> {
         let marks: SmallVec<[Atom; 2]> = marks.collect::<Option<_>>()?;
         let module_object = self.read_module_object(function, value, key, &marks);
         let is_own_name = bound.declared_symbol(Decl::Fn(function)).some() == Some(require);
-        let is_stable = [require, modules, cache]
-            .iter()
-            .all(|&symbol| bound.is_stable_binding(symbol) && !bound.is_visible_to_eval(symbol));
-        (is_own_name && is_stable && modules != cache).then_some(Parts {
+        let is_only_seen_here = [require, modules, cache].iter().all(|&symbol| {
+            let mut declarations = bound.symbol(symbol).decls.iter();
+            bound.is_stable_binding(symbol)
+                && !bound.is_visible_to_eval(symbol)
+                && !bound.is_named_by_export(symbol)
+                && !declarations.any(|&it| bound.is_exported_by_container(it))
+        });
+        (is_own_name && is_only_seen_here && modules != cache).then_some(Parts {
             require,
             modules,
             cache,

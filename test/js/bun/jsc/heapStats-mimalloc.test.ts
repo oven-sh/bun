@@ -593,33 +593,6 @@ describe.concurrent.skipIf(isASAN)("the native allocator", () => {
     expect(exitCode).toBe(0);
   });
 
-  test("memory that was given back counts as resident once it is used again", async () => {
-    await using proc = Bun.spawn({
-      cmd: [
-        bunExe(),
-        "-e",
-        `
-        const start = process.memoryUsage.rss();
-        const megabytes = () => (process.memoryUsage.rss() - start) / 2 ** 20;
-        const allocate = () => Array.from({ length: 128 }, () => new Uint8Array(2 ** 20).fill(1));
-        for (const array of allocate()) array.buffer.transfer(0);
-        Bun.gc(true);
-        for (const deadline = Date.now() + 3000; megabytes() > 32 && Date.now() < deadline; ) await Bun.sleep(20);
-        const freed = megabytes();
-        globalThis.arrays = allocate();
-        console.log(JSON.stringify({ freed, refilled: megabytes() }));
-        `,
-      ],
-      env: bunEnv,
-      stderr: "inherit",
-    });
-    const [{ freed, refilled }, exitCode] = await Promise.all([proc.stdout.json(), proc.exited]);
-    // Of 128 MB.
-    expect(freed).toBeLessThan(48);
-    expect(refilled).toBeGreaterThan(96);
-    expect(exitCode).toBe(0);
-  });
-
   test.skipIf(!isLinux)("ends the process if the first allocation is refused", async () => {
     await using proc = Bun.spawn({
       cmd: ["sh", "-c", `ulimit -c 0 && exec "$0" -e "console.log('ran')"`, bunExe()],

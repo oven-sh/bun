@@ -263,7 +263,7 @@ mod fork {
             .chain(heap::all().map(|it| &it.orphans.lock))
             .chain(orphans::OF_MAIN_HEAP.iter().map(|it| &it.lock))
             .chain([&profile::LOCK, &arena::GROW_LOCK, &arena::PURGE_LOCK])
-            .chain([&map::LOCK, &bitmap::LOCK, &meta::LOCK, &os::DISCARD_LOCK])
+            .chain([&map::LOCK, &bitmap::LOCK, &meta::LOCK])
     }
 
     pub(super) extern "C" fn prepare() {

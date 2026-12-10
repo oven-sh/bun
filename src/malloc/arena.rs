@@ -962,10 +962,10 @@ pub(crate) unsafe fn release(span: Span, contents: Contents) {
     stats::COMMITTED.sub(span.size());
 }
 
-/// Gives the system part of a claimed span, which is still accessible afterwards. Returns whether it holds zeros now.
+/// Gives the system part of a claimed span, which stays accessible. Returns whether it holds zeros now.
 ///
 /// # Safety
-/// The range must be whole system pages whose contents nothing needs, and that nothing accesses meanwhile.
+/// The range must be whole system pages whose contents nothing needs.
 #[expect(unsafe_code)]
 pub(crate) unsafe fn discard(start: usize, size: usize) -> bool {
     if containing(start).is_some_and(|arena| arena.is_pinned) {
@@ -973,7 +973,7 @@ pub(crate) unsafe fn discard(start: usize, size: usize) -> bool {
     }
     stats::did_purge(size);
     // SAFETY: caller contract.
-    unsafe { os::discard_unread(start, size) != os::Purged::Undefined }
+    unsafe { os::discard(start, size) != os::Purged::Undefined }
 }
 
 #[cfg(all(test, not(miri)))]

@@ -311,8 +311,6 @@ pub(crate) unsafe fn discard(start: usize, size: usize) -> Purged {
     Purged::Undefined
 }
 
-pub(crate) use discard as discard_unread;
-
 pub(crate) fn reuse(_start: usize, _size: usize) {}
 
 pub(crate) unsafe fn purge(start: usize, size: usize, decommit: bool) -> Purged {

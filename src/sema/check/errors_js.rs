@@ -34,10 +34,8 @@ pub(super) const GRAMMAR_ERRORS: [u32; 164] = [
 ];
 
 impl Checker<'_, '_> {
-    /// `IsCheckJSEnabledForFile`
     pub(super) fn is_check_js(&self, file: FileId) -> bool {
-        (self.files().module(file).facts.check_directive)
-            .unwrap_or_else(|| self.files().options.check_js == Some(true))
+        self.files().is_check_js(file)
     }
 
     /// `IsPlainJSFile`: JavaScript for which checking is neither enabled nor disabled.

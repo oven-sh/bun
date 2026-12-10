@@ -1494,6 +1494,9 @@ void willSetRequireCacheEntry(Zig::GlobalObject* globalObject, const String& key
     // `require.cache[path] = { exports: fake }`, as tests replace a CommonJS module.
     if (reloadsFilesFromDisk())
         RELEASE_AND_RETURN(scope, AOT::willReplaceRequireCacheEntry(globalObject, *module));
+    // With --obfuscate, this path is what require.resolve() and __filename give.
+    if (!AOT::mayHaveProgramCacheEntry(*module) && AOT::Image::current()->isObfuscated())
+        return;
     RELEASE_AND_RETURN(scope, AOT::willSetRequireCacheEntry(globalObject, *module, entry));
 }
 

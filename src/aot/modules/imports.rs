@@ -84,6 +84,7 @@ pub(super) struct FileImports {
     pub destructured_holders: Vec<(ExprId, (SymbolId, ModuleRef))>,
     pub patterns_of_import_calls: Vec<(PatId, ModuleRef)>,
     pub members_of_import_calls: Vec<ExprId>,
+    pub owners_behind_import_calls: Vec<(FileId, FileId)>,
     pub required_names: Vec<RequiredName>,
     pub names_searched_behind_stars: Vec<(FileId, Atom)>,
     pub replaced_variables: Vec<Sym>,

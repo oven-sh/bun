@@ -9,7 +9,6 @@ use crate::server::RangeRequest;
 use crate::webcore::jsc::{
     BuiltinName, HTTPHeaderName, JSGlobalObject, JSValue, JsError, JsRef, JsResult, StringJsc as _,
 };
-use bun_core::Output;
 use bun_core::{String as BunString, StringView, Utf8Bytes};
 use bun_http_types::Method::Method;
 
@@ -511,11 +510,7 @@ impl Response {
             let mut formatter = formatter.indented();
 
             formatter.write_indent(writer)?;
-            write!(
-                writer,
-                "{}",
-                Output::pretty_fmt::<ENABLE_ANSI_COLORS>("<r>ok<d>:<r> ")
-            )?;
+            bun_core::write_pretty!(writer, ENABLE_ANSI_COLORS, "<r>ok<d>:<r> ")?;
             formatter
                 .print_as::<_, ENABLE_ANSI_COLORS>(
                     bun_jsc::FormatAs::Boolean,
@@ -528,22 +523,14 @@ impl Response {
             writer.write_str("\n")?;
 
             formatter.write_indent(writer)?;
-            write!(
-                writer,
-                "{}",
-                Output::pretty_fmt::<ENABLE_ANSI_COLORS>("<r>url<d>:<r> \"")
-            )?;
+            bun_core::write_pretty!(writer, ENABLE_ANSI_COLORS, "<r>url<d>:<r> \"")?;
             bun_core::write_pretty!(writer, ENABLE_ANSI_COLORS, "<r><b>{}<r>", self.url.get())?;
             writer.write_str("\"")?;
             formatter.print_comma::<_, ENABLE_ANSI_COLORS>(writer)?;
             writer.write_str("\n")?;
 
             formatter.write_indent(writer)?;
-            write!(
-                writer,
-                "{}",
-                Output::pretty_fmt::<ENABLE_ANSI_COLORS>("<r>status<d>:<r> ")
-            )?;
+            bun_core::write_pretty!(writer, ENABLE_ANSI_COLORS, "<r>status<d>:<r> ")?;
             formatter
                 .print_as::<_, ENABLE_ANSI_COLORS>(
                     bun_jsc::FormatAs::Double,
@@ -556,11 +543,7 @@ impl Response {
             writer.write_str("\n")?;
 
             formatter.write_indent(writer)?;
-            write!(
-                writer,
-                "{}",
-                Output::pretty_fmt::<ENABLE_ANSI_COLORS>("<r>statusText<d>:<r> ")
-            )?;
+            bun_core::write_pretty!(writer, ENABLE_ANSI_COLORS, "<r>statusText<d>:<r> ")?;
             bun_core::write_pretty!(
                 writer,
                 ENABLE_ANSI_COLORS,
@@ -571,11 +554,7 @@ impl Response {
             writer.write_str("\n")?;
 
             formatter.write_indent(writer)?;
-            write!(
-                writer,
-                "{}",
-                Output::pretty_fmt::<ENABLE_ANSI_COLORS>("<r>headers<d>:<r> ")
-            )?;
+            bun_core::write_pretty!(writer, ENABLE_ANSI_COLORS, "<r>headers<d>:<r> ")?;
             let headers_js = self
                 .get_or_create_headers(formatter.global_this())
                 .map_err(js_err)?
@@ -592,11 +571,7 @@ impl Response {
             writer.write_str("\n")?;
 
             formatter.write_indent(writer)?;
-            write!(
-                writer,
-                "{}",
-                Output::pretty_fmt::<ENABLE_ANSI_COLORS>("<r>redirected<d>:<r> ")
-            )?;
+            bun_core::write_pretty!(writer, ENABLE_ANSI_COLORS, "<r>redirected<d>:<r> ")?;
             formatter
                 .print_as::<_, ENABLE_ANSI_COLORS>(
                     bun_jsc::FormatAs::Boolean,

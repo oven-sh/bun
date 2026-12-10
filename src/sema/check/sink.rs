@@ -404,6 +404,11 @@ impl super::Program<'_> {
         (self.global_errors.lock()).insert((diagnostic.code, args.collect()));
     }
 
+    /// True if a task has reported a diagnostic in `file` that `finish_file` hasn't taken yet.
+    pub fn has_buffered_diagnostics(&self, file: FileId) -> bool {
+        !self.sink.by_file[file.idx()].lock().is_empty()
+    }
+
     /// Takes the diagnostics the tasks have reported in `file`.
     pub(super) fn take_buffer(&self, file: FileId) -> Vec<Reported> {
         std::mem::take(&mut *self.sink.by_file[file.idx()].lock())
@@ -438,7 +443,7 @@ impl super::Program<'_> {
 
     /// `SortAndDeduplicateDiagnostics`
     pub(super) fn sort_and_deduplicate_diagnostics(&self, reported: &mut Vec<Reported>) {
-        reported.shared_sort_by(|a, b| self.compare_diagnostics(a, b));
+        reported.shared_sort_by_as_go(|a, b| self.compare_diagnostics(a, b));
         // `compactAndMergeRelatedInfos`: diagnostics that differ only in their related information
         // are merged into one that has all of it, sorted.
         reported.dedup_by(|next, first| {
@@ -448,7 +453,7 @@ impl super::Program<'_> {
                 first.subject = first.subject.or(next.subject);
                 let related = &mut first.related_information;
                 related.append(&mut next.related_information);
-                related.shared_sort_by(|a, b| self.compare_diagnostics(a, b));
+                related.shared_sort_by_as_go(|a, b| self.compare_diagnostics(a, b));
                 related.dedup_by(|next, first| equal_diagnostics(next, first));
             }
             is_same
@@ -485,6 +490,7 @@ impl Checker<'_, '_> {
 
     /// `NewDiagnosticForNode`
     #[cold]
+    #[inline(never)]
     pub(super) fn new_diagnostic(
         &mut self,
         at: (FileId, u32, u32),

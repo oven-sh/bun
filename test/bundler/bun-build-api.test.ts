@@ -1393,7 +1393,11 @@ describe("Bun.build", () => {
         plugins: [{ name: "a", setup: build => void build.onLoad({ filter: /(?!)/, namespace }, () => undefined) }],
       });
     expect((await build("@scope/a_b-1")).success).toBe(true);
-    await expect(build("$a")).rejects.toThrow('namespace can only contain letters, digits, "/", "@", "_" and "-"');
+    const { name, message } = await build("$a").catch(error => error);
+    expect({ name, message }).toEqual({
+      name: "TypeError",
+      message: 'namespace can only contain letters, digits, "/", "@", "_" and "-"',
+    });
   });
 
   // A CommonJS bundle has the file: URL of a module in place of its import.meta.url. A URL that is too long for a

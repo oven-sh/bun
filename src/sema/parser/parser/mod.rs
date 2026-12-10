@@ -184,15 +184,13 @@ pub(crate) struct Checkpoint {
     comments: comments::CommentCheckpoint,
 }
 
-/// `GENERAL`: the parser can recover from errors, read JSDoc comments and read Flow when the options enable them.
-/// When it's false that code is compiled out, so parsing an error-free file doesn't pay for it.
-///
-/// `COMMENTS`: the parser finds the nodes around each comment when the options enable it. See [`comments`]. When it's
-/// false that code is compiled out, so `bun check` and `bun lint`, which don't need those nodes, don't pay for it.
+/// `GENERAL`: the parser can recover from errors, read JSDoc comments, read Flow and find the nodes around each comment
+/// (see [`comments`]) when the options enable them. When it's false that code is compiled out, so `bun check` and
+/// `bun lint` don't pay for it in a file without errors.
 // The fields are laid out as declared: small ones that most accesses touch first, where x86-64 reaches them with a
 // one-byte offset.
 #[repr(C)]
-pub(crate) struct Parser<'a, const GENERAL: bool, const COMMENTS: bool> {
+pub(crate) struct Parser<'a, const GENERAL: bool> {
     /// `ctx`
     pub(crate) context: u32,
     /// See `recovers()`.
@@ -430,7 +428,7 @@ pub(crate) fn run<'a>(
     lx.comments = std::mem::take(&mut file.comments);
     let is_compiled_javascript = options.compiles && lx.is_ecmascript;
     let is_flow = options.dialect.flow && options.is_javascript && !options.is_json;
-    let is_general = options.recovers || jsdoc.wanted != 0 || is_flow;
+    let is_general = options.recovers || jsdoc.wanted != 0 || is_flow || options.attach_comments;
 
     let Harvest {
         file: mut f,
@@ -443,21 +441,17 @@ pub(crate) fn run<'a>(
         has_plain_top_level_await,
         names_await_at_top_level,
         first_parse,
-    } = match (is_general, options.attach_comments) {
-        (true, _) => {
-            let mut parser = Parser::<true, true>::new(lx, file, stacks, declared, options, jsdoc);
+    } = match is_general {
+        true => {
+            let mut parser = Parser::<true>::new(lx, file, stacks, declared, options, jsdoc);
             parser.first_parse = scratch.first_parse.clone();
             parser
                 .not_arrows
                 .clone_from(&scratch.first_parse.not_arrows);
             parser.parse_source()
         }
-        (false, true) => {
-            Parser::<false, true>::new(lx, file, stacks, declared, options, jsdoc).parse_source()
-        }
-        (false, false) => {
-            let mut parser =
-                Parser::<false, false>::new(lx, file, stacks, declared, options, jsdoc);
+        false => {
+            let mut parser = Parser::<false>::new(lx, file, stacks, declared, options, jsdoc);
             parser.ahead = std::mem::take(&mut scratch.ahead);
             parser.parse_source()
         }
@@ -610,7 +604,7 @@ pub(crate) fn run_appended(
         lx.set_src(text.get(..expression.end as usize).unwrap_or(text));
         set_language(&mut lx, &options);
         let jsdoc = jsdoc::State::new(&options, true, 0);
-        let mut parser = Parser::<false, false>::new(lx, file, stacks, declared, options, jsdoc);
+        let mut parser = Parser::<false>::new(lx, file, stacks, declared, options, jsdoc);
         if expression.is_strict {
             parser.context |= ctx::STRICT;
         }
@@ -720,7 +714,7 @@ fn is_plain_javascript_since(file: &FileBuilder, before: &FileLens) -> bool {
             .all(|it| it.postfix_token == 0)
 }
 
-impl<'a, const GENERAL: bool, const COMMENTS: bool> Parser<'a, GENERAL, COMMENTS> {
+impl<'a, const GENERAL: bool> Parser<'a, GENERAL> {
     /// An expression that is the whole text. `None` if it has an error.
     fn appended_expression(&mut self) -> Option<ExprId> {
         self.next();
@@ -942,10 +936,14 @@ impl<'a, const GENERAL: bool, const COMMENTS: bool> Parser<'a, GENERAL, COMMENTS
             || self.token() != T::Eof && self.is_at_element(ListKind::SourceElements)
         {
             if !GENERAL
-                && !COMMENTS
                 && self.options.reads_module_statements_alone
                 && !self.is_at_module_statement()
             {
+                break;
+            }
+            if self.options.end_of_head.is_some_and(|end| self.pos() > end) {
+                self.f.rare_syntax |= rare::LEFT_OUT;
+                self.lx.stop();
                 break;
             }
             if parsed_ahead.len() == 0 && self.may_be_parsed_ahead() {
@@ -1247,7 +1245,7 @@ impl<'a, const GENERAL: bool, const COMMENTS: bool> Parser<'a, GENERAL, COMMENTS
         if self.lx.token != T::Semicolon {
             return false;
         }
-        if COMMENTS && self.lx.full_start != self.lx.start {
+        if GENERAL && self.lx.full_start != self.lx.start {
             self.record_detached_semicolon();
         }
         self.lx.next();

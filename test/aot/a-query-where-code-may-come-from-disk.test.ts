@@ -112,7 +112,7 @@ an import of code threw ResolveMessage ERR_MODULE_NOT_FOUND
     timeout,
   );
 
-  test.concurrent.skipIf(!without("a hardened build"))(
+  test.concurrent.skipIf(!without("hardened build"))(
     "an executable with --aot-allow-code-from-disk",
     async () => {
       const { dir, project, elsewhere, executable, build, printedIn } = await prepare();
@@ -144,7 +144,7 @@ an import of code module
     timeout,
   );
 
-  test.concurrent.skipIf(!without("a hardened build"))(
+  test.concurrent.skipIf(!without("hardened build"))(
     "bun run --aot with --aot-allow-code-from-disk",
     async () => {
       const { dir, project, printedIn } = await prepare();

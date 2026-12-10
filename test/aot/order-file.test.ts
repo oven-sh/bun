@@ -1,9 +1,10 @@
 import { expect } from "bun:test";
-import { bunEnv, bunExe, isLinux, tempDir } from "harness";
+import { bunEnv, bunExe, isASAN, isLinux, tempDir } from "harness";
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { canTrim, model } from "../bundler/compile-trim-features";
 import { isHardened } from "./hardened";
+import "./harness/real-executables";
 import { run as runCommand } from "./harness/run";
 import { test } from "./supported";
 import { readRemovedFeatures, sayFeaturesAreRemoved } from "./trimmed-against-whole/removed-features";
@@ -72,8 +73,8 @@ async function build(directory: string, outfile: string, order?: string, flags: 
   return { executable: join(directory, outfile), warnings };
 }
 
-async function record(directory: string, name: string) {
-  const { executable } = await build(directory, "recorder", undefined, ["--aot-record-order"]);
+async function record(directory: string, name: string, flags: string[] = []) {
+  const { executable } = await build(directory, "recorder", undefined, ["--aot-record-order", ...flags]);
   const { exitCode, stderr } = await run([executable], { BUN_AOT_ORDER_OUT: join(directory, name) });
   expect({ exitCode, stderr }).toEqual({ exitCode: 0, stderr: "" });
   return readFileSync(join(directory, name), "utf8");
@@ -95,6 +96,8 @@ function codeOfStart(path: string) {
   return { size: file.readUInt32LE(image + 76), executableSize: Number(file.readBigUInt64LE(image + 64)) };
 }
 
+// With a sanitizer a number above 270_000 stands as it is written, and the runner gives a file that runs beside two others more than that (harness/default-timeout.ts).
+const limitOfManyBuilds = isASAN ? 240_000 : 300_000;
 const isSupported = isLinux && !isHardened;
 const recorder = model.features.find(({ name }) => name === "OrderRecorder")!.index;
 
@@ -203,9 +206,14 @@ if (process.argv[2] === "stay") setInterval(() => {}, 1000);
     for (const end = Date.now() + 120_000; !listsFirst() && stays.exitCode === null && Date.now() < end;)
       await Bun.sleep(10);
     expect({ listsFirst: listsFirst(), exitCode: stays.exitCode }).toEqual({ listsFirst: true, exitCode: null });
-    stays.kill("SIGKILL");
-    expect(await stays.stdout.text()).toBe("8\n");
+    // The file lists `first` once it has started, which is before the program prints.
+    let stdout = "";
+    for await (const chunk of stays.stdout.pipeThrough(new TextDecoderStream())) {
+      stdout += chunk;
+      if (stdout.includes("\n")) stays.kill("SIGKILL");
+    }
     await stays.exited;
+    expect({ stdout, signalCode: stays.signalCode }).toEqual({ stdout: "8\n", signalCode: "SIGKILL" });
     expect(readFileSync(written, "utf8")).toContain(" first\n");
     const missing = await run([executable], { BUN_AOT_ORDER_OUT: join(String(dir), "missing", "file") });
     expect(missing).toEqual({ stdout: "8\n", stderr: expect.stringContaining("nothing is recorded"), exitCode: 0 });
@@ -274,7 +282,7 @@ test.skipIf(!isSupported)(
     expect(sizes[0]).toBeGreaterThan(0);
     expect(sizes).toEqual(sizes.map(() => sizes[0]));
   },
-  300_000,
+  limitOfManyBuilds,
 );
 
 test.skipIf(!isSupported)(
@@ -340,7 +348,7 @@ console.log(sum);
     const found = Object.keys(places).map(name => [name, [...names].filter(each => each.slice(0, -1) === name).length]);
     expect({ found, before }).toEqual({ found: Object.keys(places).map(name => [name, 8]), before: after });
   },
-  300_000,
+  limitOfManyBuilds,
 );
 
 test.skipIf(!isSupported)(
@@ -398,7 +406,7 @@ test.skipIf(!isSupported)(
     const alone = bytesOf((await build(String(dir), "program", "a.order")).executable);
     expect(bytesOf((await build(String(dir), "program", "a.order,a.order")).executable)).toBe(alone);
   },
-  300_000,
+  limitOfManyBuilds,
 );
 
 test.skipIf(!isSupported)(
@@ -419,7 +427,7 @@ test.skipIf(!isSupported)(
         .filter(line => line.startsWith("F "));
     expect(linesOf("first").length).toBe(linesOf("second").length);
   },
-  300_000,
+  limitOfManyBuilds,
 );
 
 test.skipIf(!isSupported)(
@@ -433,7 +441,58 @@ test.skipIf(!isSupported)(
     expect(await run([plain.executable])).toEqual(expected);
     expect(codeOfStart(plain.executable).size).toBeGreaterThan(0);
   },
-  300_000,
+  limitOfManyBuilds,
+);
+
+test.skipIf(!isSupported)(
+  "what a build with --minify recorded places what a build without it recorded, with --obfuscate too",
+  async () => {
+    using dir = tempDir("aot-order-file-minified", { "program.ts": program, "helper.ts": helper });
+    await record(String(dir), "plain");
+    await record(String(dir), "minified", ["--minify"]);
+    const namesIn = (order: string) =>
+      readFileSync(join(String(dir), order), "utf8")
+        .split("\n")
+        .filter(line => line.startsWith("F "))
+        .map(line => line.split(" ").at(-1));
+    expect(namesIn("plain")).toContain("work");
+    expect(namesIn("minified")).not.toContain("work");
+    for (const flags of [["--minify"], ["--minify", "--obfuscate"]]) {
+      const start = async (order: string) =>
+        codeOfStart((await build(String(dir), "program", order, flags)).executable).size;
+      const plain = await start("plain");
+      expect({ flags, minified: await start("minified") }).toEqual({ flags, minified: plain });
+    }
+  },
+  limitOfManyBuilds,
+);
+
+test.skipIf(!isSupported)(
+  "what the plain build recorded places the private methods of a build with --obfuscate",
+  async () => {
+    using dir = tempDir("aot-order-file-private", {
+      "program.ts": `import { Database } from "bun:sqlite";
+class First {
+  // A method of bun:sqlite has this name too, and keeps it.
+  #get = new Database(":memory:").query("select 1").get();
+  #alike(text: string) { return text.padEnd(9, "a").toUpperCase(); }
+  #unique(text: string) { return text.split("").reverse().join(); }
+  run() { return [this.#alike, this.#unique].map(step => step(process.argv[0] + this.#get)); }
+}
+class Second {
+  #alike(text: string) { return text.padStart(9, "b").toLowerCase(); }
+  run() { return [this.#alike].map(step => step(process.argv[0])); }
+}
+console.log(new First().run(), new Second().run());
+`,
+    });
+    await record(String(dir), "plain");
+    await record(String(dir), "obfuscated", ["--obfuscate"]);
+    const start = async (order: string) =>
+      codeOfStart((await build(String(dir), "program", order, ["--obfuscate"])).executable).size;
+    expect(await start("plain")).toBe(await start("obfuscated"));
+  },
+  limitOfManyBuilds,
 );
 
 test.skipIf(!isSupported)(
@@ -454,7 +513,7 @@ if (!success) process.exit(1);
     expect((await run([outfile], { BUN_AOT_ORDER_OUT: order })).exitCode).toBe(0);
     expect(readFileSync(order, "utf8")).toStartWith("aot-order v1\n");
   },
-  300_000,
+  limitOfManyBuilds,
 );
 
 test.skipIf(!isSupported)(
@@ -490,5 +549,5 @@ test.skipIf(!isSupported || !canTrim)(
     expect(readRemovedFeatures(plain.executable)).toContain(recorder);
     expect(readRemovedFeatures(recording.executable)).not.toContain(recorder);
   },
-  300_000,
+  limitOfManyBuilds,
 );

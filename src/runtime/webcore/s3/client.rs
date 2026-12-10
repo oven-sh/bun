@@ -44,7 +44,7 @@ use crate::generated_bindgen::s3_upload_stream::{
 };
 use crate::webcore::ByteStream;
 use crate::webcore::ReadableStream;
-use crate::webcore::readable_stream::Source as ReadableStreamPtr;
+use crate::webcore::readable_stream::Source as ReadableStreamSource;
 use crate::webcore::readable_stream::Strong as ReadableStreamStrong;
 use crate::webcore::s3::multipart::{NetworkSink, NetworkSinkWrapperRef, Owed, Target};
 use crate::webcore::sink::{JSSink, ReadableSinkController};
@@ -334,7 +334,7 @@ pub(crate) fn list_objects(
             ..Default::default()
         },
     );
-    task.async_http_id = http.async_http_id;
+    task.async_http_id = http.client.async_http_id;
 
     // queue http request
     bun_http::http_thread::init(&Default::default());
@@ -431,7 +431,7 @@ pub(crate) fn on_reject_upload_stream(
     context: Option<RefPtr<NetworkSink>>,
 ) {
     if let Some(sink) = context {
-        NetworkSink::on_pump_rejected(&sink, err.to_js());
+        sink.on_pump_rejected(err.to_js());
     }
 }
 
@@ -461,15 +461,7 @@ pub(crate) fn upload_stream(
         )
         .to_js());
     }
-    if let ReadableStreamPtr::Invalid = readable_stream.ptr {
-        return Ok(bun_jsc::JSPromise::rejected_promise(
-            cx.global(),
-            cx.global()
-                .create_error_instance(format_args!("ReadableStream is invalid")),
-        )
-        .to_js());
-    }
-    if let Some(stream) = readable_stream.ptr.bytes()
+    if let ReadableStreamSource::Bytes(stream) = readable_stream.source().get()
         && let Some(err) = stream.take_pending_error()
     {
         let js_err = err.to_js(cx.global());
@@ -500,18 +492,18 @@ pub(crate) fn upload_stream(
     // Native ByteStream fast-path: wire the source/sink handles directly so
     // bytes flow via `ByteStream::on_data` → `SinkHandle::write` without the JS
     // `readStreamIntoSink` pump.
-    if let Some(byte_stream) = readable_stream.ptr.bytes() {
-        if byte_stream.sink.get().is_none() {
-            sink.source.set(SourceHandle::ByteStream(byte_stream));
+    if let ReadableStreamSource::Bytes(byte_stream) = readable_stream.source().get() {
+        if byte_stream.sink.get().is_none() && readable_stream.try_lock_native(cx.global()) {
+            let source = bun_ptr::BackRef::new(byte_stream);
+            sink.source.set(SourceHandle::ByteStream(source));
             let sink_handle = crate::webcore::SinkHandle::S3Upload(bun_ptr::BackRef::new(&sink));
             byte_stream.sink.set(sink_handle);
             byte_stream.sink_paused.set(false);
-            readable_stream.lock_native(cx.global());
             byte_stream.signal_consumer_attached();
 
             if let Some(err) = byte_stream.take_pending_error() {
                 byte_stream.detach_sink(Some(&err));
-                NetworkSink::on_pump_rejected(&sink, err.to_js(cx.global()));
+                sink.on_pump_rejected(err.to_js(cx.global()));
                 return Ok(end_promise_value);
             }
 
@@ -537,16 +529,16 @@ pub(crate) fn upload_stream(
     // The controller cell is installed into `sink.source` by `assign_to_stream`.
     let pump = ReadableSinkController::assign_to_stream(
         cx.global(),
-        readable_stream.value,
+        readable_stream.value(),
         sink.as_non_null(),
     );
     if let Some(err) = pump.to_error() {
-        NetworkSink::on_pump_rejected(&sink, err);
+        sink.on_pump_rejected(err);
         return Ok(end_promise_value);
     }
     let Some(promise) = pump.as_any_promise() else {
         if pump.is_termination_exception() {
-            NetworkSink::on_pump_terminated(&sink);
+            sink.on_pump_terminated();
         } else {
             // A direct stream closed inside `pull()`.
             sink.finish_input();
@@ -565,7 +557,7 @@ pub(crate) fn upload_stream(
         bun_jsc::js_promise::Status::Fulfilled => sink.on_pump_done(),
         bun_jsc::js_promise::Status::Rejected => {
             promise.set_handled(cx.global().vm());
-            NetworkSink::on_pump_rejected(&sink, promise.result(cx.global().vm()));
+            sink.on_pump_rejected(promise.result(cx.global().vm()));
         }
     }
     Ok(end_promise_value)
@@ -632,32 +624,29 @@ fn download_stream(
 
     let headers = result.headers(range.as_deref(), None);
     let owned_proxy = s3_simple_request::resolve_proxy(None, &result.url);
-    let task_ptr = bun_core::heap::into_raw(S3HttpDownloadStreamingTask::new(
-        S3HttpDownloadStreamingTask {
-            sign_result: result,
-            proxy_url: owned_proxy,
-            wrapper,
-            headers,
-            http_ticket: None,
-            has_schedule_callback: core::sync::atomic::AtomicBool::new(false),
-            signal_store: Default::default(),
-            poll_ref: JsKeepAlive::active(),
-            mutex: Default::default(),
-            request_error: None,
-            reported_response_buffer: MutableString::default(),
-            // `State::default()` sets
-            // `has_more = true` (bit 48). Passing 0 here would start the task with
-            // `has_more == false`, tripping the `assert(state.has_more)` in
-            // `process_http_callback` on the very first HTTP-thread callback.
-            state: core::sync::atomic::AtomicU64::new(
-                crate::webcore::s3::download_stream::State::default().0,
-            ),
-            concurrent_task: Default::default(),
-            async_http_id: 0,
-            abort_handle: bun_jsc::AbortHandle::for_owner::<S3HttpDownloadStreamingTask>(),
-        },
-    ));
-    // SAFETY: just allocated, non-null, and `task` is not used once `task_ptr` is dereferenced.
+    let owner = AliasableBox::new(S3HttpDownloadStreamingTask {
+        sign_result: result,
+        proxy_url: owned_proxy,
+        wrapper,
+        headers,
+        http_ticket: None,
+        self_box: None,
+        signal_store: Default::default(),
+        poll_ref: JsKeepAlive::active(),
+        mutex: Default::default(),
+        request_error: None,
+        reported_response_buffer: MutableString::default(),
+        is_out_of_memory: false,
+        // Not 0: `has_more` starts out true.
+        state: core::sync::atomic::AtomicU64::new(
+            crate::webcore::s3::download_stream::State::default().0,
+        ),
+        concurrent_task: Default::default(),
+        async_http_id: 0,
+        abort_handle: bun_jsc::AbortHandle::for_owner::<S3HttpDownloadStreamingTask>(),
+    });
+    let task_ptr = owner.as_ptr();
+    // SAFETY: just allocated, `owner` is not dereferenced, and `task` is not used once `task_ptr` is.
     // `'static`: `url`, `headers_buf` and `http_proxy` borrow heap buffers that `*task` owns and
     // never writes again, for the HTTP thread. They remain valid until `task` is dropped in
     // `S3HttpDownloadStreamingTask::on_response`. See `execute_simple_s3_request`.
@@ -697,8 +686,9 @@ fn download_stream(
             ..Default::default()
         },
     );
-    task.async_http_id = http.async_http_id;
+    task.async_http_id = http.client.async_http_id;
     task.wrapper.task.set(task_ptr);
+    task.self_box = Some(owner);
     // enable streaming
     http.enable_response_body_streaming();
     // queue http request
@@ -720,10 +710,18 @@ pub struct S3DownloadStreamWrapper {
 }
 
 impl S3DownloadStreamWrapper {
+    const OUT_OF_MEMORY: Error::S3Error<'static> = Error::S3Error {
+        code: b"OutOfMemory",
+        message: b"Out of memory",
+    };
+
     pub(crate) fn on_error(&self, err: &Error::S3Error) {
-        let Some(bytes) = self.stream.take() else {
-            return;
-        };
+        if let Some(bytes) = self.stream.take() {
+            self.fail(&bytes, err);
+        }
+    }
+
+    fn fail(&self, bytes: &crate::webcore::byte_stream::Source, err: &Error::S3Error) {
         bytes.on_data(crate::webcore::streams::StreamResult::Err(
             crate::webcore::streams::StreamError::JSValue(bun_jsc::strong::Optional::create(
                 s3_error_to_js(err, &self.global, Some(&self.path)),
@@ -737,9 +735,11 @@ impl S3DownloadStreamWrapper {
             let Some(bytes) = self.stream.bytes() else {
                 return;
             };
-            bytes.on_data(crate::webcore::streams::StreamResult::Temporary(
-                chunk.list.as_slice(),
-            ));
+            let chunk = crate::webcore::streams::StreamResult::Temporary(chunk.list.as_slice());
+            if bytes.try_on_data(chunk).is_err() {
+                self.on_stream_cancelled();
+                return self.fail(&bytes, &Self::OUT_OF_MEMORY);
+            }
             // `on_data` can cancel us, which releases the hold.
             if self.stream.is_held() {
                 self.after_chunk_delivered(&bytes);
@@ -749,9 +749,10 @@ impl S3DownloadStreamWrapper {
         let Some(bytes) = self.stream.take() else {
             return;
         };
-        bytes.on_data(crate::webcore::streams::StreamResult::TemporaryAndDone(
-            chunk.list.as_slice(),
-        ));
+        let chunk = crate::webcore::streams::StreamResult::TemporaryAndDone(chunk.list.as_slice());
+        if bytes.try_on_data(chunk).is_err() {
+            self.fail(&bytes, &Self::OUT_OF_MEMORY);
+        }
     }
 
     /// The other half of this rule is in `S3HttpDownloadStreamingTask::process_http_callback`
@@ -846,10 +847,7 @@ pub(crate) fn readable_stream(
     // store as `'static` for the heap-allocated wrapper.
     let global_static = GlobalRef::from(cx.global());
 
-    let reader = RefPtr::new(crate::webcore::byte_stream::Source {
-        global_this: Cell::new(Some(bun_ptr::BackRef::new(cx.global()))),
-        ..Default::default()
-    });
+    let reader = crate::webcore::byte_stream::Source::new(cx.global(), Default::default());
     let reader = crate::webcore::byte_stream::Source::wrap(reader, cx);
     let readable_value = ReadableStream::from_native(cx.global(), reader.to_js())?;
 
@@ -859,8 +857,7 @@ pub(crate) fn readable_stream(
         global: global_static,
         task: Cell::new(core::ptr::null_mut()),
     });
-    // SAFETY: `reader` is the live source made above.
-    unsafe { wrapper.stream.hold(reader.as_ptr().cast()) };
+    wrapper.stream.hold(&reader);
 
     reader
         .producer

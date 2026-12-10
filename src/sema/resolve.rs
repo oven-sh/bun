@@ -10,8 +10,6 @@ use bstr::ByteSlice;
 use bun_core::strings;
 use bun_paths::fs::Path;
 use bun_paths::path_buffer_pool;
-use bun_paths::platform::Posix;
-use bun_paths::resolve_path::{dirname, slashes_to_posix_in_place, windows_volume_name_len};
 use smallvec::{SmallVec, smallvec};
 use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
@@ -164,6 +162,17 @@ pub trait Host: Sync {
         atoms: &crate::atom::Interner<'s>,
         options: ParseOptions,
     ) -> crate::hir::File<'s>;
+    /// `parse` up to the last statement that can name another file or declare something global.
+    fn parse_head<'s>(
+        &self,
+        _arena: &'s crate::session::Arena,
+        _path: &[u8],
+        _text: &[u8],
+        _atoms: &crate::atom::Interner<'s>,
+        _options: ParseOptions,
+    ) -> Option<crate::hir::File<'s>> {
+        None
+    }
     /// `parse` for a caller that reads the top level of the file alone: a function may have an empty body in the place of its own.
     fn parse_top_level<'s>(
         &self,
@@ -237,8 +246,8 @@ pub trait Host: Sync {
             work(index);
         }
     }
-    /// Called once a program is loaded. `parse` isn't called again before the program is checked,
-    /// so whatever the threads retain for the next file can be freed. Called outside `parallel`.
+    /// Called once a program is loaded. Only the check of a large program calls `parse` again, so whatever the threads
+    /// retain for the next file can be freed. Called outside `parallel`.
     fn loaded(&self) {}
     /// The number of threads `parallel` uses.
     fn threads(&self) -> usize {
@@ -793,6 +802,8 @@ pub struct Options {
     /// Root files that nothing outside them can see unless it names them. They keep their numbers and are read when a file
     /// names them.
     pub roots_read_when_named: FxHashSet<Vec<u8>>,
+    /// Whoever checks a leaf calls `Files::parse_leaf` first, if it `awaits_parse`.
+    pub parses_leaves_when_checked: bool,
     /// A root file, a script, whose global declarations and ambient modules count only where no other file declares the name.
     pub declarations_of_last_resort: Vec<u8>,
     /// Where `/// <reference types>` and an entry of `types` are looked up that are found nowhere else. It is none of `typeRoots`.
@@ -892,6 +903,9 @@ pub struct Options {
     pub is_incremental: bool,
     /// `Build`: the program belongs to a `tsc -b` run. Set for a project with `references` and for every project it references.
     pub is_build: bool,
+    /// Set for a referenced project that's checked but not built. Errors about emitting it aren't reported, as under
+    /// `noEmit`. Unlike under `noEmit`, other projects read its declaration files.
+    pub is_only_checked: bool,
     /// `GetBuildInfoFileName`, set together with `is_build`. Any other program has `noEmit`, so nothing reads it.
     pub build_info_file_name: Vec<u8>,
     /// `noErrorTruncation`
@@ -1257,7 +1271,8 @@ impl Options {
             .unwrap_or(&JsxEmit::None);
         // `GetJSXImplicitImportBase`, for a file without pragmas.
         let import_source = word(b"jsxImportSource").filter(|source| !source.is_empty());
-        options.jsx_import_source = import_source.unwrap_or(b"react").to_vec();
+        options.jsx_import_source =
+            bun_paths::portable::from_portable_specifier(import_source.unwrap_or(b"react")).into();
         let runtime: &[u8] = match options.jsx {
             JsxEmit::ReactJsxDev => b"/jsx-dev-runtime",
             JsxEmit::ReactJsx => b"/jsx-runtime",
@@ -1430,6 +1445,7 @@ pub fn file_path<'s>(file_name: &'s [u8], is_case_sensitive: bool, arena: &'s Ar
 }
 
 /// True if two file names have the same `tspath.Path`.
+#[inline(never)]
 pub fn is_same_path(a: &[u8], b: &[u8], is_case_sensitive: bool) -> bool {
     a == b
         || !is_case_sensitive
@@ -1500,8 +1516,9 @@ pub fn ancestors(dir: &[u8]) -> impl Iterator<Item = &[u8]> {
     })
 }
 
-#[inline]
-fn parent_directory(mut path: &[u8]) -> &[u8] {
+/// The directory that `path` is in. `/` is its own.
+#[inline(never)]
+pub fn parent_directory(mut path: &[u8]) -> &[u8] {
     loop {
         match strings::last_index_of_char(path, b'/') {
             None => return b"",
@@ -1510,6 +1527,19 @@ fn parent_directory(mut path: &[u8]) -> &[u8] {
             Some(separator) => return &path[..separator],
         }
     }
+}
+
+/// The last name in `path`. Empty for `/`.
+#[inline]
+pub fn basename(path: &[u8]) -> &[u8] {
+    let path = strings::trim_right(path, b"/");
+    &path[strings::last_index_of_char(path, b'/').map_or(0, |at| at + 1)..]
+}
+
+/// `NormalizeSlashes`
+#[inline]
+pub fn normalize_slashes(path: &[u8]) -> Cow<'_, [u8]> {
+    strings::replace_char(path, b'\\', b'/')
 }
 
 #[inline]
@@ -1529,16 +1559,6 @@ fn ends_with(path: &[u8], suffix: &[u8]) -> bool {
 pub fn inside(dir: &[u8], name: &[u8]) -> Vec<u8> {
     let separator: &[u8] = if dir.last() == Some(&b'/') { b"" } else { b"/" };
     [dir, separator, name].concat()
-}
-
-/// `NormalizeSlashes`
-fn normalize_slashes(path: &[u8]) -> Cow<'_, [u8]> {
-    if !strings::contains_char(path, b'\\') {
-        return Cow::Borrowed(path);
-    }
-    let mut normalized = path.to_vec();
-    slashes_to_posix_in_place(&mut normalized);
-    Cow::Owned(normalized)
 }
 
 /// `GetEncodedRootLength`
@@ -1733,7 +1753,6 @@ fn find_plain_names(rest: &[u8]) -> Option<&[u8]> {
 
 /// `GetNormalizedAbsolutePath`. `dir` is already normalized and absolute, so it's copied as is.
 /// That leaves one pass over `rest` and one allocation.
-/// (`bun_paths::join_abs_string_buf` copies the whole path three times before it reaches a `Vec`.)
 pub fn join(dir: &[u8], rest: &[u8]) -> Vec<u8> {
     if let Some(names) = find_plain_names(rest) {
         let dir = if dir == b"/" { b"" } else { dir };
@@ -1759,7 +1778,7 @@ pub fn join(dir: &[u8], rest: &[u8]) -> Vec<u8> {
             [b'/', b'\\', b'\\', ..] => &rest[1..],
             _ => rest,
         };
-        let (share, after) = native.split_at(windows_volume_name_len(native).0);
+        let (share, after) = native.split_at(bun_paths::volume(native).len());
         if !share.is_empty() {
             let names = strings::split_any(share, b"/\\").filter(|name| !name.is_empty());
             for (i, name) in names.enumerate() {
@@ -1843,7 +1862,7 @@ fn normalized_url(rest: &[u8]) -> Option<Vec<u8>> {
 }
 
 /// `HasTrailingDirectorySeparator`
-fn has_trailing_directory_separator(path: &[u8]) -> bool {
+pub(crate) fn has_trailing_directory_separator(path: &[u8]) -> bool {
     matches!(path.last(), Some(b'/' | b'\\'))
 }
 
@@ -2524,6 +2543,18 @@ pub fn get_declaration_file_extension(path: &[u8]) -> &[u8] {
     }
 }
 
+/// Whether `importer` may load the file at `path` by a `name` that it makes when it runs. Code of an installed package may load only files of its own package by their paths.
+pub fn may_load_computed(importer: &[u8], name: &[u8], path: &[u8]) -> bool {
+    let is_path = is_relative(name) || root_length(name) != 0 || name.starts_with(b"file:");
+    let find_end_of_package = |path: &[u8]| node_module_path_parts(path).map(|parts| parts.2);
+    match find_end_of_package(importer) {
+        Some(end) if is_path => {
+            find_end_of_package(path) == Some(end) && path[..end] == importer[..end]
+        }
+        Some(_) | None => true,
+    }
+}
+
 /// `GetNodeModulePathParts`: the start of the first `/node_modules` in `path`, the index of the `/`
 /// after it, and the end of the innermost package directory. Returns `None` if `path` isn't in a
 /// package in a `node_modules`.
@@ -2604,6 +2635,7 @@ impl<'h> Resolver<'h> {
 
     /// Copies `bytes` into the calling thread's arena, where it lives as long as the resolver.
     /// Meant for what's stored after a cache miss, which costs system calls anyway.
+    #[inline(never)]
     pub fn keep(&self, bytes: &[u8]) -> &'h [u8] {
         if bytes.is_empty() {
             return &[];
@@ -4365,7 +4397,7 @@ impl<'h> Resolver<'h> {
             .iter()
             .filter(|e| strings::count_char(&e.0, b'*') == 1 || e.0.ends_with(b"/"))
             .collect();
-        keys.shared_sort_by(|a, b| compare_pattern_keys(&a.0, &b.0));
+        keys.shared_sort_by_as_go(|a, b| compare_pattern_keys(&a.0, &b.0));
         // The first matching key is used, whatever its target resolves to.
         for (key, target) in keys {
             let (subpath, is_pattern) = if let Some(matched) = match_pattern(key, name) {

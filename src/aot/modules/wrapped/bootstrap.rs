@@ -15,6 +15,7 @@ use bun_sema::hir::{
     PropKey, PropKind, Span, StmtId, StmtKind, UnOp, VarDeclId, VarKind,
 };
 use bun_sema::util::FxHashMap;
+use bun_sort::SortByNumber;
 use smallvec::SmallVec;
 
 pub(super) struct Bootstrap {
@@ -305,7 +306,9 @@ impl Finder<'_, '_> {
 
     pub(super) fn can_expose_module_object(&self, candidate: usize) -> bool {
         let callback = self.candidates[candidate].module.callback;
-        let Some(module_object) = self.bootstrap.as_ref().and_then(|it| it.module_object) else {
+        let owner = self.bootstrap.as_ref();
+        let owner = owner.filter(|it| candidate >= it.first_candidate as usize);
+        let Some(module_object) = owner.and_then(|it| it.module_object) else {
             return false;
         };
         let mut returns = self.bound.ids(self.bound.fns[callback.idx()].returns);
@@ -724,7 +727,7 @@ impl Finder<'_, '_> {
             }
         };
         let mut bodies: Vec<(u32, u32)> = candidates.iter().map(position).collect();
-        bodies.sort_unstable();
+        bodies.sort_numbers();
         bodies
     }
 
@@ -1087,7 +1090,7 @@ impl Finder<'_, '_> {
         let bodies = self.candidates[bootstrap.first_candidate as usize..].iter();
         let parameters = bodies.filter_map(|candidate| candidate.module.require_parameter);
         let mut names: Vec<SymbolId> = parameters.chain([bootstrap.require]).collect();
-        names.sort_unstable();
+        names.sort_numbers();
         names.into_boxed_slice()
     }
 

@@ -23,6 +23,8 @@ pub(crate) mod s3_client;
 pub(crate) mod s3_file;
 #[path = "webcore/S3Stat.rs"]
 pub(crate) mod s3_stat;
+#[path = "webcore/serializable.rs"]
+mod serializable;
 #[path = "webcore/TextEncoder.rs"]
 pub(crate) mod text_encoder;
 #[path = "webcore/TextEncoderStreamEncoder.rs"]
@@ -249,6 +251,13 @@ pub(crate) mod wasm_streaming;
 pub(crate) mod text_decoder;
 pub(crate) use text_decoder::TextDecoder;
 
+#[path = "webcore/URLPattern.rs"]
+pub(crate) mod url_pattern;
+pub(crate) use url_pattern::URLPattern;
+#[path = "webcore/WebSocket.rs"]
+pub(crate) mod websocket;
+pub(crate) use websocket::{WebSocket, WebSocketRef};
+
 #[path = "webcore/fetch.rs"]
 pub(crate) mod fetch;
 
@@ -312,7 +321,7 @@ pub(crate) enum PathOrFileDescriptor {
 // Held by ByteStream; dispatches write()/end() to the native sink.
 
 #[derive(Copy, Clone, Default)]
-pub enum SinkHandle {
+pub(crate) enum SinkHandle {
     #[default]
     None,
     ServerResponse(crate::server::AnyRequestContext),
@@ -320,25 +329,23 @@ pub enum SinkHandle {
     S3Upload(bun_ptr::BackRef<s3::multipart::NetworkSink>),
     FileSink(bun_ptr::BackRef<file_sink::FileSink>),
     HTMLRewriter(bun_ptr::BackRef<crate::api::html_rewriter::RewriterPipe>),
-    HttpResponse(bun_ptr::BackRef<streams::HTTPResponseSink, bun_ptr::Mut>),
-    HttpsResponse(bun_ptr::BackRef<streams::HTTPSResponseSink, bun_ptr::Mut>),
 }
 
-use bun_removable_features::{removable_body, removable_body_of_either};
+use bun_removable_features::removable_body;
 
 impl SinkHandle {
     #[inline]
-    pub fn is_none(&self) -> bool {
+    pub(crate) fn is_none(&self) -> bool {
         matches!(self, SinkHandle::None)
     }
 
     #[inline]
-    pub fn is_some(&self) -> bool {
+    pub(crate) fn is_some(&self) -> bool {
         !self.is_none()
     }
 
     /// SAFETY: every non-None variant's pointee is alive for as long as this handle is installed.
-    pub fn write(&self, data: &streams::Result<'_>) -> streams::Writable {
+    pub(crate) fn write(&self, data: &streams::Result<'_>) -> streams::Writable<'static> {
         match *self {
             SinkHandle::None => streams::Writable::Done,
             SinkHandle::ServerResponse(any) => {
@@ -346,26 +353,20 @@ impl SinkHandle {
             }
             SinkHandle::FetchRequestBody(mut p) => removable_body!(Fetch, Abort, {
                 // SAFETY: live backref; ByteStream clears sink before free.
-                unsafe { p.get_mut() }.write(data)
+                unsafe { p.get_mut() }.write(data).without_promise()
             }),
-            SinkHandle::S3Upload(p) => removable_body!(S3Client, Abort, { p.write(data) }),
-            SinkHandle::FileSink(p) => p.ref_guard().write(data),
+            SinkHandle::S3Upload(p) => {
+                removable_body!(S3Client, Abort, { p.write(data).without_promise() })
+            }
+            SinkHandle::FileSink(p) => p.ref_guard().write(data).without_promise(),
             SinkHandle::HTMLRewriter(p) => removable_body!(HtmlRewriter, Abort, { p.write(data) }),
-            SinkHandle::HttpResponse(mut p) => removable_body_of_either!(Serve, WebStreams, {
-                // SAFETY: live backref; transform detaches before the JSSink is finalized.
-                unsafe { p.get_mut() }.write(data)
-            }),
-            SinkHandle::HttpsResponse(mut p) => removable_body_of_either!(Serve, WebStreams, {
-                // SAFETY: live backref; transform detaches before the JSSink is finalized.
-                unsafe { p.get_mut() }.write(data)
-            }),
         }
     }
 
     /// Signal end-of-stream (or terminal error) to the attached sink.
     ///
     /// SAFETY: same pointee-liveness invariant as [`Self::write`].
-    pub fn end(&self, err: Option<streams::StreamError>) {
+    pub(crate) fn end(&self, err: Option<streams::StreamError>) {
         match *self {
             SinkHandle::None => {}
             SinkHandle::ServerResponse(any) => {
@@ -376,16 +377,14 @@ impl SinkHandle {
                 unsafe { p.get_mut() }.end_from_stream(err)
             }),
             SinkHandle::S3Upload(p) => removable_body!(S3Client, Abort, {
-                if let Some(sink) = p.ref_guard() {
-                    s3::multipart::NetworkSink::end_from_stream(&sink, err)
+                if let Some(sink) = p.self_ref() {
+                    sink.end_from_stream(err)
                 }
             }),
             SinkHandle::FileSink(p) => p.ref_guard().end_from_stream(err),
             SinkHandle::HTMLRewriter(p) => {
                 removable_body!(HtmlRewriter, Abort, { p.end_from_stream(err) })
             }
-            SinkHandle::HttpResponse(_) => {}
-            SinkHandle::HttpsResponse(_) => {}
         }
     }
 }
@@ -396,7 +395,7 @@ pub(crate) enum DrainResult {
     Aborted,
 }
 
-#[derive(Copy, Clone, Eq, PartialEq, core::marker::ConstParamTy)]
+#[derive(Copy, Clone, Eq, PartialEq)]
 pub(crate) enum Lifetime {
     Clone,
     Transfer,

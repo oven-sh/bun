@@ -56,7 +56,10 @@ impl ArrayBufferSink {
         Ok(JSValue::js_number(0.0))
     }
 
-    pub(crate) fn write(&mut self, data: &streams::Result<'_>) -> streams::result::Writable {
+    pub(crate) fn write(
+        &mut self,
+        data: &streams::Result<'_>,
+    ) -> streams::result::Writable<'static> {
         let len = match self.bytes.write(data.slice()) {
             Ok(len) => len,
             Err(_) => return streams::result::Writable::Err(syscall::Error::oom()),
@@ -64,7 +67,10 @@ impl ArrayBufferSink {
         streams::result::Writable::Owned(len as u64)
     }
 
-    pub(crate) fn write_latin1(&mut self, data: &streams::Result<'_>) -> streams::result::Writable {
+    pub(crate) fn write_latin1(
+        &mut self,
+        data: &streams::Result<'_>,
+    ) -> streams::result::Writable<'static> {
         let len = match self.bytes.write_latin1(data.slice()) {
             Ok(len) => len,
             Err(_) => return streams::result::Writable::Err(syscall::Error::oom()),
@@ -72,7 +78,7 @@ impl ArrayBufferSink {
         streams::result::Writable::Owned(len as u64)
     }
 
-    pub(crate) fn write_utf16(&mut self, text: &[u16]) -> streams::result::Writable {
+    pub(crate) fn write_utf16(&mut self, text: &[u16]) -> streams::result::Writable<'static> {
         let len = match self.bytes.write_utf16(text) {
             Ok(len) => len,
             Err(_) => return streams::result::Writable::Err(syscall::Error::oom()),
@@ -95,6 +101,9 @@ impl crate::webcore::sink::WrappedSink for ArrayBufferSink {
     type Wrapped = bun_ptr::AliasableBox<Self>;
     fn as_non_null(wrapped: &Self::Wrapped) -> core::ptr::NonNull<Self> {
         wrapped.as_non_null()
+    }
+    fn enter_wrapped(wrapped: &mut Self::Wrapped) -> &mut Self {
+        wrapped
     }
 }
 

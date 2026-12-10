@@ -111,6 +111,7 @@ pub struct InstructionId(pub u32);
 /// This was previously called InstructionId in the TypeScript compiler.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct EvaluationOrder(pub u32);
+bun_sort::id_key! { EvaluationOrder, |it| it.0, |number| EvaluationOrder(number); }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct DeclarationId(pub u32);
@@ -689,6 +690,7 @@ pub enum InstructionValue {
     CallExpression {
         callee: Place,
         args: HirVec<PlaceOrSpread>,
+        bun_kind: bun_ast::E::CallKind,
         loc: Option<SourceLocation>,
     },
     MethodCall {
@@ -802,6 +804,7 @@ pub enum InstructionValue {
     TaggedTemplateExpression {
         tag: Place,
         value: TemplateQuasi,
+        bun_kind: bun_ast::E::CallKind,
         loc: Option<SourceLocation>,
     },
     TemplateLiteral {

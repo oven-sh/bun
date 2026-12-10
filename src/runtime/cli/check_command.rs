@@ -9,8 +9,11 @@ use bstr::BStr;
 use bun_bundler::options::{TypeChecked, loaders_from_transform_options};
 use bun_clap as clap;
 use bun_core::{Global, Output, ZStr, env_var};
+use bun_options_types::context::ContextData;
+use bun_options_types::schema::api::TransformOptions;
+use bun_paths::Path;
 use bun_sema_driver::format::{self, Layout, Style};
-use bun_sema_driver::host::{AlreadyRead, BeforeRead, Provided};
+use bun_sema_driver::host::{AlreadyRead, BeforeRead, Provided, check_entry_point_dirs};
 use bun_sema_driver::{
     Category, CommandLine, CompilerOption, Diagnostic, FlagError, PlanOptions, Progress,
     RejectedFlag, Report, Request, ScriptKind,
@@ -149,9 +152,8 @@ fn parse(args: &[&ZStr]) -> Options {
         Global::exit(0);
     }
     if let Some(cwd) = parsed.option(b"--cwd") {
-        // The `ZBox` is a temporary so that it's freed before `exit`, which never returns.
-        let directory = super::script_or_command::directory_of_cwd(cwd);
-        let changed = bun_sys::chdir(&bun_core::ZBox::from_vec(directory));
+        // The path is a temporary so that it's freed before `exit`, which never returns.
+        let changed = bun_sys::chdir(&super::script_or_command::directory_of_cwd(cwd));
         if let bun_sys::Result::Err(err) = changed {
             Output::err(
                 err,
@@ -341,11 +343,11 @@ fn run<R>(
     );
     let first_frame = ResetEvent::default();
     std::thread::scope(|scope| {
-        let progress_thread = scope.spawn(|| {
+        let progress_thread = std::thread::Builder::new().spawn_scoped(scope, || {
             show_progress(&progress, &is_done, &style, initial_delay, &first_frame);
         });
         // Without a delay, the check starts once the line is drawn, however late its thread runs.
-        if initial_delay.is_zero() {
+        if initial_delay.is_zero() && progress_thread.is_ok() {
             first_frame.wait();
         }
         let progress = Some(&progress);
@@ -359,9 +361,11 @@ fn run<R>(
             provided,
             |report| {
                 is_done.store(true, Ordering::Release);
-                progress_thread.thread().unpark();
-                // Wait until the progress line is erased before printing anything else.
-                let _ = progress_thread.join();
+                if let Ok(progress_thread) = progress_thread {
+                    progress_thread.thread().unpark();
+                    // Wait until the progress line is erased before printing anything else.
+                    let _ = progress_thread.join();
+                }
                 then(report)
             },
         )
@@ -507,7 +511,7 @@ const HAS_TYPESCRIPT_TEST_RUNNER: bool =
     bun_core::Environment::IS_CANARY || bun_core::Environment::IS_DEBUG;
 
 impl CheckCommand {
-    pub(crate) fn exec(args: &[&ZStr]) -> ! {
+    pub(crate) fn exec(ctx: &mut ContextData, args: &[&ZStr]) -> ! {
         if HAS_TYPESCRIPT_TEST_RUNNER
             && let [first, rest @ ..] = args
             && first.as_bytes() == b"--run-typescript-tests"
@@ -516,25 +520,27 @@ impl CheckCommand {
             let passed = bun_sema_baselines::run_from_command_line(&rest);
             Global::exit(u32::from(!passed));
         }
-        Self::exec_with(&parse(args))
+        Self::exec_with(ctx, &parse(args))
     }
 
     /// `bun --check` without an entry point behaves like `bun check` without arguments. `bun` has
     /// already parsed its own arguments.
-    pub(crate) fn exec_without_arguments() -> ! {
-        Self::exec_with(&Options {
+    pub(crate) fn exec_without_arguments(ctx: &mut ContextData) -> ! {
+        let options = Options {
             command_line: CommandLine {
-                project: tsconfig_override().map(<[u8]>::to_vec),
+                project: ctx.args.tsconfig_override.as_deref().map(<[u8]>::to_vec),
                 ..Default::default()
             },
             ..Default::default()
-        })
+        };
+        Self::exec_with(ctx, &options)
     }
 
-    fn exec_with(options: &Options) -> ! {
+    fn exec_with(ctx: &mut ContextData, options: &Options) -> ! {
         if options.aot {
-            compile_check::exec(options)
+            compile_check::exec(ctx, options)
         }
+        bun_threading::thread_pool::exit_without_any_thread();
         short_run::expect_many_threads();
         let (cwd, command_line) = (working_directory(), &options.command_line);
         // The closure returns the report so that it's never dropped. The process exits instead.
@@ -631,17 +637,24 @@ impl<'a> EntryPoint<'a> {
 
 /// Type-checks `entry_points` and everything they import before they run. Returns true if there are
 /// no errors. Errors go to stderr, so stdout stays the program's.
-pub(crate) fn check_before(entry_points: &[EntryPoint], before_read: Option<BeforeRead>) -> bool {
+pub(crate) fn check_before(
+    args: &TransformOptions,
+    entry_points: &[EntryPoint],
+    before_read: Option<BeforeRead>,
+) -> bool {
     let cwd = working_directory();
     // `--loader`, `--conditions`
-    let args = bun_options_types::context::try_get().map(|ctx| &ctx.args);
-    let loaders = args.and_then(|args| args.loaders.as_ref());
-    let loaders = loaders_from_transform_options(loaders, bun_ast::Target::Bun);
+    let loaders = loaders_from_transform_options(args.loaders.as_ref(), bun_ast::Target::Bun);
     let by_extension = script_kinds_by_extension(&loaders.unwrap_or_default());
     let Some((paths, script_kinds)) = paths_to_check(&cwd, entry_points, &by_extension) else {
         return true;
     };
     let mut in_memory = (entry_points.iter()).filter_map(|it| Some((it.path, it.text?)));
+    let mut on_disk = paths.clone();
+    on_disk.retain(|path| !in_memory.clone().any(|it| it.0 == &path[..]));
+    if !on_disk.is_empty() && !can_check(&cwd, &on_disk) {
+        return false;
+    }
     let provided = Provided {
         already_read: already_read(&cwd, &mut in_memory),
         before_read,
@@ -651,9 +664,17 @@ pub(crate) fn check_before(entry_points: &[EntryPoint], before_read: Option<Befo
         paths: &paths,
         script_kinds: &script_kinds,
         script_kinds_by_extension: &by_extension,
-        conditions: args.map_or(&[][..], |args| &args.conditions[..]),
+        conditions: &args.conditions,
     };
-    check_and_report(&Paths::EntryPoints(entries), provided)
+    check_and_report(args, &Paths::EntryPoints(entries), provided)
+}
+
+fn can_check(cwd: &[u8], entry_points: &[Vec<u8>]) -> bool {
+    let log = bun_ast::Log::init();
+    let can_check = check_entry_point_dirs(cwd, entry_points, &log);
+    let _ = log.print(Output::error_writer());
+    Output::flush();
+    can_check
 }
 
 fn script_kind_of(loader: bun_ast::Loader) -> Option<ScriptKind> {
@@ -688,15 +709,13 @@ fn has_types_with(by_extension: &[(Vec<u8>, ScriptKind)], path: &[u8]) -> bool {
 /// change. This covers every file outside `node_modules`, including type-only files and
 /// configuration files. Returns `None` if there's no file watcher.
 pub(crate) fn watching(vm: &bun_jsc::virtual_machine::VirtualMachine) -> Option<BeforeRead> {
-    use bun_paths::{platform::Auto, resolve_path::join_abs_string};
     use bun_sema_driver::host::to_native;
     let watcher = std::sync::Arc::clone(vm.bun_watcher.get().as_deref()?);
     let cwd = working_directory();
     Some(Box::new(move |path| {
         if !bun_core::strings::contains(path, b"/node_modules/") {
             // The watcher keys files by their native path.
-            let _ =
-                watcher.add_file_by_path_slow(join_abs_string::<Auto>(&cwd, &[to_native(path)]));
+            let _ = watcher.add_file_by_path_slow(&Path::resolve(&[&cwd, to_native(path)]));
         }
     }))
 }
@@ -705,29 +724,28 @@ pub(crate) fn watching(vm: &bun_jsc::virtual_machine::VirtualMachine) -> Option<
 /// may start with a byte order mark.
 fn already_read(cwd: &[u8], sources: &mut dyn Iterator<Item = (&[u8], &[u8])>) -> AlreadyRead {
     use bun_core::strings::without_utf8_bom;
-    use bun_paths::{platform::Auto, resolve_path::join_abs_string};
+    use bun_sema_driver::host::{from_native, is_below_backslash};
     sources
-        .map(|(path, text)| {
-            let path = join_abs_string::<Auto>(cwd, &[path]);
-            let text = without_utf8_bom(text).to_vec();
-            (bun_sema_driver::host::from_native(path), text)
-        })
+        .map(|(path, text)| (Path::resolve(&[cwd, path]), text))
+        // The checker would take `a\b/c.ts` for `a/b/c.ts`.
+        .filter(|(path, _)| !is_below_backslash(path) || !bun_sys::exists_z(path))
+        .map(|(path, text)| (from_native(&path), without_utf8_bom(text).to_vec()))
         .collect()
 }
 
 /// `BundleOptions::type_check` for `bun build --check`.
-pub(crate) fn check_for_build_command(checked: TypeChecked, log: &mut bun_ast::Log) -> bool {
+pub(crate) fn check_for_build_command(checked: TypeChecked, log: &bun_ast::Log) -> bool {
     check_for_build(checked, log, true)
 }
 
 /// `BundleOptions::type_check` for `Bun.build({ check: true })`. Prints nothing.
-pub(crate) fn check_for_bun_build(checked: TypeChecked, log: &mut bun_ast::Log) -> bool {
+pub(crate) fn check_for_bun_build(checked: TypeChecked, log: &bun_ast::Log) -> bool {
     check_for_build(checked, log, false)
 }
 
 /// Doesn't reread the bundle's files (`sources`). Adds the errors to `log`, which the build reports
 /// like its own. Runs on the bundler's thread.
-fn check_for_build(checked: TypeChecked, log: &mut bun_ast::Log, shows_progress: bool) -> bool {
+fn check_for_build(checked: TypeChecked, log: &bun_ast::Log, shows_progress: bool) -> bool {
     let TypeChecked {
         cwd,
         tsconfig,
@@ -761,6 +779,9 @@ fn check_for_build(checked: TypeChecked, log: &mut bun_ast::Log, shows_progress:
     if paths.is_empty() {
         return true;
     }
+    if !check_entry_point_dirs(cwd, &paths, log) {
+        return false;
+    }
     let paths = Paths::EntryPoints(Entries {
         paths: &paths,
         script_kinds: &script_kinds,
@@ -779,8 +800,8 @@ fn check_for_build(checked: TypeChecked, log: &mut bun_ast::Log, shows_progress:
             Category::Suggestion | Category::Message => continue,
         };
         match kind {
-            bun_ast::Kind::Err => log.errors += 1,
-            _ => log.warnings += 1,
+            bun_ast::Kind::Err => log.errors.update(|n| n + 1),
+            _ => log.warnings.update(|n| n + 1),
         }
         log.add_msg(bun_ast::Msg {
             kind,
@@ -891,9 +912,8 @@ fn pages_of(cwd: &[u8], page: &[u8]) -> Vec<Vec<u8>> {
         }
     }
     pages.retain(|page| {
-        let page =
-            bun_paths::resolve_path::join_abs_string::<bun_paths::platform::Auto>(cwd, &[page]);
-        !bun_core::strings::contains(page, bun_paths::NODE_MODULES_NEEDLE)
+        let page = Path::resolve(&[cwd, page]);
+        !bun_core::strings::contains(&page, bun_paths::NODE_MODULES_NEEDLE)
     });
     pages
 }
@@ -901,55 +921,58 @@ fn pages_of(cwd: &[u8], page: &[u8]) -> Vec<Vec<u8>> {
 /// Absolute paths of the local files that the HTML entry point `page` imports, found with the
 /// bundler's HTML scanner. Empty if the page can't be read or parsed. The bundler reports that.
 fn imports_of_page(cwd: &[u8], page: &[u8]) -> Vec<Vec<u8>> {
-    use bun_paths::{platform::Auto, resolve_path};
-    let page = resolve_path::join_abs_string::<Auto>(cwd, &[page]).to_vec();
+    let page = Path::resolve(&[cwd, page]);
     let Ok(contents) = bun_sys::File::read_from(bun_core::Fd::cwd(), &page) else {
         return Vec::new();
     };
     let source = bun_ast::Source::init_path_string(&page[..], &contents[..]);
-    let mut log = bun_ast::Log::init();
+    let log = bun_ast::Log::init();
     // The scanner resolves `/src/main.tsx` against `FileSystem`'s top-level directory, which
     // `bun ./index.html` hasn't initialized yet.
     if bun_resolver::fs::FileSystem::init(None).is_err() {
         return Vec::new();
     }
-    let records = bun_bundler::html_scanner::scan_import_records(&mut log, &source);
-    let directory = resolve_path::dirname::<Auto>(&page);
+    let records = bun_bundler::html_scanner::scan_import_records(&log, &source);
+    let directory = bun_paths::dirname_or_root(&page);
     let is_url = |path: &[u8]| path.starts_with(b"//") || bun_core::strings::contains(path, b"://");
     (records.unwrap_or_default().iter())
         .map(|record| record.path.text())
         .filter(|path| !is_url(path))
-        .map(|path| resolve_path::join_abs_string::<Auto>(directory, &[path]).to_vec())
+        .map(|path| Path::resolve(&[directory, path]).to_vec())
         .collect()
 }
 
 /// Type-checks the project containing the working directory, like `bun check`, before running one
 /// of its scripts or `bun bake`'s app. For `before_read`, see `watching`.
 #[inline(never)]
-pub(crate) fn check_project_before(before_read: Option<BeforeRead>) -> bool {
+pub(crate) fn check_project_before(
+    args: &TransformOptions,
+    before_read: Option<BeforeRead>,
+) -> bool {
     bun_removable_features::removable_definition!(Check, check_project_before);
     let provided = Provided {
         before_read,
         ..Default::default()
     };
-    check_and_report(&Paths::EntryPoints(Entries::default()), provided)
-}
-
-/// `bun`'s `--tsconfig-override`. The runtime resolves with this tsconfig instead of any other.
-fn tsconfig_override() -> Option<&'static [u8]> {
-    bun_options_types::context::try_get()?
-        .args
-        .tsconfig_override
-        .as_deref()
+    can_check(&working_directory(), &[])
+        && check_and_report(args, &Paths::EntryPoints(Entries::default()), provided)
 }
 
 /// Returns true if there are no errors.
 #[inline(never)]
-fn check_and_report(paths: &Paths, provided: Provided) -> bool {
+fn check_and_report(args: &TransformOptions, paths: &Paths, provided: Provided) -> bool {
     bun_removable_features::removable_definition!(Check, check_and_report);
     let cwd = working_directory();
     let then = |report| report;
-    let report = run(&cwd, tsconfig_override(), paths, &[], 0, provided, then);
+    let report = run(
+        &cwd,
+        args.tsconfig_override.as_deref(),
+        paths,
+        &[],
+        0,
+        provided,
+        then,
+    );
     if report.diagnostics.is_empty() && report.incomplete.is_empty() {
         return report.is_ok();
     }

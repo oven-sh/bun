@@ -2,7 +2,8 @@
 
 //! Implements building a Bake application to production
 
-use bun_paths::strings;
+use bun_core::strings;
+use bun_paths::Path;
 use core::cell::UnsafeCell;
 use core::ptr::NonNull;
 use std::io::Write as _;
@@ -30,7 +31,6 @@ use bun_jsc::{
     self as jsc, AnyPromise, JSGlobalObject, JSModuleLoader, JSPromise, JSValue, JsResult,
     StringJsc as _,
 };
-use bun_paths::resolve_path::{self, platform};
 use bun_resolver as resolver;
 
 use crate::cli::command::{Context, HotReload};
@@ -125,6 +125,7 @@ pub(crate) fn build_command(ctx: Context) -> crate::Result<()> {
         b.options.install = install_ptr;
         b.resolver.opts.install = install_ptr;
         b.resolver.opts.global_cache = ctx.debug.global_cache;
+        b.resolver.package_manager_log = Some(ctx.log);
         let offline = ctx
             .debug
             .offline_mode_setting
@@ -171,9 +172,7 @@ pub(crate) fn build_command(ctx: Context) -> crate::Result<()> {
     if vm.transpiler.with_mut(|t| t.configure_defines()).is_err() {
         fail_with_build_error(vm);
     }
-    // `vm.log` was set from `ctx.log` above (non-null, process-lifetime);
-    // `log_mut()` is the safe accessor encapsulating the NonNull deref.
-    bun_http::async_http::load_env(vm.log_mut().unwrap(), vm.env_loader());
+    bun_http::async_http::load_env(vm.log, vm.env_loader());
     vm.load_extra_env();
     vm.is_main_thread.set(true);
     jsc::virtual_machine::IS_MAIN_THREAD_VM.set(true);
@@ -208,11 +207,7 @@ pub(crate) fn build_command(ctx: Context) -> crate::Result<()> {
 #[cold]
 #[inline(never)]
 fn fail_with_build_error(vm: &VirtualMachine) -> ! {
-    // `vm.log` is the process-lifetime ctx.log set in build_command;
-    // `log_ref()` is the safe accessor encapsulating the NonNull deref.
-    if let Some(log) = vm.log_ref() {
-        let _ = log.print(Output::error_writer());
-    }
+    let _ = vm.log.print(Output::error_writer());
     Global::exit(1);
 }
 
@@ -228,13 +223,7 @@ fn write_sourcemap_to_disk(
     let source_map_index = file.source_map_index;
     debug_assert!(bundled_outputs[source_map_index as usize].output_kind == OutputKind::Sourcemap);
 
-    let without_prefix = if strings::has_prefix(&file.dest_path, b"./")
-        || (cfg!(windows) && strings::has_prefix(&file.dest_path, b".\\"))
-    {
-        &file.dest_path[2..]
-    } else {
-        &file.dest_path[..]
-    };
+    let without_prefix = bun_paths::without_leading_dot_slash(&file.dest_path);
 
     let mut key = Vec::with_capacity(6 + without_prefix.len());
     write!(&mut key, "bake:/{}", BStr::new(without_prefix)).expect("infallible: in-memory write");
@@ -277,9 +266,7 @@ fn build_with_vm(ctx: Context, cwd: &[u8], pt: &mut PerThread) -> crate::Result<
                         err,
                         "'bun build --app' cannot find your application's config file\n\
                          \n\
-                         The default location for this is `bun.app.ts`\n\
-                         \n\
-                         TODO: insert a link to `bun.com/docs`",
+                         The default location for this is `bun.app.ts`",
                         (),
                     );
                     Global::crash();
@@ -299,23 +286,16 @@ fn build_with_vm(ctx: Context, cwd: &[u8], pt: &mut PerThread) -> crate::Result<
         BunString::clone_utf8(config_entry_point.path_const().unwrap().text);
 
     let Some(config_promise) =
-        JSModuleLoader::load_and_evaluate_module_ptr(global, &config_entry_point_string)
+        JSModuleLoader::load_and_evaluate_module(global, &config_entry_point_string)
     else {
         debug_assert!(global.has_exception());
         return Err(crate::Error::JSError);
     };
-    let config_promise_ptr = config_promise.as_ptr();
-    // `JSInternalPromise` (= `JSPromise`) is an `opaque_ffi!` ZST handle —
-    // `opaque_mut` is the const-asserted safe `*mut → &mut` accessor
-    // (`load_and_evaluate_module_ptr` returned a live JSC-heap cell).
-    jsc::JSInternalPromise::opaque_mut(config_promise_ptr).set_handled();
-    vm.wait_for_promise(AnyPromise::Internal(config_promise_ptr))
+    config_promise.set_handled();
+    vm.wait_for_promise(AnyPromise(config_promise))
         .map_err(|stopped| js_err(stopped.throw(vm.global())))?;
     let jsc_vm = vm.jsc_vm();
-    // Promise cell is still live (rooted via the module loader).
-    let mut options = match jsc::JSInternalPromise::opaque_mut(config_promise_ptr)
-        .unwrap(jsc_vm, UnwrapMode::MarkHandled)
-    {
+    let mut options = match config_promise.unwrap(jsc_vm, UnwrapMode::MarkHandled) {
         Unwrapped::Pending => unreachable!(),
         Unwrapped::Fulfilled(_) => {
             let default = bake_get_default_export_from_module(
@@ -363,6 +343,16 @@ fn build_with_vm(ctx: Context, cwd: &[u8], pt: &mut PerThread) -> crate::Result<
         }
     };
 
+    if let Some(setup) = options.bundler_options.plugin_setup.get() {
+        let setup = setup.as_promise().unwrap();
+        setup.set_handled();
+        vm.wait_for_promise(AnyPromise(setup))
+            .map_err(|stopped| js_err(stopped.throw(vm.global())))?;
+        if let Unwrapped::Rejected(err) = setup.unwrap(jsc_vm, UnwrapMode::MarkHandled) {
+            return Err(js_err(global.throw_value(err)));
+        }
+    }
+
     let framework = &mut options.framework;
 
     let separate_ssr_graph = framework
@@ -383,18 +373,16 @@ fn build_with_vm(ctx: Context, cwd: &[u8], pt: &mut PerThread) -> crate::Result<
     loader.map.put(b"NODE_ENV", b"production")?;
     dotenv::set_instance(std::ptr::from_mut::<dotenv::Loader>(loader));
 
-    // `vm.log` is set from `ctx.log` (non-null, process-lifetime);
-    // `log_mut()` is the safe accessor encapsulating the NonNull deref.
-    let vm_log = vm.log_mut().unwrap();
     let unresolved_view = framework.as_bundler_view();
-    let mut init_transpiler = |renderer, bundler_options| {
+    let init_transpiler = |renderer, bundler_options| {
         framework.init_transpiler(
             &options.arena,
-            vm_log,
+            vm.log,
             bake::Mode::ProductionStatic,
             renderer,
             &unresolved_view,
             bundler_options,
+            vm.transpiler.get().options.cli_args(),
         )
     };
     let mut server_transpiler =
@@ -438,8 +426,7 @@ fn build_with_vm(ctx: Context, cwd: &[u8], pt: &mut PerThread) -> crate::Result<
         .is_err()
     {
         if framework.is_built_in_react {
-            // SAFETY: `server_transpiler.log` is the process-lifetime ctx.log.
-            bake::Framework::add_react_install_command_note(unsafe { &mut *server_transpiler.log });
+            bake::Framework::add_react_install_command_note(vm.log);
         }
         bun_core::err_generic!("Failed to resolve all imports required by the framework");
         Output::flush();
@@ -466,11 +453,7 @@ fn build_with_vm(ctx: Context, cwd: &[u8], pt: &mut PerThread) -> crate::Result<
     // trailing slash
     let public_path: &[u8] = b"/";
 
-    let mut root_dir_buf = bun_paths::path_buffer_pool::get();
-    let root_dir_path =
-        resolve_path::join_abs_string_buf::<platform::Auto>(cwd, &mut root_dir_buf.0, &[b"dist"]);
-    // Note: reshaped for borrowck — copy out so root_dir_buf can drop.
-    let root_dir_path: Box<[u8]> = Box::from(root_dir_path);
+    let root_dir_path: Box<[u8]> = Path::resolve(&[cwd, b"dist"]).as_bytes().into();
 
     // Note: borrowck — `framework` is `&mut options.framework`; reborrow
     // through it instead of `options.framework` to avoid stacking borrows.
@@ -484,12 +467,10 @@ fn build_with_vm(ctx: Context, cwd: &[u8], pt: &mut PerThread) -> crate::Result<
     };
 
     for fsr in &framework.file_system_router_types {
-        let mut buf = bun_paths::path_buffer_pool::get();
-        let joined_root =
-            resolve_path::join_abs_string_buf::<platform::Auto>(cwd, &mut buf[..], &[&fsr.root]);
+        let joined_root = Path::resolve(&[cwd, &fsr.root]);
         let Some(entry) = server_transpiler
             .resolver
-            .read_dir_info_ignore_error(joined_root)
+            .read_dir_info_ignore_error(&joined_root)
         else {
             continue;
         };
@@ -501,9 +482,7 @@ fn build_with_vm(ctx: Context, cwd: &[u8], pt: &mut PerThread) -> crate::Result<
             None
         };
         router_types.push(router::Type {
-            abs_root: Box::from(strings::paths::without_trailing_slash_windows_path(
-                entry.abs_path,
-            )),
+            abs_root: Box::from(bun_paths::without_trailing_sep(entry.abs_path)),
             ignore_underscores: fsr.ignore_underscores,
             ignore_dirs: fsr
                 .ignore_dirs
@@ -665,13 +644,8 @@ fn build_with_vm(ctx: Context, cwd: &[u8], pt: &mut PerThread) -> crate::Result<
 
                     match file.output_kind {
                         OutputKind::EntryPoint | OutputKind::Chunk => {
-                            let without_prefix = if strings::has_prefix(&file.dest_path, b"./")
-                                || (cfg!(windows) && strings::has_prefix(&file.dest_path, b".\\"))
-                            {
-                                &file.dest_path[2..]
-                            } else {
-                                &file.dest_path[..]
-                            };
+                            let without_prefix =
+                                bun_paths::without_leading_dot_slash(&file.dest_path);
 
                             if let Some(entry_point_index) = file.entry_point_index {
                                 if (entry_point_index as usize) < module_keys.len() {
@@ -783,10 +757,7 @@ fn build_with_vm(ctx: Context, cwd: &[u8], pt: &mut PerThread) -> crate::Result<
             bun_core::err_generic!("Framework does not support static site generation");
             bun_core::note!(
                 "The file {} is missing the \"prerender\" export, which defines how to generate static files.",
-                bun_core::fmt::quote(resolve_path::relative(
-                    cwd,
-                    pt.input_file(server_file).abs_path()
-                ))
+                bun_core::fmt::quote(&Path::relative(cwd, pt.input_file(server_file).abs_path()))
             );
             Global::crash();
         }
@@ -798,7 +769,7 @@ fn build_with_vm(ctx: Context, cwd: &[u8], pt: &mut PerThread) -> crate::Result<
                 bun_core::err_generic!("Framework does not support static site generation");
                 bun_core::note!(
                     "The file {} is missing the \"getParams\" export, which defines how to generate static files.",
-                    bun_core::fmt::quote(resolve_path::relative(
+                    bun_core::fmt::quote(&Path::relative(
                         cwd,
                         pt.input_file(server_file).abs_path()
                     ))
@@ -903,8 +874,9 @@ fn build_with_vm(ctx: Context, cwd: &[u8], pt: &mut PerThread) -> crate::Result<
         let mut next: Option<router::RouteIndex> = Some(route_index);
         while let Some(current_index) = next {
             let current = router.route_ptr(current_index);
-            pattern.prepend_part(current.part);
-            match current.part {
+            let part = router.part_of(current);
+            pattern.prepend_part(part);
+            match part {
                 router::Part::Param(name) | router::Part::CatchAll(name) => {
                     params_buf.push(name);
                 }
@@ -1006,7 +978,7 @@ fn build_with_vm(ctx: Context, cwd: &[u8], pt: &mut PerThread) -> crate::Result<
             )
             .map_err(js_err)?;
 
-        let src_path = BunString::clone_utf8(resolve_path::relative(
+        let src_path = BunString::clone_utf8(&Path::relative(
             cwd,
             pt.input_file(main_file_route_index).abs_path(),
         ));
@@ -1071,26 +1043,22 @@ fn build_with_vm(ctx: Context, cwd: &[u8], pt: &mut PerThread) -> crate::Result<
             .map_err(js_err)?;
     }
 
-    // SAFETY: C++ never returns null (allocates a `JSPromise` on the GC heap);
-    // `JSPromise` is an opaque `UnsafeCell`-backed handle so `&mut *` is sound.
-    let render_promise = unsafe {
-        &mut *BakeRenderRoutesForProdStatic(
-            global,
-            &StringView::from_bytes(&root_dir_path),
-            pt.all_server_files.as_ref().unwrap().get(),
-            server_render_funcs,
-            server_param_funcs,
-            client_entry_urls,
-            route_patterns,
-            route_nested_files,
-            route_type_and_flags,
-            route_source_files,
-            route_param_info,
-            route_style_references,
-        )
-    };
+    let render_promise = BakeRenderRoutesForProdStatic(
+        global,
+        &StringView::from_bytes(&root_dir_path),
+        pt.all_server_files.as_ref().unwrap().get(),
+        server_render_funcs,
+        server_param_funcs,
+        client_entry_urls,
+        route_patterns,
+        route_nested_files,
+        route_type_and_flags,
+        route_source_files,
+        route_param_info,
+        route_style_references,
+    );
     render_promise.set_handled();
-    vm.wait_for_promise(AnyPromise::Normal(render_promise))
+    vm.wait_for_promise(AnyPromise(render_promise))
         .map_err(|stopped| js_err(stopped.throw(vm.global())))?;
     let jsc_vm = vm.jsc_vm();
     match render_promise.unwrap(jsc_vm, UnwrapMode::MarkHandled) {

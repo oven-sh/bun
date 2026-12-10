@@ -148,7 +148,7 @@ fn locate_records(records: &[ObfuscatedSiteRecord], texts: &SourceTexts) -> Vec<
         .iter()
         .map(|record| position_of(record.location))
         .collect();
-    let mut locator = ModuleLocator::new(texts);
+    let mut locator = ModuleLocator::of_compiled_text(texts);
     resolve_ascending(&wanted, |position| {
         let (line, column) = locator.line_and_column(position)?;
         Some(Located {

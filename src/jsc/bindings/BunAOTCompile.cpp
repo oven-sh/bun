@@ -1,7 +1,5 @@
 #include "root.h"
 
-#if ENABLE(AOT)
-
 #include "BunAOTCompile.h"
 
 #include "AOTSchemaHash.h"
@@ -89,7 +87,7 @@ extern "C" size_t Bun__AOT__applyOptionWord(Wire::CompileOptions* options, BunAO
         return 0;
     }
 
-    UTF8CString utf8 = error->utf8();
+    UTF8CString utf8 = makeUTF8CString(*error);
     RELEASE_ASSERT(utf8.length());
     if (size_t copiedLength = std::min(capacity, utf8.length()))
         memcpy(message, utf8.data(), copiedLength);
@@ -155,7 +153,7 @@ extern "C" size_t Bun__AOT__describeDifferenceOfRuntime(const uint8_t* descripti
     String sentence = difference->name.isNull()
         ? "its description of the run time can't be read"_str
         : makeString(difference->name, " is "_s, difference->there, " there and "_s, difference->here, " here"_s);
-    UTF8CString utf8 = sentence.utf8();
+    UTF8CString utf8 = makeUTF8CString(sentence);
     if (size_t copiedLength = std::min(capacity, utf8.length()))
         memcpy(message, utf8.data(), copiedLength);
     return utf8.length();
@@ -171,10 +169,10 @@ extern "C" void Bun__AOT__relocateImage(uint8_t* image, size_t size, uint64_t ad
     JSC::AOT::relocateImage({ image, size }, address);
 }
 
-extern "C" uint32_t Bun__AOT__readStoredStrings(const uint8_t* file, size_t size, uint8_t form, void* stored, void (*take)(void* stored, const uint8_t* strings, size_t sizeOfStrings, const uint8_t* report, size_t sizeOfReport))
+extern "C" uint32_t Bun__AOT__readStoredStrings(const uint8_t* file, size_t size, uint8_t form, void* stored, void (*take)(void* stored, BunAOTBytes strings, BunAOTBytes report))
 {
     JSC::AOT::StoredStrings read = JSC::AOT::readStoredStrings({ file, size }, static_cast<JSC::AOT::StoredStringsForm>(form));
-    take(stored, read.strings.span().data(), read.strings.size(), read.report.span().data(), read.report.size());
+    take(stored, { read.strings.span().data(), read.strings.size() }, { read.report.span().data(), read.report.size() });
     return static_cast<uint32_t>(read.verdict);
 }
 
@@ -262,23 +260,3 @@ extern "C" size_t Bun__AOT__describeRegExpConstructionError(const uint8_t* patte
         memcpy(message, sentence.characters(), copiedLength);
     return sentence.length();
 }
-#else // ENABLE(AOT)
-
-#include <cstddef>
-#include <cstdint>
-
-// What src/aot/engine/shared.rs asks. Nothing else of this file has a caller in a Bun without the compiler.
-extern "C" size_t Bun__AOT__imageAlignment() { return 1; }
-extern "C" void Bun__AOT__relocateImage(uint8_t*, size_t, uint64_t) {}
-extern "C" uint32_t Bun__AOT__readStoredStrings(const uint8_t*, size_t, uint8_t, void*, void (*)(void*, const uint8_t*, size_t, const uint8_t*, size_t)) { return 2; }
-extern "C" size_t Bun__AOT__describeDifferenceOfRuntime(const uint8_t*, size_t, uint8_t*, size_t) { return 0; }
-extern "C" size_t Bun__AOT__describeRegExpSyntaxError(const uint8_t*, size_t, const uint8_t*, size_t, uint8_t*, size_t) { return 0; }
-extern "C" uint32_t Bun__AOT__classifyRegExpLiteral(const uint8_t*, size_t, const uint8_t*, size_t) { return 0; }
-extern "C" size_t Bun__AOT__describeRegExpConstructionError(const uint8_t*, size_t, const uint8_t*, size_t, uint8_t*, size_t) { return 0; }
-// What src/runtime/cli/run_compiled.rs names.
-extern "C" size_t Bun__AOT__peakResidentMegabytesOfProcess() { return 0; }
-// What src/runtime/cli/compile_command/build.rs names.
-extern "C" size_t Bun__AOT__describeWhereThisThreadStopped(uint8_t*, size_t) { return 0; }
-extern "C" size_t Bun__AOT__describeWhatThreadsAreCompiling(uint8_t*, size_t) { return 0; }
-
-#endif // ENABLE(AOT)

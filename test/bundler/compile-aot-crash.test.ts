@@ -115,7 +115,7 @@ test.if(!isASAN)("a crash in compiled code lists the compiled functions on the s
   expect(await decoded(url)).toEqual({ stdout: frames.join("\n") + "\n", stderr: "", exitCode: 0 });
   expect(await decoded("https://bun.report/1.4.4/M_24eaedc6EggggC__m5/43EA2AA")).toEqual({
     stdout: "",
-    stderr: "error: --aot-decode-crash-report: that report has no frames from this executable's compiled code\n",
+    stderr: "error: --aot-decode-crash-report: the report has no stack frames from this executable's compiled code\n",
     exitCode: 1,
   });
 });

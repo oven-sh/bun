@@ -2,31 +2,40 @@
 // depend on; importing either to satisfy the disallowed-types lint would create
 // a dependency cycle.
 #![allow(clippy::disallowed_types)]
-#![feature(arbitrary_self_types_pointers)]
-#![feature(allocator_ext)]
+#![feature(allocator_ext, core_io_borrowed_buf)]
 // `#[thread_local]` (vs the `thread_local!` macro) compiles to a bare
 // `__thread` slot — single `mov reg, fs:[OFFSET]` access, no `LocalKey`
 // `__getit()` wrapper, no lazy-init flag check, no dtor-registration probe.
 // Used for the per-allocation hot-path TLS in `ast_alloc::AST_ALLOC`.
 #![feature(thread_local)]
 
+use core::alloc::Layout;
 use core::mem::{MaybeUninit, size_of};
 use core::ptr::{NonNull, addr_of_mut};
-use core::sync::atomic::{AtomicU16, AtomicU32, Ordering};
+use core::sync::atomic::{AtomicU32, Ordering};
 use std::collections::HashMap;
+use std::io::{BorrowedBuf, BorrowedCursor, Write};
+
+pub enum LinkedSignatures {}
 
 // ──────────────────────────────────────────────────────────────────────────
 // Re-exports
 // ──────────────────────────────────────────────────────────────────────────
 
-pub use bun_mimalloc_sys::mimalloc;
+#[cfg(not(miri))]
+pub use bun_malloc as mimalloc;
 pub mod c_thunks;
+#[cfg(miri)]
+#[path = "miri.rs"]
+pub mod mimalloc;
 
 // PORTING.md §Allocators: AST crates thread an `Arena`; non-AST use Vec/Box
 // (global mimalloc). `Arena` is the real per-heap `MimallocArena` — unlike
 // `bumpalo::Bump`, it supports per-allocation free + realloc, so `ArenaVec`
 // no longer leaks on grow.
-pub use mimalloc_arena::{BlockChunk, FreeInProgress, MimallocArena};
+pub use mimalloc_arena::{
+    BlockChunk, CAN_DISCARD_PAGES, FreeInProgress, MimallocArena, discard_whole_pages,
+};
 pub type Arena = MimallocArena;
 mod baby_vec;
 pub use baby_vec::BabyVec;
@@ -88,7 +97,6 @@ pub const USE_MIMALLOC: bool = cfg!(not(bun_asan));
 // ── Allocator modules: per-module disposition (PORTING.md §Allocators) ──
 //
 //   MimallocArena            → prefer `bun_alloc::Arena` (= bumpalo::Bump)
-//   basic                    → `impl GlobalAlloc for Mimalloc` above is the canonical impl
 pub mod stack_fallback;
 
 /// Raw alloc/free matching the `#[global_allocator]` (`mi_*` normally, libc under ASAN).
@@ -205,8 +213,6 @@ pub fn trim<'a>(s: &'a [u8], chars: &[u8]) -> &'a [u8] {
 }
 
 // ─── ascii-lowercase helpers ──────────────────────────────────────────────
-// Sunk from bun_core::strings so bun_alloc::BSSList::append_lower_case can call
-// them without a dep cycle (bun_core → bun_alloc, not the reverse).
 // `bun_core::strings` re-exports `copy_lowercase` and `ascii_lowercase_buf`.
 
 /// ASCII-lowercase
@@ -289,7 +295,6 @@ pub fn fmt_count(args: core::fmt::Arguments<'_>) -> usize {
 /// `core::fmt::Write` adapter over a borrowed `&mut [u8]` — the engine behind
 /// [`buf_print`] / [`buf_print_len`] (and `bun_core::fmt::buf_print_z`).
 ///
-/// Lives at T0 so `bun_alloc` itself can use it (`BSSStringList::print`); T1
 /// `bun_core::fmt` re-exports it and adds an `io::Write` impl for write-only
 /// sites.
 pub struct SliceCursor<'a> {
@@ -343,13 +348,13 @@ pub fn buf_print_len(
 // LAYERING: `bun_alloc` is below `bun_threading` in the crate graph, so the
 // futex-backed `bun_threading::Mutex` is unavailable here; `std::sync` (itself
 // futex-backed since Rust 1.62) is the dependency-free stand-in.
-pub struct Mutex(std::sync::Mutex<()>);
-impl Mutex {
-    pub const fn new() -> Self {
-        Self(std::sync::Mutex::new(()))
+struct Mutex<T>(std::sync::Mutex<T>);
+impl<T> Mutex<T> {
+    const fn new(value: T) -> Self {
+        Self(std::sync::Mutex::new(value))
     }
     #[inline]
-    pub(crate) fn lock(&self) -> std::sync::MutexGuard<'_, ()> {
+    fn lock(&self) -> std::sync::MutexGuard<'_, T> {
         self.0
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -381,109 +386,28 @@ macro_rules! oom_from_alloc {
     )+ };
 }
 
-/// The mimalloc-backed `#[global_allocator]` payload.
-///
-/// Per PORTING.md "Prereq for every crate":
-/// `#[global_allocator] static ALLOC: bun_alloc::Mimalloc = bun_alloc::Mimalloc;`
-/// must be set at the binary root before any `Box`/`Rc`/`Arc`/`Vec` mapping is valid.
-///
-/// Uses mimalloc's
-/// `MI_MAX_ALIGN_SIZE` (16) fast-path: alignments ≤16 go through `mi_malloc`,
-/// larger through `mi_malloc_aligned`. `mi_free` handles both.
-pub struct Mimalloc;
-
-use mimalloc::MI_MAX_ALIGN_SIZE;
-
-// SAFETY: mimalloc's allocator contract matches GlobalAlloc's:
-//   - `mi_malloc`/`mi_malloc_aligned` return null on failure or a ptr to ≥size
-//     bytes aligned to ≥layout.align() (when align > MI_MAX_ALIGN_SIZE we use
-//     the explicit aligned variant).
-//   - `mi_free` accepts any ptr returned by either alloc fn (mimalloc tracks
-//     alignment internally via the page metadata).
-//   - `mi_zalloc*` zero-fills.
-//   - `mi_realloc_aligned` preserves min(old_size, new_size) bytes.
-unsafe impl core::alloc::GlobalAlloc for Mimalloc {
-    #[inline]
-    unsafe fn alloc(&self, layout: core::alloc::Layout) -> *mut u8 {
-        mimalloc::mi_malloc_auto_align(layout.size(), layout.align()).cast()
-    }
-
-    #[inline]
-    unsafe fn alloc_zeroed(&self, layout: core::alloc::Layout) -> *mut u8 {
-        mimalloc::mi_zalloc_auto_align(layout.size(), layout.align()).cast()
-    }
-
-    #[inline]
-    unsafe fn dealloc(&self, ptr: *mut u8, _layout: core::alloc::Layout) {
-        // SAFETY: `GlobalAlloc::dealloc` contract — `ptr` was returned by one of
-        // the mimalloc alloc paths above; `mi_free` reads size/align from page metadata.
-        unsafe { mimalloc::mi_free(ptr.cast()) }
-    }
-
-    #[inline]
-    unsafe fn realloc(
-        &self,
-        ptr: *mut u8,
-        layout: core::alloc::Layout,
-        new_size: usize,
-    ) -> *mut u8 {
-        // `mi_realloc` leaves a block where it is while it stays half full, and a list that grew by doubling is always more than half
-        // full: `shrink_to_fit` and `into_boxed_slice` gave nothing back. Whoever shrinks a block keeps it, so it moves to a block of its
-        // size. Of a large block the end was never touched and takes no memory.
-        const LARGEST_BLOCK_MOVED: usize = 64 << 10;
-        if new_size < layout.size()
-            && new_size > 0
-            && layout.size() <= LARGEST_BLOCK_MOVED
-            && layout.align() <= MI_MAX_ALIGN_SIZE
-            // SAFETY: `ptr` is a live mimalloc allocation.
-            && mimalloc::mi_good_size(new_size) < unsafe { mimalloc::mi_usable_size(ptr.cast()) }
-        {
-            let moved: *mut u8 = mimalloc::mi_malloc(new_size).cast();
-            if !moved.is_null() {
-                // SAFETY: both blocks hold `new_size` bytes and are distinct, and `ptr` is not used again.
-                unsafe {
-                    core::ptr::copy_nonoverlapping(ptr, moved, new_size);
-                    mimalloc::mi_free(ptr.cast());
-                }
-                return moved;
-            }
-        }
-        // SAFETY: `GlobalAlloc::realloc` contract — `ptr` is a live mimalloc
-        // allocation with `layout`; `mi_realloc*` preserves the `min(old, new)` prefix.
-        unsafe {
-            if layout.align() <= MI_MAX_ALIGN_SIZE {
-                mimalloc::mi_realloc(ptr.cast(), new_size)
-            } else {
-                mimalloc::mi_realloc_aligned(ptr.cast(), new_size, layout.align())
-            }
-        }
-        .cast()
-    }
-}
-
 // ──────────────────────────────────────────────────────────────────────────
 // Symbols hoisted DOWN into T0 so higher tiers can re-import without cycles.
 // ──────────────────────────────────────────────────────────────────────────
 
 // ── out_of_memory ─────────────────────────────────────────────────────────
 // `bun_alloc` is T0 and cannot depend on `bun_crash_handler`, so the upward
-// call is routed through a link-time `extern "Rust"` symbol defined by
+// call is routed through a `declare_linked!` symbol defined by
 // `bun_crash_handler`. Resolved at link time → the target lives in read-only
 // `.text`, so memory corruption cannot redirect it (the previous `AtomicPtr`
 // slot was writable). Under `cfg(test)` (this crate's standalone test binary
 // does not link `bun_crash_handler`) the fallback is a direct abort.
+
+#[cfg(not(test))]
+bun_dispatch::declare_linked! {
+    fn __bun_crash_handler_out_of_memory() -> !;
+}
 
 #[cold]
 #[inline(never)]
 pub fn out_of_memory() -> ! {
     #[cfg(not(test))]
     {
-        unsafe extern "Rust" {
-            // Defined `#[no_mangle] extern "Rust"` in `bun_crash_handler` and
-            // linked into every binary that depends on this crate; no args, no
-            // preconditions — `safe fn` discharges the link-time proof here.
-            safe fn __bun_crash_handler_out_of_memory() -> !;
-        }
         __bun_crash_handler_out_of_memory()
     }
     #[cfg(test)]
@@ -634,8 +558,7 @@ impl WTFStringImplStruct {
     /// Inline port of `WTF::StringImpl::deref()` (StringImpl.h:1193).
     ///
     /// Hot path is a single `lock xadd`; only the last-ref branch crosses FFI
-    /// to `StringImpl::destroy`. `Relaxed` matches WebKit's
-    /// `m_refCount.fetch_sub(s_refCountIncrement, std::memory_order_relaxed)`.
+    /// to `StringImpl::destroy`. `Release` matches WebKit's `fetch_sub(s_refCountIncrement, std::memory_order_release)`, which `setMutableFlags()` and `destroy()` acquire.
     #[inline]
     pub fn deref(&self) {
         if self.is_static() {
@@ -643,7 +566,7 @@ impl WTFStringImplStruct {
         }
         let old = self
             .m_ref_count
-            .fetch_sub(Self::S_REF_COUNT_INCREMENT, Ordering::Relaxed);
+            .fetch_sub(Self::S_REF_COUNT_INCREMENT, Ordering::Release);
         debug_assert!(old > 0); // hasAtLeastOneRef
         if old != Self::S_REF_COUNT_INCREMENT {
             return;
@@ -708,6 +631,15 @@ impl WTFStringImplStruct {
     pub fn ensure_hash(&self) {
         Bun__WTFStringImpl__ensureHash(self);
     }
+    /// The same for the same text in either encoding.
+    #[inline]
+    pub fn hash(&self) -> u32 {
+        WTFStringImpl__hash(self)
+    }
+    #[inline]
+    pub fn borrows_characters(&self) -> bool {
+        WTFStringImpl__borrowsCharacters(self)
+    }
 }
 
 unsafe extern "C" {
@@ -723,6 +655,8 @@ unsafe extern "C" {
     safe fn WTFStringImpl__isThreadIsolated(this: &WTFStringImplStruct) -> bool;
     safe fn WTFStringImpl__isThreadShareable(this: &WTFStringImplStruct) -> bool;
     safe fn Bun__WTFStringImpl__ensureHash(this: &WTFStringImplStruct);
+    safe fn WTFStringImpl__hash(this: &WTFStringImplStruct) -> u32;
+    safe fn WTFStringImpl__borrowsCharacters(this: &WTFStringImplStruct) -> bool;
 }
 
 // ──────────────────────────────────────────────────────────────────────────
@@ -793,15 +727,15 @@ pub struct IndexType(u32);
 
 impl IndexType {
     #[inline]
-    pub const fn new(index: u32, is_overflow: bool) -> Self {
+    const fn new(index: u32, is_overflow: bool) -> Self {
         Self((index & 0x7FFF_FFFF) | ((is_overflow as u32) << 31))
     }
     #[inline]
-    pub const fn index(self) -> u32 {
+    const fn index(self) -> u32 {
         self.0 & 0x7FFF_FFFF
     }
     #[inline]
-    pub const fn is_overflow(self) -> bool {
+    const fn is_overflow(self) -> bool {
         (self.0 >> 31) != 0
     }
     #[inline]
@@ -814,8 +748,8 @@ impl IndexType {
     }
 }
 
-pub const NOT_FOUND: IndexType = IndexType::new(u32::MAX >> 1, false); // maxInt(u31)
-pub const UNASSIGNED: IndexType = IndexType::new((u32::MAX >> 1) - 1, false); // maxInt(u31) - 1
+const NOT_FOUND: IndexType = IndexType::new(u32::MAX >> 1, false); // maxInt(u31)
+const UNASSIGNED: IndexType = IndexType::new((u32::MAX >> 1) - 1, false); // maxInt(u31) - 1
 
 #[repr(u8)]
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -828,9 +762,7 @@ pub enum ItemStatus {
 // ──────────────────────────────────────────────────────────────────────────
 // BSSList / BSSStringList / BSSMapInner — real method bodies follow below.
 // Per-monomorphization statics are emitted at the declare site via the
-// `bss_list!` / `bss_string_list!` / `bss_map_inner!` macros
-// (`SyncUnsafeCell<MaybeUninit<Self>>` + `Once` + `init_at`). `init()` is a
-// thin heap-allocating wrapper for callers that manage their own once-guard.
+// `bss_list!` / `bss_string_list!` / `bss_map_inner!` macros.
 // ──────────────────────────────────────────────────────────────────────────
 
 // ──────────────────────────────────────────────────────────────────────────
@@ -852,21 +784,29 @@ pub mod allocators {
 // generic statics, so the storage is emitted at the *declare site* instead:
 //
 //   bss_string_list! { pub dirname_store: 4096, 129 }
-//   // → static STORAGE: SyncUnsafeCell<MaybeUninit<BSSStringList<4096,129>>>
-//   //   pub fn dirname_store() -> *mut BSSStringList<4096,129>
-//
-// The accessor lazily field-initializes via `init_at` under `std::sync::Once`.
-// Returning `&'static mut` means callers must not hold overlapping unique
-// borrows.
+//   // → pub fn dirname_store() -> &'static BSSStringList<4096,129>
 // ──────────────────────────────────────────────────────────────────────────
 
-/// Emit a process-lifetime singleton accessor for any type with an
-/// `unsafe fn init_at(*mut Self)` in-place initializer. Storage is a single
-/// `AtomicPtr` (8 bytes) per declare site; the value itself is heap-allocated
-/// on first call.
+/// Emit a process-lifetime singleton accessor. Storage is one `AtomicPtr` per declare site, set on the first call.
 #[macro_export]
 macro_rules! bss_singleton {
-    ($(#[$m:meta])* $vis:vis fn $name:ident() -> $ty:ty) => {
+    // For a type with `fn init() -> &'static Self`.
+    ($(#[$m:meta])* $vis:vis fn $name:ident() -> &'static $ty:ty) => {
+        $(#[$m])*
+        #[inline(always)]
+        $vis fn $name() -> &'static $ty
+        where
+            $ty: Sync,
+        {
+            $crate::bss_singleton!(fn $name() -> $ty = {
+                let value: &'static $ty = <$ty>::init();
+                ::core::ptr::from_ref(value).cast_mut()
+            });
+            // SAFETY: the pointer comes from a `&'static`.
+            unsafe { &*$name() }
+        }
+    };
+    ($(#[$m:meta])* $vis:vis fn $name:ident() -> $ty:ty = $init:expr) => {
         $(#[$m])*
         #[inline(always)]
         $vis fn $name() -> *mut $ty {
@@ -874,10 +814,7 @@ macro_rules! bss_singleton {
             // (heap, process-lifetime).
             //
             // Hot path: this accessor is hit per-append/get from the resolver
-            // (`DirnameStore::append`, `EntriesMap::get`, …). The previous
-            // `Once::call_once` fast-path
-            // is an Acquire load + cmp + branch + Relaxed load that *cannot*
-            // inline across crates (it's a call into `std::sys::sync::once`).
+            // (`DirnameStore::append`, `EntriesMap::get`, …).
             // Open-code the double-checked-init so the post-init path is one
             // Acquire load + null-test inlined into every caller.
             static STORAGE: ::core::sync::atomic::AtomicPtr<$ty> =
@@ -892,7 +829,7 @@ macro_rules! bss_singleton {
             #[cold]
             #[inline(never)]
             fn slow() -> *mut $ty {
-                let p = $crate::bss_heap_init::<$ty>(<$ty>::init_at).as_ptr();
+                let p: *mut $ty = $init;
                 // Race: two threads may both reach here. The mmap'd region is
                 // process-lifetime and never freed, so the loser is leaked
                 // (≤ one per declare site, which in practice is single-threaded
@@ -915,7 +852,6 @@ macro_rules! bss_singleton {
 
 /// Heap-allocate a fresh `T` via mimalloc and run its in-place `init_at` initializer.
 ///
-/// Shared body of the `BSSStringList`/`BSSMapInner` `init()` shims.
 /// The once-guard is the *caller's* responsibility; use the `bss_*!` macros
 /// for the canonical per-monomorphization singleton.
 #[doc(hidden)] // Public only for the `bss_singleton!` macro expansion in dependent crates.
@@ -978,7 +914,7 @@ pub(crate) fn bss_lazy_bytes(size: usize, align: usize) -> NonNull<u8> {
 /// Size of the shared demand-zero arena backing every `bss_*!` singleton on
 /// unix. Sum of all live monomorphizations on the `bun run` path is ≈2 MiB
 /// (`entry_store_backing` 1,216,560 B + `dirname_store_backing` 528,384 B +
-/// `hash_map_instance` 229,440 B + slice/key buffers); 4 MiB leaves ~2×
+/// `hash_map_instance` 212,992 B + slice/key buffers); 4 MiB leaves ~2×
 /// headroom. `MAP_NORESERVE` means the unused tail costs only address space.
 #[cfg(unix)]
 const BSS_ARENA_SIZE: usize = 4 * 1024 * 1024;
@@ -1019,8 +955,7 @@ fn bss_arena_bump(size: usize, align: usize) -> *mut u8 {
 
     // Bump the cursor: round up to `align`, reserve `size`. CAS loop because
     // alignment padding makes the increment input-dependent. Contention is
-    // ~nil (called a handful of times from `Transpiler::init` on the main
-    // thread); the loop is for correctness, not throughput.
+    // ~nil (called a handful of times per process); the loop is for correctness, not throughput.
     let mut cur = CURSOR.load(Ordering::Relaxed);
     loop {
         let aligned = (cur + align - 1) & !(align - 1);
@@ -1096,24 +1031,30 @@ fn bss_mmap_noreserve(len: usize) -> *mut u8 {
     p.cast::<u8>()
 }
 
-/// Reserve `count` elements of `T` as a lazy-faulted slice. See [`bss_lazy_bytes`].
-///
-/// Returns `NonNull<[MaybeUninit<T>]>`: bytes are zero-on-read but treated as
-/// logically uninitialized — callers must gate reads on a separate `used`
-/// counter — never read past `used`.
-#[doc(hidden)]
-#[inline]
-pub(crate) fn bss_lazy_slice<T>(count: usize) -> NonNull<[MaybeUninit<T>]> {
-    let p =
-        bss_lazy_bytes(count * size_of::<T>(), core::mem::align_of::<T>()).cast::<MaybeUninit<T>>();
-    NonNull::slice_from_raw_parts(p, count)
+/// Reserve a `Header` followed by `count` elements of `T`. See [`bss_lazy_bytes`].
+fn bss_lazy_slice<Header, T>(
+    count: usize,
+) -> (
+    &'static mut MaybeUninit<Header>,
+    &'static mut [MaybeUninit<T>],
+) {
+    const { assert!(align_of::<Header>() <= 4096 && align_of::<T>() <= 4096) };
+    let (layout, offset) = Layout::array::<T>(count)
+        .and_then(|items| Layout::new::<Header>().extend(items))
+        .expect("OOM");
+    let p = bss_lazy_bytes(layout.size(), layout.align());
+    // SAFETY: `p` is a fresh allocation of `layout` that has no other reference and is never freed.
+    unsafe {
+        let items = core::slice::from_raw_parts_mut(p.add(offset).cast().as_ptr(), count);
+        (p.cast().as_mut(), items)
+    }
 }
 
 /// Declare a `BSSList<T, COUNT>` singleton accessor.
 #[macro_export]
 macro_rules! bss_list {
     ($(#[$m:meta])* $vis:vis $name:ident : $value_ty:ty, $count:expr) => {
-        $crate::bss_singleton!($(#[$m])* $vis fn $name() -> $crate::BSSList<$value_ty, { $count }>);
+        $crate::bss_singleton!($(#[$m])* $vis fn $name() -> &'static $crate::BSSList<$value_ty, { $count }>);
     };
 }
 
@@ -1121,7 +1062,7 @@ macro_rules! bss_list {
 #[macro_export]
 macro_rules! bss_string_list {
     ($(#[$m:meta])* $vis:vis $name:ident : $count:expr, $item_len:expr) => {
-        $crate::bss_singleton!($(#[$m])* $vis fn $name() -> $crate::BSSStringList<{ $count }, { $item_len }>);
+        $crate::bss_singleton!($(#[$m])* $vis fn $name() -> &'static $crate::BSSStringList<{ $count }, { $item_len }>);
     };
 }
 
@@ -1129,7 +1070,8 @@ macro_rules! bss_string_list {
 #[macro_export]
 macro_rules! bss_map_inner {
     ($(#[$m:meta])* $vis:vis $name:ident : $value_ty:ty, $count:expr, $rm_slash:expr) => {
-        $crate::bss_singleton!($(#[$m])* $vis fn $name() -> $crate::BSSMapInner<$value_ty, { $count }, { $rm_slash }>);
+        $crate::bss_singleton!($(#[$m])* $vis fn $name() -> $crate::BSSMapInner<$value_ty, { $count }, { $rm_slash }> =
+            $crate::bss_heap_init($crate::BSSMapInner::init_at).as_ptr());
     };
 }
 
@@ -1174,7 +1116,7 @@ pub type IndexMap = HashMap<HashKeyType, IndexType, IndexMapHasher>;
 
 #[derive(Clone, Copy)]
 pub struct Result {
-    pub hash: HashKeyType,
+    hash: HashKeyType,
     pub index: IndexType,
     pub status: ItemStatus,
 }
@@ -1186,174 +1128,99 @@ impl Result {
 }
 
 // ──────────────────────────────────────────────────────────────────────────
-// OverflowGroup<Block>
-// ──────────────────────────────────────────────────────────────────────────
-
-/// Required interface for the `Block` parameter of `OverflowGroup`/`OverflowList`.
-pub trait OverflowBlock {
-    /// In-place initialize the `used` counter on possibly-uninitialized storage.
-    /// SAFETY: `this` must point to writable, properly-aligned storage of `Self`.
-    unsafe fn zero(this: *mut Self);
-    fn is_full(&self) -> bool;
-    fn used_mut(&mut self) -> &mut u32;
-}
-
-const OVERFLOW_GROUP_MAX: usize = 4095;
-const OVERFLOW_GROUP_SLOTS: usize = OVERFLOW_GROUP_MAX + 1;
-type OverflowUsedSize = u16;
-
-struct OverflowGroup<Block> {
-    // 16 million files should be good enough for anyone
-    // ...right?
-    pub(crate) used: OverflowUsedSize,
-    pub(crate) allocated: OverflowUsedSize,
-    pub(crate) ptrs: [Option<Box<Block>>; OVERFLOW_GROUP_SLOTS],
-}
-
-impl<Block: OverflowBlock> OverflowGroup<Block> {
-    pub(crate) fn tail(&mut self) -> core::result::Result<&mut Block, AllocError> {
-        if self.used as usize + 1 >= OVERFLOW_GROUP_SLOTS
-            && self.ptrs[self.used as usize]
-                .as_ref()
-                .expect("alloc")
-                .is_full()
-        {
-            return Err(AllocError);
-        }
-
-        if self.allocated > 0
-            && self.ptrs[self.used as usize]
-                .as_ref()
-                .expect("alloc")
-                .is_full()
-        {
-            self.used = self.used.wrapping_add(1);
-            if self.allocated > self.used {
-                *self.ptrs[self.used as usize]
-                    .as_mut()
-                    .expect("alloc")
-                    .used_mut() = 0;
-            }
-        }
-
-        if self.allocated <= self.used {
-            debug_assert!((self.allocated as usize) < OVERFLOW_GROUP_SLOTS);
-            // SAFETY: Box<MaybeUninit> → zero() initializes the `used` counter; payload array
-            // is `[MaybeUninit<T>; N]` and intentionally stays uninit.
-            let mut b: Box<core::mem::MaybeUninit<Block>> = Box::new_uninit();
-            // SAFETY: `b.as_mut_ptr()` is a valid, exclusive, aligned `*mut Block`.
-            unsafe { Block::zero(b.as_mut_ptr()) };
-            // SAFETY: after `zero`, all non-`MaybeUninit` fields of `Block` are initialized.
-            self.ptrs[self.allocated as usize] = Some(unsafe { b.assume_init() });
-            self.allocated = self.allocated.wrapping_add(1);
-        }
-
-        Ok(self.ptrs[self.used as usize].as_mut().expect("alloc"))
-    }
-}
-
-// ──────────────────────────────────────────────────────────────────────────
 // OverflowList<ValueType, COUNT>
 // ──────────────────────────────────────────────────────────────────────────
 
 // Const-generic arithmetic (deriving COUNT from another const param) requires
 // `feature(generic_const_exprs)` on stable Rust, so COUNT is pinned per instantiation site.
 
-struct OverflowListBlock<ValueType, const COUNT: usize> {
-    pub(crate) used: u32,
-    // Only `[0..used]` is initialized; writes are raw (no drop glue).
-    pub items: [MaybeUninit<ValueType>; COUNT],
-}
+const OVERFLOW_MAX_BLOCKS: usize = 4096;
 
-impl<ValueType, const COUNT: usize> OverflowListBlock<ValueType, COUNT> {
-    pub(crate) fn append(&mut self, value: ValueType) -> &mut ValueType {
-        debug_assert!((self.used as usize) < COUNT);
-        let index = self.used as usize;
-        // Raw write — slot may be uninit; no drop glue runs.
-        let slot = self.items[index].write(value);
-        self.used = self.used.wrapping_add(1);
-        slot
-    }
-}
-
-impl<ValueType, const COUNT: usize> OverflowBlock for OverflowListBlock<ValueType, COUNT> {
-    unsafe fn zero(this: *mut Self) {
-        // SAFETY: caller contract — `this` is a valid, aligned `*mut Self`.
-        unsafe { addr_of_mut!((*this).used).write(0) };
-    }
-    fn is_full(&self) -> bool {
-        (self.used as usize) >= COUNT
-    }
-    fn used_mut(&mut self) -> &mut u32 {
-        &mut self.used
-    }
-}
-
-pub struct OverflowList<ValueType, const COUNT: usize> {
-    pub(crate) list: OverflowGroup<OverflowListBlock<ValueType, COUNT>>,
-    pub count: u32,
+/// The all-zeros bit pattern is an empty list.
+struct OverflowList<ValueType, const COUNT: usize> {
+    // Only the first `count` items are initialized; writes are raw (no drop glue).
+    ptrs: [Option<Box<MaybeUninit<[ValueType; COUNT]>>>; OVERFLOW_MAX_BLOCKS],
+    count: u32,
 }
 
 impl<ValueType, const COUNT: usize> OverflowList<ValueType, COUNT> {
-    /// In-place init of just the three scalar counters (`list.used`,
-    /// `list.allocated`, `count`) into storage that is already all-zeros.
-    ///
-    /// `list.ptrs: [Option<Box<_>>; 4096]` is ~32 KiB; the all-zeros bit
-    /// pattern is `[None; 4096]` via the null-pointer niche, so when `slot`
-    /// lives in a fresh `bss_lazy_bytes`/`bss_heap_init` mapping (always
-    /// zero-on-read) we touch one cache line instead of faulting eight pages.
-    ///
-    /// SAFETY: `slot` must be a valid, exclusive, aligned `*mut Self` whose
-    /// `list.ptrs` bytes are already zero (i.e. obtained from
-    /// `bss_heap_init`/`bss_lazy_bytes`, NOT `mi_malloc`/stack `MaybeUninit`).
-    #[inline]
-    pub(crate) unsafe fn init_counters_at(slot: *mut Self) {
-        // SAFETY: caller contract.
-        unsafe {
-            addr_of_mut!((*slot).list.used).write(0);
-            addr_of_mut!((*slot).list.allocated).write(0);
-            addr_of_mut!((*slot).count).write(0);
-        }
-    }
-
     #[inline]
     fn len(&self) -> u32 {
         self.count
     }
 
     #[inline]
-    pub(crate) fn append(
-        &mut self,
-        value: ValueType,
-    ) -> core::result::Result<&mut ValueType, AllocError> {
-        let block = self.list.tail()?;
+    fn append(&mut self, value: ValueType) -> core::result::Result<&mut ValueType, AllocError> {
+        let idx = self.count as usize;
+        let block = self.ptrs.get_mut(idx / COUNT).ok_or(AllocError)?;
+        let items: &mut [_; COUNT] = (**block.get_or_insert_with(Box::new_uninit)).as_mut();
         self.count += 1;
-        Ok(block.append(value))
+        Ok(items[idx % COUNT].write(value))
     }
 
     #[inline]
-    pub fn at_index_mut(&mut self, index: IndexType) -> &mut ValueType {
+    fn at_index_mut(&mut self, index: IndexType) -> &mut ValueType {
         let idx = index.index() as usize;
-        let block_id = if idx > 0 { idx / COUNT } else { 0 };
-
         debug_assert!(index.is_overflow());
-        debug_assert!(self.list.used as usize >= block_id);
-        debug_assert!(
-            self.list.ptrs[block_id].as_ref().expect("alloc").used as usize > (idx % COUNT)
-        );
+        debug_assert!(idx < self.count as usize);
 
-        // SAFETY: `block_id <= used` ⇒ `append` allocated `ptrs[block_id]`;
-        // `idx % COUNT < used` ⇒ slot was initialized by `append`.
+        // SAFETY: `idx < count` ⇒ `append` allocated the block and initialized the slot.
         unsafe {
-            self.list
-                .ptrs
-                .get_unchecked_mut(block_id)
-                .as_mut()
-                .unwrap_unchecked()
-                .items
-                .get_unchecked_mut(idx % COUNT)
-                .assume_init_mut()
+            let block = self.ptrs.get_unchecked_mut(idx / COUNT).as_deref_mut();
+            let items: &mut [_; COUNT] = block.unwrap_unchecked().as_mut();
+            items[idx % COUNT].assume_init_mut()
         }
+    }
+}
+
+/// The unused slots of an append-only store: the backing buffer, then up to `MAX_BLOCKS` heap blocks.
+struct BSSSlots<ValueType: 'static, const BLOCK_SIZE: usize, const MAX_BLOCKS: usize> {
+    unused: &'static mut [MaybeUninit<ValueType>],
+    /// The newest heap block. LSan reaches the older ones through `prev`.
+    head: BlockLink,
+    block_count: usize,
+}
+
+struct BlockLink(Option<&'static BlockLink>);
+
+#[repr(C)]
+struct BSSBlock<ValueType, const BLOCK_SIZE: usize> {
+    prev: BlockLink,
+    data: [MaybeUninit<ValueType>; BLOCK_SIZE],
+}
+
+impl<ValueType, const BLOCK_SIZE: usize, const MAX_BLOCKS: usize>
+    BSSSlots<ValueType, BLOCK_SIZE, MAX_BLOCKS>
+{
+    fn new(backing_buf: &'static mut [MaybeUninit<ValueType>]) -> Self {
+        Self {
+            unused: backing_buf,
+            head: BlockLink(None),
+            block_count: 0,
+        }
+    }
+
+    fn reserve(&mut self) -> core::result::Result<&'static mut MaybeUninit<ValueType>, AllocError> {
+        if self.unused.is_empty() {
+            self.add_block();
+        }
+        self.unused.split_off_first_mut().ok_or(AllocError)
+    }
+
+    #[cold]
+    fn add_block(&mut self) {
+        if self.block_count == MAX_BLOCKS {
+            return;
+        }
+        self.block_count += 1;
+        let mut block = Box::<BSSBlock<ValueType, BLOCK_SIZE>>::new_uninit();
+        // SAFETY: `data` is `MaybeUninit`, so `prev` is the only field that needs a value.
+        let BSSBlock { prev, data } = Box::leak(unsafe {
+            (&raw mut (*block.as_mut_ptr()).prev).write(BlockLink(self.head.0));
+            block.assume_init()
+        });
+        self.head = BlockLink(Some(prev));
+        self.unused = data;
     }
 }
 
@@ -1370,27 +1237,9 @@ impl<ValueType, const COUNT: usize> OverflowList<ValueType, COUNT> {
 /// Const-generic arithmetic (`COUNT = _COUNT * 2`) and a per-monomorphization
 /// raw mutable INSTANCE static are not expressible on stable Rust; callers
 /// pin concrete `COUNT` constants per use-site.
-///
-/// `#[repr(C)]` with the small mutated scalars (`mutex`, `head`, `used`,
-/// `tail`'s header) laid out *before* the giant `backing_buf` array. Storage
-/// comes from [`bss_lazy_bytes`] (anonymous mmap, demand-zero), so each page
-/// faults only on first write. With default repr rustc placed `used: u32`
-/// *after* `backing_buf` (~1.2 MB into the largest instantiation), so
-/// `init_at`'s startup writes faulted tail pages needlessly. With this
-/// layout every startup write lands in page 0 of the mapping; subsequent pages
-/// fault only as `append` actually fills them.
-#[repr(C)]
-pub struct BSSList<ValueType, const COUNT: usize /* = _COUNT * 2 */> {
-    pub(crate) mutex: Mutex,
-    // LIFETIMES.tsv: dual semantics — points at sibling `tail` OR a heap alloc.
-    // Kept as a raw NonNull: self-referential when `head == &self.tail`, so a safe
-    // borrow cannot express it.
-    pub(crate) head: Option<NonNull<BSSListOverflowBlock<ValueType>>>,
-    pub(crate) used: u32,
-    pub(crate) tail: BSSListOverflowBlock<ValueType>,
-    // Only `[0..used]` is initialized.
-    pub(crate) backing_buf: [MaybeUninit<ValueType>; COUNT],
-}
+pub struct BSSList<ValueType: 'static, const COUNT: usize /* = _COUNT * 2 */>(
+    Mutex<BSSSlots<ValueType, BSS_LIST_CHUNK_SIZE, { usize::MAX }>>,
+);
 
 const BSS_LIST_CHUNK_SIZE: usize = 256;
 
@@ -1398,185 +1247,20 @@ const BSS_LIST_CHUNK_SIZE: usize = 256;
 /// be >= the largest store's, i.e. the filename store's `8192 / 4`.
 const BSS_OVERFLOW_BLOCK_SIZE: usize = 2048;
 
-/// `#[repr(C)]` with `prev` before `data` so the inline `BSSList::tail` block's
-/// scalar fields cluster at the front of the singleton mapping (see the layout
-/// note on [`BSSList`]). Heap-allocated overflow blocks don't care about page
-/// locality; the constraint is on the inline-tail instance.
-#[repr(C)]
-struct BSSListOverflowBlock<ValueType> {
-    pub(crate) used: AtomicU16,
-    pub(crate) prev: Option<Box<BSSListOverflowBlock<ValueType>>>,
-    // Only `[0..used]` is initialized.
-    pub data: [MaybeUninit<ValueType>; BSS_LIST_CHUNK_SIZE],
-}
-
-impl<ValueType> BSSListOverflowBlock<ValueType> {
-    /// In-place initialize `used` and `prev` on possibly-uninitialized storage.
-    /// SAFETY: `this` must point to writable, properly-aligned storage of `Self`.
-    #[inline]
-    pub(crate) unsafe fn zero(this: *mut Self) {
-        // SAFETY: caller guarantees `this` points to writable, aligned storage of
-        // `Self`. Raw `ptr::write` because `*this` may be uninit — assignment
-        // would run drop glue on garbage (`prev: Option<Box<..>>`).
-        unsafe {
-            addr_of_mut!((*this).used).write(AtomicU16::new(0));
-            addr_of_mut!((*this).prev).write(None);
-        }
-    }
-
-    /// Reserve a slot and return its uninitialized storage. Caller MUST
-    /// initialize the slot before any other access.
-    #[inline(always)]
-    pub(crate) fn append_uninit(
-        &mut self,
-    ) -> core::result::Result<*mut MaybeUninit<ValueType>, AllocError> {
-        let index = self.used.fetch_add(1, Ordering::AcqRel);
-        if index as usize >= BSS_LIST_CHUNK_SIZE {
-            return Err(AllocError);
-        }
-        Ok(&raw mut self.data[index as usize])
-    }
-}
-
-// `deinit` for OverflowBlock: walks `prev` and frees each. With `prev: Option<Box<..>>`,
-// `Drop` handles the chain automatically — no explicit impl needed.
-
 impl<ValueType, const COUNT: usize> BSSList<ValueType, COUNT> {
-    const MAX_INDEX: usize = COUNT - 1;
-
-    // Rust cannot define generic statics, so the per-monomorphization storage is
-    // emitted at the *declare site* via `bss_list! { name: T, N }` (see macro
-    // below), which owns a `SyncUnsafeCell<MaybeUninit<Self>>` + `Once` and
-    // calls `init_at` on first access.
-
-    /// In-place field initialization into demand-zero storage.
-    ///
-    /// SAFETY: `slot` must point to writable, properly-aligned, **all-zeros**
-    /// storage of `size_of::<Self>()` bytes that lives for `'static` — i.e. it
-    /// came from [`bss_heap_init`] / [`bss_lazy_bytes`]. `used`, `tail.used`,
-    /// and `tail.prev` (`None` is the null niche) are already bit-zero in that
-    /// storage, so the only required writes are `mutex` (`std::sync::Mutex` is
-    /// not guaranteed all-zeros-init, unlike the previous `parking_lot::RawMutex`)
-    /// and the non-zero self-referential `head = &tail`. Both fields lead the
-    /// `#[repr(C)]` layout, so every startup write stays within page 0 of the
-    /// singleton mapping (see the layout note on [`BSSList`]). `backing_buf`
-    /// and `tail.data` are intentionally left uninitialized; only `[0..used]`
-    /// is read.
-    pub unsafe fn init_at(slot: *mut Self) {
-        // SAFETY: caller contract — `slot` is a valid, exclusive, aligned,
-        // all-zeros `*mut Self`.
-        unsafe {
-            addr_of_mut!((*slot).mutex).write(Mutex::new());
-            // Self-referential `head = &tail`; raw NonNull.
-            let tail_ptr = addr_of_mut!((*slot).tail);
-            addr_of_mut!((*slot).head).write(Some(NonNull::new_unchecked(tail_ptr)));
-        }
+    /// Use `bss_list!` for the canonical singleton.
+    pub fn init() -> &'static Self {
+        // The backing buffer includes the first overflow block.
+        let (this, backing_buf) = bss_lazy_slice(COUNT + BSS_LIST_CHUNK_SIZE);
+        this.write(Self(Mutex::new(BSSSlots::new(backing_buf))))
     }
 
-    // Singleton teardown belongs to the `bss_list!` singleton wrapper;
-    // Drop only frees the heap-allocated head chain.
-
-    /// Reserve an overflow slot and return its uninitialized storage. Mutex is
-    /// held by the caller (`append_uninit`). Cold path — only hit after the
-    /// `COUNT`-sized backing buffer fills.
-    #[cold]
-    fn append_overflow_uninit(
-        &mut self,
-    ) -> core::result::Result<*mut MaybeUninit<ValueType>, AllocError> {
-        self.used += 1;
-        // SAFETY: head is always non-null after init_at() (points at self.tail or heap block).
-        let mut head_ptr = self.head.unwrap();
-        // Check capacity first, allocate the new block if
-        // needed, then reserve exactly one slot. Safe under `self.mutex`.
-        // SAFETY: `head_ptr` is a valid exclusive ref (mutex held).
-        let head_full = unsafe {
-            (*head_ptr.as_ptr()).used.load(Ordering::Acquire) as usize >= BSS_LIST_CHUNK_SIZE
-        };
-        if head_full {
-            let mut new_block: Box<core::mem::MaybeUninit<BSSListOverflowBlock<ValueType>>> =
-                Box::new_uninit();
-            // SAFETY: `as_mut_ptr()` is a valid, exclusive, aligned `*mut`; zero() initializes
-            // `used` and `prev` via raw writes; `data` is `[MaybeUninit; N]` (always valid).
-            unsafe { BSSListOverflowBlock::zero(new_block.as_mut_ptr()) };
-            // SAFETY: all non-`MaybeUninit` fields are now initialized.
-            let mut new_block = unsafe { new_block.assume_init() };
-            // Preserve the chain (`new_block.prev` = old head). The inline `self.tail`
-            // is not Boxed, so represent it as `prev = None`; heap heads were
-            // `Box::into_raw`'d by an earlier call here and are reclaimed as `Box`.
-            let tail_ptr: *const BSSListOverflowBlock<ValueType> = core::ptr::addr_of!(self.tail);
-            new_block.prev = if core::ptr::eq(head_ptr.as_ptr().cast_const(), tail_ptr) {
-                None
-            } else {
-                // SAFETY: the previous head was `Box::into_raw`'d by an earlier
-                // `append_overflow_uninit` and is exclusively owned via `self.head`.
-                Some(unsafe { Box::from_raw(head_ptr.as_ptr()) })
-            };
-            head_ptr = Box::into_non_null(new_block);
-            self.head = Some(head_ptr);
-        }
-        // SAFETY: `head_ptr` is the (possibly freshly-allocated) head block with
-        // free capacity; no other alias exists (mutex held).
-        unsafe { (*head_ptr.as_ptr()).append_uninit() }
-    }
-
-    /// Reserve a slot and return its uninitialized storage. Caller MUST
-    /// `ptr::write` the slot before any other access; the slot index is already
-    /// accounted in `used`, so leaving it uninitialized is UB on later read.
-    ///
-    /// This is the slot-reservation primitive: it lets large `ValueType`s be
-    /// constructed directly in the destination (result-location
-    /// semantics). The by-value `append` below forces a stack temporary +
-    /// memcpy into the slot which Rust does not reliably NRVO across a
-    /// non-inlined call boundary; `append_uninit` exposes the slot pointer so
-    /// the caller's struct literal lowers straight into it.
-    ///
-    /// Takes `*mut Self` (not `&mut self`) so callers can pass the raw
-    /// `bss_list!` singleton pointer directly without first materializing a
-    /// `&mut Self` — which would be aliased UB if two threads did so
-    /// concurrently *before* reaching the inner `self.mutex.lock()`. The
-    /// inner mutex is the sole
-    /// serialization point, so no caller-side outer lock is needed.
-    ///
-    /// SAFETY: `this` must point to a live, initialized `BSSList` (typically
-    /// the `bss_list!` singleton). Concurrent callers are allowed.
+    /// Reserve a slot and return its uninitialized storage.
     #[inline(always)]
-    pub unsafe fn append_uninit(
-        this: *mut Self,
-    ) -> core::result::Result<*mut MaybeUninit<ValueType>, AllocError> {
-        // SAFETY: `this` is live; `Mutex: Sync` so concurrent `&Mutex` formation
-        // is sound.
-        let _guard = unsafe { (*this).mutex.lock() };
-        // SAFETY: the inner mutex is held, so this call has exclusive access
-        // to `*this` (the receiver is raw precisely so nothing exclusive is
-        // formed before the lock); `index <= MAX_INDEX < COUNT` is checked.
-        unsafe {
-            if (*this).used as usize > Self::MAX_INDEX {
-                (*this).append_overflow_uninit()
-            } else {
-                let index = (*this).used as usize;
-                (*this).used += 1;
-                Ok((*this).backing_buf.as_mut_ptr().add(index))
-            }
-        }
-    }
-}
-
-impl<ValueType, const COUNT: usize> Drop for BSSList<ValueType, COUNT> {
-    fn drop(&mut self) {
-        // Free the heap-allocated head chain.
-        // The inline `self.tail` is not Boxed and must not be Box-dropped; the
-        // `prev: Option<Box<..>>` chain stops at `None` before reaching it
-        // (see `append_overflow_uninit`). Singleton teardown belongs to the
-        // `bss_list!` singleton wrapper, not here.
-        if let Some(head) = self.head.take() {
-            let tail_ptr: *const BSSListOverflowBlock<ValueType> = core::ptr::addr_of!(self.tail);
-            if !core::ptr::eq(head.as_ptr().cast_const(), tail_ptr) {
-                // SAFETY: `head` was `Box::into_raw`'d by `append_overflow_uninit` and is
-                // exclusively owned by this struct. Dropping the Box recursively
-                // drops `prev`, freeing the whole heap chain.
-                drop(unsafe { Box::from_raw(head.as_ptr()) });
-            }
-        }
+    pub fn append_uninit(
+        &self,
+    ) -> core::result::Result<&'static mut MaybeUninit<ValueType>, AllocError> {
+        self.0.lock().reserve()
     }
 }
 
@@ -1593,364 +1277,125 @@ pub struct BSSStringList<
     const COUNT: usize,       /* = _COUNT * 2 */
     const ITEM_LENGTH: usize, /* = _ITEM_LENGTH + 1 */
 > {
-    // Inline arrays would live in the same demand-faulted allocation
-    // as the rest of the singleton with `init()` writing only the four scalar
-    // fields — pages are committed lazily as `append` writes bytes. Stable
-    // Rust can't spell `[u8; COUNT*ITEM_LENGTH]` without `generic_const_exprs`,
-    // so we store fat pointers to *separate* `bss_lazy_bytes` mappings instead.
-    // Same laziness guarantee (MAP_NORESERVE), same lifetime (process-static,
-    // never freed), no eager memset.
-    //
-    // `MaybeUninit` because both arrays are logically uninitialized; only
-    // `[..backing_buf_used]` / `[..slice_buf_used]` are ever read.
-    pub(crate) backing_buf: NonNull<[MaybeUninit<u8>]>, // len == COUNT * ITEM_LENGTH
-    pub(crate) backing_buf_used: u64,
-    pub(crate) overflow_list: OverflowList<&'static [u8], BSS_OVERFLOW_BLOCK_SIZE>,
-    pub(crate) slice_buf: NonNull<[MaybeUninit<&'static [u8]>]>, // len == COUNT
-    pub(crate) slice_buf_used: u16,
-    pub(crate) mutex: Mutex,
+    backing_buf_range: core::ops::Range<usize>,
+    unused: Mutex<BSSStringListUnused>,
 }
 
-#[derive(Default, Clone, Copy)]
-struct EmptyType {
-    len: usize,
+struct BSSStringListUnused {
+    backing_buf: &'static mut [MaybeUninit<u8>],
+    /// One slot per string: limits the string count, and LSan finds heap strings through it.
+    slice_buf: BSSSlots<&'static [u8], BSS_OVERFLOW_BLOCK_SIZE, OVERFLOW_MAX_BLOCKS>,
 }
 
-/// Byte sources accepted by the `append*` methods.
-pub trait BSSAppendable {
-    /// Total byte length (excluding sentinel).
-    fn total_len(&self) -> usize;
-    /// Copy bytes into `dst[..total_len()]`. No-op for `EmptyType`.
-    fn copy_into(&self, dst: &mut [u8]);
-}
+mod sealed {
+    use super::BorrowedCursor;
 
-impl BSSAppendable for EmptyType {
-    fn total_len(&self) -> usize {
-        self.len
+    /// Byte sources accepted by the `append*` methods.
+    pub trait BSSAppendable {
+        /// Total byte length (excluding sentinel).
+        fn total_len(&self) -> usize;
+        fn write_to(&self, dst: BorrowedCursor<'_, u8>) -> std::io::Result<()>;
     }
-    fn copy_into(&self, _dst: &mut [u8]) {}
 }
+use sealed::BSSAppendable;
+
 impl BSSAppendable for &[u8] {
     fn total_len(&self) -> usize {
         self.len()
     }
-    fn copy_into(&self, dst: &mut [u8]) {
-        dst[..self.len()].copy_from_slice(self);
+    fn write_to(&self, mut dst: BorrowedCursor<'_, u8>) -> std::io::Result<()> {
+        dst.write_all(self)
     }
 }
 impl BSSAppendable for &[&[u8]] {
     fn total_len(&self) -> usize {
         self.iter().map(|s| s.len()).sum()
     }
-    fn copy_into(&self, dst: &mut [u8]) {
-        let mut remainder = dst;
-        for val in *self {
-            remainder[..val.len()].copy_from_slice(val);
-            remainder = &mut remainder[val.len()..];
-        }
+    fn write_to(&self, mut dst: BorrowedCursor<'_, u8>) -> std::io::Result<()> {
+        self.iter().try_for_each(|val| dst.write_all(val))
+    }
+}
+impl BSSAppendable for core::fmt::Arguments<'_> {
+    fn total_len(&self) -> usize {
+        fmt_count(*self)
+    }
+    fn write_to(&self, mut dst: BorrowedCursor<'_, u8>) -> std::io::Result<()> {
+        dst.write_fmt(*self)
     }
 }
 
 impl<const COUNT: usize, const ITEM_LENGTH: usize> BSSStringList<COUNT, ITEM_LENGTH> {
-    const MAX_INDEX: usize = COUNT - 1;
-
-    /// In-place field initialization into uninitialized storage.
-    ///
-    /// SAFETY: `slot` must point to writable, properly-aligned, uninitialized
-    /// storage of `size_of::<Self>()` bytes that lives for `'static`.
-    pub unsafe fn init_at(slot: *mut Self) {
-        // `backing_buf`/`slice_buf` are left uninitialized so the
-        // ~1.4 MiB of array storage stays unfaulted until `append` writes a byte:
-        // lazy-map the arrays, write the four scalars, and
-        // zero only the three OverflowList counters (its 32 KiB `ptrs` array is
-        // already `[None; 4096]` because `slot` came from `bss_heap_init`).
-        // SAFETY: caller contract — `slot` is a valid, exclusive, aligned
-        // `*mut Self` in all-zeros storage from `bss_heap_init`.
-        unsafe {
-            addr_of_mut!((*slot).mutex).write(Mutex::new());
-            addr_of_mut!((*slot).backing_buf).write(bss_lazy_slice::<u8>(COUNT * ITEM_LENGTH));
-            addr_of_mut!((*slot).backing_buf_used).write(0);
-            addr_of_mut!((*slot).slice_buf).write(bss_lazy_slice::<&'static [u8]>(COUNT));
-            addr_of_mut!((*slot).slice_buf_used).write(0);
-            OverflowList::init_counters_at(addr_of_mut!((*slot).overflow_list));
-        }
+    /// Use `bss_string_list!` for the canonical singleton.
+    pub fn init() -> &'static Self {
+        let (this, slice_buf) = bss_lazy_slice(COUNT);
+        let (_, backing_buf) = bss_lazy_slice::<(), u8>(COUNT * ITEM_LENGTH);
+        let addresses = backing_buf.as_ptr_range();
+        this.write(Self {
+            backing_buf_range: addresses.start.addr()..addresses.end.addr(),
+            unused: Mutex::new(BSSStringListUnused {
+                // The last two bytes are never used.
+                backing_buf: &mut backing_buf[..COUNT * ITEM_LENGTH - 2],
+                slice_buf: BSSSlots::new(slice_buf),
+            }),
+        })
     }
 
-    /// Heap-allocate and initialize a fresh instance. Once-guard is the caller's
-    /// responsibility — use `bss_string_list!` for the canonical singleton.
-    pub fn init() -> NonNull<Self> {
-        bss_heap_init(Self::init_at)
-    }
-
-    // Singleton is process-lifetime; never freed.
-
-    pub fn exists(&self, value: &[u8]) -> bool {
-        // Pointer-range check against the backing storage. Done with addresses
-        // rather than forming a `&[u8]` over `MaybeUninit<u8>` storage (which
-        // would assert byte-validity of the unwritten tail).
-        let base = self.backing_buf.as_ptr().cast::<u8>() as usize;
-        let end = base + self.backing_buf.len();
-        let p = value.as_ptr() as usize;
-        base <= p && p + value.len() <= end
+    fn exists(&self, value: &[u8]) -> bool {
+        let p = value.as_ptr().addr();
+        self.backing_buf_range.start <= p && p + value.len() <= self.backing_buf_range.end
     }
 
     /// `value` with the store's lifetime, if it already points into the store.
-    pub fn as_interned(&'static self, value: &[u8]) -> Option<&'static [u8]> {
+    pub fn as_interned(&self, value: &[u8]) -> Option<&'static [u8]> {
         if !self.exists(value) {
             return None;
         }
-        // SAFETY: `exists` proved `value` lies inside `backing_buf`, which is
-        // never freed or moved (process-lifetime singleton). The caller already
-        // holds these bytes as a `&[u8]`, so they are past construction: the only
-        // `&mut` into the buffer (`append_mutable`, crate-private) covers freshly
-        // reserved bytes and ends before `append`/`print` return them shared.
+        // SAFETY: `exists` proved that `value` lies inside the backing buffer, which is never freed or
+        // moved. A `&[u8]` into it comes from `append_with`, which does not write the bytes again.
         Some(unsafe { core::slice::from_raw_parts(value.as_ptr(), value.len()) })
     }
 
-    /// Append `value` and return a mutable slice over the freshly-reserved bytes.
-    ///
-    /// Takes `*mut Self` (not `&mut self`) so callers can pass the raw
-    /// `bss_string_list!` singleton pointer directly without first
-    /// materializing a `&mut Self` — which would be aliased UB if two threads
-    /// did so concurrently *before* reaching the inner `self.mutex.lock()`.
-    /// The inner mutex is the sole
-    /// serialization point, so no caller-side outer lock is needed.
-    ///
-    /// SAFETY: `this` must point to a live, initialized `BSSStringList`
-    /// (typically the `bss_string_list!` singleton). Concurrent callers are
-    /// allowed.
-    pub(crate) unsafe fn append_mutable<'a, A: BSSAppendable>(
-        this: *mut Self,
-        value: &A,
-    ) -> core::result::Result<&'a mut [u8], AllocError> {
-        // SAFETY: `this` is live; `Mutex: Sync` so concurrent `&Mutex` formation
-        // is sound.
-        let _guard = unsafe { (*this).mutex.lock() };
-        // SAFETY: inner mutex held ⇒ this thread has exclusive access.
-        let (ptr, len) = unsafe { (*this).do_append(value)? };
-        // SAFETY: `ptr` came from `out.as_mut_ptr()` inside `do_append` (write provenance)
-        // and points into storage owned by `*this` (backing_buf or a process-lifetime
-        // mimalloc region); the slot was freshly reserved under the mutex so no other
-        // live borrow of that region exists.
-        Ok(unsafe { core::slice::from_raw_parts_mut(ptr, len) })
-    }
-
-    /// SAFETY: see [`append_mutable`].
-    pub(crate) unsafe fn print_with_type<'a>(
-        this: *mut Self,
-        args: core::fmt::Arguments<'_>,
-    ) -> core::result::Result<&'a [u8], AllocError> {
-        // `core::fmt::write` drives a `dyn fmt::Write` vtable per
-        // argument piece, so a count-then-write double pass pays that dispatch *twice* — the
-        // dominant cost in `extract_tarball::build_url`, which is called once
-        // per lockfile package with 6+ args.
-        //
-        // Single-pass instead: format into a stack scratch (one `core::fmt`
-        // drive), then memcpy the exact bytes into the store via `append`
-        // (which adds the trailing NUL itself, matching the original `len + 1`
-        // reservation). 512 B covers every current caller (npm tarball URLs,
-        // interned dirnames); longer outputs fall through to the original
-        // count-then-reserve path below.
-        const STACK: usize = 512;
-        let mut scratch = [MaybeUninit::<u8>::uninit(); STACK];
-        // SAFETY: `SliceCursor::write_str` only *writes* into `buf[at..end]`
-        // via `copy_from_slice` and never reads it, so forming `&mut [u8]` over
-        // uninit bytes is sound here — every byte in `[..c.at]` is initialized
-        // before being observed below. Same pattern as `do_append`'s
-        // `backing_buf` slice formation.
-        let mut c = crate::SliceCursor::new(unsafe {
-            core::slice::from_raw_parts_mut(scratch.as_mut_ptr().cast::<u8>(), STACK)
-        });
-        if core::fmt::write(&mut c, args).is_ok() {
-            let written: &[u8] = &c.buf[..c.at];
-            // SAFETY: forwarded — see `append`.
-            return unsafe { Self::append(this, &written) };
-        }
-
-        // Overflow (> STACK bytes — rare): count exactly, reserve, re-format.
-        let len = crate::fmt_count(args);
-        // SAFETY: forwarded — see `append_mutable`.
-        let buf = unsafe { Self::append_mutable(this, &EmptyType { len: len + 1 })? };
-        let buf_len = buf.len();
-        buf[buf_len - 1] = 0;
-        let written = crate::buf_print_len(&mut buf[..buf_len - 1], args).expect("counted length");
-        Ok(&buf[..written])
-    }
-
-    /// SAFETY: see [`append_mutable`].
-    pub unsafe fn print<'a>(
-        this: *mut Self,
-        args: core::fmt::Arguments<'_>,
-    ) -> core::result::Result<&'a [u8], AllocError> {
-        // SAFETY: forwarded — see `append_mutable`.
-        unsafe { Self::print_with_type(this, args) }
-    }
-
     /// Append `value`, returning a stable `&[u8]` over the freshly-reserved bytes.
-    ///
-    /// Takes `*mut Self` (not `&mut self`) so callers can pass the raw
-    /// `bss_string_list!` singleton pointer directly without first
-    /// materializing a `&mut Self` — see [`append_mutable`] for the full
-    /// rationale. The inner mutex is the sole serialization point.
-    ///
-    /// SAFETY: `this` must point to a live, initialized `BSSStringList`
-    /// (typically the `bss_string_list!` singleton). Concurrent callers are
-    /// allowed.
     #[inline]
-    pub unsafe fn append<'a, A: BSSAppendable>(
-        this: *mut Self,
+    pub fn append<A: BSSAppendable>(
+        &self,
         value: &A,
-    ) -> core::result::Result<&'a [u8], AllocError> {
-        // SAFETY: `this` is live; `Mutex: Sync` so concurrent `&Mutex` formation
-        // is sound.
-        let _guard = unsafe { (*this).mutex.lock() };
-        // SAFETY: inner mutex held ⇒ this thread has exclusive access.
-        let (ptr, len) = unsafe { (*this).do_append(value)? };
-        // SAFETY: `ptr` points into storage owned by `*this` (backing_buf or a
-        // process-lifetime mimalloc region); the slot was freshly reserved under
-        // the mutex so no other writer aliases it, and reborrowing as shared is
-        // always sound.
-        Ok(unsafe { core::slice::from_raw_parts(ptr, len) })
+    ) -> core::result::Result<&'static [u8], AllocError> {
+        self.append_with(value, |_| {})
     }
 
     /// Append `value` lowercased ASCII-wise.
-    ///
-    /// The previous port routed the lowercase scratch through a
-    /// `thread_local! { RefCell<Box<[u8; 4096]>> }`, which (a) heap-allocs 4 KiB
-    /// on first use per thread and (b) pays a `RefCell` flag check per call.
-    /// Filenames are overwhelmingly <256 bytes, so a stack scratch suffices for
-    /// the hot path; longer inputs (rare — full paths) fall through to a
-    /// one-shot heap temp. No TLS, no Box-on-first-use, no `RefCell`.
-    ///
-    /// SAFETY: see [`append`].
-    pub unsafe fn append_lower_case<'a>(
-        this: *mut Self,
+    pub fn append_lower_case(
+        &self,
         value: &[u8],
-    ) -> core::result::Result<&'a [u8], AllocError> {
-        // SAFETY: see `append`.
-        let _guard = unsafe { (*this).mutex.lock() };
-
-        // `do_append` only reads `slice` via `BSSAppendable::copy_into` (copies
-        // into `self.backing_buf` / a fresh heap alloc) and returns raw parts
-        // pointing at that owned storage, not at `slice` — so the scratch
-        // buffer's borrow does not escape.
-        let (ptr, len) = if value.len() <= 256 {
-            let mut scratch = [0u8; 256];
-            // SAFETY: inner mutex held ⇒ this thread has exclusive access.
-            unsafe {
-                (*this).do_append(&crate::copy_lowercase(value, &mut scratch[..value.len()]))?
-            }
-        } else {
-            // Slow path: input >256 bytes (rare). Use a one-shot heap temp via
-            // mimalloc directly (PORTING.md forbids `Vec` in hot allocators).
-            let p = mimalloc::mi_malloc(value.len()).cast::<u8>();
-            if p.is_null() {
-                return Err(AllocError);
-            }
-            // SAFETY: `p` is a fresh allocation of `value.len()` bytes; sole owner.
-            let tmp = unsafe { core::slice::from_raw_parts_mut(p, value.len()) };
-            // SAFETY: inner mutex held ⇒ this thread has exclusive access.
-            let r = unsafe { (*this).do_append(&crate::copy_lowercase(value, tmp)) };
-            // SAFETY: `p` was allocated by `mi_malloc` above.
-            unsafe { mimalloc::mi_free(p.cast()) };
-            r?
-        };
-        // SAFETY: see `append`.
-        Ok(unsafe { core::slice::from_raw_parts(ptr, len) })
+    ) -> core::result::Result<&'static [u8], AllocError> {
+        self.append_with(&value, <[u8]>::make_ascii_lowercase)
     }
 
-    /// Returns `(ptr, len)` of the freshly-appended payload (excluding the trailing NUL),
-    /// where `ptr` carries write provenance (`out.as_mut_ptr()`). Callers reconstruct a
-    /// `&[u8]` (`append`) or `&mut [u8]` (`append_mutable`) from it; returning raw parts
-    /// avoids the `&self.backing_buf` ↔ `&mut self.slice_buf` borrowck conflict and
-    /// `&[u8] → &mut [u8]` provenance laundering.
+    /// Append `value` and a NUL. `edit` changes the copy before it is shared.
     #[inline]
-    fn do_append<A: BSSAppendable>(
-        &mut self,
+    fn append_with<A: BSSAppendable>(
+        &self,
         value: &A,
-    ) -> core::result::Result<(*mut u8, usize), AllocError> {
-        let value_len: usize = value.total_len() + 1;
+        edit: impl FnOnce(&mut [u8]),
+    ) -> core::result::Result<&'static [u8], AllocError> {
+        let len = value.total_len();
 
-        let (out_ptr, out_len): (*mut u8, usize);
-        let mut from_heap = false;
-        if value_len + (self.backing_buf_used as usize) < self.backing_buf.len() - 1 {
-            let start = self.backing_buf_used as usize;
-            self.backing_buf_used += value_len as u64;
-            let end = self.backing_buf_used as usize;
+        let mut unused = self.unused.lock();
+        let reserved = unused.backing_buf.split_off_mut(..len + 1);
+        let slot = unused.slice_buf.reserve()?;
+        drop(unused);
 
-            // SAFETY: `backing_buf` is a process-lifetime mapping of
-            // `COUNT*ITEM_LENGTH` writable bytes owned by this singleton; we
-            // hold `&mut self` so no other live borrow of the region exists.
-            // Forming `&mut [u8]` only over `[start..end]` — these bytes are
-            // about to be fully written (payload + trailing NUL), so no uninit
-            // byte is exposed through the reference.
-            let dst: &mut [u8] = unsafe {
-                core::slice::from_raw_parts_mut(
-                    self.backing_buf.as_ptr().cast::<u8>().add(start),
-                    end - start,
-                )
-            };
-            value.copy_into(&mut dst[..value_len - 1]);
-            dst[value_len - 1] = 0;
-
-            (out_ptr, out_len) = (dst.as_mut_ptr(), value_len - 1);
-        } else {
-            // Propagate OOM.
-            let ptr = default_alloc::malloc(value_len).cast::<u8>();
-            if ptr.is_null() {
-                return Err(AllocError);
-            }
-            from_heap = true;
-            // SAFETY: `ptr` is a fresh allocation of `value_len` bytes with no other alias.
-            let value_buf = unsafe { core::slice::from_raw_parts_mut(ptr, value_len) };
-            value.copy_into(&mut value_buf[..value_len - 1]);
-            value_buf[value_len - 1] = 0;
-            let out = &mut value_buf[..value_len - 1];
-            (out_ptr, out_len) = (out.as_mut_ptr(), out.len());
-        }
-
-        let mut result = IndexType::new(
-            u32::MAX >> 1,
-            self.slice_buf_used as usize > Self::MAX_INDEX,
-        );
-
-        if result.is_overflow() {
-            result.set_index(self.overflow_list.len());
-        } else {
-            result.set_index(self.slice_buf_used as u32);
-            self.slice_buf_used += 1;
-        }
-
-        // SAFETY: `out_ptr` addresses self.backing_buf or a process-lifetime alloc, both
-        // outliving 'static (singleton).
-        let stored: &'static [u8] = unsafe { core::slice::from_raw_parts(out_ptr, out_len) };
-
-        if result.is_overflow() {
-            if self.overflow_list.len() == result.index() {
-                if let Err(e) = self.overflow_list.append(stored) {
-                    if from_heap {
-                        // SAFETY: `out_ptr` is the `default_alloc::malloc` above, unreferenced now.
-                        unsafe { default_alloc::free(out_ptr.cast()) };
-                    }
-                    return Err(e);
-                }
-            } else {
-                *self.overflow_list.at_index_mut(result) = stored;
-            }
-        } else {
-            // SAFETY: `slice_buf` is a process-lifetime mapping of `COUNT`
-            // `&[u8]`-sized slots owned by this singleton; `result.index() <
-            // slice_buf_used <= COUNT`; we hold `&mut self`. Raw write — slot
-            // may be uninit.
-            unsafe {
-                self.slice_buf
-                    .as_ptr()
-                    .cast::<MaybeUninit<&'static [u8]>>()
-                    .add(result.index() as usize)
-                    .write(MaybeUninit::new(stored));
-            }
-        }
-        Ok((out_ptr, out_len))
+        let reserved = match reserved {
+            Some(reserved) => reserved,
+            None => Box::leak(Box::try_new_uninit_slice(len + 1).map_err(|_| AllocError)?),
+        };
+        reserved[len].write(0);
+        let mut bytes = BorrowedBuf::from(&mut reserved[..len]);
+        value.write_to(bytes.unfilled()).expect("counted length");
+        let bytes = bytes.into_filled_mut();
+        edit(bytes);
+        Ok(*slot.write(bytes))
     }
 }
 
@@ -1960,11 +1405,11 @@ impl<const COUNT: usize, const ITEM_LENGTH: usize> BSSStringList<COUNT, ITEM_LEN
 
 pub struct BSSMapInner<ValueType, const COUNT: usize, const REMOVE_TRAILING_SLASHES: bool> {
     pub(crate) index: IndexMap,
-    pub overflow_list: OverflowList<ValueType, BSS_OVERFLOW_BLOCK_SIZE>,
-    pub(crate) mutex: Mutex,
+    overflow_list: OverflowList<ValueType, BSS_OVERFLOW_BLOCK_SIZE>,
+    mutex: Mutex<()>,
     // Only `[0..backing_buf_used]` is initialized.
-    pub backing_buf: [MaybeUninit<ValueType>; COUNT],
-    pub backing_buf_used: u16,
+    backing_buf: [MaybeUninit<ValueType>; COUNT],
+    backing_buf_used: u16,
 }
 
 impl<ValueType, const COUNT: usize, const REMOVE_TRAILING_SLASHES: bool>
@@ -1974,27 +1419,17 @@ impl<ValueType, const COUNT: usize, const REMOVE_TRAILING_SLASHES: bool>
 
     /// In-place field initialization into uninitialized storage.
     ///
-    /// SAFETY: `slot` must point to writable, properly-aligned, uninitialized
+    /// SAFETY: `slot` must point to writable, properly-aligned, all-zeros
     /// storage of `size_of::<Self>()` bytes that lives for `'static`.
     /// `backing_buf` is intentionally left uninitialized; only `[0..used]` is read.
     pub unsafe fn init_at(slot: *mut Self) {
         // SAFETY: caller contract — `slot` is a valid, exclusive, aligned
-        // `*mut Self` in all-zeros storage from `bss_heap_init`. The 32 KiB
-        // `overflow_list.list.ptrs` array is already `[None; 4096]` (null
-        // niche), so write only the three counters; `backing_buf` is
-        // intentionally left uninitialized.
+        // `*mut Self` in all-zeros storage from `bss_heap_init`, where `overflow_list` is empty.
         unsafe {
-            addr_of_mut!((*slot).mutex).write(Mutex::new());
+            addr_of_mut!((*slot).mutex).write(Mutex::new(()));
             addr_of_mut!((*slot).index).write(IndexMap::default());
             addr_of_mut!((*slot).backing_buf_used).write(0);
-            OverflowList::init_counters_at(addr_of_mut!((*slot).overflow_list));
         }
-    }
-
-    /// Heap-allocate and initialize a fresh instance. Once-guard is the caller's
-    /// responsibility — use `bss_map_inner!` for the canonical singleton.
-    pub fn init() -> NonNull<Self> {
-        bss_heap_init(Self::init_at)
     }
 
     // With `IndexMap = HashMap`, Drop frees it; singleton Box drop frees instance.
@@ -2128,6 +1563,78 @@ impl<ValueType, const COUNT: usize, const REMOVE_TRAILING_SLASHES: bool>
     }
 }
 
+/// Pointer-sized index value: `None` is `NOT_FOUND`, `Some(None)` is `UNASSIGNED`.
+type OnceSlot<ValueType> = Option<&'static Option<ValueType>>;
+
+/// Like [`BSSMapInner`], but values are immutable after `put` and returned as `&'static`.
+pub struct BSSOnceMap<ValueType: 'static, const COUNT: usize>(Mutex<BSSOnceMapInner<ValueType>>);
+
+struct BSSOnceMapInner<ValueType: 'static> {
+    index: HashMap<HashKeyType, OnceSlot<ValueType>, IndexMapHasher>,
+    slots: BSSSlots<Option<ValueType>, BSS_OVERFLOW_BLOCK_SIZE, OVERFLOW_MAX_BLOCKS>,
+}
+
+/// The [`Result`] of a [`BSSOnceMap`].
+pub struct OnceResult<ValueType: 'static> {
+    hash: HashKeyType,
+    slot: OnceSlot<ValueType>,
+}
+
+impl<ValueType> OnceResult<ValueType> {
+    pub fn has_checked_if_exists(&self) -> bool {
+        !matches!(self.slot, Some(None))
+    }
+
+    pub fn value(&self) -> Option<&'static ValueType> {
+        self.slot?.as_ref()
+    }
+}
+
+impl<ValueType, const COUNT: usize> BSSOnceMap<ValueType, COUNT> {
+    pub fn init() -> &'static Self {
+        let (this, backing_buf) = bss_lazy_slice(COUNT);
+        this.write(Self(Mutex::new(BSSOnceMapInner {
+            index: HashMap::default(),
+            slots: BSSSlots::new(backing_buf),
+        })))
+    }
+
+    pub fn get_or_put(&self, denormalized_key: &[u8]) -> OnceResult<ValueType> {
+        let hash = BSSMapInner::<ValueType, COUNT, true>::key_hash(denormalized_key);
+        let slot = *self.0.lock().index.entry(hash).or_insert(Some(&None));
+        OnceResult { hash, slot }
+    }
+
+    pub fn mark_not_found(&self, result: &OnceResult<ValueType>) {
+        self.0.lock().index.insert(result.hash, None);
+    }
+
+    /// Returns the key's value if it has one and `!replace`. A key removed since `get_or_put` stays removed.
+    pub fn put(
+        &self,
+        result: &OnceResult<ValueType>,
+        value: ValueType,
+        replace: bool,
+    ) -> core::result::Result<&'static ValueType, AllocError> {
+        let BSSOnceMapInner { index, slots } = &mut *self.0.lock();
+        let entry = index.get_mut(&result.hash);
+        if !replace && let Some(&mut Some(Some(existing))) = entry {
+            return Ok(existing);
+        }
+        let slot = &*slots.reserve()?.write(Some(value));
+        if let Some(entry) = entry {
+            *entry = Some(slot);
+        }
+        Ok(slot.as_ref().expect("just written"))
+    }
+
+    /// Returns true if the entry was removed.
+    pub fn remove(&self, denormalized_key: &[u8]) -> bool {
+        let hash = BSSMapInner::<ValueType, COUNT, true>::key_hash(denormalized_key);
+        self.0.lock().index.remove(&hash).is_some()
+    }
+}
+
 // `GenericAllocator` / `Borrowed<A>` / `Nullable<A>` are dropped — they modelled
 // an allocator-borrowing discipline (avoid double-free), which Rust's
 // ownership already enforces.
@@ -2136,7 +1643,6 @@ impl<ValueType, const COUNT: usize, const REMOVE_TRAILING_SLASHES: bool>
 // `basic` module selection
 // ──────────────────────────────────────────────────────────────────────────
 
-// The real impl is `impl GlobalAlloc for Mimalloc` above.
 #[path = "basic.rs"]
 pub mod basic;
 

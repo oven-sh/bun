@@ -3,7 +3,7 @@ use core::ffi::c_int;
 use crate::{JSValue, VM, WrapperGuard};
 use bun_core as bstr;
 
-bun_opaque::opaque_ffi! {
+bun_opaque::opaque_handle! {
     /// Opaque FFI handle for WebCore::DOMURL (C++ side).
     pub struct DOMURL;
 }
@@ -13,6 +13,7 @@ bun_opaque::opaque_ffi! {
 // call → `safe fn`.
 unsafe extern "C" {
     safe fn WebCore__DOMURL__cast_(value: JSValue, vm: &VM) -> *mut DOMURL;
+    safe fn WebCore__DOMURL__validHref(this: &DOMURL) -> bstr::String;
     safe fn WebCore__DOMURL__fileSystemPath(this: &DOMURL, error_code: &mut c_int) -> bstr::String;
 }
 
@@ -37,6 +38,10 @@ impl DOMURL {
             value,
             crate::virtual_machine::VirtualMachine::get().global().vm(),
         )
+    }
+
+    pub fn valid_href(&self) -> Option<bstr::String> {
+        Some(WebCore__DOMURL__validHref(self)).filter(|it| !it.is_dead())
     }
 
     pub fn file_system_path(&self) -> Result<bstr::String, ToFileSystemPathError> {

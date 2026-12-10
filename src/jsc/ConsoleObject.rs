@@ -5,14 +5,14 @@
 
 use crate::ComptimeStringMapExt as _;
 use core::cell::{Cell, RefCell};
-use core::ffi::c_void;
 use core::mem::ManuallyDrop;
 
 use crate as jsc;
 use crate::virtual_machine::VirtualMachine;
-use crate::{EventType, JSGlobalObject, JSPromise, JSValue, JsCell, JsResult};
+use crate::{EventType, JSGlobalObject, JSValue, JsCell, JsResult, StringJsc as _};
 use bun_collections::HashMap;
 use bun_core::io::WriterStorage;
+use bun_core::output::Destination;
 use bun_core::{EncodedSlice, String as BunString, strings};
 use bun_core::{Output, StackCheck};
 
@@ -78,17 +78,16 @@ macro_rules! pfmt {
 // ConsoleObject
 // ───────────────────────────────────────────────────────────────────────────
 
-/// Default depth for `console.log` object inspection.
-/// Only `--console-depth` CLI flag and `console.depth` bunfig option should modify this.
-const DEFAULT_CONSOLE_LOG_DEPTH: u16 = 2;
-
 type Counter = HashMap<u64, u32>;
+
+const DEFAULT_CONSOLE_LOG_DEPTH: u16 = 2;
 
 pub struct ConsoleObject {
     error_writer: WriterStorage<4096>,
     writer: WriterStorage<4096>,
 
     default_indent: Cell<u16>,
+    max_depth: u16,
 
     counts: JsCell<Counter>,
 }
@@ -101,13 +100,18 @@ impl core::fmt::Display for ConsoleObject {
 }
 
 impl ConsoleObject {
-    pub(crate) fn new(error_writer: Output::StreamType, writer: Output::StreamType) -> Box<Self> {
+    pub(crate) fn new(
+        error_writer: Output::StreamType,
+        writer: Output::StreamType,
+        max_depth: Option<u16>,
+    ) -> Box<Self> {
         Box::write(
             Box::new_uninit(),
             ConsoleObject {
                 error_writer: WriterStorage::new(error_writer.0),
                 writer: WriterStorage::new(writer.0),
                 default_indent: Cell::new(0),
+                max_depth: max_depth.unwrap_or(DEFAULT_CONSOLE_LOG_DEPTH),
                 counts: JsCell::default(),
             },
         )
@@ -303,6 +307,92 @@ fn throw_for_removed_table_printer(global: &JSGlobalObject) -> jsc::JsError {
     jsc::JsError::Thrown
 }
 
+/// What publishes to `console.log` of `node:diagnostics_channel`, while that has subscribers.
+fn log_hook(global: &JSGlobalObject) -> Option<JSValue> {
+    let hook = crate::cpp::Bun__consoleLogDiagnosticsHook(global);
+    (!hook.is_empty()).then_some(hook)
+}
+
+/// In Node `method` calls `console.log()`. The hook makes its arguments from `values`.
+/// True if a subscriber changed them: they are printed then, in place of what `method` prints.
+fn publish_log(
+    global: &JSGlobalObject,
+    hook: JSValue,
+    method: &'static str,
+    stream: Destination,
+    values: JSValue,
+) -> JsResult<bool> {
+    /// As for `console.log()`, in ConsoleObject.cpp.
+    const MAX_PRINTED: u64 = 255;
+
+    let method = BunString::static_(method).to_js(global)?;
+    let changed = hook.call_for_running_script(global, JSValue::UNDEFINED, &[values, method])?;
+    if changed.is_undefined() {
+        return Ok(false);
+    }
+    crate::MarkedArgumentBuffer::new(|rooted| {
+        let mut printed = Vec::new();
+        for index in 0..changed.get_length(global)?.min(MAX_PRINTED) {
+            let value = changed.get_index(global, index as u32)?;
+            rooted.append(value);
+            printed.push(value);
+        }
+        if printed.is_empty() {
+            printed.push(JSValue::js_empty_string(global));
+        }
+        print_message(
+            MessageType::Log,
+            MessageLevel::Log,
+            stream,
+            global,
+            &printed,
+        )
+    })?;
+    Ok(true)
+}
+
+/// True if nothing is left to print.
+#[cold]
+fn publish_labelled(
+    global: &JSGlobalObject,
+    hook: JSValue,
+    method: &'static str,
+    stream: Destination,
+    label: &BunString,
+    value: f64,
+    rest: &[JSValue],
+) -> bool {
+    let publish = || {
+        let head = [label.to_js(global)?, JSValue::js_number(value)];
+        let values = JSValue::create_empty_array(global, head.len() + rest.len())?;
+        for (index, &value) in head.iter().chain(rest).enumerate() {
+            values.put_index(global, index as u32, value)?;
+        }
+        publish_log(global, hook, method, stream, values)
+    };
+    publish().unwrap_or_else(|err| {
+        leave_pending(global, err);
+        true
+    })
+}
+
+#[cold]
+fn publish_table(global: &JSGlobalObject, hook: JSValue, text: &[u8]) -> JsResult<bool> {
+    let text = text.strip_suffix(b"\n").unwrap_or(text);
+    let text = crate::bun_string_jsc::create_utf8_for_js(global, text)?;
+    let values = JSValue::create_array_from_slice(global, &[text])?;
+    publish_log(global, hook, "table", Destination::Stdout, values)
+}
+
+/// The exception is already set on the VM (`JsError::Thrown`); for OOM
+/// make sure something is pending. Mirrors `host_fn::void_from_js_error`.
+fn leave_pending(global: &JSGlobalObject, err: jsc::JsError) {
+    if matches!(err, jsc::JsError::OutOfMemory) {
+        global.throw_out_of_memory_value();
+    }
+    debug_assert!(global.has_exception());
+}
+
 /// <https://console.spec.whatwg.org/#formatter>
 pub fn message_with_type_and_level(
     message_type: MessageType,
@@ -310,13 +400,12 @@ pub fn message_with_type_and_level(
     global: &JSGlobalObject,
     vals: &[JSValue],
 ) {
-    if let Err(err) = message_with_type_and_level_(message_type, level, global, vals) {
-        // The exception is already set on the VM (`JsError::Thrown`); for OOM
-        // make sure something is pending. Mirrors `host_fn::void_from_js_error`.
-        if matches!(err, jsc::JsError::OutOfMemory) {
-            global.throw_out_of_memory_value();
-        }
-        debug_assert!(global.has_exception());
+    let stream = match level {
+        MessageLevel::Warning | MessageLevel::Error => Destination::Stderr,
+        _ => Destination::Stdout,
+    };
+    if let Err(err) = print_message(message_type, level, stream, global, vals) {
+        leave_pending(global, err);
     }
 }
 
@@ -360,9 +449,10 @@ fn print_one_text(level: MessageLevel, global: &JSGlobalObject, text: JSValue) -
     Ok(())
 }
 
-fn message_with_type_and_level_(
+fn print_message(
     message_type: MessageType,
     level: MessageLevel,
+    stream: Destination,
     global: &JSGlobalObject,
     vals: &[JSValue],
 ) -> JsResult<()> {
@@ -390,9 +480,9 @@ fn message_with_type_and_level_(
 
     // Lock/unlock a mutex incase two JS threads are console.log'ing at the same
     // time. We do this the slightly annoying way to avoid assigning a pointer.
-    let use_stderr = matches!(level, MessageLevel::Warning | MessageLevel::Error)
-        || message_type == MessageType::Assert;
-    let _stream_lock = ConsoleStreamLock::acquire(use_stderr);
+    let is_stderr = stream == Destination::Stderr;
+    let use_stderr = is_stderr || message_type == MessageType::Assert;
+    let stream_lock = ConsoleStreamLock::acquire(use_stderr);
 
     if message_type == MessageType::Clear {
         Output::reset_terminal();
@@ -411,7 +501,7 @@ fn message_with_type_and_level_(
         return Ok(());
     }
 
-    let enable_colors = if matches!(level, MessageLevel::Warning | MessageLevel::Error) {
+    let enable_colors = if is_stderr {
         Output::enable_ansi_colors_stderr()
     } else {
         Output::enable_ansi_colors_stdout()
@@ -419,7 +509,7 @@ fn message_with_type_and_level_(
 
     let default_indent = console.default_indent.get();
 
-    let mut raw_writer = if matches!(level, MessageLevel::Warning | MessageLevel::Error) {
+    let mut raw_writer = if is_stderr {
         console.error_writer()
     } else {
         console.writer()
@@ -435,17 +525,13 @@ fn message_with_type_and_level_(
     }
 
     let mut print_length = vals.len();
-    // Get console depth from CLI options or bunfig, fallback to default.
-    let console_depth = bun_options_types::context::try_get()
-        .and_then(|ctx| ctx.runtime_options.console_depth)
-        .unwrap_or(DEFAULT_CONSOLE_LOG_DEPTH);
 
     let mut print_options = FormatOptions {
         enable_colors,
         add_newline: true,
         flush: true,
         default_indent,
-        max_depth: console_depth,
+        max_depth: console.max_depth,
         error_display_level: match level {
             MessageLevel::Error => ErrorDisplayLevel::Full,
             MessageLevel::Warning => ErrorDisplayLevel::Warn,
@@ -470,10 +556,23 @@ fn message_with_type_and_level_(
             let mut table_printer = TablePrinter::init(global, level, tabular_data, properties)?;
             table_printer.value_formatter.indent += u32::from(default_indent);
 
-            if enable_colors {
-                let _ = table_printer.print_table::<true>(writer);
+            let hook = log_hook(global);
+            let mut text: Vec<u8> = Vec::new();
+            let target: &mut dyn bun_io::Write = if hook.is_some() { &mut text } else { writer };
+            let printed = if enable_colors {
+                table_printer.print_table::<true>(target)
             } else {
-                let _ = table_printer.print_table::<false>(writer);
+                table_printer.print_table::<false>(target)
+            };
+            if let (Some(hook), Ok(())) = (hook, printed) {
+                // A subscriber can wait for a thread that prints.
+                drop(stream_lock);
+                if !publish_table(global, hook, &text)? {
+                    let _stream_lock = ConsoleStreamLock::acquire(use_stderr);
+                    let _ = writer.write_all(&text);
+                    let _ = writer.flush();
+                }
+                return Ok(());
             }
             let _ = writer.flush();
             return Ok(());
@@ -871,57 +970,15 @@ impl<'a> TablePrinter<'a> {
         let mut rows: Vec<CollectedRow> = Vec::new();
         {
             if self.is_iterable {
-                struct Ctx<'c, 'a> {
-                    this: &'c mut TablePrinter<'a>,
-                    cell_text: &'c mut Vec<u8>,
-                    columns: &'c mut Vec<Column>,
-                    rows: &'c mut Vec<CollectedRow>,
-                    idx: u32,
-                    err: Option<jsc::JsError>,
-                }
-                // Capture before constructing `ctx` (which mutably borrows `*self`).
-                let tabular_data = self.tabular_data;
-                let mut ctx = Ctx {
-                    this: self,
-                    cell_text: &mut cell_text,
-                    columns: &mut columns,
-                    rows: &mut rows,
-                    idx: 0,
-                    err: None,
-                };
-                extern "C" fn callback<const C: bool>(
-                    _: *mut jsc::VM,
-                    _: &JSGlobalObject,
-                    ctx: *mut c_void,
-                    value: JSValue,
-                ) {
-                    // SAFETY: ctx points to the stack `Ctx` above.
-                    let ctx = unsafe { bun_ptr::callback_ctx::<Ctx<'_, '_>>(ctx) };
-                    // Once a cell failed, a JS exception may be pending (or
-                    // the VM terminating); don't re-enter user code for the
-                    // remaining elements.
-                    if ctx.err.is_some() {
-                        return;
-                    }
-                    match ctx.this.collect_row::<C>(
-                        ctx.cell_text,
-                        ctx.columns,
-                        RowKey::Num(ctx.idx),
+                self.tabular_data.try_for_each(global_object, |value| {
+                    self.collect_row::<ENABLE_ANSI_COLORS>(
+                        &mut cell_text,
+                        &mut columns,
+                        RowKey::Num(rows.len() as u32),
                         value,
-                    ) {
-                        Ok(row) => ctx.rows.push(row),
-                        Err(err) => ctx.err = Some(err),
-                    }
-                    ctx.idx += 1;
-                }
-                tabular_data.for_each_with_context(
-                    global_object,
-                    (&raw mut ctx).cast::<c_void>(),
-                    callback::<ENABLE_ANSI_COLORS>,
-                )?;
-                if let Some(err) = ctx.err {
-                    return Err(err);
-                }
+                    )
+                    .map(|row| rows.push(row))
+                })?;
             } else {
                 let tabular_obj = self.tabular_data.to_object(global_object)?;
                 let rows_iter = jsc::JSPropertyIterator::init(
@@ -1184,6 +1241,26 @@ impl FormatOptions {
 // ───────────────────────────────────────────────────────────────────────────
 // format2
 // ───────────────────────────────────────────────────────────────────────────
+
+/// For the message of an error.
+pub fn inspect_single_line(global: &JSGlobalObject, value: JSValue) -> JsResult<Vec<u8>> {
+    let mut text = Vec::new();
+    let options = FormatOptions {
+        enable_colors: false,
+        add_newline: false,
+        flush: false,
+        max_depth: u16::MAX,
+        quote_strings: true,
+        ordered_properties: false,
+        single_line: true,
+        ..Default::default()
+    };
+    format2(MessageLevel::Debug, global, &[value], &mut text, options)?;
+    if global.has_exception() {
+        return Err(jsc::JsError::Thrown);
+    }
+    Ok(text)
+}
 
 pub fn format2(
     level: MessageLevel,
@@ -1453,7 +1530,6 @@ pub mod formatter {
         /// Pooled backing for `map`. `None` until the first cell that can have
         /// circular refs is formatted; `Drop` returns it to `visited::Pool`.
         pub(crate) map_node: ManuallyDrop<Option<Box<visited::PoolNode>>>,
-        pub(crate) hide_native: bool,
         pub(crate) indent: u32,
         pub depth: u16,
         pub(crate) max_depth: u16,
@@ -1489,7 +1565,6 @@ pub mod formatter {
                 remaining_values: bun_ptr::RawSlice::EMPTY,
                 map: visited::Map::default(),
                 map_node: ManuallyDrop::new(None),
-                hide_native: false,
                 indent: 0,
                 depth: 0,
                 max_depth: 8,
@@ -1527,7 +1602,6 @@ pub mod formatter {
                 remaining_values: self.remaining_values,
                 map: visited::Map::default(),
                 map_node: ManuallyDrop::new(None),
-                hide_native: self.hide_native,
                 indent: self.indent,
                 depth: self.depth,
                 max_depth: self.max_depth,
@@ -2640,14 +2714,9 @@ pub mod formatter {
         pub(crate) extern "C" fn for_each(
             _: *mut jsc::VM,
             global_object: &JSGlobalObject,
-            ctx: *mut c_void,
+            this: &mut Self,
             next_value: JSValue,
         ) {
-            // SAFETY: ctx points to the stack-allocated `Self` passed by the caller via the C forEach callback.
-            let Some(ctx) = (unsafe { ctx.cast::<Self>().as_mut() }) else {
-                return;
-            };
-            let this = ctx;
             if this.formatter.failed {
                 return;
             }
@@ -2737,13 +2806,9 @@ pub mod formatter {
         pub(crate) extern "C" fn for_each(
             _: *mut jsc::VM,
             global_object: &JSGlobalObject,
-            ctx: *mut c_void,
+            this: &mut Self,
             next_value: JSValue,
         ) {
-            // SAFETY: ctx points to the stack-allocated `Self` passed by the caller via the C forEach callback.
-            let Some(this) = (unsafe { ctx.cast::<Self>().as_mut() }) else {
-                return;
-            };
             if this.formatter.failed {
                 return;
             }
@@ -2998,17 +3063,12 @@ pub mod formatter {
 
         pub(crate) extern "C" fn for_each(
             global_this: &JSGlobalObject,
-            ctx_ptr: *mut c_void,
+            ctx: &mut Self,
             key: &EncodedSlice,
             value: JSValue,
             is_symbol: bool,
             is_private_symbol: bool,
         ) {
-            // SAFETY: ctx_ptr points to the stack-allocated `Self` passed by the caller via the C forEach callback.
-            let Some(ctx) = (unsafe { ctx_ptr.cast::<Self>().as_mut() }) else {
-                return;
-            };
-
             let Some(tag) =
                 Self::for_each_prelude(ctx, global_this, key, value, is_symbol, is_private_symbol)
             else {
@@ -3894,14 +3954,15 @@ pub mod formatter {
                 failed: false,
                 estimated_line_length: &mut self.estimated_line_length,
             };
-            // `JSCell` is an `opaque_ffi!` ZST handle; `opaque_ref` is the
-            // centralised non-null deref proof (tag only produced for cells).
-            let cell = jsc::JSCell::opaque_ref(value.to_cell().expect("GetterSetter is a cell"));
             let (has_getter, has_setter) = if CUSTOM {
-                let gs = cell.get_custom_getter_setter();
+                let gs = value
+                    .as_custom_getter_setter()
+                    .expect("Tag::CustomGetterSetter is a CustomGetterSetter");
                 (!gs.is_getter_null(), !gs.is_setter_null())
             } else {
-                let gs = cell.get_getter_setter();
+                let gs = value
+                    .as_getter_setter()
+                    .expect("Tag::GetterSetter is a GetterSetter");
                 (!gs.is_getter_null(), !gs.is_setter_null())
             };
             if has_getter && has_setter {
@@ -3948,9 +4009,7 @@ pub mod formatter {
             writer.write_all(b"Promise { ");
             writer.write_all(pfmt!("<r><cyan>", C).as_bytes());
 
-            // `JSPromise` is an `opaque_ffi!` ZST handle; `opaque_ref` is the
-            // centralised non-null deref proof (Tag::Promise ⇒ value is a cell).
-            let promise: &JSPromise = JSPromise::opaque_ref(value.encoded() as *const JSPromise);
+            let promise = value.as_promise().expect("Tag::Promise is a promise");
             match promise.status() {
                 jsc::js_promise::Status::Pending => writer.write_all(b"<pending>"),
                 jsc::js_promise::Status::Fulfilled => writer.write_all(b"<resolved>"),
@@ -4347,8 +4406,8 @@ pub mod formatter {
                     };
                     value.for_each_property_non_indexed(
                         global_this,
-                        (&raw mut iter).cast::<c_void>(),
-                        PropertyIteratorCtx::<C>::for_each,
+                        &mut iter,
+                        PropertyIteratorCtx::for_each,
                     )?;
                     if self.failed {
                         return Ok(());
@@ -4480,11 +4539,7 @@ pub mod formatter {
                         writer: writer_,
                         count: 0,
                     };
-                    value.for_each(
-                        global_this,
-                        (&raw mut iter).cast::<c_void>(),
-                        MapIteratorCtx::<C, false, true>::for_each,
-                    )?;
+                    value.for_each(global_this, &mut iter, MapIteratorCtx::for_each)?;
                     let count = iter.count;
                     if iter.formatter.failed {
                         return Ok(());
@@ -4498,11 +4553,7 @@ pub mod formatter {
                         writer: writer_,
                         count: 0,
                     };
-                    value.for_each(
-                        global_this,
-                        (&raw mut iter).cast::<c_void>(),
-                        MapIteratorCtx::<C, false, false>::for_each,
-                    )?;
+                    value.for_each(global_this, &mut iter, MapIteratorCtx::for_each)?;
                     if iter.formatter.failed {
                         return Ok(());
                     }
@@ -4542,11 +4593,7 @@ pub mod formatter {
                         writer: writer_,
                         count: 0,
                     };
-                    value.for_each(
-                        global_this,
-                        (&raw mut iter).cast::<c_void>(),
-                        MapIteratorCtx::<C, true, true>::for_each,
-                    )?;
+                    value.for_each(global_this, &mut iter, MapIteratorCtx::for_each)?;
                     let count = iter.count;
                     if iter.formatter.failed {
                         return Ok(());
@@ -4561,11 +4608,7 @@ pub mod formatter {
                         writer: writer_,
                         count: 0,
                     };
-                    value.for_each(
-                        global_this,
-                        (&raw mut iter).cast::<c_void>(),
-                        MapIteratorCtx::<C, true, false>::for_each,
-                    )?;
+                    value.for_each(global_this, &mut iter, MapIteratorCtx::for_each)?;
                     let count = iter.count;
                     if iter.formatter.failed {
                         return Ok(());
@@ -4629,11 +4672,7 @@ pub mod formatter {
                         writer: writer_,
                         is_first: true,
                     };
-                    value.for_each(
-                        global_this,
-                        (&raw mut iter).cast::<c_void>(),
-                        SetIteratorCtx::<C, true>::for_each,
-                    )?;
+                    value.for_each(global_this, &mut iter, SetIteratorCtx::for_each)?;
                     let is_first = iter.is_first;
                     if iter.formatter.failed {
                         return Ok(());
@@ -4647,11 +4686,7 @@ pub mod formatter {
                         writer: writer_,
                         is_first: true,
                     };
-                    value.for_each(
-                        global_this,
-                        (&raw mut iter).cast::<c_void>(),
-                        SetIteratorCtx::<C, false>::for_each,
-                    )?;
+                    value.for_each(global_this, &mut iter, SetIteratorCtx::for_each)?;
                     if iter.formatter.failed {
                         return Ok(());
                     }
@@ -5246,21 +5281,17 @@ pub mod formatter {
             if ordered_properties {
                 value.for_each_property_ordered(
                     global_this,
-                    (&raw mut iter).cast::<c_void>(),
-                    PropertyIteratorCtx::<C>::for_each,
+                    &mut iter,
+                    PropertyIteratorCtx::for_each,
                 )?;
             } else if call_own_getters {
                 value.for_each_property_calling_own_getters(
                     global_this,
-                    (&raw mut iter).cast::<c_void>(),
-                    PropertyIteratorCtx::<C>::for_each,
+                    &mut iter,
+                    PropertyIteratorCtx::for_each,
                 )?;
             } else {
-                value.for_each_property(
-                    global_this,
-                    (&raw mut iter).cast::<c_void>(),
-                    PropertyIteratorCtx::<C>::for_each,
-                )?;
+                value.for_each_property(global_this, &mut iter, PropertyIteratorCtx::for_each)?;
             }
 
             // Extract what we need from `iter` so its `&mut self` / `&mut writer_`
@@ -5601,8 +5632,8 @@ pub(crate) extern "C" fn Bun__ConsoleObject__count(
     label: &BunString,
 ) {
     let this = vm_console(global_this);
-    let label = label.to_utf8();
-    let slice: &[u8] = &label;
+    let utf8 = label.to_utf8();
+    let slice: &[u8] = &utf8;
     let hash = bun_wyhash::hash(slice);
     // we don't want to store these strings, it will take too much memory
     let current = this.counts.with_mut(|counts| {
@@ -5615,6 +5646,20 @@ pub(crate) extern "C" fn Bun__ConsoleObject__count(
         *counter.value_ptr = current;
         current
     });
+
+    if let Some(hook) = log_hook(global_this)
+        && publish_labelled(
+            global_this,
+            hook,
+            "count",
+            Destination::Stdout,
+            label,
+            f64::from(current),
+            &[],
+        )
+    {
+        return;
+    }
 
     let writer = this.writer();
     if Output::enable_ansi_colors_stdout() {
@@ -5674,13 +5719,13 @@ pub(crate) extern "C" fn Bun__ConsoleObject__time(label: &BunString) {
 
 #[unsafe(no_mangle)]
 #[crate::host_call]
-pub(crate) extern "C" fn Bun__ConsoleObject__timeEnd(label: &BunString) {
+pub(crate) extern "C" fn Bun__ConsoleObject__timeEnd(global: &JSGlobalObject, label: &BunString) {
     if !PENDING_TIME_LOGS_LOADED.with(|c| c.get()) {
         return;
     }
 
-    let label = label.to_utf8();
-    let slice: &[u8] = &label;
+    let utf8 = label.to_utf8();
+    let slice: &[u8] = &utf8;
     let id = bun_wyhash::hash(slice);
     // Replace the slot with `None`, returning the previous value.
     let Some(prev) = PENDING_TIME_LOGS.with_borrow_mut(|m| m.get_mut(&id).map(|slot| slot.take()))
@@ -5689,9 +5734,22 @@ pub(crate) extern "C" fn Bun__ConsoleObject__timeEnd(label: &BunString) {
     };
     let Some(value) = prev else { return };
     // get the duration in microseconds, then display it in milliseconds
-    Output::print_elapsed(
-        (value.read() / bun_core::time::NS_PER_US) as f64 / bun_core::time::US_PER_MS as f64,
-    );
+    let elapsed =
+        (value.read() / bun_core::time::NS_PER_US) as f64 / bun_core::time::US_PER_MS as f64;
+    if let Some(hook) = log_hook(global)
+        && publish_labelled(
+            global,
+            hook,
+            "time",
+            Destination::Stderr,
+            label,
+            elapsed,
+            &[],
+        )
+    {
+        return;
+    }
+    Output::print_elapsed(elapsed);
     match slice.len() {
         0 => Output::print_errorln(format_args!("")),
         _ => Output::print_errorln(format_args!(" {}", bstr::BStr::new(slice))),
@@ -5700,28 +5758,35 @@ pub(crate) extern "C" fn Bun__ConsoleObject__timeEnd(label: &BunString) {
     Output::flush();
 }
 
-#[unsafe(no_mangle)]
-#[crate::host_call]
-pub(crate) extern "C" fn Bun__ConsoleObject__timeLog(
-    global: &JSGlobalObject,
-    label: &BunString,
-    args: *const JSValue,
-    args_len: usize,
-) {
+// HOST_EXPORT(Bun__ConsoleObject__timeLog, jsc)
+pub fn time_log(global: &JSGlobalObject, label: &BunString, args: &[JSValue]) {
     if !PENDING_TIME_LOGS_LOADED.with(|c| c.get()) {
         return;
     }
 
-    let label = label.to_utf8();
-    let slice: &[u8] = &label;
+    let utf8 = label.to_utf8();
+    let slice: &[u8] = &utf8;
     let id = bun_wyhash::hash(slice);
     let Some(Some(value)) = PENDING_TIME_LOGS.with_borrow(|m| m.get(&id).copied()) else {
         return;
     };
     // get the duration in microseconds, then display it in milliseconds
-    Output::print_elapsed(
-        (value.read() / bun_core::time::NS_PER_US) as f64 / bun_core::time::US_PER_MS as f64,
-    );
+    let elapsed =
+        (value.read() / bun_core::time::NS_PER_US) as f64 / bun_core::time::US_PER_MS as f64;
+    if let Some(hook) = log_hook(global)
+        && publish_labelled(
+            global,
+            hook,
+            "time",
+            Destination::Stderr,
+            label,
+            elapsed,
+            args,
+        )
+    {
+        return;
+    }
+    Output::print_elapsed(elapsed);
     match slice.len() {
         0 => {}
         _ => Output::print_error(format_args!(" {}", bstr::BStr::new(slice))),
@@ -5732,13 +5797,11 @@ pub(crate) extern "C" fn Bun__ConsoleObject__timeLog(
     // `Formatter` has a `Drop` impl, so struct-update from a
     // temporary is rejected (E0509). Construct via `new()` then mutate.
     let mut fmt = Formatter::new(global);
-    fmt.max_depth = bun_options_types::context::try_get()
-        .and_then(|ctx| ctx.runtime_options.console_depth)
-        .unwrap_or(DEFAULT_CONSOLE_LOG_DEPTH);
+    let console = vm_console(global);
+    fmt.max_depth = console.max_depth;
     fmt.can_throw_stack_overflow = true;
-    let mut writer = vm_console(global).error_writer();
-    // SAFETY: caller passes a valid (args, args_len) pair.
-    for &arg in unsafe { bun_core::ffi::slice(args, args_len) } {
+    let mut writer = console.error_writer();
+    for &arg in args {
         let Ok(tag) = formatter::Tag::get(arg, global) else {
             return;
         };
@@ -5776,31 +5839,22 @@ pub(crate) extern "C" fn Bun__ConsoleObject__printOneText(
     text: JSValue,
 ) {
     if let Err(err) = print_one_text(MessageLevel::from_raw(level), global, text) {
-        if matches!(err, jsc::JsError::OutOfMemory) {
-            global.throw_out_of_memory_value();
-        }
-        debug_assert!(global.has_exception());
+        leave_pending(global, err);
     }
 }
 
-#[unsafe(no_mangle)]
-#[crate::host_call]
-pub(crate) extern "C" fn Bun__ConsoleObject__messageWithTypeAndLevel(
-    // Taking the
-    // exhaustive Rust enums by value at the C ABI would be UB on an
-    // out-of-range discriminant, so accept the raw `u32` (matching the C++
-    // header in `bindings/headers.h`) and clamp via `from_raw`.
+// HOST_EXPORT(Bun__ConsoleObject__messageWithTypeAndLevel, jsc)
+pub fn message_with_raw_type_and_level(
     message_type: u32,
     level: u32,
     global: &JSGlobalObject,
-    vals: *const JSValue,
-    len: usize,
+    vals: &[JSValue],
 ) {
+    // Raw integers, because an out-of-range discriminant in a Rust enum is undefined behavior.
     message_with_type_and_level(
         MessageType::from_raw(message_type),
         MessageLevel::from_raw(level),
         global,
-        // SAFETY: C++ passes its stack array `jsArgs` and the number of values it wrote to it.
-        unsafe { core::slice::from_raw_parts(vals, len) },
+        vals,
     );
 }

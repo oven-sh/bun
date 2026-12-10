@@ -84,7 +84,7 @@ impl DevServer {
 
         StaticRoute::send_blob_then_deinit(
             resp,
-            crate::webcore::blob::Any::from_array_list(buf),
+            crate::webcore::blob::Any::from_owned_slice(buf),
             crate::server::static_route::InitFromBytesOptions {
                 mime_type: Some(&MimeType::HTML),
                 server: self.server,
@@ -295,7 +295,7 @@ impl DevServer {
                     route_bundle::State::PossibleBundlingFailures;
             }
 
-            self.publish(HmrTopic::Errors, &payload, Opcode::BINARY);
+            self.publish(HmrTopic::Errors, &payload, Opcode::Binary);
         } else if !self.graphs.incremental_result.failures_removed.is_empty() {
             let mut payload: Vec<u8> = Vec::with_capacity(
                 ::core::mem::size_of::<MessageId>()
@@ -315,7 +315,7 @@ impl DevServer {
                 payload.extend_from_slice(&removed.get_owner().encode().bits().to_le_bytes());
             }
 
-            self.publish(HmrTopic::Errors, &payload, Opcode::BINARY);
+            self.publish(HmrTopic::Errors, &payload, Opcode::Binary);
         }
 
         self.graphs.incremental_result.failures_removed.clear();
@@ -396,7 +396,7 @@ impl DevServer {
         &mut self,
         abs_path: &[u8],
         graph: bake::Graph,
-    ) -> crate::Result<&mut Log> {
+    ) -> crate::Result<&Log> {
         debug_assert!(self.current_bundle.is_some());
 
         let _g = self.graph_safety_lock.guard();

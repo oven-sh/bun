@@ -1,6 +1,7 @@
 #[cfg(test)]
 mod tests;
 
+use bun_sort::{NumberKey, SortByNumber};
 use core::hash::Hash;
 use core::mem::{replace, take};
 
@@ -10,7 +11,7 @@ use bun_sema::atom::Atom;
 use bun_sema::check::aot::TypeIdentity;
 use bun_sema::erasure::PackedTypeRanges;
 use bun_sema::program::FileId;
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 
 use super::CheckerTypeId;
 use super::convert::FamilyFacts;
@@ -19,8 +20,8 @@ use super::tables::{SharedTables, TableLengths, TaskState, UnitTables};
 use crate::builtins::id::BuiltinId;
 use crate::ir::generated::{
     Data, DeclaredRecord, EvalScope, ExpectedResult, Field, Function, FunctionRole,
-    FunctionVisibility, Layout, LayoutFlags, ModuleInstance, ModuleLink, RuntimeFunctionEntry,
-    SourcePositions, SourceRange, Variable,
+    FunctionVisibility, Layout, LayoutFlags, ModuleInstance, ModuleLink, ModuleReferenceKind,
+    RuntimeFunctionEntry, SourcePositions, SourceRange, Variable,
 };
 use crate::ir::{
     DataId, EvalScopeId, ExpectedResultId, FunctionId, FunctionKey, Id, LayoutId, LayoutKey,
@@ -36,7 +37,18 @@ pub struct ModuleFragment {
     pub data: Option<DataId>,
     pub positions: SourcePositions,
     pub erased_type_ranges: Option<PackedTypeRanges>,
+    /// In the order of their starts.
+    pub appended_texts: Vec<AppendedText>,
     pub throws_at_load: bool,
+    /// The code names a variable of each, and the `import()` that would load it is never reached.
+    pub files_named_without_load: Vec<FileId>,
+}
+
+/// An evaluated string, which the loader has put behind the text of a file.
+#[derive(Copy, Clone)]
+pub struct AppendedText {
+    pub start: u32,
+    pub call_at: u32,
 }
 
 /// A name that the code of a class uses off its instances, which the class it extends may have.
@@ -45,6 +57,9 @@ pub struct NameOfHeir {
     pub heir: LayoutId,
     pub parent_is_parameter: bool,
     pub name: PropertyKeyId,
+}
+bun_sort::number_key! {
+    NameOfHeir: (LayoutId, bool, PropertyKeyId), |it| (it.heir, it.parent_is_parameter, it.name);
 }
 
 pub struct Fragment {
@@ -63,6 +78,7 @@ pub struct Fragment {
     pub written_keys: Vec<PropertyKeyId>,
     pub read_keys: Vec<PropertyKeyId>,
     pub keys_laid_by_descriptors: Vec<PropertyKeyId>,
+    pub keys_written_by_parsers: Vec<PropertyKeyId>,
     pub variables: Vec<(VariableId, Variable)>,
     pub eval_scopes: Vec<(EvalScopeId, EvalScope)>,
     pub data: Vec<(DataId, Data)>,
@@ -228,8 +244,8 @@ fn add_record<I: Id, R>(records: &mut Vec<(I, R)>, count_in_tables: &mut u32, re
     id
 }
 
-fn sort_and_dedup<T: Ord>(mut list: Vec<T>) -> Vec<T> {
-    list.sort_unstable();
+fn sort_and_dedup<T: NumberKey + PartialEq>(mut list: Vec<T>) -> Vec<T> {
+    list.sort_numbers();
     list.dedup();
     list
 }
@@ -276,6 +292,7 @@ pub(crate) struct FragmentBuilder {
     written_keys: Vec<PropertyKeyId>,
     read_keys: Vec<PropertyKeyId>,
     keys_laid_by_descriptors: Vec<PropertyKeyId>,
+    keys_written_by_parsers: Vec<PropertyKeyId>,
     variables: Vec<(VariableId, Variable)>,
     eval_scope_count: u32,
     eval_scopes: Vec<(EvalScopeId, EvalScope)>,
@@ -336,6 +353,7 @@ impl FragmentBuilder {
             written_keys: Vec::new(),
             read_keys: Vec::new(),
             keys_laid_by_descriptors: Vec::new(),
+            keys_written_by_parsers: Vec::new(),
             variables: Vec::new(),
             eval_scope_count: tables.eval_scope_count,
             eval_scopes: Vec::new(),
@@ -552,6 +570,11 @@ impl FragmentBuilder {
         self.keys_laid_by_descriptors.push(key);
     }
 
+    /// An object that a parser makes has it, if the text says so.
+    pub(crate) fn note_key_written_by_parser(&mut self, key: PropertyKeyId) {
+        self.keys_written_by_parsers.push(key);
+    }
+
     pub(crate) fn note_read(&mut self, key: PropertyKeyId) {
         let (word, bit) = (key.index() / 64, 1u64 << (key.index() % 64));
         let words = &mut self.marks.keys_read;
@@ -562,6 +585,30 @@ impl FragmentBuilder {
             words[word] |= bit;
             self.read_keys.push(key);
         }
+    }
+
+    /// `owners`: `ModuleGraph::owners_behind_import_calls`. A body has no blocks that are never reached, but the functions that they make are lowered.
+    pub(crate) fn find_files_named_without_load(&self, owners: &[(FileId, FileId)]) -> Vec<FileId> {
+        if owners.is_empty() {
+            return Vec::new();
+        }
+        let (mut loaded, mut named) = (FxHashSet::default(), FxHashSet::default());
+        for (_, function) in &self.functions {
+            function.body.for_each_reference(&mut |it| match it {
+                Reference::Module(module, ModuleReferenceKind::Target) => {
+                    loaded.insert(self.module_keys.key_of(module));
+                }
+                Reference::Variable(variable) => {
+                    let owner = self.variable_keys.key_of(variable).home_file();
+                    named.extend(owner.filter(|&owner| owner != self.file));
+                }
+                _ => {}
+            });
+        }
+        let unloaded = owners.iter().filter(|(imported, owner)| {
+            !loaded.contains(&ModuleRef::File(*imported)) && named.remove(owner)
+        });
+        unloaded.map(|&(_, owner)| owner).collect()
     }
 
     fn note_what_is_built(&mut self, reference: Reference) {
@@ -771,6 +818,9 @@ impl FragmentBuilder {
         for key in part.keys_laid_by_descriptors {
             self.note_key_laid_by_descriptor(key_of(key));
         }
+        for key in part.keys_written_by_parsers {
+            self.note_key_written_by_parser(key_of(key));
+        }
         for (id, mut variable) in part.variables {
             let id = new_id(&ids.variables, id);
             if !self.is_variable_defined(id) {
@@ -850,20 +900,22 @@ impl FragmentBuilder {
         if !self.layouts_named_in_parts.is_empty() {
             self.layouts_named_in_file
                 .append(&mut self.layouts_named_in_parts);
-            self.layouts_named_in_file.sort_unstable();
+            self.layouts_named_in_file.sort_numbers();
             self.layouts_named_in_file.dedup();
         }
-        self.layouts_named_in_file.sort_unstable();
-        self.allocated_layouts.sort_unstable();
-        self.names_of_heirs.sort_unstable();
+        self.layouts_named_in_file.sort_numbers();
+        self.allocated_layouts.sort_numbers();
+        self.names_of_heirs.sort_numbers();
         self.names_of_heirs.dedup();
-        self.written_keys.sort_unstable();
+        self.written_keys.sort_numbers();
         for key in &self.read_keys {
             self.marks.keys_read[key.index() / 64] = 0;
         }
         self.read_keys.shrink_to_fit();
-        self.keys_laid_by_descriptors.sort_unstable();
+        self.keys_laid_by_descriptors.sort_numbers();
         self.keys_laid_by_descriptors.dedup();
+        self.keys_written_by_parsers.sort_numbers();
+        self.keys_written_by_parsers.dedup();
 
         let tables = Box::new(UnitTables {
             strings: self.strings,
@@ -905,6 +957,7 @@ impl FragmentBuilder {
             written_keys: self.written_keys,
             read_keys: self.read_keys,
             keys_laid_by_descriptors: self.keys_laid_by_descriptors,
+            keys_written_by_parsers: self.keys_written_by_parsers,
             variables: self.variables,
             eval_scopes: self.eval_scopes,
             data: self.data,

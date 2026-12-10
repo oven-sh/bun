@@ -1,9 +1,11 @@
 import { spawn } from "bun";
 import { describe, expect, it, test } from "bun:test";
-import { bunEnv, bunExe, isLinux, isMacOS, isWindows, tempDir, withoutAggressiveGC } from "harness";
+import { bunEnv, bunExe, isLinux, isMacOS, isWindows, tempDir, withoutAggressiveGC, withVmTimeout } from "harness";
+import { spawn as nodeSpawn } from "node:child_process";
 import { once } from "node:events";
 import { connect } from "node:net";
 import { join } from "node:path";
+import { text } from "node:stream/consumers";
 import storesThatEndInADefinition from "../bun/jsc/stores-that-end-in-a-definition-fixture.js";
 
 test("exists", () => {
@@ -564,6 +566,33 @@ test("confirm (no) windows newline", async () => {
   expect(await proc.stderr.text()).toBe("No\n");
 });
 
+test.skipIf(!isWindows)("prompt retries the read when it is cancelled", async () => {
+  using dir = tempDir("prompt-cancelled", {
+    "forward-fd.js": `process.exitCode = await Bun.spawn([process.execPath, "main.js"], { stdio: [3, "inherit", "inherit"] }).exited;`,
+    "main.js": `
+      new Worker("./cancel.js");
+      console.log(JSON.stringify(prompt("Q?")));
+      process.exit();`,
+    "cancel.js": `
+      const { GetStdHandle, CancelIoEx } = require("bun:ffi").dlopen("kernel32.dll", {
+        GetStdHandle: { args: ["i32"], returns: "ptr" },
+        CancelIoEx: { args: ["ptr", "ptr"], returns: "i32" },
+      }).symbols;
+      while (!CancelIoEx(GetStdHandle(-10), null)) Bun.sleepSync(1);
+      require("fs").writeSync(2, "cancelled");`,
+  });
+  // fd 3 is overlapped. On a synchronous handle CancelIoEx() would block on the retried read.
+  const child = nodeSpawn(bunExe(), ["forward-fd.js"], {
+    cwd: String(dir),
+    stdio: ["ignore", "pipe", "pipe", "pipe"],
+    env: bunEnv,
+  });
+  child.stdio[3].on("error", () => {});
+  child.stderr.once("data", () => child.stdio[3].write("yes\n"));
+  const [stdout, [exitCode]] = await Promise.all([text(child.stdout), once(child, "close")]);
+  expect({ stdout, exitCode }).toEqual({ stdout: 'Q? "yes"\n', exitCode: 0 });
+});
+
 // Only the CRLF terminator's `\r` is stripped. An earlier `\r` is part of the answer.
 test.concurrent.each([
   ["hello\r\n", "hello"],
@@ -759,4 +788,78 @@ test("dispatchEvent skips a listener that is a WebAssembly GC object", () => {
   target.addEventListener("a", () => calls++);
   target.dispatchEvent(new Event("a"));
   expect(calls).toBe(1);
+});
+
+test("event.target is the object that dispatched the event, also after a collection", () => {
+  class Target extends EventTarget {}
+  const events = Array.from({ length: 50 }, (_, tag) => {
+    const event = new Event("a");
+    Object.assign(new Target(), { tag }).dispatchEvent(event);
+    return event;
+  });
+  Bun.gc(true);
+  expect(events.map(it => [it.target.tag, it.target instanceof Target])).toEqual(events.map((_, tag) => [tag, true]));
+});
+
+const runWithVmTimeout = script =>
+  withVmTimeout(async prelude => {
+    await using proc = Bun.spawn({ cmd: [bunExe(), "-e", prelude + script], env: bunEnv, stderr: "inherit" });
+    return { stdout: await proc.stdout.text(), exitCode: await proc.exited };
+  });
+
+test.concurrent.each([
+  ["dispatchEvent()", `target = new EventTarget()`, `target.dispatchEvent(new Event("abort"))`, ""],
+  ["abort()", `controller = new AbortController(), target = controller.signal`, `controller.abort()`, "second\n"],
+])("a timeout of node:vm in a listener ends the script that called %s", async (_, declare, fire, later) => {
+  const result = await runWithVmTimeout(
+    `const ${declare};
+     target.addEventListener("abort", () => {
+       console.log("first");
+       hang();
+     });
+     target.addEventListener("abort", () => console.log("second"));
+     withTimeout(() => {
+       ${fire};
+       console.log("after");
+     });`,
+  );
+  expect(result).toEqual({ stdout: "first\nERR_SCRIPT_EXECUTION_TIMEOUT\n" + later, exitCode: 0 });
+});
+
+test.concurrent("a handleEvent that is not callable is reported, not an error that has been caught", async () => {
+  await using proc = Bun.spawn({
+    cmd: [
+      bunExe(),
+      "-e",
+      `process.on("uncaughtException", error => console.log(error.name, error.message));
+       try {
+         throw new Error("caught");
+       } catch {}
+       const target = new EventTarget();
+       target.addEventListener("a", { handleEvent: 1 });
+       target.dispatchEvent(new Event("a"));`,
+    ],
+    env: bunEnv,
+    stderr: "inherit",
+  });
+  expect(await proc.stdout.text()).toBe("TypeError 'handleEvent' property of event listener should be callable\n");
+  expect(await proc.exited).toBe(0);
+});
+
+test.concurrent("a timeout of node:vm in the handler of what a listener throws ends the script", async () => {
+  const result = await runWithVmTimeout(
+    `process.on("uncaughtException", () => {
+       console.log("handler");
+       hang();
+     });
+     const target = new EventTarget();
+     target.addEventListener("a", () => {
+       throw new Error("thrown");
+     });
+     withTimeout(() => {
+       target.dispatchEvent(new Event("a"));
+       console.log("after");
+     });`,
+  );
+  expect(result).toEqual({ stdout: "handler\nERR_SCRIPT_EXECUTION_TIMEOUT\n", exitCode: 0 });
 });

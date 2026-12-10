@@ -1,3 +1,4 @@
+use bun_sort::SortByNumber;
 use std::borrow::Cow;
 use std::cmp::Reverse;
 use std::mem::replace;
@@ -5,8 +6,6 @@ use std::mem::replace;
 use bun_ast::import_record::is_test_module;
 use bun_core::strings;
 use bun_js_parser::Jest;
-use bun_paths::platform::Posix;
-use bun_paths::resolve_path::{basename, dirname};
 use bun_sema::atom::{Atom, Interner, InternerPerThread, known};
 use bun_sema::bind::{BindOptions, Binding, Bound, RuntimeBindOptions};
 use bun_sema::file_analysis::{analyze_file, bind_file};
@@ -16,7 +15,7 @@ use bun_sema::import_sites::{
     ImportSiteKind, ImportSpecifier, find_sites_by_name, find_statement_sites,
 };
 use bun_sema::program::{FileId, Files};
-use bun_sema::resolve::{ancestors, inside};
+use bun_sema::resolve::{ancestors, basename, inside, parent_directory};
 use bun_sema::session::{Arena, Session};
 use bun_sema::util::{FxHashMap, FxHashSet, SharedSort};
 use bun_sema_driver::host::{from_argument, from_native, to_native};
@@ -94,6 +93,7 @@ impl Manifests {
             experimental_decorators: false,
             every_file_is_a_module: false,
             reads_jsdoc: false,
+            accepts_legacy_octal: false,
             ignores_pure_comments: false,
         };
         let literal = [b"(", text, b");"].concat();
@@ -153,7 +153,7 @@ impl Manifests {
         let mut seen: FxHashSet<Vec<u8>> = FxHashSet::default();
         for test_file in &options.load.test_files {
             let test_file = from_argument(&options.code.working_directory, test_file);
-            for folder in ancestors(dirname::<Posix>(&test_file)) {
+            for folder in ancestors(parent_directory(&test_file)) {
                 if !seen.insert(folder.to_vec()) {
                     break;
                 }
@@ -483,6 +483,7 @@ fn read_what_file_writes_by(
         experimental_decorators: false,
         every_file_is_a_module: false,
         reads_jsdoc: false,
+        accepts_legacy_octal: true,
         ignores_pure_comments: false,
     };
     let text: &[u8] = arena.alloc_slice_copy(text);
@@ -504,7 +505,7 @@ fn read_what_file_writes_by(
         takes_from_test_runner: has_test_runner_name,
         ..Written::default()
     };
-    let folder = dirname::<Posix>(path);
+    let folder = parent_directory(path);
     for (specifier, exports_again) in specifiers {
         let specifier = atoms.bytes(specifier);
         written.takes_from_test_runner |= is_test_module(specifier);
@@ -529,7 +530,7 @@ fn read_what_file_writes_by(
 
 fn find_last_word(file: &[u8]) -> &[u8] {
     match without_extension(basename(file)) {
-        b"index" => basename(dirname::<Posix>(file)),
+        b"index" => basename(parent_directory(file)),
         word => word,
     }
 }
@@ -579,7 +580,7 @@ fn find_last_words_written(text: &[u8], words: &LastWords<'_>) -> Option<WordsWr
             }
         }
     }
-    written.sort_unstable();
+    written.sort_numbers();
     written.dedup();
     Some(WordsWritten {
         numbers: written,
@@ -651,7 +652,7 @@ fn find_importers_outside_run(disk: &CodeOnDisk<'_>, asked: &[Vec<u8>]) -> Vec<O
                     writers[word as usize].push(file as u32);
                 }
                 for levels in written.levels_of_index_files {
-                    let mut folders = ancestors(dirname::<Posix>(&unread[file]));
+                    let mut folders = ancestors(parent_directory(&unread[file]));
                     if let Some(folder) = folders.nth(levels as usize) {
                         let writers = writers_of_index_files.entry(inside(folder, b"index"));
                         writers.or_default().push(file as u32);
@@ -693,7 +694,7 @@ fn find_importers_outside_run(disk: &CodeOnDisk<'_>, asked: &[Vec<u8>]) -> Vec<O
                 to_parse.append(&mut writers);
             }
         }
-        to_parse.sort_unstable();
+        to_parse.sort_numbers();
         to_parse.retain(|&file| !replace(&mut is_parsed[file as usize], true));
         counts.parsed_later += to_parse.len();
         let parse = |file: u32| -> Option<Written> {
@@ -860,7 +861,7 @@ impl FilesByImports<'_, '_> {
             (0..count).filter(|&index| parsed_source(files, FileId(index as u32)).is_some())
         {
             let mut imported: Vec<FileId> = files.module(FileId(index as u32)).code_edges.to_vec();
-            imported.sort_unstable();
+            imported.sort_numbers();
             imported.dedup();
             for target in imported.into_iter().filter(|it| it.idx() != index) {
                 is_imported[target.idx()] = true;
@@ -877,7 +878,7 @@ impl FilesByImports<'_, '_> {
         while let Some(&file) = found.get(next) {
             next += 1;
             let mut imported: Vec<FileId> = files.module(file).code_edges.to_vec();
-            imported.sort_unstable();
+            imported.sort_numbers();
             imported.dedup();
             for target in imported.into_iter().filter(|&it| it != file) {
                 others[target.idx()] -= 1;

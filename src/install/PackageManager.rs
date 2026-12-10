@@ -1,6 +1,5 @@
 use core::cell::Cell;
 use core::ffi::c_void;
-use core::ptr::NonNull;
 use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, Ordering};
 use std::collections::VecDeque;
 use std::sync::LazyLock;
@@ -14,16 +13,15 @@ use bun_collections::linear_fifo::{DynamicBuffer, StaticBuffer};
 use bun_collections::{
     ArrayHashMap, HashMap, HiveArrayFallback, LinearFifo, StringArrayHashMap, index_sort,
 };
-use bun_core::ZBox;
 use bun_core::{Global, Output};
+use bun_core::{SensitiveCString, ZBox};
 use bun_core::{ZStr, strings};
 use bun_dotenv as dot_env;
 use bun_event_loop::{self, EventLoopHandle};
 use bun_http as http;
 use bun_ini as ini;
-use bun_paths::resolve_path::{self, PosixToWinNormalizer, platform};
-use bun_paths::string_paths::without_trailing_slash_windows_path;
-use bun_paths::{DELIMITER, PathBuffer, SEP};
+use bun_paths::{DELIMITER, Path, without_trailing_sep};
+use bun_ptr::Unique;
 use bun_semver as Semver;
 use bun_sys::{self, Fd};
 use bun_threading::{ThreadPool, UnboundedQueue, thread_pool};
@@ -120,12 +118,17 @@ impl PackageManagerCommand {
         // use [foo] for multiple arguments or flags for foo.
         // use <bar> to emphasize 'bar'
 
-        let intro_text = r"
+        let intro_text = bun_core::pretty_str!(
+            stdout,
+            r"
 <b>Usage<r>: <b><green>bun pm<r> <cyan>[flags]<r> <blue>[\<command\>]<r>
 
   Run package manager utilities.
-";
-        let outro_text = r"
+"
+        );
+        let outro_text = bun_core::pretty_str!(
+            stdout,
+            r"
 <b>Commands:<r>
 
   <b><green>bun pm<r> <blue>scan<r>                 scan all packages in lockfile for security vulnerabilities
@@ -186,13 +189,10 @@ impl PackageManagerCommand {
   <b><green>bun pm<r> <blue>default-trusted<r>      print the default trusted dependencies list
 
 Learn more about these at <magenta>https://bun.com/docs/cli/pm<r>.
-";
+"
+        );
 
-        #[allow(clippy::disallowed_methods)]
-        // help-text consts contain <tag> markup that must be tag-walked
-        Output::pretty(format_args!("{}", intro_text));
-        #[allow(clippy::disallowed_methods)]
-        Output::pretty(format_args!("{}", outro_text));
+        Output::print(format_args!("{intro_text}{outro_text}"));
         Output::flush();
     }
 }
@@ -225,6 +225,7 @@ pub use super::package_installer::PackageInstaller;
 
 pub use self::package_manager_directories as directories;
 use directories::attempt_to_create_package_json_and_open;
+pub(crate) use directories::folder_in;
 pub use directories::{
     attempt_to_create_package_json, cached_git_folder_name, cached_git_folder_name_print,
     cached_git_folder_name_print_auto, cached_github_folder_name, cached_github_folder_name_print,
@@ -232,8 +233,8 @@ pub use directories::{
     cached_npm_package_folder_print_basename, cached_tarball_folder_name,
     cached_tarball_folder_name_print, compute_cache_dir_and_subpath, fetch_cache_directory_path,
     get_cache_directory, get_temporary_directory, global_link_dir, global_link_dir_path,
-    is_folder_in_cache, path_for_cached_npm_path, path_for_resolution, save_lockfile,
-    setup_global_dir, update_lockfile_if_needed, write_yarn_lock,
+    is_folder_in_cache, node_can_import_from, save_lockfile, setup_global_dir,
+    update_lockfile_if_needed, write_yarn_lock,
 };
 
 pub use self::package_manager_enqueue as enqueue;
@@ -249,8 +250,7 @@ pub use self::progress_strings::ProgressStrings;
 pub use self::patch_package::PatchCommitResult;
 
 pub use self::run_tasks::{
-    flush_dependency_queue, flush_network_queue, generate_network_task_for_tarball,
-    get_network_task, schedule_tasks,
+    flush_dependency_queue, flush_network_queue, generate_network_task_for_tarball, schedule_tasks,
 };
 
 pub use self::update_package_json_and_install::{
@@ -269,9 +269,10 @@ pub(crate) type TaskDependencyQueue =
 
 type PreallocatedTaskStore = HiveArrayFallback<Task::Task, 64>;
 type PreallocatedNetworkTasks = HiveArrayFallback<NetworkTask, 128>;
-type ResolveTaskQueue = UnboundedQueue<Task::Task /* , .next */>;
+type ResolveTaskQueue = UnboundedQueue<Unique<Task::Task>>;
 
-type RepositoryMap = HashMap<Task::Id, Fd /* , IdentityContext<Task::Id>, 80 */>;
+/// The clone tasks whose bare repository is in the cache.
+type RepositoryMap = HashMap<Task::Id, () /* , IdentityContext<Task::Id>, 80 */>;
 /// Git-commit task id -> the SHA it resolved, for the waiters that re-enter.
 type GitCommitMap = HashMap<Task::Id, Vec<u8> /* , IdentityContext<Task::Id>, 80 */>;
 /// Resolve-task id (git checkout / tarball extract) -> the package that task
@@ -285,10 +286,10 @@ pub(crate) type FolderResolutionMap = HashMap<FolderResolutionKey, FolderResolut
 pub(crate) type NpmAliasMap =
     HashMap<PackageNameHash, Box<[u8]> /* , IdentityContext<u64>, 80 */>;
 
-type NetworkQueue = LinearFifo<*mut NetworkTask, StaticBuffer<*mut NetworkTask, 32>>;
+type NetworkQueue = LinearFifo<Unique<NetworkTask>, StaticBuffer<Unique<NetworkTask>, 32>>;
 
-pub type PatchTaskQueue = UnboundedQueue<PatchTask /* , .next */>;
-pub type AsyncNetworkTaskQueue = UnboundedQueue<NetworkTask /* , .next */>;
+pub type PatchTaskQueue = UnboundedQueue<Box<PatchTask>>;
+pub type AsyncNetworkTaskQueue = UnboundedQueue<Unique<NetworkTask>>;
 
 pub(crate) type SuccessFn = fn(&mut PackageManager, DependencyID, PackageID);
 
@@ -502,10 +503,7 @@ pub struct PackageManager {
     // iterations — use `ast_arena` instead. The manager is a leaked singleton, so
     // this arena has process lifetime.
     pub(crate) ast_arena: bun_alloc::Arena,
-    // Raw ptr rather than `&'a mut bun_ast::Log`: PackageManager is a leaked singleton
-    // stored in a `static`, which cannot carry a lifetime parameter. Invariant: the
-    // pointed-to Log must outlive every use of the singleton.
-    pub log: *mut bun_ast::Log,
+    pub log: &'static bun_ast::Log,
     pub(crate) timestamp_for_manifest_cache_control: u32,
     pub(crate) extracted_count: u32,
     pub(crate) summary: Package::DiffSummary,
@@ -548,7 +546,7 @@ pub struct PackageManager {
     pub(crate) git_repositories: RepositoryMap,
     pub(crate) git_commits: GitCommitMap,
     /// Git tasks queued by `enqueue_git_task` and not yet started.
-    pub(crate) git_tasks: VecDeque<NonNull<Task::Task>>,
+    pub(crate) git_tasks: VecDeque<Unique<Task::Task>>,
     /// Git tasks whose `git_runner::GitSubprocess` is alive.
     pub(crate) running_git_tasks: AtomicU32,
     /// Set by the first git task.
@@ -907,29 +905,6 @@ impl PackageManager {
         VERBOSE_INSTALL.store(v, core::sync::atomic::Ordering::Relaxed);
     }
 
-    /// Reborrow the externally-owned [`bun_ast::Log`].
-    ///
-    /// `log` is `*mut Log` (not `&'a mut Log`) only because `PackageManager` is
-    /// a leaked `'static` singleton stored in a global; threading the borrow
-    /// lifetime through `static INSTANCE` is deferred (see field comment). The
-    /// `Log` itself outlives the manager — it's the CLI-scope log allocated in
-    /// `Command::init` before the manager exists.
-    ///
-    /// The returned lifetime is **decoupled** from `&self`: callers routinely
-    /// hold a borrow into `self.lockfile`/`self.options` while appending an
-    /// error, and the `Log` is a disjoint allocation. It is the caller's
-    /// responsibility not to alias the returned `&mut Log` (single-threaded by
-    /// construction — only the main install loop touches `log`).
-    #[inline]
-    pub fn log_mut<'a>(&self) -> &'a mut bun_ast::Log {
-        let p = self.log;
-        // SAFETY: `self.log` is non-null for the manager's lifetime (set in
-        // `init`, never cleared) and the pointee is the CLI-scope `Log`, which
-        // outlives every `'a` a caller can name. Exclusive access is upheld by
-        // single-threaded use; see doc comment.
-        unsafe { &mut *p }
-    }
-
     /// Associated-fn spelling that forwards to the free [`init`] so callers
     /// can write `PackageManager::init(ctx, cli, subcommand)`.
     #[inline]
@@ -971,18 +946,10 @@ mod holder {
         std::sync::OnceLock::new();
 
     /// Process-lifetime storage for `http::http_thread::InitOpts.ca` C-strings
-    /// (never freed). The HTTP thread
-    /// reads these asynchronously after `init()` returns, so they must outlive
-    /// the local that builds them.
-    pub(super) static CA: std::sync::OnceLock<Vec<bun_core::ZBox>> = std::sync::OnceLock::new();
+    /// (never freed).
+    pub(super) static CA: std::sync::OnceLock<Vec<bun_core::SensitiveCString>> =
+        std::sync::OnceLock::new();
 }
-
-// PORTING.md §Global mutable state: single-thread (main) scratch buffers →
-// RacyCell. `PackageManager::root_package_json_path` is a slice into
-// `ROOT_PACKAGE_JSON_PATH_BUF`, which `init()` writes once.
-static CWD_BUF: bun_core::RacyCell<PathBuffer> = bun_core::RacyCell::new(PathBuffer::ZEROED);
-static ROOT_PACKAGE_JSON_PATH_BUF: bun_core::RacyCell<PathBuffer> =
-    bun_core::RacyCell::new(PathBuffer::ZEROED);
 
 // ──────────────────────────────────────────────────────────────────────────
 // impl PackageManager
@@ -1009,8 +976,8 @@ impl PackageManager {
         // (npm, pnpm, yarn) reads it and stores to `scratch.dependency_list_queue`.
         unsafe {
             let lf: *mut Lockfile = &raw mut *(*pm).lockfile;
-            let log: *mut bun_ast::Log = (*pm).log;
-            (*lf).load_from_cwd::<ATTEMPT_OTHER>(Some(&mut *pm), &mut *log)
+            let log = (*pm).log;
+            (*lf).load_from_cwd::<ATTEMPT_OTHER>(Some(&mut *pm), log)
         }
     }
 
@@ -1023,7 +990,7 @@ impl PackageManager {
                 Output::err_generic("missing lockfile, {s}", (nothing,));
                 bun_core::note!("run 'bun install' first");
             }
-            lockfile::LoadResult::Err(cause) if !silent => cause.report(self.log_mut()),
+            lockfile::LoadResult::Err(cause) if !silent => cause.report(self.log),
             _ => {}
         }
         Global::exit(1);
@@ -1031,7 +998,7 @@ impl PackageManager {
 
     pub(crate) fn crash(&mut self) -> ! {
         if self.options.log_level != package_manager_options::LogLevel::Silent {
-            let _ = self.log_mut().print(Output::error_writer());
+            let _ = self.log.print(Output::error_writer());
         }
         Global::crash();
     }
@@ -1103,10 +1070,19 @@ impl PackageManager {
         req
     }
 
-    /// Runs the event loop until `is_done`.
+    /// Runs the mini loop, or blocks a JavaScript thread, until `is_done`.
     pub(crate) fn sleep_until(&mut self, mut is_done: impl FnMut(&mut Self) -> bool) {
         Output::flush();
-        while !is_done(self) {
+        let parked = crate::auto_installer::Parked::new();
+        loop {
+            let wakes = parked.wakes();
+            if is_done(self) {
+                return;
+            }
+            if let EventLoopHandle::Js { .. } = self.event_loop {
+                parked.wait(wakes);
+                continue;
+            }
             // No task reads it. It lets `self` escape, because exit handlers write to the manager.
             let ctx = core::ptr::from_mut(self).cast::<c_void>();
             self.event_loop.tick(ctx);
@@ -1140,15 +1116,14 @@ impl PackageManager {
 
     /// Reborrow the process-global env loader.
     ///
-    /// Lifetime is decoupled from `&self` as in [`log_mut`]: the loader is a leaked allocation
+    /// Lifetime is decoupled from `&self`: the loader is a leaked allocation
     /// outside the manager (set once in `init()`), and callers interleave env
     /// mutation with disjoint `&mut self.X` field writes.
     #[inline]
     pub fn env_mut<'a>(&self) -> &'a mut dot_env::Loader {
         // SAFETY: `env` is set during `init()` and never None afterward; the
         // pointee is a process-lifetime singleton (leaked `DotEnv.Loader`)
-        // that lives outside `self`, so the unbounded `'a` is sound under the
-        // same single-threaded contract as `log_mut`.
+        // that lives outside `self`, so the unbounded `'a` is sound on one thread.
         // `BackRef` guarantees liveness; exclusivity is the caller's contract.
         unsafe { &mut *self.env.expect("env initialised").as_ptr() }
     }
@@ -1170,9 +1145,7 @@ fn configure_env_for_scripts_run(this: &mut PackageManager) -> Result<(), Error>
     let init_cwd_entry = this.env_mut().map.get_or_put_without_value(b"INIT_CWD")?;
     if !init_cwd_entry.found_existing {
         *init_cwd_entry.value_ptr = dot_env::HashTableValue {
-            value: Box::<[u8]>::from(without_trailing_slash_windows_path(
-                FileSystem::get().top_level_dir(),
-            )),
+            value: Box::<[u8]>::from(without_trailing_sep(FileSystem::get().top_level_dir())),
         };
     }
 
@@ -1198,11 +1171,8 @@ fn configure_env_for_scripts_run(this: &mut PackageManager) -> Result<(), Error>
     }
 
     {
-        let mut node_path = bun_paths::path_buffer_pool::get();
-        if let Some(node_path_z) = this.env_mut().get_node_path(paths_fs, &mut node_path) {
-            let _ = this
-                .env_mut()
-                .load_node_js_config(paths_fs, node_path_z.as_ref())?;
+        if let Some(node_path) = this.env_mut().get_node_path(paths_fs) {
+            let _ = this.env_mut().load_node_js_config(paths_fs, &node_path)?;
         } else {
             'brk: {
                 let current_path = this.env().get(b"PATH").unwrap_or(b"");
@@ -1255,12 +1225,14 @@ fn ensure_temp_node_gyp_script_run(manager: &mut PackageManager) -> Result<(), E
         Ok(d) => d,
         Err(e) if e.get_errno() == bun_sys::E::EEXIST => {
             // it should not exist
-            bun_core::pretty_errorln!("<r><red>error<r>: node-gyp tempdir already exists");
+            bun_core::pretty_errorln!(
+                "<r><red>error<r>: the temporary directory for node-gyp already exists"
+            );
             Global::crash();
         }
         Err(e) => {
             bun_core::pretty_errorln!(
-                "<r><red>error<r>: <b><red>{}<r> creating node-gyp tempdir",
+                "<r><red>error<r>: could not create the temporary directory for node-gyp: <b><red>{}<r>",
                 bstr::BStr::new(e.name()),
             );
             Global::crash();
@@ -1294,7 +1266,7 @@ fn ensure_temp_node_gyp_script_run(manager: &mut PackageManager) -> Result<(), E
         Ok(f) => f,
         Err(e) => {
             bun_core::pretty_errorln!(
-                "<r><red>error<r>: <b><red>{}<r> creating node-gyp tempdir",
+                "<r><red>error<r>: could not create the temporary directory for node-gyp: <b><red>{}<r>",
                 bstr::BStr::new(e.name()),
             );
             Global::crash();
@@ -1324,20 +1296,15 @@ fn ensure_temp_node_gyp_script_run(manager: &mut PackageManager) -> Result<(), E
 
     if let Err(e) = node_gyp_file.write_all(CONTENT.as_bytes()) {
         bun_core::pretty_errorln!(
-            "<r><red>error<r>: <b><red>{}<r> writing to {} file",
-            bstr::BStr::new(e.name()),
+            "<r><red>error<r>: could not write the {} file: <b><red>{}<r>",
             FILE_NAME,
+            bstr::BStr::new(e.name()),
         );
         Global::crash();
     }
 
     // `bun x` removes the PATH entry that equals BUN_WHICH_IGNORE_CWD, so the two must be identical.
-    let parts: [&[u8]; 3] = [
-        strings::without_trailing_slash(tempdir.name),
-        &[SEP],
-        &manager.node_gyp_tempdir_name,
-    ];
-    let node_gyp_abs_dir = parts.concat();
+    let node_gyp_abs_dir = Path::from_parts(&[&tempdir.path, &manager.node_gyp_tempdir_name]);
 
     // Add our node-gyp tempdir to the path
     let existing_path = manager.env().get(b"PATH").unwrap_or(b"");
@@ -1362,37 +1329,34 @@ fn http_thread_on_init_error(err: http::InitError, opts: &http::http_thread::Ini
     let abs_ca_z: &ZStr = opts.abs_ca_file_name;
     match err {
         http::InitError::LoadCAFile => {
-            let mut normalizer = PosixToWinNormalizer::default();
-            let normalized = normalizer.resolve_z(FileSystem::get().top_level_dir(), abs_ca_z);
-            if !bun_sys::exists_z(normalized) {
-                Output::err(
-                    "HTTPThread",
-                    "could not find CA file: '{s}'",
+            let mut with_drive = Path::from(abs_ca_z);
+            with_drive.add_current_drive();
+            if !bun_sys::exists_z(&with_drive) {
+                Output::err_generic(
+                    "could not find the CA file '{s}'",
                     &[&bstr::BStr::new(abs_ca_z.as_bytes())],
                 );
             } else {
-                Output::err(
-                    "HTTPThread",
-                    "invalid CA file: '{s}'",
+                Output::err_generic(
+                    "could not load the CA file '{s}': it can't be read, or it holds no valid PEM certificate",
                     &[&bstr::BStr::new(abs_ca_z.as_bytes())],
                 );
             }
         }
         http::InitError::InvalidCAFile => {
-            Output::err(
-                "HTTPThread",
-                "invalid CA file: '{s}'",
+            Output::err_generic(
+                "the CA file '{s}' holds no valid certificate",
                 &[&bstr::BStr::new(abs_ca_z.as_bytes())],
             );
         }
         http::InitError::InvalidCA => {
-            Output::err("HTTPThread", "the CA is invalid", ());
+            Output::err_generic("the \"ca\" setting holds no valid certificate", ());
         }
         http::InitError::InvalidCRL => {
-            Output::err("HTTPThread", "the CRL is invalid", ());
+            Output::err_generic("the certificate revocation list (CRL) is invalid", ());
         }
         http::InitError::FailedToOpenSocket => {
-            Output::err_generic("failed to start HTTP client thread", ());
+            Output::err_generic("could not start the HTTP client thread", ());
         }
     }
     Global::crash();
@@ -1404,11 +1368,10 @@ fn http_thread_on_init_error(err: http::InitError, opts: &http::http_thread::Ini
 
 fn allocate_package_manager(
     options: Options,
-    log: *mut bun_ast::Log,
+    log: &'static bun_ast::Log,
     root_dir: &'static fs::DirEntry,
     env: &mut dot_env::Loader,
-    // NUL-terminated
-    original_package_json_path: Vec<u8>,
+    original_package_json_path: ZBox,
     root_package_json_path: &'static ZStr,
     workspace_package_json_cache: WorkspacePackageJSONCache,
     workspace_name_hash: Option<PackageNameHash>,
@@ -1470,10 +1433,7 @@ fn allocate_package_manager(
                 EventLoopHandle::leak_mini()
             }
         );
-        wr!(
-            original_package_json_path,
-            ZBox::from_vec_with_nul(original_package_json_path)
-        );
+        wr!(original_package_json_path, original_package_json_path);
         wr!(root_package_json_path, root_package_json_path);
         wr!(workspace_package_json_cache, workspace_package_json_cache);
         wr!(workspace_name_hash, workspace_name_hash);
@@ -1692,12 +1652,8 @@ fn overlay_bunfig_install(install: &mut Api::BunInstall, bunfig: Api::BunInstall
     );
 }
 
-/// Appends `<separator>package.json\0`. A Windows drive root, `C:\`, has its separator already.
-fn push_package_json(path: &mut Vec<u8>) {
-    if !(cfg!(windows) && path.last().is_some_and(|&c| bun_paths::is_sep_native(c))) {
-        path.push(SEP);
-    }
-    path.extend_from_slice(b"package.json\0");
+fn package_json_in(dir: &[u8]) -> Path {
+    Path::from_parts(&[dir, b"package.json"])
 }
 
 /// A relative `$NPM_CONFIG_USERCONFIG` is relative to `start_dir`. A later file in `project_npmrcs`
@@ -1709,34 +1665,31 @@ fn load_npmrc_files<'a>(
     project_npmrcs: &mut dyn Iterator<Item = &'a ZStr>,
     diagnostics: ini::NpmrcDiagnostics,
 ) -> Api::BunInstall {
-    let mut buf = bun_paths::path_buffer_pool::get();
-    let parts = [b"./.npmrc" as &[u8]];
-    // `None` (too long for `buf`) could not be opened either, so it counts as a missing file.
-    let join = resolve_path::join_abs_string_buf_z_checked::<platform::Auto>;
     // npm's `userconfig` replaces both candidates below (actions/setup-node exports it).
     let userconfig = [b"NPM_CONFIG_USERCONFIG" as &[u8], b"npm_config_userconfig"]
         .into_iter()
         .find_map(|key| env.get(key).filter(|path| !path.is_empty()));
 
-    // npm ignores XDG_CONFIG_HOME: `$XDG_CONFIG_HOME/.npmrc` counts only when that file exists.
-    let mut global_len: usize = 0;
     // An empty or relative value is ignored, as it is when `.bunfig.toml` is looked up.
     let usable = |dir: &&[u8]| bun_paths::is_fully_qualified(dir);
-    if let Some(userconfig) = userconfig {
-        let userconfig = Api::BunInstall::resolve_path(start_dir, userconfig);
-        global_len = join(start_dir, &mut buf, &[&userconfig[..]]).map_or(0, ZStr::len);
-    } else if let Some(xdg_dir) = bun_core::env_var::XDG_CONFIG_HOME.get().filter(usable) {
-        global_len =
-            (join(xdg_dir, &mut buf, &parts).filter(|p| bun_sys::exists_z(p))).map_or(0, ZStr::len);
-    }
-    if global_len == 0 && userconfig.is_none() {
-        if let Some(home_dir) = bun_core::env_var::HOME.get().filter(usable) {
-            global_len = join(home_dir, &mut buf, &parts).map_or(0, ZStr::len);
+    let npmrc_in = |dir: Option<&[u8]>| Some(Path::resolve(&[dir.filter(usable)?, b".npmrc"]));
+    let config_home = (bun_core::env_var::XDG_CONFIG_HOME.get())
+        .map(|dir| bun_sys::existing_spelling(bun_sys::Fd::cwd(), dir));
+    let user_npmrc = match userconfig {
+        Some(path) => {
+            let file = package_manager_options::expand_home(path);
+            let file = bun_sys::typed_spelling(start_dir, &file, bun_paths::from_portable);
+            let mut path = Path::resolve(&[start_dir, &file]);
+            path.copy_trailing_sep_from(&file);
+            Some(path)
         }
-    }
+        // npm ignores XDG_CONFIG_HOME: `$XDG_CONFIG_HOME/.npmrc` counts only when that file exists.
+        None => npmrc_in(config_home.as_deref())
+            .filter(|path| bun_sys::exists_z(path))
+            .or_else(|| npmrc_in(bun_core::env_var::HOME.get())),
+    };
 
-    let user_npmrc = (global_len > 0).then(|| ZStr::from_buf(&buf[..], global_len));
-    let mut paths: Vec<&ZStr> = user_npmrc.into_iter().collect();
+    let mut paths: Vec<&ZStr> = user_npmrc.as_deref().into_iter().collect();
     for path in project_npmrcs {
         paths.push(path);
     }
@@ -1808,9 +1761,8 @@ pub fn user_cache_directory(env: &dot_env::Loader, cwd: &[u8]) -> Option<Box<[u8
 struct PackageJsonWalk<'a> {
     cwd: &'a [u8],
     next_dir: Option<&'a [u8]>,
-    /// `<dir>/package.json` for the directory that `next` returned last. It's a `Vec` because the
-    /// cwd alone can fill a path buffer.
-    path: Vec<u8>,
+    /// `<dir>/package.json` for the directory that `next` returned last.
+    path: Path,
 }
 
 impl<'a> PackageJsonWalk<'a> {
@@ -1818,7 +1770,7 @@ impl<'a> PackageJsonWalk<'a> {
         Self {
             cwd,
             next_dir: Some(cwd),
-            path: Vec::with_capacity(cwd.len() + b"/package.json".len()),
+            path: Path::new(),
         }
     }
 
@@ -1826,11 +1778,9 @@ impl<'a> PackageJsonWalk<'a> {
     fn next(&mut self, flags: i32) -> Option<(&'a [u8], bun_sys::Maybe<bun_sys::File>)> {
         loop {
             let dir = self.next_dir?;
-            self.next_dir = bun_core::dirname(dir);
-            self.path.clear();
-            self.path
-                .extend_from_slice(strings::without_trailing_slash(dir));
-            self.path.extend_from_slice(b"/package.json");
+            self.next_dir = directory_above(dir);
+            self.path.set(dir);
+            self.path.push(b"package.json");
             let opened = bun_sys::File::openat(
                 bun_sys::Fd::cwd(),
                 &self.path,
@@ -1852,6 +1802,11 @@ impl<'a> PackageJsonWalk<'a> {
     }
 }
 
+/// Every walk toward the root takes this step, so that what two of them yield can be compared.
+fn directory_above(dir: &[u8]) -> Option<&[u8]> {
+    bun_paths::dirname(dir).map(without_trailing_sep)
+}
+
 /// Continues `walk` above `child_cwd` to find the workspace root that `child_cwd` belongs to. Only
 /// the first package.json with a `workspaces` field counts. If it lists `child_cwd`, this returns
 /// the root's directory, its open package.json and the hash of the workspace's name.
@@ -1862,7 +1817,7 @@ impl<'a> PackageJsonWalk<'a> {
 fn find_workspace_root<'a>(
     walk: &mut PackageJsonWalk<'a>,
     child_cwd: &[u8],
-    log: &mut bun_ast::Log,
+    log: &bun_ast::Log,
     mut members: Option<(
         &mut Package::WorkspaceMap::WorkspaceMap,
         &mut WorkspacePackageJSONCache,
@@ -1887,7 +1842,7 @@ fn find_workspace_root<'a>(
         return Ok(None);
     };
     *walk = PackageJsonWalk::new(child_cwd);
-    walk.next_dir = bun_core::dirname(child_cwd);
+    walk.next_dir = directory_above(child_cwd);
     if let Some((names, _)) = &mut members {
         **names = Package::WorkspaceMap::WorkspaceMap::init();
     }
@@ -1900,9 +1855,9 @@ fn find_workspace_root<'a>(
 #[cfg(unix)]
 fn path_as_typed(dir: &[u8]) -> Option<&'static [u8]> {
     let start_dir = bun_paths::fs::FileSystem::instance().initial_top_level_dir();
-    let below_dir = strings::without_trailing_slash(start_dir).strip_prefix(dir)?;
+    let below_dir = without_trailing_sep(start_dir).strip_prefix(dir)?;
     let pwd = bun_core::env_var::PWD.platform_get()?;
-    let typed = strings::without_trailing_slash(pwd).strip_suffix(below_dir)?;
+    let typed = without_trailing_sep(pwd).strip_suffix(below_dir)?;
     if typed == dir
         || !(below_dir.is_empty() || below_dir[0] == b'/')
         || !bun_paths::is_absolute(typed)
@@ -1923,7 +1878,7 @@ fn path_as_typed(_: &[u8]) -> Option<&'static [u8]> {
 fn find_workspace_root_above<'a>(
     walk: &mut PackageJsonWalk<'a>,
     child_cwd: &[u8],
-    log: &mut bun_ast::Log,
+    log: &bun_ast::Log,
     members: Option<(
         &mut Package::WorkspaceMap::WorkspaceMap,
         &mut WorkspacePackageJSONCache,
@@ -1935,14 +1890,13 @@ fn find_workspace_root_above<'a>(
         let Ok(json_file) = opened else {
             continue;
         };
-        #[cfg(windows)]
-        let mut parent_path_buf = bun_paths::path_buffer_pool::get();
         let json_stat_size = json_file.get_end_pos()?;
         let mut json_buf = vec![0u8; (json_stat_size + 64) as usize];
         let json_len = json_file.pread_all(&mut json_buf, 0)?;
         // Keep the path that was opened. The real path of the file descriptor may be on another
         // drive or outside the project.
-        let json_source = bun_ast::Source::init_path_string(&walk.path, &json_buf[..json_len]);
+        let json_source =
+            bun_ast::Source::init_path_string(walk.path.as_bytes(), &json_buf[..json_len]);
         initialize_store();
         let parsed = crate::bun_json::ParsedJson::parse_package_json(&json_source, log)?;
         let json = parsed.root;
@@ -1995,50 +1949,27 @@ fn find_workspace_root_above<'a>(
                 }
                 break;
             };
-            let mut log = bun_ast::Log::init();
+            let log = bun_ast::Log::init();
             // An error here is about some other workspace. A command that needs that workspace
             // reports it later.
             let _ = workspace_names.process_names_array(
                 workspace_package_json_cache,
-                &mut log,
+                &log,
                 names,
                 &json_source,
                 prop.loc,
-                None,
                 Package::WorkspaceMap::MissingWorkspace::Skip,
             );
             drop(log);
 
-            debug_assert_eq!(workspace_names.keys().len(), workspace_names.values().len());
-            for (path_, entry) in workspace_names
-                .keys()
-                .iter()
-                .zip(workspace_names.values().iter())
+            let root_dir = Package::WorkspaceMap::package_json_dir(&json_source);
+            let child_path = Path::relative(root_dir, child_cwd).into_portable();
+            if let Some((_, entry)) = (workspace_names.keys().iter())
+                .zip(workspace_names.values())
+                .find(|(dir, _)| ***dir == **child_path)
             {
-                let child_path: &[u8] = if bun_paths::is_absolute(path_) {
-                    child_cwd
-                } else {
-                    resolve_path::relative_normalized::<platform::Auto, true>(
-                        Package::WorkspaceMap::package_json_dir(&json_source),
-                        child_cwd,
-                    )
-                };
-
-                #[cfg(windows)]
-                let maybe_workspace_path = {
-                    parent_path_buf[..child_path.len()].copy_from_slice(child_path);
-                    resolve_path::dangerously_convert_path_to_posix_in_place::<u8>(
-                        &mut parent_path_buf[..child_path.len()],
-                    );
-                    &parent_path_buf[..child_path.len()]
-                };
-                #[cfg(not(windows))]
-                let maybe_workspace_path = child_path;
-
-                if strings::eql_long(maybe_workspace_path, path_) {
-                    let name_hash = Semver::string::Builder::string_hash(&entry.name);
-                    return Ok(Some((parent, json_file, name_hash)));
-                }
+                let name_hash = Semver::string::Builder::string_hash(&entry.name);
+                return Ok(Some((parent, json_file, name_hash)));
             }
 
             break;
@@ -2098,7 +2029,7 @@ fn find_project<'a>(
             continue;
         }
         match workspace_package_json_cache
-            .get_with_path(&mut bun_ast::Log::init(), &walk.path, Default::default())
+            .get_with_path(&bun_ast::Log::init(), &walk.path, Default::default())
             .unwrap()
         {
             Ok(json) if OF_A_PROJECT.iter().any(|key| json.root.get(key).is_some()) => {
@@ -2112,7 +2043,7 @@ fn find_project<'a>(
                 continue;
             }
             // This file could be the project's package.json.
-            Err(_) => *unreadable = Some(walk.path.as_slice().into()),
+            Err(_) => *unreadable = Some(walk.path.as_bytes().into()),
         }
         break;
     }
@@ -2120,8 +2051,8 @@ fn find_project<'a>(
     if project.is_some() && is_named {
         match find_workspace_root(
             &mut walk,
-            without_trailing_slash_windows_path(above_dir),
-            &mut bun_ast::Log::init(),
+            without_trailing_sep(above_dir),
+            &bun_ast::Log::init(),
             None,
             None,
         ) {
@@ -2133,7 +2064,7 @@ fn find_project<'a>(
             Ok(Some((root, _, _))) => return Some((root, root)),
             Ok(None) => {}
             // This file could be the workspace root's package.json.
-            Err(_) => *unreadable = Some(walk.path.as_slice().into()),
+            Err(_) => *unreadable = Some(walk.path.as_bytes().into()),
         }
     }
     Some((above_dir, above_dir))
@@ -2143,7 +2074,7 @@ fn find_project<'a>(
 pub fn project_directory(cwd: &[u8]) -> Option<&[u8]> {
     initialize_store();
     find_project(
-        without_trailing_slash_windows_path(cwd),
+        without_trailing_sep(cwd),
         &mut WorkspacePackageJSONCache::default(),
         &mut None,
     )
@@ -2217,24 +2148,8 @@ pub fn init(
     // and seeds `top_level_dir` from `getcwd`.
     bun_resolver::fs::FileSystem::init(None)?;
     let fs = FileSystem::get();
-    // `C:\` keeps its separator: `C:` is the current directory of drive C, not its root.
-    let top_level_dir_no_trailing_slash = without_trailing_slash_windows_path(fs.top_level_dir());
-
-    // Per-cfg const literal, no runtime alloc.
-    #[cfg(windows)]
-    const SEP_PACKAGE_JSON: &[u8] = b"\\package.json";
-    #[cfg(not(windows))]
-    const SEP_PACKAGE_JSON: &[u8] = b"/package.json";
-
-    let mut original_package_json_path_buf: Vec<u8> =
-        Vec::with_capacity(top_level_dir_no_trailing_slash.len() + SEP_PACKAGE_JSON.len() + 1);
-    original_package_json_path_buf.extend_from_slice(top_level_dir_no_trailing_slash);
-    push_package_json(&mut original_package_json_path_buf);
-
-    let path_len = original_package_json_path_buf.len() - 1;
-    let mut original_package_json_path =
-        ZStr::from_buf(&original_package_json_path_buf[..], path_len);
-    let original_cwd_clone = Box::<[u8]>::from(top_level_dir_no_trailing_slash);
+    let original_cwd_clone = Box::<[u8]>::from(without_trailing_sep(fs.top_level_dir()));
+    let mut original_package_json_path = package_json_in(&original_cwd_clone);
     let original_cwd: &[u8] = &original_cwd_clone;
 
     let mut workspace_names = Package::WorkspaceMap::WorkspaceMap::init();
@@ -2271,7 +2186,7 @@ pub fn init(
                 }
                 match opened {
                     Ok(f) => {
-                        this_cwd = without_trailing_slash_windows_path(dir);
+                        this_cwd = without_trailing_sep(dir);
                         break 'child Some(f);
                     }
                     Err(e) if e.get_errno() == bun_sys::E::ENOENT => {}
@@ -2279,7 +2194,7 @@ pub fn init(
                         Output::err(
                             "EACCES",
                             "Permission denied while opening \"{s}\"",
-                            &[&bstr::BStr::new(&walk.path)],
+                            &[&bstr::BStr::new(walk.path.as_bytes())],
                         );
                         if need_write {
                             bun_core::note!("package.json must be writable to add packages");
@@ -2295,7 +2210,7 @@ pub fn init(
                         Output::err(
                             &e,
                             "could not open \"{s}\"",
-                            &[&bstr::BStr::new(&walk.path)],
+                            &[&bstr::BStr::new(walk.path.as_bytes())],
                         );
                         return Err(e.into());
                     }
@@ -2310,8 +2225,8 @@ pub fn init(
                 // The package.json that `bun add <package>` would create here is only kept in
                 // memory.
                 workspace_package_json_cache.insert_unwritten(
-                    &mut bun_ast::Log::init(),
-                    original_package_json_path.as_bytes(),
+                    &bun_ast::Log::init(),
+                    &original_package_json_path,
                     directories::NEW_PACKAGE_JSON,
                 )?;
                 this_cwd = original_cwd;
@@ -2338,17 +2253,8 @@ pub fn init(
             return Err(crate::Error::MissingPackageJSON);
         };
 
-        debug_assert!(strings::eql_long(
-            &original_package_json_path_buf[..this_cwd.len()],
-            this_cwd
-        ));
-        original_package_json_path_buf.truncate(this_cwd.len());
-        push_package_json(&mut original_package_json_path_buf);
-
-        let new_path_len = original_package_json_path_buf.len() - 1;
-        original_package_json_path =
-            ZStr::from_buf(&original_package_json_path_buf[..], new_path_len);
-        let child_cwd = &original_package_json_path.as_bytes()[..this_cwd.len()];
+        let child_cwd = this_cwd;
+        original_package_json_path = package_json_in(child_cwd);
 
         // Check if this is a workspace; if so, use root package
         if subcommand.should_chdir_to_root(cli.positionals.len() > 1) {
@@ -2361,10 +2267,7 @@ pub fn init(
                 && let Some((parent, json_file, name_hash)) = find_workspace_root(
                     &mut walk,
                     child_cwd,
-                    // SAFETY: `ctx.log` is a borrow of the CLI's `Log`; valid for the
-                    // duration of `init()` (set by `Command::create()` before any install
-                    // entry point runs).
-                    unsafe { &mut *ctx.log },
+                    ctx.log,
                     Some((&mut workspace_names, &mut workspace_package_json_cache)),
                     (subcommand == Subcommand::Pm)
                         .then_some(&mut root_package_json_name_at_time_of_init),
@@ -2377,9 +2280,7 @@ pub fn init(
                 // The root was found above the path as the user typed it. The root reads the
                 // workspace's package.json under that path, so the same spelling is used here.
                 if !core::ptr::eq(walk.cwd, original_cwd) {
-                    let mut typed = walk.cwd.to_vec();
-                    push_package_json(&mut typed);
-                    original_package_json_path_buf = typed;
+                    original_package_json_path = package_json_in(walk.cwd);
                 }
                 break 'root_package_json_file Some(json_file);
             }
@@ -2397,26 +2298,13 @@ pub fn init(
     if !(cli.global && cli.config.is_some()) {
         bun_bunfig::arguments::load_config(CONFIG_TAG, cli.config, ctx)?;
     }
-    // SAFETY: main-thread global
-    let root_package_json_path: &'static ZStr = unsafe {
-        let tld = fs.top_level_dir();
-        let cwd = &mut *CWD_BUF.get();
-        cwd[..tld.len()].copy_from_slice(tld);
-        cwd[tld.len()] = 0;
-        // Route through the FsVTable setter so the resolver's cached cwd is
-        // rebound to the process-lifetime CWD_BUF (it was a transient slice
-        // until now). The slice excludes the NUL — `top_level_dir` is `[]u8`.
-        // PathBuffer is repr(transparent) over [u8; N], so the raw cast is sound.
-        fs.set_top_level_dir(bun_core::ffi::slice(CWD_BUF.get().cast::<u8>(), tld.len()));
-        // Build it from `top_level_dir`, not from the fd's real path, so that relative paths never
-        // cross drives.
-        let root_buf = &mut *ROOT_PACKAGE_JSON_PATH_BUF.get();
-        let tld_no_slash = strings::without_trailing_slash(tld);
-        let plen = tld_no_slash.len() + SEP_PACKAGE_JSON.len();
-        root_buf[..tld_no_slash.len()].copy_from_slice(tld_no_slash);
-        root_buf[tld_no_slash.len()..plen].copy_from_slice(SEP_PACKAGE_JSON);
-        ZStr::nul_terminate(root_buf, plen)
-    };
+    // Not from the fd's real path, so that relative paths never cross drives.
+    let root_package_json_path =
+        Path::from_parts(&[fs.top_level_dir(), b"package.json"]).check_len()?;
+    let root_package_json_path: &'static ZStr = ZStr::from_slice_with_nul(
+        fs.dirname_store()
+            .append(root_package_json_path.as_bytes_with_nul())?,
+    );
     // From here on, package.json is read by path, and written by path by the commands that write
     // it.
     drop(root_package_json_file);
@@ -2464,17 +2352,12 @@ pub fn init(
             .install
             .take()
             .map_or_else(Api::BunInstall::default, |b| *b);
-        let mut npmrc_local = bun_paths::path_buffer_pool::get();
+        let npmrc_local = Path::resolve(&[top_level_dir, b".npmrc"]);
         let mut install = load_npmrc_files(
             &bunfig_install,
             env,
             bun_paths::fs::FileSystem::instance().initial_top_level_dir(),
-            &mut resolve_path::join_abs_string_buf_z_checked::<platform::Auto>(
-                top_level_dir,
-                &mut npmrc_local,
-                &[b".npmrc".as_slice()],
-            )
-            .into_iter(),
+            &mut core::iter::once(&*npmrc_local),
             ini::NpmrcDiagnostics::Print,
         );
 
@@ -2519,47 +2402,33 @@ pub fn init(
         ctx.log,
         entries_option,
         env,
-        original_package_json_path_buf,
+        original_package_json_path.to_zbox(),
         root_package_json_path,
         workspace_package_json_cache,
         workspace_name_hash,
         subcommand,
         root_package_json_name_at_time_of_init,
     );
-    // The per-field placement above fully initialized the singleton; the
-    // `&mut PackageManager` validity invariant now holds.
-    {
-        // SAFETY: singleton fully initialized; main thread, no workers yet.
-        let manager = unsafe { &mut *manager_ptr };
-        // So that uSockets timers / lifecycle subprocess waiters can find the mini event loop on tick.
-        let event_loop = manager.event_loop;
-        event_loop.set_as_parent_of(event_loop.r#loop());
-    }
+    // SAFETY: just allocated, fully initialized and never freed. Below, only calls that never
+    // return reach it through `get()`.
+    let manager = unsafe { &mut *manager_ptr };
+    // So that uSockets timers / lifecycle subprocess waiters can find the mini event loop on tick.
+    let event_loop = manager.event_loop;
+    event_loop.set_as_parent_of(event_loop.r#loop());
     {
         // make sure folder packages can find the root package without creating a new one
-        // Posix-normalize the
-        // separators: the folder resolver's `Key` has `/` only; on Windows this path has `\`, so
-        // hashing the raw bytes would seed a key the resolver never looks up — copy into
-        // a stack buffer and convert separators in place.
-        let raw: &[u8] = root_package_json_path.as_bytes();
-        let mut buf = bun_paths::path_buffer_pool::get();
-        buf[..raw.len()].copy_from_slice(raw);
-        let normalized = &mut buf[..raw.len()];
-        resolve_path::dangerously_convert_path_to_posix_in_place::<u8>(normalized);
-        // SAFETY: singleton fully initialized; main thread, no workers yet.
-        unsafe { &mut *manager_ptr }.folders.put(
-            FolderResolutionKey::new(FolderResolutionKind::Folder, normalized),
+        let normalized =
+            bun_paths::Path::join(&[root_package_json_path.as_bytes()]).into_portable();
+        manager.folders.put(
+            FolderResolutionKey::new(FolderResolutionKind::Folder, &normalized),
             FolderResolutionEntry {
-                abs_path: Box::<[u8]>::from(&*normalized),
+                abs_path: normalized.as_bytes().into(),
                 resolution: FolderResolution::PackageId(0),
             },
         )?;
-        // normalized.deinit() → Drop (stack buffer)
     }
 
     {
-        // SAFETY: as above; scoped reborrow for the options/manifest-cache block.
-        let manager = unsafe { &mut *manager_ptr };
         // `options.load` applies BUN_CONFIG_MAX_HTTP_REQUESTS on top of this default.
         http::async_http::MAX_SIMULTANEOUS_REQUESTS.store(
             if env.has_http_proxy() {
@@ -2571,9 +2440,7 @@ pub fn init(
         );
 
         manager.options.load(
-            // SAFETY: ctx.log is the process-lifetime CLI log set by
-            // create_context_data(); single-threaded init region.
-            unsafe { &mut *ctx.log },
+            ctx.log,
             env,
             cli,
             ctx.install.as_deref(),
@@ -2612,48 +2479,19 @@ pub fn init(
         }
     }
 
-    // Singleton fully initialized; main thread, no workers yet. Wrapped once as
-    // `ParentRef` so the two read-only `options` projections below go through
-    // safe `Deref` instead of per-site raw deref. Safe `From<NonNull>`
-    // construction — `manager_ptr` is the live singleton address.
-    let mgr_ref = bun_ptr::ParentRef::<PackageManager>::from(
-        NonNull::new(manager_ptr).expect("manager singleton non-null"),
-    );
-    let mut ca: Vec<ZBox> = Vec::new();
-    {
-        let options = &mgr_ref.options;
-        if !options.ca.is_empty() {
-            ca = Vec::with_capacity(options.ca.len());
-            debug_assert_eq!(ca.capacity(), options.ca.len());
-            for s in options.ca.iter() {
-                ca.push(ZBox::from_bytes(s));
-            }
-        }
-    }
-
-    let abs_ca_file_name = ZBox::from_bytes(mgr_ref.options.ca_file_name);
+    let abs_ca_file_name = ZBox::from_bytes(manager.options.ca_file_name);
     // The path is still relative if joining it to its directory did not fit in a path buffer.
     if !abs_ca_file_name.is_empty() && !bun_paths::is_absolute(abs_ca_file_name.as_bytes()) {
-        Output::err(
-            "HTTPThread",
-            "could not find CA file: '{s}'",
+        Output::err_generic(
+            "could not find the CA file '{s}'",
             &[&bstr::BStr::new(abs_ca_file_name.as_bytes())],
         );
         Global::crash();
     }
 
-    // `InitOpts.ca: Vec<*const c_void>` (erased `[*:0]const u8`). The HTTP
-    // thread reads these asynchronously after `init` returns, so park the
-    // owning `ZBox`es in `holder::CA` for process lifetime (never freed)
-    // and project the pointers from there.
-    let ca_ptrs: Vec<*const c_void> = if ca.is_empty() {
-        Vec::new()
-    } else {
-        let _ = holder::CA.set(ca);
-        holder::CA
-            .get()
-            .map(|v| v.iter().map(|z| z.as_ptr().cast::<c_void>()).collect())
-            .unwrap_or_default()
+    let ca: &'static [SensitiveCString] = match &*manager.options.ca {
+        [] => &[],
+        ca => holder::CA.get_or_init(|| ca.iter().map(|s| SensitiveCString::new(s)).collect()),
     };
     // `InitOpts.abs_ca_file_name: &'static ZStr` — process-lifetime config
     // string. Park it in
@@ -2666,13 +2504,13 @@ pub fn init(
         holder::ABS_CA_FILE_NAME.get_or_init(|| abs_ca_file_name)
     };
     http::http_thread::init(&http::http_thread::InitOpts {
-        ca: ca_ptrs,
+        ca,
         abs_ca_file_name: abs_ca_file_name_static,
         on_init_error: http_thread_on_init_error,
         ..Default::default()
     });
 
-    let timestamp_for_manifest_cache_control: u32 = 'brk: {
+    manager.timestamp_for_manifest_cache_control = 'brk: {
         if cfg!(debug_assertions) {
             if let Some(cache_control) = env.get(b"BUN_CONFIG_MANIFEST_CACHE_CONTROL_TIMESTAMP") {
                 // env-var bytes are not guaranteed UTF-8; parse on bytes directly
@@ -2685,15 +2523,11 @@ pub fn init(
         (u64::try_from(bun_core::time::timestamp().max(0)).expect("int cast")) as u32 // @truncate
     };
 
-    // SAFETY: fully initialized and never freed. `init()` gets here once per process, so this is
-    // the only `&'static mut`.
-    let manager = unsafe { &mut *manager_ptr };
-    manager.timestamp_for_manifest_cache_control = timestamp_for_manifest_cache_control;
     Ok((manager, original_cwd_clone))
 }
 
 pub(crate) fn init_with_runtime(
-    log: &mut bun_ast::Log,
+    log: &'static bun_ast::Log,
     // Used read-only (`Options::load` only ever reads `config.*`).
     // Upstream storage is `Option<NonNull<api::BunInstall>>` (bundler + resolver
     // opts); taking `&mut` here would force a const→mut provenance launder at
@@ -2723,7 +2557,7 @@ pub(crate) fn init_with_runtime(
 }
 
 fn init_with_runtime_once(
-    log: &mut bun_ast::Log,
+    log: &'static bun_ast::Log,
     bun_install: Option<&Api::BunInstall>,
     cli: &CommandLineArguments,
     env: &mut dot_env::Loader,
@@ -2748,7 +2582,7 @@ fn init_with_runtime_once(
         Some(separator) => &importer_dir[..=separator],
         None => importer_dir,
     };
-    let importer_dir = without_trailing_slash_windows_path(importer_dir);
+    let importer_dir = without_trailing_sep(importer_dir);
     let mut workspace_package_json_cache = WorkspacePackageJSONCache::default();
     let mut unreadable = None;
     let project = find_project(
@@ -2762,7 +2596,7 @@ fn init_with_runtime_once(
     // A bunfig.toml or .npmrc in a folder between the importer and the project is read too, and
     // overrides the ones above it.
     let mut settings_dirs: Vec<&[u8]> = core::iter::successors(Some(importer_dir), |&dir| {
-        bun_core::dirname(dir).filter(|_| dir != above_importer)
+        directory_above(dir).filter(|_| dir != above_importer)
     })
     .collect();
     if project_dir != above_importer {
@@ -2773,19 +2607,19 @@ fn init_with_runtime_once(
     // `bun_install` was loaded from the directory the process started in. `top_level_dir` is not
     // used for that, because `process.chdir()` changes it.
     let start_dir = bun_paths::fs::FileSystem::instance().initial_top_level_dir();
-    let start_dir_trimmed = without_trailing_slash_windows_path(start_dir);
+    let is_start_dir = |path: &[u8]| bun_paths::strip_prefix(path, start_dir) == Some(b"");
     // A folder nearer to the importing file overrides the ones above it, as for .npmrc. So the
     // folders below the start directory are kept apart: they override `bun_install`. If the start
     // directory is not one of the project's folders, all of them do.
     let mut root_bunfig: Option<Box<Api::BunInstall>> = None;
     let mut nearer_bunfig: Option<Box<Api::BunInstall>> = None;
-    let mut merged = if settings_dirs.contains(&start_dir_trimmed) {
+    let mut merged = if settings_dirs.iter().any(|dir| is_start_dir(dir)) {
         &mut root_bunfig
     } else {
         &mut nearer_bunfig
     };
     for &dir in &settings_dirs {
-        if dir == start_dir_trimmed {
+        if is_start_dir(dir) {
             merged = &mut nearer_bunfig;
             continue;
         }
@@ -2818,18 +2652,10 @@ fn init_with_runtime_once(
         return Err(bun_resolver::Error::SecurityScannerConfigured.into());
     }
     // The .npmrc in the start directory is read too, like the bunfig.toml there.
-    let mut npmrc_buf = bun_paths::path_buffer_pool::get();
-    let npmrcs: Vec<ZBox> = (Some(start_dir_trimmed).into_iter())
-        .filter(|dir| !settings_dirs.contains(dir))
+    let npmrcs: Vec<Path> = (Some(start_dir).into_iter())
+        .filter(|_| !settings_dirs.iter().any(|dir| is_start_dir(dir)))
         .chain(settings_dirs.iter().copied())
-        .filter_map(|dir| {
-            resolve_path::join_abs_string_buf_z_checked::<platform::Auto>(
-                dir,
-                &mut npmrc_buf,
-                &[b".npmrc".as_slice()],
-            )
-            .map(|path| ZBox::from_bytes(path.as_bytes()))
-        })
+        .map(|dir| Path::resolve(&[dir, b".npmrc"]))
         .collect();
     let no_bunfig = Api::BunInstall::default();
     let npmrc = load_npmrc_files(
@@ -2850,18 +2676,15 @@ fn init_with_runtime_once(
         return Err(bun_resolver::Error::UnreadableConfig.into());
     }
 
-    let mut original_package_json_path =
-        strings::without_trailing_slash(FileSystem::get().top_level_dir()).to_vec();
-    original_package_json_path.extend_from_slice(b"/package.json\0");
     let manager_ptr = allocate_package_manager(
         Options {
             runtime_auto_install: true,
             ..Default::default()
         },
-        std::ptr::from_mut(log),
+        log,
         root_dir,
         env,
-        original_package_json_path,
+        package_json_in(FileSystem::get().top_level_dir()).to_zbox(),
         ZStr::EMPTY,
         workspace_package_json_cache,
         None,
@@ -2916,7 +2739,7 @@ fn init_with_runtime_once(
         && let Ok(dir) = bun_sys::Dir::open(project_dir)
     {
         let mut lockfile = core::mem::replace(&mut manager.lockfile, Box::new(Lockfile::default()));
-        match lockfile.load_from_dir::<false>(dir.fd(), Some(&mut *manager), log) {
+        match lockfile.load_from_dir::<false>(dir.fd(), project_dir, Some(&mut *manager), log) {
             lockfile::LoadResult::Ok(_) => {}
             _ => lockfile.init_empty(),
         }
@@ -2962,18 +2785,17 @@ fn init_with_runtime_once(
 /// imported.
 fn parse_runtime_root(
     manager: &mut PackageManager,
-    log: &mut bun_ast::Log,
+    log: &bun_ast::Log,
     root_dir: &[u8],
 ) -> crate::Result<()> {
-    let mut path = root_dir.to_vec();
-    push_package_json(&mut path);
+    let path = package_json_in(root_dir);
     // The messages in this log point into `source`.
-    let mut parse_log = bun_ast::Log::init();
+    let parse_log = bun_ast::Log::init();
     // Cloned because the `workspaces` walk below may grow the cache holding this entry.
     let (source, json) = {
         let entry = manager
             .workspace_package_json_cache
-            .get_with_path(&mut parse_log, &path[..path.len() - 1], Default::default())
+            .get_with_path(&parse_log, &path, Default::default())
             .unwrap()?;
         (entry.source.clone(), entry.root)
     };
@@ -2983,7 +2805,7 @@ fn parse_runtime_root(
         .parse_with_json(
             &mut lockfile,
             manager,
-            &mut parse_log,
+            &parse_log,
             &source,
             json,
             &mut (),
@@ -3000,7 +2822,7 @@ fn parse_runtime_root(
             Ok(())
         });
     manager.lockfile = lockfile;
-    if parse_log.errors > 0 {
+    if parse_log.has_errors() {
         parse_log.append_to(log);
     }
     result

@@ -1,12 +1,12 @@
-trim-feature cli : Tools Lint Fmt Check Install TestCommand BuildCommand AotCompiler Repl Create Upgrade ImageCompiler
+trim-feature cli : Tools Lint Fmt LintModuleLoading Check Install TestCommand BuildCommand AotCompiler Repl Create Upgrade ImageCompiler
   about "The whole `bun` command line: the package manager, the test runner, `bun build`, `bun lint`, `bun fmt`, `bun check` and the ahead-of-time compiler. Includes `\"lint\"`, `\"fmt\"`, `\"check\"`, `\"install\"`, `\"aot\"`, `\"repl\"`, `\"create\"`, `\"upgrade\"` and `\"run\"`. An executable only uses it with `BUN_BE_BUN=1`, with `--help` in `BUN_OPTIONS`, or when it calls `Bun.build()` with `check` or `compile.aot`."
   saves 47.4 44.8
 
-trim-feature lint : Lint
+trim-feature lint : Lint LintModuleLoading
   about "`bun lint`. Included in `\"cli\"`."
   saves 12.2 11.9
 
-trim-feature fmt : Fmt
+trim-feature fmt : Fmt LintModuleLoading
   about "`bun fmt`. Included in `\"cli\"`. It shares about 8 MB of code with `\"lint\"`, so keeping either one keeps that code."
   saves 0.2 0.0
 
@@ -39,9 +39,21 @@ trim-feature run : Tools
   saves 0.6 0.3
 
 trim-feature spawn : ChildProcess Spawn Shell Cron WebView OpenInEditor Terminal NodeCluster ProcessExecve HotReload CrashReport InternalForTesting BunSpawn BunSpawnSync
-  about "Everything that starts a process: `Bun.spawn()`, `Bun.spawnSync()`, `node:child_process`, `node:cluster`, `Bun.$`, `Bun.cron`, `Bun.WebView`, `Bun.Terminal`, `Bun.openInEditor()`, `process.execve()`, `--watch`, `--hot` and automatic crash reporting. Includes `\"shell\"`, `\"cron\"`, `\"webview\"` and `\"terminal\"`."
+  about "Everything that starts a process: `Bun.spawn()`, `Bun.spawnSync()`, `node:child_process`, `node:cluster`, `Bun.$`, `Bun.cron`, `Bun.WebView`, `Bun.Terminal`, `Bun.openInEditor()`, `process.execve()`, `--watch`, `--hot` and automatic crash reporting. Includes `\"shell\"`, `\"cron\"`, `\"webview\"`, `\"terminal\"`, `\"execve\"`, `\"reload\"` and `\"open-in-editor\"`."
   also "`bun` commands that start processes, such as `bun run` and `bunx`"
   saves 1.8 1.3
+
+trim-feature execve : ProcessExecve
+  about "`process.execve()`. Included in `\"spawn\"`."
+  saves 0.0 0.0
+
+trim-feature reload : HotReload
+  about "`--watch` and `--hot`. Included in `\"spawn\"`."
+  saves 0.0 0.0
+
+trim-feature open-in-editor : OpenInEditor
+  about "`Bun.openInEditor()`. Included in `\"spawn\"`."
+  saves 0.0 0.0
 
 trim-feature process-kill : ProcessKill
   about "`process.kill()`. Without it, the executable can't send a signal to any process, including itself."
@@ -75,15 +87,20 @@ trim-feature bundler : Bundler CssParser ReactCompiler InternalForTesting BuildC
   about "`bun build`, `Bun.build()`, HTML imports and the development server in `Bun.serve()`, with the CSS parser and the React Compiler. `Bun.Transpiler` doesn't need it, and neither does importing TypeScript or JSX files at run time."
   saves 6.0 2.5
 
-trim-feature test : Test InternalForTesting TestCommand
+trim-feature macros : Macros
+  about "Macros: imports with `type: \"macro\"` in code that the executable transpiles or bundles at run time. The macros of your own code run during the build and don't need it."
+  saves 0.0 0.0
+
+trim-feature test : Test InternalForTesting TestCommand CodeCoverage
   about "`bun test`, `bun:test` and `node:test`: the test runner, `expect()` and its matchers, mocks and snapshots."
+  also "`codeCoverageForFile()` in `bun:jsc`"
   saves 2.1 1.8
 
 trim-feature inspector : Inspector
   about "The debugger: `--inspect`, `BUN_INSPECT` and `node:inspector`. An executable built with `aot` also needs `compile.inspector` before a debugger can attach."
   saves 0.6 0.7
 
-trim-feature profiler : Profilers
+trim-feature profiler : Profilers CodeCoverage
   about "The CPU and heap profilers, heap snapshots and code coverage: `--cpu-prof`, `--heap-prof`, `Bun.generateHeapSnapshot()`, `v8.writeHeapSnapshot()` and the profiling functions in `bun:jsc`."
   saves 0.3 0.4
 
@@ -119,7 +136,7 @@ trim-feature s3 : S3Responses S3Client
   about "`Bun.s3`, `Bun.S3Client`, and `s3:` URLs in `Bun.file()`, `Bun.write()` and `fetch()`. Without it, an `s3:` URL throws an `Error` whose `code` is `\"ERR_FEATURE_REMOVED\"`."
   also "writing a `Bun.Image` to S3"
   also "receiving an S3 file from another process"
-  saves 0.1 0.0
+  saves 0.2 0.0
 
 trim-feature html-rewriter : HtmlRewriter
   about "`HTMLRewriter`."
@@ -145,7 +162,7 @@ trim-feature webview : WebView
   about "`Bun.WebView`. Included in `\"spawn\"`."
   saves 0.0 0.0
 
-trim-feature fetch : HttpClient Fetch
+trim-feature fetch : HttpClient Fetch FetchHttp3
   about "Bun's HTTP client: `fetch()`, `Bun.fetch()` and `Bun.FetchSession`. `Request`, `Response` and `Headers` don't need it. Neither does `http.request()` in `node:http`, which needs `\"sockets\"`."
   saves 0.3 0.0
 
@@ -153,22 +170,29 @@ trim-feature serve : Serve BunInfo
   about "`Bun.serve()`, and the `node:http` and `node:https` servers, which are built on it. Without it, their `listen()` emits an `\"error\"` event. `fetch()`, `http.request()`, `node:net` and `node:http2` don't need it."
   saves 0.4 0.3
 
+trim-feature bun-info : BunInfo
+  about "The `/bun:info` route that `Bun.serve()` has in development. Included in `\"serve\"`."
+  saves 0.0 0.0
+
 trim-feature sockets : Sockets
   about "`Bun.listen()` and `Bun.connect()`, and everything that opens or accepts a connection through `node:net`: `net.connect()`, `net.createServer().listen()`, `node:tls`, `node:http2`, `http.request()` and `https.request()`. `fetch()`, `WebSocket`, `Bun.serve()`, `Bun.SQL` and `Bun.redis` don't need it."
   saves 0.0 0.0
 
 trim-feature dns : Dns
   about "`Bun.dns` and `node:dns`. Without it, `fetch()`, `Bun.connect()` and `node:net` still resolve host names, but `node:net` doesn't emit `lookup` and `node:dgram` only takes IP addresses."
-  saves 0.3 0.3
+  saves 0.1 0.1
 
 trim-feature http2 : NodeHttp2 ServeHttp2
   about "`node:http2`, and HTTP/2 and HTTP/3 in `Bun.serve()`."
   saves 0.3 0.0
 
-trim-feature http3 : Http3 NodeQuic
-  about "HTTP/3 in `Bun.serve()`, and `node:quic`."
-  also "`fetch()` over HTTP/3"
-  saves 0.5 0.0
+trim-feature http3 : Http3 FetchHttp3 NodeQuic
+  about "HTTP/3 in `Bun.serve()` and `fetch()`, and `node:quic`. Without it, `fetch()` ignores `Alt-Svc`, and rejects with `HTTP3Unsupported` for `protocol: \"http3\"`."
+  saves 0.6 0.0
+
+trim-feature bundled-root-certs : BundledRootCerts
+  about "The root certificates that come with Bun. Without them, TLS clients only trust `ca`, `NODE_EXTRA_CA_CERTS`, OpenSSL's default paths and, with `--use-system-ca`, the system's store. `tls.rootCertificates` is empty, and `--use-bundled-ca` is refused."
+  saves 0.1 0.1
 
 trim-feature websocket : WebSocket
   about "The `WebSocket` client. WebSockets in `Bun.serve()` don't need it."
@@ -199,9 +223,9 @@ trim-feature password : Password
   about "`Bun.password`."
   saves 0.0 0.0
 
-trim-feature brotli : BrotliEncoder BrotliDecoder
+trim-feature brotli : BrotliEncoder BrotliDecoder NodeZlibBrotli
   about "Brotli in `node:zlib`, `CompressionStream`, `DecompressionStream` and `fetch`. Without it, `fetch` doesn't offer `br` in `Accept-Encoding`."
-  saves 0.9 0.8
+  saves 1.0 0.8
 
 trim-feature intl : IntlSegmenter IntlDisplayNames IntlOther IntlCollation IntlUnits IntlDateTimeFormat IntlNumberFormat IntlLocale IntlPluralRules
   about "All of `Intl`, plus `localeCompare()`, `toLocaleString()`, `toLocaleDateString()` and `toLocaleTimeString()`, with their locale data. Includes `\"intl-segmenter\"`. On macOS, Bun uses the system's ICU, so this is only the bindings."
@@ -217,6 +241,26 @@ trim-feature temporal : Temporal
 
 trim-feature bun-jsc : BunJsc
   about "`bun:jsc` and `node:v8`."
+  saves 0.0 0.0
+
+trim-feature serialize : ExternalSerializedValues
+  about "`serialize()` and `deserialize()` in `bun:jsc` and `node:v8`, and IPC messages with `serialization: \"advanced\"`. `structuredClone()` and `postMessage()` don't need it."
+  saves 0.0 0.0
+
+trim-feature shadow-realm : ShadowRealm
+  about "`ShadowRealm`. Without it, the global isn't defined, as in an executable built with `aot`."
+  saves 0.0 0.0
+
+trim-feature module-graph : ModuleGraph
+  about "`Bun.ModuleGraph`."
+  saves 0.0 0.0
+
+trim-feature mmap : Mmap
+  about "`Bun.mmap()`."
+  saves 0.0 0.0
+
+trim-feature alloc-unsafe : AllocUnsafe
+  about "`Bun.allocUnsafe()`. `Buffer.allocUnsafe()` doesn't need it."
   saves 0.0 0.0
 
 trim-feature plugin : Plugin
@@ -273,6 +317,10 @@ trim-feature glob : Glob
 
 trim-feature semver : Semver
   about "`Bun.semver`."
+  saves 0.0 0.0
+
+trim-feature diff : Diff
+  about "`Bun.diff`."
   saves 0.0 0.0
 
 trim-feature color : Color

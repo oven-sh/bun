@@ -5,11 +5,31 @@ const enum SSLMode {
   verify_ca = 3,
   verify_full = 4,
 }
-export type { SSLMode };
+export type { DefinedOptions, DefinedPostgresOrMySQLOptions, DefinedSQLiteOptions, SSLMode };
 
 type Adapter = Bun.SQL.__internal.Adapter;
 type AnyOptions = Bun.SQL.__internal.AnyOptions;
 type TLSOptions = Bun.SQL.TLSOptions;
+type Transform = import("./shared").Transform;
+
+// These are here and not in private.d.ts because every `bun build --compile --aot` reads that file and each file it
+// imports.
+/** What `parseOptions()` returns for SQLite. */
+type DefinedSQLiteOptions = Bun.SQL.__internal.Define<Bun.SQL.SQLiteOptions> & {
+  filename: string;
+  transform?: Transform;
+};
+
+/** What `parseOptions()` returns for PostgreSQL, MySQL and MariaDB. */
+type DefinedPostgresOrMySQLOptions = Bun.SQL.__internal.Define<Bun.SQL.PostgresOrMySQLOptions, "max" | "prepare"> & {
+  sslMode: SSLMode;
+  channelBinding: Bun.SQL.__internal.ChannelBinding;
+  foundRows: boolean;
+  query: string;
+  transform?: Transform;
+};
+
+type DefinedOptions = DefinedSQLiteOptions | DefinedPostgresOrMySQLOptions;
 
 const ObjectDefineProperty = Object.defineProperty;
 const ObjectGetPrototypeOf = Object.getPrototypeOf;
@@ -142,10 +162,11 @@ type PassedOver = [url: string, requireTLS: boolean];
 function urlFromEnvironment(
   adapter: Adapter | null,
   server: boolean,
-): [url: string | null, adapter: Adapter | null, requireTLS: boolean, passedOver: PassedOver | null] {
+): [url: string | null, adapter: Adapter | null, requireTLS: boolean, passedOver: PassedOver | null, whyNone?: string] {
   // also from the name of an SQLite URL that counts as not set
   let requireTLS = false;
   let passedOver: PassedOver | null = null;
+  let empty: string | undefined, unset: string | undefined;
   for (const row of ENVIRONMENT_URLS) {
     const implied = row[0];
     if (implied && (adapter ? implied !== adapter : server && implied === "sqlite")) continue;
@@ -153,7 +174,12 @@ function urlFromEnvironment(
     for (let i = 1; i < row.length; i++) {
       const name = row[i] as string;
       const url = envVar(name);
-      if (!url) continue;
+      if (!url) {
+        if (server) continue;
+        if (url === "") empty ??= name;
+        else if (i === 1) unset ??= name;
+        continue;
+      }
 
       const tls = name.startsWith("TLS_");
       const named = adapterFromScheme(schemeOf(url));
@@ -172,7 +198,7 @@ function urlFromEnvironment(
       return [url, named === "sqlite" ? named : implied, requireTLS || tls, passedOver];
     }
   }
-  return [null, null, requireTLS, passedOver];
+  return [null, null, requireTLS, passedOver, empty ? empty + " is empty" : unset && unset + " is not set"];
 }
 
 function hasServerOption(options: AnyOptions): boolean {
@@ -260,6 +286,7 @@ function resolveTarget(
   target: string | URL | null,
   requireTLS: boolean,
   passedOver: PassedOver | null,
+  whyNoTarget: string | undefined,
 ] {
   let target: string | URL | null = null;
   // An options object can have its own `href` and `protocol`. A URL inherits them as accessors.
@@ -303,11 +330,12 @@ function resolveTarget(
   // the name of its variable still counts: for the adapter, and TLS_ for the SSL mode.
   let requireTLS = false;
   let passedOver: PassedOver | null = null;
+  let whyNoTarget: string | undefined = "the URL is empty";
   if (readsEnvironment) {
     const namesServer =
       adapter !== "sqlite" && !!(target || options.hostname || options.host || options.path || options.socket);
     let url: string | null, implied: Adapter | null;
-    [url, implied, requireTLS, passedOver] = urlFromEnvironment(adapterOption, namesServer);
+    [url, implied, requireTLS, passedOver, whyNoTarget] = urlFromEnvironment(adapterOption, namesServer);
     target ||= url;
     // A URL that is in use speaks for its server itself.
     if (target) passedOver = null;
@@ -328,7 +356,7 @@ function resolveTarget(
     }
   }
 
-  return [adapter, options, target, requireTLS, passedOver];
+  return [adapter, options, target, requireTLS, passedOver, whyNoTarget];
 }
 
 function refuseRequiredChannelBinding(adapter: Adapter, channelBinding: unknown) {
@@ -341,7 +369,7 @@ function refuseRequiredChannelBinding(adapter: Adapter, channelBinding: unknown)
   }
 }
 
-function parseSQLiteOptions(target: string | URL | null, options: AnyOptions): Bun.SQL.__internal.DefinedSQLiteOptions {
+function parseSQLiteOptions(target: string | URL | null, options: AnyOptions): DefinedSQLiteOptions {
   if ("readOnly" in options) throw new TypeError('Misspelled option "readOnly" should be "readonly"');
 
   let filename = (target instanceof URL ? target.href : target || "").trim();
@@ -385,7 +413,7 @@ function parseSQLiteOptions(target: string | URL | null, options: AnyOptions): B
     filename = filename.slice(prefix.length);
   }
 
-  const sqliteOptions: Bun.SQL.__internal.DefinedSQLiteOptions = {
+  const sqliteOptions: DefinedSQLiteOptions = {
     ...options,
     adapter: "sqlite",
     filename: filename || SQLITE_MEMORY,
@@ -572,7 +600,8 @@ function readUrlQuery(url: URL, isPostgres: boolean, parameters: Record<string, 
 const NO_QUERY: UrlQuery = { __proto__: null };
 
 function envOf(prefix: string, name: string): string | undefined {
-  return envVar(`${prefix}_${name}`) || envVar(prefix + name);
+  const value = envVar(`${prefix}_${name}`);
+  return value || (envVar(prefix + name) ?? value);
 }
 
 function isDirectory(path: string): boolean {
@@ -596,7 +625,7 @@ function secondsToMilliseconds(name: string, value: unknown): number | undefined
   return seconds * 1000;
 }
 
-function parseTransform(transform: any): import("./shared").Transform {
+function parseTransform(transform: any): Transform {
   const column = $isObject(transform) ? transform.column : undefined;
   // A function is one of SQL.toCamel ... SQL.fromKebab, which say in `column` which direction they are for.
   if (!$isObject(transform) || ($isCallable(transform) && column === undefined)) {
@@ -619,7 +648,7 @@ function parseTransform(transform: any): import("./shared").Transform {
   return { undefined: (transform as $AnyObject).undefined, column: { from: from ?? undefined, to: to ?? undefined } };
 }
 
-function inspectOptions(this: Bun.SQL.__internal.DefinedPostgresOrMySQLOptions) {
+function inspectOptions(this: DefinedPostgresOrMySQLOptions) {
   const copy = { ...this };
   if (copy.password) copy.password = REDACTED;
   if ($isObject(copy.tls)) {
@@ -642,8 +671,8 @@ const inspectOptionsDescriptor = {
 function parseOptions(
   stringOrUrlOrOptions: Bun.SQL.Options | string | URL | undefined,
   definitelyOptionsButMaybeEmpty: Bun.SQL.Options,
-): Bun.SQL.__internal.DefinedOptions {
-  const [adapter, options, target, requireTLS, passedOver] = resolveTarget(
+): DefinedOptions {
+  const [adapter, options, target, requireTLS, passedOver, whyNoTarget] = resolveTarget(
     stringOrUrlOrOptions,
     definitelyOptionsButMaybeEmpty,
   );
@@ -693,8 +722,8 @@ function parseOptions(
   // Every field: option, deprecated alias, URL query, URL, environment, default.
   // Except the database, whose variable is above the URL.
 
-  let hostname: string =
-    options.hostname || options.host || query.hostname || urlHostname || envOf(prefix, "HOST") || "localhost";
+  const namedHost = options.hostname || options.host || query.hostname || urlHostname || envOf(prefix, "HOST");
+  let hostname: string = namedHost || "localhost";
 
   const port = Number(options.port || query.port || url?.port || envOf(prefix, "PORT") || (isPostgres ? 5432 : 3306));
   if (!Number.isSafeInteger(port) || port < 1 || port > 65535) {
@@ -871,7 +900,7 @@ function parseOptions(
     tls = tlsObject;
   }
 
-  const ret: Bun.SQL.__internal.DefinedOptions = {
+  const ret: DefinedOptions = {
     adapter,
     hostname,
     port,
@@ -916,11 +945,31 @@ function parseOptions(
 
   if (path) {
     ret.path = path;
+  } else if (!namedHost && target === null) {
+    let why = whyNoTarget;
+    if (namedHost === "") why = `${prefix}${envVar(prefix + "HOST") === "" ? "" : "_"}HOST is empty`;
+    if (options.hostname === "" || options.host === "") why = "the host name is empty";
+    if (options.url === "") why = "the URL is empty";
+    whyLocalhost.set(ret, why);
   }
 
   return ret;
 }
 
+/** For the options in which nothing names a server. */
+const whyLocalhost = new WeakMap<object, string | undefined>();
+
+function describeAddress(options: DefinedPostgresOrMySQLOptions): string {
+  const path = $getByIdDirect(options, "path");
+  if (path) return path;
+  const hostname = options.hostname!;
+  // A URL or credentials in the place of a host name.
+  const shown = /[@/=]|%40/.test(hostname) ? REDACTED : hostname;
+  const why = whyLocalhost.get(options);
+  return `${shown}:${options.port}${why ? ` (${why})` : ""}`;
+}
+
 export default {
   parseOptions,
+  describeAddress,
 };

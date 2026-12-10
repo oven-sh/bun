@@ -1,19 +1,21 @@
 use core::ffi::c_void;
 
+use crate::bindgen::{JsHeap, JsLocal, JsScope, Maybe};
 use crate::{JSGlobalObject, JSValue, JsResult};
-use bun_core::StringView;
-use bun_core::Utf8Bytes;
+use bun_core::{RacyBytes, SharedString, StringView, Utf8Bytes, WTFString, WTFStringImplStruct};
 
-bun_opaque::opaque_ffi! {
+bun_opaque::opaque_handle! {
     /// Opaque JSC `JSString*` cell. Never constructed in Rust; only handled by reference.
+    /// A reference keeps the cell alive only from the stack, whatever its lifetime.
     pub struct JSString;
 }
 
 unsafe extern "C" {
-    pub(crate) safe fn JSC__JSString__view<'a>(
+    /// SAFETY: `owner` is kept alive for as long as the view is used.
+    pub(crate) fn JSC__JSString__view<'a>(
         this: &'a JSString,
         global: &JSGlobalObject,
-        owner: &mut *const JSString,
+        owner: &mut &'a JSString,
     ) -> StringView<'a>;
     fn JSC__JSString__iterator(this: &JSString, global_object: &JSGlobalObject, iter: *mut c_void);
     safe fn JSC__JSString__length(this: &JSString) -> usize;
@@ -32,6 +34,12 @@ unsafe extern "C" {
         substrings: *mut JSValue,
     );
     fn JSC__JSString__firstCharacters(this: &JSString, characters: *mut u16, capacity: u32) -> u32;
+    safe fn JSC__JSString__addressVersion(this: &JSString) -> u32;
+    fn JSC__JSString__leavesOfRope<'a>(
+        this: &'a JSString,
+        leaves: *mut StringView<'a>,
+        capacity: u32,
+    ) -> u32;
     safe fn JSC__JSString__singleLatin1Character(global: &JSGlobalObject, character: u8)
     -> JSValue;
     fn JSC__JSString__tryCreateUninitializedLatin1(
@@ -79,12 +87,14 @@ impl JSString {
     /// Throws when resolving a rope runs out of memory.
     #[track_caller]
     pub fn view<'a>(&'a self, global: &JSGlobalObject) -> JsResult<JSStringView<'a>> {
-        let mut owner: *const JSString = self;
-        let view =
-            crate::call_check_slow(global, || JSC__JSString__view(self, global, &mut owner))?;
+        let mut owner = self;
+        // SAFETY: the guard holds `owner`, which roots it while the guard is on the stack.
+        let view = crate::call_check_slow(global, || unsafe {
+            JSC__JSString__view(self, global, &mut owner)
+        })?;
         Ok(JSStringView {
             cell: self,
-            owner: JSString::opaque_ref(owner),
+            owner,
             view,
         })
     }
@@ -184,6 +194,37 @@ impl JSString {
         }
     }
 
+    /// The UTF-8 of a long rope of a few pieces, which stays unresolved. `None` for any other string, or without memory for it.
+    /// `None` too for an ASCII rope that was asked for not long ago: whoever resolves it can share the string from then on.
+    pub fn rope_to_utf8(&self, global: &JSGlobalObject) -> Option<Vec<u8>> {
+        // It takes no longer to resolve a shorter one.
+        if self.length() < 16 * 1024 {
+            return None;
+        }
+        let mut leaves: [StringView<'_>; 8] = [const { StringView::EMPTY }; 8];
+        // SAFETY: at most `leaves.len()` of them are written.
+        let count =
+            unsafe { JSC__JSString__leavesOfRope(self, leaves.as_mut_ptr(), leaves.len() as u32) };
+        // Nothing here runs JS or allocates a cell, so the pieces stay where they are.
+        let leaves = leaves.get(..count as usize).filter(|it| !it.is_empty())?;
+        let is_ascii = |leaf: &StringView<'_>| {
+            leaf.is_8bit() && bun_core::strings::is_all_ascii(leaf.latin1())
+        };
+        let last_ropes = &global.bun_vm().rare_data().last_ropes;
+        if last_ropes.remember(self) && leaves.iter().all(is_ascii) {
+            return None;
+        }
+        bun_core::strings::try_concat_to_utf8(leaves)
+    }
+
+    /// Of one string since the last collection, and of no other.
+    pub(crate) fn address_and_version(&self) -> (usize, u32) {
+        (
+            std::ptr::from_ref(self).addr(),
+            JSC__JSString__addressVersion(self),
+        )
+    }
+
     /// `length` characters of this string from `offset` on, sharing them with it.
     #[inline(always)]
     pub unsafe fn substring_of_resolved(
@@ -256,6 +297,212 @@ impl JSString {
         }
         fill(characters);
         Some(string)
+    }
+}
+
+/// The `StringImpl` of a JS string.
+pub struct ResolvedString<'h, 'a> {
+    owner: JsLocal<'a, JSString>,
+    string: &'h WTFStringImplStruct,
+}
+
+impl core::ops::Deref for ResolvedString<'_, '_> {
+    type Target = WTFStringImplStruct;
+    #[inline]
+    fn deref(&self) -> &WTFStringImplStruct {
+        self.string
+    }
+}
+
+impl Drop for ResolvedString<'_, '_> {
+    #[inline]
+    fn drop(&mut self) {
+        self.owner.keep_alive();
+    }
+}
+
+/// Latin-1, or UTF-16 at any alignment.
+#[derive(Clone, Copy)]
+pub struct RacyText<'t> {
+    pub bytes: RacyBytes<'t>,
+    pub is_8bit: bool,
+}
+
+unsafe extern "C" {
+    fn JSC__JSString__tryGetValueImpl<'h>(
+        string: JsLocal<'_, JSString>,
+    ) -> Option<&'h WTFStringImplStruct>;
+    safe fn JSC__JSString__resolve<'h>(
+        string: JsLocal<'_, JSString>,
+        heap: &'h JsHeap<'_>,
+    ) -> Option<&'h WTFStringImplStruct>;
+    safe fn WTFStringImpl__shareInPlace(
+        string: &WTFStringImplStruct,
+        heap: &JsHeap<'_>,
+    ) -> Option<SharedString>;
+    safe fn JSC__JSString__isEmpty(string: JsLocal<'_, JSString>) -> bool;
+    safe fn JSC__JSString__addressOfAtom(string: JsLocal<'_, JSAtomString>) -> usize;
+    safe fn JSC__JSValue__callStringConstructor<'a>(
+        value: JsLocal<'a>,
+        global: &JSGlobalObject,
+    ) -> Maybe<'a, JSString>;
+    safe fn JSC__JSValue__toResolvedString<'a>(
+        value: JsLocal<'a>,
+        global: &JSGlobalObject,
+    ) -> Maybe<'a, JSString>;
+    safe fn JSC__JSValue__toAtomString<'a>(
+        value: JsLocal<'a>,
+        global: &JSGlobalObject,
+    ) -> Maybe<'a, JSAtomString>;
+    safe fn JSC__JSValue__toUSVString<'a>(
+        value: JsLocal<'a>,
+        global: &JSGlobalObject,
+    ) -> Maybe<'a, JSString>;
+    safe fn JSC__JSString__ownsItsCharacters(string: JsLocal<'_, JSString>) -> bool;
+    fn JSC__JSString__createByCopying<'a>(
+        heap: &JsHeap<'a>,
+        characters: *const u8,
+        byte_length: usize,
+        is_8bit: bool,
+    ) -> Maybe<'a, JSString>;
+    safe fn JSC__JSString__adoptShared<'a>(
+        heap: &JsHeap<'a>,
+        string: SharedString,
+    ) -> JsLocal<'a, JSString>;
+    safe fn JSC__Identifier__latin1AtomFor(
+        heap: &JsHeap<'_>,
+        string: &WTFStringImplStruct,
+    ) -> Option<WTFString>;
+}
+
+impl<'a> JsLocal<'a, JSString> {
+    /// `None` for a rope.
+    #[inline]
+    pub fn resolved<'h>(self, _: &'h JsHeap<'a>) -> Option<ResolvedString<'h, 'a>> {
+        // SAFETY: the result holds `self`. What `self` lets go of without JavaScript is kept while the stack has `self`.
+        let string = unsafe { JSC__JSString__tryGetValueImpl(self) }?;
+        Some(ResolvedString {
+            owner: self,
+            string,
+        })
+    }
+
+    /// It fails for a rope when there is no memory.
+    #[inline]
+    pub fn resolve<'h>(self, heap: &'h JsHeap<'a>) -> JsResult<ResolvedString<'h, 'a>> {
+        self.resolved(heap)
+            .map_or_else(|| self.resolve_rope(heap), Ok)
+    }
+
+    #[cold]
+    fn resolve_rope<'h>(self, heap: &'h JsHeap<'a>) -> JsResult<ResolvedString<'h, 'a>> {
+        let string = heap.null_is_throw(|| JSC__JSString__resolve(self, heap))?;
+        Ok(ResolvedString {
+            owner: self,
+            string,
+        })
+    }
+
+    #[inline]
+    pub fn is_empty(self) -> bool {
+        JSC__JSString__isEmpty(self)
+    }
+
+    /// False for a rope.
+    pub fn eq_ascii(self, heap: &JsHeap<'a>, ascii: &[u8]) -> bool {
+        self.resolved(heap).is_some_and(|it| {
+            if it.is_8bit() {
+                it.latin1_slice() == ascii
+            } else {
+                bun_core::strings::eql_comptime_utf16(it.utf16_slice(), ascii)
+            }
+        })
+    }
+
+    /// Neither a rope nor a part of another string.
+    #[inline]
+    pub fn owns_its_characters(self) -> bool {
+        JSC__JSString__ownsItsCharacters(self)
+    }
+}
+
+/// Marks a [`JsLocal`] that is a string with the characters of an atom, which it keeps.
+pub enum JSAtomString {}
+
+impl<'a> JsLocal<'a, JSAtomString> {
+    /// The same for two strings exactly if their characters are, while either is alive.
+    #[inline]
+    pub fn atom(self) -> usize {
+        JSC__JSString__addressOfAtom(self)
+    }
+
+    /// What is at [`atom`](Self::atom), to keep.
+    #[inline]
+    pub fn to_atom(self) -> WTFString {
+        // SAFETY: `self` holds a ref on it.
+        unsafe { WTFString::clone_from_raw(self.atom() as *mut WTFStringImplStruct) }
+    }
+}
+
+impl<'a> JsLocal<'a> {
+    /// `ToString`. The result is no rope.
+    pub fn to_string(self, cx: &mut JsScope<'a>) -> JsResult<JsLocal<'a, JSString>> {
+        let global = cx.global();
+        crate::call_null_is_throw(global, || {
+            JSC__JSValue__toResolvedString(self, global).get()
+        })
+    }
+
+    /// `USVString` of WebIDL.
+    pub fn to_usv_string(self, cx: &mut JsScope<'a>) -> JsResult<JsLocal<'a, JSString>> {
+        let global = cx.global();
+        crate::call_null_is_throw(global, || JSC__JSValue__toUSVString(self, global).get())
+    }
+
+    /// `String(self)`, which describes a symbol.
+    pub fn call_string_constructor(self, cx: &mut JsScope<'a>) -> JsResult<JsLocal<'a, JSString>> {
+        let global = cx.global();
+        crate::call_null_is_throw(global, || {
+            JSC__JSValue__callStringConstructor(self, global).get()
+        })
+    }
+
+    pub fn to_atom_string(self, cx: &mut JsScope<'a>) -> JsResult<JsLocal<'a, JSAtomString>> {
+        let global = cx.global();
+        crate::call_null_is_throw(global, || JSC__JSValue__toAtomString(self, global).get())
+    }
+}
+
+impl<'a> JsHeap<'a> {
+    #[inline]
+    pub fn copy_text(&self, text: RacyText<'_>) -> JsResult<JsLocal<'a, JSString>> {
+        let (start, length) = (text.bytes.as_ptr(), text.bytes.len());
+        // SAFETY: C++ only copies them.
+        self.empty_is_throw(|| unsafe {
+            JSC__JSString__createByCopying(self, start, length, text.is_8bit)
+        })
+    }
+
+    /// `None` if another thread has to get a copy.
+    #[inline]
+    pub fn share_string_in_place(&self, string: &WTFStringImplStruct) -> Option<SharedString> {
+        WTFStringImpl__shareInPlace(string, self)
+    }
+
+    /// `None` if there is no memory for a copy.
+    #[inline]
+    pub fn try_share_string(&self, string: &WTFStringImplStruct) -> Option<SharedString> {
+        (self.share_string_in_place(string)).or_else(|| SharedString::try_copy(string))
+    }
+
+    #[inline]
+    pub fn adopt_shared_string(&self, string: SharedString) -> JsLocal<'a, JSString> {
+        JSC__JSString__adoptShared(self, string)
+    }
+
+    /// The atom for a 16-bit string that could be an 8-bit one.
+    pub fn latin1_atom_for(&self, string: &WTFStringImplStruct) -> Option<WTFString> {
+        JSC__Identifier__latin1AtomFor(self, string)
     }
 }
 

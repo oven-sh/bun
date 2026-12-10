@@ -3,7 +3,7 @@ use bun_sema::check::aot::FunctionRef;
 use bun_sema::fold::{TreeNode, push_children};
 use bun_sema::hir::{ExprId, Flags, FnId, GlobalCode, PatKind, StmtId, is_moved_to_file_start};
 use bun_sema::util::SharedSort;
-use bun_sort_by_number::{SortByNumber, number_of_pair};
+use bun_sort::{SortByNumber, number_of_pair};
 use rustc_hash::FxHashMap;
 use smallvec::SmallVec;
 
@@ -108,6 +108,7 @@ pub(in crate::lower::scope) fn walk_file(
     walk.function_references = order_by(&by_callee, walk.functions.len(), |it| it.0.0 as usize);
     walk.function_references.dedup();
     sort_unique(&mut walk.names_called);
+    walk.argument_reads.sort_by_u32(|read| read.0.0);
     shared_sort_unique(&mut walk.eval_uses);
     shared_sort_unique(&mut walk.stored_slots);
     walk.this_bindings.shared_sort_unstable();
@@ -138,7 +139,7 @@ fn sort_unique_uses(
         BindingRef::Slot(..) => symbol_count,
     });
     let first_slot = by_binding.partition_point(|entry| matches!(entry.1, BindingRef::Symbol(_)));
-    by_binding[first_slot..].sort_unstable();
+    by_binding[first_slot..].sort_numbers();
     *uses = order_by(&by_binding, function_count, |entry| entry.0.0 as usize);
     uses.dedup();
 }
@@ -300,8 +301,8 @@ fn find_starts_of_functions_made_late(input: &ScopeInput<'_, '_>, walk: &mut Sco
             None => found.push((start, function.0)),
         }
     }
-    read_by.sort_unstable();
-    found.sort_unstable();
+    read_by.sort_numbers();
+    found.sort_numbers();
     let mut pending: Vec<u32> = Vec::new();
     for (start, function) in found {
         pending.push(function);

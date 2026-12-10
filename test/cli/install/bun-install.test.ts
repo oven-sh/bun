@@ -7372,6 +7372,33 @@ describe.concurrent("bun-install", () => {
     });
   });
 
+  test.skipIf(isWindows)('a backslash separates in a "file:" path and in the "bin" of a dependency', async () => {
+    using dir = tempDir("manifest-backslash", {
+      "package.json": JSON.stringify({ name: "foo", dependencies: { dep: "file:deps\\dep" } }),
+      "deps/dep/package.json": JSON.stringify({ name: "dep", version: "1.0.0", bin: { hb: "bin\\hb.js" } }),
+      "deps/dep/bin/hb.js": "#!/usr/bin/env node\n",
+    });
+    await runBunInstall(env, String(dir));
+    expect(await file(join(String(dir), "node_modules", "dep", "package.json")).json()).toMatchObject({ name: "dep" });
+    expect(await readlink(join(String(dir), "node_modules", ".bin", "hb"))).toBe(join("..", "dep", "bin", "hb.js"));
+  });
+
+  test('an absolute path in the "bin" of a dependency is not linked', async () => {
+    using dir = tempDir("manifest-bin-absolute", {
+      "package.json": JSON.stringify({ name: "foo", dependencies: { dep: "file:dep", dirs: "file:dirs" } }),
+      "dep/package.json": JSON.stringify({
+        name: "dep",
+        version: "1.0.0",
+        bin: { absolute: "/bin/a.js", mixed: "x\\y/../../bin/a.js" },
+      }),
+      "dep/bin/a.js": "#!/usr/bin/env node\n",
+      "dirs/package.json": JSON.stringify({ name: "dirs", version: "1.0.0", directories: { bin: "/bin" } }),
+      "dirs/bin/in-dir": "#!/usr/bin/env node\n",
+    });
+    await runBunInstall(env, String(dir));
+    expect(await readdirSorted(join(String(dir), "node_modules", ".bin"))).toHaveBins(["mixed"]);
+  });
+
   // The root package.json is read on two paths: against a bun.lock that already lists
   // dependencies, and when the lockfile has to be created. Both report it the same way.
   describe.concurrent("root package.json that cannot be read or parsed", () => {
@@ -16538,6 +16565,7 @@ describe.concurrent("registry manifest with an unexpected shape", () => {
 it.skipIf(isWindows)("the progress line of a running script keeps its name while another package arrives", async () => {
   const pack = (files: Record<string, string>) => new Bun.Archive(files, { compress: "gzip" }).bytes();
   const scriptStarted = Promise.withResolvers<void>();
+  const lineDrawn = Promise.withResolvers<void>();
   let hasLockfile = false;
   using server = Bun.serve({
     port: 0,
@@ -16545,6 +16573,7 @@ it.skipIf(isWindows)("the progress line of a running script keeps its name while
       "/one.tgz": () => new Response(one),
       "/another.tgz": async () => (hasLockfile && (await scriptStarted.promise), new Response(another)),
       "/started": () => (scriptStarted.resolve(), new Response()),
+      "/drawn": async () => (await lineDrawn.promise, new Response()),
     },
   });
   using dir = tempDir("install-progress-two-names", {
@@ -16561,7 +16590,8 @@ it.skipIf(isWindows)("the progress line of a running script keeps its name while
         while (!(await Bun.file(${JSON.stringify(join(String(dir), "node_modules/another/package.json"))}).exists())) {
           if (Date.now() > deadline) throw new Error("another/package.json did not appear");
           await Bun.sleep(1);
-        }`,
+        }
+        await fetch("${server.url}drawn");`,
     }),
     pack({ "package/package.json": JSON.stringify({ name: "another" }) }),
   ]);
@@ -16574,7 +16604,13 @@ it.skipIf(isWindows)("the progress line of a running script keeps its name while
       stderr: "pipe",
       timeout: 30_000,
     });
-    return await Promise.all([proc.stderr.text(), proc.exited]);
+    let stderr = "";
+    for await (const chunk of proc.stderr.pipeThrough(new TextDecoderStream())) {
+      stderr += chunk;
+      // The line is only drawn while the script runs.
+      if (hasLockfile && /(one|ano)\.\.\. /.test(stderr)) lineDrawn.resolve();
+    }
+    return [stderr, await proc.exited] as const;
   }
   // With a lockfile the linker downloads the tarballs, so one can arrive while a script runs.
   expect((await install(".first", "--lockfile-only"))[1]).toBe(0);

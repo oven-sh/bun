@@ -27,7 +27,6 @@ use crate::BundleV2;
 use crate::options_impl::Target;
 use crate::parse_task::{ContentsOrFd, ParseTask, ParseTaskStage};
 use crate::transpiler::Transpiler;
-use bun_js_parser as js_ast;
 
 bun_core::declare_scope!(ThreadPool, visible);
 
@@ -163,16 +162,17 @@ impl ThreadPool {
             .filter(|_| matches!(parse_task.stage, ParseTaskStage::NeedsSourceCode));
 
         let parse_task = bun_core::heap::into_raw(parse_task);
-        let (pool, task) = match io_pool {
-            Some(io) => {
-                self.io_tasks_in_flight.add_one();
-                // SAFETY: a field of the box above, which the task's callback takes back.
-                (io, unsafe { &raw mut (*parse_task).io_task })
-            }
-            // SAFETY: as above.
-            None => (self.worker_pool(), unsafe { &raw mut (*parse_task).task }),
-        };
-        schedule_fn(pool, ThreadPoolLib::Batch::from(task));
+        // SAFETY: a field of the box above, which the task's callback takes back.
+        unsafe {
+            let (pool, task) = match io_pool {
+                Some(io) => {
+                    self.io_tasks_in_flight.add_one();
+                    (io, &raw mut (*parse_task).io_task)
+                }
+                None => (self.worker_pool(), &raw mut (*parse_task).task),
+            };
+            schedule_fn(pool, ThreadPoolLib::Batch::from(task));
+        }
     }
 
     pub(crate) fn schedule(&self, parse_task: Box<ParseTask<'_>>) {
@@ -242,8 +242,9 @@ impl Drop for ThreadPool {
             // One without a pool thread drops here: this thread made it, or one that has been joined.
             if let Some(thread) = worker.thread {
                 let worker = worker.into_raw();
-                // SAFETY: a field of the box above, which the task's callback takes back.
-                thread.push_idle_task(unsafe { &raw mut (*worker).drop_task });
+                // SAFETY: a field of the box above, which the task's callback takes back on `thread`.
+                let task = unsafe { ThreadPoolLib::Batch::from(&raw mut (*worker).drop_task) };
+                thread.push_idle_task(task);
             }
         }
         self.wake_for_idle_events();
@@ -277,7 +278,6 @@ pub struct Worker {
     /// `'static` stands for the borrow of `heap`.
     pub(crate) transpiler: Transpiler<'static>,
     other_transpiler: Option<Box<Transpiler<'static>>>,
-    pub(crate) macro_load_states: js_ast::Macro::MacroLoadStates,
 
     pub(crate) temporary_arena: bun_alloc::Arena,
     pub(crate) stmt_list: StmtList,
@@ -329,7 +329,6 @@ impl Drop for WorkerGuard {
 impl Drop for Worker {
     fn drop(&mut self) {
         bun_core::scoped_log!(ThreadPool, "Worker.drop()");
-        js_ast::Macro::collect_vm_garbage();
         WORKER_LIVE_COUNT.fetch_sub(1, Ordering::SeqCst);
     }
 }
@@ -357,9 +356,10 @@ impl Worker {
         WORKER_LIVE_COUNT.fetch_add(1, Ordering::SeqCst);
         Output::Source::configure_thread();
         let heap = AliasableBox::new(ThreadLocalArena::new());
-        // SAFETY: `heap` is the last field to drop.
+        // SAFETY: `heap` is the last field to drop, so it outlives the transpilers that borrow the
+        // arena and the log allocated in it. A `Worker` is used by one thread at a time.
         let arena: &'static ThreadLocalArena = unsafe { &*heap.as_ptr() };
-        let log: *mut bun_ast::Log = arena.alloc(bun_ast::Log::init());
+        let log = arena.alloc(bun_ast::Log::init());
         // `'static` stands for the bundle's lifetime, here and in the transpilers made from `ctx`.
         let ctx = bun_ptr::BackRef::from(NonNull::from(ctx).cast::<BundleV2<'static>>());
 
@@ -367,7 +367,6 @@ impl Worker {
             ctx,
             transpiler: Transpiler::for_worker(ctx.transpiler(), arena, log),
             other_transpiler: None,
-            macro_load_states: Default::default(),
             temporary_arena: bun_alloc::Arena::new(),
             stmt_list: StmtList::init(),
             // Shares `heap` with the parser: mimalloc caches only the last heap a thread touched.
@@ -386,7 +385,7 @@ impl Worker {
 
     pub(crate) fn transpiler_for_target(&mut self, target: Target) -> &mut Transpiler<'static> {
         if target == Target::Browser && self.transpiler.options.target != target {
-            let (arena, log) = (self.arena(), self.transpiler.log);
+            let (arena, log) = (self.arena(), self.transpiler.log());
             let other = self.other_transpiler.get_or_insert_with(|| {
                 let client = self.ctx.client_transpiler_ref().unwrap();
                 Box::new(Transpiler::for_worker(client, arena, log))

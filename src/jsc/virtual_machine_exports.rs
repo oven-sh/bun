@@ -1,15 +1,10 @@
 use core::ffi::c_void;
 
-use crate::{
-    JSGlobalObject, JSPromise, JSValue, Strong, Task, VirtualMachineRef as VirtualMachine,
-};
+use crate::{JSGlobalObject, JSPromise, JSValue, Strong, VirtualMachineRef as VirtualMachine};
 use bun_core::String as BunString;
 use bun_sourcemap::SourceProviderMap;
 use bun_sourcemap::parsed_source_map::AnySourceProvider;
 
-// `Bun__ZigGlobalObject__uvLoop` is Windows-only: `#[cfg(windows)]` on the fn
-// definition itself.
-//
 // `#[unsafe(no_mangle)] extern "C"` thunks for everything below are emitted by
 // `src/codegen/generate-host-exports.ts` from the `// HOST_EXPORT(Sym, c)`
 // markers; the bodies here take safe `&VirtualMachine` / `&JSGlobalObject` /
@@ -63,11 +58,7 @@ fn absolute_directory(directory: &BunString) -> Box<[u8]> {
     } else {
         let mut cwd_buf = bun_paths::path_buffer_pool::get();
         match bun_sys::getcwd_z(&mut cwd_buf) {
-            Ok(cwd) => bun_paths::resolve_path::join::<bun_paths::resolve_path::platform::Auto>(&[
-                cwd.as_bytes(),
-                &directory,
-            ])
-            .to_vec(),
+            Ok(cwd) => bun_paths::Path::join(&[cwd, &directory]).to_vec(),
             Err(_) => directory,
         }
     };
@@ -92,28 +83,12 @@ pub fn report_unhandled_error(global: &JSGlobalObject, value: JSValue) {
     }
 }
 
-/// `ScriptExecutionContext::postTask` — the context addresses the thread's VM
-/// directly because it outlives the `Zig::GlobalObject` it was created with.
-// HOST_EXPORT(Bun__VM__queueTask, c)
-pub fn vm_queue_task(this: &VirtualMachine, task: *mut crate::cpp_task::CppTask) {
-    crate::mark_binding!();
-    this.event_loop().enqueue_task(Task::init(task));
-}
-
-/// [`vm_queue_task`] for a task that must let the loop poll I/O and timers
-/// first (a drain re-posting its own continuation).
-// HOST_EXPORT(Bun__VM__queueTaskAfterYield, c)
-pub fn vm_queue_task_after_yield(this: &VirtualMachine, task: *mut crate::cpp_task::CppTask) {
-    crate::mark_binding!();
-    this.event_loop().enqueue_task_after_yield(Task::init(task));
-}
-
 // HOST_EXPORT(Bun__handleRejectedPromise, c)
 /// `rejection_owner`: the `Bun.ModuleGraph` whose code rejected the promise
 /// (decided by promiseRejectionTracker when it happened), or null.
 pub fn handle_rejected_promise(
     global: &JSGlobalObject,
-    promise: &mut JSPromise,
+    promise: &JSPromise,
     rejection_owner: JSValue,
 ) {
     crate::mark_binding!();
@@ -173,41 +148,11 @@ pub fn handle_handled_promise(global: &JSGlobalObject, promise: &JSPromise) {
         )));
 }
 
-#[cfg(windows)]
-#[unsafe(no_mangle)]
-extern "C" fn Bun__ZigGlobalObject__uvLoop(jsc_vm: &VirtualMachine) -> *mut c_void {
-    jsc_vm.uv_loop().cast()
-}
-
 // HOST_EXPORT(Bun__setTLSRejectUnauthorizedValue, c)
 pub fn set_tls_reject_unauthorized_value(value: i32) {
     VirtualMachine::get()
         .default_tls_reject_unauthorized
         .set(Some(value != 0));
-}
-
-// HOST_EXPORT(Bun__getTLSRejectUnauthorizedValue, c)
-pub fn get_tls_reject_unauthorized_value() -> i32 {
-    if VirtualMachine::get().get_tls_reject_unauthorized() {
-        1
-    } else {
-        0
-    }
-}
-
-// HOST_EXPORT(Bun__isNoProxy, c)
-/// # Safety
-/// `hostname_ptr[..hostname_len]` must be valid for reads for the duration of
-/// the call (or `hostname_len` must be 0).
-pub unsafe fn is_no_proxy(hostname_ptr: *const u8, hostname_len: usize, port: u16) -> bool {
-    if hostname_len == 0 {
-        return false;
-    }
-    // SAFETY: VM singleton is process-lifetime.
-    let vm = VirtualMachine::get();
-    // SAFETY: caller guarantees `hostname_ptr[..hostname_len]` is valid for reads.
-    let hostname = unsafe { bun_core::ffi::slice(hostname_ptr, hostname_len) };
-    vm.env_loader().is_no_proxy(hostname, port)
 }
 
 // HOST_EXPORT(Bun__setVerboseFetchValue, c)
@@ -220,17 +165,6 @@ pub fn set_verbose_fetch_value(value: i32) {
             2 => HTTPVerboseLevel::Curl as u8,
             _ => HTTPVerboseLevel::None as u8,
         }));
-}
-
-// HOST_EXPORT(Bun__getVerboseFetchValue, c)
-pub fn get_verbose_fetch_value() -> i32 {
-    use bun_http::HTTPVerboseLevel;
-    // SAFETY: VM singleton is process-lifetime.
-    match VirtualMachine::get().get_verbose_fetch() {
-        HTTPVerboseLevel::None => 0,
-        HTTPVerboseLevel::Headers => 1,
-        HTTPVerboseLevel::Curl => 2,
-    }
 }
 
 // `Bun__{add,remove}BakeSourceProviderSourceMap` /

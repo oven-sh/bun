@@ -13,9 +13,24 @@ export const enobufsErrorCode = b.fn({ returns: b.i32 });
 export const ecanceledErrorCode = b.value({ returns: b.i32 });
 export const uvTranslateSysError = b.fn({ args: { errno: b.f64 }, returns: b.i32 });
 
+/**
+ * In an executable, the module of its own that fork() of `path` starts, or "" where the child is to run as `bun`.
+ * Otherwise, `undefined`.
+ */
+export const moduleToForkInExecutable = b.fn({
+  args: { path: b.string.utf8 },
+  returns: b.string.optional,
+});
+
 export const extractedSplitNewLinesFastPathStringsOnly = b.fn({
   args: { value: b.string },
   returns: b.array(b.string).optional,
+});
+
+/** Of two `Uint32Array`s. For each replacement, where it starts and ends in `actual`, then in `expected`. */
+export const diffNumbers = b.fn({
+  args: { actual: b.bytes({ from: ["buffer"] }), expected: b.bytes({ from: ["buffer"] }) },
+  returns: b.array(b.i32),
 });
 
 export const normalizeEncoding = b.fn({

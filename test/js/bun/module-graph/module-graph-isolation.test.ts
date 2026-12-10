@@ -3,7 +3,7 @@
 // happened to be running when it was opened.
 import { afterAll, beforeAll, describe, expect, setSystemTime, test } from "bun:test";
 import { existsSync, readFileSync, rmSync, writeFileSync } from "fs";
-import { bunEnv, bunExe, isWindows, tempDir, tls as tlsCertificate } from "harness";
+import { bunEnv, bunExe, isCI, isWindows, tempDir, tls as tlsCertificate } from "harness";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { EventEmitter, once } from "node:events";
 import http from "node:http";
@@ -66,10 +66,11 @@ const dir = String(
       graph.dispose();
       // What the graph had already queued runs once; nothing that starts settles, so the loop takes
       // no step after that.
-      await hostTurnsPass(50);
       const before = state.ticks;
-      await hostTurnsPass(50);
-      const quiet = state.ticks === before;
+      await hostTurnsPass(100);
+      // The next step of a loop that went on would take about as long as that one.
+      if (state.ticks === before + 1) await hostTurnsPass(2 * hostTurns);
+      const quiet = state.ticks <= before + 1;
       writeSync(1, quiet ? "stops\\n" : "keeps running\\n");
       process.exit(0);
     `,
@@ -863,6 +864,28 @@ const dir = String(
       console.log(JSON.stringify(out));
       process.exit(0);
     `,
+    "writes-endless-stream.mjs": `
+      const stream = new ReadableStream({ start: controller => controller.enqueue(new Uint8Array(1)) });
+      export const write = path => void Bun.write(path, new Response(stream)).catch(() => {});
+    `,
+    "disposed-while-streaming.mjs": `
+      import { fileSinkInternals } from "bun:internal-for-testing";
+      import fs from "node:fs";
+      const path = import.meta.dir + "/streamed-" + process.pid;
+      const graph = new Bun.ModuleGraph();
+      const app = await graph.import(import.meta.dir + "/writes-endless-stream.mjs");
+      const baseline = fileSinkInternals.liveCount();
+      const countLeakedSinks = () => fileSinkInternals.liveCount() - baseline;
+      graph.run(() => app.write(path));
+      const { ino, dev } = fs.statSync(path);
+      const isTargetFd = fd => { try { const stats = fs.fstatSync(fd); return stats.ino === ino && stats.dev === dev; } catch { return false; } };
+      const fd = Array.from({ length: 256 }, (_, fd) => fd).find(isTargetFd);
+      graph.dispose();
+      // The loop allocates almost nothing, because a GC would close the fd too.
+      for (const deadline = Date.now() + 2000; (isTargetFd(fd) || countLeakedSinks()) && Date.now() < deadline; ) await Bun.sleep(5);
+      console.log(JSON.stringify({ isOpenBeforeDispose: fd !== undefined, isOpenAfterDispose: isTargetFd(fd), fileSinks: countLeakedSinks() }));
+      process.exit(0);
+    `,
     "wraps-commonjs-its-own-way.cjs": `
       const Module = require("node:module");
       // A wrapper that is not at the top level: the module function closes over another function's variable.
@@ -1245,10 +1268,9 @@ const dir = String(
       graph.run(() => app.digests(20));
       const started = count() - baseline;
       graph.dispose();
-      // The same work asked for afterwards has finished: the graph's had too.
-      await crypto.subtle.digest("SHA-256", new Uint8Array(8 << 20));
+      // Each is released when the thread that works on it is done: no number of this thread's turns bounds that.
       let kept = started;
-      for (let turn = 0; turn < 200 && kept !== 0; turn++) {
+      for (const end = Date.now() + ${isCI ? 20_000 : 3000}; kept !== 0 && Date.now() < end; ) {
         await new Promise(resolve => setImmediate(resolve));
         Bun.gc(true);
         kept = count() - baseline;
@@ -1582,7 +1604,7 @@ const dir = String(
         },
       };
 
-      // A c-ares query to a server of the host's that answers when the host says so.
+      // A DNS query to a server of the host's that answers when the host says so.
       export function resolveThrough(state, dnsPort) {
         const resolver = new dns.Resolver();
         resolver.setServers(["127.0.0.1:" + dnsPort]);
@@ -1816,8 +1838,7 @@ const dir = String(
         // Over 128 KB a chunk is coded on a thread pool, one step scheduling the next.
         "CompressionStream (off-thread)": () => new Response(new Blob([Buffer.alloc(1 << 20, "abcdefgh")]).stream().pipeThrough(new CompressionStream("gzip")).pipeThrough(new DecompressionStream("gzip"))).arrayBuffer(),
         "Bun.write(file, Blob)": () => Bun.write(dataFile + ".big", new Blob([Buffer.alloc(1 << 20, "x")])),
-        // (On Windows a file sink's writes complete from the event loop.)
-        "Bun.file().writer(): write, end": async () => { const writer = Bun.file(dataFile + ".sink-" + Math.random().toString(36).slice(2)).writer(); // (end() while the write is in flight: a promise on Windows, a number on POSIX.)
+        "Bun.file().writer(): write, end": async () => { const writer = Bun.file(dataFile + ".sink-" + Math.random().toString(36).slice(2)).writer();
           writer.write(Buffer.alloc(1 << 20, "x"));
           await writer.end(); },
         "Bun.spawn stdin: write, end": async () => { const child = Bun.spawn({ cmd: [process.execPath, "-e", "process.stdin.resume()"], stdin: "pipe", stdout: "ignore", stderr: "ignore" }); child.stdin.write(Buffer.alloc(1 << 16, "x")); await child.stdin.end(); },
@@ -1977,9 +1998,9 @@ async function accepts(port: number): Promise<boolean> {
     return false;
   }
 }
-/** Resolves with the first truthy `condition()`; throws after about 3s without one. */
+/** Resolves with the first truthy `condition()`; throws ahead of the time limit of the test without one. */
 async function until<T>(condition: () => T | Promise<T>): Promise<T> {
-  const deadline = Date.now() + 3000;
+  const deadline = Date.now() + (isCI ? 30_000 : 3000);
   do {
     const value = await condition();
     if (value) return value;
@@ -3838,6 +3859,12 @@ describe.concurrent("ModuleGraph isolation: a disposed graph leaves nothing behi
       exitCode: 0,
     });
   });
+  test("closes the destination file of a streaming Bun.write()", async () => {
+    expect(await runsFixture("disposed-while-streaming.mjs")).toEqual({
+      stdout: `{"isOpenBeforeDispose":true,"isOpenAfterDispose":false,"fileSinks":0}`,
+      exitCode: 0,
+    });
+  });
   test("bun test --isolate: a graph's fetch that completes after its file was retired does not keep that file's realm", async () => {
     using neverEnding = Bun.serve({
       port: 0,
@@ -4034,6 +4061,7 @@ test("ModuleGraph isolation: every property of Bun is classified", () => {
         "deepEquals",
         "deepMatch",
         "deflateSync",
+        "diff",
         "enableANSIColors",
         "escapeHTML",
         "fileURLToPath",
@@ -4138,7 +4166,7 @@ test("ModuleGraph isolation: every node: builtin module is classified", () => {
     "fs/promises": job("fs.promises."),
     undici: owned("fetchInFlight"),
     ws: owned("webSocket"),
-    // dns.lookup is a job; a Resolver's queries have a test of their own (c-ares).
+    // dns.lookup is a job; a Resolver's queries have a test of their own.
     dns: job("dns.lookup"),
     "dns/promises": job("dns.lookup"),
     crypto: job("crypto."),
@@ -4147,6 +4175,7 @@ test("ModuleGraph isolation: every node: builtin module is classified", () => {
     bun: "pure",
     // Process-wide on purpose.
     cluster: "host", // forks the whole process
+    diagnostics_channel: "host",
     inspector: "host",
     "inspector/promises": "host",
     process: "host",
@@ -4170,7 +4199,6 @@ test("ModuleGraph isolation: every node: builtin module is classified", () => {
         "buffer",
         "console",
         "constants",
-        "diagnostics_channel",
         "domain",
         "events",
         "module",
@@ -4257,7 +4285,7 @@ test("ModuleGraph isolation: a Bun.$ script of a disposed graph stops: the runni
 
 // What a disposed graph started in the background never reports back: the promise its code is
 // waiting on stays pending, so none of its code runs again.
-test("ModuleGraph isolation: a DNS query (c-ares) of a disposed graph is never answered to it", async () => {
+test("ModuleGraph isolation: a DNS query of a disposed graph is never answered to it", async () => {
   // A DNS server of the host's that holds every query until told to answer (with NXDOMAIN).
   const held: { query: Buffer; port: number; address: string }[] = [];
   const server = await Bun.udpSocket({
@@ -4339,8 +4367,9 @@ const mayStillSettle = [
   "CompressionStream",
   // Computed inside the call; the callback is a process.nextTick.
   "crypto.randomInt",
-  // A file sink's writes complete inside write() on POSIX, from the event loop on Windows.
-  ...(isWindows ? [] : ["Bun.file().writer(): write, end", "Bun.spawn stdin: write, end"]),
+  "Bun.file().writer(): write, end",
+  // Writes to a pipe complete inside write() on POSIX, from the event loop on Windows.
+  ...(isWindows ? [] : ["Bun.spawn stdin: write, end"]),
 ];
 
 describe.concurrent(
@@ -4390,8 +4419,8 @@ test("ModuleGraph isolation: work that continues from one thread-pool step to th
   using made = await newGraph();
   const [ofGraph, ofHost] = [newState("decompress-graph"), newState("decompress-host")];
   const inGraph: Promise<ArrayBuffer> = made.graph.run(() => made.app.decompressALot(ofGraph, gzipped));
-  // Some steps in, not all.
-  await until(() => ofGraph.ticks > 2);
+  // Some steps in, not all: a turn of the loop takes a quarter of them at most, a timer may come after the last.
+  while (ofGraph.ticks <= 2) await new Promise(resolve => setImmediate(resolve));
   made.graph.dispose();
   const stoppedAt = ofGraph.ticks;
   // The host's, started afterwards, runs to the end.

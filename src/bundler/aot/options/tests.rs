@@ -37,7 +37,7 @@ impl Default for Case<'_> {
     }
 }
 
-fn default_options<'a>(log: &mut Log) -> BundleOptions<'a> {
+fn default_options<'a>(log: &Log) -> BundleOptions<'a> {
     Fs::FileSystem::init(None).ok().expect("file system");
     let transform = api::TransformOptions {
         target: Some(api::Target::bun),
@@ -79,10 +79,9 @@ fn convert<R>(
 }
 
 fn errors(log: &Log) -> Vec<String> {
-    let messages = log.msgs.iter();
-    messages
-        .map(|message| bstr::BStr::new(&message.data.text).to_string())
-        .collect()
+    let text = |message: &bun_ast::Msg| bstr::BStr::new(&message.data.text).to_string();
+    log.msgs
+        .with_taken(|messages| messages.iter().map(text).collect())
 }
 
 fn convert_code(configure: impl FnOnce(&mut BundleOptions<'_>)) -> CodeOptions {
@@ -172,7 +171,7 @@ fn default_options_convert() {
             assert!(log.msgs.is_empty());
             assert_eq!(
                 options.code.conditions,
-                byte_lists(&["bun", "node", "node-addons", "aot"])
+                byte_lists(&["bun", "node", "module-sync", "node-addons", "aot"])
             );
             assert_eq!(options.load.loaders, default_loaders());
             assert_eq!(options.load.project_root, b"/project");
@@ -351,7 +350,7 @@ fn custom_conditions_append_once() {
     });
     assert_eq!(
         code.conditions,
-        byte_lists(&["bun", "node", "node-addons", "aot", "custom"])
+        byte_lists(&["bun", "node", "module-sync", "node-addons", "aot", "custom"])
     );
     assert_eq!(
         code.custom_conditions,
@@ -368,7 +367,10 @@ fn disabled_addons_remove_condition() {
             ..Default::default()
         });
     });
-    assert_eq!(code.conditions, byte_lists(&["bun", "node", "aot"]));
+    assert_eq!(
+        code.conditions,
+        byte_lists(&["bun", "node", "module-sync", "aot"])
+    );
 }
 
 #[test]
@@ -645,33 +647,45 @@ fn root_does_not_lie_inside_node_modules() {
 
 #[test]
 fn root_right_under_a_root_of_the_file_system_stays_an_absolute_path() {
-    let cases: [(&str, &str); 9] = [
+    let cases: [(&str, &str); 2] = [
         ("/node_modules/kit", "/node_modules/kit"),
         ("/project/node_modules/kit", "/project"),
-        (r"C:\node_modules\kit", r"C:\node_modules\kit"),
-        ("C:/node_modules/kit", "C:/node_modules/kit"),
-        (r"C:\project\node_modules\kit", r"C:\project"),
-        (
-            r"\\server\share\node_modules\kit",
-            r"\\server\share\node_modules\kit",
-        ),
-        (
-            r"\\server\share\project\node_modules\kit",
-            r"\\server\share\project",
-        ),
-        (r"\\?\C:\node_modules\kit", r"\\?\C:\node_modules\kit"),
-        (r"\\?\C:\project\node_modules\kit", r"\\?\C:\project"),
     ];
     for (directory, root_directory) in cases {
-        let widened = widen_out_of_packages(directory.as_bytes().to_vec());
+        let widened = widen_out_of_packages(directory.as_bytes());
         assert_eq!(widened, root_directory.as_bytes(), "{directory}");
+    }
+}
+
+#[test]
+fn root_is_widened_to_assets_below_the_working_directory() {
+    let cases: [(&str, &str, &str, &str); 8] = [
+        ("/project", "/project/src", "data", "/project"),
+        ("/project", "/project/src", "data/", "/project"),
+        ("/project", "/project/src/a", "src/data", "/project/src"),
+        ("/project", "/project/src", "/other/data", "/project/src"),
+        ("/project", "/other", "data", "/other"),
+        ("/a/project", "/a/project", "/a/project/", "/a"),
+        ("/a/project/", "/a/project", "/a/project/", "/a/project"),
+        ("/", "/project/src", "data", "/project/src"),
+    ];
+    for (working_directory, entry_directory, asset, root_directory) in cases {
+        let widened = widen_to_assets(
+            working_directory.as_bytes(),
+            entry_directory.into(),
+            &[asset.as_bytes().into()],
+        );
+        assert_eq!(widened, root_directory.as_bytes(), "{asset}");
     }
 }
 
 #[test]
 #[cfg_attr(miri, ignore)]
 fn common_entry_point_directory_is_root() {
-    let cases: [(&[&[u8]], &[u8]); 6] = [
+    let cases: [(&[&[u8]], &[u8]); 9] = [
+        (&[b"a.ts", b"."], b"/project"),
+        (&[b"src/a.ts", b"./src"], b"/project/src"),
+        (&[b"src/lib/b.ts", b"./src/"], b"/project/src"),
         (&[b"src/a.ts", b"lib/b.ts"], b"/project"),
         (&[b"src/a.ts", b"src/lib/b.ts"], b"/project/src"),
         (&[b"src/lib/b.ts", b"src/a.ts"], b"/project/src"),

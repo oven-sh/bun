@@ -1,22 +1,28 @@
 //! This namespace is used to test binding generator
 
 use core::cell::{Cell, RefCell};
-use core::sync::atomic::{AtomicI32, AtomicUsize, Ordering};
+use core::ptr::NonNull;
+use core::sync::atomic::{AtomicI32, AtomicU32, AtomicUsize, Ordering};
+use std::rc::Rc;
 
 use crate::bindgen::{
     self, BufferSource, Callable, IntoError as _, JsBytes, JsHeap, JsLocal, JsPayload as _,
     JsScope, JsStructure, JsWrapper, PinnedBytes, StringOrJsBytes,
 };
+use crate::cpp_task::CppTask;
 use crate::generated_bindgen::bindgen_test::{
     Bun__BindgenTest__doubled, TestAbsence, TestAnything, TestBare, TestBareOptions, TestBracket,
     TestChoice, TestColor, TestColorOrRest, TestFailure, TestFlag, TestHandle, TestNames,
     TestNodeOptions, TestObjectOrRest, TestOptions, TestOptionsEcho, TestOtherAsNullOptions,
-    TestOuter, TestTextOrBytes, TestValue, js_TestCounter, js_TestError, js_TestMemberFunctions,
-    js_TestNonFinal, js_TestNote, js_TestRefCounted, js_TestRefCountedNote, js_TestShape,
-    js_TestSquare,
+    TestOuter, TestPrivateOptions, TestTextOrBytes, TestValue, cpp_TestNative, js_TestAnimal,
+    js_TestCounter, js_TestDog, js_TestError, js_TestMemberFunctions, js_TestNonFinal, js_TestNote,
+    js_TestRefCounted, js_TestRefCountedNote, js_TestShape, js_TestSquare,
 };
-use crate::{JSGlobalObject, JSString, JSValue, JsClass, JsResult, WrapperGuard};
-use bun_ptr::{AsCtxPtr as _, RefPtr};
+use crate::{
+    JSArray, JSAtomString, JSGlobalObject, JSObject, JSString, JSValue, JsCell, JsClass, JsRef,
+    JsResult, WrapperGuard,
+};
+use bun_ptr::RefPtr;
 
 // This example should be kept in sync with bindgen's documentation
 pub(crate) fn add<'a>(heap: &JsHeap<'a>, a: i32, b: i32) -> bindgen::Result<'a, i32> {
@@ -89,6 +95,18 @@ pub(crate) fn expected_by_node(text: &bun_core::String, data: Option<&[u8]>, fla
 
 pub(crate) fn expected_message(data: &[u8], options: &TestFlag, more: &TestFlag) -> usize {
     data.len() + usize::from(options.flag) + usize::from(more.flag)
+}
+
+pub(crate) fn local_echo<'a>(_: &JsHeap<'a>, text: JsLocal<'a, JSString>) -> JsLocal<'a, JSString> {
+    text
+}
+
+pub(crate) fn is_same_atom(a: JsLocal<'_, JSAtomString>, b: JsLocal<'_, JSAtomString>) -> bool {
+    a.atom() == b.atom()
+}
+
+pub(crate) fn is_blue<'a>(heap: &JsHeap<'a>, name: JsLocal<'a, JSAtomString>) -> bool {
+    name.atom() == TestColor::Blue.to_js_string(heap).atom()
 }
 
 pub(crate) fn next_color(color: TestColor) -> TestColor {
@@ -547,6 +565,7 @@ pub(crate) struct TestRefCounted {
     ref_count: Cell<u32>,
     value: Cell<i32>,
     finalized: Cell<bool>,
+    pub(crate) this_value: JsCell<JsRef>,
 }
 
 impl Drop for TestRefCounted {
@@ -557,7 +576,7 @@ impl Drop for TestRefCounted {
 
 impl TestRefCounted {
     pub(crate) fn finalize(&self) {
-        self.finalized.set(true);
+        self.finalized.set(self.this_value.get().is_finalized());
     }
 
     pub(crate) fn constructor(value: i32) -> RefPtr<Self> {
@@ -566,6 +585,7 @@ impl TestRefCounted {
             ref_count: Cell::new(1),
             value: Cell::new(value),
             finalized: Cell::new(false),
+            this_value: JsCell::new(JsRef::empty()),
         })
     }
 
@@ -603,9 +623,9 @@ impl TestRefCounted {
         Ok(self.value.get())
     }
 
-    pub(crate) fn keep(&self) {
-        // SAFETY: `self` is live.
-        KEPT.set(Some(unsafe { RefPtr::init_ref(self.as_ctx_ptr()) }));
+    pub(crate) fn keep(self: &RefPtr<Self>, this_value: JsWrapper<'_, Self>) {
+        this_value.set_js_ref_weak();
+        KEPT.set(Some(self.clone()));
     }
 
     pub(crate) fn dispose(&self) {
@@ -619,8 +639,8 @@ impl TestRefCounted {
         (self.value.get() >= 0).then_some(this_value)
     }
 
-    pub(crate) fn is_same(&self, other: Option<&Self>) -> bool {
-        other.is_some_and(|other| core::ptr::eq(self, other))
+    pub(crate) fn is_same(&self, other: Option<&RefPtr<Self>>) -> bool {
+        other.is_some_and(|other| core::ptr::eq(self, other.as_ptr()))
     }
 
     pub(crate) fn kept() -> Vec<i32> {
@@ -628,6 +648,11 @@ impl TestRefCounted {
             Some(kept) => vec![kept.value.get(), i32::from(kept.finalized.get())],
             None => Vec::new(),
         })
+    }
+
+    pub(crate) fn kept_object(_: &JsHeap<'_>) -> JSValue {
+        KEPT.with_borrow(|kept| Some(kept.as_ref()?.this_value.get().get()))
+            .unwrap_or(JSValue::NULL)
     }
 
     pub(crate) fn release() {
@@ -936,6 +961,163 @@ pub(crate) fn dropped_shapes() -> usize {
     DROPPED_SHAPES.load(Ordering::Relaxed)
 }
 
+static BORN_ANIMALS: AtomicU32 = AtomicU32::new(0);
+thread_local! {
+    static DROPPED_ANIMALS: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+}
+
+pub(crate) struct TestAnimal {
+    legs: u32,
+}
+
+impl Drop for TestAnimal {
+    fn drop(&mut self) {
+        DROPPED_ANIMALS.with_borrow_mut(|it| it.push(b'a'));
+    }
+}
+
+impl TestAnimal {
+    pub(crate) fn constructor(legs: u32) -> Self {
+        BORN_ANIMALS.fetch_add(1, Ordering::Relaxed);
+        Self { legs }
+    }
+
+    pub(crate) fn get_born() -> u32 {
+        BORN_ANIMALS.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn get_is_alive(&self) -> bool {
+        true
+    }
+
+    pub(crate) fn get_legs(&self) -> u32 {
+        self.legs
+    }
+
+    pub(crate) fn meet<'a>(
+        &self,
+        this_value: JsWrapper<'a, Self>,
+        heap: &JsHeap<'a>,
+        name: JsLocal<'a, JSAtomString>,
+        friend: Option<JsWrapper<'a, Self>>,
+        anything: JsLocal<'a>,
+    ) {
+        js_TestAnimal::set_name(this_value, heap, name);
+        js_TestAnimal::set_anything(this_value, heap, anything);
+        match friend {
+            Some(friend) => js_TestAnimal::set_friend(this_value, heap, friend),
+            None => js_TestAnimal::clear_friend(this_value),
+        }
+    }
+
+    pub(crate) fn fields<'a>(
+        &self,
+        this_value: JsWrapper<'a, Self>,
+        heap: &JsHeap<'a>,
+    ) -> bindgen::Result<'a, JsLocal<'a, JSArray>> {
+        let friend = js_TestAnimal::friend(this_value, heap);
+        let fields = [
+            js_TestAnimal::name(this_value, heap).map(JsLocal::as_value),
+            friend.map(|it| JsLocal::number(it.payload_guard().legs.into())),
+            js_TestAnimal::anything(this_value, heap),
+        ];
+        heap.create_array(fields, |_, it| {
+            Ok(it.unwrap_or_else(|| JsLocal::boolean(false)))
+        })
+    }
+
+    pub(crate) fn four_legged_for_number<'a>(
+        heap: &JsHeap<'a>,
+        this: JsLocal<'a>,
+    ) -> Option<JsWrapper<'a, Self>> {
+        (this.to_js().is_number()).then(|| Self::constructor(4).into_js(heap))
+    }
+
+    pub(crate) fn receiver<'a>(this: JsLocal<'a>, _: &JsHeap<'a>) -> JsLocal<'a> {
+        this
+    }
+}
+
+pub(crate) struct TestDog {
+    tricks: u32,
+}
+
+pub(crate) struct TestDogBox(Box<TestDog>);
+
+impl core::ops::Deref for TestDogBox {
+    type Target = TestDog;
+    fn deref(&self) -> &TestDog {
+        &self.0
+    }
+}
+
+impl Drop for TestDog {
+    fn drop(&mut self) {
+        DROPPED_ANIMALS.with_borrow_mut(|it| it.push(b'd'));
+    }
+}
+
+impl TestDog {
+    fn structs(tricks: u32) -> (TestAnimal, TestDogBox) {
+        let dog = TestDogBox(Box::new(Self { tricks }));
+        (TestAnimal::constructor(4), dog)
+    }
+
+    pub(crate) fn constructor<'a>(
+        heap: &JsHeap<'a>,
+        structure: JsStructure<'a, TestDogBox>,
+        tricks: u32,
+    ) -> JsWrapper<'a, TestDogBox> {
+        structure.create(heap, Self::structs(tricks))
+    }
+
+    pub(crate) fn get_tricks(&self) -> u32 {
+        self.tricks
+    }
+
+    pub(crate) fn keep<'a>(
+        &self,
+        this_value: JsWrapper<'a, TestDogBox>,
+        heap: &JsHeap<'a>,
+        toy: JsLocal<'a, JSObject>,
+        on_bark: JsLocal<'a, Callable>,
+        pack: JsLocal<'a, JSArray>,
+    ) {
+        js_TestDog::set_toy(this_value, heap, toy);
+        js_TestDog::set_on_bark(this_value, heap, on_bark);
+        js_TestDog::set_pack(this_value, heap, pack);
+    }
+
+    pub(crate) fn bark<'a>(
+        &self,
+        this_value: JsWrapper<'a, TestDogBox>,
+        cx: &mut JsScope<'a>,
+    ) -> bindgen::Result<'a, JsLocal<'a>> {
+        let legs = JsLocal::number(this_value.base().payload_guard().legs.into());
+        match js_TestDog::on_bark(this_value, &cx.heap) {
+            Some(on_bark) => on_bark.call(cx, this_value.as_value(), &[legs]),
+            None => Ok(JsLocal::UNDEFINED),
+        }
+    }
+}
+
+pub(crate) fn make_dog<'a>(heap: &JsHeap<'a>, tricks: u32) -> JsWrapper<'a, TestDogBox> {
+    let (animal, dog) = TestDog::structs(tricks);
+    js_TestDog::create(heap, animal, dog)
+}
+
+pub(crate) fn tricks_of(animal: JsWrapper<'_, TestAnimal>) -> Option<u32> {
+    Some(animal.downcast::<TestDogBox>()?.payload_guard().tricks)
+}
+
+pub(crate) fn dropped_animals() -> Vec<u8> {
+    DROPPED_ANIMALS.take()
+}
+
+pub(crate) fn private_options(options: &TestPrivateOptions) -> [bool; 2] {
+    [options.shown.is_some(), options.hidden.is_some()]
+}
+
 pub(crate) fn token_id_from_js(token: JsLocal<'_>) -> Option<u32> {
     Some(token.as_class_ref::<TestToken>()?.id)
 }
@@ -1233,6 +1415,27 @@ impl TestMemberFunctions {
         js_TestMemberFunctions::promise_in_cpp(this_value.to_js(), cx.global())
     }
 
+    pub(crate) fn measure<'a>(
+        &self,
+        this_value: JsWrapper<'a, Self>,
+        cx: &mut JsScope<'a>,
+        text: JsLocal<'a, JSString>,
+    ) -> JsResult<JSValue> {
+        js_TestMemberFunctions::measure_in_cpp(this_value.to_js(), cx.global(), text.to_js())
+    }
+
+    pub(crate) fn length_of(text: JsLocal<'_, JSString>) -> u32 {
+        text.latin1().map_or(0, |it| it.characters().len() as u32)
+    }
+
+    pub(crate) fn itself<'a>(
+        &self,
+        this_value: JsWrapper<'a, Self>,
+        _: &JsHeap<'a>,
+    ) -> JsWrapper<'a, Self> {
+        this_value
+    }
+
     pub(crate) fn call_count(&self) -> u32 {
         self.call_count.get()
     }
@@ -1328,4 +1531,61 @@ pub(crate) fn loose_double_or_big_int(value: f64) -> f64 {
 
 pub(crate) fn wide_integer_or_big_int(value: u64) -> String {
     value.to_string()
+}
+
+static LIVE_NATIVES: AtomicU32 = AtomicU32::new(0);
+
+pub(crate) struct TestNative(usize);
+
+impl TestNative {
+    pub(crate) fn create(text: &bun_core::String) -> Rc<Self> {
+        LIVE_NATIVES.fetch_add(1, Ordering::Relaxed);
+        Rc::new(Self(text.length()))
+    }
+
+    pub(crate) fn try_create(text: &bun_core::String) -> Option<Rc<Self>> {
+        (!text.is_empty()).then(|| Self::create(text))
+    }
+
+    pub(crate) fn live_count() -> u32 {
+        LIVE_NATIVES.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn len(&self) -> u32 {
+        self.0 as u32
+    }
+
+    pub(crate) fn is_same(self: &Rc<Self>, other: &Rc<Self>) -> bool {
+        Rc::ptr_eq(self, other)
+    }
+
+    pub(crate) fn outlive_holder(&self, _: &mut JsScope<'_>) -> u32 {
+        assert!(core::ptr::eq(self, Rc::as_ptr(&cpp_TestNative::shared())));
+        cpp_TestNative::release_shared();
+        Self::live_count()
+    }
+
+    pub(crate) fn is_object<'a>(_: &JsHeap<'a>, value: JsLocal<'a>) -> bool {
+        value.downcast::<JSObject>().is_some()
+    }
+
+    pub(crate) fn realm(heap: &JsHeap<'_>) -> Option<NonNull<JSGlobalObject>> {
+        Some(NonNull::from(heap.downgrade_realm().realm(heap)?).cast())
+    }
+
+    pub(crate) fn run(cx: &mut JsScope<'_>, task: CppTask) {
+        task.run_for_cpp(cx.global());
+    }
+
+    pub(crate) fn discard(_: CppTask) {}
+}
+
+impl Drop for TestNative {
+    fn drop(&mut self) {
+        LIVE_NATIVES.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+pub(crate) fn exercise_native<'a>(cx: &mut JsScope<'a>, value: Option<JsLocal<'a>>) -> JsLocal<'a> {
+    cpp_TestNative::exercise(cx, value, &[1, 2, 3]).unwrap_or(JsLocal::NULL)
 }

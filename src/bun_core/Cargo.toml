@@ -10,6 +10,7 @@ path = "lib.rs"
 workspace = true
 
 [dependencies]
+bun_sort.workspace = true
 itoa.workspace = true
 bun_opaque.workspace = true
 bun_pod = { workspace = true, features = ["alloc"] }

@@ -10,7 +10,7 @@ use bun_sema::hir::{
 use bun_sema::module_format::ModuleFormat;
 use bun_sema::resolve::JsxSettings;
 use bun_sema::session::Arena;
-use bun_sort_by_number::{SortByNumber, number_of_pair};
+use bun_sort::{SortByNumber, number_of_pair};
 use rustc_hash::{FxHashMap, FxHashSet};
 
 #[derive(Debug)]
@@ -370,8 +370,8 @@ impl<'a, 's> TreeWriter<'a, 's> {
 
     pub(super) fn name_of(&mut self, reference: Ref) -> Atom {
         match self.function.names.get(&reference.inner_index()) {
-            Some(&(name, _)) => name,
-            None => {
+            Some(&(name, _)) if name.is_some() => name,
+            Some(_) | None => {
                 self.function.has_unknown_symbol = true;
                 Atom::NONE
             }

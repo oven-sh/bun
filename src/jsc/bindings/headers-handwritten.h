@@ -14,8 +14,6 @@
 #ifndef HEADERS_HANDWRITTEN
 #define HEADERS_HANDWRITTEN
 typedef struct VirtualMachine VirtualMachine;
-// exists to make headers.h happy
-typedef struct CppWebSocket CppWebSocket;
 
 namespace WTF {
 class String;
@@ -76,13 +74,24 @@ enum class BunErrorKind : uint8_t {
     RangeError = 3,
 };
 
-/// Mirrors `ResponseKind` in src/uws/lib.rs.
+/// Mirrors `Kind` in src/uws_sys/Response.rs.
 enum class UWSResponseKind : int32_t {
     TCP = 0,
     SSL = 1,
     H2 = 2,
     H3 = 3,
 };
+
+// `bun_core::ffi::FfiSlice`. An argument for Rust is `{}`, or aligned and not written or freed during the call.
+template<typename T>
+struct FfiSlice {
+    const T* ptr;
+    size_t len;
+
+    std::span<const T> span() const { return { ptr, len }; }
+};
+static_assert(sizeof(FfiSlice<uint8_t>) == 2 * sizeof(void*) && alignof(FfiSlice<uint8_t>) == alignof(void*));
+static_assert(std::is_aggregate_v<FfiSlice<uint8_t>> && std::is_trivially_copyable_v<FfiSlice<uint8_t>>);
 #endif
 
 typedef struct BunString {
@@ -246,7 +255,7 @@ static_assert(sizeof(ResolvedSource) == 136 && OBJECT_OFFSETOF(ResolvedSource, i
 inline constexpr uint32_t ResolvedSourceTagPackageJSONTypeModule = 1;
 using ErrorableResolvedSource = Errorable<ResolvedSource>;
 static_assert(sizeof(ErrorableResolvedSource) == 144 && alignof(ErrorableResolvedSource) == 8, "ErrorableResolvedSource layout is mirrored in src/jsc/Errorable.rs");
-static_assert(JSC::CompiledEnvironmentType == 33 && JSC::ObjectType == 34 && JSC::JSFunctionType == 37 && JSC::CompiledClosureType == 38 && JSC::InternalFunctionType == 39 && JSC::Int8ArrayType == 51 && JSC::DataViewType == 63 && JSC::WebAssemblyGCObjectType == 96 && JSC::CompiledObjectType == 97 && JSC::SlimClosureType == 98 && JSC::SlimClosureWithPropertiesType == 99 && JSC::StringObjectType == 100 && JSC::DerivedStringObjectType == 101, "JSType numbers are mirrored in src/jsc/JSType.rs");
+static_assert(JSC::StringType == 2 && JSC::HeapBigIntType == 3 && JSC::GetterSetterType == 5 && JSC::CustomGetterSetterType == 6 && JSC::CompiledEnvironmentType == 33 && JSC::ObjectType == 34 && JSC::JSFunctionType == 37 && JSC::CompiledClosureType == 38 && JSC::InternalFunctionType == 39 && JSC::Int8ArrayType == 51 && JSC::DataViewType == 63 && JSC::JSPromiseType == 89 && JSC::JSMapType == 90 && JSC::WebAssemblyGCObjectType == 96 && JSC::CompiledObjectType == 97 && JSC::SlimClosureType == 98 && JSC::SlimClosureWithPropertiesType == 99 && JSC::StringObjectType == 100 && JSC::DerivedStringObjectType == 101, "JSType numbers are mirrored in src/jsc/JSType.rs");
 
 typedef struct SystemError {
     int errno_;
@@ -391,11 +400,6 @@ typedef struct StringPointer {
     uint32_t len;
 } StringPointer;
 #endif
-
-typedef void WebSocketHTTPClient;
-typedef void WebSocketHTTPSClient;
-typedef void WebSocketClient;
-typedef void WebSocketClientTLS;
 
 #ifndef __cplusplus
 typedef struct Bun__ArrayBuffer Bun__ArrayBuffer;

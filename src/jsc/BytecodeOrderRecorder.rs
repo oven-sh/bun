@@ -6,6 +6,8 @@
 //! region of the payload they are in (`bytecodeOrderStats()` of `bun:jsc`).
 
 use bun_bundler::bytecode_order::{self, CodeNames, RecordedFunction, RecordedSource, Recording};
+use bun_core::ffi::FfiSlice;
+use bun_sort::SharedSort;
 
 use crate::generated_bindgen::bytecode_order_recorder::{
     BytecodeOrderNames, BytecodeOrderTextKind,
@@ -22,20 +24,16 @@ unsafe extern "C" {
         region_ends: *const u32,
         region_count: usize,
     );
+    #[expect(improper_ctypes, reason = "C++ only passes `ctx` back to `take`")]
     fn Bun__BytecodeOrder__takeRecording(
-        ctx: *mut core::ffi::c_void,
-        take: unsafe extern "C" fn(
-            ctx: *mut core::ffi::c_void,
-            sources: *const RecordedSource,
-            source_count: usize,
-            functions: *const RecordedFunction,
-            function_count: usize,
-            evaluated_sources: *const u32,
-            evaluated_source_count: usize,
-            rejected_sources: *const u32,
-            rejected_source_count: usize,
-            strings: *const u64,
-            string_count: usize,
+        ctx: &mut RecordingContext<'_>,
+        take: extern "C" fn(
+            ctx: &mut RecordingContext<'_>,
+            sources: FfiSlice<'_, RecordedSource>,
+            functions: FfiSlice<'_, RecordedFunction>,
+            evaluated_sources: FfiSlice<'_, u32>,
+            rejected_sources: FfiSlice<'_, u32>,
+            strings: FfiSlice<'_, u64>,
         ),
     );
     fn Bun__BytecodeOrder__digestInternalModule(
@@ -67,7 +65,7 @@ unsafe extern "C" {
 /// module, `<path the bytecode is keyed on> <digest> <code blocks>` (`- -` where the bytecode does not decode for the
 /// module). Two builds of the same sources have equal digests however their bytecode is laid out.
 #[inline(never)]
-fn write_digests(vm: &VirtualMachine, graph: &'static dyn bun_resolver::StandaloneModuleGraph) {
+fn write_digests(vm: &VirtualMachine, graph: &'static bun_standalone_graph::Graph) {
     bun_removable_features::removable_definition!(Interpreter, write_digests);
     let Some(path) = bun_core::env_var::BUN_BYTECODE_DIGEST_OUT.get_not_empty() else {
         return;
@@ -117,11 +115,11 @@ fn write_digests(vm: &VirtualMachine, graph: &'static dyn bun_resolver::Standalo
             format!("internal:{id} - -\n")
         });
     });
-    lines.sort();
+    lines.shared_sort();
     if let Err(err) = write_replacing(path, lines.concat().as_bytes()) {
         bun_core::Output::err(
             err,
-            "failed to write the bytecode digests to <b>{}<r>",
+            bun_core::pretty_str!(stderr, "failed to write the bytecode digests to <b>{}<r>"),
             (bstr::BStr::new(path),),
         );
     }
@@ -132,12 +130,9 @@ fn output_path() -> Option<&'static [u8]> {
 }
 
 /// For every VM, once its `DecoderStringTable` (if the executable has one) is installed.
-pub(crate) fn init_vm(
-    vm: &VirtualMachine,
-    graph: &'static dyn bun_resolver::StandaloneModuleGraph,
-) {
+pub(crate) fn init_vm(vm: &VirtualMachine, graph: &'static bun_standalone_graph::Graph) {
     // `bytecodeOrderStats()` of `bun:jsc`: this VM counts the function bodies it decodes by the payload's regions.
-    if let Some((payload, region_ends)) = graph.linked_bytecode_payload() {
+    if let Some((payload, region_ends)) = &graph.linked_bytecode_payload {
         // SAFETY: `jsc_vm` is this thread's live VM; the payload is a live section of the executable.
         unsafe {
             Bun__BytecodeOrder__setLinkedPayload(
@@ -163,13 +158,13 @@ fn enable_if_requested(vm: &VirtualMachine) {
 /// Once: a process that outlives the signal it sent itself has written its order file when it really exits.
 pub(crate) fn write_at_exit(
     vm: &VirtualMachine,
-    graph: Option<&'static dyn bun_resolver::StandaloneModuleGraph>,
+    graph: Option<&'static bun_standalone_graph::Graph>,
 ) {
     static WRITTEN: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
     let Some(graph) = graph else {
         return;
     };
-    if graph.compiled_program().is_some() {
+    if graph.compiled_program.is_some() {
         crate::compiled_program::finish_order_recording();
         return;
     }
@@ -181,10 +176,17 @@ pub(crate) fn write_at_exit(
     write_digests(vm, graph);
 }
 
+struct RecordingContext<'a> {
+    bytecode: &'a [RecordedSource],
+    names: &'a [Option<CodeNames>],
+    text: Vec<u8>,
+    functions_without_name: usize,
+}
+
 /// What every VM of the process recorded, as an order file names it: JavaScriptCore knows the code it saw run by where
 /// it starts in which of the executable's bytecode, and the names come from parsing the text all of it was compiled from.
 #[inline(never)]
-fn write_order_file(graph: &'static dyn bun_resolver::StandaloneModuleGraph) {
+fn write_order_file(graph: &'static bun_standalone_graph::Graph) {
     bun_removable_features::removable_definition!(Interpreter, write_order_file);
     let Some(path) = output_path() else {
         return;
@@ -206,7 +208,7 @@ fn write_order_file(graph: &'static dyn bun_resolver::StandaloneModuleGraph) {
     // A text imports a chunk by its path in the executable.
     let mut chunk_paths: Vec<&[u8]> = Vec::new();
     graph.for_each_path(&mut |path| chunk_paths.push(path));
-    chunk_paths.sort_unstable();
+    chunk_paths.shared_sort();
     chunk_paths.dedup();
     let mut named: Vec<bytecode_order::Named<'_>> = texts
         .iter()
@@ -239,7 +241,11 @@ fn write_order_file(graph: &'static dyn bun_resolver::StandaloneModuleGraph) {
             bytecode_order::write_names_of(&mut out, name, names.as_ref());
         }
         if let Err(err) = write_replacing(path, &out) {
-            bun_core::Output::err(err, "failed to write <b>{}<r>", (bstr::BStr::new(path),));
+            bun_core::Output::err(
+                err,
+                bun_core::pretty_str!(stderr, "failed to write <b>{}<r>"),
+                (bstr::BStr::new(path),),
+            );
         }
     }
     for (name, names) in module_names.iter().zip(&names) {
@@ -251,36 +257,18 @@ fn write_order_file(graph: &'static dyn bun_resolver::StandaloneModuleGraph) {
         }
     }
 
-    struct Context<'a> {
-        bytecode: &'a [RecordedSource],
-        names: &'a [Option<CodeNames>],
-        text: Vec<u8>,
-        functions_without_name: usize,
-    }
-    unsafe extern "C" fn take(
-        ctx: *mut core::ffi::c_void,
-        sources: *const RecordedSource,
-        source_count: usize,
-        functions: *const RecordedFunction,
-        function_count: usize,
-        evaluated_sources: *const u32,
-        evaluated_source_count: usize,
-        rejected_sources: *const u32,
-        rejected_source_count: usize,
-        strings: *const u64,
-        string_count: usize,
+    extern "C" fn take(
+        ctx: &mut RecordingContext<'_>,
+        sources: FfiSlice<'_, RecordedSource>,
+        functions: FfiSlice<'_, RecordedFunction>,
+        evaluated_sources: FfiSlice<'_, u32>,
+        rejected_sources: FfiSlice<'_, u32>,
+        strings: FfiSlice<'_, u64>,
     ) {
-        // SAFETY: `ctx` is the `Context` below; each array is valid for its count for the duration of the call.
-        let (ctx, sources, functions, evaluated_sources, rejected_sources, strings) = unsafe {
-            (
-                &mut *ctx.cast::<Context<'_>>(),
-                bun_core::ffi::slice(sources, source_count),
-                bun_core::ffi::slice(functions, function_count),
-                bun_core::ffi::slice(evaluated_sources, evaluated_source_count),
-                bun_core::ffi::slice(rejected_sources, rejected_source_count),
-                bun_core::ffi::slice(strings, string_count),
-            )
-        };
+        let (sources, functions) = (sources.as_slice(), functions.as_slice());
+        let (evaluated_sources, rejected_sources) =
+            (evaluated_sources.as_slice(), rejected_sources.as_slice());
+        let strings = strings.as_slice();
         // Bytecode that is not one of the executable's modules is the runtime's own.
         let names_of_source: Vec<Option<&CodeNames>> = sources
             .iter()
@@ -318,14 +306,14 @@ fn write_order_file(graph: &'static dyn bun_resolver::StandaloneModuleGraph) {
             },
         );
     }
-    let mut context = Context {
+    let mut context = RecordingContext {
         bytecode: &bytecode,
         names: &names,
         text: Vec::new(),
         functions_without_name: 0,
     };
     // SAFETY: `take` gets our `&mut context`, during the call only.
-    unsafe { Bun__BytecodeOrder__takeRecording((&raw mut context).cast(), take) };
+    unsafe { Bun__BytecodeOrder__takeRecording(&mut context, take) };
     if context.functions_without_name != 0 {
         bun_core::warn!(
             "the bytecode order file does not list {} functions the program ran: they have no names",
@@ -349,7 +337,7 @@ fn write_order_file(graph: &'static dyn bun_resolver::StandaloneModuleGraph) {
     if let Err(err) = write_replacing(path, &context.text) {
         bun_core::Output::err(
             err,
-            "failed to write the bytecode order file <b>{}<r>",
+            bun_core::pretty_str!(stderr, "failed to write the bytecode order file <b>{}<r>"),
             (bstr::BStr::new(path),),
         );
     }
@@ -371,7 +359,7 @@ fn write_replacing(path: &[u8], text: &[u8]) -> bun_sys::Maybe<()> {
     // The name of a directory, not of a file in one (`basename` would drop the separator).
     if final_path
         .last()
-        .is_some_and(|&last| bun_paths::is_sep_native(last))
+        .is_some_and(|&last| bun_paths::is_sep(last))
     {
         return Err(bun_sys::Error::from_code(
             bun_sys::E::EISDIR,
@@ -405,7 +393,7 @@ pub(crate) fn names_for_testing(
     let mut chunk_paths: Vec<&[u8]> = bun_core::strings::split(chunk_paths.unwrap_or(b""), b"\n")
         .filter(|path| !path.is_empty())
         .collect();
-    chunk_paths.sort_unstable();
+    chunk_paths.shared_sort();
     let chunk = |is_esm| bytecode_order::Named::Chunk {
         text,
         is_esm,

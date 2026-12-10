@@ -20,7 +20,6 @@
 use crate::table::Prepared;
 use crate::util::{LocalVec, Placement, free_slot, is_too_full, slot_value, slots_for};
 use std::cell::{Cell, RefCell};
-use std::hint::cold_path;
 use std::marker::PhantomData;
 use std::ops::Range;
 
@@ -128,20 +127,27 @@ impl MarkedSlots {
     #[inline(never)]
     fn grow(&mut self, count: usize) {
         let len = slots_for::<TaskPlacement>(count, self.marks.len());
-        let mut bigger = MarkedSlots {
-            slots: vec![0; len].into_boxed_slice(),
-            marks: vec![0; len].into_boxed_slice(),
-        };
+        let (mut slots, mut marks) = (vec![0; len], vec![0; len]);
         // If a zeroed page from the operating system is read before it's written, its first write causes a second page
         // fault, which interrupts every other thread. So write to each page first. A slot is only read after it's
         // written.
-        for page in bigger.marks.chunks_mut(4 << 10) {
+        for page in marks.chunks_mut(4 << 10) {
             *std::hint::black_box(&mut page[0]) = 0;
         }
-        for (&packed, _) in (self.slots.iter().zip(&self.marks)).filter(|it| *it.1 != 0) {
-            bigger.put(bigger.free_slot((packed >> 32) as u32), packed);
+        // The compiler knows the length of these two, so it can prove that `at` is in bounds.
+        let (new_slots, new_marks): (&mut [u64], &mut [u8]) =
+            (&mut slots[..len], &mut marks[..len]);
+        for (&packed, &mark) in self.slots.iter().zip(&self.marks) {
+            if mark != 0 {
+                let tag = (packed >> 32) as u32;
+                let at = free_slot::<TaskPlacement>(len, tag, |at| u64::from(new_marks[at]));
+                (new_slots[at], new_marks[at]) = (packed, mark);
+            }
         }
-        *self = bigger;
+        *self = MarkedSlots {
+            slots: slots.into_boxed_slice(),
+            marks: marks.into_boxed_slice(),
+        };
     }
 
     #[inline]
@@ -374,10 +380,16 @@ pub fn spread_word(word: u64) -> u64 {
 #[inline]
 fn cell_at<C: Copy + Default>(cells: &mut Vec<C>, index: usize) -> &mut C {
     if index >= cells.len() {
-        cold_path();
-        cells.resize(index + 1, C::default());
+        grow_cells(cells, index);
     }
     &mut cells[index]
+}
+
+/// Ids are assigned in order, so the cells of the next ones are added too.
+#[cold]
+#[inline(never)]
+fn grow_cells<C: Copy + Default>(cells: &mut Vec<C>, index: usize) {
+    cells.resize((index + 1).next_multiple_of(64), C::default());
 }
 
 #[inline]
@@ -554,8 +566,8 @@ pub(crate) struct Half<'s> {
     earlier: Vec<(u32, Vec<u32>)>,
     /// In a table keyed by node: the entries of `Buffer::shadow`, keyed by `node_word`.
     sparse: Hashed<u64, u32>,
-    /// Type-erased storage: the `S::In` of the table's `Slot<S>`. For an indirect table it's a `LocalVec<(u64, T)>` of
-    /// the values with their keys, indexed by handle without `LOCAL`. For a `ByKey` it's a `Hashed<K, V>`.
+    /// Type-erased storage: the `S::In` of the table's `Slot<S>`. For an indirect table it's a `LocalVec<T>` of
+    /// the values, indexed by handle without `LOCAL`. For a `ByKey` it's a `Hashed<K, V>`.
     typed: Option<Box<dyn Reusable + Send + 's>>,
 }
 
@@ -775,7 +787,11 @@ impl<'s> Half<'s> {
     #[cold]
     #[inline(never)]
     fn grow_row(&mut self, index: u32) {
-        let cells = (self.nodes as usize).max(index as usize + 1);
+        // `nodes` is too low for a leaf that's parsed in its task.
+        let cells = match index < self.nodes {
+            true => self.nodes as usize,
+            false => (index as usize + 1).next_power_of_two().max(64),
+        };
         match self.dense.is_empty() {
             true => self.dense = vec![0; cells],
             false => self.dense.resize(cells, 0),

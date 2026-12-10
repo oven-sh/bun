@@ -9,16 +9,15 @@ use bun_core::strings::{
     BOM, contains, contains_char, is_valid_utf8, last_index_of_char, rsplit_once_char,
     split_once_char, without_trailing_slash,
 };
-use bun_paths::platform::Posix;
-use bun_paths::resolve_path::{dirname, windows_volume_name_len, z};
-use bun_paths::{basename_posix, path_buffer_pool};
+use bun_paths::{Path, path_buffer_pool};
 use bun_sema::atom::Interner;
 use bun_sema::hir;
 use bun_sema::json::Json;
 use bun_sema::resolve::{
     CachedConfig, FileStamp, Host, ModuleDetection, ParseOptions, Paths, ScriptKind, ancestors,
-    case_insensitive_hash, inside, is_declaration_file_name, is_plainly_normalized, is_same_path,
-    join, root_length, to_file_name_lower_case, to_path, typescript_path,
+    basename, case_insensitive_hash, inside, is_declaration_file_name, is_plainly_normalized,
+    is_same_path, join, parent_directory, root_length, to_file_name_lower_case, to_path,
+    typescript_path,
 };
 use bun_sema::session::{Arena, Session};
 use bun_sema::util::SharedSort;
@@ -66,8 +65,7 @@ fn to_syscall_path(path: &[u8]) -> Option<&[u8]> {
 
 /// Opening a named pipe waits for a writer, and some devices never end.
 pub fn is_regular_file(path: &[u8]) -> bool {
-    let mut buffer = path_buffer_pool::get();
-    let stat = to_syscall_path(path).and_then(|it| bun_sys::stat(z(it, &mut buffer)).ok());
+    let stat = to_syscall_path(path).and_then(|it| bun_sys::stat(&Path::from(it)).ok());
     stat.is_some_and(|it| bun_sys::is_regular_file(it.st_mode as bun_sys::Mode))
 }
 
@@ -92,7 +90,11 @@ pub fn from_native(path: &[u8]) -> Vec<u8> {
 fn from_native_with_separators(path: &[u8]) -> Vec<u8> {
     let path = match !cfg!(windows) && is_plainly_normalized(path) {
         true => path.to_vec(),
-        false => join(b"/", bun_paths::string_paths::without_nt_prefix(path)),
+        false => {
+            let mut path = bun_paths::Path::from(path);
+            path.strip_nt_prefix();
+            join(b"/", &path)
+        }
     };
     // A POSIX path's root is `/`, even if its first name looks like a drive or a URL. See `root_length`.
     match !cfg!(windows) && root_length(&path) > 1 && !path.starts_with(b"//") {
@@ -113,6 +115,35 @@ fn name_with_backslash(path: &[u8]) -> Option<(&[u8], &[u8])> {
 pub fn is_below_backslash(path: &[u8]) -> bool {
     let directory = &path[..last_index_of_char(path, b'/').unwrap_or(0)];
     !cfg!(windows) && contains_char(directory, b'\\')
+}
+
+/// Logs an error and returns false if an entry point (or `cwd`, if there are none) is in or is a directory with a `\` in its name.
+pub fn check_entry_point_dirs(cwd: &[u8], entry_points: &[Vec<u8>], log: &bun_ast::Log) -> bool {
+    let cwd_itself = [Vec::new()];
+    let paths = if entry_points.is_empty() {
+        &cwd_itself[..]
+    } else {
+        entry_points
+    };
+    for path in paths {
+        let path = Path::resolve(&[cwd, path]);
+        // Where there is no such directory, the checker is right to read the `\` as a separator.
+        let is_unreadable = |dir: &[u8]| {
+            name_with_backslash(dir).is_some() && is_directory(Fd::cwd(), dir).unwrap_or_default()
+        };
+        if bun_paths::ancestors(&path).any(is_unreadable) {
+            log.add_error_fmt(
+                None,
+                bun_ast::Loc::EMPTY,
+                format_args!(
+                    "The type checker cannot read a path that has a backslash in a directory's name: {}",
+                    bstr::BStr::new(path.as_bytes())
+                ),
+            );
+            return false;
+        }
+    }
+    true
 }
 
 /// Converts a command-line path, which is relative to `cwd`. Where `/` is the file system root, a path that begins with
@@ -274,6 +305,7 @@ impl Listing {
 /// for entries that don't exist.
 pub struct Disk {
     pub threads: usize,
+    pub(crate) fitted: Option<Arc<crate::FittedThreads>>,
     /// `Some` while several programs are read through it at the same time.
     pub(crate) shares: bun_threading::Guarded<Option<Arc<crate::Shares>>>,
     pub(crate) caches: crate::ThreadCaches,
@@ -445,8 +477,7 @@ fn read_file(directory: Fd, name: &[u8], buffer: &mut Vec<u8>) -> Option<Vec<u8>
 
 #[cfg(unix)]
 fn stamp_on_disk(path: &[u8]) -> Option<FileStamp> {
-    let mut buffer = path_buffer_pool::get();
-    let stat = bun_sys::stat(z(to_syscall_path(path)?, &mut buffer)).ok()?;
+    let stat = bun_sys::stat(&Path::from(to_syscall_path(path)?)).ok()?;
     Some(FileStamp {
         device: stat.st_dev as u64,
         inode: stat.st_ino as u64,
@@ -510,7 +541,7 @@ fn split(path: &[u8]) -> Split<'_> {
             name: &path[separator + 1..],
         };
     }
-    let parent = dirname::<Posix>(path);
+    let parent = parent_directory(path);
     // `parent` only ends with a separator when it was cut out of a root.
     if parent.ends_with(b"/") && path.len() <= root_length(path) {
         return Split {
@@ -520,7 +551,7 @@ fn split(path: &[u8]) -> Split<'_> {
     }
     Split {
         parent,
-        name: basename_posix(path),
+        name: basename(path),
     }
 }
 
@@ -528,8 +559,7 @@ fn split(path: &[u8]) -> Split<'_> {
 /// doesn't exist or is neither. `FileExists` and `GetAccessibleEntries` only accept regular files, because reading a
 /// FIFO or a device can block forever.
 fn is_directory(directory: Fd, path: &[u8]) -> Option<bool> {
-    let mut buffer = path_buffer_pool::get();
-    let path = z(path, &mut buffer);
+    let path = &Path::from(path);
     if cfg!(windows) {
         return Some(bun_sys::exists_at_type(directory, path).ok()? == ExistsAtType::Directory);
     }
@@ -552,11 +582,35 @@ impl Disk {
         self
     }
 
+    fn did_read(&self, bytes: usize) {
+        match &self.fitted {
+            Some(fitted) => fitted.did_read(bytes),
+            None => crate::did_read_source(bytes),
+        }
+    }
+
+    fn on_threads(
+        &self,
+        count: usize,
+        run: usize,
+        work: &(dyn Fn(usize) + Sync),
+        meanwhile: &mut dyn FnMut(),
+    ) {
+        let (caches, threads) = (&self.caches, self.threads);
+        match &self.fitted {
+            Some(fitted) => {
+                crate::for_each_fitted(caches, fitted, threads, count, run, work, meanwhile);
+            }
+            None => crate::for_each_parallel_while(caches, threads, count, run, work, meanwhile),
+        }
+    }
+
     /// `project`: a path in the project, in the checker's path format.
     pub fn with_already_read(threads: usize, already_read: AlreadyRead, project: &[u8]) -> Self {
         let case_sensitive = is_file_system_case_sensitive(project);
         Disk {
             threads,
+            fitted: None,
             shares: bun_threading::Guarded::new(None),
             in_memory: InMemory::by_directory(&already_read, case_sensitive),
             already_read: match case_sensitive {
@@ -595,6 +649,12 @@ impl Disk {
             before_read: None,
             scripts_of_page: None,
         }
+    }
+
+    /// For a load that waits for something that may need the I/O threads, which it would hold meanwhile.
+    pub fn without_reader_threads(mut self) -> Self {
+        self.io_pool = None;
+        self
     }
 
     /// As on a system where the threads that read files are not the threads that parse them.
@@ -641,10 +701,11 @@ impl Disk {
     /// True if the entries of `path` are queried from the system every time. That's the case for the roots, which
     /// aren't directories on Windows. Neither is a server, and `C:` means the working directory on that drive.
     fn is_never_listed(path: &[u8]) -> bool {
-        // `(length, 0)`: a drive, or a server without a share.
+        // A drive, or a server without a share.
         let is_volume = |path: &[u8]| {
             let native = to_native(path);
-            windows_volume_name_len(native) == (native.len(), 0)
+            bun_paths::volume(native) == native
+                && bun_core::strings::tokenize_any(native, b"/\\").count() == 1
         };
         path.is_empty() || cfg!(windows) && (path == b"/" || is_volume(path))
     }
@@ -767,8 +828,8 @@ impl Disk {
         let Some(native) = to_syscall_path(&rooted) else {
             return path.to_vec();
         };
-        let (mut name, mut real) = (path_buffer_pool::get(), path_buffer_pool::get());
-        bun_sys::realpath(z(native, &mut name), &mut real)
+        let mut real = path_buffer_pool::get();
+        bun_sys::realpath(&Path::from(native), &mut real)
             .map_or_else(|_| path.to_vec(), from_native)
     }
 
@@ -1301,13 +1362,13 @@ fn parse_package_json(arena: &Arena, text: &[u8]) -> Option<Json> {
     let mut ast_memory_allocator = bun_ast::ASTMemoryAllocator::borrowing(arena);
     let _ast_scope = ast_memory_allocator.enter();
     let source = bun_ast::Source::init_path_string(b"package.json".as_slice(), text);
-    let mut log = bun_ast::Log::init();
-    let parsed = ParsedJson::parse_json(&source, &mut log).ok()?;
+    let log = bun_ast::Log::init();
+    let parsed = ParsedJson::parse_json(&source, &log).ok()?;
     let bun_ast::expr::Data::EObjectJSON(root) = parsed.root.data else {
         return None;
     };
     // The only warning is about a duplicate key.
-    unmarshal_fields(root.get(), log.warnings > 0)
+    unmarshal_fields(root.get(), log.warnings.get() > 0)
 }
 
 /// Every member of a JSON object, such as a source map.
@@ -1319,13 +1380,13 @@ pub(crate) fn parse_json_object(arena: &Arena, text: &[u8]) -> Option<Json> {
     let mut ast_memory_allocator = bun_ast::ASTMemoryAllocator::borrowing(arena);
     let _ast_scope = ast_memory_allocator.enter();
     let source = bun_ast::Source::init_path_string(b"object.json".as_slice(), text);
-    let mut log = bun_ast::Log::init();
-    let parsed = ParsedJson::parse_json(&source, &mut log).ok()?;
+    let log = bun_ast::Log::init();
+    let parsed = ParsedJson::parse_json(&source, &log).ok()?;
     let bun_ast::expr::Data::EObjectJSON(root) = parsed.root.data else {
         return None;
     };
     let members = root.get().properties().iter().map(|property| {
-        let value = unmarshal_json_value(&property.value, log.warnings > 0)?;
+        let value = unmarshal_json_value(&property.value, log.warnings.get() > 0)?;
         Some((property.key.slice().to_vec(), value))
     });
     Some(Json::Object(members.collect::<Option<_>>()?))
@@ -1453,7 +1514,7 @@ impl Host for Disk {
         if !self.already_read.is_empty()
             && let Some(text) = (self.already_read).get(&*to_path(path, self.case_sensitive))
         {
-            crate::did_read_source(text.len());
+            self.did_read(text.len());
             return Some(Cow::Owned(text.clone()));
         }
         if is_bundled(path) {
@@ -1468,7 +1529,7 @@ impl Host for Disk {
         // Config files and `package.json` are read as JSON, so they never keep the mark.
         let keeps_mark = self.keeps_byte_order_marks && ScriptKind::from_file_name(path).is_some();
         if name.is_empty() || Self::is_never_listed(parent) {
-            return read_at(path, keeps_mark).inspect(|text| crate::did_read_source(text.len()));
+            return read_at(path, keeps_mark).inspect(|text| self.did_read(text.len()));
         }
         let _turn = self.reader_limit.as_ref().map(ReadSlot::wait_for);
         let mut reader = self.take_reader(parent);
@@ -1497,7 +1558,7 @@ impl Host for Disk {
         self.return_reader(reader);
         self.return_buffer(buffer);
         read.map(|bytes| {
-            crate::did_read_source(bytes.len());
+            self.did_read(bytes.len());
             decoded(bytes, keeps_mark)
         })
     }
@@ -1606,6 +1667,25 @@ impl Host for Disk {
             options.reads_as_bun_run,
         )
     }
+    fn parse_head<'s>(
+        &self,
+        arena: &'s Arena,
+        path: &[u8],
+        text: &[u8],
+        atoms: &Interner<'s>,
+        options: ParseOptions,
+    ) -> Option<hir::File<'s>> {
+        bun_sema_parser::summarize_head(
+            arena,
+            path,
+            self.script_kind(path),
+            text,
+            atoms,
+            options.experimental_decorators,
+            options.module_detection == ModuleDetection::Force,
+            options.reads_as_bun_run,
+        )
+    }
     fn parse_top_level<'s>(
         &self,
         arena: &'s Arena,
@@ -1661,7 +1741,7 @@ impl Host for Disk {
         let shares = self.shares.lock().clone();
         match shares {
             Some(shares) => crate::for_each_with_share(&self.caches, &shares, count, run, work),
-            None => crate::for_each_parallel_in_runs(&self.caches, self.threads, count, run, work),
+            None => self.on_threads(count, run, work, &mut || ()),
         }
     }
     fn parallel_while(
@@ -1676,7 +1756,7 @@ impl Host for Disk {
             return meanwhile();
         }
         let run = chunk_len_for(count);
-        crate::for_each_parallel_while(&self.caches, self.threads, count, run, work, meanwhile);
+        self.on_threads(count, run, work, meanwhile);
     }
     fn run_regions_inline(&self, work: &mut dyn FnMut()) {
         crate::run_regions_inline_during(work);

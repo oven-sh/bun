@@ -2,18 +2,19 @@ use core::sync::atomic::{AtomicUsize, Ordering};
 use std::io::Write as _;
 
 use bun_core::ZBox;
+use bun_paths::Path;
 use bun_ptr::BackRef;
 use bun_sys::{E, O, S, dir_iterator};
 
-use crate::shell::builtin::{BadFlag, Builtin, Kind};
+use crate::shell::builtin::{Arg, BadFlag, Builtin, Kind, split_flags};
 use crate::shell::builtins::batch::Batch;
 use crate::shell::interpreter::{
     Interpreter, NodeId, PoolTask, ShellTask, ShellWork, shell_lstatat, shell_openat, shell_statat,
 };
 use crate::shell::yield_::Yield;
 
-pub(crate) fn start(interp: &Interpreter, cmd: NodeId) -> Yield {
-    let (flags, paths) = Builtin::of(interp, cmd).split_flags();
+pub(crate) fn start(interp: &mut Interpreter, cmd: NodeId, args: &[Arg]) -> Yield {
+    let (flags, paths) = split_flags(args);
     let mut opts = Opts::default();
     if let Err(flag) = flags.iter().try_for_each(|flag| opts.parse(flag)) {
         return Builtin::fail_flag(interp, cmd, flag);
@@ -85,14 +86,9 @@ impl ShellLsTask {
 
     /// Does not normalize the path.
     fn join(&self, child: &[u8]) -> ZBox {
-        let parent = self.path.as_bytes();
-        let mut v = Vec::with_capacity(parent.len() + 1 + child.len());
-        v.extend_from_slice(parent);
-        if parent.last().is_some_and(|&c| !bun_paths::is_sep_native(c)) {
-            v.push(bun_paths::SEP);
-        }
-        v.extend_from_slice(child);
-        ZBox::from_vec(v)
+        let mut path = Path::from(self.path.as_bytes());
+        path.push(child);
+        path.to_zbox()
     }
 
     fn list(this: &mut ShellLsTask, task: &ShellTask) {
@@ -165,7 +161,7 @@ impl ShellLsTask {
         match shell_lstatat(self.cwd, self.path.as_zstr()) {
             Ok(stat) => {
                 // An operand is never subject to the -a/-A filter.
-                let name = ZBox::from_bytes(self.path.as_bytes());
+                let name = self.path.to_zbox();
                 if self.opts.long_listing {
                     self.add_entry_long_from_stat(name.as_bytes(), &stat);
                 } else {
@@ -350,7 +346,7 @@ impl ShellWork for ShellLsTask {
     fn run_from_thread_pool(&mut self, task: &ShellTask) {
         Self::list(self, task)
     }
-    fn run_from_main_thread(&mut self, interp: &Interpreter) -> Yield {
+    fn run_from_main_thread(&mut self, interp: &mut Interpreter) -> Yield {
         let err = self.err.as_ref().map(|e| Kind::Ls.task_error(e));
         Batch::report(interp, self.cmd, err, core::mem::take(&mut self.output))
     }

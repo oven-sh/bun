@@ -298,6 +298,7 @@ pub struct ResolvedBuiltins {
     stores_with_module_exports: Box<[ExprId]>,
     replaced_members: Box<[BuiltinId]>,
     opened_holders: Box<[BuiltinId]>,
+    replaces_promise: bool,
     names_added: Box<[(BuiltinId, Atom)]>,
     spy_calls: Box<[SpyCall]>,
     hands_spy_on: bool,
@@ -312,7 +313,6 @@ pub struct ResolvedBuiltins {
     mentioned: Box<[BuiltinId]>,
     source_evaluator_escapes: bool,
     may_call_unnamed_evaluator: bool,
-    #[cfg(test)]
     exposed: Box<[BuiltinId]>,
     uses: RuntimeUses,
     loads_unknown_modules: bool,
@@ -503,6 +503,11 @@ impl ResolvedBuiltins {
         &self.opened_holders
     }
 
+    /// Not found in a test run.
+    pub fn replaces_promise(&self) -> bool {
+        self.replaces_promise
+    }
+
     pub fn names_added(&self) -> &[(BuiltinId, Atom)] {
         &self.names_added
     }
@@ -582,7 +587,6 @@ impl ResolvedBuiltins {
         })
     }
 
-    #[cfg(test)]
     pub fn exposed(&self) -> &[BuiltinId] {
         &self.exposed
     }

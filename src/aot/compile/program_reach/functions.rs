@@ -1,7 +1,7 @@
 use core::mem::take;
 use core::ops::Range;
 
-use bun_sema::bind::{Binding, ClassOwner, Decl, FnOwner, Parent, PrivateNameId, SymbolId};
+use bun_sema::bind::{ClassOwner, Decl, FnOwner, Parent, PrivateNameId, SymbolId};
 use bun_sema::hir::{
     self, BinOp, ClassId, ExprId, ExprKind, Flags, FnId, MemberId, MemberKey, MemberKind, PatKind,
     PropKey, StmtId, StmtKind, UnOp, VarKind,
@@ -9,8 +9,8 @@ use bun_sema::hir::{
 use rustc_hash::FxHashSet;
 use smallvec::smallvec;
 
-use super::{FileScan, Interest, Part, TOP_LEVEL};
-use crate::modules::ModuleRef;
+use super::{FileScan, Interest, Part, TOP_LEVEL, Unit};
+use crate::modules::{ModuleKind, ModuleRef};
 
 impl FileScan<'_, '_> {
     pub(super) fn collect_function_units(&mut self, has_decorators: bool) {
@@ -103,10 +103,8 @@ impl FileScan<'_, '_> {
         let is_plain = matches!(node.kind, VarKind::Var | VarKind::Let | VarKind::Const)
             && matches!(self.hir[node.pat].kind, PatKind::Ident(_))
             && !node.flags.contains(Flags::AMBIENT);
-        match self.bound.initialized_binding(node.pat) {
-            Binding::Symbol(symbol) if is_plain && self.is_stable(symbol) => Some(symbol),
-            _ => None,
-        }
+        let symbol = self.bound.static_initialized_symbol(node.pat)?;
+        (is_plain && self.is_stable(symbol)).then_some(symbol)
     }
 
     fn is_in_variable_alone(&self, symbol: SymbolId) -> bool {
@@ -235,6 +233,7 @@ impl FileScan<'_, '_> {
             Interest::Binding(defined) => Some((unit, Some(Interest::TestedBinding(defined)))),
             Interest::TestedBinding(_)
             | Interest::CalledBinding(..)
+            | Interest::CalledOffNamespace(..)
             | Interest::Evaluation(_)
             | Interest::Require { .. }
             | Interest::AnswerOfLoader(_)
@@ -245,6 +244,9 @@ impl FileScan<'_, '_> {
             | Interest::RequiredName(..)
             | Interest::Export(..)
             | Interest::CalledExport(..)
+            | Interest::BoundExport(..)
+            | Interest::CalledBoundExport(..)
+            | Interest::NamespaceExport(..)
             | Interest::EveryExport(_)
             | Interest::Name(..)
             | Interest::CalledName(..)
@@ -292,6 +294,7 @@ impl FileScan<'_, '_> {
             Interest::Binding(defined)
             | Interest::TestedBinding(defined)
             | Interest::CalledBinding(defined, _)
+            | Interest::CalledOffNamespace(defined, _)
             | Interest::KnownMember(defined)
             | Interest::KnownVariable(defined)
             | Interest::Lookup(defined)
@@ -304,6 +307,9 @@ impl FileScan<'_, '_> {
             }
             Interest::Export(module, _)
             | Interest::CalledExport(module, _)
+            | Interest::BoundExport(module, _)
+            | Interest::CalledBoundExport(module, _)
+            | Interest::NamespaceExport(module, _)
             | Interest::EveryExport(module) => self.holds_code_of(module),
             Interest::Evaluation(_)
             | Interest::Require { .. }
@@ -328,10 +334,50 @@ impl FileScan<'_, '_> {
         }
     }
 
+    /// Whether the variables at the top of the module are no variables of the program.
+    fn closures_hold_variables_of(&self, module: ModuleRef) -> bool {
+        let graph = self.input.graph;
+        match module {
+            ModuleRef::File(file) => match graph.kind(file) {
+                ModuleKind::CommonJs => !graph.runs_body_once(module),
+                ModuleKind::SourceText => graph.may_be_reevaluated(file),
+                _ => false,
+            },
+            ModuleRef::Inner { file, .. } => {
+                !graph.runs_body_once(module)
+                    || self.closures_hold_variables_of(ModuleRef::File(file))
+            }
+            _ => false,
+        }
+    }
+
+    /// Whether the body makes nothing of the unit where nothing reaches it.
+    fn waits_in_body(&self, unit: &Unit) -> bool {
+        let Part::Bodies = unit.part else {
+            return true;
+        };
+        unit.functions.first().is_some_and(|function| {
+            let FnOwner::Stmt(statement) = self.bound.fns[function.idx()].owner else {
+                return false;
+            };
+            match self.bound.parent_of_stmt(statement) {
+                Parent::File => true,
+                Parent::FnBody(body) => self.units.inner_modules.contains_key(&body),
+                _ => false,
+            }
+        })
+    }
+
+    /// The code that makes the outermost closure which holds a variable of the body.
     pub(super) fn region_below_body(&self, mut region: u32) -> u32 {
         while region != TOP_LEVEL {
-            let around = self.units.units[region as usize - 1].region_around;
-            if self.units.find_module_with_body(around).is_some() {
+            let unit = &self.units.units[region as usize - 1];
+            let around = unit.region_around;
+            if let Some(index) = self.units.find_module_with_body(around) {
+                let module = self.units.modules[index].module;
+                if self.closures_hold_variables_of(module) && !self.waits_in_body(unit) {
+                    return around;
+                }
                 break;
             }
             region = around;

@@ -16,6 +16,7 @@ use bun_sema::module_format::ThisPositions;
 use bun_sema::program::{FileId, Files};
 use bun_sema::util::SharedSort;
 use bun_sema::util::{FxHashMap, FxHashSet};
+use bun_sort::SortByNumber;
 use smallvec::SmallVec;
 use std::cell::OnceCell;
 use std::cmp::Reverse;
@@ -221,7 +222,7 @@ fn find_by_key<K: Ord + Copy, T: Copy>(
     Some(entries[at])
 }
 
-fn parent_of_pattern(bound: &Bound<'_>, mut pattern: PatId) -> Parent {
+pub(crate) fn parent_of_pattern(bound: &Bound<'_>, mut pattern: PatId) -> Parent {
     loop {
         match bound.pat_parent[pattern.idx()] {
             PatParent::Prop(outer, _) | PatParent::Elem(outer, _) => pattern = outer,
@@ -556,7 +557,7 @@ impl Finder<'_, '_> {
                 callbacks.push(OnceCallback { callback, holder });
             }
         }
-        callbacks.sort_unstable_by_key(|it| it.callback);
+        callbacks.sort_by_number(|it| it.callback);
         callbacks
     }
 
@@ -1086,9 +1087,9 @@ impl Finder<'_, '_> {
             by_callback.push((candidate.module.callback, index));
             calls.extend(candidate.calls.iter().map(|&call| (call, index)));
         }
-        by_callback.sort_unstable_by_key(|entry: &(FnId, u32)| entry.0);
-        calls.sort_unstable_by_key(|entry: &(ExprId, u32)| entry.0);
-        requests.sort_unstable_by_key(|entry: &(ExprId, u32)| entry.0);
+        by_callback.sort_by_number(|entry: &(FnId, u32)| entry.0);
+        calls.sort_by_number(|entry: &(ExprId, u32)| entry.0);
+        requests.sort_by_number(|entry: &(ExprId, u32)| entry.0);
         let mut nested = once_callbacks.to_vec();
         nested.retain(|it| find_by_key(&by_callback, it.callback, |entry| entry.0).is_none());
         FileModules {
@@ -1117,7 +1118,7 @@ fn list_nested_bodies(nested: &[OnceCallback]) -> Box<[(SymbolId, FnId)]> {
         .iter()
         .filter_map(|it| Some((it.holder?, it.callback)));
     let mut bodies: Vec<(SymbolId, FnId)> = bodies.collect();
-    bodies.sort_unstable();
+    bodies.sort_numbers();
     bodies.into_boxed_slice()
 }
 

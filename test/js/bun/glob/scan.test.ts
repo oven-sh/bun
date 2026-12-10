@@ -59,6 +59,22 @@ const fgOpts = {
 
 describe("glob.match", async () => {
   const timeout = 30 * 1000;
+
+  // Real trees behind links. All of test/ has far more than 100,000 entries.
+  let root: ReturnType<typeof tempDir>;
+  let previousCwd: string;
+  beforeAll(() => {
+    root = tempDir("glob-real-trees", { node_modules: {} });
+    previousCwd = process.cwd();
+    for (const tree of ["js", "node_modules/fast-glob", "node_modules/express", "node_modules/@types"])
+      fs.symlinkSync(path.join(previousCwd, tree), path.join(String(root), tree), "junction");
+    process.chdir(String(root));
+  });
+  afterAll(() => {
+    process.chdir(previousCwd);
+    root[Symbol.dispose]();
+  });
+
   function testWithOpts(namePrefix: string, bunGlobOpts: GlobScanOptions, fgOpts: FgOpts) {
     test(
       `${namePrefix} recursively search node_modules`,
@@ -72,6 +88,7 @@ describe("glob.match", async () => {
 
         // console.error(filepaths);
         expect(filepaths.length).toEqual(fgFilepths.length);
+        expect(filepaths.length).toBeGreaterThan(100);
 
         const bunfilepaths = new Set(filepaths);
         for (const filepath of fgFilepths) {
@@ -93,6 +110,7 @@ describe("glob.match", async () => {
         ]);
 
         expect(filepaths.length).toEqual(fgFilepths.length);
+        expect(filepaths.length).toBeGreaterThan(100);
 
         const bunfilepaths = new Set(filepaths);
         for (const filepath of fgFilepths) {
@@ -114,6 +132,7 @@ describe("glob.match", async () => {
         ]);
 
         expect(filepaths.length).toEqual(fgFilepths.length);
+        expect(filepaths.length).toBeGreaterThan(100);
 
         const bunfilepaths = new Set(filepaths);
         for (const filepath of fgFilepths) {
@@ -659,6 +678,14 @@ describe("trailing directory separator", async () => {
     const entries = await Array.fromAsync(glob.scan({ onlyFiles: false, cwd: tmpdir }));
     expect(entries.sort()).toEqual(files.slice(2, 3).sort());
   });
+});
+
+test("a pattern that ends in /./ keeps the dot", () => {
+  using dir = tempDir("glob-trailing-dot", { "a/x": "", "ab/x": "" });
+  expect([...new Glob("*/./").scanSync({ cwd: String(dir), onlyFiles: false })].sort()).toEqual([
+    `a${path.sep}.`,
+    `ab${path.sep}.`,
+  ]);
 });
 
 describe("absolute path pattern", async () => {
@@ -1314,4 +1341,9 @@ test.skipIf(isWindows)("closes a directory that got the number of a closed stand
   });
   const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
   expect({ stdout, stderr, exitCode }).toEqual({ stdout: "nested/file.txt 0\n", stderr: "", exitCode: 0 });
+});
+
+test.skipIf(!isWindows)("./* from the root gives absolute paths below the root", () => {
+  const entries = [...new Glob("./*").scanSync({ cwd: "/", absolute: true, onlyFiles: false })];
+  expect(new Set(entries.map(entry => path.dirname(entry)))).toEqual(new Set([path.sep]));
 });

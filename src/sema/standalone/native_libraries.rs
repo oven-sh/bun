@@ -145,7 +145,7 @@ unsafe extern "C" fn SHA256_Final(out: *mut u8, sha: *mut SHA256_CTX) -> c_int {
     1
 }
 
-static SHA256_MARKER: u8 = 0;
+static SHA256_MARKER: usize = 0;
 
 #[unsafe(no_mangle)]
 #[linkage = "weak"]
@@ -332,7 +332,7 @@ unsafe extern "C" {
 #[unsafe(no_mangle)]
 #[linkage = "weak"]
 extern "C" fn bun_initialize_process() {
-    for (stream, is_terminal) in (0..).map(bun_core::Fd::from_uv).zip(&bun_stdio_tty) {
+    for (stream, is_terminal) in (0..).map(bun_core::Fd::from_crt).zip(&bun_stdio_tty) {
         is_terminal.store(bun_sys::isatty(stream).into(), Ordering::Relaxed);
     }
 }
@@ -400,18 +400,20 @@ extern "C" fn Bun__linux_trace_emit(
 }
 
 macro_rules! not_asked_by_the_front_end {
-    ($($name:ident)*) => {$(
-        #[unsafe(no_mangle)]
-        #[linkage = "weak"]
-        extern "C" fn $name() -> ! {
-            panic!("{}: this program has no JavaScript engine", stringify!($name))
-        }
+    ($($symbol:literal)*) => {$(
+        const _: () = {
+            #[unsafe(export_name = $symbol)]
+            #[linkage = "weak"]
+            extern "C" fn stub() -> ! {
+                panic!("{}: this program has no JavaScript engine", $symbol)
+            }
+        };
     )*};
 }
 
 not_asked_by_the_front_end! {
-    URL__getFileURLString
-    __bun_macro_context_call
+    "URL__getFileURLString"
+    "bun_js_parser.__bun_macro_context_call"
 }
 
 #[cfg(test)]

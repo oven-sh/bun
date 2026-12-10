@@ -106,8 +106,9 @@ export const allowed: { paths: RegExp; lines?: RegExp; reason: string }[] = [
   },
   {
     paths: /^src\/(?:aot\/compile\/bind_stage|sema\/import_sites\/call_sites)\.rs$/,
-    lines: /\.ends_with\(b"\.wasm"\)/,
-    reason: "whether a string ends as the name of a WebAssembly file does is a question about a path",
+    lines: /\.ends_with\(b"(?:\.wasm|package\.json)"\)/,
+    reason:
+      "whether a string ends as the name of a WebAssembly file or of a package.json does is a question about a path",
   },
   {
     paths: /^src\/aot\/load\/test_runner_names\.rs$/,
@@ -475,6 +476,12 @@ export const allowed: { paths: RegExp; lines?: RegExp; reason: string }[] = [
     paths: /^src\/sema\/import_sites\/made_requires\.rs$/,
     lines: /MemberKey::Name\(known::createRequire\)/,
     reason: "an export of `node:module`: the module that the name is read off is asked next",
+  },
+  {
+    paths: /^src\/bundler\/aot\/defines\.rs$/,
+    lines: /contains_char\((?:path|atoms\.bytes\(name\)), b'\.'\)/,
+    reason:
+      "whether a name that the build's --define gives is a dotted path: the text is the build's, not a name of the program",
   },
   {
     paths: /^src\/aot\/known_helpers\/private_state\.rs$/,

@@ -286,23 +286,18 @@ pub(crate) fn append_mapping_to_buffer(
         ),
     ];
 
-    // Count exactly how many bytes we need to write
-    let total_len =
-        vlqs[0].len as usize + vlqs[1].len as usize + vlqs[2].len as usize + vlqs[3].len as usize;
-
-    // Instead of updating .len 5 times, we only need to update it once.
-    buffer
-        .grow_if_needed(total_len + needs_comma as usize)
-        .expect("unreachable");
-    bun_core::vec::append_with(&mut buffer.list, usize::MAX, |mut out| {
-        // Put commas in between mappings
-        if needs_comma {
-            out.append(b",");
-        }
-        for item in &vlqs {
-            out.append(item.slice());
-        }
-    });
+    // More than a comma and four of the longest take.
+    const ROOM: usize = 4 * size_of::<VLQ>();
+    let start = buffer.list.len();
+    buffer.list.extend_from_slice(&[b','; ROOM]);
+    let room = &mut buffer.list[start..][..ROOM];
+    let mut len = usize::from(needs_comma);
+    for item in &vlqs {
+        let bytes = item.padded();
+        room[len..len + bytes.len()].copy_from_slice(bytes);
+        len += usize::from(item.len);
+    }
+    buffer.list.truncate(start + len);
 }
 
 /// https://github.com/getsentry/rfcs/blob/main/text/0081-sourcemap-debugid.md
@@ -323,7 +318,7 @@ impl core::fmt::Display for DebugIDFormatter {
 // when we want to lookup this data, we will then resolve it to a ParsedSourceMap if it does.
 //
 // This is used for files that were pre-bundled with `bun build --target=bun --sourcemap`
-bun_opaque::opaque_ffi! { pub struct SourceProviderMap; }
+bun_opaque::opaque_handle! { pub struct SourceProviderMap; }
 
 unsafe extern "C" {
     // `SourceProviderMap` is an UnsafeCell-backed opaque ZST (Rust holds zero
@@ -503,17 +498,9 @@ pub(crate) fn get_source_map_impl<P: SourceProvider + ?Sized>(
                     }
                 }
 
-                let mut load_path_buf = bun_paths::path_buffer_pool::get();
-                // `+ 4` for ".map" plus a trailing NUL for the
-                // `&ZStr` open path; reserve `+ 5`.
-                if source_filename.len() + 5 > load_path_buf.len() {
-                    break 'try_external;
-                }
-                load_path_buf[..source_filename.len()].copy_from_slice(source_filename);
-                load_path_buf[source_filename.len()..source_filename.len() + 4]
-                    .copy_from_slice(b".map");
-                let load_path =
-                    bun_core::ZStr::nul_terminate(&mut load_path_buf, source_filename.len() + 4);
+                let mut load_path = bun_paths::Path::from(source_filename);
+                load_path.extend_from_slice(b".map");
+                let load_path: &bun_core::ZStr = &load_path;
 
                 // `bun_sys::File::read_from` returns an owned `Vec<u8>`,
                 // freed on scope exit by `Vec`'s Drop.
@@ -861,7 +848,7 @@ pub(crate) fn parse_json(source: &[u8], hint: ParseUrlResultHint) -> crate::Resu
     use std::sync::Arc;
 
     let json_src = bun_ast::Source::init_path_string("sourcemap.json", source);
-    let mut log = bun_ast::Log::init();
+    let log = bun_ast::Log::init();
     // `defer log.deinit()` → Drop
 
     // the allocator given to the JS parser is not respected for all parts
@@ -871,7 +858,7 @@ pub(crate) fn parse_json(source: &[u8], hint: ParseUrlResultHint) -> crate::Resu
     bun_ast::initialize_store();
     let _store_scope = DataStoreScope::new();
     bun_core::scoped_log!(SourceMapLog, "parse (JSON, {} bytes)", source.len());
-    let parsed = match bun_parsers::json::ParsedJson::parse_json(&json_src, &mut log) {
+    let parsed = match bun_parsers::json::ParsedJson::parse_json(&json_src, &log) {
         Ok(p) => p,
         Err(_) => return Err(crate::Error::InvalidJSON),
     };

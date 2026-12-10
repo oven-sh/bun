@@ -12,6 +12,7 @@ import {
   readlinkSync,
   readSync,
   realpathSync,
+  truncateSync,
 } from "fs";
 import { chmod, exists, lstat, readdir, rm, symlink, truncate, writeFile } from "fs/promises";
 import {
@@ -652,6 +653,24 @@ describe.concurrent("flags", () => {
     expect(tarballEntries(join(dir, filename))).toEqual(["package/package.json", "package/index.js"]);
   });
 
+  test("a backslash separates in --destination and --filename", async () => {
+    using dir = tempDir("pack-backslash", {
+      "package.json": JSON.stringify({ name: "pack-dest-test", version: "1.1.1" }),
+      "index.js": indexJs,
+    });
+
+    const destination = await runPack(dir, ["--destination=de\\st"]);
+    expect(destination.err).toBe("");
+    expect(destination.exitCode).toBe(0);
+    const filename = await runPack(dir, ["--filename=de\\file.tgz"]);
+    expect(filename.err).toBe("");
+    expect(filename.exitCode).toBe(0);
+
+    expect(await sortedNames(dir)).toEqual(["de", "index.js", "package.json"]);
+    expect(await sortedNames(join(dir, "de"))).toEqual(["file.tgz", "st"]);
+    expect(await sortedNames(join(dir, "de", "st"))).toEqual(["pack-dest-test-1.1.1.tgz"]);
+  });
+
   test("--filename into a directory that does not exist", async () => {
     using dir = tempDir("pack-filename-missing-dir", {
       "package.json": JSON.stringify({ name: "pack-dest-test", version: "1.1.1" }),
@@ -665,6 +684,18 @@ describe.concurrent("flags", () => {
     expect(out).toBe("bun pack <version> (<revision>)");
     expect(exitCode).toBe(1);
     expect(await sortedNames(dir)).toEqual(["index.js", "package.json"]);
+  });
+
+  test.skipIf(isWindows)("--filename with a trailing slash is a directory", async () => {
+    using dir = tempDir("pack-filename-trailing-slash", {
+      "package.json": JSON.stringify({ name: "pack-dest-test", version: "1.1.1" }),
+      "index.js": indexJs,
+    });
+
+    const { err, exitCode } = await runPack(dir, ["--filename=out/"]);
+    expect(err).toContain(`failed to open tarball file destination: "<dir>/out/"`);
+    expect(await sortedNames(dir)).toEqual(["index.js", "package.json"]);
+    expect(exitCode).toBe(1);
   });
 
   // The destination used to be opened a second time to hash it, which on a FIFO waits for another writer forever.
@@ -1383,8 +1414,12 @@ test.concurrent.skipIf(!isLinux)("a file that gets shorter while it is read fail
     } catch {}
     return 0;
   }
-  while (proc.exitCode === null && bytesRead() === 0) await new Promise(setImmediate);
-  await truncate(bundle, 1024);
+  // No turn of the event loop: the other tests could take as long as the pack.
+  const deadline = performance.now() + 30_000;
+  while (bytesRead() === 0 && readdirSync(`/proc/${proc.pid}/fd`).length > 0) {
+    if (performance.now() > deadline) throw new Error("bundle.js was not read");
+  }
+  truncateSync(bundle, 1024);
 
   const [, err, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
   expect(err).toBe('error: file shrank while packing: "bundle.js"\n');
@@ -4573,6 +4608,46 @@ describe.concurrent(".gitignore/.npmignore", () => {
 });
 
 describe.concurrent("bins", () => {
+  test.each([
+    [{ files: ["nothing"], bin: "/../secret.txt" }, []],
+    [{ files: ["/../secret.txt"] }, []],
+    [{ files: ["**/*", "!secret.txt\\"] }, ["package/cli.js"]],
+    [{ files: ["cli.js\\"] }, ["package/cli.js"]],
+  ])("%j", async (fields, packed) => {
+    using dir = tempDir("pack-manifest-paths", {
+      "package.json": JSON.stringify({ name: "p", version: "1.0.0", ...fields }),
+      "secret.txt": "",
+      "cli.js": "",
+    });
+
+    const { exitCode } = await runPack(dir);
+    expect(tarballEntries(join(dir, "p-1.0.0.tgz")).sort()).toEqual([...packed, "package/package.json"]);
+    expect(exitCode).toBe(0);
+  });
+
+  test('a backslash separates in "bin" and "files"', async () => {
+    using dir = tempDir("pack-backslash-manifest", {
+      "package.json": JSON.stringify({
+        name: "pack-backslash-manifest",
+        version: "1.0.0",
+        files: ["lib\\a.js"],
+        bin: { x: "bin\\x.js" },
+      }),
+      "lib/a.js": "a",
+      "lib/b.js": "b",
+      "bin/x.js": "x",
+    });
+
+    const { err, exitCode } = await runPack(dir);
+    expect(err).toBe("");
+    expect(tarballEntries(join(dir, "pack-backslash-manifest-1.0.0.tgz")).sort()).toEqual([
+      "package/bin/x.js",
+      "package/lib/a.js",
+      "package/package.json",
+    ]);
+    expect(exitCode).toBe(0);
+  });
+
   test("basic", async () => {
     using dir = tempDir("pack-bins", {
       "package.json": JSON.stringify({ name: "pack-bins", version: "1.2.3", bin: "bin.js" }),

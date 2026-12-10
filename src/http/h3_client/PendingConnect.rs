@@ -26,9 +26,9 @@ pub struct PendingConnect {
 // SAFETY: a DNS thread only moves it into `RESOLVED`. The HTTP thread uses and drops it.
 unsafe impl Send for PendingConnect {}
 
-unsafe extern "Rust" {
+bun_core::declare_linked! {
     /// Defined in `bun_runtime::dns_jsc::internal`, which this crate cannot depend on.
-    safe fn __bun_dns_register_quic(pc: PendingConnect);
+    fn __bun_dns_register_quic(pc: PendingConnect);
 }
 
 impl PendingConnect {
@@ -65,18 +65,20 @@ impl PendingConnect {
         };
         s.qsocket = Some(qs);
         // qs.ext() returns the per-socket user storage slot for ClientSession.
-        *quic_socket_mut(qs.as_ptr()).ext::<ClientSession>() = NonNull::new(session);
+        *quic_socket_mut(qs.as_ptr()).ext() = NonNull::new(session.cast());
     }
 
     /// DNS worker may call from off the HTTP thread; mirror
     /// us_internal_dns_callback_threadsafe: push onto a mutex-protected list and
     /// wake the loop. `drain_resolved` runs from `HTTPThread.drainEvents` on the
     /// next loop iteration after the wakeup.
+    #[inline(never)]
     pub fn on_dns_resolved_threadsafe(self) {
         RESOLVED.lock().push(self);
         crate::HTTPThread::wakeup();
     }
 
+    #[inline(never)]
     pub(crate) fn drain_resolved() {
         let batch = core::mem::take(&mut *RESOLVED.lock());
         for pc in batch {
@@ -94,8 +96,11 @@ impl PendingConnect {
         let _registry_ref =
             ClientContext::get().and_then(|ctx| ClientContext::as_mut(ctx).unregister(s));
         while !s.pending.is_empty() {
-            let stream = s.pending[0].as_ptr();
-            s.fail(stream, err);
+            let client = s.pending[0].client.take();
+            s.detach(s.pending[0].as_ptr());
+            if let Some(client) = client {
+                client.h3_upgrade_failed(err);
+            }
         }
     }
 }

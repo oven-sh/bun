@@ -1,353 +1,8 @@
 //! Stand-ins for the native symbols that Bun's C and C++ code provides to the parser, for binaries that link only the
-//! parser: this crate's command line tool and `bun_sema`'s tests. They use plain loops instead of SIMD and a bump
-//! allocator instead of mimalloc. Never part of the real build.
+//! parser: this crate's command line tool and `bun_sema`'s tests. They use plain loops instead of SIMD.
+//! Never part of the real build.
 
 use core::ffi::{c_char, c_int, c_void};
-
-// ───────────────────────────── mimalloc ─────────────────────────────
-
-// With `--cfg bun_sema_mimalloc` the real mimalloc is linked instead, to measure with Bun's
-// allocator.
-#[cfg(not(bun_sema_mimalloc))]
-mod fake_mimalloc {
-    use super::*;
-
-    #[repr(C)]
-    struct Header {
-        /// The pointer `malloc` returned, for a block that's freed individually. Null for a block
-        /// that's freed with its heap.
-        base: *mut c_void,
-        size: usize,
-    }
-
-    const HEADER: usize = core::mem::size_of::<Header>();
-    const CHUNK: usize = 1 << 20;
-
-    struct Heap {
-        chunks: Vec<*mut c_void>,
-        at: usize,
-        end: usize,
-        /// Bytes handed out, including headers and padding.
-        used: usize,
-    }
-
-    /// `mi_heap_area_t`
-    #[repr(C)]
-    struct Area {
-        blocks: *mut c_void,
-        reserved: usize,
-        committed: usize,
-        used: usize,
-        block_size: usize,
-        full_block_size: usize,
-        reserved1: *mut c_void,
-    }
-
-    /// `mi_block_visit_fun`
-    type Visitor =
-        extern "C" fn(*const c_void, *const Area, *mut c_void, usize, *mut c_void) -> bool;
-
-    fn main_heap() -> *mut Heap {
-        core::ptr::without_provenance_mut(8)
-    }
-
-    unsafe fn init_block(
-        base: *mut c_void,
-        from: usize,
-        size: usize,
-        align: usize,
-        owned: bool,
-    ) -> *mut c_void {
-        let user = (from + HEADER).next_multiple_of(align.max(16));
-        // SAFETY: the caller reserved `size + align + HEADER` bytes from `from`.
-        unsafe {
-            let user_ptr = base.byte_add(user - base.addr());
-            user_ptr.cast::<Header>().sub(1).write(Header {
-                base: if owned { base } else { core::ptr::null_mut() },
-                size,
-            });
-            user_ptr
-        }
-    }
-
-    fn global_alloc(size: usize, align: usize, zero: bool) -> *mut c_void {
-        let total = size + align.max(16) + HEADER;
-        // SAFETY: plain libc allocation.
-        let base = unsafe {
-            if zero {
-                libc::calloc(1, total)
-            } else {
-                libc::malloc(total)
-            }
-        };
-        if base.is_null() {
-            return base;
-        }
-        // SAFETY: `total` bytes were reserved.
-        unsafe { init_block(base, base.addr(), size, align, true) }
-    }
-
-    unsafe fn heap_alloc(heap: *mut Heap, size: usize, align: usize, zero: bool) -> *mut c_void {
-        if heap == main_heap() {
-            return global_alloc(size, align, zero);
-        }
-        // SAFETY: a heap is used only by the thread that created it.
-        let heap = unsafe { &mut *heap };
-        let total = size + align.max(16) + HEADER;
-        heap.used += total;
-        if heap.end - heap.at < total {
-            let chunk = total.max(CHUNK);
-            // A large request gets its own allocation, so the rest of the current chunk stays usable.
-            let is_separate = total > CHUNK / 4;
-            // Like mimalloc, get a large zeroed allocation straight from the operating system, so a page that's never
-            // touched is never resident. The tables in `bun_sema::table` rely on that.
-            // SAFETY: plain libc allocation.
-            let base = unsafe {
-                if zero && is_separate {
-                    libc::calloc(1, chunk)
-                } else {
-                    libc::malloc(chunk)
-                }
-            };
-            if base.is_null() {
-                return base;
-            }
-            heap.chunks.push(base);
-            if is_separate {
-                // SAFETY: `total` bytes were reserved.
-                return unsafe { init_block(base, base.addr(), size, align, false) };
-            }
-            heap.at = base.addr();
-            heap.end = base.addr() + chunk;
-        }
-        let base = *heap.chunks.last().unwrap();
-        let base = if heap.at >= base.addr() && heap.at < base.addr() + CHUNK {
-            base
-        } else {
-            *heap
-                .chunks
-                .iter()
-                .rev()
-                .find(|c| heap.at >= c.addr() && heap.end <= c.addr() + CHUNK)
-                .unwrap()
-        };
-        // SAFETY: `total` bytes are left in the chunk.
-        let p = unsafe { init_block(base, heap.at, size, align, false) };
-        heap.at = p.addr() + size;
-        if zero {
-            // SAFETY: `size` bytes at `p` are inside the chunk.
-            unsafe { core::ptr::write_bytes(p.cast::<u8>(), 0, size) };
-        }
-        p
-    }
-
-    unsafe fn header(p: *const c_void) -> *const Header {
-        // SAFETY: every returned block has a header immediately before it.
-        unsafe { p.cast::<Header>().sub(1) }
-    }
-
-    unsafe fn release(p: *mut c_void) {
-        if p.is_null() {
-            return;
-        }
-        // SAFETY: see `header`.
-        let base = unsafe { (*header(p)).base };
-        if !base.is_null() {
-            // SAFETY: `base` came from `malloc`.
-            unsafe { libc::free(base) };
-        }
-    }
-
-    #[unsafe(no_mangle)]
-    extern "C" fn mi_heap_new() -> *mut c_void {
-        Box::into_raw(Box::new(Heap {
-            chunks: Vec::new(),
-            at: 0,
-            end: 0,
-            used: 0,
-        }))
-        .cast()
-    }
-    #[unsafe(no_mangle)]
-    unsafe extern "C" fn mi_heap_destroy(heap: *mut c_void) {
-        // SAFETY: created by `mi_heap_new`.
-        let heap = unsafe { Box::from_raw(heap.cast::<Heap>()) };
-        for &chunk in &heap.chunks {
-            // SAFETY: from `malloc`.
-            unsafe { libc::free(chunk) };
-        }
-    }
-    #[unsafe(no_mangle)]
-    extern "C" fn mi_heap_main() -> *mut c_void {
-        main_heap().cast()
-    }
-    /// Reports the whole heap as one area of one-byte blocks. Doesn't visit the blocks themselves.
-    #[unsafe(no_mangle)]
-    unsafe extern "C" fn mi_heap_visit_blocks(
-        heap: *const c_void,
-        _visit_all_blocks: bool,
-        visitor: Option<Visitor>,
-        arg: *mut c_void,
-    ) -> bool {
-        let Some(visitor) = visitor else {
-            return false;
-        };
-        if heap == main_heap().cast_const().cast() {
-            return true;
-        }
-        // SAFETY: created by `mi_heap_new`, and used only by the thread that created it.
-        let used = unsafe { (*heap.cast::<Heap>()).used };
-        let area = Area {
-            blocks: core::ptr::null_mut(),
-            reserved: used,
-            committed: used,
-            used,
-            block_size: 1,
-            full_block_size: 1,
-            reserved1: core::ptr::null_mut(),
-        };
-        visitor(heap, &raw const area, core::ptr::null_mut(), 1, arg)
-    }
-    #[unsafe(no_mangle)]
-    extern "C" fn mi_collect(_force: bool) {}
-    #[unsafe(no_mangle)]
-    extern "C" fn mi_option_set(_option: u32, _value: core::ffi::c_long) {}
-    #[unsafe(no_mangle)]
-    unsafe extern "C" fn mi_heap_malloc(heap: *mut c_void, size: usize) -> *mut c_void {
-        // SAFETY: `heap` comes from `mi_heap_new` or `mi_heap_main`, as mimalloc requires.
-        unsafe { heap_alloc(heap.cast(), size, 16, false) }
-    }
-    #[unsafe(no_mangle)]
-    unsafe extern "C" fn mi_heap_zalloc(heap: *mut c_void, size: usize) -> *mut c_void {
-        // SAFETY: `heap` comes from `mi_heap_new` or `mi_heap_main`, as mimalloc requires.
-        unsafe { heap_alloc(heap.cast(), size, 16, true) }
-    }
-    #[unsafe(no_mangle)]
-    unsafe extern "C" fn mi_heap_malloc_aligned(
-        heap: *mut c_void,
-        size: usize,
-        align: usize,
-    ) -> *mut c_void {
-        // SAFETY: `heap` comes from `mi_heap_new` or `mi_heap_main`, as mimalloc requires.
-        unsafe { heap_alloc(heap.cast(), size, align, false) }
-    }
-    #[unsafe(no_mangle)]
-    unsafe extern "C" fn mi_heap_zalloc_aligned(
-        heap: *mut c_void,
-        size: usize,
-        align: usize,
-    ) -> *mut c_void {
-        // SAFETY: `heap` comes from `mi_heap_new` or `mi_heap_main`, as mimalloc requires.
-        unsafe { heap_alloc(heap.cast(), size, align, true) }
-    }
-    #[unsafe(no_mangle)]
-    unsafe extern "C" fn mi_heap_realloc_aligned(
-        heap: *mut c_void,
-        p: *mut c_void,
-        size: usize,
-        align: usize,
-    ) -> *mut c_void {
-        // SAFETY: `heap` comes from `mi_heap_new` or `mi_heap_main`, as mimalloc requires. `p` is
-        // null or a block that one of these functions returned, as mimalloc requires.
-        unsafe {
-            let new = heap_alloc(heap.cast(), size, align, false);
-            if !p.is_null() && !new.is_null() {
-                core::ptr::copy_nonoverlapping(
-                    p.cast::<u8>(),
-                    new.cast::<u8>(),
-                    (*header(p)).size.min(size),
-                );
-                release(p);
-            }
-            new
-        }
-    }
-    #[unsafe(no_mangle)]
-    extern "C" fn mi_malloc(size: usize) -> *mut c_void {
-        global_alloc(size, 16, false)
-    }
-    #[unsafe(no_mangle)]
-    extern "C" fn mi_zalloc(size: usize) -> *mut c_void {
-        global_alloc(size, 16, true)
-    }
-    #[unsafe(no_mangle)]
-    extern "C" fn mi_malloc_aligned(size: usize, align: usize) -> *mut c_void {
-        global_alloc(size, align, false)
-    }
-    #[unsafe(no_mangle)]
-    extern "C" fn mi_zalloc_aligned(size: usize, align: usize) -> *mut c_void {
-        global_alloc(size, align, true)
-    }
-    #[unsafe(no_mangle)]
-    unsafe extern "C" fn mi_realloc(p: *mut c_void, size: usize) -> *mut c_void {
-        // SAFETY: `p` is null or a block that one of these functions returned, as mimalloc requires.
-        unsafe { mi_heap_realloc_aligned(main_heap().cast(), p, size, 16) }
-    }
-    #[unsafe(no_mangle)]
-    unsafe extern "C" fn mi_realloc_aligned(
-        p: *mut c_void,
-        size: usize,
-        align: usize,
-    ) -> *mut c_void {
-        // SAFETY: `p` is null or a block that one of these functions returned, as mimalloc requires.
-        unsafe { mi_heap_realloc_aligned(main_heap().cast(), p, size, align) }
-    }
-    #[unsafe(no_mangle)]
-    unsafe extern "C" fn mi_free(p: *mut c_void) {
-        // SAFETY: `p` is null or a block that one of these functions returned, as mimalloc requires.
-        unsafe { release(p) }
-    }
-    #[unsafe(no_mangle)]
-    unsafe extern "C" fn mi_free_size(p: *mut c_void, _size: usize) {
-        // SAFETY: `p` is null or a block that one of these functions returned, as mimalloc requires.
-        unsafe { release(p) }
-    }
-    #[unsafe(no_mangle)]
-    unsafe extern "C" fn mi_free_size_aligned(p: *mut c_void, _size: usize, _align: usize) {
-        // SAFETY: `p` is null or a block that one of these functions returned, as mimalloc requires.
-        unsafe { release(p) }
-    }
-    #[unsafe(no_mangle)]
-    extern "C" fn mi_expand(_p: *mut c_void, _size: usize) -> *mut c_void {
-        core::ptr::null_mut()
-    }
-    #[unsafe(no_mangle)]
-    unsafe extern "C" fn mi_malloc_usable_size(p: *const c_void) -> usize {
-        if p.is_null() {
-            0
-        } else {
-            // SAFETY: `p` is a block that one of these functions returned. See `header`.
-            unsafe { (*header(p)).size }
-        }
-    }
-    #[unsafe(no_mangle)]
-    unsafe extern "C" fn mi_usable_size(p: *const c_void) -> usize {
-        // SAFETY: `p` is null or a block that one of these functions returned, as mimalloc requires.
-        unsafe { mi_malloc_usable_size(p) }
-    }
-    #[unsafe(no_mangle)]
-    extern "C" fn mi_is_in_heap_region(_p: *const c_void) -> bool {
-        true
-    }
-    #[unsafe(no_mangle)]
-    unsafe extern "C" fn mi_process_info(
-        a: *mut usize,
-        b: *mut usize,
-        c: *mut usize,
-        d: *mut usize,
-        e: *mut usize,
-        f: *mut usize,
-        g: *mut usize,
-        h: *mut usize,
-    ) {
-        for p in [a, b, c, d, e, f, g, h] {
-            if !p.is_null() {
-                // SAFETY: it isn't null, so the caller passed a valid pointer to write a number to.
-                unsafe { *p = 0 };
-            }
-        }
-    }
-}
 
 // ───────────────────────────── highway ─────────────────────────────
 
@@ -747,6 +402,18 @@ unsafe extern "C" fn highway_index_of_untidy_slash(p: *const u8, len: usize) -> 
 }
 #[unsafe(no_mangle)]
 #[linkage = "weak"]
+unsafe extern "C" fn highway_last_index_of_slash(p: *const u8, len: usize) -> usize {
+    // SAFETY: the caller passes a slice, as a pointer and a length.
+    unsafe { highway_last_index_of_char(p, len, b'/') }
+}
+#[unsafe(no_mangle)]
+#[linkage = "weak"]
+unsafe extern "C" fn highway_count_slashes(p: *const u8, len: usize) -> usize {
+    // SAFETY: the caller passes a slice, as a pointer and a length.
+    unsafe { highway_count_char(p, len, b'/') }
+}
+#[unsafe(no_mangle)]
+#[linkage = "weak"]
 unsafe extern "C" fn highway_memmem(
     h: *const u8,
     h_len: usize,
@@ -939,55 +606,6 @@ unsafe extern "C" fn highway_index_of_needs_escape_for_javascript_string(
     first(unsafe { bytes(p, len) }, |c| {
         c == quote || c == b'\\' || !(0x20..=0x7E).contains(&c) || (quote == b'`' && c == b'$')
     })
-}
-#[unsafe(no_mangle)]
-#[linkage = "weak"]
-unsafe extern "C" fn highway_brotli_remove_pairs(
-    costs: *mut f64,
-    pairs: *mut [u32; 2],
-    count: usize,
-    a: u32,
-    b: u32,
-) -> usize {
-    use core::slice::from_raw_parts_mut as slice;
-    // SAFETY: the caller passes two slices of this length.
-    let (costs, pairs) = unsafe { (slice(costs, count), slice(pairs, count)) };
-    let rank = |(cost, [first, second]): (f64, [u32; 2])| (cost, second - first);
-    let (mut best, mut kept) = ((1e99, [u32::MAX; 2]), 0);
-    for at in 0..count {
-        let mut pair = (costs[at], pairs[at]);
-        if !pair.1.contains(&a) && !pair.1.contains(&b) {
-            if rank(pair) < rank(best) {
-                core::mem::swap(&mut pair, &mut best);
-            }
-            (costs[kept], pairs[kept]) = pair;
-            kept += 1;
-        }
-    }
-    (costs[0], pairs[0]) = best;
-    kept
-}
-/// Rougher than the kernel: the entropy, and four bits to describe each symbol.
-#[unsafe(no_mangle)]
-#[linkage = "weak"]
-unsafe extern "C" fn highway_brotli_estimate_costs(
-    common: *const u32,
-    others: &[*const u32; 4],
-    size: usize,
-    _used: &[u64; 11],
-    totals: &[u32; 4],
-    _gaps: &[[u32; 4]; 2],
-    _table: *mut [f64; 2],
-    _limit: u32,
-    costs: &mut [f64; 4],
-) {
-    // SAFETY: the caller passes five slices of this length.
-    let counts = |of| unsafe { core::slice::from_raw_parts(of, size) };
-    for ((cost, &other), &total) in costs.iter_mut().zip(others).zip(totals) {
-        let sums = counts(common).iter().zip(counts(other)).map(|(a, b)| a + b);
-        let bits = |sum| 4.0 + f64::from(sum) * (f64::from(total) / f64::from(sum)).log2();
-        *cost = sums.filter(|&sum| sum != 0).map(bits).sum();
-    }
 }
 /// Reports `BUN_JSON_IDX_ODDITY`, so `StructuralIndex` falls back to its scalar indexer.
 #[unsafe(no_mangle)]
@@ -1351,20 +969,6 @@ extern "C" fn WTF__numberOfProcessorCores() -> c_int {
 extern "C" fn Bun__ramSize() -> usize {
     8 << 30
 }
-#[cfg(not(bun_sema_mimalloc))]
-#[unsafe(no_mangle)]
-extern "C" fn mi_thread_set_in_threadpool() {}
-#[cfg(not(bun_sema_mimalloc))]
-#[unsafe(no_mangle)]
-extern "C" fn mi_on_thread_idle() {}
-#[cfg(not(bun_sema_mimalloc))]
-#[unsafe(no_mangle)]
-extern "C" fn mi_on_thread_idle_start() -> bool {
-    false
-}
-#[cfg(not(bun_sema_mimalloc))]
-#[unsafe(no_mangle)]
-extern "C" fn mi_on_thread_idle_end() {}
 
 /// Sets the current thread's approximate remaining stack. Without this call, recursion is unbounded.
 pub fn set_stack_size(remaining: usize) {
@@ -1449,13 +1053,35 @@ unsafe extern "C" fn highway_common_prefix_length(a: *const u8, b: *const u8, le
     let (a, b) = unsafe { (bytes(a, len), bytes(b, len)) };
     a.iter().zip(b).take_while(|(a, b)| a == b).count()
 }
+/// Compressing is an error then.
 #[unsafe(no_mangle)]
 #[linkage = "weak"]
-unsafe extern "C" fn highway_subtract_saturating(p: *mut [u16; 64], len: usize, amount: u16) {
-    // SAFETY: the caller passes a slice, as a pointer and a length.
-    for value in unsafe { core::slice::from_raw_parts_mut(p, len) }.as_flattened_mut() {
-        *value = value.saturating_sub(amount);
-    }
+extern "C" fn highway_deflate_parse() {}
+#[unsafe(no_mangle)]
+#[linkage = "weak"]
+extern "C" fn highway_deflate_count() {}
+#[unsafe(no_mangle)]
+#[linkage = "weak"]
+extern "C" fn highway_deflate_make_codes() -> u32 {
+    0
+}
+#[unsafe(no_mangle)]
+#[linkage = "weak"]
+extern "C" fn highway_deflate_start_block() -> usize {
+    0
+}
+#[unsafe(no_mangle)]
+#[linkage = "weak"]
+extern "C" fn highway_deflate_sum() {}
+#[unsafe(no_mangle)]
+#[linkage = "weak"]
+extern "C" fn highway_deflate_end_of_run(_: *const u8, at: usize) -> usize {
+    at
+}
+#[unsafe(no_mangle)]
+#[linkage = "weak"]
+extern "C" fn highway_deflate_write() -> usize {
+    usize::MAX
 }
 
 /// Returns the mantissa digits of `text`, starting at the first nonzero digit.

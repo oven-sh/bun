@@ -12,7 +12,6 @@ use crate::webcore::{
     self, AnyBlob, Blob, BlobExt as _, ByteStream, DrainResult, FetchHeaders, Lifetime,
     ReadableStream, blob, streams,
 };
-use bun_core::Output;
 use bun_http_types::MimeType::MimeType;
 // Re-export so callers can write `body::InternalBlob`.
 use crate::jsc::HTTPHeaderName;
@@ -81,11 +80,7 @@ impl Body {
         F: bun_jsc::ConsoleFormatter,
     {
         formatter.write_indent(writer)?;
-        write!(
-            writer,
-            "{}",
-            Output::pretty_fmt::<ENABLE_ANSI_COLORS>("<r>bodyUsed<d>:<r> ")
-        )?;
+        bun_core::write_pretty!(writer, ENABLE_ANSI_COLORS, "<r>bodyUsed<d>:<r> ")?;
         formatter
             .print_as::<W, ENABLE_ANSI_COLORS>(
                 jsc::FormatAs::Boolean,

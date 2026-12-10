@@ -627,7 +627,7 @@ impl Interpreter<'_> {
             drop(interp);
             bun_core::output::err(
                 name,
-                "Failed to run script <b>{}<r>",
+                bun_core::pretty_str!(stderr, "Failed to run script <b>{}<r>"),
                 (bstr::BStr::new(label),),
             );
             bun_core::Global::exit(1);

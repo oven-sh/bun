@@ -476,7 +476,7 @@ fn report_failed_download_as_required(
     let lockfile = &*this.lockfile;
     let package = lockfile.packages.get(package_id as usize);
     Output::err_generic(
-        "failed to download <b>{}@{}<r>",
+        bun_core::pretty_str!(stderr, "failed to download <b>{}@{}<r>"),
         (
             bun_fmt::for_terminal(bstr::BStr::new(lockfile.str(&package.name))),
             bun_fmt::for_terminal(

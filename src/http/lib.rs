@@ -3441,8 +3441,15 @@ impl<'a> HTTPClient<'a> {
         socket: HttpSocket<IS_SSL>,
     ) -> ControlFlow<NextStep> {
         bun_core::scoped_log!(fetch, "closeAndFail: {:?}", err);
-        if cfg!(target_os = "macos") && self.state.original_request_body.len() > 0 {
+        let has_body = self.state.original_request_body.len() > 0;
+        if cfg!(target_os = "macos") && has_body {
             GenHttpContext::<IS_SSL>::fail_socket(socket);
+        } else if matches!(err, crate::Error::Aborted)
+            && has_body
+            && self.is_request_fully_sent()
+            && self.proxy_tunnel.is_none()
+        {
+            GenHttpContext::<IS_SSL>::terminate_socket_after_fin(socket);
         } else {
             GenHttpContext::<IS_SSL>::terminate_socket(socket);
         }

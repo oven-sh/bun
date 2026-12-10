@@ -146,6 +146,26 @@ A body that comes from the network or from a stream is read by the event loop of
 
 Any thread can call `controller.abort()`, and all threads see `signal.aborted` at once. A listener runs on the thread that added it, and only that thread can remove it. `AbortSignal.timeout()` and `AbortSignal.any()` depend on the event loop of the thread that called them.
 
+## URLs, streams and databases
+
+Any thread can read and change a `URL`, `URLSearchParams`, `Headers`, `FormData`, `Bun.Cookie` or `Bun.CookieMap`. Each call is atomic. The same goes for `process.env`, `CryptoKey`, the keys, hashes and ciphers of `node:crypto`, `vm.Script` and the mock functions of `bun:test`.
+
+A `ReadableStream` or `WritableStream` is kept to the thread that created it, and so are its reader, writer and controller. Its callbacks always run on that thread, even when another thread settles a promise that they returned. A `vm.Module` and a `node:vm` context with `microtaskMode` are kept to their thread too.
+
+Open one SQLite connection for each thread. Another thread that uses the connection or its statements gets a `ConcurrentAccessError`. Bun closes the connection when its thread ends.
+
+```ts
+import { Database } from "bun:sqlite";
+
+const users = new Thread(() => {
+  using db = new Database("app.db");
+  db.run("PRAGMA busy_timeout = 5000");
+  return db.query("SELECT * FROM users").all();
+}).join();
+```
+
+Only the main thread can load or call a native addon, call `process.chdir()`, or use `Bun.WebView`. Any thread can add a listener for a signal to `process`. The listener runs on the main thread.
+
 ## Node.js APIs
 
 Every thread can use the `node:` modules, and they all get the same module object. What a module creates is one of three kinds.

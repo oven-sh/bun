@@ -288,6 +288,7 @@ fn delete_off_thread(profile: TempProfile) {
         profiles.retain(|profile| !profile.deleted.load(Ordering::SeqCst));
         profiles.push(Arc::clone(&reaped));
     });
+    // SAFETY: the task holds no state of a VM (a path, a lock and a flag of its own), so it needs no `Ticket`.
     handle_oom(WorkPool::go(reaped, |reaped: Arc<ReapedProfile>| {
         reaped.delete()
     }));

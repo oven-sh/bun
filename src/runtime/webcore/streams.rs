@@ -1,9 +1,8 @@
 use core::cell::Cell;
-use core::ffi::c_void;
 use core::mem::ManuallyDrop;
 use core::ptr::NonNull;
 
-use bun_ptr::{BackRef, OptionCellExt as _};
+use bun_ptr::{BackRef, CellExt as _, OptionCellExt as _};
 
 use crate::webcore::jsc::{
     self as jsc, ArrayBuffer, CommonAbortReason, CommonAbortReasonExt as _, JSGlobalObject,
@@ -217,9 +216,8 @@ impl StreamResult<'_> {
 
 // ─── Result.Writable ─────────────────────────────────────────────────────
 
-pub enum Writable {
-    // Points into the sink that returned it, which outlives this value.
-    Pending(*mut WritablePending),
+pub enum Writable<'a> {
+    Pending(&'a WritablePending),
     Err(SysError),
     Done,
     Owned(BlobSizeType),
@@ -234,106 +232,88 @@ pub enum Writable {
     Temporary(BlobSizeType),
 }
 
+/// The pending write of a sink, if any, and the result that settles its promise.
+#[derive(Default)]
 pub struct WritablePending {
-    pub(crate) future: WritableFuture,
-    pub(crate) result: Writable,
-    pub(crate) consumed: BlobSizeType,
-    pub(crate) state: PendingState,
+    write: Cell<Option<PendingWrite>>,
+    /// `None` resolves with `false`.
+    result: Cell<Option<bun_sys::Result<BlobSizeType>>>,
+    pub(crate) consumed: Cell<BlobSizeType>,
 }
 
-impl Default for WritablePending {
-    fn default() -> Self {
-        Self {
-            future: WritableFuture::None,
-            result: Writable::Done,
-            consumed: 0,
-            state: PendingState::None,
-        }
-    }
-}
-
-// `WritablePending` / `WritableFuture` only own the JSPromiseStrong field —
-// JSPromiseStrong implements Drop, so no explicit Drop impl is needed here.
-
-pub(crate) enum WritableFuture {
-    None,
-    Promise {
-        strong: JSPromiseStrong,
-        // JSC_BORROW: process-lifetime VM global; safe `Deref` via `BackRef`.
-        global: BackRef<JSGlobalObject>,
-        /// The context whose script is writing (as `PendingRead`).
-        context: bun_jsc::ContextId,
-    },
+struct PendingWrite {
+    promise: JSPromiseStrong,
+    // JSC_BORROW: process-lifetime VM global; safe `Deref` via `BackRef`.
+    global: BackRef<JSGlobalObject>,
+    /// The context whose script is writing (as `PendingRead`).
+    context: bun_jsc::ContextId,
 }
 
 impl WritablePending {
-    pub(crate) fn promise(&mut self, cx: &bun_jsc::JsThread<'_>) -> JSValue {
-        self.state = PendingState::Pending;
-
-        match &self.future {
-            WritableFuture::Promise { strong, .. } => strong.value(),
-            _ => {
-                let strong = JSPromiseStrong::init(cx.global());
-                let value = strong.value();
-                self.future = WritableFuture::Promise {
-                    strong,
-                    global: BackRef::new(cx.global()),
-                    context: cx.context().id(),
-                };
-                value
-            }
-        }
+    pub(crate) fn is_pending(&self) -> bool {
+        self.write.is_some()
     }
-}
 
-impl WritablePending {
-    /// Settle the parked write (see [`PendingRead::run`] for what happens to an
+    pub(crate) fn promise(&self, cx: &bun_jsc::JsThread<'_>) -> JSValue {
+        self.write.with_taken(|write| {
+            let write = write.get_or_insert_with(|| PendingWrite {
+                promise: JSPromiseStrong::init(cx.global()),
+                global: BackRef::new(cx.global()),
+                context: cx.context().id(),
+            });
+            write.promise.value()
+        })
+    }
+
+    pub(crate) fn set_result(&self, result: bun_sys::Result<BlobSizeType>) {
+        self.result.set(Some(result));
+    }
+
+    /// Resolves the pending write with `false`.
+    pub(crate) fn end(&self) {
+        self.result.set(None);
+        self.run();
+    }
+
+    /// Drops the promise without settling it.
+    pub(crate) fn discard(&self) {
+        self.write.set(None);
+    }
+
+    /// Settle the pending write (see [`PendingRead::run`] for what happens to an
     /// exception the settle leaves).
-    pub(crate) fn run(&mut self) {
-        if self.state != PendingState::Pending {
+    pub(crate) fn run(&self) {
+        let Some(mut write) = self.write.take() else {
             return;
-        }
-        self.state = PendingState::Used;
+        };
         // `consumed` belongs to the operation being settled here; the next one
         // starts from zero.
-        self.consumed = 0;
+        self.consumed.set(0);
 
-        match core::mem::replace(&mut self.future, WritableFuture::None) {
-            WritableFuture::Promise {
-                mut strong,
-                global,
-                context,
-            } => {
-                // A sink settles a write from its own completion (a write callback on
-                // Windows), not from a queued task: for the script that is writing.
-                let entered = global.bun_vm().enter_context(context);
-                Writable::fulfill_promise(
-                    core::mem::replace(&mut self.result, Writable::Done),
-                    strong.swap(),
-                    &global.js_thread(entered.context()),
-                )
-            }
-            WritableFuture::None => {}
-        }
+        let global = &*write.global;
+        // Settled from the sink's own completion, not from a queued task: for the script that is writing.
+        let _entered = global.bun_vm().enter_context(write.context);
+        let promise = write.promise.swap();
+        crate::dispatch::fold(match self.result.take() {
+            Some(Ok(written)) => promise.resolve(global, JSValue::from(written)),
+            Some(Err(err)) => promise.reject_with_async_stack(global, Ok(err.to_js(global))),
+            None => promise.resolve(global, JSValue::FALSE),
+        });
     }
 }
 
-impl Writable {
-    /// The write side of [`StreamResult::fulfill_promise`]: terminal in the
-    /// same way.
-    pub(crate) fn fulfill_promise(
-        result: Writable,
-        promise: &JSPromise,
-        cx: &bun_jsc::JsThread<'_>,
-    ) {
-        let settled = match result {
-            Writable::Err(err) => {
-                promise.reject_with_async_stack(cx.global(), Ok(err.to_js(cx.global())))
-            }
-            Writable::Done => promise.resolve(cx.global(), JSValue::FALSE),
-            other => promise.resolve(cx.global(), other.to_js(cx)),
-        };
-        crate::dispatch::fold(settled);
+impl Writable<'_> {
+    /// Maps `Pending` to `Owned(0)` for a native source, which only waits on `Backpressure`.
+    pub(crate) fn without_promise(self) -> Writable<'static> {
+        match self {
+            Writable::Pending(_) => Writable::Owned(0),
+            Writable::Err(err) => Writable::Err(err),
+            Writable::Done => Writable::Done,
+            Writable::Owned(len) => Writable::Owned(len),
+            Writable::Backpressure(len) => Writable::Backpressure(len),
+            Writable::OwnedAndDone(len) => Writable::OwnedAndDone(len),
+            Writable::Temporary(len) => Writable::Temporary(len),
+        }
     }
 
     pub fn to_js(self, cx: &bun_jsc::JsThread<'_>) -> JSValue {
@@ -349,11 +329,7 @@ impl Writable {
             // false == controller.close()
             // undefined == noop, but we probably won't send it
             Writable::Done => JSValue::TRUE,
-            Writable::Pending(pending) => {
-                // SAFETY: pending is a valid borrowed pointer per BORROW_PARAM
-                // classification; exclusive borrow scoped to the call.
-                unsafe { (*pending).promise(cx) }
-            }
+            Writable::Pending(pending) => pending.promise(cx),
         }
     }
 }
@@ -420,14 +396,6 @@ impl bun_event_loop::BoxedTask for PendingRead {
     fn context(&self) -> bun_event_loop::ContextId {
         bun_event_loop::ContextId::NONE
     }
-}
-
-#[repr(u8)]
-#[derive(Copy, Clone, Eq, PartialEq)]
-pub(crate) enum PendingState {
-    None,
-    Pending,
-    Used,
 }
 
 // ──────────────────────────────────────────────────────────────────────────
@@ -626,29 +594,6 @@ trait UpstreamSource {
     fn on_start(&self) {}
 }
 
-impl UpstreamSource for crate::webcore::ByteStream {
-    #[inline]
-    fn on_ready(&self) {
-        self.resume();
-    }
-    #[inline]
-    fn on_close(&self, err: Option<SysError>) {
-        self.cancel_from_sink(err);
-    }
-}
-
-impl UpstreamSource for crate::webcore::FileReader {
-    #[inline]
-    fn on_ready(&self) {
-        self.pull_into_sink();
-    }
-    #[inline]
-    fn on_close(&self, _err: Option<SysError>) {
-        self.unpipe_without_deref();
-        self.on_cancel();
-    }
-}
-
 impl UpstreamSource for crate::api::bun::subprocess::Subprocess<'static> {
     #[inline]
     fn on_close(&self, err: Option<SysError>) {
@@ -687,8 +632,8 @@ pub enum SourceHandle {
     None,
     /// The C++ controller cell of a JS-stream pump (`ReadableSinkController::assign_to_stream`).
     JSController(JSValue),
-    ByteStream(BackRef<crate::webcore::ByteStream>),
-    FileReader(BackRef<crate::webcore::FileReader>),
+    ByteStream(BackRef<crate::webcore::byte_stream::Source>),
+    FileReader(BackRef<crate::webcore::file_reader::Source>),
     /// The `'static` bound erases the `&JSGlobalObject` borrow carried in
     /// `Subprocess<'a>`; the pointed-at allocation outlives this handle.
     Subprocess(BackRef<crate::api::bun::subprocess::Subprocess<'static>>),
@@ -699,7 +644,7 @@ pub enum SourceHandle {
     /// `bun:internal-for-testing` only: `ready()` re-enters the stream's
     /// `on_cancel`, making consumed-during-`signal_drained` re-entrancy
     /// deterministic for tests.
-    TestingCancelOnDrain(BackRef<crate::webcore::ByteStream>),
+    TestingCancelOnDrain(BackRef<crate::webcore::byte_stream::Source>),
 }
 
 impl SourceHandle {
@@ -745,8 +690,11 @@ impl SourceHandle {
                 };
                 Self::close_js_controller(global, cpp, reason);
             }
-            SourceHandle::ByteStream(p) => p.on_close(err),
-            SourceHandle::FileReader(p) => p.on_close(err),
+            SourceHandle::ByteStream(p) => p.cancel_from_sink(err),
+            SourceHandle::FileReader(p) => {
+                p.unpipe_without_deref();
+                p.on_cancel();
+            }
             SourceHandle::Subprocess(p) => {
                 bun_removable_features::removable_body!(Spawn, Abort, { p.on_close(err) })
             }
@@ -820,8 +768,8 @@ impl SourceHandle {
                 }
                 crate::dispatch::fold(js::on_ready(cpp, global));
             }
-            SourceHandle::ByteStream(p) => p.on_ready(),
-            SourceHandle::FileReader(p) => p.on_ready(),
+            SourceHandle::ByteStream(p) => p.resume(),
+            SourceHandle::FileReader(p) => p.pull_into_sink(),
             SourceHandle::FetchResponseBody(p) => {
                 removable_body_behind_value!(HttpClient, { p.on_ready() })
             }
@@ -903,7 +851,7 @@ pub(crate) enum HTTPServerWritableState {
 /// runtime through `uws::AnyResponse`, so one instantiation serves HTTP/1.1,
 /// HTTP/2 and HTTP/3 alike.
 pub(crate) struct HTTPServerWritable<const SSL: bool> {
-    pub(crate) res: Option<uws::AnyResponse>,
+    pub(crate) res: Option<uws::StoredResponse>,
     pub(crate) buffer: Vec<u8>,
     /// `finalize` or `Drop` returns it to `ByteListPool`.
     pub(crate) pooled_buffer: ManuallyDrop<Option<Box<ByteListPoolNode>>>,
@@ -945,9 +893,6 @@ pub(crate) struct HTTPServerWritable<const SSL: bool> {
     /// `on_abort` ends those requests when the transport frees the stream.
     pub(crate) ended_response: bool,
 
-    pub(crate) on_first_write: Option<fn(Option<*mut c_void>)>,
-    pub ctx: Option<*mut c_void>,
-
     pub(crate) auto_flusher: AutoFlusher,
 }
 
@@ -955,8 +900,7 @@ impl<const SSL: bool> Drop for HTTPServerWritable<SSL> {
     fn drop(&mut self) {
         bun_core::scoped_log!(HTTPServerWritableLog, "drop()");
         // A `write()` that is still parked: not every teardown goes through `flush_promise`.
-        self.pending.result = Writable::Done;
-        self.pending.run();
+        self.pending.end();
         // Still checked out if `finalize` has not run (`assign_to_stream` failed).
         self.release_pooled_buffer();
         self.unregister_auto_flusher();
@@ -964,12 +908,7 @@ impl<const SSL: bool> Drop for HTTPServerWritable<SSL> {
 }
 
 impl<const SSL: bool> HTTPServerWritable<SSL> {
-    pub(crate) fn new(
-        res: uws::AnyResponse,
-        on_first_write: fn(Option<*mut c_void>),
-        ctx: *mut c_void,
-        global_this: &JSGlobalObject,
-    ) -> Self {
+    pub(crate) fn new(res: uws::StoredResponse, global_this: &JSGlobalObject) -> Self {
         Self {
             res: Some(res),
             buffer: Vec::<u8>::default(),
@@ -988,8 +927,6 @@ impl<const SSL: bool> HTTPServerWritable<SSL> {
             source_pending_pull: false,
             end_len: 0,
             ended_response: false,
-            on_first_write: Some(on_first_write),
-            ctx: Some(ctx),
             auto_flusher: AutoFlusher::default(),
         }
     }
@@ -1012,8 +949,8 @@ impl<const SSL: bool> HTTPServerWritable<SSL> {
 
 impl<const SSL: bool> HTTPServerWritable<SSL> {
     #[inline]
-    fn any_res(&self) -> Option<uws::AnyResponse> {
-        self.res
+    fn any_res(&self) -> Option<uws::AnyResponse<'_>> {
+        self.res.as_ref().map(uws::StoredResponse::get)
     }
 
     fn handle_wrote(&mut self, amount1: usize) {
@@ -1032,13 +969,6 @@ impl<const SSL: bool> HTTPServerWritable<SSL> {
             self.offset,
             self.buffer.len()
         );
-    }
-
-    fn handle_first_write_if_necessary(&mut self) {
-        if let Some(on_first_write) = self.on_first_write.take() {
-            let ctx = self.ctx.take();
-            on_first_write(ctx);
-        }
     }
 
     pub(crate) fn is_done(&self) -> bool {
@@ -1065,11 +995,13 @@ impl<const SSL: bool> HTTPServerWritable<SSL> {
         self.has_backpressure && self.end_len > 0
     }
 
-    /// uWS `end()`/`try_end()` just completed; `res` is still live here, so release the request-body pause too.
-    fn mark_response_ended(&mut self, res: uws::AnyResponse) {
+    /// uWS `end()`/`try_end()` just completed; the response is still live here, so release the request-body pause too.
+    fn mark_response_ended(&mut self) {
         self.has_backpressure = false;
         self.ended_response = true;
-        res.resume();
+        if let Some(res) = self.any_res() {
+            res.resume();
+        }
     }
 
     /// `len` bytes were accepted by `send`/`send_readable`. When uWS reports
@@ -1080,7 +1012,7 @@ impl<const SSL: bool> HTTPServerWritable<SSL> {
     /// `Backpressure` directly, so keep that variant for them. `on_writable`
     /// drains via `flush_promise()` → `pending.run()` and `source.ready()`.
     #[inline]
-    fn writable_result(&mut self, len: BlobSizeType) -> Writable {
+    fn writable_result(&mut self, len: BlobSizeType) -> Writable<'_> {
         if self.has_backpressure && !self.is_done() && !self.requested_end {
             self.source_pending_pull = true;
             if matches!(
@@ -1089,9 +1021,8 @@ impl<const SSL: bool> HTTPServerWritable<SSL> {
             ) {
                 return Writable::Backpressure(len);
             }
-            self.pending.consumed = len;
-            self.pending.result = Writable::Owned(len);
-            return Writable::Pending(core::ptr::from_mut(&mut self.pending));
+            self.pending.set_result(Ok(len));
+            return Writable::Pending(&self.pending);
         }
         Writable::Owned(len)
     }
@@ -1099,7 +1030,7 @@ impl<const SSL: bool> HTTPServerWritable<SSL> {
     fn send_without_auto_flusher(&mut self, buf: &[u8]) -> bool {
         debug_assert!(!self.is_done());
 
-        let Some(res) = self.any_res() else {
+        let Some(res) = self.res.as_ref().map(uws::StoredResponse::get) else {
             bun_core::scoped_log!(
                 HTTPServerWritableLog,
                 "send: {} bytes (backpressure: {})",
@@ -1108,17 +1039,11 @@ impl<const SSL: bool> HTTPServerWritable<SSL> {
             );
             return false;
         };
-        // `res` is held across `handleFirstWriteIfNecessary`, whose
-        // callback (RequestContext.renderMetadata) writes status/headers through
-        // the same uWS response. `AnyResponse` is `Copy` and dispatches to
-        // zero-sized opaque handles, so reusing `res` across the re-entrant
-        // `on_first_write` invocation cannot alias any Rust-visible memory.
 
         if self.requested_end && !res.state().is_http_write_called() {
-            self.handle_first_write_if_necessary();
             let success = res.try_end(buf, self.end_len, false);
             if success {
-                self.mark_response_ended(res);
+                self.mark_response_ended();
                 self.handle_wrote(self.end_len);
             } else if self.res.is_some() {
                 self.has_backpressure = true;
@@ -1133,7 +1058,6 @@ impl<const SSL: bool> HTTPServerWritable<SSL> {
         }
         // clean this so we know when its relevant or not
         self.end_len = 0;
-        self.handle_first_write_if_necessary();
         // uWS has no tryWrite(): write() always accepts the buffer (queuing the
         // unsent tail internally) and reports whether the socket is now backed
         // up. Track that so the JS writer can pause; the owning RequestContext
@@ -1141,7 +1065,7 @@ impl<const SSL: bool> HTTPServerWritable<SSL> {
         // `on_writable()` below.
         if self.requested_end {
             res.end(buf, false);
-            self.mark_response_ended(res);
+            self.mark_response_ended();
         } else {
             self.has_backpressure = matches!(res.write(buf), uws::WriteResult::Backpressure(_));
         }
@@ -1163,10 +1087,7 @@ impl<const SSL: bool> HTTPServerWritable<SSL> {
     /// `self.send(&self.readable_slice()[from..])` without laundering a slice
     /// of `self.buffer` through `from_raw_parts` to dodge the `&mut self`
     /// borrow. Mirrors `send_without_auto_flusher` but re-slices `self.buffer`
-    /// after each `&mut self` step; `unregister_auto_flusher` and the
-    /// `on_first_write` callback (RequestContext.renderMetadata) only touch
-    /// uWS response state, never `self.buffer`/`self.offset`, so the re-slice
-    /// observes the same bytes the laundered slice would have.
+    /// after each `&mut self` step.
     fn send_readable(&mut self, from: usize) -> bool {
         self.unregister_auto_flusher();
         self.send_readable_without_auto_flusher(from)
@@ -1176,7 +1097,7 @@ impl<const SSL: bool> HTTPServerWritable<SSL> {
         debug_assert!(!self.is_done());
         let base = self.offset as usize + from;
 
-        let Some(res) = self.any_res() else {
+        let Some(res) = self.res.as_ref().map(uws::StoredResponse::get) else {
             bun_core::scoped_log!(
                 HTTPServerWritableLog,
                 "send: {} bytes (backpressure: {})",
@@ -1185,18 +1106,15 @@ impl<const SSL: bool> HTTPServerWritable<SSL> {
             );
             return false;
         };
-        // `res` is `Copy` (raw uWS handle); see the note in
-        // `send_without_auto_flusher` re: holding it across `on_first_write`.
 
         // Over HTTP/1 the head can be out before the first byte of the body, and `try_end` continues either framing.
         let can_try_end = matches!(res, uws::AnyResponse::SSL(_) | uws::AnyResponse::TCP(_))
             || !res.state().is_http_write_called();
         if self.requested_end && can_try_end {
-            self.handle_first_write_if_necessary();
             let end_len = self.end_len;
             let success = res.try_end(&self.buffer[base..], end_len, false);
             if success {
-                self.mark_response_ended(res);
+                self.mark_response_ended();
                 self.handle_wrote(end_len);
             } else if self.res.is_some() {
                 self.has_backpressure = true;
@@ -1211,12 +1129,11 @@ impl<const SSL: bool> HTTPServerWritable<SSL> {
         }
         // clean this so we know when its relevant or not
         self.end_len = 0;
-        self.handle_first_write_if_necessary();
         let buf_len = self.buffer.len().saturating_sub(base);
         // See `send_without_auto_flusher`.
         if self.requested_end {
             res.end(&self.buffer[base..], false);
-            self.mark_response_ended(res);
+            self.mark_response_ended();
         } else {
             self.has_backpressure = matches!(
                 res.write(&self.buffer[base..]),
@@ -1461,7 +1378,7 @@ impl<const SSL: bool> HTTPServerWritable<SSL> {
         bun_sys::Result::Ok(self.park_pending_flush(cx.global()))
     }
 
-    pub(crate) fn write(&mut self, data: &StreamResult<'_>) -> Writable {
+    pub(crate) fn write(&mut self, data: &StreamResult<'_>) -> Writable<'_> {
         if self.is_done() || self.requested_end {
             return Writable::Owned(0);
         }
@@ -1501,7 +1418,7 @@ impl<const SSL: bool> HTTPServerWritable<SSL> {
         self.writable_result(len)
     }
 
-    pub(crate) fn write_latin1(&mut self, data: &StreamResult<'_>) -> Writable {
+    pub(crate) fn write_latin1(&mut self, data: &StreamResult<'_>) -> Writable<'_> {
         if self.is_done() || self.requested_end {
             return Writable::Owned(0);
         }
@@ -1559,7 +1476,7 @@ impl<const SSL: bool> HTTPServerWritable<SSL> {
         self.writable_result(len)
     }
 
-    pub(crate) fn write_utf16(&mut self, text: &[u16]) -> Writable {
+    pub(crate) fn write_utf16(&mut self, text: &[u16]) -> Writable<'_> {
         if self.is_done() || self.requested_end {
             return Writable::Owned(0);
         }
@@ -1645,7 +1562,7 @@ impl<const SSL: bool> HTTPServerWritable<SSL> {
             }
         } else if let Some(res) = self.any_res() {
             res.end(b"", false);
-            self.mark_response_ended(res);
+            self.mark_response_ended();
         }
 
         debug_assert!(self.ended_response);

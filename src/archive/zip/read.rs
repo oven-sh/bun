@@ -1,3 +1,4 @@
+use bun_sort::SortByNumber;
 use core::cmp::Reverse;
 use core::ops::Range;
 use core::sync::atomic::{AtomicUsize, Ordering};
@@ -8,22 +9,33 @@ use bun_collections::DynamicBitSet;
 use bun_collections::index_sort::try_sort_slice_unstable_by as sort_by;
 use bun_core::{slice_as_bytes, strings};
 use bun_paths::{MAX_PATH_BYTES, OSPath, OSPathChar, Path};
-use bun_sys::{E, Mode, S, Stat, Tag};
+use bun_sys::{Mode, S, Stat};
 use bun_threading::{Guarded, Mutex};
 use bun_zip::{
-    Archive, Checksum, Contents, Entry, EntryKind, Modified, Problem, Progress, Reader, Source,
-    decode_name, method,
+    Archive, Checksum, Contents, Decode, Encryption, Entry, EntryKind, Modified, Problem, Progress,
+    Reader, Source, decode_name, method,
 };
 
 use crate::Failure;
 use crate::crew::{Shift, Work, work_together};
 use crate::extract::{
-    DIRECTORY_LEN, DeferredSymlinks, Destination, Filter, Identity, destination_of, identity,
-    is_excluded, most_contents_of, path_for, selects, with_path,
+    DIRECTORY_LEN, DeferredSymlinks, Destination, Filter, Identity, MAX_DEPTH, destination_of,
+    folded, identity, is_excluded, most_contents_of, path_for, selects, with_path,
 };
-use crate::input::{Input, Result, View};
+use crate::input::{Input, Result, SharedBytes, View};
 
 const MIB: u64 = 1024 * 1024;
+
+#[derive(Default)]
+pub struct ReadOptions<'a> {
+    pub password: Option<SharedBytes>,
+    /// For the names that the archive does not have in Unicode
+    pub encoding: Option<Decode<'a>>,
+}
+
+fn reader_with(password: Option<&SharedBytes>) -> Reader<'_> {
+    Reader::new(password.map(|it| (**it).as_ref()))
+}
 
 fn gathered<T>(items: impl ExactSizeIterator<Item = T>) -> Result<Vec<T>> {
     let mut all = Vec::new();
@@ -54,7 +66,7 @@ impl ByHash {
 
     /// For each hash its numbers, in order.
     fn sorted(&mut self) -> impl Iterator<Item = impl ExactSizeIterator<Item = usize>> {
-        self.0.sort_unstable();
+        self.0.sort_numbers();
         let alike = self.0.chunk_by(|a, b| a >> 64 == b >> 64);
         alike.map(|alike| alike.iter().map(|&it| it as usize))
     }
@@ -76,7 +88,7 @@ struct Target {
     path: Range<usize>,
     perm: Option<Mode>,
     modified: Option<i64>,
-    /// The same for paths that differ in case at most, and in their order.
+    /// The same for paths that are [`folded`] to the same, and in their order.
     first_alike: usize,
     /// In `Extraction::lanes`, of which a directory has a few.
     lane: u8,
@@ -106,13 +118,15 @@ enum Claimant {
     Directory,
     /// It is extracted somewhere else, but not by those who pass over the extra fields.
     Renamed,
+    /// Nor by those who do not know the encoding either.
+    Undecoded,
     /// Nor by those who take one of the names in the local header.
     Respelled(usize),
 }
 
 impl Claimant {
     /// With one for each of [`Entry::local_names`].
-    const COUNT: usize = 5;
+    const COUNT: usize = 6;
 
     /// Sorts like `(index, self)`.
     fn number(self, index: usize) -> usize {
@@ -121,7 +135,8 @@ impl Claimant {
                 Self::FileOrSymlink => 0,
                 Self::Directory => 1,
                 Self::Renamed => 2,
-                Self::Respelled(nth) => 3 + nth,
+                Self::Undecoded => 3,
+                Self::Respelled(nth) => 4 + nth,
             }
     }
 
@@ -130,9 +145,31 @@ impl Claimant {
             0 => Self::FileOrSymlink,
             1 => Self::Directory,
             2 => Self::Renamed,
-            by => Self::Respelled(by - 3),
+            3 => Self::Undecoded,
+            by => Self::Respelled(by - 4),
         };
         (by, number / Self::COUNT)
+    }
+
+    /// What those go by, as it is stored and in UTF-8
+    #[optimize(size)]
+    fn names_of<'a>(
+        self,
+        entry: &Entry<'a>,
+        encoding: Option<Decode<'_>>,
+    ) -> Result<(&'a [u8], Cow<'a, [u8]>)> {
+        let central = entry.header.raw_name();
+        let (raw_name, lacks_encoding) = match self {
+            Self::FileOrSymlink | Self::Directory => return Ok((central, entry.header.name()?)),
+            Self::Renamed => (central, entry.header.lacks_encoding_of(central)),
+            Self::Undecoded => (central, false),
+            Self::Respelled(nth) => (
+                entry.local_names()[nth],
+                nth == 0 && entry.lacks_local_encoding(),
+            ),
+        };
+        let name = decode_for_others(raw_name, encoding.filter(|_| lacks_encoding))?;
+        Ok((raw_name, name.into()))
     }
 }
 
@@ -143,6 +180,7 @@ fn settle_shared_paths(
     archive: &Archive,
     mut claims: ByHash,
     is_picked: &mut DynamicBitSet,
+    encoding: Option<Decode<'_>>,
 ) -> Result<()> {
     for alike in claims.sorted().filter(|it| it.len() > 1) {
         let mut entries = Vec::new();
@@ -151,11 +189,7 @@ fn settle_shared_paths(
             let Some(entry) = archive.entry(index) else {
                 continue;
             };
-            let name = match by {
-                Claimant::Renamed => decode_for_others(entry.header.raw_name())?.into(),
-                Claimant::Respelled(nth) => decode_for_others(entry.local_names()[nth])?.into(),
-                _ => entry.header.name()?,
-            };
+            let (_, name) = by.names_of(&entry, encoding)?;
             entries.push((destination_of(&name, false)?, by, index, entry));
         }
         sort_by(&mut entries, |a, b| (&a.0, a.1, a.2).cmp(&(&b.0, b.1, b.2)))?;
@@ -168,10 +202,8 @@ fn settle_shared_paths(
             // To those who go by the local headers, the place can be free.
             let mut is_free = true;
             for (here, .., entry) in files {
-                let local = entry.local_names()[0];
-                is_free = is_free
-                    && !local.is_empty()
-                    && destination_of(&decode_for_others(local)?, false)? != *here;
+                let (local, name) = Claimant::Respelled(0).names_of(entry, encoding)?;
+                is_free = is_free && !local.is_empty() && destination_of(&name, false)? != *here;
             }
             let others = || (others.iter()).filter(|it| !is_free || it.1 != Claimant::Respelled(0));
             let make_way = others().all(|it| it.1 == Claimant::Directory)
@@ -197,9 +229,16 @@ fn turns_back(name: &[u8]) -> bool {
         && (names.skip_while(|it| matches!(*it, b"." | b".."))).any(|it| it == b"..")
 }
 
-/// To those who do not take a backslash for half of a character.
+/// To those who know the encoding, or else do not take a backslash for half of a character.
 #[optimize(size)]
-fn decode_for_others(raw_name: &[u8]) -> Result<Vec<u8>> {
+fn decode_for_others(raw_name: &[u8], encoding: Option<Decode<'_>>) -> Result<Vec<u8>> {
+    if let Some(decode) = encoding {
+        let mut decoded = Vec::new();
+        match decode(raw_name, &mut decoded) {
+            Err(Problem::OtherEncoding) => {}
+            result => return Ok(result.map(|()| decoded)?),
+        }
+    }
     let slashed = gathered(
         raw_name
             .iter()
@@ -238,19 +277,23 @@ fn may_select(filter: Filter<'_>, name: &[u8]) -> Result<bool> {
     Ok(false)
 }
 
-/// Where those extract `entry` who go by `raw_name`, if that is not `destination`.
+/// Unless that leads to `destination`.
 #[optimize(size)]
-fn other_destination(
-    entry: &Entry<'_>,
-    raw_name: &[u8],
+fn claim_for_others(
+    claims: &mut ByHash,
+    (entry, index): (&Entry<'_>, usize),
+    by: Claimant,
     destination: Option<&[u8]>,
-) -> Result<Option<Vec<u8>>> {
+    encoding: Option<Decode<'_>>,
+) -> Result<()> {
+    let (raw_name, name) = by.names_of(entry, encoding)?;
     if turns_back(raw_name) {
         return Err(entry.error(Problem::NameTurnsBack).into());
     }
-    let is_directory = entry.kind() == EntryKind::Directory;
-    let other = destination_of(&decode_for_others(raw_name)?, is_directory)?;
-    Ok(other.filter(|other| Some(&**other) != destination))
+    match destination_of(&name, entry.kind() == EntryKind::Directory)? {
+        Some(other) if Some(&*other) != destination => claim(claims, &other, index, by),
+        _ => Ok(()),
+    }
 }
 
 fn claim(claims: &mut ByHash, destination: &[u8], index: usize, by: Claimant) -> Result<()> {
@@ -266,6 +309,7 @@ fn place_of(
     entry: &Entry<'_>,
     index: usize,
     filter: Option<Filter<'_>>,
+    encoding: Option<Decode<'_>>,
     claims: &mut ByHash,
 ) -> Result<Option<(Vec<u8>, bool)>> {
     let (name, raw_name) = (entry.header.name()?, entry.header.raw_name());
@@ -290,7 +334,8 @@ fn place_of(
         return match filter {
             Some(filter)
                 if !may_select(filter, &name)?
-                    && !may_select(filter, &decode_for_others(raw_name)?)? =>
+                    && !may_select(filter, &Claimant::Renamed.names_of(entry, encoding)?.1)?
+                    && !may_select(filter, &Claimant::Undecoded.names_of(entry, encoding)?.1)? =>
             {
                 Ok(None)
             }
@@ -302,10 +347,13 @@ fn place_of(
         true => Some(Vec::new()),
         false => destination_of(&name, is_directory)?,
     };
-    if *name != *raw_name
-        && let Some(other) = other_destination(entry, raw_name, destination.as_deref())?
-    {
-        claim(claims, &other, index, Claimant::Renamed)?;
+    if *name != *raw_name {
+        let (entry, destination) = ((entry, index), destination.as_deref());
+        claim_for_others(claims, entry, Claimant::Renamed, destination, encoding)?;
+        // Otherwise, the bytes are those of no name in Unicode.
+        if encoding.is_some() && strings::is_valid_utf8(raw_name) {
+            claim_for_others(claims, entry, Claimant::Undecoded, destination, encoding)?;
+        }
     }
     let Some(destination) = destination else {
         return Ok(None);
@@ -320,15 +368,18 @@ fn place_of(
 }
 
 #[inline(never)]
-fn claim_for_local_names(archive: &Archive, claims: &mut ByHash) -> Result<()> {
+fn claim_for_local_names(
+    archive: &Archive,
+    encoding: Option<Decode<'_>>,
+    claims: &mut ByHash,
+) -> Result<()> {
     for (index, entry) in archive.entries().enumerate() {
         let names = entry.local_names().into_iter().enumerate();
-        for (nth, name) in names.filter(|(_, name)| !name.is_empty()) {
+        for (nth, _) in names.filter(|(_, name)| !name.is_empty()) {
             let is_directory = entry.kind() == EntryKind::Directory;
             let destination = destination_of(&entry.header.name()?, is_directory)?;
-            if let Some(other) = other_destination(&entry, name, destination.as_deref())? {
-                claim(claims, &other, index, Claimant::Respelled(nth))?;
-            }
+            let (by, destination) = (Claimant::Respelled(nth), destination.as_deref());
+            claim_for_others(claims, (&entry, index), by, destination, encoding)?;
         }
     }
     Ok(())
@@ -336,19 +387,44 @@ fn claim_for_local_names(archive: &Archive, claims: &mut ByHash) -> Result<()> {
 
 #[inline(never)]
 fn contents_of(entry: &Entry<'_>) -> Result<(Contents, EntryKind)> {
+    let kind = entry.kind();
+    let contents = match kind {
+        EntryKind::Directory => entry.contents(),
+        _ => entry.contents_to_decrypt(),
+    };
     let contents = Contents {
         // There is nobody to count on the size.
         size_step: entry.size_step() * u64::from(entry.size() > PIECE_LEN as u64),
-        ..entry.contents().map_err(|problem| entry.error(problem))?
+        ..contents.map_err(|problem| entry.error(problem))?
     };
     if !entry.has_one_type() {
         return Err(entry.error(Problem::AmbiguousType).into());
     }
-    let kind = entry.kind();
     if kind != EntryKind::Directory {
         contents.check().map_err(|problem| entry.error(problem))?;
     }
     Ok((contents, kind))
+}
+
+/// A slip of the finger should come up as that, and before anything is written.
+#[inline(never)]
+#[optimize(size)]
+fn try_password(
+    archive: &Archive,
+    input: View<'_>,
+    chosen: &[Chosen],
+    password: Option<&SharedBytes>,
+) -> Result<()> {
+    let encrypted = chosen.iter().filter(|it| it.contents.encryption.is_some());
+    // The traditional kind checks one byte.
+    for entry in encrypted.take(3) {
+        let checked = reader_with(password).check_password(&input, &entry.contents);
+        checked.map_err(|error| with_name(error, archive, entry.index))?;
+        if let Some(Encryption::Aes { .. }) = entry.contents.encryption {
+            break;
+        }
+    }
+    Ok(())
 }
 
 /// Fails for all that can be told from the headers, before anything is decompressed. `pick` gets the destination. The directories that are not selected come second.
@@ -358,13 +434,19 @@ fn choose(
     archive: &mut Archive,
     input: View<'_>,
     filter: Option<Filter<'_>>,
+    options: &ReadOptions<'_>,
     pick: &mut dyn FnMut(&Entry<'_>, Vec<u8>) -> Result<Option<Target>>,
 ) -> Result<(Vec<Chosen>, Vec<Target>)> {
+    let encoding = options.encoding;
+    if let Some(decode) = encoding {
+        archive.decode_names(decode)?;
+    }
     let (mut picked, mut claims, mut total) = (Vec::new(), ByHash::default(), 0u64);
     let mut passed_over = Vec::new();
     let mut is_picked = DynamicBitSet::init_empty(archive.entry_count())?;
     for (index, entry) in archive.entries().enumerate() {
-        let Some((destination, is_selected)) = place_of(&entry, index, filter, &mut claims)? else {
+        let place = place_of(&entry, index, filter, encoding, &mut claims)?;
+        let Some((destination, is_selected)) = place else {
             continue;
         };
         if !is_selected {
@@ -383,8 +465,8 @@ fn choose(
         }
     }
     archive.locate(&input, &|index| is_picked.is_set(index))?;
-    claim_for_local_names(archive, &mut claims)?;
-    settle_shared_paths(archive, claims, &mut is_picked)?;
+    claim_for_local_names(archive, encoding, &mut claims)?;
+    settle_shared_paths(archive, claims, &mut is_picked, encoding)?;
 
     let limit = most_contents_of(input.size());
     let mut chosen = Vec::new();
@@ -408,10 +490,11 @@ fn choose(
     if !(chosen.iter()).all(|it| matches!(it.contents.method, method::STORE | method::DEFLATE)) {
         chosen.iter_mut().for_each(|it| it.contents.size_step = 0);
     }
-    match total <= limit {
-        true => Ok((chosen, passed_over)),
-        false => Err(Problem::ContentsTooLarge(limit).into()),
+    if total > limit {
+        return Err(Problem::ContentsTooLarge(limit).into());
     }
+    try_password(archive, input, &chosen, options.password.as_ref())?;
+    Ok((chosen, passed_over))
 }
 
 #[optimize(size)]
@@ -424,6 +507,7 @@ fn with_name(error: Failure, archive: &Archive, index: usize) -> Failure {
 
 struct Queue {
     input: Input,
+    password: Option<SharedBytes>,
     files: Vec<Chosen>,
     /// Of `files`. One thread takes all of it, in order.
     batches: Vec<Range<usize>>,
@@ -435,7 +519,7 @@ struct Queue {
 
 impl Queue {
     #[optimize(size)]
-    fn new(input: Input, files: Vec<Chosen>) -> Result<Self> {
+    fn new(input: Input, password: Option<SharedBytes>, files: Vec<Chosen>) -> Result<Self> {
         const FULL_BATCH: u64 = 256 * 1024;
         /// What any file weighs, in bytes.
         const OVERHEAD: u64 = FULL_BATCH / 16;
@@ -456,12 +540,17 @@ impl Queue {
         })?;
         Ok(Self {
             input,
+            password,
             files,
             batches: gathered(weighed.into_iter().map(|(_, batch)| batch))?,
             next_batch: AtomicUsize::new(0),
             first_failure: AtomicUsize::new(usize::MAX),
             failure: Guarded::init(None),
         })
+    }
+
+    fn reader(&self) -> Reader<'_> {
+        reader_with(self.password.as_ref())
     }
 
     fn helpers(&self) -> usize {
@@ -513,15 +602,21 @@ impl Extraction {
         &self,
         file: &Chosen,
         path: &OSPath,
-        reader: &mut Reader,
+        reader: &mut Reader<'_>,
         buffer: &mut Vec<u8>,
     ) -> Result<()> {
         let input = self.queue.input.view();
-        let mut read = |buffer: &mut Vec<u8>| {
+        let read = |reader: &mut Reader<'_>, buffer: &mut Vec<u8>| {
             buffer.clear();
             reader.read(&input, buffer, PIECE_LEN)
         };
-        let mut progress = read(buffer)?;
+        let mut progress = read(reader, buffer)?;
+        // Only the end tells for sure that it is the right password.
+        if progress == Progress::More && file.contents.encryption.is_some() && self.disk.has(path) {
+            while read(reader, buffer)? == Progress::More {}
+            reader.start(file.contents, Checksum::Verify)?;
+            progress = read(reader, buffer)?;
+        }
         let turn = self.lanes[usize::from(file.with.lane)].lock_guard();
         let output = (self.disk.create_file(path, file.with.perm)).map_err(Failure::Write)?;
         drop(turn);
@@ -532,7 +627,7 @@ impl Extraction {
             if progress == Progress::Done {
                 break Ok(());
             }
-            match read(buffer) {
+            match read(reader, buffer) {
                 Ok(next) => progress = next,
                 Err(err) => break Err(err),
             }
@@ -546,7 +641,8 @@ impl Extraction {
 impl Work for Extraction {
     #[optimize(size)]
     fn run(&self, shift: &Shift<'_>) {
-        let (mut reader, mut buffer, mut path) = (Reader::default(), Vec::new(), OSPath::new());
+        let (mut reader, mut buffer) = (self.queue.reader(), Vec::new());
+        let mut path = OSPath::new();
         self.queue.work_off(shift, &mut |at| {
             let file = &self.queue.files[at];
             path.set(file.with.path_in(&self.paths));
@@ -620,44 +716,17 @@ fn follow_symlinks(
     Ok(has_followed)
 }
 
-/// Sorted. Fails if the file system has made one file of entries with different paths, which it does not leave there.
+/// Sorted
 #[optimize(size)]
-fn identities(
-    files: &[Chosen],
-    paths: &[OSPathChar],
-    disk: &Destination,
-) -> Result<Vec<(Identity, usize)>> {
+fn identities(files: &[Chosen], paths: &[OSPathChar], disk: &Destination) -> Result<Vec<Identity>> {
     let (mut all, mut path) = (Vec::new(), OSPath::new());
     all.try_reserve_exact(files.len())?;
-    for (at, file) in files.iter().enumerate() {
+    for file in files {
         path.set(file.with.path_in(paths));
-        all.extend(disk.identity_of(&path).map(|identity| (identity, at)));
+        all.extend(disk.identity_of(&path));
     }
-    sort_by_key(&mut all, |&(identity, at)| (identity, files[at].index))?;
-    let mut first_failure: Option<&Chosen> = None;
-    for &[(identity, first), (next_identity, next)] in all.array_windows() {
-        let (first, next) = (files[first].with.path_in(paths), &files[next]);
-        if identity != next_identity || first == next.with.path_in(paths) {
-            continue;
-        }
-        // Somebody else can have replaced one, and the other can have got its number.
-        let mut is_still = |it| {
-            path.set(it);
-            disk.identity_of(&path) == Some(identity)
-        };
-        if is_still(first) && is_still(next.with.path_in(paths)) {
-            let _ = disk.remove_file(&path);
-            first_failure = first_failure
-                .filter(|it| it.index < next.index)
-                .or(Some(next));
-        }
-    }
-    let Some(file) = first_failure else {
-        return Ok(all);
-    };
-    path.set(file.with.path_in(paths));
-    let taken = bun_sys::Error::from_code(E::EEXIST, Tag::open);
-    Err(Failure::Write(with_path(&taken, &path)))
+    sort_by(&mut all, Ord::cmp)?;
+    Ok(all)
 }
 
 /// Those of `directories` that have one of `taken` in them, outer ones first.
@@ -686,6 +755,65 @@ fn on_the_way<'a>(
     Ok(directories)
 }
 
+/// Those with more than ASCII in them, in whatever folder: the way to one can lead through symlinks.
+struct Names {
+    /// Sorted
+    hashes: Vec<u64>,
+    /// Whether any is stored in another encoding
+    are_mixed: bool,
+}
+
+impl Names {
+    #[optimize(size)]
+    fn of(archive: &Archive) -> Result<Self> {
+        let (mut hashes, mut are_mixed) = (Vec::new(), false);
+        for Entry { header, .. } in archive.entries() {
+            let (stored, path) = (header.raw_name(), header.name()?);
+            are_mixed |= !stored.is_ascii() && *path != *stored;
+            for name in strings::tokenize_any(&path, b"/\\").filter(|it| !it.is_ascii()) {
+                hashes.try_reserve(1)?;
+                hashes.push(hash(name));
+            }
+        }
+        hashes.sort_numbers();
+        Ok(Self { hashes, are_mixed })
+    }
+
+    /// For a target that can be UTF-8 as well as what it is `decoded` from
+    #[optimize(size)]
+    fn speak_for(&self, target: &[u8], decoded: &[u8]) -> bool {
+        let is_known = |name: &&[u8]| self.hashes.binary_search(&hash(name)).is_ok();
+        let [known, others] =
+            [target, decoded].map(|it| strings::split(it, b"/").filter(is_known).count());
+        known >= others && (known > 0 || !self.are_mixed)
+    }
+}
+
+/// Name by name, each of which need not be in `encoding`
+#[optimize(size)]
+fn decode_target(target: &[u8], encoding: Option<Decode<'_>>) -> Result<Vec<u8>> {
+    // Where there are symlinks, a backslash is no slash. `decode_name` goes by whether there is one.
+    let mut with_slash = Path::from(target);
+    with_slash.extend_from_slice(b"/");
+    let usual = decode_name(&with_slash)?;
+    let (mut decoded, mut other) = (Vec::new(), Vec::new());
+    for (stored, usual) in strings::split(target, b"/").zip(strings::split(&usual, b"/")) {
+        other.clear();
+        let name = match encoding.filter(|_| !stored.is_ascii()) {
+            Some(decode) => match decode(stored, &mut other) {
+                Err(Problem::OtherEncoding) => usual,
+                result => result.map(|()| &*other)?,
+            },
+            None => usual,
+        };
+        decoded.try_reserve(name.len() + 1)?;
+        decoded.extend_from_slice(name);
+        decoded.push(b'/');
+    }
+    decoded.pop();
+    Ok(decoded)
+}
+
 /// Returns how many files, directories and symlinks there are now. With `to_ms`, they have the times of their entries.
 #[optimize(size)]
 pub fn extract(
@@ -693,6 +821,7 @@ pub fn extract(
     root: &[u8],
     filter: Option<Filter<'_>>,
     to_ms: Option<&dyn Fn(Modified) -> i64>,
+    options: ReadOptions<'_>,
 ) -> Result<u32> {
     let mut archive = Archive::open(&input.view())?;
     let mut paths: Vec<OSPathChar> = Vec::new();
@@ -715,7 +844,7 @@ pub fn extract(
         paths.extend_from_slice(&path);
         Ok(Some(Target::new(start..paths.len(), perm)))
     };
-    let (mut chosen, mut others) = choose(&mut archive, input.view(), filter, &mut pick)?;
+    let (mut chosen, mut others) = choose(&mut archive, input.view(), filter, &options, &mut pick)?;
     if let Some(to_ms) = to_ms {
         for Chosen { index, with, .. } in &mut chosen {
             with.modified = archive.entry(*index).map(|it| to_ms(it.modified()));
@@ -739,13 +868,15 @@ pub fn extract(
     let file_count = chosen.partition_point(|it| it.kind == EntryKind::File);
     let mut path = OSPath::new();
 
-    let (mut symlinks, mut reader, mut target) =
-        (DeferredSymlinks::default(), Reader::default(), Vec::new());
+    let (mut symlinks, mut target) = (DeferredSymlinks::default(), Vec::new());
+    let mut reader = reader_with(options.password.as_ref());
+    let mut names = None;
     for link in (chosen[count..].iter()).filter(|it| it.contents.size < MAX_PATH_BYTES as u64) {
         target.clear();
         let read = reader.read_all(&input.view(), link.contents, Checksum::Verify, &mut target);
         read.map_err(|error| with_name(error, &archive, link.index))?;
-        let in_header = (archive.entry(link.index)).and_then(|it| it.link_target());
+        let entry = archive.entry(link.index);
+        let in_header = entry.and_then(|it| it.link_target());
         if in_header.is_some_and(|it| !target.is_empty() && it != target) {
             return Err(with_name(
                 Problem::AmbiguousType.into(),
@@ -753,9 +884,26 @@ pub fn extract(
                 link.index,
             ));
         }
-        let target = in_header.unwrap_or(&target);
+        let mut target = Cow::Borrowed(in_header.unwrap_or(&target));
+        if cfg!(unix)
+            && entry.is_some_and(|it| it.header.lacks_encoding_of(&target))
+            && strings::count_char(&target, b'/') < MAX_DEPTH
+        {
+            let decoded = decode_target(&target, options.encoding)?;
+            // A symlink whose own name is ASCII has no reason to be flagged.
+            let is_utf8 = *decoded != *target && strings::is_valid_utf8(&target) && {
+                let names = match &names {
+                    Some(names) => names,
+                    None => names.insert(Names::of(&archive)?),
+                };
+                names.speak_for(&target, &decoded)
+            };
+            if !is_utf8 {
+                target = decoded.into();
+            }
+        }
         path.set(link.with.path_in(&paths));
-        symlinks.add(&path, target, link.with.modified, filter)?;
+        symlinks.add(&path, &target, link.with.modified, filter)?;
     }
 
     let taken = chosen[..count].iter().map(|it| it.with.path_in(&paths));
@@ -793,14 +941,15 @@ pub fn extract(
             .wrapping_add(at / 16 % 3) as u8;
     }
     let spellings = gathered(files.iter().map(|file| {
-        bun_wyhash::hash_ascii_lowercase(0, slice_as_bytes(file.with.path_in(&paths)))
+        path.set(file.with.path_in(&paths));
+        hash(&folded(&Path::from(&path).into_portable()))
     }))?;
     for (file, first) in files.iter_mut().zip(first_of_each(&spellings)?) {
         file.with.first_alike = first;
     }
     sort_by_key(&mut files, |file| (file.with.first_alike, file.index))?;
 
-    let queue = Queue::new(input, files)?;
+    let queue = Queue::new(input, options.password, files)?;
     let helpers = queue.helpers();
     let extraction = Extraction {
         queue,
@@ -811,12 +960,12 @@ pub fn extract(
     let Extraction {
         queue, paths, disk, ..
     } = work_together(extraction, helpers);
-    let extracted = match disk.has_made_way() || symlinks.may_replace(&disk) {
-        true => identities(&queue.files, &paths, &disk),
-        false => Ok(Vec::new()),
+    let files = queue.finish(&archive)?;
+    let extracted = match symlinks.may_replace(&disk) {
+        true => identities(&files, &paths, &disk)?,
+        false => Vec::new(),
     };
-    let extracted = queue.finish(&archive).and(extracted)?;
-    let is_extracted = |identity| (extracted.binary_search_by_key(&identity, |it| it.0)).is_ok();
+    let is_extracted = |identity| extracted.binary_search(&identity).is_ok();
     let is_kept = |stat: &Stat| match S::ISLNK(stat.st_mode as _) {
         true => has_followed,
         false => identity(stat).is_none_or(is_extracted),
@@ -843,7 +992,7 @@ struct Reading {
 impl Work for Reading {
     #[optimize(size)]
     fn run(&self, shift: &Shift<'_>) {
-        let (mut reader, input) = (Reader::default(), self.queue.input.view());
+        let (mut reader, input) = (self.queue.reader(), self.queue.input.view());
         self.queue.work_off(shift, &mut |at| {
             let (contents, mut data) = (self.queue.files[at].contents, Vec::new());
             reader.read_all(&input, contents, Checksum::Verify, &mut data)?;
@@ -855,7 +1004,11 @@ impl Work for Reading {
 
 /// Only regular files, each named by its [`destination_of`].
 #[optimize(size)]
-pub fn read_files(input: Input, filter: Option<Filter<'_>>) -> Result<Vec<ReadFile>> {
+pub fn read_files(
+    input: Input,
+    filter: Option<Filter<'_>>,
+    options: ReadOptions<'_>,
+) -> Result<Vec<ReadFile>> {
     let mut archive = Archive::open(&input.view())?;
     let mut names = Vec::new();
     let mut pick = |entry: &Entry<'_>, destination: Vec<u8>| {
@@ -866,10 +1019,10 @@ pub fn read_files(input: Input, filter: Option<Filter<'_>>) -> Result<Vec<ReadFi
         names.push(destination);
         Ok(Some(Target::new(names.len() - 1..names.len(), None)))
     };
-    let (mut files, _) = choose(&mut archive, input.view(), filter, &mut pick)?;
+    let (mut files, _) = choose(&mut archive, input.view(), filter, &options, &mut pick)?;
     files.retain(|it| it.kind == EntryKind::File);
     let data = gathered(files.iter().map(|_| OnceLock::new()))?;
-    let queue = Queue::new(input, files)?;
+    let queue = Queue::new(input, options.password, files)?;
     let helpers = queue.helpers();
     let Reading { queue, data } = work_together(Reading { queue, data }, helpers);
     let (files, mut read) = (queue.finish(&archive)?, Vec::new());

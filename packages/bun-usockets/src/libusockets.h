@@ -34,7 +34,7 @@
 #endif
 
 #if !defined(LIBUS_ASAN)
-#include "mimalloc.h"
+#include "bun_malloc.h"
 #ifndef us_calloc
 #define us_calloc mi_calloc
 #endif
@@ -184,6 +184,7 @@ struct us_udp_packet_buffer_t;
  * SSL_CTX` / `typedef struct ssl_st SSL`. */
 struct ssl_ctx_st;
 struct ssl_st;
+struct x509_st;
 
 /* Public interface for UDP sockets */
 
@@ -428,7 +429,9 @@ int us_ssl_sni_refused(const struct ssl_st *ssl);
 /* For a server-side SSL, before its handshake starts. us_dispatch_alpn_offer then runs before BoringSSL picks the
  * cipher, the certificate and the session: ahead of the server name resolvers on TLS 1.3, after them on TLS 1.2. */
 void us_ssl_on_alpn_offer(struct ssl_st *ssl);
-/* node:tls setKeyCert() on a server: gives this connection `ctx`'s certificate, key and CAs, with `sid_ctx` as its session
+/* The local certificate, borrowed: of several, the one the handshake selected, like OpenSSL's SSL_get_certificate. */
+struct x509_st *us_ssl_get_certificate(struct ssl_st *ssl);
+/* node:tls setKeyCert() on a server: gives this connection `ctx`'s certificates, keys and CAs, with `sid_ctx` as its session
  * id context. A context that SNI selects later replaces them. Returns 0 if `ctx` has no certificate. */
 int us_ssl_set_key_cert(struct ssl_st *ssl, struct ssl_ctx_st *ctx, const unsigned char *sid_ctx, size_t sid_ctx_length);
 
@@ -689,6 +692,8 @@ int us_socket_ssl_close_waits_for_spill(us_socket_r s) nonnull_fn_decl;
 struct us_socket_t *us_socket_close(us_socket_r s, int code, void *reason) __attribute__((nonnull(1)));
 /* Closes before it returns. A TLS socket first sends what the kernel takes now: its unsent ciphertext, then close_notify. */
 struct us_socket_t *us_socket_close_now(us_socket_r s) nonnull_fn_decl;
+/* Linux sends a FIN and resets once that is acknowledged, which leaves no TIME_WAIT. Skips the FIN where it would queue behind unsent bytes, and on other systems. */
+struct us_socket_t *us_socket_close_fin_then_reset(us_socket_r s) nonnull_fn_decl;
 /* How long a socket whose owner let go waits for its peer: to answer the FIN, or over TLS to take the unsent ciphertext and then to answer the close_notify. */
 #define LIBUS_LINGER_SECONDS 10
 /* How much input us_socket_close_lingering drops. Past it the socket stops reading, so the peer's send blocks and it turns to what it hasn't read yet. */

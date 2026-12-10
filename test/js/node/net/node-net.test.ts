@@ -5379,6 +5379,47 @@ it("runs a queued write's callback and the 'drain' after it in the async context
   expect(seen).toEqual(["drain write", "callback write"]);
 });
 
+// Windows reports the socket as writable first, so the retry of the write is what meets the reset.
+it.concurrent.skipIf(!isLinux && !isWindows).each([false, true])(
+  "a peer reset behind its FIN, with a write in flight and no 'error' listener, closes the socket quietly (allowHalfOpen: %p)",
+  async allowHalfOpen => {
+    await using proc = Bun.spawn({
+      cmd: [
+        bunExe(),
+        "-e",
+        `
+        const net = require("node:net");
+        const events = [];
+        process.on("uncaughtException", err => events.push("uncaught " + err.message));
+        const server = net.createServer({ allowHalfOpen: ${allowHalfOpen} }, socket => {
+          socket.on("end", () => (events.push("end"), client.resetAndDestroy()));
+          socket.on("close", () => {
+            console.log(events.join(", "));
+            process.exit(0);
+          });
+          const chunk = Buffer.alloc(1 << 20);
+          const pump = () => {
+            while (socket.write(chunk)) {}
+          };
+          socket.on("drain", pump).resume();
+          pump();
+          client.end();
+        });
+        let client;
+        server.listen(0, "127.0.0.1", () => {
+          client = net.connect({ port: server.address().port, host: "127.0.0.1", allowHalfOpen: true }).pause();
+        });
+        `,
+      ],
+      env: bunEnv,
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    expect({ stdout, stderr, exitCode }).toEqual({ stdout: "end\n", stderr: "", exitCode: 0 });
+  },
+);
+
 it.each(["accepted", "client"] as const)(
   "closes a half-open %s socket with no 'error' listener when the peer resets",
   async side => {
@@ -5833,6 +5874,23 @@ describe.concurrent.skipIf(!isWindows)("named pipes", () => {
     expect(() => range(16).forEach(() => fds.push(fs.openSync(pipe.name, "r+")))).not.toThrow();
   });
 
+  it.each<[string, (socket: Socket, log: (err?: NodeJS.ErrnoException) => void) => void, string[]]>([
+    ["write() and destroy()", socket => (socket.write("x"), void socket.destroy()), []],
+    ["end(chunk, callback)", (socket, log) => void socket.end("x", log), ["EPIPE", "EPIPE"]],
+  ])("%s in the tick in which the peer closed", async (_, act, expected) => {
+    const accepted = Promise.withResolvers<Socket>();
+    using pipe = await startPipeServer(accepted.resolve);
+    const fd = fs.openSync(pipe.name, "r+");
+    const socket = await accepted.promise;
+    const codes: unknown[] = [];
+    const log = (err?: NodeJS.ErrnoException) => void codes.push(err?.code);
+    const closed = new Promise(resolve => socket.on("error", log).on("close", resolve));
+    fs.closeSync(fd);
+    act(socket, log);
+    await closed;
+    expect(codes).toEqual(expected);
+  });
+
   it("accepts connection bursts from several processes", async () => {
     using pipe = await startPipeServer(echo);
     const burstScript = `
@@ -6160,7 +6218,7 @@ describe.concurrent.skipIf(!isWindows)("named pipes", () => {
       const script = `
         const timeout = Number(process.env.BUN_DEBUG_TEST_PIPE_CONNECT_TIMEOUT_MS);
         const occupy = path => (createPipe(PIPE_ACCESS_DUPLEX, 0, path), require("fs").openSync(path, "r+"));
-        const report = async (label, failed, start = performance.now()) => {
+        const report = async (label, start, failed) => {
           await failed;
           console.log(label, performance.now() - start >= timeout);
         };
@@ -6169,12 +6227,13 @@ describe.concurrent.skipIf(!isWindows)("named pipes", () => {
         // The start times are the input, so each step has to let time pass.
         const earlyFailed = once(net.connect(name), "error");
         await Bun.sleep(timeout / 5);
-        const early = report("early, since an instance was free", earlyFailed);
+        const early = report("early, since an instance was free", performance.now(), earlyFailed);
         occupy(name);
         await Bun.sleep(timeout / 5);
-        const late = report("late", once(net.connect(name), "error"));
+        const late = report("late", performance.now(), once(net.connect(name), "error"));
         await Bun.sleep(timeout / 5);
-        await Promise.all([early, late, report("other pipe", once(net.connect(name + "-other"), "error"))]);
+        const other = report("other pipe", performance.now(), once(net.connect(name + "-other"), "error"));
+        await Promise.all([early, late, other]);
       `;
       const env = { ...bunEnv, BUN_DEBUG_TEST_PIPE_CONNECT_TIMEOUT_MS: "1000" };
       expect(await runWithEnv(env, prelude + script, pipeName())).toEqual(

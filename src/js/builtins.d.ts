@@ -188,7 +188,7 @@ declare var $alwaysInline;
 
 interface ReadableStream<R = any> extends _ReadableStream<R> {
   /** The native source behind a Bun-created stream: `undefined` when there is none, `-1` once it is detached. */
-  $bunNativePtr: TODO | undefined;
+  readonly $bunNativePtr: TODO | undefined;
 }
 
 declare var ReadableStream: {
@@ -371,7 +371,6 @@ declare const $asyncContext: InternalFieldObject<[import("./node/async_hooks").F
 // We define our intrinsics in ./BunBuiltinNames.h. Some of those are globals.
 
 declare var $_events: TODO;
-declare function $addAbortAlgorithmToSignal(signal: AbortSignal, algorithm: () => void): TODO;
 declare function $autoAllocateChunkSize(): TODO;
 declare function $basename(): TODO;
 declare function $body(): TODO;
@@ -410,7 +409,6 @@ declare function $hostname(): TODO;
 declare function $ignoreBOM(): TODO;
 declare function $importer(): TODO;
 declare function $internalRequire(id: string, parent: JSCommonJSModule, requireMap: RequireMap): TODO;
-declare function $isAbortSignal(signal: unknown): signal is AbortSignal;
 declare function $isAbsolute(): TODO;
 declare function $join(): TODO;
 declare function $main(): TODO;
@@ -424,7 +422,6 @@ declare function $port(): TODO;
 declare function $pull(): TODO;
 declare function $read(): TODO;
 declare function $readable(): TODO;
-declare function $removeAbortAlgorithmFromSignal(signal: AbortSignal, algorithmIdentifier: number): TODO;
 declare function $redirect(): TODO;
 declare function $relative(): TODO;
 declare function $require(): TODO;

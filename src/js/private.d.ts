@@ -25,27 +25,6 @@ declare module "bun" {
         foundRows?: boolean;
         transform?: any;
       };
-
-    /**
-     * Represents the result of the `parseOptions()` function in the sqlite path
-     */
-    type DefinedSQLiteOptions = Define<Bun.SQL.SQLiteOptions> & {
-      filename: string;
-      transform?: import("internal/sql/shared").Transform;
-    };
-
-    /**
-     * Represents the result of the `parseOptions()` function in the postgres, mysql or mariadb path
-     */
-    type DefinedPostgresOrMySQLOptions = Define<Bun.SQL.PostgresOrMySQLOptions, "max" | "prepare"> & {
-      sslMode: import("internal/sql/options").SSLMode;
-      channelBinding: ChannelBinding;
-      foundRows: boolean;
-      query: string;
-      transform?: import("internal/sql/shared").Transform;
-    };
-
-    type DefinedOptions = DefinedSQLiteOptions | DefinedPostgresOrMySQLOptions;
   }
 }
 
@@ -438,7 +417,7 @@ declare var TextEncoder: {
 
 // Host classes under their public names: the built-ins table binds a native class to the path of its type.
 
-// src/jsc/bindings/webcore/JSEventTarget.cpp
+// src/jsc/webcore/EventTarget.rs
 interface EventTarget {
   addEventListener<E>(
     type: string,
@@ -457,7 +436,7 @@ declare var EventTarget: {
   prototype: EventTarget;
 };
 
-// src/jsc/bindings/webcore/JSAbortSignal.cpp
+// src/jsc/webcore/AbortSignal.rs
 interface AbortSignal extends EventTarget {
   readonly aborted: boolean;
   readonly reason: unknown;
@@ -473,7 +452,7 @@ declare var AbortSignal: {
   any(signals: Iterable<AbortSignal>): AbortSignal;
 };
 
-// src/jsc/bindings/webcore/JSAbortController.cpp
+// src/jsc/webcore/AbortController.rs
 interface AbortController {
   readonly signal: AbortSignal;
   abort(reason?: unknown): void;
@@ -612,7 +591,7 @@ declare var ReadableStreamDefaultReader: {
   new <R = any>(stream: ReadableStream<R>): ReadableStreamDefaultReader<R>;
 };
 
-// src/jsc/bindings/webcore/JSMessagePort.cpp
+// src/jsc/webcore/MessagePort.rs
 interface MessagePort extends EventTarget {
   postMessage(message: unknown, transfer?: Iterable<object> | { transfer?: Iterable<object> }): void;
   start(): void;
@@ -632,7 +611,7 @@ declare var MessagePort: {
   new (): MessagePort;
 };
 
-// src/jsc/bindings/webcore/JSMessageChannel.cpp
+// src/jsc/webcore/MessageChannel.rs
 interface MessageChannel {
   readonly port1: MessagePort;
   readonly port2: MessagePort;
@@ -642,7 +621,7 @@ declare var MessageChannel: {
   new (): MessageChannel;
 };
 
-// src/jsc/bindings/webcore/JSWebSocket.cpp
+// src/runtime/webcore/WebSocket.rs
 interface WebSocket extends EventTarget {
   readonly url: string;
   readonly readyState: number;
@@ -2413,6 +2392,19 @@ declare namespace $Node {
       autoHeaderBits: number,
       keepAliveTimeoutSecs: number,
     ): number | undefined;
+    /** `writeHeadAndWrite` where the arguments are the usual ones. `undefined`: nothing was written. */
+    writeFirstChunk(
+      statusCode: number,
+      statusMessage: string | undefined,
+      headers: string[],
+      chunk: HttpChunk | null | undefined,
+      encoding: string | null | undefined,
+      strictContentLength: number | undefined,
+      autoHeaderBits: number,
+      keepAliveTimeoutSecs: number,
+    ): number | undefined;
+    /** `end()` behind a body that has been written whole. `undefined`: nothing was done. */
+    endWrittenBody(strictContentLength: number | undefined): number | undefined;
     /** `NodeHTTPBodyReadState` */
     readonly hasBody: number;
     /** `event` is a `NodeHTTPResponseAbortEvent`. */
@@ -2434,7 +2426,7 @@ declare namespace $Node {
   /** The native class `NodeHTTPServerSocket` (src/jsc/bindings/node/JSNodeHTTPServerSocket.cpp): one connection. */
   interface NodeHTTPServerSocket {
     /** With the socket: the connection is open, and it's the socket's from here on. */
-    onclose: ((left?: HttpServerSocket) => void) | undefined;
+    onclose: ((left?: HttpServerSocket, head?: Buffer) => void) | undefined;
     duplex: HttpServerSocket | null;
     readonly closed: boolean;
     readonly response: NodeHTTPResponse | null;
@@ -2463,7 +2455,7 @@ declare namespace $Node {
     _idleTimeout: number;
   }
 
-  /** What `Bun.serve()` returns: the native classes `HTTPServer`, `HTTPSServer`, `DebugHTTPServer`, `DebugHTTPSServer`. */
+  /** What `Bun.serve()` returns: the native classes `HTTPServer` and `HTTPSServer`. */
   interface NativeHTTPServer {
     readonly address: SocketAddressInfo | string | null;
     readonly hostname: string | undefined;
@@ -2589,7 +2581,7 @@ declare module "node:string_decoder" {
 }
 // #endregion node:http
 
-// src/jsc/bindings/webcore/JSPerformance*.cpp.
+// src/jsc/webcore/Performance*.rs
 interface PerformanceEntry {
   readonly name: string;
   readonly entryType: string;
@@ -2693,7 +2685,7 @@ declare namespace $Bindgen {
   }
 }
 
-// src/jsc/bindings/webcore/JSWorker.cpp
+// src/jsc/webcore/Worker.rs
 interface Worker extends EventTarget {
   readonly threadId: number;
   postMessage(message: unknown, transfer?: Iterable<object> | { transfer?: Iterable<object> }): void;

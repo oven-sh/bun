@@ -71,8 +71,8 @@ const optionsTaken = wordsOfTable(
   "};",
 );
 const wordsOfAllocatorTaken = wordsOfTable(
-  "scripts/build/deps/mimalloc.ts",
-  "const namesReadFromLockedEnvironment = [",
+  "src/malloc/options.rs",
+  "const ALLOWED_IN_LOCKED_ENVIRONMENT: &[&str] = &[",
   "];",
 );
 const namesNeverRead = wordsOfTable("src/bun_core/util.rs", "pub fn is_never_read(", "\n    ];");

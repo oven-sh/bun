@@ -23,7 +23,6 @@ members = [
   "src/resolver",
   "src/safety",
   "src/aot",
-  "src/aot/absent",
   "src/aot/builtins",
   "src/aot/interface",
   "src/sema",
@@ -68,7 +67,7 @@ members = [
   "src/event_loop",
   "src/executable",
   "src/exe_format",
-  "src/sort_by_number",
+  "src/sort",
   "src/trim",
   "src/trim/removable_features",
   "src/highway",
@@ -113,7 +112,7 @@ members = [
   "src/ptr",
   "src/boringssl",
   "src/bun_alloc",
-  "src/mimalloc_sys",
+  "src/malloc",
   "src/semver_jsc",
   "src/standalone_graph",
   "src/uws",
@@ -188,6 +187,10 @@ panic = "abort"
 # (rustc ignores it); Darwin's `"unpacked"` is the `.o`-is-the-debuginfo mode
 # `dsymutil` already expects.
 split-debuginfo = "unpacked"
+
+# Everything allocates. Its assertions stay on.
+[profile.dev.package.bun_malloc]
+opt-level = 2
 
 # Release with debuginfo retained for `perf record` / flamegraphs. Same opt
 # level as release; binary is large but profilable.
@@ -384,6 +387,8 @@ libc = "0.2"
 rustix = { version = "0.38", default-features = false, features = ["std", "fs", "event", "process", "net"] }
 bitflags = "2"
 thiserror = "2"
+# `rustc-hash`, except that hashing bytes is a call.
+rustc-hash = { package = "bun_hash", path = "src/hash" }
 smallvec = "1"
 itoa = "1"
 encoding_rs = "0.8.35"
@@ -409,7 +414,6 @@ bun_paths = { path = "src/paths" }
 bun_resolver = { path = "src/resolver" }
 bun_safety = { path = "src/safety" }
 bun_aot = { path = "src/aot" }
-bun_aot_absent = { path = "src/aot/absent" }
 bun_aot_builtins = { path = "src/aot/builtins" }
 bun_aot_interface = { path = "src/aot/interface" }
 bun_builtin_sources = { path = "src/builtin_sources" }
@@ -453,7 +457,7 @@ bun_dns_client = { path = "src/dns/client" }
 bun_dotenv = { path = "src/dotenv" }
 bun_event_loop = { path = "src/event_loop" }
 bun_exe_format = { path = "src/exe_format" }
-bun_sort_by_number = { path = "src/sort_by_number" }
+bun_sort = { path = "src/sort" }
 bun_trim = { path = "src/trim" }
 bun_removable_features = { path = "src/trim/removable_features" }
 bun_highway = { path = "src/highway" }
@@ -493,7 +497,7 @@ bun_jsc_macros = { path = "src/jsc_macros" }
 bun_ptr = { path = "src/ptr" }
 bun_boringssl = { path = "src/boringssl" }
 bun_alloc = { path = "src/bun_alloc" }
-bun_mimalloc_sys = { path = "src/mimalloc_sys" }
+bun_malloc = { path = "src/malloc" }
 bun_semver_jsc = { path = "src/semver_jsc" }
 bun_standalone_graph = { path = "src/standalone_graph" }
 bun_uws = { path = "src/uws" }

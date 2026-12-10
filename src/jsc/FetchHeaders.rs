@@ -1,15 +1,14 @@
-use core::ffi::c_void;
-
 use crate::webcore_types::BodyFacts;
 use crate::{JSGlobalObject, JSValue, JsResult, WrapperGuard, host_fn};
 use bun_core::ffi::FfiSlice;
 use bun_core::{EncodedSlice, String as BunString, StringPointer};
 use bun_http_types::ETag::{HeaderEntryColumns as _, Headers};
-use bun_uws::ResponseKind;
+use bun_uws::{AnyResponse, ErasedResponse, ResponseKind};
 
 bun_opaque::opaque_handle! {
     /// Opaque C++ `WebCore::FetchHeaders` handle (ref-counted on the C++ side; see `HeadersRef`).
     pub struct FetchHeaders;
+    pub struct RawHeadersInit;
 }
 
 // `FetchHeaders`/`JSGlobalObject` are opaque `UnsafeCell`-backed ZST
@@ -48,8 +47,7 @@ unsafe extern "C" {
         values: FfiSlice<'_, StringPointer>,
         buf: FfiSlice<'_>,
     ) -> HeadersRef;
-    // safe: `arg1` is an opaque handle to a C++-owned uWS HttpRequest, never dereferenced here.
-    safe fn WebCore__FetchHeaders__createFromUWS(arg1: *mut c_void) -> HeadersRef;
+    safe fn WebCore__FetchHeaders__createFromUWS(arg1: &bun_uws::Request) -> HeadersRef;
     fn WebCore__FetchHeaders__deref(arg0: *mut FetchHeaders);
     safe fn WebCore__FetchHeaders__fastGet_(arg0: &FetchHeaders, arg1: u8, arg2: &mut EncodedSlice);
     safe fn WebCore__FetchHeaders__fastHas_(arg0: &FetchHeaders, arg1: u8) -> bool;
@@ -64,25 +62,34 @@ unsafe extern "C" {
     );
     safe fn WebCore__FetchHeaders__isEmpty(arg0: &FetchHeaders) -> bool;
     safe fn WebCore__FetchHeaders__toJS(arg0: &FetchHeaders, arg1: &JSGlobalObject) -> JSValue;
-    // safe: `FetchHeaders` is an opaque ZST handle (`&` ≡ non-null `*mut`);
-    // `arg2` is an opaque handle to a C++-owned uWS response (never dereferenced
-    // as Rust data).
-    safe fn WebCore__FetchHeaders__toUWSResponse(
+    safe fn WebCore__FetchHeaders__toUWSResponse<'r>(
         arg0: &FetchHeaders,
-        kind: ResponseKind,
-        arg2: *mut c_void,
+        kind: ResponseKind<'r>,
+        arg2: ErasedResponse<'r>,
     );
-    safe fn WebCore__FetchHeaders__toUWSResponseForWebSocketUpgrade(
+    safe fn WebCore__FetchHeaders__toUWSResponseForWebSocketUpgrade<'r>(
         arg0: &FetchHeaders,
-        ssl: bool,
-        arg1: *mut c_void,
+        kind: ResponseKind<'r>,
+        arg1: ErasedResponse<'r>,
     );
-    safe fn WebCore__FetchHeaders__createFromH3(arg0: *mut c_void) -> HeadersRef;
+    safe fn WebCore__FetchHeaders__createFromH3(arg0: &bun_uws::H3::Request) -> HeadersRef;
 
     safe fn WebCore__FetchHeaders__createFromJS(
         arg0: &JSGlobalObject,
         arg1: JSValue,
     ) -> Option<HeadersRef>;
+
+    safe fn WebCore__FetchHeaders__createFromInit(
+        global: &JSGlobalObject,
+        init: HeadersInit,
+    ) -> Option<HeadersRef>;
+    safe fn WebCore__HeadersInit__fromJS(
+        global: &JSGlobalObject,
+        value: JSValue,
+    ) -> Option<HeadersInit>;
+    safe fn WebCore__HeadersInit__copyOf(headers: &FetchHeaders) -> HeadersInit;
+    fn WebCore__HeadersInit__delete(init: *mut RawHeadersInit);
+    safe fn WebCore__isValidHTTPHeaderValue(value: &BunString) -> bool;
 
     safe fn WebCore__FetchHeaders__put(
         this: &mut FetchHeaders,
@@ -95,6 +102,25 @@ unsafe extern "C" {
 bun_opaque::owned_handle! {
     /// Owns one ref on a `WebCore::FetchHeaders`. Not `Clone`: `clone_this()` makes a deep copy.
     pub HeadersRef(FetchHeaders) => #[inline] WebCore__FetchHeaders__deref;
+    /// Names and values that have been read from script and are yet to be validated.
+    pub HeadersInit(RawHeadersInit) => WebCore__HeadersInit__delete;
+}
+
+impl HeadersInit {
+    /// `(sequence<sequence<ByteString>> or record<ByteString, ByteString>)` of WebIDL.
+    pub fn from_js(global: &JSGlobalObject, value: JSValue) -> JsResult<Self> {
+        crate::call_null_is_throw(global, || WebCore__HeadersInit__fromJS(global, value))
+    }
+
+    /// The names keep their case.
+    pub fn copy_of(headers: &FetchHeaders) -> Self {
+        WebCore__HeadersInit__copyOf(headers)
+    }
+}
+
+/// <https://fetch.spec.whatwg.org/#header-value>
+pub fn is_valid_header_value(value: &BunString) -> bool {
+    WebCore__isValidHTTPHeaderValue(value)
 }
 
 impl core::ops::DerefMut for HeadersRef {
@@ -121,11 +147,17 @@ impl HeadersRef {
         })
     }
 
-    pub fn create_from_uws(uws_request: *mut c_void) -> Self {
+    pub fn create_from_init(global: &JSGlobalObject, init: HeadersInit) -> JsResult<Self> {
+        crate::call_null_is_throw(global, || {
+            WebCore__FetchHeaders__createFromInit(global, init)
+        })
+    }
+
+    pub fn create_from_uws(uws_request: &bun_uws::Request) -> Self {
         WebCore__FetchHeaders__createFromUWS(uws_request)
     }
 
-    pub fn create_from_h3(h3_request: *mut c_void) -> Self {
+    pub fn create_from_h3(h3_request: &bun_uws::H3::Request) -> Self {
         WebCore__FetchHeaders__createFromH3(h3_request)
     }
 
@@ -160,13 +192,15 @@ impl FetchHeaders {
         WebCore__FetchHeaders__isEmpty(self)
     }
 
-    pub fn to_uws_response(&self, kind: ResponseKind, uws_response: *mut c_void) {
-        WebCore__FetchHeaders__toUWSResponse(self, kind, uws_response)
+    pub fn to_uws_response(&self, res: AnyResponse) {
+        res.with_erased(|kind, res| WebCore__FetchHeaders__toUWSResponse(self, kind, res))
     }
 
     /// For the 101 response of an HTTP/1 WebSocket upgrade. Skips headers that `upgrade()` writes.
-    pub fn to_uws_response_for_websocket_upgrade(&self, ssl: bool, uws_response: *mut c_void) {
-        WebCore__FetchHeaders__toUWSResponseForWebSocketUpgrade(self, ssl, uws_response)
+    pub fn to_uws_response_for_websocket_upgrade(&self, res: AnyResponse) {
+        res.with_erased(|kind, res| {
+            WebCore__FetchHeaders__toUWSResponseForWebSocketUpgrade(self, kind, res)
+        })
     }
 
     /// `value`'s tag carries its encoding, and a `WTFStringImpl`-tagged value

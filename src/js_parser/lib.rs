@@ -51,6 +51,8 @@ pub mod Macro {
     pub struct MacroContext<'a> {
         /// A `bun_bundler::Transpiler`, which this crate cannot name.
         transpiler: *mut (),
+        /// Where the resolver of `transpiler` reports to while it looks for the macro.
+        pub resolver_log: &'a bun_ast::Log,
         /// A structured clone, for every call.
         pub last_argument: Option<&'a [u8]>,
     }
@@ -62,7 +64,7 @@ pub mod Macro {
             arena: &bun_alloc::Arena,
             import_record_path: &[u8],
             source_dir: &[u8],
-            log: &mut bun_ast::Log,
+            log: &bun_ast::Log,
             source: &bun_ast::Source,
             import_range: bun_ast::Range,
             caller: bun_ast::Expr,
@@ -74,9 +76,14 @@ pub mod Macro {
         /// # Safety
         /// `transpiler` is a `bun_bundler::Transpiler` that is live for `'a`, and nothing else
         /// uses its resolver, or writes to its options, at the time the parser calls a macro.
-        pub unsafe fn new(transpiler: *mut (), last_argument: Option<&'a [u8]>) -> Self {
+        pub unsafe fn new(
+            transpiler: *mut (),
+            resolver_log: &'a bun_ast::Log,
+            last_argument: Option<&'a [u8]>,
+        ) -> Self {
             Self {
                 transpiler,
+                resolver_log,
                 last_argument,
             }
         }
@@ -89,10 +96,10 @@ pub mod Macro {
         #[inline]
         pub(crate) fn call(
             self,
-            arena: &'a bun_alloc::Arena,
+            arena: &bun_alloc::Arena,
             import_record_path: &[u8],
             source_dir: &[u8],
-            log: &mut bun_ast::Log,
+            log: &bun_ast::Log,
             source: &bun_ast::Source,
             import_range: bun_ast::Range,
             caller: bun_ast::Expr,
@@ -143,9 +150,7 @@ pub enum AlreadyBundled {
 }
 
 /// `impl EqlParser for P` — moved out of `bun_ast::expr` (next to `P`).
-impl<'a, const IS_TS: bool, const SCAN: bool> bun_ast::expr::EqlParser
-    for crate::p::P<'a, IS_TS, SCAN>
-{
+impl<'a, const IS_TS: bool> bun_ast::expr::EqlParser for crate::p::P<'a, '_, IS_TS> {
     #[inline]
     fn arena(&self) -> &bun_alloc::Arena {
         self.arena
@@ -168,6 +173,7 @@ pub mod defines_table;
 pub mod defines {
     use bun_collections::{StringArrayHashMap, StringHashMap};
     use bun_core::strings;
+    use bun_sort::SharedSort;
 
     use bun_ast::E;
     use bun_ast::StoreRef;
@@ -510,9 +516,9 @@ pub mod defines {
             if defines.is_empty() && env_defines.is_empty() && drop.is_empty() {
                 return None;
             }
-            defines.sort_unstable();
-            env_defines.sort_unstable();
-            drop.sort_unstable();
+            defines.shared_sort();
+            env_defines.shared_sort();
+            drop.shared_sort();
             drop.dedup();
 
             let mut hasher = bun_wyhash::Wyhash::init(0);
@@ -613,6 +619,7 @@ pub mod renamer {
     use bun_ast::scope::Scope;
     use bun_ast::symbol::{INVALID_NESTED_SCOPE_SLOT, SlotNamespace, Symbol};
     use bun_collections::VecExt;
+    use bun_sort::SortByNumber;
 
     pub(crate) fn assign_nested_scope_slots(
         _arena: &bun_alloc::Arena,
@@ -635,8 +642,7 @@ pub mod renamer {
             symbols[ref_.inner_index() as usize].nested_scope_slot = VALID_SLOT;
         }
 
-        for child in module_scope.children.slice() {
-            // `StoreRef<Scope>: Deref<Target = Scope>` — safe arena-backed deref.
+        for child in module_scope.children() {
             slot_counts.union_max(assign_nested_scope_slots_helper(
                 &mut sorted_members,
                 child,
@@ -673,7 +679,7 @@ pub mod renamer {
             for member in scope.members.values() {
                 sorted_members.push(member.ref_.inner_index());
             }
-            sorted_members.sort_unstable();
+            sorted_members.sort_numbers();
 
             // Assign slots for this scope's symbols. Only do this if the slot is
             // not already assigned. Nested scopes have copies of symbols from parent
@@ -707,8 +713,7 @@ pub mod renamer {
 
         // Assign slots for the symbols of child scopes
         let mut slot_counts = slot;
-        for child in scope.children.slice() {
-            // `StoreRef<Scope>: Deref<Target = Scope>` — safe arena-backed deref.
+        for child in scope.children() {
             slot_counts.union_max(assign_nested_scope_slots_helper(
                 sorted_members,
                 child,

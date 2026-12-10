@@ -6,7 +6,7 @@ import { bunEnv, bunExe, isLinux, tempDir, tls } from "harness";
 import { AsyncLocalStorage } from "node:async_hooks";
 import net from "node:net";
 import nodeTls from "node:tls";
-import { promisify } from "node:util";
+import { inspect, promisify } from "node:util";
 import zlib from "node:zlib";
 import { join } from "path";
 import { Lifetimes } from "./module-graph-lifetimes";
@@ -670,6 +670,32 @@ describe.concurrent("ModuleGraph: what a graph opens is the graph's", () => {
       dialed: "pending",
       bound: "pending",
       lateClients: 0,
+    });
+  });
+
+  test("native functions call the host back in the turn in which it disposes the graph that it waited for", async () => {
+    const graph = new Bun.ModuleGraph();
+    await graph.run(() => fs.promises.readFile(import.meta.path));
+    graph.dispose();
+
+    let isThenCalled = false;
+    const target = new EventTarget();
+    target.addEventListener("a", () => ({ then: () => (isThenCalled = true) }));
+    target.dispatchEvent(new Event("a"));
+    const buffer = new ArrayBuffer(1);
+    structuredClone(buffer, { transfer: new Set([buffer]) as any });
+    const channel = new BroadcastChannel("module-graph-io");
+    channel.close();
+    expect({
+      isThenCalled,
+      byteLength: buffer.byteLength,
+      mark: inspect(new (PerformanceMark as any)("m", { startTime: 1 }), { breakLength: Infinity }),
+      channel: inspect(channel),
+    }).toEqual({
+      isThenCalled: true,
+      byteLength: 0,
+      mark: "PerformanceMark { name: 'm', entryType: 'mark', startTime: 1, duration: 0, detail: null }",
+      channel: "BroadcastChannel { name: 'module-graph-io', active: false }",
     });
   });
 

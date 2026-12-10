@@ -102,6 +102,12 @@ pub(crate) fn is_node_builtin(str: &[u8]) -> bool {
     bun_resolve_builtins::Alias::has(str, bun_ast::Target::Node, Default::default())
 }
 
+/// Whether `--external` names `specifier`, which `init_external_modules` adds the modules of Node.js to.
+pub fn is_marked_external(external: &ExternalModules, specifier: &[u8]) -> bool {
+    let package = external.package_of(specifier);
+    external.matches_pattern(specifier) || package.is_some_and(|it| !is_node_builtin(it))
+}
+
 pub(crate) const DEFAULT_WILDCARD_PATTERNS: &[(&[u8], &[u8])] = &[
     (b"/bun:", b""),
     // (b"/src:", b""),
@@ -124,7 +130,7 @@ fn default_wildcard_patterns() -> Vec<WildcardPattern> {
 pub(crate) fn init_external_modules(
     cwd: &[u8],
     externals: &[&[u8]],
-    log: &mut bun_ast::Log,
+    log: &bun_ast::Log,
     target: Target,
 ) -> ExternalModules {
     let mut result = ExternalModules {
@@ -672,10 +678,12 @@ impl ESMConditions {
         let mut require_condition_map = ConditionsMap::default();
         let mut style_condition_map = ConditionsMap::default();
 
-        let addon_extra = if allow_addons { 1 } else { 0 };
-        default_condition_amp.reserve(defaults.len() + 2 + addon_extra + conditions.len());
-        import_condition_map.reserve(defaults.len() + 2 + addon_extra + conditions.len());
-        require_condition_map.reserve(defaults.len() + 2 + addon_extra + conditions.len());
+        // "module-sync" goes with "node": the file is an ES module that `require()` can load.
+        let module_sync = defaults.contains(&b"node".as_slice());
+        let extra = usize::from(allow_addons) + usize::from(module_sync);
+        default_condition_amp.reserve(defaults.len() + 2 + extra + conditions.len());
+        import_condition_map.reserve(defaults.len() + 2 + extra + conditions.len());
+        require_condition_map.reserve(defaults.len() + 2 + extra + conditions.len());
         style_condition_map.reserve(defaults.len() + 2 + conditions.len());
 
         import_condition_map.insert(b"import".as_slice(), ());
@@ -693,6 +701,12 @@ impl ESMConditions {
             import_condition_map.insert(*default, ());
             require_condition_map.insert(*default, ());
             style_condition_map.insert(*default, ());
+        }
+
+        if module_sync {
+            default_condition_amp.insert(b"module-sync".as_slice(), ());
+            import_condition_map.insert(b"module-sync".as_slice(), ());
+            require_condition_map.insert(b"module-sync".as_slice(), ());
         }
 
         if allow_addons {
@@ -752,7 +766,7 @@ pub(crate) mod default_user_defines {
 }
 
 pub(crate) fn defines_from_transform_options(
-    log: &mut bun_ast::Log,
+    log: &bun_ast::Log,
     // PERF: borrowed, not owned — the caller (`load_defines`) holds
     // `transform_options` behind an `Arc`, so taking the `StringMap` by value
     // forced a full deep clone of the `--define` map *every* VM init even though
@@ -1134,11 +1148,31 @@ pub struct TypeChecked<'a, 'i> {
     /// The path, the text and the loader of each JavaScript, TypeScript and JSON file of the
     /// bundle, which the type checker takes instead of reading the file again.
     pub sources: &'i mut dyn Iterator<Item = (&'a [u8], &'a [u8], Loader)>,
+    /// `output_dir`
+    pub outdir: &'a [u8],
+    /// `None`: nothing is bundled.
+    pub root_dir: Option<&'a [u8]>,
+    /// Whether a module specifier stays an import. `None`: only types are imported, and no option names it.
+    pub is_external: &'i (dyn Fn(&[u8]) -> Option<bool> + Sync),
+    /// For the check to fill, if it emits declaration files.
+    pub declared_exports: &'i mut Vec<DeclaredExports>,
+}
+
+/// The values that `import` gets from the declaration file of an entry point. The linker names them in its output
+/// where the entry point's own exports are only known at run time.
+pub struct DeclaredExports {
+    /// One of `TypeChecked::entry_points`.
+    pub entry_point: Box<[u8]>,
+    pub names: Vec<Box<[u8]>>,
+    /// Their uses are inlined, so they can be values without code.
+    pub const_enums: Vec<Box<[u8]>>,
+    /// `export default`, which can be a type.
+    pub has_default_member: bool,
 }
 
 /// `BundleOptions::type_check`. Errors are added to `log`, or reported in another way. Returns
 /// whether the build goes on.
-pub type TypeCheck = fn(checked: TypeChecked<'_, '_>, log: &mut bun_ast::Log) -> bool;
+pub type TypeCheck = fn(checked: TypeChecked<'_, '_>, log: &bun_ast::Log) -> bool;
 
 /// BundleOptions is effectively webpack + babel
 pub struct BundleOptions<'a> {
@@ -1187,12 +1221,6 @@ pub struct BundleOptions<'a> {
     pub(crate) tsconfig_override: Option<Box<[u8]>>,
     pub target: Target,
     pub(crate) main_fields: Box<[Box<[u8]>]>,
-    /// TODO: remove this in favor accessing bundler.log
-    /// raw `*mut` (not `&'a mut`) — the same `*Log` is aliased
-    /// into `Transpiler.log` / `Resolver.log` / `Linker.log`. A stored
-    /// `&'a mut` here would assert uniqueness for `'a` and make every access
-    /// through those sibling raw pointers UB under stacked borrows.
-    pub log: *mut bun_ast::Log,
     pub(crate) external: ExternalModules,
     pub allow_unresolved: AllowUnresolved,
     pub entry_points: Box<[Box<[u8]>]>,
@@ -1216,6 +1244,8 @@ pub struct BundleOptions<'a> {
     /// pointer-clone instead of a deep clone of the (large) struct —
     /// workers never mutate it.
     pub transform_options: std::sync::Arc<api::TransformOptions>,
+    /// `None` if `transform_options` are the command's arguments.
+    pub cli_args: Option<std::sync::Arc<api::TransformOptions>>,
     pub(crate) polyfill_node_globals: bool,
     pub transform_only: bool,
     pub load_tsconfig_json: bool,
@@ -1448,7 +1478,6 @@ impl<'a> BundleOptions<'a> {
             tsconfig_override: self.tsconfig_override.clone(),
             target: self.target,
             main_fields: self.main_fields.clone(),
-            log: self.log,
             external: self.external.clone(),
             allow_unresolved: self.allow_unresolved.clone(),
             entry_points: self.entry_points.clone(),
@@ -1464,6 +1493,7 @@ impl<'a> BundleOptions<'a> {
             defines_loaded: self.defines_loaded,
             env: self.env.clone(),
             transform_options: std::sync::Arc::clone(&self.transform_options),
+            cli_args: self.cli_args.clone(),
             polyfill_node_globals: self.polyfill_node_globals,
             transform_only: self.transform_only,
             load_tsconfig_json: self.load_tsconfig_json,
@@ -1533,37 +1563,6 @@ impl<'a> BundleOptions<'a> {
         }
     }
 
-    /// Shared-borrow the per-Transpiler `Log`.
-    ///
-    /// SAFETY: `self.log` is non-null: `Transpiler::init` validates
-    /// the pointer via `NonNull::new(log).expect(..)` before storing it and
-    /// before calling `from_api`.
-    /// The pointee is the caller-owned arena `Log` which outlives `self`. The
-    /// same allocation is aliased into `Transpiler.log` / `Resolver.log` /
-    /// `Linker.log` as raw `*mut`; a `&` here is sound so long as no caller
-    /// holds a live `&mut Log` from one of those aliases concurrently.
-    #[inline]
-    pub(crate) fn log(&self) -> &bun_ast::Log {
-        // SAFETY: `self.log` is non-null after `from_api` and the caller-owned
-        // arena `Log` it points to outlives `self`; see method doc.
-        unsafe { &*self.log }
-    }
-
-    /// Reborrow the per-Transpiler `Log` mutably. `&self` receiver (not
-    /// `&mut self`) so call sites can pass other `self.*` fields alongside the
-    /// result without a borrowck conflict — mirrors `Transpiler::log_mut`.
-    ///
-    /// SAFETY: see [`BundleOptions::log`]. Callers must not hold two results
-    /// live at once, nor hold a result across a `Resolver` / `Linker` call
-    /// that itself writes through the aliased `*mut Log`.
-    #[inline]
-    #[allow(clippy::mut_from_ref)]
-    pub(crate) fn log_mut(&self) -> &mut bun_ast::Log {
-        // SAFETY: `self.log` is non-null and outlives `self`; caller upholds
-        // the no-alias contract documented on this method.
-        unsafe { &mut *self.log }
-    }
-
     /// Whether `bake.DevServer` is driving this bundle. The stored pointer is
     /// erased (`*const ()` — runtime type lives behind `dispatch::DevServerVTable`),
     /// so no `&T` accessor is possible; bundler code only ever tests presence.
@@ -1584,6 +1583,7 @@ impl<'a> BundleOptions<'a> {
 
     pub(crate) fn load_defines(
         &mut self,
+        log: &bun_ast::Log,
         arena: &bun_alloc::Arena,
         loader_: Option<&mut DotEnv::Loader>,
     ) -> Result<(), crate::Error> {
@@ -1622,11 +1622,8 @@ impl<'a> BundleOptions<'a> {
 
             Some(Cow::Borrowed(b"\"development\"".as_slice()))
         };
-        // reshaped for borrowck — node_env computed before passing self.log
         self.define = defines_from_transform_options(
-            // No other `&mut Log` is live across this call (see `log_mut`
-            // caller contract).
-            self.log_mut(),
+            log,
             self.transform_options.define.as_ref(),
             self.target,
             loader_,
@@ -1646,8 +1643,13 @@ impl<'a> BundleOptions<'a> {
         self.loaders.get(ext).copied().unwrap_or(Loader::File)
     }
 
+    /// `ContextData::args` of the command that started the process.
+    pub fn cli_args(&self) -> &std::sync::Arc<api::TransformOptions> {
+        self.cli_args.as_ref().unwrap_or(&self.transform_options)
+    }
+
     pub(crate) fn from_api(
-        log: *mut bun_ast::Log,
+        log: &bun_ast::Log,
         transform: api::TransformOptions,
     ) -> Result<BundleOptions<'a>, crate::Error> {
         use core::sync::atomic::Ordering;
@@ -1671,7 +1673,6 @@ impl<'a> BundleOptions<'a> {
         let mut opts = BundleOptions {
             footer: Cow::Borrowed(b""),
             banner: Cow::Borrowed(b""),
-            log,
             // `define` is filled by `load_defines` later;
             // initialize empty so the struct is well-formed before `load_defines` runs.
             define: Box::new(defines::Define::default()),
@@ -1683,6 +1684,7 @@ impl<'a> BundleOptions<'a> {
             out_extensions: StringHashMap::default(), // filled below
             env: Env::default(),
             transform_options: std::sync::Arc::clone(&transform),
+            cli_args: None,
             css_chunking: false,
             min_chunk_size: None,
             fold_chunks: true,
@@ -1832,8 +1834,9 @@ impl<'a> BundleOptions<'a> {
         {
             // conditions:
             // 1. defaults
-            // 2. node-addons
-            // 3. user conditions
+            // 2. module-sync
+            // 3. node-addons
+            // 4. user conditions
             opts.conditions = ESMConditions::init(
                 Target::default_conditions_map()[opts.target],
                 transform.allow_addons.unwrap_or(true),
@@ -1884,8 +1887,6 @@ impl<'a> BundleOptions<'a> {
                 .collect();
         }
 
-        // Reborrow the raw `*mut Log`
-        // for the duration of this call only.
         opts.external = init_external_modules(
             Fs::FileSystem::get().top_level_dir(),
             &transform
@@ -1893,8 +1894,7 @@ impl<'a> BundleOptions<'a> {
                 .iter()
                 .map(|s| s.as_ref())
                 .collect::<Vec<&[u8]>>(),
-            // sole live `&mut` for this call (struct not yet returned).
-            opts.log_mut(),
+            log,
             opts.target,
         );
         opts.out_extensions = opts.target.out_extensions();
@@ -1965,7 +1965,7 @@ pub mod bundle_options_defaults {
     }
 }
 
-pub use crate::output_file::OutputFile;
+pub use crate::output_file::{BundleExports, OutputFile};
 
 #[derive(Default)]
 pub struct TransformResult {
@@ -1978,14 +1978,13 @@ impl TransformResult {
     pub(crate) fn init(
         outbase: Box<[u8]>,
         output_files: Box<[OutputFile]>,
-        log: &mut bun_ast::Log,
+        log: &bun_ast::Log,
     ) -> Result<TransformResult, crate::Error> {
-        let mut errors: Vec<bun_ast::Msg> = Vec::with_capacity(log.errors as usize);
-        for msg in log.msgs.iter() {
-            if msg.kind == bun_ast::Kind::Err {
-                errors.push(msg.clone());
-            }
-        }
+        let mut errors: Vec<bun_ast::Msg> = Vec::with_capacity(log.errors.get() as usize);
+        log.msgs.with_taken(|msgs| {
+            let msgs = msgs.iter().filter(|msg| msg.kind == bun_ast::Kind::Err);
+            errors.extend(msgs.cloned());
+        });
 
         Ok(TransformResult {
             outbase,
@@ -2419,7 +2418,7 @@ impl PathTemplate {
     /// Logs an error and returns `false` when `output_path` exceeds `MAX_OUTPUT_PATH_LEN`.
     pub(crate) fn check_output_path(
         &self,
-        log: &mut bun_ast::Log,
+        log: &bun_ast::Log,
         input: &[u8],
         output_path: &[u8],
     ) -> bool {

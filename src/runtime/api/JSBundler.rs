@@ -13,7 +13,6 @@ use bun_bundler::BundleV2;
 use bun_bundler::options;
 use bun_collections::{StringMap, StringSet};
 use bun_core::MutableString;
-use bun_core::Output;
 use bun_core::String as BunString;
 use bun_jsc::bindgen::{JsHeap, JsLocal, JsScope, JsWrapper};
 use bun_jsc::bun_string_jsc;
@@ -1728,7 +1727,7 @@ pub(crate) mod js_bundler {
                                 this.entry_points.keys(),
                                 bun_resolver::fs::FileSystem::get().top_level_dir(),
                                 Some(&this.files),
-                                &mut bun_ast::Log::init(),
+                                &bun_ast::Log::init(),
                             )
                         });
                         let entry_point: &[u8] = match expanded_entry_points.as_deref() {
@@ -2672,11 +2671,7 @@ impl BuildArtifact {
         F: bun_jsc::ConsoleFormatter,
         W: core::fmt::Write,
     {
-        write!(
-            writer,
-            "{}",
-            Output::pretty_fmt::<ENABLE_ANSI_COLORS>("<r>BuildArtifact "),
-        )?;
+        bun_core::write_pretty!(writer, ENABLE_ANSI_COLORS, "<r>BuildArtifact ")?;
 
         bun_core::write_pretty!(
             writer,
@@ -2754,11 +2749,7 @@ impl BuildArtifact {
                     .expect("unreachable");
                 writer.write_str("\n")?;
                 formatter.write_indent(writer)?;
-                write!(
-                    writer,
-                    "{}",
-                    Output::pretty_fmt::<ENABLE_ANSI_COLORS>("<r>sourcemap<r>: "),
-                )?;
+                bun_core::write_pretty!(writer, ENABLE_ANSI_COLORS, "<r>sourcemap<r>: ")?;
 
                 let sourcemap_value = js::sourcemap_get_cached(this_value);
                 if let Some(sm_value) = sourcemap_value
@@ -2766,11 +2757,7 @@ impl BuildArtifact {
                 {
                     sm.write_format::<F, W, ENABLE_ANSI_COLORS>(sm_value, formatter, writer)?;
                 } else {
-                    write!(
-                        writer,
-                        "{}",
-                        Output::pretty_fmt::<ENABLE_ANSI_COLORS>("<yellow>null<r>"),
-                    )?;
+                    bun_core::write_pretty!(writer, ENABLE_ANSI_COLORS, "<yellow>null<r>")?;
                 }
             }
         }

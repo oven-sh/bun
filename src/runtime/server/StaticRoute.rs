@@ -16,7 +16,7 @@ use crate::server::file_route::{status_for_preconditions, write_route_headers};
 use crate::server::jsc::{JSGlobalObject, JSValue, JsResult};
 use crate::server::{AnyServer, HTTPStatusText, RangeRequest, write_status};
 use crate::webcore::blob::BodyFacts;
-use crate::webcore::body::Value as BodyValue;
+use crate::webcore::body::{BodyMixin as _, Value as BodyValue};
 use crate::webcore::headers_ref::any_blob_content_type;
 use crate::webcore::{AnyBlob, Blob, FetchHeaders, InternalBlob, Response};
 
@@ -191,10 +191,6 @@ impl StaticRoute {
                         }
                         let blob = body_value.use_();
                         blob.set_global_this(global_this);
-                        debug_assert!(
-                            !blob.is_heap_allocated(),
-                            "expected blob not to be heap-allocated",
-                        );
                         *body_value = BodyValue::Blob(blob.dupe());
 
                         break 'brk AnyBlob::Blob(blob);
@@ -213,11 +209,15 @@ impl StaticRoute {
             // headers so re-registering the same `Response` serves the same type.
             if was_string {
                 let text_mime = bun_http_types::MimeType::TEXT;
-                response.get_or_create_headers(global_this)?.put_default(
+                response.ensure_headers(global_this)?;
+                let mut headers = response.swap_init_headers().unwrap();
+                let result = headers.put_default(
                     HTTPHeaderName::ContentType,
                     &bun_core::StringView::ascii(text_mime.value.as_ref()),
                     global_this,
-                )?;
+                );
+                response.set_init_headers(Some(headers));
+                result?;
             }
 
             return Ok(Some(Self::init_from_any_blob_with_headers(
@@ -247,8 +247,8 @@ impl StaticRoute {
     }
 
     // HEAD requests have no body.
-    pub(crate) fn on_head_request(self: RefPtr<Self>, mut req: AnyRequest, resp: AnyResponse) {
-        if self.render_precondition(Method::HEAD, &mut req, resp) {
+    pub(crate) fn on_head_request(self: RefPtr<Self>, req: AnyRequest, resp: AnyResponse) {
+        if self.render_precondition(Method::HEAD, &req, resp) {
             return;
         }
 
@@ -289,14 +289,13 @@ impl StaticRoute {
             self.on_head_request(req, resp);
         } else {
             // For other methods, use the original behavior
-            let mut req = req;
             req.set_yield(false);
             self.on(resp);
         }
     }
 
-    pub(crate) fn on_get(self: RefPtr<Self>, mut req: AnyRequest, resp: AnyResponse) {
-        if self.render_precondition(Method::GET, &mut req, resp) {
+    pub(crate) fn on_get(self: RefPtr<Self>, req: AnyRequest, resp: AnyResponse) {
+        if self.render_precondition(Method::GET, &req, resp) {
             return;
         }
 
@@ -424,7 +423,7 @@ impl StaticRoute {
     }
 
     /// Writes a 412 or 304 response and returns `true` when a precondition short-circuits the request.
-    fn render_precondition(&self, method: Method, req: &mut AnyRequest, resp: AnyResponse) -> bool {
+    fn render_precondition(&self, method: Method, req: &AnyRequest, resp: AnyResponse) -> bool {
         let status = status_for_preconditions(
             req,
             method,
@@ -441,7 +440,7 @@ impl StaticRoute {
         status != self.status_code && self.render_bodiless(req, resp, status)
     }
 
-    fn render_bodiless(&self, req: &mut AnyRequest, resp: AnyResponse, status: u16) -> bool {
+    fn render_bodiless(&self, req: &AnyRequest, resp: AnyResponse, status: u16) -> bool {
         req.set_yield(false);
         self.on_response_start();
         write_status(resp, status);

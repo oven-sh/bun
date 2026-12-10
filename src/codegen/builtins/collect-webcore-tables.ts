@@ -3,6 +3,7 @@
 // A global leads to its C++ class by ZigGlobalObject.lut.txt (`FormData DOMFormDataConstructorCallback`) and WEBCORE_GENERATED_CONSTRUCTOR_GETTER(DOMFormData): JSDOMFormData.
 import { readdirSync, readFileSync } from "node:fs";
 import { join, relative, sep } from "node:path";
+import { isHidden } from "../helpers.ts";
 import type { Declaration, MemberDeclaration, Problems, Source, SourcedDeclaration } from "./declarations.ts";
 import * as b from "./lib.ts";
 import { compareBytes } from "./paths.ts";
@@ -23,6 +24,7 @@ export interface WebCoreClass {
 
 function listSourceFiles(directory: string): string[] {
   return readdirSync(directory, { withFileTypes: true }).flatMap(entry => {
+    if (isHidden(entry.name)) return [];
     const path = join(directory, entry.name);
     if (entry.isDirectory()) return listSourceFiles(path);
     return entry.name.endsWith(".cpp") ? [path] : [];
@@ -65,6 +67,7 @@ const putsEntriesUnderIterator =
 
 /** For a declaration file that declares the class of a global: its prototype object has the rows of the C++ table, the tag and the iterator, which collectWebCoreTables() lists, and finishCreation() puts nothing else on it. */
 export function prototypeBehindGlobalListsAllMembers(global: string): true | undefined {
+  if (generatedClassBehindGlobal(global) !== undefined) return true;
   const found = findWebCoreClasses(ownBunRoot).find(candidate => candidate.global === global);
   if (found === undefined) return undefined;
   const { cppClass, text } = found;
@@ -95,7 +98,14 @@ export function prototypeBehindGlobalListsAllMembers(global: string): true | und
 /** For a declaration file that declares the class of a global: the C++ class of its instances, whose ClassInfo tests them. */
 export function cppClassBehindGlobal(global: string): CppClassRef | undefined {
   const found = findWebCoreClasses(ownBunRoot).find(candidate => candidate.global === global);
-  return found === undefined ? undefined : b.cppClass(found.cppClass, found.header);
+  return found === undefined ? generatedClassBehindGlobal(global) : b.cppClass(found.cppClass, found.header);
+}
+
+/** Of a global whose class is in a `.bind.ts` file. collectBindgen() lists its members. */
+function generatedClassBehindGlobal(global: string): CppClassRef | undefined {
+  const row = new RegExp(`^\\s+${global}\\s+(Bun::Bindgen::Generated)::(\\w+)::get(\\w+)Constructor\\s`, "m");
+  const [, generated, namespace, name] = row.exec(readFileSync(join(ownBunRoot, globalTableFile), "utf8")) ?? [];
+  return name === undefined ? undefined : b.cppClass(`${generated}::JS${name}`, `Generated${namespace}.h`);
 }
 
 // ---- The text of a function

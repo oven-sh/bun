@@ -476,7 +476,11 @@ void materializeNativeSource(JSGlobalObject* globalObject, JSReadableStream* str
     startArgs.append(jsNumber(static_cast<double>(autoAllocateChunkSize)));
     ASSERT(!startArgs.hasOverflowed());
     JSValue startResult = invokeMethod(vm, globalObject, handle, builtinNames(vm).startPublicName(), startArgs);
-    RETURN_IF_EXCEPTION(scope, );
+    if (scope.exception()) [[unlikely]] {
+        // The source did not open and cannot be started again, so this counts as a read.
+        stream->m_disturbed = true;
+        return;
+    }
 
     double chunkSize = 0;
     JSValue drainValue;

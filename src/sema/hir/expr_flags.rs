@@ -1,4 +1,4 @@
-use super::{Chain, Expr, ExprId, ExprKind, FAR_IN_BRACKETS, FileBuilder, FileIn, Storage};
+use super::{Chain, Expr, ExprId, ExprKind, FAR_IN_BRACKETS, FileBuilder, FileIn, Items, Storage};
 use crate::atom::Atom;
 
 bitflags::bitflags! {
@@ -47,7 +47,7 @@ pub(super) fn chain_flags(chain: Chain) -> ExprFlags {
 impl<S: Storage> FileIn<S> {
     #[inline]
     pub fn expr_flags(&self, e: ExprId) -> ExprFlags {
-        self.expr_flags.get(e.idx()).copied().unwrap_or_default()
+        self.expr_flags.item(e.idx()).copied().unwrap_or_default()
     }
 
     pub fn template_parts(&self, template: ExprId) -> &[TemplatePart] {
@@ -61,7 +61,7 @@ impl<S: Storage> FileIn<S> {
     }
 
     pub(super) fn template_part_count(&self, template: ExprId) -> usize {
-        match self.exprs.get(template.idx()).map(|expr| expr.kind) {
+        match self.exprs.item(template.idx()).map(|expr| expr.kind) {
             Some(ExprKind::Template { exprs }) => exprs.len() + 1,
             _ => 1,
         }
@@ -69,7 +69,7 @@ impl<S: Storage> FileIn<S> {
 
     #[inline]
     pub fn member_key(&self, e: ExprId) -> Option<(ExprId, MemberKey)> {
-        match self.exprs.get(e.idx())?.kind {
+        match self.exprs.item(e.idx())?.kind {
             ExprKind::Dot { obj, name, .. }
                 if self.expr_flags(e).contains(ExprFlags::PRIVATE_NAME) =>
             {
@@ -99,7 +99,7 @@ impl<S: Storage> FileIn<S> {
 
     #[inline]
     pub fn checked_kind(&self, e: ExprId) -> ExprKind {
-        match self.exprs[e.idx()].kind {
+        match self[e].kind {
             ExprKind::Dot {
                 name_before_end: FAR_IN_BRACKETS,
                 ..
@@ -114,7 +114,7 @@ impl<S: Storage> FileIn<S> {
     }
 
     pub fn index_member_key(&self, index: ExprId) -> MemberKey {
-        match self.exprs.get(index.idx()).map(|expr| expr.kind) {
+        match self.exprs.item(index.idx()).map(|expr| expr.kind) {
             Some(ExprKind::String(text)) => MemberKey::Name(text),
             Some(ExprKind::Template { exprs }) if exprs.is_empty() => {
                 MemberKey::Name(self.id_at(self.template_texts(exprs), 0))
@@ -144,7 +144,7 @@ impl<S: Storage> FileIn<S> {
         if let Ok(at) = texts.binary_search_by_key(&value, |text| text.0) {
             return texts[at].1;
         }
-        match self.exprs.get(value.idx()).map(|expr| expr.kind) {
+        match self.exprs.item(value.idx()).map(|expr| expr.kind) {
             Some(ExprKind::String(text)) => text,
             _ => {
                 debug_assert!(false, "the value of a JSX attribute is a string");
@@ -155,7 +155,7 @@ impl<S: Storage> FileIn<S> {
 
     #[inline]
     pub fn type_assertion_operand(&self, e: ExprId) -> Option<ExprId> {
-        match self.exprs.get(e.idx())?.kind {
+        match self.exprs.item(e.idx())?.kind {
             ExprKind::As { expr, .. }
             | ExprKind::Satisfies { expr, .. }
             | ExprKind::AsConst(expr)

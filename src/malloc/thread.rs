@@ -284,20 +284,33 @@ mod fork {
             .chain([&map::LOCK, &bitmap::LOCK, &meta::LOCK])
     }
 
+    /// Only whoever has the allocator's locks uses this.
+    #[cfg(target_env = "gnu")]
+    static HAS_STREAM_LIST: AtomicBool = AtomicBool::new(false);
+
     pub(super) extern "C" fn prepare() {
         // Another library's handler may allocate next, and only a thread with a record can enter its own locks.
         _ = Thread::current();
         // `fork` takes it next, and whoever has it may be waiting for a stream whose holder allocates.
+        // Otherwise it stays free, since a later handler may wait for a thread that opens a stream.
         #[cfg(target_env = "gnu")]
-        os::_IO_list_lock();
+        let has_stream_list = os::does_c_library_allocate_here();
+        #[cfg(target_env = "gnu")]
+        if has_stream_list {
+            os::_IO_list_lock();
+        }
         OUTER.into_iter().for_each(Lock::hold);
         inner().for_each(Lock::hold);
+        #[cfg(target_env = "gnu")]
+        HAS_STREAM_LIST.set(has_stream_list);
     }
 
     pub(super) extern "C" fn parent() {
-        inner().chain(OUTER).for_each(Lock::unlock);
         #[cfg(target_env = "gnu")]
-        os::_IO_list_unlock();
+        if HAS_STREAM_LIST.get() {
+            os::_IO_list_unlock();
+        }
+        inner().chain(OUTER).for_each(Lock::unlock);
     }
 
     pub(super) extern "C" fn child() {
@@ -305,7 +318,9 @@ mod fork {
         inner().chain(OUTER).for_each(Lock::unlock);
         // Not an unlock: glibc has reset it already if there were other threads.
         #[cfg(target_env = "gnu")]
-        os::_IO_list_resetlock();
+        if HAS_STREAM_LIST.get() {
+            os::_IO_list_resetlock();
+        }
     }
 }
 

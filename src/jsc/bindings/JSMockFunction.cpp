@@ -701,6 +701,7 @@ public:
             // Same order as the offsets in mockObjectStructure.
             JSArray* arrays[] = { ensureArray(m_recorded.calls), ensureArray(m_recorded.contexts), ensureArray(m_recorded.instances), ensureArray(m_recorded.returnValues), ensureArray(m_recorded.invocationCallOrder) };
             static constexpr ASCIILiteral names[] = { "calls"_s, "contexts"_s, "instances"_s, "results"_s, "invocationCallOrder"_s };
+            JSC::CellLocker locker { state };
             Structure* structure = state->structure();
             bool hasOriginalStructure = structure == this->mockModule().mockObjectStructure.getInitializedOnMainThread(this->globalObject());
             for (JSC::PropertyOffset offset = 0; offset < static_cast<JSC::PropertyOffset>(std::size(arrays)); ++offset) {
@@ -1488,6 +1489,7 @@ static JSC::JSObject* createMockResult(JSC::VM& vm, Zig::GlobalObject* globalObj
 // Script has had access to `result` since createMockResult(), so its structure may have changed.
 static ALWAYS_INLINE void completeMockResult(JSC::VM& vm, Zig::GlobalObject* globalObject, JSC::JSObject* result, MockResultType type, JSC::JSValue value)
 {
+    JSC::CellLocker locker { result };
     JSC::Structure* structure = result->structure();
     if (structure != globalObject->mockModule.mockResultStructure.getInitializedOnMainThread(globalObject)) [[unlikely]] {
         result->putDirect(vm, vm.propertyNames->type, mockResultTypeString(vm, type));
@@ -1594,6 +1596,7 @@ static ALWAYS_INLINE void recordInvocation(Zig::GlobalObject* globalObject, JSMo
             JSC::Butterfly* butterfly = array->butterfly();
             unsigned length = butterfly->publicLength();
             if (length < butterfly->vectorLength()) [[likely]] {
+                JSC::publicationFence();
                 butterfly->contiguous().at(array, length).setWithoutWriteBarrier(value);
                 butterfly->setPublicLength(length + 1);
                 vm.writeBarrier(array, value);

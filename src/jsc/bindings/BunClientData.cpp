@@ -1,6 +1,7 @@
 #include "root.h"
 
 #include "BunClientData.h"
+#include "BunJSThreads.h"
 #include "WebCoreJSBuiltins.h"
 
 #include "ExtendedDOMClientIsoSubspaces.h"
@@ -177,7 +178,12 @@ void JSVMClientData::create(VM* vm, void* bunVM, WorkerKind workerKind)
         JSC::ConstraintVolatility::GreyedByExecution));
 
     vm->m_typedArrayController = adoptRef(new WebCoreTypedArrayController(true));
+    if (vm->isThreadVM())
+        return;
+
     clientData->builtinFunctions().exportNames();
+    if (JSC::threadsEnabled())
+        Bun::hostThreadsOf(*vm);
 }
 
 JSC::GCClient::IsoSubspace* subspaceForImplSlow(JSC::VM& vm, const SubspaceForInit& init, SubspaceSlots slots, const JSC::HeapCellType& (*getCustomHeapCellType)())

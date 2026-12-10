@@ -1054,6 +1054,9 @@ pub(crate) fn serve(cx: &mut JsScope<'_>, options: JsLocal<'_>) -> JsResult<JSVa
             let Some((server, route_list_object)) = <$ServerType>::listen(server) else {
                 return Ok(JSValue::ZERO);
             };
+            if bun_core::js_threads::enabled() {
+                server.share_location();
+            }
             let server = crate::generated_bindgen::server::$js::wrap(server, global_object);
             let server_ref: &$ServerType = &server;
             let obj = server.to_js();

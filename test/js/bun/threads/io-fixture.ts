@@ -195,6 +195,12 @@ const scenarios: Record<string, () => unknown> = {
     });
   },
 
+  async "location of another thread's server"() {
+    using server = serve(() => new Response());
+    const location = () => `${server.url} ${server.hostname} ${server.port}`;
+    return (await onThreads(location)).map(seen => seen.replaceAll(`${server.port}`, "PORT"));
+  },
+
   async "a server on each thread, over shared state"() {
     const stats = { requests: 0 };
     const results = await onThreads(async () => {

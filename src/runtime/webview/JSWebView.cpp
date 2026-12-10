@@ -349,7 +349,7 @@ JSWebView* JSWebView::createChrome(JSGlobalObject* g, Structure* structure,
 
     // Transport selection, in priority order:
     //   1. url: "ws://..." → connect (autoDetected=false → no fallback)
-    //   2. path/argv set OR url:false → spawn, skip auto-detect
+    //   2. path/argv given (even empty) OR url:false → spawn, skip auto-detect
     //   3. neither → auto-detect DevToolsActivePort → connect OR spawn
     //
     // All paths end up in the same singleton; first call wins. A stale
@@ -359,7 +359,7 @@ JSWebView* JSWebView::createChrome(JSGlobalObject* g, Structure* structure,
     bool ok;
     if (!wsUrl.isEmpty()) {
         ok = t.ensureConnected(zig, wsUrl, /* autoDetected */ false);
-    } else if (skipAutoDetect || !path.isEmpty() || !extraArgv.isEmpty()) {
+    } else if (skipAutoDetect) {
         ok = t.ensureSpawned(zig, userDataDir, path, extraArgv, stdoutInherit, stderrInherit);
     } else {
         // Auto-detect. DevToolsActivePort URL caps at

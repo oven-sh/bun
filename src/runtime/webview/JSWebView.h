@@ -58,6 +58,9 @@ inline const char* screenshotMimeType(ScreenshotFormat f)
     return "image/png";
 }
 
+// A viewport width or height: a number in 1..16384, its fraction dropped. False if it threw.
+bool parseViewportSize(JSC::JSGlobalObject*, JSC::ThrowScope&, JSC::JSValue, ASCIILiteral name, uint32_t& out);
+
 // IPC client + EventTarget wrapper. For WebKit, the actual WKWebView lives
 // in the host subprocess; this object holds a viewId and writes length-
 // prefixed frames. For Chrome, this holds a CDP sessionId and writes NUL-

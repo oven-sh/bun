@@ -811,10 +811,10 @@ test("constructor options are type- and range-checked", () => {
     `ERR_OUT_OF_RANGE: The value of "width" is out of range. It must be >= 1 && <= 16384. Received -1`,
   );
   expect(ctor({ backend: spawn, height: 0.5 })).toBe(
-    `ERR_OUT_OF_RANGE: The value of "height" is out of range. It must be an integer. Received 0.5`,
+    `ERR_OUT_OF_RANGE: The value of "height" is out of range. It must be >= 1 && <= 16384. Received 0.5`,
   );
   expect(ctor({ backend: spawn, height: NaN })).toBe(
-    `ERR_OUT_OF_RANGE: The value of "height" is out of range. It must be an integer. Received NaN`,
+    `ERR_OUT_OF_RANGE: The value of "height" is out of range. It must be >= 1 && <= 16384. Received NaN`,
   );
   expect(ctor({ backend: spawn, width: "100" })).toBe(
     `ERR_INVALID_ARG_TYPE: The "width" argument must be of type number. Received type string ('100')`,
@@ -861,8 +861,72 @@ test("constructor options are type- and range-checked", () => {
   );
 });
 
+// `path` or `argv`, even an empty one, asks for a spawned browser, so the
+// DevToolsActivePort file of a running browser is not read. Without them it
+// is. No browser involved: the file points at a server that refuses the
+// connection, and BUN_CHROME_PATH makes every spawn fail.
+test("backend.argv, even empty, spawns instead of connecting to a running browser", async () => {
+  let connects = 0;
+  await using server = Bun.serve({
+    port: 0,
+    fetch() {
+      connects++;
+      return new Response("not a browser", { status: 404 });
+    },
+  });
+  const profile =
+    process.platform === "darwin"
+      ? "Library/Application Support/Google/Chrome"
+      : process.platform === "win32"
+        ? "Google/Chrome/User Data"
+        : ".config/google-chrome";
+  using home = tempDir("webview-chrome-autodetect", {
+    [`${profile}/DevToolsActivePort`]: `${server.port}\n/devtools/browser/0\n`,
+  });
+  const env = {
+    ...bunEnv,
+    HOME: String(home),
+    LOCALAPPDATA: String(home),
+    BUN_CHROME_PATH: join(String(home), "not-a-browser"),
+  };
+  const run = async (backend: object) => {
+    const before = connects;
+    await using proc = Bun.spawn({
+      cmd: [
+        bunExe(),
+        "-e",
+        `
+        let outcome;
+        try {
+          const view = new Bun.WebView({ backend: ${JSON.stringify(backend)}, width: 100, height: 100 });
+          outcome = await view.navigate("data:text/html,x").then(() => "navigated", () => "navigate rejected");
+        } catch (e) {
+          outcome = "constructor threw: " + e.message;
+        }
+        console.log(outcome);
+        `,
+      ],
+      env,
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [stdout, , exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    return { outcome: stdout.trim(), connects: connects - before, exitCode };
+  };
+
+  expect(await run({ type: "chrome" })).toEqual({ outcome: "navigate rejected", connects: 1, exitCode: 0 });
+  const spawnFailed = {
+    outcome: "constructor threw: Failed to spawn Chrome (set BUN_CHROME_PATH, backend.path, or install Chrome/Chromium)",
+    connects: 0,
+    exitCode: 0,
+  };
+  expect(await run({ type: "chrome", argv: [] })).toEqual(spawnFailed);
+  expect(await run({ type: "chrome", path: "" })).toEqual(spawnFailed);
+});
+
 it("chrome: method arguments are type- and range-checked", async () => {
-  await using view = new Bun.WebView({ backend: chrome, width: 200, height: 200 });
+  // A size in range is accepted with a fraction, which is dropped (see resize below).
+  await using view = new Bun.WebView({ backend: chrome, width: 200.9, height: 200.5 });
   const code = (fn: () => unknown) => {
     try {
       fn();
@@ -879,8 +943,8 @@ it("chrome: method arguments are type- and range-checked", async () => {
   expect(code(() => v.resize("800", 600))).toBe(
     `ERR_INVALID_ARG_TYPE: The "width" argument must be of type number. Received type string ('800')`,
   );
-  expect(code(() => v.resize(800, 600.5))).toBe(
-    `ERR_OUT_OF_RANGE: The value of "height" is out of range. It must be an integer. Received 600.5`,
+  expect(code(() => v.resize(800, 0.5))).toBe(
+    `ERR_OUT_OF_RANGE: The value of "height" is out of range. It must be >= 1 && <= 16384. Received 0.5`,
   );
 
   expect(code(() => v.click("#a", { timeout: "300" }))).toBe(
@@ -941,7 +1005,8 @@ it("chrome: method arguments are type- and range-checked", async () => {
   await view.click("#a", { button: "left", modifiers: ["Shift", "meta"], clickCount: 2, timeout: 1000.5 });
   await view.click(1, 2);
   await view.scrollTo("#a", { block: "nearest", timeout: 500 });
-  await view.resize(300, 200);
+  await view.resize(300.9, 250.5);
+  expect(await view.evaluate("[innerWidth, innerHeight]")).toEqual([300, 250]);
 });
 
 it("backend: { type: 'chrome' } object form works", async () => {

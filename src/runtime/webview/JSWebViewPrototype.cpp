@@ -199,6 +199,14 @@ static bool parseTimeout(JSGlobalObject* g, ThrowScope& scope, JSValue v, uint32
     return true;
 }
 
+bool parseViewportSize(JSGlobalObject* g, ThrowScope& scope, JSValue v, ASCIILiteral name, uint32_t& out)
+{
+    Bun::V::validateNumber(scope, g, v, name, jsNumber(1), jsNumber(16384));
+    RETURN_IF_EXCEPTION(scope, false);
+    out = static_cast<uint32_t>(v.asNumber());
+    return true;
+}
+
 // JS string name → wire tag. Order must match ipc_protocol.h's enum; the
 // static_assert in WebViewHost.cpp enforces the child-side table matches too.
 static VirtualKey virtualKeyFromName(const WTF::String& s)
@@ -661,10 +669,8 @@ JSC_DEFINE_HOST_FUNCTION(jsWebViewProtoFuncResize, (JSGlobalObject * globalObjec
     RETURN_IF_EXCEPTION(scope, {});
 
     uint32_t w = 0, h = 0;
-    Bun::V::validateInteger(scope, globalObject, callFrame->argument(0), "width"_s, jsNumber(1), jsNumber(16384), &w);
-    RETURN_IF_EXCEPTION(scope, {});
-    Bun::V::validateInteger(scope, globalObject, callFrame->argument(1), "height"_s, jsNumber(1), jsNumber(16384), &h);
-    RETURN_IF_EXCEPTION(scope, {});
+    if (!parseViewportSize(globalObject, scope, callFrame->argument(0), "width"_s, w)) return {};
+    if (!parseViewportSize(globalObject, scope, callFrame->argument(1), "height"_s, h)) return {};
 
     if (!checkSlot(globalObject, scope, thisObject->m_pendingMisc, "a simple operation"_s)) return {};
     return JSValue::encode(thisObject->resize(globalObject, w, h));

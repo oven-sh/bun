@@ -8,7 +8,6 @@
 #include "ZigGlobalObject.h"
 #include "ScriptExecutionContext.h"
 #include "ErrorCode.h"
-#include "NodeValidator.h"
 #include <JavaScriptCore/JSCInlines.h>
 #include <JavaScriptCore/InternalFunction.h>
 #include <JavaScriptCore/FunctionPrototype.h>
@@ -135,17 +134,11 @@ JSC_DEFINE_HOST_FUNCTION_WITH_ATTRIBUTES(constructWebView, __attribute__((minsiz
         JSObject* opts = options.getObject();
         JSValue w = opts->get(globalObject, Identifier::fromString(vm, "width"_s));
         RETURN_IF_EXCEPTION(scope, {});
-        if (!w.isUndefined()) {
-            Bun::V::validateInteger(scope, globalObject, w, "width"_s, jsNumber(1), jsNumber(16384), &width);
-            RETURN_IF_EXCEPTION(scope, {});
-        }
+        if (!w.isUndefined() && !parseViewportSize(globalObject, scope, w, "width"_s, width)) return {};
 
         JSValue h = opts->get(globalObject, Identifier::fromString(vm, "height"_s));
         RETURN_IF_EXCEPTION(scope, {});
-        if (!h.isUndefined()) {
-            Bun::V::validateInteger(scope, globalObject, h, "height"_s, jsNumber(1), jsNumber(16384), &height);
-            RETURN_IF_EXCEPTION(scope, {});
-        }
+        if (!h.isUndefined() && !parseViewportSize(globalObject, scope, h, "height"_s, height)) return {};
 
         JSValue headless = opts->get(globalObject, Identifier::fromString(vm, "headless"_s));
         RETURN_IF_EXCEPTION(scope, {});
@@ -264,6 +257,7 @@ JSC_DEFINE_HOST_FUNCTION_WITH_ATTRIBUTES(constructWebView, __attribute__((minsiz
             if (backend != WebViewBackend::Chrome && spawnOptionGiven)
                 return Bun::throwError(globalObject, scope, ErrorCode::ERR_INVALID_ARG_VALUE,
                     "backend.path and backend.argv require type: \"chrome\""_s);
+            if (spawnOptionGiven) chromeSkipAutoDetect = true;
 
             // stdout/stderr: "inherit" | "ignore" — whether the subprocess's
             // streams flow to Bun's. Chrome is chatty on stderr (GCM

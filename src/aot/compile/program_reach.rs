@@ -2939,14 +2939,8 @@ impl<'a, 's> Walk<'a, 's> {
             return None;
         };
         let function = hir.skip_type_assertions(function);
-        let name = table::find_name(self.input.files.atoms.bytes(name))?;
-        let is_apply_or_call = matches!(
-            table::member(BuiltinId::FunctionPrototype, name),
-            MemberLookup::Found(
-                BuiltinId::FunctionPrototypeApply | BuiltinId::FunctionPrototypeCall
-            )
-        );
-        (is_apply_or_call && matches!(hir[function].kind, ExprKind::Ident(_))).then_some(function)
+        let is_apply = matches!(self.input.files.atoms.bytes(name), b"apply" | b"call");
+        (is_apply && matches!(hir[function].kind, ExprKind::Ident(_))).then_some(function)
     }
 
     /// Whether the code does nothing with the function in the variable but call it and test what it is.

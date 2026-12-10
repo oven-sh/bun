@@ -125,3 +125,27 @@ After `Thread.restrict(object)`, any other thread that uses the object gets a `C
 A callback passed to `.then()`, or the code after an `await`, runs on the thread that settles the promise. If you `await` a promise that another thread resolves, your function continues on that thread. `AsyncLocalStorage` follows it there.
 
 The promises from `asyncJoin()`, `asyncHold()`, `asyncWait()` and `Atomics.waitAsync()` always settle on the thread that asked for them.
+
+## Node.js APIs
+
+Every thread can use the `node:` modules, and they all get the same module object. What a module creates is one of three kinds.
+
+**Shared.** Any thread can use these at any time, without a `Lock`:
+
+- `EventEmitter`. Adding and removing a listener is atomic, and a `once()` listener runs once. A listener runs on the thread that calls `emit()`.
+- `process.stdout` and `process.stderr`. A write is complete when it returns, and no other thread's output lands inside it.
+- `AsyncLocalStorage`. Each thread has its own current store, and starts with the store of the code that created the thread.
+- `FileHandle`, and the channels of `node:diagnostics_channel`.
+
+**One for each thread.** The queue of `process.nextTick()`, the connections of an `http.Agent` (so `maxSockets` counts for each thread), the connections of `Bun.sql`, the watchers of `fs.watchFile()` and the active domain.
+
+**Kept to one thread.** Streams, sockets, listening servers, HTTP requests and responses, child processes and `new SQL()` clients run on the event loop of the thread that created them. Any other thread that uses one, or calls a callback that a stream handed out, gets a `ConcurrentAccessError`. Pass the data to the thread instead, and wait with `asyncJoin()`, which continues on your thread:
+
+```ts
+createServer(async (req, res) => {
+  const body = await text(req);
+  res.end(await new Thread(render, body).asyncJoin());
+});
+```
+
+`process.stdin` belongs to the first thread that reads it. Only the main thread can use `node:cluster`, `node:inspector` and `postMessageToThread()`.

@@ -1,7 +1,14 @@
 #include "root.h"
+#include "BunJSThreads.h"
 
+#include "EventLoopTask.h"
+#include "FormatStackTraceForJS.h"
+#include "GeneratedDomContext.h"
 #include "headers-handwritten.h"
 #include <JavaScriptCore/ErrorInstanceInlines.h>
+#include <JavaScriptCore/ObjectConstructor.h>
+#include <JavaScriptCore/SimpleMarkingConstraint.h>
+#include <JavaScriptCore/ThreadScheduler.h>
 #include <JavaScriptCore/VMGroup.h>
 
 namespace Bun {
@@ -70,6 +77,150 @@ extern "C" bool Bun__JSThreads__isInHeapOfThisThread(EncodedJSValue encodedValue
 extern "C" EncodedJSValue Bun__JSThreads__createConcurrentAccessError(JSGlobalObject* globalObject, const BunString* message)
 {
     return JSValue::encode(ErrorInstance::create(globalObject->vm(), globalObject->threadClassStructure(ThreadClass::ConcurrentAccessError), message->toWTFString(), JSValue()));
+}
+
+extern "C" const void* Bun__JSThreads__willStartThread(void* bunVM);
+extern "C" void Bun__JSThreads__didFinishThread(const void* group);
+extern "C" void Bun__JSThreads__runNativeThread(const void* group, const ScopedLambda<void()>*);
+extern "C" void Bun__JSThreads__attachGlobal(void* bunVM, JSGlobalObject*);
+extern "C" void Bun__JSThreads__runThread(const ScopedLambda<void()>*);
+extern "C" void Bun__JSThreads__didRequestTermination(void* bunVM);
+extern "C" void Bun__JSThreads__willDestroyVM(void* bunVM);
+extern "C" void* Bun__getVM();
+void willCreateVM();
+
+static thread_local ThreadState* stateOfThisThread;
+
+// src/jsc/js_threads/runner.rs is the other half.
+class ThreadHost final : public ThreadScheduler::Client {
+    void willStartThread(VM& vm, JSGlobalObject*) final
+    {
+        const void* group = Bun__JSThreads__willStartThread(WebCore::clientData(vm)->bunVM);
+        if (!m_group)
+            m_group = group;
+    }
+
+    void didFinishThread(VM&) final
+    {
+        Bun__JSThreads__didFinishThread(m_group);
+    }
+
+    void runNativeThread(const ScopedLambda<void()>& body) final
+    {
+        willCreateVM();
+        auto bodyWithState = [&] {
+            ThreadState state;
+            SetForScope setState { stateOfThisThread, &state };
+            body();
+        };
+        ScopedLambda<void()> lambda { bodyWithState };
+        Bun__JSThreads__runNativeThread(m_group, &lambda);
+    }
+
+    void didCreateVM(VM& vm, JSGlobalObject*) final
+    {
+        ASSERT(vm.runLoop().kind() == WTF::RunLoop::Kind::Bun);
+        vm.heap.disableStopIfNecessaryTimer();
+        vm.setOnComputeErrorInfo(computeErrorInfoWrapperToString);
+        vm.setOnComputeErrorInfoJSValue(computeErrorInfoWrapperToJSValue);
+        vm.setComputeLineColumnWithSourcemap(computeLineColumnWithSourcemap);
+
+        auto* root = WebCore::clientData(vm.rootVM());
+        auto workerKind = WorkerKind::None;
+        if (root->isWorkerVM())
+            workerKind = root->isNodeWorkerVM() ? WorkerKind::Node : WorkerKind::Web;
+        WebCore::JSVMClientData::create(&vm, Bun__getVM(), workerKind);
+        auto* clientData = WebCore::clientData(vm);
+        clientData->threadState = stateOfThisThread;
+
+        vm.heap.addMarkingConstraint(makeUnique<SimpleMarkingConstraint>(
+            "Bts"_s, "Bun ThreadState"_s,
+            MAKE_MARKING_CONSTRAINT_EXECUTOR_PAIR(([clientData](auto& visitor) {
+                ThreadState& state = *clientData->threadState;
+                if (!state.ownerOfRejectedPromises)
+                    return;
+                SetRootMarkReasonScope rootScope(visitor, RootMarkReason::StrongHandles);
+                visitor.appendUnbarriered(clientData->defaultGlobalObject);
+                visitor.appendUnbarriered(state.ownerOfRejectedPromises);
+                state.rejectedPromises.visit(state.ownerOfRejectedPromises, visitor);
+            })),
+            ConstraintVolatility::GreyedByExecution));
+
+        takeGlobalObjectOfRoot(vm);
+    }
+
+    // `bun test --isolate` gives the root a new one for each file.
+    static void takeGlobalObjectOfRoot(VM& vm)
+    {
+        auto* clientData = WebCore::clientData(vm);
+        JSGlobalObject* globalObject = WebCore::clientData(vm.rootVM())->defaultGlobalObject;
+        if (globalObject == clientData->defaultGlobalObject)
+            return;
+
+        ThreadState& state = *clientData->threadState;
+        if (state.context) {
+            state.context->prepareForDestruction(clientData->defaultGlobalObject);
+            state.context->globalObjectDestroyed();
+        }
+        DeferGCForAWhile deferGC(vm);
+        clientData->defaultGlobalObject = globalObject;
+        state.ownerOfRejectedPromises = constructEmptyObject(globalObject);
+        state.context = WebCore::ScriptExecutionContext::createForRealm(globalObject, WebCore::ScriptExecutionContext::generateIdentifier());
+        Bun__JSThreads__attachGlobal(clientData->bunVM, globalObject);
+    }
+
+    void runThread(VM& vm, JSGlobalObject*, const ScopedLambda<void()>& callFunction) final
+    {
+        takeGlobalObjectOfRoot(vm);
+        Bun__JSThreads__runThread(&callFunction);
+    }
+
+    void didRequestTermination(VM& vm) final
+    {
+        Bun__JSThreads__didRequestTermination(WebCore::clientData(vm)->bunVM);
+    }
+
+    void willDestroyVM(VM& vm) final
+    {
+        auto* clientData = WebCore::clientData(vm);
+        Bun__JSThreads__willDestroyVM(clientData->bunVM);
+        clientData->threadState->context->globalObjectDestroyed();
+        clientData->threadState->ownerOfRejectedPromises = nullptr;
+    }
+
+    const void* m_group { nullptr };
+};
+
+void hostThreadsOf(VM& vm)
+{
+    vm.group()->scheduler().setClient(makeUnique<ThreadHost>());
+}
+
+extern "C" void Bun__JSThreads__call(const ScopedLambda<void()>* function)
+{
+    (*function)();
+}
+
+extern "C" void Bun__JSThreads__terminate(VM* vm)
+{
+    vm->group()->scheduler().terminateThreads();
+}
+
+extern "C" void Bun__JSThreads__shutDown(VM* vm)
+{
+    vm->group()->scheduler().shutDownThreads();
+}
+
+extern "C" void* Bun__JSThreads__ownerOf(EncodedJSValue cell)
+{
+    return WebCore::clientData(JSValue::decode(cell).asCell()->owningVM())->bunVM;
+}
+
+extern "C" WebCore::EventLoopTask* Bun__JSThreads__createTask(JSGlobalObject* globalObject, EncodedJSValue value, void (*run)(JSGlobalObject*, EncodedJSValue, const void*), const void* function)
+{
+    return new WebCore::EventLoopTask([value = Strong<Unknown>(globalObject->vm(), JSValue::decode(value)), run, function](WebCore::ScriptExecutionContext& context) {
+        run(context.globalObject(), JSValue::encode(value.get()), function);
+    });
 }
 
 } // namespace Bun

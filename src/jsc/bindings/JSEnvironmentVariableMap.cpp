@@ -3,7 +3,6 @@
 
 #include "helpers.h"
 #include "JSEnvironmentVariableMap.h"
-#include "SharedNative.h"
 #include <JavaScriptCore/VMGroup.h>
 
 #include <JavaScriptCore/AOTHost.h>

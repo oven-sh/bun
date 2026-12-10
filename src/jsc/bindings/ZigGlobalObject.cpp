@@ -71,6 +71,7 @@
 #include "JavaScriptCore/VM.h"
 #include "AsyncContextFrame.h"
 #include "BunClientData.h"
+#include "BunJSThreads.h"
 #include "bun_malloc.h"
 #include "BunObject.h"
 #include "GeneratedBlob.h"
@@ -1546,6 +1547,11 @@ void GlobalObject::destroy(JSCell* cell)
 
 WebCore::ScriptExecutionContext* GlobalObject::scriptExecutionContext() const
 {
+    if (JSC::threadsEnabled() && &vm() != &owningVM()) [[unlikely]] {
+        if (auto* state = Bun::threadState(vm()))
+            return state->context.get();
+        return defaultGlobalObject(vm())->scriptExecutionContext();
+    }
     return m_scriptExecutionContext.ptr();
 }
 
@@ -1556,6 +1562,9 @@ void* GlobalObject::bunVMOfCurrentThread() const
 
 WebCore::ScriptExecutionContext* GlobalObject::currentScriptExecutionContext()
 {
+    // The context of a module graph belongs to the thread that made the realm.
+    if (JSC::threadsEnabled() && &vm() != &owningVM()) [[unlikely]]
+        return scriptExecutionContext();
     if (m_moduleGraphs) [[unlikely]] {
         if (auto* graph = Bun::currentModuleGraph(this))
             return &graph->context();
@@ -1571,6 +1580,14 @@ void GlobalObject::reportUncaughtExceptionAtEventLoop(JSGlobalObject* globalObje
 
 extern "C" void Bun__handleHandledPromise(Zig::GlobalObject* JSGlobalObject, JSC::JSPromise* promise);
 
+// A rejection is reported by the thread that rejected. What has been reported is known to the realm's queue.
+static ALWAYS_INLINE std::pair<Bun::RejectedPromiseQueue&, JSCell*> rejectedPromisesOfThread(GlobalObject* globalObject, Bun::RejectedPromiseQueue& queueOfRealm)
+{
+    if (auto* state = Bun::threadState(globalObject->vm())) [[unlikely]]
+        return { state->rejectedPromises, state->ownerOfRejectedPromises };
+    return { queueOfRealm, globalObject };
+}
+
 void GlobalObject::promiseRejectionTracker(JSGlobalObject* obj, JSC::JSPromise* promise,
     JSC::JSPromiseRejectionOperation operation)
 {
@@ -1579,15 +1596,17 @@ void GlobalObject::promiseRejectionTracker(JSGlobalObject* obj, JSC::JSPromise* 
     if (!globalObj->isThreadLocalDefaultGlobalObject && !Bun::isRetiredTestIsolationRealm(globalObj)) [[unlikely]]
         globalObj = defaultGlobalObject(obj->vm());
 
+    auto& queueOfRealm = globalObj->m_aboutToBeNotifiedRejectedPromises;
+    auto [queue, owner] = rejectedPromisesOfThread(globalObj, queueOfRealm);
     switch (operation) {
     case JSPromiseRejectionOperation::Reject:
         // Whose rejection this is (a Bun.ModuleGraph's or the global object's) is
         // decided now, in the context it is rejected in, and travels with it.
-        globalObj->m_aboutToBeNotifiedRejectedPromises.append(obj->vm(), globalObj, promise, Bun::moduleGraphRejecting(globalObj));
+        queue.append(obj->vm(), owner, promise, Bun::moduleGraphRejecting(globalObj));
         break;
     case JSPromiseRejectionOperation::Handle:
         // Reported as unhandled before it got this handler: queue the rejectionHandled event.
-        if (globalObj->m_aboutToBeNotifiedRejectedPromises.didHandle(globalObj, promise))
+        if (queue.didHandle(owner, promise) || (&queue != &queueOfRealm && queueOfRealm.wasReported(promise)))
             Bun__handleHandledPromise(globalObj, promise);
         break;
     }
@@ -3839,17 +3858,20 @@ extern "C" void Bun__handleRejectedPromise(Zig::GlobalObject* JSGlobalObject, JS
 
 size_t GlobalObject::holdRejectedPromises()
 {
-    return m_aboutToBeNotifiedRejectedPromises.hold(this);
+    auto [queue, owner] = rejectedPromisesOfThread(this, m_aboutToBeNotifiedRejectedPromises);
+    return queue.hold(owner);
 }
 
 void GlobalObject::releaseRejectedPromises(size_t mark)
 {
-    m_aboutToBeNotifiedRejectedPromises.release(this, mark);
+    auto [queue, owner] = rejectedPromisesOfThread(this, m_aboutToBeNotifiedRejectedPromises);
+    queue.release(owner, mark);
 }
 
 void GlobalObject::handleRejectedPromises()
 {
-    if (m_aboutToBeNotifiedRejectedPromises.isEmpty()) [[likely]]
+    auto [queue, owner] = rejectedPromisesOfThread(this, m_aboutToBeNotifiedRejectedPromises);
+    if (queue.isEmpty()) [[likely]]
         return;
 
     JSC::VM& virtual_machine = vm();
@@ -3860,7 +3882,7 @@ void GlobalObject::handleRejectedPromises()
         // RejectedPromiseTracker use.
         JSC::MarkedArgumentBuffer promises;
         JSC::MarkedArgumentBuffer rejectionOwners;
-        m_aboutToBeNotifiedRejectedPromises.drainTo(this, promises, rejectionOwners);
+        queue.drainTo(owner, promises, rejectionOwners);
         RELEASE_ASSERT(!promises.hasOverflowed() && !rejectionOwners.hasOverflowed());
         for (size_t i = 0, size = promises.size(); i < size; ++i) {
             auto* promise = static_cast<JSC::JSPromise*>(promises.at(i).asCell());
@@ -3879,7 +3901,7 @@ void GlobalObject::handleRejectedPromises()
         }
         // An unhandledRejection handler may itself reject a promise; loop
         // until the list stays empty.
-    } while (!m_aboutToBeNotifiedRejectedPromises.isEmpty());
+    } while (!queue.isEmpty());
 }
 
 DEFINE_VISIT_CHILDREN(GlobalObject);
@@ -5075,7 +5097,7 @@ extern "C" void Bun__InspectorConnection__disconnectAllOnExit(Zig::GlobalObject*
 void GlobalObject::prepareForDestruction()
 {
     auto& vm = this->vm();
-    auto* context = m_scriptExecutionContext.ptr();
+    auto* context = scriptExecutionContext();
 
     // Whatever was queued before exit began does not resurrect during teardown: process.exit()
     // runs 'exit' handlers and nothing after them (Node), and a worker's stop phase dispatches
@@ -5113,7 +5135,7 @@ void GlobalObject::forbidExecution()
 
     // Drop the module registry and require() cache so module-level bindings become unreachable
     // for the final collection (their ExternalStringImpl deallocators must run before ~VM).
-    {
+    if (!vm.isThreadVM()) {
         auto scope = DECLARE_TOP_EXCEPTION_SCOPE(vm);
         this->clearModuleRegistry();
         scope.clearException();

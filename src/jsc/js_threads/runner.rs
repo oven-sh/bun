@@ -1,0 +1,391 @@
+//! The native threads that run the functions given to `new Thread`.
+//!
+//! Each has a `VirtualMachine` and an event loop, like a Worker, and the global object of the root:
+//! the main thread or the Worker that started the first of them. JavaScriptCore keeps a native
+//! thread for the next `new Thread` until the root is destroyed.
+
+use core::ffi::c_void;
+use core::ptr::NonNull;
+use core::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use bun_options_types::schema::api::{DotEnvBehavior, TransformOptions};
+use bun_threading::Guarded;
+
+use super::Blocking;
+use super::settings::SharedSettings;
+use crate::cpp_task::CppTask;
+use crate::virtual_machine::{ExitHandler, InitOptions, VirtualMachine, isBunTest};
+use crate::{JSGlobalObject, JSValue, JsResult, VM, VmHandle};
+
+unsafe extern "C" {
+    fn Bun__JSThreads__call(function: *const c_void);
+    safe fn Bun__JSThreads__terminate(vm: &VM);
+    safe fn Bun__JSThreads__shutDown(vm: &VM);
+    safe fn Bun__JSThreads__ownerOf(cell: JSValue) -> NonNull<c_void>;
+    safe fn Bun__JSThreads__createTask(
+        global: &JSGlobalObject,
+        value: JSValue,
+        run: unsafe extern "C" fn(&JSGlobalObject, JSValue, *const ()),
+        function: *const (),
+    ) -> CppTask;
+}
+
+/// What a root and its threads have in common. Made when the root starts its first thread.
+pub struct Group {
+    root: NonNull<VirtualMachine>,
+    root_handle: VmHandle,
+    root_is_main_thread: bool,
+    /// `--watch` and `--hot`, where an uncaught error does not end the process.
+    root_outlives_errors: bool,
+    seed: Guarded<Seed>,
+    pub(crate) settings: SharedSettings,
+    is_exit_requested: AtomicBool,
+    is_root_exiting: AtomicBool,
+}
+
+// SAFETY: `root` outlives the threads, and is read only as `VirtualMachine::root_vm` says. The seed
+// is only copied, under its lock.
+unsafe impl Send for Group {}
+// SAFETY: as above.
+unsafe impl Sync for Group {}
+
+struct Seed {
+    transform_options: TransformOptions,
+    cli_args: Arc<TransformOptions>,
+    env_loader: bun_dotenv::Loader,
+}
+
+impl Group {
+    fn new(root: &VirtualMachine) -> Self {
+        let options = &root.transpiler.get().options;
+        Self {
+            root: NonNull::from(root),
+            root_handle: root.handle(),
+            root_is_main_thread: root.is_main_thread.get(),
+            root_outlives_errors: root.is_watcher_enabled(),
+            seed: Guarded::new(Seed {
+                transform_options: (*options.transform_options).clone(),
+                cli_args: Arc::clone(options.cli_args()),
+                env_loader: bun_core::handle_oom(root.env_loader().clone_for_worker()),
+            }),
+            settings: SharedSettings::of(root),
+            is_exit_requested: AtomicBool::new(false),
+            is_root_exiting: AtomicBool::new(false),
+        }
+    }
+
+    pub fn root_is_main_thread(&self) -> bool {
+        self.root_is_main_thread
+    }
+
+    pub fn root_handle(&self) -> &VmHandle {
+        &self.root_handle
+    }
+}
+
+impl VirtualMachine {
+    /// Whether this is the VM of a thread that `new Thread` started.
+    #[inline]
+    pub fn is_js_thread(&self) -> bool {
+        self.is_js_thread
+    }
+
+    /// `None` until the realm has started a thread.
+    #[inline]
+    pub fn js_thread_group(&self) -> Option<&Arc<Group>> {
+        self.js_thread_group.get()
+    }
+
+    /// The VM that made the realm: this one, unless it [`is_js_thread`](Self::is_js_thread).
+    ///
+    /// # Safety
+    /// Its own thread is running. Use only what is `Sync`, or never changes, or what every thread
+    /// uses under one lock.
+    #[inline]
+    pub unsafe fn root_vm(&self) -> &VirtualMachine {
+        match self.js_thread_group() {
+            // SAFETY: the root is freed after its threads have ended.
+            Some(group) => unsafe { group.root.as_ref() },
+            None => self,
+        }
+    }
+
+    /// The root is exiting and its `exit` listeners have run.
+    pub(crate) fn terminate_js_threads(&self) {
+        if let Some(group) = self.js_thread_group() {
+            group.is_root_exiting.store(true, Ordering::Release);
+            Bun__JSThreads__terminate(self.jsc_vm());
+        }
+    }
+
+    /// Returns when each thread has closed what it had open.
+    pub(crate) fn shut_down_js_threads(&self) {
+        if self.js_thread_group().is_some() {
+            Bun__JSThreads__shutDown(self.jsc_vm());
+        }
+    }
+
+    /// Ends the process, or the Worker, from one of its threads. The `exit` listeners run here,
+    /// unless they have run. The root does the rest, and this thread unwinds.
+    pub fn exit_from_js_thread(&self) {
+        // The main thread can be in a system call or in WebAssembly for any time.
+        const PATIENCE: Duration = Duration::from_secs(1);
+
+        let group = self.js_thread_group().expect("a thread has a group");
+        ExitHandler::dispatch_on_exit(self);
+        self.flush_before_exit();
+        bun_core::Output::flush();
+        self.handle_ref().request_termination();
+
+        if let Some(worker) = self.worker_ref() {
+            return worker.exit();
+        }
+        group.is_exit_requested.store(true, Ordering::Release);
+        group.root_handle.request_termination();
+
+        let _blocking = Blocking::enter();
+        let start = Instant::now();
+        while !group.is_root_exiting.load(Ordering::Acquire) {
+            if start.elapsed() > PATIENCE {
+                bun_core::Global::exit(u32::from(self.exit_handler.exit_code.get()));
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+}
+
+/// This thread has unwound from a termination.
+// HOST_EXPORT(Bun__JSThreads__didStopRunningScript, c)
+pub fn did_stop_running_script(vm: &VirtualMachine) {
+    if vm.is_js_thread() {
+        vm.handle_ref().stop();
+    }
+    exit_if_requested(vm);
+}
+
+fn exit_if_requested(vm: &VirtualMachine) {
+    if let Some(group) = vm.js_thread_group()
+        && group.is_exit_requested.load(Ordering::Acquire)
+        && !vm.is_js_thread()
+        && !group.is_root_exiting.swap(true, Ordering::AcqRel)
+    {
+        vm.exit_handler.requested.set(true);
+        vm.on_exit();
+        vm.global_exit();
+    }
+}
+
+#[cold]
+pub(crate) fn will_run_tasks(vm: &VirtualMachine) {
+    exit_if_requested(vm);
+    if !vm.jsc_vm().is_entered() {
+        vm.take_realm_settings();
+    }
+}
+
+/// Returns the group, which lives as long as the root.
+// HOST_EXPORT(Bun__JSThreads__willStartThread, c)
+pub fn will_start_thread(vm: &VirtualMachine) -> *const c_void {
+    let group = vm.js_thread_group.get_or_init(|| Arc::new(Group::new(vm)));
+    group.root_handle.add_keep_alive(1);
+    core::ptr::from_ref(group).cast()
+}
+
+/// # Safety
+/// `group` is what `will_start_thread` returned.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn Bun__JSThreads__didFinishThread(group: *const c_void) {
+    // SAFETY: fn contract.
+    let group = unsafe { &*group.cast::<Arc<Group>>() };
+    group.root_handle.add_keep_alive(-1);
+}
+
+/// Returns without calling `body` if the thread cannot have an event loop.
+///
+/// # Safety
+/// `group` is what `will_start_thread` returned, and `body` a `ScopedLambda<void()>` that creates
+/// and destroys this thread's `JSC::VM`.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn Bun__JSThreads__runNativeThread(group: *const c_void, body: *const c_void) {
+    // SAFETY: fn contract.
+    let group = unsafe { &*group.cast::<Arc<Group>>() };
+    bun_core::output::Source::configure_named_thread(bun_core::zstr!("JS Thread"));
+    if bun_uws::Loop::try_get().is_err() {
+        return;
+    }
+
+    let seed = group.seed.lock();
+    let mut env_loader = bun_core::handle_oom(seed.env_loader.clone_for_worker());
+    let options = InitOptions {
+        transform_options: seed.transform_options.clone(),
+        cli_args: Some(Arc::clone(&seed.cli_args)),
+        env_loader: Some(NonNull::from(&mut env_loader)),
+        graph: crate::virtual_machine::standalone_module_graph(),
+        js_thread_of: Some(Arc::clone(group)),
+        ..Default::default()
+    };
+    drop(seed);
+
+    let log = bun_ast::Log::default();
+    // SAFETY: the VM is freed below.
+    let log = unsafe { bun_ptr::detach_lifetime_ref(&log) };
+    let Ok(vm) = VirtualMachine::init(log, options) else {
+        // SAFETY: nothing is on the loop.
+        return unsafe { bun_uws::free_thread_loop() };
+    };
+    configure(vm);
+
+    // SAFETY: fn contract. `body` has been through `will_destroy_vm` when it returns.
+    unsafe {
+        Bun__JSThreads__call(body);
+        VirtualMachine::free_js_thread(VirtualMachine::get_mut_ptr());
+    }
+}
+
+impl Group {
+    /// # Safety
+    /// As `VirtualMachine::root_vm`.
+    pub(crate) unsafe fn root(&self) -> &VirtualMachine {
+        // SAFETY: the root is freed after its threads have ended.
+        unsafe { self.root.as_ref() }
+    }
+}
+
+fn configure(vm: &VirtualMachine) {
+    // SAFETY: these are set before the root runs JavaScript.
+    let root = unsafe { vm.root_vm() };
+    if let Some(worker) = root.worker.get() {
+        let _ = vm.worker.set(Arc::clone(worker));
+    }
+    vm.hot_reload.set(root.hot_reload.get());
+    vm.dns_result_order.set(root.dns_result_order.get());
+
+    vm.on_unhandled_rejection.set(on_unhandled_error);
+    // A collection is of every thread's heap, so the root's timers do for all.
+    vm.gc_controller.disabled.set(true);
+
+    vm.transpiler.with_mut(|transpiler| {
+        transpiler.resolver.env_loader = NonNull::new(transpiler.env);
+        transpiler.options.env.behavior = DotEnvBehavior::LoadAllWithoutInlining;
+        if let Some(graph) = vm.standalone_module_graph {
+            transpiler.resolver.standalone_module_graph = Some(graph);
+            bun_standalone_graph::StandaloneModuleGraph::apply_standalone_runtime_flags(
+                transpiler, graph,
+            );
+        }
+        // The root got through the same options.
+        let _ = transpiler.configure_defines();
+    });
+    vm.load_extra_env();
+}
+
+// HOST_EXPORT(Bun__JSThreads__attachGlobal, c)
+pub fn attach_global(vm: &VirtualMachine, global: &JSGlobalObject) {
+    vm.attach_global(core::ptr::from_ref(global).cast_mut());
+}
+
+/// # Safety
+/// `call_function` is a `ScopedLambda<void()>`.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn Bun__JSThreads__runThread(call_function: *const c_void) {
+    let vm = VirtualMachine::get();
+    vm.take_realm_settings();
+    {
+        let _scope = vm.event_loop().enter_scope();
+        // Only a termination comes out of it.
+        // SAFETY: fn contract.
+        let _ = crate::call_check_slow(vm.global(), || unsafe {
+            Bun__JSThreads__call(call_function)
+        });
+    }
+
+    // What is left was unref'd, and must not go on as part of the next thread. Closing it calls
+    // listeners, which can start more.
+    run_event_loop(vm);
+    while vm.script_allowed() && vm.close_what_js_thread_left_open() {
+        run_event_loop(vm);
+    }
+    vm.unhandled_error_counter.set(0);
+    bun_core::Output::flush();
+}
+
+fn run_event_loop(vm: &VirtualMachine) {
+    while vm.script_allowed() {
+        vm.tick();
+        if !vm.script_allowed() || !vm.is_event_loop_alive_despite_errors() {
+            break;
+        }
+        vm.auto_tick_active();
+    }
+}
+
+/// # Safety
+/// `vm` is the `VirtualMachine` of a native thread that has not been through `will_destroy_vm`.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn Bun__JSThreads__didRequestTermination(vm: *const VirtualMachine) {
+    // SAFETY: fn contract. The handle is for other threads.
+    unsafe { (*vm).handle_ref() }.request_termination();
+}
+
+// HOST_EXPORT(Bun__JSThreads__willDestroyVM, c)
+pub fn will_destroy_vm(vm: &VirtualMachine) {
+    vm.stop_js_thread();
+}
+
+/// An error of a task or an unhandled rejection that no listener of `process` took. As on the
+/// root's own thread, it ends the process or the Worker.
+fn on_unhandled_error(vm: &VirtualMachine, global: &JSGlobalObject, error: JSValue) {
+    let group = vm.js_thread_group().expect("a thread has a group");
+    if let Some(worker) = vm.worker_ref() {
+        crate::web_worker::on_unhandled_rejection(vm, global, error);
+        return worker.exit();
+    }
+    if isBunTest.load(Ordering::Relaxed) {
+        return post_to_root(global, error, |global, error| {
+            let _ = global.bun_vm().uncaught_exception(global, error, false);
+            Ok(())
+        });
+    }
+    vm.run_error_handler(error, None);
+    if !group.root_outlives_errors {
+        vm.exit_handler.exit_code.set(1);
+        vm.exit_from_js_thread();
+    }
+}
+
+pub type PostedFunction = fn(&JSGlobalObject, JSValue) -> JsResult<()>;
+
+fn post(to: &VmHandle, global: &JSGlobalObject, value: JSValue, function: PostedFunction) {
+    unsafe extern "C" fn run(global: &JSGlobalObject, value: JSValue, function: *const ()) {
+        // SAFETY: it is the argument of `post`.
+        let function = unsafe { core::mem::transmute::<*const (), PostedFunction>(function) };
+        // `CppTask::run` finds the exception.
+        let _ = crate::host_fn::to_js_host_call(global, || {
+            function(global, value).map(|()| JSValue::UNDEFINED)
+        });
+    }
+    let task = Bun__JSThreads__createTask(global, value, run, function as *const ());
+    drop(to.post::<CppTask>(task));
+}
+
+/// Calls `function` with `cell` in a task of the native thread that allocated it. If that is between
+/// two `new Thread`s, the task waits for the next.
+pub fn post_to_owner(global: &JSGlobalObject, cell: JSValue, function: PostedFunction) {
+    let owner = Bun__JSThreads__ownerOf(cell).cast::<VirtualMachine>();
+    // SAFETY: a VM outlives its cells. The handle is for other threads.
+    post(
+        unsafe { owner.as_ref() }.handle_ref(),
+        global,
+        cell,
+        function,
+    );
+}
+
+/// Calls `function` with `value` in a task of the thread that made the realm.
+pub fn post_to_root(global: &JSGlobalObject, value: JSValue, function: PostedFunction) {
+    let vm = global.bun_vm();
+    let root = vm.js_thread_group().map(|group| &group.root_handle);
+    post(root.unwrap_or(vm.handle_ref()), global, value, function);
+}

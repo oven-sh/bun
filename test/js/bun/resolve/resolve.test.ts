@@ -525,25 +525,6 @@ describe("NODE_PATH test", () => {
         "second/exports-pkg/lib/second-only.js",
         "second/second-pkg/lib/named.js",
       ),
-      "app/load.mjs": `
-        import { createRequire } from "node:module";
-        const require = createRequire(import.meta.url);
-        const attempt = async load => {
-          try {
-            return await load();
-          } catch (error) {
-            return error.code;
-          }
-        };
-        const loaded = {};
-        for (const specifier of JSON.parse(process.argv[2])) {
-          loaded[specifier] = [
-            await attempt(async () => (await import(specifier)).default),
-            await attempt(() => require(specifier)),
-          ];
-        }
-        console.log(JSON.stringify(loaded));
-      `,
       "app/resolve.mjs": `
         import { createRequire } from "node:module";
         import { join, relative, sep } from "node:path";
@@ -566,12 +547,30 @@ describe("NODE_PATH test", () => {
         console.log(types);
       `,
     });
+    // Each specifier is written as a literal, so the program loads the same files when it runs compiled.
+    const loadProgram = (specifiers: string[]) => `
+      const attempt = async load => {
+        try {
+          const loaded = await load();
+          return typeof loaded === "string" ? loaded : loaded.default;
+        } catch (error) {
+          return error.code;
+        }
+      };
+      (async () => {
+        console.log(JSON.stringify({
+          ${specifiers
+            .map(JSON.stringify)
+            .map(it => `${it}: [await attempt(() => import(${it})), await attempt(() => require(${it}))],`)
+            .join("\n")}
+        }));
+      })();
+    `;
     const nodePath = (dir: string) => [join(dir, "first"), join(dir, "second")].join(isWindows ? ";" : ":");
     const notFound = ["ERR_MODULE_NOT_FOUND", "MODULE_NOT_FOUND"];
     const both = (path: string) => [path, path];
 
     it("is resolved through it by import and require", async () => {
-      using dir = tempDir("node-path-exports", files());
       const expected = {
         "exports-pkg": both("first/exports-pkg/lib/index.js"),
         "exports-pkg/api/types": both("first/exports-pkg/lib/types.js"),
@@ -592,10 +591,10 @@ describe("NODE_PATH test", () => {
         // A name with a version is the name of a folder.
         "exports-pkg@1.0.0": both("first/exports-pkg@1.0.0/index.js"),
       };
-      const result = await bunRun(
-        ["--no-install", join(String(dir), "app", "load.mjs"), JSON.stringify(Object.keys(expected))],
-        { NODE_PATH: nodePath(String(dir)) },
-      );
+      using dir = tempDir("node-path-exports", { ...files(), "app/load.cjs": loadProgram(Object.keys(expected)) });
+      const result = await bunRun(["--no-install", join(String(dir), "app", "load.cjs")], {
+        NODE_PATH: nodePath(String(dir)),
+      });
       expect(result.stderr).toBe("");
       expect(JSON.parse(result.stdout)).toEqual(expected);
       expect(result.exitCode).toBe(0);
@@ -650,14 +649,13 @@ describe("NODE_PATH test", () => {
 
     // Mode 0311: a package in the directory can be opened by name, and the owner cannot list the directory.
     it.skipIf(isWindows || isRoot)("is resolved through it in a directory that cannot be listed", async () => {
-      using dir = tempDir("node-path-exports-unlisted", files());
+      const specifiers = ["exports-pkg", "exports-pkg/api/types", "exports-pkg/lib/hidden.js"];
+      using dir = tempDir("node-path-exports-unlisted", { ...files(), "app/load.cjs": loadProgram(specifiers) });
       chmodSync(join(String(dir), "first"), 0o311);
       try {
-        const specifiers = ["exports-pkg", "exports-pkg/api/types", "exports-pkg/lib/hidden.js"];
-        const result = await bunRun(
-          ["--no-install", join(String(dir), "app", "load.mjs"), JSON.stringify(specifiers)],
-          { NODE_PATH: nodePath(String(dir)) },
-        );
+        const result = await bunRun(["--no-install", join(String(dir), "app", "load.cjs")], {
+          NODE_PATH: nodePath(String(dir)),
+        });
         expect(result.stderr).toBe("");
         expect(JSON.parse(result.stdout)).toEqual({
           "exports-pkg": both("first/exports-pkg/lib/index.js"),
@@ -697,30 +695,37 @@ describe("NODE_PATH test", () => {
         "first/other/index.js": `module.exports = "other";`,
         "app/late.cjs": `
           const { mkdirSync, writeFileSync } = require("node:fs");
-          const { join } = require("node:path");
-          const attempt = specifier => {
+          const { join, relative, sep } = require("node:path");
+          const root = join(__dirname, "..");
+          const attempt = resolve => {
             try {
-              return require(specifier);
+              return relative(root, resolve()).split(sep).join("/");
             } catch (error) {
               return error.code;
             }
           };
-          const loaded = [attempt("other"), attempt("absent")];
-          const lib = join(__dirname, "..", "first", "late-pkg", "lib");
+          const found = [attempt(() => require.resolve("other")), attempt(() => require.resolve("absent"))];
+          const lib = join(root, "first", "late-pkg", "lib");
           mkdirSync(lib, { recursive: true });
           writeFileSync(join(lib, "..", "package.json"), JSON.stringify({ main: "./lib/main.js", exports: "./lib/exported.js" }));
-          for (const name of ["main", "exported", "hidden"]) {
-            writeFileSync(join(lib, name + ".js"), "module.exports = " + JSON.stringify(name) + ";");
-          }
-          loaded.push(attempt("late-pkg"), attempt("late-pkg/lib/hidden.js"));
-          console.log(JSON.stringify(loaded));
+          for (const name of ["main", "exported", "hidden"]) writeFileSync(join(lib, name + ".js"), "");
+          found.push(
+            attempt(() => require.resolve("late-pkg")),
+            attempt(() => require.resolve("late-pkg/lib/hidden.js")),
+          );
+          console.log(JSON.stringify(found));
         `,
       });
       const result = await bunRun(["--no-install", join(String(dir), "app", "late.cjs")], {
         NODE_PATH: nodePath(String(dir)),
       });
       expect(result.stderr).toBe("");
-      expect(JSON.parse(result.stdout)).toEqual(["other", "MODULE_NOT_FOUND", "exported", "MODULE_NOT_FOUND"]);
+      expect(JSON.parse(result.stdout)).toEqual([
+        "first/other/index.js",
+        "MODULE_NOT_FOUND",
+        "first/late-pkg/lib/exported.js",
+        "MODULE_NOT_FOUND",
+      ]);
       expect(result.exitCode).toBe(0);
     });
   });

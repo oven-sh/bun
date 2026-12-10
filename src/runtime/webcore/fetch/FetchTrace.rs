@@ -12,10 +12,10 @@ use bun_jsc::{
 };
 use bun_ptr::RefPtr;
 
-/// Keep in sync with DiagnosticsHook.h
+/// Keep in sync with internal/undici_channels.ts
 #[repr(i32)]
 #[derive(Clone, Copy)]
-enum RequestEvent {
+pub(crate) enum RequestEvent {
     WantedChunks,
     Create,
     Connecting,

@@ -1251,7 +1251,7 @@ mod _async_tasks {
     // `ReadFile`/`WriteFile` carry an `AbortSignal` field — opt them in so the
     // `const _ = assert!(…::HAVE_ABORT_SIGNAL)` invariants in `async_` hold and
     // `signal()` exposes it to `AsyncFSTask::run_from_js_thread`.
-    // SAFETY: as for `impl_fs_argument!`; the `AbortSignal` ref is thread-safe.
+    // SAFETY: as for `impl_fs_argument!`; the pool only asks the `AbortSignal` for `aborted()`, and the job is dropped on the JS thread.
     unsafe impl ThreadIsolatedArg for args::ReadFile<'static> {}
     // SAFETY: see above.
     unsafe impl ThreadIsolatedArg for args::WriteFile<'static> {}

@@ -818,6 +818,11 @@ impl ServerWebSocket {
         // the termination from its handler still pending: it belongs to that
         // frame, so this dispatch neither enters JS over it nor claims it.
         if handler.global_object().has_exception() {
+            if let Some(sig) = &signal
+                && handler.global_object().has_pending_termination_exception()
+            {
+                sig.signal(handler.global_object(), CommonAbortReason::ConnectionClosed);
+            }
             return Ok(());
         }
 
@@ -834,6 +839,9 @@ impl ServerWebSocket {
                 if !sig.aborted() {
                     sig.signal(handler.global_object(), CommonAbortReason::ConnectionClosed);
                 }
+            }
+            if global_object.has_exception() {
+                return Ok(());
             }
 
             let message_js = match bun_string_jsc::create_utf8_for_js(global_object, message) {

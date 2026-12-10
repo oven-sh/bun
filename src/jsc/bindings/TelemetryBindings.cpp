@@ -9,9 +9,9 @@
 #include "BunModuleRegistry.h"
 #include "BunProcess.h"
 #include "FormatStackTraceForJS.h"
+#include "GeneratedDOMException.h"
 #include "GeneratedTelemetry.h"
 #include "JSCommonJSModule.h"
-#include "JSDOMException.h"
 #include "JSFFIFunction.h"
 #include "ModuleGraph.h"
 #include "NodeAsyncHooks.h"
@@ -378,9 +378,11 @@ extern "C" __attribute__((minsize)) void Bun__Telemetry__describeError(JSGlobalO
     JSValue error = JSValue::decode(encodedError);
     String type, message, stack;
     if (JSObject* object = error.getObject()) {
-        if (auto* domException = dynamicDowncast<WebCore::JSDOMException>(object)) {
-            type = domException->wrapped().name();
-            message = domException->wrapped().message();
+        if (auto* domException = dynamicDowncast<Bindgen::Generated::JSDOMException>(object)) {
+            type = domException->m_name->value(globalObject);
+            RETURN_IF_EXCEPTION(scope, );
+            message = domException->m_message->value(globalObject);
+            RETURN_IF_EXCEPTION(scope, );
         } else {
             type = readString(globalObject, object, WebCore::builtinNames(vm).codePublicName(), runsGetters);
             RETURN_IF_EXCEPTION(scope, );

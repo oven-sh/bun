@@ -156,7 +156,7 @@ impl Default for Debugger {
 // in-param C++ only reads. Remaining args are by-value scalars.
 unsafe extern "C" {
     safe fn Bun__createJSDebugger(global: &JSGlobalObject) -> u32;
-    safe fn Bun__ensureDebugger(ctx_id: u32, wait: bool);
+    safe fn Bun__ensureDebugger(global: &JSGlobalObject, wait: bool);
     safe fn Bun__startJSDebuggerThread(
         global: &JSGlobalObject,
         ctx_id: u32,
@@ -203,10 +203,7 @@ impl Debugger {
         if !dbg.must_block_until_connected.get() {
             return;
         }
-        let (ctx_id, wait) = (
-            dbg.script_execution_context_id.get(),
-            dbg.wait_for_connection.get(),
-        );
+        let wait = dbg.wait_for_connection.get();
         // Reset `must_block_until_connected` on every exit path.
         scopeguard::defer! { dbg.must_block_until_connected.set(false); }
 
@@ -230,7 +227,7 @@ impl Debugger {
             );
         }
 
-        Bun__ensureDebugger(ctx_id, wait != Wait::Off);
+        Bun__ensureDebugger(this.global(), wait != Wait::Off);
 
         // Sleep up to 30ms for automatic inspection.
         const WAIT_FOR_CONNECTION_DELAY_MS: i64 = 30;
@@ -496,7 +493,7 @@ pub fn start_node_inspector_server(url: &mut BunString) -> bool {
 
     // Install Bun's controller before any yield can let a client
     // connectFrontend() to JSC's default one.
-    Bun__ensureDebugger(dbg.script_execution_context_id.get(), false);
+    Bun__ensureDebugger(this.global(), false);
     bun_analytics::features::debugger.fetch_add(1, Ordering::Relaxed);
 
     true

@@ -382,8 +382,8 @@ const calledFunctionsByPath: Readonly<Record<b.BuiltinPath, readonly b.CalledFun
   // They read process.stderr and process.stdout, and hold what they find.
   "console._stderr": outputStreams,
   "console._stdout": outputStreams,
-  // Worker.cpp jsFunctionSetNodeWorkerStdioPorts(), which the binding holds: from that call on the three properties are made of the ports.
-  "native:Cpp:Worker.cpp:createNodeWorkerThreadsBinding": [streamOfWorker(0), streamOfWorker(1), streamOfWorker(2)],
+  // setStdioPorts(), which the binding holds: from that call on the three properties are made of the ports.
+  "native:Bindgen:Worker.bind.ts:binding": [streamOfWorker(0), streamOfWorker(1), streamOfWorker(2)],
   "node:fs/promises": functionsIn("builtins/Fifo", "createFIFO"),
   "node:module.wrapper": [
     b.functionUsed(
@@ -423,14 +423,14 @@ const environmentObjects = ["%ImportMeta%.env", "Bun.env", "process.env", "proce
   when: b.whenObjectNobodyKnowsIsWritten,
 }));
 
-const workerConstructors = ["Worker", "native:Cpp:Worker.cpp:createNodeWorkerConstructor"];
+const workerConstructors = ["Worker", "native:Bindgen:Worker.bind.ts:nodeWorkerConstructor"];
 // Naming the class starts no worker. The binding is read where a worker is made.
 const startedWorkers: readonly b.CallingEntrySpec[] = [
   { path: "Worker", when: b.whenCallRunsOtherCode },
-  "native:Cpp:Worker.cpp:createNodeWorkerConstructor",
+  "native:Bindgen:Worker.bind.ts:nodeWorkerConstructor",
 ];
 
-const messagePortSources = ["MessageChannel", "MessagePort", "native:Cpp:Worker.cpp:createNodeWorkerThreadsBinding"];
+const messagePortSources = ["MessageChannel", "MessagePort", "native:Bindgen:Worker.bind.ts:binding"];
 
 const directStreamReaders: readonly b.CallingEntrySpec[] = [
   "ReadableStream",
@@ -449,7 +449,8 @@ const eventTargetSources = [
   "Performance",
   "WebSocket",
   "addEventListener",
-  "native:Cpp:JSWebSocket.cpp:createWebSocketBindingForWs",
+  "native:Bindgen:WebSocket.bind.ts:createWebSocket",
+  "native:Bindgen:WebSocket.bind.ts:createWebSocketOverStream",
   "onerror",
   "onmessage",
   "EventTarget.prototype.addEventListener",
@@ -644,7 +645,6 @@ const nativeCalls = [
       { file: "src/jsc/VirtualMachine.rs" },
       { file: inBindings("BunProcess.cpp"), times: 6 },
       { file: inBindings("BunProcess.h"), times: 2 },
-      { file: inBindings("webcore/MessagePort.cpp") },
     ],
     callers: [
       { file: "src/jsc/VirtualMachine.rs", caller: "unhandled_rejection_owned", times: 4, onBehalfOf: promises },
@@ -675,13 +675,13 @@ const nativeCalls = [
         onBehalfOf: nodeCryptoBinding,
       },
       {
-        file: inBindings("webcore/JSEventTarget.cpp"),
-        caller: "jsEventTargetPrototypeFunction_addEventListenerBody",
+        file: "src/jsc/webcore/EventTarget.rs",
+        caller: "warn_of_missing_listener",
         onBehalfOf: ["EventTarget.prototype.addEventListener", "addEventListener"],
       },
       {
-        file: inBindings("webcore/MessagePort.cpp"),
-        caller: "MessagePort::postMessage",
+        file: "src/jsc/webcore/MessagePort.rs",
+        caller: "close_with_warning",
         onBehalfOf: messagePortSources,
       },
       { file: "src/runtime/ipc.rs", caller: "on_ack_nack", onBehalfOf: channelUsers },
@@ -728,14 +728,14 @@ const nativeCalls = [
         calls: nextTickMaker,
       },
       {
-        file: inBindings("webcore/JSEventListener.cpp"),
-        caller: "jsFunctionEmitUncaughtExceptionNextTick",
+        file: "src/jsc/webcore/EventTarget.rs",
+        caller: "report_rejection_on_next_tick",
         onBehalfOf: eventTargetSources,
         calls: queuedByNativeCode(reportsExceptionCell, b.nativeMemory),
       },
       {
-        file: inBindings("webcore/JSWorker.cpp"),
-        caller: "JSWorkerDOMConstructor::construct",
+        file: inBindings("BunProcess.cpp"),
+        caller: "Bun__Process__emitWorkerEvent",
         onBehalfOf: workerConstructors,
         calls: queuedByNativeCode(emitsProcessEventCell, b.string, b.nativeMemory),
       },
@@ -812,10 +812,10 @@ const nativeCalls = [
         onBehalfOf: startedWorkers,
         calls: environmentObjectMade(listedWithValues),
       },
-      // It copies the object that the thread has. It makes none.
+      // The constructor copies the object that the thread has. It makes none.
       {
-        file: inBindings("webcore/JSWorker.cpp"),
-        caller: "JSWorkerDOMConstructor::construct",
+        file: inBindings("JSEnvironmentVariableMap.cpp"),
+        caller: "Bun__ProcessEnv__ifCreated",
         onBehalfOf: startedWorkers,
         calls: environmentObjectMade(listedWithValues),
       },
@@ -837,10 +837,8 @@ const callsOfInspect = b.nativeCalls({
   calls: [],
   otherMentions: [
     { file: inBindings("UtilInspect.cpp") },
-    { file: inBindings("ZigGlobalObject.cpp"), times: 2 },
+    { file: inBindings("ZigGlobalObject.cpp"), times: 3 },
     { file: inBindings("ZigGlobalObject.h") },
-    { file: inBindings("webcore/JSBroadcastChannel.cpp") },
-    { file: inBindings("webcore/JSPerformanceEntry.cpp") },
     { file: inBindings("webcore/JSURLSearchParams.cpp") },
     { file: inBindings("webcore/streams/WebStreamsInspectCustom.cpp") },
   ],
@@ -985,7 +983,7 @@ export default b.declarations(
     },
   }),
   // It reports what the promise of a listener was rejected with, as an exception that nobody has caught.
-  b.hostFunction(reportsExceptionCell, "JSEventListener.cpp", "jsFunctionEmitUncaughtException", {
+  b.hostFunction(reportsExceptionCell, "GeneratedEventTarget.cpp", "Bun__EventTarget__reportRejection", {
     args: { exception: b.any.optional },
     returns: b.undefined,
     capability: "js",

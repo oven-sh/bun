@@ -855,6 +855,8 @@ bool JSDatabaseSync::open(JSGlobalObject* globalObject, ThrowScope& scope)
         if (initial >= 0) sqlite3_limit(db.get(), info.id, initial);
     }
 
+    Bun::letOtherThreadsCollectDuringQueries(db.get());
+
     if (int r = sqlite3_busy_timeout(db.get(), m_config.timeout); r != SQLITE_OK) {
         throwSqliteReturnCodeError(globalObject, scope, db.get(), r);
         return false;
@@ -920,7 +922,7 @@ JSC_DECLARE_HOST_FUNCTION(jsDatabaseSyncDispose);
     auto& vm = JSC::getVM(globalObject);                                                      \
     auto scope = DECLARE_THROW_SCOPE(vm);                                                     \
     JSDatabaseSync* self = dynamicDowncast<JSDatabaseSync>(callFrame->thisValue());           \
-    if (Bun::throwIfOfOtherThread(globalObject, self, "A DatabaseSync"_s)) [[unlikely]]       \
+    if (Bun::throwIfOfAnotherThread(globalObject, self)) [[unlikely]]                         \
         return {};                                                                            \
     if (!self) [[unlikely]] {                                                                 \
         throwInvalidThisError(globalObject, scope, callFrame->thisValue(), "DatabaseSync"_s); \
@@ -953,7 +955,7 @@ JSC_DEFINE_HOST_FUNCTION(jsDatabaseSyncDispose, (JSGlobalObject * globalObject, 
     auto& vm = JSC::getVM(globalObject);
     auto scope = DECLARE_THROW_SCOPE(vm);
     JSDatabaseSync* self = dynamicDowncast<JSDatabaseSync>(callFrame->thisValue());
-    if (Bun::throwIfOfOtherThread(globalObject, self, "A DatabaseSync"_s)) [[unlikely]]
+    if (Bun::throwIfOfAnotherThread(globalObject, self)) [[unlikely]]
         return {};
     if (self && self->isOpen() && !self->isPublishing()) {
         self->closeInternal();
@@ -1811,7 +1813,7 @@ JSC_DEFINE_HOST_FUNCTION(jsDatabaseSyncCreateTagStore, (JSGlobalObject * globalO
 JSC_DEFINE_CUSTOM_GETTER(jsDatabaseSyncIsOpen, (JSGlobalObject * globalObject, EncodedJSValue thisValue, PropertyName))
 {
     JSDatabaseSync* self = dynamicDowncast<JSDatabaseSync>(JSValue::decode(thisValue));
-    if (Bun::throwIfOfOtherThread(globalObject, self, "A DatabaseSync"_s)) [[unlikely]]
+    if (Bun::throwIfOfAnotherThread(globalObject, self)) [[unlikely]]
         return {};
     if (!self) return JSValue::encode(jsUndefined());
     (void)globalObject;
@@ -1823,7 +1825,7 @@ JSC_DEFINE_CUSTOM_GETTER(jsDatabaseSyncIsTransaction, (JSGlobalObject * globalOb
     auto& vm = getVM(globalObject);
     auto scope = DECLARE_THROW_SCOPE(vm);
     JSDatabaseSync* self = dynamicDowncast<JSDatabaseSync>(JSValue::decode(thisValue));
-    if (Bun::throwIfOfOtherThread(globalObject, self, "A DatabaseSync"_s)) [[unlikely]]
+    if (Bun::throwIfOfAnotherThread(globalObject, self)) [[unlikely]]
         return {};
     if (!self) return JSValue::encode(jsUndefined());
     if (!self->isOpen()) {
@@ -1836,7 +1838,7 @@ JSC_DEFINE_CUSTOM_GETTER(jsDatabaseSyncLimits, (JSGlobalObject * globalObject, E
 {
     auto& vm = getVM(globalObject);
     JSDatabaseSync* self = dynamicDowncast<JSDatabaseSync>(JSValue::decode(thisValue));
-    if (Bun::throwIfOfOtherThread(globalObject, self, "A DatabaseSync"_s)) [[unlikely]]
+    if (Bun::throwIfOfAnotherThread(globalObject, self)) [[unlikely]]
         return {};
     if (!self) return JSValue::encode(jsUndefined());
     // Same wrapper for the lifetime of the DatabaseSync; it stays valid
@@ -2394,7 +2396,7 @@ JSC_DECLARE_HOST_FUNCTION(jsStatementSyncSetAllowUnknownNamedParameters);
     auto& vm = JSC::getVM(globalObject);                                                       \
     auto scope = DECLARE_THROW_SCOPE(vm);                                                      \
     JSStatementSync* self = dynamicDowncast<JSStatementSync>(callFrame->thisValue());          \
-    if (Bun::throwIfOfOtherThread(globalObject, self, "A StatementSync"_s)) [[unlikely]]       \
+    if (Bun::throwIfOfAnotherThread(globalObject, self)) [[unlikely]]                          \
         return {};                                                                             \
     if (!self) [[unlikely]] {                                                                  \
         throwInvalidThisError(globalObject, scope, callFrame->thisValue(), "StatementSync"_s); \
@@ -2643,7 +2645,7 @@ JSC_DEFINE_CUSTOM_GETTER(jsStatementSyncSourceSQL, (JSGlobalObject * globalObjec
     auto& vm = getVM(globalObject);
     auto scope = DECLARE_THROW_SCOPE(vm);
     JSStatementSync* self = dynamicDowncast<JSStatementSync>(JSValue::decode(thisValue));
-    if (Bun::throwIfOfOtherThread(globalObject, self, "A StatementSync"_s)) [[unlikely]]
+    if (Bun::throwIfOfAnotherThread(globalObject, self)) [[unlikely]]
         return {};
     if (!self) return JSValue::encode(jsUndefined());
     if (self->isFinalized()) {
@@ -2658,7 +2660,7 @@ JSC_DEFINE_CUSTOM_GETTER(jsStatementSyncExpandedSQL, (JSGlobalObject * globalObj
     auto& vm = getVM(globalObject);
     auto scope = DECLARE_THROW_SCOPE(vm);
     JSStatementSync* self = dynamicDowncast<JSStatementSync>(JSValue::decode(thisValue));
-    if (Bun::throwIfOfOtherThread(globalObject, self, "A StatementSync"_s)) [[unlikely]]
+    if (Bun::throwIfOfAnotherThread(globalObject, self)) [[unlikely]]
         return {};
     if (!self) return JSValue::encode(jsUndefined());
     if (self->isFinalized()) {
@@ -2771,7 +2773,7 @@ JSC_DEFINE_HOST_FUNCTION(jsStatementSyncIteratorNext, (JSGlobalObject * globalOb
     auto& vm = getVM(globalObject);
     auto scope = DECLARE_THROW_SCOPE(vm);
     auto* self = dynamicDowncast<JSStatementSyncIterator>(callFrame->thisValue());
-    if (Bun::throwIfOfOtherThread(globalObject, self, "The iterator of a StatementSync"_s)) [[unlikely]]
+    if (Bun::throwIfOfAnotherThread(globalObject, self)) [[unlikely]]
         return {};
     if (!self) [[unlikely]] {
         throwInvalidThisError(globalObject, scope, callFrame->thisValue(), "StatementSyncIterator"_s);
@@ -2828,7 +2830,7 @@ JSC_DEFINE_HOST_FUNCTION(jsStatementSyncIteratorReturn, (JSGlobalObject * global
     auto& vm = getVM(globalObject);
     auto scope = DECLARE_THROW_SCOPE(vm);
     auto* self = dynamicDowncast<JSStatementSyncIterator>(callFrame->thisValue());
-    if (Bun::throwIfOfOtherThread(globalObject, self, "The iterator of a StatementSync"_s)) [[unlikely]]
+    if (Bun::throwIfOfAnotherThread(globalObject, self)) [[unlikely]]
         return {};
     if (!self) [[unlikely]] {
         throwInvalidThisError(globalObject, scope, callFrame->thisValue(), "StatementSyncIterator"_s);
@@ -2931,7 +2933,7 @@ GCClient::IsoSubspace* JSNodeSqliteSession::subspaceForImpl(VM& vm)
     auto& vm = JSC::getVM(globalObject);                                                      \
     auto scope = DECLARE_THROW_SCOPE(vm);                                                     \
     JSNodeSqliteSession* self = dynamicDowncast<JSNodeSqliteSession>(callFrame->thisValue()); \
-    if (Bun::throwIfOfOtherThread(globalObject, self, "A Session"_s)) [[unlikely]]            \
+    if (Bun::throwIfOfAnotherThread(globalObject, self)) [[unlikely]]                         \
         return {};                                                                            \
     if (!self) [[unlikely]] {                                                                 \
         throwInvalidThisError(globalObject, scope, callFrame->thisValue(), "Session"_s);      \
@@ -3007,7 +3009,7 @@ JSC_DEFINE_HOST_FUNCTION(jsSessionDispose, (JSGlobalObject * globalObject, CallF
     auto& vm = JSC::getVM(globalObject);
     auto scope = DECLARE_THROW_SCOPE(vm);
     auto* self = dynamicDowncast<JSNodeSqliteSession>(callFrame->thisValue());
-    if (Bun::throwIfOfOtherThread(globalObject, self, "A Session"_s)) [[unlikely]]
+    if (Bun::throwIfOfAnotherThread(globalObject, self)) [[unlikely]]
         return {};
     if (!self || self->isStale() || self->session() == nullptr) {
         return JSValue::encode(jsUndefined());
@@ -3102,7 +3104,7 @@ GCClient::IsoSubspace* JSNodeSqliteLimits::subspaceForImpl(VM& vm)
 
 bool JSNodeSqliteLimits::getOwnPropertySlot(JSObject* object, JSGlobalObject* globalObject, PropertyName propertyName, PropertySlot& slot)
 {
-    if (slot.isVMInquiry() ? Bun::isOfOtherThread(globalObject->vm(), object) : Bun::throwIfOfOtherThread(globalObject, object, "A DatabaseSync"_s)) [[unlikely]]
+    if (slot.isVMInquiry() ? Bun::belongsToAnotherThread(object) : Bun::throwIfOfAnotherThread(globalObject, object)) [[unlikely]]
         return false;
     auto* self = uncheckedDowncast<JSNodeSqliteLimits>(object);
     // Only intercept the eleven known names; anything else (symbols,
@@ -3137,7 +3139,7 @@ bool JSNodeSqliteLimits::getOwnPropertySlot(JSObject* object, JSGlobalObject* gl
 
 bool JSNodeSqliteLimits::put(JSCell* cell, JSGlobalObject* globalObject, PropertyName propertyName, JSValue value, PutPropertySlot& slot)
 {
-    if (Bun::throwIfOfOtherThread(globalObject, cell, "A DatabaseSync"_s)) [[unlikely]]
+    if (Bun::throwIfOfAnotherThread(globalObject, cell)) [[unlikely]]
         return {};
     auto* self = uncheckedDowncast<JSNodeSqliteLimits>(cell);
     if (!propertyName.isSymbol()) {
@@ -3410,7 +3412,7 @@ JSStatementSync* JSNodeSqliteTagStore::prepare(JSGlobalObject* globalObject, Thr
     auto& vm = JSC::getVM(globalObject);                                                        \
     auto scope = DECLARE_THROW_SCOPE(vm);                                                       \
     JSNodeSqliteTagStore* self = dynamicDowncast<JSNodeSqliteTagStore>(callFrame->thisValue()); \
-    if (Bun::throwIfOfOtherThread(globalObject, self, "A SQLTagStore"_s)) [[unlikely]]          \
+    if (Bun::throwIfOfAnotherThread(globalObject, self)) [[unlikely]]                           \
         return {};                                                                              \
     if (!self) [[unlikely]] {                                                                   \
         throwInvalidThisError(globalObject, scope, callFrame->thisValue(), "SQLTagStore"_s);    \
@@ -3471,7 +3473,7 @@ JSC_DEFINE_HOST_FUNCTION(jsTagStoreClear, (JSGlobalObject * globalObject, CallFr
 JSC_DEFINE_CUSTOM_GETTER(jsTagStoreCapacity, (JSGlobalObject * globalObject, EncodedJSValue thisValue, PropertyName))
 {
     auto* self = dynamicDowncast<JSNodeSqliteTagStore>(JSValue::decode(thisValue));
-    if (Bun::throwIfOfOtherThread(globalObject, self, "A SQLTagStore"_s)) [[unlikely]]
+    if (Bun::throwIfOfAnotherThread(globalObject, self)) [[unlikely]]
         return {};
     if (!self) return JSValue::encode(jsUndefined());
     return JSValue::encode(jsNumber(static_cast<double>(self->capacity())));
@@ -3479,7 +3481,7 @@ JSC_DEFINE_CUSTOM_GETTER(jsTagStoreCapacity, (JSGlobalObject * globalObject, Enc
 JSC_DEFINE_CUSTOM_GETTER(jsTagStoreSize, (JSGlobalObject * globalObject, EncodedJSValue thisValue, PropertyName))
 {
     auto* self = dynamicDowncast<JSNodeSqliteTagStore>(JSValue::decode(thisValue));
-    if (Bun::throwIfOfOtherThread(globalObject, self, "A SQLTagStore"_s)) [[unlikely]]
+    if (Bun::throwIfOfAnotherThread(globalObject, self)) [[unlikely]]
         return {};
     if (!self) return JSValue::encode(jsUndefined());
     return JSValue::encode(jsNumber(static_cast<double>(self->size())));
@@ -3487,7 +3489,7 @@ JSC_DEFINE_CUSTOM_GETTER(jsTagStoreSize, (JSGlobalObject * globalObject, Encoded
 JSC_DEFINE_CUSTOM_GETTER(jsTagStoreDb, (JSGlobalObject * globalObject, EncodedJSValue thisValue, PropertyName))
 {
     auto* self = dynamicDowncast<JSNodeSqliteTagStore>(JSValue::decode(thisValue));
-    if (Bun::throwIfOfOtherThread(globalObject, self, "A SQLTagStore"_s)) [[unlikely]]
+    if (Bun::throwIfOfAnotherThread(globalObject, self)) [[unlikely]]
         return {};
     if (!self) return JSValue::encode(jsUndefined());
     auto* db = self->database();
@@ -3564,7 +3566,7 @@ JSC_DEFINE_HOST_FUNCTION(jsNodeSqliteBackup, (JSGlobalObject * globalObject, Cal
         return throwNodeArgType(globalObject, scope, "sourceDb"_s, "an object"_s);
     }
     auto* sourceDb = dynamicDowncast<JSDatabaseSync>(sourceVal);
-    if (Bun::throwIfOfOtherThread(globalObject, sourceDb, "A DatabaseSync"_s)) [[unlikely]]
+    if (Bun::throwIfOfAnotherThread(globalObject, sourceDb)) [[unlikely]]
         return {};
     if (!sourceDb) {
         return throwNodeArgType(globalObject, scope, "sourceDb"_s, "an object"_s);

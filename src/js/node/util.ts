@@ -308,14 +308,14 @@ function getHexStyleCache() {
 
 function getStyleCache() {
   if (styleCache === undefined) {
-    styleCache = { __proto__: null } as unknown as Record<string, TextStyle>;
+    const styles = { __proto__: null } as unknown as Record<string, TextStyle>;
     const colors = require("internal/util/inspect").inspect.colors;
     for (const key of ObjectGetOwnPropertyNames(colors)) {
       const codes = colors[key];
       if (codes) {
         const openNum = codes[0];
         const closeNum = codes[1];
-        styleCache[key] = {
+        styles[key] = {
           __proto__: null,
           openSeq: kEscape + openNum + kEscapeEnd,
           closeSeq: kEscape + closeNum + kEscapeEnd,
@@ -323,6 +323,7 @@ function getStyleCache() {
         };
       }
     }
+    styleCache = styles;
   }
   return styleCache;
 }
@@ -561,12 +562,13 @@ const uvErrorMessages = {
 let uvErrmap: Map<number, [string, string]> | undefined;
 function getUvErrmap() {
   if (uvErrmap === undefined) {
-    uvErrmap = new Map();
+    const errors = new Map<number, [string, string]>();
     const entries = internalErrorEntries();
     for (let i = 0; i < entries.length; i++) {
       const { code, name } = entries[i];
-      if (!uvErrmap.has(code)) uvErrmap.set(code, [name, uvErrorMessages[name] ?? name]);
+      if (!errors.has(code)) errors.set(code, [name, uvErrorMessages[name] ?? name]);
     }
+    uvErrmap = errors;
   }
   return uvErrmap;
 }
@@ -603,7 +605,7 @@ interface CallSiteObject {
   column: number;
 }
 
-function prepareCallSites(_err: Error, callSites: NodeJS.CallSite[]) {
+function prepareCallSites(_err: Error | undefined, callSites: NodeJS.CallSite[]) {
   const result: CallSiteObject[] = [];
   for (let i = 0; i < callSites.length; i++) {
     const callSite = callSites[i];
@@ -652,6 +654,9 @@ function getCallSites(frameCount = 10, options) {
   // Using kDefaultMaxCallStackSizeToCapture as reference
   validateInteger(frameCount, "frameCount", 1, 200);
 
+  if (USES_THREADS)
+    return prepareCallSites(undefined, require("internal/threads").captureCallSites(frameCount, getCallSites));
+
   // Capture with our own prepareStackTrace so a user-installed
   // Error.prepareStackTrace is never invoked, and so Error.stackTraceLimit
   // does not influence the number of frames returned.
@@ -693,8 +698,19 @@ let lazyAbortedRegistry: FinalizationRegistry<{
   ref: WeakRef<AbortSignal>;
   listener: (...args: any[]) => void;
 }>;
+function newAbortedRegistry(): typeof lazyAbortedRegistry {
+  return new FinalizationRegistry(({ ref, listener }) => {
+    const signal = ref.deref();
+    if (signal) signal.removeEventListener("abort", listener);
+  });
+}
+function abortedRegistry() {
+  return USES_THREADS
+    ? require("internal/threads").ofThread(newAbortedRegistry)
+    : (lazyAbortedRegistry ??= newAbortedRegistry());
+}
 function onAbortedCallback(promise: Promise<void>) {
-  lazyAbortedRegistry.unregister(promise);
+  abortedRegistry().unregister(promise);
 
   $resolvePromiseWithFirstResolvingFunctionCallCheck(promise, undefined);
 }
@@ -722,17 +738,10 @@ function aborted(signal: AbortSignal, resource: object) {
   const listener = createAbortedListener(promise);
   signal.addEventListener("abort", listener, resistStopPropagation({ __proto__: null, once: true }));
 
-  if (!lazyAbortedRegistry) {
-    lazyAbortedRegistry = new FinalizationRegistry(({ ref, listener }) => {
-      const signal = ref.deref();
-      if (signal) signal.removeEventListener("abort", listener);
-    });
-  }
-
   // When the resource is garbage collected, clear the listener from the
   // AbortSignal so we do not cause the AbortSignal itself to leak (AbortSignal
   // keeps alive until it is signaled).
-  lazyAbortedRegistry.register(
+  abortedRegistry().register(
     resource,
     {
       ref: new WeakRef(signal),

@@ -1161,6 +1161,15 @@ impl FFI {
             }
         }
 
+        if global_this.bun_vm().is_js_thread()
+            && (compile_c.symbols.map.values().iter()).any(Function::needs_napi_env)
+        {
+            return Err(bun_jsc::js_threads::throw_concurrent_access_error(
+                global_this,
+                "Node-API can only be used on the main thread",
+            ));
+        }
+
         // Now we compile the code with tinycc.
         let tcc_state = match compile_c.compile(global_this) {
             Ok(s) => s,
@@ -1230,6 +1239,7 @@ impl FFI {
                         true,
                         function.symbol_from_dynamic_library,
                     );
+                    bun_jsc::host_fn::set_function_data(cb, napi_env.map(NonNull::as_ptr));
                     // `cb` is rooted by the `symbolsValue` cached own-property set below.
                     obj.put(global_this, symbol_name, cb);
                     functions.put_index(global_this, i, cb)?;

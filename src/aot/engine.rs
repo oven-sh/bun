@@ -40,9 +40,9 @@ pub use crate::ir::generated::{
     AccessCountRecord, AccessRecord, AllocationRemarkRecord, BuiltinUseRecord, FeatureUseRecord,
     FormBytesRecord, FunctionNameRecord, InlinedStringRecord, InternalErrorRecord,
     LayoutNameRecord, LocaleUseRecord, MissingFunctionRecord, MissingModuleRecord,
-    ModuleBytesRecord, ObfuscatedSiteRecord, SourceLocation, TextRange, TypeOriginRecord,
-    TypeTestRecord, UnseenCodeRecord, UserDiagnosticRecord, Witness, WorkerEntryRecord,
-    WorkerStartRecord, WorkerURLStartRecord,
+    ModuleBytesRecord, ObfuscatedSiteRecord, SharingRemarkRecord, SourceLocation, TextRange,
+    TypeOriginRecord, TypeTestRecord, UnseenCodeRecord, UserDiagnosticRecord, Witness,
+    WorkerEntryRecord, WorkerStartRecord, WorkerURLStartRecord,
 };
 use crate::ir::generated::{
     AdmittedCode, CompileAction, CompileOptions, ExcludedCode, ImageForm, OutputOptions,
@@ -134,7 +134,9 @@ fn fill_record(record: &mut CompileOptions, request: &EngineRequest<'_>) {
     if options.runs_tests {
         record.admitted_code |= AdmittedCode::REPLACED_BUILTINS;
     }
-    if bun_core::env_var::BUN_DEBUG_TEST_AOT_THREADS.get() == Some(true) {
+    if options.asks_for_js_threads
+        || bun_core::env_var::BUN_DEBUG_TEST_AOT_THREADS.get() == Some(true)
+    {
         record.admitted_code |= AdmittedCode::THREADS;
     }
     if !options.omits_builtin_modules {
@@ -549,6 +551,7 @@ result_records! {
     access_counts: AccessCountRecord = AccessCounts,
     type_tests: TypeTestRecord = TypeTests,
     allocation_remarks: AllocationRemarkRecord = AllocationRemarks,
+    sharing_remarks: SharingRemarkRecord = SharingRemarks,
     bytes_by_form: FormBytesRecord = BytesByForm,
     function_names: FunctionNameRecord = FunctionNames,
     layout_names: LayoutNameRecord = LayoutNames,

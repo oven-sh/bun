@@ -891,11 +891,12 @@ let signalsToNamesMapping;
 function getSignalsToNamesMapping() {
   if (signalsToNamesMapping !== undefined) return signalsToNamesMapping;
 
-  signalsToNamesMapping = ObjectCreate(null);
+  const mapping = ObjectCreate(null);
   const names = getSignals();
   for (const key in names) {
-    signalsToNamesMapping[names[key]] = key;
+    mapping[names[key]] = key;
   }
+  signalsToNamesMapping = mapping;
 
   return signalsToNamesMapping;
 }

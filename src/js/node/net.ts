@@ -63,6 +63,11 @@ const {
 } = require("internal/net/symbols");
 const { addServerAbortSignalOption } = require("internal/net/server_abort_signal");
 const AsyncContextFrame = require("internal/async_context_frame");
+if (USES_THREADS) {
+  const nothing = () => undefined;
+  Object.$defineProperty(readInProgress, "socket", require("internal/threads").perThread(nothing));
+  Object.$defineProperty(readInProgress, "chunk", require("internal/threads").perThread(nothing));
+}
 
 type SocketHandle = Socket<SocketInstance> & {
   setTypeOfService?(tos: number): number | undefined;
@@ -1967,6 +1972,7 @@ function startReadingNT(self) {
 }
 
 Socket.prototype.connect = function connect(...args) {
+  if (USES_THREADS) require("internal/threads").checkOwner(this, "A socket");
   $debug("Socket.prototype.connect");
   // The closed handle cancels its queued write from the event loop. By then that would fail this connection.
   if (this.destroyed && this[kWriteReq]) onWriteComplete(this, this[kWriteReq].writeHandle, uv().UV_ECANCELED);
@@ -3368,6 +3374,7 @@ Server.prototype.unref = function unref() {
 };
 
 Server.prototype.close = function close(callback) {
+  if (USES_THREADS) require("internal/threads").checkOwner(this._handle, "A listening socket");
   this[kClusterListeningId] = (this[kClusterListeningId] || 0) + 1;
   if (typeof callback === "function") {
     if (!this._handle) {

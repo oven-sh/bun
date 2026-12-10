@@ -1,6 +1,7 @@
 #pragma once
 
 #include "root.h"
+#include "Bindgen/OwningThread.h"
 #include <JavaScriptCore/ThreadLocks.h>
 
 namespace Bun {
@@ -68,10 +69,7 @@ ALWAYS_INLINE auto lockWrapped(Wrapper& wrapper)
         return nullptr;
 }
 
-ALWAYS_INLINE bool isOfOtherThread(JSC::VM& vm, const JSC::JSCell* cell)
-{
-    return JSC::threadsEnabled() && &cell->owningVM() != &vm;
-}
+using Bindgen::belongsToAnotherThread;
 
 ALWAYS_INLINE bool isSpawnedThread(JSC::VM& vm)
 {
@@ -87,18 +85,13 @@ ALWAYS_INLINE bool hasRacyBytes(Buffer* buffer)
     return buffer->isShared() || (JSC::threadsEnabled() && hasSpawnedThreadsSlow());
 }
 
-bool throwIfOfOtherThreadSlow(JSC::JSGlobalObject*, JSC::JSValue, ASCIILiteral what);
+bool throwIfOfAnotherThreadSlow(JSC::JSGlobalObject*, JSC::JSValue);
 bool throwIfSpawnedThreadSlow(JSC::JSGlobalObject*, ASCIILiteral what);
 
 // These return true if they have thrown a ConcurrentAccessError. A primitive, or the empty value, belongs to every thread.
-[[nodiscard]] ALWAYS_INLINE bool throwIfOfOtherThread(JSC::JSGlobalObject* globalObject, JSC::JSValue value, ASCIILiteral what)
+[[nodiscard]] ALWAYS_INLINE bool throwIfOfAnotherThread(JSC::JSGlobalObject* globalObject, JSC::JSValue value)
 {
-    return JSC::threadsEnabled() && throwIfOfOtherThreadSlow(globalObject, value, what);
-}
-
-[[nodiscard]] ALWAYS_INLINE bool throwIfStreamOfOtherThread(JSC::JSGlobalObject* globalObject, JSC::JSValue value)
-{
-    return throwIfOfOtherThread(globalObject, value, "A stream"_s);
+    return JSC::threadsEnabled() && throwIfOfAnotherThreadSlow(globalObject, value);
 }
 
 [[nodiscard]] ALWAYS_INLINE bool throwIfSpawnedThread(JSC::JSGlobalObject* globalObject, ASCIILiteral what)
@@ -109,7 +102,7 @@ bool throwIfSpawnedThreadSlow(JSC::JSGlobalObject*, ASCIILiteral what);
 void postToThreadOf(JSC::JSCell*, WTF::Function<void()>&&);
 
 // Makes the same call again, from a task of the thread that made the cell. Gives a promise for the result.
-JSC::EncodedJSValue repeatCallOnThreadOf(JSC::JSCell*, JSC::JSGlobalObject*, JSC::CallFrame*);
+JSC::EncodedJSValue repeatCallOnThreadOf(JSC::JSCell*, JSC::JSGlobalObject*, JSC::CallFrame*, JSC::JSPromise* result = nullptr);
 
 // A finalizer runs on the thread whose heap has the cell. For a cell of another thread this gives one of this thread's, which
 // dies with it.

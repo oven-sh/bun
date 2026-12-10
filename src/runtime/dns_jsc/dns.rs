@@ -70,15 +70,29 @@ type Sockaddr = netc::sockaddr;
 
 #[inline]
 fn global_resolver(global_this: &JSGlobalObject) -> &'static RefPtr<Resolver> {
-    crate::jsc_hooks::dns_resolver().get_or_init(|| {
+    let vm = global_this.bun_vm();
+    let resolver = crate::jsc_hooks::dns_resolver().get_or_init(|| {
         let options = bun_dns_client::Options {
             timeout: None,
             max_timeout: None,
             tries: 4,
         };
         // The VM-global resolver serves every context of the realm.
-        RefPtr::new(Resolver::setup(global_this.bun_vm(), None, options))
-    })
+        RefPtr::new(Resolver::setup(vm, None, options))
+    });
+    if bun_core::js_threads::enabled() {
+        let servers = vm.realm_state().dns_servers.lock().clone();
+        if let Some(servers) = servers
+            && resolver
+                .realm_servers
+                .replace(Some(servers.clone()))
+                .as_ref()
+                != Some(&servers)
+        {
+            resolver.replace_servers(&servers);
+        }
+    }
+    resolver
 }
 
 bun_output::declare_scope!(DNSLookup, visible);
@@ -1799,6 +1813,8 @@ pub(crate) struct Resolver {
     /// to query. `None`: the VM-global one, which is the realm's whatever the realm's context is
     /// called by then (`bun test --isolate` renews it for every file).
     made_in: Option<bun_jsc::ContextId>,
+    /// The `RealmState::dns_servers` that the default resolver of a thread has applied.
+    realm_servers: Cell<Option<bun_jsc::realm_state::DnsServers>>,
     pub(crate) vm: bun_ptr::BackRef<VirtualMachine>, // JSC_BORROW (BACKREF — VirtualMachine outlives the resolver; read-only after init)
     options: bun_dns_client::Options,
 
@@ -1952,6 +1968,7 @@ impl Resolver {
             ref_count: bun_ptr::RefCount::init(),
             client: JsCell::new(None),
             made_in,
+            realm_servers: Cell::new(None),
             vm: bun_ptr::BackRef::new(vm),
             options,
             event_loop_timer: EventLoopTimer::init_paused(EventLoopTimerTag::DNSResolver),
@@ -2505,10 +2522,19 @@ impl Resolver {
 
         let entries = Self::servers_from_js(cx.global(), servers.to_js());
         let entries = entries.inspect_err(|_| self.update_timer())?;
-        let answers = self.with_client(|client| client.set_servers(&entries));
+        self.replace_servers(&entries);
+        if bun_core::js_threads::enabled() && self.made_in.is_none() {
+            let servers = Some(entries.into());
+            self.realm_servers.set(servers.clone());
+            *VirtualMachine::get().realm_state().dns_servers.lock() = servers;
+        }
+        Ok(true)
+    }
+
+    fn replace_servers(self: &RefPtr<Self>, servers: &[(IpAddr, u16)]) {
+        let answers = self.with_client(|client| client.set_servers(servers));
         self.update_timer();
         self.complete_later(answers);
-        Ok(true)
     }
 
     pub(crate) fn constructor(
@@ -2585,7 +2611,10 @@ impl Resolver {
 
     pub(crate) fn set_connect_result_order(order: &[u8]) {
         // The order and the DNS cache are process-wide, so a Worker must not change them for the other threads.
-        if !VirtualMachine::get().is_main_thread.get() {
+        let vm = VirtualMachine::get();
+        let is_of_main_thread =
+            (vm.js_thread_group()).is_some_and(|group| group.root_is_main_thread());
+        if !vm.is_main_thread.get() && !is_of_main_thread {
             return;
         }
         if let Some(order) = Order::from_string(order) {

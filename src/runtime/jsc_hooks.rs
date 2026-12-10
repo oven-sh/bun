@@ -230,6 +230,7 @@ pub(crate) unsafe fn runtime_state_ptr_of(vm: *mut VirtualMachine) -> *mut Runti
 /// `RuntimeState.ssl_ctx_cache` (this crate). The cached `SSL_CTX*` is held
 /// until `tls.DEFAULT_CIPHERS` is assigned so the weak-cache entry never tombstones.
 pub(crate) fn default_client_ssl_ctx(vm: &VirtualMachine) -> bun_boringssl::c::OwnedSslCtx {
+    vm.take_realm_settings();
     let slot = &vm.rare_data().default_client_ssl_ctx;
     if slot.get().is_none() {
         let mut err = bun_uws::create_bun_socket_error_t::none;
@@ -276,7 +277,7 @@ fn ssl_ctx_cache_get_or_create(
 /// VM init does that names a `bun_runtime` type.
 fn init_runtime_state(vm: &VirtualMachine, opts: &InitOptions) -> OpaqueRuntimeState {
     let state = bun_core::heap::into_raw(Box::new(RuntimeState {
-        timer: timer::All::init(),
+        timer: timer::All::init(vm),
         sql_rare: Default::default(),
         ssl_ctx_cache: Default::default(),
         dns_resolver: core::cell::OnceCell::new(),
@@ -1340,7 +1341,7 @@ fn stop_watches_for_vm_teardown() {
 
 pub(crate) fn hot_reload_generation() -> f64 {
     let vm = VirtualMachine::get();
-    if vm.hot_reload.get() == bun_jsc::virtual_machine::HotReload::Hot {
+    if vm.hot_reload.get() == bun_jsc::virtual_machine::HotReload::Hot && !vm.is_js_thread() {
         f64::from(vm.hot_reload_counter.get())
     } else {
         -1.0
@@ -1549,8 +1550,7 @@ fn console_print_runtime_object_inner<const C: bool>(
 ) -> JsResult<bool> {
     use crate::api::BuildArtifact;
     use crate::api::archive::Archive;
-    use crate::generated_bindgen::response::{js_Request, js_Response};
-    use crate::webcore::{Blob, S3Client};
+    use crate::webcore::{Blob, Request, Response, S3Client};
     use core::fmt::Write as _;
 
     macro_rules! pf {
@@ -1576,14 +1576,13 @@ fn console_print_runtime_object_inner<const C: bool>(
     }
     let global = formatter.global_this;
 
-    // SAFETY: it is only read.
-    if let Some(response) = unsafe { js_Response::from_js_of_any_thread(&value) } {
+    let value = crate::webcore::body::for_printing(global, value)?;
+    if let Some(response) = value.as_class_ref::<Response>() {
         let mut w = AsFmt::new(writer_);
         let result = response.write_format::<_, _, C>(formatter, &mut w);
         return rethrow_pending(global, result.is_err());
     }
-    // SAFETY: it is only read.
-    if let Some(request) = unsafe { js_Request::from_js_of_any_thread(&value) } {
+    if let Some(request) = value.as_class_ref::<Request>() {
         let mut w = AsFmt::new(writer_);
         let result = request.write_format::<_, _, C>(value, formatter, &mut w);
         return rethrow_pending(global, result.is_err());

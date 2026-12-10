@@ -10,7 +10,7 @@ using namespace JSC;
 static std::unique_ptr<Bun::SecureContextCache>& secureContextCacheOf(Zig::GlobalObject* global)
 {
     VM& vm = global->vm();
-    return Bun::isOfOtherThread(vm, global) ? Bun::BindingsOfThread::of(vm).secureContextCache : global->m_secureContextCache;
+    return Bun::belongsToAnotherThread(global) ? Bun::BindingsOfThread::of(vm).secureContextCache : global->m_secureContextCache;
 }
 
 // Called from Rust (`SecureContext::intern`). Returns the cached JSSecureContext

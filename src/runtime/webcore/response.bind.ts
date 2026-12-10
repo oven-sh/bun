@@ -3,10 +3,12 @@ import * as table from "../../codegen/builtins/lib.ts";
 
 const js = { capability: "js", throws: true } as const;
 const getter = { getter: b.any.returning("string"), capability: "js" } as const;
+/** Of what does not change. */
+const fixed = { ...getter, threads: "any" } as const;
 const cached = { ...getter, cache: true, ...js } as const;
 const headers = { ...cached, getter: b.any.returning("Headers") } as const;
 /** Reads the whole body. */
-const read = { returns: b.any.returning("Promise"), ...js } as const;
+const read = { returns: b.any.returning("Promise"), ...js, threads: "forwarded" } as const;
 
 /** Members of the trait `BodyMixin`. */
 const body = {
@@ -26,8 +28,7 @@ const clone = (name: "Request" | "Response") =>
 
 export const Request = b.class({
   rustPath: "crate::webcore::Request",
-  threads: "locked",
-  sharedWhile: "is_shared",
+  threads: "claimed",
   refCounted: true,
   thisValue: "js_ref",
   final: false,
@@ -45,23 +46,23 @@ export const Request = b.class({
     body: body.body,
     bodyUsed: body.bodyUsed,
     bytes: body.bytes,
-    cache: getter,
-    clone: { ...clone("Request"), threads: "owner" },
-    credentials: getter,
-    destination: getter,
+    cache: fixed,
+    clone: clone("Request"),
+    credentials: fixed,
+    destination: fixed,
     formData: body.formData,
-    headers,
-    integrity: getter,
+    headers: { ...headers, threads: "any" },
+    integrity: fixed,
     json: body.json,
-    method: { ...getter, threads: "any" },
-    mode: getter,
-    redirect: getter,
+    method: fixed,
+    mode: fixed,
+    redirect: fixed,
     referrer: getter,
-    referrerPolicy: getter,
-    signal: { getter: b.any.returning("AbortSignal"), capability: "js", cache: true, threads: "owner" },
+    referrerPolicy: fixed,
+    signal: { getter: b.any.returning("AbortSignal"), capability: "js", cache: true, threads: "any" },
     text: body.text,
     textStream: body.textStream,
-    url: cached,
+    url: { ...cached, threads: "any" },
   },
 });
 
@@ -69,8 +70,7 @@ const factory = { args: { args: b.any.variadic }, returns: b.any.returning("Resp
 
 export const Response = b.class({
   rustPath: "crate::webcore::Response",
-  threads: "locked",
-  sharedWhile: "is_shared",
+  threads: "claimed",
   refCounted: true,
   thisValue: "js_ref",
   overridesToJS: true,
@@ -96,7 +96,7 @@ export const Response = b.class({
     statusText: cached,
     text: body.text,
     textStream: body.textStream,
-    type: getter,
+    type: fixed,
     url: cached,
   },
   static: {

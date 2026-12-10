@@ -206,18 +206,22 @@ class Utf8Stream extends EventEmitter {
   }
 
   write(data) {
+    if (USES_THREADS) require("internal/threads").checkOwner(this, "A stream");
     return this.#write(data);
   }
 
   flush(cb: ((err?: Error | null) => void) | null = function (_err) {}) {
+    if (USES_THREADS) require("internal/threads").checkOwner(this, "A stream");
     this.#flush(cb);
   }
 
   flushSync() {
+    if (USES_THREADS) require("internal/threads").checkOwner(this, "A stream");
     return this.#flushSync();
   }
 
   reopen(file?) {
+    if (USES_THREADS) require("internal/threads").checkOwner(this, "A stream");
     if (this.#destroyed) {
       throw $ERR_INVALID_STATE("Utf8Stream is destroyed");
     }
@@ -259,6 +263,7 @@ class Utf8Stream extends EventEmitter {
   }
 
   end() {
+    if (USES_THREADS) require("internal/threads").checkOwner(this, "A stream");
     if (this.#destroyed) {
       throw $ERR_INVALID_STATE("Utf8Stream is destroyed");
     }
@@ -288,6 +293,7 @@ class Utf8Stream extends EventEmitter {
   }
 
   destroy() {
+    if (USES_THREADS) require("internal/threads").checkOwner(this, "A stream");
     if (this.#destroyed) {
       return;
     }

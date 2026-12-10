@@ -152,10 +152,7 @@ pub(crate) fn note_commonjs_evaluation(this: &VirtualMachine, specifier: JSValue
 /// the next tick on the event loop.
 // HOST_EXPORT(Bun__closeChildIPC, c)
 pub(crate) fn close_child_ipc(global: &JSGlobalObject) {
-    let vm = global.bun_vm();
-    if let Some(current_ipc) = crate::ipc_host::get_ipc_instance(vm) {
-        current_ipc.data().disconnect();
-    }
+    crate::ipc_host::disconnect(global);
 }
 
 // ─── sql_jsc bridge — `bun_sql_jsc::jsc::SqlRuntimeHooks` vtable ─────────────

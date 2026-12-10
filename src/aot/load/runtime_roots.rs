@@ -90,6 +90,8 @@ pub(crate) struct FurtherLibraryCode<'a> {
     pub serves_unseen_code: bool,
     pub loads_code_from_disk: bool,
     pub has_file_that_asks_for_it: bool,
+    /// `Atomics` then reads properties under any key, which was not known when the files were resolved.
+    pub uses_threads: bool,
 }
 
 #[derive(Default)]
@@ -167,7 +169,8 @@ pub(crate) fn collect_runtime_roots(
     let mut asks_module_of_host = used_at_start.has_module_of_host();
     let mut named: Vec<RuntimeModule> = Vec::new();
     let mut lets_in_what_nobody_names = further.has_file_that_asks_for_it;
-    let mut lets_it_in_beside_uses_of_files = used_at_start.lets_in_what_nobody_names;
+    let mut lets_it_in_beside_uses_of_files =
+        used_at_start.lets_in_what_nobody_names || further.uses_threads;
     let mut asks_of_texts = used_at_start.asks;
     const FILES_IN_CHUNK: usize = 256;
     let chunks: Vec<&[FileId]> = application
@@ -425,6 +428,7 @@ mod tests {
         serves_unseen_code: false,
         loads_code_from_disk: false,
         has_file_that_asks_for_it: false,
+        uses_threads: false,
     };
 
     fn collect_roots_of(source: &str, runtime_modules: &RuntimeModules) -> RuntimeRoots {

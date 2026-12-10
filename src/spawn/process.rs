@@ -234,11 +234,13 @@ impl Process {
     #[cfg(unix)]
     #[must_use]
     pub fn wait_posix(&self, sync_: bool, rusage: &mut Rusage) -> Option<PendingExit> {
+        let blocking = sync_.then(bun_core::js_threads::Blocking::enter);
         let waitpid_result = posix_spawn::wait4(
             self.pid,
             if sync_ { 0 } else { libc::WNOHANG as u32 },
             Some(rusage),
         );
+        drop(blocking);
         self.on_wait_pid(&waitpid_result)
     }
 
@@ -695,7 +697,11 @@ impl Process {
 
     fn wait_windows(self: &RefPtr<Self>, sync_: bool, rusage: &mut Rusage) -> Option<PendingExit> {
         let timeout_ms = if sync_ { w::INFINITE } else { 0 };
-        if w::kernel32::WaitForSingleObject(self.os_handle()?, timeout_ms) == w::WAIT_OBJECT_0 {
+        let handle = self.os_handle()?;
+        let blocking = sync_.then(bun_core::js_threads::Blocking::enter);
+        let waited = w::kernel32::WaitForSingleObject(handle, timeout_ms);
+        drop(blocking);
+        if waited == w::WAIT_OBJECT_0 {
             return self.collect_exit(rusage);
         }
         let err = self.watch_windows().err()?;

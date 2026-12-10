@@ -104,7 +104,15 @@ impl SystemError {
 
     /// Node's `TypeError("fetch failed" | "terminated", { cause })`, where the `cause` is this error. The fields of
     /// this error, `code` among them, are on the `TypeError` too.
-    pub fn to_fetch_error_instance(mut self, global: &JSGlobalObject, terminated: bool) -> JSValue {
+    pub fn to_fetch_error_instance(self, global: &JSGlobalObject, terminated: bool) -> JSValue {
+        self.to_fetch_error_and_cause(global, terminated).0
+    }
+
+    pub fn to_fetch_error_and_cause(
+        mut self,
+        global: &JSGlobalObject,
+        terminated: bool,
+    ) -> (JSValue, JSValue) {
         let cause = self.clone().to_error_instance(global);
         self.message = String::static_(if terminated {
             "terminated"
@@ -113,7 +121,7 @@ impl SystemError {
         });
         let error = self.to_type_error_instance(global);
         error.put_non_enumerable(global, b"cause", cause);
-        error
+        (error, cause)
     }
 
     /// Like `to_error_instance` but populates the error's stack trace with async

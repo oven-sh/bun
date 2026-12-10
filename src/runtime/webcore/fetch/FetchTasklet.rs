@@ -916,12 +916,15 @@ impl FetchTasklet {
         if let Some(trace) = &mut self.trace {
             let is_abort = self.result.fail.is_none() || self.result.is_abort();
             let global = &self.global_this;
-            let is_network_error = matches!(err, BodyValueError::NetworkError { .. });
-            let mut error = err.to_js(global);
-            // undici's channels publish what the `TypeError` wraps.
-            if is_network_error {
-                error = error.get(global, "cause").ok().flatten().unwrap_or(error);
-            }
+            let error = if let BodyValueError::NetworkError { error, terminated } = &mut err {
+                // undici's channels publish what the `TypeError` wraps.
+                let (wrapper, cause) =
+                    core::mem::take(error).to_fetch_error_and_cause(global, *terminated);
+                err = BodyValueError::JSValue(jsc::strong::Optional::create(wrapper, global));
+                cause
+            } else {
+                err.to_js(global)
+            };
             trace.remember_error(global, error, is_abort);
         }
         err

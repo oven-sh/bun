@@ -305,7 +305,7 @@ impl BlockList {
 
     /// Like Node, ignores what does not look like one of `rules`.
     fn add_rule_from_text(&self, cx: &mut JsScope<'_>, rule: &[u8]) -> JsResult<()> {
-        let mut words = rule.split(|&c| c == b' ');
+        let mut words = strings::split(rule, b" ");
         let (Some(kind), Some(family), Some(value)) = (words.next(), words.next(), words.next())
         else {
             return Ok(());
@@ -313,7 +313,7 @@ impl BlockList {
         let looks_valid = |address: &[u8]| match family {
             b"IPv4" => {
                 let mut parts = 0;
-                address.split(|&c| c == b'.').all(|part| {
+                strings::split(address, b".").all(|part| {
                     parts += 1;
                     matches!(part.len(), 1..=3) && part.iter().all(u8::is_ascii_digit)
                 }) && parts == 4

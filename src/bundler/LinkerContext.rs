@@ -818,7 +818,7 @@ impl<'l, 'a> LinkerContext<'l, 'a> {
             .map(|chunk| self.why_chunk_is_strict(chunk))
             .collect();
         let mut files: Vec<_> = self.bundle.sloppy_only_syntax.iter().collect();
-        files.sort_unstable_by_key(|(source_index, _)| *source_index);
+        files.sort_by_number(|(source_index, _)| *source_index);
 
         for (source_index, found) in files {
             let holders = chunks.iter().zip(&strict).filter_map(|(chunk, why)| {

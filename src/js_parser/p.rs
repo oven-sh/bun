@@ -3453,7 +3453,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 }
             }
         }
-        found.sort_unstable_by_key(|it| it.0);
+        found.sort_by_number(|it| it.0 as u32);
 
         let mut why_module: Option<bun_ast::Data> = None;
         for (index, strict_mode, is_module_top_level, last) in found {

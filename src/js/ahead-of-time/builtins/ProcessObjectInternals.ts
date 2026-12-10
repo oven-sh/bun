@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/builtins/ProcessObjectInternals.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 69506b1af67166a28dcbd8e1699dde3d232539f48af88de4a5d371a5ae5e702f.
+// Written against that file with the SHA-256 fc80437c26605f2e9992d51ea3d1ddb9e78701de139fdc08c1f8cdf7fc5c86c9.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 /*
@@ -91,9 +91,6 @@ export function getStdioWriteStream(
         callback();
       },
     }) as StdioWriteStream;
-    stream.fd = fd;
-    stream._isStdio = true;
-    return [stream, undefined];
   } else {
     const fs = require("node:fs");
     stream = new fs.WriteStream(null, { autoClose: false, fd, $fastPath: true });
@@ -135,7 +132,7 @@ export function getStdioWriteStream(
   stream.fd = fd;
 
   // Node's is a TTY, a Pipe or a TCP. Command-line tools call setBlocking(true) before native code writes to the descriptor.
-  if (isTTY || fdType !== BunProcessStdinFdType.file) {
+  if (isTTY || (fdType !== BunProcessStdinFdType.file && fdType !== BunProcessStdinFdType.closed)) {
     const setStdioBlocking = $bindgen("node_process.bind.ts", "setStdioBlocking");
     let hasRef = true;
     stream._handle = {
@@ -276,8 +273,14 @@ export function getStdinStream(process: NodeJS.Process, fd: number, isTTY: boole
   // Both in one tick, as in the stream layer: when 'error' throws because nothing listens, no 'close' listener runs after it. Node exits there.
   function emitErrorAndClose(err: Error) {
     const state = stream._readableState;
-    state.errorEmitted = true;
-    stream.emit("error", err);
+    // The stream layer read process.nextTick when it loaded. When the program replaced it since, the layer's tick came first.
+    if (!state.errorEmitted) {
+      state.errorEmitted = true;
+      stream.emit("error", err);
+    } else if (!state.closeEmitted) {
+      // That tick threw.
+      return;
+    }
     state.closeEmitted = true;
     stream.emit("close", true);
   }

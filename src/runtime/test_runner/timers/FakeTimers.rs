@@ -138,7 +138,7 @@ impl Api {
         match self {
             Api::NextTick => bun_jsc::cpp::Bun__FakeTimers__processObject(global),
             Api::Date => bun_jsc::cpp::Bun__FakeTimers__dateConstructor(global),
-            Api::Performance => bun_jsc::cpp::Bun__FakeTimers__performanceObject(global),
+            Api::Performance => JsHeap::from_global(global).performance_object().to_js(),
             _ => global.to_js_value(),
         }
     }

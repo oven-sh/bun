@@ -14,8 +14,6 @@
 #ifndef HEADERS_HANDWRITTEN
 #define HEADERS_HANDWRITTEN
 typedef struct VirtualMachine VirtualMachine;
-// exists to make headers.h happy
-typedef struct CppWebSocket CppWebSocket;
 
 namespace WTF {
 class String;
@@ -89,6 +87,8 @@ template<typename T>
 struct FfiSlice {
     const T* ptr;
     size_t len;
+
+    std::span<const T> span() const { return { ptr, len }; }
 };
 static_assert(sizeof(FfiSlice<uint8_t>) == 2 * sizeof(void*) && alignof(FfiSlice<uint8_t>) == alignof(void*));
 static_assert(std::is_aggregate_v<FfiSlice<uint8_t>> && std::is_trivially_copyable_v<FfiSlice<uint8_t>>);
@@ -409,11 +409,6 @@ typedef struct StringPointer {
     uint32_t len;
 } StringPointer;
 #endif
-
-typedef void WebSocketHTTPClient;
-typedef void WebSocketHTTPSClient;
-typedef void WebSocketClient;
-typedef void WebSocketClientTLS;
 
 #ifndef __cplusplus
 typedef struct Bun__ArrayBuffer Bun__ArrayBuffer;

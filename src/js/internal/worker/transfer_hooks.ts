@@ -1,4 +1,4 @@
-// What SerializedScriptValue.cpp calls for the objects of internal/worker/js_transferable.
+// What structured_clone/transferable.rs calls for the objects of internal/worker/js_transferable.
 const {
   kClone,
   kDeserialize,
@@ -31,7 +31,12 @@ function serializeWith(object, method) {
   const result = $isCallable(method) ? method.$call(object) : undefined;
   if (!$isObject(result)) throw new DOMException("Cannot clone object of unsupported type.", "DataCloneError");
   const socket = result[kOwnedSocket];
-  return [result.data, result.deserializeInfo, socket ?? result[kOwnedDescriptor], socket !== undefined];
+  return {
+    data: result.data,
+    deserializeInfo: result.deserializeInfo,
+    descriptor: socket ?? result[kOwnedDescriptor],
+    isSocket: socket !== undefined,
+  };
 }
 
 export default {

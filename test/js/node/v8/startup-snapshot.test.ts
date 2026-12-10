@@ -306,6 +306,46 @@ describe.each([undefined, "node"])("startup snapshot (argv0: %p)", argv0 => {
       return [signal.reason, query.url.href, String(params[0])]`,
       [1, "http://a/?b=2", "a/b;c=2"],
     ],
+    [
+      "adds listeners with options",
+      `const log = [], controller = new AbortController(), targets = [new EventTarget(), globalThis];
+      for (const target of targets) {
+        target.addEventListener("a", () => log.push("once"), { once: true });
+        target.addEventListener("a", () => log.push("signal"), { signal: controller.signal });
+        target.addEventListener("a", event => (event.preventDefault(), log.push(event.defaultPrevented)), { passive: true });
+        target.addEventListener("a", { handleEvent: () => log.push("capture") }, true);
+      }
+      const handler = (controller.signal.onabort = event => event.stopImmediatePropagation());
+      require("events").addAbortListener(controller.signal, () => log.push("abort"));`,
+      `const fire = target => target.dispatchEvent(new Event("a", { cancelable: true }));
+      targets.forEach(fire); controller.abort(); targets.forEach(fire);
+      return [log.join(), controller.signal.onabort === handler]`,
+      ["capture,once,signal,false,capture,once,signal,false,abort,capture,false,capture,false", true],
+    ],
+    [
+      "keeps an event and not its target",
+      `let kept;
+      (() => {
+        const controller = new AbortController();
+        controller.signal.onabort = event => (kept = event);
+        controller.abort();
+      })();`,
+      `return kept.type`,
+      "abort",
+    ],
+    [
+      "observes each type of entry",
+      `const log = [];
+      let done;
+      const observe = options => new PerformanceObserver(list => {
+        if (log.push(list.getEntries().map(entry => entry.entryType).join()) === 3) done(log);
+      }).observe(options);
+      [{ type: "mark" }, { entryTypes: ["measure"] }, { type: "resource" }].forEach(observe);`,
+      `performance.mark("a"); performance.measure("b");
+      performance.markResourceTiming({ startTime: 1, endTime: 2 }, "http://a/", "fetch", {}, "", {}, 200);
+      return new Promise(resolve => (done = resolve))`,
+      ["mark", "measure", "resource"],
+    ],
   ])("a builder that %s", async (_, builder, main, expected) => {
     using dir = tempDir("snapshot", { "builder.js": withMain(builder, main) });
     expect(await build(String(dir))).toMatchObject({ stderr: "", exitCode: 0 });
@@ -329,6 +369,22 @@ describe.each([undefined, "node"])("startup snapshot (argv0: %p)", argv0 => {
     });
     expect((await build(String(dir))).exitCode).toBe(0);
     expect(await start(String(dir))).toMatchObject({ stdout: '[["b",-5,10],["a",10,-5]]', exitCode: 0 });
+  });
+
+  test.concurrent("leaves out the entry that a fetch() has added to the timeline", async () => {
+    using server = Bun.serve({ port: 0, fetch: () => new Response("a") });
+    using dir = tempDir("snapshot", {
+      "builder.js": withMain(
+        `require("perf_hooks");
+        const types = () => performance.getEntries().map(entry => entry.entryType);
+        let before;
+        fetch("${server.url}").then(response => response.text()).then(() => performance.mark("a"));
+        require("v8").startupSnapshot.addSerializeCallback(() => (before = types()));`,
+        `return [before, types()]`,
+      ),
+    });
+    expect((await build(String(dir))).exitCode).toBe(0);
+    expect(await start(String(dir))).toMatchObject({ stdout: '[["resource","mark"],["mark"]]', exitCode: 0 });
   });
 
   test.concurrent("a deserialize callback that throws ends the process", async () => {
@@ -451,6 +507,14 @@ test.concurrent.each([
   [
     `require("net").createServer(function accept() {}).listen(0).unref();`,
     `The function "accept" that an open handle or other native code keeps is not supported`,
+  ],
+  [
+    `globalThis.kept = performance.markResourceTiming({ startTime: 1, endTime: 2 }, "http://a/", "fetch", {}, "", {}, 200);`,
+    "An instance of PerformanceResourceTiming is not supported. It is reached through globalThis > kept",
+  ],
+  [
+    `AbortSignal.timeout(1e6).onabort = function late() {};`,
+    `The function "late" that an open handle or other native code keeps is not supported`,
   ],
   [
     `(globalThis.kept = new TextDecoder()).decode(new Uint8Array([0xe2]), { stream: true });`,

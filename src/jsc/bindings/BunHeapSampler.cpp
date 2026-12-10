@@ -272,9 +272,9 @@ JSC_DEFINE_HOST_FUNCTION(jsFunctionStopSamplingHeap, (JSGlobalObject * globalObj
 
 } // namespace Bun
 
-extern "C" void Bun__startSamplingHeap(JSC::VM* vm, size_t intervalBytes)
+extern "C" bool Bun__startSamplingHeap(JSC::VM* vm, size_t intervalBytes, unsigned stackDepth)
 {
-    Bun::startSamplingHeap(*vm, intervalBytes, 128);
+    return Bun::startSamplingHeap(*vm, intervalBytes, stackDepth);
 }
 
 extern "C" BunString Bun__stopSamplingHeap(JSC::VM* vm)

@@ -5,7 +5,6 @@
 // `--build-snapshot` and `--snapshot-blob`. See StartupSnapshotFormat.h.
 namespace Bun {
 
-JSC_DECLARE_HOST_FUNCTION(jsFunctionCreateUnbufferedMeasure);
 JSC_DECLARE_HOST_FUNCTION(jsFunctionIsBuildingSnapshot);
 JSC_DECLARE_HOST_FUNCTION(jsFunctionLoadSnapshotBuilder);
 

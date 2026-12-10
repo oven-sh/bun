@@ -32,7 +32,7 @@
 #include "JavaScriptCore/StackFrame.h"
 #include "JavaScriptCore/VM.h"
 #include "ZigGlobalObject.h"
-#include "JSDOMException.h"
+#include "DOMExceptionBinding.h"
 #include "helpers.h"
 #include "JavaScriptCore/JSObjectInlines.h"
 

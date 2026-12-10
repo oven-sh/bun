@@ -38,7 +38,6 @@ using namespace JSC;
     macro(WritableStreamDefaultWriter) \
     macro(_events) \
     macro(abort) \
-    macro(addAbortAlgorithmToSignal) \
     macro(arrayBuffer) \
     macro(asUint8Array) \
     macro(asymmetricMatch) \
@@ -121,7 +120,6 @@ using namespace JSC;
     macro(internalMessage) \
     macro(internalModuleRegistry) \
     macro(internalRequire) \
-    macro(isAbortSignal) \
     macro(isAbsolute) \
     macro(isEqualNode) \
     macro(isModuleHooksThread) \
@@ -189,7 +187,6 @@ using namespace JSC;
     macro(redirect) \
     macro(relative) \
     macro(releaseLoop) \
-    macro(removeAbortAlgorithmFromSignal) \
     macro(requestListener) \
     macro(require) \
     macro(requireCacheCompiledEntry) \

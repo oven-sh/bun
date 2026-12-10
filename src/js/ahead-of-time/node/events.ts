@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/node/events.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 b5e745e0ad8a1a879006340c6945e360b2807987fc5354fb254075485f2b9908.
+// Written against that file with the SHA-256 ae12723bc518bc4e683cc1580c4a39f3ef7895635c1f81e45f4f0225eaa9e763.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // Reimplementation of https://nodejs.org/api/events.html
@@ -1190,22 +1190,13 @@ function listenersController() {
   };
 }
 
-const getEventListenersForEventTarget: (target: unknown, type: unknown) => $Node.Listener[] = $newCppFunction(
-  "JSEventTargetNode.cpp",
-  "jsFunctionNodeEventsGetEventListeners",
-  1,
+const getEventListenersForEventTarget: (target: unknown, type: unknown) => $Node.Listener[] = $bindgen(
+  "EventTarget.bind.ts",
+  "getEventListeners",
 );
 
-const getMaxListenersOfEventTarget = $newCppFunction(
-  "JSEventTargetNode.cpp",
-  "jsFunctionEventTargetGetMaxListeners",
-  1,
-);
-const setMaxListenersOfEventTarget = $newCppFunction(
-  "JSEventTargetNode.cpp",
-  "jsFunctionEventTargetSetMaxListeners",
-  2,
-);
+const getMaxListenersOfEventTarget = $bindgen("EventTarget.bind.ts", "getMaxListeners");
+const setMaxListenersOfEventTarget = $bindgen("EventTarget.bind.ts", "setMaxListeners");
 
 function getEventListeners(emitter: EmitterOrTarget, type: $Node.EventName) {
   if ($isCallable(emitter?.listeners)) {
@@ -1236,10 +1227,9 @@ function setMaxListeners(n = defaultMaxListeners, ...eventTargets: EmitterOrTarg
 }
 Object.defineProperty(setMaxListeners, "name", { __proto__: null, value: "setMaxListeners" });
 
-const jsEventTargetGetEventListenersCount: (target: unknown, type: unknown) => number | undefined = $newCppFunction(
-  "JSEventTarget.cpp",
-  "jsEventTargetGetEventListenersCount",
-  2,
+const countEventListenersOfEventTarget: (target: unknown, type: unknown) => number | undefined = $bindgen(
+  "EventTarget.bind.ts",
+  "countEventListeners",
 );
 
 function listenerCount(emitter: EmitterOrTarget, type: $Node.EventName) {
@@ -1248,7 +1238,7 @@ function listenerCount(emitter: EmitterOrTarget, type: $Node.EventName) {
   }
 
   // EventTarget
-  const evt_count = jsEventTargetGetEventListenersCount(emitter, type);
+  const evt_count = countEventListenersOfEventTarget(emitter, type);
   if (evt_count !== undefined) return evt_count;
 
   throw $ERR_INVALID_ARG_TYPE("emitter", ["EventEmitter", "EventTarget"], emitter);

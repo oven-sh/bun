@@ -23,8 +23,11 @@ JSValue specialRequireOfHooks(Zig::GlobalObject*, JSValue require, JSValue filen
 // `result` keeps the text alive.
 CodeString codeOfLoadResult(Zig::GlobalObject*, JSValue result);
 
-// Answers the function to call after the preloads of the thread.
-JSValue setUpModuleHooksThread(Zig::GlobalObject*, JSValue workerData);
+// Once node:worker_threads is loaded. Answers the function to call after the preloads of the thread.
+JSValue setUpModuleHooksThread(Zig::GlobalObject*);
+
+// { evaluateModule, evaluateScript }
+JSValue createEvaluateSourceBinding(Zig::GlobalObject*);
 
 // These load the module by DeclaredModuleLoad::requireNamedAtRunTime() and requireForCommandLine().
 JSValue callExportOfInternalModule(JSC::JSGlobalObject*, InternalModuleRegistry::Field, ASCIILiteral name, const JSC::ArgList&);

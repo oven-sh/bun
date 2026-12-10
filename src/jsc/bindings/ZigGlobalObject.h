@@ -20,18 +20,15 @@ enum class JSPromiseRejectionOperation : unsigned;
 } // namespace JSC
 
 namespace WebCore {
-class MessagePort;
 class ScriptExecutionContext;
 class DOMGuardedObject;
 class EventLoopTask;
 class DOMWrapperWorld;
-class GlobalEventScope;
-class EventTarget;
-class Performance;
 class JSBuiltinInternalFunctions;
 } // namespace WebCore
 
 namespace Bun {
+class SharedEnvStore;
 class InternalModuleRegistry;
 class HandleScopeImpl;
 class JSNextTickQueue;
@@ -84,8 +81,6 @@ class JSMockFunction;
 }
 
 namespace WebCore {
-class GlobalEventScope;
-class EventTarget;
 }
 
 extern "C" void Bun__reportError(JSC::JSGlobalObject*, JSC::EncodedJSValue);
@@ -301,12 +296,9 @@ public:
 
     bool hasProcessObject() const { return m_processObject.isInitialized(); }
 
-    RefPtr<WebCore::Performance> performance();
-    WebCore::Performance* existingPerformance() const { return m_performance.get(); }
-
     // VM teardown, in order: forbidExecution() (clear microtasks and module caches, forbid script,
     // request termination) -> prepareForDestruction() (fence cross-thread producers, stop every
-    // ActiveDOMObject, strip listeners) -> the caller's own sweeps and child joins.
+    // active object, strip listeners) -> the caller's own sweeps and child joins.
     void prepareForDestruction();
     void forbidExecution();
 
@@ -333,12 +325,6 @@ public:
     bool isThreadLocalDefaultGlobalObject = false;
 
     JSObject* subtleCrypto() { return m_subtleCryptoObject.getInitializedOnMainThread(this); }
-
-    WebCore::EventTarget& eventTarget();
-
-    Ref<Bun::GlobalEventScope> globalEventScope;
-    RefPtr<WebCore::MessagePort> m_nodeParentPort;
-    bool m_nodeWorkerEntrySettled { false };
 
     void resetOnEachMicrotaskTick();
 
@@ -463,17 +449,8 @@ public:
     /* handle scope, as the NAPI function may move them off the stack, and they would then be collected. */  \
     V(public, JSC::WriteBarrier<Bun::HandleScopeImpl>, m_currentHandleScopeImpl)                             \
                                                                                                              \
-    /* Supports getEnvironmentData() and setEnvironmentData(), and is cloned into newly-created */           \
-    /* Workers. Initialized in createNodeWorkerThreadsBinding. */                                            \
-    V(private, WriteBarrier<JSMap>, m_nodeWorkerEnvironmentData)                                             \
-    /* setupMainThreadPort's drain callback; run once by WebWorker__entrySettled */                          \
-    /* after entry-module evaluation. Stored here (not on globalThis) so user code can't clobber it. */      \
-    V(private, WriteBarrier<JSObject>, m_nodeWorkerEntryEvaluatedHook)                                       \
-    /* node:worker_threads worker: { stdin?, stdout, stderr } MessagePorts from the parent Worker; */        \
-    /* process.stdin/stdout/stderr are built over these lazily (BunProcess.cpp constructStd*). */            \
-    V(private, WriteBarrier<JSObject>, m_nodeWorkerStdioPorts)                                               \
-    V(public, WriteBarrier<JSObject>, m_nodeWorkerErrorReporter)                                             \
-    V(public, WriteBarrier<Symbol>, m_dependentSignalsSymbol)                                                \
+    /* src/jsc/webcore/GlobalScope.rs creates it. */                                                         \
+    V(public, WriteBarrier<JSObject>, m_globalScope)                                                         \
     V(private, LazyPropertyOfGlobalObject<Structure>, m_moduleGraphFrameStructure)                           \
                                                                                                              \
     /* The original, unmodified Error.prepareStackTrace. */                                                  \
@@ -488,9 +465,6 @@ public:
     /* Used by napi_type_tag_object to associate a 128-bit type ID with JS objects. */                       \
     /* Should only use JSCell* keys and NapiTypeTag values. */                                               \
     V(private, LazyPropertyOfGlobalObject<JSC::JSWeakMap>, m_napiTypeTags)                                   \
-                                                                                                             \
-    /* owner -> Map of the weak event listeners that it keeps alive (JSEventListener::retainByWeakOwner) */  \
-    V(private, LazyPropertyOfGlobalObject<JSC::JSWeakMap>, m_weakEventListenerOwners)                        \
                                                                                                              \
     V(public, Bun::JSMockModule, mockModule)                                                                 \
                                                                                                              \
@@ -666,9 +640,6 @@ public:
 
     JSFunction* nativeMicrotaskTrampoline() const { return m_nativeMicrotaskTrampoline.getInitializedOnMainThread(this); }
 
-    String agentClusterID() const;
-    static String defaultAgentClusterID();
-
     BunPlugin::OnLoad onLoadPlugins {};
     BunPlugin::OnResolve onResolvePlugins {};
 
@@ -687,30 +658,11 @@ public:
 
     JSC::JSWeakMap* napiTypeTags() const { return m_napiTypeTags.getInitializedOnMainThread(this); }
 
-    JSC::JSWeakMap* weakEventListenerOwners() const { return m_weakEventListenerOwners.getInitializedOnMainThread(this); }
-    // events.defaultMaxListeners
-    double defaultMaxEventTargetListeners { 10 };
     // Something was marked with markTransferMode() of internal/worker/js_transferable.
     bool hasJSTransferables { false };
 
     JSObject* cryptoObject() const { return m_cryptoObject.getInitializedOnMainThread(this); }
     JSObject* JSDOMFileConstructor() const { return m_JSDOMFileConstructor.getInitializedOnMainThread(this); }
-
-    JSMap* nodeWorkerEnvironmentData() { return m_nodeWorkerEnvironmentData.get(); }
-    JSObject* nodeWorkerStdioPorts() { return m_nodeWorkerStdioPorts.get(); }
-    void setNodeWorkerStdioPorts(JSObject* ports);
-    void setNodeWorkerEnvironmentData(JSMap* data);
-    // node:worker_threads parentPort — the transferred MessagePort entangled with the parent
-    // Worker's public port. Messages it dispatches are mirrored onto globalEventScope so the
-    // Web Worker style (`self.onmessage` / global addEventListener) keeps working under a node Worker.
-    void setNodeParentPort(WebCore::MessagePort*);
-    WebCore::MessagePort* nodeParentPort() const { return m_nodeParentPort.get(); }
-    // A node worker's parentPort delivers nothing until the entry module has evaluated (node's
-    // ordering; a message must not run — or throw — while the entry that handles it is loading).
-    bool nodeWorkerEntrySettled() const { return m_nodeWorkerEntrySettled; }
-    void nodeWorkerEntryDidSettle();
-    JSObject* nodeWorkerEntryEvaluatedHook() { return m_nodeWorkerEntryEvaluatedHook.get(); }
-    void setNodeWorkerEntryEvaluatedHook(JSObject* hook);
 
     Bun::MarkdownTagStrings& markdownTagStrings() { return m_markdownTagStrings; }
 
@@ -724,7 +676,6 @@ private:
     JSC::WriteBarrier<JSC::Structure> m_domStructures[static_cast<size_t>(WebCore::DOMStructureSlot::Count)];
     Lock m_gcLock;
     Ref<WebCore::DOMWrapperWorld> m_world;
-    RefPtr<WebCore::Performance> m_performance { nullptr };
 
 public:
     // De-optimization once `require("module")._resolveFilename` is written to
@@ -768,6 +719,9 @@ public:
     napi_env makeNapiEnvForFFI();
     void adoptNapiEnvsForTestIsolation(GlobalObject* oldGlobal);
 
+    // Once this thread joins a `worker_threads` SHARE_ENV tree, every thread of which holds the same store.
+    RefPtr<Bun::SharedEnvStore> m_sharedEnvStore;
+
     // `bun test` only. ShadowRealm and node:vm realms created while this was the thread's global, so --isolate can retire them with it.
     WTF::Vector<JSC::Weak<JSC::JSGlobalObject>> m_derivedRealms;
     void addDerivedRealm(JSC::JSGlobalObject*);
@@ -781,7 +735,6 @@ private:
     // Guarded by cellLock() (visited on the GC thread).
     Bun::RejectedPromiseQueue m_aboutToBeNotifiedRejectedPromises;
 
-    // Last, so that its observers among the other members hear of its destruction before their own.
     const Ref<WebCore::ScriptExecutionContext> m_scriptExecutionContext;
 };
 

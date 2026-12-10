@@ -1,9 +1,9 @@
 // worker_threads.moveMessagePortToContext()
 const { SafeWeakMap } = require("internal/primordials");
 
-const transferMessagePort = $newCppFunction("Worker.cpp", "jsFunctionTransferMessagePort", 1);
-const moveToVMContext = $newCppFunction("Worker.cpp", "jsFunctionMoveMessagePortToVMContext", 2);
-const setTransferMode = $newCppFunction("StructuredClone.cpp", "jsFunctionMarkTransferMode", 2);
+const transferMessagePort = $bindgen("Worker.bind.ts", "transferPort");
+const moveToVMContext = $bindgen("Worker.bind.ts", "movePortToVmContext");
+const setTransferMode = $newCppFunction("StructuredCloneBinding.cpp", "jsFunctionMarkTransferMode", 2);
 
 // Runs in the context, so that script there gets nothing of this realm.
 const source = `(function (host) {
@@ -86,7 +86,7 @@ const methods = {
   },
 };
 
-const receivers = new SafeWeakMap() as WeakMap<object, { wrap(native: MessagePort): object }>;
+const receivers = new SafeWeakMap() as WeakMap<object, { wrap(native: MessagePort): object; emit(): void }>;
 const natives = new SafeWeakMap() as WeakMap<object, MessagePort>;
 const ports = new SafeWeakMap() as WeakMap<MessagePort, object>;
 
@@ -117,7 +117,7 @@ function receiverOf(context: object) {
         natives.set(port, native);
         ports.set(native, port);
         setTransferMode(port, native);
-        moveToVMContext(native, receiver);
+        moveToVMContext(native, receiver!.wrap, receiver!.emit);
         ref.$call(native);
       },
       portOf(native: MessagePort) {

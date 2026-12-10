@@ -1277,6 +1277,21 @@ pub(crate) mod command {
 
     type CmdResult = crate::Result<()>;
 
+    /// `fork()` in an executable starts it with `--bun-fork=<module of the executable>` in front of the arguments.
+    fn take_forked_module(
+        graph: &bun_standalone_graph::Graph,
+        arguments: &mut Vec<Box<[u8]>>,
+    ) -> Option<Box<[u8]>> {
+        bun_core::env_var::NODE_CHANNEL_FD.get()?;
+        let module: Box<[u8]> = (arguments.first()?).strip_prefix(b"--bun-fork=")?.into();
+        let is_held = graph.find(&module).is_some()
+            || bun_resolver::StandaloneModuleGraph::compiled_entry_point(graph, &module).is_some();
+        is_held.then(|| {
+            arguments.remove(0);
+            module
+        })
+    }
+
     /// `bun build --compile` standalone-executable boot. Never taken for a
     /// plain `bun` binary; out-lined so the ~2 KB of argv-splice / ctx-setup
     /// code is not decoded on the `bun --version` path.
@@ -1366,7 +1381,8 @@ pub(crate) mod command {
             .map(|a| a.to_vec().into_boxed_slice())
             .collect();
 
-        let entry_name = graph.main_module_path().to_vec().into_boxed_slice();
+        let entry_name = take_forked_module(graph, &mut ctx.passthrough)
+            .unwrap_or_else(|| graph.main_module_path().into());
         super::run_command::RunCommand::boot_standalone(ctx, entry_name, graph)?;
         Ok(())
     }

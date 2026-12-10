@@ -3,14 +3,13 @@ const { messageTypes } = require("internal/worker/io");
 const { getOptionValue, withoutPreloadsOfMainThread } = require("internal/options");
 const { validateInt32 } = require("internal/validators");
 
-const binding = $cpp("Worker.cpp", "createNodeWorkerBootstrapBinding") as {
-  configure(runsScript: boolean, preloads: string[], postError: (error: unknown) => void): void;
+const { evaluateModule, evaluateScript } = $cpp("ModuleHooks.cpp", "Bun::createEvaluateSourceBinding") as {
   evaluateModule(key: string, source?: string, url?: string): Promise<unknown>;
   evaluateScript(source: string, url: string): void;
-  scriptOfURL(url: string): string | undefined;
-  addUnmanagedFd(fd: number): boolean;
-  removeUnmanagedFd(fd: number): boolean;
 };
+const configure = $bindgen("Worker.bind.ts", "configure");
+const addUnmanagedFd = $bindgen("Worker.bind.ts", "addUnmanagedFd");
+const removeUnmanagedFd = $bindgen("Worker.bind.ts", "removeUnmanagedFd");
 const isBunTest: () => boolean = $bindgen("jest.bind.ts", "isBunTest");
 
 interface Script {
@@ -65,15 +64,15 @@ function trackUnmanagedFds() {
 
 function trackUnmanagedFdsOf(fs: $BunModules["node:fs"]) {
   const { open, openSync, close, closeSync } = fs;
-  const kVirtual = 0x40000000;
+  const { VFS_FD_MASK } = require("internal/shared");
   function add(fd: number) {
-    if (fd & kVirtual) return;
-    if (!binding.addUnmanagedFd(fd)) process.emitWarning(`File descriptor ${fd} opened in unmanaged mode twice`);
+    if (fd & VFS_FD_MASK) return;
+    if (!addUnmanagedFd(fd)) process.emitWarning(`File descriptor ${fd} opened in unmanaged mode twice`);
   }
   function remove(fd: number) {
     validateInt32(fd, "fd", 0);
-    if (fd & kVirtual) return;
-    if (!binding.removeUnmanagedFd(fd)) {
+    if (fd & VFS_FD_MASK) return;
+    if (!removeUnmanagedFd(fd)) {
       process.emitWarning(`File descriptor ${fd} closed but not opened in unmanaged mode`);
     }
   }
@@ -109,15 +108,14 @@ function trackUnmanagedFdsOf(fs: $BunModules["node:fs"]) {
 function bootstrap(data: { envPort: MessagePort; script?: Script; tracksUnmanagedFds: boolean }) {
   envPort = data.envPort;
   scriptToRun = data.script;
-  binding.configure(scriptToRun !== undefined, getPreloads(), postError);
+  configure(scriptToRun !== undefined, getPreloads(), postError);
   if (data.tracksUnmanagedFds) trackUnmanagedFds();
   if (scriptToRun?.kind === "web") require("internal/worker/web").installGlobalScope(scriptToRun);
 }
 
 export default {
   bootstrap,
-  evaluateModule: binding.evaluateModule,
-  evaluateScript: binding.evaluateScript,
-  scriptOfURL: binding.scriptOfURL,
+  evaluateModule,
+  evaluateScript,
   getScript: () => scriptToRun!,
 };

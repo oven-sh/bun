@@ -168,13 +168,13 @@ NativeBindgenUdp_socketBindTsDgramCloseFd/0: it is not called: it closes, cuts o
 NativeBindgenUdp_socketBindTsDgramCloseFd/1: it is not called: it closes, cuts or takes over whichever descriptor its operand numbers, those of the test too
 NativeBindgenUdp_socketBindTsDgramListenFd/0: it is not called: it closes, cuts or takes over whichever descriptor its operand numbers, those of the test too
 NativeBindgenUdp_socketBindTsDgramListenFd/1: it is not called: it closes, cuts or takes over whichever descriptor its operand numbers, those of the test too
+NativeBindgenWorkerBindTsBinding/0: it is not called: this realm does not have it
 NativeCppJSMIMEParamsCppCreateJSMIMEBinding/0: it is not called: this realm does not have it
 NativeCppNodeURLCppBunCreateNodeICUBinding/0: it is not called: this realm does not have it
 NativeCppNodeURLCppBunCreateNodeURLBinding/0: it is not called: this realm does not have it
 NativeCppNodeURLCppBunCreateNodeURLBinding/1: it is not called: this realm does not have it
 NativeCppNodeV8CppBunCreateNodeV8Binding/0: it is not called: this realm does not have it
 NativeCppProcessBindingTTYWrapCppCreateBunTTYFunctions/0: it is not called: this realm does not have it
-NativeCppWorkerCppCreateNodeWorkerThreadsBinding/0: it is not called: this realm does not have it
 NativeFunctionsBake_pluginsBindTsCheckFramework/0: it is not called: it changes how modules are loaded
 NativeFunctionsBake_pluginsBindTsRestartProcess/0: it is not called: it ends the process or makes it fail
 NativeFunctionsBake_pluginsBindTsSetConfigPlugins/0: it is not called: it changes how modules are loaded
@@ -211,13 +211,13 @@ NativeFunctionsFfiBindTsCc/0: it is not called: it compiles or loads machine cod
 NativeFunctionsFfiBindTsPrintSource/1: no set of operands selects it
 NativeFunctionsFormatStackTraceForJSCppJsFunctionDefaultErrorPrepareStackTrace/0: it is not called: this realm does not have its holder
 NativeFunctionsFrameworkRouterBindTsParseRoutePattern/0: it is not called: only the code of Bun and of the engine calls it, and it takes the kinds of its operands on trust
+NativeFunctionsGeneratedEventTargetCppBun__EventTarget__reportRejection/0: it is not called: this realm does not have its holder
 NativeFunctionsIni_jscBindTsLoadNpmrc/0: it is not called: it works on files that its operands name outside the folder of the test
 NativeFunctionsIpc_hostBindTsEmitHandleIPCMessage/0: it is not called: it opens a connection or writes to the channel of a parent process
 NativeFunctionsJSDirectStreamControllerCppJsWebStreamsHandler_onDirectEndOfTickFlush/0: it is not called: this realm does not have its holder
 NativeFunctionsJSEnvironmentVariableMapCppJsEditWindowsEnvVar/0: it is not called: this realm does not have its holder
 NativeFunctionsJSEnvironmentVariableMapCppJsProcessEnvCoerceForWrite/0: it is not called: this realm does not have its holder
 NativeFunctionsJSEnvironmentVariableMapCppJsProcessEnvResetForDelete/0: it is not called: this realm does not have its holder
-NativeFunctionsJSEventListenerCppJsFunctionEmitUncaughtException/0: it is not called: this realm does not have its holder
 NativeFunctionsJSInspectorProfilerCppJsFunction_collectPreciseCoverage/0: it is not called: it opens the inspector, waits for it or profiles the process
 NativeFunctionsJSInspectorProfilerCppJsFunction_startCPUProfiler/0: it is not called: it opens the inspector, waits for it or profiles the process
 NativeFunctionsJSInspectorProfilerCppJsFunction_startPreciseCoverage/0: it is not called: it opens the inspector, waits for it or profiles the process
@@ -264,7 +264,13 @@ NativeFunctionsUdp_socketBindTsDgramBindFd/0: it is not called: it closes, cuts 
 NativeFunctionsUdp_socketBindTsDgramCloseFd/0: it is not called: it closes, cuts or takes over whichever descriptor its operand numbers, those of the test too
 NativeFunctionsUdp_socketBindTsDgramListenFd/0: it is not called: it closes, cuts or takes over whichever descriptor its operand numbers, those of the test too
 NativeFunctionsVirtual_machine_exportsBindTsSetSyntheticAllocationLimitForTesting/0: it is not called: it ends the process or makes it fail
-NativeFunctionsWorkerCppJsFunctionPostMessage/0: it is not called: it starts a thread, a process or a terminal
+NativeFunctionsWebSocketBindTsCreateWebSocket/0: it is not called: it opens a connection or writes to the channel of a parent process
+NativeFunctionsWebSocketBindTsCreateWebSocketOverStream/0: no set of operands selects it
+NativeFunctionsWorkerBindTsAddUnmanagedFd/0: it is not called: it starts a thread, a process or a terminal
+NativeFunctionsWorkerBindTsConfigure/0: it is not called: it starts a thread, a process or a terminal
+NativeFunctionsWorkerBindTsPostMessageToParent/0: it is not called: it starts a thread, a process or a terminal
+NativeFunctionsWorkerBindTsRemoveUnmanagedFd/0: it is not called: it starts a thread, a process or a terminal
+NativeFunctionsWorkerBindTsWorkerWithoutScript/0: it is not called: it starts a thread, a process or a terminal
 NativeNewCppFunctionBunProcessCppBun__Process__disconnect/0: it is not called: this realm does not have it
 NativeNewCppFunctionBunProcessCppBun__Process__disconnect/1: it is not called: this realm does not have it
 NativeNewCppFunctionBunProcessCppJsFunctionDrainMicrotaskQueue/0: it is not called: this realm does not have it
@@ -291,6 +297,8 @@ NativeNewCppFunctionErrorCodeCppNodeError_proto_toString/0: it is not called: th
 NativeNewCppFunctionErrorCodeCppNodeError_proto_toString/1: it is not called: this realm does not have it
 NativeNewCppFunctionFormatStackTraceForJSCppJsFunctionDefaultErrorPrepareStackTrace/0: it is not called: this realm does not have it
 NativeNewCppFunctionFormatStackTraceForJSCppJsFunctionDefaultErrorPrepareStackTrace/1: it is not called: this realm does not have it
+NativeNewCppFunctionGeneratedEventTargetCppBun__EventTarget__reportRejection/0: it is not called: this realm does not have it
+NativeNewCppFunctionGeneratedEventTargetCppBun__EventTarget__reportRejection/1: it is not called: this realm does not have it
 NativeNewCppFunctionJSDirectStreamControllerCppJsWebStreamsHandler_onDirectEndOfTickFlush/0: it is not called: this realm does not have it
 NativeNewCppFunctionJSDirectStreamControllerCppJsWebStreamsHandler_onDirectEndOfTickFlush/1: it is not called: this realm does not have it
 NativeNewCppFunctionJSEnvironmentVariableMapCppJsEditWindowsEnvVar/0: it is not called: this realm does not have it
@@ -299,8 +307,6 @@ NativeNewCppFunctionJSEnvironmentVariableMapCppJsProcessEnvCoerceForWrite/0: it 
 NativeNewCppFunctionJSEnvironmentVariableMapCppJsProcessEnvCoerceForWrite/1: it is not called: this realm does not have it
 NativeNewCppFunctionJSEnvironmentVariableMapCppJsProcessEnvResetForDelete/0: it is not called: this realm does not have it
 NativeNewCppFunctionJSEnvironmentVariableMapCppJsProcessEnvResetForDelete/1: it is not called: this realm does not have it
-NativeNewCppFunctionJSEventListenerCppJsFunctionEmitUncaughtException/0: it is not called: this realm does not have it
-NativeNewCppFunctionJSEventListenerCppJsFunctionEmitUncaughtException/1: it is not called: this realm does not have it
 NativeNewCppFunctionNodeModuleModuleCppJsFunctionSetCJSWrapperItem/0: it is not called: this realm does not have it
 NativeNewCppFunctionNodeModuleModuleCppJsFunctionSetCJSWrapperItem/1: it is not called: this realm does not have it
 NodeJSFSPrototypeClose/0: it is not called: it closes, cuts or takes over whichever descriptor its operand numbers, those of the test too

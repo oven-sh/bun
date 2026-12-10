@@ -1,11 +1,6 @@
 // The native functions that Bun's own modules make with $newCppFunction, each from the code of the function.
 import * as b from "bun-builtins-table";
-import {
-  framesOfModuleGraphsCell,
-  linkAboveNativeEmitterCell,
-  moduleGraphsCell,
-  targetsOfEventsCell,
-} from "./native-cells.ts";
+import { framesOfModuleGraphsCell, linkAboveNativeEmitterCell, moduleGraphsCell } from "./native-cells.ts";
 import {
   answering,
   comparedDeeply,
@@ -184,9 +179,6 @@ const answersOfNativeFunctions: readonly (readonly [b.BuiltinPath, b.TableType])
   [cpp("JSInspectorProfiler.cpp", "jsFunction_startPreciseCoverage"), b.undefined],
   [cpp("JSInspectorProfiler.cpp", "jsFunction_stopCPUProfiler"), b.string],
   [cpp("JSInspectorProfiler.cpp", "jsFunction_stopPreciseCoverage"), b.undefined],
-  [cpp("Worker.cpp", "jsFunctionMoveMessagePortToVMContext"), b.undefined],
-  [cpp("Worker.cpp", "jsFunctionPostMessage"), b.undefined],
-  [cpp("Worker.cpp", "jsFunctionTransferMessagePort"), b.any],
 ];
 
 export default b.declarations(
@@ -256,7 +248,7 @@ export default b.declarations(
   // src/runtime/node/node_assert.rs, emit(): what printMyersDiff of node_assert_binding.bind.ts answers.
   b.layout("PrintedMyersDiff", { message: b.string, skipped: b.bool }),
   // It does nothing once there is compiled code.
-  b.static(cpp("StructuredClone.cpp", "jsFunctionMarkTransferMode"), {
+  b.static(cpp("StructuredCloneBinding.cpp", "jsFunctionMarkTransferMode"), {
     args: { object: b.any.optional, mode: b.any.optional },
     returns: b.undefined,
     capability: "none",
@@ -448,48 +440,6 @@ export default b.declarations(
       processIfReachable: [b.retained],
     },
     marks: ["LaysOperandAbovePrototype"],
-    implementation: b.hostCall,
-  }),
-  b.static(cpp("JSEventTarget.cpp", "jsEventTargetGetEventListenersCount"), {
-    ...operandCodeOnly,
-    args: { target: b.any.optional, type: b.any.optional },
-    returns: b.union(b.f64, b.undefined),
-    uses: { target: b.inspected, type: converted },
-    reads: externalState,
-    implementation: b.hostCall,
-  }),
-  b.static(cpp("JSEventTargetNode.cpp", "jsFunctionEventTargetGetMaxListeners"), {
-    args: { target: b.any.optional },
-    returns: b.union(b.f64, b.undefined),
-    capability: "none",
-    uses: { target: b.inspected },
-    reads: externalState,
-    implementation: b.hostCall,
-  }),
-  b.static(cpp("JSEventTargetNode.cpp", "jsFunctionEventTargetSetMaxListeners"), {
-    args: { target: b.any.optional, count: b.any.optional },
-    returns: b.undefined,
-    capability: "none",
-    uses: { target: b.inspected, count: b.inspected },
-    writes: externalState,
-    implementation: b.hostCall,
-  }),
-  b.static(cpp("JSEventTargetNode.cpp", "jsFunctionCallAbortListener"), {
-    ...operandCodeOnly,
-    args: { signal: b.any.optional, listener: b.any.optional },
-    returns: b.undefined,
-    uses: {
-      signal: [...retainedByNativeCode, b.storedIn(b.nativeCell(targetsOfEventsCell))],
-      listener: [
-        b.called({
-          afterwards: "TouchesOnlyWhatRowNames",
-          times: "Once",
-          this: b.undefined,
-          args: [b.instance("Event")],
-          result: "Ignored",
-        }),
-      ],
-    },
     implementation: b.hostCall,
   }),
   // It keeps three functions of node:domain. What reports an uncaught exception asks the second whether a domain takes it, and hands it to the first. The third gets unhandled rejections.

@@ -1005,6 +1005,45 @@ describe.concurrent("--experimental-web-worker", () => {
     expect(await run({ "main.js": main })).toEqual({ stdout: `ENOENT\n"function"\n`, stderr: "", exitCode: 0 });
   });
 
+  test("a relative URL is resolved against a working directory that is the root", async () => {
+    const main = `
+      const { parse, relative, join } = require("path");
+      const { root } = parse(__dirname);
+      const file = join(__dirname, "w.js");
+      process.chdir(root);
+      const worker = new Worker(relative(root, file));
+      worker.onerror = ({ message }) => console.log("error:", message);
+      worker.onmessage = ({ data }) => {
+        console.log(data === require("url").pathToFileURL(file).href || data);
+        worker.terminate();
+      };`;
+    const files = { "main.js": main, "w.js": `postMessage(location.href);` };
+    expect(await run(files)).toEqual({ stdout: "true\n", stderr: "", exitCode: 0 });
+  });
+
+  test.each([
+    "URL.parse",
+    "URL.canParse",
+    "URL.prototype.href",
+    "String.prototype.toWellFormed",
+    "String.prototype.startsWith",
+    "Array.prototype.map",
+  ])("the constructor does without %s", async name => {
+    const main = `
+      const { writeSync } = require("fs");
+      delete ${name};
+      for (const url of ["http://[", "http://localhost/"]) {
+        try { new Worker(url) } catch (e) { writeSync(1, e.name + " ") }
+      }
+      const worker = new Worker("w.js", {});
+      worker.onmessage = ({ data }) => (writeSync(1, data), worker.terminate());`;
+    expect(await run({ "main.js": main, "w.js": `postMessage("ran");` })).toEqual({
+      stdout: "SyntaxError NotSupportedError ran",
+      stderr: "",
+      exitCode: 0,
+    });
+  });
+
   test("a third argument is ignored", async () => {
     const main = printsFirstEvent("data:text/javascript,postMessage(typeof importScripts)", {}, null);
     expect(await run({ "main.js": main })).toEqual({ stdout: `"function"\n`, stderr: "", exitCode: 0 });

@@ -3,20 +3,11 @@
 
 #include "BunProcess.h"
 #include "EventEmitter.h"
+#include "GeneratedEventTarget.h"
 #include "InternalModuleRegistry.h"
 #include "InternalModuleRegistryConstants.h"
-#include "JSAbortSignal.h"
-#include "JSDOMExceptionHandling.h"
-#include "JSEventListener.h"
-#include "JSEventTarget.h"
-#include "JSEventTargetCustom.h"
-#include "JSPerformanceEntry.h"
-#include "JSPerformanceObserver.h"
-#include "MessagePort.h"
 #include "NodeVM.h"
-#include "PerformanceMeasure.h"
 #include "RemovableFeatures.h"
-#include "SerializedScriptValue.h"
 #include <JavaScriptCore/ArrayIteratorPrototype.h>
 #include <JavaScriptCore/AsyncFunctionPrototype.h>
 #include <JavaScriptCore/AsyncGeneratorFunctionPrototype.h>
@@ -52,29 +43,6 @@
 extern "C" uint64_t highway_xxhash3_64(const uint8_t*, size_t, uint64_t);
 
 namespace Bun {
-
-// One that performance.clearMeasures() has removed: the name, the start, the end and the detail.
-JSC_DEFINE_HOST_FUNCTION(jsFunctionCreateUnbufferedMeasure, (JSC::JSGlobalObject * lexicalGlobalObject, JSC::CallFrame* callFrame))
-{
-    auto* globalObject = defaultGlobalObject(lexicalGlobalObject);
-    auto scope = DECLARE_THROW_SCOPE(globalObject->vm());
-    String name = callFrame->argument(0).toWTFString(globalObject);
-    RETURN_IF_EXCEPTION(scope, {});
-    double start = callFrame->argument(1).toNumber(globalObject);
-    RETURN_IF_EXCEPTION(scope, {});
-    double end = callFrame->argument(2).toNumber(globalObject);
-    RETURN_IF_EXCEPTION(scope, {});
-    Vector<RefPtr<WebCore::MessagePort>> ports;
-    auto detail = WebCore::SerializedScriptValue::create(*globalObject, callFrame->argument(3), {}, ports);
-    RETURN_IF_EXCEPTION(scope, {});
-    if (detail.hasException()) {
-        WebCore::propagateException(*globalObject, scope, detail.releaseException());
-        return {};
-    }
-    auto measure = WebCore::PerformanceMeasure::create(name, start, end, detail.releaseReturnValue());
-    WebCore::PerformanceEntry& entry = measure.returnValue().get();
-    RELEASE_AND_RETURN(scope, JSC::JSValue::encode(WebCore::toJS(globalObject, globalObject, entry)));
-}
 
 JSC_DEFINE_HOST_FUNCTION(jsFunctionIsBuildingSnapshot, (JSC::JSGlobalObject*, JSC::CallFrame*))
 {
@@ -139,7 +107,6 @@ static constexpr IntrinsicGetter intrinsics[] = {
     INTRINSIC(g->processBindingConstants()),
     INTRINSIC(g->processBindingFs()),
     INTRINSIC(g->subtleCrypto()),
-    INTRINSIC(WebCore::JSPerformanceObserver::getConstructor(g->vm(), g)),
     INTRINSIC(g->throwTypeErrorArgumentsCalleeGetterSetter()->getter()),
 };
 #undef INTRINSIC
@@ -206,32 +173,30 @@ void innerValues(Zig::GlobalObject* globalObject, JSCell* cell, Vector<JSValue>&
                 }
             }
         }
-    } else if (auto target = WebCore::jsEventTargetCast(vm, cell); !target.isNull() && cell->type() != GlobalProxyType) {
-        for (auto& type : target.wrapped().eventTypes()) {
-            for (auto& listener : target.wrapped().eventListeners(type)) {
-                if (auto* function = listener->callback().jsFunction()) {
-                    values.append(jsString(vm, type.string()));
-                    values.append(function);
-                    values.append(jsNumber((listener->isOnce() ? onceFlag : 0) | (listener->useCapture() ? captureFlag : 0) | (listener->isPassive() ? passiveFlag : 0) | (listener->callback().isAttribute() ? attributeFlag : 0) | (listener->resistsStopPropagation() ? resistsStopPropagationFlag : 0) | (listener->callback().isWeak() ? weakFlag : 0)));
-                    values.append(listener->abortSignal() ? WebCore::toJS(globalObject, globalObject, *listener->abortSignal()) : jsUndefined());
-                    scope.releaseAssertNoExceptionExceptTermination();
-                }
-            }
-        }
+    } else if (hasListeners(cell)) {
+        JSValue result = Bindgen::Generated::JSEventTarget::listenersForSnapshot(globalObject, cell);
+        scope.releaseAssertNoExceptionExceptTermination();
+        for (JSValue listener : elementsOf(result))
+            values.appendVector(elementsOf(listener));
     }
     (void)scope.tryClearException();
 }
 
-bool hasListeners(VM& vm, JSCell* cell)
+Vector<JSValue> elementsOf(JSValue value)
 {
-    return cell->inherits<WebCore::JSEventEmitter>() || (cell->type() != GlobalProxyType && !WebCore::jsEventTargetCast(vm, cell).isNull());
+    auto* array = value ? dynamicDowncast<JSArray>(value) : nullptr;
+    return Vector<JSValue>(array ? array->length() : 0, [&](size_t i) { return array->getIndexQuickly(i); });
+}
+
+bool hasListeners(JSCell* cell)
+{
+    return cell->inherits<WebCore::JSEventEmitter>() || cell->inherits<Bindgen::Generated::JSEventTarget>() || cell->inherits<Zig::GlobalObject>();
 }
 
 bool isNativeSetter(JSCell* cell)
 {
     static constexpr ASCIILiteral names[] = {
         "addUncaughtExceptionCaptureCallback"_s,
-        "jsFunctionEventTargetSetMaxListeners"_s,
         "jsFunctionRunWhenProcessExits"_s,
         "jsFunctionSetDomainErrorHandler"_s,
         "jsFunctionSetGCPerformanceEntryListener"_s,
@@ -250,6 +215,7 @@ bool isNativeSetter(JSCell* cell)
         "setHasOpenGroup"_s,
         "setLocalAddress"_s,
         "setMaxHTTPHeaderSize"_s,
+        "setMaxListenersOfEventTarget"_s,
         "setResourceTimingBufferSize"_s,
         "setServers"_s,
         "setTLSDefaultCiphers"_s,

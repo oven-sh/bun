@@ -26,7 +26,7 @@ const lockedNativeValue = (structureSlot: string): b.ClassOptions => ({
 const constructorOnly = (path: b.BuiltinPath, options: b.ClassOptions = {}) =>
   b.class(path, { hasPrototype: false, ...options });
 
-// WorkerMessagingProxy.cpp :334 :339 :464-562 :619, Worker.cpp :217: what native code makes for the listeners of a started Worker and of the worker's own global object. The row of addEventListener says that an Event is made.
+// envelope.rs, Worker.rs, worker_mailbox.rs: what native code makes for the listeners of a started Worker and of the worker's own global object. The row of addEventListener says that an Event is made.
 const eventsOfWorker = ["MessageEvent", "ErrorEvent", "CloseEvent"].map(name =>
   b.createdIn(b.instance(name), b.nativeMemory),
 );
@@ -184,7 +184,7 @@ export default b.declarations(
   webCoreClass("URL", b.cppClass("JSDOMURL"), lockedNativeValue("JSDOMURL")),
   webCoreClass("URLSearchParams", b.cppClass("JSURLSearchParams"), lockedNativeValue("JSURLSearchParams")),
   b.class("EventTarget", {
-    instanceCppClass: b.cppClass("JSEventTarget"),
+    instanceCppClass: b.cppClass("Bun::Bindgen::Generated::JSEventTarget", "GeneratedEventTarget.h"),
     construct: {
       returns: b.instance("EventTarget").fresh,
       capability: "heap",
@@ -192,7 +192,9 @@ export default b.declarations(
       implementation: b.hostCall,
     },
   }),
-  webCoreClass("AbortSignal", b.cppClass("JSAbortSignal"), { extends: "EventTarget" }),
+  webCoreClass("AbortSignal", b.cppClass("Bun::Bindgen::Generated::JSAbortSignal", "GeneratedEventTarget.h"), {
+    extends: "EventTarget",
+  }),
   // JSReadableStreamPrototype::finishCreation(): the rows of its C++ table, the tag and the method for util.inspect, which are collected, and what stands here. It also lays
   // an accessor under a private name of Bun's, which no text can spell.
   webCoreClass("ReadableStream", b.cppClass("JSReadableStream", "streams/JSReadableStream.h"), {

@@ -683,7 +683,7 @@ const cases: Case[] = [
     see: () => [{ value: parseEnv("FIRST=1\nSECOND=two\n7=seven") }, { value: parseEnv("") }],
   },
   {
-    row: "native:NewCppFunction:JSEventTargetNode.cpp:jsFunctionNodeEventsGetEventListeners",
+    row: "native:Bindgen:EventTarget.bind.ts:getEventListeners",
     mode: "Call",
     place: "the result",
     typesIn: result,

@@ -107,11 +107,6 @@ unsafe extern "C" {
     safe fn Bun__isEntryEvaluating(global: &JSGlobalObject) -> bool;
 }
 
-#[unsafe(no_mangle)]
-extern "C" fn Bun__nodeTimingMilestone(vm: &VirtualMachine, index: u32) -> f64 {
-    vm.node_timing.milestone(index)
-}
-
 impl VirtualMachine {
     /// The first time counts.
     pub(crate) fn reach_milestone(&self, milestone: Milestone) {

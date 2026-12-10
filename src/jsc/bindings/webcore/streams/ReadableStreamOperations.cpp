@@ -22,8 +22,7 @@
 #include "JSStreamAlgorithmContexts.h"
 #include "JSStreamPipeToOperation.h"
 #include "JSStreamTeeState.h"
-#include "MessagePort.h"
-#include "SerializedScriptValue.h"
+#include "StructuredCloneBinding.h"
 #include "JSStreamsRuntime.h"
 #include "JSWritableStream.h"
 #include "JSWritableStreamDefaultWriter.h"
@@ -1224,15 +1223,7 @@ static EncodedJSValue teeAbortWithError(JSGlobalObject* globalObject, JSStreamTe
 static NEVER_INLINE JSValue structuredCloneChunk(JSGlobalObject* globalObject, JSValue chunk)
 {
     BUN_REMOVABLE_DEFINITION(StructuredClone, structuredCloneChunk);
-    auto scope = DECLARE_THROW_SCOPE(getVM(globalObject));
-    Vector<RefPtr<WebCore::MessagePort>> ports;
-    auto serialized = WebCore::SerializedScriptValue::create(*globalObject, chunk, {}, ports);
-    RETURN_IF_EXCEPTION(scope, {});
-    if (serialized.hasException()) {
-        WebCore::propagateException(*globalObject, scope, serialized.releaseException());
-        return {};
-    }
-    RELEASE_AND_RETURN(scope, serialized.releaseReturnValue()->deserialize(*globalObject, globalObject, ports));
+    return JSValue::decode(Bun__StructuredClone__copy(globalObject, JSValue::encode(chunk)));
 }
 
 // The default-tee read request's chunk steps run as a microtask

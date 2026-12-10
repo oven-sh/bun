@@ -780,6 +780,21 @@ describe("destroy()", () => {
       `stdin.on("data", onData); setImmediate(() => { stdin.destroy(new Error("mine")); done(); });`,
       ["uncaught mine"],
     ],
+    // The stream layer keeps the process.nextTick that it read when it loaded, so its tick runs ahead of the tick of _destroy.
+    [
+      "destroy(err) while process.nextTick is replaced",
+      ["pipe"],
+      `stdin.on("error", err => events.push("error " + err.message));
+       stdin.on("close", onClose);
+       stdin.on("data", onData);
+       const { nextTick } = process;
+       const late = [];
+       process.nextTick = (callback, ...args) => void late.push(() => callback(...args));
+       stdin.destroy(new Error("mine"));
+       process.nextTick = nextTick;
+       setImmediate(() => { for (const tick of late) tick(); done(); });`,
+      ["error mine", "close true"],
+    ],
     [
       "on('data'), removeAllListeners('end') then push(null)",
       ["pipe"],

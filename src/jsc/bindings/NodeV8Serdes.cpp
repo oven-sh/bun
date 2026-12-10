@@ -11,11 +11,11 @@
 #include "JSCryptoKey.h"
 #include "JSEnvironmentVariableMap.h"
 #include "JSKeyObject.h"
-#include "JSDOMException.h"
+#include "GeneratedDOMException.h"
 #include "JSDOMExceptionHandling.h"
-#include "JSMessagePort.h"
+#include "GeneratedMessagePort.h"
 #include "JSX509Certificate.h"
-#include "SerializedScriptValue.h"
+#include "StructuredCloneBinding.h"
 #include "ZigGlobalObject.h"
 #include "napi.h"
 
@@ -117,7 +117,7 @@ enum ViewFlag : uint32_t {
 enum ChannelTag : uint32_t {
     View = 0,
     NotView = 1,
-    // A SerializedScriptValue behind its length.
+    // The bytes of Bun's structured clone behind their length.
     OfBun = 2,
 };
 
@@ -543,7 +543,7 @@ void JSV8Serializer::writeObject(JSGlobalObject* globalObject, JSObject* object)
     case ArrayBufferType:
         return writeArrayBuffer(globalObject, uncheckedDowncast<JSArrayBuffer>(object));
     case ErrorInstanceType:
-        if (m_host == Host::ChannelToBun && object->inherits<WebCore::JSDOMException>())
+        if (m_host == Host::ChannelToBun && object->inherits<Bindgen::Generated::JSDOMException>())
             return writeForBun(globalObject, object);
         return writeError(globalObject, object);
     default:
@@ -842,7 +842,7 @@ NEVER_INLINE void JSV8Serializer::writeOtherObject(JSGlobalObject* globalObject,
     bool isKey = object->inherits<JSKeyObject>() || object->inherits<WebCore::JSCryptoKey>();
     if (isChannel(m_host) && (isKey || object->inherits<JSX509Certificate>()))
         return m_host == Host::ChannelToBun ? writeForBun(globalObject, object) : throwUncloneable(globalObject, object);
-    if (isKey || object->inherits<WebCore::JSMessagePort>())
+    if (isKey || object->inherits<Bindgen::Generated::JSMessagePort>())
         return writeHostObject(globalObject, object);
     if (isLikePlainObject(globalObject, object))
         return writePlainObject(globalObject, object);
@@ -852,16 +852,14 @@ NEVER_INLINE void JSV8Serializer::writeOtherObject(JSGlobalObject* globalObject,
 NEVER_INLINE void JSV8Serializer::writeForBun(JSGlobalObject* globalObject, JSObject* object)
 {
     auto scope = DECLARE_THROW_SCOPE(getVM(globalObject));
-    Vector<RefPtr<WebCore::MessagePort>> ports;
-    auto serialized = WebCore::SerializedScriptValue::create(*globalObject, object, {}, ports, WebCore::SerializationForStorage::No, WebCore::SerializationContext::Default, WebCore::SerializationForCrossProcessTransfer::Yes);
-    if (serialized.hasException())
-        return WebCore::propagateException(*globalObject, scope, serialized.releaseException());
+    JSValue buffer = JSValue::decode(Bun__StructuredClone__serializeForAnotherProcess(globalObject, JSValue::encode(object)));
     RETURN_IF_EXCEPTION(scope, );
-    auto& bytes = serialized.returnValue()->wireBytes();
+    EnsureStillAliveScope ensureBufferStillAlive { buffer };
+    auto bytes = uncheckedDowncast<JSArrayBufferView>(buffer)->span();
     write(Tag::HostObject);
     writeVarint<uint32_t>(ChannelTag::OfBun);
     writeVarint<uint32_t>(bytes.size());
-    writeBytes(bytes.span());
+    writeBytes(bytes);
 }
 
 NEVER_INLINE void JSV8Serializer::writeHostObject(JSGlobalObject* globalObject, JSObject* object)
@@ -1565,7 +1563,7 @@ JSValue JSV8Deserializer::readHostObject(JSGlobalObject* globalObject)
         if (!bytes || !copy.tryAppend(*bytes))
             return {};
         m_hasCalledScript = true;
-        object = WebCore::SerializedScriptValue::createFromWireBytes(WTF::move(copy))->deserialize(*globalObject, globalObject);
+        object = JSValue::decode(Bun__StructuredClone__deserializeFromAnotherProcess(globalObject, copy.span().data(), copy.size()));
         RETURN_IF_EXCEPTION(scope, {});
     }
     return object && object.isObject() ? remember(vm, asObject(object), id) : nullptr;

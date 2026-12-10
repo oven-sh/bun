@@ -20,8 +20,8 @@ unsafe extern "C" {
     // safe: `VM` is an opaque `UnsafeCell`-backed ZST handle; `&VM` is ABI-identical
     // to a non-null `*mut VM` and C++ mutation is interior to the opaque cell.
     safe fn Bun__generateHeapProfile(vm: &VM) -> BunString;
-    safe fn Bun__generateHeapSnapshotV8(vm: &VM) -> BunString;
-    safe fn Bun__startSamplingHeap(vm: &VM, interval_bytes: usize);
+    safe fn Bun__generateHeapSnapshotV8(vm: &VM, exposes_numeric_values: bool) -> BunString;
+    safe fn Bun__startSamplingHeap(vm: &VM, interval_bytes: usize, stack_depth: u32) -> bool;
     safe fn Bun__stopSamplingHeap(vm: &VM) -> BunString;
 }
 
@@ -29,10 +29,24 @@ impl VirtualMachine {
     /// `on_exit` writes the profile.
     pub fn start_heap_profiler(&self, config: HeapProfilerConfig) {
         if let Some(interval) = config.sampling_interval {
-            Bun__startSamplingHeap(self.jsc_vm(), interval);
+            start_sampling(self.jsc_vm(), interval, 128);
         }
         self.heap_profiler_config.set(Some(config));
     }
+}
+
+/// False if it has been started already.
+pub(crate) fn start_sampling(vm: &VM, interval_bytes: usize, stack_depth: u32) -> bool {
+    Bun__startSamplingHeap(vm, interval_bytes, stack_depth)
+}
+
+/// The profile, which is empty if nothing was being sampled.
+pub(crate) fn stop_sampling(vm: &VM) -> BunString {
+    Bun__stopSamplingHeap(vm)
+}
+
+pub(crate) fn generate_heap_snapshot_v8(vm: &VM, exposes_numeric_values: bool) -> BunString {
+    Bun__generateHeapSnapshotV8(vm, exposes_numeric_values)
 }
 
 pub(crate) fn generate_and_write_profile(
@@ -43,9 +57,9 @@ pub(crate) fn generate_and_write_profile(
     let profile_string = if config.text_format {
         Bun__generateHeapProfile(vm)
     } else if config.sampling_interval.is_some() {
-        Bun__stopSamplingHeap(vm)
+        stop_sampling(vm)
     } else {
-        Bun__generateHeapSnapshotV8(vm)
+        generate_heap_snapshot_v8(vm, false)
     };
 
     if profile_string.is_empty() {

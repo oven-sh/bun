@@ -1,16 +1,14 @@
 #include "WebLocks.h"
 
 #include "BunClientData.h"
+#include "GeneratedGlobalScope.h"
 #include "InternalModuleRegistry.h"
 #include "JSDOMExceptionHandling.h"
-#include "WorkerMessagingProxy.h"
 #include "ZigGlobalObject.h"
 #include <JavaScriptCore/JSCInlines.h>
 #include <wtf/HashSet.h>
 #include <wtf/Lock.h>
 #include <wtf/NeverDestroyed.h>
-
-extern "C" WebCore::WorkerMessagingProxy* WebWorker__getMessagingProxy(void* bunVM);
 
 // https://github.com/nodejs/node/blob/v26.12.1/src/node_locks.cc
 // The locks of all threads are here. The callbacks and promises are in internal/locks.ts, by the id of the request.
@@ -249,11 +247,10 @@ JSC_DEFINE_HOST_FUNCTION_WITH_ATTRIBUTES(jsFunctionWebLocksQuery, __attribute__(
 // `threadId` of node:worker_threads
 JSC_DEFINE_HOST_FUNCTION(jsFunctionWebLocksThreadId, (JSGlobalObject * globalObject, CallFrame*))
 {
-    auto* proxy = WebWorker__getMessagingProxy(defaultGlobalObject(globalObject)->bunVM());
-    return JSValue::encode(jsNumber(proxy ? proxy->workerContextIdentifier() - 1 : 0));
+    return JSValue::encode(jsNumber(Bindgen::Generated::JSGlobalScope::threadId(globalObject)));
 }
 
-void releaseWebLocksOfContext(ContextID context)
+static void releaseWebLocksOfContext(ContextID context)
 {
     if (!s_wasUsed.load())
         return;
@@ -277,3 +274,8 @@ void releaseWebLocksOfContext(ContextID context)
 }
 
 } // namespace Bun
+
+void WebCore::ScriptExecutionContext::releaseWebLocks(uint32_t identifier)
+{
+    Bun::releaseWebLocksOfContext(identifier);
+}

@@ -2,7 +2,6 @@
 #include "root.h"
 
 #include "ZigGlobalObject.h"
-#include "DOMException.h"
 #include "JavaScriptCore/Error.h"
 #include "JavaScriptCore/ErrorType.h"
 #include "JavaScriptCore/ObjectConstructor.h"
@@ -22,13 +21,11 @@
 #include "wtf/text/ASCIILiteral.h"
 #include "wtf/text/MakeString.h"
 #include "wtf/text/WTFString.h"
-#include "AbortSignal.h"
 #include "JavaScriptCore/ErrorInstanceInlines.h"
 #if ENABLE(AOT)
 #include <JavaScriptCore/AOTPropertyWalk.h>
 #endif
 #include "JavaScriptCore/JSInternalFieldObjectImplInlines.h"
-#include "JSDOMException.h"
 #include "JSDOMExceptionHandling.h"
 #include <atomic>
 #include "ErrorCode.h"
@@ -2110,34 +2107,6 @@ JSC_DEFINE_HOST_FUNCTION(jsFunctionMakeAbortError, (JSC::JSGlobalObject * lexica
     if (message.isUndefined()) message = Bun::commonStrings(vm).OperationWasAbortedString();
     auto error = Bun::createError(vm, globalObject, Bun::ErrorCode::ABORT_ERR, message, options);
     return JSC::JSValue::encode(error);
-}
-
-JSC::JSValue WebCore::toJS(JSC::JSGlobalObject* globalObject, CommonAbortReason abortReason)
-{
-    switch (abortReason) {
-    case CommonAbortReason::Timeout: {
-        return createDOMException(globalObject, ExceptionCode::TimeoutError, "The operation timed out."_s);
-    }
-    case CommonAbortReason::UserAbort: {
-        return createDOMException(globalObject, ExceptionCode::AbortError, "The operation was aborted."_s);
-    }
-    case CommonAbortReason::ConnectionClosed: {
-        return createDOMException(globalObject, ExceptionCode::AbortError, "The connection was closed."_s);
-    }
-    case CommonAbortReason::RequestBodyTooLarge: {
-        return createDOMException(globalObject, ExceptionCode::AbortError, "Request body exceeded maxRequestBodySize"_s);
-    }
-    default: {
-        break;
-    }
-    }
-
-    RELEASE_ASSERT_NOT_REACHED();
-}
-
-extern "C" JSC::EncodedJSValue WebCore__CommonAbortReason__toJS(JSC::JSGlobalObject* globalObject, WebCore::CommonAbortReason abortReason)
-{
-    return JSC::JSValue::encode(WebCore::toJS(globalObject, abortReason));
 }
 
 JSC::JSObject* Bun::createInvalidThisError(JSC::JSGlobalObject* globalObject, const String& message)

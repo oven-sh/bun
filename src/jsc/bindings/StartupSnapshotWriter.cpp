@@ -5,20 +5,15 @@
 #include "BunProcess.h"
 #include "EventEmitter.h"
 #include "GeneratedDnsInternals.h"
+#include "GeneratedEvent.h"
+#include "GeneratedEventTarget.h"
+#include "GeneratedPerformance.h"
 #include "GeneratedTimer.h"
 #include "InternalModuleRegistry.h"
-#include "JSAbortSignal.h"
 #include "JSCommonJSModule.h"
-#include "JSEventTarget.h"
 #include "JSMIMEParams.h"
-#include "JSPerformanceEntry.h"
-#include "JSPerformanceObserver.h"
-#include "JSPerformanceObserverCallback.h"
 #include "JSURLSearchParams.h"
 #include "NodeVM.h"
-#include "Performance.h"
-#include "PerformanceEntry.h"
-#include "PerformanceObserver.h"
 #include "RemovableFeatures.h"
 #include "StrongRootBlock.h"
 #include <JavaScriptCore/AbstractSlotVisitorInlines.h>
@@ -608,8 +603,8 @@ public:
             break;
         }
         JSValue first = callFrame->argument(0);
-        JSValue subject = call.thisValue.isObject() && !nameOf.contains(call.thisValue.asCell()) ? call.thisValue : first.inherits<WebCore::JSEventTarget>() ? first
-                                                                                                                                                             : JSValue();
+        JSValue subject = call.thisValue.isObject() && !nameOf.contains(call.thisValue.asCell()) ? call.thisValue : first.inherits<Bindgen::Generated::JSEventTarget>() ? first
+                                                                                                                                                                        : JSValue();
         auto keep = [&](JSValue value) {
             if (value.isCell() && value != subject && keptByRecorder.add(value.asCell()).isNewEntry)
                 gcProtect(value);
@@ -645,7 +640,6 @@ public:
             static constexpr std::pair<InternalModuleRegistry::Field, ASCIILiteral> ofModules[] = {
                 { InternalModuleRegistry::NodeZlib, "idleHandles"_s },
                 { InternalModuleRegistry::NodeOS, "tmpdir"_s },
-                { InternalModuleRegistry::NodeTLS, "cipherListOption"_s },
                 { InternalModuleRegistry::InternalOptions, "optionsFlags"_s },
                 { InternalModuleRegistry::InternalUtilDebuglog, "debugImpls"_s },
                 { InternalModuleRegistry::InternalStreamsNativeReadable, "dynamicallyAdjustChunkSize"_s },
@@ -1120,16 +1114,18 @@ public:
         for (unsigned index = 0, count = m_recorder.names.size(); index < count; ++index)
             describeChanges(index);
         for (auto* root : nativeRoots) {
-            auto* observer = dynamicDowncast<WebCore::JSPerformanceObserver>(root);
-            if (root->inherits<Bindgen::Generated::JSTimeout>() || (observer && observer->wrapped().isRegistered()))
+            if (root->inherits<Bindgen::Generated::JSTimeout>())
                 itemFor(root, "the event loop"_s);
         }
         auto scope = DECLARE_TOP_EXCEPTION_SCOPE(vm);
-        for (auto& entry : globalObject->performance()->getEntries()) {
-            JSValue wrapper = WebCore::toJS(globalObject, globalObject, *entry);
+        auto addAll = [&](JSValue array, ASCIILiteral label) {
             scope.releaseAssertNoException();
-            itemFor(wrapper.asCell(), "performance.getEntries()"_s);
-        }
+            for (JSValue value : elementsOf(array))
+                itemFor(value.asCell(), label);
+        };
+        auto* performance = uncheckedDowncast<Bindgen::Generated::JSPerformance>(globalObject->m_performanceObject.getInitializedOnMainThread(globalObject));
+        addAll(performance->observers(globalObject), "the event loop"_s);
+        addAll(performance->marksAndMeasures(globalObject), "performance.getEntries()"_s);
         for (bool hasMore = true; hasMore;) {
             drain();
             hasMore = describeNativeCalls();
@@ -1568,7 +1564,7 @@ private:
         bool hasInnerChanged = m_recorder.names[index].isInnerUnknown || !isSame(baseline.inner, state.inner);
         bool hasScalarChanged = !isSame(baseline.scalar, state.scalar) || baseline.isLengthWritable != state.isLengthWritable;
         size_t numberOfWeakEntries = m_weakEntries.size();
-        if (hasListeners(vm, object)) {
+        if (hasListeners(object)) {
             if (hasScalarChanged) {
                 put(tokens, Operation::SetMaxListeners);
                 put(tokens, state.scalar.asUInt32AsAnyInt());
@@ -1689,16 +1685,13 @@ private:
                     inner.append(several->get(i));
             } else if (arguments && !arguments.isUndefined())
                 inner.append(arguments);
-        } else if (auto* observer = dynamicDowncast<WebCore::JSPerformanceObserver>(cell)) {
-            inner.append(static_cast<WebCore::JSPerformanceObserverCallback&>(observer->wrapped().callback()).function());
-            inner.append(jsNumber(observer->wrapped().typeFilter().toRaw()));
-            inner.append(jsBoolean(observer->wrapped().isTypeObserver()));
-        } else if (auto* signal = dynamicDowncast<WebCore::JSAbortSignal>(cell)) {
-            inner.append(jsBoolean(signal->wrapped().isDependent()));
-            for (auto& source : signal->wrapped().sourceSignals()) {
-                inner.append(WebCore::toJS(globalObject, globalObject, source));
-                scope.releaseAssertNoException();
-            }
+        } else if (auto* observer = dynamicDowncast<Bindgen::Generated::JSPerformanceObserver>(cell)) {
+            inner.append(observer->m_callback.get());
+            inner.append(jsNumber(observer->observedTypes()));
+            inner.append(jsBoolean(observer->isTypeObserver()));
+        } else if (auto* signal = dynamicDowncast<Bindgen::Generated::JSAbortSignal>(cell)) {
+            inner.append(signal->sources(globalObject));
+            scope.releaseAssertNoException();
         } else if (auto* module = dynamicDowncast<JSCommonJSModule>(cell); module && module->moduleGraph())
             return false;
         else if (auto* channel = dynamicDowncast<Bindgen::Generated::JSChannelWrap>(cell)) {
@@ -2309,7 +2302,7 @@ private:
         } else if (info == InternalFieldTuple::info()) {
             put(record, Record::Tuple);
             putFields(operations, state);
-        } else if (!std::exchange(m_items[item].hasWaited, true) && (cell->inherits<WebCore::JSAbortSignal>() || cell->inherits<WebCore::JSURLSearchParams>() || cell->inherits<WebCore::JSMIMEParams>())) {
+        } else if (!std::exchange(m_items[item].hasWaited, true) && (cell->inherits<Bindgen::Generated::JSAbortSignal>() || cell->inherits<WebCore::JSURLSearchParams>() || cell->inherits<WebCore::JSMIMEParams>())) {
             // How it is made depends on whether the object it is a part of is there.
             // What it holds may be all that leads to that object. These operations are only made to get there.
             for (auto& slot : state.properties) {
@@ -2322,7 +2315,7 @@ private:
         } else {
             isSupported = isNative = cell->isObject() && describeNative(item, record, needs);
             state.properties.removeAllMatching([](auto& slot) { return slot.attributes & PropertyAttribute::CustomAccessor; });
-            if (hasListeners(vm, cell))
+            if (hasListeners(cell))
                 putListeners(operations, {}, state.inner);
             if (auto* module = dynamicDowncast<JSCommonJSModule>(cell)) {
                 if (JSValue exports = module->m_exportsAtLoad.get())
@@ -2332,7 +2325,9 @@ private:
             }
             if (isNative) {
                 m_isHandedOverAgain.add(cell);
-                noteWhatIsKeptNatively(asObject(cell), state);
+                // An event is saved without its target.
+                if (!cell->inherits<Bindgen::Generated::JSEvent>())
+                    noteWhatIsKeptNatively(asObject(cell), state);
             }
         }
 

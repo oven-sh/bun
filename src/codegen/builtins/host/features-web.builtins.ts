@@ -72,18 +72,33 @@ export default b.declarations(
   extendAll(
     ["PostMessage", "StructuredClone"],
     "postMessage",
-    ...nativeBindings("NewCppFunction", "Worker.cpp", "jsFunctionPostMessage"),
+    ...nativeBindings("Bindgen", "Worker.bind.ts", "postMessageToParent"),
   ),
   extendAll(
     workerFeatures,
     "Worker",
-    ...nativeBindings("Cpp", "Worker.cpp", "createNodeWorkerConstructor", "createNodeWorkerThreadsBinding"),
+    ...nativeBindings("Bindgen", "Worker.bind.ts", "binding", "nodeWorkerConstructor"),
   ),
   extendAll(["WorkerConstructor"], "node:worker_threads"),
   // A build with several entry points asks for it: such a Worker loads node:worker_threads before its entry point.
-  extendAll(["NodeWorker"], ...nativeBindings("Cpp", "Worker.cpp", "createNodeWorkerConstructor")),
+  extendAll(["NodeWorker"], ...nativeBindings("Bindgen", "Worker.bind.ts", "nodeWorkerConstructor")),
 
-  extendAll(webSocketFeatures, "WebSocket", ...nativeBindings("Cpp", "JSWebSocket.cpp", "createWebSocketBindingForWs")),
+  extendAll(
+    webSocketFeatures,
+    "WebSocket",
+    ...nativeBindings(
+      "Bindgen",
+      "WebSocket.bind.ts",
+      "createWebSocket",
+      "createWebSocketOverStream",
+      "detach",
+      "feed",
+      "remoteAddress",
+      "sendFrame",
+      "setRef",
+      "streamClosed",
+    ),
+  ),
 
   extendAll(
     ["WebCrypto", "X509"],
@@ -115,8 +130,16 @@ export default b.declarations(
   extendAll(["Events"], "CloseEvent", "CustomEvent", "ErrorEvent", "Event", "MessageEvent"),
   extendAll(
     ["Events"],
-    ...nativeBindings("Cpp", "JSEventTargetNode.cpp", "createNodeEventTargetBinding"),
-    ...nativeBindings("NewCppFunction", "JSEventTargetNode.cpp", "jsFunctionCallAbortListener"),
+    ...nativeBindings(
+      "Bindgen",
+      "EventTarget.bind.ts",
+      "addNodeStyleListener",
+      "callAbortListener",
+      "emitEvent",
+      "eventNames",
+      "removeListenersOfType",
+      "weakHandlerSymbol",
+    ),
   ),
   extendAll(abortSignalFeatures, "AbortSignal", "AbortController"),
   extendAll(["Headers"], "Headers"),
@@ -207,7 +230,7 @@ export default b.declarations(
   ),
   extendAll(
     ["InternalForTesting", "StructuredClone", "RegExp"],
-    ...nativeBindings("NewCppFunction", "StructuredClone.cpp", "jsFunctionStructuredCloneAdvanced"),
+    ...nativeBindings("Bindgen", "StructuredClone.bind.ts", "structuredCloneAdvanced"),
   ),
   extendAll(["InternalForTesting", "WebStreams"], ...nativeBindings("Bindgen", "ByteStream.bind.ts", "cancelOnDrain")),
 );

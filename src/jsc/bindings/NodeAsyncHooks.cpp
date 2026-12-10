@@ -215,7 +215,8 @@ JSValue emitAsyncHooksEventSlow(Zig::GlobalObject* globalObject, AsyncHooksEvent
     if (!sink || vm.hasPendingTerminationException() || WebCore::clientData(vm)->isStoppingOrStopped(vm))
         return {};
     // Compiled code counts on the native functions that make these resources to run no code.
-    if (vm.hasCompiledCode() && event < AsyncHooksEvent::EntryPointStart)
+    bool isOfPort = event >= AsyncHooksEvent::MessagePortInit && event <= AsyncHooksEvent::MessagePortDestroy;
+    if (vm.hasCompiledCode() && (event < AsyncHooksEvent::EntryPointStart || isOfPort))
         return {};
 
     auto scope = DECLARE_TOP_EXCEPTION_SCOPE(vm);

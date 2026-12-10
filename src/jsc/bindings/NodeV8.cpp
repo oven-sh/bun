@@ -145,7 +145,7 @@ JSC_DEFINE_HOST_FUNCTION(functionHeapSnapshotFilename, (JSGlobalObject * globalO
     return JSValue::encode(jsString(JSC::getVM(globalObject), diagnosticFilename(defaultGlobalObject(globalObject), "Heap"_s, ".heapsnapshot"_s)));
 }
 
-extern "C" BunString Bun__generateHeapSnapshotV8(JSC::VM*);
+extern "C" BunString Bun__generateHeapSnapshotV8(JSC::VM*, bool exposesNumericValues);
 extern "C" int Bun__Node__writeFile(const uint8_t* path, size_t pathLength, const uint8_t* bytes, size_t length);
 
 static bool writeDiagnosticFile(Zig::GlobalObject* globalObject, const String& directory, ASCIILiteral extension, ASCIILiteral description, const String& text)
@@ -180,7 +180,7 @@ static EncodedJSValue writeNearHeapLimit(JSGlobalObject* globalObject, CallFrame
 JSC_DEFINE_HOST_FUNCTION(jsFunctionSetHeapSnapshotNearHeapLimit, (JSGlobalObject * globalObject, CallFrame* callFrame))
 {
     return writeNearHeapLimit(globalObject, callFrame, WebCore::clientData(JSC::getVM(globalObject))->heapLimit.heapSnapshot, [](Zig::GlobalObject* globalObject, const String& directory) {
-        return writeDiagnosticFile(globalObject, directory, ".heapsnapshot"_s, "snapshot"_s, OwnedString::adopt(Bun__generateHeapSnapshotV8(&globalObject->vm())).transferToWTFString());
+        return writeDiagnosticFile(globalObject, directory, ".heapsnapshot"_s, "snapshot"_s, OwnedString::adopt(Bun__generateHeapSnapshotV8(&globalObject->vm(), false)).transferToWTFString());
     });
 }
 

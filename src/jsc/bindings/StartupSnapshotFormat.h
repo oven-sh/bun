@@ -163,14 +163,10 @@ static constexpr uint8_t detachedFlag = 4;
 static constexpr uint8_t ownsBytesFlag = 1;
 static constexpr uint8_t tracksLengthFlag = 2;
 static constexpr uint8_t isBufferFlag = 4;
-// Listener flags
-static constexpr uint8_t onceFlag = 1;
-static constexpr uint8_t captureFlag = 2;
-static constexpr uint8_t passiveFlag = 4;
-static constexpr uint8_t attributeFlag = 8;
-static constexpr uint8_t resistsStopPropagationFlag = 16;
+// Listener flags: `Flags` of EventTarget.rs, and one more
+static constexpr uint8_t onceFlag = 4;
 static constexpr uint8_t weakFlag = 32;
-static constexpr uint8_t prependFlag = 64;
+static constexpr uint8_t prependFlag = 128;
 // ReifiedNames flags
 static constexpr uint8_t reifiedLengthFlag = 1;
 static constexpr uint8_t reifiedNameFlag = 2;
@@ -187,7 +183,10 @@ void innerValues(Zig::GlobalObject*, JSCell*, Vector<JSValue>&);
 
 // The type, the listener, its flags and its signal.
 static constexpr unsigned valuesPerListener = 4;
-bool hasListeners(VM&, JSCell*);
+bool hasListeners(JSCell*);
+
+// Of an array that native code has just made.
+Vector<JSValue> elementsOf(JSValue);
 
 // A native function that keeps what it is given outside of the heap. The calls are made again.
 bool isNativeSetter(JSCell*);

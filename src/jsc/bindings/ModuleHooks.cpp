@@ -9,7 +9,9 @@
 #include "ZigGlobalObject.h"
 #include "helpers.h"
 #include <JavaScriptCore/AbstractModuleRecord.h>
+#include <JavaScriptCore/Completion.h>
 #include <JavaScriptCore/JSModuleLoader.h>
+#include <JavaScriptCore/JSSourceCode.h>
 #include <JavaScriptCore/JSModuleNamespaceObject.h>
 #include <JavaScriptCore/JSModuleRecord.h>
 #include <JavaScriptCore/ModuleProgramCodeBlock.h>
@@ -73,12 +75,73 @@ JSValue callExportForCommandLine(JSGlobalObject* lexicalGlobalObject, InternalMo
     RELEASE_AND_RETURN(scope, callMember(globalObject, exports, name, args));
 }
 
-JSValue setUpModuleHooksThread(Zig::GlobalObject* globalObject, JSValue workerData)
+JSValue setUpModuleHooksThread(Zig::GlobalObject* globalObject)
 {
-    globalObject->isModuleHooksThread = true;
+    auto& vm = globalObject->vm();
+    auto scope = DECLARE_THROW_SCOPE(vm);
+    JSObject* exports = asObject(globalObject->internalModuleRegistry()->internalField(InternalModuleRegistry::NodeWorkerThreads).get());
+    auto workerDataName = Identifier::fromString(vm, "workerData"_s);
     MarkedArgumentBuffer args;
-    args.append(workerData);
-    return callExportOfInternalModule(globalObject, InternalModuleRegistry::InternalModulesHooksThread, "setUpThread"_s, args);
+    args.append(exports->get(globalObject, workerDataName));
+    RETURN_IF_EXCEPTION(scope, {});
+    exports->putDirect(vm, workerDataName, jsNull());
+    exports->putDirect(vm, Identifier::fromString(vm, "parentPort"_s), jsNull());
+    exports->putDirect(vm, Identifier::fromString(vm, "isInternalThread"_s), jsBoolean(true));
+    globalObject->isModuleHooksThread = true;
+    RELEASE_AND_RETURN(scope, callExportOfInternalModule(globalObject, InternalModuleRegistry::InternalModulesHooksThread, "setUpThread"_s, args));
+}
+
+// (key, source, url): `source` is run as it is written.
+JSC_DEFINE_HOST_FUNCTION_WITH_ATTRIBUTES(jsFunctionEvaluateModuleSource, __attribute__((minsize)), (JSGlobalObject * lexicalGlobalObject, CallFrame* callFrame))
+{
+    auto* globalObject = defaultGlobalObject(lexicalGlobalObject);
+    auto& vm = JSC::getVM(globalObject);
+    auto scope = DECLARE_THROW_SCOPE(vm);
+    String key = callFrame->argument(0).toWTFString(globalObject);
+    RETURN_IF_EXCEPTION(scope, {});
+    auto identifier = Identifier::fromString(vm, key);
+    auto* loader = globalObject->moduleLoader();
+    if (!callFrame->argument(1).isUndefined()) {
+        String source = callFrame->argument(1).toWTFString(globalObject);
+        RETURN_IF_EXCEPTION(scope, {});
+        String href = callFrame->argument(2).isString() ? callFrame->argument(2).toWTFString(globalObject) : String();
+        RETURN_IF_EXCEPTION(scope, {});
+        WTF::URL url = !href.isNull() ? WTF::URL(href) : key.startsWith("data:"_s) ? WTF::URL(key)
+                                                                                   : WTF::URL::fileURLWithFileSystemPath(key);
+        auto* code = JSSourceCode::create(vm, makeSource(source, SourceOrigin(url), SourceTaintedOrigin::Untainted, key, TextPosition(), SourceProviderSourceType::Module));
+        loader->provideFetch(globalObject, identifier, ScriptFetchParameters::Type::JavaScript, code);
+        RETURN_IF_EXCEPTION(scope, {});
+    }
+    RELEASE_AND_RETURN(scope, JSValue::encode(loader->requestImportModuleForKey(globalObject, identifier, Identifier(), nullptr, nullptr)));
+}
+
+// (source, url)
+JSC_DEFINE_HOST_FUNCTION_WITH_ATTRIBUTES(jsFunctionEvaluateClassicScript, __attribute__((minsize)), (JSGlobalObject * lexicalGlobalObject, CallFrame* callFrame))
+{
+    auto* globalObject = defaultGlobalObject(lexicalGlobalObject);
+    auto scope = DECLARE_THROW_SCOPE(JSC::getVM(globalObject));
+    String source = callFrame->argument(0).toWTFString(globalObject);
+    RETURN_IF_EXCEPTION(scope, {});
+    String url = callFrame->argument(1).toWTFString(globalObject);
+    RETURN_IF_EXCEPTION(scope, {});
+    NakedPtr<JSC::Exception> exception;
+    JSC::evaluate(globalObject, makeSource(source, SourceOrigin(WTF::URL(url)), SourceTaintedOrigin::Untainted, url), JSValue(), exception);
+    RETURN_IF_EXCEPTION(scope, {});
+    if (exception)
+        throwException(globalObject, scope, exception.get());
+    return JSValue::encode(jsUndefined());
+}
+
+JSValue createEvaluateSourceBinding(Zig::GlobalObject* globalObject)
+{
+    auto& vm = JSC::getVM(globalObject);
+    auto* binding = constructEmptyObject(globalObject, globalObject->objectPrototype(), 2);
+    auto add = [&](ASCIILiteral name, NativeFunction function) {
+        binding->putDirect(vm, Identifier::fromString(vm, name), JSFunction::create(vm, globalObject, 2, name, function, ImplementationVisibility::Private));
+    };
+    add("evaluateModule"_s, jsFunctionEvaluateModuleSource);
+    add("evaluateScript"_s, jsFunctionEvaluateClassicScript);
+    return binding;
 }
 
 JSValue loadModuleSourceObject(Zig::GlobalObject* globalObject, JSString* key)

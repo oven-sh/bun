@@ -220,13 +220,13 @@ const ROWS: Row[] = [
     worker: `const bc = new BroadcastChannel("wlc"); bc.onmessage = () => {};`,
     // An open channel keeps the parent's loop alive (as in Node); close it once posted.
     parent: `const pc = new BroadcastChannel("wlc"); pc.postMessage("late"); pc.close();`,
-    weak: "CppTask",
+    weak: "BroadcastMessage",
   },
   {
     name: "MessagePort message from another thread",
     worker: `workerData.port.on("message", () => {});`,
     parent: `port1.postMessage("late");`,
-    weak: "CppTask",
+    weak: "MessagePipe",
   },
 ];
 

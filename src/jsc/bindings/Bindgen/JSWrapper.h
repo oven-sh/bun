@@ -7,6 +7,7 @@
 #include "JSDOMWrapper.h"
 #include "JSDOMWrapperCache.h"
 #include "ZigGlobalObject.h"
+#include <JavaScriptCore/ErrorInstance.h>
 #include <JavaScriptCore/FunctionPrototype.h>
 #include <JavaScriptCore/InternalFunction.h>
 #include <JavaScriptCore/JSBoundFunction.h>
@@ -32,6 +33,18 @@ struct InheritsTraits {
     }
 };
 
+// For a class whose instances have a type that no other cell has.
+template<typename To, uint8_t type>
+struct InheritsByTypeTraits {
+    static constexpr std::optional<JSC::JSTypeRange> typeRange { { static_cast<JSC::JSType>(type), static_cast<JSC::JSType>(type) } };
+
+    template<typename From>
+    static inline bool inherits(From* from)
+    {
+        return JSC::JSCastingHelpers::inheritsJSTypeImpl<To>(from, *typeRange);
+    }
+};
+
 // The bound `this` of `value` as a `T`, or null if `value` is not a function bound to one.
 template<typename T>
 inline T* boundThisAs(JSC::JSValue value)
@@ -40,17 +53,48 @@ inline T* boundThisAs(JSC::JSValue value)
     return function ? dynamicDowncast<T>(function->boundThis()) : nullptr;
 }
 
-JSC::GCClient::IsoSubspace* createSubspaceForClass(JSC::VM&, unsigned classIndex, size_t cellSize);
+// The cell of a class with `errorData`.
+class JSErrorWrapper : public JSC::ErrorInstance {
+public:
+    using Base = JSC::ErrorInstance;
 
-inline JSC::GCClient::IsoSubspace* subspaceForClass(JSC::VM& vm, unsigned classIndex, size_t cellSize)
+    // A collection has made a string of the frames, and the engine cannot tell the name and the message for its first line.
+    bool lacksStackHeader() const { return m_stackStringIsFramesOnly && !m_errorInfoMaterialized; }
+    void addStackHeader(const WTF::String&);
+
+protected:
+    JSErrorWrapper(JSC::VM& vm, JSC::Structure* structure)
+        : Base(vm, structure, JSC::ErrorType::Error)
+    {
+    }
+
+    // Left to captureStack().
+    void finishCreation(JSC::VM&) {}
+    // With `isConstructing`, the top frame is that of the constructor, and the stack leaves it out. False if there are no frames.
+    bool captureStack(JSC::VM&, bool isConstructing);
+};
+
+// Without `cellType`, the cell is a JSDestructibleObject.
+JSC::GCClient::IsoSubspace* createSubspaceForClass(JSC::VM&, unsigned classIndex, size_t cellSize, const JSC::HeapCellType& (*cellType)());
+
+inline JSC::GCClient::IsoSubspace* subspaceForClass(JSC::VM& vm, unsigned classIndex, size_t cellSize, const JSC::HeapCellType& (*cellType)() = nullptr)
 {
     if (auto* space = downcast<WebCore::JSVMClientData>(vm.clientData)->clientSubspaces().m_clientSubspaceForBindgenClass[classIndex]) [[likely]]
         return space;
-    return createSubspaceForClass(vm, classIndex, cellSize);
+    return createSubspaceForClass(vm, classIndex, cellSize, cellType);
 }
 
 // Reports a field that holds a cell to a heap snapshot, as a property of that name.
 void analyzeInternalField(JSC::JSCell*, JSC::HeapAnalyzer&, JSC::JSValue field, WTF::ASCIILiteral name);
+// And what it holds, which it does not report itself.
+void analyzeInternalField(JSC::JSCell*, JSC::HeapAnalyzer&, JSC::JSCellButterfly* field, WTF::ASCIILiteral name);
+
+// What the JIT takes for SpecDoubleReal: a double even if it is an integer, and not NaN.
+inline JSC::EncodedJSValue encodeRealNumber(double number)
+{
+    RELEASE_ASSERT(number == number);
+    return JSC::JSValue::encode(JSC::jsDoubleNumber(number));
+}
 
 // The constructor object of every generated class that has one.
 class JSClassConstructor final : public JSC::InternalFunction {

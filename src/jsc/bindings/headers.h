@@ -19,7 +19,6 @@
 #include "root.h"
 #include <JavaScriptCore/JSClassRef.h>
 #include "headers-handwritten.h"
-#include "webcore/WebSocketDeflate.h"
 
 namespace JSC {
 class JSGlobalObject;
@@ -37,7 +36,6 @@ class CallFrame;
 namespace WebCore {
 class FetchHeaders;
 class DOMFormData;
-class AbortSignal;
 class DOMURL;
 }
 
@@ -93,18 +91,6 @@ CPP_DECL BunString JSC__JSString__view(JSC::JSString* arg0, JSC::JSGlobalObject*
 #pragma mark - JSC::JSModuleLoader
 
 CPP_DECL JSC::JSPromise* JSC__JSModuleLoader__loadAndEvaluateModule(JSC::JSGlobalObject* arg0, const BunString* arg1);
-
-#pragma mark - WebCore::AbortSignal
-
-CPP_DECL bool WebCore__AbortSignal__aborted(WebCore::AbortSignal* arg0);
-CPP_DECL WebCore::AbortSignal* WebCore__AbortSignal__addListener(WebCore::AbortSignal* arg0, void* arg1, void(* ArgFn2)(void* arg0, JSC::EncodedJSValue JSValue1));
-CPP_DECL void WebCore__AbortSignal__cleanNativeBindings(WebCore::AbortSignal* arg0, void* arg1);
-CPP_DECL JSC::EncodedJSValue WebCore__AbortSignal__create(JSC::JSGlobalObject* arg0);
-CPP_DECL WebCore::AbortSignal* WebCore__AbortSignal__fromJS(JSC::EncodedJSValue JSValue0);
-CPP_DECL WebCore::AbortSignal* WebCore__AbortSignal__ref(WebCore::AbortSignal* arg0);
-CPP_DECL void WebCore__AbortSignal__signal(WebCore::AbortSignal* arg0, JSC::JSGlobalObject*, uint8_t abortReason);
-CPP_DECL JSC::EncodedJSValue WebCore__AbortSignal__toJS(WebCore::AbortSignal* arg0, JSC::JSGlobalObject* arg1);
-CPP_DECL void WebCore__AbortSignal__unref(WebCore::AbortSignal* arg0);
 
 #pragma mark - JSC::JSPromise
 
@@ -331,7 +317,6 @@ extern "C" JSC::EncodedJSValue SYSV_ABI Reader__intptr__slowpath(JSC::JSGlobalOb
 
 #pragma mark - Zig::GlobalObject
 
-CPP_DECL JSC::JSGlobalObject* Zig__GlobalObject__create(int32_t arg1, bool arg2, bool arg3, void* arg4);
 
 #ifdef __cplusplus
 
@@ -343,88 +328,6 @@ ZIG_DECL void Zig__GlobalObject__resolve(ErrorableString* arg0, JSC::JSGlobalObj
 #ifdef __cplusplus
 
 
-#endif
-
-#ifdef __cplusplus
-
-ZIG_DECL void Bun__WebSocketHTTPClient__cancel(WebSocketHTTPClient* arg0);
-ZIG_DECL WebSocketHTTPClient* Bun__WebSocketHTTPClient__connect(
-    JSC::JSGlobalObject* globalObject, CppWebSocket* websocket,
-    const BunString* host, uint16_t port, const BunString* path, const BunString* protocols,
-    const BunString* headerNames, size_t headerNamesCount, const BunString* headerValues, size_t headerValuesCount,
-    const BunString* proxyHost, uint16_t proxyPort,
-    const BunString* proxyAuthorization,
-    const BunString* proxyHeaderNames, size_t proxyHeaderNamesCount, const BunString* proxyHeaderValues, size_t proxyHeaderValuesCount,
-    struct WebSocketSSLConfig* sslConfig, const struct WebSocketSSLConfig* proxySSLConfig, bool hasProxyTLS, bool targetIsSecure,
-    const BunString* targetAuthorization,
-    const BunString* unixSocketPath,
-    const BunString* extensions,
-    Bun::OwnedString* connectErrorCode);
-ZIG_DECL size_t Bun__WebSocketHTTPClient__memoryCost(WebSocketHTTPClient* arg0);
-ZIG_DECL void Bun__WebSocketHTTPClient__setPaused(WebSocketHTTPClient* arg0, bool paused);
-#endif
-
-#ifdef __cplusplus
-
-ZIG_DECL void Bun__WebSocketHTTPSClient__cancel(WebSocketHTTPSClient* arg0);
-ZIG_DECL WebSocketHTTPSClient* Bun__WebSocketHTTPSClient__connect(
-    JSC::JSGlobalObject* globalObject, CppWebSocket* websocket,
-    const BunString* host, uint16_t port, const BunString* path, const BunString* protocols,
-    const BunString* headerNames, size_t headerNamesCount, const BunString* headerValues, size_t headerValuesCount,
-    const BunString* proxyHost, uint16_t proxyPort,
-    const BunString* proxyAuthorization,
-    const BunString* proxyHeaderNames, size_t proxyHeaderNamesCount, const BunString* proxyHeaderValues, size_t proxyHeaderValuesCount,
-    struct WebSocketSSLConfig* sslConfig, const struct WebSocketSSLConfig* proxySSLConfig, bool hasProxyTLS, bool targetIsSecure,
-    const BunString* targetAuthorization,
-    const BunString* unixSocketPath,
-    const BunString* extensions,
-    Bun::OwnedString* connectErrorCode);
-ZIG_DECL size_t Bun__WebSocketHTTPSClient__memoryCost(WebSocketHTTPSClient* arg0);
-ZIG_DECL void Bun__WebSocketHTTPSClient__setPaused(WebSocketHTTPSClient* arg0, bool paused);
-
-// Parse TLS options from JavaScript object using SSLConfig.fromJS
-ZIG_DECL struct WebSocketSSLConfig* Bun__WebSocket__parseSSLConfig(JSC::JSGlobalObject* globalObject, JSC::EncodedJSValue tlsValue);
-#endif
-
-#ifdef __cplusplus
-
-ZIG_DECL void Bun__WebSocketClient__cancel(WebSocketClient* arg0);
-ZIG_DECL size_t Bun__WebSocketClient__bufferedAmount(WebSocketClient* arg0);
-ZIG_DECL bool Bun__WebSocketClient__pause(WebSocketClient* arg0);
-ZIG_DECL bool Bun__WebSocketClient__resume(WebSocketClient* arg0);
-ZIG_DECL void Bun__WebSocketClient__setRef(WebSocketClient* arg0, bool ref);
-ZIG_DECL bool Bun__WebSocketClient__remoteAddress(WebSocketClient* arg0, Bun::OwnedString* address, uint16_t* port, bool* isIPv6);
-ZIG_DECL struct us_socket_t* Bun__WebSocketClient__usSocket(WebSocketClient* arg0);
-ZIG_DECL bool Bun__WebSocket__addressOfSocket(struct us_socket_t* socket, bool isLocal, Bun::OwnedString* address, uint16_t* port);
-ZIG_DECL void Bun__WebSocketClient__close(WebSocketClient* arg0, uint16_t code, const unsigned char* utf8Reason, size_t utf8ReasonLen);
-ZIG_DECL void Bun__WebSocketClient__finalize(WebSocketClient* arg0);
-ZIG_DECL WebSocketClient* Bun__WebSocketClient__init(CppWebSocket* arg0, void* arg1, JSC::JSGlobalObject* arg2, void* bufferedData, const PerMessageDeflateParams* arg5, void* customSSLCtx, const unsigned char* verifiedHostname, size_t verifiedHostnameLen, const WebSocketConnectedOptions* options);
-ZIG_DECL void Bun__WebSocketClient__deliverInitialData(WebSocketClient* arg0);
-ZIG_DECL WebSocketClient* Bun__WebSocketClient__initOverStream(CppWebSocket* arg0, JSC::JSGlobalObject* arg1, const WebSocketConnectedOptions* options, const PerMessageDeflateParams* deflateParams);
-ZIG_DECL void Bun__WebSocketClient__feed(WebSocketClient* arg0, const unsigned char* ptr, size_t len);
-ZIG_DECL void Bun__WebSocketClient__streamClosed(WebSocketClient* arg0);
-ZIG_DECL void Bun__WebSocketClient__writeBinaryData(WebSocketClient* arg0, const unsigned char* arg1, size_t arg2, unsigned char op, unsigned char flags);
-ZIG_DECL void Bun__WebSocketClient__writeString(WebSocketClient* arg0, const EncodedSlice* arg1, unsigned char op, unsigned char flags);
-ZIG_DECL size_t Bun__WebSocketClient__memoryCost(WebSocketClient* arg0);
-
-#endif
-
-#ifdef __cplusplus
-
-ZIG_DECL void Bun__WebSocketClientTLS__cancel(WebSocketClientTLS* arg0);
-ZIG_DECL size_t Bun__WebSocketClientTLS__bufferedAmount(WebSocketClientTLS* arg0);
-ZIG_DECL bool Bun__WebSocketClientTLS__pause(WebSocketClientTLS* arg0);
-ZIG_DECL bool Bun__WebSocketClientTLS__resume(WebSocketClientTLS* arg0);
-ZIG_DECL void Bun__WebSocketClientTLS__setRef(WebSocketClientTLS* arg0, bool ref);
-ZIG_DECL bool Bun__WebSocketClientTLS__remoteAddress(WebSocketClientTLS* arg0, Bun::OwnedString* address, uint16_t* port, bool* isIPv6);
-ZIG_DECL struct us_socket_t* Bun__WebSocketClientTLS__usSocket(WebSocketClientTLS* arg0);
-ZIG_DECL void Bun__WebSocketClientTLS__close(WebSocketClientTLS* arg0, uint16_t code, const unsigned char* utf8Reason, size_t utf8ReasonLen);
-ZIG_DECL void Bun__WebSocketClientTLS__finalize(WebSocketClientTLS* arg0);
-ZIG_DECL WebSocketClientTLS* Bun__WebSocketClientTLS__init(CppWebSocket* arg0, void* arg1, JSC::JSGlobalObject* arg2, void* bufferedData, const PerMessageDeflateParams* arg5, void* customSSLCtx, const unsigned char* verifiedHostname, size_t verifiedHostnameLen, const WebSocketConnectedOptions* options);
-ZIG_DECL void Bun__WebSocketClientTLS__deliverInitialData(WebSocketClientTLS* arg0);
-ZIG_DECL void Bun__WebSocketClientTLS__writeBinaryData(WebSocketClientTLS* arg0, const unsigned char* arg1, size_t arg2, unsigned char op, unsigned char flags);
-ZIG_DECL void Bun__WebSocketClientTLS__writeString(WebSocketClientTLS* arg0, const EncodedSlice* arg1, unsigned char op, unsigned char flags);
-ZIG_DECL size_t Bun__WebSocketClientTLS__memoryCost(WebSocketClientTLS* arg0);
 #endif
 
 #ifdef __cplusplus

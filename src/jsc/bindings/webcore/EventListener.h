@@ -31,10 +31,6 @@ class SlotVisitor;
 
 namespace WebCore {
 
-class ScriptExecutionContext;
-class Event;
-class EventTarget;
-
 class EventListener : public RefCounted<EventListener>, public CanMakeWeakPtr<EventListener> {
 public:
     enum Type {
@@ -51,20 +47,11 @@ public:
 
     virtual ~EventListener() = default;
     virtual bool operator==(const EventListener&) const = 0;
-    virtual void handleEvent(ScriptExecutionContext&, Event&) = 0;
 
     virtual void visitJSFunction(JSC::AbstractSlotVisitor&) {}
     virtual void visitJSFunction(JSC::SlotVisitor&) {}
 
-    virtual bool isAttribute() const { return false; }
-    virtual bool isWeak() const { return false; }
     Type type() const { return m_type; }
-
-#if ASSERT_ENABLED
-    virtual void checkValidityForEventTarget(EventTarget&)
-    {
-    }
-#endif
 
     virtual JSC::JSObject* jsFunction() const
     {

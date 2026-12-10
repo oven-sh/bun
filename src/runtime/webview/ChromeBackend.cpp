@@ -5,12 +5,10 @@
 #include "ipc_protocol.h"
 #include "ZigGlobalObject.h"
 #include "BunClientData.h"
-#include "ScriptExecutionContext.h"
+#include "GeneratedDomContext.h"
 #include "BunString.h"
 #include "GeneratedBlob.h"
 #include "OwnedFd.h"
-#include "../bindings/webcore/WebSocket.h"
-#include "../bindings/webcore/MessageEvent.h"
 #include <JavaScriptCore/ConsoleClient.h>
 #include <JavaScriptCore/ScriptArguments.h>
 #include <JavaScriptCore/Strong.h>
@@ -346,14 +344,14 @@ void Transport::send(uint32_t cdpId, Command&& cmd)
 {
     if (m_mode == TransportMode::WebSocket) {
         // WS text frame per CDP message — the framing IS the delimiter.
-        // If the handshake hasn't completed, queue with the id; wsOnOpen
-        // drains, skipping ids that Ops::close already erased from
+        // If the handshake hasn't completed, queue with the id; the open
+        // callback drains, skipping ids that Ops::close already erased from
         // m_pending (view closed before open = don't create its target).
-        // sendTextNative is a no-op when m_state != OPEN, so queuing is
+        // Sending is a no-op until the socket is open, so queuing is
         // mandatory here or commands silently drop.
         auto body = cmd.finishToString();
         if (m_wsOpen) {
-            m_ws->sendTextNative(body);
+            m_ws->send(m_global, body);
         } else {
             m_wsPending.append({ cdpId, WTF::move(body) });
         }
@@ -363,15 +361,13 @@ void Transport::send(uint32_t cdpId, Command&& cmd)
 }
 
 // --- WebSocket transport ----------------------------------------------------
-// Native-callback trampolines. Plain C function pointers (not capturing
-// lambdas) — the ctx arg is the Transport* singleton. The CppWebSocket
-// wrapper already does eventLoop.enter()/exit() around the extern "C"
-// call, so any JS these end up running (settle → resolve → .then()) is
-// already in the right execution context.
+// The WebSocket already does eventLoop.enter()/exit() around these calls, so
+// any JS they end up running (settle → resolve → .then()) is already in the
+// right execution context.
 
-static void wsOnOpen(void* ctx)
+void ChromeSocket::didOpen(JSGlobalObject* globalObject)
 {
-    auto& t = *static_cast<Transport*>(ctx);
+    auto& t = transport();
     t.m_wsOpen = true;
     // Drain commands queued during the handshake, skipping ids whose
     // Pending entry was erased (Ops::close → m_pending.removeIf). A
@@ -381,30 +377,29 @@ static void wsOnOpen(void* ctx)
     // always send those — they don't create targets.
     for (auto& cmd : t.m_wsPending) {
         if (cmd.id && !t.m_pending.contains(cmd.id)) continue;
-        t.m_ws->sendTextNative(cmd.body);
+        t.m_ws->send(globalObject, cmd.body);
     }
     t.m_wsPending.clear();
 }
 
-static void wsOnMessage(void* ctx, std::span<const char> utf8)
+void ChromeSocket::didReceive(JSGlobalObject*, std::span<const uint8_t> utf8)
 {
-    auto& t = *static_cast<Transport*>(ctx);
+    auto& t = transport();
     // One text frame = one CDP message. handleMessage is mode-agnostic
     // — same JSON parsing as the pipe's NUL-delimited frames. The span
-    // is valid until this callback returns (UTF8View's storage on the
-    // caller's stack); handleMessage doesn't stash it.
+    // is valid until this callback returns; handleMessage doesn't stash it.
     auto& vm = t.m_global->vm();
     auto catchScope = DECLARE_TOP_EXCEPTION_SCOPE(vm);
-    t.handleMessage(utf8);
+    t.handleMessage(byteCast<char>(utf8));
     if (auto* ex = catchScope.exception()) [[unlikely]] {
         if (!catchScope.clearExceptionExceptTermination()) return;
         Bun__reportError(t.m_global, JSC::JSValue::encode(JSC::JSValue(ex)));
     }
 }
 
-static void wsOnClose(void* ctx, unsigned short code)
+void ChromeSocket::didClose(JSGlobalObject*, uint16_t code)
 {
-    auto& t = *static_cast<Transport*>(ctx);
+    auto& t = transport();
     bool neverOpened = !t.m_wsOpen;
     bool wasAutoDetected = std::exchange(t.m_wasAutoDetected, false);
     t.m_wsOpen = false;
@@ -430,7 +425,7 @@ static void wsOnClose(void* ctx, unsigned short code)
         auto pending = std::exchange(t.m_wsPending, {});
         if (t.ensureSpawned(t.m_global, t.m_fallbackUserDataDir, {}, {},
                 t.m_fallbackStdoutInherit, t.m_fallbackStderrInherit)) {
-            // Replay over the pipe. Same cancellation check as wsOnOpen
+            // Replay over the pipe. Same cancellation check as on open
             // — skip ids close() already removed. Append the NUL
             // terminator the pipe protocol needs.
             for (auto& cmd : pending) {
@@ -480,25 +475,12 @@ bool Transport::ensureConnected(Zig::GlobalObject* zig, const WTF::String& wsUrl
         m_fallbackStderrInherit = stderrInherit;
     }
 
-    auto* ctx = zig->scriptExecutionContext();
-    auto result = WebCore::WebSocket::create(*ctx, wsUrl);
-    if (result.hasException()) {
+    m_ws = ChromeSocket::connect(zig, wsUrl);
+    if (!m_ws) {
         m_dead = true;
         m_mode = TransportMode::None;
         return false;
     }
-    m_ws = result.releaseReturnValue();
-    // setNativeCallbacks swaps the MessageEvent/dispatchEvent path for
-    // direct C++ calls BEFORE the upgrade completes — handshake is async
-    // (queued on the event loop, can't fire before this returns). If we
-    // raced, the normal path would dispatch via EventTarget into an
-    // empty listener map and the message would silently drop.
-    m_ws->setNativeCallbacks({
-        .ctx = this,
-        .onOpen = wsOnOpen,
-        .onMessage = wsOnMessage,
-        .onClose = wsOnClose,
-    });
     return true;
 }
 
@@ -1021,7 +1003,7 @@ void Transport::handleResponse(uint32_t id, std::span<const char> result, std::s
         }
 #endif
 
-        // Blob — the default. Blob__fromBytes copies via mimalloc
+        // Blob — the default. Blob__fromBytesWithType copies via mimalloc
         // (handleOom crashes on failure, no JS exception). m_screenshotFormat
         // picks the MIME so `Bun.write(path, blob)` / `new Response(blob)`
         // don't need the user to remember what format they asked for.
@@ -1282,29 +1264,23 @@ void Transport::handleEvent(std::span<const char> method, std::span<const char> 
     }
 
     // Unhandled CDP event — dispatch to the view's EventTarget if it has
-    // a listener for this method name. Check hasEventListeners first:
+    // a listener for this method name. Check for listeners first:
     // Chrome is chatty (frameScheduledNavigation, lifecycleEvent, etc.)
     // and most events won't have listeners; skipping the JSONParse saves
     // an alloc per unwanted event. The listener was added via
     // view.addEventListener("Network.responseReceived", e => e.data.response).
-    auto methodAtom = AtomString::fromUTF8(method);
-    if (!view->wrapped().hasEventListeners(methodAtom)) return;
-
+    auto name = WTF::String::fromUTF8(method);
+    if (name.isNull()) return;
     auto scope = DECLARE_THROW_SCOPE(vm);
+    JSValue type = jsString(vm, name);
+    JSValue hasListeners = view->hasListenersFor(g, type);
+    RETURN_IF_EXCEPTION(scope, void());
+    if (!hasListeners.asBoolean()) return;
+
     JSValue data = JSONParse(g, WTF::String::fromUTF8(params));
     RETURN_IF_EXCEPTION(scope, void());
-    if (!data) data = jsUndefined();
-    // MessageEvent::m_jsData is a JSValueInWrappedObject (Weak<>). The
-    // wrapper's visitAdditionalChildren roots it AFTER wrapper creation;
-    // dispatchEvent allocates that wrapper which can GC in between. Keep
-    // the parsed object alive across the gap.
-    JSC::EnsureStillAliveScope dataRoot { data };
-
-    WebCore::MessageEvent::Init init;
-    init.data = data;
-    auto event = WebCore::MessageEvent::create(methodAtom, WTF::move(init), WebCore::Event::IsTrusted::Yes);
     scope.release();
-    view->wrapped().dispatchEvent(event);
+    view->fireMessageEvent(g, type, data ? data : jsUndefined());
 }
 
 void Transport::onClose()
@@ -1323,16 +1299,9 @@ void Transport::rejectAllAndMarkDead(const WTF::String& reason)
     // synchronously; the m_dead guard above short-circuits that reentrant
     // call so the caller's `reason` survives.
     if (auto* s = std::exchange(m_readSock, nullptr)) us_socket_close(s, 0, nullptr);
-    // WebSocket mode: drop our ref. The WS's native onClose calls us
-    // (wsOnClose → rejectAllAndMarkDead); that path nulls m_ws after
-    // this returns. If WE'RE initiating (closeAll), close() kicks off the
-    // closing handshake; we don't wait for it, just drop. The m_dead
-    // guard prevents wsOnClose from re-entering.
-    if (m_ws) {
-        auto ws = std::exchange(m_ws, nullptr);
-        ws->setNativeCallbacks({}); // prevent wsOnClose re-entry
-        ws->close(std::nullopt, WTF::String());
-    }
+    // WebSocket mode: if WE'RE initiating (closeAll), this kicks off the
+    // closing handshake; we don't wait for it.
+    m_ws = nullptr;
     m_mode = TransportMode::None;
     m_wsOpen = false;
     m_wsPending.clear();
@@ -1372,12 +1341,9 @@ void Transport::updateKeepAlive()
     // m_mode reset to None means the next `new Bun.WebView()` re-runs
     // auto-detect → reconnect (pops the Allow dialog again, which is
     // correct — it's a new session). The close handshake is async but
-    // we don't wait; setNativeCallbacks({}) prevents wsOnClose from
-    // re-entering rejectAllAndMarkDead on the ack.
+    // we don't wait.
     if (!want && m_mode == TransportMode::WebSocket && m_ws) {
-        auto ws = std::exchange(m_ws, nullptr);
-        ws->setNativeCallbacks({});
-        ws->close(std::nullopt, WTF::String());
+        m_ws = nullptr;
         m_wsOpen = false;
         m_wasAutoDetected = false;
         m_mode = TransportMode::None;

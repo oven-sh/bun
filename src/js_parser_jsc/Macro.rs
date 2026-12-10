@@ -453,7 +453,7 @@ impl Invocation {
         }
         if let Some(bytes) = self.last_argument {
             let value = bun_removable_features::removable_body_behind_value!(StructuredClone, {
-                JSValue::deserialize(bytes, global)
+                JSValue::deserialize(bytes, global, bun_jsc::SerializeFor::Storage)
             })?;
             args.push(Strong::create(value, global));
         }

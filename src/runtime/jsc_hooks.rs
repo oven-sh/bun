@@ -231,7 +231,7 @@ pub(crate) unsafe fn runtime_state_ptr_of(vm: *mut VirtualMachine) -> *mut Runti
 /// `RuntimeState.ssl_ctx_cache` (this crate). The cached `SSL_CTX*` is held
 /// until `tls.DEFAULT_CIPHERS` is assigned so the weak-cache entry never tombstones.
 /// `None` if BoringSSL refuses the defaults of the thread.
-pub(crate) fn default_client_ssl_ctx(vm: &VirtualMachine) -> Option<*mut bun_uws::SslCtx> {
+pub(crate) fn default_client_ssl_ctx(vm: &VirtualMachine) -> Option<bun_boringssl::c::OwnedSslCtx> {
     let slot = &vm.rare_data().default_client_ssl_ctx;
     if slot.get().is_none() {
         let mut err = bun_uws::create_bun_socket_error_t::none;
@@ -250,14 +250,7 @@ pub(crate) fn default_client_ssl_ctx(vm: &VirtualMachine) -> Option<*mut bun_uws
             &mut err,
         ));
     }
-    slot.get().as_ref().map(|ctx| ctx.as_ptr().cast())
-}
-
-/// The `RuntimeHooks` slot, which the WebSocket client alone calls.
-#[inline(never)]
-fn default_client_ssl_ctx_for_websocket(vm: &VirtualMachine) -> Option<*mut bun_uws::SslCtx> {
-    bun_removable_features::removable_definition!(WebSocket, default_client_ssl_ctx_for_websocket);
-    default_client_ssl_ctx(vm)
+    slot.get().clone()
 }
 
 /// `RareData.sslCtxCache().getOrCreateOpts(opts, &err)` — RuntimeHooks slot
@@ -345,9 +338,9 @@ fn init_runtime_state(vm: &VirtualMachine, opts: &InitOptions) -> OpaqueRuntimeS
     // break.
 
     // Worker init routes through this same hook but must not configure a
-    // debugger, so gate on `worker_ptr` to keep `vm.debugger == None` for
+    // debugger, so gate on `worker_kind` to keep `vm.debugger == None` for
     // workers.
-    if opts.worker_ptr.is_null() {
+    if opts.worker_kind.is_none() {
         configure_debugger(vm, &opts.debugger);
     }
 
@@ -1400,7 +1393,6 @@ static __BUN_RUNTIME_HOOKS: RuntimeHooks = RuntimeHooks {
     timer_min_delay_ms,
     abort_signal_timeout_clock,
     timers_left,
-    default_client_ssl_ctx: default_client_ssl_ctx_for_websocket,
     ssl_ctx_cache_get_or_create,
     has_blob_url,
     name_text_of_blob_url,
@@ -1410,6 +1402,9 @@ static __BUN_RUNTIME_HOOKS: RuntimeHooks = RuntimeHooks {
     console_print_runtime_object,
     parse_worker_exec_argv_flags,
     check_node_worker_options: crate::node::node_options_binding::check_worker_options,
+    check_permission_to_start_worker: |global| {
+        crate::permission::check(global, bun_sys::permission::Scope::WorkerThreads, b"")
+    },
     gate_builtins_of_worker: crate::node::node_options_binding::gate_builtins_of_worker,
     limits_of_worker: crate::node::node_options_binding::limits_of_worker,
     stop_watches_for_vm_teardown,
@@ -1430,7 +1425,7 @@ static __BUN_RUNTIME_HOOKS: RuntimeHooks = RuntimeHooks {
 /// CLI parser, the scan stops at the first positional.
 #[optimize(size)]
 fn parse_worker_exec_argv_flags(
-    exec_argv: &[Option<&bun_core::WTFStringImplStruct>],
+    exec_argv: &[bun_core::SharedString],
 ) -> Option<WorkerExecArgvFlags> {
     use crate::cli::arguments::AUTO_PARAMS;
     use crate::cli::startup_options::{index_of_long, visit_option_words};
@@ -1444,13 +1439,13 @@ fn parse_worker_exec_argv_flags(
         cpu_profiler: None,
         heap_profiler: None,
     };
-    let words = exec_argv.iter().flatten().map(|arg| arg.to_owned_slice_z());
+    let words = exec_argv.iter().map(|arg| arg.to_owned_slice_z());
     let words: Vec<_> = words.collect();
     let words: Vec<&[u8]> = words.iter().map(|word| word.as_bytes()).collect();
     if crate::cli::startup_options::may_refuse_options() {
         crate::cli::startup_options::warn_of_ignored_options(&words);
     }
-    for arg in exec_argv.iter().flatten() {
+    for arg in exec_argv {
         let owned = arg.to_owned_slice_z();
         let bytes = owned.as_bytes();
         if bytes.first() != Some(&b'-') {

@@ -2853,3 +2853,38 @@ export function integersThatNeedRounding(): [string, bigint][] {
   add("0x", "b3c8_bf81_fdf2_247");
   return cases;
 }
+
+/**
+ * For what a timeout of `node:vm` does to a callback. `run` spawns a script that starts with `prelude`, in which
+ * `withTimeout(f)` calls `f` and prints the code of the error, and `hang()` waits for the timeout.
+ * A timeout that comes before `hang()` proves nothing, so `run` is called again with a longer one.
+ */
+export async function withVmTimeout<T extends { exitCode: number }>(run: (prelude: string) => Promise<T>): Promise<T> {
+  const tooEarly = 75;
+  for (let timeout = 100; ; timeout *= 4) {
+    const result = await run(`
+      const vm = require("node:vm");
+      let deadline, hangs;
+      const withTimeout = f => {
+        const [script, context] = [new vm.Script("f()"), vm.createContext({ f })];
+        [deadline, hangs] = [performance.now() + ${timeout}, false];
+        try {
+          script.runInContext(context, { timeout: ${timeout} });
+        } catch (error) {
+          if (error.code !== "ERR_SCRIPT_EXECUTION_TIMEOUT") throw error;
+          if (!hangs) process.exit(${tooEarly});
+          console.log(error.code);
+        } finally {
+          deadline = undefined;
+        }
+      };
+      const hang = () => {
+        if (deadline === undefined) throw new Error("hang() outside of withTimeout()");
+        if (performance.now() >= deadline) process.exit(${tooEarly});
+        hangs = true;
+        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0);
+      };
+    `);
+    if (result.exitCode !== tooEarly || timeout > 5000) return result;
+  }
+}

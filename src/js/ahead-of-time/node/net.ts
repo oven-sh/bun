@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/node/net.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 1694a8cc19f036f3c80121a3e859e787f1ccfdcc870745505479d37498cab575.
+// Written against that file with the SHA-256 8a783fd2aedc80cda20bd6ae461a880d5a3023c906f9d81cf40c4163416540e6.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // Hardcoded module "node:net"
@@ -2128,7 +2128,7 @@ function kConnectDispatch(self: $Node.Socket, req: ConnectReq, opts: NativeConne
   return 0;
 }
 
-// SerializedScriptValue.cpp calls no [kTransfer]() in a compiled program, so no prototype is marked as transferable.
+// Structured clone calls no [kTransfer]() in a compiled program, so no prototype is marked as transferable.
 const transferable = require("internal/worker/js_transferable");
 const kDeserialize: typeof transferable.kDeserialize = transferable.kDeserialize;
 const kOwnedSocket: typeof transferable.kOwnedSocket = transferable.kOwnedSocket;
@@ -2313,7 +2313,7 @@ function Socket(this: $Node.Socket, options?: $Node.SocketOptions | number): voi
 
   this[kSetNoDelay] = Boolean(noDelay);
   this[kSetKeepAlive] = Boolean(keepAlive);
-  this[kSetKeepAliveInitialDelay] = ~~(keepAliveInitialDelay! / 1000);
+  this[kSetKeepAliveInitialDelay] = keepAliveInitialDelay === undefined ? 0 : ~~(keepAliveInitialDelay / 1000);
 
   this[khandlers] = SocketHandlers;
   this[kDestroyOnRead] = false;

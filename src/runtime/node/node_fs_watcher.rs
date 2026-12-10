@@ -9,9 +9,10 @@ use bun_event_loop::{BoxedTask, TaskTag, task_tag};
 use bun_io::KeepAlive;
 #[cfg(not(target_os = "macos"))]
 use bun_jsc::SysErrorJsc as _;
-use bun_jsc::bindgen::JsScope;
+use bun_jsc::bindgen::{JsHeap, JsScope};
 use bun_jsc::bun_string_jsc;
 use bun_jsc::node::PathLike;
+use bun_jsc::webcore::EventName;
 use bun_jsc::{
     self as jsc, AbortSignal, AbortSignalRef, ArgumentsSlice, CommonAbortReason,
     CommonAbortReasonExt as _, GlobalRef, JSGlobalObject, JSValue, JsRef, JsResult,
@@ -238,20 +239,23 @@ pub(crate) enum Event {
 #[repr(u8)]
 #[derive(Copy, Clone, Eq, PartialEq, core::marker::ConstParamTy, strum::IntoStaticStr)]
 pub enum EventType {
-    Rename = 0,
-    Change = 1,
-    Error = 2,
-    Close = 4,
+    Rename,
+    Change,
+    Error,
+    Close,
 }
 
 impl EventType {
     pub fn to_js(self, global_object: &JSGlobalObject) -> JSValue {
-        Bun__domEventNameToJS(global_object, self)
+        let name = match self {
+            Self::Rename => EventName::Rename,
+            Self::Change => EventName::Change,
+            Self::Error => EventName::Error,
+            Self::Close => EventName::Close,
+        };
+        name.to_js_string(JsHeap::from_global(global_object))
+            .to_js()
     }
-}
-
-unsafe extern "C" {
-    safe fn Bun__domEventNameToJS(global: &JSGlobalObject, event_type: EventType) -> JSValue;
 }
 
 impl FSWatcher {
@@ -765,6 +769,13 @@ impl FSWatcher {
         watcher.path_watcher.set(if !is_aborted {
             match path_watcher::watch(vm_ref, file_path, args.recursive, ctx.cast()) {
                 Ok(r) => Some(r),
+                // A file in an executable never changes.
+                Err(err)
+                    if err.get_errno() == bun_sys::E::ENOENT
+                        && super::fs::is_held_by_executable(file_path.as_bytes()) =>
+                {
+                    None
+                }
                 Err(err) => {
                     watcher.detach();
                     return Err(bun_sys::Error {

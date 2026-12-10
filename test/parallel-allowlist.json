@@ -280,6 +280,9 @@
     "snippets"
   ],
   "excludeFiles": [
+    "aot/the-values-of-steps-and-lists-are-those-of-plain-bun.test.ts",
+    "aot/run-time-checks-accept-programs-that-are-right.test.ts",
+    "aot/lists-and-helpers-changed-by-other-files.test.ts",
     "aot/mock-commonjs-sites.test.ts",
     "aot/plain-bun.test.ts",
     "bundler/bundler_compile_aot.test.ts",
@@ -1983,6 +1986,7 @@
     "aot/a-long-chain-of-generic-functions-builds-in-seconds.test.ts",
     "aot/query-beside-data-in-test-run.test.ts",
     "aot/code-import-with-type-by-computed-name.test.ts",
-    "aot/a-project-lists-a-file-that-imports-with-attributes.test.ts"
+    "aot/a-project-lists-a-file-that-imports-with-attributes.test.ts",
+    "aot/sorts-that-a-timeout-ends.test.ts"
   ]
 }

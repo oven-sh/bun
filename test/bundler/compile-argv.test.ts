@@ -618,4 +618,24 @@ describe("bundler", () => {
       },
     });
   }
+
+  itBundled("compile/PermissionCannotRestrictAForkedModule", {
+    compile: true,
+    backend: "cli",
+    files: {
+      "/entry.ts": /* js */ `
+        import { fork } from "node:child_process";
+        if (process.send) console.log("child");
+        else {
+          try {
+            fork(process.argv[1], [], { execArgv: ["--permission"] });
+          } catch (error) {
+            console.log((error as { code: string }).code);
+          }
+          fork(process.argv[1], [], { execArgv: [] });
+        }
+      `,
+    },
+    run: { stdout: "ERR_INVALID_ARG_VALUE\nchild" },
+  });
 });

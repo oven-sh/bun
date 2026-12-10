@@ -31,7 +31,7 @@
 #if ENABLE(WEB_CRYPTO)
 
 #include "CryptoAlgorithmValidation.h"
-#include "ScriptExecutionContext.h"
+#include "GeneratedDomContext.h"
 
 namespace WebCore {
 

@@ -13,6 +13,15 @@ export const enobufsErrorCode = b.fn({ returns: b.i32 });
 export const ecanceledErrorCode = b.value({ returns: b.i32 });
 export const uvTranslateSysError = b.fn({ args: { errno: b.f64 }, returns: b.i32 });
 
+/**
+ * In an executable, the module of its own that fork() of `path` starts, or "" where the child is to run as `bun`.
+ * Otherwise, `undefined`.
+ */
+export const moduleToForkInExecutable = b.fn({
+  args: { path: b.string.utf8 },
+  returns: b.string.optional,
+});
+
 export const extractedSplitNewLinesFastPathStringsOnly = b.fn({
   args: { value: b.string },
   returns: b.array(b.string).optional,
@@ -40,6 +49,21 @@ export const bodyOfDataURL = b.fn({
   returns: b.bufferSource.optional,
   capability: "heap",
   throws: true,
+});
+
+/** For `--experimental-web-worker`: a `file:`, `data:` or `blob:` URL. The default `base` is the working directory. */
+export const resolveWorkerURL = b.fn({
+  args: { text: b.string.usv, base: b.string.optional },
+  returns: b.string,
+  capability: "js",
+  throws: true,
+});
+
+/** The text of a `data:` or `blob:` URL that holds JavaScript. */
+export const scriptOfURL = b.fn({
+  args: { url: b.string.utf8, allowsBlobWithoutType: b.bool },
+  returns: b.string.optional,
+  capability: "js",
 });
 
 export const normalizeEncoding = b.fn({

@@ -33,7 +33,7 @@ const replaceNextTimerId = $bindgen("Timer.bind.ts", "replaceNextTimerId");
 const timerDelay = $bindgen("Timer.bind.ts", "timerDelay");
 const timerRepeats = $bindgen("Timer.bind.ts", "timerRepeats");
 const timerWasCleared = $bindgen("Timer.bind.ts", "timerWasCleared");
-const createUnbufferedMeasure = $newCppFunction("StartupSnapshot.cpp", "jsFunctionCreateUnbufferedMeasure", 4);
+const createUnbufferedMeasure = $bindgen("Performance.bind.ts", "createUnbufferedMeasure");
 let observe: Function;
 let restoredTimerIds: Set<number> | undefined;
 const eventFields = ["type", "bubbles", "cancelable", "composed", "defaultPrevented"];
@@ -145,10 +145,10 @@ function prepare() {
       const { 0: signal } = readController(controller);
       return whole("AbortController", controller, "signal", signal, readSignal(signal));
     },
-    AbortSignal(signal, inner) {
+    AbortSignal(signal, { 0: sources }) {
       const { 0: aborted, 1: reason } = readSignal(signal);
       if (aborted) return ["AbortSignal", [reason]];
-      if (inner[0]) return ["AbortSignal.any", inner];
+      if (sources) return ["AbortSignal.any", sources];
     },
     ChannelWrap: (_, { 0: isGlobal }) => (isGlobal ? ["globalChannel", []] : undefined),
     Module: module => ["Module", [], readModule(module)],
@@ -219,7 +219,7 @@ export default {
       return controller;
     },
     AbortSignal: reason => AbortSignal.abort(reason),
-    "AbortSignal.any": (_, ...sources) => AbortSignal.any(sources),
+    "AbortSignal.any": (...sources) => AbortSignal.any(sources),
     globalChannel,
     Module: () => new (require("node:module"))(""),
     PerformanceMark(name, startTime, _, detail, isBuffered) {
@@ -282,7 +282,7 @@ export default {
     __proto__: null,
     // It has seen the entries that `create` makes again.
     PerformanceObserver(observer, types, isTypeObserver) {
-      const entryTypes = ["navigation", "mark", "measure", "resource"].filter((_, bit) => types & (1 << bit));
+      const entryTypes = ["mark", "measure", "resource", "navigation"].filter((_, bit) => types & (1 << bit));
       if (isTypeObserver) for (const type of entryTypes) observe.$call(observer, { type });
       else if (types) observe.$call(observer, { entryTypes });
     },

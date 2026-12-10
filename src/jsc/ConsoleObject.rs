@@ -1265,6 +1265,26 @@ impl FormatOptions {
 // format2
 // ───────────────────────────────────────────────────────────────────────────
 
+/// For the message of an error.
+pub fn inspect_single_line(global: &JSGlobalObject, value: JSValue) -> JsResult<Vec<u8>> {
+    let mut text = Vec::new();
+    let options = FormatOptions {
+        enable_colors: false,
+        add_newline: false,
+        flush: false,
+        max_depth: u16::MAX,
+        quote_strings: true,
+        ordered_properties: false,
+        single_line: true,
+        ..Default::default()
+    };
+    format2(MessageLevel::Debug, global, &[value], &mut text, options)?;
+    if global.has_exception() {
+        return Err(jsc::JsError::Thrown);
+    }
+    Ok(text)
+}
+
 pub fn format2(
     level: MessageLevel,
     global: &JSGlobalObject,

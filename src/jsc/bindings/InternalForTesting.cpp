@@ -7,7 +7,6 @@
 #include "JavaScriptCore/JSArrayBufferView.h"
 #include "headers-handwritten.h"
 #include "webcore/HTTPHeaderMap.h"
-#include "JSWebSocket.h"
 #include "streams/JSReadableByteStreamController.h"
 #include "streams/JSReadableStream.h"
 #include "streams/JSReadableStreamDefaultController.h"
@@ -15,7 +14,6 @@
 #include "streams/JSWritableStream.h"
 #include "streams/JSWritableStreamDefaultController.h"
 #include "streams/JSWritableStreamDefaultWriter.h"
-#include "webcore/WebSocket.h"
 #include "node/JSNodeHTTPServerSocket.h"
 #include <wtf/StackTrace.h>
 #include <wtf/text/AtomStringImpl.h>
@@ -465,8 +463,6 @@ JSC_DEFINE_HOST_FUNCTION(jsFunction_webStreamParts, (JSC::JSGlobalObject * globa
 extern "C" us_socket_t* Bun__usSocketForTesting(JSC::EncodedJSValue encodedValue)
 {
     JSC::JSValue value = JSC::JSValue::decode(encodedValue);
-    if (auto* webSocket = dynamicDowncast<WebCore::JSWebSocket>(value))
-        return webSocket->wrapped().usSocket();
     if (auto* socket = dynamicDowncast<Bun::JSNodeHTTPServerSocket>(value))
         return socket->socket;
     return nullptr;

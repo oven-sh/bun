@@ -1,18 +1,13 @@
 // The parts of https://github.com/nodejs/node/blob/v26.12.1/lib/internal/event_target.js that are not native.
 const { validateString } = require("internal/validators");
 
-const { addNodeStyleListener, hybridDispatch, eventNames, removeAllListeners, kWeakHandler } = $cpp(
-  "JSEventTargetNode.cpp",
-  "createNodeEventTargetBinding",
-) as {
-  addNodeStyleListener(target: EventTarget, type: unknown, listener: object, once: boolean): void;
-  hybridDispatch(target: EventTarget, event: Event, nodeValue: unknown): void;
-  eventNames(target: EventTarget): string[];
-  removeAllListeners(target: EventTarget, type: string): void;
-  kWeakHandler: symbol;
-};
-const countListeners = $newCppFunction("JSEventTarget.cpp", "jsEventTargetGetEventListenersCount", 2);
-const getMaxListeners = $newCppFunction("JSEventTargetNode.cpp", "jsFunctionEventTargetGetMaxListeners", 1);
+const addNodeStyleListener = $bindgen("EventTarget.bind.ts", "addNodeStyleListener");
+const hybridDispatch = $bindgen("EventTarget.bind.ts", "emitEvent");
+const eventNames = $bindgen("EventTarget.bind.ts", "eventNames") as (target: EventTarget) => string[];
+const removeAllListeners = $bindgen("EventTarget.bind.ts", "removeListenersOfType");
+const countListeners = $bindgen("EventTarget.bind.ts", "countEventListeners");
+const getMaxListeners = $bindgen("EventTarget.bind.ts", "getMaxListeners");
+const kWeakHandler = $bindgen("EventTarget.bind.ts", "weakHandlerSymbol")() as symbol;
 
 const kIsNodeEventTarget = Symbol("kIsNodeEventTarget");
 const kCreateEvent = Symbol("kCreateEvent");
@@ -38,7 +33,7 @@ class NodeEventTarget extends EventTarget {
 
   getMaxListeners(): number {
     validateThis(this);
-    return getMaxListeners(this);
+    return getMaxListeners(this)!;
   }
 
   eventNames() {

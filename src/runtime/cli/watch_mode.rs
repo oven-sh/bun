@@ -50,8 +50,13 @@ enum Event {
         notice: Notice,
     },
     Exited,
-    Signal(SignalCode),
+    /// With the program that the terminal has sent it to as well, or 0.
+    Signal(SignalCode, i32),
 }
+
+/// The program that was started last.
+#[cfg(unix)]
+static PROGRAM: core::sync::atomic::AtomicI32 = core::sync::atomic::AtomicI32::new(0);
 
 struct Forwarder(Sender<Event>);
 
@@ -341,9 +346,19 @@ fn forward_signals(sender: Sender<Event>, ignores_inspector_signal: bool) {
     use core::ffi::c_int;
     use core::sync::atomic::{AtomicI32, Ordering};
     static PIPE: AtomicI32 = AtomicI32::new(-1);
-    extern "C" fn on_signal(signal: c_int) {
+    extern "C" fn on_signal(signal: c_int, _info: &libc::siginfo_t, _: *mut core::ffi::c_void) {
+        // Elsewhere nothing tells Ctrl+C from kill().
+        #[cfg(not(any(target_os = "linux", target_os = "android")))]
+        let is_from_terminal = false;
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        let is_from_terminal = _info.si_code == libc::SI_KERNEL;
+        let program = match is_from_terminal {
+            true => PROGRAM.load(Ordering::Relaxed),
+            false => 0,
+        };
+        let [a, b, c, d] = program.to_ne_bytes();
         let pipe = bun_sys::Fd::from_native(PIPE.load(Ordering::Relaxed));
-        let _ = bun_sys::write(pipe, &[signal as u8]);
+        let _ = bun_sys::write(pipe, &[signal as u8, a, b, c, d]);
     }
     let Ok([read_end, write_end]) = bun_sys::pipe() else {
         return;
@@ -353,17 +368,19 @@ fn forward_signals(sender: Sender<Event>, ignores_inspector_signal: bool) {
     for signal in [libc::SIGINT, libc::SIGTERM].into_iter().chain(ignored) {
         let mut action: libc::sigaction = bun_core::ffi::zeroed();
         action.sa_sigaction = on_signal as *const () as usize;
-        action.sa_flags = libc::SA_RESTART;
+        action.sa_flags = libc::SA_RESTART | libc::SA_SIGINFO;
         // SAFETY: `action` is a valid disposition, and the handler only writes to a pipe.
         unsafe { libc::sigaction(signal, &raw const action, core::ptr::null_mut()) };
     }
     spawn_thread(move || {
-        let mut signal = [0u8];
+        let mut message = [0u8; 5];
         let pipe = File::from_fd(read_end);
-        while let Ok(1) = pipe.read(&mut signal) {
-            let _ = match c_int::from(signal[0]) {
-                libc::SIGINT => sender.send(Event::Signal(SignalCode::SIGINT)),
-                libc::SIGTERM => sender.send(Event::Signal(SignalCode::SIGTERM)),
+        while let Ok(5) = pipe.read(&mut message) {
+            let [signal, program @ ..] = message;
+            let program = i32::from_ne_bytes(program);
+            let _ = match c_int::from(signal) {
+                libc::SIGINT => sender.send(Event::Signal(SignalCode::SIGINT, program)),
+                libc::SIGTERM => sender.send(Event::Signal(SignalCode::SIGTERM, 0)),
                 _ => Ok(()),
             };
         }
@@ -387,7 +404,7 @@ fn forward_signals(sender: Sender<Event>, _ignores_inspector_signal: bool) {
     extern "system" fn on_control(kind: w::DWORD) -> w::BOOL {
         match SENDER.get() {
             Some(sender) if kind == w::CTRL_C_EVENT => {
-                let _ = sender.send(Event::Signal(SignalCode::SIGINT));
+                let _ = sender.send(Event::Signal(SignalCode::SIGINT, 0));
                 w::TRUE
             }
             _ => w::FALSE,
@@ -632,6 +649,8 @@ impl Supervisor {
         let child = bun_spawn::spawn_process_z(&options, &argv, Some(CStrList::new(&environment)))
             .unwrap_or_else(|error| fail(error.name().as_bytes()))
             .unwrap_or_else(|error| fail(error.name()));
+        #[cfg(unix)]
+        PROGRAM.store(child.pid, core::sync::atomic::Ordering::Relaxed);
 
         let (run, sender) = (self.run, self.sender.clone());
         spawn_thread(move || {
@@ -716,7 +735,7 @@ impl Supervisor {
                     );
                     None
                 }
-                Event::Signal(signal) => self.exit_on(signal),
+                Event::Signal(signal, sent_to) => self.exit_on(signal, sent_to),
             };
             if let Some((path, stamp)) = changed {
                 let wait = if stamp.is_empty() {
@@ -896,7 +915,7 @@ impl Supervisor {
                     self.exit_code = self.child.take().as_ref().and_then(reap);
                     return true;
                 }
-                Event::Signal(signal) => self.exit_on(signal),
+                Event::Signal(signal, sent_to) => self.exit_on(signal, sent_to),
                 Event::Touched { path, is_unwatched } => {
                     self.did_touch(&path, is_unwatched, true);
                 }
@@ -907,9 +926,17 @@ impl Supervisor {
     }
 
     #[optimize(size)]
-    fn exit_on(&mut self, signal: SignalCode) -> ! {
+    fn exit_on(&mut self, signal: SignalCode, _sent_to: i32) -> ! {
         if let Some(child) = &self.child {
-            kill(child, signal);
+            #[cfg(windows)]
+            let has_it = false;
+            // SAFETY: these only ask the kernel. The terminal signals a process group, which the program can have left.
+            #[cfg(unix)]
+            let has_it =
+                child.pid == _sent_to && unsafe { libc::getpgid(child.pid) == libc::getpgrp() };
+            if !has_it {
+                kill(child, signal);
+            }
             self.wait_for_exit(None);
         }
         Global::exit(self.exit_code.unwrap_or(0))

@@ -170,11 +170,16 @@ unsafe extern "C" {
     safe fn BunDebugger__didFailToListen() -> bool;
     safe fn BunDebugger__notifyWaitingForDebugger(ctx_id: u32);
     safe fn BunDebugger__waitForDebuggerToDisconnect(global: &JSGlobalObject);
-    safe fn BunDebugger__howWorkerStarts(global: &JSGlobalObject) -> WorkerStart;
-    safe fn BunDebugger__workerStarts(global: &JSGlobalObject, path: &BunString, waits: bool);
+    safe fn BunDebugger__howWorkerStarts(is_asked_to_wait: bool) -> WorkerStart;
+    safe fn BunDebugger__workerStarts(
+        global: &JSGlobalObject,
+        path: &BunString,
+        name: Option<&bun_core::WTFStringImplStruct>,
+        waits: bool,
+    );
     safe fn BunDebugger__serveOnDebuggerThread(ctx_id: u32, url: &BunString);
     safe fn BunDebugger__armPauseOnNextModule();
-    safe fn Bun__ensureDebugger(ctx_id: u32, wait: bool);
+    safe fn Bun__ensureDebugger(global: &JSGlobalObject, wait: bool);
     safe fn Bun__startJSDebuggerThread(
         global: &JSGlobalObject,
         ctx_id: u32,
@@ -246,7 +251,7 @@ impl Debugger {
         if !dbg.must_block_until_connected.get() {
             // From here on the console keeps its last messages for a client that comes later.
             if dbg.mode == Mode::Listen {
-                Bun__ensureDebugger(dbg.script_execution_context_id.get(), false);
+                Bun__ensureDebugger(this.global(), false);
             }
             return;
         }
@@ -276,7 +281,7 @@ impl Debugger {
             );
         }
 
-        Bun__ensureDebugger(ctx_id, wait != Wait::Off);
+        Bun__ensureDebugger(this.global(), wait != Wait::Off);
 
         // Sleep up to 30ms for automatic inspection.
         const WAIT_FOR_CONNECTION_DELAY_MS: i64 = 30;
@@ -583,11 +588,10 @@ pub fn start_node_inspector_server(url: &mut BunString) -> bool {
             return false;
         }
     }
-    let dbg = this.debugger.get().expect("it was set above");
 
     // Install Bun's controller before any yield can let a client
     // connectFrontend() to JSC's default one.
-    Bun__ensureDebugger(dbg.script_execution_context_id.get(), false);
+    Bun__ensureDebugger(this.global(), false);
     bun_analytics::features::debugger.fetch_add(1, Ordering::Relaxed);
 
     true
@@ -652,11 +656,27 @@ enum WorkerStart {
 }
 
 /// Announces a `node:worker_threads` worker to the `NodeWorker` and `Target` domains, and blocks if it is to wait for a debugger.
-pub(crate) fn worker_will_load_entry_point(vm: &VirtualMachine, ctx_id: u32, path: &[u8]) {
+pub(crate) fn worker_will_load_entry_point(
+    vm: &VirtualMachine,
+    worker: &crate::web_worker::WebWorker,
+    path: &[u8],
+) {
+    use bun_core::WTFStringImplExt as _;
     if bun_removable_features::is_removed(bun_removable_features::Feature::Inspector) {
         return;
     }
-    let start = BunDebugger__howWorkerStarts(vm.global());
+    let (ctx_id, options) = (worker.execution_context_id(), &worker.options);
+    let is_asked_to_wait = options.exec_argv.iter().flatten().any(|word| {
+        let word = word.to_utf8();
+        let rest = (word.slice().strip_prefix(b"--inspect-brk"))
+            .or_else(|| word.slice().strip_prefix(b"--inspect-wait"));
+        matches!(rest, Some([] | [b'=', ..]))
+    });
+    let start = BunDebugger__howWorkerStarts(is_asked_to_wait);
+    let (start, path) = match options.eval_mode {
+        true => (start.min(WorkerStart::Waits), &b""[..]),
+        false => (start, path),
+    };
     let (waits, breaks) = (
         start >= WorkerStart::Waits,
         start == WorkerStart::WaitsAndBreaks,
@@ -675,7 +695,8 @@ pub(crate) fn worker_will_load_entry_point(vm: &VirtualMachine, ctx_id: u32, pat
     if breaks {
         BREAKING_ON_START.lock().push(ctx_id);
     }
-    BunDebugger__workerStarts(vm.global(), &StringView::from_bytes(path), waits);
+    let name = options.name.as_deref();
+    BunDebugger__workerStarts(vm.global(), &StringView::from_bytes(path), name, waits);
     if waits {
         clear_waiting_context(ctx_id);
     }

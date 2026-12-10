@@ -2341,9 +2341,8 @@ pub(crate) fn parse(cmd: CommandTag, ctx: Context<'_>) -> crate::Result<api::Tra
             Bun__Node__ProcessPendingDeprecation.store(true, core::sync::atomic::Ordering::Relaxed);
         }
         parse_node_module_flags(&args, ctx.args.absolute_working_dir.as_deref().unwrap());
-        if bun_options_types::node_module_flags::matches_module_sync() {
-            opts.conditions.push(Box::from(&b"module-sync"[..]));
-        }
+        opts.no_module_sync =
+            bun_options_types::node_module_flags::RequireModule::Disabled.is_set();
         if let Some(path) = args.option(b"--redirect-warnings") {
             let _ = cli::Bun__Node__RedirectWarnings.set(path.into());
         }

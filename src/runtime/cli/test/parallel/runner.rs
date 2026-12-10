@@ -380,6 +380,7 @@ fn build_worker_argv(ctx: &Command::ContextData) -> crate::Result<Argv> {
         Some(BStr::new(&runtime.dns_result_order)).filter(|order| *order != "verbatim"),
     );
     argv.flag("--no-addons", args.allow_addons == Some(false));
+    argv.flag("--no-require-module", args.no_module_sync);
     argv.flag("--no-ffi-cc", args.allow_ffi_cc == Some(false));
     match bun_core::code_generation_from_strings_by_flags() {
         CodeGeneration::Allowed => {}

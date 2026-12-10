@@ -40,12 +40,8 @@ extern "C" fn get_exec_path(global_object: &JSGlobalObject) -> JSValue {
     EncodedSlice::from_bytes(out).to_js(global_object)
 }
 
-/// A worker's `argv`/`execArgv` strings live in its parent-thread
-/// `WorkerOptions`; the worker thread gets its own copy (the parent may
-/// atomize its impls), and an empty one is spelled as `BunString::EMPTY`.
-pub(crate) fn worker_option_string(wtf: bun_core::WTFStringImpl) -> bun_core::String {
-    // SAFETY: non-null impl borrowed from the live `WorkerOptions`.
-    let imp = unsafe { &*wtf };
+/// A copy of an entry of a worker's `argv` or `execArgv`, which can become an atom.
+pub(crate) fn worker_option_string(imp: &bun_core::SharedString) -> bun_core::String {
     if imp.length() == 0 {
         bun_core::String::EMPTY
     } else if imp.is_8bit() {
@@ -55,9 +51,9 @@ pub(crate) fn worker_option_string(wtf: bun_core::WTFStringImpl) -> bun_core::St
     }
 }
 
-pub(crate) fn worker_option_words(options: &[bun_core::WTFStringImpl]) -> Vec<Vec<u8>> {
+pub(crate) fn worker_option_words(options: &[bun_core::SharedString]) -> Vec<Vec<u8>> {
     (options.iter())
-        .map(|&wtf| worker_option_string(wtf).to_owned_slice())
+        .map(|word| worker_option_string(word).to_owned_slice())
         .collect()
 }
 
@@ -327,7 +323,7 @@ mod _impl {
                 }
                 let exec_argv = &exec_argv[..end.min(exec_argv.len())];
                 let array =
-                    JSValue::create_array_from_iter(global_object, exec_argv.iter(), |&wtf| {
+                    JSValue::create_array_from_iter(global_object, exec_argv.iter(), |wtf| {
                         super::worker_option_string(wtf).into_js(global_object)
                     })?;
                 // `=strict` is the process's and no Worker runs without it, so a Worker reads it
@@ -449,12 +445,7 @@ mod _impl {
         }
 
         if let Some(worker) = worker {
-            args_list.extend(
-                worker
-                    .argv()
-                    .iter()
-                    .map(|&arg| super::worker_option_string(arg)),
-            );
+            args_list.extend(worker.argv().iter().map(super::worker_option_string));
         } else {
             for arg in vm.argv {
                 // https://github.com/yargs/yargs/blob/adb0d11e02c613af3d9427b3028cc192703a3869/lib/utils/process-argv.ts#L1

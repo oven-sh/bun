@@ -976,6 +976,7 @@ describe.concurrent("bun --watch <file> runs the file in a child process", () =>
   it.each([
     ["a worker starts", `change(); block();`, ""],
     ["a worker ends", `process.on("exit", () => (change(), block()));`, ""],
+    ["a worker that had settled ends", `setTimeout(() => {}, 100); process.on("exit", () => (change(), block()));`, ""],
     ["it exits", "", `process.on("exit", () => (change(), block()));`],
   ])("lets the program finish if a file changes while %s", async (_, inWorker, inMain) => {
     using dir = tempDir("watch-finish", {
@@ -992,6 +993,33 @@ describe.concurrent("bun --watch <file> runs the file in a child process", () =>
     await using bun = watch(String(dir), ["--watch", "main.js"]);
     await bun.waitFor("Restarting");
     expect(bun.output()).toStartWith("Completed running");
+  });
+
+  it("does not wait for a worker that ended with its parent", async () => {
+    using dir = tempDir("watch-nested", {
+      // Stands in for the watcher.
+      "count.mjs": `
+        import { spawn } from "node:child_process";
+        import { text } from "node:stream/consumers";
+        const env = { ...process.env, WATCH_REPORT_DEPENDENCIES: "1", BUN_INTERNAL_WATCHER_PID: process.pid, BUN_INTERNAL_WATCHER_FD: 3 };
+        for (const name of ["./inner.js", "./outer.js"]) {
+          const child = spawn(process.execPath, ["main.js", name], { env, stdio: ["ignore", "inherit", "inherit", "pipe"] });
+          const records = (await text(child.stdio[3])).split("\\0");
+          const count = notice => records.filter(record => record === notice + ":0:0:").length;
+          console.log(JSON.stringify({ started: count(1), open: count(1) + count(2) - count(3) }));
+        }`,
+      "main.js": `const worker = new (require("node:worker_threads").Worker)(process.argv[2]); worker.on("message", () => worker.terminate());`,
+      "outer.js": `const { Worker, parentPort } = require("node:worker_threads"); new Worker("./inner.js").on("message", () => parentPort.postMessage(0));`,
+      // Termination does not interrupt a native call.
+      "inner.js": `require("node:worker_threads").parentPort.postMessage(0); Bun.sleepSync(300);`,
+    });
+    await using proc = spawn({ cmd: [bunExe(), "count.mjs"], cwd: String(dir), env: bunEnv, stderr: "inherit" });
+    const [alone, nested] = (await proc.stdout.text())
+      .trim()
+      .split("\n")
+      .map(line => JSON.parse(line));
+    expect(nested).toEqual({ started: alone.started + 1, open: alone.open });
+    expect(await proc.exited).toBe(0);
   });
 
   it("prints the status lines of Node.js", async () => {
@@ -1203,6 +1231,32 @@ describe.concurrent("bun --watch <file> runs the file in a child process", () =>
       expect(await bun.proc.exited).toBe(7);
     },
   );
+
+  it.skipIf(!isLinux)("Ctrl+C reaches the program once", async () => {
+    using dir = tempDir("watch-control-c", {
+      "main.js": `
+        let count = 0;
+        // The watcher hands signals on in order, so a second SIGINT would come before this SIGTERM.
+        const watcher = process.ppid === ${process.pid} ? process.pid : process.ppid;
+        process.on("SIGINT", () => ++count === 1 && process.kill(watcher, "SIGTERM"));
+        process.on("SIGTERM", () => process.exit(40 + count));
+        setInterval(() => {}, 1e6);
+        console.log("ready");
+      `,
+    });
+    const ready = Promise.withResolvers<void>();
+    let output = "";
+    await using proc = spawn({
+      cmd: [bunExe(), "--watch", "main.js"],
+      cwd: String(dir),
+      env: bunEnv,
+      terminal: { data: (_, chunk) => void ((output += Buffer.from(chunk)).includes("ready") && ready.resolve()) },
+    });
+    await Promise.race([ready.promise, proc.exited]);
+    expect(output).toContain("ready");
+    proc.terminal!.write("\x03");
+    expect(await proc.exited).toBe(41);
+  });
 
   it.skipIf(!isLinux)("the program does not outlive a killed watcher", async () => {
     using dir = tempDir("watch-killed", { "main.js": `setInterval(() => {}, 1e6); console.log("ready");` });

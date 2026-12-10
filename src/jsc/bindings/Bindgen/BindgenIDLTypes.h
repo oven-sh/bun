@@ -56,6 +56,7 @@ enum class AllowBigInt : bool {
 template<std::integral T, AllowBigInt = AllowBigInt::No>
 struct IDLStrictInteger : WebCore::IDLInteger<T> {};
 struct IDLStrictDouble : WebCore::IDLUnrestrictedDouble {};
+struct IDLStrictFiniteDouble : WebCore::IDLUnrestrictedDouble {};
 // A Date is its time value.
 struct IDLStrictDoubleOrDate : WebCore::IDLUnrestrictedDouble {};
 // Converts to a numeric first. A BigInt is the double nearest to it.
@@ -174,6 +175,17 @@ struct IDLRawString : WebCore::IDLType<JSC::JSString*> {
     using NullableInnerParameterType = JSC::JSString*;
     static JSC::JSString* nullValue() { return nullptr; }
 };
+
+// The cell that `ToString` gives, which is no rope.
+struct IDLRawLooseString : IDLRawString {};
+struct IDLRawUSVString : IDLRawString {};
+struct IDLRawAtomString : IDLRawString {};
+template<typename String>
+struct IDLRefusingSymbolAsNode : String {};
+
+// An instance of a generated class as the `JSValue` itself. See IDLRawAny.
+template<typename JSClass>
+struct IDLRawInstance : IDLRawAny {};
 
 // An object as the `JSValue` itself. See IDLRawAny.
 struct IDLRawObject : IDLRawAny {};

@@ -148,8 +148,8 @@ void interruptForHeapSizeLimit(VM& vm)
         return;
     case HeapLimitState::Finding::StringsHaveDied:
         defaultGlobalObject()->scriptExecutionContext()->postTask([](WebCore::ScriptExecutionContext& context) {
-            if (context.vm().heap.sizeLimit())
-                updateAllowance(context.vm());
+            if (context.globalObject()->vm().heap.sizeLimit())
+                updateAllowance(context.globalObject()->vm());
         });
         return;
     case HeapLimitState::Finding::IsAboveLimit:
@@ -199,6 +199,11 @@ void applyResourceLimits(VM& vm, const WorkerResourceLimits& limits)
         return;
     WebCore::clientData(vm)->heapLimit.maxYoungGenerationSize = maxYoungGenerationSize;
     setHeapSizeLimit(vm, maxOldGenerationSize ? maxOldGenerationSize : WTF::ramSize());
+}
+
+extern "C" void Bun__applyResourceLimits(JSGlobalObject* globalObject, const WorkerResourceLimits* limits)
+{
+    applyResourceLimits(globalObject->vm(), *limits);
 }
 
 void ensureHeapHasSizeLimit(VM& vm)

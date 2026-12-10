@@ -1,9 +1,10 @@
 //! Bindings to JavaScriptCore and other JavaScript primitives such as
 //! VirtualMachine, JSGlobalObject (Zig::GlobalObject), and the event loop.
 //!
-//! Web and runtime-specific APIs should go in `bun.webcore` and `bun.api`.
+//! Web and runtime-specific APIs go in `bun_runtime::{webcore,api}`. `webcore` here has those
+//! that the VM and the crates below `bun_runtime` use: events, signals, messages, workers.
 //!
-//! LAYERING: no `WebCore`/`API`/`Node`/`Subprocess` aliases are exported here.
+//! LAYERING: no `API`/`Node`/`Subprocess` aliases are exported here.
 //! Those targets live in `bun_runtime`, which depends on this crate —
 //! re-exporting them here would create a cycle. Callers reference
 //! `bun_runtime::{webcore,api,node}` directly; lower-tier consumers that
@@ -16,6 +17,7 @@
 // `Tag` is a fieldless enum, so this is the structural-match subset of the
 // feature.
 #![feature(adt_const_params)]
+#![feature(allocator_ext)]
 #![feature(arbitrary_self_types)]
 #![feature(core_io_borrowed_buf)]
 // `#[thread_local]` for the per-JS-thread VM holder and adjacent hot
@@ -47,24 +49,30 @@ pub use bun_jsc_macros::{JsAffine, host_call};
 // ──────────────────────────────────────────────────────────────────────────
 pub mod error;
 pub use error::{Error as CrateError, Result as CrateResult};
-#[path = "CloneSerializer.rs"]
-pub(crate) mod clone_serializer;
 #[path = "CommonAbortReason.rs"]
 pub mod common_abort_reason;
+#[path = "CryptoKey.rs"]
+pub mod crypto_key;
 #[path = "CustomGetterSetter.rs"]
 mod custom_getter_setter;
 #[path = "ErrorCode.rs"]
 pub mod error_code;
+#[path = "ErrorInstance.rs"]
+pub mod error_instance;
 #[path = "Errorable.rs"]
 pub mod errorable;
 #[path = "EventType.rs"]
 pub mod event_type;
 #[path = "GetterSetter.rs"]
 pub(crate) mod getter_setter;
+#[path = "JSArrayBuffer.rs"]
+pub mod js_array_buffer;
 #[path = "JSCell.rs"]
 pub mod js_cell;
 #[path = "JSErrorCode.rs"]
 pub mod js_error_code;
+#[path = "JSFinalObject.rs"]
+pub mod js_final_object;
 #[path = "JSMap.rs"]
 pub mod js_map;
 #[path = "JSRuntimeType.rs"]
@@ -73,6 +81,8 @@ pub mod js_runtime_type;
 pub mod js_uint8_array;
 #[path = "MarkedArgumentBuffer.rs"]
 pub mod marked_argument_buffer;
+#[path = "MarkedList.rs"]
+mod marked_list;
 pub mod node_timing;
 pub use bun_yarr as regular_expression;
 #[path = "ScriptExecutionStatus.rs"]
@@ -83,6 +93,8 @@ pub mod sizes;
 pub mod source_provider;
 #[path = "URLSearchParams.rs"]
 pub mod url_search_params;
+#[path = "WebAssembly.rs"]
+pub mod web_assembly;
 #[path = "WTF.rs"]
 pub mod wtf;
 #[path = "ZigStackFrameCode.rs"]
@@ -176,8 +188,7 @@ pub mod weak;
 
 pub use self::js_value::{
     CoerceTo, ComparisonResult, ForEachCallback, FromAny, FromJsEnum, JSValue,
-    Protected as ProtectedJSValue, ProxyField, SerializedFlags, SerializedScriptValue,
-    TemporalType,
+    Protected as ProtectedJSValue, ProxyField, SerializeFor, TemporalType,
 };
 
 // LAYERING (PORTING.md §Dispatch): the task dispatch covers every concrete
@@ -369,24 +380,29 @@ pub use self::common_strings::{CommonStrings, CommonStringsForRust as CommonStri
 pub use self::dom_url::DOMURL;
 pub use self::js_big_int::JSBigInt;
 
-pub use self::clone_serializer::CloneSerializer;
 pub use self::common_abort_reason::{CommonAbortReason, CommonAbortReasonExt};
 pub(crate) use self::custom_getter_setter::CustomGetterSetter;
 /// Some drafts spell this `jsc::ErrCode` — keep both until call-sites converge.
 pub use self::error_code::ErrorCode as ErrCode;
 pub use self::error_code::{ErrorBuilder, ErrorCode};
+pub use self::error_instance::ErrorInstance;
 pub use self::errorable::Errorable;
 pub use self::event_type::EventType;
+pub use self::getter_setter::GetterSetter;
+pub use self::js_array_buffer::{JSArrayBuffer, JSArrayBufferView};
 pub use self::js_cell::{JSCell, JsCell};
 pub use self::js_error_code::{DOMExceptionCode, JSErrorCode};
-pub use self::js_map::JSMap;
+pub use self::js_final_object::{JSCompiledObject, JSFinalObject};
+pub use self::js_map::{JSMap, JSSet};
 pub use self::js_runtime_type::JSRuntimeType;
 pub use self::js_uint8_array::JSUint8Array;
 pub use self::marked_argument_buffer::MarkedArgumentBuffer;
+pub use self::marked_list::{MarkedList, MarkedValues};
 pub use self::regular_expression::RegularExpression;
 pub use self::script_execution_status::ScriptExecutionStatus;
 pub use self::source_provider::SourceProvider;
 pub use self::url_search_params::URLSearchParams;
+pub use self::web_assembly::{JSWebAssemblyMemory, JSWebAssemblyModule};
 pub use self::zig_stack_frame_code::ZigStackFrameCode;
 pub use self::zig_stack_frame_position::ZigStackFramePosition;
 
@@ -397,8 +413,14 @@ pub mod garbage_collection_controller;
 // `#[no_mangle]` export modules — compiled so the C++ side links against the
 // real symbols.
 // ──────────────────────────────────────────────────────────────────────────
-#[path = "AbortSignal.rs"]
-pub mod abort_signal;
+#[path = "AbortSignalTimeout.rs"]
+mod abort_signal_timeout;
+pub use abort_signal_timeout::AbortSignalTimeout;
+#[path = "ProcessEnv.rs"]
+mod process_env;
+#[path = "WorkerRoomTimer.rs"]
+mod worker_room_timer;
+pub use worker_room_timer::WorkerRoomTimer;
 #[path = "btjs.rs"]
 pub mod btjs;
 #[path = "CppTask.rs"]
@@ -476,6 +498,7 @@ pub mod jsc_scheduler;
 pub mod process_auto_killer;
 #[path = "ScriptExecutionContext.rs"]
 pub mod script_execution_context;
+pub use webcore::WeakDomContext;
 
 /// Flags for `JSCInitialize` in ZigGlobalObject.cpp. JSC is set up once per process: the first call's flags win.
 #[derive(Clone, Copy, Default)]
@@ -687,11 +710,11 @@ pub use self::dom_form_data::DOMFormData;
 pub use self::url::{URL, URLJsc};
 pub use self::zig_stack_frame::ZigStackFrame;
 pub use self::zig_stack_trace::ZigStackTrace;
-pub use abort_signal::{AbortSignal, AbortSignalRef, PendingAbortSignal};
 pub use script_execution_context::{
     AbortCause, AbortHandle, AbortHandleOf, AbortHandleOwner, ContextId, ScriptExecutionContext,
     ScriptTimer, StopReason,
 };
+pub use webcore::{AbortReason, AbortSignal, AbortSignalRef, PendingAbortSignal};
 
 // `VM` / `JSGlobalObject` — opaque FFI handles to C++-owned objects. Defined
 // once in their dedicated port files (`VM.rs` / `JSGlobalObject.rs`) and
@@ -888,6 +911,17 @@ pub enum BuiltinName {
     cmd,
     errors,
     maxHeaderPairs,
+    line,
+    column,
+    sourceURL,
+    stack,
+    cause,
+    handleEvent,
+    then,
+    target,
+    code,
+    next,
+    iterator,
     /// Private name (`$internal` in builtins); user code cannot set it.
     internal,
     /// Private name (`$sharedFd` in builtins); user code cannot set it.
@@ -902,6 +936,12 @@ pub enum BuiltinName {
     ownsNetHandle,
     /// Private name (`$fetchRoute` in builtins); user code cannot set it.
     fetchRoute,
+    /// Private name (`$detail` in builtins); user code cannot set it.
+    detail,
+    /// Private name (`$isModuleHooksThread` in builtins); user code cannot set it.
+    isModuleHooksThread,
+    /// Private name (`$webWorkerURL` in builtins); user code cannot set it.
+    webWorkerURL,
 }
 
 #[allow(non_upper_case_globals)]
@@ -1063,7 +1103,7 @@ pub struct ValidateObjectOpts {
 // ──────────────────────────────────────────────────────────────────────────
 #[path = "JSObject.rs"]
 pub mod js_object;
-pub use self::js_object::{ExternColumnIdentifier, JSObject};
+pub use self::js_object::{ExternColumnIdentifier, JSObject, JSWrapperObject};
 
 // ──────────────────────────────────────────────────────────────────────────
 // CallFrame / ArgumentsSlice (real module in CallFrame.rs).
@@ -1167,7 +1207,7 @@ impl FromJsEnum for bun_http_types::FetchCacheMode::FetchCacheMode {
 // JSString (real module in JSString.rs).
 #[path = "JSString.rs"]
 pub mod js_string;
-pub use self::js_string::{JSString, JSStringView};
+pub use self::js_string::{JSAtomString, JSString, JSStringView};
 
 pub mod jsc_abi;
 
@@ -1258,10 +1298,7 @@ pub mod webcore_types;
 pub mod WebCore {
     pub use crate::webcore_types::Blob;
 }
-/// Lower-case alias.
-pub mod webcore {
-    pub use crate::webcore_types::Blob;
-}
+pub mod webcore;
 /// `jsc.Node` (deprecated alias) — `PathLike`/`PathOrFileDescriptor`
 /// hoisted to this tier; full `bun.api.node` lives in `bun_runtime::node`.
 #[allow(non_snake_case)]

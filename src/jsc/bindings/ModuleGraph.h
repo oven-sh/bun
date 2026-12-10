@@ -9,7 +9,7 @@
 #include <JavaScriptCore/SymbolTable.h>
 #include <JavaScriptCore/WeakGCMap.h>
 #include <JavaScriptCore/WriteBarrier.h>
-#include "ScriptExecutionContext.h"
+#include "GeneratedDomContext.h"
 #include <wtf/Deque.h>
 
 namespace Zig {
@@ -71,6 +71,9 @@ public:
 
     JSC::JSPromise* import(Zig::GlobalObject*, JSC::JSValue specifier, bool mayBecomeMain = true);
     void dispose(Zig::GlobalObject*);
+    // What dispose() does before and after it stops the context.
+    void clearRegistry();
+    void clearRequireCache(Zig::GlobalObject*);
 
 private:
     JSModuleGraph(JSC::VM&, JSC::Structure*, Ref<WebCore::ScriptExecutionContext>&&, JSC::JSModuleLoader*, unsigned overlayShape, JSC::JSObject* onError, JSModuleGraph* maker);
@@ -147,9 +150,6 @@ JSC::JSMap* requireMapOf(Zig::GlobalObject*, JSModuleGraph*);
 void throwIfModuleGraphDisposed(JSC::JSGlobalObject*, JSC::ThrowScope&, JSModuleGraph*);
 // As above (and returns null).
 JSC::JSModuleLoader* moduleLoaderOf(JSC::JSGlobalObject*, JSC::ThrowScope&, JSModuleGraph*);
-// dispose() of the graph `context` was made for (its context is stopped with it); just the stop
-// if the graph has been collected.
-void disposeModuleGraphOfContext(WebCore::ScriptExecutionContext&);
 
 // ── bun test --isolate=modules ───────────────────────────────────────────────────────
 // What the runner and module mocks use to load modules: the running test file's graph if there is one, otherwise the global object.
@@ -190,9 +190,8 @@ class ModuleGraphContextScope {
 
 public:
     ModuleGraphContextScope(Zig::GlobalObject*, JSModuleGraph*);
-    // Listeners of something a graph's script made run in the graph's context; of something the
-    // realm's own script made, in the realm's, whoever dispatches.
-    explicit ModuleGraphContextScope(WebCore::ScriptExecutionContext&);
+    // The realm's own context, out of whatever graph's is current.
+    explicit ModuleGraphContextScope(Zig::GlobalObject*);
     ~ModuleGraphContextScope();
 
 private:

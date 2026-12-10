@@ -1,12 +1,10 @@
 // Port of https://github.com/nodejs/node/blob/v26.12.1/lib/internal/vfs/fd.js
 const { FunctionPrototypeBind, ObjectDefineProperty, SafeMap, Symbol } = require("internal/node_primordials");
+const { VFS_FD_MASK } = require("internal/shared");
 
 const kFd = Symbol("kFd");
 const kEntry = Symbol("kEntry");
 
-// VFS FDs use bit 30 set to avoid conflicts with real OS fds.
-// Real fds are small non-negative integers; VFS fds start at 0x40000000.
-const VFS_FD_MASK = 0x40000000;
 let nextFd = 0;
 
 const openFDs = new SafeMap();

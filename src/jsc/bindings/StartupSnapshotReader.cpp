@@ -1,19 +1,16 @@
 #include "StartupSnapshot.h"
 #include "StartupSnapshotFormat.h"
 
-#include "AddEventListenerOptions.h"
 #include "AsyncContextFrame.h"
 #include "ErrorCode.h"
 #include "EventEmitter.h"
+#include "GeneratedEventTarget.h"
 #include "GeneratedTimer.h"
 #include "InternalModuleRegistry.h"
 #include "JS2Native.h"
-#include "JSAbortSignal.h"
 #include "JSCommonJSModule.h"
 #include "JSEventEmitter.h"
 #include "JSEventListener.h"
-#include "JSEventTarget.h"
-#include "JSEventTargetCustom.h"
 #include "NodeVM.h"
 #include <JavaScriptCore/BuiltinNames.h>
 #include <JavaScriptCore/CachedTypes.h>
@@ -1199,18 +1196,14 @@ private:
     {
         Identifier type = readKey();
         auto* function = readObject();
-        unsigned flags = readBelow(128);
+        uint8_t flags = readBelow(256);
         JSValue signal = readValue();
-        if (hasFailed() || !hasListeners(vm, object))
+        if (hasFailed() || !hasListeners(object))
             return void(fail());
-        auto listener = WebCore::JSEventListener::create(*function, *object, flags & attributeFlag, globalObject->world());
-        if (auto* emitter = dynamicDowncast<WebCore::JSEventEmitter>(object))
-            emitter->wrapped().addListener(type, WTF::move(listener), flags & onceFlag, flags & prependFlag);
-        else {
-            WebCore::AddEventListenerOptions options(flags & captureFlag, !!(flags & passiveFlag), flags & onceFlag, WebCore::JSAbortSignal::toWrapped(vm, signal));
-            options.resistStopPropagation = flags & resistsStopPropagationFlag;
-            WebCore::jsEventTargetCast(vm, object).wrapped().addEventListener(AtomString(type.string()), WTF::move(listener), options);
-        }
+        auto* emitter = dynamicDowncast<WebCore::JSEventEmitter>(object);
+        if (!emitter)
+            return Bindgen::Generated::JSEventTarget::addListenerOfSnapshot(globalObject, object, jsString(vm, type.string()), function, flags, signal);
+        emitter->wrapped().addListener(type, WebCore::JSEventListener::create(*function, *object, globalObject->world()), flags & onceFlag, flags & prependFlag);
         vm.writeBarrier(object, function);
     }
 

@@ -3784,6 +3784,28 @@ test.each([
   expect(await once(new Worker(source, { eval: true, stderr: true, ...options }), "message")).toEqual([expected]);
 });
 
+test.concurrent("a Worker takes what the program adds to the NODE_OPTIONS of a .env file, and not those", async () => {
+  using dir = tempDir("worker-options-of-env-file", {
+    ".env": `NODE_OPTIONS=--require=./a`,
+    "a.js": `(globalThis.loaded ??= []).push("a");`,
+    "b.js": `(globalThis.loaded ??= []).push("b");`,
+    "main.js": `
+      const { Worker, isMainThread, parentPort } = require("worker_threads");
+      if (!isMainThread) parentPort.postMessage(String(globalThis.loaded));
+      else (async () => {
+        const file = process.env.NODE_OPTIONS;
+        for (const NODE_OPTIONS of [file, file + " -r ./b", "-r ./b " + file, JSON.stringify(file), file + " " + file, file + " --title=a"]) {
+          const env = { ...process.env, NODE_OPTIONS };
+          console.log(...(await require("events").once(new Worker(__filename, { env }), "message")));
+        }
+      })();`,
+  });
+  const { NODE_OPTIONS: _, ...env } = bunEnv;
+  await using proc = Bun.spawn({ cmd: [bunExe(), "main.js"], cwd: String(dir), env });
+  expect(await proc.stdout.text()).toBe("undefined\nb\nb\nundefined\nundefined\nundefined\n");
+  expect(await proc.exited).toBe(0);
+});
+
 test("node -e shows the line of a script that declares Bun as it was written", async () => {
   const source = `const Bun = 1; throw new Error("x")`;
   await using proc = Bun.spawn({ cmd: [bunExe(), "-e", source], argv0: "node", env: bunEnv, stderr: "pipe" });

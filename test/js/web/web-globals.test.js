@@ -1,6 +1,6 @@
 import { spawn } from "bun";
 import { describe, expect, it, test } from "bun:test";
-import { bunEnv, bunExe, isLinux, isMacOS, isWindows, tempDir, withoutAggressiveGC } from "harness";
+import { bunEnv, bunExe, isLinux, isMacOS, isWindows, tempDir, withoutAggressiveGC, withVmTimeout } from "harness";
 import { spawn as nodeSpawn } from "node:child_process";
 import { once } from "node:events";
 import { connect } from "node:net";
@@ -795,4 +795,102 @@ test("dispatchEvent skips a listener that is a WebAssembly GC object", () => {
   target.addEventListener("a", () => calls++);
   target.dispatchEvent(new Event("a"));
   expect(calls).toBe(1);
+});
+
+test("event.target is the object that dispatched the event, also after a collection", () => {
+  class Target extends EventTarget {}
+  const events = Array.from({ length: 50 }, (_, tag) => {
+    const event = new Event("a");
+    Object.assign(new Target(), { tag }).dispatchEvent(event);
+    return event;
+  });
+  Bun.gc(true);
+  expect(events.map(it => [it.target.tag, it.target instanceof Target])).toEqual(events.map((_, tag) => [tag, true]));
+});
+
+const runWithVmTimeout = script =>
+  withVmTimeout(async prelude => {
+    await using proc = Bun.spawn({ cmd: [bunExe(), "-e", prelude + script], env: bunEnv, stderr: "inherit" });
+    return { stdout: await proc.stdout.text(), exitCode: await proc.exited };
+  });
+
+test.concurrent.each([
+  ["dispatchEvent()", `target = new EventTarget()`, `target.dispatchEvent(new Event("abort"))`, ""],
+  ["abort()", `controller = new AbortController(), target = controller.signal`, `controller.abort()`, "second\n"],
+])("a timeout of node:vm in a listener ends the script that called %s", async (_, declare, fire, later) => {
+  const result = await runWithVmTimeout(
+    `const ${declare};
+     target.addEventListener("abort", () => {
+       console.log("first");
+       hang();
+     });
+     target.addEventListener("abort", () => console.log("second"));
+     withTimeout(() => {
+       ${fire};
+       console.log("after");
+     });`,
+  );
+  expect(result).toEqual({ stdout: "first\nERR_SCRIPT_EXECUTION_TIMEOUT\n" + later, exitCode: 0 });
+});
+
+test.concurrent("a handleEvent that is not callable is reported, not an error that has been caught", async () => {
+  await using proc = Bun.spawn({
+    cmd: [
+      bunExe(),
+      "-e",
+      `process.on("uncaughtException", error => console.log(error.name, error.message));
+       try {
+         throw new Error("caught");
+       } catch {}
+       const target = new EventTarget();
+       target.addEventListener("a", { handleEvent: 1 });
+       target.dispatchEvent(new Event("a"));`,
+    ],
+    env: bunEnv,
+    stderr: "inherit",
+  });
+  expect(await proc.stdout.text()).toBe("TypeError 'handleEvent' property of event listener should be callable\n");
+  expect(await proc.exited).toBe(0);
+});
+
+test.concurrent("a timeout of node:vm in the handler of what an observer throws ends the script", async () => {
+  const result = await runWithVmTimeout(
+    `process.on("uncaughtException", () => {
+       console.log("handler");
+       hang();
+     });
+     const observer = new PerformanceObserver(() => {
+       throw new Error("thrown");
+     });
+     performance.mark("a");
+     withTimeout(() => {
+       observer.observe({ type: "mark", buffered: true });
+       console.log("after");
+     });`,
+  );
+  expect(result).toEqual({ stdout: "handler\nERR_SCRIPT_EXECUTION_TIMEOUT\n", exitCode: 0 });
+});
+
+test.concurrent("the handler of what a listener throws runs after the script that dispatched", async () => {
+  const result = await runWithVmTimeout(
+    `process.on("uncaughtException", () => console.log("handler"));
+     const target = new EventTarget();
+     target.addEventListener("a", () => {
+       throw new Error("thrown");
+     });
+     withTimeout(() => {
+       target.dispatchEvent(new Event("a"));
+       console.log("after");
+     });
+     console.log("returned");`,
+  );
+  expect(result).toEqual({ stdout: "after\nreturned\nhandler\n", exitCode: 0 });
+});
+
+test("events.listenerCount() counts the listeners of the global object", () => {
+  const listener = () => {};
+  addEventListener("counted", listener);
+  const count = require("node:events").listenerCount(globalThis, "counted");
+  removeEventListener("counted", listener);
+  expect(count).toBe(1);
 });

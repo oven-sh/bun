@@ -310,7 +310,6 @@ import("./client/late").then(it => it.late());
         const build = (...flags: string[]) => bun(folder, "build", "--compile", ...flags, "main.ts");
         built(await build("--metafile=plain.json", "--outfile", "plain/app"));
         built(await build("--aot", "--metafile=aot.json", "--outfile", "aot/app"));
-        // The build without --aot lists a file twice that a page and the program share. The last one stays.
         const [plain, aot] = [read(join(folder, "plain.json")), read(join(folder, "aot.json"))];
         const imports = ({ inputs }: Metafile) =>
           Object.fromEntries(Object.entries(inputs).map(([path, it]) => [path, it.imports.map(line).sort()]));

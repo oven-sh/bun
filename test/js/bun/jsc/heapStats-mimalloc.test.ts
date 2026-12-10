@@ -381,8 +381,10 @@ describe("heapStats() mimalloc integration", () => {
     [
       "a pipe",
       // All of it is in the pipe, so the largest chunk is one read, and nothing is left to wait for behind it.
+      // It fits in one write. In the small ones of BusyBox's head it does not.
       `const transfer = async () => {
-        const child = Bun.spawn({ cmd: ["head", "-c", "131072", "large"], stdout: "pipe", lazy: true });
+        const cmd = ["dd", "if=large", "bs=131072", "count=1"];
+        const child = Bun.spawn({ cmd, stdout: "pipe", stderr: "ignore", lazy: true });
         await child.exited;
         return Array.fromAsync(child.stdout);
       };`,

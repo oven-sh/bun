@@ -419,6 +419,7 @@ impl Finder<'_, '_> {
         let hir = self.hir;
         let mut folded = None;
         let mut assignment = None;
+        let mut asserted = None;
         while !is_parenthesized(hir, first) {
             if let Some(kept) = self.find_operand_kept(first) {
                 (folded, assignment, first) = (Some(first), None, kept);
@@ -435,11 +436,19 @@ impl Finder<'_, '_> {
                 _ => false,
             };
             if let (true, Some(folded)) = (needs_parentheses, folded) {
+                // Erasing the `<T>` in front of it puts it in parentheses already.
+                if asserted == Some(first) {
+                    self.opened.insert(first);
+                    return;
+                }
                 let end = hir[assignment.unwrap_or(first)].end;
                 self.opened.insert(folded);
                 self.replace(end, end, Box::new(*b")"));
                 return;
             }
+            asserted = hir
+                .type_assertion_operand(first)
+                .filter(|&operand| hir[operand].end == hir[first].end);
             assignment = match hir[first].kind {
                 ExprKind::Assign { .. } => Some(first),
                 _ => None,

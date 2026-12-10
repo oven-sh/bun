@@ -8,7 +8,6 @@ const cached = { getter: b.any.returning("string"), cache: true, ...js } as cons
 
 export const BuildArtifact = b.class({
   rustPath: "crate::api::js_bundler::BuildArtifact",
-  threads: "locked",
   internalFields: ["stream"],
   proto: {
     arrayBuffer: read,

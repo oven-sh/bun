@@ -2,6 +2,7 @@
 #include "JSNextTickQueue.h"
 
 #include "BunCompiledModules.h"
+#include <JavaScriptCore/ModuleThreads.h>
 
 #include "BunAOTCompile.h"
 #include "BunClientData.h"
@@ -282,6 +283,7 @@ std::optional<AOT::ModuleID> findMockedModule(const String& path)
 
 static bool replacesNativeModule(JSGlobalObject* globalObject, const String& path)
 {
+    JSC::ModuleLocker moduleLocker;
     auto& plugins = uncheckedDowncast<Zig::GlobalObject>(globalObject)->onLoadPlugins;
     return plugins.hasVirtualModules() && plugins.virtualModules->contains(path);
 }
@@ -289,6 +291,7 @@ static bool replacesNativeModule(JSGlobalObject* globalObject, const String& pat
 // As in an executable of `bun build --compile`, plugins resolve runtime names first.
 static bool hasMatchingLoadPlugin(JSGlobalObject* globalObject, const String& path)
 {
+    JSC::ModuleLocker moduleLocker;
     if (Bun__compiledProgramRunsInPlace())
         return false;
     // A filter that throws does so again when the loader calls the plugins.
@@ -304,6 +307,7 @@ void recordFileRunFromSource(JSGlobalObject*, const String& path, ASCIILiteral w
 // A module from `build.module()`, or an onResolve filter that matches. A mock is in the same table but is no function.
 static bool isGivenByPlugin(Zig::GlobalObject* global, const String& name)
 {
+    JSC::ModuleLocker moduleLocker;
     auto* modules = global->onLoadPlugins.virtualModules.get();
     auto given = modules ? modules->get(name) : JSC::Strong<JSC::JSObject>();
     return given && given->isCallable();
@@ -311,6 +315,7 @@ static bool isGivenByPlugin(Zig::GlobalObject* global, const String& name)
 
 static bool hasResolvePlugins(JSGlobalObject* globalObject)
 {
+    JSC::ModuleLocker moduleLocker;
     auto* global = uncheckedDowncast<Zig::GlobalObject>(globalObject);
     if (!global->onResolvePlugins.isEmpty())
         return true;
@@ -700,6 +705,7 @@ static JSPromise* sourceAfterRelease(JSGlobalObject* lexicalGlobalObject, Abstra
 
 BUN_DEFINE_HOST_FUNCTION(jsFunctionCompiledSourceAfterFactory, (JSC::JSGlobalObject * lexicalGlobalObject, JSC::CallFrame* callFrame))
 {
+    JSC::ModuleLocker moduleLocker;
     auto* globalObject = defaultGlobalObject(lexicalGlobalObject);
     didUnblockFetch(globalObject, asArray(callFrame->argument(1)));
     AOT::didResumeFetchAfterFactory(globalObject);
@@ -710,6 +716,7 @@ BUN_DEFINE_HOST_FUNCTION(jsFunctionCompiledSourceAfterFactory, (JSC::JSGlobalObj
 // The first argument is the mock that has the turn, see fetchedCompiledMockTurn().
 BUN_DEFINE_HOST_FUNCTION(jsFunctionCompiledSourceAfterTurn, (JSC::JSGlobalObject * lexicalGlobalObject, JSC::CallFrame* callFrame))
 {
+    JSC::ModuleLocker moduleLocker;
     auto* globalObject = defaultGlobalObject(lexicalGlobalObject);
     JSArray* fetch = asArray(callFrame->argument(1));
     if (fetch->length() > 3)
@@ -722,6 +729,7 @@ BUN_DEFINE_HOST_FUNCTION(jsFunctionCompiledSourceAfterTurn, (JSC::JSGlobalObject
 
 BUN_DEFINE_HOST_FUNCTION(jsFunctionCompiledSourceAfterFailedFactory, (JSC::JSGlobalObject * globalObject, JSC::CallFrame* callFrame))
 {
+    JSC::ModuleLocker moduleLocker;
     auto scope = DECLARE_THROW_SCOPE(globalObject->vm());
     didUnblockFetch(defaultGlobalObject(globalObject), asArray(callFrame->argument(1)));
     scope.throwException(globalObject, callFrame->argument(0));
@@ -1203,6 +1211,7 @@ static bool ranDuringWaitingMock(Zig::GlobalObject* globalObject, AOT::ModuleID 
 
 void didDeleteRequireCacheEntry(Zig::GlobalObject* globalObject, const String& key)
 {
+    JSC::ModuleLocker moduleLocker;
     auto scope = DECLARE_THROW_SCOPE(JSC::getVM(globalObject));
     auto module = reloadsFilesFromDisk() ? compiledModuleForPath(key) : std::nullopt;
     if (module)
@@ -1393,6 +1402,7 @@ bool requireCacheListsCompiledFiles()
 
 bool isLibraryModuleInRequireCache(Zig::GlobalObject* globalObject, const String& key)
 {
+    JSC::ModuleLocker moduleLocker;
     return hasCompiledModules() && AOT::findLibraryModuleInRequireCache(globalObject, key);
 }
 
@@ -1422,6 +1432,7 @@ bool isEvaluatedCompiledFile(Zig::GlobalObject* globalObject, const String& key)
 
 JSValue compiledRequireCacheEntry(Zig::GlobalObject* globalObject, const String& key)
 {
+    JSC::ModuleLocker moduleLocker;
     if (auto module = AOT::findLibraryModuleInRequireCache(globalObject, key))
         return AOT::requireCacheEntry(globalObject, *module);
     if (auto module = evaluatedProgramFile(globalObject, key))
@@ -1468,6 +1479,7 @@ static void willSetNodeBuiltinCacheEntry(Zig::GlobalObject* globalObject, const 
 
 void willSetRequireCacheEntry(Zig::GlobalObject* globalObject, const String& key, JSValue entry)
 {
+    JSC::ModuleLocker moduleLocker;
     auto scope = DECLARE_THROW_SCOPE(JSC::getVM(globalObject));
     auto module = compiledModuleForPath(key);
     if (!module) {
@@ -1739,6 +1751,7 @@ static void pushObservableChild(JSGlobalObject* realm, JSObject* parent, JSObjec
 
 bool appendNewChildrenOfCompiledModule(JSGlobalObject* realm, JSCommonJSModule* parent)
 {
+    JSC::ModuleLocker moduleLocker;
     auto compiled = compiledModuleOfRequirer(parent);
     if (!compiled)
         return true;
@@ -1761,6 +1774,7 @@ bool appendNewChildrenOfCompiledModule(JSGlobalObject* realm, JSCommonJSModule* 
 
 void dropNewChildrenOfCompiledModule(JSCommonJSModule* parent)
 {
+    JSC::ModuleLocker moduleLocker;
     if (auto compiled = compiledModuleOfRequirer(parent))
         AOT::clearNewChildren(parent->globalObject(), *compiled);
 }
@@ -1829,6 +1843,7 @@ String pathInExecutable(const String& path)
 
 JSValue mainModuleOfExecutable(Zig::GlobalObject* globalObject)
 {
+    JSC::ModuleLocker moduleLocker;
     auto scope = DECLARE_THROW_SCOPE(getVM(globalObject));
     JSValue main = JSValue::decode(BunObject_getter_main(globalObject));
     RETURN_IF_EXCEPTION(scope, {});
@@ -1849,6 +1864,7 @@ JSValue mainModuleOfExecutable(Zig::GlobalObject* globalObject)
 
 void willSetMainModulePath(Zig::GlobalObject* globalObject, JSValue path)
 {
+    JSC::ModuleLocker moduleLocker;
     auto scope = DECLARE_THROW_SCOPE(getVM(globalObject));
     JSValue main = JSValue::decode(BunObject_getter_main(globalObject));
     RETURN_IF_EXCEPTION(scope, void());
@@ -2253,6 +2269,7 @@ static bool printsDataFileAsJavaScript(JSGlobalObject* globalObject, const Strin
 
 extern "C" void Bun__compiledProgramWillRunTextOfFile(JSGlobalObject* globalObject, const BunString* specifier)
 {
+    JSC::ModuleLocker moduleLocker;
     String path = specifier->toWTFString(BunString::ZeroCopy);
     auto module = hasCompiledModules() ? compiledModuleForPath(path) : std::nullopt;
     if (!module || !AOT::isEvicted(globalObject, *module))
@@ -2559,6 +2576,7 @@ JSValue parentSeenBy(Zig::GlobalObject* globalObject, JSString* id, JSValue pare
 {
     if (!hasCompiledModules()) [[likely]]
         return parent;
+    JSC::ModuleLocker moduleLocker;
     auto* requirer = dynamicDowncast<JSCommonJSModule>(parent);
     if (!requirer || !requirer->filename().isString())
         return parent;
@@ -2662,6 +2680,7 @@ extern "C" bool Bun__isCompiledProgramFile(const BunString* path)
 
 extern "C" void Bun__AOT__willReevaluateEntryPoint(JSC::JSGlobalObject* globalObject, const BunString* path)
 {
+    JSC::ModuleLocker moduleLocker;
     if (auto module = Bun::compiledModuleForPath(path->toWTFString(BunString::ZeroCopy)))
         JSC::AOT::willReevaluateEntryPoint(globalObject, *module);
 }
@@ -2677,6 +2696,7 @@ extern "C" void Bun__AOT__willRunPreloads(JSC::JSGlobalObject* globalObject)
 
 extern "C" void Bun__AOT__didRunPreloads(JSC::JSGlobalObject* globalObject)
 {
+    JSC::ModuleLocker moduleLocker;
     if (!Bun::hasCompiledModules())
         return;
     JSC::AOT::didRunPreloads(globalObject);

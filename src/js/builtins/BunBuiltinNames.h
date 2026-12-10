@@ -49,6 +49,7 @@ using namespace JSC;
     macro(birthtimeMs) \
     macro(blob) \
     macro(body) \
+    macro(buffer) \
     macro(bunNativePtr) \
     macro(bytes) \
     macro(cancel) \
@@ -158,6 +159,7 @@ using namespace JSC;
     macro(peekPromiseSettledValue) \
     macro(peekPromiseStatus) \
     macro(pokePromiseAsHandled) \
+    macro(poolSize) \
     macro(port) \
     macro(prev) \
     macro(preventAbort) \

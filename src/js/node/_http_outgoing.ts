@@ -106,7 +106,7 @@ function validatedLowercaseHeaderName(name) {
   validateHeaderName(name);
   const lowercased = name.toLowerCase();
   if (name.length <= kMaxValidatedHeaderNameLength) {
-    if (validatedHeaderNameCount === kMaxValidatedHeaderNames) {
+    if (validatedHeaderNameCount >= kMaxValidatedHeaderNames) {
       validatedHeaderNames = { __proto__: null };
       validatedHeaderNameCount = 0;
     }

@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/node/events.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 a9f9ccd0cfaf81782df6459ad6008ac841ffaee51f529be397f4f19becaddadb.
+// Written against that file with the SHA-256 1f6033aba9e3d1ab448d9da5c0263f66d5762eadd5308d2c046391981616c199.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // Reimplementation of https://nodejs.org/api/events.html
@@ -1283,7 +1283,7 @@ let EventEmitterReferencingAsyncResource:
     ) => ReferencingAsyncResource)
   | undefined;
 function lazyLoadAsyncResource() {
-  if (!AsyncResource) {
+  if (!EventEmitterReferencingAsyncResource) {
     AsyncResource = require("node:async_hooks").AsyncResource;
     EventEmitterReferencingAsyncResource = class EventEmitterReferencingAsyncResource extends AsyncResource {
       #eventEmitter: EventEmitterAsyncResource;

@@ -52,5 +52,6 @@ public:
 // For internal/threads.
 JSC_DECLARE_HOST_FUNCTION(jsFunctionTickQueueOfSpawnedThread);
 JSC_DECLARE_HOST_FUNCTION(jsFunctionAsyncContextOfMainThread);
+JSC_DECLARE_HOST_FUNCTION(jsFunctionCallExclusively);
 
 }

@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/internal/fs/streams.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 4c73ad1978cefd870065b89eaf36d4c329a29a24f0008fcb06e721058f973a51.
+// Written against that file with the SHA-256 407453da13cf953b24ead896edfaf055be8c890f8cdd4517aa49c208a04714c9.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // fs.ReadStream and fs.WriteStream are lazily loaded to avoid importing 'node:stream' until required
@@ -136,6 +136,8 @@ function takeFileHandleInternals(internals: FileHandleInternals) {
   } = FileHandle.prototype as FileHandle & { fsync?: undefined });
 }
 
+// Two threads that load one module each could both miss the other.
+if (USES_THREADS) require("node:fs/promises");
 const { internals } = fileHandles;
 if (internals) takeFileHandleInternals(internals);
 else fileHandles.whenLoaded = takeFileHandleInternals;
@@ -628,7 +630,10 @@ function WriteStream(
   let fastWriter: FileSink | undefined;
   if (fastPath && fd != null) {
     try {
-      fastWriter = Bun.file(fd as number).writer() as FileSink;
+      fastWriter =
+        USES_THREADS && (fd === 1 || fd === 2)
+          ? (require("internal/process/shared_stdio").createSink(fd) as any)
+          : (Bun.file(fd as number).writer() as FileSink);
     } catch {
       fastPath = false;
     }

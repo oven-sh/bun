@@ -392,7 +392,7 @@ function leave(scope: Scope, prepared = false) {
   }
   scope.pool.detachConnectionCloseHandler(connection, scope.onConnectionClosed!);
   if (scope.kind === Kind.reservation) {
-    reservations!.unregister(scope);
+    getReservations().unregister(scope);
   }
   scope.pool.release(connection, prepared);
 }
@@ -438,7 +438,7 @@ function onConnectionClosed(this: Scope, err: Error) {
   }
   abandon(this, err);
   if (this.kind === Kind.reservation) {
-    reservations!.unregister(this);
+    getReservations().unregister(this);
   }
   this.pool.release(connection);
 }
@@ -768,6 +768,12 @@ async function closeTransaction(this: Scope, options?: CloseOptions) {
 }
 
 let reservations: FinalizationRegistry<Scope> | undefined;
+function newReservations() {
+  return new FinalizationRegistry(releaseDropped);
+}
+function getReservations(): FinalizationRegistry<Scope> {
+  return USES_THREADS ? require("internal/threads").ofThread(newReservations) : (reservations ??= newReservations());
+}
 
 function releaseDropped(scope: Scope) {
   release.$call(scope);
@@ -826,7 +832,7 @@ function onReserveConnected(this: PendingReservation, err: Error | null, pooledC
   const scope = new Scope(this.client, Kind.reservation, null, pooledConnection);
   ownConnection(scope);
   const handle = makeHandle(scope);
-  (reservations ??= new FinalizationRegistry(releaseDropped)).register(handle, scope, scope);
+  getReservations().register(handle, scope, scope);
   this.resolve(handle);
 }
 
@@ -1068,9 +1074,13 @@ Object.assign(SQL, transforms);
 
 let lazyDefaultSQL: any;
 
-function defaultSQL() {
+function newDefaultSQL(): any {
   // Shared by everything in the realm: not owned by whichever Bun.ModuleGraph uses it first.
-  return (lazyDefaultSQL ??= AsyncContextFrame.run(undefined, SQL, undefined, undefined));
+  return AsyncContextFrame.run(undefined, SQL, undefined, undefined);
+}
+
+function defaultSQL() {
+  return USES_THREADS ? require("internal/threads").ofThread(newDefaultSQL) : (lazyDefaultSQL ??= newDefaultSQL());
 }
 
 function callDefaultSQL(member: string, ...args: unknown[]) {

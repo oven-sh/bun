@@ -903,7 +903,7 @@ Object.defineProperty(getMaxListeners, "name", { value: "getMaxListeners" });
 
 let EventEmitterReferencingAsyncResource;
 function lazyLoadAsyncResource() {
-  if (!AsyncResource) {
+  if (!EventEmitterReferencingAsyncResource) {
     AsyncResource = require("node:async_hooks").AsyncResource;
     EventEmitterReferencingAsyncResource = class EventEmitterReferencingAsyncResource extends AsyncResource {
       #eventEmitter;

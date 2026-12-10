@@ -158,6 +158,14 @@ function pruneTrackedContexts() {
   return alive;
 }
 
+function trackContext(context: object) {
+  if (trackedContexts.length >= trackedContextsPruneAt) {
+    const alive = pruneTrackedContexts();
+    trackedContextsPruneAt = alive * 2 < 64 ? 64 : alive * 2;
+  }
+  trackedContexts.push(new WeakRef(context));
+}
+
 function createContext(contextObject?: object | symbol, options?: ContextOptions) {
   if (typeof options === "object" && options !== null) {
     validateOneOf(options.microtaskMode, "options.microtaskMode", ["afterEvaluate", undefined]);
@@ -165,11 +173,8 @@ function createContext(contextObject?: object | symbol, options?: ContextOptions
   const alreadyContextified = $isObject(contextObject) && isContext(contextObject);
   const context = createContextNative(contextObject, options);
   if (!alreadyContextified) {
-    if (trackedContexts.length >= trackedContextsPruneAt) {
-      const alive = pruneTrackedContexts();
-      trackedContextsPruneAt = alive * 2 < 64 ? 64 : alive * 2;
-    }
-    trackedContexts.push(new WeakRef(context));
+    if (USES_THREADS) require("internal/threads").exclusively(() => trackContext(context));
+    else trackContext(context);
   }
   return context;
 }
@@ -262,15 +267,8 @@ function measureMemory(options: { mode?: string; execution?: string } = kEmptyOb
   if (mode === "detailed") {
     result.current = measurement();
     const other: object[] = [];
-    let aliveCount = 0;
-    for (let i = 0; i < trackedContexts.length; i++) {
-      const ref = trackedContexts[i];
-      if (ref.deref() !== undefined) {
-        trackedContexts[aliveCount++] = ref;
-        other.push(measurement());
-      }
-    }
-    trackedContexts.length = aliveCount;
+    const alive = USES_THREADS ? require("internal/threads").exclusively(pruneTrackedContexts) : pruneTrackedContexts();
+    for (let i = 0; i < alive; i++) other.push(measurement());
     result.other = other;
   }
 

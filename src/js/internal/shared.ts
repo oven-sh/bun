@@ -273,11 +273,22 @@ function getLazy<T>(initializer: () => T) {
 const observerCounts = new Map<string, number>();
 const kObservers = new Set<NodeEntryObserver>();
 
+// An observer is told of the entries of its own thread.
+function newObservers() {
+  return { counts: new Map<string, number>(), all: new Set<NodeEntryObserver>() };
+}
+function countsOfObservers() {
+  return USES_THREADS ? require("internal/threads").ofThread(newObservers).counts : observerCounts;
+}
+function observers() {
+  return USES_THREADS ? require("internal/threads").ofThread(newObservers).all : kObservers;
+}
+
 /** Entry types routed through this JS-side registry instead of the native observer. */
 const kNodeEntryTypes = new Set(["net", "dns", "http", "http2", "function", "quic"]);
 
 function hasObserver(type: string) {
-  return (observerCounts.get(type) ?? 0) > 0;
+  return (countsOfObservers().get(type) ?? 0) > 0;
 }
 
 /**
@@ -286,7 +297,7 @@ function hasObserver(type: string) {
  * startPerf/stopPerf pair.
  */
 function enqueueNodeEntry(entry: PerformanceNodeEntry) {
-  for (const observer of kObservers) {
+  for (const observer of observers()) {
     observer.bufferEntry(entry);
   }
 }
@@ -384,22 +395,22 @@ class NodeEntryObserver {
 
   observe(types: Iterable<string>) {
     for (const type of this.types) {
-      observerCounts.set(type, (observerCounts.get(type) ?? 1) - 1);
+      countsOfObservers().set(type, (countsOfObservers().get(type) ?? 1) - 1);
     }
     this.types = new Set(types);
     for (const type of this.types) {
-      observerCounts.set(type, (observerCounts.get(type) ?? 0) + 1);
+      countsOfObservers().set(type, (countsOfObservers().get(type) ?? 0) + 1);
     }
-    kObservers.add(this);
+    observers().add(this);
   }
 
   disconnect() {
     for (const type of this.types) {
-      observerCounts.set(type, (observerCounts.get(type) ?? 1) - 1);
+      countsOfObservers().set(type, (countsOfObservers().get(type) ?? 1) - 1);
     }
     this.types.clear();
     this.buffer = [];
-    kObservers.delete(this);
+    observers().delete(this);
   }
 
   bufferEntry(entry: PerformanceNodeEntry) {
@@ -463,7 +474,13 @@ const builtinChannels: {
   link: ((name: string) => void) | undefined;
 } = { byName: new $Map(), link: undefined };
 
-function builtinChannel(name: string) {
+function builtinChannel(name: string): BuiltinChannel {
+  return USES_THREADS
+    ? require("internal/threads").exclusively(() => findOrAddBuiltinChannel(name))
+    : findOrAddBuiltinChannel(name);
+}
+
+function findOrAddBuiltinChannel(name: string) {
   let channel = builtinChannels.byName.$get(name);
   if (channel === undefined) {
     builtinChannels.byName.$set(name, (channel = new BuiltinChannel()));

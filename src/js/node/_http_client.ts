@@ -242,7 +242,9 @@ function ClientRequest(input?, options?, cb?): void {
     checkServerIdentity !== require("node:tls").checkServerIdentity &&
     this.agent?.options?.checkServerIdentity === undefined
   ) {
-    options[kPerRequestCheckServerIdentity] = ++perRequestCheckServerIdentityIndex;
+    options[kPerRequestCheckServerIdentity] = USES_THREADS
+      ? require("internal/threads").exclusively(() => ++perRequestCheckServerIdentityIndex)
+      : ++perRequestCheckServerIdentityIndex;
   }
 
   const defaultPort = options.defaultPort || this.agent?.defaultPort;

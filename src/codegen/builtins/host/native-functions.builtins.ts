@@ -1,6 +1,12 @@
 // The native functions that Bun's own modules make with $newCppFunction, each from the code of the function.
 import * as b from "bun-builtins-table";
-import { framesOfModuleGraphsCell, linkAboveNativeEmitterCell, moduleGraphsCell } from "./native-cells.ts";
+import {
+  asyncContextCell,
+  framesOfModuleGraphsCell,
+  linkAboveNativeEmitterCell,
+  moduleGraphsCell,
+  tickQueueOfThreadCell,
+} from "./native-cells.ts";
 import { answering, comparedDeeply, comparedDeeplyCalling, deepComparison } from "./native-code.ts";
 
 const cpp = (file: string, symbol: string): b.BuiltinPath => `native:NewCppFunction:${file}:${symbol}`;
@@ -330,6 +336,37 @@ export default b.declarations(
     capability: "none",
     uses: { enabled: b.inspected },
     writes: externalState,
+    implementation: b.hostCall,
+  }),
+  b.static(cpp("JSNextTickQueue.cpp", "jsFunctionTickQueueOfSpawnedThread"), {
+    returns: b.union(b.object, b.undefined),
+    capability: "heap",
+    uses: { this: [b.returnedFrom(tickQueueOfThreadCell)] },
+    reads: externalState,
+    implementation: b.hostCall,
+  }),
+  b.static(cpp("JSNextTickQueue.cpp", "jsFunctionAsyncContextOfMainThread"), {
+    returns: b.object,
+    capability: "none",
+    uses: { this: [b.returnedFrom(asyncContextCell)] },
+    implementation: b.hostCall,
+  }),
+  b.static(cpp("JSNextTickQueue.cpp", "jsFunctionCallExclusively"), {
+    args: { fn: b.any },
+    returns: b.undefined,
+    capability: "js",
+    throws: true,
+    uses: {
+      fn: [
+        b.called({
+          afterwards: "TouchesOnlyWhatRowNames",
+          times: "Once",
+          this: b.undefined,
+          args: [],
+          result: "Ignored",
+        }),
+      ],
+    },
     implementation: b.hostCall,
   }),
   // Answers the handle of the native source that the stream holds, if it has one that nothing has read from.

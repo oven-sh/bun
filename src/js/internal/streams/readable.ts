@@ -1295,7 +1295,7 @@ Readable.prototype.iterator = function (options) {
   let kValidatedSource;
 
   Readable.prototype[toAsyncStreamable] = function () {
-    if (createBatchedAsyncIterator === undefined) {
+    if (createBatchedAsyncIterator === undefined || USES_THREADS) {
       // Write-once CLI bit set during argument parsing - unlike
       // process.execArgv this cannot be mutated by user code.
       if (!$cpp("NodeModuleModule.cpp", "createStreamIterEnabledFlag")) {

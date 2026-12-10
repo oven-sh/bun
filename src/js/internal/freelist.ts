@@ -10,6 +10,7 @@ class FreeList<T> {
     this.ctor = ctor;
     this.max = max;
     this.list = [];
+    if (USES_THREADS) require("internal/threads").definePerThread(this, () => ({ list: [] }));
   }
 
   alloc(): T {

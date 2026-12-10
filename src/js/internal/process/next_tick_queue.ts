@@ -24,8 +24,10 @@ let tickingProcess!: NodeJS.Process;
 let nextTickQueue: any;
 let startRing!: () => void;
 let isSetUp = false;
-// The realm has one for good. A constant of the module is read without a look at the global object.
-const asyncContext = $asyncContext;
+// The main thread has one for good, and no other thread touches the ring. A constant of the module is read without a look at the global object.
+const asyncContext: typeof $asyncContext = USES_THREADS
+  ? $newCppFunction("JSNextTickQueue.cpp", "jsFunctionAsyncContextOfMainThread", 0)()
+  : $asyncContext;
 
 function setUp(): void {
   const tickRing = require("internal/process/tick_ring");
@@ -53,6 +55,8 @@ function takeTick(callback: TickCallback | undefined, frame: Frame): Tick {
 function nextTick(cb: TickCallback, ...args: unknown[]) {
   ("frames are native code");
   if (typeof cb !== "function") throw require("internal/validate_function")["::bunternal::"](cb, "callback");
+  if (USES_THREADS && require("internal/threads").onSpawnedThread())
+    return require("internal/process/thread_ticks").queueTick(cb, args.length !== 0 ? listOf(...args) : undefined);
   if (!isSetUp) setUp();
   if (tickingProcess._exiting) return;
 
@@ -80,6 +84,11 @@ function nextTick(cb: TickCallback, ...args: unknown[]) {
 
 // What nextTick does with `count` arguments, one to three, for a caller that holds nextTick itself and a callback that is a function.
 function enqueueTick(callback: TickCallback, count: number, first: unknown, second: unknown, third: unknown): void {
+  if (USES_THREADS && require("internal/threads").onSpawnedThread())
+    return require("internal/process/thread_ticks").queueTick(
+      callback,
+      count === 1 ? [first] : count === 2 ? [first, second] : [first, second, third],
+    );
   if (!isSetUp) setUp();
   if (tickingProcess._exiting) return;
   const frame: Frame = $getInternalField(asyncContext, 0);
@@ -110,10 +119,12 @@ function enqueueTick(callback: TickCallback, count: number, first: unknown, seco
 }
 
 function ticksAreUnseen(): boolean {
+  if (USES_THREADS && require("internal/threads").onSpawnedThread()) return false;
   return isSetUp && process.nextTick === installedNextTick && tickInitHooks.length === 0;
 }
 
 function ticksAreUnhooked(): boolean {
+  if (USES_THREADS && require("internal/threads").onSpawnedThread()) return false;
   return isSetUp && tickInitHooks.length === 0;
 }
 

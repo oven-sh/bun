@@ -101,11 +101,13 @@ domain.createDomain = domain.create = function () {
     return this;
   };
   d.enter = function (this: $Node.Domain) {
+    const stack = USES_THREADS ? domain._stack : sharedStack;
     stack.push(this);
     domain.active = process.domain = this;
     return this;
   };
   d.exit = function (this: $Node.Domain) {
+    const stack = USES_THREADS ? domain._stack : sharedStack;
     const index = stack.lastIndexOf(this);
     if (index === -1) return this;
     stack.splice(index, stack.length);
@@ -118,8 +120,14 @@ domain.createDomain = domain.create = function () {
 // Domains entered via enter()/run() and not yet exited, innermost last.
 // process.domain mirrors the top of the stack like in node so other modules
 // can observe the currently active domain.
-const stack: $Node.Domain[] = [];
-domain._stack = stack;
+const sharedStack: $Node.Domain[] = [];
+domain._stack = sharedStack;
 domain.active = null;
+if (USES_THREADS) {
+  const { definePerThread } = require("internal/threads");
+  const initial = process.domain;
+  definePerThread(domain, () => ({ _stack: [], active: null }));
+  definePerThread(process, () => ({ domain: initial }));
+}
 
 export default domain;

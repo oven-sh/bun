@@ -500,7 +500,10 @@ function WriteStream(this: FSStream, path: string | null | undefined, options?: 
   let fastWriter;
   if (fastPath && fd != null) {
     try {
-      fastWriter = Bun.file(fd).writer();
+      fastWriter =
+        USES_THREADS && (fd === 1 || fd === 2)
+          ? (require("internal/process/shared_stdio").createSink(fd) as any)
+          : Bun.file(fd).writer();
     } catch {
       fastPath = false;
     }

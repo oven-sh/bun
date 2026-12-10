@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/internal/process/next_tick_queue.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 6bfa15a49147ccbe51dbb47cec2c272d31f177c679c57e8c929c49ab78d6b56b.
+// Written against that file with the SHA-256 fa0ef880603e7b1f2c1eaf3eeda7ef57067771e67b89798068325703449c7f1d.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // process.nextTick, and what a built-in module calls in its place.
@@ -28,8 +28,10 @@ let tickingProcess!: NodeJS.Process;
 let nextTickQueue: any;
 let startRing!: () => void;
 let isSetUp = false;
-// The realm has one for good. A constant of the module is read without a look at the global object.
-const asyncContext = $asyncContext;
+// The main thread has one for good, and no other thread touches the ring. A constant of the module is read without a look at the global object.
+const asyncContext: typeof $asyncContext = USES_THREADS
+  ? $newCppFunction("JSNextTickQueue.cpp", "jsFunctionAsyncContextOfMainThread", 0)()
+  : $asyncContext;
 
 function setUp(): void {
   const tickRing = require("internal/process/tick_ring");
@@ -57,6 +59,8 @@ function takeTick(callback: TickCallback | undefined, frame: Frame): Tick {
 function nextTick(cb: TickCallback, ...args: unknown[]) {
   ("frames are native code");
   if (typeof cb !== "function") throw require("internal/validate_function")["::bunternal::"](cb, "callback");
+  if (USES_THREADS && require("internal/threads").onSpawnedThread())
+    return require("internal/process/thread_ticks").queueTick(cb, args.length !== 0 ? listOf(...args) : undefined);
   if (!isSetUp) setUp();
   if (tickingProcess._exiting) return;
 
@@ -84,6 +88,11 @@ function nextTick(cb: TickCallback, ...args: unknown[]) {
 
 // What nextTick does with `count` arguments, one to three, for a caller that holds nextTick itself and a callback that is a function.
 function enqueueTick(callback: TickCallback, count: number, first: unknown, second: unknown, third: unknown): void {
+  if (USES_THREADS && require("internal/threads").onSpawnedThread())
+    return require("internal/process/thread_ticks").queueTick(
+      callback,
+      count === 1 ? [first] : count === 2 ? [first, second] : [first, second, third],
+    );
   if (!isSetUp) setUp();
   if (tickingProcess._exiting) return;
   const frame: Frame = $getInternalField(asyncContext, 0);
@@ -114,6 +123,7 @@ function enqueueTick(callback: TickCallback, count: number, first: unknown, seco
 }
 
 function ticksAreUnseen(): boolean {
+  if (USES_THREADS && require("internal/threads").onSpawnedThread()) return false;
   return (
     isSetUp &&
     ((IS_COMPILED_AHEAD_OF_TIME && $findsDeclaredMember(process, "nextTick")) ||
@@ -123,6 +133,7 @@ function ticksAreUnseen(): boolean {
 }
 
 function ticksAreUnhooked(): boolean {
+  if (USES_THREADS && require("internal/threads").onSpawnedThread()) return false;
   return isSetUp && tickInitHooks.length === 0;
 }
 

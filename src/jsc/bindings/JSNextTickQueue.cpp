@@ -6,6 +6,8 @@
 #include <JavaScriptCore/Weak.h>
 #include <JavaScriptCore/GetterSetter.h>
 #include <JavaScriptCore/InternalFieldTuple.h>
+#include <JavaScriptCore/VMGroup.h>
+#include <wtf/RecursiveLockAdapter.h>
 
 #include "JSNextTickQueue.h"
 #include <JavaScriptCore/JSGlobalObject.h>
@@ -92,6 +94,17 @@ JSC_DEFINE_HOST_FUNCTION(jsFunctionTickQueueOfSpawnedThread, (JSGlobalObject * g
 JSC_DEFINE_HOST_FUNCTION(jsFunctionAsyncContextOfMainThread, (JSGlobalObject * globalObject, CallFrame*))
 {
     return JSValue::encode(globalObject->m_asyncContextData.get());
+}
+
+JSC_DEFINE_HOST_FUNCTION(jsFunctionCallExclusively, (JSGlobalObject * globalObject, CallFrame* callFrame))
+{
+    static constinit RecursiveLock lock;
+    if (!lock.tryLock()) {
+        JSC::BlockingScope blocking;
+        lock.lock();
+    }
+    Locker locker { AdoptLock, lock };
+    return JSValue::encode(JSC::call(globalObject, callFrame->argument(0), jsUndefined(), ArgList(), "Expected a function"_s));
 }
 
 void JSNextTickQueue::discard(JSC::VM& vm)

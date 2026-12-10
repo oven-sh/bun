@@ -1429,6 +1429,8 @@ interface $BunModules {
   "internal/net/symbols": $ModuleValue<typeof import("./internal/net/symbols")>;
   "internal/primordials": $ModuleValue<typeof import("./internal/primordials")>;
   "internal/process/next_tick_queue": $ModuleValue<typeof import("./internal/process/next_tick_queue")>;
+  "internal/process/shared_stdio": $ModuleValue<typeof import("./internal/process/shared_stdio")>;
+  "internal/process/thread_ticks": $ModuleValue<typeof import("./internal/process/thread_ticks")>;
   "internal/process/tick_ring": $ModuleValue<typeof import("./internal/process/tick_ring")>;
   "internal/process/pre_execution": $ModuleValue<typeof import("./internal/process/pre_execution")>;
   "internal/promisify": $ModuleValue<typeof import("./internal/promisify")>;
@@ -1503,6 +1505,7 @@ interface $BunModules {
   "internal/streams/writable": $ModuleValue<typeof import("./internal/streams/writable")>;
   "internal/test/binding": $ModuleValue<typeof import("./internal/test/binding")>;
   "internal/test_runner/mock_timers": $ModuleValue<typeof import("./internal/test_runner/mock_timers")>;
+  "internal/threads": $ModuleValue<typeof import("./internal/threads")>;
   "internal/timers": $ModuleValue<typeof import("./internal/timers")>;
   "internal/tls": $ModuleValue<typeof import("./internal/tls")>;
   "internal/trace_event_recorder": $ModuleValue<typeof import("./internal/trace_event_recorder")>;

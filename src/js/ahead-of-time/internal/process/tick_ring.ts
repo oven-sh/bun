@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/internal/process/tick_ring.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 ff33ee4be597b763fd45e64008abd87f498378dcb95b2769f1b16989cb9be372.
+// Written against that file with the SHA-256 dfc6c7350a93e9495feffa51c70792a6c3d7f774d9faeea1aac8c857f997e17f.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // The ticks that wait are in a ring of nodes, from `ring.read` up to `ring.write`, which is always free.
@@ -191,12 +191,16 @@ function pushWithInitHooks(cb: TickCallback, args: unknown[] | undefined, frame:
   const asyncId = asyncHooksTick.newAsyncId();
   const count = tickInitHooks.length;
   const hooks =
-    IS_COMPILED_AHEAD_OF_TIME && CAN_REPLACE_BUILT_INS
+    IS_COMPILED_AHEAD_OF_TIME && (CAN_REPLACE_BUILT_INS || USES_THREADS)
       ? tickInitHooks.slice()
       : $newArrayWithSize<(typeof tickInitHooks)[number]>(count);
-  if (!(IS_COMPILED_AHEAD_OF_TIME && CAN_REPLACE_BUILT_INS))
+  if (!(IS_COMPILED_AHEAD_OF_TIME && (CAN_REPLACE_BUILT_INS || USES_THREADS)))
     for (let i = 0; i < count; i++) $putByValDirect(hooks, i, tickInitHooks[i]);
-  for (let i = 0; i < (IS_COMPILED_AHEAD_OF_TIME && CAN_REPLACE_BUILT_INS ? hooks.length : count); i++) {
+  for (
+    let i = 0;
+    i < (IS_COMPILED_AHEAD_OF_TIME && (CAN_REPLACE_BUILT_INS || USES_THREADS) ? hooks.length : count);
+    i++
+  ) {
     try {
       hooks[i](asyncId, "TickObject", 0, tock);
     } catch (err: any) {
@@ -224,12 +228,16 @@ function pushInsideNextTick(cb: TickCallback, args: unknown[] | undefined, frame
   const asyncId = asyncHooksTick.newAsyncId();
   const count = tickInitHooks.length;
   const hooks =
-    IS_COMPILED_AHEAD_OF_TIME && CAN_REPLACE_BUILT_INS
+    IS_COMPILED_AHEAD_OF_TIME && (CAN_REPLACE_BUILT_INS || USES_THREADS)
       ? tickInitHooks.slice()
       : $newArrayWithSize<(typeof tickInitHooks)[number]>(count);
-  if (!(IS_COMPILED_AHEAD_OF_TIME && CAN_REPLACE_BUILT_INS))
+  if (!(IS_COMPILED_AHEAD_OF_TIME && (CAN_REPLACE_BUILT_INS || USES_THREADS)))
     for (let i = 0; i < count; i++) $putByValDirect(hooks, i, tickInitHooks[i]);
-  for (let i = 0; i < (IS_COMPILED_AHEAD_OF_TIME && CAN_REPLACE_BUILT_INS ? hooks.length : count); i++) {
+  for (
+    let i = 0;
+    i < (IS_COMPILED_AHEAD_OF_TIME && (CAN_REPLACE_BUILT_INS || USES_THREADS) ? hooks.length : count);
+    i++
+  ) {
     try {
       hooks[i](asyncId, "TickObject", 0, tock);
     } catch (err: any) {

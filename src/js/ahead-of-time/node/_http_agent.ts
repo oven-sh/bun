@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/node/_http_agent.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 27ba3e10b153bf5e63b90a610587e9ac7540813b2a96f0491ae2edebbe522302.
+// Written against that file with the SHA-256 d8fb50ec57cc754479481c6d6dbf69bde899d5eba4e799d5a8313a611bf830ab.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // This is a port of Node.js's lib/_http_agent.js
@@ -117,6 +117,16 @@ declare global {
   }
 }
 
+// A socket belongs to the thread that connected it.
+function newPool() {
+  return {
+    requests: { __proto__: null },
+    sockets: { __proto__: null },
+    freeSockets: { __proto__: null },
+    totalSocketCount: 0,
+  };
+}
+
 function Agent(this: $Node.Agent, options?: $Node.AgentOptions): void {
   if (!(this instanceof Agent)) return new Agent(options) as any;
 
@@ -144,6 +154,7 @@ function Agent(this: $Node.Agent, options?: $Node.AgentOptions): void {
   this.scheduling = this.options.scheduling || "lifo";
   this.maxTotalSockets = this.options.maxTotalSockets!;
   this.totalSocketCount = 0;
+  if (USES_THREADS) require("internal/threads").definePerThread(this, newPool);
 
   this.agentKeepAliveTimeoutBuffer =
     typeof this.options.agentKeepAliveTimeoutBuffer === "number" &&
@@ -300,6 +311,7 @@ const cachedName: { host: string | undefined; port: unknown; name: string } = {
 Agent.prototype.getName = function getName(this: $Node.Agent, options: $Node.ClientRequestOptions = kEmptyObject) {
   const { host, port, localAddress, family, socketPath } = options;
   const isCacheable =
+    !(USES_THREADS && require("internal/threads").onSpawnedThread()) &&
     typeof host === "string" &&
     (typeof port === "number" || typeof port === "string" || port === undefined) &&
     !localAddress &&

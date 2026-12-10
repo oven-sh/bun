@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/internal/streams/readable.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 187149b53a9f2817dfa45fdb83095da5cf50ca1a44dfe0a8bc21c06681f11625.
+// Written against that file with the SHA-256 3b9b5301400cf78c76ad1b23918ddcc556ea96098ba126560802773fcf2fd0fb.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 "use strict";
@@ -1701,7 +1701,7 @@ Readable.prototype.iterator = function (this: $Node.Readable, options?: $Node.Re
   let kValidatedSource: typeof import("internal/streams/iter/types").default.kValidatedSource | undefined;
 
   Readable.prototype[toAsyncStreamable] = function (this: $Node.Readable) {
-    if (createBatchedAsyncIterator === undefined) {
+    if (createBatchedAsyncIterator === undefined || USES_THREADS) {
       // Write-once CLI bit set during argument parsing - unlike
       // process.execArgv this cannot be mutated by user code.
       if (!$cpp("NodeModuleModule.cpp", "createStreamIterEnabledFlag")) {

@@ -308,14 +308,14 @@ function getHexStyleCache() {
 
 function getStyleCache() {
   if (styleCache === undefined) {
-    styleCache = { __proto__: null } as unknown as Record<string, TextStyle>;
+    const styles = { __proto__: null } as unknown as Record<string, TextStyle>;
     const colors = require("internal/util/inspect").inspect.colors;
     for (const key of ObjectGetOwnPropertyNames(colors)) {
       const codes = colors[key];
       if (codes) {
         const openNum = codes[0];
         const closeNum = codes[1];
-        styleCache[key] = {
+        styles[key] = {
           __proto__: null,
           openSeq: kEscape + openNum + kEscapeEnd,
           closeSeq: kEscape + closeNum + kEscapeEnd,
@@ -323,6 +323,7 @@ function getStyleCache() {
         };
       }
     }
+    styleCache = styles;
   }
   return styleCache;
 }
@@ -561,12 +562,13 @@ const uvErrorMessages = {
 let uvErrmap: Map<number, [string, string]> | undefined;
 function getUvErrmap() {
   if (uvErrmap === undefined) {
-    uvErrmap = new Map();
+    const errors = new Map<number, [string, string]>();
     const entries = internalErrorEntries();
     for (let i = 0; i < entries.length; i++) {
       const { code, name } = entries[i];
-      if (!uvErrmap.has(code)) uvErrmap.set(code, [name, uvErrorMessages[name] ?? name]);
+      if (!errors.has(code)) errors.set(code, [name, uvErrorMessages[name] ?? name]);
     }
+    uvErrmap = errors;
   }
   return uvErrmap;
 }

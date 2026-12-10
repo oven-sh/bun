@@ -349,7 +349,13 @@ async function* createBlobReaderIterable(reader: QuicStreamReader, options: Blob
 
 const kNilDatagramId = 0n;
 
-const endpointRegistry: Set<QuicEndpoint> = new SafeSet();
+const endpointRegistry = newEndpointRegistry();
+function newEndpointRegistry(): Set<QuicEndpoint> {
+  return new SafeSet();
+}
+function endpoints() {
+  return USES_THREADS ? require("internal/threads").ofThread(newEndpointRegistry) : endpointRegistry;
+}
 
 // Each [kInspect] below inspects a fresh wrapper object, so util.inspect's own cycle check never sees the back-references.
 const beingInspected = new SafeSet();
@@ -364,7 +370,7 @@ function inspectOnce(self, fields, options) {
 
 let releaseEndpointSocket: (endpoint: QuicEndpoint) => void;
 process.on("exit", () => {
-  for (const endpoint of endpointRegistry) {
+  for (const endpoint of endpoints()) {
     releaseEndpointSocket(endpoint);
   }
 });
@@ -4602,7 +4608,7 @@ class QuicEndpoint {
     inner.idleTimeout =
       typeof options.idleTimeout === "bigint" ? Number(options.idleTimeout) : (options.idleTimeout ?? 0);
 
-    endpointRegistry.add(this);
+    endpoints().add(this);
 
     if (hasObserver("quic")) {
       startPerf(this, kPerfEntry, { type: "quic", name: "QuicEndpoint" });
@@ -4922,7 +4928,7 @@ class QuicEndpoint {
   [kFinishClose](context, status) {
     if (this.#handle === undefined) return;
     debug("endpoint is finishing close", context, status);
-    endpointRegistry.delete(this);
+    endpoints().delete(this);
     this.#handle = undefined;
     const inner = this.#inner;
     inner.stats[kFinishClose]();
@@ -5051,7 +5057,7 @@ class QuicEndpoint {
 }
 
 function findSuitableEndpoint() {
-  for (const endpoint of endpointRegistry) {
+  for (const endpoint of endpoints()) {
     if (!endpoint.destroyed && !endpoint.closing && !endpoint.busy && !endpoint.listening) {
       return endpoint;
     }

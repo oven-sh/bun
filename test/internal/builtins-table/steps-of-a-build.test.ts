@@ -6,7 +6,7 @@ import { basename, dirname, join, relative } from "node:path";
 import { crateOf } from "../../../scripts/build/codegen.ts";
 import { parseDepfile } from "../../../scripts/build/depfile.ts";
 import { globSources } from "../../../scripts/glob-sources.ts";
-import type { SourcedDeclaration } from "../../../src/codegen/builtins/declarations.ts";
+import type { MemberDeclaration, SourcedDeclaration } from "../../../src/codegen/builtins/declarations.ts";
 import { deserialize, serialize, withLinesCounted } from "../../../src/codegen/builtins/handover.ts";
 import { engineDirectory, engineFiles as generated, generatorEnv } from "./engine-files.ts";
 
@@ -103,9 +103,11 @@ test.skipIf(generated === undefined)(
       table("failed", `--declarations=${at("broken")}`, `--syntax-uses=${at("uses")}`),
     ]);
     expect([stepped, await alone]).toEqual([passed, passed]);
+    const { path } = twice.declaration as MemberDeclaration;
+    const problem = `${path} is declared in ${twice.source.file} and in ${twice.source.file}`;
     expect(broken).toEqual({
       errors: [
-        expect.stringContaining(`is declared in ${twice.source.file} and in ${twice.source.file}`),
+        `error: ${twice.source.file}: ${problem}`,
         "The sources do not have this problem, so the lines above are not theirs.",
       ],
       exitCode: 1,

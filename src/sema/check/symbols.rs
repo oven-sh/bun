@@ -275,6 +275,7 @@ impl<'p, 's> Checker<'p, 's> {
                 return ty;
             }
             if let Some(known) = self.p.symbol_types.get(&self.task, &sym) {
+                self.evaluated(evaluations);
                 return known;
             }
         }
@@ -4990,6 +4991,7 @@ impl<'p, 's> Checker<'p, 's> {
                 return ty;
             }
             if let Some((known, _)) = self.p.fn_return_types.get(&self.task, &(file, func)) {
+                self.evaluated(evaluations);
                 return known;
             }
         }

@@ -734,7 +734,8 @@ struct Claim {
 ///
 /// - The first task that gets there enters the query here. Any other waits until the first one has committed, at its next
 ///   idle moment, and looks the result up then.
-/// - If the first task can't commit there, or its result isn't visible to the other, the other evaluates it too.
+/// - If the first task can't commit there, or its result isn't visible to the other, the other evaluates it too. It does so as
+///   well when it has waited for as long after the evaluation as that took: the statement that asked may go on for seconds.
 /// - What took less than `SHORT_EVALUATION` isn't worth a wait for a commit.
 ///
 /// A wait changes when a task sees a commit, as a slow thread would, and nothing else.
@@ -756,7 +757,7 @@ struct Evaluations {
 #[derive(Default)]
 struct EvaluationShard {
     table: Guarded<FxHashMap<Query, Evaluation>>,
-    /// Signaled when an awaited evaluation is removed.
+    /// Signaled when an awaited evaluation has ended or is removed.
     has_changed: Condvar,
 }
 
@@ -764,12 +765,23 @@ struct Evaluation {
     /// `Task::number`
     task: u64,
     is_awaited: bool,
+    /// Nobody waits for it after that. It's `None` until the evaluation has ended.
+    awaited_until: Option<Instant>,
+}
+
+/// What a task has entered in `Evaluations`.
+pub(super) struct OwnEvaluation {
+    query: Query,
+    began: Instant,
+    /// `Checker::waited_for_evaluations` when it began.
+    waited: Duration,
+    has_ended: bool,
 }
 
 /// The result of `Evaluations::enter`.
 enum Entered {
     First,
-    /// Another task has entered it, or the same one has.
+    /// The same task has entered it, or another that this one doesn't wait for, or no longer.
     AsWell,
     /// Another task had entered it, and has removed it.
     AfterWait,
@@ -789,22 +801,52 @@ impl Evaluations {
         let shard = self.shard_of(&query);
         let mut table = shard.table.lock();
         let Some(found) = table.get(&query) else {
-            let is_awaited = false;
-            table.insert(query, Evaluation { task, is_awaited });
+            let evaluation = Evaluation {
+                task,
+                is_awaited: false,
+                awaited_until: None,
+            };
+            table.insert(query, evaluation);
             return Entered::First;
         };
         let other = found.task;
-        if other == task || !may_wait() || !self.may_wait(task, other) {
+        let is_over = |it: &Evaluation| it.awaited_until.is_some_and(|it| it <= Instant::now());
+        if other == task || is_over(found) || !may_wait() || !self.may_wait(task, other) {
             return Entered::AsWell;
         }
         // The other task may enter the query again before this thread wakes up.
-        while let Some(found) = table.get_mut(&query).filter(|it| it.task == other) {
+        let entered = loop {
+            let Some(found) = table.get_mut(&query).filter(|it| it.task == other) else {
+                break Entered::AfterWait;
+            };
             found.is_awaited = true;
-            shard.has_changed.wait_guarded(&mut table);
-        }
+            let Some(until) = found.awaited_until else {
+                shard.has_changed.wait_guarded(&mut table);
+                continue;
+            };
+            let left = until.saturating_duration_since(Instant::now()).as_nanos();
+            if left == 0 {
+                break Entered::AsWell;
+            }
+            let left = u64::try_from(left).unwrap_or(u64::MAX);
+            let _ = shard.has_changed.timed_wait_guarded(&mut table, left);
+        };
         drop(table);
         self.waiting.lock().remove(&task);
-        Entered::AfterWait
+        entered
+    }
+
+    /// The evaluation of `query`, which `task` has entered, has ended. It took `took`.
+    fn note_end(&self, query: &Query, task: u64, took: Duration) {
+        let shard = self.shard_of(query);
+        let mut table = shard.table.lock();
+        if let Some(found) = table.get_mut(query).filter(|it| it.task == task) {
+            found.awaited_until = Some(Instant::now() + took);
+            if found.is_awaited {
+                drop(table);
+                shard.has_changed.notify_all();
+            }
+        }
     }
 
     /// Notes that `task` waits for `other`, unless that one waits for `task`, if only by way of others.
@@ -1666,30 +1708,53 @@ impl Checker<'_, '_> {
         let is_about_file = |it: &Query| it.file_that_names_it() == Some(file);
         let may_wait = || !self.stack.iter().any(is_about_file);
         let evaluations = &self.p.commits.evaluations;
-        match evaluations.enter(query, self.task.number(), may_wait) {
-            Entered::First => {
-                self.evaluations.push((query, Instant::now()));
-                false
-            }
-            Entered::AsWell => false,
-            Entered::AfterWait => {
-                if let Some(view) = self.task.view() {
-                    view.see_newest(file);
-                }
-                true
-            }
+        let began = Instant::now();
+        let entered = evaluations.enter(query, self.task.number(), may_wait);
+        if let Entered::First = entered {
+            self.evaluations.push(OwnEvaluation {
+                query,
+                began,
+                waited: self.waited_for_evaluations,
+                has_ended: false,
+            });
+            return false;
+        }
+        self.waited_for_evaluations += began.elapsed();
+        let Entered::AfterWait = entered else {
+            return false;
+        };
+        if let Some(view) = self.task.view() {
+            view.see_newest(file);
+        }
+        true
+    }
+
+    /// Call when the evaluation has ended before which `evaluations` had this length. The task may not have entered it.
+    #[inline]
+    pub(super) fn evaluated(&mut self, length: usize) {
+        if length < self.evaluations.len() {
+            self.note_end_of_evaluation(length);
         }
     }
 
-    /// Call when the evaluations that the task has entered since `evaluations` had this length have ended.
-    #[inline]
-    pub(super) fn evaluated(&mut self, length: usize) {
-        while self.evaluations.len() > length
-            && let Some((query, began)) = self.evaluations.last()
-            && began.elapsed() < SHORT_EVALUATION
-        {
-            (self.p.commits.evaluations).remove(query, self.task.number());
-            self.evaluations.pop();
+    /// `at`: in `evaluations`. It may have ended before.
+    #[cold]
+    #[inline(never)]
+    fn note_end_of_evaluation(&mut self, at: usize) {
+        let own = &mut self.evaluations[at];
+        if own.has_ended {
+            return;
+        }
+        own.has_ended = true;
+        // Another task wouldn't have waited.
+        let waited = self.waited_for_evaluations - own.waited;
+        let took = own.began.elapsed().saturating_sub(waited);
+        let evaluations = &self.p.commits.evaluations;
+        if took < SHORT_EVALUATION {
+            evaluations.remove(&own.query, self.task.number());
+            self.evaluations.remove(at);
+        } else {
+            evaluations.note_end(&own.query, self.task.number(), took);
         }
     }
 
@@ -1697,7 +1762,7 @@ impl Checker<'_, '_> {
     #[inline]
     fn is_evaluation_awaited(&self) -> bool {
         let evaluations = &self.p.commits.evaluations;
-        self.evaluations.iter().any(|(query, _)| {
+        self.evaluations.iter().any(|OwnEvaluation { query, .. }| {
             let table = evaluations.shard_of(query).table.lock();
             table.get(query).is_some_and(|it| it.is_awaited)
         })
@@ -1705,7 +1770,7 @@ impl Checker<'_, '_> {
 
     #[inline]
     fn end_evaluations(&mut self) {
-        for (query, _) in self.evaluations.drain(..) {
+        for OwnEvaluation { query, .. } in self.evaluations.drain(..) {
             (self.p.commits.evaluations).remove(&query, self.task.number());
         }
     }
@@ -1798,6 +1863,7 @@ mod tests {
     use crate::program::{FileId, Sym};
     use crate::session::Session;
     use std::sync::atomic::Ordering;
+    use std::time::Duration;
 
     #[test]
     fn cycles_are_announced_before_variances_are_registered() {
@@ -1838,8 +1904,12 @@ mod tests {
                     id,
                 });
                 if let Entered::First = evaluations.enter(query, task, || true) {
-                    match *random >> 50 & 1 {
+                    match *random >> 50 & 3 {
                         0 => entered.push(query),
+                        1 => {
+                            evaluations.note_end(&query, task, Duration::from_micros(20));
+                            entered.push(query);
+                        }
                         _ => evaluations.remove(&query, task),
                     }
                 }
@@ -1859,6 +1929,33 @@ mod tests {
             }
         });
         assert!(evaluations.waiting.lock().is_empty());
+    }
+
+    #[test]
+    fn a_wait_ends_though_the_statement_goes_on() {
+        let evaluations = &Evaluations::default();
+        let query = Query::Declared(Sym {
+            file: FileId(0),
+            id: SymbolId(0),
+        });
+        assert!(matches!(
+            evaluations.enter(query, 1, || true),
+            Entered::First
+        ));
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                let entered = evaluations.enter(query, 2, || true);
+                assert!(matches!(entered, Entered::AsWell));
+            });
+            while evaluations.waiting.lock().is_empty() {
+                std::thread::yield_now();
+            }
+            evaluations.note_end(&query, 1, Duration::from_millis(2));
+        });
+        assert!(matches!(
+            evaluations.enter(query, 3, || true),
+            Entered::AsWell
+        ));
     }
 
     #[test]

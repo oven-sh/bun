@@ -2512,6 +2512,7 @@ impl<'p, 's> Checker<'p, 's> {
                 return ty;
             }
             if let Some((known, _)) = self.p.declared_types.get(&self.task, &sym) {
+                self.evaluated(evaluations);
                 return known;
             }
         }

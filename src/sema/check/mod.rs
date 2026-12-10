@@ -1119,6 +1119,7 @@ impl<'s> Program<'s> {
             keeps_bodies_private: false,
             awaits_evaluations: false,
             evaluations: Vec::new(),
+            waited_for_evaluations: std::time::Duration::ZERO,
             recent_instantiations: Default::default(),
             type_parameters_in: Default::default(),
             recent_composed: Default::default(),
@@ -2716,8 +2717,10 @@ pub struct Checker<'p, 's> {
     keeps_bodies_private: bool,
     /// See `wait_for_evaluations`.
     awaits_evaluations: bool,
-    /// What the task has entered in `commit::Evaluations`, and when.
-    evaluations: Vec<(Query, std::time::Instant)>,
+    /// What the task has entered in `commit::Evaluations`.
+    evaluations: Vec<commit::OwnEvaluation>,
+    /// How long the checker has waited for evaluations of other tasks.
+    waited_for_evaluations: std::time::Duration,
     /// How many times `members` skipped the inherited members. Each one also counts in `cycles`.
     unresolved_members_hits: u64,
     /// How many times a request for members got the members in place. That covers `unresolved_members_hits`,

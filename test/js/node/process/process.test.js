@@ -4404,3 +4404,16 @@ it.concurrent("rejections are reported behind the jobs of a callback that threw"
     });`;
   expect(await bunRun(["-e", source])).toSpawn("caught c\nhandled a\nunhandled b");
 });
+
+it.skipIf(isWindows).concurrent.each(["stdout", "stderr"])("process.report writes to /dev/%s", async name => {
+  await using proc = Bun.spawn({
+    cmd: [bunExe(), "-e", `console.error(process.report.writeReport("/dev/${name}"))`],
+    env: bunEnv,
+    stderr: "pipe",
+  });
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  const status = `\nWriting Node.js report to file: /dev/${name}\nNode.js report completed\n/dev/${name}\n`;
+  expect(stderr).toEndWith(status);
+  expect(JSON.parse(name === "stdout" ? stdout : stderr.slice(0, -status.length)).header.processId).toBe(proc.pid);
+  expect(exitCode).toBe(0);
+});

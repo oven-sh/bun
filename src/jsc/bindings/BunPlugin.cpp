@@ -4300,6 +4300,15 @@ static void transferOriginalLoad(JSC::VM& vm, JSModuleMock* mock, JSModuleMock* 
 static constexpr uint64_t endedMockCallBit = 1ull << 63;
 #endif
 
+#if ENABLE(AOT)
+static void overrideCompiledModuleExports(Zig::GlobalObject* globalObject, JSModuleMock* mock, JSC::AOT::ModuleID module)
+{
+    LoadedModule loaded;
+    loaded.compiledModule = module;
+    overrideLoadedModuleExports(globalObject, mock, loaded);
+}
+#endif
+
 __attribute__((minsize)) static void unmockModule(Zig::GlobalObject* globalObject, JSModuleMock* mock, const String& specifier, ModulesToEvict& evict, [[maybe_unused]] JSModuleMock* laterMock = nullptr)
 {
 #if ENABLE(AOT)
@@ -4423,15 +4432,11 @@ __attribute__((minsize)) static void unmockModule(Zig::GlobalObject* globalObjec
         if (compiledModule && !laterMock && mock->coversImportedActual && !restoresOriginal && mock->state != JSModuleMock::State::Running)
             JSC::AOT::releaseModule(globalObject, *compiledModule);
         if (auto* leftInPlace = compiledModule && !laterMock && mock->mockLeftInPlace ? uncheckedDowncast<JSModuleMock>(mock->mockLeftInPlace.get()) : nullptr) {
-            LoadedModule inPlace;
-            inPlace.compiledModule = compiledModule;
-            overrideLoadedModuleExports(globalObject, leftInPlace, inPlace);
+            overrideCompiledModuleExports(globalObject, leftInPlace, *compiledModule);
             RETURN_IF_EXCEPTION(scope, );
         }
         if (compiledModule && !laterMock && mock->patchUnderneath && !JSC::AOT::isPatchedByMock(globalObject, *compiledModule) && !JSC::AOT::hasActiveMock(globalObject, *compiledModule)) {
-            LoadedModule patched;
-            patched.compiledModule = compiledModule;
-            overrideLoadedModuleExports(globalObject, uncheckedDowncast<JSModuleMock>(mock->patchUnderneath.get()), patched);
+            overrideCompiledModuleExports(globalObject, uncheckedDowncast<JSModuleMock>(mock->patchUnderneath.get()), *compiledModule);
             RETURN_IF_EXCEPTION(scope, );
         }
     }
@@ -6731,9 +6736,7 @@ __attribute__((minsize)) static JSC::EncodedJSValue mockModule(JSC::JSGlobalObje
 #if ENABLE(AOT)
         // The end of that mock has undone the patch under it.
         if (mock->patchUnderneath && loaded.compiledModule && !JSC::AOT::isPatchedByMock(globalObject, *loaded.compiledModule) && !JSC::AOT::hasActiveMock(globalObject, *loaded.compiledModule)) {
-            LoadedModule patched;
-            patched.compiledModule = loaded.compiledModule;
-            overrideLoadedModuleExports(globalObject, uncheckedDowncast<JSModuleMock>(mock->patchUnderneath.get()), patched);
+            overrideCompiledModuleExports(globalObject, uncheckedDowncast<JSModuleMock>(mock->patchUnderneath.get()), *loaded.compiledModule);
             RETURN_IF_EXCEPTION(scope, {});
         }
 #endif
@@ -8389,8 +8392,10 @@ extern "C" [[ZIG_EXPORT(nothrow)]] __attribute__((minsize)) void JSMock__undoMod
                     (void)scope.tryClearException();
             };
             wait(*compiled);
-            for (JSC::AOT::ModuleID variant : JSC::AOT::importAttributeVariants(globalObject, specifier))
-                wait(variant);
+            for (JSC::AOT::ModuleID variant : otherFormsToMock(globalObject, specifier)) {
+                if (variant != *compiled)
+                    wait(variant);
+            }
         }
 #endif
         if (!mock->originalExports && !mock->originalCommonJSExports) {

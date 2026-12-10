@@ -1,7 +1,7 @@
 use bun_sema::atom::Atom;
 use bun_sema::bind::{FnOwner, Parent};
 use bun_sema::check::aot::FunctionRef;
-use bun_sema::hir::{CopiedFactory, ExprKind, FnId, PatKind, PropKey};
+use bun_sema::hir::{CopiedFactory, ExprId, ExprKind, FnId, PatKind, PropKey};
 
 use super::Callee;
 use crate::ir::{Edge, FunctionKey, StringId, ValueId};
@@ -32,6 +32,14 @@ impl FileLowering<'_, '_, '_, '_> {
             },
             _ => None,
         }
+    }
+
+    /// Such a closure passes the test for the factory, but has captured other variables than the copy would.
+    fn may_hold_closure_of_earlier_run(&self, callee: ExprId) -> bool {
+        let modules = self.inputs.modules;
+        let variable = self.symbol_named_by(self.hir.skip_type_assertions(callee));
+        (modules.has_instances(self.file) || modules.may_be_reevaluated(self.file))
+            && !variable.is_some_and(|it| self.bound.is_stable_binding(it))
     }
 
     fn key_of_factory(&self, factory: FnId) -> FunctionKey {
@@ -98,6 +106,9 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
                 self.file.find_callee_name(site.callee),
             );
             return self.emit_call_expression(call, callee, arguments, Tail::No);
+        }
+        if self.file.may_hold_closure_of_earlier_run(site.callee) {
+            return self.lower_expression(call);
         }
         let callee = self.lower_callee(site.callee, None, None);
         let arguments = self.lower_arguments(site.args);

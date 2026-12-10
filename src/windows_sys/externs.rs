@@ -1322,20 +1322,15 @@ pub mod ws2_32 {
         IS_STARTED.store(rc == 0, Ordering::Release);
     }
 
-    /// `WSAStartup` leaves loading a service provider to the first socket, which may belong to another thread.
+    /// Otherwise the first socket of the family loads its service provider, on whichever thread opens it.
     fn load_provider(family: c_int) {
         let flags = WSA_FLAG_OVERLAPPED | WSA_FLAG_NO_HANDLE_INHERIT;
-        let mut info = core::mem::MaybeUninit::<WSAPROTOCOL_INFOW>::uninit();
-        let mut len = size_of::<WSAPROTOCOL_INFOW>() as socklen_t;
-        // SAFETY: no protocol info is passed in, `info` is writable for `len` bytes, and the socket is closed once.
+        // SAFETY: no protocol info is passed in, and the socket is closed once.
         unsafe {
             let socket = WSASocketW(family, SOCK_STREAM, 0, core::ptr::null(), 0, flags);
-            if socket == INVALID_SOCKET {
-                return;
+            if socket != INVALID_SOCKET {
+                closesocket(socket);
             }
-            let value = info.as_mut_ptr().cast();
-            getsockopt(socket, SOL_SOCKET, SO_PROTOCOL_INFOW, value, &raw mut len);
-            closesocket(socket);
         }
     }
 

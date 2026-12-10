@@ -1,0 +1,109 @@
+import * as b from "../../codegen/bindgen-lib.ts";
+import { EventTarget } from "./EventTarget.bind.ts";
+
+export default b.module({ rustPath: "crate::webcore::worker_threads" });
+
+export const WorkerHeapStatistics = b.dictionary(
+  {
+    total_heap_size: b.f64,
+    total_heap_size_executable: b.f64,
+    total_physical_size: b.f64,
+    total_available_size: b.f64,
+    used_heap_size: b.f64,
+    heap_size_limit: b.f64,
+    malloced_memory: b.f64,
+    peak_malloced_memory: b.f64,
+    does_zap_garbage: b.bool,
+    number_of_native_contexts: b.f64,
+    number_of_detached_contexts: b.f64,
+    total_global_handles_size: b.f64,
+    used_global_handles_size: b.f64,
+    external_memory: b.f64,
+    total_allocated_bytes: b.f64,
+  },
+  { toJS: true },
+);
+export const ThreadCpuUsage = b.dictionary({ user: b.f64, system: b.f64 }, { toJS: true });
+export const MessageFromPort = b.dictionary({ message: b.any }, { toJS: true });
+
+const eventHandler = { getter: b.any, capability: "heap", throws: true, passThis: true, setter: true } as const;
+const js = { capability: "js", throws: true } as const;
+const request = { returns: b.any, ...js } as const;
+
+export const Worker = b.class({
+  rustPath: "crate::webcore::WorkerRef",
+  rustTarget: "crate::webcore::Worker",
+  extends: EventTarget,
+  webIDL: true,
+  thisValue: "this_value",
+  construct: {
+    // node:worker_threads passes its own object as the third argument.
+    args: { filename: b.any, options: b.any, rest: b.any.variadic },
+    requiredArguments: 1,
+    length: 1,
+    passStructure: "onDemand",
+    ...js,
+  },
+  proto: {
+    onerror: eventHandler,
+    onmessage: eventHandler,
+    onmessageerror: eventHandler,
+    postMessage: { args: { message: b.any, options: b.any }, requiredArguments: 1, length: 1, ...js },
+    ref: { rustName: "do_ref" },
+    terminate: {},
+    threadId: { getter: b.f64, configurable: false },
+    unref: { rustName: "do_unref" },
+    getHeapSnapshot: { args: { options: b.any }, length: 0, ...request },
+    getHeapStatistics: request,
+    startCpuProfileInternal: {
+      args: { intervalMicroseconds: b.u32, sampleLimit: b.u32 },
+      enumerable: false,
+      ...request,
+    },
+    stopCpuProfileInternal: { args: { id: b.u32 }, enumerable: false, ...request },
+    cpuUsageInternal: { enumerable: false, ...request },
+  },
+  calledFromCpp: {
+    /** A string, or `undefined`. */
+    name: { returns: b.any, capability: "heap" },
+    wasTerminated: { returns: b.bool },
+  },
+});
+
+const toParent = { args: { message: b.any, options: b.any }, length: 1, ...js } as const;
+/** That of the global object. */
+export const postMessage = b.fn(toParent);
+/** The same, whatever script has done to the global object. */
+export const postMessageToParent = b.fn({
+  ...toParent,
+  name: "postMessage",
+  rustPath: "crate::webcore::worker_threads::post_message",
+});
+
+/** What src/js/node/worker_threads.ts starts from. */
+export const binding = b.value({ returns: b.any, ...js });
+export const nodeWorkerConstructor = b.value({ returns: b.any, capability: "heap" });
+
+const inBinding = (name: string, options: Parameters<typeof b.fn>[0]) =>
+  b.fn({ export: `Bun__WorkerThreads__${name}`, feature: "Worker", capability: "heap", ...options });
+
+export const receiveMessageOnPort = inBinding("receiveMessageOnPort", {
+  args: { port: b.any.ifPassed },
+  returns: b.any,
+  throws: true,
+  checksTermination: true,
+});
+export const isMessagePortActive = inBinding("isMessagePortActive", {
+  args: { port: b.any },
+  returns: b.bool,
+  capability: "none",
+});
+export const markAsUntransferable = inBinding("markAsUntransferable", { args: { value: b.object.otherAsNull } });
+export const isMarkedAsUntransferable = inBinding("isMarkedAsUntransferable", {
+  args: { value: b.object.otherAsNull },
+  returns: b.bool,
+});
+export const markAsUncloneable = inBinding("markAsUncloneable", { args: { value: b.object.otherAsNull } });
+export const setEntryEvaluatedHook = inBinding("setEntryEvaluatedHook", { args: { hook: b.object.otherAsNull } });
+export const setParentPort = inBinding("setParentPort", { args: { port: b.any } });
+export const setStdioPorts = inBinding("setStdioPorts", { args: { ports: b.object.otherAsNull } });

@@ -1121,3 +1121,18 @@ for (const [topology, list] of Object.entries(cells))
         expect(Bun.deepEquals(got, want) ? got : { ...got, stderr }).toEqual(want);
       });
   });
+
+test("a worker that has exited refuses the requests of a disposed graph", async () => {
+  const worker: any = new Worker("data:text/javascript,");
+  await new Promise(resolve => worker.addEventListener("close", resolve));
+  const graph = new Bun.ModuleGraph();
+  const requests = graph.run(() => {
+    graph.dispose();
+    return [worker.getHeapStatistics(), worker.stopCpuProfileInternal(1)];
+  });
+  expect(requests.map(Bun.peek.status)).toEqual(["rejected", "rejected"]);
+  expect(await Promise.all(requests.map(request => request.catch((error: any) => error.code)))).toEqual([
+    "ERR_WORKER_NOT_RUNNING",
+    "ERR_WORKER_NOT_RUNNING",
+  ]);
+});

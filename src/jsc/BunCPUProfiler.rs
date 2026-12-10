@@ -39,12 +39,32 @@ unsafe extern "C" {
         out_json: Option<&mut BunString>,
         out_text: Option<&mut BunString>,
     );
+    safe fn Bun__startCPUProfileOfWorker(
+        vm: &VM,
+        interval_microseconds: u32,
+        sample_limit: u32,
+    ) -> u32;
+    safe fn Bun__stopCPUProfileOfWorker(vm: &VM, id: u32) -> BunString;
     /// Writes a +1 ref into `out`. Doesn't write to `out` if the VM has no sampling profiler.
     safe fn Bun__SamplingProfiler__report(vm: &VM, out: &mut BunString);
 }
 
 pub fn start_cpu_profiler(vm: &VM, interval_microseconds: u32) {
     Bun__startCPUProfiler(vm, interval_microseconds);
+}
+
+/// Returns its id, or 0 if there are too many.
+pub(crate) fn start_profile_of_worker(
+    vm: &VM,
+    interval_microseconds: u32,
+    sample_limit: u32,
+) -> u32 {
+    Bun__startCPUProfileOfWorker(vm, interval_microseconds, sample_limit)
+}
+
+/// Returns JSON, or an empty string if there is no such profile.
+pub(crate) fn stop_profile_of_worker(vm: &VM, id: u32) -> BunString {
+    Bun__stopCPUProfileOfWorker(vm, id)
 }
 
 /// Writes `vm`'s sampling profiler report into `directory` (absolute UTF-8), creating it if missing.

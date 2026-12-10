@@ -1022,6 +1022,18 @@ WTF::String stopCPUProfiler(JSC::VM& vm, uint32_t id)
 
 } // namespace Bun
 
+extern "C" uint32_t Bun__startCPUProfileOfWorker(JSC::VM* vm, uint32_t intervalMicroseconds, uint32_t sampleLimit)
+{
+    if (WebCore::clientData(*vm)->cpuProfiles.size() >= Bun::maximumSimultaneousCPUProfiles)
+        return 0;
+    return Bun::startCPUProfiler(*vm, intervalMicroseconds, sampleLimit);
+}
+
+extern "C" BunString Bun__stopCPUProfileOfWorker(JSC::VM* vm, uint32_t id)
+{
+    return Bun::toStringRef(Bun::stopCPUProfiler(*vm, id)).leak();
+}
+
 extern "C" void Bun__startCPUProfiler(JSC::VM* vm, uint32_t intervalMicroseconds)
 {
     JSC::JSLockHolder locker(*vm);

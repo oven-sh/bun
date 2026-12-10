@@ -386,6 +386,31 @@ it("deserialize rejects an object reference index outside the deserialized objec
   expect(exitCode).toBe(0);
 });
 
+describe.each([
+  ["fixed-length", () => new ArrayBuffer(16)],
+  ["resizable", () => new ArrayBuffer(16, { maxByteLength: 32 })],
+])("deserialize() of a view of a %s buffer", (_, createBuffer) => {
+  describe.each([Uint8Array, Int16Array, Float32Array, Float64Array, BigInt64Array])("%p", View => {
+    function read(byteOffset: number, byteLength: number) {
+      const bytes = Buffer.from(new Uint8Array(serialize(new View(createBuffer(), 8, 1))));
+      bytes.writeBigUInt64LE(BigInt(byteOffset), 6);
+      bytes.writeBigUInt64LE(BigInt(byteLength), 14);
+      return deserialize(bytes);
+    }
+
+    it("is the view if it fits", () => {
+      expect(read(8, 8)).toEqual(new View(8 / View.BYTES_PER_ELEMENT));
+    });
+
+    it.each([
+      [8, 32],
+      [40, 0],
+    ])("is null at offset %d with %d bytes", (byteOffset, byteLength) => {
+      expect(read(byteOffset, byteLength)).toBeNull();
+    });
+  });
+});
+
 it("deserialize rejects a typed array whose backing store is not an array buffer", async () => {
   // A serialized ArrayBufferView must be backed by an ArrayBuffer (or a
   // reference to one already in the object pool). A payload that nests

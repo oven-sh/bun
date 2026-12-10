@@ -117,13 +117,6 @@ export const bindingsChangingNothing: Readonly<Record<string, Binding>> = {
     taken: [0, 1],
     refused: [],
   },
-  "native:NewCppFunction:JSEventTargetNode.cpp:jsFunctionNodeEventsGetEventListeners": {
-    functions: 1,
-    sets: 252,
-    returned: 4,
-    taken: [0, 1],
-    refused: [],
-  },
   "native:NewCppFunction:NodeModuleModule.cpp:jsFunctionIsModuleResolveFilenameSlowPathEnabled": {
     functions: 1,
     sets: 192,

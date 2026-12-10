@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/node/worker_threads.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 abd4d24ac4f503a229bf956c2ab30da5909fd3a2715ac5f58b6769ae3ae715b4.
+// Written against that file with the SHA-256 ee0698bdd144b1eea038f414fec5445902244901fbeee2515d3d226db4ac3c37.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 declare const self: EventTarget & {
@@ -83,7 +83,7 @@ const {
   13: _MessagePort,
   14: MessageChannel,
   15: BroadcastChannel,
-} = $cpp("Worker.cpp", "createNodeWorkerThreadsBinding") as [
+} = $bindgen("Worker.bind.ts", "binding") as [
   unknown,
   number,
   (port: unknown) => unknown,
@@ -696,7 +696,7 @@ function fakeParentPort() {
     },
   });
 
-  const postMessage = $newCppFunction("Worker.cpp", "jsFunctionPostMessage", 1);
+  const postMessage = $bindgen("Worker.bind.ts", "postMessageToParent");
   Object.defineProperty(fake, "postMessage", {
     value(...args: [any, any]) {
       return postMessage.$apply(null, args);
@@ -987,7 +987,7 @@ class Worker extends EventEmitter {
         options = { ...options, shareEnv: undefined } as NodeWorkerOptions;
       }
       // Also the intrinsic constructor. Read here, so that importing this module is not starting a worker.
-      const WebWorker = $cpp("Worker.cpp", "createNodeWorkerConstructor") as WebWorkerConstructor;
+      const WebWorker = $bindgen("Worker.bind.ts", "nodeWorkerConstructor") as WebWorkerConstructor;
       this.#worker = new WebWorker(filename, options as Bun.WorkerOptions, this);
       // Create the readables eagerly so the worker's writev is ack'd even when
       // worker.stdout/stderr is never touched; only captured streams ref their

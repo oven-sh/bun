@@ -1811,7 +1811,7 @@ impl CodeHost for LoadHost<'_> {
                     web_assembly: parsed.web_assembly,
                     said_where_type_is_written: (is_refused_under_type && !is_named_as_code)
                         .then_some(said_of_text),
-                    refused: parsed.failure.is_some().then(|| DataRefusal {
+                    refused: parsed.failure.is_some().then_some(DataRefusal {
                         loader,
                         thrown_by_executable_at: parsed.failed_at,
                     }),

@@ -243,7 +243,7 @@ struct HttpResponseData : AsyncSocketData<SSL>, HttpParser {
     enum : uint8_t {
         /* The request body's reader is full: Bun.serve's high-water mark, node:http's req.pause(). */
         READ_PAUSE_BODY = 1,
-        /* Bun.serve: a read's worth of pipelined requests is parked behind the pending response. */
+        /* Bun.serve: requests are parked behind a response that has ended and still has bytes to send, or a read's worth of them behind the pending response. */
         READ_PAUSE_PARKED = 2,
         /* node:http: responses are backed up, so no further request is read (Node's flood prevention). */
         READ_PAUSE_FLOOD = 4,
@@ -331,9 +331,11 @@ struct HttpResponseData : AsyncSocketData<SSL>, HttpParser {
         parkedRequestBytes.append(std::span<const char>(data, length));
     }
 
-    /* Bytes that arrive while others are parked queue behind them. */
+    /* The response slot stays taken after the response has ended, while the socket's buffer holds bytes: a request that ran behind them
+     * would buffer its whole response there, and a close on its account would drop them. The cork buffer and the TLS layer are not counted.
+     * Bytes that arrive while others are parked queue behind them. */
     void updateParkAtNextBoundary() {
-        this->parkAtNextBoundary = (state & HTTP_RESPONSE_PENDING) || !parkedRequestBytes.isEmpty();
+        this->parkAtNextBoundary = (state & HTTP_RESPONSE_PENDING) || !parkedRequestBytes.isEmpty() || this->buffer.length() != 0;
     }
 
     /* node:http: requests that were dispatched and whose responses wait for the connection (JSNodeHTTPServerSocket::startResponse). */

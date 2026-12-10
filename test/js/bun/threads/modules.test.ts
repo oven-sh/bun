@@ -68,7 +68,7 @@ describe("a module is evaluated once", () => {
               const load = async i => (await ${load("./" + lib)}).value;
               Promise.all([...inParallel(load), load(0), load(1)]).then(values => print([[...new Set(values)], runs.lib, runs.dep]));`,
             [lib]: body,
-            "dep.ts": `ran("dep"); export function make(): object { return { made: true }; }`,
+            "dep.ts": `(globalThis as any).ran("dep"); export function make(): object { return { made: true }; }`,
           },
           [[{ made: true }], 1, 1],
         );

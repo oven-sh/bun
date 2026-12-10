@@ -51818,6 +51818,10 @@
     "default": 660,
     "asan": 1700
   },
+  "aot/a-require-after-a-reset-reads-nothing-of-the-earlier-run.test.ts": {
+    "default": 30000,
+    "asan": 120000
+  },
   "aot/absent-globals-with-a-proxy-above-the-global-object.test.ts": {
     "default": 2800,
     "asan": 11200

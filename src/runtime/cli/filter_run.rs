@@ -767,6 +767,7 @@ pub(crate) fn run_scripts_with_filter(
             store_root_fd: false,
         },
     )?;
+    RunCommand::tell_children_whether_node_is_bun(ctx, this_transpiler.env_mut());
 
     let selected = FilterArg::select_packages(
         &*ctx,
@@ -781,7 +782,7 @@ pub(crate) fn run_scripts_with_filter(
             continue;
         };
 
-        let run_in_bun = ctx.debug.run_in_bun;
+        let run_in_bun = ctx.debug.run_in_bun();
         let path_var: Vec<u8> =
             RunCommand::path_for_run(this_transpiler.env_mut(), path, None, path, run_in_bun)?;
 

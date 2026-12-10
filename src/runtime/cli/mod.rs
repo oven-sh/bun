@@ -1379,6 +1379,17 @@ pub(crate) mod command {
     #[cold]
     #[inline(never)]
     fn exec_run_as_node(uninit: UninitContext<'_>) -> CmdResult {
+        let first = bun::argv().get(1 + bun::bun_options_argc());
+        if first.is_some_and(|it| matches!(it.as_bytes(), b"-v" | b"--version")) {
+            let version = [
+                b"v",
+                bun::Environment::REPORTED_NODEJS_VERSION.as_bytes(),
+                b"\n",
+            ];
+            let _ = Output::writer().write_all(&version.concat());
+            Output::flush();
+            Global::exit(0);
+        }
         let ctx = init(Tag::RunAsNodeCommand, uninit)?;
         run_command::RunCommand::exec_as_if_node(ctx)
     }
@@ -1733,7 +1744,7 @@ pub(crate) mod command {
         let mut template_name_start: usize = 0;
         let mut positionals: [&[u8]; 2] = [b"", b""];
         let mut positional_i: usize = 0;
-        let mut dash_dash_bun = false;
+        let mut bun_or_node_flag = None;
         let mut print_help = false;
 
         if args.len() > 2 {
@@ -1751,7 +1762,9 @@ pub(crate) mod command {
                     }
                     if slice[0] == b'-' {
                         if slice == b"--bun" {
-                            dash_dash_bun = true;
+                            bun_or_node_flag = Some(bun_core::zstr!("--bun"));
+                        } else if slice == b"--node" {
+                            bun_or_node_flag = Some(bun_core::zstr!("--node"));
                         } else if slice == b"--help" || slice == b"-h" {
                             print_help = true;
                         }
@@ -1814,12 +1827,11 @@ To create a project with the official Next.js scaffolding tool, run
             && example_tag != ExampleTag::LocalFolder;
 
         if use_bunx {
-            let mut bunx_args: Vec<&ZStr> =
-                Vec::with_capacity(3 + args.len() - template_name_start + (dash_dash_bun as usize));
+            let mut bunx_args: Vec<&ZStr> = Vec::with_capacity(
+                3 + args.len() - template_name_start + usize::from(bun_or_node_flag.is_some()),
+            );
             bunx_args.push(bun_core::zstr!("bunx"));
-            if dash_dash_bun {
-                bunx_args.push(bun_core::zstr!("--bun"));
-            }
+            bunx_args.extend(bun_or_node_flag);
             bunx_args.extend(Global::ca_store_flag());
             // `add_create_prefix` returns an owned NUL-terminated buffer.
             // `bun create` is a one-shot CLI subcommand (ends in exec/exit), so
@@ -1955,7 +1967,8 @@ To create a project with the official Next.js scaffolding tool, run
 Execute an npm package executable (CLI), automatically installing into a global shared cache if not installed in node_modules.
 
 Flags:
-  <cyan>--bun<r>                  Force the command to run with Bun instead of Node.js
+  <cyan>--bun<r>                  Run the command with Bun (the default)
+  <cyan>--node<r>                 Run the command with Node.js instead of Bun
   <cyan>-p, --package <blue>\\<package\\><r>    Specify package to install when binary name differs from package name
   <cyan>--no-install<r>           Skip installation if package is not already installed
   <cyan>--cwd <blue>\\<path\\><r>            Set the working directory
@@ -1973,7 +1986,7 @@ Examples<d>:<r>
   <b><green>bunx<r> <blue>prisma<r> migrate<r>
   <b><green>bunx<r> <blue>prettier<r> foo.js<r>
   <b><green>bunx<r> <cyan>-p @angular/cli<r> <blue>ng<r> new my-app
-  <b><green>bunx<r> <cyan>--bun<r> <blue>vite<r> dev foo.js<r>
+  <b><green>bunx<r> <cyan>--node<r> <blue>vite<r> dev foo.js<r>
 "
                 );
                 Output::flush();

@@ -62,17 +62,17 @@ bunx my-cli --foo bar
 
 ## Shebangs
 
-By default, Bun respects shebangs. If an executable is marked with `#!/usr/bin/env node`, Bun spins up a `node` process to execute the file. To run the executable with Bun's runtime instead, pass the `--bun` flag.
+By default, `bunx` runs an executable that is marked with `#!/usr/bin/env node` with Bun's runtime. To run it with Node.js instead, pass the `--node` flag, or set [`run.bun`](/runtime/bunfig#run-bun-auto-alias-node-to-bun) to `false` in `bunfig.toml`.
 
 ```bash terminal icon="terminal"
-bunx --bun my-cli
+bunx --node my-cli
 ```
 
-The `--bun` flag must occur _before_ the executable name. `bunx` passes flags that appear _after_ the name through to the executable.
+The `--node` flag must occur _before_ the executable name. `bunx` passes flags that appear _after_ the name through to the executable.
 
 ```bash terminal icon="terminal"
-bunx --bun my-cli # good
-bunx my-cli --bun # bad
+bunx --node my-cli # good
+bunx my-cli --node # bad
 ```
 
 ## Package flag

@@ -244,7 +244,8 @@ Full documentation is available at <magenta>https://bun.com/docs/cli/run<r>
             b"",
             Some(&mut original_path),
             cwd,
-            ctx.debug.run_in_bun,
+            // Like the scripts of `bun install`: in Node.js if it is there.
+            ctx.debug.run_in_bun_choice() == Some(true),
         )?;
         env.map.put(b"PATH", &path)?;
         let use_system_shell = ctx.debug.use_system_shell;
@@ -1821,7 +1822,11 @@ impl RunCommand {
     pub(crate) fn bun_node_file_utf8() -> crate::Result<&'static ZStr> {
         #[cfg(not(windows))]
         {
-            Ok(bun_install::RunCommand::bun_node_dir())
+            static NODE: std::sync::OnceLock<bun_core::ZBox> = std::sync::OnceLock::new();
+            Ok(NODE.get_or_init(|| {
+                let dir = bun_install::RunCommand::bun_node_dir();
+                bun_core::ZBox::from_vec([dir.as_bytes(), b"/node"].concat())
+            }))
         }
         #[cfg(windows)]
         {
@@ -1888,6 +1893,15 @@ impl RunCommand {
         Ok(())
     }
 
+    /// So that a `bun run` in a script does as this one was told.
+    pub(crate) fn tell_children_whether_node_is_bun(ctx: &ContextData, env: &mut DotEnv::Loader) {
+        if let Some(it) = ctx.debug.run_in_bun_choice() {
+            env.map
+                .put(b"BUN_CONFIG_RUN_BUN", if it { b"1" } else { b"0" })
+                .unwrap_or_oom();
+        }
+    }
+
     /// Builds a new PATH with `node_modules/.bin` for each ancestor of `cwd`
     /// (plus `package_json_dir` and the bun-node shim dir) prepended, returns
     /// it as an owned buffer, and writes the original PATH out via
@@ -1899,6 +1913,8 @@ impl RunCommand {
         cwd: &[u8],
         force_using_bun: bool,
     ) -> crate::Result<Vec<u8>> {
+        bun_install::RunCommand::forget_node_shim(env_loader);
+
         // Snapshot PATH up front. The env
         // map owns `Box<[u8]>` values, so a borrow would dangle once the
         // caller (`configure_path_for_run`) overwrites PATH. Own a copy instead.
@@ -1911,8 +1927,16 @@ impl RunCommand {
         }
 
         let bun_node_exe = Self::bun_node_file_utf8()?;
-        let bun_node_dir_win =
-            bun_paths::dirname(bun_node_exe.as_bytes()).ok_or(crate::Error::FailedToGetTempPath)?;
+        let mut new_path: Vec<u8> = Vec::new();
+        let mut optional_bun_self_path: &[u8] = b"";
+        // It can fail, like where /tmp is read-only.
+        let force_using_bun = force_using_bun
+            && Self::create_fake_temporary_node_executable(
+                &mut new_path,
+                &mut optional_bun_self_path,
+            )
+            .is_ok()
+            && (!new_path.is_empty() || bun_install::PRETEND_TO_BE_NODE.load(Ordering::Relaxed));
         let found_node = env_loader
             .load_node_js_config(
                 bun_paths::fs::FileSystem::instance(),
@@ -1924,57 +1948,18 @@ impl RunCommand {
             )
             .unwrap_or(false);
 
-        let mut needs_to_force_bun = force_using_bun || !found_node;
-        let mut optional_bun_self_path: &[u8] = b"";
-
-        let mut new_path_len: usize = path.len() + 2;
-
-        if !package_json_dir.is_empty() {
-            new_path_len += package_json_dir.len() + 1;
-        }
-
-        for dir in paths::ancestors(cwd) {
-            new_path_len += dir.len() + b"/node_modules/.bin:".len();
-        }
-
-        if needs_to_force_bun {
-            new_path_len += bun_node_dir_win.len() + 1;
-        }
-
-        let mut new_path: Vec<u8> = Vec::with_capacity(new_path_len);
-
-        if needs_to_force_bun {
-            match Self::create_fake_temporary_node_executable(
+        if !force_using_bun && !found_node {
+            let _ = Self::create_fake_temporary_node_executable(
                 &mut new_path,
                 &mut optional_bun_self_path,
-            ) {
-                Ok(()) => {}
-                Err(crate::Error::Alloc(bun_alloc::AllocError)) => bun_core::out_of_memory(),
-                Err(other) => panic!(
-                    "unexpected error from createFakeTemporaryNodeExecutable: {}",
-                    other.name()
-                ),
-            }
-
-            if !force_using_bun {
-                let env_mut = &mut *env_loader;
-                env_mut
-                    .map
-                    .put(b"NODE", bun_node_exe.as_bytes())
-                    .unwrap_or_oom();
-                env_mut
-                    .map
-                    .put(b"npm_node_execpath", bun_node_exe.as_bytes())
-                    .unwrap_or_oom();
-                env_mut
-                    .map
-                    .put(b"npm_execpath", optional_bun_self_path)
-                    .unwrap_or_oom();
-            }
-
-            needs_to_force_bun = false;
+            );
+            let map = &mut env_loader.map;
+            map.put(b"NODE", bun_node_exe.as_bytes()).unwrap_or_oom();
+            map.put(b"npm_node_execpath", bun_node_exe.as_bytes())
+                .unwrap_or_oom();
+            map.put(b"npm_execpath", optional_bun_self_path)
+                .unwrap_or_oom();
         }
-        let _ = needs_to_force_bun;
 
         {
             if !package_json_dir.is_empty() {
@@ -2357,7 +2342,7 @@ impl RunCommand {
             std::ptr::from_ref::<Transpiler>(this_transpiler).cast(),
             ::core::mem::size_of::<Transpiler>(),
         );
-        let force_using_bun = ctx.debug.run_in_bun;
+        let force_using_bun = ctx.debug.run_in_bun();
         let mut original_path: Vec<u8> = Vec::new();
         Self::configure_path_for_run(
             root_dir_info,
@@ -2367,6 +2352,7 @@ impl RunCommand {
             force_using_bun,
         )?;
         let env_loader: &mut DotEnv::Loader = this_transpiler.env_mut();
+        Self::tell_children_whether_node_is_bun(ctx, env_loader);
         env_loader
             .map
             .put(b"npm_command", b"run-script")
@@ -3580,7 +3566,7 @@ impl BunXFastPath {
             metadata_file,
             base_path: path_to_use,
             arguments: &command_line,
-            force_use_bun: ctx.debug.run_in_bun,
+            force_use_bun: ctx.debug.run_in_bun(),
             direct_launch_with_bun_js: Self::direct_launch_callback,
             cli_context: ctx,
             environment: &env_block,

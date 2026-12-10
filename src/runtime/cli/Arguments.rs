@@ -398,7 +398,10 @@ const AUTO_OR_RUN_PARAMS: &[ParamType] = &[
         "-F, --filter <STR>...             Run a script in all workspace packages matching the pattern"
     ),
     parse_param!(
-        "-b, --bun                         Force a script or package to use Bun's runtime instead of Node.js (via symlinking node)"
+        "-b, --bun                         Run `node` in a script or package with Bun (the default)"
+    ),
+    parse_param!(
+        "--node                            Run `node` in a script or package with Node.js instead of Bun"
     ),
     parse_param!(
         "--no-orphans                      Exit when the parent process dies, and on exit kill every descendant."
@@ -464,6 +467,7 @@ pub(crate) const AUTO_REQUIREMENT_ROWS: &[RequirementRow] = {
         (Long(b"revision"), Nothing),
         (Long(b"filter"), Nothing),
         (Long(b"bun"), Nothing),
+        (Long(b"node"), Nothing),
         (Long(b"no-orphans"), Nothing),
         (Long(b"shell"), Nothing),
         (Long(b"workspaces"), Nothing),
@@ -2009,8 +2013,10 @@ pub(crate) fn parse(cmd: CommandTag, ctx: Context<'_>) -> crate::Result<api::Tra
         CommandTag::RunCommand | CommandTag::AutoCommand | CommandTag::BunxCommand
     ) {
         // "run.bun" in bunfig.toml
-        if args.flag(b"--bun") {
-            ctx.debug.run_in_bun = true;
+        if args.flag(b"--node") {
+            ctx.debug.run_in_bun_flag = Some(false);
+        } else if args.flag(b"--bun") {
+            ctx.debug.run_in_bun_flag = Some(true);
         }
     }
 
@@ -2729,7 +2735,7 @@ fn parse_build_command_options(
             );
 
             if opts.target.unwrap() == api::Target::Bun {
-                ctx.debug.run_in_bun = opts.target.unwrap() == api::Target::Bun;
+                ctx.debug.run_in_bun_flag = Some(true);
             } else {
                 if ctx.bundler_options.bytecode {
                     Output::err_generic(

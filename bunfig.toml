@@ -8,6 +8,10 @@
 root = "test"
 preload = "./test/preload.ts"
 
+[run]
+# The scripts and the tests that they run compare Bun with Node.js.
+bun = false
+
 [install]
 linker = "isolated"
 # The CI test runner points BUN_INSTALL_CACHE_DIR at a per-call tmpdir and

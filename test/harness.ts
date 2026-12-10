@@ -91,6 +91,8 @@ export const bunEnv: NodeJS.Dict<string> = {
   CI: "1",
   BUN_RUNTIME_TRANSPILER_CACHE_PATH: "0",
   BUN_FEATURE_FLAG_INTERNAL_FOR_TESTING: "1",
+  // What the `bun run` that started the tests was told is not for those that they start.
+  BUN_CONFIG_RUN_BUN: undefined,
   // The `bun install` "Slow filesystem detected" warning is timing-dependent
   // and flakes stderr assertions on slow CI filesystems.
   BUN_DISABLE_SLOW_FILESYSTEM_WARNING: "1",

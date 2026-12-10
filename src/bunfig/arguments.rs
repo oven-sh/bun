@@ -230,6 +230,40 @@ pub fn load_config(
     load_config_for_tool(cmd, user_config_path_, ctx, None)
 }
 
+/// Reads nothing but `run.bun` of the project's bunfig, for a command that reads no bunfig otherwise. A file that is wrong counts as none.
+pub fn load_run_bun(cmd: CommandTag, ctx: Context<'_>) {
+    let mut run_in_bun = None;
+    let read: &mut ToolReader<'_> = &mut |file| {
+        run_in_bun = (file.get(b"run"))
+            .and_then(|run| run.get(b"bun"))
+            .and_then(|bun| bun.as_bool());
+        Ok(())
+    };
+    let said = ctx.log.msgs.len();
+    let _ = load_bunfig(
+        cmd,
+        ConfigFile::Project,
+        bun_core::zstr!("bunfig.toml"),
+        ctx,
+        Some(read),
+        Counts::OnlyForTheTool,
+    );
+    forget_messages(ctx.log, said);
+    ctx.debug.run_in_bun_config = run_in_bun;
+}
+
+fn forget_messages(log: &bun_ast::Log, from: usize) {
+    log.msgs.with_taken(|msgs| {
+        for it in msgs.drain(from..) {
+            match it.kind {
+                bun_ast::Kind::Err => log.errors.update(|n| n - 1),
+                bun_ast::Kind::Warn => log.warnings.update(|n| n - 1),
+                _ => {}
+            }
+        }
+    });
+}
+
 /// As [`load_config`], for `bun lint` and `bun fmt`: `tool` is called with the file, if there is one.
 pub fn load_config_for_tool(
     cmd: CommandTag,
@@ -369,16 +403,7 @@ pub fn load_config_above_for_tool(
             if !is_optional {
                 report_bunfig_load_failure_as(cmd, ctx.log, err, Some(&shown));
             }
-            let log = ctx.log;
-            log.msgs.with_taken(|msgs| {
-                for it in msgs.drain(said..) {
-                    match it.kind {
-                        bun_ast::Kind::Err => log.errors.update(|n| n - 1),
-                        bun_ast::Kind::Warn => log.warnings.update(|n| n - 1),
-                        _ => {}
-                    }
-                }
-            });
+            forget_messages(ctx.log, said);
             return None;
         }
         if above == Above::Unwanted {

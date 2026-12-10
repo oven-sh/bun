@@ -476,7 +476,8 @@ complete -c bun -n "__fish_seen_subcommand_from publish" -l "registry" -r -d "Us
 complete -c bun -n "__fish_seen_subcommand_from publish" -l "silent" -d "Don't log anything" -f
 complete -c bun -n "__fish_seen_subcommand_from publish" -l "verbose" -d "Excessively verbose logging" -f
 complete -c bun -n "__fish_seen_subcommand_from publish" -l "cwd" -r -d "Set a specific cwd"
-complete -c bun -n "__fish_seen_subcommand_from x" -l "bun" -d "Force the command to run with Bun instead of Node.js" -f
+complete -c bun -n "__fish_seen_subcommand_from x" -l "bun" -d "Run the command with Bun (the default)" -f
+complete -c bun -n "__fish_seen_subcommand_from x" -l "node" -d "Run the command with Node.js instead of Bun" -f
 complete -c bun -n "__fish_seen_subcommand_from x" -s "p" -l "package" -r -d "Package to install when the binary name differs from the package name" -f
 complete -c bun -n "__fish_seen_subcommand_from x" -l "no-install" -d "Skip installation if the package is not already installed" -f
 complete -c bun -n "__fish_seen_subcommand_from x" -l "cwd" -r -d "Set the working directory"

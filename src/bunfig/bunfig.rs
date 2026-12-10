@@ -1005,7 +1005,7 @@ impl Parser<'_, '_> {
 
                 if let Some(bun_flag) = run_expr.get(b"bun") {
                     if let Some(value) = bun_flag.as_bool() {
-                        self.ctx.debug.run_in_bun = value;
+                        self.ctx.debug.run_in_bun_config = Some(value);
                     } else {
                         self.add_error(bun_flag.loc, b"Expected boolean")?;
                     }

@@ -47,15 +47,15 @@ bun create nuxt@latest my-nuxt-app
 
 ---
 
-To start the dev server, run `bun --bun run dev` from the project root. This executes the `nuxt dev` command defined in the `"dev"` script in `package.json`.
+To start the dev server, run `bun run dev` from the project root. This executes the `nuxt dev` command defined in the `"dev"` script in `package.json`.
 
 <Note>
-  The `nuxt` CLI uses Node.js by default; passing the `--bun` flag forces the dev server to use the Bun runtime instead.
+  The dev server runs with Bun. To use Node.js instead, pass the `--node` flag.
 </Note>
 
 ```sh terminal icon="terminal"
 cd my-nuxt-app
-bun --bun run dev
+bun run dev
 ```
 
 ```txt

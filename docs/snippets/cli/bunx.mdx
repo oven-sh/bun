@@ -9,8 +9,11 @@ Execute an npm package executable (CLI). If the package isn't installed in `node
 ### Flags
 
 <ParamField path="--bun" type="boolean">
-  Force the command to run with Bun instead of Node.js, even if the executable contains a Node shebang (`#!/usr/bin/env
-  node`)
+  Run the command with Bun, even if the executable contains a Node shebang (`#!/usr/bin/env node`). This is the default
+</ParamField>
+
+<ParamField path="--node" type="boolean">
+  Run the command with Node.js instead of Bun
 </ParamField>
 
 <ParamField path="-p, --package" type="string">
@@ -72,6 +75,6 @@ bunx uglify-js@3.14.0 app.js
 # Use --package when binary name differs from package name
 bunx -p @angular/cli ng new my-app
 
-# Force running with Bun instead of Node.js, even if the executable contains a Node shebang
-bunx --bun vite dev foo.js
+# Run with Node.js instead of Bun
+bunx --node vite dev foo.js
 ```

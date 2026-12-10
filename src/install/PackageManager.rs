@@ -1171,6 +1171,10 @@ fn configure_env_for_scripts_run(this: &mut PackageManager) -> Result<(), Error>
     }
 
     {
+        // In a script, `node` is Bun by default. Lifecycle scripts need Node.js, unless something asks for Bun.
+        if bun_core::env_var::BUN_CONFIG_RUN_BUN.get() != Some(true) {
+            RunCommand::forget_node_shim(this.env_mut());
+        }
         if let Some(node_path) = this.env_mut().get_node_path(paths_fs) {
             let _ = this.env_mut().load_node_js_config(paths_fs, &node_path)?;
         } else {

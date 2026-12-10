@@ -244,7 +244,10 @@ pub struct DebugOptions {
     pub watch_flag: bool,
     pub global_cache: GlobalCache,
     pub offline_mode_setting: Option<OfflineMode>,
-    pub run_in_bun: bool,
+    /// `--bun` or `--node`
+    pub run_in_bun_flag: Option<bool>,
+    /// `run.bun` of a bunfig
+    pub run_in_bun_config: Option<bool>,
     pub loaded_bunfig: bool,
     /// Disables using bun.shell.Interpreter for `bun run`, instead spawning cmd.exe
     pub use_system_shell: bool,
@@ -256,6 +259,19 @@ pub struct DebugOptions {
 
     pub test_directory: Box<[u8]>,
     pub output_file: Box<[u8]>,
+}
+
+impl DebugOptions {
+    /// Whether `node` is Bun in scripts and packages, if something says so: what an outer `bun run` was told comes ahead of the bunfig here.
+    pub fn run_in_bun_choice(&self) -> Option<bool> {
+        (self.run_in_bun_flag)
+            .or_else(|| bun_core::env_var::BUN_CONFIG_RUN_BUN.get())
+            .or(self.run_in_bun_config)
+    }
+
+    pub fn run_in_bun(&self) -> bool {
+        self.run_in_bun_choice().unwrap_or(true)
+    }
 }
 
 impl Default for DebugOptions {
@@ -270,7 +286,8 @@ impl Default for DebugOptions {
             watch_flag: false,
             global_cache: GlobalCache::auto,
             offline_mode_setting: None,
-            run_in_bun: false,
+            run_in_bun_flag: None,
+            run_in_bun_config: None,
             loaded_bunfig: false,
             use_system_shell: !cfg!(windows),
             macros: MacroOptions::Unspecified,

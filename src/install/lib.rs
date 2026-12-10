@@ -485,6 +485,51 @@ impl RunCommand {
         .as_deref()
     }
 
+    /// Undoes what an outer `bun run` did to the environment for `node` to be Bun.
+    pub fn forget_node_shim(env: &mut bun_dotenv::Loader) {
+        // That dir is the only one that has this `node`.
+        if PRETEND_TO_BE_NODE.load(core::sync::atomic::Ordering::Relaxed) {
+            return;
+        }
+        #[cfg(not(windows))]
+        let dir: &[u8] = Self::bun_node_dir().as_bytes();
+        #[cfg(windows)]
+        let Some(dir) = Self::windows_node_shim_dir() else {
+            return;
+        };
+        #[cfg(windows)]
+        let dir = {
+            let mut utf8 = Vec::new();
+            bun_core::strings::to_utf8_append_to_list(&mut utf8, &dir);
+            utf8
+        };
+        #[cfg(windows)]
+        let dir: &[u8] = &dir;
+
+        let is_shim = |path: &[u8]| bun_paths::without_trailing_sep(path) == dir;
+        for name in [&b"NODE"[..], b"npm_node_execpath"] {
+            if env
+                .get(name)
+                .and_then(bun_paths::dirname)
+                .is_some_and(is_shim)
+            {
+                env.map.remove(name);
+            }
+        }
+        let Some(path) = env.get(b"PATH") else {
+            return;
+        };
+        let dirs = || path.split(|&c| c == bun_paths::DELIMITER);
+        if dirs().any(is_shim) {
+            let delimiter = [bun_paths::DELIMITER];
+            let path = dirs()
+                .filter(|it| !is_shim(it))
+                .collect::<Vec<_>>()
+                .join(&delimiter[..]);
+            bun_core::handle_oom(env.map.put(b"PATH", &path));
+        }
+    }
+
     /// Symlinks/hardlinks the running bun binary as
     /// `node` + `bun` inside a temp dir and prepends that dir to `path`.
     ///
@@ -574,31 +619,30 @@ impl RunCommand {
             }
 
             for dest in &links {
-                let mut replaced = false;
-                loop {
-                    match bun_sys::symlink(argv0_z, dest) {
-                        Ok(()) => break,
-                        Err(e) if e.get_errno() == bun_sys::E::EEXIST => {
-                            // The dir is keyed only on the uid and GIT_SHA_SHORT, so two
-                            // different binaries built at the same commit (e.g.
-                            // side-by-side local builds being benchmarked)
-                            // collide here. Blindly reusing the existing link
-                            // would make every `--bun` child of the SECOND
-                            // binary silently exec the FIRST. Verify the target
-                            // before reusing; replace it once if stale.
-                            // Never remove a matching link: concurrent runs' scripts exec it.
-                            let mut buf = bun_paths::path_buffer_pool::get();
-                            let matches = bun_sys::readlink(dest, &mut buf)
-                                .map(|n| &buf[..n] == argv0_z.as_bytes())
-                                .unwrap_or(false);
-                            if matches || replaced {
-                                break;
-                            }
-                            let _ = bun_sys::unlink(dest);
-                            replaced = true;
-                        }
-                        Err(_) => return Ok(()),
-                    }
+                match bun_sys::symlink(argv0_z, dest) {
+                    Ok(()) => continue,
+                    Err(e) if e.get_errno() == bun_sys::E::EEXIST => {}
+                    Err(_) => return Ok(()),
+                }
+                // The dir is keyed only on the uid and GIT_SHA_SHORT, so two
+                // different binaries built at the same commit (e.g.
+                // side-by-side local builds being benchmarked)
+                // collide here. Blindly reusing the existing link
+                // would make every `--bun` child of the SECOND
+                // binary silently exec the FIRST. Verify the target
+                // before reusing.
+                let mut buf = bun_paths::path_buffer_pool::get();
+                let matches = bun_sys::readlink(dest, &mut buf)
+                    .is_ok_and(|n| &buf[..n] == argv0_z.as_bytes());
+                if matches {
+                    continue;
+                }
+                // Replaced in one step, because the scripts of concurrent runs exec it.
+                let name = format!(".{}", std::process::id());
+                let new = bun_core::ZBox::from_vec([dest.as_bytes(), name.as_bytes()].concat());
+                let _ = bun_sys::unlink(&new);
+                if bun_sys::symlink(argv0_z, &new).is_ok() && bun_sys::rename(&new, dest).is_err() {
+                    let _ = bun_sys::unlink(&new);
                 }
             }
 

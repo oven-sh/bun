@@ -205,7 +205,9 @@ impl Options {
                 } else if positional == b"--silent" {
                     opts.silent_install = true;
                 } else if positional == b"--bun" || positional == b"-b" {
-                    ctx.debug.run_in_bun = true;
+                    ctx.debug.run_in_bun_flag = Some(true);
+                } else if positional == b"--node" {
+                    ctx.debug.run_in_bun_flag = Some(false);
                 } else if matches!(
                     positional,
                     // The others are npm's names for it.
@@ -860,6 +862,7 @@ impl BunxCommand {
         ctx.args.silent = true;
 
         let opts = Options::parse(ctx, argv)?;
+        bun_bunfig::arguments::load_run_bun(Command::Tag::BunxCommand, ctx);
 
         let mut requests_buf = update_request::Array::with_capacity(64);
         let update_requests = UpdateRequest::parse(
@@ -918,7 +921,7 @@ impl BunxCommand {
             },
         )?;
 
-        let force_using_bun = ctx.debug.run_in_bun;
+        let force_using_bun = ctx.debug.run_in_bun();
         Run::configure_path_for_run(
             root_dir_info,
             this_transpiler,
@@ -927,6 +930,7 @@ impl BunxCommand {
             force_using_bun,
         )?;
         let env_loader = this_transpiler.env_mut();
+        Run::tell_children_whether_node_is_bun(ctx, env_loader);
         env_loader
             .map
             .put(b"npm_command", b"exec")

@@ -1316,34 +1316,36 @@ shell = "bun"
 
 ### `run.bun` - auto alias `node` to `bun`
 
-When `true`, Bun prepends `$PATH` with a `node` symlink that points to the `bun` binary for all scripts or executables invoked by `bun run` or `bun`.
+By default, Bun prepends `$PATH` with a `node` symlink that points to the `bun` binary for all scripts or executables invoked by `bun run`, `bun` or `bunx`.
 
 A script that runs `node` runs `bun` instead, with no changes to the script. This works recursively, so a script that runs another script that runs `node` also runs `bun`. The alias also applies to shebangs that point to `node`.
 
-By default, this is enabled if `node` is not already in your `$PATH`.
+The lifecycle scripts of `bun install`, `bun publish` and `bun pm` run with Node.js if `node` is in your `$PATH`, unless you set this to `true` or pass `--bun`.
+
+To run scripts and executables with Node.js, set it to `false`:
 
 ```toml title="bunfig.toml" icon="settings"
 [run]
-# equivalent to `bun --bun` for all `bun run` commands
-bun = true
+# equivalent to `bun --node` for all `bun run` commands
+bun = false
 ```
 
 You can test this by running:
 
 ```sh
-bun --bun which node # /path/to/bun
-bun which node # /path/to/node
+bun which node # /path/to/bun
+bun --node which node # /path/to/node
 ```
 
-This option is equivalent to prefixing all `bun run` commands with `--bun`:
+Setting it to `false` is equivalent to passing `--node` to all `bun run` commands:
 
 ```sh
-bun --bun run dev
-bun --bun dev
-bun run --bun dev
+bun --node run dev
+bun --node dev
+bun run --node dev
 ```
 
-Set to `false` to disable the `node` symlink.
+If there is no `node` in your `$PATH`, Bun adds the symlink anyway.
 
 ### `run.silent` - suppress reporting the command being run
 

@@ -716,6 +716,7 @@ pub(crate) fn run(ctx: &mut Command::ContextData) -> Result<core::convert::Infal
             store_root_fd: false,
         },
     )?;
+    RunCommand::tell_children_whether_node_is_bun(ctx, this_transpiler.env_mut());
     let cwd: &[u8] = bun_resolver::fs::FileSystem::get().top_level_dir();
 
     // SAFETY: transpiler.env is a process-lifetime *mut Loader set in init.
@@ -771,7 +772,7 @@ pub(crate) fn run(ctx: &mut Command::ContextData) -> Result<core::convert::Infal
                     .unwrap_or_oom();
             }
 
-            let run_in_bun = ctx.debug.run_in_bun;
+            let run_in_bun = ctx.debug.run_in_bun();
             let pkg_path_env = RunCommand::path_for_run(
                 this_transpiler.env_mut(),
                 &package.dir,
@@ -851,7 +852,7 @@ pub(crate) fn run(ctx: &mut Command::ContextData) -> Result<core::convert::Infal
         }
     } else {
         // Single-package mode: use the root package.json
-        let run_in_bun = ctx.debug.run_in_bun;
+        let run_in_bun = ctx.debug.run_in_bun();
         let path_env =
             RunCommand::path_for_run(this_transpiler.env_mut(), b"", None, cwd, run_in_bun)?;
 

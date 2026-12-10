@@ -203,16 +203,16 @@ Packed size: 117.50KB
 
 ## Shebang
 
-If the package references `node` in the `#!/usr/bin/env node` shebang, `bun run` respects it by default and uses the system's `node` executable. To force it to use Bun instead, pass `--bun` to `bun run`.
+If the package references `node` in the `#!/usr/bin/env node` shebang, `bun run` runs it with Bun by default. To use the system's `node` executable instead, pass `--node` to `bun run`.
 
-When you pass `--bun`, Bun creates a symlink to the locally-installed Bun executable named `"node"` in a temporary directory and adds it to your `PATH` for the duration of the script.
+Without `--node`, Bun creates a symlink to the locally-installed Bun executable named `"node"` in a temporary directory and adds it to your `PATH` for the duration of the script.
 
 ```sh terminal icon="terminal"
-# Force using Bun's runtime instead of node
-bun --bun my-script
+# Use Node.js instead of Bun's runtime
+bun --node my-script
 
 # This also works:
-bun run --bun my-script
+bun run --node my-script
 ```
 
 ---

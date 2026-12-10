@@ -55,7 +55,12 @@ bun run <file or script>
 ### Runtime &amp; Process Control
 
 <ParamField path="--bun" type="boolean">
-  Force a script or package to use Bun's runtime instead of Node.js (via symlinking node). Alias: <code>-b</code>
+  Run <code>node</code> in a script or package with Bun (via symlinking node). This is the default. Alias:{" "}
+  <code>-b</code>
+</ParamField>
+
+<ParamField path="--node" type="boolean">
+  Run <code>node</code> in a script or package with Node.js instead of Bun
 </ParamField>
 
 <ParamField path="--shell" type="string">

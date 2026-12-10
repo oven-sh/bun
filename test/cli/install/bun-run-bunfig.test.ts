@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
-import { realpathSync } from "fs";
-import { bunEnv, bunExe, isWindows, tempDir, toTOMLString } from "harness";
+import { existsSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from "fs";
+import { bunEnv, bunExe, isWindows, nodeExe, tempDir, toTOMLString } from "harness";
 import { join as pathJoin } from "node:path";
 
 describe.each(["bun run", "bun"])(`%s`, cmd => {
@@ -138,7 +138,7 @@ describe.each(["bun run", "bun"])(`%s`, cmd => {
 
     const bunfig = toTOMLString({
       run: {
-        bun: true,
+        bun: false,
       },
     });
 
@@ -165,11 +165,7 @@ describe.each(["bun run", "bun"])(`%s`, cmd => {
     });
     const nodeBin = result.stdout.toString().trim();
 
-    if (isWindows) {
-      expect(realpathSync(nodeBin)).toContain("\\bun-node-");
-    } else {
-      expect(realpathSync(nodeBin)).toBe(realpathSync(execPath));
-    }
+    expect(realpathSync(nodeBin)).toBe(realpathSync(node));
   });
 
   test("NOT autoload local bunfig.toml (sub cwd)", async () => {
@@ -177,7 +173,7 @@ describe.each(["bun run", "bun"])(`%s`, cmd => {
 
     const bunfig = toTOMLString({
       run: {
-        bun: true,
+        bun: false,
       },
     });
 
@@ -205,7 +201,11 @@ describe.each(["bun run", "bun"])(`%s`, cmd => {
     });
     const nodeBin = result.stdout.toString().trim();
 
-    expect(realpathSync(nodeBin)).toBe(realpathSync(node));
+    if (isWindows) {
+      expect(realpathSync(nodeBin)).toContain("\\bun-node-");
+    } else {
+      expect(realpathSync(nodeBin)).toBe(realpathSync(execPath));
+    }
     expect(result.success).toBeTrue();
   });
 
@@ -214,7 +214,7 @@ describe.each(["bun run", "bun"])(`%s`, cmd => {
 
     const bunfig = toTOMLString({
       run: {
-        bun: true,
+        bun: false,
       },
     });
 
@@ -244,7 +244,123 @@ describe.each(["bun run", "bun"])(`%s`, cmd => {
     });
     const nodeBin = result.stdout.toString().trim();
 
-    expect(realpathSync(nodeBin)).toBe(realpathSync(node));
+    if (isWindows) {
+      expect(realpathSync(nodeBin)).toContain("\\bun-node-");
+    } else {
+      expect(realpathSync(nodeBin)).toBe(realpathSync(execPath));
+    }
     expect(result.success).toBeTrue();
+  });
+});
+
+describe.skipIf(!nodeExe()).concurrent("`node` in scripts and packages", () => {
+  const bun = bunExe().replaceAll("\\", "/");
+  const files = {
+    "package.json": JSON.stringify({
+      name: "root",
+      version: "1.0.0",
+      workspaces: ["packages/*"],
+      scripts: {
+        node: "node print.js",
+        nested: `${bun} run --silent node`,
+        "in-package": `cd packages/a && ${bun} run --silent node`,
+        "run-install": `${bun} install --silent`,
+        prepack: "node print.js",
+      },
+    }),
+    "print.js": `console.log(process.versions.bun ? "bun" : "node");`,
+    // Writes to a file, because `bun install` shows the output of a script only if it fails.
+    "write.js": `require("fs").writeFileSync(__dirname + "/out.txt", process.versions.bun ? "bun" : "node");`,
+    "packages/a/package.json": JSON.stringify({
+      name: "a",
+      scripts: { node: "node ../../print.js", postinstall: "node ../../write.js" },
+    }),
+  };
+
+  async function run(cmd: string[], { bunfig, env }: { bunfig?: string; env?: Record<string, string> } = {}) {
+    using dir = tempDir("run-node", { ...files, ...(bunfig && { "bunfig.toml": bunfig }) });
+    const bins = pathJoin(String(dir), "node_modules", ".bin");
+    mkdirSync(bins, { recursive: true });
+    const bin = `#!/usr/bin/env node\nrequire("../../print.js");\n`;
+    writeFileSync(pathJoin(bins, "print-runtime"), bin, { mode: 0o755 });
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), ...cmd],
+      env: { ...bunEnv, ...env },
+      cwd: String(dir),
+      stdin: "ignore",
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    const out = pathJoin(String(dir), "out.txt");
+    const lines = stdout.trim().split(/\r?\n/);
+    return {
+      last: lines.at(-1),
+      lines,
+      stderr,
+      exitCode,
+      postinstall: existsSync(out) ? readFileSync(out, "utf8") : undefined,
+    };
+  }
+
+  const off = "[run]\nbun = false\n";
+
+  test.each<[string[], string, Parameters<typeof run>[1]?]>([
+    [["run", "--silent", "node"], "bun"],
+    [["run", "--silent", "--bun", "node"], "bun"],
+    [["run", "--silent", "--node", "node"], "node"],
+    [["--node", "run", "--silent", "node"], "node"],
+    [["run", "--silent", "nested"], "bun"],
+    [["run", "--silent", "--node", "nested"], "node"],
+    [["run", "--silent", "in-package"], "bun"],
+    [["run", "--silent", "--node", "in-package"], "node"],
+    [["run", "--silent", "node"], "node", { bunfig: off }],
+    [["run", "--silent", "in-package"], "node", { bunfig: off }],
+    [["run", "--silent", "--bun", "node"], "bun", { bunfig: off }],
+    [["run", "--silent", "--bun", "in-package"], "bun", { bunfig: off }],
+    [["run", "--silent", "node"], "node", { env: { BUN_CONFIG_RUN_BUN: "0" } }],
+  ])("bun %j runs in %s", async (cmd, runtime, ...[options]) => {
+    const { last, exitCode } = await run(cmd, options);
+    expect({ last, exitCode }).toEqual({ last: runtime, exitCode: 0 });
+  });
+
+  test.each<[string[], string, Parameters<typeof run>[1]?]>([
+    [["run", "--filter", "a", "node"], "bun"],
+    [["run", "--node", "--filter", "a", "node"], "node"],
+    [["run", "--filter", "a", "node"], "node", { bunfig: off }],
+    [["run", "--parallel", "node"], "bun"],
+    [["run", "--node", "--parallel", "node"], "node"],
+  ])("bun %j runs in %s", async (cmd, runtime, ...[options]) => {
+    const { lines, exitCode } = await run(cmd, options);
+    expect(lines).toContainEqual(expect.stringMatching(new RegExp(`(:|\\|) ${runtime}$`)));
+    expect(exitCode).toBe(0);
+  });
+
+  test.skipIf(isWindows).each<[string[], string, Parameters<typeof run>[1]?]>([
+    [["run", "print-runtime"], "bun"],
+    [["run", "--node", "print-runtime"], "node"],
+    [["run", "print-runtime"], "node", { bunfig: off }],
+    [["x", "print-runtime"], "bun"],
+    [["x", "--node", "print-runtime"], "node"],
+    [["x", "--bun", "print-runtime"], "bun", { bunfig: off }],
+    [["x", "print-runtime"], "node", { bunfig: off }],
+  ])("bun %j runs a bin with a node shebang in %s", async (cmd, runtime, ...[options]) => {
+    const { last, exitCode } = await run(cmd, options);
+    expect({ last, exitCode }).toEqual({ last: runtime, exitCode: 0 });
+  });
+
+  test.each<[string[], string, Parameters<typeof run>[1]?]>([
+    [["install"], "node"],
+    [["run", "run-install"], "node"],
+    [["run", "--bun", "run-install"], "bun"],
+  ])("the lifecycle scripts of bun %j run in %s", async (cmd, runtime, ...[options]) => {
+    const { postinstall, exitCode } = await run(cmd, options);
+    expect({ postinstall, exitCode }).toEqual({ postinstall: runtime, exitCode: 0 });
+  });
+
+  test("the lifecycle scripts of bun pm pack run in node", async () => {
+    const { lines, exitCode } = await run(["pm", "pack", "--dry-run"]);
+    expect(lines).toContain("node");
+    expect(exitCode).toBe(0);
   });
 });

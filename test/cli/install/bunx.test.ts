@@ -3448,9 +3448,11 @@ describe("flags", () => {
       addLocalBin(box.cwd, "local-tool", `console.log("local", ...process.argv.slice(2));`);
       symlinkSync(bunExe(), join(box.dir, "bunx"));
 
+      // The tool runs in Bun too.
+      await Bun.write(join(box.cwd, "preloaded.ts"), `console.log("preloaded");`);
       const env = { ...box.env, BUN_OPTIONS: "--smol --preload ./preloaded.ts" };
       expect(await box.run(["local-tool", "--nope"], { env, bunx: [join(box.dir, "bunx")] })).toEqual({
-        stdout: "local --nope\n",
+        stdout: "preloaded\nlocal --nope\n",
         stderr: "",
         exitCode: 0,
         requests: [],

@@ -6,6 +6,8 @@ use crate::builtins::names::BuiltinNames;
 use crate::builtins::table::{
     self, BuiltinId, BuiltinName, Intrinsic, MemberLookup, Mutability, Platforms, RuntimeModule,
 };
+use bun_ast::Loader;
+use bun_code_coverage::find_places;
 use bun_sema::atom::{Atom, Interner};
 use bun_sema::bind::{BindOptions, Bound, Decl, RuntimeBindOptions};
 use bun_sema::file_analysis::{FileInputs, analyze_file};
@@ -16,7 +18,7 @@ use bun_sema::hir::{self, ExprId, PatKind};
 use bun_sema::import_sites::{ImportSiteKind, ImportSpecifier, JsxMode};
 use bun_sema::module_format::DeclaredModuleType;
 use bun_sema::session::{Arena, Session};
-use bun_sema_parser::{CompileParseOptions, parse_for_compile};
+use bun_sema_parser::{CompileParseOptions, parse_counted_for_compile};
 use core::ops::Range;
 use std::borrow::Cow;
 
@@ -74,6 +76,7 @@ struct Setup {
     platform: Platforms,
     replaced: &'static [u32],
     runs_tests: bool,
+    is_covered: bool,
     is_text_asked: bool,
 }
 
@@ -86,6 +89,7 @@ const PROGRAM: Setup = Setup {
     platform: Platforms::LINUX,
     replaced: &[],
     runs_tests: false,
+    is_covered: false,
     is_text_asked: true,
 };
 const SCRIPT: Setup = Setup {
@@ -228,8 +232,10 @@ fn with_parts<R>(
         accepts_legacy_octal: false,
         ignores_pure_comments: false,
     };
-    let mut hir = parse_for_compile(arena, &parse_options, source.as_bytes(), &atoms);
-    hir.text = Cow::Borrowed(source.as_bytes());
+    let text = source.as_bytes();
+    let mut places = (setup.is_covered.then(|| find_places(Loader::Ts, text))).flatten();
+    let mut hir = parse_counted_for_compile(arena, &parse_options, text, &atoms, &mut places);
+    hir.text = Cow::Borrowed(text);
     let fold = create_fold_inputs(setup, &atoms, arena);
     let jsx_factory_root = setup.jsx_factory_root;
     let bind_options = BindOptions {

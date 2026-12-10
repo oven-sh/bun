@@ -391,10 +391,10 @@ impl Resolver<'_, '_> {
     }
 
     /// Unlike may_read_this(), false for a value whose function is not written in this file.
-    pub(super) fn is_function_reading_this(&self, value: ExprId) -> bool {
+    pub(super) fn is_function_reading_this(&self, mut value: ExprId) -> bool {
         let (hir, bound) = (self.input.hir, self.input.bound);
-        let mut value = hir.skip_type_assertions(value);
         for _ in 0..=MOST_VARIABLES_FOLLOWED {
+            value = hir.skip_type_assertions(hir.without_counters(value));
             match hir[value].kind {
                 ExprKind::Fn(function) => {
                     return hir[function].kind != FnKind::Arrow && self.reads_this(function);
@@ -409,7 +409,7 @@ impl Resolver<'_, '_> {
                 [Decl::Fn(function)] => return self.reads_this(function),
                 [Decl::Var(pattern)] => match bound.pat_parent[pattern.idx()] {
                     PatParent::Var(declaration) if hir[declaration].init.is_some() => {
-                        value = hir.skip_type_assertions(hir[declaration].init);
+                        value = hir[declaration].init;
                     }
                     _ => return false,
                 },

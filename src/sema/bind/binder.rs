@@ -1507,7 +1507,8 @@ impl<'f, 's> Binder<'f, 's> {
                     op: BinOp::And | BinOp::Or | BinOp::Nullish,
                     ..
                 } => return true,
-                _ => return false,
+                // `counted` handles the conditions.
+                _ => return self.f.without_counters(e) != e,
             }
         }
     }
@@ -1529,10 +1530,18 @@ impl<'f, 's> Binder<'f, 's> {
             self.expr(e, parent);
         }
         (self.true_target, self.false_target) = saved;
-        let e = self.f.without_counters(e);
         // An optional chain handles its own conditions.
         if e.is_none() || !self.is_logical(e) && self.chain_of(e).is_none() {
             self.flow_conditions(e, on_true, on_false);
+        }
+    }
+
+    #[inline(never)]
+    fn counted(&mut self, count: ExprId, e: ExprId, parent: Parent, targets: (FlowId, FlowId)) {
+        self.expr(count, parent);
+        match targets.0.is_some() {
+            true => self.condition(e, parent, targets.0, targets.1),
+            false => self.expr(e, parent),
         }
     }
 
@@ -3096,8 +3105,7 @@ impl<'f, 's> Binder<'f, 's> {
             self.flow = self.finish_label(pre_case);
             self.case(cases.at(i), id);
             fallthrough = self.flow;
-            let mut written = (self.f).statements_without_counters(self.f[cases.at(i)].body);
-            if i + 1 < n && self.flow != UNREACHABLE && written.next().is_some() {
+            if i + 1 < n && self.flow != UNREACHABLE {
                 self.b.case_fallthrough[cases.at(i).idx()] = self.flow;
             }
             i += 1;
@@ -5320,11 +5328,7 @@ impl<'f, 's> Binder<'f, 's> {
                 op: BinOp::Comma,
                 left,
                 right,
-            } if self.f.is_count(left) => {
-                self.expr(left, me);
-                (self.true_target, self.false_target) = targets;
-                self.expr(right, me);
-            }
+            } if self.f.is_count(left) => self.counted(left, right, me, targets),
             ExprKind::Assign {
                 op: Some(BinOp::And | BinOp::Or | BinOp::Nullish),
                 target,

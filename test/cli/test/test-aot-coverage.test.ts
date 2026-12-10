@@ -583,7 +583,7 @@ async function report(flags: string[], bunfig = "", project: Record<string, stri
   await using proc = spawn({
     cmd: [bunExe(), "test", ...["text", "lcov", "json"].map(name => `--coverage-reporter=${name}`), ...flags],
     cwd,
-    env: { ...bunEnv, NO_COLOR: "1" },
+    env: { ...bunEnv, NO_COLOR: "1", BUN_DEBUG_TEST_AOT_WORDS: "check=Validate" },
     stdout: "pipe",
     stderr: "pipe",
   });
@@ -693,6 +693,20 @@ test("the code in a string is not counted", async () => {
   expect(compiled).toEqual(plain);
 });
 
+test("an error quotes the branches that are counted", async () => {
+  const calls = [`o[true && "n"]()`, "o.n((0 || -1) ** 2)", "o.n(1 && 0 ? 1 : 2)", "o.n(!(false && o))", "o.n(1 ?? o)"];
+  const project = {
+    "calls.js": `export default [${calls.map(it => `o => ${it}`)}];`,
+    "calls.test.js": fourTests(
+      `import { expect } from "bun:test"; import calls from "./calls.js";`,
+      `calls.forEach((call, i) => expect(() => call({})).toThrow("(In '" + ${JSON.stringify(calls)}[i] + "'"));`,
+    ),
+  };
+  const [plain, compiled] = await Promise.all([report([], "", project), report(["--aot"], "", project)]);
+  expect(compiled).toEqual(plain);
+  expect(compiled.exitCode).toBe(0);
+});
+
 test("an import finds a getter that is not enumerable, as it does without --coverage", async () => {
   const project = { ...shortcuts, "alias.cjs": shortcuts["alias.cjs"].replace("enumerable: true, ", "") };
   expect((await report(["--aot"], "", project)).exitCode).toBe(0);
@@ -712,8 +726,17 @@ test("the type errors are those of the code as it is written", async () => {
       if (typeof a !== "string" || false) return;
       if (b && (a === "c" || a === "d")) return a.inner;
       return a.or;
+    }
+    function ok(it: unknown): asserts it {}
+    export function asserted(a?: string, b?: string) {
+      let list;
+      list ||= [];
+      list.push(1);
+      ok(a || false);
+      if (!b) ok(false && "b");
+      return { a, b, list }.all;
     }`,
-    "typed.test.js": `import { typed } from "./typed.ts"; typed();`,
+    "typed.test.js": `import { asserted, typed } from "./typed.ts"; typed(), asserted("a", "b");`,
   });
   await using proc = spawn({
     cmd: [bunExe(), "test", "--aot", "--coverage"],
@@ -729,6 +752,7 @@ test("the type errors are those of the code as it is written", async () => {
     "warn: TS2339: Property 'not' does not exist on type 'number'.",
     `warn: TS2339: Property 'inner' does not exist on type '"c" | "d"'.`,
     "warn: TS2339: Property 'or' does not exist on type 'string'.",
+    "warn: TS2339: Property 'all' does not exist on type '{ a: string; b: string; list: number[]; }'.",
   ]);
   expect(exitCode).toBe(0);
 });

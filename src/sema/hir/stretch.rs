@@ -769,6 +769,7 @@ impl Stretch {
             is_flow: _,
             check_directive: _,
             is_forced_module: _,
+            has_counters: _,
             is_script_for_project: _,
             is_script_with_code: _,
             runs_beside_loader: _,

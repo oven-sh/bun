@@ -3037,6 +3037,8 @@ pub struct FileIn<S: Storage> {
     /// `is_script_for_project`, and what `bun run` drops of it stays global. Set by the loader.
     pub is_script_with_code: bool,
     pub runs_beside_loader: bool,
+    /// Without any, looking for one reads no node, which could parse a trimmed file again.
+    pub has_counters: bool,
     pub unknown_imports_of_texts: S::Few<ImportedName>,
     /// The imports that bind the `require` of another file. Set by the loader.
     pub imported_requires: S::Few<ImportedRequire>,
@@ -3792,6 +3794,7 @@ impl FileBuilder {
         self.add_pat_node(Pat { kind, pos, end })
     }
     pub fn add_count(&mut self, counter: u32, pos: u32) -> ExprId {
+        self.has_counters = true;
         let number = ExprKind::Number(self.number(counter.into()));
         let callee = self.expr(number, pos, pos);
         let call = self.add_call(Call {
@@ -3954,6 +3957,7 @@ macro_rules! file_in_storage {
             is_flow: $this.is_flow,
             check_directive: $this.check_directive,
             is_forced_module: $this.is_forced_module,
+            has_counters: $this.has_counters,
             is_script_for_project: $this.is_script_for_project,
             is_script_with_code: $this.is_script_with_code,
             runs_beside_loader: $this.runs_beside_loader,
@@ -4114,6 +4118,7 @@ impl FileBuilder {
             is_flow,
             check_directive,
             is_forced_module,
+            has_counters,
             is_script_for_project,
             is_script_with_code,
             runs_beside_loader,
@@ -4229,6 +4234,7 @@ impl FileBuilder {
         *is_flow = Default::default();
         *check_directive = Default::default();
         *is_forced_module = Default::default();
+        *has_counters = Default::default();
         *is_script_for_project = Default::default();
         *is_script_with_code = Default::default();
         *runs_beside_loader = Default::default();

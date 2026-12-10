@@ -5592,7 +5592,8 @@ impl<'p, 's> Checker<'p, 's> {
         if self.is_stack_low() {
             return ty;
         }
-        match self.hir(reference.file)[e].kind {
+        let hir = self.hir(reference.file);
+        match hir[hir.without_counters(e)].kind {
             ExprKind::False => TypeId::UNREACHABLE_NEVER,
             ExprKind::Binary {
                 op: BinOp::And,
@@ -5640,7 +5641,8 @@ impl<'p, 's> Checker<'p, 's> {
         if self.is_stack_low() {
             return false;
         }
-        match self.hir(file)[e].kind {
+        let hir = self.hir(file);
+        match hir[hir.without_counters(e)].kind {
             ExprKind::False => true,
             ExprKind::Binary {
                 op: BinOp::And,
@@ -9066,6 +9068,7 @@ impl<'p, 's> Checker<'p, 's> {
                 },
                 FlowTarget::Pat(_) => ExprId::NONE,
             };
+            let value = hir.without_counters(value);
             if value.is_some()
                 && matches!(hir[value].kind, ExprKind::Array(items) if items.is_empty())
                 && !is_parenthesized(hir, value)

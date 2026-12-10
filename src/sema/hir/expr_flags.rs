@@ -167,17 +167,22 @@ impl<S: Storage> FileIn<S> {
 
     #[inline]
     pub fn is_count(&self, e: ExprId) -> bool {
-        matches!(self.exprs.get(e.idx()).map(|it| it.kind), Some(ExprKind::Call(it)) if self[it].close_pos == super::COUNTS_COVERAGE)
+        self.has_counters
+            && matches!(self.exprs.item(e.idx()).map(|it| it.kind), Some(ExprKind::Call(it)) if self[it].close_pos == super::COUNTS_COVERAGE)
     }
 
     #[inline]
     pub fn is_count_statement(&self, s: super::StmtId) -> bool {
-        matches!(self.stmts.get(s.idx()).map(|it| it.kind), Some(super::StmtKind::Expr(it)) if self.is_count(it))
+        self.has_counters
+            && matches!(self.stmts.item(s.idx()).map(|it| it.kind), Some(super::StmtKind::Expr(it)) if self.is_count(it))
     }
 
     /// What is written where a counter and one statement stand for the body `s`. `NONE` for an `else` that is not written.
     pub fn body_without_counters(&self, s: super::StmtId) -> super::StmtId {
-        match self.stmts.get(s.idx()).map(|it| it.kind) {
+        if !self.has_counters {
+            return s;
+        }
+        match self.stmts.item(s.idx()).map(|it| it.kind) {
             Some(super::StmtKind::Expr(it)) if self.is_count(it) => super::StmtId::NONE,
             Some(super::StmtKind::Block(list)) if list.len() == 2 => {
                 let first: super::StmtId = self.id_at(list, 0);
@@ -201,8 +206,9 @@ impl<S: Storage> FileIn<S> {
     /// To look at, not to lower in the place of `e`.
     #[inline]
     pub fn without_counters(&self, mut e: ExprId) -> ExprId {
-        while let Some(ExprKind::Binary { op, left, right }) =
-            self.exprs.get(e.idx()).map(|it| it.kind)
+        while self.has_counters
+            && let Some(ExprKind::Binary { op, left, right }) =
+                self.exprs.item(e.idx()).map(|it| it.kind)
             && op == super::BinOp::Comma
             && self.is_count(left)
         {

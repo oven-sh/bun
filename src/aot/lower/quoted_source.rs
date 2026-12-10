@@ -286,6 +286,10 @@ impl Printer<'_, '_, '_, '_, '_> {
         self.minifies_syntax
     }
 
+    fn keeps_branches(&self) -> bool {
+        self.file.counts_executions()
+    }
+
     fn brace_would_open_block(&self) -> bool {
         self.text.len() == self.start_of_statement || self.text.len() == self.start_of_arrow_body
     }
@@ -355,7 +359,12 @@ impl Printer<'_, '_, '_, '_, '_> {
     #[inline]
     fn constant_of(&self, expression: ExprId) -> Option<Constant> {
         let (hir, decisions) = (self.file.hir, self.file.decisions());
-        if !decisions.is_constant_in_bun_run(hir, expression) {
+        let chooses = || match hir[expression].kind {
+            ExprKind::Binary { op, .. } => matches!(op, BinOp::And | BinOp::Or | BinOp::Nullish),
+            kind => matches!(kind, ExprKind::Cond { .. }),
+        };
+        if !decisions.is_constant_in_bun_run(hir, expression) || self.keeps_branches() && chooses()
+        {
             return None;
         }
         self.constant_unless_template(expression)
@@ -743,10 +752,10 @@ impl Printer<'_, '_, '_, '_, '_> {
 
     /// Finds the constant on the left of `&&`, `||` or `??`, and whether the operand on the right is all that is printed.
     fn find_left_constant(&self, op: BinOp, left: ExprId) -> Option<(Constant, bool)> {
-        if !matches!(op, BinOp::And | BinOp::Or | BinOp::Nullish) {
+        if !matches!(op, BinOp::And | BinOp::Or | BinOp::Nullish) || self.keeps_branches() {
             return None;
         }
-        let constant = self.constant_of(self.file.skip_what_is_not_printed(left))?;
+        let constant = self.constant_of(self.file.skip_type_syntax(left))?;
         let is_empty = |text: Atom| self.file.queries.atom_bytes(text).is_empty();
         let prints_right = match op {
             BinOp::And => is_truthy(constant, is_empty)?,
@@ -1164,7 +1173,8 @@ impl Printer<'_, '_, '_, '_, '_> {
             }
             ExprKind::Cond { test, branches }
                 if let Some(is_truthy) = self
-                    .constant_of(self.file.skip_what_is_not_printed(test))
+                    .constant_of(self.file.skip_type_syntax(test))
+                    .filter(|_| !self.keeps_branches())
                     .and_then(|known| {
                         is_truthy(known, |text| self.file.queries.atom_bytes(text).is_empty())
                     }) =>

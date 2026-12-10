@@ -338,7 +338,7 @@ The installed package is a separate HTTP client, as it is in Node.js. Its classe
 
 To use Bun's implementation when the package is installed, import `bun:undici`.
 
-`bun build --target=bun` follows the same rule at build time. It bundles an installed `undici`. Without the package, it leaves an import of `bun:undici` in the bundle. A bundle or a compiled executable looks for a name that it computes, as in `require(name)`, when it runs. Then `bun:undici` stands in if the folder it runs in has no `undici`.
+`bun build --target=bun` follows the same rule at build time. It bundles an installed `undici`. Without the package, it leaves an import of `bun:undici` in the bundle. A bundle or a compiled executable looks for a name that it computes, as in `require(name)`, when it runs. Then `bun:undici` stands in if the folder it runs in has no `undici`. An executable built with `--aot` loads no code from disk, so there `bun:undici` stands in for an `undici` that was not compiled in.
 
 ---
 

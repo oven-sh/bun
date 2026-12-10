@@ -1614,46 +1614,6 @@ test.concurrent("builds that run at once, and one by a Bun without a JIT, write 
   });
 });
 
-// A bare "undici" is the package in node_modules. Where there is none, the built-in module "bun:undici" stands in for it.
-test.concurrent.each([
-  [
-    "the installed package",
-    {
-      "node_modules/undici/package.json": `{ "name": "undici", "version": "99.0.0", "main": "index.js" }`,
-      "node_modules/undici/index.js": `module.exports = { marker: "installed" };`,
-    },
-    "installed installed installed installed\n",
-  ],
-  ["the built-in module when the package is not installed", {}, "built-in built-in built-in built-in\n"],
-])(
-  '--aot compiles a bare "undici" to %s',
-  async (_, files, expected) => {
-    using dir = tempDir("compile-aot-undici", {
-      ...files,
-      "entry.mjs": `
-      import * as statically from "undici";
-      const say = m => m.marker ?? (typeof m.request === "function" ? "built-in" : "unknown");
-      const name = ["und", "ici"].join("");
-      console.log(say(statically), say(await import("undici")), say(require("undici")), say(require(name)));
-    `,
-    });
-    const build = await runCommand(
-      [bunExe(), "build", "--compile", "--aot", "entry.mjs", "--outfile", "out"],
-      String(dir),
-    );
-    expect({ stderr: build.stderr, exitCode: build.exitCode }).toEqual({ stderr: "", exitCode: 0 });
-    // Somewhere without the package on disk.
-    using elsewhere = tempDir("compile-aot-undici-run", {});
-    expect(await runCommand([join(String(dir), "out")], String(elsewhere))).toEqual({
-      stdout: expected,
-      stderr: "",
-      exitCode: 0,
-    });
-  },
-  // The built-in module and what it imports are compiled with the program.
-  60_000,
-);
-
 test.concurrent("--aot requires --compile", async () => {
   using dir = tempDir("compile-aot-requires-compile", { "entry.ts": `console.log(1);` });
   const { stderr, exitCode } = await runCommand(

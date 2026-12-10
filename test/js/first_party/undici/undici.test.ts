@@ -916,16 +916,17 @@ describe.concurrent('a bare "undici"', () => {
     ["the installed package", installed, "installed installed installed"],
     ["the built-in module when the package is not installed", notInstalled, "built-in built-in built-in"],
   ] as const) {
-    it(`bun build --target=bun and --compile give ${name}`, async () => {
+    // The last word is of a name that the program computes. Bun looks for that name when the program runs, as for
+    // each other package. Where the program runs has no such package, so the built-in module stands in.
+    const inProject = `${expected} ${files === installed ? "installed" : "built-in"}\n`;
+    const elsewhereOutput = `${expected} built-in\n`;
+
+    it(`bun build --target=bun gives ${name}`, async () => {
       using dir = tempDir("undici-build", { ...files, "entry.mjs": program });
       const cwd = String(dir);
       // Somewhere without a "node_modules" folder that has the package.
       using elsewhere = tempDir("undici-build-run", { "node_modules/dep/index.js": "" });
 
-      // The last word is of a name that the program computes. Bun looks for that name when the program runs, as for
-      // each other package. Where the program runs has no such package, so the built-in module stands in.
-      const inProject = `${expected} ${files === installed ? "installed" : "built-in"}\n`;
-      const elsewhereOutput = `${expected} built-in\n`;
       expect(await run(cwd, bunExe(), "entry.mjs")).toEqual({ stdout: inProject, stderr: "", exitCode: 0 });
 
       const bundled = await run(cwd, bunExe(), "build", "--target=bun", "entry.mjs", "--outfile=out.mjs");
@@ -940,6 +941,12 @@ describe.concurrent('a bare "undici"', () => {
         stderr: "",
         exitCode: 0,
       });
+    });
+
+    it(`bun build --compile gives ${name}`, async () => {
+      using dir = tempDir("undici-compile", { ...files, "entry.mjs": program });
+      const cwd = String(dir);
+      using elsewhere = tempDir("undici-compile-run", { "node_modules/dep/index.js": "" });
 
       const compiled = await run(cwd, bunExe(), "build", "--compile", "entry.mjs", "--outfile=exe");
       expect({ stderr: compiled.stderr, exitCode: compiled.exitCode }).toEqual({ stderr: "", exitCode: 0 });
@@ -948,7 +955,7 @@ describe.concurrent('a bare "undici"', () => {
         stderr: "",
         exitCode: 0,
       });
-    }, 30_000);
+    });
   }
 
   it("mock.module() replaces the module that the name resolves to", async () => {
@@ -990,19 +997,28 @@ describe.concurrent('a bare "undici"', () => {
       "declared/vendor/undici/index.js": `module.exports = { marker: "declared" };`,
       "declared/index.js": `console.log(require("undici").marker);`,
       "subpath.js": `try { require("undici/package.json"); } catch (error) { console.log(error.code); }`,
+      "scanned/bunfig.toml": `[install.security]\nscanner = "a-scanner"\n`,
+      "scanned/index.js": `console.log(require.resolve("undici"), typeof require("undici").request);`,
       "bunfig.toml": `[install]\nregistry = "http://127.0.0.1:${registry.port}/"\n`,
     });
     const env = { ...bunEnv, BUN_INSTALL_CACHE_DIR: join(String(dir), ".bun-cache") };
-    const spawn = async (file: string) => {
-      await using proc = Bun.spawn({ cmd: [bunExe(), file], cwd: String(dir), env, stdout: "pipe", stderr: "pipe" });
-      return { stdout: await proc.stdout.text(), exitCode: await proc.exited };
+    const spawn = async (file: string, cwd = String(dir)) => {
+      await using proc = Bun.spawn({ cmd: [bunExe(), file], cwd, env, stdout: "pipe", stderr: "pipe" });
+      const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+      return { stdout, stderr, exitCode };
     };
 
-    expect(await spawn("bare.js")).toEqual({ stdout: "bun:undici function\n", exitCode: 0 });
-    expect(await spawn("declared/index.js")).toEqual({ stdout: "declared\n", exitCode: 0 });
+    expect(await spawn("bare.js")).toEqual({ stdout: "bun:undici function\n", stderr: "", exitCode: 0 });
+    expect(await spawn("declared/index.js")).toEqual({ stdout: "declared\n", stderr: "", exitCode: 0 });
+    // A security scanner turns auto-install off. That is no error for a name that the built-in module stands in for.
+    expect(await spawn("index.js", join(String(dir), "scanned"))).toEqual({
+      stdout: "bun:undici function\n",
+      stderr: "",
+      exitCode: 0,
+    });
     expect(requests).toEqual([]);
     // A path inside the package is not what the built-in module stands in for.
-    expect(await spawn("subpath.js")).toEqual({ stdout: "MODULE_NOT_FOUND\n", exitCode: 0 });
+    expect(await spawn("subpath.js")).toEqual({ stdout: "MODULE_NOT_FOUND\n", stderr: "", exitCode: 0 });
     expect(requests).toContain("/undici");
   });
 });

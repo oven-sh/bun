@@ -1422,6 +1422,15 @@ impl<'a> Resolver<'a> {
                         file_name, kind,
                     ));
                 }
+                // The program runs no code from disk, so a package that it finds there is one that it cannot load.
+                // The built-in stands in for a package that was not compiled into the executable.
+                let runs_no_code_from_disk = (graph.compiled_program())
+                    .is_some_and(|program| !program.allows_code_from_disk);
+                if runs_no_code_from_disk
+                    && let Some(fallback) = this.fallback_builtin(import_path, kind)
+                {
+                    return ResultUnion::Success(Self::result_of_builtin(fallback, kind));
+                }
                 if specifier_is_embedded_path
                     || ::bun_options_types::standalone_path::is_bun_standalone_file_path(source_dir)
                 {
@@ -1616,21 +1625,26 @@ impl<'a> Resolver<'a> {
             ResultUnion::NotFound => {
                 if let Some(fallback) = this.fallback_builtin(import_path, kind) {
                     let _ = this.flush_debug_logs(FlushMode::Success);
-                    return ResultUnion::Success(Result {
-                        import_kind: kind,
-                        path_pair: PathPair {
-                            primary: Path::init(fallback.path.as_bytes()),
-                            secondary: None,
-                        },
-                        module_type: options::ModuleType::Cjs,
-                        primary_side_effects_data: SideEffects::NoSideEffectsPureData,
-                        flags: ResultFlags::IS_EXTERNAL | ResultFlags::REWRITE_IMPORT_PATH,
-                        ..Default::default()
-                    });
+                    return ResultUnion::Success(Self::result_of_builtin(fallback, kind));
                 }
                 let _ = this.flush_debug_logs(FlushMode::Fail);
                 ResultUnion::NotFound
             }
+        }
+    }
+
+    /// The import is rewritten to the name of the built-in module.
+    fn result_of_builtin(builtin: HardcodedAlias, kind: ast::ImportKind) -> Result<'static> {
+        Result {
+            import_kind: kind,
+            path_pair: PathPair {
+                primary: Path::init(builtin.path.as_bytes()),
+                secondary: None,
+            },
+            module_type: options::ModuleType::Cjs,
+            primary_side_effects_data: SideEffects::NoSideEffectsPureData,
+            flags: ResultFlags::IS_EXTERNAL | ResultFlags::REWRITE_IMPORT_PATH,
+            ..Default::default()
         }
     }
 
@@ -3006,6 +3020,10 @@ impl<'a> Resolver<'a> {
                 let manager = this.get_package_manager_for(source_dir_info.abs_path);
                 let manager_ptr: *mut dyn AutoInstaller = match manager {
                     Ok(pm) => pm,
+                    // Auto-install is off. A built-in stands in for this package, so that is not an error.
+                    Err(_) if HardcodedAlias::fallback(import_path, this.opts.target).is_some() => {
+                        break 'load_module_from_cache;
+                    }
                     Err(err) => {
                         // One-time init reads the top-level directory, which
                         // can fail at runtime (cwd deleted, EACCES, a dropped

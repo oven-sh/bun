@@ -1,5 +1,6 @@
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { optionsForListedBuiltins } from "../../harness/builtin-table";
 import type { TargetReport } from "./check-target";
 import type { ViewReport } from "./check-views";
 import type { Unreachable } from "./targets";
@@ -25,6 +26,7 @@ export type RunOptions = {
 
 /** For a process that makes a hundred thousand short calls and is gone in seconds. */
 export const settingsOfEngine = {
+  ...optionsForListedBuiltins,
   // At a level above 0 every matcher of expect() ends with a collection.
   BUN_GARBAGE_COLLECTOR_LEVEL: "0",
   // More threads that mark do not end a collection of so small a heap sooner.

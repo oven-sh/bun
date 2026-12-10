@@ -778,3 +778,23 @@ describe.skipIf(!isASAN)("object mutated from a getter during comparison", () =>
     expect(exitCode).toBe(0);
   });
 });
+
+test("an object that lost many keys is compared as any other object", () => {
+  const lostKeys = () => {
+    const object: Record<string, unknown> = {};
+    for (let i = 0; i < 100; i++) object["k" + i] = i;
+    for (let i = 0; i < 100; i++) delete object["k" + i];
+    return object;
+  };
+  const inherits = Object.assign(Object.create({ a: 1 }), { u: undefined });
+  for (const x of [{} as Record<string, unknown>, lostKeys()]) {
+    x.u = undefined;
+    for (const strict of [false, true]) {
+      expect(Bun.deepEquals(x, inherits, strict)).toBe(true);
+      expect(Bun.deepEquals(inherits, x, strict)).toBe(true);
+      expect(Bun.deepEquals(x, {}, strict)).toBe(!strict);
+      expect(Bun.deepEquals(x, { u: 1 }, strict)).toBe(false);
+      expect(Bun.deepEquals(x, { u: undefined, v: 1 }, strict)).toBe(false);
+    }
+  }
+});

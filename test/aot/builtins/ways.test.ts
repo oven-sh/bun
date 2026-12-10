@@ -5,6 +5,7 @@
 import { expect } from "bun:test";
 import { bunEnv, bunExe, isASAN, isDebug, isGlibc, isWindows, tempDir } from "harness";
 import { join } from "node:path";
+import { optionsForListedBuiltins } from "../harness/builtin-table";
 import { built, spawned } from "../harness/commands";
 import { describe, test } from "../supported";
 
@@ -28,7 +29,7 @@ async function ask(way: string, more: Environment = {}): Promise<Answer> {
     "in.test.ts": `import ${JSON.stringify(fixture)};\nimport { test } from "bun:test";\ntest("asked", () => {});\n`,
     "worker.ts": `const worker = new Worker(${JSON.stringify(fixture)});\nawait new Promise(resolve => worker.addEventListener("close", resolve));\n`,
   });
-  const { stdout, stderr } = await ways[way](String(folder), { ...bunEnv, ...more });
+  const { stdout, stderr } = await ways[way](String(folder), { ...bunEnv, ...optionsForListedBuiltins, ...more });
   const line = stdout.split("\n").find(line => line.startsWith("ANSWER "));
   if (line === undefined) throw new Error(`no answer:\n${stdout}\n${stderr}`);
   return JSON.parse(line.slice("ANSWER ".length));

@@ -743,7 +743,11 @@ impl<'p, 's> Checker<'p, 's> {
     /// elements `flags`, and `instantiateIndexInfos` for the members of the result. Here `Array`'s
     /// members are instantiated lazily, so nothing is created. This only counts the calls, and
     /// fails where the innermost of them would.
-    pub(super) fn count_instantiation_of_tuple_base_type(&mut self, flags: &[ElemFlags]) {
+    pub(super) fn count_instantiation_of_tuple_base_type(
+        &mut self,
+        flags: &[ElemFlags],
+        index_infos: u32,
+    ) {
         // `getTupleBaseType`: a variadic element `T` is `T[number]`.
         let is_variadic = |flag: &&ElemFlags| flag.contains(ElemFlags::VARIADIC);
         let (elements, variadic) = (
@@ -763,7 +767,8 @@ impl<'p, 's> Checker<'p, 's> {
         {
             self.instantiation_too_deep();
         }
-        self.instantiation_count = (self.instantiation_count).saturating_add(calls + variadic + 1);
+        self.instantiation_count =
+            (self.instantiation_count).saturating_add(calls + variadic + index_infos);
     }
 
     pub fn instantiate_all(&mut self, types: &[TypeId], mapper: MapperId) -> SmallVec<[TypeId; 8]> {

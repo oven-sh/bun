@@ -170,7 +170,7 @@ const readByName: Record<string, Form> = {
     statements: `const callback = (names: any) => show(names.USED()); await import(MODULE).then(callback);`,
   },
   loadedAfterNewPromise: {
-    statements: `const ready = new Promise(resolve => resolve(1)); ready.then(() => import(MODULE)).then(names => show(names.USED())); await ready;`,
+    statements: `const ready = new Promise(resolve => resolve(1)); await ready.then(() => import(MODULE)).then(names => show(names.USED()));`,
   },
   listOfAll: { statements: `const list = await Promise.all([1, import(MODULE)]); show(list[1].USED(), list.length);` },
   listOfAllInThen: { statements: `await Promise.all([import(MODULE)]).then(list => show(list[0].USED()));` },

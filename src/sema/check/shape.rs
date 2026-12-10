@@ -3243,7 +3243,7 @@ impl<'p, 's> Checker<'p, 's> {
         };
         let Some(members) = members else { return };
         // Nothing that uses them is kept, and in a long chain of base types they'd take gigabytes.
-        if self.waits_for_last_round() {
+        if self.rejects_every_query() {
             return;
         }
         let mapper = members.mapper;

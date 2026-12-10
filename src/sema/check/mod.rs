@@ -125,7 +125,7 @@ use spans::{skip_trivia_back, trim_trivia_end};
 use std::hash::{Hash, Hasher};
 use std::hint::cold_path;
 use symbols::AliasTarget;
-use task::{Open, OrderDependent, Stored, Task};
+use task::{Open, OrderDependent, Stored, Task, WORK_TRAP_DISARMED};
 
 pub use call::ResolvedCall;
 pub use shape::Members;
@@ -1421,7 +1421,6 @@ impl<'s> Program<'s> {
             work: 0,
             copies_of_types_by_spread: Default::default(),
             scopes_begun: 0,
-            work_trap: WORK_TRAP_DISARMED,
             rejected_expressions: OutermostRanges::default(),
             aot_answers: spare.aot_answers,
             spare_of_probes: spare.spare_of_probes,
@@ -1450,9 +1449,6 @@ impl<'s> Program<'s> {
 }
 
 bun_core::declare_scope!(SemaCycles, hidden);
-
-/// The value of `Checker::work_trap` that `Checker::work` never reaches.
-const WORK_TRAP_DISARMED: u64 = u64::MAX;
 
 /// See `Checker::begin_scope`.
 #[must_use]
@@ -2813,9 +2809,6 @@ pub struct Checker<'p, 's> {
     /// the calls for a memo that evicts entries, like `FlowMemo::types_with_facts`, which begins
     /// another scope for the same question without computing anything new.
     scopes_begun: u64,
-    /// `enter` takes its slow path when `work` reaches this value. It's the next value of `work`
-    /// while `trap_next_enter_if_needed` says so, and `WORK_TRAP_DISARMED` otherwise.
-    work_trap: u64,
     /// `is_side_effect_free` of the binary expressions with a long chain of binary expressions on their left.
     side_effect_free: std::cell::RefCell<FxHashMap<(FileId, ExprId), bool>>,
     /// `isContextSensitive` of the functions in a long chain where each function returns nothing but the next one.
@@ -3860,7 +3853,7 @@ impl<'p, 's> Checker<'p, 's> {
         self.found_cycle = false;
         let used = self.stack_in_use();
         let height = self.stack.len();
-        if self.work == self.work_trap
+        if self.work >= self.task.work_trap.get()
             || used > (self.stack_limit / 2) as isize
             || height >= self.in_progress.len()
             || height == self.stack.capacity()
@@ -3885,10 +3878,14 @@ impl<'p, 's> Checker<'p, 's> {
     #[inline(never)]
     fn enter_slowly(&mut self, q: Query) -> bool {
         let may_start_over = matches!(q, Query::Symbol(_) | Query::Return(..) | Query::Declared(_));
-        let mut is_trapped = self.work == self.work_trap;
-        if self.work == self.trap_of_unwound && !may_start_over && self.unwind_to == usize::MAX {
+        let mut is_trapped = self.work >= self.task.work_trap.get();
+        if self.work == self.trap_of_unwound
+            && !may_start_over
+            && self.unwind_to == usize::MAX
+            && !self.rejects_every_query()
+        {
             is_trapped = false;
-            self.work_trap = self.work + 1;
+            self.task.work_trap.set(self.work + 1);
             self.trap_of_unwound = self.work + 1;
         }
         if (is_trapped || self.is_stack_low()) && self.reject_for_lack_of_stack(q) {
@@ -4142,25 +4139,29 @@ impl<'p, 's> Checker<'p, 's> {
         self.circular_when_unwound.clear();
     }
 
-    /// True if nothing that the rest of the visit computes is kept, and the last round is going to compute it. Every query
-    /// is rejected then. The members of a class are one statement, and each of them would descend the chain again.
-    fn waits_for_last_round(&self) -> bool {
-        self.needs_stack_of_last_round.get() && self.task.was_discarded()
+    /// True if nothing that the rest of the visit computes is kept. It ends at the next statement, but a class with all its
+    /// members is one, and what the types of other files need has no end in sight. The types are still all there if it's
+    /// lowering that asks, unless it's the stack that they lack.
+    fn rejects_every_query(&self) -> bool {
+        self.task.was_discarded()
+            && (!self.answers_lowering || self.needs_stack_of_last_round.get())
     }
 
     /// True if every query is rejected until some frame has been popped. Then a comparison is too: it would expand generic
     /// types that refer to each other without end, because it keeps neither their variances nor any result.
     #[inline]
     fn rejects_comparison(&mut self) -> bool {
-        self.work_trap != WORK_TRAP_DISARMED && self.rejects_comparison_slowly()
+        self.task.work_trap.get() != WORK_TRAP_DISARMED && self.rejects_comparison_slowly()
     }
 
     #[cold]
     #[inline(never)]
     fn rejects_comparison_slowly(&mut self) -> bool {
-        let from = if self.waits_for_last_round() {
-            0
-        } else if self.unwind_to < self.stack.len() && self.unwind_work == self.work + 1 {
+        if self.rejects_every_query() {
+            self.mark_rejected_from(0);
+            return true;
+        }
+        let from = if self.unwind_to < self.stack.len() && self.unwind_work == self.work + 1 {
             self.unwind_to
         } else {
             return false;
@@ -4178,16 +4179,15 @@ impl<'p, 's> Checker<'p, 's> {
     #[cold]
     #[inline(never)]
     fn reject_for_lack_of_stack(&mut self, q: Query) -> bool {
-        if self.waits_for_last_round() {
-            self.work_trap = self.work + 1;
+        if self.rejects_every_query() {
             self.last_enter = EnterOutcome::Rejected;
-            self.bailed_out();
+            self.mark_rejected_from(0);
             return true;
         }
         if self.unwind_to != usize::MAX {
             if self.work == self.unwind_work && self.stack.len() > self.unwind_to {
                 self.unwind_work = self.work + 1;
-                self.work_trap = self.work + 1;
+                self.task.work_trap.set(self.work + 1);
                 self.last_enter = EnterOutcome::Rejected;
                 self.bailed_out_from(self.unwind_to);
                 return true;
@@ -4213,18 +4213,18 @@ impl<'p, 's> Checker<'p, 's> {
         false
     }
 
-    /// Every `enter` takes the slow path while there are `rejected_expressions`, or queries that were unwound, or the last
-    /// round is waited for.
+    /// Every `enter` takes the slow path while there are `rejected_expressions`, or queries that were unwound, or every query is
+    /// rejected.
     fn trap_next_enter_if_needed(&mut self) {
         let rejects = !self.rejected_expressions.is_empty()
             || !self.deeper_than_stack.is_empty()
-            || self.waits_for_last_round();
+            || self.rejects_every_query();
         let has_unwound = !self.unwound.is_empty() || !self.circular_when_unwound.is_empty();
         let next = |is_needed: bool| match is_needed {
             true => self.work + 1,
             false => WORK_TRAP_DISARMED,
         };
-        self.work_trap = next(rejects || has_unwound);
+        self.task.work_trap.set(next(rejects || has_unwound));
         self.trap_of_unwound = next(has_unwound && !rejects);
     }
 
@@ -4324,7 +4324,7 @@ impl<'p, 's> Checker<'p, 's> {
         // Not every query is about an expression or a type node. One that continues regardless ends up here again.
         self.unwind_to = 0;
         self.unwind_work = self.work + 1;
-        self.work_trap = self.work + 1;
+        self.task.work_trap.set(self.work + 1);
         self.forget_restart();
     }
 
@@ -4600,7 +4600,7 @@ impl<'p, 's> Checker<'p, 's> {
         );
         self.last_enter = EnterOutcome::Rejected;
         self.unwind_work = self.work + 1;
-        self.work_trap = self.work + 1;
+        self.task.work_trap.set(self.work + 1);
         self.unwind_to = outermost;
         self.restart_with = Some(Restart {
             innermost,

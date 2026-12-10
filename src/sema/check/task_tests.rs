@@ -772,6 +772,7 @@ fn is_like_new(task: &mut Task) -> bool {
         held_back,
         view,
         was_discarded,
+        work_trap,
         is_trusted,
         can_recheck_early,
         waits_for_imports,
@@ -805,6 +806,7 @@ fn is_like_new(task: &mut Task) -> bool {
         && held_back.get() == 0
         && view.is_none()
         && !was_discarded.get()
+        && work_trap.get() == WORK_TRAP_DISARMED
         && !*is_trusted
         && !can_recheck_early.get()
         && !waits_for_imports.get()
@@ -880,6 +882,7 @@ fn ended_task_is_like_new() {
         task.view = Some(commits.view(3));
     });
     check(&|task| task.was_discarded.set(true));
+    check(&|task| task.work_trap.set(0));
     check(&|task| task.is_trusted = true);
     check(&|task| task.can_recheck_early.set(true));
     check(&|task| task.waits_for_imports.set(true));

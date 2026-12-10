@@ -11,8 +11,8 @@ use crate::lower::hoist_test_mocks::drop_namespace_of_lowered_callee;
 use crate::lower::import_meta_glob::is_object_keys_call;
 use crate::p::P;
 use crate::parser::{
-    FnOrArrowDataVisit, PrependTempRefsOpts, ReactRefresh, Ref, StrictModeFeature, ThenCatchChain,
-    TransposeState, UsedAs, VisitArgsOpts, float_to_int32, prefill,
+    ExprOut, FnOrArrowDataVisit, PrependTempRefsOpts, ReactRefresh, Ref, StrictModeFeature,
+    ThenCatchChain, TransposeState, UsedAs, VisitArgsOpts, float_to_int32, prefill,
 };
 use crate::scan::scan_side_effects::SideEffects;
 use bun_alloc::ArenaVecExt as _;
@@ -43,8 +43,28 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         self.visit_expr_as(e, UsedAs::Value)
     }
 
+    #[inline(always)]
+    fn can_visit_deeper(&self) -> bool {
+        self.stack_check.is_safe_to_recurse() && !self.reported_stack_overflow.get()
+    }
+
+    /// Visits "x" in "x()" and "x.a", so never an assignment target. `visit_expr_as` does not
+    /// return the `ExprOut` itself because its arms would stop being tail calls.
+    #[inline(always)]
+    fn visit_expr_out(&mut self, e: &mut Expr, used_as: UsedAs) -> ExprOut {
+        match e.data.tag() {
+            Tag::EIdentifier if self.can_visit_deeper() => Self::e_identifier(self, e, used_as),
+            Tag::EIndex if self.can_visit_deeper() => Self::e_index(self, e, used_as),
+            Tag::EDot if self.can_visit_deeper() => Self::e_dot(self, e, used_as),
+            _ => {
+                self.visit_expr_as(e, used_as);
+                ExprOut::default()
+            }
+        }
+    }
+
     pub(crate) fn visit_expr_as(&mut self, e: &mut Expr, used_as: UsedAs) {
-        if !self.stack_check.is_safe_to_recurse() || self.reported_stack_overflow.get() {
+        if !self.can_visit_deeper() {
             // The caller assumes `e` was visited, so replace it. Don't mutate it on a revisit
             // because it can be part of a shared `define` value.
             if !self.is_revisit_for_substitution {
@@ -69,13 +89,13 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             Tag::EThis => Self::e_this(self, e),
             Tag::EImportMeta => Self::e_import_meta(self, e, used_as),
             Tag::ESpread => Self::e_spread(self, e),
-            Tag::EIdentifier => Self::e_identifier(self, e, used_as),
+            Tag::EIdentifier => _ = Self::e_identifier(self, e, used_as),
             Tag::EJsxElement => Self::e_jsx_element(self, e),
             Tag::ETemplate => Self::e_template(self, e),
             Tag::EBinary => Self::e_binary(self, e),
-            Tag::EIndex => Self::e_index(self, e, used_as),
+            Tag::EIndex => _ = Self::e_index(self, e, used_as),
             Tag::EUnary => Self::e_unary(self, e),
-            Tag::EDot => Self::e_dot(self, e, used_as),
+            Tag::EDot => _ = Self::e_dot(self, e, used_as),
             Tag::EIf => Self::e_if(self, e, used_as),
             Tag::EAwait => Self::e_await(self, e),
             Tag::EYield => Self::e_yield(self, e),
@@ -160,14 +180,14 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         }
     }
 
-    fn e_identifier(p: &mut Self, e: &mut Expr, used_as: UsedAs) {
+    fn e_identifier(p: &mut Self, e: &mut Expr, used_as: UsedAs) -> ExprOut {
         // The substitution revisit re-enters with an already-resolved `Ref`.
         // `find_symbol` below only looks in `scope.members`, so a symbol that
         // lives only in `scope.generated` (e.g. a React Compiler outlined
         // function) would be re-bound to a fresh `Unbound` and the renamer
         // would lose the link to its declaration.
         if p.is_revisit_for_substitution {
-            return;
+            return ExprOut::default();
         }
         let expr = *e;
         let mut e_ = expr
@@ -269,6 +289,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         }
 
         let mut original_name: Option<&[u8]> = None;
+        let mut out = ExprOut::default();
 
         // Substitute user-specified defines for unbound symbols
         if p.symbols[e_.ref_.inner_index() as usize].kind == js_ast::symbol::Kind::Unbound
@@ -288,7 +309,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                     if matches!(newvalue.data.tag(), Tag::EIdentifier) || !used_as.is_assigned() {
                         p.ignore_usage(e_.ref_);
                         *e = newvalue;
-                        return;
+                        return out;
                     }
 
                     original_name = def.original_name();
@@ -305,9 +326,8 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 }
 
                 // If the user passed --drop=console, drop all property accesses to console.
-                if def.method_call_must_be_replaced_with_undefined() && used_as.leads_to_call() {
-                    p.method_call_must_be_replaced_with_undefined = true;
-                }
+                out.call_must_be_replaced_with_undefined =
+                    def.method_call_must_be_replaced_with_undefined();
             }
 
             // Substitute uncalled "require" for the require target
@@ -318,11 +338,12 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 }
 
                 *e = p.value_for_require(expr.loc);
-                return;
+                return out;
             }
         }
 
         *e = p.handle_identifier(expr.loc, e_, original_name, used_as, true);
+        out
     }
     // PERF(port:frame): keep these large, infrequently-taken arms out of the
     // `visit_expr_as` dispatcher frame. Without `inline(never)` LLVM folds the
@@ -823,13 +844,14 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
 
     /// Visits the target of a call, or the tag of a template.
     #[inline(always)] // Not one more stack frame for each link of "a()()()"
-    fn visit_callee(&mut self, callee: &mut Expr, used_as: UsedAs) {
-        self.visit_expr_as(callee, used_as);
+    fn visit_callee(&mut self, callee: &mut Expr, used_as: UsedAs) -> ExprOut {
+        let out = self.visit_expr_out(callee, used_as);
         if self.options.features.inject_jest_globals
             && drop_namespace_of_lowered_callee(&self.symbols, callee)
         {
             self.did_apply_test_feature = true;
         }
+        out
     }
 
     fn e_binary(p: &mut Self, e: &mut Expr) {
@@ -909,7 +931,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         *e = current;
     }
 
-    fn e_index(p: &mut Self, e: &mut Expr, used_as: UsedAs) {
+    fn e_index(p: &mut Self, e: &mut Expr, used_as: UsedAs) -> ExprOut {
         let expr = *e;
         let mut e_ = expr.data.e_index().expect("infallible: variant checked");
 
@@ -929,8 +951,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                     );
 
                     *e = dot;
-                    p.visit_expr_as(e, used_as);
-                    return;
+                    return Self::e_dot(p, e, used_as);
                 }
             }
         }
@@ -943,6 +964,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             },
         );
 
+        let mut out = ExprOut::default();
         match e_.index.data {
             Data::EPrivateIdentifier(mut private) => {
                 let name = p.load_name_from_ref(private.ref_);
@@ -1050,7 +1072,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
 
                             // don't call visit_expr on `dot` because we've already visited `target` above!
                             *e = dot;
-                            return;
+                            return out;
                         }
 
                         // Handle property rewrites to ensure things
@@ -1064,9 +1086,10 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                                 s.data.slice(),
                                 unwrapped.loc,
                                 used_as,
+                                &mut out,
                             ) {
                                 *e = rewrite;
-                                return;
+                                return out;
                             }
                             e_.is_import_property_use =
                                 p.record_import_property_use(&e_.target, s.data.slice(), used_as);
@@ -1104,7 +1127,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                                     },
                                     expr.loc,
                                 );
-                                return;
+                                return out;
                             }
                         }
                     } else if let Some(array) = target.data.as_e_array() {
@@ -1124,7 +1147,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                             // ['a', , 'c'][1] -> undefined
                             if matches!(inlined.data, Data::EMissing(..)) {
                                 *e = p.new_expr(E::Undefined {}, inlined.loc);
-                                return;
+                                return out;
                             }
                             if inlined.can_be_inlined_from_property_access() {
                                 // "[obj.m][0]()" => "(0, obj.m)()"
@@ -1136,7 +1159,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                                 } else {
                                     inlined
                                 };
-                                return;
+                                return out;
                             }
                         }
                     }
@@ -1184,6 +1207,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         // `e_` is `StoreRef<E::Index>` — mutations above wrote through
         // DerefMut into the same arena slot `expr.data` already points at,
         // so `*e` is already up to date.
+        out
     }
 
     fn e_unary(p: &mut Self, e: &mut Expr) {
@@ -1355,7 +1379,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             }
         }
     }
-    fn e_dot(p: &mut Self, e: &mut Expr, used_as: UsedAs) {
+    fn e_dot(p: &mut Self, e: &mut Expr, used_as: UsedAs) -> ExprOut {
         let expr = *e;
         let mut e_ = expr.data.e_dot().expect("infallible: variant checked");
 
@@ -1363,6 +1387,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         // tied to `'a`, not `&*p`, and `&mut self` helpers below can be called
         // while iterating without laundering.
         let defines = p.define;
+        let mut is_dropped = false;
         if let Some(parts) = defines.dots_for(e_.name.slice()) {
             for define in parts.as_slice() {
                 if p.is_dot_define_match(expr, &define.parts) {
@@ -1370,14 +1395,10 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                         // Substitute user-specified defines
                         if !define.data.valueless() {
                             *e = p.value_for_define(expr.loc, used_as, &define.data);
-                            return;
+                            return ExprOut::default();
                         }
 
-                        if define.data.method_call_must_be_replaced_with_undefined()
-                            && used_as.leads_to_call()
-                        {
-                            p.method_call_must_be_replaced_with_undefined = true;
-                        }
+                        is_dropped = define.data.method_call_must_be_replaced_with_undefined();
                     }
 
                     // Copy the side effect flags over in case this expression is unused
@@ -1422,14 +1443,14 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             }
         }
 
-        p.visit_expr_as(
+        let mut out = p.visit_expr_out(
             &mut e_.target,
             match used_as {
                 UsedAs::DeleteTarget => UsedAs::Value,
-                _ if used_as.leads_to_call() => UsedAs::ObjectOfCallTarget,
                 _ => UsedAs::Object,
             },
         );
+        out.call_must_be_replaced_with_undefined |= is_dropped;
 
         // 'require.resolve' -> .e_require_resolve_call_target
         if matches!(e_.target.data, Data::ERequireCallTarget) && e_.name == b"resolve" {
@@ -1439,7 +1460,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 data: Data::ERequireResolveCallTarget,
                 loc: expr.loc,
             };
-            return;
+            return out;
         }
 
         // `ns?.foo` on an import()/require() namespace local reads `foo`.
@@ -1468,9 +1489,10 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 e_.name.slice(),
                 e_.name_loc,
                 used_as,
+                &mut out,
             ) {
                 *e = _expr;
-                return;
+                return out;
             }
             e_.is_import_property_use =
                 p.record_import_property_use(&e_.target, e_.name.slice(), used_as);
@@ -1488,12 +1510,13 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                     {
                         if let Some(obj) = e_.target.get(&e_.name) {
                             *e = obj;
-                            return;
+                            return out;
                         }
                     }
                 }
             }
         }
+        out
     }
 
     fn e_if(p: &mut Self, e: &mut Expr, used_as: UsedAs) {
@@ -1868,7 +1891,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         }
 
         let target_was_identifier_before_visit = matches!(e_.target.data, Data::EIdentifier(..));
-        p.visit_callee(&mut e_.target, UsedAs::CallTarget);
+        let target_out = p.visit_callee(&mut e_.target, UsedAs::CallTarget);
 
         // Copy the call side effect flag over if this is a known target
         // copy the small inline payloads out first so the `match &e_.target.data`
@@ -2091,9 +2114,8 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             // When a value is targeted by `--drop`, it will be removed.
             // The HMR APIs in `import.meta.hot` are implicitly dropped when HMR is disabled.
             let mut method_call_should_be_replaced_with_undefined =
-                p.method_call_must_be_replaced_with_undefined;
+                target_out.call_must_be_replaced_with_undefined;
             if method_call_should_be_replaced_with_undefined {
-                p.method_call_must_be_replaced_with_undefined = false;
                 match &e_.target.data {
                     // If we're removing this call, don't count any arguments as symbol uses
                     Data::EIndex(..) | Data::EDot(..) | Data::EIdentifier(..) => {

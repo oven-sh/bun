@@ -926,8 +926,6 @@ pub(crate) enum UsedAs {
     UpdateTarget,
     /// "x.a", "x[a]", but not "delete x.a"
     Object,
-    /// "x.a()", "x.a.b()"
-    ObjectOfCallTarget,
     /// "const a = x"
     Initializer,
     /// "const { a } = x"
@@ -956,21 +954,12 @@ impl UsedAs {
     /// The parent only reads, calls or assigns a property of this.
     #[inline]
     pub(crate) const fn is_object(self) -> bool {
-        matches!(
-            self,
-            Self::Object | Self::ObjectOfCallTarget | Self::DestructuredInitializer
-        )
+        matches!(self, Self::Object | Self::DestructuredInitializer)
     }
 
     #[inline]
     pub(crate) const fn is_initializer(self) -> bool {
         matches!(self, Self::Initializer | Self::DestructuredInitializer)
-    }
-
-    /// The call that `--drop` removes if this is one of its names.
-    #[inline]
-    pub(crate) const fn leads_to_call(self) -> bool {
-        matches!(self, Self::CallTarget | Self::ObjectOfCallTarget)
     }
 
     /// The use of "x" when this is the use of "[x]" or "{ a: x }".
@@ -993,6 +982,14 @@ impl From<js_ast::AssignTarget> for UsedAs {
             js_ast::AssignTarget::Update => Self::UpdateTarget,
         }
     }
+}
+
+/// What a visited expression tells its parent.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct ExprOut {
+    /// "x()", "x.a()" and "x.a.b()" are removed. Set by `--drop`, and by the methods of
+    /// `import.meta.hot` when HMR is off.
+    pub(crate) call_must_be_replaced_with_undefined: bool,
 }
 
 /// This function exists to tie all of these checks together in one place

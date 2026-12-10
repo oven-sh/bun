@@ -3,7 +3,7 @@ use bun_collections::VecExt;
 use bun_core::feature_flags as FeatureFlags;
 
 use crate::p::P;
-use crate::parser::{self as js_parser, RelocateVars, RelocateVarsMode, UsedAs};
+use crate::parser::{self as js_parser, ExprOut, RelocateVars, RelocateVarsMode, UsedAs};
 use bun_ast::ast_result::CommonJSNamedExport;
 use bun_ast::{self as js_ast, Binding, E, Expr, Flags, G, LocRef, S};
 
@@ -112,6 +112,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         name: &'a [u8],
         name_loc: bun_ast::Loc,
         used_as: UsedAs,
+        out: &mut ExprOut,
     ) -> Option<Expr> {
         let p = self;
         let name_static = E::Str::new(name);
@@ -719,7 +720,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                         }
                         if name == b"accept" {
                             if !enabled {
-                                p.method_call_must_be_replaced_with_undefined = true;
+                                out.call_must_be_replaced_with_undefined = true;
                                 return Some(Expr {
                                     data: js_ast::ExprData::EUndefined(E::Undefined),
                                     loc,
@@ -753,7 +754,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                                     loc,
                                 ));
                             } else {
-                                p.method_call_must_be_replaced_with_undefined = true;
+                                out.call_must_be_replaced_with_undefined = true;
                                 return Some(Expr {
                                     data: js_ast::ExprData::EUndefined(E::Undefined),
                                     loc,

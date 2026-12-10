@@ -5934,7 +5934,7 @@ it.concurrent("matches a define key with many parts without crashing", async () 
 // After a stack overflow, the visit pass skips every expression it hasn't visited yet.
 it.concurrent("reports only the stack overflow when the visit pass overflows", async () => {
   const script = `
-    const chain = "a" + ".b".repeat(${isDebug ? 20_000 : 100_000});
+    const chain = "a" + ".b".repeat(${isDebug ? 20_000 : 300_000});
     // A skipped identifier has no symbol. This name's length is larger than the symbol table.
     const name = Buffer.alloc(2000, "L").toString();
     const legacyDecorators = { compilerOptions: { experimentalDecorators: true, emitDecoratorMetadata: true } };

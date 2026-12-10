@@ -246,6 +246,11 @@ impl Runs {
         bits::run_starts(self.words()[EXISTS].get() & !self.occupied(), length) & aligned != 0
     }
 
+    /// The units at which a block needs no commit.
+    fn committed_starts(self, length: usize) -> u64 {
+        bits::run_starts(!self.words()[DECOMMITTED].get(), length)
+    }
+
     pub(crate) fn contents(self) -> Contents {
         let shift = SLICE_SHIFT - self.shift();
         let slices = |word: usize| {
@@ -285,17 +290,24 @@ pub(crate) fn allocate(shard: &Shard, class: usize, size: usize) -> Option<Block
 /// The system would not commit a gap again, so this passes over the others that are decommitted.
 #[cold]
 fn allocate_after_refusal(shard: &Shard, class: usize, length: usize) -> Option<Block> {
-    let committed = |runs: Runs| bits::run_starts(!runs.words()[DECOMMITTED].get(), length);
+    carve_in_any_page(shard, class, length, &|it| it.committed_starts(length)).or_else(|| {
+        add_page(shard, class, length)?;
+        Runs::of(shard.cursor(class).page.get_relaxed()?, class).carve(length, !0)
+    })
+}
+
+#[cold]
+fn carve_in_any_page(
+    shard: &Shard,
+    class: usize,
+    length: usize,
+    starts: &dyn Fn(Runs) -> u64,
+) -> Option<Block> {
     let carve = || {
         let runs = Runs::of(shard.cursor(class).page.get_relaxed()?, class);
-        runs.carve(length, committed(runs))
+        runs.carve(length, starts(runs))
     };
-    carve().or_else(|| {
-        if !switch_page(shard, class, length, committed) {
-            add_page(shard, class, length)?;
-        }
-        carve()
-    })
+    carve().or_else(|| switch_page(shard, class, length, starts).then(carve)?)
 }
 
 /// When no slice is left, the gaps between larger blocks may still hold this one.
@@ -306,10 +318,11 @@ pub(crate) fn allocate_in_gap(shard: &Shard, size: usize, align: usize) -> Optio
         let shift = unit_shift(class);
         let (length, step) = (size.div_ceil(1 << shift), align.div_ceil(1 << shift));
         let aligned = !0 / bits::below(step);
-        let carve =
-            || Runs::of(shard.cursor(class).page.get_relaxed()?, class).carve(length, aligned);
-        let block =
-            carve().or_else(|| switch_page(shard, class, length, |_| aligned).then(carve)?)?;
+        let committed = |runs: Runs| aligned & runs.committed_starts(length);
+        let block = match carve_in_any_page(shard, class, length, &|_| aligned) {
+            None if cfg!(windows) => carve_in_any_page(shard, class, length, &committed)?,
+            block => block?,
+        };
         did_allocate(shard, class, length);
         Some(block)
     })

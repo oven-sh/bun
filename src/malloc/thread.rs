@@ -160,7 +160,6 @@ impl Thread {
 
     pub(crate) fn end(&'static self) {
         scavenger::unpark(self);
-        crate::free::list_put_off(&self.main);
         while let Some((shard, heap)) = self.any_shard() {
             heap.abandon(shard, self);
         }

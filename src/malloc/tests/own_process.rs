@@ -534,3 +534,17 @@ fn objects_are_not_refused_early_while_buffers_grow() {
         assert!(left < 50, "{left}");
     });
 }
+
+#[test]
+fn what_an_ended_thread_last_freed_in_a_shared_heap_is_reused() {
+    in_own_process(|| {
+        let heap = mi_heap_new().unwrap();
+        let block = |_| mi_heap_malloc(heap, 16 * KIB - TRAILER).expose_provenance();
+        let blocks: Vec<_> = (0..64).map(block).collect();
+        on_another_thread(|| {
+            assert!(!mi_heap_malloc(heap, 8).is_null());
+            free(&blocks[..1]);
+        });
+        assert!((0..64).map(block).any(|it| it == blocks[0]));
+    });
+}

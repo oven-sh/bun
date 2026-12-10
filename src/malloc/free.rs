@@ -200,7 +200,7 @@ fn is_adopted_for_one_block(slab: Slab) -> bool {
     orphans::blocks_worth_adopting(slab) == 1
 }
 
-/// For the main shard of a thread that ends, and so never moves on.
+/// For a shard of a thread that ends, and so never moves on.
 pub(crate) fn list_put_off(shard: &Shard) {
     for page in shard.last_foreign.iter().filter_map(|it| it.take()) {
         let list = page.published_list();

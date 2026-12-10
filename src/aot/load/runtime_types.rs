@@ -17,6 +17,14 @@ declare module \"vitest\" {
 }
 ";
 
+pub(crate) fn thread_declarations() -> &'static [u8] {
+    static TEXT: OnceLock<Vec<u8>> = OnceLock::new();
+    TEXT.get_or_init(|| {
+        read(b"/$bun/packages/node_modules/bun-types/threads.d.ts")
+            .expect("the archive has all of bun-types")
+    })
+}
+
 pub(crate) const GLOBALS_THAT_NOTHING_DECLARES_PATH: &[u8] = b"/$bun/types/globals.d.ts";
 
 // Each global of the run time, of type `any`. It counts for a name that nothing else declares: `self`, `onerror`.
@@ -33,7 +41,7 @@ pub(crate) fn globals_that_nothing_declares() -> &'static [u8] {
             if is_identifier
                 && !is_known_by_itself
                 && !table::is_symbol_name(name)
-                && table::global(name).is_some()
+                && table::global(name).is_some_and(|id| !table::entry(id).platforms.is_empty())
             {
                 text.extend_from_slice(&[b"declare var ", written, b": any;\n"].concat());
             }

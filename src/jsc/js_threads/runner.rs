@@ -39,6 +39,7 @@ pub struct Group {
     root_is_main_thread: bool,
     /// `--watch` and `--hot`, where an uncaught error does not end the process.
     root_outlives_errors: bool,
+    root_runs_no_compiled_program: bool,
     seed: Guarded<Seed>,
     pub(crate) settings: SharedSettings,
     is_exit_requested: AtomicBool,
@@ -65,6 +66,7 @@ impl Group {
             root_handle: root.handle(),
             root_is_main_thread: root.is_main_thread.get(),
             root_outlives_errors: root.is_watcher_enabled(),
+            root_runs_no_compiled_program: bun_core::runs_no_compiled_program(),
             seed: Guarded::new(Seed {
                 transform_options: (*options.transform_options).clone(),
                 cli_args: Arc::clone(options.cli_args()),
@@ -212,6 +214,9 @@ unsafe extern "C" fn Bun__JSThreads__runNativeThread(group: *const c_void, body:
     // SAFETY: fn contract.
     let group = unsafe { &*group.cast::<Arc<Group>>() };
     bun_core::output::Source::configure_named_thread(bun_core::zstr!("JS Thread"));
+    if group.root_runs_no_compiled_program {
+        bun_core::run_no_compiled_program_on_this_thread();
+    }
     if bun_uws::Loop::try_get().is_err() {
         return;
     }

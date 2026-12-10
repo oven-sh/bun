@@ -16,6 +16,10 @@
       "windows-aarch64": "windows-aarch64-11-test-bun"
     }
   },
+  "aot/the-name-of-a-package-leads-to-its-compiled-file-that-is-no-entry-point.test.ts": {
+    "default": 4000,
+    "asan": 16000
+  },
   "aot/transpiler-parity-5.test.ts": {
     "default": 17000,
     "asan": 68000

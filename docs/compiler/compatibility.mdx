@@ -187,7 +187,7 @@ bun compile ./app.ts './extra/*.ts' ./node_modules/pg/lib/index.js
 
 Bun interprets the code that it loads from disk. That code can't import your compiled files, and it gets its own copy of every package it imports. Bun looks for external packages from the working directory.
 
-`require.resolve()` and `import.meta.resolve()` return a path, but they don't add the file to the executable.
+`require.resolve()`, `import.meta.resolve()` and `Bun.resolveSync()` return a path, but they don't add the file to the executable. For the name of an installed package, also a dynamic one, they return the path of the file that the build included for that name. Resolve from `import.meta.dir` or `__dirname`, not from `process.cwd()`.
 
 Next.js and Angular load your pages by dynamic paths. [Libraries](/compiler/libraries#frameworks) has the commands for them.
 

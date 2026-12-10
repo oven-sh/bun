@@ -664,16 +664,18 @@ impl<'a> LoadHost<'a> {
         find_file_on_way(paths, way)
     }
 
-    pub(crate) fn find_file_that_require_finds(
+    /// The file that `bun run` finds under `name` from `directory` for that kind of load. A bundler takes `module` where it can, and `bun run` takes `main`.
+    pub(crate) fn find_file_that_bun_run_finds(
         &self,
         directory: &[u8],
         name: &[u8],
+        kind: CodeImportKind,
     ) -> Option<Vec<u8>> {
         let search = FileSearch {
             directory,
             specifier: name,
-            kind: CodeImportKind::Require,
-            prefers_module_field: self.input.options.code.prefers_module_field,
+            kind,
+            prefers_module_field: false,
         };
         match self.find_code_file(&search) {
             FoundCode::File {

@@ -176,12 +176,13 @@ pub trait StandaloneModuleGraph: Send + Sync {
             })
         })
     }
-    /// `CompiledProgram::resolve_package`.
+    /// `CompiledProgram::resolve_package`, or with `finds_entry_points_alone` `CompiledProgram::resolve_package_to_entry_point`.
     fn resolve_package(
         &self,
         source_dir: &[u8],
         specifier: &[u8],
         is_require: bool,
+        finds_entry_points_alone: bool,
         search: &ExtensionSearch<'_>,
     ) -> PackageLookup {
         let Some(program) = self.compiled_program() else {
@@ -191,7 +192,18 @@ pub trait StandaloneModuleGraph: Send + Sync {
         // `createRequire(__filename)("a-package")`
         let known_to_program = program.public_path_of_source(public_root, source_dir);
         let source_dir = known_to_program.as_deref().unwrap_or(source_dir);
-        program.resolve_package(public_root, source_dir, specifier, is_require, search)
+        match finds_entry_points_alone {
+            true => program.resolve_package_to_entry_point(
+                public_root,
+                source_dir,
+                specifier,
+                is_require,
+                search,
+            ),
+            false => {
+                program.resolve_package(public_root, source_dir, specifier, is_require, search)
+            }
+        }
     }
     /// `CompiledProgram::root_beside_executable`
     fn root_beside_executable(&self) -> Option<Vec<u8>> {
@@ -356,7 +368,6 @@ mod tests {
             path,
             required: None,
             imported: None,
-            hides_other_paths: false,
             is_hidden_from_require: true,
             is_hidden_from_import: true,
         };

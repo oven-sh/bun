@@ -1017,21 +1017,45 @@ impl ExportsMap {
         .collect()
     }
 
-    /// The subpaths, without their dot, that a key with a `*` may give the file at `path_in_package` (`/lib/a.js`): for each text that the key can lead to, whatever its conditions, what the `*` has to stand for.
-    pub fn subpaths_by_pattern(&self, path_in_package: &[u8]) -> Vec<Vec<u8>> {
+    /// The keys below the package, without their dot: `/feature`, `/parts/*`, and `/lib/` for a folder, which is `/` for the folder of the package.
+    pub fn keys_below_package(&self) -> Vec<&[u8]> {
         let EntryData::Map(map) = &self.root.data else {
             return Vec::new();
         };
+        let keys = map.list.iter().map(|entry| &entry.key[..]);
+        keys.filter(|key| key.starts_with(b"./"))
+            .map(|key| &key[1..])
+            .collect()
+    }
+
+    /// The subpaths, without their dot, under which a key may give the file at `path_in_package` (`/lib/a.js`), whatever its conditions: a key that can lead to that text, and for a key with a `*` or the key of a folder, `"./lib/"`, what the `*` has to stand for, or what has to follow the folder.
+    pub fn subpaths_that_lead_to(&self, path_in_package: &[u8]) -> Vec<Vec<u8>> {
+        let EntryData::Map(map) = &self.root.data else {
+            return Vec::new();
+        };
+        fn split(text: &[u8]) -> Option<(&[u8], &[u8])> {
+            match split_at_star(text) {
+                None if text.ends_with(b"/") => Some((text, b"")),
+                split => split,
+            }
+        }
         let mut subpaths = Vec::new();
         for entry in map.list.iter() {
-            let Some((key_start, key_end)) = split_at_star(&entry.key) else {
+            let Some((key_start, key_end)) = split(&entry.key) else {
+                let mut leads_there = false;
+                entry.value.for_each_text(&mut |target| {
+                    leads_there |= target.strip_prefix(b".") == Some(path_in_package);
+                });
+                if leads_there && entry.key.starts_with(b"./") && entry.key.len() > 2 {
+                    subpaths.push(entry.key[1..].to_vec());
+                }
                 continue;
             };
             let Some(key_start) = key_start.strip_prefix(b".") else {
                 continue;
             };
             entry.value.for_each_text(&mut |target| {
-                let matched = split_at_star(target).and_then(|(start, end)| {
+                let matched = split(target).and_then(|(start, end)| {
                     path_in_package
                         .strip_prefix(start.strip_prefix(b".")?)?
                         .strip_suffix(end)
@@ -2295,4 +2319,81 @@ fn is_invalid_segment(segment: &[u8]) -> bool {
     }
     let d = &decoded[..len];
     d == b"." || d == b".." || d == b"node_modules"
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn text(target: &[u8]) -> Entry {
+        Entry {
+            data: EntryData::String(Box::from(target)),
+        }
+    }
+
+    fn map(entries: &[(&[u8], Entry)]) -> Entry {
+        let list: Vec<MapEntry> = entries
+            .iter()
+            .map(|(key, value)| MapEntry {
+                key: Box::from(*key),
+                key_range: bun_ast::Range::default(),
+                value: value.clone(),
+            })
+            .collect();
+        let is_expansion = |entry: &&MapEntry| {
+            entry.key.ends_with(b"/") || strings::contains_char(&entry.key, b'*')
+        };
+        Entry {
+            data: EntryData::Map(EntryDataMap {
+                expansion_keys: list.iter().filter(is_expansion).cloned().collect(),
+                list,
+            }),
+        }
+    }
+
+    #[test]
+    fn subpaths_that_keys_with_a_star_and_keys_of_folders_give_a_file() {
+        let by_condition = map(&[
+            (b"import", text(b"./esm/*.mjs")),
+            (b"default", text(b"./cjs/*.js")),
+        ]);
+        let exports = ExportsMap {
+            root: map(&[
+                (b".", text(b"./index.js")),
+                (b"./feature", text(b"./lib/feature.js")),
+                (b"./parts/*", text(b"./lib/*.js")),
+                (b"./kinds/*", by_condition),
+                (b"./raw/", text(b"./lib/")),
+                (b"./all/*", text(b"./*")),
+            ]),
+        };
+        let subpaths = |path: &[u8]| exports.subpaths_that_lead_to(path).join(&b' ');
+        assert_eq!(subpaths(b"/lib/a.js"), b"/parts/a /raw/a.js /all/lib/a.js");
+        assert_eq!(
+            subpaths(b"/lib/feature.js"),
+            b"/feature /parts/feature /raw/feature.js /all/lib/feature.js"
+        );
+        assert_eq!(subpaths(b"/index.js"), b"/all/index.js");
+        assert_eq!(subpaths(b"/lib/a"), b"/raw/a /all/lib/a");
+        assert_eq!(subpaths(b"/esm/b.mjs"), b"/kinds/b /all/esm/b.mjs");
+        assert_eq!(subpaths(b"/cjs/b.js"), b"/kinds/b /all/cjs/b.js");
+        // A `*` stands for something, and so does what follows the key of a folder.
+        assert_eq!(subpaths(b"/lib/.js"), b"/raw/.js /all/lib/.js");
+        assert_eq!(subpaths(b"/lib/"), b"/all/lib/");
+        assert_eq!(exports.written_subpaths(), [&b"/feature"[..]]);
+        let keys: [&[u8]; 5] = [b"/feature", b"/parts/*", b"/kinds/*", b"/raw/", b"/all/*"];
+        assert_eq!(exports.keys_below_package(), keys);
+        let plain = ExportsMap {
+            root: text(b"./index.js"),
+        };
+        assert!(plain.subpaths_that_lead_to(b"/index.js").is_empty());
+        assert!(plain.keys_below_package().is_empty());
+        // The folder of the package itself is a key of a folder too.
+        let open = ExportsMap {
+            root: map(&[(b".", text(b"./index.js")), (b"./", text(b"./"))]),
+        };
+        assert_eq!(open.subpaths_that_lead_to(b"/lib/a.js"), [b"/lib/a.js"]);
+        assert_eq!(open.keys_below_package(), [&b"/"[..]]);
+        assert!(open.written_subpaths().is_empty());
+    }
 }

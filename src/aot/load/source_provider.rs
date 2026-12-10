@@ -112,6 +112,8 @@ pub struct PathsOfProgram<'a> {
     pub entry_points: &'a [EntryPointPaths],
     pub folders: &'a [FolderPaths],
     pub program_files: &'a [EntryPointPaths],
+    /// `Compilation::levels_above_root`
+    pub levels_above_root: usize,
 }
 
 pub struct RefusedText<'a> {

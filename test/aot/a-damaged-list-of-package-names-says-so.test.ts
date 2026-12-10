@@ -1,5 +1,5 @@
 import { expect } from "bun:test";
-import { bunEnv, bunExe, isMacOS, tempDir } from "harness";
+import { bunEnv, bunExe, isMacOS, isWindows, tempDir } from "harness";
 import { chmodSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { run } from "./harness/run";
@@ -36,11 +36,14 @@ if (name) console.log(require(name));
       exitCode: 0,
     });
 
-    // The names lie one behind the other, in their order.
+    // The names lie one behind the other, in their order, each behind its length.
     const bytes = readFileSync(outfile);
-    const at = bytes.indexOf(Buffer.from("/node_modules/aaa-store/$bunfs"));
+    const name = (isWindows ? "B:/~BUN/root" : "/$bunfs/root") + "/node_modules/aaa-store";
+    const length = Buffer.alloc(4);
+    length.writeUInt32LE(name.length);
+    const at = bytes.indexOf(Buffer.concat([length, Buffer.from(name)]));
     expect(at).toBeGreaterThan(0);
-    bytes.write("zzz", at + "/node_modules/".length);
+    bytes.write("zzz", at + name.length + length.length - "aaa-store".length);
     writeFileSync(outfile, bytes);
     chmodSync(outfile, 0o755);
     const started = await run([outfile], String(dir), bunEnv);

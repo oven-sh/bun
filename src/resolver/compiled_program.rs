@@ -26,27 +26,28 @@ pub struct CompiledEntryPoint {
     pub module_path: &'static [u8],
 }
 
-/// A name that leads to an entry point and is not the path of its file: the name of a package, a key of its `exports`, a folder whose `package.json` names its main file, or what the program writes where it starts a Worker.
+/// What the program writes where it starts a Worker, which leads to an entry point and is not the path of its file, or a mark: a name that is hidden from a kind of load.
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
 pub struct CompiledPackageName {
-    /// The public path that the name would have as a file: `<folder>/node_modules/<name>`. That of a folder ends in `/`.
+    /// The public path that the name would have as a file. That of a mark has what tells its kind behind it.
     pub path: &'static [u8],
     /// Indices into `entry_points`: what `require` finds under the name, and what `import` finds.
     pub required: Option<u32>,
     pub imported: Option<u32>,
-    /// The name is that of a package with `exports`: below it only what is written down is found.
-    pub hides_other_paths: bool,
     /// The build asked for the name that way, and the `exports` of its package turned it away.
     pub is_hidden_from_require: bool,
     pub is_hidden_from_import: bool,
 }
 
-/// `package_names::FurtherPackageName`, as the executable holds it.
+/// `package_names::FurtherPackageName`, as the executable holds it: the name of a package, a key of its `exports`, a folder whose `package.json` names its main file, or a name that the build followed.
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
 pub struct CompiledFurtherPackageName {
+    /// The public path that the name would have as a file: `<folder>/node_modules/<name>`. That of a folder ends in `/`, and a name that the build followed stands behind its folder and `//`.
     pub path: &'static [u8],
+    /// The public paths of the compiled files that `require` finds under the name, and that `import` finds.
     pub required: Option<&'static [u8]>,
     pub imported: Option<&'static [u8]>,
+    /// The name is that of a package with `exports`: below it only what is written down is found.
     pub hides_other_paths: bool,
 }
 
@@ -158,6 +159,8 @@ pub struct CompiledProgram {
     root_folders_spelled: &'static [u8],
     /// How many folders above the root directory of the build the folder lies that `/$bunfs/_.._` stands for: one more than the highest file of the program. 0: no file lies above the root directory.
     levels_above_root: usize,
+    /// `CompiledProgram::highest_level_of_names`
+    highest_level_of_names: OnceLock<usize>,
     module_lookup: OnceLock<ModuleLookup>,
     test_of_path_starts: OnceLock<TestOfPathStart>,
     test_of_names_left_outside: OnceLock<TestOfNamesLeftOutside>,
@@ -196,6 +199,8 @@ pub struct HowNamed {
     /// The specifier was written as the name of a directory, like `./a/`.
     pub names_directory: bool,
     pub is_require: bool,
+    /// A name that the build wrote down leads only to an entry point. A path finds any compiled file.
+    pub finds_entry_points_alone: bool,
 }
 
 /// What an executable answers for a bare specifier.
@@ -212,6 +217,20 @@ const PARENT_OF_ROOT: &[u8] = b"_.._";
 
 /// Behind the public path of the folder of a package: the disk of the build held that folder, so `bun run` finds no copy of the package further up.
 pub const ENDS_SEARCH: &[u8] = b"//";
+
+/// Behind the public path of the folder of a package with `exports`: their keys below the package, each on a line. The build wrote a name down where a key leads to a compiled file. Any other name that a key gives may lead to a file on the disk.
+pub const KEYS_OF_EXPORTS: &[u8] = b"//*";
+
+/// Whether one of `keys`, which stand behind `KEYS_OF_EXPORTS`, gives `subpath` of its package, `/lib/a.js`, a target, as `ESModule::resolve_imports_exports` matches them.
+pub(crate) fn is_given_by_key(keys: &[u8], subpath: &[u8]) -> bool {
+    bun_core::strings::split(keys, b"\n").any(|key| match split_at_star(key) {
+        Some((start, end)) => {
+            subpath.len() >= key.len() && subpath.starts_with(start) && subpath.ends_with(end)
+        }
+        None if key.ends_with(b"/") => subpath.starts_with(key),
+        None => subpath == key,
+    })
+}
 
 /// Behind a public path without its extension, or that of a folder: on the disk of the build `bun run` finds a file under it that was not compiled.
 pub const LEADS_OUTSIDE: &[u8] = b"//.";
@@ -478,14 +497,14 @@ pub fn compare_source_paths(a: &[u8], b: &[u8]) -> Ordering {
     a.cmp(b)
 }
 
-fn is_in_directory(path: &[u8], directory: &[u8]) -> bool {
+pub(crate) fn is_in_directory(path: &[u8], directory: &[u8]) -> bool {
     path.len() > directory.len()
         && is_sep(path[directory.len()])
         && compare_source_paths(&path[..directory.len()], directory).is_eq()
 }
 
 /// Whether `path` sorts before every path in `directory`.
-fn sorts_before_directory_contents(path: &[u8], directory: &[u8]) -> bool {
+pub(crate) fn sorts_before_directory_contents(path: &[u8], directory: &[u8]) -> bool {
     match compare_source_paths(&path[..path.len().min(directory.len())], directory) {
         Ordering::Less => true,
         Ordering::Greater => false,
@@ -666,6 +685,7 @@ impl CompiledProgram {
             names_plugin: false,
             root_folders_spelled: b"",
             levels_above_root: 0,
+            highest_level_of_names: OnceLock::new(),
             module_lookup: OnceLock::new(),
             test_of_path_starts: OnceLock::new(),
             test_of_names_left_outside: OnceLock::new(),
@@ -1043,6 +1063,7 @@ impl CompiledProgram {
         let how = HowNamed {
             names_directory: Resolver::import_path_names_directory(specifier),
             is_require,
+            finds_entry_points_alone: false,
         };
         self.find_file_or_directory(&path, how, search, lookup)
     }
@@ -1058,6 +1079,7 @@ impl CompiledProgram {
         let how = HowNamed {
             names_directory: Resolver::import_path_names_directory(specifier),
             is_require,
+            finds_entry_points_alone: false,
         };
         !self.preserves_source_paths
             && (self.join_public_path(public_root, source_dir, specifier))
@@ -1121,6 +1143,7 @@ impl CompiledProgram {
         let how = HowNamed {
             names_directory: Resolver::import_path_names_directory(specifier),
             is_require,
+            finds_entry_points_alone: false,
         };
         self.search_image(|lookup| self.find_file_or_directory(&path, how, search, lookup))?
     }
@@ -1146,32 +1169,57 @@ impl CompiledProgram {
         let how = HowNamed {
             names_directory: Resolver::import_path_names_directory(specifier),
             is_require,
+            finds_entry_points_alone: false,
         };
         self.search_image(|lookup| self.find_file_or_directory(&path, how, search, lookup))?
     }
 
-    /// `Some(None)`: the build wrote the name down, and loaded that way it leads to no entry point.
-    fn find_package_name(&self, path: &[u8], is_require: bool) -> Option<Option<&'static [u8]>> {
-        let position = self
-            .package_names
-            .binary_search_by_key(&path, |name| name.path);
-        let Ok(position) = position else {
-            let further = &self.further_package_names;
-            let position = further.binary_search_by_key(&path, |name| name.path).ok()?;
-            let name = &further[position];
-            return Some(if is_require {
-                name.required
-            } else {
-                name.imported
-            });
-        };
-        let name = &self.package_names[position];
+    /// What the program writes where it starts a Worker.
+    fn find_written_name(&self, path: &[u8], is_require: bool) -> Option<Option<&'static [u8]>> {
+        let names = &self.package_names;
+        let position = names.binary_search_by_key(&path, |name| name.path).ok()?;
+        let name = &names[position];
         let entry_point = if is_require {
             name.required
         } else {
             name.imported
         };
         Some(entry_point.map(|index| self.entry_points[index as usize].module_path))
+    }
+
+    /// `Some(None)`: the build wrote the name down, and loaded that way it leads to no compiled file.
+    fn find_package_name(&self, path: &[u8], is_require: bool) -> Option<Option<&'static [u8]>> {
+        // Where the program starts a Worker by the name of a package, the name still leads where the package says.
+        let further = &self.further_package_names;
+        let Ok(position) = further.binary_search_by_key(&path, |name| name.path) else {
+            return self.find_written_name(path, is_require);
+        };
+        let name = &further[position];
+        Some(if is_require {
+            name.required
+        } else {
+            name.imported
+        })
+    }
+
+    /// `find_package_name` for `how`.
+    fn find_name(&self, path: &[u8], how: HowNamed) -> Option<Option<&'static [u8]>> {
+        if !how.finds_entry_points_alone {
+            return self.find_package_name(path, how.is_require);
+        }
+        let further = &self.further_package_names;
+        if let Ok(position) = further.binary_search_by_key(&path, |name| name.path) {
+            let name = &further[position];
+            let entry_point = |file: Option<&'static [u8]>| {
+                file.filter(|file| self.entry_point_by_module_path(file).is_some())
+            };
+            let (required, imported) = (entry_point(name.required), entry_point(name.imported));
+            // The name of a package that holds no entry point leaves what the program wrote in its place.
+            if required.is_some() || imported.is_some() || name.hides_other_paths {
+                return Some(if how.is_require { required } else { imported });
+            }
+        }
+        self.find_written_name(path, how.is_require)
     }
 
     pub fn find_name_that_build_followed(
@@ -1199,7 +1247,7 @@ impl CompiledProgram {
         if let Some(file) = find_file(path, how.names_directory, search, lookup) {
             return Some(file);
         }
-        if let Some(listed) = self.find_package_name(&[path, b"/"].concat(), how.is_require) {
+        if let Some(listed) = self.find_name(&[path, b"/"].concat(), how) {
             return listed;
         }
         // A program that runs in place has the paths of the host.
@@ -1210,15 +1258,26 @@ impl CompiledProgram {
         find_with_extensions(&[path, index].concat(), search, lookup)
     }
 
+    /// How many folders above the root directory of the build the highest folder lies that the build wrote a name down for. The public root of an executable is one, so the names are walked at the first question only.
+    fn highest_level_of_names(&self, public_root: &[u8]) -> usize {
+        *self.highest_level_of_names.get_or_init(|| {
+            let count_levels = |path: &[u8]| {
+                let below_root = split_path(path.strip_prefix(public_root).unwrap_or_default());
+                below_root
+                    .take_while(|segment| *segment == PARENT_OF_ROOT)
+                    .count()
+            };
+            let names = self.package_names.iter().map(|name| name.path);
+            let further_names = self.further_package_names.iter().map(|name| name.path);
+            let highest = names.chain(further_names).map(count_levels).max();
+            highest.unwrap_or(0)
+        })
+    }
+
     fn hides_other_paths(&self, package: &[u8]) -> bool {
-        let position = self
-            .package_names
-            .binary_search_by_key(&package, |name| name.path);
         let further = &self.further_package_names;
-        position.is_ok_and(|position| self.package_names[position].hides_other_paths)
-            || further
-                .binary_search_by_key(&package, |name| name.path)
-                .is_ok_and(|position| further[position].hides_other_paths)
+        let position = further.binary_search_by_key(&package, |name| name.path);
+        position.is_ok_and(|position| further[position].hides_other_paths)
     }
 
     fn is_hidden_name(&self, path: &[u8], is_require: bool) -> bool {
@@ -1263,6 +1322,7 @@ impl CompiledProgram {
             let how = HowNamed {
                 names_directory: Resolver::import_path_names_directory(&target),
                 is_require,
+                finds_entry_points_alone: false,
             };
             let path = self.join_public_path(public_root, folder, &target)?;
             self.find_file_or_directory(&path, how, search, lookup)
@@ -1312,12 +1372,37 @@ impl CompiledProgram {
                 source_dir,
                 specifier,
                 is_require,
+                false,
                 search,
             )
         });
         found.unwrap_or(PackageLookup::Unknown)
     }
 
+    /// `resolve_package` for a search through folders that a program lists, behind one of which nobody answers for: the build brings what such a list finds as entry points, and any other file that a name leads to from a later folder may be another folder's.
+    pub fn resolve_package_to_entry_point(
+        &self,
+        public_root: &[u8],
+        source_dir: &[u8],
+        specifier: &[u8],
+        is_require: bool,
+        search: &ExtensionSearch<'_>,
+    ) -> PackageLookup {
+        let found = self.search_image(|lookup| {
+            self.resolve_package_among(
+                lookup,
+                public_root,
+                source_dir,
+                specifier,
+                is_require,
+                true,
+                search,
+            )
+        });
+        found.unwrap_or(PackageLookup::Unknown)
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn resolve_package_among(
         &self,
         lookup: Lookup<'_>,
@@ -1325,6 +1410,7 @@ impl CompiledProgram {
         source_dir: &[u8],
         specifier: &[u8],
         is_require: bool,
+        finds_entry_points_alone: bool,
         search: &ExtensionSearch<'_>,
     ) -> PackageLookup {
         use PackageLookup::{Found, Hidden, Unknown};
@@ -1354,6 +1440,7 @@ impl CompiledProgram {
         let how = HowNamed {
             names_directory: as_path.ends_with(&[SEP]),
             is_require,
+            finds_entry_points_alone,
         };
         let package = find_name_of_package_with_exports(specifier);
         let levels = self.levels_above_root;
@@ -1361,17 +1448,7 @@ impl CompiledProgram {
         else {
             return Unknown;
         };
-        let count_levels = |path: &[u8]| {
-            let below_root = split_path(path.strip_prefix(public_root).unwrap_or_default());
-            below_root
-                .take_while(|segment| *segment == PARENT_OF_ROOT)
-                .count()
-        };
-
-        let names = self.package_names.iter().map(|name| name.path);
-        let further_names = self.further_package_names.iter().map(|name| name.path);
-        let highest_name = names.chain(further_names).map(count_levels).max();
-        let highest = highest_name.unwrap_or(0).max(levels);
+        let highest = self.highest_level_of_names(public_root).max(levels);
         loop {
             if folders.last() != Some(&&b"node_modules"[..]) {
                 let mut segments = folders.clone();
@@ -1385,27 +1462,44 @@ impl CompiledProgram {
                     && self.hides_other_paths(&[&node_modules[..], package].concat())
                 {
                     // A key of `exports` is compared as it is written, and none is written down with a separator at its end.
+                    let subpath = &specifier[package.len()..];
+                    let find =
+                        |name: &[u8]| self.find_name(&[&node_modules[..], name].concat(), how);
                     let listed = match specifier.ends_with(b"/") {
                         true => None,
-                        false => self.find_package_name(
-                            &[&node_modules[..], specifier].concat(),
-                            is_require,
-                        ),
+                        // `bun run` reads a name that ends in `.js`, and that the `exports` give no file, without that too. Where they give it a file of its own, the build wrote the name down.
+                        false => find(specifier).or_else(|| {
+                            let rest = subpath.strip_suffix(b".js").filter(|it| it.len() > 1)?;
+                            find(&specifier[..package.len() + rest.len()])
+                        }),
+                    };
+                    let is_left_to_disk = || {
+                        let mark = [&node_modules[..], package, KEYS_OF_EXPORTS].concat();
+                        let keys = self.find_package_name(&mark, is_require).flatten();
+                        let without_extension = subpath.strip_suffix(b".js");
+                        let spellings =
+                            [Some(subpath), without_extension.filter(|it| it.len() > 1)];
+                        keys.is_some_and(|keys| {
+                            let mut spellings = spellings.into_iter().flatten();
+                            spellings.any(|spelling| is_given_by_key(keys, spelling))
+                        })
                     };
                     return match listed {
                         Some(Some(found)) => Found(found),
                         Some(None) => Unknown,
-                        None if &specifier[package.len()..] == b"/package.json" => Unknown,
+                        None if subpath == b"/package.json" => Unknown,
+                        // The build wrote down the names that lead to compiled files. The disk may hold what another name leads to.
+                        None if self.allows_code_from_disk || is_left_to_disk() => Unknown,
                         None => Hidden,
                     };
                 }
                 push_segments(&mut segments, split_path(as_path));
                 let path = spell_public_path(public_root, levels, &segments);
                 let folder = match how.names_directory {
-                    true => self.find_package_name(&[&path[..], b"/"].concat(), is_require),
+                    true => self.find_name(&[&path[..], b"/"].concat(), how),
                     false => None,
                 };
-                if let Some(listed) = folder.or_else(|| self.find_package_name(&path, is_require)) {
+                if let Some(listed) = folder.or_else(|| self.find_name(&path, how)) {
                     return listed.map_or(Unknown, Found);
                 }
                 if let Some(found) = self.find_file_or_directory(&path, how, search, lookup) {
@@ -1459,17 +1553,23 @@ impl CompiledProgram {
             let entry_point = self.entry_point_by_module_path(path)?;
             Some(entry_point.module_path)
         };
+        // A Worker starts from an entry point. The path of the folder of a package is also the name of the package, which may lead to a compiled file that starts none.
+        let how = HowNamed {
+            names_directory: false,
+            is_require: false,
+            finds_entry_points_alone: true,
+        };
         let find_file = |specifier: &[u8]| {
             let names_directory = Resolver::import_path_names_directory(specifier);
             let Some(path) = self.join_public_path(public_root, public_root, specifier) else {
                 // `..` has left nothing of the root in a path that began there. The build wrote down what it leads to.
                 let written = bun_paths::to_portable(specifier);
-                return self.find_package_name(&written, false)?;
+                return self.find_name(&written, how)?;
             };
             if let Some(found) = self.entry_point_from_working_directory(public_root, specifier) {
                 return Some(found.module_path);
             }
-            match self.find_package_name(&path, false) {
+            match self.find_name(&path, how) {
                 Some(listed) if !names_directory => listed,
                 _ => self.resolve_module_among(
                     &lookup,
@@ -1488,8 +1588,15 @@ impl CompiledProgram {
                 return found;
             }
         }
-        let package =
-            self.resolve_package_among(&lookup, public_root, public_root, specifier, false, search);
+        let package = self.resolve_package_among(
+            &lookup,
+            public_root,
+            public_root,
+            specifier,
+            how.is_require,
+            how.finds_entry_points_alone,
+            search,
+        );
         let module = match package {
             PackageLookup::Found(module) => Some(module),
             PackageLookup::Hidden => None,
@@ -2136,9 +2243,19 @@ mod tests {
                     source_path: path,
                     module_path: path,
                 });
-                let order = (0..FILES.len() as u32).collect();
-                let names: [(&[u8], Option<u32>, Option<u32>, bool); 10] = [
-                    (HIDDEN_FROM_REQUIRE[2], None, None, false),
+                let marks = [
+                    HIDDEN_FROM_REQUIRE[2],
+                    HIDDEN_FROM_REQUIRE[0],
+                    HIDDEN_FROM_REQUIRE[1],
+                ];
+                let marks = marks.map(|path| CompiledPackageName {
+                    path,
+                    required: None,
+                    imported: None,
+                    is_hidden_from_require: true,
+                    is_hidden_from_import: false,
+                });
+                let names: [(&[u8], Option<usize>, Option<usize>, bool); 9] = [
                     (b"/$bunfs/root/node_modules/@scope/closed", None, None, true),
                     (
                         b"/$bunfs/root/node_modules/@scope/closed/feature",
@@ -2149,7 +2266,6 @@ mod tests {
                     (b"/$bunfs/root/node_modules/both", Some(4), Some(3), true),
                     (b"/$bunfs/root/node_modules/driver", Some(1), Some(1), false),
                     (b"/$bunfs/root/node_modules/driver/", Some(2), None, false),
-                    (HIDDEN_FROM_REQUIRE[0], None, None, false),
                     (b"/$bunfs/root/node_modules/orm/", None, None, false),
                     (HIDDEN_FROM_REQUIRE[1], None, Some(8), false),
                     (
@@ -2158,25 +2274,50 @@ mod tests {
                         None,
                         false,
                     ),
+                    (b"/$bunfs/root/node_modules/patterned", None, None, true),
                 ];
                 let names = names.map(|(path, required, imported, hides_other_paths)| {
-                    CompiledPackageName {
+                    CompiledFurtherPackageName {
                         path,
-                        required,
-                        imported,
+                        required: required.map(|file| FILES[file]),
+                        imported: imported.map(|file| FILES[file]),
                         hides_other_paths,
-                        is_hidden_from_require: HIDDEN_FROM_REQUIRE.contains(&path),
-                        is_hidden_from_import: false,
                     }
                 });
+                let keys: &[u8] = b"/parts/*.js\n/raw/\n/data\n/twin\n/twin.js";
+                let pattern_keys = CompiledFurtherPackageName {
+                    path: b"/$bunfs/root/node_modules/patterned//*",
+                    required: Some(keys),
+                    imported: Some(keys),
+                    hides_other_paths: false,
+                };
+                let twin = CompiledFurtherPackageName {
+                    path: b"/$bunfs/root/node_modules/patterned/twin",
+                    required: Some(FILES[0]),
+                    imported: Some(FILES[0]),
+                    hides_other_paths: false,
+                };
+                // A key gives the name with `.js` a file of its own, which is not compiled.
+                let twin_with_extension = CompiledFurtherPackageName {
+                    path: b"/$bunfs/root/node_modules/patterned/twin.js",
+                    required: None,
+                    imported: None,
+                    hides_other_paths: false,
+                };
+                let of_patterned = [pattern_keys, twin, twin_with_extension];
+                let names: Vec<CompiledFurtherPackageName> =
+                    names.into_iter().chain(of_patterned).collect();
+                let names: Box<[CompiledFurtherPackageName]> = names.into_boxed_slice();
+                // Only the first file is an entry point: the name of a package leads to any compiled file.
                 let program = CompiledProgram::new(
                     b"image",
                     None,
-                    entry_points.collect(),
-                    order,
+                    entry_points.take(1).collect(),
+                    Box::new([0]),
                     preserves_source_paths,
                 )
-                .with_package_names(Box::new(names));
+                .with_package_names(Box::new(marks))
+                .with_further_package_names(names.into());
                 program.set_module_lookup(find_file);
                 program.set_test_of_path_starts(|start| {
                     FILES.into_iter().any(|file| file.starts_with(start))
@@ -2304,6 +2445,9 @@ mod tests {
             #[test]
             fn package_with_exports_has_only_its_written_names() {
                 assert_eq!(require(ROOT, b"@scope/closed/feature"), Found(FILES[6]));
+                assert_eq!(require(ROOT, b"@scope/closed/feature.js"), Found(FILES[6]));
+                assert_eq!(require(ROOT, b"@scope/closed/feature.cjs"), Hidden);
+                assert_eq!(require(ROOT, b"@scope/closed/.js"), Hidden);
                 assert_eq!(require(ROOT, b"@scope/closed"), Unknown);
                 assert_eq!(require(ROOT, b"@scope/closed/package.json"), Unknown);
                 assert_eq!(require(ROOT, b"@scope"), Unknown);
@@ -2340,32 +2484,31 @@ mod tests {
             }
 
             #[test]
-            fn package_above_root_hides_paths_without_entry_points() {
+            fn package_above_root_hides_paths_without_compiled_files() {
                 let main = CompiledEntryPoint {
                     file_index: 0,
                     module_id: 0,
                     source_path: FILES[0],
                     module_path: FILES[0],
                 };
-                let name = |path, hides_other_paths, is_hidden_from_require| CompiledPackageName {
-                    path,
+                let closed: Box<[CompiledFurtherPackageName]> =
+                    Box::new([CompiledFurtherPackageName {
+                        path: b"/$bunfs/root/_.._/node_modules/closed",
+                        required: None,
+                        imported: None,
+                        hides_other_paths: true,
+                    }]);
+                let mark = CompiledPackageName {
+                    path: b"/$bunfs/root/_.._/node_modules/open/absent.js",
                     required: None,
                     imported: None,
-                    hides_other_paths,
-                    is_hidden_from_require,
+                    is_hidden_from_require: true,
                     is_hidden_from_import: false,
                 };
-                let names = [
-                    name(&b"/$bunfs/root/_.._/node_modules/closed"[..], true, false),
-                    name(
-                        b"/$bunfs/root/_.._/node_modules/open/absent.js",
-                        false,
-                        true,
-                    ),
-                ];
                 let program =
                     CompiledProgram::new(b"image", None, Box::new([main]), Box::new([0]), false)
-                        .with_package_names(Box::new(names));
+                        .with_package_names(Box::new([mark]))
+                        .with_further_package_names(closed.into());
                 program.set_module_lookup(find_file);
                 program.set_test_of_path_starts(|start| FILES[0].starts_with(start));
                 assert_eq!(
@@ -2379,6 +2522,131 @@ mod tests {
                 assert_eq!(find_in(&program, ROOT, b"open/absent.js", true), Hidden);
                 assert_eq!(find_in(&program, ROOT, b"open/absent.js", false), Unknown);
                 assert_eq!(find_in(&program, ROOT, b"other", true), Unknown);
+            }
+
+            #[test]
+            fn worker_starts_from_an_entry_point_alone() {
+                let entry_point = CompiledEntryPoint {
+                    file_index: 0,
+                    module_id: 0,
+                    source_path: b"/$bunfs/root/driver.js",
+                    module_path: b"/$bunfs/root/driver.js",
+                };
+                let names: Box<[CompiledFurtherPackageName]> = Box::new(
+                    [
+                        &b"/$bunfs/root/node_modules/driver"[..],
+                        b"/$bunfs/root/node_modules/orm",
+                    ]
+                    .map(|path| CompiledFurtherPackageName {
+                        path,
+                        required: Some(FILES[1]),
+                        imported: Some(FILES[1]),
+                        hides_other_paths: false,
+                    }),
+                );
+                let entry_points = Box::new([entry_point]);
+                let program =
+                    CompiledProgram::new(b"image", None, entry_points, Box::new([0]), false)
+                        .with_further_package_names(names.into());
+                let extensions = [Box::<[u8]>::from(&b".js"[..])];
+                let search = ExtensionSearch {
+                    extensions: &extensions,
+                    extra_extensions: &[],
+                    rewritten_extensions: &rewrite,
+                };
+                // The name of the package leads to a compiled file that is no entry point, and the file of that name in the root is one.
+                let started = program.resolve_entry_point(ROOT, b"driver", &search);
+                assert_eq!(started, Some(&entry_point));
+                assert_eq!(program.resolve_entry_point(ROOT, b"orm", &search), None);
+            }
+
+            #[test]
+            fn name_of_a_package_comes_before_what_a_worker_start_wrote() {
+                let entry_point = |index: u32, path| CompiledEntryPoint {
+                    file_index: index,
+                    module_id: index,
+                    source_path: path,
+                    module_path: path,
+                };
+                let entry_points = Box::new([entry_point(0, FILES[0]), entry_point(1, FILES[3])]);
+                let written = |path, entry_point| CompiledPackageName {
+                    path,
+                    required: Some(entry_point),
+                    imported: Some(entry_point),
+                    is_hidden_from_require: false,
+                    is_hidden_from_import: false,
+                };
+                let written = [
+                    written(&b"/$bunfs/root/node_modules/both"[..], 1),
+                    written(b"/$bunfs/root/node_modules/driver", 0),
+                    written(b"/$bunfs/root/node_modules/started", 0),
+                ];
+                let name = |path, required, imported| CompiledFurtherPackageName {
+                    path,
+                    required: Some(required),
+                    imported: Some(imported),
+                    hides_other_paths: false,
+                };
+                let names: Box<[CompiledFurtherPackageName]> = Box::new([
+                    name(&b"/$bunfs/root/node_modules/both"[..], FILES[4], FILES[3]),
+                    name(b"/$bunfs/root/node_modules/driver", FILES[1], FILES[1]),
+                ]);
+                let program =
+                    CompiledProgram::new(b"image", None, entry_points, Box::new([0, 1]), false)
+                        .with_package_names(Box::new(written))
+                        .with_further_package_names(names.into());
+                program.set_module_lookup(find_file);
+                let extensions = [Box::<[u8]>::from(&b".js"[..])];
+                let search = ExtensionSearch {
+                    extensions: &extensions,
+                    extra_extensions: &[],
+                    rewritten_extensions: &rewrite,
+                };
+                assert_eq!(find_in(&program, ROOT, b"both", true), Found(FILES[4]));
+                assert_eq!(find_in(&program, ROOT, b"both", false), Found(FILES[3]));
+                assert_eq!(find_in(&program, ROOT, b"driver", true), Found(FILES[1]));
+                assert_eq!(find_in(&program, ROOT, b"started", true), Found(FILES[0]));
+                let started = |name: &[u8]| {
+                    let entry_point = program.resolve_entry_point(ROOT, name, &search);
+                    entry_point.map(|it| it.module_path)
+                };
+                assert_eq!(started(b"both"), Some(FILES[3]));
+                // No name of the package leads to an entry point, so the Worker starts from what the program wrote.
+                assert_eq!(started(b"driver"), Some(FILES[0]));
+                assert_eq!(started(b"started"), Some(FILES[0]));
+                // The path of the folder of a package is the key of its name.
+                assert_eq!(started(b"./node_modules/driver"), Some(FILES[0]));
+                assert_eq!(started(b"./node_modules/both"), Some(FILES[3]));
+                let to_entry_point = |name: &[u8], is_require| {
+                    program.resolve_package_to_entry_point(ROOT, ROOT, name, is_require, &search)
+                };
+                assert_eq!(to_entry_point(b"both", false), Found(FILES[3]));
+                assert_eq!(to_entry_point(b"both", true), Unknown);
+                assert_eq!(to_entry_point(b"driver/lib/extra", true), Found(FILES[2]));
+            }
+
+            #[test]
+            fn name_that_no_written_key_gives_may_be_left_to_the_disk() {
+                let open = program(false).with_code_from_disk(true);
+                assert_eq!(find_in(&open, ROOT, b"both/common.cjs", true), Unknown);
+                assert_eq!(find_in(&open, ROOT, b"both", true), Found(FILES[4]));
+                assert_eq!(require(ROOT, b"both/common.cjs"), Hidden);
+                // A key may give the name a file that is not compiled.
+                assert_eq!(require(ROOT, b"patterned/parts/any.js"), Unknown);
+                assert_eq!(require(ROOT, b"patterned/raw/any.txt"), Unknown);
+                assert_eq!(require(ROOT, b"patterned/data"), Unknown);
+                assert_eq!(require(ROOT, b"patterned/data.js"), Unknown);
+                assert_eq!(require(ROOT, b"patterned/data/more"), Hidden);
+                assert_eq!(require(ROOT, b"patterned/twin"), Found(FILES[0]));
+                assert_eq!(require(ROOT, b"patterned/twin.js"), Unknown);
+                assert_eq!(require(ROOT, b"patterned/dat"), Hidden);
+                // `"./": "./"` gives every path below the package.
+                assert!(is_given_by_key(b"/", b"/lib/any.js"));
+                assert!(!is_given_by_key(b"/lib/", b"/any.js"));
+                assert_eq!(require(ROOT, b"patterned/parts/.js"), Hidden);
+                assert_eq!(require(ROOT, b"patterned/parts/any.cjs"), Hidden);
+                assert_eq!(require(ROOT, b"patterned/lib/any.js"), Hidden);
+                assert_eq!(require(ROOT, b"patterned"), Unknown);
             }
 
             #[test]

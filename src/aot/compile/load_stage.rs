@@ -48,7 +48,7 @@ use bun_sema::node::NodeData;
 use bun_sema::program::{
     CodeAnswer, CodeView, EntryPointsFound, FileId, Files, may_name_type_at_run_time,
 };
-use bun_sema::resolve::{CodeHost, CodeOptions};
+use bun_sema::resolve::{CodeHost, CodeImportKind, CodeOptions};
 use bun_sema::session::Session;
 use bun_sema::util::{FxHashMap, FxHashSet, SharedSort};
 use bun_sema_driver::host::Disk;
@@ -248,7 +248,7 @@ fn warn_of_guesses_left_out(
     for &file in files.compiled_files() {
         let folder = host.directory_of(files.file_name(file));
         let is_held = |name: &[u8]| {
-            let found = host.find_file_that_require_finds(&folder, name);
+            let found = host.find_file_that_bun_run_finds(&folder, name, CodeImportKind::Require);
             found.is_some_and(|path| held.contains(&path[..]))
         };
         let guessed = files.analysis(file).names_from_data_files.iter();
@@ -411,8 +411,21 @@ fn find_resolves_that_miss(view: ProgramView<'_, '_>, host: &LoadHost<'_>) -> Ve
             if takes_folder(resolver) && !given.get(1).is_some_and(|&it| is_own_folder(it)) {
                 continue;
             }
+            // The run asks as `import` does, unless the call says otherwise.
+            let is_require = given.get(2).is_some_and(|&it| {
+                matches!(
+                    analysis.decisions.constant(hir, it),
+                    FoldedValue::Constant(Constant::Boolean(false))
+                        | FoldedValue::ConstantOutsideDeadZone(Constant::Boolean(false))
+                )
+            });
+            let kind = match is_require {
+                true => CodeImportKind::Require,
+                false => CodeImportKind::Import,
+            };
             let folder = host.directory_of(files.file_name(file));
-            let found = host.find_file_that_require_finds(&folder, files.atoms().bytes(name));
+            let name = files.atoms().bytes(name);
+            let found = host.find_file_that_bun_run_finds(&folder, name, kind);
             if let Some(found) = found.filter(|found| !held.contains(&found[..])) {
                 let code = Code::ResolvedFileNotEmbedded;
                 let found = host.display_path_of(&found);

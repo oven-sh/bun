@@ -246,7 +246,6 @@ fn write_product(
             path: &name.public_path,
             required: name.required,
             imported: name.imported,
-            hides_other_paths: name.hides_other_paths,
             is_hidden_from_require: name.is_hidden_from_require,
             is_hidden_from_import: name.is_hidden_from_import,
         })

@@ -33,7 +33,7 @@ class Settlers {
   threads = this.slots.map(slot => new Thread(() => this.serve(slot)));
 
   async serve(slot) {
-    for (let idle = 0; !Atomics.load(this, "isDone"); ) {
+    for (let idle = 0; !Atomics.load(this, "isDone");) {
       let job = Atomics.exchange(slot, "job", null);
       idle = job ? 0 : idle + 1;
       for (; job; job = job.next) job.settle(job.value);
@@ -74,7 +74,8 @@ const cases = {
         const before = /(\d+)/.exec(`k${i}`)[1];
         const value = await gates[i++].promise;
         seen.push(Thread.current);
-        text += key + before + value + Object.keys(object).length + JSON.stringify({ i }) + /(\w)$/.test(key) + RegExp.$1;
+        text +=
+          key + before + value + Object.keys(object).length + JSON.stringify({ i }) + /(\w)$/.test(key) + RegExp.$1;
       }
       return text;
     }
@@ -173,7 +174,8 @@ const cases = {
   "an async generator moves between threads": () =>
     Settlers.run(async settlers => {
       async function* numbers(count) {
-        for (let i = 0; i < count; i++) yield i % 3 === 0 ? i : i % 3 === 1 ? settlers.later(i) : await settlers.later(i);
+        for (let i = 0; i < count; i++)
+          yield i % 3 === 0 ? i : i % 3 === 1 ? settlers.later(i) : await settlers.later(i);
       }
       async function* doubled(count) {
         for await (const i of numbers(count)) yield 2 * i;
@@ -200,7 +202,7 @@ const cases = {
     const consume = async id => {
       let sum = 0;
       if (id % 2) for await (const i of source) sum += i;
-      else for (let step; !(step = await source.next()).done; ) sum += step.value;
+      else for (let step; !(step = await source.next()).done;) sum += step.value;
       return sum;
     };
     const [a, b, c, d] = await inThreads(4, id => here(consume(id)));
@@ -224,10 +226,10 @@ const cases = {
     }
     for (const source of [plain(), guarded(), delegating(), plain().map(i => i)]) {
       const [a, b, c, d] = await inThreads(4, id => {
-        for (let sum = 0; ; ) {
+        for (let sum = 0; ;) {
           try {
             if (id % 2) for (const i of source) sum += i;
-            else for (let step; !(step = source.next()).done; ) sum += step.value;
+            else for (let step; !(step = source.next()).done;) sum += step.value;
             return sum;
           } catch (error) {
             same(error.message, "Generator is executing", "error");
@@ -276,6 +278,16 @@ const cases = {
         same(storage.getStore(), undefined, "outside");
       }
     });
+  },
+
+  async "a store ends with a job in which another thread made the first one"() {
+    let storage;
+    setImmediate(async () => {
+      await null;
+      new Thread(() => (storage = new AsyncLocalStorage()).run(1, () => {})).join();
+      storage.enterWith(2);
+    });
+    same(await new Promise(resolve => setImmediate(() => resolve(storage.getStore()))), undefined, "next callback");
   },
 };
 

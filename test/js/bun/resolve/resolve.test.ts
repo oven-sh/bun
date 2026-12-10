@@ -494,9 +494,15 @@ describe("NODE_PATH test", () => {
           ".": "./lib/index.js",
           "./api/types": "./lib/types.js",
           "./by-kind": { import: "./lib/esm.mjs", require: "./lib/cjs.cjs" },
+          "./css": { style: "./lib/style.css", default: "./lib/default.css" },
         },
       }),
       "first/exports-pkg/lib/esm.mjs": `export default "first/exports-pkg/lib/esm.mjs";`,
+      "first/exports-pkg/lib/style.css": `.from-style { color: red; }`,
+      "first/exports-pkg/lib/default.css": `.from-default { color: red; }`,
+      "first/exports-pkg/lib/hidden.css": `.from-hidden { color: red; }`,
+      "app/exported.css": `@import "exports-pkg/css";`,
+      "app/hidden.css": `@import "exports-pkg/lib/hidden.css";`,
       "first/@scope/pkg/package.json": JSON.stringify({ name: "@scope/pkg", exports: "./entry.js" }),
       "first/main-pkg/package.json": JSON.stringify({ name: "main-pkg", main: "./lib/index.js" }),
       "second/second-pkg/package.json": JSON.stringify({
@@ -622,6 +628,78 @@ describe("NODE_PATH test", () => {
       expect(result.stderr).toBe("");
       expect(result.stdout).toContain(`"first/exports-pkg/lib/types.js"`);
       expect(result.stdout).not.toContain(`"first/exports-pkg/api/types.js"`);
+      expect(result.exitCode).toBe(0);
+    });
+
+    it("is resolved through it by @import, with the style condition", async () => {
+      using dir = tempDir("node-path-exports-css", files());
+      const build = (entry: string) =>
+        bunRun(["build", join(String(dir), "app", entry)], { NODE_PATH: nodePath(String(dir)) });
+
+      const exported = await build("exported.css");
+      expect(exported.stderr).toBe("");
+      expect(exported.stdout).toContain(".from-style");
+      expect(exported.stdout).not.toContain(".from-default");
+      expect(exported.exitCode).toBe(0);
+
+      const hidden = await build("hidden.css");
+      expect(hidden.stderr).toContain(`Could not resolve: "exports-pkg/lib/hidden.css"`);
+      expect(hidden.stdout).not.toContain(".from-hidden");
+      expect(hidden.exitCode).toBe(1);
+    });
+
+    // Mode 0711: a package in the directory can be opened by name, and the directory cannot be listed.
+    it.skipIf(isWindows || isRoot)("is resolved through it in a directory that cannot be listed", async () => {
+      using dir = tempDir("node-path-exports-unlisted", files());
+      chmodSync(join(String(dir), "first"), 0o711);
+      try {
+        const specifiers = ["exports-pkg", "exports-pkg/api/types", "exports-pkg/lib/hidden.js"];
+        const result = await bunRun(
+          ["--no-install", join(String(dir), "app", "load.mjs"), JSON.stringify(specifiers)],
+          { NODE_PATH: nodePath(String(dir)) },
+        );
+        expect(result.stderr).toBe("");
+        expect(JSON.parse(result.stdout)).toEqual({
+          "exports-pkg": both("first/exports-pkg/lib/index.js"),
+          "exports-pkg/api/types": both("first/exports-pkg/lib/types.js"),
+          "exports-pkg/lib/hidden.js": notFound,
+        });
+        expect(result.exitCode).toBe(0);
+      } finally {
+        chmodSync(join(String(dir), "first"), 0o755);
+      }
+    });
+
+    // The resolver has read the NODE_PATH directory before the package is there.
+    it("is resolved through it when the package is new in a directory that was read", async () => {
+      using dir = tempDir("node-path-exports-late", {
+        "first/other/index.js": `module.exports = "other";`,
+        "app/late.cjs": `
+          const { mkdirSync, writeFileSync } = require("node:fs");
+          const { join } = require("node:path");
+          const attempt = specifier => {
+            try {
+              return require(specifier);
+            } catch (error) {
+              return error.code;
+            }
+          };
+          const loaded = [attempt("other"), attempt("absent")];
+          const lib = join(__dirname, "..", "first", "late-pkg", "lib");
+          mkdirSync(lib, { recursive: true });
+          writeFileSync(join(lib, "..", "package.json"), JSON.stringify({ main: "./lib/main.js", exports: "./lib/exported.js" }));
+          for (const name of ["main", "exported", "hidden"]) {
+            writeFileSync(join(lib, name + ".js"), "module.exports = " + JSON.stringify(name) + ";");
+          }
+          loaded.push(attempt("late-pkg"), attempt("late-pkg/lib/hidden.js"));
+          console.log(JSON.stringify(loaded));
+        `,
+      });
+      const result = await bunRun(["--no-install", join(String(dir), "app", "late.cjs")], {
+        NODE_PATH: nodePath(String(dir)),
+      });
+      expect(result.stderr).toBe("");
+      expect(JSON.parse(result.stdout)).toEqual(["other", "MODULE_NOT_FOUND", "exported", "MODULE_NOT_FOUND"]);
       expect(result.exitCode).toBe(0);
     });
   });

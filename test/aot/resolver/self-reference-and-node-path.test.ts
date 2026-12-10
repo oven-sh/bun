@@ -1,6 +1,7 @@
-import type { DirectoryTree } from "harness";
+import { expect } from "bun:test";
+import { bunEnv, bunExe, tempDir, type DirectoryTree } from "harness";
 import { delimiter, join } from "node:path";
-import { describe } from "../with-compiler";
+import { describe, test } from "../with-compiler";
 import { packageFiles, testResolution, type Pin, type ResolutionCase } from "./resolution-cases";
 
 type Answer = string | null | [onImport: string | null, onRequire: string | null];
@@ -178,3 +179,86 @@ const cases: ResolutionCase[] = [
 ];
 
 describe("code resolution", () => testResolution(cases));
+
+// The compiler lists the files that a computed specifier can name. Bun resolves each spelling. Both read the folders on disk.
+test('a computed specifier names what "exports" of a package in NODE_PATH has', async () => {
+  using tree = tempDir("aot-resolver-node-path-computed", {
+    "first/pkg/package.json": JSON.stringify({
+      exports: { "./named": "./lib/named.js", "./icons/*": "./dist/icons/*" },
+    }),
+    ...emptyFiles([
+      "app/importer.js",
+      "first/pkg/lib/named.js",
+      "first/pkg/lib/hidden.js",
+      "first/pkg/dist/icons/x.js",
+      "first/pkg/dist/icons/y.js",
+      "first/pkg@1.0.0/plain.js",
+      "second/pkg/lib/hidden.js",
+      "second/pkg/lib/second-only.js",
+    ]),
+  });
+  const root = String(tree);
+  const spellings = [
+    "pkg/named",
+    "pkg/icons/x.js",
+    "pkg/icons/y.js",
+    "pkg/package.json",
+    "pkg/lib/named.js",
+    "pkg/lib/hidden.js",
+    "pkg/lib/second-only.js",
+    "pkg/dist/icons/x.js",
+    "pkg@1.0.0/plain.js",
+  ];
+  const script = `
+    import { resolveComputedSpecifier } from "bun:internal-for-testing";
+    import { createRequire } from "node:module";
+    import { join, relative, sep } from "node:path";
+    const root = ${JSON.stringify(root)};
+    const importer = join(root, "app", "importer.js");
+    const answer = path => relative(root, path).split(sep).join("/");
+    const find = resolve => specifier => {
+      try {
+        return [answer(resolve(specifier))];
+      } catch {
+        return [];
+      }
+    };
+    const resolvers = {
+      import: find(specifier => Bun.resolveSync(specifier, join(root, "app"))),
+      require: find(createRequire(importer).resolve),
+    };
+    const listed = {};
+    for (const kind of ["import", "require"]) {
+      for (const prefix of ["pkg/", "pkg@1.0.0/"]) {
+        const spellings = ${JSON.stringify(spellings)}.filter(it => it.startsWith(prefix));
+        listed[kind + " " + prefix] = {
+          compiled: resolveComputedSpecifier(importer, prefix, "", kind).candidates?.map(answer).sort(),
+          atRunTime: [...new Set(spellings.flatMap(resolvers[kind]))].sort(),
+        };
+      }
+    }
+    console.log(JSON.stringify(listed));
+  `;
+  await using proc = Bun.spawn({
+    cmd: [bunExe(), "--no-install", "-e", script],
+    cwd: root,
+    env: { ...bunEnv, NODE_PATH: [join(root, "first"), join(root, "second")].join(delimiter) },
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  expect({ exitCode, stderr: exitCode === 0 ? "" : stderr }).toEqual({ exitCode: 0, stderr: "" });
+  const inPackage = [
+    "first/pkg/dist/icons/x.js",
+    "first/pkg/dist/icons/y.js",
+    "first/pkg/lib/named.js",
+    "first/pkg/package.json",
+  ];
+  const inFolderWithVersion = ["first/pkg@1.0.0/plain.js"];
+  expect(JSON.parse(stdout)).toEqual({
+    "import pkg/": { compiled: inPackage, atRunTime: inPackage },
+    "import pkg@1.0.0/": { compiled: inFolderWithVersion, atRunTime: inFolderWithVersion },
+    "require pkg/": { compiled: inPackage, atRunTime: inPackage },
+    "require pkg@1.0.0/": { compiled: inFolderWithVersion, atRunTime: inFolderWithVersion },
+  });
+});

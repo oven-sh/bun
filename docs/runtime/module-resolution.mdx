@@ -269,7 +269,9 @@ NODE_PATH=./packages:./lib bun run src/index.js  # Unix/macOS
 NODE_PATH="./packages;./lib" bun run src/index.js  # Windows
 ```
 
-A package in a `NODE_PATH` directory resolves the same way as a package in `node_modules`. If its `package.json` has `"exports"`, Bun resolves the package through `"exports"`. An import of a file that `"exports"` does not list fails, and Bun does not look in the remaining `NODE_PATH` directories.
+Bun reads the `"exports"` field of a package that it finds in a `NODE_PATH` directory. An import of a file that `"exports"` does not list fails, and Bun does not look in the remaining `NODE_PATH` directories.
+
+Other rules still differ from `node_modules`. For a path without an extension, Bun tries `.ts` before `.js` in a `NODE_PATH` directory. A specifier with a version, such as `foo@1.0.0`, names a folder with that exact name.
 
 ### Custom conditions
 

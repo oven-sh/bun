@@ -2827,7 +2827,8 @@ impl<'a> Resolver<'a> {
             for path in node_path.split(|&b| b == delim).filter(|s| !s.is_empty()) {
                 let cwd = bun_core::top_level_dir();
                 let path = bun_sys::typed_spelling(cwd, path, from_portable_rooted);
-                // `name@version` is not the name of a folder here. It is left to auto-install.
+                // Unlike the walk, `name@version` does not select the folder `name` here. A folder
+                // spelled `name@version` is probed below without reading its "exports".
                 if let Some(esm) = esm_.as_ref().filter(|esm| esm.version.is_empty())
                     && let Some(status) =
                         this.resolve_from_node_path_exports(&path, esm, source_dir_info, kind, out)
@@ -3573,15 +3574,6 @@ impl<'a> Resolver<'a> {
     ) -> Option<MatchStatus> {
         let abs_package_path: &[u8] =
             abs_path_in(bufs!(esm_absolute_package_path), &[node_path, esm.name])?;
-        // `dir_info_cached` does not remember ENOTDIR. Without this check it opens a file of
-        // this name (`NODE_PATH/name.js` for `require("name.js")`) on every resolve.
-        let parent = bun_paths::dirname(abs_package_path)?;
-        let parent_dir_info = self.dir_info_cached(parent).ok().flatten()?;
-        let entry =
-            parent_dir_info.get_entry(self.generation, bun_paths::basename(abs_package_path))?;
-        if entry.entry().kind(self.rfs_ref(), self.store_fd) != Fs::file_system::EntryKind::Dir {
-            return None;
-        }
         let pkg_dir_info = self.dir_info_cached(abs_package_path).ok().flatten()?;
         if let Some(debug) = self.debug_logs.as_mut() {
             debug.add_note_fmt(format_args!(

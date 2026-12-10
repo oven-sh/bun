@@ -454,7 +454,7 @@ pub(super) fn find_in_exports_of_node_path_package<H: Host + ?Sized>(
     node_path: &[u8],
 ) -> Option<FoundCode> {
     let (name, subpath) = parse_package_specifier(search.specifier)?;
-    // A name with a version is not the name of a folder in a `NODE_PATH` entry.
+    // The resolver reads "exports" in a `NODE_PATH` entry only for a name with no version.
     if written_package_name(search.specifier) != Some(name) {
         return None;
     }

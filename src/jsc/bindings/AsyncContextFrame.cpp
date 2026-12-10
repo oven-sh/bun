@@ -181,7 +181,7 @@ extern "C" bool AsyncContextFrame__isOfStoppedGraph(JSGlobalObject* globalObject
         if (Bun::shouldDropCallbackOfStoppedModuleGraph(defaultGlobalObject(global), wrapper->context.get())) [[unlikely]] \
             return jsUndefined();                                                                                          \
         functionObject = uncheckedDowncast<JSC::JSObject>(wrapper->callback.get());                                        \
-        asyncContextData = global->asyncContextData();                                                               \
+        asyncContextData = global->asyncContextData();                                                                     \
         restoreAsyncContext = asyncContextData->getInternalField(0);                                                       \
         asyncContextData->putInternalField(vm, 0, wrapper->context.get());                                                 \
     }                                                                                                                      \

@@ -1,8 +1,10 @@
-import { expect, test } from "bun:test";
-import { bunEnv, bunExe, tempDir } from "harness";
+import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import { bunEnv, bunExe, isWindows, tempDir } from "harness";
 import { join } from "node:path";
 
-test.concurrent.each([
+const fixture = join(import.meta.dir, "gc-fixture.ts");
+
+const cases = [
   "statistics count the objects of every thread",
   "heap snapshots have the objects of every thread",
   "a thread that waits in its event loop frees its dead objects",
@@ -11,14 +13,37 @@ test.concurrent.each([
   "the sampling profiler sees a function that another thread has made",
   "precise coverage has a script that only another thread has run",
   "Workers end while their threads collect",
-])("%s", async name => {
-  await using proc = Bun.spawn({
-    cmd: [bunExe(), "--useJSThreads", join(import.meta.dir, "gc-fixture.ts"), name],
-    env: bunEnv,
-    stderr: "pipe",
-  });
+];
+
+async function run(...cmd: string[]) {
+  await using proc = Bun.spawn({ cmd, env: bunEnv, stderr: "pipe" });
   const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
-  expect({ stdout, stderr, exitCode }).toEqual({ stdout: "ok\n", stderr: "", exitCode: 0 });
+  return { stdout, stderr, exitCode };
+}
+
+const ok = { stdout: "ok\n", stderr: "", exitCode: 0 };
+
+describe("bun --useJSThreads", () => {
+  test.concurrent.each(cases)("%s", async name => {
+    expect(await run(bunExe(), "--useJSThreads", fixture, name)).toEqual(ok);
+  });
+});
+
+describe("bun compile", () => {
+  let dir: ReturnType<typeof tempDir>;
+  let executable: string;
+
+  beforeAll(async () => {
+    dir = tempDir("threads-gc", {});
+    executable = join(String(dir), isWindows ? "gc.exe" : "gc");
+    expect(await run(bunExe(), "compile", fixture, "--outfile", executable)).toMatchObject({ exitCode: 0 });
+  }, 120_000);
+
+  afterAll(() => dir[Symbol.dispose]());
+
+  test.concurrent.each(cases)("%s", async name => {
+    expect(await run(executable, name)).toEqual(ok);
+  });
 });
 
 test.concurrent("a debugger that attaches late pauses the main thread, and the others go on collecting", async () => {

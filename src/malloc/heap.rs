@@ -143,6 +143,7 @@ impl Heap {
         if !(shard.heap.is(self) && shard.thread.is(thread)) {
             return;
         }
+        crate::free::list_put_off(shard);
         thread.detach(shard, &orphans::abandon_for_good);
         let mut link = &self.others;
         while let Some(other) = link.get() {

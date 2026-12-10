@@ -443,8 +443,6 @@ pub(crate) const AUTO_PARAMS: &[ParamType] = concat_params!(
 
 pub(crate) const AUTO_REQUIREMENTS: [RuntimeRequirement; AUTO_PARAMS.len()] =
     startup_options::requirements_of(AUTO_PARAMS, AUTO_REQUIREMENT_ROWS);
-pub(crate) const JS_THREADS_PARAM: usize =
-    startup_options::index_of_long(AUTO_PARAMS, b"useJSThreads");
 pub(crate) const UNHANDLED_REJECTIONS_PARAM: usize =
     startup_options::index_of_long(AUTO_PARAMS, b"unhandled-rejections");
 pub(crate) const CODE_GENERATION_PARAM: usize =
@@ -580,7 +578,10 @@ pub(crate) const AUTO_REQUIREMENT_ROWS: &[RequirementRow] = {
             Long(b"sql-preconnect"),
             RuntimeRequirement::Feature(Feature::Sql),
         ),
-        (Long(b"useJSThreads"), Nothing),
+        (
+            Long(b"useJSThreads"),
+            RuntimeRequirement::Feature(Feature::Threads),
+        ),
         (Long(b"no-addons"), Nothing),
         (Long(b"no-ffi-cc"), Nothing),
         (Long(b"disallow-code-generation-from-strings"), Nothing),

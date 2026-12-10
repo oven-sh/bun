@@ -459,7 +459,9 @@ pub(crate) fn resolve<'a>(flags: &CompileFlags<'a>) -> Result<CompileSettings, O
         admits_inspector,
         features_of_embedded_options: embedded.features(),
         warns_of_rejections: embedded.warns_of_rejections,
-        asks_for_js_threads: embedded.asks_for_js_threads,
+        asks_for_js_threads: embedded
+            .features()
+            .contains(&bun_removable_features::Feature::Threads),
         loads_code_from_disk: flags.allows_code_from_disk,
         runs_in_place: flags.is_in_place,
         looks_for_type_errors: flags.checks_types,

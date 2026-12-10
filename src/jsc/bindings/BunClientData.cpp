@@ -183,7 +183,7 @@ void JSVMClientData::create(VM* vm, void* bunVM, WorkerKind workerKind)
 
     clientData->builtinFunctions().exportNames();
     if (JSC::threadsEnabled())
-        Bun::hostThreadsOf(*vm);
+        JSC::callRemovable<JSC::RemovableFeature::Threads, JSC::RemovedFeatureStub::Abort, Bun::hostThreadsOf>(*vm);
 }
 
 JSC::GCClient::IsoSubspace* subspaceForImplSlow(JSC::VM& vm, const SubspaceForInit& init, SubspaceSlots slots, const JSC::HeapCellType& (*getCustomHeapCellType)())

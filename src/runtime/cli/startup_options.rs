@@ -14,7 +14,7 @@ use bun_trim::OptionRequirement;
 
 use crate::cli::arguments::{
     AUTO_REQUIREMENTS, AUTO_TABLE, BUNDLED_CA_PARAM, CODE_GENERATION_PARAM, HOT_RELOAD_PARAMS,
-    INSTALL_PARAM, JS_THREADS_PARAM, NODE_SHORT_ALIASES, ParamType, UNHANDLED_REJECTIONS_PARAM,
+    INSTALL_PARAM, NODE_SHORT_ALIASES, ParamType, UNHANDLED_REJECTIONS_PARAM,
 };
 
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
@@ -262,7 +262,6 @@ pub(crate) struct ExecArgvOptions {
     pub code_generation_from_strings: CodeGenerationFromStrings,
     /// `--unhandled-rejections`, whatever its mode: each mode but the default makes the run time print a warning for some rejection.
     pub warns_of_rejections: bool,
-    pub asks_for_js_threads: bool,
 }
 
 impl ExecArgvOptions {
@@ -360,7 +359,6 @@ fn read_option_words(words: &[&[u8]]) -> ExecArgvOptions {
             .unwrap_or(CodeGenerationFromStrings::Allowed),
         warns_of_rejections: (options.iter())
             .any(|option| option.index == UNHANDLED_REJECTIONS_PARAM),
-        asks_for_js_threads: (options.iter()).any(|option| option.index == JS_THREADS_PARAM),
     }
 }
 

@@ -101,11 +101,6 @@ enum Interest {
     TestedBinding(Sym),
     CalledBinding(Sym, ModuleRef),
     CalledOffNamespace(Sym, ModuleRef),
-    CalledOffLoaded {
-        function: Sym,
-        module: ModuleRef,
-        is_handed_on: bool,
-    },
     Evaluation(ModuleRef),
     Require {
         referrer: ModuleRef,
@@ -396,8 +391,6 @@ struct FileScan<'a, 's> {
     units_of_private_names: FxHashMap<PrivateNameId, u32>,
     units_of_references: RefCell<Vec<u32>>,
     references: ReferencesOfFile,
-    /// Modules that `import()` loads and whose objects go out of sight.
-    modules_handed_on: FxHashSet<ModuleRef>,
     has_compiled_components: bool,
 }
 
@@ -427,7 +420,6 @@ impl<'a, 's> FileScan<'a, 's> {
             units_of_private_names: FxHashMap::default(),
             units_of_references: RefCell::new(Vec::new()),
             references: ReferencesOfFile::default(),
-            modules_handed_on: FxHashSet::default(),
             has_compiled_components: parsed_source(input.files, file)
                 .is_some_and(|source| source.has_compiled_components),
         }
@@ -2011,7 +2003,6 @@ impl<'a, 's> FileScan<'a, 's> {
                             self.add_names_read(call, target, &names);
                             continue;
                         }
-                        self.modules_handed_on.insert(target);
                         if !self.input.makes_executable {
                             let mut interests = take(&mut self.units.interests[region]);
                             let is_read_by_names = self.add_names_read_from_awaited_import(
@@ -2764,17 +2755,6 @@ impl<'a, 's> Walk<'a, 's> {
             }
     }
 
-    /// A bundle calls a function off `import * as names` as it calls any import: without the object.
-    fn is_called_with_namespace(&self, defined: Sym, can_read_this: bool) -> bool {
-        if self.input.calls_pass_namespaces {
-            return can_read_this;
-        }
-        let Sym { file, id } = defined;
-        let (hir, bound) = (self.input.files.hir(file), self.input.files.bound(file));
-        let function = bound.binding_initializer(hir, id).function(hir);
-        function.is_some_and(|function| self.reads_this(file, function))
-    }
-
     fn can_read_this(&self, defined: Sym) -> bool {
         let Sym { file, id } = defined;
         let (hir, bound) = (self.input.files.hir(file), self.input.files.bound(file));
@@ -3317,22 +3297,39 @@ impl Reacher<'_, '_, '_> {
             return;
         }
         let mut is_led_by_statement = find_exporter(exporters, importer).is_some();
-        for request in graph.requests(importer) {
-            let (ModuleRef::File(target) | ModuleRef::Facade(target)) = request.target else {
-                continue;
-            };
-            if let Some(exporter) = find_exporter(exporters, target) {
-                is_led_by_statement |= request.kind == ModuleRequestKind::Import;
-                if !exporter.is_by_star
-                    || !graph.has_no_side_effects(target)
-                    || walk.is_run_by_call[target.idx()]
+        let requests = graph.requests(importer);
+        let mut reach = |request: &ModuleRequest, exporter: Exporter| {
+            is_led_by_statement |= request.kind == ModuleRequestKind::Import;
+            let target = exporter.file;
+            if !exporter.is_by_star
+                || !graph.has_no_side_effects(target)
+                || walk.is_run_by_call[target.idx()]
+            {
+                self.note_statement_runs(importer, request.target);
+                self.evaluate(request.target);
+            } else {
+                self.reach_imports_of_skipped_file(target);
+            }
+            self.reach_files_between(target, item);
+        };
+        // A file may have `export *` of many others, few of which export a given name.
+        if requests.len() > 16 && exporters.len() < requests.len() {
+            let mut found: SmallVec<[(u32, Exporter); 4]> = SmallVec::new();
+            for &exporter in exporters {
+                let places = graph.request_places(importer, exporter.file);
+                found.extend(places.map(|place| (place, exporter)));
+            }
+            found.shared_sort_unstable_by_key(|entry| entry.0);
+            for (place, exporter) in found {
+                reach(&requests[place as usize], exporter);
+            }
+        } else {
+            for request in requests {
+                if let ModuleRef::File(target) | ModuleRef::Facade(target) = request.target
+                    && let Some(exporter) = find_exporter(exporters, target)
                 {
-                    self.note_statement_runs(importer, request.target);
-                    self.evaluate(request.target);
-                } else {
-                    self.reach_imports_of_skipped_file(target);
+                    reach(request, exporter);
                 }
-                self.reach_files_between(target, item);
             }
         }
         if let ModuleRef::Runtime(module) = definer
@@ -3651,14 +3648,8 @@ impl Reacher<'_, '_, '_> {
                 continue;
             }
             // The run searches these stars too, and the name of a file hides the same name behind its own stars.
-            for request in graph.requests(file) {
-                if let ModuleRef::File(star) = request.target
-                    && request.is_dynamic_star_export
-                    && graph.has_dynamic_names(star)
-                    && graph.lists_export(request.target, name, atoms)
-                {
-                    read(star, name);
-                }
+            for &(_, star) in graph.dynamic_stars_that_list(file, name) {
+                read(star, name);
             }
         }
     }
@@ -3915,7 +3906,7 @@ impl Reacher<'_, '_, '_> {
     }
 
     fn call_off_namespace(&mut self, defined: Sym, accessed: ModuleRef, can_read_this: bool) {
-        if self.walk.is_called_with_namespace(defined, can_read_this) {
+        if can_read_this {
             self.found.functions_given_namespaces.push(defined);
             self.reach_every_export(accessed);
         }
@@ -3973,19 +3964,6 @@ impl Reacher<'_, '_, '_> {
                 self.reach_files_between(file, ExportedItem::Variable(defined));
                 let can_read_this = self.reach_binding(defined);
                 self.call_off_namespace(defined, accessed, can_read_this);
-            }
-            Interest::CalledOffLoaded {
-                function,
-                module,
-                is_handed_on,
-            } => {
-                let can_read_this = self.reach_binding(function);
-                if is_handed_on && can_read_this {
-                    self.found.functions_given_namespaces.push(function);
-                    self.reach_every_export(module);
-                } else {
-                    self.call_off_namespace(function, module, can_read_this);
-                }
             }
             Interest::Evaluation(module) => self.evaluate(module),
             Interest::Require { referrer, target } => {

@@ -166,6 +166,8 @@ pub(super) struct FlowLoopCheck {
     pub(super) is_walk: bool,
     /// The last signature of each call, with the index from which computing it tainted frames.
     calls: crate::util::FxHashMap<(FileId, ExprId), (ResolvedCall, usize)>,
+    /// The same for the types of names.
+    types: crate::util::FxHashMap<(FileId, ExprId), (TypeId, usize)>,
 }
 
 /// An entry of `Checker::resolved_meanwhile`.
@@ -604,6 +606,7 @@ impl<'p, 's> Checker<'p, 's> {
             skips_context_sensitive,
             is_walk: false,
             calls: Default::default(),
+            types: Default::default(),
         });
         true
     }
@@ -613,19 +616,65 @@ impl<'p, 's> Checker<'p, 's> {
     /// then. Otherwise it resolves each call again, and all the calls around it, for the contextual type of an argument.
     #[cold]
     fn signature_of_flow_loop_check(&mut self, file: FileId, call: ExprId) -> Option<ResolvedCall> {
-        let check = self.flow_loop_checks.last()?;
-        if !check.is_walk
-            || !self.is_checking_in_flow_loop
-            || check.contexts != self.inference_contexts.len()
-        {
-            return None;
-        }
-        let (pushed_at, &(resolved, taint)) = (check.pushed_at, check.calls.get(&(file, call))?);
-        if self.flow_loop_pushed_at() != Some(pushed_at) {
-            return None;
-        }
+        let check = self.flow_loop_check_in_walk()?;
+        let &(resolved, taint) = check.calls.get(&(file, call))?;
         self.taint_from(taint);
         Some(resolved)
+    }
+
+    /// `signature_of_flow_loop_check` for the type of `e`, which isn't cached either. Otherwise the visit of each
+    /// expression in `e` computes its type again, along with the types of all the loops that it leads to.
+    #[cold]
+    pub(super) fn type_of_flow_loop_check(&mut self, file: FileId, e: ExprId) -> Option<TypeId> {
+        let check = self.flow_loop_check_in_walk()?;
+        let &(ty, taint) = check.types.get(&(file, e))?;
+        self.taint_from(taint);
+        Some(ty)
+    }
+
+    fn flow_loop_check_in_walk(&self) -> Option<&FlowLoopCheck> {
+        let check = self.flow_loop_checks.last()?;
+        let is_in_walk = check.is_walk
+            && self.is_checking_in_flow_loop
+            && check.contexts == self.inference_contexts.len()
+            && self.flow_loop_pushed_at() == Some(check.pushed_at);
+        is_in_walk.then_some(check)
+    }
+
+    /// Call when `e`'s type was computed, and not cached, while a loop is being analyzed. `serial` is `work` when that
+    /// began, and `interruptions` is what there were then.
+    #[cold]
+    pub(super) fn note_type_in_flow_loop(
+        &mut self,
+        file: FileId,
+        e: ExprId,
+        ty: TypeId,
+        (serial, interruptions): (u64, (u64, u64, u64)),
+    ) {
+        // The outermost visit finds the types again: that completes the types of loops that an error can depend on. Only the
+        // work of a visit inside another one multiplies.
+        if self.flow_loop_checks.len() < 2 {
+            return;
+        }
+        let pushed_at = self.flow_loop_pushed_at();
+        if self.rejected_at >= serial
+            || interruptions != self.interruptions()
+            || ty == TypeId::UNRESOLVED
+        {
+            return;
+        }
+        // Only a name leads to loops by itself. The visit of any other expression reports what finding its type doesn't.
+        if !matches!(self.hir(file).checked_kind(e), ExprKind::Ident(_)) {
+            return;
+        }
+        let taint = self.lowest_taint_since(serial);
+        let contexts = self.inference_contexts.len();
+        if let Some(check) = self.flow_loop_checks.last_mut()
+            && pushed_at == Some(check.pushed_at)
+            && check.contexts == contexts
+        {
+            check.types.insert((file, e), (ty, taint));
+        }
     }
 
     /// Call when `call`'s signature was resolved while a loop is being analyzed. `serial` is `work` when that began.
@@ -1403,6 +1452,7 @@ impl<'p, 's> Checker<'p, 's> {
         // resolved again, the arguments are already being checked, and they're checked again,
         // uncached (`checkExpression`), with no re-entrancy guard.
         let outer = (self.resolution_start != self.stack.len()).then(|| self.begin_recheck());
+        self.untyped_calls.push(self.stack.len());
         for arg in self.hir(file).ids(args) {
             let ty = self.type_of_expr(file, arg);
             // `checkSpreadExpression`
@@ -1410,6 +1460,7 @@ impl<'p, 's> Checker<'p, 's> {
                 self.check_iterated_type_of_spread_element(file, ty, operand);
             }
         }
+        self.untyped_calls.pop();
         if let Some(outer) = outer {
             self.end_recheck(outer);
         }

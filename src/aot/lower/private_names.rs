@@ -322,6 +322,7 @@ _Counter_x = new WeakMap(), _Counter_instances = new WeakSet(), _Counter_step = 
             reparses_function_sources: false,
             removable: Default::default(),
             minifies_identifiers: false,
+            minifies_whitespace: false,
             obfuscates: false,
             runs_tests: false,
             divides_small_files: false,

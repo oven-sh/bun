@@ -2829,6 +2829,12 @@ pub(crate) mod __gated_printer {
                         if wrap_with_to_cjs {
                             self.print(b")");
                         }
+                        if record
+                            .flags
+                            .contains(ImportRecordFlags::RETURNS_MODULE_EXPORTS)
+                        {
+                            self.print(b"[\"module.exports\"]");
+                        }
                     }
                 } else {
                     if !meta.exports_ref.is_empty() {

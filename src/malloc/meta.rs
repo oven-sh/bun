@@ -29,7 +29,7 @@ fn map_between_guards(size: usize) -> Option<usize> {
     let start = os::reserve(0, mapped, false)?;
     // SAFETY: both ranges are in the mapping that was just made.
     unsafe {
-        if !os::commit(start + guard, size) {
+        if !os::commit(start + guard, size, true) {
             os::release(start, mapped);
             return None;
         }
@@ -47,7 +47,7 @@ fn take_spare(size: usize) -> Option<usize> {
     let left = SPARE_LEFT.get().checked_sub(size)?;
     let start = SPARE_END.get() - SPARE_LEFT.get();
     // SAFETY: the range is in the first mapping, and not yet in use.
-    unsafe { os::commit(start, size) }.then(|| {
+    unsafe { os::commit(start, size, true) }.then(|| {
         SPARE_LEFT.set(left);
         start
     })

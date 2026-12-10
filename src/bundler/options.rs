@@ -1377,8 +1377,6 @@ pub struct BundleOptions<'a> {
     pub force_node_env: ForceNodeEnv,
     /// An explicit `env: "disable"` left `process.env.NODE_ENV` to the process that runs this bundle.
     pub(crate) node_env_at_runtime: bool,
-    /// The `jsx` option of `Bun.build` asks for the development transform.
-    pub jsx_development_asked: bool,
     /// What [`Self::leave_node_env_to_runtime`] took out of `define`. The page of an HTML import takes it back.
     pub(crate) defines_left_to_runtime: Vec<defines::DotDefine>,
 
@@ -1433,7 +1431,7 @@ impl<'a> BundleOptions<'a> {
 
     pub(crate) fn forced_jsx_development(&self) -> bool {
         // React picks its build when the bundle runs, and only its development build has `jsxDEV`.
-        if self.node_env_at_runtime && !self.jsx_development_asked {
+        if self.node_env_at_runtime && self.stated_jsx_development() != Some(true) {
             return false;
         }
         match self.force_node_env {
@@ -1476,6 +1474,19 @@ impl<'a> BundleOptions<'a> {
             }
         }
         self.node_env_at_runtime = false;
+    }
+
+    /// `transform_options.jsx` is there, and neither it nor `NODE_ENV` says development or production.
+    pub(crate) fn leaves_jsx_development_to_tsconfig(&self) -> bool {
+        self.force_node_env == ForceNodeEnv::Unspecified
+            && !self.production
+            && self.transform_options.jsx.is_some()
+            && self.stated_jsx_development().is_none()
+    }
+
+    /// Development or production, as bunfig.toml, a `--jsx-*` flag or `Bun.build({ jsx })` says.
+    fn stated_jsx_development(&self) -> Option<bool> {
+        self.transform_options.jsx.as_ref()?.development
     }
 
     /// Per-worker deep clone — replaces the prior bitwise
@@ -1617,7 +1628,6 @@ impl<'a> BundleOptions<'a> {
             supports_multiple_outputs: self.supports_multiple_outputs,
             force_node_env: self.force_node_env,
             node_env_at_runtime: self.node_env_at_runtime,
-            jsx_development_asked: self.jsx_development_asked,
             defines_left_to_runtime: self.defines_left_to_runtime.clone(),
             ignore_module_resolution_errors: self.ignore_module_resolution_errors,
             optimize_imports: self.optimize_imports,
@@ -1848,7 +1858,6 @@ impl<'a> BundleOptions<'a> {
             supports_multiple_outputs: true,
             force_node_env: ForceNodeEnv::Unspecified,
             node_env_at_runtime: false,
-            jsx_development_asked: false,
             defines_left_to_runtime: Vec::new(),
             ignore_module_resolution_errors: false,
             optimize_imports: None,

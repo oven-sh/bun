@@ -155,8 +155,6 @@ pub(crate) mod js_bundler {
         pub(crate) env_prefix: OwnedString,
         /// `env` is "disable", false, null or 0. An absent `env` has the same `env_behavior`.
         pub(crate) env_disable_stated: bool,
-        /// `jsx.development` is true, or `jsx.runtime` names the development transform.
-        pub(crate) jsx_development_asked: bool,
         pub(crate) compile: Option<CompileOptions>,
         /// In-memory files that can be used as entrypoints or imported.
         /// These files do not need to exist on disk.
@@ -189,7 +187,7 @@ pub(crate) mod js_bundler {
                     fragment: Box::default(),
                     runtime: api::JsxRuntime::Automatic,
                     import_source: Box::default(),
-                    development: true, // Default to development mode like old Pragma
+                    development: None,
                     ..Default::default()
                 },
                 force_node_env: options::ForceNodeEnv::Unspecified,
@@ -229,7 +227,6 @@ pub(crate) mod js_bundler {
                 env_behavior: api::DotEnvBehavior::Disable,
                 env_prefix: OwnedString::default(),
                 env_disable_stated: false,
-                jsx_development_asked: false,
                 compile: None,
                 files: FileMap::default(),
                 metafile: false,
@@ -1174,8 +1171,7 @@ pub(crate) mod js_bundler {
                     if let Some(runtime) = options::JSX::RUNTIME_MAP.get(&str_lower[0..len]) {
                         this.jsx.runtime = jsx_runtime_to_api(runtime.runtime);
                         if let Some(dev) = runtime.development {
-                            this.jsx.development = dev;
-                            this.jsx_development_asked = dev;
+                            this.jsx.development = Some(dev);
                         }
                     } else {
                         return Err(global_this.throw_invalid_arguments(format_args!(
@@ -1202,8 +1198,7 @@ pub(crate) mod js_bundler {
                 }
 
                 if let Some(dev) = jsx_value.get_boolean_loose(global_this, "development")? {
-                    this.jsx.development = dev;
-                    this.jsx_development_asked = dev;
+                    this.jsx.development = Some(dev);
                 }
 
                 if let Some(val) = jsx_value.get_boolean_loose(global_this, "sideEffects")? {

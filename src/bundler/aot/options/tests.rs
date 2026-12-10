@@ -459,7 +459,13 @@ fn node_env_left_to_the_runtime_turns_jsx_development_off_unless_asked() {
         let code = convert_code(|options| {
             options.force_node_env = node_env;
             options.jsx.development = is_pragma_development;
-            options.jsx_development_asked = is_asked;
+            options.transform_options = Arc::new(api::TransformOptions {
+                jsx: Some(api::Jsx {
+                    development: is_asked.then_some(true),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            });
             options.node_env_at_runtime = true;
         });
         assert_eq!(
@@ -468,6 +474,43 @@ fn node_env_left_to_the_runtime_turns_jsx_development_off_unless_asked() {
             "{node_env:?} {is_pragma_development} {is_asked}"
         );
     }
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn node_env_and_stated_jsx_development_go_before_tsconfig() {
+    let mut log = Log::init();
+    let mut options = default_options(&mut log);
+    let node_envs = [
+        ForceNodeEnv::Unspecified,
+        ForceNodeEnv::Development,
+        ForceNodeEnv::Production,
+    ];
+    for node_env in node_envs {
+        for production in [false, true] {
+            let node_env_chose = node_env != ForceNodeEnv::Unspecified || production;
+            for stated in [None, Some(true), Some(false)] {
+                options.force_node_env = node_env;
+                options.production = production;
+                options.transform_options = Arc::new(api::TransformOptions {
+                    jsx: Some(api::Jsx {
+                        development: stated,
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                });
+                assert_eq!(
+                    options.leaves_jsx_development_to_tsconfig(),
+                    !node_env_chose && stated.is_none(),
+                    "{node_env:?} {production} {stated:?}"
+                );
+            }
+        }
+    }
+    options.force_node_env = ForceNodeEnv::Unspecified;
+    options.production = false;
+    options.transform_options = Arc::new(api::TransformOptions::default());
+    assert!(!options.leaves_jsx_development_to_tsconfig());
 }
 
 #[test]

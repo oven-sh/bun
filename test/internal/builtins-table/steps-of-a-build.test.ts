@@ -127,6 +127,6 @@ test.skipIf(generated === undefined)(
     expect(unseen).toEqual([]);
     expect(edited("steps")).toEqual([]);
   },
-  // A debug build takes about 270 s for one run, and the run that fails starts after the steps that read the sources.
+  // A debug build needs 1500 s of processor time for the five processes: 330 s with 12 processors, 440 s with 4.
   isDebug ? 900_000 : isASAN ? 300_000 : 120_000,
 );

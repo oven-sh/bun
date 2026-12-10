@@ -209,6 +209,8 @@ const constants = {
   "CAN_LOAD_NODE_PATH": "true",
   // `bun compile` replaces the value: true where these files are compiled ahead of time.
   "IS_COMPILED_AHEAD_OF_TIME": "false",
+  // `bun compile` makes it a constant: true for a program that uses `Thread`.
+  "USES_THREADS": "__intrinsic__usesThreads",
 };
 
 /** What the enums define, by the name without the `$`. */

@@ -525,10 +525,12 @@ impl PEFile {
         if !is_last || raw_start as usize > self.data.len() {
             return Err(Error::SectionExists);
         }
+        let (first_header, count) = (payload.start, payload.len());
+        crate::pe_unwind::remove_row(&mut self.data, address)?;
         self.data.truncate(raw_start as usize);
-        let header_start = self.section_headers_offset + size_of::<SectionHeader>() * payload.start;
-        self.data[header_start..][..size_of::<SectionHeader>() * payload.len()].fill(0);
-        self.num_sections -= payload.len() as u16;
+        let header_start = self.section_headers_offset + size_of::<SectionHeader>() * first_header;
+        self.data[header_start..][..size_of::<SectionHeader>() * count].fill(0);
+        self.num_sections -= count as u16;
         self.get_pe_header_mut()?.number_of_sections = self.num_sections;
         Ok(())
     }
@@ -570,7 +572,7 @@ impl PEFile {
 
     /// Adds the payload, behind its length, as the last section. `code`: where it holds compiled code. The pages that do
     /// are a section of their own then, and executable; in a file whose table of sections has no room for that, the one
-    /// section is.
+    /// section is. On x64 the code gets unwind information too, where the exception directory has room for a row.
     pub fn add_bun_section(
         &mut self,
         data_to_embed: &[u8],
@@ -594,8 +596,8 @@ impl PEFile {
 
         // 4. Choose the sections and make room for their headers
         let mut payload_sections = vec![PayloadSection::whole(payload_len, code.is_some())];
-        if let Some(code) = code {
-            let pages = crate::pages_of_code(&code, payload_len.into(), section_alignment.into());
+        if let Some(code) = &code {
+            let pages = crate::pages_of_code(code, payload_len.into(), section_alignment.into());
             let pages = pages.start as u32..pages.end as u32;
             // A payload begins with data: its length.
             if pages.start > 0 && !pages.is_empty() {
@@ -611,6 +613,21 @@ impl PEFile {
             }
             result => result?,
         };
+        let code = code.filter(|code| !code.is_empty() && code.end <= data_to_embed.len() as u64);
+        let row = match code {
+            Some(code) => crate::pe_unwind::RoomForRow::find(&self.data)?.zip(Some(code)),
+            None => None,
+        };
+        let record_offset = align_up_u32(payload_len, 4)?;
+        let mut size = payload_len;
+        if row.is_some() {
+            size = record_offset
+                .checked_add(crate::pe_unwind::RECORD.len() as u32)
+                .ok_or(Error::Overflow)?;
+            if let Some(last) = payload_sections.last_mut() {
+                last.range.end = size;
+            }
+        }
         let section_headers = self.get_section_headers()?;
 
         // 5. Placement calculations
@@ -630,8 +647,9 @@ impl PEFile {
             }
         }
 
-        let raw_size = align_up_u32(payload_len, file_alignment)?;
+        let raw_size = align_up_u32(size, file_alignment)?;
         let new_va = align_up_u32(last_va_end, section_alignment)?;
+        let section_va_end = new_va.checked_add(size).ok_or(Error::Overflow)?;
         let new_raw = align_up_u32(last_file_end, file_alignment)?;
 
         // 6. Resize & zero only the new section area
@@ -671,10 +689,17 @@ impl PEFile {
         // 9. Update headers
         self.get_pe_header_mut()?.number_of_sections = self.num_sections;
 
+        if let Some((room, code)) = row {
+            let record = &mut self.data[new_raw_usize + record_offset as usize..];
+            record[..crate::pe_unwind::RECORD.len()].copy_from_slice(&crate::pe_unwind::RECORD);
+            let address_of = |offset: u64| new_va + 8 + offset as u32;
+            let code = address_of(code.start)..address_of(code.end);
+            room.write(&mut self.data, code, new_va + record_offset)?;
+        }
+
         let opt_after = self.get_optional_header_mut()?;
         opt_after.size_of_headers = new_size_of_headers.max(opt_after.size_of_headers);
         // Calculate size_of_image: aligned end of last section
-        let section_va_end = new_va + payload_len;
         opt_after.size_of_image = align_up_u32(section_va_end, opt_after.section_alignment)?;
 
         // Security directory must be zero (signature invalidated by change)

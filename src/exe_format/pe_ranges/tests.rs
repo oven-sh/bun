@@ -1398,3 +1398,204 @@ fn malformed_function_table_fails() {
         }
     }
 }
+
+const UNWIND_PDATA_ADDRESS: u32 = 0x21000;
+const UNWIND_BUN_ADDRESS: u32 = 0x22000;
+const UNWIND_RECORD: u32 = RDATA_ADDRESS + 0x200;
+const UNWIND_ROW_SIZE: u32 = 12;
+
+fn unwind_words(words: &[u32]) -> Vec<u8> {
+    words.iter().flat_map(|word| word.to_le_bytes()).collect()
+}
+
+fn toy_with_exception_directory(machine: u16, rows: u32) -> Vec<u8> {
+    let row = |index: u32| {
+        let address = TEXT_ADDRESS + 0x100 + index * 0x10;
+        unwind_words(&[address, address + 0x10, UNWIND_RECORD])
+    };
+    let table: Vec<u8> = (0..rows).flat_map(row).collect();
+    let table_size = table.len() as u32;
+    let table_raw_size = align_up_u32(table_size, FILE_ALIGNMENT).unwrap();
+    let sections = [
+        toy_section(b".text", 8 * PAGE, 8 * PAGE, CODE),
+        toy_section(b".rdata", 8 * PAGE, 8 * PAGE, READ_ONLY),
+        toy_section(b".data", 16 * PAGE, PAGE, WRITABLE),
+        toy_section(b".pdata", table_size, table_raw_size, READ_ONLY),
+    ];
+    let mut bytes = assemble_pe(machine, &sections, TOY_SIZE_OF_HEADERS);
+    write_at_address(&mut bytes, UNWIND_PDATA_ADDRESS, &table);
+    let padding_start = mapped_spans(&bytes).unwrap()[3].file_offset as usize + table.len();
+    bytes[padding_start..].fill(0);
+    edit_optional(&mut bytes, |optional| {
+        optional.data_directories[3] = DataDirectory {
+            virtual_address: UNWIND_PDATA_ADDRESS,
+            size: table_size,
+        };
+    });
+    check(&bytes, &headers(&bytes)).unwrap();
+    bytes
+}
+
+fn with_code(template: &[u8], payload: &[u8], code: Option<Range<u64>>) -> Vec<u8> {
+    let mut file = PEFile::init(template).unwrap();
+    file.add_bun_section(payload, code).unwrap();
+    check(&file.data, &headers(&file.data)).unwrap();
+    file.data
+}
+
+fn exception_directory(bytes: &[u8]) -> AddressRange {
+    directory_addresses(headers(bytes).optional.data_directories[3])
+}
+
+#[test]
+fn code_in_the_bun_section_has_a_row() {
+    // With 41 rows there is room for one row and for no two.
+    for rows in [1, 3, 41] {
+        let template = toy_with_exception_directory(IMAGE_FILE_MACHINE_AMD64, rows);
+        let payload = [7u8; 5001];
+        let written = with_code(&template, &payload, Some(1000..3000));
+        let without_row = with_code(&template, &payload, None);
+
+        let before = exception_directory(&template);
+        let directory = exception_directory(&written);
+        assert_eq!(directory.start, before.start);
+        assert_eq!(directory.end, before.end + u64::from(UNWIND_ROW_SIZE));
+        let table = read_addresses(&written, directory).unwrap();
+        let (old_rows, new_row) = table.split_at(before.len() as usize);
+        assert!(Some(old_rows) == read_addresses(&template, before));
+        let record_address = UNWIND_BUN_ADDRESS + 5012;
+        let code_address = UNWIND_BUN_ADDRESS + 8;
+        let expected_row = [code_address + 1000, code_address + 3000, record_address];
+        assert_eq!(new_row, unwind_words(&expected_row));
+        let (rows, rest) = table.as_chunks::<{ UNWIND_ROW_SIZE as usize }>();
+        assert!(rest.is_empty());
+        let begins = rows.iter().map(|row| u32_at(row, 0));
+        assert!(begins.is_sorted_by(|a, b| a < b));
+
+        let record = read_addresses(&written, widen_address_range(record_address, 8)).unwrap();
+        assert_eq!(record, [0x01, 0x04, 0x02, 0x05, 0x04, 0x03, 0x01, 0x50]);
+
+        let [new, old, of_template] =
+            [&written, &without_row, &template].map(|bytes| headers(bytes).sections);
+        assert_eq!(new.len(), 5);
+        for index in 0..3 {
+            assert!(bun_core::bytes_of(&new[index]) == bun_core::bytes_of(&old[index]));
+        }
+        assert_eq!(
+            { new[3].virtual_size },
+            of_template[3].virtual_size + UNWIND_ROW_SIZE
+        );
+        assert_eq!({ new[3].size_of_raw_data }, { old[3].size_of_raw_data });
+        assert_eq!({ new[4].virtual_address }, UNWIND_BUN_ADDRESS);
+        assert_eq!({ new[4].pointer_to_raw_data }, {
+            old[4].pointer_to_raw_data
+        });
+        assert_eq!({ new[4].virtual_size }, 5012 + 8);
+        assert_eq!({ old[4].virtual_size }, 5009);
+
+        // But for the row, the record and the headers the file is the one without a row.
+        let mut expected = without_row.clone();
+        expected[..TOY_SIZE_OF_HEADERS as usize]
+            .copy_from_slice(&written[..TOY_SIZE_OF_HEADERS as usize]);
+        let row_start = new[3].pointer_to_raw_data as usize + before.len() as usize;
+        expected[row_start..row_start + 12].copy_from_slice(new_row);
+        let record_start = new[4].pointer_to_raw_data as usize + 5012;
+        expected[record_start..record_start + 8].copy_from_slice(record);
+        assert!(written == expected);
+    }
+}
+
+#[test]
+fn file_without_room_for_a_row_is_written_as_without_code() {
+    let payload = [7u8; 4001];
+    let code = Some(1000..3000);
+    let amd64 = IMAGE_FILE_MACHINE_AMD64;
+    let dirty_padding = {
+        let mut bytes = toy_with_exception_directory(amd64, 3);
+        let row_start = mapped_spans(&bytes).unwrap()[3].file_offset as usize + 36;
+        bytes[row_start + 5] = 1;
+        bytes
+    };
+    let table_not_at_the_end = {
+        let mut bytes = toy_with_exception_directory(amd64, 3);
+        edit_optional(&mut bytes, |optional| {
+            optional.data_directories[3].size -= UNWIND_ROW_SIZE;
+        });
+        bytes
+    };
+    let no_directory = {
+        let mut bytes = toy_with_exception_directory(amd64, 3);
+        edit_optional(&mut bytes, |optional| optional.data_directories[3].size = 0);
+        bytes
+    };
+    for template in [
+        toy_with_exception_directory(amd64, 42),
+        toy_with_exception_directory(amd64, 128),
+        toy_with_exception_directory(IMAGE_FILE_MACHINE_ARM64, 4),
+        dirty_padding,
+        table_not_at_the_end,
+        no_directory,
+    ] {
+        let written = with_code(&template, &payload, code.clone());
+        let size = TOY_SIZE_OF_HEADERS as usize;
+        assert!(written[size..] == with_code(&template, &payload, None)[size..]);
+        assert!(exception_directory(&written) == exception_directory(&template));
+        assert!(written[size..].starts_with(&template[size..]));
+        assert_eq!({ headers(&written).sections[4].virtual_size }, 4009);
+    }
+}
+
+#[test]
+fn range_that_is_no_code_gives_no_row() {
+    let template = toy_with_exception_directory(IMAGE_FILE_MACHINE_AMD64, 3);
+    let without_row = exception_directory(&template);
+    for code in [0..0, 50..50, 0..101, 101..102] {
+        let written = with_code(&template, &[7; 100], Some(code));
+        assert!(exception_directory(&written) == without_row);
+    }
+    let written = with_code(&template, &[7; 100], Some(0..100));
+    assert!(exception_directory(&written) != without_row);
+}
+
+#[test]
+fn template_with_a_row_gives_it_up() {
+    let template = toy_with_exception_directory(IMAGE_FILE_MACHINE_AMD64, 41);
+    let without_code = |template: &[u8]| {
+        let mut file = PEFile::init(template).unwrap();
+        file.add_bun_section(b"no code", None).unwrap();
+        file.data
+    };
+    let large_payload = vec![7; 100_000];
+    let small = with_code(&template, &[7; 100], Some(16..64));
+    let large = with_code(&template, &large_payload, Some(4096..90_000));
+    assert!(with_code(&small, &large_payload, Some(4096..90_000)) == large);
+    assert!(with_code(&large, &[7; 100], Some(16..64)) == small);
+    let expected = without_code(&template);
+    assert!(without_code(&small) == expected);
+    assert!(without_code(&large) == expected);
+    assert!(without_code(&expected) == expected);
+}
+
+#[test]
+fn code_in_a_section_of_its_own_has_a_row() {
+    let template = toy_with_exception_directory(IMAGE_FILE_MACHINE_AMD64, 3);
+    let payload = create_program(7);
+    let written = with_code(&template, &payload, Some(pages_of_payload(2, 5)));
+    let directory = exception_directory(&written);
+    let row = AddressRange {
+        start: directory.end - u64::from(UNWIND_ROW_SIZE),
+        end: directory.end,
+    };
+    let record_address = UNWIND_BUN_ADDRESS + (payload.len() as u32 + 8).next_multiple_of(4);
+    let expected = [
+        UNWIND_BUN_ADDRESS + 2 * PAGE,
+        UNWIND_BUN_ADDRESS + 5 * PAGE,
+        record_address,
+    ];
+    assert_eq!(
+        read_addresses(&written, row).unwrap(),
+        unwind_words(&expected)
+    );
+    let record = read_addresses(&written, widen_address_range(record_address, 8)).unwrap();
+    assert_eq!(record, crate::pe_unwind::RECORD);
+}

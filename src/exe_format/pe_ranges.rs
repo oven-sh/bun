@@ -36,11 +36,11 @@ const AMD64_FUNCTION_ENTRY_SIZE: usize = 12;
 const ARM64_FUNCTION_ENTRY_SIZE: usize = 8;
 const ARM64_PACKED_RECORD_FLAGS: u32 = 3;
 
-struct Headers {
-    layout: PELayout,
+pub(crate) struct Headers {
+    pub(crate) layout: PELayout,
     file_header: PEHeader,
-    optional: OptionalHeader64,
-    sections: Vec<SectionHeader>,
+    pub(crate) optional: OptionalHeader64,
+    pub(crate) sections: Vec<SectionHeader>,
 }
 
 struct NewSection {
@@ -212,7 +212,7 @@ fn write_sections_behind_table(
     Ok(())
 }
 
-fn read_headers(pe: &[u8]) -> Result<Headers, pe::Error> {
+pub(crate) fn read_headers(pe: &[u8]) -> Result<Headers, pe::Error> {
     let layout = PEFile::layout_of(pe)?;
     Ok(Headers {
         layout,
@@ -244,13 +244,13 @@ fn effective_virtual_size(section: &SectionHeader) -> u32 {
     }
 }
 
-fn widen_address_range(address: u32, size: u32) -> AddressRange {
+pub(crate) fn widen_address_range(address: u32, size: u32) -> AddressRange {
     let start = u64::from(address);
     let end = start + u64::from(size);
     AddressRange { start, end }
 }
 
-fn directory_addresses(directory: DataDirectory) -> AddressRange {
+pub(crate) fn directory_addresses(directory: DataDirectory) -> AddressRange {
     widen_address_range(directory.virtual_address, directory.size)
 }
 
@@ -261,7 +261,7 @@ fn mapped_addresses(section: &SectionHeader) -> AddressRange {
     widen_address_range(section.virtual_address, size)
 }
 
-fn find_directory(headers: &Headers, index: usize) -> Option<DataDirectory> {
+pub(crate) fn find_directory(headers: &Headers, index: usize) -> Option<DataDirectory> {
     if index >= headers.optional.number_of_rva_and_sizes as usize {
         return None;
     }
@@ -269,7 +269,7 @@ fn find_directory(headers: &Headers, index: usize) -> Option<DataDirectory> {
     (directory.size > 0).then_some(directory)
 }
 
-fn find_file_range(headers: &Headers, addresses: AddressRange) -> Option<Range<usize>> {
+pub(crate) fn find_file_range(headers: &Headers, addresses: AddressRange) -> Option<Range<usize>> {
     let section = headers
         .sections
         .iter()

@@ -1879,19 +1879,30 @@ impl Checker<'_, '_> {
         node: TypeNodeId,
     ) {
         let hir = self.hir(file);
+        let mut unvisited_from = u32::MAX;
         // The nodes in a type node come right before it.
         for inner in (0..=node.idx() as u32).rev().map(TypeNodeId) {
             if hir[inner].pos < hir[node].pos {
                 break;
             }
-            let TypeNodeKind::Import {
-                spec,
-                args,
-                is_typeof,
-                ..
-            } = hir[inner].kind
-            else {
-                continue;
+            let (spec, args, is_typeof) = match hir[inner].kind {
+                TypeNodeKind::Import {
+                    spec,
+                    args,
+                    is_typeof,
+                    ..
+                } => (spec, args, is_typeof),
+                // `getTypeFromTypeNode` doesn't resolve what's in them.
+                TypeNodeKind::Object(_) | TypeNodeKind::Fn(_)
+                    if hir[inner].pos < unvisited_from =>
+                {
+                    unvisited_from = hir[inner].pos;
+                    if self.task.file == Some(file) {
+                        self.unvisited_type_nodes.push(inner);
+                    }
+                    continue;
+                }
+                _ => continue,
             };
             let Some(first) = hir.ids(args).next().filter(|_| !spec.is_none()) else {
                 continue;
@@ -1914,6 +1925,16 @@ impl Checker<'_, '_> {
             if !are_resolved {
                 self.never_check(file, hir[first].pos, hir[inner].end);
             }
+        }
+    }
+
+    /// Runs after `checkSourceFile`.
+    pub(super) fn never_check_unvisited_arguments_of_import_types(&mut self, file: FileId) {
+        let hir = self.hir(file);
+        for i in 0..self.unvisited_type_nodes.len() {
+            let node = self.unvisited_type_nodes[i];
+            let range = (hir[node].pos, hir[node].end);
+            self.never_check_unless_visited_by_query(file, hir.node(node), range);
         }
     }
 

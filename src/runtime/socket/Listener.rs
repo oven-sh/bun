@@ -966,7 +966,6 @@ fn tls_listen_socket<'a>(listener: &TLSListener<'a>) -> Option<&'a uws_sys::List
             _ => None,
         },
         TLSListener::Https(server) => server.listener(),
-        TLSListener::DebugHttps(server) => server.listener(),
         TLSListener::Ignored(_) => None,
     }
 }

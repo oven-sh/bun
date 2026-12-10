@@ -148,6 +148,29 @@ console.log(shown());
       "seenFolder/seenSubject.ts": 'export const value = "subject";\n',
     },
   },
+  "load-by-a-require-made-for-a-url-that-a-function-is-given": {
+    held: ["seenFolder", "seenSubject"],
+    files: {
+      "main.mjs": `import { createRequire } from "node:module";
+import { quiet } from "./quietFolder/quietBystander";
+console.log(quiet(1), (url => createRequire(url)("./seenFolder/seenSubject.json"))(import.meta.url));
+`,
+      "quietFolder/quietBystander.ts": "export const quiet = (n: number) => n + 1;\n",
+      "seenFolder/seenSubject.json": '"subject"',
+    },
+  },
+  "load-by-a-require-made-for-a-url-that-a-function-is-given-with-a-name": {
+    held: ["seenFolder", "seenSubject"],
+    files: {
+      "main.mjs": `import { createRequire } from "node:module";
+import { quiet } from "./quietFolder/quietBystander";
+const load = (url, name) => createRequire(url)(name);
+console.log(quiet(1), load(import.meta.url, "./seenFolder/seenSubject.json"));
+`,
+      "quietFolder/quietBystander.ts": "export const quiet = (n: number) => n + 1;\n",
+      "seenFolder/seenSubject.json": '"subject"',
+    },
+  },
   "main-by-argv-bun-main-and-require-main": {
     held: [],
     files: {

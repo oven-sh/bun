@@ -3530,6 +3530,8 @@ impl Graph<'_> {
             };
             references.map(name).collect()
         };
+        let is_only_checked =
+            !self.request.build && !self.request.plan_options.rejects_broken_configurations;
         let load = |config: &[u8]| -> Option<config::Project> {
             let over = |_: bool| {
                 let mut options = self.overrides.clone();
@@ -3541,7 +3543,14 @@ impl Graph<'_> {
                 return None;
             }
             // The parse result is freed immediately, because there can be tens of thousands.
-            config::load_overriding(self.host, &Session::new(), config, &over).ok()
+            let mut project =
+                config::load_overriding(self.host, &Session::new(), config, &over).ok()?;
+            project.options.is_only_checked = is_only_checked;
+            if is_only_checked {
+                // "can only be used when one of 'noEmit', [...] is set"
+                project.errors.retain(|error| error.code != 5096);
+            }
+            Some(project)
         };
         // Loads on all threads, by name: what the root references, then what those reference, and so on.
         let mut ahead: FxHashMap<Vec<u8>, Option<config::Project>> = FxHashMap::default();

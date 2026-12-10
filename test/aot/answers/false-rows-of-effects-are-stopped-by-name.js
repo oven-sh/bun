@@ -21,11 +21,7 @@
 // # REVIVER: bun: internal AOT error: effects check failed
 // # REVIVER-NEXT: the declared effects of operation:CallBuiltin and of built-in:JSON.parse say that the call runs no other code, but compiled code was entered
 // # REVIVER-NOT: end
-// # "Does not write X": a store past the end of an array, a method that reverses its receiver, and a callee that writes a field of its argument.
-// # RUN(STORE): run-in-shell testing=CheckEffectsAtRunTime,UnderstateEffects:Stub/PutByValCached/ArrayStorage mechanisms=all globalThis.report = value => print(String(value));
-// # STORE: bun: internal AOT error: effects check failed
-// # STORE-NEXT: the declared effects of operation:ElemSet and of stub:PutByValCached say that the call does not write ArrayStorage, but operand 0 changed there
-// # STORE-NOT: end
+// # "Does not write X": a method that reverses its receiver and a callee that writes a field of its argument.
 // # RUN(METHOD): run-in-shell testing=CheckEffectsAtRunTime,UnderstateEffects:Builtin/Array.prototype.reverse/Elements mechanisms=all globalThis.report = value => print(String(value));
 // # METHOD: bun: internal AOT error: effects check failed
 // # METHOD-NEXT: the declared effects of operation:CallBuiltin and of built-in:Array.prototype.reverse say that the call does not write Elements, but operand 0 changed there

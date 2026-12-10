@@ -9,6 +9,7 @@ describe("css", () => {
         }
       `,
     },
+    cssTarget: "chrome80",
     outdir: "/out",
     entryPoints: ["/index.css"],
     onAfterBundle(api) {

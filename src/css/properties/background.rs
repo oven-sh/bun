@@ -62,7 +62,7 @@ impl<'bump> Background<'bump> {
                     size = input
                         .try_parse(|i: &mut Parser| -> css::Result<BackgroundSize> {
                             i.expect_delim(b'/')?;
-                            BackgroundSize::parse(i)
+                            i.parse_non_negative(BackgroundSize::parse)
                         })
                         .ok();
 

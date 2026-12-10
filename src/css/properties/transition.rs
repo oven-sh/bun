@@ -52,7 +52,7 @@ impl<'bump> Transition<'bump> {
 
         loop {
             if duration.is_none() {
-                if let Ok(value) = parser.try_parse(Time::parse) {
+                if let Ok(value) = parser.try_parse(|i| i.parse_non_negative(Time::parse)) {
                     duration = Some(value);
                     continue;
                 }
@@ -65,7 +65,7 @@ impl<'bump> Transition<'bump> {
                 }
             }
 
-            if delay.is_none() {
+            if delay.is_none() && duration.is_some() {
                 if let Ok(value) = parser.try_parse(Time::parse) {
                     delay = Some(value);
                     continue;
@@ -159,7 +159,7 @@ macro_rules! handler_maybe_flush {
         // If two vendor prefixes for the same property have different
         // values, we need to flush what we have immediately to preserve order.
         if let Some((v, prefixes)) = &$this.$field {
-            if !SmallList::eql($val, v) && !prefixes.contains($vp) {
+            if !SmallList::eql($val, v) && !$context.overrides($vp, *prefixes) {
                 $this.flush($dest, $context);
             }
         }
@@ -339,16 +339,6 @@ mod transition_handler_body {
                         return false;
                     }
                 }
-                Property::Custom(x) => {
-                    // `transition` resets it, so it stays behind a buffered `transition`.
-                    if bun_core::strings::eql_case_insensitive_ascii_check_length(
-                        x.name.as_str(),
-                        b"transition-behavior",
-                    ) {
-                        self.flush(dest, context);
-                    }
-                    return false;
-                }
                 _ => return false,
             }
 
@@ -435,9 +425,16 @@ mod transition_handler_body {
                     }
 
                     property_prefixes.remove(intersection);
-                    duration_prefixes.remove(intersection);
-                    timing_prefixes.remove(intersection);
-                    delay_prefixes.remove(intersection);
+                    // Another rule can set more properties, which take from the lists as they repeat.
+                    for (prefixes, period) in [
+                        (duration_prefixes, period(durations.slice())),
+                        (timing_prefixes, period(timing_functions.slice())),
+                        (delay_prefixes, period(delays.slice())),
+                    ] {
+                        if adds_copy || properties.slice().len().is_multiple_of(period) {
+                            prefixes.remove(intersection);
+                        }
+                    }
                 }
             }
 
@@ -484,6 +481,14 @@ mod transition_handler_body {
             self.delays = None;
             self.timing_functions = None;
             self.has_any = false;
+        }
+    }
+
+    fn period<T: PartialEq>(list: &[T]) -> usize {
+        if list.iter().all(|item| *item == list[0]) {
+            1
+        } else {
+            list.len()
         }
     }
 

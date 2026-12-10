@@ -9,7 +9,9 @@
 use crate as css;
 use crate::PrintResult;
 use crate::Token;
-use crate::css_parser::{self, Delimiters, EnumProperty, Parser, ParserOptions, ParserState};
+use crate::css_parser::{
+    self, Delimiters, EnumProperty, Parser, ParserOptions, ParserOpts, ParserState,
+};
 use crate::error::{BasicParseErrorKind, ParseError, ParserError, ParserErrorKind};
 use crate::printer::Printer;
 
@@ -22,7 +24,6 @@ use css_values::ident::{
 use css_values::length::LengthValue;
 use css_values::number::{CSSInteger, CSSIntegerFns, CSSNumberFns};
 use css_values::percentage::Percentage;
-use css_values::resolution::Resolution;
 use css_values::time::Time;
 use css_values::url::Url;
 
@@ -59,15 +60,6 @@ mod ext {
         dest: &mut Printer,
     ) -> PrintResult<()> {
         this.to_css(dest)
-    }
-
-    /// Inline of `CustomIdent::to_css`.
-    pub(super) fn custom_ident_to_css(this: &CustomIdent, dest: &mut Printer) -> PrintResult<()> {
-        let css_module_custom_idents_enabled = match &dest.css_module {
-            Some(m) => m.config.custom_idents,
-            None => false,
-        };
-        dest.write_ident(this.v, css_module_custom_idents_enabled)
     }
 }
 
@@ -227,13 +219,16 @@ impl<'bump> TokenList<'bump> {
                 }
                 TokenOrValue::Angle(v) => v.to_css(dest)?,
                 TokenOrValue::Time(v) => v.to_css(dest)?,
-                TokenOrValue::Resolution(v) => v.to_css(dest)?,
                 TokenOrValue::DashedIdent(v) => dest.write_dashed_ident(v)?,
                 TokenOrValue::AnimationName(v) => v.to_css(dest)?,
                 TokenOrValue::RawNumber(number) => number.to_css(dest)?,
+                TokenOrValue::Text(text) => dest.write_bytes(text)?,
                 TokenOrValue::Token(token) => match token {
-                    Token::Whitespace(_) if dest.minify && self.can_omit_whitespace(i) => {}
+                    Token::Whitespace(_)
+                        if dest.minify && self.can_omit_whitespace(i, dest.in_unknown_rule) => {}
                     Token::Comma => dest.delim(b',', false)?,
+                    // It escapes anything else.
+                    Token::Delim(d) if *d == u32::from(b'\\') => dest.write_bytes(b"\\\n")?,
                     Token::Dimension(dim) => {
                         css_parser::serializer::serialize_dimension(dim.num.value, dim.unit, dest)?;
                     }
@@ -246,42 +241,84 @@ impl<'bump> TokenList<'bump> {
     }
 
     /// Whether the items around the blank at `i` read the same without it.
-    fn can_omit_whitespace(&self, i: usize) -> bool {
-        let (Some(prev), Some(next)) = (self.v[..i].last(), self.v.get(i + 1)) else {
+    fn can_omit_whitespace(&self, i: usize, in_unknown_rule: bool) -> bool {
+        use TokenOrValue as Item;
+        let (before, after) = (&self.v[..i], &self.v[i + 1..]);
+        let (Some(prev), Some(next)) = (before.last(), after.first()) else {
             return false;
         };
-        let delim = |item: &TokenOrValue| match item {
-            TokenOrValue::Token(Token::Delim(d)) => char::from_u32(*d),
+        let delim = |item: &Item| match item {
+            Item::Token(Token::Delim(d)) => char::from_u32(*d),
             _ => None,
         };
         match (delim(prev), delim(next)) {
             // calc() needs the blanks around `+` and `-`.
-            (Some('+' | '-'), _) | (_, Some('+' | '-')) => false,
+            (Some('+' | '-'), _) | (_, Some('+' | '-')) => return false,
             // `/*` and `*/` delimit a comment, `*=` is one token.
-            (Some('/'), Some('*')) | (Some('*'), Some('/' | '=')) => false,
-            (Some('/'), _) if matches!(next, TokenOrValue::Token(Token::SubstringMatch)) => false,
-            (Some('*' | '/'), _) | (_, Some('*' | '/')) => true,
-            _ => {
-                let closes = |item: &TokenOrValue| {
-                    matches!(
-                        item,
-                        TokenOrValue::Token(
-                            Token::CloseParen | Token::CloseSquare | Token::CloseCurly
-                        )
-                    )
-                };
-                closes(prev)
-                    || closes(next)
-                    || matches!(
-                        prev,
-                        TokenOrValue::Var(_)
-                            | TokenOrValue::Env(_)
-                            | TokenOrValue::Function(_)
-                            | TokenOrValue::Token(
-                                Token::OpenParen | Token::OpenSquare | Token::OpenCurly
-                            )
-                    )
+            (Some('/'), Some('*')) | (Some('*'), Some('/' | '=')) => return false,
+            (Some('/'), _) if matches!(next, Item::Token(Token::SubstringMatch)) => return false,
+            _ => {}
+        }
+        if matches!(
+            prev,
+            Item::Token(
+                Token::OpenParen | Token::OpenSquare | Token::OpenCurly | Token::CloseCurly
+            )
+        ) || matches!(
+            next,
+            Item::Token(Token::CloseParen | Token::CloseSquare | Token::CloseCurly)
+        ) {
+            return true;
+        }
+        if in_unknown_rule {
+            return false;
+        }
+
+        // What is left is a blank that can be the descendant combinator of a selector.
+        let starts_compound = |items: &[Item]| match items.first() {
+            Some(Item::Token(Token::Delim(_))) => matches!(delim(&items[0]), Some('.' | '*' | '&')),
+            Some(Item::Token(token)) => matches!(
+                token,
+                Token::Ident(_) | Token::UnrestrictedHash(_) | Token::OpenSquare | Token::Colon
+            ),
+            item => matches!(item, Some(Item::Text(_))),
+        };
+        let is_operand = |items: &[Item]| match items {
+            [.., Item::Token(Token::Colon), Item::Function(_)] => false,
+            [.., Item::Token(token)] => matches!(
+                token,
+                Token::Number(_) | Token::Percentage { .. } | Token::CloseParen
+            ),
+            [.., last] => !matches!(last, Item::Color(_) | Item::Text(_)),
+            [] => false,
+        };
+        match (delim(prev), delim(next)) {
+            (Some('/'), _) | (_, Some('/')) => true,
+            (Some('*'), _) => {
+                let before = &before[..i - 1];
+                !starts_compound(after)
+                    || is_operand(match before {
+                        [before @ .., blank] if blank.is_whitespace() => before,
+                        _ => before,
+                    })
             }
+            (_, Some('*')) => {
+                is_operand(before)
+                    || match &after[1..] {
+                        [blank, after @ ..] if blank.is_whitespace() => {
+                            !after.is_empty()
+                                && !starts_compound(after)
+                                && delim(&after[0]).is_none()
+                        }
+                        _ => false,
+                    }
+            }
+            _ => match prev {
+                Item::Var(_) | Item::Env(_) | Item::Token(Token::CloseParen) => true,
+                Item::Function(_) => is_operand(before) || !starts_compound(after),
+                Item::Token(Token::CloseSquare) => !starts_compound(after),
+                _ => false,
+            },
         }
     }
 
@@ -316,6 +353,24 @@ impl<'bump> TokenList<'bump> {
         }
 
         Ok(TokenList { v: tokens })
+    }
+
+    pub(crate) fn parse_unknown_grammar(
+        input: &mut Parser<'_, 'bump>,
+        options: &ParserOptions,
+    ) -> Result<'bump, TokenList<'bump>> {
+        input.parse_with_flags(input.flags | ParserOpts::UNKNOWN_GRAMMAR, |i| {
+            Self::parse(i, options, 0)
+        })
+    }
+
+    pub(crate) fn parse_custom_property_value(
+        input: &mut Parser<'_, 'bump>,
+        options: &ParserOptions,
+    ) -> Result<'bump, TokenList<'bump>> {
+        input.parse_with_flags(input.flags | ParserOpts::READ_AS_TEXT, |i| {
+            Self::parse(i, options, 0)
+        })
     }
 
     pub(crate) fn parse_raw(
@@ -390,6 +445,42 @@ impl<'bump> TokenList<'bump> {
         result
     }
 
+    /// False if the function `f`, which starts at `state`, is not a color.
+    fn parse_color_into(
+        input: &mut Parser<'_, 'bump>,
+        tokens: &mut Vec<TokenOrValue<'bump>>,
+        f: &'bump [u8],
+        state: &ParserState,
+        options: &ParserOptions,
+        depth: usize,
+    ) -> Result<'bump, bool> {
+        if let Some(color) = try_parse_color_token(f, state, input) {
+            // All but `light-dark()` can print as a name or a hash, which no `)` ends.
+            let may_join = !matches!(color, CssColor::LightDark { .. })
+                && input.next_byte().is_some_and(|byte| {
+                    // `#808080` prints as `gray`, `.0` as `0`.
+                    matches!(byte, b'(' | b'#' | b'.') || css_parser::is_name_byte(byte)
+                });
+            tokens.push(TokenOrValue::Color(color));
+            if may_join {
+                tokens.push(TokenOrValue::Token(Token::Whitespace(b" ")));
+            }
+            return Ok(true);
+        }
+        let failures_before = input.token_list_parse_failures();
+        match input.try_parse(|i| UnresolvedColor::parse(i, f, options, depth)) {
+            Ok(color) => {
+                tokens.push(TokenOrValue::UnresolvedColor(color));
+                Ok(true)
+            }
+            // The attempt failed inside one of its token-list arguments (an rgb()/hsl() alpha or a
+            // light-dark() half). Those tokens fail the same way as the arguments of a plain
+            // function, and parsing them again is exponential in the nesting depth.
+            Err(err) if input.token_list_parse_failures() != failures_before => Err(err),
+            Err(_) => Ok(false),
+        }
+    }
+
     fn parse_into_impl(
         input: &mut Parser<'_, 'bump>,
         tokens: &mut Vec<TokenOrValue<'bump>>,
@@ -399,6 +490,7 @@ impl<'bump> TokenList<'bump> {
         if depth > 500 {
             return Err(input.new_custom_error(ParserError::maximum_nesting_depth));
         }
+        let has_colors = !input.flags.contains(ParserOpts::UNKNOWN_GRAMMAR);
 
         loop {
             let state = input.state();
@@ -407,6 +499,10 @@ impl<'bump> TokenList<'bump> {
             };
             // Clone the token so we can call &mut methods on `input` below.
             let tok = *tok;
+            if let Some(text) = input.non_ascii_text() {
+                tokens.push(TokenOrValue::Text(text));
+                continue;
+            }
             match &tok {
                 Token::Whitespace(_) | Token::Comment(_) => {
                     // A run of whitespace and comments is one space, or nothing next to a comma.
@@ -424,29 +520,10 @@ impl<'bump> TokenList<'bump> {
                     }
                 }
                 Token::Function(f) => {
-                    // Attempt to parse embedded color values into hex tokens.
-                    if let Some(color) = try_parse_color_token(f, &state, input) {
-                        tokens.push(TokenOrValue::Color(color));
+                    if has_colors
+                        && Self::parse_color_into(input, tokens, f, &state, options, depth)?
+                    {
                         continue;
-                    }
-                    let failures_before = input.token_list_parse_failures();
-                    match input.try_parse(|i| UnresolvedColor::parse(i, f, options, depth)) {
-                        Ok(color) => {
-                            tokens.push(TokenOrValue::UnresolvedColor(color));
-                            continue;
-                        }
-                        Err(err) => {
-                            // The attempt failed inside one of its token-list
-                            // arguments (an rgb()/hsl() alpha or a light-dark()
-                            // half). Those tokens fail the same way under every
-                            // alternative below, so propagate instead of
-                            // falling through: re-parsing the arguments once
-                            // per alternative is exponential in the nesting
-                            // depth when such functions are nested.
-                            if input.token_list_parse_failures() != failures_before {
-                                return Err(err);
-                            }
-                        }
                     }
                     let is =
                         |name: &[u8]| strings::eql_case_insensitive_ascii_check_length(f, name);
@@ -467,8 +544,18 @@ impl<'bump> TokenList<'bump> {
                         })?;
                         tokens.push(env);
                     } else {
+                        let mut flags = input.flags;
+                        if f.last_chunk::<9>()
+                            .is_some_and(|end| end.eq_ignore_ascii_case(b"-gradient"))
+                        {
+                            flags |= ParserOpts::IN_GRADIENT;
+                        } else if is(b"style") {
+                            flags |= ParserOpts::READ_AS_TEXT;
+                        }
                         let arguments = input.parse_nested_block(|input2| {
-                            TokenListFns::parse(input2, options, depth + 1)
+                            input2.parse_with_flags(flags, |i| {
+                                TokenListFns::parse(i, options, depth + 1)
+                            })
                         })?;
                         tokens.push(TokenOrValue::Function(Function {
                             name: Ident { v: *f },
@@ -478,13 +565,16 @@ impl<'bump> TokenList<'bump> {
                     continue;
                 }
                 Token::UnrestrictedHash(h) | Token::IdHash(h) => {
-                    'brk: {
-                        let Some(rgba) = css_parser::color::parse_hash_color(h) else {
-                            tokens.push(TokenOrValue::Token(Token::UnrestrictedHash(*h)));
-                            break 'brk;
-                        };
-                        tokens.push(TokenOrValue::Color(CssColor::Rgba(rgba)));
-                    }
+                    tokens.push(match css_parser::color::parse_hash_color(h) {
+                        Some(rgba)
+                            if has_colors
+                                && !input.touches_previous_token()
+                                && input.next_byte() != Some(b'(') =>
+                        {
+                            TokenOrValue::Color(CssColor::Rgba(rgba))
+                        }
+                        _ => TokenOrValue::Token(Token::UnrestrictedHash(*h)),
+                    });
                     continue;
                 }
                 Token::UnquotedUrl(_) if !input.flags.raw_url_tokens() => {
@@ -509,9 +599,14 @@ impl<'bump> TokenList<'bump> {
                         _ => unreachable!(),
                     };
                     tokens.push(TokenOrValue::Token(tok));
+                    let (start, len) = (input.state(), tokens.len());
                     input.parse_nested_block(|input2| {
                         TokenListFns::parse_into(input2, tokens, options, depth + 1)
                     })?;
+                    if let Some(text) = input.bracketed_word(&start) {
+                        tokens.truncate(len);
+                        tokens.push(TokenOrValue::Text(text));
+                    }
                     tokens.push(TokenOrValue::Token(closing_delimiter));
                     continue;
                 }
@@ -530,9 +625,8 @@ impl<'bump> TokenList<'bump> {
                         TokenOrValue::Angle(angle)
                     } else if let Ok(time) = Time::try_from_token(&tok) {
                         TokenOrValue::Time(time)
-                    } else if let Ok(resolution) = Resolution::try_from_token(&tok) {
-                        TokenOrValue::Resolution(resolution)
                     } else {
+                        // A resolution stays a token: -webkit-image-set() reads `1x`, not `1dppx`.
                         TokenOrValue::Token(tok)
                     };
 
@@ -1055,7 +1149,7 @@ impl<'bump> EnvironmentVariableName<'bump> {
         match self {
             EnvironmentVariableName::Ua(ua) => ua.to_css(dest),
             EnvironmentVariableName::Custom(custom) => ext::dashed_ident_ref_to_css(custom, dest),
-            EnvironmentVariableName::Unknown(unknown) => ext::custom_ident_to_css(unknown, dest),
+            EnvironmentVariableName::Unknown(unknown) => dest.serialize_identifier(unknown.v),
         }
     }
 }
@@ -1181,7 +1275,7 @@ pub struct RawNumber<'bump>(&'bump [u8]);
 
 impl RawNumber<'_> {
     fn to_css(self, dest: &mut Printer) -> PrintResult<()> {
-        dest.write_bytes(self.0)
+        css_parser::serializer::serialize_source(self.0, dest)
     }
 }
 
@@ -1208,14 +1302,14 @@ pub enum TokenOrValue<'bump> {
     Angle(Angle),
     /// A time.
     Time(Time),
-    /// A resolution.
-    Resolution(Resolution),
     /// A dashed ident.
     DashedIdent(DashedIdent<'bump>),
     /// An animation name.
     AnimationName(AnimationName<'bump>),
     /// A numeric token that prints as written. See `Parser::raw_number_text`.
     RawNumber(RawNumber<'bump>),
+    /// Prints as written. See `Parser::non_ascii_text` and `Parser::bracketed_word`.
+    Text(&'bump [u8]),
 }
 
 impl TokenOrValue<'_> {
@@ -1255,10 +1349,10 @@ impl Clone for TokenOrValue<'_> {
             TokenOrValue::Length(v) => TokenOrValue::Length(*v),
             TokenOrValue::Angle(v) => TokenOrValue::Angle(*v),
             TokenOrValue::Time(v) => TokenOrValue::Time(*v),
-            TokenOrValue::Resolution(v) => TokenOrValue::Resolution(*v),
             TokenOrValue::DashedIdent(v) => TokenOrValue::DashedIdent(*v),
             TokenOrValue::AnimationName(v) => TokenOrValue::AnimationName(*v),
             TokenOrValue::RawNumber(v) => TokenOrValue::RawNumber(*v),
+            TokenOrValue::Text(v) => TokenOrValue::Text(v),
         }
     }
 }
@@ -1413,12 +1507,24 @@ impl<'bump> CustomProperty<'bump> {
         input: &mut Parser<'_, 'bump>,
         options: &ParserOptions,
     ) -> Result<'bump, CustomProperty<'bump>> {
-        let value = input
-            .parse_until_before(Delimiters::BANG | Delimiters::SEMICOLON, |input2| {
-                TokenListFns::parse(input2, options, 0)
+        let value =
+            input.parse_until_before(Delimiters::BANG | Delimiters::SEMICOLON, |i| match name {
+                _ if name.is_apply() => i
+                    .parse_with_flags(i.flags | ParserOpts::UNKNOWN_GRAMMAR, |i| {
+                        TokenList::parse_custom_property_value(i, options)
+                    }),
+                CustomPropertyName::Custom(_) => TokenList::parse_custom_property_value(i, options),
+                CustomPropertyName::Unknown(_) => TokenList::parse(i, options, 0),
             })?;
 
         Ok(CustomProperty { name, value })
+    }
+
+    pub(crate) fn value_to_css(&self, dest: &mut Printer) -> PrintResult<()> {
+        dest.in_unknown_rule = self.name.is_apply();
+        let result = self.value.to_css(dest);
+        dest.in_unknown_rule = false;
+        result
     }
 
     pub(crate) fn deep_clone(&self, bump: &'bump Arena) -> Self {
@@ -1467,6 +1573,11 @@ impl<'bump> CustomPropertyName<'bump> {
             CustomPropertyName::Custom(custom) => custom.v,
             CustomPropertyName::Unknown(unknown) => unknown.v,
         }
+    }
+
+    /// How UnoCSS spells `@apply` as a declaration.
+    fn is_apply(&self) -> bool {
+        matches!(self.as_str(), b"--at-apply" | b"--uno-apply" | b"--uno")
     }
 
     // deep_clone / eql — provided by `#[derive(DeepClone, CssEql)]`.

@@ -374,16 +374,22 @@ fn build_with_vm(ctx: Context, cwd: &[u8], pt: &mut PerThread) -> crate::Result<
     dotenv::set_instance(std::ptr::from_mut::<dotenv::Loader>(loader));
 
     let unresolved_view = framework.as_bundler_view();
+    let css_target = crate::cli::arguments::css_target(&ctx.bundler_options);
     let init_transpiler = |renderer, bundler_options| {
-        framework.init_transpiler(
-            &options.arena,
-            vm.log,
-            bake::Mode::ProductionStatic,
-            renderer,
-            &unresolved_view,
-            bundler_options,
-            vm.transpiler.get().options.cli_args(),
-        )
+        framework
+            .init_transpiler(
+                &options.arena,
+                vm.log,
+                bake::Mode::ProductionStatic,
+                renderer,
+                &unresolved_view,
+                bundler_options,
+                vm.transpiler.get().options.cli_args(),
+            )
+            .map(|mut transpiler| {
+                transpiler.options.css_target = css_target;
+                transpiler
+            })
     };
     let mut server_transpiler =
         init_transpiler(bake::Graph::Server, &options.bundler_options.server)?;
@@ -894,7 +900,7 @@ fn build_with_vm(ctx: Context, cwd: &[u8], pt: &mut PerThread) -> crate::Result<
         }
 
         // Fill styles and file_list
-        let styles = JSValue::create_empty_array(global, css_chunks_count).map_err(js_err)?;
+        let styles = JSValue::create_empty_array(global, 0).map_err(js_err)?;
         let file_list = JSValue::create_empty_array(global, file_count as usize).map_err(js_err)?;
 
         next = route.parent;

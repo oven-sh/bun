@@ -522,10 +522,7 @@ impl CssColor {
                     Feature::OklabColors.is_compatible(browsers)
                 }
             },
-            CssColor::Predefined(predefined) => match **predefined {
-                PredefinedColor::DisplayP3(_) => Feature::P3Colors.is_compatible(browsers),
-                _ => Feature::ColorFunction.is_compatible(browsers),
-            },
+            CssColor::Predefined(_) => Feature::ColorFunction.is_compatible(browsers),
             CssColor::LightDark { light, dark } => {
                 Feature::LightDark.is_compatible(browsers)
                     && light.is_compatible(browsers)
@@ -613,7 +610,10 @@ impl CssColor {
             }
             CssColor::Predefined(predefined) => 'brk: {
                 if matches!(**predefined, PredefinedColor::DisplayP3(_)) {
-                    if targets.should_compile_same(Feature::P3Colors) {
+                    // `P3Colors` is for the browsers that had P3 before `lab()`.
+                    if targets.should_compile_same(Feature::P3Colors)
+                        && targets.should_compile_same(Feature::ColorFunction)
+                    {
                         break 'brk ColorFallbackKind::P3.and_below();
                     }
                     return ColorFallbackKind::empty();
@@ -1142,8 +1142,9 @@ pub(crate) fn parse_color_function<'bump>(
     input: &mut css::Parser<'_, 'bump>,
 ) -> CssResult<'bump, CssColor> {
     let mut parser = ComponentParser::new(true);
+    let mut is_mix = false;
 
-    crate::match_ignore_ascii_case! { function, {
+    let mut color = crate::match_ignore_ascii_case! { function, {
         b"lab" => parse_lab::<LAB>(input, &mut parser, 100.0, 125.0, |l, a, b, alpha| {
             LABColor::Lab(LAB { l, a, b, alpha })
         }),
@@ -1164,7 +1165,10 @@ pub(crate) fn parse_color_function<'bump>(
             HWB { h, w, b, alpha }.into_css_color()
         }),
         b"rgb" | b"rgba" => parse_rgb(input, &mut parser),
-        b"color-mix" => input.parse_nested_block(parse_color_mix),
+        b"color-mix" => {
+            is_mix = true;
+            input.parse_nested_block(parse_color_mix)
+        },
         b"light-dark" => input.parse_nested_block(|i| {
             let light = match CssColor::parse(i)? {
                 CssColor::LightDark { light, dark } => take_light_free_dark(light, dark),
@@ -1178,7 +1182,29 @@ pub(crate) fn parse_color_function<'bump>(
             Ok(CssColor::LightDark { light, dark })
         }),
         _ => Err(location.new_unexpected_token_error(css::Token::Ident(function))),
-    }}
+    }}?;
+
+    if input.flags.contains(css::ParserOpts::IN_GRADIENT)
+        && !input.flags.contains(css::ParserOpts::NO_COLOR_FUNCTION)
+        && (is_mix || parser.from.is_some())
+    {
+        use_color_function(&mut color);
+    }
+    Ok(color)
+}
+
+/// A gradient interpolates in sRGB if it has only hex, named, `rgb()`, `hsl()` and `hwb()` colors.
+fn use_color_function(color: &mut CssColor) {
+    match color {
+        CssColor::Rgba(rgba) => {
+            *color = CssColor::Predefined(Box::new(PredefinedColor::Srgb(rgba.into_srgb())));
+        }
+        CssColor::LightDark { light, dark } => {
+            use_color_function(light);
+            use_color_function(dark);
+        }
+        _ => {}
+    }
 }
 
 /// The channels of an `rgb()` / `rgba()` call, up to but not including the
@@ -1260,13 +1286,16 @@ where
     T: ColorGamut + Into<OKLCH> + From<OKLCH> + Into<OKLAB> + Copy,
 {
     const JND: f32 = 0.02;
-    const EPSILON: f32 = 0.00001;
+    const EPSILON: f32 = 0.0001;
+    // Tighter than EPSILON, so a near-white color such as oklch(99.995% .01 0)
+    // is still gamut mapped instead of snapping to pure white.
+    const LIGHTNESS_EPSILON: f32 = 0.00001;
 
-    // https://www.w3.org/TR/css-color-4/#binsearch
+    // https://www.w3.org/TR/css-color-4/#pseudo-binsearch
     let mut current: OKLCH = color.into();
 
     // If lightness is >= 100%, return pure white.
-    if (current.l - 1.0).abs() < EPSILON || current.l > 1.0 {
+    if (current.l - 1.0).abs() < LIGHTNESS_EPSILON || current.l > 1.0 {
         let oklch = OKLCH {
             l: 1.0,
             c: 0.0,
@@ -1277,7 +1306,7 @@ where
     }
 
     // If lightness <= 0%, return pure black.
-    if current.l < EPSILON {
+    if current.l < LIGHTNESS_EPSILON {
         let oklch = OKLCH {
             l: 0.0,
             c: 0.0,
@@ -1290,34 +1319,41 @@ where
     // Per CSS Color 4, if clipping the origin is already within the JND, use
     // the clip directly. Without this, colors sitting essentially on the gamut
     // boundary (e.g. sRGB blue) get desaturated by the chroma search below.
-    let clipped = T::from(current).clip();
+    let mut clipped = T::from(current).clip();
     if delta_eok(clipped, current) < JND {
         return clipped;
     }
 
     let mut min: f32 = 0.0;
     let mut max = current.c;
+    let mut min_in_gamut = true;
 
     while (max - min) > EPSILON {
         let chroma = (min + max) / 2.0;
         current.c = chroma;
 
         let converted = T::from(current);
-        if converted.in_gamut() {
+        if min_in_gamut && converted.in_gamut() {
             min = chroma;
             continue;
         }
 
-        let clipped = converted.clip();
+        clipped = converted.clip();
         let delta_e = delta_eok(clipped, current);
         if delta_e < JND {
-            return clipped;
+            // Close enough to the JND: the clip is the answer. Otherwise keep
+            // searching upward for the most saturated chroma still under it.
+            if JND - delta_e < EPSILON {
+                break;
+            }
+            min_in_gamut = false;
+            min = chroma;
+        } else {
+            max = chroma;
         }
-
-        max = chroma;
     }
 
-    T::from(current)
+    clipped
 }
 
 fn delta_eok<T: Into<OKLAB>>(a_: T, b_: OKLCH) -> f32 {

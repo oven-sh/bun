@@ -149,6 +149,12 @@ impl<'l, 'a> LinkerContext<'l, 'a> {
         }
     }
 
+    /// The targets that the file is minified for, if it is a style sheet.
+    pub(crate) fn css_targets(&self, source_index: u32) -> bun_css::Targets {
+        let target = self.graph.ast.items_target()[source_index as usize];
+        self.bundle.transpiler.options.css_targets(target)
+    }
+
     #[inline]
     pub(crate) fn worker_pool(&self) -> &'l bun_threading::ThreadPool {
         self.parse_graph().pool().worker_pool()
@@ -1909,7 +1915,8 @@ impl<'a> LinkerContext<'_, 'a> {
                                     [piece.query.index() as usize]
                                     .slice();
                             debug_assert!(!additional_files.is_empty());
-                            if let AdditionalFile::OutputFile(output_file_id) = &additional_files[0]
+                            if let Some(AdditionalFile::OutputFile(output_file_id)) =
+                                additional_files.last()
                             {
                                 let path = &self.graph.additional_output_files
                                     [*output_file_id as usize]
@@ -2600,46 +2607,44 @@ impl<'l, 'a> LinkerContext<'l, 'a> {
         log: &Log,
     ) -> ScanCssImportsResult {
         for record in file_import_records.iter() {
-            if record.source_index.is_valid() {
-                // Other file is not CSS
-                if css_asts[record.source_index.get() as usize].is_none() {
-                    let source = &sources[file_source_index as usize];
-                    let loader = loaders[record.source_index.get() as usize];
+            if !record.source_index.is_valid() {
+                continue;
+            }
+            let source = &sources[file_source_index as usize];
+            let imported = record.source_index.get() as usize;
+            let path = bun_core::fmt::quote(sources[imported].path.pretty);
+            let loader = loaders[imported];
 
-                    match loader {
-                        Loader::Jsx
-                        | Loader::Js
-                        | Loader::Ts
-                        | Loader::Tsx
-                        | Loader::Napi
-                        | Loader::Sqlite
-                        | Loader::Json
-                        | Loader::Jsonc
-                        | Loader::Json5
-                        | Loader::Xml
-                        | Loader::Yaml
-                        | Loader::Html
-                        | Loader::SqliteEmbedded
-                        | Loader::Md => {
-                            log.add_error_fmt(
-                                Some(source),
-                                record.range.loc,
-                                format_args!(
-                                    "Cannot import a \".{}\" file into a CSS file",
-                                    <&'static str>::from(loader),
-                                ),
-                            );
-                        }
-                        Loader::Css
-                        | Loader::File
-                        | Loader::Toml
-                        | Loader::Wasm
-                        | Loader::Base64
-                        | Loader::Dataurl
-                        | Loader::Text
-                        | Loader::Bunsh => {}
-                    }
+            if css_asts[imported].is_some() || loader == Loader::Css {
+                if record.kind == ImportKind::Url {
+                    log.add_error_fmt(
+                        Some(source),
+                        record.range.loc,
+                        format_args!(
+                            "Cannot use {path} as a URL. To bundle a style sheet, use @import"
+                        ),
+                    );
                 }
+            } else if !matches!(
+                loader,
+                Loader::File | Loader::Wasm | Loader::Base64 | Loader::Dataurl | Loader::Text
+            ) {
+                log.add_error_fmt(
+                    Some(source),
+                    record.range.loc,
+                    format_args!(
+                        "Cannot import a \".{}\" file into a CSS file",
+                        <&'static str>::from(loader),
+                    ),
+                );
+            } else if matches!(record.kind, ImportKind::At | ImportKind::AtConditional) {
+                log.add_warning_fmt(
+                    Some(source),
+                    record.range.loc,
+                    format_args!(
+                        "Ignoring the @import of {path}, which is not a CSS file. If it is one, set the \"css\" loader for its extension"
+                    ),
+                );
             }
         }
         if log.has_errors() {

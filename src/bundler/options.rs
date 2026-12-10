@@ -694,6 +694,7 @@ impl ESMConditions {
             import_condition_map.insert(*condition, ());
             require_condition_map.insert(*condition, ());
             default_condition_amp.insert(*condition, ());
+            style_condition_map.insert(*condition, ());
         }
 
         for default in defaults {
@@ -1300,6 +1301,7 @@ pub struct BundleOptions<'a> {
     /// captures the last expression in { value: expr } for result extraction.
     pub repl_mode: bool,
     pub css_chunking: bool,
+    pub css_target: Option<bun_css::Browsers>,
     /// Code splitting: also fold side-effect-free chunks whose source is
     /// smaller than this many bytes into a chunk more entry points load.
     /// 0 disables that; chunks with identical load conditions always fold.
@@ -1404,6 +1406,16 @@ fn clone_macro_remap(src: &MacroRemap) -> MacroRemap {
 impl<'a> BundleOptions<'a> {
     pub(crate) fn is_test(&self) -> bool {
         self.rewrite_jest_for_tests
+    }
+
+    pub(crate) fn css_targets(&self, target: Target) -> bun_css::Targets {
+        // Bake serves every style sheet to the browser, also one that the server imports.
+        let target = if self.framework.is_some() {
+            Target::Browser
+        } else {
+            target
+        };
+        bun_css::Targets::for_bundler(target, self.css_target.as_ref())
     }
 
     pub(crate) fn set_production(&mut self, value: bool) {
@@ -1530,6 +1542,7 @@ impl<'a> BundleOptions<'a> {
             dead_code_elimination: self.dead_code_elimination,
             repl_mode: self.repl_mode,
             css_chunking: self.css_chunking,
+            css_target: self.css_target,
             min_chunk_size: self.min_chunk_size,
             fold_chunks: self.fold_chunks,
             module_preload: self.module_preload,
@@ -1686,6 +1699,7 @@ impl<'a> BundleOptions<'a> {
             transform_options: std::sync::Arc::clone(&transform),
             cli_args: None,
             css_chunking: false,
+            css_target: None,
             min_chunk_size: None,
             fold_chunks: true,
             module_preload: true,

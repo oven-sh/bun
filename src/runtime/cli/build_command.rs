@@ -335,6 +335,8 @@ impl BuildCommand {
                 options::AllowUnresolved::All
             };
         this_transpiler.options.css_chunking = ctx.bundler_options.css_chunking;
+        this_transpiler.options.css_target =
+            crate::cli::arguments::css_target(&ctx.bundler_options);
         this_transpiler.options.min_chunk_size = ctx.bundler_options.min_chunk_size;
         this_transpiler.options.module_preload = ctx.bundler_options.module_preload;
         this_transpiler.options.metafile =

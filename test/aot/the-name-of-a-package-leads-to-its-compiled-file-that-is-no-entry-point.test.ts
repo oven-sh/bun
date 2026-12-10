@@ -305,7 +305,7 @@ console.log("SAID", ask(() => require.resolve(name + "/twin")), ask(() => requir
 const whole = name.replace("dual", "whole");
 console.log("SAID", require("whole").which, ask(() => require.resolve(whole + "/other.cjs")), ask(() => require.resolve(whole + "/twin")), ask(() => require.resolve(whole + "/twin.js")));
 // What the "exports" give a file that is not compiled is left to the disk, and what they give nothing is not found.
-console.log("SAID", ask(() => require.resolve(name + "/data")), ask(() => require.resolve(name + "/notes/a.txt")), ask(() => require.resolve(name + "/es.mjs")));
+console.log("SAID", ask(() => require.resolve(name + "/data")), ask(() => require.resolve(name + "/notes/a.txt")), ask(() => require.resolve(name + "/es.mjs")), ask(() => require.resolve(name + "//*")));
 const said = worker =>
   new Promise(done => {
     worker.onmessage = event => done(event.data);
@@ -330,7 +330,7 @@ if (starts)
         "SAID common node_modules/dual/common.cjs",
         `SAID node_modules/dual/common.cjs ${twin}`,
         "SAID whole node_modules/whole/other.cjs node_modules/whole/index.cjs node_modules/whole/twin.js",
-        "SAID node_modules/dual/data.json dual/notes/a.txt MODULE_NOT_FOUND",
+        "SAID node_modules/dual/data.json dual/notes/a.txt MODULE_NOT_FOUND MODULE_NOT_FOUND",
         "SAID es",
         "SAID started",
         "SAID started from main\n",
@@ -348,7 +348,7 @@ if (starts)
         "SAID common node_modules/dual/common.cjs",
         "SAID node_modules/dual/common.cjs MODULE_NOT_FOUND",
         "SAID whole MODULE_NOT_FOUND node_modules/whole/index.cjs MODULE_NOT_FOUND",
-        "SAID MODULE_NOT_FOUND MODULE_NOT_FOUND MODULE_NOT_FOUND",
+        "SAID MODULE_NOT_FOUND MODULE_NOT_FOUND MODULE_NOT_FOUND MODULE_NOT_FOUND",
         "SAID es",
         "SAID started",
         "SAID started from main\n",

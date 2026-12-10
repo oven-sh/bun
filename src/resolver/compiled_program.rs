@@ -1465,7 +1465,9 @@ impl CompiledProgram {
                     let subpath = &specifier[package.len()..];
                     let find =
                         |name: &[u8]| self.find_name(&[&node_modules[..], name].concat(), how);
-                    let listed = match specifier.ends_with(b"/") {
+                    // No key begins with two separators. What the build writes down behind them, like the keys themselves, is no name.
+                    let names_no_key = specifier.ends_with(b"/") || subpath.starts_with(b"//");
+                    let listed = match names_no_key {
                         true => None,
                         // `bun run` reads a name that ends in `.js`, and that the `exports` give no file, without that too. Where they give it a file of its own, the build wrote the name down.
                         false => find(specifier).or_else(|| {
@@ -2648,6 +2650,9 @@ mod tests {
                 assert_eq!(require(ROOT, b"patterned/data"), Unknown);
                 assert_eq!(require(ROOT, b"patterned/data.js"), Unknown);
                 assert_eq!(require(ROOT, b"patterned/data/more"), Hidden);
+                // The row that holds the keys is no name of the package.
+                assert_eq!(require(ROOT, b"patterned//*"), Hidden);
+                assert_eq!(require(ROOT, b"patterned//*.js"), Hidden);
                 assert_eq!(require(ROOT, b"patterned/twin"), Found(FILES[0]));
                 assert_eq!(require(ROOT, b"patterned/twin.js"), Unknown);
                 assert_eq!(require(ROOT, b"patterned/dat"), Hidden);

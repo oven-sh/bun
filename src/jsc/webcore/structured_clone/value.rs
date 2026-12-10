@@ -1,4 +1,5 @@
 use crate::bindgen::{DirectValue, JsHidden, JsLocal, JsWrapper, RegExpObject};
+use crate::cloneable_decimal::CloneableDecimal;
 use crate::crypto_key::{JSCryptoKey, JSKeyObject, JSX509Certificate};
 use crate::webcore::{DOMException, MessagePortRef};
 use crate::{
@@ -87,6 +88,7 @@ pub(super) enum Class<'a> {
     DomException(JsWrapper<'a, DOMException>),
     Certificate(JsLocal<'a, JSX509Certificate>),
     KeyObject(JsLocal<'a, JSKeyObject>),
+    Decimal(JsLocal<'a, CloneableDecimal>),
 }
 
 impl<'a> Class<'a> {
@@ -110,6 +112,7 @@ impl<'a> Class<'a> {
             .or_else(|| object.downcast().map(Self::Certificate))
             .or_else(|| object.downcast().map(Self::WasmModule))
             .or_else(|| object.downcast().map(Self::WasmMemory))
+            .or_else(|| object.downcast().map(Self::Decimal))
             .unwrap_or(Self::Other)
     }
 }

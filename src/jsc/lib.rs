@@ -49,6 +49,8 @@ pub use bun_jsc_macros::{JsAffine, host_call};
 // ──────────────────────────────────────────────────────────────────────────
 pub mod error;
 pub use error::{Error as CrateError, Result as CrateResult};
+#[path = "CloneableDecimal.rs"]
+mod cloneable_decimal;
 #[path = "CommonAbortReason.rs"]
 pub mod common_abort_reason;
 #[path = "CryptoKey.rs"]

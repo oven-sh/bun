@@ -6676,6 +6676,21 @@ extern "C" [[ZIG_EXPORT(nothrow)]] bool Bun__JSValue__textOfDecimal(JSC::Encoded
     return true;
 }
 
+extern "C" bool Bun__CloneableDecimal__isInstance(JSC::EncodedJSValue value)
+{
+    return value && JSC::DecimalObject::canBeCloned() && Bun::isDecimal(JSC::JSValue::decode(value));
+}
+
+extern "C" BunString Bun__CloneableDecimal__text(JSC::DecimalObject* decimal)
+{
+    return Bun::toStringRef(decimal->textForClone()).leak();
+}
+
+extern "C" JSC::DecimalObject* Bun__CloneableDecimal__tryCreate(JSC::JSGlobalObject* globalObject, const FfiSlice<uint8_t>& text)
+{
+    return JSC::DecimalObject::tryCreateFromCloneText(globalObject, byteCast<Latin1Character>(text.span()));
+}
+
 extern "C" [[ZIG_EXPORT(nothrow)]] JSC::TemporalType Bun__JSValue__temporalType(JSC::EncodedJSValue encodedValue)
 {
     return JSC::temporalType(JSC::JSValue::decode(encodedValue));

@@ -670,7 +670,7 @@ test.concurrent("there is no literal without its option", async () => {
 describe.concurrent("BUN_JSC_useDecimalStructuredClone", () => {
   const option = { BUN_JSC_useDecimalStructuredClone: "1" };
   const values = ["NaN", "Infinity", "-Infinity", "0", "-0", "1", "-1.5", "1e-7", "1e34", "-1e6144", "1e-6176"];
-  values.push("1.234567890123456789012345678901234");
+  values.push("1.234567890123456789012345678901234", "-1.234567890123456789012345678901234e-6143");
 
   test.each(Object.entries(clones))("%s", async (_, setup) => {
     const expressions: string[] = [];
@@ -688,6 +688,24 @@ describe.concurrent("BUN_JSC_useDecimalStructuredClone", () => {
         return [c[0] === c[2], c[0] === c[6], c[0] !== c[3], c[1] === c[5], c[4] === c[7], key === c[0], value === c[0]];
       })()`,
       `clone(Object.assign(new (class extends Decimal {})("2"), { own: 1 })).then(x => [exact(x), x.constructor === Decimal, "own" in x])`,
+      `clone([null, Object.prototype].map(it => Object.setPrototypeOf(d("3"), it))).then(it => it.map(exact))`,
+      // structuredClone() copies directly, and starts again with bytes at an Error, at a getter, and 1000 levels down.
+      ...[
+        ["0", "{ a: x }", 10],
+        ["0", "{ a: x }", 1500],
+        [`new Error("e")`, "{ a: x }", 10],
+        ["0", "{ get a() { return x; } }", 10],
+      ].map(
+        ([second, holder, levels]) => `(async () => {
+          const x = d("1.5"), o = {};
+          let deep = [x, o];
+          for (let i = 0; i < ${levels}; i++) deep = [deep];
+          const c = await clone([x, ${second}, o, ${holder}, new Set([x]), deep]);
+          let found = c[5];
+          while (found.length === 1) found = found[0];
+          return [exact(c[0]), c[0] !== x, c[3].a === c[0], c[4].has(c[0]), found[0] === c[0], found[1] === c[2]];
+        })()`,
+      ),
     );
     const results = await evaluate(setup, expressions, option);
     for (let i = 0; i < values.length; i++) {
@@ -695,6 +713,7 @@ describe.concurrent("BUN_JSC_useDecimalStructuredClone", () => {
       expect(results[3 * i + 2]).not.toBe("not a Decimal");
     }
     expected.push([true, true, true, true, true, true, true], ["2e0", true, false]);
+    expected.push(["3e0", "3e0"], ...Array(4).fill(["1.5e0", true, true, true, true, true]));
     expect(results).toEqual(expected);
   });
 
@@ -738,6 +757,7 @@ describe.concurrent("BUN_JSC_useDecimalStructuredClone", () => {
   });
 
   test("bytes cut short or changed are rejected", async () => {
+    const invalid = "TypeError: Unable to deserialize data.";
     expect(
       await evaluate(
         `const { serialize, deserialize } = require("bun:jsc");`,
@@ -757,10 +777,17 @@ describe.concurrent("BUN_JSC_useDecimalStructuredClone", () => {
           bytes[at] = 0x78;
           return [at > 0, (() => { try { deserialize(bytes.buffer); return "accepted"; } catch { return "rejected"; } })()];
         })()`,
+          // No Decimal has a text of more than 42 characters.
+          `[0, 1, 42, 43, 5000].map(length => {
+          const bytes = Buffer.alloc(9 + length, "0");
+          bytes.set(new Uint8Array(serialize(d("1")), 0, 5));
+          bytes.writeUInt32LE(length, 5);
+          try { return exact(deserialize(bytes)); } catch (error) { return String(error); }
+        })`,
         ],
         option,
       ),
-    ).toEqual([0, [true, "rejected"]]);
+    ).toEqual([0, [true, "rejected"], [invalid, "0e+0", "0e+0", invalid, invalid]]);
   });
 
   test.each([

@@ -112,6 +112,10 @@ bitflags::bitflags! {
 
         /// The resolver made the import external. A module of the bundle can have the same path: it is not that module.
         const IS_EXTERNAL = 1 << 21;
+
+        /// `require()` of an ES module that has an export named "module.exports":
+        /// the call returns that export and not the namespace.
+        const RETURNS_MODULE_EXPORTS = 1 << 22;
     }
 }
 

@@ -188,7 +188,7 @@ pub(crate) fn catalog_entries_missing_from_lockfile(
     if !unused {
         return None;
     }
-    bun_collections::index_sort::sort_vec_unstable_by(&mut skipped, |a, b| a.cmp(b));
+    bun_collections::index_sort::sort_slice_unstable_by(&mut skipped, |a, b| a.cmp(b));
     Some(skipped)
 }
 

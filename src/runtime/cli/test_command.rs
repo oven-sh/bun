@@ -784,27 +784,24 @@ pub(crate) fn escape_xml(str_: &[u8], writer: &mut impl bun_io::Write) -> crate:
     Ok(())
 }
 
-fn fmt_status_text_line(
-    status: bun_test::Execution::Result,
-    emoji_or_color: bool,
-) -> Output::PrettyBuf {
+fn fmt_status_text_line(status: bun_test::Execution::Result, emoji_or_color: bool) -> &'static str {
     // emoji and color might be split into two different options in the future
     // some terminals support color, but not emoji.
     // For now, they are the same.
     match emoji_or_color {
         true => match status.basic_result() {
-            bun_test::BasicResult::Pending => Output::pretty_fmt::<true>("<r><d>…<r>"),
-            bun_test::BasicResult::Pass => Output::pretty_fmt::<true>("<r><green>✓<r>"),
-            bun_test::BasicResult::Fail => Output::pretty_fmt::<true>("<r><red>✗<r>"),
-            bun_test::BasicResult::Skip => Output::pretty_fmt::<true>("<r><yellow>»<d>"),
-            bun_test::BasicResult::Todo => Output::pretty_fmt::<true>("<r><magenta>✎<r>"),
+            bun_test::BasicResult::Pending => bun_core::pretty_fmt!("<r><d>…<r>", true),
+            bun_test::BasicResult::Pass => bun_core::pretty_fmt!("<r><green>✓<r>", true),
+            bun_test::BasicResult::Fail => bun_core::pretty_fmt!("<r><red>✗<r>", true),
+            bun_test::BasicResult::Skip => bun_core::pretty_fmt!("<r><yellow>»<d>", true),
+            bun_test::BasicResult::Todo => bun_core::pretty_fmt!("<r><magenta>✎<r>", true),
         },
         false => match status.basic_result() {
-            bun_test::BasicResult::Pending => Output::pretty_fmt::<false>("<r><d>(pending)<r>"),
-            bun_test::BasicResult::Pass => Output::pretty_fmt::<false>("<r><green>(pass)<r>"),
-            bun_test::BasicResult::Fail => Output::pretty_fmt::<false>("<r><red>(fail)<r>"),
-            bun_test::BasicResult::Skip => Output::pretty_fmt::<false>("<r><yellow>(skip)<d>"),
-            bun_test::BasicResult::Todo => Output::pretty_fmt::<false>("<r><magenta>(todo)<r>"),
+            bun_test::BasicResult::Pending => bun_core::pretty_fmt!("<r><d>(pending)<r>", false),
+            bun_test::BasicResult::Pass => bun_core::pretty_fmt!("<r><green>(pass)<r>", false),
+            bun_test::BasicResult::Fail => bun_core::pretty_fmt!("<r><red>(fail)<r>", false),
+            bun_test::BasicResult::Skip => bun_core::pretty_fmt!("<r><yellow>(skip)<d>", false),
+            bun_test::BasicResult::Todo => bun_core::pretty_fmt!("<r><magenta>(todo)<r>", false),
         },
     }
 }
@@ -1797,7 +1794,10 @@ impl CommandLineReporter {
                     };
                     Output::err(
                         crate::Error::AssertionError,
-                        "expected <green>{} assertion{}<r>, but test ended with <red>{} assertion{}<r>\n",
+                        bun_core::pretty_str!(
+                            stderr,
+                            "expected <green>{} assertion{}<r>, but test ended with <red>{} assertion{}<r>\n"
+                        ),
                         (
                             expected_count,
                             if expected_count == 1 { "" } else { "s" },
@@ -1814,7 +1814,10 @@ impl CommandLineReporter {
                 bun_test::Execution::Result::FailBecauseExpectedHasAssertions => {
                     Output::err(
                         crate::Error::AssertionError,
-                        "received <red>0 assertions<r>, but expected <green>at least one assertion<r> to be called\n",
+                        bun_core::pretty_str!(
+                            stderr,
+                            "received <red>0 assertions<r>, but expected <green>at least one assertion<r> to be called\n"
+                        ),
                         (),
                     );
                     Output::flush();
@@ -1845,13 +1848,13 @@ impl CommandLineReporter {
                     let _ = writer.write_all(b" ");
 
                     let prefix = if DIM {
-                        Output::pretty_fmt::<true>("<r><d>")
+                        bun_core::pretty_fmt!("<r><d>", true)
                     } else {
-                        Output::pretty_fmt::<true>("<r>")
+                        bun_core::pretty_fmt!("<r>", true)
                     };
-                    let _ = writer.write_all(&prefix);
+                    let _ = writer.write_all(prefix.as_bytes());
                     let _ = writer.write_all(name);
-                    let _ = writer.write_all(&Output::pretty_fmt::<true>("<d>"));
+                    let _ = writer.write_all(bun_core::pretty_fmt!("<d>", true).as_bytes());
                     let _ = writer.write_all(b" >");
                 }
             } else {
@@ -1869,13 +1872,13 @@ impl CommandLineReporter {
 
             if Output::enable_ansi_colors_stderr() {
                 let label_prefix = if DIM {
-                    Output::pretty_fmt::<true>("<r><d> ")
+                    bun_core::pretty_fmt!("<r><d> ", true)
                 } else {
-                    Output::pretty_fmt::<true>("<r><b> ")
+                    bun_core::pretty_fmt!("<r><b> ", true)
                 };
-                let _ = writer.write_all(&label_prefix);
+                let _ = writer.write_all(label_prefix.as_bytes());
                 let _ = writer.write_all(display_label);
-                let _ = writer.write_all(&Output::pretty_fmt::<true>("<r>"));
+                let _ = writer.write_all(bun_core::pretty_fmt!("<r>", true).as_bytes());
             } else {
                 let _ = writer.write_all(b" ");
                 let _ = writer.write_all(display_label);
@@ -2106,9 +2109,9 @@ impl CommandLineReporter {
                 this.jest.bun_test_root.on_before_print();
 
                 if Output::enable_ansi_colors_stderr() {
-                    let _ = writer.write_all(&fmt_status_text_line(result, true));
+                    let _ = writer.write_all(fmt_status_text_line(result, true).as_bytes());
                 } else {
-                    let _ = writer.write_all(&fmt_status_text_line(result, false));
+                    let _ = writer.write_all(fmt_status_text_line(result, false).as_bytes());
                 }
                 let dim = match basic {
                     bun_test::BasicResult::Todo => !this.jest.run_todo,
@@ -2519,6 +2522,13 @@ fn write_lcov_report(
 
 #[unsafe(no_mangle)]
 extern "C" fn BunTest__shouldGenerateCodeCoverage(test_name_str: &bun_core::String) -> bool {
+    use bun_removable_features::{Feature, is_removed, removable_body_behind_value};
+    // `node:inspector` turns the profiler on too.
+    !is_removed(Feature::CodeCoverage)
+        && removable_body_behind_value!(CodeCoverage, { is_covered(test_name_str) })
+}
+
+fn is_covered(test_name_str: &bun_core::String) -> bool {
     let zig_slice = test_name_str.to_utf8();
     // In this particular case, we don't actually care about non-ascii latin1 characters.
     // so we skip the ascii check
@@ -2584,19 +2594,12 @@ impl TestCommand {
             // print the version so you know its doing stuff if it takes a sec
             let w = Output::writer();
             let colors = Output::enable_ansi_colors_stdout();
-            let _ = w.write_all(&if colors {
-                Output::pretty_fmt::<true>(const_format::concatcp!(
-                    "<r><b>bun test <r><d>v",
-                    Global::package_json_version_with_sha,
-                    "<r>"
-                ))
-            } else {
-                Output::pretty_fmt::<false>(const_format::concatcp!(
-                    "<r><b>bun test <r><d>v",
-                    Global::package_json_version_with_sha,
-                    "<r>"
-                ))
-            });
+            let _ = bun_core::write_pretty!(
+                w,
+                colors,
+                "<r><b>bun test <r><d>v{}<r>",
+                Global::package_json_version_with_sha
+            );
             if ctx.test_options.parallel > 0 {
                 if colors {
                     let _ = write!(
@@ -2807,7 +2810,9 @@ impl TestCommand {
                 t.options.minify_whitespace = false;
                 t.options.dead_code_elimination = false;
             });
-            vm.global().vm().enable_control_flow_profiler();
+            bun_removable_features::removable_body!(CodeCoverage, Abort, {
+                vm.global().vm().enable_control_flow_profiler();
+            });
         }
 
         // For tests, we default to UTC time zone
@@ -3983,10 +3988,13 @@ impl TestCommand {
                 // It has no test to list under "N tests failed:".
                 if !reporter.reporters.dots && !reporter.reporters.only_failures {
                     let mut failures = reporter.failures_to_repeat_buf.take();
-                    failures.extend_from_slice(&fmt_status_text_line(
-                        bun_test::Execution::Result::Fail,
-                        Output::enable_ansi_colors_stderr(),
-                    ));
+                    failures.extend_from_slice(
+                        fmt_status_text_line(
+                            bun_test::Execution::Result::Fail,
+                            Output::enable_ansi_colors_stderr(),
+                        )
+                        .as_bytes(),
+                    );
                     let top_level_dir = FileSystem::instance().top_level_dir();
                     let title = Path::relative(top_level_dir, file_path);
                     let _ = writeln!(failures, " {}", bstr::BStr::new(title.as_bytes()));

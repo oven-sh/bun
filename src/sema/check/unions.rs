@@ -2,6 +2,7 @@
 
 use super::*;
 use crate::util::{FxHashMap, FxHashSet, PositionSet, fx_hash};
+use bun_sort::{SharedSort, SortByNumber};
 
 /// A declaration's sort key for `compareNodes`: library files first, then by file, then by position.
 type DeclarationPosition = (bool, FileId, u32);
@@ -372,7 +373,7 @@ impl<'p> PatternsByPrefix<'p> {
     }
 
     fn from_texts(mut sorted: Vec<(&'p [u8], u32)>, others: Vec<u32>) -> Self {
-        sorted.sort_unstable();
+        sorted.shared_sort();
         let mut parent = Vec::with_capacity(sorted.len());
         let mut prefixes: Vec<u32> = Vec::new();
         for (at, &(text, _)) in sorted.iter().enumerate() {
@@ -411,7 +412,7 @@ impl<'p> PatternsByPrefix<'p> {
                 at = self.parent[at as usize];
             }
         }
-        into.sort_unstable();
+        into.sort_numbers();
     }
 }
 
@@ -445,7 +446,7 @@ fn some_first<T: Ord>(a: Option<T>, b: Option<T>) -> std::cmp::Ordering {
 }
 
 fn sort_by_id(types: &mut [TypeId]) {
-    types.sort_unstable_by_key(|ty| ty.arrival_order());
+    types.sort_by_u32(|ty| ty.arrival_order());
 }
 
 /// A stable sort for `CompareTypes`. Comparing two instantiations of one alias is expensive, and the input is often
@@ -893,7 +894,7 @@ impl<'p, 's> Checker<'p, 's> {
         for &u in &named {
             in_named.extend_from_slice(self.parts(u));
         }
-        in_named.sort_unstable_by_key(|m| m.arrival_order());
+        in_named.sort_short_by_number(|m| m.arrival_order());
         let is_in_named = |m: &TypeId| {
             in_named
                 .binary_search_by_key(&m.arrival_order(), |n| n.arrival_order())
@@ -1129,7 +1130,7 @@ impl<'p, 's> Checker<'p, 's> {
             }
         }
         if changed {
-            members.sort_unstable_by_key(|m| m.arrival_order());
+            members.sort_short_by_number(|m| m.arrival_order());
             members.dedup();
         }
     }
@@ -1560,9 +1561,8 @@ impl<'p, 's> Checker<'p, 's> {
         }
         let members = self.members(apparent)?;
         for prop in &members.shape().props {
-            let prop_type = self.type_of_prop(prop, members.mapper);
-            if self.is_unit(prop_type) {
-                return Some((prop.name, self.with_freshness(prop_type, false)));
+            if let Some(unit) = self.unit_type_of_prop(prop, members.mapper) {
+                return Some((prop.name, self.with_freshness(unit, false)));
             }
         }
         None
@@ -1685,7 +1685,7 @@ impl<'p, 's> Checker<'p, 's> {
     fn is_class_instance(&self, ty: TypeId) -> bool {
         match self.data(ty) {
             TypeData::Ref { target, .. } => self.files().flags(*target).contains(SymFlags::CLASS),
-            TypeData::Synth(shape) => shape.constructed_by.0.is_some(),
+            TypeData::Synth(shape) => shape.constructed_by().0.is_some(),
             _ => false,
         }
     }
@@ -1881,6 +1881,32 @@ impl<'p, 's> Checker<'p, 's> {
         }
     }
 
+    #[inline(never)]
+    fn map_union(
+        &mut self,
+        ty: TypeId,
+        members: &[TypeId],
+        f: &mut dyn FnMut(&mut Self, TypeId) -> TypeId,
+        no_reductions: bool,
+    ) -> TypeId {
+        let origin = self.origin(ty);
+        let may_hold_unions = matches!(origin, UnionOrigin::Union(_));
+        let types: &[TypeId] = match origin {
+            UnionOrigin::Union(origin) => origin,
+            _ => members,
+        };
+        let mut mapped: smallvec::SmallVec<[TypeId; 8]> =
+            smallvec::SmallVec::with_capacity(types.len());
+        for &s in types {
+            let mapped_member = match may_hold_unions.then(|| self.data(s)) {
+                Some(TypeData::Union(members)) => self.map_union(s, members, f, no_reductions),
+                _ => f(self, s),
+            };
+            mapped.push(mapped_member);
+        }
+        self.mapped_union(ty, types, &mapped, no_reductions)
+    }
+
     /// `mapTypeEx`
     fn map_type_ex<F: FnMut(&mut Self, TypeId) -> TypeId>(
         &mut self,
@@ -1889,23 +1915,7 @@ impl<'p, 's> Checker<'p, 's> {
         no_reductions: bool,
     ) -> TypeId {
         match self.data(ty) {
-            TypeData::Union(members) => {
-                let origin = self.origin(ty);
-                let may_hold_unions = matches!(origin, UnionOrigin::Union(_));
-                let types: &[TypeId] = match origin {
-                    UnionOrigin::Union(origin) => origin,
-                    _ => members,
-                };
-                let mut mapped: smallvec::SmallVec<[TypeId; 8]> = smallvec::SmallVec::new();
-                for &s in types {
-                    mapped.push(if may_hold_unions && self.is_union(s) {
-                        self.map_type_ex(s, f, no_reductions)
-                    } else {
-                        f(self, s)
-                    });
-                }
-                self.mapped_union(ty, types, &mapped, no_reductions)
-            }
+            TypeData::Union(members) => self.map_union(ty, members, f, no_reductions),
             TypeData::Intrinsic(
                 Intrinsic::Never
                 | Intrinsic::SilentNever
@@ -2693,11 +2703,11 @@ impl<'p, 's> Checker<'p, 's> {
                 // `getOrCreateTypeFromSignature`: the symbol has the signature's declaration. The symbol of
                 // `getInstantiatedTypePart` has none, and sorts after those that have one.
                 None if shape.literal == Literalness::No
-                    && shape.instantiation_expression.is_none()
+                    && shape.instantiation_expression().is_none()
                     && shape.props.is_empty()
-                    && shape.index.is_empty() =>
+                    && shape.index().is_empty() =>
                 {
-                    match (&shape.call[..], &shape.construct[..]) {
+                    match (shape.call(), shape.construct()) {
                         ([sig], []) | ([], [sig]) => {
                             let (file, func, _) = self.sig_decl(*sig)?;
                             at(file, self.hir(file)[func].start)
@@ -2724,7 +2734,7 @@ impl<'p, 's> Checker<'p, 's> {
     /// such a symbol after those that have one and before nil.
     fn name_of_symbol_without_declarations(&self, ty: TypeId) -> Option<&'static [u8]> {
         match self.data(ty) {
-            TypeData::Synth(shape) if shape.instantiation_expression.is_some() => {
+            TypeData::Synth(shape) if shape.instantiation_expression().is_some() => {
                 Some(&b"\xFEinstantiationExpression"[..])
             }
             TypeData::Synth(shape) => matches!(
@@ -3117,8 +3127,8 @@ impl<'p, 's> Checker<'p, 's> {
             // `getInstantiationExpressionType`, one expression after the other.
             (TypeData::Synth(x), TypeData::Synth(y)) => match (x.created_from, y.created_from) {
                 (Some((l, r)), Some((m, s))) => {
-                    let node = |shape: &Shape| {
-                        let (file, pos) = match shape.instantiation_expression? {
+                    let node = |shape: &StoredShape| {
+                        let (file, pos) = match shape.instantiation_expression()? {
                             InstantiationExpression::Expr(file, e) => (file, self.hir(file)[e].pos),
                             InstantiationExpression::TypeNode(file, node) => {
                                 (file, self.hir(file)[node].pos)
@@ -3131,7 +3141,10 @@ impl<'p, 's> Checker<'p, 's> {
                         .then_with(|| types(l, m))
                         .then_with(|| types(r, s))
                 }
-                _ => match (x.single_signature_arguments, y.single_signature_arguments) {
+                _ => match (
+                    x.single_signature_arguments(),
+                    y.single_signature_arguments(),
+                ) {
                     (Some(x), Some(y)) => types(x, y),
                     (x, y) => y.is_some().cmp(&x.is_some()),
                 },
@@ -3279,7 +3292,12 @@ impl<'p, 's> Checker<'p, 's> {
     /// Sorts by `CompareTypes`.
     fn sort_types(&self, types: &mut [TypeId]) {
         if types.len() < 3 {
-            return types.sort_by(|&a, &b| self.compare_types(a, b));
+            if let [a, b] = types
+                && self.compare_types(*b, *a).is_lt()
+            {
+                std::mem::swap(a, b);
+            }
+            return;
         }
         let mut ranked: Run<'p> = types.iter().map(|&ty| self.ranked(ty)).collect();
         self.sort_ranked(&mut ranked);
@@ -3316,8 +3334,17 @@ impl<'p, 's> Checker<'p, 's> {
         for ranked in types.iter_mut() {
             self.look_up_name(ranked);
         }
-        types.sort_by(|a, b| a.flags.cmp(&b.flags).then_with(|| a.compare_names(b)));
+        types.sort_short_by_number(|it| (it.flags, it.name_start));
         let mut buffer = Vec::new();
+        let start = |it: &Ranked<'p>| (it.flags, it.name_start);
+        for same_start in types.chunk_by_mut(|a, b| start(a) == start(b)) {
+            if same_start.len() > 1 && same_start.iter().any(|it| it.name != same_start[0].name) {
+                let mut compare = |a: &Ranked<'p>, b: &Ranked<'p>| -> std::cmp::Ordering {
+                    some_first(a.name, b.name)
+                };
+                merge_sort_by(same_start, &mut compare, &mut buffer);
+            }
+        }
         for same_name_group in types.chunk_by_mut(|a, b| (a.flags, a.name) == (b.flags, b.name)) {
             if same_name_group.len() < 2 {
                 continue;

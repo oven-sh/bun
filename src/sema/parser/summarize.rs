@@ -108,6 +108,8 @@ struct ParseSettings<'a> {
     skips_function_blocks: bool,
     /// `Options::reads_module_statements_alone`
     reads_module_statements_alone: bool,
+    /// `Options::end_of_head`
+    end_of_head: Option<u32>,
     /// `Options::drops_comments`
     drops_comments: bool,
     /// `Options::may_use_helpers`
@@ -294,6 +296,7 @@ fn parse_file_as(
         ignores_pure_comments: how.ignores_pure_comments,
         skips_function_blocks: how.skips_function_blocks,
         reads_module_statements_alone: how.reads_module_statements_alone,
+        end_of_head: how.end_of_head,
         drops_comments: how.drops_comments,
         may_use_helpers: how.may_use_helpers,
     };
@@ -404,7 +407,7 @@ fn parse_file_as(
     let is_flow = dialect.flow && is_js;
     let parsed = attempt(options, scratch).or_else(|rejection| {
         // The caller parses the file whole.
-        if how.skips_function_blocks {
+        if how.skips_function_blocks || how.end_of_head.is_some() {
             return Err(rejection);
         }
         COUNTS.refused[rejection.0 as usize].fetch_add(1, Relaxed);
@@ -531,7 +534,7 @@ pub fn summarize<'s>(
         reads_as_bun_run,
         false,
     ];
-    summarize_for_checker(arena, path, script_kind, text, atoms, flags)
+    summarize_for_checker(arena, path, script_kind, text, atoms, flags, None)
 }
 
 /// [`summarize`] without `hir::File::comments`.
@@ -551,7 +554,46 @@ pub fn summarize_without_comments<'s>(
         reads_as_bun_run,
         true,
     ];
-    summarize_for_checker(arena, path, script_kind, text, atoms, flags)
+    summarize_for_checker(arena, path, script_kind, text, atoms, flags, None)
+}
+
+/// [`summarize_without_comments`] up to the last statement that can name another file or declare something global.
+/// `None` if that's not worth it, or the file isn't a TypeScript source, or there's an error.
+pub fn summarize_head<'s>(
+    arena: &'s Arena,
+    path: &[u8],
+    script_kind: Option<ScriptKind>,
+    text: &[u8],
+    atoms: &Interner<'s>,
+    experimental_decorators: bool,
+    every_file_is_a_module: bool,
+    reads_as_bun_run: bool,
+) -> Option<File<'s>> {
+    if !is_typescript_source(path, script_kind) {
+        return None;
+    }
+    let head = crate::head::find_head(text)?;
+    let flags = [
+        experimental_decorators,
+        every_file_is_a_module,
+        reads_as_bun_run,
+        true,
+    ];
+    let (part, end) = (&text[..head.end], Some(head.last_word as u32));
+    let mut file = summarize_for_checker(arena, path, script_kind, part, atoms, flags, end);
+    file.source_len = u32::try_from(text.len()).ok()?;
+    (is_sound(&file) && file.rare_syntax & bun_sema::hir::rare::LEFT_OUT != 0).then_some(file)
+}
+
+fn is_typescript_source(path: &[u8], script_kind: Option<ScriptKind>) -> bool {
+    let kind = script_kind.or_else(|| ScriptKind::from_file_name(path));
+    kind.is_some_and(|kind| !kind.is_javascript())
+        && !is_json(path, script_kind)
+        && !bun_sema::resolve::is_declaration_file_name(path)
+}
+
+fn is_sound(file: &File<'_>) -> bool {
+    !file.has_errors && !file.has_parse_diagnostics && !file.has_parse_or_grammar_diagnostics()
 }
 
 fn summarize_for_checker<'s>(
@@ -566,6 +608,7 @@ fn summarize_for_checker<'s>(
         reads_as_bun_run,
         drops_comments,
     ]: [bool; 4],
+    end_of_head: Option<u32>,
 ) -> File<'s> {
     let how = ParseSettings {
         dialect: Dialect::default(),
@@ -581,6 +624,7 @@ fn summarize_for_checker<'s>(
         ignores_pure_comments: false,
         skips_function_blocks: false,
         reads_module_statements_alone: false,
+        end_of_head,
         drops_comments,
         may_use_helpers: true,
     };
@@ -598,11 +642,7 @@ pub fn summarize_top_level<'s>(
     every_file_is_a_module: bool,
     reads_as_bun_run: bool,
 ) -> Option<File<'s>> {
-    let kind = script_kind.or_else(|| ScriptKind::from_file_name(path))?;
-    if kind.is_javascript()
-        || is_json(path, script_kind)
-        || bun_sema::resolve::is_declaration_file_name(path)
-    {
+    if !is_typescript_source(path, script_kind) {
         return None;
     }
     let how = ParseSettings {
@@ -619,6 +659,7 @@ pub fn summarize_top_level<'s>(
         ignores_pure_comments: false,
         skips_function_blocks: true,
         reads_module_statements_alone: true,
+        end_of_head: None,
         drops_comments: false,
         may_use_helpers: false,
     };
@@ -626,9 +667,7 @@ pub fn summarize_top_level<'s>(
         let scratch = all[0].get_or_insert_default();
         parse_into_arena(scratch, how, (arena, atoms.session()), text, atoms)
     });
-    let is_sound =
-        !file.has_errors && !file.has_parse_diagnostics && !file.has_parse_or_grammar_diagnostics();
-    is_sound.then_some(file)
+    is_sound(&file).then_some(file)
 }
 
 /// [`summarize`] for a tool that follows a parser other than `tsc`'s and doesn't read types from JSDoc comments.
@@ -680,6 +719,7 @@ pub fn summarize_in<'s>(
         ignores_pure_comments: false,
         skips_function_blocks: false,
         reads_module_statements_alone: false,
+        end_of_head: None,
         drops_comments: false,
         may_use_helpers: false,
     };
@@ -777,6 +817,7 @@ pub fn with_summary_in_place<'s, R>(
         ignores_pure_comments: false,
         skips_function_blocks: false,
         reads_module_statements_alone: false,
+        end_of_head: None,
         drops_comments: false,
         may_use_helpers: false,
     };

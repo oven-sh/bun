@@ -1,4 +1,5 @@
 use bun_collections::VecExt;
+use bun_sort::SortByNumber;
 // This file defines the `P` parser struct (generic over typescript/jsx/scan_only
 // const params) and its core methods.
 
@@ -45,7 +46,7 @@ type BumpVec<'a, T> = bun_alloc::ArenaVec<'a, T>;
 type List<'a, T> = BumpVec<'a, T>;
 type ListManaged<'a, T> = BumpVec<'a, T>;
 
-/// Erases `P<'a, '_, TS, SCAN>`'s const-generics so helpers like `JSXTag::parse`
+/// Erases `P<'a, '_, TS>`'s const-generic so helpers like `JSXTag::parse`
 /// can take any instantiation. Only the surface those helpers actually
 /// touch is exposed.
 pub(crate) trait ParserLike<'a, 'log> {
@@ -57,7 +58,7 @@ pub(crate) trait ParserLike<'a, 'log> {
 }
 // Trait + impl defined so Expr methods can bound on it. Method bodies
 // forward to the inherent impls.
-impl<'a, 'log, const TS: bool, const SCAN: bool> ParserLike<'a, 'log> for P<'a, 'log, TS, SCAN> {
+impl<'a, 'log, const TS: bool> ParserLike<'a, 'log> for P<'a, 'log, TS> {
     #[inline]
     fn lexer(&mut self) -> &mut js_lexer::Lexer<'a, 'log> {
         &mut self.lexer
@@ -134,7 +135,7 @@ impl<'a> ImportRecordList<'a> {
     pub(crate) fn move_to_baby_list(&mut self, arena: &'a Bump) -> BumpVec<'a, ImportRecord<'a>> {
         match core::mem::replace(self, Self::Owned(BumpVec::new_in(arena))) {
             Self::Owned(v) => v,
-            // SCAN_ONLY path never reaches `to_ast`, so `Scan` never hits
+            // A scan never reaches `to_ast`, so `Scan` never hits
             // this arm at runtime; the copy keeps the type checker happy.
             Self::Scan(v) => bun_alloc::vec_from_iter_in(v, arena),
         }
@@ -222,7 +223,9 @@ pub enum ReactRefreshExportKind {
 // P — the parser struct.
 // `'a` covers borrowed init() params (define/source) AND the arena (`bump`).
 // ─────────────────────────────────────────────────────────────────────────────
-pub struct P<'a, 'log, const TYPESCRIPT: bool, const SCAN_ONLY: bool> {
+pub struct P<'a, 'log, const TYPESCRIPT: bool> {
+    /// The file is only parsed, for its imports.
+    pub(crate) scan_only: bool,
     /// Runtime JSX transform mode. Was the `<J: JsxT>` const-generic type
     /// parameter; demoted to a field because JSX only affects a handful of
     /// expression arms (see the `bun .` startup note in `parser.rs`) and the
@@ -686,9 +689,8 @@ pub struct P<'a, 'log, const TYPESCRIPT: bool, const SCAN_ONLY: bool> {
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
-impl<'a, 'log, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, 'log, TYPESCRIPT, SCAN_ONLY> {
+impl<'a, 'log, const TYPESCRIPT: bool> P<'a, 'log, TYPESCRIPT> {
     pub(crate) const IS_TYPESCRIPT_ENABLED: bool = TYPESCRIPT;
-    pub(crate) const TRACK_SYMBOL_USAGE_DURING_PARSE_PASS: bool = SCAN_ONLY && TYPESCRIPT;
 
     /// Runtime replacement for the former `IS_JSX_ENABLED` associated const
     /// (JSX is no longer a const-generic type parameter — see `jsx_transform`).
@@ -775,24 +777,28 @@ impl<'a, 'log, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, 'log, TYPESC
         // The import-record side-effect is order-independent of `Expr.init`'s
         // Store allocation.
         let expr = Expr::init(t, loc);
-        if SCAN_ONLY {
-            if let js_ast::ExprData::ECall(call) = expr.data {
-                if let js_ast::ExprData::EIdentifier(ident) = call.target.data {
-                    // is this a require("something")
-                    if self.load_name_from_ref(ident.ref_) == b"require" && call.args.len_u32() == 1
-                    {
-                        if let js_ast::ExprData::EString(s) = call.args.at(0).data {
-                            let _ = self.add_import_record(
-                                ImportKind::Require,
-                                loc,
-                                s.string(self.arena).expect("unreachable"),
-                            );
-                        }
-                    }
+        if let js_ast::ExprData::ECall(call) = expr.data
+            && self.scan_only
+        {
+            self.scan_call(&call, loc);
+        }
+        expr
+    }
+
+    #[cold]
+    fn scan_call(&mut self, call: &E::Call, loc: bun_ast::Loc) {
+        if let js_ast::ExprData::EIdentifier(ident) = call.target.data {
+            // is this a require("something")
+            if self.load_name_from_ref(ident.ref_) == b"require" && call.args.len_u32() == 1 {
+                if let js_ast::ExprData::EString(s) = call.args.at(0).data {
+                    let _ = self.add_import_record(
+                        ImportKind::Require,
+                        loc,
+                        s.string(self.arena).expect("unreachable"),
+                    );
                 }
             }
         }
-        expr
     }
 
     #[inline]
@@ -818,7 +824,7 @@ impl<'a, 'log, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, 'log, TYPESC
     }
 }
 
-impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, '_, TYPESCRIPT, SCAN_ONLY> {
+impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
     pub(crate) const ALLOW_MACROS: bool = !cfg!(target_family = "wasm");
 
     /// use this instead of checking p.source.index
@@ -1756,7 +1762,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, '_, TYPESCRIPT, SC
             }
         }
         generated(self.symbols.as_slice(), self.module_scope(), &mut spans);
-        spans.sort_unstable();
+        spans.sort_numbers();
         spans.dedup();
 
         let list = ScopeUseList {
@@ -1824,9 +1830,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, '_, TYPESCRIPT, SC
         Some(freq)
     }
 
-    // new_expr() lives in the impl block above (deduped). The
-    // SCAN_ONLY require("...") sniff branch is restored there once
-    // IntoExprData::as_e_call() lands.
+    // new_expr() lives in the impl block above (deduped).
 
     /// Bump-allocate a binding payload and wrap it in `Binding`.
     ///
@@ -4055,17 +4059,15 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, '_, TYPESCRIPT, SC
             let name = self.load_name_from_ref(stmt.namespace_ref);
             stmt.namespace_ref = self.declare_symbol(js_ast::symbol::Kind::Import, star, name)?;
 
-            if Self::TRACK_SYMBOL_USAGE_DURING_PARSE_PASS {
-                if let Some(uses) = &mut self.parse_pass_symbol_uses {
-                    uses.put(
-                        name,
-                        crate::parser::ParsePassSymbolUse {
-                            used: false,
-                            import_record_index: stmt.import_record_index,
-                        },
-                    )
-                    .expect("unreachable");
-                }
+            if let Some(uses) = &mut self.parse_pass_symbol_uses {
+                uses.put(
+                    name,
+                    crate::parser::ParsePassSymbolUse {
+                        used: false,
+                        import_record_index: stmt.import_record_index,
+                    },
+                )
+                .expect("unreachable");
             }
 
             // TODO: not sure how to handle macro remappings for namespace imports
@@ -4132,7 +4134,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, '_, TYPESCRIPT, SC
                         self.import_records.items_mut()[new_import_id as usize]
                             .flags
                             .insert(bun_ast::ImportRecordFlags::IS_UNUSED);
-                        if SCAN_ONLY {
+                        if self.scan_only {
                             self.import_records.items_mut()[new_import_id as usize]
                                 .flags
                                 .insert(bun_ast::ImportRecordFlags::IS_INTERNAL);
@@ -4146,17 +4148,15 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, '_, TYPESCRIPT, SC
                     }
                 }
 
-                if Self::TRACK_SYMBOL_USAGE_DURING_PARSE_PASS {
-                    if let Some(uses) = &mut self.parse_pass_symbol_uses {
-                        uses.put(
-                            name,
-                            crate::parser::ParsePassSymbolUse {
-                                used: false,
-                                import_record_index: stmt.import_record_index,
-                            },
-                        )
-                        .expect("unreachable");
-                    }
+                if let Some(uses) = &mut self.parse_pass_symbol_uses {
+                    uses.put(
+                        name,
+                        crate::parser::ParsePassSymbolUse {
+                            used: false,
+                            import_record_index: stmt.import_record_index,
+                        },
+                    )
+                    .expect("unreachable");
                 }
 
                 // No need to add the `default_name` to `item_refs` because
@@ -4218,7 +4218,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, '_, TYPESCRIPT, SC
                     self.import_records.items_mut()[new_import_id as usize]
                         .flags
                         .insert(bun_ast::ImportRecordFlags::IS_UNUSED);
-                    if SCAN_ONLY {
+                    if self.scan_only {
                         self.import_records.items_mut()[new_import_id as usize]
                             .flags
                             .insert(bun_ast::ImportRecordFlags::IS_INTERNAL);
@@ -4231,17 +4231,15 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, '_, TYPESCRIPT, SC
                 }
             }
 
-            if Self::TRACK_SYMBOL_USAGE_DURING_PARSE_PASS {
-                if let Some(uses) = &mut self.parse_pass_symbol_uses {
-                    uses.put(
-                        name,
-                        crate::parser::ParsePassSymbolUse {
-                            used: false,
-                            import_record_index: stmt.import_record_index,
-                        },
-                    )
-                    .expect("unreachable");
-                }
+            if let Some(uses) = &mut self.parse_pass_symbol_uses {
+                uses.put(
+                    name,
+                    crate::parser::ParsePassSymbolUse {
+                        used: false,
+                        import_record_index: stmt.import_record_index,
+                    },
+                )
+                .expect("unreachable");
             }
 
             item_refs.put_assume_capacity(alias, item.name);
@@ -4262,7 +4260,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, '_, TYPESCRIPT, SC
                 .flags
                 .insert(bun_ast::ImportRecordFlags::IS_UNUSED);
 
-            if SCAN_ONLY {
+            if self.scan_only {
                 self.import_records.items_mut()[stmt.import_record_index as usize]
                     .path
                     .is_disabled = true;
@@ -4926,13 +4924,19 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, '_, TYPESCRIPT, SC
         Ok(())
     }
 
+    #[cold]
+    fn mark_name_as_used(&mut self, name: &[u8]) {
+        if let Some(uses) = &mut self.parse_pass_symbol_uses
+            && let Some(res) = uses.get_mut(name)
+        {
+            res.used = true;
+        }
+    }
+
+    #[inline]
     pub(crate) fn store_name_in_ref(&mut self, name: &'a [u8]) -> Ref {
-        if Self::TRACK_SYMBOL_USAGE_DURING_PARSE_PASS {
-            if let Some(uses) = &mut self.parse_pass_symbol_uses {
-                if let Some(res) = uses.get_mut(name) {
-                    res.used = true;
-                }
-            }
+        if self.parse_pass_symbol_uses.is_some() {
+            self.mark_name_as_used(name);
         }
 
         let contents_ptr = self.source.contents.as_ptr() as usize;
@@ -6970,7 +6974,7 @@ fn path_package_name<'a>(path: &fs::Path<'a>) -> Option<&'a [u8]> {
     Some(pkgname)
 }
 
-impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, '_, TYPESCRIPT, SCAN_ONLY> {
+impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
     pub(crate) fn lower_class(&mut self, stmtorexpr: js_ast::StmtOrExpr) -> &'a mut [Stmt] {
         use js_ast::g::PropertyKind;
         match stmtorexpr {
@@ -8523,7 +8527,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, '_, TYPESCRIPT, SC
 // ═══════════════════════════════════════════════════════════════════════════
 // P::to_ast — final assembly P→Ast.
 // ═══════════════════════════════════════════════════════════════════════════
-impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, '_, TYPESCRIPT, SCAN_ONLY> {
+impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
     pub(crate) fn to_ast(
         &mut self,
         parts: &mut ListManaged<'a, js_ast::Part>,
@@ -8579,7 +8583,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, '_, TYPESCRIPT, SC
 
             for part in head_parts.iter() {
                 // Bake does not care about 'import =', as it handles it on it's own
-                let _ = ImportScanner::scan::<TYPESCRIPT, SCAN_ONLY, true>(
+                let _ = ImportScanner::scan(
                     self,
                     part.stmts.slice_mut(),
                     wrap_mode != WrapMode::None,
@@ -8589,7 +8593,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, '_, TYPESCRIPT, SC
             // Re-run for the last part.
             {
                 let last_stmts = hmr_transform_ctx.last_part.stmts;
-                let _ = ImportScanner::scan::<TYPESCRIPT, SCAN_ONLY, true>(
+                let _ = ImportScanner::scan(
                     self,
                     last_stmts.slice_mut(),
                     wrap_mode != WrapMode::None,
@@ -8614,7 +8618,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, '_, TYPESCRIPT, SC
                 self.import_records_for_current_part.clear();
                 self.declared_symbols.clear_retaining_capacity();
 
-                let result = ImportScanner::scan::<TYPESCRIPT, SCAN_ONLY, false>(
+                let result = ImportScanner::scan(
                     self,
                     part.stmts.slice_mut(),
                     wrap_mode != WrapMode::None,
@@ -9160,7 +9164,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, '_, TYPESCRIPT, SC
     }
 }
 
-impl<'a, 'log, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, 'log, TYPESCRIPT, SCAN_ONLY> {
+impl<'a, 'log, const TYPESCRIPT: bool> P<'a, 'log, TYPESCRIPT> {
     /// PERF: `P` is over 4 KiB. The literal is the tail expression, with no `Result`, so it is written in the caller's frame.
     pub fn init(
         arena: &'a Bump,
@@ -9235,7 +9239,7 @@ impl<'a, 'log, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, 'log, TYPESC
         };
 
         let mut fn_or_arrow_data_parse = FnOrArrowDataParse::default();
-        if opts.features.top_level_await || SCAN_ONLY {
+        if opts.features.top_level_await {
             fn_or_arrow_data_parse.allow_await = crate::AwaitOrYield::AllowExpr;
             fn_or_arrow_data_parse.is_top_level = true;
         }
@@ -9257,7 +9261,7 @@ impl<'a, 'log, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, 'log, TYPESC
             stmt_expr_value: null_expr_data(),
             loop_body: null_stmt_data(),
             define,
-            import_records: ImportRecordList::Owned(BumpVec::new_in(arena)), // overwritten below for !SCAN_ONLY
+            import_records: ImportRecordList::Owned(BumpVec::new_in(arena)), // a scan overwrites it
             named_imports: Default::default(),
             named_exports: Default::default(),
             stack_check: bun_core::StackCheck::init(),
@@ -9276,6 +9280,7 @@ impl<'a, 'log, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, 'log, TYPESC
             current_scope: scope,
             outer_scopes: BumpVec::new_in(arena),
             needs_jsx_import: false,
+            scan_only: false,
             lexer,
 
             commonjs_named_exports_deoptimized,
@@ -9413,7 +9418,7 @@ impl<'a, 'log, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, 'log, TYPESC
         // The transposer recursion lives as inherent `P::maybe_transpose_if_*` methods
         // called directly (no stored `*mut P`).
         //
-        // For SCAN_ONLY, the caller (Parser) moves the `ScanPassResult`'s containers in afterwards.
+        // For a scan, the caller (Parser) moves the `ScanPassResult`'s containers in afterwards.
     }
 }
 
@@ -9425,9 +9430,7 @@ pub(crate) struct LowerUsingDeclarationsContext {
 }
 
 impl LowerUsingDeclarationsContext {
-    pub(crate) fn init<'a, const T: bool, const S_: bool>(
-        p: &mut P<'a, '_, T, S_>,
-    ) -> Result<Self, crate::Error> {
+    pub(crate) fn init<'a, const T: bool>(p: &mut P<'a, '_, T>) -> Result<Self, crate::Error> {
         Ok(Self {
             first_using_loc: bun_ast::Loc::EMPTY,
             stack_ref: p.generate_temp_ref(Some(b"__stack")),
@@ -9435,9 +9438,9 @@ impl LowerUsingDeclarationsContext {
         })
     }
 
-    pub(crate) fn scan_stmts<'a, const T: bool, const S_: bool>(
+    pub(crate) fn scan_stmts<'a, const T: bool>(
         &mut self,
-        p: &mut P<'a, '_, T, S_>,
+        p: &mut P<'a, '_, T>,
         stmts: &mut [Stmt],
     ) {
         for stmt in stmts.iter_mut() {
@@ -9499,9 +9502,9 @@ impl LowerUsingDeclarationsContext {
         }
     }
 
-    pub(crate) fn finalize<'a, const T: bool, const S_: bool>(
+    pub(crate) fn finalize<'a, const T: bool>(
         &mut self,
-        p: &mut P<'a, '_, T, S_>,
+        p: &mut P<'a, '_, T>,
         stmts: &'a mut [Stmt],
         should_hoist_fns: bool,
     ) -> ListManaged<'a, Stmt> {

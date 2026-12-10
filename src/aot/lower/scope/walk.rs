@@ -21,6 +21,7 @@ use crate::lower::commonjs::WrapperSlots;
 
 #[derive(Copy, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Debug)]
 pub(in crate::lower) struct WalkedFunctionId(pub(in crate::lower) u32);
+bun_sort::id_key! { WalkedFunctionId, |it| it.0, |number| WalkedFunctionId(number); }
 
 impl WalkedFunctionId {
     pub(in crate::lower) const MODULE_BODY: WalkedFunctionId = WalkedFunctionId(0);

@@ -14,6 +14,7 @@ use crate::hir::{Chain, ExprId, ExprKind, Flags, FnId, ImportId, MemberKey, Node
 use crate::hir_from_data::DataValue;
 use crate::import_sites::is_in_with_scope;
 use crate::module_format::settled_main_module_operand;
+use bun_sort::SortByNumber;
 use std::cell::Cell;
 
 impl<'s> Folder<'_, 's> {
@@ -102,7 +103,7 @@ impl<'s> Folder<'_, 's> {
                     names.extend(symbols.filter(|&it| self.is_parameter_without_argument(it)));
                 }
             }
-            names.sort_unstable();
+            names.sort_numbers();
             names
         })
     }
@@ -368,7 +369,7 @@ impl<'s> Folder<'_, 's> {
                     _ => None,
                 })
                 .collect();
-            variables.sort_unstable();
+            variables.sort_numbers();
             variables
         });
         variables.binary_search(&symbol).is_ok()

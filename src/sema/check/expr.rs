@@ -11,6 +11,7 @@ use super::shape::{Access, Found, SymbolOfSpread};
 use super::*;
 use crate::bind::{Decl, FnOwner, MemberOwner, Parent, PatParent, ScopeId, SymbolId};
 use crate::util::SharedSort;
+use bun_sort::SortByNumber;
 use smallvec::SmallVec;
 use std::ops::ControlFlow;
 
@@ -80,7 +81,7 @@ impl ReplacedMembers {
         if self.replaced.is_empty() {
             return;
         }
-        self.replaced.sort_unstable();
+        self.replaced.sort_numbers();
         let mut replaced = self.replaced.drain(..).peekable();
         let mut place = 0;
         members.props.retain(|_| {
@@ -260,9 +261,7 @@ impl<'p, 's> Checker<'p, 's> {
             return ty;
         };
         // `checkExpressionEx` restores `currentNode` after this function returns.
-        let outer_argument =
-            self.instantiating_generic_argument
-                .replace((file, e, self.stack.len()));
+        let outer = (self.node_in_progress).replace((CurrentNode::Expr(file, e), self.stack.len()));
         let instantiated = self.with_inference_context(level, |c, n| {
             let returns_plain_function = n.sig.is_some_and(|sig| {
                 let returned = c.sig_return(sig);
@@ -316,7 +315,7 @@ impl<'p, 's> Checker<'p, 's> {
                 c.is_assignable(s, t)
             })
         });
-        self.instantiating_generic_argument = outer_argument;
+        self.node_in_progress = outer;
         match instantiated {
             Some(instantiated) => self.type_of_signature(instantiated, construct),
             None => ty,
@@ -406,11 +405,13 @@ impl<'p, 's> Checker<'p, 's> {
     /// tsc caches a `return` statement's expression without its parentheses, so the walk checks it again. It caches an
     /// initializer with its parentheses.
     fn is_return_checked_again(&self, file: FileId, e: ExprId) -> bool {
-        is_parenthesized(self.hir(file), e)
-            && matches!(
-                self.bound(file).parent_of_expr(e),
-                crate::bind::Parent::Stmt(_)
-            )
+        matches!(
+            self.bound(file).parent_of_expr(e),
+            crate::bind::Parent::Stmt(_)
+        ) && (is_parenthesized(self.hir(file), e)
+            || !self.context_checking.is_empty()
+                && (self.get_containing_function(file, e))
+                    .is_some_and(|func| self.infers_return_type_with_check_mode(file, func)))
     }
 
     /// Removes the `cached_in_cycles` of `file` whose frames began after `serial`. They're the last ones, because frames nest.
@@ -539,6 +540,15 @@ impl<'p, 's> Checker<'p, 's> {
         frame.may_substitute_constraints
     }
 
+    #[inline(never)]
+    fn known_type_of_rechecked_expr(&mut self, file: FileId, e: ExprId) -> Option<TypeId> {
+        if let Some(&known) = self.rechecked_exprs.get(&(file, e)) {
+            return Some(known);
+        }
+        let raw = self.provisional_unassigned_type(Query::Expr(file, e))?;
+        Some(TypeId(raw as u32))
+    }
+
     /// `checkExpressionWorker` for an `e` that isn't missing and whose type isn't cached or may be
     /// rechecked.
     fn type_of_expr_on_cache_miss(
@@ -552,11 +562,8 @@ impl<'p, 's> Checker<'p, 's> {
         // the pattern implies for its initializer. The pattern's names are typed as any during
         // that, so the result isn't valid for other callers.
         let is_memoised = is_rechecked && self.contextual_binding_patterns.is_empty();
-        if is_memoised && let Some(&known) = self.rechecked_exprs.get(&(file, e)) {
+        if is_memoised && let Some(known) = self.known_type_of_rechecked_expr(file, e) {
             return known;
-        }
-        if is_memoised && let Some(raw) = self.provisional_unassigned_type(Query::Expr(file, e)) {
-            return TypeId(raw as u32);
         }
         let mut is_uncached = is_rechecked;
         let mut visible_from = self.resolution_start;
@@ -596,10 +603,21 @@ impl<'p, 's> Checker<'p, 's> {
         }
         if self.is_flow_loop_or_exhaustive_state_in_progress() {
             cold_path();
+            if !is_uncached
+                && !self.flow_loop_checks.is_empty()
+                && let Some(ty) = self.type_of_flow_loop_check(file, e)
+            {
+                return ty;
+            }
+            let before = (self.work, self.interruptions());
             if let Some(ty) = self.recheck_in_flow_loop(file, e, is_rechecked) {
+                if !is_uncached && !self.flow_loop_checks.is_empty() {
+                    self.note_type_in_flow_loop(file, e, ty, before);
+                }
                 return ty;
             }
         }
+        let before = (self.work, self.interruptions());
         let hir = self.hir(file);
         let kind = hir.checked_kind(e);
         match kind {
@@ -655,6 +673,9 @@ impl<'p, 's> Checker<'p, 's> {
                 if let Err(open) = left {
                     cold_path();
                     if !is_uncached {
+                        if !self.flow_loop_checks.is_empty() {
+                            self.note_type_in_flow_loop(file, e, ty, before);
+                        }
                         if !self.is_left_with_errors() {
                             self.note_cached_in_cycle(file, e, ty);
                         }
@@ -774,7 +795,8 @@ impl<'p, 's> Checker<'p, 's> {
         // them, which reports 7023. When the access is queried first, as here, it closes no
         // circularity and the functions keep their inferred return types.
         // `contextuallyCheckFunctionExpressionOrObjectLiteralMethod` has already called
-        // `getReturnTypeFromBody`, outside any resolution, for a function with a contextual signature.
+        // `getReturnTypeFromBody`, outside any resolution, for a function with a contextual signature. So has
+        // `checkAllCodePathsInNonVoidFunctionReturnOrThrow`, for an access in the callee of a call in a comma expression.
         let hir = self.hir(file);
         let innermost = self.stack[visible..].iter().rposition(|&q| match q {
             Query::Return(f, func) if f == file => {
@@ -788,6 +810,7 @@ impl<'p, 's> Checker<'p, 's> {
                 && self.hir(f)[func].ret.is_none()
                 && self.is_function_expression_or_object_literal_method(f, func)
                 && !self.stack[..depth].contains(&self.stack[i])
+                && self.checking_end_of != Some((f, func))
                 && self.contextual_signature(f, func).is_none()
             {
                 (self.p.circular_returns).insert(&self.task, (f, func), (), Stored::new());
@@ -987,14 +1010,14 @@ impl<'p, 's> Checker<'p, 's> {
                 highest = top;
             }
         } else {
-            let pushed_with_type_variables = self.pushed_with_type_variables(file);
             let mut steps = 0;
             loop {
                 // `isValidConstAssertionArgument`. The contextual type isn't requested for anything
                 // else.
                 if self.is_valid_const_assertion_argument(file, top) {
                     highest = top;
-                    may_be_expected |= pushed_with_type_variables.contains(&top);
+                    may_be_expected =
+                        may_be_expected || self.is_pushed_with_type_variables(file, top);
                 }
                 top = match self.const_context_parent(file, top) {
                     ControlFlow::Continue(outer) => outer,
@@ -1003,7 +1026,8 @@ impl<'p, 's> Checker<'p, 's> {
                 };
                 steps += 1;
                 if steps > most_steps {
-                    return self.is_const_context_far_inside(file, e, &pushed_with_type_variables);
+                    let pushed = self.pushed_with_type_variables(file);
+                    return self.is_const_context_far_inside(file, e, &pushed);
                 }
             }
         }
@@ -1090,7 +1114,7 @@ impl<'p, 's> Checker<'p, 's> {
         if !expected_around.contains(&e) && self.is_valid_const_assertion_argument(file, e) {
             expected_around.push(e);
         }
-        expected_around.sort_unstable_by_key(|&literal| std::cmp::Reverse(hir[literal].pos));
+        expected_around.sort_by_number(|&literal| std::cmp::Reverse(hir[literal].pos));
         expected_around.dedup();
         expected_around.into_iter().any(|literal| {
             let expected = self.contextual_type(file, literal, ContextFlags::empty());
@@ -2554,7 +2578,7 @@ impl<'p, 's> Checker<'p, 's> {
                             },
                             is_regular: is_spread,
                             default_of: Some(module),
-                            ..(**shape).clone_in(self.arena)
+                            ..shape.to_shape(self.arena)
                         })
                     }
                     _ => m,
@@ -3270,8 +3294,9 @@ impl<'p, 's> Checker<'p, 's> {
     /// Uses the declared type if there is one. Otherwise tries the getter's type (for a setter),
     /// then `getContextualThisParameterType`, then falls back to `any`.
     pub(super) fn type_of_this_parameter(&mut self, file: FileId, func: FnId) -> TypeId {
-        let f = self.hir(file)[func];
-        let declared = f.this_ty(self.hir(file));
+        let hir = &self.trees_of_any_file(file).hir;
+        let f = &hir[func];
+        let declared = f.this_ty(hir);
         if declared.is_some() {
             return self.declared_type_of_this_parameter(file, f.this_param, declared);
         }
@@ -3341,7 +3366,7 @@ impl<'p, 's> Checker<'p, 's> {
         p: ParamId,
         declared: TypeNodeId,
     ) -> TypeId {
-        let pat = self.hir(file)[p].pat;
+        let pat = self.trees_of_any_file(file).hir[p].pat;
         if let Some((known, _)) = self.p.pat_types.get(&self.task, &(file, pat)) {
             return known;
         }
@@ -3979,7 +4004,7 @@ impl<'p, 's> Checker<'p, 's> {
                 self.intersection(&parts)
             }
             TypeData::Synth(shape) if shape.literal.is_of_expression() && !symbol.is_on(shape) => {
-                let mut shape = (**shape).clone_in(self.arena);
+                let mut shape = shape.to_shape(self.arena);
                 symbol.put_on(&mut shape);
                 self.synth(shape)
             }
@@ -4716,6 +4741,9 @@ impl<'p, 's> Checker<'p, 's> {
         // `links.flags |= NodeCheckFlagsContextChecked`, before anything else is read. The entry has
         // `getContextualSignature` until the signature for `assignContextualParameterTypes` exists.
         let checking = (self.context_checking).push(file, func, (contextual_signature, false));
+        self.context_checking.checks[checking].has_check_mode =
+            !(check_mode - CheckMode::SKIP_GENERIC_FUNCTIONS).is_empty()
+                || self.is_checking_argument(file, e);
         let (hir, bound) = (self.hir(file), self.bound(file));
         let f = &hir[func];
         // `getSignaturesOfType(getTypeOfSymbol(..))`. `resolveAnonymousTypeMembers` starts with
@@ -4723,16 +4751,7 @@ impl<'p, 's> Checker<'p, 's> {
         // whatever is resolving this expression's type.
         let symbol = bound.symbol_of_function(hir, func);
         if symbol.is_some() && bound.symbol(symbol).exports.is_some() {
-            let exported = self.files().sym(file, symbol);
-            self.late_bound_members(exported, true);
-            // `getNamedMembers` resolves an `export =` or `export default`, which is misplaced here.
-            if !self.is_late_bound_function(file, func, symbol) {
-                for (_, export) in self.exports_in_order(exported) {
-                    if self.files().is_non_local_alias(export) {
-                        self.symbol_is_value(export);
-                    }
-                }
-            }
+            self.late_bound_members(self.files().sym(file, symbol), true);
         }
         // This creates the signature.
         if hir.is_js {

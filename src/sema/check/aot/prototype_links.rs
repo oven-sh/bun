@@ -17,6 +17,7 @@ use crate::hir::{
 use crate::program::FileId;
 use crate::session::Arena;
 use crate::util::{FxHashMap, FxHashSet, SharedSort};
+use bun_sort::SortByNumber;
 use bun_threading::Guarded;
 use std::sync::OnceLock;
 
@@ -1066,7 +1067,7 @@ impl<'c, 'p, 's> Queries<'c, 'p, 's> {
                 Some((passing.call.callee.function, find_receiver(passing.this)?))
             })
             .collect();
-        receivers_passed.sort_unstable();
+        receivers_passed.sort_numbers();
         receivers_passed.dedup();
         let mut receivers_passed_by_name: Vec<(Atom, FnId)> = names_given_receivers
             .iter()
@@ -1102,7 +1103,7 @@ impl<'c, 'p, 's> Queries<'c, 'p, 's> {
                 _ => None,
             })
             .collect();
-        functions_sharing_prototype_objects.sort_unstable();
+        functions_sharing_prototype_objects.sort_numbers();
         links_of_parameters.shared_sort_by_key(|entry| entry.0);
         calls_passing_parameters.shared_sort_by_key(|entry| entry.0);
         calls_passing_this

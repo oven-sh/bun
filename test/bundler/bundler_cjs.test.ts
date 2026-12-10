@@ -63,6 +63,35 @@ describe("bundler", () => {
     },
   });
 
+  // `require()` of an ES module returns its export named "module.exports", as `bun run` does.
+  itBundled("cjs/require_of_module_exports_export", {
+    files: {
+      "/entry.js": /* js */ `
+        const make = require('./make.mjs');
+        const { name } = require('./named.mjs');
+        console.log(make('a'), new (require('./class.mjs'))().x, name, require('./plain.mjs').make('b'));
+      `,
+      "/make.mjs": /* js */ `
+        function make(x) { return 'made ' + x; }
+        export default make;
+        export { make as 'module.exports' };
+      `,
+      "/named.mjs": /* js */ `
+        const exported = { name: 'inner' };
+        export const name = 'outer';
+        export { exported as 'module.exports' };
+      `,
+      "/class.mjs": /* js */ `
+        class C { x = 1 }
+        export { C as 'module.exports' };
+      `,
+      "/plain.mjs": /* js */ `
+        export function make(x) { return 'plain ' + x; }
+      `,
+    },
+    run: { stdout: "made a 1 inner plain b" },
+  });
+
   // Test 3: import with module.exports = function
   itBundled("cjs/__toESM_import_syntax_function", {
     files: {

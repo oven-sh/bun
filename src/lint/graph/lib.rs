@@ -41,6 +41,7 @@ use bun_sema::resolve::{AsRequire, Host, Resolver, ScriptKind, ancestors, join, 
 use bun_sema::session::Session;
 use bun_sema::util::{FxHashMap, ShardedMap};
 use bun_sema_driver::host::{AlreadyRead, Disk, from_argument, from_native};
+use bun_sort::SortByNumber;
 use bun_threading::{Condvar, Guarded};
 use smallvec::SmallVec;
 use std::any::Any;
@@ -1041,7 +1042,7 @@ impl<'h> Graph<'h> {
         }
         // Per module: whether it's always checked, and the paths it's linted under.
         let (mut is_always_checked, mut linted_as) = (vec![false; count], vec![Vec::new(); count]);
-        numbered.sort_unstable_by_key(|it| it.turn);
+        numbered.sort_by_number(|it| it.turn);
         for record in numbered {
             let (at, imports) = (record.module.0 as usize, record.imports);
             // A file that has several names through links is linted under each name.

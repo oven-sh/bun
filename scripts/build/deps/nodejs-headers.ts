@@ -31,6 +31,8 @@ export const nodejsHeaders: Dependency = {
     kind: "prebuilt",
     url: `https://nodejs.org/dist/v${cfg.nodejsVersion}/node-v${cfg.nodejsVersion}-headers.tar.gz`,
     identity: cfg.nodejsVersion,
+    // Nothing pins what `--nodejs-version` asks for.
+    ...(cfg.nodejsVersion === NODEJS_VERSION && { sha256: pins.nodejs.sha256.headers }),
     // Delete headers that conflict with BoringSSL / our uv headers.
     // Tarball top-level is `node-v<version>/` (hoisted), inside is `include/node/`.
     rmAfterExtract: ["include/node/openssl", "include/node/uv", "include/node/uv.h"],

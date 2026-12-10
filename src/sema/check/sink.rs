@@ -404,6 +404,11 @@ impl super::Program<'_> {
         (self.global_errors.lock()).insert((diagnostic.code, args.collect()));
     }
 
+    /// True if a task has reported a diagnostic in `file` that `finish_file` hasn't taken yet.
+    pub fn has_buffered_diagnostics(&self, file: FileId) -> bool {
+        !self.sink.by_file[file.idx()].lock().is_empty()
+    }
+
     /// Takes the diagnostics the tasks have reported in `file`.
     pub(super) fn take_buffer(&self, file: FileId) -> Vec<Reported> {
         std::mem::take(&mut *self.sink.by_file[file.idx()].lock())
@@ -438,7 +443,7 @@ impl super::Program<'_> {
 
     /// `SortAndDeduplicateDiagnostics`
     pub(super) fn sort_and_deduplicate_diagnostics(&self, reported: &mut Vec<Reported>) {
-        reported.shared_sort_by(|a, b| self.compare_diagnostics(a, b));
+        reported.shared_sort_by_as_go(|a, b| self.compare_diagnostics(a, b));
         // `compactAndMergeRelatedInfos`: diagnostics that differ only in their related information
         // are merged into one that has all of it, sorted.
         reported.dedup_by(|next, first| {
@@ -448,7 +453,7 @@ impl super::Program<'_> {
                 first.subject = first.subject.or(next.subject);
                 let related = &mut first.related_information;
                 related.append(&mut next.related_information);
-                related.shared_sort_by(|a, b| self.compare_diagnostics(a, b));
+                related.shared_sort_by_as_go(|a, b| self.compare_diagnostics(a, b));
                 related.dedup_by(|next, first| equal_diagnostics(next, first));
             }
             is_same
@@ -485,6 +490,7 @@ impl Checker<'_, '_> {
 
     /// `NewDiagnosticForNode`
     #[cold]
+    #[inline(never)]
     pub(super) fn new_diagnostic(
         &mut self,
         at: (FileId, u32, u32),
@@ -647,6 +653,8 @@ impl Checker<'_, '_> {
                 self.starts_of_discarded_errors.push(diagnostic.start);
                 if let Some(from) = self.expressions_checked_again() {
                     self.mark_tainted_from(from);
+                } else if self.is_parameter_without_argument() {
+                    self.mark_tainted_from(self.frames.len() - 1);
                 }
             }
             return self.discarded.insert(diagnostic);
@@ -727,6 +735,8 @@ impl Checker<'_, '_> {
             (Query::Expr(file, e), _) if is_return_type_from_body || is_body(file, e) => {
                 let hir = self.hir(file);
                 is_parenthesized(hir, e)
+                    || matches!(requested_by, Some(Query::ReturnAtFirstLook(file, func))
+                        if self.infers_return_type_with_check_mode(file, func))
                     || !matches!(self.bound(file).parent_of_expr(e),
                         Parent::Stmt(s) if matches!(hir[s].kind, StmtKind::Return(_)))
             }
@@ -746,6 +756,28 @@ impl Checker<'_, '_> {
             _ => false,
         };
         is_checked_again.then_some(from)
+    }
+
+    /// True if the innermost query is for the type of an optional parameter that the call below it has no argument for.
+    /// TypeScript doesn't call `getTypeAtPosition` for it then, unless it's a rest parameter.
+    fn is_parameter_without_argument(&self) -> bool {
+        let [.., Query::Call(caller, call), Query::Pat(file, pat)] = self.stack[..] else {
+            return false;
+        };
+        let (hir, bound) = (self.hir(file), self.bound(file));
+        let crate::bind::PatParent::Param(p) = bound.pat_parent[pat.idx()] else {
+            return false;
+        };
+        let arguments = match self.hir(caller)[call].kind {
+            ExprKind::Call(c) | ExprKind::New(c) => self.hir(caller)[c].args,
+            _ => return false,
+        };
+        let index = p.0 - hir[bound.param_fn[p.idx()]].params.start;
+        let is_spread = |e: ExprId| matches!(self.hir(caller)[e].kind, ExprKind::Spread(_));
+        (hir.is_js || hir[p].flags.contains(Flags::OPTIONAL))
+            && !hir[p].flags.contains(Flags::REST)
+            && index as usize >= arguments.len()
+            && !self.hir(caller).ids(arguments).any(is_spread)
     }
 
     /// True if checking `whole` checks `part`, going only through expressions and object literal

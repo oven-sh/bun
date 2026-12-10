@@ -751,6 +751,13 @@ impl FSWatcher {
         watcher.path_watcher.set(if !is_aborted {
             match path_watcher::watch(vm_ref, file_path, args.recursive, ctx.cast()) {
                 Ok(r) => Some(r),
+                // A file in an executable never changes.
+                Err(err)
+                    if err.get_errno() == bun_sys::E::ENOENT
+                        && super::fs::is_held_by_executable(file_path.as_bytes()) =>
+                {
+                    None
+                }
                 Err(err) => {
                     watcher.detach();
                     return Err(bun_sys::Error {

@@ -88,6 +88,8 @@ extern "C" void Bun__JSThreads__didRequestTermination(void* bunVM);
 extern "C" void Bun__JSThreads__willDestroyVM(void* bunVM);
 extern "C" void* Bun__getVM();
 void willCreateVM();
+void requireCellCage(VM&);
+void leaveCellCage();
 
 static thread_local ThreadState* stateOfThisThread;
 
@@ -121,6 +123,7 @@ class ThreadHost final : public ThreadScheduler::Client {
     {
         ASSERT(vm.runLoop().kind() == WTF::RunLoop::Kind::Bun);
         vm.heap.disableStopIfNecessaryTimer();
+        requireCellCage(vm);
         vm.setOnComputeErrorInfo(computeErrorInfoWrapperToString);
         vm.setOnComputeErrorInfoJSValue(computeErrorInfoWrapperToJSValue);
         vm.setComputeLineColumnWithSourcemap(computeLineColumnWithSourcemap);
@@ -184,6 +187,7 @@ class ThreadHost final : public ThreadScheduler::Client {
     {
         auto* clientData = WebCore::clientData(vm);
         Bun__JSThreads__willDestroyVM(clientData->bunVM);
+        leaveCellCage();
         clientData->threadState->context->globalObjectDestroyed();
         clientData->threadState->ownerOfRejectedPromises = nullptr;
     }

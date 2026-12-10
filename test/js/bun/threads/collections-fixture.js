@@ -8,7 +8,7 @@ function inParallel(count, fn) {
   const waiting = new Int32Array(new SharedArrayBuffer(4)).fill(count);
   const start = index => {
     if (Atomics.sub(waiting, 0, 1) === 1) Atomics.notify(waiting, 0);
-    for (let left; (left = Atomics.load(waiting, 0)); ) Atomics.wait(waiting, 0, left);
+    for (let left; (left = Atomics.load(waiting, 0));) Atomics.wait(waiting, 0, left);
     return fn(index);
   };
   return range(count)
@@ -117,7 +117,7 @@ const cases = {
       const parts = inParallel(4, thread =>
         collect(add => {
           if (thread % 2) for (const key of iterator) add(key);
-          else for (let step; !(step = iterator.next()).done; ) add(step.value);
+          else for (let step; !(step = iterator.next()).done;) add(step.value);
         }),
       );
       same(String(parts.flat().sort((a, b) => a - b)), String(keys));
@@ -125,7 +125,8 @@ const cases = {
   },
 
   "cloning and inspecting"() {
-    const printedKeys = collection => Array.from(Bun.inspect(collection).matchAll(/^ +(\d+)[:,]/gm), match => +match[1]);
+    const printedKeys = collection =>
+      Array.from(Bun.inspect(collection).matchAll(/^ +(\d+)[:,]/gm), match => +match[1]);
     walkWhileChanging([
       map => [...structuredClone(map).values()],
       map => [...deserialize(serialize(map)).keys()],
@@ -170,7 +171,9 @@ const cases = {
         }
       });
       const moved = stack.move();
-      await Promise.all(inParallel(3, () => (moved instanceof DisposableStack ? moved.dispose() : moved.disposeAsync())));
+      await Promise.all(
+        inParallel(3, () => (moved instanceof DisposableStack ? moved.dispose() : moved.disposeAsync())),
+      );
       same(disposals[0], steps * 3);
     }
   },

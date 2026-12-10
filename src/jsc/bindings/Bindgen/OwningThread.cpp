@@ -132,8 +132,7 @@ extern "C" unsigned Bun__Bindgen__suspendLocks()
 
 extern "C" void Bun__Bindgen__resumeLocks(unsigned token)
 {
-    if (token)
-        JSC::ThreadLocks::resume(token);
+    JSC::ThreadLocks::resume(token);
 }
 
 }

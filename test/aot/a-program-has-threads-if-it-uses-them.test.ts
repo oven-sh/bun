@@ -1,7 +1,7 @@
 import { expect } from "bun:test";
 import { bunEnv, bunExe, isWindows, tempDir } from "harness";
 import { join } from "path";
-import { locksEnvironment } from "./hardened";
+import { isHardened, locksEnvironment } from "./hardened";
 import { built, slot, spawned } from "./harness/commands";
 import { describe, test } from "./supported";
 
@@ -14,13 +14,19 @@ const printWhetherThreadsExist = `\nconsole.log("Thread" in globalThis);`;
 
 /** The first file is the entry point. */
 const compile = (folder: string, files: Files, { flags = [], envOfBuild }: Options = {}) =>
-  spawned([bunExe(), "compile", Object.keys(files)[0], "--outfile", executable, ...flags], folder, { ...env, ...envOfBuild });
+  spawned([bunExe(), "compile", Object.keys(files)[0], "--outfile", executable, ...flags], folder, {
+    ...env,
+    ...envOfBuild,
+  });
 
 const outputOf = (files: Files, options: Options = {}) =>
   slot(async () => {
     using dir = tempDir("aot-has-threads", files);
     built(await compile(String(dir), files, options));
-    const { stdout, stderr, exitCode } = await spawned([join(String(dir), executable)], String(dir), { ...env, ...options.envOfRun });
+    const { stdout, stderr, exitCode } = await spawned([join(String(dir), executable)], String(dir), {
+      ...env,
+      ...options.envOfRun,
+    });
     expect({ stderr, exitCode }).toEqual({ stderr: "", exitCode: 0 });
     return stdout.trim();
   });
@@ -110,6 +116,13 @@ test.concurrent("a Worker is the only one to start a thread", async () => {
   expect(await outputOf(files)).toBe("3");
 });
 
+test.skipIf(isHardened)("a thread of a Worker that runs none of the compiled program evaluates text", async () => {
+  const main = `
+    const code = 'postMessage(new Thread(() => eval("1 + 2")).join());' + " ".repeat(process.argv.length);
+    new Worker(URL.createObjectURL(new Blob([code]))).onmessage = event => console.log(event.data);`;
+  expect(await outputOf({ "main.js": main }, { flags: ["--compile-exec-argv=--useJSThreads"] })).toBe("3");
+});
+
 describe("types", () => {
   const uses = `
     export const counter = { n: 0 };
@@ -119,7 +132,11 @@ describe("types", () => {
     ["need no reference", uses, []],
     ["are added to the Lock of the DOM", `/// <reference lib="dom" />` + uses, []],
     ["are checked", uses + `export const wrong: string = thread.join();`, ["TS2322"]],
-    ["give way to the program's own", uses + `declare global { interface Condition { a: 1 } } export const c: Condition = { a: 1 };`, []],
+    [
+      "give way to the program's own",
+      uses + `declare global { interface Condition { a: 1 } } export const c: Condition = { a: 1 };`,
+      [],
+    ],
     ["are not there without a use", `export let thread: Thread; Atomics.add({ n: 0 }, "n", 1);`, ["TS2304", "TS2769"]],
   ])("%s", async (_, main, expected) => expect(await typeErrorsOf({ "main.ts": main })).toEqual(expected));
 });

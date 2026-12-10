@@ -2582,7 +2582,7 @@ impl Finalizer {
 /// which they couldn't if they ran immediately while the garbage collector is still running.
 ///
 /// # Safety
-/// `fun` takes `data` and `hint`, once. This is `env`'s JS thread, or the collector's while that thread is stopped.
+/// `fun` takes `data` and `hint`, once. This is `env`'s JS thread, a `Thread` of its VM, or the collector's while those are stopped.
 #[unsafe(no_mangle)]
 unsafe extern "C" fn Bun__napi_enqueue_finalizer(
     env: Option<&NapiEnv>,
@@ -4734,9 +4734,9 @@ impl NapiFinalizerTask {
 
     pub(crate) fn schedule(self: Box<Self>) {
         // `bun_vm()` reads a thread-local that is null on a GC thread, so check the thread first.
-        if !VirtualMachine::is_loaded() {
-            // Off the JS thread (e.g. an external buffer finalized from a GC
-            // helper thread): post through the env's VM handle. If the VM is
+        if !VirtualMachine::is_loaded() || VirtualMachine::get().is_js_thread() {
+            // Off the env's thread (e.g. an external buffer finalized from a GC helper
+            // thread or by a `Thread`): post through the env's VM handle. If the VM is
             // already torn down the finalizer can never run; free the task but
             // not the env ref — the env's count is not atomic and the env goes
             // with its VM — as the cleanup-hooks-already-ran case below does.

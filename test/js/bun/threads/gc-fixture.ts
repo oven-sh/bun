@@ -58,8 +58,8 @@ const cases: Record<string, () => unknown> = {
       return result;
     };
     whileOthersAllocate(() => {
-      assert(count() >= kept.length);
       assert(new Thread(count).join() >= kept.length);
+      assert(count() >= kept.length);
       assert(new Thread(() => Bun.generateHeapSnapshot()).join().nodeClassNames.includes("Kept"));
     });
   },
@@ -103,10 +103,13 @@ const cases: Record<string, () => unknown> = {
 
   "an error keeps its stack when its function has been collected"() {
     const errors = inParallel(3, index =>
-      Array.from({ length: 20 }, (_, i) => new Function(`return function gone${index}_${i}() { return [new Error] }`)()()[0]),
+      Array.from(
+        { length: 20 },
+        (_, i) => new Function(`return function gone${index}_${i}() { return [new Error] }`)()()[0],
+      ),
     );
     whileOthersAllocate(() => Bun.gc(true));
-    errors.forEach((list, index) => list.forEach((error, i) => assert.match(error.stack, RegExp(`gone${index}_${i}`))));
+    errors.forEach((list, index) => list.forEach((error, i) => assert(error.stack.includes(`gone${index}_${i}`))));
   },
 
   "the sampling profiler sees a function that another thread has made"() {

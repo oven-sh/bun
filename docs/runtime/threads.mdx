@@ -23,6 +23,8 @@ bun --useJSThreads app.ts
 bun compile ./app.ts && ./app
 ```
 
+An executable has threads only if code that's compiled into it uses `Thread`, `Lock`, `Condition` or `ThreadLocal`. A `typeof Thread` check doesn't count. If your program only reaches them through `eval` or a computed name, or only uses `Atomics` on properties, build it with `--compile-exec-argv=--useJSThreads`.
+
 For types, add this line to one file of your project:
 
 ```ts
@@ -166,9 +168,29 @@ Bun.serve({
 });
 ```
 
-A body that comes from the network or from a stream is read by the event loop of the thread that has it. That thread must wait with `asyncJoin()`: `join()` would never return. Other threads can call `text()`, `json()`, `bytes()`, `arrayBuffer()`, `blob()` and `formData()` on such a body, but can't stream, clone or send it. Any other body is shared until one thread reads `.body` or passes the object to an API such as `fetch()`.
+A body that comes from the network or from a stream is read by the event loop of the thread that has it. That thread must wait with `asyncJoin()`: `join()` would never return. Other threads can call `text()`, `json()`, `bytes()`, `arrayBuffer()`, `blob()` and `formData()` on such a body, but can't stream, clone or send it. A download that nothing is reading is aborted when its thread ends. Any other body is shared until one thread reads `.body` or passes the object to an API such as `fetch()`.
 
 Any thread can call `controller.abort()`, and all threads see `signal.aborted` at once. A listener runs on the thread that added it, and only that thread can remove it. `AbortSignal.timeout()` and `AbortSignal.any()` depend on the event loop of the thread that called them.
+
+## URLs, streams and databases
+
+Any thread can read and change a `URL`, `URLSearchParams`, `Headers`, `FormData`, `Bun.Cookie` or `Bun.CookieMap`. Each call is atomic. The same goes for `process.env`, `CryptoKey`, the keys, hashes and ciphers of `node:crypto`, `vm.Script` and the mock functions of `bun:test`.
+
+A `ReadableStream` or `WritableStream` is kept to the thread that created it, and so are its reader, writer and controller. Its callbacks always run on that thread, even when another thread settles a promise that they returned. A `vm.Module` and a `node:vm` context with `microtaskMode` are kept to their thread too.
+
+Open one SQLite connection for each thread. Another thread that uses the connection or its statements gets a `ConcurrentAccessError`. Bun closes the connection when its thread ends.
+
+```ts
+import { Database } from "bun:sqlite";
+
+const users = new Thread(() => {
+  using db = new Database("app.db");
+  db.run("PRAGMA busy_timeout = 5000");
+  return db.query("SELECT * FROM users").all();
+}).join();
+```
+
+Only the main thread can load or call a native addon, call `process.chdir()`, or use `Bun.WebView`. Any thread can add a listener for a signal to `process`. The listener runs on the main thread.
 
 ## Node.js APIs
 

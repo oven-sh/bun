@@ -3991,15 +3991,7 @@ declare module "bun" {
   }
 
   type AotReport =
-    | "text"
-    | "json"
-    | "guards"
-    | "guards-json"
-    | "trim"
-    | "allocations"
-    | "sharing"
-    | "forms"
-    | "statistics";
+    "text" | "json" | "guards" | "guards-json" | "trim" | "allocations" | "sharing" | "forms" | "statistics";
 
   interface TrimOptions {
     /**

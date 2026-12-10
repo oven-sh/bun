@@ -310,6 +310,7 @@ extern "C" bool JSC__JSObject__mayHaveEnumerableNames(JSObject* collection)
 // As JSObject::getOwnPropertySlotByIndex() finds it, for a final object or an array.
 static NEVER_INLINE EncodedJSValue elementInAnyStorage(JSObject* object, uint32_t index)
 {
+    SharedCellLocker locker { object };
     if (JSValue value = object->tryGetIndexQuickly(index))
         return JSValue::encode(value);
     if (!hasAnyArrayStorage(object->indexingType()))
@@ -324,8 +325,7 @@ static NEVER_INLINE EncodedJSValue elementInAnyStorage(JSObject* object, uint32_
 
 extern "C" EncodedJSValue JSC__JSObject__directElement(JSObject* object, uint32_t index)
 {
-    SharedCellLocker locker { object };
-    if (hasContiguous(object->indexingType()) && index < object->butterfly()->publicLength()) [[likely]]
+    if (!threadsEnabled() && hasContiguous(object->indexingType()) && index < object->butterfly()->publicLength()) [[likely]]
         return JSValue::encode(object->butterfly()->contiguous().atUnsafe(index).get());
     return elementInAnyStorage(object, index);
 }

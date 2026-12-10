@@ -892,8 +892,8 @@ static NEVER_INLINE std::optional<bool> domNodesDequal(JSGlobalObject* globalObj
 
 JSValue getIndexWithoutAccessors(JSGlobalObject* globalObject, JSObject* obj, uint64_t i)
 {
-    if (obj->canGetIndexQuickly(i)) {
-        return obj->tryGetIndexQuickly(i);
+    if (JSValue value = obj->tryGetIndexQuickly(i)) {
+        return value;
     }
 
     auto& vm = JSC::getVM(globalObject);

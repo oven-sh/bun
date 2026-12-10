@@ -3,7 +3,12 @@
 function add(a, b) {
   return a + b;
 }
-console.log(add(1, 2), new Thread(add, "a", [1]).join(), new Thread(add, 1).join(), new Thread(add, ...[1.5, 2]).join());
+console.log(
+  add(1, 2),
+  new Thread(add, "a", [1]).join(),
+  new Thread(add, 1).join(),
+  new Thread(add, ...[1.5, 2]).join(),
+);
 
 const returned = { value: 1 };
 new Thread(() => returned).join().value = "returned";

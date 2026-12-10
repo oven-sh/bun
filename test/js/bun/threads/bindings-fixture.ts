@@ -1,6 +1,6 @@
 import { cc } from "bun:ffi";
 import { Database } from "bun:sqlite";
-import { mock } from "bun:test";
+import { mock, vi } from "bun:test";
 import assert from "node:assert/strict";
 import { createCipheriv, createHash, createHmac } from "node:crypto";
 import { join } from "node:path";
@@ -268,6 +268,8 @@ const cases: Record<string, () => unknown> = {
     refusedElsewhere(
       () => process.chdir("."),
       () => process.dlopen({ exports: {} }, "addon.node"),
+      () => new Bun.WebView({ width: 1, height: 1 }),
+      () => vi.stubEnv("A", "a"),
     );
     assert.deepEqual(new Set(race(() => process.cwd())), new Set([process.cwd()]));
   },

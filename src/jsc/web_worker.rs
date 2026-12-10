@@ -602,14 +602,7 @@ impl WebWorker {
                 };
                 text != parent_node_options.unwrap_or_else(of_process)
             })
-            .filter(|text| {
-                let of_file = bun_dotenv::env_loader::NODE_OPTIONS_OF_DEFAULT_FILE.get();
-                of_file.filter(|it| !it.is_empty()).is_none_or(|of_file| {
-                    // As `process.env` decodes it.
-                    let of_file = BunString::clone_utf8(of_file).to_owned_slice();
-                    !bun_core::strings::contains(text, &of_file)
-                })
-            })
+            .and_then(without_options_of_default_file)
             .map(Vec::into_boxed_slice);
         if is_node_worker && (own_node_options.is_some() || !inherit_exec_argv) {
             let hooks = runtime_hooks().expect("RuntimeHooks not installed");
@@ -1726,6 +1719,28 @@ enum Unresolved {
     Because(&'static str),
     /// The transpiler's log has the resolver's error.
     Logged,
+}
+
+/// The `NODE_OPTIONS` of a `.env` file are for other programs. Words that the program put before or after them are its own.
+fn without_options_of_default_file(text: Vec<u8>) -> Option<Vec<u8>> {
+    let of_file = bun_dotenv::env_loader::NODE_OPTIONS_OF_DEFAULT_FILE.get();
+    let Some(of_file) = of_file.filter(|it| !it.is_empty()) else {
+        return Some(text);
+    };
+    // As `process.env` decodes it.
+    let of_file = BunString::clone_utf8(of_file).to_owned_slice();
+    if !bun_core::strings::contains(&text, &of_file) {
+        return Some(text);
+    }
+    let after = (text.strip_prefix(&of_file[..])).and_then(|it| it.strip_prefix(b" "));
+    let own = after.or_else(|| text.strip_suffix(&of_file[..])?.strip_suffix(b" "))?;
+    if own.trim_ascii().is_empty() || bun_core::strings::contains(own, &of_file) {
+        return None;
+    }
+    // What no Worker takes was added for other programs too.
+    // SAFETY: the hook only reads the text.
+    let refusal = unsafe { (runtime_hooks()?.check_node_worker_options)(Some(own), &[]) };
+    refusal.is_none().then(|| own.to_vec())
 }
 
 /// The module of this executable that a Worker or `fork()` starts with `specifier`.

@@ -1204,6 +1204,32 @@ describe.concurrent("bun --watch <file> runs the file in a child process", () =>
     },
   );
 
+  it.skipIf(!isLinux)("Ctrl+C reaches the program once", async () => {
+    using dir = tempDir("watch-control-c", {
+      "main.js": `
+        let count = 0;
+        // The watcher hands signals on in order, so a second SIGINT would come before this SIGTERM.
+        const watcher = process.ppid === ${process.pid} ? process.pid : process.ppid;
+        process.on("SIGINT", () => ++count === 1 && process.kill(watcher, "SIGTERM"));
+        process.on("SIGTERM", () => process.exit(40 + count));
+        setInterval(() => {}, 1e6);
+        console.log("ready");
+      `,
+    });
+    const ready = Promise.withResolvers<void>();
+    let output = "";
+    await using proc = spawn({
+      cmd: [bunExe(), "--watch", "main.js"],
+      cwd: String(dir),
+      env: bunEnv,
+      terminal: { data: (_, chunk) => void ((output += Buffer.from(chunk)).includes("ready") && ready.resolve()) },
+    });
+    await Promise.race([ready.promise, proc.exited]);
+    expect(output).toContain("ready");
+    proc.terminal!.write("\x03");
+    expect(await proc.exited).toBe(41);
+  });
+
   it.skipIf(!isLinux)("the program does not outlive a killed watcher", async () => {
     using dir = tempDir("watch-killed", { "main.js": `setInterval(() => {}, 1e6); console.log("ready");` });
     await using bun = watch(String(dir), ["--watch", "main.js"]);

@@ -51814,6 +51814,10 @@
     "default": 1700,
     "asan": 6800
   },
+  "aot/a-mock-over-what-a-hook-of-a-preload-gave.test.ts": {
+    "default": 5000,
+    "asan": 14000
+  },
   "aot/a-program-that-a-signal-ends-is-judged-at-once.test.ts": {
     "default": 5800,
     "asan": 37700,

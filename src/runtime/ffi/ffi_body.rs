@@ -1162,7 +1162,7 @@ impl FFI {
         }
 
         if global_this.bun_vm().is_js_thread()
-            && compile_c.symbols.map.values().any(Function::needs_napi_env)
+            && (compile_c.symbols.map.values().iter()).any(Function::needs_napi_env)
         {
             return Err(bun_jsc::js_threads::throw_concurrent_access_error(
                 global_this,

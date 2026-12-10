@@ -1252,6 +1252,8 @@ it("chrome: console: globalThis.console nests console.group output", async () =>
       await view.evaluate("(console.groupEnd(), console.groupCollapsed('collapsed'), console.log('in collapsed'), console.groupEnd(), console.log('still in parent'), 0)");
       console.groupEnd();
       await view.evaluate("(console.log('before'), console.group('outer'), console.log('inside'), console.groupEnd(), console.log('after'), console.warn('careful'), 0)");
+      // A group without a label prints no label line, as in the parent's own console.
+      await view.evaluate("(console.group(), console.log('in unlabeled'), console.groupCollapsed(), console.log('in unlabeled collapsed'), console.groupEnd(), console.groupEnd(), console.log('after unlabeled'), 0)");
       // A group the page never ends is ended for it when the page goes away:
       // by a new document, and by close().
       await view.evaluate("(console.group('left open'), console.log('nested'), 0)");
@@ -1267,11 +1269,13 @@ it("chrome: console: globalThis.console nests console.group output", async () =>
     stderr: "pipe",
   });
   const [stdout, stderr, exit] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
-  // group() indents what follows and groupEnd() undoes it without printing
-  // V8's synthetic "console.groupEnd" argument. warn routes to stderr.
+  // group() indents what follows and groupEnd() undoes it. Neither prints the
+  // method name V8 sends as the argument of a call without one. warn routes to stderr.
   expect(stdout).toBe(
     "parent\n  collapsed\n    in collapsed\n  still in parent\n" +
-      "before\nouter\n  inside\nafter\nleft open\n  nested\nparent after navigate\nleft open 2\nparent after close\n",
+      "before\nouter\n  inside\nafter\n" +
+      "  in unlabeled\n    in unlabeled collapsed\nafter unlabeled\n" +
+      "left open\n  nested\nparent after navigate\nleft open 2\nparent after close\n",
   );
   expect(stderr).toBe("careful\n");
   expect(exit).toBe(0);

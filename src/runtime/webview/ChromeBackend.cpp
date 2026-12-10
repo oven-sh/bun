@@ -1289,6 +1289,10 @@ void Transport::handleEvent(std::span<const char> method, std::span<const char> 
             if (type == "group"_s || type == "groupCollapsed"_s) {
                 if (view->m_consoleGroupDepth == UINT16_MAX) return;
                 ++view->m_consoleGroupDepth;
+                // V8 reports a call without a label as one argument, the method's own name.
+                auto only = argsArr && argsArr->length() == 1 ? argsArr->get(0)->asObject() : nullptr;
+                if (only && only->getString("type"_s) == "string"_s && only->getString("value"_s) == makeString("console."_s, type))
+                    scriptArgs = Inspector::ScriptArguments::create(g, {});
                 if (type == "group"_s)
                     clientRef->group(g, WTF::move(scriptArgs));
                 else

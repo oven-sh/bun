@@ -52709,6 +52709,10 @@
     "default": 1200,
     "asan": 4800
   },
+  "aot/work-between-a-generator-call-and-its-delegation.test.ts": {
+    "default": 3100,
+    "asan": 12400
+  },
   "aot/what-was-imported-from-a-file-stays-when-the-file-loads-again.test.ts": {
     "default": 390,
     "asan": 1100

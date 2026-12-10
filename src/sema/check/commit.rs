@@ -119,6 +119,9 @@ pub(super) struct Commits<'s> {
     numbers: &'s Numbers,
     claims: Claims,
     evaluations: Evaluations,
+    /// Variances that a task has measured and that a file earlier in program order decides, if it gets there too. Any other
+    /// task that needs them is discarded without measuring them again. See `Checker::take_undecided`.
+    undecided: Guarded<FxHashMap<Sym, &'s [u8]>>,
     /// The commits of tasks that `Task::close_cycle` trusted, ordered by number.
     cycle_commits: Guarded<Vec<CycleCommit>>,
     /// `Files::rank_of_file`, indexed by file.
@@ -285,6 +288,7 @@ impl<'s> Commits<'s> {
                 has_changed: Condvar::new(),
             },
             evaluations: Evaluations::default(),
+            undecided: Guarded::default(),
             cycle_commits: Guarded::default(),
             ranks_of_files: &[],
             with_errors: &[],
@@ -336,6 +340,7 @@ impl<'s> Commits<'s> {
     pub(super) fn release(&mut self) {
         *self.claims.table.get_mut() = FxHashMap::default();
         self.evaluations = Evaluations::default();
+        *self.undecided.get_mut() = FxHashMap::default();
         *self.cycle_commits.get_mut() = Vec::new();
         *self.numbers.ranks.lock() = Vec::new();
         *self.numbers.began.lock() = Vec::new();
@@ -944,6 +949,17 @@ impl<'s> Program<'s> {
         drop(table);
         claims.has_changed.notify_all();
         not_registered
+    }
+
+    /// See `Commits::undecided`.
+    pub(super) fn note_undecided_variances(&self, measured: &[(Sym, &'s [u8])]) {
+        let mut undecided = self.commits.undecided.lock();
+        undecided.extend(measured.iter().copied());
+    }
+
+    /// See `Commits::undecided`.
+    pub(super) fn undecided_variances_of(&self, sym: Sym) -> Option<&'s [u8]> {
+        self.commits.undecided.lock().get(&sym).copied()
     }
 
     /// A task is going to check `file` and report its type errors. Call before any task begins.

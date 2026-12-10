@@ -6141,7 +6141,8 @@ fn check_loaded_files<'s>(loaded: LoadedFiles<'_, 's>) -> Report {
         // A file that was discarded at a cycle is rechecked every time that cycle has been committed, because then it
         // gets past it. After an invalid commit or a missed cycle, nothing guarantees that the next commit won't
         // discard the file again. So it gets one early recheck, and then waits until it's the first unchecked file or
-        // a worker has no other file (`is_idle`). See also `take_first_unchecked_file`.
+        // a worker has no other file (`is_idle`), each time after twice as many other files became final. See also
+        // `take_first_unchecked_file`.
         //
         // The round terminates, because a file is rechecked early only if another file became final since its last
         // visit began. That count only grows, and is bounded by the number of files. So it's greater at the start of
@@ -6206,7 +6207,9 @@ fn check_loaded_files<'s>(loaded: LoadedFiles<'_, 's>) -> Report {
                 }
                 visit.unresolved_cycle.is_empty()
                     && visit.files_done < done
-                    && (is_idle || visit.was_discarded_at_cycle || !visit.was_retried_without_cycle)
+                    && (visit.was_discarded_at_cycle
+                        || !visit.was_retried_without_cycle
+                        || is_idle && done - visit.files_done >= 1 << visit.rechecks.min(30))
                     || is_next(file) && !visit.was_retried_as_first
                     || is_behind_its_imports(file, visit)
             };

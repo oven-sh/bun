@@ -3148,6 +3148,9 @@ impl<'p, 's> Checker<'p, 's> {
             self.cut_short_again();
             return known;
         }
+        if let Some(undecided) = self.take_undecided(sym) {
+            return undecided;
+        }
         // Only a thread that isn't measuring claims or waits. See `commit::Claims` for why.
         let mut has_claim = false;
         if self.task.commits() && !self.in_variance_computation && !measures_again {
@@ -3157,6 +3160,9 @@ impl<'p, 's> Checker<'p, 's> {
                 }
                 VarianceClaim::Mine => has_claim = true,
                 VarianceClaim::Unclaimed => {}
+            }
+            if !has_claim && let Some(undecided) = self.take_undecided(sym) {
+                return undecided;
             }
         }
         let before = self.sharing_blockers();
@@ -3287,6 +3293,27 @@ impl<'p, 's> Checker<'p, 's> {
         }
     }
 
+    /// The variances of `sym` that another task has measured, if a file before the visited one decides them. The task is
+    /// discarded then, so it only needs some variances to get to its next statement with.
+    fn take_undecided(&mut self, sym: Sym) -> Option<&'s [u8]> {
+        if !self.task.commits() || self.task.decides_variances() {
+            return None;
+        }
+        let variances = self.p.undecided_variances_of(sym)?;
+        self.discard_until_decided(sym);
+        self.variances_taken_of_cycles.insert(sym, variances);
+        Some(variances)
+    }
+
+    /// Discards the task until another one has decided the variances of `sym`.
+    #[cold]
+    fn discard_until_decided(&mut self, sym: Sym) {
+        if !self.task.was_discarded() {
+            self.task.discard_until_recheck();
+            self.undecided_variances = vec![sym];
+        }
+    }
+
     /// Stores `variances`, which this task didn't measure, as the variances of `sym`.
     /// They're stored like one of this task's own results, so from now on `are_marker_arguments`
     /// recognizes the marker types of `sym`, as after a measurement.
@@ -3385,6 +3412,10 @@ impl<'p, 's> Checker<'p, 's> {
         };
         if is_decided_elsewhere && reason == Some(NotShared::Notes) && !self.task.was_discarded() {
             self.task.note_unshared_variances();
+            if depends_on_entry {
+                self.p.note_undecided_variances(&self.variances_measured);
+                self.discard_until_decided(sym);
+            }
         }
         if reason == Some(NotShared::Notes) && self.has_uncommitted_measurement_cycle {
             self.note_variances_awaiting_commit();

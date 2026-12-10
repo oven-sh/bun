@@ -558,13 +558,14 @@ impl Worker {
                 Some(variables) => ProcessEnv::Given(variables),
                 None => ProcessEnv::OfParent,
             };
+            let mut worker_data = requested.worker_data;
             // The ports that such a context has made are closed, and a worker of it is sent nothing.
             if context.is_stopped() {
                 list.truncate(0);
-                requested.worker_data = None;
+                worker_data = None;
             }
             let heap = cx.heap.default_realm();
-            let pair = [requested.worker_data, GlobalScope::environment_data(heap)];
+            let pair = [worker_data, GlobalScope::environment_data(heap)];
             let pair = heap.create_array(pair, |_, it| Ok(it.unwrap_or(JsLocal::UNDEFINED)))?;
             let data = Envelope::new(cx, pair.as_value(), transfer_list::unless_empty(list));
             let data = data.map_err(|failure| failure.into_error(&cx.heap))?;

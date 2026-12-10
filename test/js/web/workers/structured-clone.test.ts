@@ -1,10 +1,17 @@
 import { deserialize, edenGC, heapStats, jscDescribeArray, serialize } from "bun:jsc";
-import { openSync } from "fs";
+import { openSync, readFileSync } from "fs";
 import { bunEnv, bunExe, isASAN, isDebug, isLinux, isWindows, tempDir, tls } from "harness";
-import { createPrivateKey, createPublicKey, createSecretKey, KeyObject, X509Certificate } from "node:crypto";
+import {
+  createHash,
+  createPrivateKey,
+  createPublicKey,
+  createSecretKey,
+  KeyObject,
+  X509Certificate,
+} from "node:crypto";
 import { BlockList } from "node:net";
 import type { ReadableStreamDefaultReader } from "node:stream/web";
-import { deserialize as v8Deserialize } from "node:v8";
+import { deserialize as v8Deserialize, serialize as v8Serialize } from "node:v8";
 import { markAsUncloneable, receiveMessageOnPort } from "node:worker_threads";
 import { deflate } from "node:zlib";
 import { join } from "path";
@@ -1329,12 +1336,28 @@ describe("string constant pool entries survive GC during deserialization", () =>
   });
 });
 
+// Files and other versions of Bun have these bytes. They are as Bun 1.4.4 writes and reads them.
 describe("the bytes of serialize()", () => {
+  const toHex = (value: unknown) => Buffer.from(serialize(value)).toString("hex");
+  const fromHex = (hex: string) => deserialize(Buffer.from(hex.replaceAll(" ", ""), "hex"));
+  const located = <T extends Error>(error: T) =>
+    Object.assign(error, { stack: "s", line: 1, column: 2, sourceURL: "u" });
+  const [date, regExp, boxed, view, blob] = [new Date(1), /a/, Object("a"), new Uint8Array(1), new Blob(["a"])];
+  const [error, exception] = [located(new Error("m")), new DOMException("m", "AbortError")];
+  const [map, set] = [new Map(), new Set()];
+  map.set(map, map);
+  set.add(set);
+  class Point {
+    x = 1;
+    get y() {
+      return 2;
+    }
+  }
   const shared = { s: 1 };
   const cyc: any = { n: 1 };
   cyc.self = cyc;
   const ab = new Uint8Array([1, 2, 3, 4, 5, 6, 7, 8]).buffer;
-  // What follows the version, as Bun 1.4 writes it.
+  // What follows the version.
   const table: [() => unknown, string][] = [
     [() => undefined, "03"],
     [() => null, "04"],
@@ -1404,12 +1427,447 @@ describe("the bytes of serialize()", () => {
       () => Object.assign(new RangeError("m"), { stack: "s", line: 1, column: 2, sourceURL: "u" }),
       "370200000000010000806d0100000002000000000000000100008075000000000100008073",
     ],
+    [() => new Int8Array([-1]), "160100000000000000000100000000000000150100000000000000ff"],
+    [() => new Uint8ClampedArray([1]), "16030000000000000000010000000000000015010000000000000001"],
+    [() => new Int16Array([-2]), "160400000000000000000200000000000000150200000000000000feff"],
+    [() => new Int32Array([-2]), "160600000000000000000400000000000000150400000000000000feffffff"],
+    [() => new Uint32Array([1]), "16070000000000000000040000000000000015040000000000000001000000"],
+    [() => new Float16Array([1]), "160c00000000000000000200000000000000150200000000000000003c"],
+    [() => new Float32Array([1]), "1608000000000000000004000000000000001504000000000000000000803f"],
+    [() => new BigInt64Array([-2n]), "160a00000000000000000800000000000000150800000000000000feffffffffffffff"],
+    [() => new BigUint64Array([1n]), "160b000000000000000008000000000000001508000000000000000100000000000000"],
+    [() => Buffer.from([1, 2]), "1602000000000000000002000000000000001502000000000000000102"],
+    [() => new Uint8Array(0), "160200000000000000000000000000000000150000000000000000"],
+    [() => new ArrayBuffer(0), "150000000000000000"],
+    [
+      () => new Uint8Array(new ArrayBuffer(4, { maxByteLength: 8 }), 1, 2),
+      "160201000000000000000200000000000000360400000000000000080000000000000000000000",
+    ],
+    [
+      () => new Uint8Array(new ArrayBuffer(4, { maxByteLength: 8 }), 1),
+      "16020100000000000000ffffffffffffffff360400000000000000080000000000000000000000",
+    ],
+    [
+      () => new DataView(new ArrayBuffer(1, { maxByteLength: 2 })),
+      "16000000000000000000ffffffffffffffff360100000000000000020000000000000000",
+    ],
+    [() => located(new Error("m")), "370000000000010000806d0100000002000000000000000100008075000000000100008073"],
+    [() => located(new EvalError("m")), "370100000000010000806d0100000002000000000000000100008075000000000100008073"],
+    [
+      () => located(new ReferenceError("m")),
+      "370300000000010000806d0100000002000000000000000100008075000000000100008073",
+    ],
+    [() => located(new SyntaxError("m")), "370400000000010000806d0100000002000000000000000100008075000000000100008073"],
+    [() => located(new TypeError("m")), "370500000000010000806d0100000002000000000000000100008075000000000100008073"],
+    [() => located(new URIError("m")), "370600000000010000806d0100000002000000000000000100008075000000000100008073"],
+    [() => located(new Error()), "3700010000000100000002000000000000000100008075000000000100008073"],
+    [
+      () => located(new Error("m", { cause: 1 })),
+      "370000000000010000806d0100000002000000000000000100008075000000000100008073",
+    ],
+    [
+      () => located(new AggregateError([1], "m")),
+      "370000000000010000806d0100000002000000000000000100008075000000000100008073",
+    ],
+    [
+      () => Object.assign(located(new Error("m")), { name: "TypeError" }),
+      "370500000000010000806d0100000002000000000000000100008075000000000100008073",
+    ],
+    [
+      () => Object.assign(located(new TypeError("m")), { name: "Mine", code: 1 }),
+      "370000000000010000806d0100000002000000000000000100008075000000000100008073",
+    ],
+    [() => /a/dgimsuy, "120100008061070000806467696d737579"],
+    [() => /[a]/v, "12030000805b615d0100008076"],
+    [() => new RegExp(""), "1200000080feffffff00"],
+    [() => new RegExp("中"), "12010000002d4e00000080"],
+    [() => new Date(NaN), "0b000000000000f87f"],
+    [() => new Date(-1), "0b000000000000f0bf"],
+    [() => Infinity, "0a000000000000f07f"],
+    [() => 2147483647, "05ffffff7f"],
+    [() => -2147483648, "0500000080"],
+    [() => Number.MIN_VALUE, "0a0100000000000000"],
+    [() => Object(-0), "1c0000000000000080"],
+    [() => Object(-(2n ** 64n)), "30010200000000000000000000000100000000000000"],
+    [() => Object("中"), "1a010000002d4e"],
+    [() => "\ud800", "100100000000d8"],
+    [() => "\0", "100100008000"],
+    [() => ({ 中: "中" }), "02010000002d4e10feffffff00ffffffff"],
+    [() => ({ "": "" }), "020000008011ffffffff"],
+    [() => ({ a: undefined, b: null }), "02010000806103010000806204ffffffff"],
+    [
+      () => ({ 4294967294: 1, 4294967295: 2 }),
+      "020a00008034323934393637323934070a000080343239343936373239350502000000ffffffff",
+    ],
+    [
+      () => ({
+        get a() {
+          return 1;
+        },
+      }),
+      "02010000806107ffffffff",
+    ],
+    [() => ({ [Symbol.iterator]: 1, a: 2 }), "0201000080610502000000ffffffff"],
+    [() => Object.defineProperty({ a: 1 }, "b", { value: 2 }), "02010000806107ffffffff"],
+    [() => Object.assign(Object.create(null), { a: 1 }), "02010000806107ffffffff"],
+    [() => Object.create({ a: 1 }), "02ffffffff"],
+    [() => new Point(), "02010000807807ffffffff"],
+    [() => new Array(3), "0103000000ffffffff"],
+    [() => [undefined, null, true], "0103000000000000000301000000040200000009ffffffff"],
+    [() => [[[]]], "0101000000000000000101000000000000000100000000ffffffffffffffffffffffff"],
+    [() => Object.assign([], { 200000: 1 }), "01410d0300400d030007ffffffff"],
+    [() => Object.assign([], { length: 200000 }), "01400d0300ffffffff"],
+    [
+      () => Object.assign([, 1], { a: "a", b: "b" }),
+      "01020000000100000007fdffffff010000806110feffffff00010000806210feffffff01ffffffff",
+    ],
+    [() => Object.assign(new Set([1]), { p: 1 }), "1d0720010000807007ffffffff"],
+    [() => new Set([{}, []]), "1d02ffffffff0100000000ffffffff20ffffffff"],
+    [() => map, "1e130013001fffffffff"],
+    [() => set, "1d130020ffffffff"],
+    [() => new Map([[NaN, -0]]), "1e0a000000000000f87f0a00000000000000801fffffffff"],
+    [() => [date, date], "0102000000000000000b000000000000f03f010000001301ffffffff"],
+    [() => [regExp, regExp], "01020000000000000012010000806100000080010000001301ffffffff"],
+    [() => [boxed, boxed], "0102000000000000001a0100008061010000001301ffffffff"],
+    [
+      () => [error, error],
+      "010200000000000000370000000000010000806d0100000002000000000000000100008075000000000100008073010000001301ffffffff",
+    ],
+    [() => [exception, exception], "01020000000000000033010000806d0a00008041626f72744572726f72010000001301ffffffff"],
+    [
+      () => [blob, blob],
+      "010200000000000000fe040000000000000000000000000001010000006100000000000000000000000000010000001301ffffffff",
+    ],
+    [
+      () => [view, view],
+      "01020000000000000016020000000000000000010000000000000015010000000000000000010000001302ffffffff",
+    ],
+    [
+      () => [view, view.buffer],
+      "01020000000000000016020000000000000000010000000000000015010000000000000000010000001301ffffffff",
+    ],
+    [
+      () => [view.buffer, view],
+      "01020000000000000015010000000000000000010000001602000000000000000001000000000000001301ffffffff",
+    ],
+    [
+      () => [/a/, "a", { a: "a" }],
+      "010300000000000000120100008061000000800100000010feffffff000200000002feffffff0010feffffff00ffffffffffffffff",
+    ],
+    [
+      () => [located(new Error("s")), "s", "u"],
+      "0103000000000000003700000000000100008073010000000200000000000000010000807500000000feffffff000100000010feffffff000200000010feffffff01ffffffff",
+    ],
+    [() => [new DOMException("a", "a"), "a"], "010200000000000000330100008061feffffff000100000010feffffff00ffffffff"],
+    [() => [Object("a"), "a"], "0102000000000000001a01000080610100000010feffffff00ffffffff"],
+    [() => new DOMException(), "3300000080050000804572726f72"],
+    [() => new Blob([]), "fe040000000000000000000000000002000000000000000000"],
+    [
+      () => new Blob(["ab"], { type: "text/x" }),
+      "fe04000000000000000006000000746578742f78010102000000616200000000000000000000000000",
+    ],
+    [() => new Blob(["abcd"]).slice(1, 3), "fe04000000000000000000000000000102000000626300000000000000000000000000"],
+    [
+      () => new File(["ab"], "n.txt", { lastModified: 5, type: "a/b" }),
+      "fe04000000000000000003000000612f62010102000000616200000000010000000000001440050000006e2e747874",
+    ],
+    [() => new File([], "中", { lastModified: 0 }), "fe04000000000000000000000000000201000000000000000003000000e4b8ad"],
+    [() => createSecretKey(Buffer.from([1, 2])), "fc02020000000102"],
+    [() => new SharedArrayBuffer(2), "1502000000000000000000"],
+    [() => new SharedArrayBuffer(1, { maxByteLength: 2 }), "360100000000000000020000000000000000"],
+    [() => new Uint8Array(new SharedArrayBuffer(2)), "1602000000000000000002000000000000001502000000000000000000"],
+    [() => new BlockList(), "02ffffffff"],
+  ];
+  const files: typeof table = [
+    [
+      () => Bun.file("/a/b.txt"),
+      "fe04000000000000000018000000746578742f706c61696e3b636861727365743d7574662d380000ffffffffffff0f0001080000002f612f622e747874000000000000000000",
+    ],
+    [
+      () => Bun.file("/a/b.txt").slice(1, 3),
+      "fe04010000000000000018000000746578742f706c61696e3b636861727365743d7574662d380000020000000000000001080000002f612f622e747874000000000000000000",
+    ],
+    [
+      () => Bun.file(1),
+      "fe040000000000000000180000006170706c69636174696f6e2f6f637465742d73747265616d0000ffffffffffff0f000001000000000000000000000000",
+    ],
   ];
 
-  test.each(table.map(([make, hex]) => [hex, make] as const))("%s", (hex, make) => {
-    const toHex = (value: unknown) => Buffer.from(serialize(value)).toString("hex");
-    expect(toHex(make())).toBe("0e000000" + hex);
-    expect(toHex(deserialize(Buffer.from("0e000000" + hex, "hex")))).toBe("0e000000" + hex);
+  function expectBytes(value: unknown, hex: string) {
+    expect(toHex(value)).toBe("0e000000" + hex);
+    expect(toHex(fromHex("0e000000" + hex))).toBe("0e000000" + hex);
+  }
+
+  test.each([...table, ...(isWindows ? [] : files)].map(([make, hex]) => [hex, make] as const))("%s", (hex, make) =>
+    expectBytes(make(), hex),
+  );
+
+  // Bun 1.4.4 reads this, and not what it writes itself.
+  test("the index that is also the marker for named properties is a name", () => {
+    expectBytes(Object.assign([], { 0xfffffffd: 1 }), "01fefffffffdffffff0a0000803432393439363732393307ffffffff");
+  });
+
+  test("an error without a stack", () => {
+    expect(toHex(Object.assign(located(new Error("m")), { stack: undefined }))).toBe(
+      "0e000000370000000000010000806d010000000200000000000000010000807501000000",
+    );
+  });
+
+  test.each<[any, number, KeyUsage[], string]>([
+    [
+      { name: "HMAC", hash: "SHA-1" },
+      2,
+      ["sign", "verify"],
+      "211a0000000e0000000200000001000000020000000203000200000007070e",
+    ],
+    [
+      { name: "HMAC", hash: "SHA-224" },
+      2,
+      ["sign", "verify"],
+      "211a0000000e0000000200000001000000020000000203000200000007070f",
+    ],
+    [
+      { name: "HMAC", hash: "SHA-256" },
+      2,
+      ["sign", "verify"],
+      "211a0000000e00000002000000010000000200000002030002000000070710",
+    ],
+    [
+      { name: "HMAC", hash: "SHA-384" },
+      2,
+      ["sign", "verify"],
+      "211a0000000e00000002000000010000000200000002030002000000070711",
+    ],
+    [
+      { name: "HMAC", hash: "SHA-512" },
+      2,
+      ["sign", "verify"],
+      "211a0000000e00000002000000010000000200000002030002000000070712",
+    ],
+    [
+      { name: "HMAC", hash: "SHA3-256" },
+      2,
+      ["sign", "verify"],
+      "211a0000000e00000002000000010000000200000002030002000000070718",
+    ],
+    [
+      { name: "HMAC", hash: "SHA3-384" },
+      2,
+      ["sign", "verify"],
+      "211a0000000e00000002000000010000000200000002030002000000070719",
+    ],
+    [
+      { name: "HMAC", hash: "SHA3-512" },
+      2,
+      ["sign", "verify"],
+      "211a0000000e0000000200000001000000020000000203000200000007071a",
+    ],
+    [
+      "AES-CTR",
+      16,
+      ["encrypt"],
+      "21270000000e0000000200000001000000010000000001061000000007070707070707070707070707070707",
+    ],
+    [
+      "AES-CBC",
+      24,
+      ["decrypt"],
+      "212f0000000e00000002000000010000000100000001010718000000070707070707070707070707070707070707070707070707",
+    ],
+    [
+      "AES-GCM",
+      32,
+      ["encrypt", "decrypt", "wrapKey", "unwrapKey"],
+      "213a0000000e000000020000000100000004000000000106070109200000000707070707070707070707070707070707070707070707070707070707070707",
+    ],
+    [
+      "AES-CFB-8",
+      16,
+      ["encrypt"],
+      "21270000000e00000002000000010000000100000000010a1000000007070707070707070707070707070707",
+    ],
+    [
+      "AES-KW",
+      16,
+      ["wrapKey"],
+      "21270000000e00000002000000010000000100000006010b1000000007070707070707070707070707070707",
+    ],
+    [
+      "ChaCha20-Poly1305",
+      32,
+      ["encrypt"],
+      "21370000000e00000002000000010000000100000000041b200000000707070707070707070707070707070707070707070707070707070707070707",
+    ],
+  ])("a secret CryptoKey for %j", async (algorithm, length, usages, hex) => {
+    const format: any = algorithm === "ChaCha20-Poly1305" ? "raw-secret" : "raw";
+    expectBytes(await crypto.subtle.importKey(format, Buffer.alloc(length, 7), algorithm, true, usages), hex);
+  });
+
+  // These are long, so it is their length and the start of their SHA-256.
+  function expectDigest(value: unknown, digest: string) {
+    const bytes = Buffer.from(serialize(value));
+    expect(bytes.length + " " + createHash("sha256").update(bytes).digest("hex").slice(0, 32)).toBe(digest);
+    expect(toHex(deserialize(bytes))).toBe(bytes.toString("hex"));
+  }
+  const pem = (name: string) => readFileSync(join(import.meta.dir, "../../node/test/fixtures/keys", name + ".pem"));
+  const keyObject = (name: string) => (name.includes("private") ? createPrivateKey : createPublicKey)(pem(name));
+
+  test.each<[string, any, any[], string]>([
+    ["rsa_private", { name: "RSASSA-PKCS1-v1_5", hash: "SHA-256" }, ["sign"], "1225 2e07649167a2c121328215c395e43ca4"],
+    ["rsa_public", { name: "RSASSA-PKCS1-v1_5", hash: "SHA-256" }, ["verify"], "301 e823cda43d053cbb2b14a4fe4c042bd9"],
+    ["rsa_private", { name: "RSA-PSS", hash: "SHA-384" }, ["sign"], "1225 a24b75bdb0417620d72ec274c02415a8"],
+    ["rsa_public", { name: "RSA-PSS", hash: "SHA-384" }, ["verify"], "301 4bf44482b2277b582409d2a3d407c6d1"],
+    ["rsa_private", { name: "RSA-OAEP", hash: "SHA-1" }, ["unwrapKey"], "1225 5b2a8388b499906e0858fd22a133af20"],
+    ["rsa_public", { name: "RSA-OAEP", hash: "SHA-1" }, ["wrapKey"], "301 d312590127322a848f4127f965e3d3bb"],
+    ["ec_p256_private", { name: "ECDSA", namedCurve: "P-256" }, ["sign"], "180 fda7943a59b05b483198f63003bdfb4e"],
+    ["ec_p256_public", { name: "ECDSA", namedCurve: "P-256" }, ["verify"], "107 f964d7f9522534249a6f89f6c0b9c61e"],
+    [
+      "ec_p384_private",
+      { name: "ECDH", namedCurve: "P-384" },
+      ["deriveKey", "deriveBits"],
+      "228 ed75cd4c08106f156d7af32d177824f7",
+    ],
+    ["ec_p384_public", { name: "ECDH", namedCurve: "P-384" }, [], "138 e21d4a8261fc9205205de00f5503399f"],
+    ["ec_p521_private", { name: "ECDSA", namedCurve: "P-521" }, ["sign"], "283 c32947e658ab4a660e67577c1565ae80"],
+    ["ec_p521_public", { name: "ECDSA", namedCurve: "P-521" }, ["verify"], "175 9fc88e004ad104098ca2fa9192d93272"],
+    ["ed25519_private", { name: "Ed25519" }, ["sign"], "97 38b7920fe360598db11445e309d36c5b"],
+    ["ed25519_public", { name: "Ed25519" }, ["verify"], "65 edb4a98e5e265b7b496f7072a3fa93a3"],
+    ["x25519_private", { name: "X25519" }, ["deriveBits"], "66 fd08bb058b8b654c5afe3cda186fc25e"],
+    ["x25519_public", { name: "X25519" }, [], "65 7c6ceddf7f61315b3e11486923db44cd"],
+    ["ml_dsa_44_private_seed_only", { name: "ML-DSA-44" }, ["sign"], "87 41062234401d83e2e65fa5314474f27c"],
+    ["ml_dsa_44_public", { name: "ML-DSA-44" }, ["verify"], "1345 72f92a4e242a0b7a796c6cb59181449d"],
+    ["ml_dsa_65_private_seed_only", { name: "ML-DSA-65" }, ["sign"], "87 2e29986bb580d9c10def83536abd9975"],
+    ["ml_dsa_65_public", { name: "ML-DSA-65" }, ["verify"], "1985 bfa106763b2b0c24b7c86efa3f208e0b"],
+    ["ml_dsa_87_private_seed_only", { name: "ML-DSA-87" }, ["sign"], "87 b46d9ce33cd71e792b00cae81604e339"],
+    ["ml_dsa_87_public", { name: "ML-DSA-87" }, ["verify"], "2625 0becb9e3b6d2593bd2cd193a0bc4b76c"],
+    [
+      "ml_kem_768_private_seed_only",
+      { name: "ML-KEM-768" },
+      ["decapsulateKey"],
+      "119 b6fcb4e1ab0313594349c41b76c24bf3",
+    ],
+    ["ml_kem_768_public", { name: "ML-KEM-768" }, ["encapsulateKey"], "1217 b7657c058f4e70fa7670ff41bb161eb2"],
+    [
+      "ml_kem_1024_private_seed_only",
+      { name: "ML-KEM-1024" },
+      ["decapsulateBits"],
+      "119 bb71238b15b76bac94f96bb064c0dfa2",
+    ],
+    ["ml_kem_1024_public", { name: "ML-KEM-1024" }, ["encapsulateBits"], "1601 c35d80497458a1af55b5e8ac7ade07f2"],
+  ])("%s as a CryptoKey for %j", async (name, algorithm, usages, digest) => {
+    const type: any = name.includes("private") ? "pkcs8" : "spki";
+    const der = keyObject(name).export({ format: "der", type });
+    expectDigest(await crypto.subtle.importKey(type, der, algorithm, true, usages), digest);
+  });
+
+  test.each([
+    ["rsa_private", "1722 fe6c60e7c9e7f83fdb5fc4a92b1379c0"],
+    ["rsa_public", "465 4ed863a3179819d849dfc60672f1f8f7"],
+    ["ec_p256_private", "255 8ede74b14406e8658795033fc2c7db07"],
+    ["ec_p256_public", "192 bccf6f4fb3c7153aed0297326e87a139"],
+    ["ec_p384_private", "320 5e8c7f1b76723f73d2a186cfea2e58e9"],
+    ["ec_p384_public", "229 c29e027115adbf5559d7ea92317ca17b"],
+    ["ec_p521_private", "398 b6832eb660dda9c9426e62e5a0b80a8a"],
+    ["ec_p521_public", "282 b8a3d8952e2a282a1fdb096f9951bb2d"],
+    ["ed25519_private", "133 585559283afee0be82e9b254568d3168"],
+    ["ed25519_public", "127 bf1b7873c3c41b273b330bdac6549b6f"],
+    ["x25519_private", "133 3421a37b980e094884a374a9782a80a5"],
+    ["x25519_public", "127 34bd3a955836b072afa0992718aa98e7"],
+    ["ml_dsa_44_private_seed_only", "142 138eccd4207b6e569b09d082d5091271"],
+    ["ml_dsa_44_public", "1874 bf18907c746a85b558fb718724544158"],
+    ["ml_dsa_65_private_seed_only", "142 bbcd64b5dcd03216830b38064ad76951"],
+    ["ml_dsa_65_public", "2740 31dc4ff1690f4fa9b2fb89e43c115e2f"],
+    ["ml_dsa_87_private_seed_only", "142 949108c6decd76e87a6271c3a4b0b0d4"],
+    ["ml_dsa_87_public", "3609 a15c9dad386cb4f4f9b198ae3e784d17"],
+    ["ml_kem_768_private_seed_only", "186 9b5954136193490550b923735c55b579"],
+    ["ml_kem_768_public", "1700 0947496cab3063a5c7e10672484febab"],
+    ["ml_kem_1024_private_seed_only", "186 2b7a870ba1f35baf6082fb34b4933c37"],
+    ["ml_kem_1024_public", "2220 daa812ea45b2337f1ee29b88f0388c58"],
+    ["dsa_private", "905 df3f66f219115610e8c37fc555e6d056"],
+    ["dsa_public", "1212 ab3d19311dad078e78e4d5e90a6ea55b"],
+  ])("%s as a KeyObject", (name, digest) => expectDigest(keyObject(name), digest));
+
+  test("a certificate", () =>
+    expectDigest(new X509Certificate(pem("agent1-cert")), "1013 76dab660be02132aa9a68ec7215f663f"));
+
+  test.each<[unknown, string]>([
+    [{ a: 1 }, "0e00000002010000806107ffffffff"],
+    [
+      Buffer.from([1, 2]),
+      "ff42554e010e0000000102000000000000001602000000000000000002000000000000001502000000000000000102010000000101000000000000001302ffffffffffffffff",
+    ],
+    [
+      { b: Buffer.from([1]), u: new Uint8Array([2]) },
+      "ff42554e010e00000001020000000000000002010000806216020000000000000000010000000000000015010000000000000001010000807516020000000000000000010000000000000015010000000000000002ffffffff010000000101000000000000001303ffffffffffffffff",
+    ],
+  ])("node:v8 and %j", (value, hex) => {
+    expect(v8Serialize(value).toString("hex")).toBe(hex);
+    expect(v8Deserialize(Buffer.from(hex, "hex"))).toStrictEqual(value);
+  });
+
+  test.each<[string, unknown]>([
+    ["0a 000000000000f03f", 1],
+    ["05 01000000", 1],
+    ["05 00000000", 0],
+    ["10 01000000 6100", "a"],
+    ["10 00000080", ""],
+    ["02 01000000 6100 07 ffffffff", { a: 1 }],
+    ["2f 00 01000000 0000000000000000", 0n],
+    ["2f 01 00000000", 0n],
+  ])("%s is another way to write %p", (hex, value) => {
+    expect(fromHex("0e000000" + hex)).toStrictEqual(value);
+  });
+
+  test("every version up to 14 is read, with lengths of 32 bits before version 10", () => {
+    for (let version = 0; version <= 14; version++) {
+      const [head, high] = [version.toString(16).padStart(2, "0") + "000000", version < 10 ? "" : "00000000"];
+      const buffer = `15 02000000${high} 0102`;
+      expect(fromHex(`${head} 02 0100008061 07 ffffffff`)).toStrictEqual({ a: 1 });
+      expect(fromHex(`${head} ${buffer}`)).toStrictEqual(new Uint8Array([1, 2]).buffer);
+      expect(fromHex(`${head} 16 02 01000000${high} 01000000${high} ${buffer}`)).toStrictEqual(new Uint8Array([2]));
+    }
+    expect(() => fromHex("0f000000 06")).toThrow("Unable to deserialize data.");
+  });
+
+  test("every version of the record of a CryptoKey up to 2 is read", () => {
+    const record = (version: number) =>
+      `0e000000 21 1a000000 0e000000 0${version}000000 01000000 02000000 0203 00 02000000 0707 10`;
+    for (const version of [0, 1, 2]) expect(toHex(fromHex(record(version)))).toBe(record(2).replaceAll(" ", ""));
+    expect(() => fromHex(record(3))).toThrow("Unable to deserialize data.");
+  });
+
+  test.each([
+    ["HKDF", "deriveKey", "04 04 14"],
+    ["PBKDF2", "deriveBits", "05 04 15"],
+  ])("a CryptoKey for %s is read", (name, usage, hex) => {
+    const key = fromHex(`0e000000 21 19000000 0e000000 02000000 00000000 01000000 ${hex} 02000000 0707`);
+    expect([key.algorithm, key.extractable, key.usages]).toEqual([{ name }, false, [usage]]);
+  });
+
+  test.each([
+    [1, "", false, undefined],
+    [2, "00000000 01 0000000000001440", true, undefined],
+    [3, "00000000 01 0000000000001440 05000000 6e2e747874", true, "n.txt"],
+  ])("version %d of the record of a Blob is read", async (version, end, isFile, name) => {
+    const it = fromHex(`0e000000 fe 0${version} 0000000000000000 03000000 612f62 01 01 02000000 6162 ${end}`);
+    expect([await it.text(), it.type, it instanceof File, it.name]).toEqual(["ab", "a/b", isFile, name]);
+  });
+
+  test("no other tag is read", () => {
+    const written = new Set([...table.map(([, hex]) => parseInt(hex.slice(0, 2), 16)), 0x21, 0xfd]);
+    expect([...written].sort((a, b) => a - b)).toEqual([
+      1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 16, 17, 18, 21, 22, 24, 25, 26, 27, 28, 29, 30, 33, 47, 48, 51, 54, 55, 252,
+      253, 254,
+    ]);
+    for (let tag = 0; tag < 256; tag++) {
+      if (written.has(tag)) continue;
+      for (const rest of [0, 1, 255]) {
+        const bytes = Buffer.concat([Buffer.from([14, 0, 0, 0, tag]), Buffer.alloc(64, rest)]);
+        expect(() => deserialize(bytes)).toThrow("Unable to deserialize data.");
+      }
+    }
+    expect(() => fromHex("0e000000 16 0d 0000000000000000 0000000000000000 15 0000000000000000")).toThrow();
+    expect(() => fromHex("0e000000 37 07 01000000 00000000 00000000 01000000 01000000")).toThrow();
   });
 
   test.each([255, 256, 65536])("references among %d strings and objects", count => {

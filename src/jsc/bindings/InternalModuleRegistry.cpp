@@ -4,6 +4,7 @@
 #include <JavaScriptCore/JSFunction.h>
 #include <JavaScriptCore/LazyProperty.h>
 #include <JavaScriptCore/LazyPropertyInlines.h>
+#include <JavaScriptCore/ModuleThreads.h>
 #include <JavaScriptCore/VMTrapsInlines.h>
 #include <JavaScriptCore/JSModuleLoader.h>
 #include <JavaScriptCore/Debugger.h>
@@ -195,6 +196,8 @@ static void throwModuleTextRemovedError(JSC::JSGlobalObject*, uint32_t id);
 
 static NEVER_INLINE JSC::JSValue generateInternalModuleFromText(JSC::JSGlobalObject* globalObject, JSC::VM& vm, uint32_t id)
 {
+    // Parsing takes long.
+    SuspendLocksScope suspendLocks;
     auto throwScope = DECLARE_THROW_SCOPE(vm);
     const auto& m = internalModuleRecord(id);
     if (!m.codeLength) [[unlikely]] {
@@ -386,8 +389,13 @@ JSValue InternalModuleRegistry::requireId(JSGlobalObject* globalObject, VM& vm, 
 
     auto value = internalField(id).get();
     if (!value || value.isUndefined()) {
+        ModuleClaim claim { vm, &internalField(id) };
+        RETURN_IF_EXCEPTION(throwScope, {});
+        if (JSValue loaded = internalField(id).get(); loaded != value)
+            return loaded;
         value = createInternalModuleById(globalObject, vm, id);
         RETURN_IF_EXCEPTION(throwScope, {});
+        publicationFence();
         internalField(id).set(vm, this, value);
         if (vm.hasCompiledCode()) [[unlikely]]
             JSC::AOT::hostDidLoadBuiltinModule(globalObject, id, value);
@@ -473,8 +481,13 @@ JSC_DEFINE_HOST_FUNCTION(InternalModuleRegistry::jsCreateInternalModuleById, (JS
     RETURN_IF_EXCEPTION(throwScope, {});
 
     auto registry = uncheckedDowncast<Zig::GlobalObject>(lexicalGlobalObject)->internalModuleRegistry();
+    ModuleClaim claim { vm, &registry->internalField(static_cast<Field>(id)) };
+    RETURN_IF_EXCEPTION(throwScope, {});
+    if (JSValue loaded = registry->internalField(static_cast<Field>(id)).get(); threadsEnabled() && !loaded.isUndefined())
+        return JSValue::encode(loaded);
     auto mod = registry->createInternalModuleById(lexicalGlobalObject, vm, static_cast<Field>(id));
     RETURN_IF_EXCEPTION(throwScope, {});
+    publicationFence();
     registry->internalField(static_cast<Field>(id)).set(vm, registry, mod);
     return JSValue::encode(mod);
 }

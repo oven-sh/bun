@@ -31,6 +31,7 @@
 #include <JavaScriptCore/ObjectConstructor.h>
 #include <JavaScriptCore/PropertyNameArray.h>
 #include <JavaScriptCore/SymbolTable.h>
+#include <JavaScriptCore/ThreadAPI.h>
 #include <wtf/Scope.h>
 #include <JavaScriptCore/WeakGCMapInlines.h>
 #include <wtf/text/StringBuilder.h>
@@ -76,8 +77,11 @@ JSModuleGraph* moduleGraphForFunction(JSObject* function)
 static ModuleGraphState& moduleGraphState(Zig::GlobalObject* globalObject)
 {
     auto& state = globalObject->m_moduleGraphs;
-    if (!state)
-        state = makeUnique<ModuleGraphState>(globalObject->vm());
+    if (!state) {
+        auto created = makeUnique<ModuleGraphState>(globalObject->vm());
+        publicationFence();
+        state = WTF::move(created);
+    }
     return *state;
 }
 
@@ -431,7 +435,7 @@ JSValue asyncContextWithoutModuleGraphs(Zig::GlobalObject* globalObject, JSValue
 void noteEnteredFromEventLoop(Zig::GlobalObject* globalObject, JSValue asyncContext)
 {
     VM& vm = globalObject->vm();
-    if (vm.entryScope || !globalObject->m_moduleGraphs)
+    if (vm.entryScope || !globalObject->m_moduleGraphs || vm.isThreadVM())
         return;
     auto& entered = globalObject->m_moduleGraphs->enteredFromEventLoop;
     if (asyncContext.isObject())
@@ -443,7 +447,7 @@ void noteEnteredFromEventLoop(Zig::GlobalObject* globalObject, JSValue asyncCont
 JSValue moduleGraphAsyncContextAtEventLoop(Zig::GlobalObject* globalObject)
 {
     auto* state = globalObject->m_moduleGraphs.get();
-    return state && state->enteredFromEventLoop ? state->enteredFromEventLoop.get() : jsUndefined();
+    return state && !globalObject->vm().isThreadVM() && state->enteredFromEventLoop ? state->enteredFromEventLoop.get() : jsUndefined();
 }
 
 // Makes `graph`'s context current; null: the realm's own, out of whatever graph's context is
@@ -470,7 +474,7 @@ extern "C" uint32_t Bun__VirtualMachine__replaceEnteredContext(void* bunVM, uint
 ErrorHandlerContextScope::ErrorHandlerContextScope(Zig::GlobalObject* globalObject, JSModuleGraph* owner)
     : m_globalObject(globalObject)
     , m_previous(globalObject->asyncContextData()->getInternalField(0))
-    , m_previousEntered(Bun__VirtualMachine__replaceEnteredContext(globalObject->bunVM(), (owner ? owner->context() : *globalObject->scriptExecutionContext()).identifier()))
+    , m_previousEntered(Bun__VirtualMachine__replaceEnteredContext(globalObject->bunVM(), (owner && !globalObject->vm().isThreadVM() ? owner->context() : *globalObject->scriptExecutionContext()).identifier()))
 {
     makeContextCurrent(globalObject, owner);
 }
@@ -646,6 +650,7 @@ void JSModuleGraph::keepModuleExecutable(VM& vm, ModuleProgramExecutable* execut
 // returned promise (the caller turns a throw into one), never a synchronous throw.
 __attribute__((minsize)) JSPromise* JSModuleGraph::import(Zig::GlobalObject* globalObject, JSValue specifierValue, bool mayBecomeMain)
 {
+    ModuleLocker moduleLocker;
     VM& vm = globalObject->vm();
     auto scope = DECLARE_THROW_SCOPE(vm);
     // Called by what a disposed graph had queued (on a graph it made, or still holds): like
@@ -672,6 +677,14 @@ __attribute__((minsize)) JSPromise* JSModuleGraph::import(Zig::GlobalObject* glo
     if (becomesMain)
         m_mainPath.set(vm, this, jsString(vm, key.string()));
     // JSModuleLoader::requestImportModule() after its resolve, which would ask about the key.
+    if (vm.isThreadVM()) [[unlikely]] {
+        JSPromise* imported = loader->requestImportModuleForKey(globalObject, key, referrer, nullptr, nullptr, /* deferred */ false, /* referrerAsyncOrder */ -1);
+        RETURN_IF_EXCEPTION(scope, nullptr);
+        // The loader's promise counts as handled.
+        JSPromise* result = JSPromise::create(vm, globalObject->promiseStructure());
+        result->pipeFrom(vm, imported);
+        return result;
+    }
     JSPromise* loaded = loader->loadModule(globalObject, key, nullptr, nullptr, { ModuleLoadFlag::Evaluate, ModuleLoadFlag::Dynamic });
     if (scope.exception()) [[unlikely]] {
         if (becomesMain)
@@ -713,6 +726,7 @@ void JSModuleGraph::clearRequireCache(Zig::GlobalObject* globalObject)
 
 JSModuleGraph* testFileModuleGraph(Zig::GlobalObject* globalObject)
 {
+    ModuleLocker moduleLocker;
     return globalObject->hasModuleGraphs() ? globalObject->m_moduleGraphs->testFile.get() : nullptr;
 }
 
@@ -730,6 +744,7 @@ JSMap* testFileRequireMap(Zig::GlobalObject* globalObject)
 // Returns the ID of the context to run the file's callbacks in.
 extern "C" uint32_t Bun__TestFile__enterModuleGraph(Zig::GlobalObject* globalObject)
 {
+    ModuleLocker moduleLocker;
     VM& vm = globalObject->vm();
     auto scope = DECLARE_TOP_EXCEPTION_SCOPE(vm);
     unsigned overlayShape = 0;
@@ -748,6 +763,8 @@ extern "C" uint32_t Bun__TestFile__enterModuleGraph(Zig::GlobalObject* globalObj
 
 extern "C" __attribute__((minsize)) void Bun__TestFile__leaveModuleGraph(Zig::GlobalObject* globalObject)
 {
+    ModuleLocker moduleLocker;
+    EngineLocker codeLocker { EngineLock::Code };
     VM& vm = globalObject->vm();
     auto& state = moduleGraphState(globalObject);
     auto scope = DECLARE_TOP_EXCEPTION_SCOPE(vm);
@@ -846,6 +863,8 @@ JSC_DEFINE_HOST_FUNCTION(jsModuleGraphPrototypeFunction_dispose, (JSGlobalObject
     auto scope = DECLARE_THROW_SCOPE(vm);
     JSModuleGraph* graph = thisModuleGraph(globalObject, scope, callFrame->thisValue(), "dispose"_s);
     RETURN_IF_EXCEPTION(scope, {});
+    if (globalObject->vm().isThreadVM()) [[unlikely]]
+        return JSValue::encode(throwConcurrentAccessError(globalObject, scope, "Only the main thread can dispose a ModuleGraph"_s));
     graph->dispose(defaultGlobalObject(globalObject));
     RETURN_IF_EXCEPTION(scope, {});
     return JSValue::encode(jsUndefined());
@@ -954,6 +973,8 @@ JSC_HOST_CALL_ATTRIBUTES EncodedJSValue JSModuleGraphConstructor::construct(JSGl
     VM& vm = globalObject->vm();
     auto scope = DECLARE_THROW_SCOPE(vm);
 
+    if (globalObject->vm().isThreadVM()) [[unlikely]]
+        return JSValue::encode(throwConcurrentAccessError(globalObject, scope, "Only the main thread can create a ModuleGraph"_s));
     JSObject* globals = nullptr;
     JSObject* onError = nullptr;
     JSValue optionsValue = callFrame->argument(0);

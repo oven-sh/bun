@@ -3743,6 +3743,7 @@ export class Method extends Signature {
     this.invalidThis = options.invalidThis ?? "throw";
     this.standInForThis = options.standInForThis === undefined ? undefined : memberRustName(options.standInForThis);
     this.threads = checkedThreads(options.threads, "forwarded");
+    assert(this.threads !== "forwarded" || this.args.length === 0, `${name}: a "forwarded" method takes no arguments`);
     this.enumerable = options.enumerable;
     this.privateSymbol = options.privateSymbol;
     assert(!(this.privateSymbol && wellKnownSymbol(name)), `${name}: an @@ key has no privateSymbol`);
@@ -4422,7 +4423,7 @@ export class ClassType extends NamedType {
     return this.refCounted;
   }
   get tryConvertThrows(): boolean {
-    return false;
+    return this.threads === "owner" || this.threads === "claimed";
   }
   get nullRepresentation() {
     return "pointer" as const;

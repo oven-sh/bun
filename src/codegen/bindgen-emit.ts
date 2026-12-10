@@ -1089,7 +1089,11 @@ class JS${name}${type.final ? " final" : ""} : public ${base} {
 public:
     using Base = ${base};
     static constexpr unsigned classIndex = ${type.classIndex};
-    static constexpr auto threads = Bun::Bindgen::Threads::${{ owner: "Owner", locked: "Locked", claimed: "Locked", any: "Any" }[type.threads]};
+    static constexpr auto threads = Bun::Bindgen::Threads::${{ owner: "Owner", locked: "Locked", claimed: "Claimed", any: "Any" }[type.threads]};${
+      type.threads === "claimed"
+        ? "\n    // `owned_form` in src/jsc/bindgen/threads.rs.\n    JSC::JSValue ownedForm(bool claims);"
+        : ""
+    }
 ${
   type.callInstance
     ? `    static constexpr unsigned StructureFlags = Base::StructureFlags | JSC::OverridesGetCallData;
@@ -1210,7 +1214,17 @@ ${keepWithInstances}${refCounted ? `    static_assert(OBJECT_OFFSETOF(${cpp}, m_
 }
 `;
   if (!type.hasOwnStruct) return create;
-  return `${create}${type.threads === "claimed" ? `\nextern "C" Bun::Bindgen::OwnedForm ${symbolName(type, "ownedForm")};\n` : ""}${
+  return `${create}${
+    type.threads === "claimed"
+      ? `
+extern "C" JSC::EncodedJSValue ${symbolName(type, "ownedForm")}(void*, JSC::EncodedJSValue, bool);
+JSC::JSValue ${cpp}::ownedForm(bool claims)
+{
+    return JSC::JSValue::decode(${symbolName(type, "ownedForm")}(m_wrapped, JSC::JSValue::encode(this), claims));
+}
+`
+      : ""
+  }${
     type.structForCppSubclass
       ? `
 extern "C" void ${symbolName(type, "initializePayload")}(JSC::JSGlobalObject*, void* payload);
@@ -1309,11 +1323,7 @@ function cppEnterReceiver(
   const unless = (condition: string) => `    if (${condition}) [[unlikely]]\n        ${refuse}\n`;
   const lock = "    JSC::CellLocker threadLocker { thisObject };\n";
   if (type.threads === "claimed") {
-    if (threads === "forwarded")
-      refuse = "RELEASE_AND_RETURN(scope, Bun::Bindgen::forwardToOwningThread(globalObject, thisObject, callFrame));";
-    return (
-      lock + unless(`!Bun::Bindgen::useClaimable(thisObject, ${symbolName(type, "ownedForm")}, ${threads === "owner"})`)
-    );
+    return lock + unless(`!Bun::Bindgen::useClaimable(thisObject, ${threads === "owner"})`);
   }
   assert(threads !== "forwarded", `${type.name}: only a "claimed" class has "forwarded" members`);
   if (threads === "owner")
@@ -1337,6 +1347,12 @@ function cppMethod(type: ClassType, declared: FunctionDefinition): string {
       })
     : declared;
   const { standInForThis, receiver, threads } = fn.signatures[0] as Method;
+  const onAnotherThread =
+    threads === "forwarded"
+      ? `RELEASE_AND_RETURN(scope, Bun::Bindgen::forwardToOwningThread(globalObject, thisObject, ${host}));`
+      : fn.name === "@@inspectCustom"
+        ? "return JSC::JSValue::encode(thisObject);"
+        : undefined;
   const leadingTypes = isStaticFunction(fn)
     ? []
     : receiver === "value"
@@ -1369,7 +1385,7 @@ ${standIn ? `    if (!thisObject) [[unlikely]]\n        thisObject = ${standIn}(
                 ? `return WebCore::throwThisTypeError(*globalObject, scope, ${asciiLiteral(type.name)}, ${asciiLiteral(fn.name)});`
                 : `RELEASE_AND_RETURN(scope, Bun::throwInvalidThisCallError(globalObject, callFrame, ${asciiLiteral(type.name)}));`
         }
-${cppEnterReceiver(type, threads)}${throughCaller ? "    auto allArguments = Bun::Bindgen::variadicArguments(callFrame, 0);\n" : ""}`,
+${cppEnterReceiver(type, threads, onAnotherThread)}${throughCaller ? "    auto allArguments = Bun::Bindgen::variadicArguments(callFrame, 0);\n" : ""}`,
   "",
   throughCaller ? ["JSC::JSValue::encode(callFrame->jsCallee())", toExtern("allArguments")] : [],
 )}
@@ -2272,7 +2288,8 @@ function rustTakeArguments(args: readonly { name: string; type: Type }[], scope:
       // The parameter outlives the call's lifetime, which the compiler cannot see.
       if (arg.type.borrowsExtern && !isPassedByPointer(arg.type))
         return [`let ${name} = &raw const ${name};\nlet ${name} = ${arg.type.rustFromExtern(`(*${name})`, scope)};\n`];
-      const converted = arg.type.rustFromExtern(isPassedByPointer(arg.type) ? `${name}.read()` : name, scope);
+      const pointee = arg.type.borrowsExtern && arg.type.passesValue ? `(*${name})` : `${name}.read()`;
+      const converted = arg.type.rustFromExtern(isPassedByPointer(arg.type) ? pointee : name, scope);
       if (arg.type.rustFromExternThrows)
         return [
           `let ${name} = match ${converted} {\n    Ok(value) => value,\n    Err(error) => return error.into_host_fn_return(cx),\n};\n`,

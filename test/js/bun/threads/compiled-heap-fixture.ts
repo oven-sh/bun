@@ -1,0 +1,302 @@
+import { edenGC, fullGC, releaseWeakRefs } from "bun:jsc";
+
+const numberOfThreads = 4;
+// Not a constant, so that no recursion is folded or unrolled.
+const depth = 57 + process.argv.length;
+
+function onThreads(body: (index: number) => number) {
+  return Array.from({ length: numberOfThreads }, (_, index) => new Thread(body, index)).map(thread => thread.join());
+}
+
+function outcomeOf(thread: Thread<unknown>): unknown {
+  try {
+    return thread.join();
+  } catch (error) {
+    return error;
+  }
+}
+
+function nameOf(error: unknown) {
+  return error instanceof Error ? error.name : error;
+}
+
+class Steps {
+  #step = new Int32Array(new SharedArrayBuffer(4));
+  goTo(step: number) {
+    Atomics.store(this.#step, 0, step);
+    Atomics.notify(this.#step, 0);
+  }
+  waitFor(step: number) {
+    while (Atomics.load(this.#step, 0) < step) Atomics.wait(this.#step, 0, step - 1);
+  }
+}
+
+class Tree {
+  constructor(
+    public left: Tree | null,
+    public right: Tree | null,
+  ) {}
+}
+
+function makeTree(height: number): Tree {
+  return height === 0 ? new Tree(null, null) : new Tree(makeTree(height - 1), makeTree(height - 1));
+}
+
+function makeRing() {
+  const ring = new Tree(null, null);
+  ring.left = ring.right = ring;
+  return ring;
+}
+
+function sizeOf(tree: Tree): number {
+  const left = tree.left;
+  return left === null ? 1 : (1 + sizeOf(left) + sizeOf(tree.right!)) | 0;
+}
+
+class Leaf {
+  size(): number {
+    return 1;
+  }
+  get weight(): number {
+    return 1;
+  }
+}
+
+class Fork extends Leaf {
+  isCut = depth < 0;
+  constructor(public child: Leaf) {
+    super();
+  }
+  override size(): number {
+    return this.isCut ? 0 : (this.child.size() + this.child.size()) | 0;
+  }
+  override get weight(): number {
+    return (this.child.weight + this.child.weight) | 0;
+  }
+}
+
+function fibonacci(n: number): number {
+  return n < 2 ? n : (fibonacci((n - 1) | 0) + fibonacci((n - 2) | 0)) | 0;
+}
+
+function ping(tree: Tree): number {
+  const left = tree.left;
+  return left === null ? sizeOf(tree) + 1 : pong(left);
+}
+
+function pong(tree: Tree): number {
+  const right = tree.right;
+  return right === null ? sizeOf(tree) + 2 : ping(right);
+}
+
+// The function neither loops nor allocates, and takes years.
+function makeRecursion(name: string): () => number {
+  let tree = new Tree(null, null);
+  let fork = new Leaf();
+  let closure = () => 1;
+  for (let i = 0; i < depth; i++) {
+    const inner = closure;
+    closure = () => (inner() + inner()) | 0;
+    tree = new Tree(tree, tree);
+    fork = new Fork(fork);
+  }
+  switch (name) {
+    case "numbers":
+      return () => fibonacci((depth * 2) | 0);
+    case "fields":
+      return () => sizeOf(tree);
+    case "methods":
+      return () => fork.size();
+    case "getters":
+      return () => fork.weight;
+    case "closures":
+      return closure;
+    default:
+      return () => ping(makeRing());
+  }
+}
+
+function collectsGarbage() {
+  const references = Array.from({ length: 100 }, () => new WeakRef({}));
+  releaseWeakRefs();
+  fullGC();
+  return references.some(reference => !reference.deref());
+}
+
+function stopRecursion(name: string) {
+  const recurse = makeRecursion(name);
+  const views = Array.from({ length: 3 }, () => new Uint8Array(new ArrayBuffer(8)));
+  const steps = new Steps();
+  new Thread(() => {
+    steps.goTo(1);
+    return [recurse(), views.map(view => view.length)];
+  });
+  steps.waitFor(1);
+  // Both have to stop the thread.
+  return views.map(view => view.buffer.transfer() && collectsGarbage());
+}
+
+function overflowStack() {
+  const fork = new Fork(new Leaf());
+  fork.child = fork;
+  const recursions = [() => fibonacci(depth << 24), () => sizeOf(makeRing()), () => fork.size(), () => fork.weight];
+  return recursions.map(recurse => nameOf(outcomeOf(new Thread(recurse))));
+}
+
+class Box {
+  text: string;
+  constructor(public value: number) {
+    this.text = "box " + value;
+  }
+}
+
+function countDamaged(box: Box, value: number) {
+  return box.value === value && box.text === "box " + value ? 0 : 1;
+}
+
+let variable0: Box, variable1: Box, variable2: Box, variable3: Box;
+
+function storeYoungCells() {
+  const holders = Array.from({ length: numberOfThreads }, () => {
+    let captured = new Box(0);
+    return { box: new Box(0), set: (box: Box) => void (captured = box), get: () => captured };
+  });
+  // What is stored in a long array is logged. A short one is remembered.
+  const long = Array.from({ length: 2048 }, () => new Box(0));
+  const short = long.slice(0, numberOfThreads);
+  fullGC();
+  return onThreads(index => {
+    const holder = holders[index];
+    let damaged = 0;
+    for (let round = 1; round <= 12; round++) {
+      holder.box = new Box(round);
+      holder.set(new Box(round));
+      short[index] = new Box(round);
+      if (index === 0) variable0 = new Box(round);
+      if (index === 1) variable1 = new Box(round);
+      if (index === 2) variable2 = new Box(round);
+      if (index === 3) variable3 = new Box(round);
+      for (let i = index; i < long.length; i += numberOfThreads) long[i] = new Box(round);
+
+      edenGC();
+      for (const box of Array.from({ length: 2000 }, () => new Box(-1))) damaged += countDamaged(box, -1);
+
+      const variable = [variable0, variable1, variable2, variable3][index];
+      for (const box of [holder.box, holder.get(), short[index], variable]) damaged += countDamaged(box, round);
+      for (let i = index; i < long.length; i += numberOfThreads) damaged += countDamaged(long[i], round);
+    }
+    return damaged;
+  });
+}
+
+function holdCellsInFrames() {
+  const mailbox = { tree: makeTree(8) };
+  return onThreads(index => {
+    let damaged = 0;
+    for (let round = 0; round < 100; round++) {
+      const { left, right } = mailbox.tree;
+      mailbox.tree = makeTree(8);
+      if (round % 25 === index) (round < 50 ? edenGC : fullGC)();
+      for (let i = 0; i < 5; i++) if (sizeOf(new Tree(left, right)) !== 511) damaged++;
+    }
+    return damaged;
+  });
+}
+
+class Link {
+  a = depth + 0.5;
+  b = depth + 1.5;
+  c = depth + 2.5;
+  d = depth + 2.5;
+  e = depth + 1.5;
+  f = depth + 0.5;
+  constructor(public next: Link | null) {}
+}
+
+// A cage of 64 MB holds about 530,000.
+const linksInMostOfCage = 320_000;
+
+function fillAndLetGo(count: number) {
+  // Many short chains, of which no register or frame holds more than a few.
+  const chains = new Array<Link | null>(1000).fill(null);
+  try {
+    for (let i = 0; i < count; i++) chains[i % 1000] = new Link(chains[i % 1000]);
+    let found = 0;
+    for (const chain of chains) {
+      for (let link = chain; link; link = link.next) if (link.a + link.b + link.c === link.d + link.e + link.f) found++;
+    }
+    return found;
+  } finally {
+    for (let i = 0; i < 1000; i++) chains[i] = null;
+  }
+}
+
+function fillOnThreads(count: number) {
+  const steps = new Steps();
+  const body = () => {
+    steps.waitFor(1);
+    try {
+      return fillAndLetGo(count);
+    } catch (error) {
+      return error;
+    }
+  };
+  const threads = Array.from({ length: numberOfThreads }, () => new Thread(body));
+  const outcomes: unknown[] = threads.slice();
+  steps.goTo(1);
+  for (let i = 0; i < numberOfThreads; i++) outcomes[i] = outcomeOf(threads[i]);
+  return outcomes;
+}
+
+function fillCageTogether() {
+  // Any thread that allocates while the cage is full may get the error, so this one has done all that before.
+  fillOnThreads(1);
+  return [...fillOnThreads(Infinity).map(nameOf), fillAndLetGo(linksInMostOfCage)];
+}
+
+function fillCageInTurns() {
+  const steps = new Steps();
+  const thread = new Thread(() => {
+    const first = fillAndLetGo(linksInMostOfCage);
+    steps.goTo(1);
+    steps.waitFor(2);
+    return [first, fillAndLetGo(linksInMostOfCage)];
+  });
+  steps.waitFor(1);
+  const own = fillAndLetGo(linksInMostOfCage);
+  steps.goTo(2);
+  return [own, ...thread.join()];
+}
+
+function startAsManyThreadsAsFit() {
+  const steps = new Steps();
+  const threads: Thread<number>[] = [];
+  try {
+    for (;;) threads.push(new Thread(() => (steps.waitFor(1), sizeOf(makeTree(2)))));
+  } catch (error) {
+    steps.goTo(1);
+    return [nameOf(error), ...new Set(threads.map(outcomeOf)), collectsGarbage()];
+  }
+}
+
+function run() {
+  switch (process.argv[2]) {
+    case "stop":
+      return stopRecursion(process.argv[3]);
+    case "overflow":
+      return overflowStack();
+    case "young cells in old ones":
+      return storeYoungCells();
+    case "cells of other threads in frames":
+      return holdCellsInFrames();
+    case "all fill the cage":
+      return fillCageTogether();
+    case "garbage of a blocked thread":
+      return fillCageInTurns();
+    case "as many threads as fit":
+      return startAsManyThreadsAsFit();
+  }
+}
+
+console.log(JSON.stringify(run()));
+process.exit(0);

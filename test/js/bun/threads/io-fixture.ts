@@ -131,6 +131,19 @@ const scenarios: Record<string, () => unknown> = {
     return [...moved.subarray(0, 3)];
   },
 
+  "path changes after it is validated"() {
+    fs.writeFileSync("a", "truncated");
+    fs.writeFileSync("ab", "whole");
+    const path = Buffer.from("ab");
+    const options = {
+      get encoding() {
+        new Thread(() => (path[1] = 0)).join();
+        return "utf8" as const;
+      },
+    };
+    return fs.readFileSync(path, options);
+  },
+
   "readSync into WebAssembly memory"() {
     fs.writeFileSync("file", "abc");
     const bytes = new Uint8Array(new WebAssembly.Memory({ initial: 1 }).buffer);
@@ -193,6 +206,12 @@ const scenarios: Record<string, () => unknown> = {
       const post = async (n: number) => (await fetch(url, { method: "POST", body: `${i}${n}` })).text();
       return (await Promise.all(range(3).map(n => here(post(n))))).join();
     });
+  },
+
+  async "location of another thread's server"() {
+    using server = serve(() => new Response());
+    const location = () => `${server.url} ${server.hostname} ${server.port}`;
+    return (await onThreads(location)).map(seen => seen.replaceAll(`${server.port}`, "PORT"));
   },
 
   async "a server on each thread, over shared state"() {
@@ -362,6 +381,71 @@ const scenarios: Record<string, () => unknown> = {
     delete process.env.http_proxy;
     results.push(await both());
     return results;
+  },
+
+  async "settings that a joined thread has changed"() {
+    using proxy = serve(() => new Response("proxied"));
+    using origin = serve(() => new Response("direct"));
+    const url = proxy.url.href;
+    new Thread(() => (process.env.http_proxy = url)).join();
+    return await get(origin.url.href);
+  },
+
+  "error in the handler of a thread's server": () =>
+    onThread(async () => {
+      const handle = ({ url }: Request) => {
+        if (url.endsWith("throw")) throw new Error("not handled");
+        return new Response("still serving");
+      };
+      using server = serve(handle, { development: false });
+      return [(await fetch(`${server.url}throw`)).status, await get(server.url.href)];
+    }),
+
+  async "TLS over a duplex of another thread"() {
+    const { Duplex } = require("node:stream");
+    const { promise: hello, resolve } = Promise.withResolvers();
+    const duplex = new Duplex({ read() {}, write: resolve });
+    const socket = require("node:tls").connect({ socket: duplex });
+    await hello;
+    const listeners: Function[] = duplex.listeners("data");
+    const emit = () => listeners.forEach(listener => listener(Buffer.from("x")));
+    const error = await onThread(emit).then(String, error => error.name);
+    socket.destroy();
+    return error;
+  },
+
+  async "process.send"() {
+    new Thread(() => {
+      const message = { connected: process.connected };
+      process.send!(message);
+      message.connected = false;
+    }).join();
+    process.send!("after join");
+    const { promise: sent, resolve } = Promise.withResolvers();
+    await onThread(() => process.send!("with callback", resolve));
+    const withHandle = await onThread(() => process.send!("", {} as any)).catch(error => error.name);
+    const connected = new Thread(() => (process.send!("last"), process.disconnect!(), process.connected)).join();
+    return [await sent, withHandle, connected, process.connected];
+  },
+
+  "process.send is the last thing that the process does"() {
+    new Thread(() => setImmediate(() => process.send!("last")));
+  },
+
+  async "Redis"() {
+    // The first thread that asks for it makes it, and a later one reuses that native thread.
+    const results = [await onThread(() => Bun.redis.echo("first")), await onThread(() => Bun.redis.echo("second"))];
+    const { redis } = Bun;
+    results.push(await redis.echo("main"), ...(await onThreads(i => here(redis.echo(`${i}`)))));
+
+    let connections = 0;
+    const client = await onThread(async () => {
+      const client = new Bun.RedisClient();
+      client.onconnect = () => connections++;
+      await client.echo("left open");
+      return client;
+    });
+    return [results.join(), connections, await Promise.try(() => client.echo("")).catch(error => error.name)];
   },
 
   async "CSRF secret"() {

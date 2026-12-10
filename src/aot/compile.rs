@@ -27,6 +27,7 @@ mod summary;
 pub mod testing;
 #[cfg(test)]
 mod tests;
+mod thread_use;
 
 #[cfg(test)]
 pub(crate) use self::lower_stage::collect_file_inputs;
@@ -39,6 +40,7 @@ use self::load_stage::AssetReads;
 use self::module_list::ListedModules;
 use self::program_reach::LeftOutCode;
 use self::runtime_reach::KnownRegions;
+use self::thread_use::ThreadUse;
 use crate::builtins::{BuiltinNames, Platforms, RuntimeFunction, table};
 use crate::diagnostic_codes::Code;
 use crate::diagnostics::{Diagnostic, Diagnostics, InternalError, LoadMessages, ProgramView};
@@ -181,8 +183,7 @@ pub(crate) struct Build<'a> {
     refused_guessed_files: Vec<(FileId, Vec<u8>)>,
     pub(crate) started_workers: StartedWorkers,
     pub(crate) stays_in_compiled_files: bool,
-    /// The program can start a `Thread`. Known once the application is loaded.
-    uses_js_threads: bool,
+    thread_use: ThreadUse,
     keeps_library_code_without_names: bool,
     hands_code_over_beside_program: bool,
 }
@@ -414,7 +415,9 @@ pub fn compile(
     let caches = ThreadCaches::default();
     let mut build = Build::new(options, provider, &caches, engine_options.limit_values());
     build.hands_code_over_beside_program = options.aot.ir_output_path.is_none();
-    build.uses_js_threads = engine_options.admits_js_threads();
+    if engine_options.admits_js_threads() {
+        build.thread_use = ThreadUse::AskedFor;
+    }
     let output = match build.run_front_end() {
         Ok(output) => output,
         Err(stage) => return Err(build.finish::<()>(Err(stage), log).unwrap_err()),
@@ -431,7 +434,7 @@ pub fn compile(
     if build.stays_in_compiled_files {
         engine_options.refuse_code_outside_image();
     }
-    if build.uses_js_threads {
+    if build.uses_js_threads() {
         engine_options.admit_js_threads();
     }
     engine_options.limit_threads(build.threads_of_engine(&bytes));
@@ -526,10 +529,14 @@ impl<'a> Build<'a> {
             refused_guessed_files: Vec::new(),
             started_workers: StartedWorkers::default(),
             stays_in_compiled_files: false,
-            uses_js_threads: false,
+            thread_use: ThreadUse::None,
             keeps_library_code_without_names: false,
             hands_code_over_beside_program: false,
         }
+    }
+
+    fn uses_js_threads(&self) -> bool {
+        self.thread_use != ThreadUse::None
     }
 
     fn run_front_end(&mut self) -> Result<FrontEndOutput, Stage> {

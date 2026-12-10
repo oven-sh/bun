@@ -919,7 +919,7 @@ pub(crate) fn pbkdf2_sync(
         return Err(global_this.throw_out_of_memory());
     };
 
-    let derived = bun_core::js_threads::blocking_on([password, salt], |[password, salt]| {
+    let derived = bun_jsc::js_threads::blocking_on([password, salt], |[password, salt]| {
         data.run(password, salt, output.slice_mut())
     });
     if !derived {
@@ -1013,7 +1013,7 @@ pub(crate) fn scrypt_sync(
     let global = unsafe { heap.global() };
     let ctx = Scrypt::new(global, keylen, options)?;
     let (buf, bytes) = ArrayBuffer::alloc::<{ JSType::ArrayBuffer }>(global, ctx.keylen)?;
-    let error = bun_core::js_threads::blocking_on([password, salt], |[password, salt]| {
+    let error = bun_jsc::js_threads::blocking_on([password, salt], |[password, salt]| {
         ctx.run_task_impl(password, salt, bytes)
     });
     if error.is_some() {
@@ -1200,7 +1200,7 @@ pub(crate) fn argon2_sync<'a>(
 ) -> bindgen::Result<'a, JsLocal<'a, BufferSource>> {
     let inputs = [message, nonce, secret, associated_data];
     let (output, failed) =
-        bun_core::js_threads::blocking_on(inputs, |[message, nonce, secret, associated_data]| {
+        bun_jsc::js_threads::blocking_on(inputs, |[message, nonce, secret, associated_data]| {
             let mut ctx = Argon2::new(
                 message,
                 nonce,

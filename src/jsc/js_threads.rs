@@ -1,5 +1,6 @@
 //! Shared-memory threads (`new Thread(fn)`). `docs/Threads.md` in JavaScriptCore has the rules.
 
+use core::ffi::c_void;
 use core::marker::PhantomData;
 use core::ptr::NonNull;
 use core::sync::atomic::AtomicU8;
@@ -20,6 +21,7 @@ unsafe extern "C" {
     safe fn Bun__JSThreads__areEnabled() -> bool;
     safe fn Bun__JSThreads__enterBlocking() -> u64;
     safe fn Bun__JSThreads__leaveBlocking(token: u64);
+    fn Bun__JSThreads__runBlocking(function: *mut c_void, call: unsafe extern "C" fn(*mut c_void));
     safe fn Bun__JSThreads__lockCell(value: JSValue, shared: bool) -> Option<NonNull<AtomicU8>>;
     safe fn Bun__JSThreads__lockWord(word: &AtomicU8);
     fn Bun__JSThreads__unlockWord(word: NonNull<AtomicU8>);
@@ -42,6 +44,55 @@ pub(crate) fn did_initialize_engine() {
 // HOST_EXPORT(Bun__JSThreads__areRequested, c)
 pub fn are_requested() -> bool {
     bun_core::js_threads::is_requested()
+}
+
+/// Calls `f` as if inside a [`Blocking`], which has to copy the stack. It does not keep `errno`.
+#[inline]
+pub fn blocking<R>(f: impl FnOnce() -> R) -> R {
+    #[inline(never)]
+    fn run(mut function: &mut dyn FnMut()) {
+        unsafe extern "C" fn call(function: *mut c_void) {
+            // SAFETY: it is the argument below.
+            unsafe { (*function.cast::<&mut dyn FnMut()>())() };
+        }
+        // SAFETY: C++ calls it on this thread before it returns.
+        unsafe { Bun__JSThreads__runBlocking((&raw mut function).cast(), call) };
+    }
+
+    if !enabled() {
+        return f();
+    }
+    let (mut f, mut result) = (Some(f), None);
+    run(&mut || result = f.take().map(|f| f()));
+    result.expect("it is called once")
+}
+
+/// [`blocking`] for work on bytes that are borrowed from JavaScript. Another thread can detach them
+/// meanwhile, so with threads `f` gets copies, and `inputs` must not be used afterwards. Without
+/// memory for the copies, the other threads wait instead.
+#[inline]
+pub fn blocking_on<const N: usize, R>(inputs: [&[u8]; N], f: impl FnOnce([&[u8]; N]) -> R) -> R {
+    #[cold]
+    fn try_concat(inputs: &[&[u8]]) -> Option<Vec<u8>> {
+        let mut all = Vec::new();
+        all.try_reserve_exact(inputs.iter().map(|input| input.len()).sum())
+            .ok()?;
+        for input in inputs {
+            all.extend_from_slice(input);
+        }
+        Some(all)
+    }
+
+    let Some(copy) = enabled().then(|| try_concat(&inputs)).flatten() else {
+        return f(inputs);
+    };
+    let mut rest = copy.as_slice();
+    let inputs = inputs.map(|input| {
+        let part;
+        (part, rest) = rest.split_at(input.len());
+        part
+    });
+    blocking(|| f(inputs))
 }
 
 /// One of `JSC::ThreadLocks`, held. It is recursive, and it is let go while this thread runs

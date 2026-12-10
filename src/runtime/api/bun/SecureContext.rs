@@ -44,10 +44,6 @@ pub(crate) struct SecureContext {
     pub(crate) shared: bool,
 }
 
-// SAFETY: only `"owner"` members use the cells, except that `intern` reads the digest of a `shared`
-// one, which does not change. Any thread can make an `SSL` from an `SSL_CTX`.
-unsafe impl Sync for SecureContext {}
-
 /// Exposed via `bun:internal-for-testing` so churn tests can assert
 /// `SSL_CTX_new` was called O(1) times, not O(connections).
 pub(crate) fn live_count() -> f64 {
@@ -101,6 +97,10 @@ impl SecureContext {
         let Some(value) = options.get_truthy(global, "secureContext")? else {
             return Ok(None);
         };
+        value.refuse_if_of_another_thread(
+            global,
+            crate::generated_bindgen::secure_context::js_SecureContext::is_instance,
+        )?;
         match value.as_class_ref::<SecureContext>() {
             Some(context) => Ok(Some(context.ctx.clone())),
             None => Err(global.throw_invalid_argument_type_value(

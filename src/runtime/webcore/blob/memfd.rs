@@ -10,7 +10,7 @@ static MEMFD_COUNTER: AtomicUsize = AtomicUsize::new(0);
 
 pub(super) fn should_use(bytes: &[u8]) -> bool {
     // The kernel gives the address of a mapping that was unmapped to whatever asks next. With mimalloc, an address that held bytes goes only to who asks for bytes.
-    if cfg!(bun_malloc_domains) {
+    if cfg!(bun_hardened_malloc) {
         return false;
     }
     if !sys::can_use_memfd() {

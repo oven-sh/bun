@@ -32,9 +32,9 @@ pub type SizeType = u64;
 pub const MAX_SIZE: SizeType = (1u64 << 52) - 1;
 
 /// Behind the counts of an `Arc<[u8]>` the text, which input chooses, would lie among Rust's objects. With domains it has a block of its own.
-#[cfg(bun_malloc_domains)]
+#[cfg(bun_hardened_malloc)]
 type OwnedContentType = std::sync::Arc<Box<[u8]>>;
-#[cfg(not(bun_malloc_domains))]
+#[cfg(not(bun_hardened_malloc))]
 type OwnedContentType = std::sync::Arc<[u8]>;
 
 /// A Blob's `type` string with ownership encoded in the variant, so assigning
@@ -59,13 +59,13 @@ impl Default for BlobContentType {
 }
 
 impl BlobContentType {
-    #[cfg(bun_malloc_domains)]
+    #[cfg(bun_hardened_malloc)]
     #[inline]
     pub fn owned(text: impl Into<Box<[u8]>>) -> Self {
         Self::Owned(OwnedContentType::new(text.into()))
     }
 
-    #[cfg(not(bun_malloc_domains))]
+    #[cfg(not(bun_hardened_malloc))]
     #[inline]
     pub fn owned(text: impl Into<OwnedContentType>) -> Self {
         Self::Owned(text.into())

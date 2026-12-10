@@ -275,31 +275,31 @@ mod domains {
     }
 
     /// A block of the heap is never at an address where one of another domain was. `None` where there is no such domain.
-    #[cfg_attr(bun_malloc_domains, unsafe(no_mangle))]
+    #[cfg_attr(bun_hardened_malloc, unsafe(no_mangle))]
     pub extern "C" fn mi_heap_new_in_domain(domain: usize) -> Option<&'static Heap> {
         new(domain, false)
     }
 
     /// Like `mi_heap_new_in_domain`. Nor is it where a block of another heap or another size class was. Has no blocks
     /// that are aligned to more than 64 KiB, and cannot be destroyed.
-    #[cfg_attr(bun_malloc_domains, unsafe(no_mangle))]
+    #[cfg_attr(bun_hardened_malloc, unsafe(no_mangle))]
     pub extern "C" fn mi_heap_new_typed(domain: usize) -> Option<&'static Heap> {
         new(domain, true)
     }
 
     /// For a heap that lives as long as the process. Returns whether that makes it quicker to find.
-    #[cfg_attr(bun_malloc_domains, unsafe(no_mangle))]
+    #[cfg_attr(bun_hardened_malloc, unsafe(no_mangle))]
     pub extern "C" fn mi_heap_make_permanent(heap: &'static Heap) -> bool {
         heap.make_permanent()
     }
 
-    #[cfg_attr(bun_malloc_domains, unsafe(no_mangle))]
+    #[cfg_attr(bun_hardened_malloc, unsafe(no_mangle))]
     #[inline(never)]
     pub extern "C" fn mi_heap_zalloc(heap: &'static Heap, size: usize) -> *mut c_void {
         block::allocate::<true>(Some(heap), size, 1)
     }
 
-    #[cfg_attr(bun_malloc_domains, unsafe(export_name = "mi_heap_zalloc_aligned"))]
+    #[cfg_attr(bun_hardened_malloc, unsafe(export_name = "mi_heap_zalloc_aligned"))]
     pub extern "C" fn mi_heap_zalloc_aligned_for_c(
         heap: &'static Heap,
         size: usize,
@@ -310,13 +310,13 @@ mod domains {
 
     /// How many bytes a live block has from the address on, which need not be its start. 0 if no such block
     /// starts in the 16 MiB before.
-    #[cfg_attr(bun_malloc_domains, unsafe(no_mangle))]
+    #[cfg_attr(bun_hardened_malloc, unsafe(no_mangle))]
     pub extern "C" fn mi_usable_size_from(p: *const c_void) -> usize {
         block::usable_size_from(p.addr())
     }
 
     /// The domain of an address, whether or not a block is there. -1 if it is not the allocator's.
-    #[cfg_attr(bun_malloc_domains, unsafe(no_mangle))]
+    #[cfg_attr(bun_hardened_malloc, unsafe(no_mangle))]
     pub extern "C" fn mi_domain_of(p: *const c_void) -> c_int {
         match domain::of(p.addr()) {
             Some(domain) => domain as c_int,
@@ -325,8 +325,14 @@ mod domains {
         }
     }
 
+    /// How much more may be mapped under the limits of the process, for blocks of any size or only for small ones.
+    #[cfg_attr(bun_hardened_malloc, unsafe(no_mangle))]
+    pub extern "C" fn mi_domain_room(for_small_blocks: bool) -> usize {
+        crate::os::address_space_left((!for_small_blocks).then_some(usize::MAX))
+    }
+
     /// The addresses that nothing but the allocator may choose.
-    #[cfg_attr(bun_malloc_domains, unsafe(no_mangle))]
+    #[cfg_attr(bun_hardened_malloc, unsafe(no_mangle))]
     pub extern "C" fn mi_domain_windows(start: &mut *mut c_void, end: &mut *mut c_void) {
         *start = ptr::without_provenance_mut(domain::START);
         *end = ptr::without_provenance_mut(domain::END);

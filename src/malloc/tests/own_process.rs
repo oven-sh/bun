@@ -84,7 +84,7 @@ fn count_resident(blocks: &[usize]) -> usize {
         if unsafe { libc::mincore(page, 1, &raw mut state) } != 0 {
             // With domains, free memory is unmapped.
             let error = std::io::Error::last_os_error().raw_os_error();
-            assert_eq!(error, cfg!(bun_malloc_domains).then_some(libc::ENOMEM));
+            assert_eq!(error, cfg!(bun_hardened_malloc).then_some(libc::ENOMEM));
         }
         state & 1 != 0
     };
@@ -254,7 +254,7 @@ fn the_blocks_of_short_lived_heaps_are_sampled_like_any_others() {
             unsafe { mi_heap_destroy(heap) };
         }
         let samples = statistic("malloc_guarded_count");
-        if cfg!(bun_malloc_domains) {
+        if cfg!(bun_hardened_malloc) {
             return assert_eq!(samples, 0, "a guarded block is in no domain");
         }
         assert!((30..300).contains(&samples), "{samples}, not about 100");

@@ -12,7 +12,7 @@ pub(crate) const MAX_RUN_BLOCK: usize = 512 << 10;
 pub(crate) const SLAB_CLASSES: usize = 39;
 pub(crate) const RUN_CLASSES: usize = 3;
 /// In place of those, for a typed heap: pages of runs of one length.
-pub(crate) const FIXED_CLASSES: usize = if cfg!(bun_malloc_domains) { 20 } else { 0 };
+pub(crate) const FIXED_CLASSES: usize = if cfg!(bun_hardened_malloc) { 20 } else { 0 };
 const FIRST_FIXED: usize = SLAB_CLASSES + RUN_CLASSES;
 const FIXED_LENGTHS: [u8; 8] = [5, 6, 7, 8, 10, 12, 14, 16];
 /// The classes with a cursor. A set of them is a `u64`.
@@ -119,7 +119,7 @@ pub(crate) fn unit_shift(class: usize) -> usize {
 
 #[inline(always)]
 pub(crate) fn fixed_index(class: usize) -> Option<usize> {
-    (cfg!(bun_malloc_domains) && (FIRST_FIXED..CLASSES).contains(&class))
+    (cfg!(bun_hardened_malloc) && (FIRST_FIXED..CLASSES).contains(&class))
         .then(|| class - FIRST_FIXED)
 }
 

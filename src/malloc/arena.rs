@@ -723,6 +723,13 @@ impl Arena {
         let _guard = MAP_LOCK.lock();
         let end = (index + count).next_multiple_of(GRANULE).min(self.slices);
         let mut at = index / GRANULE * GRANULE;
+        let purpose = match count {
+            1 if index % 64 < GRANULE && self.binding_of(index / 64).is_first_of_owner() => {
+                os::MapFor::FirstOfSize
+            }
+            1 => os::MapFor::SmallBlocks,
+            _ => os::MapFor::LargeBlocks,
+        };
         while at < end {
             let is_mapped = self.is_mapped(at);
             let next = (at..end)
@@ -733,7 +740,7 @@ impl Arena {
                 let stretches = self.count_stretches(at, next - at);
                 stats::COMMIT_CALLS.fetch_add(1, Relaxed);
                 let (start, size) = (self.start + at * SLICE, (next - at) * SLICE);
-                if let Err(error) = os::map_at(start, size, count == 1) {
+                if let Err(error) = os::map_at(start, size, purpose) {
                     // What was mapped before may stay free and clean, and then no purge comes by it.
                     LEFT_MAPPED.set(true);
                     return Err(match error {

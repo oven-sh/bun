@@ -76,7 +76,7 @@ function prebuiltSuffix(cfg: Config): string {
   if (cfg.hardened) s += "-hardened";
   // config.ts refuses every other combination.
   if (!cfg.webAssembly) s += "-no-webassembly";
-  if (cfg.mallocDomains) s += "-malloc-domains";
+  if (cfg.hardenedMalloc) s += "-hardened-malloc";
   return s;
 }
 
@@ -2029,7 +2029,7 @@ function forwardingSource(wk: WebKitBuild, program: string, source: string): Mad
  * do so as well (bmalloc/MimallocDomains.cpp): of bun's C++ there is none here.
  */
 function outOfMemoryHook(cfg: Config, program: string): MadeUpSource {
-  const sortsBindings = cfg.mallocDomains
+  const sortsBindings = cfg.hardenedMalloc
     ? `extern "C" const unsigned char Bun__bindingsSortIntoDomains;\nconst unsigned char Bun__bindingsSortIntoDomains = 1;\n`
     : "";
   return [

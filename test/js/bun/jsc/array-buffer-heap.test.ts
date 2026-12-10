@@ -2,14 +2,14 @@ import { describe, expect, test } from "bun:test";
 import { bunEnv, bunExe, isASAN, isDebug, isLinux, isMacOS, tempDir, tls } from "harness";
 import { join } from "path";
 import { locksEnvironment } from "../../../aot/hardened";
-import { hasMallocDomains } from "../../../aot/malloc-domains";
+import { hasHardenedMalloc } from "../../../aot/hardened-malloc";
 
 // Where the allocator places the windows of the domains, of 2 TB each (src/malloc/domain.rs).
 const firstWindow = (process.arch === "arm64" ? 38 : 48) * 2 ** 40;
 const endOfWindows = firstWindow + 13 * 2 ** 41;
 
-// Where memory comes from in a build with --malloc-domains=on: which domain. (What becomes of an address later is for the tests of src/malloc. The last two here only see that it is switched on.)
-const hasRange = hasMallocDomains && !isASAN;
+// Where memory comes from in a build with --hardened-malloc=on: which domain. (What becomes of an address later is for the tests of src/malloc. The last two here only see that it is switched on.)
+const hasRange = hasHardenedMalloc && !isASAN;
 // A debug build needs more addresses than these limits leave, and prints what the allocator refuses and the stack of a crash.
 const hasRangeInRelease = hasRange && !isDebug;
 
@@ -133,7 +133,7 @@ describe.concurrent("the heap of ArrayBuffer bytes", () => {
   });
 
   // (By default a memory has more than 4 GB of addresses, most of them inaccessible. They are of the same domain.)
-  test.skipIf(locksEnvironment)(
+  test.skipIf(locksEnvironment || typeof WebAssembly === "undefined")(
     "a WebAssembly.Memory whose bounds are checked allocates from it, also after it grew",
     async () => {
       const script = `
@@ -514,6 +514,10 @@ describe.concurrent("the heap of ArrayBuffer bytes", () => {
         tableOfHashMap: 2,
         spilledArguments: 6,
         tableOfSparseMap: 6,
+        vectorOfValues: 6,
+        vectorOfBarriers: 6,
+        fixedVectorOfBarriers: 6,
+        globalVariables: 6,
         spilledMarkedList: 6,
         queueOfStream: 6,
         queueOfMicrotasks: 6,

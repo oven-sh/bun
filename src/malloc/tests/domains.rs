@@ -1,5 +1,5 @@
 //! An address never changes its domain or, in a typed heap, its heap and size class. Also run with `--cfg=bun_hardened`.
-#![cfg(all(bun_malloc_domains, not(bun_asan)))]
+#![cfg(all(bun_hardened_malloc, not(bun_asan)))]
 
 use core::ffi::c_void;
 use core::ptr;

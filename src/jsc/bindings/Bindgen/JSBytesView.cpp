@@ -16,7 +16,7 @@ RefPtr<ArrayBuffer> tryCopySensitiveBytes(std::span<const uint8_t> bytes)
     static std::once_flag once;
     // At least a byte: a buffer without data is a detached one.
     size_t size = std::max<size_t>(bytes.size(), 1);
-#if BUSE(MIMALLOC_DOMAINS)
+#if BUSE(HARDENED_MALLOC)
     // Among bytes from the start: what BoringSSL allocates would be moved there by ArrayBufferContents, with a destructor that does not clear it.
     std::call_once(once, [] { destructor.construct(createSharedTask<void(void*)>([](void* copy) {
                                   OPENSSL_cleanse(copy, WTF::sizeFromHereToEndOfMallocedBlock(copy));

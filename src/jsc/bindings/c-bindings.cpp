@@ -41,7 +41,7 @@
 #include <new>
 #include <wtf/Threading.h>
 #endif // !OS(WINDOWS)
-#if BUSE(MIMALLOC_DOMAINS)
+#if BUSE(HARDENED_MALLOC)
 #include <bmalloc/MimallocDomains.h>
 #endif
 
@@ -478,7 +478,7 @@ extern "C" int __real_pthread_create(pthread_t*, const pthread_attr_t*, void* (*
 
 // The addresses that this file draws lie above.
 [[maybe_unused]] constexpr uintptr_t lowestRandomAddress =
-#if BUSE(MIMALLOC_DOMAINS)
+#if BUSE(HARDENED_MALLOC)
     74ull << 40; // the allocator places its arenas between 48 TB and 74 TB (on arm64: 38 TB and 64 TB). Nothing of Bun or WebKit maps there: a convention that this code keeps, which the kernel does not enforce.
 #else
     64ull << 30;
@@ -875,7 +875,7 @@ static NEVER_INLINE void openDevNullIfStdioIsClosed(int fd)
 }
 #endif
 
-#if BUSE(MIMALLOC_DOMAINS)
+#if BUSE(HARDENED_MALLOC)
 // bun_global_allocator defines the first and WebKit's library (MimallocDomains.cpp) the second, which refers to the other two as well: a build with one of the three switched off does not link.
 extern "C" const uint8_t Bun__rustSortsIntoDomains;
 extern "C" const uint8_t Bun__webkitSortsIntoDomains;
@@ -905,7 +905,7 @@ extern "C" void bun_initialize_process()
     bun_close_range(4, ~0U, CLOSE_RANGE_CLOEXEC);
 
     execve_counting_pid = getpid();
-#if BUSE(MIMALLOC_DOMAINS)
+#if BUSE(HARDENED_MALLOC)
     asm volatile("" ::"r"(&Bun__rustSortsIntoDomains), "r"(&Bun__webkitSortsIntoDomains));
     if (bmalloc::MimallocDomains::endOfWindows() > lowestRandomAddress) [[unlikely]] {
         static constexpr char lastWords[] = "error: the allocator places its arenas where Bun draws addresses at random.\n";
@@ -1444,7 +1444,7 @@ extern "C" uint8_t* Bun__getStandaloneModuleGraphPEData()
 
 #endif
 
-#if BUSE(MIMALLOC_DOMAINS) && !ASAN_ENABLED
+#if BUSE(HARDENED_MALLOC) && !ASAN_ENABLED
 
 // For C and C++ that has no allocator of WTF's (us_malloc_bytes). mi_free() frees them.
 extern "C" void* Bun__allocateBytes(size_t size)

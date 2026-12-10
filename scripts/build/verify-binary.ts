@@ -134,9 +134,9 @@ const GUIDANCE: Record<CheckName, string[]> = {
     "A highway_* function means that LTO does not inline C++ into Rust: -mllvm -pass-remarks-missed=inline says why.",
   ],
   strings: [
-    "Each text is a message of a part of a build with --malloc-domains=on that keeps kinds of memory apart (bun_malloc,",
+    "Each text is a message of a part of a build with --hardened-malloc=on that keeps kinds of memory apart (bun_malloc,",
     "WebKit's bmalloc, bun_global_allocator). One that is absent means that this part was compiled without its switch",
-    "(BUN_MALLOC_DOMAINS, --cfg=bun_malloc_domains), or that the message was reworded there.",
+    "(BUN_HARDENED_MALLOC, --cfg=bun_hardened_malloc), or that the message was reworded there.",
   ],
   hardening: [
     "These bits are process-wide exploit mitigations / layout guarantees (non-executable",

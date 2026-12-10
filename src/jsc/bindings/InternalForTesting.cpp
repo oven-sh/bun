@@ -46,7 +46,7 @@
 #include <JavaScriptCore/JSNativeStdFunction.h>
 #include "JS2Native.h"
 #endif
-#if BUSE(MIMALLOC_DOMAINS)
+#if BUSE(HARDENED_MALLOC)
 #include <JavaScriptCore/HeapIterationScope.h>
 #include <JavaScriptCore/LiteralParser.h>
 #include <JavaScriptCore/MarkedSpaceInlines.h>
@@ -55,7 +55,7 @@
 
 extern "C" BunString BunString__threadIsolatedCopy(const BunString* str);
 extern "C" void BunString__makeThreadShareable(BunString* str);
-#if BUSE(MIMALLOC_DOMAINS)
+#if BUSE(HARDENED_MALLOC)
 extern "C" us_loop_t* uws_get_loop();
 #endif
 
@@ -313,7 +313,7 @@ JSC_DEFINE_HOST_FUNCTION(jsFunction_nativeBlockIsInDedicatedRange, (JSC::JSGloba
     return JSValue::encode(jsBoolean(result));
 }
 
-#if BUSE(MIMALLOC_DOMAINS)
+#if BUSE(HARDENED_MALLOC)
 namespace {
 struct ObjectOfFastAllocatedClass {
     WTF_DEPRECATED_MAKE_STRUCT_FAST_ALLOCATED(ObjectOfFastAllocatedClass);
@@ -391,7 +391,7 @@ JSC_DEFINE_HOST_FUNCTION(jsFunction_addressOfPart, (JSC::JSGlobalObject * global
 JSC_DEFINE_HOST_FUNCTION(jsFunction_domainsOfAllocators, (JSC::JSGlobalObject * globalObject, JSC::CallFrame*))
 {
     JSObject* result = constructEmptyObject(globalObject);
-#if BUSE(MIMALLOC_DOMAINS)
+#if BUSE(HARDENED_MALLOC)
     auto& vm = JSC::getVM(globalObject);
     auto scope = DECLARE_THROW_SCOPE(vm);
     auto put = [&](ASCIILiteral name, JSValue value) {
@@ -441,6 +441,13 @@ JSC_DEFINE_HOST_FUNCTION(jsFunction_domainsOfAllocators, (JSC::JSGlobalObject * 
     RETURN_IF_EXCEPTION(scope, {});
     if (auto* map = sparse->butterfly()->arrayStorage()->m_sparseMap.get())
         put("tableOfSparseMap"_s, jsNumber(WTF::mallocDomainOf(&*map->begin())));
+    WTF::Vector<JSValue> vectorOfValues(100);
+    put("vectorOfValues"_s, jsNumber(WTF::mallocDomainOf(vectorOfValues.span().data())));
+    WTF::Vector<WriteBarrier<Unknown>> vectorOfBarriers(100);
+    put("vectorOfBarriers"_s, jsNumber(WTF::mallocDomainOf(vectorOfBarriers.span().data())));
+    WTF::FixedVector<WriteBarrier<Unknown>> fixedVectorOfBarriers(100);
+    put("fixedVectorOfBarriers"_s, jsNumber(WTF::mallocDomainOf(fixedVectorOfBarriers.span().data())));
+    put("globalVariables"_s, jsNumber(WTF::mallocDomainOf(&globalObject->variableAt(ScopeOffset(0)))));
     MarkedList list(vm);
     list.pushEmpty(100);
     put("spilledMarkedList"_s, jsNumber(WTF::mallocDomainOf(list.begin())));
@@ -501,7 +508,7 @@ JSC_DEFINE_HOST_FUNCTION(jsFunction_domainsOfAllocators, (JSC::JSGlobalObject * 
 // Counts the live cells of each kind that has a space of its own, and those that lie in the space of another kind. Undefined in a build where they all share one.
 JSC_DEFINE_HOST_FUNCTION(jsFunction_cellsAmongOtherKinds, (JSC::JSGlobalObject * globalObject, JSC::CallFrame*))
 {
-#if BUSE(MIMALLOC_DOMAINS)
+#if BUSE(HARDENED_MALLOC)
     auto& vm = JSC::getVM(globalObject);
     JSC::Heap& heap = vm.heap;
     struct Kind {

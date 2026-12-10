@@ -152,18 +152,18 @@ describe("WebKit prebuilt URL", () => {
     expect(() => resolveLinuxRelease({ hardened: true, abi: "musl" })).toThrow("or webkit=local");
   });
 
-  test("--malloc-domains=on takes a prebuilt compiled with it where one is published", () => {
-    const hardened: PartialConfig = { hardened: true, lto: true, mallocDomains: true };
+  test("--hardened-malloc=on takes a prebuilt compiled with it where one is published", () => {
+    const hardened: PartialConfig = { hardened: true, lto: true, hardenedMalloc: true };
     const name = (partial: PartialConfig) =>
       prebuiltUrlOf(resolveLinuxRelease({ ...hardened, ...partial }))
         .split("/")
         .pop();
     expect(name({ webAssembly: false })).toBe(
-      "bun-webkit-linux-amd64-lto-hardened-no-webassembly-malloc-domains.tar.gz",
+      "bun-webkit-linux-amd64-lto-hardened-no-webassembly-hardened-malloc.tar.gz",
     );
     for (const other of [{}, { hardened: false }] as PartialConfig[]) {
       expect(() => resolveLinuxRelease({ ...hardened, ...other })).toThrow("or webkit=local");
-      expect(resolveLinuxRelease({ ...hardened, webkit: "local", ...other }).mallocDomains).toBe(true);
+      expect(resolveLinuxRelease({ ...hardened, webkit: "local", ...other }).hardenedMalloc).toBe(true);
     }
   });
 

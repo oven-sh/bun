@@ -116,7 +116,7 @@ function getBuildkiteEmoji(emoji: Emoji): string {
 type Abi = Exclude<HostAbi, "gnu">;
 type Distro = "debian" | "ubuntu" | "alpine";
 type Tier = "latest" | "previous" | "oldest" | "beta";
-type Profile = "release" | "assert" | "debug" | "asan" | "hardened";
+type Profile = "release" | "assert" | "debug" | "asan" | "hardened" | "hardened-malloc";
 
 interface Target {
   os: Os;
@@ -221,6 +221,7 @@ const buildPlatforms: Platform[] = [
   // In no release either. The build checks the layout of the file that it links and of the one that it strips
   // (scripts/build/verify-binary.ts).
   { os: "linux", arch: "x64", profile: "hardened", distro: "debian", release: "13" },
+  { os: "linux", arch: "x64", profile: "hardened-malloc", distro: "debian", release: "13" },
   { os: "linux", arch: "aarch64", abi: "musl", distro: "debian", release: "13" },
   { os: "linux", arch: "x64", abi: "musl", distro: "debian", release: "13" },
   // Android: cross-compiled from the debian-13 aarch64 host via NDK sysroot.
@@ -263,10 +264,10 @@ const testPlatforms: Platform[] = [
   { os: "linux", arch: "x64", profile: "asan", distro: "debian", release: "13", tier: "latest" },
   // A Bun built with --hardened=on never reads the environment variables that tests steer Bun with, so it runs the tests
   // that are written for it. On any other build they skip themselves. The last two never do.
-  {
+  ...(["hardened", "hardened-malloc"] as const).map((profile): Platform => ({
     os: "linux",
     arch: "x64",
-    profile: "hardened",
+    profile,
     distro: "debian",
     release: "13",
     tier: "latest",
@@ -278,9 +279,16 @@ const testPlatforms: Platform[] = [
       "aot/executable-memory-filter",
       "aot/texts-that-tell-builds-apart",
       "js/bun/jsc/array-buffer-heap",
+      ...(profile === "hardened-malloc"
+        ? [
+            "aot/cells-lie-apart-by-kind",
+            "aot/workers-within-address-space-limit",
+            "aot/decoded-strings-without-memory",
+          ]
+        : []),
       "aot/the-build-under-test",
     ],
-  },
+  })),
   { os: "linux", arch: "aarch64", distro: "ubuntu", release: "25.04", tier: "latest", shardsForPartOfAot: 26 },
   { os: "linux", arch: "x64", distro: "ubuntu", release: "25.04", tier: "latest", shardsForPartOfAot: 26 },
   { os: "linux", arch: "aarch64", abi: "musl", distro: "alpine", release: "3.23", tier: "latest" },
@@ -290,7 +298,8 @@ const testPlatforms: Platform[] = [
 ];
 
 /** Pull requests build and test the other profiles. main and release branches do not: nothing ships them. */
-const isInRelease = ({ profile }: Target) => profile !== "asan" && profile !== "hardened";
+const isInRelease = ({ profile }: Target) =>
+  profile !== "asan" && profile !== "hardened" && profile !== "hardened-malloc";
 
 function getPlatformKey(platform: Platform): string {
   const { distro, release } = platform;
@@ -564,6 +573,9 @@ function getBuildArgs(target: Target, options: PipelineOptions): string {
   if (baseline) args.push("--baseline=on");
   if (profile === "asan") args.push("--asan=on");
   if (profile === "hardened") args.push("--hardened=on");
+  // The one WebKit prebuilt with domains has no WebAssembly. aot/cells-lie-apart-by-kind needs an open environment.
+  if (profile === "hardened-malloc")
+    args.push("--hardened=on", "--hardened-malloc=on", "--web-assembly=off", "--lock-environment=off");
 
   if (canary === false) args.push("--canary=off");
 
@@ -625,8 +637,8 @@ function getTargetTriplet(platform: Target): string {
   if (baseline) {
     triplet += "-baseline";
   }
-  if (profile === "hardened") {
-    triplet += "-hardened";
+  if (profile === "hardened" || profile === "hardened-malloc") {
+    triplet += `-${profile}`;
   }
   return triplet;
 }

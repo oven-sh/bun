@@ -114,7 +114,7 @@ pub mod default_alloc {
     }
 
     /// Zeros, at a multiple of `align`, which is a power of two.
-    #[cfg(bun_malloc_domains)]
+    #[cfg(bun_hardened_malloc)]
     pub(crate) fn zalloc_aligned(size: usize, align: usize) -> *mut c_void {
         if cfg!(bun_asan) {
             let mut block = core::ptr::null_mut();
@@ -404,27 +404,27 @@ macro_rules! oom_from_alloc {
     )+ };
 }
 
-#[cfg(bun_malloc_domains)]
+#[cfg(bun_hardened_malloc)]
 use mimalloc::MI_MAX_ALIGN_SIZE;
 
-/// A `Box` for a value that has bytes of input in it, such as the state of a hash. With `bun_malloc_domains` it lies outside of the domain of Rust's
+/// A `Box` for a value that has bytes of input in it, such as the state of a hash. With `bun_hardened_malloc` it lies outside of the domain of Rust's
 /// objects, among what C allocates: `GlobalAlloc` would take it for an object, by its alignment.
-#[cfg(not(bun_malloc_domains))]
+#[cfg(not(bun_hardened_malloc))]
 pub type ApartBox<T> = Box<T>;
 
-#[cfg(bun_malloc_domains)]
+#[cfg(bun_hardened_malloc)]
 pub struct ApartBox<T>(core::ptr::NonNull<T>);
 
 /// Zeros for a `T` in an [`ApartBox`], if there is memory.
-#[cfg(not(bun_malloc_domains))]
+#[cfg(not(bun_hardened_malloc))]
 pub fn try_apart_zeroed<T>() -> Option<ApartBox<MaybeUninit<T>>> {
     Box::try_new_zeroed().ok()
 }
 
-#[cfg(bun_malloc_domains)]
+#[cfg(bun_hardened_malloc)]
 pub use apart_box::try_apart_zeroed;
 
-#[cfg(bun_malloc_domains)]
+#[cfg(bun_hardened_malloc)]
 mod apart_box {
     use super::{ApartBox, MI_MAX_ALIGN_SIZE, default_alloc};
     use core::mem::MaybeUninit;

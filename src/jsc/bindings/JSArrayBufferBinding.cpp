@@ -93,7 +93,7 @@ static Ref<ArrayBuffer> adopt(ArrayBufferContents* contents) { return ArrayBuffe
 
 extern "C" EncodedJSValue JSC__JSArrayBuffer__tryCreate(JSGlobalObject* globalObject, const FfiSlice<uint8_t>& contents) { return wrap(globalObject, ArrayBuffer::tryCreate(contents.span())); }
 extern "C" EncodedJSValue JSC__JSArrayBuffer__tryCopy(JSArrayBuffer* source, JSGlobalObject* globalObject) { return wrap(globalObject, ArrayBuffer::tryCreate(*source->impl())); }
-extern "C" EncodedJSValue JSC__JSArrayBuffer__tryAdopt(JSGlobalObject* globalObject, ArrayBufferContents* contents) { return wrap(globalObject, adopt(contents)); }
+extern "C" EncodedJSValue JSC__JSArrayBuffer__tryAdopt(JSGlobalObject* globalObject, ArrayBufferContents* contents) { return wrap(globalObject, ArrayBuffer::tryCreateFromContents(WTF::move(*std::unique_ptr<ArrayBufferContents>(contents)))); }
 
 // It takes over `bytes`, which are from the default allocator.
 extern "C" EncodedJSValue JSC__JSArrayBuffer__adoptAsShared(Zig::GlobalObject* globalObject, const FfiSlice<uint8_t>& bytes, bool asNodeBuffer)

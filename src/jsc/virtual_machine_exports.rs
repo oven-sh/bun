@@ -213,11 +213,11 @@ pub(crate) fn set_synthetic_allocation_limit_for_testing(limit: f64) -> usize {
 
 /// The domain of a fresh allocation of each kind, or -1 in a build without domains.
 pub(crate) fn rust_domains_for_testing() -> RustDomains {
-    #[cfg(bun_malloc_domains)]
+    #[cfg(bun_hardened_malloc)]
     fn domain_of<T>(block: *const T) -> i32 {
         bun_alloc::mimalloc::mi_domain_of(block.cast())
     }
-    #[cfg(not(bun_malloc_domains))]
+    #[cfg(not(bun_hardened_malloc))]
     fn domain_of<T>(_: *const T) -> i32 {
         -1
     }

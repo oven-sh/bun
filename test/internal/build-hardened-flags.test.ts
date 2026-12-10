@@ -157,9 +157,9 @@ test("a build without --hardened has none of them", () => {
   expect(flags.c).toContain("-fno-stack-protector");
 });
 
-test("the file that --malloc-domains=on makes is checked for a message that only each part of its allocator has", () => {
+test("the file that --hardened-malloc=on makes is checked for a message that only each part of its allocator has", () => {
   using dir = tempDir("build-hardened-flags-strings", {});
-  const cfg = linuxConfig({ mallocDomains: true }, String(dir));
+  const cfg = linuxConfig({ hardenedMalloc: true }, String(dir));
   const [ofAllocator, ofWebKit, ofRust, ...more] = binaryExpectations(cfg).requiredStrings!;
   expect({ ofWebKit, more }).toEqual({ ofWebKit: "error: no memory for the heaps of WebKit's allocator", more: [] });
   const sourceOf = (file: string) => readFileSync(join(import.meta.dir, "../../src", file), "utf8");
@@ -167,27 +167,29 @@ test("the file that --malloc-domains=on makes is checked for a message that only
   expect(sourceOf("global_allocator/sorted.rs")).toContain(`exit_with(b"${ofRust}`);
   expect(strippedExpectations(cfg)!.requiredStrings).toEqual([ofAllocator, ofWebKit, ofRust]);
   // The address sanitizer has its own allocator.
-  expect(binaryExpectations(linuxConfig({ mallocDomains: true, asan: true }, String(dir))).requiredStrings).toEqual([]);
+  expect(binaryExpectations(linuxConfig({ hardenedMalloc: true, asan: true }, String(dir))).requiredStrings).toEqual(
+    [],
+  );
   expect(binaryExpectations(linuxConfig({}, String(dir))).requiredStrings).toEqual([]);
 });
 
-test("only --malloc-domains=on keeps kinds of memory apart, in every part at once", () => {
+test("only --hardened-malloc=on keeps kinds of memory apart, in every part at once", () => {
   using dir = tempDir("build-hardened-flags-domains", {});
   for (const hardened of [true, false]) {
-    const on = linuxConfig({ hardened, mallocDomains: true }, String(dir));
+    const on = linuxConfig({ hardened, hardenedMalloc: true }, String(dir));
     const flags = everyFlagOf(on);
-    expect(flags.cxx).toContain("-DBUN_MALLOC_DOMAINS=1");
-    expect(flags.c).toContain("-DBUN_MALLOC_DOMAINS=1");
-    expect(flags.rust).toContain("--cfg=bun_malloc_domains");
+    expect(flags.cxx).toContain("-DBUN_HARDENED_MALLOC=1");
+    expect(flags.c).toContain("-DBUN_HARDENED_MALLOC=1");
+    expect(flags.rust).toContain("--cfg=bun_hardened_malloc");
     expect(flagsOfBoringSSL(on)).toContain(recordBufferMalloc);
 
     const off = linuxConfig({ hardened }, String(dir));
     const all = Object.values(everyFlagOf(off)).flat();
-    for (const flag of ["-DBUN_MALLOC_DOMAINS=1", "--cfg=bun_malloc_domains"]) expect(all).not.toContain(flag);
+    for (const flag of ["-DBUN_HARDENED_MALLOC=1", "--cfg=bun_hardened_malloc"]) expect(all).not.toContain(flag);
     expect(flagsOfBoringSSL(off)).not.toContain(recordBufferMalloc);
   }
-  expect(() => linuxConfig({ abi: "musl", mallocDomains: true }, String(dir))).toThrow(
-    "mallocDomains=true requires os=linux and abi=gnu",
+  expect(() => linuxConfig({ abi: "musl", hardenedMalloc: true }, String(dir))).toThrow(
+    "hardenedMalloc=true requires os=linux and abi=gnu",
   );
 });
 

@@ -428,16 +428,16 @@ impl CryptoHasher {
 // ───────────────────────────────────────────────────────────────────────────
 
 /// What `CryptoHasherZig::state` holds for an algorithm `T`. The state has bytes of the input in it: with domains it has a block of its own.
-#[cfg(bun_malloc_domains)]
+#[cfg(bun_hardened_malloc)]
 type StateOf<T> = ApartBox<T>;
-#[cfg(not(bun_malloc_domains))]
+#[cfg(not(bun_hardened_malloc))]
 type StateOf<T> = T;
 
 #[inline]
 fn state_of<T>(state: T) -> StateOf<T> {
-    #[cfg(bun_malloc_domains)]
+    #[cfg(bun_hardened_malloc)]
     return ApartBox::new(state);
-    #[cfg(not(bun_malloc_domains))]
+    #[cfg(not(bun_hardened_malloc))]
     state
 }
 

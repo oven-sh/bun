@@ -85,7 +85,7 @@ export const boringssl: Dependency = {
             // GNU_STACK note is ELF-only.
             ...(cfg.linux || cfg.freebsd ? ["-Wa,--noexecstack"] : []),
             // A peer chooses the bytes of TLS records (c-bindings.cpp).
-            ...(cfg.mallocDomains && !cfg.asan ? ["-DBORINGSSL_RECORD_BUFFER_MALLOC=Bun__allocateBytes"] : []),
+            ...(cfg.hardenedMalloc && !cfg.asan ? ["-DBORINGSSL_RECORD_BUFFER_MALLOC=Bun__allocateBytes"] : []),
           ],
       cxxflags: [cfg.windows ? "/std:c++17" : "-std=c++17"],
       // nasm needs -I with a trailing slash and CodeView debug info to

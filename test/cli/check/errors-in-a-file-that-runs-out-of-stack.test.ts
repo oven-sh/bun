@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test";
 import { bunEnv, bunExe, isASAN, isDebug, isGlibc, tempDir } from "harness";
 import { run } from "../../aot/harness/run";
-import { hasMallocDomains } from "../../aot/malloc-domains";
+import { hasHardenedMalloc } from "../../aot/hardened-malloc";
 
 const tsconfig = JSON.stringify({
   compilerOptions: { strict: true, noEmit: true, target: "esnext", module: "preserve" },
@@ -75,7 +75,7 @@ test.skipIf(!isRead)(
 
 test.skipIf(!isRead)("a ring of 30,000 generic functions in little address space", async () => {
   // Memory of one domain is of no use to another, so the rest of it takes more of the limit.
-  const addressSpace = hasMallocDomains ? 2_250_000 : 2_000_000;
+  const addressSpace = hasHardenedMalloc ? 2_250_000 : 2_000_000;
   const { counts, told, exitCode } = await check({ "main.ts": ring(30_000) }, addressSpace);
   expect({ others: codesOtherThanCircular(counts["main.ts"] ?? {}), told, exitCode }).toEqual({
     others: [],

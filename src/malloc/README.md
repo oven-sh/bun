@@ -71,7 +71,7 @@ commit limit cannot refuse them. Another 4 MiB are kept for records, which are n
 
 ## Domains
 
-With `--cfg=bun_malloc_domains` (64-bit Linux), what is allocated for one purpose never gets an address that another purpose
+With `--cfg=bun_hardened_malloc` (64-bit Linux), what is allocated for one purpose never gets an address that another purpose
 had. `domain.rs` has 12 domains, each with a window of 2 TiB. The main heap and ordinary heaps are domain 0.
 `mi_heap_new_in_domain` makes a heap of another one, and `mi_realloc` leaves a block in its domain.
 
@@ -83,6 +83,9 @@ A domain's arenas are _sparse_. Nothing of them is mapped at first. `Arena::map`
 unmaps what is free, so that a limit on address space (`RLIMIT_AS`) counts only what is in use. The system then may put
 another mapping there: `MAP_FIXED_NOREPLACE` fails, and those slices are not used again. A quarter of
 `vm.max_map_count` is the most stretches that unmapping may leave.
+
+Under a limit the allocator stops before the system would, and leaves the rest to stacks and files. Who plans by what a
+limit leaves (the start of a Worker, the growth of the range of cells) asks `mi_domain_room`.
 
 `mi_heap_new_typed` makes a heap that also never gives an address to a block of another size. Its domain's arenas are
 divided into groups of 4 MiB, and a group belongs to one heap and size for good. `free` still unmaps the memory.
@@ -135,7 +138,7 @@ annotations and the many aliases. `MIMALLOC_PROFILE` writes the text format of `
 ## Testing
 
 ```sh
-cargo test -p bun_malloc                             # also with RUSTFLAGS=--cfg=bun_debug, --cfg=bun_hardened or --cfg=bun_malloc_domains
+cargo test -p bun_malloc                             # also with RUSTFLAGS=--cfg=bun_debug, --cfg=bun_hardened or --cfg=bun_hardened_malloc
 STRESS=100 cargo test -p bun_malloc --release
 bun run rust:miri -p bun_malloc                      # without aliasing checks
 bun bench/malloc/run.ts <checkout of oven-sh/mimalloc>

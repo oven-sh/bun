@@ -398,15 +398,15 @@ impl Default for MimallocArena {
     }
 }
 
-/// With `bun_malloc_domains` the arenas have a domain of their own: the addresses of one go to arenas only. (Within it, text of the input and what is built from it are not kept apart.)
+/// With `bun_hardened_malloc` the arenas have a domain of their own: the addresses of one go to arenas only. (Within it, text of the input and what is built from it are not kept apart.)
 #[inline]
 fn new_heap() -> Option<&'static mimalloc::Heap> {
     /// `bmalloc/MimallocDomains.cpp` has the others.
-    #[cfg(bun_malloc_domains)]
+    #[cfg(bun_hardened_malloc)]
     const DOMAIN_OF_ARENAS: usize = 10;
-    #[cfg(bun_malloc_domains)]
+    #[cfg(bun_hardened_malloc)]
     return mimalloc::mi_heap_new_in_domain(DOMAIN_OF_ARENAS);
-    #[cfg(not(bun_malloc_domains))]
+    #[cfg(not(bun_hardened_malloc))]
     mimalloc::mi_heap_new()
 }
 

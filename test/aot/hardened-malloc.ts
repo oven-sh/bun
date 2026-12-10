@@ -16,5 +16,5 @@ function executableIncludes(text: string) {
   }
 }
 
-/** Whether it was built with `--malloc-domains=on`. */
-export const hasMallocDomains = process.platform === "linux" && executableIncludes("the address window of domain");
+/** Whether it was built with `--hardened-malloc=on`. */
+export const hasHardenedMalloc = process.platform === "linux" && executableIncludes("the address window of domain");

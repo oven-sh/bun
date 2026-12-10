@@ -4,6 +4,7 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import { linkSync } from "node:fs";
 import { join } from "node:path";
 import { locksEnvironment } from "./hardened";
+import { hasHardenedMalloc } from "./hardened-malloc";
 import { unsupported } from "./harness/compiler";
 import { afterAll, givenToThisFile, test } from "./harness/default-timeout";
 import { run as runCommand } from "./harness/run";
@@ -2317,12 +2318,16 @@ console.log("alive");
       120_000,
     );
 
+    // With --hardened-malloc=on, a small buffer finds room only in a page that has other small buffers.
+    const keepsPageOfBuffers = (size: number) =>
+      hasHardenedMalloc ? `(globalThis as any).keptOfThisTest = new ArrayBuffer(${size});\n` : "";
+
     // Stores into a long list that lies in the old generation are logged, and the log finds no room to grow.
     inPart(test.skipIf(!isLinux || isASAN))(
       "a program catches the failure of an allocation while stores into a long list are logged",
       async () => {
         using folder = tempDir("aot-heap-limit", {
-          "program.ts": `const small: unknown[] = new Array(200_000).fill(null);
+          "program.ts": `${keepsPageOfBuffers(8)}const small: unknown[] = new Array(200_000).fill(null);
 const taken: unknown[] = [];
 for (let size = 64 * 1024 * 1024; size >= 64 * 1024; size /= 2) {
   try { for (;;) taken.push(new Uint8Array(size)); } catch {}
@@ -2351,6 +2356,9 @@ console.log("caught", caught, made > 0);
       120_000,
     );
 
+    // With --hardened-malloc=on, bytes that use up their domain leave room for the objects of many more buffers.
+    const moreBuffersThanFit = hasHardenedMalloc ? 6_000_000 : 60_000;
+
     // Nothing is known of the receiver, so the method is read by name, by the closed road, for the first time when no memory is left. The read files its answer in a cache of the run time, and the cache may go without.
     for (const [made, source, makes] of [
       ["transfer()", "new ArrayBuffer(100)", "(source = source.transfer())"],
@@ -2376,7 +2384,7 @@ const small: (string | null)[] = [];
 for (let i = 0; i < 200_000; i++) small.push("s".repeat(60 + (i % 140)) + i);
 for (let i = 0; i < small.length; i += 2) small[i] = null;
 Bun.gc(true);
-const held: unknown[] = new Array(60_000).fill(null);
+const held: unknown[] = new Array(${moreBuffersThanFit}).fill(null);
 const taken: unknown[] = new Array(100_000).fill(null);
 let places = 0;
 for (let size = 64 * 1024 * 1024; size >= 4096; size /= 2) {
@@ -2436,7 +2444,7 @@ console.log(caught, made > 0, places > 0, small.length, taken.length);
           `${catches} the failure of ${made} where the heap's list of buffers has no room`,
           async () => {
             using folder = tempDir("aot-heap-limit", {
-              "program.ts": `let source = new ArrayBuffer(100);
+              "program.ts": `${keepsPageOfBuffers(100)}let source = new ArrayBuffer(100);
 const small: (string | null)[] = [];
 for (let i = 0; i < 200_000; i++) small.push("s".repeat(60 + (i % 140)) + i);
 for (let i = 0; i < small.length; i += 2) small[i] = null;
@@ -2446,7 +2454,7 @@ const ballast: unknown[] = new Array(20_000).fill(null);
 for (let i = 0; i < ballast.length; i++) ballast[i] = { at: i };
 ballast.fill(null);
 Bun.gc(true);
-const held: unknown[] = new Array(60_000).fill(null);
+const held: unknown[] = new Array(${moreBuffersThanFit}).fill(null);
 const taken: unknown[] = new Array(100_000).fill(null);
 let places = 0;
 for (let size = 64 * 1024 * 1024; size >= 4096; size /= 2) {

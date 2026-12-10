@@ -310,7 +310,7 @@ function requiredImports(cfg: Config): string[] {
  * source of each is checked in test/internal/build-hardened-flags.test.ts where it is at hand.)
  */
 function requiredStrings(cfg: Config): string[] {
-  if (!cfg.mallocDomains || cfg.asan) return [];
+  if (!cfg.hardenedMalloc || cfg.asan) return [];
   return [
     "the address window of domain",
     "error: no memory for the heaps of WebKit's allocator",

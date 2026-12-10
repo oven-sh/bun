@@ -21,7 +21,7 @@ pub(crate) struct Message {
     bytes: Bytes,
 }
 
-#[cfg(not(any(debug_assertions, bun_malloc_domains)))]
+#[cfg(not(any(debug_assertions, bun_hardened_malloc)))]
 const _: () = assert!(size_of::<Message>() == 128);
 
 pub(crate) type TransferList<'l, 'a> = Option<MarkedList<'l, JsLocal<'a, JSObject>>>;
@@ -31,9 +31,9 @@ pub(crate) type Ports<'p, 'a> = Option<&'p dyn Fn(usize) -> Option<JsLocal<'a>>>
 pub(super) type Attachments = SmallVec<[Attachment; 1]>;
 
 /// A script chooses them, and a queued message lies among Rust's objects (`global_allocator/sorted.rs`).
-#[cfg(bun_malloc_domains)]
+#[cfg(bun_hardened_malloc)]
 type FewBytes = Box<[u8; Bytes::FEW]>;
-#[cfg(not(bun_malloc_domains))]
+#[cfg(not(bun_hardened_malloc))]
 type FewBytes = [u8; Bytes::FEW];
 
 enum Bytes {
@@ -262,7 +262,7 @@ impl Message {
     #[inline]
     pub(crate) fn empty() -> Self {
         let few = [0; Bytes::FEW];
-        #[cfg(bun_malloc_domains)]
+        #[cfg(bun_hardened_malloc)]
         let few = Box::new(few);
         Self {
             attachments: Attachments::new(),

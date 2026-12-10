@@ -195,10 +195,10 @@ if (extraArgs.length || isWindows) {
   process.exit(0);
 }
 
-// What the allocator does for a build with `--cfg=bun_malloc_domains`. Other flags need another target folder.
+// What the allocator does for a build with `--cfg=bun_hardened_malloc`. Other flags need another target folder.
 if (process.platform === "linux") {
   const args = ["test", "-p", "bun_malloc"];
-  const flags = "--cfg=bun_malloc_domains --cfg=bun_hardened";
+  const flags = "--cfg=bun_hardened_malloc --cfg=bun_hardened";
   programs.push(
     start("bun_malloc with domains", "cargo", args, {
       cwd: repo,

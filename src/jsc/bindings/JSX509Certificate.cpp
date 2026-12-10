@@ -507,7 +507,7 @@ JSUint8Array* JSX509Certificate::computeRaw(ncrypto::X509View view, JSGlobalObje
 
     BUF_MEM* bptr = bio;
 
-#if BUSE(MIMALLOC_DOMAINS)
+#if BUSE(HARDENED_MALLOC)
     // A copy: the buffer of the BIO is BoringSSL's, and scripts read and write only what was allocated as bytes.
     RELEASE_AND_RETURN(scope, Bun::createBuffer(globalObject, std::span(reinterpret_cast<const uint8_t*>(bptr->data), bptr->length)));
 #else

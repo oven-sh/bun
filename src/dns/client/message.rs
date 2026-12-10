@@ -55,22 +55,22 @@ const REFUSED: u16 = 5;
 
 /// Behind the counts of an `Rc<[u8]>` the bytes, which come from the network, would lie among Rust's objects. With domains they have a block of
 /// their own (see `bun_alloc`).
-#[cfg(bun_malloc_domains)]
+#[cfg(bun_hardened_malloc)]
 type SharedBytes = Rc<Box<[u8]>>;
-#[cfg(not(bun_malloc_domains))]
+#[cfg(not(bun_hardened_malloc))]
 type SharedBytes = Rc<[u8]>;
 
 fn collect_shared(bytes: impl Iterator<Item = u8>) -> SharedBytes {
-    #[cfg(bun_malloc_domains)]
+    #[cfg(bun_hardened_malloc)]
     return Rc::new(bytes.collect());
-    #[cfg(not(bun_malloc_domains))]
+    #[cfg(not(bun_hardened_malloc))]
     bytes.collect()
 }
 
 fn share(bytes: &[u8]) -> SharedBytes {
-    #[cfg(bun_malloc_domains)]
+    #[cfg(bun_hardened_malloc)]
     return Rc::new(bytes.into());
-    #[cfg(not(bun_malloc_domains))]
+    #[cfg(not(bun_hardened_malloc))]
     bytes.into()
 }
 

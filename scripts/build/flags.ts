@@ -469,8 +469,8 @@ export const globalFlags: Flag[] = [
     desc: "No stack protector (pin the toolchain-independent default)",
   },
   {
-    flag: "-DBUN_MALLOC_DOMAINS=1",
-    when: c => c.mallocDomains,
+    flag: "-DBUN_HARDENED_MALLOC=1",
+    when: c => c.hardenedMalloc,
     desc: "Kinds of memory have addresses of their own",
   },
   {

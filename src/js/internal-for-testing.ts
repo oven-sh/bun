@@ -969,7 +969,7 @@ export const aotNameClass: (text: string) => string | undefined = $newCppFunctio
   1,
 );
 
-// Where memory comes from in a build with --malloc-domains=on, which keeps the bytes that scripts read and write apart from everything else.
+// Where memory comes from in a build with --hardened-malloc=on, which keeps the bytes that scripts read and write apart from everything else.
 export const dedicatedByteRange = {
   containsBytesOf: $newCppFunction("InternalForTesting.cpp", "jsFunction_bytesAreInDedicatedRange", 1) as (
     bytes: ArrayBuffer | SharedArrayBuffer | ArrayBufferView,

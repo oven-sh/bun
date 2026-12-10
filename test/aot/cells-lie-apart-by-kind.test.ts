@@ -1,11 +1,11 @@
-// In a build with --malloc-domains=on the cells that hold words of input (arrays with their storage, BigInts, the frames of suspended functions, the tables of Map and
+// In a build with --hardened-malloc=on the cells that hold words of input (arrays with their storage, BigInts, the frames of suspended functions, the tables of Map and
 // Set) have a space for each kind, and an address that has held cells of one kind holds none of another kind later.
 import { expect } from "bun:test";
 import { bunEnv, bunExe, isASAN, isDebug, tempDir } from "harness";
 import { join } from "node:path";
 import { locksEnvironment } from "./hardened";
 import { run } from "./harness/run";
-import { hasMallocDomains } from "./malloc-domains";
+import { hasHardenedMalloc } from "./hardened-malloc";
 import { test } from "./supported";
 
 const env = { ...bunEnv, BUN_FEATURE_FLAG_INTERNAL_FOR_TESTING: "1" };
@@ -20,8 +20,8 @@ async function printedBy(program: string) {
   return { printed: stdout && JSON.parse(stdout), stderr, exitCode };
 }
 
-// A locked environment opens bun:internal-for-testing to no compiled code. In a debug build compiled BigInt arithmetic fails an assertion in JSCell::finishCreation, with and without --malloc-domains.
-const testHere = test.skipIf(!hasMallocDomains || isASAN || isDebug || locksEnvironment);
+// A locked environment opens bun:internal-for-testing to no compiled code. In a debug build compiled BigInt arithmetic fails an assertion in JSCell::finishCreation, with and without --hardened-malloc.
+const testHere = test.skipIf(!hasHardenedMalloc || isASAN || isDebug || locksEnvironment);
 
 testHere("every live cell of a kind lies in the space of its kind, however it was made", async () => {
   const { printed, ...rest } = await printedBy(`

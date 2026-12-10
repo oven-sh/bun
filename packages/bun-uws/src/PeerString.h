@@ -10,7 +10,7 @@ extern "C" void __attribute__((__noreturn__)) Bun__outOfMemory(void);
 namespace uWS {
 
 /* Characters that a peer chooses, see us_malloc_bytes. (Up to 15 of them lie in the string itself, wherever that is.) */
-#if defined(BUN_MALLOC_DOMAINS) && !defined(LIBUS_ASAN)
+#if defined(BUN_HARDENED_MALLOC) && !defined(LIBUS_ASAN)
 template <typename T>
 struct BytesAllocator {
     using value_type = T;

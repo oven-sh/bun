@@ -1,4 +1,4 @@
-//! Domains: an address that held a block of one domain never holds a block of another. Only with `bun_malloc_domains`.
+//! Domains: an address that held a block of one domain never holds a block of another. Only with `bun_hardened_malloc`.
 //!
 //! Each domain has a window of the address space, where nothing is mapped until it is used, and is unmapped again when it
 //! is free. In a domain of typed heaps, each group of slices is bound for good to the one heap and size that first needs it.
@@ -13,7 +13,7 @@ use crate::heap::Heap;
 use crate::meta::{self, Record};
 use crate::{os, report};
 
-pub(crate) const ENABLED: bool = cfg!(bun_malloc_domains);
+pub(crate) const ENABLED: bool = cfg!(bun_hardened_malloc);
 
 /// With the last one, in which there are no heaps.
 pub(crate) const COUNT: usize = 13;
@@ -113,7 +113,7 @@ pub(crate) fn set_aside(size: usize) -> Option<usize> {
     let start = next.get();
     next.set(start + size + GROUP);
     let _guard = arena::MAP_LOCK.lock();
-    os::map_at(start, size, true).ok()?;
+    os::map_at(start, size, os::MapFor::SmallBlocks).ok()?;
     Some(start)
 }
 
@@ -312,6 +312,10 @@ pub(crate) struct Bound {
 impl Bound {
     pub(crate) fn is_bound(&self) -> bool {
         self.owner.load(Acquire) != 0
+    }
+
+    pub(crate) fn is_first_of_owner(&self) -> bool {
+        self.is_bound() && self.ordinal.get() == 0
     }
 
     /// The group has room again.

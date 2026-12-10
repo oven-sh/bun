@@ -211,7 +211,7 @@ pub(crate) fn reserve(hint: usize, size: usize, commit: bool) -> Option<usize> {
 /// Address space that a limit leaves, after what stays for stacks, files and other code: most of that cannot cope with a
 /// failure, and the caller of `malloc` may. A domain that has a lot leaves more, for the others.
 #[cfg(target_os = "linux")]
-fn address_space_left(mapped: Option<usize>) -> usize {
+pub(crate) fn address_space_left(mapped: Option<usize>) -> usize {
     const USUAL: usize = 128 << 20;
     /// For each field of `/proc/self/statm`, what was in no domain when it was last read.
     static OUTSIDE: [AtomicUsize; 6] = [const { AtomicUsize::new(0) }; 6];
@@ -264,9 +264,10 @@ fn address_space_left(mapped: Option<usize>) -> usize {
 pub(crate) fn map_at(
     start: usize,
     size: usize,
-    is_for_small_blocks: bool,
+    purpose: super::MapFor,
 ) -> Result<(), super::MapError> {
     use super::MapError::{NoMemory, Occupied};
+    use super::MapFor::{FirstOfSize, LargeBlocks};
     /// How much to map before looking at the limits again.
     const STEP: usize = 16 << 20;
     /// The caller of `malloc` for a small block seldom copes with a failure. So when the limit is near, each domain still
@@ -275,6 +276,9 @@ pub(crate) fn map_at(
     static TAKEN: [AtomicUsize; domain::COUNT] = [const { AtomicUsize::new(0) }; domain::COUNT];
     /// A domain that has less than this gets it if the system does: without its first blocks a process does not start.
     const FOR_FIRST_BLOCKS: usize = 1 << 20;
+    /// All domains together get this much more for `FirstOfSize`, if the system has it.
+    const FOR_FIRST_OF_SIZE: usize = 16 << 20;
+    static TAKEN_FOR_FIRST: AtomicUsize = AtomicUsize::new(0);
     /// What any domain may still map.
     static LEFT: AtomicUsize = AtomicUsize::new(0);
     let domain = domain::of(start).unwrap_or(0);
@@ -282,10 +286,20 @@ pub(crate) fn map_at(
     if mapped > FOR_FIRST_BLOCKS && size > LEFT.get() {
         if size <= address_space_left(Some(mapped)) {
             TAKEN[domain].set(0);
+            TAKEN_FOR_FIRST.set(0);
             LEFT.set((address_space_left(Some(usize::MAX)).min(STEP)).max(size));
+        } else if purpose == FirstOfSize && TAKEN_FOR_FIRST.get() + size <= FOR_FIRST_OF_SIZE {
+            TAKEN_FOR_FIRST.set(TAKEN_FOR_FIRST.get() + size);
         } else {
             let taken = TAKEN[domain].get() + size;
-            if !is_for_small_blocks || taken > FOR_SMALL_BLOCKS || size > address_space_left(None) {
+            let room = address_space_left(None);
+            // More while there is plenty: the mark stack of a collection is small blocks.
+            let is_largest = domain::MAPPED.iter().all(|it| it.get() <= mapped);
+            let most = match is_largest {
+                true => FOR_SMALL_BLOCKS,
+                false => (room / 4).clamp(FOR_SMALL_BLOCKS, 2 * FOR_SMALL_BLOCKS),
+            };
+            if purpose == LargeBlocks || taken > most || size > room {
                 return Err(NoMemory);
             }
             TAKEN[domain].set(taken);

@@ -132,7 +132,7 @@
 #include <stdint.h>
 
 /* Memory for bytes that a peer chooses. us_free() frees it. In a build with domains it lies apart from everything that has pointers. */
-#if defined(BUN_MALLOC_DOMAINS) && !defined(LIBUS_ASAN)
+#if defined(BUN_HARDENED_MALLOC) && !defined(LIBUS_ASAN)
 #ifdef __cplusplus
 extern "C" {
 #endif

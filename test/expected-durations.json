@@ -51973,6 +51973,10 @@
     "default": 6000,
     "asan": 24000
   },
+  "aot/stacks-of-promises-that-wait-in-a-ring.test.ts": {
+    "default": 2500,
+    "asan": 10000
+  },
   "aot/steps-of-array-patterns-are-taken-once.test.ts": {
     "default": 2500,
     "asan": 10000

@@ -20,14 +20,19 @@ const inner = {
 
 for (const [ofBarrel, barrel] of Object.entries(outer)) {
   for (const [ofLeaf, leaf] of Object.entries(inner)) {
-    for (const inPreload of [false, true]) {
-      test(`${ofBarrel} of a file${inPreload ? " that a preload mocks" : ""} and ${ofLeaf} of one that it imports`, async () => {
+    for (const [where, inPreload, imports] of [
+      ["", false, ""],
+      [" that a preload mocks", true, ""],
+      [" beside a CommonJS file", false, `import "./lighthouse.cjs";\n`],
+    ] as const) {
+      test(`${ofBarrel} of a file${where} and ${ofLeaf} of one that it imports`, async () => {
         const call = `vi.mock("./barrel.ts", ${barrel});\n`;
         using dir = tempDir("aot-mocked-below", {
           "package.json": "{}\n",
           "leaf.ts": `export const pick = () => "real";\nexport const rest = "rest";\n`,
           "barrel.ts": `export * from "./leaf.ts";\n`,
-          "app.ts": `import { pick, rest } from "./barrel.ts";\nexport const read = () => pick() + " " + rest;\n`,
+          "app.ts": `${imports}import { pick, rest } from "./barrel.ts";\nexport const read = () => pick() + " " + rest;\n`,
+          "lighthouse.cjs": `exports.light = "on";\n`,
           "setup.ts": `import { jest, vi } from "bun:test";\n${inPreload ? call : ""}`,
           "a.test.ts": `import { jest, test, vi } from "bun:test";
 import { read } from "./app.ts";

@@ -4,7 +4,7 @@
  * notes in `ran` that it started. Commands that have to overlap wait for each other's files, never for time.
  */
 import { describe, expect, test } from "bun:test";
-import { bunEnv, bunExe, isWindows, nodeExeAtLeast, tempDir } from "harness";
+import { bunEnv, bunExe, isLinux, isWindows, nodeExeAtLeast, tempDir } from "harness";
 import {
   appendFileSync,
   existsSync,
@@ -1088,6 +1088,28 @@ describe.concurrent("how commands run", () => {
       exitCode: 143,
     });
   });
+
+  // libc blocks every signal around its fork(). A process that is stopped there forks once it goes on.
+  test.skipIf(!isLinux || !Bun.which("perl"))(
+    "a signal reaches the child of a fork() that was stopped with the signal blocked",
+    async () => {
+      const blocked = `
+        use POSIX;
+        my ($all, $old, $pending) = map { POSIX::SigSet->new } 1 .. 3;
+        $all->fillset;
+        sigprocmask(SIG_BLOCK, $all, $old);
+        syswrite STDOUT, "started\\n";
+        # It has been stopped: only what continues it leaves SIGCONT pending.
+        do { select(undef, undef, undef, 0.01); sigpending($pending) } until $pending->ismember(SIGCONT) || !-f "ran";
+        fork;
+        sigprocmask(SIG_SETMASK, $old);
+        sleep 1 while -f "ran"`.replaceAll("$", () => "$$");
+      expect(await signalled(`exec perl -e '${blocked}'`, `if (text.includes("started")) signal("SIGTERM");`)).toEqual({
+        said: "[ar] started\nbuild stopped: interrupted by SIGTERM.\nlistening: 0\n",
+        exitCode: 143,
+      });
+    },
+  );
 
   test.skipIf(isWindows)("SIGINT to the build alone stops a command that ignores it", async () => {
     const heard = `if (text.includes("started")) signal("SIGINT");`;

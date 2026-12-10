@@ -10,10 +10,12 @@ use super::outbound_fields::takes_one_value;
 use crate::generated_bindgen::h2_frame_parser::H2PseudoHeader;
 
 struct Lengths {
+    /// With [`IS_SENSITIVE`].
     name: u32,
     value: u32,
-    is_sensitive: bool,
 }
+
+const IS_SENSITIVE: u32 = 1 << 31;
 
 #[derive(Default)]
 pub(crate) struct InboundFields {
@@ -35,12 +37,12 @@ fn find_pseudo_header(name: &[u8]) -> Option<H2PseudoHeader> {
 
 impl InboundFields {
     pub(crate) fn push(&mut self, name: &[u8], value: &[u8], is_sensitive: bool) {
+        debug_assert!(name.len() < IS_SENSITIVE as usize);
         self.bytes.extend_from_slice(name);
         self.bytes.extend_from_slice(value);
         self.lengths.push(Lengths {
-            name: name.len() as u32,
+            name: name.len() as u32 | if is_sensitive { IS_SENSITIVE } else { 0 },
             value: value.len() as u32,
-            is_sensitive,
         });
     }
 
@@ -69,7 +71,7 @@ impl InboundFields {
 
         let mut rest = &self.bytes[..];
         for (lengths, index) in self.lengths.iter().zip((0..).step_by(2)) {
-            let (name, after) = rest.split_at(lengths.name as usize);
+            let (name, after) = rest.split_at((lengths.name & !IS_SENSITIVE) as usize);
             let (value, after) = after.split_at(lengths.value as usize);
             rest = after;
 
@@ -80,7 +82,7 @@ impl InboundFields {
             let value = heap.create_latin1_string(value);
             raw.put_element(heap, index, js_name.as_value())?;
             raw.put_element(heap, index + 1, value.as_value())?;
-            if lengths.is_sensitive {
+            if lengths.name & IS_SENSITIVE != 0 {
                 sensitive.put_element(heap, sensitive.as_seen().length(), js_name.as_value())?;
             }
 

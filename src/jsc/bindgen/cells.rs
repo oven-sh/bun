@@ -265,6 +265,23 @@ impl<T> WeakWrapper<T> {
     }
 }
 
+/// As [`WeakRealm`], of any object.
+pub struct WeakObject(OwnedWeakImpl);
+
+impl JsLocal<'_, JSObject> {
+    pub fn downgrade(self) -> WeakObject {
+        // SAFETY: it is a cell, and alive.
+        WeakObject(unsafe { JSC__WeakImpl__allocate(self.0) })
+    }
+}
+
+impl WeakObject {
+    pub fn get<'a>(&self, heap: &JsHeap<'a>) -> Option<JsLocal<'a, JSObject>> {
+        let object = self.0.get(heap);
+        (!object.is_empty()).then(|| JsLocal::from_raw(object))
+    }
+}
+
 /// As [`WeakRealm`], of any value. What is no cell does not go away.
 pub struct WeakValue(CellOrNot);
 

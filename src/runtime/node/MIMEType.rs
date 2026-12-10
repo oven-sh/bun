@@ -1,7 +1,7 @@
 //! `util.MIMEType` and `util.MIMEParams`: <https://mimesniff.spec.whatwg.org/#understanding-mime-types>
 #![forbid(unsafe_code)]
 
-use core::cell::RefCell;
+use core::cell::Cell;
 
 use bun_alloc::AllocError;
 use bun_collections::smallvec::SmallVec;
@@ -12,6 +12,7 @@ use bun_jsc::bindgen::{
     Error, JsHeap, JsLocal, JsPayload as _, JsScope, JsStructure, JsWrapper, Result,
 };
 use bun_jsc::{ErrorCode, JSMap, JSObject, JSString, JsResult};
+use bun_ptr::CellExt as _;
 
 use crate::generated_bindgen::mime_type::{js_MIMEParams, js_MIMEType};
 
@@ -368,23 +369,28 @@ impl MIMEParams {
     }
 }
 
-/// To release a string can run the finalizer of an addon, so none is while a cell is borrowed.
+/// To release a string can run the finalizer of an addon, so none is while a part is read.
 pub(crate) struct MIMEType {
-    type_: RefCell<WTFString>,
-    subtype: RefCell<WTFString>,
+    type_: Part,
+    subtype: Part,
 }
 
-fn get_part<'a>(part: &RefCell<WTFString>, heap: &JsHeap<'a>) -> JsResult<Text<'a>> {
-    let part = heap.prepare_string(&part.borrow());
-    Ok(part.finish(heap))
+/// Empty while it is read.
+type Part = Cell<Option<WTFString>>;
+
+#[inline]
+fn read_part<R>(part: &Part, f: impl FnOnce(&WTFString) -> R) -> R {
+    let taken = part.take();
+    let result = f(taken.as_ref().expect("no script runs meanwhile"));
+    part.put_back(taken);
+    result
 }
 
-fn set_part<'a>(
-    part: &RefCell<WTFString>,
-    heap: &JsHeap<'a>,
-    name: &str,
-    value: Text<'a>,
-) -> Result<'a, ()> {
+fn get_part<'a>(part: &Part, heap: &JsHeap<'a>) -> JsResult<Text<'a>> {
+    Ok(read_part(part, |it| heap.prepare_string(it)).finish(heap))
+}
+
+fn set_part<'a>(part: &Part, heap: &JsHeap<'a>, name: &str, value: Text<'a>) -> Result<'a, ()> {
     let value = WTFString::from(&*value.resolve(heap)?);
     require_token(
         heap,
@@ -392,7 +398,7 @@ fn set_part<'a>(
         value.to_encoded_slice(),
         value.to_encoded_slice(),
     )?;
-    Ok(heap.release(part.replace(value.try_into_ascii_lowercase()?))?)
+    Ok(heap.release(part.replace(Some(value.try_into_ascii_lowercase()?)))?)
 }
 
 impl MIMEType {
@@ -419,8 +425,8 @@ impl MIMEType {
 
         let params = give_map(MIMEParams.into_js(heap), heap);
         parse_params(heap, map_of(params, heap), rest)?;
-        let type_ = RefCell::new(WTFString::try_copy_ascii_lowercase(type_)?);
-        let subtype = RefCell::new(WTFString::try_copy_ascii_lowercase(subtype)?);
+        let type_ = Cell::new(Some(WTFString::try_copy_ascii_lowercase(type_)?));
+        let subtype = Cell::new(Some(WTFString::try_copy_ascii_lowercase(subtype)?));
         let this = structure.create(heap, Self { type_, subtype });
         js_MIMEType::set_params(this, heap, params);
         Ok(this)
@@ -447,13 +453,16 @@ impl MIMEType {
     }
 
     fn serialize(&self, params: EncodedSlice<'_>) -> core::result::Result<WTFString, AllocError> {
-        let (type_, subtype) = (self.type_.borrow(), self.subtype.borrow());
         let [slash, semicolon] = [b"/", b";"].map(|it| EncodedSlice::latin1(it));
-        let (type_, subtype) = (type_.to_encoded_slice(), subtype.to_encoded_slice());
-        if params.len == 0 {
-            return WTFString::try_concat([type_, slash, subtype]);
-        }
-        WTFString::try_concat([type_, slash, subtype, semicolon, params])
+        read_part(&self.type_, |type_| {
+            read_part(&self.subtype, |subtype| {
+                let (type_, subtype) = (type_.to_encoded_slice(), subtype.to_encoded_slice());
+                if params.len == 0 {
+                    return WTFString::try_concat([type_, slash, subtype]);
+                }
+                WTFString::try_concat([type_, slash, subtype, semicolon, params])
+            })
+        })
     }
 
     pub(crate) fn get_essence<'a>(&self, heap: &JsHeap<'a>) -> Result<'a, Text<'a>> {

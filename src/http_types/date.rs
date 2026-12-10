@@ -9,7 +9,7 @@ const MONTHS: [&str; 12] = [
     "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
 ];
 
-fn write(buffer: &mut [u8; 32], seconds: i64, year_to_write: impl FnOnce(i32) -> i32) -> &[u8] {
+fn write(buffer: &mut [u8; 32], seconds: i64, year_to_write: fn(i32) -> i32) -> &[u8] {
     let days = seconds.div_euclid(S_PER_DAY.into());
     let seconds = seconds.rem_euclid(S_PER_DAY.into()) as u32;
     let (year, month, day) = civil_from_days(days);

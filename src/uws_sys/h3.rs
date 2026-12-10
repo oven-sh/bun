@@ -72,7 +72,7 @@ impl Request {
         Some(value.as_slice()).filter(|value| !value.is_empty())
     }
     /// `:authority`, or the `Host` field that stands in for it, comes last as `host`.
-    pub fn fields(&self) -> impl Iterator<Item = (&[u8], &[u8])> {
+    pub fn fields(&self) -> impl Iterator<Item = (&[u8], &[u8])> + Clone {
         let list = c::uws_h3_req_get_headers(self).as_slice().iter();
         list.map(|header| (header.name_bytes(), header.value_bytes()))
             .filter(|(name, _)| !name.starts_with(b":") && name != b"host")

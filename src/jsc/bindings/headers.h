@@ -45,7 +45,6 @@ CPP_DECL JSC::EncodedJSValue SystemError__toTypeErrorInstance(const SystemError*
 
 #pragma mark - JSC::JSString
 
-CPP_DECL bool JSC__JSString__is8Bit(const JSC::JSString* arg0);
 CPP_DECL size_t JSC__JSString__length(const JSC::JSString* arg0);
 CPP_DECL BunString JSC__JSString__view(JSC::JSString* arg0, JSC::JSGlobalObject* arg1, const JSC::JSString** owner);
 

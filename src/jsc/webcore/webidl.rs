@@ -2,7 +2,7 @@
 
 use core::cell::Ref;
 
-use bun_alloc::AllocError;
+use bun_alloc::{AllocError, BabyVec};
 use bun_collections::HashMap;
 use bun_collections::smallvec::SmallVec;
 use bun_core::strings::CodeUnits;
@@ -18,13 +18,27 @@ use crate::{
 
 pub type Pair = (WTFString, WTFString);
 
-/// Fails where a `WTF::Vector` with elements of `element_size` would.
-pub fn try_push<T>(
-    list: &mut Vec<T>,
-    element: T,
-    element_size: usize,
-) -> core::result::Result<(), T> {
-    if list.len() >= bun_core::String::max_length() / element_size || list.try_reserve(1).is_err() {
+/// For one more. It grows as a `WTF::Vector<T>` does, which starts at 16.
+#[inline]
+pub fn try_make_room<T>(list: &mut BabyVec<T>) -> core::result::Result<(), AllocError> {
+    let length = list.len();
+    if length < list.capacity() {
+        return Ok(());
+    }
+    let capacity = match length {
+        ..16 => (length * 2).clamp(4, 16),
+        _ => (length + length / 2).min(i32::MAX as usize / size_of::<T>()),
+    };
+    if capacity <= length {
+        return Err(AllocError);
+    }
+    list.try_reserve_exact(capacity - length)
+}
+
+/// Fails where a `WTF::Vector<T>` would.
+pub fn try_push<T>(list: &mut BabyVec<T>, element: T) -> core::result::Result<(), T> {
+    if list.len() >= bun_core::String::max_length() / size_of::<T>() || try_make_room(list).is_err()
+    {
         return Err(element);
     }
     list.push(element);
@@ -37,7 +51,7 @@ pub type Removed<T> = (Option<T>, Vec<T>);
 /// Of what is at `start` or after it.
 #[inline]
 pub fn remove_all<T>(
-    list: &mut Vec<T>,
+    list: &mut BabyVec<T>,
     start: usize,
     is_removed: impl Fn(&T) -> bool,
 ) -> Removed<T> {
@@ -54,7 +68,10 @@ pub fn remove_all<T>(
     if kept + 1 == list.len() {
         return (list.pop(), Vec::new());
     }
-    (None, list.drain(kept..).collect())
+    let mut removed = Vec::with_capacity(list.len() - kept);
+    removed.extend((kept..list.len()).map_while(|_| list.pop()));
+    removed.reverse();
+    (None, removed)
 }
 
 /// By code units. It is stable.

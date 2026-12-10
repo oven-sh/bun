@@ -180,7 +180,7 @@ impl<'a> Request<'a> {
     }
 
     #[inline]
-    pub fn fields(&self) -> impl ExactSizeIterator<Item = Field<'a>> + use<'a> {
+    pub fn fields(&self) -> impl ExactSizeIterator<Item = Field<'a>> + Clone + use<'a> {
         self.fields.iter().map(Cell::get)
     }
 

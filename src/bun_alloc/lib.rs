@@ -46,7 +46,7 @@ pub use arena_box::ArenaBox;
 /// allocator handle is kept inline for lifetime checking. Growth/free route
 /// through `<&MimallocArena as Allocator>` (= `mi_heap_realloc_aligned` /
 /// `mi_free`); reclaimed on arena `reset`/`Drop`.
-pub type ArenaVec<'a, T> = BabyVec<'a, T>;
+pub type ArenaVec<'a, T> = BabyVec<T, &'a MimallocArena>;
 pub use mimalloc_arena::{ArenaString, ArenaVecExt};
 
 /// `bumpalo::collections::Vec::from_iter_in` parity for [`ArenaVec`].

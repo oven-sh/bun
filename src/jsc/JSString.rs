@@ -25,7 +25,6 @@ unsafe extern "C" {
         owner: &mut &'a JSString,
     ) -> StringView<'a>;
     safe fn JSC__JSString__length(this: &JSString) -> usize;
-    safe fn JSC__JSString__is8Bit(this: &JSString) -> bool;
     fn JSC__JSString__substringOfResolved(
         this: &JSString,
         global: &JSGlobalObject,
@@ -107,10 +106,6 @@ impl JSString {
 
     pub fn length(&self) -> usize {
         JSC__JSString__length(self)
-    }
-
-    pub fn is_8bit(&self) -> bool {
-        JSC__JSString__is8Bit(self)
     }
 
     #[inline(always)]

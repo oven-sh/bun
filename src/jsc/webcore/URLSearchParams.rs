@@ -2,15 +2,15 @@
 
 use core::cell::{Cell, Ref, RefCell};
 
-use bun_alloc::AllocError;
+use bun_alloc::{AllocError, BabyVec};
 use bun_collections::HashMap;
 use bun_collections::smallvec::SmallVec;
 use bun_core::strings::CodeUnits;
-use bun_core::{EncodedSlice, WTFString, WTFStringImplExt as _};
+use bun_core::{EncodedSlice, String, WTFString, WTFStringImplExt as _};
 use bun_url::form_urlencoded;
 
 use super::inspect;
-use super::webidl::{self, IterationKind, Pair, StringType};
+use super::webidl::{self, IterationKind, Pair, StringType, try_push};
 use crate::bindgen::{JsHeap, JsLocal, JsNewTarget, JsPayload, JsScope, JsWrapper, Result};
 use crate::generated_bindgen::domurl::js_URLSearchParamsIterator;
 use crate::js_object::Identifier;
@@ -19,17 +19,13 @@ use crate::{JSArray, JSObject, JSString, JsResult};
 /// To release a string can run the finalizer of an addon, so none is while `pairs` is borrowed.
 #[derive(Default)]
 pub struct URLSearchParams {
-    pairs: RefCell<Vec<Pair>>,
+    pairs: RefCell<BabyVec<Pair>>,
     /// The URL whose parameters these are serializes them when it is next read.
     pub(super) has_changed: Cell<bool>,
 }
 
-fn try_push(pairs: &mut Vec<Pair>, pair: Pair) -> core::result::Result<(), Pair> {
-    webidl::try_push(pairs, pair, size_of::<Pair>())
-}
-
-fn parse(search: EncodedSlice<'_>) -> core::result::Result<Vec<Pair>, AllocError> {
-    let mut pairs = Vec::new();
+fn parse(search: EncodedSlice<'_>) -> core::result::Result<BabyVec<Pair>, AllocError> {
+    let mut pairs = BabyVec::new();
     let query = search.substring(search.starts_with_ascii(b"?").into());
     form_urlencoded::parse(query, |name, value| {
         try_push(&mut pairs, (name, value)).map_err(|_| AllocError)
@@ -48,15 +44,17 @@ enum Refusal {
     TooMany,
 }
 
+type Converted = SmallVec<[Pair; 16]>;
+
 enum Init {
-    Pairs(core::result::Result<Vec<Pair>, Refusal>),
+    Pairs(core::result::Result<BabyVec<Pair>, Refusal>),
     Search(WTFString),
 }
 
 impl Init {
     fn convert<'a>(cx: &mut JsScope<'a>, init: JsLocal<'a>) -> JsResult<Self> {
         if init.is_undefined() {
-            return Ok(Self::Pairs(Ok(Vec::new())));
+            return Ok(Self::Pairs(Ok(BabyVec::new())));
         }
         let Some(object) = init.downcast::<JSObject>() else {
             return Ok(Self::Search(StringType::Usv.convert(cx, init)?));
@@ -64,24 +62,30 @@ impl Init {
         let Some(method) = object.iterator_method(cx)? else {
             return Ok(Self::Pairs(Ok(Self::convert_record(cx, object)?)));
         };
-        let mut result = Ok(Vec::new());
+        let (mut result, limit) = (
+            Ok(Converted::new()),
+            String::max_length() / size_of::<Pair>(),
+        );
         webidl::convert_sequence_of_pairs(cx, object, method, StringType::Usv, |pair| {
-            if let Ok(pairs) = &mut result
-                && let Err(refusal) = (pair.ok_or(Refusal::NoPair))
-                    .and_then(|pair| try_push(pairs, pair).map_err(|_| Refusal::TooMany))
-            {
-                result = Err(refusal);
+            if let Ok(pairs) = &mut result {
+                match pair {
+                    Some(pair) if pairs.len() < limit && pairs.try_reserve(1).is_ok() => {
+                        pairs.push(pair);
+                    }
+                    Some(_) => result = Err(Refusal::TooMany),
+                    None => result = Err(Refusal::NoPair),
+                }
             }
             Ok(())
         })?;
-        Ok(Self::Pairs(result))
+        Ok(Self::Pairs(result.map(|it| it.into_boxed_slice().into())))
     }
 
     fn convert_record<'a>(
         cx: &mut JsScope<'a>,
         record: JsLocal<'a, JSObject>,
-    ) -> JsResult<Vec<Pair>> {
-        let (mut pairs, mut may_repeat_names) = (Vec::new(), false);
+    ) -> JsResult<BabyVec<Pair>> {
+        let (mut pairs, mut may_repeat_names) = (Converted::new(), false);
         webidl::convert_record(cx, record, StringType::Usv, |pair| {
             may_repeat_names |= has_replacement_character(&pair.0);
             pairs.try_reserve(1).map_err(|_| AllocError)?;
@@ -89,9 +93,9 @@ impl Init {
             Ok(())
         })?;
         if may_repeat_names {
-            return cx.heap.unless_thrown(|| keep_last_values(&cx.heap, pairs));
+            pairs = (cx.heap).unless_thrown(|| keep_last_values(&cx.heap, pairs))?;
         }
-        Ok(pairs)
+        Ok(pairs.into_boxed_slice().into())
     }
 }
 
@@ -103,9 +107,9 @@ fn has_replacement_character(string: &WTFString) -> bool {
 }
 
 #[cold]
-fn keep_last_values(heap: &JsHeap<'_>, pairs: Vec<Pair>) -> Vec<Pair> {
+fn keep_last_values(heap: &JsHeap<'_>, pairs: Converted) -> Converted {
     let mut places = HashMap::<usize, (Identifier, usize)>::default();
-    let mut unique = Vec::<Pair>::with_capacity(pairs.len());
+    let mut unique = Converted::with_capacity(pairs.len());
     for pair in pairs {
         let name = Identifier::from_wtf(heap, &pair.0);
         match places.get(&name.address()) {
@@ -120,7 +124,7 @@ fn keep_last_values(heap: &JsHeap<'_>, pairs: Vec<Pair>) -> Vec<Pair> {
 }
 
 impl URLSearchParams {
-    fn with_pairs(pairs: Vec<Pair>) -> Self {
+    fn with_pairs(pairs: BabyVec<Pair>) -> Self {
         let pairs = RefCell::new(pairs);
         let has_changed = Cell::new(false);
         Self { pairs, has_changed }
@@ -134,7 +138,7 @@ impl URLSearchParams {
     pub(super) fn set_search(
         &self,
         search: EncodedSlice<'_>,
-    ) -> (Vec<Pair>, core::result::Result<(), AllocError>) {
+    ) -> (BabyVec<Pair>, core::result::Result<(), AllocError>) {
         self.has_changed.set(false);
         match parse(search) {
             Ok(pairs) => (self.pairs.replace(pairs), Ok(())),
@@ -313,7 +317,7 @@ impl URLSearchParams {
     }
 
     pub(crate) fn to_json<'a>(&self, heap: &JsHeap<'a>) -> Result<'a, JsLocal<'a, JSObject>> {
-        let pairs = Ref::map(self.pairs.borrow(), Vec::as_slice);
+        let pairs = Ref::map(self.pairs.borrow(), BabyVec::as_slice);
         webidl::group_by_name(heap, "URLSearchParams", pairs, |value| {
             heap.adopt_string(value).as_value()
         })

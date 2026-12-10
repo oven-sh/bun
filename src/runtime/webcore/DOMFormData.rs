@@ -2,15 +2,14 @@
 #![forbid(unsafe_code)]
 
 use core::cell::{Cell, Ref, RefCell};
-use std::rc::Rc;
 
-use bun_alloc::AllocError;
+use bun_alloc::{AllocError, BabyVec};
 use bun_collections::smallvec::SmallVec;
 use bun_core::{EncodedSlice, String, WTFString, WTFStringImplExt as _};
-use bun_jsc::bindgen::{JsHeap, JsLocal, JsPayload as _, JsScope, JsWrapper, Result, WeakValue};
+use bun_jsc::bindgen::{JsHeap, JsLocal, JsPayload as _, JsScope, JsWrapper, Result, WeakObject};
 use bun_jsc::webcore::webidl::{self, IterationKind, StringType};
 use bun_jsc::{JSArray, JSObject, JSString, JsResult, PreparedString};
-use bun_ptr::RefPtr;
+use bun_ptr::{CellExt as _, CellRefCounted, RefPtr};
 
 use super::blob::{Blob, BlobExt as _, RefCountedBlob};
 use crate::generated_bindgen::blob::js_Blob;
@@ -18,22 +17,34 @@ use crate::generated_bindgen::form_data::js_FormDataIterator;
 
 type Text<'a> = JsLocal<'a, JSString>;
 
+#[derive(CellRefCounted)]
 pub(crate) struct File {
+    ref_count: Cell<u32>,
     pub(crate) blob: RefPtr<RefCountedBlob>,
     pub(crate) name: WTFString,
     /// The entry is the same object for as long as JavaScript has it.
-    object: RefCell<Option<WeakValue>>,
+    object: Cell<Option<WeakObject>>,
 }
 
+const _: () = assert!(size_of::<File>() == 32);
+
 impl File {
-    fn new(blob: RefPtr<RefCountedBlob>, name: WTFString, object: Option<WeakValue>) -> Rc<Self> {
-        let object = RefCell::new(object);
-        Rc::new(Self { blob, name, object })
+    fn new(
+        blob: RefPtr<RefCountedBlob>,
+        name: WTFString,
+        object: Option<WeakObject>,
+    ) -> RefPtr<Self> {
+        RefPtr::new(Self {
+            ref_count: Cell::new(1),
+            blob,
+            name,
+            object: Cell::new(object),
+        })
     }
 
     fn to_js<'a>(&self, heap: &JsHeap<'a>) -> JsLocal<'a> {
-        if let Some(object) = (self.object.borrow().as_ref()).and_then(|it| it.get(heap)) {
-            return object;
+        if let Some(object) = self.object.with_taken(|it| it.as_ref()?.get(heap)) {
+            return object.as_value();
         }
         let blob = self.blob.dupe();
         blob.is_jsdom_file.set(true);
@@ -42,7 +53,7 @@ impl File {
             blob.name.set(String::from_wtf(self.name.clone()));
         }
         let object = js_Blob::create(heap, Blob::new(blob)).as_value();
-        self.object.replace(Some(WeakValue::new(object.as_value())));
+        self.object.set(Some(object.downgrade()));
         object.as_value()
     }
 }
@@ -50,12 +61,12 @@ impl File {
 #[derive(Clone)]
 pub(crate) enum Value {
     String(WTFString),
-    File(Rc<File>),
+    File(RefPtr<File>),
 }
 
 enum PreparedValue<'a> {
     String(PreparedString<'a>),
-    File(Rc<File>),
+    File(RefPtr<File>),
 }
 
 impl Value {
@@ -79,7 +90,10 @@ impl Value {
             Some(filename) => (StringType::Usv.convert(cx, filename)?, None),
             None => {
                 let name = blob.get_name_string().map_or(String::EMPTY, Clone::clone);
-                let object = (blob.is_jsdom_file.get()).then(|| WeakValue::new(value));
+                let object = value
+                    .downcast::<JSObject>()
+                    .filter(|_| blob.is_jsdom_file.get());
+                let object = object.map(JsLocal::downgrade);
                 (WTFString::try_from_string(name)?.into_well_formed(), object)
             }
         };
@@ -96,7 +110,7 @@ impl Value {
     fn prepare<'a>(&self, heap: &JsHeap<'a>) -> PreparedValue<'a> {
         match self {
             Self::String(string) => PreparedValue::String(heap.prepare_string(string)),
-            Self::File(file) => PreparedValue::File(Rc::clone(file)),
+            Self::File(file) => PreparedValue::File(RefPtr::clone(file)),
         }
     }
 }
@@ -119,16 +133,16 @@ fn is_named(entry: &Entry, name: EncodedSlice<'_>) -> bool {
 /// To release a string can run the finalizer of an addon, so none is while `entries` is borrowed.
 #[derive(Default)]
 pub(crate) struct DOMFormData {
-    entries: RefCell<Vec<Entry>>,
+    entries: RefCell<BabyVec<Entry>>,
 }
 
 impl DOMFormData {
     pub(crate) fn entry_list(&self) -> Ref<'_, [Entry]> {
-        Ref::map(self.entries.borrow(), Vec::as_slice)
+        Ref::map(self.entries.borrow(), BabyVec::as_slice)
     }
 
     pub(crate) fn push(&self, entry: Entry) -> core::result::Result<(), AllocError> {
-        let result = webidl::try_push(&mut self.entries.borrow_mut(), entry, size_of::<Entry>());
+        let result = webidl::try_push(&mut self.entries.borrow_mut(), entry);
         result.map_err(|_| AllocError)
     }
 

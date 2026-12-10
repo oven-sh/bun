@@ -1,10 +1,9 @@
 //! `Bun.CookieMap`
 #![forbid(unsafe_code)]
 
-use core::cell::{Cell, RefCell};
-use std::rc::Rc;
+use core::cell::{Cell, Ref, RefCell, RefMut};
 
-use bun_alloc::AllocError;
+use bun_alloc::{AllocError, BabyVec};
 use bun_collections::smallvec::SmallVec;
 use bun_core::{EncodedSlice, WTFString, WTFStringImplExt as _};
 use bun_jsc::bindgen::{
@@ -13,6 +12,7 @@ use bun_jsc::bindgen::{
 use bun_jsc::js_object::Identifier;
 use bun_jsc::webcore::webidl::{self, IterationKind, Pair, Removed, StringType};
 use bun_jsc::{JSArray, JSGlobalObject, JSObject, JSString, JsResult};
+use bun_ptr::{CellRefCounted, RefPtr};
 use bun_url::uri_component;
 use bun_uws::AnyResponse;
 
@@ -26,9 +26,9 @@ type Text<'a> = JsLocal<'a, JSString>;
 #[derive(Clone, Default)]
 struct Cookies {
     /// What the client has sent.
-    original: Vec<Pair>,
+    original: BabyVec<Pair>,
     /// What the client is told.
-    modified: Vec<CookieRef>,
+    modified: BabyVec<CookieRef>,
 }
 
 fn is_named(candidate: &WTFString, name: EncodedSlice<'_>) -> bool {
@@ -38,7 +38,7 @@ fn is_named(candidate: &WTFString, name: EncodedSlice<'_>) -> bool {
 impl Cookies {
     fn find<R>(&self, name: EncodedSlice<'_>, f: impl FnOnce(&WTFString) -> R) -> Option<R> {
         match self.modified.iter().find(|it| is_named(&it.name, name)) {
-            Some(cookie) => cookie.has_value().then(|| f(&cookie.value.borrow())),
+            Some(cookie) => cookie.has_value().then(|| f(&cookie.value())),
             None => (self.original.iter().find(|it| is_named(&it.0, name))).map(|it| f(&it.1)),
         }
     }
@@ -50,6 +50,11 @@ impl Cookies {
         )
     }
 
+    fn push_modified(&mut self, cookie: CookieRef) {
+        webidl::try_make_room(&mut self.modified).unwrap_or_else(|_| bun_core::out_of_memory());
+        self.modified.push(cookie);
+    }
+
     /// `f` gets the name and the value at `index`, or after the deleted cookies that are there.
     fn next<R>(
         &self,
@@ -59,7 +64,7 @@ impl Cookies {
         while let Some(cookie) = self.modified.get(index.get()) {
             index.update(|it| it + 1);
             if cookie.has_value() {
-                return Some(f(&cookie.name, &cookie.value.borrow()));
+                return Some(f(&cookie.name, &cookie.value()));
             }
         }
         let (name, value) = self.original.get(index.get() - self.modified.len())?;
@@ -68,13 +73,13 @@ impl Cookies {
     }
 }
 
-fn try_push(pairs: &mut Vec<Pair>, pair: Pair) -> core::result::Result<(), AllocError> {
-    webidl::try_push(pairs, pair, size_of::<Pair>()).map_err(|_| AllocError)
+fn try_push(pairs: &mut BabyVec<Pair>, pair: Pair) -> core::result::Result<(), AllocError> {
+    webidl::try_push(pairs, pair).map_err(|_| AllocError)
 }
 
-fn parse(header: EncodedSlice<'_>) -> core::result::Result<Vec<Pair>, AllocError> {
+fn parse(header: EncodedSlice<'_>) -> core::result::Result<BabyVec<Pair>, AllocError> {
     let has_escapes = header.contains_ascii(b'%');
-    let mut pairs = Vec::new();
+    let mut pairs = BabyVec::new();
     for (name, value) in (header.non_empty_parts(b';')).filter_map(|it| it.split_once_ascii(b'=')) {
         let (name, value) = (trim(name), trim(value));
         if name.len == 0 {
@@ -90,12 +95,15 @@ fn parse(header: EncodedSlice<'_>) -> core::result::Result<Vec<Pair>, AllocError
     Ok(pairs)
 }
 
-fn convert_array<'a>(cx: &mut JsScope<'a>, array: JsLocal<'a, JSArray>) -> Result<'a, Vec<Pair>> {
+fn convert_array<'a>(
+    cx: &mut JsScope<'a>,
+    array: JsLocal<'a, JSArray>,
+) -> Result<'a, BabyVec<Pair>> {
     let element = |cx: &mut JsScope<'a>, array: JsLocal<'a, JSArray>, index| {
         let element = array.to_js().get_index(cx.global(), index)?;
         JsResult::Ok(JsLocal::new(&cx.heap, element))
     };
-    let mut pairs = Vec::new();
+    let mut pairs = BabyVec::new();
     for index in 0..array.length() {
         let Some(pair) = element(cx, array, index)?.downcast::<JSArray>() else {
             let message = format_args!("Expected each element to be an array of two strings");
@@ -115,12 +123,10 @@ fn convert_array<'a>(cx: &mut JsScope<'a>, array: JsLocal<'a, JSArray>) -> Resul
 fn convert_record<'a>(
     cx: &mut JsScope<'a>,
     record: JsLocal<'a, JSObject>,
-) -> Result<'a, Vec<Pair>> {
+) -> Result<'a, BabyVec<Pair>> {
     let names = record.keys(cx)?;
-    let mut pairs = Vec::new();
-    pairs
-        .try_reserve_exact(names.names().len())
-        .map_err(|_| AllocError)?;
+    let mut pairs = BabyVec::new();
+    pairs.try_reserve_exact(names.names().len())?;
     for &name in names.names() {
         let value = record.get_by_impl(cx, name)?.to_wtf_string(cx)?;
         pairs.push((name.into(), value));
@@ -129,13 +135,31 @@ fn convert_record<'a>(
 }
 
 /// To release a string can run the finalizer of an addon, so none is while the cell is borrowed.
+#[derive(CellRefCounted)]
+struct SharedCookies {
+    ref_count: Cell<u32>,
+    cookies: RefCell<Cookies>,
+}
+
+const _: () = assert!(size_of::<SharedCookies>() == 48);
+
 #[derive(Clone)]
-pub(crate) struct CookieMapRef(Rc<RefCell<Cookies>>);
+pub(crate) struct CookieMapRef(RefPtr<SharedCookies>);
 
 impl CookieMapRef {
+    #[inline]
+    fn borrow(&self) -> Ref<'_, Cookies> {
+        self.0.cookies.borrow()
+    }
+
+    #[inline]
+    fn borrow_mut(&self) -> RefMut<'_, Cookies> {
+        self.0.cookies.borrow_mut()
+    }
+
     pub(crate) fn write(&self, global: &JSGlobalObject, response: AnyResponse) -> JsResult<()> {
         let mut header = Vec::new();
-        let result = self.0.borrow().modified.iter().try_for_each(|cookie| {
+        let result = self.borrow().modified.iter().try_for_each(|cookie| {
             cookie.serialize(|length, write| {
                 header.clear();
                 header.try_reserve(length).map_err(|_| AllocError)?;
@@ -154,12 +178,13 @@ pub(crate) struct CookieMap {
 
 impl CookieMap {
     fn new(cookies: Cookies) -> Self {
-        let cookies = CookieMapRef(Rc::new(RefCell::new(cookies)));
+        let (ref_count, cookies) = (Cell::new(1), RefCell::new(cookies));
+        let cookies = CookieMapRef(RefPtr::new(SharedCookies { ref_count, cookies }));
         Self { cookies }
     }
 
-    fn with_original(original: Vec<Pair>) -> Self {
-        let modified = Vec::new();
+    fn with_original(original: BabyVec<Pair>) -> Self {
+        let modified = BabyVec::new();
         Self::new(Cookies { original, modified })
     }
 
@@ -168,7 +193,7 @@ impl CookieMap {
     }
 
     pub(crate) fn duplicate(&self) -> Self {
-        Self::new(self.cookies.0.borrow().clone())
+        Self::new(self.cookies.borrow().clone())
     }
 
     pub(crate) fn share(&self) -> CookieMapRef {
@@ -182,12 +207,12 @@ impl CookieMap {
     ) -> Option<[JsLocal<'a>; 2]> {
         let prepare =
             |name: &_, value: &_| [name, value].map(|it: &WTFString| heap.prepare_string(it));
-        let next = self.cookies.0.borrow().next(index, prepare);
+        let next = self.cookies.borrow().next(index, prepare);
         next.map(|it| it.map(|it| it.finish(heap).as_value()))
     }
 
     pub(crate) fn memory_cost(&self) -> usize {
-        let cookies = self.cookies.0.borrow();
+        let cookies = self.cookies.borrow();
         let original = (cookies.original.iter()).map(|it| it.0.byte_length() + it.1.byte_length());
         let modified = (cookies.modified.iter()).map(|it| it.name_and_value_cost());
         size_of::<Cookies>() + original.chain(modified).sum::<usize>()
@@ -199,7 +224,7 @@ impl CookieMap {
         init: JsLocal<'a>,
     ) -> Result<'a, JsWrapper<'a, Self>> {
         let original = if init.is_undefined_or_null() {
-            Ok(Vec::new())
+            Ok(BabyVec::new())
         } else if let Some(header) = init.as_string() {
             parse(header.view(&cx.heap)?.to_encoded_slice())
         } else if let Some(array) = init.downcast() {
@@ -222,7 +247,7 @@ impl CookieMap {
             return Ok(None);
         };
         let value =
-            (self.cookies.0.borrow()).find(name.to_encoded_slice(), |it| heap.prepare_string(it));
+            (self.cookies.borrow()).find(name.to_encoded_slice(), |it| heap.prepare_string(it));
         Ok(value.map(|it| it.finish(heap)))
     }
 
@@ -230,19 +255,14 @@ impl CookieMap {
         let Some(name) = name.map(|it| it.resolve(heap)).transpose()? else {
             return Ok(false);
         };
-        Ok((self
-            .cookies
-            .0
-            .borrow()
-            .find(name.to_encoded_slice(), |_| ()))
-        .is_some())
+        Ok((self.cookies.borrow().find(name.to_encoded_slice(), |_| ())).is_some())
     }
 
     pub(crate) fn to_set_cookie_headers<'a>(
         &self,
         heap: &JsHeap<'a>,
     ) -> Result<'a, JsLocal<'a, JSArray>> {
-        let cookies: SmallVec<[_; 8]> = self.cookies.0.borrow().modified.iter().cloned().collect();
+        let cookies: SmallVec<[_; 8]> = self.cookies.borrow().modified.iter().cloned().collect();
         heap.create_array(cookies, |heap, it| {
             Ok(heap.adopt_string(it.to_wtf_string()?).as_value())
         })
@@ -259,7 +279,7 @@ impl CookieMap {
             return Ok(());
         };
         let cookie = if let Some(cookie) = first.as_class_ref::<Cookie>() {
-            Rc::clone(&cookie.data)
+            RefPtr::clone(&cookie.data)
         } else if let Some(init) = first.downcast() {
             CookieData::from_init(cx, init)?
         } else {
@@ -268,9 +288,9 @@ impl CookieMap {
             let value = StringType::Usv.convert(cx, value)?;
             CookieData::with_options(cx, (name, value), options)?
         };
-        let mut cookies = self.cookies.0.borrow_mut();
+        let mut cookies = self.cookies.borrow_mut();
         let removed = cookies.remove(cookie.name.to_encoded_slice());
-        cookies.modified.push(cookie);
+        cookies.push_modified(cookie);
         drop(cookies);
         Ok(cx.heap.release(removed)?)
     }
@@ -300,9 +320,9 @@ impl CookieMap {
             return Err(cx.heap.type_error(format_args!("Cookie name is required")));
         }
         let name = StringType::Usv.convert(cx, name)?;
-        let removed = self.cookies.0.borrow_mut().remove(name.to_encoded_slice());
+        let removed = self.cookies.borrow_mut().remove(name.to_encoded_slice());
         let cookie = CookieData::deletion(name, scope);
-        let result = cookie.map(|it| self.cookies.0.borrow_mut().modified.push(it));
+        let result = cookie.map(|it| self.cookies.borrow_mut().push_modified(it));
         cx.heap.release(removed)?;
         result.map_err(|it| it.into_error(&cx.heap))
     }
@@ -350,7 +370,7 @@ impl CookieMap {
         let hold =
             |name: &WTFString, value: &WTFString| (Identifier::from_wtf(heap, name), value.clone());
         let index = Cell::new(0);
-        for (name, value) in core::iter::from_fn(|| self.cookies.0.borrow().next(&index, hold)) {
+        for (name, value) in core::iter::from_fn(|| self.cookies.borrow().next(&index, hold)) {
             if object.upcast().get_by_identifier(heap, &name).is_none() {
                 let value = heap.adopt_string(value).as_value();
                 object.upcast().put_by_identifier(heap, &name, value)?;
@@ -360,7 +380,7 @@ impl CookieMap {
     }
 
     pub(crate) fn get_size(&self) -> u32 {
-        let cookies = self.cookies.0.borrow();
+        let cookies = self.cookies.borrow();
         let modified = cookies.modified.iter().filter(|it| it.has_value());
         (modified.count() + cookies.original.len()) as u32
     }
@@ -393,7 +413,7 @@ impl CookieMapIterator {
         };
         let map = target.payload_guard();
         let one = |part: for<'p> fn(&'p WTFString, &'p WTFString) -> &'p WTFString| {
-            let string = (map.cookies.0.borrow()).next(&self.index, |name, value| {
+            let string = (map.cookies.borrow()).next(&self.index, |name, value| {
                 heap.prepare_string(part(name, value))
             });
             string.map(|it| it.finish(heap).as_value())

@@ -1,8 +1,7 @@
 //! `Bun.Cookie`
 #![forbid(unsafe_code)]
 
-use core::cell::{Cell, RefCell};
-use std::rc::Rc;
+use core::cell::{Cell, Ref, RefCell, RefMut};
 
 use bun_alloc::AllocError;
 use bun_core::fmt::FormatDouble;
@@ -17,6 +16,7 @@ use bun_jsc::bindgen::{
 use bun_jsc::fetch_headers::is_valid_header_value;
 use bun_jsc::webcore::webidl::{Pair, StringType};
 use bun_jsc::{ErrorCode, JSGlobalObject, JSObject, JSString, JsResult};
+use bun_ptr::{CellRefCounted, RefPtr};
 use bun_url::uri_component::{self, URI_COMPONENT};
 
 use crate::generated_bindgen::cookie::{
@@ -112,8 +112,10 @@ pub(super) struct Scope {
 #[derive(Clone, Copy)]
 struct Flags {
     /// In milliseconds.
-    expires: Option<i64>,
-    max_age: Option<f64>,
+    expires: i64,
+    /// NaN if there is none.
+    max_age: f64,
+    has_expires: bool,
     secure: bool,
     http_only: bool,
     partitioned: bool,
@@ -123,8 +125,9 @@ struct Flags {
 impl Default for Flags {
     fn default() -> Self {
         Self {
-            expires: None,
-            max_age: None,
+            expires: 0,
+            max_age: f64::NAN,
+            has_expires: false,
             secure: false,
             http_only: false,
             partitioned: false,
@@ -204,11 +207,27 @@ impl Scope {
 }
 
 impl Flags {
+    fn expires(self) -> Option<i64> {
+        self.has_expires.then_some(self.expires)
+    }
+
+    fn set_expires(&mut self, expires: Option<i64>) {
+        (self.has_expires, self.expires) = (expires.is_some(), expires.unwrap_or_default());
+    }
+
+    fn max_age(self) -> Option<f64> {
+        (!self.max_age.is_nan()).then_some(self.max_age)
+    }
+
+    fn set_max_age(&mut self, max_age: Option<f64>) {
+        self.max_age = max_age.unwrap_or(f64::NAN);
+    }
+
     fn from_options<'a>(cx: &mut JsScope<'a>, options: JsLocal<'a, JSObject>) -> Result<'a, Self> {
         let expires = get_option(cx, options, CookieOption::Expires)?;
         let expires = convert_expires(cx, expires.unwrap_or(JsLocal::UNDEFINED))?;
         let max_age = get_option(cx, options, CookieOption::MaxAge)?;
-        let max_age = (max_age.and_then(|it| it.to_js().get_number())).filter(|it| !it.is_nan());
+        let max_age = max_age.and_then(|it| it.to_js().get_number());
         let mut flag =
             |name| JsResult::Ok(get_option(cx, options, name)?.is_some_and(JsLocal::to_boolean));
         let secure = flag(CookieOption::Secure)?;
@@ -220,8 +239,9 @@ impl Flags {
                 .ok_or_else(|| INVALID_SAME_SITE.into_error(&cx.heap))?,
         };
         Ok(Self {
-            expires,
-            max_age,
+            expires: expires.unwrap_or_default(),
+            max_age: max_age.unwrap_or(f64::NAN),
+            has_expires: expires.is_some(),
             secure,
             http_only,
             partitioned,
@@ -230,15 +250,23 @@ impl Flags {
     }
 }
 
-/// To release a string can run the finalizer of an addon, so none is while a cell is borrowed.
+struct Strings {
+    value: WTFString,
+    scope: Scope,
+}
+
+/// To release a string can run the finalizer of an addon, so none is while `strings` is borrowed.
+#[derive(CellRefCounted)]
 pub(super) struct CookieData {
+    ref_count: Cell<u32>,
     pub(super) name: WTFString,
-    pub(super) value: RefCell<WTFString>,
-    scope: RefCell<Scope>,
+    strings: RefCell<Strings>,
     flags: Cell<Flags>,
 }
 
-pub(super) type CookieRef = Rc<CookieData>;
+const _: () = assert!(size_of::<CookieData>() == 72);
+
+pub(super) type CookieRef = RefPtr<CookieData>;
 
 #[inline]
 fn append_ascii(to: &mut BorrowedCursor<'_, u8>, ascii: EncodedSlice<'_>) {
@@ -260,10 +288,10 @@ impl CookieData {
         }
         scope.path.as_ref().map_or(Ok(()), validate_path)?;
         scope.domain.as_ref().map_or(Ok(()), validate_domain)?;
-        Ok(Rc::new(Self {
+        Ok(RefPtr::new(Self {
+            ref_count: Cell::new(1),
             name,
-            value: RefCell::new(value),
-            scope: RefCell::new(scope),
+            strings: RefCell::new(Strings { value, scope }),
             flags: Cell::new(flags),
         }))
     }
@@ -275,7 +303,8 @@ impl CookieData {
     ) -> core::result::Result<CookieRef, Invalid> {
         let has_prefix = |it| name.to_encoded_slice().starts_with_ignore_ascii_case(it);
         let flags = Flags {
-            expires: Some(1),
+            expires: 1,
+            has_expires: true,
             secure: has_prefix(b"__Secure-") || has_prefix(b"__Host-"),
             ..Flags::default()
         };
@@ -330,7 +359,8 @@ impl CookieData {
             return Err(Invalid(Some("Invalid cookie string: name cannot be empty")));
         }
 
-        let (mut domain, mut path, mut flags) = (None, None, Flags::default());
+        let (mut domain, mut path, mut expires, mut max_age) = (None, None, None, None);
+        let mut flags = Flags::default();
         for attribute in attributes.non_empty_parts(b';') {
             let (name, value) =
                 (attribute.split_once_ascii(b'=')).unwrap_or((attribute, EncodedSlice::EMPTY));
@@ -341,9 +371,9 @@ impl CookieData {
             } else if is(b"path") {
                 path = Some(value).filter(|it| it.starts_with_ascii(b"/")).or(path);
             } else if is(b"expires") {
-                flags.expires = parse_date(value).or(flags.expires);
+                expires = parse_date(value).or(expires);
             } else if is(b"max-age") {
-                flags.max_age = parse_max_age(value).or(flags.max_age);
+                max_age = parse_max_age(value).or(max_age);
             } else if is(b"secure") {
                 flags.secure = true;
             } else if is(b"httponly") {
@@ -355,6 +385,8 @@ impl CookieData {
                     .unwrap_or(flags.same_site);
             }
         }
+        flags.set_expires(expires);
+        flags.set_max_age(max_age);
         let scope = Scope {
             domain: (domain.map(WTFString::try_copy_ascii_lowercase)).transpose()?,
             path: (path.filter(|it| it.len > 1).map(WTFString::try_copy)).transpose()?,
@@ -363,9 +395,21 @@ impl CookieData {
         Self::new(pair, scope, flags)
     }
 
+    pub(super) fn value(&self) -> Ref<'_, WTFString> {
+        Ref::map(self.strings.borrow(), |it| &it.value)
+    }
+
+    fn scope(&self) -> Ref<'_, Scope> {
+        Ref::map(self.strings.borrow(), |it| &it.scope)
+    }
+
+    fn scope_mut(&self) -> RefMut<'_, Scope> {
+        RefMut::map(self.strings.borrow_mut(), |it| &mut it.scope)
+    }
+
     /// `delete()` leaves a cookie without a value.
     pub(super) fn has_value(&self) -> bool {
-        self.value.borrow().length() > 0
+        self.value().length() > 0
     }
 
     /// `create` gets the length of the value of `Set-Cookie`, and what writes it.
@@ -376,10 +420,10 @@ impl CookieData {
             &dyn Fn(BorrowedCursor<'_, u8>),
         ) -> core::result::Result<R, AllocError>,
     ) -> core::result::Result<R, AllocError> {
-        let (value, scope, flags) = (self.value.borrow(), self.scope.borrow(), self.flags.get());
+        let (Strings { value, scope }, flags) = (&*self.strings.borrow(), self.flags.get());
         let (mut date, mut number) = ([0; 32], [0; 124]);
-        let expires = (flags.expires).and_then(|it| write_utc_string(&mut date, it));
-        let max_age = (flags.max_age).map(|it| FormatDouble::dtoa(&mut number, it));
+        let expires = (flags.expires()).and_then(|it| write_utc_string(&mut date, it));
+        let max_age = (flags.max_age()).map(|it| FormatDouble::dtoa(&mut number, it));
         let same_site: &[u8] = match flags.same_site {
             SameSite::Strict => b"Strict",
             SameSite::Lax => b"Lax",
@@ -420,7 +464,7 @@ impl CookieData {
     }
 
     pub(super) fn name_and_value_cost(&self) -> usize {
-        self.name.byte_length() + self.value.borrow().byte_length()
+        self.name.byte_length() + self.value().byte_length()
     }
 }
 
@@ -448,7 +492,7 @@ impl Cookie {
     }
 
     pub(crate) fn memory_cost(&self) -> usize {
-        let scope = self.data.scope.borrow();
+        let scope = self.data.scope();
         let strings = scope.domain.iter().chain(&scope.path);
         size_of::<CookieData>()
             + self.data.name_and_value_cost()
@@ -508,17 +552,18 @@ impl Cookie {
     }
 
     pub(crate) fn get_value<'a>(&self, heap: &JsHeap<'a>) -> JsResult<Text<'a>> {
-        let value = heap.prepare_string(&self.data.value.borrow());
+        let value = heap.prepare_string(&self.data.value());
         Ok(value.finish(heap))
     }
 
     pub(crate) fn set_value<'a>(&self, heap: &JsHeap<'a>, value: Text<'a>) -> JsResult<()> {
         let value = WTFString::from(&*value.resolve(heap)?);
-        heap.release(self.data.value.replace(value))
+        let old = core::mem::replace(&mut self.data.strings.borrow_mut().value, value);
+        heap.release(old)
     }
 
     pub(crate) fn get_domain<'a>(&self, heap: &JsHeap<'a>) -> JsResult<JsLocal<'a>> {
-        let domain = (self.data.scope.borrow().domain.as_ref()).map(|it| heap.prepare_string(it));
+        let domain = (self.data.scope().domain.as_ref()).map(|it| heap.prepare_string(it));
         Ok(domain.map_or(JsLocal::NULL, |it| it.finish(heap).as_value()))
     }
 
@@ -529,19 +574,19 @@ impl Cookie {
     ) -> Result<'a, ()> {
         let domain = StringType::Usv.convert(cx, domain)?;
         validate_domain(&domain).map_err(|it| it.into_error(&cx.heap))?;
-        let old = self.data.scope.borrow_mut().domain.replace(domain);
+        let old = self.data.scope_mut().domain.replace(domain);
         Ok(cx.heap.release(old)?)
     }
 
     pub(crate) fn get_path<'a>(&self, heap: &JsHeap<'a>) -> JsResult<Text<'a>> {
-        let path = (self.data.scope.borrow().path.as_ref()).map(|it| heap.prepare_string(it));
+        let path = (self.data.scope().path.as_ref()).map(|it| heap.prepare_string(it));
         Ok(path.map_or_else(|| heap.create_latin1_string(b"/"), |it| it.finish(heap)))
     }
 
     pub(crate) fn set_path<'a>(&self, heap: &JsHeap<'a>, path: Text<'a>) -> Result<'a, ()> {
         let path = WTFString::from(&*path.resolve(heap)?);
         validate_path(&path).map_err(|it| it.into_error(heap))?;
-        let old = self.data.scope.borrow_mut().path.replace(path);
+        let old = self.data.scope_mut().path.replace(path);
         Ok(heap.release(old)?)
     }
 
@@ -550,7 +595,7 @@ impl Cookie {
         this: JsWrapper<'a, Self>,
         heap: &JsHeap<'a>,
     ) -> JsResult<JsLocal<'a>> {
-        let Some(expires) = self.data.flags.get().expires.map(|it| it as f64) else {
+        let Some(expires) = self.data.flags.get().expires().map(|it| it as f64) else {
             return Ok(JsLocal::UNDEFINED);
         };
         if let Some(date) = js::expires(this, heap)
@@ -570,13 +615,13 @@ impl Cookie {
         expires: JsLocal<'a>,
     ) -> Result<'a, ()> {
         let expires = convert_expires(cx, expires)?;
-        self.change_flags(|it| it.expires = expires);
+        self.change_flags(|it| it.set_expires(expires));
         js::clear_expires(this);
         Ok(())
     }
 
     pub(crate) fn get_max_age<'a>(&self, _: &JsHeap<'a>) -> JsResult<JsLocal<'a>> {
-        Ok((self.data.flags.get().max_age).map_or(JsLocal::UNDEFINED, JsLocal::number))
+        Ok((self.data.flags.get().max_age()).map_or(JsLocal::UNDEFINED, JsLocal::number))
     }
 
     pub(crate) fn set_max_age<'a>(
@@ -591,7 +636,7 @@ impl Cookie {
             let message = format_args!("The provided value is non-finite");
             return Err(cx.heap.type_error(message));
         }
-        self.change_flags(|it| it.max_age = max_age);
+        self.change_flags(|it| it.set_max_age(max_age));
         Ok(())
     }
 
@@ -634,10 +679,10 @@ impl Cookie {
     /// RFC 6265 §5.3: `Max-Age` comes first. It counts from when the client gets the cookie.
     pub(crate) fn is_expired(&self) -> bool {
         let flags = self.data.flags.get();
-        if let Some(max_age) = flags.max_age {
+        if let Some(max_age) = flags.max_age() {
             return max_age <= 0.0;
         }
-        (flags.expires)
+        (flags.expires())
             .is_some_and(|it| bun_core::time::nano_timestamp() > i128::from(it) * 1_000_000)
     }
 
@@ -646,15 +691,15 @@ impl Cookie {
     }
 
     pub(crate) fn to_json<'a>(&self, heap: &JsHeap<'a>) -> JsResult<CookieJSON<'a>> {
-        let domain = self.data.scope.borrow().domain.clone();
+        let domain = self.data.scope().domain.clone();
         let flags = self.data.flags.get();
         Ok(CookieJSON {
             name: self.get_name(heap),
             value: self.get_value(heap)?,
             domain: (domain.filter(|it| it.length() > 0)).map(|it| heap.adopt_string(it)),
             path: self.get_path(heap)?,
-            expires: flags.expires.map(|it| it as f64),
-            max_age: flags.max_age,
+            expires: flags.expires().map(|it| it as f64),
+            max_age: flags.max_age(),
             secure: flags.secure,
             same_site: flags.same_site,
             http_only: flags.http_only,

@@ -1,13 +1,13 @@
 //! <https://fetch.spec.whatwg.org/#headers-class>
 
 use core::cell::{Cell, RefCell, RefMut};
-use std::rc::Rc;
 
-use bun_alloc::AllocError;
+use bun_alloc::{AllocError, BabyVec};
 use bun_collections::smallvec::SmallVec;
 use bun_core::strings::{self, CodeUnits};
 use bun_core::{EncodedSlice, String, Utf8Bytes, WTFString, WTFStringImplExt as _};
 use bun_http_types::{RELAXED_CONTENT, TOKEN};
+use bun_ptr::{CellRefCounted, RefPtr};
 use bun_sort::{SharedSort as _, SortByText as _, TextPart};
 use bun_uws::{AnyRequest, AnyResponse};
 
@@ -85,8 +85,8 @@ enum Name {
 impl Name {
     /// With `name`, if it is known.
     #[inline]
-    fn of(name: WTFString) -> (Self, Option<WTFString>) {
-        match HTTPHeaderName::find(name.to_encoded_slice()) {
+    fn new(known: Option<HTTPHeaderName>, name: WTFString) -> (Self, Option<WTFString>) {
+        match known {
             Some(known) => (Self::Known(known), Some(name)),
             None => (Self::Other(name), None),
         }
@@ -181,8 +181,8 @@ impl<'a> IntoError<'a> for Refused {
 #[derive(Default)]
 struct List {
     known: SmallVec<[(HTTPHeaderName, WTFString); 2]>,
-    others: Vec<Pair>,
-    cookies: Vec<WTFString>,
+    others: BabyVec<Pair>,
+    cookies: BabyVec<WTFString>,
 }
 
 impl List {
@@ -229,12 +229,57 @@ impl List {
         }
     }
 
+    #[cold]
+    fn grow_known(&mut self) {
+        let length = self.known.len();
+        self.known.grow((length + length / 2).max(6));
+    }
+
+    #[cold]
+    fn grow_others(&mut self) {
+        self.others.reserve_exact((self.others.len() / 2).max(1));
+    }
+
+    /// `self` is empty. It is too much if names are repeated, so it does not have to succeed.
+    #[inline]
+    fn reserve_for(&mut self, names: impl Iterator<Item = Option<HTTPHeaderName>>) {
+        let (mut known, mut others, mut cookies) = (0, 0, 0);
+        for name in names {
+            match name {
+                Some(HTTPHeaderName::SetCookie) => cookies += 1,
+                Some(_) => known += 1,
+                None => others += 1,
+            }
+        }
+        self.known.reserve_exact(known.min(HTTPHeaderName::COUNT));
+        let _ = self.others.try_reserve_exact(others);
+        let _ = self.cookies.try_reserve_exact(cookies);
+    }
+
+    #[inline]
+    fn shrink_to_fit(&mut self) {
+        if self.known.spilled() && self.known.len() < self.known.capacity() {
+            self.known.shrink_to_fit();
+        }
+        self.others.shrink_to_fit();
+    }
+
     #[inline]
     fn push(&mut self, Field { name, value }: Field) {
         match name {
             Name::Known(HTTPHeaderName::SetCookie) => self.cookies.push(value),
-            Name::Known(name) => self.known.push((name, value)),
-            Name::Other(name) => self.others.push((name, value)),
+            Name::Known(name) => {
+                if self.known.len() == self.known.capacity() {
+                    self.grow_known();
+                }
+                self.known.push((name, value));
+            }
+            Name::Other(name) => {
+                if self.others.len() == self.others.capacity() {
+                    self.grow_others();
+                }
+                self.others.push((name, value));
+            }
         }
     }
 
@@ -263,7 +308,7 @@ impl List {
             return Err((field, reason));
         }
         if let Name::Known(HTTPHeaderName::SetCookie) = field.name {
-            let result = webidl::try_push(&mut self.cookies, field.value, size_of::<WTFString>());
+            let result = webidl::try_push(&mut self.cookies, field.value);
             let name = field.name;
             return (result.map(|()| None))
                 .map_err(|value| (Field { name, value }, Reason::OutOfMemory));
@@ -273,27 +318,25 @@ impl List {
     }
 
     #[inline]
-    fn set(&mut self, mut field: Field) -> (Option<Field>, Vec<WTFString>) {
+    fn set(&mut self, mut field: Field) -> (Option<Field>, BabyVec<WTFString>) {
         if let Name::Known(HTTPHeaderName::SetCookie) = field.name {
-            return (
-                None,
-                core::mem::replace(&mut self.cookies, vec![field.value]),
-            );
+            let cookies = BabyVec::from(Box::from([field.value]));
+            return (None, core::mem::replace(&mut self.cookies, cookies));
         }
         if let Some(value) = self.value_mut(&field.name) {
             core::mem::swap(value, &mut field.value);
-            return (Some(field), Vec::new());
+            return (Some(field), BabyVec::new());
         }
         self.push(field);
-        (None, Vec::new())
+        (None, BabyVec::new())
     }
 
-    fn remove_known(&mut self, name: HTTPHeaderName) -> (Option<WTFString>, Vec<WTFString>) {
+    fn remove_known(&mut self, name: HTTPHeaderName) -> (Option<WTFString>, BabyVec<WTFString>) {
         if name == HTTPHeaderName::SetCookie {
             return (None, core::mem::take(&mut self.cookies));
         }
         let index = self.index_of_known(name);
-        (index.map(|it| self.known.remove(it).1), Vec::new())
+        (index.map(|it| self.known.remove(it).1), BabyVec::new())
     }
 
     fn remove_other(&mut self, name: EncodedSlice<'_>) -> Option<Pair> {
@@ -316,8 +359,8 @@ impl List {
         } else {
             self.known.extend(other.known.iter().cloned());
         }
-        self.others = other.others[..].into();
-        self.cookies = other.cookies[..].into();
+        self.others.clone_from(&other.others);
+        self.cookies.clone_from(&other.cookies);
     }
 
     fn values_mut(&mut self) -> impl Iterator<Item = &mut WTFString> {
@@ -327,13 +370,13 @@ impl List {
     }
 
     /// `self` is empty. A parser has checked them.
-    fn append_message<'f>(&mut self, fields: impl Iterator<Item = (&'f [u8], &'f [u8])>) {
+    fn append_message<'f>(&mut self, fields: impl Iterator<Item = (&'f [u8], &'f [u8])> + Clone) {
         let copy = |bytes| bun_core::handle_oom(WTFString::try_from_latin1(bytes));
-        self.known
-            .reserve_exact(fields.size_hint().1.unwrap_or(0).min(16));
-        for (name, value) in fields {
-            let name = HTTPHeaderName::from_bytes(name)
-                .map_or_else(|| Name::Other(copy(name)), Name::Known);
+        let names = fields.clone().map(|it| HTTPHeaderName::from_bytes(it.0));
+        let names: SmallVec<[_; 64]> = names.collect();
+        self.reserve_for(names.iter().copied());
+        for ((name, value), known) in fields.zip(names) {
+            let name = known.map_or_else(|| Name::Other(copy(name)), Name::Known);
             let Some(first) = self.value_mut(&name) else {
                 let value = copy(value);
                 self.push(Field { name, value });
@@ -345,6 +388,7 @@ impl List {
                 parts.iter().for_each(|it| to.append(it));
             }));
         }
+        self.shrink_to_fit();
     }
 
     fn memory_cost(&self) -> usize {
@@ -366,16 +410,19 @@ enum InitError {
 /// A `HeadersInit` that has been converted. What is wrong with its fields is thrown later.
 pub struct HeadersInit(core::result::Result<Option<HeadersRef>, InitError>);
 
+type ConvertedPairs = SmallVec<[(Option<HTTPHeaderName>, Option<Pair>); 16]>;
+
 impl HeadersInit {
     fn convert<'a>(
         cx: &mut JsScope<'a>,
         init: JsLocal<'a, JSObject>,
         string_type: StringType,
     ) -> JsResult<Self> {
-        let mut pairs = SmallVec::<[Option<Pair>; 16]>::new();
-        let mut push = |pair| {
+        let mut pairs = ConvertedPairs::new();
+        let mut push = |pair: Option<Pair>| {
             pairs.try_reserve(1).map_err(|_| AllocError)?;
-            pairs.push(pair);
+            let name = pair.as_ref().map(|it| it.0.to_encoded_slice());
+            pairs.push((name.and_then(HTTPHeaderName::find), pair));
             Ok(())
         };
         match init.iterator_method(cx)? {
@@ -387,21 +434,22 @@ impl HeadersInit {
         cx.heap.unless_thrown(|| Self::of_pairs(&cx.heap, pairs))?
     }
 
-    fn of_pairs(
-        heap: &JsHeap<'_>,
-        pairs: impl IntoIterator<Item = Option<Pair>>,
-    ) -> JsResult<Self> {
-        let mut headers = None;
-        for pair in pairs {
+    fn of_pairs(heap: &JsHeap<'_>, pairs: ConvertedPairs) -> JsResult<Self> {
+        if pairs.is_empty() {
+            return Ok(Self(Ok(None)));
+        }
+        let headers = HeadersRef::create_empty();
+        (headers.list.borrow_mut()).reserve_for(pairs.iter().map(|it| it.0));
+        for (known, pair) in pairs {
             heap.check_termination()?;
-            let headers = headers.get_or_insert_with(HeadersRef::create_empty);
             let result = (pair.ok_or(InitError::NoPair))
-                .and_then(|pair| headers.append(pair).map_err(InitError::Refused));
+                .and_then(|pair| headers.append(known, pair).map_err(InitError::Refused));
             if let Err(error) = result {
                 return Ok(Self(Err(error)));
             }
         }
-        Ok(Self(Ok(headers)))
+        headers.list.borrow_mut().shrink_to_fit();
+        Ok(Self(Ok(Some(headers))))
     }
 
     /// Of `DOMString`s.
@@ -444,7 +492,9 @@ impl HeadersInit {
 }
 
 /// To release a string can run the finalizer of an addon, so none is while `list` is borrowed.
+#[derive(CellRefCounted)]
 pub struct FetchHeaders {
+    ref_count: Cell<u32>,
     list: RefCell<List>,
     changes: Cell<u64>,
     /// How many of the changes were not asked for by JavaScript.
@@ -453,8 +503,10 @@ pub struct FetchHeaders {
     body_facts: Cell<BodyFacts>,
 }
 
+const _: () = assert!(size_of::<FetchHeaders>() == 96);
+
 #[derive(Clone)]
-pub struct HeadersRef(Rc<FetchHeaders>);
+pub struct HeadersRef(RefPtr<FetchHeaders>);
 
 impl core::ops::Deref for HeadersRef {
     type Target = FetchHeaders;
@@ -467,7 +519,8 @@ impl core::ops::Deref for HeadersRef {
 impl HeadersRef {
     #[inline]
     pub fn create_empty() -> Self {
-        Self(Rc::new(FetchHeaders {
+        Self(RefPtr::new(FetchHeaders {
+            ref_count: Cell::new(1),
             list: RefCell::default(),
             changes: Cell::new(0),
             native_removals: Cell::new(0),
@@ -476,7 +529,7 @@ impl HeadersRef {
     }
 
     #[inline]
-    fn of_message<'f>(fields: impl Iterator<Item = (&'f [u8], &'f [u8])>) -> Self {
+    fn of_message<'f>(fields: impl Iterator<Item = (&'f [u8], &'f [u8])> + Clone) -> Self {
         let this = Self::create_empty();
         this.list.borrow_mut().append_message(fields);
         this
@@ -515,7 +568,7 @@ impl HeadersRef {
 
     /// A new object, which shares the list.
     pub fn to_js(&self, global: &JSGlobalObject) -> JSValue {
-        let is_shared = Rc::strong_count(&self.0) > 1;
+        let is_shared = self.ref_count.get() > 1;
         let reported_size = if is_shared { 0 } else { self.memory_cost() };
         let list = self.clone();
         (Headers {
@@ -545,8 +598,12 @@ impl FetchHeaders {
 
     /// It releases strings.
     #[inline]
-    fn append(&self, (name, mut value): Pair) -> core::result::Result<(), Refused> {
-        let ((name, _spelling), _given) = (Name::of(name), normalize(&mut value)?);
+    fn append(
+        &self,
+        known: Option<HTTPHeaderName>,
+        (name, mut value): Pair,
+    ) -> core::result::Result<(), Refused> {
+        let ((name, _spelling), _given) = (Name::new(known, name), normalize(&mut value)?);
         self.will_store(&name);
         let result = self.change().append(Field { name, value });
         (result.map(drop)).map_err(|(field, reason)| Refused(field.name, reason))
@@ -732,9 +789,9 @@ impl NameRef<'_> {
 #[derive(Default)]
 struct Cursor {
     /// Sorted by name, then the cookies in the order they were added. They are good until the list changes.
-    places: Vec<Place>,
+    places: Box<[Place]>,
     /// For those of the other names that are not in lowercase Latin-1.
-    lowercase: Vec<Option<WTFString>>,
+    lowercase: Box<[Option<WTFString>]>,
     index: usize,
     changes: u64,
     native_removals: u16,
@@ -755,22 +812,23 @@ impl Cursor {
         self.native_removals = headers.native_removals.get();
         self.changes = headers.changes.get();
 
-        self.lowercase.clear();
+        self.lowercase = Box::default();
         for (index, (name, _)) in list.others.iter().enumerate() {
             let name = name.to_encoded_slice();
             if name.is_16bit() || name.has_ascii_uppercase() {
                 let copy =
                     |it: &[u8]| WTFString::try_copy_ascii_lowercase(EncodedSlice::latin1(it));
-                self.lowercase.resize(index, None);
-                (self.lowercase).push(Some(bun_core::handle_oom(with_bytes(name, copy))));
+                if self.lowercase.is_empty() {
+                    self.lowercase = vec![None; list.others.len()].into_boxed_slice();
+                }
+                self.lowercase[index] = Some(bun_core::handle_oom(with_bytes(name, copy)));
             }
         }
 
-        let (places, lowercase) = (&mut self.places, &self.lowercase[..]);
-        if places.capacity() < list.len() {
-            *places = Vec::with_capacity(list.len());
-        }
+        let lowercase = &self.lowercase[..];
+        let mut places = core::mem::take(&mut self.places).into_vec();
         places.clear();
+        places.reserve_exact(list.len());
         places.extend((list.known.iter().zip(0..)).map(|(it, index)| Place::Known(it.0, index)));
         places.extend((0..list.others.len() as u32).map(Place::Other));
         let name = |place| match place {
@@ -788,6 +846,7 @@ impl Cursor {
             places.sort_by_text(|&it, part| TextPart::of_bytes(name(it), part), compare);
         }
         places.extend((0..list.cookies.len() as u32).map(Place::Cookie));
+        self.places = places.into_boxed_slice();
     }
 
     #[inline]
@@ -888,7 +947,8 @@ impl Headers {
         name: WTFString,
         value: WTFString,
     ) -> Result<'a, ()> {
-        let result = heap.unless_thrown(|| self.list.append((name, value)))?;
+        let known = HTTPHeaderName::find(name.to_encoded_slice());
+        let result = heap.unless_thrown(|| self.list.append(known, (name, value)))?;
         result.map_err(|it| it.into_error(heap))
     }
 
@@ -899,8 +959,8 @@ impl Headers {
         value: WTFString,
     ) -> Result<'a, ()> {
         let result = heap.unless_thrown(|| {
-            let mut value = value;
-            let ((name, spelling), _given) = (Name::of(name), normalize(&mut value)?);
+            let (known, mut value) = (HTTPHeaderName::find(name.to_encoded_slice()), value);
+            let ((name, spelling), _given) = (Name::new(known, name), normalize(&mut value)?);
             if let Err(reason) = validate(name.other(), &value) {
                 return Err(Refused(spelling.map_or(name, Name::Other), reason));
             }

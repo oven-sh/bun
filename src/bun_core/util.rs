@@ -1454,7 +1454,7 @@ pub mod io {
         }
     }
 
-    impl<'a> Write for bun_alloc::BabyVec<'a, u8> {
+    impl<'a> Write for bun_alloc::ArenaVec<'a, u8> {
         #[inline]
         fn write_all(&mut self, buf: &[u8]) -> crate::CrateResult<()> {
             self.extend_from_slice(buf);

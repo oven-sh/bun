@@ -20,7 +20,6 @@ type Text<'a> = JsLocal<'a, JSString>;
 #[derive(Default)]
 pub(crate) struct CapturedHeaders {
     bytes: Vec<u8>,
-    count: usize,
 }
 
 impl CapturedHeaders {
@@ -28,7 +27,6 @@ impl CapturedHeaders {
         let lengths = fields.map(|field| 8 + field.name.len() + field.value.len());
         Self {
             bytes: Vec::with_capacity(lengths.sum()),
-            count: 0,
         }
     }
 
@@ -38,11 +36,10 @@ impl CapturedHeaders {
         (self.bytes).extend_from_slice(&(value.len() as u32).to_ne_bytes());
         self.bytes.extend_from_slice(name);
         self.bytes.extend_from_slice(value);
-        self.count += 1;
     }
 
     pub(super) fn is_empty(&self) -> bool {
-        self.count == 0
+        self.bytes.is_empty()
     }
 
     fn fields(&self) -> impl Iterator<Item = Field<'_>> {
@@ -67,7 +64,8 @@ impl CapturedHeaders {
         };
         let (prototype, remembered) = (heap.object_prototype(), remembered_values());
         // Requests with different numbers of headers share the structures for their first ones.
-        let room = (self.count.next_multiple_of(8)).min(JSObject::max_inline_capacity() as usize);
+        let room = known_names.len().next_multiple_of(8);
+        let room = room.min(JSObject::max_inline_capacity() as usize);
         let object = heap.create_object_with_room_for(room);
         for (Field { name, value }, known) in self.fields().zip(known_names) {
             let (name, value) = match known {
@@ -133,7 +131,7 @@ impl CapturedHeaders {
         };
         let remembered = remembered_values();
         let storage = ArrayStorage::For(heap.empty_string().as_value());
-        let array = heap.create_array_of_holes(self.count as u32 * 2, storage)?;
+        let array = heap.create_array_of_holes(self.fields().count() as u32 * 2, storage)?;
         for (Field { name, value }, index) in self.fields().zip((0..).step_by(2)) {
             let known = HTTPHeaderName::from_bytes(name);
             let lowercase = known.map(|it| it.to_js_string(heap));

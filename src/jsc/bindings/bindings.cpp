@@ -3465,7 +3465,6 @@ BunString JSC__JSString__view(JSC::JSString* str, JSC::JSGlobalObject* global, c
     return Bun::toStringView(view.data);
 }
 
-bool JSC__JSString__is8Bit(const JSC::JSString* arg0) { return arg0->is8Bit(); };
 size_t JSC__JSString__length(const JSC::JSString* arg0) { return arg0->length(); }
 
 // JSString::latin1_characters in src/jsc/JSString.rs reads these fields itself.

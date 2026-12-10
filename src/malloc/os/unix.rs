@@ -297,6 +297,10 @@ pub(crate) unsafe fn discard(start: usize, size: usize) -> Purged {
                 true
             }
             target_os = "macos" => {
+                // The system can ignore the advice until the range is written again. ASAN may have poisoned it.
+                if !cfg!(bun_asan) {
+                    AtomicUsize::from_ptr(at(start)).set(0);
+                }
                 // No `MADV_FREE_REUSE` follows: it would charge the whole range again, touched or not.
                 _ = advise(start, size, libc::MADV_FREE_REUSABLE)
                     || advise(start, size, libc::MADV_DONTNEED);

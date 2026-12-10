@@ -687,6 +687,9 @@ impl Arena {
     fn purge(&self, everything: bool, granule: usize) {
         let summaries = 0..self.summaries.len();
         for index in summaries.flat_map(|it| self.candidates(it, Want::Dirty)) {
+            // An allocation that waits for `PURGE_LOCK` has this one, and goes first.
+            drop(GROW_LOCK.lock());
+            let _guard = PURGE_LOCK.lock();
             let group = &self.groups[index];
             let aged = if everything { !0 } else { group.aged.get() };
             let due = bits::whole_groups(group.purgeable() & aged, granule);
@@ -718,11 +721,11 @@ pub(crate) fn purge(everything: bool) {
         0 if Opt::AllowThp.get() == 2 => 2 << 20,
         size => size.clamp(SLICE, GROUP).next_power_of_two(),
     };
-    let _guard = PURGE_LOCK.lock();
     stats::ARENA_PURGES.fetch_add(1, Relaxed);
     for arena in all().filter(|arena| !arena.is_pinned) {
         arena.purge(everything, granule / SLICE);
     }
+    let _guard = PURGE_LOCK.lock();
     bitmap::purge();
 }
 

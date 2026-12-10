@@ -587,6 +587,17 @@ describe.concurrent.skipIf(isASAN)("the native allocator", () => {
     expect(exitCode).toBe(0);
   });
 
+  test.skipIf(!isLinux)("ends the process if the first allocation is refused", async () => {
+    await using proc = Bun.spawn({
+      cmd: ["sh", "-c", `ulimit -c 0 && exec "$0" -e "console.log('ran')"`, bunExe()],
+      env: { ...bunEnv, MIMALLOC_DISALLOW_OS_ALLOC: "1", BUN_ENABLE_CRASH_REPORTING: "0", BUN_CRASH_REPORT_URL: "" },
+      stderr: "ignore",
+    });
+    const [stdout, exitCode] = await Promise.all([proc.stdout.text(), proc.exited]);
+    expect(stdout).toBe("");
+    expect(exitCode).toBeGreaterThan(128);
+  });
+
   // A system call fails where a load would end the process.
   test.skipIf(!isLinux)("puts a guard page after a sampled block, and over it once it is freed", async () => {
     using dir = tempDir("guarded-block", {});

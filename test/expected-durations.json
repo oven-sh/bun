@@ -51853,6 +51853,10 @@
     "default": 2500,
     "asan": 11000
   },
+  "aot/fields-that-a-timeout-leaves.test.ts": {
+    "default": 2500,
+    "asan": 10000
+  },
   "aot/fields-under-names-past-the-front-table.test.ts": {
     "default": 26600,
     "asan": 43000

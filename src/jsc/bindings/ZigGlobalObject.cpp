@@ -1603,7 +1603,7 @@ static NEVER_INLINE void leaveRejectionToThreadOfPromise(GlobalObject* globalObj
 static NEVER_INLINE void didHandleReportedRejection(GlobalObject* globalObject, JSPromise* promise)
 {
     VM& vm = globalObject->vm();
-    if (!Bun::isOfOtherThread(vm, promise))
+    if (!Bun::belongsToAnotherThread(promise))
         return Bun__handleHandledPromise(globalObject, promise);
     Bun::postToThreadOf(promise, [realm = Strong<GlobalObject>(vm, globalObject), promise = Strong<JSPromise>(vm, promise)] {
         Bun__handleHandledPromise(realm.get(), promise.get());
@@ -3901,7 +3901,7 @@ void GlobalObject::handleRejectedPromises()
             auto* promise = static_cast<JSC::JSPromise*>(promises.at(i).asCell());
             if (promise->isHandled())
                 continue;
-            if (Bun::isOfOtherThread(virtual_machine, promise)) [[unlikely]] {
+            if (Bun::belongsToAnotherThread(promise)) [[unlikely]] {
                 leaveRejectionToThreadOfPromise(this, m_aboutToBeNotifiedRejectedPromises, promise, rejectionOwners.at(i).getObject());
                 continue;
             }

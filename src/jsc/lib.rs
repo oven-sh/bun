@@ -966,6 +966,8 @@ impl Drop for EnsureStillAlive {
 /// What a JS wrapper owns. Keeps the wrapper visible to the conservative stack scan until dropped. No root on the heap.
 pub struct WrapperGuard<'a, T, const MAPPED: bool = false> {
     native: core::ptr::NonNull<T>,
+    /// Of a class with `threads: "locked"`.
+    locker: js_threads::Locker<'static>,
     wrapper: EnsureStillAlive,
     /// Borrows the value that was cast.
     _value: core::marker::PhantomData<&'a JSValue>,
@@ -984,12 +986,28 @@ impl<'a, T> WrapperGuard<'a, T> {
     pub unsafe fn from_parts(wrapper: JSValue, native: core::ptr::NonNull<T>) -> Self {
         Self {
             native,
+            locker: js_threads::Locker::NONE,
             wrapper: EnsureStillAlive(wrapper),
             _value: core::marker::PhantomData,
         }
     }
 }
 impl<'a, T, const MAPPED: bool> WrapperGuard<'a, T, MAPPED> {
+    /// Holds the lock of the wrapper until it is dropped.
+    #[inline]
+    #[must_use]
+    pub fn locked(mut this: Self) -> Self {
+        this.locker = js_threads::Locker::cell(this.wrapper.0);
+        this
+    }
+
+    /// Ends the guard, without making the optimizer keep the wrapper until here.
+    #[inline]
+    pub fn into_ptr(this: Self) -> *mut T {
+        let _ = core::mem::ManuallyDrop::new(this.wrapper);
+        this.native.as_ptr()
+    }
+
     /// As [`core::cell::Ref::map`].
     pub fn map<U>(this: Self, f: impl FnOnce(&T) -> &U) -> WrapperGuard<'a, U, true>
     where
@@ -997,6 +1015,7 @@ impl<'a, T, const MAPPED: bool> WrapperGuard<'a, T, MAPPED> {
     {
         WrapperGuard {
             native: core::ptr::NonNull::from(f(&this)),
+            locker: this.locker,
             wrapper: this.wrapper,
             _value: core::marker::PhantomData,
         }

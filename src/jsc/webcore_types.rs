@@ -20,7 +20,7 @@ use core::mem::ManuallyDrop;
 use bun_core::strings::AsciiStatus;
 use bun_http_types::Encoding::Encoding;
 use bun_http_types::MimeType::MimeType;
-use bun_ptr::{RefCount, RefPtr};
+use bun_ptr::{RefPtr, ThreadSafeRefCount};
 
 use crate::JsCell;
 use crate::node_path::{PathLike, PathOrFileDescriptor};
@@ -204,7 +204,7 @@ pub struct Blob {
 unsafe impl Send for Blob {}
 // SAFETY: concurrent `&Blob` access only occurs under `ObjectURLRegistry`'s
 // mutex, on the standalone-graph template (never written after its `OnceLock`
-// init; dupes only bump atomic refcounts), or on the single owning JS thread;
+// init; dupes only bump atomic refcounts), under the lock of its wrapper, or on one JS thread;
 // the `Cell` fields are never raced with a writer.
 unsafe impl Sync for Blob {}
 
@@ -256,14 +256,14 @@ const _: () = {
             debug_assert!(blob.is_null() || value.js_type() == crate::JSType::DOMWrapper);
             // SAFETY: a `JSBlob` owns a ref on its `RefCountedBlob`, whose first field is the `Blob`.
             // A `JSBuildArtifact` owns the struct that has the `Blob` as a field.
-            unsafe { WrapperGuard::new(value, blob) }
+            unsafe { WrapperGuard::new(value, blob) }.map(WrapperGuard::locked)
         }
         fn from_js_direct(value: &JSValue) -> Option<WrapperGuard<'_, Self>> {
             if !value.is_cell() {
                 return None;
             }
             // SAFETY: `value` is a cell, and the cast is the one for a `JSBlob` in `from_js`.
-            unsafe { WrapperGuard::new(value, Bun__Bindgen__Blob__fromJSDirect(*value).cast()) }
+            unsafe { WrapperGuard::new(value, Bun__Bindgen__Blob__fromJSDirect(*value).cast()) }.map(WrapperGuard::locked)
         }
         fn to_js(self, global: &JSGlobalObject) -> JSValue {
             // Heap-promote and hand
@@ -281,7 +281,7 @@ impl Blob {
     pub fn new(blob: Blob) -> RefPtr<RefCountedBlob> {
         RefPtr::new(RefCountedBlob {
             blob,
-            ref_count: RefCount::init(),
+            ref_count: ThreadSafeRefCount::init(),
         })
     }
 
@@ -478,10 +478,10 @@ impl Blob {
 
 /// The pointee of a `JSBlob` and of a `BlobRefPtr`. `Blob::from_js` and `Blob__dupe` read the pointer as `&Blob`.
 #[repr(C)]
-#[derive(bun_ptr::RefCounted)]
+#[derive(bun_ptr::ThreadSafeRefCounted)]
 pub struct RefCountedBlob {
     blob: Blob,
-    ref_count: RefCount<Self>,
+    ref_count: ThreadSafeRefCount<Self>,
 }
 
 const _: () = assert!(core::mem::offset_of!(RefCountedBlob, blob) == 0);
@@ -521,7 +521,7 @@ pub mod store {
     pub struct Store {
         pub data: Data,
         pub mime_type: MimeType,
-        ref_count: bun_ptr::ThreadSafeRefCount<Store>,
+        ref_count: ThreadSafeRefCount<Store>,
         pub is_all_ascii: IsAllAscii,
     }
 
@@ -853,7 +853,7 @@ pub mod store {
             Store {
                 data,
                 mime_type,
-                ref_count: bun_ptr::ThreadSafeRefCount::init(),
+                ref_count: ThreadSafeRefCount::init(),
                 is_all_ascii: IsAllAscii::default(),
             }
         }

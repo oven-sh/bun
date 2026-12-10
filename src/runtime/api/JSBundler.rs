@@ -2576,11 +2576,9 @@ pub(crate) use bun_bundler::options::OutputKind;
 #[bun_core::define_linked(bun_jsc)]
 fn __bun_blob_from_build_artifact(value: JSValue) -> *mut Blob {
     // The caller makes the guard.
-    core::mem::ManuallyDrop::new(<BuildArtifact as bun_jsc::JsClass>::from_js(&value))
-        .as_deref()
-        .map_or(core::ptr::null_mut(), |artifact| {
-            (&raw const artifact.blob).cast_mut()
-        })
+    <BuildArtifact as bun_jsc::JsClass>::from_js(&value).map_or(core::ptr::null_mut(), |artifact| {
+        bun_jsc::WrapperGuard::into_ptr(bun_jsc::WrapperGuard::map(artifact, |it| &it.blob))
+    })
 }
 
 impl BuildArtifact {

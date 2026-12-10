@@ -30,6 +30,7 @@ pub mod extern_types;
 pub mod native;
 #[path = "bindgen/reg_exp.rs"]
 mod reg_exp;
+pub mod threads;
 pub use reg_exp::{Captures, JsRegExp, RegExpObject};
 
 /// Makes `'a` invariant, so two calls' lifetimes never unify.
@@ -733,10 +734,14 @@ impl<'a, T> JsLocal<'a, T> {
     pub fn as_class_ref<C: JsClass>(self) -> Option<WrapperGuard<'a, C>> {
         // The guard copies the value, which the call holds for 'a.
         let WrapperGuard {
-            native, wrapper, ..
+            native,
+            locker,
+            wrapper,
+            ..
         } = C::from_js(&self.0)?;
         Some(WrapperGuard {
             native,
+            locker,
             wrapper,
             _value: PhantomData,
         })

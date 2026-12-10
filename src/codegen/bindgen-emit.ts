@@ -50,6 +50,7 @@ import {
   VariadicType,
   wellKnownSymbol,
   withoutModifiers,
+  type Threads,
 } from "./bindgen-lib-internal.ts";
 import {
   type Guard,
@@ -1088,6 +1089,7 @@ class JS${name}${type.final ? " final" : ""} : public ${base} {
 public:
     using Base = ${base};
     static constexpr unsigned classIndex = ${type.classIndex};
+    static constexpr auto threads = Bun::Bindgen::Threads::${{ owner: "Owner", locked: "Locked", any: "Any" }[type.threads]};
 ${
   type.callInstance
     ? `    static constexpr unsigned StructureFlags = Base::StructureFlags | JSC::OverridesGetCallData;
@@ -1208,7 +1210,7 @@ ${keepWithInstances}${refCounted ? `    static_assert(OBJECT_OFFSETOF(${cpp}, m_
 }
 `;
   if (!type.hasOwnStruct) return create;
-  return `${create}${
+  return `${create}${type.ownedWhile === undefined ? "" : `\nextern "C" bool ${symbolName(type, "isOwned")}(void*);\n`}${
     type.structForCppSubclass
       ? `
 extern "C" void ${symbolName(type, "initializePayload")}(JSC::JSGlobalObject*, void* payload);
@@ -1296,6 +1298,23 @@ const protoCallerArguments = [
 const isCalledByProtoCaller = (type: ClassType, fn: FunctionDefinition) =>
   type.protoCaller !== undefined && type.functions.includes(fn);
 
+/** What has to come before `thisObject`'s struct is used. It can make `thisObject` a stand-in. */
+function cppEnterReceiver(
+  type: ClassType,
+  threads: Threads | undefined,
+  refuse = "RELEASE_AND_RETURN(scope, Bun::Bindgen::throwBelongsToAnotherThread(globalObject, thisObject));",
+): string {
+  threads ??= type.threads;
+  if (threads === "any") return "";
+  const unless = (condition: string) => `    if (${condition}) [[unlikely]]\n        ${refuse}\n`;
+  const lock = type.threads === "locked" || threads === "locked" ? "    JSC::CellLocker threadLocker { thisObject };\n" : "";
+  if (threads === "owner") return unless("!Bun::Bindgen::useOnThisThread(thisObject)") + lock;
+  assert(type.threads !== "owner", `${type.name}: its owner takes no lock, so no member is "locked"`);
+  if (type.ownedWhile === undefined) return lock;
+  const isOwned = `${symbolName(type, "isOwned")}(thisObject->${type.refCounted ? "wrapped" : "payload"}())`;
+  return lock + unless(`Bun::Bindgen::belongsToAnotherThread(thisObject) && ${isOwned}`);
+}
+
 function cppMethod(type: ClassType, declared: FunctionDefinition): string {
   const host = methodHostFunctionName(type, declared);
   const throughCaller = isCalledByProtoCaller(type, declared);
@@ -1310,7 +1329,7 @@ function cppMethod(type: ClassType, declared: FunctionDefinition): string {
         },
       })
     : declared;
-  const { standInForThis, receiver } = fn.signatures[0] as Method;
+  const { standInForThis, receiver, threads } = fn.signatures[0] as Method;
   const leadingTypes = isStaticFunction(fn)
     ? []
     : receiver === "value"
@@ -1331,7 +1350,7 @@ ${cppHostFunction(
 `
       : declared === type.callInstance
         ? `    auto* thisObject = uncheckedDowncast<${type.cpp}>(callFrame->jsCallee());
-`
+${cppEnterReceiver(type, threads)}`
         : `    auto* thisObject = ${cppCastThisValue(type, "callFrame->thisValue()")};
 ${standIn ? `    if (!thisObject) [[unlikely]]\n        thisObject = ${standIn}(globalObject, JSC::JSValue::encode(callFrame->thisValue()));\n    JSC::EnsureStillAliveScope ensureThisStillAlive { thisObject };\n` : ""}    if (!thisObject) [[unlikely]]
         ${
@@ -1343,7 +1362,7 @@ ${standIn ? `    if (!thisObject) [[unlikely]]\n        thisObject = ${standIn}(
                 ? `return WebCore::throwThisTypeError(*globalObject, scope, ${asciiLiteral(type.name)}, ${asciiLiteral(fn.name)});`
                 : `RELEASE_AND_RETURN(scope, Bun::throwInvalidThisCallError(globalObject, callFrame, ${asciiLiteral(type.name)}));`
         }
-${throughCaller ? "    auto allArguments = Bun::Bindgen::variadicArguments(callFrame, 0);\n" : ""}`,
+${cppEnterReceiver(type, threads)}${throughCaller ? "    auto allArguments = Bun::Bindgen::variadicArguments(callFrame, 0);\n" : ""}`,
   "",
   throughCaller ? ["JSC::JSValue::encode(callFrame->jsCallee())", toExtern("allArguments")] : [],
 )}
@@ -1409,16 +1428,21 @@ function cppCalledFromCpp(type: ClassType, method: Method): string {
   const symbol = methodSymbolName(type, method);
   const signature = cppSignatureCalledFromCpp(method);
   const returnsNothing = method.returns instanceof UnitType;
+  const refusal = "Bun::Bindgen::throwBelongsToAnotherThread(globalObject, thisObject)";
+  const throwing = `${returnsNothing ? "static_cast<void>" : "JSC::JSValue::decode"}(${refusal})`;
+  const enter = (refuse: string) =>
+    `    JSC::EnsureStillAliveScope ensureThisStillAlive { this };
+    auto* thisObject = this;
+${cppEnterReceiver(type, method.threads, refuse)}`;
   if (method.isProperty)
     return `
 ${cppMemberFunction(signature, type)}
 {
 ${cppPrologue}
-    JSC::EnsureStillAliveScope ensureThisStillAlive { this };
-${cppCallBody(
+${enter(`RELEASE_AND_RETURN(scope, ${throwing});`)}${cppCallBody(
   method,
   symbol,
-  ["this"],
+  ["thisObject"],
   call =>
     returnsNothing ? ["scope.release();", `${call};`] : [`RELEASE_AND_RETURN(scope, JSC::JSValue::decode(${call}));`],
   { failure: returnsNothing ? "void()" : "{}" },
@@ -1428,14 +1452,14 @@ ${cppCallBody(
   const isPrimitive = method.returns instanceof PrimitiveType;
   const call = `${symbol}(${[
     signature.takesGlobalObject ? "globalObject" : "globalObject()",
-    ...(signature.isStatic ? [] : ["this"]),
+    ...(signature.isStatic ? [] : ["thisObject"]),
     ...method.args.map((arg, i) => toExtern(`parameter${i}`)),
   ].join(", ")})`;
   return `
 ${cppExtern(symbol, method, signature.isStatic ? [] : ["JSC::JSCell*"], isPrimitive ? signature.returns : undefined)}
 ${cppMemberFunction(signature, type)}
 {
-${signature.isStatic ? "" : "    JSC::EnsureStillAliveScope ensureThisStillAlive { this };\n"}    ${returnsNothing ? call : `return ${isPrimitive ? call : `JSC::JSValue::decode(${call})`}`};
+${signature.isStatic ? "" : enter(`return ${method.throws ? throwing : returnsNothing ? "void()" : isPrimitive ? "{}" : "JSC::jsUndefined()"};`)}    ${returnsNothing ? call : `return ${isPrimitive ? call : `JSC::JSValue::decode(${call})`}`};
 }
 `;
 }
@@ -1489,11 +1513,12 @@ const cppSetterPrologue = (type: ClassType) => `${cppPrologue}
     }`;
 
 /** Stores any value assigned to the property in its internal field. */
-const cppInternalFieldSetter = (type: ClassType, accessor: { name: string; internalField?: string }) => `
+const cppInternalFieldSetter = (type: ClassType, accessor: { name: string; internalField?: string; threads?: Threads }) => `
 static JSC_DECLARE_CUSTOM_SETTER(${setterHostFunctionName(type, accessor)});
 JSC_DEFINE_CUSTOM_SETTER(${setterHostFunctionName(type, accessor)}, (JSC::JSGlobalObject * globalObject, JSC::EncodedJSValue thisValue, JSC::EncodedJSValue encodedValue, JSC::PropertyName attributeName))
 {
 ${cppSetterPrologue(type)}
+${cppEnterReceiver(type, accessor.threads)}    JSC::publicationFence();
     thisObject->m_${accessor.internalField}.set(vm, thisObject, JSC::JSValue::decode(encodedValue));
     return true;
 }
@@ -1534,7 +1559,8 @@ ${
   getter.isStatic
     ? cppPrologue
     : `${cppSetterPrologue(type)}
-    JSC::EnsureStillAliveScope ensureThisStillAlive { thisObject };`
+    JSC::EnsureStillAliveScope ensureThisStillAlive { thisObject };
+${cppEnterReceiver(type, getter.threads)}`.trimEnd()
 }
     ${holder} assigned { JSC::JSValue::decode(encodedValue) };
     ${cppStaticContext("ctx", `LiteralConversionContext { ${asciiLiteral(`${type.name}.${getter.name}`)} }`)}
@@ -1564,12 +1590,15 @@ ${
     JSC::EnsureStillAliveScope ensureThisStillAlive { thisObject };
 ${
   getter.internalField === undefined
-    ? `    RELEASE_AND_RETURN(scope, ${getSymbol}(globalObject, thisObject));`
-    : `    auto& cachedValue = thisObject->m_${getter.internalField};
-    if (JSC::JSValue cached = cachedValue.get())
+    ? `${cppEnterReceiver(type, getter.threads)}    RELEASE_AND_RETURN(scope, ${getSymbol}(globalObject, thisObject));`
+    : `    if (JSC::JSValue cached = thisObject->m_${getter.internalField}.get())
+        return JSC::JSValue::encode(cached);
+${cppEnterReceiver(type, getter.threads) || "    JSC::CellLocker threadLocker { thisObject };\n"}    auto& cachedValue = thisObject->m_${getter.internalField};
+    if (JSC::JSValue cached = cachedValue.get()) [[unlikely]]
         return JSC::JSValue::encode(cached);
     JSC::JSValue result = JSC::JSValue::decode(${getSymbol}(globalObject, thisObject));
 ${indent(cppReturnIfFailed("!!result", "{}"), 4)}
+    JSC::publicationFence();
     cachedValue.set(vm, thisObject, result);
     return JSC::JSValue::encode(result);`
 }
@@ -2667,8 +2696,25 @@ unsafe impl bindgen::JsStructureOnDemand for ${rustPath} {
 }
 `
       : ""
-  }${rustForModule(type, scope)}${thunks}`;
+  }${rustForThreads(type)}${rustForModule(type, scope)}${thunks}`;
 }
+
+function rustForThreads(type: ClassType): string {
+  const { rustPath, threads, ownedWhile } = type;
+  if (threads === "owner" || !type.hasOwnStruct) return "";
+  if (ownedWhile === undefined)
+    return `const _: () = bindgen::threads::assert_usable_${threads === "any" ? "by_any_thread" : "under_a_lock"}::<${rustPath}>();\n`;
+  return `#[unsafe(no_mangle)]
+pub extern "C" fn ${symbolName(type, "isOwned")}(this: &${rustPath}) -> bool {
+    <${type.rustTarget}>::${ownedWhile}(this)
+}
+`;
+}
+
+/** What `from_js` does to an `Option<WrapperGuard>`. Its callers keep refs, so with `ownedWhile` it is for the owner only. */
+const rustEnterGuard = (type: ClassType) =>
+  (type.threads === "owner" || type.ownedWhile !== undefined ? ".filter(|_| !value.belongs_to_another_thread())" : "") +
+  (type.threads === "locked" ? ".map(bun_jsc::WrapperGuard::locked)" : "");
 
 const rustDeclareCreateCell = (type: ClassType) => `
 unsafe extern "C" {
@@ -2706,13 +2752,14 @@ unsafe impl bindgen::JsDerived for ${rustPath} {
       ? rustImplJsClass(type, "bindgen::JsPayload::into_js_wrapper(self, global).to_js()")
       : ""
 }${
-    type.sharedThis
+    // A `JsWrapper` holds no lock.
+    type.sharedThis && type.threads !== "locked"
       ? `
 // SAFETY: C++ casts it.
 unsafe impl bindgen::JsInstance for ${rustPath} {
     #[inline]
     fn is_instance(value: JSValue) -> bool {
-        !${symbolName(type, "fromJS")}(value).is_null()
+        !${symbolName(type, "fromJS")}(value).is_null()${type.threads === "owner" ? " && !value.belongs_to_another_thread()" : ""}
     }
 }`
       : ""
@@ -2850,7 +2897,25 @@ ${
       ? `    #[inline]
     pub fn from_js(value: &JSValue) -> Option<bun_jsc::WrapperGuard<'_, ${rustPath}>> {
         // SAFETY: the object ${type.refCounted ? "holds a ref on the struct" : "owns the struct"}, and no member takes \`&mut self\`.
-        unsafe { bun_jsc::WrapperGuard::new(value, ${fromJS}(*value).cast()) }
+        unsafe { bun_jsc::WrapperGuard::new(value, ${fromJS}(*value).cast()) }${rustEnterGuard(type)}
+    }${
+      type.ownedWhile === undefined
+        ? ""
+        : `
+    /// Whichever thread it belongs to, and whether or not it is owned.
+    ///
+    /// # Safety
+    /// The caller asks \`${type.ownedWhile}\` before it uses the struct, and takes no ref.
+    #[inline]
+    pub unsafe fn from_js_of_any_thread(value: &JSValue) -> Option<bun_jsc::WrapperGuard<'_, ${rustPath}>> {
+        // SAFETY: as above.
+        unsafe { bun_jsc::WrapperGuard::new(value, ${fromJS}(*value).cast()) }.map(bun_jsc::WrapperGuard::locked)
+    }`
+    }
+    /// Whichever thread it belongs to.
+    #[inline]
+    pub fn is_instance(value: JSValue) -> bool {
+        !${fromJS}(value).is_null()
     }
     /// As \`from_js\`, but \`None\` for an instance of a subclass or one with own properties.
     #[inline]
@@ -2859,7 +2924,7 @@ ${
             return None;
         }
         // SAFETY: \`value\` is a cell. The rest is as in \`from_js\`.
-        unsafe { bun_jsc::WrapperGuard::new(value, ${fromJS}Direct(*value).cast()) }
+        unsafe { bun_jsc::WrapperGuard::new(value, ${fromJS}Direct(*value).cast()) }${rustEnterGuard(type)}
     }
 `
       : ""

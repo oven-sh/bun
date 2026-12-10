@@ -27,8 +27,8 @@ use bun_aot::statistics::{Stage, Statistics};
 use bun_ast::Log;
 use bun_options_types::aot_options::AotOptions;
 use bun_resolver::package_names::{
-    BuildPaths, FurtherPackageName, PackageName, PathAlias, add_hidden_names, add_written_names,
-    keep_names_of_entry_points, merge_further_names,
+    BuildPaths, FurtherPackageName, PackageName, PathAlias, add_hidden_names,
+    keep_names_of_entry_points, list_written_names, merge_further_names,
 };
 use bun_sema_driver::Libs;
 use core::ptr::NonNull;
@@ -236,7 +236,7 @@ pub fn build(request: AotBuildRequest<'_, '_>) -> Result<AotBuild, AotBuildFailu
             let written: Vec<BuildPaths<'_>> = written
                 .map(|it| paths(&it.source_path, &it.public_path))
                 .collect();
-            let names = add_written_names(Vec::new(), &written, &entry_points);
+            let names = list_written_names(&written, &entry_points);
             (names, found_beside_engine.path_aliases)
         }
         Ok(_) | Err(_) => (Vec::new(), Vec::new()),

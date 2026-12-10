@@ -655,13 +655,6 @@ impl SourceProvider for BundlerServices {
         let files: Vec<BuildPaths<'_>> = files
             .map(|it| pair(&it.source_path, &it.public_path))
             .collect();
-        // SAFETY: the front end has ended, so no thread resolves or loads; `build`, which owns the carrier, waits in `bun_aot::compile`.
-        // The compiler has its own log, so no other thread uses `resolver.log`.
-        let resolver = unsafe {
-            &mut (*self.context.bundle_pointer().as_ptr())
-                .transpiler
-                .resolver
-        };
         let mut names = NamesOfPackages::default();
         let root = pair(&wanted.root_directory, &self.context.module_prefix);
         let levels = paths.levels_above_root;
@@ -678,6 +671,13 @@ impl SourceProvider for BundlerServices {
                 })
             });
         }
+        // SAFETY: the front end has ended, so no thread resolves or loads; `build`, which owns the carrier, waits in `bun_aot::compile`.
+        // The compiler has its own log, so no other thread uses `resolver.log`. A file finder reads the transpiler where it is made, so none is made from here on.
+        let resolver = unsafe {
+            &mut (*self.context.bundle_pointer().as_ptr())
+                .transpiler
+                .resolver
+        };
         with_ast_scope(|_| {
             // The aliases of a program with one entry point are not written down.
             if !wanted.runs_in_place && entry_points.len() > 1 {

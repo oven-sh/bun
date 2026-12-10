@@ -373,3 +373,26 @@ test("an obfuscated executable holds the path of no package whose name nobody ma
   const bytes = bytesAndStoredStrings(program);
   expect(["quietFolder", "quietBystander"].filter(name => bytes.includes(name))).toEqual([]);
 });
+
+// The keys of the "exports" of a package are no paths of modules, so an obfuscated executable keeps them where it keeps a name of the package.
+test("an obfuscated executable leaves to the disk what a key gives a file that is not compiled", async () => {
+  using dir = tempDir("aot-name-of-a-package-obfuscated-keys", {
+    "main.cjs": `${asking}const held = require("open");
+const name = process.argv[2];
+console.log("SAID", held.which, ask(() => require.resolve(name)), ask(() => require.resolve(name + "/notes/a.txt")), ask(() => require.resolve(name + "/index.cjs")));
+`,
+    "node_modules/open/package.json": `{ "name": "open", "exports": { ".": "./index.cjs", "./notes/*": "./notes/*" } }\n`,
+    "node_modules/open/index.cjs": `exports.which = "open";\n`,
+    "node_modules/open/notes/a.txt": `a\n`,
+  });
+  const cwd = String(dir);
+  const said = {
+    stdout: "SAID open node_modules/open/index.cjs open/notes/a.txt MODULE_NOT_FOUND\n",
+    stderr: "",
+    exitCode: 0,
+  };
+  expect(await run([bunExe(), "main.cjs", "open"], cwd)).toEqual(said);
+  const program = executable(join(cwd, "out"));
+  await build(cwd, program, ["main.cjs", "node_modules/open/index.cjs"], [buildFlags.obfuscate]);
+  expect(await run([program, "open"], cwd)).toEqual(said);
+});

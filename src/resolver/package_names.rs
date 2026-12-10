@@ -9,8 +9,8 @@ use bun_core::strings;
 use bun_paths::{Path, is_sep, to_portable};
 
 use crate::compiled_program::{
-    ENDS_SEARCH, GIVES_NAMES_BY_PATTERN, LEADS_OUTSIDE, LEADS_OUTSIDE_AS_FOLDER,
-    compare_source_paths, is_in_directory, public_path_from_root, sorts_before_directory_contents,
+    ENDS_SEARCH, KEYS_OF_EXPORTS, LEADS_OUTSIDE, LEADS_OUTSIDE_AS_FOLDER, compare_source_paths,
+    is_in_directory, public_path_from_root, sorts_before_directory_contents,
 };
 use crate::package_json::{ExportsMap, Package};
 use crate::resolver::{Resolver, TSConfigRef, rewritten_file_extensions};
@@ -60,17 +60,9 @@ pub struct FurtherPackageName {
 }
 
 /// The files that `require` and `import` find under a name on the disk of the build, compiled or not.
-#[derive(Default)]
 struct FoundFiles {
     required: Option<Vec<u8>>,
     imported: Option<Vec<u8>>,
-}
-
-impl FoundFiles {
-    fn each(&self) -> impl Iterator<Item = &[u8]> {
-        let files = [&self.required, &self.imported].into_iter();
-        files.filter_map(|file| file.as_deref())
-    }
 }
 
 /// The compiled files, in the order of the paths of their sources.
@@ -150,27 +142,34 @@ pub fn keep_names_of_entry_points(
                 .any(|entry_point| *entry_point == &file[..])
         })
     };
-    for name in &mut names {
+    let holds_keys = |name: &FurtherPackageName| name.path.ends_with(KEYS_OF_EXPORTS);
+    for name in names.iter_mut().filter(|name| !holds_keys(name)) {
         name.required = entry_point(name.required.take());
         name.imported = entry_point(name.imported.take());
     }
-    let leads_to_one =
-        |name: &FurtherPackageName| name.required.is_some() || name.imported.is_some();
+    let leads_to_one = |name: &FurtherPackageName| {
+        !holds_keys(name) && (name.required.is_some() || name.imported.is_some())
+    };
     let found: Vec<Vec<u8>> = names
         .iter()
         .filter(|name| leads_to_one(name))
         .map(|name| name.path.clone())
         .collect();
     // A package still hides the paths that its `exports` do not list where one of them is found.
-    let holds_one = |name: &FurtherPackageName| {
-        let below = [&name.path[..], b"/"].concat();
+    let holds_one = |package: &[u8]| {
+        let below = [package, b"/"].concat();
         let start = found.partition_point(|path| path[..] < below[..]);
         let holds_name = found
             .get(start)
             .is_some_and(|path| path.starts_with(&below));
         holds_name || entry_points.iter().any(|file| file.starts_with(&below))
     };
-    names.retain(|name| leads_to_one(name) || (name.hides_other_paths && holds_one(name)));
+    names.retain(|name| {
+        // The keys of its `exports` stay with it: they are no paths of files.
+        let package = name.path.strip_suffix(KEYS_OF_EXPORTS);
+        let hides = name.hides_other_paths || package.is_some();
+        leads_to_one(name) || (hides && holds_one(package.unwrap_or(&name.path)))
+    });
     names
 }
 
@@ -202,11 +201,9 @@ fn list_subpaths_of_file(exports: &ExportsMap, path: &[u8]) -> Vec<Vec<u8>> {
     let other_names = list_other_names(base);
     spellings.extend(other_names.iter().map(|name| [folder, &name[..]].concat()));
     let by_exports = spellings.iter();
-    let mut subpaths: Vec<Vec<u8>> = by_exports
+    by_exports
         .flat_map(|spelling| exports.subpaths_that_lead_to(spelling))
-        .collect();
-    subpaths.push(path.to_vec());
-    subpaths
+        .collect()
 }
 
 const NODE_MODULES: &[u8] = b"node_modules";
@@ -311,12 +308,12 @@ fn to_relative_specifier(folder: &[u8], path: &[u8]) -> Option<Vec<u8>> {
     }
 }
 
-/// `names` and the names that the program itself writes for `entry_points`: the public path that each would have as a file, and the file that it leads to.
-pub fn add_written_names(
-    mut names: Vec<PackageName>,
+/// The names that the program itself writes for `entry_points`: the public path that each would have as a file, and the file that it leads to.
+pub fn list_written_names(
     written: &[BuildPaths<'_>],
     entry_points: &[BuildPaths<'_>],
 ) -> Vec<PackageName> {
+    let mut names = Vec::new();
     for name in written {
         let is_named = |entry_point: &BuildPaths<'_>| {
             compare_source_paths(entry_point.source_path, name.source_path).is_eq()
@@ -849,10 +846,7 @@ impl Resolver<'_> {
         let compiled = CompiledFiles::new(files);
         let above_root = list_folders_above_root(root, levels_above_root);
         let places = list_places_with(folders, &above_root);
-        let mut packages: Vec<Vec<u8>> = files
-            .iter()
-            .filter_map(|file| find_name_of_package(file.source_path))
-            .collect();
+        let mut linked_packages: Vec<Vec<u8>> = Vec::new();
 
         // A name that leads nowhere is no error of the build.
         let _unread_log = self.log.set_for_scope(Log::default());
@@ -868,7 +862,7 @@ impl Resolver<'_> {
             };
             // A package that is linked into a `node_modules` lies outside of it.
             if !manifest.name.is_empty() {
-                packages.push(manifest.name.to_vec());
+                linked_packages.push(manifest.name.to_vec());
             }
             if manifest.main_fields.count() > 0 {
                 let path = to_portable(&[place.public_path, b"/"].concat()).into_owned();
@@ -876,8 +870,10 @@ impl Resolver<'_> {
                 names.push(compiled.name(path, &found, false));
             }
         }
-        let mut packages: Vec<(Vec<u8>, Vec<u8>)> = packages
-            .into_iter()
+        let installed = files.iter();
+        let installed = installed.filter_map(|file| find_name_of_package(file.source_path));
+        let mut packages: Vec<(Vec<u8>, Vec<u8>)> = installed
+            .chain(linked_packages)
             .map(|name| (name.to_ascii_lowercase(), name))
             .collect();
         packages.shared_sort();
@@ -910,9 +906,9 @@ impl Resolver<'_> {
                 if held.is_empty() {
                     continue;
                 }
+                // Only a key that can lead to a compiled file is asked about. A package may write a key for each of its files, of which the program has a few.
                 let mut subpaths = Vec::new();
                 if let Some(exports) = exports {
-                    subpaths.extend(exports.written_subpaths().into_iter().map(<[u8]>::to_vec));
                     for path in &held {
                         subpaths.extend(list_subpaths_of_file(exports, path));
                     }
@@ -920,12 +916,12 @@ impl Resolver<'_> {
                     subpaths.dedup();
                 }
                 subpaths.insert(0, Vec::new());
-                let pattern_keys = exports.map_or_else(Vec::new, |exports| exports.pattern_keys());
-                if !pattern_keys.is_empty() {
+                let keys = exports.map_or_else(Vec::new, |exports| exports.keys_below_package());
+                if !keys.is_empty() {
                     let mark = [place.public_path, b"/node_modules/", package].concat();
-                    let keys = Some(pattern_keys.join(&b'\n'));
+                    let keys = Some(keys.join(&b'\n'));
                     names.push(FurtherPackageName {
-                        path: [&to_portable(&mark)[..], GIVES_NAMES_BY_PATTERN].concat(),
+                        path: [&to_portable(&mark)[..], KEYS_OF_EXPORTS].concat(),
                         required: keys.clone(),
                         imported: keys,
                         hides_other_paths: false,
@@ -942,10 +938,7 @@ impl Resolver<'_> {
                     // The run time joins what it looks for with forward slashes.
                     let path = [place.public_path, b"/node_modules/", specifier].concat();
                     let name = compiled.name(to_portable(&path).into_owned(), &found, hides);
-                    // A name that the `exports` give a file that is not compiled is not hidden: the disk may hold the file.
-                    let is_given_by_exports = exports.is_some() && found.each().next().is_some();
-                    let leads_to_compiled_file = name.required.is_some() || name.imported.is_some();
-                    if leads_to_compiled_file || hides || is_given_by_exports {
+                    if name.required.is_some() || name.imported.is_some() || hides {
                         names.push(name);
                     }
                 }
@@ -1102,14 +1095,27 @@ mod tests {
             name(b"/r/node_modules/a/x", Some(other), None, false),
             name(b"/r/node_modules/b", Some(other), Some(other), true),
             name(b"/r/node_modules/b-more", Some(other), Some(entry), false),
+            name(
+                b"/r/node_modules/b//*",
+                Some(b"/e\n/x/*"),
+                Some(b"/e\n/x/*"),
+                false,
+            ),
             name(b"/r/node_modules/b/e", Some(entry), Some(other), false),
             name(b"/r/node_modules/c", None, None, true),
+            name(b"/r/node_modules/c//*", Some(b"/x"), Some(b"/x"), false),
             name(b"/r/node_modules/d", Some(other), None, true),
         ];
         let entry_points = [entry, b"/r/node_modules/d/main.js"];
         let expected = [
             name(b"/r/node_modules/b", None, None, true),
             name(b"/r/node_modules/b-more", None, Some(entry), false),
+            name(
+                b"/r/node_modules/b//*",
+                Some(b"/e\n/x/*"),
+                Some(b"/e\n/x/*"),
+                false,
+            ),
             name(b"/r/node_modules/b/e", Some(entry), None, false),
             name(b"/r/node_modules/d", None, None, true),
         ];

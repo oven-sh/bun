@@ -1981,6 +1981,7 @@
     "aot/a-long-chain-of-generic-functions-builds-in-seconds.test.ts",
     "aot/query-beside-data-in-test-run.test.ts",
     "aot/code-import-with-type-by-computed-name.test.ts",
-    "aot/a-project-lists-a-file-that-imports-with-attributes.test.ts"
+    "aot/a-project-lists-a-file-that-imports-with-attributes.test.ts",
+    "aot/the-name-of-a-package-leads-to-its-compiled-file-that-is-no-entry-point.test.ts"
   ]
 }

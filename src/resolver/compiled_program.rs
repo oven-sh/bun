@@ -218,16 +218,17 @@ const PARENT_OF_ROOT: &[u8] = b"_.._";
 /// Behind the public path of the folder of a package: the disk of the build held that folder, so `bun run` finds no copy of the package further up.
 pub const ENDS_SEARCH: &[u8] = b"//";
 
-/// Behind the public path of the folder of a package: its keys of `exports` with a `*` and its keys of folders, each on a line. They give names that the build did not all write down, and such a name may lead to a file on the disk.
-pub const GIVES_NAMES_BY_PATTERN: &[u8] = b"//*";
+/// Behind the public path of the folder of a package with `exports`: their keys below the package, each on a line. The build wrote a name down where a key leads to a compiled file. Any other name that a key gives may lead to a file on the disk.
+pub const KEYS_OF_EXPORTS: &[u8] = b"//*";
 
-/// Whether one of `keys`, which stand behind `GIVES_NAMES_BY_PATTERN`, gives `subpath` of its package, `/lib/a.js`, a target, as `ESModule::resolve_imports_exports` matches them.
-fn is_given_by_pattern(keys: &[u8], subpath: &[u8]) -> bool {
+/// Whether one of `keys`, which stand behind `KEYS_OF_EXPORTS`, gives `subpath` of its package, `/lib/a.js`, a target, as `ESModule::resolve_imports_exports` matches them.
+fn is_given_by_key(keys: &[u8], subpath: &[u8]) -> bool {
     bun_core::strings::split(keys, b"\n").any(|key| match split_at_star(key) {
         Some((start, end)) => {
             subpath.len() >= key.len() && subpath.starts_with(start) && subpath.ends_with(end)
         }
-        None => subpath.starts_with(key),
+        None if key.ends_with(b"/") => subpath.starts_with(key),
+        None => subpath == key,
     })
 }
 
@@ -1473,9 +1474,15 @@ impl CompiledProgram {
                         }),
                     };
                     let is_left_to_disk = || {
-                        let mark = [&node_modules[..], package, GIVES_NAMES_BY_PATTERN].concat();
+                        let mark = [&node_modules[..], package, KEYS_OF_EXPORTS].concat();
                         let keys = self.find_package_name(&mark, is_require).flatten();
-                        keys.is_some_and(|keys| is_given_by_pattern(keys, subpath))
+                        let without_extension = subpath.strip_suffix(b".js");
+                        let spellings =
+                            [Some(subpath), without_extension.filter(|it| it.len() > 1)];
+                        keys.is_some_and(|keys| {
+                            let mut spellings = spellings.into_iter().flatten();
+                            spellings.any(|spelling| is_given_by_key(keys, spelling))
+                        })
                     };
                     return match listed {
                         Some(Some(found)) => Found(found),
@@ -1576,13 +1583,14 @@ impl CompiledProgram {
             }
         }
         // The name of a package may lead to a compiled file that starts no Worker.
+        let (is_require, finds_entry_points_alone) = (false, true);
         let package = self.resolve_package_among(
             &lookup,
             public_root,
             public_root,
             specifier,
-            false,
-            true,
+            is_require,
+            finds_entry_points_alone,
             search,
         );
         let module = match package {
@@ -2272,7 +2280,7 @@ mod tests {
                         hides_other_paths,
                     }
                 });
-                let keys: &[u8] = b"/parts/*.js\n/raw/";
+                let keys: &[u8] = b"/parts/*.js\n/raw/\n/data";
                 let pattern_keys = CompiledFurtherPackageName {
                     path: b"/$bunfs/root/node_modules/patterned//*",
                     required: Some(keys),
@@ -2602,9 +2610,13 @@ mod tests {
                 assert_eq!(find_in(&open, ROOT, b"both/common.cjs", true), Unknown);
                 assert_eq!(find_in(&open, ROOT, b"both", true), Found(FILES[4]));
                 assert_eq!(require(ROOT, b"both/common.cjs"), Hidden);
-                // A key with a `*` or the key of a folder may give the name a file that is not compiled.
+                // A key may give the name a file that is not compiled.
                 assert_eq!(require(ROOT, b"patterned/parts/any.js"), Unknown);
                 assert_eq!(require(ROOT, b"patterned/raw/any.txt"), Unknown);
+                assert_eq!(require(ROOT, b"patterned/data"), Unknown);
+                assert_eq!(require(ROOT, b"patterned/data.js"), Unknown);
+                assert_eq!(require(ROOT, b"patterned/data/more"), Hidden);
+                assert_eq!(require(ROOT, b"patterned/dat"), Hidden);
                 assert_eq!(require(ROOT, b"patterned/parts/.js"), Hidden);
                 assert_eq!(require(ROOT, b"patterned/parts/any.cjs"), Hidden);
                 assert_eq!(require(ROOT, b"patterned/lib/any.js"), Hidden);

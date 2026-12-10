@@ -793,7 +793,10 @@ impl Printer<'_, '_, '_, '_, '_> {
             }
             match self.find_left_constant(op, left) {
                 Some((_, true)) => {
-                    self.skip_replaced_texts_beside(right, expression);
+                    if self.skip_replaced_texts_beside(right, expression) {
+                        self.reference_as_value(right);
+                        break;
+                    }
                     expression = right;
                     continue;
                 }
@@ -1169,7 +1172,9 @@ impl Printer<'_, '_, '_, '_, '_> {
             {
                 let branches = hir.branches(branches);
                 let kept = if is_truthy { branches.yes } else { branches.no };
-                self.skip_replaced_texts_beside(kept, expression);
+                if self.skip_replaced_texts_beside(kept, expression) {
+                    return self.reference_as_value(kept);
+                }
                 return self.expression(kept, level, around);
             }
             ExprKind::Cond { test, branches } => {

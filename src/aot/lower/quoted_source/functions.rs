@@ -105,10 +105,14 @@ impl Printer<'_, '_, '_, '_, '_> {
         }
     }
 
-    /// For an expression that Bun prints as one of its operands.
-    pub(super) fn skip_replaced_texts_beside(&mut self, operand: ExprId, expression: ExprId) {
+    /// For an expression that Bun prints as one of its operands. Returns true if the operand would be a reference there.
+    pub(super) fn skip_replaced_texts_beside(
+        &mut self,
+        operand: ExprId,
+        expression: ExprId,
+    ) -> bool {
         if self.whole.replaced.is_empty() {
-            return;
+            return false;
         }
         let hir = self.file.hir;
         let (operand_start, operand_end) = (start_of(hir, operand), end_of_expr(hir, operand));
@@ -116,14 +120,20 @@ impl Printer<'_, '_, '_, '_, '_> {
             |part: &&&ReplacedText| part.end == operand_start && *part.text == *b"0, ";
         let replaced = self.whole.replaced;
         let behind = replaced.partition_point(|part| part.start < operand_start);
-        if replaced[..behind]
-            .last()
-            .is_some_and(|part| calls_without_this(&part))
-        {
-            return;
-        }
         self.skip_replaced_texts(start_of(hir, expression), operand_start);
         self.skip_replaced_texts(operand_end, end_of_expr(hir, expression));
+        let start = start_of(hir, expression);
+        let mut in_front = replaced[..behind]
+            .iter()
+            .rev()
+            .take_while(|part| part.start >= start);
+        in_front.any(|part| calls_without_this(&part))
+    }
+
+    pub(super) fn reference_as_value(&mut self, reference: ExprId) {
+        self.text.extend_from_slice(b"(0,");
+        self.expression(reference, Level::Comma, Around::default());
+        self.text.push(b')');
     }
 }
 

@@ -451,8 +451,13 @@ impl Finder<'_, '_> {
         }
     }
 
-    fn would_be_reference(&self, expression: ExprId, mut kept: ExprId) -> bool {
+    fn would_be_reference(&self, mut expression: ExprId, mut kept: ExprId) -> bool {
         let hir = self.hir;
+        while let Parent::Expr(parent) = self.bound.parent_of_expr(expression)
+            && hir.type_assertion_operand(parent) == Some(expression)
+        {
+            expression = parent;
+        }
         let Parent::Expr(parent) = self.bound.parent_of_expr(expression) else {
             return false;
         };
@@ -461,7 +466,10 @@ impl Finder<'_, '_> {
             user,
             ExprKind::Call(call) | ExprKind::TaggedTemplate(call) if hir[call].callee == expression
         );
-        while let Some(operand) = self.find_operand_kept(kept) {
+        while let Some(operand) = self
+            .find_operand_kept(kept)
+            .or_else(|| hir.type_assertion_operand(kept))
+        {
             kept = operand;
         }
         match (hir[kept].kind, user) {
@@ -471,7 +479,8 @@ impl Finder<'_, '_> {
             (ExprKind::Dot { .. } | ExprKind::Index { .. }, _) => is_callee,
             (ExprKind::Ident(name), ExprKind::Call(_)) => is_callee && name == known::eval,
             (ExprKind::Ident(_), ExprKind::Unary { op, .. }) => {
-                op == UnOp::Typeof && self.bound.binding(kept) == Binding::Free
+                op == UnOp::Delete
+                    || (op == UnOp::Typeof && self.bound.binding(kept) == Binding::Free)
             }
             _ => false,
         }

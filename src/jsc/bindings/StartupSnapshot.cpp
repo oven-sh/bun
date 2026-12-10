@@ -6,6 +6,7 @@
 #include "InternalModuleRegistry.h"
 #include "InternalModuleRegistryConstants.h"
 #include "JSAbortSignal.h"
+#include "JSDOMExceptionHandling.h"
 #include "JSEventListener.h"
 #include "JSEventTarget.h"
 #include "JSEventTargetCustom.h"
@@ -59,12 +60,18 @@ JSC_DEFINE_HOST_FUNCTION(jsFunctionCreateUnbufferedMeasure, (JSC::JSGlobalObject
     auto scope = DECLARE_THROW_SCOPE(globalObject->vm());
     String name = callFrame->argument(0).toWTFString(globalObject);
     RETURN_IF_EXCEPTION(scope, {});
+    double start = callFrame->argument(1).toNumber(globalObject);
+    RETURN_IF_EXCEPTION(scope, {});
+    double end = callFrame->argument(2).toNumber(globalObject);
+    RETURN_IF_EXCEPTION(scope, {});
     Vector<RefPtr<WebCore::MessagePort>> ports;
     auto detail = WebCore::SerializedScriptValue::create(*globalObject, callFrame->argument(3), {}, ports);
     RETURN_IF_EXCEPTION(scope, {});
-    if (detail.hasException())
-        return JSC::JSValue::encode(JSC::jsUndefined());
-    auto measure = WebCore::PerformanceMeasure::create(name, callFrame->argument(1).asNumber(), callFrame->argument(2).asNumber(), detail.releaseReturnValue());
+    if (detail.hasException()) {
+        WebCore::propagateException(*globalObject, scope, detail.releaseException());
+        return {};
+    }
+    auto measure = WebCore::PerformanceMeasure::create(name, start, end, detail.releaseReturnValue());
     WebCore::PerformanceEntry& entry = measure.returnValue().get();
     RELEASE_AND_RETURN(scope, JSC::JSValue::encode(WebCore::toJS(globalObject, globalObject, entry)));
 }
@@ -549,7 +556,9 @@ static JSValue callExport(Zig::GlobalObject* globalObject, ASCIILiteral name)
     auto scope = DECLARE_THROW_SCOPE(globalObject->vm());
     JSValue function = exportOf(globalObject, InternalModuleRegistry::InternalV8StartupSnapshot, name);
     RETURN_IF_EXCEPTION(scope, {});
-    RELEASE_AND_RETURN(scope, JSC::call(globalObject, function, ArgList(), "not a function"_s));
+    JSValue result = JSC::call(globalObject, function, ArgList(), "not a function"_s);
+    RETURN_IF_EXCEPTION(scope, {});
+    return result;
 }
 
 extern "C" void Bun__StartupSnapshot__willBuild() { g_isBuilding = true; }

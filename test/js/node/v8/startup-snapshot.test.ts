@@ -320,6 +320,17 @@ describe.each([undefined, "node"])("startup snapshot (argv0: %p)", argv0 => {
     expect(exitCode).toBe(1);
   });
 
+  test.concurrent("keeps measures with a negative start or duration", async () => {
+    using dir = tempDir("snapshot", {
+      "builder.js": withMain(
+        `performance.measure("a", { start: 10, end: 5 }); performance.measure("b", { end: 5, duration: 10 });`,
+        `return performance.getEntries().map(entry => [entry.name, entry.startTime, entry.duration])`,
+      ),
+    });
+    expect((await build(String(dir))).exitCode).toBe(0);
+    expect(await start(String(dir))).toMatchObject({ stdout: '[["b",-5,10],["a",10,-5]]', exitCode: 0 });
+  });
+
   test.concurrent("a deserialize callback that throws ends the process", async () => {
     using dir = tempDir("snapshot", {
       "builder.js": withMain(
@@ -520,6 +531,20 @@ describe("a file that is not what the builder wrote", () => {
     );
     expect(results.filter(it => it.signal !== null || ![0, 1, 14].includes(it.exitCode))).toEqual([]);
     expect(results.some(it => it.stderr.includes("its contents are not valid"))).toBe(true);
+  });
+
+  test.concurrent("is refused when a later timer would get the number of one of its own", async () => {
+    const builder = withMain(`const timer = setInterval(() => {}, 1e6).unref();`, `return +timer`);
+    using dir = tempDir("snapshot", { "builder.js": builder });
+    await buildWithBun(String(dir));
+    const { blob, header, body } = readBlob(String(dir));
+    // The number of the next timer follows the flags.
+    blob.writeBigUInt64LE(1n, body + 1);
+    blob.writeBigUInt64LE(Bun.hash.xxHash3(blob.subarray(body)), header + 8);
+    expect(await load(String(dir), "b.blob", blob)).toMatchObject({
+      stderr: expect.stringContaining("its contents are not valid"),
+      exitCode: 14,
+    });
   });
 
   test.concurrent("runs without a code cache that is not for its text", async () => {

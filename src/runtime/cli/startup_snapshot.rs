@@ -131,7 +131,11 @@ fn read_blob(path: &[u8]) -> (u8, &'static [u8]) {
     }
     let mut cursor = Cursor(body);
     let flags = cursor.take(1)[0];
-    timer::FIRST_ID.store(cursor.u64(), Ordering::Relaxed);
+    let first_timer_id = cursor.u64();
+    if !(1..1 << 53).contains(&first_timer_id) {
+        fail(FAILURE, format_args!("The startup snapshot is corrupted."));
+    }
+    timer::FIRST_ID.store(first_timer_id, Ordering::Relaxed);
     (flags, cursor.0)
 }
 
@@ -266,8 +270,7 @@ pub(crate) fn write(vm: &VirtualMachine) {
     extern "C" fn append(out: &mut Vec<u8>, bytes: FfiSlice<'_>) {
         out.extend_from_slice(bytes.as_slice());
     }
-    let mut body = vec![0u8];
-    body.extend_from_slice(&timer_all().last_id.get().to_le_bytes());
+    let mut body = vec![0u8; 9];
     let mut has_main_function = false;
     let is_written = Bun__StartupSnapshot__write(
         vm.global(),
@@ -285,6 +288,8 @@ pub(crate) fn write(vm: &VirtualMachine) {
     } else {
         0
     };
+    // Only now: writing runs code of the builder, which can start a timer.
+    body[1..9].copy_from_slice(&timer_all().last_id.get().to_le_bytes());
 
     let mut blob = MAGIC.to_vec();
     for (_, value) in identity() {

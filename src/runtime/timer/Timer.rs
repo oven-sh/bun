@@ -600,6 +600,10 @@ pub(crate) mod internal_bindings {
         timer.mark_as_fired();
     }
 
+    pub(crate) fn first_timer_id() -> u64 {
+        crate::timer::FIRST_ID.load(core::sync::atomic::Ordering::Relaxed)
+    }
+
     pub(crate) fn replace_next_timer_id(id: u64) -> u64 {
         timer_all().last_id.replace(id)
     }

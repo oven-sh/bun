@@ -109,6 +109,7 @@ export default b.declarations(
     ...nativeBindings(
       "Bindgen",
       "Timer.bind.ts",
+      "firstTimerId",
       "markAsFired",
       "replaceNextTimerId",
       "timerDelay",

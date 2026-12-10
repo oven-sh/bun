@@ -27,6 +27,7 @@ function classesOf(namespace: object | undefined, method: string) {
 }
 
 const globalChannel = $bindgen("dns_internals.bind.ts", "globalChannel");
+const firstTimerId = $bindgen("Timer.bind.ts", "firstTimerId");
 const markAsFired = $bindgen("Timer.bind.ts", "markAsFired");
 const replaceNextTimerId = $bindgen("Timer.bind.ts", "replaceNextTimerId");
 const timerDelay = $bindgen("Timer.bind.ts", "timerDelay");
@@ -34,6 +35,7 @@ const timerRepeats = $bindgen("Timer.bind.ts", "timerRepeats");
 const timerWasCleared = $bindgen("Timer.bind.ts", "timerWasCleared");
 const createUnbufferedMeasure = $newCppFunction("StartupSnapshot.cpp", "jsFunctionCreateUnbufferedMeasure", 4);
 let observe: Function;
+let restoredTimerIds: Set<number> | undefined;
 const eventFields = ["type", "bubbles", "cancelable", "composed", "defaultPrevented"];
 const moduleFields = ["id", "filename", "path", "paths", "loaded", "children", "parent", "_compile"];
 const detailOf = (bytes: string) => require("node:v8").deserialize(Buffer.from(bytes, "latin1"));
@@ -226,7 +228,14 @@ export default {
     },
     PerformanceMeasure(name, start, duration, detail, isBuffered) {
       if (!isBuffered) return createUnbufferedMeasure(name, +start, +start + +duration, detailOf(detail));
-      return performance.measure(name, { start, duration, detail: detailOf(detail) });
+      // measure() takes no negative number, but works out one from the other two.
+      const times =
+        duration < 0
+          ? { start, end: start + duration }
+          : start < 0
+            ? { end: start + duration, duration }
+            : { start, duration };
+      return performance.measure(name, { ...times, detail: detailOf(detail) });
     },
     Headers(...flat) {
       const headers = new Headers();
@@ -239,6 +248,10 @@ export default {
       return decoder;
     },
     Timeout(id, isDestroyed, isCleared, delay, repeats, hasRef) {
+      // No two timers may have one id. Those of this process have the ids from `firstTimerId()` on.
+      restoredTimerIds ??= new Set();
+      if (typeof id !== "number" || id % 1 !== 0 || id < 1 || id >= firstTimerId() || restoredTimerIds.$has(id)) return;
+      restoredTimerIds.$add(id);
       const nextId = replaceNextTimerId(id);
       const timer = (repeats ? setInterval : setTimeout)(() => {}, delay);
       replaceNextTimerId(nextId);

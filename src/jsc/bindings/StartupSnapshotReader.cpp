@@ -818,6 +818,8 @@ private:
             }
         }
         JSValue functions = hasFailed() ? JSValue() : nativesExport(globalObject, table);
+        if (!functions || !functions.isObject())
+            return {};
         JSValue function = !hasFailed() ? asObject(functions)->getDirect(vm, kind) : JSValue();
         if (function)
             return JSC::call(globalObject, function, arguments, "not a function"_s);

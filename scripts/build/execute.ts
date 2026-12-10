@@ -468,7 +468,7 @@ export async function build(
     if (options.explain) progress.print(`explain: ${graph.description(task.edge)}: ${task.expected}\n`);
     const { queue } = pools.get(task.edge.pool)!;
     let lo = 0;
-    for (let hi = queue.length; lo < hi;) {
+    for (let hi = queue.length; lo < hi; ) {
       const mid = (lo + hi) >> 1;
       if (before(task, queue[mid]!)) lo = mid + 1;
       else hi = mid;
@@ -824,7 +824,9 @@ function spawnCommand(command: string, nice: number, onePipe: boolean, options: 
   return child;
 }
 
-function processes(): { pid: number; parent: number; group: number; state: string }[] {
+type Listed = { pid: number; parent: number; group: number; state: string; threads: number };
+
+function processes(): Listed[] {
   if (process.platform !== "linux") {
     const ps = spawnSync("ps", ["-A", "-o", "pid=", "-o", "ppid=", "-o", "pgid=", "-o", "state="], {
       encoding: "utf8",
@@ -834,15 +836,22 @@ function processes(): { pid: number; parent: number; group: number; state: strin
       parent: Number(parent),
       group: Number(group),
       state: state!,
+      threads: 1,
     }));
   }
   // A slim container has no ps.
   return readdirSync("/proc").flatMap(pid => {
     if (!/^\d+$/.test(pid)) return [];
     try {
-      // pid (name) state parent group …, where the name can be anything.
-      const [, state, parent, group] = /^.*\) (\S) (\d+) (\d+)/s.exec(readFileSync(`/proc/${pid}/stat`, "utf8"))!;
-      return { pid: Number(pid), parent: Number(parent), group: Number(group), state: state! };
+      // pid (name) state parent group …, where the name can be anything. The count of threads is field 20.
+      const [state, parent, group, ...rest] = afterName(readFileSync(`/proc/${pid}/stat`, "utf8"));
+      return {
+        pid: Number(pid),
+        parent: Number(parent),
+        group: Number(group),
+        state: state!,
+        threads: Number(rest[14]),
+      };
     } catch {
       // It has exited.
       return [];
@@ -850,7 +859,35 @@ function processes(): { pid: number; parent: number; group: number; state: strin
   });
 }
 
-const MAX_SEARCHES = 50;
+function afterName(stat: string): string[] {
+  return stat.slice(stat.lastIndexOf(")") + 2).split(" ");
+}
+
+/**
+ * "stopped": nothing of it runs any more. "held": it waits in the kernel where no signal reaches it, as the parent
+ * of a vfork() child does until that child's exec. Linux says stopped of a thread when that thread itself has come
+ * to the stop, and the state of a process is that of its first thread: another one can still be in fork().
+ */
+function standing({ pid, state, threads }: Listed): "stopped" | "held" | "running" {
+  let states = state;
+  if (threads > 1) {
+    try {
+      states = readdirSync(`/proc/${pid}/task`)
+        .map(thread => afterName(readFileSync(`/proc/${pid}/task/${thread}/stat`, "utf8"))[0])
+        .join("");
+    } catch {
+      // It has exited.
+      return "running";
+    }
+  }
+  if (/^[TtZX]*$/.test(states)) return "stopped";
+  return states.includes("D") ? "held" : "running";
+}
+
+/** For one that does not stop: it is starved, or in the kernel for good. Then it gets the signal as it is. */
+const STOP_MS = 2000;
+/** The same, for the signal of someone who insists. */
+const STOP_MS_TO_KILL = 100;
 
 /**
  * Signal the commands and what they started: a shell's compiler, ccache's clang, run.ts's rustc. `signalled` has the
@@ -864,32 +901,69 @@ function killTrees(commands: Iterable<ChildProcess>, signal: NodeJS.Signals, sig
     spawnSync("taskkill", ["/T", "/F", ...[...pids].flatMap(pid => ["/PID", String(pid)])], { stdio: "ignore" });
     return;
   }
-  const send = (signal: NodeJS.Signals) => {
-    for (const pid of pids) {
-      try {
-        process.kill(pid, signal);
-      } catch {
-        // It has exited.
-      }
+  const send = (pid: number, signal: NodeJS.Signals): "sent" | "denied" | "gone" => {
+    try {
+      process.kill(pid, signal);
+      return "sent";
+    } catch (error) {
+      return (error as NodeJS.ErrnoException).code === "EPERM" ? "denied" : "gone";
     }
   };
+  // One that runs as another user cannot be stopped or signalled. What it starts can.
+  const denied = new Set<number>();
+  // The child of a parent that is held: it goes on to its exec, which lets the parent go.
+  let onward = new Set<number>();
+  // The build's own clock is the log's, which a test moves by hand.
+  const deadline = process.hrtime.bigint() + BigInt(signal === "SIGKILL" ? STOP_MS_TO_KILL : STOP_MS) * 1_000_000n;
+  const nothing = new Int32Array(new SharedArrayBuffer(4));
   try {
-    // Stopped, they start nothing behind the back of the search. One that is in fork() finishes that first, so the
-    // last search begins after all were seen stopped. The parent of a stopped vfork() child never is.
-    for (let stopped = false, search = 0; search < MAX_SEARCHES; search++) {
-      const [known, wereStopped] = [pids.size, stopped];
-      send("SIGSTOP");
-      stopped = true;
-      for (const { pid, parent, group, state } of processes()) {
-        if (!pids.has(pid) && !pids.has(parent) && signalled.get(pid) !== group) continue;
-        pids.add(pid);
-        signalled.set(pid, group);
-        stopped &&= "TtZ".includes(state);
+    // Stopped, they start nothing behind the back of the search. One that is in fork() finishes that before it
+    // stops, so the last search begins after all were seen stopped. Each has the processor to wait for first.
+    for (let stopped = false, most = 0, idle = 0; ; ) {
+      const wereStopped = stopped;
+      for (const pid of pids) {
+        if (onward.has(pid)) continue;
+        const sent = send(pid, "SIGSTOP");
+        if (sent === "sent") continue;
+        pids.delete(pid);
+        if (sent === "denied") denied.add(pid);
       }
-      if (wereStopped && pids.size === known) break;
+      const listed = processes();
+      // Without a list there is nothing to wait for.
+      if (listed.length === 0) break;
+      const known = pids.size;
+      const standings = new Map<number, ReturnType<typeof standing>>();
+      for (const each of listed) {
+        const { pid, parent, group } = each;
+        if (denied.has(pid)) continue;
+        if (!pids.has(pid)) {
+          if (!pids.has(parent) && !denied.has(parent) && signalled.get(pid) !== group) continue;
+          pids.add(pid);
+        } else standings.set(pid, standing(each));
+        signalled.set(pid, group);
+      }
+      stopped = pids.size === known;
+      onward = new Set();
+      let count = 0;
+      for (const { pid, parent } of listed) {
+        const is = standings.get(pid);
+        if (is === undefined) continue;
+        if (standings.get(parent) === "held") {
+          onward.add(pid);
+          if (is === "stopped") send(pid, "SIGCONT");
+          stopped = false;
+        } else if (is === "stopped") count++;
+        else stopped = false;
+      }
+      if (stopped && wereStopped) break;
+      if (process.hrtime.bigint() > deadline) break;
+      // They need the processor to come to their stop.
+      idle = pids.size > known || count > most ? 0 : idle + 1;
+      most = Math.max(most, count);
+      if (idle > 0 || onward.size > 0) Atomics.wait(nothing, 0, 0, Math.min(Math.max(idle, 1), 10));
     }
   } finally {
-    send(signal);
-    send("SIGCONT");
+    for (const pid of pids) send(pid, signal);
+    for (const pid of pids) send(pid, "SIGCONT");
   }
 }

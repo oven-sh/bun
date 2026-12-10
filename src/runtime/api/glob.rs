@@ -440,9 +440,7 @@ impl Glob {
         options: Option<GlobScanArgument<'a>>,
     ) -> Result<JsLocal<'a>, ScanError<'a>> {
         let mut walker = self.make_glob_walker(options, "scanSync")?;
-        walker
-            .walk()
-            .map_err(|err| ScanError::Runtime(err.into()))?
+        bun_core::js_threads::blocking(|| walker.walk()).map_err(|err| ScanError::Runtime(err.into()))?
             .map_err(ScanError::Sys)?;
         walker.matched_paths_to_js(heap).map_err(ScanError::Js)
     }

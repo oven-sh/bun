@@ -238,13 +238,12 @@ pub struct RareData {
     pub s3_default_client: JsCell<Strong>,
     /// Per-VM, like Node's quic `BindingData` (node/src/quic/bindingdata.h).
     pub node_quic_callbacks: JsCell<Strong>,
-    default_csrf_secret: OnceCell<[u8; 16]>,
 
     /// The TLS 1.2 list assigned to `tls.DEFAULT_CIPHERS`.
-    pub(crate) tls_default_ciphers: JsCell<Option<Box<[u8]>>>,
+    tls_default_ciphers: JsCell<Option<Box<[u8]>>>,
 
     /// PEM blocks given to `tls.setDefaultCACertificates`, for clients built natively.
-    pub(crate) tls_default_ca: JsCell<Option<Box<[Box<[u8]>]>>>,
+    tls_default_ca: JsCell<Option<Box<[Box<[u8]>]>>>,
 
     // proxy_env_storage moved to VirtualMachine — see comment there on why
     // lazy RareData creation raced with worker spawn.
@@ -282,7 +281,6 @@ impl RareData {
             websocket_inflate_scratch: JsCell::new(None),
             s3_default_client: JsCell::new(Strong::empty()),
             node_quic_callbacks: JsCell::new(Strong::empty()),
-            default_csrf_secret: OnceCell::new(),
             tls_default_ciphers: JsCell::new(None),
             tls_default_ca: JsCell::new(None),
             spawn_sync_event_loop_: OnceCell::new(),
@@ -754,20 +752,12 @@ impl RareData {
         }
     }
 
-    pub fn default_csrf_secret(&self) -> &[u8] {
-        self.default_csrf_secret.get_or_init(|| {
-            let mut secret = [0u8; 16];
-            bun_boringssl::rand_bytes(&mut secret);
-            secret
-        })
-    }
-
     pub(crate) fn tls_default_ciphers(&self) -> Option<&[u8]> {
         self.tls_default_ciphers.get().as_deref()
     }
 
-    pub(crate) fn set_tls_default_ciphers(&self, ciphers: &[u8]) {
-        self.tls_default_ciphers.set(Some(ciphers.into()));
+    pub(crate) fn set_tls_default_ciphers(&self, ciphers: Option<Box<[u8]>>) {
+        self.tls_default_ciphers.set(ciphers);
         self.drop_client_tls_defaults();
     }
 
@@ -776,13 +766,13 @@ impl RareData {
     }
 
     /// An empty list trusts nothing, as in Node.
-    pub(crate) fn set_tls_default_ca(&self, certs: Box<[Box<[u8]>]>) {
-        self.tls_default_ca.set(Some(certs));
+    pub(crate) fn set_tls_default_ca(&self, certs: Option<Box<[Box<[u8]>]>>) {
+        self.tls_default_ca.set(certs);
         self.drop_client_tls_defaults();
     }
 
     /// Both were built from the previous defaults. Open connections hold their own reference.
-    pub(crate) fn drop_client_tls_defaults(&self) {
+    fn drop_client_tls_defaults(&self) {
         self.default_client_ssl_ctx.set(None);
         self.http_client_tls_defaults.set(None);
         self.tls_defaults_version.update(|version| version + 1);
@@ -967,31 +957,29 @@ pub(crate) fn set_tls_default_ciphers(heap: &JsHeap<'_>, ciphers: &[u8]) {
     let global_this = unsafe { heap.global() };
     global_this
         .bun_vm()
-        .rare_data()
-        .set_tls_default_ciphers(ciphers);
+        .set_tls_default_ciphers(Some(ciphers.into()));
 }
 
 pub(crate) fn get_tls_default_ciphers<'a>(heap: &JsHeap<'a>) -> &'a [u8] {
     // SAFETY: only the VM is taken from it.
     let global_this = unsafe { heap.global() };
-    let rare = global_this.bun_vm().rare_data();
-    match rare.tls_default_ciphers() {
+    let vm = global_this.bun_vm();
+    vm.catch_up_on_tls_defaults();
+    match vm.tls_default_ciphers() {
         Some(c) => c,
         None => uws::get_default_ciphers().as_bytes(),
     }
 }
 
 pub fn get_default_ca() -> Option<&'static [Box<[u8]>]> {
-    VirtualMachine::get().tls_default_ca()
+    let vm = VirtualMachine::get();
+    vm.catch_up_on_tls_defaults();
+    vm.tls_default_ca()
 }
 
 pub fn set_default_ca(certs: Vec<bun_core::Utf8Bytes<'static>>) {
-    VirtualMachine::get().rare_data().set_tls_default_ca(
-        certs
-            .into_iter()
-            .map(|cert| cert.into_vec().into())
-            .collect(),
-    );
+    let certs = certs.into_iter().map(|cert| cert.into_vec().into());
+    VirtualMachine::get().set_tls_default_ca(Some(certs.collect()));
 }
 
 // ──────────────────────────────────────────────────────────────────────────

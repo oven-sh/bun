@@ -70,15 +70,19 @@ type Sockaddr = netc::sockaddr;
 
 #[inline]
 fn global_resolver(global_this: &JSGlobalObject) -> &'static RefPtr<Resolver> {
-    crate::jsc_hooks::dns_resolver().get_or_init(|| {
+    let vm = global_this.bun_vm();
+    let resolver = crate::jsc_hooks::dns_resolver().get_or_init(|| {
         let options = bun_dns_client::Options {
             timeout: None,
             max_timeout: None,
             tries: 4,
         };
         // The VM-global resolver serves every context of the realm.
-        RefPtr::new(Resolver::setup(global_this.bun_vm(), None, options))
-    })
+        RefPtr::new(Resolver::setup(vm, None, options))
+    });
+    let setting = &vm.realm_state().dns_servers;
+    setting.catch_up(&vm.applied_settings.dns_servers, |servers| resolver.replace_servers(&servers.unwrap_or_default()));
+    resolver
 }
 
 bun_output::declare_scope!(DNSLookup, visible);
@@ -2505,10 +2509,19 @@ impl Resolver {
 
         let entries = Self::servers_from_js(cx.global(), servers.to_js());
         let entries = entries.inspect_err(|_| self.update_timer())?;
-        let answers = self.with_client(|client| client.set_servers(&entries));
+        self.replace_servers(&entries);
+        if self.made_in.is_none() {
+            let vm = VirtualMachine::get();
+            let setting = &vm.realm_state().dns_servers;
+            setting.publish(&vm.applied_settings.dns_servers, || Some(entries));
+        }
+        Ok(true)
+    }
+
+    fn replace_servers(self: &RefPtr<Self>, servers: &[(IpAddr, u16)]) {
+        let answers = self.with_client(|client| client.set_servers(servers));
         self.update_timer();
         self.complete_later(answers);
-        Ok(true)
     }
 
     pub(crate) fn constructor(

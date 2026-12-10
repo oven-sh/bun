@@ -169,6 +169,7 @@ pub mod js_type;
 pub mod js_value;
 #[path = "rare_data.rs"]
 pub mod rare_data;
+pub mod realm_state;
 #[path = "SpawnSyncEventLoop.rs"]
 pub mod spawn_sync_event_loop;
 #[path = "StringBuilder.rs"]

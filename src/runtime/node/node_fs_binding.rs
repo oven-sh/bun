@@ -1,7 +1,8 @@
+use bun_core::js_threads;
 use bun_jsc::bindgen::{JsLocal, JsPayload as _, JsScope, JsWrapper};
 use bun_jsc::call_frame::ArgumentsSlice;
 use bun_jsc::virtual_machine::VirtualMachine;
-use bun_jsc::{JSGlobalObject, JSPromise, JSValue, JsCell, JsResult, SysErrorJsc as _};
+use bun_jsc::{JSGlobalObject, JSPromise, JSValue, JsResult, SysErrorJsc as _};
 use bun_sys::Maybe;
 use bun_sys_jsc::SystemErrorJsc as _;
 
@@ -23,59 +24,61 @@ use crate::node::fs::{
 fn run_sync_with<R: FsReturn, A: FsArgument>(
     cx: &mut JsScope<'_>,
     args: &[JsLocal<'_>],
-    dispatch: impl FnOnce(&A) -> Maybe<R>,
+    dispatch: impl FnOnce(&mut NodeFS, &A) -> Maybe<R>,
 ) -> JsResult<JSValue> {
     let global = cx.global();
-    let vm: &VirtualMachine = global.bun_vm();
-    let mut slice = ArgumentsSlice::init(vm, JsLocal::to_js_slice(args));
-    let args = <A as FsArgument>::from_js(global, &mut slice)?;
-    move_waiting_descriptors();
-    match dispatch(&args) {
-        Err(err) => Err(global.throw_value(err.to_js(global))),
-        Ok(res) => res.fs_to_js(global),
+    let vm = global.bun_vm();
+    let arguments = JsLocal::to_js_slice(args);
+    let mut slice = ArgumentsSlice::init(vm, arguments);
+    // Other threads run script during the call, so buffers are pinned as they are for the thread pool.
+    let pins_buffers = js_threads::enabled() && lends_buffer(arguments);
+    slice.will_be_async = pins_buffers;
+    let mut args = <A as FsArgument>::from_js(global, &mut slice)?;
+    if pins_buffers && let Some(err) = slice.deferred_error.take() {
+        return Err(global.throw_value((*err).to_error_instance(global)));
     }
+
+    move_waiting_descriptors();
+    let result = js_threads::blocking(|| {
+        crate::jsc_hooks::with_node_fs(vm, |node_fs| {
+            node_fs.vm = Some(vm);
+            dispatch(node_fs, &args)
+        })
+    });
+    match result {
+        Err(err) => Err(global.throw_value(err.to_js(global))),
+        Ok(res) => {
+            if pins_buffers {
+                args.write_back(res.bytes_read());
+            }
+            res.fs_to_js(global)
+        }
+    }
+}
+
+fn lends_buffer(arguments: &[JSValue]) -> bool {
+    (arguments.iter()).any(|value| value.is_cell() && (value.js_type().is_array_buffer_like() || value.js_type().is_array()))
 }
 
 /// `Bindings(FunctionEnum).runSync`.
 fn run_sync<R: FsReturn, A: FsArgument, const F: NodeFSFunctionEnum>(
-    this: &Binding,
     cx: &mut JsScope<'_>,
     args: &[JsLocal<'_>],
 ) -> JsResult<JSValue>
 where
     Op<{ F }>: NodeFSDispatch<R, A>,
 {
-    // R-2: `JsCell::with_mut` scopes the `&mut NodeFS` to the blocking
-    // syscall; `dispatch` never re-enters JS, and `Maybe<R>` is fully owned
-    // (`sys::Error.path` is `Box<[u8]>`, not a borrow into `sync_error_buf`).
-    run_sync_with::<R, A>(cx, args, |args| {
-        this.node_fs
-            .with_mut(|nfs| NodeFS::dispatch::<R, A, F>(nfs, args, Flavor::Sync))
+    run_sync_with::<R, A>(cx, args, |node_fs, args| {
+        NodeFS::dispatch::<R, A, F>(node_fs, args, Flavor::Sync)
     })
 }
 
-/// A synchronous `node:fs` function for compiled code. It has no binding object and uses the `NodeFS` of the VM.
-fn run_sync_function<R: FsReturn, A: FsArgument, const F: NodeFSFunctionEnum>(
-    cx: &mut JsScope<'_>,
-    args: &[JsLocal<'_>],
-) -> JsResult<JSValue>
-where
-    Op<{ F }>: NodeFSDispatch<R, A>,
-{
-    let vm = cx.global().bun_vm();
-    run_sync_with::<R, A>(cx, args, |args| {
-        crate::jsc_hooks::with_node_fs(vm, |node_fs| {
-            node_fs.vm = Some(vm);
-            NodeFS::dispatch::<R, A, F>(node_fs, args, Flavor::Sync)
-        })
-    })
-}
-
+/// The synchronous `node:fs` functions for compiled code, which has no binding object.
 macro_rules! sync_functions {
     ( $( $name:ident => $F:ident, $Args:ty, $Ret:ty ; )* ) => {
         $(
             pub(crate) fn $name(cx: &mut JsScope<'_>, args: &[JsLocal<'_>]) -> JsResult<JSValue> {
-                run_sync_function::<$Ret, $Args, { NodeFSFunctionEnum::$F }>(cx, args)
+                run_sync::<$Ret, $Args, { NodeFSFunctionEnum::$F }>(cx, args)
             }
         )*
     };
@@ -187,20 +190,8 @@ fn reject_before_schedule(
     }
 }
 
-// Every JS-exposed binding takes `&self`; the
-// single mutable field `node_fs` is wrapped in `JsCell` so the
-// `sync_error_buf` scratch buffer and `&mut NodeFS` syscall dispatches are
-// projected through interior mutability instead of `&mut Binding`.
-pub(crate) struct Binding {
-    pub(crate) node_fs: JsCell<NodeFS>,
-}
-
-impl Drop for Binding {
-    fn drop(&mut self) {
-        let path = &self.node_fs.get().sync_error_buf;
-        bun_core::asan::unregister_root_region((&raw const *path).cast(), size_of_val(path));
-    }
-}
+/// Has no state, since every thread of the realm uses the one object.
+pub(crate) struct Binding;
 
 impl Binding {
     pub(crate) fn get_dirent(&self, cx: &mut JsScope<'_>) -> JSValue {
@@ -228,18 +219,7 @@ impl Binding {
 
     /// `callSync(.cp)`.
     pub(crate) fn cp_sync(&self, cx: &mut JsScope<'_>, args: &[JsLocal<'_>]) -> JsResult<JSValue> {
-        let global = cx.global();
-        let vm: &VirtualMachine = global.bun_vm();
-        let mut slice = ArgumentsSlice::init(vm, JsLocal::to_js_slice(args));
-
-        // `defer args.deinit()` → `Drop` on `cp_args` (its `PathLike` fields).
-        let cp_args = args::Cp::from_js(global, &mut slice)?;
-
-        // R-2: blocking syscall — `&mut NodeFS` scoped to the call, no JS re-entry.
-        match self.node_fs.with_mut(|nfs| nfs.cp(&cp_args, Flavor::Sync)) {
-            Err(ref err) => Err(global.throw_value(err.to_js(global))),
-            Ok(()) => Ok(JSValue::UNDEFINED),
-        }
+        run_sync_with::<(), args::Cp<'static>>(cx, args, |node_fs, args| node_fs.cp(args, Flavor::Sync))
     }
 
     /// `callAsync(.readdir)` — `args.recursive` selects
@@ -292,11 +272,7 @@ impl Binding {
 
         let watch_args = fs::Watcher::Arguments::from_js(&cx, &mut slice)?;
 
-        // R-2: `NodeFS::watch` only reads `self.vm` (no scratch-buffer write);
-        // scoped via `with_mut` so the borrow cannot outlive the call.
-        match self
-            .node_fs
-            .with_mut(|nfs| nfs.watch(watch_args, Flavor::Sync))
+        match NodeFS::watch(watch_args)
         {
             Err(ref err) => Err(global.throw_value(err.to_js(global))),
             Ok(res) => Ok(res),
@@ -315,9 +291,7 @@ impl Binding {
 
         let wf_args = fs::StatWatcher::Arguments::from_js(&cx, &mut slice)?;
 
-        match self
-            .node_fs
-            .with_mut(|nfs| nfs.watch_file(wf_args, Flavor::Sync))
+        match NodeFS::watch_file(wf_args)
         {
             Err(ref err) => Err(global.throw_value(err.to_js(global))),
             Ok(res) => Ok(res),
@@ -336,7 +310,7 @@ macro_rules! node_fs_bindings {
                     cx: &mut JsScope<'_>,
                     args: &[JsLocal<'_>],
                 ) -> JsResult<JSValue> {
-                    run_sync::<$Ret, $Args, { NodeFSFunctionEnum::$F }>(self, cx, args)
+                    run_sync::<$Ret, $Args, { NodeFSFunctionEnum::$F }>(cx, args)
                 }
                 pub(crate) fn $async_(
                     &self,
@@ -410,7 +384,7 @@ impl Binding {
         args: &[JsLocal<'_>],
     ) -> JsResult<JSValue> {
         run_sync::<ret::Readdir, args::Readdir<'static>, { NodeFSFunctionEnum::Readdir }>(
-            self, cx, args,
+            cx, args,
         )
     }
     // pub const statfs = callAsync(.statfs);
@@ -418,18 +392,7 @@ impl Binding {
 }
 
 pub(crate) fn binding<'a>(cx: &mut JsScope<'a>) -> JsWrapper<'a, Binding> {
-    let wrapper = Binding {
-        node_fs: JsCell::new(NodeFS {
-            vm: Some(cx.global().bun_vm()),
-            ..Default::default()
-        }),
-    }
-    .into_js(&cx.heap);
-    let binding = wrapper.payload_guard();
-    let path = &binding.node_fs.get().sync_error_buf;
-    // LSAN does not scan the JS heap, and the VM that runs macros is never torn down.
-    bun_core::asan::register_root_region((&raw const *path).cast(), size_of_val(path));
-    wrapper
+    Binding.into_js(&cx.heap)
 }
 
 /// Test-only (`bun:internal-for-testing`): run `(path, options)` through the

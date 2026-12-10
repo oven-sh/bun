@@ -193,6 +193,8 @@
 #include "JSURLSearchParams.h"
 
 #include "AsyncContextFrame.h"
+#include <JavaScriptCore/JSCellButterfly.h>
+#include <JavaScriptCore/Protect.h>
 #include "ModuleGraph.h"
 #include "JavaScriptCore/InternalFieldTuple.h"
 #include "JavaScriptCore/JSAsyncFunctionGenerator.h"
@@ -620,6 +622,71 @@ AsymmetricMatcherResult matchAsymmetricMatcher(JSGlobalObject* globalObject, JSV
     return result;
 }
 
+// A reaction runs on the thread that settles the promise, but a native handler uses the sockets and other state of the thread
+// that added it. So it goes back there. If that thread has ended, it is as if the promise had never settled.
+namespace NativeReaction {
+
+enum Field : unsigned {
+    OnFulfilled,
+    OnRejected,
+    Context,
+    Thread,
+    Result,
+    NumberOfFields,
+};
+
+static JSValue run(JSGlobalObject* globalObject, JSCellButterfly* reaction, Field handler)
+{
+    MarkedArgumentBuffer arguments;
+    arguments.append(reaction->get(Result));
+    arguments.append(reaction->get(Context));
+    return AsyncContextFrame::call(globalObject, reaction->get(handler), jsUndefined(), arguments);
+}
+
+static JSValue didSettle(JSGlobalObject* globalObject, CallFrame* callFrame, Field handler)
+{
+    auto& vm = getVM(globalObject);
+    auto* reaction = uncheckedDowncast<JSCellButterfly>(callFrame->uncheckedArgument(1));
+    reaction->setIndex(vm, Result, callFrame->uncheckedArgument(0));
+    auto thread = reaction->get(Thread).asUInt32AsAnyInt();
+    if (thread == defaultGlobalObject(globalObject)->scriptExecutionContext()->identifier())
+        return run(globalObject, reaction, handler);
+
+    reaction->setIndex(vm, handler, AsyncContextFrame::withAsyncContextIfNeeded(globalObject, reaction->get(handler)));
+    // Unlike a Strong, this can be undone by either thread.
+    gcProtect(reaction);
+    auto unprotect = makeScopeExit([reaction] { gcUnprotect(reaction); });
+    WebCore::ScriptExecutionContext::postTaskTo(thread, [globalObject, reaction, handler, unprotect = WTF::move(unprotect)](WebCore::ScriptExecutionContext&) {
+        run(globalObject, reaction, handler);
+    });
+    return jsUndefined();
+}
+
+static JSC_DECLARE_HOST_FUNCTION(didFulfill);
+JSC_DEFINE_HOST_FUNCTION(didFulfill, (JSGlobalObject * globalObject, CallFrame* callFrame))
+{
+    return JSValue::encode(didSettle(globalObject, callFrame, OnFulfilled));
+}
+
+static JSC_DECLARE_HOST_FUNCTION(didReject);
+JSC_DEFINE_HOST_FUNCTION(didReject, (JSGlobalObject * globalObject, CallFrame* callFrame))
+{
+    return JSValue::encode(didSettle(globalObject, callFrame, OnRejected));
+}
+
+static NEVER_INLINE void add(Zig::GlobalObject* globalObject, JSPromise* promise, Zig::FFIFunction onFulfilled, Zig::FFIFunction onRejected, JSValue context)
+{
+    auto& vm = getVM(globalObject);
+    auto* reaction = JSCellButterfly::create(vm, CopyOnWriteArrayWithContiguous, NumberOfFields);
+    reaction->setIndex(vm, OnFulfilled, globalObject->thenable(onFulfilled));
+    reaction->setIndex(vm, OnRejected, globalObject->thenable(onRejected));
+    reaction->setIndex(vm, Context, context);
+    reaction->setIndex(vm, Thread, jsNumber(defaultGlobalObject(globalObject)->scriptExecutionContext()->identifier()));
+    promise->performPromiseThenWithContext(vm, globalObject, globalObject->thenable(didFulfill), globalObject->thenable(didReject), jsUndefined(), reaction);
+}
+
+} // namespace NativeReaction
+
 template<typename PromiseType, bool isInternal>
 static void handlePromise(PromiseType* promise, JSC::JSGlobalObject* globalObject, JSC::EncodedJSValue ctx, Zig::FFIFunction resolverFunction, Zig::FFIFunction rejecterFunction)
 {
@@ -627,6 +694,9 @@ static void handlePromise(PromiseType* promise, JSC::JSGlobalObject* globalObjec
     auto globalThis = static_cast<Zig::GlobalObject*>(globalObject);
 
     if constexpr (!isInternal) {
+        if (JSC::threadsEnabled()) [[unlikely]]
+            return NativeReaction::add(globalThis, promise, resolverFunction, rejecterFunction, JSValue::decode(ctx));
+
         JSFunction* performPromiseThenFunction = globalObject->performPromiseThenFunction();
         auto callData = JSC::getCallData(performPromiseThenFunction);
         ASSERT(callData.type != CallData::Type::None);

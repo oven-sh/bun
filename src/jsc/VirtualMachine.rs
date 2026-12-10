@@ -261,6 +261,9 @@ pub struct VirtualMachine {
     // LAYERING: real type is `Option<http::HTTPVerboseLevel>` (forward dep);
     // stored as the enum's `u8` repr.
     pub(crate) default_verbose_fetch: core::cell::Cell<Option<u8>>,
+    /// See [`Self::realm_state`].
+    pub(crate) own_realm_state: crate::realm_state::RealmState,
+    pub applied_settings: crate::realm_state::AppliedSettings,
 
     pub source_mappings: SavedSourceMap,
 
@@ -2835,6 +2838,8 @@ impl VirtualMachine {
             exit_handler: Default::default(),
             default_tls_reject_unauthorized: Cell::new(None),
             default_verbose_fetch: Cell::new(None),
+            own_realm_state: Default::default(),
+            applied_settings: Default::default(),
             source_mappings: Default::default(),
             has_loaded: Cell::new(false),
             entry_evaluation_started: Cell::new(false),
@@ -3708,6 +3713,8 @@ impl VirtualMachine {
 
     /// Whether TLS certificate verification is enforced, from the cached override or the env loader.
     pub fn get_tls_reject_unauthorized(&self) -> bool {
+        let setting = &self.realm_state().tls_reject_unauthorized;
+        setting.catch_up(&self.applied_settings.tls_reject_unauthorized, |value| self.default_tls_reject_unauthorized.set(value));
         if let Some(v) = self.default_tls_reject_unauthorized.get() {
             return v;
         }
@@ -3736,6 +3743,7 @@ impl VirtualMachine {
         let reject_unauthorized = given
             .reject_unauthorized
             .unwrap_or_else(|| is_server || self.get_tls_reject_unauthorized());
+        self.catch_up_on_tls_defaults();
         given.build(
             reject_unauthorized,
             self.tls_default_ciphers(),
@@ -3745,6 +3753,7 @@ impl VirtualMachine {
 
     /// Changes when `tls.DEFAULT_CIPHERS` or `tls.setDefaultCACertificates()` does.
     pub fn tls_defaults_version(&self) -> u64 {
+        self.catch_up_on_tls_defaults();
         self.rare_data
             .get()
             .map_or(0, |rare| rare.tls_defaults_version.get())
@@ -3752,6 +3761,7 @@ impl VirtualMachine {
 
     /// Returns true if `tls.DEFAULT_CIPHERS` or `tls.setDefaultCACertificates()` overrides what a client with no TLS options uses.
     pub fn tls_client_defaults_set(&self) -> bool {
+        self.catch_up_on_tls_defaults();
         self.tls_default_ciphers().is_some() || self.tls_default_ca().is_some()
     }
 
@@ -3768,6 +3778,8 @@ impl VirtualMachine {
     /// Verbose fetch logging level, from the cached override or `BUN_CONFIG_VERBOSE_FETCH`.
     pub fn get_verbose_fetch(&self) -> bun_http::HTTPVerboseLevel {
         use bun_http::HTTPVerboseLevel as L;
+        let setting = &self.realm_state().verbose_fetch;
+        setting.catch_up(&self.applied_settings.verbose_fetch, |value| self.default_verbose_fetch.set(value));
         if let Some(v) = self.default_verbose_fetch.get() {
             // Note: field is `Option<u8>` until the b2-cycle widens it;
             // map ordinals back.
@@ -5219,10 +5231,9 @@ impl VirtualMachine {
             if !shares_global {
                 rare.node_quic_callbacks.set(Default::default());
                 // The next file's `node:tls` starts from the stock defaults, so native clients must too.
-                let had_ca = rare.tls_default_ca.take().is_some();
-                let had_ciphers = rare.tls_default_ciphers.take().is_some();
-                if had_ca || had_ciphers {
-                    rare.drop_client_tls_defaults();
+                if self.tls_client_defaults_set() {
+                    self.set_tls_default_ca(None);
+                    self.set_tls_default_ciphers(None);
                 }
             }
         }
@@ -5338,8 +5349,8 @@ impl VirtualMachine {
     /// env map that seeds the next global's `process.env`. Put each back to
     /// its startup state so a file's write does not reach the files after it.
     fn undo_process_env_side_effects(&self) {
-        self.default_tls_reject_unauthorized.set(None);
-        self.default_verbose_fetch.set(None);
+        self.set_tls_reject_unauthorized(None);
+        self.set_verbose_fetch(None);
         self.restore_test_time_zone();
         if let Some(snapshot) = self.test_isolation_state.proxy_env.get() {
             let mut slots = self.proxy_env_storage.lock();

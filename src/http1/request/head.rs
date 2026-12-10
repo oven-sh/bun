@@ -184,10 +184,6 @@ impl<'a> Request<'a> {
         self.fields.iter().map(Cell::get)
     }
 
-    pub fn field_at(&self, index: usize) -> Option<Field<'a>> {
-        self.fields.get(index).map(Cell::get)
-    }
-
     #[inline]
     pub(super) fn may_have(&self, name: &[u8]) -> bool {
         self.names.may_have(name)

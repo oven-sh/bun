@@ -3,8 +3,6 @@
 #include "Bindgen/SchemaStrings.h"
 #include "BunClientData.h"
 #include "JSBuffer.h"
-#include "JSDOMURL.h"
-#include "JSFetchHeaders.h"
 #include "ZigGlobalObject.h"
 #include "helpers.h"
 #include "streams/JSReadableStream.h"
@@ -87,6 +85,7 @@ static NEVER_INLINE Structure* createReturnedDictionaryStructure(VM& vm, Zig::Gl
         structure = Structure::addPropertyTransition(vm, structure, memberNames[i], 0, offset);
         RELEASE_ASSERT(offset == static_cast<PropertyOffset>(i));
     }
+    RELEASE_ASSERT(structure->inlineCapacity() == count);
     cached.set(vm, globalObject, structure);
     return structure;
 }
@@ -95,11 +94,25 @@ static NEVER_INLINE Structure* createReturnedDictionaryStructure(VM& vm, Zig::Gl
 static EncodedJSValue putMembers(VM& vm, JSObject* object, unsigned firstMemberNameIndex, const JSValue* values, size_t count)
 {
     const Identifier* memberNames = schemaStrings(vm).memberNames(firstMemberNameIndex, count);
+    // `values` keeps them alive.
+    Vector<UniquedStringImpl*, 16> presentNames;
+    Vector<EncodedJSValue, 16> presentValues;
+    presentNames.reserveInitialCapacity(count);
+    presentValues.reserveInitialCapacity(count);
     for (size_t i = 0; i < count; ++i) {
-        if (values[i])
-            object->putDirect(vm, memberNames[i], values[i]);
+        if (!values[i])
+            continue;
+        presentNames.unsafeAppendWithoutCapacityCheck(memberNames[i].impl());
+        presentValues.unsafeAppendWithoutCapacityCheck(JSValue::encode(values[i]));
     }
+    object->putOwnDataPropertyBatching(vm, presentNames.mutableSpan().data(), presentValues.span().data(), presentNames.size());
     return JSValue::encode(object);
+}
+
+static NEVER_INLINE EncodedJSValue createObjectMemberByMember(JSGlobalObject* globalObject, unsigned firstMemberNameIndex, const JSValue* values, size_t count)
+{
+    JSObject* object = constructEmptyObject(globalObject, globalObject->objectPrototype(), std::min<unsigned>(count, JSFinalObject::maxInlineCapacity));
+    return putMembers(getVM(globalObject), object, firstMemberNameIndex, values, count);
 }
 
 extern "C" EncodedJSValue Bun__Bindgen__createObject(JSGlobalObject* globalObject, unsigned firstMemberNameIndex, unsigned dictionaryIndex, bool hasEveryMember, const JSValue* values, size_t count)
@@ -116,14 +129,10 @@ extern "C" EncodedJSValue Bun__Bindgen__createObject(JSGlobalObject* globalObjec
         Structure* structure = cached.get();
         if (!structure) [[unlikely]]
             structure = createReturnedDictionaryStructure(vm, owner, cached, firstMemberNameIndex, count);
-        JSObject* object = constructEmptyObject(vm, structure);
-        // Nothing was allocated since, so the collector has not looked at the object, and no write needs a barrier.
-        static_assert(sizeof(WriteBarrier<Unknown>) == sizeof(JSValue));
-        memcpy(static_cast<void*>(object->inlineStorage()), values, count * sizeof(JSValue));
-        return JSValue::encode(object);
+        static_assert(sizeof(WriteBarrierBase<Unknown>) == sizeof(JSValue));
+        return JSValue::encode(JSFinalObject::createWithButterflyCopyingInlineStorage(vm, structure, nullptr, reinterpret_cast<const WriteBarrierBase<Unknown>*>(values)));
     }
-    JSObject* object = constructEmptyObject(globalObject, globalObject->objectPrototype(), std::min<unsigned>(count, JSFinalObject::maxInlineCapacity));
-    return putMembers(vm, object, firstMemberNameIndex, values, count);
+    return createObjectMemberByMember(globalObject, firstMemberNameIndex, values, count);
 }
 
 extern "C" EncodedJSValue Bun__Bindgen__createNullPrototypeObject(JSGlobalObject* globalObject, unsigned firstMemberNameIndex, const JSValue* values, size_t count)
@@ -187,19 +196,9 @@ extern "C" bool Bun__Bindgen__isBuffer(EncodedJSValue value)
     return decoded.isCell() && decoded.asCell()->type() == Uint8ArrayType && JSBuffer__isBuffer(decoded.asCell()->structure()->globalObject(), value);
 }
 
-extern "C" bool Bun__Bindgen__isHeaders(EncodedJSValue value)
-{
-    return !!dynamicDowncast<WebCore::JSFetchHeaders>(JSValue::decode(value));
-}
-
 extern "C" bool Bun__Bindgen__isReadableStream(EncodedJSValue value)
 {
     return !!dynamicDowncast<WebCore::JSReadableStream>(JSValue::decode(value));
-}
-
-extern "C" bool Bun__Bindgen__isURL(EncodedJSValue value)
-{
-    return !!dynamicDowncast<WebCore::JSDOMURL>(JSValue::decode(value));
 }
 
 }

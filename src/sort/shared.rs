@@ -7,6 +7,8 @@ pub trait SharedSort<T> {
     where
         T: Ord;
     fn shared_sort_by(&mut self, compare: impl FnMut(&T, &T) -> Ordering);
+    /// As [`shared_sort_by`](Self::shared_sort_by). It sorts a short list without a call, and is larger.
+    fn sort_short_by(&mut self, compare: impl FnMut(&T, &T) -> Ordering);
     /// For a comparison that isn't a total order, on which the standard library's sorts may panic. The result is that of Go's
     /// `slices.SortStableFunc`: the checker follows the Go version of TypeScript, some of whose comparisons are like that.
     fn shared_sort_by_as_go(&mut self, compare: impl FnMut(&T, &T) -> Ordering);
@@ -32,6 +34,20 @@ impl<T> SharedSort<T> for [T] {
     #[inline]
     fn shared_sort_by(&mut self, compare: impl FnMut(&T, &T) -> Ordering) {
         index_sort::sort_slice_by(self, compare);
+    }
+
+    #[inline]
+    fn sort_short_by(&mut self, mut compare: impl FnMut(&T, &T) -> Ordering) {
+        if self.len() > 20 {
+            return self.shared_sort_by(compare);
+        }
+        for end in 1..self.len() {
+            let mut at = end;
+            while at > 0 && compare(&self[at], &self[at - 1]).is_lt() {
+                self.swap(at - 1, at);
+                at -= 1;
+            }
+        }
     }
 
     #[inline]

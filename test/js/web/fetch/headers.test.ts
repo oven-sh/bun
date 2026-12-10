@@ -1,8 +1,10 @@
 import { beforeAll, describe, expect, test } from "bun:test";
-import { bunEnv, bunExe, isDebug } from "harness";
+import { bunEnv, bunExe, isASAN, isDebug } from "harness";
 // Namespace import so a missing binding fails only the kernel tests below
 // (accessing an absent export is `undefined`), not the whole file.
 import * as internalForTesting from "bun:internal-for-testing";
+import { once } from "node:events";
+import { Worker } from "node:worker_threads";
 
 beforeAll(() => {
   // expect(Headers).toBeDefined();
@@ -1476,4 +1478,151 @@ describe("Headers", () => {
       expect(lowercaseHeaderNameSIMD(s)).toBe("x-ab\u0100cd\u0101ef\uffffgz");
     });
   });
+});
+
+describe("names", () => {
+  const wide = (text: string) => Buffer.from(text, "utf16le").toString("utf16le");
+
+  test("differ in any character, but for the case of a letter", () => {
+    for (const length of [1, 2, 3, 4, 5, 7, 8, 9, 15, 16, 17, 33]) {
+      const headers = new Headers();
+      // These are 0x20 apart, as the two cases of a letter are.
+      for (let at = 0; at < length; at++)
+        for (const character of ["^", "~"])
+          headers.append(
+            Buffer.alloc(length, "a")
+              .fill(character, at, at + 1)
+              .toString(),
+            "",
+          );
+      expect([...headers].length).toBe(2 * length);
+      for (const [name] of headers)
+        expect([headers.has(name.toUpperCase()), headers.has(wide(name.toUpperCase()))]).toEqual([true, true]);
+    }
+  });
+
+  test("are listed in order, well-known or not", () => {
+    const names = [
+      ...["accept", "accept-encoding", "age", "content-length", "content-type", "te", "vary", "x-xss-protection"],
+      ...["a", "accept-", "accept-d", "accept-encoding2", "af", "content-m", "t", "tf", "x-xss-protectio", "z"],
+    ];
+    for (const spell of [(name: string) => name, (name: string) => name.toUpperCase(), wide]) {
+      const headers = new Headers(names.toReversed().map(name => [spell(name), name] as [string, string]));
+      expect([...headers]).toEqual(names.toSorted().map(name => [name, name]));
+    }
+  });
+
+  test("one character away from a well-known name are names of their own", () => {
+    for (const known of ["te", "age", "host", "accept", "set-cookie2", "content-type", "sec-websocket-extensions"]) {
+      const headers = new Headers({ [known]: "1" });
+      for (let at = 0; at < known.length; at++)
+        for (const character of ["_", "0", "q", "!"])
+          expect(headers.has(known.slice(0, at) + character + known.slice(at + 1))).toBe(false);
+      // Carriage return and DC2 are "-" and "2" without the bit of the lowercase letters.
+      for (const invalid of [known.replace("-", "\r"), known.replace("2", "\x12")])
+        if (invalid !== known) expect(() => headers.has(invalid)).toThrow(TypeError);
+    }
+  });
+});
+
+test("a value stored as UTF-16 is validated like any other", () => {
+  const headers = new Headers();
+  const wrong: number[][] = [];
+  for (const unit of [0x00, 0x01, 0x09, 0x0a, 0x0b, 0x0d, 0x7f, 0xff, 0x100, 0x161, 0xa00, 0x200a, 0xff0d]) {
+    for (let length = 2; length < 70; length++) {
+      for (let at = 0; at < length; at++) {
+        const value = Buffer.alloc(length * 2, "a", "utf16le");
+        value.writeUInt16LE(unit, at * 2);
+        const isTrimmed = at === 0 || at === length - 1;
+        const isValid = unit > 0 && unit <= 0xff && (isTrimmed || (unit !== 0x0a && unit !== 0x0d));
+        let isStored = true;
+        try {
+          headers.set("a", value.toString("utf16le"));
+        } catch {
+          isStored = false;
+        }
+        if (isStored !== isValid) wrong.push([unit, length, at]);
+      }
+      if (isDebug) length += 10;
+    }
+  }
+  expect(wrong).toEqual([]);
+});
+
+test("nothing is stored of an init whose last member cannot be converted", () => {
+  const pairs = Array.from({ length: isDebug || isASAN ? 2_000 : 200_000 }, (_, i) => ["x-" + i, ""]);
+  const [sequence, record]: any[] = [[...pairs, 1], { ...Object.fromEntries(pairs), last: Symbol() }];
+  const start = performance.now();
+  expect(() => new Headers(sequence)).toThrow("Value is not a sequence");
+  expect(() => new Headers(record)).toThrow(TypeError);
+  // Storing them takes a minute.
+  expect(performance.now() - start).toBeLessThan(5_000);
+});
+
+test("worker.terminate() ends the constructor", async () => {
+  const worker = new Worker(
+    `const { parentPort, workerData: length } = require("worker_threads");
+     const last = { toString: () => (parentPort.postMessage("converted"), "") };
+     new Headers([...Array.from({ length }, (_, i) => ["x-" + i, ""]), ["last", last]]);`,
+    { eval: true, workerData: isDebug ? 7_000 : 200_000 },
+  );
+  await once(worker, "message");
+  const start = performance.now();
+  await worker.terminate();
+  // Storing them takes a minute, and 10 seconds in a debug build.
+  expect(performance.now() - start).toBeLessThan(5_000);
+});
+
+test.each([
+  ["Request", () => new Request("http://a/", { headers: { a: "1" } })],
+  ["Response", () => new Response("", { headers: { a: "1" } })],
+])("inspecting a %s ignores what was done to its headers object", (_, create) => {
+  const message = create();
+  const before = Bun.inspect(message);
+  (message.headers as any).toJSON = 5;
+  expect(Bun.inspect(message)).toBe(before);
+  Object.setPrototypeOf(message.headers, null);
+  expect(Bun.inspect(message)).toBe(before);
+});
+
+test("fields of a message are joined whatever the limit of the tests is", async () => {
+  await using proc = Bun.spawn({
+    cmd: [
+      bunExe(),
+      "-e",
+      `const { setSyntheticAllocationLimitForTesting: limit } = require("bun:internal-for-testing");
+       const http = require("http");
+       http.maxHeaderSize = 4 << 20;
+       const value = Buffer.alloc(600_000, "a").toString();
+       const fields = "X-A: " + value + "\\r\\nX-A: " + value + "\\r\\nX-B: " + value + value + "\\r\\n";
+       const limited = read => {
+         const previous = limit(1 << 20);
+         try {
+           return String(read());
+         } finally {
+           limit(previous);
+         }
+       };
+       const ask = port => new Promise(resolve => {
+         const socket = require("net").connect(port, "127.0.0.1", () =>
+           socket.write("GET / HTTP/1.1\\r\\nHost: a\\r\\nConnection: close\\r\\n" + fields + "\\r\\n"));
+         let text = "";
+         socket.on("data", chunk => (text += chunk)).on("close", () => resolve(text.split("\\r\\n\\r\\n")[1]));
+       });
+       using server = Bun.serve({ port: 0, fetch: req => new Response(limited(() => req.headers.get("x-a").length)) });
+       console.log(await ask(server.port));
+       const node = http.createServer((req, res) => {
+         const text = limited(() => [req.rawHeaders.length, req.headers["x-b"].length]);
+         res.setHeader("content-length", text.length).end(text);
+       });
+       await new Promise(resolve => node.listen(0, "127.0.0.1", resolve));
+       console.log(await ask(node.address().port));
+       node.close();`,
+    ],
+    env: bunEnv,
+    stderr: "inherit",
+  });
+  const [stdout, exitCode] = await Promise.all([proc.stdout.text(), proc.exited]);
+  expect(stdout).toBe("1200002\n10,1200000\n");
+  expect(exitCode).toBe(0);
 });

@@ -1045,6 +1045,10 @@ export class StringType extends Type {
   get owned(): OwnedStringType {
     return new OwnedStringType(this.idlType, this.valueKinds);
   }
+  /** As `.owned`, but a `bun_core::WTFString`, which is one pointer: for a body that keeps many. */
+  get wtf(): OwnedStringType {
+    return new WTFStringType(this.idlType, this.valueKinds);
+  }
   /** `bun_core::StringView<'a>` for the duration of the call, for a body that only reads the characters. It takes no reference, and a slice of another string is not copied out of it. */
   get view(): StringViewType {
     assert(this.valueKinds !== "any", ".view follows b.string or b.string.allowStringObject");
@@ -1188,6 +1192,25 @@ export class OwnedStringType extends StringType {
   get owned(): never {
     throw new TypeError("already .owned");
   }
+  get wtf(): never {
+    throw new TypeError(".wtf stands in the place of .owned");
+  }
+}
+
+export class WTFStringType extends OwnedStringType {
+  get refusalOutsideArgument(): string {
+    return ".wtf is only for an argument";
+  }
+  toRust(value: unknown): string {
+    assert(value === "", 'the default of a .wtf string is ""');
+    return "bun_core::WTFString::empty()";
+  }
+  rustType(): string {
+    return "bun_core::WTFString";
+  }
+  rustFromExtern(expr: string): string {
+    return `bindgen::extern_types::adopt_wtf_string(${expr})`;
+  }
 }
 
 /** UTF-8 to keep: the JS string's own buffer, shared, when it is 8-bit ASCII, otherwise a transcoded copy. */
@@ -1200,6 +1223,9 @@ export class OwnedUtf8Type extends StringType {
   }
   get owned(): never {
     throw new TypeError("already .owned");
+  }
+  get wtf(): never {
+    throw new TypeError(".wtf follows b.string");
   }
   get view(): never {
     throw new TypeError(".view borrows the string and .owned keeps it");
@@ -1708,12 +1734,6 @@ export const callableType = new LocalType(
   null,
   { type: "Function" },
 );
-export const urlType = new (class extends LocalType {
-  getHeaders(out: Set<string>): void {
-    out.add("Bindgen/IDLConvertURL.h");
-  }
-})("Bun::Bindgen::IDLRawURL", "URL", "bun_jsc::DOMURL", [{ cpp: "WebCore::JSDOMURL" }], null, instanceType("URL"));
-
 export class AnyType extends Type {
   readonly idlType = "Bun::Bindgen::IDLRawAny";
   readonly tsType = "any";
@@ -2534,6 +2554,8 @@ export type EnumerationValues =
 export interface EnumerationOptions {
   /** Also generates `value.to_js_string(heap)`, a `JsLocal<'a, JSAtomString>`. */
   toJS?: boolean;
+  /** Also generates `SPELLINGS`, an array of each value with its spellings, of which all have as many. */
+  spellings?: boolean;
 }
 
 export class EnumerationType extends NamedType {
@@ -2543,9 +2565,11 @@ export class EnumerationType extends NamedType {
   firstEnumerationValueIndex = -1;
   readonly variants: readonly string[];
   readonly toJS: boolean;
+  readonly listsSpellings: boolean;
   constructor(values: EnumerationValues, options: EnumerationOptions = {}) {
     super();
     this.toJS = options.toJS ?? false;
+    this.listsSpellings = options.spellings ?? false;
     const spellings: readonly (string | readonly string[])[] = Array.isArray(values) ? values : Object.values(values);
     assert(spellings.length > 0, "an enumeration needs at least one value");
     this.spellings = spellings.map(value => (typeof value === "string" ? [value] : value));
@@ -2554,6 +2578,10 @@ export class EnumerationType extends NamedType {
           pascalCase(canonical.replace(/[A-Z]{2,}/g, capitals => capitals.toLowerCase())),
         )
       : Object.keys(values);
+    assert(
+      !this.listsSpellings || this.spellings.every(each => each.length === this.spellings[0].length),
+      "spellings: all values have as many",
+    );
     const all = this.spellings.flat();
     assert(new Set(all).size === all.length, `a value is listed twice: ${all.join(", ")}`);
     assert(
@@ -3092,6 +3120,8 @@ export class Signature {
       "privateSymbol",
       "rustName",
       "enumerable",
+      "configurable",
+      "writable",
       "passStructure",
       "fresh",
       "calledFromCpp",
@@ -3416,6 +3446,10 @@ export interface FunctionField extends Omit<SignatureOptions, "rustPath" | "cppS
   standInForThis?: string;
   /** Defaults to the class's. */
   enumerable?: boolean;
+  /** Defaults to the class's. */
+  configurable?: boolean;
+  /** Defaults to the class's. */
+  writable?: boolean;
   /** Key the function by this private builtin name (`$name` in src/js) instead of a string. */
   privateSymbol?: string;
   /** The Rust function. Defaults to the property's name in snake_case. */
@@ -3498,6 +3532,10 @@ export interface GetterField extends SignatureColumns, EntryColumns {
   enumerable?: boolean;
   /** For a static getter: JavaScript sees a data property, whose value is what the getter returns at each read. */
   looksLikeData?: boolean;
+  /** When `this` is not an instance: `"throwAsFunction"` throws what a function of the class does, and with `"undefined"` the getter returns `undefined`. Defaults to the engine's `TypeError`. */
+  invalidThis?: "throwAsFunction" | "undefined";
+  /** Without a setter: assigning does nothing in strict mode either. */
+  ignoresAssignment?: true;
 }
 
 /** An accessor that reads an internal field in C++, without calling Rust. With `setter: true` it also stores any value assigned to it. */
@@ -3525,23 +3563,39 @@ export interface ConstantField {
   enumerable?: boolean;
 }
 
+/** The function object that another property of the prototype holds, as `@@iterator` is `entries`. */
+export interface AliasField {
+  sameAs: string;
+}
+
+/** A static function that a `b.fn` declares, which can be of a crate that depends on the class's. */
+export interface ImportedFunctionField {
+  function: FunctionDefinition;
+  /** Defaults to the class's. */
+  configurable?: boolean;
+  /** Defaults to the class's. */
+  writable?: boolean;
+}
+
 /** Several functions are the overloads of one. `rustName` tells their Rust functions apart. A key that starts with `@@` is a well-known symbol: `@@iterator` is `Symbol.iterator`. `@@inspectCustom` is `Symbol.for("nodejs.util.inspect.custom")`. */
 export type Field =
-  FunctionField | readonly FunctionField[] | GetterField | InternalFieldField | BuiltinField | ConstantField;
+  | FunctionField
+  | readonly FunctionField[]
+  | GetterField
+  | InternalFieldField
+  | BuiltinField
+  | ConstantField
+  | AliasField;
+type StaticFunctionField = Omit<
+  FunctionField,
+  "mutates" | "passThis" | "answersThis" | "invalidThis" | "standInForThis" | "privateSymbol" | "name" | "calledFromCpp"
+>;
 export type StaticField =
-  | Omit<
-      FunctionField,
-      | "mutates"
-      | "passThis"
-      | "answersThis"
-      | "invalidThis"
-      | "standInForThis"
-      | "privateSymbol"
-      | "name"
-      | "calledFromCpp"
-    >
-  | Omit<GetterField, "cache" | "writable" | "passThis">
-  | ConstantField;
+  | StaticFunctionField
+  | readonly StaticFunctionField[]
+  | Omit<GetterField, "cache" | "writable" | "passThis" | "invalidThis">
+  | ConstantField
+  | ImportedFunctionField;
 
 export interface ConstructOptions extends Omit<SignatureOptions, "rustPath" | "returns"> {
   /** The constructor creates the object itself, with `structure.create(..)`, and returns it: it can then set internal fields. `"onDemand"`, for a `webIDL` class: it converts arguments itself, and calls `new_target.structure(cx)` once it has. */
@@ -3552,6 +3606,15 @@ export interface ConstructOptions extends Omit<SignatureOptions, "rustPath" | "r
   rustName?: string;
 }
 
+/** Which cells have each. */
+const cellsOfJSType = {
+  "JSC::ObjectType": "any",
+  "WebCore::JSAsJSONType": "destructible",
+  "WebCore::JSDOMWrapperType": "destructible",
+  "WebCore::JSEventType": "ofOneClass",
+} as const;
+export type JSTypeOfInstances = keyof typeof cellsOfJSType;
+
 type ClassTableColumns = Pick<ClassColumns, "slots" | "stateHeap" | "types" | "lockedMembers"> & EntryColumns;
 
 export interface ClassOptions extends ClassTableColumns {
@@ -3561,8 +3624,10 @@ export interface ClassOptions extends ClassTableColumns {
   structSize?: number;
   /** With `structSize`: the Rust function that makes the struct for a subclass in hand-written C++, `fn(&JsHeap<'_>) -> Self`. */
   structForCppSubclass?: string;
-  /** With `webIDL`: the `JSC::JSType` of the instances, and of those of its subclasses, which is no other object's. */
-  jsType?: string;
+  /** The `JSC::JSType` of the instances, and of those of its subclasses. Defaults to `JSC::ObjectType` with `webIDL` and to `WebCore::JSDOMWrapperType` without. */
+  jsType?: JSTypeOfInstances;
+  /** What `Symbol.toStringTag` and the engine's messages call the class. Defaults to what it is exported as. */
+  className?: string;
   /** With `webIDL`: the `code` of the error that calling the constructor throws. Defaults to `ERR_ILLEGAL_CONSTRUCTOR`. */
   errorCodeIfCalled?: string;
   /** With `webIDL`: the prototype of the prototype cannot be changed. */
@@ -3589,8 +3654,8 @@ export interface ClassOptions extends ClassTableColumns {
   rustTraits?: readonly string[];
   /** The `Deref` target of the struct, whose methods implement the members. */
   rustTarget?: string;
-  /** The prototype inherits from `Error.prototype` instead of `Object.prototype`, and but for `webIDL` its `name` is the class's. */
-  prototypeBase?: "Error";
+  /** The prototype inherits from the prototype of this instead of `Object.prototype`. With `"Error"`, but for `webIDL`, its `name` is the class's. `"Iterator"` is for the iterator of a `webIDL` class, which has no constructor. */
+  prototypeBase?: "Error" | "Iterator";
   /** A WebIDL interface, as WebCore's bindings make one. See "webIDL" in the docs. */
   webIDL?: boolean;
   /** `true`: native properties are configurable. */
@@ -3673,6 +3738,8 @@ export class Method extends Signature {
   readonly invalidThis: "throw" | "throwAsNode" | "undefined" | "accept";
   readonly standInForThis: string | undefined;
   readonly enumerable: boolean | undefined;
+  readonly configurable: boolean | undefined;
+  readonly writable: boolean | undefined;
   readonly privateSymbol: string | undefined;
   readonly functionName: string | undefined;
   readonly calledFromCpp: boolean;
@@ -3724,6 +3791,8 @@ export class Method extends Signature {
     this.invalidThis = options.invalidThis ?? "throw";
     this.standInForThis = options.standInForThis === undefined ? undefined : memberRustName(options.standInForThis);
     this.enumerable = options.enumerable;
+    this.configurable = options.configurable;
+    this.writable = options.writable;
     this.privateSymbol = options.privateSymbol;
     assert(!(this.privateSymbol && wellKnownSymbol(name)), `${name}: an @@ key has no privateSymbol`);
     this.functionName = options.name;
@@ -3796,6 +3865,8 @@ export class Getter {
   readonly configurable: boolean | undefined;
   readonly isPure: boolean;
   readonly looksLikeData: boolean;
+  readonly invalidThis: "throwAsFunction" | "undefined" | undefined;
+  readonly ignoresAssignment: boolean;
   readonly columns: SignatureColumns & EntryColumns;
   readonly enumerable: boolean | undefined;
   constructor(name: string, options: GetterField, isStatic = false, sharedThis = false) {
@@ -3812,6 +3883,8 @@ export class Getter {
       "enumerable",
       "pure",
       "looksLikeData",
+      "invalidThis",
+      "ignoresAssignment",
     ]);
     this.name = name;
     this.isStatic = isStatic;
@@ -3845,6 +3918,23 @@ export class Getter {
       !(options.cache && this.hasSetter && !this.passThis),
       `${name}: the setter of a cached getter takes passThis, to replace the cached value`,
     );
+    this.invalidThis = options.invalidThis;
+    assert(
+      [undefined, "throwAsFunction", "undefined"].includes(this.invalidThis),
+      `${name}: the invalidThis of an accessor is "throwAsFunction" or "undefined"`,
+    );
+    assert(!(isStatic && this.invalidThis), `${name}: a static getter ignores its receiver`);
+    assert(!(this.invalidThis && (options.pure || this.writable)), `${name}: invalidThis is not with pure or writable`);
+    assert(
+      this.invalidThis !== "undefined" || !(this.hasSetter || this.writable),
+      `${name}: invalidThis: "undefined" is for a getter without a setter`,
+    );
+    this.ignoresAssignment = !!options.ignoresAssignment;
+    assert(
+      !this.ignoresAssignment || !(this.hasSetter || this.writable),
+      `${name}: ignoresAssignment is for a getter without a setter`,
+    );
+    assert(!(this.ignoresAssignment && this.looksLikeData), `${name}: ignoresAssignment is not with looksLikeData`);
     if (this.hasSetter) refuseResultType(name, this.type);
     assert(!(isStatic && options.cache), `${name}: a static getter has no cache`);
     assert(
@@ -3905,7 +3995,34 @@ export class Constant {
   }
 }
 
-export type ClassMember = FunctionDefinition | Getter | InternalFieldAccessor | Builtin | Constant;
+export class Alias {
+  readonly name: string;
+  readonly target: string;
+  constructor(name: string, options: AliasField) {
+    for (const key of Object.keys(options)) assert(key === "sameAs", `${name}: unknown option ${key}`);
+    this.name = name;
+    this.target = options.sameAs;
+  }
+}
+
+export class ImportedFunction {
+  readonly name: string;
+  readonly definition: FunctionDefinition;
+  readonly configurable: boolean | undefined;
+  readonly writable: boolean | undefined;
+  constructor(name: string, options: ImportedFunctionField) {
+    for (const key of Object.keys(options))
+      assert(["function", "configurable", "writable"].includes(key), `${name}: unknown option ${key}`);
+    assert(options.function instanceof FunctionDefinition, `${name}: function is a b.fn or b.overloads`);
+    this.name = name;
+    this.definition = options.function;
+    this.configurable = options.configurable;
+    this.writable = options.writable;
+  }
+}
+
+export type ClassMember =
+  FunctionDefinition | Getter | InternalFieldAccessor | Builtin | Constant | Alias | ImportedFunction;
 
 /** Stands for the class being declared, in its own signatures. */
 class SelfType extends Type {
@@ -3942,7 +4059,8 @@ export class ClassType extends NamedType {
   readonly rustPath: string;
   readonly structSize: number | undefined;
   readonly structForCppSubclass: string | undefined;
-  readonly jsType: string | undefined;
+  readonly jsType: JSTypeOfInstances;
+  readonly #className: string | undefined;
   readonly errorCodeIfCalled: string | undefined;
   readonly immutablePrototype: boolean;
   readonly outlivesFeature: boolean;
@@ -3978,6 +4096,8 @@ export class ClassType extends NamedType {
   readonly staticGetters: readonly Getter[];
   readonly builtins: readonly Builtin[];
   readonly constants: readonly Constant[];
+  readonly aliases: readonly Alias[];
+  readonly importedFunctions: readonly ImportedFunction[];
   readonly calledFromCpp: readonly Method[];
   readonly calledFromRust: readonly CalledFromRustFunction[];
   /** The properties of the prototype and of the constructor, as written. */
@@ -3990,7 +4110,7 @@ export class ClassType extends NamedType {
   readonly configurable: boolean;
   readonly enumerable: boolean;
   readonly writable: boolean;
-  readonly prototypeBase: "Error" | undefined;
+  readonly prototypeBase: "Error" | "Iterator" | undefined;
   readonly columns: ClassTableColumns;
   /** Index in `AdditionsToGlobalObject::m_classes`. Set by the generator. */
   classIndex = -1;
@@ -4001,6 +4121,7 @@ export class ClassType extends NamedType {
       "structSize",
       "structForCppSubclass",
       "jsType",
+      "className",
       "errorCodeIfCalled",
       "immutablePrototype",
       "outlivesFeature",
@@ -4037,7 +4158,8 @@ export class ClassType extends NamedType {
     this.hasOwnStruct = options.rustPath !== undefined;
     if (this.base) {
       assert(!this.base.final, "extends: the base has final: false");
-      assert(!this.base.refCounted && !this.base.forBind, "extends: the base is not refCounted or forBind");
+      assert(!this.base.forBind, "extends: the base is not forBind");
+      assert(!this.base.refCounted || !this.base.base, "extends: a refCounted base extends nothing");
       assert(this.webIDL === this.base.webIDL, "extends: both are webIDL, or neither");
     }
     if (this.base && this.hasOwnStruct) {
@@ -4061,7 +4183,7 @@ export class ClassType extends NamedType {
         "memoryCost",
         "estimatedSize",
         "call",
-        "internalFields",
+        ...(this.base.refCounted ? [] : (["internalFields"] as const)),
         "static",
         "calledFromCpp",
         "calledFromRust",
@@ -4074,12 +4196,15 @@ export class ClassType extends NamedType {
     }
     for (const key of this.webIDL
       ? (["refCounted", "forBind", "protoCaller", "call", "callInstance"] as const)
-      : (["jsType", "errorCodeIfCalled", "immutablePrototype"] as const))
+      : (["errorCodeIfCalled", "immutablePrototype"] as const))
       assert(
         options[key] === undefined,
         `${key}: ${this.webIDL ? "a webIDL class does not have it yet" : "for webIDL"}`,
       );
-    assert(!this.webIDL || options.construct, "construct: a webIDL class has a constructor object");
+    assert(
+      options.prototypeBase === "Iterator" ? this.webIDL && !options.construct : !this.webIDL || options.construct,
+      "construct: a webIDL class has a constructor object, but for an iterator",
+    );
     this.structSize = options.structSize;
     assert(
       this.structSize === undefined || (options.final === false && !options.refCounted && this.structSize % 8 === 0),
@@ -4087,14 +4212,21 @@ export class ClassType extends NamedType {
     );
     assert(!options.structForCppSubclass || this.structSize !== undefined, "structForCppSubclass takes a structSize");
     this.structForCppSubclass = options.structForCppSubclass && memberRustName(options.structForCppSubclass);
-    this.jsType = options.jsType ?? this.base?.jsType;
+    this.jsType =
+      options.jsType ?? this.base?.jsType ?? (this.webIDL ? "JSC::ObjectType" : "WebCore::JSDOMWrapperType");
+    assert(this.jsType in cellsOfJSType, `jsType: one of ${Object.keys(cellsOfJSType).join(", ")}`);
+    assert(
+      options.jsType !== "WebCore::JSEventType" || options.rustPath === "crate::webcore::Event",
+      "jsType: WebCore::JSEventType is that of Event",
+    );
+    this.#className = options.className;
     this.errorCodeIfCalled = options.errorCodeIfCalled;
     this.immutablePrototype = options.immutablePrototype ?? false;
     this.outlivesFeature = options.outlivesFeature ?? false;
     assert(this.webIDL || !Array.isArray(options.construct), "construct: overloads are for a webIDL class");
     assert(this.base || options.rustPath !== undefined, "a class has a rustPath");
     this.rustPath = options.rustPath ?? this.base!.rustPath;
-    this.refCounted = options.refCounted ?? false;
+    this.refCounted = options.refCounted ?? this.base?.refCounted ?? false;
     this.finalize = options.finalize ?? false;
     assert(this.refCounted || !this.finalize, "finalize is only for a refCounted class: otherwise implement Drop");
     this.sharedThis = !Object.values(options.proto ?? {})
@@ -4162,7 +4294,7 @@ export class ClassType extends NamedType {
       !(this.forBind && options.prototypeBase),
       "forBind has no prototypeBase: the prototype inherits from Function.prototype",
     );
-    const members = (fields: Record<string, Field>, isStatic: boolean) =>
+    const members = (fields: Record<string, Field | StaticField>, isStatic: boolean) =>
       Object.entries(fields).map(([name, field]): ClassMember => {
         assert(
           !wellKnownSymbol(name) || !("internalField" in field || "getter" in field || "constant" in field),
@@ -4177,12 +4309,29 @@ export class ClassType extends NamedType {
           return new InternalFieldAccessor(name, field);
         }
         if ("constant" in field) return new Constant(name, field);
+        if ("sameAs" in field) {
+          assert(!isStatic, `${name}: sameAs is for a property of the prototype`);
+          return new Alias(name, field);
+        }
+        if ("function" in field) {
+          assert(isStatic, `${name}: function is for a property of the constructor`);
+          assert(!wellKnownSymbol(name), `${name}: an @@ key is a property of the prototype`);
+          return new ImportedFunction(name, field);
+        }
         if ("getter" in field) {
           assert(!("args" in field || "returns" in field), `${name}: a getter has no args or returns`);
           return new Getter(name, { ...field, getter: own(field.getter) }, isStatic, this.sharedThis);
         }
         const overloads: readonly FunctionField[] = Array.isArray(field) ? field : [field];
-        for (const key of ["privateSymbol", "invalidThis", "standInForThis", "name", "enumerable", "configurable"])
+        for (const key of [
+          "privateSymbol",
+          "invalidThis",
+          "standInForThis",
+          "name",
+          "enumerable",
+          "configurable",
+          "writable",
+        ])
           assert(
             overloads.every(overload => Reflect.get(overload, key) === Reflect.get(overloads[0], key)),
             `${name}: every overload gives ${key} the same value`,
@@ -4193,6 +4342,11 @@ export class ClassType extends NamedType {
         );
         assert(!(isStatic && wellKnownSymbol(name)), `${name}: an @@ key is a property of the prototype`);
         assert(overloads.length === 1 || !this.webIDL, `${name}: a method of a webIDL class has no overloads yet`);
+        for (const key of ["configurable", "writable"] as const)
+          assert(
+            overloads[0][key] === undefined || !(wellKnownSymbol(name) || overloads[0].privateSymbol),
+            `${name}: ${key} is for a function whose only key is a string`,
+          );
         const fn = new FunctionDefinition(
           overloads.map(overload => new Method(name, resolve(overload), isStatic, this.sharedThis)),
         );
@@ -4242,9 +4396,27 @@ export class ClassType extends NamedType {
       'ownClocks: with extends, a rustPath and construct: "illegal"',
     );
     this.getters = [...this.protoMembers.filter(member => member instanceof Getter), ...this.ownGetters];
+    for (const { name, invalidThis } of this.getters)
+      assert(!(this.forBind && invalidThis), `${name}: a getter of a forBind class has no invalidThis`);
     this.internalFieldAccessors = this.protoMembers.filter(member => member instanceof InternalFieldAccessor);
     this.builtins = this.protoMembers.filter(member => member instanceof Builtin);
     this.constants = this.protoMembers.filter(member => member instanceof Constant);
+    this.aliases = this.protoMembers.filter(member => member instanceof Alias);
+    for (const { name, target } of this.aliases) {
+      const fn = this.functions.find(fn => fn.name === target);
+      assert(
+        fn && !wellKnownSymbol(target) && !(fn.signatures[0] as Method).privateSymbol,
+        `${name}: sameAs names a native function of proto whose key is a string`,
+      );
+    }
+    const keyedByString = this.protoMembers.filter(member => !wellKnownSymbol(member.name));
+    assert(
+      keyedByString.every(
+        (member, i) => i === 0 || member instanceof Alias || !(keyedByString[i - 1] instanceof Alias),
+      ),
+      "sameAs: it comes after the other properties",
+    );
+    this.importedFunctions = this.staticMembers.filter(member => member instanceof ImportedFunction);
     this.staticFunctions = this.staticMembers.filter(member => member instanceof FunctionDefinition);
     this.staticGetters = this.staticMembers.filter(member => member instanceof Getter);
     const { getters } = this;
@@ -4290,9 +4462,10 @@ export class ClassType extends NamedType {
     for (const field of this.internalFields)
       assert(/^[a-z][A-Za-z0-9]*$/.test(field), `${field}: an internal field is named in camelCase`);
     assert(
-      this.hasOwnStruct || this.internalFields.length === 0,
+      this.hasOwnStruct || this.refCounted || this.internalFields.length === 0,
       "cache: a class that has its base's struct adds no internal field",
     );
+    assert(!this.addsFieldsOnly || this.final, "final: a class that adds fields to a refCounted base has no subclass");
     assert(
       this.hasOwnStruct || !this.methods.some(method => method.calledFromCpp),
       "calledFromCpp: a class that has its base's struct declares no C++ member function",
@@ -4311,7 +4484,8 @@ export class ClassType extends NamedType {
     ];
     assertDistinct(rustFunctions, "members' Rust functions");
     this.structOwner.#rustFunctions = rustFunctions;
-    assertDistinct(this.internalFields.map(snakeCase), "internal fields");
+    const fieldsOfBase = this.addsFieldsOnly ? this.base!.internalFields : [];
+    assertDistinct([...fieldsOfBase, ...this.internalFields].map(snakeCase), "internal fields");
     assertDistinct(
       [...this.methods.filter(method => method.calledFromCpp), ...this.calledFromRust].map(member => member.name),
       "C++ member functions",
@@ -4334,6 +4508,23 @@ export class ClassType extends NamedType {
   get hasTwoStructs(): boolean {
     return this.structOwner.base !== undefined;
   }
+  /** It has the struct of its base, which is `refCounted`, and more internal fields. */
+  get addsFieldsOnly(): boolean {
+    return !this.hasOwnStruct && this.internalFields.length > 0;
+  }
+  /** What a `JsWrapper` of an instance names. */
+  get rustInstanceType(): string {
+    return this.addsFieldsOnly ? `js_${this.name}::Instance` : this.rustPath;
+  }
+  get className(): string {
+    return this.#className ?? this.name;
+  }
+  /** What tells an instance without a load of the `Structure`. */
+  get castTraits(): "InheritsTraits" | "InheritsByTypeTraits" | null {
+    const cells = cellsOfJSType[this.jsType];
+    if (cells === "ofOneClass") return this.base ? null : "InheritsByTypeTraits";
+    return cells === "destructible" && this.final ? "InheritsTraits" : null;
+  }
   /** `rustPath`, for code of the crate of `scope`. */
   rustPathIn(scope: RustScope): string {
     const { crate } = this.structOwner.origin!;
@@ -4341,6 +4532,11 @@ export class ClassType extends NamedType {
   }
   get dependencies(): readonly Type[] {
     return this.base ? [this.base] : [];
+  }
+  /** The function that `@@iterator` is another name for. */
+  get originalIterator(): FunctionDefinition | undefined {
+    const alias = this.aliases.find(({ name }) => name === "@@iterator");
+    return alias && this.functions.find(fn => fn.name === alias.target);
   }
   /** The prototype's and the constructor's functions, `call` and `callInstance`. */
   get nativeFunctions(): readonly FunctionDefinition[] {
@@ -4455,6 +4651,7 @@ export class InstanceType extends Type {
     return "JSValue";
   }
   rustType(scope: RustScope): string {
+    assert(!this.class.addsFieldsOnly, "b.instance: not yet of a class that adds fields to a refCounted base");
     return `bindgen::JsWrapper<'a, ${this.class.rustPathIn(scope)}>`;
   }
   rustFromExtern(expr: string): string {

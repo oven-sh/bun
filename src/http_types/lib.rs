@@ -7,10 +7,12 @@ pub mod FetchRedirect;
 pub mod FetchRequestMode;
 pub mod Method;
 pub mod URLPath;
+pub mod date;
 pub mod h2;
 pub mod mime_type_list_enum;
 mod mime_type_list_sorted;
-pub use ETag::wtf;
+
+use bun_core::strings::ByteSet;
 
 // `mime_type_list_enum::MimeTypeList` is a hand-generated `&'static str`
 // newtype (PERF: stand-in for a packed-u14 table), so
@@ -42,14 +44,33 @@ pub fn parse_content_length_strict(value: &[u8]) -> Option<u64> {
 }
 
 /// RFC 9110 §5.6.2 `tchar`.
+pub static TOKEN: ByteSet = ByteSet::new(&[
+    b'!'..=b'!',
+    b'#'..=b'\'',
+    b'*'..=b'+',
+    b'-'..=b'.',
+    b'0'..=b'9',
+    b'A'..=b'Z',
+    b'^'..=b'z',
+    b'|'..=b'|',
+    b'~'..=b'~',
+]);
+
+/// All but the control characters other than HTAB.
+pub static CONTENT: ByteSet = ByteSet::new(&[b'\t'..=b'\t', b' '..=b'~', 0x80..=0xff]);
+
+/// All but CR, LF and NUL: <https://fetch.spec.whatwg.org/#header-value>
+pub static RELAXED_CONTENT: ByteSet = ByteSet::new(&[1..=9, 11..=12, 14..=0xff]);
+
 #[inline]
 pub fn is_token_char(c: u8) -> bool {
-    c.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&c)
+    TOKEN.contains(c)
 }
 
 /// RFC 9110 §5.6.2 `token`.
+#[inline]
 pub fn is_token(bytes: &[u8]) -> bool {
-    !bytes.is_empty() && bytes.iter().all(|&c| is_token_char(c))
+    !bytes.is_empty() && TOKEN.prefix_len(bytes) == bytes.len()
 }
 
 /// A response `:status`: three digits, 100 to 999, and never 101, which HTTP/2 and HTTP/3 don't have (RFC 9113 §8.6, RFC 9114 §4.5).

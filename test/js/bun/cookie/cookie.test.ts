@@ -516,3 +516,9 @@ test("throws when a cookie is too long to serialize, and Bun.serve responds with
   expect(stderr).toContain("RangeError: Out of memory");
   expect(exitCode).toBe(0);
 });
+
+test.each(["Cookie", "CookieMap"] as const)("Bun.%s is a function like any other", name => {
+  const constructor = Bun[name];
+  expect(Object.getPrototypeOf(constructor)).toBe(Function.prototype);
+  expect(constructor).toBeInstanceOf(Function);
+});

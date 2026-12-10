@@ -1,3 +1,4 @@
+import { setSyntheticAllocationLimitForTesting } from "bun:internal-for-testing";
 import { describe, expect, it, test } from "bun:test";
 import { bunEnv, bunExe, isASAN, isDebug } from "harness";
 import { join } from "path";
@@ -441,6 +442,61 @@ describe("FormData", () => {
     } finally {
       setSyntheticAllocationLimitForTesting(originalLimit);
     }
+  });
+
+  it("refuses a multipart value that has too many characters for a string", async () => {
+    const limit = 1024 * 1024;
+    const body = (value: Buffer) =>
+      Buffer.concat([
+        Buffer.from('--b\r\nContent-Disposition: form-data; name="a"\r\n\r\n'),
+        value,
+        Buffer.from("\r\n--b--\r\n"),
+      ]);
+    const parse = (value: Buffer) => (FormData as any).from(body(value), "b");
+    const headers = { "content-type": "multipart/form-data; boundary=b" };
+    let formData;
+    const originalLimit = setSyntheticAllocationLimitForTesting(limit);
+    try {
+      formData = new Response(body(Buffer.alloc(limit + 1, "a")), { headers }).formData();
+      expect(() => parse(Buffer.alloc(limit + 1, "a"))).toThrow("Cannot create a string longer than");
+      expect(parse(Buffer.alloc(limit * 1.5, "\u65e5")).get("a")).toHaveLength(limit / 2);
+      expect(parse(Buffer.alloc(limit * 1.5, "\u00e9")).get("a")).toHaveLength(limit * 0.75);
+    } finally {
+      setSyntheticAllocationLimitForTesting(originalLimit);
+    }
+    await expect(formData).rejects.toThrow("Cannot create a string longer than");
+  });
+
+  it.each(["append", "set"] as const)("%s() makes the name of a blob well-formed", method => {
+    const [form, blob] = [new FormData(), new Blob(["a"])];
+    (blob as any).name = "\ud800";
+    form[method]("a", blob);
+    expect((form.get("a") as File).name).toBe("\ufffd");
+  });
+
+  it("from() parses a copy of a buffer", async () => {
+    await using proc = Bun.spawn({
+      cmd: [
+        bunExe(),
+        "-e",
+        `const bytes = new Uint8Array(new SharedArrayBuffer(1 << 16)).fill(0x61);
+         bytes.set(Buffer.from("a=%41"));
+         const code = "onmessage = ({ data }) => { postMessage(0); for (;;) data.fill(0x61, 8).fill(0xe9, 8); }";
+         const worker = new Worker(URL.createObjectURL(new Blob([code])));
+         worker.postMessage(bytes);
+         worker.onmessage = () => {
+           const lengths = new Set();
+           for (let i = 0; i < ${isDebug || isASAN ? 50 : 1000}; i++) lengths.add(FormData.from(bytes).length);
+           console.log([...lengths].join());
+           process.exit(0);
+         };`,
+      ],
+      env: bunEnv,
+      stderr: "inherit",
+    });
+    const [stdout, exitCode] = await Promise.all([proc.stdout.text(), proc.exited]);
+    expect(stdout).toBe("1\n");
+    expect(exitCode).toBe(0);
   });
 
   it("throws when the entry list can't grow", async () => {
@@ -1167,6 +1223,26 @@ test("FormData.toJSON merges duplicate numeric field names into an array", async
   const [stdout, exitCode] = await Promise.all([proc.stdout.text(), proc.exited]);
 
   expect(stdout.trim().split("\n")).toEqual(['{"0":["a","b","c"],"tag":["x","y"]}', '{"0":["first","second"]}']);
+  expect(exitCode).toBe(0);
+});
+
+test("getAll() and toJSON() run no setter of Array.prototype", async () => {
+  await using proc = Bun.spawn({
+    cmd: [
+      bunExe(),
+      "-e",
+      `
+        const form = new FormData();
+        for (const value of ["1", "2", "3"]) form.append("a", value);
+        Object.defineProperty(Array.prototype, 2, { set() { throw new Error("called"); } });
+        console.log(JSON.stringify(form.getAll("a")), JSON.stringify(form));
+      `,
+    ],
+    env: bunEnv,
+    stderr: "inherit",
+  });
+  const [stdout, exitCode] = await Promise.all([proc.stdout.text(), proc.exited]);
+  expect(stdout).toBe('["1","2","3"] {"a":["1","2","3"]}\n');
   expect(exitCode).toBe(0);
 });
 

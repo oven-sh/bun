@@ -1,0 +1,494 @@
+//! <https://url.spec.whatwg.org/#interface-urlsearchparams>
+
+use core::cell::{Cell, Ref, RefCell};
+
+use bun_alloc::AllocError;
+use bun_collections::HashMap;
+use bun_collections::smallvec::SmallVec;
+use bun_core::strings::CodeUnits;
+use bun_core::{EncodedSlice, WTFString, WTFStringImplExt as _};
+use bun_url::form_urlencoded;
+
+use super::inspect;
+use super::webidl::{self, IterationKind, Pair, StringType};
+use crate::bindgen::{JsHeap, JsLocal, JsNewTarget, JsPayload, JsScope, JsWrapper, Result};
+use crate::generated_bindgen::domurl::js_URLSearchParamsIterator;
+use crate::js_object::Identifier;
+use crate::{JSArray, JSObject, JSString, JsResult};
+
+/// To release a string can run the finalizer of an addon, so none is while `pairs` is borrowed.
+#[derive(Default)]
+pub struct URLSearchParams {
+    pairs: RefCell<Vec<Pair>>,
+    /// The URL whose parameters these are serializes them when it is next read.
+    pub(super) has_changed: Cell<bool>,
+}
+
+fn try_push(pairs: &mut Vec<Pair>, pair: Pair) -> core::result::Result<(), Pair> {
+    webidl::try_push(pairs, pair, size_of::<Pair>())
+}
+
+fn parse(search: EncodedSlice<'_>) -> core::result::Result<Vec<Pair>, AllocError> {
+    let mut pairs = Vec::new();
+    let query = search.substring(search.starts_with_ascii(b"?").into());
+    form_urlencoded::parse(query, |name, value| {
+        try_push(&mut pairs, (name, value)).map_err(|_| AllocError)
+    })?;
+    Ok(pairs)
+}
+
+fn matches(pair: &Pair, name: EncodedSlice<'_>, value: Option<EncodedSlice<'_>>) -> bool {
+    pair.0.to_encoded_slice().eq_code_units(name)
+        && value.is_none_or(|value| pair.1.to_encoded_slice().eq_code_units(value))
+}
+
+/// What is wrong with an argument, which is thrown once all of it has been converted.
+enum Refusal {
+    NoPair,
+    TooMany,
+}
+
+enum Init {
+    Pairs(core::result::Result<Vec<Pair>, Refusal>),
+    Search(WTFString),
+}
+
+impl Init {
+    fn convert<'a>(cx: &mut JsScope<'a>, init: JsLocal<'a>) -> JsResult<Self> {
+        if init.is_undefined() {
+            return Ok(Self::Pairs(Ok(Vec::new())));
+        }
+        let Some(object) = init.downcast::<JSObject>() else {
+            return Ok(Self::Search(StringType::Usv.convert(cx, init)?));
+        };
+        let Some(method) = object.iterator_method(cx)? else {
+            return Ok(Self::Pairs(Ok(Self::convert_record(cx, object)?)));
+        };
+        let mut result = Ok(Vec::new());
+        webidl::convert_sequence_of_pairs(cx, object, method, StringType::Usv, |pair| {
+            if let Ok(pairs) = &mut result
+                && let Err(refusal) = (pair.ok_or(Refusal::NoPair))
+                    .and_then(|pair| try_push(pairs, pair).map_err(|_| Refusal::TooMany))
+            {
+                result = Err(refusal);
+            }
+            Ok(())
+        })?;
+        Ok(Self::Pairs(result))
+    }
+
+    fn convert_record<'a>(
+        cx: &mut JsScope<'a>,
+        record: JsLocal<'a, JSObject>,
+    ) -> JsResult<Vec<Pair>> {
+        let (mut pairs, mut may_repeat_names) = (Vec::new(), false);
+        webidl::convert_record(cx, record, StringType::Usv, |pair| {
+            may_repeat_names |= has_replacement_character(&pair.0);
+            pairs.try_reserve(1).map_err(|_| AllocError)?;
+            pairs.push(pair);
+            Ok(())
+        })?;
+        if may_repeat_names {
+            return cx.heap.unless_thrown(|| keep_last_values(&cx.heap, pairs));
+        }
+        Ok(pairs)
+    }
+}
+
+fn has_replacement_character(string: &WTFString) -> bool {
+    match string.to_encoded_slice().code_units() {
+        CodeUnits::U8(_) => false,
+        CodeUnits::U16(utf16) => utf16.contains(&0xfffd),
+    }
+}
+
+#[cold]
+fn keep_last_values(heap: &JsHeap<'_>, pairs: Vec<Pair>) -> Vec<Pair> {
+    let mut places = HashMap::<usize, (Identifier, usize)>::default();
+    let mut unique = Vec::<Pair>::with_capacity(pairs.len());
+    for pair in pairs {
+        let name = Identifier::from_wtf(heap, &pair.0);
+        match places.get(&name.address()) {
+            Some(&(_, place)) => unique[place].1 = pair.1,
+            None => {
+                places.insert(name.address(), (name, unique.len()));
+                unique.push(pair);
+            }
+        }
+    }
+    unique
+}
+
+impl URLSearchParams {
+    fn with_pairs(pairs: Vec<Pair>) -> Self {
+        let pairs = RefCell::new(pairs);
+        let has_changed = Cell::new(false);
+        Self { pairs, has_changed }
+    }
+
+    pub(super) fn from_search(search: EncodedSlice<'_>) -> core::result::Result<Self, AllocError> {
+        parse(search).map(Self::with_pairs)
+    }
+
+    /// There are none if it fails.
+    pub(super) fn set_search(
+        &self,
+        search: EncodedSlice<'_>,
+    ) -> (Vec<Pair>, core::result::Result<(), AllocError>) {
+        self.has_changed.set(false);
+        match parse(search) {
+            Ok(pairs) => (self.pairs.replace(pairs), Ok(())),
+            Err(error) => (self.pairs.take(), Err(error)),
+        }
+    }
+
+    pub(super) fn serialize(&self) -> core::result::Result<WTFString, AllocError> {
+        form_urlencoded::serialize(&self.pairs.borrow())
+    }
+
+    pub fn serialize_to_vec(&self) -> core::result::Result<Vec<u8>, AllocError> {
+        form_urlencoded::serialize_to_vec(&self.pairs.borrow())
+    }
+
+    fn pair_at<R>(&self, index: usize, f: impl FnOnce(&Pair) -> R) -> Option<R> {
+        self.pairs.borrow().get(index).map(f)
+    }
+
+    fn name_and_value_at<'a>(&self, heap: &JsHeap<'a>, index: usize) -> Option<[JsLocal<'a>; 2]> {
+        let (name, value) = self.pair_at(index, Pair::clone)?;
+        Some([name, value].map(|it| heap.adopt_string(it).as_value()))
+    }
+
+    pub(crate) fn constructor<'a>(
+        cx: &mut JsScope<'a>,
+        new_target: JsNewTarget<'a, Self>,
+        init: JsLocal<'a>,
+    ) -> Result<'a, JsWrapper<'a, Self>> {
+        let init = Init::convert(cx, init)?;
+        let structure = new_target.structure(cx)?;
+        let pairs = match init {
+            Init::Pairs(Ok(pairs)) => pairs,
+            Init::Pairs(Err(Refusal::TooMany)) => return Err(AllocError.into()),
+            Init::Pairs(Err(Refusal::NoPair)) => {
+                return Err(cx.heap.type_error(format_args!("Type error")));
+            }
+            Init::Search(search) => {
+                let pairs = parse(search.to_encoded_slice())?;
+                cx.heap.release(search)?;
+                pairs
+            }
+        };
+        Ok(structure.create(&cx.heap, Self::with_pairs(pairs)))
+    }
+
+    pub(crate) fn append(
+        &self,
+        name: WTFString,
+        value: WTFString,
+    ) -> core::result::Result<(), AllocError> {
+        let result = try_push(&mut self.pairs.borrow_mut(), (name, value));
+        result.map_err(|_| AllocError)?;
+        self.has_changed.set(true);
+        Ok(())
+    }
+
+    pub(crate) fn delete<'a>(
+        &self,
+        heap: &JsHeap<'a>,
+        name: JsLocal<'a, JSString>,
+        value: Option<JsLocal<'a, JSString>>,
+    ) -> JsResult<()> {
+        let name = name.resolve(heap)?;
+        let value = value.map(|it| it.resolve(heap)).transpose()?;
+        let name = name.to_encoded_slice();
+        let value = value.as_ref().map(|it| it.to_encoded_slice());
+        let is_removed = |pair: &Pair| matches(pair, name, value);
+        let removed = webidl::remove_all(&mut self.pairs.borrow_mut(), 0, is_removed);
+        self.has_changed.set(true);
+        heap.release(removed)
+    }
+
+    pub(crate) fn get<'a>(
+        &self,
+        heap: &JsHeap<'a>,
+        name: JsLocal<'a, JSString>,
+    ) -> JsResult<Option<JsLocal<'a, JSString>>> {
+        let name = name.resolve(heap)?;
+        let value = (self.pairs.borrow().iter())
+            .find(|pair| matches(pair, name.to_encoded_slice(), None))
+            .map(|pair| heap.prepare_string(&pair.1));
+        Ok(value.map(|it| it.finish(heap)))
+    }
+
+    pub(crate) fn get_all<'a>(
+        &self,
+        this: JsWrapper<'a, Self>,
+        heap: &JsHeap<'a>,
+        name: JsLocal<'a, JSString>,
+    ) -> Result<'a, JsLocal<'a, JSArray>> {
+        let name = name.resolve(heap)?;
+        let values: SmallVec<[WTFString; 8]> = (self.pairs.borrow().iter())
+            .filter(|pair| matches(pair, name.to_encoded_slice(), None))
+            .map(|pair| pair.1.clone())
+            .collect();
+        (this.realm(heap)).create_array(values, |heap, it| Ok(heap.adopt_string(it).as_value()))
+    }
+
+    pub(crate) fn has<'a>(
+        &self,
+        heap: &JsHeap<'a>,
+        name: JsLocal<'a, JSString>,
+        value: Option<JsLocal<'a, JSString>>,
+    ) -> JsResult<bool> {
+        let name = name.resolve(heap)?;
+        let value = value.map(|it| it.resolve(heap)).transpose()?;
+        let name = name.to_encoded_slice();
+        let value = value.as_ref().map(|it| it.to_encoded_slice());
+        Ok((self.pairs.borrow().iter()).any(|pair| matches(pair, name, value)))
+    }
+
+    pub(crate) fn set(
+        &self,
+        heap: &JsHeap<'_>,
+        name: WTFString,
+        mut value: WTFString,
+    ) -> JsResult<()> {
+        let is_named = |pair: &Pair| matches(pair, name.to_encoded_slice(), None);
+        let mut pairs = self.pairs.borrow_mut();
+        let Some(first) = pairs.iter().position(is_named) else {
+            drop(pairs);
+            return Ok(self.append(name, value)?);
+        };
+        core::mem::swap(&mut pairs[first].1, &mut value);
+        let removed = webidl::remove_all(&mut pairs, first + 1, is_named);
+        drop(pairs);
+        self.has_changed.set(true);
+        heap.release((name, value, removed))
+    }
+
+    pub(crate) fn sort(&self) {
+        webidl::sort_by_name(&mut self.pairs.borrow_mut(), |it| it.0.to_encoded_slice());
+        self.has_changed.set(true);
+    }
+
+    pub(crate) fn entries<'a>(
+        &self,
+        this: JsWrapper<'a, Self>,
+        heap: &JsHeap<'a>,
+    ) -> JsWrapper<'a, URLSearchParamsIterator> {
+        URLSearchParamsIterator::create(this, heap, IterationKind::Entries)
+    }
+
+    pub(crate) fn keys<'a>(
+        &self,
+        this: JsWrapper<'a, Self>,
+        heap: &JsHeap<'a>,
+    ) -> JsWrapper<'a, URLSearchParamsIterator> {
+        URLSearchParamsIterator::create(this, heap, IterationKind::Keys)
+    }
+
+    pub(crate) fn values<'a>(
+        &self,
+        this: JsWrapper<'a, Self>,
+        heap: &JsHeap<'a>,
+    ) -> JsWrapper<'a, URLSearchParamsIterator> {
+        URLSearchParamsIterator::create(this, heap, IterationKind::Values)
+    }
+
+    pub(crate) fn for_each<'a>(
+        &self,
+        this: JsWrapper<'a, Self>,
+        cx: &mut JsScope<'a>,
+        callback: JsLocal<'a>,
+        this_arg: JsLocal<'a>,
+    ) -> Result<'a, ()> {
+        let mut indices = 0..;
+        webidl::for_each(cx, this.as_value(), callback, this_arg, |heap| {
+            Ok((indices.next()).and_then(|index| self.name_and_value_at(heap, index)))
+        })
+    }
+
+    pub(crate) fn to_js_string<'a>(&self, heap: &JsHeap<'a>) -> Result<'a, JsLocal<'a, JSString>> {
+        Ok(heap.adopt_string(self.serialize()?))
+    }
+
+    pub(crate) fn to_json<'a>(&self, heap: &JsHeap<'a>) -> Result<'a, JsLocal<'a, JSObject>> {
+        let pairs = Ref::map(self.pairs.borrow(), Vec::as_slice);
+        webidl::group_by_name(heap, "URLSearchParams", pairs, |value| {
+            heap.adopt_string(value).as_value()
+        })
+    }
+
+    pub(crate) fn get_size(&self) -> u32 {
+        self.pairs.borrow().len() as u32
+    }
+
+    /// Each name has the same values in the same order.
+    pub(crate) fn has_same_pairs_as(&self, other: JsLocal<'_>) -> bool {
+        let Some(other) = other.as_class_ref::<Self>() else {
+            return false;
+        };
+        let (ours, theirs) = (self.pairs.borrow(), other.pairs.borrow());
+        if ours.len() != theirs.len() {
+            return false;
+        }
+        let is_same = |a: &Pair, (name, value): &Pair| {
+            matches(a, name.to_encoded_slice(), Some(value.to_encoded_slice()))
+        };
+        let in_step = (ours.iter().zip(theirs.iter())).take_while(|(a, b)| is_same(a, b));
+        let in_step = in_step.count();
+        let Some(first) = ours.get(in_step) else {
+            return true;
+        };
+        let is_named = |it: &&Pair| matches(it, first.0.to_encoded_slice(), None);
+        if !(theirs[in_step..].iter().find(is_named)).is_some_and(|it| is_same(first, it)) {
+            return false;
+        }
+        let mut rest = SmallVec::<[&Pair; 32]>::new();
+        rest.extend(ours[in_step..].iter().chain(&theirs[in_step..]));
+        let (ours, theirs) = rest.split_at_mut(ours.len() - in_step);
+        for list in [&mut *ours, &mut *theirs] {
+            webidl::sort_by_name(list, |it| it.0.to_encoded_slice());
+        }
+        ours.iter().zip(theirs).all(|(a, b)| is_same(a, b))
+    }
+
+    pub(crate) fn memory_cost(&self) -> usize {
+        let pairs = self.pairs.borrow();
+        let strings = pairs.iter().flat_map(|(name, value)| [name, value]);
+        strings.map(|it| it.byte_length()).sum()
+    }
+
+    /// As in Node's lib/internal/url.js.
+    pub(crate) fn inspect_custom<'a>(
+        this: JsLocal<'a>,
+        cx: &mut JsScope<'a>,
+        depth: JsLocal<'a>,
+        options: JsLocal<'a>,
+    ) -> Result<'a, JsLocal<'a>> {
+        let Some(wrapper) = this.as_wrapper::<Self>() else {
+            return Ok(this);
+        };
+        let levels = depth.to_js().to_number(cx.global())?;
+        let options_object = options.downcast::<JSObject>();
+        if levels < 0.0 {
+            let text = cx.heap.create_latin1_string(b"[Object]").as_value();
+            if let Some(object) = options_object
+                && let Some(stylize) = object.get_named(cx, "stylize")?.as_callable()
+            {
+                let style = cx.heap.create_latin1_string(b"special").as_value();
+                return stylize.call(cx, options, &[text, style]);
+            }
+            return Ok(text);
+        }
+
+        let inner_options = inspect::options_with_depth(cx, options, |_, _| {
+            Ok((!depth.is_undefined_or_null()).then_some(levels - 1.0))
+        })?;
+        let inspect = cx.util_inspect_function()?;
+        let (params, mut lines, mut length) = (wrapper.payload_guard(), Vec::new(), 0);
+        while let Some((name, value)) = params.pair_at(lines.len(), Pair::clone) {
+            let mut inspected = |it| {
+                let arguments = [cx.heap.adopt_string(it).as_value(), inner_options];
+                let text = inspect.call_in_loop(cx, JsLocal::UNDEFINED, arguments)?;
+                Result::Ok(text.to_wtf_string(cx)?)
+            };
+            let (name, value) = (inspected(name)?, inspected(value)?);
+            let line = WTFString::try_concat([
+                name.to_encoded_slice(),
+                EncodedSlice::latin1(b" => "),
+                value.to_encoded_slice(),
+            ])?;
+            length += length_without_colors(line.to_encoded_slice());
+            lines.push(line);
+        }
+        length += lines.len().saturating_sub(1) * 2;
+
+        let mut break_length = 128.0;
+        if let Some(object) = options_object {
+            let value = object.get_named(cx, "breakLength")?.to_js();
+            if value.is_number() {
+                break_length = value.as_number();
+            }
+        }
+        let name = inspect::constructor_name(cx, wrapper.as_value(), "URLSearchParams")?;
+        let [open, separator, close]: [&[u8]; 3] = if lines.is_empty() {
+            [b" {", b"", b"}"]
+        } else if length as f64 > break_length {
+            [b" {\n  ", b",\n  ", b" }"]
+        } else {
+            [b" { ", b", ", b" }"]
+        };
+        let lines = lines.iter().enumerate().flat_map(|(index, line)| {
+            let before = if index == 0 { &b""[..] } else { separator };
+            [EncodedSlice::latin1(before), line.to_encoded_slice()]
+        });
+        let start = [name.to_encoded_slice(), EncodedSlice::latin1(open)];
+        let parts = (start.into_iter().chain(lines)).chain([EncodedSlice::latin1(close)]);
+        Ok(cx
+            .heap
+            .adopt_string(WTFString::try_concat(parts)?)
+            .as_value())
+    }
+}
+
+fn length_without_colors(mut text: EncodedSlice<'_>) -> usize {
+    let mut length = 0;
+    while let Some(escape) = text.index_of_ascii(0x1b) {
+        let after = text.substring(escape + 1);
+        if after.starts_with_ascii(b"[") {
+            let is_letter = |it| u8::try_from(it).is_ok_and(|it| it.is_ascii_alphabetic());
+            length += escape;
+            text = after.substring(after.count_while(|it| !is_letter(it)) + 1);
+        } else {
+            length += escape + 1;
+            text = after;
+        }
+    }
+    length + text.len
+}
+
+pub struct URLSearchParamsIterator {
+    kind: IterationKind,
+    index: Cell<usize>,
+}
+
+impl URLSearchParamsIterator {
+    fn create<'a>(
+        target: JsWrapper<'a, URLSearchParams>,
+        heap: &JsHeap<'a>,
+        kind: IterationKind,
+    ) -> JsWrapper<'a, Self> {
+        let index = Cell::new(0);
+        let this = Self { kind, index }.into_js(target.realm(heap));
+        js_URLSearchParamsIterator::set_target(this, heap, target);
+        this
+    }
+
+    pub(crate) fn next<'a>(
+        &self,
+        this: JsWrapper<'a, Self>,
+        heap: &JsHeap<'a>,
+    ) -> Result<'a, JsLocal<'a, JSObject>> {
+        let Some(target) = js_URLSearchParamsIterator::target(this, heap) else {
+            return Ok(heap.create_iterator_result(None));
+        };
+        let (params, index) = (target.payload_guard(), self.index.get());
+        self.index.set(index + 1);
+        let one = |part: fn(&Pair) -> &WTFString| {
+            let string = params.pair_at(index, |pair| heap.prepare_string(part(pair)));
+            string.map(|it| it.finish(heap).as_value())
+        };
+        let value = match self.kind {
+            IterationKind::Keys => one(|pair| &pair.0),
+            IterationKind::Values => one(|pair| &pair.1),
+            IterationKind::Entries => (params.name_and_value_at(heap, index))
+                .map(|pair| this.realm(heap).create_pair(pair))
+                .transpose()?,
+        };
+        if value.is_none() {
+            js_URLSearchParamsIterator::clear_target(this);
+        }
+        Ok(heap.create_iterator_result(value))
+    }
+}

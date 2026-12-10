@@ -13,6 +13,8 @@ using namespace JSC;
 extern "C" const StringImpl* JSC__JSString__tryGetValueImpl(JSString* string) { return string->tryGetValueImpl(); }
 
 extern "C" bool JSC__JSString__isEmpty(JSString* string) { return !string->length(); }
+extern "C" uint32_t JSC__JSString__lengthIfLatin1Rope(JSString* string) { return string->isNonSubstringRope() && string->is8Bit() ? string->length() : 0; }
+extern "C" void JSC__JSString__iterate(JSString* string, jsstring_iterator* iterator) { string->value(iterator); }
 
 extern "C" uintptr_t JSC__JSString__addressOfAtom(JSString* string)
 {
@@ -112,6 +114,52 @@ extern "C" EncodedJSValue JSC__JSString__createByCopying(JSGlobalObject* globalO
     else
         copyFirstAndLast<uint16_t>(to, characters, byteLength);
     return JSValue::encode(jsNontrivialString(globalObject->vm(), String(WTF::move(impl))));
+}
+
+extern "C" JSString* JSC__JSString__concat(JSGlobalObject* globalObject, JSString* first, JSString* second, JSString* third)
+{
+    return jsString(globalObject, first, second, third);
+}
+
+extern "C" int32_t JSC__JSString__toInt32(JSString* string, JSGlobalObject* globalObject)
+{
+    return JSValue(string).toInt32(globalObject);
+}
+
+extern "C" StringImpl* JSC__JSValue__toStringImpl(EncodedJSValue value, JSGlobalObject* globalObject)
+{
+    auto scope = DECLARE_THROW_SCOPE(globalObject->vm());
+    String string = JSValue::decode(value).toWTFString(globalObject);
+    RETURN_IF_EXCEPTION(scope, nullptr);
+    return string.releaseImpl().leakRef();
+}
+
+extern "C" EncodedJSValue JSC__JSString__adopt(JSGlobalObject* globalObject, StringImpl* string)
+{
+    return JSValue::encode(jsString(globalObject->vm(), String(adoptRef(*string))));
+}
+
+// This and the next are the halves of jsStringWithCache().
+extern "C" EncodedJSValue JSC__JSString__existingFor(JSGlobalObject* globalObject, StringImpl& string)
+{
+    VM& vm = globalObject->vm();
+    if (string.length() > 1) [[likely]] {
+        auto* last = vm.lastCachedString.get();
+        return last && last->getValueImpl() == &string ? JSValue::encode(last) : EncodedJSValue {};
+    }
+    if (string.isEmpty())
+        return JSValue::encode(jsEmptyString(vm));
+    return string[0] <= maxSingleCharacterString ? JSValue::encode(vm.smallStrings.singleCharacterString(string[0])) : EncodedJSValue {};
+}
+
+extern "C" EncodedJSValue JSC__JSString__adoptAndRemember(JSGlobalObject* globalObject, StringImpl* string)
+{
+    VM& vm = globalObject->vm();
+    if (string->length() < 2) [[unlikely]]
+        return JSC__JSString__adopt(globalObject, string);
+    JSString* result = jsNontrivialString(vm, String(adoptRef(*string)));
+    vm.lastCachedString.setWithoutWriteBarrier(result);
+    return JSValue::encode(result);
 }
 
 // Another holder has been charged for it, but now this heap keeps it alive, too.

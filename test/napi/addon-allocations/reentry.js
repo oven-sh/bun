@@ -13,6 +13,16 @@ async function collect() {
 }
 
 let seen = 0;
+function deleteFrom(list, add) {
+  const use = () => {
+    for (let i = 0; i < 20; i++) list[add]("again-" + i, "1");
+    seen += [...list].length === 21 ? 1 : 100;
+  };
+  list[add]("released", addon.createExternalStringThatCalls(unique(), use));
+  list[add]("kept", "1");
+  return () => list.delete("released");
+}
+
 const ways = {
   clearMarks() {
     const use = () => (performance.mark("again"), (seen += performance.getEntriesByType("mark").length));
@@ -29,6 +39,33 @@ const ways = {
     const use = () => (target.addEventListener("again", () => seen++), target.dispatchEvent(new Event("again")));
     target.addEventListener(addon.createExternalStringThatCalls(unique(), use), () => {}, controller);
     return () => controller.abort();
+  },
+  headers: () => deleteFrom(new Headers(), "append"),
+  searchParams: () => deleteFrom(new URLSearchParams(), "append"),
+  formData: () => deleteFrom(new FormData(), "append"),
+  cookieMap: () => deleteFrom(new Bun.CookieMap(), "set"),
+  url() {
+    const url = new URL("http://a/");
+    const use = () => (url.searchParams.append("again", "1"), (seen += url.search === "?new=1&again=1" ? 1 : 100));
+    url.searchParams.append("released", addon.createExternalStringThatCalls(unique(), use));
+    return () => (url.search = "?new=1");
+  },
+  // Each time, it leaves another string to release.
+  urlAgain() {
+    const url = new URL("http://a/");
+    let times = 0;
+    const change = () => {
+      url.href = addon.createExternalStringThatCalls("http://a/" + count++, () => times++ < 20 && use());
+      url.searchParams.append("again", "1");
+    };
+    const use = () => (change(), void object[unique()], Bun.gc(true));
+    change();
+    return () => {
+      const before = times;
+      void url.href;
+      seen += times - before > 2 ? 100 : times > before ? 1 : 0;
+      times = 20;
+    };
   },
   clone() {
     const [list, later, view] = [[], { buffer: null }, new Uint8Array(4)];

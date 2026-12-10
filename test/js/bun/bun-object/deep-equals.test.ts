@@ -88,6 +88,26 @@ describe.each([true, false])("Bun.deepEquals(a, b, strict: %p)", strict => {
     expect(cryptoKey(1)).not[matcher](cryptoKey(2));
   });
 
+  it.each([
+    ["a=1&a=2", "a=1&a=2", true],
+    ["a=1&b=2&a=3", "b=2&a=1&a=3", true],
+    ["a=1&a=2", "a=2&a=1", false],
+    ["a=1&a=1", "a=1&a=2", false],
+    ["a=1&a=1", "a=1&b=1", false],
+  ])("URLSearchParams with a repeated name: %s and %s", (a, b, expected) => {
+    expect(deepEquals(new URLSearchParams(a), new URLSearchParams(b))).toBe(expected);
+    expect(deepEquals(new URLSearchParams(b), new URLSearchParams(a))).toBe(expected);
+  });
+
+  it("Headers with several Set-Cookie fields", () => {
+    const cookies = (...values: string[]) =>
+      new Headers(values.map(value => ["set-cookie", value] as [string, string]));
+    expect(deepEquals(cookies("a=1", "b=2"), cookies("a=1", "b=2"))).toBe(true);
+    expect(deepEquals(cookies("a=1", "b=2"), cookies("a=1", "b=3"))).toBe(false);
+    expect(deepEquals(cookies("a=1", "b=2"), cookies("b=2", "a=1"))).toBe(false);
+    expect(deepEquals(cookies("a, b", "c"), cookies("a", "b, c"))).toBe(false);
+  });
+
   describe("global object", () => {
     let contexts: [vm.Context, vm.Context];
 

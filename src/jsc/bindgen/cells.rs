@@ -8,8 +8,8 @@ use super::{BufferSource, InvariantLifetime, JsHeap, JsLocal, JsWrapper, NotSend
 use crate::virtual_machine::VirtualMachine;
 use crate::{
     ErrorInstance, GetterSetter, JSArray, JSArrayBuffer, JSArrayBufferView, JSAtomString, JSBigInt,
-    JSCompiledObject, JSFinalObject, JSMap, JSObject, JSSet, JSString, JSType, JSValue,
-    JSWebAssemblyModule, JSWrapperObject, JsResult, Strong,
+    JSCompiledObject, JSFinalObject, JSMap, JSMapOrSetIterator, JSObject, JSSet, JSString, JSType,
+    JSValue, JSWebAssemblyModule, JSWrapperObject, JsResult, Strong,
 };
 
 /// A class of cells that are JS values.
@@ -62,7 +62,7 @@ macro_rules! inherits {
 
 inherits! {
     JSObject: JSFinalObject, JSArray, JSMap, JSSet, JSArrayBuffer, JSArrayBufferView, RegExpObject,
-        JSCompiledObject, ErrorInstance, JSWrapperObject, super::Callable;
+        JSCompiledObject, ErrorInstance, JSWrapperObject, JSMapOrSetIterator, super::Callable;
     JSString: JSAtomString;
     BufferSource: JSArrayBuffer, JSArrayBufferView;
     OrdinaryElements: JSFinalObject, JSArray;
@@ -195,6 +195,14 @@ impl<T> Clone for JsHidden<'_, T> {
 }
 impl<T> Copy for JsHidden<'_, T> {}
 
+impl<T> JsHidden<'_, T> {
+    /// The collector sees the cell up to here.
+    #[inline]
+    pub fn keep_alive(self) {
+        core::hint::black_box(self.0);
+    }
+}
+
 bun_opaque::opaque_handle! {
     struct WeakImpl;
 }
@@ -316,6 +324,34 @@ impl<'a, T> JsHidden<'a, Slots<T>> {
     pub fn set(self, heap: &JsHeap<'a>, index: u32, value: JsLocal<'a, T>) {
         // SAFETY: as in `count`.
         unsafe { JSC__JSCellButterfly__set(self.0, heap, index, value.0) };
+    }
+}
+
+/// As [`Slots`], for cells that are no JS values.
+pub struct HiddenSlots<T>(PhantomData<fn(T) -> T>);
+
+impl<'a> JsHeap<'a> {
+    pub fn try_create_hidden_slots<T: 'static>(
+        &self,
+        count: u32,
+    ) -> Option<JsHidden<'a, HiddenSlots<T>>> {
+        let slots = self.try_create_slots::<T>(count)?;
+        Some(JsHidden(slots.0, PhantomData, PhantomData))
+    }
+}
+
+impl<'a, T> JsHidden<'a, HiddenSlots<T>> {
+    #[inline]
+    pub fn get(self, index: u32) -> Option<JsHidden<'a, T>> {
+        // SAFETY: only `try_create_hidden_slots` makes one.
+        let cell = unsafe { JSC__JSCellButterfly__get(self.0, index) };
+        (!cell.is_empty()).then_some(JsHidden(cell, PhantomData, PhantomData))
+    }
+
+    /// Aborts if there is no such slot.
+    pub fn set(self, heap: &JsHeap<'a>, index: u32, cell: JsHidden<'a, T>) {
+        // SAFETY: as in `get`.
+        unsafe { JSC__JSCellButterfly__set(self.0, heap, index, cell.0) };
     }
 }
 

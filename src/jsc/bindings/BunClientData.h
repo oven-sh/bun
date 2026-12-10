@@ -64,7 +64,9 @@ class DOMWrapperWorld;
 // #include "WebCoreJSBuiltins.h"
 // #include "WorkerThreadType.h"
 #include <wtf/AbstractRefCountedAndCanMakeWeakPtr.h>
+#include <wtf/Box.h>
 #include <wtf/Function.h>
+#include <wtf/HashCountedSet.h>
 #include <wtf/HashSet.h>
 #include <wtf/NeverDestroyed.h>
 #include <wtf/RefPtr.h>
@@ -277,6 +279,9 @@ public:
     // this thread and JSC forbids execution. Either way no script may be entered on this VM.
     ALWAYS_INLINE bool isStoppingOrStopped(const JSC::VM& vm) const { return !scriptAllowed() || vm.executionForbidden(); }
     Bun::JSCTaskScheduler deferredWorkTimer;
+
+    // Of the external strings of addons that are alive. The last of them can outlive this.
+    const Box<HashCountedSet<const void*>> charactersOfAddons { Box<HashCountedSet<const void*>>::create() };
 
     // One slot per string of the executable's module-info string table,
     // filled on first use so each name is atomized once however many chunks

@@ -28,18 +28,6 @@ unsafe impl Send for SharedString {}
 // SAFETY: as above.
 unsafe impl Sync for SharedString {}
 
-unsafe extern "C" {
-    safe fn WTFStringImpl__tryShare(this: &WTFStringImplStruct) -> Option<SharedString>;
-}
-
-impl SharedString {
-    /// `None` if there is no memory for a copy.
-    #[inline]
-    pub fn try_new(string: &WTFStringImplStruct) -> Option<Self> {
-        WTFStringImpl__tryShare(string)
-    }
-}
-
 impl core::ops::Deref for SharedString {
     type Target = WTFStringImplStruct;
     #[inline]

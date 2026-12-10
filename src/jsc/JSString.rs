@@ -336,6 +336,14 @@ unsafe extern "C" {
         string: JsLocal<'_, JSString>,
         heap: &'h JsHeap<'_>,
     ) -> Option<&'h WTFStringImplStruct>;
+    safe fn WTFStringImpl__belongsToThreadOf(
+        string: &WTFStringImplStruct,
+        heap: &JsHeap<'_>,
+    ) -> bool;
+    safe fn WTFStringImpl__tryShare(
+        string: &WTFStringImplStruct,
+        heap: &JsHeap<'_>,
+    ) -> Option<SharedString>;
     safe fn JSC__JSString__isEmpty(string: JsLocal<'_, JSString>) -> bool;
     safe fn JSC__JSString__addressOfAtom(string: JsLocal<'_, JSAtomString>) -> usize;
     safe fn JSC__JSValue__callStringConstructor<'a>(
@@ -477,6 +485,18 @@ impl<'a> JsHeap<'a> {
         self.empty_is_throw(|| unsafe {
             JSC__JSString__createByCopying(self, start, length, text.is_8bit)
         })
+    }
+
+    /// It takes a copy to share it with another thread.
+    #[inline]
+    pub fn is_bound_to_thread(&self, string: &WTFStringImplStruct) -> bool {
+        WTFStringImpl__belongsToThreadOf(string, self)
+    }
+
+    /// `None` if there is no memory for a copy.
+    #[inline]
+    pub fn try_share_string(&self, string: &WTFStringImplStruct) -> Option<SharedString> {
+        WTFStringImpl__tryShare(string, self)
     }
 
     #[inline]

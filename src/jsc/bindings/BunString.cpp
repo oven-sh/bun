@@ -363,11 +363,9 @@ RefPtr<WTF::StringImpl> tryCopyCharacters(std::span<const uint8_t> bytes, bool i
     return is8Bit ? tryCopyCharacters<Latin1Character>(bytes) : tryCopyCharacters<char16_t>(bytes);
 }
 
-static bool belongsToItsThread(const WTF::StringImpl& impl) { return impl.isAtom() || impl.isSymbol() || impl.isSubString(); }
-
 Ref<WTF::StringImpl> makeThreadShareable(WTF::StringImpl& impl)
 {
-    if (belongsToItsThread(impl))
+    if (impl.isAtom() || impl.isSymbol() || impl.isSubString())
         return threadShareableCopy(impl);
     if (!impl.isStatic()) {
         impl.hash();
@@ -967,16 +965,21 @@ extern "C" [[ZIG_EXPORT(nothrow)]] void Bun__WTFStringImpl__ensureHash(WTF::Stri
 
 extern "C" uint32_t WTFStringImpl__hash(const WTF::StringImpl& string) { return string.hash(); }
 
-extern "C" bool WTFStringImpl__belongsToItsThread(const WTF::StringImpl& string) { return Bun::belongsToItsThread(string); }
+static std::span<const uint8_t> bytesOf(const WTF::StringImpl& string) { return string.is8Bit() ? asBytes(string.span8()) : asBytes(string.span16()); }
 
-extern "C" WTF::StringImpl* WTFStringImpl__tryShare(WTF::StringImpl& string)
+// The finalizer of an addon runs on the thread of its environment.
+extern "C" bool WTFStringImpl__belongsToThreadOf(const WTF::StringImpl& string, JSC::JSGlobalObject* globalObject)
+{
+    return !WTFStringImpl__isThreadIsolated(&string) || (string.isExternal() && WebCore::clientData(globalObject->vm())->charactersOfAddons->contains(bytesOf(string).data()));
+}
+
+extern "C" WTF::StringImpl* WTFStringImpl__tryShare(WTF::StringImpl& string, JSC::JSGlobalObject* globalObject)
 {
     // A shorter one is likely to become a name, which what is shared cannot do in place.
     constexpr size_t minBytesToShare = 256;
-    auto bytes = string.is8Bit() ? asBytes(string.span8()) : asBytes(string.span16());
-    if (bytes.size() >= minBytesToShare && !Bun::belongsToItsThread(string))
+    if (bytesOf(string).size() >= minBytesToShare && !WTFStringImpl__belongsToThreadOf(string, globalObject))
         return &Bun::makeThreadShareable(string).leakRef();
-    RefPtr copy = Bun::tryCopyCharacters(bytes, string.is8Bit());
+    RefPtr copy = Bun::tryCopyCharacters(bytesOf(string), string.is8Bit());
     return copy ? &Bun::makeThreadShareable(*copy).leakRef() : nullptr;
 }
 

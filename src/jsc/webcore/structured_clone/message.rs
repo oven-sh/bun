@@ -228,7 +228,9 @@ fn write_quickly<'a>(
     if let Kind::String(string) = value {
         let characters = string.resolve(heap)?;
         if characters.byte_length() >= LONG_STRING {
-            let shared = SharedString::try_new(&characters).ok_or(Failure::OutOfMemory)?;
+            let shared = heap
+                .try_share_string(&characters)
+                .ok_or(Failure::OutOfMemory)?;
             attachments.push(Attachment::String(shared));
             few[0] = tag::ATTACHED_TEXT;
             return Ok(true);

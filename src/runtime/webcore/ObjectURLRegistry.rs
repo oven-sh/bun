@@ -44,7 +44,10 @@ impl Entry {
     pub(crate) fn init(blob: &Blob) -> Box<Entry> {
         let blob = blob.dupe();
         blob.global_this.set(None);
-        blob.name.with_mut(|name| name.make_thread_shareable());
+        blob.name.with_mut(|name| {
+            *name = name.thread_isolated_copy();
+            name.make_thread_shareable();
+        });
         Box::new(Entry { blob })
     }
 }

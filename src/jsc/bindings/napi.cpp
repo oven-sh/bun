@@ -1468,8 +1468,11 @@ static napi_status createExternalString(napi_env env, Char* str, size_t length, 
         NAPI_RETURN_SUCCESS(env);
     }
 
-    Ref<WTF::ExternalStringImpl> impl = WTF::ExternalStringImpl::create({ reinterpret_cast<const ExternalChar*>(str), static_cast<unsigned int>(length) }, finalize_hint, [finalize_callback, env](void* hint, void* str, unsigned) {
+    auto charactersOfAddons = WebCore::clientData(env->vm())->charactersOfAddons;
+    charactersOfAddons->add(str);
+    Ref<WTF::ExternalStringImpl> impl = WTF::ExternalStringImpl::create({ reinterpret_cast<const ExternalChar*>(str), static_cast<unsigned int>(length) }, finalize_hint, [finalize_callback, env, charactersOfAddons](void* hint, void* str, unsigned) {
         NAPI_LOG("external string finalizer");
+        charactersOfAddons->remove(str);
         env->doFinalizer(finalize_callback, str, hint);
     });
 

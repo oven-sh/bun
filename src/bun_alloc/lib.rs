@@ -636,11 +636,6 @@ impl WTFStringImplStruct {
     pub fn hash(&self) -> u32 {
         WTFStringImpl__hash(self)
     }
-    /// It takes a copy to share it with another thread.
-    #[inline]
-    pub fn belongs_to_its_thread(&self) -> bool {
-        WTFStringImpl__belongsToItsThread(self)
-    }
 }
 
 unsafe extern "C" {
@@ -657,7 +652,6 @@ unsafe extern "C" {
     safe fn WTFStringImpl__isThreadShareable(this: &WTFStringImplStruct) -> bool;
     safe fn Bun__WTFStringImpl__ensureHash(this: &WTFStringImplStruct);
     safe fn WTFStringImpl__hash(this: &WTFStringImplStruct) -> u32;
-    safe fn WTFStringImpl__belongsToItsThread(this: &WTFStringImplStruct) -> bool;
 }
 
 // ──────────────────────────────────────────────────────────────────────────

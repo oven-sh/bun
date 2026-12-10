@@ -135,5 +135,25 @@ describe.skipIf(isWindows || !compiler)("a native addon's allocations", () => {
         0,
       );
     }, 120_000);
+
+    test("a message does not keep an external string", async () => {
+      const result = await run("messages.js", [], { ...env, ADDON: addon });
+      expect(result).toEqual({ stdout: expect.any(String), stderr: "", exitCode: 0, signalCode: null });
+      const report = JSON.parse(result.stdout.split("\n")[0]);
+      expect(report.intact).toBe(200);
+      expect(report.blocksOnLoan).toBeLessThan(10);
+      // Copies take 100.
+      expect(report.grownMiB).toBeLessThan(50);
+    });
+
+    test("another thread does not get an external string", async () => {
+      const result = await run("threads.js", [], { ...env, ADDON: addon });
+      expect({ ...result, stdout: result.stdout.replace(/^released by .*\n/gm, "") }).toEqual({
+        stdout: "in the worker true,true,true\nin the parent true,true,true,true true\n",
+        stderr: "",
+        exitCode: 0,
+        signalCode: null,
+      });
+    });
   });
 });

@@ -46,9 +46,9 @@ typedef uint64x2x4_t __n128x4;
     typedef name##x##n##_t __##Name##x##n##_t;     \
     typedef name##x##twice##_t __##Name##x##twice##_t;
 __bun_cc_both_of_gcc(Int8, int8, 8, 16) __bun_cc_both_of_gcc(Int16, int16, 4, 8) __bun_cc_both_of_gcc(Int32, int32, 2, 4) __bun_cc_both_of_gcc(Int64, int64, 1, 2)
-__bun_cc_both_of_gcc(Uint8, uint8, 8, 16) __bun_cc_both_of_gcc(Uint16, uint16, 4, 8) __bun_cc_both_of_gcc(Uint32, uint32, 2, 4) __bun_cc_both_of_gcc(Uint64, uint64, 1, 2)
-__bun_cc_both_of_gcc(Poly8, poly8, 8, 16) __bun_cc_both_of_gcc(Poly16, poly16, 4, 8) __bun_cc_both_of_gcc(Poly64, poly64, 1, 2)
-__bun_cc_both_of_gcc(Float16, float16, 4, 8) __bun_cc_both_of_gcc(Bfloat16, bfloat16, 4, 8) __bun_cc_of_gcc(Float32, float32, 2) __bun_cc_of_gcc(Float64, float64, 1)
+    __bun_cc_both_of_gcc(Uint8, uint8, 8, 16) __bun_cc_both_of_gcc(Uint16, uint16, 4, 8) __bun_cc_both_of_gcc(Uint32, uint32, 2, 4) __bun_cc_both_of_gcc(Uint64, uint64, 1, 2)
+        __bun_cc_both_of_gcc(Poly8, poly8, 8, 16) __bun_cc_both_of_gcc(Poly16, poly16, 4, 8) __bun_cc_both_of_gcc(Poly64, poly64, 1, 2)
+            __bun_cc_both_of_gcc(Float16, float16, 4, 8) __bun_cc_both_of_gcc(Bfloat16, bfloat16, 4, 8) __bun_cc_of_gcc(Float32, float32, 2) __bun_cc_of_gcc(Float64, float64, 1)
 #endif
 
-typedef int __bun_cc_end_of_neon;
+                typedef int __bun_cc_end_of_neon;

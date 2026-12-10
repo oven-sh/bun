@@ -14,14 +14,16 @@ use crate::options::{self, Opt};
 use crate::page::Page;
 use crate::shard::Shard;
 use crate::spares::Spares;
-use crate::{arena, map, os, sample, scavenger, slab, stats, sweep};
+use crate::{arena, map, orphans, os, sample, scavenger, slab, stats, sweep};
 
 #[repr(C)]
 pub(crate) struct Thread {
     /// Of the main heap.
     pub(crate) main: Shard,
-    /// From 1.
+    /// From 1. New for each thread, which would otherwise take the orphans of the record's last one for its own.
     pub(crate) number: AtomicU32,
+    /// From 1. For locks: `number` wraps around, so two live threads can share it.
+    pub(crate) record_number: AtomicU32,
     pub(crate) park: AtomicU32,
     pub(crate) spares: Spares,
     /// For single slices and for runs of them, so that the two take new memory in different places.
@@ -56,7 +58,7 @@ impl Pooled for Thread {
     }
 
     fn init(&self, number: u32) {
-        self.number.set(number);
+        self.record_number.set(number);
     }
 }
 
@@ -70,11 +72,12 @@ static INIT_LOCK: Lock = Lock::new();
 
 pub(crate) fn init_process() {
     static IS_DONE: AtomicBool = AtomicBool::new(false);
+    static CAN_ALLOCATE: AtomicBool = AtomicBool::new(false);
     if IS_DONE.load(Acquire) {
         return;
     }
     let guard = INIT_LOCK.lock();
-    if IS_DONE.get() {
+    if CAN_ALLOCATE.get() {
         return;
     }
     os::init();
@@ -87,6 +90,10 @@ pub(crate) fn init_process() {
     }
     map::init();
     arena::reserve_at_start();
+    CAN_ALLOCATE.set(true);
+    // A preloaded library may allocate for this.
+    #[cfg(unix)]
+    os::create_exit_key();
     IS_DONE.store(true, Release);
     drop(guard);
     // The C library may allocate for this.
@@ -117,9 +124,11 @@ impl Thread {
     fn start() -> Option<&'static Thread> {
         init_process();
         if os::tls::get().is_started() {
+            os::call_at_thread_exit(os::tls::get());
             return Some(os::tls::get());
         }
         let thread = THREADS.take()?;
+        thread.number.set(orphans::new_thread_number());
         thread.attach(&thread.main, &MAIN);
         os::tls::set(thread);
         os::call_at_thread_exit(thread);
@@ -240,7 +249,7 @@ impl Thread {
 mod fork {
     use super::*;
     use crate::shard::SHARDS;
-    use crate::{bitmap, heap, meta, orphans, profile};
+    use crate::{bitmap, heap, meta, profile};
 
     /// Once these are held, no record is added.
     static OUTER: [&Lock; 4] = [&INIT_LOCK, &THREADS.lock, &HEAPS.lock, &SHARDS.lock];

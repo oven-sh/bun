@@ -2,7 +2,17 @@
 // It is built with the system's C++ compiler against the headers in src/runtime/napi, without node-gyp.
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { rmSync } from "fs";
-import { bunEnv, bunExe, isASAN, isLinux, isMacOS, isWindows, strictSystemAllocatorEnv, tempDir } from "harness";
+import {
+  bunEnv,
+  bunExe,
+  isASAN,
+  isDebug,
+  isLinux,
+  isMacOS,
+  isWindows,
+  strictSystemAllocatorEnv,
+  tempDir,
+} from "harness";
 import { join, resolve } from "path";
 
 const compiler = process.env.CXX || Bun.which("c++") || Bun.which("clang++") || Bun.which("g++");
@@ -135,5 +145,52 @@ describe.skipIf(isWindows || !compiler)("a native addon's allocations", () => {
         0,
       );
     }, 120_000);
+
+    test.concurrent("a message does not keep an external string", async () => {
+      const result = await run("messages.js", [], { ...env, ADDON: addon });
+      expect(result).toEqual({ stdout: expect.any(String), stderr: "", exitCode: 0, signalCode: null });
+      const report = JSON.parse(result.stdout.split("\n")[0]);
+      expect(report.intact).toBe(1000);
+      expect(report.blocksOnLoan).toBeLessThan(10);
+      // Copies take 100.
+      expect(report.grownMiB).toBeLessThan(isASAN || isDebug ? 70 : 50);
+    });
+
+    test.concurrent.each(["workerData", "argv", "env", "message", "url", "error", "cleanup"])(
+      "another thread gets a copy of an external string: %s",
+      async way => {
+        const result = await run("threads.js", [way], { ...env, ADDON: addon });
+        expect(result).toEqual({ stdout: expect.any(String), stderr: "", exitCode: 0, signalCode: null });
+        const report = JSON.parse(result.stdout.replace(/^released by .*\n/gm, ""));
+        expect(report.intact).toBe(20);
+        expect(report.onLoan).toBeLessThan(10);
+      },
+    );
+
+    test.concurrent("reading a message does not run the finalizer of an external string", async () => {
+      const result = await run("names.js", [], { ...env, ADDON: addon });
+      expect(result).toEqual({ stdout: expect.any(String), stderr: "", exitCode: 0, signalCode: null });
+      expect(JSON.parse(result.stdout.split("\n")[0])).toEqual({ interrupted: 0, kept: 0 });
+    });
+
+    test.concurrent.each(["clearMarks", "clearMeasures", "abort", "clone"])(
+      "the finalizer of an external string can use what has released it: %s",
+      async way => {
+        const result = await run("reentry.js", [way], { ...env, ADDON: addon });
+        expect(result).toEqual({ stdout: expect.any(String), stderr: "", exitCode: 0, signalCode: null });
+        expect(result.stdout.split("\n")[0]).toBe("3");
+      },
+    );
+
+    // AddressSanitizer sees the allocations of the engine if Malloc is set.
+    test.skipIf(!isASAN)("the environment is there for the last finalizer of an external string", async () => {
+      const result = await run("last-name.js", [], { ...env, ADDON: addon, Malloc: "1" });
+      expect(result).toEqual({
+        stdout: expect.stringMatching(/^exit 0 0$/m),
+        stderr: "",
+        exitCode: 0,
+        signalCode: null,
+      });
+    });
   });
 });

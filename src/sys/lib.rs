@@ -61,7 +61,7 @@ impl core::fmt::Display for SystemError {
     /// Emits the colorless variant
     /// (`<r>/<red>/<d>/<b>` markup collapsed to nothing) so
     /// `Display` stays side-effect-free. The colored path is handled by
-    /// `bun_core::Output::pretty*` at the call site that prints the error.
+    /// `bun_core::pretty*!` at the call site that prints the error.
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         self.fmt_with_path(&self.path, f)
     }
@@ -3993,6 +3993,42 @@ pub fn self_process_peak_memory_usage() -> Option<usize> {
     Some(peak)
 }
 
+/// The microseconds that the calling thread has spent on a CPU: in user mode, and in the kernel.
+pub fn thread_cpu_usage() -> Option<[u64; 2]> {
+    #[cfg(windows)]
+    let usage = {
+        let usage = windows::process_info::thread_cpu_usage().ok()?;
+        [usage.user, usage.system]
+    };
+    #[cfg(target_os = "macos")]
+    let usage = {
+        let mut info = core::mem::MaybeUninit::<libc::thread_basic_info>::uninit();
+        let mut count = libc::THREAD_BASIC_INFO_COUNT;
+        // SAFETY: `info` has room for `count` integers, all of which a call that succeeds writes.
+        let info = unsafe {
+            let thread = libc::pthread_mach_thread_np(libc::pthread_self());
+            let flavor = libc::THREAD_BASIC_INFO as _;
+            if libc::thread_info(thread, flavor, info.as_mut_ptr().cast(), &raw mut count) != 0 {
+                return None;
+            }
+            info.assume_init()
+        };
+        [info.user_time, info.system_time]
+            .map(|it| it.seconds as u64 * 1_000_000 + it.microseconds as u64)
+    };
+    #[cfg(all(unix, not(target_os = "macos")))]
+    let usage = {
+        // Not in `libc` for every target. It is the same on Linux and FreeBSD.
+        const RUSAGE_THREAD: core::ffi::c_int = 1;
+        let mut usage: libc::rusage = bun_core::ffi::zeroed();
+        if c::getrusage(RUSAGE_THREAD, &mut usage) != 0 {
+            return None;
+        }
+        [usage.ru_utime, usage.ru_stime].map(|it| it.tv_sec as u64 * 1_000_000 + it.tv_usec as u64)
+    };
+    Some(usage)
+}
+
 /// `bun.sys.PosixStat` — uv-shaped stat struct.
 /// Re-exported here so dependents (`node_fs.rs`, `Stat.rs`) can spell
 /// `bun_sys::PosixStat`.
@@ -4849,7 +4885,7 @@ pub mod macho {
     pub struct segment_command_64 {
         pub cmd: u32,
         pub cmdsize: u32,
-        pub(crate) segname: [u8; 16],
+        pub segname: [u8; 16],
         pub vmaddr: u64,
         pub vmsize: u64,
         pub fileoff: u64,

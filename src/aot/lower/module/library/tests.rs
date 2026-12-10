@@ -138,6 +138,7 @@ fn lower_library_file_for(
         reparses_function_sources: false,
         removable: Default::default(),
         minifies_identifiers: false,
+        minifies_whitespace: false,
         obfuscates: false,
         counts_executions: false,
         runs_tests: false,

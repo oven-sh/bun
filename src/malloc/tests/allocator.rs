@@ -378,6 +378,15 @@ mod blocks_freed_for_a_waiting_thread_can_be_reused {
 
     #[test]
     #[cfg(not(miri))]
+    fn if_it_swept_itself_first() {
+        check(true, 100, |is_done| {
+            mi_on_thread_idle();
+            spin(is_done);
+        });
+    }
+
+    #[test]
+    #[cfg(not(miri))]
     fn if_it_never_needs_another_page() {
         check(true, 0, |is_done| {
             while !is_done() {
@@ -436,6 +445,28 @@ fn an_exclusive_arena_is_all_that_its_heap_gets_and_nobody_elses() {
         assert!(!range.contains(&other.addr()));
         free(other);
     }
+}
+
+#[test]
+fn an_allocation_that_fails_is_tried_again_after_a_collection() {
+    let (arena, _) = exclusive_arena(64 * KIB);
+    with_heap(Some(arena), |heap| {
+        // Its page stays current, and has the only slice.
+        free(mi_heap_malloc(heap, 8));
+        assert!(!mi_heap_malloc(heap, 1000).is_null());
+    });
+}
+
+#[test]
+fn one_large_block_of_a_slab_is_reused_after_another_thread_freed_it() {
+    with_heap(None, |heap| {
+        let allocate = |_| mi_heap_malloc(heap, 16_000);
+        let blocks: Vec<_> = (0..64).map(allocate).collect();
+        let freed: Vec<_> = (blocks.iter().step_by(4).copied().map(AtomicPtr::new)).collect();
+        thread::scope(|scope| _ = scope.spawn(|| freed.iter().for_each(|p| free(p.load(Relaxed)))));
+        let was_freed = |p: &*mut c_void| freed.iter().any(|it| it.load(Relaxed) == *p);
+        assert!((0..16).map(allocate).filter(was_freed).count() > 8);
+    });
 }
 
 #[test]
@@ -873,6 +904,23 @@ mod system {
         blocks.iter().copied().for_each(free);
         assert_eq!(count_resident(&blocks), blocks.len());
         blocks
+    }
+
+    #[test]
+    #[cfg(all(target_os = "linux", target_arch = "x86_64", not(bun_debug)))]
+    fn an_untouched_buffer_of_16_kib_is_not_resident() {
+        let (size, mut arena) = (64 * MIB, None);
+        let flags = libc::MAP_PRIVATE | libc::MAP_ANON;
+        // SAFETY: the mapping is new, and is never unmapped.
+        unsafe {
+            let start = libc::mmap(ptr::null_mut(), size, libc::PROT_NONE, flags, -1, 0);
+            libc::madvise(start, size, libc::MADV_NOHUGEPAGE);
+            mi_manage_os_memory_ex(start, size, false, false, true, -1, true, &mut arena);
+        }
+        with_heap(Some(arena.unwrap()), |heap| {
+            let blocks: Vec<_> = (0..1000).map(|_| mi_heap_malloc(heap, 16_000)).collect();
+            assert_eq!(count_resident(&blocks), 0);
+        });
     }
 
     #[test]

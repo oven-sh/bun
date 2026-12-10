@@ -404,11 +404,13 @@ impl<'p, 's> Checker<'p, 's> {
     /// tsc caches a `return` statement's expression without its parentheses, so the walk checks it again. It caches an
     /// initializer with its parentheses.
     fn is_return_checked_again(&self, file: FileId, e: ExprId) -> bool {
-        is_parenthesized(self.hir(file), e)
-            && matches!(
-                self.bound(file).parent_of_expr(e),
-                crate::bind::Parent::Stmt(_)
-            )
+        matches!(
+            self.bound(file).parent_of_expr(e),
+            crate::bind::Parent::Stmt(_)
+        ) && (is_parenthesized(self.hir(file), e)
+            || !self.context_checking.is_empty()
+                && (self.get_containing_function(file, e))
+                    .is_some_and(|func| self.infers_return_type_with_check_mode(file, func)))
     }
 
     /// Removes the `cached_in_cycles` of `file` whose frames began after `serial`. They're the last ones, because frames nest.
@@ -600,10 +602,21 @@ impl<'p, 's> Checker<'p, 's> {
         }
         if self.is_flow_loop_or_exhaustive_state_in_progress() {
             cold_path();
+            if !is_uncached
+                && !self.flow_loop_checks.is_empty()
+                && let Some(ty) = self.type_of_flow_loop_check(file, e)
+            {
+                return ty;
+            }
+            let before = (self.work, self.interruptions());
             if let Some(ty) = self.recheck_in_flow_loop(file, e, is_rechecked) {
+                if !is_uncached && !self.flow_loop_checks.is_empty() {
+                    self.note_type_in_flow_loop(file, e, ty, before);
+                }
                 return ty;
             }
         }
+        let before = (self.work, self.interruptions());
         let hir = self.hir(file);
         let kind = hir.checked_kind(e);
         match kind {
@@ -659,6 +672,9 @@ impl<'p, 's> Checker<'p, 's> {
                 if let Err(open) = left {
                     cold_path();
                     if !is_uncached {
+                        if !self.flow_loop_checks.is_empty() {
+                            self.note_type_in_flow_loop(file, e, ty, before);
+                        }
                         if !self.is_left_with_errors() {
                             self.note_cached_in_cycle(file, e, ty);
                         }
@@ -4722,6 +4738,9 @@ impl<'p, 's> Checker<'p, 's> {
         // `links.flags |= NodeCheckFlagsContextChecked`, before anything else is read. The entry has
         // `getContextualSignature` until the signature for `assignContextualParameterTypes` exists.
         let checking = (self.context_checking).push(file, func, (contextual_signature, false));
+        self.context_checking.checks[checking].has_check_mode =
+            !(check_mode - CheckMode::SKIP_GENERIC_FUNCTIONS).is_empty()
+                || self.is_checking_argument(file, e);
         let (hir, bound) = (self.hir(file), self.bound(file));
         let f = &hir[func];
         // `getSignaturesOfType(getTypeOfSymbol(..))`. `resolveAnonymousTypeMembers` starts with

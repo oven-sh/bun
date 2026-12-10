@@ -1789,7 +1789,7 @@ impl<'s> File<'s> {
     }
 
     /// Returns the key of a member, property, binding element or enum member, and its syntactic form.
-    pub(crate) fn key_of(&self, row: Node) -> (PropKey, NameKind) {
+    pub fn key_of(&self, row: Node) -> (PropKey, NameKind) {
         match self.data(row) {
             NodeData::Member(m) => {
                 let flags = self[m].flags;

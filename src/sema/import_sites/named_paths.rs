@@ -117,6 +117,26 @@ pub(super) fn collect_candidates(
     }
 }
 
+/// `const file = path.join(import.meta.dirname, "a.txt")`, `{ file: path.join(import.meta.dirname, "a.txt") }`: not what `collect_candidates` takes.
+pub(super) fn is_path_kept_for_later(inputs: &ScanInputs<'_, '_>, e: ExprId) -> bool {
+    let &ScanInputs { hir, bound, .. } = inputs;
+    let ExprKind::Call(call) = hir[e].kind else {
+        return false;
+    };
+    let is_kept = match bound.parent_of_expr(e) {
+        Parent::Expr(above) => {
+            matches!(hir[above].kind, ExprKind::Object(_) | ExprKind::Array(_))
+        }
+        // `exported_paths.rs` follows what is exported.
+        Parent::VarInit(_) => !is_handed_on(inputs, e),
+        Parent::None => false,
+        _ => true,
+    };
+    is_kept
+        && is_path_function(inputs, skip_to_called(hir, hir[call].callee))
+        && leads_to_own_folder(inputs, e, LONGEST_CHAIN)
+}
+
 fn is_own_path_name(name: Atom) -> bool {
     matches!(
         name,

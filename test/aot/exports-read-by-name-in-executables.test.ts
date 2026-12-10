@@ -22,6 +22,11 @@ export const ${form}UsedQ1 = wrap(() => "${form}UsedTextQ2");`,
 export const ${form}UsedQ1 = wrap(function (this: object) {
   return "${form}UsedTextQ2" + Object.keys(this).length;
 });`,
+  wrappedByFunctionReadingThis: (form: string) => `const wrap = (made: Function) =>
+  function (this: any, ...list: any[]) { return made.apply(this, list); };
+export const ${form}UsedQ1 = wrap(function (this: object) {
+  return "${form}UsedTextQ2" + Object.keys(this).length;
+});`,
   readingThis: (form: string) => `export function ${form}UsedQ1(this: object): string {
   return "${form}UsedTextQ2" + Object.keys(this).length;
 }`,
@@ -101,16 +106,6 @@ const boundByName: Record<string, Form> = {
   awaitedIfTrue: { statements: `const names = true ? await import(MODULE) : null; show(names!.USED());` },
   memberOfAwaited: { statements: `show((await import(MODULE)).USED());` },
   calledAsMethod: { statements: `const names = await import(MODULE); show(names["USED"].call(null));` },
-  // Nobody knows what the function that `wrap` gives back does with its `this`. A bundle calls it without one.
-  madeByCall: {
-    top: `import * as madeByCallNames from MODULE;`,
-    files: { "madeByCall.ts": moduleNamed("madeByCall", "wrapped") },
-    statements: `show(madeByCallNames.USED());`,
-  },
-  madeByCallAndAwaited: {
-    files: { "madeByCallAndAwaited.ts": moduleNamed("madeByCallAndAwaited", "wrapped") },
-    statements: `const names = await import(MODULE); show(names.USED());`,
-  },
 };
 
 const readByName: Record<string, Form> = {
@@ -151,8 +146,17 @@ const readByName: Record<string, Form> = {
   loadedByCallbackOfCatch: {
     statements: `const names = await Promise.reject(1).catch(() => import(MODULE)); show(names.USED());`,
   },
+  loadedAfterPromiseInVariable: {
+    statements: `const ready = Promise.resolve(); await ready; const names = await ready.then(() => import(MODULE)); show(names.USED());`,
+  },
+  callbackNotThereYet: {
+    statements: `const promise: any = import(MODULE).then(callback); var callback: any = () => 1; show((await promise).USED());`,
+  },
+  callbackThereAlready: {
+    statements: `const callback = (names: any) => show(names.USED()); await import(MODULE).then(callback);`,
+  },
   loadedAfterNewPromise: {
-    statements: `const ready = new Promise(resolve => resolve(1)); ready.then(() => import(MODULE)).then(names => show(names.USED())); await ready;`,
+    statements: `const ready = new Promise(resolve => resolve(1)); await ready.then(() => import(MODULE)).then(names => show(names.USED()));`,
   },
   listOfAll: { statements: `const list = await Promise.all([1, import(MODULE)]); show(list[1].USED(), list.length);` },
   listOfAllInThen: { statements: `await Promise.all([import(MODULE)]).then(list => show(list[0].USED()));` },
@@ -178,8 +182,6 @@ const readByName: Record<string, Form> = {
     top: `import * as awaitedStarNames from MODULE;`,
     statements: `const names = await awaitedStarNames; show(names.USED());`,
   },
-  readOffRest: { statements: `const { other, ...others } = await import(MODULE); show(other, others.USED());` },
-  readOffRestInThen: { statements: `await import(MODULE).then(({ ...others }) => show(others.USED()));` },
   starOfLoaded: {
     files: { "starOfLoadedBetween.ts": `export * as names from MODULE;` },
     statements: `const between = await import("./starOfLoadedBetween"); show(between.names.USED());`,
@@ -336,6 +338,52 @@ const outOfSight: Record<string, Form> = {
   readsThisInWrappedFunction: {
     files: { "readsThisInWrappedFunction.ts": moduleNamed("readsThisInWrappedFunction", "wrappedReadingThis") },
     statements: `const names = await import(MODULE); show(Object.keys(names).length, names.USED());`,
+  },
+  // Nobody knows what the function that `wrap` gives back does with its `this`.
+  madeByCall: {
+    top: `import * as madeByCallNames from MODULE;`,
+    files: { "madeByCall.ts": moduleNamed("madeByCall", "wrapped") },
+    statements: `show(madeByCallNames.USED());`,
+  },
+  madeByCallAndAwaited: {
+    files: { "madeByCallAndAwaited.ts": moduleNamed("madeByCallAndAwaited", "wrapped") },
+    statements: `const names = await import(MODULE); show(names.USED());`,
+  },
+  starReadsThisInWrapper: {
+    top: `import * as starReadsThisInWrapperNames from MODULE;`,
+    files: { "starReadsThisInWrapper.ts": moduleNamed("starReadsThisInWrapper", "wrappedByFunctionReadingThis") },
+    statements: `show(starReadsThisInWrapperNames.USED());`,
+  },
+  awaitedReadsThisInWrapper: {
+    files: { "awaitedReadsThisInWrapper.ts": moduleNamed("awaitedReadsThisInWrapper", "wrappedByFunctionReadingThis") },
+    statements: `show((await import(MODULE)).USED());`,
+  },
+  // The object that is left over has the methods of every object.
+  readOffRest: { statements: `const { other, ...others } = await import(MODULE); show(other, others.USED());` },
+  readOffRestInThen: { statements: `await import(MODULE).then(({ ...others }) => show(others.USED()));` },
+  methodOfRest: {
+    statements: `const { USED, ...others } = await import(MODULE); show(USED(), others.hasOwnProperty("FORMUnusedQ3"));`,
+  },
+  methodOfRestOfStar: {
+    top: `import * as methodOfRestOfStarNames from MODULE;`,
+    statements: `const { USED, ...others } = methodOfRestOfStarNames; show(USED(), others.hasOwnProperty("FORMUnusedQ3"));`,
+  },
+  listAsThis: {
+    statements: `const list: any = await Promise.all([function (this: any) { return this[1].USED(); }, import(MODULE)]); show(list[0]());`,
+  },
+  promiseWithOwnThen: {
+    statements: `const promise: any = Promise.resolve(); promise.then = async (load: any) => show((await load()).USED()); await promise.then(() => import(MODULE));`,
+  },
+  promiseWithOwnThenGivenBack: {
+    statements: `const promise: any = Promise.resolve(); promise.then = async (load: any) => show((await load()).USED()); const same = Promise.resolve(promise); await same.then(() => import(MODULE));`,
+  },
+  // Both modules export the function, and only the object of the first one goes out of sight.
+  handedOnByOtherModule: {
+    files: {
+      "handedOnByOtherModule.ts": moduleNamed("handedOnByOtherModule", "wrapped"),
+      "handedOnByOtherModuleBetween.ts": `export { USED } from MODULE;`,
+    },
+    statements: `const names = await import(MODULE); show(Object.keys(names).length, names.USED(), (await import("./handedOnByOtherModuleBetween")).USED());`,
   },
   exportedOn: {
     files: { "exportedOnBetween.ts": `export const names = await import(MODULE);` },

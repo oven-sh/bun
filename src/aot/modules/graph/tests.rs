@@ -72,6 +72,8 @@ fn source_text_file(file: FileId) -> FileRow {
         owners_behind_import_calls: Vec::new(),
         holders: Vec::new(),
         holders_by_call: OnceLock::new(),
+        names_of_dynamic_stars: OnceLock::new(),
+        requests_by_target: OnceLock::new(),
         answer_members: Vec::new(),
         names_read_on_answers: Vec::new(),
         exports: Vec::new(),

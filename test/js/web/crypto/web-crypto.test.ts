@@ -1,7 +1,13 @@
 import { spawnSync } from "bun";
 import { describe, expect, it } from "bun:test";
 import { bunEnv, bunExe } from "harness";
-import { createCipheriv, createSecretKey, KeyObject, type webcrypto } from "node:crypto";
+import {
+  createCipheriv,
+  createSecretKey,
+  KeyObject,
+  getRandomValues as nodeGetRandomValues,
+  webcrypto,
+} from "node:crypto";
 
 type AlgorithmIdentifier = webcrypto.AlgorithmIdentifier;
 type HmacImportParams = webcrypto.HmacImportParams;
@@ -1507,9 +1513,29 @@ describe("CryptoKey.usages ordering", () => {
   });
 });
 
-// getRandomValues takes integer-typed views only; every other ArrayBufferView
-// raises TypeMismatchError rather than being filled.
+// The IDL argument of getRandomValues is an ArrayBufferView. As for every WebIDL operation, a
+// call without it and a value that is not a view are a TypeError. So is a view on a shared or
+// resizable buffer, which the argument does not allow. The method's own steps then raise
+// TypeMismatchError for a view that is not an integer typed array.
 describe("crypto.getRandomValues argument types", () => {
+  /** What `call` throws, or `undefined` when it returns. */
+  const thrownBy = (call: () => unknown) => {
+    try {
+      call();
+    } catch (error: any) {
+      return { class: error.constructor.name, code: error.code, message: error.message };
+    }
+  };
+  const notAView = {
+    class: "TypeError",
+    code: "ERR_INVALID_ARG_TYPE",
+    message: "Failed to execute 'getRandomValues' on 'Crypto': 1st argument is not an ArrayBufferView.",
+  };
+  const typeMismatch = expect.objectContaining({
+    name: "TypeMismatchError",
+    message: "The data argument must be an integer-type TypedArray",
+  });
+
   const integerViews = [
     ["Int8Array", () => new Int8Array(4)],
     ["Uint8Array", () => new Uint8Array(4)],
@@ -1520,9 +1546,6 @@ describe("crypto.getRandomValues argument types", () => {
     ["Uint32Array", () => new Uint32Array(4)],
     ["BigInt64Array", () => new BigInt64Array(4)],
     ["BigUint64Array", () => new BigUint64Array(4)],
-    // Node and the specification refuse these two.
-    ["Uint8Array on a SharedArrayBuffer", () => new Uint8Array(new SharedArrayBuffer(4))],
-    ["Uint8Array on a resizable ArrayBuffer", () => new Uint8Array(new ArrayBuffer(4, { maxByteLength: 8 }))],
   ] as const;
 
   for (const [name, make] of integerViews) {
@@ -1532,53 +1555,203 @@ describe("crypto.getRandomValues argument types", () => {
     });
   }
 
-  const rejected = [
+  const otherViews = [
     ["Float16Array", () => new Float16Array(4)],
     ["Float32Array", () => new Float32Array(4)],
     ["Float64Array", () => new Float64Array(4)],
     ["DataView", () => new DataView(new ArrayBuffer(4))],
   ] as const;
 
-  for (const [name, make] of rejected) {
+  for (const [name, make] of otherViews) {
     it(`rejects ${name} with TypeMismatchError`, () => {
-      expect(() => crypto.getRandomValues(make() as any)).toThrow(
-        expect.objectContaining({
-          name: "TypeMismatchError",
-          message: "The data argument must be an integer-type TypedArray",
-        }),
-      );
+      expect(() => crypto.getRandomValues(make() as any)).toThrow(typeMismatch);
     });
   }
 
-  // Web IDL's conversion of the argument to an ArrayBufferView comes first.
-  const notConverted = [
-    ["ArrayBuffer", () => new ArrayBuffer(4)],
-    ["SharedArrayBuffer", () => new SharedArrayBuffer(4)],
-    ["plain object", () => ({})],
+  // The argument has no [AllowShared] and no [AllowResizable]. The conversion refuses the view
+  // before the method looks at its type, so a Float32Array on such a buffer gets this TypeError
+  // and not TypeMismatchError. The two texts are those of Node.js v26.12.1.
+  const onSharedBuffer = {
+    class: "TypeError",
+    code: "ERR_INVALID_ARG_TYPE",
+    message:
+      "Failed to execute 'getRandomValues' on 'Crypto': 1st argument is a view on a SharedArrayBuffer, which is not allowed.",
+  };
+  const onResizableBuffer = {
+    class: "TypeError",
+    code: "ERR_INVALID_ARG_TYPE",
+    message:
+      "Failed to execute 'getRandomValues' on 'Crypto': 1st argument is backed by a resizable ArrayBuffer, which is not allowed.",
+  };
+  // Without its fault signal handler, JavaScriptCore gives a shared memory a buffer that is not a
+  // SharedArrayBuffer. A debug build whose ASAN_OPTIONS lack allow_user_segv_handler=1 is in that mode.
+  const sharedMemoryHasASharedBuffer =
+    new WebAssembly.Memory({ initial: 1, maximum: 1, shared: true }).buffer instanceof SharedArrayBuffer;
+  // The types of Bun declare neither toResizableBuffer() nor toFixedLengthBuffer().
+  const memoryWithAResizableBuffer = (): any => {
+    const memory = new WebAssembly.Memory({ initial: 1, maximum: 2 }) as any;
+    memory.toResizableBuffer();
+    return memory;
+  };
+  const refusedBuffers = [
+    ["a SharedArrayBuffer", true, () => new SharedArrayBuffer(32), onSharedBuffer],
+    ["a growable SharedArrayBuffer", true, () => new SharedArrayBuffer(32, { maxByteLength: 64 }), onSharedBuffer],
+    ["a resizable ArrayBuffer", true, () => new ArrayBuffer(32, { maxByteLength: 64 }), onResizableBuffer],
+    [
+      "the buffer of a shared WebAssembly.Memory",
+      sharedMemoryHasASharedBuffer,
+      () => new WebAssembly.Memory({ initial: 1, maximum: 1, shared: true }).buffer,
+      onSharedBuffer,
+    ],
+    [
+      "the resizable buffer of a WebAssembly.Memory",
+      true,
+      (): ArrayBuffer => memoryWithAResizableBuffer().buffer,
+      onResizableBuffer,
+    ],
+  ] as const;
+  const viewsOfABuffer = [
+    ["a Uint8Array", (buffer: ArrayBufferLike) => new Uint8Array(buffer, 0, 32)],
+    ["a BigInt64Array", (buffer: ArrayBufferLike) => new BigInt64Array(buffer, 0, 4)],
+    ["a Float32Array", (buffer: ArrayBufferLike) => new Float32Array(buffer, 0, 8)],
+    ["a DataView", (buffer: ArrayBufferLike) => new DataView(buffer, 0, 32)],
+    ["a Buffer", (buffer: ArrayBufferLike) => Buffer.from(buffer, 0, 32)],
+    ["an empty Uint8Array", (buffer: ArrayBufferLike) => new Uint8Array(buffer, 0, 0)],
   ] as const;
 
-  it("needs an argument", () => {
-    // @ts-expect-error
-    expect(() => crypto.getRandomValues()).toThrow(
-      expect.objectContaining({
-        name: "TypeError",
-        code: "ERR_MISSING_ARGS",
-        message: 'The "array" argument must be specified',
-      }),
-    );
-  });
+  for (const [bufferName, exists, makeBuffer, error] of refusedBuffers) {
+    for (const [viewName, viewOf] of viewsOfABuffer) {
+      it.skipIf(!exists)(`rejects ${viewName} on ${bufferName} with a TypeError and writes nothing`, () => {
+        const buffer = makeBuffer();
+        const view = viewOf(buffer);
+        // What follows the first argument does not change the answer.
+        expect(thrownBy(() => (crypto.getRandomValues as any)(view, 0, 8))).toEqual(error);
+        expect(new Uint8Array(buffer, 0, 32).every(byte => byte === 0)).toBe(true);
+      });
+    }
 
-  for (const [name, make] of notConverted) {
-    it(`rejects ${name} with TypeError`, () => {
-      expect(() => crypto.getRandomValues(make() as any)).toThrow(
-        expect.objectContaining({
-          name: "TypeError",
-          code: "ERR_INVALID_ARG_TYPE",
-          message: "Failed to execute 'getRandomValues' on 'Crypto': 1st argument is not an ArrayBufferView.",
-        }),
-      );
+    it.skipIf(!exists)(`node:crypto rejects a Uint8Array on ${bufferName} with the same TypeError`, () => {
+      const view = new Uint8Array(makeBuffer(), 0, 32);
+      // The types of Node.js do not take a view that can be on a SharedArrayBuffer.
+      expect(thrownBy(() => nodeGetRandomValues(view as any))).toEqual(error);
+      expect(thrownBy(() => webcrypto.getRandomValues(view as any))).toEqual(error);
+      expect(view.every(byte => byte === 0)).toBe(true);
     });
   }
+
+  // A view stays a view on a resizable buffer when the buffer shrinks under it or is detached.
+  const viewsOfAResizableBuffer = [
+    [
+      "a length-tracking view of a resizable ArrayBuffer after resize(0)",
+      (buffer: ArrayBuffer) => {
+        const view = new Uint8Array(buffer);
+        buffer.resize(0);
+        return view;
+      },
+    ],
+    [
+      "a view of a resizable ArrayBuffer that resize() left out of bounds",
+      (buffer: ArrayBuffer) => {
+        const view = new Uint8Array(buffer, 16, 16);
+        buffer.resize(8);
+        return view;
+      },
+    ],
+    [
+      "a view of a resizable ArrayBuffer that transfer() detached",
+      (buffer: ArrayBuffer) => {
+        const view = new Uint8Array(buffer);
+        buffer.transfer();
+        return view;
+      },
+    ],
+    [
+      "a view on what transfer() returns for a resizable ArrayBuffer",
+      (buffer: ArrayBuffer) => new Uint8Array(buffer.transfer()),
+    ],
+  ] as const;
+
+  for (const [name, viewOf] of viewsOfAResizableBuffer) {
+    it(`rejects ${name} with a TypeError`, () => {
+      const view = viewOf(new ArrayBuffer(32, { maxByteLength: 64 }));
+      expect(thrownBy(() => crypto.getRandomValues(view))).toEqual(onResizableBuffer);
+    });
+  }
+
+  const fixedLengthBuffers = [
+    ["the pool of Buffer", () => Buffer.allocUnsafe(32).fill(0)],
+    [
+      "the buffer of a WebAssembly.Memory",
+      () => new Uint8Array(new WebAssembly.Memory({ initial: 1, maximum: 2 }).buffer, 0, 32),
+    ],
+    [
+      "the fixed-length buffer of a WebAssembly.Memory that had a resizable one",
+      () => new Uint8Array(memoryWithAResizableBuffer().toFixedLengthBuffer(), 0, 32),
+    ],
+    [
+      "what transferToFixedLength() returns for a resizable ArrayBuffer",
+      () => new Uint8Array(new ArrayBuffer(32, { maxByteLength: 64 }).transferToFixedLength()),
+    ],
+  ] as const;
+
+  for (const [name, make] of fixedLengthBuffers) {
+    it(`fills a Uint8Array on ${name}`, () => {
+      const view = make();
+      expect(crypto.getRandomValues(view)).toBe(view);
+      expect(view.some(byte => byte !== 0)).toBe(true);
+    });
+  }
+
+  it("takes a view whose fixed-length buffer transfer() detached", () => {
+    const buffer = new ArrayBuffer(32);
+    const view = new Uint8Array(buffer);
+    buffer.transfer();
+    expect(crypto.getRandomValues(view)).toBe(view);
+    expect(view.length).toBe(0);
+  });
+
+  const notViews = [
+    ["undefined", () => undefined],
+    ["null", () => null],
+    ["a string", () => ""],
+    ["a number", () => 1],
+    ["a plain object", () => ({})],
+    ["an array", () => []],
+    ["ArrayBuffer", () => new ArrayBuffer(4)],
+    ["SharedArrayBuffer", () => new SharedArrayBuffer(4)],
+    ["a growable SharedArrayBuffer", () => new SharedArrayBuffer(4, { maxByteLength: 8 })],
+    ["a resizable ArrayBuffer", () => new ArrayBuffer(4, { maxByteLength: 8 })],
+    ["a Proxy of a Uint8Array", () => new Proxy(new Uint8Array(4), {})],
+  ] as const;
+
+  for (const [name, make] of notViews) {
+    it(`rejects ${name} with a TypeError`, () => {
+      expect(thrownBy(() => crypto.getRandomValues(make() as any))).toEqual(notAView);
+    });
+  }
+
+  it("rejects a call without an argument with a TypeError", () => {
+    // @ts-expect-error
+    expect(thrownBy(() => crypto.getRandomValues())).toEqual({
+      class: "TypeError",
+      code: "ERR_MISSING_ARGS",
+      message: 'The "array" argument must be specified',
+    });
+  });
+
+  it("checks `this` before the arguments", () => {
+    // @ts-expect-error
+    expect(thrownBy(() => crypto.getRandomValues.call({}))).toMatchObject({
+      class: "TypeError",
+      code: "ERR_INVALID_THIS",
+    });
+  });
+
+  // It passes its one parameter on, so the argument is never missing.
+  it("node:crypto's getRandomValues() without an argument is a TypeError", () => {
+    // @ts-expect-error
+    expect(thrownBy(() => nodeGetRandomValues())).toEqual(notAView);
+  });
 });
 
 describe("exception scope discipline", () => {

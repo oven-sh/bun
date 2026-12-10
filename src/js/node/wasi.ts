@@ -554,7 +554,7 @@ function getDefaults() {
     kill: signal => {
       process.kill(process.pid, signal);
     },
-    randomFillSync: array => crypto.getRandomValues(array),
+    randomFillSync: array => require("node:crypto").randomFillSync(array),
     isTTY: fd => require("node:tty").isatty(fd),
     fs: require("node:fs"),
     path: require("node:path"),
@@ -1663,10 +1663,8 @@ class WASI {
       },
       random_get: (bufPtr: number, bufLen: number) => {
         this.refreshMemory();
-        // getRandomValues takes one integer-typed view and ignores any further
-        // arguments, so a bare `buffer, bufPtr, bufLen` randomized all of linear
-        // memory rather than the requested window.
-        crypto.getRandomValues(new Uint8Array(this.memory.buffer, bufPtr, bufLen));
+        // `crypto.getRandomValues` refuses a shared or resizable memory.
+        require("node:crypto").randomFillSync(new Uint8Array(this.memory.buffer, bufPtr, bufLen));
         return WASI_ESUCCESS;
       },
       sched_yield() {

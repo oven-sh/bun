@@ -6,4 +6,8 @@ Lock.prototype.hold = function (f) {
 };
 Object.assign(globalThis, { Condition: Map });
 Thread.extra = 3;
-console.log(new Lock().hold(() => 2), new Condition().size, Thread.extra);
+console.log(
+  new Lock().hold(() => 2),
+  new Condition().size,
+  Thread.extra,
+);

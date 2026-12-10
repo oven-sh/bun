@@ -23,6 +23,8 @@ bun --useJSThreads app.ts
 bun compile ./app.ts && ./app
 ```
 
+An executable has threads only if code that's compiled into it uses `Thread`, `Lock`, `Condition` or `ThreadLocal`. A `typeof Thread` check doesn't count. If your program only reaches them through `eval` or a computed name, or only uses `Atomics` on properties, build it with `--compile-exec-argv=--useJSThreads`.
+
 For types, add this line to one file of your project:
 
 ```ts

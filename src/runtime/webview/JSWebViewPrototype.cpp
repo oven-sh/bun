@@ -437,6 +437,54 @@ JSC_DEFINE_HOST_FUNCTION(jsWebViewProtoFuncCdp, (JSGlobalObject * globalObject, 
 
 // --- Native input -----------------------------------------------------------
 
+struct ClickOptions {
+    uint8_t button = 0, mods = 0, clickCount = 1;
+    uint32_t timeout = 30000;
+};
+
+// click()'s options: { button, modifiers, clickCount, timeout }. False if it threw.
+static bool parseClickOptions(JSGlobalObject* globalObject, ThrowScope& scope, JSValue opts, ClickOptions& out)
+{
+    VM& vm = globalObject->vm();
+    if (opts.isUndefined()) return true;
+    if (!opts.isObject() || opts.isCallable()) {
+        Bun::ERR::INVALID_ARG_TYPE(scope, globalObject, "options"_s, "object"_s, opts);
+        return false;
+    }
+    JSObject* o = opts.getObject();
+    JSValue b = o->get(globalObject, Identifier::fromString(vm, "button"_s));
+    RETURN_IF_EXCEPTION(scope, false);
+    if (!b.isUndefined()) {
+        WTF::String bs = b.isString() ? b.toWTFString(globalObject) : WTF::String();
+        RETURN_IF_EXCEPTION(scope, false);
+        if (bs == "left"_s)
+            out.button = 0;
+        else if (bs == "right"_s)
+            out.button = 1;
+        else if (bs == "middle"_s)
+            out.button = 2;
+        else {
+            Bun::ERR::INVALID_ARG_VALUE(scope, globalObject, "options.button"_s, b, "must be \"left\", \"right\", or \"middle\""_s);
+            return false;
+        }
+    }
+    JSValue m = o->get(globalObject, Identifier::fromString(vm, "modifiers"_s));
+    RETURN_IF_EXCEPTION(scope, false);
+    out.mods = parseModifiers(globalObject, scope, m);
+    RETURN_IF_EXCEPTION(scope, false);
+    JSValue cc = o->get(globalObject, Identifier::fromString(vm, "clickCount"_s));
+    RETURN_IF_EXCEPTION(scope, false);
+    if (!cc.isUndefined()) {
+        uint32_t count = 1;
+        Bun::V::validateInteger(scope, globalObject, cc, "options.clickCount"_s, jsNumber(1), jsNumber(3), &count);
+        RETURN_IF_EXCEPTION(scope, false);
+        out.clickCount = static_cast<uint8_t>(count);
+    }
+    JSValue t = o->get(globalObject, Identifier::fromString(vm, "timeout"_s));
+    RETURN_IF_EXCEPTION(scope, false);
+    return parseTimeout(globalObject, scope, t, out.timeout);
+}
+
 JSC_DEFINE_HOST_FUNCTION(jsWebViewProtoFuncClick, (JSGlobalObject * globalObject, CallFrame* callFrame))
 {
     BUN_REMOVABLE_HOST_FUNCTION_DEFINITION(WebView, jsWebViewProtoFuncClick);
@@ -447,49 +495,8 @@ JSC_DEFINE_HOST_FUNCTION(jsWebViewProtoFuncClick, (JSGlobalObject * globalObject
 
     JSValue arg0 = callFrame->argument(0);
 
-    // Shared options parse: { button, modifiers, clickCount, timeout }
     // timeout only applies to the selector overload.
-    uint8_t button = 0, mods = 0, clickCount = 1;
-    uint32_t timeout = 30000;
-    auto parseOpts = [&](JSValue opts) -> bool {
-        if (opts.isUndefined()) return true;
-        if (!opts.isObject() || opts.isCallable()) {
-            Bun::ERR::INVALID_ARG_TYPE(scope, globalObject, "options"_s, "object"_s, opts);
-            return false;
-        }
-        JSObject* o = opts.getObject();
-        JSValue b = o->get(globalObject, Identifier::fromString(vm, "button"_s));
-        RETURN_IF_EXCEPTION(scope, false);
-        if (!b.isUndefined()) {
-            WTF::String bs = b.isString() ? b.toWTFString(globalObject) : WTF::String();
-            RETURN_IF_EXCEPTION(scope, false);
-            if (bs == "left"_s)
-                button = 0;
-            else if (bs == "right"_s)
-                button = 1;
-            else if (bs == "middle"_s)
-                button = 2;
-            else {
-                Bun::ERR::INVALID_ARG_VALUE(scope, globalObject, "options.button"_s, b, "must be \"left\", \"right\", or \"middle\""_s);
-                return false;
-            }
-        }
-        JSValue m = o->get(globalObject, Identifier::fromString(vm, "modifiers"_s));
-        RETURN_IF_EXCEPTION(scope, false);
-        mods = parseModifiers(globalObject, scope, m);
-        RETURN_IF_EXCEPTION(scope, false);
-        JSValue cc = o->get(globalObject, Identifier::fromString(vm, "clickCount"_s));
-        RETURN_IF_EXCEPTION(scope, false);
-        if (!cc.isUndefined()) {
-            uint32_t count = 1;
-            Bun::V::validateInteger(scope, globalObject, cc, "options.clickCount"_s, jsNumber(1), jsNumber(3), &count);
-            RETURN_IF_EXCEPTION(scope, false);
-            clickCount = static_cast<uint8_t>(count);
-        }
-        JSValue t = o->get(globalObject, Identifier::fromString(vm, "timeout"_s));
-        RETURN_IF_EXCEPTION(scope, false);
-        return parseTimeout(globalObject, scope, t, timeout);
-    };
+    ClickOptions options;
 
     // click(selector, opts?) — rAF-polled actionability check page-side
     // via callAsyncJavaScript:, then native click at the resolved center.
@@ -499,9 +506,9 @@ JSC_DEFINE_HOST_FUNCTION(jsWebViewProtoFuncClick, (JSGlobalObject * globalObject
         if (selector.isEmpty()) {
             return Bun::ERR::INVALID_ARG_VALUE(scope, globalObject, "selector"_s, arg0, "must not be empty"_s);
         }
-        if (!parseOpts(callFrame->argument(1))) return {};
+        if (!parseClickOptions(globalObject, scope, callFrame->argument(1), options)) return {};
         if (!checkSlot(globalObject, scope, thisObject->m_pendingMisc, "a simple operation"_s)) return {};
-        return JSValue::encode(thisObject->clickSelector(globalObject, selector, timeout, button, mods, clickCount));
+        return JSValue::encode(thisObject->clickSelector(globalObject, selector, options.timeout, options.button, options.mods, options.clickCount));
     }
 
     // click(x, y, opts?)
@@ -516,11 +523,11 @@ JSC_DEFINE_HOST_FUNCTION(jsWebViewProtoFuncClick, (JSGlobalObject * globalObject
     double y = arg1.asNumber();
     if (!std::isfinite(static_cast<float>(x)) || !std::isfinite(static_cast<float>(y)))
         return Bun::ERR::INVALID_ARG_VALUE(scope, globalObject, "x/y"_s, jsNumber(std::isfinite(static_cast<float>(x)) ? y : x), "must be finite"_s);
-    if (!parseOpts(callFrame->argument(2))) return {};
+    if (!parseClickOptions(globalObject, scope, callFrame->argument(2), options)) return {};
 
     if (!checkSlot(globalObject, scope, thisObject->m_pendingMisc, "a simple operation"_s)) return {};
     return JSValue::encode(thisObject->click(globalObject,
-        static_cast<float>(x), static_cast<float>(y), button, mods, clickCount));
+        static_cast<float>(x), static_cast<float>(y), options.button, options.mods, options.clickCount));
 }
 
 JSC_DEFINE_HOST_FUNCTION(jsWebViewProtoFuncType, (JSGlobalObject * globalObject, CallFrame* callFrame))
@@ -597,12 +604,12 @@ JSC_DEFINE_HOST_FUNCTION(jsWebViewProtoFuncScroll, (JSGlobalObject * globalObjec
     if (!std::isfinite(dx) || !std::isfinite(dy))
         return Bun::ERR::INVALID_ARG_VALUE(scope, globalObject, "dx/dy"_s,
             jsNumber(std::isfinite(dx) ? dy : dx), "must be finite"_s);
-    // The WebKit host hands the deltas to CGEvent as int32.
-    constexpr double minDelta = std::numeric_limits<int32_t>::min(), maxDelta = std::numeric_limits<int32_t>::max();
-    if (dx < minDelta || dx > maxDelta)
-        return Bun::ERR::OUT_OF_RANGE(scope, globalObject, "dx"_s, minDelta, maxDelta, callFrame->argument(0));
-    if (dy < minDelta || dy > maxDelta)
-        return Bun::ERR::OUT_OF_RANGE(scope, globalObject, "dy"_s, minDelta, maxDelta, callFrame->argument(1));
+    // The WebKit host narrows a delta to float, negates it and hands it to CGEvent as int32.
+    constexpr double maxDelta = 2147483520; // the largest float below 2^31
+    if (dx < -maxDelta || dx > maxDelta)
+        return Bun::ERR::OUT_OF_RANGE(scope, globalObject, "dx"_s, -maxDelta, maxDelta, callFrame->argument(0));
+    if (dy < -maxDelta || dy > maxDelta)
+        return Bun::ERR::OUT_OF_RANGE(scope, globalObject, "dy"_s, -maxDelta, maxDelta, callFrame->argument(1));
 
     if (!checkSlot(globalObject, scope, thisObject->m_pendingMisc, "a simple operation"_s)) return {};
     return JSValue::encode(thisObject->scroll(globalObject, dx, dy));

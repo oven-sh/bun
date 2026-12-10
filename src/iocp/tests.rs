@@ -1110,6 +1110,9 @@ fn hookable_notification_modes_function_is_not_called() {
     let port = Port::new().unwrap();
     let (_guard, call_count) = count_calls(Call::SetFileCompletionNotificationModes);
 
+    let (file, pipe_peer) = create_pipe(&port, OverlappedFile::new_exclusive);
+    assert_pending_read_completes(&port, &file, &pipe_peer);
+
     let (socket, mut peer) = create_socket_pair();
     let (registration, events) = register_socket(&port, &socket);
     registration.set_interest(Readiness::RECEIVE);
@@ -1117,8 +1120,6 @@ fn hookable_notification_modes_function_is_not_called() {
     run_until(&port, || !events.borrow().is_empty());
     assert_eq!(events.borrow()[0], Readiness::RECEIVE);
 
-    let (file, pipe_peer) = create_pipe(&port, OverlappedFile::new_exclusive);
-    assert_pending_read_completes(&port, &file, &pipe_peer);
     assert_eq!(call_count.get(), 0);
 }
 

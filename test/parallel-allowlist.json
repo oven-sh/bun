@@ -280,6 +280,7 @@
     "snippets"
   ],
   "excludeFiles": [
+    "aot/run-time-checks-accept-programs-that-are-right.test.ts",
     "aot/lists-and-helpers-changed-by-other-files.test.ts",
     "aot/mock-commonjs-sites.test.ts",
     "aot/plain-bun.test.ts",

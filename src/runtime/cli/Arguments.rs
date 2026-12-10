@@ -443,6 +443,8 @@ pub(crate) const AUTO_PARAMS: &[ParamType] = concat_params!(
 
 pub(crate) const AUTO_REQUIREMENTS: [RuntimeRequirement; AUTO_PARAMS.len()] =
     startup_options::requirements_of(AUTO_PARAMS, AUTO_REQUIREMENT_ROWS);
+pub(crate) const JS_THREADS_PARAM: usize =
+    startup_options::index_of_long(AUTO_PARAMS, b"useJSThreads");
 pub(crate) const UNHANDLED_REJECTIONS_PARAM: usize =
     startup_options::index_of_long(AUTO_PARAMS, b"unhandled-rejections");
 pub(crate) const CODE_GENERATION_PARAM: usize =

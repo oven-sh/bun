@@ -76,6 +76,8 @@ pub struct AotOptions {
     pub features_of_embedded_options: Vec<Feature>,
     /// `--unhandled-rejections` is written into the executable: the run time prints a warning for some rejections, with Bun's own JavaScript.
     pub warns_of_rejections: bool,
+    /// `--useJSThreads` is an option of the run: the program has threads though the build sees no use of them.
+    pub asks_for_js_threads: bool,
     /// `--aot-allow-code-from-disk`: a path that is known only at run time may name a file with code that the build has not seen. Bun interprets it.
     pub loads_code_from_disk: bool,
     /// `--aot-testing=IsolatedCodeFromDisk`, with `loads_code_from_disk`: such a file finds no file of the program. What it names lies on disk.
@@ -185,6 +187,7 @@ impl Default for AotOptions {
             admits_inspector: false,
             features_of_embedded_options: Vec::new(),
             warns_of_rejections: false,
+            asks_for_js_threads: false,
             loads_code_from_disk: false,
             isolates_code_from_disk: false,
             only_tests_load_code_from_disk: false,
@@ -254,6 +257,7 @@ mod tests {
             admits_inspector,
             features_of_embedded_options,
             warns_of_rejections,
+            asks_for_js_threads,
             loads_code_from_disk,
             isolates_code_from_disk,
             only_tests_load_code_from_disk,
@@ -314,6 +318,7 @@ mod tests {
         assert!(!admits_inspector);
         assert!(features_of_embedded_options.is_empty());
         assert!(!warns_of_rejections);
+        assert!(!asks_for_js_threads);
         assert!(!loads_code_from_disk);
         assert!(!isolates_code_from_disk);
         assert!(!only_tests_load_code_from_disk);

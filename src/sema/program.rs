@@ -18,6 +18,7 @@ mod explain_files;
 mod late_parse;
 mod projects;
 mod retire;
+mod thread_declarations;
 mod trim;
 
 pub use self::code_file::byte_range_of_node;
@@ -26,6 +27,7 @@ pub use self::code_imports::{may_name_type_at_run_time, writes_out_options_witho
 pub use self::code_load::CompileInputs;
 pub use self::retire::{ModuleCell, ReadingTask, ReadingWithoutKeeping};
 pub(crate) use self::retire::{forget_blocks_of, free_after_tasks};
+pub use self::thread_declarations::THREAD_DECLARATIONS_PATH;
 pub use self::trim::Reparser;
 
 use self::code_load::{
@@ -886,6 +888,8 @@ pub struct Files<'s> {
     pub arrays_have_numeric_members: bool,
     /// `note_types_that_program_leads_to`
     leads_to_bun_types: bool,
+    /// `merge_thread_declarations`
+    has_thread_declarations: bool,
 }
 
 /// A package of declarations that a build names by itself where the project's `types` do not.
@@ -7407,6 +7411,7 @@ impl<'s> Files<'s> {
             global_types: &[],
             arrays_have_numeric_members: false,
             leads_to_bun_types: false,
+            has_thread_declarations: false,
             program_errors: session.keep(program_errors),
             include_errors: session.keep(include_errors),
             package_jsons: map_in(arena),
@@ -8711,8 +8716,9 @@ impl<'s> Files<'s> {
         // modules are globally visible; then the global augmentations of modules.
         let passes =
             (declaring.iter().map(|&id| (id, false))).chain(declaring.iter().map(|&id| (id, true)));
+        let of_threads = self.by_path.get(THREAD_DECLARATIONS_PATH);
         for (id, augmentations) in passes {
-            if Some(id) == last_resort {
+            if Some(id) == last_resort || Some(id) == of_threads {
                 continue;
             }
             let file = id.idx();
@@ -8790,6 +8796,9 @@ impl<'s> Files<'s> {
                 };
                 self.globals.insert(name, merged);
             }
+        }
+        if let Some(id) = of_threads {
+            self.merge_thread_declarations(id);
         }
         if let Some(id) = last_resort {
             let bound = self.bound(id);

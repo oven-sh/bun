@@ -1,0 +1,49 @@
+import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import { bunEnv, bunExe, isWindows, tempDir } from "harness";
+import { join } from "node:path";
+
+const fixtures = Object.entries({
+  "compiled-async-fixture.js": [
+    "an async function goes on on the settling thread",
+    "reactions race with settling",
+    "a callee ends before its caller awaits it",
+    "a callee throws on another thread",
+    "the elements of a combinator settle on several threads",
+    "an async generator moves between threads",
+    "threads take turns at one async generator",
+    "threads take turns at one generator",
+    "a generator loses its prototype while it is stepped",
+    "a store follows its continuation",
+  ],
+  "compiled-text-fixture.js": [
+    "a rope is read while another thread resolves it",
+    "threads add to one growing text",
+    "threads match with one RegExp",
+    "lastIndex and the pattern change under a match",
+    "threads parse and write JSON",
+  ],
+});
+
+async function run(...cmd: string[]) {
+  await using proc = Bun.spawn({ cmd, env: bunEnv, stderr: "pipe" });
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  return { stdout, stderr, exitCode };
+}
+
+describe.each(fixtures)("%s", (fixture, cases) => {
+  let dir: ReturnType<typeof tempDir>;
+  let executable: string;
+
+  beforeAll(async () => {
+    dir = tempDir("threads-compiled", {});
+    executable = join(String(dir), isWindows ? "program.exe" : "program");
+    const build = await run(bunExe(), "compile", join(import.meta.dir, fixture), "--outfile", executable);
+    expect(build).toMatchObject({ exitCode: 0 });
+  }, 120_000);
+
+  afterAll(() => dir[Symbol.dispose]());
+
+  test.each(cases)("%s", async name => {
+    expect(await run(executable, name)).toEqual({ stdout: "ok\n", stderr: "", exitCode: 0 });
+  });
+});

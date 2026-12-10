@@ -872,7 +872,7 @@ mod draft {
                     // checks for this CLI flag.
                     let debug_trace = Environment::SHOW_CRASH_TRACE
                         && 'check_flag: {
-                            for arg in bun_core::argv() {
+                            for arg in bun_core::argv_if_initialized() {
                                 if arg == &b"--debug-crash-handler-use-trace-string"[..] {
                                     break 'check_flag false;
                                 }
@@ -1991,7 +1991,7 @@ mod draft {
 
             let debug_trace = Environment::SHOW_CRASH_TRACE
                 && 'check_flag: {
-                    for arg in bun_core::argv() {
+                    for arg in bun_core::argv_if_initialized() {
                         if arg == &b"--debug-crash-handler-use-trace-string"[..] {
                             break 'check_flag false;
                         }
@@ -2493,7 +2493,7 @@ mod draft {
 
             write!(writer, "Args: ").map_err(fmt_err)?;
             let mut arg_chars_left: usize = if cfg!(debug_assertions) { 4096 } else { 196 };
-            for (i, arg) in bun_core::argv().iter().enumerate() {
+            for (i, arg) in bun_core::argv_if_initialized().iter().enumerate() {
                 if i != 0 {
                     writer.write_all(b" ")?;
                 }

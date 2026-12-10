@@ -19,6 +19,7 @@ import {
   FunctionDefinition,
   Getter,
   indent,
+  InstanceType,
   InternalFieldAccessor,
   isIfPassed,
   kindTests,
@@ -28,6 +29,9 @@ import {
   type ModuleDefinition,
   NamedType,
   type NamespaceDefinition,
+  type NativeClassDefinition,
+  type NativeFunction,
+  nativeKindOf,
   OptionalType,
   type Origin,
   type OverloadDispatch,
@@ -45,6 +49,7 @@ import {
   type ValueKind,
   VariadicType,
   wellKnownSymbol,
+  withoutModifiers,
 } from "./bindgen-lib-internal.ts";
 import {
   type Guard,
@@ -54,6 +59,7 @@ import {
   textOfNativeSymbol,
   textOfStaticTableEntry,
 } from "./builtins/guards.ts";
+import { indexOfTable } from "./create-hash-table.ts";
 import { parseDeclaredAlternative, typeScriptOf } from "./declared-type-checks.ts";
 import { cap, low } from "./helpers.ts";
 import {
@@ -93,6 +99,7 @@ export interface SchemaFile {
   /** Those of `namespaces` too. */
   functions: FunctionDefinition[];
   namespaces: NamespaceDefinition[];
+  natives: NativeClassDefinition[];
 }
 
 export interface Tables {
@@ -135,7 +142,7 @@ export function analyze(files: readonly SchemaFile[]): Tables {
   for (const file of files) {
     for (const type of file.types) {
       if (type instanceof DictionaryType && type.fromJS) markAccepted(type);
-      if (type instanceof DictionaryType && type.toJS) markReturned(type);
+      if ((type instanceof DictionaryType || type instanceof EnumerationType) && type.toJS) markReturned(type);
       if (!(type instanceof ClassType)) continue;
       type.classIndex = tables.classes.push(type) - 1;
       classesByName.set(type.name, type);
@@ -445,11 +452,31 @@ ${
 `;
 }
 
+/** Of the classes that a `b.instance` in a dictionary or a union names: two files can name each other's. */
+function cppForwardDeclarations(file: SchemaFile): string {
+  const names = new Set<string>();
+  for (const type of file.types) walk(type, t => void (t instanceof InstanceType && names.add(t.class.name)));
+  if (names.size === 0) return "";
+  return `namespace Bun::Bindgen::Generated {\n${[...names].map(name => `class JS${name};\n`).join("")}}\n`;
+}
+
+/** Not a file that has nothing but `b.native`. */
+const convertsValues = (file: SchemaFile) => file.types.length > 0 || file.functions.length > 0;
+const headersOfConversions = [
+  "Bindgen/ExternTraits.h",
+  "Bindgen/IDLConvert.h",
+  "JSDOMConvertDictionary.h",
+  "JSDOMConvertEnumeration.h",
+];
+
 export function cppHeader(file: SchemaFile): string {
   const headers = new Set<string>();
-  for (const type of file.types) for (const dependency of type.dependencies) dependency.getHeaders(headers);
+  for (const type of file.types)
+    for (const dependency of type.dependencies)
+      if (!(withoutModifiers(dependency) instanceof InstanceType)) dependency.getHeaders(headers);
   if (file.types.some(type => type instanceof ClassType)) headers.add("Bindgen/JSWrapper.h");
   headers.delete(`Generated${file.origin.namespace}.h`);
+  for (const type of file.natives) cppHeadersOfNative(type, headers);
   const propertyCallbacks = [
     ...file.namespaces.map(cppNamespaceSignature),
     ...file.types.filter(type => type instanceof ClassType && type.construct).map(cppConstructorSignature),
@@ -463,11 +490,7 @@ export function cppHeader(file: SchemaFile): string {
   ];
   return `${banner(file.origin)}#pragma once
 #include "root.h"
-#include "Bindgen/ExternTraits.h"
-#include "Bindgen/IDLConvert.h"
-#include "JSDOMConvertDictionary.h"
-#include "JSDOMConvertEnumeration.h"
-${[...headers].map(header => `#include "${header}"\n`).join("")}${file.types.map(cppHeaderForType).join("")}${
+${[...(convertsValues(file) ? headersOfConversions : []), ...headers].map(header => `#include "${header}"\n`).join("")}${cppForwardDeclarations(file)}${file.types.map(cppHeaderForType).join("")}${file.natives.map(cppHeaderForNative).join("")}${
     exported.length > 0 ? `\n${exported.map(fn => `BUN_DECLARE_HOST_FUNCTION(${fn.exportName});`).join("\n")}\n` : ""
   }${
     declarations.length > 0
@@ -603,12 +626,13 @@ function cppSourceForDictionary(type: DictionaryType): string {
   let nameIndex = 0;
   const members = type.members.map((member, i) => {
     const [first, ...others] = member.names.map(
-      () =>
-        `members.${type.webIDL ? "getAsWebIDL" : "get"}(${nameIndex++});\n${cppReturnIfFailed(`!!value${i}`, "false")}`,
+      name =>
+        `members.${type.webIDL ? "getAsWebIDL" : "get"}(${member.isPrivate ? `WebCore::builtinNames(vm).${name}PrivateName()` : nameIndex++});\n${cppReturnIfFailed(`!!value${i}`, "false")}`,
     );
     const qualified = type.reportedAs ? `${type.reportedAs}.${member.name}` : member.name;
     const lines: string[] = [];
-    const ctx = cppContext(lines, i, qualified, member.expected, `value${i}`);
+    if (type.webIDL && !member.expected) lines.push(cppStaticContext(`ctx${i}`, "WebIDLMemberContext {}"));
+    const ctx = lines.length > 0 ? `ctx${i}` : cppContext(lines, i, qualified, member.expected, `value${i}`);
     lines.push(
       `JSC::JSValue value${i} = ${first}`,
       ...others.map(read => `if (value${i}.isUndefined()) {\n${indent(`value${i} = ${read}`, 4)}\n}`),
@@ -764,6 +788,7 @@ function cppArgumentContext(
 export function checkedWordsOf(type: Type): readonly string[] | null {
   if (type instanceof AnyType) return type.checkedResult;
   if (type instanceof ClassType) return [type.name];
+  if (type instanceof InstanceType) return [type.class.name];
   if (type instanceof LocalStringType) return ["string"];
   if (!(type instanceof OptionalType)) return null;
   const words = type.inner instanceof AnyType ? null : checkedWordsOf(type.inner);
@@ -797,7 +822,7 @@ const cellTypesOfDeclaredInstances: Readonly<Record<string, readonly string[]>> 
   Uint8Array: ["Uint8Array"],
 };
 /** Classes that no `.bind.ts` file defines and no cell type tells. Their tests are in src/jsc/bindings/Bindgen/ToJS.cpp. */
-const nativeInstances: readonly string[] = ["AbortSignal", "ArrayBuffer", "Buffer", "Headers", "ReadableStream", "URL"];
+const nativeInstances: readonly string[] = ["ArrayBuffer", "Buffer", "Headers", "ReadableStream", "URL"];
 
 /** A Rust closure that is true of a `JSValue` that is one of the words. */
 function rustTestOfDeclaredWords(words: readonly string[], { member, receiver }: ResultSite): string {
@@ -887,6 +912,7 @@ function cppCallBody(
     ...signature.args.flatMap((argument, i) => cppDeclareArgument(argument, i, fromParameters)),
     ...signature.conversionOrder.flatMap(i => convert(signature.args[i], i)),
     ...afterConversions,
+    ...(signature.checksTermination ? [`RETURN_IF_EXCEPTION(scope, ${fromParameters?.failure ?? "{}"});`] : []),
     ...readLast,
   ];
   const args = signature.args.map(({ type }, i) => {
@@ -936,7 +962,11 @@ export const getterSymbolName = (type: ClassType, getter: Getter) =>
 export const setterSymbolName = (type: ClassType, getter: Getter) =>
   `Bun__Bindgen__${type.name}${getter.isStatic ? "Class" : "Prototype"}Setter__${getter.name}`;
 
+const standInSymbolName = (type: ClassType, rustName: string) => `Bun__Bindgen__${type.name}StandIn__${rustName}`;
+const standInsOf = (type: ClassType) => [...new Set(type.methods.flatMap(method => method.standInForThis ?? []))];
+
 const classSymbols = (type: ClassType) => [
+  ...standInsOf(type).map(rustName => standInSymbolName(type, rustName)),
   ...type.methods.map(method => methodSymbolName(type, method)),
   ...type.calledFromRust.map(member => memberFunctionSymbolName(type, member.name)),
   ...[...type.getters, ...type.staticGetters].flatMap(getter => [
@@ -977,18 +1007,23 @@ const cppMemberFunctionType = (type: Type) =>
       ? type.cppType
       : type instanceof ByteSpanType
         ? "std::span<const uint8_t>"
-        : "JSC::JSValue";
+        : type instanceof LocalStringType
+          ? "JSC::JSString*"
+          : "JSC::JSValue";
 
-const takesGlobalObject = (method: Method) => method.isProperty || method.capability !== "none" || method.throws;
+const takesGlobalObject = (method: Method) =>
+  method.isProperty || method.capability !== "none" || method.throws || method.receiver === "static";
 
 interface CppMemberFunctionSignature {
   name: string;
+  isStatic?: boolean;
   returns: string;
   takesGlobalObject: boolean;
   parameters: readonly { name: string; type: string }[];
 }
 const cppSignatureCalledFromCpp = (method: Method): CppMemberFunctionSignature => ({
   name: method.name,
+  isStatic: method.receiver === "static",
   returns:
     method.isProperty && !(method.returns instanceof UnitType) ? "JSC::JSValue" : cppMemberFunctionType(method.returns),
   takesGlobalObject: takesGlobalObject(method),
@@ -1005,7 +1040,7 @@ const cppSignatureCalledFromRust = (member: CalledFromRustFunction): CppMemberFu
 });
 /** With `definedIn`, the first line of the definition, whose parameters are `parameter0`.. so that none is a name of the body. */
 const cppMemberFunction = (signature: CppMemberFunctionSignature, definedIn?: ClassType) =>
-  `${signature.returns} ${definedIn ? `${definedIn.cpp}::` : ""}${signature.name}(${[
+  `${signature.isStatic && !definedIn ? "static " : ""}${signature.returns} ${definedIn ? `${definedIn.cpp}::` : ""}${signature.name}(${[
     ...(signature.takesGlobalObject ? [`JSC::JSGlobalObject*${definedIn ? " globalObject" : ""}`] : []),
     ...signature.parameters.map((parameter, i) => `${parameter.type} ${definedIn ? `parameter${i}` : parameter.name}`),
   ].join(", ")})`;
@@ -1023,14 +1058,15 @@ function cppMemberFunctionDeclarations(type: ClassType): string {
     .join("");
 }
 
-/** The cell: JSDestructibleObject | the internal fields | the pointer to the struct of a refCounted class, or the struct itself. */
+/** The cell: JSDestructibleObject or the cell of the base | the internal fields | the pointer to the struct of a refCounted class, or the struct itself. */
 function cppHeaderForClass(type: ClassType): string {
-  const { name, refCounted } = type;
+  const { name, refCounted, structSize } = type;
   const hasFields = type.internalFields.length > 0;
   const base = type.base ? `JS${type.base.name}` : "JSC::JSDestructibleObject";
+  const jsType = type.webIDL ? (type.jsType ?? "JSC::ObjectType") : "WebCore::JSDOMWrapperType";
   return `
 ${
-  type.base
+  !type.hasOwnStruct
     ? ""
     : `extern "C" const size_t ${symbolName(type, "structSize")};
 extern "C" void ${classSymbolName(type, "finalize")}(void*);
@@ -1058,11 +1094,11 @@ ${
     static JSC::CallData getCallData(JSC::JSCell*);
 `
     : ""
-}
+}${type.ownGetters.length > 0 ? "    static constexpr unsigned StructureFlags = Base::StructureFlags | JSC::HasStaticPropertyTable;\n" : ""}
     DECLARE_INFO;
 ${
-  // A subclass adds no fields, so what visits, destroys and allocates its base does for it.
-  type.base
+  // It adds no fields, so what visits, destroys and allocates its base does for it.
+  !type.hasOwnStruct
     ? ""
     : `${hasFields || type.estimatedSize ? "    DECLARE_VISIT_CHILDREN;\n" : ""}    static void analyzeHeap(JSC::JSCell*, JSC::HeapAnalyzer&);
 ${cppExtraMemorySize(type, "heapSnapshot") ? "    static size_t estimatedSize(JSC::JSCell*, JSC::VM&);\n" : ""}    static void destroy(JSC::JSCell*);
@@ -1078,7 +1114,7 @@ ${type.final ? "" : `        STATIC_ASSERT_ISO_SUBSPACE_SHARABLE(CellType, JS${n
 }
     static JSC::Structure* createStructure(JSC::VM& vm, JSC::JSGlobalObject* globalObject, JSC::JSValue prototype)
     {
-        return Bun::createClassStructure(vm, globalObject, prototype, JSC::TypeInfo(${type.webIDL ? "JSC::ObjectType" : "static_cast<JSC::JSType>(WebCore::JSDOMWrapperType)"}, StructureFlags), info());
+        return Bun::createClassStructure(vm, globalObject, prototype, JSC::TypeInfo(static_cast<JSC::JSType>(${jsType}), StructureFlags), info());
     }
 ${
   type.webIDL
@@ -1101,11 +1137,15 @@ ${
     }`
     : `    // The payload is uninitialized: the caller writes it before anything else can run.
     static JS${name}* create(JSC::VM&, JSC::Structure*);${
-      type.base
+      !type.hasOwnStruct
         ? ""
-        : `
+        : structSize === undefined
+          ? `
     static size_t allocationSize() { return sizeof(JS${name}) + ${symbolName(type, "structSize")}; }
     void* payload() { return this + 1; }`
+          : `
+    static constexpr size_t allocationSize() { return sizeof(JS${name}); }
+    void* payload() { return m_payload; }`
     }`
 }
 
@@ -1115,10 +1155,10 @@ ${type.final ? "private" : "protected"}:
         : Base(vm, structure)${refCounted ? "\n        , m_wrapped(wrapped)" : ""}
     {
     }
-${type.base ? "" : `\n    ${refCounted && type.estimatedSize ? "void finishCreation(JSC::VM&);" : "DECLARE_DEFAULT_FINISH_CREATION;"}\n`}${refCounted ? `\n${type.final ? "" : "private:\n"}    void* const m_wrapped;\n` : ""}};
+${type.base ? "" : `\n    ${refCounted && type.estimatedSize ? "void finishCreation(JSC::VM&);" : "DECLARE_DEFAULT_FINISH_CREATION;"}\n`}${type.structForCppSubclass ? "    // What the `create` of a subclass calls before anything else can run.\n    void initializePayload(JSC::JSGlobalObject*);\n" : ""}${refCounted ? `\n${type.final ? "" : "private:\n"}    void* const m_wrapped;\n` : ""}${structSize === undefined ? "" : `\nprivate:\n    alignas(8) std::byte m_payload[${structSize}];\n`}};
 void setup${name}ClassStructure(JSC::LazyClassStructure::Initializer&);
 }
-${type.final && !type.webIDL ? `template<> struct JSC::JSCastingHelpers::InheritsTraits<${type.cpp}> : Bun::Bindgen::InheritsTraits<${type.cpp}> {};\n` : ""}template<> struct Bun::Bindgen::ExternTraits<${type.cpp}*> : Bun::Bindgen::TrivialExtern<${type.cpp}*> {};
+${type.final && !type.webIDL ? `template<> struct JSC::JSCastingHelpers::InheritsTraits<${type.cpp}> : Bun::Bindgen::InheritsTraits<${type.cpp}> {};\n` : ""}${type.jsType && !type.base ? `template<> struct JSC::JSCastingHelpers::InheritsTraits<${type.cpp}> : Bun::Bindgen::InheritsByTypeTraits<${type.cpp}, ${type.jsType}> {};\n` : ""}template<> struct Bun::Bindgen::ExternTraits<${type.cpp}*> : Bun::Bindgen::TrivialExtern<${type.cpp}*> {};
 ${
   refCounted
     ? ""
@@ -1142,11 +1182,13 @@ const methodsOfCellInClassInfo = (type: ClassType) => [
 function cppSourceForCell(type: ClassType, guards: Guards): string {
   const { name, refCounted, cpp } = type;
   const payload = refCounted ? "m_wrapped" : "payload()";
-  const guard = guardOfClass(type, guards);
+  const guard = type.outlivesFeature ? null : guardOfClass(type, guards);
   const finalize = classSymbolName(type, "finalize");
   const finalized = `static_cast<${cpp}*>(cell)->${payload}`;
+  // One call, because the link refuses a guard that is left with something to do once the optimizer has dropped an empty `finalize`.
+  const [destroy, destroyed] = type.base ? [`destroy${name}AndBase`, "cell"] : [finalize, finalized];
   // Kept code names `s_info` to test a value. What the GC calls through it needs an instance, so it stays with whatever calls `create`.
-  const keepWithInstances = (!guard || type.base ? [] : methodsOfCellInClassInfo(type))
+  const keepWithInstances = (!guard || !type.hasOwnStruct ? [] : methodsOfCellInClassInfo(type))
     .map(
       method =>
         `    ${tableEntryRecord(removableFeatures(), `${cpp}::s_info`, guard!.feature, "Abort", method)}
@@ -1155,9 +1197,9 @@ function cppSourceForCell(type: ClassType, guards: Guards): string {
     )
     .join("");
   const create = `
-const JSC::ClassInfo ${cpp}::s_info = { ${asciiLiteral(name)}, &Base::s_info, nullptr, nullptr, CREATE_METHOD_TABLE(${cpp}) };
-static_assert(sizeof(${cpp}) == ${offsetOfPayload(type) + (refCounted ? 8 : 0)});
-${type.internalFields.map((field, i) => `static_assert(OBJECT_OFFSETOF(${cpp}, m_${field}) == ${offsetOfInternalField(i)});\n`).join("")}
+${type.ownGetters.length > 0 ? `namespace Bun::Bindgen::Generated {\nextern const JSC::HashTable JS${name}Table;\n}\n` : ""}const JSC::ClassInfo ${cpp}::s_info = { ${asciiLiteral(name)}, &Base::s_info, ${type.ownGetters.length > 0 ? `&JS${name}Table` : "nullptr"}, nullptr, CREATE_METHOD_TABLE(${cpp}) };
+static_assert(sizeof(${cpp}) == ${offsetOfPayload(type) + (refCounted ? 8 : (type.structOwner.structSize ?? 0))});
+${type.internalFields.map((field, i) => `static_assert(OBJECT_OFFSETOF(${cpp}, m_${field}) == ${offsetOfInternalField(type, i)});\n`).join("")}
 ${cpp}* ${cpp}::create(JSC::VM& vm, JSC::Structure* structure${refCounted ? ", void* wrapped" : ""})
 {
 ${keepWithInstances}${refCounted ? `    static_assert(OBJECT_OFFSETOF(${cpp}, m_wrapped) == ${offsetOfPayload(type)});\n` : ""}    auto* object = new (NotNull, JSC::allocateCell<${cpp}>(vm${refCounted ? "" : ", allocationSize()"})) ${cpp}(vm, structure${refCounted ? ", wrapped" : ""});
@@ -1165,8 +1207,18 @@ ${keepWithInstances}${refCounted ? `    static_assert(OBJECT_OFFSETOF(${cpp}, m_
     return object;
 }
 `;
-  if (type.base) return create;
+  if (!type.hasOwnStruct) return create;
   return `${create}${
+    type.structForCppSubclass
+      ? `
+extern "C" void ${symbolName(type, "initializePayload")}(JSC::JSGlobalObject*, void* payload);
+void ${cpp}::initializePayload(JSC::JSGlobalObject* globalObject)
+{
+    ${symbolName(type, "initializePayload")}(globalObject, payload());
+}
+`
+      : ""
+  }${
     refCounted && type.estimatedSize
       ? `
 void ${cpp}::finishCreation(JSC::VM& vm)
@@ -1176,11 +1228,21 @@ void ${cpp}::finishCreation(JSC::VM& vm)
 }
 `
       : ""
+  }${
+    type.base
+      ? `
+static void ${destroy}(JSC::JSCell* cell)
+{
+    ${finalize}(${finalized});
+    ${cpp}::Base::destroy(cell);
+}
+`
+      : ""
   }
 void ${cpp}::destroy(JSC::JSCell* cell)
 {
     STATIC_ASSERT_IS_TRIVIALLY_DESTRUCTIBLE(${cpp});
-    ${guard ? guardedCall(removableFeatures(), guard.feature, "Abort", finalize, [finalized]) : `${finalize}(${finalized})`};
+    ${guard ? guardedCall(removableFeatures(), guard.feature, "Abort", destroy, [destroyed]) : `${destroy}(${destroyed})`};
 }
 ${
   cppExtraMemorySize(type, "heapSnapshot")
@@ -1213,9 +1275,7 @@ DEFINE_VISIT_CHILDREN(${cpp});
   }
 void ${cpp}::analyzeHeap(JSC::JSCell* cell, JSC::HeapAnalyzer& analyzer)
 {
-    auto* thisObject = uncheckedDowncast<${cpp}>(cell);
-    analyzer.setWrappedObjectForCell(cell, thisObject->${payload});
-    Base::analyzeHeap(cell, analyzer);
+${type.base && type.internalFields.length === 0 ? "" : `    auto* thisObject = uncheckedDowncast<${cpp}>(cell);\n`}${type.base ? "" : `    analyzer.setWrappedObjectForCell(cell, thisObject->${payload});\n`}    Base::analyzeHeap(cell, analyzer);
 ${type.internalFields.map(field => `    Bun::Bindgen::analyzeInternalField(thisObject, analyzer, thisObject->m_${field}.get(), ${asciiLiteral(field)});\n`).join("")}}
 `;
 }
@@ -1250,29 +1310,38 @@ function cppMethod(type: ClassType, declared: FunctionDefinition): string {
         },
       })
     : declared;
+  const { standInForThis, receiver } = fn.signatures[0] as Method;
   const leadingTypes = isStaticFunction(fn)
     ? []
-    : ["JSC::JSCell*", ...(throughCaller ? protoCallerArguments.map(({ type }) => externType(type)) : [])];
+    : receiver === "value"
+      ? ["JSC::EncodedJSValue"]
+      : ["JSC::JSCell*", ...(throughCaller ? protoCallerArguments.map(({ type }) => externType(type)) : [])];
+  const standIn = standInForThis && standInSymbolName(type, standInForThis);
   return `
 ${fn.signatures.map(method => cppExtern(symbol(method), method, leadingTypes)).join("\n")}
-${cppMethodLinkage(type, fn)}JSC_DECLARE_HOST_FUNCTION(${host});
+${standIn ? `extern "C" SYSV_ABI ${type.cpp}* ${standIn}(JSC::JSGlobalObject*, JSC::EncodedJSValue);\n` : ""}${cppMethodLinkage(type, fn)}JSC_DECLARE_HOST_FUNCTION(${host});
 ${cppHostFunction(
   host,
   fn,
   symbol,
   isStaticFunction(fn)
     ? ""
-    : declared === type.callInstance
-      ? `    auto* thisObject = uncheckedDowncast<${type.cpp}>(callFrame->jsCallee());
+    : receiver === "value"
+      ? `    auto thisObject = JSC::JSValue::encode(callFrame->thisValue().toThis(globalObject, JSC::ECMAMode::strict()));
 `
-      : `    auto* thisObject = ${cppCastThisValue(type, "callFrame->thisValue()")};
-    if (!thisObject) [[unlikely]]
+      : declared === type.callInstance
+        ? `    auto* thisObject = uncheckedDowncast<${type.cpp}>(callFrame->jsCallee());
+`
+        : `    auto* thisObject = ${cppCastThisValue(type, "callFrame->thisValue()")};
+${standIn ? `    if (!thisObject) [[unlikely]]\n        thisObject = ${standIn}(globalObject, JSC::JSValue::encode(callFrame->thisValue()));\n    JSC::EnsureStillAliveScope ensureThisStillAlive { thisObject };\n` : ""}    if (!thisObject) [[unlikely]]
         ${
           (fn.signatures[0] as Method).invalidThis === "undefined"
             ? "return JSC::JSValue::encode(JSC::jsUndefined());"
-            : type.webIDL
-              ? `return WebCore::throwThisTypeError(*globalObject, scope, ${asciiLiteral(type.name)}, ${asciiLiteral(fn.name)});`
-              : `RELEASE_AND_RETURN(scope, Bun::throwInvalidThisCallError(globalObject, callFrame, ${asciiLiteral(type.name)}));`
+            : (fn.signatures[0] as Method).invalidThis === "throwAsNode"
+              ? `return Bun::ERR::INVALID_THIS(scope, globalObject, ${asciiLiteral(type.name)});`
+              : type.webIDL
+                ? `return WebCore::throwThisTypeError(*globalObject, scope, ${asciiLiteral(type.name)}, ${asciiLiteral(fn.name)});`
+                : `RELEASE_AND_RETURN(scope, Bun::throwInvalidThisCallError(globalObject, callFrame, ${asciiLiteral(type.name)}));`
         }
 ${throughCaller ? "    auto allArguments = Bun::Bindgen::variadicArguments(callFrame, 0);\n" : ""}`,
   "",
@@ -1293,6 +1362,47 @@ JSC::CallData ${type.cpp}::getCallData(JSC::JSCell*)
 `
     : ""
 }`;
+}
+
+function cppOwnClocks(type: ClassType): string {
+  if (type.ownClocks.length === 0) return "";
+  const read = (clock: Method) => `Bun::Bindgen::encodeRealNumber(${methodSymbolName(type, clock)}(globalObject))`;
+  const id = (clock: Method) => `js${type.name}InstanceFunction_${clock.name}`;
+  return `${type.ownClocks
+    .map(
+      clock => `
+${cppExtern(methodSymbolName(type, clock), clock, [], "double")}
+static JSC_DECLARE_HOST_FUNCTION(${id(clock)});
+JSC_DEFINE_HOST_FUNCTION(${id(clock)}, (JSC::JSGlobalObject * globalObject, JSC::CallFrame*))
+{
+    return ${read(clock)};
+}
+extern "C" {
+static JSC_DECLARE_JIT_OPERATION_WITHOUT_WTF_INTERNAL(${id(clock)}WithoutTypeCheck, JSC::EncodedJSValue, (JSC::JSGlobalObject*, ${type.cpp}*));
+}
+JSC_DEFINE_JIT_OPERATION(${id(clock)}WithoutTypeCheck, JSC::EncodedJSValue, (JSC::JSGlobalObject * globalObject, ${type.cpp}*))
+{
+    auto& vm = JSC::getVM(globalObject);
+    IGNORE_WARNINGS_BEGIN("frame-address")
+    JSC::CallFrame* callFrame = DECLARE_CALL_FRAME(vm);
+    IGNORE_WARNINGS_END
+    JSC::JITOperationPrologueCallFrameTracer tracer(vm, callFrame);
+    return { ${read(clock)} };
+}
+`,
+    )
+    .join("")}
+extern "C" void ${symbolName(type, "putOwnClocks")}(JSC::JSGlobalObject* globalObject, ${type.cpp}* object)
+{
+    auto& vm = JSC::getVM(globalObject);
+${type.ownClocks
+  .map(
+    clock => `    static const JSC::DOMJIT::Signature ${clock.name}Signature(${id(clock)}WithoutTypeCheck, ${type.cpp}::info(), JSC::DOMJIT::Effect::forWriteKinds(JSC::DFG::AbstractHeapKind::SideState), JSC::SpecDoubleReal);
+    Bun::putDirectNamed(vm, object, ${asciiLiteral(clock.name)}, JSC::JSFunction::create(vm, globalObject, 0, ${asciiLiteral(clock.name)}, ${id(clock)}, JSC::ImplementationVisibility::Public, JSC::NoIntrinsic, JSC::callHostFunctionAsConstructor, &${clock.name}Signature));
+`,
+  )
+  .join("")}}
+`;
 }
 
 function cppCalledFromCpp(type: ClassType, method: Method): string {
@@ -1318,15 +1428,14 @@ ${cppCallBody(
   const isPrimitive = method.returns instanceof PrimitiveType;
   const call = `${symbol}(${[
     signature.takesGlobalObject ? "globalObject" : "globalObject()",
-    "this",
+    ...(signature.isStatic ? [] : ["this"]),
     ...method.args.map((arg, i) => toExtern(`parameter${i}`)),
   ].join(", ")})`;
   return `
-${cppExtern(symbol, method, ["JSC::JSCell*"], isPrimitive ? signature.returns : undefined)}
+${cppExtern(symbol, method, signature.isStatic ? [] : ["JSC::JSCell*"], isPrimitive ? signature.returns : undefined)}
 ${cppMemberFunction(signature, type)}
 {
-    JSC::EnsureStillAliveScope ensureThisStillAlive { this };
-    ${returnsNothing ? call : `return ${isPrimitive ? call : `JSC::JSValue::decode(${call})`}`};
+${signature.isStatic ? "" : "    JSC::EnsureStillAliveScope ensureThisStillAlive { this };\n"}    ${returnsNothing ? call : `return ${isPrimitive ? call : `JSC::JSValue::decode(${call})`}`};
 }
 `;
 }
@@ -1392,6 +1501,12 @@ ${cppSetterPrologue(type)}
 
 function cppInternalFieldAccessor(type: ClassType, accessor: InternalFieldAccessor): string {
   const field = `thisObject->m_${accessor.internalField}`;
+  const holdsString = type.internalFieldClasses.get(accessor.internalField)?.typeOfJSValue instanceof LocalStringType;
+  const ifEmpty = holdsString
+    ? "jsEmptyString(thisObject->vm())"
+    : accessor.ifEmpty === null
+      ? "jsNull()"
+      : "jsUndefined()";
   return `
 ${cppGetterLinkage(type)}JSC_DECLARE_CUSTOM_GETTER(${getterHostFunctionName(type, accessor)});
 JSC_DEFINE_CUSTOM_GETTER(${getterHostFunctionName(type, accessor)}, (JSC::JSGlobalObject*, JSC::EncodedJSValue thisValue, JSC::PropertyName))
@@ -1399,7 +1514,7 @@ JSC_DEFINE_CUSTOM_GETTER(${getterHostFunctionName(type, accessor)}, (JSC::JSGlob
     // DOMAttribute: JSC has checked the receiver's ClassInfo.
     auto* thisObject = uncheckedDowncast<${type.cpp}>(JSC::JSValue::decode(thisValue));
     JSC::JSValue value = ${field}.get();
-    return JSC::JSValue::encode(value ? value : JSC::jsUndefined());
+    return JSC::JSValue::encode(value ? value : JSC::${ifEmpty});
 }
 ${accessor.hasSetter ? cppInternalFieldSetter(type, accessor) : ""}`;
 }
@@ -1466,14 +1581,20 @@ function cppSourceForClass(type: ClassType, guards: Guards): string {
   const { name } = type;
   const classGuard = guardOfClass(type, guards);
   /** A member the table gives no feature of its own has the one of its class, and the entry of neither. */
-  // Not a static accessor: reading it gives its value with or without the feature of the class.
-  const guardOfMember = (isStatic: boolean, member: string, isAccessor = false): EntryPointGuard =>
-    guards.ofPath(textOfClassMember(name, isStatic ? "static" : "proto", member, guards)) ??
-    (isStatic && isAccessor ? null : classGuard && { feature: classGuard.feature });
+  const guardOfMember = (isStatic: boolean, member: string, isAccessor = false): EntryPointGuard => {
+    // Reading it gives its value with or without the feature of the class. An instance leads to its constructor.
+    const isStaticAccessor = isStatic && isAccessor;
+    if (type.outlivesFeature ? isStatic || isAccessor : type.webIDL && isStaticAccessor) return null;
+    return (
+      guards.ofPath(textOfClassMember(name, isStatic ? "static" : "proto", member, guards)) ??
+      (type.outlivesFeature || isStaticAccessor ? null : classGuard && { feature: classGuard.feature })
+    );
+  };
   const records: string[] = [];
   const pointer = (isStatic: boolean, member: string, symbol: string, isAccessor = false) => {
     const guard = guardOfMember(isStatic, member, isAccessor);
-    const table = `JS${name}${isStatic ? "Constructor" : "Prototype"}TableValues`;
+    const isOwn = !isStatic && type.ownGetters.some(getter => getter.name === member);
+    const table = `JS${name}${isOwn ? "" : isStatic ? "Constructor" : "Prototype"}TableValues`;
     if (guard)
       records.push(tableEntryRecord(removableFeatures(), table, guard.feature, "Throw", symbol, guard.builtin));
     return symbol;
@@ -1488,7 +1609,7 @@ function cppSourceForClass(type: ClassType, guards: Guards): string {
   const methodRow = (fn: FunctionDefinition) =>
     row(
       fn.name,
-      `JSC::PropertyAttribute::Function${type.writable ? "" : " | JSC::PropertyAttribute::ReadOnly"}${attributes()}`,
+      `JSC::PropertyAttribute::Function${type.writable ? "" : " | JSC::PropertyAttribute::ReadOnly"}${attributes(undefined, (fn.signatures[0] as Method).enumerable)}`,
       `JSC::HashTableValue::NativeFunctionType, ${pointer(isStaticFunction(fn), fn.name, methodHostFunctionName(type, fn))}, ${fn.length}`,
     );
   // DOMAttribute has JSC check that the receiver is an instance. A static getter ignores it, and a forBind getter's is a bound function.
@@ -1497,7 +1618,7 @@ function cppSourceForClass(type: ClassType, guards: Guards): string {
     const isStatic = getter instanceof Getter && getter.isStatic;
     return row(
       getter.name,
-      `${assignable ? "" : "JSC::PropertyAttribute::ReadOnly | "}JSC::PropertyAttribute::CustomAccessor${type.forBind || (getter instanceof Getter && getter.isStatic) ? "" : " | JSC::PropertyAttribute::DOMAttribute"}${getter instanceof Getter ? attributes(getter.configurable, getter.enumerable) : attributes()}`,
+      `${assignable ? "" : "JSC::PropertyAttribute::ReadOnly | "}JSC::PropertyAttribute::Custom${getter instanceof Getter && getter.looksLikeData ? "Value" : "Accessor"}${type.forBind || (getter instanceof Getter && getter.isStatic) ? "" : " | JSC::PropertyAttribute::DOMAttribute"}${attributes(getter instanceof Getter ? getter.configurable : undefined, getter.enumerable)}`,
       `JSC::HashTableValue::GetterSetterType, ${pointer(isStatic, getter.name, isStatic ? getterSymbolName(type, getter) : getterHostFunctionName(type, getter), true)}, ${assignable ? pointer(isStatic, getter.name, setterHostFunctionName(type, getter), true) : "0"}`,
     );
   };
@@ -1516,7 +1637,7 @@ function cppSourceForClass(type: ClassType, guards: Guards): string {
   const constantRow = (constant: Constant) =>
     row(
       constant.name,
-      `JSC::PropertyAttribute::ConstantInteger | JSC::PropertyAttribute::ReadOnly${attributes(constant.configurable, constant.enumerable)}`,
+      `JSC::PropertyAttribute::ConstantInteger | JSC::PropertyAttribute::ReadOnly${attributes(isConstantConfigurable(type, constant), constant.enumerable)}`,
       `JSC::HashTableValue::ConstantType, ${constant.value}`,
     );
   /** In the order the schema has them, which `for-in` shows. */
@@ -1536,7 +1657,7 @@ function cppSourceForClass(type: ClassType, guards: Guards): string {
               ? constantRow(member)
               : getterRow(member),
       );
-  const domPrototype = `WebCore::JSDOMPrototype<${type.cpp}>`;
+  const domPrototype = `JS${name}Prototype`;
   const prototypeRows = [
     ...(type.webIDL
       ? [
@@ -1553,6 +1674,13 @@ function cppSourceForClass(type: ClassType, guards: Guards): string {
   const table = (id: string, rows: string[]) =>
     rows.length > 0 ? `static const JSC::HashTableValue ${id}[] = {\n${rows.join("\n")}\n};\n` : "";
   const span = (id: string, rows: string[]) => (rows.length > 0 ? id : "{}");
+  const cppTableOfInstances = () => {
+    if (type.ownGetters.length === 0) return "";
+    const { index, mask } = indexOfTable(type.ownGetters.map(getter => getter.name));
+    return `${table(`JS${name}TableValues`, rowsOf(type.ownGetters))}static const JSC::CompactHashIndex JS${name}TableIndex[] = { ${index.map(({ value, next }) => `{ ${value}, ${next} }`).join(", ")} };
+const JSC::HashTable Bun::Bindgen::Generated::JS${name}Table = { ${type.ownGetters.length}, ${mask}, true, ${type.cpp}::info(), JS${name}TableValues, JS${name}TableIndex };
+`;
+  };
   const privateFunctions = type.functions.filter(privateSymbol);
   const symbolFunctions = type.functions.filter(fn => wellKnownSymbol(fn.name));
   const symbolBuiltins = type.builtins.filter(builtin => wellKnownSymbol(builtin.name));
@@ -1582,17 +1710,18 @@ ${privateFunctions
         `    prototype->putDirectBuiltinFunctionWithoutTransition(vm, globalObject, ${cppSymbol(builtin.name)}, ${builtinCodeGenerator(builtin)}(vm), static_cast<unsigned>(JSC::PropertyAttribute::DontEnum));\n`,
     )
     .join("")}${
-    type.prototypeBase === "Error"
+    type.prototypeBase === "Error" && !type.webIDL
       ? `    prototype->putDirectWithoutTransition(vm, vm.propertyNames->name, JSC::jsString(vm, WTF::String(${asciiLiteral(name)})), static_cast<unsigned>(JSC::PropertyAttribute::ReadOnly));\n`
       : ""
   }    Bun::putToStringTagWithoutTransition(vm, prototype, ${type.cpp}::info());`;
   return `${cppSourceForCell(type, guards)}
-${type.nativeFunctions.map(fn => cppMethod(type, fn)).join("")}${type.methods
+${type.nativeFunctions.map(fn => cppMethod(type, fn)).join("")}${cppOwnClocks(type)}${type.methods
     .filter(method => method.calledFromCpp)
     .map(method => cppCalledFromCpp(type, method))
     .join(
       "",
     )}${type.calledFromRust.map(member => cppCalledFromRust(type, member)).join("")}${type.getters.map(getter => cppGetter(type, getter)).join("")}${type.internalFieldAccessors.map(accessor => cppInternalFieldAccessor(type, accessor)).join("")}${type.staticGetters.map(getter => cppStaticGetter(type, getter)).join("")}
+${type.webIDL ? cppWebIDLAliases(type) : ""}${table(`JS${name}PrototypeTableValues`, prototypeRows)}${table(`JS${name}ConstructorTableValues`, constructorRows)}${cppTableOfInstances()}
 ${
   type.webIDL
     ? cppWebIDLConstructor(type, classGuard)
@@ -1625,7 +1754,6 @@ ${
 `
       : ""
 }
-${table(`JS${name}PrototypeTableValues`, prototypeRows)}${table(`JS${name}ConstructorTableValues`, constructorRows)}
 ${
   type.webIDL
     ? `template<> void ${domPrototype}::finishCreation(JSC::VM& vm)
@@ -1640,7 +1768,7 @@ ${finishPrototype}
 void Bun::Bindgen::Generated::setup${name}ClassStructure(JSC::LazyClassStructure::Initializer& init)
 {
     auto* globalObject = uncheckedDowncast<Zig::GlobalObject>(init.global);${recordStatements()}
-    init.setStructure(${type.cpp}::createStructure(init.vm, globalObject, ${domPrototype}::create(init.vm, *globalObject, globalObject->objectPrototype())));
+    init.setStructure(${type.cpp}::createStructure(init.vm, globalObject, ${domPrototype}::create(init.vm, *globalObject, ${type.base ? `${type.base.cpp}::prototype(init.vm, *globalObject)` : `globalObject->${type.prototypeBase === "Error" ? "error" : "object"}Prototype()`})));
     globalObject->didCreateDOMStructure(init.structure);
 }`
     : `void Bun::Bindgen::Generated::setup${name}ClassStructure(JSC::LazyClassStructure::Initializer& init)
@@ -1661,9 +1789,9 @@ ${
 
 ${
   type.refCounted
-    ? `extern "C" JSC::EncodedJSValue ${symbolName(type, "create")}(Zig::GlobalObject* globalObject, void* wrapped)
+    ? `extern "C" JSC::EncodedJSValue ${symbolName(type, "create")}(JSC::JSGlobalObject* globalObject, void* wrapped)
 {
-    return JSC::JSValue::encode(${type.cpp}::create(JSC::getVM(globalObject), globalObject->m_bindgenAdditions.m_classes[${type.classIndex}].get(globalObject), wrapped));
+    return JSC::JSValue::encode(Bun::Bindgen::createWrapper<${type.cpp}>(globalObject, wrapped));
 }
 ${
   type.passStructure
@@ -1674,9 +1802,9 @@ ${
 `
     : ""
 }`
-    : `extern "C" JSC::JSCell* ${symbolName(type, "create")}(Zig::GlobalObject* globalObject, JSC::Structure* structure)
+    : `extern "C" JSC::JSCell* ${symbolName(type, "create")}(JSC::JSGlobalObject* globalObject, JSC::Structure* structure)
 {
-    return ${type.cpp}::create(JSC::getVM(globalObject), structure ? structure : globalObject->m_bindgenAdditions.m_classes[${type.classIndex}].get(globalObject));
+    return ${type.cpp}::create(JSC::getVM(globalObject), structure ? structure : Bun::Bindgen::structureForClass<${type.cpp}>(globalObject));
 }`
 }
 ${
@@ -1730,37 +1858,66 @@ ${cppConstructorSignature(type)}
 }`;
 }
 
+export const isConstantConfigurable = (type: ClassType, constant: Constant) =>
+  constant.configurable ?? (type.configurable && !type.webIDL);
+
+/** A macro does not take a type that has a comma. */
+const cppWebIDLAliases = ({ name, cpp, immutablePrototype, illegalConstructor, errorCodeIfCalled }: ClassType) =>
+  `using JS${name}Prototype = WebCore::JSDOMPrototype<${cpp}${immutablePrototype ? ", JSC::IsImmutablePrototypeExoticObject" : ""}>;
+using JS${name}DOMConstructor = WebCore::JSDOMConstructor${illegalConstructor ? "NotConstructable" : ""}<${cpp}${errorCodeIfCalled ? `, Bun::ErrorCode::${errorCodeIfCalled}` : ""}>;
+`;
+
 /** What WebCore's templates leave to each class, but for what fills the prototype. */
 function cppWebIDLConstructor(type: ClassType, guard: Guard | null): string {
   const { name, cpp } = type;
   const construct = type.construct!;
-  const constructor = `WebCore::JSDOMConstructor<${cpp}>`;
-  const prototype = `WebCore::JSDOMPrototype<${cpp}>`;
+  const constructor = `JS${name}DOMConstructor`;
+  const prototype = `JS${name}Prototype`;
   const classInfo = (cell: string) =>
     `template<> const JSC::ClassInfo ${cell}::s_info = { ${asciiLiteral(name)}, &Base::s_info, nullptr, nullptr, CREATE_METHOD_TABLE(${cell}) };`;
   const takeStructure = [
     `JSC::Structure* structure = Bun::Bindgen::structureForNewTargetAsWebIDL<${cpp}>(globalObject, callFrame);`,
     ...cppReturnIfFailed("!!structure", "{}").split("\n"),
   ];
-  return `${construct.signatures.map(signature => cppExtern(constructSymbolName(type, signature), signature, ["JSC::Structure*"])).join("\n")}
+  const onDemand = type.structureOnDemand;
+  const constructs =
+    () => `${construct.signatures.map(signature => cppExtern(constructSymbolName(type, signature), signature, [onDemand ? "JSC::CallFrame*" : "JSC::Structure*"])).join("\n")}
 ${cppHostFunctionBody(
   `template<> JSC::EncodedJSValue JSC_HOST_CALL_ATTRIBUTES ${constructor}::construct(JSC::JSGlobalObject* globalObject, JSC::CallFrame* callFrame)`,
   `construct${name}`,
   construct,
   signature =>
-    cppCallBody(signature, constructSymbolName(type, signature), ["structure"], undefined, undefined, takeStructure),
+    onDemand
+      ? cppCallBody(signature, constructSymbolName(type, signature), ["callFrame"])
+      : cppCallBody(
+          signature,
+          constructSymbolName(type, signature),
+          ["structure"],
+          undefined,
+          undefined,
+          takeStructure,
+        ),
   "",
   guard
     ? `    ${hostFunctionDefinitionRecord(removableFeatures(), guard.feature, `${constructor}::construct`, guard.builtin)}\n`
     : "",
 )}
 JSC_ANNOTATE_HOST_FUNCTION(JS${name}ConstructorConstruct, ${constructor}::construct);
-${classInfo(constructor)}
+${
+  onDemand
+    ? `extern "C" JSC::Structure* ${symbolName(type, "structureForNewTarget")}(JSC::JSGlobalObject* globalObject, JSC::CallFrame* callFrame)
+{
+    return Bun::Bindgen::structureForNewTargetAsWebIDL<${cpp}>(globalObject, callFrame);
+}
+`
+    : ""
+}`;
+  return `${type.illegalConstructor ? "" : constructs()}${classInfo(constructor)}
 ${classInfo(prototype)}
 template<> void ${constructor}::initializeProperties(JSC::VM& vm, WebCore::JSDOMGlobalObject& globalObject)
 {
     initializeBaseProperties(vm, ${construct.length}, ${asciiLiteral(name)}, ${cpp}::prototype(vm, globalObject));
-}
+${type.staticMembers.length > 0 ? `    Bun::reifyStaticPropertyTable(vm, ${cpp}::info(), JS${name}ConstructorTableValues, *this);\n` : ""}}
 
 JSC::JSValue ${cpp}::getConstructor(JSC::VM& vm, const JSC::JSGlobalObject* globalObject)
 {
@@ -1769,9 +1926,10 @@ JSC::JSValue ${cpp}::getConstructor(JSC::VM& vm, const JSC::JSGlobalObject* glob
 `;
 }
 
-/** The fields follow the `JSC::JSDestructibleObject`, which is 24 bytes. */
-const offsetOfInternalField = (index: number) => 24 + 8 * index;
-const offsetOfPayload = (type: ClassType) => offsetOfInternalField(type.root.internalFields.length);
+/** The fields follow the struct of the base or the `JSC::JSDestructibleObject`, which is 24 bytes. */
+const offsetOfInternalField = ({ structOwner: { base } }: ClassType, index: number): number =>
+  (base ? offsetOfPayload(base) + base.structSize! : 24) + 8 * index;
+const offsetOfPayload = (type: ClassType) => offsetOfInternalField(type, type.structOwner.internalFields.length);
 /** A larger cell would not be in a `MarkedBlock`. C++ checks it against `MarkedSpace::largeCutoff`. */
 const maxCellSize = 8000;
 
@@ -1785,6 +1943,12 @@ const cppLeadingOfFunction = (fn: FunctionDefinition) => [
 function cppThrowIfArgumentsMissing(signature: Signature): string {
   const names = signature.args.slice(0, signature.requiredArguments).map(arg => `"${arg.name}"`);
   if (names.length === 0) return "";
+  if (signature.webIDL)
+    return `    if (callFrame->argumentCount() < ${names.length}) [[unlikely]] {
+        JSC::throwException(globalObject, scope, WebCore::createNotEnoughArgumentsErrorBun(globalObject));
+        return {};
+    }
+`;
   const message = `The ${new Intl.ListFormat("en").format(names)} argument${names.length > 1 ? "s" : ""} must be specified`;
   return `    if (callFrame->argumentCount() < ${names.length}) [[unlikely]]
         return Bun::ERR::MISSING_ARGS(scope, globalObject, ${asciiLiteral(message)});
@@ -1907,8 +2071,10 @@ extern "C" SYSV_ABI JSC::EncodedJSValue js2native_bindgen_${fn.origin!.stem}_${f
 
 const webIDLHeaders = [
   "JSDOMConstructor.h",
+  "JSDOMConstructorNotConstructable.h",
   "JSDOMExceptionHandling.h",
   "JSDOMGlobalObjectInlines.h",
+  "JSDOMOperation.h",
   "JSDOMPrototype.h",
 ];
 
@@ -1921,9 +2087,11 @@ export function cppSource(file: SchemaFile, guards: Guards): string {
     for (const signature of fn.signatures) {
       for (const arg of signature.args) arg.type.getHeaders(headers);
       if (signature.cppInlineBody) headers.add(signature.cppInlineBody.header);
+      if (signature.webIDL) headers.add("JSDOMOperation.h");
     }
   }
   for (const type of file.types) {
+    for (const dependency of type.dependencies) dependency.getHeaders(headers);
     if (!(type instanceof ClassType)) continue;
     for (const used of type.signatureTypes) used.getHeaders(headers);
     if (type.builtins.length > 0) headers.add("WebCoreJSBuiltins.h");
@@ -1942,6 +2110,12 @@ export function cppSource(file: SchemaFile, guards: Guards): string {
   if (file.types.some(type => type instanceof ClassType)) systemHeaders.unshift("JavaScriptCore/HeapAnalyzer.h");
   if (accepted.some(type => !type.allowArray)) systemHeaders.unshift("JavaScriptCore/ArrayConstructor.h");
   if (file.namespaces.length > 0) systemHeaders.push("JavaScriptCore/ObjectConstructor.h");
+  if (file.types.some(type => type instanceof ClassType && type.ownClocks.length > 0))
+    systemHeaders.push(
+      "JavaScriptCore/DFGAbstractHeap.h",
+      "JavaScriptCore/DOMJITSignature.h",
+      "JavaScriptCore/FrameTracers.h",
+    );
   return `${banner(file.origin)}#include "root.h"
 #include "Generated${file.origin.namespace}.h"
 #include "ZigGlobalObject.h"
@@ -1957,7 +2131,9 @@ ${[...headers].map(header => `#include "${header}"\n`).join("")}${systemHeaders.
     )
     .join("")}${file.functions
     .map(fn => cppSourceForFunction(fn, guardOfFunction(fn, namespaceOf.get(fn), guards)))
-    .join("")}${file.namespaces.map(namespace => cppSourceForNamespace(namespace, file.origin)).join("")}`;
+    .join(
+      "",
+    )}${file.namespaces.map(namespace => cppSourceForNamespace(namespace, file.origin)).join("")}${file.natives.map(cppSourceForNative).join("")}`;
 }
 
 /** Included by headers most of the C++ includes, so it holds only what sizes their members. */
@@ -2020,7 +2196,17 @@ function rustLayoutAssert(rustType: string, type: Type): string {
 }
 
 /** Names the generated thunks use themselves. */
-const reservedArgumentNames = new Set(["global", "this", "this_value", "callee", "structure", "cx", "heap", "result"]);
+const reservedArgumentNames = new Set([
+  "global",
+  "this",
+  "this_value",
+  "callee",
+  "structure",
+  "new_target",
+  "cx",
+  "heap",
+  "result",
+]);
 
 function rustArgumentName(arg: { name: string }): string {
   const name = snakeCase(arg.name);
@@ -2073,7 +2259,7 @@ const rustThunk = (symbol: string, parameters: string[], returns: string, body: 
 pub fn ${symbol}(${["global: *mut JSGlobalObject", ...parameters].join(", ")}) -> ${returns} {
     // SAFETY: called by ${calledByJSC ? "JSC" : "generated C++ or by compiled code"}, whose frame holds what it passes until this returns.
     unsafe {
-        bindgen::JsScope::with(global, |cx| {
+        bindgen::JsScope::with(global, |${/\bcx\b/.test(body) ? "cx" : "_"}| {
 ${indent(body, 12)}
         })
     }
@@ -2104,6 +2290,10 @@ ${
     ? `impl ${type.name} {
     #[inline]
     pub fn to_js<'a>(self, heap: &bindgen::JsHeap<'a>) -> ${jsValueResult} {
+        Ok(self.to_js_string(heap).as_value())
+    }
+    #[inline]
+    ${type.toJS ? "pub " : ""}fn to_js_string<'a>(self, heap: &bindgen::JsHeap<'a>) -> bindgen::JsLocal<'a, bun_jsc::JSAtomString> {
         // SAFETY: the values of this enumeration start there in the table.
         unsafe { bindgen::to_js::enumeration_value(heap, ${type.firstEnumerationValueIndex} + self as u32) }
     }
@@ -2311,10 +2501,12 @@ function rustForClass(type: ClassType, scope: RustScope): string {
     ref: [refCounted ? "wrapped" : "this.payload_ref()"],
     mut: ["this.payload_mut()"],
     static: [],
+    value: ["this"],
   };
   type Receiver = keyof typeof receiverArgument;
   const takeThis = (receiver: Receiver, passThis: boolean) => {
     if (receiver === "static") return "";
+    if (receiver === "value") return "let this = bindgen::JsLocal::from_extern(this, &cx.heap);\n";
     const wrapped = `let wrapped = bindgen::class_ref_from_extern::<${rustPath}>(&*this.byte_add(${offsetOfPayload(type)}).cast(), &cx.heap);\n`;
     const wrapper = `let this = bindgen::JsWrapper::<${rustPath}>::from_extern(core::ptr::NonNull::new_unchecked(this), &cx.heap);\n`;
     return (refCounted ? wrapped : "") + (passThis || !refCounted ? wrapper : "");
@@ -2336,14 +2528,14 @@ function rustForClass(type: ClassType, scope: RustScope): string {
     const returnsPointer = refCounted && !type.passStructure;
     const call = `<${rustTarget}>::${signature.rustName}(${[
       ...capabilityArgument[signature.capability],
-      ...(type.passStructure ? ["bindgen::JsStructure::from_extern(structure, &cx.heap)"] : []),
+      ...(type.passStructure ? ["structure"] : []),
       ...rustArguments(signature),
     ].join(", ")})`;
     thunks += rustThunk(
       constructSymbolName(type, signature),
       [...(returnsPointer ? [] : ["structure: *mut core::ffi::c_void"]), ...rustExternParameters(signature, scope)],
       returnsPointer ? `Option<bun_ptr::RefPtr<${rustPath}>>` : "JSValue",
-      `${rustTakeArguments(signature.args, scope)}let result = ${infallible(call, signature.throws)};
+      `${type.passStructure ? `let structure = bindgen::${type.structureOnDemand ? "JsNewTarget" : "JsStructure"}::from_extern(structure, &cx.heap);\n` : ""}${rustTakeArguments(signature.args, scope)}let result = ${infallible(call, signature.throws)};
 ${
   returnsPointer
     ? "bindgen::host_fn_construct_return(cx, result)"
@@ -2351,6 +2543,15 @@ ${
       ? "bindgen::host_fn_return(cx, result, bindgen::to_js::any)"
       : "bindgen::host_fn_return(cx, result, |heap, value| bindgen::to_js::any(heap, bindgen::JsWrapper::create_with_structure(heap, structure, value)))"
 }`,
+    );
+  }
+
+  for (const rustName of standInsOf(type)) {
+    thunks += rustThunk(
+      standInSymbolName(type, rustName),
+      ["this_value: JSValue"],
+      "JSValue",
+      `<${rustTarget}>::${rustName}(&cx.heap, bindgen::JsLocal::from_extern(this_value, &cx.heap)).map_or(JSValue::ZERO, bindgen::JsWrapper::<${rustPath}>::to_js)`,
     );
   }
 
@@ -2373,7 +2574,7 @@ ${
     thunks += rustThunk(
       methodSymbolName(type, method),
       [
-        ...(isStatic ? [] : ["this: *mut core::ffi::c_void"]),
+        ...(isStatic ? [] : [method.receiver === "value" ? "this: JSValue" : "this: *mut core::ffi::c_void"]),
         ...rustExternParameters({ args } as unknown as Signature, scope),
       ],
       ...((!method.isProperty && method.returns instanceof PrimitiveType
@@ -2417,9 +2618,9 @@ ${rustHoldResult(getter.type, { member: `${type.name}.${getter.name}` }, `bindge
   }
 
   return `${
-    type.base
+    !type.hasOwnStruct
       ? rustDeclareCreateCell(type)
-      : `${refCounted ? rustForRefCounted(type) : rustForPayload(type)}
+      : `${refCounted ? rustForRefCounted(type) : rustForPayload(type, scope)}
 #[unsafe(no_mangle)]
 pub static ${symbolName(type, "structSize")}: usize = size_of::<${rustPath}>();
 `
@@ -2436,15 +2637,32 @@ pub extern "C" fn ${symbolName(type, key)}(this: &${rustPath}) -> usize {
     type.passStructure
       ? `// SAFETY: \`create_with_structure\` creates an instance of this class.
 unsafe impl bindgen::JsCreateWithStructure for ${rustPath} {
-    type Wrapped = ${refCounted ? "bun_ptr::RefPtr<Self>" : "Self"};
+    type Wrapped = ${refCounted ? "bun_ptr::RefPtr<Self>" : type.base ? `(${type.base.rustPathIn(scope)}, Self)` : "Self"};
     #[inline]
     unsafe fn create_with_structure<'a>(heap: &bindgen::JsHeap<'a>, structure: *mut core::ffi::c_void, wrapped: Self::Wrapped) -> bindgen::JsWrapper<'a, Self> {
         // SAFETY: ${refCounted ? "the object takes over the ref." : "forwarded."}
         unsafe { ${
           refCounted
             ? `bindgen::JsWrapper::from_extern(${symbolName(type, "createWithStructure")}(heap.global().as_mut_ptr(), structure, wrapped), heap)`
-            : "bindgen::JsWrapper::create_with_structure(heap, structure, wrapped)"
+            : type.base
+              ? "bindgen::JsWrapper::create_derived(heap, structure, wrapped.0, wrapped.1)"
+              : "bindgen::JsWrapper::create_with_structure(heap, structure, wrapped)"
         } }
+    }
+}
+`
+      : ""
+  }${
+    type.structureOnDemand
+      ? `unsafe extern "C" {
+    fn ${symbolName(type, "structureForNewTarget")}(global: *mut JSGlobalObject, frame: *mut core::ffi::c_void) -> *mut core::ffi::c_void;
+}
+// SAFETY: it is a structure of this class.
+unsafe impl bindgen::JsStructureOnDemand for ${rustPath} {
+    #[inline]
+    unsafe fn structure_for_new_target(global: *mut JSGlobalObject, frame: *mut core::ffi::c_void) -> *mut core::ffi::c_void {
+        // SAFETY: forwarded.
+        unsafe { ${symbolName(type, "structureForNewTarget")}(global, frame) }
     }
 }
 `
@@ -2458,12 +2676,12 @@ unsafe extern "C" {
 }
 `;
 
-function rustForPayload(type: ClassType): string {
+function rustForPayload(type: ClassType, scope: RustScope): string {
   const { rustPath } = type;
   return `${rustDeclareCreateCell(type)}// SAFETY: the offset is \`static_assert\`ed against the C++ cell.
 unsafe impl bindgen::JsPayload for ${rustPath} {
     const PAYLOAD_OFFSET: usize = ${offsetOfPayload(type)};
-    const SHARED_THIS: bool = ${type.sharedThis};
+    const SHARED_THIS: bool = ${type.sharedThis};${type.base ? "\n    const FOLLOWS_PAYLOAD_OF_BASE: bool = true;" : ""}
     #[inline(always)]
     unsafe fn create_cell(global: *mut JSGlobalObject, structure: *mut core::ffi::c_void) -> core::ptr::NonNull<core::ffi::c_void> {
         // SAFETY: forwarded.
@@ -2478,7 +2696,40 @@ unsafe impl bindgen::JsPayload for ${rustPath} {
         : ""
     }
 }
-${type.sharedThis ? rustImplJsClass(type, "bindgen::JsPayload::into_js_wrapper(self, global).to_js()") : ""}
+${
+  type.base
+    ? `// SAFETY: the C++ class is a subclass of that of the base.
+unsafe impl bindgen::JsDerived for ${rustPath} {
+    type Base = ${type.base.rustPathIn(scope)};
+}`
+    : type.sharedThis
+      ? rustImplJsClass(type, "bindgen::JsPayload::into_js_wrapper(self, global).to_js()")
+      : ""
+}${
+    type.sharedThis
+      ? `
+// SAFETY: C++ casts it.
+unsafe impl bindgen::JsInstance for ${rustPath} {
+    #[inline]
+    fn is_instance(value: JSValue) -> bool {
+        !${symbolName(type, "fromJS")}(value).is_null()
+    }
+}`
+      : ""
+  }${
+    type.structSize === undefined
+      ? ""
+      : `\nconst _: () = assert!(size_of::<${rustPath}>() <= ${type.structSize}, "larger than its structSize");`
+  }${
+    type.structForCppSubclass
+      ? `
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ${symbolName(type, "initializePayload")}(global: &JSGlobalObject, payload: *mut ${rustPath}) {
+    // SAFETY: it is in a cell that was just allocated.
+    unsafe { payload.write(<${rustPath}>::${type.structForCppSubclass}(bindgen::JsHeap::from_global(global))) }
+}`
+      : ""
+  }
 // A cell is at a multiple of 8, and so is the payload in it.
 const _: () = assert!(align_of::<${rustPath}>() <= 8);
 const _: () = assert!(${offsetOfPayload(type)} + size_of::<${rustPath}>() <= ${maxCellSize}, "too large to be stored in its JS object: box its largest field");
@@ -2486,7 +2737,7 @@ const _: () = assert!(${offsetOfPayload(type)} + size_of::<${rustPath}>() <= ${m
 pub unsafe extern "C" fn ${classSymbolName(type, "finalize")}(payload: *mut ${rustPath}) {
     // SAFETY: the sweeper calls this once, on an initialized payload nothing refers to.
     unsafe {
-        ${type.thisValue ? "bun_jsc::HasJsRef::finalize_js_ref(&*payload);\n        " : ""}core::ptr::drop_in_place(payload)
+        ${type.thisValue ? "bun_jsc::HasJsRef::finalize_js_ref_to(&*payload, bindgen::JsPayload::wrapper_value(&*payload));\n        " : ""}core::ptr::drop_in_place(payload)
     }
 }
 ${rustImplHasJsRef(type)}`;
@@ -2551,10 +2802,37 @@ ${
         unsafe { bindgen::constructor_for_class(global, ${type.classIndex}) }
     }
 `
-    : ""
+    : type.construct
+      ? `    #[inline]
+    pub fn constructor<'a>(heap: &bindgen::JsHeap<'a>) -> bindgen::JsLocal<'a> {
+        bun_jsc::jsc_abi_extern! {
+            safe fn js2native_bindgen_${type.origin!.stem}_${name}<'a>(realm: &bindgen::JsHeap<'a>) -> bindgen::JsLocal<'a>;
+        }
+        js2native_bindgen_${type.origin!.stem}_${name}(heap.default_realm())
+    }
+`
+      : ""
 }${
-    type.base
-      ? `    /// A new instance, which owns \`payload\`.
+    type.hasTwoStructs
+      ? `    /// A new instance, which owns both.
+    #[inline]
+    pub fn create<'a>(heap: &bindgen::JsHeap<'a>, base: ${type.base!.rustPathIn(scope)}, payload: ${rustPath}) -> bindgen::JsWrapper<'a, ${rustPath}> {
+        // SAFETY: a null structure is the class's own.
+        ${type.ownClocks.length > 0 ? "let this = " : ""}unsafe { bindgen::JsWrapper::create_derived(heap, core::ptr::null_mut(), base, payload) }${
+          type.ownClocks.length > 0
+            ? `;
+        unsafe extern "C" {
+            fn ${symbolName(type, "putOwnClocks")}(global: *mut JSGlobalObject, this: JSValue);
+        }
+        // SAFETY: it is an instance. To define a property of it runs no JavaScript.
+        unsafe { ${symbolName(type, "putOwnClocks")}(heap.global().as_mut_ptr(), this.to_js()) };
+        this`
+            : ""
+        }
+    }
+`
+      : type.base
+        ? `    /// A new instance, which owns \`payload\`.
     #[inline]
     pub fn create<'a>(heap: &bindgen::JsHeap<'a>, payload: ${rustPath}) -> bindgen::JsWrapper<'a, ${rustPath}> {
         // SAFETY: the cell of a subclass is laid out as its base's. A null structure is the subclass's own.
@@ -2566,7 +2844,7 @@ ${
         create(bindgen::JsHeap::from_global(global), payload)
     }
 `
-      : ""
+        : ""
   }${
     type.sharedThis
       ? `    #[inline]
@@ -2614,25 +2892,47 @@ ${
   }${type.internalFields
     .map((field, index) => {
       const id = snakeCase(field);
-      const offset = offsetOfInternalField(index);
+      const offset = offsetOfInternalField(type, index);
       const cell = type.internalFieldClasses.get(field);
-      if (cell) {
-        if (!cell.rust) return "";
-        const wrapper = `bindgen::JsWrapper<'a, ${rustPath}>`;
-        return `    /// \`None\` if the field is empty.
-    #[inline]
-    pub fn ${rustIdent(id)}<'a>(this: ${wrapper}, heap: &bindgen::JsHeap<'a>) -> Option<${cell.rust}> {
-        // SAFETY: the field at this offset is a \`WriteBarrier<${cell.cpp}>\`, and the caller's frame holds what is read from it.
-        unsafe { bindgen::internal_field_at(this.to_js(), ${offset}).map(|cell| <${cell.rust}>::from_extern(cell, heap)) }
-    }
-    #[inline]
-    pub fn set_${id}<'a>(this: ${wrapper}, heap: &bindgen::JsHeap<'a>, value: ${cell.rust}) {
-        // SAFETY: as above. To store runs no JavaScript, and no property returns the field.
-        unsafe { bindgen::set_internal_field_at(this.to_js(), heap.global(), ${offset}, value.to_js()) }
+      const wrapper = `bindgen::JsWrapper<'a, ${rustPath}>`;
+      const clear = `    #[inline]
+    pub fn clear_${id}(this: bindgen::JsWrapper<'_, ${rustPath}>) {
+        // SAFETY: as above.
+        unsafe { bindgen::clear_internal_field_at(this.to_js(), ${offset}) }
     }
 `;
+      if (cell) {
+        const rust = cell.rustType(scope);
+        if (!rust) return "";
+        return `    /// \`None\` if the field is empty.
+    #[inline]
+    pub fn ${rustIdent(id)}<'a>(this: ${wrapper}, heap: &bindgen::JsHeap<'a>) -> Option<${rust}> {
+        // SAFETY: the field at this offset is a \`WriteBarrier<${cell.cpp}>\`, and the caller's frame holds what is read from it.
+        unsafe { bindgen::internal_field_at(this.to_js(), ${offset}).map(|cell| bindgen::handle_from_extern(cell, heap)) }
+    }
+    #[inline]
+    pub fn set_${id}<'a>(this: ${wrapper}, heap: &bindgen::JsHeap<'a>, value: ${rust}) {
+        // SAFETY: as above. To store runs no JavaScript${cell.typeOfJSValue ? "" : ", and no property returns the field"}.
+        unsafe { bindgen::set_internal_field_at(this.to_js(), heap.global(), ${offset}, bindgen::JsHandle::into_raw(value)) }
+    }
+${clear}`;
       }
       return `    /// \`None\` if the field is empty.
+    #[inline]
+    pub fn ${rustIdent(id)}<'a>(this: ${wrapper}, heap: &bindgen::JsHeap<'a>) -> Option<bindgen::JsLocal<'a>> {
+        // SAFETY: the field at this offset holds a JS value, and the caller's frame holds what is read from it.
+        unsafe { bindgen::internal_field_at(this.to_js(), ${offset}).map(|value| bindgen::handle_from_extern(value, heap)) }
+    }
+${
+  type.calledFromRust.some(member => snakeCase(member.name) === `set_${id}`)
+    ? ""
+    : `    #[inline]
+    pub fn set_${id}<'a, T>(this: ${wrapper}, heap: &bindgen::JsHeap<'a>, value: bindgen::JsLocal<'a, T>) {
+        // SAFETY: to store runs no JavaScript.
+        ${id}_set_cached(this.to_js(), unsafe { heap.global() }, value.to_js());
+    }
+`
+}${clear}    /// \`None\` if the field is empty.
     #[inline]
     pub fn ${id}_get_cached(this_value: JSValue) -> Option<JSValue> {
         debug_assert!(!${fromJS}(this_value).is_null());
@@ -2719,6 +3019,270 @@ ${rustReturnKeepingStringsAlive(signature, rustHoldResult(signature.returns, { m
 }
 
 /** Once each: two classes of a file may name the same trait. */
+// ───────────────────────────── `b.native` ─────────────────────────────
+
+const nativeSymbolName = (type: NativeClassDefinition, member: string) => `Bun__Bindgen__${type.name}Native__${member}`;
+
+/** How an argument or a result crosses. `from` and `to` convert an expression from and to what the symbol has. */
+interface NativeCrossing {
+  cpp: string;
+  cppExtern: string[];
+  cppTo: (value: string) => string;
+  cppFrom: (value: string) => string;
+  rust: string;
+  rustExtern: string[];
+  rustTo: (value: string) => string;
+  rustFrom: (value: string) => string;
+}
+function nativeCrossing(owner: NativeClassDefinition, type: Type, givenBy: "rust" | "cpp"): NativeCrossing {
+  const same = (value: string) => value;
+  const asIs = (cpp: string, rust: string) => ({
+    ...{ cpp, cppExtern: [cpp], cppTo: same, cppFrom: same },
+    ...{ rust, rustExtern: [rust], rustTo: same, rustFrom: same },
+  });
+  const [rc, pointer] = [`std::rc::Rc<${owner.rustPath}>`, "*const core::ffi::c_void"];
+  switch (nativeKindOf(type)!) {
+    case "unit":
+      return asIs("void", "()");
+    case "primitive":
+      return asIs((type as PrimitiveType).cppType, (type as PrimitiveType).rustType());
+    case "global":
+      return asIs("JSC::JSGlobalObject*", "Option<core::ptr::NonNull<bun_jsc::JSGlobalObject>>");
+    case "string":
+      return {
+        ...asIs("const BunString&", "&bun_core::String"),
+        cpp: "const WTF::String&",
+        cppTo: value => `Bun::toString(${value})`,
+      };
+    case "task":
+      return {
+        ...asIs("WebCore::EventLoopTask*", "bun_jsc::cpp_task::CppTask"),
+        cpp: "WebCore::EventLoopTask&&",
+        cppTo: value => `new WebCore::EventLoopTask(WTF::move(${value}))`,
+      };
+    case "any":
+      return {
+        ...asIs("JSC::EncodedJSValue", "bun_jsc::JSValue"),
+        cpp: "JSC::JSValue",
+        cppTo: value => `JSC::JSValue::encode(${value})`,
+        cppFrom: value => `JSC::JSValue::decode(${value})`,
+        rust: (type as AnyType).rustType(),
+        rustTo: value =>
+          type.isOptional ? `${value}.map_or(bun_jsc::JSValue::ZERO, bindgen::JsLocal::to_js)` : `${value}.to_js()`,
+        rustFrom: value => (type as AnyType).rustFromExtern(value),
+      };
+    case "bytes":
+      return {
+        ...asIs("std::span<const uint8_t>", "&[u8]"),
+        cppExtern: ["const uint8_t*", "size_t"],
+        cppFrom: value => `{ ${value}, ${value}_1 }`,
+        rustExtern: ["*const u8", "usize"],
+        rustTo: value => `${value}.as_ptr(), ${value}.len()`,
+      };
+    // Rust gives its ref away. C++ lends what it holds.
+    case "self":
+      return {
+        ...asIs(`${owner.cpp}*`, pointer),
+        cpp: givenBy === "rust" ? `Ref<${owner.cpp}>` : `${owner.cpp}&`,
+        cppTo: value => `&${value}`,
+        cppFrom: value => `adoptRef(*${value})`,
+        rust: rc,
+        rustTo: value => `bindgen::native::leak::<${owner.rustPath}>(${value})`,
+        rustFrom: value => `bindgen::native::share::<${owner.rustPath}>(${value})`,
+      };
+    case "selfOrNull":
+      return {
+        ...asIs(`${owner.cpp}*`, pointer),
+        cpp: `RefPtr<${owner.cpp}>`,
+        cppFrom: value => `adoptRef(${value})`,
+        rustTo: value => `${value}.map_or(core::ptr::null(), bindgen::native::leak::<${owner.rustPath}>)`,
+      };
+  }
+}
+/** One name for each part of what crosses for `name`. */
+const nativeParts = (name: string, parts: readonly string[]) =>
+  parts.map((type, i) => ({ name: i === 0 ? name : `${name}_${i}`, type }));
+const nativeCounting = (type: NativeClassDefinition) => [
+  { name: "ref", rust: "add_ref", isTest: false },
+  { name: "deref", rust: "release", isTest: false },
+  ...(type.weak
+    ? [
+        { name: "weakRef", rust: "add_weak_ref", isTest: false },
+        { name: "weakDeref", rust: "release_weak", isTest: false },
+        { name: "isAlive", rust: "is_alive", isTest: true },
+      ]
+    : []),
+];
+
+function cppHeadersOfNative(type: NativeClassDefinition, headers: Set<string>): void {
+  const kinds = new Set(type.calledFromCpp.flatMap(fn => fn.args.map(arg => nativeKindOf(arg.type))));
+  if (kinds.has("string")) headers.add("headers-handwritten.h");
+  if (kinds.has("task")) headers.add("EventLoopTask.h");
+  if (type.weak) headers.add("Bindgen/WeakRc.h");
+}
+
+function cppHeaderForNative(type: NativeClassDefinition): string {
+  const namespace = type.cpp.slice(0, type.cpp.lastIndexOf("::"));
+  const name = type.cpp.slice(namespace.length + 2);
+  const globalObject = (fn: NativeFunction, text: string) => (fn.capability === "none" ? [] : [text]);
+  const declaration = (fn: NativeFunction, definedIn: "rust" | "cpp") =>
+    `${fn.isStatic ? "static " : ""}${nativeCrossing(type, fn.returns, definedIn).cpp} ${fn.name}(${[
+      ...globalObject(fn, "JSC::JSGlobalObject* globalObject"),
+      ...fn.args.map(arg => `${nativeCrossing(type, arg.type, "cpp").cpp} ${arg.name}`),
+    ].join(", ")})${fn.isStatic ? "" : " const"}`;
+  const externs = type.calledFromCpp.map(
+    fn =>
+      `extern "C" ${nativeCrossing(type, fn.returns, "rust").cppExtern[0]} ${nativeSymbolName(type, fn.name)}(${[
+        ...globalObject(fn, "JSC::JSGlobalObject*"),
+        ...(fn.isStatic ? [] : [`const ${type.cpp}*`]),
+        ...fn.args.flatMap(arg => nativeCrossing(type, arg.type, "cpp").cppExtern),
+      ].join(", ")});\n`,
+  );
+  const definitions = type.calledFromCpp.map(fn => {
+    const call = `${nativeSymbolName(type, fn.name)}(${[
+      ...globalObject(fn, "globalObject"),
+      ...(fn.isStatic ? [] : ["this"]),
+      ...fn.args.map(arg => nativeCrossing(type, arg.type, "cpp").cppTo(arg.name)),
+    ].join(", ")})`;
+    return `    ${declaration(fn, "rust")} { return ${nativeCrossing(type, fn.returns, "rust").cppFrom(call)}; }\n`;
+  });
+  return `
+namespace ${namespace} {
+class ${name};
+}
+${nativeCounting(type)
+  .map(it => `extern "C" ${it.isTest ? "bool" : "void"} ${nativeSymbolName(type, it.name)}(const ${type.cpp}*);\n`)
+  .join("")}${externs.join("")}namespace ${namespace} {
+// A \`${type.rustPath}\`. Only the thread that made it touches it.
+class ${name} {
+public:
+    ${name}() = delete;
+    ${name}(const ${name}&) = delete;
+    ~${name}() = delete;
+
+    void ref() const { ${nativeSymbolName(type, "ref")}(this); }
+    void deref() const { ${nativeSymbolName(type, "deref")}(this); }
+${type.weak ? `    using Weak = Bun::Bindgen::WeakRc<${name}, ${["weakRef", "weakDeref", "isAlive"].map(it => nativeSymbolName(type, it)).join(", ")}>;\n` : ""}
+    // Defined in Rust.
+${definitions.join("")}${
+    type.calledFromRust.length > 0
+      ? `\n    // Defined in hand-written C++, called from Rust.\n${type.calledFromRust.map(fn => `    ${declaration(fn, "cpp")};\n`).join("")}`
+      : ""
+  }};
+}
+`;
+}
+
+const cppSourceForNative = (type: NativeClassDefinition) =>
+  type.calledFromRust
+    .map(fn => {
+      const args = fn.args.map((arg, i) => ({ name: `parameter${i}`, ...nativeCrossing(type, arg.type, "rust") }));
+      const returns = nativeCrossing(type, fn.returns, "cpp");
+      const takesGlobalObject = fn.capability !== "none";
+      return `
+extern "C" ${returns.cppExtern[0]} ${nativeSymbolName(type, fn.name)}(${[
+        ...(takesGlobalObject ? ["JSC::JSGlobalObject* globalObject"] : []),
+        ...args.flatMap(arg => nativeParts(arg.name, arg.cppExtern).map(part => `${part.type} ${part.name}`)),
+      ].join(", ")})
+{
+    return ${returns.cppTo(`${type.cpp}::${fn.name}(${[...(takesGlobalObject ? ["globalObject"] : []), ...args.map(arg => arg.cppFrom(arg.name))].join(", ")})`)};
+}
+`;
+    })
+    .join("");
+
+function rustForNative(type: NativeClassDefinition): string {
+  const arrow = (returns: string) => (returns === "()" ? "" : ` -> ${returns}`);
+  const thunk = (member: string, parameters: string[], returns: string, body: string) => `
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ${nativeSymbolName(type, member)}(${parameters.join(", ")})${arrow(returns)} {
+    // SAFETY: called by generated C++, which holds what it passes.
+    unsafe {
+${indent(body, 8)}
+    }
+}
+`;
+  const receiver = "this: *const core::ffi::c_void";
+  const counting = nativeCounting(type).map(it =>
+    thunk(it.name, [receiver], it.isTest ? "bool" : "()", `bindgen::native::${it.rust}::<${type.rustPath}>(this)`),
+  );
+  const thunks = type.calledFromCpp.map(fn => {
+    const args = fn.args.map(arg => ({
+      ...arg,
+      name: rustArgumentName(arg),
+      ...nativeCrossing(type, arg.type, "cpp"),
+    }));
+    const returns = nativeCrossing(type, fn.returns, "rust");
+    // JavaScript or the collector can make C++ let go of it.
+    const holdsThis = fn.passThis || fn.capability !== "none";
+    const lines = [
+      ...(fn.isStatic
+        ? []
+        : [
+            `let this = ${holdsThis ? "&bindgen::native::share" : "bindgen::native::borrow"}::<${type.rustPath}>(this);`,
+          ]),
+      ...(fn.args.some(arg => arg.type.holdsJSValue) ? ["let heap = &cx.heap;"] : []),
+      ...args
+        .filter(arg => arg.rustFrom(arg.name) !== arg.name)
+        .map(arg => `let ${arg.name} = ${nativeKindOf(arg.type) === "self" ? "&" : ""}${arg.rustFrom(arg.name)};`),
+      returns.rustTo(
+        `<${type.rustPath}>::${fn.rustName}(${[
+          ...(fn.isStatic ? [] : ["this"]),
+          ...capabilityArgument[fn.capability],
+          ...args.map(arg => arg.name),
+        ].join(", ")})`,
+      ),
+    ].join("\n");
+    return thunk(
+      fn.name,
+      [
+        ...(fn.capability === "none" ? [] : ["global: *mut bun_jsc::JSGlobalObject"]),
+        ...(fn.isStatic ? [] : [receiver]),
+        ...args.map(arg => `${arg.name}: ${arg.rustExtern[0]}`),
+      ],
+      returns.rustExtern[0],
+      fn.capability === "none" ? lines : `bindgen::JsScope::with(global, |cx| {\n${indent(lines, 4)}\n})`,
+    );
+  });
+  const calls = type.calledFromRust.map(fn => {
+    const args = fn.args.map(arg => ({ name: rustArgumentName(arg), ...nativeCrossing(type, arg.type, "rust") }));
+    const returns = nativeCrossing(type, fn.returns, "cpp");
+    const symbol = nativeSymbolName(type, fn.name);
+    const takesHeap = fn.capability !== "none";
+    return {
+      declaration: `        fn ${symbol}(${[
+        ...(takesHeap ? ["heap: &bindgen::JsHeap<'_>"] : []),
+        ...args.flatMap(arg => nativeParts(arg.name, arg.rustExtern).map(part => `${part.name}: ${part.type}`)),
+      ].join(", ")})${arrow(returns.rustExtern[0])};\n`,
+      definition: `
+    /// \`${type.cpp}::${fn.name}\`
+    #[inline]
+    pub fn ${fn.rustName}${takesHeap ? "<'a>" : ""}(${[
+      ...{ none: [], heap: ["heap: &bindgen::JsHeap<'a>"], js: ["cx: &mut bindgen::JsScope<'a>"] }[fn.capability],
+      ...args.map(arg => `${arg.name}: ${arg.rust}`),
+    ].join(", ")})${arrow(returns.rust)} {
+${fn.capability === "js" ? "        let heap = &cx.heap;\n" : ""}        // SAFETY: generated C++ defines it with this signature.
+        unsafe { ${returns.rustFrom(`${symbol}(${[...(takesHeap ? ["heap"] : []), ...args.map(arg => arg.rustTo(arg.name))].join(", ")})`)} }
+    }
+`,
+    };
+  });
+  return `
+const _: () = assert!(size_of::<${type.rustPath}>() > 0);
+${[...counting, ...thunks].join("")}${
+    calls.length > 0
+      ? `
+pub mod cpp_${type.name} {
+    use bun_jsc::bindgen;
+
+    unsafe extern "C" {
+${calls.map(call => call.declaration).join("")}    }
+${calls.map(call => call.definition).join("")}}
+`
+      : ""
+  }`;
+}
+
 const rustTraitImports = (file: SchemaFile) =>
   [...new Set(file.types.flatMap(type => (type instanceof ClassType ? type.rustTraits : [])))]
     .map(path => `\n    use ${path} as _;`)
@@ -2726,7 +3290,9 @@ const rustTraitImports = (file: SchemaFile) =>
 
 /** Not a file whose functions all have their bodies in C++. */
 const hasRust = (file: SchemaFile) =>
-  file.types.length > 0 || file.functions.some(fn => fn.signatures.some(signature => !signature.cppSymbol));
+  file.types.length > 0 ||
+  file.natives.length > 0 ||
+  file.functions.some(fn => fn.signatures.some(signature => !signature.cppSymbol));
 
 export function rustForCrate(files: readonly SchemaFile[]): string {
   return (
@@ -2750,7 +3316,7 @@ export function rustForCrate(files: readonly SchemaFile[]): string {
     clippy::redundant_closure
 )]
 pub mod ${file.origin.rustModule} {
-    use bun_jsc::{JSGlobalObject, JSValue, bindgen};${rustTraitImports(file)}
+    use bun_jsc::${convertsValues(file) ? "{JSGlobalObject, JSValue, bindgen}" : "bindgen"};${rustTraitImports(file)}
 ${indent(
   file.types
     .map(type =>
@@ -2762,7 +3328,9 @@ ${indent(
             ? rustForClass(type, file.origin)
             : rustForDictionary(type as DictionaryType, file.origin),
     )
-    .join("") + file.functions.map(fn => rustForFunction(fn, file)).join(""),
+    .join("") +
+    file.functions.map(fn => rustForFunction(fn, file)).join("") +
+    file.natives.map(rustForNative).join(""),
   4,
 )}}
 `,
@@ -2810,7 +3378,7 @@ export function dts(files: readonly SchemaFile[]): string {
   const declarations = files.flatMap(file =>
     file.types.map(type => {
       if (type instanceof DictionaryType) {
-        return `  interface ${type.name} {\n${type.members.map(m => member(m.name, m.type.takesUndefined, m.type.tsType)).join("\n")}\n  }`;
+        return `  interface ${type.name} {\n${type.members.map(m => member(`${m.isPrivate ? "$" : ""}${m.name}`, m.type.takesUndefined, m.type.tsType)).join("\n")}\n  }`;
       }
       if (!(type instanceof ClassType)) return "";
       return `  interface ${type.name}${type.base ? ` extends ${type.base.name}` : ""} {
@@ -2828,7 +3396,7 @@ ${[
         : member(builtin.name, false, "(...args: any[]) => any"),
     ),
   ...type.constants.map(constant => `    readonly ${JSON.stringify(constant.name)}: ${constant.value};`),
-  ...(type.prototypeBase === "Error" ? [`    readonly "name": ${JSON.stringify(type.name)};`] : []),
+  ...(type.prototypeBase === "Error" && !type.webIDL ? [`    readonly "name": ${JSON.stringify(type.name)};`] : []),
 ].join("\n")}
   }${
     type.construct
@@ -2840,6 +3408,9 @@ ${[
   `    readonly prototype: ${type.name};`,
   ...type.staticFunctions.map(functionMember),
   ...type.staticGetters.map(getterMember),
+  ...type.staticMembers
+    .filter(member => member instanceof Constant)
+    .map(constant => `    readonly ${JSON.stringify(constant.name)}: ${constant.value};`),
 ].join("\n")}
   }`
       : ""

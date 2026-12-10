@@ -31,16 +31,15 @@ const DEBUG_ENTRY_SIZE_OF_DATA: usize = 16;
 const DEBUG_ENTRY_ADDRESS_OF_RAW_DATA: usize = 20;
 const DEBUG_ENTRY_POINTER_TO_RAW_DATA: usize = 24;
 const RELOCATION_BLOCK_HEADER_SIZE: usize = 8;
-const AMD64_FUNCTION_ENTRY_SIZE: usize = 12;
+pub(crate) const AMD64_FUNCTION_ENTRY_SIZE: usize = 12;
 const ARM64_FUNCTION_ENTRY_SIZE: usize = 8;
 const ARM64_PACKED_RECORD_FLAGS: u32 = 3;
 
-struct Headers {
-    layout: PELayout,
+pub(crate) struct Headers {
+    pub(crate) layout: PELayout,
     file_header: PEHeader,
-    optional: OptionalHeader64,
-    sections: Vec<SectionHeader>,
-    slots_wanted: usize,
+    pub(crate) optional: OptionalHeader64,
+    pub(crate) sections: Vec<SectionHeader>,
 }
 
 struct NewSection {
@@ -55,9 +54,9 @@ struct RelocationBlock {
 }
 
 /// What the exception directory names: for each function, ascending, where it begins and how it is unwound.
-struct FunctionTable {
-    file_range: Range<usize>,
-    architecture: Architecture,
+pub(crate) struct FunctionTable {
+    pub(crate) file_range: Range<usize>,
+    pub(crate) architecture: Architecture,
 }
 
 pub(crate) fn architecture(pe: &[u8]) -> Result<Architecture, Error> {
@@ -125,7 +124,11 @@ pub(crate) fn can_be_laid_anew(pe: &[u8]) -> bool {
     read_headers(pe).is_ok_and(|headers| {
         check(pe, &headers).is_ok()
             && create_new_sections(&headers, &[]).is_ok()
-            && compute_size_of_headers(&headers, headers.sections.len()).is_ok()
+            && compute_size_of_headers(
+                &headers,
+                headers.sections.len() + slots_kept_for_a_program(&headers.sections),
+            )
+            .is_ok()
     })
 }
 
@@ -141,12 +144,26 @@ pub(crate) fn remove_ranges(
     result
 }
 
-/// Lays the data of the sections anew, behind a table that has free slots. The table ends in front of the address of the first section.
+/// Lays the data of the sections anew, behind a table that has that many free slots. The table ends in front of the address of the first section.
 pub(crate) fn make_room_for_section_headers(file: &mut PEFile, count: usize) -> Result<(), Error> {
-    let mut headers = read_checked_headers(file)?;
-    headers.slots_wanted = count;
+    let headers = read_checked_headers(file)?;
     let new_sections = create_new_sections(&headers, &[])?;
-    write_sections(file, &headers, new_sections)
+    write_sections_behind_table(file, &headers, new_sections, count)
+}
+
+/// Lays the data of the sections anew, with room in the file for one more file alignment behind what the section at `index`
+/// holds.
+pub(crate) fn make_room_behind_section(
+    file: &mut PEFile,
+    index: usize,
+    free_slots: usize,
+) -> Result<(), Error> {
+    let headers = read_checked_headers(file)?;
+    let mut new_sections = create_new_sections(&headers, &[])?;
+    let header = &mut new_sections[index].header;
+    let raw_size = { header.size_of_raw_data }.checked_add(headers.optional.file_alignment);
+    header.size_of_raw_data = raw_size.ok_or(pe::Error::Overflow)?;
+    write_sections_behind_table(file, &headers, new_sections, free_slots)
 }
 
 /// Ahead of a cut: takes out the `NativeCode` of an earlier build. With `keeps_slots` there are sections in its place, so that no cut
@@ -201,9 +218,20 @@ fn read_checked_headers(file: &mut PEFile) -> Result<Headers, Error> {
 fn write_sections(
     file: &mut PEFile,
     headers: &Headers,
-    mut new_sections: Vec<NewSection>,
+    new_sections: Vec<NewSection>,
 ) -> Result<(), Error> {
-    let mut bytes = write_image(&file.data, headers, &mut new_sections)?;
+    let free_slots = slots_kept_for_a_program(&headers.sections);
+    write_sections_behind_table(file, headers, new_sections, free_slots)
+}
+
+fn write_sections_behind_table(
+    file: &mut PEFile,
+    headers: &Headers,
+    mut new_sections: Vec<NewSection>,
+    free_slots: usize,
+) -> Result<(), Error> {
+    let size_of_headers = compute_size_of_headers(headers, new_sections.len() + free_slots)?;
+    let mut bytes = write_image(&file.data, headers, &mut new_sections, size_of_headers)?;
     update_debug_directory(&mut bytes, headers, &new_sections)?;
     file.data = bytes;
     file.num_sections = new_sections.len() as u16;
@@ -211,7 +239,7 @@ fn write_sections(
     Ok(())
 }
 
-fn read_headers(pe: &[u8]) -> Result<Headers, pe::Error> {
+pub(crate) fn read_headers(pe: &[u8]) -> Result<Headers, pe::Error> {
     let layout = PEFile::layout_of(pe)?;
     Ok(Headers {
         layout,
@@ -224,7 +252,6 @@ fn read_headers(pe: &[u8]) -> Result<Headers, pe::Error> {
             .take(usize::from(layout.num_sections))
             .map(|bytes| read_struct(bytes))
             .collect(),
-        slots_wanted: 0,
     })
 }
 
@@ -236,7 +263,7 @@ fn to_u32(value: u64) -> Result<u32, pe::Error> {
     u32::try_from(value).map_err(|_| pe::Error::Overflow)
 }
 
-fn effective_virtual_size(section: &SectionHeader) -> u32 {
+pub(crate) fn effective_virtual_size(section: &SectionHeader) -> u32 {
     if section.virtual_size == 0 {
         section.size_of_raw_data
     } else {
@@ -244,13 +271,13 @@ fn effective_virtual_size(section: &SectionHeader) -> u32 {
     }
 }
 
-fn widen_address_range(address: u32, size: u32) -> AddressRange {
+pub(crate) fn widen_address_range(address: u32, size: u32) -> AddressRange {
     let start = u64::from(address);
     let end = start + u64::from(size);
     AddressRange { start, end }
 }
 
-fn directory_addresses(directory: DataDirectory) -> AddressRange {
+pub(crate) fn directory_addresses(directory: DataDirectory) -> AddressRange {
     widen_address_range(directory.virtual_address, directory.size)
 }
 
@@ -261,7 +288,7 @@ fn mapped_addresses(section: &SectionHeader) -> AddressRange {
     widen_address_range(section.virtual_address, size)
 }
 
-fn find_directory(headers: &Headers, index: usize) -> Option<DataDirectory> {
+pub(crate) fn find_directory(headers: &Headers, index: usize) -> Option<DataDirectory> {
     if index >= headers.optional.number_of_rva_and_sizes as usize {
         return None;
     }
@@ -269,7 +296,7 @@ fn find_directory(headers: &Headers, index: usize) -> Option<DataDirectory> {
     (directory.size > 0).then_some(directory)
 }
 
-fn find_file_range(headers: &Headers, addresses: AddressRange) -> Option<Range<usize>> {
+pub(crate) fn find_file_range(headers: &Headers, addresses: AddressRange) -> Option<Range<usize>> {
     let section = headers
         .sections
         .iter()
@@ -675,7 +702,7 @@ fn function_entry_size(architecture: Architecture) -> usize {
     }
 }
 
-fn find_function_table(headers: &Headers) -> Result<Option<FunctionTable>, pe::Error> {
+pub(crate) fn find_function_table(headers: &Headers) -> Result<Option<FunctionTable>, pe::Error> {
     let directory = find_directory(headers, IMAGE_DIRECTORY_ENTRY_EXCEPTION);
     let (Some(directory), Ok(architecture)) = (directory, architecture_of(headers)) else {
         return Ok(None);
@@ -803,16 +830,10 @@ fn count_free_slots(headers: &Headers, section_count: usize) -> usize {
 
 // The section of a program takes the place of the one that is there.
 fn slots_kept_for_a_program(sections: &[SectionHeader]) -> usize {
-    usize::from(
-        !sections
-            .iter()
-            .any(|section| section.name == pe::BUN_SECTION_NAME),
-    )
+    usize::from(!sections.iter().any(pe::is_payload_section))
 }
 
-fn compute_size_of_headers(headers: &Headers, section_count: usize) -> Result<u32, Error> {
-    let slot_count =
-        section_count + slots_kept_for_a_program(&headers.sections).max(headers.slots_wanted);
+fn compute_size_of_headers(headers: &Headers, slot_count: usize) -> Result<u32, Error> {
     let table_size = size_of::<SectionHeader>() * slot_count;
     let table_end = to_u32((headers.layout.section_headers_offset + table_size) as u64)?;
     let size_of_headers = align_up_u32(table_end, headers.optional.file_alignment)?
@@ -846,10 +867,10 @@ fn write_image(
     pe: &[u8],
     headers: &Headers,
     new_sections: &mut [NewSection],
+    size_of_headers: u32,
 ) -> Result<Vec<u8>, Error> {
     let layout = headers.layout;
     let file_alignment = headers.optional.file_alignment;
-    let size_of_headers = compute_size_of_headers(headers, new_sections.len())?;
     let file_size = assign_raw_data_pointers(new_sections, size_of_headers, file_alignment)?;
 
     let mut bytes = vec![0u8; file_size as usize];

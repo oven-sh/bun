@@ -1026,18 +1026,21 @@ impl<'a, 's> TextsOfFile<'a, 's> {
     /// `value` is the specifier of a load. A string that does not start at a folder is resolved as by `require()`.
     pub(super) fn find_known_load_names(&self, value: ExprId) -> SmallVec<[Atom; 2]> {
         let (names, asked) = (&self.written_names, &self.asked);
-        let found = find_known_load_names(&self.inputs, names, asked, value, &self.findings);
-        let Some(found) = found else {
-            return SmallVec::new();
-        };
-        if found.resolved_form.is_some() || found.start_at_own_directory {
-            return self.to_module_relative_paths(&found);
+        let mut load_names: SmallVec<[Atom; 2]> = SmallVec::new();
+        for found in find_known_load_names(&self.inputs, names, asked, value, &self.findings) {
+            if found.resolved_form.is_some() || found.start_at_own_directory {
+                load_names.extend(self.to_module_relative_paths(&found));
+            } else if !found.is_from_data_file {
+                load_names.extend(found.alternatives.iter().filter_map(|it| match *it {
+                    ImportSpecifier::Constant(text) => Some(text),
+                    _ => None,
+                }));
+            }
         }
-        let texts = found.alternatives.iter().filter_map(|it| match *it {
-            ImportSpecifier::Constant(text) if !found.is_from_data_file => Some(text),
-            _ => None,
-        });
-        texts.collect()
+        let atoms = self.inputs.atoms;
+        load_names.shared_sort_unstable_by(|a, b| atoms.bytes(*a).cmp(atoms.bytes(*b)));
+        load_names.dedup();
+        load_names
     }
 
     /// The name of the function that has the parameter.

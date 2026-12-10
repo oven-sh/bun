@@ -293,6 +293,7 @@ pub(super) struct ResolverOutput {
     pub(super) called: Vec<BuiltinId>,
     pub(super) loaded: Vec<BuiltinId>,
     pub(super) exposed: Vec<BuiltinId>,
+    pub(super) receivers: Vec<BuiltinId>,
     pub(super) handed_to_hooks_of_instanceof: Vec<BuiltinId>,
     pub(super) names_asked_for_that_are_not_listed: Vec<(BuiltinId, Atom)>,
     pub(super) imported_replacements: Vec<(BuiltinId, ExprId)>,
@@ -1098,6 +1099,7 @@ impl<'a, 's> Resolver<'a, 's> {
             roads_to_namespaces: output.roads_to_namespaces,
             namespace_names_read: &sorted_unique(output.namespace_names_read),
             called: &output.called,
+            receivers: &sorted_unique(output.receivers),
             is_of_program: input.dialect == SourceDialect::Program,
             holds_language: input.holds_language,
         };

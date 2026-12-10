@@ -59,7 +59,7 @@ template<> struct IDLHumanReadableName<Bindgen::IDLStrictUTF8String> : BaseIDLHu
     static constexpr auto humanReadableName = std::to_array("string");
 };
 template<> struct IDLHumanReadableName<Bindgen::IDLLooseUTF8String> : IDLHumanReadableName<Bindgen::IDLStrictUTF8String> {};
-template<> struct IDLHumanReadableName<Bindgen::IDLRawString> : IDLHumanReadableName<Bindgen::IDLStrictUTF8String> {};
+template<std::derived_from<Bindgen::IDLRawString> IDL> struct IDLHumanReadableName<IDL> : IDLHumanReadableName<Bindgen::IDLStrictUTF8String> {};
 template<bool allowStringObject> struct IDLHumanReadableName<Bindgen::IDLStringView<allowStringObject>> : IDLHumanReadableName<Bindgen::IDLStrictUTF8String> {};
 template<bool allowShared> struct IDLHumanReadableName<Bindgen::IDLRawBufferSource<allowShared>> : BaseIDLHumanReadableName {
     static constexpr auto humanReadableName = std::to_array("ArrayBuffer or ArrayBufferView");
@@ -349,6 +349,55 @@ template<> struct WebCore::Converter<Bun::Bindgen::IDLRawString> : Bun::DefaultT
     }
 };
 
+template<> struct WebCore::Converter<Bun::Bindgen::IDLRawLooseString> : WebCore::DefaultConverter<Bun::Bindgen::IDLRawLooseString> {
+    static JSC::JSString* convert(JSC::JSGlobalObject& globalObject, JSC::JSValue value)
+    {
+        auto scope = DECLARE_THROW_SCOPE(JSC::getVM(&globalObject));
+        JSC::JSString* string = value.toString(&globalObject);
+        RETURN_IF_EXCEPTION(scope, nullptr);
+        string->value(&globalObject);
+        RETURN_IF_EXCEPTION(scope, nullptr);
+        return string;
+    }
+};
+
+template<> struct WebCore::Converter<Bun::Bindgen::IDLRawUSVString> : WebCore::DefaultConverter<Bun::Bindgen::IDLRawUSVString> {
+    static JSC::JSString* convert(JSC::JSGlobalObject& globalObject, JSC::JSValue value)
+    {
+        auto& vm = JSC::getVM(&globalObject);
+        auto scope = DECLARE_THROW_SCOPE(vm);
+        WTF::String string = WebCore::valueToUSVString(globalObject, value);
+        RETURN_IF_EXCEPTION(scope, nullptr);
+        if (value.isString() && JSC::asString(value)->tryGetValueImpl() == string.impl())
+            return JSC::asString(value);
+        return JSC::jsString(vm, WTF::move(string));
+    }
+};
+
+template<> struct WebCore::Converter<Bun::Bindgen::IDLRawAtomString> : WebCore::DefaultConverter<Bun::Bindgen::IDLRawAtomString> {
+    static JSC::JSString* convert(JSC::JSGlobalObject& globalObject, JSC::JSValue value)
+    {
+        auto scope = DECLARE_THROW_SCOPE(JSC::getVM(&globalObject));
+        JSC::JSString* string = value.toString(&globalObject);
+        RETURN_IF_EXCEPTION(scope, nullptr);
+        string->toAtomString(&globalObject);
+        RETURN_IF_EXCEPTION(scope, nullptr);
+        return string;
+    }
+};
+
+template<typename String>
+struct WebCore::Converter<Bun::Bindgen::IDLRefusingSymbolAsNode<String>> : WebCore::DefaultConverter<Bun::Bindgen::IDLRefusingSymbolAsNode<String>> {
+    static JSC::JSString* convert(JSC::JSGlobalObject& globalObject, JSC::JSValue value)
+    {
+        if (!value.isSymbol()) [[likely]]
+            return WebCore::convert<String>(globalObject, value);
+        auto scope = DECLARE_THROW_SCOPE(JSC::getVM(&globalObject));
+        JSC::throwTypeError(&globalObject, scope, "Cannot convert a Symbol value to a string"_s);
+        return nullptr;
+    }
+};
+
 template<bool allowStringObject>
 struct WebCore::Converter<Bun::Bindgen::IDLStringView<allowStringObject>> : Bun::DefaultContextConverter<Bun::Bindgen::IDLStringView<allowStringObject>> {
     template<Bun::IDLConversionContext Ctx>
@@ -451,6 +500,23 @@ struct WebCore::Converter<Bun::Bindgen::IDLRawInterface<JSClass>> : Bun::Default
         if (auto* object = dynamicDowncast<JSClass>(value))
             return object;
         return std::nullopt;
+    }
+
+    template<Bun::IDLConversionContext Ctx>
+    static void throwConversionFailed(JSC::JSGlobalObject& globalObject, JSC::ThrowScope& scope, Ctx& ctx)
+    {
+        ctx.throwTypeMustBe(globalObject, scope, WTF::makeString("an instance of "_s, JSClass::info()->className));
+    }
+};
+
+template<typename JSClass>
+struct WebCore::Converter<Bun::Bindgen::IDLRawInstance<JSClass>> : Bun::DefaultTryConverter<Bun::Bindgen::IDLRawInstance<JSClass>> {
+    template<Bun::IDLConversionContext Ctx>
+    static std::optional<JSC::JSValue> tryConvert(JSC::JSGlobalObject&, JSC::JSValue value, Ctx&)
+    {
+        if (!value.inherits<JSClass>())
+            return std::nullopt;
+        return value;
     }
 
     template<Bun::IDLConversionContext Ctx>

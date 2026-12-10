@@ -680,12 +680,12 @@ pub(crate) mod kind {
             fn handle_error(&self, raw_env: &[u8], reason: &'static str) -> Option<ValueType> {
                 match self.ip.opts.deser.error_handling {
                     ErrorHandling::DebugWarn => {
-                        crate::output::debug_warn(format_args!(
+                        crate::debug_warn!(
                             "Environment variable '{}' has value '{}' which {}.",
                             bstr::BStr::new(self.ip.var_name),
                             bstr::BStr::new(raw_env),
                             reason,
-                        ));
+                        );
                         self.value.store(NOT_SET_SENTINEL, Ordering::Relaxed);
                         None
                     }

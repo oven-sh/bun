@@ -4,7 +4,10 @@
 use core::mem::size_of;
 use core::ops::Range;
 
+use crate::image::Architecture;
 use crate::native_code::NativeCode;
+use crate::pe_ranges::{find_function_table, read_headers};
+use crate::pe_unwind::RECORD;
 use bun_sort::SortByNumber;
 
 // New error types for PE manipulation
@@ -180,12 +183,92 @@ pub const IMAGE_SUBSYSTEM_WINDOWS_GUI: u16 = 2;
 
 // Section name constant for exact comparison
 pub(crate) const BUN_SECTION_NAME: [u8; 8] = [b'.', b'b', b'u', b'n', 0, 0, 0, 0];
+// A payload with compiled code: the pages that hold the code, and the data in front of them and behind them, without a gap.
+const BUN_DATA_SECTION_NAME: [u8; 8] = *b".bundata";
+const BUN_CODE_SECTION_NAME: [u8; 8] = *b".buncode";
+
+pub(crate) fn is_payload_section(section: &SectionHeader) -> bool {
+    [
+        BUN_SECTION_NAME,
+        BUN_DATA_SECTION_NAME,
+        BUN_CODE_SECTION_NAME,
+    ]
+    .contains(&section.name)
+}
+
+/// The sections of the payload, among the headers. A `.bun` section is all of one.
+fn find_payload_sections(sections: &[SectionHeader]) -> Option<Range<usize>> {
+    let first = sections.iter().position(is_payload_section)?;
+    if sections[first].name == BUN_SECTION_NAME {
+        return Some(first..first + 1);
+    }
+    let continues = |(previous, next): &(&SectionHeader, &SectionHeader)| {
+        let end = previous.virtual_address.checked_add(previous.virtual_size);
+        is_payload_section(next) && end == Some(next.virtual_address)
+    };
+    let pairs = sections[first..].iter().zip(&sections[first + 1..]);
+    Some(first..first + 1 + pairs.take_while(continues).count())
+}
+
+struct PayloadSection {
+    name: [u8; 8],
+    characteristics: u32,
+    /// Relative to the start of the payload's first section.
+    range: Range<u32>,
+}
+
+impl PayloadSection {
+    fn whole(size: u32, holds_code: bool) -> PayloadSection {
+        PayloadSection {
+            name: BUN_SECTION_NAME,
+            characteristics: IMAGE_SCN_CNT_INITIALIZED_DATA
+                | IMAGE_SCN_MEM_READ
+                | if holds_code { IMAGE_SCN_MEM_EXECUTE } else { 0 },
+            range: 0..size,
+        }
+    }
+
+    fn split_at_code(size: u32, code: Range<u32>) -> Vec<PayloadSection> {
+        let data = |range: Range<u32>| PayloadSection {
+            name: BUN_DATA_SECTION_NAME,
+            characteristics: IMAGE_SCN_CNT_INITIALIZED_DATA | IMAGE_SCN_MEM_READ,
+            range,
+        };
+        let sections = [
+            data(0..code.start),
+            PayloadSection {
+                name: BUN_CODE_SECTION_NAME,
+                characteristics: IMAGE_SCN_CNT_CODE | IMAGE_SCN_MEM_READ | IMAGE_SCN_MEM_EXECUTE,
+                range: code.clone(),
+            },
+            data(code.end..size),
+        ];
+        sections
+            .into_iter()
+            .filter(|section| !section.range.is_empty())
+            .collect()
+    }
+}
 
 const NATIVE_SECTION_NAMES: [[u8; 8]; 3] = [*b".crdata\0", *b".ctext\0\0", *b".cdata\0\0"];
 const LAST_SECTION_NAMES: [[u8; 8]; 2] = [*b".rsrc\0\0\0", *b".reloc\0\0"];
 
 /// What edits resources moves the sections behind them, so these go behind `NativeCode`.
-pub struct LastSections(Vec<(SectionHeader, Vec<u8>)>);
+#[derive(Default)]
+struct LastSections(Vec<(SectionHeader, Vec<u8>)>);
+
+struct StartOfSections {
+    address: u32,
+    in_file: usize,
+}
+
+pub struct PlaceForNativeCode {
+    pub address: u32,
+    /// What goes ahead of its `RUNTIME_FUNCTION`s. The system looks in one place only.
+    pub ahead_of_functions: Vec<u8>,
+    ends_with_row_of_payload: bool,
+    last: LastSections,
+}
 
 /// Adds to the addresses of the data, which are at the leaves of a tree of types, names and languages.
 fn move_resources(tree: &mut [u8], by: u32) -> Result<(), Error> {
@@ -489,19 +572,20 @@ impl PEFile {
         Ok(())
     }
 
-    /// `add_bun_section` puts the section behind every other one in the headers, in the file and in memory. Where
+    /// `add_bun_section` puts the payload behind every other section in the headers, in the file and in memory. Where
     /// something has been put behind it since, it stays and the file is refused.
     fn remove_bun_section(&mut self) -> Result<(), Error> {
-        // Compare all 8 bytes exactly
-        let is_bun_section = |section: &SectionHeader| section.name[0..8] == BUN_SECTION_NAME;
-        let Some(position) = self.get_section_headers()?.iter().position(is_bun_section) else {
+        let Some(payload) = find_payload_sections(self.get_section_headers()?) else {
             return Ok(());
         };
         let last = match self.has_native_code()? {
             true => self.take_last_sections()?,
-            false => LastSections(Vec::new()),
+            false => LastSections::default(),
         };
-        let behind = &self.get_section_headers()?[position + 1..];
+        self.check_that_all_is_in_front_of(payload.start)?;
+        let sections = self.get_section_headers()?;
+        let address = sections[payload.start].virtual_address;
+        let behind = sections.get(payload.end..).ok_or(Error::SectionExists)?;
         if let Some(&constants) = behind.first() {
             let names = behind.iter().map(|section| section.name);
             if !names.eq(NATIVE_SECTION_NAMES) {
@@ -509,23 +593,32 @@ impl PEFile {
             }
             self.go_back_to_linked_functions(constants)?;
         }
-        self.remove_sections_from(position)?;
+        crate::pe_unwind::remove_row(&mut self.data, address)?;
+        self.remove_sections_from(payload.start)?;
         self.put_back(last)
     }
 
-    fn remove_sections_from(&mut self, position: usize) -> Result<(), Error> {
+    fn check_that_all_is_in_front_of(&self, position: usize) -> Result<(), Error> {
         let sections = self.get_section_headers()?;
-        let (first, count) = (sections[position], sections.len() - position);
-        let raw_start = first.pointer_to_raw_data as usize;
+        let first = sections.get(position).ok_or(Error::SectionExists)?;
         let mut front = sections[..position].iter();
-        if !front.all(|section| lies_in_front(section, &first)) || raw_start > self.data.len() {
-            return Err(Error::SectionExists);
+        match front.all(|section| lies_in_front(section, first))
+            && first.pointer_to_raw_data as usize <= self.data.len()
+        {
+            true => Ok(()),
+            false => Err(Error::SectionExists),
         }
-        self.data.truncate(raw_start);
+    }
+
+    fn remove_sections_from(&mut self, position: usize) -> Result<(), Error> {
+        self.check_that_all_is_in_front_of(position)?;
+        let raw_start = self.get_section_headers()?[position].pointer_to_raw_data;
+        self.data.truncate(raw_start as usize);
+        let count = self.num_sections as usize - position;
         let header_start = self.section_headers_offset + size_of::<SectionHeader>() * position;
         self.data[header_start..][..size_of::<SectionHeader>() * count].fill(0);
-        self.get_pe_header_mut()?.number_of_sections -= count as u16;
-        self.num_sections -= count as u16;
+        self.num_sections = position as u16;
+        self.get_pe_header_mut()?.number_of_sections = self.num_sections;
         Ok(())
     }
 
@@ -568,9 +661,13 @@ impl PEFile {
 
     fn put_back(&mut self, last: LastSections) -> Result<(), Error> {
         for (old, bytes) in last.0 {
-            let zeros = old.virtual_size - bytes.len() as u32;
-            let new = self.append_section(old.name, [&bytes, &[]], zeros, old.characteristics)?;
-            let by = new.virtual_address.wrapping_sub(old.virtual_address);
+            let section = PayloadSection {
+                name: old.name,
+                characteristics: old.characteristics,
+                range: 0..old.virtual_size,
+            };
+            let new = self.append_sections(&[section], [&bytes, &[]], bytes.len() as u32)?;
+            let by = new.address.wrapping_sub(old.virtual_address);
             let has_resources = old.name == LAST_SECTION_NAMES[0];
             let directory = &mut self.get_optional_header_mut()?.data_directories
                 [match has_resources {
@@ -581,9 +678,9 @@ impl PEFile {
             if offset >= bytes.len() as u32 {
                 continue;
             }
-            directory.virtual_address = new.virtual_address + offset;
+            directory.virtual_address = new.address + offset;
             if has_resources {
-                let section = &mut self.data[new.pointer_to_raw_data as usize..][..bytes.len()];
+                let section = &mut self.data[new.in_file..][..bytes.len()];
                 move_resources(&mut section[offset as usize..], by)?;
             }
         }
@@ -601,87 +698,187 @@ impl PEFile {
             .fold(end_of_file, u32::min))
     }
 
-    /// Add a new section to the PE file for storing Bun module data
-    pub fn add_bun_section(&mut self, data_to_embed: &[u8], holds_code: bool) -> Result<(), Error> {
+    /// SizeOfHeaders with that many more sections. Where the data of the first section begins right behind the table, all
+    /// data moves back.
+    fn make_room_for_section_headers(&mut self, count: usize) -> Result<u32, Error> {
+        let section_count = self.num_sections as usize + count;
+        if section_count > 96 {
+            // PE limit
+            return Err(Error::TooManySections);
+        }
+        let file_alignment = self.get_optional_header_mut()?.file_alignment;
+        let headers_end = self.section_headers_offset + size_of::<SectionHeader>() * section_count;
+        let size_of_headers = align_up_u32(
+            u32::try_from(headers_end).expect("int cast"),
+            file_alignment,
+        )?;
+        if size_of_headers > self.first_raw_data()? {
+            crate::pe_ranges::make_room_for_section_headers(self, count)
+                .map_err(|_| Error::InsufficientHeaderSpace)?;
+        }
+        match size_of_headers <= self.first_raw_data()? {
+            true => Ok(size_of_headers),
+            false => Err(Error::InsufficientHeaderSpace),
+        }
+    }
+
+    /// Adds the payload, behind its length, as the last section. `code`: where it holds compiled code. The pages that do
+    /// are a section of their own then, and executable; in a file whose table of sections has no room for that, the one
+    /// section is. On x64 the code gets unwind information too.
+    pub fn add_bun_section(
+        &mut self,
+        data_to_embed: &[u8],
+        code: Option<Range<u64>>,
+    ) -> Result<(), Error> {
+        let mut payload_sections = self.make_way_for_payload(data_to_embed, code.as_ref(), 0)?;
+        let payload_len = data_to_embed.len() as u32 + 8; // 8 for LE length prefix
+        let code = code.filter(|code| !code.is_empty() && code.end <= data_to_embed.len() as u64);
+        if code.is_some() {
+            crate::pe_unwind::make_room_for_row(self, payload_sections.len())?;
+        }
+        let row = match code {
+            Some(code) => crate::pe_unwind::NewRow::plan(&self.data)?.zip(Some(code)),
+            None => None,
+        };
+        let record_offset = align_up_u32(payload_len, 4)?;
+        let mut size = payload_len;
+        if let Some((row, _)) = &row {
+            let row_size = u32::try_from(row.size()).map_err(|_| Error::Overflow)?;
+            size = record_offset.checked_add(row_size).ok_or(Error::Overflow)?;
+            if let Some(last) = payload_sections.last_mut() {
+                last.range.end = size;
+            }
+        }
+        let length = (data_to_embed.len() as u64).to_le_bytes();
+        let start = self.append_sections(&payload_sections, [&length, data_to_embed], size)?;
+
+        if let Some((row, code)) = row {
+            let address_of = |offset: u64| start.address + 8 + offset as u32;
+            let code = address_of(code.start)..address_of(code.end);
+            let end = start.address + record_offset;
+            let end_in_file = start.in_file + record_offset as usize;
+            row.write(&mut self.data, code, end, end_in_file)?;
+        }
+        self.recompute_pe_checksum()
+    }
+
+    /// Chooses the sections, and makes room for their headers and for those of `others`.
+    fn make_way_for_payload(
+        &mut self,
+        data_to_embed: &[u8],
+        code: Option<&Range<u64>>,
+        others: usize,
+    ) -> Result<Vec<PayloadSection>, Error> {
         // Strip Authenticode (before any addition)
         self.strip_authenticode()?;
 
         // A template that is itself a compiled executable gives up its payload
         self.remove_bun_section()?;
 
-        self.append_section(
-            BUN_SECTION_NAME,
-            [&(data_to_embed.len() as u64).to_le_bytes(), data_to_embed],
-            0,
-            IMAGE_SCN_CNT_INITIALIZED_DATA
-                | IMAGE_SCN_MEM_READ
-                | if holds_code { IMAGE_SCN_MEM_EXECUTE } else { 0 },
-        )?;
-        self.recompute_pe_checksum()
-    }
-
-    /// Before `add_bun_section`, for `add_native_code`.
-    pub fn make_way_for_native_code(&mut self) -> Result<LastSections, Error> {
-        self.strip_authenticode()?;
-        self.remove_bun_section()?;
-        self.make_room_for_headers(1 + NATIVE_SECTION_NAMES.len())?;
-        self.take_last_sections()
-    }
-
-    /// After `add_bun_section`: the address of what `add_native_code` adds, and what goes ahead of its `RUNTIME_FUNCTION`s:
-    /// where those so far lie, and a copy of them.
-    pub fn place_for_native_code(&mut self) -> Result<(u32, Vec<u8>), Error> {
-        let opt = self.get_optional_header_mut()?;
-        let address = opt.size_of_image;
-        let linked = opt.data_directories[IMAGE_DIRECTORY_ENTRY_EXCEPTION];
-        let DataDirectory {
-            virtual_address,
-            size,
-        } = linked;
-        let note = bun_core::bytes_of(&linked);
-        if size == 0 {
-            return Ok((address, note.to_vec()));
+        let payload_len = u32::try_from(data_to_embed.len() + 8).map_err(|_| Error::Overflow)?;
+        let mut payload_sections = vec![PayloadSection::whole(payload_len, code.is_some())];
+        if let Some(code) = code {
+            let section_alignment = self.get_optional_header_mut()?.section_alignment;
+            let pages = crate::pages_of_code(code, payload_len.into(), section_alignment.into());
+            let pages = pages.start as u32..pages.end as u32;
+            // A payload begins with data: its length.
+            if pages.start > 0 && !pages.is_empty() {
+                payload_sections = PayloadSection::split_at_code(payload_len, pages);
+            }
         }
-        let start = self.get_section_headers()?.iter().find_map(|section| {
-            let offset = virtual_address.checked_sub(section.virtual_address)?;
-            (offset.checked_add(size)? <= section.size_of_raw_data)
-                .then(|| section.pointer_to_raw_data as usize + offset as usize)
-        });
-        let functions = start.and_then(|start| self.data.get(start..)?.get(..size as usize));
-        let functions = functions.ok_or(Error::OutOfBounds)?;
-        Ok((address, [note, functions].concat()))
+        match self.make_room_for_section_headers(payload_sections.len() + others) {
+            Err(Error::InsufficientHeaderSpace | Error::TooManySections)
+                if payload_sections.len() > 1 =>
+            {
+                payload_sections = vec![PayloadSection::whole(payload_len, true)];
+                self.make_room_for_section_headers(1 + others)?
+            }
+            result => result?,
+        };
+        Ok(payload_sections)
     }
 
-    /// `functions`: where the bytes have that and their own `RUNTIME_FUNCTION`s. The system looks in one place only.
+    /// As `add_bun_section`, for `add_native_code` to follow. Nothing lies between the two.
+    pub fn add_bun_section_for_native_code(
+        &mut self,
+        data_to_embed: &[u8],
+        code: Option<Range<u64>>,
+    ) -> Result<PlaceForNativeCode, Error> {
+        let others = NATIVE_SECTION_NAMES.len();
+        let sections = self.make_way_for_payload(data_to_embed, code.as_ref(), others)?;
+        let last = self.take_last_sections()?;
+        let length = (data_to_embed.len() as u64).to_le_bytes();
+        let size = data_to_embed.len() as u32 + 8;
+        let start = self.append_sections(&sections, [&length, data_to_embed], size)?;
+
+        let headers = read_headers(&self.data)?;
+        let linked = headers.optional.data_directories[IMAGE_DIRECTORY_ENTRY_EXCEPTION];
+        let table = find_function_table(&headers)?;
+        let functions = match &table {
+            Some(table) => (self.data.get(table.file_range.clone())).ok_or(Error::OutOfBounds)?,
+            None => &[],
+        };
+        let row = code
+            .filter(|code| !code.is_empty() && code.end <= data_to_embed.len() as u64)
+            .filter(|_| table.is_some_and(|it| it.architecture == Architecture::X86_64))
+            .map(|code| [code.start, code.end].map(|offset| start.address + 8 + offset as u32));
+        let note = bun_core::bytes_of(&linked);
+        Ok(PlaceForNativeCode {
+            address: headers.optional.size_of_image,
+            ahead_of_functions: match row {
+                Some([start, end]) => {
+                    let row = [start, end, 0].map(u32::to_le_bytes);
+                    [&RECORD, note, functions, row.as_flattened()].concat()
+                }
+                None => [note, functions].concat(),
+            },
+            ends_with_row_of_payload: row.is_some(),
+            last,
+        })
+    }
+
+    /// `functions`: where the bytes have what goes ahead of their own `RUNTIME_FUNCTION`s, and these.
     pub fn add_native_code(
         &mut self,
         native: NativeCode<'_>,
         functions: Range<u32>,
-        last: LastSections,
+        place: PlaceForNativeCode,
     ) -> Result<(), Error> {
-        let address = self.get_optional_header_mut()?.size_of_image;
-        let (front, data) = native.bytes.split_at(native.data as usize);
-        let (constants, code) = front.split_at(native.code as usize);
-        let zeros = (native.end - native.bytes.len() as u64) as u32;
-        let parts = [
-            (constants, 0, IMAGE_SCN_CNT_INITIALIZED_DATA),
-            (code, 0, IMAGE_SCN_CNT_CODE | IMAGE_SCN_MEM_EXECUTE),
+        let [code, data, end] = [native.code, native.data, native.end].map(|it| it as u32);
+        let [constants_name, code_name, data_name] = NATIVE_SECTION_NAMES;
+        let sections = [
+            (constants_name, IMAGE_SCN_CNT_INITIALIZED_DATA, 0..code),
             (
-                data,
-                zeros,
+                code_name,
+                IMAGE_SCN_CNT_CODE | IMAGE_SCN_MEM_EXECUTE,
+                code..data,
+            ),
+            (
+                data_name,
                 IMAGE_SCN_CNT_INITIALIZED_DATA | IMAGE_SCN_MEM_WRITE,
+                data..end,
             ),
         ];
-        for (name, (bytes, zeros, kind)) in NATIVE_SECTION_NAMES.into_iter().zip(parts) {
-            self.append_section(name, [bytes, &[]], zeros, kind | IMAGE_SCN_MEM_READ)?;
+        let sections = sections.map(|(name, kind, range)| PayloadSection {
+            name,
+            characteristics: kind | IMAGE_SCN_MEM_READ,
+            range,
+        });
+        let size = u32::try_from(native.bytes.len()).map_err(|_| Error::Overflow)?;
+        let start = self.append_sections(&sections, [native.bytes, &[]], size)?;
+        let mut first = functions.start + size_of::<DataDirectory>() as u32;
+        if place.ends_with_row_of_payload {
+            let end = start.in_file + functions.start as usize + place.ahead_of_functions.len();
+            let record = start.address + functions.start;
+            self.data[end - size_of::<u32>()..end].copy_from_slice(&record.to_le_bytes());
+            first += RECORD.len() as u32;
         }
-        let first = functions.start + size_of::<DataDirectory>() as u32;
         self.get_optional_header_mut()?.data_directories[IMAGE_DIRECTORY_ENTRY_EXCEPTION] =
             DataDirectory {
-                virtual_address: address + first,
+                virtual_address: start.address + first,
                 size: functions.end - first,
             };
-        self.put_back(last)?;
+        self.put_back(place.last)?;
         self.recompute_pe_checksum()
     }
 
@@ -694,50 +891,28 @@ impl PEFile {
     }
 
     pub(crate) fn add_sections_for_native_code(&mut self) -> Result<(), Error> {
-        let last = self.make_way_for_native_code()?;
+        self.make_way_for_payload(&[], None, NATIVE_SECTION_NAMES.len())?;
+        let last = self.take_last_sections()?;
         for name in [BUN_SECTION_NAME].into_iter().chain(NATIVE_SECTION_NAMES) {
-            let characteristics = IMAGE_SCN_CNT_INITIALIZED_DATA | IMAGE_SCN_MEM_READ;
-            self.append_section(name, [&[0; 8], &[]], 0, characteristics)?;
+            let section = PayloadSection {
+                name,
+                ..PayloadSection::whole(8, false)
+            };
+            self.append_sections(&[section], [&[], &[]], 8)?;
         }
         self.put_back(last)
     }
 
-    /// Returns the size of the headers with that many more.
-    fn make_room_for_headers(&mut self, count: usize) -> Result<u32, Error> {
-        // PE limit
-        if self.num_sections as usize + count > 96 {
-            return Err(Error::TooManySections);
-        }
-        let new_headers_end = self.section_headers_offset
-            + size_of::<SectionHeader>() * (self.num_sections as usize + count);
-        let new_size_of_headers = align_up_u32(
-            u32::try_from(new_headers_end).expect("int cast"),
-            self.get_optional_header_mut()?.file_alignment,
-        )?;
-
-        // Where the data of the first section begins right behind the table, all data moves back.
-        if new_size_of_headers > self.first_raw_data()? {
-            crate::pe_ranges::make_room_for_section_headers(self, count)
-                .map_err(|_| Error::InsufficientHeaderSpace)?;
-        }
-        if new_size_of_headers > self.first_raw_data()? {
-            return Err(Error::InsufficientHeaderSpace);
-        }
-        Ok(new_size_of_headers)
-    }
-
-    /// `zeros` follow the parts in memory.
-    fn append_section(
+    /// `parts` begin the `size` bytes that the sections have in the file. What they have beyond that is zeros in memory.
+    fn append_sections(
         &mut self,
-        name: [u8; 8],
+        sections: &[PayloadSection],
         parts: [&[u8]; 2],
-        zeros: u32,
-        characteristics: u32,
-    ) -> Result<SectionHeader, Error> {
+        size: u32,
+    ) -> Result<StartOfSections, Error> {
         let opt = self.get_optional_header_mut()?;
         let (file_alignment, section_alignment) = (opt.file_alignment, opt.section_alignment);
-        let new_size_of_headers = self.make_room_for_headers(1)?;
-        let first_raw = self.first_raw_data()?;
+        let new_size_of_headers = self.make_room_for_section_headers(sections.len())?;
         let section_headers = self.get_section_headers()?;
 
         // Placement calculations
@@ -757,10 +932,10 @@ impl PEFile {
             }
         }
 
-        let payload_len =
-            u32::try_from(parts[0].len() + parts[1].len()).map_err(|_| Error::Overflow)?;
-        let raw_size = align_up_u32(payload_len, file_alignment)?;
+        let raw_size = align_up_u32(size, file_alignment)?;
         let new_va = align_up_u32(last_va_end, section_alignment)?;
+        let size_in_memory = sections.last().map_or(0, |section| section.range.end);
+        let section_va_end = new_va.checked_add(size_in_memory).ok_or(Error::Overflow)?;
         let new_raw = align_up_u32(last_file_end, file_alignment)?;
 
         // Resize & zero only the new section area
@@ -768,48 +943,56 @@ impl PEFile {
         self.data.resize(new_file_size, 0);
         self.data[new_raw as usize..new_file_size].fill(0);
 
-        // Write the new SectionHeader by byte copy
-        let sh = SectionHeader {
-            name,
-            virtual_size: payload_len.checked_add(zeros).ok_or(Error::Overflow)?,
-            virtual_address: new_va,
-            size_of_raw_data: raw_size,
-            pointer_to_raw_data: new_raw,
-            pointer_to_relocations: 0,
-            pointer_to_line_numbers: 0,
-            number_of_relocations: 0,
-            number_of_line_numbers: 0,
-            characteristics,
-        };
-
-        let new_sh_off =
-            self.section_headers_offset + size_of::<SectionHeader>() * self.num_sections as usize;
-        // Bounds check against first_raw (not file length)
-        if new_sh_off + size_of::<SectionHeader>() > first_raw as usize {
-            return Err(Error::InsufficientHeaderSpace);
+        // Write the new SectionHeaders by byte copy
+        for section in sections {
+            let range = &section.range;
+            let sh = SectionHeader {
+                name: section.name,
+                virtual_size: range.end - range.start,
+                virtual_address: new_va + range.start,
+                size_of_raw_data: align_up_u32(range.end.min(size) - range.start, file_alignment)?,
+                pointer_to_raw_data: new_raw + range.start,
+                pointer_to_relocations: 0,
+                pointer_to_line_numbers: 0,
+                number_of_relocations: 0,
+                number_of_line_numbers: 0,
+                characteristics: section.characteristics,
+            };
+            let new_sh_off = self.section_headers_offset
+                + size_of::<SectionHeader>() * self.num_sections as usize;
+            crate::write_struct(&mut self.data[new_sh_off..], &sh);
+            self.num_sections += 1;
         }
-        crate::write_struct(&mut self.data[new_sh_off..], &sh);
 
-        // Write payload
         let (first, rest) = self.data[new_raw as usize..].split_at_mut(parts[0].len());
         first.copy_from_slice(parts[0]);
         rest[..parts[1].len()].copy_from_slice(parts[1]);
 
         // Update headers
-        self.get_pe_header_mut()?.number_of_sections += 1;
-        self.num_sections += 1;
+        self.get_pe_header_mut()?.number_of_sections = self.num_sections;
 
         let opt_after = self.get_optional_header_mut()?;
         opt_after.size_of_headers = new_size_of_headers.max(opt_after.size_of_headers);
         // Calculate size_of_image: aligned end of last section
-        let section_va_end = new_va.checked_add(sh.virtual_size).ok_or(Error::Overflow)?;
         opt_after.size_of_image = align_up_u32(section_va_end, opt_after.section_alignment)?;
 
         // Security directory must be zero (signature invalidated by change)
         opt_after.data_directories[IMAGE_DIRECTORY_ENTRY_SECURITY] = bun_core::ffi::zeroed();
 
         // Do not touch size_of_initialized_data (leave as is)
-        Ok(sh)
+        Ok(StartOfSections {
+            address: new_va,
+            in_file: new_raw as usize,
+        })
+    }
+
+    /// Returns whether the file has changed.
+    pub fn write_payload_row(&mut self, row: &crate::pe_unwind::PayloadRow) -> Result<bool, Error> {
+        let has_changed = row.write(&mut self.data)?;
+        if has_changed {
+            self.recompute_pe_checksum()?;
+        }
+        Ok(has_changed)
     }
 
     /// Set the Windows subsystem field in the optional header. Does not recompute the checksum.
@@ -876,7 +1059,7 @@ mod tests {
         let bytes = toy_pe(Architecture::X86_64);
         let with_payload = |template: &[u8], payload: &[u8]| {
             let mut file = PEFile::init(template).unwrap();
-            file.add_bun_section(payload, false).unwrap();
+            file.add_bun_section(payload, None).unwrap();
             file.data
         };
         let small = with_payload(&bytes, b"small");
@@ -891,11 +1074,13 @@ mod tests {
     fn native_code_gets_sections_and_joins_the_function_table() {
         const PAGE: u32 = 0x1000;
         let mut template = toy_pe(Architecture::X86_64);
-        let (mut address, size) = (0, 24);
+        let (mut address, mut in_file, size) = (0, 0, 24);
         edit_section(&mut template, 5, |section| {
             section.virtual_size = size;
             address = section.virtual_address;
+            in_file = section.pointer_to_raw_data as usize;
         });
+        template[in_file..][..size as usize].fill(0);
         edit_optional(&mut template, |optional| {
             optional.data_directories[IMAGE_DIRECTORY_ENTRY_EXCEPTION] = DataDirectory {
                 virtual_address: address,
@@ -912,13 +1097,14 @@ mod tests {
         };
         let write = |template: &[u8], native: Option<NativeCode<'_>>| {
             let mut file = PEFile::init(template).unwrap();
-            let last = native.map(|_| file.make_way_for_native_code().unwrap());
-            file.add_bun_section(b"payload", false).unwrap();
-            if let Some((native, last)) = native.zip(last) {
-                let ahead = file.place_for_native_code().unwrap().1;
-                assert_eq!((ahead.len(), &ahead[..8]), (32, &bytes[56..64]));
-                file.add_native_code(native, 56..100, last).unwrap();
-            }
+            let Some(native) = native else {
+                file.add_bun_section(b"payload", None).unwrap();
+                return file;
+            };
+            let place = (file.add_bun_section_for_native_code(b"payload", None)).unwrap();
+            let ahead = &place.ahead_of_functions;
+            assert_eq!((ahead.len(), &ahead[..8]), (32, &bytes[56..64]));
+            file.add_native_code(native, 56..100, place).unwrap();
             file
         };
 
@@ -984,17 +1170,17 @@ mod tests {
     #[test]
     fn a_payload_with_a_section_behind_it_is_refused() {
         let mut file = PEFile::init(&toy_pe(Architecture::X86_64)).unwrap();
-        file.add_bun_section(b"first", false).unwrap();
+        file.add_bun_section(b"first", None).unwrap();
         let mut bytes = file.data;
         edit_section(&mut bytes, 7, |section| section.name = *b".other\0\0");
         let mut file = PEFile::init(&bytes).unwrap();
-        file.add_bun_section(b"second", false).unwrap();
+        file.add_bun_section(b"second", None).unwrap();
         let mut bytes = file.data;
         edit_section(&mut bytes, 7, |section| section.name = BUN_SECTION_NAME);
         edit_section(&mut bytes, 8, |section| section.name = *b".other\0\0");
         let mut file = PEFile::init(&bytes).unwrap();
         assert_eq!(
-            file.add_bun_section(b"third", false).err(),
+            file.add_bun_section(b"third", None).err(),
             Some(SectionExists)
         );
     }

@@ -36,6 +36,8 @@ struct Sweep {
     thread: &'static Thread,
     /// Leaves the slabs that were allocated from in this epoch, too.
     is_busy: bool,
+    /// Otherwise nobody reads the thread's inbox while it sleeps.
+    is_parked: bool,
     ends_epoch: bool,
     left_something: bool,
 }
@@ -46,6 +48,7 @@ pub(crate) fn run(thread: &'static Thread, is_busy: bool, should_stop: &dyn Fn()
     let mut sweep = Sweep {
         thread,
         is_busy,
+        is_parked: !core::ptr::eq(thread, os::tls::get()),
         ends_epoch: now >= thread.next_epoch_at.get(),
         left_something: false,
     };
@@ -100,10 +103,11 @@ fn punch_holes(page: &'static Page) {
 
 impl Sweep {
     fn page(&mut self, shard: &Shard, page: &'static Page) {
-        if !has_changed(page) || self.keeps(page) {
+        let must_leave = !self.is_parked && page.destination().is_some();
+        if !must_leave && (!has_changed(page) || self.keeps(page)) {
             return;
         }
-        if page.destination().is_none_or(|it| it.0 == List::FULL) {
+        if must_leave || page.destination().is_none_or(|it| it.0 == List::FULL) {
             return orphans::abandon_for_now(shard.remove(page), self.thread.number.get());
         }
         punch_holes(page);

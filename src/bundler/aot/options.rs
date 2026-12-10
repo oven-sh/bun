@@ -77,6 +77,7 @@ pub(crate) fn options_from_bundler<'r>(
         lists_modules: input.bundle_options.metafile,
         minifies_identifiers: input.bundle_options.minify_identifiers
             && !input.bundle_options.keep_names,
+        minifies_whitespace: input.bundle_options.minify_whitespace,
     })
 }
 

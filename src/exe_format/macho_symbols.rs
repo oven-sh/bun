@@ -615,7 +615,9 @@ mod tests {
             Some(())
         );
         let with_symbols = macho.data.to_vec();
-        macho.write_section(&PAYLOAD, true).unwrap();
+        macho
+            .write_section(&PAYLOAD, Some(0..PAYLOAD.len() as u64))
+            .unwrap();
         let mut signed = Vec::new();
         let written = macho.build_and_sign(&mut signed).unwrap();
 
@@ -658,7 +660,9 @@ mod tests {
             macho.add_symbols(&toy_table(), IMAGE_OFFSET, None),
             Some(())
         );
-        macho.write_section(&PAYLOAD, true).unwrap();
+        macho
+            .write_section(&PAYLOAD, Some(0..PAYLOAD.len() as u64))
+            .unwrap();
         let mut signed = Vec::new();
         macho.build_and_sign(&mut signed).unwrap();
 
@@ -677,7 +681,9 @@ mod tests {
     #[test]
     fn rejects_file_with_payload() {
         let mut macho = MachoFile::init(&toy_macho(), PAYLOAD.len()).unwrap();
-        macho.write_section(&PAYLOAD, true).unwrap();
+        macho
+            .write_section(&PAYLOAD, Some(0..PAYLOAD.len() as u64))
+            .unwrap();
         let with_payload = macho.data.to_vec();
         assert_eq!(macho.add_symbols(&toy_table(), IMAGE_OFFSET, None), None);
         assert!(*macho.data == *with_payload);

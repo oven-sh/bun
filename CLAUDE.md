@@ -132,11 +132,12 @@ The Rust side is a Cargo workspace of ~200 crates rooted at `Cargo.toml`. The ke
 - `src/ast/` - AST node types and arena allocation
 - `src/jsc/bindings/` - C++ JavaScriptCore bindings (classes generated from `.bind.ts` + manual bindings)
 - `src/jsc/` - Rust-side JSC glue (`VirtualMachine.rs`, `web_worker.rs`, `event_loop.rs`, FFI imports)
+- `src/jsc/webcore/` - `EventTarget` and events, `AbortSignal`, `MessagePort`, `Worker`, `performance`, structured clone
 - `src/runtime/api/` - Bun-specific JS-visible APIs (`BunObject.rs`, `JSBundler.rs`, `Glob`, `Archive`, …)
 - `src/runtime/server/` - `Bun.serve` HTTP/WebSocket server
 - `src/runtime/node/` - Node.js compatibility layer (fs, path, process, Buffer, …)
 - `src/runtime/crypto/` - WebCrypto + `node:crypto` (`EVP.rs`, `HMAC.rs`, `CryptoHasher.rs`, …)
-- `src/runtime/webcore/` - Web API implementations (`fetch.rs`, `streams.rs`, `Blob.rs`, `Response.rs`, `Request.rs`, …)
+- `src/runtime/webcore/` - Web API implementations (`fetch.rs`, `streams.rs`, `Blob.rs`, `Response.rs`, `Request.rs`, `WebSocket.rs`, …)
 - `src/event_loop/` - Event loop and task management
 - `src/iocp/` - The completion port that a Windows event loop waits on (sockets, pipes, processes, timers)
 - `src/bundler/` - JavaScript bundler (tree-shaking, CSS processing, HTML handling)
@@ -145,7 +146,7 @@ The Rust side is a Cargo workspace of ~200 crates rooted at `Cargo.toml`. The ke
 - `src/css/` - CSS parser and processor
 - `src/cc/` - C compiler (`import "./file.c"`, `cc()` of `bun:ffi`)
 - `src/dns/` - `getaddrinfo` types, and the resolver behind `dns.resolve*()`: `client/` is a crate of its own without I/O, `os.rs` is what it runs on
-- `src/http/` - HTTP client + `websocket_client/` (WebSocket, deflate)
+- `src/http/` - HTTP client
 - `src/icu/` - the part of ICU's C API that JavaScriptCore, WTF and Bun call, and a part of `ubidi.h` (not on macOS); the headers and the data come with WebKit
 - `src/tar/`, `src/zip/` - the two archive formats without I/O; `src/archive/` packs and extracts with them
 - `src/zstd/` - zstd (`decoder/` and `encoder/` are crates of their own)

@@ -22,6 +22,7 @@ pub mod mapped_file;
 pub mod native_code;
 pub mod pe;
 pub mod pe_ranges;
+pub mod pe_unwind;
 pub mod section;
 
 pub use error::{Error, Result};
@@ -45,6 +46,19 @@ pub(crate) fn read_struct<T: bun_core::AnyBitPattern>(bytes: &[u8]) -> T {
 #[inline]
 pub(crate) fn write_struct<T: bun_core::NoUninit>(bytes: &mut [u8], value: &T) {
     bytes[..core::mem::size_of::<T>()].copy_from_slice(bun_core::bytes_of(value));
+}
+
+/// The pages that hold `code`, in the section of a payload, where the payload stands behind its length. `code` is
+/// relative to the payload.
+pub(crate) fn pages_of_code(
+    code: &core::ops::Range<u64>,
+    section_size: u64,
+    page_size: u64,
+) -> core::ops::Range<u64> {
+    let header_size = core::mem::size_of::<u64>() as u64;
+    let start = (code.start + header_size) / page_size * page_size;
+    let end = align_up(code.end + header_size, page_size).min(section_size);
+    start.min(end)..end
 }
 
 /// Round `value` up to the next multiple of `alignment`.

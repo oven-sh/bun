@@ -3,10 +3,9 @@
 use bun_core::{heap, try_cast_slice};
 use std::ffi::{CStr, c_char};
 use std::marker::PhantomData;
-use std::mem::ManuallyDrop;
 use std::ops::{Deref, DerefMut};
 use std::ptr::NonNull;
-use std::sync::atomic::Ordering::{AcqRel, Acquire, Relaxed, Release};
+use std::sync::atomic::Ordering::{Acquire, Relaxed, Release};
 use std::sync::atomic::{AtomicPtr, AtomicU16, AtomicU32};
 
 /// A `Box` that does not assert unique access when it is moved: C keeps a pointer to the value and writes through it between calls.
@@ -83,7 +82,7 @@ impl<T> AtomicRef<T> {
     }
 }
 
-/// 16-bit units that are set once and never freed. The first one is their number.
+/// 16-bit units that are set once. The first one is their number.
 #[derive(Default)]
 pub(crate) struct OnceUnits(AtomicPtr<u16>);
 
@@ -91,18 +90,16 @@ impl OnceUnits {
     #[inline]
     pub(crate) fn get(&self) -> Option<&'static [[u8; 2]]> {
         let units = NonNull::new(self.0.load(Acquire))?;
-        // SAFETY: `set` has leaked as many units as the first one says.
+        // SAFETY: `set` has written the number.
         Some(unsafe { std::slice::from_raw_parts(units.as_ptr().cast(), units.read().into()) })
     }
 
-    /// Drops `units` if another thread was first, or if the number is wrong.
-    pub(crate) fn set(&self, units: Vec<u16>) {
-        let mut units = ManuallyDrop::new(units);
-        let (null, new) = (std::ptr::null_mut(), units.as_mut_ptr());
-        if units.first().map(|&count| count.into()) != Some(units.len())
-            || self.0.compare_exchange(null, new, AcqRel, Acquire).is_err()
-        {
-            drop(ManuallyDrop::into_inner(units));
+    pub(crate) fn set(&self, units: &'static mut [u16]) {
+        if let (Ok(count), Some(first)) = (units.len().try_into(), units.first_mut()) {
+            crate::common::soft_assert!(*first == count);
+            *first = count;
+            let (null, new) = (std::ptr::null_mut(), units.as_mut_ptr());
+            _ = self.0.compare_exchange(null, new, Release, Relaxed);
         }
     }
 }

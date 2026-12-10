@@ -929,8 +929,8 @@ impl ResourceTable {
     }
 
     pub(crate) fn get(&self, key: &[u8]) -> Option<ResourceValue> {
-        let place = (self.origin.get_data()).search(self.keys, self.items, key)?;
-        self.origin.item_at(self.items, place)
+        let res = (self.origin.get_data()).table_item_by_key(self.origin.res, key)?;
+        Some(ResourceValue { res, ..self.origin })
     }
 
     pub(crate) fn key_at(&self, i: usize) -> Option<DataKey> {

@@ -5,8 +5,8 @@ use crate::common::cstring::until_nul;
 use crate::common::locid::Locale;
 use crate::common::maps::{Map, Set};
 use crate::common::memory::{
-    Appendable, try_collect, try_filled, try_map_insert, try_set_insert, try_to_vec,
-    try_with_capacity,
+    Appendable, try_collect, try_filled, try_map_insert, try_map_reserve, try_set_insert,
+    try_to_vec, try_with_capacity,
 };
 use crate::common::resource::{ResourceArray, ResourceSink, ResourceTable, ResourceValue};
 use crate::common::slice_ext::{SliceExt, to_index};
@@ -219,7 +219,10 @@ impl CalendarData {
     }
 
     fn put_array(&mut self, path: &[u8], array: ResourceArray) -> Result<(), UErrorCode> {
-        (array.iter()).try_for_each(|item| item.get_data_string().map(drop))?;
+        // The arrays of the linked data have nothing but strings.
+        if searches_files()? {
+            (array.iter()).try_for_each(|item| item.get_data_string().map(drop))?;
+        }
         try_map_insert(&mut self.arrays, try_to_vec(path)?, array).map(drop)
     }
 
@@ -365,6 +368,7 @@ impl CalendarData {
 impl ResourceSink for CalendarData {
     fn put(&mut self, value: &ResourceValue) -> Result<(), UErrorCode> {
         let mut resources_to_visit_next = Vec::new();
+        let mut path = try_with_capacity(48)?;
         for (key, value) in value.get_table()?.iter() {
             match self.process_alias(key, value)? {
                 Alias::Gregorian => {}
@@ -386,7 +390,9 @@ impl ResourceSink for CalendarData {
                     }
                     b"eras" | b"dayNames" | b"monthNames" | b"dayPeriod" | b"monthPatterns"
                     | b"cyclicNameSets" | b"quarters" | b"dayOfMonthNames" => {
-                        self.process_resource(&mut try_to_vec(key)?, value, 1)?
+                        path.clear();
+                        path.add_all(key);
+                        self.process_resource(&mut path, value, 1)?
                     }
                     _ => {}
                 },
@@ -669,9 +675,11 @@ impl DateFormatSymbols {
         let calendars = bundle.get_by_key(b"calendar")?;
         let mut builder = Builder {
             data: CalendarData::default(),
-            names: Vec::new(),
+            names: try_with_capacity(256)?,
             is_missing: false,
         };
+        try_map_reserve(&mut builder.data.arrays, 28)?;
+        try_map_reserve(&mut builder.data.tables, 14)?;
         builder.data.load_calendars(calendar_type, &calendars)?;
 
         let am_pm = builder.load_optional(b"AmPmMarkersAbbr");

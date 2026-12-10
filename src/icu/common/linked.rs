@@ -3,10 +3,11 @@
 use crate::common::bytes::U16s;
 use crate::common::cstring::find_last_byte;
 use crate::common::memory::{
-    defer_oom, get_or_try_init, try_box, try_to_vec, try_with_capacity, try_zeroed,
+    check_oom, defer_oom, get_or_try_init, try_box, try_with_capacity, try_zeroed,
 };
+use crate::common::slice_ext::SliceExt;
 use crate::common::udata::Data;
-use crate::common::umutex::{OnceBox, OnceUnits};
+use crate::common::umutex::{Mutex, OnceBox, OnceUnits};
 use crate::common::uresdata::Form;
 use crate::common::utypes::{U_INVALID_FORMAT_ERROR, UErrorCode};
 use crate::sys::package::{abort_for_removed_language, linked};
@@ -82,6 +83,19 @@ fn expand(package: Package<'static>, item: usize) -> Result<&'static [u8], UErro
     Ok(slice_as_bytes(units))
 }
 
+/// Returns zeros that are never freed. Perf: the allocator has other pages for each size, and the first write to a page is slow.
+fn reserve(count: usize) -> Result<&'static mut [u16], UErrorCode> {
+    /// Tests can refuse each allocation, and ASAN knows where it ends.
+    const BLOCK: usize = if cfg!(debug_assertions) { 1 } else { 8192 };
+    static SPARE: Mutex<&'static mut [u16]> = Mutex::new(&mut []);
+    check_oom()?;
+    let mut spare = SPARE.lock();
+    if spare.len() < count {
+        *spare = try_zeroed(count.max(BLOCK))?.leak();
+    }
+    Ok(spare.split_off_mut(..count).unwrap_or_default())
+}
+
 /// Returns an item that `ICU_DATA` does not replace.
 pub(crate) fn file(path: &[u8]) -> Option<&'static [u8]> {
     let package = linked();
@@ -118,6 +132,8 @@ pub(crate) struct Text {
     record: Record<'static>,
     /// By the rank of the chunk.
     images: Vec<OnceUnits>,
+    /// So that no image takes room twice.
+    filling: Mutex<()>,
     sources: OnceLock<Vec<Source<'static>>>,
     locale: u16,
     tree: u8,
@@ -150,6 +166,7 @@ impl Text {
             schema,
             record,
             images,
+            filling: Mutex::new(()),
             sources: OnceLock::new(),
             locale: index as u16,
             tree: tree as u8,
@@ -194,16 +211,35 @@ impl Text {
     fn expand(&self, chunk: usize, cached: &OnceUnits) -> Option<&'static [[u8; 2]]> {
         let (bundles, tree) = (Bundles(linked()), self.tree.into());
         if let Some(squeezed) = bundles.squeezed(&self.record, tree, chunk) {
-            cached.set(defer_oom(units_of(squeezed))?);
-            return cached.get();
+            let fill = |out: &mut _| squeezed.expand(slice_as_bytes_mut(out));
+            return self.keep(cached, squeezed.length / 2, Squeezed::SLACK / 2, fill);
         }
         let sources = get_or_try_init(&self.sources, || {
             let mut sources = try_with_capacity(bundles.levels(self.locale.into()).count())?;
             sources.extend(bundles.sources(self.locale.into(), tree));
             Ok(sources)
         });
-        let keep = &mut |image: &_| _ = defer_oom(try_to_vec(image)).map(|copy| cached.set(copy));
-        bundles.read_chunk(defer_oom(sources)?, tree, chunk, keep);
+        let copy = &mut |image: &[_]| {
+            self.keep(cached, image.len(), 0, |out| out.copy_at(0, image));
+        };
+        bundles.read_chunk(defer_oom(sources)?, tree, chunk, copy);
+        cached.get()
+    }
+
+    /// `fill` writes `count` units, and can overwrite `slack` more.
+    fn keep(
+        &self,
+        cached: &OnceUnits,
+        count: usize,
+        slack: usize,
+        fill: impl FnOnce(&mut [u16]),
+    ) -> Option<&'static [[u8; 2]]> {
+        let _filling = self.filling.lock();
+        if cached.get().is_none() {
+            let units = defer_oom(reserve(count + slack))?;
+            fill(units);
+            cached.set(units.slice_mut(..count));
+        }
         cached.get()
     }
 

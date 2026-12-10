@@ -6,7 +6,7 @@ use crate::common::memory::{
     Appendable, try_extend, try_extend_from_slice, try_filled, try_push, try_to_vec,
     try_with_capacity,
 };
-use crate::common::resource::{ResourceSink, ResourceTable, ResourceValue};
+use crate::common::resource::{ResourceTable, ResourceValue};
 use crate::common::simpleformatter::{ARG0, SimpleFormatter, find_only_argument};
 use crate::common::slice_ext::SliceExt;
 use crate::common::udata::searches_files;
@@ -64,10 +64,10 @@ const NO_PATTERN: u16 = u16::MAX;
 /// Offsets in `UnitData::text`.
 #[derive(Clone, Copy)]
 struct Pattern {
-    start: usize,
+    start: u32,
     /// Where "{0}" is, or `limit`.
-    number: usize,
-    limit: usize,
+    number: u32,
+    limit: u32,
 }
 
 /// The `fields` table of a locale's bundle, merged with the tables of the parent bundles.
@@ -75,7 +75,7 @@ struct UnitData {
     /// The names and the patterns, without quotes.
     text: Vec<u16>,
     /// Start and limit in `text` of `<unit><style>/relative/<offset>`, such as "yesterday", indexed by `name_index`.
-    name_ranges: Vec<[usize; 2]>,
+    name_ranges: Vec<[u32; 2]>,
     /// The patterns of `<unit><style>/relativeTime/<tense>/<plural form>`, such as "in {0} days".
     numeric: Vec<Pattern>,
     /// Index into `numeric` or `NO_PATTERN`, indexed by `numeric_index`.
@@ -85,7 +85,7 @@ struct UnitData {
 }
 
 impl UnitData {
-    fn load(bundle: &UResourceBundle) -> Result<Self, UErrorCode> {
+    fn load(bundle: &UResourceBundle, rules: &PluralRules) -> Result<Self, UErrorCode> {
         let mut data = Self {
             text: try_with_capacity(2048)?,
             name_ranges: try_filled([0; 2], STYLES * UNITS.len() * OFFSETS.len())?,
@@ -96,7 +96,9 @@ impl UnitData {
             )?,
             fallbacks: [None; STYLES],
         };
-        ures_get_all_items_with_fallback(bundle, b"fields", &mut data)?;
+        let mut sink = |value: &ResourceValue| data.put(value, rules);
+        ures_get_all_items_with_fallback(bundle, b"fields", &mut sink)?;
+        u32::try_from(data.text.len()).map_err(|_| U_INVALID_FORMAT_ERROR)?;
         // Shrink to fit.
         Ok(Self {
             text: try_to_vec(&data.text)?,
@@ -110,10 +112,14 @@ impl UnitData {
         std::iter::successors(Some(style), |&style| self.fallbacks.at(style as usize)).take(STYLES)
     }
 
+    fn text_at(&self, start: u32, limit: u32) -> &[u16] {
+        self.text.slice(start as usize..limit as usize)
+    }
+
     /// Returns an empty string if the name is missing.
     fn name_at(&self, index: usize) -> &[u16] {
         let [start, limit] = self.name_ranges.at(index);
-        self.text.slice(start..limit)
+        self.text_at(start, limit)
     }
 
     fn name(&self, style: Style, unit: usize, offset: usize) -> Option<&[u16]> {
@@ -163,12 +169,19 @@ impl UnitData {
                 && self.name_at(name_index(style, unit, offset)).is_empty()
                 && let Ok(name) = value.get_data_string()
             {
-                let start = self.text.len();
+                let start = self.text.len() as u32;
                 self.text.add_each(name.units().iter());
-                self.name_ranges
-                    .set(name_index(style, unit, offset), [start, self.text.len()]);
+                let range = [start, self.text.len() as u32];
+                self.name_ranges.set(name_index(style, unit, offset), range);
             }
         }
+    }
+
+    fn has_all_numeric(&self, style: Style, unit: usize, rules: &PluralRules) -> bool {
+        let has = |tense, form| {
+            (self.numeric_indexes).at(numeric_index(style, unit, tense, form)) != NO_PATTERN
+        };
+        (rules.forms().chain([PluralForm::Other])).all(|form| has(0, form) && has(1, form))
     }
 
     fn add_numeric(
@@ -205,9 +218,9 @@ impl UnitData {
             None => self.compile(start)?,
         };
         Ok(Pattern {
-            start,
-            number: start + number,
-            limit: self.text.len(),
+            start: start as u32,
+            number: (start + number) as u32,
+            limit: self.text.len() as u32,
         })
     }
 
@@ -226,20 +239,21 @@ impl UnitData {
         }
         Ok(pattern.prefix().len())
     }
-}
 
-impl ResourceSink for UnitData {
     /// Keeps existing entries.
-    fn put(&mut self, value: &ResourceValue) -> Result<(), UErrorCode> {
-        let may_disagree = searches_files()?;
-        for (key, value) in value.get_table()?.iter() {
+    fn put(&mut self, value: &ResourceValue, rules: &PluralRules) -> Result<(), UErrorCode> {
+        // The linked data have no errors to report, and their aliases are for narrow and short units, and agree.
+        let is_sound = !searches_files()?;
+        for (key, value) in value.get_table()?.iter_data_keys() {
+            if is_sound && value.is_alias() && matches!(self.fallbacks, [_, Some(_), Some(_)]) {
+                continue;
+            }
+            let key = key.as_bytes();
             let split = SUFFIXES
                 .into_iter()
                 .find_map(|(suffix, style)| Some((key.strip_suffix(suffix)?, style)));
             let (name, style) = split.unwrap_or((key, Style::Long));
-            if value.is_alias() && !may_disagree && self.fallbacks.at(style as usize).is_some() {
-                continue;
-            } else if let Ok(path) = value.get_alias_string() {
+            if let Ok(path) = value.get_alias_string() {
                 self.add_fallback(style, path)?;
             } else if let Some(unit) = index_of(name, &UNITS) {
                 let field = value.get_table()?;
@@ -247,7 +261,9 @@ impl ResourceSink for UnitData {
                 if let Some(table) = table_at(b"relative") {
                     self.add_names(style, unit, &table);
                 }
-                if let Some(table) = table_at(b"relativeTime") {
+                if !(is_sound && self.has_all_numeric(style, unit, rules))
+                    && let Some(table) = table_at(b"relativeTime")
+                {
                     self.add_numeric(style, unit, &table)?;
                 }
             }
@@ -264,9 +280,10 @@ struct CacheData {
 impl CacheData {
     fn load(locale: &Locale) -> Result<Self, UErrorCode> {
         let bundle = ures_open(None, locale.get_name())?;
+        let plural_rules = PluralRules::cardinal(locale)?;
         Ok(Self {
-            units: UnitData::load(&bundle)?,
-            plural_rules: PluralRules::cardinal(locale)?,
+            units: UnitData::load(&bundle, &plural_rules)?,
+            plural_rules,
         })
     }
 }
@@ -344,10 +361,10 @@ impl RelativeDateTimeFormatter {
         if pattern.number == pattern.limit {
             text.remove(0, text.len());
         } else {
-            let suffix = units.text.slice(pattern.number + ARG0.len()..pattern.limit);
+            let suffix = units.text_at(pattern.number + ARG0.len() as u32, pattern.limit);
             text.insert(text.len(), suffix, LITERAL_FIELD);
         }
-        let prefix = units.text.slice(pattern.start..pattern.number);
+        let prefix = units.text_at(pattern.start, pattern.number);
         text.insert(0, prefix, LITERAL_FIELD);
         text.outcome()
     }

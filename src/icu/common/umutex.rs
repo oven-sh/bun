@@ -1,4 +1,4 @@
-//! Process-wide state. Under a `Mutex`: look up, insert or remove, and take no second one, but to load time zone names.
+//! Process-wide state. Under a `Mutex`: look up, insert or remove, and take no second one, but to load time zone names or to expand text.
 
 use crate::common::memory::try_box;
 pub(crate) use crate::common::static_map::{StaticMap, StaticSet, hash_of};

@@ -40,6 +40,17 @@ pub struct OutputFile {
     /// Of a `Bytecode` or `BuiltinBytecode` file of a link with an order file, which has no bytes of its own: where its
     /// cache entry starts in the `BytecodePayload`.
     pub bytecode_entry_offset: u32,
+    /// Of the JavaScript of an entry point, with `is_library`.
+    pub exports: BundleExports,
+}
+
+#[derive(Default)]
+pub struct BundleExports {
+    pub names: Vec<Box<[u8]>>,
+    /// It has a `module.exports` that the entry point assigns: as its own, or as its default export.
+    pub is_commonjs: bool,
+    /// An `export *` adds names when it runs.
+    pub has_more_names: bool,
 }
 
 impl OutputFile {
@@ -68,6 +79,7 @@ impl OutputFile {
             loads_at_startup: false,
             prelinked_module_index: u32::MAX,
             bytecode_entry_offset: 0,
+            exports: BundleExports::default(),
         }
     }
 }
@@ -192,6 +204,7 @@ impl OutputFile {
             loads_at_startup: false,
             prelinked_module_index: u32::MAX,
             bytecode_entry_offset: 0,
+            exports: BundleExports::default(),
         }
     }
 
@@ -202,6 +215,7 @@ impl OutputFile {
             dest_path: self.dest_path.clone(),
             value: Value::Noop,
             referenced_css_chunks: Box::default(),
+            exports: BundleExports::default(),
             ..*self
         }
     }

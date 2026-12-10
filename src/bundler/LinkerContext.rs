@@ -950,6 +950,7 @@ pub(crate) struct LinkerOptions<'l> {
     pub(crate) minify_identifiers: bool,
     /// Name the closure that wraps a module after its file, for stack traces and profiles.
     pub(crate) profiler_names: bool,
+    pub(crate) is_library: bool,
     pub(crate) banner: &'l [u8],
     pub(crate) footer: &'l [u8],
     pub(crate) css_chunking: bool,
@@ -1002,6 +1003,7 @@ impl<'l> LinkerOptions<'l> {
             minify_identifiers: options.minify_identifiers,
             // Unlike esbuild, output that has no paths in comments has none in its code either
             profiler_names: !options.minify_identifiers && !options.minify_whitespace,
+            is_library: options.is_library,
             banner: &options.banner,
             footer: &options.footer,
             css_chunking: options.css_chunking,
@@ -1751,6 +1753,8 @@ impl<'a> LinkerContext<'_, 'a> {
             minify_syntax: self.options.minify_syntax,
             input_module_type: ast.module_type,
             module_type: self.options.output_format,
+            import_meta_is_empty: self.options.is_library
+                && self.options.output_format == Format::Cjs,
             print_dce_annotations: self.options.emit_dce_annotations,
             has_run_symbol_renamer: true,
             inline_script: ast.target == Target::Browser,

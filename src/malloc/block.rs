@@ -191,12 +191,7 @@ fn allocate_slowly(
 #[inline(never)]
 fn collect_and_retry(size: usize, zero: bool, heap: Target, align: usize) -> *mut c_void {
     if size < arena::ADDRESS_LIMIT {
-        let heap = heap.unwrap_or(&MAIN);
-        heap.collect(true);
-        let may_fail = heap.arena.get().is_some_and(|it| it.may_fail());
-        if !may_fail || arena::purgeable_bytes() >= 32 << 20 {
-            arena::purge(true);
-        }
+        crate::mi_heap_collect(heap.unwrap_or(&MAIN), true);
     }
     allocate_slowly(size, zero, heap, align, |size, _, _, _| out_of_memory(size))
 }

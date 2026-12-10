@@ -1383,15 +1383,15 @@ pub(crate) fn scan_imports_and_exports(
                             Index::source(source_index),
                         )?;
                         uses.ast_flags[id].insert(AstFlags::USES_EXPORTS_REF);
-                        let flags = &mut ast.import_records[id].as_mut_slice()
+                        let record_flags = &mut ast.import_records[id].as_mut_slice()
                             [import_record_index as usize]
                             .flags;
-                        flags.insert(ImportRecordFlags::CALLS_RUNTIME_RE_EXPORT_FN);
-                        // This becomes "import * as ns from 'path'"
+                        record_flags.insert(ImportRecordFlags::CALLS_RUNTIME_RE_EXPORT_FN);
+                        // "import * as ns from 'path'; __reExport(exports, ns)"
                         if rec_source_index.is_invalid()
                             && output_format.keep_es6_import_export_syntax()
                         {
-                            flags.insert(ImportRecordFlags::CONTAINS_IMPORT_STAR);
+                            record_flags.insert(ImportRecordFlags::CONTAINS_IMPORT_STAR);
                         }
                         re_export_uses += 1;
                     }

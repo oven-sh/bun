@@ -28,26 +28,31 @@ pub struct ExternalModules {
     pub node_builtins: bool,
 }
 impl ExternalModules {
-    pub(crate) fn matches_pattern(&self, import_path: &[u8]) -> bool {
-        self.patterns.iter().any(|it| it.matches(import_path))
+    pub fn matches_pattern(&self, import_path: &[u8]) -> bool {
+        self.patterns.iter().any(|pattern| {
+            import_path.len() >= pattern.prefix.len() + pattern.suffix.len()
+                && import_path.starts_with(&pattern.prefix)
+                && import_path.ends_with(&pattern.suffix)
+        })
     }
 
     pub(crate) fn matches_package(&self, import_path: &[u8]) -> bool {
-        if self.node_builtins
-            && bun_resolve_builtins::Alias::has(import_path, Target::Node, Default::default())
-        {
-            return true;
-        }
+        (self.node_builtins
+            && bun_resolve_builtins::Alias::has(import_path, Target::Node, Default::default()))
+            || self.package_of(import_path).is_some()
+    }
+
+    /// If the module "foo" has been marked as external, paths into that module such as "foo/bar" are external too.
+    pub fn package_of<'p>(&self, import_path: &'p [u8]) -> Option<&'p [u8]> {
         // Imports like "process/" need to resolve to the filesystem, not a builtin
         if self.node_modules.count() == 0 || import_path.ends_with(b"/") {
-            return false;
+            return None;
         }
-        // If the module "foo" has been marked as external, we also want to treat
-        // paths into that module such as "foo/bar" as external too.
-        core::iter::successors(Some(import_path), |path| {
-            path.get(..bun_core::strings::last_index_of_char(path, b'/')?)
-        })
-        .any(|path| self.node_modules.contains(path))
+        let mut query = import_path;
+        while !self.node_modules.contains(query) {
+            query = &query[..bun_core::strings::last_index_of_char(query, b'/')?];
+        }
+        Some(query)
     }
 }
 impl Clone for ExternalModules {
@@ -66,11 +71,6 @@ impl Clone for ExternalModules {
 pub struct WildcardPattern {
     pub prefix: Box<[u8]>,
     pub suffix: Box<[u8]>,
-}
-impl WildcardPattern {
-    fn matches(&self, path: &[u8]) -> bool {
-        (path.strip_prefix(&*self.prefix)).is_some_and(|rest| rest.ends_with(&self.suffix))
-    }
 }
 /// Re-export the real set type so `bun_bundler` can project user-supplied
 /// `--external` `abs_paths`/`node_modules` through. The previous local ZST

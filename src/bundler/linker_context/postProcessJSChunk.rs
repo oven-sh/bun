@@ -1,6 +1,7 @@
 use crate::LinkerContext;
 use crate::analyze_transpiled_module::ModuleInfo;
 use crate::bundle_v2::bake_types::{HmrRuntimeSide, get_hmr_runtime};
+use crate::bundled_ast::Flags as AstFlags;
 use crate::legal_comments::LegalCommentList;
 use crate::linker_context_mod::{GenerateChunkCtx, LinkerOptionsMode};
 use crate::mal_prelude::*;
@@ -10,7 +11,7 @@ use crate::source_map::CompileResultsForSourceMap;
 use crate::{Chunk, CompileResult, Index, RefImportData, ResolvedExports, ThreadPool};
 use bun_alloc::Arena;
 use bun_ast::{self as js_ast, B, Binding, E, Expr, G, Part, Ref, S, Scope, Stmt, StmtOrExpr};
-use bun_ast::{ImportRecord, ImportRecordFlags, ImportRecordTag, lexer_tables};
+use bun_ast::{ImportRecord, ImportRecordFlags, ImportRecordTag};
 use bun_collections::VecExt;
 use bun_core::perf;
 use bun_core::{
@@ -19,6 +20,7 @@ use bun_core::{
     strings,
 };
 use bun_js_printer::{self as js_printer, PrintResult};
+use bun_sort::SharedSort;
 use bun_sourcemap as SourceMap;
 
 use crate::IndexInt;
@@ -94,6 +96,155 @@ fn module_preload_registration(
     }
     code.extend_from_slice(b"],0);\n");
     Ok(code)
+}
+
+/// Only Bun can load a chunk that has the `@bun-cjs` wrapper.
+fn has_bun_pragma(c: &LinkerContext, entry_point: IndexInt) -> bool {
+    c.graph.ast.items_target()[entry_point as usize].is_bun()
+        // It tells Bun not to transpile the file, which it must do if JSX is left.
+        && !c.options.jsx_preserve
+        && (c.options.output_format != options::OutputFormat::Cjs
+            || c.options.generate_bytecode_cache
+            || !c.options.is_library)
+}
+
+pub(crate) fn exports_of_bundle(
+    c: &LinkerContext,
+    entry_point: IndexInt,
+) -> options::BundleExports {
+    let index = entry_point as usize;
+    let (flags, ast) = (c.graph.meta.items_flags()[index], c.graph.ast.get(index));
+    let aliases = &c.graph.meta.items_sorted_and_filtered_export_aliases()[index];
+    let mut names: Vec<Box<[u8]>> = aliases.iter().map(|it| it[..].into()).collect();
+    let is_commonjs = ast.exports_kind == js_ast::ExportsKind::Cjs;
+    if is_commonjs || flags.needs_synthetic_default_export {
+        names.push(b"default"[..].into());
+    }
+    options::BundleExports {
+        names,
+        is_commonjs: is_commonjs || ast.flags.contains(AstFlags::HAS_LAZY_EXPORT),
+        has_more_names: match c.options.output_format {
+            options::OutputFormat::Cjs => ast.exports_kind.is_dynamic(),
+            _ => !is_commonjs && !external_export_stars(c, entry_point, true).is_empty(),
+        },
+    }
+}
+
+/// Each `export * from "ext"` in the entry point and in what it re-exports. `with_kept`: also for those that
+/// are printed as they are written.
+fn external_export_stars<'c>(
+    c: &'c LinkerContext,
+    entry_point: IndexInt,
+    with_kept: bool,
+) -> Vec<ImportRecord<'c>> {
+    let stars = c.graph.ast.items_export_star_import_records();
+    let (mut visited, mut external) = (vec![entry_point], Vec::<ImportRecord>::new());
+    let mut next = 0;
+    while let Some(&file) = visited.get(next) {
+        next += 1;
+        for &index in stars[file as usize].iter() {
+            let record =
+                &c.graph.ast.items_import_records()[file as usize].as_slice()[index as usize];
+            if record.source_index.is_valid() {
+                if !visited.contains(&record.source_index.get()) {
+                    visited.push(record.source_index.get());
+                }
+            } else if (with_kept
+                || file != entry_point
+                || (record.flags).contains(ImportRecordFlags::CALLS_RUNTIME_RE_EXPORT_FN))
+                // It prints as a stub.
+                && !record.path.is_disabled
+                && !record.flags.contains(ImportRecordFlags::IS_UNUSED)
+                && !external.iter().any(|it| it.path.text == record.path.text)
+            {
+                external.push(ImportRecord { ..*record });
+            }
+        }
+    }
+    external
+}
+
+fn quote(text: &[u8]) -> Vec<u8> {
+    let mut quoted = MutableString::default();
+    bun_core::handle_oom(js_printer::quote_for_json(text, &mut quoted, false));
+    quoted.list
+}
+
+/// A statement that never runs, which Node scans for the names that `import` gets from a CommonJS file
+/// (https://github.com/nodejs/cjs-module-lexer): `0 && (module.exports = { a: null, ...require("ext") });`
+fn cjs_export_names_annotation(
+    c: &LinkerContext,
+    source_index: IndexInt,
+    ast: &crate::BundledAst,
+) -> Vec<u8> {
+    let aliases = &c.graph.meta.items_sorted_and_filtered_export_aliases()[source_index as usize];
+    let mut names: Vec<&[u8]> = aliases.iter().map(|alias| &**alias).collect();
+    if c.options.is_library && names.contains(&&b"default"[..]) {
+        names.push(b"__esModule");
+    }
+    let path = c.get_source(source_index).path.text;
+    let is_wrapped = c.graph.meta.items_flags()[source_index as usize].wrap == crate::WrapKind::Cjs;
+    // Node skips these, and TypeScript takes them for the assignments that it can't find in the bundle.
+    let mut default: &[u8] = b"";
+    for it in (c.parse_graph().declared_exports.iter()).filter(|it| *it.entry_point == *path) {
+        if it.has_default_member && ast.exports_kind == js_ast::ExportsKind::Cjs && !is_wrapped {
+            default = b"0 && (module[\"exports\"] = { default: null });\n";
+        } else if it.has_default_member && !names.contains(&&b"default"[..]) {
+            default = b"0 && (exports.default = null);\n";
+        }
+        let dynamic = it.names.iter().filter(|_| ast.exports_kind.is_dynamic());
+        names.extend(dynamic.chain(&it.const_enums).map(|name| &**name));
+    }
+    names.shared_sort_unstable();
+    names.dedup();
+    // Node adds these two itself. A scanned `module.exports` aborts Node 23.0 to 23.9.
+    names.retain(|name| *name != b"default" && *name != b"module.exports");
+
+    let pick = |minified: &'static [u8], spaced: &'static [u8]| match c.options.minify_whitespace {
+        true => minified,
+        false => spaced,
+    };
+    // cjs-module-lexer stops at an identifier that is newer than its Unicode tables.
+    let is_bare =
+        |name: &[u8]| strings::is_all_ascii(name) && js_ast::lexer_tables::is_identifier(name);
+
+    let (open, members, close): (_, Vec<Vec<u8>>, _) =
+        if ast.exports_kind == js_ast::ExportsKind::Cjs {
+            // At `module.exports =`, Node forgets the `require()` calls that it has found to follow.
+            let value = pick(b"=null", b" = null");
+            let assignments = names.iter().map(|&name| match is_bare(name) {
+                true => [b"exports.", name, value].concat(),
+                false => [b"exports[", &quote(name)[..], b"]", value].concat(),
+            });
+            (pick(b"0&&(", b"0 && ("), assignments.collect(), &b")"[..])
+        } else {
+            // Not esbuild's shorthand: Node 24.14 stops at `get`, and Bun rejects `await`.
+            let value = pick(b":null", b": null");
+            let properties = names.iter().map(|&name| match is_bare(name) {
+                true => [name, value].concat(),
+                false => [&quote(name)[..], value].concat(),
+            });
+            let external_stars = (external_export_stars(c, source_index, true).into_iter())
+                .map(|it| [b"...require(", &quote(it.path.text)[..], b")"].concat());
+            (
+                pick(b"0&&(module.exports={", b"0 && (module.exports = { "),
+                properties.chain(external_stars).collect(),
+                pick(b"})", b" })"),
+            )
+        };
+    if members.is_empty() {
+        return default.to_vec();
+    }
+    let comment = b"// Annotate the CommonJS export names for ESM import in node:\n";
+    [
+        pick(b"", comment),
+        open,
+        &members.join(pick(b",", b", ")),
+        close,
+        pick(b";", b";\n"),
+        default,
+    ]
+    .concat()
 }
 
 /// This runs after we've already populated the compile results
@@ -416,10 +567,9 @@ pub(crate) fn post_process_js_chunk(
     }
 
     // Add @bun comments and CJS wrapper start for each chunk when targeting Bun.
-    // They tell Bun not to transpile the file, which it must do if JSX is left.
-    let is_bun = c.graph.ast.items_target()[chunk.entry_point.source_index() as usize].is_bun()
-        && !c.options.jsx_preserve;
-    if is_bun {
+    let is_bun = c.graph.ast.items_target()[chunk.entry_point.source_index() as usize].is_bun();
+    let has_bun_pragma = has_bun_pragma(c, chunk.entry_point.source_index());
+    if has_bun_pragma {
         if c.options.generate_bytecode_cache && output_format == options::OutputFormat::Cjs {
             const INPUT: &[u8] =
                 b"// @bun @bytecode @bun-cjs\n(function(exports, require, module, __filename, __dirname) {";
@@ -755,7 +905,7 @@ pub(crate) fn post_process_js_chunk(
             }
         }
         options::OutputFormat::Cjs => {
-            if is_bun {
+            if has_bun_pragma {
                 j.push_static(b"})\n");
                 line_offset.advance(b"})\n");
             }
@@ -810,81 +960,6 @@ pub(crate) fn post_process_js_chunk(
     Ok(())
 }
 
-/// The external modules whose exports reach this file through calls of `__reExport`.
-fn external_export_stars<'c>(
-    c: &'c LinkerContext,
-    source_index: IndexInt,
-) -> Vec<ImportRecord<'c>> {
-    let mut found: Vec<ImportRecord> = Vec::new();
-    let mut visited = bun_collections::HashMap::<IndexInt, ()>::default();
-    let mut pending = vec![source_index];
-    while let Some(file) = pending.pop() {
-        let id = file as usize;
-        if !c.graph.ast.items_exports_kind()[id].is_esm_with_dynamic_fallback()
-            || visited.insert(file, ()).is_some()
-        {
-            continue;
-        }
-        for &index in c.graph.ast.items_export_star_import_records()[id].iter() {
-            let record = &c.graph.ast.items_import_records()[id][index as usize];
-            if record.source_index.is_valid() {
-                pending.push(record.source_index.get());
-            } else if !record.path.is_disabled
-                && !record.flags.contains(ImportRecordFlags::IS_UNUSED)
-                && !found.iter().any(|it| it.path.text == record.path.text)
-            {
-                found.push(ImportRecord { ..*record });
-            }
-        }
-    }
-    found
-}
-
-/// "{a, b, if: null, ...require('external')}"
-fn export_names_for_node(
-    c: &LinkerContext,
-    source_index: IndexInt,
-    external_stars: &[ImportRecord],
-) -> Option<Expr> {
-    let loc = bun_ast::Loc::EMPTY;
-    let id = source_index as usize;
-
-    // In node the default export is always "module.exports"
-    let aliases = c.graph.meta.items_sorted_and_filtered_export_aliases()[id].iter();
-    let names = aliases
-        .filter(|alias| ***alias != *b"default")
-        .map(|alias| {
-            let can_be_shorthand = lexer_tables::is_identifier(alias)
-                && lexer_tables::keyword(alias).is_none()
-                && !lexer_tables::is_strict_mode_reserved_word(alias)
-                && **alias != *b"await";
-            G::Property {
-                key: Some(Expr::init(E::String::init(alias), loc)),
-                // "cjs-module-lexer" only supports identifiers here, and it thinks "null" is one
-                value: (!can_be_shorthand).then(|| Expr::init(E::Null {}, loc)),
-                ..Default::default()
-            }
-        });
-
-    let re_exports = (0..external_stars.len() as u32).map(|import_record_index| {
-        let require = E::RequireString {
-            import_record_index,
-            ..Default::default()
-        };
-        G::Property {
-            kind: G::PropertyKind::Spread,
-            value: Some(Expr::init(require, loc)),
-            ..Default::default()
-        }
-    });
-
-    let object = E::Object {
-        properties: bun_alloc::AstAlloc::vec_from_iter(names.chain(re_exports)),
-        ..Default::default()
-    };
-    (!object.properties.is_empty()).then(|| Expr::init(object, loc))
-}
-
 pub(crate) fn generate_entry_point_tail_js(
     c: &LinkerContext,
     to_common_js_ref: Ref,
@@ -898,9 +973,10 @@ pub(crate) fn generate_entry_point_tail_js(
 ) -> CompileResult {
     let flags: crate::js_meta::Flags = c.graph.meta.items_flags()[source_index as usize];
     let mut stmts: Vec<Stmt> = Vec::new();
+    let mut appended: Vec<u8> = Vec::new();
     let ast = c.graph.ast.get(source_index as usize);
     let loc = bun_ast::Loc::EMPTY;
-    let external_stars = external_export_stars(c, source_index);
+    let mut external_stars = Vec::new();
 
     let call_wrapper = || {
         Expr::init(
@@ -1193,6 +1269,13 @@ pub(crate) fn generate_entry_point_tail_js(
                         }
                     }
 
+                    // They only add to the namespace object, or are in a chunk that others share.
+                    let is_dynamic = ast.exports_kind.is_esm_with_dynamic_fallback();
+                    if is_dynamic || c.options.is_library {
+                        let with_kept = is_dynamic || c.graph.code_splitting;
+                        external_stars = external_export_stars(c, source_index, with_kept);
+                    }
+
                     // "export * from 'external';"
                     stmts.extend((0..external_stars.len() as u32).map(|import_record_index| {
                         let star = S::ExportStar {
@@ -1202,6 +1285,14 @@ pub(crate) fn generate_entry_point_tail_js(
                         };
                         Stmt::alloc(star, loc)
                     }));
+
+                    if c.options.is_library {
+                        // It could look like CommonJS.
+                        let exports = exports_of_bundle(c, source_index);
+                        if exports.names.is_empty() && !exports.has_more_names {
+                            appended.extend(b"export {};\n");
+                        }
+                    }
 
                     if default_is_namespace {
                         // "export default exports_foo;"
@@ -1257,26 +1348,10 @@ pub(crate) fn generate_entry_point_tail_js(
                 stmts.push(Stmt::allocate_expr(temp_arena, value));
             }
 
-            // If we are generating CommonJS for node, encode the known export names in
-            // a form that node can understand them. This relies on the specific behavior
-            // of this parser, which the node project uses to detect named exports in
-            // CommonJS files: https://github.com/guybedford/cjs-module-lexer. Think of
-            // this code as an annotation for that parser.
-            if c.options.target == options::Target::Node
-                && let Some(names) = export_names_for_node(c, source_index, &external_stars)
+            if (c.options.target.is_node() || c.options.is_library)
+                && !has_bun_pragma(c, source_index)
             {
-                if !c.options.minify_whitespace {
-                    let text = b"// Annotate the CommonJS export names for ESM import in node:";
-                    stmts.push(Stmt::alloc(S::Comment { text: text.into() }, loc));
-                }
-
-                // "0 && (module.exports = {a, b, if: null});"
-                let annotation = E::Binary {
-                    op: js_ast::OpCode::BinLogicalAnd,
-                    left: Expr::init(E::Number::new(0.0), loc),
-                    right: assign_module_exports(names),
-                };
-                stmts.push(Stmt::allocate_expr(temp_arena, Expr::init(annotation, loc)));
+                appended = cjs_export_names_annotation(c, source_index, &ast);
             }
         }
     }
@@ -1284,7 +1359,10 @@ pub(crate) fn generate_entry_point_tail_js(
     if stmts.is_empty() {
         return CompileResult::Javascript {
             source_index,
-            result: PrintResult::Result(js_printer::PrintResultSuccess::default()),
+            result: PrintResult::Result(js_printer::PrintResultSuccess {
+                code: appended.into_boxed_slice(),
+                ..Default::default()
+            }),
             module_info: None,
         };
     }
@@ -1306,20 +1384,27 @@ pub(crate) fn generate_entry_point_tail_js(
         ..Default::default()
     };
 
+    let mut result = js_printer::print(
+        arena,
+        c.resolver.opts.target,
+        &ast.as_printer_view(),
+        c.get_source(source_index),
+        print_options,
+        &external_stars,
+        &[Part {
+            stmts: bun_ast::StoreSlice::new_mut(stmts.as_mut_slice()),
+            ..Default::default()
+        }],
+        r,
+    );
+    if !appended.is_empty()
+        && let PrintResult::Result(printed) = &mut result
+    {
+        printed.code = [&*printed.code, &*appended].concat().into_boxed_slice();
+    }
+
     CompileResult::Javascript {
-        result: js_printer::print(
-            arena,
-            c.resolver.opts.target,
-            &ast.as_printer_view(),
-            c.get_source(source_index),
-            print_options,
-            &external_stars,
-            &[Part {
-                stmts: bun_ast::StoreSlice::new_mut(stmts.as_mut_slice()),
-                ..Default::default()
-            }],
-            r,
-        ),
+        result,
         source_index,
         // The exports were recorded straight into the chunk's ModuleInfo above.
         module_info: None,

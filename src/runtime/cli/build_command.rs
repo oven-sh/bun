@@ -1,5 +1,6 @@
 use std::io::Write as _;
 
+use crate::cli::check_command::check_and_emit_declarations;
 use crate::cli::command::{Context, HotReload};
 use bun_bundler::bundle_v2::{self, BundleV2};
 use bun_bundler::linker_context::metafile_builder as MetafileBuilder;
@@ -144,6 +145,27 @@ impl BuildCommand {
             Global::exit(1);
         }
 
+        let (module, extension) = match ctx.bundler_options.output_format {
+            options::Format::Cjs => ("a CommonJS", ".cjs"),
+            _ => ("an ES", ".mjs"),
+        };
+        for (flag, naming) in [
+            ("--entry-naming", &ctx.bundler_options.entry_naming),
+            ("--chunk-naming", &ctx.bundler_options.chunk_naming),
+        ] {
+            let is_named = |it: &&str| bun_paths::extension(naming) == it.as_bytes();
+            if ctx.bundler_options.library && !["", ".js", ".[ext]", extension].iter().any(is_named)
+            {
+                let naming = bun_fmt::quote(bun_paths::without_leading_dot_slash(naming));
+                Output::err_generic(
+                    "Invalid {}: {}. Node.js can't import {} module with this extension",
+                    (flag, naming, module),
+                );
+                bun_core::note!("End it with .[ext], .js or {}", extension);
+                Global::exit(1);
+            }
+        }
+
         // Note: clone the first entry point so `outfile` can borrow owned
         // storage instead of `this_transpiler.options.entry_points[0]`, which
         // would otherwise hold an immutable borrow of `this_transpiler` across
@@ -183,8 +205,10 @@ impl BuildCommand {
         let writes_typed_files = ctx.bundler_options.dts
             && has_typescript_entry_point
             && skips_typed_files_for.is_none();
-        let type_check: Option<options::TypeCheck> = if ctx.bundler_options.dts {
-            Some(crate::cli::check_command::check_and_emit_declarations)
+        let type_check: Option<options::TypeCheck> = if ctx.bundler_options.library {
+            Some(|checked, log| check_and_emit_declarations(checked, log, true))
+        } else if ctx.bundler_options.dts {
+            Some(|checked, log| check_and_emit_declarations(checked, log, false))
         } else if ctx.bundler_options.check {
             Some(crate::cli::check_command::check_for_build_command)
         } else {
@@ -196,6 +220,8 @@ impl BuildCommand {
         {
             // Nothing is bundled, so nothing has been resolved or read.
             let entry_points = this_transpiler.options.entry_points.iter();
+            let external = &this_transpiler.resolver.opts.external;
+            let are_packages_external = ctx.args.packages == Some(api::PackagesMode::External);
             let checked = options::TypeChecked {
                 cwd: bun_resolver::fs::FileSystem::get().top_level_dir(),
                 tsconfig: ctx.args.tsconfig_override.as_deref(),
@@ -203,6 +229,13 @@ impl BuildCommand {
                 loaders: &this_transpiler.options.loaders,
                 entry_points: &mut entry_points.map(|path| &**path),
                 sources: &mut core::iter::empty(),
+                outdir: &ctx.bundler_options.outdir,
+                root_dir: None,
+                is_external: &|it| {
+                    (are_packages_external || options::is_marked_external(external, it))
+                        .then_some(true)
+                },
+                declared_exports: &mut Vec::new(),
             };
             if !type_check(checked, log) {
                 log.print(Output::error_writer())?;
@@ -534,6 +567,10 @@ impl BuildCommand {
             break 'brk1 &*result;
         };
 
+        if ctx.bundler_options.library {
+            super::compile_command::check_names_of_entry_points(ctx, src_root_dir);
+        }
+
         if ctx.bundler_options.outdir.is_empty() && !ctx.bundler_options.compile {
             this_transpiler.options.destination = if outfile.is_empty() {
                 options::Destination::Stdout
@@ -729,18 +766,17 @@ impl BuildCommand {
             }
         }
 
+        let mut already_in_outdir = Vec::new();
         if ctx.bundler_options.dts {
-            if let Err(error) = super::compile_command::add_declaration_files(
+            already_in_outdir = super::compile_command::add_declaration_files(
                 crate::cli::check_command::take_declaration_files(),
                 src_root_dir,
-                !ctx.bundler_options.transform_only,
+                Some(&ctx.bundler_options.outdir),
+                (!ctx.bundler_options.transform_only).then_some(ctx.bundler_options.output_format),
+                ctx.bundler_options.library,
+                log,
                 &mut output_files,
-            ) {
-                let mut message = Vec::new();
-                error.write_message(&mut message);
-                Output::err_generic("{}", (bstr::BStr::new(&message),));
-                exit_or_watch(1, ctx.debug.hot_reload == HotReload::Watch);
-            }
+            );
             if let Some(option) = skips_typed_files_for {
                 crate::cli::check_command::warn_about_skipped_typed_files(option, log);
             }
@@ -751,6 +787,7 @@ impl BuildCommand {
             let request = super::compile_command::TypedOutputs {
                 working_directory: bun_resolver::fs::FileSystem::get().top_level_dir(),
                 outdir: &ctx.bundler_options.outdir,
+                writes_to_outdir: true,
                 tsconfig: ctx.args.tsconfig_override.as_deref(),
                 conditions: &ctx.args.conditions,
                 loaders: &opt_loaders,
@@ -766,6 +803,7 @@ impl BuildCommand {
                 ctx,
                 src_root_dir,
                 &compiler_options,
+                &already_in_outdir,
                 log,
                 &mut output_files,
             );

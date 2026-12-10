@@ -35,6 +35,26 @@ describe("bundler", () => {
     },
   });
 
+  itBundled("react-compiler/ProtoKey", {
+    files: {
+      "/entry.jsx": /* jsx */ `
+        export function Hello({ a: __proto__ }) {
+          return <div a={{ __proto__ }} b={{ ["__proto__"]: __proto__ }} c={{ __proto__: __proto__ }} />;
+        }
+      `,
+    },
+    reactCompiler: true,
+    backend: "cli",
+    minifyWhitespace: true,
+    external: ["react/*"],
+    onAfterBundle(api) {
+      api.expectFile("/out.js").toContain("react/compiler-runtime");
+      api
+        .expectFile("/out.js")
+        .toContain('a:{["__proto__"]:__proto__},b:{["__proto__"]:__proto__},c:{__proto__:__proto__}');
+    },
+  });
+
   itBundled("react-compiler/ComponentWithHooks", {
     files: {
       "/entry.jsx": /* jsx */ `
@@ -397,6 +417,32 @@ describe("bundler", () => {
       );
       // Output must round-trip through Bun's own parser.
       new Bun.Transpiler({ loader: "js" }).transformSync(out);
+    },
+  });
+
+  itBundled("react-compiler/CallsKeepTheirThis", {
+    files: {
+      "/entry.js": /* js */ `
+        function useMethod(props) { "use memo"; return props.o.kind(); }
+        function useValue(props) { "use memo"; return (0, props.o.kind)(); }
+        function useOptional(props) { "use memo"; return (0, props.o.kind)?.(); }
+        function useChain(props) { "use memo"; return (0, props.o?.kind)?.(); }
+        function useTag(props) { "use memo"; return (0, props.o.kind)\`\`; }
+        const props = { o: { kind() { return typeof this; } } };
+        for (const hook of [useMethod, useValue, useOptional, useChain, useTag]) console.log(hook.name, hook(props));
+        export {};
+      `,
+      "/node_modules/react/package.json": `{"name":"react","main":"./index.js"}`,
+      "/node_modules/react/compiler-runtime.js": `exports.c = n => new Array(n).fill(Symbol.for("react.memo_cache_sentinel"));`,
+    },
+    reactCompiler: true,
+    minifySyntax: true,
+    target: "browser",
+    onAfterBundle(api) {
+      expect(api.readFile("/out.js").match(/\$\[0\] !== /g)).toHaveLength(5);
+    },
+    run: {
+      stdout: "useMethod object\nuseValue undefined\nuseOptional undefined\nuseChain undefined\nuseTag undefined",
     },
   });
 
@@ -808,8 +854,7 @@ describe("bundler", () => {
   // Function outlining hoists the anonymous callback to a module-level
   // `function _temp(s) { ... }` and rewrites the call site to reference it.
   // With minify.syntax on, the single-use `v` is substituted into the `if`
-  // test and the mangle pass re-visits the resulting `!useBar(_temp)`. That
-  // re-visit must keep the generated `_temp` `Ref` instead of resolving the
+  // test. That must keep the generated `_temp` `Ref` instead of resolving the
   // name through `find_symbol`, which only walks `scope.members` and would
   // mint a fresh unbound symbol that the identifier renamer never sees.
   for (const [minifySyntax, minifyIdentifiers] of [

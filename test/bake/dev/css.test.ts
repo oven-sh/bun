@@ -45,6 +45,17 @@ devTest("css file with syntax error does not kill old styles", {
     await c.style("body").notFound();
   },
 });
+devTest("a syntax error in node_modules is skipped", {
+  files: {
+    "index.html": emptyHtmlFile({ styles: ["styles.css"] }),
+    "styles.css": `@import "./node_modules/pkg/index.css";`,
+    "node_modules/pkg/index.css": `body { background-color; color: red }}`,
+  },
+  async test(dev) {
+    await using c = await dev.client("/");
+    await c.style("body").color.expect.toBe("red");
+  },
+});
 devTest("css file with initial syntax error gets recovered", {
   files: {
     "index.html": emptyHtmlFile({

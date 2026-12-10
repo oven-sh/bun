@@ -61,6 +61,93 @@ describe("Bun.build", () => {
     expect(await outputs[0].text()).toContain("console.log(1);");
   });
 
+  test.concurrent("a file behind a symlink has the package.json and tsconfig.json of its real folder", async () => {
+    using dir = tempDir("bun-build-api-symlink-attributes", {
+      "app/package.json": `{ "name": "app", "sideEffects": false }`,
+      "app/tsconfig.json": `{ "compilerOptions": { "jsx": "react", "jsxFactory": "Number" } }`,
+      "app/entry.js": `import "./link/effect.jsx";`,
+      "lib/package.json": `{ "name": "lib", "type": "module" }`,
+      "lib/tsconfig.json": `{ "compilerOptions": { "jsx": "react", "jsxFactory": "String" } }`,
+      "lib/src/effect.jsx": `import cjs from "./babel.cjs"; console.log(<div />, typeof cjs);`,
+      "lib/src/babel.cjs": `Object.defineProperty(exports, "__esModule", { value: true }); exports.default = 1;`,
+    });
+    symlinkSync(join(String(dir), "lib/src"), join(String(dir), "app/link"), "junction");
+    const { outputs } = await Bun.build({
+      entrypoints: [join(String(dir), "app/entry.js")],
+      outdir: join(String(dir), "out"),
+    });
+    expect((await bunRun(outputs[0].path)).stdout).toBe("div object");
+  });
+
+  test.concurrent.each([false, true])(
+    "a file behind a symlink that has no tsconfig.json takes that of the link (one above both: %p)",
+    async above => {
+      using dir = tempDir("bun-build-api-symlink-tsconfig", {
+        ...(above && { "tsconfig.json": `{}` }),
+        "app/tsconfig.json": `{ "compilerOptions": { "experimentalDecorators": true } }`,
+        "app/entry.ts": `import "./link/model";`,
+        "lib/model.ts": `const log = (_, key) => console.log(key); export class Model { @log save() {} }`,
+      });
+      symlinkSync(join(String(dir), "lib"), join(String(dir), "app/link"), "junction");
+      const { outputs } = await Bun.build({
+        entrypoints: [join(String(dir), "app/entry.ts")],
+        outdir: join(String(dir), "out"),
+      });
+      expect((await bunRun(outputs[0].path)).stdout).toBe("save");
+    },
+  );
+
+  // A symlink to a file needs a privilege on Windows.
+  test.concurrent.each(isWindows ? ["foo"] : ["foo", "foo/index.js"])(
+    "preserveSymlinks with a link at %s",
+    async link => {
+      using dir = tempDir("bun-build-api-preserve-symlinks", {
+        "app/entry.js": `import "foo";`,
+        "app/node_modules/bar/index.js": `console.log("beside the link");`,
+        "registry/node_modules/foo/index.js": `import "bar";`,
+        "registry/node_modules/bar/index.js": `console.log("beside the target");`,
+      });
+      const entry = join(String(dir), "app/entry.js");
+      const at = join(String(dir), "app/node_modules", link);
+      mkdirSync(path.dirname(at), { recursive: true });
+      symlinkSync(join(String(dir), "registry/node_modules", link), at, "junction");
+
+      const bundles = [(await bunRun(["build", "--preserve-symlinks", entry])).stdout];
+      // The builds of one process share the resolver's cache.
+      for (const preserveSymlinks of [true, undefined, true]) {
+        bundles.push(await (await Bun.build({ entrypoints: [entry], preserveSymlinks })).outputs[0].text());
+      }
+      expect(bundles.map(code => code.match(/beside the (\w+)/)?.[1])).toEqual(["link", "link", "target", "link"]);
+    },
+  );
+
+  test.concurrent.each([
+    ["--asset-naming=[dir]/[name].[ext]", ["a.png", "entry.js"]],
+    ["--no-bundle", ["entry.js"]],
+  ])("--preserve-symlinks %s with a link as the root", async (flag, written) => {
+    using dir = tempDir("bun-build-api-linked-root", {
+      "real/entry.js": `export { default } from "./a.png";`,
+      "real/a.png": "a",
+    });
+    const [link, out] = [join(String(dir), "link"), join(String(dir), "out")];
+    symlinkSync(join(String(dir), "real"), link, "junction");
+    const result = await bunRun(["build", "--preserve-symlinks", flag, "--outdir", out, join(link, "entry.js")]);
+    expect(result).toMatchObject({ stderr: "", exitCode: 0 });
+    expect(readdirSync(out).sort()).toEqual(written);
+  });
+
+  test.concurrent.each([
+    ["[id]/*.ts", "[id]/a.ts"],
+    ["**/[id].ts", "i/[id].ts"],
+    ["*/{a,b}.ts", "i/{a,b}.ts"],
+    ["i/*(d).ts", "i/copy(d).ts"],
+    ["i/!*.ts", "i/!a.ts"],
+  ])("only * is special in the entry point %s", async (pattern, file) => {
+    using dir = tempDir("bun-build-api-glob", { [file]: `console.log("found")`, "i/a.ts": "", "i/d.ts": "" });
+    const { outputs } = await Bun.build({ entrypoints: [join(String(dir), pattern)] });
+    expect(await Promise.all(outputs.map(output => output.text()))).toEqual([expect.stringContaining(`"found"`)]);
+  });
+
   test.skipIf(isWindows)("a backslash in the name of a source does not lead a browser to another host", async () => {
     using dir = tempDir("bun-build-api-backslash-source", {
       "entry.js": `

@@ -224,7 +224,31 @@ describe("css tests", () => {
     minify_test(`a { transition-duration: clamp(1s, 500ms, 2s) }`, `a{transition-duration:1s}`);
     minify_test(`a { width: calc(clamp(1px, 2px, 3px) + 1px) }`, `a{width:3px}`);
   });
+  describe("calc keeps a division whose result would be rounded", () => {
+    for (const [source, expected] of [
+      ["100% / 3", "calc(100%/3)"],
+      ["100% / 12 * 7", "calc(700%/12)"],
+      ["11 * (100% / 12)", "calc(1100%/12)"],
+      ["100% / 3 / 2", "calc(100%/6)"],
+      ["(100% - 20px) / 3", "calc((100% - 20px)/3)"],
+      ["100% / 3 - 1em", "calc(100%/3 - 1em)"],
+      ["100vw / -7", "calc(100vw/-7)"],
+      ["100% / 12 * 3", "25%"],
+      ["90% / 3", "30%"],
+      ["100% / 8", "12.5%"],
+      ["0.3em / 3", ".1em"],
+    ]) {
+      minify_test(`a{left:calc(${source})}`, `a{left:${expected}}`);
+    }
+    minify_test("a{color:rgb(calc(100% / 3) 0% 0%)}", "a{color:#500}");
+  });
+
   describe("calc stack overflow", () => {
+    test.each(["1px/3 + ", "min(1px,1em) + "])("a long sum of %j", term => {
+      const css = `a{width:calc(${Buffer.alloc(term.length * 30_000, term)}1px)}`;
+      expect(minify_test_with_options(css, css)).toBe(css);
+    });
+
     // https://github.com/oven-sh/bun/issues/20128
     minify_test(`a { width: calc(100% - 2 - 1) }`, `a{width:calc(100% - 2 - 1)}`); // ideally 100% - 3
     minify_test(`a { width: calc(100% - 2 - 1 + 5vh - 10vh) }`, `a{width:calc(100% - 2 - 1 - 5vh)}`); // ideally 100% - 3 + 5vh
@@ -7242,10 +7266,11 @@ describe("css tests", () => {
     minify_test(".foo { transform: translateZ(2px)", ".foo{transform:translateZ(2px)}");
     minify_test(".foo { transform: translate3d(2px, 3px, 4px)", ".foo{transform:translate3d(2px,3px,4px)}");
     minify_test(".foo { transform: translate3d(10%, 20%, 4px)", ".foo{transform:translate3d(10%,20%,4px)}");
-    minify_test(".foo { transform: translate3d(2px, 0px, 0px)", ".foo{transform:translate(2px)}");
-    minify_test(".foo { transform: translate3d(0px, 2px, 0px)", ".foo{transform:translateY(2px)}");
+    minify_test(".foo { transform: translate3d(2px, 0px, 0px)", ".foo{transform:translate3d(2px,0,0)}");
+    minify_test(".foo { transform: translate3d(0px, 2px, 0px)", ".foo{transform:translate3d(0,2px,0)}");
     minify_test(".foo { transform: translate3d(0px, 0px, 2px)", ".foo{transform:translateZ(2px)}");
-    minify_test(".foo { transform: translate3d(2px, 3px, 0px)", ".foo{transform:translate(2px,3px)}");
+    minify_test(".foo { transform: translate3d(0, 0, 0)", ".foo{transform:translateZ(0)}");
+    minify_test(".foo { transform: translate3d(2px, 3px, 0px)", ".foo{transform:translate3d(2px,3px,0)}");
     minify_test(".foo { transform: scale(2, 3)", ".foo{transform:scale(2,3)}");
     minify_test(".foo { transform: scale(10%, 20%)", ".foo{transform:scale(.1,.2)}");
     minify_test(".foo { transform: scale(2, 2)", ".foo{transform:scale(2)}");
@@ -7255,10 +7280,11 @@ describe("css tests", () => {
     minify_test(".foo { transform: scaleY(2)", ".foo{transform:scaleY(2)}");
     minify_test(".foo { transform: scaleZ(2)", ".foo{transform:scaleZ(2)}");
     minify_test(".foo { transform: scale3d(2, 3, 4)", ".foo{transform:scale3d(2,3,4)}");
-    minify_test(".foo { transform: scale3d(2, 1, 1)", ".foo{transform:scaleX(2)}");
-    minify_test(".foo { transform: scale3d(1, 2, 1)", ".foo{transform:scaleY(2)}");
+    minify_test(".foo { transform: scale3d(2, 1, 1)", ".foo{transform:scale3d(2,1,1)}");
+    minify_test(".foo { transform: scale3d(1, 2, 1)", ".foo{transform:scale3d(1,2,1)}");
     minify_test(".foo { transform: scale3d(1, 1, 2)", ".foo{transform:scaleZ(2)}");
-    minify_test(".foo { transform: scale3d(2, 2, 1)", ".foo{transform:scale(2)}");
+    minify_test(".foo { transform: scale3d(1, 1, 1)", ".foo{transform:scaleZ(1)}");
+    minify_test(".foo { transform: scale3d(2, 2, 1)", ".foo{transform:scale3d(2,2,1)}");
     minify_test(".foo { transform: rotate(20rad)", ".foo{transform:rotate(20rad)}");
     minify_test(".foo { transform: rotateX(20rad)", ".foo{transform:rotateX(20rad)}");
     minify_test(".foo { transform: rotateY(20rad)", ".foo{transform:rotateY(20rad)}");
@@ -7275,7 +7301,7 @@ describe("css tests", () => {
     minify_test(".foo { transform: rotate3d(2, 3, 4, 20deg)", ".foo{transform:rotate3d(2,3,4,20deg)}");
     minify_test(".foo { transform: rotate3d(1, 0, 0, 20deg)", ".foo{transform:rotateX(20deg)}");
     minify_test(".foo { transform: rotate3d(0, 1, 0, 20deg)", ".foo{transform:rotateY(20deg)}");
-    minify_test(".foo { transform: rotate3d(0, 0, 1, 20deg)", ".foo{transform:rotate(20deg)}");
+    minify_test(".foo { transform: rotate3d(0, 0, 1, 20deg)", ".foo{transform:rotate3d(0,0,1,20deg)}");
     minify_test(".foo { transform: rotate(405deg)}", ".foo{transform:rotate(405deg)}");
     minify_test(".foo { transform: rotateX(405deg)}", ".foo{transform:rotateX(405deg)}");
     minify_test(".foo { transform: rotateY(405deg)}", ".foo{transform:rotateY(405deg)}");
@@ -8550,6 +8576,7 @@ describe("math functions", () => {
     minify_test("a{width:round(100px,1rem)}", "a{width:round(100px,1rem)}");
     minify_test("a{width:mod(100px,1rem)}", "a{width:mod(100px,1rem)}");
     minify_test("a{width:hypot(1px,2vw)}", "a{width:hypot(1px,2vw)}");
+    minify_test("a{width:hypot(100px/3)}", "a{width:calc(100px/3)}");
     minify_test("a{width:round(1in,10px)}", "a{width:round(1in,10px)}");
     minify_test("a{rotate:atan2(1px,1em)}", "a{rotate:atan2(1px,1em)}");
     minify_test("a{rotate:atan2(1in,10px)}", "a{rotate:1.467rad}");

@@ -100,7 +100,7 @@ test.concurrent("reports an error for an unresolved @import that isn't valid UTF
 
 test.concurrent("tokenizes a token that starts on a continuation byte", async () => {
   expect(await build(Buffer.from("@-x foo \x80 bar {}\n", "latin1"))).toEqual({
-    stdout: JSON.stringify({ success: true, logs: ["invalid @ rule encountered: '@-x'"] }),
+    stdout: JSON.stringify({ success: true, logs: [] }),
     stderr: "",
     exitCode: 0,
   });

@@ -19,6 +19,100 @@ test("ascii regex with escapes", () => {
   expect(/^[-#!$@£%^&*()_+|~=`{}\[\]:";'<>?,.\/ ]$/).toBeInstanceOf(RegExp);
 });
 
+const readFromLiteral = { property: () => {} }.property;
+test("an anonymous function or class keeps the name of the place it is written in", () => {
+  const values = [
+    () => {
+      const expression = function () {};
+      return Object(expression);
+    },
+    () => {
+      const arrow = () => {};
+      return { key: arrow }.key;
+    },
+    () => {
+      const Class = class {};
+      return Class;
+    },
+    () => {
+      {
+        function inBlock() {}
+        return Object(inBlock);
+      }
+    },
+    () => ({ property() {} }).property,
+    () => readFromLiteral,
+    (unnamed = [() => {}][0]) => unnamed,
+  ];
+  expect(values.map(get => get().name)).toEqual([
+    "expression",
+    "arrow",
+    "Class",
+    "inBlock",
+    "property",
+    "property",
+    "",
+  ]);
+});
+
+test("a declaration in a switch case is there for the next case", () => {
+  function fallThrough(key: number, seen: unknown[]) {
+    switch (key) {
+      case 0:
+        const constant = 1;
+        const list = Array.of(constant);
+        list.push(2);
+      case 1:
+        seen.push(list, constant);
+    }
+    return seen;
+  }
+  expect(fallThrough(0, [])).toEqual([[1, 2], 1]);
+});
+
+test("an async generator awaits the undefined that it returns", async () => {
+  async function* explicit() {
+    return undefined;
+  }
+  async function* implicit() {
+    return;
+  }
+  const order: string[] = [];
+  await Promise.all(
+    [explicit, implicit].map(async generator => (await generator().next(), order.push(generator.name))),
+  );
+  expect(order).toEqual(["implicit", "explicit"]);
+});
+
+test("an unused object literal converts its keys like a used one", () => {
+  const log: string[] = [];
+  const key: any = { toString: () => log.push("toString"), valueOf: () => log.push("valueOf") };
+  ({ [Symbol.iterator]: 1, [key]: log.push("value") });
+  ({
+    ...log,
+    get [key]() {
+      return 1;
+    },
+  });
+  expect(log.sort()).toEqual(["toString", "toString", "value"]);
+});
+
+test("reading a global that a browser may lack is a feature test", async () => {
+  const names = "Atomics BigInt64Array BigUint64Array FinalizationRegistry Iterator SharedArrayBuffer WeakRef".split(
+    " ",
+  );
+  const probes = names.map(name => `delete globalThis.${name}; try { ${name} } catch { console.log("${name}") }`);
+  using dir = tempDir("feature-tests", { "index.js": probes.join("\n") });
+  await using proc = Bun.spawn({ cmd: [bunExe(), "index.js"], env: bunEnv, cwd: String(dir) });
+  const [stdout, exitCode] = await Promise.all([proc.stdout.text(), proc.exited]);
+  expect(stdout.trim().split("\n")).toEqual(names);
+  expect(exitCode).toBe(0);
+});
+
+test("an index into an array literal counts the items of a spread", () => {
+  expect([[...[], 1][0], [...[], 1][1]]).toEqual([1, undefined]);
+});
+
 describe("// @bun", () => {
   beforeEach(() => {
     delete require.cache[require.resolve("./async-transpiler-entry")];

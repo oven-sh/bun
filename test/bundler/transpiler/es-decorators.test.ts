@@ -101,6 +101,21 @@ describe("ES Decorators", () => {
       expect(exitCode).toBe(0);
     });
 
+    test("an anonymous class is named after what it is assigned to", async () => {
+      const { stdout, stderr, exitCode } = await runDecorator(`
+        const dec = (cls, ctx) => console.log(ctx.name);
+        let a, b;
+        a ??= @dec class {};
+        [b = @dec class {}] = [];
+        ((c = @dec class {}) => {})();
+        globalThis.object = { "\\u00e9": @dec class {} };
+        new (class { #e = @dec class {} })();
+      `);
+      expect(stderr).toBe("");
+      expect(stdout).toBe("a\nb\nc\n\u00e9\n#e\n");
+      expect(exitCode).toBe(0);
+    });
+
     test("class decorator can replace class", async () => {
       const { stdout, stderr, exitCode } = await runDecorator(`
         function dec(cls, ctx) {
@@ -1038,7 +1053,7 @@ describe("ES Decorators", () => {
         const n = ${isDebug ? 5000 : 100000};
         const source = "class A { @d #p = 1; m() { return " + "this.#p+".repeat(n) + "1 } }";
         const output = new Bun.Transpiler({ loader: "ts" }).transformSync(source);
-        if (output.includes("this.#p") || output.split(" + ").length - 1 !== n) throw new Error("dropped or missed a read of #p");
+        if (output.split("this.#p + ").length - 1 !== n) throw new Error("dropped a read of #p");
         console.log("ok");
       `);
       expect(result).toEqual(ok);
@@ -2206,6 +2221,89 @@ const installExpected = {
 };
 
 const extraSections = `
+// A decorated #private member can be used wherever an undecorated one can.
+{
+  const keep = () => {};
+  class C {
+    @keep #field = 1;
+    @keep accessor #accessor = 1;
+    @keep static #shared = 1;
+    #value = 1;
+    @keep get #pair() { return this.#value; }
+    @keep set #pair(value) { this.#value = value; }
+    run() {
+      const values = [];
+      ${["this.#field", "this.#accessor", "C.#shared", "this.#pair"]
+        .map(
+          x => `
+      values.push([${x}++, ++${x}, ${x} += 2, ${x} &&= null, ${x} ??= 6, ${x} ||= 0, ([${x}] = [7], ${x}), ({ a: ${x} = 8 } = {}, ${x})]);
+      for (${x} of [9]) values.at(-1).push(${x});`,
+        )
+        .join("")}
+      return values;
+    }
+  }
+  out.decoratedPrivateTargets = new C().run();
+}
+{
+  const wrap = fn => function () { return [fn.name, fn.call(this)]; };
+  class Base { get id() { return "instance " + this.own; } static id = "static"; }
+  class C extends Base {
+    own = 1;
+    @wrap #method() { return super.id; }
+    @wrap static get #getter() { return super.id; }
+    run(none) { return [this.#method\`\`, none?.#method().length, this.#method?.(), C.#getter]; }
+  }
+  out.decoratedPrivateCalls = [...new C().run(), Object.getOwnPropertyNames(C.prototype), Object.getOwnPropertyNames(C).sort()];
+}
+// Initializers wait for a super() that is not a statement of the constructor.
+{
+  const double = (_, { kind }) => (kind === "field" ? value => value * 2 : { init: value => value * 2 });
+  class Base {}
+  class A extends Base { accessor a = 1; constructor() { try { super(); } finally {} } }
+  class B extends Base { @double a = 1; constructor(x) { if (x) super(); else super(); } }
+  class C extends Base { @double accessor a = 2; constructor() { const { a } = super(); this.b = a; } }
+  out.nestedSuperCall = [new A().a, new B(true).a, new B(false).a, new C().b];
+}
+// Each class of a loop has its own storage and its own initializers.
+{
+  const classes = [], early = [];
+  for (const id of ["a", "b"]) {
+    class C { accessor plain = id; @(() => ({ init: () => id })) accessor decorated; }
+    classes.push(C);
+    early.push(new C());
+  }
+  out.classesInLoop = [...early, ...classes.map(C => new C())].map(it => it.plain + it.decorated);
+}
+// An accessor or a decorated field names its function.
+{
+  const keep = () => {};
+  class C {
+    accessor a = function () {};
+    static accessor b = class {};
+    accessor [String("c")] = () => {};
+    @keep accessor d = () => {};
+    @keep e = () => {};
+    @keep #f = () => {};
+    names() { return [this.a, C.b, this.c, this.d, this.e, this.#f].map(fn => fn.name); }
+  }
+  out.inferredFunctionNames = new C().names();
+}
+// The storage of an accessor collides with no #private name.
+{
+  class Outer {
+    static #b = "outer";
+    static Inner = class {
+      #a = "own";
+      accessor a = 1;
+      static accessor a = 2;
+      accessor b = 3;
+      accessor ["constructor"] = 4;
+      values() { return [this.#a, this.a, Outer.Inner.a, this.b, Outer.#b, this.constructor]; }
+    };
+  }
+  out.accessorStorageNames = new Outer.Inner().values();
+}
 // \`this\` in a static initializer, decorated or not, is the class.
 {
   class S {
@@ -2645,6 +2743,19 @@ const extraSections = `
 `;
 
 const extraExpected = {
+  decoratedPrivateTargets: Array(4).fill([1, 3, 5, null, 6, 6, 7, 8, 9]),
+  decoratedPrivateCalls: [
+    ["#method", "instance 1"],
+    null,
+    ["#method", "instance 1"],
+    ["get #getter", "static"],
+    ["constructor", "run"],
+    ["length", "name", "prototype"],
+  ],
+  nestedSuperCall: [1, 2, 2, 4],
+  classesInLoop: ["aa", "bb", "aa", "bb"],
+  inferredFunctionNames: ["a", "b", "c", "d", "e", "#f"],
+  accessorStorageNames: ["own", 1, 2, 3, "outer", 4],
   staticThis: [true, true, true],
   twoClasses: ["m:A1", "n:B1"],
   collision: ["user", "user_x", "user_dec", 1],

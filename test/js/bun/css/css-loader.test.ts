@@ -320,12 +320,12 @@ describe.concurrent("css module exports", () => {
         export { default as noLocals } from "./no-locals.module.css";
       `,
       "empty.module.css": "",
-      "no-locals.module.css": `div { color: red } :global(.g) { color: red }`,
+      "no-locals.module.css": `div { color: red } :global(.g) { color: red } :global { .reset { margin: 0 } }`,
     });
     expect(await runtimeAndBundled(String(dir))).toEqual({ empty: {}, noLocals: {} });
   });
 
-  // At runtime invalid CSS is skipped silently, like in a browser. `Bun.build` still rejects it.
+  // At runtime invalid CSS is skipped silently, like in a browser. `Bun.build` reports it.
   const skipping = `
     const results = await Promise.all(
       process.argv.slice(2).map(async file => {
@@ -335,7 +335,7 @@ describe.concurrent("css module exports", () => {
           {
             require: require("./" + file),
             import: (await import("./" + file)).default,
-            bundler: logs.filter(log => log.level === "error").map(log => log.message),
+            bundler: logs.map(log => (log.level === "error" ? "" : "warning: ") + log.message),
           },
         ];
       }),
@@ -363,12 +363,8 @@ describe.concurrent("css module exports", () => {
 
   test("invalid rules and declarations are skipped", async () => {
     const emptySelector = "Invalid selector. Empty selector is not allowed";
+    const comment = 'warning: Comments in CSS use "/* ... */" instead of "//"';
     const cases = {
-      "global-block.module.css": {
-        css: `:global { .reset { margin: 0 } }\n.card { margin: 0 }`,
-        exports: { card: "card_zb_7FQ" },
-        bundler: emptySelector,
-      },
       "global-keyframes.module.css": {
         css: `@keyframes :global(spin) { to { opacity: 1 } }\n.spinner { animation: spin 1s }`,
         exports: { spinner: "spinner_dPaeTg" },
@@ -377,28 +373,28 @@ describe.concurrent("css module exports", () => {
       "line-comments.module.css": {
         css: `.head {\n  // first\n  color: red; // second\n}\n.foot { color: red }`,
         exports: { head: "head_AaIjDQ", foot: "foot_AaIjDQ" },
-        bundler: "Unexpected token: ;",
+        bundler: comment,
       },
       // Everything up to the next "{" parses as the next rule's selector, so that rule is dropped too.
       "line-comment-before-a-rule.module.css": {
         css: `.one { color: red }\n// comment\n.two { color: red }\n.three { color: red }`,
         exports: { one: "one_2CjRWA", three: "three_2CjRWA" },
-        bundler: emptySelector,
+        bundler: comment,
       },
       "sass-variable.module.css": {
         css: `$gap: 4px;\n.first { margin: $gap }\n.second { margin: $gap }`,
         exports: { second: "second_0tV0hA" },
-        bundler: emptySelector,
+        bundler: `warning: ${emptySelector}`,
       },
       "stray-semicolon.module.css": {
         css: `.one { color: red };\n.two { color: red }\n.three { color: red }`,
         exports: { one: "one_avrLAQ", three: "three_avrLAQ" },
-        bundler: emptySelector,
+        bundler: `warning: ${emptySelector}`,
       },
       "stray-brace.module.css": {
         css: `.one { color: red } }\n.two { color: red }\n.three { color: red }`,
         exports: { one: "one_bxI1dg", three: "three_bxI1dg" },
-        bundler: emptySelector,
+        bundler: `warning: ${emptySelector}`,
       },
       "less.module.css": {
         css: `.rounded() { border-radius: 2px }\n.box { .rounded(); color: red }`,
@@ -408,12 +404,12 @@ describe.concurrent("css module exports", () => {
       "late-import.module.css": {
         css: `.one { color: red }\n@import "./plain.css";\n.two { color: red }`,
         exports: { one: "one_r-liRw", two: "two_r-liRw" },
-        bundler: "@import rules must come before any other rules except @charset and @layer",
+        bundler: "warning: @import rules must come before any other rules except @charset and @layer",
       },
       "declaration-after-composes.module.css": {
         css: `.base { color: red }\n.a { composes: base; $x: 1 }\n.b { $x: 1; composes: base }`,
         exports: { base: "base_dl5igQ", a: "base_dl5igQ a_dl5igQ", b: "base_dl5igQ b_dl5igQ" },
-        bundler: "Unexpected end of input",
+        bundler: "warning: Unexpected end of input",
       },
       // Names parsed before the selector's error are still exported.
       "deep-combinator.module.css": {

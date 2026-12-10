@@ -438,59 +438,58 @@ describe.concurrent("bundler", () => {
       "/foo.js": [`Detected cycle while resolving import "b"`, `Detected cycle while resolving import "d"`],
     },
   });
-  // itBundled("default/JSXImportsCommonJS", {
-  //   notImplemented: true, // jsx in bun is too different to esbuild
-  //   files: {
-  //     "/entry.jsx": /* jsx */ `
-  //       import {elem, frag} from './custom-react'
-  //       console.log(<div/>, <>fragment</>)
-  //     `,
-  //     "/custom-react.js": /* js */ `
-  //       module.exports = {
-  //         elem: (...args) => console.log('elem', ...args),
-  //         frag: 'frag',
-  //       };
-  //     `,
-  //   },
-  //   jsx: {
-  //     factory: "elem",
-  //     fragment: "frag",
-  //     automaticRuntime: true,
-  //   },
-  //   run: {
-  //     stdout: `
-  //       elem div null
-  //       elem frag null fragment
-  //       undefined undefined
-  //     `,
-  //   },
-  // });
-  // itBundled("default/JSXImportsES6", {
-  //   notImplemented: true, // jsx in bun is too different to esbuild
-  //   files: {
-  //     "/entry.jsx": /* jsx */ `
-  //       import {elem, frag} from './custom-react'
-  //       console.log(<div/>, <>fragment</>)
-  //     `,
-  //     "/custom-react.js": /* js */ `
-  //       export function elem(...args) {
-  //         console.log('elem', ...args)
-  //       }
-  //       export const frag = "frag";
-  //     `,
-  //   },
-  //   jsx: {
-  //     factory: "elem",
-  //     fragment: "frag",
-  //   },
-  //   run: {
-  //     stdout: `
-  //       elem div null
-  //       elem frag null fragment
-  //       undefined undefined
-  //     `,
-  //   },
-  // });
+  itBundled("default/JSXImportsCommonJS", {
+    files: {
+      "/entry.jsx": /* jsx */ `
+        import {elem, frag} from './custom-react'
+        console.log(<div/>, <>fragment</>)
+      `,
+      "/custom-react.js": /* js */ `
+        module.exports = {
+          elem: (...args) => console.log('elem', ...args),
+          frag: 'frag',
+        };
+      `,
+    },
+    jsx: {
+      runtime: "classic",
+      factory: "elem",
+      fragment: "frag",
+    },
+    run: {
+      stdout: `
+        elem div null
+        elem frag null fragment
+        undefined undefined
+      `,
+    },
+  });
+  itBundled("default/JSXImportsES6", {
+    files: {
+      "/entry.jsx": /* jsx */ `
+        import {elem, frag} from './custom-react'
+        console.log(<div/>, <>fragment</>)
+      `,
+      "/custom-react.js": /* js */ `
+        export function elem(...args) {
+          console.log('elem', ...args)
+        }
+        export const frag = "frag";
+      `,
+    },
+    jsx: {
+      runtime: "classic",
+      factory: "elem",
+      fragment: "frag",
+    },
+    run: {
+      stdout: `
+        elem div null
+        elem frag null fragment
+        undefined undefined
+      `,
+    },
+  });
   // note: esbuild treats .js as non-jsx
   // bun treats js as jsx
   // so the extension has to be .mjs or .cjs to disable JSX.
@@ -507,105 +506,94 @@ describe.concurrent("bundler", () => {
     outdir: "/out",
     entryPoints: ["/entry.mjs", "/entry.cjs"],
   });
-  // itBundled("default/JSXConstantFragments", {
-  //   notImplemented: true, // jsx in bun is too different to esbuild
-  //   files: {
-  //     "/entry.js": /* js */ `
-  //       import './default'
-  //       import './null'
-  //       import './boolean'
-  //       import './number'
-  //       import './string-single-empty'
-  //       import './string-double-empty'
-  //       import './string-single-punctuation'
-  //       import './string-double-punctuation'
-  //       import './string-template'
-  //     `,
-  //     "/default.jsx": `console.log(<></>)`,
-  //     "/null.jsx": `console.log(<></>) // @jsxFrag null`,
-  //     "/boolean.jsx": `console.log(<></>) // @jsxFrag true`,
-  //     "/number.jsx": `console.log(<></>) // @jsxFrag 123`,
-  //     "/string-single-empty.jsx": `console.log(<></>) // @jsxFrag ''`,
-  //     "/string-double-empty.jsx": `console.log(<></>) // @jsxFrag ""`,
-  //     "/string-single-punctuation.jsx": `console.log(<></>) // @jsxFrag '['`,
-  //     "/string-double-punctuation.jsx": `console.log(<></>) // @jsxFrag "["`,
-  //     "/string-template.jsx": "console.log(<></>) // @jsxFrag ``",
+  itBundled("default/JSXConstantFragments", {
+    files: {
+      "/entry.js": /* js */ `
+        import './default'
+        import './null'
+        import './boolean'
+        import './number'
+        import './string-single-empty'
+        import './string-double-empty'
+        import './string-single-punctuation'
+        import './string-double-punctuation'
+      `,
+      "/default.jsx": `console.log(<></>)`,
+      "/null.jsx": `console.log(<></>) // @jsxFrag null`,
+      "/boolean.jsx": `console.log(<></>) // @jsxFrag true`,
+      "/number.jsx": `console.log(<></>) // @jsxFrag 123`,
+      "/string-single-empty.jsx": `console.log(<></>) // @jsxFrag ''`,
+      "/string-double-empty.jsx": `console.log(<></>) // @jsxFrag ""`,
+      "/string-single-punctuation.jsx": `console.log(<></>) // @jsxFrag '['`,
+      "/string-double-punctuation.jsx": `console.log(<></>) // @jsxFrag "["`,
 
-  //     "/test.js": /* js */ `
-  //       globalThis.React = {
-  //         createElement: (x) => x,
-  //         Fragment: 'frag'
-  //       }
-  //       await import('./out.js');
-  //     `,
-  //   },
-  //   jsx: {
-  //     fragment: "']'",
-  //   },
-  //   bundleWarnings: {
-  //     "/string-template.jsx": ["Invalid JSX fragment: ``"],
-  //   },
-  //   run: {
-  //     file: "/test.js",
-  //     stdout: "]\nnull\ntrue\n123\n\n\n[\n[\n]",
-  //   },
-  // });
-  // itBundled("default/JSXAutomaticImportsCommonJS", {
-  //   files: {
-  //     "/entry.jsx": /* jsx */ `
-  //       import {jsx, Fragment} from './custom-react'
-  //       console.log(<div jsx={jsx}/>, <><Fragment/></>)
-  //     `,
-  //     "/custom-react.js": `module.exports = { jsx: 'jsx', Fragment: 'fragment2' }`,
-  //   },
-  //   jsx: {
-  //     automaticRuntime: true,
-  //   },
-  //   external: ["react"],
-  //   run: {
-  //     stdout: `
-  //       <div jsx="jsx" /> <>
-  //         <fragment2 />
-  //       </>
-  //     `,
-  //   },
-  // });
-  // itBundled("default/JSXAutomaticImportsES6", {
-  //   files: {
-  //     "/entry.jsx": /* jsx */ `
-  //       import {jsx, Fragment} from './custom-react'
-  //       console.log(<div jsx={jsx}/>, <><Fragment/></>)
-  //     `,
-  //     "/custom-react.js": /* js */ `
-  //       export const jsx = 'jsx function'
-  //       export const Fragment = 'fragment'
-  //     `,
-  //   },
-  //   jsx: {
-  //     automaticRuntime: true,
-  //   },
-  //   external: ["react"],
-  //   run: {
-  //     stdout: `
-  //       <div jsx="jsx function" /> <>
-  //         <fragment />
-  //       </>
-  //     `,
-  //   },
-  // });
-  // itBundled("default/JSXAutomaticSyntaxInJS", {
-  //   files: {
-  //     "/entry.mjs": `console.log(<div/>)`,
-  //   },
-  //   jsx: {
-  //     automaticRuntime: true,
-  //   },
-  //   external: ["react"],
-  //   bundleErrors: {
-  //     // TODO: this could be a nicer error
-  //     "/entry.mjs": [`Unexpected <`],
-  //   },
-  // });
+      "/test.js": /* js */ `
+        globalThis.React = {
+          createElement: (x) => x,
+          Fragment: 'frag'
+        }
+        await import('./out.js');
+      `,
+    },
+    jsx: {
+      runtime: "classic",
+      fragment: "']'",
+    },
+    run: {
+      file: "/test.js",
+      stdout: "]\nnull\ntrue\n123\n\n\n[\n[",
+    },
+  });
+  itBundled("default/JSXAutomaticImportsCommonJS", {
+    files: {
+      "/entry.jsx": /* jsx */ `
+        import {jsx, Fragment} from './custom-react'
+        console.log(<div jsx={jsx}/>, <><Fragment/></>)
+      `,
+      "/custom-react.js": `module.exports = { jsx: 'jsx', Fragment: 'fragment2' }`,
+    },
+    jsx: {
+      runtime: "automatic",
+    },
+    external: ["react"],
+    runtimeFiles: {
+      "/node_modules/react/jsx-dev-runtime.js": `export const Fragment = "F", jsxDEV = (tag, props) => tag + "(" + Object.values(props) + ")"`,
+    },
+    run: { stdout: "div(jsx) F(fragment2())" },
+  });
+  itBundled("default/JSXAutomaticImportsES6", {
+    files: {
+      "/entry.jsx": /* jsx */ `
+        import {jsx, Fragment} from './custom-react'
+        console.log(<div jsx={jsx}/>, <><Fragment/></>)
+      `,
+      "/custom-react.js": /* js */ `
+        export const jsx = 'jsx function'
+        export const Fragment = 'fragment'
+      `,
+    },
+    jsx: {
+      runtime: "automatic",
+    },
+    external: ["react"],
+    runtimeFiles: {
+      "/node_modules/react/jsx-dev-runtime.js": `export const Fragment = "F", jsxDEV = (tag, props) => tag + "(" + Object.values(props) + ")"`,
+    },
+    run: { stdout: "div(jsx function) F(fragment())" },
+  });
+  itBundled("default/JSXAutomaticSyntaxInJS", {
+    files: {
+      "/entry.mjs": `console.log(<div/>)`,
+    },
+    jsx: {
+      runtime: "automatic",
+    },
+    external: ["react"],
+    bundleErrors: {
+      // TODO: this could be a nicer error
+      "/entry.mjs": [`Unexpected <`],
+    },
+  });
   itBundled("default/NodeModules", {
     files: {
       "/Users/user/project/src/entry.js": /* js */ `
@@ -1544,7 +1532,6 @@ describe.concurrent("bundler", () => {
     },
   });
   itBundled("default/TopLevelReturnForbiddenImport", {
-    todo: true,
     files: {
       "/entry.js": /* js */ `
         console.log('A');
@@ -1561,8 +1548,17 @@ describe.concurrent("bundler", () => {
       stdout: "C\nA",
     },
   });
+  for (const format of ["esm", "cjs", "iife"] as const) {
+    itBundled(`default/TopLevelReturnOnlyLeavesItsFile-${format}`, {
+      files: {
+        "/entry.js": `import './foo'; console.log('C')`,
+        "/foo.js": `console.log('A'); if (!globalThis.never) return; console.log('B')`,
+      },
+      format,
+      run: { stdout: "A\nC" },
+    });
+  }
   itBundled("default/TopLevelReturnForbiddenImportAndModuleExports", {
-    todo: true,
     files: {
       "/entry.js": /* js */ `
         module.exports.foo = 123
@@ -1767,7 +1763,6 @@ describe.concurrent("bundler", () => {
     },
   });
   itBundled("default/ThisWithES6Syntax", {
-    todo: true,
     files: {
       "/entry.js": /* js */ `
         import './cjs'
@@ -1843,7 +1838,7 @@ describe.concurrent("bundler", () => {
     run: {
       "stdout": `
         cjs.js: {}
-        es6-import-stmt.js: {}
+        es6-import-stmt.js: undefined
         es6-import-assign.ts: {}
         es6-import-dynamic.js: {}
         es6-import-meta.js: undefined
@@ -1905,7 +1900,7 @@ describe.concurrent("bundler", () => {
     minifyIdentifiers: true,
     bundling: false,
     onAfterBundle(api) {
-      assert(!api.readFile("/out.js").includes("foo"), 'bundle shouldnt include "foo"');
+      api.expectFile("/out.js").toContain("var foo");
       assert(!api.readFile("/out.js").includes("let bar"), 'bundle shouldnt include "let bar"');
       assert(!api.readFile("/out.js").includes("var bar"), 'bundle shouldnt include "var bar"');
     },
@@ -2271,6 +2266,79 @@ describe.concurrent("bundler", () => {
       ]);
     },
   });
+  const importsOf = (code: string) => new Bun.Transpiler().scanImports(code).map(({ path }) => path);
+  itBundled("default/ExternalFileBesideTheOutput", {
+    files: {
+      "/src/entry.js": `import a from "./config.js"; import b from "./nested/b.js"; console.log(a, b)`,
+      "/src/nested/b.js": `export { default } from "../config"`,
+      "/src/config.js": `export default 1`,
+    },
+    external: ["{{root}}/src/config.js"],
+    outdir: "/out",
+    onAfterBundle: api => expect(importsOf(api.readFile("/out/entry.js"))).toEqual(["./config.js"]),
+  });
+  itBundled("default/ExternalBuiltinInBrowser", {
+    files: {
+      "/entry.js": `import "fs"; import "fs/promises"; import "path"; import "node:os"; import "child_process"`,
+    },
+    external: ["fs", "path", "node:os", "child_process"],
+    target: "browser",
+    onAfterBundle: api => expect(importsOf(api.readFile("/out.js"))).toEqual(["child_process"]),
+  });
+  itBundled("default/ExternalBuiltinInPageForNode", {
+    files: {
+      "/index.html": `<script type="module" src="./page.js"></script>`,
+      "/page.js": `import "fs/promises"; import "os"; import "events"`,
+      "/node_modules/events/index.js": ``,
+    },
+    target: "node",
+    outdir: "/out",
+    onAfterBundle(api) {
+      const script = api.readFile("/out/index.html").match(/src="(.*?)"/)![1];
+      expect(importsOf(api.readFile(`/out/${script}`))).toEqual(["fs/promises", "os", "events"]);
+    },
+  });
+  itBundled("default/ExternalPackagesAndPaths", {
+    files: {
+      "/entry.js": `import "pkg"; import "@/component"`,
+      "/package.json": `{ "name": "library", "sideEffects": false }`,
+      "/tsconfig.json": `{ "compilerOptions": { "paths": { "@/*": ["./ui/*"] } } }`,
+      "/ui/tsconfig.json": `{ "compilerOptions": { "jsx": "react", "jsxFactory": "own" } }`,
+      "/ui/component.tsx": `console.log(<a />)`,
+    },
+    packages: "external",
+    onAfterBundle(api) {
+      expect(importsOf(api.readFile("/out.js"))).toEqual(["pkg"]);
+      api.expectFile("/out.js").toContain(`own("a"`);
+    },
+  });
+  itBundled("default/ExternalPackagesLoadAFileOnce", {
+    files: {
+      "/entry.js": `import a from "#state"; import b from "state"; import "#increment"; console.log(a.count, b.count)`,
+      "/package.json": `{ "imports": { "#state": "./state.ts", "#increment": "./increment.js" } }`,
+      "/tsconfig.json": `{ "compilerOptions": { "baseUrl": "." } }`,
+      "/state.ts": `export default { count: 0 }`,
+      "/increment.js": `import state from "#state"; state.count++`,
+    },
+    packages: "external",
+    run: { stdout: "1 1" },
+  });
+  for (const target of ["browser", "node"] as const) {
+    itBundled(`default/PackageNamedLikeABuiltin/${target}`, {
+      files: {
+        "/entry.js": /* js */ `
+          console.log(require("fs/"), require("fs/abc"), require("fs/promises") === "promises")
+          if (globalThis.never) require("fs/not-installed")
+        `,
+        "/node_modules/fs/index.js": `module.exports = "index"`,
+        "/node_modules/fs/abc.js": `module.exports = "abc"`,
+        "/node_modules/fs/promises.js": `module.exports = "promises"`,
+      },
+      runtimeFiles: { "/node_modules/fs/abc.js": `module.exports = "not bundled"` },
+      target,
+      run: { stdout: "index abc false" },
+    });
+  }
   itBundled("default/ImportWithHashInPath", {
     files: {
       "/entry.js": /* js */ `
@@ -2286,7 +2354,6 @@ describe.concurrent("bundler", () => {
     },
   });
   itBundled("default/ImportWithHashParameter", {
-    todo: true,
     files: {
       "/entry.js": /* js */ `
         // Each of these should have a separate identity (i.e. end up in the output file twice)
@@ -2301,7 +2368,6 @@ describe.concurrent("bundler", () => {
     },
   });
   itBundled("default/ImportWithQueryParameter", {
-    todo: true,
     files: {
       "/entry.js": /* js */ `
         // Each of these should have a separate identity (i.e. end up in the output file twice)
@@ -2316,7 +2382,6 @@ describe.concurrent("bundler", () => {
     },
   });
   itBundled("default/ImportAbsPathWithQueryParameter", {
-    todo: true,
     files: {
       "/Users/user/project/entry.js": /* js */ `
         // Each of these should have a separate identity (i.e. end up in the output file twice)
@@ -2329,6 +2394,41 @@ describe.concurrent("bundler", () => {
     run: {
       stdout: "This is some text This is some text",
     },
+  });
+  for (const splitting of [false, true]) {
+    itBundled(`default/EachSuffixIsAModule${splitting ? "Splitting" : ""}`, {
+      files: {
+        "/entry.js": /* js */ `
+          import a from './count.js'
+          import b from './count.js?b'
+          import { b as b2 } from './other.js'
+          import c from '#count#c'
+          import text from './count.js?b' with { type: 'text' }
+          import './a#b.js'
+          import './count.js?\\n*/ throw 1'
+          const load = [() => import('./count.js?d'), () => import('./count.js?e')]
+          console.log(a, b, b2, c, typeof text, (await load[0]()).default, (await load[1]()).default)
+        `,
+        "/other.js": `export { default as b } from './count?b'`,
+        "/count.js": `export default globalThis.count = (globalThis.count ?? 0) + 1`,
+        "/a.js": `console.log('a')`,
+        "/a#b.js": `console.log('a#b')`,
+        "/package.json": `{ "imports": { "#count": "./count.js" } }`,
+      },
+      splitting,
+      outdir: "/out",
+      run: { stdout: "a#b\n1 2 2 3 string 5 6" },
+    });
+  }
+  const notIgnored = ["./a.js?raw", "./a.js?url", "./a.js?worker", "./b.wasm?init", "./b.wasm?inline", "fs?a"];
+  itBundled("default/SuffixesThatAreNotIgnored", {
+    files: {
+      "/entry.js": notIgnored.map(path => `import "${path}"`).join("\n"),
+      "/a.js": ``,
+      "/b.wasm": ``,
+    },
+    target: "node",
+    bundleErrors: { "/entry.js": notIgnored.map(path => `Could not resolve: "${path}"`) },
   });
   itBundled("default/ImportAbsPathAsFile", {
     files: {
@@ -2746,11 +2846,40 @@ describe.concurrent("bundler", () => {
       stdout: "123",
     },
   });
+  for (const backend of ["cli", "api"] as const) {
+    for (const [name, files] of Object.entries({
+      BaseUrl: { "/tsconfig.json": `{ "compilerOptions": { "baseUrl": "src" } }` },
+      Paths: { "/tsconfig.json": `{ "compilerOptions": { "paths": { "*": ["./src/*"] } } }` },
+      NodeModules: { "/node_modules/index.ts/index.js": `console.log("package")` },
+    })) {
+      itBundled(`default/EntryPointIsAFileBefore${name}/${backend}`, {
+        files: { "/index.ts": `console.log("root")`, "/src/index.ts": `console.log("src")`, ...files },
+        backend,
+        entryPointsRaw: ["index.ts"],
+        outfile: "out.js",
+        run: { file: "out.js", stdout: "root" },
+      });
+    }
+    itBundled(`default/EntryPointGlob/${backend}`, {
+      files: {
+        "/src/a.ts": `console.log("a")`,
+        "/src/nested/b.ts": `console.log("b")`,
+        "/src/c.js": `invalid syntax`,
+      },
+      backend,
+      entryPointsRaw: ["src/**/*.ts", "src/a.*"],
+      outdir: "/out",
+      outputPaths: ["/out/a.js", "/out/nested/b.js"],
+      run: [
+        { file: "/out/a.js", stdout: "a" },
+        { file: "/out/nested/b.js", stdout: "b" },
+      ],
+    });
+  }
   itBundled("default/MultipleEntryPointsSameNameCollision", {
-    todo: true,
     files: {
       "/a/entry.js": `import {foo} from '../common.js'; console.log(1, foo)`,
-      "/b/entry.js": `import {foo} from '../common.js'; console.log(2, 1foo)`,
+      "/b/entry.js": `import {foo} from '../common.js'; console.log(2, foo)`,
       "/common.js": `export let foo = 123`,
     },
     entryPoints: ["./a/entry.js", "./b/entry.js"],
@@ -3295,51 +3424,49 @@ describe.concurrent("bundler", () => {
     minifyWhitespace: true,
     legalComments: "eof",
     onAfterBundle(api) {
-      assert(
-        api
-          .readFile("/out/entry.js")
-          .trim()
-          .endsWith(
-            dedent`
-              /*
-               * @license
-               * Copyright notice 2
-               */
-              /*
-               * @preserve
-               * (c) Evil Software Corp
-               */
-              // @preserve This is another comment
-              //! (c) Good Software Corp
-              //! Copyright notice 1
-              //! Duplicate comment
-              //! Duplicate third-party comment
-            `,
-          ),
-        "js should have all copyright notices in order",
-      );
-      assert(
-        api
-          .readFile("/out/entry.css")
-          .trim()
-          .endsWith(
-            dedent`
-              /*
-               * @license
-               * Copyright notice 2
-               */
-              /* @preserve This is another comment */
-              /*! (c) Good Software Corp */
-              /*! Copyright notice 1 */
-              /*! Duplicate comment */
-              /*! Duplicate third-party comment */
-              /** @preserve
-               * (c) Evil Software Corp
-               */
-            `,
-          ),
-        "css should have all copyright notices in order",
-      );
+      expect(api.readFile("/out/entry.js").replace(/.*\n/, "").trim().split("\n")).toEqual([
+        "//! Copyright notice 1",
+        "//! Duplicate comment",
+        "/*",
+        " * @license",
+        " * Copyright notice 2",
+        " */",
+        "// @preserve This is another comment",
+        "/*! Bundled license information:",
+        "",
+        "some-other-pkg/js/index.js:",
+        "  (*",
+        "   * @preserve",
+        "   * (c) Evil Software Corp",
+        "   *)",
+        "  (*! Duplicate third-party comment *)",
+        "",
+        "some-pkg/js/index.js:",
+        "  (*! (c) Good Software Corp *)",
+        "  (*! Duplicate third-party comment *)",
+        "*/",
+      ]);
+      expect(api.readFile("/out/entry.css").replace(/.*\n/, "").trim().split("\n")).toEqual([
+        "/*! Copyright notice 1 */",
+        "/*! Duplicate comment */",
+        "/*",
+        " * @license",
+        " * Copyright notice 2",
+        " */",
+        "/* @preserve This is another comment */",
+        "/*! Bundled license information:",
+        "",
+        "some-other-pkg/css/index.css:",
+        "  (*! Duplicate third-party comment *)",
+        "  (** @preserve",
+        "   * (c) Evil Software Corp",
+        "   *)",
+        "",
+        "some-pkg/css/index.css:",
+        "  (*! (c) Good Software Corp *)",
+        "  (*! Duplicate third-party comment *)",
+        "*/",
+      ]);
     },
   });
   itBundled("default/LegalCommentsEscapeSlashScriptAndStyleEndOfFile", {
@@ -3445,45 +3572,45 @@ describe.concurrent("bundler", () => {
     minifyWhitespace: true,
     legalComments: "linked",
     onAfterBundle(api) {
-      assert(
-        api.readFile("/out/entry.js").endsWith("/*! For license information please see entry.js.LEGAL.txt */\n"),
-        "js should have a legal comment at the end",
-      );
-      assert(
-        api.readFile("/out/entry.css").endsWith("/*! For license information please see entry.css.LEGAL.txt */\n"),
-        "css should have a legal comment at the end",
-      );
-      assert(
-        api.readFile("/out/entry.js.LEGAL.txt").trim(),
-        dedent`
-          /*
-           * @license
-           * Copyright notice 2
-          */
-          /*
-           * @preserve
-           * (c) Evil Software Corp
-          */
-          // @preserve This is another comment
-          //! (c) Good Software Corp
-          //! Copyright notice 1
-        `,
-      );
-      assert.strictEqual(
-        api.readFile("/out/entry.css.LEGAL.txt").trim(),
-        dedent`
-          /*
-           * @license
-           * Copyright notice 2
-           */
-          /* @preserve This is another comment */
-          /*! (c) Good Software Corp */
-          /*! Copyright notice 1 */
-          /** @preserve
-           * (c) Evil Software Corp
-           */
-        `,
-      );
+      api.expectFile("/out/entry.js").toEndWith("\n/*! For license information please see entry.js.LEGAL.txt */\n");
+      expect(api.readFile("/out/entry.js.LEGAL.txt").trim().split("\n")).toEqual([
+        "//! Copyright notice 1",
+        "/*",
+        " * @license",
+        " * Copyright notice 2",
+        " */",
+        "// @preserve This is another comment",
+        "",
+        "Bundled license information:",
+        "",
+        "some-other-pkg/js/index.js:",
+        "  /*",
+        "   * @preserve",
+        "   * (c) Evil Software Corp",
+        "   */",
+        "",
+        "some-pkg/js/index.js:",
+        "  //! (c) Good Software Corp",
+      ]);
+      api.expectFile("/out/entry.css").toEndWith("\n/*! For license information please see entry.css.LEGAL.txt */\n");
+      expect(api.readFile("/out/entry.css.LEGAL.txt").trim().split("\n")).toEqual([
+        "/*! Copyright notice 1 */",
+        "/*",
+        " * @license",
+        " * Copyright notice 2",
+        " */",
+        "/* @preserve This is another comment */",
+        "",
+        "Bundled license information:",
+        "",
+        "some-other-pkg/css/index.css:",
+        "  /** @preserve",
+        "   * (c) Evil Software Corp",
+        "   */",
+        "",
+        "some-pkg/css/index.css:",
+        "  /*! (c) Good Software Corp */",
+      ]);
     },
   });
   itBundled("default/IIFE_ES5", {
@@ -3505,52 +3632,64 @@ describe.concurrent("bundler", () => {
       api.assertFileExists("/outfile.notjs");
     },
   });
-  itBundled("default/TopLevelAwaitIIFE", {
+  for (const format of ["iife", "cjs"] as const) {
+    const awaits = [
+      "await foo;",
+      "await (foo);",
+      "x = (await [foo]);",
+      "for await (foo of bar) ;",
+      "{ await using x = foo; }",
+      "for (await using x of bar) ;",
+    ];
+    itBundled(`default/TopLevelAwait${format.toUpperCase()}`, {
+      files: Object.fromEntries(awaits.map((code, i) => [`/${i}.js`, code])),
+      entryPoints: awaits.map((_, i) => `/${i}.js`),
+      format,
+      bundleErrors: Object.fromEntries(
+        awaits.map((_, i) => [
+          `/${i}.js`,
+          [`Top-level await is currently not supported with the "${format}" output format`],
+        ]),
+      ),
+    });
+    itBundled(`default/TopLevelAwait${format.toUpperCase()}DeadBranch`, {
+      files: {
+        "/entry.js": /* js */ `
+          ${awaits.map(code => `if (IS_ESM) ${code}`).join("\n")}
+          if (IS_ESM) for await (var kept of await bar) ;
+          console.log(IS_ESM ? await foo : kept);
+        `,
+      },
+      define: { IS_ESM: "false" },
+      format,
+      onAfterBundle: api => api.expectFile("/out.js").not.toContain("await"),
+      run: { stdout: "undefined" },
+    });
+    itBundled(`default/TopLevelAwait${format.toUpperCase()}AsIdentifier`, {
+      files: {
+        "/entry.js": /* js */ `
+          console.log(typeof await === "undefined");
+          var await = x => x;
+          console.log(await (1), await ["length"]);
+        `,
+      },
+      format,
+      runtimeFiles: { "/test.js": `(0, eval)(await Bun.file(import.meta.dir + "/out.js").text());` },
+      run: { file: "/test.js", stdout: "true\n1 1" },
+    });
+  }
+  itBundled("default/TopLevelAwaitForbiddenRequireDeadBranch", {
     files: {
-      "/entry.js": /* js */ `
-        await foo;
-        for await (foo of bar) ;
+      "/entry.js": `console.log(require("./a").a);`,
+      "/a.js": `export { a } from "./b";`,
+      "/b.js": /* js */ `
+        if (false) await 0;
+        if (false) for await (let x of y) await 0;
+        export const a = String(1);
       `,
     },
-    format: "iife",
-    todo: true,
-    bundleErrors: {
-      "/entry.js": ['Top-level await is currently not supported with the "iife" output format'],
-    },
+    run: { stdout: "1" },
   });
-  // TODO: doesn't work on esbuild, consider if we want on bun.
-  // itBundled("default/TopLevelAwaitIIFEDeadBranch", {
-  //   files: {
-  //     "/entry.js": /* js */ `
-  //       if (false) await foo;
-  //       if (false) for await (foo of bar) ;
-  //     `,
-  //   },
-  //   format: "iife",
-  // });
-  itBundled("default/TopLevelAwaitCJS", {
-    files: {
-      "/entry.js": /* js */ `
-        await foo;
-        for await (foo of bar) ;
-      `,
-    },
-    format: "cjs",
-    todo: true,
-    bundleErrors: {
-      "/entry.js": ['Top-level await is currently not supported with the "cjs" output format'],
-    },
-  });
-  // TODO: doesn't work on esbuild, consider if we want on bun.
-  // itBundled("default/TopLevelAwaitCJSDeadBranch", {
-  //   files: {
-  //     "/entry.js": /* js */ `
-  //       if (false) await foo;
-  //       if (false) for await (foo of bar) ;
-  //     `,
-  //   },
-  //   format: "cjs",
-  // });
   itBundled("default/TopLevelAwaitESM", {
     files: {
       "/entry.js": /* js */ `
@@ -3832,7 +3971,6 @@ describe.concurrent("bundler", () => {
     },
   });
   itBundled("default/AssignToImport", {
-    todo: true,
     files: {
       "/entry.js": /* js */ `
         import "./bad0.js"
@@ -3883,27 +4021,25 @@ describe.concurrent("bundler", () => {
       "/good5.js": `import x from "foo"; x['y z'] = 1`,
     },
     bundleErrors: {
-      // TODO: get exact errors here. when you do this make sure all bad* files are covered
-      "/bad0.js": ["imports are immutable"],
-      "/bad1.js": ["imports are immutable"],
-      "/bad2.js": ["imports are immutable"],
-      "/bad3.js": ["imports are immutable"],
-      "/bad4.js": ["imports are immutable"],
-      "/bad5.js": ["imports are immutable"],
-      "/bad6.js": ["imports are immutable"],
-      "/bad7.js": ["imports are immutable"],
-      "/bad8.js": ["imports are immutable"],
-      "/bad9.js": ["imports are immutable"],
-      "/bad10.js": ["imports are immutable"],
-      "/bad11.js": ["imports are immutable"],
-      "/bad12.js": ["imports are immutable"],
-      "/bad13.js": ["imports are immutable"],
-      "/bad14.js": ["imports are immutable"],
-      "/bad15.js": ["imports are immutable"],
+      "/bad0.js": ['Cannot assign to import "x"'],
+      "/bad1.js": ['Cannot assign to import "x"'],
+      "/bad2.js": ['Cannot assign to import "x"'],
+      "/bad3.js": ['Cannot assign to import "x"'],
+      "/bad4.js": ['Cannot assign to import "x"'],
+      "/bad5.js": ['Cannot assign to import "x"'],
+      "/bad6.js": ['Cannot assign to import "x"'],
+      "/bad7.js": ['Cannot assign to import "y"'],
+      "/bad8.js": ['Cannot assign to property on import "x"'],
+      "/bad9.js": ['Cannot assign to import "y"'],
+      "/bad10.js": ['Cannot assign to import "y z"'],
+      "/bad11.js": ['Cannot assign to import "x"'],
+      "/bad12.js": ['Cannot assign to import "x"'],
+      "/bad13.js": ['Cannot assign to import "y"'],
+      "/bad14.js": ['Cannot assign to import "y"'],
+      "/bad15.js": ['Cannot assign to property on import "x"'],
     },
   });
   itBundled("default/AssignToImportNoBundle", {
-    todo: true,
     files: {
       "/bad0.js": `import x from "foo"; x = 1`,
       "/bad1.js": `import x from "foo"; x++`,
@@ -3952,19 +4088,18 @@ describe.concurrent("bundler", () => {
       "/good4.js",
       "/good5.js",
     ],
-    bundleErrors: {
-      // TODO: get exact errors here. when you do this make sure all bad* files are covered
-      "/bad0.js": ["imports are immutable"],
-      "/bad1.js": ["imports are immutable"],
-      "/bad2.js": ["imports are immutable"],
-      "/bad3.js": ["imports are immutable"],
-      "/bad4.js": ["imports are immutable"],
-      "/bad5.js": ["imports are immutable"],
-      "/bad6.js": ["imports are immutable"],
-      "/bad11.js": ["imports are immutable"],
-      "/bad12.js": ["imports are immutable"],
+    bundleWarnings: {
+      "/bad0.js": ['This assignment will throw because "x" is an import'],
+      "/bad1.js": ['This assignment will throw because "x" is an import'],
+      "/bad2.js": ['This assignment will throw because "x" is an import'],
+      "/bad3.js": ['This assignment will throw because "x" is an import'],
+      "/bad4.js": ['This assignment will throw because "x" is an import'],
+      "/bad5.js": ['This assignment will throw because "x" is an import'],
+      "/bad6.js": ['This assignment will throw because "x" is an import'],
+      "/bad11.js": ['This assignment will throw because "x" is an import'],
+      "/bad12.js": ['This assignment will throw because "x" is an import'],
     },
-    external: ["foo"],
+    bundling: false,
   });
   itBundled("default/MinifyArguments", {
     files: {
@@ -4004,24 +4139,26 @@ describe.concurrent("bundler", () => {
     "/equals-nan.js": `x === NaN`,
     "/equals-object.js": `x === []`,
     "/write-getter.js": `class Foo { get #foo() {} foo() { this.#foo = 123 } }`,
+    "/write-method.js": `class Foo { #foo() { this.#foo += 1 } }`,
     "/read-setter.js": `class Foo { set #foo(x) {} foo() { return this.#foo } }`,
     "/delete-super.js": `class Foo extends Bar { foo() { delete super.foo } }`,
   };
   itBundled("default/WarningsInsideNodeModules", {
-    todo: true,
     files: {
       "/entry.js": Object.keys(WarningsInsideNodeModules)
-        .map(file => `import "./${file}"; import "./node_modules/${file}"; import "@plugin/${file}"`)
+        .map(file => `import "./${file}"; import "./node_modules/pkg${file}"; import "@plugin/${file}"`)
         .join("\n"),
       ...Object.fromEntries(
         Object.entries(WarningsInsideNodeModules).flatMap(([file, code]) => [
           [file, code],
-          [`/node_modules${file}`, code],
+          [`/node_modules/pkg${file}`, code],
           [`/node_modules/@plugin${file}`, code],
         ]),
       ),
     },
     bundleWarnings: {
+      "/return-asi.js": ["The following expression is not returned because of an automatically-inserted semicolon"],
+      "/write-method.js": [`Writing to read-only method "#foo" will throw`],
       "/write-getter.js": [`Writing to getter-only property "#foo" will throw`],
       "/read-setter.js": [`Reading from setter-only property "#foo" will throw`],
     },
@@ -4504,8 +4641,15 @@ describe.concurrent("bundler", () => {
   //     `,
   //   },
   // });
+  // The build of Bun's own builtins cuts functions out of a bundle.
+  itBundled("default/DefineObjectIsInTheTextOfAFunction", {
+    files: {
+      "/entry.js": `console.log((0, eval)(String(i => LABELS[i] + IDS[LABELS[i]]))(1));`,
+    },
+    define: { LABELS: '["a","b"]', IDS: '{"a":1,"b":2}' },
+    run: { stdout: "b2" },
+  });
   itBundled("default/DefineThis", {
-    todo: true,
     files: {
       "/entry.js": /* js */ `
         ok(
@@ -4583,7 +4727,6 @@ describe.concurrent("bundler", () => {
     },
   });
   itBundled("default/DefineOptionalChain", {
-    todo: true,
     files: {
       "/entry.js": /* js */ `
         log([
@@ -4688,59 +4831,202 @@ describe.concurrent("bundler", () => {
     },
   });
   // TODO: this doesnt warn in esbuild ???
-  // itBundled("default/DefineAssignWarning", {
-  //   // GENERATED
-  //   files: {
-  //     "/read.js": /* js */ `
-  //       console.log(
-  //         [a, b.c, b['c']],
-  //         [d, e.f, e['f']],
-  //         [g, h.i, h['i']],
-  //       )
-  //     `,
-  //     "/write.js": /* js */ `
-  //       console.log(
-  //         [a = 0, b.c = 0, b['c'] = 0],
-  //         [d = 0, e.f = 0, e['f'] = 0],
-  //         [g = 0, h.i = 0, h['i'] = 0],
-  //       )
-  //     `,
-  //   },
-  //   entryPoints: ["/read.js", "/write.js"],
-  //   define: {
-  //     a: "null",
-  //     "b.c": "null",
-  //     d: "ident",
-  //     "e.f": "ident",
-  //     g: "dot.chain",
-  //     "h.i": "dot.chain",
-  //   },
-  // });
-  itBundled("default/KeepNamesTreeShaking", {
-    todo: true, // TODO: Full keepNames implementation with Object.defineProperty
+  for (const minify of [false, true]) {
+    itBundled(`default/DefineValueIsBoundLikeSourceCode${minify ? "Minified" : ""}`, {
+      files: {
+        "/entry.ts": /* ts */ `
+          import config, * as ns from "./config.js";
+          import * as required from "./required.cjs";
+          enum Kind { A, B }
+          let count = 0;
+          const nested = (config, a, b, c) => [LEVEL, a, b, c, GLOBAL];
+          globalThis.e = { value: "global" };
+          app.count++;
+          LEVEL += 1;
+          console.log(LEVEL, DEFAULT.level, METHOD(), REQUIRED(), KIND, count, nested({ level: 7 }, 1, 2, 3).join());
+        `,
+        "/config.js": `export default { level: 1, method() { return this.level } };`,
+        "/required.cjs": `module.exports = { level: 5, method() { return this.level } };`,
+      },
+      define: {
+        "LEVEL": "config.level",
+        "DEFAULT": "ns.default",
+        "METHOD": "config.method",
+        "REQUIRED": "required.method",
+        "KIND": "Kind.B",
+        "GLOBAL": "e.value",
+        "app.count": "count",
+      },
+      minifySyntax: minify,
+      minifyIdentifiers: minify,
+      run: { stdout: "2 2 2 5 1 1 7,1,2,3,global" },
+    });
+  }
+  itBundled("default/DefineValueNamesModuleOfOutput", {
     files: {
       "/entry.js": /* js */ `
-        (function() {
-          function fnStmtRemove() {}
-          function fnStmtKeep() {}
-          x = fnStmtKeep
+        import name from "./commonjs.js";
+        export const never = () => LOAD("./missing");
+        console.log(LOAD("node:path").basename(__filename), name === __filename, (module => __filename)({ filename: 1 }));
+      `,
+      "/commonjs.js": `module.exports = __filename;`,
+    },
+    define: { __filename: "module.filename", LOAD: "module.require" },
+    format: "cjs",
+    target: "bun",
+    run: { stdout: "out.js true 1" },
+  });
+  itBundled("default/DefineValueNamesExportsOfOutputInESM", {
+    files: {
+      "/entry.js": `export { own } from "./commonjs.js"; EXPORTS.added = 1;`,
+      "/commonjs.js": `exports.own = 0; EXPORTS.own = 2;`,
+    },
+    runtimeFiles: { "/test.js": `const { added, own } = require("./out.js"); console.log(added, own);` },
+    define: { EXPORTS: "module.exports" },
+    format: "cjs",
+    run: { file: "/test.js", stdout: "1 2" },
+  });
+  // These forms are how a program reads NODE_ENV at run time.
+  for (const [name, options, expected] of [
+    ["Browser", { target: "browser" }, [`"development"`, `"development"`, `"development"`]],
+    ["Node", { target: "node" }, [`"development"`, `process.env["NODE_ENV"]`, `process.env?.NODE_ENV`]],
+    ["NoBundle", { bundling: false }, [`"development"`, `process.env["NODE_ENV"]`, `process.env?.NODE_ENV`]],
+    ["Asked", { target: "node", define: { 'process.env["NODE_ENV"]': '"a"' } }, [`"a"`, `"a"`, `"a"`]],
+    ["Unset", { env: { NODE_ENV: undefined } }, [`"development"`, `process.env["NODE_ENV"]`, `process.env?.NODE_ENV`]],
+    ["InlineBrowser", { target: "browser", dotenv: "inline" }, [`"development"`, `"development"`, `"development"`]],
+    [
+      "InlineBun",
+      { target: "bun", dotenv: "inline" },
+      [`"development"`, `process.env["NODE_ENV"]`, `process.env?.NODE_ENV`],
+    ],
+  ] as const) {
+    itBundled(`default/DefineNodeEnvForms${name}`, {
+      backend: "cli",
+      env: { NODE_ENV: "development" },
+      ...options,
+      files: {
+        "/entry.js": /* js */ `
+          capture(process.env.NODE_ENV);
+          capture(process.env["NODE_ENV"]);
+          capture(process.env?.NODE_ENV);
+        `,
+      },
+      capture: [...expected],
+    });
+  }
+  itBundled("default/DefineEnvForms", {
+    backend: "cli",
+    dotenv: "PUBLIC_*",
+    env: { "PUBLIC_A": "a", "PUBLIC_B-C.D": "b" },
+    files: { "/entry.js": `capture(process?.env?.PUBLIC_A);\ncapture(process.env["PUBLIC_B-C.D"]);` },
+    capture: [`"a"`, `"b"`],
+  });
+  for (const [name, options] of [
+    ["InlineBrowser", { target: "browser", dotenv: "inline" }],
+    ["InlineBun", { target: "bun", dotenv: "inline" }],
+    ["PrefixBun", { target: "bun", dotenv: "APP_*" }],
+  ] as const) {
+    itBundled(`default/DefineEnvFormsAtRunTime${name}`, {
+      ...options,
+      backend: "cli",
+      env: { APP_A: "inlined", APP_B: "secret", NODE_ENV: undefined },
+      files: {
+        "/entry.js": /* js */ `
+          console.log(process.env.APP_A, process.env["APP_B"], process.env?.APP_B, (process?.env).APP_B);
+          process.env.APP_A = process.env.NODE_ENV = "assigned";
+          delete process.env["APP_B"];
+          console.log(process.env["APP_A"], process.env["NODE_ENV"], "APP_B" in process.env);
+        `,
+      },
+      bundleWarnings: {},
+      onAfterBundle: api => api.expectFile("/out.js").not.toContain("secret"),
+      run: { env: { APP_B: "b" }, stdout: "inlined b b b\nassigned assigned false" },
+    });
+  }
+  itBundled("default/DefineAssignWarning", {
+    files: {
+      "/read.js": /* js */ `
+        console.log(
+          [a, b.c, b['c']],
+          [d, e.f, e['f']],
+          [g, h.i, h['i']],
+        )
+      `,
+      "/write.js": /* js */ `
+        console.log(
+          [a = 0, b.c = 0, b['c'] = 0],
+          [d = 0, e.f = 0, e['f'] = 0],
+          [g = 0, h.i = 0, h['i'] = 0],
+        )
+      `,
+    },
+    entryPoints: ["/read.js", "/write.js"],
+    define: {
+      a: "null",
+      "b.c": "null",
+      d: "ident",
+      "e.f": "ident",
+      g: "dot.chain",
+      "h.i": "dot.chain",
+    },
+    backend: "cli",
+    bundleWarnings: {
+      "/write.js": ["a", "b.c", "b.c"].map(key => `Suspicious assignment to defined constant "${key}"`),
+    },
+    onAfterBundle(api) {
+      api
+        .expectFile("/out/read.js")
+        .toContain("[null, null, null], [ident, ident, ident], [dot.chain, dot.chain, dot.chain]");
+      api
+        .expectFile("/out/write.js")
+        .toContain(
+          `[a = 0, b.c = 0, b["c"] = 0], [ident = 0, ident = 0, ident = 0], [dot.chain = 0, dot.chain = 0, dot.chain = 0]`,
+        );
+    },
+  });
+  itBundled("default/DefineDeleteTarget", {
+    files: {
+      "/entry.js": /* js */ `
+        console.log(
+          [delete b.c, delete b['c'], delete b?.c],
+          [delete e.f, delete e['f'], delete e?.f],
+          [delete h.i, delete h['i'], delete h?.i],
+        )
+      `,
+    },
+    define: { "b.c": '"v"', "e.f": "ident", "h.i": "dot.chain" },
+    onAfterBundle(api) {
+      expect(api.readFile("/out.js").match(/(?<=\[)delete.*?(?=\](, \[|\)))/g)).toEqual([
+        `delete 0, delete b["c"], delete b?.c`,
+        `delete 0, delete e["f"], delete e?.f`,
+        `delete dot.chain, delete h["i"], delete h?.i`,
+      ]);
+    },
+  });
+  itBundled("default/KeepNamesTreeShaking", {
+    minifyIdentifiers: true,
+    files: {
+      "/entry.js": /* js */ `
+        function fnStmtRemove() {}
+        function fnStmtKeep() {}
+        x = fnStmtKeep
     
-          let fnExprRemove = function remove() {}
-          let fnExprKeep = function keepFn() {}
-          x = fnExprKeep
+        let fnExprRemove = function remove() {}
+        let fnExprKeep = function keepFn() {}
+        x = fnExprKeep
     
-          class clsStmtRemove {}
-          class clsStmtKeep {}
-          new clsStmtKeep()
+        class clsStmtRemove {}
+        class clsStmtKeep {}
+        new clsStmtKeep()
     
-          let clsExprRemove = class remove {}
-          let clsExprKeep = class keepClass {}
-          new clsExprKeep()
-        })();
+        let clsExprRemove = class remove {}
+        let clsExprKeep = class keepClass {}
+        new clsExprKeep()
       `,
     },
     keepNames: true,
     dce: true,
+    dceKeepMarkerCount: 4,
     onAfterBundle(api) {
       // to properly check that keep names actually worked, we need to minify the
       // file and THEN check for the names. we do this separatly just so that we know that
@@ -4754,7 +5040,7 @@ describe.concurrent("bundler", () => {
     },
   });
   itBundled("default/KeepNamesClassStaticName", {
-    todo: true, // TODO: Full keepNames implementation with Object.defineProperty
+    minifyIdentifiers: true,
     files: {
       "/entry.js": /* js */ `
         class ClassName1A { static foo = 1 }
@@ -4782,39 +5068,17 @@ describe.concurrent("bundler", () => {
       `,
     },
     keepNames: true,
-    onAfterBundle(api) {
-      // to properly check that keep names actually worked, we need to minify the
-      // file and THEN check for the names. we do this separatly just so that we know that
-      // the bundler's minifier doesn't mess anything up.
-      Bun.spawnSync([ESBUILD_PATH, "--minify-identifiers", "--outfile=out.min.js", "out.js"], { cwd: api.root });
-      const code = api.readFile("/out.min.js");
-      const checks = [
-        "ClassName1A",
-        "ClassName1B",
-        "ClassName1C",
-        "ClassName1D",
-        "ClassName1E",
-        "ClassName1F",
-        "ClassName2a",
-        "ClassName2b",
-        "ClassName2c",
-        "ClassName2d",
-        "ClassName2e",
-        "ClassName2f",
-        "ClassName_a2",
-        "ClassName_b2",
-        "ClassName_c2",
-        "ClassName_d2",
-        "ClassName_e2",
-        "ClassName_f2",
-      ];
-      for (const check of checks) {
-        assert(code.includes(check), `code should contain ${check} past minifying`);
-      }
+    runtimeFiles: {
+      "/test.js": /* js */ `
+        import * as source from "./entry.js";
+        import * as bundle from "./out.js";
+        const nameOf = ({ name }) => (typeof name === "function" ? "method" : name);
+        console.log(Object.keys(source).filter(key => nameOf(source[key]) === nameOf(bundle[key])).length);
+      `,
     },
+    run: { file: "/test.js", stdout: "18" },
   });
   itBundled("default/CharFreqIgnoreComments", {
-    todo: true,
     files: {
       "/a.js": /* js */ `
         export default function(one, two, three, four) {
@@ -4924,7 +5188,6 @@ describe.concurrent("bundler", () => {
     target: "node",
   });
   itBundled("default/ExternalES6ConvertedToCommonJS", {
-    todo: true,
     files: {
       "/entry.js": /* js */ `
         console.log(JSON.stringify(require('./a')));
@@ -5016,252 +5279,46 @@ describe.concurrent("bundler", () => {
   //   external: ["a", "b", "c", "react/jsx-dev-runtime"],
   // });
   // I cant get bun to use `this` as the JSX runtime. It's a pretty silly idea anyways.
-  // itBundled("default/JSXThisValueCommonJS", {
-  //   files: {
-  //     "/factory.jsx": /* jsx */ `
-  //       CHECK1(<x />);
-  //       CHECK1(/* @__PURE__ */ this('x', null));
-  //       f = function() {
-  //         CHECK2(<y />);
-  //         CHECK2(/* @__PURE__ */ this('y', null));
-  //       }
-  //     `,
-  //     "/fragment.jsx": /* jsx */ `
-  //       console.log([
-  //         <>x</>,
-  //         /* @__PURE__ */ this(this, null, 'x'),
-  //       ]),
-  //       f = function() {
-  //         console.log([
-  //           <>y</>,
-  //           /* @__PURE__ */ this(this, null, 'y'),
-  //         ])
-  //       }
-  //     `,
-  //   },
-  //   entryPoints: ["/factory.jsx", "/fragment.jsx"],
-  //   external: ["react/jsx-dev-runtime", "react"],
-  //   jsx: {
-  //     development: false,
-  //     automaticRuntime: false,
-  //     factory: "this",
-  //     fragment: "this",
-  //   },
-  // });
-  // itBundled("default/JSXThisValueESM", {
-  //   // GENERATED
-  //   files: {
-  //     "/factory.jsx": /* jsx */ `
-  //       console.log([
-  //         <x />,
-  //         /* @__PURE__ */ this('x', null),
-  //       ])
-  //       f = function() {
-  //         console.log([
-  //           <y />,
-  //           /* @__PURE__ */ this('y', null),
-  //         ])
-  //       }
-  //       export {}
-  //     `,
-  //     "/fragment.jsx": /* jsx */ `
-  //       console.log([
-  //         <>x</>,
-  //         /* @__PURE__ */ this(this, null, 'x'),
-  //       ]),
-  //       f = function() {
-  //         console.log([
-  //           <>y</>,
-  //           /* @__PURE__ */ this(this, null, 'y'),
-  //         ])
-  //       }
-  //       export {}
-  //     `,
-  //   },
-  //   entryPoints: ["/factory.jsx", "/fragment.jsx"],
-  //   jsx: {
-  //     factory: "this",
-  //     fragment: "this",
-  //   },
-  //   /* TODO FIX expectedScanLog: `factory.jsx: DEBUG: Top-level "this" will be replaced with undefined since this file is an ECMAScript module
-  // factory.jsx: NOTE: This file is considered to be an ECMAScript module because of the "export" keyword here:
-  // fragment.jsx: DEBUG: Top-level "this" will be replaced with undefined since this file is an ECMAScript module
-  // fragment.jsx: NOTE: This file is considered to be an ECMAScript module because of the "export" keyword here:
-  // `, */
-  // });
-  // itBundled("default/JSXThisPropertyCommonJS", {
-  //   // GENERATED
-  //   files: {
-  //     "/factory.jsx": /* jsx */ `
-  //       console.log([
-  //         <x />,
-  //         /* @__PURE__ */ this.factory('x', null),
-  //       ])
-  //       f = function() {
-  //         console.log([
-  //           <y />,
-  //           /* @__PURE__ */ this.factory('y', null),
-  //         ])
-  //       }
-  //     `,
-  //     "/fragment.jsx": /* jsx */ `
-  //       console.log([
-  //         <>x</>,
-  //         /* @__PURE__ */ this.factory(this.fragment, null, 'x'),
-  //       ]),
-  //       f = function() {
-  //         console.log([
-  //           <>y</>,
-  //           /* @__PURE__ */ this.factory(this.fragment, null, 'y'),
-  //         ])
-  //       }
-  //     `,
-  //   },
-  //   entryPoints: ["/factory.jsx", "/fragment.jsx"],
-  //   jsx: {
-  //     factory: "this.factory",
-  //     fragment: "this.fragment",
-  //   },
-  // });
-  // itBundled("default/JSXThisPropertyESM", {
-  //   // GENERATED
-  //   files: {
-  //     "/factory.jsx": /* jsx */ `
-  //       console.log([
-  //         <x />,
-  //         /* @__PURE__ */ this.factory('x', null),
-  //       ])
-  //       f = function() {
-  //         console.log([
-  //           <y />,
-  //           /* @__PURE__ */ this.factory('y', null),
-  //         ])
-  //       }
-  //       export {}
-  //     `,
-  //     "/fragment.jsx": /* jsx */ `
-  //       console.log([
-  //         <>x</>,
-  //         /* @__PURE__ */ this.factory(this.fragment, null, 'x'),
-  //       ]),
-  //       f = function() {
-  //         console.log([
-  //           <>y</>,
-  //           /* @__PURE__ */ this.factory(this.fragment, null, 'y'),
-  //         ])
-  //       }
-  //       export {}
-  //     `,
-  //   },
-  //   entryPoints: ["/factory.jsx", "/fragment.jsx"],
-  //   jsx: {
-  //     factory: "this.factory",
-  //     fragment: "this.fragment",
-  //   },
-  //   /* TODO FIX expectedScanLog: `factory.jsx: DEBUG: Top-level "this" will be replaced with undefined since this file is an ECMAScript module
-  // factory.jsx: NOTE: This file is considered to be an ECMAScript module because of the "export" keyword here:
-  // fragment.jsx: DEBUG: Top-level "this" will be replaced with undefined since this file is an ECMAScript module
-  // fragment.jsx: NOTE: This file is considered to be an ECMAScript module because of the "export" keyword here:
-  // `, */
-  // });
-  // itBundled("default/JSXImportMetaValue", {
-  //   // GENERATED
-  //   files: {
-  //     "/factory.jsx": /* jsx */ `
-  //       console.log([
-  //         <x />,
-  //         /* @__PURE__ */ import.meta('x', null),
-  //       ])
-  //       f = function() {
-  //         console.log([
-  //           <y />,
-  //           /* @__PURE__ */ import.meta('y', null),
-  //         ])
-  //       }
-  //       export {}
-  //     `,
-  //     "/fragment.jsx": /* jsx */ `
-  //       console.log([
-  //         <>x</>,
-  //         /* @__PURE__ */ import.meta(import.meta, null, 'x'),
-  //       ]),
-  //       f = function() {
-  //         console.log([
-  //           <>y</>,
-  //           /* @__PURE__ */ import.meta(import.meta, null, 'y'),
-  //         ])
-  //       }
-  //       export {}
-  //     `,
-  //   },
-  //   entryPoints: ["/factory.jsx", "/fragment.jsx"],
-  //   unsupportedJSFeatures: "ImportMeta",
-  //   jsx: {
-  //     factory: "import.meta",
-  //     fragment: "import.meta",
-  //   },
-  //   /* TODO FIX expectedScanLog: `factory.jsx: WARNING: "import.meta" is not available in the configured target environment and will be empty
-  // factory.jsx: WARNING: "import.meta" is not available in the configured target environment and will be empty
-  // fragment.jsx: WARNING: "import.meta" is not available in the configured target environment and will be empty
-  // fragment.jsx: WARNING: "import.meta" is not available in the configured target environment and will be empty
-  // fragment.jsx: WARNING: "import.meta" is not available in the configured target environment and will be empty
-  // fragment.jsx: WARNING: "import.meta" is not available in the configured target environment and will be empty
-  // `, */
-  // });
-  // itBundled("default/JSXImportMetaProperty", {
-  //   // GENERATED
-  //   files: {
-  //     "/factory.jsx": /* jsx */ `
-  //       console.log([
-  //         <x />,
-  //         /* @__PURE__ */ import.meta.factory('x', null),
-  //       ])
-  //       f = function() {
-  //         console.log([
-  //           <y />,
-  //           /* @__PURE__ */ import.meta.factory('y', null),
-  //         ])
-  //       }
-  //       export {}
-  //     `,
-  //     "/fragment.jsx": /* jsx */ `
-  //       console.log([
-  //         <>x</>,
-  //         /* @__PURE__ */ import.meta.factory(import.meta.fragment, null, 'x'),
-  //       ]),
-  //       f = function() {
-  //         console.log([
-  //           <>y</>,
-  //           /* @__PURE__ */ import.meta.factory(import.meta.fragment, null, 'y'),
-  //         ])
-  //       }
-  //       export {}
-  //     `,
-  //   },
-  //   entryPoints: ["/factory.jsx", "/fragment.jsx"],
-  //   unsupportedJSFeatures: "ImportMeta",
-  //   jsx: {
-  //     factory: "import.meta.factory",
-  //     fragment: "import.meta.fragment",
-  //   },
-  //   /* TODO FIX expectedScanLog: `factory.jsx: WARNING: "import.meta" is not available in the configured target environment and will be empty
-  // factory.jsx: WARNING: "import.meta" is not available in the configured target environment and will be empty
-  // fragment.jsx: WARNING: "import.meta" is not available in the configured target environment and will be empty
-  // fragment.jsx: WARNING: "import.meta" is not available in the configured target environment and will be empty
-  // fragment.jsx: WARNING: "import.meta" is not available in the configured target environment and will be empty
-  // fragment.jsx: WARNING: "import.meta" is not available in the configured target environment and will be empty
-  // `, */
-  // });
+  for (const [name, factory, fragment, footer] of [
+    ["ThisValueCommonJS", "this", "this", ""],
+    ["ThisValueESM", "this", "this", "export {}"],
+    ["ThisPropertyCommonJS", "this.factory", "this.fragment", ""],
+    ["ThisPropertyESM", "this.factory", "this.fragment", "export {}"],
+    ["ImportMetaValue", "import.meta", "import.meta", "export {}"],
+    ["ImportMetaProperty", "import.meta.factory", "import.meta.fragment", "export {}"],
+  ]) {
+    const pair = `use(<>x</>);\nuse(/* @__PURE__ */ ${factory}(${fragment}, null, "x"));`;
+    itBundled(`default/JSX${name}`, {
+      files: { "/entry.jsx": `${pair}\nf = function () { ${pair} };\n${footer}` },
+      jsx: { runtime: "classic", factory, fragment },
+      onAfterBundle(api) {
+        const calls = api.readFile("/out.js").match(/use\(.*/g)!;
+        expect([...calls]).toEqual([calls[1], calls[1], calls[3], calls[3]]);
+      },
+    });
+  }
   0;
+  itBundled("default/IndexFileIsNotNamedAfterOutbase", {
+    files: {
+      "/above/root/index.js": `module.exports = [require('../index.js'), require('./below/index.js')]`,
+      "/above/root/below/index.js": `module.exports = 1`,
+      "/above/index.js": `export default Math.random()`,
+    },
+    onAfterBundle(api) {
+      const names = api.readFile("/out.js").match(/(?<=^var )[a-z]\w+/gm)!;
+      expect(names.sort()).toEqual(["exports_index", "index_default", "init_index", "require_below", "require_index"]);
+    },
+  });
   itBundled("default/BundlingFilesOutsideOfOutbase", {
-    todo: true,
     files: {
       "/src/entry.js": `console.log('test')`,
+      "/some/nested/directory/.keep": ``,
     },
     splitting: true,
     outdir: "/out",
     format: "esm",
     root: "/some/nested/directory",
+    outputPaths: ["/out/_.._/_.._/_.._/src/entry.js"],
   });
   const relocateFiles = {
     "/top-level.js": /* js */ `
@@ -5376,11 +5433,17 @@ describe.concurrent("bundler", () => {
       "/node_modules/pkg/file2.js": `export default [this, this]`,
     },
     run: {
-      stdout: "[ null, null ] [ null, null ]",
+      stdout: "[ undefined, undefined ] [ undefined, undefined ]",
     },
   });
+  itBundled("default/ThisOutsideFunctionNoBundle", {
+    files: {
+      "/entry.js": `capture(this)`,
+    },
+    bundling: false,
+    capture: ["this"],
+  });
   itBundled("default/QuotedProperty", {
-    todo: true,
     files: {
       "/entry.js": /* js */ `
         import * as ns from 'ext'
@@ -5409,8 +5472,19 @@ describe.concurrent("bundler", () => {
       expect(code).toContain(`.mustBeUnquoted2`);
     },
   });
+  itBundled("default/DuplicatePropertyWarningAccessors", {
+    files: {
+      "/entry.js": /* js */ `
+        x = { get ok() {}, set ok(_) {}, ...y, ...y, [z]: 1, [z]: 2, __proto__: null, __proto__() {} };
+        ({ target: y, target: z } = x);
+        x = { get a() {}, get a() {}, get b() {}, set b(_) {}, get b() {}, c: 1, "c"() {} };
+      `,
+    },
+    bundleWarnings: {
+      "/entry.js": ["a", "b", "c"].map(key => `Duplicate key "${key}" in object literal`),
+    },
+  });
   itBundled("default/DuplicatePropertyWarning", {
-    todo: true,
     files: {
       "/entry.js": /* js */ `
         import './outside-node-modules'
@@ -5423,7 +5497,10 @@ describe.concurrent("bundler", () => {
     },
     external: ["react"],
     bundleWarnings: {
-      "/outside-node-modules/index.jsx": ['Duplicate key "a" in object literal', 'Duplicate key "a2" in JSX element'],
+      "/outside-node-modules/index.jsx": [
+        'Duplicate key "a" in object literal',
+        'Duplicate "a2" attribute in JSX element',
+      ],
       "/outside-node-modules/package.json": ['Duplicate key "b" in object literal'],
     },
   });
@@ -5539,7 +5616,6 @@ describe.concurrent("bundler", () => {
     minifySyntax: true,
   });
   itBundled("default/BuiltInNodeModulePrecedence", {
-    todo: true,
     files: {
       "/entry.js": /* js */ `
         console.log([
@@ -5698,6 +5774,80 @@ describe.concurrent("bundler", () => {
     },
     minifySyntax: true,
   });
+  for (const format of ["esm", "cjs", "iife"] as const) {
+    itBundled(`default/NoExportsOrModuleInESM-${format}`, {
+      files: {
+        "/entry.js": /* js */ `
+          import { sep } from 'node:path'
+          import * as umd from 'umd'
+          console.log(umd.seen, Object.keys(umd).join(), globalThis.lib, sep.length)
+        `,
+        "/node_modules/umd/index.js": /* js */ `
+          export var seen = [typeof exports, typeof module].join()
+          var hasModule = typeof module === 'object'
+          if (typeof exports === 'object') exports.lib = 1
+          else if (hasModule) module.exports = 2
+          else globalThis.lib = 3
+        `,
+      },
+      format,
+      target: "node",
+      run: { stdout: "undefined,undefined seen 3 1" },
+    });
+  }
+  for (const format of ["esm", "cjs"] as const) {
+    const cases = Object.entries({
+      comma: `exports.b = 2, exports.c = 3`,
+      loop: `for (let key of ['b']) exports[key] = 2`,
+      argument: `!function (e) { e.b = 2 }(exports)`,
+      initializer: `var b = exports.b = Math.min(2)`,
+      checked: `var has = typeof exports == 'object'; if (has) { exports.b = 3; module.exports = 4 } export let b = 2`,
+    });
+    itBundled(`default/CommonJSExportsMixedIntoESM-${format}`, {
+      files: {
+        "/entry.js": cases
+          .map(([name]) => `import * as ${name} from '${name}'; console.log(...['a', 'b'].map(key => ${name}[key]))`)
+          .join("\n"),
+        ...Object.fromEntries(cases.map(([name, code]) => [`/node_modules/${name}.js`, `export let a = 1; ${code}`])),
+      },
+      format,
+      run: { stdout: cases.map(() => "1 2").join("\n") },
+    });
+  }
+  itBundled("default/CommonJSModuleMixedIntoESM", {
+    files: {
+      "/entry.js": /* js */ `
+        import { a } from 'unused'
+        import { b, c } from 'checked'
+        import * as ns from 'member'
+        console.log(a, b, c, Object.values(ns).join())
+      `,
+      "/node_modules/unused.js": `export let a = 1; export let m = module; export default exports`,
+      "/node_modules/checked.js": `export let b = 2; if (typeof module !== 'undefined') module.hot.accept(); exports.c = 3`,
+      "/node_modules/member.js": `export let d = 4; Object.assign(module.exports, { e: 5 }); let f = () => module.hot`,
+    },
+    run: { stdout: "1 2 3 4,5" },
+  });
+  itBundled("default/NoWarningForCheckedCommonJSExportsInESM", {
+    files: {
+      "/entry.js": `export let a = 1; if (typeof module !== 'undefined') module.exports = { a }; console.log(a)`,
+    },
+    bundleWarnings: {},
+    run: { stdout: "1" },
+  });
+  itBundled("default/WarnCommonJSExportsMixedIntoESM", {
+    files: {
+      "/entry.js": `import { a, b } from './mixed.js'; import './local.js'; console.log(a, b)`,
+      "/mixed.js": `export let a = 1; module.exports.b = 2`,
+      "/local.js": `export function f(module) { module.exports = 1 }; let exports = {}; exports.a = 1`,
+    },
+    bundleWarnings: {
+      "/mixed.js": [
+        'The CommonJS "module" variable does not exist in an ECMAScript module and may not work as expected',
+      ],
+    },
+    run: { stdout: "1 2" },
+  });
   itBundled("default/WarnCommonJSExportsInESMBundle", {
     // GENERATED
     files: {
@@ -5715,11 +5865,11 @@ describe.concurrent("bundler", () => {
     },
     entryPoints: ["/cjs-in-esm.js", "/import-in-cjs.js", "/no-warnings-here.js"],
     format: "cjs",
-    /* TODO FIX expectedScanLog: `cjs-in-esm.js: WARNING: The CommonJS "exports" variable is treated as a global variable in an ECMAScript module and may not work as expected
-  cjs-in-esm.js: NOTE: This file is considered to be an ECMAScript module because of the "export" keyword here:
-  cjs-in-esm.js: WARNING: The CommonJS "module" variable is treated as a global variable in an ECMAScript module and may not work as expected
-  cjs-in-esm.js: NOTE: This file is considered to be an ECMAScript module because of the "export" keyword here:
-  `, */
+    bundleWarnings: {
+      "/cjs-in-esm.js": [
+        'The CommonJS "exports" variable does not exist in an ECMAScript module and may not work as expected',
+      ],
+    },
     external: ["bar"],
   });
   itBundled("default/MangleProps", {
@@ -6305,38 +6455,40 @@ describe.concurrent("bundler", () => {
     },
     minifyIdentifiers: true,
   });
-  // itBundled("default/MinifiedJSXPreserveWithObjectSpread", {
-  //   // GENERATED
-  //   files: {
-  //     "/entry.jsx": /* jsx */ `
-  //       const obj = {
-  //         before,
-  //         ...{ [key]: value },
-  //         ...{ key: value },
-  //         after,
-  //       };
-  //       <Foo
-  //         before
-  //         {...{ [key]: value }}
-  //         {...{ key: value }}
-  //         after
-  //       />;
-  //       <Bar
-  //         {...{
-  //           a,
-  //           [b]: c,
-  //           ...d,
-  //           e,
-  //         }}
-  //       />;
-  //     `,
-  //   },
-  //   jsx: {
-  //     // preserve: true,
-  //   },
-  //   // minifySyntax: true,
-  //   bundling: false,
-  // });
+  itBundled("default/MinifiedJSXPreserveWithObjectSpread", {
+    files: {
+      "/entry.jsx": /* jsx */ `
+        const obj = {
+          before,
+          ...{ [key]: value },
+          ...{ key: value },
+          after,
+        };
+        <Foo
+          before
+          {...{ [key]: value }}
+          {...{ key: value }}
+          after
+        />;
+        <Bar
+          {...{
+            a,
+            [b]: c,
+            ...d,
+            e,
+          }}
+        />;
+      `,
+    },
+    jsx: { runtime: "preserve" },
+    minifySyntax: true,
+    minifyWhitespace: true,
+    bundling: false,
+    onAfterBundle(api) {
+      api.expectFile("/out.js").toContain("<Foo before {...{[key]:value}} {...{key:value}} after/>");
+      api.expectFile("/out.js").toContain("<Bar {...{a,[b]:c,...d,e}}/>");
+    },
+  });
   itBundled("default/PackageAlias", {
     files: {
       "/entry.js": /* js */ `
@@ -6491,6 +6643,43 @@ describe.concurrent("bundler", () => {
   // NOTE: You can either keep the import assertion and only use the "default" import, or you can remove the import assertion and use the "prop" import (which is non-standard behavior).
   // `, */
   // });
+  for (const minifyWhitespace of [false, true]) {
+    const list = (item: (i: number) => string, separator = ", ") =>
+      Array.from({ length: 30 }, (_, i) => item(i)).join(separator);
+    const text = list(i => `é😀\0${i}\\"'\`\${`);
+    itBundled(`default/LineLimit${minifyWhitespace ? "" : "Not"}Minified`, {
+      files: {
+        "/entry.js": /* js */ `
+          import file from "./x.file";
+          import text from "./x.txt";
+          import json from "./x.json";
+          import "./style.css";
+          ${list(i => `import "./${i}.js";`, "")}
+          export var [${list(i => `a${i}`)}] = [${list(String)}], o = { ${list(i => `k${i}: ${i}`)} };
+          function sum(${list(i => `p${i}`)}) { return ${list(i => `p${i}`, " + ")} }
+          o.self = o;
+          console.log(sum(...json), o${list(() => ".self", "")}.k1, ${list(i => `a0 ? ${i} : `, "")} "last");
+          console.log(text === ${JSON.stringify(text)}, text.length, /^.\\/x-\\w{8}.file$/.test(file), count);
+        `,
+        ...Object.fromEntries(Array.from({ length: 30 }, (_, i) => [`/${i}.js`, `globalThis.count = ${i};`])),
+        "/x.file": "file",
+        "/x.txt": text,
+        "/x.json": `[${list(String)}]`,
+        "/style.css": `${list(i => `.a${i}`)} { ${list(i => `--v${i}: ${i}`, ";")} } ${list(i => `.b${i} { order: ${i} }`, "")}`,
+      },
+      outdir: "/out",
+      backend: minifyWhitespace ? "cli" : "api",
+      loader: { ".file": "file" },
+      lineLimit: 32,
+      minifyWhitespace,
+      run: { stdout: `435 1 last\ntrue ${text.length} true 29` },
+      onAfterBundle(api) {
+        const output = api.readFile("/out/entry.js") + (minifyWhitespace ? api.readFile("/out/entry.css") : "");
+        // An escape counts as one character.
+        expect(output.split("\n").filter(line => line.replace(/\\(u....|x..|.)/g, "_").length > 64)).toEqual([]);
+      },
+    });
+  }
   itBundled("default/MetafileVariousCases", {
     // GENERATED
     files: {
@@ -6538,7 +6727,6 @@ describe.concurrent("bundler", () => {
     metafile: true,
   });
   itBundled("default/MetafileNoBundle", {
-    // GENERATED
     files: {
       "/project/entry.js": /* js */ `
         import a from 'pkg'
@@ -6559,23 +6747,32 @@ describe.concurrent("bundler", () => {
         a { background: url(./file2) }
       `,
     },
-    entryPoints: ["/project/entry.js", "/project/entry.css"],
+    entryPoints: ["/project/entry.js"],
+    entryPointsRaw: ["project/entry.css"],
+    root: "/project",
+    outdir: "/out",
     bundling: false,
     metafile: true,
+    onAfterBundle(api) {
+      const { outputs } = JSON.parse(api.readFile("/metafile.json")) as Bun.BuildMetafile;
+      expect(Object.values(outputs).map(output => output.imports.map(it => `${it.kind} ${it.path}`))).toEqual([
+        ["import-statement pkg", "import-statement ./file", "dynamic-import ./dynamic"],
+        ["import-rule pkg", "import-rule ./file", "url-token pkg2", "url-token ./file2"],
+      ]);
+    },
   });
+  const [long1, long2, long3, long4] = [..."1234"].map(digit => Buffer.alloc(99, digit).toString());
   itBundled("default/MetafileVeryLongExternalPaths", {
-    // GENERATED
     files: {
-      "/project/bytesInOutput should be at least 99 (1).js": /* js */ `
-        import a from './\` + strings.Repeat("1", 99) + \`.file'
-        console.log(a)
-      `,
-      "/project/bytesInOutput should be at least 99 (2).js": /* js */ `
-        import a from './\` + strings.Repeat("2", 99) + \`.copy'
-        console.log(a)
-      `,
-      "/project/bytesInOutput should be at least 99 (3).js": `import('./\` + strings.Repeat("3", 99) + \`.js').then(console.log)`,
-      "/project/bytesInOutput should be at least 99.css": `a { background: url(\` + strings.Repeat("4", 99) + \`.file) }`,
+      "/project/bytesInOutput should be at least 99 (1).js": `import a from './${long1}.file'; console.log(a)`,
+      "/project/bytesInOutput should be at least 99 (2).js": `import a from './${long2}.copy'; console.log(a)`,
+      "/project/bytesInOutput should be at least 99 (3).js": `import('./${long3}.js').then(console.log)`,
+      "/project/bytesInOutput should be at least 99.css": `a { background: url(${long4}.file) }`,
+      [`/project/${long1}.file`]: "",
+      [`/project/${long2}.copy`]: "",
+      [`/project/${long3}.js`]: "",
+      // A smaller file would become a data URL.
+      [`/project/${long4}.file`]: Buffer.alloc(200_000),
     },
     entryPoints: [
       "/project/bytesInOutput should be at least 99 (1).js",
@@ -6584,6 +6781,14 @@ describe.concurrent("bundler", () => {
       "/project/bytesInOutput should be at least 99.css",
     ],
     metafile: true,
+    splitting: true,
+    onAfterBundle(api) {
+      const { outputs } = JSON.parse(api.readFile("/metafile.json")) as Bun.BuildMetafile;
+      const entries = Object.values(outputs).filter(output => output.entryPoint?.includes("at least 99"));
+      const total = (inputs: Bun.BuildMetafile["outputs"][string]["inputs"]) =>
+        Object.values(inputs).reduce((sum, input) => sum + input.bytesInOutput, 0);
+      expect(entries.map(output => total(output.inputs) >= 99)).toEqual([true, true, true, true]);
+    },
     loader: {
       ".js": "js",
       ".css": "css",

@@ -546,7 +546,7 @@ describe("bundler", () => {
   ] as const) {
     itBundled("browser/ModuleFieldDisabledByBrowserFieldHasRelativePathComment" + name, {
       files: {
-        "/entry.js": `import { value } from "./pkg"; console.log(value);`,
+        "/entry.js": `import * as pkg from "./pkg"; console.log(pkg);`,
         "/pkg/package.json": JSON.stringify({
           main: "./main.js",
           module: "./module.js",
@@ -559,7 +559,9 @@ describe("bundler", () => {
       plugins,
       target: "browser",
       onAfterBundle(api) {
-        expect(api.readFile("out.js")).toMatch(/^\/\/ pkg\/\w+\.js$/m);
+        expect(api.readFile("out.js")).toContain(
+          name === "EntryPoint" ? "// pkg/main.js\n" : "// (disabled):pkg/module.js\n",
+        );
       },
     });
   }

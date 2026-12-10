@@ -303,7 +303,7 @@ test("what an editor leaves in src/js is no built-in, as the steps do not know o
 
 test.each([
   ["a;\nlet = = 1;", ["error: Unexpected =", "at src/js/a.ts:2:7"]],
-  ["const a = 1;\na = 2;\nconst b = 1;\nb = 2;", ["at src/js/a.ts:2:1", "at src/js/a.ts:4:1"]],
+  ["a;\n1 = 2;\nb;\n3 = 4;", ["at src/js/a.ts:2:1", "at src/js/a.ts:4:1"]],
 ])("errorIn() says what is wrong with %j, and where", (text, parts) => {
   let message = "";
   try {
@@ -391,6 +391,12 @@ describe.concurrent("bake", () => {
     ]);
     expect(linked).toEqual(direct);
     expect(direct.exitCode).toBe(0);
+  });
+
+  test("a debug build of each runtime defines DEBUG", async () => {
+    const { stderr, exitCode, written } = await bake({}, [`--sources=${join(codegen, "../runtime/bake")}`, "--debug"]);
+    expect({ stderr, exitCode }).toEqual({ stderr: "", exitCode: 0 });
+    expect(Object.values(written).map(code => code.includes("globalThis.DEBUG ="))).toEqual([true, true, true]);
   });
 
   test("refuses a runtime that became a module", async () => {

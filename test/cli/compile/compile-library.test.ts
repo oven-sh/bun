@@ -986,8 +986,8 @@ export function read(keyed: Keyed): string {
     );
     const built = await bun(String(dir), "build", "--library", "src/index.ts");
     expect(built).toMatchObject({ stderr: "", exitCode: 0 });
-    expect(typedFile(dir)).toContain("const written: unique symbol = Symbol();");
-    expect(typedFile(dir)).toContain('const inferred = Symbol("inferred");');
+    expect(typedFile(dir)).toContain("const written: unique symbol = /* @__PURE__ */ Symbol();");
+    expect(typedFile(dir)).toContain('const inferred = /* @__PURE__ */ Symbol("inferred");');
   });
 
   test("a constant keeps the literal type that was inferred for it", async () => {

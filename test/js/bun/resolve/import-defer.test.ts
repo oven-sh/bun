@@ -220,6 +220,24 @@ describe.concurrent("import defer", () => {
     expect(exitCode).toBe(0);
   });
 
+  test("import.defer()", async () => {
+    const { stdout, stderr, exitCode } = await run(
+      {
+        "main.cjs": `
+          const name = "./b" + globalThis.String(".js");
+          Promise.all([import.defer("./a.js"), import.defer(name)]).then(([a, b]) => {
+            console.log(typeof module);
+            console.log(b.value + a.value);
+          });
+        `,
+        "a.js": `console.log("a"); export const value = 1;`,
+        "b.js": `console.log("b"); export const value = 2;`,
+      },
+      "main.cjs",
+    );
+    expect({ stdout, stderr, exitCode }).toEqual({ stdout: "object\nb\na\n3\n", stderr: "", exitCode: 0 });
+  });
+
   test("works in .ts files", async () => {
     const { stdout, stderr, exitCode } = await run(
       {
@@ -313,6 +331,45 @@ describe.concurrent("import defer", () => {
       expect(stdout.split("\n").filter(Boolean)).toEqual(["123"]);
       expect(exitCode).toBe(0);
     });
+  });
+
+  test.each([
+    `import source x from "x";`,
+    `import source source from "x";`,
+    `import source from from "x";`,
+    `import source x from "x" with { type: "webassembly" };`,
+    `import source from "x";\nsource();`,
+    `import.source("x");`,
+    `import.source(x, y);`,
+    `import.defer("x", { with: { type: "json" } });`,
+    `import.defer(x, y());`,
+    `new (import.defer(x));`,
+  ])("transpiler preserves %j", code => {
+    expect(new Bun.Transpiler({ loader: "js", trimUnusedImports: true }).transformSync(code)).toBe(code + "\n");
+  });
+
+  test.each([
+    [`import source * as x from "x"`, `Expected "from" but found "*"`],
+    [`import source { x } from "x"`, `Expected "from" but found "{"`],
+    [`import source x, { y } from "x"`, `Expected "from" but found ","`],
+    [`import s\\u006furce x from "x"`, `Expected "from" but found "x"`],
+    [`import.d\\u0065fer("x")`, `Expected "meta" but found "d\\u0065fer"`],
+    [`import.source.x`, `Expected "(" but found "."`],
+    [`new import.defer("x")`, `Cannot use an "import" expression here without parentheses`],
+  ])("transpiler rejects %j", async (code, message) => {
+    const error: any = await new Bun.Transpiler({ loader: "js" }).transform(code).catch(error => error);
+    expect((error.errors?.[0] ?? error).message).toStartWith(message);
+  });
+
+  test("the REPL keeps the phase and the type of an import", () => {
+    const code = new Bun.Transpiler({ replMode: true, minifyWhitespace: true }).transformSync(
+      `import source a from "a"; import defer * as b from "b"; import c from "c" with { type: "text" }`,
+    );
+    expect(code.match(/import.*?\)/g)).toEqual([
+      `import.source("a")`,
+      `import.defer("b")`,
+      `import("c",{with:{type:"text"}})`,
+    ]);
   });
 
   test("transpiler preserves 'import defer' in output", async () => {

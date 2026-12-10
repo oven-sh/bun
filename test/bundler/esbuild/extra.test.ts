@@ -21,7 +21,6 @@ describe("bundler", () => {
     },
   });
   itBundled("extra/PathWithQuestionMark", {
-    todo: true,
     files: {
       "/index.js": `
         import foo from "./file.js?ignore-me";
@@ -104,6 +103,18 @@ describe("bundler", () => {
     run: true,
   });
 
+  itBundled("extra/ExportNamedProto", {
+    files: {
+      "entry.js": `
+        import * as js from './export.js'
+        import * as json from './data.json'
+        console.log(JSON.stringify([js, require('./export.js'), json]))
+      `,
+      "export.js": `export let __proto__ = 1`,
+      "data.json": `{ "__proto__": {} }`,
+    },
+    run: { stdout: `[{"__proto__":1},{"__proto__":1},{"__proto__":{},"default":{"__proto__":{}}}]` },
+  });
   itBundled("extra/RemoveASMDirective", {
     files: {
       "entry.js": `
@@ -127,6 +138,22 @@ describe("bundler", () => {
     },
     run: true,
   });
+  for (const format of ["esm", "cjs"] as const) {
+    itBundled(`extra/ImportOrderOfWrappedFiles-${format}`, {
+      files: {
+        "in.js": `import('./lazy.js')`,
+        "lazy.js": `import 'pkg'; import './cjs1.js'; import './esm1.js'; import './cjs2.js'; import './esm2.js'`,
+        "cjs1.js": `module.exports = console.log(1)`,
+        "esm1.js": `export default console.log(2)`,
+        "cjs2.js": `module.exports = console.log(3)`,
+        "esm2.js": `export default console.log(4)`,
+      },
+      runtimeFiles: { "node_modules/pkg/index.js": `console.log(0)` },
+      external: ["pkg"],
+      format,
+      run: { stdout: "0\n1\n2\n3\n4" },
+    });
+  }
   itBundled("extra/ImportOrder2", {
     files: {
       "in.js": `
@@ -178,6 +205,35 @@ describe("bundler", () => {
       `,
     },
     run: { file: "runtime.js" },
+  });
+  for (const target of ["browser", "node", "bun"] as const) {
+    const cases = {
+      CommonJSEntry: [`module.exports = 1; console.log('ran')`, "ran"],
+      WrappedESMEntry: [`export let a = Math.min(1); import('./in.js').then(ns => console.log(ns.a))`, "1"],
+      RequireAsValue: [`export {}; const r = [require][0]; console.log(r('pkg'), require(['pkg'][0]))`, "123 123"],
+      ExternalImport: [`import pkg from 'pkg'; console.log(pkg)`, "123"],
+      IsMain: [`module.exports = 1; console.log(require.main === module)`, "true"],
+    };
+    for (const [name, [code, stdout]] of Object.entries(cases)) {
+      itBundled(`extra/IIFE${name}-${target}`, {
+        files: { "in.js": code },
+        runtimeFiles: { "node_modules/pkg/index.js": `module.exports = 123` },
+        external: ["pkg"],
+        format: "iife",
+        target,
+        outfile: target === "bun" ? "/out.js" : "/out.cjs",
+        run: { runtime: target === "bun" ? "bun" : "node", stdout },
+      });
+    }
+  }
+  itBundled("extra/IIFEIsNotMainAsScript", {
+    files: { "in.js": `log(import.meta.main, !import.meta.main)` },
+    runtimeFiles: {
+      "run.js": `require('vm').runInNewContext(require('fs').readFileSync(__dirname + '/out.js', 'utf8'), { log: console.log })`,
+    },
+    format: "iife",
+    minifyWhitespace: true,
+    run: { file: "run.js", stdout: "false true" },
   });
   itBundled("extra/CJSExport1", {
     files: {
@@ -290,6 +346,32 @@ describe("bundler", () => {
     },
     run: true,
   });
+  // An import of CommonJS is called on its module, unless the call is written as an indirect one
+  for (const [name, options] of [
+    ["Bundled", {}],
+    ["Minify", { minifySyntax: true, minifyWhitespace: true }],
+    ["External", { format: "cjs", external: ["pkg"] }],
+  ] as const) {
+    itBundled(`extra/ThisOfImportCall${name}`, {
+      files: {
+        "in.js": `
+          import def, { foo } from 'pkg'
+          import * as ns from 'pkg'
+          import { bar } from './re-export'
+          console.log(def(), foo(), foo?.(), foo\`\`, bar(), (0, ns.foo)())
+          console.log(ns.foo(), ns.foo\`\`, def.foo())
+        `,
+        "re-export.js": `export { foo as bar } from 'pkg'`,
+        "node_modules/pkg/index.js": `
+          'use strict'
+          module.exports = function () { return this !== undefined }
+          module.exports.foo = module.exports
+        `,
+      },
+      ...options,
+      run: { stdout: "true true true true true false\ntrue true true" },
+    });
+  }
   itBundled("extra/DoubleExportStar1", {
     files: {
       "node.ts": `
@@ -367,6 +449,89 @@ describe("bundler", () => {
     },
     run: true,
   });
+  for (const [name, entry] of Object.entries({
+    Named: `import { a, b } from './re-export'; console.log(a, b)`,
+    Namespace: `import * as ns from './re-export'; console.log(...['a', 'b'].map(key => ns[key]))`,
+    Required: `const ns = require('./re-export'); console.log(ns.a, ns.b)`,
+    ThroughEntry: `export * from './re-export'; import(import.meta.url).then(ns => console.log(ns.a, ns.b))`,
+    ImportedEntry: `export * from 'pkg'; import { a } from './in.js'; console.log(a, 3)`,
+    WrappedEntry: `export * from 'pkg'; import('./in.js').then(() => import(import.meta.url)).then(ns => console.log(ns.a, 3))`,
+  })) {
+    itBundled(`extra/ExportStarFromExternal${name}`, {
+      files: {
+        "in.js": entry,
+        "re-export.js": `export * from 'pkg'; export let b = 3`,
+      },
+      runtimeFiles: { "node_modules/pkg/index.js": `export let a = 1, b = 2` },
+      external: ["pkg"],
+      run: { stdout: "1 3" },
+    });
+  }
+  itBundled("extra/ExportStarFromBun", {
+    files: {
+      "in.js": `import { version } from './re-export'; console.log(version === Bun.version)`,
+      "re-export.js": `export * from 'bun'`,
+    },
+    target: "bun",
+    run: { stdout: "true" },
+  });
+  for (const splitting of [false, true]) {
+    itBundled(`extra/ExportStarFromExternalInOtherEntryPoint${splitting ? "Splitting" : ""}`, {
+      files: {
+        "/a.js": `import { x } from './b.js'; export let y = x + 1`,
+        "/b.js": `export * from 'pkg'`,
+      },
+      runtimeFiles: {
+        "/node_modules/pkg/index.js": `export let x = 1`,
+        "/test.js": `import * as a from './out/a.js'; import * as b from './out/b.js'; console.log(JSON.stringify([a, b]))`,
+      },
+      entryPoints: ["/a.js", "/b.js"],
+      external: ["pkg"],
+      splitting,
+      run: { file: "/test.js", stdout: `[{"y":2},{"x":1}]` },
+    });
+    itBundled(`extra/ExportStarFromExternalStaysTreeShakable${splitting ? "Splitting" : ""}`, {
+      files: {
+        "/a.js": `export * from './b.js'; export let y = 2`,
+        "/b.js": `export * from 'pkg'`,
+      },
+      runtimeFiles: {
+        "/node_modules/pkg/index.js": `export let x = 1`,
+        "/test.js": `import * as a from './out/a.js'; import * as b from './out/b.js'; console.log(JSON.stringify([a, b]))`,
+      },
+      entryPoints: ["/a.js", "/b.js"],
+      external: ["pkg"],
+      splitting,
+      assertNotPresent: { "/out/a.js": "__reExport", "/out/b.js": "__reExport" },
+      run: { file: "/test.js", stdout: `[{"x":1,"y":2},{"x":1}]` },
+    });
+  }
+  for (const from of ["./cjs.js", "external"]) {
+    for (const [name, [entry, stdout]] of Object.entries({
+      Static: [`import { a } from 'pkg'; import * as ns from 'pkg'; console.log(a, ns.a)`, "1 1"],
+      Dynamic: [`import { a, b } from 'pkg'; console.log(a, b)`, "1 2"],
+      DynamicMember: [`import * as ns from 'pkg'; console.log(ns.b)`, "2"],
+      DynamicReExport: [`import { b } from 'pkg/b.js'; console.log(b)`, "2"],
+      DynamicWrapped: [`console.log(require('pkg/b.js').b)`, "2"],
+    })) {
+      itBundled(`extra/BarrelWithExportStarFrom${from === "external" ? "External" : "CJS"}${name}`, {
+        files: {
+          "in.js": entry,
+          "node_modules/pkg/package.json": `{ "sideEffects": false }`,
+          "node_modules/pkg/index.js": `export * from './a.js'; export * from '${from}'`,
+          "node_modules/pkg/a.js": `export let a = 1; export let unused = 'UNUSED'`,
+          "node_modules/pkg/b.js": `export { b } from './index.js'`,
+          "node_modules/pkg/cjs.js": `module.exports = { b: 2 }`,
+        },
+        runtimeFiles: { "node_modules/external/index.js": `export let b = 2` },
+        external: ["external"],
+        onAfterBundle(api) {
+          if (name === "Static") api.expectFile("/out.js").not.toMatch(/UNUSED|__reExport/);
+        },
+        run: { stdout },
+      });
+    }
+  }
   // Complex circular bundled and non-bundled import case (https://github.com/evanw/esbuild/issues/758)
   itBundled("extra/ESBuildIssue758", {
     files: {
@@ -390,6 +555,25 @@ describe("bundler", () => {
     format: "cjs",
     run: true,
   });
+  for (const [name, entry] of Object.entries({
+    Named: `import { foo } from 'pkg'; console.log(foo)`,
+    Namespace: `import * as ns from 'pkg'; console.log(Object.values(ns)[0])`,
+    Member: `import { ns } from 'pkg/ns'; console.log(ns.foo)`,
+    EntryExport: `export * from 'pkg'; import(import.meta.url).then(ns => console.log(ns.foo))`,
+  })) {
+    itBundled(`extra/ExportStarOfWrappedFileWithoutSideEffects${name}`, {
+      files: {
+        "in.js": `${entry}; if (globalThis.never) require('pkg/c')`,
+        "node_modules/pkg/package.json": `{ "sideEffects": false }`,
+        "node_modules/pkg/ns.js": `export * as ns from './index'`,
+        "node_modules/pkg/index.js": `export * from './b'`,
+        "node_modules/pkg/b.js": `export * from './c'`,
+        "node_modules/pkg/c.js": `export * from './d'`,
+        "node_modules/pkg/d.js": `export let foo = Math.min(123)`,
+      },
+      run: { stdout: "123" },
+    });
+  }
   itBundled("extra/ESBuildIssue1894", {
     files: {
       "in.ts": `
@@ -407,6 +591,16 @@ describe("bundler", () => {
     },
     format: "cjs",
     run: true,
+  });
+  itBundled("extra/DynamicSelfImportWithTopLevelAwait", {
+    files: {
+      "in.js": `
+        import('./in.js').then(ns => console.log('self', ns.a))
+        export let a = await 1
+        console.log('after', a)
+      `,
+    },
+    run: { stdout: "after 1\nself 1" },
   });
   // Validate internal and external export correctness regarding "__esModule".
   // An ES module importing itself should not see "__esModule". But a CommonJS
@@ -428,6 +622,42 @@ describe("bundler", () => {
     run: { file: "node.js" },
   });
 
+  for (const minify of [false, true]) {
+    itBundled(`extra/NodeFindsCJSExportNames${minify ? "Minify" : ""}`, {
+      files: {
+        "in.js": `
+          'use strict'
+          let bar = 234
+          export { bar as if, bar as static, bar as await, bar as "a-b" }
+          export function confuseNode(exports) { exports.notAnExport = 1 }
+          export * from './local'
+          export * from 'pkg'
+          export default 345
+        `,
+        "local.js": `export let local = 123`,
+      },
+      runtimeFiles: {
+        "node_modules/pkg/index.js": `exports.external = 456`,
+        "test.mjs": `
+          import * as ns from './out.cjs'
+          console.log(Object.keys(ns).filter(key => key !== 'module.exports').join())
+          console.log(ns.local, ns.if, ns.default.default, ns.external)
+        `,
+      },
+      external: ["pkg"],
+      format: "cjs",
+      target: "node",
+      minifySyntax: minify,
+      minifyWhitespace: minify,
+      minifyIdentifiers: minify,
+      outfile: "/out.cjs",
+      run: {
+        runtime: "node",
+        file: "/test.mjs",
+        stdout: "a-b,await,confuseNode,default,external,if,local,static\n123 234 345 456",
+      },
+    });
+  }
   // Use "eval" to access CommonJS variables
   itBundled("extra/CJSEval1", {
     files: {
@@ -517,7 +747,6 @@ describe("bundler", () => {
   // Check for file names of wrapped modules in non-minified stack traces (for profiling)
   // Context: https://github.com/evanw/esbuild/pull/1236
   itBundled("extra/UnminifiedNamedModuleFunctions1", {
-    todo: true,
     files: {
       "entry.js": `
         try {
@@ -548,8 +777,38 @@ describe("bundler", () => {
     },
     run: true,
   });
+  for (const [name, prefix, stdout] of [
+    ["Script", ``, "true false"],
+    ["ScriptWithHelper", `{ using a = null }`, "true false"],
+    ["Import", `import 'node:fs'`, "false false"],
+    ["Export", `export {}`, "false false"],
+  ]) {
+    itBundled(`extra/MinifyTopLevelNamesNoBundle${name}`, {
+      files: {
+        "in.js": `
+          ${prefix}
+          function outer() { function inner() {} return inner }
+          console.log(outer.name === 'outer', outer().name === 'inner')
+        `,
+      },
+      bundling: false,
+      minifyIdentifiers: true,
+      run: { stdout },
+    });
+  }
+  itBundled("extra/MinifyWhitespaceLeavesNoPaths", {
+    minifyWhitespace: true,
+    files: {
+      "entry.js": `console.log(require('./private/a'), require('./private/b').b)`,
+      "private/a.js": `module.exports = 1`,
+      "private/b.js": `export let b = Math.min(2)`,
+    },
+    onAfterBundle(api) {
+      api.expectFile("/out.js").not.toContain("private");
+    },
+    run: { stdout: "1 2" },
+  });
   itBundled("extra/UnminifiedNamedModuleFunctions3", {
-    todo: true,
     files: {
       "entry.js": `
         try {
@@ -611,7 +870,6 @@ describe("bundler", () => {
     run: true,
   });
   itBundled("extra/DefineExports1", {
-    todo: true,
     files: {
       "in.js": `if (exports.x !== void 0) throw 'fail'; this;`,
     },
@@ -619,7 +877,6 @@ describe("bundler", () => {
     run: true,
   });
   itBundled("extra/DefineExports2", {
-    todo: true,
     files: {
       "in.js": `if (exports.foo !== void 0) throw 'fail'; this;`,
     },
@@ -627,6 +884,13 @@ describe("bundler", () => {
     run: true,
   });
 
+  itBundled("extra/DefineModuleAndExportsInESM", {
+    files: {
+      "in.js": `console.log(module.x, exports.foo.x); export {}`,
+    },
+    define: { "module": '{"x":0}', "exports.foo": '{"x":1}' },
+    run: { stdout: "0 1" },
+  });
   itBundled("extra/DefineArray", {
     files: {
       "in.js": `if (foo[0] !== 'x') throw 'fail'; this`,
@@ -663,7 +927,6 @@ describe("bundler", () => {
     run: true,
   });
   itBundled("extra/DefineExportsArray2", {
-    todo: true,
     files: {
       "in.js": `if (exports.foo !== void 0) throw 'fail'; this`,
     },
@@ -1221,6 +1484,28 @@ describe("bundler", () => {
     },
     run: true,
   });
+  itBundled("extra/NestedVarHoisting", {
+    files: {
+      "in.js": `console.log(Object.values(require('./foo')).join())`,
+      "foo.js": `
+        var a = 'a'
+        for (var b = 'b'; 0; ) ;
+        if (a) { var c = 'c' }
+        if (a) var d = 'd'
+        if (!a) {} else var e = 'e'
+        var x = 1
+        while (x--) var f = 'f'
+        do var g = 'g'; while (0);
+        for (; x++; ) var h = 'h'
+        for (var y in 'y') var i = 'i'
+        for (var j; !j; ) j = 'j'
+        if (a) if (b) var [k] = 'k'
+        if (a) var l; l = 'l'
+        export { a, b, c, d, e, f, g, h, i, j, k, l }
+      `,
+    },
+    run: { stdout: "a,b,c,d,e,f,g,h,i,j,k,l" },
+  });
   itBundled(`extra/ForLoopInitializerHoisting2`, {
     files: {
       "in.js": `
@@ -1232,6 +1517,18 @@ describe("bundler", () => {
       `,
     },
     run: true,
+  });
+  itBundled("extra/VarInitializerStaysInOrder", {
+    files: {
+      "in.js": `console.log(JSON.stringify(require('./foo').seen))`,
+      "foo.js": `
+        export var seen = []
+        seen.push(read); var read = 1
+        assigned = 0; var assigned = 2; seen.push(assigned)
+        var twice = 3; seen.push(twice); var twice = 4; seen.push(twice)
+      `,
+    },
+    run: { stdout: "[null,2,3,4]" },
   });
   itBundled(`extra/ForLoopInitializerHoisting3`, {
     files: {
@@ -1637,7 +1934,6 @@ describe("bundler", () => {
     run: true,
   });
   itBundled(`extra/FunctionHoistingKeepNames1`, {
-    todo: true, // keepNames requires Object.defineProperty implementation
     files: {
       "in.js": `
       var f
@@ -1649,7 +1945,6 @@ describe("bundler", () => {
     run: true,
   });
   itBundled(`extra/FunctionHoistingKeepNames2`, {
-    todo: true, // keepNames requires Object.defineProperty implementation
     files: {
       "in.js": `
       var f

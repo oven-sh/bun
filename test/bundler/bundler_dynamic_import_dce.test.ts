@@ -641,14 +641,13 @@ describe("bundler", () => {
       run: { file: "/out/entry.js", stdout: "bare ns,A\ncopy ns,A\ntest A\ntypeOf object,A\nreq ns,A" },
       onAfterBundle(api) {
         // A read the linker can bind still reads the export directly.
-        if (name === "") api.expectFile("/out/entry.js").toContain("? a : 0");
+        if (name === "") api.expectFile("/out/entry.js").toContain('? "A" : 0');
       },
     });
   }
 
   // The minifier substitutes a single-use `const x = cond ? (await import()).a() : b`
-  // into its use and re-visits it; the re-visit must not mint a second,
-  // untracked record for the same import().
+  // into its use. That must not mint a second, untracked record for the same import().
   itBundled("dynamic_import_dce/MinifyRevisitDoesNotDuplicateRecord", {
     files: {
       "/entry.ts": /* ts */ `
@@ -1511,7 +1510,7 @@ describe("bundler", () => {
     files: {
       "/entry.ts": /* ts */ `
         export function tool() {
-          const { [String("c")]: c, ...rest } = require("./b.ts");
+          const { [String(["c"])]: c, ...rest } = require("./b.ts");
           return c + JSON.stringify(Object.keys(rest).sort());
         }
         console.log(tool());
@@ -3833,7 +3832,7 @@ describe("bundler", () => {
     },
     stdout: "before\nt start\nt end\ngot u late\nthen late",
     output(out) {
-      expect(out).toContain("await init_t().then(() => ({}))");
+      expect(out).toContain("await (init_t() || Promise.resolve().then(init_t)).then(() => ({}))");
     },
   });
 
@@ -3915,12 +3914,12 @@ describe("bundler", () => {
         export { hoisted as renamed };
         export function fn() { return "fn"; }
         take();
-        export var init = String("late");
+        export var init = String(["late"]);
         var redeclared = String(2);
         for (var forOf of ["of"]) {}
         for (var forIn in { in: 1 }) {}
-        var later = String("late");
-        var hoisted = String("late");
+        var later = String(["late"]);
+        var hoisted = String(["late"]);
         take();
         console.log(read());
         export const d = "DROPPED";
@@ -3968,7 +3967,7 @@ describe("bundler", () => {
       `,
       "/b.js": /* js */ `
         import { w } from "./c.js";
-        export var v = String("V") + w();
+        export var v = String(["V"]) + w();
         export const d = "DROPPED";
       `,
       "/c.js": /* js */ `
@@ -3993,7 +3992,7 @@ describe("bundler", () => {
       `,
       "/b.js": /* js */ `
         import { read } from "./a.js";
-        export var v = String("V");
+        export var v = String(["V"]);
         console.log(read());
         export const d = "DROPPED";
       `,
@@ -4026,7 +4025,7 @@ describe("bundler", () => {
         export { v } from "./c.js";
         export const d = "DROPPED";
       `,
-      "/c.js": `export var v = String("C");`,
+      "/c.js": `export var v = String(["C"]);`,
       "/d.js": /* js */ `
         import { take } from "./a.js";
         take();
@@ -4047,7 +4046,7 @@ describe("bundler", () => {
           get = () => v;
         }
         take();
-        export var v = String("V");
+        export var v = String(["V"]);
         console.log(get());
         export const d = "DROPPED";
       `,
@@ -4452,7 +4451,7 @@ describe("bundler", () => {
       "/b.js": /* js */ `
         import { fire } from "./registry.js";
         fire();
-        export var v = String("V");
+        export var v = String(["V"]);
         export const d = "DROPPED";
       `,
     },
@@ -4472,7 +4471,7 @@ describe("bundler", () => {
       "/b.js": /* js */ `
         import { early, late } from "./a.js";
         early();
-        export let v = String("V");
+        export let v = String(["V"]);
         export const d = "DROPPED";
         console.log(late());
       `,
@@ -4507,10 +4506,10 @@ describe("bundler", () => {
       "/b.js": /* js */ `
         import { fire } from "./registry.js";
         fire();
-        export var a = String("a");
-        export let b = String("b");
-        export const c = String("c");
-        export class d { static x = String("d") }
+        export var a = String(["a"]);
+        export let b = String(["b"]);
+        export const c = String(["c"]);
+        export class d { static x = String(["d"]) }
         export function f() {}
         export const dropped = "DROPPED";
       `,
@@ -4573,7 +4572,7 @@ describe("bundler", () => {
       "/b.js": /* js */ `
         import { fire } from "./registry.js";
         fire();
-        export var v = String("V");
+        export var v = String(["V"]);
         export const d = "DROPPED";
       `,
     },

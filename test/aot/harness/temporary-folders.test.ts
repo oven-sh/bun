@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test";
-import { bunEnv, bunExe, isWindows, nodeExeAtLeast, tempDir, unprivilegedSpawnOptions } from "harness";
+import { bunEnv, bunExe, isMacOS, isWindows, nodeExeAtLeast, tempDir, unprivilegedSpawnOptions } from "harness";
 import { appendFileSync, chmodSync, existsSync, readdirSync, symlinkSync, utimesSync } from "node:fs";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 
 const program = (end: string) => `
   import { mkdtempSync, writeFileSync } from "node:fs";
@@ -171,7 +171,57 @@ test.concurrent.skipIf(isWindows)(
   },
 );
 
-// The next two tests are not concurrent: for a child that is not root, unprivilegedSpawnOptions() opens the directories above
+const node = nodeExeAtLeast("24.2.0");
+
+test.concurrent.skipIf(isWindows || !node)(
+  "the runner of the tests, asked to stop, removes the folder of the file under way",
+  async () => {
+    // The file never runs: this text runs before it in the process that the runner starts for it, and ends with the runner or
+    // with the folder that the runner gave it.
+    using dir = tempDir("temporary-folders-runner", {
+      "waits.ts": `
+        import { existsSync } from "node:fs";
+        const runner = process.ppid;
+        console.log("waits in " + process.env.TMPDIR);
+        setInterval(() => (process.ppid === runner && existsSync(process.env.TMPDIR)) || process.exit(0), 100);
+        await new Promise(() => {});
+      `,
+    });
+    await using runner = Bun.spawn({
+      cmd: [
+        node!,
+        join(import.meta.dir, "..", "..", "..", "scripts", "runner.node.ts"),
+        "--quiet",
+        `--exec-path=${bunExe()}`,
+        "--retries=0",
+        "--shard=0",
+        "--max-shards=1",
+        "js/bun/util/sleep.test.ts",
+      ],
+      env: {
+        ...bunEnv,
+        // Off CI the runner asks no agent for anything, and it ends a canceled run with 1.
+        CI: undefined,
+        BUILDKITE: undefined,
+        GITHUB_ACTIONS: undefined,
+        BUN_OPTIONS: `--preload=${join(String(dir), "waits.ts")}`,
+      },
+      stdout: "pipe",
+      stderr: "inherit",
+    });
+    const printed = printedBy(runner.stdout);
+    const [, folder = ""] = /waits in (.*)\n/.exec(await printed.until(text => /waits in .*\n/.test(text))) ?? [];
+    expect(existsSync(join(folder, "node_modules"))).toBe(true);
+    runner.kill("SIGTERM");
+    const [said, exitCode] = await Promise.all([printed.atTheEnd(), runner.exited]);
+
+    expect(said).toContain("Received SIGTERM, exiting...");
+    expect(said).toContain(`Removed 1 temporary folder: ${folder}\n`);
+    expect({ exitCode, folder: existsSync(folder) }).toEqual({ exitCode: 1, folder: false });
+  },
+);
+
+// The next three tests are not concurrent: for a child that is not root, unprivilegedSpawnOptions() opens the directories above
 // the temporary directory of the test, and closes them when the test ends. Root may read every directory, so there the
 // processes of these tests are not root.
 
@@ -243,9 +293,10 @@ test.skipIf(isWindows)(
     const [all, exitCode] = await Promise.all([printed.atTheEnd(), program.exited]);
     const said = all.slice(all.indexOf("ready\n") + "ready\n".length);
 
-    expect({ exitCode, said: JSON.parse(said), folders: [existsSync(gone), existsSync(kept)] }).toEqual({
+    expect({ said: JSON.parse(said), exitCode, folders: [existsSync(gone), existsSync(kept)] }).toEqual({
+      // On macOS rmSync says that the folder above the directory is not empty, as Node.js does there.
+      said: { removed: [gone], left: [[kept, isMacOS ? "ENOTEMPTY" : "EACCES"]] },
       exitCode: 3,
-      said: { removed: [gone], left: [[kept, "EACCES"]] },
       folders: [false, true],
     });
     // The list names the folder that is left, for the next process.
@@ -253,52 +304,21 @@ test.skipIf(isWindows)(
   },
 );
 
-const node = nodeExeAtLeast("24.2.0");
+test.skipIf(isWindows)("a list stays while the directory that its lines name cannot be looked up", async () => {
+  using dir = tempDir("temporary-folders-no-lookup", { "real": {}, "closed": {} });
+  const [real, closed] = [join(String(dir), "real"), join(String(dir), "closed")];
+  symlinkSync(real, join(closed, "link"));
+  using unprivileged = unprivilegedSpawnOptions(String(dir));
+  using _ = { [Symbol.dispose]: () => chmodSync(closed, 0o700) };
 
-test.skipIf(isWindows || !node)(
-  "the runner of the tests, asked to stop, removes the folder of the file under way",
-  async () => {
-    // The file never runs: this text runs before it in the process that the runner starts for it, and ends with the runner or
-    // with the folder that the runner gave it.
-    using dir = tempDir("temporary-folders-runner", {
-      "waits.ts": `
-        import { existsSync } from "node:fs";
-        const runner = process.ppid;
-        console.log("waits in " + process.env.TMPDIR);
-        setInterval(() => (process.ppid === runner && existsSync(process.env.TMPDIR)) || process.exit(0), 100);
-        await new Promise(() => {});
-      `,
-    });
-    await using runner = Bun.spawn({
-      cmd: [
-        node!,
-        join(import.meta.dir, "..", "..", "..", "scripts", "runner.node.ts"),
-        "--quiet",
-        `--exec-path=${bunExe()}`,
-        "--retries=0",
-        "--shard=0",
-        "--max-shards=1",
-        "js/bun/util/sleep.test.ts",
-      ],
-      env: {
-        ...bunEnv,
-        // Off CI the runner asks no agent for anything, and it ends a canceled run with 1.
-        CI: undefined,
-        BUILDKITE: undefined,
-        GITHUB_ACTIONS: undefined,
-        BUN_OPTIONS: `--preload=${join(String(dir), "waits.ts")}`,
-      },
-      stdout: "pipe",
-      stderr: "inherit",
-    });
-    const printed = printedBy(runner.stdout);
-    const [, folder = ""] = /waits in (.*)\n/.exec(await printed.until(text => /waits in .*\n/.test(text))) ?? [];
-    expect(existsSync(join(folder, "node_modules"))).toBe(true);
-    runner.kill("SIGTERM");
-    const [said, exitCode] = await Promise.all([printed.atTheEnd(), runner.exited]);
+  const [listed] = await foldersOfKilledProcess(join(closed, "link"), `own("left")`, 1, unprivileged);
+  const folder = join(real, basename(listed));
+  setListsBackBy20Minutes(real);
+  chmodSync(closed, 0o000);
+  await firstFolderOfAnotherProcess(real, unprivileged);
+  expect({ folder: existsSync(folder), lists: readdirSync(listsIn(real)).length }).toEqual({ folder: true, lists: 1 });
 
-    expect({ exitCode, folder: existsSync(folder) }).toEqual({ exitCode: 1, folder: false });
-    expect(said).toContain("Received SIGTERM, exiting...");
-    expect(said).toContain(`Removed 1 temporary folder: ${folder}\n`);
-  },
-);
+  chmodSync(closed, 0o700);
+  await firstFolderOfAnotherProcess(real, unprivileged);
+  expect({ folder: existsSync(folder), lists: readdirSync(listsIn(real)) }).toEqual({ folder: false, lists: [] });
+});

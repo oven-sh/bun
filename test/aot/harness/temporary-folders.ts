@@ -63,8 +63,10 @@ function removeFoldersOf(list: string, temporary: string): boolean {
       spelling = directory;
       try {
         isTemporary = realpathSync.native(directory) === realpathSync.native(temporary);
-      } catch {
+      } catch (error) {
         isTemporary = false;
+        // A directory that is not there is not this one. Any other error does not tell, and then the list stays.
+        if ((error as NodeJS.ErrnoException).code !== "ENOENT") isNoneLeft = false;
       }
     }
     const name = basename(line);

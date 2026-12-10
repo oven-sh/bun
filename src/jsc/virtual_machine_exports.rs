@@ -240,9 +240,5 @@ pub fn remove_source_provider_source_map(
 
 pub(crate) fn set_synthetic_allocation_limit_for_testing(limit: f64) -> usize {
     let limit: usize = usize::try_from((limit as i64).max(1024 * 1024)).expect("int cast");
-    let prev = crate::virtual_machine::SYNTHETIC_ALLOCATION_LIMIT
-        .swap(limit, core::sync::atomic::Ordering::Relaxed);
-    crate::virtual_machine::STRING_ALLOCATION_LIMIT
-        .store(limit, core::sync::atomic::Ordering::Relaxed);
-    prev
+    crate::virtual_machine::set_synthetic_allocation_limit(limit)
 }

@@ -50,6 +50,7 @@
 #include "ModuleGraph.h"
 #include <JavaScriptCore/JSPromise.h>
 #include "PathInlines.h"
+#include "BunString.h"
 #include "wtf/text/StringView.h"
 
 #include "isBuiltinModule.h"
@@ -90,7 +91,13 @@ ImportMetaObject* ImportMetaObject::create(JSC::JSGlobalObject* globalObject, co
 ImportMetaObject* ImportMetaObject::create(JSC::JSGlobalObject* globalObject, JSValue specifierOrURL)
 {
     if (WebCore::DOMURL* url = WebCoreCast<WebCore::JSDOMURL, WebCore::DOMURL>(JSValue::encode(specifierOrURL))) {
-        return create(globalObject, url->href().string());
+        auto* href = url->href();
+        if (!href) [[unlikely]] {
+            auto scope = DECLARE_THROW_SCOPE(globalObject->vm());
+            throwOutOfMemoryError(globalObject, scope);
+            return create(globalObject, url->urlIgnoringSearchParams().string());
+        }
+        return create(globalObject, href->string());
     }
 
     WTF::String specifier = specifierOrURL.toWTFString(globalObject);
@@ -101,15 +108,16 @@ ImportMetaObject* ImportMetaObject::create(JSC::JSGlobalObject* globalObject, JS
 ImportMetaObject* ImportMetaObject::createFromSpecifier(JSC::JSGlobalObject* globalObject, const String& specifier)
 {
     auto index = specifier.find('?');
-    URL url;
-    if (index != notFound) {
-        StringView view = specifier;
-        url = URL::fileURLWithFileSystemPath(view.substring(0, index));
-        url.setQuery(view.substring(index + 1));
-    } else {
-        url = URL::fileURLWithFileSystemPath(specifier);
+    StringView view = specifier;
+    auto url = Bun::fileURLFromPath(index != notFound ? view.left(index) : view);
+    // The URL does not fit in a String. A module whose name has no file: URL does not load, so this is a query that is
+    // too long, or the filename that Module.prototype._compile() was given.
+    if (!url || (index != notFound && !url->setQuery(view.substring(index + 1)))) [[unlikely]] {
+        auto scope = DECLARE_THROW_SCOPE(globalObject->vm());
+        throwOutOfMemoryError(globalObject, scope);
+        return create(globalObject, specifier);
     }
-    return create(globalObject, url.string());
+    return create(globalObject, url->string());
 }
 
 extern "C" JSC::EncodedJSValue functionImportMeta__resolveSync(JSC::JSGlobalObject* lexicalGlobalObject, JSC::CallFrame* callFrame)
@@ -538,13 +546,30 @@ JSC_DEFINE_HOST_FUNCTION(functionImportMeta__resolve,
         }
 
         if (!isAnswered) {
-            auto fromURL = fromWTFString.startsWith("file://"_s) ? WTF::URL(fromWTFString) : WTF::URL::fileURLWithFileSystemPath(fromWTFString);
-            if (!fromURL.isValid()) {
+            // `fits` is false for a URL that does not fit in a String.
+            WTF::URL fromURL;
+            bool fits = true;
+            if (fromWTFString.startsWith("file://"_s)) {
+                fromURL = WTF::URL { fromWTFString };
+                fits = fromURL.isValid() || !fromURL.isTooLong();
+            } else if (auto fileURL = Bun::fileURLFromPath(fromWTFString))
+                fromURL = WTF::move(*fileURL);
+            else
+                fits = false;
+            if (fits && !fromURL.isValid()) {
                 JSC::throwTypeError(globalObject, scope, "`parent` is not a valid Filepath / URL"_s);
                 RELEASE_AND_RETURN(scope, JSC::JSValue::encode(JSC::JSValue {}));
             }
 
-            WTF::URL url(fromURL, specifier);
+            WTF::URL url;
+            if (fits) {
+                url = WTF::URL { fromURL, specifier };
+                fits = url.isValid() || !url.isTooLong();
+            }
+            if (!fits) [[unlikely]] {
+                throwOutOfMemoryError(globalObject, scope);
+                return {};
+            }
             RELEASE_AND_RETURN(scope, JSValue::encode(jsString(vm, url.string())));
         }
     } else {
@@ -567,9 +592,17 @@ JSC_DEFINE_HOST_FUNCTION(functionImportMeta__resolve,
     auto queryString = query.transferToWTFString();
     if (isAbsolutePath(resultString)) {
         // file path -> url
-        resultString = WTF::URL::fileURLWithFileSystemPath(resultString).string();
+        auto fileURL = Bun::fileURLFromPath(resultString);
+        resultString = fileURL ? fileURL->string() : String();
     }
-    RELEASE_AND_RETURN(scope, JSValue::encode(jsString(vm, queryString.isEmpty() ? resultString : makeString(resultString, queryString))));
+    if (!queryString.isEmpty() && !resultString.isNull())
+        resultString = tryMakeString(resultString, queryString);
+    // The null string: the URL does not fit in a String.
+    if (resultString.isNull()) [[unlikely]] {
+        throwOutOfMemoryError(globalObject, scope);
+        return {};
+    }
+    RELEASE_AND_RETURN(scope, JSValue::encode(jsString(vm, resultString)));
 }
 
 JSC_DEFINE_CUSTOM_GETTER(jsImportMetaObjectGetter_url, (JSGlobalObject * globalObject, JSC::EncodedJSValue thisValue, PropertyName propertyName))
@@ -695,10 +728,15 @@ JSC_DEFINE_CUSTOM_GETTER(jsImportMetaObjectGetter_main, (JSGlobalObject * lexica
     if (!isMain && Bun::hasCompiledModules() && bunMain.isString()) [[unlikely]] {
         auto name = asString(bunMain)->value(globalObject);
         RETURN_IF_EXCEPTION(scope, {});
-        isMain = URL::fileURLWithFileSystemPath(name.data).string() == thisObject->url;
+        // A path whose file: URL does not fit in a String is the path of no module.
+        auto isURLOf = [&](const String& path) {
+            auto fileURL = Bun::fileURLFromPath(path);
+            return fileURL && fileURL->string() == thisObject->url;
+        };
+        isMain = isURLOf(name.data);
         // `Bun.main = require.resolve("./other.cjs")` stores where the file lay when the program was built.
         if (String known = isMain ? String() : Bun::pathInExecutable(name.data); !known.isNull())
-            isMain = URL::fileURLWithFileSystemPath(known).string() == thisObject->url;
+            isMain = isURLOf(known);
     }
 
     return JSValue::encode(jsBoolean(isMain));
@@ -800,7 +838,8 @@ void ImportMetaObject::finishCreation(VM& vm)
         auto scope = DECLARE_THROW_SCOPE(init.vm);
         ImportMetaObject* meta = uncheckedDowncast<ImportMetaObject>(init.owner);
 
-        WTF::URL url = isAbsolutePath(meta->url) ? WTF::URL::fileURLWithFileSystemPath(meta->url) : WTF::URL(meta->url);
+        // A path whose file: URL does not fit in a String stays as it is, like a string that is no URL.
+        WTF::URL url = isAbsolutePath(meta->url) ? Bun::fileURLFromPath(meta->url).value_or(WTF::URL()) : WTF::URL(meta->url);
         WTF::String path;
 
         if (url.isValid()) {

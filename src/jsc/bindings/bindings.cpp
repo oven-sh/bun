@@ -2126,7 +2126,13 @@ static std::optional<bool> specialObjectsDequalSlow(const DeepEqualsMode& mode, 
                 // But you could have added additional properties onto the
                 // url object itself, so we must check those as well
                 // But it's definitely not equal if the href() is not the same
-                if (url1->wrapped().href() != url2->wrapped().href()) {
+                auto* href1 = url1->wrapped().href();
+                auto* href2 = url2->wrapped().href();
+                if (!href1 || !href2) [[unlikely]] {
+                    throwOutOfMemoryError(globalObject, scope);
+                    return false;
+                }
+                if (*href1 != *href2) {
                     return false;
                 }
 
@@ -3134,7 +3140,7 @@ WebCore::DOMURL* WebCore__DOMURL__cast_(JSC::EncodedJSValue JSValue0, JSC::VM* v
 
 BunString WebCore__DOMURL__fileSystemPath(WebCore::DOMURL* arg0, int* errorCode)
 {
-    const WTF::URL& url = arg0->href();
+    const WTF::URL& url = arg0->urlIgnoringSearchParams();
     if (url.protocolIsFile()) {
 #if !OS(WINDOWS)
         if (!url.host().isEmpty()) {

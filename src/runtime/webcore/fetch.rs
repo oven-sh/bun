@@ -257,16 +257,18 @@ fn file_url_unreadable_error(file_blob: &Blob, global_this: &JSGlobalObject) -> 
 pub(crate) fn preconnect(cx: &mut JsScope<'_>, url: &BunString) -> JsResult<()> {
     let global_object = cx.global();
 
-    let url_str = bun_url::href_from_string(url);
-
-    if url_str.tag() == BunStringTag::Dead {
-        return Err(global_object
-            .err(
-                jsc::ErrorCode::INVALID_ARG_TYPE,
-                format_args!("Invalid URL"),
-            )
-            .throw());
-    }
+    let url_str = match bun_url::try_href_from_string(url) {
+        Ok(Some(href)) => href,
+        Ok(None) => {
+            return Err(global_object
+                .err(
+                    jsc::ErrorCode::INVALID_ARG_TYPE,
+                    format_args!("Invalid URL"),
+                )
+                .throw());
+        }
+        Err(bun_url::whatwg::TooLong) => return Err(global_object.throw_out_of_memory()),
+    };
 
     if url_str.is_empty() {
         return Err(global_object
@@ -494,14 +496,20 @@ fn fetch_impl(
     }
 
     // A fetch never uses the fragment, and `Response.url` excludes it.
-    let href = bun_url::href_from_string_without_fragment(&url_str);
-    if href.tag() == BunStringTag::Dead {
-        let err = ctx.to_type_error(
-            jsc::ErrorCode::INVALID_URL,
-            format_args!("fetch() URL is invalid"),
-        );
-        return Ok(JSPromise::rejected_promise(global_this, err).to_js());
-    }
+    let href = match bun_url::try_href_from_string_without_fragment(&url_str) {
+        Ok(Some(href)) => href,
+        Ok(None) => {
+            let err = ctx.to_type_error(
+                jsc::ErrorCode::INVALID_URL,
+                format_args!("fetch() URL is invalid"),
+            );
+            return Ok(JSPromise::rejected_promise(global_this, err).to_js());
+        }
+        Err(bun_url::whatwg::TooLong) => {
+            let err = global_this.create_out_of_memory_error();
+            return Ok(JSPromise::rejected_promise(global_this, err).to_js());
+        }
+    };
 
     if href.starts_with_ascii(b"data:") {
         return data_url_response(href, global_this);
@@ -1024,7 +1032,14 @@ fn fetch_impl(
             file_path.add_current_drive();
             let temp_file_path: &[u8] = &file_path;
 
-            url_string = bun_url::file_url_from_string(&StringView::borrow_utf8(temp_file_path));
+            url_string =
+                match bun_url::file_url_from_string(&StringView::borrow_utf8(temp_file_path)) {
+                    Ok(url) => url,
+                    Err(bun_url::whatwg::TooLong) => {
+                        let err = global_this.create_out_of_memory_error();
+                        return Ok(JSPromise::rejected_promise(global_this, err).to_js());
+                    }
+                };
 
             // `find_or_create_file_from_path` is typed against the
             // `crate::webcore::node_types` stub (until it's swapped to a

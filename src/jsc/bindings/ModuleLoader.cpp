@@ -642,10 +642,14 @@ extern "C" void Bun__onFulfillAsyncModule(
         }
     } else {
         auto provider = Zig::SourceProvider::create(globalObject, res->result.value);
-        if (Bun::IsolatedModuleCache::canUse(vm, globalObject->bunVM())) {
-            Bun::IsolatedModuleCache::insertIfAbsent(vm, specifier->toWTFString(BunString::ZeroCopy), provider.get());
+        if (!provider) [[unlikely]] {
+            promise->rejectWithCaughtException(vm, scope);
+            return;
         }
-        promise->fulfill(vm, JSC::JSSourceCode::create(vm, JSC::SourceCode(WTF::move(provider))));
+        if (Bun::IsolatedModuleCache::canUse(vm, globalObject->bunVM())) {
+            Bun::IsolatedModuleCache::insertIfAbsent(vm, specifier->toWTFString(BunString::ZeroCopy), *provider);
+        }
+        promise->fulfill(vm, JSC::JSSourceCode::create(vm, JSC::SourceCode(provider.releaseNonNull())));
         scope.assertNoExceptionExceptTermination();
     }
 }
@@ -792,14 +796,17 @@ void evaluateCommonJSCustomExtension(
 }
 
 // JSCommonJSModule::evaluate(ResolvedSource&) would cache plugin contents as the file's own source, so make and cache the provider here.
+// Null with no exception if the caller makes the provider.
 static RefPtr<JSC::SourceProvider> commonJSProviderOfPluginContents(Zig::GlobalObject* globalObject, const String& key, const BunString* typeAttribute, const CodeString* pluginContents, ResolvedSource& source)
 {
     if (!pluginContents || globalObject->hasOverriddenModuleWrapper)
         return nullptr;
     auto provider = Zig::SourceProvider::create(globalObject, source, JSC::SourceProviderSourceType::Program);
+    if (!provider) [[unlikely]]
+        return nullptr;
     if (Bun::IsolatedModuleCache::canUse(globalObject->vm(), globalObject->bunVM(), typeAttribute))
-        Bun::IsolatedModuleCache::insert(globalObject->vm(), key, provider.get(), pluginContents);
-    return RefPtr<JSC::SourceProvider>(WTF::move(provider));
+        Bun::IsolatedModuleCache::insert(globalObject->vm(), key, *provider, pluginContents);
+    return provider;
 }
 
 static JSValue requireFromIsolatedModuleCache(Zig::GlobalObject* globalObject, JSC::JSModuleLoader* loader, JSCommonJSModule* target, const String& key, const BunString* typeAttribute, const CodeString* pluginContents)
@@ -1010,7 +1017,7 @@ JSValue fetchCommonJSModuleNonBuiltin(
             target->evaluateWithPotentiallyOverriddenCompile(globalObject, specifierWtfString, specifierValue, res->result.value);
         } else if (auto provider = commonJSProviderOfPluginContents(globalObject, specifierWtfString, typeAttribute, pluginContents, res->result.value)) {
             target->evaluate(globalObject, provider.releaseNonNull(), res->result.value.tag == ResolvedSourceTagPackageJSONTypeModule);
-        } else {
+        } else if (!scope.exception()) [[likely]] {
             target->evaluate(globalObject, specifierWtfString, res->result.value);
         }
         RETURN_IF_EXCEPTION(scope, {});
@@ -1079,9 +1086,10 @@ JSValue fetchCommonJSModuleNonBuiltin(
         RELEASE_AND_RETURN(scope, jsNumber(-1));
     }
 
-    auto&& provider = Zig::SourceProvider::create(globalObject, res->result.value);
+    auto provider = Zig::SourceProvider::create(globalObject, res->result.value);
+    RETURN_IF_EXCEPTION(scope, {});
     if (Bun::IsolatedModuleCache::canUse(vm, bunVM, typeAttribute))
-        Bun::IsolatedModuleCache::insertIfAbsent(vm, specifierWtfString, provider.get(), pluginContents);
+        Bun::IsolatedModuleCache::insertIfAbsent(vm, specifierWtfString, *provider, pluginContents);
     // provideFetch() now drives the C++ loader pipeline (parse -> module record)
     // via internal microtasks. We're about to hand this entry to require(esm)'s
     // synchronous load path, so run those reactions through the loader's
@@ -1091,7 +1099,7 @@ JSValue fetchCommonJSModuleNonBuiltin(
         JSC::VM::SynchronousModuleQueue queue;
         queue.prev = vm.m_synchronousModuleQueue;
         vm.m_synchronousModuleQueue = &queue;
-        loader->provideFetch(globalObject, JSC::Identifier::fromString(vm, specifierWtfString), JSC::ScriptFetchParameters::Type::JavaScript, JSC::SourceCode(provider));
+        loader->provideFetch(globalObject, JSC::Identifier::fromString(vm, specifierWtfString), JSC::ScriptFetchParameters::Type::JavaScript, JSC::SourceCode(provider.releaseNonNull()));
         if (!scope.exception()) JSC::JSModuleLoader::drainSynchronousModuleQueue(globalObject);
         vm.m_synchronousModuleQueue = queue.prev;
     }
@@ -1315,10 +1323,12 @@ static JSValue fetchESMSourceCode(
         auto tag = res->result.value.tag;
         switch (tag) {
         case SyntheticModuleType::ESM: {
-            auto&& provider = Zig::SourceProvider::create(globalObject, res->result.value, JSC::SourceProviderSourceType::Module, true);
+            auto provider = Zig::SourceProvider::create(globalObject, res->result.value, JSC::SourceProviderSourceType::Module, true);
+            if (!provider) [[unlikely]]
+                RELEASE_AND_RETURN(scope, rejectOrResolve({}));
             if (useIsolationCacheForBuiltin)
-                Bun::IsolatedModuleCache::insert(vm, moduleKey, provider.get());
-            RELEASE_AND_RETURN(scope, rejectOrResolve(JSSourceCode::create(vm, JSC::SourceCode(provider))));
+                Bun::IsolatedModuleCache::insert(vm, moduleKey, *provider);
+            RELEASE_AND_RETURN(scope, rejectOrResolve(JSSourceCode::create(vm, JSC::SourceCode(provider.releaseNonNull()))));
         }
 
 #define CASE(str, name)                                                                                                                                                                                         \
@@ -1353,10 +1363,12 @@ static JSValue fetchESMSourceCode(
                 auto source = JSC::SourceCode(JSC::SyntheticSourceProvider::createWithLazyExports(generateInternalModuleSourceCode(globalObject, static_cast<InternalModuleRegistry::Field>(tag & mask)), JSC::SourceOrigin(URL(makeString("builtins://"_s, moduleKey))), moduleKey));
                 RELEASE_AND_RETURN(scope, rejectOrResolve(JSSourceCode::create(vm, WTF::move(source))));
             } else {
-                auto&& provider = Zig::SourceProvider::create(globalObject, res->result.value, JSC::SourceProviderSourceType::Module, true);
+                auto provider = Zig::SourceProvider::create(globalObject, res->result.value, JSC::SourceProviderSourceType::Module, true);
+                if (!provider) [[unlikely]]
+                    RELEASE_AND_RETURN(scope, rejectOrResolve({}));
                 if (useIsolationCacheForBuiltin)
-                    Bun::IsolatedModuleCache::insert(vm, moduleKey, provider.get());
-                RELEASE_AND_RETURN(scope, rejectOrResolve(JSC::JSSourceCode::create(vm, JSC::SourceCode(provider))));
+                    Bun::IsolatedModuleCache::insert(vm, moduleKey, *provider);
+                RELEASE_AND_RETURN(scope, rejectOrResolve(JSC::JSSourceCode::create(vm, JSC::SourceCode(provider.releaseNonNull()))));
             }
         }
         }
@@ -1417,9 +1429,11 @@ static JSValue fetchESMSourceCode(
 
     if (res->success && res->result.value.isCommonJSModule) {
         auto provider = commonJSProviderOfPluginContents(globalObject, specifier->toWTFString(BunString::ZeroCopy), typeAttribute, pluginContents, res->result.value);
-        auto created = provider
-            ? Bun::createCommonJSModule(globalObject, graph, specifierJS, provider.releaseNonNull(), res->result.value.tag == ResolvedSourceTagPackageJSONTypeModule)
-            : Bun::createCommonJSModule(globalObject, graph, specifierJS, res->result.value);
+        std::optional<JSC::SourceCode> created;
+        if (provider)
+            created = Bun::createCommonJSModule(globalObject, graph, specifierJS, provider.releaseNonNull(), res->result.value.tag == ResolvedSourceTagPackageJSONTypeModule);
+        else if (!scope.exception()) [[likely]]
+            created = Bun::createCommonJSModule(globalObject, graph, specifierJS, res->result.value);
         EXCEPTION_ASSERT(created.has_value() == !scope.exception());
         if (created.has_value()) {
             RELEASE_AND_RETURN(scope, rejectOrResolve(JSSourceCode::create(vm, WTF::move(created.value()))));
@@ -1490,10 +1504,12 @@ static JSValue fetchESMSourceCode(
     }
 
     auto provider = Zig::SourceProvider::create(globalObject, res->result.value);
+    if (!provider) [[unlikely]]
+        RELEASE_AND_RETURN(scope, rejectOrResolve({}));
     if (useIsolationCache) {
-        Bun::IsolatedModuleCache::insert(vm, specifier->toWTFString(BunString::ZeroCopy), provider.get(), pluginContents);
+        Bun::IsolatedModuleCache::insert(vm, specifier->toWTFString(BunString::ZeroCopy), *provider, pluginContents);
     }
-    RELEASE_AND_RETURN(scope, rejectOrResolve(JSC::JSSourceCode::create(vm, JSC::SourceCode(WTF::move(provider)))));
+    RELEASE_AND_RETURN(scope, rejectOrResolve(JSC::JSSourceCode::create(vm, JSC::SourceCode(provider.releaseNonNull()))));
 }
 
 JSValue fetchESMSourceCodeSync(

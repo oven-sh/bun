@@ -1020,13 +1020,16 @@ impl Request {
                 "Failed to construct 'Request': url is required."
             )));
         }
-        let href = bun_url::href_from_string(&url);
-        if href.is_empty() {
-            let err = global.err_invalid_url(format_args!(
-                "Failed to construct 'Request': Invalid URL \"{url}\""
-            ));
-            return Err(global.throw_value(err));
-        }
+        let href = match bun_url::try_href_from_string(&url) {
+            Ok(Some(href)) => href,
+            Ok(None) => {
+                let err = global.err_invalid_url(format_args!(
+                    "Failed to construct 'Request': Invalid URL \"{url}\""
+                ));
+                return Err(global.throw_value(err));
+            }
+            Err(bun_url::whatwg::TooLong) => return Err(global.throw_out_of_memory()),
+        };
 
         let body = body.unwrap_or(BodyValue::Null);
         let mut headers = headers.flatten();

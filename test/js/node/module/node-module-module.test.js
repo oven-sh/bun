@@ -1276,6 +1276,58 @@ console.log("survived", require("./late.js"));`,
     expect(dn).toBe(path.dirname(filename));
   });
 
+  // A URL that is too long for a string (2 ** 31 - 1 characters) aborted the process. The limit of a string is 1 MiB
+  // of characters here, which is also the most that the URL parser writes then: three for each "{" of a path, and six
+  // for each U+00E9.
+  test("a filename or a URL that is too long for a file: URL", async () => {
+    using dir = tempDir("module-filename-without-url", {
+      // import() of code that has no filename looks in the working directory.
+      "dep.mjs": "console.log('the module of the working directory ran');",
+      "main.cjs": `
+        const { Module, createRequire } = require("node:module");
+        const filename = "/a-filename/" + Buffer.alloc(400_000, "{").toString() + "/main.js";
+        const compiled = new Module("/a-module");
+        compiled._compile(
+          "module.exports = {" +
+            " filename: __filename.length," +
+            " stack: new Error().stack.includes('(' + __filename + ':1:')," +
+            " imported: import('./dep.mjs').then(() => 'imported', error => error.name + ': ' + error.message) };",
+          filename,
+        );
+        let createRequireCode;
+        try {
+          createRequire("file:///" + Buffer.alloc(200_000, 0xe9).toString("latin1") + "/main.js");
+        } catch (error) {
+          createRequireCode = error.code;
+        }
+        compiled.exports.imported.then(imported =>
+          console.log(JSON.stringify({ ...compiled.exports, imported, createRequire: createRequireCode })),
+        );
+      `,
+    });
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), "main.cjs"],
+      env: { ...bunEnv, BUN_FEATURE_FLAG_SYNTHETIC_MEMORY_LIMIT: String(1024 * 1024) },
+      cwd: String(dir),
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    expect({ stdout, stderr, exitCode }).toEqual({
+      // As in Node.js, Module.prototype._compile() runs the code, its import() rejects, and createRequire() throws
+      // what it throws for a string that is no file: URL.
+      stdout:
+        JSON.stringify({
+          filename: 400_020,
+          stack: true,
+          imported: "RangeError: Out of memory",
+          createRequire: "ERR_INVALID_ARG_VALUE",
+        }) + "\n",
+      stderr: "",
+      exitCode: 0,
+    });
+  });
+
   test("Module._extensions", () => {
     expect(".js" in Module._extensions).toBeTrue();
     expect(".json" in Module._extensions).toBeTrue();

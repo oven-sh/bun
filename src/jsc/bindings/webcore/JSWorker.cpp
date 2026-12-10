@@ -107,8 +107,13 @@ template<> __attribute__((minsize)) JSC::EncodedJSValue JSC_HOST_CALL_ATTRIBUTES
         return throwConstructorScriptExecutionContextUnavailableError(*lexicalGlobalObject, throwScope, "Worker"_s);
     EnsureStillAliveScope argument0 = callFrame->uncheckedArgument(0);
     String scriptUrl;
-    if (auto* domUrl = dynamicDowncast<JSDOMURL>(argument0.value()); domUrl && domUrl->wrapped().href().isValid()) {
-        scriptUrl = domUrl->wrapped().href().string();
+    if (auto* domUrl = dynamicDowncast<JSDOMURL>(argument0.value())) {
+        auto* url = domUrl->wrapped().href();
+        if (!url) [[unlikely]] {
+            throwOutOfMemoryError(lexicalGlobalObject, throwScope);
+            return {};
+        }
+        scriptUrl = url->string();
     } else if (argument0.value().isString()) {
         scriptUrl = argument0.value().getString(lexicalGlobalObject);
     } else {

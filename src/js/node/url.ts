@@ -1171,6 +1171,20 @@ function encodePosixPathChar(ch: string) {
   return encodePathCharsMap[ch];
 }
 
+// A URL that is too long for a string. `new URL()` and Bun.fileURLToPath() throw a RangeError for it, and each other
+// error that they throw has a code. Node.js throws this error.
+function stringTooLong() {
+  return $ERR_STRING_TOO_LONG("Cannot create a string longer than 2147483647 characters");
+}
+
+function parseURL(input: string) {
+  try {
+    return new URL(input);
+  } catch (e: any) {
+    throw e?.code === undefined ? stringTooLong() : e;
+  }
+}
+
 // Equivalent of node's bindingUrl.pathToFileURL (src/node_url.cc).
 function createFileURL(filepath: string, windows: boolean, hostname?: string) {
   let outURL: URL;
@@ -1178,16 +1192,16 @@ function createFileURL(filepath: string, windows: boolean, hostname?: string) {
     outURL = new URL(
       "file://" + filepath.replace(encodePathCharsRe, windows ? encodeWindowsPathChar : encodePosixPathChar),
     );
-  } catch {
-    throw $ERR_INVALID_URL(filepath);
+  } catch (e: any) {
+    throw e?.code === "ERR_INVALID_URL" ? $ERR_INVALID_URL(filepath) : stringTooLong();
   }
   if (hostname !== undefined) {
     // The WHATWG hostname setter is silent on failure; node throws when ada's
     // set_hostname() fails. Probe with the parser, which does throw.
     try {
       new URL("file://" + hostname + "/");
-    } catch {
-      throw $ERR_INVALID_URL(filepath, hostname);
+    } catch (e: any) {
+      throw e?.code === "ERR_INVALID_URL" ? $ERR_INVALID_URL(filepath, hostname) : stringTooLong();
     }
     outURL.hostname = hostname;
   }
@@ -1277,7 +1291,7 @@ function fileURLToPath(url: string | URL, options?: { windows?: boolean }) {
   if ((windows !== undefined && windows !== null) || (typeof url !== "string" && !(url instanceof URL))) {
     let parsed: URL;
     if (typeof url === "string") {
-      parsed = new URL(url);
+      parsed = parseURL(url);
     } else if (isURL(url)) {
       parsed = url;
     } else {
@@ -1295,7 +1309,7 @@ function fileURLToPath(url: string | URL, options?: { windows?: boolean }) {
     if (err?.code === "ERR_INVALID_FILE_URL_PATH") {
       err.input = typeof url === "string" ? new URL(url) : url;
     }
-    throw err;
+    throw err?.code === undefined ? stringTooLong() : err;
   }
 }
 
@@ -1338,7 +1352,7 @@ function hexByteToNumber(byte: number): number {
 function fileURLToPathBuffer(path: unknown, options?: { windows?: boolean }): Buffer {
   const windows = options?.windows;
   if (typeof path === "string") {
-    path = new URL(path);
+    path = parseURL(path);
   } else if (!isURL(path)) {
     throw $ERR_INVALID_ARG_TYPE("path", ["string", "URL"], path);
   }

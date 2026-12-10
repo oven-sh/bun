@@ -3,6 +3,7 @@
 #include "root.h"
 
 #include <optional>
+#include <wtf/URL.h>
 #include <wtf/text/WTFString.h>
 #include <wtf/text/CString.h>
 
@@ -58,5 +59,15 @@ private:
 Ref<WTF::StringImpl> threadShareableCopy(const WTF::StringImpl&);
 Ref<WTF::StringImpl> makeThreadShareable(WTF::StringImpl&);
 WTF::String toCrossThreadShareable(const WTF::String&);
+
+// The file: URL of a path, from WTF::URL::fileURLWithFileSystemPath(). std::nullopt if the URL does not fit in a
+// String. On Windows the URL of a UNC path whose host does not parse is not valid, as WTF gives it.
+inline std::optional<WTF::URL> fileURLFromPath(WTF::StringView path)
+{
+    auto url = WTF::URL::fileURLWithFileSystemPath(path);
+    if (!url.isValid() && url.isTooLong()) [[unlikely]]
+        return std::nullopt;
+    return url;
+}
 
 }

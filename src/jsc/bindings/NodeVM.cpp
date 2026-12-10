@@ -8,6 +8,7 @@
 #include <JavaScriptCore/SourceProvider.h>
 
 #include "BunClientData.h"
+#include "BunString.h"
 #include "NodeVM.h"
 #include "CodeGenerationFromStrings.h"
 #include "NodeVMScript.h"
@@ -355,6 +356,10 @@ JSPromise* importModule(JSGlobalObject* globalObject, JSString* moduleName, RefP
     JSValue dynamicImportCallback = fetcher->dynamicImportCallback();
 
     if (isUseMainContextDefaultLoaderConstant(globalObject, dynamicImportCallback)) {
+        if (fetcher->filenameHasNoURL()) [[unlikely]] {
+            throwOutOfMemoryError(globalObject, scope);
+            return nullptr;
+        }
         auto defer = fetcher->temporarilyUseDefaultLoader();
         Zig::GlobalObject* zigGlobalObject = defaultGlobalObject(globalObject);
         RELEASE_AND_RETURN(scope, zigGlobalObject->moduleLoaderImportModule(zigGlobalObject, zigGlobalObject->moduleLoader(), moduleName, WTF::move(parameters), sourceOrigin, false));
@@ -699,15 +704,27 @@ void decorateParseErrorStack(JSGlobalObject* globalObject, VM& vm, JSObject* err
     writeArrowHeaderStack(vm, errorInstance, url, reportedLine, sourceLineText, caretColumn, stack);
 }
 
-const WTF::URL& sourceOriginURL(JSC::VM& vm, const String& filename)
+SourceOrigin makeSourceOrigin(JSC::VM& vm, const String& filename, NodeVMScriptFetcher& fetcher)
 {
     auto& cache = WebCore::clientData(vm)->nodeVMSourceOriginCache();
     if (cache.url.isNull() || cache.filename != filename) {
-        cache.url = WTF::URL::fileURLWithFileSystemPath(filename);
+        auto url = Bun::fileURLFromPath(filename);
+        if (!url) [[unlikely]] {
+            fetcher.setFilenameHasNoURL();
+            return SourceOrigin { {}, fetcher };
+        }
+        cache.url = WTF::move(*url);
         // A copy: `filename` can be a slice of a large string, and that StringImpl keeps the whole string alive.
         cache.filename = filename.isolatedCopy();
     }
-    return cache.url;
+    return SourceOrigin { cache.url, fetcher };
+}
+
+SourceOrigin sourceOriginWithoutURL(Zig::GlobalObject* globalObject)
+{
+    Ref fetcher = NodeVMScriptFetcher::create(globalObject->vm(), globalObject->m_nodeVMUseMainContextDefaultLoader.get(globalObject), jsUndefined());
+    fetcher->setFilenameHasNoURL();
+    return SourceOrigin { {}, WTF::move(fetcher) };
 }
 
 OrdinalNumber clampOffsetForSource(OrdinalNumber offset, unsigned sourceLength)
@@ -1447,7 +1464,7 @@ JSC_DEFINE_HOST_FUNCTION(vmModuleCompileFunction, (JSGlobalObject * globalObject
     RefPtr fetcher(NodeVMScriptFetcher::create(vm, importer, jsUndefined()));
 
     // Create the source origin
-    SourceOrigin sourceOrigin { sourceOriginURL(vm, options.filename), *fetcher };
+    SourceOrigin sourceOrigin = makeSourceOrigin(vm, options.filename, *fetcher);
 
     // Process contextExtensions if they exist
     JSScope* functionScope = options.parsingContext ? options.parsingContext : globalObject;

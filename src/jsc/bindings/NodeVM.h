@@ -20,6 +20,7 @@ namespace Bun {
 
 class NodeVMGlobalObject;
 class NodeVMContextOptions;
+class NodeVMScriptFetcher;
 class CompileFunctionOptions;
 
 namespace NodeVM {
@@ -37,8 +38,12 @@ bool handleException(JSGlobalObject* globalObject, VM& vm, NakedPtr<JSC::Excepti
 // when no filename was provided; compileFunction has no such default.
 void decorateParseErrorStack(JSGlobalObject* globalObject, VM& vm, JSObject* error, StringView sourceString, const String& url, const JSC::ParserError& parseError, OrdinalNumber lineOffset);
 inline NodeVMOptionNames& optionNames(JSC::VM& vm) { return WebCore::clientData(vm)->nodeVMOptionNames(); }
-// The file: URL that code compiled under `filename` has as its origin.
-const WTF::URL& sourceOriginURL(JSC::VM&, const String& filename);
+// The origin of code compiled under `filename`: the file: URL of `filename`, and `fetcher`. If that URL does not fit
+// in a String, the origin has no URL, and `fetcher` says so.
+JSC::SourceOrigin makeSourceOrigin(JSC::VM&, const String& filename, NodeVMScriptFetcher&);
+// For Module.prototype._compile(): the origin of code whose filename has no file: URL. It imports through the default
+// loader.
+JSC::SourceOrigin sourceOriginWithoutURL(Zig::GlobalObject*);
 // Lowers offset if needed so that offset + 1 + sourceLength fits in an int, JSC's position type.
 OrdinalNumber clampOffsetForSource(OrdinalNumber offset, unsigned sourceLength);
 // JSC adds a provider's start position to derived lines and columns as unsigned numbers, so this clamps at zero.

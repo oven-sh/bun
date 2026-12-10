@@ -1,4 +1,4 @@
-import { describe, expect, test } from "bun:test";
+import { describe, expect, mock, test } from "bun:test";
 import { bunEnv, bunExe, isASAN, isDebug, isWindows, normalizeBunSnapshot, tempDir } from "harness";
 import assert from "node:assert";
 import { totalmem } from "node:os";
@@ -16,6 +16,7 @@ import {
   Script,
   SourceTextModule,
 } from "node:vm";
+import { MiB, withStringLimit } from "../../web/url/string-limit";
 
 function capture(_: any, _1?: any) {}
 
@@ -1639,6 +1640,92 @@ describe("the file: URL origin made from a filename", () => {
     // The string is 128 MB. A Script and its filename are a few hundred bytes.
     expect(JSON.parse(stdout).keptMB).toBeLessThan(64);
     expect(exitCode).toBe(0);
+  });
+
+  // A filename whose file: URL is too long for a string (2 ** 31 - 1 characters) has none. The limit here is 1 MiB
+  // of characters, and the URL parser writes three for each "{" of a path.
+  describe("a filename whose URL is too long for a string", () => {
+    const filename = "/a-filename/" + Buffer.alloc(400_000, "{").toString() + "/main.js";
+    const loader = { filename, importModuleDynamically: constants.USE_MAIN_CONTEXT_DEFAULT_LOADER };
+    const urlWithALongUserName = "http://" + Buffer.alloc(200_000, 0xe9).toString("latin1") + "@a/";
+    const sum = "1 + 1";
+    const outcome = (promise: Promise<unknown>) =>
+      promise.then(
+        () => "imported",
+        error => `${error.name}: ${error.message}`,
+      );
+
+    test("the code compiles and runs, as in Node.js, and its import() through the default loader rejects", async () => {
+      const loaded = { from: "the callback" };
+      const importModuleDynamically = mock(async (specifier: string) => loaded);
+      await withStringLimit(MiB, async () => {
+        expect({
+          script: new Script(sum, { filename }).runInThisContext(),
+          compiledFunction: compileFunction(`return ${sum}`, [], { filename })(),
+          runInThisContext: runInThisContext(sum, { filename }),
+          runInNewContext: runInNewContext(sum, {}, { filename }),
+          // The URL of this filename is the last one that was made. The code below does not get it as its own.
+          shortFilename: runInThisContext("new Error().stack", "a-short-filename.js").includes("a-short-filename.js"),
+          again: runInThisContext(sum, { filename }),
+          stack: runInThisContext("\nnew Error().stack", { filename }).includes(`at ${filename}:2:`),
+          // JavaScriptCore reports the source URL of a frame without its user name. The parser writes six characters
+          // for each U+00E9 of a user name, and a URL that is too long is reported as it is.
+          stackOfADOMException: runInThisContext("(function f() { return AbortSignal.abort().reason; })", {
+            filename: urlWithALongUserName,
+          })().stack.startsWith(`f@${urlWithALongUserName}:1:`),
+          importOfScript: await outcome(new Script("import('./dep.mjs')", loader).runInThisContext()),
+          importOfFunction: await outcome(compileFunction("return import('./dep.mjs')", [], loader)()),
+          // A callback gets the import(), as for any filename.
+          importWithCallback:
+            (await new Script("import('./dep.mjs')", { filename, importModuleDynamically }).runInThisContext()) ===
+            loaded,
+        }).toEqual({
+          script: 2,
+          compiledFunction: 2,
+          runInThisContext: 2,
+          runInNewContext: 2,
+          shortFilename: true,
+          again: 2,
+          stack: true,
+          stackOfADOMException: true,
+          importOfScript: "RangeError: Out of memory",
+          importOfFunction: "RangeError: Out of memory",
+          importWithCallback: true,
+        });
+      });
+      expect(importModuleDynamically.mock.calls.map(([specifier]) => specifier)).toEqual(["./dep.mjs"]);
+    });
+
+    test("import() through the default loader loads nothing", async () => {
+      // The working directory is where an import() of code with no filename looks. It has the module that is asked for.
+      using dir = tempDir("vm-filename-without-url", {
+        "dep.mjs": "console.log('the module of the working directory ran');",
+        "main.mjs": `
+          import { compileFunction, constants, Script } from "node:vm";
+          const filename = "/a-filename/" + Buffer.alloc(400_000, "{").toString() + "/main.js";
+          const loader = { filename, importModuleDynamically: constants.USE_MAIN_CONTEXT_DEFAULT_LOADER };
+          const outcome = promise => promise.then(() => "imported", error => error.name + ": " + error.message);
+          console.log(JSON.stringify({
+            script: await outcome(new Script("import('./dep.mjs')", loader).runInThisContext()),
+            compiledFunction: await outcome(compileFunction("return import('./dep.mjs')", [], loader)()),
+          }));
+        `,
+      });
+      await using proc = Bun.spawn({
+        cmd: [bunExe(), "main.mjs"],
+        env: { ...bunEnv, BUN_FEATURE_FLAG_SYNTHETIC_MEMORY_LIMIT: String(MiB) },
+        cwd: String(dir),
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+      expect({ stdout, stderr, exitCode }).toEqual({
+        stdout:
+          JSON.stringify({ script: "RangeError: Out of memory", compiledFunction: "RangeError: Out of memory" }) + "\n",
+        stderr: "",
+        exitCode: 0,
+      });
+    });
   });
 });
 

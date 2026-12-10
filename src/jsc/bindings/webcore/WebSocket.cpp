@@ -222,8 +222,12 @@ static ExceptionOr<std::optional<ProxyConfig>> setupProxy(const String& proxyUrl
         return { std::nullopt };
 
     URL url { proxyUrl };
-    if (!url.isValid())
+    if (!url.isValid()) {
+        // A URL that does not fit in a String.
+        if (url.isTooLong()) [[unlikely]]
+            return Exception { OutOfMemoryError };
         return Exception { SyntaxError, makeString("Invalid proxy URL: "_s, url.stringCenterEllipsizedToLength()) };
+    }
 
     // Only HTTP CONNECT proxies are supported. Reject socks5://, ftp://, etc. up front
     // instead of silently sending an HTTP CONNECT request to a non-HTTP proxy, matching
@@ -361,13 +365,20 @@ __attribute__((minsize)) ExceptionOr<void> WebSocket::connect(const String& url,
     auto& protocols = options.protocols;
 
     m_url = URL { url };
-    if (!m_url.isValid())
+    if (!m_url.isValid()) {
+        // A URL that does not fit in a String.
+        if (m_url.isTooLong()) [[unlikely]]
+            return Exception { OutOfMemoryError };
         return Exception { SyntaxError, makeString("Invalid url for WebSocket "_s, m_url.stringCenterEllipsizedToLength()) };
+    }
 
+    auto protocolResult = URL::SetterResult::Done;
     if (m_url.protocolIs("http"_s))
-        m_url.setProtocol("ws"_s);
+        protocolResult = m_url.setProtocol("ws"_s);
     else if (m_url.protocolIs("https"_s))
-        m_url.setProtocol("wss"_s);
+        protocolResult = m_url.setProtocol("wss"_s);
+    if (protocolResult == URL::SetterResult::TooLong) [[unlikely]]
+        return Exception { OutOfMemoryError };
 
     bool is_unix = m_url.protocolIs("ws+unix"_s) || m_url.protocolIs("wss+unix"_s);
     bool is_secure = m_url.protocolIs("wss"_s) || m_url.protocolIs("wss+unix"_s);

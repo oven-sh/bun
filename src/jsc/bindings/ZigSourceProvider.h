@@ -23,14 +23,16 @@ class GlobalObject;
 
 // A provider that wraps another one has a SourceID of its own, which `bun test --coverage` has to learn of.
 void addCodeCoverageSourceID(JSC::VM&, JSC::SourceProvider& provider);
-JSC::SourceOrigin toSourceOrigin(const String& sourceURL, bool isBuiltin);
+// std::nullopt for a path whose file: URL does not fit in a String.
+std::optional<JSC::SourceOrigin> toSourceOrigin(const String& sourceURL, bool isBuiltin);
 class SourceProvider final : public JSC::SourceProvider {
     WTF_DEPRECATED_MAKE_FAST_ALLOCATED(SourceProvider);
     using Base = JSC::SourceProvider;
     using SourceOrigin = JSC::SourceOrigin;
 
 public:
-    static Ref<SourceProvider> create(
+    // Null, with a RangeError thrown, for a source that has no source origin: it does not load.
+    static RefPtr<SourceProvider> create(
         Zig::GlobalObject*,
         ResolvedSource& resolvedSource,
         JSC::SourceProviderSourceType sourceType = JSC::SourceProviderSourceType::Module,

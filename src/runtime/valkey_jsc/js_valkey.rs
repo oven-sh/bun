@@ -393,11 +393,14 @@ impl JSValkeyClient {
 
             if strings::contains(url_byte_slice, b"://") {
                 break 'get_url match Parsed::from_utf8(url_byte_slice) {
-                    Some(u) => u,
-                    None => {
+                    Ok(Some(u)) => u,
+                    Ok(None) => {
                         return Err(cx
                             .global()
                             .throw_invalid_arguments(format_args!("Invalid URL format")));
+                    }
+                    Err(bun_url::whatwg::TooLong) => {
+                        return Err(cx.global().throw_out_of_memory());
                     }
                 };
             }
@@ -418,7 +421,8 @@ impl JSValkeyClient {
                 break 'get_url_slice &fallback_url_buf[..written];
             };
 
-            match Parsed::from_utf8(corrected_url) {
+            // At most 2,048 bytes, so this URL is not too long for a string.
+            match Parsed::from_utf8(corrected_url).ok().flatten() {
                 Some(u) => u,
                 None => {
                     return Err(cx

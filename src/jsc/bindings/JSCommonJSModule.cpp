@@ -56,6 +56,7 @@
 #include <JavaScriptCore/Identifier.h>
 #include "ImportMetaObject.h"
 #include "NodeModuleModule.h"
+#include "NodeVM.h"
 #include <JavaScriptCore/TypedArrayInlines.h>
 #include <JavaScriptCore/PropertyNameArray.h>
 #include <JavaScriptCore/JSWeakMap.h>
@@ -962,9 +963,11 @@ JSC_DEFINE_HOST_FUNCTION(functionJSCommonJSModule_compile, (JSGlobalObject * glo
         wrappedString = makeString(commonJSDefaultWrapperStart, sourceString, "\n"_s, commonJSDefaultWrapperEnd);
     }
 
+    // A filename whose file: URL does not fit in a String has none. The code runs, as in Node.js, and its import() rejects.
+    auto sourceOriginURL = Bun::fileURLFromPath(filenameString);
     moduleObject->sourceCode = makeSource(
         WTF::move(wrappedString),
-        SourceOrigin(URL::fileURLWithFileSystemPath(filenameString)),
+        sourceOriginURL ? SourceOrigin(WTF::move(*sourceOriginURL)) : NodeVM::sourceOriginWithoutURL(zigGlobalObject),
         JSC::SourceTaintedOrigin::Untainted,
         filenameString,
         WTF::TextPosition(),
@@ -1723,14 +1726,16 @@ void JSCommonJSModule::evaluate(
     }
 
     auto sourceProvider = Zig::SourceProvider::create(globalObject, source, JSC::SourceProviderSourceType::Program, isBuiltIn);
+    if (!sourceProvider) [[unlikely]]
+        return;
     this->ignoreESModuleAnnotation = source.tag == ResolvedSourceTagPackageJSONTypeModule;
     if (!isBuiltIn && !globalObject->hasOverriddenModuleWrapper && Bun::IsolatedModuleCache::canUse(vm, globalObject->bunVM())) {
-        Bun::IsolatedModuleCache::insertIfAbsent(vm, key, sourceProvider.get());
+        Bun::IsolatedModuleCache::insertIfAbsent(vm, key, *sourceProvider);
     }
     if (this->hasEvaluated)
         return;
 
-    this->sourceCode = JSC::SourceCode(WTF::move(sourceProvider));
+    this->sourceCode = JSC::SourceCode(sourceProvider.releaseNonNull());
 
     evaluateCommonJSModuleOnce(vm, globalObject, this, this->m_dirname.get(), this->m_filename.get());
 }
@@ -1836,14 +1841,15 @@ std::optional<JSC::SourceCode> createCommonJSModule(
         }
 
         auto sourceProvider = Zig::SourceProvider::create(globalObject, source, JSC::SourceProviderSourceType::Program, isBuiltIn);
+        RETURN_IF_EXCEPTION(scope, {});
         if (!isBuiltIn && !globalObject->hasOverriddenModuleWrapper && Bun::IsolatedModuleCache::canUse(vm, globalObject->bunVM())) {
-            Bun::IsolatedModuleCache::insertIfAbsent(vm, sourceURL, sourceProvider.get());
+            Bun::IsolatedModuleCache::insertIfAbsent(vm, sourceURL, *sourceProvider);
         }
         sourceOrigin = sourceProvider->sourceOrigin();
         moduleObject = JSCommonJSModule::create(
             vm,
             globalObject->CommonJSModuleObjectStructure(),
-            requireMapKey, filename, dirname, JSC::SourceCode(WTF::move(sourceProvider)), graph);
+            requireMapKey, filename, dirname, JSC::SourceCode(sourceProvider.releaseNonNull()), graph);
 
         moduleObject->putDirect(vm,
             WebCore::clientData(vm)->builtinNames().exportsPublicName(),
@@ -1851,8 +1857,11 @@ std::optional<JSC::SourceCode> createCommonJSModule(
 
         requireMap->set(globalObject, filename, moduleObject);
         RETURN_IF_EXCEPTION(scope, {});
+    } else if (auto origin = Zig::toSourceOrigin(sourceURL, isBuiltIn)) {
+        sourceOrigin = WTF::move(*origin);
     } else {
-        sourceOrigin = Zig::toSourceOrigin(sourceURL, isBuiltIn);
+        throwOutOfMemoryError(globalObject, scope);
+        return {};
     }
 
     moduleObject->ignoreESModuleAnnotation = ignoreESModuleAnnotation;

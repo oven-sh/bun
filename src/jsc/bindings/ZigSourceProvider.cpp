@@ -3,6 +3,7 @@
 #include "helpers.h"
 
 #include "ZigSourceProvider.h"
+#include "BunString.h"
 #include "MimallocWTFMalloc.h"
 
 #include "ZigGlobalObject.h"
@@ -41,7 +42,7 @@ using SourceOrigin = JSC::SourceOrigin;
 using String = WTF::String;
 using SourceProviderSourceType = JSC::SourceProviderSourceType;
 
-SourceOrigin toSourceOrigin(const String& sourceURL, bool isBuiltin)
+std::optional<SourceOrigin> toSourceOrigin(const String& sourceURL, bool isBuiltin)
 {
 
     ASSERT_WITH_MESSAGE(!sourceURL.startsWith("file://"_s), "specifier should not already be a file URL");
@@ -55,7 +56,10 @@ SourceOrigin toSourceOrigin(const String& sourceURL, bool isBuiltin)
             return SourceOrigin(WTF::URL(makeString("builtin://"_s, sourceURL)));
         }
     }
-    return SourceOrigin(WTF::URL::fileURLWithFileSystemPath(sourceURL));
+    auto url = Bun::fileURLFromPath(sourceURL);
+    if (!url) [[unlikely]]
+        return std::nullopt;
+    return SourceOrigin(WTF::move(*url));
 }
 
 extern "C" void ByteRangeMapping__generate(const BunString* sourceURL, const BunString* code, int sourceID, bool alreadyBundled);
@@ -75,7 +79,7 @@ extern "C" bool BunTest__shouldGenerateCodeCoverage(const BunString* sourceURL);
 extern "C" void Bun__addSourceProviderSourceMap(void* bun_vm, SourceProvider* opaque_source_provider, const BunString* specifier);
 extern "C" void Bun__removeSourceProviderSourceMap(void* bun_vm, SourceProvider* opaque_source_provider, const BunString* specifier);
 
-Ref<SourceProvider> SourceProvider::create(
+RefPtr<SourceProvider> SourceProvider::create(
     Zig::GlobalObject* globalObject,
     ResolvedSource& resolvedSource,
     JSC::SourceProviderSourceType sourceType,
@@ -100,22 +104,28 @@ Ref<SourceProvider> SourceProvider::create(
         shouldGenerateCodeCoverage = BunTest__shouldGenerateCodeCoverage(&sourceURLBunString);
     }
 
-    const auto getSourceOrigin = [&]() -> SourceOrigin {
+    const auto getSourceOrigin = [&]() -> std::optional<SourceOrigin> {
         auto originPath = resolvedSource.origin_path.transferToWTFString();
         if (!originPath.isEmpty())
-            return SourceOrigin(WTF::URL::fileURLWithFileSystemPath(originPath));
+            return toSourceOrigin(originPath, false);
         return toSourceOrigin(sourceURLString, isBuiltin);
     };
 
+    auto origin = getSourceOrigin();
+    if (!origin) [[unlikely]] {
+        auto scope = DECLARE_THROW_SCOPE(globalObject->vm());
+        throwOutOfMemoryError(globalObject, scope);
+        return nullptr;
+    }
+
     const auto getProvider = [&]() -> Ref<SourceProvider> {
-        auto origin = getSourceOrigin();
         if (auto bytecode = resolvedSource.bytecode_cache.take()) {
             auto provider = adoptRef(*new SourceProvider(
                 globalObject->bunVM(),
                 resolvedSource,
                 string.isNull() ? Ref { *StringImpl::empty() } : Ref { *string.impl() },
                 JSC::SourceTaintedOrigin::Untainted,
-                origin,
+                *origin,
                 WTF::move(sourceURLString), TextPosition(),
                 sourceType));
             provider->m_hash = resolvedSource.source_code_hash;
@@ -128,7 +138,7 @@ Ref<SourceProvider> SourceProvider::create(
             resolvedSource,
             string.isNull() ? Ref { *StringImpl::empty() } : Ref { *string.impl() },
             JSC::SourceTaintedOrigin::Untainted,
-            origin,
+            *origin,
             WTF::move(sourceURLString), TextPosition(),
             sourceType));
     };
@@ -243,10 +253,13 @@ extern "C" uint32_t Bun__EncoderStringTable__slotForUTF16(JSC::EncoderStringTabl
 }
 
 // Parses `inputSourceCode` and generates the unlinked code of all of it (nested functions down to `depth`). Null on a
-// parse error. The caller holds the bytecode VM's lock.
+// parse error, and for a URL that has no source origin. The caller holds the bytecode VM's lock.
 static JSC::UnlinkedCodeBlock* generateUnlinkedCodeForBytecodeCache(JSC::VM& vm, const BunString* sourceProviderURL, const BunString* inputSourceCode, bool isModule, uint32_t depth, bool optimize, JSC::SourceCode& sourceCode, JSC::SourceCodeKey& key)
 {
-    sourceCode = JSC::makeSource(inputSourceCode->toWTFString(), toSourceOrigin(sourceProviderURL->toWTFString(), false), JSC::SourceTaintedOrigin::Untainted);
+    auto sourceOrigin = toSourceOrigin(sourceProviderURL->toWTFString(), false);
+    if (!sourceOrigin) [[unlikely]]
+        return nullptr;
+    sourceCode = JSC::makeSource(inputSourceCode->toWTFString(), *sourceOrigin, JSC::SourceTaintedOrigin::Untainted);
     EvalContextType evalContextType = EvalContextType::None;
     JSC::OptimizeBytecode optimizeBytecode = optimize ? JSC::OptimizeBytecode::Yes : JSC::OptimizeBytecode::No;
     ParserError parserError;
@@ -388,7 +401,10 @@ extern "C" void Bun__BytecodeOrder__takeRecording(void* ctx, void (*take)(void* 
 extern "C" bool Bun__BytecodeOrder__digestModule(JSC::VM* vm, const BunString* source, const BunString* originPath, bool isModule, uint8_t* bytecode, size_t bytecodeSize, uint32_t entryOffset, uint64_t* digest, uint32_t* codeBlocks)
 {
     JSC::JSLockHolder locker(*vm);
-    JSC::SourceCode sourceCode = JSC::makeSource(source->toWTFString(), toSourceOrigin(originPath->toWTFString(), false), JSC::SourceTaintedOrigin::Untainted);
+    auto sourceOrigin = toSourceOrigin(originPath->toWTFString(), false);
+    if (!sourceOrigin) [[unlikely]]
+        return false;
+    JSC::SourceCode sourceCode = JSC::makeSource(source->toWTFString(), *sourceOrigin, JSC::SourceTaintedOrigin::Untainted);
     auto result = JSC::digestOfAllCachedCode(*vm, sourceCode, isModule, Bun::embeddedBytecode({ bytecode, bytecodeSize }, entryOffset));
     if (!result)
         return false;

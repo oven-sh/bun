@@ -786,7 +786,10 @@ fn resolve_with_args<const IS_FILE_PATH: bool>(
 
     let decoded_specifier;
     let specifier_for_resolve = if specifier.starts_with_ascii(b"file://") {
-        decoded_specifier = bun_url::path_from_file_url(specifier);
+        decoded_specifier = match bun_url::path_from_file_url(specifier) {
+            Ok(path) => path.unwrap_or(BunString::DEAD),
+            Err(bun_url::whatwg::TooLong) => return Err(ctx.throw_out_of_memory()),
+        };
         &decoded_specifier
     } else {
         specifier

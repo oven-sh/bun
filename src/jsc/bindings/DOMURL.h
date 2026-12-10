@@ -49,11 +49,15 @@ public:
     static RefPtr<DOMURL> parse(const String& url, const String& base, BaseURLCache* = nullptr);
     static bool canParse(const String& url, const String& base, BaseURLCache* = nullptr);
 
-    const URL& href() const
+    // nullptr if the searchParams changed and the URL does not fit in a String with their query.
+    const URL* href() const
     {
-        flushPendingSearchParamsUpdate();
-        return m_url;
+        if (m_searchParamsDirty && !flushPendingSearchParamsUpdate()) [[unlikely]]
+            return nullptr;
+        return &m_url;
     }
+    // Its query can be behind the searchParams. For a reader of the other parts, which cannot fail.
+    const URL& urlIgnoringSearchParams() const { return m_url; }
     ExceptionOr<void> setHref(const String&);
 
     ExceptionOr<URLSearchParams&> searchParams();
@@ -72,13 +76,11 @@ private:
     static ExceptionOr<Ref<DOMURL>> create(const String& url, const URL& base, const String& baseInput);
     DOMURL(URL&& completeURL);
 
-    URL fullURL() const final
-    {
-        flushPendingSearchParamsUpdate();
-        return m_url;
-    }
-    void setFullURL(const URL& fullURL) final { setHref(fullURL.string()); }
-    void flushPendingSearchParamsUpdate() const;
+    const URL& fullURLIgnoringSearchParams() const final { return m_url; }
+    const URL* fullURL() const final { return href(); }
+    [[nodiscard]] ExceptionOr<void> setFullURL(const URL&) final;
+    [[nodiscard]] ExceptionOr<void> setFullURLWithNewQuery(const URL&) final;
+    bool flushPendingSearchParamsUpdate() const;
 
     URL m_url;
     RefPtr<URLSearchParams> m_searchParams;

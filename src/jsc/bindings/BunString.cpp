@@ -22,6 +22,7 @@
 
 #include <limits>
 #include <wtf/Seconds.h>
+#include <wtf/URLParser.h>
 #include <wtf/text/ExternalStringImpl.h>
 #include <JavaScriptCore/JSONObject.h>
 #include <wtf/text/AtomString.h>
@@ -587,9 +588,19 @@ extern "C" [[ZIG_EXPORT(zero_is_throw)]] JSC::EncodedJSValue BunString__createAr
     return JSValue::encode(array);
 }
 
+// The dead string for a path whose file: URL does not fit in a String.
 extern "C" BunString URL__getFileURLString(const BunString* filePath)
 {
-    return Bun::toStringRef(WTF::URL::fileURLWithFileSystemPath(filePath->toWTFString()).stringWithoutFragmentIdentifier()).leak();
+    auto url = Bun::fileURLFromPath(filePath->toWTFString());
+    if (!url) [[unlikely]]
+        return { BunStringTag::Dead };
+    return Bun::toStringRef(url->stringWithoutFragmentIdentifier()).leak();
+}
+
+// The synthetic allocation limit of the tests, for what the URL parser writes.
+extern "C" void URL__setParserOutputLimitForTesting(size_t limit)
+{
+    WTF::URLParser::setMaximumOutputLengthForTesting(limit);
 }
 
 extern "C" size_t URL__originLength(const char* latin1_slice, size_t len)
@@ -630,8 +641,12 @@ extern "C" BunString URL__getHrefFromJS(EncodedJSValue encodedValue, JSC::JSGlob
     }
 
     auto url = WTF::URL(str);
-    if (!url.isValid() || url.isEmpty())
+    if (!url.isValid() || url.isEmpty()) {
+        // A URL that does not fit in a String.
+        if (url.isTooLong()) [[unlikely]]
+            throwOutOfMemoryError(globalObject, throwScope);
         return { BunStringTag::Dead };
+    }
 
     return Bun::toStringRef(url.string()).leak();
 }
@@ -648,16 +663,6 @@ extern "C" BunString URL__getHref(const BunString* input, bool excludeFragment)
     return Bun::toStringRef(url.string()).leak();
 }
 
-extern "C" BunString URL__pathFromFileURL(const BunString* input)
-{
-    auto&& str = input->toWTFString();
-    auto url = WTF::URL(str);
-    if (!url.isValid() || url.isEmpty())
-        return { BunStringTag::Dead };
-
-    return Bun::toStringRef(url.fileSystemPath()).leak();
-}
-
 extern "C" BunString URL__getHrefJoin(const BunString* baseStr, const BunString* relativeStr, bool excludeFragment)
 {
     auto base = baseStr->toWTFString();
@@ -672,17 +677,61 @@ extern "C" BunString URL__getHrefJoin(const BunString* baseStr, const BunString*
 // `whatwg::URL` in src/url/lib.rs is the storage.
 static_assert(sizeof(WTF::URL) == 40 && alignof(WTF::URL) == 8);
 
-// Leaves a URL in `storage` exactly when it returns true.
-extern "C" bool URL__fromString(void* storage, const BunString* input, const WTF::URL* base)
+// What a function below that can make a URL longer did. TooLong is a URL that does not fit in a String. The values are
+// those of `whatwg::outcome` in src/url/lib.rs.
+enum class URLOutcome : uint8_t {
+    Refused = 0,
+    Done = 1,
+    TooLong = 2,
+};
+
+static URLOutcome toOutcome(WTF::URL::SetterResult result)
+{
+    static_assert(static_cast<uint8_t>(WTF::URL::SetterResult::Refused) == static_cast<uint8_t>(URLOutcome::Refused));
+    static_assert(static_cast<uint8_t>(WTF::URL::SetterResult::Done) == static_cast<uint8_t>(URLOutcome::Done));
+    static_assert(static_cast<uint8_t>(WTF::URL::SetterResult::TooLong) == static_cast<uint8_t>(URLOutcome::TooLong));
+    return static_cast<URLOutcome>(result);
+}
+
+// For the setters of WTF::URL that return false for a URL that does not fit in a String.
+static URLOutcome toOutcome(bool fits)
+{
+    return fits ? URLOutcome::Done : URLOutcome::TooLong;
+}
+
+// URL__getHref() for a caller that reads TooLong. `out` has the href exactly for Done, and Refused is a string that
+// is no valid URL.
+extern "C" URLOutcome URL__tryGetHref(const BunString* input, bool excludeFragment, BunString* out)
+{
+    auto url = WTF::URL(input->toWTFString());
+    if (!url.isValid() || url.isEmpty())
+        return url.isTooLong() ? URLOutcome::TooLong : URLOutcome::Refused;
+    *out = Bun::toStringRef(excludeFragment && url.hasFragmentIdentifier() ? url.stringWithoutFragmentIdentifier() : url.string()).leak();
+    return URLOutcome::Done;
+}
+
+// `out` has the file system path of the URL exactly for Done, and Refused is a string that is no valid URL.
+extern "C" URLOutcome URL__pathFromFileURL(const BunString* input, BunString* out)
+{
+    auto url = WTF::URL(input->toWTFString());
+    if (!url.isValid() || url.isEmpty())
+        return url.isTooLong() ? URLOutcome::TooLong : URLOutcome::Refused;
+    *out = Bun::toStringRef(url.fileSystemPath()).leak();
+    return URLOutcome::Done;
+}
+
+// Leaves a URL in `storage` exactly when it returns Done. Refused is a string that is no valid URL.
+extern "C" URLOutcome URL__fromString(void* storage, const BunString* input, const WTF::URL* base)
 {
     auto string = input->toWTFString();
     auto* url = base
         ? new (NotNull, storage) WTF::URL(*base, string.isNull() ? emptyString() : string)
         : new (NotNull, storage) WTF::URL(WTF::move(string));
-    if (url->isValid())
-        return true;
+    if (url->isValid()) [[likely]]
+        return URLOutcome::Done;
+    auto outcome = url->isTooLong() ? URLOutcome::TooLong : URLOutcome::Refused;
     url->~URL();
-    return false;
+    return outcome;
 }
 
 extern "C" void URL__deinit(WTF::URL* url)
@@ -720,34 +769,35 @@ extern "C" bool URL__hasOpaquePath(const WTF::URL* url)
     return url->hasOpaquePath();
 }
 
-extern "C" void URL__setUsername(WTF::URL* url, const EncodedSlice* value)
+// A setter that returns TooLong leaves the URL as it was. Refused from URL__setHost() is a value that is no host.
+extern "C" URLOutcome URL__setUsername(WTF::URL* url, const EncodedSlice* value)
 {
-    url->setUser(Zig::toStringView(*value));
+    return toOutcome(url->setUser(Zig::toStringView(*value)));
 }
 
-extern "C" void URL__setPassword(WTF::URL* url, const EncodedSlice* value)
+extern "C" URLOutcome URL__setPassword(WTF::URL* url, const EncodedSlice* value)
 {
-    url->setPassword(Zig::toStringView(*value));
+    return toOutcome(url->setPassword(Zig::toStringView(*value)));
 }
 
-extern "C" bool URL__setHost(WTF::URL* url, const EncodedSlice* value)
+extern "C" URLOutcome URL__setHost(WTF::URL* url, const EncodedSlice* value)
 {
-    return url->setHost(Zig::toStringView(*value));
+    return toOutcome(url->setHost(Zig::toStringView(*value)));
 }
 
-extern "C" void URL__setPathname(WTF::URL* url, const EncodedSlice* value)
+extern "C" URLOutcome URL__setPathname(WTF::URL* url, const EncodedSlice* value)
 {
-    url->setPath(Zig::toStringView(*value));
+    return toOutcome(url->setPath(Zig::toStringView(*value)));
 }
 
-extern "C" void URL__setQuery(WTF::URL* url, const EncodedSlice* value)
+extern "C" URLOutcome URL__setQuery(WTF::URL* url, const EncodedSlice* value)
 {
-    url->setQuery(Zig::toStringView(*value));
+    return toOutcome(url->setQuery(Zig::toStringView(*value)));
 }
 
-extern "C" void URL__setFragmentIdentifier(WTF::URL* url, const EncodedSlice* value)
+extern "C" URLOutcome URL__setFragmentIdentifier(WTF::URL* url, const EncodedSlice* value)
 {
-    url->setFragmentIdentifier(Zig::toStringView(*value));
+    return toOutcome(url->setFragmentIdentifier(Zig::toStringView(*value)));
 }
 
 extern "C" BunString URL__href(WTF::URL* url)

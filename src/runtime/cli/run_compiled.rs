@@ -1344,7 +1344,8 @@ pub(crate) extern "C" fn Bun__AOT__recordRefusedChange(
     }
     // Code from a string bears the URL of the file that evaluated it, and its lines are the string's.
     let place = if source_url.to_owned_slice().starts_with(b"file://") {
-        let file = path_below_project(&bun_url::path_from_file_url(source_url));
+        let path = bun_url::path_from_file_url(source_url).ok().flatten();
+        let file = path_below_project(path.as_ref().unwrap_or(&bun_core::String::DEAD));
         format!("in code from a string, in {}", BStr::new(&file))
     } else {
         let file = path_below_project(source_url);

@@ -899,7 +899,7 @@ impl Value {
             return Ok(Value::Blob(Blob::from_url_search_params(
                 global_this,
                 &params,
-            )));
+            )?));
         }
 
         if js_type == jsc::JSType::DOMWrapper {

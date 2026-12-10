@@ -84,6 +84,12 @@ enum PatternError {
     OutOfMemory,
 }
 
+impl From<bun_url::whatwg::TooLong> for PatternError {
+    fn from(_: bun_url::whatwg::TooLong) -> Self {
+        Self::OutOfMemory
+    }
+}
+
 impl<'a> IntoError<'a> for PatternError {
     #[cold]
     fn into_error(self, heap: &JsHeap<'a>) -> Error<'a> {
@@ -131,10 +137,16 @@ impl Inputs {
         storage: &'t mut Option<Parsed>,
         result: &mut Option<Components<Text<'t>>>,
     ) -> Result<'a, ()> {
+        // A URL that is too long for a string is no URL to match.
         *storage = match (&self.input, &self.base_url) {
-            (Some(URLPatternInput::String(url)), None) => Parsed::from_string(url),
-            (Some(URLPatternInput::String(url)), Some(base_url)) => Parsed::from_string(base_url)
-                .and_then(|base_url| Parsed::from_string_with_base(url, Some(&base_url))),
+            (Some(URLPatternInput::String(url)), None) => Parsed::from_string(url).ok().flatten(),
+            (Some(URLPatternInput::String(url)), Some(base_url)) => {
+                (Parsed::from_string(base_url).ok().flatten()).and_then(|base_url| {
+                    Parsed::from_string_with_base(url, Some(&base_url))
+                        .ok()
+                        .flatten()
+                })
+            }
             (_, Some(_)) => {
                 return Err(heap.type_error(format_args!(
                     "Base URL string is provided with a URLPatternInit. If URLPatternInit is provided, please use URLPatternInit.baseURL property instead"

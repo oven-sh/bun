@@ -916,7 +916,8 @@ test("backend.argv, even empty, spawns instead of connecting to a running browse
 
   expect(await run({ type: "chrome" })).toEqual({ outcome: "navigate rejected", connects: 1, exitCode: 0 });
   const spawnFailed = {
-    outcome: "constructor threw: Failed to spawn Chrome (set BUN_CHROME_PATH, backend.path, or install Chrome/Chromium)",
+    outcome:
+      "constructor threw: Failed to spawn Chrome (set BUN_CHROME_PATH, backend.path, or install Chrome/Chromium)",
     connects: 0,
     exitCode: 0,
   };

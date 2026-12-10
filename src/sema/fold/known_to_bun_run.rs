@@ -496,7 +496,7 @@ impl<'s> Folder<'_, 's> {
             && self.is_folded_by_bun_run(e)
     }
 
-    fn has_unknown_effects(&self, folded: Folded) -> bool {
+    pub(super) fn has_unknown_effects(&self, folded: Folded) -> bool {
         match folded.effects {
             Effects::Unknown => true,
             Effects::LeftOutUnderMinifySyntax => !self.minifies_syntax(),

@@ -105,11 +105,15 @@ impl Folder<'_, '_> {
         if !is_literal && matches!(folded.value, Value::Unknown) {
             return Folded::UNKNOWN;
         }
+        let effects_of_index = index.map_or(Effects::None, |index| self.folded(index).effects);
+        // A read out of the literal would be folded without the index.
+        if is_literal && self.has_unknown_effects(Folded::new(folded.value, effects_of_index)) {
+            return Folded::UNKNOWN;
+        }
         self.written_in_place.insert(access, written);
         self.copy_condition(access, part);
         self.note_who_writes_in_place(access, part, index);
         self.note_condition_told_in_place(access, part, index);
-        let effects_of_index = index.map_or(Effects::None, |index| self.folded(index).effects);
         Folded::new(folded.value, folded.effects.min(effects_of_index))
     }
 

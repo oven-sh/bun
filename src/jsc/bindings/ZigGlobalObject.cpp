@@ -2466,7 +2466,8 @@ void GlobalObject::finishCreation(VM& vm)
     Base::finishCreation(vm);
     ASSERT(inherits(info()));
 
-    setConsoleClient(WebCore::clientData(vm)->consoleClient());
+    // Every thread of the realm uses it, and it outlives them.
+    setConsoleClient(WeakPtr<JSC::ConsoleClient> { WebCore::clientData(vm)->consoleClient(), EnableWeakPtrThreadingAssertions::No });
 
     if (Bun::codeGenerationFromStrings() != Bun::CodeGenerationFromStrings::Allowed) [[unlikely]]
         setEvalEnabled(false, Bun::codeGenerationFromStringsDisallowedMessage());

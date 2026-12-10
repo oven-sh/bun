@@ -51861,6 +51861,10 @@
     "default": 6000,
     "asan": 24000
   },
+  "aot/lists-and-helpers-changed-by-other-files.test.ts": {
+    "default": 24200,
+    "asan": 96800
+  },
   "aot/loops-inside-a-try-that-fill-the-memory.test.ts": {
     "default": 1700,
     "asan": 21800

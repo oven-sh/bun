@@ -62,7 +62,7 @@ void reportException(JSGlobalObject* lexicalGlobalObject, JSC::Exception* except
     String exceptionSourceURL;
 
     // The listener's realm can be a node:vm context, which isn't a Zig::GlobalObject.
-    Zig::GlobalObject::reportUncaughtExceptionAtEventLoop(lexicalGlobalObject, exception);
+    Bun__reportError(lexicalGlobalObject, JSValue::encode(exception));
     RETURN_IF_EXCEPTION(scope, );
 
     if (exceptionDetails) {

@@ -338,6 +338,11 @@ pub struct VirtualMachine {
     pub on_print_error_zig_exception: Cell<Option<fn(&ZigException<'_>)>>,
     pub(crate) is_handling_uncaught_exception: Cell<bool>,
     pub(crate) exit_on_uncaught_exception: Cell<bool>,
+    /// Ends the process right after the report of an error that nothing handled. For the program that `bun` runs: other
+    /// uses of the main thread, like `bun test`, go on.
+    pub exit_after_unhandled_error: Cell<Option<fn(&VirtualMachine) -> !>>,
+    /// See [`report_error_and_finish_turn`](Self::report_error_and_finish_turn).
+    pub(crate) ends_with_turn: Cell<bool>,
     /// An earlier `--hot` run ended with an unhandled error. Its `beforeExit` listeners are still registered.
     hot_run_failed: Cell<bool>,
     /// The watcher's loop turned after an unhandled error, so that error did not stop the timers.
@@ -1871,6 +1876,37 @@ impl VirtualMachine {
         handled
     }
 
+    /// For an `on_unhandled_rejection` that has reported an error.
+    pub fn after_unhandled_error(&self) {
+        // Only for an error that counts: `Bun.serve` reports one and goes on.
+        if self.unhandled_error_counter.get() == 0 {
+            return;
+        }
+        if let Some(exit) = self.exit_after_unhandled_error.take() {
+            // What an 'exit' listener throws ends the process too, with code 1: no handler is running.
+            self.exit_on_uncaught_exception.set(true);
+            self.is_handling_uncaught_exception.set(false);
+            exit(self);
+        }
+    }
+
+    /// Runs `report`, after which the process goes on even if nothing handles the error.
+    pub fn go_on_after<R>(&self, report: impl FnOnce() -> R) -> R {
+        let exit = self.exit_after_unhandled_error.take();
+        let result = report();
+        self.exit_after_unhandled_error.set(exit);
+        result
+    }
+
+    /// For `reportError()` and the listeners of an `EventTarget`, whose caller runs on: if nothing handles the error, the
+    /// process ends with this turn of the event loop.
+    pub fn report_error_and_finish_turn(&self, global_object: &JSGlobalObject, err: JSValue) {
+        let handled = self.go_on_after(|| self.uncaught_exception(global_object, err, false));
+        if !handled && self.exit_after_unhandled_error.get().is_some() {
+            self.ends_with_turn.set(true);
+        }
+    }
+
     pub fn hot_map(&self) -> Option<&crate::rare_data::HotMap> {
         if self.hot_reload.get() != HotReload::Hot {
             return None;
@@ -2876,6 +2912,8 @@ impl VirtualMachine {
             on_print_error_zig_exception: Cell::new(None),
             is_handling_uncaught_exception: Cell::new(false),
             exit_on_uncaught_exception: Cell::new(false),
+            exit_after_unhandled_error: Cell::new(None),
+            ends_with_turn: Cell::new(false),
             hot_run_failed: Cell::new(false),
             timers_ran_after_error: Cell::new(false),
             aggressive_garbage_collection: Default::default(),

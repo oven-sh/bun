@@ -1322,6 +1322,7 @@ impl Run<'_> {
             .map(|p| unsafe { &mut *p.as_ptr() });
         this.run_error_handler(value, list);
         ANY_UNHANDLED.store(true, Ordering::Relaxed);
+        this.after_unhandled_error();
     }
 
     /// Wire `--eval`/`--print`
@@ -1356,6 +1357,13 @@ impl Run<'_> {
         vm.hot_reload.set(ctx.debug.hot_reload);
         vm.on_unhandled_rejection
             .set(Run::on_unhandled_rejection_before_close);
+        // A watcher waits for the next save, and a REPL for the next line.
+        if ctx.debug.hot_reload == cli::command::HotReload::None
+            && ctx.runtime_options.eval.interactive_script.is_none()
+        {
+            vm.exit_after_unhandled_error
+                .set(Some(exit_with_unhandled_note));
+        }
 
         start_profilers(vm, ctx);
 

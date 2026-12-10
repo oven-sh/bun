@@ -275,7 +275,7 @@ test("an uncaught error whose message getter throws exits with code 1", async ()
       bunExe(),
       "-e",
       `class E extends Error { get message() { throw new RangeError("from the getter"); } }
-      setTimeout(() => { setImmediate(() => console.log("immediate")); throw new E(); }, 0);
+      setTimeout(() => { throw new E(); }, 0);
       console.log("after");`,
     ],
     env: bunEnv,
@@ -284,7 +284,7 @@ test("an uncaught error whose message getter throws exits with code 1", async ()
   });
   const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
   expect(stderr).toContain("throw new E()");
-  expect(stdout).toBe("after\nimmediate\n");
+  expect(stdout).toBe("after\n");
   expect(exitCode).toBe(1);
 });
 

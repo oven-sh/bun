@@ -1165,6 +1165,9 @@ impl EventLoop {
             if promise.status() != PromiseStatus::Pending {
                 break;
             }
+            if vm.ends_with_turn.get() {
+                return Err(TopLevelWaitError::Stopped);
+            }
             // The order spares a program that waits for ref'd work the longer look for unref'd work.
             if vm.is_event_loop_alive_despite_errors() {
                 self.auto_tick();

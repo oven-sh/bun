@@ -1533,7 +1533,7 @@ pub(crate) mod environment_variables {
 #[unsafe(no_mangle)]
 extern "C" fn Bun__reportError(global_object: &JSGlobalObject, err: JSValue) {
     let vm = jsc::virtual_machine::VirtualMachine::get();
-    let _ = vm.uncaught_exception(global_object, err, false);
+    vm.report_error_and_finish_turn(global_object, err);
 }
 
 #[allow(non_snake_case)]

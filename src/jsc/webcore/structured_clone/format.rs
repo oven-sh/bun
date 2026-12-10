@@ -227,14 +227,14 @@ impl<'t> Text<'t> {
         if self.is_8bit {
             return EncodedSlice::latin1(self.bytes);
         }
-        self.copy_to(room)
+        EncodedSlice::utf16(self.utf16_in(room))
     }
 
     #[inline(never)]
-    fn copy_to(self, room: &mut Aligned) -> EncodedSlice<'_> {
+    pub(super) fn utf16_in(self, room: &mut Aligned) -> &[u16] {
         let units = self.bytes.as_chunks().0.iter();
         room.extend(units.map(|&it| u16::from_le_bytes(it)));
-        EncodedSlice::utf16(room)
+        room
     }
 }
 

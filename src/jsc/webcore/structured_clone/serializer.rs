@@ -674,7 +674,7 @@ pub(super) fn write_simple_value<'a>(
     }
 }
 
-/// All of a message. False unless all of its values are simple.
+/// All of a message. False unless each slot has an enumerable property with a simple value, in order.
 #[inline(never)]
 pub(super) fn write_flat_object<'a, const N: usize>(
     heap: &JsHeap<'a>,
@@ -682,50 +682,42 @@ pub(super) fn write_flat_object<'a, const N: usize>(
     to: &mut [u8; N],
 ) -> bool {
     const { assert!(N < LONG_STRING) };
-    const MAX_PROPERTIES: usize = 16;
     let slots = InlineSlots::of(object);
-    let is_simple = |slot| {
-        matches!(
-            Kind::of(slots.get(slot)),
-            Kind::Immediate(_) | Kind::String(_)
-        )
-    };
-    if slots.range().len() > MAX_PROPERTIES
-        || !slots.are_all()
-        || !slots.range().all(is_simple)
+    if !slots.are_all()
         || object.listing() != Listing::OfStructure
         || object.upcast::<OrdinaryElements>().has_elements()
-        || object.upcast::<JSObject>().is_marked_as_uncloneable(heap)
     {
         return false;
     }
-    let mut listed = [0; MAX_PROPERTIES];
-    let write_names = |all: &[OwnProperty<'_>]| {
-        let mut length = 2;
-        for (&OwnProperty { name, slot }, place) in all.iter().zip(&mut listed) {
-            let text = Text::of(name);
-            let (header, rest) = to[length..].split_first_chunk_mut()?;
-            *header = format::text_header(text).to_le_bytes();
-            rest.get_mut(..text.bytes.len())?
-                .copy_from_slice(text.bytes);
-            length += 4 + text.bytes.len();
-            *place = slot;
-        }
-        Some((all.len(), length))
-    };
-    let Ok(Some((count, mut length))) = object.with_enumerable_slots(heap, write_names) else {
-        return false;
-    };
+    let count = slots.range().len();
     if count == 0 {
         to[0] = tag::OBJECT;
         to[1..5].copy_from_slice(&TERMINATOR.to_le_bytes());
         return true;
     }
-    to[..2].copy_from_slice(&[tag::FLAT_OBJECT, count as u8]);
-    listed[..count].iter().all(|&slot| {
-        let written = write_simple_value(heap, Kind::of(slots.get(slot)), &mut to[length..]);
-        written.inspect(|it| length += it).is_some()
-    })
+    let (mut values, mut length) = ([0; N], 0);
+    for slot in slots.range() {
+        match write_simple_value(heap, Kind::of(slots.get(slot)), &mut values[length..]) {
+            Some(written) if 2 + 5 * count + length + written <= N => length += written,
+            _ => return false,
+        }
+    }
+    let write = |all: &[OwnProperty<'_>]| {
+        (all.len() == count).then_some(())?;
+        let (header, mut rest) = to.split_first_chunk_mut()?;
+        *header = [tag::FLAT_OBJECT, count as u8];
+        for (property, slot) in all.iter().zip(0..) {
+            let (name, room);
+            name = Text::of(property.name);
+            (room, rest) = rest.split_at_mut_checked(4 + name.bytes.len())?;
+            room[..4].copy_from_slice(&format::text_header(name).to_le_bytes());
+            room[4..].copy_from_slice(name.bytes);
+            (property.slot == slot).then_some(())?;
+        }
+        rest.get_mut(..length)?.copy_from_slice(&values[..length]);
+        Some(())
+    };
+    matches!(object.with_enumerable_slots(heap, write), Ok(Some(())))
 }
 
 /// With their indices, up to the first cell. Returns the index of what is next.

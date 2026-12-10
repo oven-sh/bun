@@ -12,7 +12,7 @@ use bun_threading::Guarded;
 
 use super::GlobalScope;
 use super::active_object::ActiveObjects;
-use crate::bindgen::{JsHeap, JsLocal, JsScope, JsWeak, WeakValue};
+use crate::bindgen::{JsHeap, JsLocal, JsScope, WeakRealm, WeakValue};
 use crate::cpp_task::CppTask;
 use crate::event_loop::EventLoopKeepAlive;
 use crate::generated_bindgen::dom_context::cpp_DomContext as cpp;
@@ -36,7 +36,7 @@ enum Kind {
 }
 
 struct Realm {
-    global: JsWeak<JSGlobalObject>,
+    global: WeakRealm,
     /// The heap can be gone, too.
     is_destroyed: Cell<bool>,
 }
@@ -99,7 +99,7 @@ impl DomContext {
     }
 
     #[inline]
-    fn global(&self) -> Option<&JsWeak<JSGlobalObject>> {
+    fn global(&self) -> Option<&WeakRealm> {
         match &self.graph().map_or(self, |it| &it.realm).kind {
             Kind::Realm(realm) if !realm.is_destroyed.get() => Some(&realm.global),
             _ => None,

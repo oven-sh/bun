@@ -20,7 +20,7 @@ use crate::{
 mod cells;
 pub use cells::{
     Collection, DirectValue, Fillable, Fresh, FreshIfFillable, Inherits, JsCellClass, JsHandle,
-    JsHidden, JsWeak, OrdinaryElements, Slots, WeakValue, WeakWrapper,
+    JsHidden, OrdinaryElements, Slots, WeakRealm, WeakValue, WeakWrapper,
 };
 pub(crate) use cells::{Maybe, OrEmpty};
 #[path = "bindgen/extern_types.rs"]

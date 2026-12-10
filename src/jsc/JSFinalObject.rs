@@ -279,10 +279,15 @@ unsafe extern "C" {
         heap: &JsHeap<'a>,
         property_count: usize,
     ) -> OrEmpty<Shape<'a>>;
-    safe fn JSC__Structure__existingTransition<'a>(
+    safe fn JSC__Structure__existingTransitionLatin1<'a>(
         shape: Shape<'a>,
         heap: &JsHeap<'a>,
-        latin1_name: &FfiSlice<'_>,
+        name: &FfiSlice<'_>,
+    ) -> OrEmpty<Shape<'a>>;
+    safe fn JSC__Structure__existingTransitionUTF16<'a>(
+        shape: Shape<'a>,
+        heap: &JsHeap<'a>,
+        name: &FfiSlice<'_, u16>,
     ) -> OrEmpty<Shape<'a>>;
     safe fn JSC__Structure__slotCount(shape: Shape<'_>) -> usize;
     safe fn JSC__Structure__inlineCapacity(shape: Shape<'_>) -> usize;
@@ -322,8 +327,12 @@ impl<'a> Shape<'a> {
 
     /// `self` and one more property, if an object has had that shape.
     #[inline]
-    pub fn existing_with(self, heap: &JsHeap<'a>, latin1_name: &[u8]) -> Option<Self> {
-        JSC__Structure__existingTransition(self, heap, &latin1_name.into()).get()
+    pub fn existing_with_latin1(self, heap: &JsHeap<'a>, name: &[u8]) -> Option<Self> {
+        JSC__Structure__existingTransitionLatin1(self, heap, &name.into()).get()
+    }
+
+    pub fn existing_with_utf16(self, heap: &JsHeap<'a>, name: &[u16]) -> Option<Self> {
+        JSC__Structure__existingTransitionUTF16(self, heap, &FfiSlice::new(name)).get()
     }
 
     /// All properties are `undefined`.

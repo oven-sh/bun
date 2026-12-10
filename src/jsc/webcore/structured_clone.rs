@@ -203,6 +203,7 @@ pub(crate) struct Scratch {
     serializer: Kept<serializer::Scratch>,
     deserializer: Kept<deserializer::Scratch>,
     copier: Kept<copier::Scratch>,
+    memory_of_strings: deserializer::UnreportedMemory,
 }
 
 impl Scratch {

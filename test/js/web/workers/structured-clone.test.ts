@@ -2156,6 +2156,68 @@ describe("deserialize() of objects that no serializer writes", () => {
       }
     });
 
+    test("small objects of simple values that have more than meets the eye", () => {
+      class Private {
+        #hidden = 0;
+        id = 1;
+        kind = "a";
+      }
+      const reused: any = { a: 1, b: 2, c: 3 };
+      delete reused.a;
+      reused.d = 4;
+      const lacksLast: any = { a: 1, b: 2 };
+      delete lacksLast.b;
+      const emptied: any = { a: 1 };
+      delete emptied.a;
+      const cases: [object, unknown[][]][] = [
+        [reused, Object.entries({ b: 2, c: 3, d: 4 })],
+        [lacksLast, [["a", 1]]],
+        [emptied, []],
+        [new Private(), Object.entries({ id: 1, kind: "a" })],
+        [{ [Symbol("first")]: 0, a: 1, b: "b" }, Object.entries({ a: 1, b: "b" })],
+        [{ a: 1, b: "b", [Symbol("last")]: 0 }, Object.entries({ a: 1, b: "b" })],
+        [Object.defineProperty({ a: 1, b: 2, c: 3 }, "b", { enumerable: false }), Object.entries({ a: 1, c: 3 })],
+        [Object.defineProperty({}, "only", { value: 1 }), []],
+        [{ 名前: "あ", "": null, é: -0 }, Object.entries({ 名前: "あ", "": null, é: -0 })],
+      ];
+      for (let round = 0; round < 3; round++) {
+        for (const [object, entries] of cases) {
+          const result = clone(object);
+          expect(Reflect.ownKeys(result).map(key => [key, result[key]])).toEqual(entries);
+        }
+      }
+      const marked = {};
+      markAsUncloneable(marked);
+      expect(() => clone(marked)).toThrow("The object can not be cloned.");
+    });
+
+    test("small objects of every length, with every kind of value at the end", () => {
+      for (const last of [true, false, null, undefined, 0, 1, -7, 1.5, "", "x", "あ"]) {
+        for (let length = 0; length < 100; length++) {
+          const text = Buffer.alloc(length, "t").toString();
+          for (const object of [{ text, last }, { [text]: last }]) {
+            expect(Object.entries(clone(object))).toEqual(Object.entries(object));
+          }
+        }
+      }
+    });
+
+    test("rows with many names of two kinds, and rows that only look alike", () => {
+      const names = (prefix: string, length: number) => Array.from({ length }, (_, i) => prefix + i);
+      const nested = Array.from({ length: 5 }, (_, row) =>
+        Object.assign(withNames(names("outer", 130), row), { inner: withNames(names("inner", 140), -row) }),
+      );
+      const alike = Array.from({ length: 5 }, (_, row) => withNames(["id", "own" + row, ...names("n", 140)], row));
+      for (const rows of [nested, alike]) {
+        const result = clone(rows);
+        expect(result.map(Object.keys)).toEqual(rows.map(Object.keys));
+        expect(result).toEqual(rows);
+        delete result[3][Object.keys(rows[3])[0]];
+        result[3].added = true;
+        expect(result.toSpliced(3, 1).map(Object.entries)).toEqual(rows.toSpliced(3, 1).map(Object.entries));
+      }
+    });
+
     test("what has been added to an earlier clone by the same name", () => {
       const add: ((it: any) => unknown)[] = [
         it => (it[Symbol("next")] = 1),

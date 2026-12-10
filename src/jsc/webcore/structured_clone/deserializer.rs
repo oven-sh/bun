@@ -1,3 +1,5 @@
+use core::cell::Cell;
+
 use bun_core::{RacyBytes, WTFStringImplStruct};
 
 use super::format::{
@@ -42,7 +44,6 @@ pub(super) struct Scratch {
     absent_buffers: Vec<u32>,
     /// Of the sparse arrays, with their indices in `objects`. The engine sizes a first vector by the length.
     late_lengths: Vec<(u32, u32)>,
-    memory_of_strings: UnreportedMemory,
 }
 
 impl Scratch {
@@ -305,18 +306,18 @@ impl NameLists {
 
 /// In bytes. The engine does not count the native memory of a short string.
 #[derive(Default)]
-struct UnreportedMemory(usize);
+pub(super) struct UnreportedMemory(Cell<usize>);
 
 impl UnreportedMemory {
     const MAX: usize = 1 << 16;
 
     #[inline]
-    fn copy<'a>(&mut self, heap: &JsHeap<'a>, text: RacyText<'_>) -> Result<JsLocal<'a, JSString>> {
+    fn copy<'a>(&self, heap: &JsHeap<'a>, text: RacyText<'_>) -> Result<JsLocal<'a, JSString>> {
         if text.bytes.len() > LONG_STRING {
             heap.check_before_allocating()?;
-        } else {
-            self.0 += size_of::<WTFStringImplStruct>() + text.bytes.len();
-            if self.0 > Self::MAX {
+        } else if text.bytes.len() > 1 {
+            (self.0).update(|it| it + size_of::<WTFStringImplStruct>() + text.bytes.len());
+            if self.0.get() > Self::MAX {
                 self.report(heap)?;
             }
         }
@@ -324,8 +325,8 @@ impl UnreportedMemory {
     }
 
     #[cold]
-    fn report(&mut self, heap: &JsHeap<'_>) -> Result<()> {
-        heap.report_extra_memory(JsLocal::UNDEFINED, core::mem::take(&mut self.0));
+    fn report(&self, heap: &JsHeap<'_>) -> Result<()> {
+        heap.report_extra_memory(JsLocal::UNDEFINED, self.0.take());
         Ok(heap.check_before_allocating()?)
     }
 }
@@ -347,8 +348,8 @@ struct Deserializer<'s, 'h, 'a, 'i> {
     /// For an index in `objects`, while there are no more than this mask says.
     object_index_width: u32,
     object_index_mask: u32,
-    /// How many names the last dictionary had, and the first and the last of them.
-    last_dictionary: [u32; 3],
+    /// Hashes of their names.
+    recent_dictionaries: [u32; 4],
     /// Of the pending objects, how many something inside of them has referred to.
     created_early: u32,
     /// Zero while there are such objects.
@@ -367,6 +368,7 @@ struct Deserializer<'s, 'h, 'a, 'i> {
     texts: Strings<'s, 'a>,
     /// By attachment.
     transferred: MarkedList<'s, JsLocal<'a, JSArrayBuffer>>,
+    memory_of_strings: &'s UnreportedMemory,
     scratch: &'s mut Scratch,
 }
 
@@ -385,7 +387,10 @@ pub(super) fn read_bytes<'a>(
     match ahead.u8()? {
         tag::UNDEFINED..=tag::DOUBLE => input.immediate(),
         tag::STRING if let StringHeader::Inline(header) = ahead.string_header()? => {
-            Ok(heap.copy_text(ahead.text(header)?)?.as_value())
+            let memory_of_strings = &super::Scratch::get().memory_of_strings;
+            Ok(memory_of_strings
+                .copy(heap, ahead.text(header)?)?
+                .as_value())
         }
         _ => read(heap, &[], input, version, purpose.has_blobs(), None),
     }
@@ -401,7 +406,12 @@ pub(super) fn read_message<'a>(
     let mut ahead = input;
     match ahead.u8()? {
         tag::UNDEFINED..=tag::DOUBLE => input.immediate(),
-        tag @ (tag::LATIN1 | tag::UTF16) => Ok(heap.copy_text(ahead.short_text(tag)?)?.as_value()),
+        tag @ (tag::LATIN1 | tag::UTF16) => {
+            let memory_of_strings = &super::Scratch::get().memory_of_strings;
+            Ok(memory_of_strings
+                .copy(heap, ahead.short_text(tag)?)?
+                .as_value())
+        }
         tag::ATTACHED_TEXT => {
             let string = envelope.attached.take_string(ahead.u32()? as usize)?;
             Ok(heap.adopt_shared_string(string).as_value())
@@ -425,17 +435,20 @@ fn read_flat_object<'a>(heap: &JsHeap<'a>, bytes: &[u8]) -> Option<Result<JsLoca
     let (&[_, count], mut rest) = bytes.split_first_chunk()?;
     let shape = existing_shape(heap, count.into(), take_names(&mut rest, count.into()))?;
     let mut input = Reader { rest: rest.into() };
+    let memory_of_strings = &super::Scratch::get().memory_of_strings;
     let mut read = || {
         heap.check_before_allocating()?;
         let object = shape.create_blank_object(heap);
         let slots = InlineSlots::of_fresh(object);
         for slot in 0..count.into() {
-            let value = match input.try_immediate() {
-                Some(value) => value,
-                None => {
-                    let tag = input.u8()?;
-                    heap.copy_text(input.short_text(tag)?)?.as_value()
+            let mut ahead = input;
+            let value = match ahead.u8()? {
+                tag @ (tag::LATIN1 | tag::UTF16) => {
+                    let text = ahead.short_text(tag)?;
+                    input = ahead;
+                    memory_of_strings.copy(heap, text)?.as_value()
                 }
+                _ => input.immediate()?,
             };
             slots.set(heap, slot, value);
         }
@@ -452,8 +465,8 @@ fn read<'a, 'i>(
     has_blobs: bool,
     envelope: Option<Envelope<'i, 'a>>,
 ) -> Result<JsLocal<'a>> {
-    let kept = &super::Scratch::get().deserializer;
-    let (mut scratch, length) = (kept.take()?, input.rest.len());
+    let kept = super::Scratch::get();
+    let (mut scratch, length) = (kept.deserializer.take()?, input.rest.len());
     let result = Rooted::scope(|rooted| {
         Deserializer {
             heap,
@@ -466,7 +479,7 @@ fn read<'a, 'i>(
             index_mask: 0xFF,
             object_index_width: 1,
             object_index_mask: 0xFF,
-            last_dictionary: [0; 3],
+            recent_dictionaries: [0; 4],
             created_early: 0,
             max_unchecked_values: MAX_PENDING_VALUES,
             // An element takes 5 bytes or more, and the engine has a vector for an array that is an eighth full.
@@ -479,12 +492,13 @@ fn read<'a, 'i>(
             shapes: rooted.shapes,
             texts: rooted.texts,
             transferred: rooted.transferred,
+            memory_of_strings: &kept.memory_of_strings,
             scratch: &mut scratch,
         }
         .run()
     });
     scratch.finish(length);
-    kept.put(scratch);
+    kept.deserializer.put(scratch);
     result
 }
 
@@ -1004,7 +1018,7 @@ impl<'h, 'a, 'i> Deserializer<'_, 'h, 'a, 'i> {
         let existing = if count <= format::MAX_NAMES_OF_SHAPE {
             existing_shape(self.heap, count, self.pending_names(pending))
         } else if let Some(dictionary) = self.try_create_dictionary(pending) {
-            if !self.is_like_last_dictionary(pending) {
+            if !self.is_like_recent_dictionary(pending) {
                 let start = pending.values as usize;
                 return Ok((
                     dictionary.create_object(self.heap, self.values, start),
@@ -1040,10 +1054,15 @@ impl<'h, 'a, 'i> Deserializer<'_, 'h, 'a, 'i> {
     }
 
     /// A guess.
-    fn is_like_last_dictionary(&mut self, pending: Pending) -> bool {
-        let names = &self.scratch.names[pending.names as usize..];
-        let this = [names.len() as u32, names[0], names[names.len() - 1]];
-        core::mem::replace(&mut self.last_dictionary, this) == this
+    fn is_like_recent_dictionary(&mut self, pending: Pending) -> bool {
+        let names = self.scratch.names[pending.names as usize..].iter();
+        let hash = names.fold(0, |hash: u32, &name| {
+            (hash.rotate_left(5) ^ name).wrapping_mul(0x9E37_79B9)
+        });
+        let is_recent = self.recent_dictionaries.contains(&hash);
+        self.recent_dictionaries.rotate_right(1);
+        self.recent_dictionaries[0] = hash;
+        is_recent
     }
 
     /// Takes the values.
@@ -1480,7 +1499,7 @@ impl<'h, 'a, 'i> Deserializer<'_, 'h, 'a, 'i> {
     fn new_string(&mut self, header: u32) -> Result<JsLocal<'a, JSString>> {
         let text = self.input.text(header)?;
         self.add_to_pool(Pooled::NO_NAME_YET);
-        let string = self.scratch.memory_of_strings.copy(self.heap, text)?;
+        let string = self.memory_of_strings.copy(self.heap, text)?;
         self.pooled.push(string);
         Ok(string)
     }
@@ -1492,7 +1511,7 @@ impl<'h, 'a, 'i> Deserializer<'_, 'h, 'a, 'i> {
         }
         let scratch = &mut *self.scratch;
         let text = scratch.copied_names.text(scratch.strings[index as usize]);
-        let string = scratch.memory_of_strings.copy(self.heap, text.into())?;
+        let string = self.memory_of_strings.copy(self.heap, text.into())?;
         self.pooled.set(index as usize, string);
         Ok(string)
     }
@@ -1504,7 +1523,7 @@ impl<'h, 'a, 'i> Deserializer<'_, 'h, 'a, 'i> {
             bytes: self.input.take(length.into())?,
             is_8bit: tag == tag::LATIN1,
         };
-        let string = self.scratch.memory_of_strings.copy(self.heap, text)?;
+        let string = self.memory_of_strings.copy(self.heap, text)?;
         self.texts.push(string);
         Ok(string.as_value())
     }
@@ -1915,7 +1934,6 @@ fn may_be_index(name: Text<'_>) -> bool {
     name.is_8bit && (1..=10).contains(&digits.len()) && digits.iter().all(u8::is_ascii_digit)
 }
 
-/// It has fewer slots if a name came twice, or was that of an element.
 /// Follows the transitions of the engine.
 #[inline]
 fn existing_shape<'a, 'n>(
@@ -1924,8 +1942,11 @@ fn existing_shape<'a, 'n>(
     mut names: impl Iterator<Item = Text<'n>>,
 ) -> Option<Shape<'a>> {
     let shape = names.try_fold(heap.empty_shape(count)?, |shape, name| {
-        let name = Some(name).filter(|it| it.is_8bit && it.bytes.len() <= MAX_SHORT_NAME)?;
-        shape.existing_with(heap, name.bytes)
+        let name = Some(name).filter(|it| it.bytes.len() <= MAX_SHORT_NAME)?;
+        match name.is_8bit {
+            true => shape.existing_with_latin1(heap, name.bytes),
+            false => shape.existing_with_utf16(heap, name.utf16_in(&mut Aligned::new())),
+        }
     });
     shape.filter(|&it| it.slot_count() == count)
 }
@@ -1940,6 +1961,7 @@ fn take_names<'b, 'i>(bytes: &'b mut &'i [u8], count: u32) -> impl Iterator<Item
     })
 }
 
+/// It has fewer slots if a name came twice, or was that of an element.
 fn shape_with<'a>(object: NewObject<'_, 'a>, count: usize) -> Option<Shape<'a>> {
     let shape = object.shape();
     shape.filter(|&it| it.slot_count() == count)

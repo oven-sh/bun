@@ -125,7 +125,8 @@ extern "C" EncodedJSValue JSC__Structure__emptyWithRoomFor(JSGlobalObject* globa
     return makesDictionary(propertyCount) ? EncodedJSValue {} : JSValue::encode(emptyStructure(globalObject, propertyCount));
 }
 
-static NEVER_INLINE Structure* findAmongTransitions(VM& vm, Structure* shape, std::span<const Latin1Character> name)
+template<typename CharacterType>
+static NEVER_INLINE Structure* findAmongTransitions(VM& vm, Structure* shape, std::span<const CharacterType> name)
 {
     if (Structure* next = vm.jsonCache().getTransition(shape, name))
         return next;
@@ -143,10 +144,9 @@ static NEVER_INLINE Structure* findAmongTransitions(VM& vm, Structure* shape, st
 }
 
 // As JSON.parse finds it.
-extern "C" EncodedJSValue JSC__Structure__existingTransition(Structure* shape, JSGlobalObject* globalObject, const FfiSlice<uint8_t>& latin1Name)
+template<typename CharacterType>
+static EncodedJSValue existingTransition(VM& vm, Structure* shape, std::span<const CharacterType> name)
 {
-    VM& vm = globalObject->vm();
-    auto name = byteCast<Latin1Character>(latin1Name.span());
     Structure* next = shape->trySingleTransition();
     if (!next)
         next = findAmongTransitions(vm, shape, name);
@@ -157,6 +157,9 @@ extern "C" EncodedJSValue JSC__Structure__existingTransition(Structure* shape, J
     PropertyOffset nextOffset = shape->maxOffset() + 1;
     return next->transitionOffset() == (nextOffset == static_cast<PropertyOffset>(shape->inlineCapacity()) ? firstOutOfLineOffset : nextOffset) ? JSValue::encode(next) : EncodedJSValue {};
 }
+
+extern "C" EncodedJSValue JSC__Structure__existingTransitionLatin1(Structure* shape, JSGlobalObject* globalObject, const FfiSlice<uint8_t>& name) { return existingTransition(globalObject->vm(), shape, byteCast<Latin1Character>(name.span())); }
+extern "C" EncodedJSValue JSC__Structure__existingTransitionUTF16(Structure* shape, JSGlobalObject* globalObject, const FfiSlice<char16_t>& name) { return existingTransition(globalObject->vm(), shape, name.span()); }
 
 extern "C" EncodedJSValue JSC__JSFinalObject__shape(JSFinalObject* object)
 {

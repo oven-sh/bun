@@ -195,13 +195,6 @@ impl<T> Clone for JsHidden<'_, T> {
 }
 impl<T> Copy for JsHidden<'_, T> {}
 
-impl<T> JsHidden<'_, T> {
-    pub fn downgrade(self) -> JsWeak<T> {
-        // SAFETY: it is a cell, and alive.
-        JsWeak(unsafe { JSC__WeakImpl__allocate(self.0) }, PhantomData)
-    }
-}
-
 bun_opaque::opaque_handle! {
     struct WeakImpl;
 }
@@ -228,25 +221,17 @@ impl Drop for OwnedWeakImpl {
     }
 }
 
-/// A [`JsHidden`] that outlives its call, and keeps nothing alive.
-pub struct JsWeak<T>(OwnedWeakImpl, PhantomData<*const T>);
-
-impl<T> JsWeak<T> {
-    #[inline]
-    pub fn get<'a>(&self, heap: &JsHeap<'a>) -> Option<JsHidden<'a, T>> {
-        let cell = self.0.get(heap);
-        (!cell.is_empty()).then_some(JsHidden(cell, PhantomData, PhantomData))
-    }
-}
+/// A global object that outlives its call, and is not kept alive.
+pub struct WeakRealm(OwnedWeakImpl);
 
 impl JsHeap<'_> {
-    pub fn downgrade_realm(&self) -> JsWeak<crate::JSGlobalObject> {
-        let global = self.global_object().to_js_value();
-        JsHidden(global, PhantomData, PhantomData).downgrade()
+    pub fn downgrade_realm(&self) -> WeakRealm {
+        // SAFETY: it is a cell, and alive.
+        WeakRealm(unsafe { JSC__WeakImpl__allocate(self.global_object().to_js_value()) })
     }
 }
 
-impl JsWeak<crate::JSGlobalObject> {
+impl WeakRealm {
     #[inline]
     pub fn realm<'h, 'a>(&self, heap: &'h JsHeap<'a>) -> Option<&'h JsHeap<'a>> {
         // SAFETY: a `JsHeap` is a global object, and this one is alive.
@@ -254,7 +239,7 @@ impl JsWeak<crate::JSGlobalObject> {
     }
 }
 
-/// As [`JsWeak`], of a [`JsWrapper`].
+/// As [`WeakRealm`], of a [`JsWrapper`].
 pub struct WeakWrapper<T>(OwnedWeakImpl, PhantomData<*const T>);
 
 impl<T> JsWrapper<'_, T> {
@@ -272,7 +257,7 @@ impl<T> WeakWrapper<T> {
     }
 }
 
-/// As [`JsWeak`], of any value. What is no cell does not go away.
+/// As [`WeakRealm`], of any value. What is no cell does not go away.
 pub struct WeakValue(CellOrNot);
 
 enum CellOrNot {

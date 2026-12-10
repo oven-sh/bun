@@ -3438,6 +3438,11 @@ impl<'a> Resolver<'a> {
     /// `Some(MatchStatus::NotFound)` means that "exports" does not have `subpath`. That ends the
     /// search: the caller must not look in another directory.
     ///
+    /// `search_dir_info` is the directory that the caller searches from. In the `node_modules`
+    /// walk it is the ancestor that has the `node_modules` folder, not the importer's directory.
+    /// It becomes `MatchResult::dir_info` for `./package.json`, where it selects the "browser"
+    /// scope that remaps the result.
+    ///
     /// Inline for the `node_modules` walk, which is the hot caller. The other callers share
     /// [`Self::resolve_from_package_exports_outlined`].
     #[inline(always)]
@@ -3446,7 +3451,7 @@ impl<'a> Resolver<'a> {
         subpath: &[u8],
         abs_package_path: &[u8],
         pkg_dir_info: DirInfoRef,
-        importer_dir_info: DirInfoRef,
+        search_dir_info: DirInfoRef,
         kind: ast::ImportKind,
         out: &mut MatchResult,
     ) -> Option<MatchStatus> {
@@ -3530,7 +3535,7 @@ impl<'a> Resolver<'a> {
                 dirname_fd: pkg_dir_info.get_file_descriptor(),
                 file_fd: FD::INVALID,
                 package_json: Some(package_json),
-                dir_info: Some(importer_dir_info),
+                dir_info: Some(search_dir_info),
                 ..Default::default()
             };
             return Some(MatchStatus::Success);
@@ -3546,7 +3551,7 @@ impl<'a> Resolver<'a> {
         subpath: &[u8],
         abs_package_path: &[u8],
         pkg_dir_info: DirInfoRef,
-        importer_dir_info: DirInfoRef,
+        search_dir_info: DirInfoRef,
         kind: ast::ImportKind,
         out: &mut MatchResult,
     ) -> Option<MatchStatus> {
@@ -3554,7 +3559,7 @@ impl<'a> Resolver<'a> {
             subpath,
             abs_package_path,
             pkg_dir_info,
-            importer_dir_info,
+            search_dir_info,
             kind,
             out,
         )
@@ -3568,7 +3573,7 @@ impl<'a> Resolver<'a> {
         &mut self,
         node_path: &[u8],
         esm: &crate::package_json::Package<'_>,
-        importer_dir_info: DirInfoRef,
+        search_dir_info: DirInfoRef,
         kind: ast::ImportKind,
         out: &mut MatchResult,
     ) -> Option<MatchStatus> {
@@ -3586,7 +3591,7 @@ impl<'a> Resolver<'a> {
             esm.subpath,
             abs_package_path,
             pkg_dir_info,
-            importer_dir_info,
+            search_dir_info,
             kind,
             out,
         )

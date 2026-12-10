@@ -7338,8 +7338,9 @@ __attribute__((minsize)) static JSC::EncodedJSValue mockModule(JSC::JSGlobalObje
                 RETURN_IF_EXCEPTION(scope, {});
             }
             // The loader has no compiled files, but may have importers that run from source.
-            // The pass also evicts whatever failed, so it is made only if `bun test` makes one: if an earlier test file or a preload has run the module.
-            if (!previous && (wasEvaluatedBeforeTestFile || hasFailedPlainEntry || wasInEarlierFailedGraph || wasLinkedByEarlierFailedLoad)) {
+            // The pass also evicts whatever failed, so it is made only if `bun test` makes one: if an earlier test file or a preload has run the module, or the mock of a preload.
+            bool isOverMockOfPreload = previous && previous->isFromPreload && !mock->isFromPreload && previous->state == JSModuleMock::State::Settled;
+            if (isOverMockOfPreload || (!previous && (wasEvaluatedBeforeTestFile || hasFailedPlainEntry || wasInEarlierFailedGraph || wasLinkedByEarlierFailedLoad))) {
                 ModulesToEvict evict;
                 evict.keepsFailuresOfCompiledProgram = true;
                 evict.onlyImportersFromEarlierTestFiles = true;

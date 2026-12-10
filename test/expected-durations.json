@@ -20,6 +20,10 @@
     "default": 5000,
     "asan": 14000
   },
+  "aot/a-mock-over-a-preloads-mock-after-a-test-file-that-reset-the-modules.test.ts": {
+    "default": 5000,
+    "asan": 14000
+  },
   "aot/a-mock-over-what-a-helper-mocked-during-the-load.test.ts": {
     "default": 5000,
     "asan": 14000

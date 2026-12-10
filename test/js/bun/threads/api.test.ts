@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { bunEnv, bunExe, isWindows } from "harness";
+import { bunEnv, bunExe, isASAN, isDebug, isWindows } from "harness";
 
 async function spawn(...cmd: string[]) {
   await using proc = Bun.spawn({ cmd, env: bunEnv, stderr: "pipe" });
@@ -69,6 +69,49 @@ describe.concurrent("Thread", () => {
         console.log(runInNewContext(source), (0, eval)(source), new Thread(() => realm.evaluate(source)).join());
       `),
     ).toEqual(prints("true:0 true:0 true:1"));
+  });
+
+  test("does not cost a copy of the application", async () => {
+    const { stdout, stderr, exitCode } = await run(`
+      const application = [require("node:http"), Array.from({ length: 200_000 }, (_, id) => ({ id }))];
+      const gate = { waiting: 0, isOpen: false };
+      function park(count) {
+        const total = gate.waiting + count;
+        while (count--) {
+          new Thread(() => {
+            Atomics.add(gate, "waiting", application[1][1].id);
+            Atomics.notify(gate, "waiting");
+            Atomics.wait(gate, "isOpen", false);
+          });
+        }
+        for (let waiting; (waiting = Atomics.load(gate, "waiting")) < total; ) Atomics.wait(gate, "waiting", waiting);
+        return process.memoryUsage.rss();
+      }
+      const before = park(1);
+      console.log((park(32) - before) / 32 / 2 ** 20);
+      Atomics.store(gate, "isOpen", true);
+      Atomics.notify(gate, "isOpen");
+    `);
+    expect(stderr).toBe("");
+    expect(parseFloat(stdout)).toBeLessThan(isASAN || isDebug ? 8 : 2);
+    expect(exitCode).toBe(0);
+  });
+
+  test("can use console and the globals, but not a host object of another thread", async () => {
+    expect(
+      await run(`
+        using server = Bun.serve({ port: 0, fetch: () => new Response() });
+        globalThis.greeting = "hello";
+        new Thread(() => {
+          console.log(greeting, new URL("http://a/b").pathname);
+          try {
+            server.reload({ fetch: () => new Response() });
+          } catch (error) {
+            console.log(error instanceof ConcurrentAccessError);
+          }
+        }).join();
+      `),
+    ).toEqual(prints("hello /b\ntrue"));
   });
 
   test.skipIf(isWindows)("join() throws if there was no file descriptor for its event loop", async () => {

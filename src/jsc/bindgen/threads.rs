@@ -153,9 +153,13 @@ pub fn if_shared<T: Claimable, R>(value: JSValue, f: impl FnOnce(&T) -> R) -> Op
 /// Lets other threads at the receiver of a `"locked"` member that is done with it.
 #[inline]
 pub fn without_locks<R>(f: impl FnOnce() -> R) -> R {
-    let token = js_threads::enabled().then(|| Bun__Bindgen__suspendLocks());
+    let token = if js_threads::enabled() {
+        Bun__Bindgen__suspendLocks()
+    } else {
+        0
+    };
     let result = f();
-    if let Some(token) = token {
+    if token != 0 {
         // SAFETY: from the call above, and `f` has unlocked what it has locked.
         unsafe { Bun__Bindgen__resumeLocks(token) };
     }

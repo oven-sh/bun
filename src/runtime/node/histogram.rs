@@ -28,7 +28,7 @@ pub(crate) struct Histogram {
     interval: Option<(Rc<Interval>, Cell<bool>)>,
 }
 
-// SAFETY: `counts` has its lock, and only `"owner"` members use `interval`.
+// SAFETY: `counts` has its lock, and only `"owner"` members use `interval`. It holds nothing of a VM.
 unsafe impl Sync for Histogram {}
 
 /// The bytes of the counts. An atomic because a marking thread reads it. It is only a hint to the GC, and nothing is

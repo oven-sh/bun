@@ -1,47 +1,63 @@
-import { describe, expect, test } from "bun:test";
+import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { bunEnv, bunExe, isWindows, tempDir, tls } from "harness";
 import { join } from "node:path";
 
 const env = {
   ...Object.fromEntries(Object.entries(bunEnv).filter(([name]) => !/_proxy$/i.test(name))),
   NODE_NO_WARNINGS: "1",
+  TEST_BUN: bunExe(),
   TEST_TLS: JSON.stringify(tls),
 };
 
-function spawn(scenario: string, options?: object) {
-  return Bun.spawn({
-    cmd: [bunExe(), "--useJSThreads", join(import.meta.dir, "io-fixture.ts"), scenario],
-    env,
-    stdin: "pipe",
-    stderr: "pipe",
-    ...options,
-  });
-}
-
-async function run(scenario: string, options?: object) {
-  using dir = tempDir("threads-io", {});
-  await using proc = spawn(scenario, { cwd: String(dir), ...options });
-  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
-  return { stdout, stderr, exitCode };
-}
-
+const fixture = join(import.meta.dir, "io-fixture.ts");
 const success = (result: unknown) => ({ stdout: JSON.stringify(result) + "\n", stderr: "", exitCode: 0 });
-
-async function expectResult(scenario: string, result: unknown) {
-  expect(await run(scenario)).toEqual(success(result));
-}
-
-async function runWithChannel(scenario: string, serialization = "json") {
-  const messages: unknown[] = [];
-  const { promise: disconnected, resolve: onDisconnect } = Promise.withResolvers();
-  const result = await run(scenario, { serialization, ipc: (it: unknown) => messages.push(it), onDisconnect });
-  await disconnected;
-  return { messages, ...result };
-}
-
 const perThread = <T>(result: (index: number) => T) => [0, 1, 2, 3].map(result);
 
-describe.concurrent("I/O on threads", () => {
+describe.concurrent.each(["interpreted", "compiled"])("I/O on threads, %s", mode => {
+  let command = [bunExe(), "--useJSThreads", fixture];
+
+  if (mode === "compiled") {
+    let dir: ReturnType<typeof tempDir>;
+    afterAll(() => dir[Symbol.dispose]());
+    beforeAll(async () => {
+      dir = tempDir("threads-io-compiled", {});
+      command = [join(String(dir), isWindows ? "io.exe" : "io")];
+      const cmd = [bunExe(), "compile", fixture, "--outfile", command[0]];
+      await using proc = Bun.spawn({ cmd, env: bunEnv, stdout: "ignore", stderr: "pipe" });
+      const [stderr, exitCode] = await Promise.all([proc.stderr.text(), proc.exited]);
+      expect({ stderr, exitCode }).toMatchObject({ exitCode: 0 });
+    }, 120_000);
+  }
+
+  function spawn(scenario: string, options?: object) {
+    return Bun.spawn({
+      cmd: [...command, scenario],
+      env,
+      stdin: "pipe",
+      stderr: "pipe",
+      ...options,
+    });
+  }
+
+  async function run(scenario: string, options?: object) {
+    using dir = tempDir("threads-io", {});
+    await using proc = spawn(scenario, { cwd: String(dir), ...options });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    return { stdout, stderr, exitCode };
+  }
+
+  async function expectResult(scenario: string, result: unknown) {
+    expect(await run(scenario)).toEqual(success(result));
+  }
+
+  async function runWithChannel(scenario: string, serialization = "json") {
+    const messages: unknown[] = [];
+    const { promise: disconnected, resolve: onDisconnect } = Promise.withResolvers();
+    const result = await run(scenario, { serialization, ipc: (it: unknown) => messages.push(it), onDisconnect });
+    await disconnected;
+    return { messages, ...result };
+  }
+
   test.each(
     Object.entries({
       "synchronous fs": perThread(i => `${i},xy ${i}xy 3 b,file ${i}/missing`),
@@ -50,7 +66,6 @@ describe.concurrent("I/O on threads", () => {
       "path changes after it is validated": "whole",
       "readSync into WebAssembly memory": [0, 97, 98, 99, 0, 97, 98, 0],
       "collects during spawnSync": [7, 7],
-      "collects during calls that do not end": true,
       "compression and key derivation": perThread(() => "true,true,true,true,fdbabe1c"),
       "fetch": perThread(i => `${i}0,${i}1,${i}2`),
       "location of another thread's server": perThread(() => "http://127.0.0.1:PORT/ 127.0.0.1 PORT"),
@@ -94,6 +109,15 @@ describe.concurrent("I/O on threads", () => {
     });
   });
 
+  test("the callback of process.send runs on the main thread", async () => {
+    expect(await runWithChannel("callback of process.send")).toEqual({ messages: ["sent"], ...success(0) });
+  });
+
+  test("process.channel.unref lets the process end", async () => {
+    const result = await runWithChannel("process.channel.unref");
+    expect(result).toEqual({ messages: [], stdout: "", stderr: "", exitCode: 0 });
+  });
+
   test("process.send is the last thing that the process does", async () => {
     const result = await runWithChannel("process.send is the last thing that the process does");
     expect(result).toEqual({ messages: ["last"], stdout: "", stderr: "", exitCode: 0 });
@@ -115,6 +139,12 @@ describe.concurrent("I/O on threads", () => {
     });
     const result = await run("Redis", { env: { ...env, REDIS_URL: `redis://127.0.0.1:${server.port}` } });
     expect(result).toEqual(success(["first,second,main,0,1,2,3", 1, "ConcurrentAccessError"]));
+  });
+
+  test("collects during calls that do not end", async () => {
+    // Destroying the VM would wait for them.
+    const options = { env: { ...env, BUN_DESTRUCT_VM_ON_EXIT: undefined } };
+    expect(await run("collects during calls that do not end", options)).toEqual(success(true));
   });
 
   test("collects during prompt", async () => {

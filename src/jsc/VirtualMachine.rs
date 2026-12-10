@@ -1507,10 +1507,11 @@ impl VirtualMachine {
 
     fn has_queued_work_excluding_immediates(&self) -> bool {
         let el = self.event_loop();
+        // Refs before tasks: another thread posts its last task before it gives up its ref.
         self.active_tasks.get() > 0
+            || el.has_pending_refs()
             || el.has_pending_tasks()
             || el.has_yield_tasks()
-            || el.has_pending_refs()
     }
 
     fn has_immediates(&self) -> bool {

@@ -11,6 +11,7 @@
 #include <JavaScriptCore/JSGlobalObjectDebuggable.h>
 #include <JavaScriptCore/JSGlobalObjectDebugger.h>
 #include <JavaScriptCore/Debugger.h>
+#include <JavaScriptCore/VMGroup.h>
 #include <wtf/Condition.h>
 #include <wtf/NeverDestroyed.h>
 #include "GeneratedDomContext.h"
@@ -303,6 +304,7 @@ public:
             // messages we'll simply re-check once per second instead of
             // spinning at 100% CPU.
             {
+                JSC::BlockingScope blocking;
                 auto& wait = pausedWait();
                 Locker<Lock> waitLocker(wait.lock);
                 if (!isDoneProcessingEvents && !anyConnectionHasPendingWork(connections, closedCount)) {
@@ -338,6 +340,7 @@ public:
             if (!waitingForConnection)
                 return;
 
+            JSC::BlockingScope blocking;
             auto& wait = pausedWait();
             Locker<Lock> waitLocker(wait.lock);
             if (connections == currentConnections() && !anyConnectionHasPendingWork(connections, 0))
@@ -628,6 +631,9 @@ const JSC::ClassInfo JSBunInspectorConnection::s_info = { "BunInspectorConnectio
 
 extern "C" unsigned int Bun__createJSDebugger(Zig::GlobalObject* globalObject)
 {
+    if (auto* group = globalObject->vm().group())
+        group->generatesCodeForDebugger.store(true);
+
     {
         Locker<Lock> locker(inspectorConnectionsLock);
         if (inspectorConnections == nullptr) {

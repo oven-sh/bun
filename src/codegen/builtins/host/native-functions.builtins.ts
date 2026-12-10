@@ -1,13 +1,7 @@
 // The native functions that Bun's own modules make with $newCppFunction, each from the code of the function.
 import * as b from "bun-builtins-table";
 import { framesOfModuleGraphsCell, linkAboveNativeEmitterCell, moduleGraphsCell } from "./native-cells.ts";
-import {
-  answering,
-  comparedDeeply,
-  comparedDeeplyCalling,
-  deepComparison,
-  retainedByNativeCode,
-} from "./native-code.ts";
+import { answering, comparedDeeply, comparedDeeplyCalling, deepComparison } from "./native-code.ts";
 
 const cpp = (file: string, symbol: string): b.BuiltinPath => `native:NewCppFunction:${file}:${symbol}`;
 

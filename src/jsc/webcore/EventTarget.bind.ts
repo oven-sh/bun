@@ -1,6 +1,6 @@
 import * as b from "../../codegen/bindgen-lib.ts";
-import * as table from "../../codegen/builtins/lib.ts";
 import { targetsOfEventsCell } from "../../codegen/builtins/host/native-cells.ts";
+import * as table from "../../codegen/builtins/lib.ts";
 import { Event } from "./Event.bind.ts";
 
 export default b.module({ rustPath: "crate::webcore::event_target" });

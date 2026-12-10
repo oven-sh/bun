@@ -21,6 +21,17 @@ static JSC::JSWeakMap* standInsOfThisThread(JSC::JSGlobalObject* realm)
     return JSC::JSThread::current(realm)->locals(realm);
 }
 
+// Each thread has its own connection behind Bun.redis. A pointer, so that a program without it links none of its code.
+using CreateStandIn = JSC::JSCell* (*)(JSC::JSGlobalObject*);
+static std::atomic<CreateStandIn> createDefaultRedisClient;
+
+extern "C" void Bun__Bindgen__didCreateDefaultRedisClient(JSC::JSObject* client, CreateStandIn create)
+{
+    JSC::VM& vm = client->vm();
+    createDefaultRedisClient = create;
+    client->putDirect(vm, WebCore::builtinNames(vm).internalPrivateName(), JSC::jsBoolean(true));
+}
+
 JSC::JSCell* forThisThreadSlow(JSC::JSCell* cell)
 {
     JSC::VM& vm = cell->vm();
@@ -28,7 +39,10 @@ JSC::JSCell* forThisThreadSlow(JSC::JSCell* cell)
         return cell;
 
     auto* signal = dynamicDowncast<Generated::JSAbortSignal>(cell);
-    if (!signal && !cell->inherits<Generated::JSPerformance>())
+    bool isPerformance = cell->inherits<Generated::JSPerformance>();
+    bool isDefaultRedisClient = !signal && !isPerformance && createDefaultRedisClient && cell->type() == static_cast<JSC::JSType>(WebCore::JSDOMWrapperType)
+        && JSC::asObject(cell)->getDirect(vm, WebCore::builtinNames(vm).internalPrivateName());
+    if (!signal && !isPerformance && !isDefaultRedisClient)
         return nullptr;
 
     // To its callers this is a cast.
@@ -37,7 +51,12 @@ JSC::JSCell* forThisThreadSlow(JSC::JSCell* cell)
     JSC::JSWeakMap* standIns = standInsOfThisThread(realm);
     JSC::JSValue standIn = standIns->get(cell);
     if (standIn.isUndefined()) {
-        standIn = signal ? signal->createStandIn(realm) : Generated::JSPerformance::createForRealm(realm);
+        if (isDefaultRedisClient)
+            standIn = createDefaultRedisClient.load()(realm);
+        else
+            standIn = signal ? signal->createStandIn(realm) : Generated::JSPerformance::createForRealm(realm);
+        if (!standIn)
+            return nullptr;
         standIns->set(vm, cell, standIn);
     }
     return standIn.asCell();

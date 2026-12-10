@@ -51829,6 +51829,10 @@
     "default": 7600,
     "asan": 11300
   },
+  "aot/async-context-of-callers-after-a-caught-throw.test.ts": {
+    "default": 2500,
+    "asan": 10000
+  },
   "aot/callbacks-with-captures-beside-waits.test.ts": {
     "default": 2000,
     "asan": 8000

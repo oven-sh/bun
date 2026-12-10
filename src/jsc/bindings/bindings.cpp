@@ -6781,12 +6781,13 @@ extern "C" int JSC__JSValue__toISOString(EncodedJSValue dateValue, JSC::JSGlobal
     if (!thisDateObj)
         return -1;
 
-    if (!std::isfinite(thisDateObj->internalNumber()))
+    double time = thisDateObj->internalNumber();
+    if (!std::isfinite(time))
         return -1;
 
     auto& vm = JSC::getVM(globalObject);
 
-    return static_cast<int>(Bun::toISOString(vm, thisDateObj->internalNumber(), buf));
+    return static_cast<int>(Bun::toISOString(vm, time, buf));
 }
 
 #pragma mark - WebCore::DOMFormData

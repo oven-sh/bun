@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/internal/fs/streams.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 407453da13cf953b24ead896edfaf055be8c890f8cdd4517aa49c208a04714c9.
+// Written against that file with the SHA-256 e909f6701eb601b22ba6c81ef7d100acfceccac5121521f34ad1c8b0e27af83a.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // fs.ReadStream and fs.WriteStream are lazily loaded to avoid importing 'node:stream' until required
@@ -632,7 +632,7 @@ function WriteStream(
     try {
       fastWriter =
         USES_THREADS && (fd === 1 || fd === 2)
-          ? (require("internal/process/shared_stdio").createSink(fd) as any)
+          ? require("internal/process/shared_stdio").createSink(fd)
           : (Bun.file(fd as number).writer() as FileSink);
     } catch {
       fastPath = false;

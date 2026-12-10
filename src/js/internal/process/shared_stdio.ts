@@ -1,16 +1,14 @@
 // process.stdout and process.stderr where any thread may write to them. A FileSink belongs to one event loop.
 const { exclusively } = require("internal/threads");
 
-const writeToStandardSink: (fd: number, data: unknown) => number | Promise<never> = $newCppFunction(
-  "BunProcess.cpp",
-  "Process_functionWriteToStandardSink",
-  2,
-);
+type Write = (data: unknown) => number | Promise<never>;
+const writeOutput: Write = $newCppFunction("BunProcess.cpp", "Process_functionWriteToStandardOutputWithoutSink", 1);
+const writeError: Write = $newCppFunction("BunProcess.cpp", "Process_functionWriteToStandardErrorWithoutSink", 1);
 
 /** What internal/fs/streams asks of a FileSink. A write has ended when it returns, and no other lands inside it. */
-function createSink(fd: number) {
+function createSink(fd: number): any {
   return {
-    write: (data: unknown) => writeToStandardSink(fd, data),
+    write: (data: unknown) => (fd === 1 ? writeOutput(data) : writeError(data)),
     flush: () => 0,
     end: () => 0,
     _getFd: () => fd,

@@ -3312,6 +3312,19 @@ static JSValue callMethod(JSC::JSGlobalObject* globalObject, JSValue object, ASC
     RELEASE_AND_RETURN(scope, JSC::profiledCall(globalObject, ProfilingReason::API, method, callData, object, arguments));
 }
 
+// write(data) of the sink of the descriptor
+JSC_DEFINE_HOST_FUNCTION(Process_functionWriteToStandardSink, (JSC::JSGlobalObject * globalObject, CallFrame* callFrame))
+{
+    auto& vm = JSC::getVM(globalObject);
+    auto scope = DECLARE_THROW_SCOPE(vm);
+    JSValue kept = defaultGlobalObject(globalObject)->processObject()->getDirect(vm, WebCore::builtinNames(vm).lightStandardStreamsPrivateName());
+    JSValue sink = asObject(kept)->getDirectIndex(globalObject, callFrame->argument(0).asInt32());
+    RETURN_IF_EXCEPTION(scope, {});
+    JSC::MarkedArgumentBuffer args;
+    args.append(callFrame->argument(1));
+    RELEASE_AND_RETURN(scope, JSValue::encode(callMethod(globalObject, sink, "write"_s, args)));
+}
+
 static int writeToSharedStandardDescriptor(int fd, std::span<const char> bytes)
 {
     // Another thread may detach the buffer while this one waits.
@@ -3326,10 +3339,11 @@ static int writeToSharedStandardDescriptor(int fd, std::span<const char> bytes)
 }
 
 // write(data) of a stream for which no sink could be opened, or which threads share. It takes what write() of a sink takes and answers as that does: a number, or a promise that is rejected.
-static JSC::EncodedJSValue writeWithoutDescriptorOfItsOwn(JSC::JSGlobalObject* globalObject, JSValue data, int fd)
+static JSC::EncodedJSValue writeWithoutDescriptorOfItsOwn(JSC::JSGlobalObject* globalObject, CallFrame* callFrame, int fd)
 {
     auto& vm = JSC::getVM(globalObject);
     auto scope = DECLARE_THROW_SCOPE(vm);
+    JSValue data = callFrame->argument(0);
     size_t length = 0;
     int error = 0;
     auto write = [&](std::span<const uint8_t> bytes) {
@@ -3353,29 +3367,14 @@ static JSC::EncodedJSValue writeWithoutDescriptorOfItsOwn(JSC::JSGlobalObject* g
     return JSValue::encode(jsNumber(length));
 }
 
-// write(data) of the sink of the descriptor
-JSC_DEFINE_HOST_FUNCTION(Process_functionWriteToStandardSink, (JSC::JSGlobalObject * globalObject, CallFrame* callFrame))
-{
-    if (JSC::threadsEnabled())
-        return writeWithoutDescriptorOfItsOwn(globalObject, callFrame->argument(1), callFrame->argument(0).asInt32AsAnyInt());
-    auto& vm = JSC::getVM(globalObject);
-    auto scope = DECLARE_THROW_SCOPE(vm);
-    JSValue kept = defaultGlobalObject(globalObject)->processObject()->getDirect(vm, WebCore::builtinNames(vm).lightStandardStreamsPrivateName());
-    JSValue sink = asObject(kept)->getDirectIndex(globalObject, callFrame->argument(0).asInt32());
-    RETURN_IF_EXCEPTION(scope, {});
-    JSC::MarkedArgumentBuffer args;
-    args.append(callFrame->argument(1));
-    RELEASE_AND_RETURN(scope, JSValue::encode(callMethod(globalObject, sink, "write"_s, args)));
-}
-
 JSC_DEFINE_HOST_FUNCTION(Process_functionWriteToStandardOutputWithoutSink, (JSC::JSGlobalObject * globalObject, CallFrame* callFrame))
 {
-    return writeWithoutDescriptorOfItsOwn(globalObject, callFrame->argument(0), 1);
+    return writeWithoutDescriptorOfItsOwn(globalObject, callFrame, 1);
 }
 
 JSC_DEFINE_HOST_FUNCTION(Process_functionWriteToStandardErrorWithoutSink, (JSC::JSGlobalObject * globalObject, CallFrame* callFrame))
 {
-    return writeWithoutDescriptorOfItsOwn(globalObject, callFrame->argument(0), 2);
+    return writeWithoutDescriptorOfItsOwn(globalObject, callFrame, 2);
 }
 
 static JSObject* createSinkWithoutDescriptor(JSC::JSGlobalObject* globalObject, int fd)
@@ -3422,6 +3421,16 @@ static bool writesSynchronously(BunProcessStdinFdType fdType)
 #endif
 }
 
+// Answers what another thread has kept under the name meanwhile, if one has.
+static JSObject* keepFirst(JSC::VM& vm, JSC::JSObject* processObject, const Identifier& name, JSC::JSObject* made)
+{
+    JSC::CellLocker locker { processObject };
+    if (JSValue kept = processObject->getDirect(vm, name))
+        return asObject(kept);
+    processObject->putDirect(vm, name, made);
+    return made;
+}
+
 // A list: what getLightStdioWriteStreams() answered and then, under its descriptor, the sink of each stream that was read.
 static JSObject* lightStandardStreamsOf(JSC::JSGlobalObject* globalObject, JSC::JSObject* processObject)
 {
@@ -3445,8 +3454,7 @@ static JSObject* lightStandardStreamsOf(JSC::JSGlobalObject* globalObject, JSC::
     RETURN_IF_EXCEPTION(scope, nullptr);
     kept->putDirectIndex(globalObject, 0, made);
     RETURN_IF_EXCEPTION(scope, nullptr);
-    processObject->putDirect(vm, name, kept);
-    return kept;
+    return keepFirst(vm, processObject, name, kept);
 }
 
 // Which object of a bare stream: one of the prototypes, or the stream itself.
@@ -3948,7 +3956,7 @@ static JSObject* prototypeOfBareStream(JSC::JSGlobalObject* globalObject, JSC::J
     if (!kept) {
         kept = JSC::constructEmptyArray(globalObject, nullptr, 3);
         RETURN_IF_EXCEPTION(scope, nullptr);
-        processObject->putDirect(vm, name, kept);
+        kept = keepFirst(vm, processObject, name, asObject(kept));
     }
     auto find = [&](BareStreamLevel level, std::span<const BareStreamMethod> methods, JSObject* parent) -> JSObject* {
         unsigned index = static_cast<unsigned>(level);
@@ -4021,7 +4029,7 @@ static JSValue constructBareStdioWriteStream(JSC::JSGlobalObject* globalObject, 
         // Both streams have one function for `write`.
         asObject(kept)->putDirectIndex(globalObject, 0, JSFunction::create(vm, globalObject, 3, "writeFast"_s, Process_functionWriteOfBareStream, JSC::ImplementationVisibility::Public));
         RETURN_IF_EXCEPTION(scope, {});
-        processObject->putDirect(vm, name, kept);
+        kept = keepFirst(vm, processObject, name, asObject(kept));
     }
     JSValue write = asObject(kept)->getDirectIndex(globalObject, 0);
     RETURN_IF_EXCEPTION(scope, {});

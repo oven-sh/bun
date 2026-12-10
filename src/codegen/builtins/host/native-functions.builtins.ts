@@ -25,6 +25,16 @@ const testsKindOfCell = {
   implementation: b.hostCall,
 } satisfies b.FunctionField;
 
+const writesToStandardDescriptor = {
+  args: { data: b.any },
+  returns: b.union(b.f64, b.instance("Promise").holding({ value: b.f64, reason: b.any })).fresh,
+  capability: "heap",
+  throws: true,
+  uses: { data: [b.readsContents()] },
+  writes: externalState,
+  implementation: b.hostCall,
+} satisfies b.FunctionField;
+
 const listsCertificates = {
   returns: newArrayOf(b.string),
   capability: "heap",
@@ -338,6 +348,8 @@ export default b.declarations(
     writes: externalState,
     implementation: b.hostCall,
   }),
+  b.static(cpp("BunProcess.cpp", "Process_functionWriteToStandardOutputWithoutSink"), writesToStandardDescriptor),
+  b.static(cpp("BunProcess.cpp", "Process_functionWriteToStandardErrorWithoutSink"), writesToStandardDescriptor),
   b.static(cpp("JSNextTickQueue.cpp", "jsFunctionTickQueueOfSpawnedThread"), {
     returns: b.union(b.object, b.undefined),
     capability: "heap",

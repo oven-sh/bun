@@ -191,12 +191,8 @@ class ResolverBase {
 }
 
 let defaultHandle: $Bindgen.ChannelWrap | undefined;
-function channelOfThread() {
-  return globalChannel();
-}
 const defaultResolver = {
   get _handle() {
-    if (USES_THREADS) return require("internal/threads").ofThread(channelOfThread);
     return (defaultHandle ??= globalChannel());
   },
 };

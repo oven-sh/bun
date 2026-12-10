@@ -738,7 +738,7 @@ class Interface extends (InterfaceConstructor as unknown as new (
     }
 
     const lineEnding = USES_THREADS ? newLineEnding() : sharedLineEnding;
-// Run test() on the new string chunk, not on the entire line buffer.
+    // Run test() on the new string chunk, not on the entire line buffer.
     let newPartContainsEnding = RegExpPrototypeExec(lineEnding, string);
     if (newPartContainsEnding !== null) {
       if (this[kLine_buffer]) {
@@ -1583,7 +1583,7 @@ class Interface extends (InterfaceConstructor as unknown as new (
         default:
           if (typeof s === "string" && s) {
             const lineEnding = USES_THREADS ? newLineEnding() : sharedLineEnding;
-// Erase state of previous searches.
+    // Erase state of previous searches.
             lineEnding.lastIndex = 0;
             let nextMatch: RegExpExecArray | null;
             // Keep track of the end of the last match.

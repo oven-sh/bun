@@ -502,7 +502,7 @@ function WriteStream(this: FSStream, path: string | null | undefined, options?: 
     try {
       fastWriter =
         USES_THREADS && (fd === 1 || fd === 2)
-          ? (require("internal/process/shared_stdio").createSink(fd) as any)
+          ? require("internal/process/shared_stdio").createSink(fd)
           : Bun.file(fd).writer();
     } catch {
       fastPath = false;

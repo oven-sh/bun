@@ -53,10 +53,10 @@ struct Sending {
     etags: Vec<Box<[u8]>>,
 }
 
-/// Safe to put in a query string as it is.
+/// Safe to put in a query string as it is. Not an `Rc<[u8]>`: a server chooses the bytes (`bun_alloc::domains`).
 #[derive(Clone)]
 #[cfg_attr(test, derive(Debug, PartialEq))]
-pub struct UploadId(Rc<[u8]>);
+pub struct UploadId(Rc<Box<[u8]>>);
 
 #[cfg_attr(test, derive(Debug, PartialEq))]
 pub struct Part {
@@ -94,7 +94,7 @@ impl UploadId {
     fn parse(id: &[u8]) -> Option<Self> {
         let is_safe = |&b: &u8| b.is_ascii_graphic() && !matches!(b, b'&' | b'#' | b'?');
         (!id.is_empty() && id.len() <= Self::MAX_LEN && id.iter().all(is_safe))
-            .then(|| Self(id.into()))
+            .then(|| Self(Rc::new(id.into())))
     }
 }
 
@@ -123,9 +123,9 @@ impl Request {
             Self::Part(id, part) => format!(
                 "?partNumber={}&uploadId={}&x-id=UploadPart",
                 part.index + 1,
-                BStr::new(&id.0)
+                BStr::new(&**id.0)
             ),
-            Self::Commit(id, _) | Self::Abort(id) => format!("?uploadId={}", BStr::new(&id.0)),
+            Self::Commit(id, _) | Self::Abort(id) => format!("?uploadId={}", BStr::new(&**id.0)),
         })
     }
 }

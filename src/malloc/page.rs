@@ -61,6 +61,13 @@ pub(crate) struct Found {
     pub(crate) size: usize,
 }
 
+impl Found {
+    #[inline(always)]
+    fn is_live(&self) -> bool {
+        self.page.used(self.index as usize / 64) & (1 << (self.index % 64)) != 0
+    }
+}
+
 impl Page {
     /// Takes over `span`, also if it fails. The caller holds the page.
     #[inline]
@@ -192,7 +199,23 @@ impl Page {
     /// Ends the process unless a live block starts at `address`.
     #[inline(always)]
     pub(crate) fn find_block(address: usize) -> Found {
-        let found = Page::containing(address).and_then(|page| {
+        let Some(found) = Page::find(address) else {
+            misuse(Misuse::NotABlock, address)
+        };
+        if !found.is_live() {
+            misuse(Misuse::NotLive, address)
+        }
+        found
+    }
+
+    /// `None` unless a live block starts at `address`.
+    pub(crate) fn try_find_block(address: usize) -> Option<Found> {
+        Page::find(address).filter(Found::is_live)
+    }
+
+    #[inline(always)]
+    fn find(address: usize) -> Option<Found> {
+        Page::containing(address).and_then(|page| {
             let kind = page.kind();
             let (index, size) = match kind {
                 Kind::Slab(slab) => (slab::index_of(slab, address)?, slab.size()),
@@ -205,14 +228,21 @@ impl Page {
                 index,
                 size,
             })
-        });
-        let Some(found) = found else {
-            misuse(Misuse::NotABlock, address)
+        })
+    }
+
+    /// The start of the block that has the address, whether or not it is live.
+    pub(crate) fn start_of_block(&'static self, address: usize) -> Option<usize> {
+        let offset = address - self.start();
+        let start = match self.kind() {
+            Kind::Slab(slab) if offset < SLICE => {
+                self.start() + slab.block_at(offset) * slab.size()
+            }
+            Kind::Slab(_) => return None,
+            Kind::Runs(runs) => runs.start_of_block(offset)?,
+            Kind::Huge => huge::address(self),
         };
-        if found.page.used(found.index as usize / 64) & (1 << (found.index % 64)) == 0 {
-            misuse(Misuse::NotLive, address)
-        }
-        found
+        (start <= address).then_some(start)
     }
 
     #[inline(always)]

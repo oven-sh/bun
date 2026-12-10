@@ -22,14 +22,15 @@ pub enum Location {
 
 #[derive(Clone)]
 pub struct FilePath {
-    given: Arc<[u8]>,
+    /// Not an `Arc<[u8]>`: a script chooses the bytes (`bun_alloc::domains`).
+    given: Arc<Box<[u8]>>,
     pinned: Option<Arc<bun_sys::Result<Box<[u8]>>>>,
 }
 
 impl FilePath {
     pub fn new(given: &[u8]) -> Self {
         Self {
-            given: given.into(),
+            given: Arc::new(given.into()),
             pinned: None,
         }
     }

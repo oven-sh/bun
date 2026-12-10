@@ -174,6 +174,13 @@ export interface Config {
    */
   hardened: boolean;
   /**
+   * The allocator, WebKit, Rust and Bun's C++ keep kinds of memory at addresses of their own ("Domains" in
+   * src/malloc/README.md), and so do the cells of an ahead-of-time compiled program. Defines BUN_MALLOC_DOMAINS for C
+   * and C++ and `bun_malloc_domains` for Rust. Off by default, whatever `hardened` is. All parts have it or none: a file
+   * with one of them left out does not link.
+   */
+  mallocDomains: boolean;
+  /**
    * An executable that a hardened build compiles ahead of time exits at start unless the kernel denies it memory that
    * is written and then executed: prctl(PR_SET_MDWE), Linux 6.3. On with `hardened`. Off: it also starts on an older
    * kernel, where its seccomp filter alone refuses new executable memory. No environment variable does the same.
@@ -470,6 +477,7 @@ export interface PartialConfig {
   fuzzilli?: boolean;
   fuzzilliCompilerOnly?: boolean;
   hardened?: boolean;
+  mallocDomains?: boolean;
   requireMdwe?: boolean;
   lockEnvironment?: boolean;
   guardedPages?: boolean;
@@ -1175,6 +1183,7 @@ export function resolveConfig(partial: PartialConfig, toolchain: Toolchain): Con
 
   const valgrind = partial.valgrind ?? false;
   const hardened = partial.hardened ?? false;
+  const mallocDomains = partial.mallocDomains ?? false;
   const requireMdwe = partial.requireMdwe ?? hardened;
   const lockEnvironment = partial.lockEnvironment ?? hardened;
   const guardedPages = partial.guardedPages ?? hardened;
@@ -1203,6 +1212,14 @@ export function resolveConfig(partial: PartialConfig, toolchain: Toolchain): Con
   assert(!valgrind || linux, "valgrind=true requires os=linux");
   assert(!(asan && valgrind), "Cannot enable both asan and valgrind simultaneously");
   assert(!hardened || (linux && abi !== "android"), "hardened=true requires os=linux and abi=gnu or musl");
+  assert(!mallocDomains || (linux && abi === "gnu"), "mallocDomains=true requires os=linux and abi=gnu", {
+    hint: "The allocator's windows of addresses are chosen for Linux",
+  });
+  assert(
+    !mallocDomains || webkit === "local" || (hardened && lto && partial.webAssembly === false),
+    "mallocDomains=true requires hardened=true, lto=true and webAssembly=false, or webkit=local",
+    { hint: "That is the -malloc-domains WebKit prebuilt there is (oven-sh/WebKit's .github/scripts/lanes.mjs)" },
+  );
   assert(!requireMdwe || hardened, "requireMdwe=true requires hardened=true");
   assert(!lockEnvironment || hardened, "lockEnvironment=true requires hardened=true");
   assert(!guardedPages || linux, "guardedPages=true requires os=linux");
@@ -1518,6 +1535,7 @@ export function resolveConfig(partial: PartialConfig, toolchain: Toolchain): Con
     valgrind,
     fuzzilli,
     hardened,
+    mallocDomains,
     requireMdwe,
     lockEnvironment,
     guardedPages,
@@ -1906,6 +1924,7 @@ export function formatConfig(cfg: Config, exe: string): string {
   if (!cfg.linkerMap) features.push("linker-map:off");
   if (cfg.valgrind) features.push("valgrind");
   if (cfg.fuzzilli) features.push(cfg.fuzzilliCompilerOnly ? "fuzzilli:compiler-only" : "fuzzilli");
+  if (cfg.mallocDomains) features.push("malloc-domains");
   if (cfg.hardened) features.push("hardened");
   if (cfg.requireMdwe !== cfg.hardened) features.push("require-mdwe:off");
   if (cfg.lockEnvironment !== cfg.hardened) features.push("lock-environment:off");

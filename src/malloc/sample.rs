@@ -8,7 +8,7 @@ use crate::class::{self, SLABS};
 use crate::options::Opt;
 use crate::shard::{Block, Shard};
 use crate::thread::Thread;
-use crate::{bits, huge, os, profile, stats};
+use crate::{bits, domain, huge, os, profile, stats};
 
 /// The mean number of bytes between samples. 0 if nothing is sampled.
 pub(crate) static RATE: AtomicUsize = AtomicUsize::new(0);
@@ -64,11 +64,19 @@ pub(crate) fn allocate(
 }
 
 fn allocate_sampled(shard: &'static Shard, size: usize, align: usize) -> Option<Block> {
+    // It would be a block of another size than those that its address is for.
+    if shard.heap().typed.get().is_some() {
+        return None;
+    }
     if profile::is_on() {
         return huge::allocate(shard, size, align, true);
     }
+    // A guarded block is in no arena.
+    if domain::ENABLED {
+        return None;
+    }
     let sizes = Opt::GuardedMin.amount()..=Opt::GuardedMax.amount();
-    if !sizes.contains(&size) || align > os::page_size() || shard.heap().arena.get().is_some() {
+    if !sizes.contains(&size) || align > os::page_size() || shard.heap().is_confined() {
         return None;
     }
     stats::GUARDED_BLOCKS.fetch_add(1, Relaxed);

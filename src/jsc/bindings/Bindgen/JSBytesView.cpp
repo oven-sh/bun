@@ -14,10 +14,19 @@ RefPtr<ArrayBuffer> tryCopySensitiveBytes(std::span<const uint8_t> bytes)
 {
     static LazyNeverDestroyed<Ref<SharedTask<void(void*)>>> destructor;
     static std::once_flag once;
-    std::call_once(once, [] { destructor.construct(createSharedTask<void(void*)>([](void* copy) { OPENSSL_free(copy); })); });
-
     // At least a byte: a buffer without data is a detached one.
-    auto* data = static_cast<uint8_t*>(OPENSSL_malloc(std::max<size_t>(bytes.size(), 1)));
+    size_t size = std::max<size_t>(bytes.size(), 1);
+#if BUSE(MIMALLOC_DOMAINS)
+    // Among bytes from the start: what BoringSSL allocates would be moved there by ArrayBufferContents, with a destructor that does not clear it.
+    std::call_once(once, [] { destructor.construct(createSharedTask<void(void*)>([](void* copy) {
+        OPENSSL_cleanse(copy, WTF::sizeFromHereToEndOfMallocedBlock(copy));
+        Gigacage::free(Gigacage::Primitive, copy);
+    })); });
+    auto* data = static_cast<uint8_t*>(Gigacage::tryMalloc(Gigacage::Primitive, size));
+#else
+    std::call_once(once, [] { destructor.construct(createSharedTask<void(void*)>([](void* copy) { OPENSSL_free(copy); })); });
+    auto* data = static_cast<uint8_t*>(OPENSSL_malloc(size));
+#endif
     if (!data)
         return nullptr;
     std::span copy { data, bytes.size() };
@@ -86,7 +95,7 @@ bool copyBytes(JSGlobalObject& globalObject, std::span<const uint8_t>& bytes, By
     if (bytes.empty())
         return true;
     // Not a Vector, which holds less than a buffer can.
-    copy = MallocSpan<uint8_t>::tryMalloc(bytes.size());
+    copy = BytesCopy::value_type::tryMalloc(bytes.size());
     if (!*copy) [[unlikely]] {
         auto scope = DECLARE_THROW_SCOPE(getVM(&globalObject));
         throwOutOfMemoryError(&globalObject, scope);

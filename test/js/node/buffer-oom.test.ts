@@ -107,6 +107,9 @@ describe.skipIf(!isASAN && !isLinux)("TextDecoder reports an allocation that fai
           `const input = new Uint8Array(${SIZE});
           const held = [];
           try { for (;;) held.push(new ArrayBuffer(${SIZE})); } catch {}
+          // With --malloc-domains=on strings have addresses of their own, with room left when there is none for buffers.
+          // Stops at the first that is not whole, too: whether it throws is what the tests are about.
+          try { for (let text; (text = new TextDecoder("latin1").decode(input)).length === ${SIZE}; ) held.push(text); } catch {}
           ${script}`,
           ["sh", "-c", 'ulimit -c 0 && ulimit -v 4194304 && exec "$0" "$@"'],
         );

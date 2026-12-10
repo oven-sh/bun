@@ -195,6 +195,18 @@ if (extraArgs.length || isWindows) {
   process.exit(0);
 }
 
+// What the allocator does for a build with `--cfg=bun_malloc_domains`. Other flags need another target folder.
+if (process.platform === "linux") {
+  const args = ["test", "-p", "bun_malloc"];
+  const flags = "--cfg=bun_malloc_domains --cfg=bun_hardened";
+  programs.push(
+    start("bun_malloc with domains", "cargo", args, {
+      cwd: repo,
+      env: { ...env, [flagsOfHost]: `${env[flagsOfHost]} ${flags}`, CARGO_TARGET_DIR: resolve(repo, "target/domains") },
+    }),
+  );
+}
+
 // The crates of the list whose documentation has examples that run. `--no-run` builds none of them.
 const cratesWithExamples = ["bun_collections", "bun_pod"];
 

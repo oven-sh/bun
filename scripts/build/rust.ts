@@ -431,6 +431,8 @@ export function cargoBuildInvocation(cfg: Config): CargoInvocation {
   // `builtin.mode == .Debug`, which the Rust port had proxied via
   // `debug_assertions` only because the two were coextensive until now.
   rustflags.push("--check-cfg=cfg(bun_debug)");
+  rustflags.push("--check-cfg=cfg(bun_malloc_domains)");
+  if (cfg.mallocDomains) rustflags.push("--cfg=bun_malloc_domains");
   rustflags.push("--check-cfg=cfg(bun_hardened)");
   rustflags.push("--check-cfg=cfg(bun_starts_without_mdwe)");
   rustflags.push("--check-cfg=cfg(bun_locked_environment)");

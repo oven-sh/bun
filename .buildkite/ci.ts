@@ -262,7 +262,7 @@ const testPlatforms: Platform[] = [
   { os: "linux", arch: "x64", distro: "debian", release: "13", tier: "latest", shardsForPartOfAot: 14 },
   { os: "linux", arch: "x64", profile: "asan", distro: "debian", release: "13", tier: "latest" },
   // A Bun built with --hardened=on never reads the environment variables that tests steer Bun with, so it runs the tests
-  // that are written for it. On any other build they skip themselves. The last never does.
+  // that are written for it. On any other build they skip themselves. The last two never do.
   {
     os: "linux",
     arch: "x64",
@@ -277,6 +277,7 @@ const testPlatforms: Platform[] = [
       "aot/compiled-code-mapping",
       "aot/executable-memory-filter",
       "aot/texts-that-tell-builds-apart",
+      "js/bun/jsc/array-buffer-heap",
       "aot/the-build-under-test",
     ],
   },

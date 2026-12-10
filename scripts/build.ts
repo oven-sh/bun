@@ -460,6 +460,7 @@ const configFlags: { [K in keyof Required<PartialConfig>]: ConfigFlagKind<NonNul
   fuzzilli: "boolean",
   fuzzilliCompilerOnly: "boolean",
   hardened: "boolean",
+  mallocDomains: "boolean",
   requireMdwe: "boolean",
   lockEnvironment: "boolean",
   guardedPages: "boolean",
@@ -678,7 +679,7 @@ Options:
                           on/off/true/false/yes/no/1/0.
                           Fields: asan, lto, relr, assertions, logs, baseline,
                                   canary, valgrind, hardened, requireMdwe,
-                                  lockEnvironment, guardedPages,
+                                  lockEnvironment, guardedPages, mallocDomains,
                                   executeOnlyStart,
                                   webkit (prebuilt|local),
                                   local-deps (name=path[,name=path] — build a

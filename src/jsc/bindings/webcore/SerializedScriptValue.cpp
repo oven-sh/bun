@@ -1997,7 +1997,7 @@ SerializationReturnCode CloneSerializer::serialize(JSValue in)
     Vector<JSObject*, 32> inputObjectStack;
     Vector<JSMapIterator*, 4> mapIteratorStack;
     Vector<JSSetIterator*, 4> setIteratorStack;
-    Vector<JSValue, 4> mapIteratorValueStack;
+    Vector<JSValue, 4, WTF::CrashOnOverflow, 16, WTF::ValuesMalloc> mapIteratorValueStack;
     Vector<WalkerState, 16> stateStack;
     WalkerState state = StateUnknown;
     JSValue inValue = in;
@@ -2783,7 +2783,7 @@ private:
             return false;
         if (m_ptr + byteLength > m_end)
             return false;
-        arrayBuffer = ArrayBuffer::tryCreate(byteLength, 1, maxByteLength);
+        arrayBuffer = ArrayBuffer::tryCreate(byteLength, 1, maxByteLength, ArrayBufferContents::InitializationPolicy::ZeroInitialize, &m_lexicalGlobalObject->vm());
         if (!arrayBuffer)
             return false;
         ASSERT(arrayBuffer->isResizableNonShared());
@@ -4288,14 +4288,14 @@ SerializedScriptValue::SerializedScriptValue(Vector<uint8_t>&& buffer, std::uniq
     m_memoryCost = computeMemoryCost();
 }
 
-SerializedScriptValue::SerializedScriptValue(WTF::FixedVector<SimpleInMemoryPropertyTableEntry>&& object)
+SerializedScriptValue::SerializedScriptValue(FixedVectorOfCloned<SimpleInMemoryPropertyTableEntry>&& object)
     : m_simpleInMemoryPropertyTable(WTF::move(object))
     , m_fastPath(FastPath::SimpleObject)
 {
     m_memoryCost = computeMemoryCost();
 }
 
-SerializedScriptValue::SerializedScriptValue(WTF::FixedVector<SimpleCloneableValue>&& elements)
+SerializedScriptValue::SerializedScriptValue(FixedVectorOfCloned<SimpleCloneableValue>&& elements)
     : m_simpleArrayElements(WTF::move(elements))
     , m_fastPath(FastPath::SimpleArray)
 {
@@ -4317,7 +4317,7 @@ SerializedScriptValue::SerializedScriptValue(Vector<uint8_t>&& butterflyData, ui
     m_memoryCost = computeMemoryCost();
 }
 
-SerializedScriptValue::SerializedScriptValue(WTF::FixedVector<DenseArrayElement>&& denseElements)
+SerializedScriptValue::SerializedScriptValue(FixedVectorOfCloned<DenseArrayElement>&& denseElements)
     : m_denseArrayElements(WTF::move(denseElements))
     , m_fastPath(FastPath::DenseArray)
 {
@@ -4325,7 +4325,7 @@ SerializedScriptValue::SerializedScriptValue(WTF::FixedVector<DenseArrayElement>
 }
 
 Ref<SerializedScriptValue> SerializedScriptValue::createDenseArrayFastPath(
-    WTF::FixedVector<DenseArrayElement>&& elements)
+    FixedVectorOfCloned<DenseArrayElement>&& elements)
 {
     return adoptRef(*new SerializedScriptValue(WTF::move(elements)));
 }
@@ -4561,7 +4561,7 @@ static bool isObjectFastPathCandidate(Structure* structure)
 }
 
 #if ENABLE(AOT)
-static bool collectCompiledObjectFields(JSGlobalObject& lexicalGlobalObject, JSObject* object, WTF::Vector<SimpleInMemoryPropertyTableEntry>& fields)
+static bool collectCompiledObjectFields(JSGlobalObject& lexicalGlobalObject, JSObject* object, VectorOfCloned<SimpleInMemoryPropertyTableEntry>& fields)
 {
     ASSERT(isCompiledObject(object));
     VM& vm = lexicalGlobalObject.vm();
@@ -4635,11 +4635,11 @@ ExceptionOr<Ref<SerializedScriptValue>> SerializedScriptValue::create(JSGlobalOb
                 }
 #if ENABLE(AOT)
                 else if (isCompiledObject(object)) {
-                    WTF::Vector<SimpleInMemoryPropertyTableEntry> fields;
+                    VectorOfCloned<SimpleInMemoryPropertyTableEntry> fields;
                     bool hasOnlySimpleFields = collectCompiledObjectFields(lexicalGlobalObject, object, fields);
                     RETURN_IF_EXCEPTION(scope, Exception { ExistingExceptionError });
                     if (hasOnlySimpleFields)
-                        return SerializedScriptValue::createObjectFastPath(WTF::FixedVector<SimpleInMemoryPropertyTableEntry>(WTF::move(fields)));
+                        return SerializedScriptValue::createObjectFastPath(FixedVectorOfCloned<SimpleInMemoryPropertyTableEntry>(WTF::move(fields)));
                 }
 #endif
             }
@@ -4694,7 +4694,7 @@ ExceptionOr<Ref<SerializedScriptValue>> SerializedScriptValue::create(JSGlobalOb
                 && !array->structure()->holesMustForwardToPrototype(array)) {
 
                 auto* data = array->butterfly()->contiguous().data();
-                WTF::Vector<DenseArrayElement> elements;
+                VectorOfCloned<DenseArrayElement> elements;
                 elements.reserveInitialCapacity(length);
                 bool ok = true;
                 bool hasObjects = false;
@@ -4727,12 +4727,12 @@ ExceptionOr<Ref<SerializedScriptValue>> SerializedScriptValue::create(JSGlobalOb
                         if (!isObjectFastPathCandidate(objStructure)) {
 #if ENABLE(AOT)
                             if (isCompiledObject(obj)) {
-                                WTF::Vector<SimpleInMemoryPropertyTableEntry> fields;
+                                VectorOfCloned<SimpleInMemoryPropertyTableEntry> fields;
                                 bool hasOnlySimpleFields = collectCompiledObjectFields(lexicalGlobalObject, obj, fields);
                                 RETURN_IF_EXCEPTION(scope, Exception { ExistingExceptionError });
                                 if (hasOnlySimpleFields) {
                                     SimpleCloneableObject clonedObj;
-                                    clonedObj.properties = WTF::FixedVector<SimpleInMemoryPropertyTableEntry>(WTF::move(fields));
+                                    clonedObj.properties = FixedVectorOfCloned<SimpleInMemoryPropertyTableEntry>(WTF::move(fields));
                                     elements.append(WTF::move(clonedObj));
                                     hasObjects = true;
                                     continue;
@@ -4744,7 +4744,7 @@ ExceptionOr<Ref<SerializedScriptValue>> SerializedScriptValue::create(JSGlobalOb
                         }
 
                         // Collect properties (same logic as SimpleObject fast path)
-                        WTF::Vector<SimpleInMemoryPropertyTableEntry> properties;
+                        VectorOfCloned<SimpleInMemoryPropertyTableEntry> properties;
                         bool objOk = true;
                         objStructure->forEachProperty(vm, [&](const PropertyTableEntry& entry) -> bool {
                             JSValue propValue = obj->getDirect(entry.offset());
@@ -4773,7 +4773,7 @@ ExceptionOr<Ref<SerializedScriptValue>> SerializedScriptValue::create(JSGlobalOb
                         }
 
                         SimpleCloneableObject clonedObj;
-                        clonedObj.properties = WTF::FixedVector<SimpleInMemoryPropertyTableEntry>(WTF::move(properties));
+                        clonedObj.properties = FixedVectorOfCloned<SimpleInMemoryPropertyTableEntry>(WTF::move(properties));
                         elements.append(WTF::move(clonedObj));
                         hasObjects = true;
                     } else {
@@ -4785,10 +4785,10 @@ ExceptionOr<Ref<SerializedScriptValue>> SerializedScriptValue::create(JSGlobalOb
                 if (ok) {
                     if (hasObjects) {
                         return SerializedScriptValue::createDenseArrayFastPath(
-                            WTF::FixedVector<DenseArrayElement>(WTF::move(elements)));
+                            FixedVectorOfCloned<DenseArrayElement>(WTF::move(elements)));
                     } else {
                         // No objects present → use existing SimpleArray path
-                        WTF::Vector<SimpleCloneableValue> simpleElements;
+                        VectorOfCloned<SimpleCloneableValue> simpleElements;
                         simpleElements.reserveInitialCapacity(length);
                         for (auto& elem : elements) {
                             std::visit(WTF::makeVisitor(
@@ -4798,7 +4798,7 @@ ExceptionOr<Ref<SerializedScriptValue>> SerializedScriptValue::create(JSGlobalOb
                                 elem);
                         }
                         return SerializedScriptValue::createArrayFastPath(
-                            WTF::FixedVector<SimpleCloneableValue>(WTF::move(simpleElements)));
+                            FixedVectorOfCloned<SimpleCloneableValue>(WTF::move(simpleElements)));
                     }
                 }
                 // holes / unsupported types → fall through to normal serialization path
@@ -4810,7 +4810,7 @@ ExceptionOr<Ref<SerializedScriptValue>> SerializedScriptValue::create(JSGlobalOb
         if (canUseObjectFastPath) {
             ASSERT(object != nullptr);
 
-            WTF::Vector<SimpleInMemoryPropertyTableEntry> properties;
+            VectorOfCloned<SimpleInMemoryPropertyTableEntry> properties;
 
             structure->forEachProperty(vm, [&](const PropertyTableEntry& entry) -> bool {
                 // Only enumerable, data properties
@@ -4852,7 +4852,7 @@ ExceptionOr<Ref<SerializedScriptValue>> SerializedScriptValue::create(JSGlobalOb
             RETURN_IF_EXCEPTION(scope, Exception { ExistingExceptionError });
 
             if (canUseObjectFastPath) {
-                return SerializedScriptValue::createObjectFastPath(WTF::FixedVector<SimpleInMemoryPropertyTableEntry>(WTF::move(properties)));
+                return SerializedScriptValue::createObjectFastPath(FixedVectorOfCloned<SimpleInMemoryPropertyTableEntry>(WTF::move(properties)));
             }
         }
     }
@@ -4954,12 +4954,12 @@ Ref<SerializedScriptValue> SerializedScriptValue::createStringFastPath(const Str
     return adoptRef(*new SerializedScriptValue(Bun::toCrossThreadShareable(string)));
 }
 
-Ref<SerializedScriptValue> SerializedScriptValue::createObjectFastPath(WTF::FixedVector<SimpleInMemoryPropertyTableEntry>&& object)
+Ref<SerializedScriptValue> SerializedScriptValue::createObjectFastPath(FixedVectorOfCloned<SimpleInMemoryPropertyTableEntry>&& object)
 {
     return adoptRef(*new SerializedScriptValue(WTF::move(object)));
 }
 
-Ref<SerializedScriptValue> SerializedScriptValue::createArrayFastPath(WTF::FixedVector<SimpleCloneableValue>&& elements)
+Ref<SerializedScriptValue> SerializedScriptValue::createArrayFastPath(FixedVectorOfCloned<SimpleCloneableValue>&& elements)
 {
     return adoptRef(*new SerializedScriptValue(WTF::move(elements)));
 }

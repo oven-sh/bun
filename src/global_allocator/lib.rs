@@ -7,7 +7,14 @@ use core::ffi::c_void;
 #[cfg(all(any(target_os = "linux", target_os = "android"), not(bun_asan)))]
 mod c_library;
 
-#[cfg(not(bun_asan))]
+#[cfg(all(bun_malloc_domains, not(bun_asan)))]
+mod sorted;
+
+#[cfg(all(bun_malloc_domains, not(bun_asan)))]
+#[global_allocator]
+static ALLOC: sorted::Sorted = sorted::Sorted;
+
+#[cfg(not(any(bun_malloc_domains, bun_asan)))]
 #[global_allocator]
 static ALLOC: bun_malloc::Global = bun_malloc::Global;
 

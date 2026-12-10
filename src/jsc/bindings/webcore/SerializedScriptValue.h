@@ -83,6 +83,10 @@ private:
     uint64_t m_id;
 };
 
+// As long as the cloned value makes them, and the numbers in them are its own: they lie with other storage of JSValues.
+template<typename T> using VectorOfCloned = WTF::Vector<T, 0, WTF::CrashOnOverflow, 16, WTF::ValuesMalloc>;
+template<typename T> using FixedVectorOfCloned = WTF::FixedVector<T, WTF::ValuesMalloc>;
+
 // Shared value type for fast path cloning: primitives (JSValue) or strings.
 using SimpleCloneableValue = std::variant<JSC::JSValue, WTF::String>;
 
@@ -96,7 +100,7 @@ public:
 
 // A flat object whose property values are only primitives or strings (no nesting).
 struct SimpleCloneableObject {
-    WTF::FixedVector<SimpleInMemoryPropertyTableEntry> properties;
+    FixedVectorOfCloned<SimpleInMemoryPropertyTableEntry> properties;
 };
 
 // Array element: primitive (JSValue), string, or a flat object.
@@ -150,17 +154,17 @@ public:
     static Ref<SerializedScriptValue> createStringFastPath(const String& string);
 
     // Fast path for postMessage with simple objects
-    static Ref<SerializedScriptValue> createObjectFastPath(WTF::FixedVector<SimpleInMemoryPropertyTableEntry>&& object);
+    static Ref<SerializedScriptValue> createObjectFastPath(FixedVectorOfCloned<SimpleInMemoryPropertyTableEntry>&& object);
 
     // Fast path for postMessage with dense arrays of primitives/strings
-    static Ref<SerializedScriptValue> createArrayFastPath(WTF::FixedVector<SimpleCloneableValue>&& elements);
+    static Ref<SerializedScriptValue> createArrayFastPath(FixedVectorOfCloned<SimpleCloneableValue>&& elements);
 
     // Fast path for postMessage with dense Int32/Double arrays (butterfly memcpy)
     static Ref<SerializedScriptValue> createInt32ArrayFastPath(Vector<uint8_t>&& butterflyData, uint32_t length);
     static Ref<SerializedScriptValue> createDoubleArrayFastPath(Vector<uint8_t>&& butterflyData, uint32_t length);
 
     // Fast path for postMessage with dense arrays containing simple objects
-    static Ref<SerializedScriptValue> createDenseArrayFastPath(WTF::FixedVector<DenseArrayElement>&& elements);
+    static Ref<SerializedScriptValue> createDenseArrayFastPath(FixedVectorOfCloned<DenseArrayElement>&& elements);
 
     WEBCORE_EXPORT JSC::JSValue deserialize(JSC::JSGlobalObject&, JSC::JSGlobalObject*, SerializationErrorMode = SerializationErrorMode::Throwing, bool* didFail = nullptr);
     WEBCORE_EXPORT JSC::JSValue deserialize(JSC::JSGlobalObject&, JSC::JSGlobalObject*, const Vector<RefPtr<MessagePort>>&, SerializationErrorMode = SerializationErrorMode::Throwing, bool* didFail = nullptr);
@@ -193,12 +197,12 @@ private:
 
     // Constructor for string fast path
     explicit SerializedScriptValue(const String& fastPathString);
-    explicit SerializedScriptValue(WTF::FixedVector<SimpleInMemoryPropertyTableEntry>&& object);
-    explicit SerializedScriptValue(WTF::FixedVector<SimpleCloneableValue>&& elements);
+    explicit SerializedScriptValue(FixedVectorOfCloned<SimpleInMemoryPropertyTableEntry>&& object);
+    explicit SerializedScriptValue(FixedVectorOfCloned<SimpleCloneableValue>&& elements);
     // Constructor for Int32Array/DoubleArray butterfly memcpy fast path
     SerializedScriptValue(Vector<uint8_t>&& butterflyData, uint32_t length, FastPath fastPath);
     // Constructor for DenseArray fast path
-    explicit SerializedScriptValue(WTF::FixedVector<DenseArrayElement>&& denseElements);
+    explicit SerializedScriptValue(FixedVectorOfCloned<DenseArrayElement>&& denseElements);
 
     size_t computeMemoryCost() const;
 
@@ -217,17 +221,17 @@ private:
     FastPath m_fastPath { FastPath::None };
     size_t m_memoryCost { 0 };
 
-    FixedVector<SimpleInMemoryPropertyTableEntry> m_simpleInMemoryPropertyTable {};
+    FixedVectorOfCloned<SimpleInMemoryPropertyTableEntry> m_simpleInMemoryPropertyTable {};
     // m_simpleArrayElements and m_arrayButterflyData/m_arrayLength are used exclusively:
     // SimpleArray uses m_simpleArrayElements; Int32Array/DoubleArray use m_arrayButterflyData + m_arrayLength.
-    FixedVector<SimpleCloneableValue> m_simpleArrayElements {};
+    FixedVectorOfCloned<SimpleCloneableValue> m_simpleArrayElements {};
 
     // Int32Array / DoubleArray fast path: raw butterfly data
     Vector<uint8_t> m_arrayButterflyData {};
     uint32_t m_arrayLength { 0 };
 
     // DenseArray fast path: array of primitives/strings/simple objects
-    FixedVector<DenseArrayElement> m_denseArrayElements {};
+    FixedVectorOfCloned<DenseArrayElement> m_denseArrayElements {};
 };
 
 }

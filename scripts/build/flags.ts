@@ -469,6 +469,11 @@ export const globalFlags: Flag[] = [
     desc: "No stack protector (pin the toolchain-independent default)",
   },
   {
+    flag: "-DBUN_MALLOC_DOMAINS=1",
+    when: c => c.mallocDomains,
+    desc: "Kinds of memory have addresses of their own",
+  },
+  {
     flag: "-DENABLE_AOT_GUARDED_PAGES=1",
     when: c => c.guardedPages,
     desc: "What a compiled program maps for good lies between two pages without access, each mapping at a random address of its own",

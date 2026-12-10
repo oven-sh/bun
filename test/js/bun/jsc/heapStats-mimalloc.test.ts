@@ -2,6 +2,7 @@ import { heapStats } from "bun:jsc";
 import { describe, expect, test } from "bun:test";
 import { bunEnv, bunExe, isASAN, isDebug, isLinux, isMacOS, isWindows, tempDir, tls } from "harness";
 import { linkSync, statSync, symlinkSync } from "node:fs";
+import { hasMallocDomains } from "../../../aot/malloc-domains";
 
 describe("heapStats() mimalloc integration", () => {
   test("mimalloc aggregate stats are present", () => {
@@ -604,8 +605,8 @@ describe.concurrent.skipIf(isASAN)("the native allocator", () => {
     expect(exitCode).toBeGreaterThan(128);
   });
 
-  // A system call fails where a load would end the process.
-  test.skipIf(!isLinux)("puts a guard page after a sampled block, and over it once it is freed", async () => {
+  // A system call fails where a load would end the process. With malloc domains no block is sampled.
+  test.skipIf(!isLinux || hasMallocDomains)("puts a guard page after a sampled block, and over it once it is freed", async () => {
     using dir = tempDir("guarded-block", {});
     await using proc = Bun.spawn({
       cmd: [

@@ -44,6 +44,35 @@ fn has_prefix(entry: &[u8], prefix: &[u8]) -> bool {
     (entry.get(..prefix.len())).is_some_and(|start| start.eq_ignore_ascii_case(prefix))
 }
 
+#[cfg_attr(not(target_os = "linux"), expect(dead_code))]
+pub(crate) enum MapError {
+    NoMemory,
+    Occupied,
+}
+
+#[cfg(not(target_os = "linux"))]
+mod sparse {
+    const _: () = assert!(!crate::domain::ENABLED, "domains need Linux");
+
+    pub(crate) fn map_at(
+        _start: usize,
+        _size: usize,
+        _is_for_small_blocks: bool,
+    ) -> Result<(), super::MapError> {
+        Err(super::MapError::NoMemory)
+    }
+
+    pub(crate) unsafe fn unmap(_start: usize, _size: usize) -> bool {
+        false
+    }
+
+    pub(crate) fn max_stretches() -> usize {
+        0
+    }
+}
+#[cfg(not(target_os = "linux"))]
+pub(crate) use sparse::*;
+
 pub(crate) mod asan {
     #[cfg(bun_asan)]
     unsafe extern "C" {

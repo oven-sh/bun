@@ -398,11 +398,23 @@ impl Default for MimallocArena {
     }
 }
 
+/// With `bun_malloc_domains` the arenas have a domain of their own: the addresses of one go to arenas only. (Within it, text of the input and what is built from it are not kept apart.)
+#[inline]
+fn new_heap() -> Option<&'static mimalloc::Heap> {
+    /// `bmalloc/MimallocDomains.cpp` has the others.
+    #[cfg(bun_malloc_domains)]
+    const DOMAIN_OF_ARENAS: usize = 10;
+    #[cfg(bun_malloc_domains)]
+    return mimalloc::mi_heap_new_in_domain(DOMAIN_OF_ARENAS);
+    #[cfg(not(bun_malloc_domains))]
+    mimalloc::mi_heap_new()
+}
+
 impl MimallocArena {
     #[inline]
     pub fn new() -> Self {
         Self {
-            heap: mimalloc::mi_heap_new().unwrap_or_else(|| crate::out_of_memory()),
+            heap: new_heap().unwrap_or_else(|| crate::out_of_memory()),
             owns: true,
             #[cfg(debug_assertions)]
             owning_thread: AtomicU64::new(debug_thread_stamp()),
@@ -486,7 +498,7 @@ impl MimallocArena {
         // invariant.
         unsafe { mimalloc::mi_heap_destroy(self.heap_ptr()) };
         self.filling.set(Filling::NOTHING);
-        self.heap = mimalloc::mi_heap_new().unwrap_or_else(|| crate::out_of_memory());
+        self.heap = new_heap().unwrap_or_else(|| crate::out_of_memory());
         // `&mut self` proves exclusive access; re-stamp the debug thread-lock
         // so an arena `Send`-moved to a worker and then reset there may
         // allocate on that worker.

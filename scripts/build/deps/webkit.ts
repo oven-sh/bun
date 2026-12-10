@@ -76,6 +76,7 @@ function prebuiltSuffix(cfg: Config): string {
   if (cfg.hardened) s += "-hardened";
   // config.ts refuses every other combination.
   if (!cfg.webAssembly) s += "-no-webassembly";
+  if (cfg.mallocDomains) s += "-malloc-domains";
   return s;
 }
 
@@ -2024,11 +2025,16 @@ function forwardingSource(wk: WebKitBuild, program: string, source: string): Mad
 /**
  * `operator new` reports out of memory through a function bun's runtime defines
  * (src/global_allocator). These programs link the same allocator without that runtime.
+ * Where WebKit sorts what it allocates into domains, it refers to the parts of bun that
+ * do so as well (bmalloc/MimallocDomains.cpp): of bun's C++ there is none here.
  */
 function outOfMemoryHook(cfg: Config, program: string): MadeUpSource {
+  const sortsBindings = cfg.mallocDomains
+    ? `extern "C" const unsigned char Bun__bindingsSortIntoDomains;\nconst unsigned char Bun__bindingsSortIntoDomains = 1;\n`
+    : "";
   return [
     join(depBuildDir(cfg, "WebKit"), "programs", program, "OutOfMemory.cpp"),
-    `#include <cstdlib>\nextern "C" [[noreturn]] void Bun__outOfMemory();\nvoid Bun__outOfMemory() { std::abort(); }\n`,
+    `#include <cstdlib>\nextern "C" [[noreturn]] void Bun__outOfMemory();\nvoid Bun__outOfMemory() { std::abort(); }\n${sortsBindings}`,
   ];
 }
 

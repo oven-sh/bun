@@ -5,12 +5,25 @@
 #include "JavaScriptCore/JSCJSValue.h"
 #include "JavaScriptCore/JSCast.h"
 #include "JavaScriptCore/JSArrayBufferView.h"
+#include "JavaScriptCore/JSArrayBuffer.h"
 #include "headers-handwritten.h"
+#include "JSBuffer.h"
+#include "Bindgen/JSStringUTF8View.h"
 #include "webcore/HTTPHeaderMap.h"
+#include "webcore/SerializedScriptValue.h"
+#include "webcore/streams/StreamQueue.h"
+#include "webcore/streams/WebStreamsInternals.h"
+#include <JavaScriptCore/MicrotaskQueue.h>
 #include "webcore/JSWebSocket.h"
 #include "webcore/WebSocket.h"
 #include "node/JSNodeHTTPServerSocket.h"
+#include <bun-usockets/src/internal/internal.h>
+#include <bun-uws/src/AsyncSocketData.h>
+#include <wtf/Deque.h>
+#include <wtf/Float16.h>
+#include <wtf/HashMap.h>
 #include <wtf/StackTrace.h>
+#include <wtf/TZoneMallocInlines.h>
 #include <wtf/text/AtomStringImpl.h>
 #include <wtf/text/MakeString.h>
 #include <wtf/text/StringImpl.h>
@@ -35,9 +48,18 @@
 #include <JavaScriptCore/JSNativeStdFunction.h>
 #include "JS2Native.h"
 #endif
+#if BUSE(MIMALLOC_DOMAINS)
+#include <JavaScriptCore/HeapIterationScope.h>
+#include <JavaScriptCore/LiteralParser.h>
+#include <JavaScriptCore/MarkedSpaceInlines.h>
+#include <JavaScriptCore/SubspaceInlines.h>
+#endif
 
 extern "C" BunString BunString__threadIsolatedCopy(const BunString* str);
 extern "C" void BunString__makeThreadShareable(BunString* str);
+#if BUSE(MIMALLOC_DOMAINS)
+extern "C" us_loop_t* uws_get_loop();
+#endif
 
 namespace Bun {
 
@@ -257,6 +279,288 @@ JSC_DEFINE_HOST_FUNCTION(jsFunction_aotNameClass, (JSC::JSGlobalObject * globalO
     auto utf8 = makeUTF8CString(text);
     auto nameClass = JSC::AOT::Typed::classifyName(byteCast<uint8_t>(utf8.span()));
     return JSValue::encode(jsNontrivialString(vm, String(JSC::AOT::Typed::nameOf(nameClass))));
+}
+
+// False where the allocator has no domains.
+static bool isAmongBytes(const void* block)
+{
+    return WTF::mallocDomainOf(block) >= 0 && WTF::isInDomainOfBytesOrForeign(block);
+}
+
+// Whether the bytes of an ArrayBuffer or of a view lie where JSC allocates such bytes (and the characters of strings that own a buffer, and Bun its own bytes).
+JSC_DEFINE_HOST_FUNCTION(jsFunction_bytesAreInDedicatedRange, (JSC::JSGlobalObject * globalObject, JSC::CallFrame* callFrame))
+{
+    JSValue value = callFrame->argument(0);
+    const void* bytes = nullptr;
+    if (auto* view = dynamicDowncast<JSC::JSArrayBufferView>(value))
+        bytes = view->vector();
+    else if (auto* buffer = dynamicDowncast<JSC::JSArrayBuffer>(value))
+        bytes = buffer->impl()->data();
+    return JSValue::encode(jsBoolean(bytes && isAmongBytes(bytes)));
+}
+
+// Whether a block of the given size from either allocator that native code uses lies among bytes that scripts read and write.
+JSC_DEFINE_HOST_FUNCTION(jsFunction_nativeBlockIsInDedicatedRange, (JSC::JSGlobalObject * globalObject, JSC::CallFrame* callFrame))
+{
+    auto scope = DECLARE_THROW_SCOPE(JSC::getVM(globalObject));
+    double size = callFrame->argument(0).toNumber(globalObject);
+    RETURN_IF_EXCEPTION(scope, {});
+    if (!(size >= 0 && size <= GB))
+        return throwVMRangeError(globalObject, scope, "The size must be between 0 and 1 GB"_s);
+    void* fromWTF = WTF::fastMalloc(static_cast<size_t>(size));
+    void* fromLibC = ::malloc(static_cast<size_t>(size));
+    bool result = isAmongBytes(fromWTF) || isAmongBytes(fromLibC);
+    ::free(fromLibC);
+    WTF::fastFree(fromWTF);
+    return JSValue::encode(jsBoolean(result));
+}
+
+#if BUSE(MIMALLOC_DOMAINS)
+namespace {
+struct ObjectOfFastAllocatedClass {
+    WTF_DEPRECATED_MAKE_STRUCT_FAST_ALLOCATED(ObjectOfFastAllocatedClass);
+    void* pointers[6];
+};
+struct ObjectOfTZoneAllocatedClass {
+    WTF_MAKE_STRUCT_TZONE_ALLOCATED(ObjectOfTZoneAllocatedClass);
+    void* pointers[6];
+};
+struct ObjectOfPlainClass {
+    void* pointers[6];
+};
+}
+#endif
+
+// Where the part of the first argument is that the second one names ("bytes" by default), or null. An "address" is a number, and stands for itself.
+static const void* addressOfPart(JSC::JSGlobalObject* globalObject, JSC::CallFrame* callFrame)
+{
+    auto scope = DECLARE_THROW_SCOPE(JSC::getVM(globalObject));
+    JSValue value = callFrame->argument(0);
+    WTF::String part = callFrame->argument(1).isUndefined() ? "bytes"_s : callFrame->argument(1).toWTFString(globalObject);
+    RETURN_IF_EXCEPTION(scope, {});
+    const void* address = nullptr;
+    if (part == "bytes"_s) {
+        if (auto* view = dynamicDowncast<JSC::JSArrayBufferView>(value))
+            address = view->vector();
+        else if (auto* buffer = dynamicDowncast<JSC::JSArrayBuffer>(value))
+            address = buffer->impl()->data();
+    } else if (part == "arrayBufferObject"_s) {
+        if (auto* view = dynamicDowncast<JSC::JSArrayBufferView>(value))
+            address = view->possiblySharedBuffer();
+        else if (auto* buffer = dynamicDowncast<JSC::JSArrayBuffer>(value))
+            address = buffer->impl();
+    } else if (part == "string"_s || part == "characters"_s) {
+        if (value.isString()) {
+            auto string = asString(value)->value(globalObject);
+            RETURN_IF_EXCEPTION(scope, {});
+            auto* impl = string->impl();
+            if (impl && part == "string"_s)
+                address = impl;
+            else if (impl)
+                address = impl->is8Bit() ? static_cast<const void*>(impl->span8().data()) : static_cast<const void*>(impl->span16().data());
+        }
+    } else if (part == "butterfly"_s) {
+        if (auto* object = value.getObject())
+            address = object->butterfly();
+    } else if (part == "cell"_s) {
+        if (value.isCell())
+            address = value.asCell();
+    } else if (part == "address"_s) {
+        if (value.isNumber() && value.asNumber() >= 0 && value.asNumber() < 0x1p64)
+            address = reinterpret_cast<const void*>(static_cast<uintptr_t>(value.asNumber()));
+    }
+    return address;
+}
+
+// The domain that holds it, or -1 if none does.
+JSC_DEFINE_HOST_FUNCTION(jsFunction_domainOfBytes, (JSC::JSGlobalObject * globalObject, JSC::CallFrame* callFrame))
+{
+    auto scope = DECLARE_THROW_SCOPE(JSC::getVM(globalObject));
+    const void* address = addressOfPart(globalObject, callFrame);
+    RETURN_IF_EXCEPTION(scope, {});
+    return JSValue::encode(jsNumber(address ? WTF::mallocDomainOf(address) : -1));
+}
+
+JSC_DEFINE_HOST_FUNCTION(jsFunction_addressOfPart, (JSC::JSGlobalObject * globalObject, JSC::CallFrame* callFrame))
+{
+    auto scope = DECLARE_THROW_SCOPE(JSC::getVM(globalObject));
+    const void* address = addressOfPart(globalObject, callFrame);
+    RETURN_IF_EXCEPTION(scope, {});
+    return JSValue::encode(jsNumber(static_cast<double>(reinterpret_cast<uintptr_t>(address))));
+}
+
+// The domains that the ways to allocate native memory lead to, and what the check of blocks that are handed to an ArrayBuffer has counted.
+JSC_DEFINE_HOST_FUNCTION(jsFunction_domainsOfAllocators, (JSC::JSGlobalObject * globalObject, JSC::CallFrame*))
+{
+    JSObject* result = constructEmptyObject(globalObject);
+#if BUSE(MIMALLOC_DOMAINS)
+    auto& vm = JSC::getVM(globalObject);
+    auto scope = DECLARE_THROW_SCOPE(vm);
+    auto put = [&](ASCIILiteral name, JSValue value) {
+        result->putDirect(vm, Identifier::fromString(vm, name), value);
+    };
+    void* fromLibC = ::malloc(48);
+    put("malloc"_s, jsNumber(WTF::mallocDomainOf(fromLibC)));
+    ::free(fromLibC);
+    auto* plain = new ObjectOfPlainClass;
+    put("operatorNew"_s, jsNumber(WTF::mallocDomainOf(plain)));
+    delete plain;
+    void* fromWTF = WTF::fastMalloc(48);
+    put("fastMalloc"_s, jsNumber(WTF::mallocDomainOf(fromWTF)));
+    fromWTF = WTF::fastRealloc(fromWTF, 4000);
+    put("fastRealloc"_s, jsNumber(WTF::mallocDomainOf(fromWTF)));
+    WTF::fastFree(fromWTF);
+    void* fromNothing = WTF::fastRealloc(nullptr, 48);
+    put("fastReallocOfNull"_s, jsNumber(WTF::mallocDomainOf(fromNothing)));
+    WTF::fastFree(fromNothing);
+    void* stored = WTF::StorageMalloc::malloc(100);
+    stored = WTF::fastRealloc(stored, 4000);
+    put("storageAfterFastRealloc"_s, jsNumber(WTF::mallocDomainOf(stored)));
+    WTF::fastFree(stored);
+    WTF::Vector<uint8_t> bytes(100);
+    put("storageOfVectorOfBytes"_s, jsNumber(WTF::mallocDomainOf(bytes.span().data())));
+    WTF::Vector<Latin1Character> characters(100);
+    put("storageOfVectorOfCharacters"_s, jsNumber(WTF::mallocDomainOf(characters.span().data())));
+    // The object, which has a class operator new, and its storage.
+    auto heapAllocatedVector = makeUnique<WTF::Vector<void*>>(100);
+    put("heapAllocatedVector"_s, jsNumber(WTF::mallocDomainOf(heapAllocatedVector.get())));
+    put("storageOfVectorOfPointers"_s, jsNumber(WTF::mallocDomainOf(heapAllocatedVector->span().data())));
+    WTF::Deque<ObjectOfPlainClass> deque;
+    deque.append(ObjectOfPlainClass {});
+    put("storageOfDeque"_s, jsNumber(WTF::mallocDomainOf(&deque.first())));
+    // Of numbers only: a table is storage whatever its keys are.
+    WTF::HashMap<int, int> map;
+    map.add(1, 1);
+    put("tableOfHashMap"_s, jsNumber(WTF::mallocDomainOf(map.begin().get())));
+    // Values of scripts: input chooses how many there are, and the numbers among them.
+    MarkedArgumentBuffer values;
+    for (unsigned i = 0; i < 100; ++i)
+        values.append(jsNumber(i + 0.5));
+    if (!values.hasOverflowed())
+        put("spilledArguments"_s, jsNumber(WTF::mallocDomainOf(values.data())));
+    JSObject* sparse = constructEmptyObject(globalObject);
+    sparse->putDirectIndex(globalObject, 12288, jsNumber(0.5));
+    RETURN_IF_EXCEPTION(scope, {});
+    if (auto* map = sparse->butterfly()->arrayStorage()->m_sparseMap.get())
+        put("tableOfSparseMap"_s, jsNumber(WTF::mallocDomainOf(&*map->begin())));
+    WebCore::VectorOfCloned<WebCore::SimpleCloneableValue> growing;
+    growing.append(WebCore::SimpleCloneableValue(jsNumber(0.5)));
+    put("storageOfClonedValues"_s, jsNumber(WTF::mallocDomainOf(growing.span().data())));
+    WebCore::FixedVectorOfCloned<WebCore::SimpleCloneableValue> fixed(WTF::move(growing));
+    put("fixedStorageOfClonedValues"_s, jsNumber(WTF::mallocDomainOf(fixed.span().data())));
+    // Chunks that scripts enqueue, and the queue of microtasks.
+    WTF::Deque<WebStreams::ValueWithSize> chunksOfScripts;
+    chunksOfScripts.append(WebStreams::ValueWithSize {});
+    put("queueOfStream"_s, jsNumber(WTF::mallocDomainOf(&chunksOfScripts.first())));
+    using MallocForMicrotasks = WTF::MallocForElements<JSC::QueuedTask, WTF::VectorBufferMalloc>;
+    void* microtasks = MallocForMicrotasks::malloc(sizeof(JSC::QueuedTask));
+    put("queueOfMicrotasks"_s, jsNumber(WTF::mallocDomainOf(microtasks)));
+    MallocForMicrotasks::free(microtasks);
+    // What JSON.parse notes of each value for a reviver lies among pointers and sizes, so it is no number of the text.
+    JSONRanges ranges;
+    JSONRanges::Array entries;
+    auto chosen = JSValue::encode(jsNumber(0.1234));
+    entries.append({ ranges.record(JSValue::decode(chosen)), {}, {} });
+    put("rangesForReviverHoldNumber"_s, jsBoolean(memmem(entries.span().data(), entries.span().size_bytes(), &chosen, sizeof(chosen))));
+    // Numbers that scripts choose bit by bit.
+    WTF::Vector<WTF::Float16> halves(100);
+    put("storageOfVectorOfFloat16"_s, jsNumber(WTF::mallocDomainOf(halves.span().data())));
+    WTF::FixedVector<uint64_t, WTF::BufferMalloc> words(10);
+    put("fixedVectorOfChosenWords"_s, jsNumber(WTF::mallocDomainOf(words.span().data())));
+    // Engine's: a table of numbers, and one of pointers.
+    WTF::FixedVector<int32_t> offsets(10);
+    put("fixedVectorOfNumbers"_s, jsNumber(WTF::mallocDomainOf(offsets.span().data())));
+    WTF::FixedVector<void*> pointers(10);
+    put("fixedVectorOfPointers"_s, jsNumber(WTF::mallocDomainOf(pointers.span().data())));
+    auto* fast = new ObjectOfFastAllocatedClass;
+    put("fastAllocatedClass"_s, jsNumber(WTF::mallocDomainOf(fast)));
+    delete fast;
+    auto* tzone = new ObjectOfTZoneAllocatedClass;
+    put("tzoneAllocatedClass"_s, jsNumber(WTF::mallocDomainOf(tzone)));
+    delete tzone;
+    put("vm"_s, jsNumber(WTF::mallocDomainOf(&vm)));
+    // What comes in: an argument of a native function, what a peer sent in two parts, a stream, and bytes that another thread may write to.
+    WTF::Vector<Latin1Character> latin1;
+    latin1.fill(0xE9, 4000);
+    Bindgen::JSStringUTF8View view;
+    bool isConverted = view.initialize(*globalObject, jsString(vm, WTF::String(latin1.span())));
+    RETURN_IF_EXCEPTION(scope, {});
+    if (isConverted)
+        put("utf8OfArgument"_s, jsNumber(WTF::mallocDomainOf(view.bytes().data())));
+    uWS::PeerString fromPeer(100, 'a');
+    put("stringOfPeer"_s, jsNumber(WTF::mallocDomainOf(fromPeer.data())));
+    put("receiveBufferOfLoop"_s, jsNumber(WTF::mallocDomainOf(uws_get_loop()->data.recv_buf)));
+    WebStreams::ChunkBytes chunks(100);
+    put("chunksOfStream"_s, jsNumber(WTF::mallocDomainOf(chunks.span().data())));
+    auto copy = copySharedBytes(globalObject, scope, byteCast<uint8_t>(latin1.span()));
+    RETURN_IF_EXCEPTION(scope, {});
+    put("copyOfSharedBytes"_s, jsNumber(WTF::mallocDomainOf(copy.span().data())));
+    put("adoptedBlocksMoved"_s, jsNumber(JSC::ArrayBufferContents::s_adoptedBlocksMoved.load()));
+    put("borrowedBlocksAmongOtherData"_s, jsNumber(JSC::ArrayBufferContents::s_borrowedBlocksAmongOtherData.load()));
+#endif
+    return JSValue::encode(result);
+}
+
+// Counts the live cells of each kind that has a space of its own, and those that lie in the space of another kind. Undefined in a build where they all share one.
+JSC_DEFINE_HOST_FUNCTION(jsFunction_cellsAmongOtherKinds, (JSC::JSGlobalObject * globalObject, JSC::CallFrame*))
+{
+#if BUSE(MIMALLOC_DOMAINS)
+    auto& vm = JSC::getVM(globalObject);
+    JSC::Heap& heap = vm.heap;
+    struct Kind {
+        ASCIILiteral name;
+        JSC::Subspace* space;
+        unsigned count { 0 };
+        unsigned countElsewhere { 0 };
+        unsigned countOfOthersHere { 0 };
+    };
+    Kind kinds[] = {
+        { "arraysWithStorage"_s, &heap.arrayWithStorageSpace() },
+        { "bigInts"_s, &heap.bigIntSpace() },
+        { "savedFrames"_s, &heap.savedFrameSpace() },
+        { "compactTables"_s, &heap.compactTableSpace() },
+    };
+    auto kindOf = [&](JSC::JSCell* cell) -> Kind* {
+        if (cell->isHeapBigInt())
+            return &kinds[1];
+        if (cell->classInfo()->className == "SavedFrame"_s)
+            return &kinds[2];
+        if (cell->classInfo()->className == "CompactTable"_s)
+            return &kinds[3];
+        if (!cell->isObject())
+            return nullptr;
+        uintptr_t offsetOfStorage = std::bit_cast<uintptr_t>(asObject(cell)->butterfly()) - std::bit_cast<uintptr_t>(cell);
+        return offsetOfStorage < cell->cellSize() ? &kinds[0] : nullptr;
+    };
+    {
+        JSC::HeapIterationScope iterationScope(heap);
+        heap.objectSpace().forEachLiveCell(iterationScope, [&](JSC::HeapCell* heapCell, JSC::HeapCell::Kind kindOfCell) {
+            JSC::Subspace* space = heapCell->subspace();
+            Kind* kind = isJSCellKind(kindOfCell) ? kindOf(static_cast<JSC::JSCell*>(heapCell)) : nullptr;
+            if (kind) {
+                ++kind->count;
+                kind->countElsewhere += kind->space != space;
+            }
+            // An array that has outgrown its cell stays where it is, with its storage elsewhere. So does the object `arguments`.
+            bool hasOutgrownCell = !kind && space == kinds[0].space && isJSCellKind(kindOfCell) && (dynamicDowncast<JSC::JSArray>(static_cast<JSC::JSCell*>(heapCell)) || static_cast<JSC::JSCell*>(heapCell)->classInfo()->className == "Arguments"_s);
+            for (auto& other : kinds)
+                other.countOfOthersHere += other.space == space && &other != kind && !hasOutgrownCell;
+            return IterationStatus::Continue;
+        });
+    }
+    JSObject* result = constructEmptyObject(globalObject);
+    for (auto& kind : kinds) {
+        JSObject* counts = constructEmptyObject(globalObject);
+        counts->putDirect(vm, Identifier::fromString(vm, "count"_s), jsNumber(kind.count));
+        counts->putDirect(vm, Identifier::fromString(vm, "elsewhere"_s), jsNumber(kind.countElsewhere));
+        counts->putDirect(vm, Identifier::fromString(vm, "othersHere"_s), jsNumber(kind.countOfOthersHere));
+        result->putDirect(vm, Identifier::fromString(vm, kind.name), counts);
+    }
+    return JSValue::encode(result);
+#else
+    UNUSED_PARAM(globalObject);
+    return JSValue::encode(jsUndefined());
+#endif
 }
 
 // Net refcount change on the *original* StringImpl after a BunString owning

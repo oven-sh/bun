@@ -92,10 +92,6 @@ impl Group {
     pub fn root_is_main_thread(&self) -> bool {
         self.root_is_main_thread
     }
-
-    pub fn root_handle(&self) -> &VmHandle {
-        &self.root_handle
-    }
 }
 
 impl VirtualMachine {
@@ -178,6 +174,7 @@ impl VirtualMachine {
         }
         group.is_exit_requested.store(true, Ordering::Release);
         group.root_handle.request_termination();
+        Bun__JSThreads__terminate(self.jsc_vm());
 
         if !wait_until(PATIENCE, || group.is_root_exiting.load(Ordering::Acquire)) {
             bun_core::Global::exit(u32::from(self.exit_handler.exit_code.get()));
@@ -264,12 +261,7 @@ pub(crate) fn will_run_tasks(vm: &VirtualMachine) {
 // HOST_EXPORT(Bun__JSThreads__willStartThread, c)
 pub fn will_start_thread(vm: &VirtualMachine) -> *const c_void {
     let group = vm.js_thread_group.get_or_init(|| Arc::new(Group::new(vm)));
-    if vm.is_js_thread() {
-        group.root_handle.add_keep_alive(1);
-    } else {
-        // At once: a count that went up and down between two looks would hide the thread's last task.
-        vm.event_loop().ref_keep_alive();
-    }
+    group.root_handle.add_keep_alive(1);
     core::ptr::from_ref(group).cast()
 }
 
@@ -398,7 +390,9 @@ unsafe extern "C" fn Bun__JSThreads__runThread(call_function: *const c_void) {
     let group = vm.js_thread_group().expect("a thread has a group");
     loop {
         run_event_loop(vm);
-        if group.is_root_exiting.load(Ordering::Acquire) {
+        if group.is_exit_requested.load(Ordering::Acquire)
+            || group.is_root_exiting.load(Ordering::Acquire)
+        {
             break;
         }
         close_what_is_left(vm);
@@ -484,7 +478,6 @@ fn on_unhandled_error(vm: &VirtualMachine, global: &JSGlobalObject, error: JSVal
     // Where it is not fatal, it does not stop this event loop either.
     vm.unhandled_error_counter.set(0);
     if let Some(worker) = vm.worker_ref() {
-        take_turn_to_exit(vm);
         crate::web_worker::on_unhandled_rejection(vm, global, error);
         return worker.exit();
     }
@@ -549,6 +542,6 @@ pub fn post_to_owner(global: &JSGlobalObject, cell: JSValue, function: PostedFun
 /// Calls `function` with `value` in a task of the thread that made the realm.
 pub fn post_to_root(global: &JSGlobalObject, value: JSValue, function: PostedFunction) {
     let vm = global.bun_vm();
-    let root = vm.js_thread_group().map(|group| &group.root_handle);
-    post(root.unwrap_or(vm.handle_ref()), global, value, function);
+    let root = (vm.js_thread_group()).map_or_else(|| vm.handle_ref(), |group| &group.root_handle);
+    post(root, global, value, function);
 }

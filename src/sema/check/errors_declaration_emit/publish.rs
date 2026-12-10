@@ -6,6 +6,7 @@ use super::super::print::{ANY_LENGTH, IGNORE_ERRORS, to_valid_utf8};
 use super::*;
 use crate::atom::Interner;
 use crate::resolve::{join, mangle_scoped, output_declaration_file_name, split_package_name};
+use crate::util::FxHashSet;
 
 /// What a module specifier of a declaration file names.
 pub enum DeclaredImport<'p> {
@@ -759,12 +760,13 @@ impl<'p, 's> Checker<'p, 's> {
             let ty = self.reduced_apparent_type_as_object(ty);
             let properties = self.members(ty).map(|it| &it.shape().props[..]);
             let names = properties.unwrap_or_default().iter().map(|it| it.name);
-            for name in names.filter(|&it| is_written(it)).map(|it| atoms.bytes(it)) {
-                if !(exports.iter()).any(|it| it.0 == name && it.1 != ExportKind::Type) {
-                    exports.retain(|it| it.0 != name);
-                    exports.push((name.to_vec(), ExportKind::Property));
-                }
-            }
+            let names = names.filter(|&it| is_written(it)).map(|it| atoms.bytes(it));
+            let values = exports.iter().filter(|it| it.1 != ExportKind::Type);
+            let values: FxHashSet<&[u8]> = values.map(|it| &it.0[..]).collect();
+            let added: Vec<&[u8]> = names.filter(|it| !values.contains(it)).collect();
+            let replaced: FxHashSet<&[u8]> = added.iter().copied().collect();
+            exports.retain(|it| !replaced.contains(&it.0[..]));
+            exports.extend((added.iter()).map(|it| (it.to_vec(), ExportKind::Property)));
         }
         exports
     }

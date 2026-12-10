@@ -1148,6 +1148,8 @@ pub struct TypeChecked<'a, 'i> {
     /// The path, the text and the loader of each JavaScript, TypeScript and JSON file of the
     /// bundle, which the type checker takes instead of reading the file again.
     pub sources: &'i mut dyn Iterator<Item = (&'a [u8], &'a [u8], Loader)>,
+    /// With `is_library`: the path of each entry point that is data, and JSON that has the type of its value.
+    pub values: &'i [(&'a [u8], Vec<u8>)],
     /// `output_dir`
     pub outdir: &'a [u8],
     /// `None`: nothing is bundled.

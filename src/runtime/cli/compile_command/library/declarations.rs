@@ -104,7 +104,9 @@ pub(crate) fn add_declaration_files(
             Origin::Described(Described::Ambient(_) | Described::Untyped) => {
                 bun_paths::basename(&file.source).to_vec()
             }
-            Origin::Described(Described::Globals(_)) => {
+            Origin::Described(it)
+                if matches!(it, Described::Globals(_)) || file.source.ends_with(b"*.ts") =>
+            {
                 let star = strings::last_index_of_char(&file.source, b'*').unwrap_or_default();
                 path_inside(root_directory, &[&file.source[..star], b".ts"].concat())
             }
@@ -173,7 +175,10 @@ fn place_beside_bundles(
             .as_ref()
             .map(|it| find_missing(&it.file, bundle, format));
         let missing = missing.unwrap_or_default();
-        if let Some(first) = missing.first() {
+        // Nobody declared that `a-b` of a value is an export.
+        let is_declared =
+            |it: &&mut Placed| !matches!(it.file.origin, Origin::Described(Described::Json(_)));
+        if let Some(first) = missing.first().filter(|_| types.iter().all(is_declared)) {
             let (output, first) = (quote(&output), quote(first));
             let more = match missing.len() - 1 {
                 0 => String::new(),
@@ -184,7 +189,7 @@ fn place_beside_bundles(
             let note = format_args!(
                 "The entry point is CommonJS, so the bundle only has a default export. Use the \"cjs\" output format to keep the names"
             );
-            match bundle.exports.is_commonjs {
+            match bundle.exports.is_commonjs && bundle.input_loader.is_javascript_like() {
                 true => log.add_range_warning_fmt_with_note(
                     None,
                     Range::NONE,
@@ -242,6 +247,7 @@ fn place_beside_bundles(
 /// The values that `types` export and `bundle` doesn't.
 fn find_missing(types: &DeclarationFile, bundle: &OutputFile, format: Format) -> Vec<Vec<u8>> {
     let exports = &bundle.exports;
+    let names: BTreeSet<&[u8]> = exports.names.iter().map(|it| &**it).collect();
     let is_missing = |(name, kind): &&(Vec<u8>, ExportKind)| match kind {
         ExportKind::Type | ExportKind::ValueAsType | ExportKind::ConstEnum => false,
         _ if format == Format::Iife || format == Format::Cjs && exports.is_commonjs => false,
@@ -249,7 +255,7 @@ fn find_missing(types: &DeclarationFile, bundle: &OutputFile, format: Format) ->
         _ if format == Format::Cjs && name == b"module.exports" => true,
         ExportKind::ValueOfPackage if exports.has_more_names => false,
         _ if format == Format::Cjs && exports.has_more_names => false,
-        _ => !exports.names.iter().any(|it| **it == **name),
+        _ => !names.contains(&name[..]),
     };
     (types
         .exports
@@ -328,6 +334,7 @@ fn forward(
         text.add_import(b"export * from ", &file.source, b";\n");
     }
     let (mut values, mut only_types) = (Vec::new(), Vec::new());
+    let missing: BTreeSet<&Vec<u8>> = missing.iter().collect();
     for (name, kind) in &file.exports {
         match (missing.contains(name), kind) {
             _ if name == b"default" && !default.is_empty() => {}

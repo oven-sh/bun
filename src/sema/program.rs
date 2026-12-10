@@ -6921,8 +6921,7 @@ impl<'s> Files<'s> {
             Guarded::new(Default::default());
         let has_type_only_stars = AtomicBool::new(false);
         // `Checker::file_of_own_package` finds a file that no import resolves to.
-        let may_be_imported_by_name =
-            options.emits_declarations && !options.build_files.inputs.is_empty();
+        let may_be_imported_by_name = options.build_files.publishes_types;
         let summaries: Vec<Guarded<Option<ModuleSummary<'s>>>> =
             (0..count).map(|_| Guarded::new(None)).collect();
         steps.end("files that stay, with their new numbers");

@@ -226,6 +226,7 @@ impl BuildCommand {
                 loaders: &this_transpiler.options.loaders,
                 entry_points: &mut entry_points.map(|path| &**path),
                 sources: &mut core::iter::empty(),
+                values: &[],
                 outdir: &ctx.bundler_options.outdir,
                 root_dir: None,
                 is_external: &|it| {

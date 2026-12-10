@@ -1381,6 +1381,7 @@ Point `"types"` in your `package.json` at `index.d.ts`, and the `"aot"` conditio
 - **Add `outdir` to `exclude` in `tsconfig.json`.** Otherwise `bun check` and `tsc` see the globals that you publish twice.
 - **`dts` can't be used with `compile`.**
 - **A JavaScript entry point gets a `.d.ts` file only.** Bun copies the one that you wrote: the one beside it, or the one that `"types"` names in `package.json`. If there is none, Bun infers it from the code and its JSDoc comments.
+- **A JSON, TOML, YAML or XML entry point gets the type of its value.** To write the types of `data.yaml` yourself, put them in `data.d.yaml.ts` or `data.yaml.d.ts`. A date in TOML is `{}`. With `--no-bundle`, these entry points get no types.
 - **Some options leave out `index.aot.ts`.** With `--minify-identifiers` (which `--minify` includes), `--no-bundle`, `--sourcemap=inline` or a `--format` other than `esm`, Bun writes the `.d.ts` files and warns about the rest.
 
 ```txt

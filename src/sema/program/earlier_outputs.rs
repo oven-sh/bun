@@ -22,6 +22,7 @@ pub struct BuildFiles {
     pub inputs: Vec<Vec<u8>>,
     /// The names of the packages that have the entry points.
     pub packages: Vec<Vec<u8>>,
+    pub publishes_types: bool,
 }
 
 /// The last line of a TypeScript file that a build writes, if it declares globals. `source` is relative to the

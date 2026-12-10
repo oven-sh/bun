@@ -53,6 +53,7 @@ pub struct BundledAst<'arena> {
     pub(crate) exports_ref: Ref,
     pub(crate) module_ref: Ref,
     pub(crate) wrapper_ref: Ref,
+    pub(crate) import_meta_ref: Ref,
     pub(crate) top_level_await_keyword: bun_ast::Range,
     pub tla_check: TlaCheck,
 
@@ -100,6 +101,7 @@ bun_collections::multi_array_columns! {
         exports_ref: Ref,
         module_ref: Ref,
         wrapper_ref: Ref,
+        import_meta_ref: Ref,
         top_level_await_keyword: bun_ast::Range,
         tla_check: TlaCheck,
         named_imports: NamedImports,
@@ -157,6 +159,7 @@ impl<'arena> BundledAst<'arena> {
             exports_ref: Ref::NONE,
             module_ref: Ref::NONE,
             wrapper_ref: Ref::NONE,
+            import_meta_ref: Ref::NONE,
             top_level_await_keyword: bun_ast::Range::NONE,
             tla_check: TlaCheck::default(),
             named_imports: NamedImports::default(),
@@ -220,6 +223,7 @@ impl<'arena> BundledAst<'arena> {
             exports_ref: ast.exports_ref,
             module_ref: ast.module_ref,
             wrapper_ref: ast.wrapper_ref,
+            import_meta_ref: ast.import_meta_ref,
             top_level_await_keyword: ast.top_level_await_keyword,
             tla_check: TlaCheck::default(),
             // These are used when bundling. They are filled in during the parser pass

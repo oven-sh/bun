@@ -269,6 +269,8 @@ pub struct P<'a, 'log, const TYPESCRIPT: bool> {
     pub(crate) filename_ref: Ref,
     pub(crate) dirname_ref: Ref,
     pub(crate) import_meta_ref: Ref,
+    /// Those that the output format doesn't have, and the property that is read from each, which can be empty.
+    pub(crate) import_metas: Vec<(bun_ast::Loc, &'a [u8])>,
     pub(crate) hmr_api_ref: Ref,
 
     /// Used to track the `feature` function from `import { feature } from "bun:bundle"`.
@@ -9303,6 +9305,7 @@ impl<'a, 'log, const TYPESCRIPT: bool> P<'a, 'log, TYPESCRIPT> {
             filename_ref: Ref::NONE,
             dirname_ref: Ref::NONE,
             import_meta_ref: Ref::NONE,
+            import_metas: Vec::new(),
             hmr_api_ref: Ref::NONE,
             bundler_feature_flag_ref: Ref::NONE,
             in_branch_condition: false,

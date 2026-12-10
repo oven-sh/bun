@@ -664,6 +664,24 @@ const exportedWith: Record<string, [source: string, ...ones: string[]]> = {
     `1 as ns.A[typeof import("@acme/forms/declared-and-missing").a]`,
   ],
   "data.json": [`{ "a": 1, "a-b": [1] }`, "WHOLE.a", "ns.a", `WHOLE["a-b"][0]!`],
+  "comments.jsonc": [`{ "a": 1, /**/ "a-b": [1] }`, "WHOLE.a", "ns.a", `WHOLE["a-b"][0]!`],
+  "five.json5": [`{ a: 1, "a-b": [1, NaN] }`, "WHOLE.a", "ns.a", `WHOLE["a-b"][0]!`],
+  "table.toml": [`a = 1\na-b = [1]`, "WHOLE.a", "ns.a", `WHOLE["a-b"][0]!`],
+  "mapping.yaml": [`a: 1\n2: 1\ntrue: 1\n[b, c]: 1`, "ns.a", "WHOLE[2]", "WHOLE.true", `WHOLE["b,c"]`],
+  "element.xml": [`<a>x</a>`, "WHOLE.a.length", "ns.a.length"],
+  "declared-data.yaml": [`a: 1\ndefault: 1`, "WHOLE.a satisfies 1"],
+  "declared-data-after.json": [`{ "a": 1 }`, "WHOLE.a satisfies 1", "ns.a satisfies 1"],
+  "script-beside-data.yaml": [`a: 1`, "WHOLE.a"],
+  "source-beside-data.yaml": [`a: 1`, "WHOLE.a"],
+  "star-of-source-beside-data.ts": [`export * from "./source-beside-data.yaml.js";`, "ns.b"],
+  "import-meta.ts": [
+    `Object.assign(import.meta, { a: 1 });\nexport const a = (import.meta as object as { a: number }).a;`,
+    "ns.a",
+  ],
+  "import-meta-in-cycle.ts": [
+    `export { a } from "./inner/cycle";\nexport function read(): number {\n  return "a" in import.meta ? 0 : 1;\n}`,
+    "ns.a",
+  ],
   "star-of-commonjs.ts": [`export * from "./exports.js";`, "1 as typeof ns.a"],
   "star-of-types.ts": [`export type * from "./enums";\nexport const a = 1;`, "ns.a", "1 as ns.A"],
   "star-of-dependency.ts": [`export * from "commonjs";`, "ns.a"],
@@ -707,6 +725,10 @@ const forms = {
   "library/src/declared-default.d.ts": `export default function one(): number;`,
   "library/src/declared-object.d.ts": `declare const all: { a: number };\nexport default all;`,
   "library/src/declared-over-errors.d.ts": `export declare const a: number;`,
+  "library/src/declared-data.d.yaml.ts": `declare const all: { a: 1; default: 1 };\nexport default all;`,
+  "library/src/declared-data-after.json.d.ts": `declare const all: { a: 1 };\nexport = all;`,
+  "library/src/script-beside-data.yaml.d.ts": `type BesideData = 1;`,
+  "library/src/source-beside-data.yaml.ts": `export const b = 1;`,
   "library/types/elsewhere.d.ts": `export declare const a: number;`,
   "library/types/globals.d.ts": `type Size = number;\ndeclare namespace Sizes {\n  type Inner = Size;\n}\ndeclare const count: 1;`,
   "library/src/inner/private.js": `class A {
@@ -718,6 +740,7 @@ const forms = {
 }
 exports.a = A.read(new A());
 exports.b = new (class {\n  #b = 1;\n})();`,
+  "library/src/inner/cycle.ts": `import { read } from "../import-meta-in-cycle";\nexport const a: number = read();`,
   "library/src/inner/star.ts": `export * from "commonjs";`,
   "library/src/inner/stem.ts": `export const a = 1;`,
   "library/src/inner/stem.mts": `export const b = 1;`,

@@ -101,7 +101,7 @@ public:
 
     bool isShuttingDown() const
     {
-        return Bun__VirtualMachine__isShuttingDown(m_bunVM);
+        return Bun__VirtualMachine__isShuttingDown(bunVM());
     }
 
     static const JSC::ClassInfo s_info;
@@ -308,9 +308,15 @@ public:
     uint8_t drainMicrotasks();
 
     void handleRejectedPromises();
-    size_t holdRejectedPromises() { return m_aboutToBeNotifiedRejectedPromises.hold(this); }
-    void releaseRejectedPromises(size_t mark) { m_aboutToBeNotifiedRejectedPromises.release(this, mark); }
-    ALWAYS_INLINE void* bunVM() const { return m_bunVM; }
+    size_t holdRejectedPromises();
+    void releaseRejectedPromises(size_t mark);
+    ALWAYS_INLINE void* bunVM() const
+    {
+        if (JSC::threadsEnabled()) [[unlikely]]
+            return bunVMOfCurrentThread();
+        return m_bunVM;
+    }
+    JSC_THREADS_CALL void* bunVMOfCurrentThread() const;
     bool isThreadLocalDefaultGlobalObject = false;
 
     JSObject* subtleCrypto() { return m_subtleCryptoObject.getInitializedOnMainThread(this); }

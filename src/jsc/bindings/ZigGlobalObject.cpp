@@ -70,6 +70,7 @@
 #include "JavaScriptCore/VM.h"
 #include "AsyncContextFrame.h"
 #include "BunClientData.h"
+#include "BunJSThreads.h"
 #include "bun_malloc.h"
 #include "BunObject.h"
 #include "GeneratedBlob.h"
@@ -339,6 +340,8 @@ extern "C" bool Bun__AOT__programUsesThreads();
 
 static_assert(!JSC::HelperThreadPool::countsEnteredVMs, "Bun's JavaScriptCore keeps no count of entered VMs: see HelperThreadPool.h");
 
+extern "C" bool Bun__JSThreads__areRequested();
+
 extern "C" void JSCInitialize(const char* envp[], size_t envc, void (*onCrash)(FfiSlice<char>), bool evalMode, bool oneShotStartup, bool shortLivedGlobals, bool runsCompiledCode, bool locksBuiltins, bool isCompiler)
 {
     static std::once_flag jsc_init_flag;
@@ -404,6 +407,7 @@ extern "C" void JSCInitialize(const char* envp[], size_t envc, void (*onCrash)(F
             JSC::Options::useImportDefer() = true;
             JSC::Options::useTemporal() = true;
             JSC::Options::useAOT() = runsCompiledCode;
+            JSC::Options::useJSThreads() = Bun__JSThreads__areRequested();
             // Upstream enabled Wasm Memory64 by default (0d0080ea539d); keep
             // it off in Bun while upstream stabilises it.
             // BUN_JSC_useWasmMemory64=1 re-enables it for opt-in testing.
@@ -606,7 +610,7 @@ static void checkIfNextTickWasCalledDuringMicrotask(JSC::VM& vm)
         vm.requestMicrotaskTickCallback();
     if (!drainsNextTickQueue)
         return;
-    if (auto queue = globalObject->m_nextTickQueue.get())
+    if (auto queue = JSNextTickQueue::ofCurrentThread(globalObject))
         queue->drain(vm, globalObject);
 }
 
@@ -1542,11 +1546,24 @@ void GlobalObject::destroy(JSCell* cell)
 
 WebCore::ScriptExecutionContext* GlobalObject::scriptExecutionContext() const
 {
+    if (JSC::threadsEnabled() && &vm() != &owningVM()) [[unlikely]] {
+        if (auto* state = Bun::threadState(vm()))
+            return state->context.get();
+        return defaultGlobalObject(vm())->scriptExecutionContext();
+    }
     return m_scriptExecutionContext.ptr();
+}
+
+void* GlobalObject::bunVMOfCurrentThread() const
+{
+    return WebCore::clientData(vm())->bunVM;
 }
 
 WebCore::ScriptExecutionContext* GlobalObject::currentScriptExecutionContext()
 {
+    // The context of a module graph belongs to the thread that made the realm.
+    if (JSC::threadsEnabled() && &vm() != &owningVM()) [[unlikely]]
+        return scriptExecutionContext();
     if (m_moduleGraphs) [[unlikely]] {
         if (auto* graph = Bun::currentModuleGraph(this))
             return &graph->context();
@@ -1562,6 +1579,14 @@ void GlobalObject::reportUncaughtExceptionAtEventLoop(JSGlobalObject* globalObje
 
 extern "C" void Bun__handleHandledPromise(Zig::GlobalObject* JSGlobalObject, JSC::JSPromise* promise);
 
+// A rejection is reported by the thread that rejected. What has been reported is known to the realm's queue.
+static ALWAYS_INLINE std::pair<Bun::RejectedPromiseQueue&, JSCell*> rejectedPromisesOfThread(GlobalObject* globalObject, Bun::RejectedPromiseQueue& queueOfRealm)
+{
+    if (auto* state = Bun::threadState(globalObject->vm())) [[unlikely]]
+        return { state->rejectedPromises, state->ownerOfRejectedPromises };
+    return { queueOfRealm, globalObject };
+}
+
 void GlobalObject::promiseRejectionTracker(JSGlobalObject* obj, JSC::JSPromise* promise,
     JSC::JSPromiseRejectionOperation operation)
 {
@@ -1570,15 +1595,17 @@ void GlobalObject::promiseRejectionTracker(JSGlobalObject* obj, JSC::JSPromise* 
     if (!globalObj->isThreadLocalDefaultGlobalObject && !Bun::isRetiredTestIsolationRealm(globalObj)) [[unlikely]]
         globalObj = defaultGlobalObject(obj->vm());
 
+    auto& queueOfRealm = globalObj->m_aboutToBeNotifiedRejectedPromises;
+    auto [queue, owner] = rejectedPromisesOfThread(globalObj, queueOfRealm);
     switch (operation) {
     case JSPromiseRejectionOperation::Reject:
         // Whose rejection this is (a Bun.ModuleGraph's or the global object's) is
         // decided now, in the context it is rejected in, and travels with it.
-        globalObj->m_aboutToBeNotifiedRejectedPromises.append(obj->vm(), globalObj, promise, Bun::moduleGraphRejecting(globalObj));
+        queue.append(obj->vm(), owner, promise, Bun::moduleGraphRejecting(globalObj));
         break;
     case JSPromiseRejectionOperation::Handle:
         // Reported as unhandled before it got this handler: queue the rejectionHandled event.
-        if (globalObj->m_aboutToBeNotifiedRejectedPromises.didHandle(globalObj, promise))
+        if (queue.didHandle(owner, promise) || (&queue != &queueOfRealm && queueOfRealm.wasReported(promise)))
             Bun__handleHandledPromise(globalObj, promise);
         break;
     }
@@ -3439,6 +3466,7 @@ void GlobalObject::addBuiltinGlobals(JSC::VM& vm)
     staticGlobals.append(GlobalPropertyInfo(builtinNames.processBindingConstantsPrivateName(), this->processBindingConstants(), PropertyAttribute::DontDelete | PropertyAttribute::ReadOnly));
     staticGlobals.append(GlobalPropertyInfo(builtinNames.requireMapPrivateName(), this->requireMap(), PropertyAttribute::DontDelete | PropertyAttribute::ReadOnly | 0));
     staticGlobals.append(GlobalPropertyInfo(builtinNames.nativesPrivateName(), NativeGlobals::create(vm, this), PropertyAttribute::DontDelete | PropertyAttribute::ReadOnly));
+    staticGlobals.append(GlobalPropertyInfo(builtinNames.usesThreadsPrivateName(), jsBoolean(JSC::threadsEnabled()), PropertyAttribute::DontDelete | PropertyAttribute::ReadOnly));
     addStaticGlobals(staticGlobals.mutableSpan());
 
     // TODO: most/all of these private properties can be made as static globals.
@@ -3619,7 +3647,7 @@ uint8_t GlobalObject::drainMicrotasks()
     };
 
     // Scheduled ticks run first, and processTicksAndRejections runs the microtasks after them.
-    auto* nextTickQueue = this->m_nextTickQueue.get();
+    auto* nextTickQueue = JSNextTickQueue::ofCurrentThread(this);
     if (nextTickQueue && !nextTickQueue->isEmpty()) {
         nextTickQueue->drain(vm, this);
         if (auto result = endedByException())
@@ -3631,7 +3659,7 @@ uint8_t GlobalObject::drainMicrotasks()
         return *result;
 
     // A microtask can schedule a tick, and it can create the queue.
-    nextTickQueue = this->m_nextTickQueue.get();
+    nextTickQueue = JSNextTickQueue::ofCurrentThread(this);
     if (nextTickQueue && !nextTickQueue->isEmpty()) {
         nextTickQueue->drain(vm, this);
         if (auto result = endedByException())
@@ -3823,9 +3851,22 @@ extern "C" void Bun__deleteEventLoopTask(WebCore::EventLoopTask* task)
 
 extern "C" void Bun__handleRejectedPromise(Zig::GlobalObject* JSGlobalObject, JSC::JSPromise* promise, JSC::EncodedJSValue rejectionOwner);
 
+size_t GlobalObject::holdRejectedPromises()
+{
+    auto [queue, owner] = rejectedPromisesOfThread(this, m_aboutToBeNotifiedRejectedPromises);
+    return queue.hold(owner);
+}
+
+void GlobalObject::releaseRejectedPromises(size_t mark)
+{
+    auto [queue, owner] = rejectedPromisesOfThread(this, m_aboutToBeNotifiedRejectedPromises);
+    queue.release(owner, mark);
+}
+
 void GlobalObject::handleRejectedPromises()
 {
-    if (m_aboutToBeNotifiedRejectedPromises.isEmpty()) [[likely]]
+    auto [queue, owner] = rejectedPromisesOfThread(this, m_aboutToBeNotifiedRejectedPromises);
+    if (queue.isEmpty()) [[likely]]
         return;
 
     JSC::VM& virtual_machine = vm();
@@ -3836,7 +3877,7 @@ void GlobalObject::handleRejectedPromises()
         // RejectedPromiseTracker use.
         JSC::MarkedArgumentBuffer promises;
         JSC::MarkedArgumentBuffer rejectionOwners;
-        m_aboutToBeNotifiedRejectedPromises.drainTo(this, promises, rejectionOwners);
+        queue.drainTo(owner, promises, rejectionOwners);
         RELEASE_ASSERT(!promises.hasOverflowed() && !rejectionOwners.hasOverflowed());
         for (size_t i = 0, size = promises.size(); i < size; ++i) {
             auto* promise = static_cast<JSC::JSPromise*>(promises.at(i).asCell());
@@ -3855,7 +3896,7 @@ void GlobalObject::handleRejectedPromises()
         }
         // An unhandledRejection handler may itself reject a promise; loop
         // until the list stays empty.
-    } while (!m_aboutToBeNotifiedRejectedPromises.isEmpty());
+    } while (!queue.isEmpty());
 }
 
 DEFINE_VISIT_CHILDREN(GlobalObject);
@@ -5051,13 +5092,13 @@ extern "C" void Bun__InspectorConnection__disconnectAllOnExit(Zig::GlobalObject*
 void GlobalObject::prepareForDestruction()
 {
     auto& vm = this->vm();
-    auto* context = m_scriptExecutionContext.ptr();
+    auto* context = scriptExecutionContext();
 
     // Whatever was queued before exit began does not resurrect during teardown: process.exit()
     // runs 'exit' handlers and nothing after them (Node), and a worker's stop phase dispatches
     // close events, not stale microtasks. Anything the stop phase itself queues drains with it.
     vm.defaultMicrotaskQueue().clear();
-    if (auto* nextTickQueue = m_nextTickQueue.get())
+    if (auto* nextTickQueue = JSNextTickQueue::ofCurrentThread(this))
         nextTickQueue->discard(vm);
 
     // Tell cross-thread posters not to bother from here (what still lands is queued and released
@@ -5089,7 +5130,7 @@ void GlobalObject::forbidExecution()
 
     // Drop the module registry and require() cache so module-level bindings become unreachable
     // for the final collection (their ExternalStringImpl deallocators must run before ~VM).
-    {
+    if (!vm.isThreadVM()) {
         auto scope = DECLARE_TOP_EXCEPTION_SCOPE(vm);
         this->clearModuleRegistry();
         scope.clearException();

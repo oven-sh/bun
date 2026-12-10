@@ -1140,6 +1140,25 @@ describe("@types/bun integration test", () => {
     });
   });
 
+  describe("Threads", () => {
+    typeTest("checks with a reference to bun-types/threads", {
+      files: {
+        "threads.ts": `/// <reference types="bun-types/threads" />
+          export const sum: number = new Thread((a, b) => a + b, 1, 2).join();
+          export const text: Promise<string> = new Thread(async () => "text").asyncJoin();
+          export const held: boolean = new Lock().hold(() => true);
+          export const previous: number = Atomics.add({ count: 0 }, "count", 1);
+          // @ts-expect-error
+          new Thread((a: string) => a, 1);
+          // @ts-expect-error
+          Atomics.add({ name: "" }, "name", 1);
+        `,
+      },
+      emptyInterfaces: expectedEmptyInterfacesWhenNoDOM,
+      diagnostics: [],
+    });
+  });
+
   describe("Test Globals", () => {
     const code = `
       const test_shouldBeAFunction: Function = test;

@@ -42,6 +42,7 @@ static NEVER_INLINE void collectAsyncStackFramesFromPromiseWithCompiledCode(JSC:
 
     auto getAwaitingAsyncFunction = [&](JSC::JSPromise* p) -> JSC::JSCell* {
         for (unsigned hops = 0; p && hops < 32; hops++) {
+            JSC::CellLocker threadLocker { p };
             if (p->status() != JSC::JSPromise::Status::Pending)
                 return nullptr;
             switch (p->inlineReactionKind()) {
@@ -142,6 +143,7 @@ static void collectAsyncStackFramesFromPromise(JSC::VM& vm, JSC::JSCell* owner, 
     //    attached, headed at payloadCell().
     auto getAwaitingGenerator = [&](JSC::JSPromise* p) -> JSC::JSAsyncFunctionGenerator* {
         for (unsigned hops = 0; p && hops < 32; hops++) {
+            JSC::CellLocker threadLocker { p };
             if (p->status() != JSC::JSPromise::Status::Pending)
                 return nullptr;
             switch (p->inlineReactionKind()) {

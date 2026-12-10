@@ -1,0 +1,127 @@
+---
+title: Threads
+description: Run a function on another core, with the same globals, modules and objects
+---
+
+<Warning>Threads are experimental.</Warning>
+
+`new Thread(fn)` calls `fn` on another core. Unlike a [`Worker`](/runtime/workers), a thread shares everything with the code that started it: the variables that `fn` closes over, `globalThis`, your imports and every object. Nothing is copied, and there is no global lock.
+
+```ts app.ts icon="/icons/typescript.svg"
+const thread = new Thread((a, b) => a + b, 1, 2);
+
+console.log(thread.join()); // 3
+```
+
+```bash terminal icon="terminal"
+bun --useJSThreads app.ts
+```
+
+`--useJSThreads` turns off the JIT for JavaScript, so your code runs in the interpreter. For speed, [compile it ahead of time](/compiler/aot). `bun compile` sees that your program uses `Thread` and needs no flag.
+
+```bash terminal icon="terminal"
+bun compile ./app.ts && ./app
+```
+
+For types, add this line to one file of your project:
+
+```ts
+/// <reference types="bun-types/threads" />
+```
+
+## Start and join a thread
+
+| API                       | What it does                                                                      |
+| ------------------------- | --------------------------------------------------------------------------------- |
+| `new Thread(fn, ...args)` | Starts a thread that calls `fn(...args)`                                          |
+| `thread.join()`           | Blocks until it has finished. Returns what `fn` returned, or throws what it threw |
+| `thread.asyncJoin()`      | The same, as a promise                                                            |
+| `thread.id`               | A number. The main thread has `0`                                                 |
+| `Thread.current`          | The calling thread                                                                |
+
+Each thread has its own event loop. It finishes when `fn` has returned and it has no timers, I/O or other work left to wait for. The process keeps running until every thread has finished.
+
+An exception that `fn` throws goes to whoever joins the thread. If nobody does, it isn't reported.
+
+## Share objects
+
+This maps an array in place on eight cores. `Atomics.add()` hands each index to exactly one thread.
+
+```ts
+const results = new Array(items.length);
+const next = { i: 0 };
+
+function work() {
+  for (;;) {
+    const i = Atomics.add(next, "i", 1);
+    if (i >= items.length) return;
+    results[i] = transform(items[i]);
+  }
+}
+
+const threads = Array.from({ length: 8 }, () => new Thread(work));
+for (const thread of threads) thread.join();
+```
+
+Reading, writing, adding or deleting one property is a single step. Anything longer can interleave with other threads: `counter.value++` is a read and then a write, so two threads can both write the same number. Use `Atomics` or a `Lock` for that.
+
+Most npm packages assume one thread. Hold a `Lock` while you use one that keeps state.
+
+### Atomics
+
+`Atomics.load`, `store`, `add`, `sub`, `and`, `or`, `xor`, `exchange`, `compareExchange`, `wait`, `waitAsync` and `notify` accept an object and the name of one of its own data properties. `compareExchange` and `wait` compare like `Array.prototype.includes`, so `NaN` equals `NaN`.
+
+### Lock
+
+```ts
+const lock = new Lock();
+
+lock.hold(() => {
+  from.balance -= amount;
+  to.balance += amount;
+});
+```
+
+`hold()` blocks until the lock is free, and releases it when the function returns or throws. Taking a lock that you already hold throws.
+
+`asyncHold(fn)` waits without blocking. If `fn` returns a promise, the lock is held until it settles. Without `fn`, it resolves to a function that releases the lock.
+
+### Condition
+
+```ts
+const lock = new Lock();
+const notEmpty = new Condition();
+const queue = [];
+
+const consumer = new Thread(() =>
+  lock.hold(() => {
+    while (queue.length === 0) notEmpty.wait(lock);
+    return queue.shift();
+  }),
+);
+
+lock.hold(() => {
+  queue.push("hello");
+  notEmpty.notify();
+});
+```
+
+`wait()` releases the lock, blocks until `notify()` or `notifyAll()`, and takes the lock again. It can also return early, so call it in a loop. `asyncWait()` does the same without blocking.
+
+## Keep something to one thread
+
+The `value` of a `ThreadLocal` is separate for each thread, and starts as `undefined`.
+
+```ts
+const scratch = new ThreadLocal<Uint8Array>();
+
+const buffer = (scratch.value ??= new Uint8Array(1024));
+```
+
+After `Thread.restrict(object)`, any other thread that uses the object gets a `ConcurrentAccessError`.
+
+## Promises
+
+A callback passed to `.then()`, or the code after an `await`, runs on the thread that settles the promise. If you `await` a promise that another thread resolves, your function continues on that thread. `AsyncLocalStorage` follows it there.
+
+The promises from `asyncJoin()`, `asyncHold()`, `asyncWait()` and `Atomics.waitAsync()` always settle on the thread that asked for them.

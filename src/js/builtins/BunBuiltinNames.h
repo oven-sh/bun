@@ -210,6 +210,7 @@ using namespace JSC;
     macro(type) \
     macro(updateRef) \
     macro(url) \
+    macro(usesThreads) \
     macro(vmErrorDecorated) \
     macro(warning) \
     macro(webStreamClosedPromise) \

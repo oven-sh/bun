@@ -459,6 +459,9 @@ pub(crate) fn resolve<'a>(flags: &CompileFlags<'a>) -> Result<CompileSettings, O
         admits_inspector,
         features_of_embedded_options: embedded.features(),
         warns_of_rejections: embedded.warns_of_rejections,
+        asks_for_js_threads: embedded
+            .features()
+            .contains(&bun_removable_features::Feature::Threads),
         loads_code_from_disk: flags.allows_code_from_disk,
         runs_in_place: flags.is_in_place,
         looks_for_type_errors: flags.checks_types,
@@ -1128,6 +1131,7 @@ fn apply_runtime_flags(cmd: Tag, args: &clap::Args<clap::Help>, ctx: Context<'_>
         runs_in_place: true,
         // The process that runs the program gets the words of this one.
         warns_of_rejections: args.option(b"--unhandled-rejections").is_some(),
+        asks_for_js_threads: args.flag(b"--useJSThreads"),
         checks_only: !compiles,
         runs_tests: cmd == Tag::TestCommand,
         counts_executions: cmd == Tag::TestCommand && compiles && ctx.test_options.coverage.enabled,

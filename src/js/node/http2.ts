@@ -4951,10 +4951,6 @@ function sessionBytesWritten(session: Http2Session | null) {
   const socket = session?.[bunHTTP2Socket];
   return socket ? socketBytesWritten(socket) : 0;
 }
-let sessionHasPendingWrite = false;
-function checkStreamWritePending(stream: Http2Stream) {
-  if (stream.writableLength > 0) sessionHasPendingWrite = true;
-}
 // node setStreamTimeout (lib/internal/stream_base_commons.js): a session or stream owns an unref'd idle
 // timer stored under kTimeout; activity (inbound frames, writes) refreshes it.
 function setIdleTimeout(this: any, msecs, callback, session, onExpired) {
@@ -5028,13 +5024,15 @@ function sessionTimerExpired(session: Http2Session) {
       session[kTimeout]?.refresh();
       return;
     }
-    sessionHasPendingWrite = false;
-    parser.forEachStream(checkStreamWritePending);
+    let hasPendingWrite = false;
+    parser.forEachStream((stream: Http2Stream) => {
+      if (stream.writableLength > 0) hasPendingWrite = true;
+    });
     // Bytes still queued natively (flow-control or socket backpressure). A change since the
     // previous expiry means the pending writes are draining (or growing) — not an idle session.
     const nativeBuffered = parser.bufferSize();
     const previousBuffered = session[kTimeoutBytesSnapshot] ?? 0;
-    if (sessionHasPendingWrite || nativeBuffered > 0 || previousBuffered > 0) {
+    if (hasPendingWrite || nativeBuffered > 0 || previousBuffered > 0) {
       if (nativeBuffered !== previousBuffered) {
         session[kTimeoutBytesSnapshot] = nativeBuffered;
         session[kTimeout]?.refresh();

@@ -92,7 +92,10 @@ function matchesGlob(isWindows: boolean, path: string, pattern: string) {
   validateString(path, "path");
   if (isWindows) path = path.replaceAll("\\", "/");
 
-  if (prevGlob) {
+  if (USES_THREADS && require("internal/threads").onSpawnedThread()) {
+    validateString(pattern, "pattern");
+    glob = new Bun.Glob(isWindows ? pattern.replaceAll("\\", "/") : pattern);
+  } else if (prevGlob) {
     $assert(prevPattern !== undefined);
     if (prevPattern === pattern) {
       glob = prevGlob;

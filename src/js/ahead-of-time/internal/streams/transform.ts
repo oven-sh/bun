@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/internal/streams/transform.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 d0359e966f669c7ccab0d4cd3e19898f814dba537e355efa2b03a751f7965174.
+// Written against that file with the SHA-256 e2e0c32288f31c0de96d74880b6aaed952f0b859eb672f0176a9287b5d55d31a.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // a transform stream is a readable/writable stream where you do
@@ -193,6 +193,7 @@ Transform.prototype._write = function (
   const length = rState.length;
 
   this._transform(chunk, encoding, (err, val) => {
+    if (USES_THREADS) require("internal/threads").checkOwner(this, "A stream");
     if (err) {
       callback(err);
       return;

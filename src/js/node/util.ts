@@ -698,8 +698,19 @@ let lazyAbortedRegistry: FinalizationRegistry<{
   ref: WeakRef<AbortSignal>;
   listener: (...args: any[]) => void;
 }>;
+function newAbortedRegistry(): typeof lazyAbortedRegistry {
+  return new FinalizationRegistry(({ ref, listener }) => {
+    const signal = ref.deref();
+    if (signal) signal.removeEventListener("abort", listener);
+  });
+}
+function abortedRegistry() {
+  return USES_THREADS
+    ? require("internal/threads").ofThread(newAbortedRegistry)
+    : (lazyAbortedRegistry ??= newAbortedRegistry());
+}
 function onAbortedCallback(promise: Promise<void>) {
-  lazyAbortedRegistry.unregister(promise);
+  abortedRegistry().unregister(promise);
 
   $resolvePromiseWithFirstResolvingFunctionCallCheck(promise, undefined);
 }
@@ -727,17 +738,10 @@ function aborted(signal: AbortSignal, resource: object) {
   const listener = createAbortedListener(promise);
   signal.addEventListener("abort", listener, resistStopPropagation({ __proto__: null, once: true }));
 
-  if (!lazyAbortedRegistry) {
-    lazyAbortedRegistry = new FinalizationRegistry(({ ref, listener }) => {
-      const signal = ref.deref();
-      if (signal) signal.removeEventListener("abort", listener);
-    });
-  }
-
   // When the resource is garbage collected, clear the listener from the
   // AbortSignal so we do not cause the AbortSignal itself to leak (AbortSignal
   // keeps alive until it is signaled).
-  lazyAbortedRegistry.register(
+  abortedRegistry().register(
     resource,
     {
       ref: new WeakRef(signal),

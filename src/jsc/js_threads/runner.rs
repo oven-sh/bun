@@ -391,6 +391,7 @@ unsafe extern "C" fn Bun__JSThreads__runThread(call_function: *const c_void) {
             break;
         }
     }
+    vm.close_sqlite_databases_for_exit();
     bun_core::Output::flush();
 }
 

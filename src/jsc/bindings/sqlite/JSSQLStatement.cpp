@@ -126,6 +126,15 @@ extern "C" void Bun__initializeSQLite()
         // A connection is only used by the thread that opened it, so it gets a mutex only with SQLITE_OPEN_FULLMUTEX.
         sqlite3_config(SQLITE_CONFIG_MULTITHREAD);
         enableFastMallocForSQLite();
+        if (JSC::threadsEnabled()) {
+            // The thread whose transaction a busy handler waits for may need a collection to finish it.
+            sqlite3_vfs* vfs = sqlite3_vfs_find(nullptr);
+            static auto* sleep = vfs->xSleep;
+            vfs->xSleep = [](sqlite3_vfs* vfs, int microseconds) {
+                JSC::BlockingScope blocking;
+                return sleep(vfs, microseconds);
+            };
+        }
     });
 }
 
@@ -139,7 +148,7 @@ static constexpr unsigned int DEFAULT_SQLITE_PREPARE_FLAGS = SQLITE_PREPARE_PERS
 static constexpr int MAX_SQLITE_PREPARE_FLAG = SQLITE_PREPARE_PERSISTENT | SQLITE_PREPARE_NORMALIZE | SQLITE_PREPARE_NO_VTAB;
 
 #define CHECK_THIS                                                                                               \
-    if (Bun::throwIfOfOtherThread(lexicalGlobalObject, castedThis, "A Statement"_s)) [[unlikely]]                \
+    if (Bun::throwIfOfAnotherThread(lexicalGlobalObject, castedThis)) [[unlikely]]                               \
         return {};                                                                                               \
     if (!castedThis) [[unlikely]] {                                                                              \
         throwException(lexicalGlobalObject, scope, createError(lexicalGlobalObject, "Expected SQLStatement"_s)); \
@@ -231,6 +240,7 @@ Ref<VersionSqlite3> VersionSqlite3::create(JSC::JSGlobalObject* globalObject, Sq
     static std::atomic<uint64_t> nextHandleNumber { 0 };
     auto& vm = JSC::getVM(globalObject);
     auto& live = WebCore::clientData(vm)->sqliteDatabases();
+    Bun::letOtherThreadsCollectDuringQueries(handle.get());
     Ref record = adoptRef(*new VersionSqlite3(WTF::move(handle), &vm, WebCore::ScriptExecutionContext::ownerOfSQLiteDatabase(globalObject), nextHandleNumber++, deserializedSize, live.size()));
     live.append(record.ptr());
     return record;
@@ -528,7 +538,7 @@ static VersionSqlite3* databaseForHandle(JSC::JSGlobalObject* lexicalGlobalObjec
         throwException(lexicalGlobalObject, scope, createError(lexicalGlobalObject, "Invalid database handle"_s));
         return nullptr;
     }
-    if (Bun::throwIfOfOtherThread(lexicalGlobalObject, database, "A Database"_s)) [[unlikely]]
+    if (Bun::throwIfOfAnotherThread(lexicalGlobalObject, database)) [[unlikely]]
         return nullptr;
     CHECK_NOT_BUSY(&database->record())
     return &database->record();

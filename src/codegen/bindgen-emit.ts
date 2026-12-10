@@ -2924,6 +2924,17 @@ ${
             .map(bun_jsc::WrapperGuard::locked)
             .filter(|it| !value.belongs_to_another_thread() || it.${type.sharedWhile}.get())
     }`
+    }${
+      type.threads !== "owner"
+        ? ""
+        : `
+    /// # Safety
+    /// The caller does only what a member with \`threads: "any"\` does, and takes no ref.
+    #[inline]
+    pub unsafe fn from_js_of_any_thread(value: &JSValue) -> Option<bun_jsc::WrapperGuard<'_, ${rustPath}>> {
+        // SAFETY: as above.
+        unsafe { bun_jsc::WrapperGuard::new(value, ${fromJS}(*value).cast::<${rustPath}>()) }
+    }`
     }
     /// Whichever thread it belongs to.
     #[inline]

@@ -6,6 +6,7 @@
 #include "GeneratedDomContext.h"
 #include "headers-handwritten.h"
 #include <JavaScriptCore/ErrorInstanceInlines.h>
+#include <JavaScriptCore/JSNativeStdFunction.h>
 #include <JavaScriptCore/ObjectConstructor.h>
 #include <JavaScriptCore/SimpleMarkingConstraint.h>
 #include <JavaScriptCore/ThreadScheduler.h>
@@ -180,6 +181,11 @@ class ThreadHost final : public ThreadScheduler::Client {
         Bun__JSThreads__didRequestTermination(WebCore::clientData(vm)->bunVM);
     }
 
+    JSGlobalObject* realmToResumeIn(VM& vm) final
+    {
+        return WebCore::clientData(vm)->defaultGlobalObject;
+    }
+
     void willDestroyVM(VM& vm) final
     {
         auto* clientData = WebCore::clientData(vm);
@@ -204,6 +210,26 @@ extern "C" void Bun__JSThreads__call(const ScopedLambda<void()>* function)
 extern "C" void Bun__JSThreads__terminate(VM* vm)
 {
     vm->group()->scheduler().terminateThreads();
+}
+
+extern "C" void Bun__JSThreads__waitUntilNoneRuns(VM* vm)
+{
+    vm->group()->scheduler().waitUntilNoThreadRuns();
+}
+
+extern "C" void Bun__JSThreads__resume(VM* vm)
+{
+    vm->group()->scheduler().resumeThread(*vm);
+}
+
+extern "C" void Bun__JSThreads__wakeWhenSettled(JSGlobalObject* globalObject, EncodedJSValue promise)
+{
+    VM& vm = globalObject->vm();
+    auto* wake = JSNativeStdFunction::create(vm, globalObject, 0, emptyString(), [handle = WebCore::clientData(vm)->vmHandle](JSGlobalObject*, CallFrame*) {
+        Bun__VmHandle__wake(handle.get());
+        return encodedJSUndefined();
+    });
+    uncheckedDowncast<JSPromise>(JSValue::decode(promise))->performPromiseThenWithContext(vm, globalObject, wake, wake, jsUndefined(), jsNull());
 }
 
 extern "C" void Bun__JSThreads__shutDown(VM* vm)

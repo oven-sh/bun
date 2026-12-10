@@ -84,13 +84,15 @@ JSC::EncodedJSValue throwBelongsToAnotherThread(JSC::JSGlobalObject* globalObjec
     return {};
 }
 
-JSC::EncodedJSValue forwardToOwningThread(JSC::JSGlobalObject* globalObject, JSC::JSCell* cell, JSC::CallFrame* callFrame)
+JSC::EncodedJSValue forwardToOwningThread(JSC::JSGlobalObject* globalObject, JSC::JSCell* cell, JSC::NativeFunction method)
 {
     JSC::VM& vm = globalObject->vm();
     auto scope = DECLARE_THROW_SCOPE(vm);
     auto* answer = JSC::JSPromise::create(vm, globalObject->promiseStructure());
     answer->markAsHandled();
-    repeatCallOnThreadOf(cell, globalObject, callFrame, answer);
+    // The frame that compiled code makes for a method has no callee.
+    auto* callee = JSC::JSFunction::create(vm, globalObject, 0, emptyString(), method, JSC::ImplementationVisibility::Private);
+    callOnThreadOf(cell, globalObject, callee, cell, JSC::ArgList(), answer);
     RETURN_IF_EXCEPTION(scope, {});
 
     auto* result = JSC::JSPromise::create(vm, globalObject->promiseStructure());
@@ -130,8 +132,7 @@ extern "C" unsigned Bun__Bindgen__suspendLocks()
 
 extern "C" void Bun__Bindgen__resumeLocks(unsigned token)
 {
-    if (token)
-        JSC::ThreadLocks::resume(token);
+    JSC::ThreadLocks::resume(token);
 }
 
 }

@@ -11,7 +11,7 @@ function inParallel<T>(count: number, fn: (index: number) => T): T[] {
     (_, index) =>
       new Thread(() => {
         if (Atomics.sub(gate, "waiting", 1) === 1) Atomics.notify(gate, "waiting");
-        for (let waiting; (waiting = Atomics.load(gate, "waiting")); ) Atomics.wait(gate, "waiting", waiting);
+        for (let waiting; (waiting = Atomics.load(gate, "waiting"));) Atomics.wait(gate, "waiting", waiting);
         return fn(index);
       }),
   );
@@ -22,7 +22,9 @@ export const cases: Record<string, () => unknown> = {
   "views of one Buffer share its bytes and its ArrayBuffer"() {
     for (const size of [16, 4096]) {
       let buffers = Array.from({ length: 100 }, () => Buffer.alloc(size));
-      const views = inParallel(4, thread => buffers.map(buffer => buffer.subarray(thread, thread + 1).fill(thread + 1)));
+      const views = inParallel(4, thread =>
+        buffers.map(buffer => buffer.subarray(thread, thread + 1).fill(thread + 1)),
+      );
       buffers = [];
       for (let round = 0; round < 2; round++) {
         Bun.gc(true);

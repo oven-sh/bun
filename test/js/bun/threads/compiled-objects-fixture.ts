@@ -365,6 +365,14 @@ const cases = {
   },
 
   restrict() {
+    same(Object.getPrototypeOf(ConcurrentAccessError), Error);
+    const withoutElements = Thread.restrict(new Link());
+    together(() => {
+      throws("ConcurrentAccessError", () => (withoutElements[0] = 0));
+      throws("ConcurrentAccessError", () => Object.keys(withoutElements));
+      throws("ConcurrentAccessError", () => ({ ...withoutElements }));
+    });
+
     const read = (o: Link) => o.weight;
     for (const o of [new Link(), { weight: 1.5, name: "literal" }, structuredClone({ weight: 1.5, name: "" })] as Link[]) {
       const keys = Object.keys(o).join();

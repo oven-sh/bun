@@ -1067,6 +1067,7 @@ pub(crate) fn on_unhandled_rejection(
     // Prevent recursion
     vm.on_unhandled_rejection
         .set(VirtualMachine::on_quiet_unhandled_rejection_handler);
+    crate::js_threads::runner::take_turn_to_exit(vm);
 
     // The stop was already requested (terminate(), or the worker's own exit):
     // whatever rejects or throws from here on is a consequence of stopping —

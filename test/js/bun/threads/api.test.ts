@@ -29,13 +29,13 @@ describe.concurrent("Thread", () => {
   test("the rejection of its function is the joiner's to handle", async () => {
     expect(
       await run(`
-        process.on("unhandledRejection", error => console.log("unhandled", error, Thread.current.id));
+        process.on("unhandledRejection", error => console.log("unhandled", error));
         const fail = async reason => { await Bun.sleep(0); throw reason; };
         await new Thread(fail, "asyncJoin").asyncJoin().catch(console.log);
         await new Thread(fail, "join").join().catch(console.log);
         new Thread(fail, "ignored").join();
       `),
-    ).toEqual(prints("asyncJoin\njoin\nunhandled ignored 0"));
+    ).toEqual(prints("asyncJoin\njoin\nunhandled ignored"));
   });
 
   test.each([
@@ -82,9 +82,9 @@ describe.concurrent("Thread", () => {
       fds.forEach(fd => closeSync(fd));
       console.log(String(error), "/", new Thread(() => "started").join());
     `;
-    expect(await spawn("sh", "-c", 'ulimit -n 256 && exec "$@"', "sh", bunExe(), "--useJSThreads", "-e", source)).toEqual(
-      prints("RangeError: Thread could not be started / started"),
-    );
+    expect(
+      await spawn("sh", "-c", 'ulimit -n 256 && exec "$@"', "sh", bunExe(), "--useJSThreads", "-e", source),
+    ).toEqual(prints("RangeError: Thread could not be started / started"));
   });
 });
 

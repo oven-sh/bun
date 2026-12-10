@@ -151,36 +151,32 @@ const builtLessDeep: Record<string, number> = {
 
 // A build is what costs, and at `shallow` every shape is built: so one program loads the program of each shape as a module of its own,
 // and one executable holds them all. Ahead of each goes a line with the name of its shape, and one that throws says so in its place.
-test.concurrent(
-  `every shape at ${shallow} levels, as the modules of one program`,
-  async () => {
-    const modules = Object.entries(shapes).map(([name, [extension, program, printed]]) => ({
-      name,
-      file: `${name.replaceAll(" ", "-")}.${extension}`,
-      text: program(shallow) + "\n",
-      printed: `${printed(shallow)}\n`,
-    }));
-    using dir = tempDir("aot-deep-programs-shallow", {
-      "package.json": `{ "name": "p" }`,
-      ...Object.fromEntries(modules.map(({ file, text }) => [file, text])),
-      "all.mjs": modules
-        .map(
-          ({ name, file }) =>
-            `console.log(${JSON.stringify(`shape: ${name}`)});\n` +
-            `try {\n  await import("./${file}");\n} catch (error) {\n  console.log("threw " + error);\n}\n`,
-        )
-        .join(""),
-    });
-    const cwd = String(dir);
-    const built = await ended([bunExe(), "build", "--compile", "--aot", "./all.mjs", "--outfile", "./all"], cwd);
-    expect({ stderr: built.stderr, exitCode: built.exitCode, signal: built.signal }).toEqual(succeeds);
-    const [plain, compiled] = await Promise.all([ended([bunExe(), "./all.mjs"], cwd), ended([join(cwd, "all")], cwd)]);
-    const stdout = modules.map(({ name, printed }) => `shape: ${name}\n${printed}`).join("");
-    expect({ ...plain, stderr: "" }).toEqual({ stdout, stderr: "", exitCode: 0, signal: null });
-    expect(compiled).toEqual(plain);
-  },
-  600_000,
-);
+test.concurrent(`every shape at ${shallow} levels, as the modules of one program`, async () => {
+  const modules = Object.entries(shapes).map(([name, [extension, program, printed]]) => ({
+    name,
+    file: `${name.replaceAll(" ", "-")}.${extension}`,
+    text: program(shallow) + "\n",
+    printed: `${printed(shallow)}\n`,
+  }));
+  using dir = tempDir("aot-deep-programs-shallow", {
+    "package.json": `{ "name": "p" }`,
+    ...Object.fromEntries(modules.map(({ file, text }) => [file, text])),
+    "all.mjs": modules
+      .map(
+        ({ name, file }) =>
+          `console.log(${JSON.stringify(`shape: ${name}`)});\n` +
+          `try {\n  await import("./${file}");\n} catch (error) {\n  console.log("threw " + error);\n}\n`,
+      )
+      .join(""),
+  });
+  const cwd = String(dir);
+  const built = await ended([bunExe(), "build", "--compile", "--aot", "./all.mjs", "--outfile", "./all"], cwd);
+  expect({ stderr: built.stderr, exitCode: built.exitCode, signal: built.signal }).toEqual(succeeds);
+  const [plain, compiled] = await Promise.all([ended([bunExe(), "./all.mjs"], cwd), ended([join(cwd, "all")], cwd)]);
+  const stdout = modules.map(({ name, printed }) => `shape: ${name}\n${printed}`).join("");
+  expect({ ...plain, stderr: "" }).toEqual({ stdout, stderr: "", exitCode: 0, signal: null });
+  expect(compiled).toEqual(plain);
+});
 
 test.concurrent.each(Object.entries(shapes))(
   "%s",
@@ -240,7 +236,7 @@ const onceEndedARun: Record<string, number[]> = {
   "assignments": [32_000],
   "conditional types": [32_000],
 };
-test("the shapes that once ended a test run, as the files of one", async () => {
+test.concurrent("the shapes that once ended a test run, as the files of one", async () => {
   const files: Record<string, string> = { "package.json": `{ "name": "p" }` };
   const loads: string[] = [];
   Object.entries(onceEndedARun).forEach(([name, depths], shape) => {
@@ -265,4 +261,4 @@ test("the shapes that once ended a test run, as the files of one", async () => {
     Ran 1 test across 1 file."
   `);
   expect({ exitCode: ran.exitCode, signal: ran.signal }).toEqual({ exitCode: 0, signal: null });
-}, 600_000);
+});

@@ -461,15 +461,19 @@ fn a_full_typed_heap_uses_no_gap_between_larger_blocks() {
             let status = in_child(|| {
                 let heap = mi_heap_new_typed(5).unwrap();
                 let large: Vec<_> = (0..64).map(|_| mi_heap_malloc(heap, 32 * KIB)).collect();
+                assert!(large.iter().all(|it| !it.is_null()));
                 large.iter().step_by(2).for_each(|&it| free(it));
                 limit_address_space(mapped_bytes() + 64 * MIB);
+                let mut count = 0;
                 std::iter::repeat_with(|| mi_heap_malloc(heap, 8 * KIB))
                     .take_while(|it| !it.is_null())
+                    .inspect(|_| count += 1)
                     .all(|small| {
                         large
                             .iter()
                             .all(|it| small.addr().wrapping_sub(it.addr()) >= 32 * KIB)
                     })
+                    && count > 0
             });
             assert_eq!(status, 0);
         },

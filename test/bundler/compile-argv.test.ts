@@ -630,7 +630,7 @@ describe("bundler", () => {
           try {
             fork(process.argv[1], [], { execArgv: ["--permission"] });
           } catch (error) {
-            console.log(error.code);
+            console.log((error as { code: string }).code);
           }
           fork(process.argv[1], [], { execArgv: [] });
         }

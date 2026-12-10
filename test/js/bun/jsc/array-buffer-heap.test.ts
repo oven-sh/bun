@@ -528,6 +528,7 @@ describe.concurrent("the heap of ArrayBuffer bytes", () => {
         utf8OfArgument: 1,
         stringOfPeer: 1,
         receiveBufferOfLoop: 1,
+        udpSendHeadersOfLoop: 0,
         chunksOfStream: 1,
         copyOfSharedBytes: 1,
       }),

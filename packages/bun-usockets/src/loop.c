@@ -269,7 +269,7 @@ int us_internal_loop_data_init(struct us_loop_t *loop,
     loop->data.connect_next_tick_ns = -1;
     loop->data.sweep_timer_count = 0;
     loop->data.recv_buf = us_malloc_bytes(LIBUS_RECV_BUFFER_LENGTH + LIBUS_RECV_BUFFER_PADDING * 2);
-    loop->data.send_buf = us_malloc_bytes(LIBUS_SEND_BUFFER_LENGTH);
+    loop->data.send_buf = us_malloc(LIBUS_SEND_BUFFER_LENGTH);
     /* Every read on this loop writes into recv_buf; a NULL here makes each one
      * fail with EFAULT for the life of the process. */
     if (!loop->data.recv_buf || !loop->data.send_buf) Bun__outOfMemory();

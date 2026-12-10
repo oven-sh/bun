@@ -486,6 +486,7 @@ JSC_DEFINE_HOST_FUNCTION(jsFunction_domainsOfAllocators, (JSC::JSGlobalObject * 
     uWS::PeerString fromPeer(100, 'a');
     put("stringOfPeer"_s, jsNumber(WTF::mallocDomainOf(fromPeer.data())));
     put("receiveBufferOfLoop"_s, jsNumber(WTF::mallocDomainOf(uws_get_loop()->data.recv_buf)));
+    put("udpSendHeadersOfLoop"_s, jsNumber(WTF::mallocDomainOf(uws_get_loop()->data.send_buf)));
     WebStreams::ChunkBytes chunks(100);
     put("chunksOfStream"_s, jsNumber(WTF::mallocDomainOf(chunks.span().data())));
     auto copy = copySharedBytes(globalObject, scope, byteCast<uint8_t>(latin1.span()));

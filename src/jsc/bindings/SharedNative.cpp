@@ -51,21 +51,28 @@ void postToThreadOf(JSC::JSCell* cell, WTF::Function<void()>&& task)
     Bun__VmHandle__postTask(WebCore::clientData(cell->owningVM())->vmHandle.get(), new WebCore::EventLoopTask(WTF::move(task)));
 }
 
-JSC::EncodedJSValue repeatCallOnThreadOf(JSC::JSCell* cell, JSC::JSGlobalObject* globalObject, JSC::CallFrame* callFrame, JSC::JSPromise* result)
+void callOnThreadOf(JSC::JSCell* cell, JSC::JSGlobalObject* globalObject, JSC::JSObject* callee, JSC::JSValue thisValue, const JSC::ArgList& arguments, JSC::JSPromise* result)
 {
     JSC::VM& vm = globalObject->vm();
     auto scope = DECLARE_THROW_SCOPE(vm);
-    auto* call = JSC::JSBoundFunction::create(vm, globalObject, callFrame->jsCallee(), callFrame->thisValue(), JSC::ArgList(callFrame), 0, JSC::jsEmptyString(vm), JSC::makeSource(emptyString(), JSC::SourceOrigin(), JSC::SourceTaintedOrigin::Untainted));
-    RETURN_IF_EXCEPTION(scope, {});
+    auto* call = JSC::JSBoundFunction::create(vm, globalObject, callee, thisValue, arguments, 0, JSC::jsEmptyString(vm), JSC::makeSource(emptyString(), JSC::SourceOrigin(), JSC::SourceTaintedOrigin::Untainted));
+    RETURN_IF_EXCEPTION(scope, void());
     // As a reaction it keeps the async context.
     auto* arrival = JSC::JSPromise::create(vm, globalObject->promiseStructure());
-    if (!result)
-        result = JSC::JSPromise::create(vm, globalObject->promiseStructure());
     arrival->performPromiseThenWithContext(vm, globalObject, call, JSC::jsUndefined(), result, JSC::jsUndefined());
-    RETURN_IF_EXCEPTION(scope, {});
+    RETURN_IF_EXCEPTION(scope, void());
     postToThreadOf(cell, [arrival = JSC::Strong<JSC::JSPromise>(vm, arrival)] {
         arrival.get()->fulfill(arrival->vm(), JSC::jsUndefined());
     });
+}
+
+JSC::EncodedJSValue repeatCallOnThreadOf(JSC::JSCell* cell, JSC::JSGlobalObject* globalObject, JSC::CallFrame* callFrame)
+{
+    JSC::VM& vm = globalObject->vm();
+    auto scope = DECLARE_THROW_SCOPE(vm);
+    auto* result = JSC::JSPromise::create(vm, globalObject->promiseStructure());
+    callOnThreadOf(cell, globalObject, callFrame->jsCallee(), callFrame->thisValue(), JSC::ArgList(callFrame), result);
+    RETURN_IF_EXCEPTION(scope, {});
     return JSC::JSValue::encode(result);
 }
 

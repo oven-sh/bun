@@ -32,20 +32,39 @@ static JSC::JSWeakMap* standInsOfThisThread(JSC::VM& vm, JSC::JSGlobalObject* re
     return uncheckedDowncast<JSC::JSWeakMap>(standIns.get());
 }
 
+// Each thread has its own connection behind Bun.redis. A pointer, so that a program without it links none of its code.
+using CreateStandIn = JSC::JSCell* (*)(JSC::JSGlobalObject*);
+static std::atomic<CreateStandIn> createDefaultRedisClient;
+
+extern "C" void Bun__Bindgen__didCreateDefaultRedisClient(JSC::JSObject* client, CreateStandIn create)
+{
+    JSC::VM& vm = client->vm();
+    createDefaultRedisClient = create;
+    client->putDirect(vm, WebCore::builtinNames(vm).internalPrivateName(), JSC::jsBoolean(true));
+}
+
 static JSC::JSCell* standInForInstance(JSC::JSCell* cell)
 {
+    JSC::VM& vm = cell->vm();
     auto* signal = dynamicDowncast<Generated::JSAbortSignal>(cell);
-    if (!signal && !cell->inherits<Generated::JSPerformance>())
+    bool isPerformance = cell->inherits<Generated::JSPerformance>();
+    bool isDefaultRedisClient = !signal && !isPerformance && createDefaultRedisClient && cell->isObject()
+        && JSC::asObject(cell)->getDirect(vm, WebCore::builtinNames(vm).internalPrivateName());
+    if (!signal && !isPerformance && !isDefaultRedisClient)
         return nullptr;
 
     // To its callers this is a cast.
-    JSC::VM& vm = cell->vm();
     JSC::DeferGCForAWhile deferGC(vm);
     JSC::JSGlobalObject* realm = JSC::asObject(cell)->realm();
     JSC::JSWeakMap* standIns = standInsOfThisThread(vm, realm, signal);
     JSC::JSValue standIn = standIns->get(cell);
     if (standIn.isUndefined()) {
-        standIn = signal ? signal->createStandIn(realm) : Generated::JSPerformance::createForRealm(realm);
+        if (isDefaultRedisClient)
+            standIn = createDefaultRedisClient.load()(realm);
+        else
+            standIn = signal ? signal->createStandIn(realm) : Generated::JSPerformance::createForRealm(realm);
+        if (!standIn)
+            return nullptr;
         standIns->set(vm, cell, standIn);
     }
     return standIn.asCell();
@@ -65,13 +84,15 @@ JSC::EncodedJSValue throwBelongsToAnotherThread(JSC::JSGlobalObject* globalObjec
     return {};
 }
 
-JSC::EncodedJSValue forwardToOwningThread(JSC::JSGlobalObject* globalObject, JSC::JSCell* cell, JSC::CallFrame* callFrame)
+JSC::EncodedJSValue forwardToOwningThread(JSC::JSGlobalObject* globalObject, JSC::JSCell* cell, JSC::NativeFunction method)
 {
     JSC::VM& vm = globalObject->vm();
     auto scope = DECLARE_THROW_SCOPE(vm);
     auto* answer = JSC::JSPromise::create(vm, globalObject->promiseStructure());
     answer->markAsHandled();
-    repeatCallOnThreadOf(cell, globalObject, callFrame, answer);
+    // The frame that compiled code makes for a method has no callee.
+    auto* callee = JSC::JSFunction::create(vm, globalObject, 0, emptyString(), method, JSC::ImplementationVisibility::Private);
+    callOnThreadOf(cell, globalObject, callee, cell, JSC::ArgList(), answer);
     RETURN_IF_EXCEPTION(scope, {});
 
     auto* result = JSC::JSPromise::create(vm, globalObject->promiseStructure());

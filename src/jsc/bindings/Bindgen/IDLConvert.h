@@ -528,9 +528,9 @@ struct WebCore::Converter<Bun::Bindgen::IDLRawInstance<JSClass>> : Bun::DefaultT
 template<typename JSClass, auto name>
 struct WebCore::Converter<Bun::Bindgen::IDLWrappedInterface<JSClass, name>> : Bun::DefaultTryConverter<Bun::Bindgen::IDLWrappedInterface<JSClass, name>> {
     template<Bun::IDLConversionContext Ctx>
-    static std::optional<void*> tryConvert(JSC::JSGlobalObject&, JSC::JSValue value, Ctx&)
+    static std::optional<void*> tryConvert(JSC::JSGlobalObject& globalObject, JSC::JSValue value, Ctx&)
     {
-        if (auto* object = dynamicDowncast<JSClass>(value))
+        if (auto* object = Bun::Bindgen::instanceArgument<JSClass>(globalObject, value))
             return object->wrapped();
         return std::nullopt;
     }

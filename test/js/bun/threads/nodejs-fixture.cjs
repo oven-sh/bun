@@ -258,6 +258,22 @@ const cases = {
     console.write("e");
   },
 
+  async "an error of the standard output ends the pipelines of every thread"() {
+    const error = new Error("of stdout");
+    const started = { count: 0 };
+    process.stdout.setMaxListeners(0);
+    await race(async () => {
+      const thread = Thread.current;
+      const keepAlive = setInterval(() => {}, 1e6);
+      const source = new (require("node:stream").PassThrough)();
+      const piped = require("node:stream/promises").pipeline(source, process.stdout);
+      if (Atomics.add(started, "count", 1) === 3) process.stdout.emit("error", error);
+      await assert.rejects(piped, error);
+      assert(source.destroyed && Thread.current === thread);
+      clearInterval(keepAlive);
+    });
+  },
+
   async "a thread that only looks at stdin does not take it"() {
     new Thread(() => process.stdin.isTTY).join();
     assert.strictEqual(await text(process.stdin), "input");

@@ -203,7 +203,7 @@ pub struct VirtualMachine {
     pub main_resolved_path: JsCell<bun_core::String>,
     pub main_hash: Cell<u32>,
     /// Set if code overrides Bun.main to a custom value.
-    pub overridden_main: JsCell<crate::strong::Optional>,
+    pub(crate) overridden_main: JsCell<crate::strong::Optional>,
     /// `bun bake`: the plugins of `bake.config.ts`, a JS array. The dev server loads them after the
     /// `[serve.static] plugins` of bunfig.toml.
     pub bake_config_plugins: JsCell<crate::strong::Optional>,
@@ -1507,10 +1507,11 @@ impl VirtualMachine {
 
     fn has_queued_work_excluding_immediates(&self) -> bool {
         let el = self.event_loop();
+        // Refs before tasks: another thread posts its last task before it gives up its ref.
         self.active_tasks.get() > 0
+            || el.has_pending_refs()
             || el.has_pending_tasks()
             || el.has_yield_tasks()
-            || el.has_pending_refs()
     }
 
     fn has_immediates(&self) -> bool {
@@ -3190,7 +3191,7 @@ impl VirtualMachine {
         self.has_loaded.set(false);
         self.set_main(entry_path);
         self.main_resolved_path.set(bun_core::String::EMPTY);
-        self.overridden_main.set(Default::default());
+        self.override_main(None);
 
         let hooks = runtime_hooks();
         let _ = self.ensure_debugger(true);
@@ -5110,7 +5111,7 @@ impl VirtualMachine {
         );
         self.set_main(Some(entry_path));
         self.main_resolved_path.set(bun_core::String::EMPTY);
-        self.overridden_main.set(Default::default());
+        self.override_main(None);
         if self.test_isolation_state.shares_global.get() {
             Bun__Process__resetArgv(self.global());
         }
@@ -5409,7 +5410,7 @@ impl VirtualMachine {
             (hooks.cancel_timers)(self, None);
         }
 
-        self.overridden_main.set(Default::default());
+        self.override_main(None);
         self.entry_point_result.value.set(Default::default());
         self.entry_point_result.cjs_set_value.set(false);
         self.entry_point_result.evaluated_as_cjs.set(false);

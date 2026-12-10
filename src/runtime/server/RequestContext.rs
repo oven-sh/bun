@@ -634,7 +634,7 @@ impl<const SSL_ENABLED: bool, const MUX: bool> RequestContext<SSL_ENABLED, MUX> 
             && let global = server.global_this()
             && let Err(error) = crate::webcore::body::refuse_if_of_another_thread(global, value)
         {
-            return self.run_error_handler(global.take_exception(error));
+            return self.run_error_handler(global.take_error(error));
         }
         let inspect_error = self
             .try_server()

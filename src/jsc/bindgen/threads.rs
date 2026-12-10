@@ -32,6 +32,19 @@ impl JSValue {
         })
     }
 
+    /// For a caller that would take an `"owner"` instance that it cannot cast for any other object.
+    #[inline]
+    pub fn refuse_if_of_another_thread(
+        self,
+        global: &JSGlobalObject,
+        is_instance: fn(JSValue) -> bool,
+    ) -> JsResult<()> {
+        if self.belongs_to_another_thread() && is_instance(self) {
+            return self.throw_belongs_to_another_thread(global);
+        }
+        Ok(())
+    }
+
     /// This thread's stand-in for another thread's `AbortSignal` or `Performance`, which the value
     /// keeps alive. Any other value as it is.
     #[inline]

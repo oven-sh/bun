@@ -51909,6 +51909,10 @@
     "default": 1700,
     "asan": 21800
   },
+  "aot/loops-that-share-an-async-generator.test.ts": {
+    "default": 3500,
+    "asan": 14000
+  },
   "aot/methods-of-objects-that-never-arrive-with-proof-checks.test.ts": {
     "default": 12000,
     "asan": 48000

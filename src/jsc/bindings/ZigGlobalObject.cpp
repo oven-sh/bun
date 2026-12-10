@@ -5032,6 +5032,8 @@ JSFunction* GlobalObject::thenable(Zig::FFIFunction handler)
         JSFunction* function = slot.get();
         if (!function) {
             function = JSC::JSFunction::create(vm, this, 2, String(), handler, ImplementationVisibility::Public);
+            // Two threads can fill the same slot. The function that loses it is made again.
+            JSC::publicationFence();
             slot.set(vm, this, function);
             return function;
         }

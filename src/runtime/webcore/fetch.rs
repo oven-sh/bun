@@ -301,6 +301,7 @@ pub(crate) fn preconnect(cx: &mut JsScope<'_>, url: &BunString) -> JsResult<()> 
 
     // A request to an origin the environment proxies never dials it.
     let vm = VirtualMachine::get();
+    vm.take_realm_settings();
     if vm.env_loader().get_http_proxy_for(&url).is_some() {
         return Ok(());
     }
@@ -403,6 +404,7 @@ fn fetch_impl(
     let global_this = ctx;
     bun_core::analytics::Features::FETCH.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
     let vm = VirtualMachine::get();
+    vm.take_realm_settings();
 
     let mut upgraded_connection = false;
 

@@ -194,6 +194,7 @@
 #include "JSURLSearchParams.h"
 
 #include "AsyncContextFrame.h"
+#include "NativePromiseContext.h"
 #include "ModuleGraph.h"
 #include "JavaScriptCore/InternalFieldTuple.h"
 #include "JavaScriptCore/JSAsyncFunctionGenerator.h"
@@ -628,6 +629,9 @@ static void handlePromise(PromiseType* promise, JSC::JSGlobalObject* globalObjec
     auto globalThis = static_cast<Zig::GlobalObject*>(globalObject);
 
     if constexpr (!isInternal) {
+        if (JSC::threadsEnabled()) [[unlikely]]
+            return Bun::NativeReaction::add(globalThis, promise, resolverFunction, rejecterFunction, JSValue::decode(ctx));
+
         JSFunction* performPromiseThenFunction = globalObject->performPromiseThenFunction();
         auto callData = JSC::getCallData(performPromiseThenFunction);
         ASSERT(callData.type != CallData::Type::None);

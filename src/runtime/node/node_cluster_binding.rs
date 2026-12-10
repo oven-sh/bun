@@ -6,6 +6,7 @@
 
 use crate::ipc::{IsInternal, SerializeAndSendResult};
 use bun_jsc::bindgen::{Callable, JsLocal, JsScope};
+use bun_jsc::js_threads::post_to_root;
 use bun_jsc::virtual_machine::VirtualMachine;
 use bun_jsc::{JSGlobalObject, JSObject, JSValue, JsResult, StrongOptional};
 
@@ -48,11 +49,25 @@ pub(crate) fn on_internal_message_child<'a>(
     callback: JsLocal<'a>,
 ) -> JsResult<()> {
     bun_output::scoped_log!(IPC, "onInternalMessageChild");
-    let global = cx.global();
+    listen_as_child(cx.global(), worker.to_js(), callback.to_js())
+}
+
+fn listen_as_child(global: &JSGlobalObject, worker: JSValue, callback: JSValue) -> JsResult<()> {
+    if global.bun_vm().is_js_thread() {
+        let pair = JSValue::create_array_from_slice(global, &[worker, callback])?;
+        post_to_root(global, pair, |global, pair| {
+            listen_as_child(
+                global,
+                pair.get_index(global, 0)?,
+                pair.get_index(global, 1)?,
+            )
+        });
+        return Ok(());
+    }
     let singleton = child_singleton();
     // TODO: we should not create two jsc.Strong.Optional here. If absolutely necessary, a single Array. should be all we use.
-    singleton.worker = StrongOptional::create(worker.to_js(), global);
-    singleton.cb = StrongOptional::create(callback.to_js(), global);
+    singleton.worker = StrongOptional::create(worker, global);
+    singleton.cb = StrongOptional::create(callback, global);
     for message in core::mem::take(&mut singleton.messages) {
         if let Some(message) = message.get() {
             handle_internal_message_child(global, message, JSValue::NULL)?;
@@ -296,6 +311,12 @@ pub(crate) fn handle_internal_message_primary(
 
 pub(crate) fn set_ref(enabled: bool) {
     let vm = VirtualMachine::get();
+    if vm.is_js_thread() {
+        return post_to_root(vm.global(), JSValue::from(enabled), |_, enabled| {
+            set_ref(enabled.to_boolean());
+            Ok(())
+        });
+    }
     vm.channel_ref_overridden.set(true);
     if enabled {
         vm.channel_ref.ref_(vm.loop_ctx());
@@ -322,6 +343,12 @@ pub(crate) fn unref_channel_unless_overridden(global: &JSGlobalObject) {
 
 pub(crate) fn channel_ignore_one_disconnect_event_listener() {
     let vm = VirtualMachine::get();
+    if vm.is_js_thread() {
+        return post_to_root(vm.global(), JSValue::UNDEFINED, |_, _| {
+            channel_ignore_one_disconnect_event_listener();
+            Ok(())
+        });
+    }
     vm.channel_ref_should_ignore_one_disconnect_event_listener
         .set(true);
 }

@@ -3976,6 +3976,15 @@ fn write_bytes_to_file_fast<const NEEDS_OPEN: bool>(
 }
 
 #[cfg(not(windows))]
+fn write_short<const IS_NONBLOCKING: bool>(
+    file: &bun_sys::File,
+    bytes: &[u8],
+) -> bun_sys::Result<usize> {
+    let _blocking = (!IS_NONBLOCKING).then(bun_core::js_threads::Blocking::enter);
+    bun_sys::write(file.fd(), bytes)
+}
+
+#[cfg(not(windows))]
 fn write_string_to_file_fast<const NEEDS_OPEN: bool>(
     global_this: &JSGlobalObject,
     pathlike: &PathOrFileDescriptor,
@@ -4032,7 +4041,7 @@ fn write_string_to_file_fast<const NEEDS_OPEN: bool>(
         let decoded = str.to_utf8();
         let mut remain = decoded.slice();
         while !remain.is_empty() {
-            match bun_sys::write(file.fd(), remain) {
+            match write_short::<NEEDS_OPEN>(file, remain) {
                 bun_sys::Result::Ok(res) => {
                     written.set(written.get() + res);
                     remain = &remain[res..];
@@ -4100,9 +4109,11 @@ fn write_bytes_to_file_fast<const NEEDS_OPEN: bool>(
     let truncate = NEEDS_OPEN || bytes.is_empty();
     let mut written: usize = 0;
 
-    let mut remain = bytes;
+    // Another thread can detach them during `write_short`.
+    let copy = (!NEEDS_OPEN && bun_core::js_threads::enabled()).then(|| bytes.to_vec());
+    let mut remain = copy.as_deref().unwrap_or(bytes);
     while !remain.is_empty() {
-        match bun_sys::write(file.fd(), remain) {
+        match write_short::<NEEDS_OPEN>(file, remain) {
             bun_sys::Result::Ok(res) => {
                 written += res;
                 remain = &remain[res..];

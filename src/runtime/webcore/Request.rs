@@ -517,13 +517,13 @@ impl Request {
     }
 }
 
-// C++ side defines `extern "C" SYSV_ABI` (JSBunRequest.cpp).
 #[unsafe(no_mangle)]
 extern "C" fn Request__prepareForThreads(wrapper: JsWrapper<'_, Request>, global: &JSGlobalObject) {
     wrapper.set_js_ref_weak();
     Request::wrapped_by(wrapper).prepare_for_threads(wrapper.to_js(), global);
 }
 
+// C++ side defines `extern "C" SYSV_ABI` (JSBunRequest.cpp).
 bun_jsc::jsc_abi_extern! {
     #[allow(improper_ctypes)]
     #[link_name = "Bun__JSRequest__createForBake"]

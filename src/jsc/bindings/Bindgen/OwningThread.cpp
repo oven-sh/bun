@@ -1,6 +1,7 @@
 #include "root.h"
 #include "OwningThread.h"
 
+#include "BindingsOfThread.h"
 #include "BunClientData.h"
 #include "GeneratedEventTarget.h"
 #include "GeneratedPerformance.h"
@@ -11,6 +12,7 @@
 #include <JavaScriptCore/JSPromise.h>
 #include <JavaScriptCore/JSThread.h>
 #include <JavaScriptCore/JSWeakMapInlines.h>
+#include <JavaScriptCore/VMGroup.h>
 
 namespace Bun::Bindgen {
 
@@ -19,32 +21,41 @@ bool belongsToAnotherThreadSlow(const JSC::JSCell* cell)
     return &cell->owningVM() != &cell->vm();
 }
 
-// Next to the values of ThreadLocals: a stand-in lasts as long as both its original and the Thread.
-static JSC::JSWeakMap* standInsOfThisThread(JSC::JSGlobalObject* realm)
+// A timeline ends with its Thread. What listens to a signal is told even after that.
+static JSC::JSWeakMap* standInsOfThisThread(JSC::VM& vm, JSC::JSGlobalObject* realm, bool outliveThread)
 {
-    return JSC::JSThread::current(realm)->locals(realm);
+    if (JSC::JSThread* thread = vm.groupMember()->thread; thread && !outliveThread)
+        return thread->locals(vm);
+    auto& standIns = BindingsOfThread::of(vm).standInsOfClasses;
+    if (!standIns)
+        standIns.set(vm, JSC::JSWeakMap::create(vm, realm->weakMapStructure()));
+    return uncheckedDowncast<JSC::JSWeakMap>(standIns.get());
 }
 
-JSC::JSCell* forThisThreadSlow(JSC::JSCell* cell)
+static JSC::JSCell* standInForInstance(JSC::JSCell* cell)
 {
-    JSC::VM& vm = cell->vm();
-    if (&cell->owningVM() == &vm) [[likely]]
-        return cell;
-
     auto* signal = dynamicDowncast<Generated::JSAbortSignal>(cell);
     if (!signal && !cell->inherits<Generated::JSPerformance>())
         return nullptr;
 
     // To its callers this is a cast.
+    JSC::VM& vm = cell->vm();
     JSC::DeferGCForAWhile deferGC(vm);
     JSC::JSGlobalObject* realm = JSC::asObject(cell)->realm();
-    JSC::JSWeakMap* standIns = standInsOfThisThread(realm);
+    JSC::JSWeakMap* standIns = standInsOfThisThread(vm, realm, signal);
     JSC::JSValue standIn = standIns->get(cell);
     if (standIn.isUndefined()) {
         standIn = signal ? signal->createStandIn(realm) : Generated::JSPerformance::createForRealm(realm);
         standIns->set(vm, cell, standIn);
     }
     return standIn.asCell();
+}
+
+JSC::JSCell* forThisThreadSlow(JSC::JSCell* cell)
+{
+    if (!belongsToAnotherThreadSlow(cell)) [[likely]]
+        return cell;
+    return JSC::callRemovable<JSC::RemovableFeature::Threads, JSC::RemovedFeatureStub::Abort, standInForInstance>(cell);
 }
 
 JSC::EncodedJSValue throwBelongsToAnotherThread(JSC::JSGlobalObject* globalObject, const JSC::JSCell* cell)

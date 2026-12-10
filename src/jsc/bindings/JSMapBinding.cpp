@@ -100,6 +100,9 @@ template<typename Traits, typename Iterator>
 static void findUpcoming(VM& vm, Iterator* iterator, Upcoming& upcoming)
 {
     using Helper = JSOrderedHashTableHelper<Traits>;
+    // The entries may be read only under the lock of their table.
+    if (threadsEnabled())
+        return;
     JSCell* cell = iterator->tryGetStorage();
     if (!cell || Helper::isCompact(*cell) || cell == vm.orderedHashTableSentinel() || Helper::isObsolete(Helper::ordinary(*cell)))
         return;

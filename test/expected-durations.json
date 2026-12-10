@@ -51799,6 +51799,10 @@
     "default": 3000,
     "asan": 12000
   },
+  "aot/a-data-file-that-a-preload-read-is-left-alone-by-a-later-mock.test.ts": {
+    "default": 5000,
+    "asan": 14000
+  },
   "aot/a-default-and-a-choice-behind-it.test.ts": {
     "default": 1700,
     "asan": 6800
@@ -51819,8 +51823,8 @@
     "asan": 1700
   },
   "aot/a-require-after-a-reset-reads-nothing-of-the-earlier-run.test.ts": {
-    "default": 30000,
-    "asan": 120000
+    "default": 5000,
+    "asan": 14000
   },
   "aot/absent-globals-with-a-proxy-above-the-global-object.test.ts": {
     "default": 2800,

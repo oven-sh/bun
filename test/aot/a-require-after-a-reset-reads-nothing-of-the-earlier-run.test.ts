@@ -19,14 +19,20 @@ const imported = `import { test, vi } from "bun:test";\ntest("a", async () => { 
 const required = `console.log("HEARD", require("./lib.cjs").word);`;
 
 test("in the same test file", async () => {
-  const { plain, compiled } = await both({ "lib.cjs": lib, "a.test.js": `${imported} ${required} });\n` }, ["./a.test.js"]);
+  const { plain, compiled } = await both({ "lib.cjs": lib, "a.test.js": `${imported} ${required} });\n` }, [
+    "./a.test.js",
+  ]);
   expect(heardIn(plain.stdout)).toEqual(["HEARD getter of run 1", "HEARD word", "HEARD getter of run 2", "HEARD word"]);
   expect(heardIn(compiled.stdout)).toEqual(heardIn(plain.stdout));
 });
 
 test("in the next test file", async () => {
   const { plain, compiled } = await both(
-    { "lib.cjs": lib, "a.test.js": `${imported} });\n`, "b.test.js": `import { test } from "bun:test";\ntest("b", () => { ${required} });\n` },
+    {
+      "lib.cjs": lib,
+      "a.test.js": `${imported} });\n`,
+      "b.test.js": `import { test } from "bun:test";\ntest("b", () => { ${required} });\n`,
+    },
     ["./a.test.js", "./b.test.js"],
   );
   expect(heardIn(plain.stdout)).toEqual(["HEARD getter of run 1", "HEARD word", "HEARD getter of run 2", "HEARD word"]);

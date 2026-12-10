@@ -598,6 +598,22 @@ describe.concurrent("output files", () => {
     expect(fs.readFileSync(join(String(dir), "dist/o"), "utf8").trim()).toBe(code);
   });
 
+  test.skipIf(isWindows)("an external source map cannot go next to a device", async () => {
+    using dir = tempDir("device-external-map", { "a.js": "console.log(1);" });
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), "build", "a.js", "--sourcemap=external", "--outfile=/dev/fd/1"],
+      env: bunEnv,
+      cwd: String(dir),
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    expect({ stdout, stderr, exitCode }).toEqual({
+      stdout: "",
+      stderr: `error: cannot write an external source map next to "/dev/fd/1"\nnote: use --sourcemap=inline or --outdir\n`,
+      exitCode: 1,
+    });
+  });
+
   test.each(["linked", "external", "inline"])("--outfile with --sourcemap=%s", async kind => {
     using dir = tempDir("output-files", files);
     expect(await build(String(dir), `src/a.js --outfile=out/a.js --sourcemap=${kind}`)).toEqual({

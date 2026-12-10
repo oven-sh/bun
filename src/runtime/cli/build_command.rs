@@ -215,10 +215,23 @@ impl BuildCommand {
 
         this_transpiler.options.source_map =
             options::SourceMapOption::from_api(ctx.args.source_map);
-        if this_transpiler.options.source_map == options::SourceMapOption::Linked
-            && is_device(&ctx.bundler_options.outfile)
-        {
-            this_transpiler.options.source_map = options::SourceMapOption::None;
+        if is_device(&ctx.bundler_options.outfile) {
+            match this_transpiler.options.source_map {
+                options::SourceMapOption::Linked => {
+                    this_transpiler.options.source_map = options::SourceMapOption::None;
+                }
+                options::SourceMapOption::External
+                    if ctx.bundler_options.outdir.is_empty() && !ctx.bundler_options.compile =>
+                {
+                    bun_core::pretty_errorln!(
+                        "<r><red>error<r><d>:<r> cannot write an external source map next to {}",
+                        bun_core::fmt::quote(&ctx.bundler_options.outfile)
+                    );
+                    bun_core::note!("use --sourcemap=inline or --outdir");
+                    Global::exit(1);
+                }
+                _ => {}
+            }
         }
         let drops_source_maps = writes_typed_files
             && this_transpiler.options.source_map == options::SourceMapOption::None;

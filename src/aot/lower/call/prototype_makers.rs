@@ -62,8 +62,10 @@ impl FileLowering<'_, '_, '_, '_> {
 
     fn find_prototype_makers(&self) -> PrototypeMakers {
         let mut makers = PrototypeMakers::default();
-        if self.part.is_some() || self.inputs.modules.has_instances(self.file) || self.is_checked()
-        {
+        let modules = self.inputs.modules;
+        let may_run_again =
+            modules.has_instances(self.file) || modules.may_be_reevaluated(self.file);
+        if self.part.is_some() || may_run_again || self.is_checked() {
             return makers;
         }
         let mut members_above: Option<FxHashSet<Atom>> = None;

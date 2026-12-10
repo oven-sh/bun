@@ -69,21 +69,13 @@ impl<const TYPESCRIPT: bool> P<'_, '_, TYPESCRIPT> {
     }
 
     fn check_for_unused_ts_import_equals(&mut self, decl: &G::Decl) -> bool {
-        let (js_ast::b::B::BIdentifier(name), Some(mut value)) = (decl.binding.data, decl.value)
-        else {
+        let (js_ast::b::B::BIdentifier(name), Some(value)) = (decl.binding.data, decl.value) else {
             return false;
         };
 
-        // Skip to the underlying reference
-        while let js_ast::ExprData::EDot(dot) = value.data {
-            value = dot.target;
-        }
-
         // Is this an identifier reference and not a require() call?
-        let value_ref = match value.data {
-            js_ast::ExprData::EIdentifier(id) => id.ref_,
-            js_ast::ExprData::EImportIdentifier(id) => id.ref_,
-            _ => return false,
+        let Some(value_ref) = value.root_of_dot_chain() else {
+            return false;
         };
 
         let is_unused = self.symbols[name.r#ref.inner_index() as usize].use_count_estimate == 0;

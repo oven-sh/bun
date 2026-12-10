@@ -397,11 +397,7 @@ pub struct Function {
 /// `Identifier { ref_, ..Default::default() }` sites stay untouched; flag
 /// access goes through the accessor methods below.
 ///
-/// **Hazard:** assigning a fresh `Ref` to `ref_` *clears the flags*. This is
-/// fine for `visit_expr`'s `e_identifier` (sets `ref_` first then re-derives
-/// the flags), but any `id.ref_ = new_ref` site that expects the
-/// flags to survive must instead write
-/// `id.ref_ = new_ref.with_user_bits_from(id.ref_)` — see `handle_identifier`.
+/// **Hazard:** assigning a fresh `Ref` to `ref_` *clears the flags*.
 #[derive(Clone, Copy)]
 pub struct Identifier {
     pub ref_: Ref,
@@ -425,10 +421,6 @@ impl Identifier {
     pub const fn must_keep_due_to_with_stmt(self) -> bool {
         self.ref_.user_bit(0)
     }
-    #[inline]
-    pub fn set_must_keep_due_to_with_stmt(&mut self, v: bool) {
-        self.ref_.set_user_bit(0, v);
-    }
 
     /// If true, this identifier is known to not have a side effect (i.e. to not
     /// throw an exception) when referenced. If false, this identifier may or may
@@ -449,10 +441,6 @@ impl Identifier {
     #[inline]
     pub const fn call_can_be_unwrapped_if_unused(self) -> bool {
         self.ref_.user_bit(2)
-    }
-    #[inline]
-    pub fn set_call_can_be_unwrapped_if_unused(&mut self, v: bool) {
-        self.ref_.set_user_bit(2, v);
     }
 
     // Builder-style setters for the handful of sites that set flags up front.

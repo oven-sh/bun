@@ -329,14 +329,6 @@ impl Ref {
     pub(crate) const fn without_user_bits(self) -> Ref {
         Ref(self.0 & !Self::USER_BITS_MASK)
     }
-    /// Replace the identity bits with those of `self` while keeping `src`'s
-    /// user-bit lane. Used by `handle_identifier`'s `id_clone.ref_ = result.ref`
-    /// assignment — the flags ride in `ref_` and would otherwise be silently
-    /// zeroed by a whole-word write.
-    #[inline]
-    pub const fn with_user_bits_from(self, src: Ref) -> Ref {
-        Ref((self.0 & !Self::USER_BITS_MASK) | (src.0 & Self::USER_BITS_MASK))
-    }
     #[inline]
     pub const fn eql(self, other: Ref) -> bool {
         // User-bit lane is not part of identity — see type-level doc.

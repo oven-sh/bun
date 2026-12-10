@@ -206,7 +206,7 @@ fn find_base_config_by_path(file_dir: &[u8], extends: &[u8]) -> Path {
 fn find_base_config_in_imports(file_dir: &[u8], specifier: &[u8]) -> Option<Path> {
     let package = Manifest::nearest(file_dir)?;
     let imports = package.imports.as_ref()?;
-    let target = with_esm(|esm| esm.resolve_imports(specifier, &imports.root));
+    let target = with_esm(&|esm| esm.resolve_imports(specifier, &imports.root));
     match target.status {
         Status::PackageResolve => find_base_config_in_package(&package.dir, &target.path),
         _ => package.file_of(&target),
@@ -271,7 +271,7 @@ fn is_file(path: &Path) -> bool {
 }
 
 /// With tsc's conditions and not a resolver's, because every resolver of the process shares the result.
-fn with_esm(resolve: impl FnOnce(&mut ESModule<'_>) -> Resolution) -> Resolution {
+fn with_esm(resolve: &dyn Fn(&mut ESModule<'_>) -> Resolution) -> Resolution {
     let mut conditions = ConditionsMap::default();
     for condition in [&b"default"[..], b"node", b"require", b"types"] {
         handle_oom(conditions.put(condition, ()));
@@ -320,7 +320,7 @@ impl Manifest {
 
     fn exported_file(&self, subpath: &[u8]) -> Option<Path> {
         let exports = self.exports.as_ref()?;
-        self.file_of(&with_esm(|esm| esm.resolve(b"/", subpath, &exports.root)))
+        self.file_of(&with_esm(&|esm| esm.resolve(b"/", subpath, &exports.root)))
     }
 
     fn file_of(&self, resolution: &Resolution) -> Option<Path> {

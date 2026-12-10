@@ -6,7 +6,7 @@ use crate::p::P;
 use crate::parser::{ExprOut, Ref, TransposeState, UsedAs};
 use crate::scan::scan_side_effects::SideEffects;
 use bun_ast::b::B;
-use bun_ast::{AssignTarget, E, Expr, ExprData, G, Loc, OpCode, Stmt, StmtData, flags};
+use bun_ast::{AssignTarget, E, Expr, ExprData, G, Loc, OpCode, Source, Stmt, StmtData, flags};
 use core::ops::ControlFlow::{self, Break, Continue};
 
 struct Substitution {
@@ -93,18 +93,7 @@ impl<const TYPESCRIPT: bool> P<'_, '_, TYPESCRIPT> {
         if !self.options.bundle || !is_operator(expr) {
             return (is_operator(expr), None);
         }
-        let keyword = self
-            .source
-            .text_for_range(range_of_identifier(self.source, stmt.loc));
-        match (keyword, stmt.data, expr.data) {
-            (b"if", StmtData::SExpr(_), ExprData::EBinary(e)) => (
-                e.op == OpCode::BinLogicalOr || is_operator(e.left),
-                Some(e.right.loc),
-            ),
-            (b"if", StmtData::SExpr(_), ExprData::EIf(e)) => (is_operator(e.test), Some(e.yes.loc)),
-            (b"switch", StmtData::SExpr(_) | StmtData::SIf(_), _) => (false, None),
-            _ => (true, None),
-        }
+        resolves_inlined_values_as_written(self.source, stmt, expr)
     }
 
     fn is_use_of(&self, expr: &Expr, ref_: Ref) -> bool {
@@ -456,4 +445,21 @@ fn is_operator(expr: Expr) -> bool {
 
 fn is_return_of_operator(stmt: Stmt) -> bool {
     matches!(stmt.data, StmtData::SReturn(s) if s.value.is_some_and(is_operator))
+}
+
+fn resolves_inlined_values_as_written(
+    source: &Source,
+    stmt: Stmt,
+    expr: Expr,
+) -> (bool, Option<Loc>) {
+    let keyword = source.text_for_range(range_of_identifier(source, stmt.loc));
+    match (keyword, stmt.data, expr.data) {
+        (b"if", StmtData::SExpr(_), ExprData::EBinary(e)) => (
+            e.op == OpCode::BinLogicalOr || is_operator(e.left),
+            Some(e.right.loc),
+        ),
+        (b"if", StmtData::SExpr(_), ExprData::EIf(e)) => (is_operator(e.test), Some(e.yes.loc)),
+        (b"switch", StmtData::SExpr(_) | StmtData::SIf(_), _) => (false, None),
+        _ => (true, None),
+    }
 }

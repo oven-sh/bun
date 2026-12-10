@@ -7627,8 +7627,8 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         let arena = self.arena;
         self.bind_exports_and_module();
 
-        if self.options.features.remove_unused_parts {
-            self.remove_unused_parts(parts);
+        if self.options.features.remove_unused_parts && !self.module_scope().contains_direct_eval {
+            crate::scan::scan_unused_parts::remove_unused_parts(&self.symbols, parts);
         }
 
         let bundling = self.options.bundle;

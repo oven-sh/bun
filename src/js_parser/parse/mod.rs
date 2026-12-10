@@ -60,6 +60,8 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
     ) -> Result<(), Error> {
         self.parse_expr_common(level, None, flags, expr)
     }
+    // Otherwise it is copied into the handler of every operator.
+    #[inline(never)]
     pub(crate) fn parse_expr_common(
         &mut self,
         level: Level,

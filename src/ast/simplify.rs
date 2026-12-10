@@ -903,18 +903,20 @@ pub fn mangle_if_expr<'a>(
     // "a ? c : b && c" => "(a || b) && c"
     if let ExprData::EBinary(inner) = no.data
         && matches!(inner.op, OpCode::BinComma | OpCode::BinLogicalAnd)
-        && values_look_the_same(ctx, yes, inner.right)
+        && let (b, c) = (inner.left, inner.right)
+        && values_look_the_same(ctx, yes, c)
     {
-        return binary(inner.op, join_with_or(test, inner.left), inner.right);
+        return binary(inner.op, join_with_or(test, b), c);
     }
 
     // "a ? (b, c) : c" => "(a && b), c"
     // "a ? b || c : c" => "(a && b) || c"
     if let ExprData::EBinary(inner) = yes.data
         && matches!(inner.op, OpCode::BinComma | OpCode::BinLogicalOr)
-        && values_look_the_same(ctx, inner.right, no)
+        && let (b, c) = (inner.left, inner.right)
+        && values_look_the_same(ctx, c, no)
     {
-        return binary(inner.op, join_with_and(test, inner.left), inner.right);
+        return binary(inner.op, join_with_and(test, b), c);
     }
 
     // "a ? b(c, d) : b(e, d)" => "b(a ? c : e, d)"

@@ -15,18 +15,21 @@ struct JSXTag<'a> {
     name: &'a [u8],
 }
 
-impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
-    fn join_jsx_names(&self, left: &[u8], separator: &[u8], right: &[u8]) -> &'a [u8] {
-        let mut name = bun_alloc::ArenaVec::with_capacity_in(
-            left.len() + separator.len() + right.len(),
-            self.arena,
-        );
-        for part in [left, separator, right] {
-            name.extend_from_slice(part);
-        }
-        name.into_bump_slice()
+fn join_jsx_names<'a>(
+    arena: &'a bun_alloc::Arena,
+    left: &[u8],
+    separator: &[u8],
+    right: &[u8],
+) -> &'a [u8] {
+    let mut name =
+        bun_alloc::ArenaVec::with_capacity_in(left.len() + separator.len() + right.len(), arena);
+    for part in [left, separator, right] {
+        name.extend_from_slice(part);
     }
+    name.into_bump_slice()
+}
 
+impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
     /// A name with a namespace ("a:b") is always a string, never an identifier.
     fn parse_jsx_namespaced_name(&mut self) -> crate::CrateResult<(Range, &'a [u8])> {
         let mut range = self.lexer.range();
@@ -51,7 +54,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             return Err(crate::Error::SyntaxError);
         }
         range.len = self.lexer.range().end().start - range.loc.start;
-        let name = self.join_jsx_names(name, b":", self.lexer.identifier);
+        let name = join_jsx_names(self.arena, name, b":", self.lexer.identifier);
         self.lexer.next_inside_jsx_element()?;
         Ok((range, name))
     }
@@ -96,7 +99,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 return Err(crate::Error::SyntaxError);
             }
 
-            name = p.join_jsx_names(name, b".", member);
+            name = join_jsx_names(p.arena, name, b".", member);
             range.len = member_range.end().start - range.loc.start;
             tag = p.new_expr(
                 E::Dot {

@@ -290,10 +290,7 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
         class: ClassId,
         member: MemberId,
     ) -> ValueId {
-        let function_name = match self.find_field_target(class, member) {
-            FieldTarget::Property(name) => self.name_under_member(member, name),
-            FieldTarget::Private(name) => self.name_under_private_name(class, name),
-        };
+        let function_name = self.name_under_field(class, member);
         let initial = self.lower_field_initializer_expression(member, Some(function_name));
         self.convert_initial_value(class, member, initial)
     }
@@ -330,10 +327,14 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
 
     fn find_name_under_field(&mut self, class: ClassId, member: MemberId) -> Option<GivenName> {
         self.file.hir[member].init.some()?;
-        Some(match self.find_field_target(class, member) {
+        Some(self.name_under_field(class, member))
+    }
+
+    fn name_under_field(&mut self, class: ClassId, member: MemberId) -> GivenName {
+        match self.find_field_target(class, member) {
             FieldTarget::Property(name) => self.name_under_member(member, name),
             FieldTarget::Private(name) => self.name_under_private_name(class, name),
-        })
+        }
     }
 
     fn find_name_of_decorated_value(&mut self, member: MemberId) -> Option<GivenName> {

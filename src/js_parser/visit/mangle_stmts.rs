@@ -804,34 +804,38 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
 
     /// The body as a statement that means the same outside of the switch.
     fn try_to_inline_case_body(&mut self, case: &Case) -> Option<Stmt> {
-        let mut stmts = case.body.slice();
-        while let [only] = stmts
-            && let StmtData::SBlock(block) = only.data
-        {
-            stmts = block.stmts.slice();
-        }
-        if let [before @ .., last] = stmts
-            && matches!(last.data, StmtData::SBreak(s) if s.label.is_none())
-        {
-            stmts = before;
-        }
-
-        // Anything else could have a "break" in it
-        let can_be_inlined = stmts.iter().all(|stmt| {
-            matches!(
-                stmt.data,
-                StmtData::SComment(_)
-                    | StmtData::SExpr(_)
-                    | StmtData::SDebugger(_)
-                    | StmtData::SContinue(_)
-                    | StmtData::SReturn(_)
-                    | StmtData::SThrow(_)
-                    | StmtData::SLocal(_)
-            )
-        });
-        can_be_inlined
-            .then(|| self.stmts_to_single_stmt(case.loc, self.arena.alloc_slice_copy(stmts)))
+        let stmts = self.arena.alloc_slice_copy(case_body_without_break(case)?);
+        Some(self.stmts_to_single_stmt(case.loc, stmts))
     }
+}
+
+fn case_body_without_break(case: &Case) -> Option<&[Stmt]> {
+    let mut stmts = case.body.slice();
+    while let [only] = stmts
+        && let StmtData::SBlock(block) = only.data
+    {
+        stmts = block.stmts.slice();
+    }
+    if let [before @ .., last] = stmts
+        && matches!(last.data, StmtData::SBreak(s) if s.label.is_none())
+    {
+        stmts = before;
+    }
+
+    // Anything else could have a "break" in it
+    let can_be_inlined = stmts.iter().all(|stmt| {
+        matches!(
+            stmt.data,
+            StmtData::SComment(_)
+                | StmtData::SExpr(_)
+                | StmtData::SDebugger(_)
+                | StmtData::SContinue(_)
+                | StmtData::SReturn(_)
+                | StmtData::SThrow(_)
+                | StmtData::SLocal(_)
+        )
+    });
+    can_be_inlined.then_some(stmts)
 }
 
 /// Whether inlining `function` for `ref_` can leave a "(" in the first word of a return. See `has_call`.

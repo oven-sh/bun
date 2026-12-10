@@ -84,14 +84,8 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
 
     /// False if a visited tag cannot be written as one, because something was inlined into it.
     fn keep_as_jsx_tag(&mut self, tag: Expr) -> bool {
-        let mut root = tag;
-        while let Data::EDot(dot) = root.data {
-            root = dot.target;
-        }
-        let ref_ = match root.data {
-            Data::EIdentifier(id) => id.ref_,
-            Data::EImportIdentifier(id) => id.ref_,
-            _ => return false,
+        let Some(ref_) = tag.root_of_dot_chain() else {
+            return false;
         };
         if let Data::EDot(_) = tag.data {
             // The linker must keep "a" in "<a.b />" even if it knows what "a.b" is

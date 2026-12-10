@@ -2,7 +2,7 @@ use core::fmt;
 use core::ptr::NonNull;
 use core::slice;
 
-use crate::string::{StringPointer, ZStr};
+use crate::string::StringPointer;
 
 /// Two-phase string builder: callers first `count()` every slice they will
 /// append, then `allocate()` once, then `append()` each slice. Returned slices
@@ -33,20 +33,6 @@ impl StringBuilder {
         self.ptr = NonNull::new(crate::heap::into_raw(buf).cast::<u8>());
         self.len = 0;
         Ok(())
-    }
-
-    pub fn append_z(&mut self, slice: &[u8]) -> &ZStr {
-        debug_assert!(self.len < self.cap); // didn't count everything
-        debug_assert!(self.ptr.is_some()); // must call allocate first
-
-        let start = self.len;
-        let dst = self.writable();
-        dst[..slice.len()].copy_from_slice(slice);
-        self.len += slice.len() + 1;
-
-        debug_assert!(self.len <= self.cap);
-
-        ZStr::nul_terminate(&mut self.allocated_slice()[start..], slice.len())
     }
 
     pub fn append(&mut self, slice: &[u8]) -> &[u8] {

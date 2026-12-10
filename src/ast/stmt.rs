@@ -336,14 +336,6 @@ const _: () = assert!(core::mem::size_of::<StoreRef<S::SExpr>>() == core::mem::s
 impl Data {
     // ── StoreRef<S::*> field-style accessors ────────────────────────────
     #[inline]
-    pub fn s_class(&self) -> Option<StoreRef<S::Class>> {
-        if let Data::SClass(v) = *self {
-            Some(v)
-        } else {
-            None
-        }
-    }
-    #[inline]
     pub fn s_class_mut(&mut self) -> Option<&mut S::Class> {
         if let Data::SClass(v) = self {
             Some(&mut **v)

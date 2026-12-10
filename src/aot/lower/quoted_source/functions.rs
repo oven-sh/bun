@@ -395,7 +395,7 @@ impl Printer<'_, '_, '_, '_, '_> {
             }
             self.name(hir[function].name);
             self.text.push(b'=');
-            self.function(function, false, false);
+            self.function(function, false, Around::default());
             count += 1;
         }
         if count > 0 {
@@ -792,7 +792,7 @@ impl Printer<'_, '_, '_, '_, '_> {
                 self.declarations(statement, false);
                 self.end_of_statement();
             }
-            StmtKind::Fn(function) => self.function(function, true, false),
+            StmtKind::Fn(function) => self.function(function, true, Around::default()),
             StmtKind::Class(class) => self.class(class, Some(written.loc.end)),
             StmtKind::Return(value) => {
                 self.word(b"return");
@@ -947,7 +947,7 @@ impl Printer<'_, '_, '_, '_, '_> {
         }
     }
 
-    fn function(&mut self, function: FnId, has_name: bool, forbids_in: bool) {
+    fn function(&mut self, function: FnId, has_name: bool, around_arrow_body: Around) {
         let written = self.file.hir[function];
         let open = self.open_function(written.text_start);
         if written.flags.contains(Flags::ASYNC) {
@@ -965,11 +965,7 @@ impl Printer<'_, '_, '_, '_, '_> {
                 self.parameters(function);
                 self.few_characters(b"=>");
                 self.start_of_arrow_body = self.text.len();
-                let around = Around {
-                    forbids_in,
-                    ..Around::default()
-                };
-                self.expression(body, Level::Comma, around);
+                self.expression(body, Level::Comma, around_arrow_body);
             }
             (FnKind::Arrow, FnBody::Block(statements)) => {
                 self.parameters(function);
@@ -1246,7 +1242,13 @@ impl Printer<'_, '_, '_, '_, '_> {
             self.text.push(b'(');
         }
         match hir[expression].kind {
-            ExprKind::Fn(function) => self.function(function, true, around.forbids_in && !wraps),
+            ExprKind::Fn(function) => {
+                let around = Around {
+                    forbids_in: around.forbids_in && !wraps,
+                    ..Around::default()
+                };
+                self.function(function, true, around);
+            }
             ExprKind::Class(class) => self.class(class, Some(end)),
             ExprKind::Object(properties) => self.object(properties.iter()),
             ExprKind::Array(items) => self.array(items),

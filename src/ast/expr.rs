@@ -98,10 +98,15 @@ impl Expr {
         }
     }
 
-    pub fn to_empty(self) -> Expr {
-        Expr {
-            data: Data::EMissing(E::Missing {}),
-            loc: self.loc,
+    /// The `a` of `a` or `a.b.c`.
+    pub fn root_of_dot_chain(mut self) -> Option<Ref> {
+        loop {
+            match self.data {
+                Data::EDot(dot) => self = dot.target,
+                Data::EIdentifier(id) => return Some(id.ref_),
+                Data::EImportIdentifier(id) => return Some(id.ref_),
+                _ => return None,
+            }
         }
     }
 
@@ -1559,14 +1564,6 @@ impl Data {
     #[inline]
     pub fn e_arrow(&self) -> Option<StoreRef<E::Arrow>> {
         if let Data::EArrow(v) = *self {
-            Some(v)
-        } else {
-            None
-        }
-    }
-    #[inline]
-    pub fn e_jsx_element(&self) -> Option<StoreRef<E::JSXElement>> {
-        if let Data::EJsxElement(v) = *self {
             Some(v)
         } else {
             None

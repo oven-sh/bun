@@ -72,12 +72,14 @@ unsafe extern "C" {
 }
 
 #[cfg(all(target_os = "linux", not(miri)))]
+unsafe extern "C" {
+    /// Preloaded libraries wrap the name without the underscores.
+    #[cfg_attr(target_env = "gnu", link_name = "__getauxval")]
+    safe fn getauxval(kind: libc::c_ulong) -> libc::c_ulong;
+}
+
+#[cfg(all(target_os = "linux", not(miri)))]
 pub(crate) fn init() {
-    unsafe extern "C" {
-        /// Preloaded libraries wrap the name without the underscores.
-        #[cfg_attr(target_env = "gnu", link_name = "__getauxval")]
-        safe fn getauxval(kind: libc::c_ulong) -> libc::c_ulong;
-    }
     PAGE_SIZE.set(getauxval(libc::AT_PAGESZ) as usize);
     // SAFETY: that is the value it asks for.
     unsafe { super::vdso::init(getauxval(libc::AT_SYSINFO_EHDR) as usize) };
@@ -328,6 +330,7 @@ pub(crate) fn resident_units(start: usize, count: usize, unit: usize) -> u64 {
 
 /// The range stays accessible.
 pub(crate) unsafe fn discard(start: usize, size: usize) -> Purged {
+    debug_assert!((start | size).is_multiple_of(page_size()));
     // SAFETY: the caller can do without the contents.
     let is_zeroed = unsafe {
         cfg_select! {
@@ -556,13 +559,15 @@ pub(crate) fn random() -> u64 {
 
 /// Whether the process has more rights than whoever made its environment.
 pub(crate) fn is_elevated() -> bool {
-    // SAFETY: no preconditions.
-    unsafe {
-        cfg_select! {
-            any(target_os = "linux", target_os = "android") => {
-                libc::getauxval(libc::AT_SECURE) != 0
-            }
-            _ => libc::issetugid() != 0,
+    cfg_select! {
+        all(target_os = "linux", not(miri)) => getauxval(libc::AT_SECURE) != 0,
+        any(target_os = "linux", target_os = "android") => {
+            // SAFETY: no preconditions.
+            unsafe { libc::getauxval(libc::AT_SECURE) != 0 }
+        }
+        _ => {
+            // SAFETY: no preconditions.
+            unsafe { libc::issetugid() != 0 }
         }
     }
 }

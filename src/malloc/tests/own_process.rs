@@ -318,15 +318,19 @@ mod with_system_pages_of_16_kib {
     use super::*;
 
     static PAGE_SIZE: AtomicUsize = AtomicUsize::new(0);
+    static WAS_READ: AtomicBool = AtomicBool::new(false);
 
     #[unsafe(no_mangle)]
-    extern "C" fn getauxval(kind: c_ulong) -> c_ulong {
+    extern "C" fn __getauxval(kind: c_ulong) -> c_ulong {
         unsafe extern "C" {
-            safe fn __getauxval(kind: c_ulong) -> c_ulong;
+            safe fn getauxval(kind: c_ulong) -> c_ulong;
         }
         match (kind, PAGE_SIZE.load(Relaxed)) {
-            (libc::AT_PAGESZ, size @ 1..) => size as c_ulong,
-            _ => __getauxval(kind),
+            (libc::AT_PAGESZ, size @ 1..) => {
+                WAS_READ.store(true, Relaxed);
+                size as c_ulong
+            }
+            _ => getauxval(kind),
         }
     }
 
@@ -343,6 +347,7 @@ mod with_system_pages_of_16_kib {
                 mi_on_thread_idle();
                 assert_eq!(count_resident(&end), 0, "blocks of {size} bytes");
             }
+            assert!(WAS_READ.load(Relaxed));
         });
     }
 }
@@ -380,10 +385,10 @@ fn the_clock_takes_no_system_call_where_the_c_library_takes_none() {
         unsafe {
             libc::signal(libc::SIGSYS, on_call as *const () as libc::sighandler_t);
             libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1usize, 0usize, 0usize, 0usize);
-            libc::prctl(
-                libc::PR_SET_SECCOMP,
-                libc::SECCOMP_MODE_FILTER as usize,
-                &raw const program,
+            let mode = libc::SECCOMP_MODE_FILTER as usize;
+            assert_eq!(
+                libc::prctl(libc::PR_SET_SECCOMP, mode, &raw const program),
+                0
             );
             libc::clock_gettime(libc::CLOCK_MONOTONIC, &raw mut time);
         }

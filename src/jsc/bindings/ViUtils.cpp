@@ -336,11 +336,15 @@ static void reactAheadOfProgram(VM& vm, JSGlobalObject* globalObject, JSPromise*
         auto* function = full ? dynamicDowncast<JSFunction>(full->onFulfilled()) : nullptr;
         return function && function->isHostFunction() && function->nativeFunction() == toTagged(jsViDynamicImportDidSettle);
     };
-    bool wasHandled = import->isHandled();
     auto* didSettle = JSFunction::create(vm, globalObject, 2, String(), jsViDynamicImportDidSettle, ImplementationVisibility::Private);
+    CellLocker threadLocker { import };
+    bool wasHandled = import->isHandled();
     import->performPromiseThenWithContext(vm, globalObject, didSettle, didSettle, jsUndefined(), promise);
     if (!wasHandled)
         import->setFlags(import->flags() & ~JSPromise::isHandledFlag);
+    // Another thread may have settled it.
+    if (import->status() != JSPromise::Status::Pending)
+        return;
 
     // The latest reaction stands first in the list, and runs last.
     auto* reaction = uncheckedDowncast<JSPromiseReaction>(import->payloadCell());

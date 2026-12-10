@@ -159,6 +159,8 @@ const answers: Record<string, Record<string, string>> = {
   // A name that ends in `.js` is read without that too.
   "dual/feature.js": everyRoad("../node_modules/dual/lib/feature.js"),
   "dual/parts/deep": everyRoad("../node_modules/dual/lib/deep.cjs"),
+  // The key with the `*` gives the name with `.js` no file, so that name too is read without it.
+  "dual/parts/deep.js": everyRoad("../node_modules/dual/lib/deep.cjs"),
   // A target that names no file gets its extension.
   "dual/raw/feature": everyRoad("../node_modules/dual/lib/feature.js"),
   "dual/parts/absent": missed,
@@ -284,35 +286,45 @@ test.concurrent(
       "node_modules/dual/data.json": `{}\n`,
       "node_modules/dual/notes/a.txt": `a\n`,
       // These "exports" give every path below the package.
-      "node_modules/whole/package.json": `{ "name": "whole", "exports": { ".": "./index.cjs", "./": "./" } }\n`,
+      "node_modules/whole/package.json": `{ "name": "whole", "exports": { ".": "./index.cjs", "./": "./", "./twin": "./index.cjs" } }\n`,
+      "node_modules/whole/twin.js": `exports.which = "twin";\n`,
       "node_modules/whole/index.cjs": `exports.which = "whole";\n`,
       "node_modules/whole/other.cjs": `exports.which = "other";\n`,
-      "main.cjs": `${asking}const held = require("dual");
+      // The program requires this package, so its "main" file is compiled, and starts a Worker from its folder, which the build takes the "module" file for.
+      "node_modules/both/package.json": `{ "name": "both", "main": "./main.cjs", "module": "./module.mjs" }\n`,
+      "node_modules/both/main.cjs": `if (!require("node:worker_threads").isMainThread) postMessage("started");\n`,
+      "node_modules/both/module.mjs": `postMessage("started");\n`,
+      "main.cjs": `${asking}const held = [require("dual"), require("both")][0];
 const [name, starts] = process.argv.slice(2);
 console.log("SAID", held.which, ask(() => require.resolve(name)));
 console.log("SAID", ask(() => require.resolve(name + "/twin")), ask(() => require.resolve(name + "/twin.js")));
-console.log("SAID", require("whole").which, ask(() => require.resolve(name.replace("dual", "whole") + "/other.cjs")));
+const whole = name.replace("dual", "whole");
+console.log("SAID", require("whole").which, ask(() => require.resolve(whole + "/other.cjs")), ask(() => require.resolve(whole + "/twin")), ask(() => require.resolve(whole + "/twin.js")));
 // What the "exports" give a file that is not compiled is left to the disk, and what they give nothing is not found.
 console.log("SAID", ask(() => require.resolve(name + "/data")), ask(() => require.resolve(name + "/notes/a.txt")), ask(() => require.resolve(name + "/es.mjs")));
-if (starts) {
-  const worker = new Worker("dual");
-  worker.onmessage = event => {
-    console.log("SAID", event.data);
-    worker.terminate();
-  };
-}
+const said = worker =>
+  new Promise(done => {
+    worker.onmessage = event => done(event.data);
+    worker.onerror = event => done(event.message);
+  }).then(message => {
+    console.log("SAID", message);
+    return worker.terminate();
+  });
+if (starts) said(new Worker("dual")).then(() => said(new Worker("./node_modules/both")));
 `,
     });
     using elsewhere = tempDir("aot-name-of-a-package-worker-runs", {});
     const cwd = String(dir);
-    // The file of the key with the `.js` is not compiled. The executable does not answer the file of the other key for it.
+    // The file of the key with the `.js` is not compiled, and the executable does not answer the file of the other key for it. It reads no package.json on the disk, so the disk
+    // answers for the path of a file and not for a key.
     const beside = (twin: string) => ({
       stdout: [
         "SAID common node_modules/dual/common.cjs",
         `SAID node_modules/dual/common.cjs ${twin}`,
-        "SAID whole node_modules/whole/other.cjs",
+        "SAID whole node_modules/whole/other.cjs node_modules/whole/index.cjs node_modules/whole/twin.js",
         "SAID node_modules/dual/data.json dual/notes/a.txt MODULE_NOT_FOUND",
-        "SAID es\n",
+        "SAID es",
+        "SAID started\n",
       ].join("\n"),
       stderr: "",
       exitCode: 0,
@@ -325,7 +337,7 @@ if (starts) {
       stdout: [
         "SAID common node_modules/dual/common.cjs",
         "SAID node_modules/dual/common.cjs MODULE_NOT_FOUND",
-        "SAID whole MODULE_NOT_FOUND",
+        "SAID whole MODULE_NOT_FOUND node_modules/whole/index.cjs MODULE_NOT_FOUND",
         "SAID MODULE_NOT_FOUND MODULE_NOT_FOUND MODULE_NOT_FOUND\n",
       ].join("\n"),
       stderr: "",

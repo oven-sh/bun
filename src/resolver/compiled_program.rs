@@ -222,7 +222,7 @@ pub const ENDS_SEARCH: &[u8] = b"//";
 pub const KEYS_OF_EXPORTS: &[u8] = b"//*";
 
 /// Whether one of `keys`, which stand behind `KEYS_OF_EXPORTS`, gives `subpath` of its package, `/lib/a.js`, a target, as `ESModule::resolve_imports_exports` matches them.
-fn is_given_by_key(keys: &[u8], subpath: &[u8]) -> bool {
+pub(crate) fn is_given_by_key(keys: &[u8], subpath: &[u8]) -> bool {
     bun_core::strings::split(keys, b"\n").any(|key| match split_at_star(key) {
         Some((start, end)) => {
             subpath.len() >= key.len() && subpath.starts_with(start) && subpath.ends_with(end)
@@ -1465,26 +1465,17 @@ impl CompiledProgram {
                     let subpath = &specifier[package.len()..];
                     let find =
                         |name: &[u8]| self.find_name(&[&node_modules[..], name].concat(), how);
-                    let keys = || {
-                        let mark = [&node_modules[..], package, KEYS_OF_EXPORTS].concat();
-                        self.find_package_name(&mark, is_require).flatten()
-                    };
                     let listed = match specifier.ends_with(b"/") {
                         true => None,
-                        // `bun run` reads a name that ends in `.js` and that the `exports` give nothing without that too. A key that is written with the `.js` gives the name its own file.
+                        // `bun run` reads a name that ends in `.js`, and that the `exports` give no file, without that too. Where they give it a file of its own, the build wrote the name down.
                         false => find(specifier).or_else(|| {
                             let rest = subpath.strip_suffix(b".js").filter(|it| it.len() > 1)?;
-                            let is_written = keys().is_some_and(|keys| {
-                                bun_core::strings::split(keys, b"\n").any(|key| key == subpath)
-                            });
-                            match is_written {
-                                true => None,
-                                false => find(&specifier[..package.len() + rest.len()]),
-                            }
+                            find(&specifier[..package.len() + rest.len()])
                         }),
                     };
                     let is_left_to_disk = || {
-                        let keys = keys();
+                        let mark = [&node_modules[..], package, KEYS_OF_EXPORTS].concat();
+                        let keys = self.find_package_name(&mark, is_require).flatten();
                         let without_extension = subpath.strip_suffix(b".js");
                         let spellings =
                             [Some(subpath), without_extension.filter(|it| it.len() > 1)];
@@ -1562,17 +1553,23 @@ impl CompiledProgram {
             let entry_point = self.entry_point_by_module_path(path)?;
             Some(entry_point.module_path)
         };
+        // A Worker starts from an entry point. The path of the folder of a package is also the name of the package, which may lead to a compiled file that starts none.
+        let how = HowNamed {
+            names_directory: false,
+            is_require: false,
+            finds_entry_points_alone: true,
+        };
         let find_file = |specifier: &[u8]| {
             let names_directory = Resolver::import_path_names_directory(specifier);
             let Some(path) = self.join_public_path(public_root, public_root, specifier) else {
                 // `..` has left nothing of the root in a path that began there. The build wrote down what it leads to.
                 let written = bun_paths::to_portable(specifier);
-                return self.find_package_name(&written, false)?;
+                return self.find_name(&written, how)?;
             };
             if let Some(found) = self.entry_point_from_working_directory(public_root, specifier) {
                 return Some(found.module_path);
             }
-            match self.find_package_name(&path, false) {
+            match self.find_name(&path, how) {
                 Some(listed) if !names_directory => listed,
                 _ => self.resolve_module_among(
                     &lookup,
@@ -1591,15 +1588,13 @@ impl CompiledProgram {
                 return found;
             }
         }
-        // The name of a package may lead to a compiled file that starts no Worker.
-        let (is_require, finds_entry_points_alone) = (false, true);
         let package = self.resolve_package_among(
             &lookup,
             public_root,
             public_root,
             specifier,
-            is_require,
-            finds_entry_points_alone,
+            how.is_require,
+            how.finds_entry_points_alone,
             search,
         );
         let module = match package {
@@ -2302,8 +2297,16 @@ mod tests {
                     imported: Some(FILES[0]),
                     hides_other_paths: false,
                 };
+                // A key gives the name with `.js` a file of its own, which is not compiled.
+                let twin_with_extension = CompiledFurtherPackageName {
+                    path: b"/$bunfs/root/node_modules/patterned/twin.js",
+                    required: None,
+                    imported: None,
+                    hides_other_paths: false,
+                };
+                let of_patterned = [pattern_keys, twin, twin_with_extension];
                 let names: Vec<CompiledFurtherPackageName> =
-                    names.into_iter().chain([pattern_keys, twin]).collect();
+                    names.into_iter().chain(of_patterned).collect();
                 let names: Box<[CompiledFurtherPackageName]> = names.into_boxed_slice();
                 // Only the first file is an entry point: the name of a package leads to any compiled file.
                 let program = CompiledProgram::new(
@@ -2611,6 +2614,9 @@ mod tests {
                 // No name of the package leads to an entry point, so the Worker starts from what the program wrote.
                 assert_eq!(started(b"driver"), Some(FILES[0]));
                 assert_eq!(started(b"started"), Some(FILES[0]));
+                // The path of the folder of a package is the key of its name.
+                assert_eq!(started(b"./node_modules/driver"), Some(FILES[0]));
+                assert_eq!(started(b"./node_modules/both"), Some(FILES[3]));
                 let to_entry_point = |name: &[u8], is_require| {
                     program.resolve_package_to_entry_point(ROOT, ROOT, name, is_require, &search)
                 };
@@ -2631,7 +2637,6 @@ mod tests {
                 assert_eq!(require(ROOT, b"patterned/data"), Unknown);
                 assert_eq!(require(ROOT, b"patterned/data.js"), Unknown);
                 assert_eq!(require(ROOT, b"patterned/data/more"), Hidden);
-                // The key that is written with `.js` leads to a file of its own, which is not compiled.
                 assert_eq!(require(ROOT, b"patterned/twin"), Found(FILES[0]));
                 assert_eq!(require(ROOT, b"patterned/twin.js"), Unknown);
                 assert_eq!(require(ROOT, b"patterned/dat"), Hidden);

@@ -10,7 +10,7 @@ use bun_paths::{Path, is_sep, to_portable};
 
 use crate::compiled_program::{
     ENDS_SEARCH, KEYS_OF_EXPORTS, LEADS_OUTSIDE, LEADS_OUTSIDE_AS_FOLDER, compare_source_paths,
-    is_in_directory, public_path_from_root, sorts_before_directory_contents,
+    is_given_by_key, is_in_directory, public_path_from_root, sorts_before_directory_contents,
 };
 use crate::package_json::{ExportsMap, Package};
 use crate::resolver::{Resolver, TSConfigRef, rewritten_file_extensions};
@@ -60,6 +60,7 @@ pub struct FurtherPackageName {
 }
 
 /// The files that `require` and `import` find under a name on the disk of the build, compiled or not.
+#[derive(PartialEq)]
 struct FoundFiles {
     required: Option<Vec<u8>>,
     imported: Option<Vec<u8>>,
@@ -143,6 +144,11 @@ pub fn keep_names_of_entry_points(
         })
     };
     let holds_keys = |name: &FurtherPackageName| name.path.ends_with(KEYS_OF_EXPORTS);
+    // A name that leads to no compiled file says that it is not read without its `.js`. It is a key of the `exports`, and stays with them.
+    let leads_nowhere = |name: &FurtherPackageName| {
+        name.required.is_none() && name.imported.is_none() && !name.hides_other_paths
+    };
+    let led_nowhere: Vec<bool> = names.iter().map(leads_nowhere).collect();
     for name in names.iter_mut().filter(|name| !holds_keys(name)) {
         name.required = entry_point(name.required.take());
         name.imported = entry_point(name.imported.take());
@@ -164,13 +170,25 @@ pub fn keep_names_of_entry_points(
             .is_some_and(|path| path.starts_with(&below));
         holds_name || entry_points.iter().any(|file| file.starts_with(&below))
     };
-    names.retain(|name| {
+    let is_kept = |name: &FurtherPackageName| {
         // The keys of its `exports` stay with it: they are no paths of files.
         let package = name.path.strip_suffix(KEYS_OF_EXPORTS);
         let hides = name.hides_other_paths || package.is_some();
         leads_to_one(name) || (hides && holds_one(package.unwrap_or(&name.path)))
-    });
-    names
+    };
+    let kept_packages: Vec<Vec<u8>> = names
+        .iter()
+        .filter(|name| name.hides_other_paths && is_kept(name))
+        .map(|name| [&name.path[..], b"/"].concat())
+        .collect();
+    let kept = names
+        .iter()
+        .zip(&led_nowhere)
+        .filter(|&(name, &led_nowhere)| {
+            let is_of_kept_package = || kept_packages.iter().any(|it| name.path.starts_with(it));
+            is_kept(name) || (led_nowhere && is_of_kept_package())
+        });
+    kept.map(|(name, _)| name.clone()).collect()
 }
 
 /// The folders above the root directory of the build, up to the one that the mount of the executable stands for, each with its public path. One of them may hold a `node_modules` and no compiled file.
@@ -917,13 +935,13 @@ impl Resolver<'_> {
                 }
                 subpaths.insert(0, Vec::new());
                 let keys = exports.map_or_else(Vec::new, |exports| exports.keys_below_package());
+                let keys = keys.join(&b'\n');
                 if !keys.is_empty() {
                     let mark = [place.public_path, b"/node_modules/", package].concat();
-                    let keys = Some(keys.join(&b'\n'));
                     names.push(FurtherPackageName {
                         path: [&to_portable(&mark)[..], KEYS_OF_EXPORTS].concat(),
-                        required: keys.clone(),
-                        imported: keys,
+                        required: Some(keys.clone()),
+                        imported: Some(keys.clone()),
                         hides_other_paths: false,
                     });
                 }
@@ -940,6 +958,24 @@ impl Resolver<'_> {
                     let name = compiled.name(to_portable(&path).into_owned(), &found, hides);
                     if name.required.is_some() || name.imported.is_some() || hides {
                         names.push(name);
+                    }
+                    // The executable reads a name that ends in `.js` without that too, as the resolver does where the `exports` give the name no file. Where a key gives it a file of its own, the name is written down, also where that file is not compiled.
+                    let with_extension = [&subpath[..], b".js"].concat();
+                    if subpath.is_empty()
+                        || subpath.ends_with(b".js")
+                        || !is_given_by_key(&keys, &with_extension)
+                    {
+                        continue;
+                    }
+                    let store = &this.fs_ref().dirname_store;
+                    let Ok(specifier) = store.append_parts(&[package, &with_extension[..]]) else {
+                        continue;
+                    };
+                    let found_with_extension = this.find_files_named(place.source_path, specifier);
+                    if found_with_extension != found {
+                        let path = [place.public_path, b"/node_modules/", specifier].concat();
+                        let path = to_portable(&path).into_owned();
+                        names.push(compiled.name(path, &found_with_extension, false));
                     }
                 }
             }
@@ -1102,6 +1138,7 @@ mod tests {
                 false,
             ),
             name(b"/r/node_modules/b/e", Some(entry), Some(other), false),
+            name(b"/r/node_modules/b/e.js", None, None, false),
             name(b"/r/node_modules/c", None, None, true),
             name(b"/r/node_modules/c//*", Some(b"/x"), Some(b"/x"), false),
             name(b"/r/node_modules/d", Some(other), None, true),
@@ -1117,6 +1154,7 @@ mod tests {
                 false,
             ),
             name(b"/r/node_modules/b/e", Some(entry), None, false),
+            name(b"/r/node_modules/b/e.js", None, None, false),
             name(b"/r/node_modules/d", None, None, true),
         ];
         assert_eq!(keep_names_of_entry_points(names, &entry_points), expected);

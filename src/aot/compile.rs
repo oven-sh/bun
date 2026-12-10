@@ -181,6 +181,8 @@ pub(crate) struct Build<'a> {
     refused_guessed_files: Vec<(FileId, Vec<u8>)>,
     pub(crate) started_workers: StartedWorkers,
     pub(crate) stays_in_compiled_files: bool,
+    /// The program can start a `Thread`. Known once the application is loaded.
+    uses_js_threads: bool,
     keeps_library_code_without_names: bool,
     hands_code_over_beside_program: bool,
 }
@@ -412,6 +414,7 @@ pub fn compile(
     let caches = ThreadCaches::default();
     let mut build = Build::new(options, provider, &caches, engine_options.limit_values());
     build.hands_code_over_beside_program = options.aot.ir_output_path.is_none();
+    build.uses_js_threads = engine_options.admits_js_threads();
     let output = match build.run_front_end() {
         Ok(output) => output,
         Err(stage) => return Err(build.finish::<()>(Err(stage), log).unwrap_err()),
@@ -427,6 +430,9 @@ pub fn compile(
     }
     if build.stays_in_compiled_files {
         engine_options.refuse_code_outside_image();
+    }
+    if build.uses_js_threads {
+        engine_options.admit_js_threads();
     }
     engine_options.limit_threads(build.threads_of_engine(&bytes));
     if let Err(stage) = build.write_program_file(&bytes, &engine_options) {
@@ -520,6 +526,7 @@ impl<'a> Build<'a> {
             refused_guessed_files: Vec::new(),
             started_workers: StartedWorkers::default(),
             stays_in_compiled_files: false,
+            uses_js_threads: false,
             keeps_library_code_without_names: false,
             hands_code_over_beside_program: false,
         }

@@ -55,7 +55,7 @@ pub fn give_back_free_memory() {
 
 /// Makes mimalloc return freed pages right away instead of caching them for reuse.
 pub fn stop_keeping_free_pages() {
-    bun_alloc::mimalloc::mi_option_set(bun_alloc::mimalloc::Option::purge_delay, 0);
+    bun_alloc::mimalloc::Opt::PurgeDelay.set(0);
 }
 
 /// Starts at 1.

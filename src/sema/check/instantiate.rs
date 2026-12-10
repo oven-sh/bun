@@ -743,7 +743,11 @@ impl<'p, 's> Checker<'p, 's> {
     /// elements `flags`, and `instantiateIndexInfos` for the members of the result. Here `Array`'s
     /// members are instantiated lazily, so nothing is created. This only counts the calls, and
     /// fails where the innermost of them would.
-    pub(super) fn count_instantiation_of_tuple_base_type(&mut self, flags: &[ElemFlags]) {
+    pub(super) fn count_instantiation_of_tuple_base_type(
+        &mut self,
+        flags: &[ElemFlags],
+        index_infos: u32,
+    ) {
         // `getTupleBaseType`: a variadic element `T` is `T[number]`.
         let is_variadic = |flag: &&ElemFlags| flag.contains(ElemFlags::VARIADIC);
         let (elements, variadic) = (
@@ -763,7 +767,8 @@ impl<'p, 's> Checker<'p, 's> {
         {
             self.instantiation_too_deep();
         }
-        self.instantiation_count = (self.instantiation_count).saturating_add(calls + variadic + 1);
+        self.instantiation_count =
+            (self.instantiation_count).saturating_add(calls + variadic + index_infos);
     }
 
     pub fn instantiate_all(&mut self, types: &[TypeId], mapper: MapperId) -> SmallVec<[TypeId; 8]> {
@@ -1232,9 +1237,17 @@ impl<'p, 's> Checker<'p, 's> {
     /// type is already resolved.
     pub(super) fn type_of_instantiated_symbol(
         &mut self,
+        name: Atom,
         declared: TypeId,
         mapper: MapperId,
     ) -> TypeId {
+        let key = (name, declared, mapper);
+        if self.instantiation_limit_hits != 0
+            && let Some(&known) = self.property_types_up_to_a_limit.get(&key)
+        {
+            self.instantiation_limit_hits += 1;
+            return known;
+        }
         if self.index_infos_in_instantiation.is_empty()
             && let Some((known, _)) = self.recent_instantiations.get_tagged(declared.0, mapper.0)
         {
@@ -1255,8 +1268,7 @@ impl<'p, 's> Checker<'p, 's> {
             cold_path();
             // Otherwise the next statement that gets here goes on from here, up to the limit again.
             if self.limits == limits && ty != TypeId::UNRESOLVED {
-                self.instantiations_up_to_a_limit
-                    .insert((declared, mapper), (0, ty, None));
+                self.property_types_up_to_a_limit.insert(key, ty);
             }
         } else if self.instantiations_computed == computed {
             self.instantiation_count = count;
@@ -2228,13 +2240,20 @@ impl<'p, 's> Checker<'p, 's> {
                         self.instantiation_count += 1;
                     }
                     new = types.map(second, value).unwrap_or(value);
+                    if new != value && self.is_this_of_thisless_interface(value) {
+                        new = value;
+                    }
                 }
                 pairs.push((param, new));
             }
         } else {
             for &(param, value) in self.mapping_in_declaration_order(own).iter() {
                 if !self.is_declared_among(param, file, type_params) {
-                    pairs.push((param, self.instantiate(value, second)));
+                    let new = match self.is_this_of_thisless_interface(value) {
+                        true => value,
+                        false => self.instantiate(value, second),
+                    };
+                    pairs.push((param, new));
                 }
             }
         }
@@ -2286,6 +2305,12 @@ impl<'p, 's> Checker<'p, 's> {
             }
         }
         self.types().mapper_of(&pairs)
+    }
+
+    /// True if `ty` stands for the `this` type of an interface that has none. `resolveClassOrInterfaceMembers` doesn't
+    /// instantiate the signatures of such an interface, so their type parameters aren't cloned.
+    fn is_this_of_thisless_interface(&mut self, ty: TypeId) -> bool {
+        matches!(*self.data(ty), TypeData::ThisParam(owner) if !self.has_this_type(owner))
     }
 
     /// `sig_mapper` for a construct signature of `class`, whose type parameters are the class's.

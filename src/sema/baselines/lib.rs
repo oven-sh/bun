@@ -2235,7 +2235,7 @@ pub fn run(suite: &Suite, setup: &Setup) -> Vec<Outcome> {
                                                 setup.lib_dir,
                                             ),
                                             false => {
-                                                name.rsplit(|&b| b == b'/').next().unwrap().to_vec()
+                                                strings::after_last_char(name, b'/').to_vec()
                                             }
                                         };
                                         [b"//// [", &name[..], b"]\r\n", &text[..]].concat()

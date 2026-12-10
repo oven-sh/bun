@@ -143,6 +143,7 @@ pub(crate) fn freeze_sources(
         manifest: input.manifest,
         hides_source_paths: input.options.aot.hides_names(),
         files_left_on_disk: Vec::new(),
+        replaces_promise: OnceLock::new(),
         holds_source_paths: Default::default(),
     };
     let linkable_files = || file_ids(file_count).filter(|&file| is_linkable(files, file));

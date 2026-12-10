@@ -197,14 +197,22 @@ impl FileLowering<'_, '_, '_, '_> {
             self.fragment.note_allocation(layout);
             if let Some(listed) = self.list_fields_without_unions(layout) {
                 for &key in listed.keys().iter() {
-                    self.fragment.note_write(key);
+                    self.note_key_of_parsed_object(key);
                 }
                 continue;
             }
             let fields = own_fields(self, layout);
             for key in fields.as_slice().iter().filter_map(|field| field.key) {
-                self.fragment.note_write(key);
+                self.note_key_of_parsed_object(key);
             }
+        }
+    }
+
+    /// A type alone spells the names of members that no code reads, and an obfuscated executable holds no name of a type.
+    fn note_key_of_parsed_object(&mut self, key: PropertyKeyId) {
+        match self.inputs.options.obfuscates {
+            true => self.fragment.note_key_written_by_parser(key),
+            false => self.fragment.note_write(key),
         }
     }
 

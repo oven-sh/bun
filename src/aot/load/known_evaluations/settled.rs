@@ -792,6 +792,10 @@ impl Settler<'_, '_> {
                 }
             }
             StmtKind::ForIn { left, expr, body } => {
+                // `for (var key = value in object)`
+                if let StmtKind::Var(_) = hir[left].kind {
+                    self.statement(left)?;
+                }
                 let Value::Object(id) = self.expression(expr)? else {
                     return None;
                 };

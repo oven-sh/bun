@@ -4465,6 +4465,8 @@ pub struct InsideWrapperPrefix {
     pub(crate) sync_dependencies_end: usize,
     // if true it will exist at `sync_dependencies_end`
     pub(crate) has_async_dependency: bool,
+    /// `Flags::can_await_at_top_level` of the file that these statements are the prefix of.
+    pub(crate) can_await: bool,
 }
 
 impl InsideWrapperPrefix {
@@ -4473,6 +4475,7 @@ impl InsideWrapperPrefix {
             stmts: Vec::new(),
             sync_dependencies_end: 0,
             has_async_dependency: false,
+            can_await: false,
         }
     }
 
@@ -4482,6 +4485,7 @@ impl InsideWrapperPrefix {
         self.stmts.clear();
         self.sync_dependencies_end = 0;
         self.has_async_dependency = false;
+        self.can_await = false;
     }
 }
 
@@ -4519,12 +4523,14 @@ impl InsideWrapperPrefix {
     }
 
     /// Behind the statements that are there already. What only starts beside an async dependency stands in its list.
+    /// Where the file cannot wait, an async dependency only starts too.
     pub(crate) fn append_dependency_in_order(
         &mut self,
         call_expr: Expr,
         is_async: bool,
         promise_all_ref: Ref,
     ) -> Result<(), AllocError> {
+        let is_async = is_async && self.can_await;
         let dependencies = self.sync_dependencies_end + usize::from(self.has_async_dependency);
         if self.stmts.len() == dependencies {
             return if is_async || self.has_async_dependency {

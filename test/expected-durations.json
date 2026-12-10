@@ -51833,6 +51833,10 @@
     "default": 420,
     "asan": 450
   },
+  "aot/elements-moved-beside-operators.test.ts": {
+    "default": 1700,
+    "asan": 6800
+  },
   "aot/exports-read-by-name-in-executables.test.ts": {
     "default": 2500,
     "asan": 11000

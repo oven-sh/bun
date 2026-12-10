@@ -40,8 +40,11 @@ test("b", () => console.log("HEARD", get()));
       ]);
       const linked = how === "vi.doMock" ? "first" : "second";
       const expected = ["HEARD true first", `HEARD ${linked}`, "HEARD second second", "HEARD real"];
-      // Under load `bun test` has sometimes requested the file before the helper mocks it.
-      if (heardIn(plain.stdout)[0] === expected[0]) expect(heardIn(plain.stdout)).toEqual(expected);
+      // Plain `bun test` may request the file before the helper mocks it, and then its importer keeps the real one.
+      // After vi.doMock() that shows in the second line alone.
+      const heard = heardIn(plain.stdout);
+      const first = how !== "vi.doMock" && heard[0] === expected[0] ? 0 : 2;
+      expect(heard.slice(first)).toEqual(expected.slice(first));
       expect(heardIn(compiled.stdout)).toEqual(expected);
       expect(compiled.exitCode).toBe(0);
     });

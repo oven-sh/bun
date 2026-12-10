@@ -51842,6 +51842,14 @@
     "default": 1700,
     "asan": 6800
   },
+  "aot/a-field-that-comes-back-to-its-slot-is-read-as-plain-bun-reads-it.test.ts": {
+    "default": 5000,
+    "asan": 14000
+  },
+  "aot/a-key-joined-in-front-of-a-call-is-found-as-plain-bun-finds-it.test.ts": {
+    "default": 5000,
+    "asan": 14000
+  },
   "aot/a-helper-mocks-what-is-loaded-beside-it.test.ts": {
     "default": 5000,
     "asan": 14000

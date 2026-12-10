@@ -273,8 +273,12 @@ test.concurrent(
           ".": { import: "./es.mjs", require: "./common.cjs" },
           "./data": "./data.json",
           "./notes/*": "./notes/*",
+          // Two keys that differ by the `.js`, each with a file of its own.
+          "./twin": "./common.cjs",
+          "./twin.js": "./full.cjs",
         },
       }),
+      "node_modules/dual/full.cjs": `exports.which = "full";\n`,
       "node_modules/dual/es.mjs": `postMessage("es");\n`,
       "node_modules/dual/common.cjs": `exports.which = "common";\n`,
       "node_modules/dual/data.json": `{}\n`,
@@ -286,6 +290,7 @@ test.concurrent(
       "main.cjs": `${asking}const held = require("dual");
 const [name, starts] = process.argv.slice(2);
 console.log("SAID", held.which, ask(() => require.resolve(name)));
+console.log("SAID", ask(() => require.resolve(name + "/twin")), ask(() => require.resolve(name + "/twin.js")));
 console.log("SAID", require("whole").which, ask(() => require.resolve(name.replace("dual", "whole") + "/other.cjs")));
 // What the "exports" give a file that is not compiled is left to the disk, and what they give nothing is not found.
 console.log("SAID", ask(() => require.resolve(name + "/data")), ask(() => require.resolve(name + "/notes/a.txt")), ask(() => require.resolve(name + "/es.mjs")));
@@ -300,19 +305,29 @@ if (starts) {
     });
     using elsewhere = tempDir("aot-name-of-a-package-worker-runs", {});
     const cwd = String(dir);
-    const beside = {
-      stdout:
-        "SAID common node_modules/dual/common.cjs\nSAID whole node_modules/whole/other.cjs\nSAID node_modules/dual/data.json dual/notes/a.txt MODULE_NOT_FOUND\nSAID es\n",
+    // The file of the key with the `.js` is not compiled. The executable does not answer the file of the other key for it.
+    const beside = (twin: string) => ({
+      stdout: [
+        "SAID common node_modules/dual/common.cjs",
+        `SAID node_modules/dual/common.cjs ${twin}`,
+        "SAID whole node_modules/whole/other.cjs",
+        "SAID node_modules/dual/data.json dual/notes/a.txt MODULE_NOT_FOUND",
+        "SAID es\n",
+      ].join("\n"),
       stderr: "",
       exitCode: 0,
-    };
-    expect(await run([bunExe(), "main.cjs", "dual", "starts"], cwd)).toEqual(beside);
+    });
+    expect(await run([bunExe(), "main.cjs", "dual", "starts"], cwd)).toEqual(beside("node_modules/dual/full.cjs"));
     const program = executable(String(elsewhere));
     await build(cwd, program, ["main.cjs"]);
-    expect(await run([program, "dual", "starts"], cwd)).toEqual(beside);
+    expect(await run([program, "dual", "starts"], cwd)).toEqual(beside("MODULE_NOT_FOUND"));
     expect(await run([program, "dual"], String(elsewhere))).toEqual({
-      stdout:
-        "SAID common node_modules/dual/common.cjs\nSAID whole MODULE_NOT_FOUND\nSAID MODULE_NOT_FOUND MODULE_NOT_FOUND MODULE_NOT_FOUND\n",
+      stdout: [
+        "SAID common node_modules/dual/common.cjs",
+        "SAID node_modules/dual/common.cjs MODULE_NOT_FOUND",
+        "SAID whole MODULE_NOT_FOUND",
+        "SAID MODULE_NOT_FOUND MODULE_NOT_FOUND MODULE_NOT_FOUND\n",
+      ].join("\n"),
       stderr: "",
       exitCode: 0,
     });

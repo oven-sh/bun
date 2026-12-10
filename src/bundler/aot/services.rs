@@ -79,7 +79,8 @@ pub struct FileFinder(Resolver<'static>);
 
 // SAFETY: one thread at a time holds it. What it points to belongs to the transpiler it was made from, which is not
 // written while it lives, or to every resolver of the process, which share it under their own locks.
-// Whoever uses the resolver replaces `log` first, which borrows the transpiler's log.
+// `find` and `is_named_by_tsconfig` replace `log`, which borrows the transpiler's log, before they use the resolver.
+// `work_beside_engine` uses the resolver with that log, while no other thread uses it.
 unsafe impl Send for FileFinder {}
 
 impl FileFinder {

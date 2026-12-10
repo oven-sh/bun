@@ -1465,17 +1465,26 @@ impl CompiledProgram {
                     let subpath = &specifier[package.len()..];
                     let find =
                         |name: &[u8]| self.find_name(&[&node_modules[..], name].concat(), how);
+                    let keys = || {
+                        let mark = [&node_modules[..], package, KEYS_OF_EXPORTS].concat();
+                        self.find_package_name(&mark, is_require).flatten()
+                    };
                     let listed = match specifier.ends_with(b"/") {
                         true => None,
-                        // `bun run` reads a name that ends in `.js` and that the `exports` give nothing without that too.
-                        false => find(specifier).or_else(|| match subpath.strip_suffix(b".js") {
-                            Some(rest) if rest.len() > 1 => find(&specifier[..specifier.len() - 3]),
-                            _ => None,
+                        // `bun run` reads a name that ends in `.js` and that the `exports` give nothing without that too. A key that is written with the `.js` gives the name its own file.
+                        false => find(specifier).or_else(|| {
+                            let rest = subpath.strip_suffix(b".js").filter(|it| it.len() > 1)?;
+                            let is_written = keys().is_some_and(|keys| {
+                                bun_core::strings::split(keys, b"\n").any(|key| key == subpath)
+                            });
+                            match is_written {
+                                true => None,
+                                false => find(&specifier[..package.len() + rest.len()]),
+                            }
                         }),
                     };
                     let is_left_to_disk = || {
-                        let mark = [&node_modules[..], package, KEYS_OF_EXPORTS].concat();
-                        let keys = self.find_package_name(&mark, is_require).flatten();
+                        let keys = keys();
                         let without_extension = subpath.strip_suffix(b".js");
                         let spellings =
                             [Some(subpath), without_extension.filter(|it| it.len() > 1)];
@@ -2280,15 +2289,21 @@ mod tests {
                         hides_other_paths,
                     }
                 });
-                let keys: &[u8] = b"/parts/*.js\n/raw/\n/data";
+                let keys: &[u8] = b"/parts/*.js\n/raw/\n/data\n/twin\n/twin.js";
                 let pattern_keys = CompiledFurtherPackageName {
                     path: b"/$bunfs/root/node_modules/patterned//*",
                     required: Some(keys),
                     imported: Some(keys),
                     hides_other_paths: false,
                 };
+                let twin = CompiledFurtherPackageName {
+                    path: b"/$bunfs/root/node_modules/patterned/twin",
+                    required: Some(FILES[0]),
+                    imported: Some(FILES[0]),
+                    hides_other_paths: false,
+                };
                 let names: Vec<CompiledFurtherPackageName> =
-                    names.into_iter().chain([pattern_keys]).collect();
+                    names.into_iter().chain([pattern_keys, twin]).collect();
                 let names: Box<[CompiledFurtherPackageName]> = names.into_boxed_slice();
                 // Only the first file is an entry point: the name of a package leads to any compiled file.
                 let program = CompiledProgram::new(
@@ -2616,6 +2631,9 @@ mod tests {
                 assert_eq!(require(ROOT, b"patterned/data"), Unknown);
                 assert_eq!(require(ROOT, b"patterned/data.js"), Unknown);
                 assert_eq!(require(ROOT, b"patterned/data/more"), Hidden);
+                // The key that is written with `.js` leads to a file of its own, which is not compiled.
+                assert_eq!(require(ROOT, b"patterned/twin"), Found(FILES[0]));
+                assert_eq!(require(ROOT, b"patterned/twin.js"), Unknown);
                 assert_eq!(require(ROOT, b"patterned/dat"), Hidden);
                 // `"./": "./"` gives every path below the package.
                 assert!(is_given_by_key(b"/", b"/lib/any.js"));

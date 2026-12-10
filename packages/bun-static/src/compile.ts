@@ -58,6 +58,8 @@ async function flatten(entry: string): Promise<string> {
     });
     source = await outputs[0].text();
   }
+  // The later stages know the bundler's spelling.
+  source = source.replace(/^var \{require\}=import\.meta;/, "var require = import.meta.require;");
   let imports = "";
   for (const s of (parse(source, { ecmaVersion: "latest", sourceType: "module" }).body as Node[]).reverse()) {
     if (!/^(Import|Export)/.test(s.type)) continue;

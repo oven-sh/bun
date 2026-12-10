@@ -338,6 +338,8 @@ function instanceOf(o, C) {
   const custom = objectOnly(C)[Symbol.hasInstance];
   if (custom != null && custom !== Function.prototype[Symbol.hasInstance]) return !!$call(custom, C, o);
   $callable(C);
+  const target = C.$$boundTarget;
+  if (target !== undefined) return instanceOf(o, target);
   if ($is(C, "ordinary") && !$is(o, "host")) return o instanceof C;
   while ($is(o, "object")) if ((o = prototypeOf(o)) === objectOnly(C.prototype)) return true;
   return false;

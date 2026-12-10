@@ -129,6 +129,7 @@ On x64, four of the 32 are slower than AOT, lodash by 1.8x. json, crypto and nav
 
 Of 860 programs of `test/aot/parallel` that import a module or need more than `--strict` had, measured before the bridge was developed on them,
 396 are right, 412 go to AOT whole, **8 abort and 39 give another result**. Five do not build in two minutes.
+That was at `1ce14266b`. With fixes made for those same programs, 399 are right, 419 go to AOT whole, 5 run out of memory and 37 differ.
 
 ## Results with signatures
 
@@ -248,7 +249,7 @@ CPU seconds over all threads / peak RSS in MB, median of 7 interleaved runs on 1
 - Some features are only compiled in if the source spells them, such as `RegExp.$1`. See `SPELLINGS` in `src/snapshot.ts`.
 - A tail call uses stack, so a few million of them in a row throw a `RangeError`.
 - **Differs silently:** the text of errors that the engine throws, some TDZ and `super()` errors, patched iteration
-  protocols, a generator that resumes itself, `#method in o`, the order from an inconsistent comparator, and other corners. `test/corpus.ts` lists the programs that differ.
+  protocols, `#method in o`, the order from an inconsistent comparator, and other corners. `test/corpus.ts` lists the programs that differ.
 - A weak collection keeps a key that is in a cycle, in a second weak collection or held by its value, until the collection is freed.
 - Every file is compiled as a strict module. There are no ropes, so prepending to a string in a loop is quadratic.
 - Generic code that mixes the types of unrelated objects can keep inference running for a very long time.
@@ -262,6 +263,7 @@ Known bugs:
 - The static tier ignores `tsconfig.json` for an entry that imports no file, and AOT does not.
 - A typed array keeps a store under a string such as `"0.5"`. The descriptor of a run-time function's `prototype` has no value.
 - In the engine, `Reflect.set` of a name with a static array as only the receiver is lost.
+- Sparse arrays are stored densely, so `a[1700000000] = x` aborts.
 - `o[key] += await x` converts an object `key` twice.
 - The image is read from `/proc/self/exe`, so an executable that cannot read itself, or that `ld.so` starts, does not run.
 - Needless refusals: copying into `process.env`.

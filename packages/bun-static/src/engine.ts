@@ -1,5 +1,6 @@
 // Decides which functions run in the engine, and writes the program that AOT compiles.
 import { readFileSync } from "node:fs";
+import { isBuiltin } from "node:module";
 import { join } from "node:path";
 import type { Instance } from "./infer";
 import { created, targets, type Plan } from "./plan";
@@ -165,6 +166,15 @@ function unfaithful(plan: Plan): [Instr, string][] {
       operand.some(c => snapshot.isPrototypeForClosures(c.singleton))
     )
       out.push([i, "the prototype of a run-time function"]);
+    const reparented = callee.endsWith(",setPrototypeOf")
+      ? i.args[2]
+      : (i.op === "get" && i.args[1].x === "setPrototypeOf") || (i.op === "set" && i.args[1].x === "__proto__")
+        ? i.args[0]
+        : undefined;
+    if (exposes && (!fn.prelude || i.op === "get") && reparented?.type.cls.some(c => c.host))
+      out.push([i, "changing a prototype at run time"]);
+    if (!fn.prelude && /,definePropert(y|ies)$/.test(callee) && i.args[2]?.type.only === realm.process)
+      out.push([i, "changing a built-in object at run time"]);
     if (i.op === "freeze" && operand.length && operand.every(c => snapshot.builtins.has(c.singleton)))
       out.push([i, "changing a built-in object at run time"]);
     if (!fn.prelude && i.op === "get" && i.args[1].x === "prototype" && operand.some(c => c.code?.fn.node.generator))
@@ -291,6 +301,16 @@ function extract(snapshot: Snapshot, node: Node, running: Set<Fn>) {
 
     const v: Var | undefined = n.type === "Super" ? undefined : n.v;
     if (v && v === top.fn?.self) return self;
+    if (
+      v?.scope === main.scope &&
+      n.parent.operator !== "typeof" &&
+      source.includes(`var ${v.name} = import.meta.require;`)
+    ) {
+      // The engine's program is not next to the entry's files, and these modules look through a proxy.
+      const name = isCallee(n) && n.parent.arguments?.[0]?.value;
+      movable &&= typeof name === "string" && isBuiltin(name) && !/^(node:)?(assert|util|sys|v8)/.test(name);
+      return "require";
+    }
     if (v && (v.scope === main.scope || !contains(top, v.scope.node)) && !(isClass(top) && v === top.id?.v)) {
       if (isCallee(n) && canCopy(v)) return (helpers.add(v), `__copy${v.id}`);
       if (!variables.includes(v)) variables.push(v);

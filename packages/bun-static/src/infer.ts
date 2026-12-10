@@ -215,6 +215,7 @@ const MEGAMORPHIC = 24;
 const MAX_CONTEXT = 12;
 const MAX_INSTANCES = 40000;
 const MAX_WORK = 1.5e8;
+const CLASSES_PER_WORK = 32;
 /** Built-ins that neither change nor keep their arguments. */
 const READERS =
   /^(console\.\w+|structuredClone|Bun\.(inspect|deepEquals)|node:util\.(inspect|format|isDeepStrictEqual))$/;
@@ -594,6 +595,12 @@ export class Inference {
     if (c.isArguments && ownOnly && (key === "callee" || key === Symbol.iterator))
       return this.#unknown("reflecting on a built-in property", arm);
     if (key === MAKER) this.#field(c, key);
+    if (key === HIDDEN + "boundTarget" && c.code?.fn.prelude && c.code.fn.parent!.name === "bind")
+      return [
+        c.singleton
+          ? { value: c.code.root.env("target") }
+          : { accessor: { get: this.snapshot.prelude("BOUND").target } },
+      ];
     if (key === HIDDEN + "source" && !c.inherited) return [{ value: this.snapshot.sourceOf(c.code?.fn, c.singleton) }];
     if (c.code && !c.singleton) {
       const { name, node } = c.code.fn;
@@ -1416,7 +1423,7 @@ export class Inference {
           }
           i.type = join(i.type, type);
           if (i.type.cls !== before.cls) this.#noteMixing(i);
-          this.snapshot.work += 1 + i.arms.length * 4;
+          this.snapshot.work += 1 + i.arms.length * (4 + Math.floor(i.type.cls.length / CLASSES_PER_WORK));
         } while (!isNever(i.type));
         if (i.op === "jmp") take(b.succs[0]);
         else if (i.op === "br") b.succs.forEach((s, n) => isNever(T.truthy(i.args[0].type, !n)) || take(s));

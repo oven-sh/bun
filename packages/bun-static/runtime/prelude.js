@@ -287,10 +287,20 @@ class Generator extends Steps {
     super();
     this.$$frame = frame;
     this.$$done = false;
+    this.$$running = false;
+  }
+  $$run(mode, value) {
+    if (this.$$running) throwTypeError("Generator is executing");
+    this.$$running = true;
+    try {
+      return $call(this.$$frame, undefined, mode, value);
+    } finally {
+      this.$$running = false;
+    }
   }
   $$resume(mode, value) {
     const frame = this.$$frame;
-    if (frame(mode, value)) return { value: $load(frame, "value"), done: false };
+    if (this.$$run(mode, value)) return { value: $load(frame, "value"), done: false };
     const fresh = !this.$$done || mode === 1;
     this.$$done = true;
     return { value: fresh ? $load(frame, "result") : undefined, done: true };
@@ -305,13 +315,13 @@ class Generator extends Steps {
     return this.$$resume(1, value);
   }
   $$step() {
-    return $call(this.$$frame, undefined, 0) || !(this.$$done = true);
+    return this.$$run(0) || !(this.$$done = true);
   }
   $$current() {
     return $load(this.$$frame, "value");
   }
   $$close() {
-    $call(this.$$frame, undefined, 1);
+    this.$$run(1);
   }
   $$abandon() {
     closeQuietly(this);
@@ -1082,6 +1092,9 @@ function bind(self, ...bound) {
   return (...args) => target.call(self, ...bound, ...args);
 }
 const BOUND = {
+  target() {
+    return $bound(this, "target");
+  },
   name() {
     "use shared";
     return `bound ${textOnly($bound(this, "target").name)}`;

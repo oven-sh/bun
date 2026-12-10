@@ -19,6 +19,7 @@ export interface Code {
 
 /** As an argument count: the arguments come as one array. */
 export const SPREAD = -1;
+const MAX_EXPANSION = 12;
 
 type Reg = number;
 type Args = { regs: Reg[]; spread: boolean };
@@ -87,7 +88,7 @@ export class Lowering {
   constructor(
     public snapshot: Snapshot,
     public code: Code,
-    argc: number,
+    readonly argc: number,
   ) {
     const fn = (this.fn = code.fn);
     const n = (this.node = fn.node);
@@ -1001,6 +1002,8 @@ export class Lowering {
       else if (n) this.helper("append", (array ??= this.emit("array", regs)), this.expr(n.argument));
       else this.helper("appendHole", (array ??= this.emit("array", regs)));
     }
+    // A function is compiled for each number of arguments, and `f(x, ...rest)` in `f` would never stop adding one.
+    if (regs.length > Math.max(this.argc, nodes.length + MAX_EXPANSION)) array ??= this.emit("array", regs);
     return array === undefined ? { regs, spread: false } : { regs: [array], spread: true };
   }
   optional(n: Node, value: Reg): Reg {

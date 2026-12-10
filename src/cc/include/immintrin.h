@@ -30,7 +30,7 @@ __bun_cc_vectors(128, 16, 8, 4, 2) __bun_cc_vectors(256, 32, 16, 8, 4) __bun_cc_
 #else
     __bun_cc_public(64, , long long)
 #endif
-    __bun_cc_integers(char, 8, q, 8) __bun_cc_integers(short, 4, h, 8) __bun_cc_integers(int, 2, s, 8) __bun_cc_integers(long long, 1, d, 8) __bun_cc_vector(float, __v2sf, 8, 8) typedef __bf16 __bfloat16;
+        __bun_cc_integers(char, 8, q, 8) __bun_cc_integers(short, 4, h, 8) __bun_cc_integers(int, 2, s, 8) __bun_cc_integers(long long, 1, d, 8) __bun_cc_vector(float, __v2sf, 8, 8) typedef __bf16 __bfloat16;
 typedef unsigned char __mmask8;
 typedef unsigned short __mmask16;
 typedef unsigned __mmask32;

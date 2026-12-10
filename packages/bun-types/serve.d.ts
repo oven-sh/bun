@@ -873,7 +873,8 @@ declare module "bun" {
        * Sets the number of seconds to wait before timing out a connection
        * due to inactivity. `0` disables the timeout. The maximum is `255`.
        *
-       * This is also how long an idle keep-alive connection stays open between requests.
+       * This is also how long an idle keep-alive connection stays open between requests, unless
+       * the last request on it set a shorter timeout with {@link Server.timeout}.
        *
        * @default 10
        */
@@ -1253,9 +1254,10 @@ declare module "bun" {
      * Reset the idle timeout of the given Request to the given number of seconds. `0` means no timeout.
      * The maximum is `255`, and larger values are clamped to it.
      *
-     * Once the response has been sent, an HTTP/1.1 connection waits for its next request no
-     * longer than `idleTimeout`. A shorter value stays until the next request, and so does any
-     * value when `idleTimeout` is `0`.
+     * When `idleTimeout` is not `0`, a value of `0` or above `idleTimeout` lasts until the response
+     * has been sent. The HTTP/1.1 connection then waits for its next request under `idleTimeout`.
+     * A value below `idleTimeout` also applies to that wait, and so does every value when
+     * `idleTimeout` is `0`. Over HTTP/2, every value ends with its request.
      *
      * @example
      * ```js

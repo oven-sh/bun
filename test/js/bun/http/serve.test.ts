@@ -4810,15 +4810,6 @@ describe("idle timeout with a forced sweep", () => {
       return promise;
     }
 
-    /** Resolves true once `client` has received more than `bytes`, or false if the server closes the connection first. */
-    function receives(client: net.Socket, bytes: number) {
-      const { promise, resolve } = Promise.withResolvers<boolean>();
-      let received = 0;
-      client.on("data", chunk => void ((received += chunk.length) > bytes && resolve(true)));
-      client.once("close", () => resolve(false));
-      return promise;
-    }
-
     it.each([
       ["http", false],
       ["https", true],
@@ -4845,7 +4836,7 @@ describe("idle timeout with a forced sweep", () => {
           },
           fetch(req, server) {
             const { pathname } = new URL(req.url);
-            // 0 never closes the connection, and a minute is 15 sweeps.
+            // 0 never closes the connection, and a minute is 16 sweeps.
             server.timeout(req, pathname === "/minute" ? 60 : 0);
             switch (pathname) {
               case "/stream":
@@ -4914,7 +4905,7 @@ describe("idle timeout with a forced sweep", () => {
       [0, 1, "closed"],
       [0, 0, 200],
     ] as const)(
-      "with idleTimeout %d, server.timeout(req, %d) stays until the next request",
+      "with idleTimeout %d, server.timeout(req, %d) stays on the kept connection after its response",
       async (idleTimeout, seconds, probe) => {
         using server = Bun.serve({
           port: 0,
@@ -4928,7 +4919,7 @@ describe("idle timeout with a forced sweep", () => {
         const client = rawClient(server.port!, false);
         try {
           const first = await exchange(client, get("/"));
-          // One second ends at the first or the second sweep. A minute is 15 sweeps.
+          // One second ends at the first or the second sweep. A minute is 16 sweeps.
           await sweep();
           await sweep();
           expect({ first, probe: await exchange(client, get("/")) }).toEqual({ first: 200, probe });
@@ -4968,7 +4959,7 @@ describe("idle timeout with a forced sweep", () => {
         tls: secure ? tls : undefined,
         idleTimeout: 1,
         fetch(req, server) {
-          // 15 sweeps.
+          // 16 sweeps.
           server.timeout(req, 60);
           return endsUnderBackpressure(written);
         },
@@ -4978,7 +4969,7 @@ describe("idle timeout with a forced sweep", () => {
         const response = exchange(client, get("/"));
         await once(client, "data");
         client.pause();
-        // idleTimeout would end the connection at the second sweep.
+        // Under idleTimeout the connection doesn't last these sweeps.
         for (let i = 0; i < 8; i++) await sweep();
         client.resume();
         const status = await response;
@@ -4998,8 +4989,9 @@ describe("idle timeout with a forced sweep", () => {
       ["http", false],
       ["https", true],
     ] as const)("holds while a response that stays open drains over %s", async (_protocol, secure) => {
-      // More than the kernel's buffers take, so the server gets writable events for it.
+      // More than the kernel's buffers take, so the server gets writable events for it. Windows can take it whole.
       const burst = Buffer.alloc(32 * 1024 * 1024, "a");
+      const drained = Promise.withResolvers<void>();
       const quiet = Promise.withResolvers<void>();
       let aborted = false;
       using server = Bun.serve({
@@ -5015,7 +5007,8 @@ describe("idle timeout with a forced sweep", () => {
               type: "direct",
               async pull(controller) {
                 controller.write(burst);
-                await controller.flush();
+                await controller.flush(true);
+                drained.resolve();
                 await quiet.promise;
                 controller.write("late");
                 controller.close();
@@ -5027,13 +5020,12 @@ describe("idle timeout with a forced sweep", () => {
       const client = rawClient(server.port!, secure);
       try {
         const response = exchange(client, get("/"));
-        // The client has the whole burst, so the server has no byte of it left.
-        const drained = await receives(client, burst.length);
-        // idleTimeout would end the quiet stream at the second sweep.
+        await drained.promise;
+        // Under idleTimeout the quiet stream doesn't last these sweeps.
         await sweep();
         await sweep();
         quiet.resolve();
-        expect({ drained, status: await response, aborted }).toEqual({ drained: true, status: 200, aborted: false });
+        expect({ status: await response, aborted }).toEqual({ status: 200, aborted: false });
       } finally {
         client.destroy();
       }
@@ -5044,7 +5036,7 @@ describe("idle timeout with a forced sweep", () => {
       using server = Bun.serve({
         port: 0,
         hostname: "127.0.0.1",
-        // 15 sweeps.
+        // 16 sweeps.
         idleTimeout: 60,
         routes: { "/fence": new Response() },
         fetch(req, server) {
@@ -5073,7 +5065,8 @@ describe("idle timeout with a forced sweep", () => {
     });
 
     // The idle close is a graceful one: what the kernel still holds of a complete response arrives.
-    it.each([2 * 1024 * 1024, 64 * 1024 * 1024])(
+    // Linux takes the smaller body in one write and Windows takes both, so their connections close before the client reads.
+    it.each([256 * 1024, 64 * 1024 * 1024])(
       "a client that reads late still gets a response of %d bytes whole",
       async size => {
         const handled = Promise.withResolvers<void>();

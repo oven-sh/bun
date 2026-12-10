@@ -216,7 +216,7 @@ describe.skipIf(skip)("Bun.serve under injected syscall faults", () => {
           },
         },
         fetch(req, server) {
-          // 15 sweeps.
+          // 16 sweeps.
           server.timeout(req, 60);
           if (++requests === 1) {
             // The response ends with all of its bytes in the cork buffer, and no send moves one of them.
@@ -232,7 +232,7 @@ describe.skipIf(skip)("Bun.serve under injected syscall faults", () => {
       console.log(s.port);
       process.on("SIGTERM", () => { fault.clear(); s.stop(true); process.exit(0); });
     `,
-        secure ? { KEY: certs.key, CERT: certs.cert } : {},
+        secure ? { KEY: certs.key, CERT: certs.cert } : { KEY: "", CERT: "" },
       );
       const socket = secure
         ? nodeTls.connect({ port, host: "127.0.0.1", ca: certs.cert })

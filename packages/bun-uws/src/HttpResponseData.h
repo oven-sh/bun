@@ -304,7 +304,7 @@ struct HttpResponseData : AsyncSocketData<SSL>, HttpParser {
     uint32_t state = 0;
     /* HttpContextData::idleTimeout, until HttpResponse::setTimeout() overrides it. The next request starts from the context's value again. */
     uint8_t idleTimeout = 0;
-    /* server.timeout() set idleTimeout to more than HttpContextData::idleTimeout allows. HttpResponse::endRaisedTimeoutIfDrained() puts the server's value back. */
+    /* server.timeout() raised idleTimeout above HttpContextData::idleTimeout. A request head resets idleTimeout and leaves this set: the next HttpResponse::endRaisedTimeoutIfDrained() then writes the server's value again. */
     bool idleTimeoutRaised = false;
     uint8_t readPauseReasons = 0;
     /* Cleartext HTTP/2 preface sniffing: bytes of "PRI * HTTP/2.0..." matched

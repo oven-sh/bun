@@ -18,8 +18,6 @@ impl<'bump, R> MozDocumentRule<'bump, R> {
         dest: &mut Printer,
         ctx: Option<&StyleContext<'_, 'bump>>,
     ) -> Result<(), PrintErr> {
-        // #[cfg(feature = "sourcemap")]
-        // dest.add_mapping(self.loc);
         dest.write_str("@-moz-document url-prefix()")?;
         dest.block(|d| {
             d.newline()?;

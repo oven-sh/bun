@@ -15,9 +15,9 @@ use crate::lexer as js_lexer;
 use crate::lower::lower_class::{self, LowerClassContext};
 use crate::p::{LowerUsingDeclarationsContext, P};
 use crate::parser::{
-    FnOnlyDataVisit, FnOrArrowDataVisit, ImportItemForNamespaceMap, PrependTempRefsOpts, Ref,
-    RelocateVarsMode, StmtsKind, StrictModeFeature, StringVoidMap, UsedAs, VisitArgsOpts,
-    VisitDeclOpts, is_eval_or_arguments,
+    ARGUMENTS_STR, FnOnlyDataVisit, FnOrArrowDataVisit, ImportItemForNamespaceMap,
+    PrependTempRefsOpts, Ref, RelocateVarsMode, StmtsKind, StrictModeFeature, StringVoidMap,
+    UsedAs, VisitArgsOpts, VisitDeclOpts, is_eval_or_arguments,
 };
 use bun_alloc::{ArenaVec as BumpVec, ArenaVecExt as _};
 use bun_ast as js_ast;
@@ -1323,9 +1323,15 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                                     Self::record_assignment(&mut p.symbols, hoisted_ref);
                                 }
 
+                                // JavaScriptCore would hoist it over the arguments of a generator or an async function.
+                                let hides_arguments = !p.will_use_renamer()
+                                    && p.load_name_from_ref(name.ref_) == ARGUMENTS_STR;
+
                                 // Only a renamer can give the "let" and the "var" different names.
                                 // Without one the function stays as it is, and the engine hoists it.
-                                if (kind != StmtsKind::SwitchStmt || p.is_control_flow_dead)
+                                if (kind != StmtsKind::SwitchStmt
+                                    || p.is_control_flow_dead
+                                    || hides_arguments)
                                     && (p.will_use_renamer() || hoisted_ref.is_none())
                                 {
                                     break 'list_getter &mut before;

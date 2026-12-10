@@ -241,6 +241,10 @@ pub fn build(request: AotBuildRequest<'_, '_>) -> Result<AotBuild, AotBuildFailu
         Ok(_) | Err(_) => Vec::new(),
     };
     let path_aliases = match &result {
+        // An alias holds paths that its tsconfig.json writes. An executable that hides its sources holds the aliases only with more than one entry point.
+        Ok(compilation) if aot.hides_names() && compilation.summary.entry_points.len() < 2 => {
+            Vec::new()
+        }
         Ok(_) if !aot.runs_in_place => found_beside_engine.path_aliases,
         Ok(_) | Err(_) => Vec::new(),
     };

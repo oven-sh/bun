@@ -294,6 +294,10 @@ test.concurrent(
       "node_modules/both/package.json": `{ "name": "both", "main": "./main.cjs", "module": "./module.mjs" }\n`,
       "node_modules/both/main.cjs": `if (!require("node:worker_threads").isMainThread) postMessage("started");\n`,
       "node_modules/both/module.mjs": `postMessage("started");\n`,
+      // The path of a folder is not asked of the "exports", which lead `import` to another file than "main".
+      "node_modules/split/package.json": `{ "name": "split", "main": "./main.cjs", "exports": { ".": { "import": "./es.mjs", "require": "./main.cjs" } } }\n`,
+      "node_modules/split/main.cjs": `if (!require("node:worker_threads").isMainThread) postMessage("started from main");\n`,
+      "node_modules/split/es.mjs": `export const which = "es";\n`,
       "main.cjs": `${asking}const held = [require("dual"), require("both")][0];
 const [name, starts] = process.argv.slice(2);
 console.log("SAID", held.which, ask(() => require.resolve(name)));
@@ -310,7 +314,11 @@ const said = worker =>
     console.log("SAID", message);
     return worker.terminate();
   });
-if (starts) said(new Worker("dual")).then(() => said(new Worker("./node_modules/both")));
+if (starts)
+  said(new Worker("dual"))
+    .then(() => said(new Worker("./node_modules/both")))
+    .then(() => import("split"))
+    .then(() => said(new Worker("./node_modules/split")));
 `,
     });
     using elsewhere = tempDir("aot-name-of-a-package-worker-runs", {});
@@ -324,7 +332,8 @@ if (starts) said(new Worker("dual")).then(() => said(new Worker("./node_modules/
         "SAID whole node_modules/whole/other.cjs node_modules/whole/index.cjs node_modules/whole/twin.js",
         "SAID node_modules/dual/data.json dual/notes/a.txt MODULE_NOT_FOUND",
         "SAID es",
-        "SAID started\n",
+        "SAID started",
+        "SAID started from main\n",
       ].join("\n"),
       stderr: "",
       exitCode: 0,
@@ -333,12 +342,16 @@ if (starts) said(new Worker("dual")).then(() => said(new Worker("./node_modules/
     const program = executable(String(elsewhere));
     await build(cwd, program, ["main.cjs"]);
     expect(await run([program, "dual", "starts"], cwd)).toEqual(beside("MODULE_NOT_FOUND"));
-    expect(await run([program, "dual"], String(elsewhere))).toEqual({
+    // Where the disk holds none of the packages, every Worker still starts from the executable.
+    expect(await run([program, "dual", "starts"], String(elsewhere))).toEqual({
       stdout: [
         "SAID common node_modules/dual/common.cjs",
         "SAID node_modules/dual/common.cjs MODULE_NOT_FOUND",
         "SAID whole MODULE_NOT_FOUND node_modules/whole/index.cjs MODULE_NOT_FOUND",
-        "SAID MODULE_NOT_FOUND MODULE_NOT_FOUND MODULE_NOT_FOUND\n",
+        "SAID MODULE_NOT_FOUND MODULE_NOT_FOUND MODULE_NOT_FOUND",
+        "SAID es",
+        "SAID started",
+        "SAID started from main\n",
       ].join("\n"),
       stderr: "",
       exitCode: 0,
@@ -436,9 +449,11 @@ for (const name of process.argv.slice(2)) console.log("SAID", name, find(name, i
   },
 );
 
-// An obfuscated executable holds the path of no module that nobody reads. What the build writes down for a name is such a path, and here nobody makes a name.
+// An obfuscated executable holds the path of no module that nobody reads. What the build writes down for a name is such a path, and so is what a tsconfig.json writes for an alias.
+// Here nobody makes a name.
 test.concurrent("an obfuscated executable holds the path of no package whose name nobody makes", async () => {
   using dir = tempDir("aot-name-of-a-package-obfuscated", {
+    "tsconfig.json": `{ "compilerOptions": { "paths": { "quietAlias": ["./node_modules/quietFolder/quietBystander.js"] } } }\n`,
     "main.cjs": `const { quiet } = require("quietFolder");\nconsole.log("SAID", quiet(1));\n`,
     "node_modules/quietFolder/package.json": `{ "name": "quietFolder", "main": "./quietBystander.js" }\n`,
     "node_modules/quietFolder/quietBystander.js": `exports.quiet = n => n + 1;\n`,
@@ -448,7 +463,7 @@ test.concurrent("an obfuscated executable holds the path of no package whose nam
   await build(String(dir), program, ["main.cjs"], [buildFlags.obfuscate]);
   expect(await run([program], String(elsewhere))).toEqual({ stdout: "SAID 2\n", stderr: "", exitCode: 0 });
   const bytes = bytesAndStoredStrings(program);
-  expect(["quietFolder", "quietBystander"].filter(name => bytes.includes(name))).toEqual([]);
+  expect(["quietFolder", "quietBystander", "quietAlias"].filter(name => bytes.includes(name))).toEqual([]);
 });
 
 // The keys of the "exports" of a package are no paths of modules, so an obfuscated executable keeps them where it keeps a name of the package.

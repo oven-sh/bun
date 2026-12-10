@@ -1569,7 +1569,10 @@ impl CompiledProgram {
             if let Some(found) = self.entry_point_from_working_directory(public_root, specifier) {
                 return Some(found.module_path);
             }
-            match self.find_name(&path, how) {
+            // The build wrote down what this path led it to. The name of the package that lies there may lead elsewhere: its `exports` are not asked for a path.
+            let written = self.find_written_name(&path, how.is_require);
+            let written = written.filter(|file| file.is_some());
+            match written.or_else(|| self.find_name(&path, how)) {
                 Some(listed) if !names_directory => listed,
                 _ => self.resolve_module_among(
                     &lookup,
@@ -2578,6 +2581,7 @@ mod tests {
                 };
                 let written = [
                     written(&b"/$bunfs/root/node_modules/both"[..], 1),
+                    written(b"/$bunfs/root/node_modules/closed", 0),
                     written(b"/$bunfs/root/node_modules/driver", 0),
                     written(b"/$bunfs/root/node_modules/started", 0),
                 ];
@@ -2587,8 +2591,14 @@ mod tests {
                     imported: Some(imported),
                     hides_other_paths: false,
                 };
+                // The `exports` of `closed` lead `import` to a file that starts no Worker.
+                let closed = CompiledFurtherPackageName {
+                    hides_other_paths: true,
+                    ..name(b"/$bunfs/root/node_modules/closed", FILES[0], FILES[6])
+                };
                 let names: Box<[CompiledFurtherPackageName]> = Box::new([
                     name(&b"/$bunfs/root/node_modules/both"[..], FILES[4], FILES[3]),
+                    closed,
                     name(b"/$bunfs/root/node_modules/driver", FILES[1], FILES[1]),
                 ]);
                 let program =
@@ -2617,6 +2627,7 @@ mod tests {
                 // The path of the folder of a package is the key of its name.
                 assert_eq!(started(b"./node_modules/driver"), Some(FILES[0]));
                 assert_eq!(started(b"./node_modules/both"), Some(FILES[3]));
+                assert_eq!(started(b"./node_modules/closed"), Some(FILES[0]));
                 let to_entry_point = |name: &[u8], is_require| {
                     program.resolve_package_to_entry_point(ROOT, ROOT, name, is_require, &search)
                 };

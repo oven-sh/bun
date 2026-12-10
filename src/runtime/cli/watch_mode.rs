@@ -55,7 +55,6 @@ enum Event {
 }
 
 /// The program that was started last.
-#[cfg(unix)]
 static PROGRAM: core::sync::atomic::AtomicI32 = core::sync::atomic::AtomicI32::new(0);
 
 struct Forwarder(Sender<Event>);
@@ -404,7 +403,9 @@ fn forward_signals(sender: Sender<Event>, _ignores_inspector_signal: bool) {
     extern "system" fn on_control(kind: w::DWORD) -> w::BOOL {
         match SENDER.get() {
             Some(sender) if kind == w::CTRL_C_EVENT => {
-                let _ = sender.send(Event::Signal(SignalCode::SIGINT, 0));
+                // Only the first is left to the program. The next one ends it.
+                let program = PROGRAM.swap(0, core::sync::atomic::Ordering::Relaxed);
+                let _ = sender.send(Event::Signal(SignalCode::SIGINT, program));
                 w::TRUE
             }
             _ => w::FALSE,
@@ -649,7 +650,6 @@ impl Supervisor {
         let child = bun_spawn::spawn_process_z(&options, &argv, Some(CStrList::new(&environment)))
             .unwrap_or_else(|error| fail(error.name().as_bytes()))
             .unwrap_or_else(|error| fail(error.name()));
-        #[cfg(unix)]
         PROGRAM.store(child.pid, core::sync::atomic::Ordering::Relaxed);
 
         let (run, sender) = (self.run, self.sender.clone());
@@ -926,14 +926,15 @@ impl Supervisor {
     }
 
     #[optimize(size)]
-    fn exit_on(&mut self, signal: SignalCode, _sent_to: i32) -> ! {
+    fn exit_on(&mut self, signal: SignalCode, sent_to: i32) -> ! {
         if let Some(child) = &self.child {
+            // The console sends Ctrl+C to each of its processes. kill() would end the program without running its listeners.
             #[cfg(windows)]
-            let has_it = false;
+            let has_it = child.pid == sent_to;
             // SAFETY: these only ask the kernel. The terminal signals a process group, which the program can have left.
             #[cfg(unix)]
             let has_it =
-                child.pid == _sent_to && unsafe { libc::getpgid(child.pid) == libc::getpgrp() };
+                child.pid == sent_to && unsafe { libc::getpgid(child.pid) == libc::getpgrp() };
             if !has_it {
                 kill(child, signal);
             }

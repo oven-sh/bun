@@ -1,5 +1,6 @@
 import type { Subprocess } from "bun";
 import { spawn } from "bun";
+import { dlopen } from "bun:ffi";
 import { afterEach, describe, expect, it } from "bun:test";
 import { bunEnv, bunExe, isLinux, isMacOS, isWindows, tempDir, tmpdirSync } from "harness";
 import {
@@ -1256,6 +1257,36 @@ describe.concurrent("bun --watch <file> runs the file in a child process", () =>
     expect(output).toContain("ready");
     proc.terminal!.write("\x03");
     expect(await proc.exited).toBe(41);
+  });
+
+  it.skipIf(!isWindows).each([
+    // Nothing shows when the watcher has seen Ctrl+C, so the shutdown takes a while.
+    ["lets the program finish", "setTimeout(() => process.exit(40 + count), 500)", 41],
+    ["ends the program the second time", "pressControlC()", 1],
+  ])("Ctrl+C on a console %s", async (_, onSignal, exitCode) => {
+    // A CI agent starts tests with Ctrl+C ignored, which children inherit.
+    const { symbols } = dlopen("kernel32.dll", { SetConsoleCtrlHandler: { args: ["ptr", "i32"], returns: "i32" } });
+    expect(symbols.SetConsoleCtrlHandler(null, 0)).not.toBe(0);
+    using dir = tempDir("watch-console-control-c", {
+      "main.js": `
+        const signature = { GenerateConsoleCtrlEvent: { args: ["u32", "u32"], returns: "i32" } };
+        const { symbols } = require("bun:ffi").dlopen("kernel32.dll", signature);
+        const pressControlC = () => symbols.GenerateConsoleCtrlEvent(0, 0);
+        let count = 0;
+        process.on("SIGINT", () => ++count === 1 && ${onSignal});
+        setInterval(() => {}, 1e6);
+        pressControlC();
+      `,
+    });
+    await using proc = spawn({
+      cmd: [bunExe(), "--watch", "main.js"],
+      cwd: String(dir),
+      env: bunEnv,
+      terminal: { data() {} },
+    });
+    const exited = await proc.exited;
+    proc.terminal?.close();
+    expect(exited).toBe(exitCode);
   });
 
   it.skipIf(!isLinux)("the program does not outlive a killed watcher", async () => {

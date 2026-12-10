@@ -1260,10 +1260,10 @@ describe.concurrent("bun --watch <file> runs the file in a child process", () =>
   });
 
   it.skipIf(!isWindows).each([
-    // Nothing shows when the watcher has seen Ctrl+C, so the shutdown takes a while.
-    ["lets the program finish", "setTimeout(() => process.exit(40 + count), 500)", 41],
-    ["ends the program the second time", "pressControlC()", 1],
-  ])("Ctrl+C on a console %s", async (_, onSignal, exitCode) => {
+    ["lets the program finish", "process.exit(40 + count)", [41]],
+    // The watcher ends it with 1, unless the manager above the watcher exits with STATUS_CONTROL_C_EXIT first.
+    ["ends the program the second time", "pressControlC()", [1, 0x3a]],
+  ])("Ctrl+C on a console %s", async (_, lastStep, exitCodes) => {
     // A CI agent starts tests with Ctrl+C ignored, which children inherit.
     const { symbols } = dlopen("kernel32.dll", { SetConsoleCtrlHandler: { args: ["ptr", "i32"], returns: "i32" } });
     expect(symbols.SetConsoleCtrlHandler(null, 0)).not.toBe(0);
@@ -1273,7 +1273,11 @@ describe.concurrent("bun --watch <file> runs the file in a child process", () =>
         const { symbols } = require("bun:ffi").dlopen("kernel32.dll", signature);
         const pressControlC = () => symbols.GenerateConsoleCtrlEvent(0, 0);
         let count = 0;
-        process.on("SIGINT", () => ++count === 1 && ${onSignal});
+        // Nothing shows when the other processes have seen Ctrl+C, so the shutdown takes a while.
+        process.on("SIGINT", () => ++count === 1 && setTimeout(() => {
+          require("node:fs").writeFileSync("survived.txt", "");
+          ${lastStep};
+        }, 500));
         setInterval(() => {}, 1e6);
         pressControlC();
       `,
@@ -1286,7 +1290,8 @@ describe.concurrent("bun --watch <file> runs the file in a child process", () =>
     });
     const exited = await proc.exited;
     proc.terminal?.close();
-    expect(exited).toBe(exitCode);
+    expect(await Bun.file(join(String(dir), "survived.txt")).exists()).toBe(true);
+    expect(exitCodes).toContain(exited);
   });
 
   it.skipIf(!isLinux)("the program does not outlive a killed watcher", async () => {

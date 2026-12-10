@@ -1534,12 +1534,17 @@ describe.skipIf(!compiler || !archiver)("what another compiler has made", () => 
         typedef __int128 wide __attribute__((vector_size(16)));
         struct empty {};
         #endif
+        #if defined __aarch64__ && defined __linux__ && defined __clang__
+        typedef int given __attribute__((vector_size(16))); /* comes back where GCC returns the other */
+        #else
+        typedef wide given;
+        #endif
         WIDE int take(wide, int);
-        WIDE wide give(int);
+        WIDE given give(int);
         int last(int, int, int, int, int, int, struct empty, int);
         #ifdef MADE
         WIDE int take(wide a, int b) { return a[0] + b; }
-        WIDE wide give(int a) { return (wide){ a }; }
+        WIDE given give(int a) { return (given){ a }; }
         int last(int a, int b, int c, int d, int e, int f, struct empty g, int h) { return h; }
         #else
         WIDE static int both(void) { return take((wide){ 1 }, 2) * 10 + give(4)[0]; }

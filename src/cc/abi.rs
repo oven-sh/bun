@@ -395,7 +395,9 @@ impl Tu {
             _ if t.fl & TF_ATOMIC != 0 && self.convention != Aapcs => return None,
             KFLOAT..=KLDOUBLE | KSOFT => return Some((t.mt, 1)),
             KVECTOR if matches!(t.mt, F64 | V128) => return Some((t.mt | IS_VECTOR, 1)),
-            KVECTOR if t.size == 16 => return Some((V128 | IS_VECTOR, 1)),
+            KVECTOR if t.size == 16 && self.convention == Aapcs => {
+                return Some((V128 | IS_VECTOR, 1));
+            }
             KCOMPLEX => (mt, count) = (self.floats_in(t.base, steps)?.0, 2),
             KARRAY if t.len > 0 => {
                 (mt, count) = self.floats_in(t.base, steps)?;
@@ -448,6 +450,7 @@ impl Tu {
                 Some((mt, count @ 1..)) => {
                     ABI_FLOATS | ((mt & !IS_VECTOR) - F32) << 2 | (count as u8 - 1)
                 }
+                _ if t.kind == KVECTOR && t.size == 16 => ABI_FLOATS | (V128 - F32) << 2,
                 _ if t.size == 0 => CL_NONE,
                 _ if self.convention != Aapcs && self.is_empty(ty, &mut Steps::new()) => CL_NONE,
                 _ if t.size > 16 => ABI_MEM,
@@ -505,6 +508,11 @@ impl Tu {
         if self.convention == SystemV && t.kind == KCOMPLEX && self.t(t.base).mt == F80 {
             self.f.flags |= FN_NO_TIER;
             return ABI_X87_TWICE;
+        } else if t.kind == KVECTOR
+            && t.size == 16
+            && !matches!(self.convention, SystemV | WindowsX64 | Aapcs)
+        {
+            return CL_INT | CL_INT << 2;
         }
         self.classify(ty)
     }

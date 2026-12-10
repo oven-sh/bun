@@ -534,7 +534,7 @@ describe("Bun.Image", () => {
   // XYB) as sRGB and visibly shifts the colours. Bun's contract here is:
   // source-format re-encode preserves the profile; format conversion
   // preserves it when the target container supports ICC (JPEG APP2, PNG
-  // iCCP, WebP ICCP).
+  // iCCP, WebP ICCP, GIF application extension for RGB profiles).
   describe("ICC profile", () => {
     // Splice an iCCP chunk carrying `profile` into a valid PNG. The PNG spec
     // requires iCCP before the first IDAT; put it right after IHDR. Chunk
@@ -635,6 +635,30 @@ describe("Bun.Image", () => {
       const got = extractPngIccp(out);
       expect(got).not.toBeNull();
       expect(Array.from(got!)).toEqual(Array.from(fakeProfile));
+    });
+
+    test("GIF output embeds an RGB ICC profile across data sub-blocks", async () => {
+      const profile = Buffer.from(fakeProfile);
+      profile.writeUInt32BE(profile.length, 0);
+      profile.write("RGB ", 16);
+      profile.write("acsp", 36);
+      const gif = Buffer.from(await new Bun.Image(pngWithIccp(cornersPng, profile)).gif().bytes());
+      expect(gif.toString("ascii", 0, 6)).toBe("GIF89a");
+      const offset = 13 + 3 * (2 << (gif[10] & 7));
+      const expected = Buffer.concat([
+        Buffer.from("\x21\xff\x0bICCRGBG1012", "latin1"),
+        Buffer.from([255]),
+        profile.subarray(0, 255),
+        Buffer.from([profile.length - 255]),
+        profile.subarray(255),
+        Buffer.from([0]),
+      ]);
+      expect(gif.subarray(offset, offset + expected.length)).toEqual(expected);
+
+      profile.write("GRAY", 16);
+      const gray = Buffer.from(await new Bun.Image(pngWithIccp(cornersPng, profile)).gif().bytes());
+      expect(gray.toString("ascii", 0, 6)).toBe("GIF87a");
+      expect(gray[offset]).toBe(0x2c); // Image descriptor, immediately after the palette.
     });
 
     test("PNG iCCP survives resize + re-encode — geometry doesn't drop profile", async () => {
@@ -1441,7 +1465,109 @@ test("a subclass inherits Bun.Image.backend", () => {
   expect(Subclass.backend).toBe(Bun.Image.backend);
 });
 
-describe("decode-only formats (BMP / TIFF / GIF)", () => {
+describe("GIF output", () => {
+  test("rotates a PNG and rounds alpha to binary transparency", async () => {
+    const colors: [number, number, number, number][] = [
+      [255, 0, 0, 255],
+      [0, 255, 0, 128],
+      [255, 0, 0, 127],
+      [0, 0, 255, 0],
+    ];
+    const img = new Bun.Image(makePng(4, 1, x => colors[x])).rotate(90);
+    expect(img.gif()).toBe(img);
+    const gif = await img.bytes();
+    expect(await new Bun.Image(gif).metadata()).toEqual({ width: 1, height: 4, format: "gif" });
+    const { data } = decodePngRaw(await new Bun.Image(gif).png().bytes());
+    expect([...data]).toEqual([255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 0, 0, 0, 0, 0, 0]);
+  });
+
+  test("uses image/gif for blobs, data URLs, and HTTP bodies", async () => {
+    const img = new Bun.Image(cornersPng).gif();
+    const gif = await img.bytes();
+    const blob = await img.blob();
+    expect(blob.type).toBe("image/gif");
+    expect(await blob.bytes()).toEqual(gif);
+    expect(await img.dataurl()).toBe(`data:image/gif;base64,${Buffer.from(gif).toString("base64")}`);
+    const request = new Request("http://x/", { method: "POST", body: img });
+    const response = new Response(img);
+    for (const body of [request, response]) {
+      expect(body.headers.get("content-type")).toBe("image/gif");
+      expect(await body.bytes()).toEqual(gif);
+    }
+  });
+
+  test("requires explicit selection for GIF output when writing a path", async () => {
+    using dir = tempDir("image-write-gif", {});
+    const implicit = join(String(dir), "implicit.gif");
+    const explicit = join(String(dir), "explicit.gif");
+    await new Bun.Image(cornersPng).write(implicit);
+    expect(await Bun.file(implicit).image().metadata()).toEqual({ width: 4, height: 3, format: "png" });
+
+    const written = await new Bun.Image(cornersPng).gif().write(explicit);
+    const file = Bun.file(explicit);
+    expect((await file.bytes()).length).toBe(written);
+    expect(await file.image().metadata()).toEqual({ width: 4, height: 3, format: "gif" });
+    const reencoded = await file.image().bytes();
+    expect(await new Bun.Image(reencoded).metadata()).toEqual({ width: 4, height: 3, format: "png" });
+  });
+
+  test("compresses an exact 256-color palette across LZW dictionary resets", async () => {
+    const width = 128;
+    const height = 128;
+    const expected = Buffer.alloc(width * height * 4);
+    let seed = 1;
+    const png = makePng(width, height, (x, y) => {
+      seed = (Math.imul(seed, 1103515245) + 12345) >>> 0;
+      const v = seed >>> 24;
+      const pixel: [number, number, number, number] = [v, v ^ 123, 255 - v, 255];
+      expected.set(pixel, (y * width + x) * 4);
+      return pixel;
+    });
+    const gif = await new Bun.Image(png).gif().bytes();
+    const { data } = decodePngRaw(await new Bun.Image(gif).png().bytes());
+    expect(Buffer.from(data)).toEqual(expected);
+  });
+
+  test("widens the LZW end code after the final pixel code fills a width", async () => {
+    const indices = [0, 0, 1, 0, 2, 0, 3, 1, 1, 2, 1];
+    const png = makePng(indices.length, 1, x => [indices[x] * 70, 0, 20, 255]);
+    const gif = await new Bun.Image(png).gif().bytes();
+    const imageData = 13 + 3 * (2 << (gif[10] & 7)) + 10;
+    // The final data code fills the 4-bit range at bit 44. A 5-bit end code
+    // needs a seventh byte. A pixel round-trip would also accept six bytes.
+    expect([...gif.subarray(imageData)]).toEqual([2, 7, 0x04, 0x02, 0x02, 0x13, 0x21, 0x51, 0x00, 0x00, 0x3b]);
+  });
+
+  test.each([255, 256])("reserves transparency alongside %i opaque source colors", async opaque => {
+    const png = makePng(opaque + 1, 1, x => [x & 255, 24, 80, x === opaque ? 0 : 255]);
+    const gif = await new Bun.Image(png).gif().bytes();
+    const { data } = decodePngRaw(await new Bun.Image(gif).png().bytes());
+    const reds = new Set<number>();
+    for (let x = 0; x < opaque; x++) {
+      const [r, g, b, a] = rgbaAt(data, opaque + 1, x, 0);
+      expect([g, b, a]).toEqual([24, 80, 255]);
+      expect(Math.abs(r - x)).toBeLessThanOrEqual(opaque - 255);
+      reds.add(r);
+    }
+    expect(reds.size).toBe(255);
+    expect(rgbaAt(data, opaque + 1, opaque, 0)).toEqual([0, 0, 0, 0]);
+  });
+
+  test("encodes a fully transparent image", async () => {
+    const png = makePng(2, 1, x => [200, x * 100, 30, 0]);
+    const gif = await new Bun.Image(png).gif().bytes();
+    expect(decodePngRaw(await new Bun.Image(gif).png().bytes()).data).toEqual(new Uint8Array(8));
+  });
+
+  test.each(["width", "height"] as const)("checks the 16-bit %s limit", async axis => {
+    const png = (n: number) => makePng(axis === "width" ? n : 1, axis === "height" ? n : 1, () => [1, 2, 3, 255]);
+    const gif = await new Bun.Image(png(65535)).gif().bytes();
+    expect((await new Bun.Image(gif).metadata())[axis]).toBe(65535);
+    await expect(new Bun.Image(png(65536)).gif().bytes()).rejects.toMatchObject({ code: "ERR_IMAGE_ENCODE_FAILED" });
+  });
+});
+
+describe("BMP / TIFF / GIF decoding", () => {
   // Several tests here flip the process-global backend; restore after the
   // describe so leaks can't reach the suites below regardless of throw paths.
   const originalBackend = Bun.Image.backend;

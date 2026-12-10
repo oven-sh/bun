@@ -10215,10 +10215,9 @@ declare module "bun" {
       | "ERR_INVALID_STATE";
 
     /**
-     * `bmp`/`tiff`/`gif` are decode-only — `metadata().format` may report them
-     * but there are no `.bmp()`/`.tiff()`/`.gif()` encoder methods. `tiff`
-     * decode rejects with `error.code === "ERR_IMAGE_FORMAT_UNSUPPORTED"` on Linux; `gif` decodes the first
-     * frame everywhere.
+     * BMP and TIFF support decoding only. TIFF decode rejects with
+     * `error.code === "ERR_IMAGE_FORMAT_UNSUPPORTED"` on Linux. GIF decodes
+     * the first frame everywhere.
      */
     type Format = "jpeg" | "png" | "webp" | "heic" | "avif" | "bmp" | "tiff" | "gif";
     type Filter =
@@ -10394,6 +10393,12 @@ declare module "bun" {
     /** Set output format to WebP. */
     webp(options?: { quality?: number; lossless?: boolean }): this;
     /**
+     * Set output to a single-frame GIF with up to 256 palette entries.
+     * Alpha values below 128 share one transparent entry. Other pixels become opaque.
+     * Each dimension can be at most 65,535 pixels.
+     */
+    gif(): this;
+    /**
      * Set output format to HEIC. macOS / Windows-with-HEIF-Extension only —
      * the terminal rejects with `error.code === "ERR_IMAGE_FORMAT_UNSUPPORTED"`
      * elsewhere.
@@ -10408,7 +10413,8 @@ declare module "bun" {
 
     /**
      * Run the pipeline and return the encoded bytes. If no format setter was
-     * called, re-encodes in the source format.
+     * called, re-encodes in the source format, with PNG output for BMP, TIFF,
+     * and GIF sources.
      */
     bytes(): Promise<Uint8Array>;
     /** Like {@link bytes} but as a Node `Buffer`. */
@@ -10421,9 +10427,10 @@ declare module "bun" {
      * Resolves to the number of bytes written.
      *
      * If no format method was chained and `dest` is a path string, the format
-     * is inferred from its extension when it's one Bun can encode
-     * (`.jpg`/`.png`/`.webp`/`.heic`/`.avif`); otherwise the source format is
-     * reused.
+     * is inferred for `.jpg`, `.jpeg`, `.png`, `.webp`, `.heic`, `.heif`, and
+     * `.avif` paths.
+     * Other extensions use the same default as {@link bytes}. To write GIF
+     * output, call `gif().write(dest)`.
      */
     write(dest: BunFile | S3File | Bun.PathLike | number): Promise<number>;
     /**

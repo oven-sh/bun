@@ -196,8 +196,8 @@ pub(crate) struct Pipeline {
     pub(crate) flop: bool,  // horizontal
     pub(crate) resize: Option<Resize>,
     pub(crate) modulate: Option<Modulate>,
-    /// Output settings from `.jpeg()/.png()/.webp()`. `None` ⇒ re-encode in
-    /// source format.
+    /// Settings from an explicit output format method. `None` uses the
+    /// source-format default.
     pub(crate) output: Option<codecs::EncodeOptions>,
 }
 
@@ -600,6 +600,14 @@ impl Image {
         options: JsLocal<'a>,
     ) -> JsResult<JsWrapper<'a, Self>> {
         self.set_format(this_value, cx, options, codecs::Format::Webp)
+    }
+    pub(crate) fn gif<'a>(&self, this_value: JsWrapper<'a, Self>) -> JsWrapper<'a, Self> {
+        self.update_pipeline(|p| {
+            let enc = p.output.get_or_insert_with(Default::default);
+            enc.format = codecs::Format::Gif;
+            enc.max_bytes = None;
+        });
+        this_value
     }
     pub(crate) fn heic<'a>(
         &self,
@@ -1054,8 +1062,8 @@ impl Image {
             let utf8 = str.to_utf8();
             if let Some(f) = codecs::Format::from_extension(utf8.slice()) {
                 match f {
-                    // Only infer formats we can ENCODE; decode-only extensions
-                    // (.bmp/.tiff/.gif) fall through to the source-format default.
+                    // GIF output is opt-in via `.gif()`. A `.gif` suffix has
+                    // historically used the source-format default.
                     codecs::Format::Jpeg
                     | codecs::Format::Png
                     | codecs::Format::Webp
@@ -1656,11 +1664,8 @@ impl PipelineTask {
             return;
         }
 
-        // No format method chained ⇒ re-encode in the source format. For
-        // decode-only sources (bmp/tiff/gif) that would dead-end in the
-        // "HEIC/AVIF require macOS or Windows" message, which is wrong twice
-        // over. Emit PNG instead — it's the lossless, everywhere-supported
-        // default Sharp uses for the same case.
+        // Keep the PNG default for BMP, TIFF and GIF. GIF's palette reduction
+        // is opt-in, so existing callers still get lossless PNG output.
         let Kind::Encode(enc_opt) = &self.kind else {
             unreachable!()
         };
@@ -1677,7 +1682,7 @@ impl PipelineTask {
         // The pipeline doesn't colour-convert the RGBA, so dropping
         // the profile reinterprets a non-sRGB source (Display-P3, Adobe RGB,
         // Jpegli XYB) as sRGB and visibly shifts the colours — see #30197.
-        // JPEG/PNG/WebP embed it; HEIC/AVIF via the system backend do not.
+        // JPEG, PNG, WebP and GIF can embed it.
         let out = match codecs::encode(
             &decoded.rgba,
             decoded.width,

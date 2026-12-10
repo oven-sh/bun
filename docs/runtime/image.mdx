@@ -3,7 +3,7 @@ title: Image
 description: Decode, transform, and encode images with a fast native pipeline
 ---
 
-`Bun.Image` is a chainable image pipeline for decoding, resizing, rotating, and re-encoding JPEG, PNG, WebP, HEIC, and AVIF. It is built on Bun's own JPEG, PNG and WebP codecs and SIMD geometry kernels, with zero npm dependencies and no native addon build step.
+`Bun.Image` is a chainable image pipeline for decoding, resizing, rotating, and re-encoding JPEG, PNG, WebP, GIF, HEIC, and AVIF. It uses Bun's built-in codecs and SIMD geometry kernels, with zero npm dependencies and no native addon build step.
 
 ```ts
 await Bun.file("photo.jpg").image().resize(400, 400, { fit: "inside" }).webp({ quality: 80 }).write("thumb.webp");
@@ -111,7 +111,7 @@ img.modulate({
 
 ## Output formats
 
-Calling a format method sets the encode target; without one, Bun reuses the source format.
+Calling a format method sets the output format. For output without a format method, Bun uses the source format by default and uses PNG for BMP, TIFF, and GIF sources.
 
 ```ts
 img.jpeg({ quality: 85 }); // 1–100, default 80. With maxBytes, the highest quality to use
@@ -120,6 +120,7 @@ img.png({ compressionLevel: 6 }); // zlib level 0–9
 img.png({ palette: true, colors: 64, dither: true }); // indexed PNG
 img.webp({ quality: 80 });
 img.webp({ lossless: true });
+img.gif();
 img.heic({ quality: 80 }); // macOS / Windows only
 img.avif({ quality: 60 }); // macOS / Windows only
 ```
@@ -127,6 +128,8 @@ img.avif({ quality: 60 }); // macOS / Windows only
 With `maxBytes`, `jpeg()` tries `quality` first and then up to five lower qualities, decoding the source once. If none of them fits, you get the smallest, which is over `maxBytes`, so check the size if the limit is a hard one.
 
 `palette: true` quantizes to a ≤256-color palette and emits an indexed (color-type 3) PNG, optionally with Floyd–Steinberg `dither`. The indexed PNG is typically 3–5× smaller than truecolor for screenshots and UI assets.
+
+`.gif()` encodes one frame with up to 256 palette entries. Alpha values below 128 become transparent and use one palette entry. All other pixels become opaque. Each dimension can be at most 65,535 pixels.
 
 ## Terminals
 
@@ -142,7 +145,9 @@ await img.write("out.webp"); // number (bytes written)
 await img.write(Bun.s3.file("bucket/out.webp"));
 ```
 
-`.write()` accepts the same destinations as `Bun.write` — a path string, `Bun.file()`, `Bun.s3.file()`, or an fd. If you didn't chain a format method and the destination is a path string, the extension picks one (`.jpg`/`.png`/`.webp`/`.heic`/`.avif`).
+`.write()` accepts the same destinations as `Bun.write` — a path string, `Bun.file()`, `Bun.s3.file()`, or an fd. If you don't chain a format method, Bun infers the output format from `.jpg`, `.jpeg`, `.png`, `.webp`, `.heic`, `.heif`, and `.avif` paths.
+
+To write GIF output, chain `.gif().write("out.gif")`.
 
 ## Placeholders
 
@@ -199,6 +204,7 @@ For a passive "image in clipboard, press ⌘V" hint, poll `clipboardChangeCount(
 | ---------------------- | --------------------------------- | ------------------- | ------------ |
 | JPEG / PNG / WebP      | built-in                          | same                | same         |
 | BMP / GIF (decode)     | built-in                          | ImageIO             | WIC          |
+| GIF (encode)           | built-in                          | same                | same         |
 | TIFF (decode)          | ❌                                | ImageIO             | WIC          |
 | Resize / rotate / flip | Highway SIMD                      | Accelerate vImage ³ | Highway SIMD |
 | HEIC / AVIF            | ❌ `ERR_IMAGE_FORMAT_UNSUPPORTED` | ImageIO ²           | WIC ¹        |

@@ -399,7 +399,9 @@ impl Driver<'_> {
     #[inline(never)]
     fn pin(&self, input: &mut ArrayBuffer, pinned: &mut Option<PinnedArrayBuffer>) -> JsResult<()> {
         let global = self.global;
-        let value = if !input.is_detached() && (input.has_racy_bytes() || input.can_be_freed_while_pinned()) {
+        let value = if !input.is_detached()
+            && (input.has_racy_bytes() || input.can_be_freed_while_pinned())
+        {
             ArrayBuffer::create_buffer(global, input.slice())?
         } else {
             input.value

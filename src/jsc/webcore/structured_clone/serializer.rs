@@ -21,8 +21,8 @@ use crate::crypto_key::KeyType;
 use crate::js_array::Elements;
 use crate::js_final_object::{InlineSlots, Listing, OwnProperty, Structure};
 use crate::js_map::JSMapOrSetIterator;
-use crate::js_threads::Locker;
 use crate::js_object::SparseIndices;
+use crate::js_threads::Locker;
 use crate::webcore::DOMException;
 use crate::webcore_types::serializable;
 use crate::{

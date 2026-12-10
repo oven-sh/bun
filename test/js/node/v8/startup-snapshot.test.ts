@@ -383,7 +383,10 @@ describe.each([undefined, "node"])("startup snapshot (argv0: %p)", argv0 => {
         `return [before, types()]`,
       ),
     });
-    expect((await build(String(dir))).exitCode).toBe(0);
+    expect(await build(String(dir))).toMatchObject({
+      stderr: expect.not.stringContaining("Cannot create the startup snapshot"),
+      exitCode: 0,
+    });
     expect(await start(String(dir))).toMatchObject({ stdout: '[["resource","mark"],["mark"]]', exitCode: 0 });
   });
 

@@ -95,6 +95,10 @@ bitflags::bitflags! {
     }
 }
 
+// `onceFlag`, `weakFlag` and `prependFlag` of StartupSnapshotFormat.h.
+const _: () = assert!(Flags::ONCE.bits() == 4 && Flags::WEAK.bits() == 32);
+const _: () = assert!(Flags::all().bits() & 128 == 0);
+
 struct Listener {
     /// The address of the callback. That of a `WEAK` one can be another object's until `remove_collected`.
     callback: NonZeroUsize,

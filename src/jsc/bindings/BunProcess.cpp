@@ -5649,6 +5649,15 @@ void Process::emitOnNextTick(Zig::GlobalObject* globalObject, ASCIILiteral event
     queueNextTick(globalObject, function, args);
 }
 
+void Process::emitEvent(Zig::GlobalObject* globalObject, const MarkedArgumentBuffer& args)
+{
+    auto* function = m_emitHelperFunction.getInitializedOnMainThread(this);
+    WTF::NakedPtr<JSC::Exception> exception;
+    JSC::call(globalObject, function, JSC::getCallData(function), this, args, exception);
+    if (exception) [[unlikely]]
+        Bun__reportUnhandledError(globalObject, JSValue::encode(exception.get()));
+}
+
 extern "C" void Bun__Process__queueNextTick1(GlobalObject* globalObject, EncodedJSValue func, EncodedJSValue arg1)
 {
     auto process = globalObject->processObject();
@@ -6143,11 +6152,12 @@ extern "C" void Process__emitMessageEvent(Zig::GlobalObject* global, EncodedJSVa
     JSValue message = JSValue::decode(value);
     auto ident = isInternalIpcMessage(vm, message) ? WebCore::builtinNames(vm).internalMessagePublicName() : vm.propertyNames->message;
 
-    if (process->wrapped().hasEventListeners(ident)) {
+    if (ident == names.internalMessagePublicName() || process->wrapped().hasEventListeners(ident)) {
         JSC::MarkedArgumentBuffer args;
+        args.append(jsString(vm, ident.string()));
         args.append(message);
         args.append(JSValue::decode(handle));
-        process->wrapped().emit(ident, args);
+        process->emitEvent(global, args);
     }
 }
 
@@ -6157,11 +6167,9 @@ extern "C" void Process__emitDisconnectEvent(Zig::GlobalObject* global)
     if (process->holdDisconnect())
         return;
     auto& vm = JSC::getVM(global);
-    auto ident = Identifier::fromString(vm, "disconnect"_s);
-    if (process->wrapped().hasEventListeners(ident)) {
-        JSC::MarkedArgumentBuffer args;
-        process->wrapped().emit(ident, args);
-    }
+    JSC::MarkedArgumentBuffer args;
+    args.append(jsString(vm, String("disconnect"_s)));
+    process->emitEvent(global, args);
 }
 
 void Process::openChannelOfClusterWorker(Zig::GlobalObject* global)

@@ -1,6 +1,6 @@
 // Runs alone: it judges by the processor time of loops that take milliseconds.
 import { expect } from "bun:test";
-import { bunEnv, bunExe, tempDir } from "harness";
+import { bunEnv, bunExe, isWindows, tempDir } from "harness";
 import { join } from "node:path";
 import { run } from "./harness/run";
 import { test } from "./measures";
@@ -9,6 +9,10 @@ import { test } from "./measures";
 // so a walk over all of them at each step costs about four times as much a step.
 const factor = 4;
 const runs = 5;
+// Windows counts processor time in steps of 15.6 ms.
+const microseconds = isWindows
+  ? "performance.now() * 1000"
+  : "(({ user, system }) => user + system)(process.cpuUsage())";
 
 const programs: Record<string, { size: number; files: (size: number) => Record<string, string> }> = {
   // require() inside a load asks whether the graph it loads leads back to a CommonJS file that runs.
@@ -19,7 +23,7 @@ const programs: Record<string, { size: number; files: (size: number) => Record<s
       const files: Record<string, string> = {
         "entry.cjs": `console.log(require("./outer.mjs").line);\n`,
         "outer.mjs": `import requires from "./requires.cjs";\nexport const line = requires.line;\n`,
-        "requires.cjs": `let sum = 0;\nconst before = process.cpuUsage();\n${numbers.map(k => `sum += require("./root${k}.mjs").v;\n`).join("")}const spent = process.cpuUsage(before);\nexports.line = sum + " " + (spent.user + spent.system);\n`,
+        "requires.cjs": `let sum = 0;\nconst before = ${microseconds};\n${numbers.map(k => `sum += require("./root${k}.mjs").v;\n`).join("")}exports.line = sum + " " + (${microseconds} - before);\n`,
         "wide.mjs": `${numbers.map(k => `import "./leaf${k}.mjs";\n`).join("")}export const one = 1;\n`,
       };
       for (const k of numbers) {
@@ -46,10 +50,9 @@ function all(k) {
   switch (k) {
 ${cases.join("")}  }
 }
-const before = process.cpuUsage();
+const before = ${microseconds};
 for (let k = 0; k < ${size}; k++) all(${site});
-const spent = process.cpuUsage(before);
-console.log(caught + " " + (spent.user + spent.system));
+console.log(caught + " " + (${microseconds} - before));
 `,
   };
 }

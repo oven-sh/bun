@@ -653,6 +653,7 @@ static const struct timespec *us_internal_clamp_timeout(struct us_loop_t *loop, 
 
 extern void Bun__JSC_onBeforeWait(void * _Nonnull jsc_vm, int * _Nonnull released_heap_access);
 extern void Bun__JSC_acquireHeapAccessAfterWait(void * _Nonnull jsc_vm);
+extern _Bool Bun__JSThreads__areEnabled(void);
 
 void us_loop_run_bun_tick(struct us_loop_t *loop, const struct timespec* timeout, uint64_t now_ns) {
     if (!us_internal_loop_has_polls(loop))
@@ -677,12 +678,14 @@ void us_loop_run_bun_tick(struct us_loop_t *loop, const struct timespec* timeout
     timeout = us_internal_clamp_timeout(loop, timeout, &sweep_ts);
 
     const unsigned int had_wakeups = __atomic_exchange_n(&loop->pending_wakeups, 0, __ATOMIC_ACQUIRE);
-    int will_idle_inside_event_loop = had_wakeups == 0 && (!timeout || (timeout->tv_nsec != 0 || timeout->tv_sec != 0));
+    const int may_block = !timeout || timeout->tv_nsec != 0 || timeout->tv_sec != 0;
+    int will_idle_inside_event_loop = had_wakeups == 0 && may_block;
     /* `now_ns` is the reading the JS side took to pick `timeout`
      * (timer::All::get_timeout), reused here to rate-limit the idle sweep; 0
      * if it had none to share. */
     int released_heap_access = 0;
-    if (will_idle_inside_event_loop && loop->data.jsc_vm)
+    /* `had_wakeups` also counts the wakeup that ended the last wait, so this one can still block. */
+    if (loop->data.jsc_vm && (will_idle_inside_event_loop || (may_block && Bun__JSThreads__areEnabled())))
         Bun__JSC_onBeforeWait(loop->data.jsc_vm, &released_heap_access);
 
     /* Must come after everything that can change a poll. */

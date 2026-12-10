@@ -3325,17 +3325,20 @@ JSC_DEFINE_HOST_FUNCTION(Process_functionWriteToStandardSink, (JSC::JSGlobalObje
     RELEASE_AND_RETURN(scope, JSValue::encode(callMethod(globalObject, sink, "write"_s, args)));
 }
 
+extern "C" void Bun__ConsoleObject__lockStream(bool isStderr);
+extern "C" void Bun__ConsoleObject__unlockStream(bool isStderr);
+
 static int writeToSharedStandardDescriptor(int fd, std::span<const char> bytes)
 {
     // Another thread may detach the buffer while this one waits.
     Vector<char, 512> copy;
     if (!copy.tryAppend(bytes))
         return ENOMEM;
-    static Lock outputLock;
-    static Lock errorLock;
     JSC::BlockingScope blocking;
-    Locker locker { fd == 1 ? outputLock : errorLock };
-    return writeToStandardDescriptor(fd, copy.span());
+    Bun__ConsoleObject__lockStream(fd == 2);
+    int error = writeToStandardDescriptor(fd, copy.span());
+    Bun__ConsoleObject__unlockStream(fd == 2);
+    return error;
 }
 
 // write(data) of a stream for which no sink could be opened, or which threads share. It takes what write() of a sink takes and answers as that does: a number, or a promise that is rejected.

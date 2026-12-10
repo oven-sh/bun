@@ -274,6 +274,17 @@ impl Drop for ConsoleStreamLock {
     }
 }
 
+/// Keeps the messages of other threads out of a write to `process.stdout` or `process.stderr`.
+#[unsafe(no_mangle)]
+pub(crate) extern "C" fn Bun__ConsoleObject__lockStream(use_stderr: bool) {
+    let _ = ManuallyDrop::new(ConsoleStreamLock::acquire(use_stderr));
+}
+
+#[unsafe(no_mangle)]
+pub(crate) extern "C" fn Bun__ConsoleObject__unlockStream(use_stderr: bool) {
+    drop(ConsoleStreamLock { use_stderr });
+}
+
 /// RAII flush of a borrowed `bun_io::Write` at scope exit when `enabled`.
 ///
 /// Owns the `&mut dyn Write` for its lifetime; the body of the scope must

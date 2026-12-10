@@ -133,7 +133,7 @@ const { jobs } = Bun.YAML.parse(readFileSync(join(repoRoot, ".github", "workflow
 
 test("release.yml notifies Sentry of a release whose debug info is uploaded, and not of the daily canary", () => {
   const job = jobs["notify-sentry"];
-  const condition = job.if.slice("${{".length, -"}}".length).replace(".use-sentry", "['use-sentry']");
+  const condition = job.if.slice("${{".length, -"}}".length).replace(/\.(use-\w+)/g, "['$1']");
   const evaluate = new Function("cancelled", "github", "needs", `return ${condition}`);
   const runs = (event_name: string, result: string, inputs = {}) =>
     evaluate(() => false, { event_name, event: { inputs } }, { [job.needs]: { result } });
@@ -146,6 +146,7 @@ test("release.yml notifies Sentry of a release whose debug info is uploaded, and
     onlySentry: runs("workflow_dispatch", "skipped", { "use-s3": "false", "use-sentry": "true" }),
     both: runs("workflow_dispatch", "success", { "use-s3": "true", "use-sentry": "true" }),
     bothFailedUpload: runs("workflow_dispatch", "failure", { "use-s3": "true", "use-sentry": "true" }),
+    bothFailedSign: runs("workflow_dispatch", "skipped", { "use-s3": "true", "use-sentry": "true" }),
     fork: runs("release", "skipped"),
   }).toEqual({
     release: true,
@@ -155,6 +156,7 @@ test("release.yml notifies Sentry of a release whose debug info is uploaded, and
     onlySentry: true,
     both: true,
     bothFailedUpload: false,
+    bothFailedSign: false,
     fork: false,
   });
   // Without a status function, GitHub skips a job whose `needs` was skipped.

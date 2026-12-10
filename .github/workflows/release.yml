@@ -364,7 +364,7 @@ jobs:
     runs-on: ubuntu-latest
     environment: release
     needs: s3
-    if: ${{ !cancelled() && ((github.event_name == 'release' && needs.s3.result == 'success') || (github.event.inputs.use-sentry == 'true' && needs.s3.result != 'failure')) }}
+    if: ${{ !cancelled() && ((github.event_name == 'release' && needs.s3.result == 'success') || (github.event.inputs.use-sentry == 'true' && (needs.s3.result == 'success' || github.event.inputs.use-s3 != 'true'))) }}
     steps:
       - name: Find Commits
         id: find

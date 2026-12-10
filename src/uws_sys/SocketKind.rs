@@ -37,7 +37,7 @@ pub enum SocketKind {
     HttpClient,
     HttpClientTls,
 
-    // ── new WebSocket(...) client (src/http/websocket_client*) ────────────
+    // ── new WebSocket(...) client (src/runtime/webcore/websocket) ────────────
     WsClientUpgrade,
     WsClientUpgradeTls,
     WsClient,

@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { readdirSync, readFileSync, symlinkSync, writeFileSync } from "fs";
 import { bunEnv, bunExe, isWindows, tempDir } from "harness";
-import { join } from "path";
+import { dirname, join, relative } from "path";
 
 async function bun(cwd: string, ...args: string[]) {
   await using proc = Bun.spawn({
@@ -173,6 +173,480 @@ describe.concurrent("bun build --dts", () => {
     expect(readdirSync(join(String(dir), "out"))).toContain("index.aot.ts");
   });
 
+  test("--no-bundle: a source outside the root directory that the types import gets a declaration file", async () => {
+    using dir = tempDir("build-dts-no-bundle", {
+      ...project,
+      "src/index.ts": `export type { Shared } from "../shared/shared";\n`,
+      "shared/shared.ts": `export type Shared = number;\n`,
+    });
+    const built = await bun(String(dir), "build", "./src/index.ts", "--outdir", "out", "--dts", "--no-bundle");
+    expect(built.stderr).not.toContain("error");
+    expect(built.exitCode).toBe(0);
+    const read = (name: string) => readFileSync(join(String(dir), "out", name), "utf8");
+    expect(read("index.d.ts")).toBe(`export type { Shared } from "./_.._/shared/shared.js";\n`);
+    expect(read("_.._/shared/shared.d.ts")).toBe(`export type Shared = number;\n`);
+  });
+
+  test.each<[string, string, object, string, ...string[]]>([
+    ["src/a.js", "out/a.d.ts", { module: "src/a.js" }, ": number"],
+    ["src/a.js", "out/a.d.ts", { module: "src/a.js" }, " = 1", "--no-bundle"],
+    ["lib/index.js", "dist/index.d.ts", { main: "dist/shapes.js" }, ": number"],
+    ["lib/index.js", "dist/index.d.ts", { main: "dist" }, ": number"],
+    ["src/a.js", "dist/a.d.ts", { main: "dist/index.js" }, " = 1"],
+    ["src/a/index.js", "dist/a/index.d.ts", { main: "dist/index.js" }, " = 1"],
+  ])("%s gets %s, and with %j the type is%s", async (entryPoint, written, fields, type, ...flags) => {
+    using dir = tempDir("build-dts-named-types", {
+      "package.json": JSON.stringify({ name: "shapes", types: "index.d.ts", ...fields }),
+      [entryPoint]: `export const a = 1;\n`,
+      "index.d.ts": `export declare const a: number;\n`,
+    });
+    const built = await bun(String(dir), "build", `./${entryPoint}`, "--outdir", dirname(written), "--dts", ...flags);
+    expect({ stderr: built.stderr, exitCode: built.exitCode }).toEqual({ stderr: "", exitCode: 0 });
+    expect(readFileSync(join(String(dir), written), "utf8")).toBe(`export declare const a${type};\n`);
+  });
+
+  test.each([
+    ["--packages=external", "./own.js"],
+    ["--external=dependency", "./own.js"],
+    ["--external=depend*", "./own.js"],
+    ["--external=dependency --no-bundle", "./own.js"],
+    ["--packages=external --no-bundle", "@/own"],
+  ])("%s: the types import what the JavaScript imports", async (flags, own) => {
+    using dir = tempDir("build-dts-external", {
+      ...project,
+      "tsconfig.json": JSON.stringify({
+        compilerOptions: {
+          ...JSON.parse(project["tsconfig.json"]).compilerOptions,
+          paths: { "dependency": ["./src/dependency.d.ts"], "peer": ["./src/own.d.ts"], "@/*": ["./src/*"] },
+        },
+      }),
+      "package.json": JSON.stringify({ name: "greeter", version: "1.0.0", peerDependencies: { peer: "*" } }),
+      "src/index.ts": `export { a } from "dependency";
+export type { Own as Peer } from "peer";
+export type { Own } from "@/own";
+export { greet } from "./greet";
+`,
+      "src/greet.ts": project["src/index.ts"],
+      "src/dependency.d.ts": `export declare const a: number;\n`,
+      "src/own.d.ts": `export type Own = number;\n`,
+    });
+    const built = await bun(String(dir), "build", "./src/index.ts", "--outdir", "out", "--dts", ...flags.split(" "));
+    expect(built.stderr).not.toContain("error");
+    expect(built.exitCode).toBe(0);
+    expect(readFileSync(join(String(dir), "out/index.d.ts"), "utf8")).toBe(`export { a } from "dependency";
+export type { Own as Peer } from "peer";
+export type { Own } from "${own}";
+export { greet } from "./greet.js";
+`);
+  });
+
+  test.each([
+    "build ./shapes/src/plugin.ts --outdir shapes/out --dts",
+    "build ./shapes/src/plugin.ts --outdir shapes/out --dts --no-bundle",
+    "build.js",
+  ])("bun %s keeps the names that the package exports", async args => {
+    const imports = (...copied: string[]) =>
+      ["shapes", "shapes/core", "shapes/lib/area", ...copied].map(it => `export type * from "${it}";\n`).join("");
+    using dir = tempDir("build-dts-own-names", {
+      "package.json": JSON.stringify({ name: "workspace" }),
+      "build.js": `await Bun.build({ entrypoints: ["./shapes/src/plugin.ts"], outdir: "shapes/out", dts: true });`,
+      "shapes/tsconfig.json": JSON.stringify({
+        compilerOptions: {
+          ...JSON.parse(project["tsconfig.json"]).compilerOptions,
+          paths: { "shapes/hidden": ["./src/hidden.d.ts"] },
+        },
+      }),
+      "shapes/package.json": JSON.stringify({
+        name: "shapes",
+        exports: {
+          ".": "./lib/index.js",
+          "./core": "./lib/core.js",
+          "./lib/*": "./lib/*.js",
+          "./plugin": "./src/plugin.ts",
+          "./hidden": null,
+          "./*": "./src/*.js",
+        },
+      }),
+      "shapes/src/plugin.ts": imports("shapes/hidden", "shapes/unit"),
+      "shapes/src/hidden.d.ts": `export type Hidden = 1;\n`,
+      "shapes/src/unit.d.ts": `export type Unit = 1;\n`,
+      "shapes/lib/index.d.ts": `export type Index = 1;\n`,
+      "shapes/lib/core.d.ts": `export type Core = 1;\n`,
+      "shapes/lib/area.d.ts": `export type Area = 1;\n`,
+    });
+    const built = await bun(String(dir), ...args.split(" "));
+    expect(built.stderr).not.toContain("error");
+    const out = join(String(dir), "shapes/out");
+    expect(readFileSync(join(out, "plugin.d.ts"), "utf8")).toBe(imports("./hidden.js", "./unit.js"));
+    expect(
+      readdirSync(out)
+        .filter(it => !/\.(js|aot\.ts)$/.test(it))
+        .sort(),
+    ).toEqual(["hidden.d.ts", "plugin.d.ts", "unit.d.ts"]);
+    expect(built.exitCode).toBe(0);
+  });
+
+  test.each(["src", "link"])("--outdir %s: the declaration files that are there", async outdir => {
+    const handWritten = `import "./a.css";\nexport type { Options } from "./index";\n`;
+    using dir = tempDir("build-dts-into-sources", {
+      ...project,
+      "src/other.ts": `export type { Options } from "./options";\n`,
+      "src/options.d.ts": handWritten,
+      "src/css.d.ts": `declare module "*.css";\n`,
+      "src/script.mjs": `export const now = 1;\n`,
+      "src/script.d.mts": `export declare const earlier = 1;\n`,
+    });
+    symlinkSync(join(String(dir), "src"), join(String(dir), "link"), "junction");
+    const built = await bun(String(dir), "build", "./src/other.ts", "./src/script.mjs", "--outdir", outdir, "--dts");
+    expect({ stderr: built.stderr, exitCode: built.exitCode }).toEqual({ stderr: "", exitCode: 0 });
+    const read = (name: string) => readFileSync(join(String(dir), "src", name), "utf8");
+    expect(["options.d.ts", "other.d.ts", "script.d.ts"].map(read)).toEqual([
+      handWritten,
+      `export type { Options } from "./options.js";\n`,
+      `export declare const now = 1;\n`,
+    ]);
+  });
+
+  test("a copy does not replace a declaration file in outdir that the types import", async () => {
+    using dir = tempDir("build-dts-taken-path", {
+      "tsconfig.json": project["tsconfig.json"],
+      "src/index.ts": `export type { Inner } from "./types";\nexport type { Outer } from "../out/outer";\n`,
+      "src/types.d.ts": `export type Inner = 1;\n`,
+      "out/outer.d.ts": `export type { Outer } from "./types";\n`,
+      "out/types.d.ts": `export type Outer = 2;\n`,
+    });
+    const built = await bun(String(dir), "build", "./src/index.ts", "--outdir", "out", "--dts");
+    expect({ stderr: built.stderr, exitCode: built.exitCode }).toEqual({ stderr: "", exitCode: 0 });
+    const read = (name: string) => readFileSync(join(String(dir), "out", name), "utf8");
+    expect(["index.d.ts", "types.d.ts", "types-2.d.ts"].map(read)).toEqual([
+      `export type { Inner } from "./types-2.js";\nexport type { Outer } from "./outer.js";\n`,
+      `export type Outer = 2;\n`,
+      `export type Inner = 1;\n`,
+    ]);
+  });
+
+  test.each(["out/esm", "out/cjs"])("a global counts, and not its earlier copy in %s", async earlier => {
+    using dir = tempDir("build-dts-earlier-copy", {
+      "tsconfig.json": project["tsconfig.json"],
+      "src/index.ts": `/// <reference path="./globals.d.ts" preserve="true" />\nexport type { a } from "./a.svg";\nexport const read = () => size;\n`,
+      "src/globals.d.ts": `declare const size: number;\ninterface Size { a: 1 }\ndeclare module "*.svg" {\n  function a(): Size;\n}\n`,
+      [`${earlier}/globals.d.ts`]: `declare const size: string;\ninterface Size { b: 2 }\ndeclare module "*.svg" {\n  function a(): 1;\n}\n// Written by bun build from ../../src/globals.d.ts\n`,
+    });
+    const built = await bun(String(dir), "build", "./src/index.ts", "--outdir", "out/esm", "--dts");
+    expect({ stderr: built.stderr, exitCode: built.exitCode }).toEqual({ stderr: "", exitCode: 0 });
+    expect(readFileSync(join(String(dir), "out/esm/index.d.ts"), "utf8")).toEndWith(`read: () => number;\n`);
+    expect(readFileSync(join(String(dir), "out/esm/globals.globals.d.ts"), "utf8")).toBe(
+      `export declare const size: number;\nexport interface Size { a: 1 }\n`,
+    );
+  });
+
+  const noTypedFiles =
+    "warn: the .aot.ts files that --aot compiles a package from are left out: they do not support --minify-identifiers yet\n";
+
+  const rebuilt = {
+    "tsconfig.json": project["tsconfig.json"],
+    "package.json": JSON.stringify({ name: "shapes", exports: "./out/index.js", dependencies: { dependency: "*" } }),
+    "node_modules/dependency/package.json": JSON.stringify({ name: "dependency", version: "1.0.0" }),
+    "node_modules/dependency/index.d.ts": `export interface A {\n  [key: number]: 1;\n}\n`,
+    "src/index.ts": `import "dependency";
+declare module "dependency" {
+  interface A {
+    [key: string]: 1;
+  }
+}
+declare global {
+  interface Sizes {
+    [name: string]: number;
+  }
+  interface Date {
+    [name: number]: 1;
+  }
+  namespace Intl {
+    const extra: number;
+  }
+  const VERSION: string;
+  class Widget {}
+  type Size = number;
+  enum Side {
+    Left,
+  }
+}
+export interface Shape {}
+`,
+  };
+
+  test.each([
+    [".", "out", "out", {}],
+    [".", "out", "out", { "out/tsconfig.json": "{}" }],
+    [".", "out/esm", "out/cjs", {}],
+    [".", "esm", "cjs", {}],
+    [".", "src", "src", {}],
+    ["out", ".", ".", { "out/kept.txt": "" }],
+  ])("in %s, builds into %s and then into %s with the globals it published", async (cwd, first, second, files) => {
+    using dir = tempDir("build-dts-again", { ...rebuilt, ...files });
+    for (const outdir of [first, second]) {
+      const args = [join(String(dir), "src/index.ts"), "--outdir", outdir, "--dts", "--packages=external"];
+      const built = await bun(join(String(dir), cwd), "build", ...args);
+      expect({ stderr: built.stderr, exitCode: built.exitCode }).toEqual({ stderr: "", exitCode: 0 });
+    }
+  });
+
+  test.each([
+    ["exports", "**/*"],
+    ["main", "src"],
+  ])("builds again when %s leads to the globals it published", async (field, include) => {
+    const { exports, ...rest } = JSON.parse(rebuilt["package.json"]);
+    using dir = tempDir("build-dts-again-by-name", {
+      ...rebuilt,
+      "tsconfig.json": JSON.stringify({ ...JSON.parse(rebuilt["tsconfig.json"]), include: [include] }),
+      "package.json": JSON.stringify({ ...rest, [field]: exports }),
+      "src/plugin.ts": `export type { Shape } from "shapes";\n`,
+    });
+    symlinkSync(String(dir), join(String(dir), "node_modules/shapes"), "junction");
+    const flags = ["--outdir", "out", "--dts", "--packages=external", "--minify"];
+    expect((await bun(String(dir), "build", "./src/index.ts", ...flags)).stderr).toBe(noTypedFiles);
+    expect(readFileSync(join(String(dir), "out/index.d.ts"), "utf8")).toEndWith(
+      "\n// Written by bun build for shapes from ../src/index.ts\n",
+    );
+    const built = await bun(String(dir), "build", "./src/index.ts", "./src/plugin.ts", ...flags);
+    expect({ stderr: built.stderr, exitCode: built.exitCode }).toEqual({ stderr: noTypedFiles, exitCode: 0 });
+  });
+
+  test.each(["../src/index.ts", "../src/removed.ts"])("what only the copy of %s has does not count", async source => {
+    using dir = tempDir("build-dts-stale-copy", {
+      "tsconfig.json": project["tsconfig.json"],
+      "package.json": JSON.stringify({ name: "shapes", exports: "./out/index.js" }),
+      "src/index.ts": `import type {} from "shapes";
+declare global {
+  interface Size<T> {
+    a: T;
+  }
+}
+export const size: Size<1> = { a: 1 };
+`,
+      "out/index.d.ts": `declare global {
+  interface Size {
+    b: 2;
+  }
+  interface Removed {}
+}
+export declare const removed: Removed;
+// Written by bun build for shapes from ${source}
+`,
+    });
+    const built = await bun(String(dir), "build", "./src/index.ts", "--outdir", "out", "--dts", "--minify");
+    expect({ stderr: built.stderr, exitCode: built.exitCode }).toEqual({ stderr: noTypedFiles, exitCode: 0 });
+  });
+
+  test.each([
+    ["by hand", ""],
+    ["from a file that isn't checked", "// Written by bun build from ../other/env.d.ts\n"],
+    ["for another package", "// Written by bun build for other from ../src/removed.ts\n"],
+  ])("a global counts that a file in outdir declares which was written %s", async (_, lastLine) => {
+    using dir = tempDir("build-dts-global-in-outdir", {
+      "tsconfig.json": JSON.stringify({ ...JSON.parse(project["tsconfig.json"]), exclude: ["other"] }),
+      "src/index.ts": `declare global {\n  interface Env {\n    a: 1;\n  }\n}\nexport const both = (env: Env): number => env.a + env.b;\n`,
+      "other/env.d.ts": `interface Env {\n  b: 2;\n}\n`,
+      "out/env.d.ts": `interface Env {\n  b: 2;\n}\n${lastLine}`,
+    });
+    const built = await bun(String(dir), "build", "./src/index.ts", "--outdir", "out", "--dts", "--minify");
+    expect({ stderr: built.stderr, exitCode: built.exitCode }).toEqual({ stderr: noTypedFiles, exitCode: 0 });
+  });
+
+  const declaresVersion = `declare global {\n  const VERSION: string;\n}\nexport const one: number = 1;\n`;
+  const script = `const greeting = "hi";\nfunction main() {}\nmain();\n`;
+  const { compilerOptions } = JSON.parse(project["tsconfig.json"]);
+  const allowJs = JSON.stringify({ compilerOptions: { ...compilerOptions, allowJs: true, checkJs: true } });
+  const lineSeparator = "src/a\u2028b.ts";
+
+  test.each([
+    ["a script", { "src/cli.ts": script }, "src/cli.ts", "src/cli.ts", ["out", "out"]],
+    ["allowJs", { "tsconfig.json": allowJs, "src/cli.ts": script }, "src/cli.ts", "src/cli.ts", ["a", "b"]],
+    [
+      "allowJs and a module that exports nothing",
+      { "tsconfig.json": allowJs, "src/log.ts": `class Log {}\n`, "src/cli.ts": `import "./log";\nnew Log();\n` },
+      "src/cli.ts",
+      "src/cli.ts",
+      ["out", "out"],
+    ],
+    ["two spaces", { "src/a.ts": declaresVersion.replace(" ", "  ") }, "src/a.ts", "src/a.ts", ["out", "out"]],
+    ["a line separator in a name", { [lineSeparator]: declaresVersion }, lineSeparator, lineSeparator, ["out", "out"]],
+    [
+      "another entry point",
+      {
+        "tsconfig.json": JSON.stringify({ compilerOptions, exclude: ["entries"] }),
+        "src/version.ts": declaresVersion,
+        "entries/a.ts": `export { one as a } from "../src/version";\n`,
+        "entries/b.ts": `export { one as b } from "../src/version";\n`,
+      },
+      "entries/a.ts",
+      "entries/b.ts",
+      ["out", "out"],
+    ],
+  ])("builds again with %s", async (_, files, first, second, outdirs) => {
+    using dir = tempDir("build-dts-twice", { "tsconfig.json": project["tsconfig.json"], ...files });
+    for (const [index, entryPoint] of [first, second].entries()) {
+      const flags = ["--root", ".", "--outdir", outdirs[index], "--dts"];
+      const built = await bun(String(dir), "build", `./${entryPoint}`, ...flags);
+      expect({ stderr: built.stderr, exitCode: built.exitCode }).toEqual({ stderr: "", exitCode: 0 });
+    }
+  });
+
+  const copyOfVersion = `declare global {\n  const VERSION: string;\n}\nexport {};\n// Written by bun build`;
+
+  test.each([
+    [
+      "the package has another name now",
+      { "package.json": `{ "name": "new" }`, "out/index.d.ts": `${copyOfVersion} for old from ../src/index.ts\n` },
+    ],
+    [
+      "its source has no globals now",
+      { "src/old.ts": `export {};\n`, "out/old.d.ts": `${copyOfVersion} from ../src/old.ts\n` },
+    ],
+  ])("a copy does not count if %s", async (_, files) => {
+    using dir = tempDir("build-dts-copy", {
+      "tsconfig.json": project["tsconfig.json"],
+      "src/index.ts": declaresVersion,
+      ...files,
+    });
+    for (const flag of ["--check", "--dts"]) {
+      const built = await bun(String(dir), "build", "./src/index.ts", "--outdir", "out", flag);
+      expect({ stderr: built.stderr, exitCode: built.exitCode }).toEqual({ stderr: "", exitCode: 0 });
+    }
+  });
+
+  test.each([
+    ["src/env.d.ts", "// Generated from ./schema.ts", "out"],
+    ["types/lib.d.ts", "// Written by bun build for lib from ../src/index.ts", "out"],
+    ["types/lib.d.ts", "// Written by bun build from ../src/index.ts", "out"],
+    ["types/lib.d.ts", "// Written by bun build from ../removed/env.ts", "out"],
+    ["types/lib.aot.ts", "// Written by bun build for lib from ../removed/env.ts", "out"],
+    ["out/vendor/lib.d.ts", "// Written by bun build for lib from ../src/index.ts", "out"],
+    ["node_modules/lib/dist/index.d.ts", "// Written by bun build from ../src/index.ts", "."],
+  ])("a global counts in %s, which ends with %s", async (path, lastLine, outdir) => {
+    using dir = tempDir("build-dts-foreign-global", {
+      "tsconfig.json": project["tsconfig.json"],
+      "src/index.ts": `/// <reference path="../${path}" />\nexport * from "./schema";\nexport const read = () => VERSION;\n`,
+      "src/schema.ts": `export const schema: number = 1;\n`,
+      [path]: `declare const VERSION: string;\n${lastLine}\n`,
+    });
+    const built = await bun(String(dir), "build", "./src/index.ts", "--outdir", outdir, "--dts", "--minify");
+    expect({ stderr: built.stderr, exitCode: built.exitCode }).toEqual({ stderr: noTypedFiles, exitCode: 0 });
+  });
+
+  test.each([
+    [
+      "a function that only an earlier bundle declares",
+      "TS2304",
+      ["src/cli.ts", "--outdir", "out", "--dts"],
+      {
+        "src/cli.ts": `helper();\n`,
+        "out/cli.js": `function helper() {}\n`,
+        "out/cli.aot.ts": `function helper() {}\n// Written by bun build from ../src/cli.ts\n`,
+      },
+    ],
+    [
+      "an entry point that a build wrote",
+      "TS2322",
+      ["out/a.aot.ts", "--outdir", "out", "--check", "--entry-naming=b.js"],
+      { "out/a.aot.ts": `const a: number = "no";\n// Written by bun build from ../src/removed.ts\n` },
+    ],
+    [
+      "a script that has its declaration file beside it",
+      "TS2322",
+      ["src/tool.jsx", "--outdir", "src", "--dts"],
+      {
+        "src/tool.jsx": `/** @type {number} */\nvar bad = "no";\n`,
+        "src/tool.d.ts": `declare var bad: number;\n// Written by bun build from tool.jsx\n`,
+      },
+    ],
+  ])("%s is %s", async (_, code, args, files) => {
+    using dir = tempDir("build-dts-still-checked", { "tsconfig.json": allowJs, ...files });
+    const built = await bun(String(dir), "build", ...args);
+    expect(built.stderr).toContain(code);
+    expect(built.exitCode).toBe(1);
+  });
+
+  test.each(["public/build", "public", "."])(
+    "a script that no build wrote has its globals beside a bundle in %s",
+    async outdir => {
+      const from = relative(outdir, "src/index.ts").replaceAll("\\", "/");
+      using dir = tempDir("build-dts-script-beside-bundle", {
+        "tsconfig.json": allowJs,
+        "src/index.ts": `/// <reference path="./copied.ts" />\nfunction sum(): number {\n  return worker() + vendored() + copied();\n}\nsum();\n`,
+        "src/copied.ts": `interface Copied {}\n`,
+        "public/worker.js": `function worker() {\n  return 1;\n}\n`,
+        "public/vendor/index.js": `function vendored() {\n  return 2;\n}\n`,
+        "public/copied.js": `function copied() {\n  return 3;\n}\n`,
+        "public/copied.d.ts": `interface Copied {}\n// Written by bun build from ../src/copied.ts\n`,
+        [`${outdir}/index.js`]: `function sum() {}\n`,
+        [`${outdir}/index.d.ts`]: `declare function sum(): number;\n// Written by bun build, like the JavaScript beside it, from ${from}\n`,
+      });
+      const built = await bun(String(dir), "build", "src/index.ts", "--outdir", outdir, "--dts", "--minify");
+      expect({ stderr: built.stderr, exitCode: built.exitCode }).toEqual({ stderr: noTypedFiles, exitCode: 0 });
+    },
+  );
+
+  test.each([
+    [["src/cli.ts", "--outdir=out/esm"], ["src/cli.ts", "--outdir=out/cjs", "--format=cjs"], "--format other than esm"],
+    [["src/cli.ts", "--outdir=out", "--no-bundle"], ["src/cli.ts", "--outdir=out", "--no-bundle"], "--no-bundle"],
+    [["src/imports.ts", "--outdir=out", "--format=cjs"], ["src/imports.ts", "--outdir=out"], "--format other than esm"],
+    [["src/index.html", "--outdir=out"], ["src/index.html", "--outdir=out"], ""],
+    [["src/widget.js", "--outdir=out"], ["src/widget.js", "--outdir=out"], ""],
+  ])("the source counts, and not the bundle that %j wrote", async (first, second, unsupported) => {
+    using dir = tempDir("build-dts-earlier-bundle", {
+      "tsconfig.json": allowJs,
+      "src/index.html": `<script type="module" src="./cli.ts"></script>\n`,
+      "src/cli.ts": `var cached: string | undefined;\nclass Store<T> {\n  items: T[] = [];\n}\nnew Store().items.push(cached);\n${script}`,
+      "src/imports.ts": `import "./cli";\n`,
+      "src/widget.js": `class Widget {}\nnew Widget();\n`,
+      "src/widget.d.ts": `declare class Widget {}\n`,
+    });
+    for (const args of [first, second]) {
+      const built = await bun(String(dir), "build", ...args, "--dts");
+      const stderr = built.stderr.replace(noTypedFiles.replace("--minify-identifiers", unsupported), "");
+      expect({ stderr, exitCode: built.exitCode }).toEqual({ stderr: "", exitCode: 0 });
+    }
+  });
+
+  test("names no folder that is above the project", async () => {
+    using dir = tempDir("build-dts-far-outdir", {
+      "home/shapes/tsconfig.json": project["tsconfig.json"],
+      "home/shapes/package.json": "{}",
+      "home/shapes/src/index.ts": declaresVersion,
+    });
+    const built = await bun(join(String(dir), "home/shapes"), "build", "src/index.ts", "--outdir=../../out", "--dts");
+    expect({ stderr: built.stderr, exitCode: built.exitCode }).toEqual({ stderr: "", exitCode: 0 });
+    for (const name of ["index.d.ts", "index.aot.ts"])
+      expect(readFileSync(join(String(dir), "out", name), "utf8")).not.toContain("shapes");
+  });
+
+  test.each([
+    ["packages/a", "../b/index.ts", "out"],
+    [".", "packages/b/index.ts", "packages/a/out"],
+  ])("in %s, the folders above outdir are not taken for the output of a build", async (cwd, entryPoint, outdir) => {
+    using dir = tempDir("build-dts-outside", {
+      "tsconfig.json": project["tsconfig.json"],
+      "packages/a/env.d.ts": `declare const size: string;\n`,
+      "packages/b/index.ts": `declare global {\n  const size: number;\n}\nexport const one: number = 1;\n`,
+    });
+    const built = await bun(join(String(dir), cwd), "build", entryPoint, "--outdir", outdir, "--dts");
+    expect(built.stderr).toContain("TS2451");
+    expect(built.exitCode).toBe(1);
+  });
+
+  test("a hand-written .d.ts counts for the script of a page", async () => {
+    using dir = tempDir("build-dts-page", {
+      "tsconfig.json": project["tsconfig.json"],
+      "src/index.html": `<script type="module" src="./a.js"></script>\n`,
+      "src/a.js": `export const a = 1;\n`,
+      "src/a.d.ts": `export declare const a: number;\n`,
+    });
+    const built = await bun(String(dir), "build", "./src/index.html", "--outdir", "out", "--dts");
+    expect({ stderr: built.stderr, exitCode: built.exitCode }).toEqual({ stderr: "", exitCode: 0 });
+    expect(readFileSync(join(String(dir), "out/a.d.ts"), "utf8")).toBe(`export declare const a: number;\n`);
+  });
+
   test("a type error fails the build", async () => {
     using dir = tempDir("build-dts-error", {
       ...project,
@@ -193,9 +667,7 @@ describe.concurrent("bun build --dts", () => {
   test("--minify: the declaration files, and a warning about the rest", async () => {
     using dir = tempDir("build-dts-minify", project);
     const built = await bun(String(dir), "build", "./src/index.ts", "--outdir", "out", "--dts", "--minify");
-    expect(built.stderr).toBe(
-      "warn: the .aot.ts files that --aot compiles a package from are left out: they do not support --minify-identifiers yet\n",
-    );
+    expect(built.stderr).toBe(noTypedFiles);
     expect(built.exitCode).toBe(0);
     expect(readdirSync(join(String(dir), "out")).sort()).toEqual(["index.d.ts", "index.js", "join.d.ts"]);
   });

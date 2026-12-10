@@ -441,7 +441,7 @@ impl Options {
     }
 
     /// `outputDtsToProjectReference`, for the file with this name.
-    fn referenced_output_dts(&self, name: &[u8]) -> Option<&ProjectFile> {
+    pub(crate) fn referenced_output_dts(&self, name: &[u8]) -> Option<&ProjectFile> {
         let files = self.project_files.as_ref()?;
         self.with_path(name, |path| {
             let sources = files.outputs.get(path)?.iter();
@@ -806,6 +806,8 @@ pub struct Options {
     pub parses_leaves_when_checked: bool,
     /// A root file, a script, whose global declarations and ambient modules count only where no other file declares the name.
     pub declarations_of_last_resort: Vec<u8>,
+    /// See `Files::is_earlier_output`.
+    pub build_files: crate::program::BuildFiles,
     /// Where `/// <reference types>` and an entry of `types` are looked up that are found nowhere else. It is none of `typeRoots`.
     pub type_root_of_last_resort: Option<Vec<u8>>,
     /// The project has Bun's types installed and its `types` don't name them, so `tsc` doesn't read them. A build does.
@@ -2408,6 +2410,24 @@ pub fn output_declaration_file_name(
     }
 }
 
+const TYPED_EXTENSIONS: [(&[u8], &[u8]); 3] = [
+    (b".js", b".aot.ts"),
+    (b".mjs", b".aot.mts"),
+    (b".cjs", b".aot.cts"),
+];
+
+pub fn typed_path_beside(javascript: &[u8]) -> Option<Vec<u8>> {
+    TYPED_EXTENSIONS
+        .iter()
+        .find_map(|(from, to)| Some([javascript.strip_suffix(*from)?, *to].concat()))
+}
+
+pub fn javascript_path_beside(typed: &[u8]) -> Option<Vec<u8>> {
+    TYPED_EXTENSIONS
+        .iter()
+        .find_map(|(to, from)| Some([typed.strip_suffix(*from)?, *to].concat()))
+}
+
 /// `SupportedDeclarationExtensions`, `SupportedTSImplementationExtensions`, `SupportedJSExtensionsFlat`
 const SUPPORTED_DECLARATION_EXTENSIONS: [&[u8]; 3] = [b".d.ts", b".d.cts", b".d.mts"];
 const SUPPORTED_TS_IMPLEMENTATION_EXTENSIONS: [&[u8]; 4] = [b".ts", b".tsx", b".mts", b".cts"];
@@ -2495,7 +2515,7 @@ pub(crate) fn known_extension(path: &[u8]) -> &'static [u8] {
 }
 
 /// `RemoveFileExtension`
-pub(crate) fn remove_file_extension(path: &[u8]) -> &[u8] {
+pub fn remove_file_extension(path: &[u8]) -> &[u8] {
     &path[..path.len() - known_extension(path).len()]
 }
 
@@ -5161,7 +5181,7 @@ fn compare_pattern_keys(a: &[u8], b: &[u8]) -> Ordering {
         .then(b.len().cmp(&a.len()))
 }
 
-fn match_pattern<'a>(pattern: &[u8], text: &'a [u8]) -> Option<&'a [u8]> {
+pub fn match_pattern<'a>(pattern: &[u8], text: &'a [u8]) -> Option<&'a [u8]> {
     let star = strings::index_of_char_usize(pattern, b'*')?;
     let (prefix, suffix) = (&pattern[..star], &pattern[star + 1..]);
     if text.len() >= prefix.len() + suffix.len()
@@ -5192,7 +5212,7 @@ fn parse_node_module_from_path(path: &[u8]) -> Option<&[u8]> {
 }
 
 /// `@scope/name/sub/path` is (`@scope/name`, `sub/path`).
-fn split_package_name(spec: &[u8]) -> (&[u8], &[u8]) {
+pub(crate) fn split_package_name(spec: &[u8]) -> (&[u8], &[u8]) {
     let mut slash = strings::index_of_char_usize(spec, b'/');
     if spec.starts_with(b"@")
         && let Some(first) = slash

@@ -22,8 +22,6 @@ bun_core::comptime_string_map! {
 // ═══════════════════════════════════════════════════════════════════════
 // CommonAbortReason — moved from bun_jsc.
 //
-// `enum(u8)` discriminant crosses the FFI boundary to
-// `WebCore__CommonAbortReason__toJS` and `WebCore__AbortSignal__signal`.
 // `to_js()` stays in `bun_jsc` as an extension-trait method (it names
 // `*JSGlobalObject` / `JSValue`, both T6).
 // ═══════════════════════════════════════════════════════════════════════

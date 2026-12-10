@@ -123,6 +123,7 @@ impl Heap {
             }
         }
         let shard = SHARDS.take()?;
+        shard.slices_filled.set(0);
         let _guard = self.lock.lock();
         shard.next_of_heap.set(self.others.get());
         self.others.set(Some(shard));
@@ -156,7 +157,7 @@ impl Heap {
 
     fn orphan_pages(&self) -> impl Iterator<Item = &'static Page> {
         let rings = (self.orphans.rings.iter()).take_while(|_| self.orphans.were_any.get());
-        rings.flat_map(|ring| ring.iter())
+        rings.flatten().flat_map(|ring| ring.iter())
     }
 
     /// Frees every block. The main heap is never destroyed.

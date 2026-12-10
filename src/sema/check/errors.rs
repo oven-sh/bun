@@ -358,7 +358,7 @@ impl Checker<'_, '_> {
         self.forget_unwound();
         self.side_effect_free.get_mut().clear();
         self.context_sensitive_functions.get_mut().clear();
-        self.work_trap = WORK_TRAP_DISARMED;
+        self.task.work_trap.set(WORK_TRAP_DISARMED);
         self.limits_in_earlier_files += self.limits + self.instantiation_limit_hits;
         self.limits = 0;
         // tsgo never resets it. Once a module body gets 2563, each of its checkers stops reporting anything that needs
@@ -431,7 +431,9 @@ impl Checker<'_, '_> {
             let mut declaration = Vec::new();
             if self.expected == Requested::All {
                 self.emit_resolver_links = Default::default();
-                declaration = self.get_declaration_diagnostics(file);
+                if !self.files().is_earlier_output(file) {
+                    declaration = self.get_declaration_diagnostics(file);
+                }
             }
             self.is_type_checked = true;
             let mut checked = self.checked(syntactic, declaration);

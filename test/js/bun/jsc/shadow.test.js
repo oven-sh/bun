@@ -93,3 +93,27 @@ it("Bun.isMainThread and node:worker_threads' isMainThread reflect the realm's t
     URL.revokeObjectURL(url);
   }
 });
+
+it.concurrent("process.nextTick() callbacks run between the messages of a Worker", async () => {
+  const worker = `onmessage = ({ data }) => {
+    for (const message of [1, 2, 3]) postMessage(message);
+    Atomics.store(data, 0, 1);
+    Atomics.notify(data, 0);
+  };`;
+  const inRealm = `log => {
+    const worker = new Worker("data:text/javascript," + encodeURIComponent(${JSON.stringify(worker)}));
+    worker.onmessage = ({ data }) => {
+      log("message " + data);
+      process.nextTick(log, "tick");
+      if (data === 3) worker.terminate();
+    };
+    const posted = new Int32Array(new SharedArrayBuffer(4));
+    worker.postMessage(posted);
+    Atomics.wait(posted, 0, 0);
+  }`;
+  expect(await run(`new ShadowRealm().evaluate(${JSON.stringify(inRealm)})(console.log);`)).toEqual({
+    stdout: "message 1\ntick\nmessage 2\ntick\nmessage 3\ntick\n",
+    stderr: "",
+    exitCode: 0,
+  });
+});

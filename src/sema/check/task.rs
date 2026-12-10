@@ -20,6 +20,9 @@ use crate::util::SharedSort;
 use std::cell::{Cell, RefCell, UnsafeCell};
 use std::ops::Range;
 
+/// The value of `Task::work_trap` that `Checker::work` never reaches.
+pub(super) const WORK_TRAP_DISARMED: u64 = u64::MAX;
+
 /// Permission to store a finished result. `Checker::leave` and the scopes in check/mod.rs create one that knows when the
 /// computation began.
 ///
@@ -158,6 +161,9 @@ pub struct Task<'s> {
     view: Option<View<'s>>,
     /// See `discard`. Set under `&Checker`.
     was_discarded: Cell<bool>,
+    /// `Checker::enter` takes its slow path when `Checker::work` reaches this value. It's 0 once the task is discarded, the next
+    /// value of `work` while `Checker::trap_next_enter_if_needed` says so, and `WORK_TRAP_DISARMED` otherwise.
+    pub(super) work_trap: Cell<u64>,
     /// The task is never discarded. It's the only task of the last round.
     is_trusted: bool,
     /// See `discard_until_recheck`.
@@ -218,6 +224,7 @@ impl<'s> Task<'s> {
             held_back: Cell::new(0),
             view: None,
             was_discarded: Cell::new(false),
+            work_trap: Cell::new(WORK_TRAP_DISARMED),
             is_trusted: false,
             can_recheck_early: Cell::new(false),
             waits_for_imports: Cell::new(false),
@@ -356,10 +363,12 @@ impl<'s> Task<'s> {
         self.commits() && !self.was_discarded()
     }
 
-    /// Discards everything the task has done since its last commit and everything it does from now on.
+    /// Discards everything the task has done since its last commit and everything it does from now on. See
+    /// `Checker::rejects_every_query`.
     pub(super) fn discard(&self) {
         if self.commits() && !self.is_trusted {
             self.was_discarded.set(true);
+            self.work_trap.set(0);
         }
         self.stop_writing_immediately();
     }
@@ -694,6 +703,7 @@ impl<'s> Task<'s> {
             held_back,
             view,
             was_discarded,
+            work_trap,
             is_trusted,
             can_recheck_early,
             waits_for_imports,
@@ -725,6 +735,7 @@ impl<'s> Task<'s> {
         order_dependent_variances.clear();
         held_back.set(0);
         was_discarded.set(false);
+        work_trap.set(WORK_TRAP_DISARMED);
         can_recheck_early.set(false);
         waits_for_imports.set(false);
         is_first_in_order.set(false);

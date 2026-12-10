@@ -130,7 +130,7 @@ pub(crate) fn allocate<const ZERO: bool>(heap: Target, size: usize, align: usize
         });
     }
     core::hint::cold_path();
-    allocate_slowly(size, ZERO, heap, align)
+    allocate_slowly(size, ZERO, heap, align, collect_and_retry)
 }
 
 #[inline(never)]
@@ -147,11 +147,17 @@ fn allocate_again<const ZERO: bool>(
     {
         return block;
     }
-    allocate_slowly(size, ZERO, heap, align)
+    allocate_slowly(size, ZERO, heap, align, collect_and_retry)
 }
 
 #[inline(never)]
-fn allocate_slowly(size: usize, zero: bool, heap: Target, align: usize) -> *mut c_void {
+fn allocate_slowly(
+    size: usize,
+    zero: bool,
+    heap: Target,
+    align: usize,
+    on_failure: fn(usize, bool, Target, usize) -> *mut c_void,
+) -> *mut c_void {
     let block = Thread::current().and_then(|me| {
         if me.inbox.is_pressing() {
             me.read_inbox();
@@ -159,12 +165,12 @@ fn allocate_slowly(size: usize, zero: bool, heap: Target, align: usize) -> *mut 
         let shard = heap.map_or(Some(&me.main), |heap| heap.shard(me))?;
         let size = size.checked_add(TRAILER)?;
         match sample::RATE.get() {
-            0 => shard.allocate(size, align),
-            _ => sample::allocate(me, shard, size, align),
+            0 => shard.allocate(size, align, zero),
+            _ => sample::allocate(me, shard, size, align, zero),
         }
     });
     let Some(block) = block else {
-        return out_of_memory(size);
+        return on_failure(size, zero, heap, align);
     };
     let address = block.address.get();
     // SAFETY: the block was just allocated, for at least `size + TRAILER` bytes.
@@ -179,6 +185,15 @@ fn allocate_slowly(size: usize, zero: bool, heap: Target, align: usize) -> *mut 
         }
     }
     at(address)
+}
+
+#[cold]
+#[inline(never)]
+fn collect_and_retry(size: usize, zero: bool, heap: Target, align: usize) -> *mut c_void {
+    if size < arena::ADDRESS_LIMIT {
+        crate::mi_heap_collect(heap.unwrap_or(&MAIN), true);
+    }
+    allocate_slowly(size, zero, heap, align, |size, _, _, _| out_of_memory(size))
 }
 
 #[cold]

@@ -311,6 +311,37 @@ function openZip(make: (zip: (name: string) => any, member: any) => object): Ope
   };
 }
 
+// The method is read at once: the call that is checked may give the value another prototype.
+function closing<T extends { close(): void }>(value: T, ...others: T[]): Opened {
+  const { close } = value;
+  return { value, close: () => [value, ...others].forEach(it => Reflect.apply(close, it, [])) };
+}
+
+const openMessagePort: Open = () => {
+  const { port1, port2 } = new MessageChannel();
+  return closing(port1, port2);
+};
+
+// What the package `ws` makes for a stream of the program.
+const openWebSocketOverStream: Open = realm => {
+  const binding = (name: string) => bindingOf(realm, `native:Bindgen:WebSocket.bind.ts:${name}`);
+  const options = { isServer: false, url: "", protocol: "", extensions: "", maxPayload: 1024, autoPong: false, skipUTF8Validation: false };
+  const names = ["message", "ping", "pong", "drain", "handshake", "body", "open", "error", "conclude", "close", "write", "end", "destroy"];
+  const value = binding("createWebSocketOverStream")(options, {}, Object.fromEntries(names.map(name => [name, noop])));
+  return { value, close: () => binding("streamClosed")(value) };
+};
+
+const openEntryList: Open = async () => {
+  const { promise, resolve } = Promise.withResolvers<object>();
+  const observer = new PerformanceObserver(resolve);
+  observer.observe({ type: "mark" });
+  performance.mark("native-contract");
+  performance.clearMarks("native-contract");
+  const value = await promise;
+  observer.disconnect();
+  return { value, close: noop };
+};
+
 const openers: (Open & { className?: string })[] = [
   openTLSSocket,
   openServer(() => ({ development: false })),
@@ -377,6 +408,17 @@ const openers: (Open & { className?: string })[] = [
   openMatcherContext(context => context),
   openMatcherContext(context => context.utils),
   () => ({ value: expectWithMatchers().nativeContractAsymmetric(), close: noop }),
+  openMessagePort,
+  () => closing(new BroadcastChannel("native-contract")),
+  openWebSocketOverStream,
+  () => ({ value: new MessageEvent("a", { data: {} }), close: noop }),
+  () => ({ value: new CloseEvent("a"), close: noop }),
+  () => ({ value: new CustomEvent("a", { detail: {} }), close: noop }),
+  () => ({ value: new ErrorEvent("a", { error: {} }), close: noop }),
+  () => ({ value: new PerformanceMark("a", { detail: {} }), close: noop }),
+  () => ({ value: performance.measure("native-contract", { start: 0, detail: {} }), close: () => performance.clearMeasures() }),
+  () => ({ value: new PerformanceObserver(noop), close: noop }),
+  openEntryList,
 ];
 
 // Makes one of each, tells the realm their prototypes, and adds the candidates.

@@ -426,6 +426,14 @@ pub fn mi_is_read_from_environment(name: &[u8]) -> bool {
     crate::options::is_read_from_environment(name)
 }
 
+/// For a program that collects garbage in such arenas. From now on they do not take the last of what can be committed,
+/// which the collector needs. Shortly before that, commits call `on_low_memory`, which must not allocate.
+/// If it returns false, the calling thread can do without the memory and is refused at once.
+#[unsafe(no_mangle)]
+extern "C" fn mi_let_exclusive_arenas_fail(on_low_memory: &'static extern "C" fn() -> bool) {
+    arena::ON_LOW_MEMORY.set(Some(on_low_memory));
+}
+
 #[unsafe(no_mangle)]
 extern "C" fn mi_os_has_overcommit() -> bool {
     os::has_overcommit()

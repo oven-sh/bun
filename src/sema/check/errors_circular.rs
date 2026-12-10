@@ -265,6 +265,13 @@ impl Checker<'_, '_> {
     /// `module.exports = e`.
     fn check_circular_exports(&mut self, file: FileId) {
         for (i, symbol) in self.bound(file).symbols.iter().enumerate() {
+            let is_requested = |decl: &Decl| match *decl {
+                Decl::ExportExpr(_) => true,
+                Decl::ModuleExports(assignment) => {
+                    self.assigns_to_commonjs_module(file, assignment)
+                }
+                _ => false,
+            };
             if symbol
                 .flags
                 .intersects(SymFlags::VARIABLE | SymFlags::PROPERTY)
@@ -272,11 +279,27 @@ impl Checker<'_, '_> {
                     symbol.decls.first(),
                     Some(Decl::ExportExpr(_) | Decl::ModuleExports(_))
                 )
+                && symbol.decls.iter().any(is_requested)
             {
                 let sym = self.files().sym(file, SymbolId(i as u32));
                 self.type_of_symbol(sym);
             }
         }
+    }
+
+    /// False if `module` in `assignment`, which is `module.exports = e`, isn't CommonJS's, but a parameter or a variable of
+    /// the file.
+    fn assigns_to_commonjs_module(&self, file: FileId, assignment: ExprId) -> bool {
+        let (hir, bound) = (self.hir(file), self.bound(file));
+        let ExprKind::Assign { target, .. } = hir[assignment].kind else {
+            return true;
+        };
+        let (ExprKind::Dot { obj, .. } | ExprKind::Index { obj, .. }) = hir.checked_kind(target)
+        else {
+            return true;
+        };
+        let module = bound.symbol_of_expr(obj);
+        module.is_none() || (bound.symbol(module).flags).contains(SymFlags::MODULE_EXPORTS)
     }
 
     /// `checkPropertyAccessExpression` resolves the type of a property declared by `f.a = e`, `this.a = e` or

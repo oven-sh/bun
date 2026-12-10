@@ -107,6 +107,7 @@ use crate::util::{FxHashMap, List};
 use aot::DiagnosticClass;
 use bun_threading::Guarded;
 use errors_aliases::SpecifierSite;
+pub use errors_declaration_emit::{DeclaredImport, ExportKind, NamedGlobal};
 use errors_names_and_exports::{root_declaration, root_pattern};
 use errors_type_nodes::array_element_type_node;
 use errors_type_nodes::has_parse_diagnostics;
@@ -125,7 +126,7 @@ use spans::{skip_trivia_back, trim_trivia_end};
 use std::hash::{Hash, Hasher};
 use std::hint::cold_path;
 use symbols::AliasTarget;
-use task::{Open, OrderDependent, Stored, Task};
+use task::{Open, OrderDependent, Stored, Task, WORK_TRAP_DISARMED};
 
 pub use call::ResolvedCall;
 pub use shape::Members;
@@ -228,6 +229,8 @@ struct ContextCheck {
     assigned_parameter_count: usize,
     /// What `assignNonContextualParameterTypes` has assigned to a `this` parameter without an annotation.
     assigned_this: Option<TypeId>,
+    /// False for `CheckModeNormal`.
+    has_check_mode: bool,
 }
 
 /// A stack in which no function is twice.
@@ -277,6 +280,7 @@ impl ContextChecks {
             assigned,
             assigned_parameter_count: 0,
             assigned_this: None,
+            has_check_mode: false,
         });
         if position >= Self::FEW {
             let known = self.positions.len();
@@ -1064,6 +1068,7 @@ impl<'s> Program<'s> {
             printing_closes_cycles: false,
             reprinting: false,
             printing_floors: Vec::new(),
+            untyped_calls: Vec::new(),
             predicate_floors: Vec::new(),
             serialized_types: Default::default(),
             context_free_level: usize::MAX,
@@ -1113,6 +1118,9 @@ impl<'s> Program<'s> {
             instantiations_computed: 0,
             skipped_instantiations: Default::default(),
             keeps_bodies_private: false,
+            awaits_evaluations: false,
+            evaluations: Vec::new(),
+            waited_for_evaluations: std::time::Duration::ZERO,
             recent_instantiations: Default::default(),
             type_parameters_in: Default::default(),
             recent_composed: Default::default(),
@@ -1157,6 +1165,7 @@ impl<'s> Program<'s> {
             keys_of_properties_in_progress: Vec::new(),
             instantiations_up_to_a_limit: Default::default(),
             members_up_to_a_limit: Default::default(),
+            tuples_with_known_length: Default::default(),
             property_types_up_to_a_limit: Default::default(),
             mapped_constraints_up_to_a_limit: Default::default(),
             relations_cut_short: Default::default(),
@@ -1414,7 +1423,6 @@ impl<'s> Program<'s> {
             work: 0,
             copies_of_types_by_spread: Default::default(),
             scopes_begun: 0,
-            work_trap: WORK_TRAP_DISARMED,
             rejected_expressions: OutermostRanges::default(),
             aot_answers: spare.aot_answers,
             spare_of_probes: spare.spare_of_probes,
@@ -1443,9 +1451,6 @@ impl<'s> Program<'s> {
 }
 
 bun_core::declare_scope!(SemaCycles, hidden);
-
-/// The value of `Checker::work_trap` that `Checker::work` never reaches.
-const WORK_TRAP_DISARMED: u64 = u64::MAX;
 
 /// See `Checker::begin_scope`.
 #[must_use]
@@ -2486,6 +2491,8 @@ pub struct Checker<'p, 's> {
     /// The members of the references whose index infos were instantiated up to the limit, where they can't be stored.
     /// `ObjectFlagsMembersResolved` is set at any limit, so the next request reports nothing.
     members_up_to_a_limit: FxHashMap<TypeId, shape::Built<'p>>,
+    /// See `type_of_tuple_length`. The instantiations that their members take are counted already.
+    tuples_with_known_length: crate::util::FxHashSet<TypeId>,
     /// The types of the properties that were requested past 5,000,000 instantiations: `links.resolvedType`.
     property_types_up_to_a_limit: FxHashMap<(Atom, TypeId, MapperId), TypeId>,
     /// The same for `mapped_constraint`: tsgo assigns `constraintType` at any depth, and each level of `Partial<Partial<..>>`
@@ -2709,6 +2716,12 @@ pub struct Checker<'p, 's> {
     skipped_instantiations: instantiate::SkippedInstantiations,
     /// See `keep_bodies_private`.
     keeps_bodies_private: bool,
+    /// See `wait_for_evaluations`.
+    awaits_evaluations: bool,
+    /// What the task has entered in `commit::Evaluations`.
+    evaluations: Vec<commit::OwnEvaluation>,
+    /// How long the checker has waited for evaluations of other tasks.
+    waited_for_evaluations: std::time::Duration,
     /// How many times `members` skipped the inherited members. Each one also counts in `cycles`.
     unresolved_members_hits: u64,
     /// How many times a request for members got the members in place. That covers `unresolved_members_hits`,
@@ -2751,7 +2764,7 @@ pub struct Checker<'p, 's> {
     /// Counts what makes the measurement of one symbol depend on that of another that's still in progress: reads of its
     /// variances, and comparisons of its marker types.
     measurements_crossed: u64,
-    /// The variances that the last commit was discarded for, because no earlier file had decided them.
+    /// The variances that the task was discarded for, because no earlier file had decided them.
     undecided_variances: Vec<Sym>,
     /// How many times variances in `order_dependent` were used.
     order_dependent_uses: u64,
@@ -2800,9 +2813,6 @@ pub struct Checker<'p, 's> {
     /// the calls for a memo that evicts entries, like `FlowMemo::types_with_facts`, which begins
     /// another scope for the same question without computing anything new.
     scopes_begun: u64,
-    /// `enter` takes its slow path when `work` reaches this value. It's the next value of `work`
-    /// while `trap_next_enter_if_needed` says so, and `WORK_TRAP_DISARMED` otherwise.
-    work_trap: u64,
     /// `is_side_effect_free` of the binary expressions with a long chain of binary expressions on their left.
     side_effect_free: std::cell::RefCell<FxHashMap<(FileId, ExprId), bool>>,
     /// `isContextSensitive` of the functions in a long chain where each function returns nothing but the next one.
@@ -3002,6 +3012,8 @@ pub struct Checker<'p, 's> {
     starts_of_discarded_errors: Vec<u32>,
     /// The height of `stack` when each `typeToStringEx` in progress began.
     printing_floors: Vec<usize>,
+    /// The height of `stack` in each `resolveUntypedCall` in progress.
+    untyped_calls: Vec<usize>,
     /// The height of `stack` when each `getTypePredicateFromBody` in progress began.
     predicate_floors: Vec<usize>,
     /// The calls resolved that way, each with its result, or `None` while it's being resolved.
@@ -3845,7 +3857,7 @@ impl<'p, 's> Checker<'p, 's> {
         self.found_cycle = false;
         let used = self.stack_in_use();
         let height = self.stack.len();
-        if self.work == self.work_trap
+        if self.work >= self.task.work_trap.get()
             || used > (self.stack_limit / 2) as isize
             || height >= self.in_progress.len()
             || height == self.stack.capacity()
@@ -3870,10 +3882,14 @@ impl<'p, 's> Checker<'p, 's> {
     #[inline(never)]
     fn enter_slowly(&mut self, q: Query) -> bool {
         let may_start_over = matches!(q, Query::Symbol(_) | Query::Return(..) | Query::Declared(_));
-        let mut is_trapped = self.work == self.work_trap;
-        if self.work == self.trap_of_unwound && !may_start_over && self.unwind_to == usize::MAX {
+        let mut is_trapped = self.work >= self.task.work_trap.get();
+        if self.work == self.trap_of_unwound
+            && !may_start_over
+            && self.unwind_to == usize::MAX
+            && !self.rejects_every_query()
+        {
             is_trapped = false;
-            self.work_trap = self.work + 1;
+            self.task.work_trap.set(self.work + 1);
             self.trap_of_unwound = self.work + 1;
         }
         if (is_trapped || self.is_stack_low()) && self.reject_for_lack_of_stack(q) {
@@ -4127,25 +4143,29 @@ impl<'p, 's> Checker<'p, 's> {
         self.circular_when_unwound.clear();
     }
 
-    /// True if nothing that the rest of the visit computes is kept, and the last round is going to compute it. Every query
-    /// is rejected then. The members of a class are one statement, and each of them would descend the chain again.
-    fn waits_for_last_round(&self) -> bool {
-        self.needs_stack_of_last_round.get() && self.task.was_discarded()
+    /// True if nothing that the rest of the visit computes is kept. It ends at the next statement, but a class with all its
+    /// members is one, and what the types of other files need has no end in sight. The types are still all there if it's
+    /// lowering that asks, unless it's the stack that they lack.
+    fn rejects_every_query(&self) -> bool {
+        self.task.was_discarded()
+            && (!self.answers_lowering || self.needs_stack_of_last_round.get())
     }
 
     /// True if every query is rejected until some frame has been popped. Then a comparison is too: it would expand generic
     /// types that refer to each other without end, because it keeps neither their variances nor any result.
     #[inline]
     fn rejects_comparison(&mut self) -> bool {
-        self.work_trap != WORK_TRAP_DISARMED && self.rejects_comparison_slowly()
+        self.task.work_trap.get() != WORK_TRAP_DISARMED && self.rejects_comparison_slowly()
     }
 
     #[cold]
     #[inline(never)]
     fn rejects_comparison_slowly(&mut self) -> bool {
-        let from = if self.waits_for_last_round() {
-            0
-        } else if self.unwind_to < self.stack.len() && self.unwind_work == self.work + 1 {
+        if self.rejects_every_query() {
+            self.mark_rejected_from(0);
+            return true;
+        }
+        let from = if self.unwind_to < self.stack.len() && self.unwind_work == self.work + 1 {
             self.unwind_to
         } else {
             return false;
@@ -4163,16 +4183,15 @@ impl<'p, 's> Checker<'p, 's> {
     #[cold]
     #[inline(never)]
     fn reject_for_lack_of_stack(&mut self, q: Query) -> bool {
-        if self.waits_for_last_round() {
-            self.work_trap = self.work + 1;
+        if self.rejects_every_query() {
             self.last_enter = EnterOutcome::Rejected;
-            self.bailed_out();
+            self.mark_rejected_from(0);
             return true;
         }
         if self.unwind_to != usize::MAX {
             if self.work == self.unwind_work && self.stack.len() > self.unwind_to {
                 self.unwind_work = self.work + 1;
-                self.work_trap = self.work + 1;
+                self.task.work_trap.set(self.work + 1);
                 self.last_enter = EnterOutcome::Rejected;
                 self.bailed_out_from(self.unwind_to);
                 return true;
@@ -4198,18 +4217,18 @@ impl<'p, 's> Checker<'p, 's> {
         false
     }
 
-    /// Every `enter` takes the slow path while there are `rejected_expressions`, or queries that were unwound, or the last
-    /// round is waited for.
+    /// Every `enter` takes the slow path while there are `rejected_expressions`, or queries that were unwound, or every query is
+    /// rejected.
     fn trap_next_enter_if_needed(&mut self) {
         let rejects = !self.rejected_expressions.is_empty()
             || !self.deeper_than_stack.is_empty()
-            || self.waits_for_last_round();
+            || self.rejects_every_query();
         let has_unwound = !self.unwound.is_empty() || !self.circular_when_unwound.is_empty();
         let next = |is_needed: bool| match is_needed {
             true => self.work + 1,
             false => WORK_TRAP_DISARMED,
         };
-        self.work_trap = next(rejects || has_unwound);
+        self.task.work_trap.set(next(rejects || has_unwound));
         self.trap_of_unwound = next(has_unwound && !rejects);
     }
 
@@ -4309,7 +4328,7 @@ impl<'p, 's> Checker<'p, 's> {
         // Not every query is about an expression or a type node. One that continues regardless ends up here again.
         self.unwind_to = 0;
         self.unwind_work = self.work + 1;
-        self.work_trap = self.work + 1;
+        self.task.work_trap.set(self.work + 1);
         self.forget_restart();
     }
 
@@ -4585,7 +4604,7 @@ impl<'p, 's> Checker<'p, 's> {
         );
         self.last_enter = EnterOutcome::Rejected;
         self.unwind_work = self.work + 1;
-        self.work_trap = self.work + 1;
+        self.task.work_trap.set(self.work + 1);
         self.unwind_to = outermost;
         self.restart_with = Some(Restart {
             innermost,
@@ -6117,6 +6136,62 @@ impl<'p, 's> Checker<'p, 's> {
             Parent::MemberInit(m) => hir[m].init == e,
             Parent::Stmt(s) => s.is_some() && matches!(hir[s].kind, StmtKind::Return(_)),
             _ => false,
+        }
+    }
+
+    /// True if `getReturnTypeFromBody` infers what `func` returns with a check mode. `checkExpressionCached` doesn't store the
+    /// types of the function's expressions then, so `checkReturnStatement` checks them again.
+    fn infers_return_type_with_check_mode(&self, file: FileId, func: FnId) -> bool {
+        let Some(check) = self.context_checking.get(file, func) else {
+            return false;
+        };
+        let is_of_function = |q: &&Query| match **q {
+            Query::Return(of, f) | Query::ReturnAtFirstLook(of, f) => (of, f) == (file, func),
+            _ => false,
+        };
+        check.has_check_mode
+            && matches!(
+                self.stack.iter().rfind(is_of_function),
+                Some(Query::ReturnAtFirstLook(..))
+            )
+    }
+
+    /// True if `e` is checked with a check mode, as `checkExpressionWithContextualType` checks an argument of a call that's
+    /// being resolved. `resolveUntypedCall` has none.
+    fn is_checking_argument(&self, file: FileId, e: ExprId) -> bool {
+        use crate::bind::Parent;
+        let is_check = |q: &Query| matches!(q, Query::Expr(..) | Query::LiteralProp(..));
+        let Some(at) = self.stack.iter().rposition(|q| !is_check(q)) else {
+            return false;
+        };
+        let Query::Call(of, call) = self.stack[at] else {
+            return false;
+        };
+        if of != file || self.untyped_calls.last() == Some(&(at + 1)) {
+            return false;
+        }
+        let (hir, bound) = (self.hir(file), self.bound(file));
+        let mut part = e;
+        loop {
+            part = match bound.parent_of_expr(part) {
+                Parent::Expr(around) if around == call => {
+                    return match hir[call].kind {
+                        ExprKind::Call(c) | ExprKind::New(c) => hir[c].callee != part,
+                        _ => true,
+                    };
+                }
+                Parent::Prop(p) if hir[p].kind != PropKind::Spread => bound.prop_owner[p.idx()],
+                Parent::Expr(around) if around.is_some() => match hir[around].kind {
+                    ExprKind::Array(_)
+                    | ExprKind::Cond { .. }
+                    | ExprKind::Binary { .. }
+                    | ExprKind::Assign { .. }
+                    | ExprKind::As { .. }
+                    | ExprKind::AsConst(_) => around,
+                    _ => return false,
+                },
+                _ => return false,
+            };
         }
     }
 

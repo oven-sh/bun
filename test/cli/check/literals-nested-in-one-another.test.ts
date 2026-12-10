@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { bunExe, tempDir } from "harness";
+import { bunEnv, bunExe, tempDir } from "harness";
 import { run } from "../../aot/harness/run";
 
 const tsconfig = JSON.stringify({
@@ -127,4 +127,27 @@ test("literals nested 100 deep are what they are nested 2 deep", async () => {
 test("literals nested 300 deep are what they are nested 2 deep", async () => {
   const [shallow, deep] = await Promise.all([messages(2), messages(300)]);
   expect(deep).toEqual(shallow);
+});
+
+test.each([
+  ["{ [key]: all }", 52],
+  ["{ a: { [key]: all } }", 57],
+  ["{ a: [{ [key]: all }] }", 58],
+  ["{ ...{ a: { [key]: all } } }", 62],
+])("a loop can put a literal into itself under a key of an invalid type: %s", async (literal, column) => {
+  using dir = tempDir("check-literals-nested-in-one-another", {
+    "tsconfig.json": JSON.stringify({
+      compilerOptions: { ...JSON.parse(tsconfig).compilerOptions, noImplicitAny: true },
+    }),
+    "a.ts": `declare const keys: unknown[]; let all;
+for (const key of keys) { all?.toString(); all = ${literal}; }
+export {};
+`,
+  });
+  const command = [bunExe(), "check", "--no-pretty"];
+  const { stdout, exitCode } = await run(command, String(dir), { ...bunEnv, NO_COLOR: "1" });
+  expect(stdout.split("\n").filter(line => line.includes("error TS"))).toEqual([
+    `a.ts(2,${column}): error TS2464: A computed property name must be of type 'string', 'number', 'symbol', or 'any'.`,
+  ]);
+  expect(exitCode).toBe(1);
 });

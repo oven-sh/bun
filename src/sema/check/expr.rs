@@ -5684,6 +5684,24 @@ impl<'p, 's> Checker<'p, 's> {
         trim_trivia_end(before_signature).ends_with(b"?")
     }
 
+    fn is_assignable_to_key(&mut self, ty: TypeId) -> bool {
+        let any_key = self.union(&[TypeId::STRING, TypeId::NUMBER, TypeId::SYMBOL]);
+        self.is_assignable(ty, any_key)
+    }
+
+    /// Whether the member `p` of an object literal has a name of a type that no name can have. It's no part of the literal's
+    /// type.
+    pub(super) fn has_invalid_name(&mut self, file: FileId, p: PropId) -> bool {
+        let PropKey::Computed(k) = self.hir(file)[p].key else {
+            return false;
+        };
+        if self.name_of_literal_member(file, p).is_some() {
+            return false;
+        }
+        let key = self.type_of_expr(file, k);
+        !self.is_assignable_to_key(key)
+    }
+
     /// `getObjectLiteralIndexInfo` for each of string, number and symbol that's the type of a
     /// computed name among `run`, some members of an object literal (`checkObjectLiteral`). The
     /// value type covers every member of `run` with a name of that kind.
@@ -5710,8 +5728,7 @@ impl<'p, 's> Checker<'p, 's> {
                 expected[2] = true;
             } else {
                 // A key of any other type is an error and contributes nothing.
-                let any_key = self.union(&[TypeId::STRING, TypeId::NUMBER, TypeId::SYMBOL]);
-                expected[0] |= self.is_assignable(key, any_key);
+                expected[0] |= self.is_assignable_to_key(key);
             }
         }
         if !expected.contains(&true) {

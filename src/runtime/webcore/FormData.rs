@@ -7,6 +7,7 @@ use bun_jsc::bindgen::JsHeap;
 use bun_jsc::{DOMFormData, JSGlobalObject, JSValue, JsError, JsResult};
 use bun_semver::{self, SlicedString};
 use core::ffi::c_void;
+use std::borrow::Cow;
 
 use crate::generated_bindgen::blob::BlobOrBuildArtifact;
 use crate::webcore::Blob;
@@ -17,7 +18,62 @@ declare_scope!(FormData, visible);
 
 pub(crate) struct FormData {}
 
-pub(crate) use bun_core::form_data::Encoding;
+/// What separates the parts of a multipart body. It is never empty.
+pub(crate) struct Boundary(Box<[u8]>);
+
+impl Boundary {
+    fn new(boundary: Cow<'_, [u8]>) -> Option<Boundary> {
+        (!boundary.is_empty()).then(|| Boundary(boundary.into()))
+    }
+}
+
+impl core::ops::Deref for Boundary {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        &self.0
+    }
+}
+
+/// The parser that `formData()` runs.
+pub(crate) enum Encoding {
+    URLEncoded,
+    Multipart(Boundary),
+}
+
+impl Encoding {
+    pub(crate) fn get(content_type: &[u8]) -> Option<Encoding> {
+        // In any case (RFC 2045 §5.1), and anywhere in the value: Fetch would compare the essence.
+        if contains_media_type(content_type, b"application/x-www-form-urlencoded") {
+            return Some(Encoding::URLEncoded);
+        }
+        if !contains_media_type(content_type, b"multipart/form-data") {
+            return None;
+        }
+        let boundary = MimeType::parameter(content_type, b"boundary")?;
+        Boundary::new(boundary).map(Encoding::Multipart)
+    }
+}
+
+/// `strings::contains_case_insensitive_ascii` for a `media_type`, which compares only where its `/` can be.
+fn contains_media_type(content_type: &[u8], media_type: &[u8]) -> bool {
+    if strings::starts_with_case_insensitive_ascii(content_type, media_type) {
+        return true;
+    }
+    if content_type.len() <= media_type.len() {
+        return false;
+    }
+    let slash = strings::index_of_char_usize(media_type, b'/').expect("a media type has a `/`");
+    let mut from = slash + 1;
+    while let Some(found) = strings::index_of_char_usize(&content_type[from..], b'/') {
+        let at = from + found;
+        if strings::starts_with_case_insensitive_ascii(&content_type[at - slash..], media_type) {
+            return true;
+        }
+        from = at + 1;
+    }
+    false
+}
 
 /// Raw slice into the input buffer. Not using `bun.Semver.String` because
 /// file bodies are binary data that can contain null bytes, which
@@ -75,9 +131,9 @@ pub(crate) fn from_bytes(
     input: &[u8],
     boundary: Option<&[u8]>,
 ) -> JsResult<JSValue> {
-    let encoding = match boundary {
-        Some(boundary) if !boundary.is_empty() => Encoding::Multipart(Box::from(boundary)),
-        _ => Encoding::URLEncoded,
+    let encoding = match boundary.map(Cow::Borrowed).and_then(Boundary::new) {
+        Some(boundary) => Encoding::Multipart(boundary),
+        None => Encoding::URLEncoded,
     };
     // SAFETY: parsing runs no JavaScript, and nor does making the `FormData` or appending to it. An append that throws
     // ends the parse.

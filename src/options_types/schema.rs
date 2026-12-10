@@ -57,8 +57,10 @@ pub mod api {
     /// lives on the process-lifetime `Transpiler` (LSan-rooted in build_command.rs).
     #[derive(Clone, Debug, Default)]
     pub struct TransformOptions {
-        /// jsx
+        /// What bunfig.toml, or the `jsx` option of `Bun.build()`, states about JSX.
         pub jsx: Option<Jsx>,
+        /// What the `--jsx-*` flags state. They go before `jsx`.
+        pub jsx_flags: Option<Jsx>,
         /// tsconfig_override
         pub tsconfig_override: Option<Box<[u8]>>,
         /// origin
@@ -441,7 +443,7 @@ pub mod api {
         Classic = 2,
     }
 
-    /// JSX transform configuration (factory, fragment, runtime, …).
+    /// What a source states about JSX: an empty name and `JsxRuntime::_none` are not stated.
     #[derive(Clone, Debug, Default)]
     pub struct Jsx {
         pub factory: Box<[u8]>,
@@ -449,8 +451,54 @@ pub mod api {
         pub fragment: Box<[u8]>,
         /// `None`: whoever built this did not say development or production.
         pub development: Option<bool>,
+        /// `development` is what a `--jsx-*` flag stands for, and nobody stated it.
+        pub development_is_implied: bool,
         pub import_source: Box<[u8]>,
         pub side_effects: bool,
+    }
+
+    impl Jsx {
+        fn lay_over(&self, mut below: Jsx) -> Jsx {
+            for (name, below) in [
+                (&self.factory, &mut below.factory),
+                (&self.fragment, &mut below.fragment),
+                (&self.import_source, &mut below.import_source),
+            ] {
+                if !name.is_empty() {
+                    below.clone_from(name);
+                }
+            }
+            if self.runtime != JsxRuntime::_none {
+                below.runtime = self.runtime;
+            }
+            if self.development.is_some() {
+                below.development_is_implied =
+                    self.development_is_implied && below.development != self.development;
+                below.development = self.development;
+            }
+            below.side_effects = self.side_effects;
+            below
+        }
+    }
+
+    impl TransformOptions {
+        /// `jsx_flags` over `jsx`. `None`: nothing but tsconfig.json has a say.
+        pub fn user_jsx(&self) -> Option<Jsx> {
+            match &self.jsx_flags {
+                Some(flags) => Some(flags.lay_over(self.jsx.clone().unwrap_or_default())),
+                None => self.jsx.clone(),
+            }
+        }
+
+        pub fn has_user_jsx(&self) -> bool {
+            self.jsx.is_some() || self.jsx_flags.is_some()
+        }
+
+        /// `development` of `user_jsx`
+        pub fn user_jsx_development(&self) -> Option<bool> {
+            let of = |jsx: &Option<Jsx>| jsx.as_ref()?.development;
+            of(&self.jsx_flags).or_else(|| of(&self.jsx))
+        }
     }
 
     /// Parallel-array string→string map as transmitted on the wire.

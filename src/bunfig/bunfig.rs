@@ -1146,7 +1146,7 @@ impl Parser<'_, '_> {
         let mut jsx_factory: Box<[u8]> = Box::default();
         let mut jsx_fragment: Box<[u8]> = Box::default();
         let mut jsx_import_source: Box<[u8]> = Box::default();
-        let mut jsx_runtime = api::JsxRuntime::Automatic;
+        let mut jsx_runtime = api::JsxRuntime::_none;
         let mut jsx_dev: Option<bool> = None;
 
         if let Some(expr) = json.get(b"jsx") {

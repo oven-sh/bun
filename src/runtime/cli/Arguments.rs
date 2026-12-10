@@ -2013,46 +2013,19 @@ pub(crate) fn parse(cmd: CommandTag, ctx: Context<'_>) -> crate::Result<api::Tra
         }
     }
 
-    if jsx_factory.is_some()
-        || jsx_fragment.is_some()
-        || jsx_import_source.is_some()
-        || jsx_runtime.is_some()
-    {
-        let default_factory: &[u8] = b"";
-        let default_fragment: &[u8] = b"";
-        let default_import_source: &[u8] = b"";
+    let flags = api::Jsx {
+        factory: jsx_factory.unwrap_or_default().into(),
+        fragment: jsx_fragment.unwrap_or_default().into(),
+        import_source: jsx_import_source.unwrap_or_default().into(),
+        runtime: jsx_runtime.map_or(api::JsxRuntime::_none, resolve_jsx_runtime),
         // Outside `bun build`, a `--jsx-*` flag selects the production runtime, as it has since 1.2.3.
-        let development = |of_bunfig: Option<bool>| if is_build { of_bunfig } else { Some(false) };
-        if opts.jsx.is_none() {
-            opts.jsx = Some(api::Jsx {
-                factory: jsx_factory.unwrap_or(default_factory).into(),
-                fragment: jsx_fragment.unwrap_or(default_fragment).into(),
-                import_source: jsx_import_source.unwrap_or(default_import_source).into(),
-                runtime: if let Some(runtime) = jsx_runtime {
-                    resolve_jsx_runtime(runtime)
-                } else {
-                    api::JsxRuntime::Automatic
-                },
-                development: development(None),
-                side_effects: jsx_side_effects,
-            });
-        } else {
-            let prev = opts.jsx.take().unwrap();
-            opts.jsx = Some(api::Jsx {
-                factory: jsx_factory.map(Box::<[u8]>::from).unwrap_or(prev.factory),
-                fragment: jsx_fragment.map(Box::<[u8]>::from).unwrap_or(prev.fragment),
-                import_source: jsx_import_source
-                    .map(Box::<[u8]>::from)
-                    .unwrap_or(prev.import_source),
-                runtime: if let Some(runtime) = jsx_runtime {
-                    resolve_jsx_runtime(runtime)
-                } else {
-                    prev.runtime
-                },
-                development: development(prev.development),
-                side_effects: jsx_side_effects,
-            });
-        }
+        development: (!is_build).then_some(false),
+        development_is_implied: !is_build,
+        side_effects: jsx_side_effects,
+    };
+    let names = [&flags.factory, &flags.fragment, &flags.import_source];
+    if flags.runtime != api::JsxRuntime::_none || names.iter().any(|name| !name.is_empty()) {
+        opts.jsx_flags = Some(flags);
     }
 
     if is_build {

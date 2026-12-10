@@ -185,7 +185,7 @@ pub(crate) mod js_bundler {
                 jsx: api::Jsx {
                     factory: Box::default(),
                     fragment: Box::default(),
-                    runtime: api::JsxRuntime::Automatic,
+                    runtime: api::JsxRuntime::_none,
                     import_source: Box::default(),
                     development: None,
                     ..Default::default()

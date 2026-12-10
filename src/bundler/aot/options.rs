@@ -10,8 +10,9 @@ use bun_ast::{Loader, Loc, Log};
 use bun_core::strings;
 use bun_glob::{BunGlobWalker, detect_glob_syntax, walk};
 use bun_options_types::aot_options::AotOptions;
+use bun_options_types::schema::api;
 use bun_paths::{MAX_PATH_BYTES, Path};
-use bun_sema::resolve::{CodeOptions, JsxRuntime, JsxSettings};
+use bun_sema::resolve::{CodeOptions, JsxRuntime, JsxSettings, JsxStated};
 use bun_sema::util::{FxHashSet, SharedSort};
 use bun_sema_driver::Libs;
 use bun_sema_driver::host::{check_entry_point_dirs, from_argument, from_native, to_native};
@@ -249,8 +250,19 @@ fn code_options(input: &OptionsInput<'_, '_, '_>) -> CodeOptions {
     .collect();
 
     code.jsx = jsx_settings(&options.jsx);
+    code.jsx_stated = (options.transform_options.user_jsx())
+        .map_or_else(JsxStated::default, |user| jsx_stated(&user));
     code.forced_jsx_development = Some(options.forced_jsx_development());
     code
+}
+
+fn jsx_stated(user: &api::Jsx) -> JsxStated {
+    JsxStated {
+        runtime: user.runtime != api::JsxRuntime::_none,
+        factory: !user.factory.is_empty(),
+        fragment: !user.fragment.is_empty(),
+        import_source: !user.import_source.is_empty(),
+    }
 }
 
 fn jsx_settings(pragma: &jsx::Pragma) -> JsxSettings {

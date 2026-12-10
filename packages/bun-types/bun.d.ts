@@ -3886,7 +3886,8 @@ declare module "bun" {
     tsconfig?: string;
 
     /**
-     * JSX configuration options
+     * JSX configuration options. An option given here wins over the same
+     * option in the `tsconfig.json` of the project.
      */
     jsx?: {
       /**
@@ -3932,9 +3933,6 @@ declare module "bun" {
        * `true`. `"production"`, in that `define` or in the environment, means
        * `false`. `NODE_ENV=development` in the environment means `true` when no
        * `define` sets `process.env.NODE_ENV`.
-       *
-       * With `env: "inline"` or an `env` prefix, a `tsconfig.json` that says
-       * `"react-jsx"` or `"react-jsxdev"` also goes before this option.
        */
       development?: boolean;
     };

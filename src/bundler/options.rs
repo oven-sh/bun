@@ -1431,7 +1431,7 @@ impl<'a> BundleOptions<'a> {
 
     pub(crate) fn forced_jsx_development(&self) -> bool {
         // React picks its build when the bundle runs, and only its development build has `jsxDEV`.
-        if self.node_env_at_runtime && self.stated_jsx_development() != Some(true) {
+        if self.node_env_at_runtime && self.transform_options.user_jsx_development() != Some(true) {
             return false;
         }
         match self.force_node_env {
@@ -1476,17 +1476,12 @@ impl<'a> BundleOptions<'a> {
         self.node_env_at_runtime = false;
     }
 
-    /// `transform_options.jsx` is there, and neither it nor `NODE_ENV` says development or production.
+    /// `TransformOptions::user_jsx` is there, and neither it nor `NODE_ENV` says development or production.
     pub(crate) fn leaves_jsx_development_to_tsconfig(&self) -> bool {
         self.force_node_env == ForceNodeEnv::Unspecified
             && !self.production
-            && self.transform_options.jsx.is_some()
-            && self.stated_jsx_development().is_none()
-    }
-
-    /// Development or production, as bunfig.toml, a `--jsx-*` flag or `Bun.build({ jsx })` says.
-    fn stated_jsx_development(&self) -> Option<bool> {
-        self.transform_options.jsx.as_ref()?.development
+            && self.transform_options.has_user_jsx()
+            && self.transform_options.user_jsx_development().is_none()
     }
 
     /// Per-worker deep clone — replaces the prior bitwise
@@ -1888,8 +1883,8 @@ impl<'a> BundleOptions<'a> {
             opts.origin = bun_url::OwnedURL::from_href(origin.clone());
         }
 
-        if let Some(jsx_opts) = &transform.jsx {
-            opts.jsx = jsx::Pragma::from_api(jsx_opts.clone());
+        if let Some(user_jsx) = transform.user_jsx() {
+            opts.jsx = jsx::Pragma::from_api(user_jsx);
         }
 
         if !transform.extension_order.is_empty() {

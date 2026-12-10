@@ -419,33 +419,17 @@ impl core::fmt::Display for EntryPointFailure<'_> {
     }
 }
 
-/// D042: resolver-side and bundler-side `jsx::Pragma` are now the SAME
-/// nominal type (`bun_options_types::jsx::Pragma`). Identity clone; kept so
-/// existing call sites compile unchanged.
-#[inline(always)]
-fn jsx_pragma_from_resolver(
-    src: &bun_resolver::tsconfig_json::options::jsx::Pragma,
-) -> crate::options_impl::jsx::Pragma {
-    src.clone()
-}
-
-/// D042: types unified — delegate to the resolver's own
-/// `TSConfigJSON::merge_jsx` (5-field conditional copy keyed on `jsx_flags`).
-#[inline]
-fn merge_tsconfig_jsx_into(tsconfig: &TSConfigJSON, out: &mut crate::options_impl::jsx::Pragma) {
-    *out = tsconfig.merge_jsx(core::mem::take(out));
-}
-
 impl<'a> Transpiler<'a> {
     /// Configures JSX, decorators and class fields from the top-level directory's `tsconfig.json`.
     pub fn configure_from_tsconfig(&mut self) {
         // Most of the time, this will already be cached
         let top_level_dir = Fs::FileSystem::get().top_level_dir();
         if let Ok(Some(root_dir)) = self.resolver.read_dir_info(top_level_dir) {
+            self.note_stated_jsx(root_dir);
             if let Some(tsconfig) = self.resolver.tsconfig_json(root_dir) {
                 // If we don't explicitly pass JSX, try to get it from the root tsconfig
-                if self.options.transform_options.jsx.is_none() {
-                    self.options.jsx = jsx_pragma_from_resolver(&tsconfig.jsx);
+                if !self.options.transform_options.has_user_jsx() {
+                    self.options.jsx = tsconfig.merge_jsx(core::mem::take(&mut self.options.jsx));
                 } else if self.options.leaves_jsx_development_to_tsconfig()
                     && let Some(development) = tsconfig.jsx_development()
                 {
@@ -457,6 +441,13 @@ impl<'a> Transpiler<'a> {
                     self.options.use_define_for_class_fields = v;
                 }
             }
+        }
+    }
+
+    /// Tells the resolver which JSX options the tsconfig.json of `working_directory` must not decide.
+    fn note_stated_jsx(&mut self, working_directory: &bun_resolver::DirInfo) {
+        if let Some(user_jsx) = self.options.transform_options.user_jsx() {
+            self.resolver.note_stated_jsx(&user_jsx, working_directory);
         }
     }
 
@@ -513,8 +504,12 @@ impl<'a> Transpiler<'a> {
                     _ => return Ok(()),
                 };
 
+                self.note_stated_jsx(dir_info);
                 if let Some(tsconfig) = self.resolver.tsconfig_json(dir_info) {
-                    merge_tsconfig_jsx_into(&tsconfig, &mut self.options.jsx);
+                    self.options.jsx = tsconfig.merge_jsx_under(
+                        &self.resolver.stated_jsx,
+                        core::mem::take(&mut self.options.jsx),
+                    );
                 }
 
                 // Copy the listing's basenames out under `entries_mutex`,
@@ -2344,7 +2339,7 @@ impl<'a> Transpiler<'a> {
             | options::Loader::Md => {
                 // borrowck — `parse` consumes `&mut self`, so capture
                 // the option fields needed for `ParseOptions` first.
-                let jsx = jsx_pragma_from_resolver(&resolve_result.jsx);
+                let jsx = resolve_result.jsx.clone();
                 let dirname_fd = resolve_result.dirname_fd;
                 let emit_decorator_metadata = resolve_result.flags.emit_decorator_metadata();
                 let experimental_decorators = resolve_result.flags.experimental_decorators();

@@ -281,7 +281,9 @@ impl Pragma {
             pragma.factory = factory;
         }
 
-        pragma.runtime = Runtime::from(jsx.runtime);
+        if jsx.runtime != api::JsxRuntime::_none {
+            pragma.runtime = Runtime::from(jsx.runtime);
+        }
         pragma.side_effects = jsx.side_effects;
 
         if !jsx.import_source.is_empty() {

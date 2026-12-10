@@ -392,5 +392,5 @@ pub(crate) fn prompt<'a>(
     // *  Too complex for server context.
 
     // 9. Return result.
-    Ok(result.to_js(global))
+    Ok(result.to_js(cx.global()))
 }

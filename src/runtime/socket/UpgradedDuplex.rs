@@ -722,7 +722,7 @@ impl bun_event_loop::Taskable for UpgradedDuplexFree {
 // freed, so a non-null data pointer is live for the call.
 
 /// Any thread can emit an event on the duplex.
-fn data_of_listener(cx: &JsScope<'_>, listener: JsLocal<'_>) -> JsResult<Option<*mut c_void>> {
+fn data_of_listener(cx: &mut JsScope<'_>, listener: JsLocal<'_>) -> JsResult<Option<*mut c_void>> {
     if !js_threads::is_in_heap_of_this_thread(listener.to_js()) {
         return Err(js_threads::throw_concurrent_access_error(
             cx.global(),

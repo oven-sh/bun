@@ -123,6 +123,7 @@ impl Heap {
             }
         }
         let shard = SHARDS.take()?;
+        shard.slices_filled.set(0);
         let _guard = self.lock.lock();
         shard.next_of_heap.set(self.others.get());
         self.others.set(Some(shard));

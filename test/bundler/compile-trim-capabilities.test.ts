@@ -116,9 +116,7 @@ if (isASAN)
           compile: { outfile: join(folder, "named"), aot: true, trim: true, ...(executablePath && { executablePath }) },
         });
         const file = readFileSync(join(folder, "named"));
-        expect(
-          namesOf(placesLeftThatCall(file, startsAProgram.functions)).filter(name => !sendsACrashReport.includes(name)),
-        ).toEqual([]);
+        expect(placesLeftThatCall(file, startsAProgram.functions).map(({ name }) => name)).toEqual(sendsACrashReport);
         expect(placesThatMakeSystemCalls(file, startsAProgram.systemCalls)).toEqual([]);
         expect(await run([join(folder, "named")], folder)).toEqual(saysHello);
       },

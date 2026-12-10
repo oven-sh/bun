@@ -46,7 +46,7 @@ pub(crate) struct Shard {
     /// The current page was on a list of this shard.
     is_reusing: [AtomicBool; CLASSES],
     /// Since the thread last saw a free in a page that is not current.
-    slices_filled: AtomicU32,
+    pub(crate) slices_filled: AtomicU32,
     rings: [Ring; List::IN_SHARD],
     /// The last orphan of each class that the thread freed in. The record may be another page's by now.
     pub(crate) last_foreign: [Link<Page>; CLASSES],

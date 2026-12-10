@@ -167,7 +167,7 @@ describe.concurrent("nothing else is shared", () => {
         for (let i = 0; i < 3; i++) yield { i };
       }
       async function* later() {
-        for (const number of numbers()) yield await new Promise(resolve => setTimeout(resolve, 0, number));
+        for (const number of numbers()) yield await new Promise(resolve => setImmediate(resolve, number));
       }
       const thread = new Thread(async () => {
         const list = [];
@@ -268,7 +268,7 @@ describe.concurrent("it is found to be shared", () => {
     ({ __proto__: { x }, m() { return super.x; } }).m()
     ({ __proto__: { set y(v) { this.x = v; } }, m() { super.y = x; return this.x; } }).m()
     (key => ({ [key]: x })[key])(Symbol())
-    ({ x })[{ toString: () => "x" }]
+    ({ __proto__: null, x })[{ toString: () => "x" }]
     ({ undefined: x })[[][0]]
     ({ "-1.5": x })[-1.5]
     [x]["0"]

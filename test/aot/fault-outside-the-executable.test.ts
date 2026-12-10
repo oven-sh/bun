@@ -5,9 +5,6 @@ import { locksEnvironment } from "./hardened";
 import { run as runCommand } from "./harness/run";
 import { test } from "./supported";
 
-const isCovered = isWindows && !isArm64 && !isASAN;
-if (!isCovered) console.error("SKIPPED: fault-outside-the-executable.test.ts: it is about Windows on x64 alone");
-
 // The store that faults is an instruction of ntdll. What reports it is found through the frames of the program, the innermost of
 // which are of compiled code.
 const main = `import { dlopen } from "bun:ffi";
@@ -45,7 +42,7 @@ async function readExceptionDirectory(path: string) {
   return { hasRow: row.getUint32(0, true) >= payload.address, room };
 }
 
-test.skipIf(!isCovered)(
+test.skipIf(!isWindows || isArm64 || isASAN)(
   "a fault outside the executable under compiled code is reported",
   async () => {
     using dir = tempDir("fault-outside-the-executable", { "main.ts": main });

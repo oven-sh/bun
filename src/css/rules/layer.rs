@@ -123,9 +123,6 @@ impl<'bump, R> LayerBlockRule<'bump, R> {
         dest: &mut Printer,
         ctx: Option<&StyleContext<'_, 'bump>>,
     ) -> Result<(), PrintErr> {
-        // #[cfg(feature = "sourcemap")]
-        // dest.add_mapping(self.loc);
-
         block_to_css(self.name.as_ref(), dest, |d| self.rules.to_css(d, ctx))
     }
 }
@@ -171,8 +168,6 @@ impl LayerStatementRule<'_> {
     }
 
     pub fn to_css(&self, dest: &mut Printer) -> Result<(), PrintErr> {
-        // #[cfg(feature = "sourcemap")]
-        // dest.add_mapping(self.loc);
         statement_to_css(self.names.slice(), dest)
     }
 }

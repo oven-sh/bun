@@ -175,13 +175,7 @@ impl<'bump> DeclarationBlock<'bump> {
 
         while let Some(res) = parser.next() {
             if let Err(e) = res {
-                if options.error_recovery {
-                    options.warn(&e);
-                    continue;
-                }
-                // `declarations`/`important_declarations` are bumpalo Vec<Property> and
-                // drop on this early return; freeing them is implicit via Drop.
-                return Err(e);
+                options.recover(parser.input, e)?;
             }
         }
 
@@ -279,13 +273,13 @@ pub(crate) fn parse_declaration<'bump>(
 }
 
 /// The class a `composes` declaration composes into. Warns and returns `None` where it is not allowed.
-fn composing_class_or_warn(
-    state: css::ComposesState,
+fn composing_classes_or_warn<'bump>(
+    state: css::ComposesState<'bump>,
     source_location: css::SourceLocation,
     options: &css::ParserOptions,
-) -> Option<bun_ast::Ref> {
+) -> &'bump [bun_ast::Ref] {
     match state {
-        css::ComposesState::Allow { class, .. } => return Some(class),
+        css::ComposesState::Allow { classes, .. } => return classes,
         css::ComposesState::DisallowEntirely => options.warn_fmt(
             format_args!("\"composes\" is not valid here"),
             source_location.line,
@@ -304,11 +298,11 @@ fn composing_class_or_warn(
                 text: b"The parent selector is not a single class selector because of the syntax here:"
                     .as_slice()
                     .into(),
-                location: Some(info.to_logger_location(options.filename)),
+                location: Some(options.source.locate(info)),
             }]),
         ),
     }
-    None
+    &[]
 }
 
 pub(crate) fn parse_declaration_impl<'bump, C>(
@@ -331,19 +325,20 @@ where
     ) {
         delimiters |= css::Delimiters::CURLY_BRACKET;
     }
-    let mut composing_class = None;
+    let mut composing_classes: &[bun_ast::Ref] = &[];
     if input.flags.css_modules() && matches!(property_id, css::PropertyId::Composes) {
-        composing_class = composing_class_or_warn(
+        composing_classes = composing_classes_or_warn(
             composes_ctx.composes_state(),
             input.current_source_location(),
             options,
         );
-        if composing_class.is_none() {
+        if composing_classes.is_empty() {
             // Dropped unread: its `from "<file>"` must not import the file.
             while input.next().is_ok() {}
             return Ok(());
         }
     }
+    let location = input.current_source_location();
     let property = input.parse_until_before(delimiters, |input2: &mut css::Parser| {
         css::Property::parse(property_id, input2, options)
     })?;
@@ -355,8 +350,22 @@ where
         .is_ok();
     input.expect_exhausted()?;
 
-    if let (Some(class), css::Property::Composes(composes)) = (composing_class, &property) {
-        composes_ctx.record_composes(class, composes);
+    if let css::PropertyId::Custom(CustomPropertyName::Unknown(_)) = property_id
+        && let Some(corrected) = crate::properties::typos::maybe_correct_declaration_typo(name)
+    {
+        options.warn_fmt(
+            format_args!(
+                "{} is not a known CSS property. Did you mean \"{corrected}\"?",
+                bun_core::fmt::quote(name),
+            ),
+            location.line,
+            location.column,
+        );
+    }
+    if let css::Property::Composes(composes) = &property {
+        for &class in composing_classes {
+            composes_ctx.record_composes(class, composes);
+        }
     }
     if important {
         important_declarations.push(property);

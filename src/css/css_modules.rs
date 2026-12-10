@@ -2,7 +2,7 @@ use core::fmt::Arguments;
 
 use bun_alloc::Arena as Bump;
 use bun_alloc::ArenaVec as BumpVec;
-use bun_ast::{ImportRecord, Log, Range, Ref, Source};
+use bun_ast::{ImportRecord, Loader, Log, Range, Ref, Source};
 use bun_collections::ArrayHashMap;
 use bun_core::StackCheck;
 use bun_core::fmt::quote;
@@ -103,16 +103,31 @@ pub struct Config {
     /// Whether to scope custom identifiers
     /// Default is `true`.
     pub(crate) custom_idents: bool,
+
+    /// Whether only the names under `:local` are scoped.
+    pub(crate) is_global_by_default: bool,
 }
 
-impl Default for Config {
-    fn default() -> Self {
-        Self {
+impl Config {
+    /// `None` if the file is not a CSS module.
+    pub fn for_file(loader: Loader, path: &[u8]) -> Option<Self> {
+        is_module(loader, path).then(|| Self {
             pattern: Pattern::default(),
             dashed_idents: false,
             animation: true,
             custom_idents: true,
-        }
+            is_global_by_default: loader == Loader::GlobalCss,
+        })
+    }
+}
+
+pub fn is_module(loader: Loader, path: &[u8]) -> bool {
+    const SUFFIX: &[u8] = b".module.css";
+    match loader {
+        Loader::LocalCss | Loader::GlobalCss => true,
+        // Unlike in esbuild: plugins return the "css" loader for these files too.
+        Loader::Css => path.len() > SUFFIX.len() && path.ends_with(SUFFIX),
+        _ => false,
     }
 }
 
@@ -188,11 +203,6 @@ pub enum Segment {
 #[inline]
 fn hash<'a>(bump: &'a Bump, args: Arguments<'_>, at_start: bool) -> &'a [u8] {
     bun_base64::wyhash_url_safe(bump, args, at_start)
-}
-
-pub fn is_module_path(path: &[u8]) -> bool {
-    const SUFFIX: &[u8] = b".module.css";
-    path.len() > SUFFIX.len() && path.ends_with(SUFFIX)
 }
 
 pub fn scoped_name(scratch: &Bump, pretty_path: &[u8], local: &[u8]) -> Box<[u8]> {

@@ -344,9 +344,6 @@ impl<'bump, R> ContainerRule<'bump, R> {
         dest: &mut Printer,
         ctx: Option<&StyleContext<'_, 'bump>>,
     ) -> core::result::Result<(), PrintErr> {
-        // #[cfg(feature = "sourcemap")]
-        // dest.add_mapping(self.loc);
-
         dest.write_str("@container ")?;
         if let Some(name) = &self.name {
             name.to_css(dest)?;

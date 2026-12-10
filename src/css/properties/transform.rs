@@ -345,21 +345,12 @@ impl Transform {
                 z.to_css(dest)?;
                 dest.write_char(b')')?;
             }
+            // A 3D function stays one, also where it has no depth: browsers render it on a layer of its own.
+            // https://github.com/evanw/esbuild/issues/2057
             Transform::Translate3d { x, y, z } => {
-                if dest.minify && !x.is_zero() && y.is_zero() && z.is_zero() {
-                    dest.write_str("translate(")?;
-                    x.to_css(dest)?;
-                } else if dest.minify && x.is_zero() && !y.is_zero() && z.is_zero() {
-                    dest.write_str("translateY(")?;
-                    y.to_css(dest)?;
-                } else if dest.minify && x.is_zero() && y.is_zero() && !z.is_zero() {
+                if dest.minify && x.is_zero() && y.is_zero() {
                     dest.write_str("translateZ(")?;
                     z.to_css(dest)?;
-                } else if dest.minify && z.is_zero() {
-                    dest.write_str("translate(")?;
-                    x.to_css(dest)?;
-                    dest.delim(b',', false)?;
-                    y.to_css(dest)?;
                 } else {
                     dest.write_str("translate3d(")?;
                     x.to_css(dest)?;
@@ -412,23 +403,9 @@ impl Transform {
                 let x: f32 = sx.into_f32();
                 let y: f32 = sy.into_f32();
                 let z: f32 = sz.into_f32();
-                if dest.minify && z == 1.0 && x == y {
-                    dest.write_str("scale(")?;
-                    CSSNumberFns::to_css(x, dest)?;
-                } else if dest.minify && x != 1.0 && y == 1.0 && z == 1.0 {
-                    dest.write_str("scaleX(")?;
-                    CSSNumberFns::to_css(x, dest)?;
-                } else if dest.minify && x == 1.0 && y != 1.0 && z == 1.0 {
-                    dest.write_str("scaleY(")?;
-                    CSSNumberFns::to_css(y, dest)?;
-                } else if dest.minify && x == 1.0 && y == 1.0 && z != 1.0 {
+                if dest.minify && x == 1.0 && y == 1.0 {
                     dest.write_str("scaleZ(")?;
                     CSSNumberFns::to_css(z, dest)?;
-                } else if dest.minify && z == 1.0 {
-                    dest.write_str("scale(")?;
-                    CSSNumberFns::to_css(x, dest)?;
-                    dest.delim(b',', false)?;
-                    CSSNumberFns::to_css(y, dest)?;
                 } else {
                     dest.write_str("scale3d(")?;
                     CSSNumberFns::to_css(x, dest)?;
@@ -465,9 +442,6 @@ impl Transform {
                     angle.to_css_with_unitless_zero(dest)?;
                 } else if dest.minify && *x == 0.0 && *y == 1.0 && *z == 0.0 {
                     dest.write_str("rotateY(")?;
-                    angle.to_css_with_unitless_zero(dest)?;
-                } else if dest.minify && *x == 0.0 && *y == 0.0 && *z == 1.0 {
-                    dest.write_str("rotate(")?;
                     angle.to_css_with_unitless_zero(dest)?;
                 } else {
                     dest.write_str("rotate3d(")?;

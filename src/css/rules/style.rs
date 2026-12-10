@@ -191,9 +191,7 @@ impl<'bump, R> StyleRule<'bump, R> {
         let has_declarations = supports_nesting || len > 0 || self.rules.v.len() == 0;
 
         if has_declarations {
-            //   #[cfg(feature = "sourcemap")]
-            //   dest.add_mapping(self.loc);
-
+            dest.add_mapping(self.loc);
             // Each rule prelude gets its own budget for `&` substitutions when
             // compiling nesting (see `serialize::serialize_nesting`).
             dest.nesting_expansions = 0;

@@ -35,7 +35,9 @@ try { result = forms[which](); } catch (e) { result = "caught " + e.name + " " +
 console.log(which, result);
 `;
 
-const withLittleMemory = ["/bin/sh", "-c", `ulimit -d 1500000; exec "$@"`, "--"];
+// Plain Bun reserves most of the smaller limit for the JIT and for Structures. With --hardened-malloc=on the rest does not hold the input.
+const limitInKB = hasHardenedMalloc ? 2_900_000 : 1_500_000;
+const withLittleMemory = ["/bin/sh", "-c", `ulimit -d ${limitInKB}; exec "$@"`, "--"];
 
 describe.skipIf(!isLinux || isASAN || isDebug)("decoded texts that do not fit", () => {
   test("a compiled program catches what plain Bun catches", async () => {

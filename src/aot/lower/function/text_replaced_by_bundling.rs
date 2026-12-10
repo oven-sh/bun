@@ -1,5 +1,6 @@
 use bun_sema::atom::{Atom, Interner, known};
 use bun_sema::bind::{Binding, Bound, FnOwner, Parent};
+use bun_sema::check::spans::skip_trivia;
 use bun_sema::erasure::ReplacedText;
 use bun_sema::fold::{Constant, Decision, Decisions};
 use bun_sema::hir::{
@@ -64,6 +65,20 @@ impl Finder<'_, '_> {
 
     fn leave_out(&mut self, start: u32, end: u32) {
         self.replace(start, end, Box::default());
+    }
+
+    /// A line that cannot continue `a++` or `() => {}` may continue what stands in front of them.
+    fn leave_out_last_operand(&mut self, start: u32, end: u32) {
+        self.leave_out(start, end);
+        let next = skip_trivia(&self.hir.text, end as usize) as u32;
+        let would_continue = match self.byte_at(next) {
+            // `--` continues nothing, and `-->` is a comment.
+            Some(b'-') => self.byte_at(next + 1) != Some(b'-'),
+            byte => matches!(byte, Some(b'(' | b'[' | b'`' | b'+' | b'*' | b'/')),
+        };
+        if start < end && would_continue {
+            self.replace(next, next, Box::new(*b";"));
+        }
     }
 
     fn byte_at(&self, offset: u32) -> Option<u8> {
@@ -259,7 +274,7 @@ impl Finder<'_, '_> {
         let hir = self.hir;
         let Some(kept) = self.find_operand_kept(expression) else {
             if let ExprKind::Binary { left, right, .. } = hir[expression].kind {
-                self.leave_out(end_of_expr(hir, left), end_of_expr(hir, right));
+                self.leave_out_last_operand(end_of_expr(hir, left), end_of_expr(hir, right));
             }
             return;
         };
@@ -273,7 +288,7 @@ impl Finder<'_, '_> {
         let start = start_inside_parentheses(hir, expression);
         self.keep_apart_from_keyword(start);
         self.replace(start, start_of(hir, kept), in_front.into());
-        self.leave_out(end_of_expr(hir, kept), hir[expression].end);
+        self.leave_out_last_operand(end_of_expr(hir, kept), hir[expression].end);
         for operator in self.find_operators_that_would_end_head_of_loop(expression, kept) {
             let (start, end) = (start_of(hir, operator), end_of_expr(hir, operator));
             self.replace(start, start, Box::new(*b"("));

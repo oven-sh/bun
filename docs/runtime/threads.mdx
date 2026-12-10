@@ -166,7 +166,7 @@ Bun.serve({
 });
 ```
 
-A body that comes from the network or from a stream is read by the event loop of the thread that has it. That thread must wait with `asyncJoin()`: `join()` would never return. Other threads can call `text()`, `json()`, `bytes()`, `arrayBuffer()`, `blob()` and `formData()` on such a body, but can't stream, clone or send it. Any other body is shared until one thread reads `.body` or passes the object to an API such as `fetch()`.
+A body that comes from the network or from a stream is read by the event loop of the thread that has it. That thread must wait with `asyncJoin()`: `join()` would never return. Other threads can call `text()`, `json()`, `bytes()`, `arrayBuffer()`, `blob()` and `formData()` on such a body, but can't stream, clone or send it. A download that nothing is reading is aborted when its thread ends. Any other body is shared until one thread reads `.body` or passes the object to an API such as `fetch()`.
 
 Any thread can call `controller.abort()`, and all threads see `signal.aborted` at once. A listener runs on the thread that added it, and only that thread can remove it. `AbortSignal.timeout()` and `AbortSignal.any()` depend on the event loop of the thread that called them.
 

@@ -1,12 +1,18 @@
 #include "root.h"
 #include "OwningThread.h"
 
+#include "BindingsOfThread.h"
 #include "BunClientData.h"
 #include "GeneratedEventTarget.h"
 #include "GeneratedPerformance.h"
+#include "SharedNative.h"
 #include <JavaScriptCore/DeferGCInlines.h>
+#include <JavaScriptCore/DeferredWorkTimer.h>
+#include <JavaScriptCore/JSNativeStdFunction.h>
+#include <JavaScriptCore/JSPromise.h>
 #include <JavaScriptCore/JSThread.h>
 #include <JavaScriptCore/JSWeakMapInlines.h>
+#include <JavaScriptCore/VMGroup.h>
 
 namespace Bun::Bindgen {
 
@@ -15,10 +21,15 @@ bool belongsToAnotherThreadSlow(const JSC::JSCell* cell)
     return &cell->owningVM() != &cell->vm();
 }
 
-// Next to the values of ThreadLocals: a stand-in lasts as long as both its original and the Thread.
-static JSC::JSWeakMap* standInsOfThisThread(JSC::JSGlobalObject* realm)
+// A timeline ends with its Thread. What listens to a signal is told even after that.
+static JSC::JSWeakMap* standInsOfThisThread(JSC::VM& vm, JSC::JSGlobalObject* realm, bool outliveThread)
 {
-    return JSC::JSThread::current(realm)->locals(realm);
+    if (JSC::JSThread* thread = vm.groupMember()->thread; thread && !outliveThread)
+        return thread->locals(vm);
+    auto& standIns = BindingsOfThread::of(vm).standInsOfClasses;
+    if (!standIns)
+        standIns.set(vm, JSC::JSWeakMap::create(vm, realm->weakMapStructure()));
+    return uncheckedDowncast<JSC::JSWeakMap>(standIns.get());
 }
 
 // Each thread has its own connection behind Bun.redis. A pointer, so that a program without it links none of its code.
@@ -32,15 +43,12 @@ extern "C" void Bun__Bindgen__didCreateDefaultRedisClient(JSC::JSObject* client,
     client->putDirect(vm, WebCore::builtinNames(vm).internalPrivateName(), JSC::jsBoolean(true));
 }
 
-JSC::JSCell* forThisThreadSlow(JSC::JSCell* cell)
+static JSC::JSCell* standInForInstance(JSC::JSCell* cell)
 {
     JSC::VM& vm = cell->vm();
-    if (&cell->owningVM() == &vm) [[likely]]
-        return cell;
-
     auto* signal = dynamicDowncast<Generated::JSAbortSignal>(cell);
     bool isPerformance = cell->inherits<Generated::JSPerformance>();
-    bool isDefaultRedisClient = !signal && !isPerformance && createDefaultRedisClient && cell->type() == static_cast<JSC::JSType>(WebCore::JSDOMWrapperType)
+    bool isDefaultRedisClient = !signal && !isPerformance && createDefaultRedisClient && cell->isObject()
         && JSC::asObject(cell)->getDirect(vm, WebCore::builtinNames(vm).internalPrivateName());
     if (!signal && !isPerformance && !isDefaultRedisClient)
         return nullptr;
@@ -48,7 +56,7 @@ JSC::JSCell* forThisThreadSlow(JSC::JSCell* cell)
     // To its callers this is a cast.
     JSC::DeferGCForAWhile deferGC(vm);
     JSC::JSGlobalObject* realm = JSC::asObject(cell)->realm();
-    JSC::JSWeakMap* standIns = standInsOfThisThread(realm);
+    JSC::JSWeakMap* standIns = standInsOfThisThread(vm, realm, signal);
     JSC::JSValue standIn = standIns->get(cell);
     if (standIn.isUndefined()) {
         if (isDefaultRedisClient)
@@ -62,11 +70,47 @@ JSC::JSCell* forThisThreadSlow(JSC::JSCell* cell)
     return standIn.asCell();
 }
 
+JSC::JSCell* forThisThreadSlow(JSC::JSCell* cell)
+{
+    if (!belongsToAnotherThreadSlow(cell)) [[likely]]
+        return cell;
+    return JSC::callRemovable<JSC::RemovableFeature::Threads, JSC::RemovedFeatureStub::Abort, standInForInstance>(cell);
+}
+
 JSC::EncodedJSValue throwBelongsToAnotherThread(JSC::JSGlobalObject* globalObject, const JSC::JSCell* cell)
 {
     auto scope = DECLARE_THROW_SCOPE(JSC::getVM(globalObject));
     JSC::throwConcurrentAccessError(globalObject, scope, makeString("This "_s, cell->classInfo()->className, " belongs to another thread"_s));
     return {};
+}
+
+JSC::EncodedJSValue forwardToOwningThread(JSC::JSGlobalObject* globalObject, JSC::JSCell* cell, JSC::CallFrame* callFrame)
+{
+    JSC::VM& vm = globalObject->vm();
+    auto scope = DECLARE_THROW_SCOPE(vm);
+    auto* answer = JSC::JSPromise::create(vm, globalObject->promiseStructure());
+    answer->markAsHandled();
+    repeatCallOnThreadOf(cell, globalObject, callFrame, answer);
+    RETURN_IF_EXCEPTION(scope, {});
+
+    auto* result = JSC::JSPromise::create(vm, globalObject->promiseStructure());
+    auto ticket = vm.deferredWorkTimer->addPendingWork(JSC::DeferredWorkTimer::WorkType::ImminentlyScheduled, vm, result, { answer });
+    auto* didAnswer = JSC::JSNativeStdFunction::create(vm, globalObject, 0, String(), [&vm, ticket, answer, result](JSC::JSGlobalObject*, JSC::CallFrame*) {
+        vm.deferredWorkTimer->scheduleWorkSoonIfActive(ticket, [&vm, answer, result](auto&) {
+            if (answer->status() == JSC::JSPromise::Status::Fulfilled)
+                result->fulfill(vm, answer->result());
+            else
+                result->reject(vm, answer->result());
+        });
+        return JSC::encodedJSUndefined();
+    });
+    answer->performPromiseThenWithContext(vm, globalObject, didAnswer, didAnswer, JSC::jsUndefined(), JSC::jsUndefined());
+    RELEASE_AND_RETURN(scope, JSC::JSValue::encode(result));
+}
+
+extern "C" void Bun__Bindgen__throwBelongsToAnotherThread(JSC::JSGlobalObject* globalObject, JSC::EncodedJSValue cell)
+{
+    throwBelongsToAnotherThread(globalObject, JSC::JSValue::decode(cell).asCell());
 }
 
 extern "C" JSC::JSCell* Bun__Bindgen__forThisThread(JSC::JSCell* cell)

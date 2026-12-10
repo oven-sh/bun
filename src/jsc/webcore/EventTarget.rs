@@ -117,6 +117,8 @@ struct Listeners {
     groups: RefCell<SmallVec<[Group; 1]>>,
     next_id: Cell<u64>,
     has_had_capture: Cell<bool>,
+    /// Script sees what is in the first slot, a target of another thread, in its place.
+    is_stand_in: Cell<bool>,
     first_is_taken: Cell<bool>,
     others_taken: Cell<u32>,
     /// An index in `otherKept`. What is there is the index of the next free one, or nothing if none from here on has been used.
@@ -206,9 +208,19 @@ impl EventTarget {
     fn as_seen_by_script<'a>(&self, this: Target<'a>, heap: &JsHeap<'a>) -> JsLocal<'a, JSObject> {
         if self.overrides.is_global_scope {
             this.realm(heap).global_object_value()
+        } else if self.listeners.get().is_some_and(|it| it.is_stand_in.get()) {
+            Self::kept(this, heap, Slot(0)).expect("it is never released")
         } else {
             this.as_value()
         }
+    }
+
+    /// `this` is new.
+    pub(super) fn stand_in_for<'a>(this: Target<'a>, heap: &JsHeap<'a>, original: Target<'a>) {
+        let target = this.payload_guard();
+        target.listeners().first_is_taken.set(true);
+        target.listeners().is_stand_in.set(true);
+        js::set_first_kept(this, heap, original.as_value().as_value());
     }
 
     fn listeners(&self) -> &Listeners {

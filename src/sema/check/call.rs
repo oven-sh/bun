@@ -166,9 +166,8 @@ pub(super) struct FlowLoopCheck {
     pub(super) is_walk: bool,
     /// The last signature of each call, with the index from which computing it tainted frames.
     calls: crate::util::FxHashMap<(FileId, ExprId), (ResolvedCall, usize)>,
-    /// The same for the types of references, with what was reported. A check that only looks ahead drops that, and leaves it
-    /// to the visit.
-    types: crate::util::FxHashMap<(FileId, ExprId), (TypeId, usize, Vec<super::sink::Reported>)>,
+    /// The same for the types of names.
+    types: crate::util::FxHashMap<(FileId, ExprId), (TypeId, usize)>,
 }
 
 /// An entry of `Checker::resolved_meanwhile`.
@@ -627,10 +626,8 @@ impl<'p, 's> Checker<'p, 's> {
     #[cold]
     pub(super) fn type_of_flow_loop_check(&mut self, file: FileId, e: ExprId) -> Option<TypeId> {
         let check = self.flow_loop_check_in_walk()?;
-        let &(ty, taint, ref reported) = check.types.get(&(file, e))?;
-        let reported = reported.clone();
+        let &(ty, taint) = check.types.get(&(file, e))?;
         self.taint_from(taint);
-        self.reported.extend(reported);
         Some(ty)
     }
 
@@ -644,25 +641,29 @@ impl<'p, 's> Checker<'p, 's> {
     }
 
     /// Call when `e`'s type was computed, and not cached, while a loop is being analyzed. `serial` is `work` when that
-    /// began, and `from` is how many diagnostics there were.
+    /// began, and `interruptions` is what there were then.
     #[cold]
     pub(super) fn note_type_in_flow_loop(
         &mut self,
         file: FileId,
         e: ExprId,
         ty: TypeId,
-        (serial, from): (u64, usize),
+        (serial, interruptions): (u64, (u64, u64, u64)),
     ) {
-        let pushed_at = self.flow_loop_pushed_at();
-        if self.rejected_at >= serial || ty == TypeId::UNRESOLVED {
+        // The outermost visit finds the types again: that completes the types of loops that an error can depend on. Only the
+        // work of a visit inside another one multiplies.
+        if self.flow_loop_checks.len() < 2 {
             return;
         }
-        // Only these lead to loops by themselves. The visit of any other expression reports what finding its type doesn't.
-        let is_reference = matches!(
-            self.hir(file).checked_kind(e),
-            ExprKind::Ident(_) | ExprKind::Dot { .. } | ExprKind::Index { .. }
-        );
-        if !is_reference {
+        let pushed_at = self.flow_loop_pushed_at();
+        if self.rejected_at >= serial
+            || interruptions != self.interruptions()
+            || ty == TypeId::UNRESOLVED
+        {
+            return;
+        }
+        // Only a name leads to loops by itself. The visit of any other expression reports what finding its type doesn't.
+        if !matches!(self.hir(file).checked_kind(e), ExprKind::Ident(_)) {
             return;
         }
         let taint = self.lowest_taint_since(serial);
@@ -671,14 +672,7 @@ impl<'p, 's> Checker<'p, 's> {
             && pushed_at == Some(check.pushed_at)
             && check.contexts == contexts
         {
-            let known = (check.types.entry((file, e))).or_insert((ty, taint, Vec::new()));
-            (known.0, known.1) = (ty, taint);
-            // What was reported one time isn't always reported again.
-            for reported in self.reported.iter().skip(from) {
-                if reported.deferred.is_none() && !known.2.contains(reported) {
-                    known.2.push(reported.clone());
-                }
-            }
+            check.types.insert((file, e), (ty, taint));
         }
     }
 

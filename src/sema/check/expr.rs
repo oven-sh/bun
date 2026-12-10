@@ -608,7 +608,7 @@ impl<'p, 's> Checker<'p, 's> {
             {
                 return ty;
             }
-            let before = (self.work, self.reported.len());
+            let before = (self.work, self.interruptions());
             if let Some(ty) = self.recheck_in_flow_loop(file, e, is_rechecked) {
                 if !is_uncached && !self.flow_loop_checks.is_empty() {
                     self.note_type_in_flow_loop(file, e, ty, before);
@@ -616,7 +616,7 @@ impl<'p, 's> Checker<'p, 's> {
                 return ty;
             }
         }
-        let before = (self.work, self.reported.len());
+        let before = (self.work, self.interruptions());
         let hir = self.hir(file);
         let kind = hir.checked_kind(e);
         match kind {

@@ -24,6 +24,31 @@ pub struct ExternalModules {
     pub patterns: Vec<WildcardPattern>,
     pub abs_paths: StringSet,
     pub node_modules: StringSet,
+    /// The build is for Node.js. That goes for its pages too, although their target is the browser.
+    pub node_builtins: bool,
+}
+impl ExternalModules {
+    pub(crate) fn matches_pattern(&self, import_path: &[u8]) -> bool {
+        self.patterns.iter().any(|it| it.matches(import_path))
+    }
+
+    pub(crate) fn matches_package(&self, import_path: &[u8]) -> bool {
+        if self.node_builtins
+            && bun_resolve_builtins::Alias::has(import_path, Target::Node, Default::default())
+        {
+            return true;
+        }
+        // Imports like "process/" need to resolve to the filesystem, not a builtin
+        if self.node_modules.count() == 0 || import_path.ends_with(b"/") {
+            return false;
+        }
+        // If the module "foo" has been marked as external, we also want to treat
+        // paths into that module such as "foo/bar" as external too.
+        core::iter::successors(Some(import_path), |path| {
+            path.get(..bun_core::strings::last_index_of_char(path, b'/')?)
+        })
+        .any(|path| self.node_modules.contains(path))
+    }
 }
 impl Clone for ExternalModules {
     fn clone(&self) -> Self {
@@ -33,6 +58,7 @@ impl Clone for ExternalModules {
             patterns: self.patterns.clone(),
             abs_paths: self.abs_paths.clone().expect("oom"),
             node_modules: self.node_modules.clone().expect("oom"),
+            node_builtins: self.node_builtins,
         }
     }
 }
@@ -40,6 +66,11 @@ impl Clone for ExternalModules {
 pub struct WildcardPattern {
     pub prefix: Box<[u8]>,
     pub suffix: Box<[u8]>,
+}
+impl WildcardPattern {
+    fn matches(&self, path: &[u8]) -> bool {
+        (path.strip_prefix(&*self.prefix)).is_some_and(|rest| rest.ends_with(&self.suffix))
+    }
 }
 /// Re-export the real set type so `bun_bundler` can project user-supplied
 /// `--external` `abs_paths`/`node_modules` through. The previous local ZST
@@ -52,6 +83,21 @@ pub struct Conditions {
     pub import: crate::package_json::ConditionsMap,
     pub require: crate::package_json::ConditionsMap,
     pub style: crate::package_json::ConditionsMap,
+}
+
+impl Conditions {
+    /// The condition set is determined by the kind of import
+    pub(crate) fn of_exports(
+        &self,
+        kind: bun_ast::ImportKind,
+    ) -> &crate::package_json::ConditionsMap {
+        use bun_ast::ImportKind as K;
+        match kind {
+            K::Require | K::RequireResolve => &self.require,
+            K::At | K::AtConditional => &self.style,
+            _ => &self.import,
+        }
+    }
 }
 
 /// `Copy` tag selecting one of the extension-order lists owned by
@@ -196,10 +242,14 @@ pub struct BundleOptions {
     pub mark_builtins_as_external: bool,
     pub polyfill_node_globals: bool,
     pub install_preference: bun_options_types::offline_mode::OfflineMode,
+    /// For the whole process: directories are cached without their real paths.
     pub preserve_symlinks: bool,
+    /// For one build, which shares the cache with others.
+    pub preserve_symlinks_in_results: bool,
     pub rewrite_jest_for_tests: bool,
     pub tsconfig_override: Option<Box<[u8]>>,
-    /// The file at `tsconfig_override`, once `Resolver::tsconfig_override` has read it.
+    pub tsconfig_raw: Option<Box<[u8]>>,
+    /// `tsconfig_raw` or the file at `tsconfig_override`, once `Resolver::tsconfig_override` has read it.
     /// `Some(None)`: it cannot be read.
     pub tsconfig_override_json: Option<Option<std::sync::Arc<crate::tsconfig_json::TSConfigJSON>>>,
     pub production: bool,
@@ -219,6 +269,10 @@ impl BundleOptions {
     /// `.ts`. `extra_cjs_extensions` still count.
     pub fn packages_require_like_node(&mut self) {
         self.extension_order.required_by_package = owned_string_list(&[b".js", b".json", b".node"]);
+    }
+
+    pub(crate) fn overrides_tsconfig(&self) -> bool {
+        self.tsconfig_override.is_some() || self.tsconfig_raw.is_some()
     }
 
     pub fn set_production(&mut self, value: bool) {

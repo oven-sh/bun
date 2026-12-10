@@ -1,0 +1,105 @@
+//! The object form of the "browser" field in package.json.
+
+use bun_core::strings;
+use bun_paths::Path;
+
+use crate::dir_info::DirInfoRef;
+use crate::is_package_path;
+use crate::resolver::Resolver;
+
+#[derive(Clone, Copy)]
+pub(crate) enum BrowserPathKind {
+    AbsolutePath,
+    PackagePath,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum Remapped {
+    /// `"./file.js": false`
+    Disabled,
+    /// `path` is resolved from `scope`, the directory of the package.json.
+    To {
+        scope: DirInfoRef,
+        path: &'static [u8],
+    },
+}
+
+/// The spelling under which [`Resolver::check_browser_map`] finds `key`. "./pkg" and "pkg" stay different keys.
+pub(crate) fn normalize_key(key: &[u8]) -> Vec<u8> {
+    let key = strings::replace_char(key, b'\\', b'/');
+    if is_package_path(&key) {
+        return key.into_owned();
+    }
+    let path = Path::join(&[b".", &key]).into_portable();
+    [b"./", bun_paths::without_trailing_sep(&path)].concat()
+}
+
+impl Resolver<'_> {
+    pub(crate) fn check_browser_map(
+        &self,
+        resolve_dir_info: DirInfoRef,
+        input_path: &[u8],
+        kind: BrowserPathKind,
+    ) -> Option<Remapped> {
+        if !self.care_about_browser_field {
+            return None;
+        }
+
+        // There must be an enclosing directory with a "package.json" file with a "browser" map
+        let scope = resolve_dir_info.get_enclosing_browser_scope()?;
+        let browser_map = &scope.package_json?.browser_map;
+        let extensions = self.opts.ext_order_slice(self.extension_order);
+
+        let check_path = |parts: &[&[u8]], implicit_extensions: &[Box<[u8]>]| {
+            let check_file = |path: &mut Vec<u8>| {
+                browser_map.get(&path[..]).or_else(|| {
+                    let len = path.len();
+                    implicit_extensions.iter().find_map(|ext| {
+                        path.extend_from_slice(ext);
+                        let remapped = browser_map.get(&path[..]);
+                        path.truncate(len);
+                        remapped
+                    })
+                })
+            };
+            let mut path = parts.concat();
+            check_file(&mut path).or_else(|| {
+                // If that failed, try assuming this is a directory and looking for an "index" file
+                path.pop_if(|last| *last == b'/');
+                path.extend_from_slice(b"/index");
+                check_file(&mut path)
+            })
+        };
+        let in_scope = |path: &[u8]| Path::relative(scope.abs_path, path).into_portable();
+
+        // First try the import path as a package path, then as a relative path
+        let remapped = match kind {
+            BrowserPathKind::AbsolutePath => {
+                let path = in_scope(input_path);
+                if path.is_empty() {
+                    // No bundler supports remapping ".", so we don't either
+                    return None;
+                }
+                check_path(&[&path], extensions).or_else(|| check_path(&[b"./", &path], extensions))
+            }
+            BrowserPathKind::PackagePath => {
+                let path = bun_paths::to_portable(input_path);
+                check_path(&[&path], extensions).or_else(|| {
+                    // Browserify lets "require('pkg')" match "./pkg" beside the importer, but not
+                    // "./pkg.js", and not in the map of a package that contains the importer's.
+                    let dir = in_scope(resolve_dir_info.abs_path);
+                    if strings::split(&dir, b"/").any(|name| name == b"node_modules") {
+                        return None;
+                    }
+                    let slash: &[u8] = if dir.is_empty() { b"" } else { b"/" };
+                    check_path(&[b"./", &dir, slash, &path], &[])
+                })
+            }
+        }?;
+
+        Some(match &**remapped {
+            b"" => Remapped::Disabled,
+            path => Remapped::To { scope, path },
+        })
+    }
+}

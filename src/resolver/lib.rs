@@ -26,6 +26,7 @@ mod import_meta_glob;
 pub mod node_fallbacks;
 pub mod package_json;
 pub mod tsconfig_json;
+pub mod tsconfig_loader;
 
 pub use error::Error;
 pub use error::Result as CrateResult;
@@ -54,10 +55,7 @@ pub use tsconfig_json::TSConfigJSON;
 // `result` / `standalone_module_graph` sibling modules.
 /// Re-export so dependents can spell `bun_resolver::install_types::AutoInstaller`.
 pub use ::bun_install_types::resolver_hooks as install_types;
-pub use resolver::{
-    BrowserMapPathKind, Bufs, Resolver, module_type_from_ext, path_of_specifier,
-    resolve_keeping_sep,
-};
+pub use resolver::{Bufs, Resolver, module_type_from_ext, path_of_specifier, resolve_keeping_sep};
 pub use result::{
     DebugLogs, DirEntryResolveQueueItem, ExternalKind, FlushMode, LoadResult, MatchResult,
     MatchStatus, PathPair, Result, ResultFlags, ResultUnion,
@@ -439,6 +437,7 @@ pub mod fs {
                 },
                 is_symlink: self.is_symlink,
                 is_disabled: self.is_disabled,
+                ignored_suffix_len: self.ignored_suffix_len,
             };
 
             if core::ptr::eq(self.text.as_ptr(), self.pretty.as_ptr())
@@ -453,6 +452,7 @@ pub mod fs {
                 new_path.namespace = dupe_namespace(self.namespace)?;
                 new_path.is_symlink = self.is_symlink;
                 new_path.is_disabled = self.is_disabled;
+                new_path.ignored_suffix_len = self.ignored_suffix_len;
                 Ok(new_path)
             } else if self.pretty.is_empty() {
                 if let Some(text) = as_interned_path(self.text) {
@@ -464,6 +464,7 @@ pub mod fs {
                 new_path.namespace = dupe_namespace(self.namespace)?;
                 new_path.is_symlink = self.is_symlink;
                 new_path.is_disabled = self.is_disabled;
+                new_path.ignored_suffix_len = self.ignored_suffix_len;
                 Ok(new_path)
             } else if let Some([offset, len]) =
                 bun_alloc::range_of_slice_in_buffer(self.pretty, self.text)
@@ -481,6 +482,7 @@ pub mod fs {
                 new_path.namespace = dupe_namespace(self.namespace)?;
                 new_path.is_symlink = self.is_symlink;
                 new_path.is_disabled = self.is_disabled;
+                new_path.ignored_suffix_len = self.ignored_suffix_len;
                 Ok(new_path)
             } else {
                 if let (Some(text), Some(pretty)) =
@@ -522,11 +524,13 @@ pub mod fs {
                         };
                         p.is_symlink = self.is_symlink;
                         p.is_disabled = self.is_disabled;
+                        p.ignored_suffix_len = self.ignored_suffix_len;
                         return Ok(p);
                     };
                 new_path.namespace = dupe_namespace(self.namespace)?;
                 new_path.is_symlink = self.is_symlink;
                 new_path.is_disabled = self.is_disabled;
+                new_path.ignored_suffix_len = self.ignored_suffix_len;
                 Ok(new_path)
             }
         }
@@ -570,10 +574,9 @@ pub mod fs {
             let name = self.name();
             let ext = name.ext;
 
-            let result = loaders
-                .get(ext)
-                .copied()
-                .or_else(|| Loader::from_string(ext));
+            let result =
+                Loader::from_file_extension(name.filename, |ext| loaders.get(ext).copied())
+                    .or_else(|| Loader::from_string(ext));
             if result.is_none() || result == Some(Loader::Json) {
                 let str = name.filename;
                 if str == b"package.json" || str == b"bun.lock" {
@@ -1754,7 +1757,9 @@ pub use ::bun_paths::{is_package_path, is_package_path_not_absolute};
 
 // Resolver implementation modules. Each file declares the sibling-crate `use`s
 // it needs; cross-file references go through `crate::*` paths.
+mod browser_map;
 pub mod compiled_program;
+pub mod esm_failure;
 pub mod options;
 pub mod package_names;
 pub mod resolver;

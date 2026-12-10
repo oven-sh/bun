@@ -580,6 +580,7 @@ With [`--bun`](/runtime#bun), or through a link named `node`, Bun follows Node.j
 - The command line is Node's: `-v`, `-h`, `-c`, `-i`, `--run`, a script on stdin. An unknown option is an error.
 - `process.execPath` is the link, so child processes run as `node` too. `spawn(process.execPath, ["install"])` still runs Bun's command. In the text of a shell command, only the link that `--bun` makes does.
 - Uncaught errors are printed in Node's format. A top-level `await` that never settles exits with code `13`.
+- `process.stdin.destroy()` is final. Under `bun`, a later `resume()` reads again.
 - `console` formats values like Node's. Stack frames are named like V8's, there are no proper tail calls, and the common error messages of the engine have V8's text. The others keep JavaScriptCore's.
 - Importing a `.wasm` file instantiates it.
 - Workers are stopped and joined at exit.

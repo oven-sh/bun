@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/builtins/ProcessObjectInternals.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 fc80437c26605f2e9992d51ea3d1ddb9e78701de139fdc08c1f8cdf7fc5c86c9.
+// Written against that file with the SHA-256 b2c14a6b407b6337ab0ed934e2f9fba03cf1984fed22920fbed0ceff01b79f91.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 /*
@@ -187,8 +187,7 @@ export function getStdinStream(process: NodeJS.Process, fd: number, isTTY: boole
   let forceUnref = false;
   let isHandleClosed = false;
 
-  // Takes the native reader and refs the event loop. The caller has checked `destroyed`.
-  function acquire() {
+  function own() {
     // After EOF there is nothing left to read: no acquisition path ('readable'
     // listeners, resume(), ref(), an explicit read()) may take the reader back.
     if (stream_reachedEof) return;
@@ -226,22 +225,17 @@ export function getStdinStream(process: NodeJS.Process, fd: number, isTTY: boole
     stream.destroy(new ErrnoException(process.platform === "win32" ? -4071 : -22 /* UV_EINVAL */, "read"));
   }
 
-  function own() {
-    if (!stream.destroyed) acquire();
-  }
-
   const socketLike = isTTY || fdType !== BunProcessStdinFdType.file;
   const ReadStream = isTTY ? require("node:tty").ReadStream : require("node:fs").ReadStream;
-  const stream: StdinStream = new ReadStream(null, socketLike ? { fd, highWaterMark: null } : { fd, autoClose: false });
-  if (socketLike) {
-    // Node builds these kinds as a net.Socket, which is constructed from the start. The first read and a first-tick destroy() then wait on no listener that removeAllListeners() can drop.
-    stream._readableState.constructed = true;
-    // https://github.com/nodejs/node/blob/v26.3.0/lib/net.js#L415: with emitClose off, finished() settles on 'end'. _destroy emits 'close'.
-    stream._readableState.emitClose = false;
-  }
+  const stream: StdinStream = new ReadStream(null, {
+    fd,
+    autoClose: false,
+    highWaterMark: socketLike ? null : undefined,
+  });
 
   const originalOn = stream.on;
 
+  let stream_destroyed = false;
   let stream_reachedEof = false;
   stream.addListener = stream.on = function (this: StdinStream, event: $Node.EventName, listener: $Node.Listener) {
     // Streams don't generally required to present any data when only
@@ -261,37 +255,10 @@ export function getStdinStream(process: NodeJS.Process, fd: number, isTTY: boole
 
   stream.fd = fd;
 
-  function destroyAfterEnd() {
-    stream.destroy();
-  }
-
-  // A net.Socket emits 'close' with hadError when its handle closes: https://github.com/nodejs/node/blob/v26.3.0/lib/net.js#L346-L350.
-  function emitClose() {
-    stream.emit("close", false);
-  }
-
-  // Both in one tick, as in the stream layer: when 'error' throws because nothing listens, no 'close' listener runs after it. Node exits there.
-  function emitErrorAndClose(err: Error) {
-    const state = stream._readableState;
-    // The stream layer read process.nextTick when it loaded. When the program replaced it since, the layer's tick came first.
-    if (!state.errorEmitted) {
-      state.errorEmitted = true;
-      stream.emit("error", err);
-    } else if (!state.closeEmitted) {
-      // That tick threw.
-      return;
-    }
-    state.closeEmitted = true;
-    stream.emit("close", true);
-  }
-
-  // fd 0 belongs to the process and children inherit it, so it stays open. The reader is released here and not from a listener, which removeAllListeners() drops.
+  // The descriptor belongs to the process and children inherit it. Destroying
+  // stdin, which the 'end' handler below does, must not close it.
   stream._destroy = function (this: StdinStream, err: Error | null, cb: $Node.ErrorCallback) {
-    disown();
-    // Queued ahead of the stream layer's own tick, which then finds the error emitted.
-    if (socketLike && err) process.nextTick(emitErrorAndClose, err);
     cb(err);
-    if (socketLike && !err) process.nextTick(emitClose);
   };
 
   // tty.ReadStream is supposed to extend from net.Socket.
@@ -316,7 +283,7 @@ export function getStdinStream(process: NodeJS.Process, fd: number, isTTY: boole
       fd,
       setBlocking: (blocking: boolean) => setStdioBlocking(fd, !!blocking),
       ref() {
-        if (!isHandleClosed) stream.ref!();
+        if (!isHandleClosed && !stream.destroyed) stream.ref!();
       },
       unref() {
         if (!isHandleClosed) stream.unref!();
@@ -337,10 +304,14 @@ export function getStdinStream(process: NodeJS.Process, fd: number, isTTY: boole
 
   const originalResume = stream.resume;
   stream.resume = function (this: StdinStream) {
-    // https://github.com/nodejs/node/blob/v26.3.0/lib/internal/streams/readable.js#L1245. Readable.prototype.resume here is narrower.
-    if (this.destroyed) return this;
-    acquire();
-    return originalResume.$call(this);
+    own();
+    // Readable.prototype.resume ignores a closed stream, and the 'resume' listener below reopens this one.
+    const state = this._readableState;
+    const { closed } = state;
+    state.closed = false;
+    originalResume.$call(this);
+    state.closed = closed;
+    return this;
   };
 
   const originalRead = stream.read;
@@ -349,7 +320,7 @@ export function getStdinStream(process: NodeJS.Process, fd: number, isTTY: boole
     // An explicit read() must acquire the native reader: _read() without one only
     // records needsInternalReadRefresh, which own() replays. Owning afterwards so a
     // throwing size never refs stdin; read(0) kicks never own (pause() relies on it).
-    if (size !== 0 && reader === undefined) {
+    if (size !== 0 && reader === undefined && !stream_destroyed) {
       own();
     }
     return ret;
@@ -429,12 +400,36 @@ export function getStdinStream(process: NodeJS.Process, fd: number, isTTY: boole
     });
   });
 
-  if (!socketLike) {
-    // Node does not destroy file stdin after 'end'. Bun does, and 'close' follows. An emit('end') by the user has readableEnded false.
-    stream.on("end", () => {
-      if (stream.readableEnded) process.nextTick(destroyAfterEnd);
-    });
-  }
+  stream.on("resume", () => {
+    if (stream.isPaused()) return; // fake resume
+    // After EOF, _undestroy() would clear `ended` and 'end' would never be emitted.
+    if (stream_reachedEof || (stream._readableState.ended && !stream.destroyed) || isHandleClosed) return;
+    $debug('on("resume");');
+    own();
+    stream._undestroy();
+    stream_destroyed = false;
+  });
+
+  // The stream is created with autoClose: false so autoDestroy is off; match
+  // Node by destroying stdin once 'end' has emitted ('close' follows 'end').
+  stream.on("end", () => {
+    if (!stream_destroyed) {
+      stream_destroyed = true;
+      process.nextTick(() => {
+        stream.destroy();
+      });
+    }
+  });
+
+  stream.on("close", () => {
+    if (!stream_destroyed) {
+      stream_destroyed = true;
+      process.nextTick(() => {
+        stream.destroy();
+        disown();
+      });
+    }
+  });
 
   return stream;
 }

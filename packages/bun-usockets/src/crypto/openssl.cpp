@@ -2574,18 +2574,20 @@ struct us_socket_t *us_internal_ssl_on_timeout(struct us_socket_t *s) {
   return us_dispatch_timeout(s);
 }
 
-struct us_socket_t *us_internal_ssl_close_after_rejected_send(struct us_socket_t *s, int unread) {
-  if (unread) {
+struct us_socket_t *us_internal_ssl_close_after_rejected_send(struct us_socket_t *s, int queued) {
+  if (queued == LIBUS_QUEUED_INPUT_DATA) {
     /* The handshake can't complete, so the queued read only reports the failure. Resume a paused socket so that read happens. */
     if (s->ssl_handshake_state == HANDSHAKE_PENDING) us_socket_resume(s);
     /* A Bun socket holds a write open for these records, and a reader that stopped may be waiting for that write. */
     else if (us_socket_kind(s) == BUN_SOCKET_KIND_BUN_SOCKET_TLS) return us_dispatch_writable(s);
     return s;
   }
-  if (s->ssl_handshake_state == HANDSHAKE_PENDING) {
+  /* Nothing of the owner's is sealed before the first handshake report, so a lost flight has one report, as in node (TLSWrap::EncOut): the read that failed, or else the failed handshake. */
+  if (s->ssl_handshake_state == HANDSHAKE_PENDING && queued != LIBUS_QUEUED_INPUT_ERROR) {
     ssl_set_loop_data(s);
     ssl_trigger_handshake_econnreset(s);
     if (ssl_gone(s)) return s;
+    return us_internal_socket_close_raw(s, LIBUS_SOCKET_CLOSE_CODE_CLEAN_SHUTDOWN, NULL);
   }
   /* The close_notify is sealed behind all that the owner wrote: only this reply to the peer's own was refused. */
   const int both_ended = SSL_SENT_SHUTDOWN | SSL_RECEIVED_SHUTDOWN;

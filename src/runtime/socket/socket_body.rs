@@ -1350,6 +1350,12 @@ impl<const SSL: bool> NewSocket<SSL> {
         }
     }
 
+    /// Whether a send can carry this socket's writes. Over TLS they wait for the handshake report: until then every send is a flight.
+    fn sends_its_writes(&self) -> bool {
+        let flags = self.flags.get();
+        !SSL || flags.intersects(Flags::BYPASS_TLS | Flags::HANDSHAKE_COMPLETE)
+    }
+
     /// Takes the error of the bytes that were lost, if any. `send_error` is the one uSockets closed the socket for.
     fn take_failed_write(&self, send_error: c_int) -> Option<sys::SystemErrno> {
         if self.flags.get().contains(Flags::SENDING_QUEUE) {
@@ -2096,7 +2102,7 @@ impl<const SSL: bool> NewSocket<SSL> {
         };
         self.detach_native_callback();
         // A write whose send failed ends with that error, ahead of `close`. Any other queued write is canceled.
-        let send_error = if err > 2 {
+        let send_error = if err > 2 && self.sends_its_writes() {
             socket.rejected_send_error()
         } else {
             0

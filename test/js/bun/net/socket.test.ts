@@ -24,6 +24,7 @@ import {
   isMacOS,
   isWindows,
   libcPathForDlopen,
+  nodeExeAtLeast,
   tempDir,
   tls,
 } from "harness";
@@ -6654,6 +6655,67 @@ it.skipIf(isWindows).concurrent.each(["Bun.connect", "net.connect"])(
     expect(exitCode).toBe(0);
   },
 );
+
+// Under TLS the kernel refuses a handshake flight of a socket whose peer is gone like that. The flight is no write of the
+// program's, so it has one report: the read that failed, or else the failed handshake, behind which the close has no error.
+describe.each([
+  ["bun", bunExe()],
+  // Node gives the rows that are not Bun's own. Its run is the proof, on the platform where it was checked.
+  ["node", isLinux ? nodeExeAtLeast("26.3.0") : null],
+])("TLS sockets whose unix socket peer is gone before the handshake (%s)", (runtime, exe) => {
+  it.skipIf(isWindows || !exe).concurrent.each([false, true])(
+    "report a refused flight once (rejectUnauthorized: %p)",
+    async rejectUnauthorized => {
+      using dir = tempDir("tls-unix-peer-closed", {});
+      await using proc = Bun.spawn({
+        cmd: [exe!, join(import.meta.dir, "tls-unix-peer-closed-fixture.mjs"), String(rejectUnauthorized)],
+        env: bunEnv,
+        // The socket paths of the fixture are relative: an absolute one can be longer than sun_path.
+        cwd: String(dir),
+        stderr: "inherit",
+      });
+      const [stdout, exitCode] = await Promise.all([proc.stdout.text(), proc.exited]);
+      const disconnected =
+        "ECONNRESET: Client network socket disconnected before secure TLS connection was established";
+      // The peer's FIN ends the handshake, as it does over TCP.
+      const ended = ["connect", "end", `error ${disconnected}`, "close true"];
+      const reset = "error ECONNRESET: read ECONNRESET";
+      const inNode = {
+        "tls.connect()": ended,
+        "write() before 'connect'": ["connect", "end", `error ${disconnected}`, "write() ECANCELED", "close true"],
+        "end(data) before 'connect'": [
+          "connect",
+          "end",
+          `error ${disconnected}`,
+          `end() ${disconnected}`,
+          "close true",
+        ],
+        "https.request()": ["socket end", `error ${disconnected}`, "close"],
+        "http2.connect()": ["socket end", `error ${disconnected}`, "close"],
+        "tls.connect({ socket })": ["end", `error ${disconnected}`, "close true"],
+        "tls.connect() to a peer that answered one byte": ended,
+        ...(isLinux && {
+          // A failed read closes with its error. A write that waited for the handshake is canceled, and one of the socket
+          // under the TLS socket has the error of the refused send.
+          "write() to a peer that closed over an unread line": [reset, "write() ECANCELED", "close true"],
+          "write() on the wrapped socket, to that peer": ["write() EPIPE"],
+          "tls.connect({ socket }) in a write callback, behind a reset": [reset, "close true"],
+        }),
+      };
+      const inBunOnly = {
+        "Bun.connect()": ["open", "handshake false ECONNRESET", "close no error"],
+        "Bun.connect() with no handshake handler": ["open ECONNRESET", "close no error"],
+        "Bun.connect() with end(data) in open": ["end(data) 3", "handshake false ECONNRESET", "close write ECANCELED"],
+        "upgradeTLS()": ["open", "handshake false ECONNRESET", "raw close no error", "close no error"],
+        "Bun.listen()": ["open", "handshake false ECONNRESET", "close no error"],
+        // Node waits for this peer for ever.
+        ...(isLinux && { "tls.connect() to a peer that stays open": ended }),
+      };
+      expect(JSON.parse(stdout)).toEqual(runtime === "bun" ? { ...inNode, ...inBunOnly } : inNode);
+      expect(exitCode).toBe(0);
+    },
+  );
+});
 
 describe.concurrent("allowHalfOpen socket whose peer resets behind pending writes", () => {
   // The full victim matrix (Bun.listen/Bun.serve/node:http(s)/fetch, plain and

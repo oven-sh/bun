@@ -50,3 +50,31 @@ for (const [name, [helper, text, file, body, first]] of Object.entries(cases)) {
     });
   }
 }
+
+// The helper mocks a file that it doesn't load, in two test files. The first doesn't import that file.
+const mocks = (body: string) => ({
+  "helper.cjs": `const { mock } = require("bun:test");\ntry { mock.module("./api.ts", () => ({ rate: () => "mock" })); console.log("HEARD mocked"); } catch (e) { console.log("HEARD", e.message); }\nexports.ready = true;\n`,
+  "api.ts": `console.log("HEARD api runs");\n${body}`,
+  "both.test.ts": `import { test } from "bun:test";\nimport { ready } from "./helper.cjs";\nimport { rate } from "./api.ts";\ntest("both", () => console.log("HEARD both", ready, rate()));\n`,
+  "helper.test.ts": `import { test } from "bun:test";\nimport { ready } from "./helper.cjs";\ntest("helper", () => console.log("HEARD helper", ready));\n`,
+});
+
+test("a file that only a later test file imports doesn't run for the first", async () => {
+  const { plain, compiled } = await both(mocks(`export const rate = () => "real";\n`), [
+    "./helper.test.ts",
+    "./both.test.ts",
+  ]);
+  expect(heardIn(plain.stdout).slice(0, 2)).toEqual(["HEARD mocked", "HEARD helper true"]);
+  expect(heardIn(compiled.stdout)).toEqual(heardIn(plain.stdout));
+  expect(compiled.exitCode).toBe(plain.exitCode);
+});
+
+test("what a file throws doesn't come out of the call that mocks it", async () => {
+  const { plain, compiled } = await both(
+    mocks(`throw new Error("thrown by api");\nexport const rate = () => "real";\n`),
+    ["./both.test.ts"],
+  );
+  expect(heardIn(plain.stdout)).toEqual(["HEARD mocked", "HEARD api runs"]);
+  expect(heardIn(compiled.stdout)).toEqual(heardIn(plain.stdout));
+  expect(compiled.exitCode).toBe(plain.exitCode);
+});

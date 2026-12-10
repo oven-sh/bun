@@ -51845,6 +51845,10 @@
     "default": 6000,
     "asan": 12000
   },
+  "aot/joins-with-equal-arms.test.ts": {
+    "default": 1800,
+    "asan": 7200
+  },
   "aot/keys-that-are-symbols-of-declaration-files.test.ts": {
     "default": 6000,
     "asan": 24000

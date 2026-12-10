@@ -1,5 +1,5 @@
-//! Finds out whether a program uses threads. The globals of the Thread API exist only if it does, so they resolve to no
-//! built-in here, and the engine looks them up.
+//! Finds out whether a file uses threads. The globals of the Thread API exist only in a program that does, so they resolve
+//! to no built-in here, and the engine looks them up.
 
 use super::SourceDialect;
 use super::mention_use::MentionUse;
@@ -9,13 +9,15 @@ use bun_sema::atom::Atom;
 use bun_sema::bind::{Binding, Parent};
 use bun_sema::hir::{ExprId, ExprKind, MemberKey};
 
-const GLOBALS: [BuiltinId; 4] = [
+/// The globals that are not the same with and without threads.
+const GLOBALS: [BuiltinId; 6] = [
     BuiltinId::Thread,
     BuiltinId::Lock,
     BuiltinId::Condition,
     BuiltinId::ThreadLocal,
+    BuiltinId::ConcurrentAccessError,
+    BuiltinId::Atomics,
 ];
-const THREAD: u8 = 1;
 
 /// Each field has a bit for each of `GLOBALS`.
 #[derive(Copy, Clone, Default, PartialEq, Eq, Debug)]
@@ -57,8 +59,6 @@ impl Resolver<'_, '_> {
             let Some(position) = atoms.iter().position(|&atom| atom == Some(name)) else {
                 continue;
             };
-            let bit = 1 << position;
-            let outermost = self.outermost_assertion_of(expr);
             let is_global = match object {
                 None => matches!(bound.binding(expr), Binding::Free),
                 Some(object) => (self.value_of(object).or_else(|| self.held_value_of(object)))
@@ -67,29 +67,40 @@ impl Resolver<'_, '_> {
             if !is_global || !self.is_evaluated(expr) {
                 continue;
             }
+            self.output.mentions_that_observe_threads.push(Some(expr));
+            let outermost = self.outermost_assertion_of(expr);
             if bound.is_write_only_access(hir, outermost) {
-                self.output.thread_globals.stored |= bit;
-            } else if self.needs_thread_global(bit, expr, outermost) {
-                self.output.thread_globals.used |= bit;
+                self.output.thread_globals.stored |= 1 << position;
+            } else if self.needs_threads(GLOBALS[position], expr, outermost) {
+                self.output.thread_globals.used |= 1 << position;
             }
         }
     }
 
-    fn needs_thread_global(&self, bit: u8, expr: ExprId, outermost: ExprId) -> bool {
-        match self.classify_use(expr) {
-            MentionUse::Inspected => false,
-            MentionUse::Called(_) => true,
-            // `Lock` is also an interface of Web Locks, which libraries look at and nobody can construct.
-            _ => {
+    fn needs_threads(&self, global: BuiltinId, expr: ExprId, outermost: ExprId) -> bool {
+        match (global, self.classify_use(expr)) {
+            (BuiltinId::Atomics, _) | (_, MentionUse::Inspected) => false,
+            (BuiltinId::Lock, MentionUse::Called(_)) => true,
+            // It is also an interface of Web Locks, which libraries look at and nobody can construct.
+            (BuiltinId::Lock, _) => {
                 let parent = self.input.bound.parent_of_expr(outermost);
-                bit == THREAD || matches!(parent, Parent::ClassExtends(_))
+                matches!(parent, Parent::ClassExtends(_))
             }
+            _ => true,
         }
     }
 
     pub(super) fn note_thread_global_in_pattern(&mut self, holder: BuiltinId, name: Atom) {
-        if holder == BuiltinId::GlobalThis && self.atoms_of_thread_globals()[0] == Some(name) {
-            self.output.thread_globals.used |= THREAD;
+        if holder != BuiltinId::GlobalThis {
+            return;
+        }
+        let atoms = self.atoms_of_thread_globals();
+        let Some(position) = atoms.iter().position(|&atom| atom == Some(name)) else {
+            return;
+        };
+        self.output.mentions_that_observe_threads.push(None);
+        if !matches!(GLOBALS[position], BuiltinId::Atomics | BuiltinId::Lock) {
+            self.output.thread_globals.used |= 1 << position;
         }
     }
 }

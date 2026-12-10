@@ -1093,7 +1093,7 @@ impl Build<'_> {
             counts_executions: self.options.aot.counts_executions,
             runs_tests: self.options.load.runs_tests,
             divides_small_files: self.options.aot.lowers_small_files_in_parts,
-            uses_threads: self.uses_js_threads,
+            uses_threads: self.uses_js_threads(),
         }
     }
 

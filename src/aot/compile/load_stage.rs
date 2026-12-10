@@ -1,5 +1,6 @@
 use super::guessed_workers::{describe_excluded_names, find_guessed_files};
 use super::runtime_reach::ReachWhileLoading;
+use super::thread_use::ThreadUse;
 use super::{Build, CodeOfWorkers, EntryPointPaths, LoadedBuild, LoadedProject, Options};
 use crate::builtins::table::{self, BuiltinId};
 use crate::builtins::{BuiltinNames, ResolvedBuiltins, RuntimeModule};
@@ -935,7 +936,9 @@ impl<'a> Build<'a> {
             in_parallel: &in_parallel,
         });
         steps.end("contents of the program");
-        self.uses_js_threads |= contents.uses_threads;
+        if contents.uses_threads && self.thread_use == ThreadUse::None {
+            self.thread_use = ThreadUse::Found;
+        }
         self.files_of_guesses = match options.aot.checks_only || options.load.runs_tests {
             true => Vec::new(),
             false => {
@@ -970,7 +973,7 @@ impl<'a> Build<'a> {
             serves_unseen_code,
             loads_code_from_disk: options.aot.loads_code_from_disk,
             has_file_that_asks_for_it: host.has_file_that_asks_for_what_unseen_code_finds(),
-            uses_threads: self.uses_js_threads,
+            may_use_threads: self.uses_js_threads(),
         };
         let roots = collect_runtime_roots(
             files,
@@ -1166,7 +1169,7 @@ impl<'a> Build<'a> {
                         || contents.loads_by_unknown_name
                         || roots.loads_path,
                     takes_first_texts: options.aot.takes_first_texts,
-                    uses_threads: self.uses_js_threads,
+                    may_use_threads: self.uses_js_threads(),
                 },
             ),
             code: CodeOptions {

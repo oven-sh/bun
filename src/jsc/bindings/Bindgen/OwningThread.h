@@ -9,6 +9,7 @@ namespace Bun::Bindgen {
 enum class Threads : uint8_t {
     Owner,
     Locked,
+    Claimed,
     Any,
 };
 
@@ -35,16 +36,13 @@ ALWAYS_INLINE bool useOnThisThread(T*& object)
     return usable;
 }
 
-// `owned_form` in src/jsc/bindgen/threads.rs.
-using OwnedForm = JSC::EncodedJSValue(void* wrapped, JSC::EncodedJSValue wrapper, bool claims);
-
 // useOnThisThread() for a "claimed" class. The caller holds the lock of the object.
 template<typename T>
-ALWAYS_INLINE bool useClaimable(T*& object, OwnedForm ownedForm, bool claims)
+ALWAYS_INLINE bool useClaimable(T*& object, bool claims)
 {
     if (!JSC::threadsEnabled()) [[likely]]
         return true;
-    JSC::JSValue owned = JSC::JSValue::decode(ownedForm(object->wrapped(), JSC::JSValue::encode(object), claims));
+    JSC::JSValue owned = object->ownedForm(claims);
     if (!owned)
         return true;
     object = static_cast<T*>(owned.asCell());
@@ -60,13 +58,21 @@ JSC::EncodedJSValue forwardToOwningThread(JSC::JSGlobalObject*, JSC::JSCell*, JS
 template<typename JSClass>
 ALWAYS_INLINE JSClass* instanceArgument(JSC::JSGlobalObject& globalObject, JSC::JSValue value)
 {
-    static_assert(JSClass::threads != Threads::Locked, "No lock is held for an argument: take b.any and cast it");
     auto* object = dynamicDowncast<JSClass>(value);
-    if (JSClass::threads == Threads::Owner && object && !useOnThisThread(object)) [[unlikely]] {
-        throwBelongsToAnotherThread(&globalObject, object);
-        return nullptr;
+    if (!object || !JSC::threadsEnabled()) [[likely]]
+        return object;
+
+    bool isUsable = true;
+    if constexpr (JSClass::threads == Threads::Owner)
+        isUsable = useOnThisThread(object);
+    else if constexpr (JSClass::threads == Threads::Claimed) {
+        JSC::CellLocker locker { object };
+        isUsable = useClaimable(object, true);
     }
-    return object;
+    if (isUsable)
+        return object;
+    throwBelongsToAnotherThread(&globalObject, object);
+    return nullptr;
 }
 
 }

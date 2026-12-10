@@ -138,6 +138,7 @@ impl VirtualMachine {
         if self.js_thread_group().is_some() {
             Bun__JSThreads__terminate(self.jsc_vm());
             Bun__JSThreads__waitUntilNoneRuns(self.jsc_vm());
+            self.take_realm_settings();
         }
     }
 
@@ -344,6 +345,11 @@ fn configure(vm: &VirtualMachine) {
     }
     vm.hot_reload.set(root.hot_reload.get());
     vm.dns_result_order.set(root.dns_result_order.get());
+    let (from, to) = (&root.module_loader, &vm.module_loader);
+    (to.interactive_eval_script).set(from.interactive_eval_script.get());
+    if let Some(source) = from.eval_source.get() {
+        let _ = to.eval_source.set(source.clone());
+    }
 
     vm.on_unhandled_rejection.set(on_unhandled_error);
     // A collection is of every thread's heap, so the root's timers do for all.
@@ -382,11 +388,11 @@ unsafe extern "C" fn Bun__JSThreads__runThread(call_function: *const c_void) {
     vm.take_realm_settings();
     {
         let _scope = vm.event_loop().enter_scope();
-        // Only a termination comes out of it.
         // SAFETY: fn contract.
-        let _ = crate::call_check_slow(vm.global(), || unsafe {
-            Bun__JSThreads__call(call_function)
-        });
+        let call = || unsafe { Bun__JSThreads__call(call_function) };
+        if let Err(termination) = crate::call_check_slow(vm.global(), call) {
+            let _ = crate::task::report_error_or_terminate(vm.global(), termination);
+        }
     }
 
     let group = vm.js_thread_group().expect("a thread has a group");

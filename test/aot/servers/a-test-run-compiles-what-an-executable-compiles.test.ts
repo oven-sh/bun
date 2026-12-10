@@ -8,6 +8,6 @@ holdBothWays(
   {
     equal: { express: 70 },
     equalBehindAnotherFile: { express: 70 },
-    why: "the executable calls `util.f()` of `import * as util` without a `this`, as every bundle does, so it leaves out 50 functions of zod that only the namespace object holds, and it leaves out nine of object-inspect, whose callers it all sees; a test run keeps them",
+    why: "the executable sees every caller of object-inspect and leaves nine of its functions out; a test run keeps them",
   },
 );

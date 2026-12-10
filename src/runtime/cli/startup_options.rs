@@ -489,6 +489,14 @@ fn compiled_program() -> Option<&'static CompiledProgram> {
     bun_standalone_graph::Graph::get_ref()?.compiled_program()
 }
 
+/// ZigGlobalObject.cpp, while JSC is initialized.
+#[unsafe(no_mangle)]
+extern "C" fn Bun__AOT__programUsesThreads() -> bool {
+    compiled_program()
+        .and_then(bun_jsc::compiled_program::admitted_code_of)
+        .is_some_and(|admitted| admitted.contains(AdmittedCode::THREADS))
+}
+
 fn build_of_this_executable() -> Option<BuildRecord> {
     let program = compiled_program()?;
     let admitted = bun_jsc::compiled_program::admitted_code_of(program)?;

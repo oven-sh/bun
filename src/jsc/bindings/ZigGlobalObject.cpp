@@ -335,6 +335,8 @@ extern "C" bool Bun__isOptionThatCompiledCodeDoesNotTake(const char* entry)
 }
 #endif
 
+extern "C" bool Bun__AOT__programUsesThreads();
+
 static_assert(!JSC::HelperThreadPool::countsEnteredVMs, "Bun's JavaScriptCore keeps no count of entered VMs: see HelperThreadPool.h");
 
 extern "C" void JSCInitialize(const char* envp[], size_t envc, void (*onCrash)(FfiSlice<char>), bool evalMode, bool oneShotStartup, bool shortLivedGlobals, bool runsCompiledCode, bool locksBuiltins, bool isCompiler)
@@ -467,6 +469,9 @@ extern "C" void JSCInitialize(const char* envp[], size_t envc, void (*onCrash)(F
                 s_samplingProfilerDirectory = directory;
                 JSC::Options::samplingProfilerPath() = nullptr;
             }
+            // After the loop: compiled code runs the way it was compiled, whatever the environment says.
+            if (runsCompiledCode)
+                JSC::Options::useJSThreads() = Bun__AOT__programUsesThreads();
             // After the loop: the environment does not change the code a release build of Bun compiles ahead of time.
             if (isCompiler)
                 Bun::discardBackEndOptionsOfEnvironment();

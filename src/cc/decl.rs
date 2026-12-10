@@ -2598,7 +2598,7 @@ impl Tu {
         self.syms[sym].fl |= ((at.fl & A_ALWAYS_INLINE != 0) as u8 * SF_ALWAYS_INLINE)
             | ((at.fl & A_NOINLINE != 0) as u8 * SF_NOINLINE);
     }
-    fn has_defined_function(&self, sym: u32) -> bool {
+    pub(crate) fn has_defined_function(&self, sym: u32) -> bool {
         let (Sym { v, fl, body, .. }, l) = (self.syms[sym], &self.g.link);
         match fl & SF_STATIC {
             0 => {

@@ -38,6 +38,8 @@ const files = {
       napi_get_named_property(env, all, name, &it);
       return it;
     }`,
+  "a/next.c": `int next(void) { static int n; return ++n; }`,
+  "b/next.c": `int next(void) { static int n; return ++n; }`,
   "lacks.c": `#pragma comment(lib, "nowhere")\nint missing(void);\nint f(void) { return missing(); }`,
   "imports.ts": `
     import { JSCallback } from "bun:ffi";
@@ -46,13 +48,15 @@ const files = {
     import { add, call, fill, half, name, variadic } from "./lib.c";
     import { seven } from "./addon.c";
     import { global } from "./global.c";
+    import { next as a } from "./a/next.c";
+    import { next as b } from "./b/next.c";
     if (isMainThread) {
       const twice = new JSCallback((x: number) => 2 * x, { args: ["int"], returns: "int" });
       const bytes = new Uint8Array(2);
       fill(bytes);
       console.log(add(1, 1), half(5), name(), call(twice.ptr, 21), bytes[1], seven(), new (global("Map"))().size);
       console.log(Object.keys(lib).join(), Object.keys(all).join(), require("./lib.c").add === add);
-      console.log((await import("./lib.c")).add === add);
+      console.log((await import("./lib.c")).add === add, a(), b(), a());
       for (const fails of [() => add(Symbol(), 1), () => variadic(1), () => require("./lacks.c")]) {
         try { fails(); } catch (error) { console.log((error as Error).message); }
       }
@@ -152,7 +156,7 @@ describe.skipIf(!!unsupported || !(isLinux || isMacOS || isWindows)).concurrent(
       expect(compiled.stdout).toMatchInlineSnapshot(`
         "42 2.5 name 42 7 7 0
         add,half,name,call,fill,variadic,main add,call,default,fill,half,main,name,variadic true
-        true
+        true 1 1 2
         bun:ffi cannot convert argument to 'i32'
         This C function cannot be called from JavaScript yet, because it takes a variable number of arguments
         undefined symbol "missing"; could not load the library "nowhere"

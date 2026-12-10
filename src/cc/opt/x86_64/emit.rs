@@ -433,7 +433,7 @@ impl Emitter<'_> {
         let mut from = self.memory(d);
         if d.form & IS_MEMORY == 0 && d.x == 0 {
             match self.place(all[1].r) {
-                Rm::Register(r) => self.store(all[1].ty, from, r),
+                Rm::Register(r) => self.store(all[1].ty.min(V128), from, r),
                 place => from = place,
             }
         }

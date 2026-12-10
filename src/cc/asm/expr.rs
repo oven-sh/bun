@@ -1,5 +1,5 @@
 use super::text::{Lower, Text};
-use super::{Assembler, Meaning, Res};
+use super::{Assembler, MOST_BYTES, Meaning, Res};
 use crate::object::Binding;
 use crate::target::System;
 use crate::types::Steps;
@@ -16,7 +16,11 @@ pub(super) enum Part {
     OffsetInPage,
     PageOfWord,
     OffsetOfWordInPage,
+    /// From the page on which the first of those words lies.
+    OffsetOfWordInTable,
     FromStartOfProgram,
+    /// Sixteen bits of a number, whose sign is to fill the rest.
+    HalfWithSign,
 }
 
 /// `plus - minus + number`. The symbol 0 stands for none.
@@ -59,7 +63,7 @@ impl Value {
             plus: either(self.plus, other.plus)?,
             minus: either(self.minus, other.minus)?,
             number: self.number.wrapping_add(other.number),
-            part: if self.plus != 0 {
+            part: if self.part != Part::All {
                 self.part
             } else {
                 other.part
@@ -75,6 +79,7 @@ pub(super) enum Operator {
     Remainder,
     ShiftLeft,
     ShiftRight,
+    ShiftRightWithSign,
     Or,
     And,
     Xor,
@@ -99,6 +104,7 @@ fn compute(operator: Operator, a: i64, b: i64) -> i64 {
         Remainder => a.checked_rem(b).unwrap_or(0),
         ShiftLeft => a.unbounded_shl(b as u32),
         ShiftRight => (a as u64).unbounded_shr(b as u32) as i64,
+        ShiftRightWithSign => a.unbounded_shr(b as u32),
         Or => a | b,
         And => a & b,
         Xor => a ^ b,
@@ -150,6 +156,20 @@ fn operator_at(t: Text<'_>) -> Option<(Operator, usize)> {
     })
 }
 
+fn operator_of_intel_at(mut t: Text<'_>) -> Option<(Operator, usize)> {
+    let word = Lower::new(t.word());
+    let operator = match &*word {
+        b"mod" => Remainder,
+        b"shl" => ShiftLeft,
+        b"shr" => ShiftRight,
+        b"or" => Or,
+        b"and" => And,
+        b"xor" => Xor,
+        _ => return None,
+    };
+    Some((operator, word.len()))
+}
+
 fn number_in(digits: &[u8], base: u32) -> Option<u128> {
     let mut digits = digits.iter().map(|&c| (c as char).to_digit(base));
     digits.try_fold(0, |all: u128, it| {
@@ -171,20 +191,24 @@ pub(super) fn parse_number(word: &[u8]) -> Option<u128> {
     }
 }
 
-const MOST_LEVELS: u32 = 200;
+const MOST_LEVELS: u32 = 300;
 
 impl Assembler {
     fn rank(&self, operator: Operator) -> u8 {
-        let [usual, on_macos] = match operator {
-            Multiply | Divide | Remainder => [6, 6],
-            ShiftLeft | ShiftRight => [6, 4],
-            Or | And | Xor | OrNot => [5, 2],
-            Add | Subtract => [4, 5],
-            Both => [2, 1],
-            Either => [1, 1],
-            _ => [3, 3],
+        let [usual, on_macos, of_intel] = match operator {
+            Multiply | Divide | Remainder => [6, 6, 8],
+            ShiftLeft | ShiftRight | ShiftRightWithSign => [6, 4, 6],
+            And => [5, 2, 4],
+            Xor => [5, 2, 3],
+            Or | OrNot => [5, 2, 2],
+            Add | Subtract => [4, 5, 7],
+            Both => [2, 1, 1],
+            Either => [1, 1, 1],
+            _ => [3, 3, 5],
         };
-        if self.target.system == System::MacOs {
+        if self.reads_operands_of_intel && !self.target.is_linux() {
+            of_intel
+        } else if self.target.system == System::MacOs {
             on_macos
         } else {
             usual
@@ -207,12 +231,29 @@ impl Assembler {
     }
 
     fn binary(&mut self, t: &mut Text<'_>, least: u8) -> Res<Value> {
-        let mut left = self.unary(t)?;
+        let left = self.unary(t)?;
+        self.rest_of_expression(left, t, least)
+    }
+
+    pub(super) fn rest_of_expression(
+        &mut self,
+        mut left: Value,
+        t: &mut Text<'_>,
+        least: u8,
+    ) -> Res<Value> {
         loop {
             t.peek();
-            match operator_at(*t) {
-                Some((operator, len)) if self.rank(operator) >= least => {
+            let in_words = || operator_of_intel_at(*t).filter(|_| self.shared.x64.is_intel);
+            match operator_at(*t).or_else(in_words) {
+                Some((mut operator, len)) if self.rank(operator) >= least => {
+                    if operator == ShiftRight && self.target.system == System::Windows {
+                        operator = ShiftRightWithSign;
+                    }
                     t.take(len);
+                    // An address in brackets follows.
+                    if operator == Add && self.reads_operands_of_intel && t.peek() == b'[' {
+                        return Ok(left);
+                    }
                     let right = self.binary(t, self.rank(operator) + 1)?;
                     left = self.combine(operator, left, right);
                 }
@@ -262,6 +303,17 @@ impl Assembler {
         self.simplify(value, 0, &mut Steps::new())
     }
 
+    /// What is long to follow is followed once.
+    pub(super) fn settle_numbers(&mut self) {
+        let all = 1..self.symbols.len() as u32;
+        for symbol in all.clone().chain(all.rev()) {
+            let value = self.meaning_of(symbol, MOST_LEVELS - 8, &mut Steps::new());
+            if let Some(value) = value.filter(|it| it.known().is_some()) {
+                self.symbols[symbol as usize].meaning = Meaning::Equal(value);
+            }
+        }
+    }
+
     /// The same, but that another object may take the place of what is weak.
     pub(super) fn resolve_use(&self, value: Value) -> Value {
         let resolved = self.resolve(value);
@@ -296,8 +348,11 @@ impl Assembler {
     }
 
     fn unary(&mut self, t: &mut Text<'_>) -> Res<Value> {
-        let c = t.peek();
-        if !matches!(c, b'-' | b'+' | b'~' | b'!' | b'(' | b'[') {
+        let mut c = t.peek();
+        if c | 32 == b'n' && self.shared.x64.is_intel && t.clone().eat_word(b"not") {
+            t.take(2);
+            c = b'~';
+        } else if !matches!(c, b'-' | b'+' | b'~' | b'!' | b'(' | b'[') {
             return self.primary(t);
         }
         if self.levels == MOST_LEVELS {
@@ -329,14 +384,7 @@ impl Assembler {
     fn primary(&mut self, t: &mut Text<'_>) -> Res<Value> {
         let c = t.peek();
         if c == b'\'' {
-            t.take(1);
-            let value = match *t.take(1) {
-                [b'\\'] => t.escaped(),
-                [c] => c,
-                _ => 0,
-            };
-            t.take((t.at(0) == b'\'') as usize);
-            return Ok(Value::of_number(value as i64));
+            return Ok(Value::of_number(t.character() as i64));
         }
         if c.is_ascii_digit() {
             let word = t.take_while(|c| c.is_ascii_alphanumeric());
@@ -346,9 +394,9 @@ impl Assembler {
                 let label = self.numbered_label(number as u32, *direction == b'f')?;
                 return self.part_behind(t, Value::of_symbol(label));
             }
-            return parse_number(word)
-                .map(|it| Value::of_number(it as i64))
-                .ok_or_else(|| format!("bad number \"{}\"", lossy(word)));
+            let number =
+                parse_number(word).ok_or_else(|| format!("bad number \"{}\"", lossy(word)))?;
+            return self.part_behind(t, Value::of_number(number as i64));
         }
         let whole = *t;
         let mut name = t.name().map_err(|_| "expression expected")?;
@@ -364,7 +412,20 @@ impl Assembler {
         } else {
             self.symbol(name)
         };
-        let value = self.resolve_use(Value::of_symbol(symbol));
+        let value = match self.texts.remove(&symbol) {
+            Some(text) => {
+                self.bytes_expanded += self.texts_in_use.min(1) as usize * 256;
+                if self.texts_in_use == MOST_LEVELS || self.bytes_expanded > MOST_BYTES {
+                    return Err("the expression is nested too deeply".into());
+                }
+                self.texts_in_use += 1;
+                let value = self.expression(&mut Text(&text));
+                self.texts_in_use -= 1;
+                self.texts.insert(symbol, text);
+                value?
+            }
+            None => self.resolve_use(Value::of_symbol(symbol)),
+        };
         self.part_behind(t, value)
     }
 

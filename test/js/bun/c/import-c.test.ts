@@ -203,6 +203,32 @@ describe.skipIf(!isSupported).concurrent("import", () => {
     expect(exitCode).toBe(0);
   });
 
+  test.skipIf(!isLinux)("labels that are no names for properties are left out", async () => {
+    const files = {
+      "f.c": String.raw`int a(void) { return 1; } int b(void) asm("0"), c(void) asm("\xff"); int b(void) { return 2; } int c(void) { return 3; }`,
+      "index.js": `console.log(Object.keys(require("./f.c")).join())`,
+    };
+    expect(await run(files, "index.js")).toMatchObject({ stdout: "a", stderr: "", exitCode: 0 });
+  });
+
+  test.skipIf(isWindows)("a library uses up the keys of threads", async () => {
+    const files = {
+      "f.c": `#include <pthread.h>
+        static void *same(void *it) { return it; }
+        int f(void) {
+          static pthread_key_t keys[4096];
+          pthread_t thread;
+          int count = 0;
+          while (!pthread_key_create(keys + count, 0)) count++;
+          int error = pthread_create(&thread, 0, same, 0) || pthread_join(thread, 0);
+          while (count) pthread_key_delete(keys[--count]);
+          return error;
+        }`,
+      "index.js": `console.log(require("./f.c").f())`,
+    };
+    expect(await run(files, "index.js")).toMatchObject({ stdout: "0", stderr: "", exitCode: 0 });
+  });
+
   test("a signature that JavaScript cannot call throws at the call", async () => {
     const { stdout, exitCode } = await run(
       {
@@ -1401,6 +1427,11 @@ describe.skipIf(!isSupported).concurrent("errors", () => {
       `register long g asm("${isArm64 ? "x29" : "rbp"}"); int main(void) { g = 1; }`,
       "unsupported: an assignment to the frame pointer",
     ],
+    [
+      "instruction with many operands",
+      `asm("${isArm64 ? "add" : "movsb"} ${Array(34).fill(isArm64 ? "x0" : "%fs:0")}");`,
+      "operands",
+    ],
     ["no main", add, "has no main()"],
   ])("%s", async (_, source, message) => {
     const { stderr, exitCode, signalCode } = await run({ "main.c": source }, "main.c");
@@ -1845,14 +1876,13 @@ describe.skipIf(!isSupported).concurrent("bun file.c", () => {
       #include <stdlib.h>
       #include <string.h>
       #include <unistd.h>
-      static _Atomic int is_leaving;
-      static int main_thread_sleeps(void) {
+      static int main_thread_has_ended(void) {
         char line[300];
         snprintf(line, sizeof line, "/proc/self/task/%d/stat", getpid());
         FILE *stat = fopen(line, "r");
-        int sleeps = strrchr(fgets(line, sizeof line, stat), ')')[2] == 'S';
+        int has_ended = strrchr(fgets(line, sizeof line, stat), ')')[2] == 'Z';
         fclose(stat);
-        return sleeps;
+        return has_ended;
       }
       static void *wait_for_signal(void *unused) {
         sigset_t set;
@@ -1860,7 +1890,7 @@ describe.skipIf(!isSupported).concurrent("bun file.c", () => {
         sigemptyset(&set);
         sigaddset(&set, SIGTERM);
         pthread_sigmask(SIG_BLOCK, &set, 0);
-        while (!is_leaving || !main_thread_sleeps()) sched_yield();
+        while (!main_thread_has_ended()) sched_yield();
         kill(getpid(), SIGTERM);
         sigwait(&set, &number);
         _exit(number == SIGTERM ? 5 : 6);
@@ -1868,7 +1898,6 @@ describe.skipIf(!isSupported).concurrent("bun file.c", () => {
       int main(void) {
         pthread_t thread;
         pthread_create(&thread, 0, wait_for_signal, 0);
-        is_leaving = 1;
         pthread_exit(0);
       }`;
     expect(await run({ "main.c": source }, "main.c")).toMatchObject({ stderr: "", exitCode: 5 });
@@ -2128,6 +2157,62 @@ describe.skipIf(!isSupported).concurrent("bun file.c", () => {
     expect(result).toMatchObject({ stdout: "1048576", stderr: "", exitCode: 0 });
   });
 
+  test.skipIf(!isLinux || isASAN)("a program that takes all the memory there is goes on", async () => {
+    const functions = Array.from({ length: 400 }, (_, i) => "f" + i);
+    using dir = tempDir("c-no-memory", {
+      "main.c": `#include <sys/mman.h>
+        static unsigned t[256];
+        #define S x = x * 31 + (x >> 3) + i, t[x >> 3 & 255] ^= x, x += t[x >> 5 & 255];
+        #define F(name) static unsigned name(unsigned x) { for (int i = 0; i < 100; i++) { S S S S S S S S } return x; }
+        ${functions.map(it => `F(${it})`).join(" ")}
+        static unsigned (*all[])(unsigned) = { ${functions} };
+        volatile unsigned x;
+        int main(void) {
+          for (long n = 1 << 30; n >= 4096; n /= 2) while (mmap(0, n, 3, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0) != MAP_FAILED);
+          for (int i = 0; i < 400; i++) x = all[i](x);
+          return 3;
+        }`,
+    });
+    const result = await spawn(["sh", "-c", `ulimit -d 1000000 && exec "$0" main.c`, bunExe()], String(dir), {
+      BUN_DEBUG_C_OPTIMIZE_AFTER: "20",
+    });
+    expect(result).toMatchObject({ stderr: "", exitCode: 3 });
+  });
+
+  test.skipIf(isWindows)("an error that comes to light on another thread is reported", async () => {
+    const source = `#include <pthread.h>
+      void missing(void);
+      static void *start(void *it) { missing(); return it; }
+      int main(void) { pthread_t thread; pthread_create(&thread, 0, start, 0); pthread_join(thread, 0); }`;
+    const { stderr, exitCode } = await run({ "main.c": source + Buffer.alloc(1 << 20, "\n") }, "main.c");
+    expect({ stderr, exitCode }).toEqual({ stderr: 'error: undefined symbol "missing"', exitCode: 1 });
+  });
+
+  test.skipIf(isWindows)("--hot starts the program afresh", async () => {
+    const source = `#include <stdio.h>
+      #include <unistd.h>
+      static int runs, is_ready;
+      __attribute__((constructor)) static void start(void) { is_ready = 1; }
+      __attribute__((destructor)) static void end(void) { is_ready = 0; }
+      int main(int argc, char **argv) { int next = optind; printf("%d %d %d %d\\n", ++runs, is_ready, next, getopt(argc, argv, "x")); }`;
+    using dir = tempDir("hot-c", { "main.c": source });
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), "--hot", "--no-clear-screen", "main.c", "-x"],
+      cwd: String(dir),
+      env: bunEnv,
+      stdout: "pipe",
+      stderr: "ignore",
+    });
+    let output = "";
+    for await (const chunk of proc.stdout.pipeThrough(new TextDecoderStream())) {
+      output += chunk;
+      if (output.split("\n").length > 2) break;
+      await Bun.write(join(String(dir), "main.c"), source);
+    }
+    proc.kill();
+    expect(output).toStartWith("1 1 1 120\n1 1 1 120\n");
+  });
+
   test.each(["main.c", "includes.c"])("a large program is compiled function by function: %s", async entry => {
     const functions = Array.from({ length: 3000 }, (_, i) => `int f${i}(int x) { return x + ${i}; }`);
     const filler = functions.join("\n") + Buffer.alloc(1 << 20, "\n");
@@ -2143,6 +2228,291 @@ describe.skipIf(!isSupported).concurrent("bun file.c", () => {
     expect(unused).toMatchObject({ stdout: "3000", stderr: "", exitCode: 0 });
     expect(used.stderr).toContain("missing");
     expect(used).toMatchObject({ stdout: "3000", exitCode: 1 });
+  });
+});
+
+describe.skipIf(!isLinux || isMusl).concurrent("a program has its process to itself", () => {
+  const source = `
+    #define _GNU_SOURCE
+    #include <dlfcn.h>
+    #include <elf.h>
+    #include <fcntl.h>
+    #include <limits.h>
+    #include <linux/filter.h>
+    #include <linux/seccomp.h>
+    #include <pthread.h>
+    #include <sched.h>
+    #include <setjmp.h>
+    #include <signal.h>
+    #include <stddef.h>
+    #include <stdio.h>
+    #include <stdlib.h>
+    #include <string.h>
+    #include <sys/mman.h>
+    #include <sys/prctl.h>
+    #include <sys/syscall.h>
+    #include <sys/wait.h>
+    #include <termios.h>
+    #include <unistd.h>
+    #define TEN(m, a) m(a##0) m(a##1) m(a##2) m(a##3) m(a##4) m(a##5) m(a##6) m(a##7) m(a##8) m(a##9)
+    #define FORTY(m) TEN(m, 1) TEN(m, 2) TEN(m, 3) TEN(m, 4)
+    #define HEAT() for (int i = 0; i < 3000000; i++) x += i
+    static volatile unsigned x, y, go;
+    static pthread_t first, thread;
+    static pthread_key_t key;
+    static _Thread_local int own = 5;
+    static void say(void *text) { printf("%s ", (char *)text); }
+    static void a(void) { say("a"); }
+    static void b(void) { say("b"); fflush(stdout); }
+    static void c(int status, void *it) { say("c"); }
+    static void ignore(int number) {}
+    static void leave(int number) { write(1, "handled", 7); _exit(0); }
+    static void fault(int status, void *at) { *(volatile int *)at = 1; }
+    static void *same(void *it) { return it; }
+    static void *join_first(void *cancels) {
+      void *result;
+      if (cancels) pthread_cancel(first);
+      pthread_join(first, &result);
+      say(cancels && result == PTHREAD_CANCELED ? "cancelled" : result);
+      return 0;
+    }
+    static void again(void *it) { printf("%d ", own++); pthread_setspecific(key, it); }
+    static void *set_key(void *it) { own = 100; pthread_setspecific(key, it); return 0; }
+    // Ahead of LeakSanitizer, which misses the stack of a main thread that has ended.
+    static void end(void) { fflush(stdout); _exit(0); }
+    static void count(void) { x++; }
+    static void tell(void) { printf("%u", x); }
+    static void forks(void) { fflush(stdout); if (!fork()) _exit(0); wait(0); say("forked"); }
+
+    #define SPIN(n) static void *spin##n(void *it) { pthread_setcanceltype(PTHREAD_CANCEL_ASYNCHRONOUS, 0); go = 1; for (;;) y += n; }
+    #define ADD(n) __attribute__((noinline)) static void f##n(void) { for (int i = 0; i < 9000; i++) x += n; } static void g##n(void) { y += n; } static void h##n(void) { x += n; }
+    FORTY(SPIN) FORTY(ADD)
+    #define S(n) spin##n,
+    #define F(n) f##n,
+    #define G(n) g##n,
+    #define H(n) h##n,
+    static void *(*spins[])(void *) = { FORTY(S) };
+    static void (*fs[])(void) = { FORTY(F) }, (*gs[])(void) = { FORTY(G) }, (*hs[])(void) = { FORTY(H) };
+
+    static char stack[1 << 16] __attribute__((aligned(4096))), *lowest;
+    static int shares_memory(void *it) { go = 1; for (int i = 0; i < 40; i++) gs[i](); return 0; }
+    static sigjmp_buf back;
+    static void recover(int number) { siglongjmp(back, 1); }
+    __attribute__((noinline)) static void leaving(long left, void (*f)(void)) {
+      char here;
+      volatile char *room = __builtin_alloca(&here - lowest - left);
+      room[0] = 1, f(), room[0] = 2;
+    }
+    static void *overflow(void *it) {
+      pthread_attr_t attributes;
+      size_t size;
+      pthread_getattr_np(pthread_self(), &attributes);
+      pthread_attr_getstack(&attributes, (void **)&lowest, &size);
+      sigaltstack(&(stack_t){ .ss_sp = stack, .ss_size = sizeof stack }, 0);
+      for (volatile int i = 0; i < 40; i++) if (!sigsetjmp(back, 1)) leaving(4096 - i * 90, fs[i]);
+      forks();
+      return 0;
+    }
+    static const char table[8192] __attribute__((aligned(4096))) = { 1 };
+    static const int numbers[4] __attribute__((aligned(4096))) = { 1 };
+    __attribute__((noinline)) static void later(int i) { static const double k[] = { 1.5, 2.5 }; printf("%g", k[i]); }
+    static void *use_stack(void *it) { volatile char room[6000]; for (int i = 0; i < 6000; i++) room[i] = i; return it; }
+    static void *tell_mask(void *it) { sigset_t set; pthread_sigmask(SIG_BLOCK, 0, &set); printf("%d", sigismember(&set, SIGUSR1)); return it; }
+    static _Thread_local char large[1 << 20];
+    static void *fill(void *it) { memset(large, 1, sizeof large); return it; }
+    static long pages(void) { long all, in_use; FILE *f = fopen("/proc/self/statm", "r"); fscanf(f, "%ld %ld", &all, &in_use); fclose(f); return in_use; }
+    __attribute__((constructor)) static void use_keys_up(int argc, char **argv) {
+      if (!strcmp(argv[argc - 1], "a constructor uses the keys up")) while (!pthread_key_create(&key, 0));
+    }
+    static void start_with(pthread_attr_t *attributes) {
+      void *result = "failed";
+      if (!pthread_create(&thread, attributes, use_stack, "ran")) pthread_join(thread, &result);
+      say(result);
+    }
+    #define ALLOW(n) BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SYS_##n, 0, 1), BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW)
+    static int flags_of(int terminal) { struct termios t; tcgetattr(terminal, &t); return t.c_lflag; }
+
+    #define CASE(name) if (!strcmp(argv[argc - 1], name))
+    int main(int argc, char **argv) {
+      first = pthread_self();
+      if (getenv("LSAN_OPTIONS")) atexit(end);
+      CASE("pthread_exit") {
+        pthread_key_create(&key, say);
+        pthread_setspecific(key, "destructor");
+        pthread_create(&thread, 0, join_first, 0);
+        pthread_cleanup_push(say, "cleanup");
+        pthread_exit("joined");
+        pthread_cleanup_pop(0);
+      }
+      CASE("main is cancelled") { signal(SIGUSR1, ignore); pthread_create(&thread, 0, join_first, ""); for (;;) pause(); }
+      CASE("SYS_exit") { signal(SIGUSR1, ignore); write(1, "a", 1); syscall(SYS_exit, 0); }
+      CASE("handlers outlast main") { signal(SIGSEGV, leave); on_exit(fault, (void *)8); }
+      CASE("handlers take turns with those of libraries") {
+        atexit(a);
+        on_exit(c, 0);
+        atexit(a);
+      }
+      CASE("many handlers") { atexit(tell); for (int i = 0; i < 100000; i++) atexit(count); }
+      CASE("a constructor uses the keys up") printf("%d", own);
+      CASE("threads give their variables back") {
+        long before = pages();
+        for (int i = 0; i < 300; i++) pthread_create(&thread, 0, fill, 0), pthread_join(thread, 0);
+        printf("%d", (pages() - before) * getpagesize() < 150 << 20);
+      }
+      CASE("quick_exit from dlsym") { atexit(a); at_quick_exit(b); ((void (*)(int))dlsym(RTLD_DEFAULT, "quick_exit"))(0); }
+      CASE("the last round of destructors") {
+        pthread_create(&thread, 0, same, 0), pthread_join(thread, 0);
+        pthread_key_create(&key, again);
+        for (int i = 0; i < 2; i++) pthread_create(&thread, 0, set_key, ""), pthread_join(thread, 0);
+      }
+      CASE("no keys are left") {
+        while (!pthread_key_create(&key, 0));
+        pthread_create(&thread, 0, same, 0), pthread_join(thread, 0);
+        HEAT();
+        printf("%d", ++own);
+      }
+      CASE("asynchronous cancellation") {
+        for (int i = 0; i < 40; i++) {
+          go = 0;
+          pthread_create(&thread, 0, spins[i], 0);
+          while (!go);
+          for (volatile int j = 0; j < i * 200; j++);
+          pthread_cancel(thread), pthread_join(thread, 0);
+        }
+        forks();
+      }
+      CASE("overflows of the stack") {
+        sigaction(SIGSEGV, &(struct sigaction){ .sa_handler = recover, .sa_flags = SA_ONSTACK }, 0);
+        pthread_create(&thread, 0, overflow, 0), pthread_join(thread, 0);
+      }
+      CASE("CLONE_VM") {
+        int child = clone(shares_memory, stack + sizeof stack, CLONE_VM | SIGCHLD, 0), status;
+        while (!go);
+        for (int i = 0; i < 40; i++) hs[i]();
+        waitpid(child, &status, 0);
+        printf("%u %u %d", x, y, status);
+      }
+      CASE("constants that cannot be read") {
+        mprotect((void *)table, 4096, PROT_NONE);
+        for (int i = 0; i < 3000000; i++) x += x == 77 ? table[1] : 78;
+        say("done");
+      }
+      CASE("constants that cannot be written") { mprotect((void *)numbers, 4096, PROT_READ); later(numbers[x]); }
+      struct sock_filter rules[] = {
+        BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, nr)),
+        ALLOW(write), ALLOW(writev), ALLOW(exit_group), BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_KILL_PROCESS) };
+      struct sock_fprog filter = { sizeof rules / sizeof *rules, rules };
+      CASE("a filter for system calls") {
+        setvbuf(stdout, stack, _IOFBF, 4096);
+        prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0);
+        prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, &filter);
+        HEAT();
+        a();
+      }
+      CASE("a filter for all threads") {
+        setvbuf(stdout, stack, _IOFBF, 4096);
+        signal(SIGUSR1, ignore);
+        prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0);
+        printf("%ld", syscall(SYS_seccomp, SECCOMP_SET_MODE_FILTER, SECCOMP_FILTER_FLAG_TSYNC, &filter));
+        for (int i = 0; i < 30000000; i++) x += i;
+      }
+      CASE("small stacks") {
+        pthread_attr_t attributes;
+        pthread_attr_init(&attributes);
+        pthread_attr_setstack(&attributes, aligned_alloc(4096, PTHREAD_STACK_MIN), PTHREAD_STACK_MIN);
+        start_with(&attributes);
+        pthread_attr_init(&attributes);
+        pthread_attr_setstacksize(&attributes, PTHREAD_STACK_MIN);
+        pthread_setattr_default_np(&attributes);
+        start_with(0);
+      }
+      CASE("attributes of a thread with a small stack") {
+        int (*set_mask)(pthread_attr_t *, sigset_t *) = dlsym(RTLD_DEFAULT, "pthread_attr_setsigmask_np");
+        pthread_attr_t attributes;
+        sigset_t set;
+        sigemptyset(&set), sigaddset(&set, SIGUSR1);
+        pthread_attr_init(&attributes);
+        pthread_attr_setstack(&attributes, aligned_alloc(4096, PTHREAD_STACK_MIN), PTHREAD_STACK_MIN);
+        if (set_mask) set_mask(&attributes, &set); else pthread_sigmask(SIG_BLOCK, &set, 0);
+        pthread_create(&thread, &attributes, tell_mask, 0), pthread_join(thread, 0);
+      }
+      CASE("what follows the arguments") {
+        char **at = argv + argc + 1;
+        while (*at && strcmp(*at, "GIVEN=1")) at++;
+        say(*at);
+        while (*at++);
+        for (Elf64_auxv_t *it = (void *)at; it->a_type; it++) if (it->a_type == AT_PAGESZ) printf("%d", it->a_un.a_val == getpagesize());
+      }
+      CASE("the loader") {
+        Dl_info info;
+        printf("%d %d %d", dladdr(main, &info), dladdr(stack, &info),
+               dlvsym(RTLD_NEXT, "pthread_getattr_default_np", "GLIBC_2.18") != 0);
+        dlopen("there is no such library", RTLD_NOW), dladdr(main, &info);
+        printf(" %d %.3s", dlerror() != 0, (char *)info.dli_fbase + 1);
+      }
+      CASE("on a terminal") {
+        struct termios t;
+        tcgetattr(0, &t), t.c_lflag &= ~ECHO, tcsetattr(0, TCSANOW, &t);
+        if (!fork()) exit(0);
+        wait(0);
+        return (flags_of(0) & ECHO ? 1 : 0) + (signal(SIGINT, SIG_DFL) != SIG_IGN) * 2 + (signal(SIGTERM, SIG_DFL) != SIG_DFL) * 4;
+      }
+      CASE("the terminal") {
+        int master = posix_openpt(O_RDWR | O_NOCTTY), status;
+        grantpt(master), unlockpt(master);
+        int slave = open(ptsname(master), O_RDWR | O_NOCTTY);
+        if (!fork()) {
+          for (int i = 0; i < 3; i++) dup2(slave, i);
+          signal(SIGINT, SIG_IGN);
+          argv[argc - 1] = "on a terminal";
+          execv(argv[1], argv + 1);
+        }
+        wait(&status);
+        printf("%d %d", status, flags_of(slave) & ECHO);
+      }
+    }`;
+  let dir: ReturnType<typeof tempDir>;
+  beforeAll(async () => {
+    dir = tempDir("c-process", { "main.c": source, "large.c": source + Buffer.alloc(1 << 20, "\n") });
+    const built = await spawn([bunExe(), "build", "--compile", "main.c", "--outfile=main"], String(dir));
+    expect(built).toMatchObject({ stderr: "", exitCode: 0 });
+  });
+  afterAll(() => dir[Symbol.dispose]());
+
+  describe.each(["main.c", "large.c", "main"])("%s", entry => {
+    test.each([
+      ["pthread_exit", "cleanup destructor joined"],
+      ["main is cancelled", "cancelled"],
+      ["SYS_exit", "a"],
+      ["handlers outlast main", "handled"],
+      ["handlers take turns with those of libraries", "a c a"],
+      ["many handlers", "100000"],
+      ["a constructor uses the keys up", "5"],
+      ["threads give their variables back", "1"],
+      ["quick_exit from dlsym", "b"],
+      ["the last round of destructors", "100 101 102 103 100 101 102 103"],
+      ["no keys are left", "6"],
+      ["asynchronous cancellation", "forked"],
+      ["overflows of the stack", "forked"],
+      ["CLONE_VM", "1180 1180 0"],
+      ["constants that cannot be read", "done"],
+      ["constants that cannot be written", "2.5"],
+      ...(isASAN
+        ? []
+        : [
+            ["a filter for system calls", "a"],
+            ["a filter for all threads", "0"],
+          ]),
+      ["small stacks", "ran ran"],
+      ["attributes of a thread with a small stack", "1"],
+      ["what follows the arguments", "GIVEN=1 1"],
+      ["the loader", "1 1 1 1 ELF"],
+      ["the terminal", "0 0"],
+    ])("%s", async (name, stdout) => {
+      const command = entry === "main" ? [join(String(dir), entry)] : [bunExe(), entry];
+      const result = await spawn([...command, ...command, name], String(dir), { GIVEN: "1" });
+      expect(result).toEqual({ stdout, stderr: "", exitCode: 0, signalCode: null });
+    });
   });
 });
 
@@ -2572,11 +2942,26 @@ describe.skipIf(!isSupported).concurrent("bun build", () => {
     "start.c": `#include <stdio.h>\n__attribute__((constructor)) static void start(void) { puts("constructor"); }`,
     "large.c": `char a[200 << 20] = { 1 }; int main(int n) { a[sizeof a - n] = 2; return a[0] + a[sizeof a - 1]; }`,
     "bare.js": `import "./start.c";`,
+    "twins.js": `import { next as a } from "./a/next.c"; import { next as b } from "./b/next.c"; console.log(a(), b(), a());`,
+    "a/next.c": `int next(void) { static int n; return ++n; }`,
+    "b/next.c": `int next(void) { static int n; return ++n; }`,
     "add.txt": add,
     "attribute.js": `import { add } from "./add.txt" with { type: "c" }; console.log(add(1, 2));`,
     "lacks.c": `#include <nothing.h>`,
     "broken.js": `import "./broken.c";`,
     "broken.c": `int f(void) {\n  return missing;\n}`,
+    "idioms.c": String.raw`
+      typedef long long v2 __attribute__((vector_size(16)));
+      volatile unsigned sink;
+      void early(void) { asm volatile(".intel_syntax noprefix\n nop\n .att_syntax noprefix"); }
+      #define CASE(name, ...) \
+        static inline __attribute__((always_inline)) unsigned name##_(unsigned h) { __VA_ARGS__; return h; } \
+        __attribute__((noinline)) int name(unsigned h) { int a = 2, b = a * 3; __VA_ARGS__; sink = name##_(h); return __builtin_constant_p(b); }
+      CASE(alignments, asm(".p2align 6"); asm("nop"); asm(".p2align 5"))
+      CASE(instruction, v2 x = { h }; asm("palignr $8, %0, %0" : "+x"(x)); h = x[1])
+      CASE(macro, asm(".macro R r\n roll $5,\\r\n.endm\n R %0\n.purgem R" : "+r"(h)))
+      CASE(counter, asm(".set i,0\n.rept 2\n addl $i,%0\n.set i,i+1\n.endr" : "+r"(h)))
+      int main(void) { return alignments(1) + instruction(1) * 2 + macro(1) * 4 + counter(1) * 8; }`,
     "tail.c": `
       __attribute__((noinline)) static void *deepest(void) { return __builtin_frame_address(0); }
       __attribute__((noinline)) static void *down(int n) { return n ? down(n - 1) : deepest(); }
@@ -2920,6 +3305,7 @@ describe.skipIf(!isSupported).concurrent("bun build", () => {
   test.each([
     ["bare.js", "constructor"],
     ["attribute.js", "3"],
+    ["twins.js", "1 1 2"],
   ])("%s", async (entry, stdout) => {
     const args = ["--target=bun", entry, "--outdir=out"];
     expect(await build([bunExe(), "out/" + entry], ...args)).toMatchObject({ stdout, stderr: "", exitCode: 0 });
@@ -2929,6 +3315,13 @@ describe.skipIf(!isSupported).concurrent("bun build", () => {
     expect(await build([bunExe(), "out/tail.js"], "--target=bun", "tail.c", "--outdir=out")).toMatchObject({
       stderr: "",
       exitCode: 5,
+    });
+  });
+
+  test.skipIf(isArm64)("assembly that stands on its own does not keep the optimizer away", async () => {
+    expect(await build([bunExe(), "out/idioms.js"], "--target=bun", "idioms.c", "--outdir=out")).toMatchObject({
+      stderr: "",
+      exitCode: 15,
     });
   });
 

@@ -101,6 +101,15 @@ impl Registers {
     }
 }
 
+const IN_ORDER_OF_GCC: [u8; 9] = [0, 2, 1, 3, 6, 7, 5, 4, 8];
+
+/// For the upper half of what starts in this one.
+pub(super) fn next_register(register: u8, arch: Arch) -> u8 {
+    let mut pairs = IN_ORDER_OF_GCC.array_windows();
+    let pair = pairs.find(|&&[it, _]| it == register && arch == Arch::X64);
+    pair.map_or(register + 1, |it| it[1])
+}
+
 pub(super) fn register_named(name: &[u8], arch: Arch) -> Option<u8> {
     let name = name
         .strip_prefix(b"%")
@@ -108,7 +117,16 @@ pub(super) fn register_named(name: &[u8], arch: Arch) -> Option<u8> {
         .unwrap_or(name);
     let number = parse_number(name).filter(|_| matches!(name, [b'0'..=b'9', ..]));
     match arch {
-        Arch::X64 if number.is_some() => [0, 2, 1, 3, 6, 7, 5, 4].get(number? as usize).copied(),
+        Arch::X64 if number.is_some() => Some(match number.filter(|&it| it < 76)? as u8 {
+            it @ ..8 => IN_ORDER_OF_GCC[it as usize],
+            it @ ..16 => X87_0 + it - 8,
+            ..20 => return None,
+            it @ ..28 => VECTOR0 + it - 20,
+            it @ ..36 => MMX0 + it - 28,
+            it @ ..44 => it - 28,
+            it @ ..68 => VECTOR0 + it - 36,
+            it => MASK0 + it - 68,
+        }),
         Arch::Arm64 if number.is_some() => number.filter(|&it| it < 64).map(|it| it as u8),
         Arch::X64 => x64::number_of_register(name),
         Arch::Arm64 => arm64::number_of_register(name),
@@ -139,8 +157,7 @@ impl<'a> Allowed<'a> {
         while let [letter, rest @ ..] = text {
             let whole = core::mem::replace(&mut text, rest);
             match (letter, arch) {
-                (b'=' | b'+' | b'%' | b'?' | b'!' | b'^' | b'$' | b' ' | b'\t', _) => {}
-                (b'*', _) => text = rest.get(1..)?,
+                (b'=' | b'+' | b'%' | b'?' | b'!' | b'^' | b'$' | b'*' | b' ' | b'\t', _) => {}
                 (b'#', _) => break,
                 (b'&', _) => it.is_written_early = true,
                 (b'@', _) => {
@@ -239,6 +256,10 @@ impl<'a> Allowed<'a> {
 
     pub(super) fn takes_symbol(&self) -> bool {
         bun_highway::index_of_any_char(&self.constants, b"is").is_some()
+    }
+
+    pub(super) fn takes_negative_numbers(&self) -> bool {
+        bun_highway::index_of_any_char(&self.constants, b"ine").is_some()
     }
 
     pub(super) fn takes_number(&self, number: i64, arch: Arch) -> bool {

@@ -270,10 +270,11 @@ extern "C" uint64_t Bun__FFI__jsValueToSlotSlow(JSC::JSGlobalObject* globalObjec
     JSC::JSValue value = JSC::JSValue::decode(encodedValue);
 
     // The wrapper already holds raw pointers into the buffers of earlier arguments, and JS could free those buffers.
-    // writeSlotFromJSValue only runs JS to get `ptr` from an object, so read it here without running a getter.
+    // writeSlotFromJSValue runs JS to get `ptr` or a number from an object, so read `ptr` here without running a getter.
     bool isPointer = type == JSC::FFI::Type::Pointer || type == JSC::FFI::Type::CString || type == JSC::FFI::Type::Function;
-    if (auto* object = value.getObject(); isPointer && object && !object->inherits<JSC::JSArrayBuffer>() && !object->inherits<JSC::JSFFICallback>()) {
-        value = object->getDirect(vm, JSC::Identifier::fromString(vm, "ptr"_s));
+    bool asksObjects = type != JSC::FFI::Type::Bool && type != JSC::FFI::Type::Buffer;
+    if (auto* object = value.getObject(); asksObjects && object && !(isPointer && (object->inherits<JSC::JSArrayBuffer>() || object->inherits<JSC::JSFFICallback>()))) {
+        value = isPointer ? object->getDirect(vm, JSC::Identifier::fromString(vm, "ptr"_s)) : JSC::JSValue();
         if (!value || !(value.isNumber() || value.isBigInt())) {
             JSC::throwTypeError(globalObject, scope, makeString("bun:ffi cannot convert argument to '"_s, JSC::FFI::name(type), '\''));
             *threw = true;

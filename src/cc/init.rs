@@ -813,7 +813,7 @@ impl Tu {
         self.kind(ty) == KPTR || (self.is_record(ty) && self.t(ty).fl & TF_HAS_POINTERS != 0)
     }
     pub(crate) fn constants_in(&self, ty: Ty) -> Option<Holds> {
-        if self.g.link.runs_here() || self.qualifiers_of_elements(ty) != Q_CONST {
+        if self.qualifiers_of_elements(ty) != Q_CONST {
             return None;
         }
         let mut element = self.t(ty);
@@ -824,10 +824,12 @@ impl Tu {
         if element.fl & TF_ATOMIC != 0 && element.size == 16 {
             return None;
         }
-        Some(match self.may_hold_address(ty) {
-            true => Holds::ConstantAddresses,
-            false => Holds::Constants,
-        })
+        Some(
+            match !self.g.link.runs_here() && self.may_hold_address(ty) {
+                true => Holds::ConstantAddresses,
+                false => Holds::Constants,
+            },
+        )
     }
     /// Returns the type, which is complete by now.
     pub(crate) fn static_init(

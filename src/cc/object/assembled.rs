@@ -37,11 +37,15 @@ pub(crate) struct Surroundings<'a> {
     pub(crate) given: &'a dyn Fn(Place) -> Place,
 }
 
+/// By `%=`.
+pub(crate) fn is_unique(name: &[u8]) -> bool {
+    let mut parts = name.chunk_by(|a, b| a.is_ascii_digit() == b.is_ascii_digit());
+    parts.any(|it| it.len() >= 8 && bun_highway::memmem(it, b"700").is_some())
+}
+
 impl OwnSymbol {
-    /// Not if `%=` has made it unique.
     pub(crate) fn may_be_named_elsewhere(&self) -> bool {
-        let mut parts = (self.name).chunk_by(|a, b| a.is_ascii_digit() == b.is_ascii_digit());
-        !self.name.is_empty() && !parts.any(|it| it.len() >= 8 && it[0].is_ascii_digit())
+        !self.name.is_empty() && !is_unique(&self.name)
     }
 }
 

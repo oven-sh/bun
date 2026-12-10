@@ -84,7 +84,7 @@ Functions that ask for it (`optnone`, `optimize("O0")` and the like), have `__tr
 - Sizes of objects: `__builtin_object_size` does not know any, so `_FORTIFY_SOURCE` checks nothing.
 - Errors for what only the newer versions of GCC and Clang refuse (implicit declarations, conversions between integers and pointers or between pointers to different types, `return` that does not go with the type), in macros and `inline` functions that are never used, and for many arguments of builtins and attributes.
 - `musttail` with `ms_abi`, `__try`, and arguments that are passed by reference, very large or aligned to more than 16 bytes.
-- Literals of blocks, and the intrinsics of AMX, SVE and SME.
+- Literals of blocks, and the intrinsics of 3DNow!, AMX, Key Locker, LWP, SGX, SVE, SME and TME.
 - On Linux, shared libraries do not see what the program defines: the C library keeps to its own `malloc`, `optind` and `argp_program_version`.
 - `_Complex __int128`, `__builtin_apply`, `restrict` as a part of types, and `preserve_most` and its like for functions that other compilers' code calls.
 - More than 718 MB of variables that are zero at first.
@@ -92,7 +92,7 @@ Functions that ask for it (`optnone`, `optimize("O0")` and the like), have `__tr
 - In a file that is compiled function by function: `__COUNTER__` that is made with `##`, and constructors that only the body of a function declares, or whose section has a name that a macro makes.
 - FreeBSD and Android.
 - More than one file and flags (`flags.rs`) but for `cc()`.
-- In assembly: SVE and SME, `__asm { }`, addresses in 32 bits, and `.cfi_*`, which is ignored.
+- In assembly: APX, SVE and SME, `__asm { }`, addresses in 32 bits, `.insn`, `.tfloat`, `@SIZE`, numbered labels and `.pushsection` that reach from one statement with operands to another, and `.cfi_*`, which is ignored.
 - In object files and assembly: thread-local variables, indirect functions, and exceptions on macOS.
 - Of a linker: scripts but for lists of files, `--wrap`, `-rpath`, code on the stack, thread-local variables of shared libraries, and sets with code of both the program and object files.
 - In the optimizer: `restrict`, unrolling of loops with many turns, and `asm` that jumps to labels, aligns, or names a symbol in its text.
@@ -111,6 +111,8 @@ Functions that ask for it (`optnone`, `optimize("O0")` and the like), have `__tr
 - A program that is compiled while it runs reserves 1.5 GB of address space, and its code is writable.
 - Shared libraries see neither the symbols of a program nor, with `dl_iterate_phdr`, its memory. A collector of garbage has to be compiled or linked statically.
 - Frames change their size when a function is optimized, which a program can tell in other ways than the one that is looked for.
+- The way into the compiler takes up to 4 KB of the stack of the program.
+- A program that is compiled while it runs is optimized no further once it has confined itself with seccomp, protected its code or constants, or shared its memory by `clone`.
 - On the way into the compiler registers are saved on the stack, where `explicit_bzero` does not reach them.
 - A thread keeps its copies of the thread-local variables of a program that is gone.
 - In an object file `__ImageBase` is the start of the program, which is no module.

@@ -319,6 +319,7 @@ mod platform {
         path: &[u8],
         contents: Option<&[u8]>,
         is_program: bool,
+        reloads: u32,
         watch: &mut dyn FnMut(&[u8]),
     ) -> Result<&'static Loaded, Box<bun_ast::Msg>> {
         let read;
@@ -349,6 +350,7 @@ mod platform {
             _ => *entry.path == *path,
         });
         if let Some(&latest) = latest
+            && (placed.is_some() || latest.main_ran_after.load(Relaxed) >= reloads)
             && match &latest.code {
                 Code::Program(program) => compiled.is_none() && program.has_been_made_of(source),
                 Code::Bound(_, bytes) => placed.is_some() || compiled == Some(bytes),
@@ -560,9 +562,8 @@ mod platform {
         })
     }
 
-    fn call_main_alone(main: &Export, arguments: Arguments, _alone: Alone) -> c_int {
+    fn call_main(main: &Export, arguments: Arguments) -> c_int {
         let status = c_process::call_entry_point(main.address, arguments);
-        before_exit();
         if main.signature.result == ValueType::Void {
             0
         } else {
@@ -614,8 +615,10 @@ mod platform {
                 bun_jsc::call_check_slow(global, || Bun__FFI__throwIfOnlyStaticCodeRuns(global))?;
             }
         }
-        let is_program = global.bun_vm().main() == Some(path);
-        find_or_compile(path, contents, is_program, watch).map_err(|error| report(log, *error))
+        let vm = global.bun_vm();
+        let (is_program, reloads) = (vm.main() == Some(path), vm.hot_reload_counter.get());
+        find_or_compile(path, contents, is_program, reloads, watch)
+            .map_err(|error| report(log, *error))
     }
 
     #[inline(never)]
@@ -680,6 +683,9 @@ mod platform {
         let main = main.map(|main| {
             let program = name_of_program(path, is_main);
             let alone = (!main.signature.uses_napi()).then(Alone::begin);
+            if reloads != 0 {
+                c_process::forget_options();
+            }
             (main, arguments_for(main, program, vm.argv), alone)
         });
 
@@ -697,7 +703,9 @@ mod platform {
         };
         let status = match main {
             Some((main, arguments, Some(alone))) => {
-                let status = call_main_alone(main, arguments, alone);
+                let status = call_main(main, arguments);
+                before_exit();
+                drop(alone);
                 export_functions().map(|()| status)?
             }
             // What it runs may ask for them.
@@ -737,7 +745,7 @@ mod platform {
             return Ok(());
         }
         c_process::remember_descriptors();
-        let loaded = find_or_compile(path, embedded, true, &mut |_| {})
+        let loaded = find_or_compile(path, embedded, true, 0, &mut |_| {})
             .map_err(|error| report(log, *error))?;
         let Some(main) = loaded.code.entry_point() else {
             if embedded.is_some() {
@@ -754,7 +762,7 @@ mod platform {
         }
         let name = name_of_program(path, !is_bun_standalone_file_path(path));
         let arguments = arguments_for(main, name, arguments);
-        let alone = Alone::begin();
+        let _to_the_end = Alone::begin();
         // The thread that gives memory back after a delay would take signals that are meant for the program.
         #[cfg(unix)]
         bun_alloc::mimalloc::Opt::Scavenger.set(0);
@@ -762,6 +770,6 @@ mod platform {
         bun_cc_runtime::note_that_there_is_one_thread();
         c_process::give_back_descriptors();
         loaded.start(Some(arguments));
-        c_process::exit(call_main_alone(main, arguments, alone))
+        c_process::exit(call_main(main, arguments))
     }
 }

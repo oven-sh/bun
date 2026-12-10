@@ -174,7 +174,11 @@ impl Link {
                 ([0x48, 0x8b, 0x35], rest.to_vec())
             }
             (Some(0x8f), _) | (Some(0xff), 3 | 5) => return false,
-            (Some(..=0x3f | 0x84..=0x8b), RSP) if code[0] & 0xfc == 0x48 => return false,
+            (Some(..=0x3f | 0x84..=0x8b), RSP)
+                if (it.extension).is_some_and(|it| code[it.0] & 0xfc == 0x48) =>
+            {
+                return false;
+            }
             _ => {
                 let mut free = [RSI, RDI, RBX].into_iter();
                 let free = free.find(|&r| r != register && r != it.third_register);
@@ -203,9 +207,10 @@ impl Link {
         first.extend(end.wrapping_sub(detour + size).to_le_bytes());
         self.write(detour, &first);
         self.note_distance(detour + loaded - 4, Depends::Distance32, word);
-        let mut replacement = vec![0x90; it.len];
-        replacement[0] = jump;
-        replacement[1..5].copy_from_slice(&detour.wrapping_sub(start + 5).to_le_bytes());
+        // There may be a way in behind a prefix.
+        let mut replacement = vec![0x90; it.len - 5];
+        replacement.push(jump);
+        replacement.extend(detour.wrapping_sub(end).to_le_bytes());
         self.write(start, &replacement);
         true
     }

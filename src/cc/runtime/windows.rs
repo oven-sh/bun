@@ -414,6 +414,10 @@ thread_local! {
     static COPIES: Cell<*mut Copies> = const { Cell::new(null_mut()) };
 }
 
+pub(crate) fn has_limit_on_memory() -> bool {
+    false
+}
+
 pub(crate) fn copies() -> *mut Copies {
     COPIES.get()
 }

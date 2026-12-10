@@ -168,8 +168,18 @@ impl Tu {
             self.g.bodies[body].state &= !B_BUSY;
             const OBSTACLES: u32 =
                 FN_VARARG | FN_TWICE | FN_ALLOCA | FN_LABELADDR | FN_TOO_DEEP | FN_MUST_LEAVE;
-            let means_caller = self.unit(b.tu).syms[b.sym].fl & SF_ALWAYS_INLINE != 0
-                && t.f.flags & FN_NO_TIER == 0;
+            let (is_always, mut flags) = (
+                self.unit(b.tu).syms[b.sym].fl & SF_ALWAYS_INLINE != 0,
+                t.f.flags,
+            );
+            // Only the baseline knows what the assembly is like that it has been left with.
+            if is_always && tier == 1 && flags & FN_NO_TIER != 0 {
+                self.read_for_the_other_tier();
+                let first = self.template_of(body);
+                self.read_for_the_other_tier();
+                flags = first?.map_or(flags, |it| it.f.flags);
+            }
+            let means_caller = is_always && flags & FN_NO_TIER == 0;
             if t.f.flags & OBSTACLES != 0 || (t.f.flags & FN_FRAME != 0 && !means_caller) {
                 self.g.bodies[body].state |= B_REFUSED;
                 return Ok(None);
@@ -206,7 +216,10 @@ impl Tu {
         let (features, state) = (self.f.features, self.begin_late(&b)?);
         self.begin_body(&b);
         (self.f.template, self.f.features) = (true, features);
+        self.f.is_always_inlined = self.syms[b.sym].fl & SF_ALWAYS_INLINE != 0;
+        let changes = self.asm.changes();
         let f = self.function_body(b.sym, b.ty, body)?;
+        self.asm.take_back(changes);
         self.end_late(state);
         self.g.link.labels.truncate(labels);
         let ir = std::mem::replace(&mut self.ir, outer);
@@ -303,14 +316,19 @@ impl Tu {
             } else {
                 0
             };
-        let first = (self.g.templates).get((b.templates[0] as usize).wrapping_sub(1));
-        let flags = first.map_or(0, |it| it.f.flags);
-        let template = self.template_of(body)?.filter(|t| {
-            (t.f.flags | flags) & (FN_NEEDS_CONSTANTS | FN_FRAME | FN_SAVE_ALL) != 0
-                || (t.f.flags & FN_HIDES_VALUES != 0 && fl & SF_ALWAYS_INLINE != 0)
-                || (t.size <= limit
-                    && t.f.flags & unwelcome == 0
-                    && (t.bytes_of_variables <= MOST_BYTES || fl & SF_ALWAYS_INLINE != 0))
+        let template = self.template_of(body)?;
+        let first = self.g.bodies[body].templates[0] as usize;
+        let flags = (self.g.templates.get(first.wrapping_sub(1))).map_or(0, |it| it.f.flags);
+        const HAS_TO: u32 = FN_NEEDS_CONSTANTS | FN_FRAME | FN_SAVE_ALL;
+        const WAITS: u32 = FN_ASM | FN_NEEDS_CONSTANTS;
+        let template = template.filter(|t| {
+            ((t.f.flags | flags) & WAITS != WAITS || b.tu == self.index)
+                && ((t.f.flags | flags) & HAS_TO != 0
+                    || ((t.f.flags | flags) & FN_ADDS_TO_SET != 0 && fl & SF_ALWAYS_INLINE != 0)
+                    || (t.f.flags & FN_HIDES_VALUES != 0 && fl & SF_ALWAYS_INLINE != 0)
+                    || (t.size <= limit
+                        && t.f.flags & unwelcome == 0
+                        && (t.bytes_of_variables <= MOST_BYTES || fl & SF_ALWAYS_INLINE != 0)))
         });
         if template.is_some() {
             self.f.flags &= before | !FN_PUTS_OFF;

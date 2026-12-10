@@ -175,10 +175,12 @@ static EncodedJSValue PTR_TO_JSVALUE(void* ptr) __attribute__((__always_inline__
 
 static void* JSVALUE_TO_PTR(void* jsGlobalObject, int32_t abiType, bool* threw, EncodedJSValue val) __attribute__((__always_inline__));
 static void* JSVALUE_TO_BUFFER(void* jsGlobalObject, int32_t abiType, bool* threw, EncodedJSValue val) __attribute__((__always_inline__));
-static int32_t JSVALUE_TO_INT32(EncodedJSValue val) __attribute__((__always_inline__));
-static float JSVALUE_TO_FLOAT(EncodedJSValue val) __attribute__((__always_inline__));
-static double JSVALUE_TO_DOUBLE(EncodedJSValue val) __attribute__((__always_inline__));
-static bool JSVALUE_TO_BOOL(EncodedJSValue val) __attribute__((__always_inline__));
+static int32_t JSVALUE_TO_INT32(void* jsGlobalObject, int32_t abiType, bool* threw, EncodedJSValue val) __attribute__((__always_inline__));
+static float JSVALUE_TO_FLOAT(void* jsGlobalObject, int32_t abiType, bool* threw, EncodedJSValue val) __attribute__((__always_inline__));
+static double JSVALUE_TO_DOUBLE(void* jsGlobalObject, int32_t abiType, bool* threw, EncodedJSValue val) __attribute__((__always_inline__));
+static bool JSVALUE_TO_BOOL(void* jsGlobalObject, int32_t abiType, bool* threw, EncodedJSValue val) __attribute__((__always_inline__));
+static double NUMBER_TO_DOUBLE(EncodedJSValue val) __attribute__((__always_inline__));
+static bool JSVALUE_FITS_INT64(EncodedJSValue val) __attribute__((__always_inline__));
 static uint8_t GET_JSTYPE(EncodedJSValue val) __attribute__((__always_inline__));
 static bool JSTYPE_IS_TYPED_ARRAY(uint8_t type) __attribute__((__always_inline__));
 static bool JSCELL_IS_TYPED_ARRAY(EncodedJSValue val) __attribute__((__always_inline__));
@@ -232,7 +234,7 @@ static void* JSVALUE_TO_PTR(void* jsGlobalObject, int32_t abiType, bool* threw, 
   }
 
   if (JSVALUE_IS_INT32(val)) {
-    return (void*)(uintptr_t)JSVALUE_TO_INT32(val);
+    return (void*)(uintptr_t)val.asBits.payload;
   }
 
   if (JSVALUE_IS_NUMBER(val)) {
@@ -277,16 +279,34 @@ static EncodedJSValue DOUBLE_TO_JSVALUE(double val) {
    return res;
 }
 
-static int32_t JSVALUE_TO_INT32(EncodedJSValue val) {
+static double NUMBER_TO_DOUBLE(EncodedJSValue val) {
   if (JSVALUE_IS_INT32(val)) {
-    return (int32_t)val.asInt64;
+    return (double)val.asBits.payload;
   }
-  // Decode a double-encoded integer (JIT tier-up, Math.* provenance, etc.);
-  // int64_t intermediate keeps u32 callers (uint32_t)JSVALUE_TO_INT32(...) defined.
+
   val.asInt64 -= DoubleEncodeOffset;
-  // NaN check also catches undefined/null/bool, whose decoded bits are all NaNs.
-  if (val.asDouble != val.asDouble) return 0;
-  return (int32_t)(int64_t)val.asDouble;
+  return val.asDouble;
+}
+
+static bool JSVALUE_FITS_INT64(EncodedJSValue val) {
+  return JSVALUE_IS_NUMBER(val) && NUMBER_TO_DOUBLE(val) > -0x1p63 && NUMBER_TO_DOUBLE(val) < 0x1p63;
+}
+
+static int32_t JSVALUE_TO_INT32(void* jsGlobalObject, int32_t abiType, bool* threw, EncodedJSValue val) {
+  if (JSVALUE_IS_INT32(val)) {
+    return val.asBits.payload;
+  }
+
+  if (JSVALUE_FITS_INT64(val)) {
+    return (int32_t)(int64_t)NUMBER_TO_DOUBLE(val);
+  }
+
+  // undefined, null or a boolean
+  if (!JSVALUE_IS_NUMBER(val) && !JSVALUE_IS_CELL(val)) {
+    return val.asInt64 == TagValueTrue;
+  }
+
+  return (int32_t)JSVALUE_TO_SLOT_SLOW(jsGlobalObject, abiType, threw, val.asInt64);
 }
 
 static EncodedJSValue INT32_TO_JSVALUE(int32_t val) {
@@ -297,7 +317,7 @@ static EncodedJSValue INT32_TO_JSVALUE(int32_t val) {
 
 static EncodedJSValue UINT32_TO_JSVALUE(uint32_t val) {
   EncodedJSValue res;
-  if(val <= MAX_INT32) {
+  if(val < MAX_INT32) {
     res.asInt64 = NumberTag | val;
     return res;
   } else {
@@ -319,52 +339,58 @@ static EncodedJSValue BOOLEAN_TO_JSVALUE(bool val) {
 }
 
 
-static double JSVALUE_TO_DOUBLE(EncodedJSValue val) {
-  // Numbers that fit in an int32 are int32-tagged, not double-encoded
-  // (see JSVALUE_TO_INT64). Subtracting DoubleEncodeOffset from an
-  // int32-tagged value yields an impure NaN, not the number.
-  if (JSVALUE_IS_INT32(val)) {
-    return (double)JSVALUE_TO_INT32(val);
+static double JSVALUE_TO_DOUBLE(void* jsGlobalObject, int32_t abiType, bool* threw, EncodedJSValue val) {
+  if (JSVALUE_IS_NUMBER(val)) {
+    return NUMBER_TO_DOUBLE(val);
   }
 
-  val.asInt64 -= DoubleEncodeOffset;
+  if (val.asInt64 == TagValueUndefined) {
+    val.asInt64 = PureNaN;
+  } else {
+    val.asInt64 = JSVALUE_TO_SLOT_SLOW(jsGlobalObject, abiType, threw, val.asInt64);
+  }
   return val.asDouble;
 }
 
-static float JSVALUE_TO_FLOAT(EncodedJSValue val) {
-  return (float)JSVALUE_TO_DOUBLE(val);
+static float JSVALUE_TO_FLOAT(void* jsGlobalObject, int32_t abiType, bool* threw, EncodedJSValue val) {
+  if (JSVALUE_IS_NUMBER(val) || val.asInt64 == TagValueUndefined) {
+    return (float)JSVALUE_TO_DOUBLE(jsGlobalObject, abiType, threw, val);
+  }
+
+  union { uint32_t bits; float value; } slot = { (uint32_t)JSVALUE_TO_SLOT_SLOW(jsGlobalObject, abiType, threw, val.asInt64) };
+  return slot.value;
 }
 
-static bool JSVALUE_TO_BOOL(EncodedJSValue val) {
-  return val.asInt64 == TagValueTrue;
+static bool JSVALUE_TO_BOOL(void* jsGlobalObject, int32_t abiType, bool* threw, EncodedJSValue val) {
+  if (JSVALUE_IS_NUMBER(val)) {
+    return NUMBER_TO_DOUBLE(val) < 0 || NUMBER_TO_DOUBLE(val) > 0;
+  }
+
+  if (!JSVALUE_IS_CELL(val)) {
+    return val.asInt64 == TagValueTrue;
+  }
+
+  return JSVALUE_TO_SLOT_SLOW(jsGlobalObject, abiType, threw, val.asInt64);
 }
 
 
 static uint64_t JSVALUE_TO_UINT64(void* jsGlobalObject, int32_t abiType, bool* threw, EncodedJSValue value) {
-  if (JSVALUE_IS_INT32(value)) {
-    return (uint64_t)JSVALUE_TO_INT32(value);
-  }
-
-  if (JSVALUE_IS_NUMBER(value)) {
-    return (uint64_t)JSVALUE_TO_DOUBLE(value);
-  }
-
   if (JSCELL_IS_TYPED_ARRAY(value)) {
     return (uint64_t)JSVALUE_TO_TYPED_ARRAY_LENGTH(value);
   }
 
-  // Accepts a BigInt. Throws on anything else.
-  return JSVALUE_TO_SLOT_SLOW(jsGlobalObject, abiType, threw, value.asInt64);
+  return (uint64_t)JSVALUE_TO_INT64(jsGlobalObject, abiType, threw, value);
 }
 static int64_t JSVALUE_TO_INT64(void* jsGlobalObject, int32_t abiType, bool* threw, EncodedJSValue value) {
   if (JSVALUE_IS_INT32(value)) {
-    return (int64_t)JSVALUE_TO_INT32(value);
+    return value.asBits.payload;
   }
 
-  if (JSVALUE_IS_NUMBER(value)) {
-    return (int64_t)JSVALUE_TO_DOUBLE(value);
+  if (JSVALUE_FITS_INT64(value)) {
+    return (int64_t)NUMBER_TO_DOUBLE(value);
   }
 
+  // Accepts any other number and a BigInt. Throws on anything else.
   return (int64_t)JSVALUE_TO_SLOT_SLOW(jsGlobalObject, abiType, threw, value.asInt64);
 }
 
@@ -381,7 +407,7 @@ static EncodedJSValue UINT64_TO_JSVALUE(void* jsGlobalObject, uint64_t val) {
 }
 
 static EncodedJSValue INT64_TO_JSVALUE(void* jsGlobalObject, int64_t val) {
-  if (val >= -MAX_INT32 && val <= MAX_INT32) {
+  if (val >= -MAX_INT32 && val < MAX_INT32) {
     return INT32_TO_JSVALUE((int32_t)val);
   }
 

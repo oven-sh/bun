@@ -90,6 +90,13 @@ unsafe extern "C" fn first_call() {
     )
 }
 
+/// So far below its end.
+#[cfg(unix)]
+#[unsafe(naked)]
+pub(crate) extern "C" fn touch_stack(bytes: usize) {
+    naked_asm!("sub rsp, rdi", "test [rsp], al", "add rsp, rdi", "ret")
+}
+
 /// What `counter_ran_out` has on the stack.
 #[repr(C)]
 pub(crate) struct Saved {

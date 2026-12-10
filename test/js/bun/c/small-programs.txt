@@ -3077,3 +3077,876 @@ static int below(unsigned long a, unsigned long b) {
   return r;
 }
 int main(void) { printf("%d %d %d\n", below(1, 2), below(2, 2), below(3, 2)); }
+//// linux x64: a wide vector of long double next to a lane that is written
+//// ffffffffffffffff ff|5 ffffffffffffffff|ffffffffffffffff ff
+#include <stdio.h>
+typedef unsigned long ul2 __attribute__((vector_size(16)));
+typedef unsigned long ul8 __attribute__((vector_size(64)));
+typedef long double ld4 __attribute__((vector_size(64)));
+__attribute__((noinline)) static void out(ul2*p){printf("%lx %lx\n",(*p)[0],(*p)[1]);}
+ld4 s={-1.0L,64.0L,0.5L,0.5L};
+__attribute__((noinline)) void fn1(int iv,ul2 v1,ld4 v2){
+v1[iv&1]=((ul8){-1,-1,-1,-1,-1,-1,-1,-1})[iv&7];
+v2+=__builtin_shufflevector((ld4){-128.0L,-2.75L,0.5L},s,4,1,0,4);
+ul2 o = v1; out(&o);
+}
+int main(void){for(int j=0;j<3;j++){fn1(278+j,(ul2){5,0xff},(ld4){1});}}
+//// glibc x64: lock on a variable of a library
+//// 5 5
+#include <stdio.h>
+extern int opterr;
+int own;
+int main(void) {
+  int before = opterr;
+  __asm__ volatile("lock addl $2, opterr(%%rip)" ::: "memory");
+  __asm__ volatile("lock; addl $3, opterr(%%rip)" ::: "memory");
+  __asm__ volatile("lock addl $2, own(%%rip)\n lock\n addl $3, own(%%rip)" ::: "memory");
+  printf("%d %d\n", opterr - before, own);
+  opterr = before;
+}
+//// linux x64: _Float16 has the same precision with AVX2
+//// 2050 2050
+#include <stdio.h>
+__attribute__((noinline)) _Float16 f(_Float16 a, _Float16 b, _Float16 c) { return a + b + c; }
+__attribute__((noinline, target("avx2"))) _Float16 g(_Float16 a, _Float16 b, _Float16 c) { return a + b + c; }
+int main(void) { volatile _Float16 a = 2048, b = 1; printf("%g %g\n", (double)f(a, b, b), (double)(__builtin_cpu_supports("avx2") ? g : f)(a, b, b)); }
+//// linux arm64: the floating-point control and status registers
+//// 3e5b6db6 3e5b6db6 1 1
+#include <stdio.h>
+#include <string.h>
+#include <arm_neon.h>
+__attribute__((noinline)) void g(float *a, float *b, float *o){ unsigned old = __builtin_aarch64_get_fpcr(); __builtin_aarch64_set_fpcr(old | (2<<22)); *o = *a / *b; __builtin_aarch64_set_fpcr(old); }
+__attribute__((noinline)) float g2(float a, float b){ unsigned old = __builtin_aarch64_get_fpcr(); __builtin_aarch64_set_fpcr(old | (2<<22)); float r = a / b; __builtin_aarch64_set_fpcr(old); return r; }
+__attribute__((noinline)) unsigned q(int16x8_t a, int16x8_t b, int16x8_t *o){ __builtin_aarch64_set_fpsr(0); int16x8_t r = vqaddq_s16(a, b); unsigned s = __builtin_aarch64_get_fpsr(); *o = r; return s >> 27 & 1; }
+__attribute__((noinline)) unsigned q2(int16x8_t a, int16x8_t b, int16x8_t *o){ __builtin_aarch64_set_fpsr(0); *o = vqaddq_s16(a, b); return __builtin_aarch64_get_fpsr() >> 27 & 1; }
+int main(void){ float a = 1.5f, b = 7, o; g(&a, &b, &o); unsigned u, v; memcpy(&u, &o, 4); o = g2(a, b); memcpy(&v, &o, 4); int16x8_t r;
+ printf("%x %x %u %u\n", u, v, q(vdupq_n_s16(32767), vdupq_n_s16(1), &r), q2(vdupq_n_s16(32767), vdupq_n_s16(1), &r)); }
+//// all: a scalar that is cast to a vector fills it
+//// 3 3|1 1|1.5 1.5|5 5|2.5 2.5|3
+#include <stdio.h>
+typedef short short2 __attribute__((ext_vector_type(2)));
+typedef char char4 __attribute__((ext_vector_type(4)));
+typedef float float2 __attribute__((ext_vector_type(2)));
+typedef int int2 __attribute__((ext_vector_type(2)));
+typedef float float1 __attribute__((ext_vector_type(1)));
+int main(void){
+  short2 a = (short2)3; char4 b = (char4)1; float2 c = (float2)1.5; int2 d = (int2)5L; 
+  float2 e = 2.5;
+  float1 g = (float1)3;
+  printf("%d %d|%d %d|%g %g|%d %d|%g %g|%g\n", a[0], a[1], b[0], b[3], c[0], c[1], d[0], d[1], e[0], e[1], g[0]);
+  return 0;
+}
+//// all: a shift of a vector of nine
+//// 32 18
+#include <stdio.h>
+typedef int v9 __attribute__((ext_vector_type(9)));
+static const v9 a = {1,2,3,4,5,6,7,8,9};
+static const v9 b = {1,1,1,1,1,1,1,2,1};
+int main(void){
+  v9 c = a << b;
+  printf("%d %d\n", c[7], c[8]);
+  return 0;
+}
+//// linux: signed and unsigned vectors are compared as unsigned
+//// 0 0 0 -1|0 0 0 -1
+#include <stdio.h>
+typedef int v4si __attribute__((vector_size(16)));
+typedef unsigned v4su __attribute__((vector_size(16)));
+int main(void){
+  volatile v4si a0 = {-1,1,-1,1}; volatile v4su b0 = {1,1,1,-1};
+  v4si a = a0; v4su b = b0;
+  v4si r = a < b;
+  printf("%d %d %d %d\n", r[0], r[1], r[2], r[3]);
+  r = b > a;
+  printf("%d %d %d %d\n", r[0], r[1], r[2], r[3]);
+  return 0;
+}
+//// linux x64: the lanes of __m64
+//// 500000000 0 7 2ffffffff 4
+#include <stdio.h>
+#include <mmintrin.h>
+int main(void){
+  __m64 a = _mm_set_pi32(0, 1);
+  __m64 b = _mm_set_pi32(5, -1);
+  __m64 c = a + b;
+  __m64 d = a == b;
+  __m64 e = {7};
+  __m64 f = b >> 1;
+  printf("%llx %llx %llx %llx %d\n", (long long)c, (long long)d, (long long)e, (long long)f, (int)sizeof c[0]);
+  return 0;
+}
+//// linux x64: __m64 takes two initializers
+//// 0 7 4
+#include <stdio.h>
+#include <mmintrin.h>
+int main(void){
+  __m64 a = {1, 2};
+  __m64 b = {-1, 5};
+  __m64 c = a + b;
+  printf("%d %d %d\n", (int)c[0], (int)c[1], (int)sizeof c[0]);
+  return 0;
+}
+//// linux x64: the sign of negated lanes
+//// 1 1 1
+#include <stdio.h>
+#include <string.h>
+typedef _Float128 v2q __attribute__((vector_size(32)));
+typedef long double v2l __attribute__((vector_size(32)));
+int main(void){
+  volatile _Float128 z = 0; volatile long double n = __builtin_nanl("");
+  v2q a = {z, 1}; v2q b = -a;
+  v2l c = {n, 0}; v2l d = -c;
+  printf("%d %d %d\n", !!__builtin_signbit(b[0]), !!__builtin_signbit(d[0]), !!__builtin_signbit(d[1]));
+}
+//// linux x64: a vector of _Float128 and a scalar
+//// 4 3
+#include <stdio.h>
+typedef _Float128 v2q __attribute__((vector_size(32)));
+int main(void){
+  volatile _Float128 z = 2; 
+  v2q a = {z, 1}; v2q b = a + z;
+  printf("%g %g\n", (double)b[0], (double)b[1]);
+}
+//// linux: excess initializers of a vector
+//// 4 4
+#include <stdio.h>
+typedef int v4si __attribute__((vector_size(16)));
+v4si g = {1,2,3,4,5};
+int main(void){
+  v4si x = {1,2,3,4,5};
+  printf("%d %d\n", x[3], g[3]);
+}
+//// all: a vector of 8 KB
+//// 6
+#include <stdio.h>
+typedef char big __attribute__((vector_size(8192)));
+big a, b;
+int main(void){ a[8191] = 3; b = a + a; printf("%d\n", b[8191]); }
+//// linux x64: __builtin_cpu_is knows the model
+//// 1111111
+#include <cpuid.h>
+#include <stdio.h>
+int main(void) { unsigned a, b, c, d; __cpuid(0, a, b, c, d); int intel = b == 0x756e6547, amd = b == 0x68747541;
+  __cpuid(1, a, b, c, d); unsigned family = (a >> 8 & 15) + (a >> 20 & 255), model = (a >> 4 & 15) | (a >> 12 & 0xf0); __builtin_cpu_init();
+#define SAME(name, is) printf("%d", !__builtin_cpu_is(name) == !(is));
+  SAME("intel", intel) SAME("amd", amd) SAME("amdfam17h", amd && family == 0x17) SAME("amdfam19h", amd && family == 0x19)
+  SAME("icelake-server", intel && family == 6 && (model == 0x6a || model == 0x6c)) SAME("haswell", intel && family == 6 && (model == 0x3c || model == 0x3f || model == 0x45 || model == 0x46))
+  printf("%d\n", (__builtin_cpu_is("skylake-avx512") || __builtin_cpu_is("cascadelake") || __builtin_cpu_is("cooperlake")) == (intel && family == 6 && model == 0x55)); }
+//// linux x64: statements see the symbols and macros of the file
+//// 100 500
+#include <stdio.h>
+asm(".set FAST, 1\n .macro INC r\n add $5, \\r\n .endm");
+__attribute__((noinline)) int f(void) { int r; asm volatile(".ifdef FAST\n mov $1, %0\n .else\n mov $2, %0\n .endif" : "=r"(r)); return r; }
+__attribute__((noinline)) int g(int x) { asm("inc %0" : "+r"(x)); return x; }
+int main(void) { int s = 0, t = 0; for (int i = 0; i < 100; i++) s += f(), t += g(0); printf("%d %d\n", s, t); }
+//// linux x64: a statement defines its label once
+//// 1 2 3
+#include <stdio.h>
+#define INC() asm volatile(".ifndef counter\n .pushsection .data\n counter: .long 0\n .popsection\n .endif\n incl counter(%%rip)\n mov counter(%%rip), %0" : "=r"(r))
+__attribute__((noinline)) int f(void) { int r; INC(); return r; }
+__attribute__((noinline)) int g(void) { int r; INC(); return r; }
+int main(void) { int a = f(), b = g(), c = f(); printf("%d %d %d\n", a, b, c); }
+//// linux arm64: movz with a signed half
+//// fffffffffffffffb ffffffff80001234
+#include <stdio.h>
+int main(void) { long a, b; asm("movz %0, #:abs_g0_s:-5" : "=r"(a)); asm("movz %0, #:abs_g1_s:0xffffffff80001234\n movk %0, #:abs_g0_nc:0xffffffff80001234" : "=r"(b)); printf("%lx %lx\n", a, b); }
+//// linux x64: .exitm in a repetition
+//// 01020907
+#include <stdio.h>
+asm(".pushsection .data\n .globl s, e\n s:\n .macro m\n .byte 1\n .rept 3\n .byte 2\n .exitm\n .endr\n .byte 9\n .endm\n m\n .byte 7\n e:\n .popsection");
+extern const unsigned char s[], e[]; int main(void) { for (const unsigned char *p = s; p != e; p++) printf("%02x", *p); puts(""); }
+//// linux x64: symbols that are assigned again
+//// 01020202
+#include <stdio.h>
+asm(".pushsection .data\n .globl s, e\n s: .byte x\n x = 1\n x = 2\n .byte x\n .set a, b + 1\n .set b, 1\n .byte a\n .set b, 2\n .byte a\n e:\n .popsection");
+extern const unsigned char s[], e[]; int main(void) { for (const unsigned char *p = s; p != e; p++) printf("%02x", *p); puts(""); }
+//// linux arm64: a line comment hides what starts another comment
+//// 2
+#include <stdio.h>
+asm(".pushsection .text\n .globl f\n f: mov w0, #1\n# see dir/*.c\n mov w0, #2\n# end */\n ret\n .popsection");
+int f(void); int main(void) { printf("%d\n", f()); }
+//// linux x64: a number that is defined later as an address
+//// 1
+#include <stdio.h>
+asm(".pushsection .text\n .globl f\n f: lea later, %rax\n ret\n later = 0x1234\n .popsection");
+long f(void); int main(void) { printf("%d\n", f() == 0x1234); }
+//// linux x64: prefixes are merged
+//// 490fae00f083050c0000000167e2fd
+#include <stdio.h>
+asm(".pushsection .text\n .globl s, e\n s: rex64 fxsave (%r8)\n lock addl $1, .+20(%rip)\n loopl .\n e:\n .popsection");
+extern const unsigned char s[], e[]; int main(void) { for (const unsigned char *p = s; p != e; p++) printf("%02x", *p); puts(""); }
+//// linux x64: alignment in a subsection
+//// 616278636400000001
+#include <stdio.h>
+asm(".pushsection .data\n .balign 8\n .globl s, e\n s: .ascii \"ab\"\n .subsection 1\n .ascii \"cd\"\n .balign 8\n .byte 1\n e:\n .subsection 0\n .ascii \"x\"\n .popsection");
+extern const unsigned char s[], e[]; int main(void) { for (const unsigned char *p = s; p != e; p++) printf("%02x", *p); puts(""); }
+//// linux x64: attributes of sections by their names
+//// 12|2
+#include <stdio.h>
+asm(".pushsection .data.a,\"a\"\n .globl v\n v: .long 1\n .popsection\n .pushsection .note.x,\"\"\n a: .long 1, 2, 3\n b:\n .popsection\n .pushsection .data\n .globl n\n n: .long b - a\n .popsection");
+extern int v, n; int main(void) { printf("%d\n", n); fflush(stdout); v = 2; printf("%d\n", v); }
+//// linux arm64: brackets do not hold arguments of macros together
+//// 5
+#include <stdio.h>
+asm(".macro str_if reg, dst, off, cond=0\n .if \\cond\n str \\reg, \\dst, \\off\n .endif\n .endm\n .pushsection .text\n .globl f\n f: str_if x2, [x0, x1], 1\n ret\n .popsection");
+void f(long *, long, long); int main(void) { long a[2] = {0}; f(a, 8, 5); printf("%ld\n", a[1]); }
+//// linux x64: arguments of macros in strings
+//// 0a2e78020c3076
+#include <stdio.h>
+asm(".pushsection .data\n .globl s, e\n s:\n .macro q n\n .ascii \"\\n.x\"\n .endm\n q 5\n .ifc \"a\",a\n .byte 1\n .else\n .byte 2\n .endif\n .altmacro\n .macro c a, b\n .byte \\a&\\b\n .endm\n c 1, 2\n .noaltmacro\n .byte '\\0', '\\v'\n e:\n .popsection");
+extern const unsigned char s[], e[]; int main(void) { for (const unsigned char *p = s; p != e; p++) printf("%02x", *p); puts(""); }
+//// linux arm64: system registers, aliases and wide literals
+//// 5f4103d5290080d24000009c0000000002000000a1ebd96e010000009979825a
+#include <stdio.h>
+asm(".pushsection .text\n .globl s, e\n s: msr s0_3_c4_c1_2, xzr\n t .req x9\n t .req x10\n mov t, #1\n ldr q0, =0x5a827999000000016ed9eba100000002\n .ltorg\n e:\n .popsection");
+extern const unsigned char s[], e[]; int main(void) { for (const unsigned char *p = s; p != e; p++) printf("%02x", *p); puts(""); }
+//// linux x64: complements as narrow immediates
+//// 7f 7fff 7fffffff
+#include <stdio.h>
+int main(void) { unsigned char x = 0xff; unsigned short y = 0xffff; unsigned z = ~0u;
+  asm("andb %1, %0" : "+m"(x) : "i"(~(1 << 7))); asm("andw %1, %0" : "+r"(y) : "i"(~0x8000)); asm("andl $~0x80000000, %0" : "+r"(z));
+  printf("%x %x %x\n", x, y, z); }
+//// linux arm64: a variable with the name of a register
+//// 7
+#include <stdio.h>
+int s1 = 7;
+int main(void) { int *p; asm("adrp %0, s1\n add %0, %0, :lo12:s1" : "=r"(p)); printf("%d\n", *p); }
+//// linux x64: a symbol for a register
+//// 5
+#include <stdio.h>
+asm(".pushsection .text\n .set Arg, %rdi\n .globl f\n f: lea 1(Arg), %rax\n ret\n foo: nop\n jmp foo\n .weak foo\n .popsection");
+long f(long); int main(void) { printf("%ld\n", f(4)); }
+//// linux x64: .uleb128 does not shrink for ever
+//// 000000ff00
+#include <stdio.h>
+asm(".pushsection .data\n .balign 4\n .globl s, e\n s: .byte 0, 0, 0\n .uleb128 2f - 1f\n e:\n 1: .skip 125\n .balign 4\n 2:\n .popsection");
+extern const unsigned char s[], e[]; int main(void) { for (const unsigned char *p = s; p != e; p++) printf("%02x", *p); puts(""); }
+//// linux x64: a helper that the first statement defines
+//// 7 7
+#include <stdio.h>
+#define CALL() asm volatile(".ifndef helper\n .pushsection .text.helper,\"ax\"\n .globl helper\n helper: mov $7, %%eax\n ret\n .popsection\n .endif\n call helper" : "=a"(r))
+__attribute__((noinline)) int f(void) { int r; CALL(); return r; }
+__attribute__((noinline)) int g(void) { int r; CALL(); return r; }
+int main(void) { int a = f(), b = g(); printf("%d %d\n", a, b); }
+//// linux x64: numbers pass from statement to statement
+//// 5 6 6
+#include <stdio.h>
+__attribute__((noinline)) int f(void) { int r; asm volatile(".set X, 5"); asm volatile("mov $X, %0" : "=r"(r)); return r; }
+__attribute__((noinline)) int g(void) { int r; asm volatile(".set X, 6\n mov $X, %0" : "=r"(r)); return r; }
+__attribute__((noinline)) int h(void) { int r; asm volatile("mov $X, %0" : "=r"(r)); return r; }
+int main(void) { printf("%d %d %d\n", f(), g(), h()); }
+//// linux x64: a statement gives a function another name
+//// 9
+#include <stdio.h>
+int target(void) { return 9; }
+int main(void) { int (*p)(void);
+  asm volatile(".set other, target");
+  asm volatile("lea other(%%rip), %0" : "=r"(p));
+  printf("%d\n", p()); }
+//// linux: a string as a constant operand
+//// abc
+#include <stdio.h>
+int main(void) {
+  const char *r;
+#ifdef __aarch64__
+  __asm__("adrp %0,%1\n add %0,%0,:lo12:%1" : "=r"(r) : "S"("abc"));
+#else
+  __asm__("lea %c1(%%rip),%0" : "=r"(r) : "i"("abc"));
+#endif
+  printf("%s\n", r);
+  return 0;
+}
+//// linux x64: a table of places in the source
+//// file.c:4:1|file.c:5:2
+#include <stdio.h>
+struct bug { int addr,file; unsigned short line,flags; }; extern struct bug __start_bugs[],__stop_bugs[];
+#define BUG(f) asm volatile("1: nop\n .pushsection bugs,\"aw\"\n 2: .long 1b-2b\n .long %c0-2b\n .word %c1\n .word %c2\n .org 2b+%c3\n .popsection"::"i"("file.c"),"i"(__LINE__),"i"(f),"i"(sizeof(struct bug)))
+void f(int x){ if(x) BUG(1); }
+void g(int x){ if(x) BUG(2); }
+int main(){ f(0); g(0); for(struct bug*b=__start_bugs;b<__stop_bugs;b++) printf("%s:%d:%d\n",(char*)b+b->file,b->line,b->flags); return 0;}
+//// linux x64: digits ahead of an operand in memory
+//// 1000
+#include <stdio.h>
+__attribute__((noinline)) int second(int*q){ int e; asm("mov 4%1,%0":"=r"(e):"m"(*(int(*)[2])q)); return e; }
+int l[12]={9,10,11,12,13,14,15,16,17,18,19,20};
+int main(){ int s=0; for(int i=0;i<100;i++) s+=second(l); printf("%d\n",s); return 0;}
+//// linux x64: the halves of "A"
+//// 20000 0 ffffffffffffffff fffffffffffffffb
+#include <stdio.h>
+int main(){ unsigned long a=1ul<<40,b=1ul<<41; unsigned __int128 p,r;
+ asm("mulq %2":"=A"(p):"a"(a),"r"(b));
+ asm("cqto":"=A"(r):"a"(-5L));
+ printf("%lx %lx %lx %lx\n",(long)(p>>64),(long)p,(long)(r>>64),(long)r); return 0;}
+//// linux x64: a wide variable in two registers
+//// 1 0
+#include <stdio.h>
+int main(){ register unsigned __int128 p asm("rax"); unsigned long x=0x100000000ul;
+ asm("mov %1,%%rax\n mulq %1" : "=&r"(p) : "r"(x) : "cc");
+ unsigned __int128 q=p;
+ printf("%lx %lx\n",(unsigned long)(q>>64),(unsigned long)q); return 0;}
+//// linux x64: assembly in the arm that is not taken
+//// 8
+#include <stdio.h>
+#define BUMP() ({ int r; asm volatile(".ifndef counter\n .pushsection .data\n counter: .long 0\n .popsection\n .endif\n incl counter(%%rip)\n mov counter(%%rip),%0":"=r"(r)::"memory"); r; })
+#define NEXT() ({ int r; asm volatile(".ifndef n\n .set n,0\n .endif\n .set n,n+1\n mov $n,%0":"=r"(r)); r; })
+int main(){
+ int r; if (sizeof(long)==8) asm volatile(".set W,8"); else asm volatile(".set W,4");
+ asm volatile("mov $W,%0":"=r"(r)); printf("%d\n",r);
+ return 0;}
+//// linux x64: assembly in typeof does not count
+//// 1 2
+#include <stdio.h>
+#define BUMP() ({ int r; asm volatile(".ifndef counter\n .pushsection .data\n counter: .long 0\n .popsection\n .endif\n incl counter(%%rip)\n mov counter(%%rip),%0":"=r"(r)::"memory"); r; })
+#define NEXT() ({ int r; asm volatile(".ifndef n\n .set n,0\n .endif\n .set n,n+1\n mov $n,%0":"=r"(r)); r; })
+int main(){
+ __typeof__(NEXT()) a=NEXT(); int b=0?NEXT():NEXT(); printf("%d %d\n",a,b);
+ return 0;}
+//// linux x64: assembly in typeof defines nothing
+//// 1 2
+#include <stdio.h>
+#define BUMP() ({ int r; asm volatile(".ifndef counter\n .pushsection .data\n counter: .long 0\n .popsection\n .endif\n incl counter(%%rip)\n mov counter(%%rip),%0":"=r"(r)::"memory"); r; })
+#define NEXT() ({ int r; asm volatile(".ifndef n\n .set n,0\n .endif\n .set n,n+1\n mov $n,%0":"=r"(r)); r; })
+int main(){
+ __typeof__(BUMP()) a=BUMP(); int b=BUMP(); printf("%d %d\n",a,b);
+ return 0;}
+//// linux x64: assembly in dead code defines nothing
+////
+#include <stdio.h>
+#define BUMP() ({ int r; asm volatile(".ifndef counter\n .pushsection .data\n counter: .long 0\n .popsection\n .endif\n incl counter(%%rip)\n mov counter(%%rip),%0":"=r"(r)::"memory"); r; })
+#define NEXT() ({ int r; asm volatile(".ifndef n\n .set n,0\n .endif\n .set n,n+1\n mov $n,%0":"=r"(r)); r; })
+int main(){
+ return 0;}
+//// linux x64: each copy of a statement counts
+//// 1 2 3
+#include <stdio.h>
+asm(".set cnt,0");
+static inline __attribute__((always_inline)) int next(void){ int r; asm volatile(".set cnt,cnt+1\n mov $cnt,%0":"=r"(r)); return r; }
+int main(){ int a=next(), b=next(), c=next(); printf("%d %d %d\n",a,b,c); return 0;}
+//// linux x64: the number of a statement as a value
+//// 1 1
+#include <stdio.h>
+static inline __attribute__((always_inline)) int id(void){ int r; asm volatile("mov $%=,%0":"=r"(r)); return r; }
+__attribute__((noinline)) int fixed(void){ int r; asm volatile("mov $%=,%0":"=r"(r)); return r; }
+int main(){ int a=id(), b=id(); int first=fixed(), same=1; for(int i=0;i<200;i++) same&=fixed()==first; printf("%d %d\n",a!=b,same); return 0;}
+//// linux x64: a macro that is purged later
+//// 500
+#include <stdio.h>
+void def(void){ asm(".macro inc r\n add $5,\\r\n .endm"); }
+__attribute__((noinline)) int f(int x){ asm("inc %0":"+r"(x)); return x; }
+void undef(void){ asm(".purgem inc"); }
+int main(){ int s=0; for(int i=0;i<100;i++) s+=f(0); printf("%d\n",s); return 0;}
+//// linux x64: inlined functions define and purge a macro
+//// 5 6
+#include <stdio.h>
+static inline __attribute__((always_inline)) void def(void){ asm volatile(".macro add5 r\n add $5,\\r\n .endm"); }
+static inline __attribute__((always_inline)) void undef(void){ asm volatile(".purgem add5"); }
+int f(int x){ def(); asm volatile("add5 %0":"+r"(x)); undef(); return x; }
+int g(int x){ def(); asm volatile("add5 %0":"+r"(x)); undef(); return x; }
+int main(){ printf("%d %d\n",f(0),g(1)); return 0;}
+//// linux x64: copies of copies of a statement
+//// 1734
+#include <stdio.h>
+__asm__(".macro inc r\n add $5,\\r\n .endm");
+static int step(int x) { __asm__("inc %0" : "+r"(x)); return x; }
+static inline __attribute__((always_inline)) int inner(void) { int r; __asm__ volatile(".set cnt,cnt+1\n mov $cnt,%0" : "=r"(r)); return r; }
+static inline __attribute__((always_inline)) int outer(void) { int a = inner(), b = inner(); return a * 10 + b; }
+__asm__(".set cnt,0");
+int run(void) { int s = 0; for (int i = 0; i < 100; i++) s = step(s); return s; }
+int both(void) { int a = outer(), b = outer(); return a * 100 + b; }
+void later(void) { __asm__ volatile(".purgem inc"); }
+int main(void) { int s = 0; for (int i = 0; i < 50; i++) s = run() + both(); printf("%d\n", s); return 0; }
+//// linux x64: a result that is pushed early
+//// 6
+#include <stdio.h>
+int main(){ double b=3.0, a; volatile double v=b; b=v;
+ asm("fld %1\n fadd %%st(0),%%st" : "=&t"(a) : "f"(b));
+ printf("%g\n",a); return 0;}
+//// x64: narrow unsigned constants in the text
+//// ffffffffffffffff ffffffffffffffff ffffffffffff8000 1
+#include <stdio.h>
+int main(){ long long a,b,c,d; 
+ asm("movq %1,%0":"=r"(a):"i"(0xffffffffu));
+ asm("movq %1,%0":"=r"(b):"i"((unsigned char)255));
+ asm("movq %1,%0":"=r"(c):"n"((unsigned short)0x8000));
+ asm("movq %1,%0":"=r"(d):"i"((_Bool)1));
+ printf("%llx %llx %llx %llx\n",a,b,c,d); return 0;}
+//// linux arm64: narrow unsigned constants in the text for ARM64
+//// ffffffff80000000 ffffffffffffffff ffffffffffffffff ffffffffffffffc8
+#include <stdio.h>
+int main(){ long a,b,c,d; 
+ asm("mov %0,%1":"=r"(a):"i"(0x80000000u));
+ asm("mov %0,%1":"=r"(b):"i"((unsigned char)255));
+ asm("mov %0,%1":"=r"(c):"n"((unsigned short)0xffff));
+ asm("mov %0,%1":"=r"(d):"i"((char)200));
+ printf("%lx %lx %lx %lx\n",a,b,c,d); return 0;}
+//// linux x64: another name counts as defined
+//// 1 2 3
+#include <stdio.h>
+#define B() ({ int r; asm volatile(".ifndef alias\n .set alias,counter\n .pushsection .data\n counter: .long 0\n .popsection\n .endif\n incl alias(%%rip)\n mov alias(%%rip),%0":"=r"(r)::"memory"); r; })
+int f(void){ return B(); } int g(void){ return B(); }
+int main(){ int a=f(),b=g(),c=f(); printf("%d %d %d\n",a,b,c); return 0;}
+//// linux x64: .eqv passes from statement to statement
+//// 10
+#include <stdio.h>
+asm(".set base,1\n .eqv twice, base*2\n .set base,5");
+int main(){ int r; asm("mov $twice,%0":"=r"(r)); printf("%d\n",r); return 0;}
+//// linux x64: a function ahead counts as defined
+//// 1
+#include <stdio.h>
+int before(void){ return 1; }
+int main(){ int r; asm(".ifdef before\n mov $1,%0\n .else\n mov $2,%0\n .endif":"=r"(r)); printf("%d\n",r); return 0;}
+//// linux x64: from one subsection into the next
+//// 3
+#include <stdio.h>
+__attribute__((noinline)) int g(int x){ int r; asm volatile("mov %1,%0\n jmp 1f\n .text 2\n 3: inc %0\n jmp 2f\n .text 1\n 1: inc %0\n .text 0\n 2:":"=&r"(r):"r"(x):"cc"); return r; }
+int main(){ printf("%d\n",g(1)); return 0;}
+//// linux x64: the distance between labels at file scope
+//// 3
+#include <stdio.h>
+asm(".data\n tbl: .long 1,2,3\n tbl_end:\n .text");
+int main(){ int r; asm("mov $(tbl_end-tbl)/4,%0":"=r"(r)); printf("%d\n",r); return 0;}
+//// linux x64: labels of .struct in a statement
+//// 2
+#include <stdio.h>
+asm(".struct 0\n s_a: .skip 4\n s_b: .skip 4\n .text");
+int main(){ int v[2]={1,2},r; asm("mov s_b(%1),%0":"=r"(r):"r"(v),"m"(v)); printf("%d\n",r); return 0;}
+//// linux x64: a number from a later function
+//// 24
+#include <stdio.h>
+asm(".text\n size_of_s: mov $SIZE,%eax\n ret");
+int size_of_s(void);
+void defs(void){ asm(".set SIZE,%c0"::"i"(24)); }
+int main(){ printf("%d\n",size_of_s()); return 0;}
+//// linux x64: a distance across a jump
+//// 5
+#include <stdio.h>
+asm(".text\n a1: jmp a2\n .skip 3\n a2: .set n,a2-a1\n ret");
+int main(){ int r; asm("mov $n,%0":"=r"(r)); printf("%d\n",r); return 0;}
+//// linux x64: ties in alternatives of an empty statement
+//// 5
+#include <stdio.h>
+__attribute__((noinline)) int f(int b){ int a=-1; asm("":"=r,r"(a):"0,0"(b)); return a; }
+int main(){ printf("%d\n",f(5)); return 0;}
+//// linux x64: alignment in upper case
+//// 0
+#include <stdio.h>
+__attribute__((noinline)) long f(void){ long r; asm volatile(".P2ALIGN 6\n lea 0(%%rip),%0":"=r"(r)); return (r-7)&63; }
+__attribute__((noinline)) long g(void){ long r; asm volatile(".BALIGN 64\n lea 0(%%rip),%0":"=r"(r)); return (r-7)&63; }
+int main(){ long s=0; for(int i=0;i<100;i++) s|=f()|g(); printf("%ld\n",s); return 0;}
+//// glibc x64: a way in behind a prefix
+//// 2
+#include <stdio.h>
+extern int opterr;
+int main(int c,char**v){
+asm volatile("test %0,%0\n jz 1f\n lock\n 1: incl opterr(%%rip)"::"r"(c):"memory","cc");
+printf("%d\n",opterr--); return 0;}
+//// glibc x64: a prefix as a byte
+//// 2
+#include <stdio.h>
+extern int opterr;
+int main(int c,char**v){
+asm volatile(".byte 0xf0\n incl opterr(%%rip)":::"memory");
+printf("%d\n",opterr--); return 0;}
+//// linux x64: a star in a constraint
+//// 1 6
+#include <stdio.h>
+int main(int c,char**v){ long a; asm("mov %1,%0":"=*r"(a):"0"(1L)); int b=0; asm("":"=*m"(b)); long d=5;
+#ifdef __aarch64__
+ asm("add %0,%0,%1":"+*r"(d):"r"(1L));
+#else
+ asm("add %1,%0":"+*r"(d):"r"(1L));
+#endif
+ printf("%ld %ld\n",a,d); return 0;}
+//// linux arm64: instructions among data are not aligned
+//// 04c0035fd6070707
+#include <stdio.h>
+asm(".section .rodata\n t: .byte 2f-1f\n 1: ret\n 2: .byte 7,7,7\n .text");
+extern unsigned char t[];
+int main(){ for(int i=0;i<8;i++) printf("%02x",t[i]); puts(""); return 0;}
+//// linux arm64: a label stays ahead of the padding
+//// 010000001f2003d5
+#include <stdio.h>
+asm(".text\n .globl t\n .p2align 2\n t: .byte foo-t\n foo: nop");
+extern unsigned char t[];
+int main(){ for(int i=0;i<8;i++) printf("%02x",t[i]); puts(""); return 0;}
+//// linux arm64: distances in a subsection
+//// 0400000000000000
+#include <stdio.h>
+asm(".text\n .subsection 1\n 1: 2: nop\n 3: .if 3b-1b == 4\n .endif\n .data\n .globl t\n t: .byte 4,0,0,0,0,0,0,0\n .text");
+extern unsigned char t[];
+int main(){ for(int i=0;i<8;i++) printf("%02x",t[i]); puts(""); return 0;}
+//// linux arm64: long names for registers
+//// 2
+#include <stdio.h>
+asm("a_register_name_of_more_than_32_bytes_1 .req x0\n a_register_name_of_more_than_32_bytes_2 .req x1\n"
+    ".text\n f: mov a_register_name_of_more_than_32_bytes_1,a_register_name_of_more_than_32_bytes_2\n ret");
+long f(long,long);
+int main(){ printf("%ld\n",f(1,2)); return 0;}
+//// linux arm64: a register keeps its name
+//// 2
+#include <stdio.h>
+asm("x0 .req x2\n .text\n f: mov x0,x1\n ret");
+long f(long,long);
+int main(){ printf("%ld\n",f(1,2)); return 0;}
+//// linux arm64: a register named like a condition
+//// 2
+#include <stdio.h>
+asm("eq .req x1\n .text\n f: cmp x0,x0\n csel x0,eq,x0,eq\n ret");
+long f(long,long);
+int main(){ printf("%ld\n",f(1,2)); return 0;}
+//// linux x64: alignment in .struct
+//// 4
+#include <stdio.h>
+asm(".struct 2\n .balign 4\n x:\n .data\n t: .long x\n .text");
+extern int t;
+int main(){ printf("%d\n",t); return 0;}
+//// linux x64: .org in .struct
+//// 4
+#include <stdio.h>
+asm(".struct 0\n .org 4\n x:\n .data\n t: .long x\n .text");
+extern int t;
+int main(){ printf("%d\n",t); return 0;}
+//// linux x64: a constant for a text with a condition
+//// 3
+#include <stdio.h>
+#define INLINE static inline __attribute__((always_inline))
+INLINE int add(int x,int n){ asm volatile(".ifndef foo\n addl %1,%0\n .endif":"+r"(x):"i"(n)); return x; }
+int main(){ printf("%d\n",add(1,2)); return 0;}
+//// linux x64: a constant for a macro
+//// 3
+#include <stdio.h>
+#define INLINE static inline __attribute__((always_inline))
+asm(".macro plus a,b\n addl \\a,\\b\n .endm");
+INLINE int add(int x,int n){ asm volatile("plus %1,%0":"+r"(x):"i"(n)); return x; }
+int main(){ printf("%d\n",add(1,2)); return 0;}
+//// linux x64: a constant beside what is defined once
+//// 1 3
+#include <stdio.h>
+#define INLINE static inline __attribute__((always_inline))
+INLINE int bump(int n){ int r;
+ asm volatile(".ifndef counter\n .pushsection .data\n counter: .long 0\n .popsection\n .endif");
+ asm volatile("addl %1,counter(%%rip)\n mov counter(%%rip),%0":"=r"(r):"i"(n):"memory"); return r; }
+int main(){ int a=bump(1),b=bump(2); printf("%d %d\n",a,b); return 0;}
+//// linux x64: a constant that has to be computed
+//// 10
+#include <stdio.h>
+#define INLINE static inline __attribute__((always_inline))
+INLINE int h(int x,int n){ int k=n*2; k+=1; asm("add %1,%0":"+r"(x):"n"(k)); return x; }
+int main(int c,char**v){ int s=h(c,4); asm volatile(".p2align 3; nop"); printf("%d\n",s); return 0;}
+//// linux x64: the return address beside what is defined once
+//// 1
+#include <stdio.h>
+#define INLINE static inline __attribute__((always_inline))
+INLINE void*ra(void){ asm volatile(".ifndef base\n .pushsection .data\n base: .byte 0\n .popsection\n .endif"); return __builtin_return_address(0); }
+__attribute__((noinline)) int g(void){ return ra()==__builtin_return_address(0); }
+int main(){ printf("%d\n",g()); return 0;}
+//// linux x64: always_inline without inline
+//// 8
+#include <stdio.h>
+static __attribute__((always_inline)) int f(int x,int n){ asm("shl %1,%0":"+r"(x):"I"(n)); return x; }
+int main(){ printf("%d\n",f(1,3)); return 0;}
+//// linux x64: .irp in .rept
+//// 0a140a14
+#include <stdio.h>
+asm(".data\n t:\n .rept 2\n .irp x,1,2\n .byte \\x\\()0\n .endr\n .endr\n .text");
+extern unsigned char t[];
+int main(){ for(int i=0;i<4;i++) printf("%02x",t[i]); puts(""); return 0;}
+//// linux x64: .macro in .rept
+//// 07070707
+#include <stdio.h>
+asm(".data\n t:\n .rept 1\n .macro m\n L\\@: .byte 7\n .endm\n .endr\n m\n m\n .byte 7,7\n .text");
+extern unsigned char t[];
+int main(){ for(int i=0;i<4;i++) printf("%02x",t[i]); puts(""); return 0;}
+//// linux x64: a comment over two lines
+//// 90900707
+#include <stdio.h>
+asm(".data\n t: nop /* a\n b */ nop\n .byte 7,7,7,7,7\n .text");
+extern unsigned char t[];
+int main(){ for(int i=0;i<4;i++) printf("%02x",t[i]); puts(""); return 0;}
+//// linux x64: the length of an instruction with a symbol
+//// 01020304
+#include <stdio.h>
+asm(".text\n 1: mov t,%eax\n 2: .if 2b-1b == 7\n .endif\n .data\n t: .byte 1,2,3,4\n .text");
+extern unsigned char t[];
+int main(){ for(int i=0;i<4;i++) printf("%02x",t[i]); puts(""); return 0;}
+//// linux x64: commas count for .irpc
+//// 312c3207
+#include <stdio.h>
+asm(".data\n t: .irpc c,1,2\n .ascii \"\\c\"\n .endr\n .byte 7,7\n .text");
+extern unsigned char t[];
+int main(){ for(int i=0;i<4;i++) printf("%02x",t[i]); puts(""); return 0;}
+//// linux x64: a comment between statements that share a label
+//// 1
+#include <stdio.h>
+int main(){ int r=1;
+ asm volatile("jmp 1f");
+ asm volatile("# a comment");
+ asm volatile("ud2");
+ asm volatile("1:");
+ printf("%d\n",r); return 0;}
+//// linux x64: names with eight digits
+//// 7 5
+#include <stdio.h>
+static int mask_00000001 __attribute__((used)) = 7;
+asm(".data\n tab_80000000: .long 5\n .text");
+extern int tab_80000000;
+int main(){ int r; asm("mov mask_00000001(%%rip),%0":"=r"(r)); printf("%d %d\n",r,tab_80000000); return 0;}
+//// linux x64: an address as an operand in memory
+//// 42
+#include <stdio.h>
+int var=42;
+int main(){
+ int x; asm("movl %P1,%0":"=r"(x):"p"(&var)); printf("%d\n",x);
+ return 0;}
+//// linux x64: modifiers that go by AVX
+//// 3
+#include <stdio.h>
+int var=42;
+int main(){
+ float f=6,g=2; asm("%vdivss\t{%1, %d0|%d0, %1}":"+x"(f):"x"(g)); printf("%g\n",f);
+ return 0;}
+//// linux x64: modifiers that are suffixes
+//// 1 2 3
+#include <stdio.h>
+int var=42;
+int main(){
+ char c; short s; int i; asm("mov%B0 $1,%0":"=m"(c)); asm("mov%W0 $2,%0":"=m"(s)); asm("mov%L0 $3,%0":"=m"(i)); printf("%d %d %d\n",c,s,i);
+ return 0;}
+//// linux x64: braces in the other dialect
+//// 2
+#include <stdio.h>
+int var=42;
+int main(){
+ int r; asm("{movl $1,%0 /* %{a%} */|mov %0, 1 /* %{b%} */}\n addl $1,%0":"=r"(r)); printf("%d\n",r);
+ return 0;}
+//// linux x64: a floating constant
+//// 2.5
+#include <stdio.h>
+int var=42;
+int main(){
+ double d; asm("movabs %1,%%rax\n movq %%rax,%0":"=x"(d):"F"(2.5):"rax"); printf("%g\n",d);
+ return 0;}
+//// linux x64: clobbered registers by number
+//// ok
+#include <stdio.h>
+int var=42;
+int main(){
+ asm volatile("xor %%r8,%%r8\n xorps %%xmm0,%%xmm0":::"36","20"); puts("ok");
+ return 0;}
+//// linux arm64: modifiers that count bits
+//// 4 8
+#include <stdio.h>
+int var=42;
+int main(){
+ long a,b; asm("mov %0,%p1":"=r"(a):"i"(16)); asm("mov %0,%P1":"=r"(b):"i"(0xff)); printf("%ld %ld\n",a,b);
+ return 0;}
+//// linux arm64: modifiers for masks
+//// 45 34
+#include <stdio.h>
+int var=42;
+int main(){
+ long c,d; asm("mov %0,%X1":"=r"(c):"i"(0x10045)); asm("uxt%e1 %w0,%w2":"=r"(d):"i"(0xff),"r"(0x1234)); printf("%lx %lx\n",c,d);
+ return 0;}
+//// linux x64: .weakref to what is missing
+//// 7 1
+#include <stdio.h>
+asm(".weakref al,target\n .weakref no,missing\n .data\n tab: .quad al,no\n .text");
+extern int (*tab[2])(void);
+static __attribute__((used)) int target(void){ return 7; }
+int main(){ printf("%d %d\n",tab[0](),tab[1]==0); return 0;}
+//// all: excess elements of vectors are not evaluated
+//// 1 4 4|5 6 6 4|4 6
+#include <stdio.h>
+typedef int v4 __attribute__((vector_size(16)));
+typedef double v2 __attribute__((vector_size(16)));
+int n; int f(void){ return ++n; }
+static v4 g={1,2,3,4,5,6};
+int main(){ v4 a={f(),f(),f(),f(),f(),f()}; printf("%d %d %d\n",a[0],a[3],n); v2 b={f(),f(),(n ? n += 10 : 0),f()}; printf("%g %g %d %d\n",b[0],b[1],n,g[3]); 
+ v4 c=(v4){1,2,3,4,n++}; printf("%d %d\n",c[3],n);}
+//// glibc x64: the upper half of a word and a variable of a library
+//// 7
+#include <stdio.h>
+extern int opterr;
+int main(void) { __asm__ volatile("movb %%ah, opterr(%%rip)" :: "a"(0x700) : "memory"); printf("%d\n", opterr); opterr = 1; return 0; }
+//// glibc x64: the last byte of an instruction is no prefix
+//// 1 103
+#include <stdio.h>
+int main(void) {
+  int r, s;
+  __asm__ volatile(".byte 0x0f; .byte 0xae; .byte 0xf0; movl opterr(%%rip), %0" : "=r"(r));
+  __asm__ volatile("xorl %0,%0; .byte 0xb0; .byte 0x66; addl opterr(%%rip),%0" : "=a"(s));
+  printf("%d %d\n", r, s);
+  return 0;
+}
+//// linux x64: a REX prefix of its own
+//// 1122334455667788 1122334455667788
+#include <stdio.h>
+long big = 0x1122334455667788;
+int main(void) {
+  long r, s;
+  __asm__("rex64; movl big, %%eax" : "=a"(r));
+  __asm__(".byte 0x48; movl big, %%eax" : "=a"(s));
+  printf("%lx %lx\n", r, s);
+  return 0;
+}
+//// linux: a set gets a member from always_inline without inline
+//// 1 8
+#include <stdio.h>
+static __attribute__((always_inline)) void reg(int x) { static int e __attribute__((section("myset"), used)) = 7; e += x; }
+void f(int x) { reg(x); }
+extern int __start_myset[], __stop_myset[];
+int main(void) { f(1); printf("%d %d\n", (int)(__stop_myset - __start_myset), *__start_myset); return 0; }
+//// linux x64: assembly that cannot be reached defines nothing
+//// 1 35 2
+#include <stdio.h>
+#include <stdlib.h>
+#define ONCE(r, n) __asm__(".ifndef tab" #n "\n.pushsection .data\ntab" #n ": .long 5\n.popsection\n.endif\n movl tab" #n "(%%rip),%0" : "=r"(r))
+static const int zero;
+int a(int x) {
+  int r = x;
+  if (x > 5) { abort(); ONCE(r, 1); }
+  if (x > 6) { __builtin_unreachable(); ONCE(r, 2); }
+  while (0) ONCE(r, 3);
+  for (; 0;) ONCE(r, 4);
+  switch (1) { case 2: ONCE(r, 5); }
+  do { break; ONCE(r, 6); } while (x);
+  return r;
+  ONCE(r, 7);
+}
+int b(void) { int r, s = 0; ONCE(r, 1); s += r; ONCE(r, 2); s += r; ONCE(r, 3); s += r; ONCE(r, 4); s += r; ONCE(r, 5); s += r; ONCE(r, 6); s += r; ONCE(r, 7); return s + r; }
+int c(int x) { int r; if (x) goto on; return 0; __asm__ volatile(".set count,100"); on: __asm__ volatile(".ifdef count\n movl $1,%0\n.else\n movl $2,%0\n.endif" : "=r"(r)); return r; }
+int main(void) { printf("%d %d %d\n", a(1), b(), c(1)); return 0; }
+//// linux x64: macros with the names of directives
+//// 050600000007
+#include <stdio.h>
+__asm__(".macro .def a\n.byte \\a\n.endm\n.macro .dword a\n.long \\a\n.endm\n.macro .seh_pushreg r\n.endm\n.data\nt: .def 5\n.dword 6\n.seh_pushreg %rbx\n.byte 7\n.text");
+extern unsigned char t[];
+int main(void) { for (int i = 0; i < 6; i++) printf("%02x", t[i]); puts(""); return 0; }
+//// linux x64: names that are set more than once
+//// 1 2 3 45 3321
+#include <stdio.h>
+#define LINK(n) __asm__ volatile(".pushsection .data\n1: .quad link, " #n "\n.set link,1b\n.popsection")
+int f(void) { int r; __asm__ volatile(".pushsection .data\n.set last,.\n.long 1\n.popsection"); __asm__ volatile("movl last(%%rip),%0" : "=r"(r)); return r; }
+int g(void) { int r; __asm__ volatile(".pushsection .data\n.set last,.\n.long 2\n.popsection"); __asm__ volatile("movl last(%%rip),%0" : "=r"(r)); return r; }
+static inline __attribute__((always_inline)) int h(int k) { int r; __asm__ volatile(".set v,%c0" :: "i"(k)); __asm__ volatile("movl $v,%0" : "=r"(r)); return r; }
+int i(void) { return h(3); }
+int j(void) { int a = h(4), b = h(5); return a * 10 + b; }
+long k(void) { long *p, s = 0; __asm__ volatile(".set link,0"); LINK(1); s++; LINK(2); s++; LINK(3); s++; __asm__ volatile("lea link(%%rip),%0" : "=r"(p)); for (; p; p = (long *)*p) s = s * 10 + p[1]; return s; }
+int main(void) { printf("%d %d %d %d %ld\n", f(), g(), i(), j(), k()); return 0; }
+//// windows x64: operators in addresses of Intel
+//// 24
+int t[40] = { [6] = 1, [1] = 20, [2] = 0x30000 };
+int printf(const char *, ...);
+int main(void) { int a, b; unsigned short c; __asm__(".intel_syntax noprefix\n.set K,3\n mov eax,[rbx + K<<3]\n mov edx,[rbx + rcx*4 + 16>>2]\n mov cx,[rbx + 8|2]\n.att_syntax" : "=&a"(a), "=&d"(b), "=c"(c) : "b"(t), "2"(0LL)); printf("%d\n", a + b + c); return 0; }
+//// windows x64: names of macros differ by case
+//// 7
+asm(".macro INC r\n add $5,\\r\n .endm");
+int tmain(void){ int r=1; asm("inc %0":"+r"(r)); asm("INC %0":"+r"(r)); return r; }
+int printf(const char *, ...);
+int main(void) { printf("%d\n", tmain()); return 0; }
+//// windows x64: a macro with the name of an instruction in upper case
+//// 5
+asm(".macro PUSH r\n push \\r\n .endm\n .macro POP r\n pop \\r\n .endm");
+int tmain(void){ long long r; asm("PUSH %1\n POP %0":"=r"(r):"r"(5LL)); return r; }
+int printf(const char *, ...);
+int main(void) { printf("%d\n", tmain()); return 0; }
+//// windows: an empty argument of a macro
+//// 2
+asm(".macro opt a=5,b=1\n .byte 0\\a,\\b\n .endm\n .data\n .globl t,_t\n t: _t: opt \"\",2\n .text"); extern char t[];
+int tmain(void){ return t[0]*10+t[1]; }
+int printf(const char *, ...);
+int main(void) { printf("%d\n", tmain()); return 0; }
+//// macos: an empty argument of a macro on macOS
+//// 2
+asm(".macro opt a=5,b=1\n .byte 0\\a,\\b\n .endm\n .data\n .globl t,_t\n t: _t: opt \"\",2\n .text"); extern char t[];
+int tmain(void){ return t[0]*10+t[1]; }
+int printf(const char *, ...);
+int main(void) { printf("%d\n", tmain()); return 0; }
+//// macos arm64: bare names in alternate macros
+//// 7
+asm(".altmacro\n .macro plus add\n add w0,w0,#\\add\n .endm\n .text\n .globl _f\n .p2align 2\n _f: plus 3\n ret\n .noaltmacro"); int f(int);
+int tmain(void){ return f(4); }
+int printf(const char *, ...);
+int main(void) { printf("%d\n", tmain()); return 0; }
+//// windows x64: a shift keeps the sign
+//// 1
+int tmain(void){ long long r; asm("mov $(-16>>2),%0":"=r"(r)); return r==-4 ? 1 : 2; }
+int printf(const char *, ...);
+int main(void) { printf("%d\n", tmain()); return 0; }
+//// windows x64: additions go ahead of shifts for Intel
+//// 24
+int tmain(void){ int r; asm(".intel_syntax noprefix\n mov eax, 1 + 2 << 3\n .att_syntax":"=a"(r)); return r; }
+int printf(const char *, ...);
+int main(void) { printf("%d\n", tmain()); return 0; }
+//// windows x64: and goes ahead of or for Intel
+//// 1
+int tmain(void){ int r; asm(".intel_syntax noprefix\n mov eax, 1 | 2 & 0\n .att_syntax":"=a"(r)); return r; }
+int printf(const char *, ...);
+int main(void) { printf("%d\n", tmain()); return 0; }
+//// macos arm64: the bits of a floating constant
+//// 2
+int tmain(void){ double d; asm("fmov %d0,#0x00":"=w"(d)); return d; }
+int printf(const char *, ...);
+int main(void) { printf("%d\n", tmain()); return 0; }
+//// windows arm64: the bits of a floating constant on Windows
+//// 2
+int tmain(void){ double d; asm("fmov %d0,#0x00":"=w"(d)); return d; }
+int printf(const char *, ...);
+int main(void) { printf("%d\n", tmain()); return 0; }
+//// macos arm64: the zero register for zero
+//// 3
+int tmain(void){ long long v=7; asm volatile("str %1,%0":"=m"(v):"rz"(0LL)); int w=7; asm volatile("str %w1,%0":"=m"(w):"z"(0)); return v+w+3; }
+int printf(const char *, ...);
+int main(void) { printf("%d\n", tmain()); return 0; }
+//// windows: a section without flags
+//// 9
+asm(".section .mine\n .globl v\n v: .long 9\n .text");
+extern volatile int v;
+int printf(const char *, ...);
+int main(void) {  printf("%d\n", v); return 0; }
+//// windows: the last flag of a section counts
+//// 9
+asm(".section .mine,\"rd\"\n .globl v\n v: .long 8\n .text");
+extern volatile int v;
+int printf(const char *, ...);
+int main(void) { v++; printf("%d\n", v); return 0; }
+//// linux: .data1
+//// 9
+asm(".section .data1\n .globl v\n v: .long 9\n .text");
+extern volatile int v;
+int printf(const char *, ...);
+int main(void) {  printf("%d\n", v); return 0; }
+//// linux: flags of a section as a number
+//// 9
+asm(".section .mine,\"0x3\"\n .globl v\n v: .long 9\n .text");
+extern volatile int v;
+int printf(const char *, ...);
+int main(void) {  printf("%d\n", v); return 0; }
+//// linux: .noinit
+//// 9
+asm(".section .noinit\n .globl v\n v: .skip 4\n .text");
+extern volatile int v;
+int printf(const char *, ...);
+int main(void) { v = 9; printf("%d\n", v); return 0; }
+//// linux: a set gets members from the copies of a statement
+//// 3
+#include <stdio.h>
+extern int __start_set[], __stop_set[];
+int keep __attribute__((section("set"))) = 1;
+static inline __attribute__((always_inline)) void g(void) { __asm__(".pushsection set,\"aw\"\n.long 5\n.popsection"); }
+void h(void) { g(); g(); }
+int main(void) { printf("%d\n", (int)(__stop_set - __start_set)); }
+//// linux: a set gets a member from what is always inlined
+//// 101
+#include <stdio.h>
+extern int __start_set[], __stop_set[];
+int keep __attribute__((section("set"))) = 1;
+static inline __attribute__((always_inline)) int g(void) { static int c __attribute__((section("set"), used)) = 100; return c; }
+int main(void) { int t = 0; g(); for (int *p = __start_set; p < __stop_set; p++) t += *p; printf("%d\n", t); }
+//// linux: the bounds of a set in what is always inlined
+//// 1
+#include <stdio.h>
+extern int __start_set[], __stop_set[];
+__attribute__((section("set"))) int f1(void) { return 1; }
+static inline __attribute__((always_inline)) int in(void *p) { return (int *)p >= __start_set && (int *)p < __stop_set; }
+int main(void) { printf("%d\n", in(f1)); }

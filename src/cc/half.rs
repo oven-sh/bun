@@ -167,7 +167,11 @@ impl Tu {
     /// That shows in the values, so the machine has no say.
     fn rounds_at_once(&self, base: Ty) -> bool {
         let target = self.g.options.target;
-        (base == T_HALF && self.f.features & (AVX512FP16 | FP16) != 0)
+        let computes_halves = match target.arch {
+            Arch::X64 => AVX512FP16,
+            Arch::Arm64 => FP16,
+        };
+        (base == T_HALF && self.f.features & computes_halves != 0)
             || self.g.options.rounds_halves
             || (base == T_HALF && target.arch == Arch::Arm64 && !target.is_linux())
     }

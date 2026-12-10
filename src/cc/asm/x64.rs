@@ -1,15 +1,31 @@
 use super::constraint::{MASK0, MMX0, VECTOR0, X87_0};
 use super::expr::{Operator, Part, Value};
 use super::text::{Lower, Text};
-use super::{Assembler, Field, Filling, Forms, Meaning, Place, Res, entries_of};
+use super::{Assembler, Field, Filling, Former, Forms, Meaning, Place, Res, Within};
+use super::{entries_of, put};
 use crate::util::lossy;
+use std::collections::BTreeMap;
 
 static TABLE: &[u8] = include_bytes!("x64.txt");
 
 #[derive(Default)]
 pub(super) struct State {
     pub(super) is_intel: bool,
+    pub(super) needs_no_prefix: bool,
+    /// By `.set`.
+    pub(super) aliases: BTreeMap<Vec<u8>, Register>,
     forms: Forms<Form>,
+}
+
+impl State {
+    pub(super) fn is_unusual(&self) -> bool {
+        self.is_intel || self.needs_no_prefix || !self.aliases.is_empty()
+    }
+
+    pub(super) fn make_usual(&mut self) {
+        (self.is_intel, self.needs_no_prefix) = (false, false);
+        self.aliases.clear();
+    }
 }
 
 #[derive(Copy, Clone, PartialEq)]
@@ -30,7 +46,7 @@ enum Class {
 use Class::*;
 
 #[derive(Copy, Clone, PartialEq)]
-struct Register {
+pub(super) struct Register {
     class: Class,
     number: u8,
     size: u8,
@@ -77,6 +93,12 @@ struct Instruction {
     asked_for: Option<Encoding>,
     has_long_vex: bool,
     has_long_displacement: bool,
+    has_displacement: bool,
+    /// Of two forms for registers, the one that could store, or load.
+    stores: Option<bool>,
+    takes_other_form: bool,
+    prefixes: Vec<u8>,
+    rex: u8,
     /// By a suffix of the name.
     size: u8,
     length: Option<u8>,
@@ -88,7 +110,7 @@ struct Instruction {
 /// In `r/m`: `E` general, `W` vector, `Q` MMX or `K` mask register, or memory. `R`, `U`, `N`, `Km`, `Tm` no memory.
 /// `M` memory, `F` memory or 32 bits, `D` memory with a vector for an index, and the size of an element.
 /// In `vvvv`: `B` general, `H` vector, `Kv`, `Tv`. In the opcode: `Z` general, `Xi` x87. In the immediate: `L` vector.
-/// `A` accumulator, `I` immediate, `J` target, `O` address of 64 bits, `**` those that go without saying.
+/// `A` accumulator, `I` immediate, of which the rest is cut off if the size is in capitals, `J` target, `O` address of 64 bits, `**` those that go without saying.
 ///
 /// Bytes: `1`, `2`, `4`, `8`, `t` 10, `X` 16, `Y` 32, `Z` 64, `0` any. Of a vector: `x` all, `h` half, `q` a quarter, `o` an eighth, `d` as of `movddup`.
 /// The operand size: `s` from 1 to 8, which sets the lowest bit of the opcode, `v` from 2, `y` from 4, `u` 8 or else 2. `d` 4, even if 8 is named.
@@ -427,7 +449,10 @@ fn prefix_named(name: &[u8]) -> Option<u8> {
         b"data16" => 0x66,
         b"addr32" => 0x67,
         b"rex" => 0x40,
-        b"rex64" | b"rex.w" => 0x48,
+        b"rex64" => 0x48,
+        [b'r', b'e', b'x', b'.', bits @ ..] => bits.iter().try_fold(0x40, |all, &c| {
+            Some(all | 1 << bun_highway::index_of_char(b"bxrw", c)?)
+        })?,
         b"notrack" => 0x3e,
         _ => prefix_for(register(name).filter(|it| it.class == Segment)?),
     })
@@ -492,13 +517,13 @@ fn fits_immediate(value: Value, size: u8, operand_size: u8) -> bool {
         b'b' => fits(number, 1),
         b'w' => fits(number, 2),
         b'd' => fits(number, 4),
-        b'q' => true,
         b'z' if operand_size == 8 => fits_signed(number, 4),
-        b'z' => fits(number, operand_size),
-        _ => {
-            let unused = 64 - operand_size as u32 * 8;
-            fits(number, operand_size) && fits_signed(number << unused >> unused, 1)
-        }
+        b'q' | b'z' | b'B' | b'D' | b'W' => true,
+        _ => match operand_size {
+            2 if number >> 16 == 0 => fits_signed(number as i16 as i64, 1),
+            2 | 4 if number >> 32 == 0 => fits_signed(number as i32 as i64, 1),
+            _ => fits_signed(number, 1),
+        },
     }
 }
 
@@ -560,7 +585,8 @@ impl Instruction {
                 Operand::Immediate(_) => false,
             };
             let size = self.operand_size(form)?;
-            return self.operands.iter().all(is_implied).then_some((size, 0));
+            let are_implied = self.operands.len() <= 3 && self.operands.iter().all(is_implied);
+            return are_implied.then_some((size, 0));
         }
         if self.operands.len() != form.count as usize
             || self.asked_for.is_some_and(|it| it != form.encoding)
@@ -606,6 +632,9 @@ impl Instruction {
                     let has_vector = it.index.is_some_and(|it| it.class == Vector);
                     let is_near = it.displacement.known().is_none_or(|number| match it.base {
                         Some(Register { size: 4, .. }) => fits(number, 4),
+                        _ if (form.map, form.opcode, operand_size) == (0, 0x8d, 4) => {
+                            fits(number, 4)
+                        }
                         _ => fits_signed(number, 4),
                     });
                     match place {
@@ -688,6 +717,16 @@ pub(super) fn write_jump(
     }
 }
 
+impl Memory {
+    fn is_only_a_symbol(&self) -> bool {
+        self.base.is_none()
+            && self.index.is_none()
+            && self.segment < 0x64
+            && self.displacement.known().is_none()
+            && self.displacement.minus == 0
+    }
+}
+
 /// Turns `mov $0, register` of seven bytes into `lea 0(%rip), register`.
 pub(super) fn load_address(code: &mut [u8]) {
     code[0] = 0x48 | (code[0] & 1) << 2;
@@ -695,9 +734,19 @@ pub(super) fn load_address(code: &mut [u8]) {
     code[2] = (code[2] & 7) << 3 | 5;
 }
 
+/// From a prefix without effect to ModRM. It gives way to the byte without which the address goes by the instruction pointer.
+pub(super) fn make_address_fixed(code: &mut [u8]) {
+    code.rotate_left(1);
+    if let [.., modrm, index] = code {
+        (*modrm, *index) = (*modrm ^ 1, 0x25);
+    }
+}
+
+const MOST_PREFIXES: usize = 8;
+
 #[derive(Default)]
 struct Code {
-    bytes: [u8; 24],
+    bytes: [u8; 32],
     len: usize,
 }
 
@@ -719,12 +768,17 @@ impl Code {
 impl Assembler {
     fn x64_register(&mut self, t: &mut Text<'_>) -> Res<Option<Register>> {
         let mut behind = *t;
-        let has_prefix = behind.eat(b'%');
-        if !has_prefix && !self.shared.x64.is_intel {
+        let (has_prefix, state) = (behind.eat(b'%'), &self.shared.x64);
+        if !has_prefix && !state.is_unusual() {
             return Ok(None);
         }
         let name = behind.word();
-        let Some(mut it) = register(&Lower::new(name)) else {
+        if let Some(&it) = state.aliases.get(name).filter(|_| !has_prefix) {
+            *t = behind;
+            return Ok(Some(it));
+        }
+        let is_meant = has_prefix || state.is_intel || state.needs_no_prefix;
+        let Some(mut it) = register(&Lower::new(name)).filter(|_| is_meant) else {
             return match has_prefix {
                 true => Err(format!("bad register \"{}\"", lossy(name))),
                 false => Ok(None),
@@ -738,6 +792,16 @@ impl Assembler {
         }
         *t = behind;
         Ok(Some(it))
+    }
+
+    /// False if something else gets the name.
+    pub(super) fn name_register(&mut self, name: &[u8], t: &mut Text<'_>) -> Res<bool> {
+        let it = self.x64_register(t)?;
+        let former = put(&mut self.shared.x64.aliases, name, it);
+        if former != it {
+            self.remember(Former::RegisterOfX64(name.to_vec(), former));
+        }
+        Ok(it.is_some())
     }
 
     fn set_index(memory: &mut Memory, index: Register, scale: i64) -> Res {
@@ -764,7 +828,9 @@ impl Assembler {
             t.eat(b'*');
         }
         let mut behind = *t;
-        if !(behind.eat(b'(') && matches!(behind.peek(), b'%' | b',')) {
+        if !(behind.eat(b'(')
+            && (matches!(behind.peek(), b'%' | b',') || self.x64_register(&mut behind)?.is_some()))
+        {
             it.displacement = self.expression(t)?;
         }
         if !t.eat(b'(') {
@@ -772,10 +838,13 @@ impl Assembler {
         }
         (it.base, it.is_bare) = (self.x64_register(t)?, false);
         if t.eat(b',') {
-            let has_no_index = t.eat(b'%') && (t.eat_word(b"riz") || t.eat_word(b"eiz"));
-            let index = match has_no_index {
-                true => None,
-                false => register(&Lower::new(t.word())),
+            let mut behind = *t;
+            let index = if behind.eat(b'%') && (behind.eat_word(b"riz") || behind.eat_word(b"eiz"))
+            {
+                *t = behind;
+                None
+            } else {
+                self.x64_register(t)?
             };
             t.eat(b',');
             let scale = if t.peek() == b')' { 1 } else { self.number(t)? };
@@ -827,6 +896,10 @@ impl Assembler {
             } else {
                 let value = self.product(t)?;
                 it.displacement = self.combine(operator, it.displacement, value);
+            }
+            // Registers count as zero.
+            if !matches!(t.peek(), b'+' | b'-' | b']') && !self.target.is_linux() {
+                it.displacement = self.rest_of_expression(it.displacement, t, 1)?;
             }
             if t.eat(b']') {
                 return Ok(());
@@ -932,10 +1005,20 @@ impl Assembler {
         let (mut it, mut name) = (Instruction::default(), Lower::new(name));
         loop {
             if let Some(prefix) = prefix_named(&name) {
-                self.emit(&[prefix])?;
+                match prefix {
+                    0x40..0x50 => it.rex |= prefix,
+                    _ if it.prefixes.len() == MOST_PREFIXES => return Err("too long".into()),
+                    _ => it.prefixes.push(prefix),
+                }
                 if t.is_over() {
+                    let so_far = self.prefixes_ahead();
+                    self.emit_prefixes(&it)?;
+                    let (end, count) = (self.place(), it.prefixes.len() + (it.rex != 0) as usize);
+                    let end = [end.section, end.gaps, end.offset];
+                    self.prefixes = (end, so_far.saturating_add(count as u8));
                     return Ok(());
                 }
+                t.eat(b'/');
             } else if !name.is_empty() {
                 break;
             } else {
@@ -945,18 +1028,39 @@ impl Assembler {
                     b"vex3" => (it.asked_for, it.has_long_vex) = (Some(Encoding::Vex), true),
                     b"evex" => it.asked_for = Some(Encoding::Evex),
                     b"disp32" => it.has_long_displacement = true,
-                    b"disp8" | b"load" | b"store" | b"nooptimize" => {}
+                    b"disp8" => it.has_displacement = true,
+                    b"load" => it.stores = Some(false),
+                    b"store" => it.stores = Some(true),
+                    b"nooptimize" => {}
                     _ => return Err("unknown prefix".into()),
                 }
                 t.expect(b'}')?;
             }
             name = Lower::new(t.word());
         }
+        if let Some(dot) = bun_highway::index_of_char(&name, b'.') {
+            match &name[dot..] {
+                b".s" => it.takes_other_form = true,
+                b".d8" => it.has_displacement = true,
+                b".d32" => it.has_long_displacement = true,
+                _ => return Err("unknown instruction".into()),
+            }
+            name = Lower::new(&name[..dot]);
+        }
+        if let [b',', b'p', hint @ (b't' | b'n'), ..] = *t.0 {
+            t.take(3);
+            it.prefixes.push(if hint == b't' { 0x3e } else { 0x2e });
+        } else if matches!(*name, [b'l', b'o', b'o', b'p', .., b'l']) {
+            it.prefixes.push(0x67);
+        }
         let is_intel = self.shared.x64.is_intel;
         while !t.is_over() {
             if t.at(0) != b'{' {
                 let operand = if is_intel {
-                    self.operand_of_intel(t)?
+                    self.reads_operands_of_intel = true;
+                    let operand = self.operand_of_intel(t);
+                    self.reads_operands_of_intel = false;
+                    operand?
                 } else {
                     self.operand_of_att(t)?
                 };
@@ -974,7 +1078,14 @@ impl Assembler {
             [to @ Operand::Register(_), Operand::Immediate(_)] if name.starts_with(b"imul") => {
                 it.operands.insert(1, to)
             }
+            [to @ Operand::Register(_)]
+                if matches!(*name, [b'c', b'l', b'r'] | [b'c', b'l', b'r', _]) =>
+            {
+                name = Lower::new(&[b"xor", &name[3..]].concat());
+                it.operands.push(to);
+            }
             [Operand::Immediate(value)] if *name == *b"int" && value.known() == Some(3) => {
+                self.emit_prefixes(&it)?;
                 return self.emit(&[0xcc]);
             }
             [
@@ -990,6 +1101,7 @@ impl Assembler {
                 && value.plus != 0
                 && value.minus == 0 =>
             {
+                self.emit_prefixes(&it)?;
                 self.leave_blank(3, Field::NumberOrAddress, value);
                 let rex = 0x40 | to.size & 8 | to.number >> 3;
                 return self.emit(&[rex, 0xc7, 0xc0 | to.number & 7, 0, 0, 0, 0]);
@@ -1026,7 +1138,13 @@ impl Assembler {
             let Some(mut found) = fitting.next() else {
                 continue;
             };
-            if name.starts_with(b"vmov") && it.is_shorter_as_a_store() {
+            let stores = matches!(found.0.operands[0][0], b'E' | b'Q' | b'W');
+            if it.takes_other_form
+                || (it.stores).map_or_else(
+                    || name.starts_with(b"vmov") && it.is_shorter_as_a_store(),
+                    |it| it != stores,
+                )
+            {
                 found = fitting
                     .find(|it| it.0.encoding == found.0.encoding)
                     .unwrap_or(found);
@@ -1049,11 +1167,40 @@ impl Assembler {
         .into())
     }
 
+    fn emit_prefixes(&mut self, of: &Instruction) -> Res {
+        self.emit(&of.prefixes)?;
+        self.emit(&[of.rex][..(of.rex != 0) as usize])
+    }
+
+    /// For what does not know the name of one.
+    pub(super) fn note_if_prefix(&mut self, from: Place) {
+        let (end, so_far) = (self.place(), self.prefixes);
+        if end.offset == from.offset + 1
+            && let [
+                ..,
+                0xf0 | 0xf2 | 0xf3 | 0x2e | 0x3e | 0x40..0x50 | 0x64..0x68,
+            ] = *self.section().bytes
+        {
+            self.end_of_data = None;
+            let follows = so_far.0 == [from.section, from.gaps, from.offset];
+            let count = (follows as u8 * so_far.1).saturating_add(1);
+            self.prefixes = ([end.section, end.gaps, end.offset], count);
+        }
+    }
+
+    /// In statements of their own.
+    fn prefixes_ahead(&self) -> u8 {
+        let (here, (end, count)) = (self.place(), self.prefixes);
+        ([here.section, here.gaps, here.offset] == end) as u8 * count
+    }
+
     fn jump(&mut self, condition: Option<u8>, to: Value, is_long: bool) -> Res {
-        let here = self.place();
+        let (here, name) = (self.place(), self.name_of(to.plus));
+        let may_become_weak =
+            self.within != Within::Function && !name.is_empty() && !self.is_private(name);
         let is_near = match self.symbols[to.plus as usize].meaning {
             Meaning::Label(Place { section, gaps, .. })
-                if (section, gaps) == (here.section, here.gaps) =>
+                if (section, gaps) == (here.section, here.gaps) && !may_become_weak =>
             {
                 self.distance_from(here, to)
                     .map(|it| fits_signed(it.saturating_sub(2), 1))
@@ -1083,9 +1230,9 @@ impl Assembler {
                 Operand::Immediate(value) => {
                     let bytes = match size {
                         b'1' => continue,
-                        b'b' | b's' => 1,
-                        b'w' => 2,
-                        b'd' => 4,
+                        b'b' | b'B' | b's' => 1,
+                        b'w' | b'W' => 2,
+                        b'd' | b'D' => 4,
                         b'q' => 8,
                         _ => operand_size.min(4),
                     };
@@ -1095,6 +1242,7 @@ impl Assembler {
                     displacement: to, ..
                 }) if place == b'J' => match size {
                     b'z' => {
+                        self.emit_prefixes(it)?;
                         return self.jump(
                             (opcode != 0xeb).then_some(opcode & 15),
                             to,
@@ -1144,8 +1292,21 @@ impl Assembler {
 
         let mut code = Code::default();
         if form.prefixes[0] == 0x9b {
-            code.push(0x9b);
+            self.emit(&[0x9b])?;
         }
+        let mut prefixes_ahead = self.prefixes_ahead();
+        self.emit(&it.prefixes)?;
+        if matches!(rm, Some((Operand::Memory(it), _)) if it.is_only_a_symbol()) {
+            code.push(0x3e);
+            // It counts in front of the opcode only.
+            let follows_prefix = prefixes_ahead != 0 && it.prefixes.is_empty();
+            let is_rex = |it: &mut u8| follows_prefix && *it & 0xf0 == 0x40;
+            if let Some(rex) = self.section().bytes.pop_if(is_rex) {
+                code.push(rex);
+                prefixes_ahead -= 1;
+            }
+        }
+        let has_spare_byte = code.len != 0;
         let mut has_short_address = false;
         for operand in &it.operands {
             if let Operand::Memory(memory) = operand {
@@ -1170,11 +1331,11 @@ impl Assembler {
                     .into_iter()
                     .filter(|&it| it != 0x9b)
                     .for_each(|it| code.push_unless_zero(it));
-                if is_wide || extensions != 0 || needs_rex {
+                if is_wide || extensions != 0 || needs_rex || it.rex != 0 {
                     if forbids_rex {
                         return Err("ah, bh, ch and dh cannot be used here".into());
                     }
-                    code.push(0x40 | (is_wide as u8) << 3 | extensions);
+                    code.push(0x40 | (is_wide as u8) << 3 | extensions | it.rex);
                 }
                 code.push_unless_zero(0x0f * (form.map != 0) as u8);
                 code.push_unless_zero([0, 0, 0x38, 0x3a][form.map as usize]);
@@ -1227,7 +1388,7 @@ impl Assembler {
                     reg,
                     &memory,
                     scale.max(1),
-                    it.has_long_displacement,
+                    [it.has_displacement, it.has_long_displacement],
                     needs_index,
                 )?;
             }
@@ -1256,8 +1417,9 @@ impl Assembler {
         if let Some((at, value, is_relative)) = blank {
             let field = match is_relative {
                 true => Field::Operand32 {
-                    ahead: at as u8,
+                    ahead: ((at + it.prefixes.len()) as u8).saturating_add(prefixes_ahead),
                     behind: (code.len - at) as u8,
+                    spare: at as u8 * has_spare_byte as u8,
                 },
                 false => Field::Bytes(4),
             };
@@ -1272,18 +1434,14 @@ impl Assembler {
         reg: u8,
         it: &Memory,
         scale: u8,
-        is_long: bool,
+        [is_given, is_long]: [bool; 2],
         needs_index: bool,
     ) -> Res<Option<(usize, Value, bool)>> {
         let is_general = |it: Register| it.class == General && it.size >= 4;
         let known = it.displacement.known();
         // A program lies too high for anything else.
-        let is_symbol = it.base.is_none()
-            && it.index.is_none()
-            && it.segment < 0x64
-            && known.is_none()
-            && it.displacement.minus == 0;
-        let is_relative = is_symbol || it.base.is_some_and(|it| it.class == InstructionPointer);
+        let is_relative =
+            it.is_only_a_symbol() || it.base.is_some_and(|it| it.class == InstructionPointer);
         if it.base.is_some_and(|it| !is_general(it) && !is_relative)
             || it.index.is_some_and(|it| {
                 is_relative || (it.class != Vector && (!is_general(it) || it.number == 4))
@@ -1305,7 +1463,7 @@ impl Assembler {
             Some(base) => {
                 let base = base.number & 7;
                 if let Some(short) = short.filter(|&it| fits_signed(it, 1) && !is_long) {
-                    (size, number) = ((short != 0 || base == 5) as u8, short);
+                    (size, number) = ((short != 0 || base == 5 || is_given) as u8, short);
                 }
                 let mode = size.min(2) << 6;
                 if it.index.is_some() || base == 4 || needs_index {

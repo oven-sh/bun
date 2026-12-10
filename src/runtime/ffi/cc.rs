@@ -256,6 +256,12 @@ mod platform {
                 )));
             };
             function.symbol_from_dynamic_library = Some(address as *mut c_void);
+            let export = (program.interface().exports.iter()).find(|it| it.name == name);
+            function.named_parameters = match export {
+                Some(it) => (it.signature.is_variadic).then_some(it.signature.parameters.len()),
+                // It does no harm to tell how many vector registers are in use.
+                None => cfg!(all(unix, target_arch = "x86_64")).then_some(usize::MAX),
+            };
         }
         let wrappers = compile_wrappers(global, functions).map_err(|it| throw(global, &it))?;
         c_process::start(program.interface(), None);

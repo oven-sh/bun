@@ -16,7 +16,7 @@ use crate::target::{Arch, System};
 use crate::types::*;
 use crate::*;
 
-const MOST_BYTES: i64 = 1 << 12;
+const MOST_BYTES: i64 = 1 << 15;
 
 #[derive(Default)]
 pub(crate) struct State {
@@ -445,7 +445,7 @@ impl Tu {
 
     fn vector_full_of(&mut self, ty: Ty, scalar: Ex) -> Res<Ex> {
         let t = *self.t(ty);
-        if self.kind(scalar.ty) > KLDOUBLE && !self.is_half(scalar.ty) {
+        if self.kind(scalar.ty) > KLDOUBLE && self.kind(scalar.ty) != KSOFT {
             return self.err("invalid operands");
         }
         let mut scalar = self.cast(scalar, t.base)?;
@@ -469,22 +469,32 @@ impl Tu {
         }
     }
 
-    pub(crate) fn list_of_elements(&mut self, end: u8) -> Res<Vec<Ex>> {
+    /// Excess elements are dropped.
+    pub(crate) fn list_of_elements(&mut self, end: u8, mut lanes_left: i64) -> Res<Vec<Ex>> {
         let (mut elements, mut slots) = (Vec::new(), Vec::new());
         while self.tok.k() != end {
-            let has_braces = self.eat(LC)?;
+            let (mark, has_braces) = (self.mark(), self.eat(LC)?);
             let e = self.assignment()?;
             let e = self.rv(e)?;
             if has_braces {
                 self.eat(lex::COMMA)?;
                 self.expect(RC)?;
             }
-            slots.push(if e.k == E_RV {
-                self.hold(e.n)
+            if lanes_left <= 0 {
+                self.rewind(mark);
             } else {
-                u32::MAX
-            });
-            elements.push(e);
+                slots.push(if e.k == E_RV {
+                    self.hold(e.n)
+                } else {
+                    u32::MAX
+                });
+                elements.push(e);
+                lanes_left -= if self.is_vector(e.ty) {
+                    self.t(e.ty).len
+                } else {
+                    1
+                };
+            }
             if !self.eat(lex::COMMA)? {
                 break;
             }
@@ -508,7 +518,12 @@ impl Tu {
             self.expect(RC)?;
             return self.cast_vector(e, ty);
         }
-        let elements = self.list_of_elements(RC)?;
+        let t = *self.t(ty);
+        let lanes = match self.g.options.target.follows_microsoft() {
+            true => t.size + 1,
+            false => t.len,
+        };
+        let elements = self.list_of_elements(RC, lanes)?;
         if let [e] = elements[..]
             && self.is_vector(e.ty)
         {
@@ -525,11 +540,10 @@ impl Tu {
                 flat.push(self.element_at(v, i)?);
             }
         }
-        let (t, count) = (*self.t(ty), flat.len() as i64);
-        if count <= t.len {
+        let count = flat.len() as i64;
+        if count <= t.len || count > t.size || !self.g.options.target.follows_microsoft() {
+            flat.truncate(t.len as usize);
             return self.vector_from(ty & !3, &flat);
-        } else if count > t.size || !self.g.options.target.follows_microsoft() {
-            return self.err("too many elements for this vector");
         }
         let bytes = self.vector_like(T_SCHAR, t.size, ty)?;
         let e = self.vector_from(bytes, &flat)?;
@@ -595,7 +609,6 @@ impl Tu {
         let e = self.rounded(e)?;
         let (from, t) = (*self.t(e.ty), *self.t(to));
         if (from.kind <= KLDOUBLE || from.kind == KSOFT)
-            && from.size != t.size
             && from.kind != KVOID
             && t.fl & TF_SPREADS != 0
         {
@@ -698,7 +711,6 @@ impl Tu {
     #[cold]
     pub(crate) extern "C" fn unop_of_vector(&mut self, k: u8, e: Ex) -> Res<Ex> {
         let ty = e.ty & !3;
-        let is_float = self.is_float(self.t(ty).base);
         if k == TILDE {
             let all = rvx(self.iconst(I32, -1), T_INT);
             return self.binop_of_vectors(CARET, e, all);
@@ -710,12 +722,17 @@ impl Tu {
             let e = self.binop_of_vectors(CARET, e, rvx(sign, T_INT))?;
             return self.cast_vector(e, ty);
         }
-        let Some(element) = self.element_of(ty).filter(|it| it.is_float()) else {
-            let zero = match is_float {
-                true => rvx(self.fconst(F64, -0.0), T_DOUBLE),
-                false => rvx(self.iconst(I32, 0), T_INT),
-            };
+        if self.is_int(self.t(ty).base) {
+            let zero = rvx(self.iconst(I32, 0), T_INT);
             return self.binop_of_vectors(MINUS, zero, e);
+        }
+        let Some(element) = self.element_of(ty) else {
+            let (v, mut elements) = (self.keep_vector(e), Vec::new());
+            for i in 0..self.t(ty).len as u32 {
+                let it = self.element_at(v, i)?;
+                elements.push(self.unop(k, it)?);
+            }
+            return self.vector_from(ty, &elements);
         };
         let (v, size) = (self.keep_if_in_parts(e), self.size_of_parts(ty));
         let mut parts = Vec::new();
@@ -744,7 +761,14 @@ impl Tu {
 
     #[cold]
     pub(crate) extern "C" fn binop_of_vectors(&mut self, k: u8, mut l: Ex, mut r: Ex) -> Res<Ex> {
-        let ty = if self.is_vector(l.ty) { l.ty } else { r.ty } & !3;
+        // GCC compares without a sign if one has none.
+        let goes_by_right = !self.is_vector(l.ty)
+            || (matches!(k, LT..=NE)
+                && self.is_vector(r.ty)
+                && self.t(self.t(r.ty).base).fl & TF_UNSIGNED != 0
+                && self.t(l.ty).mt == self.t(r.ty).mt
+                && self.g.options.target.is_linux());
+        let ty = if goes_by_right { r.ty } else { l.ty } & !3;
         let (t, element) = (*self.t(ty), self.element_to_compute(ty));
         let is_shift = matches!(k, lex::SHL | lex::SHR);
         if !self.is_int(t.base) && (is_shift || matches!(k, PERCENT | AMP | CARET | BAR)) {
@@ -757,7 +781,7 @@ impl Tu {
             count = Some(self.conv(r, T_INT)?);
         } else if !self.is_vector(r.ty) {
             r = self.vector_full_of(ty, r)?;
-        } else if self.t(r.ty).size != t.size || self.t(r.ty).len != t.len {
+        } else if self.t(r.ty).size != self.t(l.ty).size || self.t(r.ty).len != self.t(l.ty).len {
             return self.err("the vectors differ in size");
         } else if self.t(r.ty).mt != t.mt {
             r = self.cast_vector(r, ty)?;
@@ -868,9 +892,10 @@ impl Tu {
         let a = self.rereadable(a);
         if ty > V128 {
             let (low, high) = (self.lane(a, ty - 1, 0), self.lane(a, ty - 1, 1));
-            let low = self.shift_all(k, e, size / 2, low, count)?;
-            let high = self.shift_all(k, e, size / 2, high, count)?;
-            return Ok(self.registers().join(low, high, size / 2));
+            let half = size_of(ty - 1);
+            let low = self.shift_all(k, e, half, low, count)?;
+            let high = self.shift_all(k, e, half, high, count)?;
+            return Ok(self.registers().join(low, high, half));
         }
         let (scalar, mut values) = (Self::scalar_type(e), Vec::new());
         for i in 0..size / e.size {
@@ -878,7 +903,8 @@ impl Tu {
             let value = self.binop(k, rvx(x, scalar), rvx(count, T_INT))?;
             values.push(self.conv(value, scalar)?);
         }
-        Ok(self.register_from(size, e.mt, &values))
+        let n = self.register_from(size, e.mt, &values);
+        Ok(self.same_bits(n, ty))
     }
 
     fn what_is_in_all_lanes(&mut self, n: u32, e: Element, size: u32) -> Option<u32> {

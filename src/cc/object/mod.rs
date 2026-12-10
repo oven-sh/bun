@@ -16,7 +16,7 @@ use crate::target::{Arch, System, Target};
 use crate::util::lossy;
 use crate::{arm64, x64};
 use archive::Archive;
-pub(crate) use assembled::{Assembled, OwnSection, OwnSymbol, Surroundings};
+pub(crate) use assembled::{Assembled, OwnSection, OwnSymbol, Surroundings, is_unique};
 use bun_sort::{SharedSort, SortByNumber};
 pub(crate) use relocation::Kind;
 use relocation::Relocation;
@@ -879,6 +879,7 @@ impl Link {
                 self.define_at(g, at as u32, is_code);
                 self.syms[g].fl |= G_YIELDS;
             }
+            Resolved::At(to, 0) if to == g => {}
             Resolved::At(to, 0) => self.alias(g, to),
             Resolved::At(mut to, offset) => {
                 if let Some(&[_, other]) = self.objects.defaults.iter().find(|it| it[0] == to) {

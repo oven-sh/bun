@@ -6,11 +6,11 @@ Of the forms that fit, the first one counts.
  add:83/0 or:83/1 adc:83/2 sbb:83/3 and:83/4 sub:83/5 xor:83/6 cmp:83/7
 = As Iz
  add:04 or:0c adc:14 sbb:1c and:24 sub:2c xor:34 cmp:3c test:a8
-= Z1 Ib
+= Z1 IB
  mov:b0
-= Z2 Iw
+= Z2 IW
  mov:66b8
-= Z4 Id
+= Z4 ID
  mov:b8
 = Es Iz
  add:80/0 or:80/1 adc:80/2 sbb:80/3 and:80/4 sub:80/5 xor:80/6 cmp:80/7 test:f6/0 mov:c6/0
@@ -158,7 +158,7 @@ Of the forms that fit, the first one counts.
 = dx s
  in:ec out:ee
 = ** s
- ins:6c outs:6e movs:a4 cmps:a6 stos:aa lods:ac scas:ae
+ ins:6c outs:6e movs:a4 cmps:a6 stos:aa lods:ac scas:ae smov:a4 scmp:a6 ssto:aa slod:ac ssca:ae
 = **
  xlat:d7 xlatb:d7 monitor:0f01c8 mwait:0f01c9 monitorx:0f01fa mwaitx:0f01fb clzero:0f01fc vmrun:0f01d8 vmload:0f01da vmsave:0f01db skinit:0f01de
  invlpga:0f01df invlpgb:0f01fe pvalidate:f20f01ff rmpupdate:f20f01fe rmpadjust:f30f01fe rmpquery:f30f01fd psmash:f30f01ff
@@ -222,6 +222,8 @@ Of the forms that fit, the first one counts.
  fadd:d8c0 fmul:d8c8 fcom:d8d0 fcomp:d8d8 fsub:d8e0 fsubr:d8e8 fdiv:d8f0 fdivr:d8f8 fcmovb:dac0 fcmovnae:dac0 fcmove:dac8 fcmovbe:dad0 fcmovna:dad0
  fcmovu:dad8 fcmovnb:dbc0 fcmovae:dbc0 fcmovne:dbc8 fcmovnbe:dbd0 fcmova:dbd0 fcmovnu:dbd8 fucomi:dbe8 fcomi:dbf0 fucomip:dfe8 fucompi:dfe8
  fcomip:dff0 fcompi:dff0 fxch:d9c8 fucom:dde0 fucomp:dde8
+= st Xi
+ faddp:dec0 fmulp:dec8
 = Xi st
  fadd:dcc0 fmul:dcc8 fsubr:dce0 fsub:dce8 fdivr:dcf0 fdiv:dcf8 faddp:dec0 fmulp:dec8 fsubrp:dee0 fsubp:dee8 fdivrp:def0 fdivp:def8 fxch:d9c8
 = Xi
@@ -588,9 +590,9 @@ Of the forms that fit, the first one counts.
 = M4 VX
  movntss:f30f2b movss:f30f11,sve
 = VX E8
- movq:660f6e,sVE movd:66480f6e
+ movq:660f6e,sVE movd:660f6e,sV
 = E8 VX
- movq:660f7e,sVE movd:66480f7e
+ movq:660f7e,sVE movd:660f7e,sV
 = VX N8
  movq2dq:f30fd6
 = F1 VX Ib

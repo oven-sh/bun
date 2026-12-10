@@ -67,6 +67,13 @@ pub(crate) fn address_for_first_calls() -> u64 {
     first_call as *const () as u64
 }
 
+/// So far below its end.
+#[cfg(unix)]
+#[unsafe(naked)]
+pub(crate) extern "C" fn touch_stack(bytes: usize) {
+    naked_asm!("sub sp, sp, x0", "ldrb w1, [sp]", "add sp, sp, x0", "ret")
+}
+
 /// What `counter_ran_out` has on the stack.
 #[repr(C)]
 pub(crate) struct Saved {

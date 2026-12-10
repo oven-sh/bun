@@ -14,10 +14,12 @@ mod unwind;
 mod x64;
 
 use crate::link::hash;
-use crate::object::{Binding, Contents, Kind};
+use crate::object::{Binding, Contents, Kind, is_unique};
 use crate::target::{Arch, System, Target};
 use crate::util::lossy;
 use expr::{Operator, Value};
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 use text::{Lower, Text, is_in_name, length_of_character, length_of_string};
 
 pub(crate) use pattern::{Bound, Encoder, Manner, OF_OPTIMIZER};
@@ -37,6 +39,8 @@ const GIVEN: u8 = 0xfe;
 /// Followed by the index of an operand of the node, and the modifier.
 pub(crate) const HOLE: u8 = 0xff;
 const MOST_BYTES: usize = 1 << 30;
+/// Starts the name of a group that goes by the first symbol in it.
+const ONCE: u8 = b'\n';
 
 /// These two bytes can only be meant to be in a string.
 fn without_marks(text: Vec<u8>) -> Vec<u8> {
@@ -54,7 +58,7 @@ fn without_marks(text: Vec<u8>) -> Vec<u8> {
     escaped.flatten().copied().collect()
 }
 
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, PartialEq)]
 struct Place {
     section: u32,
     /// How many of those of the section lie ahead.
@@ -115,6 +119,8 @@ struct Section {
     zeros: u32,
     align: u32,
     gaps: Vec<Gap>,
+    /// The gaps and the offset of a place at which an instruction for ARM64 may lie.
+    suits_code: [u32; 2],
     /// Within `first`.
     start: u64,
     /// For `ldr x0, =value`: the label, the value and the size.
@@ -128,6 +134,8 @@ enum Field {
     Operand32 {
         ahead: u8,
         behind: u8,
+        /// How far ahead the byte lies that an address takes if it turns out to be a number, or zero.
+        spare: u8,
     },
     /// Of a `mov`, which an address turns into a `lea`.
     NumberOrAddress,
@@ -149,27 +157,110 @@ struct Condition {
     has_been_on: bool,
 }
 
+#[derive(Clone, PartialEq)]
+enum Known {
+    Number(i64),
+    /// Of `.eqv`.
+    Text(Arc<[u8]>),
+    /// At file scope.
+    Label(Place),
+    Address,
+    /// Of one, with the number of the assignment unless it is the first.
+    Alias(u32),
+}
+
+/// What has been there ahead of a change.
+enum Former {
+    Macro(Vec<u8>, Option<macros::Macro>),
+    Name(Vec<u8>, Option<Known>),
+    RegisterOfX64(Vec<u8>, Option<x64::Register>),
+    RegisterOfArm64(Vec<u8>, Option<Vec<u8>>),
+    Manners(Manners),
+}
+
+/// The number of expansions, and the syntax.
+type Manners = (u32, [bool; 3]);
+
+/// Returns the former value.
+fn put<T>(all: &mut BTreeMap<Vec<u8>, T>, name: &[u8], value: Option<T>) -> Option<T> {
+    match value {
+        Some(value) => all.insert(name.to_vec(), value),
+        None => all.remove(name),
+    }
+}
+
 /// What all assembly in a translation unit shares.
 #[derive(Default)]
 struct Shared {
-    macros: Vec<macros::Macro>,
+    macros: BTreeMap<Vec<u8>, macros::Macro>,
+    names: BTreeMap<Vec<u8>, Known>,
     expansions: u32,
     alternate_macros: bool,
-    numbers: Vec<(Vec<u8>, i64)>,
+    /// How often a statement has depended on those ahead of it.
+    dealings: u32,
+    labels: u32,
+    aliases: u32,
+    asked_for_in_vain: Vec<Vec<u8>>,
+    /// By `.globl` ahead of a definition.
+    global: BTreeSet<Vec<u8>>,
+    /// Of the statements in the functions that are being read.
+    formers: Vec<Former>,
     x64: x64::State,
     arm64: arm64::State,
 }
 
 impl Shared {
     fn is_untouched(&self) -> bool {
-        self.macros.is_empty()
-            && self.numbers.is_empty()
-            && !(self.alternate_macros || self.x64.is_intel || self.arm64.has_aliases())
+        self.dealings == 0 && self.formers.is_empty() && self.manners() == Manners::default()
+    }
+
+    /// Whether a statement has changed more than what does no harm to change again, or not to.
+    fn has_changed_much(&self, from: usize) -> bool {
+        self.alternate_macros
+            || self.x64.is_intel
+            || self.formers[from..].iter().any(|it| match it {
+                Former::Macro(name, it) => it.is_some() || self.macros.contains_key(name),
+                Former::Name(name, _) => {
+                    matches!(self.names.get(name), Some(Known::Text(_) | Known::Alias(_)))
+                }
+                Former::RegisterOfX64(name, it) => it.as_ref() != self.x64.aliases.get(name),
+                Former::RegisterOfArm64(name, it) => it.as_ref() != self.arm64.aliases.get(name),
+                Former::Manners(_) => false,
+            })
+    }
+
+    fn manners(&self) -> Manners {
+        let (alternate, x64) = (self.alternate_macros, &self.x64);
+        (
+            self.expansions,
+            [alternate, x64.is_intel, x64.needs_no_prefix],
+        )
+    }
+
+    fn take_back(&mut self, from: usize) {
+        while self.formers.len() > from
+            && let Some(it) = self.formers.pop()
+        {
+            match it {
+                Former::Macro(name, it) => drop(put(&mut self.macros, &name, it)),
+                Former::Name(name, it) => drop(put(&mut self.names, &name, it)),
+                Former::RegisterOfX64(name, it) => _ = put(&mut self.x64.aliases, &name, it),
+                Former::RegisterOfArm64(name, it) => drop(put(&mut self.arm64.aliases, &name, it)),
+                Former::Manners((expansions, [alternate, is_intel, needs_no_prefix])) => {
+                    (self.expansions, self.alternate_macros) = (expansions, alternate);
+                    (self.x64.is_intel, self.x64.needs_no_prefix) = (is_intel, needs_no_prefix);
+                }
+            }
+        }
+    }
+
+    fn has_usual_syntax(&self) -> bool {
+        !(self.alternate_macros || self.x64.is_unusual() || !self.arm64.aliases.is_empty())
     }
 
     fn with_tables_of(mut other: Shared) -> Shared {
-        other.x64.is_intel = false;
-        other.arm64.forget_aliases();
+        other.x64.make_usual();
+        other.arm64.aliases.clear();
         Shared {
             x64: other.x64,
             arm64: other.arm64,
@@ -198,6 +289,23 @@ struct Assembler {
     /// The number, the last label that has it and the next one.
     numbered: Vec<[u32; 3]>,
     declared_local: Vec<u32>,
+    /// Of `.eqv`, which means it anew each time.
+    texts: BTreeMap<u32, Arc<[u8]>>,
+    texts_in_use: u32,
+    /// By symbol, as in `Known::Alias`.
+    assignments: BTreeMap<u32, u32>,
+    remembered: BTreeSet<(u8, Vec<u8>)>,
+    end_of_data: Option<Place>,
+    /// By name and group.
+    sections_named: BTreeMap<Vec<u8>, Vec<u32>>,
+    first_in_group: BTreeMap<Vec<u8>, u32>,
+    reads_operands_of_intel: bool,
+    /// What `.weakref` refers to, and the symbol of that name.
+    weak_references: Vec<[u32; 2]>,
+    /// The section that `.struct` has begun, and the number at which it starts.
+    absolute: Option<(u32, i64)>,
+    /// Where those without an instruction end, and how many there are.
+    prefixes: ([u32; 3], u8),
     sections: Vec<Section>,
     current: u32,
     previous: u32,
@@ -211,6 +319,7 @@ struct Assembler {
     versions: Vec<[Vec<u8>; 2]>,
     alternates: Vec<[Vec<u8>; 2]>,
     is_in_comment: bool,
+    ahead_of_comment: Vec<u8>,
     leaves_macro: bool,
     is_over: bool,
     is_laid_out: bool,
@@ -230,6 +339,17 @@ impl Assembler {
             table: vec![0; 16],
             numbered: Vec::new(),
             declared_local: Vec::new(),
+            texts: BTreeMap::new(),
+            texts_in_use: 0,
+            assignments: BTreeMap::new(),
+            remembered: BTreeSet::new(),
+            end_of_data: None,
+            sections_named: BTreeMap::new(),
+            first_in_group: BTreeMap::new(),
+            reads_operands_of_intel: false,
+            weak_references: Vec::new(),
+            absolute: None,
+            prefixes: ([0; 3], 0),
             sections: Vec::new(),
             current: 0,
             previous: 0,
@@ -243,6 +363,7 @@ impl Assembler {
             versions: Vec::new(),
             alternates: Vec::new(),
             is_in_comment: false,
+            ahead_of_comment: Vec::new(),
             leaves_macro: false,
             is_over: false,
             is_laid_out: false,
@@ -284,9 +405,22 @@ impl Assembler {
         if self.table[entry] != 0 {
             return self.table[entry];
         }
-        let number = self.shared.numbers.iter().find(|it| it.0 == name);
-        let number = number.map(|it| Meaning::Equal(Value::of_number(it.1)));
-        let symbol = self.nameless(number.unwrap_or(Meaning::Unknown));
+        let symbol = self.nameless(Meaning::Unknown);
+        let number = match self.shared.names.get(name) {
+            Some(&Known::Number(number)) => Some(number),
+            Some(Known::Text(text)) => self.texts.insert(symbol, Arc::clone(text)).and(None),
+            Some(&Known::Alias(it)) => self.assignments.insert(symbol, it).and(None),
+            _ => None,
+        };
+        if let Some(number) = number {
+            self.symbols[symbol as usize].meaning = Meaning::Equal(Value::of_number(number));
+        }
+        self.shared.dealings += (number.is_some()
+            || self.texts.contains_key(&symbol)
+            || self.assignments.contains_key(&symbol)) as u32;
+        if self.shared.global.contains(name) {
+            self.symbols[symbol as usize].binding = Binding::Global;
+        }
         let start = self.names.len() as u32;
         self.names.extend_from_slice(name);
         self.symbols[symbol as usize].name = [start, self.names.len() as u32];
@@ -306,7 +440,53 @@ impl Assembler {
 
     fn is_defined(&mut self, name: &[u8]) -> bool {
         let symbol = self.symbol(name);
-        !matches!(self.symbols[symbol as usize].meaning, Meaning::Unknown)
+        self.shared.dealings += 1;
+        let is_defined = !matches!(self.symbols[symbol as usize].meaning, Meaning::Unknown)
+            || self.shared.names.contains_key(name);
+        if !is_defined && self.within == Within::Function {
+            self.shared.asked_for_in_vain.push(name.to_vec());
+        }
+        is_defined
+    }
+
+    fn remember(&mut self, former: Former) {
+        let (kind, name) = match &former {
+            Former::Macro(name, _) => (0, name),
+            Former::Name(name, _) => (1, name),
+            Former::RegisterOfX64(name, _) | Former::RegisterOfArm64(name, _) => (2, name),
+            Former::Manners(_) => return,
+        };
+        if self.within == Within::Function && self.remembered.insert((kind, name.clone())) {
+            self.shared.formers.push(former);
+        }
+    }
+
+    fn share(&mut self, name: &[u8], known: Known) {
+        if self.within != Within::File && self.shared.names.get(name) != Some(&known) {
+            let former = put(&mut self.shared.names, name, Some(known));
+            self.remember(Former::Name(name.to_vec(), former));
+        }
+    }
+
+    /// What has used the name so far keeps its meaning.
+    fn symbol_to_define(&mut self, name: &[u8]) -> Res<u32> {
+        let (dealings, old) = (self.shared.dealings, self.symbol(name));
+        self.shared.dealings = dealings;
+        self.texts.remove(&old);
+        let is_alias = self.assignments.contains_key(&old);
+        match self.symbols[old as usize].meaning {
+            Meaning::Unknown if !is_alias => return Ok(old),
+            Meaning::Unknown | Meaning::Equal(_) => {}
+            _ => return Err(format!("\"{}\" is defined twice", lossy(name))),
+        }
+        let (entry, new) = (self.entry_for(name), self.nameless(Meaning::Unknown));
+        let it = &mut self.symbols[old as usize];
+        let (name, binding) = (it.name, it.binding);
+        it.name = if is_alias { name } else { [0; 2] };
+        it.binding = Binding::Local;
+        let it = &mut self.symbols[new as usize];
+        (it.name, it.binding, self.table[entry]) = (name, binding, new);
+        Ok(new)
     }
 
     fn numbered_label(&mut self, number: u32, is_ahead: bool) -> Res<u32> {
@@ -332,30 +512,59 @@ impl Assembler {
                 same.for_each(|it| (it[1], it[2]) = (label, 0));
                 label
             }
-            None => self.symbol(name),
+            None => {
+                let symbol = self.symbol_to_define(name)?;
+                self.shared.labels += 1;
+                if self.section().group.first() == Some(&ONCE) && !self.is_private(name) {
+                    let group = self.section().group.clone();
+                    self.first_in_group.entry(group).or_insert(symbol);
+                }
+                match self.here() {
+                    _ if is_unique(name) => {}
+                    Meaning::Equal(it) => self.share(name, Known::Number(it.number)),
+                    Meaning::Label(at) if self.within == Within::Unit => {
+                        self.share(name, Known::Label(at))
+                    }
+                    _ => self.share(name, Known::Address),
+                }
+                symbol
+            }
         };
-        if !matches!(self.symbols[symbol as usize].meaning, Meaning::Unknown) {
-            return Err(format!("\"{}\" is defined twice", lossy(name)));
-        }
         self.symbols[symbol as usize].meaning = self.here();
+        self.prefixes.1 *= (self.section().bytes.last() == Some(&0xf0)) as u8;
         Ok(())
     }
 
     fn assign(&mut self, name: &[u8], t: &mut Text<'_>) -> Res {
+        if self.target.arch == Arch::X64 && self.name_register(name, t)? {
+            return Ok(());
+        }
         let value = self.expression(t)?;
         if name == b"." {
             return self.fill_up_to(value, 0);
         }
-        let symbol = self.symbol(name);
-        match self.symbols[symbol as usize].meaning {
-            Meaning::Unknown | Meaning::Equal(_) => {}
-            _ => return Err(format!("\"{}\" is defined twice", lossy(name))),
-        }
+        let symbol = self.symbol_to_define(name)?;
         self.symbols[symbol as usize].meaning = Meaning::Equal(value);
-        if let Some(number) = value.known().filter(|_| self.within != Within::File) {
-            self.shared.numbers.retain(|it| it.0 != name);
-            self.shared.numbers.push((name.to_vec(), number));
+        if let Some(number) = value.known() {
+            self.share(name, Known::Number(number));
+        } else if self.within == Within::Function {
+            let is_first = !self.shared.names.contains_key(name);
+            self.shared.aliases += 1;
+            let number = if is_first { 0 } else { self.shared.aliases };
+            self.assignments.insert(symbol, number);
+            self.share(name, Known::Alias(number));
+        } else {
+            self.share(name, Known::Alias(0));
         }
+        Ok(())
+    }
+
+    fn assign_text(&mut self, name: &[u8], t: &mut Text<'_>) -> Res {
+        let text = t.0;
+        self.assign(name, t)?;
+        let symbol = self.symbol(name);
+        self.texts.insert(symbol, text.into());
+        self.share(name, Known::Text(text.into()));
         Ok(())
     }
 
@@ -374,7 +583,13 @@ impl Assembler {
     }
 
     fn here(&self) -> Meaning {
-        Meaning::Label(self.place())
+        let at = self.place();
+        match self.absolute {
+            Some((section, start)) if section == at.section && at.gaps == 0 => {
+                Meaning::Equal(Value::of_number(start.wrapping_add(at.offset as i64)))
+            }
+            _ => Meaning::Label(at),
+        }
     }
 
     fn emit(&mut self, bytes: &[u8]) -> Res {
@@ -428,11 +643,23 @@ impl Assembler {
     }
 
     // ---- input
-    fn starts_comment(&self, rest: &[u8], is_first: bool) -> bool {
+    /// `ahead` is what there is of the statement so far.
+    fn starts_comment(&self, rest: &[u8], ahead: &[u8]) -> bool {
+        let is_x64 = self.target.arch == Arch::X64;
+        let is_first = || {
+            let mut t = Text(ahead);
+            while !t.is_over() {
+                if t.name().is_err() || !t.eat(b':') {
+                    return false;
+                }
+            }
+            true
+        };
         match rest {
             [b'/', b'/', ..] => true,
-            [b'#', ..] => is_first || self.target.arch == Arch::X64,
-            [b';', ..] => self.target.arch == Arch::Arm64 && self.target.system == System::MacOs,
+            [b'/', ..] => is_x64 && self.target.is_linux() && is_first(),
+            [b'#', ..] => is_x64 || is_first(),
+            [b';', ..] => !is_x64 && self.target.system == System::MacOs,
             _ => false,
         }
     }
@@ -440,19 +667,47 @@ impl Assembler {
     /// Whole lines.
     fn read(&mut self, text: &[u8], reader: Reader<'_>) -> Res {
         if self.is_in_comment || bun_highway::memmem(text, b"/*").is_some() {
-            let text = self.without_block_comments(text);
+            let mut text = self.without_block_comments(text);
+            if self.is_in_comment {
+                let end = bun_highway::last_index_of_char(&text, b'\n').map_or(0, |it| it + 1);
+                self.ahead_of_comment = text.split_off(end);
+            }
             return self.statements(&text, reader);
         }
         self.statements(text, reader)
     }
 
+    /// Around a comment of several lines, which ends a statement for some versions of GNU `as` only.
+    fn are_two_statements(&self, ahead: &[u8], behind: &[u8]) -> bool {
+        let (mut t, next) = (Text(ahead), Text(behind).peek());
+        let first = t.word();
+        let is_complete = match t.is_over() {
+            true => !matches!(first, [b'j' | b'.', ..] | b"call"),
+            false => matches!(ahead.trim_ascii_end(), [.., c] if is_in_name(*c) || *c == b')'),
+        };
+        self.target.is_linux()
+            && self.target.arch == Arch::X64
+            && !self.shared.x64.is_intel
+            && is_complete
+            && (next.is_ascii_alphabetic() || matches!(next, b'.' | b'_'))
+    }
+
     fn without_block_comments(&mut self, text: &[u8]) -> Vec<u8> {
-        let (mut kept, mut at) = (Vec::with_capacity(text.len()), 0);
+        let (mut kept, mut at) = (core::mem::take(&mut self.ahead_of_comment), 0);
+        let mut start_of_statement = 0;
         while let rest @ [c, ..] = &text[at..] {
             let n = if self.is_in_comment {
                 let end = bun_highway::memmem(rest, b"*/");
                 self.is_in_comment = end.is_none();
-                at += end.map_or(rest.len(), |it| it + 2);
+                let (comment, behind) = rest.split_at(end.map_or(rest.len(), |it| it + 2));
+                if end.is_some()
+                    && (at == 0 || bun_highway::index_of_char(comment, b'\n').is_some())
+                    && self.are_two_statements(&kept[start_of_statement..], behind)
+                {
+                    kept.push(b'\n');
+                    start_of_statement = kept.len();
+                }
+                at += comment.len();
                 continue;
             } else if rest.starts_with(b"/*") {
                 self.is_in_comment = true;
@@ -461,26 +716,31 @@ impl Assembler {
                 continue;
             } else if *c == b'"' {
                 length_of_string(rest)
-            } else if self.starts_comment(rest, false) {
+            } else if *c == b'\'' {
+                length_of_character(rest)
+            } else if self.starts_comment(rest, &kept[start_of_statement..]) {
                 bun_highway::index_of_char(rest, b'\n').unwrap_or(rest.len())
             } else {
                 1
             };
             kept.extend_from_slice(&rest[..n]);
+            if matches!(c, b'\n' | b';') {
+                start_of_statement = kept.len();
+            }
             at += n;
         }
         kept
     }
 
     fn statements(&mut self, text: &[u8], reader: Reader<'_>) -> Res {
-        let separates_with_percent = self.starts_comment(b";", false);
+        let separates_with_percent = self.starts_comment(b";", b"");
         let mut rest = text.trim_ascii_start();
         while !rest.is_empty() && !self.leaves_macro && !self.is_over {
             let (mut end, mut skipped) = (0, 1);
             while let Some(&c) = rest.get(end) {
                 match c {
                     b'\n' => break,
-                    b'/' | b'#' | b';' if self.starts_comment(&rest[end..], end == 0) => {
+                    b'/' | b'#' | b';' if self.starts_comment(&rest[end..], &rest[..end]) => {
                         let comment = &rest[end..];
                         skipped =
                             bun_highway::index_of_char(comment, b'\n').unwrap_or(comment.len());
@@ -543,13 +803,19 @@ impl Assembler {
             return self.conditional(&lower, &mut t).map(drop);
         }
         if t.peek() == b'=' && !name.is_empty() {
-            t.take_while(|c| c == b'=');
-            self.assign(name, &mut t)?;
+            match t.take_while(|c| c == b'=') {
+                b"=" => self.assign(name, &mut t)?,
+                _ => self.assign_text(name, &mut t)?,
+            }
         } else if let Some(it) = self.macro_named(name) {
-            return self.expand(it, t, reader);
+            return self.expand(&it, t, reader);
         } else if name.starts_with(b".") {
             self.directive(&lower, &mut t, reader)?;
         } else if !(name.is_empty() && t.is_over()) {
+            if self.target.system == System::MacOs && self.section().contents == Contents::Constants
+            {
+                self.section().contents = Contents::Code;
+            }
             match self.target.arch {
                 Arch::X64 => self.x64_instruction(&lower, &mut t)?,
                 Arch::Arm64 => self.arm64_instruction(name, &mut t)?,

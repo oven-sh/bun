@@ -761,6 +761,8 @@ static termios termios_to_restore_later[3];
 // guarantees can be accessed atomically across that boundary.
 extern "C" volatile sig_atomic_t bun_stdio_modified[3] = { 0, 0, 0 };
 
+static bool terminal_belongs_to_program = false;
+
 extern "C" void bun_restore_stdio()
 {
     // Only suppress the restore when Bun is a pipeline producer (stdout is a
@@ -775,7 +777,7 @@ extern "C" void bun_restore_stdio()
     // run_command / bunx / lifecycle_script_runner — those are all cases
     // where Bun is the foreground session owner and the startup snapshot is
     // the state the user expects back.
-    const bool pipeline_producer = bun_stdio_tty[1] == 0;
+    const bool pipeline_producer = bun_stdio_tty[1] == 0 || terminal_belongs_to_program;
 
     // restore stdio
     for (int32_t fd = 0; fd < 3; fd++) {
@@ -866,9 +868,18 @@ static NEVER_INLINE void openDevNullIfStdioIsClosed(int fd)
 #endif
 
 #if !OS(WINDOWS)
-// Undoes what bun_initialize_process has done to them, for a program in C that has the process to itself.
+static constexpr int exit_signals[] = { SIGTERM, SIGINT };
+static struct sigaction inherited_exit_actions[std::size(exit_signals)];
+
+// Undoes what bun_initialize_process has done to them and for the terminal, for a program in C that has the process to itself.
 extern "C" void bun_give_back_file_descriptors()
 {
+    terminal_belongs_to_program = true;
+    for (size_t i = 0; i < std::size(exit_signals); i++) {
+        struct sigaction now;
+        if (!sigaction(exit_signals[i], nullptr, &now) && now.sa_handler == onExitSignal)
+            sigaction(exit_signals[i], &inherited_exit_actions[i], nullptr);
+    }
     for (int fd = 0; fd < 3; fd++) {
         if (bun_is_stdio_null[fd])
             close(fd);
@@ -937,8 +948,8 @@ extern "C" void bun_initialize_process()
         sa.sa_flags = SA_RESETHAND;
         sa.sa_handler = onExitSignal;
 
-        sigaction(SIGTERM, &sa, nullptr);
-        sigaction(SIGINT, &sa, nullptr);
+        for (size_t i = 0; i < std::size(exit_signals); i++)
+            sigaction(exit_signals[i], &sa, &inherited_exit_actions[i]);
     }
 #elif OS(WINDOWS)
     for (int fd = 0; fd <= 2; ++fd) {

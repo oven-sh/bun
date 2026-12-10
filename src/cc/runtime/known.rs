@@ -2,6 +2,8 @@
 use crate::stack::{is_in_the_compiler, with_compiler_at_rest};
 use bun_threading::Guarded;
 use core::ops::Range;
+#[cfg(unix)]
+use core::sync::atomic::AtomicBool;
 use core::sync::atomic::{AtomicUsize, Ordering::SeqCst};
 use std::io::Write as _;
 use std::sync::OnceLock;
@@ -17,8 +19,10 @@ struct Entry {
     end: AtomicUsize,
     find_function: Guarded<Option<FindFunction>>,
     /// Of all its memory.
-    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    #[cfg(unix)]
     base: AtomicUsize,
+    #[cfg(unix)]
+    needs_compiler: AtomicBool,
     /// Of the code first, then of variables.
     #[cfg(target_os = "linux")]
     in_use: [[AtomicUsize; 2]; MOST_PARTS],
@@ -34,8 +38,10 @@ impl Entry {
             start: AtomicUsize::new(0),
             end: AtomicUsize::new(0),
             find_function: Guarded::new(None),
-            #[cfg(all(target_os = "linux", target_env = "gnu"))]
+            #[cfg(unix)]
             base: AtomicUsize::new(0),
+            #[cfg(unix)]
+            needs_compiler: AtomicBool::new(false),
             #[cfg(target_os = "linux")]
             in_use: [const { [const { AtomicUsize::new(0) }; 2] }; MOST_PARTS],
             next: OnceLock::new(),
@@ -55,8 +61,10 @@ impl Known {
             it = it.next.get_or_init(|| Box::new(Entry::new()));
         }
         *it.find_function.lock() = Some(find_function);
-        #[cfg(all(target_os = "linux", target_env = "gnu"))]
+        #[cfg(unix)]
         it.base.store(_base, SeqCst);
+        #[cfg(unix)]
+        (it.needs_compiler).store(code.end - _base == bun_cc::BYTES_OF_PROGRAM, SeqCst);
         it.end.store(code.end, SeqCst);
         Known(it)
     }
@@ -103,7 +111,6 @@ impl Drop for Known {
 pub(crate) mod forks {
     use super::*;
     use core::ffi::c_int;
-    use core::sync::atomic::AtomicBool;
 
     unsafe extern "C" {
         fn __register_atfork(before: usize, parent: usize, child: usize, owner: usize) -> c_int;
@@ -135,6 +142,32 @@ fn entries() -> impl Iterator<Item = &'static Entry> {
 
 fn entry_for(address: usize) -> Option<&'static Entry> {
     entries().find(|it| (it.start.load(SeqCst)..it.end.load(SeqCst)).contains(&address))
+}
+
+/// Be it code, a constant or a variable. Takes no lock.
+#[cfg(unix)]
+pub(crate) fn belongs_to_program(address: usize) -> bool {
+    #[cfg(target_os = "linux")]
+    if parts_in_use().flatten().any(|it| it.contains(&address)) {
+        return true;
+    }
+    entries().any(|it| (it.base.load(SeqCst)..it.end.load(SeqCst)).contains(&address))
+}
+
+/// The start of the program of which some lies there, if it still needs the compiler. Takes no lock.
+#[cfg(unix)]
+pub(crate) fn growing_program_in(addresses: &Range<usize>) -> Option<usize> {
+    entries().find_map(|it| {
+        let (base, end) = (it.base.load(SeqCst), it.end.load(SeqCst));
+        (addresses.start < end && base < addresses.end && it.needs_compiler.load(SeqCst))
+            .then_some(base)
+    })
+}
+
+#[cfg(unix)]
+pub(crate) fn note_retirement(base: usize) {
+    let of_program = entries().filter(|it| it.base.load(SeqCst) == base);
+    of_program.for_each(|it| it.needs_compiler.store(false, SeqCst));
 }
 
 /// Takes no lock.

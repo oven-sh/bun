@@ -110,7 +110,53 @@ fn start_thread(run: impl FnOnce() + Send + 'static) -> bool {
         IS_IN_THE_COMPILER.set(true);
         run();
     });
-    started.is_ok()
+    let is_started = started.is_ok();
+    #[cfg(target_os = "linux")]
+    started.into_iter().for_each(threads::note);
+    is_started
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) mod threads {
+    use super::*;
+    use core::mem::ManuallyDrop;
+    use std::thread::JoinHandle;
+
+    /// For the holder of `STACK`. Those of another process are not to be touched.
+    static ALL: bun_threading::Guarded<Vec<(u32, ManuallyDrop<JoinHandle<()>>)>> =
+        bun_threading::Guarded::new(Vec::new());
+
+    fn take(is_meant: impl Fn(&JoinHandle<()>) -> bool) -> Vec<JoinHandle<()>> {
+        let mut all = ALL.lock();
+        all.retain(|it| it.0 == std::process::id());
+        let meant = all.extract_if(.., |it| is_meant(&it.1));
+        meant.map(|it| ManuallyDrop::into_inner(it.1)).collect()
+    }
+
+    pub(super) fn note(thread: JoinHandle<()>) {
+        take(JoinHandle::is_finished);
+        (ALL.lock()).push((std::process::id(), ManuallyDrop::new(thread)));
+    }
+
+    /// Of those that `stop_working_aside` has sent away.
+    pub(crate) fn wait_for_their_end() {
+        static HAVE_ENDED: AtomicBool = AtomicBool::new(false);
+        if !is_in_the_compiler() && !HAVE_ENDED.swap(true, SeqCst) {
+            let _undisturbed = Undisturbed::begin();
+            let held = lock();
+            let all = take(|_| true);
+            drop(held);
+            all.into_iter().for_each(|it| drop(it.join()));
+        }
+    }
+}
+
+#[cfg(unix)]
+pub(crate) fn wait_for_step_aside() {
+    if works_aside() && !is_in_the_compiler() {
+        let _undisturbed = Undisturbed::begin();
+        drop(lock_work());
+    }
 }
 
 pub(crate) fn works_aside() -> bool {
@@ -239,7 +285,8 @@ pub(crate) mod aides {
     pub(crate) fn engage() {
         if !is_in_the_compiler() && process_without().is_some() {
             let _undisturbed = Undisturbed::begin();
-            engage_with(&lock());
+            let _held = lock();
+            engage_now();
         }
     }
 
@@ -248,7 +295,8 @@ pub(crate) mod aides {
         process.filter(|&it| it != ENGAGED_BY.load(Relaxed))
     }
 
-    pub(super) fn engage_with(_: &Held) {
+    /// The caller holds `STACK`.
+    pub(super) fn engage_now() {
         if let Some(process) = process_without()
             && works_aside()
             && !crate::loader::is_held_by_this_thread()
@@ -269,7 +317,8 @@ pub(crate) mod aides {
         if [libc::SIG_DFL, libc::SIG_IGN].contains(&handler) {
             return;
         }
-        let is_in_none = !may_be_in_handler(&Undisturbed::begin());
+        let is_in_none =
+            !crate::program::ahead::have_retired() && !may_be_in_handler(&Undisturbed::begin());
         HAS_HANDLERS.store(true, Relaxed);
         ONE_HOLDS_NOTHING_BACK.fetch_or(!holds_back, Relaxed);
         if is_in_none {
@@ -304,7 +353,7 @@ mod aides {
         false
     }
 
-    pub(super) fn engage_with(_: &super::Held) {}
+    pub(super) fn engage_now() {}
 }
 
 fn new_stack() -> Option<Stack> {
@@ -345,6 +394,14 @@ pub(crate) fn no_address_space() -> Diagnostic {
     String::from("could not reserve address space for C").into()
 }
 
+/// What handles the overflow of a stack may not return, and would take the lock along.
+fn overflow_now_or_never() {
+    #[cfg(unix)]
+    for kilobytes in 1..=if cfg!(debug_assertions) { 6 } else { 1 } {
+        crate::cpu::touch_stack(kilobytes << 10);
+    }
+}
+
 /// One thread at a time gets in. `work` takes the `stack_limit` of the compiler.
 pub(crate) fn enter<R>(work: impl FnOnce(usize) -> Result<R, Diagnostic>) -> Result<R, Diagnostic> {
     if OCCUPANT.load(Relaxed) == this_thread() {
@@ -353,6 +410,7 @@ pub(crate) fn enter<R>(work: impl FnOnce(usize) -> Result<R, Diagnostic>) -> Res
         )
         .into());
     }
+    overflow_now_or_never();
     let undisturbed = Undisturbed::begin();
     run_with(lock(), &undisturbed, work)
 }
@@ -392,6 +450,7 @@ pub(crate) fn enter_unless_occupied<R: Default>(
     if OCCUPANT.load(Relaxed) != 0 {
         return Ok(R::default());
     }
+    overflow_now_or_never();
     let undisturbed = Undisturbed::begin();
     match STACK.try_lock() {
         Ok(stack) => run_with(stack, &undisturbed, work),
@@ -404,6 +463,7 @@ pub(crate) fn enter_unless_occupied<R: Default>(
 #[cfg(unix)]
 pub(crate) fn enter_if_that_is_safe<R>(work: &dyn Fn(usize) -> R) -> Option<R> {
     let work = |stack_limit| Ok(Some(work(stack_limit)));
+    overflow_now_or_never();
     if !aides::may_be_in_handler(&Undisturbed::begin()) {
         return enter(work).ok()?;
     }
@@ -421,13 +481,15 @@ fn run_with<R>(
     let (mut work, mut result) = (Some(work), None);
     let mut run = |stack_limit| result = work.take().map(|it| it(stack_limit));
     let may_be_in_handler = aides::may_be_in_handler(undisturbed);
-    if !may_be_in_handler {
-        // The child of a `fork` has the handlers of its parent.
-        aides::engage_with(&stack);
-    }
     if !may_be_in_handler || !aides::ask(&mut run) {
         MAY_BE_IN_HANDLER.store(may_be_in_handler, Relaxed);
-        run_on_stack(&mut stack, &mut run);
+        run_on_stack(&mut stack, &mut |stack_limit| {
+            if !may_be_in_handler {
+                // The child of a `fork` has the handlers of its parent.
+                aides::engage_now();
+            }
+            run(stack_limit);
+        });
         MAY_BE_IN_HANDLER.store(false, Relaxed);
     }
     result.unwrap_or_else(|| Err(no_address_space()))

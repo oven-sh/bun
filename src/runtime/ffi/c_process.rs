@@ -6,9 +6,11 @@ use bun_core::Mutex;
 use bun_jsc::JSType;
 use core::cell::Cell;
 use core::ffi::{CStr, c_int, c_void};
+use core::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::sync::Once;
 
-pub(super) use os::{Alone, arguments_for, exit, give_back_descriptors, remember_descriptors};
+pub(super) use os::{Alone, arguments_for, exit, forget_options};
+pub(super) use os::{give_back_descriptors, remember_descriptors};
 
 /// For the parameters of an entry point, each of which is an integer or a pointer.
 pub(super) type Arguments = [usize; 4];
@@ -19,15 +21,40 @@ struct Handler {
     argument: usize,
     /// An address in the program with which it ends.
     owner: usize,
+    /// They go up in `AT_EXIT`.
+    number: usize,
 }
 
 impl Handler {
-    fn without_argument(function: usize) -> Handler {
+    fn new(function: usize, argument: usize, owner: usize) -> Handler {
         Handler {
             function,
-            argument: 0,
-            owner: function,
+            argument,
+            owner,
+            number: 0,
         }
+    }
+
+    fn without_argument(function: usize) -> Handler {
+        Handler::new(function, 0, function)
+    }
+
+    /// `exit` calls it in turn with those of libraries.
+    fn call_at_exit(mut self) {
+        static COUNT: AtomicUsize = AtomicUsize::new(0);
+        extern "C" fn call(number: usize) {
+            let mut left = AT_EXIT.lock();
+            if let Ok(at) = left.binary_search_by_key(&number, |it| it.number) {
+                let handler = left.remove(at);
+                drop(left);
+                handler.call();
+            }
+        }
+        let mut all = AT_EXIT.lock();
+        self.number = COUNT.fetch_add(1, Relaxed);
+        all.push(self);
+        drop(all);
+        os::call_at_exit(call, self.number);
     }
 
     fn call(self) {
@@ -119,7 +146,7 @@ pub(super) fn call_entry_point(function: usize, [a, b, c, d]: Arguments) -> c_in
 pub(super) fn start(code: &Interface, arguments: Option<Arguments>) -> Vec<NapiModule> {
     prepare();
     let destructors = code.destructors.iter().copied();
-    (AT_EXIT.lock()).extend(destructors.map(Handler::without_argument));
+    (destructors.map(Handler::without_argument)).for_each(Handler::call_at_exit);
     #[cfg(windows)]
     os::add_callbacks_for_threads(&code.callbacks_for_threads);
     #[cfg(unix)]
@@ -150,16 +177,12 @@ extern "C" fn napi_module_register(module: Option<&NapiModule>) {
 }
 
 extern "C" fn at_exit(function: usize) -> c_int {
-    AT_EXIT.lock().push(Handler::without_argument(function));
+    Handler::without_argument(function).call_at_exit();
     0
 }
 
 extern "C" fn at_exit_of(function: usize, argument: usize, owner: usize) -> c_int {
-    AT_EXIT.lock().push(Handler {
-        function,
-        argument,
-        owner,
-    });
+    Handler::new(function, argument, owner).call_at_exit();
     0
 }
 
@@ -193,7 +216,6 @@ mod os {
     use crate::ffi::ffi_body::Bun__FFI__replaceSignalFunction;
     use bun_core::ffi::zeroed;
     use core::ffi::c_char;
-    use core::sync::atomic::Ordering::Relaxed;
 
     unsafe extern "C" {
         #[cfg_attr(target_os = "macos", link_name = "__stdoutp")]
@@ -202,6 +224,11 @@ mod os {
         #[cfg(target_os = "linux")]
         safe fn bun_remember_inherited_file_descriptors();
         safe fn bun_give_back_file_descriptors();
+        safe fn __cxa_atexit(call: extern "C" fn(usize), argument: usize, owner: usize) -> c_int;
+    }
+
+    pub(super) fn call_at_exit(call: extern "C" fn(usize), argument: usize) {
+        __cxa_atexit(call, argument, 0);
     }
 
     pub(super) fn prepare(at_exit: extern "C" fn()) {
@@ -215,6 +242,22 @@ mod os {
         if !IS_DONE.replace(true) {
             // SAFETY: no parameters.
             unsafe { libc::dlerror() };
+        }
+    }
+
+    /// What `getopt` has seen of a former program.
+    pub(in super::super) fn forget_options() {
+        unsafe extern "C" {
+            static mut optind: c_int;
+            static mut opterr: c_int;
+            #[cfg(target_os = "macos")]
+            static mut optreset: c_int;
+        }
+        // SAFETY: numbers, which no other thread has a use for.
+        unsafe {
+            #[cfg(target_os = "macos")]
+            (optreset = 1);
+            (optind, opterr) = (1, 1);
         }
     }
 
@@ -309,6 +352,26 @@ mod os {
         given.eq(arguments).then(|| last.as_ptr().cast_mut().cast())
     }
 
+    /// The environment and what else the system has put there, for those who look for it from `argv` on.
+    fn behind_arguments() -> Vec<*mut c_char> {
+        let Some(all) = bun_core::util::raw_os_argv() else {
+            return vec![core::ptr::null_mut(); 3];
+        };
+        let first = all.as_ptr_range().end.cast::<*mut c_char>().wrapping_add(1);
+        // SAFETY: two lists follow the arguments. Each ends with null, and on Linux the second one has pairs.
+        unsafe {
+            let end_from = |start: usize, step: usize| {
+                let mut places = (start..).step_by(step);
+                places
+                    .find(|&it| (*first.add(it)).is_null())
+                    .unwrap_or(start)
+                    + step
+            };
+            let len = end_from(end_from(0, 1), 1 + cfg!(target_os = "linux") as usize);
+            core::slice::from_raw_parts(first, len).to_vec()
+        }
+    }
+
     pub(in super::super) fn remember_descriptors() {
         #[cfg(target_os = "linux")]
         bun_remember_inherited_file_descriptors();
@@ -333,7 +396,8 @@ mod os {
                 let behind = next.wrapping_add(it.len() + 1);
                 core::mem::replace(&mut next, behind).cast::<c_char>()
             });
-            let argv: Vec<_> = pointers.chain([core::ptr::null_mut()]).collect();
+            let end = core::iter::once(core::ptr::null_mut());
+            let argv: Vec<_> = pointers.chain(end).chain(behind_arguments()).collect();
             let argv = argv.leak().as_mut_ptr();
             bun_core::asan::ignore_object(argv.cast());
             argv
@@ -431,7 +495,6 @@ mod os {
     use bun_cc_runtime::c_library;
     use bun_sys::windows::kernel32;
     use bun_sys::windows_format::command_line::push_argument;
-    use core::sync::atomic::Ordering::Relaxed;
 
     pub(in super::super) use c_library::exit;
     pub(super) use c_library::{flush_streams, prepare};
@@ -441,9 +504,14 @@ mod os {
         c_library::exit_at_once(status)
     }
 
+    /// The handlers of a library wait until it is unloaded.
+    pub(super) fn call_at_exit(_: extern "C" fn(usize), _: usize) {}
+
     pub(super) fn no_arguments() -> Arguments {
         [0; 4]
     }
+
+    pub(in super::super) fn forget_options() {}
 
     pub(in super::super) fn remember_descriptors() {}
 

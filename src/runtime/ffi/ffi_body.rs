@@ -1014,6 +1014,8 @@ pub(crate) struct Function {
     pub return_type: ABIType,
     pub arg_types: Vec<ABIType>,
     pub threadsafe: bool,
+    /// Of a variadic function.
+    pub named_parameters: Option<usize>,
     // allocator field dropped — global mimalloc
 }
 
@@ -1025,6 +1027,7 @@ impl Default for Function {
             return_type: ABIType::Void,
             arg_types: Vec::new(),
             threadsafe: false,
+            named_parameters: None,
         }
     }
 }
@@ -1080,13 +1083,17 @@ impl Function {
         writer.write_all(target)?;
         writer.write_all(b"(")?;
         let mut first = true;
-        for (i, arg) in self.arg_types.iter().enumerate() {
+        let named = self.named_parameters.unwrap_or(usize::MAX);
+        for (i, arg) in self.arg_types.iter().take(named).enumerate() {
             if !first {
                 writer.write_all(b", ")?;
             }
             first = false;
             arg.typename(writer)?;
             write!(writer, " arg{}", i)?;
+        }
+        if self.named_parameters.is_some() {
+            writer.write_all(if first { b"..." } else { b", ..." })?;
         }
         write!(
             writer,
@@ -1109,32 +1116,12 @@ impl Function {
                         "  napi_env arg{} = (napi_env)&Bun__thisFFIModuleNapiEnv;\n  argsPtr++;\n",
                         i
                     )?;
-                } else if *arg == ABIType::NapiValue {
+                } else {
                     writeln!(
                         writer,
                         "  EncodedJSValue arg{} = {{ .asInt64 = *argsPtr++ }};",
                         i
                     )?;
-                } else if arg.needs_a_cast_in_c() {
-                    if i < self.arg_types.len() - 1 {
-                        writeln!(
-                            writer,
-                            "  EncodedJSValue arg{} = {{ .asInt64 = *argsPtr++ }};",
-                            i
-                        )?;
-                    } else {
-                        write!(
-                            writer,
-                            "  EncodedJSValue arg{};\n  arg{}.asInt64 = *argsPtr;\n",
-                            i, i
-                        )?;
-                    }
-                } else {
-                    if i < self.arg_types.len() - 1 {
-                        writeln!(writer, "  int64_t arg{} = *argsPtr++;", i)?;
-                    } else {
-                        writeln!(writer, "  int64_t arg{} = *argsPtr;", i)?;
-                    }
                 }
             }
         }
@@ -1188,10 +1175,8 @@ impl Function {
             let arg_name = &arg_buf[0..3 + length_buf];
             if arg.arg_conversion_can_throw() {
                 write!(writer, "converted{}", i)?;
-            } else if arg.needs_a_cast_in_c() {
-                write!(writer, "{}", arg.to_c(arg_name))?;
             } else {
-                writer.write_all(arg_name)?;
+                write!(writer, "{}", arg.to_c(arg_name))?;
             }
         }
         writer.write_all(b");\n")?;

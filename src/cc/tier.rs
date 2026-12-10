@@ -80,7 +80,7 @@ const MOST_NODES_THAT_WAIT: u32 = 4_000_000;
 const MOST_NODES_OF_CALLEES: [u32; 5] = [300, 200, 120, 80, 0];
 const MOST_NODES_OF_WORK: u32 = 10_000;
 // Values of a counter.
-const NEVER: u64 = 0x7fff_fff0;
+pub const NEVER: u64 = 0x7fff_fff0;
 const SOON: u64 = 4096 * Tuning::COST_OF_TURN as u64;
 
 /// Places in a function, beside its entry (0) and the numbers of its loops.
@@ -137,6 +137,7 @@ pub(crate) struct State {
     taken: usize,
     handed_in: usize,
     pub(crate) is_optimizing: bool,
+    tuning_of_the_other: Tuning,
     pub(crate) is_ahead_of_first_call: bool,
     has_optimized: bool,
     depths: Depths,
@@ -622,19 +623,26 @@ impl Tu {
             tables: core::mem::take(&mut self.g.link.labels),
         }))
     }
+    pub(crate) fn read_for_the_other_tier(&mut self) {
+        let (tier, tuning) = (&mut self.g.tier, &mut self.g.tuning);
+        tier.is_optimizing = !tier.is_optimizing;
+        core::mem::swap(tuning, &mut tier.tuning_of_the_other);
+    }
     fn read_to_optimize(&mut self, g: u32, place: u32) -> Res<Option<Job>> {
         let _at_work = opt::AtWork::on(opt::Name::of(self.g.link.name(g)));
         let body = self.g.link.syms[g].body;
         let b = self.g.bodies[body];
+        if !b.flags & (FN_ASM | FN_NO_TIER) == 0 {
+            return Ok(None);
+        }
         self.turn_into(b.tu);
-        let kept = core::mem::replace(&mut self.g.tuning, Tuning::WHEN_OPTIMIZING);
-        self.g.tier.is_optimizing = true;
+        self.g.tier.tuning_of_the_other = Tuning::WHEN_OPTIMIZING;
+        self.read_for_the_other_tier();
         let outer = self.begin_late(&b)?;
         let job = self.read_body_to_optimize(g, body, place)?;
         self.g.link.labels.clear();
         self.end_late(outer);
-        self.g.tier.is_optimizing = false;
-        self.g.tuning = kept;
+        self.read_for_the_other_tier();
         self.check_linking()?;
         Ok(job)
     }
@@ -907,6 +915,12 @@ impl Tu {
     pub(crate) fn count_again(&mut self, at: &Interrupted<'_>) {
         let l = &mut self.g.link;
         l.store(l.syms[at.function].slot + 8, SOON);
+    }
+    /// By function.
+    pub(crate) fn addresses_of_counters(&self) -> Vec<u64> {
+        let l = &self.g.link;
+        let all = l.syms.all().iter();
+        all.map(|it| l.base + it.slot as u64 + 8).collect()
     }
     pub(crate) fn heat(&mut self, at: &mut Interrupted<'_>) -> u64 {
         let sym = self.g.link.syms[at.function];

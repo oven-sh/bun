@@ -717,7 +717,7 @@ sss >_mm_@_ss(b,a)
  .rcp14ss:rcp14 .rsqrt14ss:rsqrt14
 ddd >_mm_@_sd(b,a)
  .rcp14sd:rcp14 .rsqrt14sd:rsqrt14
-lp {unsigned x,b,c,d;__asm__("cpuid":"=a"(x),"=b"(b),"=c"(c),"=d"(d):"a"(0));return b==(!__builtin_strcmp(a,"intel")?0x756e6547:!__builtin_strcmp(a,"amd")?0x68747541:0);}
+lp {_Bool __bun_cc_machine_is(void*);return __bun_cc_machine_is(a);}
  __builtin_cpu_is
 ep >__builtin_bswap$n(*($u*)a)
  _loadbe_i# _load_be_u#

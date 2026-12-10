@@ -38,6 +38,7 @@ struct Shape<'a> {
     lanes: u32,
     result: String,
     has_vex: bool,
+    element_of_mmx: &'static str,
 }
 
 /// Where the part of the name lies that tells the type.
@@ -170,7 +171,7 @@ impl Shape<'_> {
             return vector(element_of(kind).0, bytes);
         }
         match it[0] {
-            b'm' => vector("long long", 8),
+            b'm' => vector(self.element_of_mmx, 8),
             b'k' => integer(self.size_of_mask(), true),
             b'e' => self.lane(),
             b'u' => integer(self.size, true),
@@ -373,6 +374,11 @@ pub(super) fn make(
         lanes: 0,
         result: String::new(),
         has_vex: features & AVX != 0,
+        element_of_mmx: if target.is_linux() && builtin.is_none() {
+            "int"
+        } else {
+            "long long"
+        },
     };
     let signature = row.signature.strip_prefix(b"~");
     let converts = signature.is_some();

@@ -160,7 +160,10 @@ fn create_embedded_file(
         contents: with_log.as_deref().unwrap_or(file.contents),
         ..*file
     };
-    let content_hash = ContentHasher::run(file.contents);
+    let content_hash = match file.loader {
+        Loader::C => c::hash_of_asset(context.options(), file.path, file.contents),
+        _ => ContentHasher::run(file.contents),
+    };
     let Some(template) = create_embedded_template(context, file, content_hash) else {
         report_long_path(log, "embedded file", file.path);
         return Err(Failed);

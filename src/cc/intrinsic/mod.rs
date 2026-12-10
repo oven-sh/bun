@@ -436,7 +436,7 @@ impl Tu {
         let f = *self.t(ty);
         let vector = self.params[f.first].ty;
         self.next()?;
-        let mut elements = self.list_of_elements(RP)?;
+        let mut elements = self.list_of_elements(RP, i64::MAX)?;
         if elements.len() as i64 != self.t(vector).len {
             return self.err("wrong number of arguments");
         }

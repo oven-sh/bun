@@ -91,12 +91,27 @@ impl Tu {
         match d.op {
             _ if self.stack_is_exhausted() => None,
             CONST => Some(d.imm()),
-            ADD..=SAR if d.ty == I32 => {
+            EXT | SEXT | ZEXT | TRUNC => {
+                let value = self.value_in(f, statement, d.a, known)?;
+                let n = self.iconst(self.nd(d.a).ty, value);
+                let n = match d.op {
+                    EXT => self.ext(d.x, n),
+                    TRUNC => self.trunc(n),
+                    _ => self.widen(n, d.op == ZEXT),
+                };
+                Some(self.nd(n).imm())
+            }
+            ADD..=SAR if d.ty <= I64 => {
                 let (a, b) = (
                     self.value_in(f, statement, d.a, known)?,
                     self.value_in(f, statement, d.b, known)?,
                 );
-                self.fold(d.op, d.ty, a, b).map(|it| it as i32 as i64)
+                let value = self.fold(d.op, d.ty, a, b)?;
+                Some(if d.ty == I32 {
+                    value as i32 as i64
+                } else {
+                    value
+                })
             }
             VAR if self.ir.vars[d.a].fl & (V_ADDR | V_VOLATILE) == 0 => {
                 let sets = |it: &Node| matches!(it.op, SETVAR | POSTSET) && it.a == d.a;
@@ -123,6 +138,15 @@ impl Tu {
         let d = *self.nd(n);
         each_child!(d, self.ir.extra, |c| self
             .find_constants_in(f, statement, c));
+        if (d.op, d.x) == (ASM, HAS_CODE) && !self.f.template && self.has_holes(d.a) {
+            let mut nodes = Vec::new();
+            each_child!(d, self.ir.extra, |c| {
+                let value = self.value_in(f, statement, c, &mut Known::new());
+                nodes.push(value.map_or(c, |it| self.iconst(self.nd(c).ty, it)));
+            });
+            (self.ir.extra.slice_mut(d.b + 1, d.b + 1 + d.c)).copy_from_slice(&nodes);
+            self.ir.nodes[n].a = self.assemble_what_waits(d.a, &nodes);
+        }
         if d.op != INSN {
             return;
         }

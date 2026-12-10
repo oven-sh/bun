@@ -2,7 +2,7 @@ use crate::abi::*;
 use crate::builtin::LIBC0;
 use crate::decl::*;
 use crate::expr::*;
-use crate::inline::{B_COLD, B_HAS_WAITED, B_INLINE, B_WAITS};
+use crate::inline::{B_COLD, B_HAS_WAITED, B_INLINE, B_REFUSED, B_WAITS};
 use crate::ir::*;
 use crate::lex::*;
 use crate::link::*;
@@ -22,6 +22,7 @@ pub(crate) struct FnState {
     pub(crate) expr_marker: u32,
     pub(crate) expr_calls: bool,
     pub(crate) template: bool,
+    pub(crate) is_always_inlined: bool,
     pub(crate) is_in_body: bool,
     pub(crate) at_statement: bool,
     pub(crate) wants_constant: bool,
@@ -98,6 +99,7 @@ pub(crate) struct Mark {
     expr_scope: u32,
     expr_marker: u32,
     pub(crate) folds: u32,
+    changes_by_asm: u32,
     vars: u32,
     bytes_of_objects: i64,
 }
@@ -254,6 +256,7 @@ impl Tu {
             expr_scope: self.f.expr_scope,
             expr_marker: self.f.expr_marker,
             folds: self.f.folds,
+            changes_by_asm: self.asm.changes(),
             vars: self.ir.vars.n(),
             bytes_of_objects: self.f.bytes_of_objects,
         }
@@ -271,6 +274,7 @@ impl Tu {
         (self.f.scope, self.f.expr_scope, self.f.expr_marker) =
             (m.scope, m.expr_scope, m.expr_marker);
         self.f.folds = m.folds;
+        self.asm.take_back(m.changes_by_asm);
     }
     pub(crate) fn has_effects_since(&self, m: Mark) -> bool {
         let mut since = self.ir.stmts.slice(m.stmts, self.ir.stmts.n()).iter();
@@ -1605,7 +1609,7 @@ impl Tu {
         (self.f.body, self.f.last_static) = (body, 0);
         let ft = *self.t(ty);
         self.end_expr();
-        let head = self.ir.stmts.n();
+        let (head, changes_by_asm) = (self.ir.stmts.n(), self.asm.changes());
         if self.asm.reserved != 0 {
             self.keep_global_registers();
         }
@@ -1829,6 +1833,9 @@ impl Tu {
         }
         if self.f.flags & (FN_NEEDS_CONSTANTS | FN_TOO_DEEP) == FN_NEEDS_CONSTANTS {
             self.find_constants(&fir);
+        }
+        if self.asm.changes() != changes_by_asm && !self.f.template {
+            self.forget_unreachable_asm(changes_by_asm);
         }
         self.user_labels.clear();
         if self.f.flags & FN_LABELADDR != 0 {
@@ -2090,8 +2097,9 @@ impl Tu {
         }
     }
     fn compile(&mut self, g: u32, sym: u32, ty: Ty, body: u32) -> Res {
-        let file = self.file;
+        let (file, changes) = (self.file, self.asm.changes());
         let mut fir = self.function_body(sym, ty, body)?;
+        self.asm.keep_changes(changes);
         if fir.flags & FN_TOO_DEEP != 0 {
             return self.err("an expression in this function is nested too deeply");
         }
@@ -2114,6 +2122,10 @@ impl Tu {
             fir.flags |= FN_NO_TIER;
         }
         self.g.link.syms[fir.func].fl |= G_DEFINED;
+        // The assembly may mean something else when it is read again.
+        if !fir.flags & (FN_ASM | FN_NO_TIER) == 0 && self.syms[sym].fl & SF_ALWAYS_INLINE == 0 {
+            self.g.bodies[body].state |= B_REFUSED;
+        }
         fir.flags |= self.g.link.sets.gathers_code as u32 * FN_NO_TIER;
         fir.flags |= (self.f.features & features::UNOPTIMIZED != 0) as u32 * FN_FRAME;
         #[cfg(debug_assertions)]
@@ -2419,13 +2431,17 @@ impl Tu {
     }
     /// Returns the flags of the function.
     pub(crate) fn check_body(&mut self, body: u32) -> Res<u32> {
+        let flags = self.check_body_in_turn(body)?;
+        self.asm.take_back(0);
+        Ok(flags)
+    }
+    /// What its assembly has changed is yet to be kept or taken back.
+    pub(crate) fn check_body_in_turn(&mut self, body: u32) -> Res<u32> {
         let b = self.g.bodies[body];
         self.turn_into(b.tu);
         let outer = self.begin_late(&b)?;
         self.begin_body(&b);
-        let before = self.asm.begin_trial();
         let f = self.function_body(b.sym, b.ty, body)?;
-        self.asm.end_trial(before);
         self.g.link.labels.clear();
         self.end_late(outer);
         Ok(f.flags)

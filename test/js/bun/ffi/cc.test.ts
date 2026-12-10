@@ -1,4 +1,4 @@
-import { cc, CString, JSCallback, ptr, type FFIFunction, type Library } from "bun:ffi";
+import { cc, CString, JSCallback, linkSymbols, ptr, type FFIFunction, type Library } from "bun:ffi";
 import { afterAll, beforeAll, describe, expect, it } from "bun:test";
 import { promises as fs, readdirSync } from "fs";
 import {
@@ -1083,6 +1083,7 @@ describe("flags", () => {
       '({ volatile char *a = __builtin_alloca(1); int b[64]; __asm__ volatile("" :: "r"(b) : "memory"); int c = 0; for (int i = 0; i < 64; i++) c |= b[i]; c; })',
       0,
     ],
+    [isArm64 ? "-mcpu=cortex-a77" : "-march=rocketlake", isArm64 ? "__ARM_FEATURE_DOTPROD" : "__AVX2__", 1],
     ["-w", "__has_attribute(ms_struct)", isLinux && isArm64 ? 0 : 1],
     ["-std=c11 -Wl,--export-all-symbols -g -O2 -Wall -fPIC -m64 -arch x -o x -lthere-is-none -lm", "9", 9],
   ])("%s", (flags, expression, expected) => {
@@ -1437,6 +1438,50 @@ describe("assembly", () => {
   const returns = (value: string) =>
     `.text\n.globl ${name}\n${name}: ${isArm64 ? `mov w0, #${value}` : `movl $${value}, %eax`}\nret\n`;
   const inC = (text: string) => `asm(".data\\n${name}g: ${text}"); extern signed char fg[];`;
+  const inGroup = (flags: string) =>
+    `.section .text.g,"axG",@progbits,g,comdat\n.weak g\ng: ret\n.section set,${flags}\n.quad g`;
+  const count =
+    "void g(void); extern long __start_set[], __stop_set[]; int f(void) { g(); return __stop_set - __start_set; }";
+  const ofSeveralFiles: [string[], Record<string, string>, number][] = [
+    [["a.s"], { "a.s": ".globl f\nf: movl $7, /* a\nb */ %eax /* c\nd */ ret" }, 7],
+    [["a.c", "a.s"], { "a.c": "int foo(void) { return 2; }", "a.s": "foo: ud2\n.globl f\nf: jmp foo\n.weak foo" }, 2],
+    [["a.c", "a.s", "a.s"], { "a.c": count, "a.s": inGroup('"a?"') }, 1],
+    [["a.c", "a.s", "a.s"], { "a.c": count, "a.s": inGroup('"awoG",@progbits,g,g,comdat') }, 1],
+    [
+      ["a.s", "b.s"],
+      {
+        "a.s": '.section .a,"axG",@progbits,x\n.globl f\nf: jmp g',
+        "b.s": '.section .b,"axG",@progbits,x\n.globl g\ng: movl $3,%eax;ret',
+      },
+      3,
+    ],
+    [
+      ["a.c", "b.c"],
+      {
+        "a.c": String.raw`int abs(int); asm(".set abs,1"); long labs(long); void a(void) { asm(".set labs,1"); }`,
+        "b.c":
+          "int abs(int), (*volatile p)(int) = abs; long labs(long), (*volatile q)(long) = labs; int f(void) { return p(-2) + q(-3); }",
+      },
+      5,
+    ],
+    [
+      ["a.c", "b.c"],
+      {
+        "a.c": "int g(void) { return 1; }",
+        "b.c": String.raw`int g(void); int f(void) { int r, a = g(); asm(".ifdef g\n movl $1,%0\n.else\n movl $2,%0\n.endif" : "=r"(r)); return r + a; }`,
+      },
+      3,
+    ],
+    [
+      ["a.c", "b.c"],
+      {
+        "a.c": String.raw`asm(".globl g, h, i"); void a(int x) { asm("ret\n g: movl $7,%%eax\n ret" :: "r"(x)); }
+          static __attribute__((used)) int h(void) { return 8; } static __attribute__((used)) int i = 9;`,
+        "b.c": "int g(void), h(void); extern int i; int f(void) { return g() + h() + i; }",
+      },
+      24,
+    ],
+  ];
 
   it.each([
     [["a.s"], { "a.s": ".set X, 3\n" + returns("X") }, 3],
@@ -1450,6 +1495,7 @@ describe("assembly", () => {
     ],
     [["a.c"], { "a.c": inC(String.raw`.incbin \"a.bin\"`) + "int f(void) { return fg[1]; }", "a.bin": "\0\b" }, 8],
     [["a.c"], { "a.c": inC(String.raw`.ascii \"\xff\xfe\"`) + "int f(void) { return fg[0] - fg[1]; }" }, 1],
+    ...(isLinux && !isArm64 ? ofSeveralFiles : []),
   ])("%j %j", (names, files, expected) => {
     using dir = tempDir("bun-ffi-cc-assembly", files);
     const { symbols, close } = cc({
@@ -1970,6 +2016,47 @@ it("constructors run ahead of the first call, and close() runs what is due at th
   symbols.f(seen);
   close();
   expect(seen[0]).toBe(123);
+});
+
+it("converts integers as linkSymbols() does", () => {
+  const types = { i8: "signed char", u8: "unsigned char", i16: "short", u16: "unsigned short", i32: "int" };
+  Object.assign(types, { u32: "unsigned", i64_fast: "long long", u64_fast: "unsigned long long", bool: "_Bool" });
+  const all = Object.entries(types);
+  using dir = tempDir("bun-ffi-cc-integers", {
+    "f.c": all.map(([name, type]) => `${type} same_${name}(${type} x) { return x; }`).join("\n"),
+  });
+  const wanted = all.map(([name]) => ["same_" + name, { args: [name], returns: name }] as const);
+  const { symbols, close } = cc({ source: path.join(String(dir), "f.c"), symbols: Object.fromEntries(wanted) });
+  const linked = linkSymbols(Object.fromEntries(wanted.map(([name, it]) => [name, { ...it, ptr: symbols[name].ptr }])));
+  const values = [0, 1, -1, ...new Float64Array([0, 5, 200, -3, 1.5]), -0, 2 ** 31 - 1, 2 ** 31, 3e9, 2 ** 32, 2 ** 53];
+  values.push(-(2 ** 31), -(2 ** 31) - 1, NaN, Infinity, 5n, -1n, true, false, null, undefined, "1", Symbol.iterator);
+  const results = from =>
+    wanted.map(([name]) =>
+      values.map(value => {
+        try {
+          return from[name](value);
+        } catch (error) {
+          return error.name;
+        }
+      }),
+    );
+  expect(results(symbols)).toEqual(results(linked.symbols));
+  expect([symbols.same_u32(3e9), symbols.same_u32(2 ** 31), symbols.same_bool(1)]).toEqual([3e9, 2 ** 31, true]);
+  expect(() => symbols.same_i32({})).toThrow(TypeError);
+  close();
+});
+
+it("calls a function with a variable number of arguments as such", () => {
+  using dir = tempDir("bun-ffi-cc-variadic", {
+    "f.c": `#include <stdarg.h>
+      int f(int n, ...) { va_list l; va_start(l, n); int x = va_arg(l, double); x += va_arg(l, int); va_end(l); return x; }`,
+  });
+  const { symbols, close } = cc({
+    source: path.join(String(dir), "f.c"),
+    symbols: { f: { args: ["int", "f64", "int"], returns: "int" } },
+  });
+  expect([symbols.f(1, 6.5, 1), symbols.f(256, 6.5, 2)]).toEqual([7, 8]);
+  close();
 });
 
 describe("double <-> JSValue conversions", () => {

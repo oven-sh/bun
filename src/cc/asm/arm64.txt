@@ -70,6 +70,8 @@ src/cc/asm/arm64.rs says what the letters mean. Of the forms that fit, the first
  rev32:dac00800 rev:dac00c00 rev64:dac00c00
 = Xd Wn
  sxtw:93407c00 uxtw:d3407c00 uxtb:53001c00 uxth:53003c00
+= Xd Xn
+ sxtw:93407c00 sxtb:93401c00 sxth:93403c00 uxtw:d3407c00
 = Rd Wn N
  sxtb:13001c00 sxth:13003c00
 = Rd Rn #s10:8
@@ -284,7 +286,7 @@ src/cc/asm/arm64.rs says what the letters mean. Of the forms that fit, the first
  ext:6e000000
 = Vd.8b Vn.8b Vm.8b #11:3
  ext:2e000000
-= Vd.T Vnm.T -b
+= Vd.T Vnm.T -bhsd
  mov:0ea01c00
 = Vd.T Vn.T[5] 5bhsd
  dup:0e000400
@@ -643,3 +645,5 @@ src/cc/asm/arm64.rs says what the letters mean. Of the forms that fit, the first
  $pmceid1_el0:5ce7 $pmccntr_el0:5ce8 $pmxevtyper_el0:5ce9 $pmxevcntr_el0:5cea $pmuserenr_el0:5cf0 $pmovsset_el0:5cf3 $tpidr_el0:5e82
  $tpidrro_el0:5e83 $tpidr2_el0:5e85 $scxtnum_el0:5e87 $cntfrq_el0:5f00 $cntpct_el0:5f01 $cntvct_el0:5f02 $cntpctss_el0:5f05 $cntvctss_el0:5f06
  $cntp_tval_el0:5f10 $cntp_ctl_el0:5f11 $cntp_cval_el0:5f12 $cntv_tval_el0:5f18 $cntv_ctl_el0:5f19 $cntv_cval_el0:5f1a $pmccfiltr_el0:5f7f
+ $mdccsr_el0:1808 $dbgdtr_el0:1820 $pmicntr_el0:5ca0 $pmzr_el0:5cec $por_el0:5d14 $amcr_el0:5e90 $amcfgr_el0:5e91 $amcgcr_el0:5e92
+ $amuserenr_el0:5e93 $amcntenclr0_el0:5e94 $amcntenset0_el0:5e95 $amcg1idr_el0:5e96 $amcntenclr1_el0:5e98 $amcntenset1_el0:5e99

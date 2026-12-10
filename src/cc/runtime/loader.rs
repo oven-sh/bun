@@ -2,6 +2,7 @@
 use crate::support::Lookup;
 use core::cell::Cell;
 use core::ffi::{CStr, c_char, c_int, c_void};
+use core::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 
 /// Around a text that has been given back to the loader, as the name of a symbol that it does not find.
 const MARK: &CStr = c"\"\"\"";
@@ -108,17 +109,82 @@ pub(crate) fn with_version(latest: u64, _: &[u8], _: &[u8]) -> u64 {
     latest
 }
 
+const KNOWN_TO_HOST: [&CStr; 8] = [
+    c"__cxa_atexit",
+    c"at_quick_exit",
+    c"atexit",
+    c"pthread_sigmask",
+    c"quick_exit",
+    c"sigaction",
+    c"signal",
+    c"sigprocmask",
+];
+static OF_HOST: [AtomicUsize; KNOWN_TO_HOST.len()] = [const { AtomicUsize::new(0) }; _];
+
+fn of_host(name: &CStr) -> Option<*const c_void> {
+    let at = KNOWN_TO_HOST.iter().position(|&it| it == name)?;
+    Some(OF_HOST[at].load(Relaxed) as *const c_void).filter(|it| !it.is_null())
+}
+
+fn stand_in_for(name: &CStr, symbol: Lookup<'_>) -> Option<*const c_void> {
+    let symbol = |it: &CStr| of_host(it).unwrap_or_else(|| symbol(it));
+    match crate::os::replacement_of(&symbol, name.to_bytes()) {
+        own if own.is_null() => of_host(name),
+        own => Some(own.cast()),
+    }
+}
+
+/// Of what has been found in a certain library or version.
+fn in_place_of(found: *const c_void, name: &CStr) -> *const c_void {
+    if found.is_null() {
+        return found;
+    }
+    let _kept = ErrorKept::begin();
+    let usual = |it: &CStr| match of_system(it) {
+        none if none.is_null() && it == name => found,
+        usual => usual,
+    };
+    let own = stand_in_for(name, &usual);
+    own.filter(|_| usual(name) == found).unwrap_or(found)
+}
+
 /// The loader knows neither the program nor its symbols, so that all others come next.
 unsafe extern "C" fn dlsym(library: *mut c_void, name: *const c_char) -> *const c_void {
-    if ![libc::RTLD_DEFAULT, libc::RTLD_NEXT].contains(&library) {
-        // SAFETY: passed on from the caller.
-        return unsafe { libc::dlsym(library, name) };
+    // SAFETY: passed on from the caller.
+    let (found, name) = unsafe {
+        let is_certain = ![libc::RTLD_DEFAULT, libc::RTLD_NEXT].contains(&library);
+        let found = is_certain.then(|| libc::dlsym(library, name));
+        (found, CStr::from_ptr(name))
+    };
+    match found {
+        Some(found) => in_place_of(found, name),
+        None => stand_in_for(name, &of_system).unwrap_or_else(|| of_system(name)),
     }
-    // SAFETY: as above.
-    let name = unsafe { CStr::from_ptr(name) };
-    match crate::os::replacement_of(&of_system, name.to_bytes()) {
-        own if own.is_null() => of_system(name),
-        own => own.cast(),
+}
+
+#[cfg(target_env = "gnu")]
+unsafe extern "C" fn dlvsym(
+    library: *mut c_void,
+    name: *const c_char,
+    version: *const c_char,
+) -> *const c_void {
+    let is_next = library == libc::RTLD_NEXT;
+    let library = if is_next { libc::RTLD_DEFAULT } else { library };
+    // SAFETY: passed on from the caller.
+    unsafe { in_place_of(libc::dlvsym(library, name, version), CStr::from_ptr(name)) }
+}
+
+/// The program counts as a part of the executable.
+unsafe extern "C" fn dladdr(address: *const c_void, info: *mut libc::Dl_info) -> c_int {
+    // SAFETY: passed on from the caller.
+    unsafe {
+        let result = libc::dladdr(address, info);
+        if result != 0 || !crate::known::belongs_to_program(address.addr()) {
+            return result;
+        }
+        let result = libc::dladdr(dladdr as *const c_void, info);
+        ((*info).dli_sname, (*info).dli_saddr) = (core::ptr::null(), core::ptr::null_mut());
+        result
     }
 }
 
@@ -224,10 +290,21 @@ mod headers {
 
 pub(crate) fn replacement_of(symbol: Lookup<'_>, name: &[u8]) -> *const () {
     let (original, replacement) = match name {
+        b"dladdr" => (c"dladdr", dladdr as *const ()),
+        #[cfg(target_env = "gnu")]
+        b"dlvsym" => (c"dlvsym", dlvsym as *const ()),
         b"dlclose" => (c"dlclose", dlclose as *const ()),
         b"dlerror" => (c"dlerror", dlerror as *const ()),
         b"dlopen" => (c"dlopen", dlopen as *const ()),
-        b"dlsym" => (c"dlsym", dlsym as *const ()),
+        b"dlsym" => {
+            // What only builds has none of its own.
+            if of_host(c"quick_exit").is_none() && symbol(c"quick_exit") != of_system(c"quick_exit")
+            {
+                (OF_HOST.iter().zip(KNOWN_TO_HOST))
+                    .for_each(|(kept, name)| kept.store(symbol(name) as usize, Relaxed));
+            }
+            (c"dlsym", dlsym as *const ())
+        }
         #[cfg(target_os = "linux")]
         b"dl_iterate_phdr" => return headers::dl_iterate_phdr as *const (),
         _ => return core::ptr::null(),

@@ -1,5 +1,5 @@
 use crate::known::{Found, Known};
-use crate::os::{Region, Undisturbed};
+use crate::os::{Region, Undisturbed, has_limit_on_memory};
 use crate::segments::Segments;
 use crate::stack::{
     enter, enter_from_aside, enter_unless_occupied, no_address_space, this_process, work_aside,
@@ -14,8 +14,8 @@ use bun_cc::{
 use bun_threading::Guarded;
 use core::ffi::{CStr, c_void};
 use core::ops::Range;
-use core::sync::atomic::{AtomicU32, Ordering::Relaxed};
-use std::sync::{Arc, Weak};
+use core::sync::atomic::{AtomicU32, AtomicU64, Ordering::Relaxed};
+use std::sync::{Arc, OnceLock, Weak};
 
 pub trait System: Send + Sync {
     /// False if there is no such file.
@@ -113,6 +113,8 @@ struct Context {
     optimizes_meanwhile: bool,
     /// The process in which a thread is at work, or zero.
     at_work_in: AtomicU32,
+    /// There once the compiler has retired.
+    counters: OnceLock<Vec<u64>>,
 }
 
 impl Context {
@@ -155,6 +157,9 @@ impl Context {
 
     /// False if there is no more to do.
     fn work(&self) -> bool {
+        if self.counters.get().is_some() {
+            return false;
+        }
         if let Some(mut work) = self.enter_from_aside(Compiler::take_work) {
             work.run();
             self.enter_from_aside(|it, stack_limit| it.hand_in(work, stack_limit));
@@ -174,15 +179,24 @@ extern "C" fn compile_for_first_call(context: &Context, function: u32) -> u64 {
 
 extern "C" fn compile_what_is_hot(context: &Context, saved: &mut cpu::Saved) -> u64 {
     let mut at = saved.interrupted();
+    if let Some(&counter) = (context.counters.get()).and_then(|it| it.get(at.function as usize)) {
+        // SAFETY: the aligned word in which the function counts.
+        unsafe { AtomicU64::from_ptr(counter as *mut u64) }.store(bun_cc::NEVER, Relaxed);
+        return 0;
+    }
     let result = enter_unless_occupied(|stack_limit| {
         context.with_compiler(|it| {
+            // The program may take what is left at any time.
+            let is_limited = has_limit_on_memory();
             #[cfg(unix)]
-            if !ahead::may_allocate() {
+            if !ahead::may_allocate() || (is_limited && !crate::os::has_memory_for_optimizer()) {
                 it.count_again(&at);
                 return Ok(0);
             }
             let code = it.counter_ran_out(&mut at);
-            if !it.has_work() || (context.optimizes_meanwhile && context.set_to_work()) {
+            if !it.has_work()
+                || (context.optimizes_meanwhile && !is_limited && context.set_to_work())
+            {
                 return Ok(code);
             }
             while it.has_work() {
@@ -201,34 +215,39 @@ extern "C" fn compile_what_is_hot(context: &Context, saved: &mut cpu::Saved) -> 
 #[cfg(unix)]
 pub(crate) mod ahead {
     use super::*;
-    use crate::stack::enter_if_that_is_safe;
+    use crate::stack::{enter_if_that_is_safe, wait_for_step_aside};
+    use bun_cc::{UNCHANGING, VARIABLES};
+    use core::ffi::c_int;
     use core::sync::atomic::{AtomicBool, AtomicUsize};
 
     type Failure = Option<(Arc<Context>, Diagnostic)>;
 
     /// For those who are in the compiler.
-    static PROGRAMS: Guarded<Vec<Weak<Context>>> = Guarded::new(Vec::new());
+    static PROGRAMS: Guarded<Vec<(Weak<Context>, usize)>> = Guarded::new(Vec::new());
     static HAS_PROGRAMS: AtomicBool = AtomicBool::new(false);
+    static HAVE_RETIRED: AtomicBool = AtomicBool::new(true);
     static NEEDS_ALL: AtomicBool = AtomicBool::new(false);
     static HAS_THREADS: AtomicBool = AtomicBool::new(true);
     static HANDLERS_SEEN_TO: [AtomicUsize; 64] = [const { AtomicUsize::new(0) }; 64];
 
     pub fn note_that_there_is_one_thread() {
         HAS_THREADS.store(false, Relaxed);
+        crate::pthreads::count_main_thread();
     }
 
-    pub(super) fn note(program: &Arc<Context>) {
+    pub(super) fn note(program: &Arc<Context>, base: usize) {
         let mut all = PROGRAMS.lock();
-        all.retain(|it| it.strong_count() != 0);
-        all.push(Arc::downgrade(program));
+        all.retain(|it| it.0.strong_count() != 0);
+        all.push((Arc::downgrade(program), base));
         HAS_PROGRAMS.store(true, Relaxed);
+        HAVE_RETIRED.store(false, Relaxed);
         HANDLERS_SEEN_TO.iter().for_each(|it| it.store(0, Relaxed));
     }
 
     fn compile(handler: Option<usize>, stack_limit: usize) -> Failure {
-        let mut all = PROGRAMS.lock();
+        let all = PROGRAMS.lock();
         let each = |step: &dyn Fn(&mut Compiler) -> Result<(), Diagnostic>| {
-            let mut living = all.iter().filter_map(Weak::upgrade);
+            let mut living = all.iter().filter_map(|it| it.0.upgrade());
             living.find_map(|it| it.with_compiler(step).err().map(|error| (it, error)))
         };
         let failure = handler.and_then(|at| {
@@ -241,13 +260,47 @@ pub(crate) mod ahead {
             return failure;
         }
         let failure = each(&|it| it.compile_what_is_left(stack_limit));
-        all.clear();
         HAS_PROGRAMS.store(false, Relaxed);
         failure
     }
 
+    /// From now on they get along without the compiler. `is_meant` takes the start of a program.
+    fn retire(is_meant: &dyn Fn(usize) -> bool) {
+        let retire = |stack_limit| {
+            let mut all = PROGRAMS.lock();
+            let meant: Vec<_> = all.extract_if(.., |it| is_meant(it.1)).collect();
+            HAVE_RETIRED.store(all.is_empty(), Relaxed);
+            meant.iter().find_map(|(program, base)| {
+                let program = program.upgrade()?;
+                let counters = program.with_compiler(|it| {
+                    (it.compile_what_is_left(stack_limit)).map(|()| it.addresses_of_counters())
+                });
+                crate::known::note_retirement(*base);
+                match counters {
+                    Ok(counters) => program.counters.set(counters).err().and(None),
+                    Err(error) => Some((program, error)),
+                }
+            })
+        };
+        if let Some(Some((program, error))) = enter_if_that_is_safe(&retire) {
+            program.system.fail(&error);
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn of_retirement() {
+        crate::stack::stop_working_aside();
+        if !HAVE_RETIRED.load(Relaxed) {
+            retire(&|_| true);
+        }
+    }
+
+    pub(crate) fn have_retired() -> bool {
+        HAVE_RETIRED.load(Relaxed) && !works_aside()
+    }
+
     fn enter_for(handler: Option<usize>) {
-        if !HAS_PROGRAMS.load(Relaxed) {
+        if !HAS_PROGRAMS.load(Relaxed) || HAVE_RETIRED.load(Relaxed) {
             return;
         }
         match enter_if_that_is_safe(&|stack_limit| compile(handler, stack_limit)) {
@@ -255,6 +308,25 @@ pub(crate) mod ahead {
             Some(None) => {}
             None => NEEDS_ALL.store(true, Relaxed),
         }
+    }
+
+    /// False if the memory is to stay as it is.
+    pub(crate) fn of_protection(addresses: &Range<usize>, protection: c_int) -> bool {
+        let Some(base) = crate::known::growing_program_in(addresses) else {
+            return true;
+        };
+        let holds_all = |it: &Range<usize>| {
+            base + it.start <= addresses.start && addresses.end <= base + it.end
+        };
+        if addresses.is_empty() || VARIABLES.iter().any(holds_all) {
+            return true;
+        }
+        if holds_all(&UNCHANGING) && protection & !libc::PROT_WRITE == libc::PROT_READ {
+            return false;
+        }
+        retire(&|it| it == base);
+        wait_for_step_aside();
+        true
     }
 
     pub(crate) fn of_handler(handler: usize) {
@@ -338,6 +410,7 @@ impl Program {
             itself: Weak::clone(itself),
             optimizes_meanwhile,
             at_work_in: AtomicU32::new(0),
+            counters: OnceLock::new(),
         });
         let (mut machine, mut base) = (None, 0);
         if let Purpose::Run = purpose {
@@ -373,7 +446,7 @@ impl Program {
             *context.compiler.lock() = Some(compiler);
             #[cfg(unix)]
             if runs {
-                ahead::note(&context);
+                ahead::note(&context, base);
             }
             Ok(interface)
         })?;

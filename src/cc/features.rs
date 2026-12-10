@@ -157,6 +157,41 @@ const PROCESSORS_OF_X64: &[&str] = &[
     "znver3 znver2 pku vaes vpclmulqdq",
     "znver4 znver3 icelake-server avx512bf16",
     "znver5 znver4 avx512vp2intersect avxvnni",
+    "nocona sse3 cx16",
+    "penryn core2 sse4.1",
+    "bonnell core2 movbe",
+    "atom bonnell",
+    "silvermont westmere movbe prfchw rdrnd",
+    "slm silvermont",
+    "goldmont silvermont aes clflushopt fsgsbase rdseed sha xsavec xsaveopt xsaves",
+    "goldmont-plus goldmont rdpid",
+    "tremont goldmont-plus clwb gfni",
+    "knl broadwell avx512cd",
+    "knm knl avx512vpopcntdq",
+    "cooperlake cascadelake avx512bf16",
+    "rocketlake icelake-client",
+    "raptorlake alderlake",
+    "meteorlake alderlake",
+    "gracemont alderlake",
+    "arrowlake alderlake avxifma",
+    "arrowlake-s arrowlake",
+    "lunarlake arrowlake",
+    "pantherlake arrowlake",
+    "sierraforest arrowlake",
+    "grandridge arrowlake",
+    "clearwaterforest arrowlake",
+    "emeraldrapids sapphirerapids",
+    "graniterapids sapphirerapids",
+    "graniterapids-d sapphirerapids",
+    "diamondrapids sapphirerapids avxifma",
+    "amdfam10 abm cx16 prfchw sahf sse4a",
+    "barcelona amdfam10",
+    "btver1 amdfam10 ssse3 xsave",
+    "btver2 btver1 aes bmi f16c movbe pclmul xsaveopt",
+    "bdver1 amdfam10 aes pclmul xop",
+    "bdver2 bdver1 bmi f16c fma tbm",
+    "bdver3 bdver2 fsgsbase xsaveopt",
+    "bdver4 bdver3 avx2 bmi2 movbe rdrnd",
 ];
 /// The macros have capitals, and lack `__ARM_FEATURE_`.
 const OF_ARM64: &[&str] = &[
@@ -196,6 +231,49 @@ const PROCESSORS_OF_ARM64: &[&str] = &[
     "apple-m2 apple-m1 bf16 i8mm",
     "apple-m3 apple-m2",
     "apple-m4 apple-m3",
+    "armv8.7-a armv8.6-a",
+    "armv8.8-a armv8.6-a",
+    "armv8.9-a armv8.6-a",
+    "armv9.1-a armv9-a armv8.6-a",
+    "armv9.2-a armv9.1-a",
+    "armv9.3-a armv9.1-a",
+    "armv9.4-a armv9.1-a",
+    "armv9.5-a armv9.1-a",
+    "cortex-a35 crc",
+    "cortex-a57 crc",
+    "cortex-a73 crc",
+    "cortex-a55 cortex-a76",
+    "cortex-a75 cortex-a76",
+    "cortex-a77 cortex-a76",
+    "cortex-a78 cortex-a76",
+    "cortex-x1 cortex-a76",
+    "neoverse-e1 cortex-a76",
+    "neoverse-n2 armv9.1-a fp16fml",
+    "neoverse-n3 neoverse-n2",
+    "neoverse-v2 neoverse-n2",
+    "neoverse-v3 neoverse-n2",
+    "neoverse-512tvb neoverse-v1",
+    "cortex-a510 neoverse-n2",
+    "cortex-a520 neoverse-n2",
+    "cortex-a710 neoverse-n2",
+    "cortex-a715 neoverse-n2",
+    "cortex-a720 neoverse-n2",
+    "cortex-x2 neoverse-n2",
+    "cortex-x3 neoverse-n2",
+    "cortex-x4 neoverse-n2",
+    "cobalt-100 neoverse-n2",
+    "grace neoverse-n2 crypto sha3 sm4",
+    "ampere1 armv8.6-a crypto fp16 sha3",
+    "ampere1a ampere1 sm4",
+    "oryon-1 ampere1a crypto",
+    "a64fx armv8.2-a fp16",
+    "tsv110 armv8.2-a crypto fp16",
+    "thunderx2t99 armv8.1-a crypto",
+    "apple-a14 apple-m1",
+    "apple-a15 apple-m2",
+    "apple-a16 apple-m2",
+    "apple-a17 apple-m2",
+    "apple-a18 apple-m2",
 ];
 
 fn words(text: &[u8]) -> impl Iterator<Item = &[u8]> {
@@ -227,6 +305,7 @@ fn changed_by(list: &[u8], mut features: Features, arch: Arch, is_in_text: bool)
     let mut is_tuning = false;
     for word in words(list) {
         let without = (word.strip_prefix(b"no-")).or_else(|| word.strip_prefix(b"no"));
+        let without = without.filter(|_| word != b"nocona");
         if core::mem::replace(&mut is_tuning, word == b"tune") {
             continue;
         }
@@ -336,6 +415,76 @@ pub(crate) fn of_this_machine() -> Features {
 pub extern "C" fn this_machine_has(low: u64, high: u64) -> bool {
     static ALL: OnceLock<Features> = OnceLock::new();
     ((high as Features) << 64 | low as Features) & !*ALL.get_or_init(of_this_machine) == 0
+}
+
+/// For `__builtin_cpu_is`.
+#[cfg(target_arch = "x86_64")]
+pub fn this_machine_is(name: &[u8]) -> bool {
+    let [[_, maker, ..], [version, ..]] = [0, 1].map(bun_highway::cpuid);
+    let family = (version >> 8 & 15) + (version >> 20 & 255);
+    let has = |feature: &str| named(feature.as_bytes(), Arch::X64) & !of_this_machine() == 0;
+    let of_intel = match (family, version >> 4 & 15 | version >> 12 & 0xf0) {
+        (6, 0x0f | 0x17 | 0x1d) => "core2",
+        (6, 0x1c | 0x26) => "atom bonnell",
+        (6, 0x37 | 0x4a | 0x4c | 0x4d | 0x5a | 0x5d) => "slm silvermont",
+        (6, 0x5c | 0x5f) => "goldmont",
+        (6, 0x7a) => "goldmont-plus",
+        (6, 0x86 | 0x8a | 0x96 | 0x9c) => "tremont",
+        (6, 0x57) => "knl",
+        (6, 0x85) => "knm",
+        (6, 0xaf) => "sierraforest",
+        (6, 0xb6) => "grandridge",
+        (6, 0xdd) => "clearwaterforest",
+        (6, 0x1a | 0x1e | 0x1f | 0x2e) => "corei7 nehalem",
+        (6, 0x25 | 0x2c | 0x2f) => "corei7 westmere",
+        (6, 0x2a | 0x2d) => "corei7 sandybridge",
+        (6, 0x3a | 0x3e) => "corei7 ivybridge",
+        (6, 0x3c | 0x3f | 0x45 | 0x46) => "corei7 haswell",
+        (6, 0x3d | 0x47 | 0x4f | 0x56) => "corei7 broadwell",
+        (6, 0x4e | 0x5e | 0x8e | 0x9e | 0xa5 | 0xa6) => "corei7 skylake",
+        (6, 0x55) if has("avx512bf16") => "corei7 cooperlake",
+        (6, 0x55) if has("avx512vnni") => "corei7 cascadelake",
+        (6, 0x55) => "corei7 skylake-avx512",
+        (6, 0x66) => "corei7 cannonlake",
+        (6, 0x6a | 0x6c) => "corei7 icelake-server",
+        (6, 0x7d | 0x7e | 0x9d) => "corei7 icelake-client",
+        (6, 0x8c | 0x8d) => "corei7 tigerlake",
+        (6, 0xa7) => "corei7 rocketlake",
+        (6, 0x8f | 0xcf) => "corei7 sapphirerapids emeraldrapids",
+        (6, 0x97 | 0x9a | 0xaa | 0xac | 0xb7 | 0xba | 0xbe | 0xbf) => {
+            "corei7 alderlake raptorlake meteorlake gracemont"
+        }
+        (6, 0xad) => "corei7 graniterapids",
+        (6, 0xae) => "corei7 graniterapids-d",
+        (6, 0xb5 | 0xc5) => "corei7 arrowlake",
+        (6, 0xbd | 0xc6) => "corei7 arrowlake-s lunarlake",
+        (6, 0xcc) => "corei7 pantherlake",
+        _ => "",
+    };
+    let of_amd = match (family, version >> 4 & 15 | version >> 12 & 0xf0) {
+        (0x10, 2) => "amdfam10h barcelona",
+        (0x10, 4) => "amdfam10h shanghai",
+        (0x10, 8) => "amdfam10h istanbul",
+        (0x10, _) => "amdfam10h",
+        (0x14, _) => "btver1",
+        (0x15, 2 | 0x10..0x30) => "amdfam15h bdver2",
+        (0x15, ..0x10) => "amdfam15h bdver1",
+        (0x15, ..0x50) => "amdfam15h bdver3",
+        (0x15, _) => "amdfam15h bdver4",
+        (0x16, _) => "btver2",
+        (0x17, ..0x30) => "amdfam17h znver1",
+        (0x17, _) => "amdfam17h znver2",
+        (0x19, 0x10..0x20 | 0x60..0xb0) => "amdfam19h znver4",
+        (0x19, _) => "amdfam19h znver3",
+        (0x1a, _) => "amdfam1ah znver5",
+        _ => "",
+    };
+    let names = match &maker.to_le_bytes() {
+        b"Genu" => ["intel", of_intel],
+        b"Auth" => ["amd", of_amd],
+        _ => return false,
+    };
+    (names.iter()).any(|it| words(it.as_bytes()).any(|it| it == name))
 }
 
 pub fn this_machine_has_avx2() -> bool {

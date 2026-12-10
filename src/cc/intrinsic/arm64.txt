@@ -277,9 +277,9 @@ GG =r @ %0,%1
  .rintn:frintn .rint32x:frint32x .rint32z:frint32z .rint64x:frint64x .rint64z:frint64z
 lp {int r;__asm__ volatile("mrs %0,@\ncset %w1,eq":"=r"(*(unsigned long long*)a),"=r"(r)::"cc");return r;}
  .rndr:s3_3_c2_c4_0 .rndrrs:s3_3_c2_c4_1
-Q =v mrs %x0,@
+Q {unsigned long long r;__asm__ volatile("mrs %0,@":"=r"(r));return r;}
  .get_fpcr64:fpcr .get_fpsr64:fpsr
-L =v mrs %x0,@
+L {unsigned long long r;__asm__ volatile("mrs %0,@":"=r"(r));return r;}
  .get_fpcr:fpcr .get_fpsr:fpsr
-_Q _rv msr @,%x1
+_Q {__asm__ volatile("msr @,%0"::"r"(a):"memory");}
  .set_fpcr64:fpcr .set_fpsr64:fpsr .set_fpcr:fpcr .set_fpsr:fpsr

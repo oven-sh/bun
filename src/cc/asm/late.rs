@@ -1,6 +1,6 @@
 //! `asm` for the optimizing code generator, which chooses the registers.
 use super::constraint::*;
-use super::statement::{Form, Lowering, Parsed, Use};
+use super::statement::{Form, Lowering, Parsed, Use, has_any};
 use crate::expr::*;
 use crate::ir::*;
 use crate::target::Arch;
@@ -52,15 +52,13 @@ impl Tu {
     fn suits_the_optimizer(&self, text: &[u8], tells_of_registers: bool) -> bool {
         self.f.flags & FN_NAKED == 0
             && self.asm.reads_as_it_is(text)
-            && ![&b".align"[..], b".balign", b".p2align"]
-                .iter()
-                .any(|it| bun_highway::memmem(text, it).is_some())
+            && !has_any(text, &[b".align", b".balign", b".p2align", b".prefalign"])
             && !takes_liberties(text, tells_of_registers, self.g.options.target.arch)
     }
 
     /// What has no operands.
     pub(super) fn plain_text_late(&mut self, text: &[u8]) -> u32 {
-        if !self.suits_the_optimizer(text, false) {
+        if self.asm.number_in_use.take().is_some() || !self.suits_the_optimizer(text, false) {
             self.f.flags |= FN_NO_TIER;
             return 0;
         }
@@ -114,9 +112,9 @@ impl Tu {
                 same_as[i] = Some(output);
             } else if allowed[i].takes_nothing_but_constants() {
                 how[i] = H_ANY | H_NUMBER;
-                values[i] = self.value_or_initializer(it.operands[i].e)?.n;
+                values[i] = self.constant_to_be(it.operands[i].e, &allowed[i])?;
             }
-            if values[i] != 0 && matches!(self.nd(values[i]).op, GADDR | LABELADDR) {
+            if values[i] != 0 && matches!(self.nd(values[i]).op, GADDR | LABELADDR | FCONST) {
                 return Ok(false);
             }
         }
@@ -216,6 +214,9 @@ impl Tu {
             forms[i] = output.map_or_else(|| forms[i].clone(), Form::SameAs);
         }
         let mut text = self.text_with_operands(&it, &forms, &[])?;
+        if self.asm.number_in_use.take().is_some() {
+            return Ok(false);
+        }
         for (number, &i) in results.iter().enumerate() {
             let Some(condition) = allowed[i].condition.map(lossy) else {
                 continue;

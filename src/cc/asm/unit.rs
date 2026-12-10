@@ -1,7 +1,6 @@
 //! Assembly outside of functions, and how it finds what C declares.
 use super::constraint::Set;
-use super::macros::Macro;
-use super::{Assembler, Shared, Within};
+use super::{Assembler, Former, Known, Shared, Within};
 use crate::decl::{A_NAKED, Attr, SECTION_OF_RESOLVERS};
 use crate::lex::*;
 use crate::object::{Assembled, Binding, Contents, OwnSymbol, Place};
@@ -22,28 +21,45 @@ pub(crate) struct State {
     declared_naked: Vec<u32>,
     /// Names that may yet be declared `static`, and their symbols.
     undeclared: Vec<(Vec<u8>, u32)>,
+    /// That of `%=` in the statement at hand, if it is more than a part of a label.
+    pub(super) number_in_use: Option<u32>,
 }
 
-pub(crate) struct Defined(Vec<Macro>, Vec<(Vec<u8>, i64)>);
+/// What a statement has to do with the assembly around it.
+#[derive(Default)]
+pub(super) struct Context {
+    pub(super) matters: bool,
+    pub(super) is_touched: bool,
+    pub(super) defines_once: bool,
+}
 
 impl State {
     /// Whether it means the same whatever has been read ahead of it, if it means anything.
     pub(super) fn reads_as_it_is(&self, text: &[u8]) -> bool {
-        let it = &self.shared;
-        !(it.alternate_macros || it.x64.is_intel || it.arm64.has_aliases())
-            && (it.macros.iter()).all(|it| bun_highway::memmem(text, it.name()).is_none())
+        let (it, text) = (&self.shared, text.to_ascii_lowercase());
+        let has = |word: &[u8]| bun_highway::memmem(&text, word).is_some();
+        !(it.alternate_macros || it.x64.is_intel)
+            && ![&b".ifdef"[..], b".ifndef", b".ifnotdef"]
+                .into_iter()
+                .any(has)
+            && !(it.macros.keys()).any(|it| has(&it.to_ascii_lowercase()))
     }
 
-    pub(super) fn traces(&self) -> [usize; 2] {
-        [self.shared.macros.len(), self.shared.numbers.len()]
+    /// For the two below.
+    #[inline(always)]
+    pub(crate) fn changes(&self) -> u32 {
+        self.shared.formers.len() as u32
     }
 
-    pub(crate) fn begin_trial(&mut self) -> Defined {
-        Defined(self.shared.macros.clone(), self.shared.numbers.clone())
+    #[inline(always)]
+    pub(crate) fn take_back(&mut self, from: u32) {
+        if from < self.changes() {
+            self.shared.take_back(from as usize);
+        }
     }
 
-    pub(crate) fn end_trial(&mut self, before: Defined) {
-        Defined(self.shared.macros, self.shared.numbers) = before;
+    pub(crate) fn keep_changes(&mut self, from: u32) {
+        self.shared.formers.truncate(from as usize);
     }
 
     /// A definition need not repeat it.
@@ -154,6 +170,16 @@ impl Tu {
                         self.weaken_symbol(s);
                     }
                 }
+                (Place::Absolute(_), _) if symbol.binding == Binding::Local => {
+                    let g = self.g.link.symbol_of_unit(&symbol.name, self.index);
+                    let it_is = self.g.link.syms[g];
+                    if within == Within::Unit || (it_is.is_used && !it_is.is_number) {
+                        it.known_as.push((i, g));
+                    }
+                    if let (Some(s), Within::Unit) = (declared, within) {
+                        it.known_as.push((i, self.keep_to_unit(self.syms[s].ident)));
+                    }
+                }
                 (Place::Absolute(_), Some(s)) => it.known_as.push((i, self.gsym_of(s))),
                 (Place::In { section, .. }, Some(s)) => {
                     let (g, ty) = (self.gsym_of(s), self.syms[s].ty);
@@ -168,6 +194,20 @@ impl Tu {
                 }
                 _ => {}
             }
+        }
+    }
+
+    /// What C or a statement keeps to this unit.
+    fn make_global(&mut self, name: &[u8]) {
+        let declared = self.declared_at_file_scope(name);
+        let to = match declared.filter(|&s| self.syms[s].fl & SF_STATIC != 0) {
+            Some(s) => self.gsym_of(s),
+            None => self.g.link.symbol_of_unit(name, self.index),
+        };
+        let l = &mut self.g.link;
+        let g = l.global(name, l.syms[to].fl & crate::link::G_FUNC != 0);
+        if l.defines(to) && !l.defines(g) {
+            l.alias(g, to);
         }
     }
 
@@ -192,14 +232,57 @@ impl Tu {
         self.turn_into(me);
     }
 
-    pub(super) fn assemble_statement(&mut self, text: &[u8]) -> Result<Assembled, String> {
+    fn is_function_ahead(&mut self, name: &[u8]) -> bool {
+        let prefix = self.g.options.target.prefix_of_labels();
+        let declared = (name.strip_prefix(prefix)).and_then(|it| self.declared_at_file_scope(it));
+        declared.is_some_and(|s| {
+            let (it, l) = (self.syms[s], &self.g.link);
+            let body = l.syms[it.v].body;
+            let is_ahead = match body {
+                0 => it.ident == self.f.name || self.has_defined_function(s),
+                _ => body <= self.f.body && self.g.bodies[body].tu == self.index,
+            };
+            self.kind(it.ty) == KFUNC && it.v != 0 && is_ahead
+        })
+    }
+
+    pub(super) fn assemble_statement(
+        &mut self,
+        text: &[u8],
+    ) -> (Result<Assembled, String>, Context) {
+        let (first, before) = (self.asm.changes(), &self.asm.shared);
+        let (manners, dealings, labels) = (before.manners(), before.dealings, before.labels);
+        let was_usual = before.has_usual_syntax();
+        let had_other_syntax = before.alternate_macros || before.x64.is_intel;
         let mut it = Assembler::new(self.g.options.target, Within::Function);
         it.shared = core::mem::take(&mut self.asm.shared);
-        let result = self.feed(&mut it, text).and_then(|()| it.finish());
-        self.asm.shared = it.shared;
-        let mut assembled = result?;
-        self.connect_with_c(&mut assembled, Within::Function);
-        Ok(assembled)
+        let mut result = self.feed(&mut it, text).and_then(|()| it.finish());
+        let mut after = it.shared;
+        let has_other_manners = after.manners() != manners;
+        (after.formers).extend(has_other_manners.then_some(Former::Manners(manners)));
+        let mut asked_for = core::mem::take(&mut after.asked_for_in_vain);
+        let matters = had_other_syntax
+            || after.dealings != dealings
+            || after.has_changed_much(first as usize);
+        let mut context = Context {
+            matters,
+            is_touched: matters || !was_usual || after.formers.len() != first as usize,
+            defines_once: !asked_for.is_empty() && after.labels != labels,
+        };
+        self.asm.shared = after;
+        asked_for.retain(|it| self.is_function_ahead(it));
+        if !asked_for.is_empty() {
+            self.asm.take_back(first);
+            let names = &mut self.asm.shared.names;
+            names.extend(asked_for.into_iter().map(|it| (it, Known::Address)));
+            return self.assemble_statement(text);
+        }
+        if let Ok(it) = &mut result {
+            self.connect_with_c(it, Within::Function);
+            let is_number = |i: usize| matches!(it.symbols[i].place, Place::Absolute(_));
+            context.matters |= it.known_as.iter().any(|it| is_number(it.0));
+        }
+        (result, context)
     }
 
     #[cold]
@@ -265,6 +348,11 @@ impl Tu {
         match self.asm.is_file_of_assembly {
             true => self.export_what_c_declares(&assembled),
             false => self.connect_with_c(&mut assembled, Within::Unit),
+        }
+        for name in core::mem::take(&mut it.shared.global) {
+            let prefix = self.g.options.target.prefix_of_labels();
+            self.make_global(name.strip_prefix(prefix).unwrap_or(&name));
+            it.shared.global.insert(name);
         }
         let path = self.g.files[self.main as usize].path.clone();
         self.g

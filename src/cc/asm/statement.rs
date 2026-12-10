@@ -3,7 +3,10 @@
 //! The registers are chosen here. Variables that are tied to them live in a scope around the code, which keeps all else out.
 //! What no variable can hold passes through memory, by instructions that are added to the text.
 use super::constraint::*;
-use super::text::Text;
+use super::macros::with_replacement;
+use super::pattern::name_of_number;
+use super::text::{Text, is_in_name};
+use super::unit::Context;
 use super::{GIVEN, HOLE, without_marks};
 use crate::expr::*;
 use crate::ir::*;
@@ -26,8 +29,10 @@ pub(crate) struct Statement {
     pub(crate) origin: u32,
     /// An error counts if the statement can be reached.
     pub(crate) code: Result<Assembled, String>,
-    /// The unit and the text, as long as there are holes in it.
-    waits: Option<(u32, Vec<u8>)>,
+    /// With the number for `%=`, if it may have to be assembled again.
+    text: Option<(Vec<u8>, Option<u32>)>,
+    /// For holes to be filled, or for its place.
+    waits: bool,
 }
 
 #[derive(Clone, Default)]
@@ -53,6 +58,10 @@ pub(super) struct Operand {
     /// What an output holds at first.
     pub(super) first: Option<Ex>,
 }
+
+const MAY_BE_LEFT_OPEN: [&[u8]; 8] = [
+    b"section", b".text", b".data", b".bss", b".macro", b".rep", b".irp", b".if",
+];
 
 /// Parts of the names of what gets at it.
 const STATE_OF_FLOATING_POINT_UNIT: [&[u8]; 12] = [
@@ -176,6 +185,25 @@ fn name_of_memory(offset: i64, base: &str, arch: Arch) -> String {
         Arch::Arm64 if offset == 0 => format!("[{base}]"),
         Arch::Arm64 => format!("[{base}, #{offset}]"),
     }
+}
+
+/// In either case.
+pub(super) fn has_any(text: &[u8], words: &[&[u8]]) -> bool {
+    let text = text.to_ascii_lowercase();
+    words
+        .iter()
+        .any(|it| bun_highway::memmem(&text, it).is_some())
+}
+
+fn from_asm_on(mut text: &[u8]) -> &[u8] {
+    while let Some(at) = bun_highway::memmem(text, b"asm") {
+        let is_word = at != 0 && !text[at - 1].is_ascii_alphanumeric();
+        text = &text[at + 3..];
+        if is_word {
+            return text;
+        }
+    }
+    &[]
 }
 
 /// For `extend_with_given`, since a string cannot hold `GIVEN`.
@@ -348,17 +376,16 @@ impl Tu {
             let (own_origin, slot) = (self.place_in_text(), self.stmt(S_NOP, 0, 0, 0));
             self.expr_scope();
             let it = self.read_asm()?;
-            let text = it.text.to_ascii_lowercase();
-            let names = |word: &&[u8]| bun_highway::memmem(&text, word).is_some();
-            self.f.flags |= STATE_OF_FLOATING_POINT_UNIT.iter().any(names) as u32 * FN_STRICT;
+            self.f.flags |= has_any(&it.text, &STATE_OF_FLOATING_POINT_UNIT) as u32 * FN_STRICT;
             self.f.flags |= self.flags_for_registers(&it);
             if it.operands.is_empty()
                 && it.labels.is_empty()
                 && it.clobbered == 0
-                && !self.needs_no_code(&it)
+                && !(plain.is_empty() && self.needs_no_code(&it))
             {
                 origin = if plain.is_empty() { own_origin } else { origin };
                 match it.is_basic {
+                    _ if self.needs_no_code(&it) && !has_any(&plain, &MAY_BE_LEFT_OPEN) => {}
                     true => plain.extend(&it.text),
                     false => plain.extend(self.text_with_operands(&it, &[], &[])?),
                 }
@@ -410,7 +437,7 @@ impl Tu {
             |e: Ex| self.is_int(e.ty) || matches!(self.kind(e.ty), KPTR | KARRAY | KVLA | KFUNC);
         // An assignment would convert.
         let keeps_bits = |input: &Operand| {
-            let output = self.index_of_operand(&input.constraint, &it.operands);
+            let output = self.index_of_operand(Text(&input.constraint).item(), &it.operands);
             output.and_then(|at| it.operands.get(at)).is_none_or(|to| {
                 (is_integer(to.e) && is_integer(input.e)) || self.hold_the_same(to.e.ty, input.e.ty)
             })
@@ -441,7 +468,7 @@ impl Tu {
             let tied = it
                 .operands
                 .iter()
-                .find(|other| other.constraint == i.to_string().as_bytes());
+                .find(|other| Text(&other.constraint).item() == i.to_string().as_bytes());
             let value = match operand.is_output {
                 true => tied.map(|it| it.e).or(operand.first),
                 false => (!matches!(*operand.constraint, [b'0'..=b'9', ..])).then_some(operand.e),
@@ -517,15 +544,35 @@ impl Tu {
             return Ok(None);
         }
         let value = self.value_or_initializer(it.e)?;
-        let d = self.nd(value.n);
-        let fits = match d.op {
-            CONST => allowed.takes_number(d.imm(), self.g.options.target.arch),
-            GADDR | LABELADDR => {
-                allowed.takes_symbol() && (allowed.registers == 0 || it.constraint == b"X")
+        let arch = self.g.options.target.arch;
+        Ok(match self.nd(value.n).op {
+            _ if value.k != E_RV => None,
+            CONST => ([self.with_sign(value), value.n].into_iter())
+                .find(|&it| allowed.takes_number(self.nd(it).imm(), arch)),
+            GADDR | LABELADDR => (allowed.takes_symbol()
+                && (allowed.registers == 0 || it.constraint == b"X"))
+                .then_some(value.n),
+            _ => None,
+        })
+    }
+
+    /// The text has the highest bit of a narrow number as its sign.
+    fn with_sign(&mut self, value: Ex) -> u32 {
+        match self.t(value.ty).mt {
+            mt @ (U8 | U16) if value.k == E_RV && self.kind(value.ty) != KBOOL => {
+                self.ext(mt - 1, value.n)
             }
-            _ => false,
-        };
-        Ok((value.k == E_RV && fits).then_some(value.n))
+            _ => value.n,
+        }
+    }
+
+    /// It may become one where the function is inlined.
+    pub(super) fn constant_to_be(&mut self, e: Ex, allowed: &Allowed<'_>) -> Res<u32> {
+        let value = self.value_or_initializer(e)?;
+        Ok(match allowed.takes_negative_numbers() {
+            true => self.with_sign(value),
+            false => value.n,
+        })
     }
 
     /// The first alternative that suits all operands, or else the last one.
@@ -786,9 +833,8 @@ impl Tu {
                 allowed[output].memory &= allowed[output].registers == 0;
                 forms[i] = Form::SameAs(output);
             } else if allowed[i].takes_nothing_but_constants() {
-                // It may become one where the function is inlined.
-                let value = self.value_or_initializer(operands[i].e)?;
-                forms[i] = Form::Constant(l.node(value.n));
+                let n = self.constant_to_be(operands[i].e, &allowed[i])?;
+                forms[i] = Form::Constant(l.node(n));
             } else if allowed[i].memory
                 && !matches!(self.size_of_operand(operands[i].e), 1 | 2 | 4 | 8)
             {
@@ -798,7 +844,9 @@ impl Tu {
         let uses: Vec<Use> = (operands.iter().zip(&*allowed))
             .map(|(it, allowed)| match it.is_output {
                 false => Use::Read,
-                true if it.first.is_some() || allowed.is_written_early => Use::Both,
+                true if it.first.is_some() => Use::Both,
+                // On the stack of the x87 there is no place for it until it is pushed.
+                true if allowed.is_written_early && allowed.registers >> X87_0 == 0 => Use::Both,
                 true => Use::Written,
             })
             .collect();
@@ -811,10 +859,13 @@ impl Tu {
             if let Some(register) = pinned.filter(|&it| {
                 allowed[i].registers & one(it) != 0 || it == l.registers.stack_pointer
             }) {
-                let is_pair = self.is_wide(it.e.ty) && register < VECTOR0;
-                l.note(one(register) * (1 + 2 * is_pair as Set), uses[i]);
+                let (is_pair, next) = (
+                    self.is_wide(it.e.ty) && register < VECTOR0,
+                    next_register(register, l.arch),
+                );
+                l.note(one(register) | (one(next) * is_pair as Set), uses[i]);
                 forms[i] = if is_pair {
-                    Form::Pair(register, register + 1)
+                    Form::Pair(register, next)
                 } else {
                     Form::Register(register)
                 };
@@ -834,9 +885,12 @@ impl Tu {
             let register = l.take(among, how, is_pair && l.arch == Arch::Arm64);
             forms[i] = match register {
                 Some(low) if is_pair && l.arch == Arch::Arm64 => Form::Pair(low, low + 1),
-                Some(low) if is_pair => l
-                    .take(among, how, false)
-                    .map_or(Form::Undecided, |high| Form::Pair(low, high)),
+                Some(low) if is_pair => l.take(among, how, false).map_or(Form::Undecided, |high| {
+                    match among.count_ones() {
+                        2 => Form::Pair(low.min(high), low.max(high)),
+                        _ => Form::Pair(low, high),
+                    }
+                }),
                 Some(register) => Form::Register(register),
                 None if !allowed[i].memory => Form::Undecided,
                 None if among == 0 && matches!(e.k, E_VAR | E_MEM) && e.fl & X_BITFIELD == 0 => {
@@ -1054,6 +1108,10 @@ impl Tu {
         Ok(())
     }
 
+    fn has_avx(&self) -> bool {
+        self.f.features & features::AVX != 0
+    }
+
     fn name_of_operand(
         &self,
         it: &Parsed,
@@ -1068,11 +1126,30 @@ impl Tu {
             form => form,
         };
         let name = match (form, modifier) {
+            (_, b'P') if arch == Arch::X64 && it.operands[index].constraint == b"p" => {
+                return self.name_of_operand(it, forms, index, b'a');
+            }
             (_, b'z' | b'Z') if arch == Arch::X64 => {
                 let of_float =
                     matches!(form, Form::Memory(..) | Form::Late(_, None)) && self.is_float(e.ty);
                 let suffixes = if of_float { b"--slt" } else { b"bwlq-" };
                 (*suffixes.get(size.trailing_zeros() as usize)? as char).into()
+            }
+            (_, b'B' | b'W' | b'L' | b'Q' | b'S' | b'T') if arch == Arch::X64 => {
+                let of_long = if modifier == b'Q' { b'L' } else { modifier };
+                (of_long.to_ascii_lowercase() as char).into()
+            }
+            (_, b'd') if arch == Arch::X64 => {
+                let once = self.name_of_operand(it, forms, index, 0)?;
+                return Some(match self.has_avx() {
+                    true => [&once[..], b", ", &once].concat(),
+                    false => once,
+                });
+            }
+            (&Form::Constant(node), 0)
+                if arch == Arch::Arm64 && it.operands[index].constraint.ends_with(b"z") =>
+            {
+                return Some(vec![HOLE, node, if size == 8 { b'x' } else { b'w' }]);
             }
             (&Form::Constant(node), _) => return Some(vec![HOLE, node, modifier]),
             (&Form::Late(number, Some(is_general)), 0) if arch == Arch::X64 => {
@@ -1116,18 +1193,31 @@ impl Tu {
         while let [c] = *rest.take(1) {
             match c {
                 b'{' if has_dialects => is_in_braces = true,
-                b'|' if is_in_braces => drop(rest.take_while(|c| c != b'}')),
+                b'|' if is_in_braces => {
+                    while !matches!(rest.at(0), b'}' | 0) {
+                        rest.take(1 + (rest.at(0) == b'%') as usize);
+                    }
+                }
                 b'}' if is_in_braces => is_in_braces = false,
                 b'%' if matches!(rest.at(0), b'%' | b'{' | b'|' | b'}') => {
                     text.extend(rest.take(1))
                 }
+                b'%' if has_dialects && rest.at(0) == b'*' => text.extend(rest.take(1)),
+                b'%' if has_dialects && matches!(rest.at(0), b';' | b'+' | b'^' | b'!') => {
+                    rest.take(1);
+                }
+                b'%' if has_dialects && rest.at(0) == b'v' => {
+                    text.extend(&rest.take(1)[..self.has_avx() as usize]);
+                }
                 b'%' if rest.at(0) == b'=' => {
                     rest.take(1);
-                    text.extend(
-                        (FIRST_UNIQUE_NUMBER + self.g.statements_read)
-                            .to_string()
-                            .bytes(),
-                    );
+                    let number = FIRST_UNIQUE_NUMBER + self.g.statements_read;
+                    if !text.last().is_some_and(|&it| is_in_name(it) && it != b'$')
+                        && !matches!(rest.at(0), b':' | b'b' | b'f')
+                    {
+                        self.asm.number_in_use = Some(number);
+                    }
+                    text.extend(number.to_string().bytes());
                 }
                 b'%' => {
                     let modifier = rest
@@ -1181,19 +1271,23 @@ impl Tu {
     }
 
     /// None if something is not constant.
-    fn fill_holes(&self, text: &[u8], nodes: &[u32]) -> Option<Vec<u8>> {
+    fn fill_holes(&mut self, text: &[u8], nodes: &[u32]) -> Option<Vec<u8>> {
         let (mut filled, mut rest) = (Vec::with_capacity(text.len()), text);
         let is_x64 = self.g.options.target.arch == Arch::X64;
         while let Some(at) = bun_highway::index_of_char(rest, HOLE)
             && let Some(&[_, node, modifier]) = rest[at..].first_chunk()
         {
-            let d = self.nd(*nodes.get(node as usize)?);
+            let d = *self.nd(*nodes.get(node as usize)?);
             let value = match (d.op, modifier) {
+                (CONST, _) if !is_x64 => name_of_number(d.imm(), modifier, Arch::Arm64),
                 (CONST, b'n') => d.imm().wrapping_neg().to_string(),
-                (CONST, b'w' | b'x') if !is_x64 && d.imm() == 0 => {
-                    format!("{}zr", modifier as char)
-                }
                 (CONST, _) => d.imm().to_string(),
+                (FCONST, _) if !is_x64 => format!("{:?}", f64::from_bits(d.imm() as u64)),
+                (FCONST, _) if d.ty == F32 => (f64::from_bits(d.imm() as u64) as f32)
+                    .to_bits()
+                    .to_string(),
+                (FCONST, _) => d.imm().to_string(),
+                (GADDR, _) if d.a == 0 => given('g', self.g.link.symbol_at(d.b) as usize),
                 (GADDR, _) => format!("{}{:+}", given('g', d.a as usize), d.imm()),
                 _ => return None,
             };
@@ -1211,23 +1305,31 @@ impl Tu {
         Some(filled)
     }
 
-    fn add_statement(&mut self, unit: u32, text: &[u8], origin: u32, nodes: &[u32]) -> u32 {
-        let (mut code, mut waits) = (Err("an operand has to be constant".into()), None);
-        if let Some(text) = self.fill_holes(text, nodes) {
-            let me = self.turn_into(unit);
-            let before = self.asm.traces();
-            code = self.assemble_statement(&text);
-            let leaves_traces = before != self.asm.traces();
-            self.turn_into(me);
-            self.f.flags |= leaves_traces as u32 * FN_NO_TIER;
-        } else {
+    fn add_statement(&mut self, text: &[u8], origin: u32, nodes: &[u32]) -> u32 {
+        let (number, filled) = (self.asm.number_in_use.take(), self.fill_holes(text, nodes));
+        let (code, mut context) = match &filled {
+            Some(text) => self.assemble_statement(text),
+            None => (
+                Err("an operand has to be constant".into()),
+                Context::default(),
+            ),
+        };
+        context.matters |= number.is_some();
+        let names_code = code.as_ref().is_ok_and(Assembled::names_code);
+        context.is_touched |= context.matters || self.f.flags & FN_NEEDS_CONSTANTS != 0;
+        let is_for_each_copy = self.f.template
+            && self.f.is_always_inlined
+            && (code.is_err() || (context.is_touched && (context.defines_once || !names_code)));
+        let waits = filled.is_none() || is_for_each_copy;
+        if waits {
             self.f.flags |= FN_NEEDS_CONSTANTS;
-            waits = Some((unit, text.to_vec()));
-        }
-        // There can only be one of what has a name.
-        if code.as_ref().is_ok_and(Assembled::names_code) {
+        } else if context.defines_once || names_code || (context.is_touched && self.f.template) {
+            // There can only be one of what has a name.
             self.f.flags |= FN_FRAME | FN_NO_TIER;
+        } else if context.matters {
+            self.f.flags |= FN_NO_TIER;
         }
+        let text = (waits || self.asm.changes() != 0).then(|| (text.to_vec(), number));
         if (code.as_ref()).is_ok_and(|it| self.g.link.would_add_to_set(it)) {
             self.f.flags |= FN_ADDS_TO_SET | FN_NO_TIER;
         }
@@ -1235,6 +1337,7 @@ impl Tu {
         all.push(Statement {
             origin,
             code,
+            text,
             waits,
         });
         all.len() as u32 - 1
@@ -1260,21 +1363,53 @@ impl Tu {
         if self.g.tier.is_optimizing {
             return self.plain_text_late(text);
         }
-        let statement = self.add_statement(self.index, text, origin, nodes);
+        let statement = self.add_statement(text, origin, nodes);
         self.node_for_statement(statement, nodes, labels)
     }
 
     /// For a function that is being inlined.
-    pub(crate) fn copy_of_asm(&mut self, mut statement: u32, nodes: &[u32], labels: &[u32]) -> u32 {
-        let known = &self.g.link.statements[statement as usize];
-        if let (Some((unit, text)), origin) = (known.waits.clone(), known.origin) {
-            statement = self.add_statement(unit, &text, origin, nodes);
-        }
+    pub(crate) fn copy_of_asm(&mut self, statement: u32, nodes: &[u32], labels: &[u32]) -> u32 {
+        let statement = self.assemble_what_waits(statement, nodes);
         self.node_for_statement(statement, nodes, labels)
     }
 
+    pub(crate) fn assemble_what_waits(&mut self, statement: u32, nodes: &[u32]) -> u32 {
+        let known = &self.g.link.statements[statement as usize];
+        let text = known.text.as_ref().filter(|_| known.waits).cloned();
+        let (Some((mut text, number)), origin) = (text, known.origin) else {
+            return statement;
+        };
+        if let Some(number) = number {
+            self.g.statements_read += 1;
+            let new = FIRST_UNIQUE_NUMBER + self.g.statements_read;
+            let [from, to] = [number, new].map(|it| it.to_string());
+            text = with_replacement(&text, from.as_bytes(), to.as_bytes());
+            self.asm.number_in_use = Some(new);
+        }
+        self.add_statement(&text, origin, nodes)
+    }
+
     pub(crate) fn has_holes(&self, statement: u32) -> bool {
-        self.g.link.statements[statement as usize].waits.is_some()
+        self.g.link.statements[statement as usize].waits
+    }
+
+    /// What is not emitted means nothing to what follows.
+    #[cold]
+    pub(crate) fn forget_unreachable_asm(&mut self, changes: u32) {
+        let all = self.ir.assembly_in_order();
+        if all.iter().all(|it| it.1) {
+            return;
+        }
+        self.asm.take_back(changes);
+        for (n, _) in all.into_iter().filter(|it| it.1) {
+            let d = *self.nd(n);
+            let known = &self.g.link.statements[d.a as usize];
+            if let (Some((text, number)), origin) = (known.text.clone(), known.origin) {
+                let nodes = self.ir.extra.slice(d.b + 1, d.b + 1 + d.c).to_vec();
+                self.asm.number_in_use = number;
+                self.ir.nodes[n].a = self.add_statement(&text, origin, &nodes);
+            }
+        }
     }
 
     fn register_for_variable(&mut self, name: u32) -> Res<u8> {
@@ -1472,19 +1607,7 @@ impl Tu {
 
     /// Of a function that has been skipped.
     fn text_from_asm_on(&self, b: &Body) -> &[u8] {
-        let mut rest = self
-            .g
-            .text
-            .get(b.p..b.p + b.bytes as usize)
-            .unwrap_or_default();
-        while let Some(at) = bun_highway::memmem(rest, b"asm") {
-            let is_word = at != 0 && !rest[at - 1].is_ascii_alphanumeric();
-            rest = &rest[at + 3..];
-            if is_word {
-                return rest;
-            }
-        }
-        &[]
+        from_asm_on((self.g.text.get(b.p..b.p + b.bytes as usize)).unwrap_or_default())
     }
 
     /// Notes whether the function that has just been skipped has to be inlined, or may define labels, as far as its text tells.
@@ -1562,6 +1685,9 @@ impl Tu {
             let of_microsoft: [&[u8]; 2] = [b"ReturnAddress", b"StatusReg"];
             let mentions = |it: &&[u8]| bun_highway::memmem(text, it).is_some();
             if g.options.target.follows_microsoft() && of_microsoft.iter().any(mentions) {
+                return true;
+            }
+            if !from_asm_on(text).is_empty() || bun_highway::memmem(text, b"section").is_some() {
                 return true;
             }
             while let Some(at) = bun_highway::memmem(text, START) {

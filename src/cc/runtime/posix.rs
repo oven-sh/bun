@@ -129,6 +129,21 @@ pub(crate) unsafe fn give_back_pages(start: *mut u8, len: usize) {
     unsafe { libc::munmap(start.cast(), len) };
 }
 
+pub(crate) fn has_limit_on_memory() -> bool {
+    [libc::RLIMIT_AS, libc::RLIMIT_DATA].into_iter().any(|it| {
+        let mut limit = core::mem::MaybeUninit::<libc::rlimit>::uninit();
+        // SAFETY: written unless there is an error.
+        unsafe {
+            libc::getrlimit(it, limit.as_mut_ptr()) == 0
+                && limit.assume_init().rlim_cur != libc::RLIM_INFINITY
+        }
+    })
+}
+
+pub(crate) fn has_memory_for_optimizer() -> bool {
+    Region::map_at(0, 64 << 20, READ_WRITE, 0).is_some()
+}
+
 pub(crate) fn bytes_of_page() -> u32 {
     // SAFETY: takes no pointer.
     unsafe { libc::sysconf(libc::_SC_PAGESIZE) as u32 }
@@ -420,9 +435,18 @@ type Signals = u32;
 #[cfg(not(target_os = "macos"))]
 type Signals = u64;
 
-/// Holds back the signals whose handler could be C code that has yet to be compiled, and leaves `errno` as it was.
+unsafe extern "C" {
+    fn pthread_setcanceltype(kind: c_int, former: *mut c_int) -> c_int;
+    fn pthread_setcancelstate(state: c_int, former: *mut c_int) -> c_int;
+}
+const PTHREAD_CANCEL_DEFERRED: c_int = if cfg!(target_os = "linux") { 0 } else { 2 };
+const PTHREAD_CANCEL_DISABLE: c_int = if cfg!(target_os = "linux") { 1 } else { 0 };
+
+/// Holds back cancellation and the signals whose handler could be C code that has yet to be compiled, and leaves `errno` as it was.
 pub(crate) struct Undisturbed {
     errno: c_int,
+    /// The type and the state.
+    cancellation: [c_int; 2],
     mask: core::mem::MaybeUninit<libc::sigset_t>,
 }
 
@@ -434,13 +458,19 @@ impl Undisturbed {
         );
         // SAFETY: `sigfillset` initializes `all`, and `pthread_sigmask` initializes `mask`.
         unsafe {
-            let errno = *errno_location();
+            let (errno, mut cancellation) = (*errno_location(), [0; 2]);
+            pthread_setcanceltype(PTHREAD_CANCEL_DEFERRED, &raw mut cancellation[0]);
+            pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, &raw mut cancellation[1]);
             libc::sigfillset(all.as_mut_ptr());
             for fault in [libc::SIGSEGV, libc::SIGBUS, libc::SIGILL, libc::SIGFPE] {
                 libc::sigdelset(all.as_mut_ptr(), fault);
             }
             libc::pthread_sigmask(libc::SIG_BLOCK, all.as_ptr(), mask.as_mut_ptr());
-            Undisturbed { errno, mask }
+            Undisturbed {
+                errno,
+                cancellation,
+                mask,
+            }
         }
     }
 }
@@ -463,6 +493,9 @@ impl Drop for Undisturbed {
         unsafe {
             libc::pthread_sigmask(libc::SIG_SETMASK, self.mask.as_ptr(), core::ptr::null_mut());
             *errno_location() = self.errno;
+            let [kind, state] = &mut self.cancellation;
+            pthread_setcancelstate(*state, state);
+            pthread_setcanceltype(*kind, kind);
         }
     }
 }

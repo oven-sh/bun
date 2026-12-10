@@ -20,11 +20,11 @@ static int left;
 static void *leaves_something(void *unused) { left = 42; pthread_exit(&left); }
 static void *nothing(void *unused) { own++; return 0; }
 // Ahead of LeakSanitizer, which misses the stack of the main thread.
-static void end_child(void) { _exit(0); }
+static void end(void) { fflush(stdout); _exit(0); }
 static void *forks(void *unused) {
   pthread_t thread; int status, child = fork();
   if (child) { waitpid(child, &status, 0); return (void *)(long)status; }
-  if (getenv("LSAN_OPTIONS")) atexit(end_child);
+  if (getenv("LSAN_OPTIONS")) atexit(end);
   pthread_create(&thread, 0, nothing, 0);
   pthread_join(thread, 0);
   return 0;
@@ -55,6 +55,7 @@ int main(void) {
   pthread_join(thread, &result);
   printf("%ld\n", (long)result);
 
+  if (getenv("LSAN_OPTIONS")) atexit(end);
   atexit(at_exit);
   pthread_mutex_lock(&gate);
   pthread_create(&thread, 0, last, 0);

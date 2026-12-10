@@ -32,6 +32,16 @@ impl Place {
     }
 }
 
+/// Two files have variables of their own even if they are alike.
+pub(crate) fn hash_of_asset(options: &BundleOptions, path: &[u8], compiled: &[u8]) -> u64 {
+    let mut path = bun_paths::Path::relative(&options.root_dir, path).to_vec();
+    bun_paths::to_portable_in_place::<u8>(&mut path);
+    let mut hash = crate::ContentHasher::default();
+    hash.write(&path);
+    hash.write(compiled);
+    hash.digest()
+}
+
 /// The JavaScript that calls the functions.
 #[derive(Copy, Clone, PartialEq, Eq)]
 pub(crate) enum Callers {
@@ -227,6 +237,7 @@ pub mod compiler {
         }
 
         fn fail(&self, error: &Diagnostic) -> ! {
+            bun_core::output::Source::configure_thread_no_js();
             let log = bun_ast::Log::init();
             log.errors.update(|n| n + 1);
             log.add_msg(*message_of(error));

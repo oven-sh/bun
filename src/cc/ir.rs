@@ -388,6 +388,47 @@ impl Ir {
         }
         used
     }
+    /// The nodes, and whether the baseline comes by them.
+    pub(crate) fn assembly_in_order(&self) -> Vec<(u32, bool)> {
+        let (mut all, mut left, mut is_live) = (Vec::new(), Vec::new(), true);
+        let mut is_meant = vec![false; self.alias.n() as usize];
+        let place = |l: u32| resolve(&self.alias, l) as usize;
+        for s in self.stmts.all() {
+            let mut goes_on = matches!(s.op, S_EVAL | S_BRT | S_BRF);
+            match s.op {
+                S_NOP | S_SCOPE => continue,
+                S_LABEL => {
+                    is_live |= is_meant[s.a as usize]
+                        || self.back[s.a] != 0
+                        || (s.b != 0 && is_meant[place(s.b)]);
+                    continue;
+                }
+                S_JMP | S_BRT | S_BRF => is_meant[place(s.b)] |= is_live,
+                S_SWITCH => {
+                    let cases = (0..self.extra[s.b]).map(|i| self.extra[s.b + 5 + i * 5]);
+                    cases
+                        .chain([s.c])
+                        .for_each(|l| is_meant[place(l)] |= is_live);
+                }
+                S_RET2 => left.push(s.b),
+                _ => {}
+            }
+            left.push(s.a);
+            while let Some(n) = left.pop() {
+                let (d, first) = (self.nodes[n], left.len());
+                goes_on &= d.op != TRAP && (d.op != CALL || d.x & CALL_NORETURN == 0);
+                if (d.op, d.x) == (ASM, HAS_CODE) {
+                    all.push((n, is_live));
+                    let labels = labels_of_asm(&self.extra, &d).iter();
+                    labels.for_each(|&l| is_meant[place(l)] |= is_live);
+                }
+                crate::inline::each_child!(d, self.extra, |c| left.push(c));
+                left[first..].reverse();
+            }
+            is_live &= goes_on;
+        }
+        all
+    }
     /// All others have their own, for interpreters tell from an address which label it is.
     pub(crate) fn find_labels_that_share_addresses(&mut self) {
         let mut follows_one = false;

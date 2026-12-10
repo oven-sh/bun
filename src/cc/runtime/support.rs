@@ -182,6 +182,12 @@ fn atomic_operation(symbol: Lookup<'_>, name: &[u8]) -> Option<*const ()> {
     Some(found.cast())
 }
 
+#[cfg(target_arch = "x86_64")]
+unsafe extern "C" fn machine_is(name: *const core::ffi::c_char) -> bool {
+    // SAFETY: a literal.
+    bun_cc::this_machine_is(unsafe { CStr::from_ptr(name) }.to_bytes())
+}
+
 pub(crate) type Lookup<'a> = &'a dyn Fn(&CStr) -> *const c_void;
 
 pub(crate) fn resolve(symbol: Lookup<'_>, name: &[u8]) -> u64 {
@@ -198,6 +204,14 @@ pub(crate) fn resolve(symbol: Lookup<'_>, name: &[u8]) -> u64 {
             address => address,
         };
     }
+    // The program may use up the keys.
+    #[cfg(unix)]
+    if matches!(
+        name,
+        b"__bun_cc_thread_local" | b"pthread_key_create" | b"tss_create"
+    ) {
+        crate::pthreads::key();
+    }
     let own = match name {
         b"__bun_cc_thread_local" => thread_local as *const (),
         b"__bun_cc_setjmp" => cpu::builtin_setjmp as *const (),
@@ -209,6 +223,8 @@ pub(crate) fn resolve(symbol: Lookup<'_>, name: &[u8]) -> u64 {
         b"__bun_cc_double_to_int128" => double_to_int128 as *const (),
         b"__bun_cc_long_double_to_int128" => long_double_to_int128 as *const (),
         b"__bun_cc_machine_has" => bun_cc::this_machine_has as *const (),
+        #[cfg(target_arch = "x86_64")]
+        b"__bun_cc_machine_is" => machine_is as *const (),
         b"__bun_cc_if_avx2" => return bun_cc::this_machine_has_avx2() as u64,
         b"__bun_cc_float_from_half" => bun_cc::float_from_half as *const (),
         b"__bun_cc_half_from_double" => bun_cc::half_from_double as *const (),

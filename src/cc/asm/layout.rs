@@ -4,7 +4,8 @@ use super::*;
 use crate::object::{Assembled, OwnSection, OwnSymbol, Pending, Place as PlaceInObject};
 use bun_sort::SortByNumber;
 
-const MOST_ROUNDS: u32 = 1000;
+const MOST_LOOKS_AT_GAPS: usize = 100_000_000;
+const ROUNDS_TO_SHRINK: usize = 20;
 
 fn fits(number: i64, bits: u32) -> bool {
     number >> (bits - 1) == number >> 63
@@ -77,7 +78,7 @@ impl Assembler {
         }
         let meanings = [from, to].map(|it| self.symbols[it as usize].meaning);
         let [Meaning::Label(from), Meaning::Label(to)] = meanings else {
-            return None;
+            return self.distance_at_file_scope(from, to);
         };
         if (from.section, from.gaps) == (to.section, to.gaps) {
             return Some(to.offset as i64 - from.offset as i64);
@@ -87,6 +88,18 @@ impl Assembler {
         }
         let [from, to] = [from, to].map(|it| self.first_and_offset(it));
         (from.0 == to.0).then(|| to.1 as i64 - from.1 as i64)
+    }
+
+    fn distance_at_file_scope(&self, from: u32, to: u32) -> Option<i64> {
+        match [from, to].map(|it| self.shared.names.get(self.name_of(it))) {
+            [Some(Known::Label(from)), Some(Known::Label(to))]
+                if (from.section, from.gaps) == (to.section, to.gaps)
+                    && self.within == Within::Function =>
+            {
+                Some(to.offset as i64 - from.offset as i64)
+            }
+            _ => None,
+        }
     }
 
     /// To what no other object can take the place of.
@@ -116,13 +129,30 @@ impl Assembler {
     }
 
     pub(super) fn align(&mut self, to: u32, most: u32, with: Pattern) -> Res {
+        if let Meaning::Equal(here) = self.here() {
+            return self.fill_now(bytes_to_align(here.number as u64, to, most) as u64, with);
+        }
         let at = self.place();
         self.section().align = self.section().align.max(to);
-        if at.gaps == 0 {
+        if at.gaps == 0 && self.section().subsection == 0 {
             return self.fill_now(bytes_to_align(at.offset as u64, to, most) as u64, with);
         }
         self.leave_gap(0, Filling::Alignment { to, most, with });
+        if to >= 4 && most >= to {
+            self.section().suits_code = [at.gaps + 1, at.offset];
+        }
         Ok(())
+    }
+
+    pub(super) fn align_instruction(&mut self) -> Res {
+        let (at, [gaps, offset]) = (self.place(), self.section().suits_code);
+        let zeros = Pattern::Number { value: 0, size: 1 };
+        self.section().align = self.section().align.max(4);
+        match offset.wrapping_sub(at.offset) & 3 {
+            _ if self.section().contents != Contents::Code => Ok(()),
+            _ if gaps != at.gaps => self.align(4, u32::MAX, zeros),
+            bytes => self.fill_now(bytes as u64, zeros),
+        }
     }
 
     fn bytes_of(count: i64, with: Pattern) -> u64 {
@@ -160,7 +190,7 @@ impl Assembler {
         for (label, value, size) in core::mem::take(&mut self.section().literals) {
             self.align(size as u32, u32::MAX, Pattern::Number { value: 0, size: 1 })?;
             self.symbols[label as usize].meaning = self.here();
-            self.emit_value(value, size)?;
+            self.emit_value(value, size.min(8))?;
         }
         Ok(())
     }
@@ -193,18 +223,21 @@ impl Assembler {
         let (mut first, mut end) = (u32::MAX, 0u64);
         for &i in order {
             let it = &mut self.sections[i];
+            if core::mem::replace(&mut first, it.first) != it.first {
+                end = 0;
+            }
+            it.start = match it.subsection {
+                0 => end.next_multiple_of(it.align as u64),
+                _ => end,
+            };
             let mut total = 0;
             for gap in &mut it.gaps {
                 if let Filling::Alignment { to, most, .. } = gap.filling {
-                    gap.size = bytes_to_align(gap.offset as u64 + total, to, most);
+                    gap.size = bytes_to_align(it.start + gap.offset as u64 + total, to, most);
                 }
                 total += gap.size as u64;
                 gap.total = total;
             }
-            if core::mem::replace(&mut first, it.first) != it.first {
-                end = 0;
-            }
-            it.start = end.next_multiple_of(it.align as u64);
             end = it.start + it.size();
             if end > MOST_BYTES as u64 {
                 return Err("the section is too large".into());
@@ -215,7 +248,8 @@ impl Assembler {
 
     fn lay_out(&mut self, order: &[usize]) -> Res {
         self.is_laid_out = true;
-        for _ in 0..MOST_ROUNDS {
+        let gaps: usize = self.sections.iter().map(|it| it.gaps.len()).sum();
+        for round in 0..(MOST_LOOKS_AT_GAPS / gaps.max(1)).clamp(1000, 100_000) {
             self.add_up(order)?;
             let mut is_settled = true;
             for section in 0..self.sections.len() {
@@ -226,7 +260,10 @@ impl Assembler {
                         gaps: i as u32,
                         offset: gap.offset,
                     };
-                    let size = self.size_of_gap(at, gap).min(MOST_BYTES as u64 + 1) as u32;
+                    let mut size = self.size_of_gap(at, gap).min(MOST_BYTES as u64 + 1) as u32;
+                    if round >= ROUNDS_TO_SHRINK && matches!(gap.filling, Filling::Leb128 { .. }) {
+                        size = size.max(gap.size);
+                    }
                     is_settled &=
                         size == core::mem::replace(&mut self.sections[section].gaps[i].size, size);
                 }
@@ -249,7 +286,15 @@ impl Assembler {
                 number(count)?;
                 fill(bytes, size as usize, with, self.target.arch);
             }
-            Filling::Leb128 { value, is_signed } => bytes.extend(leb128(number(value)?, is_signed)),
+            Filling::Leb128 { value, is_signed } => {
+                let number = number(value)?;
+                let mut all = leb128(number, is_signed);
+                all.resize(size as usize, (is_signed && number < 0) as u8 * 0x7f);
+                all[..size as usize - 1]
+                    .iter_mut()
+                    .for_each(|it| *it |= 0x80);
+                bytes.extend(all);
+            }
             Filling::Jump {
                 condition,
                 to: value,
@@ -297,7 +342,7 @@ impl Assembler {
         }
     }
 
-    fn is_private(&self, name: &[u8]) -> bool {
+    pub(super) fn is_private(&self, name: &[u8]) -> bool {
         match self.target.system {
             System::MacOs => matches!(name, [b'L' | b'l', ..]),
             _ => name.starts_with(b".L"),
@@ -372,10 +417,13 @@ impl Assembler {
                 binding = Binding::Local;
             }
         }
-        let name = match name {
+        let mut name = match name {
             [GIVEN, ..] => Vec::new(),
             _ => name.strip_prefix(prefix).unwrap_or(name).to_vec(),
         };
+        if let (Some(number @ 1..), Binding::Local) = (self.assignments.get(&symbol), it.binding) {
+            name.extend(format!("\n{number}").bytes());
+        }
         into.object.symbols.push(OwnSymbol {
             name,
             binding,
@@ -396,7 +444,18 @@ impl Assembler {
             field = Field::Operand32 {
                 ahead: 3,
                 behind: 4,
+                spare: 0,
             };
+        }
+        if let (
+            Field::Operand32 {
+                spare: spare @ 1.., ..
+            },
+            Some(_),
+        ) = (field, value.known())
+        {
+            let ahead = &mut into.object.sections[section as usize].bytes[..offset as usize];
+            x64::make_address_fixed(&mut ahead[offset as usize - spare as usize..]);
         }
         let behind = match field {
             Field::Operand32 { behind, .. } => behind as i64,
@@ -457,7 +516,10 @@ impl Assembler {
             }
             (Field::Branch32, ..) => (Kind::Branch32, false),
             (Field::OfInstruction(kind), _, Some(distance))
-                if !matches!(kind, Kind::Page21 | Kind::OffsetInPage) =>
+                if !matches!(
+                    kind,
+                    Kind::Page21 | Kind::OffsetInPage | Kind::OffsetInTable
+                ) =>
             {
                 let bytes = &mut into.object.sections[section as usize].bytes;
                 return arm64::aim(&mut bytes[offset as usize..], kind, distance);
@@ -466,7 +528,7 @@ impl Assembler {
         };
         is_indirect |= matches!(
             value.part,
-            Part::Word | Part::PageOfWord | Part::OffsetOfWordInPage
+            Part::Word | Part::PageOfWord | Part::OffsetOfWordInPage | Part::OffsetOfWordInTable
         );
         value.number = value.number.wrapping_sub(behind);
         let relocate = |into: &mut Output, kind, is_indirect, symbol, addend| {
@@ -511,8 +573,61 @@ impl Assembler {
             }
         } else if kind == Kind::Address32 && is_indirect {
             kind = Kind::Near32;
+            value.number -= 4 * (self.target.system == System::MacOs) as i64;
         }
         relocate(into, kind, is_indirect, value.plus, value.number)
+    }
+
+    /// On Windows a symbol stands for it, which other files have to see.
+    fn name_of_group(&mut self, group: &[u8]) -> Vec<u8> {
+        if group.is_empty() || self.target.system != System::Windows {
+            return group.to_vec();
+        }
+        let leader = match group {
+            // MinGW tells by the name what belongs to a function.
+            [
+                ONCE,
+                b'.',
+                b'p' | b'x',
+                b'd',
+                b'a',
+                b't',
+                b'a',
+                b'$',
+                function @ ..,
+            ] => {
+                return self.name_of_group(&[&[ONCE][..], b".text$", function].concat());
+            }
+            [ONCE, ..] => self.first_in_group.get(group).map_or(0, |&it| it),
+            _ => self.symbol(group),
+        };
+        match self.symbols[leader as usize].binding {
+            Binding::Local => Vec::new(),
+            _ => self.name_of(leader).to_vec(),
+        }
+    }
+
+    /// What has turned out to be a number.
+    fn share_distances(&mut self) {
+        for symbol in Vec::from_iter(self.assignments.keys().copied()) {
+            let name = self.name_of(symbol).to_vec();
+            if let Meaning::Equal(value) = self.symbols[symbol as usize].meaning
+                && let Some(number) = value.known()
+                && self.table[self.entry_for(&name)] == symbol
+            {
+                self.share(&name, Known::Number(number));
+            }
+        }
+    }
+
+    fn take_numbers_from_functions(&mut self) {
+        for symbol in 1..self.symbols.len() {
+            if let Meaning::Unknown = self.symbols[symbol].meaning
+                && let Some(&Known::Number(it)) = self.shared.names.get(self.name_of(symbol as u32))
+            {
+                self.symbols[symbol].meaning = Meaning::Equal(Value::of_number(it));
+            }
+        }
     }
 
     pub(super) fn finish(&mut self) -> Res<Assembled> {
@@ -520,6 +635,15 @@ impl Assembler {
             return Err("there is no .endm or .endr".into());
         } else if !self.conditions.is_empty() {
             return Err("there is no .endif".into());
+        }
+        let last = core::mem::take(&mut self.ahead_of_comment);
+        self.statements(&last, &mut |_| None)?;
+        for &[reference, to] in &self.weak_references {
+            if !matches!(self.symbols[to as usize].meaning, Meaning::Unknown) {
+                let it = &mut self.symbols[reference as usize];
+                (it.name, it.binding) = ([0; 2], Binding::Local);
+                it.meaning = Meaning::Equal(Value::of_symbol(to));
+            }
         }
         for section in 0..self.sections.len() {
             self.current = section as u32;
@@ -534,19 +658,27 @@ impl Assembler {
                 self.read(b".balign 4\n987654321:\n", &mut |_| None)?;
             }
         }
+        if self.within == Within::Unit {
+            self.take_numbers_from_functions();
+        }
+        self.settle_numbers();
         let order = self.order();
         self.lay_out(&order)?;
+        self.settle_numbers();
+        self.share_distances();
         self.check_descriptions_of_frames()?;
         self.encode_what_was_late()?;
 
         let mut output = Output {
             object: Assembled::default(),
-            index_of: vec![0; self.symbols.len()],
+            index_of: Vec::new(),
         };
         output.object.libraries = core::mem::take(&mut self.libraries);
         output.object.versions = core::mem::take(&mut self.versions);
         output.object.alternates = core::mem::take(&mut self.alternates);
-        for (i, it) in self.sections.iter().enumerate() {
+        for i in 0..self.sections.len() {
+            let group = core::mem::take(&mut self.sections[i].group);
+            let (group, it) = (self.name_of_group(&group), &self.sections[i]);
             output.object.sections.push(OwnSection {
                 name: it.name.clone(),
                 contents: if it.first as usize == i {
@@ -557,10 +689,11 @@ impl Assembler {
                 bytes: Vec::new(),
                 size: 0,
                 align: 1,
-                group: it.group.clone(),
+                group,
                 relocations: Vec::new(),
             });
         }
+        output.index_of.resize(self.symbols.len(), 0);
         for i in order {
             let it = &self.sections[i];
             let whole = &mut output.object.sections[it.first as usize];
@@ -586,7 +719,7 @@ impl Assembler {
             let is_for_c = it.name[1] != 0
                 && match it.meaning {
                     Meaning::Label(_) => self.within != Within::File,
-                    Meaning::Equal(_) if self.within == Within::Unit => {
+                    Meaning::Equal(_) if self.within != Within::File => {
                         let value = self.resolve(Value::of_symbol(symbol));
                         value.known().is_some() || (value.minus == 0 && value.plus != symbol)
                     }

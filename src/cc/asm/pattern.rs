@@ -331,9 +331,9 @@ impl Encoder {
                             let star = if modifier == b'A' { "*" } else { "" };
                             let base = name(it.register, 8, 0)?;
                             match it.scale {
-                                0 => format!("{star}{offset}({base})"),
+                                0 => format!("{star}{offset:+}({base})"),
                                 scale => format!(
-                                    "{star}{offset}({base},{},{})",
+                                    "{star}{offset:+}({base},{},{})",
                                     name(it.index, 8, 0)?,
                                     1 << (scale - 1)
                                 ),
@@ -359,6 +359,7 @@ impl Encoder {
         }
         let result = result.and_then(|()| it.finish());
         let used = core::mem::replace(it, new());
+        let leaves_traces = used.shared.dealings != 0 || used.shared.has_changed_much(0);
         it.shared = Shared::with_tables_of(used.shared);
         let assembled = result?;
         let is_near = |it: &Pending| {
@@ -367,7 +368,10 @@ impl Encoder {
                 && matches!(assembled.symbols[it.symbol].place, Place::OfOperand(_))
         };
         match &assembled.sections[..] {
-            [code] if code.relocations.iter().all(is_near) && !assembled.defines_for_others() => {
+            [code]
+                if code.relocations.iter().all(is_near)
+                    && !(leaves_traces || assembled.defines_for_others()) =>
+            {
                 let start = self.bytes.len();
                 self.bytes.extend(&code.bytes);
                 for it in &code.relocations {
@@ -476,6 +480,14 @@ pub(super) fn name_of_number(value: i64, modifier: u8, arch: Arch) -> String {
         (b'r', Arch::X64) if value & 8 == 0 => String::new(),
         (b'r', Arch::X64) => format!("{{r{}-sae}},", b"nduz"[value as usize & 3] as char),
         (b'w' | b'x', Arch::Arm64) if value == 0 => format!("{}zr", modifier as char),
+        (b'p', Arch::Arm64) => value.trailing_zeros().to_string(),
+        (b'P', Arch::Arm64) => value.count_ones().to_string(),
+        (b'X', Arch::Arm64) => (value & 0xffff).to_string(),
+        (b'e', Arch::Arm64) => match value {
+            8 | 0xff => "b".into(),
+            16 | 0xffff => "h".into(),
+            _ => "w".into(),
+        },
         (b'a' | b'c' | b'p' | b'P', _) | (_, Arch::Arm64) => value.to_string(),
         _ => format!("${value}"),
     }
@@ -492,6 +504,7 @@ impl Assembler {
             && self.collected.is_none()
             && self.shared.is_untouched()
             && !(self.is_in_comment || self.is_over)
+            && self.prefixes.1 == 0
     }
 }
 

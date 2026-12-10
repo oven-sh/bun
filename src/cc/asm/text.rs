@@ -101,13 +101,10 @@ impl<'a> Text<'a> {
     /// Behind the backslash.
     pub(super) fn escaped(&mut self) -> u8 {
         let c = self.at(0);
-        let value = |digits: &[u8], base: u32| {
-            let digits = digits.iter().filter_map(|&c| (c as char).to_digit(base));
-            digits.fold(0, |all: u32, it| all.wrapping_mul(base) + it) as u8
-        };
         if c.is_ascii_digit() {
             let n = self.0.iter().take(3).take_while(|c| c.is_ascii_digit());
-            return value(self.take(n.count()), 8);
+            let digits = self.take(n.count()).iter();
+            return digits.fold(0, |all: u8, c| all.wrapping_mul(8).wrapping_add(c - b'0'));
         }
         self.take(1);
         match c {
@@ -117,8 +114,18 @@ impl<'a> Text<'a> {
             b'r' => 13,
             b't' => 9,
             b'v' => 11,
-            b'x' | b'X' => value(self.take_while(|c| c.is_ascii_hexdigit()), 16),
+            b'x' | b'X' => (self.take_while(|c| c.is_ascii_hexdigit()).iter())
+                .filter_map(|&c| (c as char).to_digit(16))
+                .fold(0, |all, it| all << 4 | it as u8),
             _ => c,
+        }
+    }
+    /// From the apostrophe on.
+    pub(super) fn character(&mut self) -> u8 {
+        match *self.take(length_of_character(self.0)) {
+            [_, b'\\', c @ (b'b' | b'f' | b'n' | b'r' | b't'), ..] => Text(&[c]).escaped(),
+            [_, b'\\', c, ..] | [_, c, ..] => c,
+            _ => 0,
         }
     }
     pub(super) fn string(&mut self) -> Result<Vec<u8>, String> {

@@ -295,7 +295,8 @@ impl Assembler {
             b"endfunclet" => it.end = self.label_here(),
             b"handlerdata" => self.write_record(&mut it)?,
             b"handler" => {
-                let (handler, mut when) = (self.symbol(t.item()), 0);
+                let (handler, mut when) = (self.symbol(t.name()?), 0);
+                t.eat(b',');
                 while !t.is_over() {
                     when |= if t.item().ends_with(b"except") { 1 } else { 2 };
                 }

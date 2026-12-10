@@ -1,12 +1,13 @@
 use super::constraint::VECTOR0;
 use super::directive::parse_float;
-use super::expr::{Part, Value, parse_number};
+use super::expr::{Operator, Part, Value, parse_number};
 use super::text::{Lower, Text};
-use super::{Assembler, Blank, Field, Forms, Place, Res, entries_of};
+use super::{Assembler, Blank, Field, Former, Forms, Place, Res, entries_of, put};
 use crate::a64::bitmask;
 use crate::ir::{I32, I64};
 use crate::object::Kind;
 use crate::util::lossy;
+use std::collections::BTreeMap;
 
 static TABLE: &[u8] = include_bytes!("arm64.txt");
 pub(super) const NOP: u32 = 0xd503_201f;
@@ -14,22 +15,8 @@ pub(super) const NOP: u32 = 0xd503_201f;
 #[derive(Default)]
 pub(super) struct State {
     /// By `.req`.
-    aliases: Vec<[Vec<u8>; 2]>,
+    pub(super) aliases: BTreeMap<Vec<u8>, Vec<u8>>,
     forms: Forms<Form>,
-}
-
-impl State {
-    pub(super) fn forget_alias(&mut self, name: &[u8]) {
-        self.aliases.retain(|it| it[0] != name);
-    }
-
-    pub(super) fn forget_aliases(&mut self) {
-        self.aliases.clear();
-    }
-
-    pub(super) fn has_aliases(&self) -> bool {
-        !self.aliases.is_empty()
-    }
 }
 
 #[derive(Copy, Clone)]
@@ -120,6 +107,7 @@ struct Form {
     bits: u32,
     is_upper: Option<bool>,
     is_wide: Option<bool>,
+    place_of_label: Option<u8>,
 }
 
 fn words(text: &[u8]) -> impl Iterator<Item = &[u8]> + Clone {
@@ -156,6 +144,9 @@ fn read_entries(name: &'_ [u8], is_kept: impl Fn(&[u8]) -> bool, into: &mut Vec<
             bits: parse_number(&[entry, b"h"].concat()).unwrap_or(0) as u32,
             is_upper: operands.ends_with(b" 2").then_some(false),
             is_wide: None,
+            place_of_label: words(operands)
+                .position(|it| it[0] == b'>')
+                .map(|it| it as u8),
         });
     }
 }
@@ -297,13 +288,28 @@ fn system_register(name: &[u8]) -> Option<u32> {
     if let Some([_, entry]) = entries_of(TABLE, &[b"$", name].concat()).next() {
         return parse_number(&[entry, b"h"].concat()).map(|it| it as u32);
     }
+    let numbered: [(&[u8], u32, u32); 6] = [
+        (b"pmevcntr", 0x5f40, 31),
+        (b"pmevtyper", 0x5f60, 31),
+        (b"amevcntr0", 0x5ea0, 4),
+        (b"amevtyper0", 0x5eb0, 4),
+        (b"amevcntr1", 0x5ee0, 16),
+        (b"amevtyper1", 0x5ef0, 16),
+    ];
+    let numbered = numbered.into_iter().find_map(|(start, first, count)| {
+        let number = decimal(name.strip_prefix(start)?.strip_suffix(b"_el0")?)?;
+        (number < count).then_some(first + number)
+    });
+    if numbered.is_some() {
+        return numbered;
+    }
     let (mut t, mut all) = (Text(name.strip_prefix(b"s")?), 0);
     for bits in [0, 3, 4, 4, 3] {
         t.eat(b'c');
         all = all << bits | decimal(t.take_while(|c| c != b'_'))?;
         t.take(1);
     }
-    Some(all & 0x7fff)
+    Some(all & 0xffff ^ 0x8000)
 }
 
 /// What eight bits can hold.
@@ -588,7 +594,11 @@ impl Attempt<'_> {
                 value
             }
             Offset::Fixed(value) if value.part != Part::All => {
-                self.blank = Some((Kind::OffsetInPage, value));
+                let kind = match value.part {
+                    Part::OffsetOfWordInTable => Kind::OffsetInTable,
+                    _ => Kind::OffsetInPage,
+                };
+                self.blank = Some((kind, value));
                 return Some(());
             }
             Offset::Fixed(value) => {
@@ -751,7 +761,12 @@ impl Attempt<'_> {
             };
             return Some(());
         }
-        let (number, width) = (self.number()?, self.width());
+        let value = self.value()?;
+        let (mut number, width) = (self.known(value)?, self.width());
+        if value.part == Part::HalfWithSign {
+            self.bits = self.bits & !(3 << 29) | ((number >= 0) as u32) << 30;
+            number ^= number >> 63;
+        }
         let bits_of_element = 8 << self.element.unwrap_or(0) as i64;
         let of_width = |it: i64| match width {
             32 => matches!(number >> 32, 0 | -1).then_some(it as u32 as u64),
@@ -848,7 +863,9 @@ impl Attempt<'_> {
                 } else {
                     kind.checked_sub(UXTB)?
                 };
-                if self.is_last_wide != (width == 64 && option & 3 == 3) {
+                if (self.is_last_wide && width != 64)
+                    || (!self.is_last_wide && width == 64 && option & 3 == 3)
+                {
                     return None;
                 }
                 option << 13 | amount << 10
@@ -879,7 +896,7 @@ impl Attempt<'_> {
                 let Operand::SystemRegister(it) = self.next()? else {
                     return None;
                 };
-                self.bits |= it << 5;
+                self.bits ^= it << 5;
                 Some(())
             }
             [b'c' | b'!', ..] => {
@@ -953,17 +970,12 @@ fn attempt(form: Form, operands: &[Operand]) -> Outcome {
 impl Assembler {
     fn arm64_register(&self, t: &mut Text<'_>) -> Option<Operand> {
         let mut behind = *t;
-        let name = Lower::new(behind.word());
-        let dot = bun_highway::index_of_char(&name, b'.').unwrap_or(name.len());
-        let it = match self
-            .shared
-            .arm64
-            .aliases
-            .iter()
-            .find(|it| it[0] == name[..dot])
-        {
-            Some([_, to]) => register(&[to, &name[dot..]].concat())?,
-            None => register(&name)?,
+        let (word, aliases) = (behind.word(), &self.shared.arm64.aliases);
+        let dot = bun_highway::index_of_char(word, b'.').unwrap_or(word.len());
+        let alias = (!aliases.is_empty()).then(|| aliases.get(&word[..dot].to_ascii_lowercase()));
+        let it = match alias.flatten() {
+            Some(to) => register(&[to, &*Lower::new(&word[dot..])].concat())?,
+            None => register(&Lower::new(word))?,
         };
         *t = behind;
         Some(it)
@@ -1038,12 +1050,20 @@ impl Assembler {
             (b"pg_hi21" | b"pg_hi21_nc", _) => Part::Page,
             (b"got", _) => Part::PageOfWord,
             (b"got_lo12", _) => Part::OffsetOfWordInPage,
-            ([b'a', b'b', b's', b'_', b'g', group @ b'0'..=b'3', ..], Some(number)) => {
+            (b"gotpage_lo15", _) => Part::OffsetOfWordInTable,
+            ([b'a', b'b', b's', b'_', b'g', group @ b'0'..=b'3', rest @ ..], _) => {
                 let group = (group - b'0') as u32;
-                return Ok((
-                    Value::of_number(number >> (group * 16) & 0xffff),
-                    Some(group),
-                ));
+                let mut compute =
+                    |operator, a, b: i64| self.combine(operator, a, Value::of_number(b));
+                if rest != b"_s" {
+                    let shifted = compute(Operator::ShiftRight, value, group as i64 * 16);
+                    return Ok((compute(Operator::And, shifted, 0xffff), Some(group)));
+                }
+                let moved_up = compute(Operator::Xor, value, i64::MIN);
+                let shifted = compute(Operator::ShiftRight, moved_up, group as i64 * 16);
+                let by = (1u64 << (63 - group * 16)) as i64;
+                let (value, part) = (compute(Operator::Subtract, shifted, by), Part::HalfWithSign);
+                return Ok((Value { part, ..value }, Some(group)));
             }
             _ => return Err(format!("unsupported: :{}:", lossy(&name))),
         };
@@ -1082,13 +1102,26 @@ impl Assembler {
         })
     }
 
-    fn arm64_operand(&mut self, name: &[u8], t: &mut Text<'_>, into: &mut Vec<Operand>) -> Res {
+    fn arm64_operand(
+        &mut self,
+        name: &[u8],
+        may_be_label: bool,
+        t: &mut Text<'_>,
+        into: &mut Vec<Operand>,
+    ) -> Res {
         let plain = |value| Operand::Value {
             value,
             condition: None,
             control: None,
         };
-        let word = Lower::new(t.clone().word());
+        let mut behind = *t;
+        let word = Lower::new(behind.word());
+        let is_condition = behind.is_over()
+            && condition(&word).is_some()
+            && matches!(
+                name,
+                [b'c', b's' | b'i' | b'n' | b'c', ..] | [b'f', b'c', b's' | b'c', ..]
+            );
         let operand = if t.eat(b'[') {
             self.address_operand(t)?
         } else if t.eat(b'{') {
@@ -1099,11 +1132,21 @@ impl Assembler {
                     Operand::General(General { is_wide: false, .. })
                     | Operand::Scalar { log: 2, .. },
                 ) => 4,
+                Some(Operand::Scalar { log: 4, .. }) => 16,
                 _ => 8,
             };
-            let value = self.expression(t)?;
-            plain(Value::of_symbol(self.literal(value, size)))
-        } else if let Some(mut it) = self.arm64_register(t) {
+            if size == 16 {
+                let number = self.long_number(t.item())?;
+                let label = self.literal(Value::of_number(number as i64), size);
+                self.literal(Value::of_number((number >> 64) as i64), 8);
+                plain(Value::of_symbol(label))
+            } else {
+                let value = self.expression(t)?;
+                plain(Value::of_symbol(self.literal(value, size)))
+            }
+        } else if may_be_label {
+            plain(self.value_with_modifier(t)?.0)
+        } else if !is_condition && let Some(mut it) = self.arm64_register(t) {
             if let Operand::Vectors(it) = &mut it {
                 it.index = self.index_of_element(t)?;
             }
@@ -1123,6 +1166,8 @@ impl Assembler {
             None
         } {
             Operand::Shift(it)
+        } else if let Some(it) = self.float_in_bits(name, t, into.last()) {
+            Operand::Float(it)
         } else if let Some(it) = (name[0] == b'f').then(|| t.clone().item()).and_then(|it| {
             let digits = it.strip_prefix(b"#").unwrap_or(it).trim_ascii();
             Some((
@@ -1160,17 +1205,54 @@ impl Assembler {
         Ok(())
     }
 
+    /// GNU means the bits of the number, LLVM those in the instruction.
+    fn float_in_bits(&self, name: &[u8], t: &mut Text<'_>, to: Option<&Operand>) -> Option<f64> {
+        let mut behind = *t;
+        behind.eat(b'#');
+        let word = (name == b"fmov").then(|| behind.word())?;
+        let bits = parse_number(word).filter(|_| word.starts_with(b"0x"))? as u64;
+        let is_double = matches!(
+            to,
+            Some(
+                Operand::Scalar { log: 3, .. }
+                    | Operand::Vectors(Vectors {
+                        arrangement: Arrangement::Of(_, 3),
+                        ..
+                    })
+            )
+        );
+        *t = behind;
+        Some(match bits {
+            0..256 if bits != 0 || !self.target.is_linux() => {
+                let exponent = ((bits >> 4 & 7) ^ 4) + 1020;
+                f64::from_bits(bits >> 7 << 63 | exponent << 52 | (bits & 15) << 48)
+            }
+            _ if is_double => f64::from_bits(bits),
+            _ => f32::from_bits(bits as u32) as f64,
+        })
+    }
+
+    pub(super) fn name_arm64_register(&mut self, name: &[u8], to: Option<Vec<u8>>) {
+        let former = put(&mut self.shared.arm64.aliases, name, to);
+        self.remember(Former::RegisterOfArm64(name.to_vec(), former));
+    }
+
+    pub(super) fn begin_arm64_instruction(&mut self) -> Res {
+        match self.target.is_linux() {
+            true => self.align_instruction(),
+            false => Ok(()),
+        }
+    }
+
     pub(super) fn arm64_instruction(&mut self, name: &[u8], t: &mut Text<'_>) -> Res {
         let lower = Lower::new(name);
         if t.eat_word(b".req") {
-            let to = Lower::new(t.word());
+            let (name, to) = (name.to_ascii_lowercase(), t.word().to_ascii_lowercase());
             let aliases = &self.shared.arm64.aliases;
-            let to = aliases
-                .iter()
-                .find(|it| it[0] == *to)
-                .map_or_else(|| to.to_vec(), |it| it[1].clone());
-            self.shared.arm64.forget_alias(&lower);
-            self.shared.arm64.aliases.push([lower.to_vec(), to]);
+            if !aliases.contains_key(&name) && register(&name).is_none() {
+                let to = aliases.get(&to).cloned().unwrap_or(to);
+                self.name_arm64_register(&name, Some(to));
+            }
             return Ok(());
         }
         let (mut name, mut of_all) = (&*lower, None);
@@ -1216,9 +1298,14 @@ impl Assembler {
         if forms.is_empty() {
             return Err("unknown instruction".into());
         }
+        self.begin_arm64_instruction()?;
+        let mut all = self.shared.arm64.forms.all[forms.clone()].iter();
+        let place_of_label = all.find_map(|it| it.place_of_label);
         let mut operands = Vec::with_capacity(5);
         while !t.is_over() {
-            self.arm64_operand(if is_with_word { b"." } else { name }, t, &mut operands)?;
+            let may_be_label = place_of_label == Some(operands.len() as u8);
+            let name = if is_with_word { b"." } else { name };
+            self.arm64_operand(name, may_be_label, t, &mut operands)?;
             if !t.eat(b',') {
                 break;
             }

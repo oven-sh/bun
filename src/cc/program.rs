@@ -809,6 +809,11 @@ impl Compiler {
         self.tu.count_again(at);
     }
 
+    /// By the number that `Interrupted` has for the function.
+    pub fn addresses_of_counters(&self) -> Vec<u64> {
+        self.tu.addresses_of_counters()
+    }
+
     pub fn has_work(&self) -> bool {
         self.tu.g.tier.has_work()
     }
@@ -1051,11 +1056,18 @@ impl Tu {
         }
         for f in core::mem::take(&mut self.g.may_define_labels) {
             let s = self.g.link.syms[f];
-            if self.g.optimizes_ahead()
-                && (s.body == 0 || self.check_body(s.body)? & crate::ir::FN_NO_TIER == 0)
-            {
+            let flags = match (self.g.optimizes_ahead(), s.body) {
+                (false, _) => crate::ir::FN_NO_TIER,
+                (_, 0) => 0,
+                (_, body) => self.check_body_in_turn(body)?,
+            };
+            if s.fl & crate::link::G_LOCAL != 0 && self.lacks_constants(flags) {
+                self.asm.take_back(0);
+            } else if flags & crate::ir::FN_NO_TIER == 0 {
+                self.asm.keep_changes(0);
                 self.g.link.want(f);
             } else {
+                self.asm.take_back(0);
                 self.compile_if_skipped(f)?;
             }
         }
@@ -1126,6 +1138,10 @@ impl Tu {
             let l = &mut self.g.link;
             if !l.defines(f) {
                 l.fail(format!("\"{}\" is defined, and an alias", lossy(l.name(f))));
+            }
+            // No name for a property that keeps its place among the others.
+            if !str::from_utf8(l.name(f)).is_ok_and(|it| it.parse::<u32>().is_err()) {
+                continue;
             }
             interface.exports.push(Export {
                 name: l.name(f).to_vec(),

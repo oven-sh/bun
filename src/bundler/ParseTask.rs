@@ -1167,6 +1167,8 @@ pub mod parse_worker {
                     ),
                     Some(type_attribute(b"c")),
                 );
+                unique_key_for_additional_file.content_hash =
+                    crate::c::hash_of_asset(topts, source.path.text, &source.contents);
                 let mut ast = js_parser::new_lazy_export_ast(
                     bump,
                     &mut topts.define,

@@ -100,6 +100,8 @@ pub const VARIABLES: [core::ops::Range<usize>; 3] = [
     AREAS[NESTED] as usize..AREAS[NESTED + 1] as usize,
     AREAS[BSS] as usize..AREAS[BSS + 1] as usize,
 ];
+/// Those that hold constants.
+pub const UNCHANGING: core::ops::Range<usize> = 0..AREAS[DATA] as usize;
 /// In place of a place that is not to be written to after all.
 pub(crate) const UNUSED: u32 = MARGIN + 8;
 pub(crate) const DOES_NOT_FIT: &str =
@@ -923,6 +925,7 @@ impl Link {
                 CODE
             }
             _ if depth != 0 => NESTED,
+            Holds::Constants if self.runs_here() && size < MB as u64 => CONSTANTS,
             _ if self.runs_here() => [DATA, BSS][(size >= 4096) as usize],
             Holds::Zeros => BSS,
             Holds::ZerosSoFar if size >= 4096 => BSS,

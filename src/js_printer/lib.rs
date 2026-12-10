@@ -10,14 +10,17 @@
 #![feature(adt_const_params)]
 
 pub mod error;
+mod late_fold;
+mod line_limit;
 use bun_sort::SortByNumber;
 pub use error::{Error, Result};
+pub use line_limit::LineLimit;
 
 use bun_collections::VecExt;
 
 use core::ptr::NonNull;
 
-use bun_ast::{ImportKind, ImportRecord};
+use bun_ast::{ImportKind, ImportPhase, ImportRecord};
 use bun_core::MutableString;
 use bun_core::Output;
 use bun_core::strings;
@@ -50,6 +53,7 @@ mod lexer {
 }
 use bun_ast::ImportRecordFlags;
 
+use bun_ast::trivia::{ExprComment, Trivia};
 use bun_sourcemap as SourceMap;
 
 // ──────────────────────────────────────────────────────────────────────────
@@ -62,6 +66,8 @@ use bun_sourcemap as SourceMap;
 #[path = "renamer.rs"]
 pub mod renamer;
 use renamer as rename;
+
+mod print_jsx;
 
 /// Map of mangled property `Ref` → final mangled name bytes.
 // PERF: `Box<[u8]>` values own their bytes —
@@ -681,6 +687,20 @@ pub mod analyze_transpiled_module {
             StringID(idx)
         }
 
+        /// What JSC makes of the attributes that `print_import_attributes` prints.
+        pub(crate) fn fetch_parameters(
+            &mut self,
+            record: &bun_ast::ImportRecord,
+        ) -> FetchParameters {
+            match record.attributes.loader() {
+                None => FetchParameters::None,
+                Some(bun_ast::Loader::Json) => FetchParameters::Json,
+                Some(loader) => {
+                    FetchParameters::host_defined(self.str(loader.type_attribute().as_bytes()))
+                }
+            }
+        }
+
         pub(crate) fn request_module(
             &mut self,
             import_record_path: StringID,
@@ -854,9 +874,6 @@ use bun_core::printer::{
     surrogate_pair_escape,
 };
 
-/// For support JavaScriptCore
-const ASCII_ONLY_ALWAYS_ON_UNLESS_MINIFYING: bool = true;
-
 // Callers widen to i32 at the boundary.
 // PERF: `ascii_only` is a *runtime* arg so the large
 // callers (`write_pre_quoted_string_inner`, `estimate_length_for_utf8`) collapse to a
@@ -977,6 +994,8 @@ macro_rules! ws {
         }
     }};
 }
+
+mod keep_names;
 
 // PERF: `ascii_only`/`quote_char` are runtime args — collapses
 // the monomorphization fan-out; the inner branches are cheap and well-predicted.
@@ -1251,6 +1270,11 @@ pub trait OnSourceMapChunk {
         output: &mut MutableString,
         module_info: Option<&analyze_transpiled_module::ModuleInfo>,
     ) -> crate::Result<()>;
+
+    /// Only asked for with `Options::full_source_map`.
+    fn input_source_map(&self) -> Option<&SourceMap::InputSourceMap> {
+        None
+    }
 }
 
 impl OnSourceMapChunk for core::cell::Cell<Option<SourceMap::Chunk>> {
@@ -1285,6 +1309,11 @@ pub struct Options<'a> {
     pub source_map_handler: Option<SourceMapHandler<'a>>,
     /// `print_ast` hands `source_map_handler` an `InternalSourceMap` whatever the platform.
     pub internal_source_map: bool,
+    /// The source map is for other tools, so it also has the original names.
+    pub full_source_map: bool,
+    pub line_limit: LineLimit<'a>,
+    pub input_source_map: Option<&'a SourceMap::InputSourceMap>,
+    pub trivia: &'a Trivia<'a>,
     pub target: bun_ast::Target,
 
     pub module_info: Option<&'a mut analyze_transpiled_module::ModuleInfo>,
@@ -1302,6 +1331,10 @@ pub struct Options<'a> {
     pub minify_identifiers: bool,
     pub minify_syntax: bool,
     pub print_dce_annotations: bool,
+    /// For `bun pm diff`: drop the quotes and parentheses that the source did not need.
+    pub normalize: bool,
+    /// Never print `</script`, so that the code can be put in an HTML file.
+    pub inline_script: bool,
     /// Marks the braces of object literals in the source map, see `mark_object_brace`.
     pub code_coverage: bool,
 
@@ -1317,8 +1350,10 @@ pub struct Options<'a> {
     pub input_module_type: bundle_opts::ModuleType,
     pub module_type: bundle_opts::Format,
 
-    // /// Used for cross-module inlining of import items when bundling
-    // const_values: Ast.ConstValuesMap = .{},
+    /// Used for cross-module inlining of import items. `Some` turns `late_fold` on.
+    pub const_values: Option<&'a js_ast::ConstValuesMap>,
+    pub keep_names: bool,
+    pub keep_function_text: bool,
     /// Borrowed from `LinkerGraph.ts_enums` (one shared map for the whole
     /// bundle); the printer only reads from it.
     pub ts_enums: Option<&'a TsEnumsMap>,
@@ -1367,6 +1402,10 @@ impl<'a> Default for Options<'a> {
             indent: Indentation::default(),
             source_map_handler: None,
             internal_source_map: false,
+            full_source_map: false,
+            line_limit: LineLimit::default(),
+            input_source_map: None,
+            trivia: &Trivia::EMPTY,
             target: bun_ast::Target::Browser,
             module_info: None,
             input_files_for_dev_server: None,
@@ -1379,12 +1418,17 @@ impl<'a> Default for Options<'a> {
             minify_identifiers: false,
             minify_syntax: false,
             print_dce_annotations: true,
+            normalize: false,
+            inline_script: false,
             code_coverage: false,
             inline_require_and_import_errors: true,
             has_run_symbol_renamer: false,
             require_or_import_meta_source: None,
             input_module_type: bundle_opts::ModuleType::Unknown,
             module_type: bundle_opts::Format::Esm,
+            const_values: None,
+            keep_names: false,
+            keep_function_text: false,
             ts_enums: None,
             import_member_bindings: None,
             has_dynamic_import_items: false,
@@ -1464,8 +1508,11 @@ pub enum PrintResult {
     Err(crate::Error),
 }
 
+#[derive(Default)]
 pub struct PrintResultSuccess {
     pub code: Box<[u8]>,
+    /// `keep_names`: the statements that name the top-level functions of `code`.
+    pub function_names: Box<[u8]>,
     pub source_map: Option<SourceMap::Chunk>,
 }
 
@@ -1475,23 +1522,30 @@ pub struct PrintResultSuccess {
 // this test failure was caused by the packed struct implementation
 #[derive(enumset::EnumSetType)]
 pub enum ExprFlag {
-    ForbidCall,
+    IsNewTarget,
     ForbidIn,
     HasNonOptionalChainParent,
     ExprResultIsUnused,
     IsFollowedByOf,
+    IsPropertyAccessTarget,
+    /// `late_fold` has seen this operand already.
+    ParentWasUnaryOrBinaryOrIfTest,
+    DidKeepName,
 }
 
 pub(crate) type ExprFlagSet = enumset::EnumSet<ExprFlag>;
 
 impl ExprFlag {
+    const ENDS_OPTIONAL_CHAIN: ExprFlagSet =
+        enumset::enum_set!(ExprFlag::IsNewTarget | ExprFlag::HasNonOptionalChainParent);
+
     #[inline]
     pub(crate) fn none() -> ExprFlagSet {
         ExprFlagSet::empty()
     }
     #[inline]
-    pub(crate) fn forbid_call() -> ExprFlagSet {
-        ExprFlag::ForbidCall.into()
+    pub(crate) fn is_new_target() -> ExprFlagSet {
+        ExprFlag::IsNewTarget.into()
     }
     #[inline]
     pub(crate) fn has_non_optional_chain_parent() -> ExprFlagSet {
@@ -1549,7 +1603,6 @@ pub(crate) mod __gated_printer {
         }
     }
 
-    pub(crate) use bun_core::strings::encode_wtf8_rune as encode_wtf8_rune_t;
     pub(crate) struct Printer<'a, W> {
         /// For Bun itself, which loads the text as Latin-1: identifiers and strings are ASCII.
         pub(crate) is_bun_platform: bool,
@@ -1563,15 +1616,18 @@ pub(crate) mod __gated_printer {
         pub(crate) options: Options<'a>,
         pub(crate) export_default_start: i32,
         pub(crate) arrow_expr_start: i32,
-        pub(crate) for_of_init_start: i32,
+        pub(crate) for_init_start: i32,
         pub(crate) prev_op: Op::Code,
         pub(crate) prev_op_end: i32,
         pub(crate) prev_num_end: i32,
-        pub(crate) prev_reg_exp_end: i32,
+        pub(crate) need_space_before_identifier: i32,
+        pub(crate) with_nesting: u32,
+        pub(crate) declares_nan_or_undefined: core::cell::OnceCell<bool>,
         pub(crate) writer: W,
 
         pub(crate) renamer: rename::Renamer<'a>,
         pub(crate) prev_stmt_tag: StmtTag,
+        pub(crate) line_start: crate::line_limit::LineStart,
         pub(crate) source_map_builder: SourceMap::chunk::Builder<'a>,
 
         pub(crate) temporary_bindings: Vec<B::Property>,
@@ -1580,6 +1636,13 @@ pub(crate) mod __gated_printer {
 
         pub(crate) stack_check: bun_core::StackCheck,
         pub(crate) stack_overflowed: bool,
+        /// For the anonymous function or class that is printed next. See `keep_names.rs`.
+        pub(crate) name_to_keep: Option<&'a [u8]>,
+        pub(crate) shadows_naming_global: bool,
+        /// In the parameters or the body of a function of the source. The wrapper of a module has no location.
+        pub(crate) is_in_function: bool,
+        /// In a default value of a destructuring pattern, which libraries parse in `fn.toString()`.
+        pub(crate) is_in_pattern: bool,
 
         pub(crate) was_lazy_export: bool,
         /// Only if `is_bun_platform`.
@@ -1657,6 +1720,7 @@ pub(crate) mod __gated_printer {
 
             if v.wrap {
                 self.print(b"(");
+                // Not needed, but libraries find a match in the "return ((" of `fn.toString()`.
                 v.flags.insert(ExprFlag::ForbidIn);
             }
 
@@ -1685,32 +1749,11 @@ pub(crate) mod __gated_printer {
                         }
                     }
                 }
-                // "**" can't contain certain unary expressions
+                // "**" can't contain a unary expression, which is also how "-1", "!0" and "void 0" print
                 Op::Code::BinPow => {
-                    match &e.left.data {
-                        ExprData::EUnary(left) => {
-                            if Op::Code::unary_assign_target(left.op) == js_ast::AssignTarget::None
-                            {
-                                v.left_level = Level::Call;
-                            }
-                        }
-                        // An enum member can be printed as "-1", and a missing import as "void 0"
-                        ExprData::EAwait(_)
-                        | ExprData::EUndefined(_)
-                        | ExprData::ENumber(_)
-                        | ExprData::EInlinedEnum(_)
-                        | ExprData::EDot(_)
-                        | ExprData::EIndex(_)
-                        | ExprData::EImportIdentifier(_) => {
-                            v.left_level = Level::Call;
-                        }
-                        ExprData::EBoolean(_) | ExprData::EBranchBoolean(_) => {
-                            // When minifying, booleans are printed as "!0 and "!1"
-                            if self.options.minify_syntax {
-                                v.left_level = Level::Call;
-                            }
-                        }
-                        _ => {}
+                    if !matches!(&e.left.data, ExprData::EUnary(left) if Op::Code::unary_assign_target(left.op) != js_ast::AssignTarget::None)
+                    {
+                        v.left_level = Level::Prefix;
                     }
                 }
                 _ => {}
@@ -1727,7 +1770,7 @@ pub(crate) mod __gated_printer {
                 return false;
             }
 
-            v.left_flags = ExprFlagSet::empty();
+            v.left_flags = ExprFlag::ParentWasUnaryOrBinaryOrIfTest.into();
 
             if v.flags.contains(ExprFlag::ForbidIn) {
                 v.left_flags.insert(ExprFlag::ForbidIn);
@@ -1744,7 +1787,7 @@ pub(crate) mod __gated_printer {
         fn binary_visit_right_and_finish(&mut self, v: &BinaryExpressionVisitor<'a>) {
             let e = v.e;
             let entry = v.entry;
-            let mut flags = ExprFlagSet::empty();
+            let mut flags = ExprFlagSet::from(ExprFlag::ParentWasUnaryOrBinaryOrIfTest);
 
             if e.op != Op::Code::BinComma {
                 self.print_space();
@@ -1760,6 +1803,7 @@ pub(crate) mod __gated_printer {
                 self.prev_op_end = self.writer.written();
             }
 
+            self.print_newline_past_line_limit();
             self.print_space();
 
             // The result of the right operand of the comma operator is unused if the caller doesn't use it
@@ -1771,6 +1815,9 @@ pub(crate) mod __gated_printer {
                 flags.insert(ExprFlag::ForbidIn);
             }
 
+            if self.keeps_names() && e.op.names_anonymous_function() {
+                self.propagate_name_of_target(&e.left, &e.right);
+            }
             self.print_expr(e.right, v.right_level, flags);
 
             if v.wrap {
@@ -1992,9 +2039,11 @@ pub(crate) mod __gated_printer {
 
         #[inline]
         pub(crate) fn print_space_before_identifier(&mut self) {
-            if self.writer.written() > 0
-                && (lexer::is_identifier_continue(self.writer.prev_char() as i32)
-                    || self.writer.written() == self.prev_reg_exp_end)
+            // Only an identifier can end in a character that is not ASCII
+            let prev = self.writer.prev_char();
+            if !prev.is_ascii()
+                || lexer::is_identifier_continue(i32::from(prev))
+                || self.writer.written() == self.need_space_before_identifier
             {
                 self.print(b" ");
             }
@@ -2013,9 +2062,28 @@ pub(crate) mod __gated_printer {
             Level::Comma
         }
 
+        /// "with (x) NaN" may mean "x.NaN", and without a renamer a variable can have either name.
+        fn may_shadow_nan_or_undefined(&self) -> bool {
+            self.with_nesting != 0
+                || (!self.options.has_run_symbol_renamer
+                    && *self.declares_nan_or_undefined.get_or_init(|| {
+                        let mut symbols = self.symbols().symbols_for_source.iter().flatten();
+                        symbols.any(|symbol| {
+                            matches!(symbol.original_name, b"NaN" | b"undefined")
+                                && symbol.kind != js_ast::symbol::Kind::Unbound
+                        })
+                    }))
+        }
+
+        fn prints_infinity_as_division(&self) -> bool {
+            self.options.minify_syntax
+                || !self.options.has_run_symbol_renamer
+                || self.with_nesting != 0
+        }
+
         #[inline]
         pub(crate) fn print_undefined(&mut self, loc: bun_ast::Loc, level: Level) {
-            if self.options.minify_syntax {
+            if self.options.minify_syntax || self.may_shadow_nan_or_undefined() {
                 if level.gte(Level::Prefix) {
                     self.add_source_mapping(loc);
                     self.print(b"(void 0)");
@@ -2048,7 +2116,10 @@ pub(crate) mod __gated_printer {
         }
 
         pub(crate) fn print_block_body(&mut self, stmts: &[Stmt]) {
-            for stmt in stmts {
+            for stmt in self.print_prologue_and_function_names(stmts) {
+                if self.can_omit_statement(stmt) {
+                    continue;
+                }
                 self.print_semicolon_if_needed();
                 self.print_stmt(*stmt).expect("unreachable");
             }
@@ -2069,7 +2140,7 @@ pub(crate) mod __gated_printer {
                 self.unindent();
                 self.print_indent();
             }
-            if let Some(cbl) = close_brace_loc {
+            if let Some(cbl) = close_brace_loc.or_else(|| self.close_brace_loc(loc)) {
                 if cbl.start > loc.start {
                     self.add_source_mapping(cbl);
                 }
@@ -2110,7 +2181,7 @@ pub(crate) mod __gated_printer {
             let mut needs_comma = false;
             'decls: while !decls.is_empty() {
                 if needs_comma {
-                    self.print(b",");
+                    self.print_comma(true);
                     self.print_space();
                 }
                 needs_comma = true;
@@ -2293,6 +2364,7 @@ pub(crate) mod __gated_printer {
 
                 if let Some(value) = &decls[0].value {
                     self.print_whitespacer(ws!(b" = "));
+                    self.propagate_name_of_binding(decls[0].binding, value);
                     self.print_expr(*value, Level::Comma, flags);
                 }
                 decls = &decls[1..];
@@ -2340,14 +2412,66 @@ pub(crate) mod __gated_printer {
         pub(crate) fn add_source_mapping_for_name(
             &mut self,
             location: bun_ast::Loc,
-            _name: &[u8],
-            _ref: Ref,
+            name: &[u8],
+            ref_: Ref,
         ) {
             if !self.generate_source_map {
                 return;
             }
-            // TODO: esbuild does this to make the source map more accurate with E.NameOfSymbol
+            if self.options.full_source_map {
+                return self.add_source_mapping_with_original_name(location, name, ref_);
+            }
             self.add_source_mapping(location);
+        }
+
+        #[inline(never)]
+        fn add_source_mapping_with_original_name(
+            &mut self,
+            location: bun_ast::Loc,
+            name: &[u8],
+            ref_: Ref,
+        ) {
+            let symbols = self.symbols();
+            match symbols.get_const(symbols.follow(ref_)) {
+                Some(symbol) if symbol.original_name != name => {
+                    self.source_map_builder.add_source_mapping_for_name(
+                        location,
+                        symbol.original_name,
+                        self.writer.slice(),
+                    )
+                }
+                _ => self.add_source_mapping(location),
+            }
+        }
+
+        /// For a name that no stack frame points at, which the runtime's maps leave out.
+        fn add_optional_source_mapping_for_name(&mut self, name: js_ast::LocRef) {
+            if self.options.full_source_map {
+                self.add_source_mapping_for_name(
+                    name.loc,
+                    self.name_for_symbol(name.ref_),
+                    name.ref_,
+                );
+            }
+        }
+
+        /// Not for Bun, whose stack traces would change: JavaScriptCore reports an error at the end of
+        /// an identifier, which can be where the next token is.
+        fn maps_every_token(&self) -> bool {
+            self.options.full_source_map && !self.is_bun_platform
+        }
+
+        fn close_brace_loc(&self, open_brace_loc: bun_ast::Loc) -> Option<bun_ast::Loc> {
+            if !self.maps_every_token() {
+                return None;
+            }
+            self.options.trivia.close_brace_loc(open_brace_loc)
+        }
+
+        fn print_symbol_at(&mut self, location: bun_ast::Loc, ref_: Ref) {
+            let name = self.name_for_symbol(ref_);
+            self.add_source_mapping_for_name(location, name, ref_);
+            self.print_identifier(name);
         }
 
         pub(crate) fn print_symbol(&mut self, ref_: Ref) {
@@ -2370,21 +2494,16 @@ pub(crate) mod __gated_printer {
             open_paren_loc: Option<bun_ast::Loc>,
             args: &[G::Arg],
             has_rest_arg: bool,
-            // is_arrow can be used for minifying later
-            _is_arrow: bool,
         ) {
-            let wrap = true;
-
-            if wrap {
-                if let Some(loc) = open_paren_loc {
-                    self.add_source_mapping(loc);
-                }
-                self.print(b"(");
+            // Never "a=>b", unlike in esbuild: libraries look for the parentheses in `fn.toString()`.
+            if let Some(loc) = open_paren_loc {
+                self.add_source_mapping(loc);
             }
+            self.print(b"(");
 
             for (i, arg) in args.iter().enumerate() {
                 if i != 0 {
-                    self.print(b",");
+                    self.print_comma(true);
                     self.print_space();
                 }
 
@@ -2396,27 +2515,33 @@ pub(crate) mod __gated_printer {
 
                 if let Some(default) = &arg.default {
                     self.print_whitespacer(ws!(b" = "));
+                    self.propagate_name_of_binding(arg.binding, default);
                     self.print_expr(*default, Level::Comma, ExprFlag::none());
                 }
             }
 
-            if wrap {
-                self.print(b")");
-            }
+            self.print(b")");
         }
 
         pub(crate) fn print_func(&mut self, func: &G::Fn) {
+            let was_in_function = self.is_in_function;
+            self.is_in_function |= !func.body.loc.is_empty();
             self.print_fn_args(
                 Some(func.open_parens_loc),
                 slice_of(func.args),
                 func.flags.contains(G::FnFlags::HasRestArg),
-                false,
             );
             self.print_space();
             self.print_block(func.body.loc, slice_of(func.body.stmts), None);
+            self.is_in_function = was_in_function;
         }
 
         pub(crate) fn print_class(&mut self, class: &G::Class) {
+            let name_to_keep = if self.keeps_names() {
+                self.class_name_to_keep(class)
+            } else {
+                None
+            };
             if let Some(extends) = &class.extends {
                 self.print(b" extends");
                 self.print_space();
@@ -2429,6 +2554,10 @@ pub(crate) mod __gated_printer {
             self.print(b"{");
             self.print_newline();
             self.indent();
+
+            if let Some(name) = name_to_keep {
+                self.print_class_name_block(name);
+            }
 
             for item in slice_of(class.properties).iter() {
                 self.print_semicolon_if_needed();
@@ -2484,7 +2613,52 @@ pub(crate) mod __gated_printer {
             }
         }
 
+        /// "/* @__PURE__ */ (() => a)()" => "a", now that tree shaking is over and the comment is not printed.
+        #[inline]
+        fn value_of_pure_iife(&self, call: &E::Call, level: Level) -> Option<Expr> {
+            let arrow = call.target.data.e_arrow()?;
+            let [
+                Stmt {
+                    data: StmtData::SReturn(only),
+                    ..
+                },
+            ] = arrow.body.stmts.slice()
+            else {
+                return None;
+            };
+            let can_be_inlined = self.options.minify_syntax
+                && !self.options.keep_function_text
+                && self.options.minify_whitespace
+                && !self.options.print_dce_annotations
+                && call.can_be_unwrapped_if_unused == E::CallUnwrap::IfUnused
+                && call.args.is_empty()
+                && arrow.args.is_empty()
+                && !arrow.is_async
+                // Not a callee or the operand of "delete", which look at the kind of expression
+                && level.lt(Level::Conditional);
+            only.value
+                .filter(|value| can_be_inlined && !value.is_anonymous_named())
+        }
+
         pub(crate) fn print_non_negative_float(&mut self, float: f64) {
+            if self.options.minify_whitespace
+                && !self.is_json
+                && (float >= 1000.0 || float.fract() != 0.0)
+                && let Some(text) = js_ast::number_literal::shortest_literal(&mut [0; 32], float)
+            {
+                self.print(text);
+                if !text.iter().all(u8::is_ascii_digit) {
+                    return;
+                }
+            } else {
+                self.print_readable_float(float);
+            }
+
+            // Remember the end of the latest number
+            self.prev_num_end = self.writer.written();
+        }
+
+        fn print_readable_float(&mut self, float: f64) {
             // Is this actually an integer?
             // @setRuntimeSafety(false) / @setFloatMode(.optimized) have no Rust equivalent.
             let floored = float.floor();
@@ -2508,29 +2682,48 @@ pub(crate) mod __gated_printer {
                 return;
             }
 
+            // As Number.prototype.toString
+            if !self.is_json && !(1e-6..1e21).contains(&float) {
+                let _ = self.fmt(format_args!("{:e}", float));
+                return;
+            }
+
             // `Display` for f64 emits the shortest digit string that
             // round-trips, never scientific notation.
             let _ = self.fmt(format_args!("{}", float));
         }
 
-        pub(crate) fn print_string_characters_utf8(&mut self, text: &[u8], quote: u8) {
-            debug_assert!(matches!(quote, b'\'' | b'"' | b'`'));
-            let mut writer = self.writer.std_writer();
-            let _ = write_pre_quoted_string_inner::<_, { Encoding::Utf8 }>(
-                text,
-                &mut writer,
-                quote,
-                self.is_bun_platform,
-                self.is_json,
-            );
+        pub(crate) fn print_string_characters_utf8(&mut self, mut text: &[u8], quote: u8) {
+            while self.options.inline_script
+                && let Some(slash) = strings::index_of_closing_tag(text, b"/script")
+                && let Some((before, after)) = text.split_at_checked(slash)
+            {
+                self.print_unquoted::<{ Encoding::Utf8 }>(before, quote);
+                self.print(b"\\");
+                text = after;
+            }
+            self.print_unquoted::<{ Encoding::Utf8 }>(text, quote);
         }
 
-        pub(crate) fn print_string_characters_utf16(&mut self, text: &[u16], quote: u8) {
+        pub(crate) fn print_string_characters_utf16(&mut self, mut text: &[u16], quote: u8) {
+            while self.options.inline_script
+                && let Some(tag) = (0..text.len())
+                    .find(|&i| strings::has_prefix_case_insensitive_t(&text[i..], b"</script"))
+                && let Some((before, after)) = text.split_at_checked(tag + 1)
+            {
+                self.print_unquoted::<{ Encoding::Utf16 }>(bun_core::slice_as_bytes(before), quote);
+                self.print(b"\\");
+                text = after;
+            }
+            self.print_unquoted::<{ Encoding::Utf16 }>(bun_core::slice_as_bytes(text), quote);
+        }
+
+        #[inline]
+        fn print_unquoted<const ENCODING: Encoding>(&mut self, text: &[u8], quote: u8) {
             debug_assert!(matches!(quote, b'\'' | b'"' | b'`'));
-            let slice = bun_core::slice_as_bytes(text);
             let mut writer = self.writer.std_writer();
-            let _ = write_pre_quoted_string_inner::<_, { Encoding::Utf16 }>(
-                slice,
+            let _ = write_pre_quoted_string_inner::<_, ENCODING>(
+                text,
                 &mut writer,
                 quote,
                 self.is_bun_platform,
@@ -2555,12 +2748,12 @@ pub(crate) mod __gated_printer {
         }
 
         #[inline]
-        fn symbols(&self) -> &'a js_ast::symbol::Map<'a> {
+        pub(crate) fn symbols(&self) -> &'a js_ast::symbol::Map<'a> {
             self.renamer.symbols
         }
 
         #[inline]
-        fn name_for_symbol(&self, ref_: Ref) -> &'a [u8] {
+        pub(crate) fn name_for_symbol(&self, ref_: Ref) -> &'a [u8] {
             self.renamer.name_for_symbol(ref_)
         }
 
@@ -2602,15 +2795,13 @@ pub(crate) mod __gated_printer {
             &mut self,
             import_record_index: u32,
             was_unwrapped_require: bool,
-            leading_interior_comments: &[G::Comment],
+            leading_interior_comments: &[ExprComment<'_>],
             import_options: Expr,
             level_: Level,
             flags: ExprFlagSet,
         ) {
-            let _ = leading_interior_comments; // TODO:
-
             let mut level = level_;
-            let wrap = level.gte(Level::New) || flags.contains(ExprFlag::ForbidCall);
+            let wrap = level.gte(Level::New) || flags.contains(ExprFlag::IsNewTarget);
             if wrap {
                 self.print(b"(");
             }
@@ -2670,10 +2861,17 @@ pub(crate) mod __gated_printer {
 
                 // Internal "import()" of async ESM
                 if record.kind == ImportKind::Dynamic && meta.is_wrapper_async {
+                    if meta.exports_ref.is_valid() {
+                        self.print(b"(");
+                    }
                     self.print_space_before_identifier();
                     self.print_symbol(meta.wrapper_ref);
                     self.print(b"()");
                     if meta.exports_ref.is_valid() {
+                        // A wrapper that is still on the stack has no promise yet
+                        self.print_whitespacer(ws!(b" || Promise.resolve().then("));
+                        self.print_symbol(meta.wrapper_ref);
+                        self.print(b"))");
                         let _ = self.print_dot_then_prefix();
                         self.print_space_before_identifier();
                         if namespace_unused {
@@ -2732,6 +2930,10 @@ pub(crate) mod __gated_printer {
                     let path = &input_files[record.source_index.get() as usize].path;
                     self.print_string_literal_utf8(path.pretty, false);
                     self.print(b")");
+                } else if !has_side_effects && record.kind != ImportKind::Dynamic {
+                    // An operand of a comma cannot be left out
+                    self.print_space_before_identifier();
+                    self.print(b"0");
                 } else if !meta.was_unwrapped_require {
                     // Call the wrapper
                     if meta.wrapper_ref.is_valid() {
@@ -2801,7 +3003,11 @@ pub(crate) mod __gated_printer {
             if record.kind != ImportKind::Dynamic {
                 self.print_space_before_identifier();
 
-                if self.options.inline_require_and_import_errors {
+                if self.options.inline_require_and_import_errors
+                    && !record.flags.contains(
+                        ImportRecordFlags::WAS_ALIASED_REQUIRE | ImportRecordFlags::WAS_UNRESOLVED,
+                    )
+                {
                     if record.path.is_disabled
                         && record.flags.contains(
                             ImportRecordFlags::HANDLES_IMPORT_ERRORS
@@ -2866,6 +3072,7 @@ pub(crate) mod __gated_printer {
                 }
 
                 self.print(b"(");
+                self.print_expr_comments_at_loc(record.range.loc);
                 self.print_import_record_path(record);
                 self.print(b")");
 
@@ -2909,7 +3116,8 @@ pub(crate) mod __gated_printer {
 
             // Allow it to fail at runtime, if it should
             if module_type != bundle_opts::Format::InternalBakeDev {
-                self.print(b"import(");
+                self.print_import_call_start(record.phase);
+                self.print_expr_comments(leading_interior_comments);
                 self.print_import_record_path(record);
             } else {
                 self.print_symbol(self.options.hmr_ref);
@@ -2931,9 +3139,16 @@ pub(crate) mod __gated_printer {
 
             // For CJS modules, unwrap the default export and convert to ESM
             if wrap_with_to_esm {
-                self.print(b".then((m)=>");
+                // The renamer does not know about this parameter
+                let is_taken = self.name_for_symbol(self.options.to_esm_ref) == b"m";
+                let param = if is_taken { b"n" } else { b"m" };
+                self.print(b".then((");
+                self.print(param);
+                self.print(b")=>");
                 self.print_symbol(self.options.to_esm_ref);
-                self.print(b"(m.default");
+                self.print(b"(");
+                self.print(param);
+                self.print(b".default");
                 if self.options.input_module_type == bundle_opts::ModuleType::Esm {
                     self.print(b",1");
                 }
@@ -2942,6 +3157,14 @@ pub(crate) mod __gated_printer {
 
             if wrap || wrap_preload {
                 self.print(b")");
+            }
+        }
+
+        fn print_import_call_start(&mut self, phase: ImportPhase) {
+            match phase {
+                ImportPhase::Evaluation => self.print(b"import("),
+                ImportPhase::Defer => self.print(b"import.defer("),
+                ImportPhase::Source => self.print(b"import.source("),
             }
         }
 
@@ -2956,10 +3179,47 @@ pub(crate) mod __gated_printer {
             self.print(b")");
         }
 
-        #[inline]
+        /// What starts at `comment_start` starts after the comment that was just printed there.
+        fn restore_expr_start_flags(&mut self, comment_start: i32) {
+            let comment_end = self.writer.written();
+            for start in [
+                &mut self.stmt_start,
+                &mut self.export_default_start,
+                &mut self.arrow_expr_start,
+                &mut self.for_init_start,
+            ] {
+                if *start == comment_start {
+                    *start = comment_end;
+                }
+            }
+        }
+
+        #[cold]
+        fn print_no_side_effects_comment(&mut self) {
+            if self.options.print_dce_annotations && !self.options.minify_whitespace {
+                self.print(b"/* @__NO_SIDE_EFFECTS__ */ ");
+            }
+        }
+
+        fn print_no_side_effects_comment_line(&mut self, func: &G::Fn) {
+            if func.flags.contains(G::FnFlags::HasNoSideEffectsComment)
+                && self.options.print_dce_annotations
+                && !self.options.minify_whitespace
+            {
+                self.print_indent();
+                self.print(b"// @__NO_SIDE_EFFECTS__\n");
+            }
+        }
+
         pub(crate) fn print_pure(&mut self) {
             if self.options.print_dce_annotations {
+                let comment_start = self.writer.written();
+                // Avoid forming a single-line comment
+                if self.writer.prev_char() == b'/' {
+                    self.print(b" ");
+                }
                 self.print_whitespacer(ws!(b"/* @__PURE__ */ "));
+                self.restore_expr_start_flags(comment_start);
             }
         }
 
@@ -3039,7 +3299,7 @@ pub(crate) mod __gated_printer {
                     } else {
                         self.print_clause_alias(item.alias.slice());
                         self.print(b" as ");
-                        self.add_source_mapping(item.alias_loc);
+                        self.add_source_mapping_for_name(item.alias_loc, name, item.name.ref_);
                         self.print_identifier(name);
                     }
                 }
@@ -3081,12 +3341,58 @@ pub(crate) mod __gated_printer {
             }
         }
 
+        /// The name to print for a property key, if it needs no quotes.
         #[inline]
-        pub(crate) fn can_print_identifier_utf16(&self, name: &[u16]) -> bool {
-            if self.is_bun_platform || ASCII_ONLY_ALWAYS_ON_UNLESS_MINIFYING {
-                lexer::is_latin1_identifier_u16(name)
+        fn key_as_identifier<'k>(
+            &self,
+            key: &'k E::String,
+            flags: js_ast::flags::PropertySet,
+        ) -> Option<&'k [u8]>
+        where
+            'a: 'k,
+        {
+            if self.is_json
+                || (flags.contains(js_ast::flags::Property::PreferQuotedKey)
+                    && !self.options.normalize)
+            {
+                None
+            } else if key.is_utf8() {
+                Some(key.slice8()).filter(|name| lexer::is_identifier(name))
             } else {
-                lexer::is_identifier_utf16(name)
+                lexer::is_latin1_identifier_u16(key.slice16())
+                    .then(|| bun_core::handle_oom(key.string(self.bump)))
+            }
+        }
+
+        /// JavaScriptCore takes no hint from parentheses around a function.
+        #[inline]
+        fn keeps_function_parentheses(&self) -> bool {
+            !self.is_bun_platform
+                && !self.options.normalize
+                && !self.options.keep_function_text
+                && !self.is_in_pattern
+        }
+
+        /// Whether `value` is printed as the identifier `name`.
+        #[inline]
+        fn prints_as_name(&self, value: &Expr, name: &[u8]) -> bool {
+            if self.folds_late() && self.imported_const_value(value).is_some() {
+                return false;
+            }
+            match &value.data {
+                ExprData::EIdentifier(e) => {
+                    !self.is_deferred_require(e.ref_) && name == self.name_for_symbol(e.ref_)
+                }
+                ExprData::EImportIdentifier(e) => {
+                    let symbol = self.symbols().get_const(self.symbols().follow(e.ref_));
+                    self.options.input_files_for_dev_server.is_none()
+                        && symbol.is_some_and(|symbol| {
+                            symbol.namespace_alias.is_none()
+                                && symbol.import_item_status != js_ast::ImportItemStatus::Missing
+                        })
+                        && name == self.name_for_symbol(e.ref_)
+                }
+                _ => false,
             }
         }
 
@@ -3147,13 +3453,16 @@ pub(crate) mod __gated_printer {
             Ok(())
         }
 
-        pub(crate) fn print_expr(&mut self, expr: Expr, level: Level, in_flags: ExprFlagSet) {
+        pub(crate) fn print_expr(&mut self, mut expr: Expr, level: Level, in_flags: ExprFlagSet) {
             if !self.stack_check.is_safe_to_recurse() {
                 self.stack_overflowed = true;
                 return;
             }
 
             let mut flags = in_flags;
+            if self.folds_late() {
+                expr = self.late_fold_with_flags(expr, &mut flags);
+            }
 
             match &expr.data {
                 ExprData::EMissing(_) => {}
@@ -3213,9 +3522,13 @@ pub(crate) mod __gated_printer {
                     }
                 }
                 ExprData::EImportMetaMain(data) => {
-                    if self.options.module_type == bundle_opts::Format::Esm
-                        && self.options.target != bun_ast::Target::Node
-                    {
+                    let has_import_meta_main = match self.options.module_type {
+                        bundle_opts::Format::Esm => self.options.target != bun_ast::Target::Node,
+                        // Bun loads an IIFE that was built for it as an ES module
+                        bundle_opts::Format::Iife => self.options.target.is_bun(),
+                        _ => false,
+                    };
+                    if has_import_meta_main {
                         // Node.js doesn't support import.meta.main
                         // Most of the time, leave it in there
                         let wrap = data.inverted && level.gte(Level::Prefix);
@@ -3260,7 +3573,11 @@ pub(crate) mod __gated_printer {
                             self.print_whitespacer(ws!(b".main == "));
                         }
 
-                        if self.options.target == bun_ast::Target::Node {
+                        if self.options.module_type == bundle_opts::Format::Iife {
+                            // A script in a browser has no "module"
+                            self.print(b"(typeof module");
+                            self.print_whitespacer(ws!(b" == \"object\" && module)"));
+                        } else if self.options.target == bun_ast::Target::Node {
                             // "__require.module"
                             if let Some(require) = self.options.require_ref {
                                 self.print_symbol(require);
@@ -3366,19 +3683,12 @@ pub(crate) mod __gated_printer {
                     self.add_source_mapping(expr.loc);
                     self.print(b"new");
                     self.print_space();
-                    self.print_expr(e.target, Level::New, ExprFlag::forbid_call());
+                    self.print_expr(e.target, Level::New, ExprFlag::is_new_target());
                     let args = e.args.slice();
                     if !args.is_empty() || level.gte(Level::Postfix) {
                         self.print(b"(");
 
-                        if !args.is_empty() {
-                            self.print_expr(args[0], Level::Comma, ExprFlag::none());
-                            for arg in &args[1..] {
-                                self.print(b",");
-                                self.print_space();
-                                self.print_expr(*arg, Level::Comma, ExprFlag::none());
-                            }
-                        }
+                        self.print_call_args(args);
 
                         if e.close_parens_loc.start > expr.loc.start {
                             self.add_source_mapping(e.close_parens_loc);
@@ -3392,7 +3702,11 @@ pub(crate) mod __gated_printer {
                     }
                 }
                 ExprData::ECall(e) => {
-                    let mut wrap = level.gte(Level::New) || flags.contains(ExprFlag::ForbidCall);
+                    if let Some(value) = self.value_of_pure_iife(e, level) {
+                        return self.print_expr(value, level, flags);
+                    }
+
+                    let mut wrap = level.gte(Level::New) || flags.contains(ExprFlag::IsNewTarget);
                     let mut target_flags = ExprFlag::none();
                     if e.optional_chain.is_none() {
                         target_flags = ExprFlag::has_non_optional_chain_parent();
@@ -3411,25 +3725,16 @@ pub(crate) mod __gated_printer {
                     }
 
                     if has_pure_comment {
-                        let was_stmt_start = self.stmt_start == self.writer.written();
                         self.print_pure();
-                        if was_stmt_start {
-                            self.stmt_start = self.writer.written();
-                        }
                     }
+                    let target = self.late_fold(e.target);
                     // We only want to generate an unbound eval() in CommonJS
                     let is_unbound_eval = e.kind != E::CallKind::DirectEval
-                        && self.is_unbound_eval_identifier(e.target)
+                        && self.is_unbound_eval_identifier(target)
                         && e.optional_chain.is_none();
 
-                    if is_unbound_eval {
-                        self.print(b"(0,");
-                        self.print_space();
-                        self.print_expr(e.target, Level::Postfix, ExprFlag::none());
-                        self.print(b")");
-                    } else {
-                        self.print_callee(e.target, target_flags);
-                    }
+                    let is_indirect = is_unbound_eval || self.must_drop_this(e.kind, &target);
+                    self.print_callee(target, false, is_indirect, target_flags);
 
                     if e.optional_chain == Some(js_ast::OptionalChain::Start) {
                         self.print(b"?.");
@@ -3437,14 +3742,7 @@ pub(crate) mod __gated_printer {
                     self.print(b"(");
                     let args = e.args.slice();
 
-                    if !args.is_empty() {
-                        self.print_expr(args[0], Level::Comma, ExprFlag::none());
-                        for arg in &args[1..] {
-                            self.print(b",");
-                            self.print_space();
-                            self.print_expr(*arg, Level::Comma, ExprFlag::none());
-                        }
-                    }
+                    self.print_call_args(args);
                     if e.close_paren_loc.start > expr.loc.start {
                         self.add_source_mapping(e.close_paren_loc);
                     }
@@ -3505,7 +3803,7 @@ pub(crate) mod __gated_printer {
                     );
                 }
                 ExprData::ERequireResolveString(e) => {
-                    let wrap = level.gte(Level::New) || flags.contains(ExprFlag::ForbidCall);
+                    let wrap = level.gte(Level::New) || flags.contains(ExprFlag::IsNewTarget);
                     if wrap {
                         self.print(b"(");
                     }
@@ -3536,21 +3834,23 @@ pub(crate) mod __gated_printer {
                 }
                 ExprData::EImport(e) => {
                     // Handle non-string expressions
-                    if e.is_import_record_null() {
-                        let wrap = level.gte(Level::New) || flags.contains(ExprFlag::ForbidCall);
+                    if let Some(phase) = e.phase_without_record() {
+                        let wrap = level.gte(Level::New) || flags.contains(ExprFlag::IsNewTarget);
                         if wrap {
                             self.print(b"(");
                         }
 
                         self.print_space_before_identifier();
                         self.add_source_mapping(expr.loc);
-                        if self.options.module_type == bundle_opts::Format::InternalBakeDev {
+                        if self.options.module_type == bundle_opts::Format::InternalBakeDev
+                            && phase == ImportPhase::Evaluation
+                        {
                             self.print_symbol(self.options.hmr_ref);
                             self.print(b".dynamicImport(");
                         } else {
-                            self.print(b"import(");
+                            self.print_import_call_start(phase);
                         }
-                        // TODO: leading_interior_comments
+                        self.print_expr_comments(self.options.trivia.import_comments.at(expr.loc));
                         self.print_expr(e.expr, Level::Comma, ExprFlag::none());
 
                         if !e.options.is_missing() {
@@ -3558,7 +3858,6 @@ pub(crate) mod __gated_printer {
                             self.print_expr(e.options, Level::Comma, ExprFlagSet::empty());
                         }
 
-                        // TODO: leading_interior_comments
                         self.print(b")");
                         if wrap {
                             self.print(b")");
@@ -3568,7 +3867,7 @@ pub(crate) mod __gated_printer {
                         self.print_require_or_import_expr(
                             e.import_record_index,
                             false,
-                            &[], // e.leading_interior_comments,
+                            self.options.trivia.import_comments.at(expr.loc),
                             e.options,
                             level,
                             flags,
@@ -3583,8 +3882,9 @@ pub(crate) mod __gated_printer {
                         flags.insert(ExprFlag::HasNonOptionalChainParent);
 
                         // Inline cross-module TypeScript enum references here
-                        if let Some(inlined) =
-                            self.try_to_get_imported_enum_value(e.target, &e.name)
+                        if e.is_import_property_use
+                            && let Some(inlined) =
+                                self.try_to_get_imported_enum_value(e.target, &e.name)
                         {
                             self.print_inlined_enum(inlined, &e.name, level);
                             return;
@@ -3596,15 +3896,18 @@ pub(crate) mod __gated_printer {
                             return;
                         }
                     } else {
-                        if flags.contains(ExprFlag::HasNonOptionalChainParent) {
+                        if !flags.is_disjoint(ExprFlag::ENDS_OPTIONAL_CHAIN) {
                             wrap = true;
                             self.print(b"(");
                         }
-                        flags.remove(ExprFlag::HasNonOptionalChainParent);
+                        flags -= ExprFlag::ENDS_OPTIONAL_CHAIN;
                     }
-                    flags &= ExprFlag::HasNonOptionalChainParent | ExprFlag::ForbidCall;
 
-                    self.print_expr(e.target, Level::Postfix, flags);
+                    self.print_expr(
+                        e.target,
+                        Level::Postfix,
+                        (flags & ExprFlag::ENDS_OPTIONAL_CHAIN) | ExprFlag::IsPropertyAccessTarget,
+                    );
 
                     if lexer::is_identifier(&e.name) {
                         if is_optional_chain {
@@ -3617,6 +3920,7 @@ pub(crate) mod __gated_printer {
                             self.print(b".");
                         }
 
+                        self.print_newline_past_line_limit();
                         self.add_source_mapping(e.name_loc);
                         self.print_identifier(&e.name);
                     } else {
@@ -3638,7 +3942,9 @@ pub(crate) mod __gated_printer {
                     if e.optional_chain.is_none() {
                         flags.insert(ExprFlag::HasNonOptionalChainParent);
 
-                        if let Some(str) = e.index.data.as_e_string() {
+                        if e.is_import_property_use
+                            && let Some(str) = e.index.data.as_e_string()
+                        {
                             let str = str.flattened(self.bump);
                             if str.is_utf8() {
                                 if let Some(value) =
@@ -3660,16 +3966,18 @@ pub(crate) mod __gated_printer {
                             return;
                         }
                     } else {
-                        if flags.contains(ExprFlag::HasNonOptionalChainParent) {
+                        if !flags.is_disjoint(ExprFlag::ENDS_OPTIONAL_CHAIN) {
                             wrap = true;
                             self.print(b"(");
                         }
-                        flags.remove(ExprFlag::HasNonOptionalChainParent);
+                        flags -= ExprFlag::ENDS_OPTIONAL_CHAIN;
                     }
 
-                    // The index target is not directly followed by `of`.
-                    flags.remove(ExprFlag::IsFollowedByOf);
-                    self.print_expr(e.target, Level::Postfix, flags);
+                    self.print_expr(
+                        e.target,
+                        Level::Postfix,
+                        (flags & ExprFlag::ENDS_OPTIONAL_CHAIN) | ExprFlag::IsPropertyAccessTarget,
+                    );
 
                     let is_optional_chain_start =
                         e.optional_chain == Some(js_ast::OptionalChain::Start);
@@ -3682,8 +3990,7 @@ pub(crate) mod __gated_printer {
                             if !is_optional_chain_start {
                                 self.print(b".");
                             }
-                            self.add_source_mapping(e.index.loc);
-                            self.print_symbol(priv_.ref_);
+                            self.print_symbol_at(e.index.loc, priv_.ref_);
                         }
                         _ => {
                             self.print(b"[");
@@ -3703,27 +4010,43 @@ pub(crate) mod __gated_printer {
                         self.print(b"(");
                         flags.remove(ExprFlag::ForbidIn);
                     }
-                    self.print_expr(e.test, Level::Conditional, flags);
+                    // "((a?.b) ? c : d)()": libraries find a match in the "return ((" of `fn.toString()`.
+                    let inherited = ExprFlag::ForbidIn | ExprFlag::HasNonOptionalChainParent;
+                    self.print_expr(
+                        e.test,
+                        Level::Conditional,
+                        (flags & inherited) | ExprFlag::ParentWasUnaryOrBinaryOrIfTest,
+                    );
                     self.print_space();
                     self.print(b"?");
+                    self.print_newline_past_line_limit();
                     self.print_space();
                     self.print_expr(e.yes, Level::Yield, ExprFlag::none());
                     self.print_space();
                     self.print(b":");
+                    self.print_newline_past_line_limit();
                     self.print_space();
-                    flags.insert(ExprFlag::ForbidIn);
-                    self.print_expr(e.no, Level::Yield, flags);
+                    self.print_expr(e.no, Level::Yield, flags & ExprFlag::ForbidIn);
                     if wrap {
                         self.print(b")");
                     }
                 }
                 ExprData::EArrow(e) => {
-                    let wrap = level.gte(Level::Assign);
+                    if self.keeps_names() && self.keep_expr_symbol_name(expr, level, flags) {
+                        return;
+                    }
+                    let wrap = level.gte(Level::Assign)
+                        || (e.flags.contains(js_ast::flags::Arrow::IsParenthesized)
+                            && self.keeps_function_parentheses());
 
                     if wrap {
                         self.print(b"(");
+                        flags.remove(ExprFlag::ForbidIn);
                     }
 
+                    if expr.has_no_side_effects_comment() {
+                        self.print_no_side_effects_comment();
+                    }
                     if e.is_async {
                         self.add_source_mapping(expr.loc);
                         self.print_space_before_identifier();
@@ -3731,11 +4054,12 @@ pub(crate) mod __gated_printer {
                         self.print_space();
                     }
 
+                    let was_in_function = self.is_in_function;
+                    self.is_in_function |= !e.body.loc.is_empty();
                     self.print_fn_args(
                         if e.is_async { None } else { Some(expr.loc) },
                         &e.args,
                         e.has_rest_arg,
-                        true,
                     );
                     self.print_whitespacer(ws!(b" => "));
 
@@ -3744,7 +4068,7 @@ pub(crate) mod __gated_printer {
                         if let StmtData::SReturn(ret) = slice_of(e.body.stmts)[0].data {
                             if let Some(val) = &ret.value {
                                 self.arrow_expr_start = self.writer.written();
-                                self.print_expr(*val, Level::Comma, ExprFlag::ForbidIn.into());
+                                self.print_expr(*val, Level::Comma, flags & ExprFlag::ForbidIn);
                                 was_printed = true;
                             }
                         }
@@ -3753,19 +4077,29 @@ pub(crate) mod __gated_printer {
                     if !was_printed {
                         self.print_block(e.body.loc, slice_of(e.body.stmts), None);
                     }
+                    self.is_in_function = was_in_function;
 
                     if wrap {
                         self.print(b")");
                     }
                 }
                 ExprData::EFunction(e) => {
+                    if self.keeps_names() && self.keep_expr_symbol_name(expr, level, flags) {
+                        return;
+                    }
                     let n = self.writer.written();
-                    let wrap = self.stmt_start == n || self.export_default_start == n;
+                    let wrap = self.stmt_start == n
+                        || self.export_default_start == n
+                        || (e.func.flags.contains(G::FnFlags::IsParenthesized)
+                            && self.keeps_function_parentheses());
 
                     if wrap {
                         self.print(b"(");
                     }
 
+                    if expr.has_no_side_effects_comment() {
+                        self.print_no_side_effects_comment();
+                    }
                     self.print_space_before_identifier();
                     self.add_source_mapping(expr.loc);
                     if e.func.flags.contains(G::FnFlags::IsAsync) {
@@ -3779,8 +4113,7 @@ pub(crate) mod __gated_printer {
 
                     if let Some(sym) = &e.func.name {
                         self.print_space_before_identifier();
-                        self.add_source_mapping(sym.loc);
-                        self.print_symbol(sym.ref_);
+                        self.print_symbol_at(sym.loc, sym.ref_);
                     }
 
                     self.print_func(&e.func);
@@ -3800,8 +4133,7 @@ pub(crate) mod __gated_printer {
                     self.print(b"class");
                     if let Some(name) = &e.class_name {
                         self.print(b" ");
-                        self.add_source_mapping(name.loc);
-                        self.print_symbol(name.ref_);
+                        self.print_symbol_at(name.loc, name.ref_);
                     }
                     self.print_class(e);
                     if wrap {
@@ -3819,7 +4151,7 @@ pub(crate) mod __gated_printer {
 
                         for (i, item) in items.iter().enumerate() {
                             if i != 0 {
-                                self.print(b",");
+                                self.print_comma(e.is_single_line);
                                 if e.is_single_line {
                                     self.print_space();
                                 }
@@ -3888,7 +4220,7 @@ pub(crate) mod __gated_printer {
 
                         if props.len() > 1 {
                             for property in &props[1..] {
-                                self.print(b",");
+                                self.print_comma(e.is_single_line);
                                 if e.is_single_line && !self.is_json {
                                     self.print_space();
                                 } else {
@@ -3962,7 +4294,7 @@ pub(crate) mod __gated_printer {
                     // The `--no-bundle` data-loader path prints the TOML AST
                     // as-is; the bundler lowers these to a real call first.
                     if let Some(kind) = e.toml_datetime {
-                        let wrap = level.gte(Level::New) || flags.contains(ExprFlag::ForbidCall);
+                        let wrap = level.gte(Level::New) || flags.contains(ExprFlag::IsNewTarget);
                         if wrap {
                             self.print(b"(");
                         }
@@ -3998,168 +4330,7 @@ pub(crate) mod __gated_printer {
 
                     self.print_string_literal_e_string(&e, true);
                 }
-                ExprData::ETemplate(e) => {
-                    // Print from a thread-local shallow copy of the template
-                    // node. The fold below must NOT be persisted into the
-                    // shared AST: during bundling the same module's parts can
-                    // be printed concurrently into multiple chunks
-                    // (multi-entry, non-split builds), so writing the folded
-                    // template back through the arena pointer
-                    // would be a cross-thread data race. Re-prints recompute
-                    // the identical fold, so emitted output is unchanged.
-                    let mut e = E::Template {
-                        tag: e.tag,
-                        parts: e.parts,
-                        head: match &e.head {
-                            E::TemplateContents::Cooked(c) => {
-                                E::TemplateContents::Cooked(c.shallow_clone())
-                            }
-                            E::TemplateContents::Raw(r) => E::TemplateContents::Raw(*r),
-                        },
-                    };
-                    if e.tag.is_none() && (self.options.minify_syntax || self.was_lazy_export) {
-                        // `TemplatePart` is structurally
-                        // `Copy` but `EString` doesn't derive it; field-wise copy.
-                        #[inline]
-                        fn part_clone(p: &E::TemplatePart) -> E::TemplatePart {
-                            E::TemplatePart {
-                                value: p.value,
-                                tail_loc: p.tail_loc,
-                                tail: match &p.tail {
-                                    E::TemplateContents::Cooked(c) => {
-                                        E::TemplateContents::Cooked(c.shallow_clone())
-                                    }
-                                    E::TemplateContents::Raw(r) => E::TemplateContents::Raw(*r),
-                                },
-                            }
-                        }
-
-                        // Bump-allocated (printer arena) so the folded
-                        // template's parts outlive the inner block: the
-                        // thread-local `e` above keeps the parts slice alive
-                        // through the print loop at the end of this arm.
-                        let mut replaced =
-                            bun_alloc::ArenaVec::<E::TemplatePart>::new_in(self.bump);
-                        for (i, _part) in e.parts().iter().enumerate() {
-                            let mut part = part_clone(_part);
-                            let inlined_value: Option<Expr> = match &part.value.data {
-                                ExprData::ENameOfSymbol(e2) => Some(Expr::init(
-                                    E::String::init(self.mangled_prop_name(e2.ref_)),
-                                    part.value.loc,
-                                )),
-                                ExprData::EDot(_) => {
-                                    // TODO: handle inlining of dot properties
-                                    None
-                                }
-                                _ => None,
-                            };
-
-                            if let Some(value) = inlined_value {
-                                if replaced.is_empty() {
-                                    replaced.extend(e.parts()[..i].iter().map(part_clone));
-                                }
-                                part.value = value;
-                                replaced.push(part);
-                            } else if !replaced.is_empty() {
-                                replaced.push(part);
-                            }
-                        }
-
-                        if !replaced.is_empty() {
-                            // Build a
-                            // local `Template` (not a StoreRef alias) so `fold`'s
-                            // `mem::take(self.head)` doesn't clobber the AST node.
-                            // `replaced` is leaked into the bump arena, so the
-                            // parts slice stays valid past this block.
-                            let parts_slice = js_ast::StoreSlice::from_bump(replaced);
-                            let mut copy = E::Template {
-                                tag: e.tag,
-                                parts: parts_slice,
-                                head: match &e.head {
-                                    E::TemplateContents::Cooked(c) => {
-                                        E::TemplateContents::Cooked(c.shallow_clone())
-                                    }
-                                    E::TemplateContents::Raw(r) => E::TemplateContents::Raw(*r),
-                                },
-                            };
-                            let e2 = copy.fold(self.bump, expr.loc);
-                            match &e2.data {
-                                ExprData::EString(s) => {
-                                    self.print(b'"');
-                                    self.print_string_characters_utf8(s.slice8(), b'"');
-                                    self.print(b'"');
-                                    return;
-                                }
-                                ExprData::ETemplate(t) => {
-                                    // Use the folded template for the print path
-                                    // below — assigned to the thread-local `e`,
-                                    // never written back into the shared AST node
-                                    // (see the comment at the top of this arm).
-                                    // Field values are arena/store-backed in both
-                                    // fold paths (the bail-out path aliases the
-                                    // stack `copy`, but its `parts`/`head` payloads
-                                    // are bump-allocated above), so copying the
-                                    // fields out is safe even though `t` itself may
-                                    // point at `copy`.
-                                    e = E::Template {
-                                        tag: t.tag,
-                                        parts: t.parts,
-                                        head: match &t.head {
-                                            E::TemplateContents::Cooked(c) => {
-                                                E::TemplateContents::Cooked(c.shallow_clone())
-                                            }
-                                            E::TemplateContents::Raw(r) => {
-                                                E::TemplateContents::Raw(*r)
-                                            }
-                                        },
-                                    };
-                                }
-                                _ => {}
-                            }
-                        }
-
-                        // Convert no-substitution template literals into strings if it's smaller
-                        if e.parts().is_empty() {
-                            self.add_source_mapping(expr.loc);
-                            self.print_string_characters_e_string(e.head.cooked(), b'`');
-                            return;
-                        }
-                    }
-
-                    if let Some(tag) = &e.tag {
-                        self.add_source_mapping(expr.loc);
-                        self.print_callee(tag.expr, ExprFlag::none());
-                    } else {
-                        self.add_source_mapping(expr.loc);
-                    }
-
-                    self.print(b"`");
-                    match &e.head {
-                        E::TemplateContents::Raw(raw) => self.print_raw_template_literal(raw),
-                        E::TemplateContents::Cooked(cooked) => {
-                            if cooked.is_present() {
-                                let cooked = cooked.flattened(self.bump);
-                                self.print_string_characters_e_string(&cooked, b'`');
-                            }
-                        }
-                    }
-
-                    for part in e.parts().iter() {
-                        self.print(b"${");
-                        self.print_expr(part.value, Level::Lowest, ExprFlag::none());
-                        self.print(b"}");
-                        match &part.tail {
-                            E::TemplateContents::Raw(raw) => self.print_raw_template_literal(raw),
-                            E::TemplateContents::Cooked(cooked) => {
-                                if cooked.is_present() {
-                                    let local = cooked.flattened(self.bump);
-                                    self.print_string_characters_e_string(&local, b'`');
-                                }
-                            }
-                        }
-                    }
-                    self.print(b"`");
-                }
+                ExprData::ETemplate(e) => self.print_template(expr.loc, e, flags),
                 ExprData::ERegExp(e) => {
                     self.add_source_mapping(expr.loc);
                     self.print_reg_exp_literal(e);
@@ -4176,13 +4347,14 @@ pub(crate) mod __gated_printer {
                 }
                 ExprData::EIdentifier(e) => {
                     let name = self.name_for_symbol(e.ref_);
-                    // A for-of loop initializer must not start with the token "let" and
-                    // must not be the exact token sequence "async of" (e.g. the escaped
-                    // identifier in "for (\u0061sync of []) ;"), so wrap in parentheses.
                     let is_called = self.is_deferred_require(e.ref_);
-                    let wrap = self.writer.written() == self.for_of_init_start
-                        && (name == b"let"
-                            || (name == b"async" && flags.contains(ExprFlag::IsFollowedByOf)))
+                    let n = self.writer.written();
+                    // "let[x]" would start a declaration, and "async of" an arrow function
+                    let wrap = (name == b"let"
+                        && (n == self.for_init_start
+                            || (n == self.stmt_start
+                                && flags.contains(ExprFlag::IsPropertyAccessTarget))))
+                        || (flags.contains(ExprFlag::IsFollowedByOf) && name == b"async")
                         || is_called;
 
                     if wrap {
@@ -4190,7 +4362,7 @@ pub(crate) mod __gated_printer {
                     }
 
                     self.print_space_before_identifier();
-                    self.add_source_mapping(expr.loc);
+                    self.add_source_mapping_for_name(expr.loc, name, e.ref_);
                     self.print_identifier(name);
                     if is_called {
                         // A `var` can be read before its declaration.
@@ -4205,11 +4377,7 @@ pub(crate) mod __gated_printer {
                     // Potentially use a property access instead of an identifier
                     let mut did_print = false;
 
-                    let ref_ = if self.options.module_type != bundle_opts::Format::InternalBakeDev {
-                        self.symbols().follow(e.ref_)
-                    } else {
-                        e.ref_
-                    };
+                    let ref_ = self.follow_import(*e);
                     let symbol = self.symbols().get_const(ref_).unwrap();
 
                     if symbol.import_item_status == js_ast::ImportItemStatus::Missing {
@@ -4223,7 +4391,11 @@ pub(crate) mod __gated_printer {
                                 did_print = true;
                                 self.print_space_before_identifier();
                                 self.add_source_mapping(expr.loc);
-                                self.print_namespace_alias(import_record, namespace);
+                                self.print_namespace_alias(
+                                    import_record,
+                                    namespace,
+                                    e.prefer_quoted_key(),
+                                );
                             } else if import_record
                                 .flags
                                 .contains(ImportRecordFlags::WAS_ORIGINALLY_REQUIRE)
@@ -4249,7 +4421,7 @@ pub(crate) mod __gated_printer {
                             self.add_source_mapping(expr.loc);
                             self.print_symbol(namespace.namespace_ref);
                             let alias = namespace.alias.slice();
-                            if lexer::is_identifier(alias) {
+                            if !e.prefer_quoted_key() && lexer::is_identifier(alias) {
                                 self.print(b".");
                                 // TODO: addSourceMappingForName
                                 self.print_identifier(alias);
@@ -4264,8 +4436,7 @@ pub(crate) mod __gated_printer {
 
                     if !did_print {
                         self.print_space_before_identifier();
-                        self.add_source_mapping(expr.loc);
-                        self.print_symbol(e.ref_);
+                        self.print_symbol_at(expr.loc, e.ref_);
                     }
                 }
                 ExprData::EAwait(e) => {
@@ -4288,6 +4459,7 @@ pub(crate) mod __gated_printer {
                     let wrap = level.gte(Level::Assign);
                     if wrap {
                         self.print(b"(");
+                        flags.remove(ExprFlag::ForbidIn);
                     }
 
                     self.print_space_before_identifier();
@@ -4299,7 +4471,7 @@ pub(crate) mod __gated_printer {
                             self.print(b"*");
                         }
                         self.print_space();
-                        self.print_expr(*val, Level::Yield, ExprFlag::none());
+                        self.print_expr(*val, Level::Yield, flags & ExprFlag::ForbidIn);
                     }
 
                     if wrap {
@@ -4343,7 +4515,7 @@ pub(crate) mod __gated_printer {
                         self.print_expr(e.value, Level::Prefix.sub(1), ExprFlag::none());
                         self.print(b")");
                     } else {
-                        self.print_expr(e.value, Level::Prefix.sub(1), ExprFlag::none());
+                        self.print_expr(e.value, Level::Prefix.sub(1), ExprFlag::ParentWasUnaryOrBinaryOrIfTest.into());
                     }
                     }
 
@@ -4417,7 +4589,7 @@ pub(crate) mod __gated_printer {
                     self.print_expr(e.value, level, flags);
                     if !self.options.minify_whitespace && !self.options.minify_identifiers {
                         self.print(b" /* ");
-                        self.print(&e.comment[..]);
+                        self.print(&*self.escape_comment(&e.comment));
                         self.print(b" */");
                     }
                 }
@@ -4433,7 +4605,12 @@ pub(crate) mod __gated_printer {
                     self.print_string_characters_utf8(name, b'"');
                     self.print(b'"');
                 }
-                ExprData::EJsxElement(_) | ExprData::EPrivateIdentifier(_) => {
+                ExprData::EJsxElement(e) => self.print_jsx_element(expr.loc, e, level),
+                ExprData::EJsxText(e) => {
+                    self.add_source_mapping(expr.loc);
+                    self.print(e.raw.slice());
+                }
+                ExprData::EPrivateIdentifier(_) => {
                     if cfg!(debug_assertions) {
                         Output::panic(format_args!(
                             "Unexpected expression of type .{}",
@@ -4442,6 +4619,170 @@ pub(crate) mod __gated_printer {
                     }
                 }
             }
+        }
+
+        /// Inlined, this would be half of the frame of `print_expr`, which limits how deep expressions nest.
+        #[inline(never)]
+        fn print_template(&mut self, loc: bun_ast::Loc, e: &E::Template, flags: ExprFlagSet) {
+            // Print from a thread-local shallow copy of the template
+            // node. The fold below must NOT be persisted into the
+            // shared AST: during bundling the same module's parts can
+            // be printed concurrently into multiple chunks
+            // (multi-entry, non-split builds), so writing the folded
+            // template back through the arena pointer
+            // would be a cross-thread data race. Re-prints recompute
+            // the identical fold, so emitted output is unchanged.
+            let mut e = E::Template {
+                tag: e.tag,
+                parts: e.parts,
+                head: match &e.head {
+                    E::TemplateContents::Cooked(c) => {
+                        E::TemplateContents::Cooked(c.shallow_clone())
+                    }
+                    E::TemplateContents::Raw(r) => E::TemplateContents::Raw(*r),
+                },
+            };
+            if e.tag.is_none() && (self.options.minify_syntax || self.was_lazy_export) {
+                // `TemplatePart` is structurally
+                // `Copy` but `EString` doesn't derive it; field-wise copy.
+                #[inline]
+                fn part_clone(p: &E::TemplatePart) -> E::TemplatePart {
+                    E::TemplatePart {
+                        value: p.value,
+                        tail_loc: p.tail_loc,
+                        tail: match &p.tail {
+                            E::TemplateContents::Cooked(c) => {
+                                E::TemplateContents::Cooked(c.shallow_clone())
+                            }
+                            E::TemplateContents::Raw(r) => E::TemplateContents::Raw(*r),
+                        },
+                    }
+                }
+
+                // Bump-allocated (printer arena) so the folded
+                // template's parts outlive the inner block: the
+                // thread-local `e` above keeps the parts slice alive
+                // through the print loop at the end of this function.
+                let mut replaced = bun_alloc::ArenaVec::<E::TemplatePart>::new_in(self.bump);
+                for (i, _part) in e.parts().iter().enumerate() {
+                    let mut part = part_clone(_part);
+                    let inlined_value: Option<Expr> = match &part.value.data {
+                        ExprData::ENameOfSymbol(e2) => Some(Expr::init(
+                            E::String::init(self.mangled_prop_name(e2.ref_)),
+                            part.value.loc,
+                        )),
+                        _ => None,
+                    };
+
+                    if let Some(value) = inlined_value {
+                        if replaced.is_empty() {
+                            replaced.extend(e.parts()[..i].iter().map(part_clone));
+                        }
+                        part.value = value;
+                        replaced.push(part);
+                    } else if !replaced.is_empty() {
+                        replaced.push(part);
+                    }
+                }
+
+                if !replaced.is_empty() {
+                    // Build a
+                    // local `Template` (not a StoreRef alias) so `fold`'s
+                    // `mem::take(self.head)` doesn't clobber the AST node.
+                    // `replaced` is leaked into the bump arena, so the
+                    // parts slice stays valid past this block.
+                    let parts_slice = js_ast::StoreSlice::from_bump(replaced);
+                    let mut copy = E::Template {
+                        tag: e.tag,
+                        parts: parts_slice,
+                        head: match &e.head {
+                            E::TemplateContents::Cooked(c) => {
+                                E::TemplateContents::Cooked(c.shallow_clone())
+                            }
+                            E::TemplateContents::Raw(r) => E::TemplateContents::Raw(*r),
+                        },
+                    };
+                    let e2 = copy.fold(self.bump, loc);
+                    match &e2.data {
+                        ExprData::EString(s) => {
+                            self.print(b'"');
+                            self.print_string_characters_utf8(s.slice8(), b'"');
+                            self.print(b'"');
+                            return;
+                        }
+                        ExprData::ETemplate(t) => {
+                            // Use the folded template for the print path
+                            // below — assigned to the thread-local `e`,
+                            // never written back into the shared AST node
+                            // (see the comment at the top of this function).
+                            // Field values are arena/store-backed in both
+                            // fold paths (the bail-out path aliases the
+                            // stack `copy`, but its `parts`/`head` payloads
+                            // are bump-allocated above), so copying the
+                            // fields out is safe even though `t` itself may
+                            // point at `copy`.
+                            e = E::Template {
+                                tag: t.tag,
+                                parts: t.parts,
+                                head: match &t.head {
+                                    E::TemplateContents::Cooked(c) => {
+                                        E::TemplateContents::Cooked(c.shallow_clone())
+                                    }
+                                    E::TemplateContents::Raw(r) => E::TemplateContents::Raw(*r),
+                                },
+                            };
+                        }
+                        _ => {}
+                    }
+                }
+
+                // Convert no-substitution template literals into strings if it's smaller
+                if e.parts().is_empty() {
+                    self.add_source_mapping(loc);
+                    self.print_string_characters_e_string(e.head.cooked(), b'`');
+                    return;
+                }
+            }
+
+            if let Some(tag) = &e.tag {
+                self.add_source_mapping(loc);
+                let callee = self.late_fold(tag.expr);
+                self.print_callee(
+                    callee,
+                    true,
+                    self.must_drop_this(tag.kind, &callee),
+                    ExprFlag::has_non_optional_chain_parent() | (flags & ExprFlag::IsNewTarget),
+                );
+            } else {
+                self.add_source_mapping(loc);
+            }
+
+            self.print(b"`");
+            match &e.head {
+                E::TemplateContents::Raw(raw) => self.print_raw_template_literal(raw),
+                E::TemplateContents::Cooked(cooked) => {
+                    if cooked.is_present() {
+                        let cooked = cooked.flattened(self.bump);
+                        self.print_string_characters_e_string(&cooked, b'`');
+                    }
+                }
+            }
+
+            for part in e.parts().iter() {
+                self.print(b"${");
+                self.print_expr(part.value, Level::Lowest, ExprFlag::none());
+                self.print(b"}");
+                match &part.tail {
+                    E::TemplateContents::Raw(raw) => self.print_raw_template_literal(raw),
+                    E::TemplateContents::Cooked(cooked) => {
+                        if cooked.is_present() {
+                            let local = cooked.flattened(self.bump);
+                            self.print_string_characters_e_string(&local, b'`');
+                        }
+                    }
+                }
+            }
+            self.print(b"`");
         }
 
         pub(crate) fn print_space_before_operator(&mut self, next: Op::Code) {
@@ -4480,7 +4821,9 @@ pub(crate) mod __gated_printer {
 
         // This assumes the string has already been quoted.
         pub(crate) fn print_string_characters_e_string(&mut self, str: &E::String, c: u8) {
-            if !str.is_utf8() {
+            if self.options.line_limit.bytes > 0 {
+                self.print_wrapped_string_characters(str, c);
+            } else if !str.is_utf8() {
                 self.print_string_characters_utf16(str.slice16(), c);
             } else {
                 self.print_string_characters_utf8(str.slice8(), c);
@@ -4491,6 +4834,7 @@ pub(crate) mod __gated_printer {
             &mut self,
             _import_record: &ImportRecord,
             namespace: &G::NamespaceAlias,
+            prefer_quoted_key: bool,
         ) {
             self.print_symbol(namespace.namespace_ref);
 
@@ -4503,7 +4847,7 @@ pub(crate) mod __gated_printer {
                 return;
             }
 
-            if lexer::is_identifier(namespace.alias.slice()) {
+            if !prefer_quoted_key && lexer::is_identifier(namespace.alias.slice()) {
                 self.print(b".");
                 self.print_identifier(namespace.alias.slice());
             } else {
@@ -4513,10 +4857,97 @@ pub(crate) mod __gated_printer {
             }
         }
 
+        /// Whether a callee that was not written as a property access is printed as one.
+        fn must_drop_this(&self, kind: E::CallKind, callee: &Expr) -> bool {
+            match callee.data {
+                // "(0, import_ns.fn)()"
+                ExprData::EImportIdentifier(import) if kind == E::CallKind::Plain => self
+                    .symbols()
+                    .get_const(self.follow_import(import))
+                    .is_some_and(|symbol| {
+                        symbol.import_item_status != js_ast::ImportItemStatus::Missing
+                            && symbol.namespace_alias.is_some()
+                    }),
+                // "(0, exports.fn)()"
+                ExprData::ECommonjsExportIdentifier(id) if kind == E::CallKind::Plain => {
+                    self.options.commonjs_named_exports_deoptimized
+                        || (self.symbols().get_const(id.ref_))
+                            .is_some_and(|it| it.called_as_method())
+                }
+                ExprData::ESpecial(E::Special::ModuleExports) => kind == E::CallKind::Plain,
+                _ => kind.drops_this_of(callee),
+            }
+        }
+
+        fn follow_import(&self, import: E::ImportIdentifier) -> Ref {
+            if self.options.module_type == bundle_opts::Format::InternalBakeDev {
+                import.ref_
+            } else {
+                self.symbols().follow(import.ref_)
+            }
+        }
+
+        #[inline]
+        fn print_expr_comments_at_loc(&mut self, loc: bun_ast::Loc) {
+            let comments = self.options.trivia.expr_comments;
+            if !comments.0.is_empty() {
+                self.print_expr_comments(comments.at(loc));
+            }
+        }
+
+        #[inline(never)]
+        fn print_expr_comments(&mut self, comments: &[ExprComment<'_>]) {
+            for &(_, text) in comments {
+                if text.starts_with(b"/*") && !strings::contains_char(text, b'\n') {
+                    self.print(&*self.escape_comment(text));
+                    self.print_space();
+                } else {
+                    self.print_indented_comment(text);
+                    self.print_indent();
+                }
+            }
+        }
+
+        #[inline(always)] // Not one more stack frame for each level of "a(b(c()))"
+        fn print_call_args(&mut self, args: &[Expr]) {
+            for (i, arg) in args.iter().enumerate() {
+                if i != 0 {
+                    self.print_comma(true);
+                    self.print_space();
+                }
+                self.print_expr_comments_at_loc(arg.loc);
+                self.print_expr(*arg, Level::Comma, ExprFlag::none());
+            }
+        }
+
+        /// Libraries look for a "(" there in `fn.toString()`.
+        #[inline(never)]
+        fn is_in_first_word_of_returned_value(&self) -> bool {
+            let text = self.writer.slice();
+            !self.options.minify_whitespace
+                && (text.iter().rposition(u8::is_ascii_whitespace))
+                    .and_then(|space| text.get(..space))
+                    .is_some_and(|it| it.ends_with(b"return") || it.ends_with(b"=>"))
+        }
+
         /// The target of a call, or the tag of a template.
         #[inline(always)] // Not one more stack frame for each link of "a()()()"
-        fn print_callee(&mut self, callee: Expr, flags: ExprFlagSet) {
-            if let ExprData::ECommonjsExportIdentifier(id) = callee.data {
+        fn print_callee(
+            &mut self,
+            callee: Expr,
+            is_tag: bool,
+            is_indirect: bool,
+            flags: ExprFlagSet,
+        ) {
+            if is_indirect {
+                self.print(b"(0,");
+                let was_one_word = is_tag || matches!(callee.data, ExprData::EImportIdentifier(_));
+                if !(was_one_word && self.is_in_first_word_of_returned_value()) {
+                    self.print_space();
+                }
+                self.print_expr(callee, Level::Postfix, ExprFlag::none());
+                self.print(b")");
+            } else if let ExprData::ECommonjsExportIdentifier(id) = callee.data {
                 self.print_commonjs_export_identifier(id, callee.loc, true);
             } else {
                 self.print_expr(callee, Level::Postfix, flags);
@@ -4553,7 +4984,7 @@ pub(crate) mod __gated_printer {
                     .is_some_and(|symbol| symbol.called_as_method() && !symbol.call_ignores_this());
 
             if !(self.options.commonjs_named_exports_deoptimized || needs_decl || call_needs_this) {
-                self.print_symbol(binding);
+                self.print_symbol_at(loc, binding);
                 return;
             }
             if self.options.commonjs_module_exports_assigned_deoptimized
@@ -4577,10 +5008,11 @@ pub(crate) mod __gated_printer {
         }
 
         pub(crate) fn print_reg_exp_literal(&mut self, e: &E::RegExp) {
-            let n = self.writer.written();
-
-            // Avoid forming a single-line comment
-            if n > 0 && self.writer.prev_char() == b'/' {
+            // Avoid forming a single-line comment or "</script" sequence
+            let last = self.writer.prev_char();
+            if last == b'/'
+                || (last == b'<' && strings::has_prefix_case_insensitive(&e.value, b"/script"))
+            {
                 self.print(b" ");
             }
 
@@ -4600,7 +5032,11 @@ pub(crate) mod __gated_printer {
                         }
                         _ => {
                             if is_ascii {
-                                self.print(&e.value[ascii_start..(cursor.i as usize)]);
+                                // The escape sequence replaces the backslash of "\é" too
+                                let ascii = &e.value[ascii_start..(cursor.i as usize)];
+                                let backslashes =
+                                    ascii.iter().rev().take_while(|&&c| c == b'\\').count();
+                                self.print(&ascii[..ascii.len() - backslashes % 2]);
                                 is_ascii = false;
                             }
 
@@ -4621,7 +5057,7 @@ pub(crate) mod __gated_printer {
             }
 
             // Need a space before the next identifier to avoid it turning into flags
-            self.prev_reg_exp_end = self.writer.written();
+            self.need_space_before_identifier = self.writer.written();
         }
 
         /// Whether a number used as a non-computed property name must be printed as a
@@ -4629,8 +5065,8 @@ pub(crate) mod __gated_printer {
         /// something that is not a valid property name (e.g. "-1", "1/0", "1 / 0").
         pub(crate) fn number_property_key_must_be_computed(&self, value: f64) -> bool {
             value.is_sign_negative()
-                || (value == f64::INFINITY
-                    && (self.options.minify_syntax || !self.options.has_run_symbol_renamer))
+                || (value == f64::INFINITY && self.prints_infinity_as_division())
+                || (value.is_nan() && self.may_shadow_nan_or_undefined())
         }
 
         /// Returns true if `key` must be printed as `[key]`. YAML and JSON5 keys can be any value.
@@ -4658,7 +5094,7 @@ pub(crate) mod __gated_printer {
                 }
                 for (i, prop) in props.iter().enumerate() {
                     if i > 0 {
-                        self.print(b",");
+                        self.print_comma(e.is_single_line);
                     }
                     if e.is_single_line {
                         if i > 0 || !self.is_json {
@@ -4701,7 +5137,7 @@ pub(crate) mod __gated_printer {
                 }
                 for (i, item) in items.iter().enumerate() {
                     if i > 0 {
-                        self.print(b",");
+                        self.print_comma(e.is_single_line);
                     }
                     if e.is_single_line {
                         if i > 0 {
@@ -4750,49 +5186,13 @@ pub(crate) mod __gated_printer {
                     return;
                 }
 
-                // Handle key syntax compression for cross-module constant inlining of enums
-                if self.options.minify_syntax
+                // Handle key syntax compression for cross-module constant inlining
+                if self.folds_late()
                     && item.flags.contains(js_ast::flags::Property::IsComputed)
+                    && let Some(key) = item.key.and_then(|key| self.late_fold_key(key))
                 {
-                    if let ExprData::EDot(dot) =
-                        &item.key.as_ref().expect("infallible: prop has key").data
-                    {
-                        if let Some(value) =
-                            self.try_to_get_imported_enum_value(dot.target, dot.name.slice())
-                        {
-                            match value {
-                                js_ast::InlinedEnumValueDecoded::String(str) => {
-                                    // Arena-owned `*const EString` (encoded non-null at NaN-box time);
-                                    // wrap via the safe `From<NonNull>` ctor — printer only reads it.
-                                    let sref = js_ast::StoreRef::from(
-                                        NonNull::new(str.cast_mut())
-                                            .expect("inlined enum string non-null"),
-                                    );
-                                    item.key.as_mut().unwrap().data = ExprData::EString(sref);
-                                    // Problematic key names must stay computed for correctness
-                                    if !sref.eql_comptime(b"__proto__")
-                                        && !sref.eql_comptime(b"constructor")
-                                        && !sref.eql_comptime(b"prototype")
-                                    {
-                                        set_flag(
-                                            &mut item.flags,
-                                            js_ast::flags::Property::IsComputed,
-                                            false,
-                                        );
-                                    }
-                                }
-                                js_ast::InlinedEnumValueDecoded::Number(num) => {
-                                    item.key.as_mut().unwrap().data =
-                                        ExprData::ENumber(E::Number::new(num));
-                                    set_flag(
-                                        &mut item.flags,
-                                        js_ast::flags::Property::IsComputed,
-                                        false,
-                                    );
-                                }
-                            }
-                        }
-                    }
+                    item.key = Some(key);
+                    item.flags.remove(js_ast::flags::Property::IsComputed);
                 }
 
                 if item.flags.contains(js_ast::flags::Property::IsStatic) {
@@ -4829,9 +5229,7 @@ pub(crate) mod __gated_printer {
                             if func.func.flags.contains(G::FnFlags::IsGenerator) {
                                 self.print(b"*");
                             }
-                            if func.func.flags.contains(G::FnFlags::IsGenerator)
-                                && func.func.flags.contains(G::FnFlags::IsAsync)
-                            {
+                            if func.func.flags.contains(G::FnFlags::IsAsync) {
                                 self.print_space();
                             }
                         }
@@ -4876,7 +5274,7 @@ pub(crate) mod __gated_printer {
                 }
 
                 if let Some(initial) = &item.initializer {
-                    self.print_initializer(*initial);
+                    self.print_property_initializer(&item, *initial);
                 }
                 return;
             }
@@ -4884,103 +5282,40 @@ pub(crate) mod __gated_printer {
             match &key.data {
                 ExprData::EPrivateIdentifier(priv_) => {
                     debug_assert!(!self.is_json);
-                    self.add_source_mapping(key.loc);
-                    self.print_symbol(priv_.ref_);
+                    self.print_symbol_at(key.loc, priv_.ref_);
                 }
                 ExprData::EString(key_str) => {
                     let key_str = key_str.flattened(self.bump);
-                    if key_str.is_utf8() {
+                    if let Some(name) = self.key_as_identifier(&key_str, item.flags) {
                         self.print_space_before_identifier();
                         self.add_source_mapping(key.loc);
-                        let mut allow_shorthand = true;
-                        if !self.is_json && lexer::is_identifier(key_str.slice8()) {
-                            self.print_identifier(key_str.slice8());
+
+                        // "{ __proto__: x }" sets the prototype and "{ __proto__ }" does not
+                        let is_proto = name == b"__proto__";
+                        let was_shorthand =
+                            item.flags.contains(js_ast::flags::Property::WasShorthand);
+
+                        // Use a shorthand property if the names are the same
+                        if (!is_proto || was_shorthand)
+                            && item
+                                .value
+                                .is_some_and(|value| self.prints_as_name(&value, name))
+                        {
+                            self.print_identifier(name);
+                            if let Some(initial) = item.initializer {
+                                self.print_initializer(initial);
+                            }
+                            return;
+                        }
+
+                        if is_proto && was_shorthand {
+                            self.print(b"[\"__proto__\"]");
                         } else {
-                            allow_shorthand = false;
-                            self.print_string_literal_e_string(&key_str, false);
-                        }
-
-                        // Use a shorthand property if the names are the same
-                        if let Some(val) = &item.value {
-                            match &val.data {
-                                ExprData::EIdentifier(e) if !self.is_deferred_require(e.ref_) => {
-                                    if key_str.slice8() == self.name_for_symbol(e.ref_) {
-                                        if let Some(initial) = &item.initializer {
-                                            self.print_initializer(*initial);
-                                        }
-                                        if allow_shorthand {
-                                            return;
-                                        }
-                                    }
-                                }
-                                ExprData::EImportIdentifier(e) => 'inner: {
-                                    let ref_ = self.symbols().follow(e.ref_);
-                                    if self.options.input_files_for_dev_server.is_some() {
-                                        break 'inner;
-                                    }
-                                    if let Some(symbol) = self.symbols().get_const(ref_) {
-                                        if symbol.namespace_alias.is_none()
-                                            && key_str.slice8() == self.name_for_symbol(e.ref_)
-                                        {
-                                            if let Some(initial) = &item.initializer {
-                                                self.print_initializer(*initial);
-                                            }
-                                            if allow_shorthand {
-                                                return;
-                                            }
-                                        }
-                                    }
-                                }
-                                _ => {}
-                            }
-                        }
-                    } else if !self.is_json && self.can_print_identifier_utf16(key_str.slice16()) {
-                        self.print_space_before_identifier();
-                        self.add_source_mapping(key.loc);
-                        self.print_identifier_utf16(key_str.slice16())
-                            .expect("unreachable");
-
-                        // Use a shorthand property if the names are the same
-                        if let Some(val) = &item.value {
-                            match &val.data {
-                                ExprData::EIdentifier(e) if !self.is_deferred_require(e.ref_) => {
-                                    if item.flags.contains(js_ast::flags::Property::WasShorthand)
-                                        || strings::utf16_eql_string(
-                                            key_str.slice16(),
-                                            self.name_for_symbol(e.ref_),
-                                        )
-                                    {
-                                        if let Some(initial) = &item.initializer {
-                                            self.print_initializer(*initial);
-                                        }
-                                        return;
-                                    }
-                                }
-                                ExprData::EImportIdentifier(e) => {
-                                    let ref_ = self.symbols().follow(e.ref_);
-                                    if let Some(symbol) = self.symbols().get_const(ref_) {
-                                        if symbol.namespace_alias.is_none()
-                                            && strings::utf16_eql_string(
-                                                key_str.slice16(),
-                                                self.name_for_symbol(e.ref_),
-                                            )
-                                        {
-                                            if let Some(initial) = &item.initializer {
-                                                self.print_initializer(*initial);
-                                            }
-                                            return;
-                                        }
-                                    }
-                                }
-                                _ => {}
-                            }
+                            self.print_identifier(name);
                         }
                     } else {
                         self.add_source_mapping(key.loc);
-                        let c = self.best_quote_char_for_e_string(&key_str, false);
-                        self.print(c);
-                        self.print_string_characters_utf16(key_str.slice16(), c);
-                        self.print(c);
+                        self.print_string_literal_e_string(&key_str, false);
                     }
                 }
                 _ => {
@@ -5019,8 +5354,19 @@ pub(crate) mod __gated_printer {
             }
 
             if let Some(initial) = &item.initializer {
-                self.print_initializer(*initial);
+                self.print_property_initializer(&item, *initial);
             }
+        }
+
+        fn print_property_initializer(&mut self, item: &G::Property, initial: Expr) {
+            // "({ key: target = initial } = x)" or "class { #target = initial }"
+            let private_key = item
+                .key
+                .filter(|key| matches!(key.data, ExprData::EPrivateIdentifier(_)));
+            if let Some(target) = item.value.or(private_key) {
+                self.propagate_name_of_target(&target, &initial);
+            }
+            self.print_initializer(initial);
         }
 
         pub(crate) fn print_initializer(&mut self, initial: Expr) {
@@ -5041,8 +5387,7 @@ pub(crate) mod __gated_printer {
                 BindingData::BIdentifier(b) => {
                     let b = b.get();
                     self.print_space_before_identifier();
-                    self.add_source_mapping(binding.loc);
-                    self.print_symbol(b.r#ref);
+                    self.print_symbol_at(binding.loc, b.r#ref);
                     if tlm.is_export && self.module_info.is_some() {
                         // reshaped for borrowck — fetch name before borrowing module_info.
                         let local_name = self.name_for_symbol(b.r#ref);
@@ -5063,7 +5408,7 @@ pub(crate) mod __gated_printer {
 
                         for (i, item) in items.iter().enumerate() {
                             if i != 0 {
-                                self.print(b",");
+                                self.print_comma(b.is_single_line);
                                 if b.is_single_line {
                                     self.print_space();
                                 }
@@ -5080,7 +5425,10 @@ pub(crate) mod __gated_printer {
                             }
 
                             self.print_binding(item.binding, tlm);
-                            self.maybe_print_default_binding_value(item);
+                            self.maybe_print_default_binding_value(
+                                item.binding,
+                                item.default_value,
+                            );
 
                             // Make sure there's a comma after trailing missing items
                             if is_last && matches!(item.binding.data, BindingData::BMissing(_)) {
@@ -5122,7 +5470,7 @@ pub(crate) mod __gated_printer {
                                 continue;
                             }
                             if printed != 0 {
-                                self.print(b",");
+                                self.print_comma(b.is_single_line);
                             }
                             printed += 1;
 
@@ -5151,7 +5499,10 @@ pub(crate) mod __gated_printer {
                                     self.print_space();
 
                                     self.print_binding(property.value, tlm);
-                                    self.maybe_print_default_binding_value(property);
+                                    self.maybe_print_default_binding_value(
+                                        property.value,
+                                        property.default_value,
+                                    );
                                     continue;
                                 }
 
@@ -5160,74 +5511,31 @@ pub(crate) mod __gated_printer {
                                         let str = str.flattened(self.bump);
                                         self.add_source_mapping(property.key.loc);
 
-                                        if str.is_utf8() {
+                                        if let Some(name) =
+                                            self.key_as_identifier(&str, property.flags)
+                                        {
                                             self.print_space_before_identifier();
-                                            if lexer::is_identifier(str.slice8()) {
-                                                self.print_identifier(str.slice8());
-
-                                                // Use a shorthand property if the names are the same
-                                                if let BindingData::BIdentifier(id) =
-                                                    &property.value.data
-                                                {
-                                                    let id = id.get();
-                                                    if str.slice8()
-                                                        == self.name_for_symbol(id.r#ref)
-                                                    {
-                                                        if tlm.is_export {
-                                                            if let Some(mi) = self.module_info() {
-                                                                let name_id = mi.str(str.slice8());
-                                                                mi.add_export_info_local(
-                                                                    name_id, name_id,
-                                                                );
-                                                            }
-                                                        }
-                                                        self.maybe_print_default_binding_value(
-                                                            property,
-                                                        );
-                                                        continue;
-                                                    }
-                                                }
-                                            } else {
-                                                self.print_string_literal_utf8(str.slice8(), false);
-                                            }
-                                        } else if self.can_print_identifier_utf16(str.slice16()) {
-                                            self.print_space_before_identifier();
-                                            self.print_identifier_utf16(str.slice16())
-                                                .expect("unreachable");
+                                            self.print_identifier(name);
 
                                             // Use a shorthand property if the names are the same
                                             if let BindingData::BIdentifier(id) =
                                                 &property.value.data
+                                                && name == self.name_for_symbol(id.get().r#ref)
                                             {
-                                                let id = id.get();
-                                                if strings::utf16_eql_string(
-                                                    str.slice16(),
-                                                    self.name_for_symbol(id.r#ref),
-                                                ) {
-                                                    if tlm.is_export && self.module_info.is_some() {
-                                                        // reshaped for borrowck — bump access first.
-                                                        let str8 = bun_core::handle_oom(
-                                                            str.string(self.bump),
-                                                        );
-                                                        if let Some(mi) = self.module_info() {
-                                                            let name_id = mi.str(str8);
-                                                            mi.add_export_info_local(
-                                                                name_id, name_id,
-                                                            );
-                                                        }
-                                                    }
-                                                    self.maybe_print_default_binding_value(
-                                                        property,
-                                                    );
-                                                    continue;
+                                                if tlm.is_export
+                                                    && let Some(mi) = self.module_info()
+                                                {
+                                                    let name_id = mi.str(name);
+                                                    mi.add_export_info_local(name_id, name_id);
                                                 }
+                                                self.maybe_print_default_binding_value(
+                                                    property.value,
+                                                    property.default_value,
+                                                );
+                                                continue;
                                             }
                                         } else {
-                                            self.print_expr(
-                                                property.key,
-                                                Level::Lowest,
-                                                ExprFlag::none(),
-                                            );
+                                            self.print_string_literal_e_string(&str, false);
                                         }
                                     }
                                     _ => {
@@ -5244,7 +5552,10 @@ pub(crate) mod __gated_printer {
                             }
 
                             self.print_binding(property.value, tlm);
-                            self.maybe_print_default_binding_value(property);
+                            self.maybe_print_default_binding_value(
+                                property.value,
+                                property.default_value,
+                            );
                         }
 
                         if !b.is_single_line {
@@ -5260,15 +5571,16 @@ pub(crate) mod __gated_printer {
             }
         }
 
-        pub(crate) fn maybe_print_default_binding_value<P: HasDefaultValue>(
-            &mut self,
-            property: &P,
-        ) {
-            if let Some(default) = property.default_value() {
-                self.print_space();
-                self.print(b"=");
-                self.print_space();
-                self.print_expr(default, Level::Comma, ExprFlag::none());
+        fn maybe_print_default_binding_value(&mut self, binding: Binding, default: Option<Expr>) {
+            if let Some(default) = default {
+                let keep_names = self.options.keep_names;
+                self.options.keep_names &=
+                    !(self.options.keep_function_text && self.is_in_function);
+                self.propagate_name_of_binding(binding, &default);
+                let was_in_pattern = core::mem::replace(&mut self.is_in_pattern, true);
+                self.print_initializer(default);
+                self.is_in_pattern = was_in_pattern;
+                self.options.keep_names = keep_names;
             }
         }
 
@@ -5277,6 +5589,8 @@ pub(crate) mod __gated_printer {
                 self.stack_overflowed = true;
                 return Ok(());
             }
+
+            self.print_newline_past_line_limit();
 
             let prev_stmt_tag = self.prev_stmt_tag;
             // Borrowck: scopeguard would hold `&mut self.prev_stmt_tag`
@@ -5289,8 +5603,13 @@ pub(crate) mod __gated_printer {
                     self.print_indent();
                     self.add_source_mapping(stmt.loc);
                     self.print_indented_comment(s.text.slice());
+                    // The comment has the location of the next statement, which needs a mapping too.
+                    if self.options.input_source_map.is_some() {
+                        self.source_map_builder.prev_loc = bun_ast::Loc::EMPTY;
+                    }
                 }
                 StmtData::SFunction(s) => {
+                    self.print_no_side_effects_comment_line(&s.func);
                     self.print_indent();
                     self.print_space_before_identifier();
                     let name = s.func.name.as_ref().unwrap_or_else(|| {
@@ -5316,8 +5635,8 @@ pub(crate) mod __gated_printer {
                         self.print_space_before_identifier();
                     }
 
-                    self.add_source_mapping(name.loc);
                     let local_name = self.name_for_symbol(name_ref);
+                    self.add_source_mapping_for_name(name.loc, local_name, name_ref);
                     self.print_identifier(local_name);
                     self.print_func(&s.func);
 
@@ -5345,8 +5664,9 @@ pub(crate) mod __gated_printer {
 
                     self.add_source_mapping(stmt.loc);
                     self.print(b"class ");
-                    self.add_source_mapping(s.class.class_name.as_ref().unwrap().loc);
+                    let name_loc = s.class.class_name.map_or(stmt.loc, |name| name.loc);
                     let name_str = self.name_for_symbol(name_ref);
+                    self.add_source_mapping_for_name(name_loc, name_str, name_ref);
                     self.print_identifier(name_str);
                     self.print_class(&s.class);
 
@@ -5370,6 +5690,11 @@ pub(crate) mod __gated_printer {
                     self.print_newline();
                 }
                 StmtData::SExportDefault(s) => {
+                    if let js_ast::StmtOrExpr::Stmt(value) = &s.value
+                        && let StmtData::SFunction(value) = &value.data
+                    {
+                        self.print_no_side_effects_comment_line(&value.func);
+                    }
                     self.print_indent();
                     self.print_space_before_identifier();
                     if let js_ast::StmtOrExpr::Expr(_) = s.value {
@@ -5417,8 +5742,9 @@ pub(crate) mod __gated_printer {
                                         .name
                                         .as_ref()
                                         .map(|name| self.name_for_symbol(name.ref_));
-                                    if let Some(fn_name) = func_name {
-                                        self.print_identifier(fn_name);
+                                    if let Some(name) = func.func.name {
+                                        self.add_optional_source_mapping_for_name(name);
+                                        self.print_symbol(name.ref_);
                                     }
 
                                     self.print_func(&func.func);
@@ -5446,8 +5772,8 @@ pub(crate) mod __gated_printer {
                                         .map(|name| self.name_for_symbol(name.ref_));
                                     if let Some(name) = &class.class.class_name {
                                         self.print(b"class ");
-                                        let n = self.name_for_symbol(name.ref_);
-                                        self.print_identifier(n);
+                                        self.add_optional_source_mapping_for_name(*name);
+                                        self.print_symbol(name.ref_);
                                     } else {
                                         self.print(b"class");
                                     }
@@ -5501,23 +5827,18 @@ pub(crate) mod __gated_printer {
 
                     let import_record = self.import_record(s.import_record_index as usize);
                     self.print_import_record_path(import_record);
+                    self.print_import_attributes(import_record);
                     self.print_semicolon_after_statement();
 
                     if let Some(mi) = self.module_info() {
                         let irp_id = mi.str(import_record.path.text);
-                        mi.request_module(irp_id, analyze_transpiled_module::FetchParameters::None);
+                        let fetch_parameters = mi.fetch_parameters(import_record);
+                        mi.request_module(irp_id, fetch_parameters);
                         if let Some(alias) = &s.alias {
                             let alias_id = mi.str(alias.original_name.slice());
-                            mi.add_export_info_namespace(
-                                alias_id,
-                                irp_id,
-                                analyze_transpiled_module::FetchParameters::None,
-                            );
+                            mi.add_export_info_namespace(alias_id, irp_id, fetch_parameters);
                         } else {
-                            mi.add_export_info_star(
-                                irp_id,
-                                analyze_transpiled_module::FetchParameters::None,
-                            );
+                            mi.add_export_info_star(irp_id, fetch_parameters);
                         }
                     }
                 }
@@ -5562,7 +5883,11 @@ pub(crate) mod __gated_printer {
                                             self.print(b"var ");
                                             self.print_symbol(item.name.ref_);
                                             self.print_equals();
-                                            self.print_namespace_alias(import_record, namespace);
+                                            self.print_namespace_alias(
+                                                import_record,
+                                                namespace,
+                                                false,
+                                            );
                                             self.print_semicolon_after_statement();
                                             array.swap_remove(i);
 
@@ -5599,7 +5924,7 @@ pub(crate) mod __gated_printer {
 
                     for (i, item) in array.iter().enumerate() {
                         if i != 0 {
-                            self.print(b",");
+                            self.print_comma(s.is_single_line);
                             if s.is_single_line {
                                 self.print_space();
                             }
@@ -5648,7 +5973,7 @@ pub(crate) mod __gated_printer {
 
                     for (i, item) in slice_of(s.items).iter().enumerate() {
                         if i != 0 {
-                            self.print(b",");
+                            self.print_comma(s.is_single_line);
                             if s.is_single_line {
                                 self.print_space();
                             }
@@ -5670,16 +5995,18 @@ pub(crate) mod __gated_printer {
 
                     self.print_whitespacer(ws!(b"} from "));
                     self.print_import_record_path(import_record);
+                    self.print_import_attributes(import_record);
                     self.print_semicolon_after_statement();
 
                     if self.module_info.is_some() {
                         // reshaped for borrowck — re-borrow module_info per item so
                         // `name_for_symbol` (which borrows `self`) can run between uses.
-                        let irp_id = {
+                        let (irp_id, fetch_parameters) = {
                             let mi = self.module_info().expect("infallible: module_info enabled");
                             let id = mi.str(import_record.path.text);
-                            mi.request_module(id, analyze_transpiled_module::FetchParameters::None);
-                            id
+                            let fetch_parameters = mi.fetch_parameters(import_record);
+                            mi.request_module(id, fetch_parameters);
+                            (id, fetch_parameters)
                         };
                         for item in slice_of(s.items).iter() {
                             let name = self.name_for_symbol(item.name.ref_);
@@ -5690,7 +6017,7 @@ pub(crate) mod __gated_printer {
                                 alias_id,
                                 name_id,
                                 irp_id,
-                                analyze_transpiled_module::FetchParameters::None,
+                                fetch_parameters,
                             );
                         }
                     }
@@ -5786,7 +6113,6 @@ pub(crate) mod __gated_printer {
                     }
                     self.print_space();
                     self.print(b"(");
-                    self.for_of_init_start = self.writer.written();
                     self.print_for_loop_init(s.init, ExprFlag::is_followed_by_of());
                     self.print_space();
                     self.print_space_before_identifier();
@@ -5816,15 +6142,16 @@ pub(crate) mod __gated_printer {
                     self.print(b"(");
                     self.print_expr(s.value, Level::Lowest, ExprFlag::none());
                     self.print(b")");
+                    self.with_nesting += 1;
                     self.print_body(s.body);
+                    self.with_nesting -= 1;
                 }
                 StmtData::SLabel(s) => {
                     if !self.options.minify_whitespace && self.options.indent.count > 0 {
                         self.print_indent();
                     }
                     self.print_space_before_identifier();
-                    self.add_source_mapping(stmt.loc);
-                    self.print_symbol(s.name.ref_);
+                    self.print_symbol_at(stmt.loc, s.name.ref_);
                     self.print(b":");
                     self.print_body(s.stmt);
                 }
@@ -5868,7 +6195,9 @@ pub(crate) mod __gated_printer {
                     self.print_space();
                     self.print(b"(");
 
-                    if let Some(init_) = &s.init {
+                    if let Some(init_) = &s.init
+                        && !self.can_omit_statement(init_)
+                    {
                         self.print_for_loop_init(*init_, ExprFlag::none());
                     }
 
@@ -5881,8 +6210,8 @@ pub(crate) mod __gated_printer {
                     self.print(b";");
                     self.print_space();
 
-                    if let Some(update) = &s.update {
-                        self.print_expr(*update, Level::Lowest, ExprFlag::none());
+                    if let Some(update) = s.update.and_then(|it| self.late_fold_unused(it)) {
+                        self.print_expr(update, Level::Lowest, ExprFlag::none());
                     }
 
                     self.print(b")");
@@ -5902,6 +6231,7 @@ pub(crate) mod __gated_printer {
                     self.print_newline();
                     self.indent();
 
+                    let mut must_name_functions = self.keeps_names();
                     for c in slice_of(s.cases).iter() {
                         self.print_semicolon_if_needed();
                         self.print_indent();
@@ -5910,6 +6240,9 @@ pub(crate) mod __gated_printer {
                         if let Some(val) = &c.value {
                             self.print(b"case");
                             self.print_space();
+                            if core::mem::take(&mut must_name_functions) {
+                                self.print_function_names_of_cases(&s.cases);
+                            }
                             self.print_expr(*val, Level::LogicalAnd, ExprFlag::none());
                         } else {
                             self.print(b"default");
@@ -5932,7 +6265,13 @@ pub(crate) mod __gated_printer {
 
                         self.print_newline();
                         self.indent();
-                        for st in c_body.iter() {
+                        if must_name_functions && s.cases.len() == 1 {
+                            self.print_function_names(c_body);
+                        }
+                        for st in c_body {
+                            if self.can_omit_statement(st) {
+                                continue;
+                            }
                             self.print_semicolon_if_needed();
                             self.print_stmt(*st).expect("unreachable");
                         }
@@ -5941,6 +6280,9 @@ pub(crate) mod __gated_printer {
 
                     self.unindent();
                     self.print_indent();
+                    if let Some(loc) = self.close_brace_loc(s.body_loc) {
+                        self.add_source_mapping(loc);
+                    }
                     self.print(b"}");
                     self.print_newline();
                     self.needs_semicolon = false;
@@ -5950,6 +6292,8 @@ pub(crate) mod __gated_printer {
                     debug_assert!(self.options.module_type != bundle_opts::Format::InternalBakeDev);
 
                     let record: &ImportRecord = self.import_record(s.import_record_index as usize);
+                    let has_star = !s.star_name_loc.is_empty()
+                        || (record.flags).contains(ImportRecordFlags::CONTAINS_IMPORT_STAR);
                     self.print_indent();
                     self.print_space_before_identifier();
                     self.add_source_mapping(stmt.loc);
@@ -5963,10 +6307,7 @@ pub(crate) mod __gated_printer {
                     }
 
                     if record.path.is_disabled {
-                        if record
-                            .flags
-                            .contains(ImportRecordFlags::CONTAINS_IMPORT_STAR)
-                        {
+                        if has_star {
                             self.print(b"var ");
                             self.print_symbol(s.namespace_ref);
                             self.print_equals();
@@ -5975,6 +6316,7 @@ pub(crate) mod __gated_printer {
                         }
 
                         if !slice_of(s.items).is_empty() || s.default_name.is_some() {
+                            self.print_semicolon_if_needed();
                             self.print_indent();
                             self.print_space_before_identifier();
                             self.print_whitespacer(ws!(b"var {"));
@@ -6010,10 +6352,7 @@ pub(crate) mod __gated_printer {
                             self.print(b"}");
                             self.print_equals();
 
-                            if record
-                                .flags
-                                .contains(ImportRecordFlags::CONTAINS_IMPORT_STAR)
-                            {
+                            if has_star {
                                 self.print_symbol(s.namespace_ref);
                                 self.print_semicolon_after_statement();
                             } else {
@@ -6038,18 +6377,10 @@ pub(crate) mod __gated_printer {
 
                     self.print(b"import");
 
-                    // `import defer` grammatically requires `* as ns`; if a
-                    // later pass stripped the star binding (or disabled it on
-                    // the record) the statement can no longer be printed as a
-                    // phase import, so drop the `defer` token rather than emit
-                    // `import defer"./x";`. scan_imports preserves the binding
-                    // for `phase_defer` imports, so this is belt-and-suspenders.
-                    let phase_defer = record.flags.contains(ImportRecordFlags::PHASE_DEFER)
-                        && record
-                            .flags
-                            .contains(ImportRecordFlags::CONTAINS_IMPORT_STAR);
-                    if phase_defer {
-                        self.print(b" defer");
+                    match record.phase {
+                        ImportPhase::Evaluation => {}
+                        ImportPhase::Defer => self.print(b" defer"),
+                        ImportPhase::Source => self.print(b" source"),
                     }
 
                     let mut item_count: usize = 0;
@@ -6075,7 +6406,7 @@ pub(crate) mod __gated_printer {
 
                         for (i, item) in slice_of(s.items).iter().enumerate() {
                             if i != 0 {
-                                self.print(b",");
+                                self.print_comma(s.is_single_line);
                                 if s.is_single_line {
                                     self.print_space();
                                 }
@@ -6098,11 +6429,14 @@ pub(crate) mod __gated_printer {
                         item_count += 1;
                     }
 
-                    if record
-                        .flags
-                        .contains(ImportRecordFlags::CONTAINS_IMPORT_STAR)
-                    {
-                        if item_count > 0 {
+                    if has_star {
+                        // One statement cannot have both.
+                        if !slice_of(s.items).is_empty() {
+                            self.print_whitespacer(ws!(b" from "));
+                            self.print_import_record_path(record);
+                            self.print_import_attributes(record);
+                            self.print_whitespacer(ws!(b"; import"));
+                        } else if item_count > 0 {
                             self.print(b",");
                         }
                         self.print_space();
@@ -6114,9 +6448,7 @@ pub(crate) mod __gated_printer {
 
                     if item_count > 0 {
                         if !self.options.minify_whitespace
-                            || record
-                                .flags
-                                .contains(ImportRecordFlags::CONTAINS_IMPORT_STAR)
+                            || has_star
                             || slice_of(s.items).is_empty()
                         {
                             self.print(b" ");
@@ -6125,119 +6457,18 @@ pub(crate) mod __gated_printer {
                     }
 
                     self.print_import_record_path(record);
-
-                    // backwards compatibility: previously, we always stripped type
-                    if self.is_bun_platform {
-                        if let Some(loader) = record.loader {
-                            use bun_ast::Loader;
-                            match loader {
-                                Loader::Jsx => {
-                                    self.print_whitespacer(ws!(b" with { type: \"jsx\" }"))
-                                }
-                                Loader::Js => {
-                                    self.print_whitespacer(ws!(b" with { type: \"js\" }"))
-                                }
-                                Loader::Ts => {
-                                    self.print_whitespacer(ws!(b" with { type: \"ts\" }"))
-                                }
-                                Loader::Tsx => {
-                                    self.print_whitespacer(ws!(b" with { type: \"tsx\" }"))
-                                }
-                                Loader::Css => {
-                                    self.print_whitespacer(ws!(b" with { type: \"css\" }"))
-                                }
-                                Loader::File => {
-                                    self.print_whitespacer(ws!(b" with { type: \"file\" }"))
-                                }
-                                Loader::Json => {
-                                    self.print_whitespacer(ws!(b" with { type: \"json\" }"))
-                                }
-                                Loader::Jsonc => {
-                                    self.print_whitespacer(ws!(b" with { type: \"jsonc\" }"))
-                                }
-                                Loader::Toml => {
-                                    self.print_whitespacer(ws!(b" with { type: \"toml\" }"))
-                                }
-                                Loader::Yaml => {
-                                    self.print_whitespacer(ws!(b" with { type: \"yaml\" }"))
-                                }
-                                Loader::Json5 => {
-                                    self.print_whitespacer(ws!(b" with { type: \"json5\" }"))
-                                }
-                                Loader::Xml => {
-                                    self.print_whitespacer(ws!(b" with { type: \"xml\" }"))
-                                }
-                                Loader::Wasm => {
-                                    self.print_whitespacer(ws!(b" with { type: \"wasm\" }"))
-                                }
-                                Loader::Napi => {
-                                    self.print_whitespacer(ws!(b" with { type: \"napi\" }"))
-                                }
-                                Loader::Base64 => {
-                                    self.print_whitespacer(ws!(b" with { type: \"base64\" }"))
-                                }
-                                Loader::Dataurl => {
-                                    self.print_whitespacer(ws!(b" with { type: \"dataurl\" }"))
-                                }
-                                Loader::Text => {
-                                    self.print_whitespacer(ws!(b" with { type: \"text\" }"))
-                                }
-                                Loader::Bunsh => {
-                                    self.print_whitespacer(ws!(b" with { type: \"sh\" }"))
-                                }
-                                Loader::Sqlite | Loader::SqliteEmbedded => {
-                                    self.print_whitespacer(ws!(b" with { type: \"sqlite\" }"))
-                                }
-                                Loader::Html => {
-                                    self.print_whitespacer(ws!(b" with { type: \"html\" }"))
-                                }
-                                Loader::Md => {
-                                    self.print_whitespacer(ws!(b" with { type: \"md\" }"))
-                                }
-                            }
-                        }
-                    }
+                    self.print_import_attributes(record);
                     self.print_semicolon_after_statement();
 
                     if self.module_info.is_some() {
                         // reshaped for borrowck — `module_info()` borrows `&mut self`,
                         // so we re-borrow it between `name_for_symbol` calls instead of holding
                         // a single long-lived `mi` across the whole block. `irp_id` is Copy.
-                        use analyze_transpiled_module::FetchParameters as FP;
                         let (irp_id, fetch_parameters) = {
                             let mi = self.module_info().expect("infallible: module_info enabled");
                             let irp_id = mi.str(record.path.text);
-                            let fetch_parameters: FP = if let Some(loader) = record.loader {
-                                use bun_ast::Loader;
-                                match loader {
-                                    Loader::Json => FP::Json,
-                                    Loader::Jsx => FP::host_defined(mi.str(b"jsx")),
-                                    Loader::Js => FP::host_defined(mi.str(b"js")),
-                                    Loader::Ts => FP::host_defined(mi.str(b"ts")),
-                                    Loader::Tsx => FP::host_defined(mi.str(b"tsx")),
-                                    Loader::Css => FP::host_defined(mi.str(b"css")),
-                                    Loader::File => FP::host_defined(mi.str(b"file")),
-                                    Loader::Jsonc => FP::host_defined(mi.str(b"jsonc")),
-                                    Loader::Toml => FP::host_defined(mi.str(b"toml")),
-                                    Loader::Yaml => FP::host_defined(mi.str(b"yaml")),
-                                    Loader::Wasm => FP::host_defined(mi.str(b"wasm")),
-                                    Loader::Napi => FP::host_defined(mi.str(b"napi")),
-                                    Loader::Base64 => FP::host_defined(mi.str(b"base64")),
-                                    Loader::Dataurl => FP::host_defined(mi.str(b"dataurl")),
-                                    Loader::Text => FP::host_defined(mi.str(b"text")),
-                                    Loader::Bunsh => FP::host_defined(mi.str(b"sh")),
-                                    Loader::Sqlite | Loader::SqliteEmbedded => {
-                                        FP::host_defined(mi.str(b"sqlite"))
-                                    }
-                                    Loader::Html => FP::host_defined(mi.str(b"html")),
-                                    Loader::Json5 => FP::host_defined(mi.str(b"json5")),
-                                    Loader::Xml => FP::host_defined(mi.str(b"xml")),
-                                    Loader::Md => FP::host_defined(mi.str(b"md")),
-                                }
-                            } else {
-                                FP::None
-                            };
-                            let phase = if phase_defer {
+                            let fetch_parameters = mi.fetch_parameters(record);
+                            let phase = if record.phase == ImportPhase::Defer {
                                 analyze_transpiled_module::ModulePhase::Defer
                             } else {
                                 analyze_transpiled_module::ModulePhase::Evaluation
@@ -6274,14 +6505,11 @@ pub(crate) mod __gated_printer {
                             );
                         }
 
-                        if record
-                            .flags
-                            .contains(ImportRecordFlags::CONTAINS_IMPORT_STAR)
-                        {
+                        if has_star {
                             let local_name = self.name_for_symbol(s.namespace_ref);
                             let mi = self.module_info().expect("infallible: module_info enabled");
                             let local_name_id = mi.str(local_name);
-                            if phase_defer {
+                            if record.phase == ImportPhase::Defer {
                                 mi.add_import_info_namespace_defer(
                                     irp_id,
                                     local_name_id,
@@ -6324,6 +6552,7 @@ pub(crate) mod __gated_printer {
                     self.print(b"break");
                     if let Some(label) = &s.label {
                         self.print(b" ");
+                        self.add_optional_source_mapping_for_name(*label);
                         self.print_symbol(label.ref_);
                     }
                     self.print_semicolon_after_statement();
@@ -6335,6 +6564,7 @@ pub(crate) mod __gated_printer {
                     self.print(b"continue");
                     if let Some(label) = &s.label {
                         self.print(b" ");
+                        self.add_optional_source_mapping_for_name(*label);
                         self.print_symbol(label.ref_);
                     }
                     self.print_semicolon_after_statement();
@@ -6363,9 +6593,15 @@ pub(crate) mod __gated_printer {
                     if !self.options.minify_whitespace && self.options.indent.count > 0 {
                         self.print_indent();
                     }
-                    self.stmt_start = self.writer.written();
-                    self.print_expr(s.value, Level::Lowest, ExprFlag::expr_result_is_unused());
-                    self.print_semicolon_after_statement();
+                    if let Some(value) = self.late_fold_unused(s.value) {
+                        self.stmt_start = self.writer.written();
+                        self.print_expr(value, Level::Lowest, ExprFlag::expr_result_is_unused());
+                        self.print_semicolon_after_statement();
+                    } else {
+                        // "if (x) empty();" => "if (x) ;"
+                        self.print(b";");
+                        self.print_newline();
+                    }
                 }
                 other => {
                     let name: &'static str = other.tag().into();
@@ -6376,9 +6612,51 @@ pub(crate) mod __gated_printer {
             Ok(())
         }
 
+        /// Always `with`: `assert` is a syntax error since Node.js 22 and Chrome 126.
+        fn print_import_attributes(&mut self, record: &ImportRecord) {
+            if record.attributes.entries.is_empty() {
+                return;
+            }
+
+            // JSC keys a module by its `type`: with one that Bun ignores, it would load the file twice.
+            if self.is_bun_platform {
+                if let Some(loader) = record.attributes.loader() {
+                    self.print_whitespacer(ws!(b" with { type: "));
+                    self.print_string_literal_utf8(loader.type_attribute().as_bytes(), false);
+                    self.print_whitespacer(ws!(b" }"));
+                }
+                return;
+            }
+
+            // Node.js, browsers and esbuild reject a `type` that only names a loader of Bun.
+            use bun_ast::Loader::{Binary, Css, Json, Text};
+            if !matches!(
+                record.attributes.loader(),
+                None | Some(Json | Css | Text | Binary)
+            ) {
+                return;
+            }
+
+            self.print_whitespacer(ws!(b" with { "));
+            for (i, entry) in record.attributes.entries.iter().enumerate() {
+                if i > 0 {
+                    self.print_whitespacer(ws!(b", "));
+                }
+                self.add_source_mapping(entry.key_loc);
+                self.print_clause_alias(entry.key);
+                self.print_whitespacer(ws!(b": "));
+                self.add_source_mapping(entry.value_loc);
+                self.print_string_literal_utf8(entry.value, false);
+            }
+            self.print_whitespacer(ws!(b" }"));
+        }
+
         pub(crate) fn print_import_record_path(&mut self, import_record: &ImportRecord) {
             debug_assert!(!self.is_json);
 
+            if self.maps_every_token() && import_record.range.len > 0 {
+                self.add_source_mapping(import_record.range.loc);
+            }
             let quote = best_quote_char_for_string(import_record.path.text, false);
             self.print(quote);
             self.print_string_characters_utf8(import_record.path.text, quote);
@@ -6393,6 +6671,7 @@ pub(crate) mod __gated_printer {
         pub(crate) fn print_for_loop_init(&mut self, init_st: Stmt, extra_flags: ExprFlagSet) {
             match &init_st.data {
                 StmtData::SExpr(s) => {
+                    self.for_init_start = self.writer.written();
                     self.print_expr(
                         s.value,
                         Level::Lowest,
@@ -6485,7 +6764,9 @@ pub(crate) mod __gated_printer {
                 match &no_block.data {
                     StmtData::SBlock(block) => {
                         self.print_space();
-                        self.print_block(no_block.loc, slice_of(block.stmts), None);
+                        let close_brace_loc =
+                            self.maps_every_token().then_some(block.close_brace_loc);
+                        self.print_block(no_block.loc, slice_of(block.stmts), close_brace_loc);
                         self.print_newline();
                     }
                     StmtData::SIf(s_if) => {
@@ -6582,7 +6863,7 @@ pub(crate) mod __gated_printer {
         /// pattern binds that the linker bound like one (`const { X } = await
         /// import(…)`).
         #[inline]
-        fn import_ref(&self, target: Expr) -> Option<Ref> {
+        pub(crate) fn import_ref(&self, target: Expr) -> Option<Ref> {
             match &target.data {
                 ExprData::EImportIdentifier(id) => Some(id.ref_),
                 ExprData::EIdentifier(id)
@@ -6608,10 +6889,7 @@ pub(crate) mod __gated_printer {
                 .import_member_bindings?
                 .get(&import_ref)?
                 .get(name)?;
-            Some(Expr::init(
-                E::ImportIdentifier::new(binding, false),
-                target.loc,
-            ))
+            Some(Expr::init(E::ImportIdentifier::new(binding), target.loc))
         }
 
         pub(crate) fn try_to_get_imported_enum_value(
@@ -6659,10 +6937,9 @@ pub(crate) mod __gated_printer {
             }
 
             if !self.options.minify_whitespace && !self.options.minify_identifiers {
-                // TODO: rewrite this to handle </script>
                 if !strings::contains(comment, b"*/") {
                     self.print(b" /* ");
-                    self.print(comment);
+                    self.print(&*self.escape_comment(comment));
                     self.print(b" */");
                 }
             }
@@ -6730,43 +7007,7 @@ pub(crate) mod __gated_printer {
             if is_ascii {
                 self.print(&identifier[ascii_start..]);
             }
-        }
-
-        pub(crate) fn print_identifier_utf16(&mut self, name: &[u16]) -> crate::Result<()> {
-            let n = name.len();
-            let mut i: usize = 0;
-
-            type CodeUnitType = u32;
-            while i < n {
-                let mut c: CodeUnitType = name[i] as CodeUnitType;
-                i += 1;
-
-                if strings::u16_is_lead(name[i - 1]) && i < n {
-                    // INTENTIONALLY no `u16_is_trail` check.
-                    c = strings::u16_get_supplementary(name[i - 1], name[i]);
-                    i += 1;
-                }
-
-                if self.is_bun_platform && c > LAST_ASCII {
-                    match c {
-                        0..=0xFFFF => self.print(&bmp_escape(c)[..]),
-                        _ => {
-                            self.print(b"\\u");
-                            let mut tmp = [0u8; 4];
-                            let len = encode_wtf8_rune_t(&mut tmp, c as u32);
-                            self.print(&tmp[..len]);
-                        }
-                    }
-                    continue;
-                }
-
-                {
-                    let mut tmp = [0u8; 4];
-                    let len = encode_wtf8_rune_t(&mut tmp, c as u32);
-                    self.print(&tmp[..len]);
-                }
-            }
-            Ok(())
+            self.need_space_before_identifier = self.writer.written();
         }
 
         pub(crate) fn print_number(&mut self, value: f64, level: Level) {
@@ -6776,12 +7017,18 @@ pub(crate) mod __gated_printer {
                 self.print_space_before_identifier();
                 self.print(b"null");
             } else if value.is_nan() {
-                self.print_space_before_identifier();
-                self.print(b"NaN");
+                if !self.may_shadow_nan_or_undefined() {
+                    self.print_space_before_identifier();
+                    self.print(b"NaN");
+                } else if level.gte(Level::Multiply) {
+                    self.print_whitespacer(ws!(b"(0 / 0)"));
+                } else {
+                    self.print_space_before_identifier();
+                    self.print_whitespacer(ws!(b"0 / 0"));
+                }
             } else if value.is_infinite() {
                 let is_neg_inf = value.is_sign_negative();
-                let wrap = ((!self.options.has_run_symbol_renamer || self.options.minify_syntax)
-                    && level.gte(Level::Multiply))
+                let wrap = (self.prints_infinity_as_division() && level.gte(Level::Multiply))
                     || (is_neg_inf && level.gte(Level::Prefix));
 
                 if wrap {
@@ -6795,8 +7042,7 @@ pub(crate) mod __gated_printer {
                     self.print_space_before_identifier();
                 }
 
-                // If we are not running the symbol renamer, we must not print "Infinity".
-                if !self.options.minify_syntax && self.options.has_run_symbol_renamer {
+                if !self.prints_infinity_as_division() {
                     self.print(b"Infinity");
                 } else if self.options.minify_whitespace {
                     self.print(b"1/0");
@@ -6810,8 +7056,6 @@ pub(crate) mod __gated_printer {
             } else if !value.is_sign_negative() {
                 self.print_space_before_identifier();
                 self.print_non_negative_float(abs_value);
-                // Remember the end of the latest number
-                self.prev_num_end = self.writer.written();
             } else if level.gte(Level::Prefix) {
                 // Expressions such as "(-1).toString" need to wrap negative numbers.
                 // Instead of testing for "value < 0" we test for "signbit(value)" and
@@ -6824,13 +7068,20 @@ pub(crate) mod __gated_printer {
                 self.print_space_before_operator(Op::Code::UnNeg);
                 self.print(b"-");
                 self.print_non_negative_float(abs_value);
-                // Remember the end of the latest number
-                self.prev_num_end = self.writer.written();
             }
         }
 
-        pub(crate) fn print_indented_comment(&mut self, _text: &[u8]) {
-            let mut text = _text;
+        fn escape_comment<'t>(&self, text: &'t [u8]) -> std::borrow::Cow<'t, [u8]> {
+            if self.options.inline_script {
+                strings::escape_closing_tag(text, b"/script")
+            } else {
+                text.into()
+            }
+        }
+
+        pub(crate) fn print_indented_comment(&mut self, text: &[u8]) {
+            let escaped = self.escape_comment(text);
+            let mut text = &*escaped;
             if text.starts_with(b"/*") {
                 // Re-indent multi-line comments
                 while let Some(newline_index) = strings::index_of_char(text, b'\n') {
@@ -6876,19 +7127,26 @@ pub(crate) mod __gated_printer {
                 options: opts,
                 export_default_start: -1,
                 arrow_expr_start: -1,
-                for_of_init_start: -1,
+                for_init_start: -1,
                 prev_op: Op::Code::BinAdd,
                 prev_op_end: -1,
                 prev_num_end: -1,
-                prev_reg_exp_end: -1,
+                need_space_before_identifier: -1,
+                with_nesting: 0,
+                declares_nan_or_undefined: core::cell::OnceCell::new(),
                 writer,
                 renamer,
                 prev_stmt_tag: StmtTag::SEmpty,
+                line_start: Default::default(),
                 source_map_builder,
                 temporary_bindings: Vec::new(),
                 binary_expression_stack: Vec::new(),
                 stack_check: bun_core::StackCheck::init(),
                 stack_overflowed: false,
+                name_to_keep: None,
+                shadows_naming_global: false,
+                is_in_function: false,
+                is_in_pattern: false,
                 was_lazy_export: false,
                 module_info: None,
             }
@@ -6932,7 +7190,6 @@ pub(crate) mod __gated_printer {
                     Some(func.open_parens_loc),
                     slice_of(func.args),
                     func.flags.contains(G::FnFlags::HasRestArg),
-                    false,
                 );
                 self.print_space();
                 self.print(b"{\n");
@@ -7047,7 +7304,6 @@ pub(crate) mod __gated_printer {
                     Some(func.open_parens_loc),
                     slice_of(func.args),
                     func.flags.contains(G::FnFlags::HasRestArg),
-                    false,
                 );
                 self.print(b" => {\n");
                 self.indent();
@@ -7094,23 +7350,6 @@ impl PrintArg for &[u8] {
 impl<const N: usize> PrintArg for &[u8; N] {
     fn print_into<W: WriterTrait>(self, w: &mut W) {
         w.print_slice(self);
-    }
-}
-
-/// Trait covering `B::ArrayItem` / `B::Property` for `maybe_print_default_binding_value`.
-pub trait HasDefaultValue {
-    fn default_value(&self) -> Option<js_ast::Expr>;
-}
-impl HasDefaultValue for js_ast::b::Property {
-    #[inline]
-    fn default_value(&self) -> Option<js_ast::Expr> {
-        self.default_value
-    }
-}
-impl HasDefaultValue for js_ast::ArrayBinding {
-    #[inline]
-    fn default_value(&self) -> Option<js_ast::Expr> {
-        self.default_value
     }
 }
 
@@ -7486,9 +7725,12 @@ pub(crate) fn get_source_map_builder<'a>(
         source_map: SourceMap::chunk::SourceMapFormat::init(
             // opts.source_map_allocator orelse opts.allocator — allocator dropped
             (is_bun_platform || opts.internal_source_map)
+                && !opts.full_source_map
                 && generate_source_map == GenerateSourceMap::Lazy,
         ),
-        cover_lines_without_mappings: true,
+        input_source_map: opts.input_source_map,
+        // Repeating the last mapping of a map from another tool gives strange results.
+        cover_lines_without_mappings: opts.input_source_map.is_none(),
         line_offset_tables: match opts.line_offset_tables.take() {
             Some(table) => LineOffsetTables::Borrowed(table),
             None if generate_source_map == GenerateSourceMap::Lazy => LineOffsetTables::Deferred {
@@ -7534,9 +7776,18 @@ pub fn print_ast<'a>(
     let module_scope = &tree.module_scope;
     let stable_source_indices = [source.index.0];
     let renamer = if opts.minify_identifiers {
+        // A file without imports or exports may be a script, whose top-level names are globals.
+        let has_import_or_export = !tree.export_keyword.is_empty()
+            || (tree.parts.iter())
+                .filter(|part| part.tag != js_ast::PartTag::Runtime)
+                .flat_map(|part| part.stmts.iter())
+                .any(|stmt| matches!(stmt.data, js_ast::StmtData::SImport(_)));
+        let globals = (module_scope.members.values()).filter(|_| !has_import_or_export);
+
         // Pinned before the reserved names are computed so no slot takes one of these names.
         let dont_break_the_code = [tree.module_ref, tree.exports_ref, tree.require_ref]
             .into_iter()
+            .chain(globals.map(|member| member.ref_))
             .chain(tree.named_exports.values().iter().map(|export| export.ref_));
         for mut ref_ in dont_break_the_code {
             // `export var t; var t` exports a linked ref, and the renamer names the symbol it links to.
@@ -7549,7 +7800,8 @@ pub fn print_ast<'a>(
             }
         }
 
-        let mut reserved_names = rename::compute_initial_reserved_names(opts.module_type)?;
+        let mut reserved_names =
+            rename::compute_initial_reserved_names(opts.module_type, opts.keep_names)?;
         rename::compute_reserved_names_for_scope(module_scope, &symbols, &mut reserved_names);
         minify_renamer =
             rename::MinifyRenamer::init(&tree.nested_scope_slot_counts, reserved_names)?;
@@ -7619,6 +7871,10 @@ pub fn print_ast<'a>(
 
     let mut opts = opts;
     opts.has_deferred_requires = tree.has_deferred_requires;
+    opts.trivia = tree.trivia;
+    if opts.full_source_map {
+        opts.input_source_map = opts.source_map_handler.and_then(|it| it.input_source_map());
+    }
     let source_map_builder = get_source_map_builder(
         is_bun_platform,
         GenerateSourceMap::lazy_if(generate_source_map),
@@ -7669,6 +7925,10 @@ pub fn print_ast<'a>(
         if let Some(mi) = printer.module_info.as_deref_mut() {
             mi.flags.contains_import_meta = true;
         }
+    }
+
+    if printer.keeps_names() {
+        printer.print_top_level_function_names(tree);
     }
 
     for part in tree.parts.iter() {
@@ -7840,13 +8100,21 @@ pub fn print_with_writer<'a, W: WriterTrait>(
         }
 
         for part in parts {
-            for stmt in slice_of(part.stmts).iter() {
+            for stmt in slice_of(part.stmts) {
+                if printer.can_omit_statement(stmt) {
+                    continue;
+                }
                 if let Err(err) = printer.print_stmt(*stmt) {
                     return PrintResult::Err(err);
                 }
                 printer.print_semicolon_if_needed();
             }
         }
+    }
+
+    // What comes next is printed in parallel, as if it started a line.
+    if printer.options.line_limit.bytes > 0 {
+        printer.print_newline_past(1);
     }
 
     if let Err(err) = printer.check_stack_overflow() {
@@ -7871,10 +8139,15 @@ pub fn print_with_writer<'a, W: WriterTrait>(
         None
     };
 
-    let mut buffer: MutableString = printer.writer.take_buffer();
+    let code_len = written.len();
+    if printer.keeps_names() && module_type != bundle_opts::Format::InternalBakeDev {
+        printer.print_function_names_of_parts(parts);
+    }
+    let mut code = printer.writer.take_buffer().take_slice();
 
     PrintResult::Result(PrintResultSuccess {
-        code: buffer.take_slice().into(),
+        function_names: code.split_off(code_len).into(),
+        code: code.into(),
         source_map,
     })
 }

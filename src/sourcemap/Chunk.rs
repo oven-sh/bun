@@ -4,13 +4,14 @@ use bun_paths::fs::FileSystem;
 use bun_ptr::RawSlice;
 
 use crate::{
-    InternalSourceMap, LineOffsetTable, SourceMapState, append_mapping_to_buffer,
+    InputSourceMap, InternalSourceMap, LineOffsetTable, SourceMapState, append_mapping_to_buffer,
     internal_source_map, line_offset_table, line_offset_table::LineOffsetTableColumns as _,
 };
 
 #[derive(Clone)]
 pub struct Chunk {
     pub buffer: MutableString,
+    pub names: Option<ChunkNames>,
 
     /// This end state will be used to rewrite the start of the following source
     /// map chunk so that the delta-encoded VLQ numbers are preserved.
@@ -25,10 +26,57 @@ pub struct Chunk {
     pub should_ignore: bool,
 }
 
+/// The original names that the mappings of one chunk refer to.
+#[derive(Clone)]
+pub struct ChunkNames {
+    /// JSON strings with commas between them.
+    pub quoted: MutableString,
+    pub count: i32,
+    /// Where the first name index is in the mappings. It is rewritten when chunks are joined.
+    pub first_name_offset: usize,
+    /// The name index of the last mapping that has one.
+    pub last_index: i32,
+}
+
+#[derive(Default)]
+pub struct NamesBuilder<'a> {
+    names: Option<ChunkNames>,
+    names_map: bun_hash::FxHashMap<&'a [u8], i32>,
+    /// Where the last name index ends in the mappings.
+    last_name_end: usize,
+}
+
+impl<'a> NamesBuilder<'a> {
+    /// Adds the fifth field to the mapping at the end of `mappings`, unless it has one.
+    fn append(&mut self, mappings: &mut Vec<u8>, name: &'a [u8]) {
+        if name.is_empty() || self.last_name_end == mappings.len() {
+            return;
+        }
+        let names = self.names.get_or_insert_with(|| ChunkNames {
+            quoted: MutableString::init_empty(),
+            count: 0,
+            first_name_offset: mappings.len(),
+            last_index: 0,
+        });
+        let index = *self.names_map.entry(name).or_insert_with(|| {
+            if names.count > 0 {
+                names.quoted.list.extend_from_slice(b", ");
+            }
+            bun_core::handle_oom(bun_core::quote_for_json(name, &mut names.quoted, false));
+            names.count += 1;
+            names.count - 1
+        });
+        mappings.extend_from_slice(crate::VLQ::encode(index - names.last_index).slice());
+        names.last_index = index;
+        self.last_name_end = mappings.len();
+    }
+}
+
 impl Chunk {
     pub fn init_empty() -> Chunk {
         Chunk {
             buffer: MutableString::init_empty(),
+            names: None,
             end_state: SourceMapState::default(),
             final_generated_column: 0,
             should_ignore: true,
@@ -306,6 +354,8 @@ impl LineOffsetTables<'_> {
 pub struct NewBuilder<'a, T: SourceMapFormatCtx> {
     pub source_map: SourceMapFormat<T>,
     pub line_offset_tables: LineOffsetTables<'a>,
+    pub names: NamesBuilder<'a>,
+    pub input_source_map: Option<&'a InputSourceMap>,
 
     pub prev_state: SourceMapState,
     pub last_generated_update: u32,
@@ -341,6 +391,8 @@ impl<T: SourceMapFormatCtx + Default> Default for NewBuilder<'_, T> {
         Self {
             source_map: SourceMapFormat { ctx: T::default() },
             line_offset_tables: LineOffsetTables::None,
+            names: NamesBuilder::default(),
+            input_source_map: None,
             prev_state: SourceMapState::default(),
             last_generated_update: 0,
             generated_column: 0,
@@ -401,12 +453,13 @@ impl Drop for OwnedLineOffsetTables {
 // `update_generated_line_and_column_slow`, which is `#[inline(never)] #[cold]`
 // and lives once in this crate, adjacent to `flush_window`. The concrete
 // (non-generic) impl is what pins one copy per CGU.
-impl NewBuilder<'_, VLQSourceMap> {
+impl<'a> NewBuilder<'a, VLQSourceMap> {
     #[inline(never)]
     pub fn generate_chunk(&mut self, output: &[u8]) -> Chunk {
         self.update_generated_line_and_column(output);
         Chunk {
             buffer: self.source_map.take_buffer(),
+            names: self.names.names.take(),
             end_state: self.prev_state,
             final_generated_column: self.generated_column,
             should_ignore: self.source_map.should_ignore(),
@@ -484,11 +537,8 @@ impl NewBuilder<'_, VLQSourceMap> {
                 // '\r', '\n', U+2028, U+2029
                 0x0D | 0x0A | 0x2028 | 0x2029 => {
                     // windows newline
-                    if c == 0x0D {
-                        let newline_check = self.last_generated_update as usize + i + 1;
-                        if newline_check < output.len() && output[newline_check] == b'\n' {
-                            continue;
-                        }
+                    if c == 0x0D && slice.get(i) == Some(&b'\n') {
+                        continue;
                     }
 
                     // If we're about to move to the next line and the previous line didn't have
@@ -530,7 +580,28 @@ impl NewBuilder<'_, VLQSourceMap> {
 
     #[inline(always)]
     pub(crate) fn append_mapping(&mut self, current_state: SourceMapState) {
-        self.append_mapping_without_remapping(current_state);
+        match self.input_source_map {
+            None => self.append_mapping_without_remapping(current_state),
+            Some(input_source_map) => self.append_remapped(input_source_map, current_state),
+        }
+    }
+
+    /// Maps all the way back to the original, for the locations that have one.
+    #[inline(never)]
+    fn append_remapped(&mut self, input_source_map: &'a InputSourceMap, state: SourceMapState) {
+        let Some(mapping) = input_source_map.find(state.original_line, state.original_column)
+        else {
+            return;
+        };
+        self.append_mapping_without_remapping(SourceMapState {
+            source_index: mapping.source_index,
+            original_line: mapping.original_line,
+            original_column: mapping.original_column,
+            ..state
+        });
+        if let Some(name) = input_source_map.original_name(mapping) {
+            self.names.append(&mut self.source_map.ctx.data.list, name);
+        }
     }
 
     #[inline(always)]
@@ -546,6 +617,31 @@ impl NewBuilder<'_, VLQSourceMap> {
     pub fn mark_object_brace(&mut self) {
         if let Some(internal) = &mut self.source_map.ctx.internal {
             internal.mark_object_brace(&self.prev_state);
+        }
+    }
+
+    /// Only for VLQ: the internal format has no names.
+    pub fn add_source_mapping_for_name(
+        &mut self,
+        loc: Loc,
+        original_name: &'a [u8],
+        output: &[u8],
+    ) {
+        if loc.start == Loc::EMPTY.start {
+            return;
+        }
+
+        // In "{ key: a }" for "{ key }", both come from one location but only one has a name.
+        if self.last_generated_update as usize != output.len() {
+            self.prev_loc = Loc::EMPTY;
+        }
+        self.add_source_mapping(loc, output);
+
+        let mappings = &mut self.source_map.ctx.data.list;
+        let has_mapping_here = self.prev_state.generated_column == self.generated_column
+            && mappings.last().is_some_and(|&last| last != b';');
+        if has_mapping_here {
+            self.names.append(mappings, original_name);
         }
     }
 
@@ -625,6 +721,17 @@ impl NewBuilder<'_, VLQSourceMap> {
             }
         }
 
+        self.add_mapping_to_position(original_line, original_column, output);
+    }
+
+    /// Maps the end of `output` to a 0-based line and UTF-16 column.
+    #[inline(always)]
+    pub fn add_mapping_to_position(
+        &mut self,
+        original_line: i32,
+        original_column: i32,
+        output: &[u8],
+    ) {
         self.update_generated_line_and_column(output);
 
         // If this line doesn't start with a mapping and we're about to add a mapping

@@ -51969,6 +51969,10 @@
     "default": 1700,
     "asan": 6800
   },
+  "aot/sorts-that-a-timeout-ends.test.ts": {
+    "default": 6000,
+    "asan": 24000
+  },
   "aot/steps-of-array-patterns-are-taken-once.test.ts": {
     "default": 2500,
     "asan": 10000

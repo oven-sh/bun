@@ -96,6 +96,7 @@ itAlways("mistakes in a schema are errors when it loads", () => {
   expect(() => b.i32.loose.allowBigInt.validateInteger()).toThrow(".validateInteger() refuses a BigInt");
   expect(b.u16.allowBigInt.loose.idlType).toBe(b.u16.loose.allowBigInt.idlType);
   expect(() => b.string.utf8.owned.default("x")).toThrow("cannot have a default");
+  expect(() => b.string.local.refusingSymbolAsNode).toThrow("is for a string that is converted");
   const refCounted = b.class({ rustPath: "T", refCounted: true });
   const inline = b.class({ rustPath: "T" });
   for (const type of [inline, inline.nullable, b.union({ instance: inline, ignored: b.any }), refCounted]) {

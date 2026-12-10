@@ -3549,6 +3549,8 @@ struct ModulesToEvict {
     bool keepsFailuresOfCompiledProgram { false };
     // The later mock sets the restored packages aside again.
     bool isReplacedByLaterMock { false };
+    // What unmockModule() throws came from patching the module again, and it has done everything else.
+    bool didPatchThrow { false };
 #endif
 };
 
@@ -4343,8 +4345,10 @@ __attribute__((minsize)) static void unmockModule(Zig::GlobalObject* globalObjec
     // Patching the module again reads what another factory made, and that may throw. The mock ends all the same.
     JSC::Exception* thrownByPatch = nullptr;
     auto throwsAtEnd = makeScopeExit([&] {
-        if (thrownByPatch && !scope.exception()) [[unlikely]]
+        if (thrownByPatch && !scope.exception()) [[unlikely]] {
+            evict.didPatchThrow = true;
             throwException(globalObject, scope, thrownByPatch);
+        }
     });
 #endif
 
@@ -4576,7 +4580,7 @@ static void unmockModule(Zig::GlobalObject* globalObject, JSModuleMock* mock, co
     unmockModule(globalObject, mock, specifier, evict, alsoEndsInPlainRun ? laterMock : nullptr);
 #if ENABLE(AOT)
     JSC::Exception* thrown = scope.exception();
-    if (thrown && (!vm.hasCompiledCode() || !scope.tryClearException())) [[unlikely]]
+    if (thrown && (!evict.didPatchThrow || !scope.tryClearException())) [[unlikely]]
         return;
     auto throwsAtEnd = makeScopeExit([&] {
         if (thrown && !scope.exception()) [[unlikely]]

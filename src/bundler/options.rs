@@ -41,7 +41,12 @@ pub fn default_root_dir(entry_points: &[Box<[u8]>]) -> &[u8] {
         [] if cfg!(windows) => None,
         [] => return b"",
         [only] => bun_paths::dirname(only),
-        [first, rest @ ..] => shared_root_dir(first, rest),
+        // Nine or more had the working directory for a root: package and plugin entry points need not name a directory.
+        [first, rest @ ..] => shared_root_dir(first, rest).filter(|root| {
+            rest.len() < 8
+                || bun_sys::directory_exists_at(bun_sys::Fd::cwd(), &bun_paths::Path::from(*root))
+                    .unwrap_or(false)
+        }),
     };
     match root {
         None => b".",
@@ -61,23 +66,21 @@ fn shared_root_dir<'a>(first: &'a [u8], rest: &'a [Box<[u8]>]) -> Option<&'a [u8
             .count()
     };
     let shared = all().map(shared_len).min()?;
-    let is_many = rest.len() >= 8;
-    if shortest == 0 || (is_many && shortest == 1 && shared == 1) {
+    if shortest == 0 {
         return Some(bun_paths::SEP_STR.as_bytes());
-    }
-    // Nine or more nearly always get the working directory, and builds depend on that.
-    if is_many {
-        let start = &first[..shortest];
-        let is_dir = shared_len(&rest[0]) == shortest && bun_paths::has_trailing_sep(start);
-        return is_dir.then_some(start);
     }
     let sep = first[..shared]
         .iter()
         .rposition(|&c| bun_paths::is_sep(c))?;
-    match all().find(|it| bun_paths::has_leading_sep(&it[shared..])) {
-        Some(it) => Some(&it[..=shared]),
-        None => Some(&first[..=sep]),
+    // Up to eight entry points take what they share for a directory if it is one for any of them.
+    let is_few = rest.len() < 8;
+    let is_dir = |it: &[u8]| bun_paths::has_leading_sep(&it[shared..]);
+    if is_few || all().all(|it| it.len() == shared || is_dir(it)) {
+        if let Some(it) = all().find(|it| is_dir(it)) {
+            return Some(&it[..=shared]);
+        }
     }
+    Some(&first[..=sep])
 }
 
 // `AllowUnresolved` is defined canonically in

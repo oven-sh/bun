@@ -51,9 +51,7 @@ extern "C" JSString* JSC__JSValue__toAtomString(EncodedJSValue value, JSGlobalOb
     auto scope = DECLARE_THROW_SCOPE(globalObject->vm());
     JSString* string = JSValue::decode(value).toString(globalObject);
     RETURN_IF_EXCEPTION(scope, nullptr);
-    (void)string->toAtomString(globalObject);
-    RETURN_IF_EXCEPTION(scope, nullptr);
-    return string;
+    RELEASE_AND_RETURN(scope, string->toStringThatHoldsAtom(globalObject));
 }
 
 extern "C" JSString* JSC__JSValue__toUSVString(EncodedJSValue value, JSGlobalObject* globalObject)

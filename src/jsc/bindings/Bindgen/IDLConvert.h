@@ -380,9 +380,7 @@ template<> struct WebCore::Converter<Bun::Bindgen::IDLRawAtomString> : WebCore::
         auto scope = DECLARE_THROW_SCOPE(JSC::getVM(&globalObject));
         JSC::JSString* string = value.toString(&globalObject);
         RETURN_IF_EXCEPTION(scope, nullptr);
-        string->toAtomString(&globalObject);
-        RETURN_IF_EXCEPTION(scope, nullptr);
-        return string;
+        RELEASE_AND_RETURN(scope, string->toStringThatHoldsAtom(&globalObject));
     }
 };
 

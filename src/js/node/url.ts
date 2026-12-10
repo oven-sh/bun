@@ -1180,7 +1180,7 @@ function stringTooLong() {
 function parseURL(input: string) {
   try {
     return new URL(input);
-  } catch (e) {
+  } catch (e: any) {
     throw e?.code === undefined ? stringTooLong() : e;
   }
 }
@@ -1192,7 +1192,7 @@ function createFileURL(filepath: string, windows: boolean, hostname?: string) {
     outURL = new URL(
       "file://" + filepath.replace(encodePathCharsRe, windows ? encodeWindowsPathChar : encodePosixPathChar),
     );
-  } catch (e) {
+  } catch (e: any) {
     throw e?.code === "ERR_INVALID_URL" ? $ERR_INVALID_URL(filepath) : stringTooLong();
   }
   if (hostname !== undefined) {
@@ -1200,7 +1200,7 @@ function createFileURL(filepath: string, windows: boolean, hostname?: string) {
     // set_hostname() fails. Probe with the parser, which does throw.
     try {
       new URL("file://" + hostname + "/");
-    } catch (e) {
+    } catch (e: any) {
       throw e?.code === "ERR_INVALID_URL" ? $ERR_INVALID_URL(filepath, hostname) : stringTooLong();
     }
     outURL.hostname = hostname;

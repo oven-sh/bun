@@ -684,6 +684,7 @@ pub(crate) fn sleep_sync<'a>(heap: &JsHeap<'a>, milliseconds: f64) -> bindgen::R
         ));
     };
 
+    let _blocking = bun_core::js_threads::Blocking::enter();
     // mimalloc's scavenger sweeps this thread's heaps while it sleeps, as it does across the event loop's poll.
     // SAFETY: nothing allocates or frees on this thread until `mi_on_thread_idle_end` below.
     let handed_off = unsafe { bun_alloc::mimalloc::mi_on_thread_idle_start() };
@@ -1639,23 +1640,25 @@ pub(crate) mod JSZlib {
 
         let mut out = OutputScratch::for_decoder(compressed);
         let max_output = ArrayBuffer::MAX_SIZE;
-        let status = inflate::reserve_for(compressed, is_gzip, &mut out.0, max_output)
-            .and_then(|()| Inflater::from_zlib_window_bits(window_bits))
-            .and_then(|mut inflater| {
-                let mut rest = compressed;
-                loop {
-                    let room = max_output - out.0.len();
-                    let status = inflater.inflate_to_vec(&mut rest, &mut out.0, room)?;
-                    if status != inflate::Status::StreamEnd
-                        || inflater.container() != inflate::Container::Gzip
-                        || !rest.starts_with(&GZIP_ID)
-                    {
-                        break Ok(status);
+        let status = bun_core::js_threads::blocking_on([compressed], |[compressed]| {
+            inflate::reserve_for(compressed, is_gzip, &mut out.0, max_output)
+                .and_then(|()| Inflater::from_zlib_window_bits(window_bits))
+                .and_then(|mut inflater| {
+                    let mut rest = compressed;
+                    loop {
+                        let room = max_output - out.0.len();
+                        let status = inflater.inflate_to_vec(&mut rest, &mut out.0, room)?;
+                        if status != inflate::Status::StreamEnd
+                            || inflater.container() != inflate::Container::Gzip
+                            || !rest.starts_with(&GZIP_ID)
+                        {
+                            break Ok(status);
+                        }
+                        inflater.reset();
                     }
-                    inflater.reset();
-                }
-            })
-            .map_err(|err| zlib_error(heap, err))?;
+                })
+        })
+        .map_err(|err| zlib_error(heap, err))?;
         match status {
             inflate::Status::StreamEnd => finish(heap, out),
             inflate::Status::NeedsOutput => Err(too_large_error(heap)),
@@ -1686,7 +1689,9 @@ pub(crate) mod JSZlib {
                         memory_level: options.mem_level as u8,
                         ..Default::default()
                     };
-                    deflate::compress(data, &mut out.0, container, options)
+                    bun_core::js_threads::blocking_on([data], |[data]| {
+                        deflate::compress(data, &mut out.0, container, options)
+                    })
                 };
                 compress().map_err(|err| zlib_error(heap, err))?;
                 finish(heap, out)
@@ -1698,7 +1703,9 @@ pub(crate) mod JSZlib {
                         Level::MAX,
                     )));
                 };
-                match compress_to_vec(data, container, level) {
+                match bun_core::js_threads::blocking_on([data], |[data]| {
+                    compress_to_vec(data, container, level)
+                }) {
                     Ok(list) => heap.create_uint8_array_from_box(list.into_boxed_slice()),
                     Err(Error::Alloc(err)) => Err(err.into()),
                     Err(err) => Err(heap.error(format_args!("libdeflate error: {err}"))),
@@ -1816,8 +1823,10 @@ pub(crate) mod JSZstd {
     ) -> bindgen::Result<'a, JsLocal<'a, BufferSource>> {
         let level = level_of(heap, options)?;
         let mut out = OutputScratch::for_encoder();
-        SpareCodecMemory::with(|it| compress_to(&mut it.zstd_encoder, &mut out.0, data, level))
-            .map_err(|failure| failure.into_error(heap))?;
+        bun_core::js_threads::blocking_on([data], |[data]| {
+            SpareCodecMemory::with(|it| compress_to(&mut it.zstd_encoder, &mut out.0, data, level))
+        })
+        .map_err(|failure| failure.into_error(heap))?;
         out.finish(
             |out| heap.create_buffer(out),
             |out| heap.create_buffer_from_box(out),
@@ -1828,8 +1837,10 @@ pub(crate) mod JSZstd {
         heap: &JsHeap<'a>,
         data: &[u8],
     ) -> bindgen::Result<'a, JsLocal<'a, BufferSource>> {
-        let output = SpareCodecMemory::with(|it| decompress_to_box(&mut it.zstd_decoder, data))
-            .map_err(|failure| failure.into_error(heap))?;
+        let output = bun_core::js_threads::blocking_on([data], |[data]| {
+            SpareCodecMemory::with(|it| decompress_to_box(&mut it.zstd_decoder, data))
+        })
+        .map_err(|failure| failure.into_error(heap))?;
         heap.create_buffer_from_box(output)
     }
 

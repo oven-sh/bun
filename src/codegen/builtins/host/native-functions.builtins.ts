@@ -1,6 +1,12 @@
 // The native functions that Bun's own modules make with $newCppFunction, each from the code of the function.
 import * as b from "bun-builtins-table";
-import { framesOfModuleGraphsCell, linkAboveNativeEmitterCell, moduleGraphsCell } from "./native-cells.ts";
+import {
+  asyncContextCell,
+  framesOfModuleGraphsCell,
+  linkAboveNativeEmitterCell,
+  moduleGraphsCell,
+  tickQueueOfThreadCell,
+} from "./native-cells.ts";
 import { answering, comparedDeeply, comparedDeeplyCalling, deepComparison } from "./native-code.ts";
 
 const cpp = (file: string, symbol: string): b.BuiltinPath => `native:NewCppFunction:${file}:${symbol}`;
@@ -16,6 +22,34 @@ const testsKindOfCell = {
   returns: b.bool,
   capability: "none",
   uses: { value: b.inspected },
+  implementation: b.hostCall,
+} satisfies b.FunctionField;
+
+const writesToStandardDescriptor = {
+  args: { data: b.any },
+  returns: b.union(b.f64, b.instance("Promise").holding({ value: b.f64, reason: b.any })).fresh,
+  capability: "heap",
+  throws: true,
+  uses: { data: [b.readsContents()] },
+  writes: externalState,
+  implementation: b.hostCall,
+} satisfies b.FunctionField;
+
+// Which thread runs the code is external state: an `await` can change it.
+const answersAsyncContext = {
+  returns: b.object,
+  capability: "none",
+  uses: { this: [b.returnedFrom(asyncContextCell)] },
+  reads: externalState,
+  implementation: b.hostCall,
+} satisfies b.FunctionField;
+
+const locksOrUnlocks = {
+  args: { object: b.any },
+  returns: b.undefined,
+  capability: "heap",
+  uses: { object: b.inspected },
+  writes: externalState,
   implementation: b.hostCall,
 } satisfies b.FunctionField;
 
@@ -331,6 +365,62 @@ export default b.declarations(
     uses: { enabled: b.inspected },
     writes: externalState,
     implementation: b.hostCall,
+  }),
+  b.static(cpp("BunProcess.cpp", "Process_functionWriteToStandardOutputWithoutSink"), writesToStandardDescriptor),
+  b.static(cpp("BunProcess.cpp", "Process_functionWriteToStandardErrorWithoutSink"), writesToStandardDescriptor),
+  b.static(cpp("InternalThreads.cpp", "jsFunctionTickQueueOfSpawnedThread"), {
+    returns: b.union(b.object, b.undefined),
+    capability: "heap",
+    uses: { this: [b.returnedFrom(tickQueueOfThreadCell)] },
+    reads: externalState,
+    implementation: b.hostCall,
+  }),
+  b.static(cpp("InternalThreads.cpp", "jsFunctionAsyncContextOfMainThread"), answersAsyncContext),
+  b.static(cpp("InternalThreads.cpp", "jsFunctionAsyncContextOfThisThread"), answersAsyncContext),
+  b.static(cpp("InternalThreads.cpp", "jsFunctionIsOnSpawnedThread"), {
+    returns: b.bool,
+    capability: "none",
+    reads: externalState,
+    implementation: b.hostCall,
+  }),
+  b.static(cpp("InternalThreads.cpp", "jsFunctionIsOfAnotherThread"), { ...testsKindOfCell, reads: externalState }),
+  b.static(cpp("InternalThreads.cpp", "jsFunctionCallOnThreadOf"), {
+    args: { object: b.any, callback: b.any },
+    returns: b.undefined,
+    capability: "heap",
+    uses: {
+      object: b.inspected,
+      callback: [
+        b.retained,
+        b.called({
+          afterwards: "TouchesOnlyWhatRowNames",
+          times: "Later",
+          this: b.undefined,
+          args: [],
+          result: "Escapes",
+        }),
+      ],
+    },
+    writes: externalState,
+    implementation: b.hostCall,
+  }),
+  b.static(cpp("InternalThreads.cpp", "jsFunctionLockForBuiltinModule"), locksOrUnlocks),
+  b.static(cpp("InternalThreads.cpp", "jsFunctionUnlockForBuiltinModule"), locksOrUnlocks),
+  b.static(cpp("InternalThreads.cpp", "jsFunctionThrowConcurrentAccessError"), {
+    args: { message: b.any },
+    returns: b.never,
+    ...operandCodeOnly,
+    uses: { message: converted },
+    implementation: b.hostCall,
+  }),
+  // The call sites are objects of a class that the table does not have.
+  b.static(cpp("FormatStackTraceForJS.cpp", "jsFunctionCaptureCallSites"), {
+    args: { limit: b.any, below: b.any },
+    returns: newArrayOf(b.instance("Object").unaliased),
+    capability: "js",
+    throws: true,
+    uses: { limit: converted, below: b.inspected },
+    implementation: b.generic,
   }),
   // Answers the handle of the native source that the stream holds, if it has one that nothing has read from.
   b.static(cpp("streams/BunStreamConsumers.cpp", "jsFunctionTransferToNativeReadableStream"), {

@@ -238,7 +238,6 @@ pub struct RareData {
     pub s3_default_client: JsCell<Strong>,
     /// Per-VM, like Node's quic `BindingData` (node/src/quic/bindingdata.h).
     pub node_quic_callbacks: JsCell<Strong>,
-    default_csrf_secret: OnceCell<[u8; 16]>,
 
     /// The TLS 1.2 list assigned to `tls.DEFAULT_CIPHERS`.
     pub(crate) tls_default_ciphers: JsCell<Option<Box<[u8]>>>,
@@ -282,7 +281,6 @@ impl RareData {
             websocket_inflate_scratch: JsCell::new(None),
             s3_default_client: JsCell::new(Strong::empty()),
             node_quic_callbacks: JsCell::new(Strong::empty()),
-            default_csrf_secret: OnceCell::new(),
             tls_default_ciphers: JsCell::new(None),
             tls_default_ca: JsCell::new(None),
             spawn_sync_event_loop_: OnceCell::new(),
@@ -752,14 +750,6 @@ impl RareData {
             buffer.clear();
             self.websocket_inflate_scratch.set(Some(buffer));
         }
-    }
-
-    pub fn default_csrf_secret(&self) -> &[u8] {
-        self.default_csrf_secret.get_or_init(|| {
-            let mut secret = [0u8; 16];
-            bun_boringssl::rand_bytes(&mut secret);
-            secret
-        })
     }
 
     pub(crate) fn tls_default_ciphers(&self) -> Option<&[u8]> {

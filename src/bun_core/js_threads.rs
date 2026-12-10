@@ -76,3 +76,38 @@ impl Drop for Blocking {
         }
     }
 }
+
+/// Calls `f` inside a [`Blocking`].
+#[inline]
+pub fn blocking<R>(f: impl FnOnce() -> R) -> R {
+    let _blocking = Blocking::enter();
+    f()
+}
+
+/// [`blocking`] for work on bytes that are borrowed from JavaScript. Another thread could detach them
+/// meanwhile, so with threads `f` gets copies. Without memory for those, the other threads wait instead.
+#[inline]
+pub fn blocking_on<const N: usize, R>(inputs: [&[u8]; N], f: impl FnOnce([&[u8]; N]) -> R) -> R {
+    #[cold]
+    fn try_concat(inputs: &[&[u8]]) -> Option<Vec<u8>> {
+        let mut all = Vec::new();
+        all.try_reserve_exact(inputs.iter().map(|input| input.len()).sum())
+            .ok()?;
+        for input in inputs {
+            all.extend_from_slice(input);
+        }
+        Some(all)
+    }
+
+    let copy = if enabled() { try_concat(&inputs) } else { None };
+    let inputs = match copy.as_deref() {
+        Some(mut rest) => inputs.map(|input| {
+            let part;
+            (part, rest) = rest.split_at(input.len());
+            part
+        }),
+        None => inputs,
+    };
+    let _blocking = copy.is_some().then(Blocking::enter);
+    f(inputs)
+}

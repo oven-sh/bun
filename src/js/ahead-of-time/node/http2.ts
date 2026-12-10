@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/node/http2.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 21e4675d47c09070ace2220458b427de6f67c42ad5b502580dd19b2dae137cb0.
+// Written against that file with the SHA-256 6a858e424acc5fd8dfb9372f58204e3adfa18748e54c75952837876f1e8de943.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // Hardcoded module "node:http2"
@@ -5074,10 +5074,6 @@ function sessionBytesWritten(session: Http2Session | null) {
   const socket = session?.[bunHTTP2Socket];
   return socket ? socketBytesWritten(socket) : 0;
 }
-let sessionHasPendingWrite = false;
-function checkStreamWritePending(stream: Http2Stream) {
-  if (stream.writableLength > 0) sessionHasPendingWrite = true;
-}
 // node setStreamTimeout (lib/internal/stream_base_commons.js): a session or stream owns an unref'd idle
 // timer stored under kTimeout; activity (inbound frames, writes) refreshes it.
 function setIdleTimeout(this: any, msecs: number, callback: (() => void) | undefined, session, onExpired) {
@@ -5151,13 +5147,15 @@ function sessionTimerExpired(session: Http2Session) {
       session[kTimeout]?.refresh();
       return;
     }
-    sessionHasPendingWrite = false;
-    parser.forEachStream(checkStreamWritePending);
+    let hasPendingWrite = false;
+    parser.forEachStream((stream: Http2Stream) => {
+      if (stream.writableLength > 0) hasPendingWrite = true;
+    });
     // Bytes still queued natively (flow-control or socket backpressure). A change since the
     // previous expiry means the pending writes are draining (or growing) — not an idle session.
     const nativeBuffered = parser.bufferSize();
     const previousBuffered = session[kTimeoutBytesSnapshot] ?? 0;
-    if (sessionHasPendingWrite || nativeBuffered > 0 || previousBuffered > 0) {
+    if (hasPendingWrite || nativeBuffered > 0 || previousBuffered > 0) {
       if (nativeBuffered !== previousBuffered) {
         session[kTimeoutBytesSnapshot] = nativeBuffered;
         session[kTimeout]?.refresh();

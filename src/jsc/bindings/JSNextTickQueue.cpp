@@ -73,25 +73,16 @@ JSNextTickQueue* JSNextTickQueue::ofSpawnedThread(JSC::ThreadRealmState& state)
     return queue.isCell() ? uncheckedDowncast<JSNextTickQueue>(queue.asCell()) : nullptr;
 }
 
-JSC_DEFINE_HOST_FUNCTION(jsFunctionTickQueueOfSpawnedThread, (JSGlobalObject * globalObject, CallFrame*))
+JSNextTickQueue* JSNextTickQueue::ensureOfSpawnedThread(JSC::JSGlobalObject* globalObject, JSC::ThreadRealmState& state)
 {
-    auto* state = globalObject->threadRealmState();
-    if (!state)
-        return encodedJSUndefined();
-    auto* queue = JSNextTickQueue::ofSpawnedThread(*state);
-    if (!queue) [[unlikely]] {
-        auto& vm = JSC::getVM(globalObject);
-        queue = JSNextTickQueue::create(globalObject);
-        queue->internalField(1).set(vm, queue, jsUndefined());
-        queue->discard(vm);
-        state->asyncContextData->putInternalField(vm, 1, queue);
-    }
-    return JSValue::encode(queue);
-}
-
-JSC_DEFINE_HOST_FUNCTION(jsFunctionAsyncContextOfMainThread, (JSGlobalObject * globalObject, CallFrame*))
-{
-    return JSValue::encode(globalObject->m_asyncContextData.get());
+    if (auto* queue = ofSpawnedThread(state)) [[likely]]
+        return queue;
+    auto& vm = JSC::getVM(globalObject);
+    auto* queue = create(globalObject);
+    queue->internalField(1).set(vm, queue, jsUndefined());
+    queue->discard(vm);
+    state.asyncContextData->putInternalField(vm, 1, queue);
+    return queue;
 }
 
 void JSNextTickQueue::discard(JSC::VM& vm)

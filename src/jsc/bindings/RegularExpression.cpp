@@ -131,7 +131,7 @@ extern "C" bool JSC__RegExp__test(JSC::EncodedJSValue cell, JSC::JSGlobalObject*
 // Null without a match. Otherwise the start and the end of each of `count` groups, until the next match.
 extern "C" const int* JSC__RegExp__exec(JSC::EncodedJSValue cell, JSC::JSGlobalObject* globalObject, const EncodedSlice* input, uint32_t* count)
 {
-    auto* regExp = uncheckedDowncast<JSC::RegExp>(JSC::JSValue::decode(cell).asCell());
+    auto* regExp = uncheckedDowncast<JSC::RegExp>(JSC::JSValue::decode(cell).asCell())->forCurrentThread();
     auto offsets = regExp->ovectorSpan();
     if (regExp->match(globalObject, Zig::toStringView(*input), 0, offsets) < 0)
         return nullptr;

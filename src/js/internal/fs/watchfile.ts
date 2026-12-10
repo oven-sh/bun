@@ -57,7 +57,12 @@ class StatWatcher extends EventEmitter {
 // graph's listener running on a watcher somebody else made.
 const realmStatWatchers = new Map<string, StatWatcher>();
 const graphStatWatchers = new WeakMap<object, Map<string, StatWatcher>>();
+function newStatWatchers() {
+  return new Map<string, StatWatcher>();
+}
 function statWatchersOfCaller(): Map<string, StatWatcher> {
+  if (USES_THREADS && require("internal/threads").onSpawnedThread())
+    return require("internal/threads").ofThread(newStatWatchers);
   const graph = AsyncContextFrame.currentGraph();
   if (graph === undefined) return realmStatWatchers;
   let watchers = graphStatWatchers.get(graph);

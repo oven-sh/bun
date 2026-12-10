@@ -18,26 +18,29 @@ const {
   init: initMySQL,
 } = $bindgen("mysql.bind.ts", "binding") as MySQLDotZig;
 
-initMySQL(function onResolveMySQLQuery(query, result, count, is_last, last_insert_rowid, affected_rows, statement) {
-  $assert(result instanceof SQLResultArray, "Invalid result array");
+function setNativeCallbacks() {
+  initMySQL(function onResolveMySQLQuery(query, result, count, is_last, last_insert_rowid, affected_rows, statement) {
+    $assert(result instanceof SQLResultArray, "Invalid result array");
 
-  result.count = count || affected_rows || 0;
-  result.lastInsertRowid = last_insert_rowid;
-  result.affectedRows = affected_rows || 0;
-  SQLResultArray.describe(result, query[_handle], statement);
-  addResult(query, result);
+    result.count = count || affected_rows || 0;
+    result.lastInsertRowid = last_insert_rowid;
+    result.affectedRows = affected_rows || 0;
+    SQLResultArray.describe(result, query[_handle], statement);
+    addResult(query, result);
 
-  // until the server clears SERVER_MORE_RESULTS_EXISTS
-  if (!is_last) {
-    // The native side swaps the pending value out for js_undefined before
-    // invoking this callback; re-prime so the follow-up result set lands in
-    // a fresh array.
-    query[_handle].setPendingValue(new SQLResultArray());
-    return;
-  }
+    // until the server clears SERVER_MORE_RESULTS_EXISTS
+    if (!is_last) {
+      // The native side swaps the pending value out for js_undefined before
+      // invoking this callback; re-prime so the follow-up result set lands in
+      // a fresh array.
+      query[_handle].setPendingValue(new SQLResultArray());
+      return;
+    }
 
-  query.resolve(query[_results]);
-}, onRejectQuery);
+    query.resolve(query[_results]);
+  }, onRejectQuery);
+}
+setNativeCallbacks();
 
 interface MySQLDotZig {
   init: (
@@ -58,6 +61,7 @@ interface MySQLDotZig {
 
 class MySQLAdapter extends BaseSQLAdapter<$Bindgen.MySQLConnection, $Bindgen.MySQLQuery> {
   readonly createNativeConnection = createMySQLConnection;
+  readonly setNativeCallbacks = setNativeCallbacks;
   protected readonly createNativeQuery = createMySQLQuery;
   readonly ErrorClass = MySQLError;
   readonly codePrefix = "ERR_MYSQL_";

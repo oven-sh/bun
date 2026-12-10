@@ -1385,26 +1385,27 @@ function cacheBundledRootCertificates(): string[] {
 let defaultCACertificates: string[] | undefined;
 function cacheDefaultCACertificates() {
   if (defaultCACertificates) return defaultCACertificates;
-  defaultCACertificates = [];
+  const certificates: string[] = [];
 
   const types = getDefaultCACertificateTypes();
   for (let i = 0; i < types.length; ++i) {
     const certs = getCACertificates(types[i]);
     for (let j = 0; j < certs.length; ++j) {
-      ArrayPrototypePush.$call(defaultCACertificates, certs[j]);
+      ArrayPrototypePush.$call(certificates, certs[j]);
     }
   }
   // Node trusts these only with --use-openssl-ca, and then doesn't list them. Here they also come with the bundled roots.
   if (ArrayPrototypeIncludes.$call(types, "bundled")) {
     const certs = getOpenSSLDefaultCertificates();
     for (let i = 0; i < certs.length; ++i) {
-      if (!ArrayPrototypeIncludes.$call(defaultCACertificates, certs[i])) {
-        ArrayPrototypePush.$call(defaultCACertificates, certs[i]);
+      if (!ArrayPrototypeIncludes.$call(certificates, certs[i])) {
+        ArrayPrototypePush.$call(certificates, certs[i]);
       }
     }
   }
 
-  ObjectFreeze(defaultCACertificates);
+  ObjectFreeze(certificates);
+  defaultCACertificates = certificates;
   return defaultCACertificates;
 }
 

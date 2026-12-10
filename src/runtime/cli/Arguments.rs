@@ -347,6 +347,9 @@ const RUNTIME_PARAMS_: &[ParamType] = &[
     parse_param!("--redis-preconnect                Preconnect to $REDIS_URL at startup"),
     parse_param!("--sql-preconnect                  Preconnect to PostgreSQL at startup"),
     parse_param!(
+        "--useJSThreads                    (Experimental) Enable shared-memory threads: Thread, Lock, Condition and ThreadLocal. Disables the JIT"
+    ),
+    parse_param!(
         "--no-addons                       Throw an error if process.dlopen or bun:ffi cc() is called, and disable export condition \"node-addons\""
     ),
     parse_param!(
@@ -575,6 +578,7 @@ pub(crate) const AUTO_REQUIREMENT_ROWS: &[RequirementRow] = {
             Long(b"sql-preconnect"),
             RuntimeRequirement::Feature(Feature::Sql),
         ),
+        (Long(b"useJSThreads"), Nothing),
         (Long(b"no-addons"), Nothing),
         (Long(b"no-ffi-cc"), Nothing),
         (Long(b"disallow-code-generation-from-strings"), Nothing),
@@ -1518,6 +1522,10 @@ pub(crate) fn parse(cmd: CommandTag, ctx: Context<'_>) -> crate::Result<api::Tra
 
         if args.flag(b"--sql-preconnect") {
             ctx.runtime_options.sql_preconnect = true;
+        }
+
+        if args.flag(b"--useJSThreads") {
+            bun_core::js_threads::request();
         }
 
         if args.flag(b"--no-addons") {

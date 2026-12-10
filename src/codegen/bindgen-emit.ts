@@ -25,6 +25,7 @@ import {
   kindTests,
   LocalStringType,
   memberIdentifier,
+  type MemberThreads,
   type Method,
   type ModuleDefinition,
   NamedType,
@@ -50,7 +51,6 @@ import {
   VariadicType,
   wellKnownSymbol,
   withoutModifiers,
-  type MemberThreads,
 } from "./bindgen-lib-internal.ts";
 import {
   type Guard,

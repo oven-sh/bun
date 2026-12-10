@@ -3,7 +3,8 @@
 import { expect } from "bun:test";
 import { bunEnv, bunExe, isASAN, isDebug, isLinux, tempDir } from "harness";
 import { join } from "path";
-import { countsInstructions, measureCommandWithMemory } from "../analysis-scaling/measure-check";
+import { measureCommandWithMemory } from "../analysis-scaling/measure-check";
+import { without } from "../harness/capabilities";
 import { withThreads } from "../harness/flags";
 import { describe, test } from "../supported";
 
@@ -55,7 +56,7 @@ const files: Record<string, string> = {
 };
 for (let file = 0; file < numberOfFiles; file++) files[`file${file}.ts`] = fileOfProgram(file);
 
-describe.skipIf(isDebug || isASAN || !isLinux || process.arch !== "x64" || !countsInstructions())(
+describe.skipIf(isDebug || isASAN || !isLinux || process.arch !== "x64" || !!without("instruction counter"))(
   "the check of machine code",
   () => {
     test("costs a build less than a fifth of what the rest of the build costs", async () => {

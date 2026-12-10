@@ -3,7 +3,7 @@ use core::net::IpAddr;
 
 use bun_boringssl_sys as ssl;
 use bun_core::SensitiveCString;
-use bun_jsc::{JSGlobalObject, JSValue, JsResult, StringJsc};
+use bun_jsc::{JSGlobalObject, JSValue, JsError, JsResult, StringJsc};
 use bun_uws as uws;
 
 pub(super) struct TlsConfig {
@@ -307,19 +307,22 @@ unsafe extern "C" fn alpn_select_cb(
 }
 
 impl TlsContext {
-    /// Throws what Node throws: https://github.com/nodejs/node/blob/v26.5.0/src/quic/endpoint.cc#L1198-L1203
     pub(super) fn new(global: &JSGlobalObject, config: &TlsConfig) -> JsResult<Self> {
-        Self::build(config).map_err(|reason| {
-            global
-                .err(
-                    bun_jsc::ErrorCode::INVALID_STATE,
-                    format_args!("Failed to create TLS context: {reason}"),
-                )
-                .throw()
-        })
+        Self::build(config).map_err(|reason| Self::throw_build_error(global, reason))
     }
 
-    fn build(config: &TlsConfig) -> Result<Self, &'static str> {
+    /// Throws what Node throws: https://github.com/nodejs/node/blob/v26.5.0/src/quic/endpoint.cc#L1198-L1203
+    pub(super) fn throw_build_error(global: &JSGlobalObject, reason: &str) -> JsError {
+        global
+            .err(
+                bun_jsc::ErrorCode::INVALID_STATE,
+                format_args!("Failed to create TLS context: {reason}"),
+            )
+            .throw()
+    }
+
+    /// Runs no script. An error is the reason for `throw_build_error`.
+    pub(super) fn build(config: &TlsConfig) -> Result<Self, &'static str> {
         let mut err = uws::create_bun_socket_error_t::none;
         let options = uws::SocketContext::BunSocketContextOptions {
             cert: Some(&*config.certs_pem).into(),

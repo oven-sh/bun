@@ -465,8 +465,8 @@ void us_nq_settings_set_preferred_address(
         const unsigned char addr[US_NQ_PREFERRED_ADDRESS_LEN]) {
     memcpy(s->es_preferred_address, addr, US_NQ_PREFERRED_ADDRESS_LEN);
 }
-/* The blob is NOT copied — the caller keeps it alive for the engine's
- * lifetime (it lives on the Rust QuicEndpoint). */
+/* The blob is NOT copied. The caller keeps it alive for the engine's
+ * lifetime: the Rust `Settings` own it, and `Engine` keeps them. */
 void us_nq_settings_set_origin_blob(struct lsquic_engine_settings *s,
                                     const unsigned char *blob, size_t len) {
     s->es_origin_blob = blob;

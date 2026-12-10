@@ -168,7 +168,7 @@ pub(crate) struct QuicEndpoint {
     closing: Cell<bool>,
     closed: Cell<bool>,
 
-    /// `None` until the endpoint binds or closes. Owns both engines and `udp`.
+    /// `None` until the endpoint makes an engine, binds or closes. Owns both engines and `udp`.
     driver: Cell<Option<uws::quic::OwnedDriver>>,
     /// Null unless bound. The `peer_ctx` of this endpoint's connections.
     udp: Cell<*mut uws::quic::Udp>,
@@ -177,20 +177,13 @@ pub(crate) struct QuicEndpoint {
     poll_ref: KeepAlive,
     pub(crate) this_value: JsCell<JsRef>,
 
-    /// At most one server engine, and one client engine for each distinct settings struct in use.
+    /// The engine of `server`, and one client engine for each distinct settings struct in use.
     engines: JsCell<Vec<Rc<Engine>>>,
-    server_tls: JsCell<Option<TlsContext>>,
-    sni_contexts: JsCell<Vec<(Vec<u8>, TlsContext)>>,
-    server_alpn_wire: JsCell<Vec<u8>>,
-    pub(super) server_verify_client: Cell<bool>,
-    server_session_options: JsCell<Option<bun_jsc::Strong>>,
+    /// `Some` from a `listen()` that returns without an error until `teardown`.
+    server: JsCell<Option<ServerState>>,
     disable_stateless_reset: Cell<bool>,
     stateless_reset_burst: Cell<u32>,
     stateless_reset_rate: Cell<f64>,
-    /// Pre-encoded HTTP/3 ORIGIN frame payload (RFC 9412). lsquic borrows
-    /// the bytes for the engine's lifetime — set before engine creation,
-    /// never mutated afterwards.
-    origin_blob: JsCell<Vec<u8>>,
 
     /// When `process` has to run again whatever lsquic wants, on the `now_ns` clock. `u64::MAX` is never.
     next_pass_at_ns: Cell<u64>,
@@ -503,20 +496,11 @@ impl QuicEndpoint {
         _local: *const c_void,
         sni: Option<bun_core::CStrRef<'_>>,
     ) -> *mut lsquic::SSL_CTX {
-        let Some(this) = this else {
+        let Some(server) = this.and_then(|this| this.server.get().as_ref()) else {
             return null_mut();
         };
-        if let Some(sni) = sni {
-            let host = sni.to_cstr().to_bytes();
-            let entries = this.sni_contexts.get();
-            if let Some(ctx) = match_sni(entries, host) {
-                return ctx.raw().cast();
-            }
-        }
-        this.server_tls
-            .get()
-            .as_ref()
-            .map_or(null_mut(), |tls| tls.raw().cast())
+        let named = sni.and_then(|sni| match_sni(&server.sni, sni.to_cstr().to_bytes()));
+        named.unwrap_or(&server.tls).raw().cast()
     }
 }
 
@@ -562,6 +546,7 @@ pub(super) struct Engine {
     pub(super) is_server: bool,
     /// lsquic frames this engine's streams as HTTP/3.
     pub(super) is_http: bool,
+    /// `raw` borrows the ORIGIN payload of these.
     settings: lsquic::Settings,
 }
 
@@ -592,6 +577,140 @@ impl Engine {
             },
             disable_active_migration: (s.get_allow_migration() == 0) as c_int,
             ..lsquic::NqTransportParams::default()
+        }
+    }
+}
+
+/// What `listen()` gives an endpoint, like Node's `server_state_`. `listen()` builds it whole before the
+/// endpoint has it, so a call that throws leaves nothing of its own on the endpoint.
+struct ServerState {
+    /// Also in the endpoint's `engines`.
+    engine: Rc<Engine>,
+    /// For a handshake that names no host of `sni`. The endpoint's driver borrows it.
+    tls: TlsContext,
+    sni: Vec<(Vec<u8>, TlsContext)>,
+    alpn_wire: Vec<u8>,
+    verify_client: bool,
+    /// The options of the `listen()`. Each accepted session reads its own from them.
+    session_options: Option<bun_jsc::Strong>,
+}
+
+/// What `listen()` reads from its options. The `ca`, `crl` and `certs` arrays are the caller's, so a read
+/// can run script. There is no endpoint here to test or to change.
+struct ListenOptions {
+    session_options: Option<bun_jsc::Strong>,
+    tls: TlsConfig,
+    sni: Vec<(Vec<u8>, TlsConfig)>,
+    /// From `engine_settings`.
+    engine: Option<(bool, lsquic::Settings)>,
+}
+
+impl ListenOptions {
+    fn from_js(global: &JSGlobalObject, options: JSValue) -> JsResult<Self> {
+        let tls_options = options.get(global, "tls")?.unwrap_or(JSValue::UNDEFINED);
+        // Authoritative origins for the HTTP/3 ORIGIN frame (RFC 9412
+        // sec 2): each Origin-Entry is a 16-bit length prefix followed
+        // by the ASCII origin.
+        let mut origin_blob = Vec::new();
+        if tls_options.is_object() {
+            if let Some(origins) = tls_options.get(global, "origins")?.filter(|v| v.is_array()) {
+                let len = origins.get_length(global)? as u32;
+                for i in 0..len {
+                    let v = origins.get_index(global, i)?;
+                    if !v.is_string() {
+                        continue;
+                    }
+                    let bytes = bun_core::String::from_js(v, global)?.to_owned_slice();
+                    if bytes.is_empty() || bytes.len() > u16::MAX as usize {
+                        continue;
+                    }
+                    origin_blob.extend_from_slice(&(bytes.len() as u16).to_be_bytes());
+                    origin_blob.extend_from_slice(&bytes);
+                }
+            }
+        }
+        let mut tls = TlsConfig::from_js(global, tls_options, true)?;
+        if tls.alpn.is_empty() {
+            // Node's default ALPN is `h3`.
+            tls.alpn = b"\x02h3".to_vec();
+        }
+        let mut sni = Vec::new();
+        if tls_options.is_object() {
+            if let Some(entries) = tls_options.get(global, "sni")?.filter(|v| v.is_object()) {
+                sni = read_sni_entries(global, entries, Ok)?;
+            }
+        }
+        let mut engine = engine_settings(global, true, &tls, options)?;
+        if let Some((_, settings)) = &mut engine
+            && !origin_blob.is_empty()
+        {
+            settings.origin_blob(origin_blob.into_boxed_slice());
+        }
+        Ok(Self {
+            session_options: options
+                .is_object()
+                .then(|| bun_jsc::Strong::create(options, global)),
+            tls,
+            sni,
+            engine,
+        })
+    }
+}
+
+/// Reads the TLS options of each host of an `sni` object, and gives them to `each` before it reads the next host.
+fn read_sni_entries<T>(
+    global: &JSGlobalObject,
+    entries: JSValue,
+    mut each: impl FnMut(TlsConfig) -> JsResult<T>,
+) -> JsResult<Vec<(Vec<u8>, T)>> {
+    let keys = entries.keys(global)?;
+    let len = keys.get_length(global)? as u32;
+    let mut out = Vec::with_capacity(len as usize);
+    for i in 0..len {
+        let key = keys.get_index(global, i)?;
+        let host = bun_core::String::from_js(key, global)?.to_owned_slice();
+        let value = entries
+            .get(global, host.as_slice())?
+            .unwrap_or(JSValue::UNDEFINED);
+        if !value.is_object() {
+            continue;
+        }
+        out.push((host, each(TlsConfig::from_js(global, value, true)?)?));
+    }
+    Ok(out)
+}
+
+/// Builds the TLS context of a host of `sni`. A host with no ALPN list of its own gets `alpn`.
+fn sni_context(mut config: TlsConfig, alpn: &[u8]) -> Result<TlsContext, &'static str> {
+    if config.alpn.is_empty() {
+        config.alpn = alpn.to_vec();
+    }
+    TlsContext::build(&config)
+}
+
+/// Why a step that runs no script failed. Such a step has no global to throw with.
+enum BuildError {
+    /// The reason from `TlsContext::build`.
+    Tls(&'static str),
+    /// `engine_settings` refused the ALPN list.
+    MixedAlpn,
+    /// lsquic refused the settings of an engine.
+    Engine,
+}
+
+impl BuildError {
+    fn throw(self, global: &JSGlobalObject) -> jsc::JsError {
+        match self {
+            BuildError::Tls(reason) => TlsContext::throw_build_error(global, reason),
+            BuildError::MixedAlpn => global
+                .err(
+                    jsc::ErrorCode::INVALID_ARG_VALUE,
+                    format_args!(
+                        "options.alpn cannot mix HTTP/3 and non-HTTP/3 protocols on one endpoint; use a separate QuicEndpoint for each"
+                    ),
+                )
+                .throw(),
+            BuildError::Engine => global.throw(format_args!("failed to create QUIC engine")),
         }
     }
 }
@@ -697,6 +816,56 @@ fn apply_transport_params(
         });
     }
     Ok(())
+}
+
+/// Reads the settings of the engine for sessions with these options, and whether it frames their streams
+/// as HTTP/3. `QuicEndpoint::engine_with` adds the settings that are the endpoint's.
+/// `None` for an ALPN list that mixes HTTP/3 with another protocol. A caller builds its TLS contexts
+/// before it throws `BuildError::MixedAlpn` for that, so an error that Node has too wins.
+fn engine_settings(
+    global: &JSGlobalObject,
+    is_server: bool,
+    config: &TlsConfig,
+    options: JSValue,
+) -> JsResult<Option<(bool, lsquic::Settings)>> {
+    // An engine frames every stream the same way, but `alpn_select_cb` picks from the whole list.
+    let Some(is_http) = alpn_is_http(&config.alpn) else {
+        return Ok(None);
+    };
+    let mut settings = lsquic::Settings::new(is_server, is_http);
+    // Node always advertises datagram support.
+    settings.datagrams(1);
+    // Delayed ACKs send ACK_FREQUENCY, and an lsquic server closes the connection on one in a 0-RTT packet.
+    settings.delayed_acks(0);
+    // Node's `closed` promise on the peer resolves on receipt of CONNECTION_CLOSE.
+    settings.silent_close(0);
+    // RFC 9000 sec 10.3: stateless reset.
+    settings.honor_prst(1);
+    if !is_server {
+        // Without `keepAlive`, a Node client sends no PING. lsquic's default sends one every half idle timeout.
+        settings.ping_period(0);
+    }
+    apply_transport_params(global, &mut settings, options)?;
+    if let Some(app) = options
+        .get(global, "application")?
+        .filter(|v| v.is_object())
+    {
+        if let Some(v) = app.get(global, "enableConnectProtocol")? {
+            settings.h3_connect_protocol(v.to_boolean() as c_int);
+        }
+        if let Some(v) = app.get(global, "enableDatagrams")? {
+            // RFC 9297: HTTP/3 datagram support is advertised separately
+            // from the transport-level max_datagram_frame_size.
+            settings.h3_datagram(v.to_boolean() as c_int);
+        }
+        if let Some(v) = read_u64_option(global, app, "maxHeaderPairs")? {
+            settings.max_h3_header_pairs(v.min(u16::MAX as u64) as u16);
+        }
+        if let Some(v) = read_u64_option(global, app, "maxHeaderLength")? {
+            settings.max_h3_header_bytes(v.min(u32::MAX as u64) as u32);
+        }
+    }
+    Ok(Some((is_http, settings)))
 }
 
 pub(super) fn alloc_exposed_array_buffer(
@@ -815,13 +984,8 @@ impl QuicEndpoint {
             poll_ref: KeepAlive::init(),
             this_value: JsCell::new(JsRef::empty()),
             engines: JsCell::new(Vec::new()),
-            server_tls: JsCell::new(None),
-            sni_contexts: JsCell::new(Vec::new()),
-            server_alpn_wire: JsCell::new(Vec::new()),
-            server_verify_client: Cell::new(false),
-            server_session_options: JsCell::new(None),
+            server: JsCell::new(None),
             disable_stateless_reset: Cell::new(disable_stateless_reset),
-            origin_blob: JsCell::new(Vec::new()),
             stateless_reset_burst: Cell::new(stateless_reset_burst),
             stateless_reset_rate: Cell::new(stateless_reset_rate),
             next_pass_at_ns: Cell::new(u64::MAX),
@@ -980,6 +1144,8 @@ impl QuicEndpoint {
         global: &JSGlobalObject,
         this_value: JsWrapper<'_, Self>,
     ) -> JsResult<bool> {
+        // A caller tests the state after the last read of its options that can run script.
+        debug_assert!(!self.closed.get());
         if !self.udp.get().is_null() {
             return Ok(true);
         }
@@ -1165,7 +1331,14 @@ impl QuicEndpoint {
     }
 
     fn server_engine(&self) -> Option<Rc<Engine>> {
-        self.engines.get().iter().find(|e| e.is_server).cloned()
+        let server = self.server.get().as_ref();
+        server.map(|server| Rc::clone(&server.engine))
+    }
+
+    /// Whether a client of this endpoint's listener has to present a certificate.
+    pub(super) fn verifies_client(&self) -> bool {
+        let server = self.server.get().as_ref();
+        server.is_some_and(|server| server.verify_client)
     }
 
     /// Returns the engine that has a connection with this ID.
@@ -1368,79 +1541,32 @@ impl QuicEndpoint {
             .with_mut(|v| v.retain(|&(s, _, _)| s != session));
     }
 
-    /// Returns the engine for sessions with these options. Creates it unless an earlier session's engine has the same settings.
-    fn engine_for(
+    /// Returns the engine for sessions with these settings. Creates it unless an earlier session's engine has the same.
+    fn engine_with(
         &self,
         is_server: bool,
-        config: &TlsConfig,
-        options: JSValue,
-        global: &JSGlobalObject,
-    ) -> JsResult<Rc<Engine>> {
-        // An engine frames every stream the same way, but `alpn_select_cb` picks from the whole list.
-        let Some(is_http) = alpn_is_http(&config.alpn) else {
-            return Err(global
-                .err(
-                    jsc::ErrorCode::INVALID_ARG_VALUE,
-                    format_args!(
-                        "options.alpn cannot mix HTTP/3 and non-HTTP/3 protocols on one endpoint; use a separate QuicEndpoint for each"
-                    ),
-                )
-                .throw());
-        };
-        let mut settings = lsquic::Settings::new(is_server, is_http);
-        // Node always advertises datagram support.
-        settings.datagrams(1);
-        // Delayed ACKs send ACK_FREQUENCY, and an lsquic server closes the connection on one in a 0-RTT packet.
-        settings.delayed_acks(0);
-        // Node's `closed` promise on the peer resolves on receipt of CONNECTION_CLOSE.
-        settings.silent_close(0);
+        is_http: bool,
+        mut settings: lsquic::Settings,
+    ) -> Result<Rc<Engine>, BuildError> {
         // RFC 9000 sec 10.3: stateless reset.
         settings.send_prst(!self.disable_stateless_reset.get() as c_int);
-        settings.honor_prst(1);
         if is_server {
             let burst = self.stateless_reset_burst.get();
             if burst > 0 {
                 settings.sreset_burst(burst as c_uint);
                 settings.sreset_rate(self.stateless_reset_rate.get());
             }
-            let origin_blob = self.origin_blob.get();
-            if !origin_blob.is_empty() {
-                settings.origin_blob(origin_blob);
-            }
-        } else {
-            // Without `keepAlive`, a Node client sends no PING. lsquic's default sends one every half idle timeout.
-            settings.ping_period(0);
         }
-        apply_transport_params(global, &mut settings, options)?;
-        if let Some(app) = options
-            .get(global, "application")?
-            .filter(|v| v.is_object())
-        {
-            if let Some(v) = app.get(global, "enableConnectProtocol")? {
-                settings.h3_connect_protocol(v.to_boolean() as c_int);
-            }
-            if let Some(v) = app.get(global, "enableDatagrams")? {
-                // RFC 9297: HTTP/3 datagram support is advertised separately
-                // from the transport-level max_datagram_frame_size.
-                settings.h3_datagram(v.to_boolean() as c_int);
-            }
-            if let Some(v) = read_u64_option(global, app, "maxHeaderPairs")? {
-                settings.max_h3_header_pairs(v.min(u16::MAX as u64) as u16);
-            }
-            if let Some(v) = read_u64_option(global, app, "maxHeaderLength")? {
-                settings.max_h3_header_bytes(v.min(u32::MAX as u64) as u32);
+        if !is_server {
+            // Only client engines are shared. An endpoint has one server engine, which `listen()` makes.
+            let same =
+                |e: &&Rc<Engine>| !e.is_server && e.is_http == is_http && e.settings == settings;
+            if let Some(engine) = self.engines.get().iter().find(same) {
+                return Ok(Rc::clone(engine));
             }
         }
-        // The arrays in the options are the caller's, so reading them can run script.
-        self.check_open(global)?;
-        let same = |e: &&Rc<Engine>| {
-            e.is_server == is_server && e.is_http == is_http && e.settings == settings
-        };
-        if let Some(engine) = self.engines.get().iter().find(same) {
-            return Ok(Rc::clone(engine));
-        }
-        // SAFETY: `vtable` (held in this struct) and its `owner`, this endpoint, outlive the engines;
-        // `settings` is copied by lsquic before this returns. A session or stream is rooted until
+        // SAFETY: `vtable` (held in this struct) and its `owner`, this endpoint, outlive the engines,
+        // and so do `settings`, which the `Engine` below keeps. A session or stream is rooted until
         // its `teardown`, or a stream's close callback. `teardown` and `Drop` clear the ctx.
         let raw = unsafe {
             lsquic::us_nq_engine_new(
@@ -1452,7 +1578,7 @@ impl QuicEndpoint {
             )
         };
         let Some(raw) = raw else {
-            return Err(global.throw(format_args!("failed to create QUIC engine")));
+            return Err(BuildError::Engine);
         };
         let engine = Rc::new(Engine {
             // SAFETY: `free_idle_engines` and `release_native` take it before the driver destroys it.
@@ -1465,11 +1591,34 @@ impl QuicEndpoint {
         Ok(engine)
     }
 
+    /// Builds what `listen()` read: the main TLS context and then each host's, as in Node, and the engine last.
+    /// https://github.com/nodejs/node/blob/v26.15.0/src/quic/endpoint.cc#L1208-L1222
+    fn build_server(&self, options: ListenOptions) -> Result<ServerState, BuildError> {
+        let tls = TlsContext::build(&options.tls).map_err(BuildError::Tls)?;
+        let mut sni = Vec::with_capacity(options.sni.len());
+        for (host, config) in options.sni {
+            let context = sni_context(config, &options.tls.alpn).map_err(BuildError::Tls)?;
+            sni.push((host, context));
+        }
+        let (is_http, settings) = options.engine.ok_or(BuildError::MixedAlpn)?;
+        let engine = self.engine_with(true, is_http, settings)?;
+        Ok(ServerState {
+            engine,
+            tls,
+            sni,
+            alpn_wire: options.tls.alpn,
+            verify_client: options.tls.verify_client,
+            session_options: options.session_options,
+        })
+    }
+
     fn release_native(&self) -> bool {
         if self.closed.replace(true) {
             return false;
         }
-        for engine in self.engines.with_mut(core::mem::take) {
+        // Dropped at the end: an lsquic engine borrows from its `Engine` until the driver destroys it.
+        let engines = self.engines.with_mut(core::mem::take);
+        for engine in &engines {
             engine.raw.take();
         }
         self.udp.set(null_mut());
@@ -1490,9 +1639,7 @@ impl QuicEndpoint {
         if !self.release_native() {
             return false;
         }
-        self.server_tls.set(None);
-        self.sni_contexts.with_mut(Vec::clear);
-        self.server_session_options.set(None);
+        self.server.set(None);
         self.with_state(|s| {
             s.closing = 1;
             s.bound = 0;
@@ -1518,12 +1665,9 @@ impl QuicEndpoint {
         global: &JSGlobalObject,
         session: &QuicSession,
     ) -> JsResult<()> {
-        if let Some(options) = self
-            .server_session_options
-            .get()
-            .as_ref()
-            .map(bun_jsc::Strong::get)
-        {
+        let server = self.server.get().as_ref();
+        let options = server.and_then(|server| server.session_options.as_ref());
+        if let Some(options) = options.map(bun_jsc::Strong::get) {
             session.apply_options(global, options)?;
         }
         Ok(())
@@ -1545,14 +1689,18 @@ impl QuicEndpoint {
         self.driver.set(None);
     }
 
+    fn throw_closed(global: &JSGlobalObject) -> jsc::JsError {
+        global
+            .err(
+                jsc::ErrorCode::QUIC_ENDPOINT_CLOSED,
+                format_args!("Endpoint is closed"),
+            )
+            .throw()
+    }
+
     fn check_open(&self, global: &JSGlobalObject) -> JsResult<()> {
         if self.closed.get() || self.closing.get() {
-            return Err(global
-                .err(
-                    jsc::ErrorCode::QUIC_ENDPOINT_CLOSED,
-                    format_args!("Endpoint is closed"),
-                )
-                .throw());
+            return Err(Self::throw_closed(global));
         }
         Ok(())
     }
@@ -1565,56 +1713,24 @@ impl QuicEndpoint {
     ) -> JsResult<()> {
         let global = cx.global();
         self.check_open(global)?;
-        if !self.ensure_bound(global, this_value)? {
+        let options = ListenOptions::from_js(global, options.to_js())?;
+        // The arrays in the options are the caller's, so reading them can run script.
+        self.check_open(global)?;
+        if self.server.get().is_some() {
+            // That script called `listen()`, and that call is the one that listens, as in Node:
+            // https://github.com/nodejs/node/blob/v26.15.0/src/quic/endpoint.cc#L1194
             return Ok(());
         }
-        if self.server_engine().is_none() {
-            let options = options.to_js();
-            if options.is_object() {
-                self.server_session_options
-                    .set(Some(bun_jsc::Strong::create(options, global)));
-            }
-            let tls = options.get(global, "tls")?.unwrap_or(JSValue::UNDEFINED);
-            // Authoritative origins for the HTTP/3 ORIGIN frame (RFC 9412
-            // sec 2): each Origin-Entry is a 16-bit length prefix followed
-            // by the ASCII origin.
-            if tls.is_object() {
-                if let Some(origins) = tls.get(global, "origins")?.filter(|v| v.is_array()) {
-                    let len = origins.get_length(global)? as u32;
-                    let mut blob = Vec::new();
-                    for i in 0..len {
-                        let v = origins.get_index(global, i)?;
-                        if !v.is_string() {
-                            continue;
-                        }
-                        let bytes = bun_core::String::from_js(v, global)?.to_owned_slice();
-                        if bytes.is_empty() || bytes.len() > u16::MAX as usize {
-                            continue;
-                        }
-                        blob.extend_from_slice(&(bytes.len() as u16).to_be_bytes());
-                        blob.extend_from_slice(&bytes);
-                    }
-                    self.origin_blob.with_mut(|b| *b = blob);
-                }
-            }
-            let mut config = TlsConfig::from_js(global, tls, true)?;
-            if config.alpn.is_empty() {
-                // Node's default ALPN is `h3`.
-                config.alpn = b"\x02h3".to_vec();
-            }
-            self.server_alpn_wire.set(config.alpn.clone());
-            if tls.is_object() {
-                if let Some(sni) = tls.get(global, "sni")?.filter(|v| v.is_object()) {
-                    let built = Self::build_sni_contexts(global, sni, &config.alpn)?;
-                    self.sni_contexts.with_mut(|m| *m = built);
-                }
-            }
-            let server_tls = TlsContext::new(global, &config)?;
-            // SAFETY: `teardown` destroys the engines before it drops `server_tls`.
-            unsafe { self.driver().set_ssl_ctx(server_tls.raw()) };
-            self.server_tls.set(Some(server_tls));
-            self.server_verify_client.set(config.verify_client);
-            self.engine_for(true, &config, options, global)?;
+        let server = self
+            .build_server(options)
+            .map_err(|error| error.throw(global))?;
+        // SAFETY: `teardown` destroys the engines before it drops `server`.
+        unsafe { self.driver().set_ssl_ctx(server.tls.raw()) };
+        self.server.set(Some(server));
+        // The bind comes last, as in Node, so a call that throws leaves the endpoint unbound:
+        // https://github.com/nodejs/node/blob/v26.15.0/src/quic/endpoint.cc#L1228
+        if !self.ensure_bound(global, this_value)? {
+            return Ok(());
         }
         // SAFETY: state buffer is live.
         self.with_state(|s| s.listening = 1);
@@ -1632,18 +1748,23 @@ impl QuicEndpoint {
     ) -> JsResult<JSValue> {
         let global = cx.global();
         self.check_open(global)?;
-        if !self.ensure_bound(global, this_value)? {
-            return Ok(JSValue::UNDEFINED);
-        }
         let options = options.to_js();
         let session_ticket = session_ticket.to_js();
         let remote = PathAddr::from(&address._addr);
+        // Reading the options can run script, so the state is tested again before the bind.
+        let bind = || -> JsResult<bool> {
+            self.check_open(global)?;
+            self.ensure_bound(global, this_value)
+        };
         if let Some(version) = read_u64_option(global, options, "version")?
             .map(|v| v as u32)
             .filter(|v| *v != QUIC_VERSION_1 && *v != QUIC_VERSION_2)
         {
             let min_version = read_u64_option(global, options, "minVersion")?
                 .map_or(QUIC_VERSION_1, |v| v as u32);
+            if !bind()? {
+                return Ok(JSValue::UNDEFINED);
+            }
             return self.connect_verneg_probe(
                 global,
                 this_value.to_js(),
@@ -1654,14 +1775,23 @@ impl QuicEndpoint {
         }
         let tls = options.get(global, "tls")?.unwrap_or(JSValue::UNDEFINED);
         let config = TlsConfig::from_js(global, tls, false)?;
-        // Only needed for the `connect` call below: the conn's SSL takes its own reference to the SSL_CTX.
-        let tls = TlsContext::new(global, &config)?;
-        let engine = self.engine_for(false, &config, options, global)?;
+        let settings = engine_settings(global, false, &config, options)?;
         // Read before the session exists: `QuicSession::create` self-roots, and
         // the conn that follows holds it as its ctx, so a throw after either
         // point has to unwind state that a plain `?` here avoids creating.
         let use_preferred = read_u64_option(global, options, "preferredAddressPolicy")?
             == Some(PREFERRED_ADDRESS_USE);
+        // As in Node, the bind comes after the reads and before the TLS context:
+        // https://github.com/nodejs/node/blob/v26.15.0/src/quic/endpoint.cc#L1240-L1257
+        if !bind()? {
+            return Ok(JSValue::UNDEFINED);
+        }
+        // Only needed for the `connect` call below: the conn's SSL takes its own reference to the SSL_CTX.
+        let tls = TlsContext::new(global, &config)?;
+        let engine = settings
+            .ok_or(BuildError::MixedAlpn)
+            .and_then(|(is_http, settings)| self.engine_with(false, is_http, settings))
+            .map_err(|error| error.throw(global))?;
         let (session, handle) = QuicSession::create(
             global,
             self.vtable_ptr,
@@ -1682,7 +1812,7 @@ impl QuicEndpoint {
         // schedule_process from inside it cannot re-enter the engine.
         let send_scope = self.send_scope();
         // `options.token` isn't replayed: lsquic breaks the token and zero-rtt tests with it. That costs the Retry RTT it would have saved.
-        // SAFETY: no script ran since `engine_for`, and remote/tls/sni are valid for this call. `session` is
+        // SAFETY: no script ran since `bind`, and remote/tls/sni are valid for this call. `session` is
         // the conn-ctx, at its final address in its wrapper. lsquic returns a live conn or null.
         // The session's copy is cleared in `on_conn_closed`. The local copy is used after
         // `apply_options`, which reads own data properties of an object that quic.ts builds, so no
@@ -1856,32 +1986,6 @@ impl QuicEndpoint {
         // SAFETY: state buffer is live.
         self.with_state(|s| s.busy = busy as u8);
     }
-    fn build_sni_contexts(
-        global: &JSGlobalObject,
-        entries: JSValue,
-        alpn: &[u8],
-    ) -> JsResult<Vec<(Vec<u8>, TlsContext)>> {
-        let keys = entries.keys(global)?;
-        let len = keys.get_length(global)? as u32;
-        let mut out = Vec::with_capacity(len as usize);
-        for i in 0..len {
-            let key = keys.get_index(global, i)?;
-            let host = bun_core::String::from_js(key, global)?.to_owned_slice();
-            let value = entries
-                .get(global, host.as_slice())?
-                .unwrap_or(JSValue::UNDEFINED);
-            if !value.is_object() {
-                continue;
-            }
-            let mut config = TlsConfig::from_js(global, value, true)?;
-            if config.alpn.is_empty() {
-                config.alpn = alpn.to_vec();
-            }
-            out.push((host, TlsContext::new(global, &config)?));
-        }
-        Ok(out)
-    }
-
     pub(crate) fn set_sni_contexts(
         &self,
         cx: &mut JsScope<'_>,
@@ -1890,19 +1994,26 @@ impl QuicEndpoint {
     ) -> JsResult<()> {
         let global = cx.global();
         if self.closed.get() {
+            return Err(Self::throw_closed(global));
+        }
+        // As in Node: https://github.com/nodejs/node/blob/v26.15.0/src/quic/endpoint.cc#L2135-L2138
+        let Some(alpn) = self.server.get().as_ref().map(|s| s.alpn_wire.clone()) else {
             return Err(global
                 .err(
-                    jsc::ErrorCode::QUIC_ENDPOINT_CLOSED,
-                    format_args!("Endpoint is closed"),
+                    jsc::ErrorCode::INVALID_STATE,
+                    format_args!("Endpoint is not listening"),
                 )
                 .throw());
-        }
-        let mut alpn = self.server_alpn_wire.get().clone();
-        if alpn.is_empty() {
-            alpn = b"\x02h3".to_vec();
-        }
-        let built = Self::build_sni_contexts(global, entries.to_js(), &alpn)?;
-        self.sni_contexts.with_mut(|map| {
+        };
+        let built = read_sni_entries(global, entries.to_js(), |config| {
+            sni_context(config, &alpn)
+                .map_err(|reason| TlsContext::throw_build_error(global, reason))
+        })?;
+        // Reading the entries can run script, which can close the endpoint and so its listener.
+        let stored = self.server.with_mut(|server| {
+            let Some(ServerState { sni: map, .. }) = server else {
+                return false;
+            };
             if replace {
                 map.clear();
             }
@@ -1913,8 +2024,13 @@ impl QuicEndpoint {
                     map.push((host, ctx));
                 }
             }
+            true
         });
-        Ok(())
+        if stored {
+            Ok(())
+        } else {
+            Err(Self::throw_closed(global))
+        }
     }
 
     /// Swaps in close callbacks that are safe to run during VM teardown.

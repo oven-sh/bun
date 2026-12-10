@@ -118,6 +118,426 @@ test.concurrent.each([
   });
 });
 
+const errorOf = (started: Promise<unknown>) =>
+  started.then(
+    () => "no error",
+    error => `${error.code}: ${error.message}`,
+  );
+const mixedAlpn =
+  "ERR_INVALID_ARG_VALUE: options.alpn cannot mix HTTP/3 and non-HTTP/3 protocols on one endpoint; use a separate QuicEndpoint for each";
+const noTlsContext = "ERR_INVALID_STATE: Failed to create TLS context: ";
+const notPem = Buffer.from("not a certificate");
+// Element 0 runs `action` on its second read. The first read is the validation in JS.
+function runsOnNativeRead<T>(value: T, action: () => void): T[] {
+  let reads = 0;
+  return Object.defineProperty([] as T[], 0, { enumerable: true, get: () => (++reads === 2 && action(), value) });
+}
+const throwsOnNativeRead = () =>
+  runsOnNativeRead(cert, () => {
+    throw new Error("thrown by the getter");
+  });
+
+// Node builds the listener, then binds: https://github.com/nodejs/node/blob/v26.15.0/src/quic/endpoint.cc#L1193-L1233
+describe("a listen() that rejects", () => {
+  const sni = { "*": { keys: [key], certs: [cert] } };
+  const invalidCertificate = { sni: { "*": { keys: [key], certs: [notPem] } } };
+  const onsession = (session: any) => session.closed.catch(() => {});
+
+  test.each<[string, () => object, string]>([
+    ["an invalid certificate", () => invalidCertificate, noTlsContext + "NO_START_LINE"],
+    [
+      "an invalid certificate of a named host",
+      () => ({ sni: { ...sni, "named.test": { keys: [key], certs: [notPem] } } }),
+      noTlsContext + "NO_START_LINE",
+    ],
+    ["an invalid ca", () => ({ sni, ca: [notPem] }), noTlsContext + "Invalid CA"],
+    ["an invalid crl", () => ({ sni, crl: [notPem] }), noTlsContext + "Invalid CRL"],
+    ["an unknown group", () => ({ sni, groups: "no-such-group" }), noTlsContext + "invalid TLS groups list"],
+    ["an ALPN list that mixes HTTP/3 and another protocol", () => ({ sni, alpn: ["h3", "quic-test"] }), mixedAlpn],
+    [
+      "a servername with a NUL byte",
+      () => ({ sni, servername: "a\0b" }),
+      "ERR_INVALID_ARG_TYPE: servername must not contain null bytes",
+    ],
+    ["a getter that throws", () => ({ sni, ca: throwsOnNativeRead() }), "undefined: thrown by the getter"],
+  ])("on %s leaves the endpoint unbound", async (_, options, error) => {
+    await using endpoint = new QuicEndpoint();
+    const rejected = await errorOf(listen(onsession, { endpoint, ...options() } as SessionOptions));
+    const addressAfterRejection = endpoint.address;
+    // The endpoint has nothing of that call.
+    const retried = await errorOf(listen(onsession, { endpoint, sni, alpn: ["quic-test"] }));
+    expect({ rejected, addressAfterRejection, retried, port: typeof endpoint.address?.port }).toEqual({
+      rejected: error,
+      addressAfterRejection: undefined,
+      retried: "no error",
+      port: "number",
+    });
+  });
+
+  // Node builds the context of `*` first. It has no check of the ALPN list, so a TLS error comes before that one.
+  test.each<[string, () => object, string]>([
+    [
+      "the certificate of `*` before the key of a named host",
+      () => {
+        const otherKey = createPrivateKey(readFileSync(join(keysDir, "agent2-key.pem")));
+        return { sni: { "*": { keys: [key], certs: [notPem] }, "named.test": { keys: [otherKey], certs: [cert] } } };
+      },
+      noTlsContext + "NO_START_LINE",
+    ],
+    [
+      "a certificate before the ALPN list",
+      () => ({ ...invalidCertificate, alpn: ["h3", "quic-test"] }),
+      noTlsContext + "NO_START_LINE",
+    ],
+  ])("reports %s", async (_, options, error) => {
+    await using endpoint = new QuicEndpoint();
+    expect(await errorOf(listen(() => {}, { endpoint, ...options() } as SessionOptions))).toBe(error);
+  });
+
+  test("leaves its port free for the next listen()", async () => {
+    // The OS picks a free port.
+    const probe = await listen(onsession, { sni });
+    const { port } = probe.address!;
+    await probe.close();
+    const address = `127.0.0.1:${port}`;
+    await using rejectedOn = new QuicEndpoint({ address });
+    const rejected = await errorOf(listen(onsession, { endpoint: rejectedOn, ...invalidCertificate }));
+    const server = await listen(onsession, { endpoint: { address }, sni });
+    // A failed bind doesn't throw. listen() returns a destroyed endpoint whose `closed` rejects.
+    const bound = server.destroyed ? await server.closed.catch(err => err.message) : server.address!.port;
+    if (!server.destroyed) await server.close();
+    expect({ rejected, bound }).toEqual({ rejected: noTlsContext + "NO_START_LINE", bound: port });
+  });
+
+  test("doesn't try to bind a port that is in use", async () => {
+    await using server = await listen(onsession, { sni });
+    await using rejectedOn = new QuicEndpoint({ address: `127.0.0.1:${server.address!.port}` });
+    expect(await errorOf(listen(onsession, { endpoint: rejectedOn, ...invalidCertificate }))).toBe(
+      noTlsContext + "NO_START_LINE",
+    );
+  });
+
+  // The kernel gives each socket of a reusePort group a share of the new connections.
+  test.skipIf(isWindows)("takes no handshake from a listener that shares its port", async () => {
+    const reusePort = { reusePort: true } as EndpointOptions;
+    await using server = await listen(onsession, { endpoint: reusePort, sni, alpn: ["quic-test"] });
+    const address = `127.0.0.1:${server.address!.port}`;
+    await using rejectedOn = new QuicEndpoint({ address, ...reusePort });
+    const rejected = await errorOf(listen(onsession, { endpoint: rejectedOn, ...invalidCertificate }));
+    const dial = async () => {
+      await using endpoint = new QuicEndpoint();
+      const client: any = await connect(server.address!, {
+        endpoint,
+        alpn: "quic-test",
+        verifyPeer: "manual",
+        handshakeTimeout: 2000,
+      } as SessionOptions);
+      client.closed.catch(() => {});
+      const opened = await client.opened.then(
+        () => true,
+        () => false,
+      );
+      client.close();
+      return opened;
+    };
+    const opened = await Promise.all(Array.from({ length: 8 }, dial));
+    expect({ rejected, opened }).toEqual({ rejected: noTlsContext + "NO_START_LINE", opened: Array(8).fill(true) });
+  });
+
+  test.skipIf(isWindows)("opens no socket", async () => {
+    await using proc = Bun.spawn({
+      cmd: [
+        bunExe(),
+        "--no-warnings",
+        "-e",
+        `${prelude}
+        import { readdirSync } from "node:fs";
+        const openFds = () => readdirSync("/dev/fd").length;
+        const before = openFds();
+        const codes = new Set();
+        // Each call makes its own endpoint, which the caller never gets.
+        for (let i = 0; i < 20; i++) {
+          const certs = [Buffer.from("not a certificate")];
+          await listen(() => {}, { sni: { "*": { keys: [key], certs } } }).catch(error => codes.add(error.code));
+        }
+        console.log(JSON.stringify({ codes: [...codes], opened: openFds() - before }));`,
+      ],
+      env: bunEnv,
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    expect({ stdout, stderr, exitCode }).toEqual({
+      stdout: '{"codes":["ERR_INVALID_STATE"],"opened":0}\n',
+      stderr: "",
+      exitCode: 0,
+    });
+  });
+
+  // The ORIGIN frame (RFC 9412) names the hosts in `sni`.
+  test("leaves no ORIGIN frame for the next listen() on the endpoint", async () => {
+    await using endpoint = new QuicEndpoint();
+    const rejected = await errorOf(
+      listen(onsession, { endpoint, sni: { ...sni, "stale.example": { keys: [key], certs: [notPem] } } }),
+    );
+    await listen(
+      (session: any) => {
+        session.onstream = (stream: any) => stream.closed.catch(() => {});
+        session.closed.catch(() => {});
+      },
+      {
+        endpoint,
+        sni,
+        onheaders(this: any) {
+          this.sendHeaders({ ":status": "200" }, { terminal: true });
+        },
+      } as SessionOptions,
+    );
+    const origins: string[][] = [];
+    const client: any = await connect(endpoint.address!, {
+      verifyPeer: "manual",
+      onorigin: (list: string[]) => origins.push(list),
+    } as SessionOptions);
+    client.closed.catch(() => {});
+    // The server sends ORIGIN after its SETTINGS, so before it answers a request.
+    const answered = Promise.withResolvers<void>();
+    const request = await client.createBidirectionalStream({
+      headers: { ":method": "GET", ":path": "/", ":scheme": "https", ":authority": "localhost" },
+      onheaders: () => answered.resolve(),
+    });
+    request.closed.catch(answered.reject);
+    await answered.promise;
+    client.close();
+    expect({ rejected, origins }).toEqual({ rejected: noTlsContext + "NO_START_LINE", origins: [] });
+  });
+
+  // A listener keeps the options for the sessions that it accepts. A call that rejects makes no listener.
+  test("keeps none of its options", async () => {
+    const endpoints: QuicEndpoint[] = [];
+    const calls = 20;
+    let collected = 0;
+    const registry = new FinalizationRegistry(() => collected++);
+    try {
+      const errors = new Set<string>();
+      for (let i = 0; i < calls; i++) {
+        const endpoint = new QuicEndpoint();
+        endpoints.push(endpoint);
+        const ca = [new Uint8Array(64)];
+        registry.register(ca[0], i);
+        errors.add(await errorOf(listen(onsession, { endpoint, ...invalidCertificate, ca })));
+      }
+      for (let round = 0; round < 10 && collected <= calls / 2; round++) {
+        Bun.gc(true);
+        await new Promise(resolve => setImmediate(resolve));
+      }
+      expect({ errors: [...errors], mostAreCollected: collected > calls / 2 }).toEqual({
+        errors: [noTlsContext + "NO_START_LINE"],
+        mostAreCollected: true,
+      });
+    } finally {
+      await Promise.all(endpoints.map(endpoint => endpoint.close()));
+    }
+  });
+
+  test.each<[string, object, string]>([
+    ["an invalid certificate", invalidCertificate, noTlsContext + "NO_START_LINE"],
+    ["an ALPN list that mixes HTTP/3 and another protocol", { sni, alpn: ["h3", "quic-test"] }, mixedAlpn],
+  ])("on %s leaves the endpoint's client session as it is", async (_, options, error) => {
+    const received = Promise.withResolvers<void>();
+    await using server = await listen(onsession, {
+      sni,
+      alpn: ["quic-test"],
+      onstream(stream: any) {
+        stream.closed.catch(() => {});
+        received.resolve();
+      },
+    } as SessionOptions);
+    await using endpoint = new QuicEndpoint();
+    const client: any = await connect(server.address!, {
+      endpoint,
+      alpn: "quic-test",
+      verifyPeer: "manual",
+    } as SessionOptions);
+    client.closed.catch(() => {});
+    await client.opened;
+    const { port } = endpoint.address!;
+    const rejected = await errorOf(listen(onsession, { endpoint, ...options } as SessionOptions));
+    const stream = await client.createBidirectionalStream({ body: Buffer.from("still open") });
+    stream.closed.catch(() => {});
+    await received.promise;
+    const retried = await errorOf(listen(onsession, { endpoint, sni, alpn: ["quic-test"] }));
+    client.close();
+    expect({ rejected, port: endpoint.address!.port, retried }).toEqual({ rejected: error, port, retried: "no error" });
+  });
+});
+
+// Node tests the state of an endpoint after it has read the options: https://github.com/nodejs/node/blob/v26.15.0/src/quic/endpoint.cc#L1194
+describe("a listen() that a getter makes while another call reads its options", () => {
+  const sni = { "*": { keys: [key], certs: [cert] } };
+
+  // Which ALPN the endpoint accepts tells the two calls apart.
+  async function acceptedBy(endpoint: QuicEndpoint) {
+    const accepted: string[] = [];
+    for (const alpn of ["inner", "outer"]) {
+      const client: any = await connect(endpoint.address!, { alpn, verifyPeer: "manual" } as SessionOptions);
+      client.closed.catch(() => {});
+      if (
+        await client.opened.then(
+          () => true,
+          () => false,
+        )
+      ) {
+        accepted.push(alpn);
+      }
+      client.close();
+    }
+    return accepted;
+  }
+
+  test.each<[string, object, object, { outer: string; inner: string; accepted: string[] }]>([
+    ["is the one that listens", {}, {}, { outer: "no error", inner: "no error", accepted: ["inner"] }],
+    [
+      "makes the outer call a no-op, also one with an invalid certificate",
+      { sni: { "*": { keys: [key], certs: [notPem] } } },
+      {},
+      { outer: "no error", inner: "no error", accepted: ["inner"] },
+    ],
+    [
+      "leaves the outer call to listen if it rejects",
+      {},
+      { sni: { "*": { keys: [key], certs: [notPem] } } },
+      { outer: "no error", inner: noTlsContext + "NO_START_LINE", accepted: ["outer"] },
+    ],
+  ])("%s", async (_, outerOptions, innerOptions, expected) => {
+    await using endpoint = new QuicEndpoint();
+    let announcements = 0;
+    const onsession = (session: any) => {
+      announcements++;
+      session.closed.catch(() => {});
+    };
+    let inner: Promise<string> | undefined;
+    const ca = runsOnNativeRead(cert, () => {
+      inner = errorOf(listen(onsession, { endpoint, sni, alpn: ["inner"], ...innerOptions }));
+    });
+    const outer = await errorOf(
+      listen(onsession, {
+        endpoint,
+        sni,
+        ca,
+        alpn: ["outer"],
+        // Other settings than the inner call's, so the two calls can't share an lsquic engine.
+        transportParams: { initialMaxStreamsBidi: 7 },
+        ...outerOptions,
+      }),
+    );
+    const accepted = await acceptedBy(endpoint);
+    // A session is announced at its first packet, before its ALPN is known.
+    expect({ outer, inner: await inner, accepted, announcements }).toEqual({ ...expected, announcements: 2 });
+  });
+
+  // quic.ts collects the hosts for the ORIGIN frame with Array.prototype.push. With a setter on Array.prototype[0]
+  // that array has a hole, and the native read of it calls the getter.
+  test("through a hole in the list of origins gets its own ORIGIN frame", async () => {
+    await using proc = Bun.spawn({
+      cmd: [
+        bunExe(),
+        "--no-warnings",
+        "-e",
+        `${prelude}
+        const hosts = host => ({ "*": { keys: [key], certs: [cert] }, [host]: { keys: [key], certs: [cert] } });
+        const options = host => ({
+          endpoint,
+          sni: hosts(host),
+          onheaders() { this.sendHeaders({ ":status": "200" }, { terminal: true }); },
+        });
+        const onsession = session => {
+          session.onstream = stream => stream.closed.catch(() => {});
+          session.closed.catch(() => {});
+        };
+        const endpoint = new QuicEndpoint();
+        let hole, inner, nativeReads = 0;
+        Object.defineProperty(Array.prototype, 0, {
+          configurable: true,
+          set(value) {
+            if (hole === undefined && value === "https://outer.example") hole = this;
+            else Object.defineProperty(this, 0, { value, writable: true, enumerable: true, configurable: true });
+          },
+          get() {
+            if (this !== hole) return undefined;
+            if (nativeReads++ === 0) inner = listen(onsession, options("inner.example"));
+            return "https://outer.example";
+          },
+        });
+        await listen(onsession, options("outer.example"));
+        delete Array.prototype[0];
+        await inner;
+        const origins = [];
+        const client = await connect(endpoint.address, { verifyPeer: "manual", onorigin: list => origins.push(...list) });
+        client.closed.catch(() => {});
+        const answered = Promise.withResolvers();
+        const request = await client.createBidirectionalStream({
+          headers: { ":method": "GET", ":path": "/", ":scheme": "https", ":authority": "localhost" },
+          onheaders: () => answered.resolve(),
+        });
+        request.closed.catch(answered.reject);
+        await answered.promise;
+        console.log(JSON.stringify({ nativeReads, origins }));
+        process.exit(0);`,
+      ],
+      env: bunEnv,
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    expect({ stdout, stderr, exitCode }).toEqual({
+      stdout: '{"nativeReads":1,"origins":["https://inner.example"]}\n',
+      stderr: "",
+      exitCode: 0,
+    });
+  });
+});
+
+describe("setSNIContexts()", () => {
+  const sni = { "*": { keys: [key], certs: [cert] } };
+
+  // As Node does: https://github.com/nodejs/node/blob/v26.15.0/src/quic/endpoint.cc#L2135-L2138
+  test("throws on an endpoint that doesn't listen, and reads no entry", async () => {
+    await using endpoint = new QuicEndpoint();
+    let nativeReads = 0;
+    const certs = runsOnNativeRead(cert, () => nativeReads++);
+    expect(() => endpoint.setSNIContexts({ "named.test": { keys: [key], certs } })).toThrow(
+      expect.objectContaining({ code: "ERR_INVALID_STATE", message: "Endpoint is not listening" }),
+    );
+    expect(nativeReads).toBe(0);
+  });
+
+  test("throws if reading an entry closes the endpoint", async () => {
+    const endpoint = await listen((session: any) => session.closed.catch(() => {}), { sni, alpn: ["quic-test"] });
+    const certs = runsOnNativeRead(cert, () => endpoint.destroy());
+    expect(() => endpoint.setSNIContexts({ "named.test": { keys: [key], certs } })).toThrow(
+      expect.objectContaining({ code: "ERR_QUIC_ENDPOINT_CLOSED", message: "Endpoint is closed" }),
+    );
+    await endpoint.closed;
+  });
+});
+
+// Node reads the options of a connect(), binds, and then builds the TLS context:
+// https://github.com/nodejs/node/blob/v26.15.0/src/quic/endpoint.cc#L1240-L1257
+test.each<[string, "bound" | "unbound", () => object, string]>([
+  [
+    "a servername with a NUL byte",
+    "unbound",
+    () => ({ servername: "a\0b" }),
+    "ERR_INVALID_ARG_TYPE: servername must not contain null bytes",
+  ],
+  ["a getter that throws", "unbound", () => ({ ca: throwsOnNativeRead() }), "undefined: thrown by the getter"],
+  ["an invalid certificate", "bound", () => ({ keys: [key], certs: [notPem] }), noTlsContext + "NO_START_LINE"],
+])("a connect() that rejects on %s leaves the endpoint %s", async (_, state, options, error) => {
+  await using endpoint = new QuicEndpoint();
+  const rejected = await errorOf(
+    connect("127.0.0.1:9", { endpoint, alpn: "quic-test", ...options() } as SessionOptions),
+  );
+  expect({ rejected, state: endpoint.address === undefined ? "unbound" : "bound" }).toEqual({ rejected: error, state });
+});
+
 describe("sessions that share an endpoint", () => {
   test("can be HTTP/3 and raw QUIC", async () => {
     const onsession = (session: any) => session.closed.catch(() => {});

@@ -121,10 +121,9 @@ pub(crate) fn is_node_builtin(str: &[u8]) -> bool {
     bun_resolve_builtins::Alias::has(str, bun_ast::Target::Node, Default::default())
 }
 
-/// Whether `--external` names `specifier`. The modules of Node.js do not count.
+/// Whether `--external` names `specifier`.
 pub fn is_marked_external(external: &ExternalModules, specifier: &[u8]) -> bool {
-    let package = external.package_of(specifier);
-    external.matches_pattern(specifier) || package.is_some_and(|it| !is_node_builtin(it))
+    external.matches_pattern(specifier) || external.package_of(specifier).is_some()
 }
 
 pub(crate) const DEFAULT_WILDCARD_PATTERNS: &[(&[u8], &[u8])] = &[

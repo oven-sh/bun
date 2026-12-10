@@ -525,12 +525,13 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                         return p.fold_property_of_object_literal(loc, &obj, name);
                     }
                 }
-                js_ast::ExprData::EImportMeta(_) if !used_as.is_assigned() => {
-                    if name == b"main" {
+                js_ast::ExprData::EImportMeta(_) => {
+                    let is_assigned = used_as.is_assigned();
+                    if name == b"main" && !is_assigned {
                         return Some(p.value_for_import_meta_main(false, target.loc));
                     }
 
-                    if name == b"hot" {
+                    if name == b"hot" && !is_assigned {
                         return Some(Expr {
                             data: js_ast::ExprData::ESpecial(
                                 if p.options.features.hot_module_reloading {
@@ -551,7 +552,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                         && js_ast::Kind::Warn.should_print(p.log().level.get())
                     {
                         let value = match name {
-                            b"dir" | b"dirname" | b"file" | b"path" | b"url" => {
+                            b"dir" | b"dirname" | b"file" | b"path" | b"url" if !is_assigned => {
                                 "its value on this machine"
                             }
                             _ => "undefined",
@@ -569,6 +570,10 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                                 bstr::BStr::new(name)
                             ),
                         );
+                    }
+
+                    if is_assigned {
+                        return None;
                     }
 
                     // Inline import.meta properties for Bake

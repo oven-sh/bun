@@ -168,6 +168,22 @@ describe("bundler", () => {
     target: "node",
     run: { stdout: "function true" },
   });
+  itBundled("edgecase/EachExportStarFromExternalIsPrintedOnce", {
+    files: {
+      "/entry.js": /* js */ `export * from "own"; export * from "./inner"; export * from "react-dom";`,
+      "/inner.js": /* js */ `export * from "inner";`,
+      "/node_modules/react-dom/package.json": `{ "name": "react-dom", "version": "19.0.0" }`,
+      "/node_modules/react-dom/index.js": /* js */ `console.log("side"); module.exports = require("required");`,
+    },
+    external: ["own", "inner", "required"],
+    target: "node",
+    onAfterBundle(api) {
+      expect(api.readFile("/out.js").match(/export \* from .*/g)).toEqual([
+        `export * from "own";`,
+        `export * from "inner";`,
+      ]);
+    },
+  });
   // https://github.com/oven-sh/bun/issues/2699
   itBundled("edgecase/ImportNamedFromExportStarCJS", {
     files: {

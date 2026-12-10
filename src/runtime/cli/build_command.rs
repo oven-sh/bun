@@ -154,7 +154,9 @@ impl BuildCommand {
             ("--chunk-naming", &ctx.bundler_options.chunk_naming),
         ] {
             let is_named = |it: &&str| bun_paths::extension(naming) == it.as_bytes();
-            if ctx.bundler_options.library && !["", ".js", ".[ext]", extension].iter().any(is_named)
+            if ctx.bundler_options.library
+                && !["", ".js", ".[ext]", extension].iter().any(is_named)
+                && !(ctx.bundler_options.jsx_preserve && is_named(&".jsx"))
             {
                 let naming = bun_fmt::quote(bun_paths::without_leading_dot_slash(naming));
                 Output::err_generic(

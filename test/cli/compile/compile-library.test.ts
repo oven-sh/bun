@@ -1494,6 +1494,12 @@ export = twice;
       `warn: The "cjs" output format replaces "import.meta.url" with its value on this machine`,
       `note: Use the "esm" output format to keep "import.meta"`,
     ],
+    [
+      "cjs",
+      `export const count = (import.meta.count ||= 5);\n`,
+      `warn: The "cjs" output format replaces "import.meta.count" with undefined`,
+      `note: Use the "esm" output format to keep "import.meta"`,
+    ],
   ])("--format=%s: a warning for what the format doesn't have", async (format, source, ...warning) => {
     using dir = tempDir("library-format-warning", {
       "package.json": JSON.stringify({ name: "shapes", version: "1.0.0" }),
@@ -1521,6 +1527,42 @@ export = twice;
       stderr: `error: could not add "${output}" to "exports" in package.json: #, ?, % and * have a special meaning there\nnote: Rename the entry point or its folder\n`,
       exitCode: 1,
     });
+  });
+
+  test("an entry point that a glob matches is refused before anything is written", async () => {
+    using dir = tempDir("library-glob", { ...sources, "src/a#b.ts": `export const a = 1;\n` });
+    const { stderr, exitCode } = await bun(String(dir), "build", "--library", "./src/*.ts");
+    expect(stderr).toStartWith(`error: could not add "a#b.ts" to "exports" in package.json`);
+    expect(existsSync(join(String(dir), "dist"))).toBe(false);
+    expect(exitCode).toBe(1);
+  });
+
+  test("JSX that is preserved can be written to a .jsx file", async () => {
+    using dir = tempDir("library-jsx", {
+      "package.json": JSON.stringify({ name: "shapes", version: "1.0.0" }),
+      "index.jsx": `export const Shape = () => <svg />;\n`,
+    });
+    const flags = ["--jsx-runtime=preserve", "--entry-naming=[name].jsx"];
+    const built = await bun(String(dir), "build", "--library", "index.jsx", ...flags);
+    expect(built.stderr).toBe("");
+    const dist = join(String(dir), "dist");
+    expect(filesIn(dist)).toEqual(["index.d.ts", "index.jsx", "package.json"]);
+    expect(json(join(dist, "package.json")).exports["."]).toEqual({ types: "./index.d.ts", default: "./index.jsx" });
+    expect(built.exitCode).toBe(0);
+  });
+
+  test("the types keep an --external package that is named like a module of Node.js", async () => {
+    using dir = tempDir("library-external-builtin-name", {
+      "package.json": JSON.stringify({ name: "shapes", version: "1.0.0" }),
+      "tsconfig.json": JSON.stringify({
+        compilerOptions: { ...JSON.parse(tsconfig).compilerOptions, paths: { events: ["./vendor/events.ts"] } },
+      }),
+      "vendor/events.ts": `export class Emitter {}\n`,
+      "index.ts": `import type { Emitter } from "events";\nexport function on(emitter: Emitter): void {}\n`,
+    });
+    const built = await bun(String(dir), "build", "--library", "index.ts", "--external=events");
+    expect(text(join(String(dir), "dist/index.d.ts"))).toContain(`from "events"`);
+    expect(built.exitCode).toBe(0);
   });
 
   const cannotBeImported = (flag: string, naming: string, module = "an ES", extension = ".mjs") =>

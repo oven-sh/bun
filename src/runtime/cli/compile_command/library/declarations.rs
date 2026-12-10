@@ -32,8 +32,9 @@ const DECLARATION_EXTENSIONS: [(&[u8], &[u8]); 8] = [
     (b".mjs", b".d.mts"),
     (b".cjs", b".d.cts"),
 ];
-const JAVASCRIPT_EXTENSIONS: [(&[u8], &[u8]); 3] = [
+const JAVASCRIPT_EXTENSIONS: [(&[u8], &[u8]); 4] = [
     (b".d.ts", b".js"),
+    (b".d.ts", b".jsx"),
     (b".d.mts", b".mjs"),
     (b".d.cts", b".cjs"),
 ];

@@ -139,9 +139,17 @@ fn external_export_stars<'c>(
 ) -> Vec<ImportRecord<'c>> {
     let stars = c.graph.ast.items_export_star_import_records();
     let (mut visited, mut external) = (vec![entry_point], Vec::<ImportRecord>::new());
+    // The star of a CommonJS file is its `module.exports = require("ext")`.
+    let skips_commonjs =
+        !c.options.is_library && c.options.output_format == options::OutputFormat::Esm;
     let mut next = 0;
     while let Some(&file) = visited.get(next) {
         next += 1;
+        if skips_commonjs
+            && c.graph.ast.items_exports_kind()[file as usize] == js_ast::ExportsKind::Cjs
+        {
+            continue;
+        }
         for &index in stars[file as usize].iter() {
             let record =
                 &c.graph.ast.items_import_records()[file as usize].as_slice()[index as usize];
@@ -236,10 +244,14 @@ fn cjs_export_names_annotation(
         return default.to_vec();
     }
     let comment = b"// Annotate the CommonJS export names for ESM import in node:\n";
+    let separator = match c.options.line_limit {
+        0 => pick(b",", b", "),
+        _ => b",\n",
+    };
     [
         pick(b"", comment),
         open,
-        &members.join(pick(b",", b", ")),
+        &members.join(separator),
         close,
         pick(b";", b";\n"),
         default,
@@ -1270,10 +1282,9 @@ pub(crate) fn generate_entry_point_tail_js(
                     }
 
                     // They only add to the namespace object, or are in a chunk that others share.
-                    let is_dynamic = ast.exports_kind.is_esm_with_dynamic_fallback();
-                    if is_dynamic || c.options.is_library {
-                        let with_kept = is_dynamic || c.graph.code_splitting;
-                        external_stars = external_export_stars(c, source_index, with_kept);
+                    if ast.exports_kind.is_esm_with_dynamic_fallback() || c.options.is_library {
+                        external_stars =
+                            external_export_stars(c, source_index, c.graph.code_splitting);
                     }
 
                     // "export * from 'external';"

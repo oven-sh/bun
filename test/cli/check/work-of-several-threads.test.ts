@@ -25,7 +25,7 @@ async function check(files: Record<string, string>, threads: number) {
     env: { ...bunEnv, NO_COLOR: "1" },
     timeout: longLimit,
     stdout: "pipe",
-    stderr: "pipe",
+    stderr: "inherit",
   });
   const [stdout, exitCode] = await Promise.all([proc.stdout.text(), proc.exited]);
   const errors = stdout.split("\n").filter(line => line.includes("error TS"));

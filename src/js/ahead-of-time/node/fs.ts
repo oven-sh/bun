@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/node/fs.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 391a2c740c17c25977978983b86383138f13e17050b6604e60e5d49a7aad8ea1.
+// Written against that file with the SHA-256 7eaed04966309af3a6ed9b61c53da90be0f4194c0f1e2b9b107fabb09505fed5.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // Hardcoded module "node:fs"
@@ -1215,7 +1215,9 @@ class Dir {
     if (this.#handle < 0) throw $ERR_DIR_CLOSED();
     if (this.#pendingCount > 0) throw this.#dirConcurrentError();
 
-    let entries = (this.#entries ??= fs.readdirSync(this.#path, {
+    // node's Dir recurses on dirent.isDirectory(): a symlink to a directory is listed, not entered.
+    // The promise readdir of the binding does the same with withFileTypes (#readOp below).
+    let entries = (this.#entries ??= fs.readdirNoFollowSync(this.#path, {
       withFileTypes: true,
       encoding: this.#options?.encoding,
       recursive: this.#options?.recursive,

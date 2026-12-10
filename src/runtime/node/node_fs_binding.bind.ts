@@ -150,6 +150,8 @@ export const NodeJSFS = b.class({
       ]),
       ["cp", parsesArguments(2, promiseOf(table.undefined))] as const,
       ["cpSync", parsesArguments(2, table.undefined)] as const,
+      // `Dir.readSync`: `readdirSync` that lists a symlink to a directory and does not enter it.
+      ["readdirNoFollowSync", parsesArguments(operations.readdir[1], resultOf("readdir"))] as const,
       ["watch", operation(3, "FSWatcher", "undefined")] as const,
       ["watchFile", operation(3, "StatWatcher", "undefined")] as const,
       ["Dirent", constructorOf("%Dirent%")] as const,

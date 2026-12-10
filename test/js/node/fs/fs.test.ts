@@ -1994,6 +1994,71 @@ it.skipIf(isWindows)(
   },
 );
 
+// node's promises.readdir recurses on dirent.isDirectory() when it returns Dirents, so it lists a
+// symlink to a directory and stops. Its other recursive forms open every entry and follow the link.
+describe.skipIf(isWindows)("readdir({ recursive: true }) and symlinks to directories", () => {
+  function makeTree(prefix: string) {
+    const dir = tempDir(prefix, {
+      "root/inside.txt": "x",
+      "root/sub/a.txt": "x",
+      "outside/secret.txt": "x",
+    });
+    const root = join(String(dir), "root");
+    fs.symlinkSync(join(String(dir), "outside"), join(root, "link"));
+    fs.symlinkSync("inside.txt", join(root, "filelink"));
+    return { root, [Symbol.dispose]: () => dir[Symbol.dispose]() };
+  }
+  const below = (root: string) => (entry: string | Dirent) =>
+    typeof entry === "string" ? entry : relative(root, join(entry.parentPath, entry.name));
+
+  it("promises.readdir with withFileTypes lists the symlink and does not enter it", async () => {
+    using tree = makeTree("readdir-recursive-symlink-dirents");
+    // Entering either of these gives ELOOP.
+    fs.symlinkSync("..", join(tree.root, "sub", "up"));
+    fs.symlinkSync("self", join(tree.root, "self"));
+    const entries = await promises.readdir(tree.root, { recursive: true, withFileTypes: true });
+    expect(entries.map(below(tree.root)).sort()).toEqual([
+      "filelink",
+      "inside.txt",
+      "link",
+      "self",
+      "sub",
+      "sub/a.txt",
+      "sub/up",
+    ]);
+    const link = entries.find(entry => entry.name === "link")!;
+    expect({ symlink: link.isSymbolicLink(), directory: link.isDirectory() }).toEqual({
+      symlink: true,
+      directory: false,
+    });
+  });
+
+  it("every other form enters the symlink", async () => {
+    using tree = makeTree("readdir-recursive-symlink-follow");
+    const { root } = tree;
+    const names = { recursive: true } as const;
+    const dirents = { recursive: true, withFileTypes: true } as const;
+    const viaCallback = (options: typeof names | typeof dirents) => {
+      const { promise, resolve, reject } = Promise.withResolvers<(string | Dirent)[]>();
+      fs.readdir(root, options as typeof names, (err, entries) => (err ? reject(err) : resolve(entries)));
+      return promise;
+    };
+    const found = {
+      "readdirSync": readdirSync(root, names),
+      "readdir(cb)": await viaCallback(names),
+      "promisify(readdir)": await promisify(fs.readdir)(root, names),
+      "promises.readdir": await promises.readdir(root, names),
+      "readdirSync withFileTypes": readdirSync(root, dirents),
+      "readdir(cb) withFileTypes": await viaCallback(dirents),
+      "promisify(readdir) withFileTypes": await promisify(fs.readdir)(root, dirents),
+    };
+    const followed = ["filelink", "inside.txt", "link", "link/secret.txt", "sub", "sub/a.txt"];
+    expect(
+      Object.fromEntries(Object.entries(found).map(([form, entries]) => [form, entries.map(below(root)).sort()])),
+    ).toEqual(Object.fromEntries(Object.keys(found).map(form => [form, followed])));
+  });
+});
+
 describe("readSync", () => {
   it("rejects the read when the length argument detaches the destination buffer during coercion", () => {
     const fd = openSync(import.meta.dir + "/readFileSync.txt", "r");

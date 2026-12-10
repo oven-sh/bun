@@ -1140,7 +1140,9 @@ class Dir {
     if (this.#handle < 0) throw $ERR_DIR_CLOSED();
     if (this.#pendingCount > 0) throw this.#dirConcurrentError();
 
-    let entries = (this.#entries ??= fs.readdirSync(this.#path, {
+    // node's Dir recurses on dirent.isDirectory(): a symlink to a directory is listed, not entered.
+    // The promise readdir of the binding does the same with withFileTypes (#readOp below).
+    let entries = (this.#entries ??= fs.readdirNoFollowSync(this.#path, {
       withFileTypes: true,
       encoding: this.#options?.encoding,
       recursive: this.#options?.recursive,

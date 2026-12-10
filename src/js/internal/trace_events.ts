@@ -523,6 +523,7 @@ function installFsInstrumentation() {
     openSync: ["open"],
     readFileSync: ["open", "fstat", "read", "close"],
     readSync: ["read"],
+    readdirNoFollowSync: ["readdir"],
     readdirSync: ["readdir"],
     readlinkSync: ["readlink"],
     realpathNativeSync: ["realpath"],

@@ -23,14 +23,14 @@ use crate::node::fs::{
 fn run_sync_with<R: FsReturn, A: FsArgument>(
     cx: &mut JsScope<'_>,
     args: &[JsLocal<'_>],
-    dispatch: impl FnOnce(&A) -> Maybe<R>,
+    dispatch: impl FnOnce(&mut A) -> Maybe<R>,
 ) -> JsResult<JSValue> {
     let global = cx.global();
     let vm: &VirtualMachine = global.bun_vm();
     let mut slice = ArgumentsSlice::init(vm, JsLocal::to_js_slice(args));
-    let args = <A as FsArgument>::from_js(global, &mut slice)?;
+    let mut args = <A as FsArgument>::from_js(global, &mut slice)?;
     move_waiting_descriptors();
-    match dispatch(&args) {
+    match dispatch(&mut args) {
         Err(err) => Err(global.throw_value(err.to_js(global))),
         Ok(res) => res.fs_to_js(global),
     }
@@ -265,12 +265,17 @@ impl Binding {
         let cx = cx.js_thread();
         let global = cx.global();
         let (callback, arguments) = split_callback(global, args, arm)?;
-        let rd_args = match parse_async_args::<args::Readdir<'static>>(global, arguments)? {
+        let mut rd_args = match parse_async_args::<args::Readdir<'static>>(global, arguments)? {
             ParsedAsyncArgs::Args(args) => args,
             ParsedAsyncArgs::Rejected(error) => {
                 return reject_before_schedule(global, callback, error);
             }
         };
+        // `fs.promises.readdir` and `Dir.read` call this arm. With `withFileTypes` node lists a symlink to a directory
+        // and stops for both. Its callback `fs.readdir` enters the symlink.
+        if matches!(arm, AsyncArm::Promise) && rd_args.with_file_types {
+            rd_args.follow_symlinks = false;
+        }
         let vm: &VirtualMachine = global.bun_vm();
         // /$bunfs/ is in-memory; readdir_inner handles it (recursive included).
         let is_bunfs = bun_standalone_graph::Graph::get_ref()
@@ -415,6 +420,18 @@ impl Binding {
     }
     // pub const statfs = callAsync(.statfs);
     // pub const statfsSync = callSync(.statfs);
+
+    /// `readdirSync` for `Dir.readSync`: a recursive walk lists a symlink to a directory and does not enter it.
+    pub(crate) fn readdir_no_follow_sync(
+        &self,
+        cx: &mut JsScope<'_>,
+        args: &[JsLocal<'_>],
+    ) -> JsResult<JSValue> {
+        run_sync_with::<ret::Readdir, args::Readdir<'static>>(cx, args, |args| {
+            args.follow_symlinks = false;
+            self.node_fs.with_mut(|nfs| nfs.readdir(args, Flavor::Sync))
+        })
+    }
 }
 
 pub(crate) fn binding<'a>(cx: &mut JsScope<'a>) -> JsWrapper<'a, Binding> {

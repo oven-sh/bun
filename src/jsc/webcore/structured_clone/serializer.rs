@@ -935,7 +935,7 @@ impl<'a> Output<'_, 'a> {
 
     #[inline(never)]
     fn attached_text(&mut self, heap: &JsHeap<'a>, string: &WTFStringImplStruct) -> Result<()> {
-        let place = self.attach_known_string(heap, string);
+        let place = self.attach_string(heap, string);
         self.writer.tagged_u32(tag::ATTACHED_TEXT, place);
         Ok(heap.check_termination()?)
     }
@@ -958,7 +958,7 @@ impl<'a> Output<'_, 'a> {
             self.long_pooled_string(heap, string);
         } else {
             self.writer.u32(format::ATTACHED_STRING);
-            let place = self.attach_known_string(heap, string);
+            let place = self.attach_string(heap, string);
             self.writer.u32(place);
         }
     }
@@ -971,19 +971,10 @@ impl<'a> Output<'_, 'a> {
         self.attachments.len() as u32 - 1
     }
 
-    #[inline]
+    /// Its characters are only read the first time.
     fn attach_string(&mut self, heap: &JsHeap<'a>, string: &WTFStringImplStruct) -> u32 {
-        let shared = match heap.is_bound_to_thread(string) {
-            true => self.copy_for_next_attachment(heap, string),
-            false => heap.try_share_string(string),
-        };
-        self.attach_shared(shared)
-    }
-
-    /// As [`attach_string`](Self::attach_string), but its characters are only read the first time.
-    fn attach_known_string(&mut self, heap: &JsHeap<'a>, string: &WTFStringImplStruct) -> u32 {
         if !heap.is_bound_to_thread(string) {
-            return self.attach_string(heap, string);
+            return self.attach_shared(heap.try_share_string(string));
         }
         if let Some(number) = self.strings.long.find_or_push(address_of(string)) {
             let place = self.strings.long_places[number as usize];
@@ -991,7 +982,8 @@ impl<'a> Output<'_, 'a> {
             return self.attach_shared(again);
         }
         self.strings.retained.push(string.into());
-        let place = self.attach_string(heap, string);
+        let copy = self.copy_for_next_attachment(heap, string);
+        let place = self.attach_shared(copy);
         self.strings.long_places.push(place);
         place
     }

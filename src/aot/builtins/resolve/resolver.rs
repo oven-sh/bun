@@ -314,6 +314,7 @@ pub(super) struct ResolverOutput {
     pub(super) stores_loader_functions: bool,
     pub(super) process_reaches_code_on_its_prototypes: bool,
     pub(super) inspects_prototype_chain_of_process: bool,
+    pub(super) thread_globals: super::ThreadGlobals,
     pub(super) method_that_hands_out_global_object_may_come_out: bool,
     pub(super) tables_of_loaders_written: Vec<ExprId>,
     pub(super) keys_taken_out_of_module_cache: Vec<KeyOfModuleCache>,
@@ -476,6 +477,7 @@ pub(super) fn run(
     resolver.collect_replaced_members();
     resolver.classify_mentions();
     resolver.collect_names_added();
+    resolver.collect_thread_globals();
     resolver.classify_stores_to_exports();
     resolver.collect_module_object_mentions();
     resolver.visit_implicit_references();
@@ -787,7 +789,7 @@ impl<'a, 's> Resolver<'a, 's> {
         named_outside.contains(&symbol)
     }
 
-    fn is_evaluated(&self, expr: ExprId) -> bool {
+    pub(super) fn is_evaluated(&self, expr: ExprId) -> bool {
         let input = self.input;
         let is_unevaluated_name = || {
             matches!(input.hir[expr].kind, ExprKind::Ident(_))
@@ -1253,6 +1255,7 @@ impl<'a, 's> Resolver<'a, 's> {
             process_reaches_code_on_its_prototypes: output.process_reaches_code_on_its_prototypes
                 || may_make_proxy,
             inspects_prototype_chain_of_process: output.inspects_prototype_chain_of_process,
+            thread_globals: output.thread_globals,
             method_that_hands_out_global_object_may_come_out: output
                 .method_that_hands_out_global_object_may_come_out,
             tables_of_loaders_written: output.tables_of_loaders_written.into_boxed_slice(),

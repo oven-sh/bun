@@ -370,8 +370,12 @@ Ref<WTF::StringImpl> makeThreadShareable(WTF::StringImpl& impl)
     if (!impl.isStatic()) {
         impl.hash();
         // Already set means other threads may hold this impl, and there is nothing to write.
-        if (impl.canBecomeAtom())
+        if (!impl.canBecomeAtom())
+            return impl;
+        if (!JSC::threadsEnabled())
             impl.setNeverAtomize();
+        else if (!impl.trySetNeverAtomize())
+            return threadShareableCopy(impl);
     }
     return impl;
 }

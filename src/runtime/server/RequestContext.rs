@@ -649,6 +649,7 @@ impl<const SSL_ENABLED: bool, const MUX: bool> RequestContext<SSL_ENABLED, MUX> 
             return;
         }
 
+        let value = Response::adopt(global_this, value);
         if let Some((error, status)) = self.deferred_error.replace(None) {
             let sendable = Response::from_js(&value)
                 .is_some_and(|response| HTTPStatusText::is_sendable(response.status_code()));
@@ -2450,6 +2451,7 @@ impl<const SSL_ENABLED: bool, const MUX: bool> RequestContext<SSL_ENABLED, MUX> 
             return;
         }
 
+        let response_value = Response::adopt(this.global_this(), response_value);
         if let Some(err_value) = response_value.to_error() {
             ctx.run_error_handler(err_value);
             return;
@@ -2503,6 +2505,7 @@ impl<const SSL_ENABLED: bool, const MUX: bool> RequestContext<SSL_ENABLED, MUX> 
                         ctx.render_missing_invalid_response(fulfilled_value);
                         return;
                     }
+                    let fulfilled_value = Response::adopt(this.global_this(), fulfilled_value);
                     let Some(response) = Response::from_js(&fulfilled_value) else {
                         ctx.render_missing_invalid_response(fulfilled_value);
                         return;
@@ -3366,6 +3369,7 @@ impl<const SSL_ENABLED: bool, const MUX: bool> RequestContext<SSL_ENABLED, MUX> 
                     return;
                 }
                 if !result.is_empty_or_undefined_or_null() {
+                    let result = Response::adopt(server.global_this(), result);
                     if let Some(err) = result.to_error() {
                         self.finish_running_error_handler(err, 500);
                         return;
@@ -3419,6 +3423,7 @@ impl<const SSL_ENABLED: bool, const MUX: bool> RequestContext<SSL_ENABLED, MUX> 
                 ); // TODO: properly propagate exception upwards
             }
             jsc::PromiseResult::Fulfilled(fulfilled_value) => {
+                let fulfilled_value = Response::adopt(server.global_this(), fulfilled_value);
                 let Some(response) = Response::from_js(&fulfilled_value) else {
                     ctx.finish_running_error_handler(value, status);
                     return;

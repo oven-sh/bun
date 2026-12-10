@@ -35,6 +35,7 @@ pub(crate) struct ProgramFacts {
     pub warnings_load_events: bool,
     pub can_load_node_path: bool,
     pub takes_first_texts: bool,
+    pub uses_threads: bool,
 }
 
 fn is_read_left_out_where_unused(path: &[&[u8]]) -> bool {
@@ -148,6 +149,7 @@ pub(crate) fn create_runtime_fold_inputs<'s>(
         define_fact(b"WARNINGS_LOAD_NODE_EVENTS", facts.warnings_load_events),
         define_fact(b"CAN_LOAD_NODE_PATH", facts.can_load_node_path),
         define_fact(b"IS_COMPILED_AHEAD_OF_TIME", !facts.takes_first_texts),
+        define_fact(b"USES_THREADS", facts.uses_threads),
     ]);
     let held_in_every_run = collect_defines_held_in_every_run(platform, arena, atoms);
     let options = FoldOptions {
@@ -306,6 +308,7 @@ mod tests {
         warnings_load_events: false,
         can_load_node_path: false,
         takes_first_texts: false,
+        uses_threads: false,
     };
 
     fn fold_inputs_with_facts<'s>(

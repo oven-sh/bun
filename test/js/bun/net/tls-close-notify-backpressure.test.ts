@@ -383,3 +383,74 @@ describe.skipIf(!fault.available() || isWindows)("TLS sockets whose sends the ke
     }
   }, 30_000);
 });
+
+// What TLS already sealed still goes out behind a close. Nothing is read meanwhile.
+describe.skipIf(isWindows)("a TLS socket closed behind a write that the peer does not read", () => {
+  const big = Buffer.alloc(16 * 1024 * 1024, "x");
+  const versions = ["TLSv1.2", "TLSv1.3"] as const;
+
+  // Sends `request` without reading, and reads on once the server has had the time to see it.
+  async function requestWithoutReading(port: number, version: (typeof versions)[number], request: string) {
+    const client = tls.connect({ port, host: "127.0.0.1", ca: certs.cert, minVersion: version, maxVersion: version });
+    client.on("error", () => {});
+    const closed = new Promise<void>(resolve => client.on("close", () => resolve()));
+    client.pause();
+    await once(client, "secureConnect");
+    await new Promise<void>(resolve => client.write(request, () => resolve()));
+    for (let i = 0; i < 4; i++) {
+      const server = net.createServer(socket => socket.end("x"));
+      await once(server.listen(0, "127.0.0.1"), "listening");
+      const socket = net.connect((server.address() as AddressInfo).port, "127.0.0.1");
+      await once(socket, "data");
+      socket.destroy();
+      server.close();
+    }
+    client.resume();
+    await closed;
+  }
+
+  test.each(versions)("node:https: destroy() ends reads (%s)", async version => {
+    const requests: string[] = [];
+    const server = https.createServer({ key: certs.key, cert: certs.cert }, (req, res) => {
+      requests.push(req.url!);
+      res.end();
+    });
+    const destroyed = Promise.withResolvers<void>();
+    server.on("secureConnection", socket => {
+      socket.on("error", () => {});
+      socket.write(big);
+      socket.destroy();
+      destroyed.resolve();
+    });
+    await once(server.listen(0, "127.0.0.1"), "listening");
+    try {
+      const request = "GET /late HTTP/1.1\r\nHost: localhost\r\n\r\n";
+      await requestWithoutReading((server.address() as AddressInfo).port, version, request);
+      await destroyed.promise;
+      expect(requests).toEqual([]);
+    } finally {
+      server.close();
+    }
+  });
+
+  test.each(versions)("Bun.listen: close() ends reads (%s)", async version => {
+    const received: string[] = [];
+    const closed = Promise.withResolvers<void>();
+    using server = Bun.listen({
+      hostname: "127.0.0.1",
+      port: 0,
+      tls: { key: certs.key, cert: certs.cert } as any,
+      socket: {
+        handshake(socket) {
+          socket.write(big);
+          socket.close();
+        },
+        data: (_socket, chunk) => void received.push(String(chunk)),
+        close: () => closed.resolve(),
+      },
+    });
+    await requestWithoutReading(server.port, version, "late");
+    await closed.promise;
+    expect(received).toEqual([]);
+  });
+});

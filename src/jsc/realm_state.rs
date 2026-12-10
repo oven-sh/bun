@@ -36,6 +36,7 @@ impl RealmState {
 impl VirtualMachine {
     #[inline]
     pub fn realm_state(&self) -> &RealmState {
-        &self.own_realm_state
+        // SAFETY: it is `Sync`.
+        &unsafe { self.root_vm() }.own_realm_state
     }
 }

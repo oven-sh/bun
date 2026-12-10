@@ -152,6 +152,21 @@ pub(crate) fn make_room_for_section_headers(file: &mut PEFile, count: usize) -> 
     write_sections_behind_table(file, &headers, new_sections, count)
 }
 
+/// Lays the data of the sections anew, with room in the file for one more file alignment behind what the section at `index`
+/// holds.
+pub(crate) fn make_room_behind_section(
+    file: &mut PEFile,
+    index: usize,
+    free_slots: usize,
+) -> Result<(), Error> {
+    let headers = read_checked_headers(file)?;
+    let mut new_sections = create_new_sections(&headers, &[])?;
+    let header = &mut new_sections[index].header;
+    let raw_size = { header.size_of_raw_data }.checked_add(headers.optional.file_alignment);
+    header.size_of_raw_data = raw_size.ok_or(pe::Error::Overflow)?;
+    write_sections_behind_table(file, &headers, new_sections, free_slots)
+}
+
 /// The holes that an earlier cut has left are zeros in the file again, each in the section that it was cut out of, and their slots
 /// in the table are free. A hole that holds any of `stay_cut`, which is ascending, stays.
 pub(crate) fn fill_holes(pe: &mut Vec<u8>, stay_cut: &[AddressRange]) -> Result<(), Error> {

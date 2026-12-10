@@ -6,16 +6,39 @@ use core::ops::Range;
 
 use crate::builtins::u32_at;
 use crate::image::Architecture;
-use crate::pe::{DataDirectory, Error, SectionHeader, align_up_u32, is_payload_section};
+use crate::pe::{DataDirectory, Error, PEFile, SectionHeader, align_up_u32, is_payload_section};
 use crate::pe_ranges::{
     AMD64_FUNCTION_ENTRY_SIZE, Headers, IMAGE_DIRECTORY_ENTRY_EXCEPTION, directory_addresses,
-    effective_virtual_size, find_directory, find_file_range, find_function_table, read_headers,
-    widen_address_range,
+    effective_virtual_size, find_directory, find_file_range, find_function_table,
+    make_room_behind_section, read_headers, widen_address_range,
 };
 use crate::write_struct;
 
 /// push rbp; mov rbp, rsp. Version 1, without a handler.
 pub(crate) const RECORD: [u8; 8] = [0x01, 0x04, 0x02, 0x05, 0x04, 0x03, 0x01, 0x50];
+
+/// Where the rows end shortly in front of the end of their section in the file, but not of their last page in memory, the
+/// sections behind move back in the file.
+pub(crate) fn make_room_for_row(file: &mut PEFile, free_slots: usize) -> Result<(), Error> {
+    let headers = read_headers(&file.data)?;
+    let Some((directory, _)) = find_table(&headers) else {
+        return Ok(());
+    };
+    let Some(section) = find_section_that_ends_with(&headers, directory) else {
+        return Ok(());
+    };
+    let header = &headers.sections[section];
+    let used = header.virtual_size;
+    let Some(end) = used.checked_add(AMD64_FUNCTION_ENTRY_SIZE as u32) else {
+        return Ok(());
+    };
+    let ends_in_memory = align_up_u32(used, headers.optional.section_alignment)?;
+    if used > 0 && end > header.size_of_raw_data && end <= ends_in_memory {
+        // A file that can't be laid anew is as it was, and the rows are copied.
+        let _ = make_room_behind_section(file, section, free_slots);
+    }
+    Ok(())
+}
 
 /// A row behind all others in the exception directory. Where there is no room behind them, the whole directory is copied
 /// behind the payload: `RECORD`, the address and the size of the directory that was there, all rows.

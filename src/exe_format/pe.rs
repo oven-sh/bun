@@ -614,6 +614,9 @@ impl PEFile {
             result => result?,
         };
         let code = code.filter(|code| !code.is_empty() && code.end <= data_to_embed.len() as u64);
+        if code.is_some() {
+            crate::pe_unwind::make_room_for_row(self, payload_sections.len())?;
+        }
         let row = match code {
             Some(code) => crate::pe_unwind::NewRow::plan(&self.data)?.zip(Some(code)),
             None => None,

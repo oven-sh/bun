@@ -1527,12 +1527,53 @@ fn toy_tables_without_room() -> Vec<Vec<u8>> {
         bytes
     };
     vec![
-        toy(42),
-        toy(128),
+        // 4 bytes are left in the last page.
+        toy(341),
         dirty_padding,
         table_not_at_the_end,
         no_virtual_size,
     ]
+}
+
+#[test]
+fn sections_behind_a_table_without_room_in_the_file_move_back() {
+    let payload = [7u8; 4001];
+    for rows in [42, 128, 298, 340] {
+        let template = toy_with_exception_directory(IMAGE_FILE_MACHINE_AMD64, rows);
+        let written = with_code(&template, &payload, Some(1000..3000));
+        let without_row = with_code(&template, &payload, None);
+        let before = exception_directory(&template);
+        let directory = exception_directory(&written);
+        assert_eq!(directory.start, before.start);
+        assert_eq!(directory.len(), before.len() + u64::from(UNWIND_ROW_SIZE));
+        let table = read_addresses(&written, directory).unwrap();
+        let (old_rows, new_row) = table.split_at(before.len() as usize);
+        assert!(Some(old_rows) == read_addresses(&template, before));
+        let code_address = UNWIND_BUN_ADDRESS + 8;
+        let record_address = UNWIND_BUN_ADDRESS + 4012;
+        let expected_row = [code_address + 1000, code_address + 3000, record_address];
+        assert_eq!(new_row, unwind_words(&expected_row));
+
+        let [new, old] = [&written, &without_row].map(|bytes| headers(bytes).sections);
+        assert_eq!(new.len(), 6);
+        let moved_by = new[3].size_of_raw_data - old[3].size_of_raw_data;
+        assert!(moved_by == 0 || moved_by == FILE_ALIGNMENT);
+        let room = (rows * 12).next_multiple_of(FILE_ALIGNMENT) - rows * 12;
+        assert_eq!(moved_by == 0, room >= UNWIND_ROW_SIZE);
+        for index in 0..6 {
+            let [new, old] = [&new[index], &old[index]];
+            assert_eq!({ new.virtual_address }, { old.virtual_address });
+            let moved_by = if index > 3 { moved_by } else { 0 };
+            let [start, old_start] = [new.pointer_to_raw_data, old.pointer_to_raw_data];
+            assert_eq!(start, old_start + moved_by);
+            let size = old.virtual_size.min(old.size_of_raw_data) as usize;
+            let [start, old_start] = [start as usize, old_start as usize];
+            assert!(written[start..start + size] == without_row[old_start..old_start + size]);
+        }
+        let template_again = with_code(&written, b"no code", None);
+        assert!(exception_directory(&template_again) == before);
+        assert!(with_code(&written, &payload, Some(1000..3000)) == written);
+    }
 }
 
 #[test]
@@ -1592,7 +1633,9 @@ fn image_without_a_table_for_x64_is_written_as_without_code() {
 #[test]
 fn row_follows_a_payload_that_grown_resources_move() {
     let mut templates = toy_tables_without_room();
-    templates.push(toy_with_exception_directory(IMAGE_FILE_MACHINE_AMD64, 3));
+    for rows in [3, 42] {
+        templates.push(toy_with_exception_directory(IMAGE_FILE_MACHINE_AMD64, rows));
+    }
     for template in templates {
         let written = with_code(&template, &[7; 4001], Some(1000..3000));
         let row = crate::pe_unwind::PayloadRow::find(&written).unwrap();

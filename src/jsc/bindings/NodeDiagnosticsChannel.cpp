@@ -61,6 +61,7 @@ JSC_DEFINE_HOST_FUNCTION(jsObservePromise, (JSGlobalObject * globalObject, CallF
     if (promise->getPrototypeDirect() != globalObject->promisePrototype() && callFrame->argument(1) != promise->realm()->promisePrototype()->getDirect(vm, vm.propertyNames->then))
         return JSValue::encode(jsBoolean(false));
 
+    CellLocker threadLocker { promise };
     bool wasHandled = promise->isHandled();
     // Ahead of the call, or it tells the rejection tracker that a rejected promise has a handler now.
     promise->markAsHandled();

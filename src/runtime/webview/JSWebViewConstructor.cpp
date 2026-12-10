@@ -346,7 +346,7 @@ JSC_DEFINE_HOST_FUNCTION_WITH_ATTRIBUTES(constructWebView, __attribute__((minsiz
 
     if (backend == WebViewBackend::Chrome) {
         // The CDP transport is one per process and belongs to the global that spawned it.
-        if (!zigGlobalObject->scriptExecutionContext()->isMainThread()) {
+        if (!zigGlobalObject->scriptExecutionContext()->isMainThread() || zigGlobalObject->vm().isThreadVM()) {
             return Bun::throwError(globalObject, scope, ErrorCode::ERR_INVALID_STATE,
                 "Bun.WebView with backend \"chrome\" is only available on the main thread"_s);
         }

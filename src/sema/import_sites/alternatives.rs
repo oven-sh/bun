@@ -8085,19 +8085,44 @@ fn is_changed_by_trim(text: &Text) -> bool {
     !is_kept(text.start.first()) || !(is_kept(last) || text.end.as_ref().is_some_and(Vec::is_empty))
 }
 
+/// What a piece of a relative URL is in the path of the file, unless it may be syntax of the URL.
+fn decode_piece_of_url(mut rest: &[u8]) -> Option<Vec<u8>> {
+    let mut path = Vec::with_capacity(rest.len());
+    while let [byte, following @ ..] = rest {
+        let (byte, following) = match (*byte, following) {
+            (b'%', [high, low, following @ ..]) => {
+                // A load compares URLs as texts, so only an escape that the URL parser writes too is followed.
+                let digit = |digit: u8| strings::index_of_char_usize(b"0123456789ABCDEF", digit);
+                let decoded = (digit(*high)? * 16 + digit(*low)?) as u8;
+                if decoded.is_ascii() && !strings::contains_char(b" \"<>^`{}", decoded) {
+                    return None;
+                }
+                (decoded, following)
+            }
+            as_written => as_written,
+        };
+        if matches!(byte, b'%' | b'?' | b'#' | b'\\' | b':' | b'|') || byte.is_ascii_control() {
+            return None;
+        }
+        path.push(byte);
+        rest = following;
+    }
+    strings::is_valid_utf8(&path).then_some(path)
+}
+
 fn name_from_url_of_folder(folder: &[u8], text: &Text) -> Option<Text> {
-    let is_kept = |byte: &u8| {
-        byte.is_ascii_alphanumeric()
-            || matches!(byte, b'.' | b'/' | b'-' | b'_' | b'~' | b'@' | b'+')
-    };
-    let mut bytes = text.start.iter().chain(text.end.iter().flatten());
-    if text.starts_at_own_directory || text.start.starts_with(b"/") || !bytes.all(is_kept) {
+    let is_trimmed =
+        text.start.starts_with(b" ") || text.end.as_ref().unwrap_or(&text.start).ends_with(b" ");
+    if text.starts_at_own_directory || text.start.starts_with(b"/") || is_trimmed {
         return None;
     }
     if text.start.is_empty() && folder == b"./" {
         return None;
     }
     let mut name = text.clone();
+    for piece in std::iter::once(&mut name.start).chain(&mut name.end) {
+        *piece = decode_piece_of_url(piece)?;
+    }
     let last = strings::after_last_char(&name.start, b'/');
     if name.end.is_none() && matches!(last, b"." | b"..") {
         name.start.push(b'/');

@@ -2671,7 +2671,8 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
         let mut stands_for: FxHashMap<Vec<u8>, Option<ModuleRef>> = FxHashMap::default();
         for spelled in candidates.spelled_modules {
             let texts = (self.file).find_url_and_name_joined_to_own_url(spelled, is_url);
-            for text in texts.into_iter().flatten() {
+            let escaped = self.file.find_escaped_urls(spelled, is_url);
+            for text in texts.into_iter().flatten().chain(escaped) {
                 let candidate = stands_for.entry(text).or_insert(Some(spelled.module));
                 if *candidate != Some(spelled.module) {
                     *candidate = None;
@@ -2707,8 +2708,9 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
             }
 
             let [url, joined] = (self.file).find_url_and_name_joined_to_own_url(spelled, is_url);
-            let joined = joined.filter(|it| url.as_ref() != Some(it) && stands_for[it].is_some());
-            if let Some(joined) = joined {
+            let escaped = self.file.find_escaped_urls(spelled, is_url);
+            let texts = joined.into_iter().chain(escaped);
+            for joined in texts.filter(|it| url.as_ref() != Some(it) && stands_for[it].is_some()) {
                 self.continue_in(other);
                 let joined = self.emit_text(&joined);
                 let is_candidate = self.builder.strict_eq(text, joined);

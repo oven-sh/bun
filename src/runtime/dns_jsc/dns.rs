@@ -85,7 +85,7 @@ fn global_resolver(global_this: &JSGlobalObject) -> &'static RefPtr<Resolver> {
         if let Some(servers) = servers
             && resolver
                 .realm_servers
-                .replace(Some(servers.clone()))
+                .replace(Some(std::sync::Arc::clone(&servers)))
                 .as_ref()
                 != Some(&servers)
         {

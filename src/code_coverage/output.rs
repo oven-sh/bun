@@ -158,10 +158,9 @@ impl ReportFile<'_> {
         }
     }
 
-    fn finish(mut self) -> Result<(), (bun_sys::Error, &'static str)> {
-        self.flush()
-            .and_then(|(file, path)| file.finish(&path).map_err(|it| it.0))
-            .map_err(|error| (error, self.name))
+    fn finish(mut self) -> bun_sys::Result<()> {
+        let (file, path) = self.flush()?;
+        file.finish(&path).map_err(|it| it.0)
     }
 }
 
@@ -252,7 +251,7 @@ impl Collector {
     /// The row that the table would have now. `None` if the file has none.
     #[inline(never)]
     pub fn row_of(&self, path: &[u8]) -> Option<Vec<u8>> {
-        removable_definition!(CodeCoverage, Collector::row_of);
+        removable_definition!(TestCommand, Collector::row_of);
         let files = self.files();
         let loaded = [Origin::Memory, Origin::Disk]
             .into_iter()
@@ -306,9 +305,7 @@ impl Collector {
     }
 
     /// False if a report could not be written or a threshold is not met.
-    #[inline(never)]
     pub fn write_reports(&self) -> bool {
-        removable_definition!(CodeCoverage, Collector::write_reports);
         for key in &self.options.unknown_thresholds {
             warn!("Ignoring {} in \"coverageThreshold\"", quote(key));
         }
@@ -389,7 +386,7 @@ impl Collector {
         });
 
         let failures: Vec<_> = ([lcov, json, summary].into_iter().flatten())
-            .filter_map(|it| it.finish().err())
+            .filter_map(|it| Some((it.name, it.finish().err()?)))
             .collect();
 
         let groups: Vec<_> = (self.options.thresholds_by_pattern.iter())
@@ -418,7 +415,7 @@ impl Collector {
             let _ = Output::error_writer().write_all(&out);
         }
         let mut is_ok = failures.is_empty();
-        for (error, name) in failures {
+        for (name, error) in failures {
             Output::err(error, "Failed to write {}", (name,));
         }
         let checked = || {

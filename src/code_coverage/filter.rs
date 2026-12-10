@@ -50,7 +50,7 @@ pub(crate) enum Selection {
     AllBut(Pattern),
 }
 
-pub(crate) fn real_path(path: &[u8]) -> Option<Path> {
+fn real_path(path: &[u8]) -> Option<Path> {
     if !can_be_on_disk(path) {
         return None;
     }
@@ -60,7 +60,7 @@ pub(crate) fn real_path(path: &[u8]) -> Option<Path> {
     ))
 }
 
-fn real_path_or_same(path: &[u8]) -> Path {
+pub(crate) fn real_path_or_same(path: &[u8]) -> Path {
     real_path(path).unwrap_or_else(|| Path::from(path))
 }
 

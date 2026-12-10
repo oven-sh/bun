@@ -1,14 +1,15 @@
 use bun_ast::{Expr, ExprData, Log, Source, StoreResetGuard};
 use bun_base64::vlq;
-use bun_core::strings;
+use bun_core::{StringView, strings};
 use bun_parsers::json::ParsedJson;
-use bun_paths::Path;
+use bun_paths::{Path, dirname_or_root};
 use bun_resolver::data_url::DataURL;
 use bun_sema::hir::FileBuilder;
 use bun_sort::SortByNumber;
-use bun_url::PercentEncoding;
+use bun_url::whatwg::{Parsed, file_url_from_string, path_from_file_url};
 
-use crate::filter::real_path;
+use crate::files::is_file;
+use crate::filter::real_path_or_same;
 use crate::positions::Positions;
 use crate::walk::Reason;
 
@@ -38,19 +39,25 @@ fn find_url<'a>(hir: &FileBuilder, code: &'a [u8]) -> Option<&'a [u8]> {
     })
 }
 
+/// The standard says that it is a URL. Many tools write a path.
 fn is_name_of(path: &[u8], root: &[u8], name: &[u8]) -> bool {
-    let name = Path::from_parts(&[root, name]);
-    let scheme: &[u8] = if cfg!(windows) {
-        b"file:///"
-    } else {
-        b"file://"
+    let leads_to_file = |it: &[u8]| {
+        is_file(it) && real_path_or_same(it).as_bytes() == real_path_or_same(path).as_bytes()
     };
-    let named = match name.strip_prefix(scheme) {
-        Some(url) => Path::resolve(&[&PercentEncoding::decode_lenient_alloc(url)]),
-        None => Path::resolve(&[bun_paths::dirname_or_root(path), &name]),
+    let (folder, as_path) = (dirname_or_root(path), Path::from_parts(&[root, name]));
+    if name.is_empty() || leads_to_file(&Path::resolve(&[folder, &as_path])) {
+        return true;
+    }
+    let url = match root {
+        [] | [.., b'/'] => [root, name].concat(),
+        _ => [root, name].join(&b'/'),
     };
-    let is_named = |path: &[u8]| named.as_bytes() == path;
-    name.is_empty() || is_named(path) || real_path(path).is_some_and(|it| is_named(&it))
+    let on_this_host = || {
+        let base = Parsed::from_string(&file_url_from_string(&StringView::borrow_utf8(path)))?;
+        Parsed::from_string_with_base(&StringView::borrow_utf8(&url), Some(&base))
+            .filter(|it| it.hostname().eql(&base.hostname()))
+    };
+    on_this_host().is_some_and(|it| leads_to_file(&path_from_file_url(&it.href()).to_utf8()))
 }
 
 /// For each of the sources.

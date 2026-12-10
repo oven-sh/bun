@@ -1699,7 +1699,7 @@ describe.concurrent("what is counted", () => {
 
   test("a file that a plugin returns as it is, and that is loaded without it", () => {
     const test = `
-      const file = process.cwd() + "/statements/same.js";
+      const file = require.resolve("./statements/same.js");
       require(file), delete require.cache[file];
       Bun.plugin({ setup: build => void build.onLoad({ filter: /same/ }, () => ({ contents: "Object();", loader: "js" })) });
       require(file);`;
@@ -3098,6 +3098,7 @@ describe.concurrent("the source map at the end of what a plugin returns", () => 
           return { contents: code.replace("<path>", name).replace("<url>", url), loader: "js" };
         }
         Bun.plugin({ setup: build => void build.onLoad({ filter: /svelte/ }, made) });
+        const link = file => require("fs").symlinkSync(require("path").resolve(file, ".."), "link", "junction");
         let file;
         ${rows.map(({ name, load = "require(file)" }) => `file = process.cwd() + "/${name}/a.svelte", ${load}`)};`,
     });
@@ -3130,6 +3131,13 @@ describe.concurrent("the source map at the end of what a plugin returns", () => 
         ["by its path", "data:application/json," + json.replace(`""`, "<path>")],
         ["by its URL", "data:application/json," + json.replace(`""`, "<url>")],
         ["from a root", url(["a.svelte"], ";AAEA", { sourceRoot: "../from a root/" })],
+        ["from a root without a slash", url(["a.svelte"], ";AAEA", { sourceRoot: "../from a root without a slash" })],
+        ["by a relative URL", url(["../by%20a%20relative%20URL/a.svelte?a#b"], ";AAEA")],
+        ["from a URL", url(["a.svelte"], ";AAEA", { sourceRoot: "../from%20a%20URL" })],
+        ["from one with a slash", url(["../%61.svelte"], ";AAEA", { sourceRoot: "b/" })],
+        ["by a path that is no URL %41#", url(["../by a path that is no URL %41#/a.svelte"], ";AAEA")],
+        ["by way of a link", url(["../link/a.svelte"], ";AAEA"), file, `link(file), require(file)`],
+        ["from a root without a name", url([""], ";AAEA", { sourceRoot: "/" })],
         ["by two names", url(["a.svelte", "./a.svelte"], ";ACEA")],
         ["by its text", url(["<stdin>"], ";AAEA", { sourcesContent: [file] })],
         ["without a name", url([null], ";AAEA", { sourcesContent: [file] })],
@@ -3163,6 +3171,10 @@ describe.concurrent("the source map at the end of what a plugin returns", () => 
       [
         ["another name", url(["b.svelte"], ";AAEA")],
         ["from another folder", url(["from another folder/a.svelte"], ";AAEA")],
+        ["another scheme", url(["https://a/a.svelte"], ";AAEA")],
+        ["another host", "data:application/json," + json.replace(`[""]`, `[<path>],"sourceRoot":"file://a"`)],
+        ["no URL", url(["https://["], ";AAEA")],
+        ["a folder", url(["."], ";AAEA")],
         ["another root", url(["a.svelte"], ";AAEA", { sourceRoot: ".." })],
         ["another text", url(["a.svelte"], ";AAEA", { sourcesContent: [file + " "] })],
         ["no name", url([null], ";AAEA")],

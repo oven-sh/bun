@@ -191,14 +191,12 @@ impl Collector {
         }
     }
 
-    #[inline(never)]
     fn count_as_written(
         &'static self,
         path: &[u8],
         origin: Origin,
         code: &[u8],
     ) -> Box<CountedText> {
-        removable_definition!(CodeCoverage, Collector::count_as_written);
         let placed = find_places(Loader::Js, code).unwrap_or_default();
         self.count(
             Text::new(path, origin, Loader::Js, code),

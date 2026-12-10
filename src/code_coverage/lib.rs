@@ -19,6 +19,7 @@ pub use filter::Project;
 
 use bun_ast::Loader;
 use bun_ast::coverage::{MAX_COUNTERS, PlacesInFile};
+use bun_removable_features::removable_definition;
 use bun_sema::atom::Intern;
 use bun_sema::hir::FileBuilder;
 use bun_sema::resolve::ScriptKind;
@@ -44,7 +45,10 @@ fn with_tree<R>(
     })
 }
 
+#[inline(never)]
 pub fn find_places(loader: Loader, text: &[u8]) -> Option<PlacesInFile> {
+    // An executable without the command line keeps `CodeCoverage`, and would keep the parser with it.
+    removable_definition!(TestCommand, find_places);
     with_tree(loader, text, |hir, _| walk::find_places(hir, text))
         .filter(|it| it.counters <= MAX_COUNTERS)
 }

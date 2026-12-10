@@ -51861,6 +51861,10 @@
     "default": 1000,
     "asan": 4000
   },
+  "aot/objects-of-a-turn.test.ts": {
+    "default": 2400,
+    "asan": 9600
+  },
   "aot/pairs-of-entries-and-callbacks.test.ts": {
     "default": 2000,
     "asan": 8000

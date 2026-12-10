@@ -1700,6 +1700,8 @@ impl<'a> LinkerContext<'_, 'a> {
         // The linker sets these flags in its own copy too. The parser's copy says why the file is CommonJS.
         let parser_flags = self.parse_graph().ast.items_flags()[id];
         let has_direct_eval = self.graph.ast.items_module_scope()[id].contains_direct_eval;
+        // The parser turns `exports.x = y` into an `export` and does not set the flag then.
+        let has_lifted_exports = self.graph.ast.items_commonjs_named_exports()[id].count() > 0;
         let mut reported = false;
 
         // The statements that `convert_stmts_for_chunk` lowers with
@@ -1769,7 +1771,7 @@ impl<'a> LinkerContext<'_, 'a> {
                         if parser_flags.contains(AstFlags::USES_MODULE_REF) {
                             note(b"This file is CommonJS because 'module' was used"[..].into());
                         }
-                        if parser_flags.contains(AstFlags::USES_EXPORTS_REF) {
+                        if parser_flags.contains(AstFlags::USES_EXPORTS_REF) || has_lifted_exports {
                             note(b"This file is CommonJS because 'exports' was used"[..].into());
                         }
                         note(bun_ast::alloc_print(format_args!(
@@ -2274,7 +2276,10 @@ impl js_printer::RequireOrImportMetaSource for LinkerContext<'_, '_> {
             } else {
                 Ref::NONE
             },
-            is_wrapper_async: flags.is_async_or_has_async_dependency && wrapper_ref.is_valid(),
+            // A `__commonJS` wrapper returns `module.exports`, not a promise.
+            is_wrapper_async: flags.wrap == WrapKind::Esm
+                && flags.is_async_or_has_async_dependency
+                && wrapper_ref.is_valid(),
             wrapper_ref,
 
             was_unwrapped_require: was_unwrapped_require

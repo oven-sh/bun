@@ -975,13 +975,12 @@ describe("bundler", () => {
   });
 
   // ============================================================================
-  // An `await` at the top of a file that is printed inside a wrapper that is
+  // An `import` of a file with a top-level await, in a file whose closure is
   // not an async function
   //
-  // A `__commonJS` wrapper is a plain function. An `import` of a module with a
-  // top-level await is printed as `await init_x()` at the top of the importing
-  // file, and a file keeps its own top-level await. Neither parses inside that
-  // wrapper, so the build fails.
+  // A `__commonJS` closure is a plain function. The `import` would be printed
+  // as `await init_x()` at the top of the importing file. That does not parse
+  // there, so the build fails.
   // ============================================================================
 
   const tlaFile = `await 0;\nexport const t = 1;`;
@@ -995,10 +994,14 @@ describe("bundler", () => {
 
   const importOfTLAError = (importer: string, tla: string, dependency = "imported file") =>
     `This import is not allowed because "${importer}" is bundled as CommonJS and the ${dependency} "${tla}" contains a top-level await`;
-  const importOfTLAHint = (imported: string) =>
-    `CommonJS modules are loaded synchronously and cannot wait for a top-level await. Load "${imported}" with import() instead`;
-  const ownAwaitError = (file: string) =>
-    `This top-level await is not allowed because "${file}" is bundled as CommonJS`;
+  const commonJSBecause = (name: "module" | "exports") => ({
+    message: `This file is CommonJS because '${name}' was used`,
+    at: null,
+  });
+  const commonJSRemedy = (specifier: string) => ({
+    message: `CommonJS modules are loaded synchronously and cannot wait for a top-level await. Use "export" in place of "module.exports" and "exports", or call import("${specifier}") in an async function`,
+    at: null,
+  });
   // `file:line:column` of a log or of a note
   const logPosition = (position: { file: string; line: number; column: number } | null) =>
     position && `${basename(position.file)}:${position.line}:${position.column}`;
@@ -1009,14 +1012,15 @@ describe("bundler", () => {
       at: logPosition(log.position),
       notes: log.notes.map((note: any) => ({ message: note.message, at: logPosition(note.position) })),
     }));
-  // The error for an import of "tla.js" at `line:column` of `importer`
-  const importOfTLALog = (importer: string, at: string, tla = "tla.js") => ({
+  // The error for an import of "./tla.js" at `line:column` of `importer`, a file that uses `module`
+  const importOfTLALog = (importer: string, at: string, tla = "tla.js", because: "module" | "exports" = "module") => ({
     level: "error",
     message: importOfTLAError(importer, tla),
     at: `${importer}:${at}`,
     notes: [
       { message: `The top-level await in ${tla} is here:`, at: `${tla}:1:1` },
-      { message: importOfTLAHint(tla), at: null },
+      commonJSBecause(because),
+      commonJSRemedy(`./${tla}`),
     ],
   });
 
@@ -1042,9 +1046,10 @@ describe("bundler", () => {
           at: "mixed.js:1:21",
           notes: [
             { message: "The top-level await in tla.js is here:", at: "tla.js:1:11" },
+            { message: "This file is CommonJS because 'module' was used", at: null },
             {
               message:
-                'CommonJS modules are loaded synchronously and cannot wait for a top-level await. Load "tla.js" with import() instead',
+                'CommonJS modules are loaded synchronously and cannot wait for a top-level await. Use "export" in place of "module.exports" and "exports", or call import("./tla.js") in an async function',
               at: null,
             },
           ],
@@ -1098,9 +1103,27 @@ describe("bundler", () => {
     },
   });
 
-  // `exports.t = t` alone is lifted to `export { t }`. A default import that
-  // is held as a value brings the wrapper back.
-  itBundled("cjs/tla_import_lifted_file_with_held_default_import", {
+  // Without `splitting` each entry point has its own copy of `c.js`. The error is logged once.
+  itBundled("cjs/tla_import_file_of_two_entry_points", {
+    files: {
+      "/a.js": logDefaultT,
+      "/b.js": logDefaultT,
+      "/c.js": importsTLAFile,
+      "/tla.js": tlaFile,
+    },
+    entryPoints: ["/a.js", "/b.js"],
+    outdir: "/out",
+    bundleErrors: {
+      "/c.js": [importOfTLAError("c.js", "tla.js")],
+    },
+    onAfterApiBundle(build) {
+      expect(logsOf(build)).toEqual([importOfTLALog("c.js", "1:19")]);
+    },
+  });
+
+  // `exports.t = t` alone is lifted to `export { t }`. A default import of the
+  // file brings the `__commonJS` closure back.
+  itBundled("cjs/tla_import_lifted_file_with_default_import", {
     files: {
       "/entry.js": logDefaultT,
       "/c.js": `import { t } from "./tla.js";\nexports.t = t;`,
@@ -1110,7 +1133,7 @@ describe("bundler", () => {
       "/c.js": [importOfTLAError("c.js", "tla.js")],
     },
     onAfterApiBundle(build) {
-      expect(logsOf(build)).toEqual([importOfTLALog("c.js", "1:19")]);
+      expect(logsOf(build)).toEqual([importOfTLALog("c.js", "1:19", "tla.js", "exports")]);
     },
   });
 
@@ -1172,7 +1195,8 @@ describe("bundler", () => {
             { message: "The file mid.js imports the file mid2.js here:", at: "mid.js:1:19" },
             { message: "The file mid2.js imports the file tla.js here:", at: "mid2.js:1:19" },
             { message: "The top-level await in tla.js is here:", at: "tla.js:1:1" },
-            { message: importOfTLAHint("mid.js"), at: null },
+            commonJSBecause("module"),
+            commonJSRemedy("./mid.js"),
           ],
         },
       ]);
@@ -1201,7 +1225,8 @@ describe("bundler", () => {
           notes: [
             { message: "The file mid.js imports the file tla.js here:", at: "mid.js:1:19" },
             { message: "The top-level await in tla.js is here:", at: "tla.js:1:1" },
-            { message: importOfTLAHint("mid.js"), at: null },
+            commonJSBecause("module"),
+            commonJSRemedy("./mid.js"),
           ],
         },
       ]);
@@ -1226,6 +1251,32 @@ describe("bundler", () => {
     },
   });
 
+  // One error for the one import that would wait. The others only start a file, or are not
+  // in the bundle: a builtin, a package that tree shaking removes, and `export *`.
+  itBundled("cjs/tla_import_beside_imports_that_do_not_wait", {
+    files: {
+      "/entry.js": `import c from "./c.js";\nconsole.log(c.t);`,
+      "/c.js": [
+        `import { sep } from "node:path";`,
+        `import { t as unused } from "pkg";`,
+        `export * from "./star.js";`,
+        `import { t } from "./tla.js";`,
+        `exports.t = t + sep;`,
+        `Object.keys(exports);`,
+      ].join("\n"),
+      "/star.js": `await 0;\nexport const s = 1;`,
+      "/tla.js": tlaFile,
+      ...shakeableTLAPackage,
+    },
+    target: "bun",
+    bundleErrors: {
+      "/c.js": [importOfTLAError("c.js", "tla.js")],
+    },
+    onAfterApiBundle(build) {
+      expect(logsOf(build)).toEqual([importOfTLALog("c.js", "4:19", "tla.js", "exports")]);
+    },
+  });
+
   // `Object.keys(exports)` keeps these two files CommonJS with their `export`:
   // the bundler drops the `export` and keeps the import of the file.
   itBundled("cjs/tla_import_export_from", {
@@ -1238,7 +1289,7 @@ describe("bundler", () => {
       "/c.js": [importOfTLAError("c.js", "tla.js")],
     },
     onAfterApiBundle(build) {
-      expect(logsOf(build)).toEqual([importOfTLALog("c.js", "1:19")]);
+      expect(logsOf(build)).toEqual([importOfTLALog("c.js", "1:19", "tla.js", "exports")]);
     },
   });
 
@@ -1252,7 +1303,7 @@ describe("bundler", () => {
       "/c.js": [importOfTLAError("c.js", "tla.js")],
     },
     onAfterApiBundle(build) {
-      expect(logsOf(build)).toEqual([importOfTLALog("c.js", "1:21")]);
+      expect(logsOf(build)).toEqual([importOfTLALog("c.js", "1:21", "tla.js", "exports")]);
     },
   });
 
@@ -1269,6 +1320,21 @@ describe("bundler", () => {
     },
   });
 
+  // TypeScript's `export =` is `module.exports =`.
+  itBundled("cjs/tla_import_typescript_export_assignment", {
+    files: {
+      "/entry.js": `import c from "./c.ts";\nconsole.log(c.t);`,
+      "/c.ts": `import { t } from "./tla.js";\nexport = { t };`,
+      "/tla.js": tlaFile,
+    },
+    bundleErrors: {
+      "/c.ts": [importOfTLAError("c.ts", "tla.js")],
+    },
+    onAfterApiBundle(build) {
+      expect(logsOf(build)).toEqual([importOfTLALog("c.ts", "1:19")]);
+    },
+  });
+
   // A direct eval can read `module` and `exports`: without an `export`, the
   // file is CommonJS for the bundler. node and `bun run` load it as an ES module.
   itBundled("cjs/tla_import_direct_eval", {
@@ -1281,7 +1347,22 @@ describe("bundler", () => {
       "/c.js": [importOfTLAError("c.js", "tla.js")],
     },
     onAfterApiBundle(build) {
-      expect(logsOf(build)).toEqual([importOfTLALog("c.js", "1:19")]);
+      expect(logsOf(build)).toEqual([
+        {
+          level: "error",
+          message: importOfTLAError("c.js", "tla.js"),
+          at: "c.js:1:19",
+          notes: [
+            { message: "The top-level await in tla.js is here:", at: "tla.js:1:1" },
+            { message: 'This file is CommonJS because it has a direct eval and no "export"', at: null },
+            {
+              message:
+                'CommonJS modules are loaded synchronously and cannot wait for a top-level await. Add an "export" to this file, or call import("./tla.js") in an async function',
+              at: null,
+            },
+          ],
+        },
+      ]);
     },
   });
 
@@ -1350,25 +1431,13 @@ describe("bundler", () => {
     },
   });
 
-  // The next tests build: no `await` is inside a `__commonJS` wrapper.
+  // The next tests build: no `await` is inside a `__commonJS` closure.
 
   // Every importer reads `exports.t` by name: the file stays lifted to an ES module.
   itBundled("cjs/tla_import_lifted_exports_file", {
     files: {
       "/entry.js": `import { t } from "./c.js";\nconsole.log(t);`,
       "/c.js": `import { t } from "./tla.js";\nexports.t = t;`,
-      "/tla.js": tlaFile,
-    },
-    run: {
-      stdout: "1",
-    },
-  });
-
-  // `export *` without an alias calls the wrapper of "tla.js" and does not wait for it.
-  itBundled("cjs/tla_import_export_star", {
-    files: {
-      "/entry.js": `import c from "./c.js";\nconsole.log(c.a);`,
-      "/c.js": `export * from "./tla.js";\nexports.a = 1;\nObject.keys(exports);`,
       "/tla.js": tlaFile,
     },
     run: {
@@ -1405,110 +1474,10 @@ describe("bundler", () => {
     },
   });
 
-  // A file's own top-level await
-
-  // `Object.keys(exports)` keeps the file CommonJS.
-  itBundled("cjs/tla_own_await_in_commonjs_file", {
-    files: {
-      "/entry.js": `import c from "./c.js";\nconsole.log(c.a);`,
-      "/c.js": `exports.a = 1;\nObject.keys(exports);\nawait 0;`,
-    },
-    bundleErrors: {
-      "/c.js": ['This top-level await is not allowed because "c.js" is bundled as CommonJS'],
-    },
-    onAfterApiBundle(build) {
-      expect(build.success).toBe(false);
-      expect(logsOf(build)).toEqual([
-        {
-          level: "error",
-          message: 'This top-level await is not allowed because "c.js" is bundled as CommonJS',
-          at: "c.js:3:1",
-          notes: [
-            {
-              message:
-                'Move the await into an async function, or use "export" instead of "module.exports" and "exports"',
-              at: null,
-            },
-          ],
-        },
-      ]);
-    },
-  });
-
-  itBundled("cjs/tla_own_for_await_in_commonjs_file", {
-    files: {
-      "/entry.js": `import c from "./c.js";\nconsole.log(c.a, c.b);`,
-      "/c.js": `exports.a = 1;\nObject.keys(exports);\nfor await (const x of [1]) exports.b = x;`,
-    },
-    bundleErrors: {
-      "/c.js": [ownAwaitError("c.js")],
-    },
-  });
-
-  // The file is lifted to an ES module. A default import that is held as a
-  // value, or an `import()` without `splitting`, brings the wrapper back.
-  const liftedFileWithOwnAwait = `exports.t = await Promise.resolve(1);`;
-  itBundled("cjs/tla_own_await_in_lifted_file_with_held_default_import", {
-    files: {
-      "/entry.js": logDefaultT,
-      "/c.js": liftedFileWithOwnAwait,
-    },
-    bundleErrors: {
-      "/c.js": [ownAwaitError("c.js")],
-    },
-  });
-
-  itBundled("cjs/tla_own_await_in_lifted_file_loaded_with_import_call", {
-    files: {
-      "/entry.js": `const c = await import("./c.js");\nconsole.log(c.default.t);`,
-      "/c.js": liftedFileWithOwnAwait,
-    },
-    bundleErrors: {
-      "/c.js": [ownAwaitError("c.js")],
-    },
-  });
-
-  // The linker reads the parser's record of the keyword: it does not know
-  // that this `await` is not printed.
-  itBundled("cjs/tla_own_await_in_dead_code_of_commonjs_file", {
-    files: {
-      "/entry.js": `import c from "./c.js";\nconsole.log(c.a);`,
-      "/c.js": `exports.a = 1;\nObject.keys(exports);\nif (false) { await 0; }`,
-    },
-    bundleErrors: {
-      "/c.js": [ownAwaitError("c.js")],
-    },
-  });
-
-  // The file stays an ES module: every importer reads `exports.t` by name, or
-  // the `import()` loads a chunk.
-  itBundled("cjs/tla_own_await_in_lifted_file", {
-    files: {
-      "/entry.js": `import { t } from "./c.js";\nconsole.log(t);`,
-      "/c.js": liftedFileWithOwnAwait,
-    },
-    run: {
-      stdout: "1",
-    },
-  });
-
-  itBundled("cjs/tla_own_await_in_lifted_file_splitting", {
-    files: {
-      "/entry.js": `const c = await import("./c.js");\nconsole.log(c.default.t, c.t);`,
-      "/c.js": liftedFileWithOwnAwait,
-    },
-    splitting: true,
-    outdir: "/out",
-    run: {
-      file: "/out/entry.js",
-      stdout: "1 1",
-    },
-  });
-
-  // An `__esm` wrapper that is not async
+  // An `__esm` closure that is not async
   //
   // On this import cycle the linker does not mark `s.js` as a file that waits
-  // for another one, so the wrapper of `s.js` is a plain arrow function. The
+  // for another one, so the closure of `s.js` is a plain arrow function. The
   // `await init_q()` for its import would not parse there.
   itBundled("cjs/tla_import_in_sync_esm_wrapper_on_import_cycle", {
     files: {
@@ -1521,7 +1490,7 @@ describe("bundler", () => {
     },
     bundleErrors: {
       "/s.js": [
-        'This import is not supported because "s.js" is in an import cycle with "q.js" and the transitive dependency "t.js" contains a top-level await',
+        'This import cannot be bundled because "s.js" is on an import cycle with "q.js" and the transitive dependency "t.js" contains a top-level await',
       ],
     },
     onAfterApiBundle(build) {
@@ -1529,19 +1498,42 @@ describe("bundler", () => {
         {
           level: "error",
           message:
-            'This import is not supported because "s.js" is in an import cycle with "q.js" and the transitive dependency "t.js" contains a top-level await',
+            'This import cannot be bundled because "s.js" is on an import cycle with "q.js" and the transitive dependency "t.js" contains a top-level await',
           at: "s.js:1:19",
           notes: [
             { message: "The file q.js imports the file r.js here:", at: "q.js:2:19" },
             { message: "The file r.js imports the file p.js here:", at: "r.js:1:19" },
             { message: "The file p.js imports the file t.js here:", at: "p.js:2:19" },
             { message: "The top-level await in t.js is here:", at: "t.js:2:18" },
-            { message: 'Remove the import cycle between "s.js" and "q.js", or load "q.js" with import()', at: null },
+            {
+              message: 'This is a limit of the bundler. To avoid it, call import("./q.js") in an async function',
+              at: null,
+            },
           ],
         },
       ]);
     },
   });
+
+  // `import()` of a CommonJS file is a promise of its namespace, also when the
+  // linker marks the file as one that waits: for an import that is not in the
+  // bundle, and for `export *`, which only starts the other file.
+  for (const [name, commonJSFile] of [
+    ["unused_import", `import { t } from "pkg";\nexports.own = "c";\nObject.keys(exports);`],
+    ["export_star", `export * from "./tla.js";\nexports.own = "c";\nObject.keys(exports);`],
+  ]) {
+    itBundled(`cjs/tla_import_call_of_commonjs_file_with_${name}`, {
+      files: {
+        "/entry.js": `const loading = import("./c.js");\nconsole.log(typeof loading.then);\nconst c = await loading;\nconsole.log(c.own, c.default.own);`,
+        "/c.js": commonJSFile,
+        "/tla.js": tlaFile,
+        ...shakeableTLAPackage,
+      },
+      run: {
+        stdout: "function\nc c",
+      },
+    });
+  }
 
   // ============================================================================
   // isNodeMode follows the importer's module type: the file extension first,

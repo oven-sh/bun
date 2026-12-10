@@ -23,6 +23,8 @@ pub(crate) mod s3_client;
 pub(crate) mod s3_file;
 #[path = "webcore/S3Stat.rs"]
 pub(crate) mod s3_stat;
+#[path = "webcore/serializable.rs"]
+mod serializable;
 #[path = "webcore/TextEncoder.rs"]
 pub(crate) mod text_encoder;
 #[path = "webcore/TextEncoderStreamEncoder.rs"]
@@ -252,6 +254,9 @@ pub(crate) use text_decoder::TextDecoder;
 #[path = "webcore/URLPattern.rs"]
 pub(crate) mod url_pattern;
 pub(crate) use url_pattern::URLPattern;
+#[path = "webcore/WebSocket.rs"]
+pub(crate) mod websocket;
+pub(crate) use websocket::{WebSocket, WebSocketRef};
 
 #[path = "webcore/fetch.rs"]
 pub(crate) mod fetch;

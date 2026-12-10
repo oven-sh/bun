@@ -308,6 +308,9 @@ impl<'p> Checker<'p, '_> {
         let ExprKind::Index { obj, index, .. } = self.hir(file).checked_kind(e) else {
             return;
         };
+        if self.may_have_symbol_index_signature(object, key) {
+            return;
+        }
         let at_access = self.span_of_expr(file, e);
         let at_index = self.span_of_parenthesized_expr(file, index);
         let is_target = self.is_assignment_target(file, e);
@@ -511,7 +514,9 @@ impl<'p> Checker<'p, '_> {
         let Some(symbol) = self.symbol_of_identifier(file, index, name) else {
             return false;
         };
-        if !self.files().flags(symbol).intersects(SymFlags::VARIABLE) {
+        if !self.files().flags(symbol).intersects(SymFlags::VARIABLE)
+            || !self.may_be_in_for_in_statement(file, index)
+        {
             return false;
         }
         let (mut child, mut node) = (hir.child(index), hir.parent(hir.child(index)));
@@ -529,6 +534,25 @@ impl<'p> Checker<'p, '_> {
             (child, node) = (node, hir.parent(node));
         }
         false
+    }
+
+    /// Reads the binder's tables, so that a file doesn't allocate `File::parents` for an ordinary `a[i]`.
+    fn may_be_in_for_in_statement(&self, file: FileId, e: ExprId) -> bool {
+        let (hir, bound) = (self.hir(file), self.bound(file));
+        let mut node = Parent::Expr(e);
+        loop {
+            node = match self.parent_of_node(file, node) {
+                // The tables leave out the statements around an import's attributes and an invalid heritage clause.
+                Parent::File => {
+                    return !matches!(node, Parent::Stmt(_)) || bound.is_unchecked(e.idx());
+                }
+                Parent::None => return true,
+                Parent::Stmt(s) if s.is_some() && matches!(hir[s].kind, StmtKind::ForIn { .. }) => {
+                    return true;
+                }
+                parent => parent,
+            };
+        }
     }
 
     /// `getForInVariableSymbol`
@@ -746,7 +770,8 @@ impl<'p> Checker<'p, '_> {
         member: MemberId,
         name: Atom,
     ) -> Option<(FileId, u32)> {
-        let (hir, bound) = (self.hir(file), self.bound(file));
+        let trees = self.trees_of_any_file(file);
+        let (hir, bound) = (&trees.hir, &trees.bound);
         let type_params = match bound.member_owner[member.idx()] {
             MemberOwner::Class(c) => hir[c].type_params,
             MemberOwner::Interface(i) => hir[i].type_params,
@@ -1200,6 +1225,10 @@ impl<'p> Checker<'p, '_> {
     ) -> Option<(ClassId, MemberId)> {
         let hir = self.hir(file);
         let &class = self.bound(file).private_class.get(&e)?;
+        const FEW_MEMBERS: usize = 32;
+        if hir[class].members.len() > FEW_MEMBERS {
+            return Some((class, self.private_member(file, class, name)?));
+        }
         let declared = |is_static: bool| {
             hir[class].members.iter().find(|&m| {
                 hir[m].key == PropKey::Private(name)
@@ -1207,6 +1236,26 @@ impl<'p> Checker<'p, '_> {
             })
         };
         Some((class, declared(false).or_else(|| declared(true))?))
+    }
+
+    /// The member of `class` that `this.#name` refers to.
+    fn private_member(&self, file: FileId, class: ClassId, name: Atom) -> Option<MemberId> {
+        let mut known = self.private_members.borrow_mut();
+        if known.0 != Some((file, class)) {
+            let hir = self.hir(file);
+            known.0 = Some((file, class));
+            known.1.clear();
+            for is_static in [true, false] {
+                for m in hir[class].members.iter().rev() {
+                    if let PropKey::Private(name) = hir[m].key
+                        && hir[m].flags.contains(Flags::STATIC) == is_static
+                    {
+                        known.1.insert(name, m);
+                    }
+                }
+            }
+        }
+        known.1.get(&name).copied()
     }
 
     /// The class that declares the first property of `ty` whose private name has the same source text as `name`.

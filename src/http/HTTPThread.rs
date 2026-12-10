@@ -1,3 +1,4 @@
+use bun_sort::SortByNumber;
 use core::ptr::NonNull;
 use std::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
 use std::time::Instant;
@@ -546,7 +547,9 @@ impl HttpThread {
                 {
                     https_context_mut(ctx).close_idle_sockets(pool_id);
                 }
-                h3::ClientContext::close_idle_sessions(pool_id);
+                if !crate::is_h3_removed() {
+                    h3::ClientContext::close_idle_sessions(pool_id);
+                }
             }
         }
     }
@@ -554,7 +557,7 @@ impl HttpThread {
     /// One resume per request. A resume can queue the next one, which waits for the next turn.
     fn drain_queued_receive_resumes(&mut self) {
         let mut queued = core::mem::take(&mut *INBOX.receive_resumes.lock());
-        queued.sort_unstable();
+        queued.sort_numbers();
         queued.dedup();
         for id in queued {
             if let Some(carrier) = self.carrier_of(id) {
@@ -588,7 +591,9 @@ impl HttpThread {
         // no-op and the request is never transmitted after a same-tick abort.
         self.drain_queued_cert_check_resumes();
         self.drain_queued_pool_closes();
-        h3::PendingConnect::drain_resolved();
+        if !crate::is_h3_removed() {
+            h3::PendingConnect::drain_resolved();
+        }
 
         let mut count: usize = 0;
         let mut active = ACTIVE_REQUESTS_COUNT.load(Ordering::Relaxed);

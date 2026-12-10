@@ -12,16 +12,6 @@ export const membersChangingNothing: Readonly<Record<string, Members>> = {
     getters: {},
     accessors: {},
   },
-  "%DebugHTTPSServer%": {
-    methods: {},
-    getters: {},
-    accessors: {},
-  },
-  "%DebugHTTPServer%": {
-    methods: {},
-    getters: {},
-    accessors: {},
-  },
   "%HTTPSServer%": {
     methods: {},
     getters: {},
@@ -124,13 +114,6 @@ export const bindingsChangingNothing: Readonly<Record<string, Binding>> = {
     functions: 4,
     sets: 1040,
     returned: 786,
-    taken: [0, 1],
-    refused: [],
-  },
-  "native:NewCppFunction:JSEventTargetNode.cpp:jsFunctionNodeEventsGetEventListeners": {
-    functions: 1,
-    sets: 252,
-    returned: 4,
     taken: [0, 1],
     refused: [],
   },

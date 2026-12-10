@@ -48,6 +48,7 @@ use bun_sema::program::{CodeAnswer, CodeView, ComputedTargets, FileId, Files, Sy
 use bun_sema::resolve::{CodeImportKind, parent_directory};
 use bun_sema::util::{FxHashMap, FxHashSet, SharedSort};
 use bun_sema_driver::host::{from_argument, from_native, to_native};
+use bun_sort::SortByNumber;
 
 fn finish_modules(graph: &mut ModuleGraph, reached: &ReachedModules, left_out_files: &[FileId]) {
     for &module in &reached.looked_at {
@@ -426,7 +427,7 @@ impl NamedFiles {
         provider: &dyn SourceProvider,
         mut noted: FxHashSet<Vec<u8>>,
     ) {
-        self.found.sort_unstable();
+        self.found.shared_sort();
         for of_operand in self.found.chunk_by(|a, b| (a.0, a.1) == (b.0, b.1)) {
             let (file, operand, _) = of_operand[0];
             let embedded = of_operand.iter().map(|it| &it.2);
@@ -471,7 +472,7 @@ fn find_folders_entered(
             }
         }
     }
-    entered.sort_unstable();
+    entered.shared_sort();
     entered.dedup();
     entered
 }
@@ -705,6 +706,7 @@ fn names_paths(analysis: &FileAnalysis<'_>) -> bool {
         || !analysis.patterns_ruled_out.is_empty()
         || !analysis.reads_below_working_folder.is_empty()
         || !analysis.named_paths.is_empty()
+        || !analysis.kept_paths.is_empty()
 }
 
 fn warn_about_unembedded_reads(
@@ -943,8 +945,79 @@ fn warn_about_unembedded_reads(
             }
         }
     }
+    warn_about_kept_paths(
+        diagnostics,
+        view,
+        graph,
+        left_out,
+        project_root,
+        provider,
+        &files_that_name_paths,
+        &folders_entered,
+    );
     if lists_files {
         named_files.describe(diagnostics, view, project_root, provider, noted);
+    }
+}
+
+/// Files that the project names for later, where some function of the program reads a path that isn't known:
+/// `const file = path.join(import.meta.dirname, "a.txt"); read(isShort ? file : other)`.
+#[allow(clippy::too_many_arguments)] // what its caller has
+fn warn_about_kept_paths(
+    diagnostics: &mut Diagnostics,
+    view: ProgramView<'_, '_>,
+    graph: &ModuleGraph,
+    left_out: &LeftOutCode,
+    project_root: &[u8],
+    provider: &dyn SourceProvider,
+    files_that_name_paths: &[FileId],
+    folders_entered: &[Vec<u8>],
+) {
+    let files = view.files();
+    let mut kept: Vec<(FileId, ExprId, Vec<u8>)> = Vec::new();
+    for &file in files_that_name_paths {
+        let analysis = files.analysis(file);
+        let module = files.module(file).file_name();
+        for &(operand, path) in analysis.kept_paths {
+            let path = from_argument(parent_directory(module), files.atoms.bytes(path));
+            if files.by_path.get(&path).is_none()
+                && provider.is_own_module_of_project(to_native(module))
+                && provider.is_embeddable_only_by_asset(to_native(module), to_native(&path))
+                && !is_in_left_out_code(files, left_out, file, operand)
+            {
+                kept.push((file, operand, path));
+            }
+        }
+    }
+    let reads_unknown_path = |file: FileId| {
+        let analysis = files.analysis(file);
+        !analysis.unknown_path_reads.is_empty() || !analysis.reading_functions.is_empty()
+    };
+    if kept.is_empty()
+        || !files
+            .compiled_files()
+            .iter()
+            .any(|&it| reads_unknown_path(it))
+    {
+        return;
+    }
+    let mut known: FxHashSet<Vec<u8>> = collect_paths_created(files).into_iter().collect();
+    for &file in files_that_name_paths {
+        let reads = list_file_reads(files, graph, folders_entered, file);
+        known.extend(reads.into_iter().map(|it| it.path));
+        let folder = parent_directory(files.module(file).file_name());
+        let passed = files.analysis(file).named_paths.iter();
+        let passed = passed.filter(|it| it.is_needed_on_disk || it.is_passed_to_package);
+        known.extend(passed.map(|it| from_argument(folder, files.atoms.bytes(it.path))));
+    }
+    for (file, operand, path) in kept {
+        if !known.insert(path.clone()) {
+            continue;
+        }
+        let span = Span::of_node(files.hir(file), file, NodeData::Expr(operand));
+        let name = compute_display_path(project_root, to_native(&path));
+        let warning = Diagnostic::new(Code::NamedPathNotEmbedded, Some(span), &[&name]);
+        diagnostics.add(Some(view), warning);
     }
 }
 
@@ -1198,7 +1271,7 @@ fn find_excluded_named_paths(
         }
     }
     for of_call in paths_of_calls.values_mut() {
-        of_call.sort_unstable();
+        of_call.shared_sort();
     }
     let read_paths = |is_asked: fn(&FileRead) -> bool| -> FxHashSet<&[u8]> {
         let asked = reads.iter().filter(|it| is_asked(it));
@@ -1519,7 +1592,7 @@ impl Build<'_> {
             named_by_load_sites.binary_search(page).is_ok()
                 || entry_points.any(|entry_point| entry_point.file == *page)
         });
-        pages.sort_unstable();
+        pages.sort_numbers();
         let path_of = |&page: &FileId| {
             let source = parsed_source(files, page);
             match source.and_then(|source| source.plugin_module.as_ref()) {
@@ -1547,7 +1620,7 @@ impl Build<'_> {
                 loaded.messages.say(&said);
                 let refused = &mut self.refused_guessed_files;
                 refused.extend(guessed.into_iter().map(|page| (page, sentence.clone())));
-                refused.sort_unstable();
+                refused.shared_sort();
             }
             said = said_of_sure;
         }
@@ -1683,7 +1756,7 @@ impl Build<'_> {
                     .take(written_entry_point_count)
                     .filter(|_| self.runner_starts_entry_points())
                     .collect();
-                files_started_by_runner.sort_unstable();
+                files_started_by_runner.sort_numbers();
                 let workers = view.files().entry_points().iter().copied();
                 let workers = workers
                     .skip(written_entry_point_count)
@@ -1695,7 +1768,7 @@ impl Build<'_> {
                     .take(written_entry_point_count)
                     .chain(workers)
                     .collect();
-                files_with_kept_imports.sort_unstable();
+                files_with_kept_imports.sort_numbers();
                 let found = view.files().entry_points().get(written_entry_point_count..);
                 let found = found
                     .unwrap_or_default()
@@ -1708,7 +1781,7 @@ impl Build<'_> {
                     })
                     .collect();
                 starts_of_workers
-                    .sort_unstable_by_key(|&(file, at, entry_point)| (file, at.0, entry_point));
+                    .sort_by_number(|&(file, at, entry_point)| (file, at.0, entry_point));
                 // What the build compiles only because a Worker may start it is no root of the program's own.
                 let host = loaded.project(project).host;
                 let found_entry_points = view.files().entry_points().iter().copied();
@@ -1739,6 +1812,9 @@ impl Build<'_> {
                     admits_inspector: self.options.aot.admits_inspector,
                     isolates_code_from_disk: self.options.aot.isolates_code_from_disk,
                     mocks_any_module: contents.mocks_any_module || contents.stores_loader_functions,
+                    calls_pass_namespaces: self.options.load.runs_tests
+                        || self.options.aot.runs_in_place
+                        || contents.mocks_any_module,
                     makes_executable: !self.options.load.runs_tests
                         && !self.options.aot.runs_in_place,
                     files_started_by_runner: &files_started_by_runner,
@@ -1790,6 +1866,9 @@ impl Build<'_> {
                 finish_modules(&mut graph, &reached, &left_out.files);
                 if reached.stores_loader_function {
                     graph.set_computed_names_ask_loader_functions();
+                }
+                if let Some(functions) = &reached.functions_given_namespaces {
+                    graph.set_functions_given_namespaces(functions.clone());
                 }
                 steps.end_with(|| format!("{project_name}: finish modules"));
                 if !self.options.load.runs_tests {

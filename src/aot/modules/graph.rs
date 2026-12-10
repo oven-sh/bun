@@ -30,6 +30,7 @@ use bun_sema::import_sites::{ImportSiteKind, JsxImport};
 use bun_sema::program::{FileId, Sym};
 use bun_sema::resolve::ExternalKind;
 use bun_sema::util::{FxHashMap, FxHashSet, SharedSort};
+use bun_sort::SortByNumber;
 use core::ops::Range;
 use std::sync::OnceLock;
 
@@ -107,6 +108,7 @@ pub(super) struct FileRow {
     pub destructured_holders: Vec<(ExprId, (SymbolId, ModuleRef))>,
     pub patterns_of_import_calls: Vec<(PatId, ModuleRef)>,
     pub members_of_import_calls: Vec<ExprId>,
+    pub owners_behind_import_calls: Vec<(FileId, FileId)>,
     pub holders: Vec<Holder>,
     pub holders_by_call: OnceLock<Vec<u32>>,
     pub answer_members: Vec<(ExprId, AnswerMember)>,
@@ -122,8 +124,16 @@ pub(super) struct FileRow {
     pub named_by_stars: Vec<FileId>,
     pub names_from_stars: Vec<Atom>,
     pub names_of_unlisted_stars: Vec<(Atom, FileId)>,
+    pub names_of_dynamic_stars: OnceLock<Vec<(Atom, FileId)>>,
+    pub requests_by_target: OnceLock<Vec<(FileId, u32)>>,
     pub name_stars: Vec<(Atom, FileId)>,
     pub reaches_mock: bool,
+}
+
+fn find_all(entries: &[(Atom, FileId)], name: Atom) -> &[(Atom, FileId)] {
+    let start = entries.partition_point(|it| it.0.0 < name.0);
+    let end = entries.partition_point(|it| it.0.0 <= name.0);
+    &entries[start..end]
 }
 
 pub(super) fn find<K: Copy + Ord, V: Copy>(entries: &[(K, V)], key: K) -> Option<V> {
@@ -240,6 +250,27 @@ impl ModuleGraph {
 
     pub fn requests(&self, file: FileId) -> &[ModuleRequest] {
         &self.row(file).requests
+    }
+
+    /// The places in `requests` of those whose target is the file `target` or its facade.
+    pub fn request_places(&self, importer: FileId, target: FileId) -> impl Iterator<Item = u32> {
+        let row = self.row(importer);
+        let by_target = row.requests_by_target.get_or_init(|| {
+            let requests = (0..).zip(&row.requests);
+            let mut by_target: Vec<(FileId, u32)> = requests
+                .filter_map(|(index, request)| match request.target {
+                    ModuleRef::File(target) | ModuleRef::Facade(target) => Some((target, index)),
+                    _ => None,
+                })
+                .collect();
+            by_target.shared_sort_unstable_by_key(|&entry| entry);
+            by_target
+        });
+        let start = by_target.partition_point(|entry| entry.0 < target);
+        let found = by_target[start..]
+            .iter()
+            .take_while(move |entry| entry.0 == target);
+        found.map(|entry| entry.1)
     }
 
     /// The loader binds some statements of test files at run time: those are no requests.
@@ -764,10 +795,29 @@ impl ModuleGraph {
     }
 
     pub fn unlisted_stars_that_bring(&self, file: FileId, name: Atom) -> &[(Atom, FileId)] {
-        let names = &self.row(file).names_of_unlisted_stars;
-        let start = names.partition_point(|it| it.0.0 < name.0);
-        let end = names.partition_point(|it| it.0.0 <= name.0);
-        &names[start..end]
+        find_all(&self.row(file).names_of_unlisted_stars, name)
+    }
+
+    /// The files that a run searches for `name` because `file` has `export *` of them, and that list it. Which names such a
+    /// file has is only known at run time.
+    pub fn dynamic_stars_that_list(&self, file: FileId, name: Atom) -> &[(Atom, FileId)] {
+        let row = self.row(file);
+        let names = (row.names_of_dynamic_stars).get_or_init(|| {
+            let mut names = Vec::new();
+            for request in &row.requests {
+                if let ModuleRef::File(star) = request.target
+                    && request.is_dynamic_star_export
+                    && self.has_dynamic_names(star)
+                    && self.row(star).interop.has_export_table()
+                {
+                    let exports = self.row(star).exports.iter();
+                    names.extend(exports.map(|export| (export.name, star)));
+                }
+            }
+            names.shared_sort_unstable_by_key(|&(name, star): &(Atom, FileId)| (name.0, star));
+            names
+        });
+        find_all(names, name)
     }
 
     pub fn names_from_stars(&self, file: FileId) -> &[Atom] {
@@ -917,7 +967,7 @@ impl ModuleGraph {
             _ => None,
         });
         let mut files: Vec<FileId> = files.collect();
-        files.sort_unstable();
+        files.sort_numbers();
         files.dedup();
         files
     }
@@ -990,7 +1040,7 @@ impl ModuleGraph {
         let external_kinds = &mut self.external_kinds;
         external_kinds.shared_sort_unstable_by_key(|entry| external_key(entry.0));
         debug_assert!(external_kinds.is_sorted_by(|a, b| external_key(a.0) < external_key(b.0)));
-        self.mocked_library_modules.sort_unstable();
+        self.mocked_library_modules.sort_numbers();
         self.mocked_library_modules.dedup();
         self.module_forms = self.list_module_forms();
         self.settle_holders();
@@ -1007,7 +1057,7 @@ impl ModuleGraph {
             is_kind(file, ModuleKind::CommonJs) && is_kind(form, ModuleKind::SourceText)
         });
         let mut forms: Vec<FileId> = forms.map(|it| it.1).collect();
-        forms.sort_unstable();
+        forms.sort_numbers();
         forms.dedup();
         forms.into_boxed_slice()
     }
@@ -1030,7 +1080,7 @@ impl ModuleGraph {
         })
     }
 
-    fn find_row(&self, file: FileId) -> Option<&FileRow> {
+    pub(super) fn find_row(&self, file: FileId) -> Option<&FileRow> {
         let index = self.row_by_file.get(file.idx()).copied().flatten()?;
         Some(&self.rows[index as usize])
     }

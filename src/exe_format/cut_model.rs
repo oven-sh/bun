@@ -75,6 +75,24 @@ impl CutModel {
         }
     }
 
+    /// Leaves that many slots free.
+    pub(crate) fn keep_slots(mut self, count: usize) -> CutModel {
+        let CutCapacity::Cuts(max_cuts) = self.capacity else {
+            return self;
+        };
+        if count == 0 {
+            return self;
+        }
+        self.capacity = match &mut self.slot_costs {
+            Some(costs) => {
+                costs.free_slots = costs.free_slots.saturating_sub(count);
+                CutCapacity::Cuts(costs.free_slots / costs.slots_for_a_cut)
+            }
+            None => CutCapacity::from_free_slots(max_cuts.saturating_sub(count)),
+        };
+        self
+    }
+
     pub fn max_cuts(&self) -> usize {
         match self.capacity {
             CutCapacity::Cuts(count) => count,

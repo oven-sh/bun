@@ -1,5 +1,6 @@
 use crate::mal_prelude::*;
 use bun_collections::{VecExt, index_sort};
+use bun_sort::SortByNumber;
 use core::cmp::Ordering;
 
 use crate::bundled_ast::Flags as AstFlags;
@@ -174,7 +175,7 @@ pub(crate) fn rename_symbols_in_chunk<'a>(
                 }
             }
 
-            top_level_symbols.sort_unstable_by(StableSymbolCount::less_than);
+            top_level_symbols.sort_by_number(StableSymbolCount::order);
             top_level_symbols_all.extend_from_slice(&top_level_symbols);
         }
 

@@ -1,4 +1,5 @@
-use core::cmp::Ordering;
+use bun_sort::SortByNumber;
+use core::cmp::Reverse;
 
 use bun_alloc::Arena as Bump;
 
@@ -429,7 +430,7 @@ impl MinifyRenamer {
                         count: slot.count,
                     }),
             );
-            sorted.sort_unstable_by(|a, b| SlotAndCount::less_than(*a, *b));
+            sorted.sort_by_number(|it| (Reverse(it.count), it.slot));
 
             let mut next_name: isize = 0;
 
@@ -486,21 +487,13 @@ pub struct StableSymbolCount {
 pub(crate) type StableSymbolCountArray = Vec<StableSymbolCount>;
 
 impl StableSymbolCount {
-    pub fn less_than(i: &StableSymbolCount, j: &StableSymbolCount) -> Ordering {
-        if i.count > j.count {
-            return Ordering::Less;
-        }
-        if i.count < j.count {
-            return Ordering::Greater;
-        }
-        if i.stable_source_index < j.stable_source_index {
-            return Ordering::Less;
-        }
-        if i.stable_source_index > j.stable_source_index {
-            return Ordering::Greater;
-        }
-
-        i.ref_.inner_index().cmp(&j.ref_.inner_index())
+    /// What is used the most comes first.
+    pub fn order(&self) -> (Reverse<u32>, u32, u32) {
+        (
+            Reverse(self.count),
+            self.stable_source_index,
+            self.ref_.inner_index(),
+        )
     }
 }
 
@@ -509,13 +502,6 @@ impl StableSymbolCount {
 struct SlotAndCount {
     slot: u32,
     count: u32,
-}
-
-impl SlotAndCount {
-    fn less_than(a: SlotAndCount, b: SlotAndCount) -> Ordering {
-        // Sort by descending count, then ascending slot.
-        b.count.cmp(&a.count).then_with(|| a.slot.cmp(&b.slot))
-    }
 }
 
 /// The linker's one name for each binding that crosses chunks.
@@ -1188,7 +1174,7 @@ impl<'r> NestedRenamer<'r> {
             value_ref.ref_.inner_index()
         }));
         debug_assert_eq!(sorted.len(), scope.members.count());
-        sorted.sort_unstable();
+        sorted.sort_numbers();
         for i in 0..sorted.len() {
             self.assign_name(Ref::new(
                 sorted[i],
@@ -1371,7 +1357,7 @@ impl ScopeUseIndex {
                 index.aliases.push((printed.to_raw_bits(), inner as u32));
             }
         }
-        index.aliases.sort_unstable();
+        index.aliases.sort_numbers();
 
         // Bucket the points by symbol (counting sort), then order each
         // symbol's scopes.
@@ -1392,7 +1378,7 @@ impl ScopeUseIndex {
             scope_indices[*slot as usize] = point.scope;
         }
         for symbol in 0..file_symbols.len() {
-            scope_indices[offsets[symbol] as usize..offsets[symbol + 1] as usize].sort_unstable();
+            scope_indices[offsets[symbol] as usize..offsets[symbol + 1] as usize].sort_numbers();
         }
         index.offsets = offsets;
         index.scope_indices = scope_indices;

@@ -1227,8 +1227,8 @@ impl FetchTasklet {
                 // would forward-depend on bun_runtime; reconstruct the trivial
                 // mapping at the call site (per AbortSignal.rs note).
                 let out = match reason {
-                    jsc::abort_signal::AbortReason::Common(r) => BodyValueError::AbortReason(r),
-                    jsc::abort_signal::AbortReason::Js(v) => {
+                    jsc::AbortReason::Common(r) => BodyValueError::AbortReason(r),
+                    jsc::AbortReason::Js(v) => {
                         BodyValueError::JSValue(StrongOptional::create(v, &self.global_this))
                     }
                 };
@@ -2145,7 +2145,9 @@ impl FetchTasklet {
         // signal's reason (https://fetch.spec.whatwg.org/#abort-fetch step 5).
         if self.is_waiting_request_stream_start.get() {
             self.is_waiting_request_stream_start.set(false);
-            if let Some(stream) = self.request_stream() {
+            if let Some(stream) = self.request_stream()
+                && self.global_this.bun_vm().script_allowed()
+            {
                 crate::dispatch::fold(stream.cancel_with_reason(&self.global_this, reason));
             }
         }

@@ -1522,7 +1522,10 @@ impl<'a> PackageInstaller<'a> {
                 Err(err) => {
                     if log_level != Options::LogLevel::Silent {
                         Output::err_generic(
-                            "failed to fill lifecycle scripts for <b>{}<r>: {}",
+                            bun_core::pretty_str!(
+                                stderr,
+                                "failed to fill lifecycle scripts for <b>{}<r>: {}"
+                            ),
                             (bstr::BStr::new(alias), err.name()),
                         );
                     }
@@ -1769,7 +1772,10 @@ impl<'a> PackageInstaller<'a> {
                     if log_level != Options::LogLevel::Silent {
                         Output::err(
                             "ENAMETOOLONG",
-                            "folder path for package <b>{}<r> is too long",
+                            bun_core::pretty_str!(
+                                stderr,
+                                "folder path for package <b>{}<r> is too long"
+                            ),
                             (bstr::BStr::new(pkg_name.slice(string_buf!())),),
                         );
                     }
@@ -1849,7 +1855,10 @@ impl<'a> PackageInstaller<'a> {
                         if log_level != Options::LogLevel::Silent {
                             Output::err(
                                 "ENAMETOOLONG",
-                                "link path for package <b>{}<r> is too long",
+                                bun_core::pretty_str!(
+                                    stderr,
+                                    "link path for package <b>{}<r> is too long"
+                                ),
                                 (bstr::BStr::new(pkg_name.slice(string_buf!())),),
                             );
                         }
@@ -2011,7 +2020,10 @@ impl<'a> PackageInstaller<'a> {
                     if log_level != Options::LogLevel::Silent {
                         Output::err(
                             err,
-                            "Failed to open node_modules folder for <r><red>{}<r> in {}",
+                            bun_core::pretty_str!(
+                                stderr,
+                                "Failed to open node_modules folder for <r><red>{}<r> in {}"
+                            ),
                             (
                                 bstr::BStr::new(pkg_name.slice(string_buf!())),
                                 bun_core::fmt::fmt_path(
@@ -2413,7 +2425,10 @@ impl<'a> PackageInstaller<'a> {
                                 Err(_) => {
                                     Output::err(
                                         "EACCES",
-                                        "Permission denied while installing <b>{}<r>",
+                                        bun_core::pretty_str!(
+                                            stderr,
+                                            "Permission denied while installing <b>{}<r>"
+                                        ),
                                         (name,),
                                     );
                                     Global::exit(1);
@@ -2445,13 +2460,16 @@ impl<'a> PackageInstaller<'a> {
 
                     Output::err(
                         "EACCES",
-                        "Permission denied while installing <b>{}<r>",
+                        bun_core::pretty_str!(
+                            stderr,
+                            "Permission denied while installing <b>{}<r>"
+                        ),
                         (name,),
                     );
                 } else {
                     Output::err(
                         cause.err,
-                        "failed {} for package <b>{}<r>",
+                        bun_core::pretty_str!(stderr, "failed {} for package <b>{}<r>"),
                         (bstr::BStr::new(cause.step.name()), name),
                     );
                 }

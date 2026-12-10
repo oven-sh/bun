@@ -7,6 +7,7 @@ import { locate } from "./report";
 import { children, HIDDEN, isClass, isFunction, type Fn, type Node, type Var } from "./scope";
 import { isHidden, type Snapshot } from "./snapshot";
 import type { Instr } from "./ssa";
+import { instanceOf, isNever, NUMBER } from "./types";
 
 /** The body of a function, or a statement or initializer of the top level. The function object itself stays static. */
 export interface Unit {
@@ -74,8 +75,24 @@ function unfaithful(plan: Plan): [Instr, string][] {
           .some(f => !isHidden(f.key) && (stored.has(f) || c.statics.some(o => snapshot.properties(o).has(f.key)))))
     );
   });
+  const iterators = ["Steps", "AsyncGenerator"].map(name => snapshot.prelude(name).prototype);
   const everywhere =
+    (/\bnew Worker\(|"(node:)?worker_threads"/.test(snapshot.source) && "starts a worker") ||
+    (/\btransfer: \[/.test(snapshot.source) && "transfers a buffer") ||
+    (/\bBun\.deep/.test(snapshot.source) && /\.#/.test(snapshot.source) && "compares objects with private fields") ||
+    (/"bun:test"/.test(snapshot.source) && "uses the test runner") ||
+    (exposes && /"(node:)?vm"/.test(snapshot.source) && "makes other realms") ||
     (isExtended && "adds to built-in objects") ||
+    (snapshot.standIns
+      .values()
+      .some(
+        o =>
+          o !== realm.console &&
+          Object.values(Object.getOwnPropertyDescriptors(o)).some(
+            d => snapshot.closures.get(d.value)?.fn.prelude === false,
+          ),
+      ) &&
+      "replaces a host API") ||
     (losesProperties && "adds to a date, a promise, a pattern or a buffer") ||
     // Static jobs do not carry the context that they were queued in.
     (/"(node:)?async_hooks"|"node:domain"/.test(snapshot.source) && "uses asynchronous context");
@@ -96,6 +113,7 @@ function unfaithful(plan: Plan): [Instr, string][] {
     if (evaluates && (exposes || added(realm)))
       out.push([i, "code from a string, in a program whose objects reach the engine"]);
     const callee = i.op === "call" || i.op === "new" ? `${inference.snapshot.paths.get(i.args[0].type.only)}` : "";
+    if (/(^|,)Worker$/.test(callee)) out.push([i, "a worker"]);
     if (exposes && OBSERVES_COLLECTION.test(callee)) out.push([i, "observing the collection of an object"]);
     if (/^ArrayBuffer,.*,transfer/.test(callee)) out.push([i, "transferring a buffer"]);
     if (
@@ -104,7 +122,59 @@ function unfaithful(plan: Plan): [Instr, string][] {
       i.type.cls.some(c => c.singleton && library.has(c.singleton))
     )
       out.push([i, "code in the engine that may change a built-in object"]);
-    if (/(^|,)Worker$/.test(callee)) out.push([i, "a worker"]);
+    if (
+      i.args.some(
+        a =>
+          fn.prelude &&
+          a.op === "param" &&
+          a.type.cls.some(
+            c =>
+              inference.inherits(c, realm.RegExp.prototype) &&
+              c.proto !== realm.RegExp.prototype &&
+              Reflect.ownKeys(c.proto).some(key => key === "exec" || typeof key === "symbol"),
+          ),
+      )
+    )
+      out.push([i, "a pattern with a protocol of its own"]);
+    const operand = i.args[0]?.type.cls ?? [];
+    if (
+      i.op === "get" &&
+      i.args[1].x === "compile" &&
+      operand.length &&
+      operand.every(c => inference.inherits(c, realm.RegExp.prototype))
+    )
+      out.push([i, "compiling a pattern again"]);
+    if (
+      !fn.prelude &&
+      i.op === "set" &&
+      operand.length &&
+      operand.every(c => c.fields.has(HIDDEN + "primitive") && classesIn("exposed").includes(c))
+    )
+      out.push([i, "adding to a wrapper object that reaches the engine"]);
+    if (
+      callee === "Reflect,value,defineProperty" &&
+      i.args[2]?.type.cls.every(c => c.kind === "array") &&
+      i.args[3]?.type.bits & NUMBER
+    )
+      out.push([i, "an array element with attributes"]);
+    if (
+      !fn.prelude &&
+      i.op === "get" &&
+      i.args[1].x === "constructor" &&
+      !operand.some(c => c.host) &&
+      operand.some(c => snapshot.isPrototypeForClosures(c.singleton))
+    )
+      out.push([i, "the prototype of a run-time function"]);
+    if (i.op === "freeze" && operand.length && operand.every(c => snapshot.builtins.has(c.singleton)))
+      out.push([i, "changing a built-in object at run time"]);
+    if (!fn.prelude && i.op === "get" && i.args[1].x === "prototype" && operand.some(c => c.code?.fn.node.generator))
+      out.push([i, "the prototype of a generator"]);
+    if (
+      !fn.prelude &&
+      i.type.cls.length &&
+      i.type.cls.every(c => c.singleton && iterators.some(p => c.singleton === p || inference.inherits(c, p)))
+    )
+      out.push([i, "the prototype of a built-in iterator"]);
     if (
       /^Reflect,value,(set|defineProperty|deleteProperty)$|__define[GS]etter__$/.test(callee) &&
       i.args[callee[0] === "R" ? 2 : 1]?.type.cls.some(c => c.shared)
@@ -140,6 +210,35 @@ function extract(snapshot: Snapshot, node: Node, running: Set<Fn>) {
     [...v.value.fn.free].every(isVisible) &&
     !v.value.fn.self?.refs.some((r: Var["refs"][0]) => !isCallee(r.node));
 
+  function isMadeInEngine(n: Node, top: Node, seen: Set<Var>): boolean {
+    const inner = (part: Node) => !!part && isMadeInEngine(part, top, seen);
+    if (
+      isFunction(n) ||
+      isClass(n) ||
+      /^((Object|Array)Expression|Literal)$/.test(n.type) ||
+      (n.callee && dotted(n.callee) === "Object.create")
+    )
+      return true;
+    if (n.type === "NewExpression") return n.callee.name === "Proxy" ? inner(n.arguments[0]) : inner(n.callee);
+    if (n.type === "MemberExpression") return n.property.name === "prototype" && inner(n.object);
+    const v: Var | undefined = n.v;
+    if (!v || seen.has(v)) return n.type === "Identifier";
+    seen.add(v);
+    if (snapshot.units.keys().some(u => isClass(u) && (u.id?.v === v || u.parent.id?.v === v))) return true;
+    if (v.scope === main.scope)
+      return !v.reassigned && snapshot.standIns.has(snapshot.global(v, snapshot.env).value as object);
+    if (!contains(top, v.scope.node) || v === top.fn?.self) return false;
+    if (v.kind === "this") return v.fn !== top.fn && !!(v.fn.node.id || v.fn.classNode || v.fn.node.parent.key);
+    const sources: Node[] = [];
+    const find = (d: Node) => {
+      if (d.id?.v === v || d.left?.v === v)
+        sources.push(d.type === "VariableDeclarator" ? d.init : d.operator === "=" ? d.right : d.id ? d : undefined);
+      children(d).forEach(find);
+    };
+    find(v.scope.node);
+    return v.kind !== "param" && sources.some(Boolean) && sources.filter(Boolean).every(inner);
+  }
+
   function print(n: Node, top: Node, self: string): string {
     const within = (test: (n: Node) => boolean) => {
       for (let p = n; p !== top.parent; p = p.parent) if (test(p)) return true;
@@ -162,18 +261,13 @@ function extract(snapshot: Snapshot, node: Node, running: Set<Fn>) {
       movable = false;
 
     // A wrapper cannot do these.
+    const method = n.callee?.property?.name;
     const reshaped =
       n.superClass ??
-      (/^(setPrototypeOf|seal|preventExtensions|definePropert|inherits)/.test(n.callee?.property?.name)
+      (/^(setPrototypeOf|definePropert|inherits)/.test(method) || (method === "construct" && n.arguments[2])
         ? n.arguments[0]
-        : n.left?.property?.name === "__proto__" && n.left);
-    const origin: Var | undefined = rootOf(reshaped)?.v;
-    if (
-      origin &&
-      (!contains(top, origin.scope.node) || (origin.fn === top.fn && /param|this/.test(origin.kind))) &&
-      !snapshot.units.keys().some(u => isClass(u) && (u.id?.v === origin || u.parent.id?.v === origin))
-    )
-      movable = false;
+        : n.left?.property?.name === "__proto__" && n.left.object);
+    if (reshaped && !isMadeInEngine(reshaped, top, new Set())) movable = false;
     const global: string =
       n.type === "Identifier" && !n.v && n.parent.property !== n && (n.parent.key !== n || n.parent.shorthand)
         ? n.name
@@ -192,6 +286,7 @@ function extract(snapshot: Snapshot, node: Node, running: Set<Fn>) {
       n.parent.parent.type === "AssignmentExpression"
     )
       aliasesBuiltin ||= snapshot.library.has(snapshot.global(n.v, snapshot.env).value);
+    if (n.regex && snapshot.realm.__mentions.lastMatch) movable = false;
     if (examinesStack(n)) movable = false;
 
     const v: Var | undefined = n.type === "Super" ? undefined : n.v;
@@ -202,7 +297,7 @@ function extract(snapshot: Snapshot, node: Node, running: Set<Fn>) {
       if (n.written) written.add(v);
       const index = variables.indexOf(v);
       return !v.reassigned
-        ? `(__v${index} ?? (__isDate((__found = __variable(${index}))) ? __found : (__v${index} = __found)))`
+        ? `(__v${index} ?? (__goesStale((__found = __variable(${index}))) ? __found : (__v${index} = __found)))`
         : isCallee(n)
           ? `(0, __outer.v${index})`
           : `__outer.v${index}`;
@@ -230,7 +325,11 @@ function extract(snapshot: Snapshot, node: Node, running: Set<Fn>) {
       text += source.slice(at, c.start) + (n === top && isFunction(n) && c === n.id ? c.name : inner(c));
       at = c.end;
     }
-    return text + source.slice(at, n.end);
+    text += source.slice(at, n.end);
+    // The variable that would name it may have become a property.
+    const name =
+      n !== top && (isFunction(n) || isClass(n)) && !n.id && /^Assignment/.test(n.parent.type) && n.parent.left.name;
+    return name ? `({ ${name}: ${text} }).${name}` : text;
   }
   let code = print(node, node, "__callee");
   const { parent } = node;
@@ -243,7 +342,7 @@ function extract(snapshot: Snapshot, node: Node, running: Set<Fn>) {
   const accessors = variables.flatMap((v, n) =>
     v.reassigned ? `get v${n}() { return __variable(${n}); }, set v${n}(value) { __variable(${n}, value); }` : [],
   );
-  const text = `(__variable, __callee, __invoke, __adapt) => {\nlet __found, __outer = { ${accessors} }${variables.map((_, n) => `, __v${n}`).join("")};\n${declarations}return ${code};\n}`;
+  const text = `(__variable, __callee, __invoke, __adapt, __goesStale) => {\nlet __found, __outer = { ${accessors} }${variables.map((_, n) => `, __v${n}`).join("")};\n${declarations}return ${code};\n}`;
   return movable && !(stores && aliasesBuiltin) ? { variables, written, stores, text } : undefined;
 }
 
@@ -290,17 +389,41 @@ export function moveToEngine(plan: Plan): [Instr, string][] {
       )
       .flatMap(c => (c.code?.sharesCaptures ? c.code.fn.node.parent.parent.parent : [])),
   );
+  // Where nothing but a member of a built-in can be meant, something that only stands for it will not do.
+  const members = all.filter(
+    i =>
+      i.op === "get" &&
+      !plan.owner.get(i)!.fn.prelude &&
+      i.arms.some(arm => arm.inherits) &&
+      !(i.args[1].type.bits & NUMBER) &&
+      i.args[0].type.cls.every(c =>
+        c.indexed || plan.inference.isOpaque(c)
+          ? isNever(c.computed.type)
+          : ![null, snapshot.realm.Object.prototype].includes(plan.inference.builtinAbove(instanceOf(c))) &&
+            !c.singleton &&
+            !c.fields.keys().some(key => !isHidden(key)) &&
+            isNever(c.computed.type),
+      ),
+  );
   const classes = all.filter(i => i.op === "closure" && i.args.length && detached.has(i.x.code.fn.classNode));
   return [
     ...plan.errors,
+    ...members.map((i): [Instr, string] => [i, "a member of a built-in under a computed key"]),
     ...classes.map((i): [Instr, string] => [i, "a detached method of a class created at run time"]),
   ].filter(([i, reason]) => {
+    if (/^reading the last match/.test(reason) && blamed(i).length) return true;
     // What only a wrapper can be asked for is found out at run time.
     if (!blamed(i).length && i.op !== "prototypeOf") return false;
     // An object that static code cannot treat this way has to be the engine's from the start.
     const subjects = (i.op === "unsupported" ? i.args : i.arms.filter(arm => arm.error && i.op !== "create"))
       .flatMap(x => x.type.cls)
       .filter(c => !c.host && (!c.shared || /^changing/.test(reason)));
+    // Behind a value from the engine, inference sees every exposed object, and moving them all would leave nothing static.
+    if (
+      blamed(i).every(site => site.args.some(a => a.type.cls.some(c => c.host))) &&
+      !/^(changing|deleting)/.test(reason)
+    )
+      subjects.length = 0;
     if (subjects.some(c => c.statics.length)) return true;
     const places = (subjects.length ? all.filter(site => created(site).some(c => subjects.includes(c))) : [i]).flatMap(
       site => blamed(site),
@@ -319,5 +442,5 @@ export function engineSource(plan: Plan): string | undefined {
   );
   const runtime = ["protocol.js", "engine.js"].map(f => readFileSync(join(import.meta.dir, "../runtime", f), "utf8"));
   const units = [...snapshot.units.values()].map(unit => unit.text);
-  return `const __isDate = require("node:util/types").isDate;\nconst __module = name => process.getBuiltinModule(name);\n(() => {\n${runtime.join("\n")}\nreturn bridge;\n})()(new Map([${roots}]), [${units.join(",\n")}]);\nexport {};\n`;
+  return `const __module = name => process.getBuiltinModule(name);\n(() => {\n${runtime.join("\n")}\nreturn bridge;\n})()(new Map([${roots}]), [${units.join(",\n")}]);\nexport {};\n`;
 }

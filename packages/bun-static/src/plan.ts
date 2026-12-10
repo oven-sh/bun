@@ -155,6 +155,9 @@ export class Plan {
       const sparse = optional.filter(f => !f.constructed && !isNever(f.type)).length > MAX_OPTIONAL_FIELDS;
       for (const f of optional)
         f.external = c.enumerated || c.deletesComputed || (!f.constructed && (sparse || this.isDictionary(c)));
+      // An entry without a value keeps an accessor's place among the keys of the side table.
+      for (const [key, d] of c.enumerated ? c.accessors : [])
+        c.fields.get(key)!.external = !!d.enumerable && (c.deletesComputed || !c.ordered?.includes(key));
       for (const [key, d] of c.statics.flatMap(o => [...inference.snapshot.properties(o)]))
         if (
           flagsOf(d) &&
@@ -245,7 +248,11 @@ export class Plan {
   #refuseExotic(c: Class) {
     if (
       c.indexed &&
-      (!this.inference.snapshot.builtins.has(c.proto) || c.accessors.size || c.fields.keys().some(changesProtocol))
+      (!this.inference.snapshot.builtins.has(c.proto) ||
+        c.accessors.size ||
+        c.fields
+          .values()
+          .some(f => changesProtocol(f.key) && (f.assigned || c.statics.some(o => Object.hasOwn(o, f.key)))))
     )
       throw new Error("unsupported: an array with a prototype or protocol of its own");
   }
@@ -253,12 +260,8 @@ export class Plan {
   isDictionary(c: Class) {
     return c.deletesComputed || !isNever(c.computed.type) || (!c.indexed && !isNever(c.elements.type));
   }
-  /** Whether an array keeps elements at negative indices. A side table cannot hold a value class. */
-  spills(c: Class) {
-    return c.negative && !this.valueClass(c.elements.type);
-  }
   slots(c: Class): Slot[] {
-    return [...c.fields.values(), c.elements, c.computed];
+    return [...c.fields.values(), c.elements, c.computed, c.unconverted];
   }
 
   /** A class is copied like a Rust struct if nothing can tell: it is immutable and its identity is never observed. */
@@ -274,6 +277,7 @@ export class Plan {
     const check = (t: Type) => (t.cls.length > 1 || t.bits & ~T.SPECIAL) && boxed(t);
     for (const i of this.owner.keys()) {
       check(i.type);
+      if (i.op === "native" && i.x === "array_find") boxed(i.args[1].type);
       if (i.op === "hash" || i.op === "create") boxed(i.args[0].type);
       if (i.op === "seq" || i.op === "leq") boxed(T.equalPart(i.args[0].type, i.args[1].type));
     }
@@ -283,7 +287,8 @@ export class Plan {
     boxed(inference.thrown.type);
     for (const c of inference.classes.values()) {
       values.delete(inference.objects.get(c.proto)!);
-      for (const slot of this.slots(c)) (c.reflected || (slot as Field).external ? boxed : check)(slot.type);
+      for (const slot of this.slots(c))
+        (c.reflected || (c.strays && slot === c.elements) || (slot as Field).external ? boxed : check)(slot.type);
     }
     const state = new Map<Class, "open" | "done">();
     const measure = (c: Class) => {
@@ -428,7 +433,7 @@ export class Plan {
     let size = this.values.has(c) ? 0 : c.indexed ? 16 : this.weaklyHeld.has(c) ? 8 : 4;
     const attributes = c.attributed ? (size += 4) - 4 : 0;
     const table =
-      this.isDictionary(c) || this.spills(c) || [...c.fields.values()].some(f => f.external) ? (size += 4) - 4 : 0;
+      this.isDictionary(c) || c.strays || [...c.fields.values()].some(f => f.external) ? (size += 4) - 4 : 0;
     for (const f of this.inlineFields(c)) {
       f.offset = size;
       size += this.sizeOf(this.fieldRep(f));

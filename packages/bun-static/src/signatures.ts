@@ -120,7 +120,7 @@ export class Signatures {
     if (PRIMITIVES.has(text)) return { bits: PRIMITIVES.get(text)!, has: () => false };
     if (/^(object|array|typed|function|symbol)$/.test(text)) return classes(c => c.kind === text);
     if (text === "plain")
-      return classes(c => c.kind === "object" && (!c.proto || c.proto === this.realm.Object.prototype));
+      return classes(c => c.kind === "object" && !c.inherited && (!c.proto || c.proto === this.realm.Object.prototype));
     if (/^\{.+\}$/.test(text)) {
       const keys = text
         .slice(1, -1)

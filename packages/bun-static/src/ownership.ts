@@ -14,7 +14,23 @@ interface Loan {
 const LOADS = ["get", "load", "at", "gget", "ownValue"];
 const CONSTRUCTS = ["object", "array", "closure", "cell", "box"];
 const STORED_OPERAND: Record<string, number> = { set: 2, put: 2, push: 1, store: 1, gset: 0, throw: 0 };
-const INSPECTS = ["pi", "keep", "nonnull", "callable", "is", "typeof", "not", "br", "seq", "leq", "instanceof", "has"];
+const INSPECTS = [
+  "pi",
+  "keep",
+  "nonnull",
+  "callable",
+  "is",
+  "typeof",
+  "not",
+  "br",
+  "seq",
+  "leq",
+  "instanceof",
+  "has",
+  "losesKeys",
+  "holdsStrings",
+  "holdsReferences",
+];
 const ACCESSES = [
   ...LOADS,
   "set",
@@ -107,7 +123,13 @@ export class Ownership {
           !instance.isNewThis(v)
         )
           this.ownedParams.add(param);
-        const stays = INSPECTS.includes(i.op) || (ACCESSES.includes(i.op) && !n) || i.op === "call" || i.op === "new";
+        const stays =
+          INSPECTS.includes(i.op) ||
+          i.op === "keys" ||
+          (i.op === "native" && (i.x === "str_join" || i.x === "array_find")) ||
+          (ACCESSES.includes(i.op) && !n) ||
+          i.op === "call" ||
+          (i.op === "new" && (n > 0 || !i.arms.some(arm => arm.field)));
         if (!stays || targets(i).some(t => this.#escaping.has(t.params[parameterOf(i, n)]!)))
           this.#escaping.add(param ?? v);
       });
@@ -127,7 +149,12 @@ export class Ownership {
   mayThrow(i: Instr): boolean {
     if (i.op === "nonnull") return !!(i.args[0].type.bits & T.NULLISH);
     if (i.op === "callable") return !T.isNever(T.kindPart(i.args[0].type, "function", false));
-    if (this.plan.recursions.has(i) || written(i).some(([c]) => c.attributed)) return true;
+    if (
+      this.plan.recursions.has(i) ||
+      written(i).some(([c]) => c.attributed || (c.kind === "typed" && i.op !== "set" && i.op !== "put"))
+    )
+      return true;
+    if ((i.op === "set" || i.op === "copy") && i.arms.some(arm => arm.how === "computed")) return true;
     return i.op === "throw" || targets(i).some(t => this.throws.has(t));
   }
   /** `this` of a value class in its constructor, which is a pointer to the struct being filled. */
@@ -163,7 +190,12 @@ export class Ownership {
     for (const arm of i.arms) {
       const c = arm.type.cls[0];
       if (arm.how === "trap") continue;
-      if (arm.how === "computed" || arm.how === "host" || (arm.how === "element" && !c)) return;
+      if (
+        arm.how === "computed" ||
+        arm.how === "host" ||
+        (arm.how === "element" && (!c || (c.kind === "typed" && c.strays)))
+      )
+        return;
       if (arm.field?.weak || arm.steps?.some(s => "field" in s && s.field.weak)) return;
       if (arm.how === "element" || arm.field) path |= this.#bit(arm.field ?? c.elements);
       for (const s of arm.steps ?? []) if ("field" in s) path |= this.#bit(s.field);

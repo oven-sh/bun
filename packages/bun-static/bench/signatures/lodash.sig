@@ -9,6 +9,9 @@ in _initCloneArray.js
   array: array
 in _baseClone.js
   initCloneByTag(_, _, _): unreached
+  value[key]: Data
+in _copyObject.js
+  source[key]: Data
 in _baseIteratee.js
   value: string | function
 in /sortBy.js
@@ -17,3 +20,7 @@ in _baseProperty.js
   object: Data
 in _baseGet.js
   object: Data
+in _initCloneObject.js
+  object: plain
+in _overArg.js
+  arg: plain | array

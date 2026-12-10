@@ -14,8 +14,8 @@ import {
 } from "./lower";
 import { admits, ANY_KEY, isFinite, isNumeric, keysOf, type Keys } from "./keys";
 import { NATIVES } from "./natives";
-import { HIDDEN, type Fn, type Node } from "./scope";
-import { functionName, isHidden, type Global, type Key, type Snapshot } from "./snapshot";
+import { HIDDEN, isFunction, type Fn, type Node } from "./scope";
+import { functionName, isHidden, MAKER, type Global, type Key, type Snapshot } from "./snapshot";
 import { base, Instr, toSSA, type Block, type RegBlock } from "./ssa";
 import * as T from "./types";
 import { constantOf, filter, instanceOf, isNever, join, make, NEVER, type Type } from "./types";
@@ -91,18 +91,19 @@ export class Class {
   frozen = false;
   /** Property attributes are set or asked for at run time. */
   attributed = false;
-  /** An element may be stored at a negative index. */
-  negative = false;
+  /** An element may be stored under a key that is no index, such as -1, 0.5 or undefined. */
+  strays = false;
+  /** What a typed array has under undefined, null and the booleans, which is not converted. */
+  unconverted = new Slot();
+  deletes = false;
   isArguments = false;
   /** A handle to an object of the engine. */
   host = false;
   /** A built-in, of which the engine has its own version. A stand-in has none of that version's data. */
   shared = false;
   standIn = false;
-  /** Stands for a member of Object.prototype that a computed key has found. */
+  /** Stands for a built-in prototype, or for a method of one, that a computed key has found. */
   inherited = false;
-  /** Such members can be found through this class. */
-  findsInherited = false;
   falsy = false;
   /** Own accessors, which every instance has. */
   accessors = new Map<Key, PropertyDescriptor>();
@@ -132,6 +133,8 @@ export class Class {
 export class Instance {
   params: (Slot | undefined)[] = [];
   result = new Slot();
+  /** Some call names this very function, rather than finding it among others. */
+  isNamed = false;
   /** Its function, or for a built-in that has one caller, the function that calls it. */
   origin?: Fn;
   constructor(
@@ -179,6 +182,8 @@ export interface Arm {
   /** Applies to this computed key only. The next arm has the same `type`. */
   key?: Key;
   result?: Type;
+  /** A computed read may end in a built-in prototype. */
+  inherits?: boolean;
   /** The getter or setter, if `target` passes it on to the engine. */
   accessor?: unknown;
   /** What a computed store may write. */
@@ -214,33 +219,70 @@ const MAX_WORK = 1.5e8;
 const READERS =
   /^(console\.\w+|structuredClone|Bun\.(inspect|deepEquals)|node:util\.(inspect|format|isDeepStrictEqual))$/;
 const MAX_KEY_ARMS = 4;
+/** As the key of an arm: any string or symbol that is no index. */
+export const ANY_NAME = Symbol("any name");
 const CACHED = new Set(["get", "set", "has", "call", "new", "pi", "is", "seq", "typeof", "instanceof"]);
-const isIndex = (key: unknown) => typeof key === "string" && /^(0|-?[1-9]\d*)$/.test(key);
+const isIndex = (key: unknown) =>
+  typeof key === "string" && (isNumeric(key) || /^(undefined|null|true|false)$/.test(key));
 export const changesProtocol = (key: Key) =>
   typeof key === "symbol"
     ? key !== Symbol.toStringTag
     : /^(constructor|undefined|null|true|false|NaN|Infinity|[-\d].*)$/.test(key);
+/** Whether such a key may name a property in the side table of an array. A typed array ignores the numbers. */
+export const mayStray = (c: Class, key: Type) =>
+  !!(c.kind === "typed"
+    ? key.bits & ~T.NUMBER
+    : key.bits & ~(T.INT | T.NEGZERO) || key.lo < 0 || key.hi >= 2 ** 32 - 1);
 export const filledHoles = (t: Type) => (t.bits & T.HOLE ? join(filter(t, ~T.HOLE, true), UNDEFINED) : t);
 const commonPrefix = (a: Key[], b: Key[]) => a.slice(0, a.findIndex((k, n) => k !== b[n]) >>> 0);
 
-/** Whether a read looks like one of a key that was listed or tested for. If that is wrong, the runtime stops. */
-function isOwnKey({ node }: Instr) {
-  const v = node?.property?.v;
-  return (
-    !!v &&
-    (v.scope.node.type === "ForInStatement" ||
-      v.scope.node.right?.callee?.property?.name === "keys" ||
-      v.refs.some(
-        ({ node: { parent } }: Node) =>
-          parent.type === "ForInStatement" ||
-          /^hasOwn/.test(
-            (parent.callee?.property?.name === "call"
-              ? (parent.callee.object.property ?? parent.callee.object)
-              : parent.callee?.property
-            )?.name,
-          ),
-      ))
-  );
+/** Whether a read is of a key that was just listed from its object, or tested for. */
+function isOwnKey({ node, args }: Instr, keys: unknown) {
+  const list = /^(get|at)$/.test(base(args[1]).op) && base(base(args[1]).args[0]);
+  if (
+    list &&
+    list.op === "call" &&
+    list.args[0].type.only === keys &&
+    list.args[2] &&
+    base(list.args[2]) === base(args[0])
+  ) {
+    const { id, left } = list.node.parent;
+    const reads = ({ node: r }: Node) =>
+      r.written ||
+      (r.parent.object === r && r.parent.parent.left !== r.parent && r.parent.computed) ||
+      /^(length|sort)$/.test(r.parent.property?.name);
+    if ((id ?? left)?.v?.refs.every(reads)) return true;
+  }
+  const [object, key] = [node?.object?.v, node?.property?.v];
+  if (!object || !key) return false;
+  const declares = ({ left }: Node) => (left.declarations?.[0].id ?? left).v === key;
+  const tests = (n: Node): boolean => {
+    if (n.operator === "&&") return tests(n.left) || tests(n.right);
+    const name = (f: Node) => (f?.property ?? f)?.name;
+    const operands =
+      name(n.callee) === "hasOwnProperty" && n.arguments.length === 1 ? [n.callee.object, ...n.arguments] : n.arguments;
+    return (
+      /^_*hasOwn/.test(name(name(n.callee) === "call" ? n.callee.object : n.callee)) &&
+      operands[0]?.v === object &&
+      operands[1]?.v === key
+    );
+  };
+  for (let inner = node, p = node.parent; p && !isFunction(p); inner = p, p = p.parent) {
+    const lists =
+      p.type === "ForInStatement"
+        ? p.right
+        : p.type === "ForOfStatement" && p.right.callee?.property?.name === "keys" && p.right.arguments[0];
+    const guarded = lists
+      ? lists.v === object && declares(p)
+      : p.consequent === inner
+        ? tests(p.test)
+        : p.operator === "&&" && p.right === inner && tests(p.left);
+    if (guarded)
+      return ![...object.refs, ...key.refs].some(
+        ({ node: r }: Node) => r.written && r.start >= inner.start && r.end <= inner.end,
+      );
+  }
+  return false;
 }
 export function keyOf(v: Instr): Key | undefined {
   const c = constantOf(v.type);
@@ -281,11 +323,10 @@ export class Inference {
   #accessor: object;
   #definesAccessors = new Slot();
   #environment: object;
-  inherited: Map<string, object>;
+  #builtinMembers = new Map<object, { opaque: Map<Key, object>; others: Map<Key, PropertyDescriptor>; type?: Type }>();
 
   constructor(public snapshot: Snapshot) {
     this.#environment = snapshot.prelude("ENVIRONMENT");
-    this.inherited = snapshot.prelude("inheritedMembers")();
     this.#accessor = snapshot.prelude("Accessor").prototype;
     this.#steps = snapshot.prelude("Steps").prototype;
     const main = this.#class("main", "main", "function", null);
@@ -299,7 +340,9 @@ export class Inference {
       newStackOverflow: helper("newStackOverflow"),
       uncaught: helper("uncaught"),
     };
-    this.roots.newTypeError.params[2]!.type = make(T.ATOM);
+    [make(T.ATOM), T.LENGTH, T.LENGTH, make(T.ATOM)].forEach(
+      (type, n) => (this.roots.newTypeError.params[n + 2]!.type = type),
+    );
     this.roots.uncaught.params[2] = this.thrown;
     for (const instance of this.#queue) {
       this.#evaluate(instance);
@@ -475,9 +518,16 @@ export class Inference {
     const special = (d: PropertyDescriptor) => !d.writable || !d.enumerable || (plain && typeof d.value === "function");
     if (typeof o === "symbol") c = this.#class("symbol", "symbol", "symbol", proto);
     else if (typeof o === "bigint") c = this.#boxClass(o ? "bigint" : "zero");
-    else if (properties.has(HIDDEN + "inherited"))
-      (c = this.#class("inherited", "Object.prototype.*", "function", proto)).inherited = true;
-    else if (ArrayBuffer.isView(o) && !types.isDataView(o)) {
+    else if (properties.has(HIDDEN + "inherited")) {
+      const family: string = properties.get(HIDDEN + "inherited")!.value;
+      c = this.#class(
+        `inherited ${family} ${this.#id(proto)}`,
+        family,
+        family.includes("method") ? "function" : "object",
+        proto,
+      );
+      c.inherited = true;
+    } else if (ArrayBuffer.isView(o) && !types.isDataView(o)) {
       if (!(name in TYPED) || !snapshot.builtins.has(proto)) throw new Error(`unsupported: ${name}`);
       c = this.#typedClass(name);
     } else if (Array.isArray(o) && !snapshot.builtins.has(o))
@@ -504,6 +554,12 @@ export class Inference {
       if (root) c.code = { fn: root.fn, root: root.within ?? root, sharesCaptures: !!root.within };
     } else c = this.#class(plain ? JSON.stringify(keys) : `new ${this.#id(proto)}`, name, "object", proto);
 
+    if (
+      c.code?.fn.node.generator &&
+      o.prototype &&
+      (Reflect.ownKeys(o.prototype).length || Object.getPrototypeOf(o.prototype) !== proto.prototype)
+    )
+      throw new Error("unsupported: a generator with a prototype of its own");
     c.shared = snapshot.paths.has(o);
     c.standIn =
       snapshot.mixed && c.shared && (snapshot.standIns.has(o) || snapshot.hosts.has(o) || o === snapshot.realm);
@@ -537,24 +593,24 @@ export class Inference {
     let c = part.cls[0] ?? this.classOf(object);
     if (c.isArguments && ownOnly && (key === "callee" || key === Symbol.iterator))
       return this.#unknown("reflecting on a built-in property", arm);
-    if (key === HIDDEN + "source" && !c.inherited) {
-      const node = c.code && !c.code.fn.prelude && (c.code.fn.classNode ?? c.code.fn.node);
-      const whole = node && (node.parent.type === "MethodDefinition" || node.parent.method ? node.parent : node);
-      return [
-        {
-          value: whole
-            ? this.snapshot.source.slice(whole.start, whole.end).replace(/^static /, "")
-            : `function ${functionName(c.singleton) ?? ""}() { [native code] }`,
-        },
-      ];
-    }
+    if (key === MAKER) this.#field(c, key);
+    if (key === HIDDEN + "source" && !c.inherited) return [{ value: this.snapshot.sourceOf(c.code?.fn, c.singleton) }];
     if (c.code && !c.singleton) {
       const { name, node } = c.code.fn;
       const optional = node.params?.findIndex((p: any) => /^(AssignmentPattern|RestElement)$/.test(p.type));
-      if (c.code.fn.prelude && (key === "name" || key === "length"))
-        return this.#unknown(`.${key} of a built-in closure`, arm);
+      if (c.code.fn.prelude && (key === "name" || key === "length") && c.code.fn.parent!.name === "bind")
+        return [
+          {
+            accessor: {
+              get: this.snapshot.prelude("BOUND")[key === "name" || c.code.fn.free.size < 3 ? key : "remaining"],
+            },
+          },
+        ];
+      if (c.code.fn.prelude && key === "name") return [{ value: "" }];
       if (key === "name")
-        return node.parent?.computed ? this.#unknown("a computed function name", arm) : [{ value: name }];
+        return node.parent?.computed && node.parent.value === node
+          ? this.#unknown("a computed function name", arm)
+          : [{ value: name }];
       if (key === HIDDEN + "name") return [{ value: name }];
       if (key === "length" || key === HIDDEN + "length")
         return [{ value: optional < 0 ? node.params.length : optional }];
@@ -599,6 +655,7 @@ export class Inference {
   /** A class and those of its prototypes that the program made. */
   #chain(c: Class, inherited = true): Class[] {
     const chain = [c];
+    if (inherited && c.delegate) chain.push((c = c.delegate.type.cls[0]));
     while (inherited && c.proto && !this.snapshot.builtins.has(c.proto)) chain.push((c = this.classOf(c.proto)));
     return chain;
   }
@@ -616,7 +673,8 @@ export class Inference {
       if (enumerate) this.#learn(c, "enumerated", true);
       this.#read(c.facts);
       t = join(t, this.#read(c.computed));
-      if (keys.numbers || keys.strings || keys.names.some(isNumeric))
+      if (c.kind === "typed") t = join(t, this.#read(c.unconverted));
+      else if (keys.numbers || keys.strings || keys.names.some(isNumeric))
         t = join(t, filter(this.#read(c.elements), ~T.HOLE, true));
       if (keys.unnamed) continue;
       for (const kind of KEY_KINDS) if (keys[kind]) t = join(t, this.#read(this.#summary(c, kind)));
@@ -624,21 +682,63 @@ export class Inference {
     }
     return t;
   }
-  #computedValue(i: Instr, c: Class, keys: Keys): Type {
-    let t = this.#reflect(c, keys, i.op === "get");
-    const last = this.#chain(c).at(-1)!;
-    if (
-      this.snapshot.mixed &&
+  /** The members of a built-in prototype. A computed read finds the opaque ones at run time, and has an arm for each of the others. */
+  builtinMembers(proto: object | null) {
+    const { snapshot } = this;
+    let found = this.#builtinMembers.get(proto!);
+    if (found) return found;
+    this.#builtinMembers.set(proto!, (found = { opaque: new Map(), others: new Map() }));
+    for (let o = proto; o; o = Object.getPrototypeOf(o))
+      for (const [key, d] of snapshot.properties(o)) {
+        if (isHidden(key) || found.opaque.has(key) || found.others.has(key)) continue;
+        const original =
+          key === "__proto__" ? proto : key === "prototype" ? d.value : typeof d.value === "function" && d.value;
+        if (snapshot.paths.has(original)) found.opaque.set(key, snapshot.prelude("opaque")(original, key, o));
+        else if (
+          "value" in d ||
+          (snapshot.closure(d.get) &&
+            !snapshot.stubs.has(d.get) &&
+            o !== snapshot.realm.Function.prototype &&
+            (snapshot.mixed || key !== "stack"))
+        )
+          found.others.set(key, d);
+      }
+    return found;
+  }
+  /** Whether a computed key finds only what stands for the members of this object. */
+  isOpaque(c: Class) {
+    return this.snapshot.builtins.has(c.singleton) || (c.shared && c.kind === "function" && !!c.singleton);
+  }
+  /** The built-in prototype in which a lookup ends. */
+  builtinAbove(part: Type): object | null {
+    const [c] = part.cls;
+    return !c ? this.protoOf(part) : this.isOpaque(c) ? c.singleton : this.#chain(c).at(-1)!.proto;
+  }
+  #builtinOf(part: Type) {
+    return this.builtinMembers(this.builtinAbove(part));
+  }
+  #inherits(i: Instr) {
+    return (
       i.op === "get" &&
-      keys.strings &&
-      !i.instance.fn.prelude &&
-      last.proto === this.snapshot.realm.Object.prototype &&
-      !isOwnKey(i)
-    ) {
-      last.findsInherited = true;
-      t = T.joinAll([t, ...this.inherited.values().map(o => this.typeOf(o))]);
+      (i.instance.fn.prelude
+        ? hasDirective(i.instance.fn, "use inherited")
+        : !isOwnKey(i, this.snapshot.realm.Object.keys))
+    );
+  }
+  #computedValue(i: Instr, arm: Arm, keys: Keys): Type {
+    const [c] = arm.type.cls;
+    let t = arm.how === "computed" ? this.#reflect(c, keys, i.op === "get") : NEVER;
+    if (arm.inherits) {
+      const members = this.#builtinOf(arm.type);
+      members.type ??= T.joinAll([...members.opaque.values()].map(o => instanceOf(this.classOf(o))));
+      if (keys.strings || keys.symbols || keys.names.some(key => members.opaque.has(key))) t = join(t, members.type);
     }
-    return i.op === "ownValue" || (isFinite(keys) && keys.names.every(key => c.has(key))) ? t : join(t, UNDEFINED);
+    const exists =
+      arm.how === "computed" &&
+      (i.op === "ownValue"
+        ? !c.deletes && !c.code && !hasDirective(i.instance.fn, "use inherited")
+        : isFinite(keys) && keys.names.every(key => c.has(key)));
+    return exists ? t : join(t, UNDEFINED);
   }
   /** The keys that enumeration can find. `mode` is that of `reflect_keys`. */
   #enumerate(start: Class, mode: number): Type {
@@ -646,9 +746,13 @@ export class Inference {
     const chain = this.#chain(start, !!(mode & 1));
     const listed = (c: Class, key: Key) =>
       !isHidden(key) &&
-      (mode & 2 || !c.singleton || !c.has(key) || this.snapshot.properties(c.singleton).get(key)!.enumerable);
+      (mode & 2 ||
+        !c.singleton ||
+        c.attributed ||
+        !c.has(key) ||
+        this.snapshot.properties(c.singleton).get(key)!.enumerable);
     const keys = chain.flatMap(c => [...c.fields.keys()].filter(key => listed(c, key)));
-    const open = chain.some(c => !isNever(c.computed.type) || (c.indexed ? c.negative : !isNever(c.elements.type)));
+    const open = chain.some(c => !isNever(c.computed.type) || (c.indexed ? c.strays : !isNever(c.elements.type)));
     if (mode & 4) {
       const symbols = keys.filter(key => typeof key === "symbol").map(key => this.typeOf(key));
       return symbols.reduce(join, open ? instanceOf(this.classOf(Symbol.iterator)) : NEVER);
@@ -672,18 +776,26 @@ export class Inference {
     const keys = keysOf(index);
     const names = key === undefined && object.type.cls.length <= MEGAMORPHIC ? (index.atoms ?? []) : [];
     const few = names.length > 0 && names.length <= MAX_KEY_ARMS && T.within(index, T.ATOM) && i.op !== "ownValue";
+    const inherits = key === undefined && T.hasRef(index) && this.#inherits(i);
     for (const type of parts(object.type)) {
-      const add = (name: Key | undefined, guard?: Key) => {
-        const arm: Arm = { type, how: this.#access(type, name), key: guard };
+      const add = (name: Key | undefined, guard?: Key, inherits?: boolean) => {
+        const how = guard !== ANY_NAME ? this.#access(type, name) : type.cls.length ? "computed" : "absent";
+        const arm: Arm = { type, how, key: guard, inherits };
         i.arms.push(arm);
         const c = type.cls[0];
+        const own = i.node?.access === "describe" && c?.accessors.get(name!);
+        if (own) {
+          const get = this.snapshot.prelude("describer")(own);
+          arm.steps = [{ accessor: { get } }];
+          return void (arm.result = this.#call(arm, this.typeOf(get), type, [], c));
+        }
         // Finds what is stored, without running anything.
         if (
-          i.node?.access === "peek" &&
+          (i.node?.access === "peek" || i.node?.access === "describe") &&
           (!c ||
             c.host ||
             c.standIn ||
-            (c.indexed && arm.how !== "named") ||
+            (c.indexed && arm.how !== "named" && arm.how !== "computed") ||
             (name !== undefined && this.#lookup(type, name).some(s => "accessor" in s)))
         )
           return void Object.assign(arm, { how: "named", steps: [], result: UNDEFINED });
@@ -704,17 +816,38 @@ export class Inference {
       };
       const c = type.cls[0];
       if (few) for (const name of names) add(name, name === names.at(-1) ? undefined : name);
-      else if (key !== undefined || c?.host || c?.standIn || i.op === "has" || i.op === "delete") add(key);
+      else if (key !== undefined || c?.host || c?.standIn) add(key);
       else {
-        // The runtime cannot call accessors, and has no description of built-ins.
-        const special = (c ? this.#chain(c, i.op !== "ownValue") : []).flatMap(c =>
-          [...c.accessors].flatMap(([k, d]) => (admits(keys, k) && (i.op !== "set" || (d.set && !i.x)) ? [k] : [])),
+        // The runtime cannot call accessors, and knows little of built-ins.
+        const isSequence = c?.indexed || type.bits & T.STRING;
+        const ownOnly = i.op === "ownValue" || i.op === "delete" || (i.op === "set" && !!i.x);
+        const isBuiltin = /^(get|ownValue)$/.test(i.op) && !!c && this.isOpaque(c);
+        const chain = c && i.op !== "has" && !isBuiltin ? this.#chain(c, !ownOnly) : [];
+        const special = chain.flatMap(c =>
+          [...c.accessors].flatMap(([k, d]) => (i.op !== "set" || d.set || i.x ? [k] : [])),
         );
-        const proto = c ? this.#chain(c).at(-1)!.proto : this.protoOf(type);
-        if (proto && i.op === "get") special.push(...names.filter(name => name in proto));
-        if (c?.indexed) special.push(...names.filter(name => c.fields.has(name)));
-        for (const name of new Set(special)) add(name, name);
-        add(undefined);
+        const { opaque, others } = this.#builtinOf(type);
+        if (inherits || isBuiltin)
+          special.push(
+            ...others.keys(),
+            ...names.filter(name => opaque.has(name) && i.node.type === "CallExpression" && !i.instance.fn.prelude),
+            ...(chain.length > 1 && !chain[1].shared ? ["__proto__"] : []),
+          );
+        if (i.op === "set" && !i.x && c)
+          for (const [k, d] of others) if (d.set && k !== "stack" && k !== "__proto__") special.push(k);
+        if (isSequence && (i.op !== "get" || inherits || !i.instance.fn.prelude)) special.push("length");
+        // These are own properties, which the prelude has as accessors of the prototype.
+        if (i.op === "get" && !i.instance.fn.prelude && c && !c.singleton)
+          special.push(...(c.code ? ["name", "length"] : others.has("lastIndex") ? ["lastIndex"] : []));
+        if (c?.code && !c.singleton && i.op === "ownValue" && hasDirective(i.instance.fn, "use inherited"))
+          special.push("name", "length");
+        const resolved = new Set(special.filter(name => admits(keys, name)));
+        for (const name of resolved) add(name, name);
+        const rest = keys.names.filter(name => !resolved.has(name) && !isIndex(name));
+        const findsOpaque =
+          (inherits || isBuiltin) && opaque.keys().some(name => !resolved.has(name) && admits(keys, name));
+        if (isSequence && (keys.strings || keys.symbols || rest.length)) add(undefined, ANY_NAME, findsOpaque);
+        add(undefined, undefined, findsOpaque);
       }
     }
   }
@@ -734,11 +867,15 @@ export class Inference {
     let t = NEVER;
     let matched: Type | undefined;
     for (const arm of v.arms) {
-      if (arm.type === matched || (arm.key !== undefined && isFinite(keys) && arm.key !== keys.names[0])) continue;
+      if (
+        arm.type === matched ||
+        (arm.key !== undefined && arm.key !== ANY_NAME && isFinite(keys) && arm.key !== keys.names[0])
+      )
+        continue;
       if (arm.key !== undefined && isFinite(keys) && index.type.atoms?.includes(arm.key as string)) matched = arm.type;
       if (arm.how === "computed") sources.add(arm.type.cls[0]);
       if (arm.how === "element" && isFinite(keys) && !isIndex(keys.names[0])) t = join(t, UNDEFINED);
-      else t = join(t, arm.how === "computed" ? this.#computedValue(v, arm.type.cls[0], keys) : arm.result!);
+      else t = join(t, arm.how === "computed" ? this.#computedValue(v, arm, keys) : arm.result!);
     }
     return t;
   }
@@ -775,7 +912,11 @@ export class Inference {
     if (c) this.#read(c.facts);
     if (c?.indexed || part.bits & T.STRING)
       return key === "length" ? "length" : key === undefined || isIndex(key) ? "element" : "named";
-    return key !== undefined ? "named" : c ? "computed" : "absent";
+    return key !== undefined
+      ? "named"
+      : c && !(this.isOpaque(c) && /^(get|ownValue)$/.test(this.#instr.op))
+        ? "computed"
+        : "absent";
   }
   #get(i: Instr): Type {
     const [object, index] = i.args;
@@ -789,11 +930,12 @@ export class Inference {
           : c?.kind === "typed" && type.only
             ? T.primitive(type.only.length)
             : T.LENGTH;
-      else if (arm.how === "computed") t = this.#computedValue(i, c, keys);
+      else if (arm.how === "computed" || arm.how === "absent") t = this.#computedValue(i, arm, keys);
       else if (arm.how === "element") {
         const slot = key === undefined ? undefined : c?.tuple?.[key as any];
         arm.safe = !!slot || this.#inBounds(object, index, c);
         t = join(c ? filledHoles(this.#read(slot ?? c.elements)) : STRING, arm.safe ? NEVER : UNDEFINED);
+        if (c?.kind === "typed" && index.type.bits & ~T.NUMBER) t = join(t, this.#read(c.unconverted));
       } else if (arm.how === "named") {
         const steps = this.#lookup(type, key!, arm);
         t = arm.error
@@ -810,10 +952,11 @@ export class Inference {
     if (shrinks) this.#learn(c, "shrinks", true);
     this.#write(c.elements, t);
   }
-  #refuse(arm: Arm) {
-    if (this.#instr.op !== "set") return void (arm.how = "trap");
+  /** Leaves a store or a deletion to a function of the prelude. */
+  #refuse(arm: Arm, helper = this.#instr.op === "delete" ? "throwPermanent" : "throwReadOnly") {
+    const [, key, value] = this.#instr.args;
     arm.how = "host";
-    this.#call(arm, this.typeOf(this.snapshot.prelude("throwReadOnly")), arm.type, []);
+    this.#call(arm, this.typeOf(this.snapshot.prelude(helper)), arm.type, [value?.type ?? UNDEFINED, key.type]);
   }
   #isProtocol(c: Class, key?: Key) {
     const { Promise, RegExp, ArrayBuffer } = this.snapshot.realm;
@@ -827,8 +970,9 @@ export class Inference {
   #isChangeable(arm: Arm, key?: Key) {
     const c = arm.type.cls[0];
     const { library, hosts, standIns } = this.snapshot;
-    if (!c || c.kind === "symbol" || c.kind === "bigint") this.#refuse(arm);
-    else if (c.inherited) arm.how = "trap";
+    if (!c || c.kind === "symbol" || c.kind === "bigint")
+      this.#refuse(arm, this.#instr.op === "delete" ? "deleteFromPrimitive" : undefined);
+    else if (c.inherited) this.#refuse(arm, "throwLocked");
     else if (key !== undefined && isHidden(key)) return true;
     else if (
       library.has(c.singleton) ||
@@ -860,17 +1004,30 @@ export class Inference {
         constant || key === undefined ? i.args[2].type : this.#given(i.args[2], index, { names: [key] }, new Set());
       if (isNever(value)) arm.how = "trap";
       else if (arm.how === "length") {
-        if (c.kind === "typed") arm.how = "trap";
+        if (c.kind === "typed") return this.#refuse(arm);
+        if (constantOf(value)?.value > T.LENGTH.hi && constantOf(value)!.value < 2 ** 32)
+          return void this.#fail("a sparse array", arm);
+        if (!T.within(value, T.INT) || value.lo < 0 || value.hi >= 2 ** 32) return this.#refuse(arm, "storeLength");
         this.#changeElements(c, constantOf(value)?.value === 0 ? NEVER : make(T.HOLE), true);
       } else if (arm.how === "element") {
         arm.safe = this.#inBounds(object, index, c);
-        if (c.kind === "array" && (index.type.lo < 0 || index.type.bits & (T.DOUBLE | T.STRING)))
-          this.#learn(c, "negative", true);
+        if (c.kind === "typed" && value.cls.length) return this.#refuse(arm, "storeNumber");
+        if (c.kind === "array" && +(key as string) >= T.LENGTH.hi && +(key as string) < 2 ** 32 - 1)
+          return void this.#fail("a sparse array", arm);
+        if (mayStray(c, index.type)) {
+          this.#learn(c, "strays", true);
+          if (c.kind === "typed") this.#write(c.unconverted, value);
+        }
         this.#changeElements(c, join(value, arm.safe || key === "0" ? NEVER : make(T.HOLE)));
       } else if (arm.how === "computed") {
         const { named, rest, open } = (stored ??= this.#stored(i, keys));
-        for (const [name, t] of named) if (!isNever(t)) this.#assign(this.#field(c, name), t);
-        this.#write(open ? c.computed : c.elements, rest);
+        for (const [name, t] of named) {
+          if (isNever(t) || (c.indexed && (name === "length" || isIndex(name)))) continue;
+          c.indexed && changesProtocol(name) ? this.#write(c.computed, t) : this.#assign(this.#field(c, name), t);
+        }
+        // A key such as undefined reads the same entry as its name.
+        if (c.kind === "typed") this.#write(c.unconverted, value);
+        if (open || !c.indexed) this.#write(open ? c.computed : c.elements, rest);
         this.#reflect(c, keys, true);
         arm.slots = [c.computed, c.elements, ...this.#fieldsFor(c, keys)];
       } else {
@@ -878,8 +1035,20 @@ export class Inference {
         for (let o = c.proto; o && !d && !i.x; o = Object.getPrototypeOf(o)) d = this.snapshot.properties(o).get(key!);
         if (key === "stack" && d === this.snapshot.properties(this.snapshot.realm.Error.prototype).get(key))
           d = undefined;
-        if (d?.set && !i.x && c.fields.get(key!)?.defined)
+        const mayBeUnlocked =
+          constant &&
+          object.type.cls.every(c => !c.host) &&
+          d?.writable === false &&
+          d.configurable &&
+          c.has(key!) &&
+          (this.#read(c.facts), c.attributed);
+        if (mayBeUnlocked) this.#fail("a store to a property that may have become writable", arm);
+        else if (d?.set && !i.x && c.fields.get(key!)?.defined)
           this.#fail("a store to a property that may hide an inherited accessor", arm);
+        else if (d?.set && !i.x && key === "__proto__" && this.snapshot.paths.has(d.set))
+          arm.key === undefined && (value.cls.length || value.bits & T.NULL)
+            ? this.#fail("changing a prototype at run time", arm)
+            : this.#refuse(arm, "storePrototype");
         else if (d?.set && !i.x) this.#call(arm, this.typeOf(d.set), type, [value], c);
         else if (d && !d.writable && !i.x && this.snapshot.mixed && !c.fields.get(key!)?.defined && !c.unsure.has(key!))
           this.#refuse(arm);
@@ -916,11 +1085,14 @@ export class Inference {
     this.#eachAccess(i, (arm, key, keys) => {
       if (!this.#isChangeable(arm, key)) return;
       const c = arm.type.cls[0];
+      this.#learn(c, "deletes", true);
       if (arm.how === "computed") {
         this.#reflect(c, keys, false);
         this.#learn(c, "deletesComputed", true);
-      } else if (arm.how === "element" && c.kind === "array") this.#changeElements(c, make(T.HOLE));
-      else if (arm.how !== "named" || c.accessors.has(key!)) arm.how = "trap";
+      } else if (arm.how === "element")
+        c.kind === "array" ? this.#changeElements(c, make(T.HOLE)) : this.#refuse(arm, "deleteFromPrimitive");
+      else if (arm.how === "length" || c.accessors.get(key!)?.configurable === false) this.#refuse(arm);
+      else if (c.accessors.has(key!)) this.#fail("deleting an accessor", arm);
       else {
         this.#assign((arm.field = this.#field(c, key!)), NEVER);
         this.#unsure(c, key!);
@@ -964,6 +1136,17 @@ export class Inference {
     if (!this.#regions.has(key)) this.#regions.set(key, { id: this.#regions.size, parent });
     return this.#regions.get(key)!;
   }
+  #callsComputed(i: Instr) {
+    const read = base(i.args[0]);
+    return (
+      this.snapshot.mixed &&
+      !i.instance.fn.prelude &&
+      read.op === "get" &&
+      read.arms.some(
+        arm => arm.inherits && this.#builtinOf(arm.type).type?.cls.some(c => c.name === "a built-in method"),
+      )
+    );
+  }
   #runsInEngine(c: Class) {
     const { mixed, stubs } = this.snapshot;
     return (
@@ -976,8 +1159,13 @@ export class Inference {
   #call(arm: Arm, callee: Type, receiver: Type, args: Type[], receiverClass?: Class, constructs?: Class): Type {
     let c = callee.cls[0];
     const i = this.#instr;
-    if (c.inherited) return ((arm.how = "trap"), NEVER);
-    if (this.#runsInEngine(c)) {
+    if (c.code?.fn.prelude && c.code.fn.name === "notAnArray" && !this.#current.isNamed)
+      c = this.classOf(this.snapshot.prelude("strayArrayMethod"));
+    if (c.name === "a method of Object.prototype" && c.inherited)
+      c = this.classOf(this.snapshot.prelude(i.op === "new" ? "constructInherited" : "callInherited"));
+    // Leaving every such call to the engine would expose the arguments of any function that comes out of a table.
+    else if (c.inherited && !this.#callsComputed(i)) c = this.classOf(this.snapshot.prelude("throwLeftOut"));
+    else if (this.#runsInEngine(c)) {
       if (i.x?.super) return this.#fail(`extending ${c.name}`, arm);
       c = this.classOf(
         this.snapshot.prelude("ON_HOST")[
@@ -989,11 +1177,10 @@ export class Inference {
         ],
       );
       if (i.op !== "call" && i.op !== "new") arm.accessor = callee.only;
-    } else if (c.code?.fn.classNode && !constructs && this.snapshot.mixed)
-      c = this.classOf(this.snapshot.prelude("throwNeedsNew"));
+    } else if (c.code?.fn.classNode && !constructs) c = this.classOf(this.snapshot.prelude("throwNeedsNew"));
     if (!c.code || (c.code.fn.classNode && !constructs)) {
       arm.how = "trap";
-      return c.code ? NEVER : this.#fail(`the built-in ${c.singleton.name}`, arm);
+      return c.code ? NEVER : this.#fail(`the built-in ${c.singleton?.name ?? "that a computed key finds"}`, arm);
     }
     const { fn } = c.code;
     const current = this.#current;
@@ -1011,10 +1198,14 @@ export class Inference {
     const operands = fn.prelude && receiverClass ? i.args.slice(0, 2) : i.args;
     const costly =
       (large && !fn.prelude) ||
+      // What comes from the engine may be any exposed function, and copies for every order of those would be too many.
+      (i.op === "call" && i.args[0].type.cls.some(c => c.host)) ||
       current.context.split("/").length > MAX_CONTEXT ||
       operands.some(a => a.type.cls.length > MEGAMORPHIC);
     const generic =
-      this.snapshot.signatures.generic.has(fn) && !c.code.resume && current.context.split("/").length <= MAX_CONTEXT;
+      (this.snapshot.signatures.generic.has(fn) || hasDirective(fn, "use generic")) &&
+      !c.code.resume &&
+      current.context.split("/").length <= MAX_CONTEXT;
     const perSite =
       delegated || generic || (!c.code.resume && !costly && (fn.prelude ? !hasDirective(fn, "use shared") : small));
     if (i.op === "call" && !delegated) constructs = undefined;
@@ -1029,6 +1220,7 @@ export class Inference {
     const argc = i.x?.spread ? SPREAD : args.length;
     const caller = delegated || (perSite && i.op !== "new") ? current : null;
     const target = (arm.target = this.#instance(c, context, argc, variant, caller, this.#enterRegion(), constructs));
+    target.isNamed ||= !!(i.on || i.x?.explicitThis) || (current.fn.prelude && /^(call|apply)$/.test(current.fn.name));
     const caught = this.#exceptions(i.block.handler ?? current);
     if (!(caught.from ??= new Set()).has(target))
       this.#connect(this.#exceptions(target), (caught.from.add(target), caught));
@@ -1098,7 +1290,7 @@ export class Inference {
       }
       const prototype = f ? f.prototype : (code.prototype ?? this.snapshot.prototypeFor(code.fn));
       if (!prototype || code.fn.node.generator || hasDirective(code.fn, "use call")) {
-        if (this.snapshot.mixed && !code.fn.prelude)
+        if (this.snapshot.mixed && (!code.fn.prelude || (!prototype && code.fn.parent?.name !== "bind")))
           this.#call(arm, this.typeOf(this.snapshot.prelude("throwNoConstructor")), UNDEFINED, []);
         else this.#fail(`new ${functionName(f) ?? code.fn.name}`, arm);
         continue;
@@ -1108,6 +1300,8 @@ export class Inference {
         : this.snapshot.signatures.generic.has(code.fn);
       const key = `new ${this.#id(prototype)}${generic ? this.#site() : ""}`;
       const c = (arm.creates = this.#allocated(key, functionName(f) ?? code.fn.name, "object", prototype));
+      if (!f) this.#read(c.facts);
+      if (!f && (arm.field = c.fields.get(MAKER))) this.#write(arm.field, type);
       const returned = this.#call(arm, type, instanceOf(c), args, c, c);
       if (prototype === this.#accessor) this.#write(this.#definesAccessors, UNDEFINED);
       if (returned.cls.length) c.leaksFromConstructor = true;
@@ -1208,9 +1402,12 @@ export class Inference {
           const before = i.type;
           const type = this.#transfer(i);
           if (this.#findsAccessor(i, type)) {
-            const callee = [this.snapshot.prelude("THROUGH")[i.op], undefined].map(
-              x => new Instr("const", [], x, b, i.site, i.node),
-            );
+            const key = i.op === "get" && i.args[1].op === "const" && i.args[1].x;
+            const helper =
+              typeof key === "string" || typeof key === "symbol"
+                ? this.snapshot.prelude("getThrough")(key)
+                : this.snapshot.prelude("THROUGH")[i.op === "copy" && i.x ? "spread" : i.op];
+            const callee = [helper, undefined].map(x => new Instr("const", [], x, b, i.site, i.node));
             for (const v of callee) v.type = this.typeOf(v.x);
             b.instrs.splice(--b.length, 0, ...callee);
             Object.assign(i, { op: "call", args: [...callee, ...i.args], x: {}, inputs: undefined, init: false });
@@ -1235,6 +1432,12 @@ export class Inference {
   #findsAccessor(i: Instr, result: Type) {
     if (i.node?.access) return false;
     if (i.op === "get" || i.op === "ownValue") return this.#isAccessor(result);
+    const mayHave = (key: Key) => i.args[1].type.cls.some(c => c.fields.has(key) || !isNever(c.computed.type));
+    if (
+      i.op === "copy" &&
+      i.args[0].type.cls.flatMap(c => this.#chain(c, !i.x)).some(c => c.accessors.keys().some(mayHave))
+    )
+      return true;
     if ((i.op !== "copy" && (i.op !== "set" || i.x)) || isNever(this.#read(this.#definesAccessors))) return false;
     if (i.op === "copy")
       return i.args.some(a => a.type.cls.some(c => this.#isAccessor(this.#reflect(c, ANY_KEY, true))));
@@ -1309,7 +1512,15 @@ export class Inference {
     i.args = i.args.map((a, n) => {
       if ((keyed && n !== 1) || !a.type.cls.some(c => !keyed || c.kind !== "symbol")) return a;
       const hint = keyed || i.op === "tostring" ? "string" : i.x === "+" ? "default" : "number";
-      const converted = insert("call", [...helper(keyed ? "toKey" : "toPrimitive"), a, insert("const", [], hint)], {});
+      const converted = insert(
+        "call",
+        [
+          ...helper(keyed ? "toKey" : hint === "number" && !/^[lg][te]$/.test(i.op) ? "toNumeric" : "toPrimitive"),
+          a,
+          insert("const", [], hint),
+        ],
+        {},
+      );
       // The store of `o[key] += 1` uses the key of its read.
       const stores =
         i.op === "get" && i.x ? this.#current.blocks.flatMap(b => b.instrs).filter(s => s.site === i.x.store) : [];
@@ -1434,6 +1645,17 @@ export class Inference {
         return join(STRING, T.arithmetic("+", filter(a, ~T.STRING, false), filter(b, ~T.STRING, false)));
       case "tonumber":
         return T.toNumber(a);
+      case "position": {
+        const limit = (n: number) => Math.max(-T.LENGTH.hi, Math.min(n, T.LENGTH.hi));
+        const integers = a.bits & T.INT ? T.int(limit(a.lo), limit(a.hi)) : NEVER;
+        return a.bits & T.DOUBLE
+          ? T.int(-T.LENGTH.hi, T.LENGTH.hi)
+          : a.bits & ~T.INT
+            ? join(integers, T.primitive(0))
+            : integers;
+      }
+      case "codeAt":
+        return join(T.int(0, 65535), T.primitive(NaN));
       case "round":
         return a.bits & T.DOUBLE ? make(T.DOUBLE) : a;
       case "tostring":
@@ -1466,6 +1688,21 @@ export class Inference {
             : this.#fail("instanceof with this right operand", arm);
         return i.arms.map(outcome).reduce(join, NEVER);
       }
+      case "holdsStrings":
+        i.x = !a.bits && a.cls.every(c => c.kind === "array" && T.within(this.#read(c.elements), T.STRING));
+        return BOOLEAN;
+      case "holdsReferences":
+        i.x = a.cls.every(
+          c => c.kind === "array" && !(this.#read(c.elements).bits & T.NUMBER) && c.elements.type.cls.length > 1,
+        );
+        return BOOLEAN;
+      case "losesKeys":
+        return T.bool(
+          a.cls
+            .flatMap(c => this.#chain(c))
+            .filter(c => (this.#read(c.facts), c.deletes || c.shrinks || c.host || c.standIn)).length,
+          true,
+        );
       case "hash":
         return T.int(0, 2 ** 29 - 1);
       case "native":
@@ -1509,7 +1746,7 @@ export class Inference {
       }
       case "attributes":
         for (const c of a.cls) {
-          c.attributed = true;
+          this.#learn(c, "attributed", true);
           this.#reflect(c, { names: [] }, false);
         }
         return i.args[2] ? UNDEFINED : T.int(0, 31);
@@ -1633,6 +1870,7 @@ export class Inference {
         return create(c, []);
       }
       case "typed":
+        if (b.lo > T.LENGTH.hi) return this.#fail("a typed array this long");
         return create(this.#typedClass(a.only), []);
       case "call":
         return this.#callInstr(i);

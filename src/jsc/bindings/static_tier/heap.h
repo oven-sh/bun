@@ -343,7 +343,7 @@ INLINE void array_free(P a) {
   dealloc(data);
 }
 OUTLINE void array_move(P a, u64 count, u32 size) {
-  if (count > MAX_LENGTH) die("unsupported: an array index or length outside of 0 to 2^29");
+  if (count > MAX_LENGTH) die("out of memory: an array of more than 2^29 elements");
   u64 bytes = usable_size(i64_max(i64_max(count, LEN(a) * (LEN(a) < 16 ? 3ul : 2ul)) * size, 16));
   if (bytes <= MAX_SMALL || (EXTRA(a) & 3) != OWNS_DATA || !grow_in_place(DATA(a), bytes)) {
     P data = alloc(bytes);
@@ -362,7 +362,7 @@ INLINE void array_reserve(P a, u64 count, u32 size) {
   if (UNLIKELY(count > EXTRA(a) >> 2)) array_grow(a, count, size);
 }
 OUTLINE void array_zeroed(P a, u64 count, u64 size) {
-  if (count > MAX_LENGTH) die("unsupported: an array index or length outside of 0 to 2^29");
+  if (count > MAX_LENGTH) die("out of memory: an array of more than 2^29 elements");
   u64 bytes = count * size;
   ((Sequence*)a)->data = P_R(bytes > MAX_SMALL ? alloc_pages(bytes, true) : (P)memset(alloc(bytes), 0, bytes));
   LEN(a) = count;
@@ -373,7 +373,7 @@ OUTLINE void array_zeroed(P a, u64 count, u64 size) {
 
 INLINE u32 clamp_byte(f64 x) { return x > 255 ? 255 : x > 0 ? nearbyint(x) : 0; }
 static void bytes_adopt(P bytes, P owner, u64 size) {
-  if (LEN(owner) * size > MAX_LENGTH) die("unsupported: a buffer of more than 2^29 bytes");
+  if (LEN(owner) * size > MAX_LENGTH) die("out of memory: a buffer of more than 2^29 bytes");
   array_free(bytes);
   *(Sequence*)bytes = Sequence { { HEADER(bytes) }, LEN(owner) * size, P_R(DATA(owner)), EXTRA(owner) };
   EXTRA(owner) = 0;

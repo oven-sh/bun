@@ -2,6 +2,8 @@
 //
 // `$name(...)` is an operation of the compiler, `$c_name(...)` a function of runtime.h, and `.$$name` an internal slot.
 // "use shared": one specialization per class of receiver. "use factory": `new` is a plain call. "use call": no `new`.
+// "use generic": one per call site, however many classes arrive. "use inherited": its computed keys may name built-in members.
+// "use rare": never inlined.
 // A method of a collection whose first parameter is named `f` checks that it is callable.
 
 /** What `this` of a built-in has to be: a constructor's instance, or a kind of types.ts. */
@@ -10,20 +12,51 @@ function receiverOf(proto, key) {
   if ([Map, Set, RegExp, ArrayBuffer, DataView].includes(C)) return C;
   if ([Number, Boolean, Symbol, BigInt].includes(C) || (C === String && (key === "valueOf" || key === "toString")))
     return C.name.toLowerCase();
-  if (C === Array && key !== "toString" && key !== "join" && key !== "slice") return "%indexed";
+  if (C === Array && key !== "toString" && key !== "join" && key !== "slice" && key !== "push") return "%indexed";
   if (C.name === "TypedArray" && key !== "toString" && key !== Symbol.toStringTag) return "%typed";
 }
-function badReceiver(x) {
-  "use shared";
-  const wraps = x instanceof Number || x instanceof String || x instanceof Boolean;
-  if (wraps || x === Number.prototype || x === String.prototype || x === Boolean.prototype)
-    $c_sys_trap("wrapper objects");
-  throwTypeError("Incompatible receiver");
+const badReceiver = () => throwTypeError("Incompatible receiver");
+function onWrapper(x, method, kind, ...args) {
+  const value = primitiveIn(x);
+  if (value === undefined || typeof value !== kind) return badReceiver();
+  return $call(method, value, ...args);
 }
-function notAnArray(x) {
-  "use shared";
-  x == null ? throwTypeError("Incompatible receiver") : $c_sys_trap("an array method on something else");
+const toObject = x => (x == null ? badReceiver() : $is(x, "object") ? x : wrap(x));
+function wrap(x) {
+  "use rare";
+  const wrapper = $create($prototypeOf(x));
+  wrapper.$$primitive = x;
+  if (typeof x === "string") {
+    for (let i = 0; i < x.length; i++)
+      ($define(wrapper, i, x.charAt(i)), $attributes(wrapper, i, READ_ONLY | PERMANENT));
+    $define(wrapper, "length", x.length);
+    $attributes(wrapper, "length", UNLISTED | READ_ONLY | PERMANENT);
+  }
+  return wrapper;
 }
+const primitiveIn = x =>
+  $is(x, "object") && x.$$primitive !== undefined && $hasOwn(x, "$$primitive") ? x.$$primitive : undefined;
+const notAnArray = (x, method, _, ...args) =>
+  x == null ? badReceiver() : __mixed ? forward(method, x, ...args) : $unsupported("an array method on something else");
+/** For a method that only inference sees arrive at another object, in all likelihood. The engine would expose that object. */
+function strayArrayMethod(x, method, _, ...args) {
+  "use rare";
+  const list = $fold(isConcat, method) ? [x] : Array.prototype.slice.call(x);
+  const [f] = args;
+  if ($fold(isWalker, method) && typeof f === "function")
+    return $call(method, list, (_, i) => $call(f, args[1], x[i], i, x));
+  if ($fold(isReducer, method) && typeof f === "function")
+    return $call(method, list, (sum, _, i) => f(sum, x[i], i, x), ...tail(args, 1));
+  const result = $call(method, list, ...args);
+  if (!$fold(isMutator, method)) return result;
+  for (let i = 0, n = $max(indexOf(x.length), list.length); i < n; i++) i in list ? (x[i] = list[i]) : delete x[i];
+  x.length = list.length;
+  return result === list ? x : result;
+}
+const isConcat = method => method.name === "concat";
+const isWalker = method => /^(forEach|map|flatMap|filter|some|every|find)/.test(method.name);
+const isReducer = method => method.name.startsWith("reduce");
+const isMutator = method => /^(pop|shift|unshift|splice|sort|reverse|fill|copyWithin)$/.test(method.name);
 const objectOnly = x => ($is(x, "object") ? x : throwTypeError("Type error"));
 function implement(target, members) {
   for (const key of Reflect.ownKeys(members)) {
@@ -39,8 +72,7 @@ function unsupportedFunction(what, defer) {
     $unsupported(what);
   };
 }
-const indexOf = x =>
-  typeof x === "number" && x === (x | 0) ? $max($min(x | 0, 536870912), -536870912) : $c_num_clamp(+x);
+const indexOf = x => $position(+x);
 function relative(x, length, fallback) {
   if (x === undefined) return fallback;
   const n = indexOf(x);
@@ -77,8 +109,14 @@ implement(Error.prototype, {
     return first && second ? `${first}: ${second}` : first + second;
   },
 });
-function newTypeError(message) {
-  return new TypeError(message);
+/** The compiler keeps all of its messages in one string, in which a NUL stands for the offending value. */
+function newTypeError(messages, from, to, value) {
+  const at = $c_str_find($c_str_slice(messages, from, to), "\0", 0);
+  return new TypeError(
+    at < 0
+      ? $c_str_slice(messages, from, to)
+      : $c_str_slice(messages, from, from + at) + value + $c_str_slice(messages, from + at + 1, to),
+  );
 }
 function throwTypeError(message) {
   "use shared";
@@ -86,6 +124,24 @@ function throwTypeError(message) {
 }
 const newStackOverflow = () => new RangeError("Maximum call stack size exceeded.");
 const throwReadOnly = () => throwTypeError("Attempted to assign to readonly property.");
+const throwPermanent = () => throwTypeError("Unable to delete property.");
+const throwLocked = () =>
+  throwTypeError("Cannot change a built-in object, because those are read-only in a compiled executable");
+const throwLeftOut = () =>
+  throwTypeError(
+    "A built-in method that a computed key has found can only be called right there in statically compiled code",
+  );
+const FIXED_PROTOTYPE = "Cannot set __proto__ through a computed key in statically compiled code";
+const storePrototype = value => void (($is(value, "object") || value === null) && throwTypeError(FIXED_PROTOTYPE));
+function deleteFromPrimitive(_, key) {
+  if (hasOwn(this, key)) throwPermanent();
+}
+function storeLength(value) {
+  this.length = arrayLength(+value, "Invalid array length");
+}
+function storeNumber(value, key) {
+  this[key] = +value;
+}
 const throwNoConstructor = () => throwTypeError("function is not a constructor");
 const throwNeedsNew = () => throwTypeError("Cannot call a class constructor without |new|");
 function throwReferenceError(message) {
@@ -100,7 +156,7 @@ const copyOfError = error =>
     : error instanceof Error
       ? hostOnly(engine("error", textOnly(error.name), textOnly(error.message)))
       : "uncaught exception";
-const reportable = error => (__catchesUncaught ? error : $is(error, "object") ? copyOfError(error) : error);
+const reportable = error => (__mentions.uncaught ? error : $is(error, "object") ? copyOfError(error) : error);
 const rejectModule = (promise, error) =>
   void (engineLeads ? engine("raise", reportable(error)) : rejectPromise(promise, error));
 function uncaught(error) {
@@ -114,11 +170,16 @@ function uncaught(error) {
 // Conversions
 
 function callForPrimitive(o, key) {
-  const method = o[key];
+  if (key === "valueOf") {
+    const method = o.valueOf;
+    return typeof method === "function" ? $call(method, o) : o;
+  }
+  const method = o.toString;
   return typeof method === "function" ? $call(method, o) : o;
 }
-function toPrimitiveOrSymbol(x, hint) {
-  if (!$is(x, "object")) return x;
+const toPrimitiveOrSymbol = (x, hint) => ($is(x, "object") ? convertObject(x, hint) : x);
+function convertObject(x, hint) {
+  "use rare";
   const custom = x[Symbol.toPrimitive];
   const first =
     custom != null ? $call(custom, x, hint) : callForPrimitive(x, hint === "string" ? "toString" : "valueOf");
@@ -132,7 +193,15 @@ function toKey(x, hint) {
 }
 function toPrimitive(x, hint) {
   const value = toPrimitiveOrSymbol(x, hint);
-  return typeof value === "symbol" ? throwTypeError("Cannot convert a symbol to a string") : value;
+  return typeof value === "symbol"
+    ? throwTypeError(hint === "number" ? "Cannot convert a symbol to a number" : "Cannot convert a symbol to a string")
+    : value;
+}
+const toNumeric = x => (typeof x === "number" ? x : convertToNumeric(x));
+function convertToNumeric(x) {
+  "use rare";
+  const value = toPrimitive(x, "number");
+  return typeof value === "bigint" ? value : +value;
 }
 function looseEquals(a, b) {
   if (a == null || b == null) return a == null && b == null;
@@ -222,7 +291,7 @@ class Generator extends Steps {
   $$resume(mode, value) {
     const frame = this.$$frame;
     if (frame(mode, value)) return { value: $load(frame, "value"), done: false };
-    const fresh = !this.$$done || mode === 2;
+    const fresh = !this.$$done || mode === 1;
     this.$$done = true;
     return { value: fresh ? $load(frame, "result") : undefined, done: true };
   }
@@ -230,10 +299,10 @@ class Generator extends Steps {
     return this.$$resume(0, value);
   }
   throw(error) {
-    return this.$$resume(1, error);
+    return this.$$resume(2, error);
   }
   return(value) {
-    return this.$$resume(2, value);
+    return this.$$resume(1, value);
   }
   $$step() {
     return $call(this.$$frame, undefined, 0) || !(this.$$done = true);
@@ -242,7 +311,7 @@ class Generator extends Steps {
     return $load(this.$$frame, "value");
   }
   $$close() {
-    $call(this.$$frame, undefined, 2);
+    $call(this.$$frame, undefined, 1);
   }
   $$abandon() {
     closeQuietly(this);
@@ -251,7 +320,7 @@ class Generator extends Steps {
 Object.defineProperty(Generator.prototype, Symbol.toStringTag, { value: "Generator" });
 const newGenerator = frame => new Generator(frame);
 function checkDelegated(mode, sent) {
-  if (mode === 1 || (mode === 0 && sent !== undefined)) $c_sys_trap("sending a value or an error through yield*");
+  if (mode === 2 || (mode === 0 && sent !== undefined)) $unsupported("sending a value or an error through yield*");
 }
 function delegatedResult(inner) {
   if (inner instanceof Generator) return $load(inner.$$frame, "result");
@@ -265,16 +334,40 @@ function append(out, source) {
 function appendHole(out) {
   out.length++;
 }
-function take(source, count) {
-  const out = [];
-  if (count === 0) iterate(source).$$close();
-  else
-    for (const item of source) {
-      $push(out, item);
-      if (out.length === count) break;
-    }
-  return out;
+/** Takes an iterable apart, one element of the pattern at a time. */
+class Taker {
+  constructor(steps) {
+    this.$$steps = steps;
+    this.$$more = true;
+  }
+  $$skip() {
+    if (!this.$$more) return false;
+    // An iterator that throws is not closed.
+    this.$$more = false;
+    return (this.$$more = this.$$steps.$$step());
+  }
+  $$abandon() {
+    if (this.$$more) this.$$steps.$$abandon();
+  }
+  $$next() {
+    if (this.$$skip()) return this.$$read();
+  }
+  $$read() {
+    this.$$more = false;
+    const value = this.$$steps.$$current();
+    this.$$more = true;
+    return value;
+  }
+  $$rest() {
+    const out = [];
+    while (this.$$skip()) $push(out, this.$$read());
+    return out;
+  }
+  $$close() {
+    if (this.$$more) this.$$steps.$$close();
+  }
 }
+const take = source => new Taker(iterate(source));
 function tail(list, from) {
   const out = [];
   for (let i = from; i < list.length; i++) $push(out, $at(list, i));
@@ -283,8 +376,8 @@ function tail(list, from) {
 
 // Arrays
 
-function arrayLength(n) {
-  if (n !== n >>> 0) throw new RangeError("Invalid array length");
+function arrayLength(n, message = "Array length must be a positive integer of safe magnitude.") {
+  if (n !== n >>> 0) throw new RangeError(message);
   return n >>> 0;
 }
 function filled(count, value) {
@@ -309,6 +402,7 @@ function insertAt(list, at, items) {
   for (let i = length - 1; i >= at; i--) $swap(list, i, i + items.length);
   for (let i = 0; i < items.length; i++) $put(list, at + i, $at(items, i));
 }
+const isLess = order => (typeof order === "boolean" ? !order : order < 0);
 function mergeSort(list, compare) {
   const length = list.length;
   let from = [];
@@ -329,7 +423,7 @@ function mergeSort(list, compare) {
       const middle = $min(start + width, count);
       const end = $min(middle + width, count);
       for (let i = start, j = middle, k = start; k < end; k++) {
-        const right = i >= middle || (j < end && compare($at(from, $at(order, j)), $at(from, $at(order, i))) < 0);
+        const right = i >= middle || (j < end && isLess(compare($at(from, $at(order, j)), $at(from, $at(order, i)))));
         merged[k] = $at(order, right ? j++ : i++);
       }
     }
@@ -337,8 +431,11 @@ function mergeSort(list, compare) {
     order = merged;
     merged = spare;
   }
-  if (absent) reverseRange(list, 0, length);
-  for (let i = 0; i < count; i++) $put(list, i, $at(from, $at(order, i)));
+  if (absent) reverseRange(list, 0, $min(length, list.length));
+  for (let i = 0; i < count; i++)
+    $is(list, "typed") || i < list.length
+      ? $put(list, i, $at(from, $at(order, i)))
+      : $push(list, $at(from, $at(order, i)));
   while (holes) delete list[length - holes--];
   return list;
 }
@@ -355,8 +452,14 @@ function flattenInto(out, list, depth) {
   return out;
 }
 function concatItem(out, item) {
-  if ($is(item, "object") && item[Symbol.isConcatSpreadable] !== undefined) $c_sys_trap("Symbol.isConcatSpreadable");
+  if (__mentions.spreadable && $is(item, "object") && item[Symbol.isConcatSpreadable] !== undefined)
+    $unsupported("Symbol.isConcatSpreadable");
   $is(item, "array") ? copyRange(out, item, 0, item.length) : $push(out, item);
+}
+function listOf(x) {
+  const out = [];
+  for (let i = 0, n = indexOf(objectOnly(x).length); i < n; i++) $push(out, x[i]);
+  return out;
 }
 function arrayFrom(source, f) {
   if (f !== undefined) $callable(f);
@@ -385,6 +488,17 @@ implement(Array, {
     return arrayFrom(source, self === undefined ? f : f?.bind(self));
   },
 });
+const joining = [];
+/** An array that contains itself is empty the second time. */
+function nestedText(outer, inner) {
+  "use shared";
+  $push(joining, outer);
+  try {
+    return joining.includes(inner) ? "" : `${inner}`;
+  } finally {
+    $pop(joining);
+  }
+}
 const TypedArray = Object.getPrototypeOf(Int8Array);
 for (const proto of [Array.prototype, TypedArray.prototype]) {
   implement(proto, {
@@ -409,12 +523,12 @@ for (const proto of [Array.prototype, TypedArray.prototype]) {
     },
     find(f, self) {
       for (let i = 0, n = this.length; i < n; i++) {
-        const item = $at(this, i);
+        const item = this[i];
         if ($call(f, self, item, i, this)) return item;
       }
     },
     findIndex(f, self) {
-      for (let i = 0, n = this.length; i < n; i++) if ($call(f, self, $at(this, i), i, this)) return i;
+      for (let i = 0, n = this.length; i < n; i++) if ($call(f, self, this[i], i, this)) return i;
       return -1;
     },
     reduce(f, ...initial) {
@@ -430,6 +544,14 @@ for (const proto of [Array.prototype, TypedArray.prototype]) {
       return sum;
     },
     indexOf(item, from) {
+      if (
+        from === undefined &&
+        $is(item, "object") &&
+        !$is(item, "host") &&
+        !$is(item, "shared") &&
+        $holdsReferences(this)
+      )
+        return $c_array_find(this, item);
       for (let i = relative(from, this.length, 0); i < this.length; i++)
         if ($at(this, i) === item && $present(this, i)) return i;
       return -1;
@@ -441,13 +563,14 @@ for (const proto of [Array.prototype, TypedArray.prototype]) {
     },
     join(separator) {
       const between = separator === undefined ? "," : `${separator}`;
+      if ($holdsStrings(this)) return $c_str_join(this, between);
       const start = $c_text_begin();
       let at = start;
       try {
         for (let i = 0, n = indexOf(this.length); i < n; i++) {
           if (i) at = $c_text_add(at, between);
           const item = this[i];
-          if (item != null) at = $c_text_add(at, `${item}`);
+          if (item != null) at = $c_text_add(at, $is(item, "array") ? nestedText(this, item) : `${item}`);
         }
         return $c_text_end(start, at);
       } finally {
@@ -460,7 +583,11 @@ for (const proto of [Array.prototype, TypedArray.prototype]) {
     },
     fill(given, from, to) {
       const value = $is(this, "typed") ? +given : given;
-      for (let i = relative(from, this.length, 0), n = relative(to, this.length, this.length); i < n; i++)
+      for (
+        let i = relative(from, this.length, 0), n = $min(relative(to, this.length, this.length), this.length);
+        i < n;
+        i++
+      )
         $put(this, i, value);
       return this;
     },
@@ -484,6 +611,11 @@ for (const proto of [Array.prototype, TypedArray.prototype]) {
 }
 implement(Array.prototype, {
   push(...items) {
+    if (!$is(this, "indexed")) {
+      let length = $max(indexOf(this.length), 0);
+      for (const item of items) this[length++] = item;
+      return (this.length = length);
+    }
     items.length === 1 ? $push(this, items[0]) : append(this, items);
     return this.length;
   },
@@ -507,10 +639,16 @@ implement(Array.prototype, {
     return out;
   },
   splice(start, count, ...items) {
+    const first = indexOf(start);
+    const wanted = indexOf(count);
     const length = this.length;
-    const from = relative(start, length, 0);
-    const n = arguments.length === 1 ? length - from : $min($max(indexOf(count), 0), length - from);
+    const from = relative(first, length, 0);
+    const n = arguments.length === 1 ? length - from : $min($max(wanted, 0), length - from);
     const removed = copyRange([], this, from, from + n);
+    if (n === items.length) {
+      for (let i = 0; i < items.length; i++) $put(this, from + i, $at(items, i));
+      return removed;
+    }
     if (n) for (let i = from + n; i < length; i++) $swap(this, i - n, i);
     $truncate(this, length - n);
     if (items.length) insertAt(this, from, items);
@@ -773,6 +911,19 @@ function internalSlots(o, isMap, isSet, isRegExp) {
             ? `#${o.description.slice("Symbol.".length)}`
             : "",
     };
+  if (__types.isBoxedPrimitive(o))
+    return {
+      $$primitive: (__types.isStringObject(o)
+        ? String
+        : __types.isNumberObject(o)
+          ? Number
+          : __types.isBooleanObject(o)
+            ? Boolean
+            : __types.isSymbolObject(o)
+              ? Symbol
+              : BigInt
+      ).prototype.valueOf.call(o),
+    };
   if (typeof o === "bigint") return { $$value: `${o}` };
   if (ArrayBuffer.isView(o) && o instanceof DataView)
     return { $$view: new Uint8Array(o.buffer, o.byteOffset, o.byteLength) };
@@ -802,18 +953,35 @@ function keysOf(o, inherited) {
   else if (o == null && !inherited) throwTypeError("undefined or null is not an object");
   return append(out, names);
 }
+/** As keysOf, for a caller that only reads the list. */
+function namesOf(o, inherited) {
+  if (!$is(o, "object") || $is(o, "indexed") || $is(o, "remote")) return keysOf(o, inherited);
+  const names = [];
+  inherited ? $keys(names, o, 1) : $keys(names, o, 0);
+  return names;
+}
+const isStillOwn = (o, key) => !$losesKeys(o) || $is(o, "remote") || hasOwn(o, key);
+const isStillListed = (o, key) => !$losesKeys(o) || stillHas(o, key);
 const stillHas = (o, key) => !$is(o, "object") || key in o;
 const ownValue = (o, key) => ($is(o, "indexed") || !$is(o, "object") ? o[key] : $ownValue(o, key));
 __native(Object, function (x) {
   "use factory";
   // As a base constructor.
   if ($is(this, "object") && this.Object !== Object) return;
-  return x == null ? {} : $is(x, "object") ? x : $c_sys_trap("wrapper objects");
+  return x == null ? {} : toObject(x);
 });
 implement(Object, {
   keys: o => keysOf(o, false),
-  values: o => keysOf(o, false).map(key => ownValue(o, key)),
-  entries: o => keysOf(o, false).map(key => [key, ownValue(o, key)]),
+  values(o) {
+    const out = [];
+    for (const key of namesOf(o, false)) if (isStillOwn(o, key)) $push(out, ownValue(o, key));
+    return out;
+  },
+  entries(o) {
+    const out = [];
+    for (const key of namesOf(o, false)) if (isStillOwn(o, key)) $push(out, [key, ownValue(o, key)]);
+    return out;
+  },
   fromEntries(entries) {
     const out = {};
     for (const entry of entries) $define(out, objectOnly(entry)[0], entry[1]);
@@ -821,12 +989,18 @@ implement(Object, {
   },
   assign(target, ...sources) {
     for (const source of sources)
-      $is(target, "plain") && $is(source, "plain") ? $copy(target, source) : assignSlowly(target, source);
+      $is(target, "plain") && !(target instanceof RegExp) && $is(source, "plain")
+        ? $copy(target, source)
+        : assignSlowly(target, source);
     return target;
   },
   create: (proto, descriptors) =>
-    descriptors !== undefined ? defineProperties($create(proto), descriptors) : $create(proto),
-  freeze: o => ($is(o, "object") && $freeze(o), o),
+    proto !== null && !$is(proto, "object")
+      ? throwTypeError("Object prototype may only be an Object or null.")
+      : descriptors !== undefined
+        ? defineProperties($create(proto), descriptors)
+        : $create(proto),
+  freeze: o => ($is(o, "object") && $freeze(o, READ_ONLY | PERMANENT), o),
   getPrototypeOf: o => (o == null ? objectOnly(o) : prototypeOf(o)),
   hasOwn: (o, key) => hasOwn(o, key),
   is: (a, b) => sameValueZero(a, b) && (typeof a !== "number" || typeof b !== "number" || a !== 0 || 1 / a === 1 / b),
@@ -835,6 +1009,7 @@ function builtinTag(x) {
   if (x == null) return x === null ? "Null" : "Undefined";
   const tag = x[Symbol.toStringTag];
   if (typeof tag === "string") return tag;
+  x = primitiveIn(x) ?? x;
   if ($is(x, "indexed")) return $is(x, "array") ? "Array" : "Arguments";
   if (typeof x === "object")
     return x instanceof Error ? "Error" : x instanceof RegExp ? "RegExp" : x instanceof Date ? "Date" : "Object";
@@ -849,7 +1024,7 @@ function builtinTag(x) {
 implement(Object.prototype, {
   valueOf() {
     "use shared";
-    return this == null || $is(this, "object") ? objectOnly(this) : $c_sys_trap("wrapper objects");
+    return toObject(this);
   },
   hasOwnProperty(key) {
     return hasOwn(this, key);
@@ -870,6 +1045,14 @@ for (const { prototype } of [String, Number, Boolean, Symbol]) {
     },
   });
 }
+__native(Function.prototype, () => {});
+// The build runs instrumented text.
+const nativeSource = Function.prototype.toString;
+Function.prototype.toString = {
+  toString() {
+    return __source(this) || nativeSource.call(this);
+  },
+}.toString;
 implement(Function.prototype, {
   get arguments() {
     return ARGUMENTS.callee;
@@ -881,7 +1064,7 @@ implement(Function.prototype, {
     return $call(this, self, ...args);
   },
   apply(self, args) {
-    return args == null ? $call(this, self) : $call(this, self, ...($is(args, "array") ? args : arrayFrom(args)));
+    return args == null ? $call(this, self) : $call(this, self, ...($is(args, "array") ? args : listOf(args)));
   },
   toString() {
     "use shared";
@@ -898,6 +1081,20 @@ function bind(self, ...bound) {
   if (arguments.length <= 1) return (...args) => target.call(self, ...args);
   return (...args) => target.call(self, ...bound, ...args);
 }
+const BOUND = {
+  name() {
+    "use shared";
+    return `bound ${textOnly($bound(this, "target").name)}`;
+  },
+  length() {
+    "use shared";
+    return $max(indexOf($bound(this, "target").length), 0);
+  },
+  remaining() {
+    "use shared";
+    return $max(indexOf($bound(this, "target").length) - $bound(this, "bound").length, 0);
+  },
+};
 // Replaced during the build too, because a native bound function cannot be looked into.
 Function.prototype.bind = function (...args) {
   const length = Math.max(this.length - Math.max(args.length - 1, 0), 0);
@@ -908,6 +1105,9 @@ Function.prototype.bind = function (...args) {
 };
 __native(Function.prototype.bind, bind);
 implement(Symbol.prototype, {
+  [Symbol.toPrimitive]() {
+    return this;
+  },
   get description() {
     return this.$$description;
   },
@@ -1062,9 +1262,7 @@ implement(String.prototype, {
     return this;
   },
   charCodeAt(index) {
-    const s = textOf(this);
-    const i = $round(+index, "trunc") || 0;
-    return i >= 0 && i < s.length ? $c_str_code(s, i) : NaN;
+    return $codeAt(textOf(this), +index);
   },
   codePointAt(index) {
     const s = textOf(this);
@@ -1171,7 +1369,7 @@ function jsonValue(holder, x, key, replacer) {
   const method = ($is(x, "object") || typeof x === "bigint") && x.toJSON;
   const value = typeof method === "function" ? $call(method, x, `${key}`) : x;
   const result = replacer ? $call(replacer, holder, `${key}`, value) : value;
-  return local($is(result, "host") ? engine("unbox", result) : result, true);
+  return local($is(result, "host") ? engine("unbox", result) : (primitiveIn(result) ?? result), true);
 }
 function writeJSON(at, x, gap, indent, depth, replacer) {
   "use shared";
@@ -1188,7 +1386,7 @@ function writeJSON(at, x, gap, indent, depth, replacer) {
       at = writeJSON($c_text_add(at, inner), jsonValue(x, $at(x, i), i, replacer), gap, inner, depth + 1, replacer);
     }
   } else {
-    for (const key of keysOf(x, false)) {
+    for (const key of namesOf(x, false)) {
       const value = jsonValue(x, ownValue(x, key), key, replacer);
       if (isOmitted(value)) continue;
       if (at > first) at = $c_text_add(at, ",");
@@ -1429,17 +1627,17 @@ class Promise {
     return typeof f === "function" ? this.then(after, after) : this.then();
   }
   static resolve(value) {
-    if (objectOnly(this) !== Promise) $c_sys_trap("extending Promise");
+    if (objectOnly(this) !== Promise) $unsupported("extending Promise");
     return toPromise(value);
   }
   static reject(reason) {
-    if (objectOnly(this) !== Promise) $c_sys_trap("extending Promise");
+    if (objectOnly(this) !== Promise) $unsupported("extending Promise");
     const promise = newPromise();
     rejectPromise(promise, reason);
     return promise;
   }
   static all(items) {
-    if (objectOnly(this) !== Promise) $c_sys_trap("extending Promise");
+    if (objectOnly(this) !== Promise) $unsupported("extending Promise");
     const all = newPromise();
     const promises = [];
     try {
@@ -1470,15 +1668,117 @@ for (const key of Reflect.ownKeys(globalThis.Promise))
     });
 Object.defineProperty(Promise.prototype, Symbol.toStringTag, { value: "Promise" });
 
+const iteratorResult = x => ($is(x, "object") ? x : throwTypeError("Iterator result interface is not an object."));
+/** Its frame runs for as long as there are requests. A mode is as in Generator. */
+class AsyncGenerator {
+  constructor() {
+    this.$$frame = undefined;
+    this.$$requests = [];
+    this.$$state = "new";
+  }
+  next(value) {
+    return this.$$request(0, value);
+  }
+  return(value) {
+    return this.$$request(1, value);
+  }
+  throw(error) {
+    return this.$$request(2, error);
+  }
+  [Symbol.asyncIterator]() {
+    return this;
+  }
+  $$request(mode, value) {
+    const promise = newPromise();
+    $push(this.$$requests, { mode, value, promise });
+    if (this.$$state === "done" || (this.$$state === "new" && mode)) this.$$drain();
+    else if (this.$$state !== "busy") ((this.$$state = "busy"), $call(this.$$frame, undefined));
+    return promise;
+  }
+  $$yield(value) {
+    fulfill($shift(this.$$requests).promise, { value, done: false });
+    return this.$$requests.length > 0 || ((this.$$state = "waiting"), false);
+  }
+  $$first() {
+    return $at(this.$$requests, 0);
+  }
+  $$sent() {
+    const { mode, value } = this.$$first();
+    if (mode === 2) throw value;
+    return value;
+  }
+  $$returns() {
+    return this.$$first().mode === 1;
+  }
+  $$finish(value) {
+    "use shared";
+    fulfill($shift(this.$$requests).promise, { value, done: true });
+    this.$$drain();
+  }
+  $$fail(error) {
+    "use shared";
+    rejectPromise($shift(this.$$requests).promise, error);
+    this.$$drain();
+  }
+  $$drain() {
+    "use shared";
+    this.$$frame = undefined;
+    while (this.$$requests.length && !this.$$returns()) {
+      const { mode, value, promise } = $shift(this.$$requests);
+      mode ? rejectPromise(promise, value) : fulfill(promise, { value: undefined, done: true });
+    }
+    this.$$state = this.$$requests.length ? "busy" : "done";
+    if (!this.$$requests.length) return;
+    const promise = toPromise(this.$$first().value);
+    subscribe(promise, () =>
+      promise.$$state === FULFILLED ? this.$$finish($load(promise, "value")) : this.$$fail(promise.$$reason),
+    );
+  }
+}
+Object.defineProperty(AsyncGenerator.prototype, Symbol.toStringTag, { value: "AsyncGenerator" });
+const closeIfPossible = iterator => iterator.return?.();
+const newAsyncGenerator = () => new AsyncGenerator();
+function iterateAsync(source) {
+  const method = source[Symbol.asyncIterator];
+  if (method != null) return objectOnly($call(method, source));
+  const iterator = source[Symbol.iterator]();
+  const { next } = iterator;
+  const step = (method, closes, sent) => {
+    try {
+      if (!closes && method == null) return toPromise({ value: sent, done: true });
+      if (method == null) closeIfPossible(iterator);
+      const { done, value } = iteratorResult(
+        sent === undefined ? $call(method, iterator) : $call(method, iterator, sent),
+      );
+      return toPromise(value).then(
+        value => ({ value, done: !!done }),
+        error => {
+          try {
+            if (closes && !done) iterator.return?.();
+          } catch {}
+          throw error;
+        },
+      );
+    } catch (error) {
+      return Promise.reject(error);
+    }
+  };
+  return {
+    next: x => step(next, true, x),
+    return: x => step(iterator.return, false, x),
+    throw: x => step(iterator.throw, true, x),
+  };
+}
+
 // Output
 
 function printable(x) {
-  if ($is(x, "object")) return $c_sys_trap("console.log of an object");
+  if ($is(x, "object")) return __mixed ? "" : $c_sys_trap("console.log of an object");
   return Object.is(x, -0) ? "-0" : typeof x === "bigint" ? `${x}n` : String(x);
 }
 function print(fd, items) {
   for (const item of items)
-    if (__groupsOutput || (__mixed && $is(item, "object")))
+    if (__mixed && (__mentions.groups || $is(item, "object")))
       return void showTo(fd === 1 ? console.log : console.error, console, ...items);
   const first = items[0];
   if (items.length > 1 && typeof first === "string") {

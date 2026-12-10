@@ -40,4 +40,8 @@ const Op = {
   DELETE: 19,
   INSPECT: 20,
   NOW: 21,
+  CONVERT: 22,
+  ACCESSOR: 23,
+  SOURCE: 24,
+  RESTRICT: 25,
 };

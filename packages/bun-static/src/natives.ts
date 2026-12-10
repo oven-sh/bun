@@ -57,6 +57,8 @@ export const NATIVES: Record<string, { params: string; result: T.Type }> = {
   // Or a symbol.
   symbol_new: native("p", T.NEVER),
   symbol_at: native("pi", T.make(T.NULLISH)),
+  str_join: native("pp", STRING),
+  array_find: native("pp", T.int(-1, T.MAX_LENGTH)),
   sys_argc: native("", T.LENGTH),
   sys_arg: native("i", STRING),
   sys_write: native("ip", VOID),

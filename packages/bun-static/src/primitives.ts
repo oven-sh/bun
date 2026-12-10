@@ -283,8 +283,15 @@ export function tableGet(table: Node, key: number, hint: number): Node {
   );
 }
 
+const extreme = (name: string, wins: typeof lt) => (a: Node, b: Node) =>
+  once(a, x =>
+    once(b, y => choose(wins(x, y), x, choose(likely(or(wins(y, x), eq(bits(x), bits(y)))), y, native(name, x, y)))),
+  );
+
 /** The natives of natives.ts that need no call. */
 export const IN_LINE: Record<string, (...args: Node[]) => Node> = {
+  f64_min: extreme("f64_min", lt),
+  f64_max: extreme("f64_max", gt),
   sqrt: x => node("Sqrt", "d", [x]),
   floor: x => node("Floor", "d", [x]),
   ceil: x => node("Ceil", "d", [x]),

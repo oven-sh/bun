@@ -8,7 +8,7 @@ interface Frame {
   bound: Map<Node, Line>;
   exit?: { block: number; results: number[] };
 }
-const SMALL = 200;
+const SMALL = 450;
 const CALLED_ONCE = 1500;
 const MAX_LINES = 20000;
 const rare = (block: number) => -Math.abs(block);

@@ -807,7 +807,7 @@ function fork(modulePath, args: string[] | Record<string, unknown> | null = [], 
 
   if (args == null) {
     args = [];
-  } else if (typeof args === "object" && !$isJSArray(args)) {
+  } else if (typeof args === "object" && !$isArray(args)) {
     options = args;
     args = [];
   } else {
@@ -839,7 +839,7 @@ function fork(modulePath, args: string[] | Record<string, unknown> | null = [], 
 
   if (typeof options.stdio === "string") {
     options.stdio = stdioStringToArray(options.stdio, "ipc");
-  } else if (!$isJSArray(options.stdio)) {
+  } else if (!$isArray(options.stdio)) {
     // Use a separate fd=3 for the IPC channel. Inherit stdin, stdout,
     // and stderr from the parent if silent isn't set.
     options.stdio = stdioStringToArray(options.silent ? "pipe" : "inherit", "ipc");
@@ -886,7 +886,7 @@ function getSignalsToNamesMapping() {
 }
 
 function normalizeExecFileArgs(file, args, options, callback?) {
-  if ($isJSArray(args)) {
+  if ($isArray(args)) {
     args = ArrayPrototypeSlice.$call(args);
   } else if (args != null && typeof args === "object") {
     callback = options;
@@ -953,7 +953,7 @@ function normalizeSpawnArguments(file, args, options?) {
 
   if (file.length === 0) throw $ERR_INVALID_ARG_VALUE("file", file, "cannot be empty");
 
-  if ($isJSArray(args)) {
+  if ($isArray(args)) {
     args = ArrayPrototypeSlice.$call(args);
   } else if (args == null) {
     args = [];
@@ -1447,7 +1447,7 @@ class ChildProcess extends EventEmitter {
       if (bunStdio[i] === "pipe") bunStdio[i] = "socket-fd";
     }
 
-    const has_ipc = $isJSArray(stdio) && stdio.includes("ipc");
+    const has_ipc = $isArray(stdio) && stdio.includes("ipc");
 
     const envPairs = options.envPairs;
     // validate options.envPairs but only if has_ipc. for some reason.
@@ -1529,7 +1529,7 @@ class ChildProcess extends EventEmitter {
       }) as unknown as $Bindgen.Subprocess;
       this.pid = this.#handle!.pid;
 
-      if ($isJSArray(stdio)) stopReadingSharedStdio(stdio);
+      if ($isArray(stdio)) stopReadingSharedStdio(stdio);
 
       $debug("ChildProcess: spawn", this.pid, spawnargs);
 
@@ -1946,7 +1946,7 @@ function normalizeStdio(stdio): string[] {
       default:
         throw ERR_INVALID_OPT_VALUE("stdio", stdio);
     }
-  } else if ($isJSArray(stdio)) {
+  } else if ($isArray(stdio)) {
     // Validate if each is a valid stdio type
     // TODO: Support wrapped types here
 

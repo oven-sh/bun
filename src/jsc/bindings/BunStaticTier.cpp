@@ -3,11 +3,15 @@
 
 #if OS(LINUX) && defined(__GLIBC__) && !defined(BUN_HARDENED) && __has_include(<JavaScriptCore/AOTStaticCode.h>)
 
+#include "BunStaticTierArray.h"
 #include <JavaScriptCore/AOTRemovableFeature.h>
 #include <JavaScriptCore/AOTStaticCode.h>
 #include <JavaScriptCore/JSArrayBuffer.h>
 #include <JavaScriptCore/JSCInlines.h>
+#include <unicode/uchar.h>
+#include <wtf/FastFloat.h>
 #include <wtf/StackPointer.h>
+#include <wtf/dtoa.h>
 #include <fcntl.h>
 #include <fenv.h>
 #include <math.h>
@@ -22,6 +26,19 @@
 
 extern "C" const char* Bun__errnoName(int);
 extern "C" uint64_t* Bun__getStandaloneModuleGraphELFVaddr();
+
+namespace Bun {
+
+const JSC::ClassInfo StaticTierArray::s_info = { "Array"_s, &Base::s_info, nullptr, nullptr, CREATE_METHOD_TABLE(StaticTierArray) };
+
+template<typename Visitor> void StaticTierArray::visitChildrenImpl(JSCell* cell, Visitor& visitor)
+{
+    Base::visitChildren(cell, visitor);
+    visitor.append(uncheckedDowncast<StaticTierArray>(cell)->m_proxy);
+}
+DEFINE_VISIT_CHILDREN(StaticTierArray);
+
+} // namespace Bun
 
 #pragma clang fp contract(off)
 #pragma clang diagnostic ignored "-Wc++11-narrowing"
@@ -172,12 +189,33 @@ JSC_DEFINE_HOST_FUNCTION(exchange, (JSC::JSGlobalObject * globalObject, JSC::Cal
     RELEASE_AND_RETURN(scope, JSC::JSValue::encode(JSC::constructArray(globalObject, static_cast<JSC::ArrayAllocationProfile*>(nullptr), items)));
 }
 
+// Takes a proxy, and another array to share a structure with.
+static JSC_DECLARE_HOST_FUNCTION(newArray);
+JSC_DEFINE_HOST_FUNCTION(newArray, (JSC::JSGlobalObject * globalObject, JSC::CallFrame* callFrame))
+{
+    auto& vm = JSC::getVM(globalObject);
+    auto* other = dynamicDowncast<StaticTierArray>(callFrame->argument(1));
+    auto* structure = other ? other->structure() : StaticTierArray::createStructure(vm, globalObject);
+    return JSC::JSValue::encode(StaticTierArray::create(vm, structure, downcast<JSC::ProxyObject>(callFrame->argument(0))));
+}
+
+static JSC_DECLARE_HOST_FUNCTION(setKnownLength);
+JSC_DEFINE_HOST_FUNCTION(setKnownLength, (JSC::JSGlobalObject*, JSC::CallFrame* callFrame))
+{
+    downcast<StaticTierArray>(callFrame->argument(0))->setKnownLength(callFrame->argument(1).asNumber());
+    return JSC::JSValue::encode(callFrame->argument(1));
+}
+
 // Only the first caller gets it, which is the generated entry point.
 extern "C" JSC::JSObject* Bun__StaticTier__takeExchange(JSC::JSGlobalObject* globalObject)
 {
     if (!std::exchange(awaitsEngine, false))
         return nullptr;
-    return JSC::JSFunction::create(globalObject->vm(), globalObject, 2, "exchange"_s, exchange, JSC::ImplementationVisibility::Private);
+    auto& vm = globalObject->vm();
+    auto* binding = JSC::constructEmptyObject(globalObject);
+    for (auto [name, function] : { std::pair { "exchange"_s, &exchange }, { "newArray"_s, &newArray }, { "setKnownLength"_s, &setKnownLength } })
+        binding->putDirect(vm, JSC::Identifier::fromString(vm, name), JSC::JSFunction::create(vm, globalObject, 2, name, function, JSC::ImplementationVisibility::Private));
+    return binding;
 }
 
 template<typename T> constexpr char letterOf = std::is_void_v<T> ? 'v' : std::is_same_v<T, f64> ? 'd'

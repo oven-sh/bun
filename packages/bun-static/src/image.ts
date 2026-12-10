@@ -187,7 +187,7 @@ export class Image {
     const atoms = this.array(words);
     const objects = this.array([...this.objects.map(([, at]) => at), 0]);
     return {
-      data: new Uint8Array(this.#view.buffer, 0, (this.#size + SEGMENT) & -SEGMENT),
+      data: new Uint8Array(this.#view.buffer, 0, (this.#size + 16 + SEGMENT) & -SEGMENT),
       atoms,
       atom_mask: mask,
       objects,

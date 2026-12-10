@@ -38,6 +38,19 @@ export function functionName(f: unknown): string | undefined {
   const name = Object.getOwnPropertyDescriptor(Object(f), "name")?.value;
   return typeof name === "string" ? name : undefined;
 }
+/** What a program does not spell, it hardly uses, and inference need not allow for. */
+const SPELLINGS = {
+  spreadable: /isConcatSpreadable/,
+  patternProtocol: /Symbol\.(match|replace|search|split)/,
+  indices: /\bindices\b/,
+  lastMatch: /RegExp(\.(\$|last|left|right|input)|\[)/,
+  defining: /definePropert|__define[GS]etter__/,
+  closing: /preventExtensions|\.seal\b/,
+  uncaught: /uncaughtException/i,
+  groups: /\bconsole\.group/,
+};
+/** The closure that made an object. It is only stored if something asks for `.constructor`. */
+export const MAKER = HIDDEN + "maker";
 export const isHidden = (key: Key) => typeof key === "string" && key.startsWith(HIDDEN);
 
 const ENV = "(__code,__value)=>eval(__code)";
@@ -329,11 +342,13 @@ export class Snapshot {
     for (const name of intrinsics) realm[name] = outside;
     Object.assign(realm, {
       __mixed: this.mixed,
-      __catchesUncaught: /uncaughtException/i.test(this.source),
-      __groupsOutput: this.mixed && /\bconsole\.group/.test(this.source),
+      __mentions: Object.fromEntries(
+        Object.entries(SPELLINGS).map(([what, pattern]) => [what, pattern.test(this.source)]),
+      ),
       __inspects: (native: unknown, ...positions: number[]) => (this.closure(native)!.inspects = positions),
       __alias: (o: unknown, original: unknown) => paths.set(o, paths.get(original)),
       __mirror: mirror,
+      __source: (f: unknown) => closures.get(f)?.fn.prelude === false && this.sourceOf(closures.get(f).fn, f),
       __isBuiltin: isBuiltin,
       __types: types,
       __now: () => this.#buildTime ?? outside(),
@@ -429,7 +444,9 @@ export class Snapshot {
     delete this.library.get(realm.Date).now;
     reached = 0;
     try {
+      vm.runInContext(`/^/.test("")`, context);
       vm.runInContext(program, context, { timeout });
+      if (realm.__mentions.lastMatch) this.prelude("keepLastMatch")();
     } catch (error: any) {
       if (error.code !== "ERR_SCRIPT_EXECUTION_TIMEOUT") throw error;
     }
@@ -439,10 +456,20 @@ export class Snapshot {
   /** For `new` on a closure, whose `.prototype` the program cannot get at. */
   prototypeFor(fn: Fn): object | undefined {
     if (fn.prelude || fn.node.async || fn.node.type === "ArrowFunctionExpression" || fn.node.parent.method) return;
-    const get = this.prelude("unsupportedFunction")(".constructor of an instance of a run-time function");
+    const get = this.prelude("slotGetter")(MAKER);
     if (!this.#prototypeFor.has(fn))
       this.#prototypeFor.set(fn, Object.create(this.realm.Object.prototype, { constructor: { get } }));
     return this.#prototypeFor.get(fn);
+  }
+
+  isPrototypeForClosures(o: unknown) {
+    return this.#prototypeFor.values().some(prototype => prototype === o);
+  }
+  sourceOf(fn: Fn | undefined, f: unknown) {
+    const node = fn?.parent && !fn.prelude && (fn.classNode ?? fn.node);
+    if (!node) return `function ${functionName(f) ?? ""}() { [native code] }`;
+    const whole = node.parent.type === "MethodDefinition" || node.parent.method ? node.parent : node;
+    return this.source.slice(whole.start, whole.end).replace(/^static /, "");
   }
 
   closure(f: unknown): Closure | undefined {
@@ -486,13 +513,19 @@ export class Snapshot {
       this.paths.has(o) && { [HIDDEN + "path"]: JSON.stringify(this.paths.get(o)) },
       ...this.#privateFields.map(read => read(Object(o))),
     ];
-    if (types.isBoxedPrimitive(o) && !this.builtins.has(o)) throw new Error("unsupported: wrapper objects");
+    if (types.isSharedArrayBuffer(o)) throw new Error("unsupported: a shared buffer made during the build");
     if (types.isArrayBuffer(o) && o.resizable) throw new Error("unsupported: resizable buffers");
     if (types.isGeneratorObject(o)) throw new Error("unsupported: a generator object made during the build");
     for (const source of [...hidden.filter(Boolean), Object(o)]) {
       for (const key of Reflect.ownKeys(source)) {
         if (indexed && typeof key === "string" && /^(\d+|length)$/.test(key)) {
-          if (Object.getOwnPropertyDescriptor(o, key)!.writable || Object.isFrozen(o)) continue;
+          const d = Object.getOwnPropertyDescriptor(o, key)!;
+          if (
+            "value" in d &&
+            (key === "length" || (d.enumerable && (d.configurable || Object.isSealed(o)))) &&
+            (d.writable || Object.isFrozen(o))
+          )
+            continue;
           throw new Error("unsupported: an array element with attributes");
         }
         if (key === "lastIndex" && types.isRegExp(o)) continue;

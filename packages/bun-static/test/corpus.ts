@@ -22,7 +22,6 @@ async function run(...cmd: string[]) {
 
 async function verdict(file: string, exe: string): Promise<[string, string?]> {
   const path = join(root, file);
-  if (/^import |\brequire\(|\bimport\(/m.test(await Bun.file(path).text())) return ["imports"];
   const build = await run(process.execPath, join(import.meta.dir, "../cli.ts"), path, "-o", exe, "--check");
   if (build.stderr.startsWith("note:"))
     return ["whole program in AOT", build.stderr.split("\n").slice(1, 3).join("\n")];
@@ -36,6 +35,11 @@ async function verdict(file: string, exe: string): Promise<[string, string?]> {
     return [/unsupported|out of memory/.test(fatal ?? "") ? "aborted" : "memory error", fatal ?? `${actual.code}`];
   if (actual.stdout === expected.stdout && actual.code === expected.code)
     return [actual.stderr.includes("starting the engine") ? "same, with the engine" : "same"];
+  // An executable differs from `bun run` in some ways on purpose.
+  if (!(await run(process.execPath, "compile", path, "--outfile", exe)).code) {
+    const compiled = await run(exe);
+    if (actual.stdout === compiled.stdout && actual.code === compiled.code) return ["same as AOT"];
+  }
   let at = 0;
   while (at < expected.stdout.length && actual.stdout[at] === expected.stdout[at]) at++;
   const around = (text: string) => text.slice(Math.max(at - 30, 0), at + 60);

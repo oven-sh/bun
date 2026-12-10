@@ -930,3 +930,11 @@ describe("util.parseEnv", () => {
     expect(JSON.parse(JSON.stringify(parsed))).toEqual({ 0: "set", 2023: "y", A: "1", 4294967295: "notidx" });
   });
 });
+
+it("takes for an array whatever Array.isArray does", () => {
+  const proxied = array => new Proxy(array, {});
+  expect(util.styleText(proxied(["bold"]), "a", { validateStream: false })).toBe("\x1b[1ma\x1b[22m");
+  expect(util.diff(proxied(["a"]), ["b"])).toEqual(util.diff(["a"], ["b"]));
+  expect(util.inspect(Array.prototype)).toBe("Object(0) []");
+  expect(util.inspect(Object.assign(new AggregateError([]), { errors: proxied([1]) }))).toContain("[errors]:");
+});

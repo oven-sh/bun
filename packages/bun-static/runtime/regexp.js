@@ -241,7 +241,8 @@ class PatternCompiler {
       const group = named ? this.names.indexOf(this.until(">")) : this.number(10, 9);
       if (group < 0 || group >= this.groups || this.backward || (this.unicode && this.flags.includes("i")))
         this.error = "this backreference";
-      return pair(BACKREF, 2 * group + this.flags.includes("i"));
+      const again = pair(BACKREF, 2 * group + this.flags.includes("i"));
+      return this.unicode ? pair(BOUNDARY, 2, again) : again;
     }
     const start = this.at;
     this.needsTables = this.unicode && this.flags.includes("i");
@@ -339,7 +340,7 @@ class Pattern {
     const flags = [..."dgimsuvy"].filter(flag => given.includes(flag)).join("");
     const compiler = new PatternCompiler(source, flags);
     if (flags.length !== given.length || flags.includes("uv")) compiler.invalid();
-    if (flags.includes("v") || flags.includes("d")) compiler.error = "the pattern flags d and v";
+    if (flags.includes("v")) compiler.error = "the pattern flag v";
     const body = pair(MATCH, 0, extend(compiler.unicode ? pair(BOUNDARY, 2) : newList(), compiler.alternatives()));
     if (compiler.at < source.length) compiler.invalid();
     if (2 * compiler.groups > compiler.scratch) compiler.error = "a pattern this large";
@@ -355,6 +356,7 @@ class Pattern {
     this.names = compiler.names.length ? compiler.names : undefined;
     this.error = compiler.error;
     this.global = flags.includes("g");
+    this.unicode = flags.includes("u") || flags.includes("v");
     this.sticky = flags.includes("y");
   }
 }
@@ -384,8 +386,8 @@ function recentPattern(source, flags) {
 const patternFor = (source, flags) => $fold(knownPattern, source, flags) ?? recentPattern(source, flags);
 
 __native(RegExp, function (source, flags) {
-  if ($is(source, "object") && !(source instanceof RegExp) && source[Symbol.match])
-    $c_sys_trap("an object in place of a pattern");
+  if (__mentions.patternProtocol && $is(source, "object") && !(source instanceof RegExp) && source[Symbol.match])
+    $unsupported("an object in place of a pattern");
   if (!(this instanceof RegExp))
     return source instanceof RegExp && flags === undefined ? source : new RegExp(source, flags);
   if (source === INTERNAL) this.$$pattern = flags;
@@ -404,23 +406,57 @@ Object.defineProperty(RegExp.prototype, "lastIndex", {
   },
 });
 
-function searchInEngine({ source, flags, error, groups }, s, from, sticky) {
+const splitsPair = (s, at) => s.codePointAt(at - 1) > 0xffff;
+function searchInEngine({ source, flags, error, groups, unicode }, s, from, sticky) {
   "use shared";
-  if (!__mixed || groups > 128 || flags.includes("d") || error.includes("group name")) $c_sys_trap(error);
-  const kept = [...flags].filter(flag => flag !== "g" && flag !== "y").join("");
-  const found = ask("this pattern", source, kept + (sticky ? "dy" : "dg"), s, from);
+  "use rare";
+  if (!__mixed) $c_sys_trap(error);
+
+  if (groups > 128) throw new RangeError("Too many capture groups");
+  const kept = [...flags].filter(flag => !"dgy".includes(flag)).join("");
+  const found = ask(
+    "this pattern",
+    source,
+    kept + (sticky ? "dy" : "dg"),
+    s,
+    unicode && splitsPair(s, from) ? from + 1 : from,
+  );
   if (!found) return -1;
   found.split(",").forEach((position, n) => $c_re_set(n, position | 0));
   return $c_re_capture(0);
 }
+let latest;
 function search(pattern, s, from, sticky) {
-  if (pattern.error) return searchInEngine(pattern, s, from, sticky);
-  return $c_re_search(pattern.code, s, from, +sticky);
+  const at = pattern.error ? searchInEngine(pattern, s, from, sticky) : $c_re_search(pattern.code, s, from, +sticky);
+  if (__mentions.lastMatch && at >= 0) latest = { captures: addCaptures([], pattern, s, 0), s, at };
+  return at;
 }
+const nativeStatics = Object.getOwnPropertyDescriptors(RegExp);
+/** Called by the compiler once initialization has run. */
+function keepLastMatch() {
+  const read = key => nativeStatics[key].get.call(RegExp);
+  const captures = [..."&123456789"].map(n => read("$" + n));
+  while (captures.length > 1 && captures.at(-1) !== read("lastParen")) captures.pop();
+  latest = { captures, s: read("input"), at: read("leftContext").length };
+}
+for (const [keys, read] of [
+  ...[1, 2, 3, 4, 5, 6, 7, 8, 9].map(n => [`$${n}`, ({ captures }) => captures[n]]),
+  ["input $_", ({ s }) => s],
+  ["lastMatch $&", ({ captures }) => captures[0]],
+  ["lastParen $+", ({ captures }) => captures.slice(1).at(-1)],
+  ["leftContext $`", ({ s, at }) => s.slice(0, at)],
+  ["rightContext $'", ({ captures, s, at }) => s.slice(at + captures[0].length)],
+])
+  for (const key of keys.split(" "))
+    Object.defineProperty(RegExp, key, {
+      get: () => ($runtimeOnly(), __mentions.lastMatch ? ((latest && read(latest)) ?? "") : $unsupported(LAST_MATCH)),
+    });
+const LAST_MATCH = "reading the last match off RegExp";
 function advance(re, s) {
   const pattern = re.$$pattern;
   if (!pattern.global && !pattern.sticky) return search(pattern, s, 0, false) >= 0;
-  const found = search(pattern, s, $max(indexOf(re.$$lastIndex), 0), pattern.sticky) >= 0;
+  const from = $max(indexOf(re.$$lastIndex), 0);
+  const found = search(pattern, s, pattern.unicode && splitsPair(s, from) ? from - 1 : from, pattern.sticky) >= 0;
   re.$$lastIndex = found ? $c_re_capture(1) : 0;
   return found;
 }
@@ -434,7 +470,7 @@ function addCaptures(out, pattern, s, from) {
 function namedCaptures(names, s) {
   "use shared";
   const groups = Object.create(null);
-  names.forEach((name, n) => (groups[name] = capture(s, n)));
+  names.forEach((name, n) => (groups[name] = capture(s, n) ?? groups[name]));
   return groups;
 }
 function lastMatch(pattern, s) {
@@ -443,6 +479,13 @@ function lastMatch(pattern, s) {
   match.index = $c_re_capture(0);
   match.input = s;
   match.groups = pattern.names && namedCaptures(pattern.names, s);
+  if (!__mentions.indices || !pattern.flags.includes("d")) return match;
+  const indices = match.map((text, n) =>
+    text === undefined ? text : [$c_re_capture(2 * n), $c_re_capture(2 * n + 1)],
+  );
+  indices.groups = pattern.names && Object.create(null);
+  pattern.names?.forEach((name, n) => (indices.groups[name] ??= indices[n]));
+  match.indices = indices;
   return match;
 }
 function allMatches(pattern, s, from) {
@@ -481,7 +524,8 @@ function substitute(template, match, index, s) {
   return out + template.slice(from);
 }
 function plainText(x) {
-  return $is(x, "object") ? $c_sys_trap("an object in place of a pattern") : `${x}`;
+  if (__mentions.patternProtocol && $is(x, "object")) $unsupported("an object in place of a pattern");
+  return `${x}`;
 }
 function replacementFor(how, pattern, s, start, end) {
   if (typeof how !== "function") return how.includes("$") ? substitute(how, lastMatch(pattern, s), start, s) : how;

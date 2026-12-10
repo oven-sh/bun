@@ -338,7 +338,7 @@ const KINDS: Record<string, [number, string[]]> = {
 };
 const CLASS_TESTS: Record<string, (c: Class) => unknown> = {
   // Objects whose own properties the runtime can copy without running code.
-  "%plain": c => c.kind === "object" && !c.accessors.size && !c.host && !c.standIn,
+  "%plain": c => c.kind === "object" && !c.accessors.size && !c.inherited && !c.host && !c.standIn,
   "%host": c => c.host,
   "%remote": c => c.host || c.standIn,
   "%shared": c => c.shared,

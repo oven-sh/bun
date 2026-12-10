@@ -96,11 +96,7 @@ export class Lowering {
     const args = Array.from({ length: argc === SPREAD ? 1 : argc }, (_, i) => this.emit("param", [], i + 2));
     if (code.sharesCaptures && [...fn.free].some(v => !this.global(v))) {
       this.self = this.get(this.receiver, this.const(classKey(n.parent.parent.parent)));
-      this.if(this.self, undefined, () =>
-        this.end("throw", [
-          this.emit("native", [this.const("a method of a run-time class on another object")], "sys_trap"),
-        ]),
-      );
+      this.if(this.self, undefined, () => this.unsupported("a method of a run-time class on another object"));
     }
     if (code.prototype) this.emit("set", [this.receiver, this.const(classKey(fn.classNode)), this.self], "define");
     const given = { regs: args, spread: argc === SPREAD };
@@ -109,15 +105,18 @@ export class Lowering {
       return;
     }
     if (snapshot.mixed && code.root.fn === fn && snapshot.paths.has(code.root.native)) this.forwardIfRemote(given);
-    if (n.async && n.generator) this.unsupported("async generators");
     const expected = code.root.fn === fn && code.root.receiver;
     if (expected) {
       const fits =
         typeof expected === "string"
           ? this.is(this.receiver, expected)
           : this.emit("instanceof", [this.receiver, this.const(expected)]);
+      const helper =
+        expected === "%indexed" ? "notAnArray" : TYPEOF.includes(expected as string) ? "onWrapper" : "badReceiver";
       this.if(fits, undefined, () =>
-        this.helper(expected === "%indexed" ? "notAnArray" : "badReceiver", this.receiver),
+        this.end("ret", [
+          this.helperWith(helper, [this.receiver, this.const(code.root.native), this.const(expected)], given),
+        ]),
       );
     }
     if (fn.classNode?.superClass) this.superDone = this.const(false);
@@ -131,13 +130,19 @@ export class Lowering {
         if (fn.classNode && !fn.classNode.superClass) this.classFields();
         this.parameters(given);
         if (expected && n.params[0]?.name === "f") this.emit("callable", [this.holder(n.params[0].v)]);
+        if (n.generator && n.async) {
+          this.promise = this.helper("newAsyncGenerator");
+          this.suspend();
+          const steps = () => (this.statements(n.body.body, fn.scope), this.return(this.const(undefined)));
+          return this.try(true, steps, error => this.invoke(this.promise, HIDDEN + "fail", error));
+        }
         if (n.generator) this.afterYield(this.suspend());
         if (n.expression) return this.return(this.expr(n.body));
         this.statements(n.body.body, fn.scope);
       }
       this.return(this.const(undefined));
     };
-    if (n.async) {
+    if (n.async && !n.generator) {
       this.promise = this.helper("newPromise");
       this.suspend();
       this.try(true, body, error => this.helper(fn.parent ? "rejectPromise" : "rejectModule", this.promise, error));
@@ -197,7 +202,7 @@ export class Lowering {
     this.if(
       this.is(from, "%plain"),
       () => this.emit("copy", [to, from], "define"),
-      () => this.helper("assignSlowly", to, from, ...except),
+      () => this.helper("spreadSlowly", to, from, ...except),
     );
   }
   invoke(object: Reg, key: string, ...regs: Reg[]) {
@@ -285,7 +290,8 @@ export class Lowering {
           () => this.if(this.is(value, "%object"), undefined, fail),
         );
       }
-      if (this.fn.node.async) this.helper("resolvePromise", this.promise, value);
+      if (this.fn.node.async && this.fn.node.generator) this.invoke(this.promise, HIDDEN + "finish", value);
+      else if (this.fn.node.async) this.helper("resolvePromise", this.promise, value);
       else if (this.fn.node.generator) this.emit("store", [this.frame, value], HIDDEN + "result");
       else return this.end("ret", [value]);
       this.end("ret", [this.const(false)]);
@@ -436,16 +442,35 @@ export class Lowering {
         return this.bind(p.left, chosen, declaring);
       }
       case "ArrayPattern": {
-        const count = p.elements.at(-1)?.type === "RestElement" ? -1 : p.elements.length;
         const list = this.if(
           this.is(value, "%array"),
           () => value,
-          () => this.helper("take", value, this.const(count)),
+          () => this.helper("take", value),
         );
-        return p.elements.forEach((e: Node, i: number) => {
-          if (e?.type === "RestElement") this.bind(e.argument, this.helper("tail", list, this.const(i)), declaring);
-          else if (e) this.bind(e, this.get(list, this.const(i)), declaring);
-        });
+        const either = (ofArray: (() => Reg) | undefined, method: string) =>
+          this.if(this.is(list, "%array"), ofArray, () => this.invoke(list, HIDDEN + method));
+        const bindAll = () =>
+          p.elements.forEach((e: Node, i: number) => {
+            if (e?.type === "RestElement")
+              this.bind(
+                e.argument,
+                either(() => this.helper("tail", list, this.const(i)), "rest"),
+                declaring,
+              );
+            else if (e)
+              this.bind(
+                e,
+                either(() => this.get(list, this.const(i)), "next"),
+                declaring,
+              );
+            else either(undefined, "skip");
+          });
+        if (this.fn.prelude || p.elements.every((e: Node) => !e || (declaring && e.type === "Identifier"))) bindAll();
+        else
+          this.within({ labels: [], cleanup: () => either(undefined, "close") }, () =>
+            this.try(false, bindAll, error => (either(undefined, "abandon"), this.end("throw", [error]))),
+          );
+        return either(undefined, "close");
       }
       case "ObjectPattern": {
         this.emit("nonnull", [value]);
@@ -638,13 +663,72 @@ export class Lowering {
   }
   afterYield(sent: Reg): Reg {
     const mode = (n: number) => this.emit("seq", [this.sentMode, this.const(n)]);
-    this.if(mode(1), () => this.end("throw", [sent]));
-    this.if(mode(2), () => this.return(sent));
+    this.if(mode(2), () => this.end("throw", [sent]));
+    this.if(mode(1), () => this.return(sent));
     return sent;
   }
+  await(value: Reg): Reg {
+    const promise = this.helper("toPromise", value);
+    this.helper("subscribe", promise, this.frame);
+    this.suspend();
+    return this.helper("settledValue", promise);
+  }
   yield(value: Reg): Reg {
+    if (this.fn.node.async) {
+      this.if(this.invoke(this.promise, HIDDEN + "yield", this.await(value)), undefined, () => void this.suspend());
+      const sent = this.invoke(this.promise, HIDDEN + "sent");
+      this.if(this.invoke(this.promise, HIDDEN + "returns"), () => this.return(this.await(sent)));
+      return sent;
+    }
     this.emit("store", [this.frame, value], VALUE);
     return this.afterYield(this.suspend());
+  }
+  delegateAsync(source: Reg): Reg {
+    const member = (object: Reg, key: string) => this.get(object, this.const(key));
+    const iterator = this.helper("iterateAsync", source);
+    const next = member(iterator, "next");
+    const [mode, sent] = [this.const(0), this.const(undefined)];
+    const returns = () => this.emit("seq", [mode, this.const(1)]);
+    const [head, done] = [this.newBlock(), this.newBlock()];
+    this.fallInto(head);
+    const method = this.if(
+      mode,
+      () =>
+        this.if(
+          returns(),
+          () => member(iterator, "return"),
+          () => member(iterator, "throw"),
+        ),
+      () => next,
+    );
+    this.if(this.is(method, "%nullish"), () =>
+      this.if(
+        returns(),
+        () => this.return(this.await(sent)),
+        () => void this.await(this.helper("closeIfPossible", iterator)),
+      ),
+    );
+    const step = this.helper(
+      "iteratorResult",
+      this.await(this.call(method, iterator, { regs: [sent], spread: false })),
+    );
+    this.if(member(step, "done"), () => this.jump(done));
+    this.if(this.invoke(this.promise, HIDDEN + "yield", member(step, "value")), undefined, () => void this.suspend());
+    const request = this.invoke(this.promise, HIDDEN + "first");
+    this.move(mode, member(request, "mode"));
+    this.move(sent, member(request, "value"));
+    this.if(returns(), () =>
+      this.try(
+        true,
+        () => this.move(sent, this.await(sent)),
+        error => (this.move(mode, this.const(2)), this.move(sent, error)),
+      ),
+    );
+    this.jump(head);
+    this.block = done;
+    const value = member(step, "value");
+    this.if(returns(), () => this.return(value));
+    return value;
   }
   /** The frame is a closure whose fields are the registers that live across a suspension. */
   splitCoroutine() {
@@ -677,7 +761,8 @@ export class Lowering {
           keys: [STATE, HIDDEN + "result", ...keys],
         });
         const { async } = this.fn.node;
-        if (async) this.emit("call", [frame, this.const(undefined)], {});
+        if (async && this.fn.node.generator) this.emit("set", [this.promise, this.const(HIDDEN + "frame"), frame]);
+        else if (async) this.emit("call", [frame, this.const(undefined)], {});
         this.end("ret", [async ? this.promise : this.helper("newGenerator", frame)]);
       }
       this.block = dispatch;
@@ -704,7 +789,7 @@ export class Lowering {
       () => this.helper("iterate", source),
     );
     const index = this.const(0);
-    const [head, next, done] = [this.newBlock(), this.newBlock(), this.newBlock()];
+    const [head, done] = [this.newBlock(), this.newBlock()];
     const stop = () => this.jump(done);
     this.fallInto(head);
     const value = this.if(
@@ -721,22 +806,54 @@ export class Lowering {
       },
     );
     const close = (how: string) => void this.if(indexed(), undefined, () => this.invoke(iterator, HIDDEN + how));
+    this.loopBody(head, done, labels, close, () => body(value));
+    return iterator;
+  }
+  iterateAsync(source: Reg, labels: string[], body: (value: Reg) => void) {
+    const iterator = this.helper("iterateAsync", source);
+    const member = (object: Reg, key: string) => this.get(object, this.const(key));
+    const result = (method: Reg) =>
+      this.helper("iteratorResult", this.await(this.call(method, iterator, this.args([]))));
+    const next = member(iterator, "next");
+    const [head, done] = [this.newBlock(), this.newBlock()];
+    this.fallInto(head);
+    const step = result(next);
+    this.if(member(step, "done"), () => this.jump(done));
+    const value = member(step, "value");
+    const leave = () => {
+      const method = member(iterator, "return");
+      this.if(this.is(method, "%nullish"), undefined, () => void result(method));
+    };
+    this.loopBody(
+      head,
+      done,
+      labels,
+      how => (how === "close" ? leave() : this.try(true, leave, () => {})),
+      () => body(value),
+      true,
+    );
+  }
+  /** Unless the loop is `guarded`, an error that nothing catches ends the process without closing the iterator. */
+  loopBody(
+    head: RegBlock,
+    done: RegBlock,
+    labels: string[],
+    close: (how: string) => void,
+    body: () => void,
+    guarded = false,
+  ) {
+    const next = this.newBlock();
     this.within({ labels, break: done, unlabeled: true }, () =>
       this.within({ labels, continue: next, unlabeled: true, cleanup: () => close("close") }, () =>
-        this.try(
-          false,
-          () => body(value),
-          error => {
-            close("abandon");
-            this.end("throw", [error]);
-          },
-        ),
+        this.try(guarded, body, error => {
+          close("abandon");
+          this.end("throw", [error]);
+        }),
       ),
     );
     this.fallInto(next);
     this.jump(head);
     this.block = done;
-    return iterator;
   }
   statement(n: Node, labels: string[] = []): void {
     this.scoped(/^For(In|Of)/.test(n.type) ? undefined : n.scope, () => this.#statement(n, labels));
@@ -762,6 +879,8 @@ export class Lowering {
           if (d.init || n.kind !== "var") this.bind(d.id, d.init ? this.expr(d.init) : this.const(undefined), true);
         return;
       case "ReturnStatement":
+        if (n.argument && this.fn.node.async && this.fn.node.generator)
+          return this.return(this.await(this.expr(n.argument)));
         return this.return(n.argument ? this.expr(n.argument) : this.const(undefined));
       case "ThrowStatement":
         return this.end("throw", [this.expr(n.argument)]);
@@ -814,17 +933,21 @@ export class Lowering {
       }
       case "ForInStatement":
       case "ForOfStatement": {
-        if (n.await || n.left.kind?.includes("using")) this.unsupported("for await, using");
+        if (n.left.kind?.includes("using")) this.unsupported("using");
         const subject = this.expr(n.right);
         const keys = n.type === "ForInStatement";
-        this.iterate(keys ? this.helper("keysOf", subject, this.const(true)) : subject, labels, value => {
-          const body = () => {
-            this.enter(n.scope);
-            this.bind(n.left.declarations?.[0].id ?? n.left, value, !!n.left.declarations);
-            this.scoped(n.scope, () => this.statement(n.body));
-          };
-          keys ? this.if(this.helper("stillHas", subject, value), body) : body();
-        });
+        this[n.await ? "iterateAsync" : "iterate"](
+          keys ? this.helper("namesOf", subject, this.const(true)) : subject,
+          labels,
+          value => {
+            const body = () => {
+              this.enter(n.scope);
+              this.bind(n.left.declarations?.[0].id ?? n.left, value, !!n.left.declarations);
+              this.scoped(n.scope, () => this.statement(n.body));
+            };
+            keys ? this.if(this.helper("isStillListed", subject, value), body) : body();
+          },
+        );
         return;
       }
       case "SwitchStatement": {
@@ -900,8 +1023,14 @@ export class Lowering {
     if (name === "raw") {
       const { regs } = this.args(nodes.slice(1));
       this.node = { ...this.node, access: nodes[0].value };
-      return this.emit(nodes[0].value === "peek" ? "get" : nodes[0].value, regs);
+      return this.emit(/^(peek|describe)$/.test(nodes[0].value) ? "get" : nodes[0].value, regs);
     }
+    if (name === "bound")
+      return this.emit(
+        "load",
+        [this.expr(nodes[0])],
+        captureKey(this.snapshot.closure(this.snapshot.prelude("bind"))!.fn.scope.vars.get(nodes[1].value)!),
+      );
     if (name === "box") return this.emit("box", [this.expr(nodes[1])], { name: nodes[0].value, keys: [VALUE] });
     if (name === "operator") {
       const op = nodes[2].value ?? this.global(nodes[2].v)!.value;
@@ -1177,6 +1306,7 @@ export class Lowering {
       case "YieldExpression": {
         const value = n.argument ? this.expr(n.argument) : this.const(undefined);
         if (!n.delegate) return this.yield(value);
+        if (this.fn.node.async) return this.delegateAsync(value);
         const inner = this.iterate(value, [], item => {
           this.emit("store", [this.frame, item], VALUE);
           const sent = this.suspend();
@@ -1185,12 +1315,8 @@ export class Lowering {
         });
         return this.helper("delegatedResult", inner);
       }
-      case "AwaitExpression": {
-        const promise = this.helper("toPromise", this.expr(n.argument));
-        this.helper("subscribe", promise, this.frame);
-        this.suspend();
-        return this.helper("settledValue", promise);
-      }
+      case "AwaitExpression":
+        return this.await(this.expr(n.argument));
     }
     return n.type === "ClassExpression" ? this.class(n) : this.unsupported(n.type);
   }

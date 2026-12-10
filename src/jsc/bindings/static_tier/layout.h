@@ -42,7 +42,7 @@ constexpr u64 SEGMENT = 1 << 16, HEADER_OFFSET = 4096;
 
 #define PROGRAM_FIELDS(X) \
   X(interface) X(data_size) X(code_size) X(checking) X(tag_mask) X(one) X(has_cycles) X(claims_acyclic) X(atoms) \
-  X(atom_mask) X(sequence_keys) X(weak_rule) X(descriptions) X(objects) X(run) X(release_globals) X(free_any) X(clear_any) \
+  X(atom_mask) X(weak_rule) X(descriptions) X(objects) X(run) X(release_globals) X(free_any) X(clear_any) \
   X(visit_children) X(match)
 
 #define RUNTIME_FUNCTIONS(X) \
@@ -50,7 +50,7 @@ constexpr u64 SEGMENT = 1 << 16, HEADER_OFFSET = 4096;
   X(math_sinh, none) X(math_cosh, none) X(math_tanh, none) X(math_exp, none) X(math_expm1, none) X(math_log, none) X(math_log2, none) \
   X(math_log10, none) X(math_log1p, none) X(math_atan2, none) X(math_hypot, none) X(f64_mod, none) X(f64_pow, none) X(f64_min, none) \
   X(f64_max, none) X(f64_N, none) X(round_half_up, none) X(wrap_int32, none) X(num_clamp, none) X(clamp_byte, none) X(str_matches, reads) \
-  X(str_compare, reads) X(str_find, reads) X(str_plain_end, reads)  X(negative_get, reads) X(in_wide_set, reads) \
+  X(str_compare, reads) X(str_find, reads) X(str_plain_end, reads) X(array_find, reads) X(stray_at, reads) X(str_join, writes) X(stray_get, writes) X(stray_set, writes) X(inherited_get, writes) X(in_wide_set, reads) \
   X(at_boundary, reads) X(step_back, reads) X(match_point, reads) X(has_one_owner, reads) X(bytes_offset, reads) X(bytes_get, reads) \
   X(bytes_get_float, reads) X(round_counter, writes) X(check_alive, writes) X(refill, writes) X(page_changed, writes) X(free_cell, writes) \
   X(collect_cycles, writes) X(defer_free, writes) X(free_deferred, writes) X(retire, writes) X(weak_release, writes) \
@@ -63,7 +63,7 @@ constexpr u64 SEGMENT = 1 << 16, HEADER_OFFSET = 4096;
   X(add_slow, writes) X(loose_equals, writes) X(hash_value, writes) X(key_slice, writes) X(name_index, writes) X(table_get_slow, writes) \
   X(table_set, writes) X(table_delete, writes) X(table_destroy, writes) X(table_visit, writes) X(reflect_get, writes) \
   X(reflect_has, writes) X(reflect_set, writes) X(reflect_delete, writes) X(reflect_copy, writes) X(reflect_keys, writes) \
-  X(refuses_change, writes) X(get_attributes, writes) X(set_attributes, writes) X(assume_unset, writes) X(sys_argc, writes) \
+  X(refuses_change, writes) X(get_attributes, writes) X(set_attributes, writes) X(close_object, writes) X(assume_unset, writes) X(sys_argc, writes) \
   X(sys_arg, writes) X(sys_environment, writes) X(sys_write, writes) X(sys_read, writes) X(sys_read_error, writes) X(sys_clock, writes) \
   X(sys_random, writes) \
   X(host_number, writes) X(host_text, writes) X(host_bytes, writes) X(host_switch, writes) X(host_take_number, writes) \

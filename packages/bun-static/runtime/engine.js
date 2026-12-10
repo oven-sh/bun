@@ -2,7 +2,8 @@
 // It starts when the static program first needs it. host.js describes the messages.
 
 function bridge(roots, units) {
-  const exchange = process.binding("static_tier");
+  const { exchange, newArray, setKnownLength } = process.binding("static_tier");
+  const firstArray = newArray(new Proxy([], {}));
   const hostObjects = new Map();
   const hostIds = new Map();
   const symbols = new Map();
@@ -108,7 +109,6 @@ function bridge(roots, units) {
               ? Object.getPrototypeOf(o)
               : accessor(o, key, how);
     }
-    if (TAKES_DATA.test(path)) takesData.add(o);
     if (path.startsWith('["node:util",["value","types"],')) INSPECTORS.add(o);
     shared.set(path, o);
     return o;
@@ -126,6 +126,9 @@ function bridge(roots, units) {
     } else if (kind === "pattern") {
       const [source, flags] = [next(), next()];
       (o ??= new RegExp(source, flags)).lastIndex = decode(next);
+    } else if (kind === "primitive") {
+      const value = decode(next);
+      o ??= Object(value);
     } else if (kind === "date") {
       const time = next();
       if (!Object.is(times.get((o ??= new Date())), time)) times.set(o, o.setTime(time));
@@ -135,8 +138,8 @@ function bridge(roots, units) {
         Object.defineProperties(function () {}.bind(), { name: { value: name }, length: { value: length } }),
         true,
       ).proxy;
-    } else if (kind !== "promise")
-      o ??= new Wrapper(kind === "function" ? function () {}.bind() : kind === "array" ? [] : {}, false).proxy;
+    } else if (kind === "array") setKnownLength((o ??= new Wrapper([], false).proxy), next());
+    else if (kind !== "promise") o ??= new Wrapper(kind === "function" ? function () {}.bind() : {}, false).proxy;
     if (known) return known;
     const deferred = kind === "promise" && Promise.withResolvers();
     o ??= deferred.promise;
@@ -179,23 +182,35 @@ function bridge(roots, units) {
           request(Op.METHOD, this, "set", key, name === "getOrInsert" ? x : x(key));
         return request(Op.METHOD, this, "get", key);
       });
-  /** Static code runs the accessor that it finds from the receiver. */
-  function receiverOf(holder, key, receiver) {
-    for (let o = receiver; o !== holder; o = Object.getPrototypeOf(o))
-      if (!proxies.has(o) || request(Op.FLAGS, o, keyOf(key)) >= 0) fail("a static accessor on another receiver");
-    return receiver;
+  function sourceText() {
+    return proxies.has(this) ? request(Op.SOURCE, this) : Function.prototype.toString.call(this);
   }
+  function accessorOf(holder, key, isSetter) {
+    if (!isShown(holder)) return request(Op.ACCESSOR, holder, keyOf(key), isSetter);
+    return function () {
+      return request(Op.GET, proxies.has(this) ? this : holder, keyOf(key));
+    };
+  }
+  const hasSetter = (o, key) => !!o && !!Object.prototype.__lookupSetter__.call(o, key);
   class Wrapper {
     #prototype;
+    /** The target, once it has a copy of every key. Static code may still delete one. */
+    #closed;
     constructor(target, isClosure) {
       this.isClosure = isClosure;
-      proxies.add((this.proxy = new Proxy(target, this)));
+      const proxy = new Proxy(target, this);
+      proxies.add((this.proxy = Array.isArray(target) ? newArray(proxy, firstArray) : proxy));
+    }
+    #length() {
+      return setKnownLength(this.proxy, request(Op.GET, this.proxy, "length"));
     }
     #isImplicit(key) {
       return this.isClosure && (key === "name" || key === "length" || key === "prototype");
     }
     #flags(key) {
-      return request(Op.FLAGS, this.proxy, keyOf(key));
+      const flags = request(Op.FLAGS, this.proxy, keyOf(key));
+      if (flags < 0) delete this.#closed?.[key];
+      return flags;
     }
     getPrototypeOf() {
       return (this.#prototype ??= request(Op.PROTOTYPE, this.proxy));
@@ -208,16 +223,12 @@ function bridge(roots, units) {
       const flags = this.#flags(key);
       if (flags < 0) return;
       const d = { enumerable: !(flags & 1), configurable: !(flags & 4) };
-      if (flags & 8) {
-        const holder = this.proxy;
-        d.get = function () {
-          return request(Op.GET, receiverOf(holder, key, this), keyOf(key));
-        };
-        if (!(flags & 2))
-          d.set = function (value) {
-            request(Op.SET, receiverOf(holder, key, this), keyOf(key), value);
-          };
-      } else Object.assign(d, { value: request(Op.GET, this.proxy, keyOf(key)), writable: !(flags & 2) });
+      if (flags & 8)
+        Object.assign(d, {
+          get: accessorOf(this.proxy, key, false),
+          set: flags & 2 ? undefined : accessorOf(this.proxy, key, true),
+        });
+      else Object.assign(d, { value: request(Op.GET, this.proxy, keyOf(key)), writable: !(flags & 2) });
       if (d.configurable) return d;
       Reflect.defineProperty(target, key, d);
       return Reflect.getOwnPropertyDescriptor(target, key);
@@ -228,10 +239,14 @@ function bridge(roots, units) {
     }
     get(target, key, receiver) {
       if (this.#isImplicit(key)) return target[key];
+      if (key === "length" && Array.isArray(target)) return this.#length();
       const flags = this.#flags(key);
       if (flags >= 0)
-        return request(Op.GET, flags & 8 ? receiverOf(this.proxy, key, receiver) : this.proxy, keyOf(key));
+        return flags & 8
+          ? Reflect.apply(accessorOf(this.proxy, key, false) ?? (() => {}), receiver, [])
+          : request(Op.GET, this.proxy, keyOf(key));
       const prototype = this.getPrototypeOf();
+      if (key === "toString" && prototype === Function.prototype && !isShown(this.proxy)) return sourceText;
       if (key === "stack" && receiver instanceof Error) return Error.prototype.toString.call(receiver);
       if (!COLLECTIONS.includes(prototype)) return prototype ? Reflect.get(prototype, key, receiver) : undefined;
       if (key === "size") return request(Op.METHOD, receiver, key);
@@ -242,10 +257,16 @@ function bridge(roots, units) {
       if (this.#isImplicit(key))
         return key === "prototype" && fail("the engine replacing .prototype of a static closure");
       const flags = this.#flags(key);
+      // The engine would not ask an array to define a name.
+      if (flags < 0 && receiver === this.proxy && Array.isArray(target) && !hasSetter(this.getPrototypeOf(), key))
+        return this.defineProperty(target, key, { value, writable: true, enumerable: true, configurable: true });
       if (flags < 0) return Reflect.set(this.getPrototypeOf() ?? { __proto__: null }, key, value, receiver);
       if (flags & 2) return false;
       if (!(flags & 8) && receiver !== this.proxy) return Reflect.set({ __proto__: null }, key, value, receiver);
-      request(Op.SET, receiverOf(this.proxy, key, receiver), keyOf(key), value);
+      flags & 8
+        ? Reflect.apply(accessorOf(this.proxy, key, true), receiver, [value])
+        : request(Op.SET, this.proxy, keyOf(key), value);
+      if (key === "length" && Array.isArray(target)) this.#length();
       return true;
     }
     defineProperty(target, key, given) {
@@ -258,11 +279,20 @@ function bridge(roots, units) {
       const flags = !d.enumerable | (d.writable ? 0 : 2) | (d.configurable ? 0 : 4);
       if (Object.keys(d).every(same)) return true;
       if (this.#isImplicit(key)) return Reflect.defineProperty(target, key, d);
-      if (!("value" in d)) fail("the engine defining an accessor on a static object");
-      if (d.writable && ["writable", "enumerable", "configurable"].every(same))
+      if (!("value" in d) && old && "get" in old && same("get") && same("set"))
+        request(Op.RESTRICT, this.proxy, keyOf(key), d.set ? flags & ~2 : flags);
+      else if (!("value" in d)) {
+        if (Array.isArray(target) && typeof keyOf(key) === "number") fail("an array element with attributes");
+        request(Op.DEFINE, this.proxy, keyOf(key), d.get, flags, d.set);
+      } else if (d.writable && ["writable", "enumerable", "configurable"].every(same))
         request(Op.SET, this.proxy, keyOf(key), d.value);
-      else if (flags && Array.isArray(target)) fail("an array element with attributes");
+      // Sealing and freezing come here element by element, and an array has one set of attributes for all of them.
+      else if (flags && Array.isArray(target) && (typeof keyOf(key) === "number" || key === "length"))
+        same("value") && same("enumerable") && !d.configurable && !this.isExtensible(target)
+          ? request(Op.FREEZE, this.proxy, flags & 6)
+          : fail("an array element with attributes");
       else request(Op.DEFINE, this.proxy, keyOf(key), d.value, flags);
+      if (Array.isArray(target)) this.#length();
       return d.configurable || Reflect.defineProperty(target, key, d);
     }
     deleteProperty(target, key) {
@@ -272,6 +302,7 @@ function bridge(roots, units) {
       return Reflect.deleteProperty(target, key);
     }
     ownKeys(target) {
+      if (this.#closed) for (const key of Reflect.ownKeys(target)) this.#isImplicit(key) || this.#flags(key);
       const keys = this.isClosure ? Reflect.ownKeys(target) : [];
       if (Array.isArray(target)) {
         for (let n = 0, { length } = this.proxy; n < length; n++) if (this.#flags(n) >= 0) keys.push(`${n}`);
@@ -280,19 +311,26 @@ function bridge(roots, units) {
       return [...new Set(keys.concat(request(Op.KEYS, this.proxy)))];
     }
     isExtensible(target) {
+      if (this.#closed) return false;
       if (!request(Op.IS_CLOSED, this.proxy)) return true;
       for (const key of this.ownKeys(target))
         Reflect.defineProperty(target, key, this.getOwnPropertyDescriptor(target, key));
+      this.#closed = target;
       return !Object.preventExtensions(Object.setPrototypeOf(target, this.getPrototypeOf()));
     }
     preventExtensions(target) {
-      return !this.isExtensible(target) || fail("the engine sealing a static object");
+      request(Op.FREEZE, this.proxy, 0);
+      return !this.isExtensible(target);
     }
     apply(_, self, args) {
       if (!isShown(this.proxy)) return request(Op.CALL, this.proxy, self, ...args);
-      return self?.[util().inspect.custom] === this.proxy
-        ? unwrapped([request(Op.CALL, self, ...args)])[0]
-        : fail("the engine calling a function that it was only shown");
+      const name = [util().inspect.custom, "toString", "valueOf", "toJSON", Symbol.toPrimitive].find(
+        key => self?.[key] === this.proxy,
+      );
+      if (!name) fail("the engine calling a function that it was only shown");
+      return unwrapped([
+        name === util().inspect.custom ? request(Op.CALL, self, ...args) : request(Op.CONVERT, self, name, args[0]),
+      ])[0];
     }
     construct(_, args, newTarget) {
       return newTarget === this.proxy
@@ -306,6 +344,8 @@ function bridge(roots, units) {
     const seen = new Map();
     function copyOf(o, depth) {
       if (Object(o) !== o) return o;
+      // The printer looks through a proxy.
+      if (limit === PRINTED_DEPTH && proxyTargets.has(o)) return copyOf(proxyTargets.get(o), depth);
       if (seen.has(o)) return seen.get(o).copy;
       if (depth > limit || !holdsWrapper(o)) return adapted.get(o) ?? o;
       seen.set(o, { copy: emptyLike(o), depth });
@@ -338,6 +378,7 @@ function bridge(roots, units) {
     const code = isClass ? "class {}" : "function () { return f.apply(this, arguments); }";
     return new Function("f", `return { ${name}: ${code} }[${name}]`)(onOriginal(o));
   }
+  const proxyTargets = new WeakMap();
   const originals = new WeakMap();
   const onOriginal = f =>
     function (...args) {
@@ -364,6 +405,9 @@ function bridge(roots, units) {
     Object.prototype.toString,
     Error.isError,
     MessagePort.prototype.postMessage,
+    BroadcastChannel.prototype.postMessage,
+    performance.mark,
+    performance.measure,
   ]);
   const INSPECTING = /^(inspect|format|serialize)|deep/i;
   const PRINTERS = new Set([console.log, console.error, console.warn, console.info, console.debug]);
@@ -386,24 +430,24 @@ function bridge(roots, units) {
     }
     return adapters.get(f) ?? f;
   }
-  // Native code does not take a proxy for an array. These functions do not keep the data that they are given.
-  const TAKES_DATA =
-    /^\["(Bun|Buffer|Blob|File|fetch|Request|Response|Headers|URLSearchParams|node:(fs|child_process|crypto|zlib))/;
-  const takesData = new Set();
-  function withRealArrays(x, depth = 0) {
-    if (!proxies.has(x) || depth > 2 || (Object.hasOwn(x, "raw") && Array.isArray(x))) return x;
-    if (Array.isArray(x)) return Array.from(x, item => withRealArrays(item, depth + 1));
-    if (Object.getPrototypeOf(x) !== Object.prototype) return x;
-    const all = Object.getOwnPropertyDescriptors(x);
-    if (Object.values(all).some(d => !("value" in d))) return x;
-    for (const key of Object.keys(all)) if (key !== "data") all[key].value = withRealArrays(all[key].value, depth + 1);
-    return Object.defineProperties({}, all);
+  /** A part of its state is a copy, which is renewed each time that it is sent. */
+  const goesStale = o => times.has(o) || (proxies.has(o) && Array.isArray(o));
+  /** Native code tells an async generator function by its class. */
+  const asBody = f =>
+    proxies.has(f) && typeof f === "function" && /^async (function ?)?\*/.test(request(Op.SOURCE, f))
+      ? async function* (...args) {
+          return yield* f(...args);
+        }
+      : f;
+  function withBody(options) {
+    const body = proxies.has(options) && Object.getOwnPropertyDescriptor(options, "body")?.value;
+    return typeof body === "function" ? { ...options, body: asBody(body) } : options;
   }
   function call(f, self, ...args) {
     f = adapted.get(f) ?? f;
+    if (f === fetch) args = args.map(withBody);
     if (self === performance && f === performance.now) return request(Op.NOW);
-    if (self === Bun ? !INSPECTORS.has(f) : takesData.has(f)) args = args.map(x => withRealArrays(x));
-    if (f === Object.freeze && proxies.has(args[0])) return (request(Op.FREEZE, args[0]), args[0]);
+    if (f === Object.freeze && proxies.has(args[0])) return (request(Op.FREEZE, args[0], 6), args[0]);
     if (f === Function.prototype.call && INSPECTORS.has(self)) return call(self, ...args);
     return INSPECTORS.has(f)
       ? callWithCopies(f, self, ...args)
@@ -439,6 +483,7 @@ function bridge(roots, units) {
       return match ? match.indices.map(range => range ?? [-1, -1]) : "";
     },
     "checking a pattern": RegExp,
+    "listing the properties of a built-in": path => ["", ...Object.getOwnPropertyNames(builtin(path))].join("\n"),
     same: (id, path) => hostObjects.get(id) === builtin(path),
     release: (...ids) => ids.forEach(id => (hostIds.delete(hostObjects.get(id)), hostObjects.delete(id))),
   };
@@ -452,7 +497,11 @@ function bridge(roots, units) {
         if (!--reading) shown.clear();
       }
     },
-    new: (F, ...args) => new F(...(takesData.has(F) ? args.map(x => withRealArrays(x)) : args)),
+    new(F, ...args) {
+      const made = new F(...(F === Response ? args.map(asBody) : F === Request ? args.map(withBody) : args));
+      if (F === Proxy) proxyTargets.set(made, args[0]);
+      return made;
+    },
     get: (o, key) => o[key],
     set: (o, key, value) => void (o[key] = value),
     has: (o, key) => key in o,
@@ -484,7 +533,7 @@ function bridge(roots, units) {
       let f = instances.get(id);
       if (!f) {
         const variable = (...operands) => request(Op.VARIABLE, id, ...operands);
-        f = units[unit](variable, callee, (o, key, ...args) => call(o[key], o, ...args), adapt);
+        f = units[unit](variable, callee, (o, key, ...args) => call(o[key], o, ...args), adapt, goesStale);
         id < 0 ? instances.set(id, f) : collected.register(variable, id);
       }
       return Reflect.apply(f, self, args);
@@ -523,7 +572,7 @@ function bridge(roots, units) {
         reply = question ? ["", `${question(...values)}`] : message(Op.RETURN, [OPERATIONS[name](...values)]);
       } catch (error) {
         if (name === "return" || name === "throw") throw error;
-        reply = question ? [error.name, error.message] : message(Op.THROW, [error]);
+        reply = question ? [error.name, error.message, error.code ?? ""] : message(Op.THROW, [error]);
       }
       items = exchange(reply);
     }

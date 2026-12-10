@@ -2578,3 +2578,13 @@ for (let i = 0; i < 60; i++) test("test " + i, async () => {
     expect(exitCode).toBe(0);
   }, 30_000);
 });
+
+it("spawnSync takes a proxy for an array", () => {
+  const { stdout, status } = spawnSync(bunExe(), new Proxy(["-p", "'ok'"], {}), {
+    env: bunEnv,
+    encoding: "utf8",
+    stdio: new Proxy<["ignore", "pipe", "inherit"]>(["ignore", "pipe", "inherit"], {}),
+  });
+  expect(stdout).toBe("ok\n");
+  expect(status).toBe(0);
+});

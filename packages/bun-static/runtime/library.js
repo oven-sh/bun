@@ -12,12 +12,12 @@ for (const proto of [Array.prototype, TypedArray.prototype]) {
     },
     findLast(f, self) {
       for (let i = this.length - 1; i >= 0; i--) {
-        const item = $at(this, i);
+        const item = this[i];
         if ($call(f, self, item, i, this)) return item;
       }
     },
     findLastIndex(f, self) {
-      for (let i = this.length - 1; i >= 0; i--) if ($call(f, self, $at(this, i), i, this)) return i;
+      for (let i = this.length - 1; i >= 0; i--) if ($call(f, self, this[i], i, this)) return i;
       return -1;
     },
     reduceRight(f, ...initial) {
@@ -105,6 +105,9 @@ implement(TypedArray.prototype, {
   get buffer() {
     return bufferOf(this);
   },
+  get length() {
+    return this.length;
+  },
   get byteLength() {
     return this.length * this.$$size;
   },
@@ -183,13 +186,15 @@ const PERMANENT = 4;
 const ACCESSOR = 8;
 const hasOwn = (o, key) =>
   $is(o, "object")
-    ? $hasOwn(o, key)
+    ? (o instanceof RegExp && key === "lastIndex") || (!($is(o, "typed") && key === "length") && $hasOwn(o, key))
     : typeof o === "string"
       ? key === "length" || (typeof key !== "symbol" && `${key >>> 0}` === `${key}` && key < o.length)
-      : (textOf(o), false);
+      : o == null && badReceiver();
 function flagsOf(o, key) {
-  if (key === "length" && $is(o, "array")) return UNLISTED | PERMANENT | $attributes(o, undefined);
-  return $is(o, "object") ? $attributes(o, typeof key === "symbol" ? key : `${key}`) : $c_sys_trap("wrapper objects");
+  if (!$is(o, "object")) return READ_ONLY | PERMANENT | (key === "length" ? UNLISTED : 0);
+  if (($is(o, "indexed") && key === "length") || (o instanceof RegExp && key === "lastIndex"))
+    return UNLISTED | PERMANENT | $attributes(o, undefined);
+  return $attributes(o, typeof key === "symbol" ? key : `${key}`);
 }
 const slotGetter = slot =>
   function () {
@@ -204,12 +209,21 @@ class Accessor {
     this.$$set = set;
   }
 }
-const through = (o, found) => (found instanceof Accessor ? found.$$get && $call(found.$$get, o) : found);
+function through(o, found) {
+  "use generic";
+  return found instanceof Accessor ? found.$$get && $call(found.$$get, o) : found;
+}
 const THROUGH = {
   copy: (to, from) => assignSlowly(to, from),
-  get: (o, key) => through(o, $raw("get", o, key)),
+  spread: (to, from) => spreadSlowly(to, from),
+  get(o, key) {
+    "use inherited";
+    "use generic";
+    return through(o, $raw("get", o, key));
+  },
   ownValue: (o, key) => through(o, $raw("ownValue", o, key)),
   set(o, key, value) {
+    "use generic";
     const found = $raw("peek", o, key);
     found instanceof Accessor
       ? found.$$set
@@ -218,26 +232,51 @@ const THROUGH = {
       : $raw("set", o, key, value);
   },
 };
+const keyedGetters = new Map();
+/** Called by the compiler. The key stays a constant even where callers have to share a copy of the function. */
+function getThrough(key) {
+  if (!keyedGetters.has(key))
+    keyedGetters.set(key, o => {
+      const found = $raw("get", o, key);
+      return found instanceof Accessor ? found.$$get && $call(found.$$get, o) : found;
+    });
+  return keyedGetters.get(key);
+}
+const describers = new Map();
+/** Called by the compiler. The result yields the functions of an accessor that every instance of a class has. */
+function describer(d) {
+  const { get, set, getter, setter } = d;
+  const constant = new Accessor(get, set);
+  const inSlots = getter ?? setter;
+  if (!describers.has(d))
+    describers.set(d, function () {
+      return inSlots ? new Accessor(getter && this[getter], setter && this[setter]) : constant;
+    });
+  return describers.get(d);
+}
+const isElementKey = key => key === "length" || (typeof key === "string" && `${key >>> 0}` === key);
 function defineProperty(o, name, d) {
   if (!$is(o, "object")) return throwTypeError("Properties can only be defined on Objects.");
   const key = typeof name === "symbol" ? name : `${name}`;
   const isAccessor = "get" in d || "set" in d;
-  if (isAccessor && (!__mixed || $is(o, "indexed"))) $unsupported("defining an accessor at run time", o);
+  if (isAccessor && !__mixed) $unsupported("defining an accessor at run time");
   const { get, set } = d;
   if (
     isAccessor &&
     ("value" in d || "writable" in d || [get, set].some(f => f !== undefined && typeof f !== "function"))
   )
     throwTypeError("Invalid property descriptor");
-  if ($is(o, "indexed") && (key === "length" || (typeof key === "string" && key >= 0)))
-    $c_sys_trap("an array element with attributes");
+  if ($is(o, "indexed") && ($fold(isElementKey, key) ?? isElementKey(key))) {
+    if (!d.enumerable || !d.writable || !d.configurable || !("value" in d))
+      $unsupported("an array element with attributes", o);
+    return ((o[key] = key === "length" ? throwReadOnly() : d.value), o);
+  }
   const existed = $hasOwn(o, key);
   const old = existed ? $attributes(o, key) : UNLISTED | READ_ONLY | PERMANENT;
-  const found = existed ? $raw("peek", o, key) : undefined;
+  const found = existed ? $raw("describe", o, key) : undefined;
   const was = found instanceof Accessor ? found : undefined;
   const isData = "value" in d || "writable" in d;
   if (existed && old & PERMANENT) {
-    if (old & ACCESSOR) $c_sys_trap("redefining an accessor that is not configurable");
     const changes = was
       ? isData || ("get" in d && get !== was.$$get) || ("set" in d && set !== was.$$set)
       : isAccessor || (old & READ_ONLY && (d.writable || ("value" in d && !Object.is(d.value, found))));
@@ -256,49 +295,68 @@ function defineProperty(o, name, d) {
   if (flags || o instanceof Error) $attributes(o, key, flags);
   return o;
 }
-function describe(o, key) {
+function describe(o, name) {
+  "use inherited";
+  const key = toKey(name, "string");
+  if ($is(o, "shared") && !$hasOwn(o, "$$inherited")) return $unsupported("describing a member of a built-in");
   if (!hasOwn(o, key)) return;
   const flags = flagsOf(o, key);
-  if (flags & ACCESSOR) $c_sys_trap("the descriptor of an accessor");
-  const found = $raw("peek", o, key);
+  const found = $raw("describe", o, key);
   if (found instanceof Accessor)
     return { get: found.$$get, set: found.$$set, enumerable: !(flags & UNLISTED), configurable: !(flags & PERMANENT) };
   return {
-    value: ownValue(o, key),
+    value:
+      o instanceof RegExp && key === "lastIndex"
+        ? o.$$lastIndex
+        : $is(o, "object")
+          ? $ownValue(o, key)
+          : key === "length"
+            ? o.length
+            : o[indexOf(key)],
     writable: !(flags & READ_ONLY),
     enumerable: !(flags & UNLISTED),
     configurable: !(flags & PERMANENT),
   };
 }
 function ownNames(o) {
-  if (typeof o !== "object" || o === null || $prototypeOf(o) === ARGUMENTS || o instanceof Error || o instanceof RegExp)
-    return $c_sys_trap("listing the hidden properties of a built-in");
+  if (!$is(o, "object")) return typeof o === "string" ? [...keysOf(o, false), "length"] : keysOf(o, false);
+  if ($is(o, "shared")) return ask("listing the properties of a built-in", o.$$path).split("\n").slice(1);
+  if ($is(o, "closure") && $is(o, "constructor")) return $unsupported(".prototype of a run-time function", o);
   const out = [];
   if ($is(o, "indexed")) for (let i = 0; i < o.length; i++) $present(o, i) && $push(out, `${i}`);
-  if ($is(o, "array")) $push(out, "length");
+  if (o instanceof RegExp) $push(out, "lastIndex");
+  if (($is(o, "indexed") && !$is(o, "typed")) || $is(o, "closure")) $push(out, "length");
+  if ($is(o, "closure")) $push(out, "name");
   const names = [];
   $keys(names, o, 2);
   return append(out, names);
 }
 function ownSymbols(o) {
+  if (o == null) return badReceiver();
   const names = [];
   if ($is(o, "host")) return arrayFrom(forward(Object.getOwnPropertySymbols, undefined, o));
   if ($is(o, "object")) $keys(names, o, 6);
   return append([], names);
 }
 const ownKeys = o => append(ownNames(o), ownSymbols(o));
-function assignSlowly(to, from, ...except) {
-  if (from == null) return;
-  for (const key of keysOf(from, false))
-    if (!except.includes(key))
-      to[key] = $is(from, "indexed") || !$is(from, "object") ? from[key] : $ownValue(from, key);
-  const symbols = [];
-  if ($is(from, "remote")) {
-    for (const key of Object.getOwnPropertySymbols(from))
-      if (Object.prototype.propertyIsEnumerable.call(from, key)) to[key] = from[key];
-  } else if ($is(from, "object")) $keys(symbols, from, 4);
-  for (const key of symbols) to[key] = from[key];
-}
+const copier = defines =>
+  function copySlowly(to, from, ...except) {
+    if (from == null) return;
+    for (const key of namesOf(from, false)) {
+      if (except.includes(key) || !isStillOwn(from, key)) continue;
+      const value = $is(from, "indexed") || !$is(from, "object") ? from[key] : $ownValue(from, key);
+      defines ? $define(to, key, value) : (to[key] = value);
+    }
+    const symbols = [];
+    if ($is(from, "remote")) {
+      for (const key of Object.getOwnPropertySymbols(from))
+        if (Object.prototype.propertyIsEnumerable.call(from, key)) to[key] = from[key];
+    } else if ($is(from, "object")) $keys(symbols, from, 4);
+    for (const key of symbols) if (!except.includes(key)) to[key] = from[key];
+  };
+const [assignSlowly, spreadSlowly] = [copier(false), copier(true)];
+const allHave = (o, flags) =>
+  ownKeys(o).every(key => ((flagsOf(o, key) | (flagsOf(o, key) & ACCESSOR && READ_ONLY)) & flags) === flags);
 /** The accessors of an object literal are closures in its internal slots. */
 function accessorFor(getter, setter) {
   const { get, set } = {
@@ -309,11 +367,11 @@ function accessorFor(getter, setter) {
       this[setter](value);
     },
   };
-  return { get: getter && get, set: setter && set, enumerable: true, configurable: true };
+  return { get: getter && get, set: setter && set, getter, setter, enumerable: true, configurable: true };
 }
 function defineProperties(o, descriptors) {
   objectOnly(o);
-  for (const key of keysOf(descriptors, false)) defineProperty(o, key, ownValue(descriptors, key));
+  for (const key of namesOf(descriptors, false)) defineProperty(o, key, ownValue(descriptors, key));
   for (const key of ownSymbols(descriptors)) defineProperty(o, key, ownValue(descriptors, key));
   return o;
 }
@@ -328,11 +386,14 @@ implement(Object, {
   },
   getOwnPropertyNames: ownNames,
   getOwnPropertySymbols: ownSymbols,
-  isFrozen: o => !$is(o, "object") || !!($attributes(o, undefined) & READ_ONLY),
+  isFrozen: o =>
+    !$is(o, "object") ||
+    !!($attributes(o, undefined) & READ_ONLY) ||
+    (__mentions.closing && !Object.isExtensible(o) && allHave(o, READ_ONLY | PERMANENT)),
   isExtensible: o => $is(o, "object") && !($attributes(o, undefined) & 16),
   setPrototypeOf: (o, proto) => ($prototypeOf(o) === proto ? o : $unsupported("changing a prototype at run time", o)),
-  seal: o => ($is(o, "object") ? $unsupported("sealing at run time", o) : o),
-  preventExtensions: o => ($is(o, "object") ? $unsupported("sealing at run time", o) : o),
+  seal: o => ($is(o, "object") && $freeze(o, PERMANENT), o),
+  preventExtensions: o => ($is(o, "object") && $freeze(o, 0), o),
 });
 implement(Object.prototype, {
   propertyIsEnumerable(key) {
@@ -344,23 +405,26 @@ implement(Object.prototype, {
   },
 });
 implement(Reflect, {
-  apply: (f, self, args) => $call(f, self, ...arrayFrom(args)),
+  apply: (f, self, args) => $call(f, self, ...listOf(args)),
   construct: (F, args, target = F) =>
-    target === F ? new F(...arrayFrom(args)) : $unsupported("Reflect.construct with a new target"),
+    target === F ? new F(...listOf(args)) : $unsupported("Reflect.construct with a new target"),
   get: (o, key, ...self) =>
     !self.length || self[0] === o
-      ? objectOnly(o)[key]
+      ? THROUGH.get(objectOnly(o), key)
       : __mixed
         ? forward(Reflect.get, undefined, o, key, ...self)
         : $c_sys_trap("this use of Reflect.get"),
   has: (o, key) => key in o,
   getPrototypeOf: o => prototypeOf(objectOnly(o)),
   setPrototypeOf: (o, proto) => $unsupported("changing a prototype at run time", objectOnly(o)),
-  preventExtensions: o => $unsupported("sealing at run time", objectOnly(o)),
+  preventExtensions: o => ($freeze(objectOnly(o), 0), true),
   getOwnPropertyDescriptor: (o, key) => describe(objectOnly(o), key),
   ownKeys: o => ownKeys(objectOnly(o)),
 });
-implement(Symbol, { for: name => $fold(Symbol.for, `${name}`) ?? symbolFor(`@${name}`, `${name}`) });
+implement(Symbol, {
+  keyFor: s => (typeof s !== "symbol" ? badReceiver() : s.$$key[0] === "@" ? s.$$description : undefined),
+  for: name => $fold(Symbol.for, `${name}`) ?? symbolFor(`@${name}`, `${name}`),
+});
 implement(Error, { captureStackTrace: o => (o instanceof Error ? undefined : $unsupported("error.stack")) });
 
 // A weak collection is a Map that drops the keys which nothing else counts, each time it has doubled.
@@ -380,7 +444,7 @@ __native(sweep, (map, limit) => {
   return 2 * map.size + 8;
 });
 function weakKey(key, what) {
-  if (typeof key === "symbol") $unsupported("a symbol as a weak key");
+  if (typeof key === "symbol" && Symbol.keyFor(key) === undefined) return key;
   return Object(key) === key ? key : throwTypeError(`${what} must be objects or non-registered symbols`);
 }
 class WeakMap {
@@ -617,6 +681,16 @@ Object.assign(globalThis, {
   queueMicrotask: job => void $push(jobs, job),
 });
 globalThis.__annotations = { region: body => $region(body), noHeap: body => $noHeap(body) };
+const READ_ERRORS = [
+  ["EPERM", -1, "operation not permitted"],
+  ["ENOENT", -2, "no such file or directory"],
+  ["EACCES", -13, "permission denied"],
+  ["ENOTDIR", -20, "not a directory"],
+  ["EISDIR", -21, "illegal operation on a directory"],
+  ["EMFILE", -24, "too many open files"],
+  ["ENAMETOOLONG", -36, "name too long"],
+  ["ELOOP", -40, "too many symbolic links encountered"],
+];
 /** What works of the host's globals and modules. Their other members exist, but are unsupported. */
 const HOST = {
   Buffer: {
@@ -626,13 +700,17 @@ const HOST = {
       if (!__mixed) return $unsupported("the host API Buffer.from");
       if (source instanceof ArrayBuffer) return viewOfBuffer($typed("Buffer", 0), source, rest[0], rest[1]);
       if ($is(source, "host")) return forward(Buffer.from, Buffer, source, ...rest);
+      source = primitiveIn(source) ?? source;
       const items =
         typeof source === "string"
           ? ask("encoding text", source, textOnly(rest[0]) || "utf8", "latin1")
           : objectOnly(source).type === "Buffer"
             ? source.data
             : source;
-      if (items.length === undefined) return $c_sys_trap("Buffer.from of this object");
+      if (items.length === undefined)
+        return throwTypeError(
+          "The first argument must be of type string or an instance of Buffer, ArrayBuffer, or Array or an Array-like Object.",
+        );
       const out = $typed("Buffer", $max(indexOf(items.length), 0));
       for (let i = 0; i < out.length; i++) out[i] = typeof items === "string" ? items.charCodeAt(i) : +items[i];
       return out;
@@ -717,8 +795,13 @@ const HOST = {
           : $c_sys_trap("readFileSync without a path and utf8");
       const text = $c_sys_read(path);
       if (text !== undefined) return text;
-      const error = new Error(`${$c_sys_read_error()}: cannot read '${path}'`);
-      error.code = $c_sys_read_error();
+      const code = $c_sys_read_error();
+      const [, errno, meaning] = READ_ERRORS.find(entry => entry[0] === code) ?? [code, -4094, "unknown error"];
+      const error = new Error(`${code}: ${meaning}, ${code === "EISDIR" ? "read" : `open '${path}'`}`);
+      error.code = code;
+      if (code !== "EISDIR") error.path = path;
+      error.syscall = code === "EISDIR" ? "read" : "open";
+      error.errno = errno;
       throw error;
     },
   },

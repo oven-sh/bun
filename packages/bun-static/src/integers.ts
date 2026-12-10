@@ -96,6 +96,14 @@ export class Integers {
       if (v.op !== "binary") for (const a of ingredients(v)) if (guessed.has(a)) this.small.add(a);
     if (this.any) this.#liveness(instance);
   }
+  /** No greater magnitude is possible. */
+  bound(v: Instr, depth = 0): number {
+    if (!this.guessed.has(v)) return Math.max(-v.type.lo, v.type.hi);
+    if (this.small.has(v)) return 2 ** 31;
+    if (depth > 6) return 2 ** 53;
+    const [a, b = 0] = ingredients(v).map(x => this.bound(x, depth + 1));
+    return Math.min(v.x === "*" ? a * b : a + b, 2 ** 53);
+  }
   get any() {
     return this.guessed.size + this.hits.size > 0;
   }

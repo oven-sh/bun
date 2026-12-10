@@ -40,6 +40,7 @@ function ask(what, ...values) {
   for (const value of values) sendPrimitive(value);
   return answer();
 }
+const withCode = (error, code) => ((error.code = code), error);
 function answer() {
   "use shared";
   $c_host_number(0);
@@ -47,6 +48,8 @@ function answer() {
   const error = $c_host_take_text();
   const text = $c_host_take_text();
   if (!error) return text;
+  const code = $c_host_take_text();
+  if (code) throw withCode(new TypeError(text), code);
   throw error === "RangeError"
     ? new RangeError(text)
     : error === "SyntaxError"
@@ -67,7 +70,7 @@ const bigintOperators = {};
 function bigintOperator(op, unary) {
   const compares = op in { lt: 0, le: 0, gt: 0, ge: 0 };
   return (left, right) => {
-    const a = toPrimitive(left, op === "+" ? "default" : "number");
+    const a = toPrimitive(left, op === "+" ? "default" : op === "tostring" ? "string" : "number");
     if (op === "tostring") return textOfPrimitive(a);
     if (op === "tonumber")
       return typeof a !== "bigint"
@@ -96,6 +99,26 @@ implement(BigInt.prototype, {
     return this;
   },
 });
+
+for (const name of ["setBigUint64", "setBigInt64"])
+  implement(DataView.prototype, {
+    [name](position, given, little) {
+      const offset = +position;
+      const x = toPrimitive(given, "number");
+      const digits =
+        typeof x === "number" ? throwTypeError("Invalid argument type in ToBigInt operation") : BigInt(x).$$value;
+      const sign = digits[0] === "-" ? -1 : 1;
+      let [high, low] = [0, 0];
+      for (let i = +(sign < 0); i < digits.length; i++) {
+        const sum = low * 10 + sign * ($c_str_code(digits, i) - 48);
+        high = (high * 10 + Math.floor(sum / 2 ** 32)) | 0;
+        low = sum >>> 0;
+      }
+      const at = positionIn(this.$$view, offset, 8);
+      $c_bytes_set(this.$$view, little ? at : at + 4, 4, +!little, low | 0);
+      $c_bytes_set(this.$$view, little ? at + 4 : at, 4, +!little, high);
+    },
+  });
 
 // Symbols. The key of one is "#" and a well-known name, or "@" and a name in the registry.
 
@@ -139,12 +162,11 @@ function sender(objects, ids, writes) {
         $c_host_text(o.$$pattern.source),
         $c_host_text(o.$$pattern.flags),
         sendPrimitive(o.$$lastIndex));
+    else if (primitiveIn(o) !== undefined) ($c_host_text("primitive"), send(o.$$primitive));
     else if (o instanceof Date) ($c_host_text("date"), $c_host_number(o.$$time));
     else if ($is(o, "closure")) ($c_host_text("closure"), $c_host_text(o.$$name), $c_host_number(o.$$length));
-    else
-      $c_host_text(
-        o instanceof Promise ? "promise" : typeof o === "function" ? "function" : $is(o, "array") ? "array" : "object",
-      );
+    else if ($is(o, "array")) ($c_host_text("array"), $c_host_number(o.length));
+    else $c_host_text(o instanceof Promise ? "promise" : typeof o === "function" ? "function" : "object");
   }
   return x => {
     "use reserve";
@@ -212,6 +234,7 @@ function sweepHostObjects() {
 
 function engine(operation, ...values) {
   "use reserve";
+  "use shared";
   $c_host_text(operation);
   for (const value of values) send(value);
   return awaitEngine();
@@ -377,8 +400,10 @@ function serve(request, values) {
       return $call(object, name, ...tail(values, 2));
     case Op.NEW:
       return $is(object, "constructor") ? new object(...tail(values, 1)) : throwNoConstructor();
+    case Op.SOURCE:
+      return typeof object === "function" ? object.$$source : badReceiver();
     case Op.FREEZE:
-      return $freeze(object);
+      return $freeze(object, typeof name === "number" ? name & 7 : 0);
     case Op.METHOD:
       return callMethod(
         object instanceof Map
@@ -396,21 +421,23 @@ function serve(request, values) {
       );
   }
   const key = keyOnly(name);
+  if (request === Op.RESTRICT) return void $attributes(object, key, typeof value === "number" ? value & 7 : 0);
+  if (request === Op.ACCESSOR) {
+    const found = $raw("describe", object, key);
+    return found instanceof Accessor ? (value ? found.$$set : found.$$get) : undefined;
+  }
   if (request !== Op.SET && request !== Op.DEFINE && request !== Op.DELETE) return readExposed(request, object, key);
-  if ($is(object, "indexed")) {
-    if (typeof key === "number")
-      request === Op.DELETE ? delete object[key & 0x7fffffff] : (object[key & 0x7fffffff] = value);
-    else if (key === "length") object.length = arrayLength(typeof value === "number" ? value : NaN);
-    else $c_sys_trap("the engine changing a named property of a static array");
-  } else if (request === Op.DELETE) delete object[key];
+  if (request === Op.DELETE) delete object[key];
   else if (request === Op.SET) object[key] = value;
   else {
     if ($hasOwn(object, key) && $attributes(object, key)) $attributes(object, key, 0);
-    $define(object, key, value);
     const flags = values[3];
+    if (values.length > 4 && !__mentions.defining) cannot("the engine defining an accessor on a static object");
+    $define(object, key, __mentions.defining && values.length > 4 ? new Accessor(value, values[4]) : value);
     if (typeof flags === "number") $attributes(object, key, flags & 7);
   }
 }
+const cannot = what => $c_sys_trap(what);
 const keyOnly = x => (typeof x === "string" ? x : typeof x === "symbol" ? x : typeof x === "number" ? x : "");
 // Each of these exists twice, so that what is only shown does not mix with what is exposed.
 const onlyWrapped = () => o => {
@@ -430,32 +457,11 @@ const onlyWrapped = () => o => {
 const reader = () => (request, o, key) => {
   if (request === Op.PROTOTYPE) return $prototypeOf(o);
   if (request === Op.IS_CLOSED) return !!($attributes(o, undefined) & 16);
-  if (request !== Op.KEYS) {
-    if (!$is(o, "indexed"))
-      return request === Op.GET
-        ? o[key]
-        : $hasOwn(o, key)
-          ? wrapperFlags($attributes(o, key), $raw("peek", o, key))
-          : -1;
-    if (typeof key === "number")
-      return request === Op.GET ? o[key & 0x7fffffff] : $hasOwn(o, key & 0x7fffffff) ? $attributes(o, key) : -1;
-    if (key === "length") return request === Op.GET ? o.length : UNLISTED | PERMANENT | $attributes(o, undefined);
-  }
+  if (request === Op.GET) return key === "length" ? o.length : o[key];
+  if (request === Op.FLAGS) return $hasOwn(o, key) ? wrapperFlags(flagsOf(o, key), $raw("peek", o, key)) : -1;
   const names = [];
   $keys(names, o, 2);
-  if (request === Op.KEYS) return hostOnly(engine("list", ...names, ...ownSymbols(o)));
-  if (request === Op.FLAGS) return names.includes(key) ? $attributes(o, key) : -1;
-  return !$is(o, "indexed")
-    ? undefined
-    : key === "index"
-      ? o.index
-      : key === "input"
-        ? o.input
-        : key === "groups"
-          ? o.groups
-          : key === "raw"
-            ? o.raw
-            : $c_sys_trap("the engine reading a named property of a static array");
+  return hostOnly(engine("list", ...names, ...ownSymbols(o)));
 };
 const wrapperFlags = (flags, found) =>
   found instanceof Accessor ? (found.$$set ? flags & ~READ_ONLY : flags) | ACCESSOR : flags;
@@ -471,6 +477,10 @@ function inspect(subject, request, name, a, b) {
   const o = wrappedShown(subject);
   if (request === Op.METHOD) return o instanceof Map ? [...o] : o instanceof Set ? [...o] : undefined;
   if (request === Op.CALL) return o[CUSTOM_INSPECT](keyOnly(name), hostOnly(a), hostOnly(b));
+  if (request === Op.CONVERT)
+    return name === "toJSON"
+      ? o.toJSON("")
+      : toPrimitiveOrSymbol(o, name === "toString" || a === "string" ? "string" : "number");
   return readShown(request, o, keyOnly(name));
 }
 
@@ -516,10 +526,24 @@ Object.defineProperty(
   }),
 );
 globalThis.Date = Object.defineProperties(Date, {
+  length: { value: 7 },
   now: hidden(now),
   parse: hidden(text => +ask("making a date", "parse", `${text}`)),
   UTC: hidden((...args) => +ask("making a date", "UTC", ...args.map(n => +n))),
 });
+
+async function collectAsync(items, f, self) {
+  if (f !== undefined) $callable(f);
+  const out = [];
+  for await (const item of (items[Symbol.asyncIterator] ?? items[Symbol.iterator]) ? items : Array.from(items))
+    $push(out, f ? await $call(f, self, item, out.length) : item);
+  return out;
+}
+// During the build, the real one would make a promise that is not the prelude's.
+Array.fromAsync = function fromAsync(items, f = undefined, self) {
+  $runtimeOnly();
+  return collectAsync(items, f, self);
+};
 
 // The arguments that a built-in of the prelude looks into.
 for (const [holder, names] of [
@@ -540,16 +564,43 @@ for (const [holder, names] of [
 ])
   for (const name of names.split(" ")) __inspects(holder[name], 0);
 
-/** One class stands for these, so that a table which may be asked for "constructor" gains one type rather than eleven. */
-function inheritedMembers() {
-  return new Map(
-    Object.getOwnPropertyNames(Object.prototype)
-      .filter(key => key !== "__proto__")
-      .map(key => {
-        const f = Object.prototype[key];
-        const member = Object.create(Function.prototype, { name: { value: f.name }, length: { value: f.length } });
-        __alias(Object.assign(member, { $$inherited: true, $$source: `${f}` }), f);
-        return [key, member];
-      }),
-  );
+const opaques = new Map();
+/**
+ * Called by the compiler: what a computed key finds in place of a member of a built-in prototype.
+ * A few classes stand for all of them, so that a table which may be asked for "constructor" gains two types rather than twelve.
+ */
+function opaque(original, key, holder) {
+  if (opaques.has(original)) return opaques.get(original);
+  const member =
+    key === "__proto__" || key === "prototype"
+      ? original === Object.prototype
+        ? Object.defineProperty({ $$inherited: "Object.prototype" }, "__proto__", { value: null })
+        : { $$inherited: "a built-in prototype" }
+      : Object.assign(
+          Object.create(Function.prototype, { name: { value: original.name }, length: { value: original.length } }),
+          {
+            $$inherited: holder === Object.prototype ? "a method of Object.prototype" : "a built-in method",
+            $$source: `function ${original.name}() { [native code] }`,
+          },
+        );
+  __alias(member, original);
+  opaques.set(original, member);
+  return member;
 }
+const callInherited = function callee(x) {
+  "use rare";
+  // prettier-ignore
+  switch (callee.name) {
+    case "Object": return Object(x);
+    case "valueOf": return toObject(this);
+    case "toString": return `[object ${builtinTag(this)}]`;
+    case "toLocaleString": return `${toObject(this)}`;
+    case "hasOwnProperty": return hasOwn(this, x);
+    case "propertyIsEnumerable": return Object.prototype.propertyIsEnumerable.call(this, x);
+    case "isPrototypeOf": return Object.prototype.isPrototypeOf.call(this, x);
+  }
+  if (this == null || callee.name.startsWith("__define")) throwTypeError("invalid getter usage");
+};
+const constructInherited = function callee(x) {
+  return callee.name === "Object" ? Object(x) : throwNoConstructor();
+};

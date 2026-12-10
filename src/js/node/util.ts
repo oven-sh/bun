@@ -421,7 +421,7 @@ function styleText(format, text, options) {
     skipColorize = !require("internal/util/colors").shouldColorize(stream);
   }
 
-  const formatArray = $isJSArray(format) ? format : [format];
+  const formatArray = $isArray(format) ? format : [format];
 
   let openCodes = "";
   let closeCodes = "";

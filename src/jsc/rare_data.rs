@@ -240,10 +240,10 @@ pub struct RareData {
     pub node_quic_callbacks: JsCell<Strong>,
 
     /// The TLS 1.2 list assigned to `tls.DEFAULT_CIPHERS`.
-    tls_default_ciphers: JsCell<Option<Box<[u8]>>>,
+    pub(crate) tls_default_ciphers: JsCell<Option<Box<[u8]>>>,
 
     /// PEM blocks given to `tls.setDefaultCACertificates`, for clients built natively.
-    tls_default_ca: JsCell<Option<Box<[Box<[u8]>]>>>,
+    pub(crate) tls_default_ca: JsCell<Option<Box<[Box<[u8]>]>>>,
 
     // proxy_env_storage moved to VirtualMachine — see comment there on why
     // lazy RareData creation raced with worker spawn.
@@ -756,8 +756,8 @@ impl RareData {
         self.tls_default_ciphers.get().as_deref()
     }
 
-    pub(crate) fn set_tls_default_ciphers(&self, ciphers: Option<Box<[u8]>>) {
-        self.tls_default_ciphers.set(ciphers);
+    pub(crate) fn set_tls_default_ciphers(&self, ciphers: &[u8]) {
+        self.tls_default_ciphers.set(Some(ciphers.into()));
         self.drop_client_tls_defaults();
     }
 
@@ -766,13 +766,13 @@ impl RareData {
     }
 
     /// An empty list trusts nothing, as in Node.
-    pub(crate) fn set_tls_default_ca(&self, certs: Option<Box<[Box<[u8]>]>>) {
-        self.tls_default_ca.set(certs);
+    pub(crate) fn set_tls_default_ca(&self, certs: Box<[Box<[u8]>]>) {
+        self.tls_default_ca.set(Some(certs));
         self.drop_client_tls_defaults();
     }
 
     /// Both were built from the previous defaults. Open connections hold their own reference.
-    fn drop_client_tls_defaults(&self) {
+    pub(crate) fn drop_client_tls_defaults(&self) {
         self.default_client_ssl_ctx.set(None);
         self.http_client_tls_defaults.set(None);
         self.tls_defaults_version.update(|version| version + 1);
@@ -957,29 +957,31 @@ pub(crate) fn set_tls_default_ciphers(heap: &JsHeap<'_>, ciphers: &[u8]) {
     let global_this = unsafe { heap.global() };
     global_this
         .bun_vm()
-        .set_tls_default_ciphers(Some(ciphers.into()));
+        .rare_data()
+        .set_tls_default_ciphers(ciphers);
 }
 
 pub(crate) fn get_tls_default_ciphers<'a>(heap: &JsHeap<'a>) -> &'a [u8] {
     // SAFETY: only the VM is taken from it.
     let global_this = unsafe { heap.global() };
-    let vm = global_this.bun_vm();
-    vm.catch_up_on_tls_defaults();
-    match vm.tls_default_ciphers() {
+    let rare = global_this.bun_vm().rare_data();
+    match rare.tls_default_ciphers() {
         Some(c) => c,
         None => uws::get_default_ciphers().as_bytes(),
     }
 }
 
 pub fn get_default_ca() -> Option<&'static [Box<[u8]>]> {
-    let vm = VirtualMachine::get();
-    vm.catch_up_on_tls_defaults();
-    vm.tls_default_ca()
+    VirtualMachine::get().tls_default_ca()
 }
 
 pub fn set_default_ca(certs: Vec<bun_core::Utf8Bytes<'static>>) {
-    let certs = certs.into_iter().map(|cert| cert.into_vec().into());
-    VirtualMachine::get().set_tls_default_ca(Some(certs.collect()));
+    VirtualMachine::get().rare_data().set_tls_default_ca(
+        certs
+            .into_iter()
+            .map(|cert| cert.into_vec().into())
+            .collect(),
+    );
 }
 
 // ──────────────────────────────────────────────────────────────────────────

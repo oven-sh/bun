@@ -623,7 +623,7 @@ AsymmetricMatcherResult matchAsymmetricMatcher(JSGlobalObject* globalObject, JSV
 }
 
 // A reaction runs on the thread that settles the promise, but a native handler uses the sockets and other state of the thread
-// that added it. So it goes back there. If that thread has ended, it is as if the promise had never settled.
+// that added it. So it goes back there. It does not keep that thread alive.
 namespace NativeReaction {
 
 enum Field : unsigned {

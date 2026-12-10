@@ -80,10 +80,18 @@ fn global_resolver(global_this: &JSGlobalObject) -> &'static RefPtr<Resolver> {
         // The VM-global resolver serves every context of the realm.
         RefPtr::new(Resolver::setup(vm, None, options))
     });
-    let setting = &vm.realm_state().dns_servers;
-    setting.catch_up(&vm.applied_settings.dns_servers, |servers| {
-        resolver.replace_servers(&servers.unwrap_or_default())
-    });
+    if bun_core::js_threads::enabled() {
+        let servers = vm.realm_state().dns_servers.lock().clone();
+        if let Some(servers) = servers
+            && resolver
+                .realm_servers
+                .replace(Some(servers.clone()))
+                .as_ref()
+                != Some(&servers)
+        {
+            resolver.replace_servers(&servers);
+        }
+    }
     resolver
 }
 
@@ -1805,6 +1813,8 @@ pub(crate) struct Resolver {
     /// to query. `None`: the VM-global one, which is the realm's whatever the realm's context is
     /// called by then (`bun test --isolate` renews it for every file).
     made_in: Option<bun_jsc::ContextId>,
+    /// The `RealmState::dns_servers` that the default resolver of a thread has applied.
+    realm_servers: Cell<Option<bun_jsc::realm_state::DnsServers>>,
     pub(crate) vm: bun_ptr::BackRef<VirtualMachine>, // JSC_BORROW (BACKREF — VirtualMachine outlives the resolver; read-only after init)
     options: bun_dns_client::Options,
 
@@ -1958,6 +1968,7 @@ impl Resolver {
             ref_count: bun_ptr::RefCount::init(),
             client: JsCell::new(None),
             made_in,
+            realm_servers: Cell::new(None),
             vm: bun_ptr::BackRef::new(vm),
             options,
             event_loop_timer: EventLoopTimer::init_paused(EventLoopTimerTag::DNSResolver),
@@ -2512,10 +2523,10 @@ impl Resolver {
         let entries = Self::servers_from_js(cx.global(), servers.to_js());
         let entries = entries.inspect_err(|_| self.update_timer())?;
         self.replace_servers(&entries);
-        if self.made_in.is_none() {
-            let vm = VirtualMachine::get();
-            let setting = &vm.realm_state().dns_servers;
-            setting.publish(&vm.applied_settings.dns_servers, || Some(entries));
+        if bun_core::js_threads::enabled() && self.made_in.is_none() {
+            let servers = Some(entries.into());
+            self.realm_servers.set(servers.clone());
+            *VirtualMachine::get().realm_state().dns_servers.lock() = servers;
         }
         Ok(true)
     }

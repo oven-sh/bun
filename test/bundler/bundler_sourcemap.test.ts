@@ -2,7 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { bunEnv, bunExe, isWindows, tempDir } from "harness";
 import { mkfifo } from "mkfifo";
 import { readFileSync, symlinkSync, writeFileSync } from "node:fs";
-import { basename, dirname, join } from "node:path";
+import { basename, dirname, join, parse } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { SourceMapConsumer } from "source-map";
 
@@ -489,6 +489,54 @@ describe.concurrent("input source maps", () => {
     });
     await build(join(String(dir), "app"), "vendor/lib.js", "--sourcemap", "--outdir=out");
     expect((await load(dir, "app/out/lib.js")).map.sourcesContent).toEqual(["from disk", null]);
+  });
+
+  test.each([
+    ["linked/dist", "a.ts", "beside"],
+    ["linked/dist", "../src/a.ts", "in package"],
+    ["linked/dist", "../../loose/a.ts", lib("m")],
+    ["linked/dist", "../../app/a.ts", lib("m")],
+    ["loose", "a.ts", "loose"],
+    ["loose", "../linked/src/a.ts", lib("m")],
+    [".", "loose/a.ts", lib("m")],
+  ])("a map in %j, outside of the project, names %j", async (folder, source, contents) => {
+    using dir = tempDir("sourcemap", {
+      "package.json": "{}",
+      "app/a.ts": "project",
+      "loose/a.ts": "loose",
+      "linked/package.json": "{}",
+      "linked/src/a.ts": "in package",
+      "linked/dist/a.ts": "beside",
+      [`${folder}/lib.js`]: lib("m"),
+      [`${folder}/m`]: json({ sources: [source], sourcesContent: undefined }),
+    });
+    await build(join(String(dir), "app"), join("..", folder, "lib.js"), "--sourcemap", "--outdir=out");
+    expect((await load(dir, "app/out/lib.js")).map.sourcesContent).toEqual([contents]);
+  });
+
+  test("the root of the disk is not a project", async () => {
+    using dir = tempDir("sourcemap", {
+      "other/a.ts": "other",
+      "app/package.json": "{}",
+      "app/lib.js": lib("m"),
+      "app/m": json({ sources: ["../other/a.ts"], sourcesContent: undefined }),
+    });
+    await build(parse(String(dir)).root, join(String(dir), "app/lib.js"), "--sourcemap", `--outdir=${dir}/out`);
+    expect((await load(dir, "out/lib.js")).map.sourcesContent).toEqual([lib("m")]);
+  });
+
+  test("the contents in the map of a package are never empty", async () => {
+    using dir = tempDir("sourcemap", {
+      "node_modules/pkg/lib.js": lib("m"),
+      "node_modules/pkg/m": json({ sources: ["a.ts", "x://b.ts"], sourcesContent: ["", ""] }),
+    });
+    expect((await bundle(dir, "node_modules/pkg/lib.js")).map.sourcesContent).toEqual(["\n", "\n"]);
+  });
+
+  test("the map of a data URL is not used without contents", async () => {
+    const code = lib(`data:;base64,${btoa(json({ sourcesContent: undefined }))}`);
+    using dir = tempDir("sourcemap", { "entry.js": `import "data:text/javascript;base64,${btoa(code)}";` });
+    expect((await bundle(dir, "entry.js")).map.sourcesContent).toEqual([code]);
   });
 
   test.each(["without-contents", "../../outside"])("the map of a package is not used: %s", async url => {

@@ -811,7 +811,7 @@ The associated `*.js.map` sourcemap is a JSON file containing an equivalent `deb
 
 A CSS bundle gets a `*.css.map` sourcemap, which maps each rule to its source.
 
-If a bundled file has a `sourceMappingURL` comment, Bun follows it, so that the generated sourcemap points to the original source. Bun reads `data:` URLs, and local files in the same package or project. In code that a plugin returns, Bun only follows `data:` URLs. Bun ignores the sourcemap of a package if any of its sources is missing, or if it is far larger than the file. An invalid sourcemap does not fail the build. The development server, `--compile` and `--dts` do not follow these comments or generate CSS sourcemaps.
+If a bundled file has a `sourceMappingURL` comment, Bun follows it, so that the generated sourcemap points to the original source. Bun reads `data:` URLs, and local files in the same package or project. In code that a plugin returns, Bun only follows `data:` URLs. Bun ignores the sourcemap of a package if any of its sources is missing, or if it is far larger than the file. For a file outside the working directory, Bun reads missing sources only from the package or folder of that file, and ignores the sourcemap if one is still missing or if that folder contains the working directory. An invalid sourcemap does not fail the build. The development server, `--compile` and `--dts` do not follow these comments or generate CSS sourcemaps.
 
 ### minify
 

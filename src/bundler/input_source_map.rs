@@ -22,13 +22,15 @@ const SOURCE_EXTENSIONS: &[&[u8]] = &[
 ];
 
 /// What a map names ends up in the output's map, which is often published. So it can only name files
-/// of its own package, or of the project if it is not in a package.
+/// of its own package, or of the project if it is not in a package, or else of its own directory.
 struct Reader<'a> {
     root: &'a [u8],
+    is_in_project: bool,
 }
 
 impl<'a> Reader<'a> {
-    fn new(dir: &'a [u8], is_dependency: bool) -> Self {
+    /// `None` for a directory above the project, which can hold any number of others.
+    fn new(dir: &'a [u8], is_dependency: bool) -> Option<Self> {
         let cwd = bun_paths::fs::FileSystem::instance().top_level_dir();
         let is_package = |dir: &&[u8]| {
             let mut parent = bun_paths::dirname_or_root(dir);
@@ -40,13 +42,22 @@ impl<'a> Reader<'a> {
                 || (is_dependency && !bun_paths::fs::Path::init(dir).is_dependency())
         };
         let contains_cwd = |dir: &&[u8]| bun_paths::strip_prefix(cwd, dir).is_some();
-        let root = bun_paths::ancestors(dir).find(|dir| is_package(dir) || contains_cwd(dir));
-        Self {
-            // On Windows, the working directory can be on another drive.
-            root: root
-                .or_else(|| bun_paths::ancestors(dir).last())
-                .unwrap_or(dir),
-        }
+        let is_below_cwd = |path: &[u8]| bun_paths::strip_prefix(path, cwd).is_some();
+        let is_cwd_whole_disk = bun_paths::ancestors(cwd).nth(1).is_none();
+        let is_in_project = is_below_cwd(dir) && !is_cwd_whole_disk;
+        let root = bun_paths::ancestors(dir)
+            .find(|dir| is_package(dir) || contains_cwd(dir))
+            .filter(|root| is_in_project || is_package(root));
+        let linked_package = || {
+            bun_paths::ancestors(dir)
+                .take_while(|dir| !contains_cwd(dir))
+                .find(|dir| bun_sys::exists(&Path::from_parts(&[dir, b"package.json"])))
+        };
+        let own_directory = || Some(dir).filter(|dir| !contains_cwd(dir));
+        Some(Self {
+            root: root.or_else(linked_package).or_else(own_directory)?,
+            is_in_project,
+        })
     }
 
     /// Published maps have sources like "../../src/index.ts", which is also a file of the project.
@@ -132,11 +143,14 @@ pub(crate) fn load(
     let url = source.text_for_range(comment);
     let is_dependency = source.path.is_dependency();
     let budget = &mut budget_for(source, is_dependency);
-    let mut files =
-        (source.path.is_file() && bun_paths::is_absolute(source.path.text)).then(|| {
-            let dir = bun_paths::dirname_or_root(source.path.text);
-            (Reader::new(dir, is_dependency), Cow::Borrowed(dir))
-        });
+    let mut files = None;
+    if source.path.is_file() && bun_paths::is_absolute(source.path.text) {
+        let dir = bun_paths::dirname_or_root(source.path.text);
+        let Some(reader) = Reader::new(dir, is_dependency) else {
+            return Ok(None);
+        };
+        files = Some((reader, Cow::Borrowed(dir)));
+    }
 
     let json = match DataURL::parse(url).map_err(|err| err.name())? {
         Some(data_url) => Some(data_url.decode_data().map_err(|err| err.name())?),
@@ -182,9 +196,20 @@ pub(crate) fn load(
         }
     }
 
-    // Whatever reads the output's map next looks for missing contents on disk, without these limits.
-    let has_contents = map.sources.iter().all(|it| it.quoted_contents.is_some());
-    Ok((has_contents || !is_dependency).then_some(map))
+    let is_own_code = !is_dependency
+        && !source.path.is_data_url()
+        && files.is_none_or(|(reader, _)| reader.is_in_project);
+    if !is_own_code {
+        // Whatever reads the output's map next looks for missing or empty contents on disk, without these limits.
+        for original in &mut map.sources {
+            match original.quoted_contents.as_deref() {
+                None => return Ok(None),
+                Some(b"\"\"") => original.set_contents(b"\n"),
+                Some(_) => {}
+            }
+        }
+    }
+    Ok(Some(map))
 }
 
 pub(crate) fn warn_about_invalid_map(log: &Log, source: &Source, comment: Range, reason: &str) {

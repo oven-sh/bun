@@ -846,7 +846,13 @@ impl Printer<'_, '_, '_, '_, '_> {
                 is_await,
             } => {
                 self.word(if is_await { b"for await(" } else { b"for(" });
+                let start = self.text.len();
                 self.head_of_loop(left);
+                // `for (async of` begins an arrow function.
+                if !is_await && self.text[start..] == *b"async" {
+                    self.text.insert(start, b'(');
+                    self.text.push(b')');
+                }
                 self.word(b"of");
                 self.expression(expr, Level::Comma, Around::default());
                 self.text.push(b')');

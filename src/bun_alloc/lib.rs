@@ -22,8 +22,12 @@ pub enum LinkedSignatures {}
 // Re-exports
 // ──────────────────────────────────────────────────────────────────────────
 
-pub use bun_mimalloc_sys::mimalloc;
+#[cfg(not(miri))]
+pub use bun_malloc as mimalloc;
 pub mod c_thunks;
+#[cfg(miri)]
+#[path = "miri.rs"]
+pub mod mimalloc;
 
 // PORTING.md §Allocators: AST crates thread an `Arena`; non-AST use Vec/Box
 // (global mimalloc). `Arena` is the real per-heap `MimallocArena` — unlike
@@ -93,7 +97,6 @@ pub const USE_MIMALLOC: bool = cfg!(not(bun_asan));
 // ── Allocator modules: per-module disposition (PORTING.md §Allocators) ──
 //
 //   MimallocArena            → prefer `bun_alloc::Arena` (= bumpalo::Bump)
-//   basic                    → `impl GlobalAlloc for Mimalloc` above is the canonical impl
 pub mod stack_fallback;
 
 /// Raw alloc/free matching the `#[global_allocator]` (`mi_*` normally, libc under ASAN).
@@ -381,86 +384,6 @@ macro_rules! oom_from_alloc {
             fn from(_: $crate::AllocError) -> Self { <$t>::OutOfMemory }
         }
     )+ };
-}
-
-/// The mimalloc-backed `#[global_allocator]` payload.
-///
-/// Per PORTING.md "Prereq for every crate":
-/// `#[global_allocator] static ALLOC: bun_alloc::Mimalloc = bun_alloc::Mimalloc;`
-/// must be set at the binary root before any `Box`/`Rc`/`Arc`/`Vec` mapping is valid.
-///
-/// Uses mimalloc's
-/// `MI_MAX_ALIGN_SIZE` (16) fast-path: alignments ≤16 go through `mi_malloc`,
-/// larger through `mi_malloc_aligned`. `mi_free` handles both.
-pub struct Mimalloc;
-
-use mimalloc::MI_MAX_ALIGN_SIZE;
-
-// SAFETY: mimalloc's allocator contract matches GlobalAlloc's:
-//   - `mi_malloc`/`mi_malloc_aligned` return null on failure or a ptr to ≥size
-//     bytes aligned to ≥layout.align() (when align > MI_MAX_ALIGN_SIZE we use
-//     the explicit aligned variant).
-//   - `mi_free` accepts any ptr returned by either alloc fn (mimalloc tracks
-//     alignment internally via the page metadata).
-//   - `mi_zalloc*` zero-fills.
-//   - `mi_realloc_aligned` preserves min(old_size, new_size) bytes.
-unsafe impl core::alloc::GlobalAlloc for Mimalloc {
-    #[inline]
-    unsafe fn alloc(&self, layout: core::alloc::Layout) -> *mut u8 {
-        mimalloc::mi_malloc_auto_align(layout.size(), layout.align()).cast()
-    }
-
-    #[inline]
-    unsafe fn alloc_zeroed(&self, layout: core::alloc::Layout) -> *mut u8 {
-        mimalloc::mi_zalloc_auto_align(layout.size(), layout.align()).cast()
-    }
-
-    #[inline]
-    unsafe fn dealloc(&self, ptr: *mut u8, _layout: core::alloc::Layout) {
-        // SAFETY: `GlobalAlloc::dealloc` contract — `ptr` was returned by one of
-        // the mimalloc alloc paths above; `mi_free` reads size/align from page metadata.
-        unsafe { mimalloc::mi_free(ptr.cast()) }
-    }
-
-    #[inline]
-    unsafe fn realloc(
-        &self,
-        ptr: *mut u8,
-        layout: core::alloc::Layout,
-        new_size: usize,
-    ) -> *mut u8 {
-        // `mi_realloc` leaves a block where it is while it stays half full, and a list that grew by doubling is always more than half
-        // full: `shrink_to_fit` and `into_boxed_slice` gave nothing back. Whoever shrinks a block keeps it, so it moves to a block of its
-        // size. Of a large block the end was never touched and takes no memory.
-        const LARGEST_BLOCK_MOVED: usize = 64 << 10;
-        if new_size < layout.size()
-            && new_size > 0
-            && layout.size() <= LARGEST_BLOCK_MOVED
-            && layout.align() <= MI_MAX_ALIGN_SIZE
-            // SAFETY: `ptr` is a live mimalloc allocation.
-            && mimalloc::mi_good_size(new_size) < unsafe { mimalloc::mi_usable_size(ptr.cast()) }
-        {
-            let moved: *mut u8 = mimalloc::mi_malloc(new_size).cast();
-            if !moved.is_null() {
-                // SAFETY: both blocks hold `new_size` bytes and are distinct, and `ptr` is not used again.
-                unsafe {
-                    core::ptr::copy_nonoverlapping(ptr, moved, new_size);
-                    mimalloc::mi_free(ptr.cast());
-                }
-                return moved;
-            }
-        }
-        // SAFETY: `GlobalAlloc::realloc` contract — `ptr` is a live mimalloc
-        // allocation with `layout`; `mi_realloc*` preserves the `min(old, new)` prefix.
-        unsafe {
-            if layout.align() <= MI_MAX_ALIGN_SIZE {
-                mimalloc::mi_realloc(ptr.cast(), new_size)
-            } else {
-                mimalloc::mi_realloc_aligned(ptr.cast(), new_size, layout.align())
-            }
-        }
-        .cast()
-    }
 }
 
 // ──────────────────────────────────────────────────────────────────────────
@@ -1709,7 +1632,6 @@ impl<ValueType, const COUNT: usize> BSSOnceMap<ValueType, COUNT> {
 // `basic` module selection
 // ──────────────────────────────────────────────────────────────────────────
 
-// The real impl is `impl GlobalAlloc for Mimalloc` above.
 #[path = "basic.rs"]
 pub mod basic;
 

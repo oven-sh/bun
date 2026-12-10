@@ -10,35 +10,27 @@ use crate::webcore::CookieMap;
 
 use super::request_context::RequestContext;
 
-// The eight monomorphizations of `NewRequestContext` (ssl × debug × mux),
+// The four monomorphizations of `NewRequestContext` (ssl × mux),
 // where mux = HTTP/2 or HTTP/3.
-type HttpCtx = RequestContext<false, false, false>;
-type HttpsCtx = RequestContext<true, false, false>;
-type DebugHttpCtx = RequestContext<false, true, false>;
-type DebugHttpsCtx = RequestContext<true, true, false>;
-type HttpMuxCtx = RequestContext<false, false, true>;
-type HttpsMuxCtx = RequestContext<true, false, true>;
-type DebugHttpMuxCtx = RequestContext<false, true, true>;
-type DebugHttpsMuxCtx = RequestContext<true, true, true>;
+type HttpCtx = RequestContext<false, false>;
+type HttpsCtx = RequestContext<true, false>;
+type HttpMuxCtx = RequestContext<false, true>;
+type HttpsMuxCtx = RequestContext<true, true>;
 
 // The `bun_ptr::impl_tagged_ptr_union!` macro hits the orphan rule from
 // outside `bun_ptr`, so store `(tag: u8, ptr: *mut ())` as two fields.
 // A tagged-pointer pack would be 8 bytes instead of 16. AnyRequestContext is
 // stored inside `webcore::Request` (one per in-flight request); if profiling
 // flags the extra 8 bytes, move the impl_tagged_ptr_union! invocation into
-// `bun_ptr` for these eight types.
+// `bun_ptr` for these four types.
 #[repr(u8)]
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum CtxTag {
     None = 0,
     Http,
     Https,
-    DebugHttp,
-    DebugHttps,
     HttpMux,
     HttpsMux,
-    DebugHttpMux,
-    DebugHttpsMux,
 }
 
 #[derive(Copy, Clone)]
@@ -58,27 +50,23 @@ impl AnyRequestContext {
 pub(crate) struct AnyRequestContextRef(AnyRequestContext);
 
 /// Internal: maps each `RequestContext` monomorphization to its tag so
-/// `AnyRequestContext::init` is generic over the eight types without `TypeList`.
+/// `AnyRequestContext::init` is generic over the four types without `TypeList`.
 pub trait CtxKind {
     const TAG: CtxTag;
 }
 
-const fn ctx_tag_for(ssl: bool, dbg: bool, mux: bool) -> CtxTag {
-    match (ssl, dbg, mux) {
-        (false, false, false) => CtxTag::Http,
-        (true, false, false) => CtxTag::Https,
-        (false, true, false) => CtxTag::DebugHttp,
-        (true, true, false) => CtxTag::DebugHttps,
-        (false, false, true) => CtxTag::HttpMux,
-        (true, false, true) => CtxTag::HttpsMux,
-        (false, true, true) => CtxTag::DebugHttpMux,
-        (true, true, true) => CtxTag::DebugHttpsMux,
+const fn ctx_tag_for(ssl: bool, mux: bool) -> CtxTag {
+    match (ssl, mux) {
+        (false, false) => CtxTag::Http,
+        (true, false) => CtxTag::Https,
+        (false, true) => CtxTag::HttpMux,
+        (true, true) => CtxTag::HttpsMux,
     }
 }
 
-// One impl over the const parameters, so that no caller spells the eight concrete types.
-impl<const SSL: bool, const DBG: bool, const MUX: bool> CtxKind for RequestContext<SSL, DBG, MUX> {
-    const TAG: CtxTag = ctx_tag_for(SSL, DBG, MUX);
+// One impl over the const parameters, so that no caller spells the four concrete types.
+impl<const SSL: bool, const MUX: bool> CtxKind for RequestContext<SSL, MUX> {
+    const TAG: CtxTag = ctx_tag_for(SSL, MUX);
 }
 
 impl AnyRequestContext {
@@ -92,7 +80,7 @@ impl AnyRequestContext {
 
 /// Dispatch `$body` to the concrete RequestContext type behind the tagged
 /// pointer. The pointer types only differ in their const-generic parameters
-/// (ssl/debug/mux), so every method body is identical — this collapses what
+/// (ssl/mux), so every method body is identical — this collapses what
 /// used to be hand-written switch arms per accessor.
 ///
 /// Rust closures cannot be generic over
@@ -113,12 +101,8 @@ macro_rules! dispatch {
             CtxTag::None => $default,
             CtxTag::Http => arm!(HttpCtx),
             CtxTag::Https => arm!(HttpsCtx),
-            CtxTag::DebugHttp => arm!(DebugHttpCtx),
-            CtxTag::DebugHttps => arm!(DebugHttpsCtx),
             CtxTag::HttpMux => arm!(HttpMuxCtx),
             CtxTag::HttpsMux => arm!(HttpsMuxCtx),
-            CtxTag::DebugHttpMux => arm!(DebugHttpMuxCtx),
-            CtxTag::DebugHttpsMux => arm!(DebugHttpsMuxCtx),
         }
     }};
     // Raw-pointer variant: hands the typed `*mut T` to `$body`. For `end_chunk`,
@@ -136,12 +120,8 @@ macro_rules! dispatch {
             CtxTag::None => $default,
             CtxTag::Http => arm!(HttpCtx),
             CtxTag::Https => arm!(HttpsCtx),
-            CtxTag::DebugHttp => arm!(DebugHttpCtx),
-            CtxTag::DebugHttps => arm!(DebugHttpsCtx),
             CtxTag::HttpMux => arm!(HttpMuxCtx),
             CtxTag::HttpsMux => arm!(HttpsMuxCtx),
-            CtxTag::DebugHttpMux => arm!(DebugHttpMuxCtx),
-            CtxTag::DebugHttpsMux => arm!(DebugHttpsMuxCtx),
         }
     }};
 }

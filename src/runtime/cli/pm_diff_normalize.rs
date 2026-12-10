@@ -638,12 +638,17 @@ fn print_js<'a>(
         mangled_props: None,
         ..Default::default()
     };
-    let print_ast = if options.source_map {
-        bun_js_printer::print_ast::<false, true>
-    } else {
-        bun_js_printer::print_ast::<false, false>
-    };
-    print_ast(&mut printer, arena, ast, symbols, source, print_opts).ok()?;
+    bun_js_printer::print_ast(
+        &mut printer,
+        arena,
+        ast,
+        symbols,
+        source,
+        print_opts,
+        false,
+        options.source_map,
+    )
+    .ok()?;
     Some(Printed {
         text: printer.ctx.buffer.list,
         map: chunk.into_inner(),

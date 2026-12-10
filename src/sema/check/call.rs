@@ -160,6 +160,8 @@ pub(super) struct FlowLoopCheck {
     pushed_at: usize,
     /// `Checker::inference_contexts.len()` when it began.
     contexts: usize,
+    /// A call that has a context-sensitive argument isn't listed in `calls`.
+    skips_context_sensitive: bool,
     /// The type is computed, and `check_expression` visits the expression.
     pub(super) is_walk: bool,
     /// The last signature of each call, with the index from which computing it tainted frames.
@@ -591,13 +593,14 @@ impl<'p, 's> Checker<'p, 's> {
 
     /// Call before the type is computed of an expression that `check_expression_in_flow_loop` then checks. Returns false if
     /// no loop is being analyzed. Otherwise pop `flow_loop_checks` after that check.
-    pub(super) fn begin_flow_loop_check(&mut self) -> bool {
+    pub(super) fn begin_flow_loop_check(&mut self, skips_context_sensitive: bool) -> bool {
         let Some(pushed_at) = self.flow_loop_pushed_at() else {
             return false;
         };
         self.flow_loop_checks.push(FlowLoopCheck {
             pushed_at,
             contexts: self.inference_contexts.len(),
+            skips_context_sensitive,
             is_walk: false,
             calls: Default::default(),
         });
@@ -632,9 +635,15 @@ impl<'p, 's> Checker<'p, 's> {
         call: ExprId,
         resolved: ResolvedCall,
         serial: u64,
+        is_nested: bool,
     ) {
         let pushed_at = self.flow_loop_pushed_at();
         if self.rejected_at >= serial || resolved.ret == TypeId::UNRESOLVED {
+            return;
+        }
+        let skips_context_sensitive = is_nested
+            || (self.flow_loop_checks.last()).is_some_and(|it| it.skips_context_sensitive);
+        if skips_context_sensitive && self.has_context_sensitive_argument(file, call) {
             return;
         }
         let taint = self.lowest_taint_since(serial);
@@ -758,13 +767,17 @@ impl<'p, 's> Checker<'p, 's> {
             self.store_errors_of_call_in_loop(file, call, reported);
         }
         if is_in_progress {
-            return self.keep_nested_resolution(
+            let resolved = self.keep_nested_resolution(
                 file,
                 call,
                 resolved,
                 (left, assigned_within, serial),
                 reported,
             );
+            if !self.flow_loop_checks.is_empty() {
+                self.note_signature_in_flow_loop(file, call, resolved, serial, true);
+            }
+            return resolved;
         }
         if let Some(stored) = stored
             && !self.is_in_flow_loop()
@@ -790,7 +803,7 @@ impl<'p, 's> Checker<'p, 's> {
             self.reported.extend(reported);
         }
         if !self.flow_loop_checks.is_empty() {
-            self.note_signature_in_flow_loop(file, call, resolved, serial);
+            self.note_signature_in_flow_loop(file, call, resolved, serial, false);
         }
         resolved
     }
@@ -3359,10 +3372,9 @@ impl<'p, 's> Checker<'p, 's> {
     /// `getResolvedSignature` calls it: the callee is checked with `resolvingSignature` in place
     /// and the resolution stack reset. Returns true if the call is deferred.
     pub(super) fn defers_call_of_generic_function(&mut self, file: FileId, e: ExprId) -> bool {
-        let is_in_progress = self.is_in_flight(Query::Call(file, e));
-        if !self.enter(Query::Call(file, e)) {
+        let Some(is_in_progress) = self.enter_call(file, e) else {
             return false;
-        }
+        };
         let resolution_start = self.resolution_start;
         if !is_in_progress {
             self.resolution_start = self.stack.len();
@@ -3933,9 +3945,10 @@ impl<'p, 's> Checker<'p, 's> {
         }
         let resolved = self.resolved_signature(file, call);
         // `resolveUntypedCall`, `resolveErrorCall`: a signature that yields `any` has no
-        // parameters.
+        // parameters. `super(..)` yields `void` whatever its signature yields.
         let Some(sig) = resolved.sig else {
-            return (self.has_any_flag(resolved.ret)).then_some(TypeId::ANY);
+            let is_super_call = matches!(hir[hir[id].callee].kind, ExprKind::Super);
+            return (is_super_call || self.has_any_flag(resolved.ret)).then_some(TypeId::ANY);
         };
         let params = self.sig_params_with_first(sig, 0);
         let param = match params.last() {

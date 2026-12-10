@@ -327,11 +327,6 @@ impl MergedReport {
 
 pub mod text {
     use super::*;
-    // The `pretty_fmt!` macro only accepts literal `true`/`false` today,
-    // so call the runtime rewriter for the `ENABLE_COLORS` const-generic sites.
-    // PERF: runtime `pretty_fmt` allocates a small Vec per call — if hot,
-    // hoist into `const` once the proc-macro lands.
-    use bun_core::output::pretty_fmt;
 
     pub fn write_format_with_values<const ENABLE_COLORS: bool>(
         filename: &[u8],
@@ -344,9 +339,9 @@ pub mod text {
     ) -> bun_io::Result<()> {
         if ENABLE_COLORS {
             if failed {
-                writer.write_all(&pretty_fmt::<true>("<r><b><red>"))?;
+                writer.write_all(bun_core::pretty_fmt!("<r><b><red>", true).as_bytes())?;
             } else {
-                writer.write_all(&pretty_fmt::<true>("<r><b><green>"))?;
+                writer.write_all(bun_core::pretty_fmt!("<r><b><green>", true).as_bytes())?;
             }
         }
 
@@ -359,13 +354,13 @@ pub mod text {
             b' ',
             max_filename_length - filename.len() + usize::from(!indent_name),
         )?;
-        writer.write_all(&pretty_fmt::<ENABLE_COLORS>("<r><d> | <r>"))?;
+        writer.write_all(bun_core::pretty_str!(ENABLE_COLORS, "<r><d> | <r>").as_bytes())?;
 
         if ENABLE_COLORS {
             if vals.functions < failing.functions {
-                writer.write_all(&pretty_fmt::<true>("<b><red>"))?;
+                writer.write_all(bun_core::pretty_fmt!("<b><red>", true).as_bytes())?;
             } else {
-                writer.write_all(&pretty_fmt::<true>("<b><green>"))?;
+                writer.write_all(bun_core::pretty_fmt!("<b><green>", true).as_bytes())?;
             }
         }
 
@@ -379,13 +374,13 @@ pub mod text {
         //     // }
         // }
         // write!(writer, "{:>8.2}", vals.stmts * 100.0)?;
-        writer.write_all(&pretty_fmt::<ENABLE_COLORS>("<r><d> | <r>"))?;
+        writer.write_all(bun_core::pretty_str!(ENABLE_COLORS, "<r><d> | <r>").as_bytes())?;
 
         if ENABLE_COLORS {
             if vals.lines < failing.lines {
-                writer.write_all(&pretty_fmt::<true>("<b><red>"))?;
+                writer.write_all(bun_core::pretty_fmt!("<b><red>", true).as_bytes())?;
             } else {
-                writer.write_all(&pretty_fmt::<true>("<b><green>"))?;
+                writer.write_all(bun_core::pretty_fmt!("<b><green>", true).as_bytes())?;
             }
         }
 
@@ -420,7 +415,7 @@ pub mod text {
             true,
         )?;
 
-        writer.write_all(&pretty_fmt::<ENABLE_COLORS>("<r><d> | <r>"))?;
+        writer.write_all(bun_core::pretty_str!(ENABLE_COLORS, "<r><d> | <r>").as_bytes())?;
 
         let mut executable_lines_that_havent_been_executed = report
             .lines_which_have_executed
@@ -433,19 +428,16 @@ pub mod text {
 
         let mut iter = executable_lines_that_havent_been_executed.iterator::<true, true>();
 
-        // `concat!(pretty_fmt!(..), "{}")` requires a literal; split into a
-        // prefix `write_all` + plain `write!` so the const-generic `ENABLE_COLORS` can
-        // route through the runtime rewriter.
-        let red = pretty_fmt::<ENABLE_COLORS>("<red>");
-        let comma = pretty_fmt::<ENABLE_COLORS>("<r><d>,<r>");
+        let red = bun_core::pretty_str!(ENABLE_COLORS, "<red>");
+        let comma = bun_core::pretty_str!(ENABLE_COLORS, "<r><d>,<r>");
 
         let mut is_first = true;
         let mut emit =
             |writer: &mut dyn bun_io::Write, start: usize, end: usize| -> bun_io::Result<()> {
                 if !core::mem::take(&mut is_first) {
-                    writer.write_all(&comma)?;
+                    writer.write_all(comma.as_bytes())?;
                 }
-                writer.write_all(&red)?;
+                writer.write_all(red.as_bytes())?;
                 if start == end {
                     write!(writer, "{}", start + 1)
                 } else {
@@ -1160,8 +1152,8 @@ fn print_for_coverage(path: &[u8], text: &[u8]) -> Option<bun_core::MutableStrin
             .collect(),
     );
     let chunk = core::cell::Cell::new(None);
-    // ASCII_ONLY = true: the chunk is an `InternalSourceMap`, not VLQ text.
-    bun_js_printer::print_ast::<true, true>(
+    // `is_bun_platform`: the chunk is an `InternalSourceMap`, not VLQ text.
+    bun_js_printer::print_ast(
         &mut bun_js_printer::BufferPrinter::init(bun_js_printer::BufferWriter::init()),
         &arena,
         &ast,
@@ -1172,6 +1164,8 @@ fn print_for_coverage(path: &[u8], text: &[u8]) -> Option<bun_core::MutableStrin
             source_map_handler: Some(&chunk),
             ..Default::default()
         },
+        /* is_bun_platform */ true,
+        /* generate_source_map */ true,
     )
     .ok()?;
     Some(chunk.into_inner()?.buffer)

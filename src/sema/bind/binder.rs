@@ -3040,6 +3040,12 @@ impl<'f, 's> Binder<'f, 's> {
         }
     }
 
+    fn call_flow_of_comma_operand(&mut self, e: ExprId) {
+        let before = self.flow;
+        self.maybe_call_flow(e);
+        self.b.has_calls_in_comma_expressions |= self.flow != before;
+    }
+
     fn switch(&mut self, id: StmtId, expr: ExprId, cases: Span<CaseId>) {
         let me = Parent::Stmt(id);
         let post = self.branch_label();
@@ -4035,14 +4041,19 @@ impl<'f, 's> Binder<'f, 's> {
                 self.pop_scope();
             }
         }
-        // `FullSignature`
-        if !self.f.jsdoc_types.is_empty() && self.f.jsdoc_type(JsDocTypeOwner::Fn(id)).is_some() {
-            if has_body_locals {
-                self.push_scope(ScopeKind::ReturnType(id), SymbolId::NONE);
-            }
-            self.jsdoc_type(JsDocTypeOwner::Fn(id));
-            if has_body_locals {
-                self.pop_scope();
+        if !self.f.jsdoc_types.is_empty() {
+            // `FullSignature`, `checkUnmatchedJSDocParameters`
+            for owner in [JsDocTypeOwner::Fn(id), JsDocTypeOwner::Arguments(id)] {
+                if self.f.jsdoc_type(owner).is_none() {
+                    continue;
+                }
+                if has_body_locals {
+                    self.push_scope(ScopeKind::ReturnType(id), SymbolId::NONE);
+                }
+                self.jsdoc_type(owner);
+                if has_body_locals {
+                    self.pop_scope();
+                }
             }
         }
         match f.body {
@@ -5722,11 +5733,11 @@ impl<'f, 's> Binder<'f, 's> {
             }
             // Each side of a comma may be a call that asserts something or never returns.
             if op == BinOp::Comma {
-                self.maybe_call_flow(left);
+                self.call_flow_of_comma_operand(left);
             }
             self.expr(right, me);
             if op == BinOp::Comma {
-                self.maybe_call_flow(right);
+                self.call_flow_of_comma_operand(right);
             }
             match self.b.parent_of_expr(node) {
                 Parent::Expr(parent) if node != root => node = parent,

@@ -413,7 +413,10 @@ impl PackageManager {
                                 let string_buf = self.lockfile.buffers.string_bytes.as_slice();
                                 Output::err(
                                     err,
-                                    "failed to parse package.json for <b>{}<r>",
+                                    bun_core::pretty_str!(
+                                        stderr,
+                                        "failed to parse package.json for <b>{}<r>"
+                                    ),
                                     format_args!(
                                         "{}",
                                         bun_core::fmt::for_terminal(resolution.fmt_url(string_buf))

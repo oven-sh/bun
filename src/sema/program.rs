@@ -2485,8 +2485,7 @@ trait Resolve<'s>: std::ops::Deref<Target = Files<'s>> {
     fn synthetic_default(&self, usage: impl Usage, module: Sym) -> Option<Sym> {
         let exporter = self.module_value(module);
         self.synthetic_default_with(usage, module, &mut |name| {
-            let found = self.export(exporter, name);
-            Some(self.has_syntactic_default(found.or_else(|| self.export(module, name))?))
+            Some(self.has_syntactic_default(self.export(exporter, name)?))
         })
     }
 
@@ -5664,7 +5663,7 @@ fn output_path_errors(
             None => errors.push(problem),
         }
     }
-    if options.no_emit {
+    if options.no_emit || options.is_only_checked {
         return (errors, common);
     }
     // Before TypeScript 6 it was the common directory of the sources, with or without a

@@ -131,6 +131,19 @@ const scenarios: Record<string, () => unknown> = {
     return [...moved.subarray(0, 3)];
   },
 
+  "path changes after it is validated"() {
+    fs.writeFileSync("a", "truncated");
+    fs.writeFileSync("ab", "whole");
+    const path = Buffer.from("ab");
+    const options = {
+      get encoding() {
+        new Thread(() => (path[1] = 0)).join();
+        return "utf8" as const;
+      },
+    };
+    return fs.readFileSync(path, options);
+  },
+
   "readSync into WebAssembly memory"() {
     fs.writeFileSync("file", "abc");
     const bytes = new Uint8Array(new WebAssembly.Memory({ initial: 1 }).buffer);

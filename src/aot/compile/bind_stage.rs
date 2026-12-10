@@ -7,6 +7,7 @@ use super::program_reach::{
     find_left_out_code_seeding_last, find_root_folders_spelled,
 };
 use super::summary::{collect_names_followed, collect_program_file_paths, encode_forms};
+use super::thread_use::{ThreadUse, kept_code_can_observe_threads};
 use super::{BoundBuild, BoundProject, Build, LoadedBuild};
 use crate::builtins::{BuiltinValuePaths, RuntimeModule, builtin_type_paths, table};
 use crate::diagnostic_codes::Code;
@@ -1470,6 +1471,11 @@ impl Build<'_> {
                 (application, runtime)
             },
         );
+        if self.thread_use == ThreadUse::Found
+            && !kept_code_can_observe_threads(files.application, &application.left_out)
+        {
+            self.thread_use = ThreadUse::None;
+        }
         self.say_why_forms_under_written_types_are_refused(loaded, &application.graph);
         let page_manifests = self.bundle_pages(loaded, &application.graph);
         if application.graph.errors().is_empty() {

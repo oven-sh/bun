@@ -103,6 +103,24 @@ const kept: object[] = [Bun.mmap("sparse", { shared: false })];
 for (let i = 1; i < 300000; i++) kept.push({ ["a" + (i & 1023)]: 1, ["b" + (i >> 10)]: 2 });
 console.log(kept.length);
 `,
+      // What the mapping leaves is enough for malloc to go on behind the first 16 MB of Structures, and less than the rows of the next 16 MB.
+      "churning.ts": `
+import { readFileSync, truncateSync, writeFileSync } from "node:fs";
+function makeShapes(round: number) {
+  const kept: object[] = [];
+  for (let i = 0; i < 60000; i++) kept.push({ ["a" + round + "_" + (i & 255)]: 1, ["b" + (i >> 8)]: 2 });
+  return kept.length;
+}
+let sum = makeShapes(0);
+Bun.gc(true);
+const [limitInMB, leftInKB] = process.argv.slice(2).map(Number);
+const file = "sparse-" + leftInKB;
+writeFileSync(file, "");
+truncateSync(file, (limitInMB * 1024 - Number(/^VmData:\\s+(\\d+) kB$/m.exec(readFileSync("/proc/self/status", "utf8"))![1]) - leftInKB) * 1024);
+const mapping = Bun.mmap(file, { shared: false });
+for (let round = 1; round < 8; round++) sum += makeShapes(round);
+console.log(sum, mapping.length > 0);
+`,
       // Each thread keeps about 25 MB of Structures, and a read caches an answer for each.
       "shapes.js": `
 function tagOf(object) { return object.tag; }
@@ -143,6 +161,7 @@ if (Bun.isMainThread) {
       canLimitAddressSpace && build([], join(cwd, "writable"), "writable.ts"),
       canLimitAddressSpace && build([], join(cwd, "shapes"), "shapes.js"),
       canLimitAddressSpace && build([], join(cwd, "crowded"), "crowded.ts"),
+      canLimitAddressSpace && build([], join(cwd, "churning"), "churning.ts"),
     ]);
   });
   afterAll(() => folder?.[Symbol.dispose]());
@@ -258,6 +277,18 @@ if (Bun.isMainThread) {
       ...printsProgramOutput,
       stdout: "300000\n",
     });
+  });
+
+  test.skipIf(!isOvercommitted)("a collection makes room for Structures where little data is left", async () => {
+    const leftInKB = [256, 600, 900];
+    expect(
+      await Promise.all(
+        leftInKB.map(async left => ({
+          left,
+          ...(await run([...withLimitOnData(5300), join(cwd, "churning"), "5300", String(left)], cwd, bunEnv)),
+        })),
+      ),
+    ).toEqual(leftInKB.map(left => ({ left, ...printsProgramOutput, stdout: "480000 true\n" })));
   });
 
   // Both charge a process for what VmData counts. The heap of Structures has 4096 MB, and its table of rows 256 MB.

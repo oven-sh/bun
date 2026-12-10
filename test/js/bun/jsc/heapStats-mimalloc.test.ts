@@ -145,8 +145,8 @@ describe("heapStats() mimalloc integration", () => {
   });
 
   // The limit counts what is writable, used or not. Beside malloc's first arena, of 128 MB or 1 GB, these leave room for no structure
-  // heap, or for one of 32 MB. Not ASAN: its shadow memory is beyond any such limit. Not debug: its engine has another allocator.
-  test.concurrent.skipIf(!isLinux || isASAN || isDebug).each([188, 245, 1084, 1140])(
+  // heap. Not ASAN: its shadow memory is beyond any such limit. Not debug: its engine has another allocator.
+  test.concurrent.skipIf(!isLinux || isASAN || isDebug).each([188, 1084])(
     "the structure heap grows within a limit of %d MB on data",
     async limit => {
       await using proc = Bun.spawn({
@@ -218,22 +218,22 @@ describe("heapStats() mimalloc integration", () => {
     },
   );
 
-  // A private mapping of a file takes all but 16 MB, as an arena of malloc may. The shapes take about 50 MB of the heap.
+  // A private mapping of a file takes all but 10 MB, as an arena of malloc may. The shapes take 28 MB of a heap of 32 MB or more.
   const isOvercommitted = isLinux && readFileSync("/proc/sys/vm/overcommit_memory", "utf8") !== "2\n";
-  test.concurrent.skipIf(!isOvercommitted || isASAN || isDebug)(
-    "a structure heap that fits a limit on data keeps its room",
-    async () => {
+  test.concurrent.skipIf(!isOvercommitted || isASAN || isDebug).each([245, 1140, 3000])(
+    "a structure heap that fits a limit of %d MB on data keeps its room",
+    async limit => {
       using dir = tempDir("structure-heap-room", { sparse: "" });
       await using proc = Bun.spawn({
         cmd: [
-          ...["sh", "-c", `ulimit -d ${3000 * 1024} && exec "$@"`, "sh", bunExe(), "-e"],
+          ...["sh", "-c", `ulimit -d ${limit * 1024} && exec "$@"`, "sh", bunExe(), "-e"],
           `
           const fs = require("fs");
           Bun.gc(true);
-          const left = 3000 - (Number(/^VmData:\\s+(\\d+) kB$/m.exec(fs.readFileSync("/proc/self/status", "utf8"))[1]) >> 10);
-          fs.truncateSync("sparse", (left - 16) * 2 ** 20);
+          const left = ${limit} - (Number(/^VmData:\\s+(\\d+) kB$/m.exec(fs.readFileSync("/proc/self/status", "utf8"))[1]) >> 10);
+          fs.truncateSync("sparse", (left - 10) * 2 ** 20);
           const kept = [Bun.mmap("sparse", { shared: false })];
-          for (let i = 1; i < 300000; i++) kept.push({ ["a" + (i & 1023)]: 1, ["b" + (i >> 10)]: 2 });
+          for (let i = 1; i < 225000; i++) kept.push({ ["a" + (i & 1023)]: 1, ["b" + (i >> 10)]: 2 });
           console.log(kept.length);
           `,
         ],
@@ -243,7 +243,7 @@ describe("heapStats() mimalloc integration", () => {
         stderr: "inherit",
       });
       const [stdout, exitCode] = await Promise.all([proc.stdout.text(), proc.exited]);
-      expect(stdout).toBe("300000\n");
+      expect(stdout).toBe("225000\n");
       expect(exitCode).toBe(0);
     },
   );

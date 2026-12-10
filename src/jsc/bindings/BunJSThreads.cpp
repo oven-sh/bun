@@ -88,6 +88,7 @@ extern "C" EncodedJSValue Bun__JSThreads__createConcurrentAccessError(JSGlobalOb
 extern "C" const void* Bun__JSThreads__willStartThread(void* bunVM);
 extern "C" void Bun__JSThreads__didFinishThread(const void* group);
 extern "C" void Bun__JSThreads__runNativeThread(const void* group, const ScopedLambda<void()>*);
+extern "C" uint32_t Bun__JSThreads__contextIdentifier(void* bunVM);
 extern "C" void Bun__JSThreads__attachGlobal(void* bunVM, JSGlobalObject*);
 extern "C" void Bun__JSThreads__runThread(const ScopedLambda<void()>*);
 extern "C" void Bun__JSThreads__didRequestTermination(void* bunVM);
@@ -176,7 +177,7 @@ class ThreadHost final : public ThreadScheduler::Client {
         DeferGCForAWhile deferGC(vm);
         clientData->defaultGlobalObject = globalObject;
         state.ownerOfRejectedPromises = constructEmptyObject(globalObject);
-        state.context = WebCore::ScriptExecutionContext::createForRealm(globalObject, WebCore::ScriptExecutionContext::generateIdentifier());
+        state.context = WebCore::ScriptExecutionContext::createForRealm(globalObject, Bun__JSThreads__contextIdentifier(clientData->bunVM));
         Bun__JSThreads__attachGlobal(clientData->bunVM, globalObject);
     }
 

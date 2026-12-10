@@ -1404,7 +1404,7 @@ impl<'a> BundleOptions<'a> {
     /// These fields are owned as `Box`,
     /// so a per-worker clone allocates. Profile if it shows up on a hot path;
     /// the hot fields (`define`, `loaders`, `conditions`) are O(dozens) entries.
-    pub(crate) fn for_worker(&self) -> BundleOptions<'a> {
+    pub fn for_worker(&self) -> BundleOptions<'a> {
         debug_assert!(
             self.defines_loaded,
             "BundleOptions::for_worker requires configure_defines() to have run on the parent",

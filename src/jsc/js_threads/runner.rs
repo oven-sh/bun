@@ -549,6 +549,6 @@ pub fn post_to_owner(global: &JSGlobalObject, cell: JSValue, function: PostedFun
 /// Calls `function` with `value` in a task of the thread that made the realm.
 pub fn post_to_root(global: &JSGlobalObject, value: JSValue, function: PostedFunction) {
     let vm = global.bun_vm();
-    let root = vm.js_thread_group().map(|group| &group.root_handle);
-    post(root.unwrap_or(vm.handle_ref()), global, value, function);
+    let root = (vm.js_thread_group()).map_or_else(|| vm.handle_ref(), |group| &group.root_handle);
+    post(root, global, value, function);
 }

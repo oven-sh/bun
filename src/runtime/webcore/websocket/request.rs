@@ -261,7 +261,9 @@ impl Request {
 
     /// `NO_PROXY` is for a proxy that script named too.
     pub(super) fn use_proxy(&mut self, proxy: Option<Proxy>) {
-        let env = VirtualMachine::get().env_loader();
+        let vm = VirtualMachine::get();
+        vm.take_realm_settings();
+        let env = vm.env_loader();
         self.proxy = proxy
             .filter(|_| self.unix_socket_path.is_none() && !env.is_no_proxy(&self.host, self.port));
     }

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "root.h"
+#include "SharedNative.h"
 #include "JSDOMGlobalObject.h"
 #include "JSDOMWrapper.h"
 #include "BunClientData.h"
@@ -58,7 +59,7 @@ struct BlobImplRefDerefTraits {
 using BlobRefPtr = RefPtr<BlobImpl, RawPtrTraits<BlobImpl>, BlobImplRefDerefTraits>;
 
 // TODO: Now that `bun.webcore.Blob` is ref-counted, can `RefPtr<Blob>` be replaced with `Blob`?
-class Blob : public RefCounted<Blob> {
+class Blob : public Bun::SharedNative<Blob> {
 public:
     BlobImpl* impl() const
     {

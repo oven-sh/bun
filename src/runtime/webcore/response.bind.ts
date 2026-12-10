@@ -3,29 +3,32 @@ import * as table from "../../codegen/builtins/lib.ts";
 
 const js = { capability: "js", throws: true } as const;
 const getter = { getter: b.any.returning("string"), capability: "js" } as const;
+/** Of what does not change. */
+const fixed = { ...getter, threads: "any" } as const;
 const cached = { ...getter, cache: true, ...js } as const;
 const headers = { ...cached, getter: b.any.returning("Headers") } as const;
 /** Reads the whole body. */
-const read = { returns: b.any.returning("Promise"), ...js } as const;
+const read = { returns: b.any.returning("Promise"), ...js, threads: "forwarded" } as const;
 
 /** Members of the trait `BodyMixin`. */
 const body = {
   rustTraits: ["crate::webcore::body::BodyMixin"],
   arrayBuffer: read,
   blob: read,
-  body: { ...cached, getter: b.any.returning("ReadableStream", "null") },
+  body: { ...cached, getter: b.any.returning("ReadableStream", "null"), threads: "owner" },
   bodyUsed: { getter: b.bool, capability: "js" },
   bytes: read,
   formData: read,
   json: { ...read, typedResultForm: { form: "ParsedBody", source: "this" } },
   text: read,
-  textStream: { returns: b.any.returning("ReadableStream"), ...js },
+  textStream: { returns: b.any.returning("ReadableStream"), ...js, threads: "owner" },
 } as const;
 const clone = (name: "Request" | "Response") =>
   ({ returns: b.any.returning(name), ...js, passThis: true, rustName: "do_clone", length: 1 }) as const;
 
 export const Request = b.class({
   rustPath: "crate::webcore::Request",
+  threads: "claimed",
   refCounted: true,
   thisValue: "js_ref",
   final: false,
@@ -43,23 +46,23 @@ export const Request = b.class({
     body: body.body,
     bodyUsed: body.bodyUsed,
     bytes: body.bytes,
-    cache: getter,
+    cache: fixed,
     clone: clone("Request"),
-    credentials: getter,
-    destination: getter,
+    credentials: fixed,
+    destination: fixed,
     formData: body.formData,
-    headers,
-    integrity: getter,
+    headers: { ...headers, threads: "any" },
+    integrity: fixed,
     json: body.json,
-    method: getter,
-    mode: getter,
-    redirect: getter,
+    method: fixed,
+    mode: fixed,
+    redirect: fixed,
     referrer: getter,
-    referrerPolicy: getter,
-    signal: { getter: b.any.returning("AbortSignal"), capability: "js", cache: true },
+    referrerPolicy: fixed,
+    signal: { getter: b.any.returning("AbortSignal"), capability: "js", cache: true, threads: "any" },
     text: body.text,
     textStream: body.textStream,
-    url: cached,
+    url: { ...cached, threads: "any" },
   },
 });
 
@@ -67,6 +70,7 @@ const factory = { args: { args: b.any.variadic }, returns: b.any.returning("Resp
 
 export const Response = b.class({
   rustPath: "crate::webcore::Response",
+  threads: "claimed",
   refCounted: true,
   thisValue: "js_ref",
   overridesToJS: true,
@@ -86,13 +90,13 @@ export const Response = b.class({
     formData: body.formData,
     headers,
     json: body.json,
-    ok: { getter: b.bool },
-    redirected: { getter: b.bool },
-    status: { getter: b.u16 },
+    ok: { getter: b.bool, threads: "any" },
+    redirected: { getter: b.bool, threads: "any" },
+    status: { getter: b.u16, threads: "any" },
     statusText: cached,
     text: body.text,
     textStream: body.textStream,
-    type: getter,
+    type: fixed,
     url: cached,
   },
   static: {

@@ -201,6 +201,11 @@ function mergeMasks(a: AsyncLocalStorage[] | undefined, b: AsyncLocalStorage[]):
   return merged;
 }
 
+function mask(frame: Frame, storage: AsyncLocalStorage) {
+  frame.masked = mergeMasks(frame.masked, [storage]);
+  frameMutations++;
+}
+
 // Node parity: dispose() is enterWith(previousStore), which on a fresh ALS
 // leaves a binding to undefined rather than removing it like run(). Like any
 // enterWith() residue, it is dropped at the next top-level checkpoint.
@@ -340,8 +345,8 @@ class AsyncLocalStorage<T = any> {
     // nodes; see Frame.masked.
     var top = get();
     if (top !== undefined && lookup(top, this) !== undefined) {
-      top.masked = mergeMasks(top.masked, [this]);
-      frameMutations++;
+      if (USES_THREADS) require("internal/threads").exclusively(() => mask(top!, this));
+      else mask(top, this);
     }
   }
 
@@ -530,6 +535,11 @@ interface HookCallbacks {
   promiseResolve?(asyncId: number): void;
 }
 
+function removeTickInitHook(hooks: unknown[], hook: unknown) {
+  const idx = hooks.indexOf(hook);
+  if (idx !== -1) hooks.splice(idx, 1);
+}
+
 function createHook(hook: HookCallbacks) {
   validateObject(hook, "hook");
   const { init, before, after, destroy, promiseResolve } = hook;
@@ -573,8 +583,8 @@ function createHook(hook: HookCallbacks) {
     disable() {
       if (enabledInit !== undefined) {
         const hooks = require("internal/async_hooks_tick").tickInitHooks;
-        const idx = hooks.indexOf(enabledInit);
-        if (idx !== -1) hooks.splice(idx, 1);
+        if (USES_THREADS) require("internal/threads").exclusively(() => removeTickInitHook(hooks, enabledInit));
+        else removeTickInitHook(hooks, enabledInit);
         enabledInit = undefined;
       }
       if (this[kHookEnabled]) {

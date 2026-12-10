@@ -1,0 +1,154 @@
+//! "Threads" in `docs/project/bindgen.mdx`.
+
+use core::cell::Cell;
+use core::ffi::c_void;
+use core::ptr::NonNull;
+
+use super::{Error, JsHeap, JsInstance, JsLocal, JsWrapper};
+use crate::{JSGlobalObject, JSValue, JsResult, VmHandle, WrapperGuard, js_threads};
+
+unsafe extern "C" {
+    fn Bun__Bindgen__forThisThread(cell: JSValue) -> JSValue;
+    fn Bun__Bindgen__retainOwningThread(cell: JSValue) -> *const c_void;
+    fn Bun__Bindgen__throwBelongsToAnotherThread(global: &JSGlobalObject, cell: JSValue);
+    safe fn Bun__Bindgen__suspendLocks() -> u32;
+    fn Bun__Bindgen__resumeLocks(token: u32);
+}
+
+impl JSValue {
+    /// Whether it is a cell that another thread has allocated.
+    #[inline]
+    pub fn belongs_to_another_thread(self) -> bool {
+        js_threads::enabled() && !js_threads::is_in_heap_of_this_thread(self)
+    }
+
+    /// Throws the `ConcurrentAccessError` of a cell that this thread may not use.
+    #[cold]
+    pub fn throw_belongs_to_another_thread(self, global: &JSGlobalObject) -> JsResult<()> {
+        assert!(self.is_cell());
+        // SAFETY: it is a cell.
+        crate::call_check_slow(global, || unsafe {
+            Bun__Bindgen__throwBelongsToAnotherThread(global, self)
+        })
+    }
+
+    /// This thread's stand-in for another thread's `AbortSignal` or `Performance`, which the value
+    /// keeps alive. Any other value as it is.
+    #[inline]
+    pub fn or_stand_in(self) -> JSValue {
+        if !self.belongs_to_another_thread() {
+            return self;
+        }
+        // SAFETY: only a cell belongs to a thread.
+        let stand_in = unsafe { Bun__Bindgen__forThisThread(self) };
+        if stand_in.is_empty() { self } else { stand_in }
+    }
+
+    /// As `as_class_ref`, of what `replace` makes of the value.
+    #[inline]
+    pub fn payload_of_replacement<T: JsInstance>(
+        &self,
+        replace: fn(JSValue) -> JSValue,
+    ) -> Option<WrapperGuard<'_, T>> {
+        let usable: JsLocal<'_> = JsLocal::from_raw(replace(*self));
+        usable.as_wrapper().map(JsWrapper::payload_guard)
+    }
+}
+
+impl<T> JsWrapper<'_, T> {
+    pub fn owning_thread(self) -> VmHandle {
+        // SAFETY: a wrapper is a cell, and C++ has counted the reference.
+        unsafe { VmHandle::from_ref(Bun__Bindgen__retainOwningThread(self.to_js()).cast()) }
+    }
+}
+
+impl<'a> JsHeap<'a> {
+    #[cold]
+    pub fn concurrent_access_error(&self, message: &str) -> Error<'a> {
+        let error = js_threads::create_concurrent_access_error(self.global_object(), message);
+        Error::from_value(JsLocal::new(self, error))
+    }
+}
+
+/// Who may use an instance of a `"claimed"` class. It only leaves `Shared`, under the lock of the wrapper.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Sharing {
+    /// The thread of the wrapper, without the lock.
+    Owned,
+    /// Whoever holds the lock. Nothing but the wrapper refers to it.
+    Shared,
+    /// Nobody. The thread that claimed it has an instance of its own, which stands in for it.
+    Moved,
+}
+
+pub trait Claimable: Sized {
+    /// `js_Name::struct_of`
+    fn struct_of(value: JSValue) -> *mut Self;
+    fn sharing(&self) -> &Cell<Sharing>;
+    /// Moves the contents into a new, `Owned` instance, which `wrapper` keeps alive.
+    fn move_to_this_thread(&self, wrapper: JSValue);
+    /// That instance.
+    fn stand_in(wrapper: JSValue) -> JSValue;
+}
+
+/// The instance that has the contents, unless they stay `Shared`. The caller holds the lock of `wrapper`.
+pub fn owned_form<T: Claimable>(this: &T, wrapper: JSValue, claims: bool) -> Option<JSValue> {
+    if claims && this.sharing().get() == Sharing::Shared {
+        if wrapper.belongs_to_another_thread() {
+            this.move_to_this_thread(wrapper);
+            this.sharing().set(Sharing::Moved);
+        } else {
+            this.sharing().set(Sharing::Owned);
+        }
+    }
+    match this.sharing().get() {
+        Sharing::Owned => Some(wrapper),
+        Sharing::Shared => None,
+        Sharing::Moved => Some(T::stand_in(wrapper)),
+    }
+}
+
+/// `None` if another thread has claimed it.
+#[inline]
+pub fn claim<T: Claimable>(guard: WrapperGuard<'_, T>) -> Option<WrapperGuard<'_, T>> {
+    #[inline(never)]
+    fn with_threads<T: Claimable>(this: &T, wrapper: JSValue) -> Option<(JSValue, NonNull<T>)> {
+        let _locker = js_threads::Locker::cell(wrapper);
+        let owned = owned_form(this, wrapper, true).filter(|it| !it.belongs_to_another_thread())?;
+        Some((owned, NonNull::new(T::struct_of(owned))?))
+    }
+
+    if !js_threads::enabled() {
+        return Some(guard);
+    }
+    let (owned, native) = with_threads(&*guard, guard.to_js())?;
+    // SAFETY: the struct of that wrapper.
+    Some(unsafe { WrapperGuard::from_parts(owned, native) })
+}
+
+/// Calls `f` if `value` is an instance that no thread has claimed. `f` runs no JavaScript.
+#[inline]
+pub fn if_shared<T: Claimable, R>(value: JSValue, f: impl FnOnce(&T) -> R) -> Option<R> {
+    if !js_threads::enabled() {
+        return None;
+    }
+    // SAFETY: the struct of that wrapper.
+    let this = WrapperGuard::locked(unsafe { WrapperGuard::new(&value, T::struct_of(value)) }?);
+    (this.sharing().get() == Sharing::Shared).then(|| f(&this))
+}
+
+/// Lets other threads at the receiver of a `"locked"` member that is done with it.
+#[inline]
+pub fn without_locks<R>(f: impl FnOnce() -> R) -> R {
+    let token = js_threads::enabled().then(|| Bun__Bindgen__suspendLocks());
+    let result = f();
+    if let Some(token) = token {
+        // SAFETY: from the call above, and `f` has unlocked what it has locked.
+        unsafe { Bun__Bindgen__resumeLocks(token) };
+    }
+    result
+}
+
+pub const fn assert_usable_by_any_thread<T: Sync>() {}
+
+pub const fn assert_usable_under_a_lock<T: Send>() {}

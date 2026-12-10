@@ -8,6 +8,7 @@
 #include "ZigGlobalObject.h"
 #include "GeneratedDomContext.h"
 #include "ErrorCode.h"
+#include "SharedNative.h"
 #include <JavaScriptCore/JSCInlines.h>
 #include <JavaScriptCore/InternalFunction.h>
 #include <JavaScriptCore/FunctionPrototype.h>
@@ -92,9 +93,11 @@ JSC_DEFINE_HOST_FUNCTION(callWebView, (JSGlobalObject * globalObject, CallFrame*
 // and marks transports dead on the next event loop tick — we don't touch JS
 // state here. Calling on an already-dead process is a no-op (kill(9) returns
 // ESRCH, discarded).
-JSC_DEFINE_HOST_FUNCTION(jsWebViewConstructorCloseAll, (JSGlobalObject*, CallFrame*))
+JSC_DEFINE_HOST_FUNCTION(jsWebViewConstructorCloseAll, (JSGlobalObject * globalObject, CallFrame*))
 {
     BUN_REMOVABLE_HOST_FUNCTION_DEFINITION(WebView, jsWebViewConstructorCloseAll);
+    if (Bun::throwIfSpawnedThread(globalObject, "Bun.WebView"_s)) [[unlikely]]
+        return {};
     Bun__WebView__closeAllForTermination();
     return JSValue::encode(jsUndefined());
 }
@@ -102,6 +105,8 @@ JSC_DEFINE_HOST_FUNCTION(jsWebViewConstructorCloseAll, (JSGlobalObject*, CallFra
 JSC_DEFINE_HOST_FUNCTION_WITH_ATTRIBUTES(constructWebView, __attribute__((minsize)), (JSGlobalObject * globalObject, CallFrame* callFrame))
 {
     BUN_REMOVABLE_HOST_FUNCTION_DEFINITION(WebView, constructWebView);
+    if (Bun::throwIfSpawnedThread(globalObject, "Bun.WebView"_s)) [[unlikely]]
+        return {};
     VM& vm = globalObject->vm();
     auto scope = DECLARE_THROW_SCOPE(vm);
 
@@ -346,7 +351,7 @@ JSC_DEFINE_HOST_FUNCTION_WITH_ATTRIBUTES(constructWebView, __attribute__((minsiz
 
     if (backend == WebViewBackend::Chrome) {
         // The CDP transport is one per process and belongs to the global that spawned it.
-        if (!zigGlobalObject->scriptExecutionContext()->isMainThread() || zigGlobalObject->vm().isThreadVM()) {
+        if (!zigGlobalObject->scriptExecutionContext()->isMainThread()) {
             return Bun::throwError(globalObject, scope, ErrorCode::ERR_INVALID_STATE,
                 "Bun.WebView with backend \"chrome\" is only available on the main thread"_s);
         }

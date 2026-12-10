@@ -6,6 +6,7 @@
 #include "GeneratedDomContext.h"
 #include "headers-handwritten.h"
 #include <JavaScriptCore/ErrorInstanceInlines.h>
+#include <JavaScriptCore/JSNativeStdFunction.h>
 #include <JavaScriptCore/ObjectConstructor.h>
 #include <JavaScriptCore/SimpleMarkingConstraint.h>
 #include <JavaScriptCore/ThreadScheduler.h>
@@ -82,12 +83,15 @@ extern "C" EncodedJSValue Bun__JSThreads__createConcurrentAccessError(JSGlobalOb
 extern "C" const void* Bun__JSThreads__willStartThread(void* bunVM);
 extern "C" void Bun__JSThreads__didFinishThread(const void* group);
 extern "C" void Bun__JSThreads__runNativeThread(const void* group, const ScopedLambda<void()>*);
+extern "C" uint32_t Bun__JSThreads__contextIdentifier(void* bunVM);
 extern "C" void Bun__JSThreads__attachGlobal(void* bunVM, JSGlobalObject*);
 extern "C" void Bun__JSThreads__runThread(const ScopedLambda<void()>*);
 extern "C" void Bun__JSThreads__didRequestTermination(void* bunVM);
 extern "C" void Bun__JSThreads__willDestroyVM(void* bunVM);
 extern "C" void* Bun__getVM();
 void willCreateVM();
+void requireCellCage(VM&);
+void leaveCellCage();
 
 static thread_local ThreadState* stateOfThisThread;
 
@@ -95,6 +99,8 @@ static thread_local ThreadState* stateOfThisThread;
 class ThreadHost final : public ThreadScheduler::Client {
     void willStartThread(VM& vm, JSGlobalObject*) final
     {
+        // It belongs to the context of the thread that makes it, which has to be the one that lasts.
+        defaultGlobalObject(vm)->processObject();
         const void* group = Bun__JSThreads__willStartThread(WebCore::clientData(vm)->bunVM);
         if (!m_group)
             m_group = group;
@@ -121,6 +127,7 @@ class ThreadHost final : public ThreadScheduler::Client {
     {
         ASSERT(vm.runLoop().kind() == WTF::RunLoop::Kind::Bun);
         vm.heap.disableStopIfNecessaryTimer();
+        requireCellCage(vm);
         vm.setOnComputeErrorInfo(computeErrorInfoWrapperToString);
         vm.setOnComputeErrorInfoJSValue(computeErrorInfoWrapperToJSValue);
         vm.setComputeLineColumnWithSourcemap(computeLineColumnWithSourcemap);
@@ -165,7 +172,7 @@ class ThreadHost final : public ThreadScheduler::Client {
         DeferGCForAWhile deferGC(vm);
         clientData->defaultGlobalObject = globalObject;
         state.ownerOfRejectedPromises = constructEmptyObject(globalObject);
-        state.context = WebCore::ScriptExecutionContext::createForRealm(globalObject, WebCore::ScriptExecutionContext::generateIdentifier());
+        state.context = WebCore::ScriptExecutionContext::createForRealm(globalObject, Bun__JSThreads__contextIdentifier(clientData->bunVM));
         Bun__JSThreads__attachGlobal(clientData->bunVM, globalObject);
     }
 
@@ -180,10 +187,16 @@ class ThreadHost final : public ThreadScheduler::Client {
         Bun__JSThreads__didRequestTermination(WebCore::clientData(vm)->bunVM);
     }
 
+    JSGlobalObject* realmToResumeIn(VM& vm) final
+    {
+        return WebCore::clientData(vm)->defaultGlobalObject;
+    }
+
     void willDestroyVM(VM& vm) final
     {
         auto* clientData = WebCore::clientData(vm);
         Bun__JSThreads__willDestroyVM(clientData->bunVM);
+        leaveCellCage();
         clientData->threadState->context->globalObjectDestroyed();
         clientData->threadState->ownerOfRejectedPromises = nullptr;
     }
@@ -204,6 +217,26 @@ extern "C" void Bun__JSThreads__call(const ScopedLambda<void()>* function)
 extern "C" void Bun__JSThreads__terminate(VM* vm)
 {
     vm->group()->scheduler().terminateThreads();
+}
+
+extern "C" void Bun__JSThreads__waitUntilNoneRuns(VM* vm)
+{
+    vm->group()->scheduler().waitUntilNoThreadRuns();
+}
+
+extern "C" void Bun__JSThreads__resume(VM* vm)
+{
+    vm->group()->scheduler().resumeThread(*vm);
+}
+
+extern "C" void Bun__JSThreads__wakeWhenSettled(JSGlobalObject* globalObject, EncodedJSValue promise)
+{
+    VM& vm = globalObject->vm();
+    auto* wake = JSNativeStdFunction::create(vm, globalObject, 0, emptyString(), [handle = WebCore::clientData(vm)->vmHandle](JSGlobalObject*, CallFrame*) {
+        Bun__VmHandle__wake(handle.get());
+        return encodedJSUndefined();
+    });
+    uncheckedDowncast<JSPromise>(JSValue::decode(promise))->performPromiseThenWithContext(vm, globalObject, wake, wake, jsUndefined(), jsNull());
 }
 
 extern "C" void Bun__JSThreads__shutDown(VM* vm)

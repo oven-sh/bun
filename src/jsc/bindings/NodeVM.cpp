@@ -4,6 +4,7 @@
 #include "JavaScriptCore/ExecutableInfo.h"
 #include "JavaScriptCore/WriteBarrierInlines.h"
 #include "ErrorCode.h"
+#include "SharedNative.h"
 #include <JavaScriptCore/SourceOrigin.h>
 #include <JavaScriptCore/SourceProvider.h>
 
@@ -1140,6 +1141,8 @@ void NodeVMGlobalObject::drainOwnMicrotasks()
         return;
 
     VM& vm = this->vm();
+    if (Bun::belongsToAnotherThread(this)) [[unlikely]]
+        return;
     // Same drain mode as VM::drainMicrotasks so process.nextTick interop
     // (the microtask tick callback) keeps working inside the checkpoint.
     microtaskQueue().performMicrotaskCheckpoint</* useCallOnEachMicrotask */ true>(vm, [](JSGlobalObject*, JSGlobalObject*) {});

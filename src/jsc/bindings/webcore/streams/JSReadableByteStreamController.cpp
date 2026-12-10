@@ -20,6 +20,7 @@
 #include "WebStreamsInspectCustom.h"
 #include "WebStreamsInternals.h"
 #include "ZigGlobalObject.h"
+#include "SharedNative.h"
 
 #include <JavaScriptCore/Error.h>
 #include <JavaScriptCore/ExceptionHelpers.h>
@@ -202,7 +203,7 @@ JSC_DEFINE_HOST_FUNCTION(jsReadableByteStreamControllerPrototype_inspectCustom, 
     auto scope = DECLARE_THROW_SCOPE(vm);
     JSValue thisValue = callFrame->thisValue().toThis(lexicalGlobalObject, JSC::ECMAMode::strict());
     auto* thisObject = dynamicDowncast<JSReadableByteStreamController>(thisValue);
-    if (!thisObject) [[unlikely]]
+    if (!thisObject || Bun::belongsToAnotherThread(thisObject)) [[unlikely]]
         return JSValue::encode(thisValue);
     JSObject* data = constructEmptyObject(lexicalGlobalObject);
     (void)thisObject;
@@ -451,6 +452,8 @@ JSC_DEFINE_HOST_FUNCTION(jsWebStreamsHandler_onRSByteControllerPullRejected, (JS
 
 JSC_DEFINE_CUSTOM_GETTER(jsReadableByteStreamControllerPrototypeGetter_byobRequest, (JSGlobalObject * globalObject, EncodedJSValue thisValue, PropertyName))
 {
+    if (Bun::throwIfOfAnotherThread(globalObject, JSValue::decode(thisValue))) [[unlikely]]
+        return {};
     auto& vm = getVM(globalObject);
     auto scope = DECLARE_THROW_SCOPE(vm);
     auto* thisObject = dynamicDowncast<JSReadableByteStreamController>(JSValue::decode(thisValue));
@@ -465,6 +468,8 @@ JSC_DEFINE_CUSTOM_GETTER(jsReadableByteStreamControllerPrototypeGetter_byobReque
 
 JSC_DEFINE_CUSTOM_GETTER(jsReadableByteStreamControllerPrototypeGetter_desiredSize, (JSGlobalObject * globalObject, EncodedJSValue thisValue, PropertyName))
 {
+    if (Bun::throwIfOfAnotherThread(globalObject, JSValue::decode(thisValue))) [[unlikely]]
+        return {};
     auto& vm = getVM(globalObject);
     auto scope = DECLARE_THROW_SCOPE(vm);
     auto* thisObject = dynamicDowncast<JSReadableByteStreamController>(JSValue::decode(thisValue));
@@ -478,6 +483,8 @@ JSC_DEFINE_CUSTOM_GETTER(jsReadableByteStreamControllerPrototypeGetter_desiredSi
 
 JSC_DEFINE_HOST_FUNCTION(jsReadableByteStreamControllerPrototypeFunction_close, (JSGlobalObject * globalObject, CallFrame* callFrame))
 {
+    if (Bun::throwIfOfAnotherThread(globalObject, callFrame->thisValue())) [[unlikely]]
+        return {};
     auto& vm = getVM(globalObject);
     auto scope = DECLARE_THROW_SCOPE(vm);
     auto* thisObject = dynamicDowncast<JSReadableByteStreamController>(callFrame->thisValue());
@@ -495,6 +502,8 @@ JSC_DEFINE_HOST_FUNCTION(jsReadableByteStreamControllerPrototypeFunction_close, 
 
 JSC_DEFINE_HOST_FUNCTION(jsReadableByteStreamControllerPrototypeFunction_enqueue, (JSGlobalObject * globalObject, CallFrame* callFrame))
 {
+    if (Bun::throwIfOfAnotherThread(globalObject, callFrame->thisValue())) [[unlikely]]
+        return {};
     auto& vm = getVM(globalObject);
     auto scope = DECLARE_THROW_SCOPE(vm);
     auto* thisObject = dynamicDowncast<JSReadableByteStreamController>(callFrame->thisValue());
@@ -524,6 +533,8 @@ JSC_DEFINE_HOST_FUNCTION(jsReadableByteStreamControllerPrototypeFunction_enqueue
 
 JSC_DEFINE_HOST_FUNCTION(jsReadableByteStreamControllerPrototypeFunction_error, (JSGlobalObject * globalObject, CallFrame* callFrame))
 {
+    if (Bun::throwIfOfAnotherThread(globalObject, callFrame->thisValue())) [[unlikely]]
+        return {};
     auto& vm = getVM(globalObject);
     auto scope = DECLARE_THROW_SCOPE(vm);
     auto* thisObject = dynamicDowncast<JSReadableByteStreamController>(callFrame->thisValue());

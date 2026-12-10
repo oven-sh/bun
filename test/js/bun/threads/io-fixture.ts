@@ -1,0 +1,394 @@
+/// <reference path="../../../../packages/bun-types/threads.d.ts" />
+// Runs the scenario that is named by its argument, in an empty directory, and prints the result.
+import { AsyncLocalStorage } from "node:async_hooks";
+import fs from "node:fs";
+
+const THREADS = 4;
+const range = (length: number) => Array.from({ length }, (_, index) => index);
+const onThread = async <T>(fn: () => T) => await new Thread(fn).asyncJoin();
+const onThreads = <T>(fn: (index: number) => T) => Promise.all(range(THREADS).map(i => onThread(() => fn(i))));
+const serve = (fetch: (request: Request) => any, options = {}) =>
+  Bun.serve({ port: 0, hostname: "127.0.0.1", fetch, ...options });
+const get = async (url: string) => (await fetch(url)).text();
+
+/** Awaits `work` and says whether that came back to the calling thread. */
+async function here<T>(work: Promise<T>) {
+  const before = Thread.current;
+  const result = await work;
+  return Thread.current === before ? result : "resumed on another thread";
+}
+
+/** Returns once a thread is about to call `fn`, and after some collections that it must not hold up. */
+function collectDuring<T>(fn: () => T) {
+  const state = { started: 0 };
+  const thread = new Thread(() => {
+    Atomics.store(state, "started", 1);
+    Atomics.notify(state, "started");
+    return fn();
+  });
+  Atomics.wait(state, "started", 0);
+  for (let i = 0; i < 10; i++) Bun.gc(true);
+  return thread;
+}
+
+function makeFifo() {
+  Bun.spawnSync(["mkfifo", "fifo"]);
+  return fs.openSync("fifo", "r+");
+}
+
+const scenarios: Record<string, () => unknown> = {
+  async "console lines"() {
+    await onThreads(i => {
+      const long = Buffer.alloc(5000, String(i)).toString();
+      for (let n = 0; n < 25; n++) console.log(i, long, [long]);
+    });
+  },
+
+  async "console state"() {
+    console.count("c");
+    console.time("t");
+    console.group();
+    await onThread(() => {
+      console.count("c");
+      console.log("indented");
+      console.groupEnd();
+      console.timeLog("t", 1);
+      console.timeEnd("t");
+    });
+    console.count("c");
+    console.timeEnd("t");
+  },
+
+  "console waits for a thread that prints"() {
+    console.log("outer", { [Bun.inspect.custom]: () => new Thread(() => (console.log("inner"), "end")).join() });
+  },
+
+  "synchronous fs": () =>
+    onThreads(i => {
+      const seen = new Set<string>();
+      for (let n = 0; n < 20; n++) {
+        fs.mkdirSync(`${i}/a/b`, { recursive: true });
+        fs.writeFileSync(Buffer.from(`${i}/a/file`), Buffer.from(`${i}`));
+        const fd = fs.openSync(`${i}/a/file`, "a+");
+        fs.writevSync(fd, [Buffer.from("x"), Buffer.from("y")]);
+        const parts = [Buffer.alloc(1), Buffer.alloc(2)];
+        fs.readvSync(fd, parts, 0);
+        fs.closeSync(fd);
+        fs.copyFileSync(`${i}/a/file`, `${i}/copy`);
+        let missing;
+        try {
+          fs.statSync(`${i}/missing`);
+        } catch (error: any) {
+          missing = error.path.replaceAll("\\", "/").slice(-9);
+        }
+        const names = fs.readdirSync(`${i}/a`).sort();
+        seen.add([parts, fs.readFileSync(`${i}/copy`), fs.statSync(`${i}/copy`).size, names, missing].join(" "));
+        fs.rmSync(`${i}`, { recursive: true });
+      }
+      return [...seen].join("|");
+    }),
+
+  "asynchronous fs": () =>
+    onThreads(async i => {
+      await fs.promises.writeFile(`a${i}`, `${i}`);
+      await Bun.write(`b${i}`, Bun.file(`a${i}`));
+      const writer = Bun.file(`c${i}`).writer();
+      writer.write(`${i}`);
+      await writer.end();
+      return [
+        await here(fs.promises.readFile(`a${i}`, "utf8")),
+        await here(Bun.file(`b${i}`).text()),
+        await here(new Promise(resolve => fs.readFile(`c${i}`, "utf8", (_, text) => resolve(text)))),
+        await here(fs.createReadStream(`a${i}`).toArray()),
+      ].join("");
+    }),
+
+  "fs.watch": () =>
+    onThreads(async i => {
+      fs.mkdirSync(`${i}`);
+      const { promise, resolve } = Promise.withResolvers();
+      const watcher = fs.watch(`${i}`, (_, name) => name?.startsWith("file") && resolve(name));
+      const writing = setInterval(() => fs.writeFileSync(`${i}/file${i}`, "x"), 5);
+      const name = await here(promise);
+      clearInterval(writing);
+      watcher.close();
+      return name;
+    }),
+
+  "buffer is transferred during readSync"() {
+    const fd = makeFifo();
+    const bytes = new Uint8Array(1 << 20);
+    const thread = collectDuring(() => {
+      try {
+        fs.readSync(fd, bytes);
+      } catch (error) {
+        if (bytes.length) throw error;
+      }
+    });
+    const moved = new Uint8Array(bytes.buffer.transfer());
+    fs.writeSync(fd, "abc");
+    thread.join();
+    return [...moved.subarray(0, 3)];
+  },
+
+  "readSync into WebAssembly memory"() {
+    fs.writeFileSync("file", "abc");
+    const bytes = new Uint8Array(new WebAssembly.Memory({ initial: 1 }).buffer);
+    const fd = fs.openSync("file", "r");
+    fs.readSync(fd, bytes, 1, 3, 0);
+    fs.readvSync(fd, [bytes.subarray(5, 7)], 0);
+    return [...bytes.subarray(0, 8)];
+  },
+
+  "collects during readFileSync"() {
+    Bun.spawnSync(["mkfifo", "fifo"]);
+    const thread = collectDuring(() => fs.readFileSync("fifo"));
+    fs.writeFileSync("fifo", "abc");
+    return String(thread.join());
+  },
+
+  async "collects during spawnSync"() {
+    using server = serve(() => (Bun.gc(true), new Response("7")));
+    const cmd = [process.execPath, "-e", `process.exit(await (await fetch("${server.url}")).json())`];
+    return await Promise.all([
+      onThread(() => Bun.spawnSync(cmd).exitCode),
+      onThread(() => Bun.spawnSync(cmd, { stdio: ["ignore", "ignore", "ignore"] }).exitCode),
+    ]);
+  },
+
+  "collects during calls that do not end"() {
+    const { pbkdf2Sync } = require("node:crypto");
+    collectDuring(() => Bun.sleepSync(2 ** 30));
+    collectDuring(() => Bun.password.hashSync("a", { algorithm: "bcrypt", cost: 31 }));
+    collectDuring(() => pbkdf2Sync("a", "b", 2 ** 31 - 1, 64, "sha512"));
+    console.log("true");
+    process.exit(0);
+  },
+
+  "collects during prompt"() {
+    const thread = collectDuring(() => prompt(""));
+    console.error("collected");
+    return thread.join();
+  },
+
+  "compression and key derivation": () =>
+    onThreads(async i => {
+      const zlib = require("node:zlib");
+      const { scryptSync } = require("node:crypto");
+      const data = Buffer.alloc(100_000, `data${i}`);
+      const hash = await here(Bun.password.hash(`${i}`, { algorithm: "bcrypt", cost: 4 }));
+      return [
+        data.equals(Bun.gunzipSync(Bun.gzipSync(data))),
+        data.equals(Bun.zstdDecompressSync(Bun.zstdCompressSync(data))),
+        data.equals(zlib.inflateSync(zlib.deflateSync(data))),
+        Bun.password.verifySync(`${i}`, hash),
+        scryptSync("password", "NaCl", 4, { N: 1024, r: 8, p: 16 }).toString("hex"),
+      ].join();
+    }),
+
+  async "fetch"() {
+    using server = serve(async request => new Response(await request.text()));
+    const url = server.url.href;
+    return await onThreads(async i => {
+      const post = async (n: number) => (await fetch(url, { method: "POST", body: `${i}${n}` })).text();
+      return (await Promise.all(range(3).map(n => here(post(n))))).join();
+    });
+  },
+
+  async "a server on each thread, over shared state"() {
+    const stats = { requests: 0 };
+    const results = await onThreads(async () => {
+      const self = Thread.current;
+      using server = serve(() => (Atomics.add(stats, "requests", 1), new Response(`${Thread.current === self}`)));
+      return [...new Set(await Promise.all(range(10).map(() => get(server.url.href))))].join();
+    });
+    return [results, stats.requests];
+  },
+
+  async "handler that resumes on another thread"() {
+    const storage = new AsyncLocalStorage<string>();
+    const self = Thread.current;
+    const settledElsewhere = () => {
+      const { promise, resolve } = Promise.withResolvers<void>();
+      setImmediate(() => new Thread(resolve));
+      return promise;
+    };
+    using server = storage.run("store", () =>
+      serve(
+        async ({ url }) => {
+          await settledElsewhere();
+          if (url.endsWith("throw")) throw new Error("thrown");
+          return Response.json(Thread.current === self, { headers: { "x-made": "elsewhere" } });
+        },
+        { error: (error: Error) => new Response(`${error.message} ${Thread.current === self} ${storage.getStore()}`) },
+      ),
+    );
+    const response = await fetch(server.url);
+    return [await response.json(), response.headers.get("x-made"), await get(`${server.url}throw`)];
+  },
+
+  async "handler that races with the thread that settles it"() {
+    using server = serve(() => {
+      const response = new Response("ok");
+      return new Promise(resolve => new Thread(resolve, response));
+    });
+    let count = 0;
+    while (count < 100 && (await get(server.url.href)) === "ok") count++;
+    return count;
+  },
+
+  "WebSocket": () =>
+    onThreads(async i => {
+      using server = Bun.serve({
+        port: 0,
+        fetch: (request, server) => void server.upgrade(request),
+        websocket: { message: (socket, message) => void socket.send(message) },
+      });
+      const { promise, resolve, reject } = Promise.withResolvers();
+      const socket = new WebSocket(server.url);
+      socket.onopen = () => socket.send(`${i}`);
+      socket.onmessage = ({ data }) => (resolve(data), socket.close());
+      socket.onerror = reject;
+      return await here(promise);
+    }),
+
+  "TCP and UDP": () =>
+    onThreads(async i => {
+      const hostname = "127.0.0.1";
+      const [tcp, udp] = [Promise.withResolvers(), Promise.withResolvers()];
+      using listener = Bun.listen({ hostname, port: 0, socket: { data: (socket, data) => void socket.end(data) } });
+      await Bun.connect({
+        hostname,
+        port: listener.port,
+        socket: { open: socket => void socket.write(`${i}`), data: (_, data) => tcp.resolve(data) },
+      });
+      const socket = await Bun.udpSocket({ hostname, socket: { data: (_, data) => udp.resolve(data) } });
+      socket.send(`${i}`, socket.port, hostname);
+      const result = `${await here(tcp.promise)}${await here(udp.promise)}`;
+      socket.close();
+      return result;
+    }),
+
+  "node:http": () =>
+    onThreads(async i => {
+      const server = require("node:http").createServer((_: unknown, response: any) => response.end(`${i}`));
+      await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
+      const text = await get(`http://127.0.0.1:${server.address().port}`);
+      server.close();
+      return text;
+    }),
+
+  async "handles of another thread"() {
+    using server = serve(() => new Response());
+    using listener = Bun.listen({ hostname: "127.0.0.1", port: 0, socket: { data() {} } });
+    const writer = Bun.file("file").writer();
+    const { promise, resolve } = Promise.withResolvers<any>();
+    const http = require("node:http").createServer((_: unknown, response: unknown) => resolve(response));
+    await new Promise(resolve => http.listen(0, "127.0.0.1", resolve));
+    const reply = get(`http://127.0.0.1:${http.address().port}`);
+    const response = await promise;
+    const { socket } = response;
+    const connection = Reflect.ownKeys(socket)
+      .map(key => socket[key])
+      .find(value => value && typeof value === "object" && "closeIfIdle" in value);
+
+    const uses = [() => server.stop(), () => listener.stop(), () => writer.write("x"), () => connection.close()];
+    const errors = await Promise.all(uses.map(use => onThread(use).then(String, error => error.name)));
+    response.end("still open");
+    const text = await reply;
+    http.close();
+    return [errors, text];
+  },
+
+  "spawn and shell": () =>
+    onThreads(async i => {
+      const child = Bun.spawn([process.execPath, "-p", `"${i}"`]);
+      const results = [here(child.stdout.text()), here(child.exited), here(Bun.$`echo ${i} > f${i}; ls f${i}`.text())];
+      return (await Promise.all(results)).join("");
+    }),
+
+  async "dns"() {
+    const dns = require("node:dns");
+    const server = await Bun.udpSocket({
+      hostname: "127.0.0.1",
+      socket: {
+        data(socket, query, port, address) {
+          const question = query.subarray(12, query.indexOf(0, 12) + 5);
+          const header = [query[0], query[1], 0x81, 0x80, 0, 1, 0, 1, 0, 0, 0, 0];
+          const answer = [0xc0, 12, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 10, 0, 0, query[13] - 48];
+          socket.send(Buffer.from([...header, ...question, ...answer]), port, address);
+        },
+      },
+    });
+    const address = `127.0.0.1:${server.port}`;
+    dns.getServers();
+    await onThread(() => dns.setServers([address]));
+    if (dns.getServers().join() !== address) throw new Error("The servers are not shared");
+    const results = await onThreads(async i => {
+      const local: any = await here(dns.promises.lookup("localhost", 4));
+      return `${local.address} ${await here(dns.promises.resolve4(`${i}.test`))}`;
+    });
+    server.close();
+    return results;
+  },
+
+  async "TLS defaults"() {
+    const tls = JSON.parse(process.env.TEST_TLS!);
+    const { setDefaultCACertificates } = require("node:tls");
+    using server = serve(() => new Response("trusted", { headers: { connection: "close" } }), { tls });
+    const url = server.url.href;
+    const attempt = () => get(url).catch(() => "refused");
+    const both = async () => `${await attempt()} ${await onThread(attempt)}`;
+    const results = [await both()];
+    setDefaultCACertificates([tls.cert]);
+    results.push(await both());
+    await onThread(() => setDefaultCACertificates([]));
+    results.push(await both());
+    await onThread(() => (process.env.NODE_TLS_REJECT_UNAUTHORIZED = "0"));
+    results.push(await both());
+    process.env.NODE_TLS_REJECT_UNAUTHORIZED = "1";
+    results.push(await both());
+    return results;
+  },
+
+  async "proxy variables"() {
+    using origin = serve(() => new Response("direct"));
+    using proxy = serve(() => new Response("proxied"));
+    const [url, proxyURL] = [origin.url.href, proxy.url.href];
+    const both = async () => `${await get(url)} ${await onThread(() => get(url))}`;
+    const results = [await both()];
+    await onThread(() => (process.env.http_proxy = proxyURL));
+    results.push(await both());
+    delete process.env.http_proxy;
+    results.push(await both());
+    return results;
+  },
+
+  async "CSRF secret"() {
+    return (await onThreads(() => Bun.CSRF.generate())).map(token => Bun.CSRF.verify(token));
+  },
+
+  async "Postgres"() {
+    const message = (type: string, body: string) => `${type}\0\0\0${String.fromCharCode(body.length + 4)}${body}`;
+    using server = Bun.listen({
+      hostname: "127.0.0.1",
+      port: 0,
+      socket: {
+        data(socket, data) {
+          if (data[0] === 0) socket.write(message("R", "\0\0\0\0") + message("Z", "I"));
+          else if (data.includes("delete")) socket.write(message("C", "DELETE 3\0") + message("Z", "I"));
+          else socket.end();
+        },
+      },
+    });
+    const url = `postgres://user@127.0.0.1:${server.port}/db`;
+    const query = async () => {
+      await using sql = new Bun.SQL(url, { max: 1 });
+      return (await sql`delete from t`.simple()).count;
+    };
+    return [await query(), ...(await onThreads(query))];
+  },
+};
+
+const result = await scenarios[process.argv[2]]();
+if (result !== undefined) console.log(JSON.stringify(result));

@@ -4560,7 +4560,7 @@ impl JestPrettyFormat {
         let utils_value = expect::ExpectMatcherUtils::singleton(global);
         let Some(utils) = expect::ExpectMatcherUtils::from_js(&utils_value) else { return Ok(None) };
         let file = super::jest::Jest::file_generation();
-        let is_same_file = utils.serializers_file.replace(file) == file;
+        let is_same_file = global.bun_vm().is_js_thread() || utils.serializers_file.replace(file) == file;
         let Some(serializers) = js_ExpectMatcherUtils::snapshot_serializers_get_cached(utils_value) else {
             return Ok(None);
         };

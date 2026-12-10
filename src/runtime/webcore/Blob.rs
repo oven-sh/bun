@@ -597,6 +597,9 @@ impl BlobExt for Blob {
         global_this: &JSGlobalObject,
         form_data: &jsc::DOMFormData,
     ) -> bun_sys::Result<Blob> {
+        let snapshot = form_data.snapshot();
+        let form_data = snapshot.as_deref().unwrap_or(form_data);
+
         // "----WebKitFormBoundary" (22 bytes) + 32 lowercase-hex chars of a fresh UUID.
         const BOUNDARY_PREFIX: &[u8; 22] = b"----WebKitFormBoundary";
         let mut boundary_buf = [0u8; BOUNDARY_PREFIX.len() + 32];
@@ -951,33 +954,23 @@ impl BlobExt for Blob {
         Ok(stream)
     }
     fn text(&self, cx: &mut JsScope<'_>) -> JsResult<JSValue> {
-        let _store = self.store.get().clone(); // hold a ref across the call
-        let cx = cx.js_thread();
-        JSPromise::wrap(cx.global(), |_| self.to_string(&cx, Lifetime::Clone))
+        read_as_promise(self, cx, |it, cx| it.to_string(cx, Lifetime::Clone))
     }
 
     fn json(&self, cx: &mut JsScope<'_>) -> JsResult<JSValue> {
-        let _store = self.store.get().clone();
-        let cx = cx.js_thread();
-        JSPromise::wrap(cx.global(), |_| self.to_json(&cx))
+        read_as_promise(self, cx, |it, cx| it.to_json(cx))
     }
 
     fn array_buffer(&self, cx: &mut JsScope<'_>) -> JsResult<JSValue> {
-        let _store = self.store.get().clone();
-        let cx = cx.js_thread();
-        JSPromise::wrap(cx.global(), |_| self.to_array_buffer(&cx, Lifetime::Clone))
+        read_as_promise(self, cx, |it, cx| it.to_array_buffer(cx, Lifetime::Clone))
     }
 
     fn bytes(&self, cx: &mut JsScope<'_>) -> JsResult<JSValue> {
-        let _store = self.store.get().clone();
-        let cx = cx.js_thread();
-        JSPromise::wrap(cx.global(), |_| self.to_uint8_array(&cx, Lifetime::Clone))
+        read_as_promise(self, cx, |it, cx| it.to_uint8_array(cx, Lifetime::Clone))
     }
 
     fn form_data(&self, cx: &mut JsScope<'_>) -> JsResult<JSValue> {
-        let _store = self.store.get().clone();
-        let cx = cx.js_thread();
-        JSPromise::wrap(cx.global(), |_| self.to_form_data(&cx))
+        read_as_promise(self, cx, |it, cx| it.to_form_data(cx))
     }
 
     fn get_exists_sync(&self) -> JSValue {
@@ -2099,7 +2092,8 @@ impl BlobExt for Blob {
                 jsc::JSType::DOMWrapper => {
                     if !fail_if_top_value_is_not_typed_array_like {
                         if let Some(blob) = top_value.as_class_ref::<Blob>() {
-                            if MOVE {
+                            // Other threads borrow the bytes of a wrapper without its lock.
+                            if MOVE && !jsc::js_threads::enabled() {
                                 // Move the store without bumping its refcount, but take
                                 // independent ownership of name/content_type so the
                                 // source's eventual finalize() doesn't double-free them.
@@ -3799,6 +3793,7 @@ pub(crate) fn write_file_internal(
             }
         };
 
+        crate::webcore::body::refuse_if_of_another_thread(cx.global(), data)?;
         if let Some(response) = data.as_class_ref::<Response>() {
             let bv = std::ptr::from_mut(response.get_body_value());
             match body_dispatch(bv, &mut || response.get_body_readable_stream())? {
@@ -3973,6 +3968,15 @@ fn write_bytes_to_file_fast<const NEEDS_OPEN: bool>(
 }
 
 #[cfg(not(windows))]
+fn write_short<const IS_NONBLOCKING: bool>(
+    file: &bun_sys::File,
+    bytes: &[u8],
+) -> bun_sys::Result<usize> {
+    let _blocking = (!IS_NONBLOCKING).then(bun_core::js_threads::Blocking::enter);
+    bun_sys::write(file.fd(), bytes)
+}
+
+#[cfg(not(windows))]
 fn write_string_to_file_fast<const NEEDS_OPEN: bool>(
     global_this: &JSGlobalObject,
     pathlike: &PathOrFileDescriptor,
@@ -4029,7 +4033,7 @@ fn write_string_to_file_fast<const NEEDS_OPEN: bool>(
         let decoded = str.to_utf8();
         let mut remain = decoded.slice();
         while !remain.is_empty() {
-            match bun_sys::write(file.fd(), remain) {
+            match write_short::<NEEDS_OPEN>(file, remain) {
                 bun_sys::Result::Ok(res) => {
                     written.set(written.get() + res);
                     remain = &remain[res..];
@@ -4097,9 +4101,11 @@ fn write_bytes_to_file_fast<const NEEDS_OPEN: bool>(
     let truncate = NEEDS_OPEN || bytes.is_empty();
     let mut written: usize = 0;
 
-    let mut remain = bytes;
+    // Another thread can detach them during `write_short`.
+    let copy = (!NEEDS_OPEN && bun_core::js_threads::enabled()).then(|| bytes.to_vec());
+    let mut remain = copy.as_deref().unwrap_or(bytes);
     while !remain.is_empty() {
-        match bun_sys::write(file.fd(), remain) {
+        match write_short::<NEEDS_OPEN>(file, remain) {
             bun_sys::Result::Ok(res) => {
                 written += res;
                 remain = &remain[res..];
@@ -4670,6 +4676,21 @@ pub(crate) fn store_yields_bytes_once(store: &RefPtr<Store>) -> bool {
 fn could_be_all_ascii(blob: &Blob) -> Option<bool> {
     blob.is_all_ascii()
         .or_else(|| blob.store().and_then(|s| s.is_all_ascii.get()))
+}
+
+#[inline]
+fn read_as_promise(
+    blob: &Blob,
+    cx: &mut JsScope<'_>,
+    read: impl FnOnce(&Blob, &bun_jsc::JsThread<'_>) -> JsResult<JSValue>,
+) -> JsResult<JSValue> {
+    let _store = blob.store.get().clone(); // hold a ref across the call
+    let cx = cx.js_thread();
+    // Threads that read one blob do not wait for each other.
+    let own = jsc::js_threads::enabled().then(|| blob.dupe());
+    jsc::bindgen::threads::without_locks(|| {
+        JSPromise::wrap(cx.global(), |_| read(own.as_ref().unwrap_or(blob), &cx))
+    })
 }
 
 /// The synthetic allocation limit does not apply to `ArrayBuffer`.

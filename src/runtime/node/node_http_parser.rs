@@ -330,7 +330,7 @@ impl Driver<'_> {
     fn read(&self, mut input: ArrayBuffer) -> JsResult<JSValue> {
         let mut pinned = None;
         // An empty view can look detached.
-        if input.shared || input.is_detached() {
+        if input.has_racy_bytes() || input.is_detached() {
             self.pin(&mut input, &mut pinned)?;
         }
         let interrupt = loop {
@@ -399,7 +399,9 @@ impl Driver<'_> {
     #[inline(never)]
     fn pin(&self, input: &mut ArrayBuffer, pinned: &mut Option<PinnedArrayBuffer>) -> JsResult<()> {
         let global = self.global;
-        let value = if !input.is_detached() && (input.shared || input.can_be_freed_while_pinned()) {
+        let value = if !input.is_detached()
+            && (input.has_racy_bytes() || input.can_be_freed_while_pinned())
+        {
             ArrayBuffer::create_buffer(global, input.slice())?
         } else {
             input.value

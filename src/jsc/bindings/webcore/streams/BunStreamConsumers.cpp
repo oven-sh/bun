@@ -26,6 +26,9 @@
 #include "WebStreamsHeapAnalyzer.h"
 #include "WebStreamsInternals.h"
 #include "ZigGlobalObject.h"
+#include "SharedNative.h"
+#include "JSBuffer.h"
+#include "Bindgen/JSBytesView.h"
 #include <JavaScriptCore/ArrayBuffer.h>
 #include <JavaScriptCore/CallData.h>
 #include <JavaScriptCore/ConstructData.h>
@@ -589,6 +592,12 @@ static JSValue convertChunksToText(JSGlobalObject* globalObject, JSValue chunksV
             if (exceedsStringLimit(span.size())) [[unlikely]] {
                 throwOutOfMemoryError(globalObject, scope);
                 return {};
+            }
+            MallocSpan<uint8_t> copy;
+            if (Bun::Bindgen::isSharedBuffer(chunk)) [[unlikely]] {
+                copy = Bun::copySharedBytes(globalObject, scope, span);
+                RETURN_IF_EXCEPTION(scope, {});
+                span = copy.span();
             }
             WTF::String text = Zig::convertUTF8ToString(span);
             if (text.isNull() && !span.empty()) [[unlikely]] {
@@ -1380,6 +1389,8 @@ JSC_DEFINE_HOST_FUNCTION(jsFunctionReadableStreamToText, (JSGlobalObject * globa
     auto scope = DECLARE_THROW_SCOPE(vm);
     JSValue streamValue = callFrame->argument(0);
     auto* stream = dynamicDowncast<JSReadableStream>(streamValue);
+    if (Bun::throwIfOfAnotherThread(globalObject, stream)) [[unlikely]]
+        return {};
     if (!stream) [[unlikely]]
         return Bun::ERR::INVALID_ARG_TYPE(scope, globalObject, "stream"_s, "ReadableStream"_s, streamValue);
     RELEASE_AND_RETURN(scope, JSValue::encode(Bun::WebStreams::readableStreamToText(globalObject, stream)));
@@ -1391,6 +1402,8 @@ JSC_DEFINE_HOST_FUNCTION(jsFunctionReadableStreamToArray, (JSGlobalObject * glob
     auto scope = DECLARE_THROW_SCOPE(vm);
     JSValue streamValue = callFrame->argument(0);
     auto* stream = dynamicDowncast<JSReadableStream>(streamValue);
+    if (Bun::throwIfOfAnotherThread(globalObject, stream)) [[unlikely]]
+        return {};
     if (!stream) [[unlikely]]
         return Bun::ERR::INVALID_ARG_TYPE(scope, globalObject, "stream"_s, "ReadableStream"_s, streamValue);
     RELEASE_AND_RETURN(scope, JSValue::encode(Bun::WebStreams::readableStreamToArray(globalObject, stream)));
@@ -1402,6 +1415,8 @@ JSC_DEFINE_HOST_FUNCTION(jsFunctionReadableStreamToArrayBuffer, (JSGlobalObject 
     auto scope = DECLARE_THROW_SCOPE(vm);
     JSValue streamValue = callFrame->argument(0);
     auto* stream = dynamicDowncast<JSReadableStream>(streamValue);
+    if (Bun::throwIfOfAnotherThread(globalObject, stream)) [[unlikely]]
+        return {};
     if (!stream) [[unlikely]]
         return Bun::ERR::INVALID_ARG_TYPE(scope, globalObject, "stream"_s, "ReadableStream"_s, streamValue);
     RELEASE_AND_RETURN(scope, JSValue::encode(Bun::WebStreams::readableStreamToArrayBuffer(globalObject, stream)));
@@ -1413,6 +1428,8 @@ JSC_DEFINE_HOST_FUNCTION(jsFunctionReadableStreamToBytes, (JSGlobalObject * glob
     auto scope = DECLARE_THROW_SCOPE(vm);
     JSValue streamValue = callFrame->argument(0);
     auto* stream = dynamicDowncast<JSReadableStream>(streamValue);
+    if (Bun::throwIfOfAnotherThread(globalObject, stream)) [[unlikely]]
+        return {};
     if (!stream) [[unlikely]]
         return Bun::ERR::INVALID_ARG_TYPE(scope, globalObject, "stream"_s, "ReadableStream"_s, streamValue);
     RELEASE_AND_RETURN(scope, JSValue::encode(Bun::WebStreams::readableStreamToBytes(globalObject, stream)));
@@ -1424,6 +1441,8 @@ JSC_DEFINE_HOST_FUNCTION(jsFunctionReadableStreamToJSON, (JSGlobalObject * globa
     auto scope = DECLARE_THROW_SCOPE(vm);
     JSValue streamValue = callFrame->argument(0);
     auto* stream = dynamicDowncast<JSReadableStream>(streamValue);
+    if (Bun::throwIfOfAnotherThread(globalObject, stream)) [[unlikely]]
+        return {};
     if (!stream) [[unlikely]]
         return Bun::ERR::INVALID_ARG_TYPE(scope, globalObject, "stream"_s, "ReadableStream"_s, streamValue);
     RELEASE_AND_RETURN(scope, JSValue::encode(Bun::WebStreams::readableStreamToJSON(globalObject, stream)));
@@ -1435,6 +1454,8 @@ JSC_DEFINE_HOST_FUNCTION(jsFunctionReadableStreamToBlob, (JSGlobalObject * globa
     auto scope = DECLARE_THROW_SCOPE(vm);
     JSValue streamValue = callFrame->argument(0);
     auto* stream = dynamicDowncast<JSReadableStream>(streamValue);
+    if (Bun::throwIfOfAnotherThread(globalObject, stream)) [[unlikely]]
+        return {};
     if (!stream) [[unlikely]]
         return Bun::ERR::INVALID_ARG_TYPE(scope, globalObject, "stream"_s, "ReadableStream"_s, streamValue);
     RELEASE_AND_RETURN(scope, JSValue::encode(Bun::WebStreams::readableStreamToBlob(globalObject, stream)));
@@ -1446,14 +1467,18 @@ JSC_DEFINE_HOST_FUNCTION(jsFunctionReadableStreamToFormData, (JSGlobalObject * g
     auto scope = DECLARE_THROW_SCOPE(vm);
     JSValue streamValue = callFrame->argument(0);
     auto* stream = dynamicDowncast<JSReadableStream>(streamValue);
+    if (Bun::throwIfOfAnotherThread(globalObject, stream)) [[unlikely]]
+        return {};
     if (!stream) [[unlikely]]
         return Bun::ERR::INVALID_ARG_TYPE(scope, globalObject, "stream"_s, "ReadableStream"_s, streamValue);
     RELEASE_AND_RETURN(scope, JSValue::encode(Bun::WebStreams::readableStreamToFormData(globalObject, stream, callFrame->argument(1))));
 }
 
-JSC_DEFINE_HOST_FUNCTION(jsFunctionTransferToNativeReadableStream, (JSGlobalObject*, CallFrame* callFrame))
+JSC_DEFINE_HOST_FUNCTION(jsFunctionTransferToNativeReadableStream, (JSGlobalObject * globalObject, CallFrame* callFrame))
 {
     auto* stream = dynamicDowncast<JSReadableStream>(callFrame->argument(0));
+    if (Bun::throwIfOfAnotherThread(globalObject, stream)) [[unlikely]]
+        return {};
     if (!stream || !stream->hasPendingNativeSource())
         return JSValue::encode(jsUndefined());
     JSValue handle = stream->nativePtrForJS();

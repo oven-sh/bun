@@ -27,6 +27,7 @@
 #pragma once
 
 #include "root.h"
+#include "SharedNative.h"
 
 #include "ExceptionOr.h"
 #include "URLDecomposition.h"
@@ -38,7 +39,7 @@ namespace WebCore {
 
 class URLSearchParams;
 
-class DOMURL final : public RefCounted<DOMURL>, public CanMakeWeakPtr<DOMURL>, public URLDecomposition {
+class DOMURL final : public Bun::SharedNative<DOMURL>, public URLDecomposition {
 public:
     using BaseURLCache = DOMURLBaseCache;
 
@@ -54,10 +55,10 @@ public:
         flushPendingSearchParamsUpdate();
         return m_url;
     }
+    String lockedHref() const;
     ExceptionOr<void> setHref(const String&);
 
     ExceptionOr<URLSearchParams&> searchParams();
-    void markSearchParamsDirty() { m_searchParamsDirty = true; }
 
     size_t memoryCost() const
     {
@@ -77,13 +78,12 @@ private:
         flushPendingSearchParamsUpdate();
         return m_url;
     }
-    void setFullURL(const URL& fullURL) final { setHref(fullURL.string()); }
+    void setFullURL(const URL&) final;
     void flushPendingSearchParamsUpdate() const;
 
     URL m_url;
     RefPtr<URLSearchParams> m_searchParams;
     uint16_t m_initialURLCostForGC { 0 };
-    mutable bool m_searchParamsDirty { false };
 };
 
 } // namespace WebCore

@@ -3,6 +3,7 @@
 #include "Bindgen/IDLConvertNumbers.h"
 #include "Bindgen/BindgenIDLTypes.h"
 #include "Bindgen/JSBytesView.h"
+#include "Bindgen/OwningThread.h"
 #include "JSDOMConvert.h"
 #include <JavaScriptCore/ArgList.h>
 #include <JavaScriptCore/CallFrameInlines.h>
@@ -493,9 +494,9 @@ template<> struct WebCore::Converter<Bun::Bindgen::IDLRawArray> : Bun::DefaultTr
 template<typename JSClass>
 struct WebCore::Converter<Bun::Bindgen::IDLRawInterface<JSClass>> : Bun::DefaultTryConverter<Bun::Bindgen::IDLRawInterface<JSClass>> {
     template<Bun::IDLConversionContext Ctx>
-    static std::optional<JSClass*> tryConvert(JSC::JSGlobalObject&, JSC::JSValue value, Ctx&)
+    static std::optional<JSClass*> tryConvert(JSC::JSGlobalObject& globalObject, JSC::JSValue value, Ctx&)
     {
-        if (auto* object = dynamicDowncast<JSClass>(value))
+        if (auto* object = Bun::Bindgen::instanceArgument<JSClass>(globalObject, value))
             return object;
         return std::nullopt;
     }
@@ -510,11 +511,11 @@ struct WebCore::Converter<Bun::Bindgen::IDLRawInterface<JSClass>> : Bun::Default
 template<typename JSClass>
 struct WebCore::Converter<Bun::Bindgen::IDLRawInstance<JSClass>> : Bun::DefaultTryConverter<Bun::Bindgen::IDLRawInstance<JSClass>> {
     template<Bun::IDLConversionContext Ctx>
-    static std::optional<JSC::JSValue> tryConvert(JSC::JSGlobalObject&, JSC::JSValue value, Ctx&)
+    static std::optional<JSC::JSValue> tryConvert(JSC::JSGlobalObject& globalObject, JSC::JSValue value, Ctx&)
     {
-        if (!value.inherits<JSClass>())
-            return std::nullopt;
-        return value;
+        if (auto* object = Bun::Bindgen::instanceArgument<JSClass>(globalObject, value))
+            return object;
+        return std::nullopt;
     }
 
     template<Bun::IDLConversionContext Ctx>

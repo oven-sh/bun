@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/builtins/ProcessObjectInternals.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 a0ca4ed32292bf4cd2a40fef6a821268228ec9c3f22cd6b046f31120f990d0a0.
+// Written against that file with the SHA-256 f4ec5faa11dd6c71eb648e977e457a2a75c11bccca5a2d6b5d6882b0c8baa429.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 /*
@@ -111,6 +111,8 @@ export function getStdioWriteStream(
     };
   }
 
+  if (USES_THREADS) require("internal/threads").exemptFromOwnerCheck(stream);
+
   stream._isStdio = true;
   stream.fd = fd;
 
@@ -142,6 +144,7 @@ export function getNodeWorkerStdioStream(process: NodeJS.Process, fd: number, po
     return ports.stdin ? stdio.makePortReadable(ports.stdin, true) : stdio.makeEndedReadable();
   }
   const stream = stdio.makePortWritable(fd === 1 ? ports.stdout : ports.stderr);
+  if (USES_THREADS) require("internal/process/shared_stdio").forwardWrites(stream);
   // A synchronous exit leaves no loop turn for the reader's ack; complete the parked
   // writev so buffered chunks are posted before the thread goes away (node's flushSync).
   process.on("exit", stream[stdio.kFlushSync]);
@@ -150,8 +153,12 @@ export function getNodeWorkerStdioStream(process: NodeJS.Process, fd: number, po
 
 export function getStdinStream(process: NodeJS.Process, fd: number, isTTY: boolean, fdType: BunProcessStdinFdType) {
   $assert(fd === 0);
-  const native: ReadableStream<Uint8Array> = Bun.stdin.stream();
-  const source: $Bindgen.FileInternalReadableStreamSource = native.$bunNativePtr;
+  // The source belongs to the thread that opens it: the first that reads, not the first that asks for `isTTY`.
+  let native: ReadableStream<Uint8Array> = USES_THREADS ? undefined! : Bun.stdin.stream();
+  let source: $Bindgen.FileInternalReadableStreamSource = USES_THREADS ? undefined! : native.$bunNativePtr;
+  function openSource() {
+    source = (native ??= Bun.stdin.stream()).$bunNativePtr;
+  }
 
   var reader: ReadableStreamDefaultReader<Uint8Array> | undefined;
 
@@ -163,6 +170,7 @@ export function getStdinStream(process: NodeJS.Process, fd: number, isTTY: boole
     // After EOF there is nothing left to read: no acquisition path ('readable'
     // listeners, resume(), ref(), an explicit read()) may take the reader back.
     if (stream_reachedEof) return;
+    if (USES_THREADS && source === undefined) openSource();
     $debug("ref();", reader ? "already has reader" : "getting reader");
     // Attaching a reader also undoes the pause that disown() left on the source.
     reader ??= native.getReader();
@@ -193,6 +201,7 @@ export function getStdinStream(process: NodeJS.Process, fd: number, isTTY: boole
 
   const ReadStream = isTTY ? require("node:tty").ReadStream : require("node:fs").ReadStream;
   const stream: StdinStream = new ReadStream(null, { fd, autoClose: false });
+  if (USES_THREADS) require("internal/threads").exemptFromOwnerCheck(stream);
 
   const originalOn = stream.on;
 
@@ -233,6 +242,7 @@ export function getStdinStream(process: NodeJS.Process, fd: number, isTTY: boole
 
     stream.unref = function (this: StdinStream) {
       forceUnref = true;
+      if (USES_THREADS && source === undefined) openSource();
       source?.updateRef?.(false);
       return this;
     };
@@ -333,6 +343,7 @@ export function getStdinStream(process: NodeJS.Process, fd: number, isTTY: boole
   stream._readableState.reading = false;
 
   stream.on("pause", () => {
+    if (USES_THREADS && source === undefined) openSource();
     const wasHeldByAnotherReader = !reader && native.locked;
     process.nextTick(() => {
       // Only disown if the stream is still paused (not resumed in the meantime)
@@ -359,6 +370,7 @@ export function getStdinStream(process: NodeJS.Process, fd: number, isTTY: boole
       stream_destroyed = true;
       process.nextTick(() => {
         stream.destroy();
+        if (USES_THREADS && source === undefined) openSource();
         disown();
       });
     }
@@ -377,7 +389,7 @@ type TickFrame = import("../internal/process/tick_ring").Frame;
 // test/js/node/process/process-nexttick-is-native-code.test.ts holds their frames, without the line and column.
 export function initializeNextTickQueue(process: NodeJS.Process, marker: NextTickQueue, drain: DrainMicrotasks) {
   const { ring, takeTick, setUp, asyncContext, install } = require("internal/process/next_tick_queue");
-  $putInternalField(marker, 0, 0);
+  if (!USES_THREADS) $putInternalField(marker, 0, 0);
   function startRing() {
     const tickRing = require("internal/process/tick_ring");
     tickRing.start(process, marker, processTicksAndRejections);
@@ -452,6 +464,8 @@ export function initializeNextTickQueue(process: NodeJS.Process, marker: NextTic
   // process.nextTick of a program that is not compiled ahead of time.
   function nextTick(cb: TickCallback, ...args: unknown[]) {
     if (typeof cb !== "function") require("internal/validators").validateFunction(cb, "callback");
+    if (USES_THREADS && require("internal/threads").onSpawnedThread())
+      return require("internal/process/thread_ticks").queueTick(cb, args.length !== 0 ? args : undefined);
     if (ring.write === undefined) setUp();
     if (process._exiting) return;
     const hooked = tickInitHooks.length !== 0;

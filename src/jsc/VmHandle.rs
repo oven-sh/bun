@@ -165,6 +165,10 @@ impl Shared {
             self.notify();
         } else {
             el.wakeup();
+            if crate::js_threads::enabled() {
+                // SAFETY: as in `event_loop`.
+                unsafe { crate::js_threads::runner::did_post_task(self.hot.vm) };
+            }
         }
     }
 
@@ -797,6 +801,12 @@ pub extern "C" fn Bun__VmHandle__refKeepAlive(r: &Shared, delta: core::ffi::c_in
 #[unsafe(no_mangle)]
 pub extern "C" fn Bun__VmHandle__wake(r: &Shared) {
     r.wake()
+}
+
+/// Any thread. The task is dropped if the VM is closed.
+#[unsafe(no_mangle)]
+extern "C" fn Bun__VmHandle__postTask(r: &Shared, task: crate::cpp_task::CppTask) {
+    drop(r.post::<crate::cpp_task::CppTask>(task));
 }
 
 /// Any thread: Node's `can_call_into_js()`.

@@ -173,6 +173,7 @@ impl<'a> JsLocal<'a, JSArray> {
         _: &JsHeap<'a>,
         f: impl FnOnce(Elements<'_>) -> R + Send,
     ) -> Option<R> {
+        let _locker = crate::js_threads::Locker::cell(self.to_js());
         let mut elements = FfiSlice::new(&[]);
         // SAFETY: they are not read once `f` has returned, and the array is alive until then.
         let result = f(match unsafe { JSC__JSArray__vector(self, &mut elements) } {

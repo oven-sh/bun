@@ -22,6 +22,7 @@
 
 #include <wtf/RefCounted.h>
 #include <wtf/WeakPtr.h>
+#include "SharedNative.h"
 
 namespace JSC {
 class AbstractSlotVisitor;
@@ -31,7 +32,7 @@ class SlotVisitor;
 
 namespace WebCore {
 
-class EventListener : public RefCounted<EventListener>, public CanMakeWeakPtr<EventListener> {
+class EventListener : public Bun::SharedRefCounted<EventListener>, public CanMakeWeakPtr<EventListener> {
 public:
     enum Type {
         JSEventListenerType,

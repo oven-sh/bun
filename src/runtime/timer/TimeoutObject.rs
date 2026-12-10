@@ -1,14 +1,18 @@
 use core::cell::Cell;
+use core::sync::atomic::{AtomicBool, Ordering};
 
 use bun_core::{Timespec, TimespecMockMode};
 use bun_jsc::bindgen::{JsLocal, JsScope, JsWrapper};
 use bun_jsc::virtual_machine::VirtualMachine;
-use bun_jsc::{JSValue, JsCell, JsResult, JsThread, ScriptTimer, WrapperGuard};
+use bun_jsc::{
+    JSGlobalObject, JSValue, JsCell, JsResult, JsThread, ScriptTimer, WrapperGuard, js_threads,
+};
 use bun_ptr::{RefCount, RefPtr};
 
 use crate::generated_bindgen::timer::js_Timeout as js;
 use crate::jsc_hooks::{timer_all, timer_all_of};
 
+use super::across_threads::{NamedTimer, Request, SharedState, TimerIds};
 use super::js_timer::{self, Armed, WaitsIn};
 use super::{Clock, EventLoopTimer, EventLoopTimerState, EventLoopTimerTag};
 
@@ -22,10 +26,9 @@ pub(crate) struct TimeoutObject {
     phase: JsCell<Phase>,
     interval: Cell<u32>,
     kind: Cell<Kind>,
-    /// The last of `ref()` and `unref()`, for the next time it is armed.
-    refd: Cell<bool>,
-    /// An id enters `All::ids` once.
-    id_was_read: Cell<bool>,
+    shared: SharedState,
+    /// An id enters `TimerIds` once, under its lock.
+    id_was_read: AtomicBool,
 }
 
 #[cfg(not(debug_assertions))]
@@ -75,8 +78,8 @@ impl TimeoutObject {
             phase: JsCell::new(Phase::Idle),
             interval: Cell::new(interval),
             kind: Cell::new(kind),
-            refd: Cell::new(true),
-            id_was_read: Cell::new(false),
+            shared: SharedState::new(),
+            id_was_read: AtomicBool::new(false),
         });
         let timer = js::wrap(timer, global);
         let this = timer.to_js();
@@ -105,6 +108,12 @@ impl TimeoutObject {
         ScriptTimer::node(&raw const self.event_loop_timer)
     }
 
+    #[inline(always)]
+    fn set_phase(&self, phase: Phase) {
+        self.shared.set_destroyed(!matches!(phase, Phase::Live(_)));
+        self.phase.set(phase);
+    }
+
     fn is_linked(&self) -> bool {
         self.event_loop_timer.state.get() == EventLoopTimerState::ACTIVE
     }
@@ -118,10 +127,10 @@ impl TimeoutObject {
 
     fn arm(&self, this: JSValue, vm: &VirtualMachine, deadline: &Timespec) {
         if !matches!(self.phase.get(), Phase::Live(_)) {
-            self.phase.set(Phase::Live(Armed::new(this, vm)));
+            self.set_phase(Phase::Live(Armed::new(this, vm)));
         }
         timer_all_of(vm).update(self.node(), deadline);
-        if self.refd.get() {
+        if self.shared.refd() {
             self.hold_loop(vm);
         }
     }
@@ -166,23 +175,67 @@ impl TimeoutObject {
 
     pub(super) fn cancel(&self) {
         self.event_loop_timer.disarm();
-        self.phase.set(Phase::Cleared);
+        self.set_phase(Phase::Cleared);
+    }
+
+    /// `clearTimeout(value)`, on any thread.
+    pub(super) fn clear(value: JSValue) {
+        // SAFETY: it is what `close()` does.
+        if let Some(timer) = unsafe { js::from_js_of_any_thread(&value) } {
+            timer.cancel_from_any_thread(value);
+        }
+    }
+
+    fn cancel_from_any_thread(&self, this: JSValue) {
+        if !self.ask_owner(this, Request::Cancel) {
+            self.cancel();
+        }
     }
 
     pub(super) fn cancel_by_id(vm: &VirtualMachine, id: u64) {
-        let timer = timer_all_of(vm).ids.with_mut(|ids| {
-            let index = ids.get_index(&id)?;
-            // SAFETY: `drop` removes the entry.
-            let timer = unsafe { &*ids.values()[index] };
-            if !vm.context_may_name(vm.context_of_caller(), timer.event_loop_timer.context()) {
-                return None;
-            }
-            ids.swap_remove_at(index);
-            Some(timer)
-        });
-        if let Some(timer) = timer {
+        let mut timers = TimerIds::of(vm).timers.lock();
+        let Some(index) = timers.get_index(&id) else {
+            return;
+        };
+        let NamedTimer { timer, owner } = &timers.values()[index];
+        // SAFETY: `drop` removes the entry. Only the owner uses it once the lock is released.
+        let timer = unsafe { &**timer };
+        if !vm.context_may_name(vm.context_of_caller(), timer.event_loop_timer.context()) {
+            return;
+        }
+        if let Some(owner) = owner.clone().filter(|owner| *owner != vm.handle()) {
+            timer.shared.add(Request::Cancel);
+            drop(timers);
+            let id = JSValue::js_number(id as f64);
+            return js_threads::post(&owner, vm.global(), id, |global, id| {
+                Self::cancel_by_id(global.bun_vm(), id.as_number() as u64);
+                Ok(())
+            });
+        }
+        timers.swap_remove_at(index);
+        drop(timers);
+        timer.cancel();
+    }
+
+    #[inline]
+    fn ask_owner(&self, this: JSValue, request: Request) -> bool {
+        self.shared.ask_owner(this, request, Self::catch_up)
+    }
+
+    fn catch_up(global: &JSGlobalObject, this: JSValue) -> JsResult<()> {
+        let (timer, vm) = (js::from_js(&this).expect("this thread's"), global.bun_vm());
+        timer.shared.take(Request::CatchUp);
+        if timer.shared.has(Request::Cancel) {
             timer.cancel();
         }
+        if timer.shared.take(Request::Refresh) {
+            timer.restart(this, vm);
+        }
+        match timer.shared.refd() {
+            true => timer.hold_loop(vm),
+            false => timer.release_loop(),
+        }
+        Ok(())
     }
 
     /// SAFETY: a heap has just popped `node`, which is a `TimeoutObject`'s.
@@ -204,11 +257,16 @@ impl TimeoutObject {
         };
         let this = timer.to_js();
         let Some(callback) = js::callback_get_cached(this).filter(|callback| {
-            js_timer::may_run(&timer.event_loop_timer, vm) && callback.to_boolean()
+            js_timer::may_run(&timer.event_loop_timer, vm)
+                && callback.to_boolean()
+                && !timer.shared.has(Request::Cancel)
         }) else {
             js_timer::did_cancel(vm, timer.id);
             return timer.cancel();
         };
+        if timer.shared.take(Request::Refresh) && timer.restart(this, vm) {
+            return;
+        }
         let arguments = js::arguments_get_cached(this);
 
         let next_round = timer
@@ -234,7 +292,7 @@ impl TimeoutObject {
         }
 
         if !timer.is_linked() && !timer.is_cleared() {
-            timer.phase.set(Phase::Idle);
+            timer.set_phase(Phase::Idle);
         }
     }
 
@@ -255,35 +313,54 @@ impl TimeoutObject {
         }
     }
 
-    pub(crate) fn refresh(&self, this_value: JsWrapper<'_, Self>, cx: &mut JsScope<'_>) -> JSValue {
-        let (this, vm) = (this_value.to_js(), cx.global().bun_vm());
+    /// Returns whether it could be armed.
+    fn restart(&self, this: JSValue, vm: &VirtualMachine) -> bool {
         let has_clock = self.event_loop_timer.clock.get() == Clock::Real
             || timer_all_of(vm).fake_timers.is_active();
-        if has_clock && !self.is_cleared() && self.may_arm(this) {
+        let may_start = has_clock && !self.is_cleared() && self.may_arm(this);
+        if may_start {
             self.start(this, vm);
+        }
+        may_start
+    }
+
+    pub(crate) fn refresh(&self, this_value: JsWrapper<'_, Self>, cx: &mut JsScope<'_>) -> JSValue {
+        let this = this_value.to_js();
+        if !self.ask_owner(this, Request::Refresh) {
+            self.restart(this, cx.global().bun_vm());
         }
         this
     }
 
     pub(crate) fn do_ref(&self, this_value: JsWrapper<'_, Self>) -> JSValue {
-        if !self.refd.replace(true) {
-            self.hold_loop(VirtualMachine::get());
+        let this = this_value.to_js();
+        if !self.shared.refd() {
+            self.shared.set_refd(true);
+            if !self.ask_owner(this, Request::CatchUp) {
+                self.hold_loop(VirtualMachine::get());
+            }
         }
-        this_value.to_js()
+        this
     }
 
     pub(crate) fn do_unref(&self, this_value: JsWrapper<'_, Self>) -> JSValue {
-        self.refd.set(false);
-        self.release_loop();
-        this_value.to_js()
+        let this = this_value.to_js();
+        self.shared.set_refd(false);
+        if !self.ask_owner(this, Request::CatchUp) {
+            self.release_loop();
+        }
+        this
     }
 
     pub(crate) fn has_ref(&self) -> bool {
+        if js_threads::enabled() {
+            return self.shared.refd() && !self.shared.is_destroyed();
+        }
         matches!(self.phase.get(), Phase::Live(armed) if armed.holds_loop())
     }
 
     pub(crate) fn get_destroyed(&self) -> bool {
-        !matches!(self.phase.get(), Phase::Live(_))
+        self.shared.is_destroyed()
     }
 
     pub(super) fn is_armed_for(value: JSValue, ms: f64) -> bool {
@@ -293,16 +370,25 @@ impl TimeoutObject {
             && idle_timeout(value) == Some(ms)
     }
 
-    pub(crate) fn to_primitive(&self) -> JsResult<u64> {
-        if !self.id_was_read.replace(true) {
-            let ids = &timer_all().ids;
-            ids.with_mut(|ids| ids.put_no_clobber(self.id, self))?;
+    pub(crate) fn to_primitive(&self, this_value: JsWrapper<'_, Self>) -> JsResult<u64> {
+        self.read_id(this_value.to_js())
+    }
+
+    pub(super) fn read_id(&self, this: JSValue) -> JsResult<u64> {
+        if self.id_was_read.load(Ordering::Acquire) {
+            return Ok(self.id);
+        }
+        let mut timers = TimerIds::of(VirtualMachine::get()).timers.lock();
+        if !self.id_was_read.load(Ordering::Relaxed) {
+            let owner = js_threads::enabled().then(|| js_threads::owner_of(this));
+            timers.put_no_clobber(self.id, NamedTimer { timer: self, owner })?;
+            self.id_was_read.store(true, Ordering::Release);
         }
         Ok(self.id)
     }
 
-    pub(crate) fn dispose(&self, _cx: &mut JsScope<'_>) {
-        self.cancel();
+    pub(crate) fn dispose(&self, this_value: JsWrapper<'_, Self>, _cx: &mut JsScope<'_>) {
+        self.cancel_from_any_thread(this_value.to_js());
     }
 
     pub(crate) fn close<'a>(
@@ -310,7 +396,7 @@ impl TimeoutObject {
         this_value: JsWrapper<'a, Self>,
         _cx: &mut JsScope<'a>,
     ) -> JsWrapper<'a, Self> {
-        self.cancel();
+        self.cancel_from_any_thread(this_value.to_js());
         this_value
     }
 
@@ -353,13 +439,13 @@ impl TimeoutObject {
 
 impl Drop for TimeoutObject {
     fn drop(&mut self) {
-        const MAX_SLACK: usize = 256 * 1024 / size_of::<(u64, *const TimeoutObject)>();
-        if self.id_was_read.get() {
-            timer_all().ids.with_mut(|ids| {
-                if ids.swap_remove(&self.id) && ids.capacity() - ids.count() > MAX_SLACK {
-                    ids.shrink_and_free(ids.count() + 8);
-                }
-            });
+        const MAX_SLACK: usize = 256 * 1024 / size_of::<(u64, NamedTimer)>();
+        if self.id_was_read.load(Ordering::Relaxed) {
+            let mut timers = TimerIds::of(VirtualMachine::get()).timers.lock();
+            if timers.swap_remove(&self.id) && timers.capacity() - timers.count() > MAX_SLACK {
+                let capacity = timers.count() + 8;
+                timers.shrink_and_free(capacity);
+            }
         }
     }
 }

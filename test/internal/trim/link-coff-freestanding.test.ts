@@ -1,6 +1,6 @@
 import { trimExecutable } from "bun:internal-for-testing";
 import { describe, expect, setDefaultTimeout, test } from "bun:test";
-import { isCI, tempDir } from "harness";
+import { bunExe, isCI, tempDir } from "harness";
 import { existsSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { BuildError } from "../../../scripts/build/error.ts";
@@ -46,7 +46,7 @@ import {
   type LinkOptions,
   type Machine,
 } from "./link-coff-support.ts";
-import { readPe } from "./pe-file.ts";
+import { readPe, withCopiedFunctionTable } from "./pe-file.ts";
 import {
   buildGuardCrate,
   builtinUsing,
@@ -544,7 +544,7 @@ describe.concurrent.each(machines)("a trimmable link with lld-link and no librar
     });
 
     testLink("leave no entry behind in the table of functions, which gives up its pages", async () => {
-      using dir = tempDir("trim-coff-freestanding", { ...freestandingSources(1200), ...shapesAndMain });
+      using dir = tempDir("trim-coff-freestanding", { ...freestandingSources(1200), ...shapesAndMain, "app.ts": "" });
       const { executable, trimmedExecutable, summary, soundness } = await linked(
         String(dir),
         optionsWith({ objects, compileFlags: compiledWith(["-O1"]) }),
@@ -556,6 +556,32 @@ describe.concurrent.each(machines)("a trimmable link with lld-link and no librar
       const { sections } = readPe(trimmedExecutable);
       expect(sections[sections.findIndex(({ name }) => name === ".pdata") + 1]!.name).toBe(".trimmed");
       expect(statSync(executable).size - statSync(trimmedExecutable).size).toBe(summary.fileBytesSaved);
+      if (machine !== "x64") return;
+
+      const build = async (template: string, folder: string, ...flags: string[]) => {
+        const target = ["--target=bun-windows-x64", "--compile-executable-path", template];
+        const command = [
+          bunExe(),
+          "build",
+          "--compile",
+          ...target,
+          ...flags,
+          "app.ts",
+          "--outfile",
+          `${folder}/app.exe`,
+        ];
+        expect(await run(command, String(dir))).toMatchObject({ stderr: "", exitCode: 0 });
+        return readPe(join(String(dir), folder, "app.exe"));
+      };
+      writeFileSync(join(String(dir), "holds-copy.exe"), withCopiedFunctionTable(await build(output, "holds")));
+      const [onLinked, onCopy] = await Promise.all([
+        build(output, "on-linked", "--trim", `--trim-without=${Extra}`),
+        build("holds-copy.exe", "on-copy", "--trim", `--trim-without=${Extra}`),
+      ]);
+      const tableOf = (found: typeof sections) => found.find(({ name }) => name === ".pdata")!.virtualSize;
+      expect(tableOf(onLinked.sections)).toBe(tableOf(sections));
+      expect(onCopy.sections).toEqual(onLinked.sections);
+      expect(onCopy.file.equals(onLinked.file)).toBe(true);
     });
 
     testLink("keep a record that a function of the feature shares with a function that stays", async () => {

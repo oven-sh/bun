@@ -2551,6 +2551,12 @@ pub(crate) fn inject(
                     return None;
                 }
             };
+            if additions.trims()
+                && let Err(e) = bun_exe_format::pe_unwind::remove_row_of_payload(&mut input_bytes)
+            {
+                bun_core::pretty_errorln!("Error adding Bun section to PE file: {}", e);
+                return None;
+            }
             if !additions.edit_template(&mut input_bytes) {
                 return None;
             }

@@ -152,18 +152,22 @@ pub(crate) fn make_room_for_section_headers(file: &mut PEFile, count: usize) -> 
     write_sections_behind_table(file, &headers, new_sections, count)
 }
 
-/// Lays the data of the sections anew, with room in the file for one more file alignment behind what the section at `index`
-/// holds.
-pub(crate) fn make_room_behind_section(
+/// Lays the data of the sections anew, with `raw_size` bytes in the file for the section at `address`.
+pub(crate) fn resize_data_of_section(
     file: &mut PEFile,
-    index: usize,
+    address: u32,
+    raw_size: u32,
     free_slots: usize,
 ) -> Result<(), Error> {
     let headers = read_checked_headers(file)?;
     let mut new_sections = create_new_sections(&headers, &[])?;
-    let header = &mut new_sections[index].header;
-    let raw_size = { header.size_of_raw_data }.checked_add(headers.optional.file_alignment);
-    header.size_of_raw_data = raw_size.ok_or(pe::Error::Overflow)?;
+    let section = (new_sections.iter_mut())
+        .find(|section| section.header.virtual_address == address)
+        .ok_or(pe::Error::InvalidPEFile)?;
+    section.header.size_of_raw_data = raw_size;
+    for (offset, source) in &mut section.parts {
+        source.end = (source.end).min(source.start + (raw_size as usize).saturating_sub(*offset));
+    }
     write_sections_behind_table(file, &headers, new_sections, free_slots)
 }
 
@@ -409,7 +413,7 @@ fn find_required_ranges(pe: &[u8], headers: &Headers) -> Result<Vec<AddressRange
     Ok(required)
 }
 
-fn is_hole(section: &SectionHeader) -> bool {
+pub(crate) fn is_hole(section: &SectionHeader) -> bool {
     section.name == REMOVED_SECTION_NAME && section.size_of_raw_data == 0
 }
 
@@ -705,7 +709,7 @@ pub(crate) fn find_function_table(headers: &Headers) -> Result<Option<FunctionTa
 }
 
 /// The section holds the table and nothing else.
-fn is_function_table(section: &SectionHeader, headers: &Headers) -> bool {
+pub(crate) fn is_function_table(section: &SectionHeader, headers: &Headers) -> bool {
     find_directory(headers, IMAGE_DIRECTORY_ENTRY_EXCEPTION).is_some_and(|directory| {
         directory.virtual_address == section.virtual_address
             && directory.size == effective_virtual_size(section)

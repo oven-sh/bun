@@ -2,6 +2,7 @@ use super::*;
 use crate::cut_model::RemovableBytes;
 use crate::elf_program_headers::tests::toy_byte;
 use crate::image::ImageEditor;
+use crate::pe_unwind::remove_row_of_payload;
 
 const PE_HEADER_OFFSET: usize = size_of::<pe::DOSHeader>();
 const OPTIONAL_HEADER_OFFSET: usize = PE_HEADER_OFFSET + size_of::<PEHeader>();
@@ -1606,6 +1607,205 @@ fn table_without_room_for_a_row_is_copied() {
         let template_again = with_code(&written, b"no code", None);
         assert!(template_again == with_code(&template, b"no code", None));
         assert!(with_code(&written, &payload, Some(1000..3000)) == written);
+    }
+}
+
+/// 4, 8 and 0 bytes are left in the last page.
+const ROWS_THAT_FILL_A_PAGE: [u32; 3] = [341, 682, 1024];
+
+fn toy_with_rows(rows: u32) -> Vec<u8> {
+    let mut bytes = toy_with_functions(Architecture::X86_64, &toy_functions()[..rows as usize]);
+    let end = mapped_file_range(&bytes, exception_directory(&bytes))
+        .unwrap()
+        .end;
+    bytes[end..end.next_multiple_of(FILE_ALIGNMENT as usize)].fill(0);
+    bytes
+}
+
+fn cut_to_rows(original: &[u8], rows: u32) -> Vec<u8> {
+    let removed = cut(TEXT_ADDRESS + rows * FUNCTION_SIZE, RDATA_ADDRESS);
+    let mut trimmed = original.to_vec();
+    remove_ranges(&mut trimmed, &[], &[fill(removed)]).unwrap();
+    trimmed
+}
+
+#[test]
+fn row_takes_a_page_that_the_table_has_given_up() {
+    let payload = [7u8; 4001];
+    let original = toy_with_rows(2048);
+    for rows in ROWS_THAT_FILL_A_PAGE {
+        let template = cut_to_rows(&original, rows);
+        let written = with_code(&template, &payload, Some(1000..3000));
+        let before = exception_directory(&template);
+        let directory = exception_directory(&written);
+        assert_eq!(directory.start, before.start);
+        assert_eq!(directory.len(), before.len() + u64::from(UNWIND_ROW_SIZE));
+        let table = read_addresses(&written, directory).unwrap();
+        let (old_rows, new_row) = table.split_at(before.len() as usize);
+        assert!(Some(old_rows) == read_addresses(&template, before));
+        let bun_address = headers(&template).optional.size_of_image;
+        let code_address = bun_address + 8;
+        let record_address = bun_address + 4012;
+        let expected_row = [code_address + 1000, code_address + 3000, record_address];
+        assert_eq!(new_row, unwind_words(&expected_row));
+
+        let with_one_more_function = with_code(&cut_to_rows(&original, rows + 1), &payload, None);
+        assert_eq!(written.len(), with_one_more_function.len());
+        let [new, expected] = [&written, &with_one_more_function].map(|bytes| {
+            let table = section_table(bytes);
+            let count = headers(&template).sections.len();
+            &table[..count * size_of::<SectionHeader>()]
+        });
+        assert!(new == expected);
+
+        let template_again = with_code(&written, b"no code", None);
+        assert!(template_again == with_code(&template, b"no code", None));
+        assert!(with_code(&written, &payload, Some(1000..3000)) == written);
+    }
+}
+
+fn raw_size_of(bytes: &[u8], name: &[u8]) -> u32 {
+    let sections = headers(bytes).sections;
+    let mut named = sections.iter().filter(|s| s.name.starts_with(name));
+    named.next().unwrap().size_of_raw_data
+}
+
+#[test]
+fn table_that_was_cut_is_without_its_row_as_it_was() {
+    for rows in [42, 128] {
+        let template = cut_to_rows(&toy_with_rows(2048), rows);
+        let written = with_code(&template, &[7; 4001], Some(1000..3000));
+        assert!(with_code(&written, b"no code", None) == with_code(&template, b"no code", None));
+    }
+
+    let mut never_cut = toy_with_rows(100);
+    set_function_directory(&mut never_cut, FUNCTION_TABLE_ADDRESS, 36);
+    let table = headers(&never_cut).sections.len() - 2;
+    edit_section(&mut never_cut, table, |section| section.virtual_size = 36);
+    let written = with_code(&never_cut, b"no code", None);
+    assert_eq!(raw_size_of(&written, b".pdata"), 3 * FILE_ALIGNMENT);
+}
+
+#[test]
+fn only_the_section_of_rows_changes_its_size_behind_holes_that_touch() {
+    let mut template = cut_to_rows(&toy_with_rows(2048), 128);
+    remove_ranges(&mut template, &[page_cut(0x3000), page_cut(0x5000)], &[]).unwrap();
+    let between_holes = create_removed_section(page_cut(0x4000)).unwrap().header;
+    edit_section(&mut template, 2, |section| *section = between_holes);
+    let written = with_code(&template, &[7; 4001], Some(1000..3000));
+    let without_row = with_code(&written, b"no code", None);
+    let sizes = |bytes: &[u8]| {
+        [
+            raw_size_of(bytes, b".pdata"),
+            raw_size_of(bytes, b".rodata"),
+        ]
+    };
+    assert_eq!(sizes(&template), [3 * FILE_ALIGNMENT, 2 * PAGE]);
+    assert_eq!(sizes(&written), [4 * FILE_ALIGNMENT, 2 * PAGE]);
+    assert_eq!(sizes(&without_row), sizes(&template));
+}
+
+#[test]
+fn hole_keeps_its_last_page() {
+    for rows in ROWS_THAT_FILL_A_PAGE {
+        let template = cut_to_rows(&toy_with_rows(rows + 1), rows);
+        let written = with_code(&template, &[7; 4001], Some(1000..3000));
+        assert!(exception_directory(&written).start > exception_directory(&template).end);
+        assert_eq!(hole_addresses(&written), hole_addresses(&template));
+        assert_eq!(hole_addresses(&written).len(), 1);
+    }
+}
+
+#[test]
+fn row_takes_a_page_only_of_a_hole_that_touches_a_section_of_rows() {
+    let mut functions = toy_functions();
+    functions.truncate(1024);
+    for function in &mut functions {
+        function.record = UNWIND_RECORD;
+    }
+    let entries = encode_functions(Architecture::X86_64, &functions);
+    let mut among_other_data = edited_toy(|bytes| {
+        write_at_address(bytes, RDATA_ADDRESS + PAGE, &entries);
+        set_function_directory(bytes, RDATA_ADDRESS + PAGE, entries.len() as u32);
+    });
+    let behind_table = cut(RDATA_ADDRESS + 4 * PAGE, RDATA_ADDRESS + 7 * PAGE);
+    remove_ranges(&mut among_other_data, &[behind_table], &[]).unwrap();
+
+    let mut apart = cut_to_rows(&toy_with_rows(2048), 342);
+    let size = 341 * UNWIND_ROW_SIZE;
+    write_at_address(&mut apart, FUNCTION_TABLE_ADDRESS + size, &[0; 12]);
+    set_function_directory(&mut apart, FUNCTION_TABLE_ADDRESS, size);
+    let hole = headers(&apart).sections.iter().position(is_hole).unwrap();
+    edit_section(&mut apart, hole - 1, |section| section.virtual_size = size);
+
+    let mut dirty_padding = cut_to_rows(&toy_with_rows(2048), 341);
+    let rows = mapped_file_range(&dirty_padding, exception_directory(&dirty_padding)).unwrap();
+    dirty_padding[rows.end + 3] = 1;
+
+    for template in [among_other_data, apart, dirty_padding, toy_with_rows(341)] {
+        let written = write_program(&template, &[7; 4001], Some(1000..3000));
+        assert!(section_table(&written).starts_with(section_table(&template)));
+        let [before, after] = [&template, &written].map(|bytes| exception_directory(bytes));
+        assert!(after.start > before.end);
+        assert_eq!(after.len(), before.len() + u64::from(UNWIND_ROW_SIZE));
+    }
+}
+
+#[test]
+fn template_is_cut_without_its_row() {
+    let payload = [7u8; 4001];
+    let as_template = |bytes: &[u8]| {
+        let mut template = with_code(bytes, &[1; 100], Some(16..64));
+        remove_row_of_payload(&mut template).unwrap();
+        assert!(exception_directory(&template) == exception_directory(bytes));
+        assert_eq!(hole_addresses(&template), hole_addresses(bytes));
+        template
+    };
+    // The row is behind the others, in a copy of them, and in a page of a hole.
+    for original in [toy_with_rows(2000), toy_with_rows(2048)] {
+        let cut_before = cut_to_rows(&original, 1024);
+        for template in [as_template(&original), as_template(&cut_before)] {
+            for rows in [100].into_iter().chain(ROWS_THAT_FILL_A_PAGE) {
+                let trimmed = [&template, &original].map(|bytes| cut_to_rows(bytes, rows));
+                for code in [None, Some(1000..3000)] {
+                    let [on_template, on_original] = (trimmed.each_ref())
+                        .map(|trimmed| with_code(trimmed, &payload, code.clone()));
+                    assert!(on_template == on_original);
+                }
+            }
+        }
+    }
+
+    // The hole is what was cut out of the next section.
+    let mut next_is_cut = toy_with_rows(1024);
+    let next = FUNCTION_TABLE_ADDRESS + 3 * PAGE;
+    remove_ranges(&mut next_is_cut, &[cut(next, next + 2 * PAGE)], &[]).unwrap();
+    as_template(&next_is_cut);
+
+    let mut without_payload = toy_with_rows(3);
+    remove_row_of_payload(&mut without_payload).unwrap();
+    assert!(without_payload == toy_with_rows(3));
+
+    assert_eq!(remove_row_of_payload(&mut [0; 64]), Ok(()));
+
+    let mut truncated = with_code(&toy_with_rows(3), &[1; 100], Some(16..64));
+    let rows = mapped_file_range(&truncated, exception_directory(&truncated)).unwrap();
+    truncated.truncate(rows.end - 1);
+    let result = remove_row_of_payload(&mut truncated);
+    assert_eq!(result, Err(pe::Error::InvalidPEFile));
+}
+
+#[test]
+fn section_keeps_a_page_that_no_hole_takes() {
+    for rows in ROWS_THAT_FILL_A_PAGE {
+        let template = with_code(&toy_with_rows(rows + 9), &[1; 100], Some(16..64));
+        let cut_with_its_row = cut_to_rows(&template, rows);
+        assert!(hole_addresses(&cut_with_its_row).is_empty());
+        for (code, new_rows) in [(None, rows), (Some(1000..3000), rows + 1)] {
+            let written = with_code(&cut_with_its_row, &[7; 4001], code);
+            let size = exception_directory(&written).len();
+            assert_eq!(size, u64::from(new_rows * UNWIND_ROW_SIZE));
+        }
     }
 }
 

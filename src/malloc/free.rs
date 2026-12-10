@@ -135,7 +135,7 @@ fn free_elsewhere(address: usize, page: &'static Page, index: u16) {
     if !page.has_remote.load(SeqCst) {
         page.has_remote.swap(true, SeqCst);
     }
-    // In this order: a sweep lists the page with a plain store before it sets the flag.
+    // In this order: a sweep lists the page before it sets the flag.
     let (is_swept, list) = (page.is_swept.load(SeqCst), page.published_list());
     let may_move = match kind {
         _ if matches!(list, List::NONE | List::HELD | List::CURRENT) => false,

@@ -6652,11 +6652,12 @@ __attribute__((minsize)) static JSC::EncodedJSValue mockModule(JSC::JSGlobalObje
     if (keepsLoadedModule && remainsOriginal && previous && previous->isFromPreload && !isPreviousMockKeyEmpty && loaded.compiledModule) {
         JSValue factoryOfPreload = previous->factory.get();
         bool hasNoInstance = JSC::AOT::isESModule(*loaded.compiledModule) && !JSC::AOT::hasInstances(globalObject, *loaded.compiledModule);
-        bool importsOriginal = previous->importsOriginal && !previous->isOfHook && !previous->wasLoadedByRequire && !previous->spy && (hasNoInstance || isInNodeModules(specifier) ? !!loadedByTestFile : previous->firstLoadTestFile == globalObject->onLoadPlugins.testFile) && !(factoryOfPreload && factoryOfPreload.isString()) && JSC::AOT::activeMockReloadedBy(globalObject, *loaded.compiledModule) == JSC::AOT::LoadedBy::Nobody;
+        bool importsOriginal = previous->importsOriginal && !previous->wasLoadedByRequire && !previous->spy && (hasNoInstance || isInNodeModules(specifier) ? !!loadedByTestFile : previous->firstLoadTestFile == globalObject->onLoadPlugins.testFile) && !(factoryOfPreload && factoryOfPreload.isString()) && JSC::AOT::activeMockReloadedBy(globalObject, *loaded.compiledModule) == JSC::AOT::LoadedBy::Nobody;
         if (importsOriginal)
             JSC::AOT::didRequireOwnOriginal(globalObject, *loaded.compiledModule);
         bool wasOriginalRunForStatement = JSC::AOT::wasOriginalRunForStatement(globalObject, *loaded.compiledModule);
-        isPreviousMockKeyEmpty = JSC::AOT::tryEvictRequirerOfOriginal(globalObject, *loaded.compiledModule);
+        bool isESPackage = isInNodeModules(specifier) && JSC::AOT::isESModule(*loaded.compiledModule);
+        isPreviousMockKeyEmpty = !isESPackage && JSC::AOT::tryEvictRequirerOfOriginal(globalObject, *loaded.compiledModule);
         RETURN_IF_EXCEPTION(scope, {});
         if (isPreviousMockKeyEmpty && wasOriginalRunForStatement) {
             previous->earlyOriginalLoad.clear();
@@ -6664,8 +6665,8 @@ __attribute__((minsize)) static JSC::EncodedJSValue mockModule(JSC::JSGlobalObje
             RETURN_IF_EXCEPTION(scope, {});
         }
         didEvictPreloadMock = isPreviousMockKeyEmpty && importsOriginal;
-        // A CommonJS package stays under its key, and what imports it is loaded again.
-        if (importsOriginal && !didEvictPreloadMock && !JSC::AOT::isESModule(*loaded.compiledModule) && !JSC::AOT::isDataFile(*loaded.compiledModule)) {
+        // A package stays under its key, and what imports it is loaded again.
+        if (importsOriginal && !didEvictPreloadMock && (isESPackage || !JSC::AOT::isESModule(*loaded.compiledModule)) && !JSC::AOT::isDataFile(*loaded.compiledModule)) {
             JSC::AOT::releaseImporters(globalObject, *loaded.compiledModule);
             RETURN_IF_EXCEPTION(scope, {});
         }

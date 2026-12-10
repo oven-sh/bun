@@ -4219,7 +4219,8 @@ static PinKind pinStorage(JSC::JSValue value)
     else if (auto* view = dynamicDowncast<JSC::JSArrayBufferView>(value)) {
         if (view->isDetached())
             return PinKind::None;
-        if (!view->hasArrayBuffer() && view->mode() == JSC::OversizeTypedArray)
+        // With threads the gap above would be open during synchronous calls too.
+        if (!view->hasArrayBuffer() && view->mode() == JSC::OversizeTypedArray && !JSC::threadsEnabled())
             return PinKind::Held;
         buf = view->possiblySharedBuffer();
     }
@@ -4251,7 +4252,7 @@ CPP_DECL void JSC__JSValue__unpinArrayBuffer(JSC::EncodedJSValue v)
     else if (JSC::isTypedArrayType(type)) {
         auto* view = static_cast<JSC::JSArrayBufferView*>(cell);
         if (JSC::isWastefulTypedArray(view->mode()))
-            buf = view->butterfly()->indexingHeader()->arrayBuffer();
+            buf = view->butterflyWithoutLock()->indexingHeader()->arrayBuffer();
     }
     if (buf && !buf->isShared())
         buf->unpin();

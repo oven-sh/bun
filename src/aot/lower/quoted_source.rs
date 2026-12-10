@@ -221,6 +221,18 @@ fn is_part_of_name(byte: u8) -> bool {
     byte == b'_' || byte == b'$' || byte >= 0x80 || byte.is_ascii_alphanumeric()
 }
 
+/// The name `café` is printed as `caf\u{e9}`.
+fn ends_in_name(text: &[u8]) -> bool {
+    match text {
+        [rest @ .., b'}'] => {
+            let digits = rest.iter().rev().take_while(|it| it.is_ascii_hexdigit());
+            rest[..rest.len() - digits.count()].ends_with(b"\\u{")
+        }
+        [.., last] => is_part_of_name(*last),
+        [] => false,
+    }
+}
+
 fn is_truthy(constant: Constant, is_empty: impl FnOnce(Atom) -> bool) -> Option<bool> {
     Some(match constant {
         Constant::Undefined | Constant::Null => false,
@@ -291,10 +303,7 @@ impl Printer<'_, '_, '_, '_, '_> {
     }
 
     fn space_before_name(&mut self) {
-        if self.text[self.start..]
-            .last()
-            .is_some_and(|&last| is_part_of_name(last))
-        {
+        if ends_in_name(&self.text[self.start..]) {
             self.text.push(b' ');
         }
     }

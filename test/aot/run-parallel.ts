@@ -237,6 +237,7 @@ const files = listed
 const jobs = Number(option("jobs")) || availableParallelism();
 const takesTheFirstBuildAlone = process.argv.includes("--no-erased");
 const moreFlags = option("more-flags")?.split(/\s+/).filter(Boolean) ?? [];
+if (process.env.BUN_DEBUG_TEST_AOT_THREADS === "1") moreFlags.push("--aot-testing=Threads");
 const envOfEveryExecutable = Object.fromEntries(
   (option("env-of-the-executable")?.split(/\s+/).filter(Boolean) ?? []).map(word => word.split(/=(.*)/s).slice(0, 2)),
 );

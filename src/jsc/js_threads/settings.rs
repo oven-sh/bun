@@ -4,12 +4,15 @@ use core::sync::atomic::{AtomicU32, Ordering};
 
 use bun_threading::Guarded;
 
+use super::SharedStateLock;
 use crate::rare_data::ProxyEnvSnapshot;
 use crate::virtual_machine::VirtualMachine;
+use crate::{JSValue, strong};
 
 pub(crate) struct SharedSettings {
     version: AtomicU32,
     current: Guarded<Settings>,
+    overridden_main_lock: SharedStateLock,
 }
 
 struct Settings {
@@ -27,6 +30,7 @@ impl SharedSettings {
         Self {
             version: AtomicU32::new(1),
             current: Guarded::new(Settings::of(root)),
+            overridden_main_lock: SharedStateLock::new(),
         }
     }
 }
@@ -50,7 +54,11 @@ impl Settings {
 
     fn copy_to(&self, vm: &VirtualMachine) {
         self.copy_flags_to(vm);
-        vm.set_main_of_this_thread(self.main.as_ref().map(|main| main.slice()));
+        let main = self.main.as_ref().map(|main| main.slice());
+        if vm.main() != main {
+            vm.set_main_of_this_thread(main);
+            vm.main_resolved_path.set(bun_core::String::EMPTY);
+        }
         (vm.proxy_env_storage.lock())
             .restore(&mut vm.transpiler.get().env_mut().map, &self.proxy_env);
         if vm.tls_default_ca() != self.tls_ca.as_deref()
@@ -90,6 +98,22 @@ impl VirtualMachine {
         if let Some(shared) = self.newer_realm_settings() {
             shared.current.lock().copy_flags_to(self);
         }
+    }
+
+    fn with_overridden_main<R>(&self, f: impl FnOnce(&mut strong::Optional) -> R) -> R {
+        let _locker = (self.js_thread_group()).map(|it| it.settings.overridden_main_lock.lock());
+        // SAFETY: only here is the field used.
+        unsafe { self.root_vm() }.overridden_main.with_mut(f)
+    }
+
+    /// What script has assigned to `Bun.main`.
+    pub fn overridden_main(&self) -> Option<JSValue> {
+        self.with_overridden_main(|it| it.get())
+    }
+
+    pub fn override_main(&self, value: Option<JSValue>) {
+        let new = value.map(|it| strong::Optional::create(it, self.global()));
+        drop(self.with_overridden_main(|it| core::mem::replace(it, new.unwrap_or_default())));
     }
 
     /// `change` sets this VM's copy. It must not use the JavaScript heap.

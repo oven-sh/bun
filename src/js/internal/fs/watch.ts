@@ -181,6 +181,7 @@ class FSWatcher extends EventEmitter {
         this._handle = handle;
         return;
       }
+      hooks?.destroyResource(handle);
       throw e;
     }
     this._handle = handle;

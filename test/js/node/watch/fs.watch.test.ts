@@ -2984,3 +2984,18 @@ describe.concurrent.skipIf(!isWindows)("fs.watch on Windows", () => {
     }
   });
 });
+
+test.concurrent("async_hooks sees the end of a watcher that could not start", async () => {
+  using dir = tempDir("watch-hooks", {});
+  const script = `
+    let id;
+    require("node:async_hooks").createHook({
+      init(asyncId, type) { if (type === "FSEVENTWRAP") id = asyncId; },
+      destroy(asyncId) { if (asyncId === id) require("node:fs").writeSync(1, "destroyed\\n"); },
+    }).enable();
+    try { require("node:fs").watch("missing"); } catch (error) { console.log(error.code); }
+    setImmediate(() => {});`;
+  await using proc = Bun.spawn({ cmd: [bunExe(), "-e", script], cwd: String(dir), env: bunEnv, stderr: "inherit" });
+  expect(await proc.stdout.text()).toBe("ENOENT\ndestroyed\n");
+  expect(await proc.exited).toBe(0);
+});

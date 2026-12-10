@@ -1240,6 +1240,9 @@ export class OwnedUtf8Type extends StringType {
 
 /** The `JSString` cell. */
 export class LocalStringType extends Type {
+  get refusingSymbolAsNode(): LocalStringType {
+    throw new TypeError(".refusingSymbolAsNode is for a string that is converted, such as b.string.loose.local");
+  }
   readonly idlType: string = "Bun::Bindgen::IDLRawString";
   readonly tsType: string = "string";
   get valueKinds(): ValueKinds {

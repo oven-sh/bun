@@ -722,6 +722,8 @@ export default b.declarations(
       defaultPrevented: readsStream(b.bool),
       composed: readsStream(b.bool),
       timeStamp: readsStream(b.f64),
+      // It answers false for what is no event.
+      isTrusted: { ...readsStream(b.bool), this: b.any },
       target: targetOfEvent,
       currentTarget: targetOfEvent,
       srcElement: targetOfEvent,

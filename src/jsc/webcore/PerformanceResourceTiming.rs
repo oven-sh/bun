@@ -104,6 +104,12 @@ attributes! {
     ContentEncoding "contentEncoding" get_content_encoding,
 }
 
+#[derive(Clone, Copy, Default)]
+struct Delivery {
+    is_cached: bool,
+    is_blocking: bool,
+}
+
 #[derive(Default)]
 pub(super) struct Attributes([Value; ATTRIBUTES.len()]);
 
@@ -128,8 +134,7 @@ impl Attributes {
         mut self: Box<Self>,
         url: Name<'_>,
         start: f64,
-        is_cached: bool,
-        is_blocking: bool,
+        delivery: Delivery,
     ) -> Rc<PerformanceEntry> {
         use Attribute as A;
         for it in [A::ContentType, A::ContentEncoding, A::DeliveryType] {
@@ -141,9 +146,9 @@ impl Attributes {
             self.set(A::FirstInterimResponseStart, Value::Number(0.0));
         }
         let transferred = self.get(A::EncodedBodySize).number() + 300.0;
-        let transferred = if is_cached { 0.0 } else { transferred };
+        let transferred = if delivery.is_cached { 0.0 } else { transferred };
         self.set(A::TransferSize, Value::Number(transferred));
-        let status = if is_blocking {
+        let status = if delivery.is_blocking {
             "blocking"
         } else {
             "non-blocking"
@@ -189,7 +194,7 @@ impl FetchTimes {
         ] {
             attributes.set(attribute, Value::Number(number));
         }
-        attributes.into_entry(url, self.start, false, false)
+        attributes.into_entry(url, self.start, Delivery::default())
     }
 }
 
@@ -274,7 +279,11 @@ impl<'a> Marked<'a> {
         attributes.set(A::InitiatorType, Value::new(cx, self.initiator_type)?);
         attributes.set(A::ResponseStatus, Value::new(cx, self.status)?);
         attributes.set(A::DeliveryType, Value::new(cx, self.delivery_type)?);
-        Ok(attributes.into_entry(self.url, start, is_cached, is_blocking))
+        let delivery = Delivery {
+            is_cached,
+            is_blocking,
+        };
+        Ok(attributes.into_entry(self.url, start, delivery))
     }
 }
 

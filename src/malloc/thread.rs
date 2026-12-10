@@ -41,6 +41,8 @@ pub(crate) struct Thread {
     pub(crate) next_epoch_at: AtomicU64,
     /// Since an epoch last ended with the thread idle.
     pub(crate) allocated_buffers: AtomicBool,
+    /// The last sweep asked for another because of recent orphans.
+    pub(crate) looks_again: AtomicBool,
     /// In how many recent epochs the thread allocated large buffers, and how many ended since.
     pub(crate) buffer_epochs: AtomicU8,
     pub(crate) epochs_without_buffers: AtomicU8,
@@ -111,17 +113,34 @@ impl Thread {
     pub(crate) fn current() -> Option<&'static Thread> {
         Some(os::tls::get())
             .filter(|it| it.is_started())
-            .or_else(Thread::start)
+            .or_else(|| Thread::start(true))
     }
 
     /// Freeing can do without a record, and nothing may be left to end a second one.
     #[inline]
-    pub(crate) fn current_unless_ended() -> Option<&'static Thread> {
-        (!core::ptr::eq(os::tls::get(), &raw const ENDED)).then(Thread::current)?
+    pub(crate) fn current_for_free() -> Option<&'static Thread> {
+        Some(os::tls::get())
+            .filter(|it| it.is_started())
+            .or_else(Thread::start_for_free)
+    }
+
+    /// glibc frees a few blocks after a thread's last destructor, with a lock held that `pthread_create` needs.
+    #[cold]
+    fn start_for_free() -> Option<&'static Thread> {
+        #[cfg(all(target_os = "linux", target_env = "gnu"))]
+        {
+            #[thread_local]
+            static FREES: core::cell::Cell<u8> = core::cell::Cell::new(0);
+            if let Some(count) = FREES.get().checked_add(1) {
+                FREES.set(count);
+                return None;
+            }
+        }
+        (!core::ptr::eq(os::tls::get(), &raw const ENDED)).then(|| Thread::start(false))?
     }
 
     #[cold]
-    fn start() -> Option<&'static Thread> {
+    fn start(may_spawn: bool) -> Option<&'static Thread> {
         init_process();
         if os::tls::get().is_started() {
             os::call_at_thread_exit(os::tls::get());
@@ -133,7 +152,7 @@ impl Thread {
         os::tls::set(thread);
         os::call_at_thread_exit(thread);
         stats::THREADS.add(1);
-        if stats::THREADS.current() > 1 {
+        if may_spawn && stats::THREADS.current() > 1 {
             scavenger::start();
         }
         Some(thread)
@@ -268,17 +287,25 @@ mod fork {
     pub(super) extern "C" fn prepare() {
         // Another library's handler may allocate next, and only a thread with a record can enter its own locks.
         _ = Thread::current();
+        // `fork` takes it next, and whoever has it may be waiting for a stream whose holder allocates.
+        #[cfg(target_env = "gnu")]
+        os::_IO_list_lock();
         OUTER.into_iter().for_each(Lock::hold);
         inner().for_each(Lock::hold);
     }
 
     pub(super) extern "C" fn parent() {
         inner().chain(OUTER).for_each(Lock::unlock);
+        #[cfg(target_env = "gnu")]
+        os::_IO_list_unlock();
     }
 
     pub(super) extern "C" fn child() {
         scavenger::did_fork();
-        parent();
+        inner().chain(OUTER).for_each(Lock::unlock);
+        // Not an unlock: glibc has reset it already if there were other threads.
+        #[cfg(target_env = "gnu")]
+        os::_IO_list_resetlock();
     }
 }
 
@@ -291,9 +318,19 @@ mod tests {
     #[test]
     fn a_free_does_not_start_an_ended_thread_again() {
         let body = || {
-            Thread::current_unless_ended().unwrap().end();
-            let is_ended = Thread::current_unless_ended().is_none();
+            Thread::current().unwrap().end();
+            let is_ended = (0..1000).all(|_| Thread::current_for_free().is_none());
             assert!(Thread::current().is_some() && is_ended);
+        };
+        std::thread::scope(|scope| scope.spawn(body).join().unwrap());
+    }
+
+    #[test]
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    fn only_many_frees_start_a_thread() {
+        let body = || {
+            let frees = (0..1000).take_while(|_| Thread::current_for_free().is_none());
+            assert!((100..1000).contains(&frees.count()));
         };
         std::thread::scope(|scope| scope.spawn(body).join().unwrap());
     }

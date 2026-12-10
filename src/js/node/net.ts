@@ -1276,6 +1276,8 @@ const SocketHandlers = {
           onQueuedWrites?.(server, self);
           self.once("finish", self.destroy);
           self.resume();
+          // Nothing else may ever end it.
+          armHandshakeDeadline(server, self);
           self.emit(kSecureConnectDone);
           return;
         }
@@ -1392,6 +1394,10 @@ function initAcceptedTLSSocket(server, socket) {
   socket.on("_tlsError", onSocketTLSError);
   socket.on("error", onSocketTLSError);
   socket.on("close", onSocketTLSClose);
+  armHandshakeDeadline(server, socket);
+}
+
+function armHandshakeDeadline(server, socket) {
   const handshakeTimeout = server._handshakeTimeout;
   if (!(handshakeTimeout > 0)) return;
   // Node arms socket.setTimeout() on its TLSSocket. Here the program's own setTimeout() is on the same socket, and bytes that arrive mid-handshake must not put the deadline off.

@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/node/_http_server.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 82b34b28d0fc75ad275de4539060ea1784d5438d2a14eeb592697d899b532010.
+// Written against that file with the SHA-256 abade364e31255c9dd23e9644dac972887b66b3062e32ba0b2b6455eb0a005be.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // Hardcoded module "node:_http_server"
@@ -759,6 +759,7 @@ declare global {
 
     /** What the server keeps on every connection, its own sockets and the streams that were given to it. */
     interface HttpSocket {
+      encrypted?: boolean;
       requestsCount?: number;
       [kHandedOff]?: boolean;
       [kTimeout]?: Timeout | null;
@@ -1901,7 +1902,7 @@ Server.prototype[kRealListen] = function (
         connectHead?: Buffer,
         isPipelinedDispatch?: boolean,
       ) {
-        if (tls && !socket[kStopParsingOnCloseListener] && hasPendingWriteCallback(socket)) {
+        if (tls && !socket[kStopParsingOnCloseListener] && (socket.writableEnded || hasPendingWriteCallback(socket))) {
           socket.destroy();
           return;
         }
@@ -3182,6 +3183,12 @@ function parserOnIncoming(
   req: $Node.IncomingMessage,
   keepAlive: boolean,
 ) {
+  if (socket.destroyed) {
+    const { parser } = socket;
+    if (parser) parser.incoming = null;
+    return 0;
+  }
+
   const frame = AsyncContextFrame.current();
   try {
     return dispatchIncoming(server, socket, state, req, keepAlive);
@@ -3197,6 +3204,12 @@ function dispatchIncoming(
   req: $Node.IncomingMessage,
   keepAlive: boolean,
 ) {
+  if (socket.encrypted && socket.writableEnded && state.incoming.length === 0) {
+    const { parser } = socket;
+    if (parser) parser.incoming = null;
+    return 0;
+  }
+
   resetSocketTimeout(server, socket);
 
   if (req.upgrade) {

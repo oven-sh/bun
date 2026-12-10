@@ -386,7 +386,7 @@ unsafe impl<const SSL: bool> SocketOwner<SSL> for NewSocket<SSL> {
         }
     }
     fn dispatch_writable(s: SocketWithOwner<Self, SSL>) {
-        if let Some(consumer) = Self::consumer(&s, Self::begin_drain) {
+        if let Some(consumer) = Self::drain_consumer(&s) {
             fold(consumer.on_writable());
         }
     }
@@ -426,6 +426,18 @@ impl<const SSL: bool> NewSocket<SSL> {
         };
         // SAFETY: `choose` runs no script and closes nothing.
         unsafe { s.owner().with_owner(choose) }?
+    }
+
+    fn drain_consumer(s: &SocketWithOwner<Self, SSL>) -> Option<Consumer<SSL>> {
+        let mut own_write_pending = false;
+        let consumer = Self::consumer(s, |this| {
+            own_write_pending = this.buffered_data_for_node_net.get().is_pending();
+            this.begin_drain()
+        })?;
+        match consumer {
+            Consumer::H2(_) if own_write_pending => s.owner().cloned().map(Consumer::JsThenH2),
+            consumer => Some(consumer),
+        }
     }
 
     fn read_consumer(s: &SocketWithOwner<Self, SSL>, data: &[u8]) -> Option<Consumer<SSL>> {
@@ -490,12 +502,14 @@ pub(super) enum Consumer<const SSL: bool> {
     Js(RefPtr<NewSocket<SSL>>),
     /// Takes a `keepalive()` before it runs JS.
     H2(bun_ptr::BackRef<H2FrameParser>),
+    /// A drain, while a write of the socket's own is pending.
+    JsThenH2(RefPtr<NewSocket<SSL>>),
 }
 
 impl<const SSL: bool> Consumer<SSL> {
     pub(super) fn on_data(self, data: &[u8]) -> JsResult<()> {
         match self {
-            Self::Js(socket) => socket.emit_data(data),
+            Self::Js(socket) | Self::JsThenH2(socket) => socket.emit_data(data),
             Self::H2(h2) => h2.on_native_read(data),
         }
     }
@@ -505,6 +519,13 @@ impl<const SSL: bool> Consumer<SSL> {
             Self::Js(socket) => socket.emit_drain(),
             Self::H2(h2) => {
                 h2.on_native_writable();
+                Ok(())
+            }
+            Self::JsThenH2(socket) => {
+                socket.clone().emit_drain()?;
+                if let Some(h2) = socket.native_callback.get().h2() {
+                    h2.on_native_writable();
+                }
                 Ok(())
             }
         }
@@ -979,6 +1000,9 @@ impl<const SSL: bool> NewSocket<SSL> {
         let Some(h2) = self.native_callback.get().h2() else {
             return self.emit_drain();
         };
+        if self.buffered_data_for_node_net.get().is_pending() {
+            return Consumer::JsThenH2(self).on_writable();
+        }
         h2.on_native_writable();
         Ok(())
     }
@@ -2438,6 +2462,9 @@ impl<const SSL: bool> NewSocket<SSL> {
         if !self.takes_writes() {
             return -1;
         }
+        if self.buffered_data_for_node_net.get().is_pending() {
+            return 0;
+        }
         let res = self.socket.get().raw_writev(iov);
         self.count_written(usize::try_from(res.max(0)).expect("int cast"));
         res
@@ -2489,6 +2516,10 @@ impl<const SSL: bool> NewSocket<SSL> {
     pub(crate) fn write_maybe_corked(&self, buffer: &[u8]) -> i32 {
         if !self.takes_writes() {
             return -1;
+        }
+        // Its bytes wait behind the socket's own.
+        if self.buffered_data_for_node_net.get().is_pending() {
+            return 0;
         }
         match self.send_unbuffered(buffer) {
             Ok(sent) => i32::try_from(sent).expect("int cast"),

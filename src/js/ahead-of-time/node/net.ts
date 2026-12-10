@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/node/net.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 a4fb44ee93297b7670e6751bbff42af87f254879fea0c621324c53dfaed715a3.
+// Written against that file with the SHA-256 848d9a1480dee899b4bc95bc17ba19cf98ed06063ccaf6cdf2d9ce13db6fd5ba.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // Hardcoded module "node:net"
@@ -1659,6 +1659,8 @@ const SocketHandlers = {
           onQueuedWrites?.(server, self);
           self.once("finish", self.destroy);
           self.resume();
+          // Nothing else may ever end it.
+          armHandshakeDeadline(server, self);
           self.emit(kSecureConnectDone);
           return;
         }
@@ -1775,6 +1777,10 @@ function initAcceptedTLSSocket(server: $Node.NetServer, socket: $Node.TLSSocket)
   socket.on("_tlsError", onSocketTLSError);
   socket.on("error", onSocketTLSError);
   socket.on("close", onSocketTLSClose);
+  armHandshakeDeadline(server, socket);
+}
+
+function armHandshakeDeadline(server: $Node.NetServer, socket: $Node.TLSSocket) {
   const handshakeTimeout = server._handshakeTimeout;
   if (!(handshakeTimeout! > 0)) return;
   // Node arms socket.setTimeout() on its TLSSocket. Here the program's own setTimeout() is on the same socket, and bytes that arrive mid-handshake must not put the deadline off.

@@ -383,8 +383,29 @@ impl Tu {
             if unit.start < location.start || unit.end > location.end {
                 m.unit |= HAS_NEIGHBOURS;
             }
+            let (m, target) = (*m, self.g.options.target);
+            if target.follows_microsoft()
+                || (target.arch == crate::target::Arch::Arm64 && target.is_linux())
+            {
+                let (whole, bytes) = (self.in_unit_of_its_type(m), self.t(m.ty).size as u64);
+                let fits = (whole.bfo + whole.bfw) as u64 <= bytes * 8
+                    && bytes <= 8
+                    && whole.off as u64 >= location.start
+                    && whole.off as u64 + bytes <= location.end;
+                self.members[i].unit |= fits as u8 * FITS_ITS_TYPE;
+            }
         }
         Ok(())
+    }
+    #[cold]
+    pub(crate) fn in_unit_of_its_type(&self, m: Member) -> Member {
+        let (bit, bytes) = (m.off as u64 * 8 + m.bfo as u64, self.t(m.ty).size as u64);
+        Member {
+            off: (bit / (bytes * 8) * bytes) as u32,
+            bfo: (bit % (bytes * 8)) as u8,
+            unit: unit_of(bytes),
+            ..m
+        }
     }
     /// A bit-field is read in the narrowest unit that holds it and lies within the struct.
     fn place_bits(&mut self, i: u32, size: u64) -> Res {

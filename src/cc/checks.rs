@@ -291,7 +291,7 @@ impl Tu {
     }
     #[inline(always)]
     pub(crate) fn require_modifiable(&mut self, l: Ex) -> Res {
-        if ((l.k == E_VAR && l.ty & Q_CONST != 0)
+        if ((matches!(l.k, E_VAR | E_REG) && l.ty & Q_CONST != 0)
             || (l.k == E_MEM && self.has_constant_parts(l.ty)))
             && self.builtins_being_read == 0
         {

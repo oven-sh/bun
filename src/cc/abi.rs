@@ -1,5 +1,6 @@
 //! Where arguments and results go.
 use crate::expr::*;
+use crate::features::{AVX, AVX512F, Features};
 use crate::ir::*;
 use crate::target::Convention::{self, *};
 use crate::target::System;
@@ -160,7 +161,9 @@ impl Places {
             WindowsArm64 if flags_of_function & TF_VARIADIC != 0 => {
                 self.floats = Floats::LikeIntegers
             }
-            WindowsX64 if flags_of_function & TF_OLD != 0 => self.floats = Floats::BothWays,
+            WindowsX64 if flags_of_function & (TF_OLD | TF_VARIADIC) != 0 => {
+                self.floats = Floats::BothWays
+            }
             _ => {}
         }
     }
@@ -181,8 +184,6 @@ impl Places {
     pub(crate) fn begin_unnamed(&mut self) {
         if self.convention == AppleArm64 {
             (self.gpr, self.fpr, self.packs) = (self.gprs, self.fprs, false);
-        } else if self.convention == WindowsX64 {
-            self.floats = Floats::LikeIntegers;
         }
         self.in_fpr &= !(1 << V256 | 1 << V512);
     }
@@ -250,7 +251,16 @@ impl Tu {
         while self.kind(ty) == KARRAY {
             ty = self.t(ty).base;
         }
-        self.types[self.t(ty).origin].align
+        let t = self.t(ty);
+        match t.fl & TF_ATOMIC != 0 && !self.g.options.target.is_linux() {
+            true => t.align,
+            false => self.types[t.origin].align,
+        }
+    }
+    #[inline(always)]
+    pub(crate) fn pass_vectors_as_with(&mut self, features: Features) {
+        self.f.widest_register_in_calls =
+            16 << ((features & AVX != 0) as u32 + (features & AVX512F != 0) as u32);
     }
     /// The classes of the eightbytes.
     fn classes_of(&self, ty: Ty, off: u32, known: &mut Known) -> Classes {
@@ -275,7 +285,8 @@ impl Tu {
             KI128 | KU128 => [all[first], all[first + 1]] = [CL_INT; 2],
             KSOFT if t.mt == V128 => [all[first], all[first + 1]] = [CL_SSE, CL_SSE_UP],
             KFLOAT | KDOUBLE | KSOFT => all[first] = CL_SSE,
-            KVECTOR if t.mt == AGG || self.is_value_on_stack(ty) => return [CL_MEM; 8],
+            KVECTOR if t.mt == AGG && t.fl & TF_AS_FEATURES_ALLOW == 0 => return [CL_MEM; 8],
+            KVECTOR if self.is_value_on_stack(ty) => return [CL_MEM; 8],
             KVECTOR if self.type_in_calls(ty) >= F32 => {
                 all[first..first + (t.size as usize).div_ceil(8)].fill(CL_SSE_UP);
                 all[first] = CL_SSE;
@@ -384,6 +395,7 @@ impl Tu {
             _ if t.fl & TF_ATOMIC != 0 && self.convention != Aapcs => return None,
             KFLOAT..=KLDOUBLE | KSOFT => return Some((t.mt, 1)),
             KVECTOR if matches!(t.mt, F64 | V128) => return Some((t.mt | IS_VECTOR, 1)),
+            KVECTOR if t.size == 16 => return Some((V128 | IS_VECTOR, 1)),
             KCOMPLEX => (mt, count) = (self.floats_in(t.base, steps)?.0, 2),
             KARRAY if t.len > 0 => {
                 (mt, count) = self.floats_in(t.base, steps)?;
@@ -442,6 +454,8 @@ impl Tu {
                 _ if t.size > 8 => CL_INT | CL_INT << 2,
                 _ => CL_INT,
             }
+        } else if t.size > 16 && self.takes_no_room_on_stack(ty) {
+            CL_NONE
         } else if t.size > 16 && t.size != 32 && t.size != 64 {
             ABI_MEM
         } else {
@@ -457,8 +471,14 @@ impl Tu {
                 _ => ABI_MEM,
             }
         };
-        self.tm(ty).abi = abi | ABI_KNOWN;
+        if !(self.g.has_wide_vectors && matches!(self.t(ty).size, 32 | 64)) {
+            self.tm(ty).abi = abi | ABI_KNOWN;
+        }
         abi
+    }
+    fn takes_no_room_on_stack(&self, ty: Ty) -> bool {
+        (self.t(ty).size <= 16 || self.g.options.target.is_linux())
+            && self.is_empty(ty, &mut Steps::new())
     }
     pub(crate) fn room_for_halves(&mut self) -> u32 {
         self.expr_scope();
@@ -514,12 +534,16 @@ impl Tu {
     fn is_value_on_stack(&self, vector: Ty) -> bool {
         let t = self.t(vector);
         self.convention == SystemV
-            && ((t.mt == F64 && self.kind(t.base) == KDOUBLE) || t.fl & TF_LACKS_AVX != 0)
+            && ((t.mt == F64 && self.kind(t.base) == KDOUBLE) || self.is_too_wide(t))
+    }
+    fn is_too_wide(&self, vector: &Type) -> bool {
+        vector.fl & TF_AS_FEATURES_ALLOW != 0
+            && vector.size > self.f.widest_register_in_calls as i64
     }
     /// Through an address that the caller passes.
     pub(crate) fn may_come_back_in_memory(&self, ty: Ty) -> bool {
         let t = self.t(ty);
-        t.mt == AGG || (t.kind == KVECTOR && t.fl & TF_LACKS_AVX != 0)
+        t.mt == AGG || (t.kind == KVECTOR && self.is_too_wide(t))
     }
     /// For a vector or a number of 16 bits, which is passed as a value of type `mt`.
     #[cold]
@@ -558,7 +582,7 @@ impl Tu {
         }
     }
     /// On the stack. An aggregate has been classified.
-    fn alignment_of_argument(&self, ty: Ty) -> u32 {
+    fn alignment_of_argument(&self, ty: Ty, is_named: bool) -> u32 {
         let t = self.t(ty);
         let counts = if self.convention == WindowsX64 {
             8
@@ -567,7 +591,11 @@ impl Tu {
         } else if self.convention != SystemV
             && (ABI_FLOATS..ABI_MEM).contains(&(t.abi & !ABI_KNOWN))
         {
-            parts(t.abi & !ABI_KNOWN).fold(8, |_, part| MT_SIZE[part.1 as usize] as u32)
+            let part = parts(t.abi & !ABI_KNOWN).fold(8, |_, it| MT_SIZE[it.1 as usize] as u32);
+            match is_named || self.convention != AppleArm64 {
+                true => part,
+                false => part.min(t.align),
+            }
         } else {
             self.canonical_alignment(ty)
         };
@@ -599,7 +627,8 @@ impl Tu {
         if abi == ABI_MEM && p.convention != SystemV {
             return Passed::ByReference;
         }
-        let (mut size, mut align) = (align_up(t.size as u64, 8), self.alignment_of_argument(ty));
+        let mut size = align_up(t.size as u64, 8);
+        let mut align = self.alignment_of_argument(ty, p.packs);
         let gprs = parts(abi).filter(|part| part.1 == I64).count() as u32;
         let fprs = parts(abi).count() as u32 - gprs;
         if p.takes_vectors_for_integers() {
@@ -619,7 +648,9 @@ impl Tu {
         {
             return Passed::InRegisters(abi);
         }
-        if p.convention != SystemV && gprs != 0 {
+        if p.convention == SystemV && self.takes_no_room_on_stack(ty) {
+            return Passed::NotAtAll;
+        } else if p.convention != SystemV && gprs != 0 {
             p.gpr = p.gprs;
         } else if p.convention != SystemV {
             p.fpr = p.fprs;
@@ -850,7 +881,7 @@ impl Tu {
         }
         let align = match self.convention {
             WindowsArm64 => self.canonical_alignment(ty).clamp(8, 16) as i64,
-            _ => self.alignment_of_argument(ty) as i64,
+            _ => self.alignment_of_argument(ty, false) as i64,
         };
         let at = self.temp(I64);
         let end = self.label();
@@ -874,7 +905,8 @@ impl Tu {
         let s = self.set_var(at, p);
         self.eval(s);
         let p = self.var_node(at);
-        let next = self.add_off(p, align_up(t.size as u64, 8) as i64);
+        let takes_room = self.convention != SystemV || !self.takes_no_room_on_stack(ty);
+        let next = self.add_off(p, align_up(t.size as u64, 8) as i64 * takes_room as i64);
         let s = self.store(I64, field, next, false);
         self.eval(s);
         self.place(end);

@@ -1,11 +1,12 @@
 use crate::abi::*;
 use crate::decl::Spec;
-use crate::features::{TRAPS, WRAPS};
+use crate::features::{AVX, AVX512F, Features, TRAPS, WRAPS};
 use crate::float::{Format, Literal, LongDouble};
 use crate::ir::{self, *};
 use crate::lex::{self, *};
 use crate::link::{G_CONSTANT, G_DEFINED, G_HOLDS_ADDRESSES, G_WEAK, area_near};
 use crate::pp::{At, names_no_character};
+use crate::program::Assumed;
 use crate::stmt::{LastCall, Mark};
 use crate::target::{Arch, Convention, System};
 use crate::types::*;
@@ -22,6 +23,7 @@ pub(crate) enum Kind {
     E_VAR,  // n: the variable, aux: its value if that is known for good
     E_COND, // n decides what the jumps to `aux` (true) and `ty` (false) have not
     E_PAIR, // 128 bits, or a complex number: n and aux, both without effects
+    E_REG,  // n: the register, which is a global variable
 }
 pub(crate) use Kind::*;
 pub(crate) const X_TEMP: u8 = 1;
@@ -117,7 +119,7 @@ pub(crate) fn member_at(n: u32, ty: Ty, m: Member) -> Ex {
     Ex {
         n,
         ty,
-        aux: m.unit as u32,
+        aux: (m.unit & !FITS_ITS_TYPE) as u32,
         k: E_MEM,
         fl: if m.is_bf { X_BITFIELD } else { 0 },
         bfo: m.bfo,
@@ -176,6 +178,14 @@ pub(crate) fn fold_cmp(cc: u8, ty: u8, a: i64, b: i64) -> bool {
 static SWAPPED: [u8; 12] = [
     C_EQ, C_NE, C_GT, C_LE, C_GE, C_LT, C_A, C_BE, C_AE, C_B, C_UNORD, C_ORD,
 ];
+
+/// The function and the arguments of a call that have effects. For each of them a statement is kept free.
+struct Held {
+    slot: u32,
+    count: u32,
+    /// Among `args`.
+    first: u32,
+}
 
 impl Tu {
     // ---- nodes
@@ -236,7 +246,7 @@ impl Tu {
     pub(crate) fn var_node(&mut self, v: u32) -> u32 {
         let w = self.f.weight;
         let d = &mut self.ir.vars[v];
-        d.weight += w;
+        d.weight = d.weight.saturating_add(w);
         let (mt, vol) = (d.mt, d.fl & V_VOLATILE);
         self.mk(
             VAR,
@@ -250,8 +260,7 @@ impl Tu {
     }
     #[inline(always)]
     pub(crate) fn set_var(&mut self, v: u32, val: u32) -> u32 {
-        let w = self.f.weight;
-        self.ir.vars[v].weight += w;
+        self.ir.vars[v].weight = self.ir.vars[v].weight.saturating_add(self.f.weight);
         let d = *self.nd(val);
         let mt = self.ir.vars[v].mt;
         self.mk(
@@ -856,7 +865,8 @@ impl Tu {
     pub(crate) fn temp_agg(&mut self, ty: Ty) -> u32 {
         self.expr_scope();
         let t = *self.t(ty);
-        self.f.bytes_of_objects = self.f.bytes_of_objects.saturating_add(t.size.max(0));
+        let room = t.size.max(0).saturating_add(t.align as i64);
+        self.f.bytes_of_objects = self.f.bytes_of_objects.saturating_add(room);
         self.new_var(
             AGG,
             align_up(t.size.max(1) as u64, 8) as u32,
@@ -955,6 +965,8 @@ impl Tu {
             } else {
                 Ok(value)
             };
+        } else if e.k == E_REG {
+            return Ok(self.read_global_register(e));
         } else if e.k == E_VAR {
             let value = *self.nd(e.aux);
             if value.op == FCONST && self.in_static == 0 {
@@ -969,7 +981,8 @@ impl Tu {
         let d = self.nd(address);
         d.op == GADDR
             && (d.a == 0
-                || (self.in_static != 0 && self.g.link.syms[d.a].fl & G_HOLDS_ADDRESSES == 0))
+                || (self.in_static != 0 && self.g.link.syms[d.a].fl & G_HOLDS_ADDRESSES == 0)
+                || (self.is_outside_of_code() && self.g.link.name(d.a).is_empty()))
     }
     pub(crate) fn constant_at(&mut self, mt: u8, address: u32) -> Option<u32> {
         let (d, l) = (*self.nd(address), &mut self.g.link);
@@ -1054,14 +1067,7 @@ impl Tu {
             } else {
                 T_INT
             };
-            return rvx(
-                if vt == I64 {
-                    self.un(TRUNC, I32, 0, n)
-                } else {
-                    n
-                },
-                to,
-            );
+            return rvx(if vt == I64 { self.trunc(n) } else { n }, to);
         }
         Ex {
             fl: (self.g.options.target.is_linux() && e.bfw < 64) as u8 * X_BITFIELD,
@@ -1462,7 +1468,7 @@ impl Tu {
             if self.hold_the_same(m.ty, e.ty)
                 || (is_transparent && (self.kind(e.ty) == KPTR || self.is_const(e.n)))
             {
-                if self.is_outside_of_code() {
+                if self.is_outside_of_code() && self.may_initialize_static(e) {
                     return self.static_union(to, m.ty, e);
                 }
                 let v = self.temp_agg(to);
@@ -2181,7 +2187,7 @@ impl Tu {
             return Ok(rvx(self.set_var(l.n, v), l.ty & !3));
         }
         if l.k != E_MEM {
-            return self.err("lvalue required");
+            return self.write_global_register(l, r);
         }
         let t = self.t(l.ty);
         let (mt, size, atomic) = (t.mt, t.size, t.fl & TF_ATOMIC != 0);
@@ -2200,6 +2206,11 @@ impl Tu {
                 let (v1, v2) = self.twice(v);
                 let s = self.store_atomic(mt, l.n, v1, false);
                 return Ok(rvx(self.comma(s, v2), self.without_atomic(l.ty)));
+            }
+            if mt > V128
+                && let Some(e) = self.assign_without_register(l, v)
+            {
+                return Ok(e);
             }
             return Ok(rvx(self.store(mt, l.n, v, l.ty & Q_VOL != 0), l.ty & !3));
         }
@@ -2244,7 +2255,7 @@ impl Tu {
             return Ok(rvx(s, ty));
         }
         if l.k != E_MEM && l.k != E_VAR {
-            return self.err("lvalue required");
+            return self.update_global_register(l, k, r, post);
         }
         let t = *self.t(ty);
         if (t.kind == KVECTOR && t.fl & TF_ATOMIC == 0) || l.k == E_VAR {
@@ -2834,7 +2845,9 @@ impl Tu {
             b'w' if self.convention == Convention::SystemV => {
                 self.long_double_number(at, T_LDOUBLE)
             }
-            _ if text.len() != literal.len() => self.err("bad number"),
+            _ if text.len() != literal.len() + (suffix | 32 == b'd') as usize => {
+                self.err("bad number")
+            }
             _ => Ok(rvx(self.fconst(F64, literal.to_f64()), T_DOUBLE)),
         }
     }
@@ -2964,6 +2977,8 @@ impl Tu {
                     && (self.tok.k() == LP || (self.tok.k() == RP && self.peek()?.k() == LP))
                     && s.body == 0
                     && let Some(&before) = self.declared_builtins.get(&id)
+                    && self.is_declared_like_builtin(id, s.ty)?
+                    && self.is_left_to_builtin(id)
                 {
                     return match self.syms[before].kind {
                         SY_BUILTIN => self.builtin(id, self.syms[before].v),
@@ -2997,7 +3012,10 @@ impl Tu {
                 aux: id,
                 ..self.thread_local(si)
             }),
-            SY_REGISTER => Ok(self.global_register(s.v as u8, s.ty)),
+            SY_REGISTER => Ok(Ex {
+                k: E_REG,
+                ..rvx(s.v, s.ty)
+            }),
             SY_VALUE => Ok(Self::value_named(&s)),
             _ => self.undeclared(name),
         }
@@ -3050,7 +3068,9 @@ impl Tu {
             b"__builtin_has_attribute" => return self.err("unsupported: __builtin_has_attribute"),
             _ => {}
         }
-        if !is_called {
+        if self.tok.k() == RP && matches!(self.peek()?.k(), LP | RP) && self.is_builtin(id) {
+            return self.call_within_parentheses(|it| it.undeclared(name));
+        } else if !is_called {
             let message = format!("{} is not declared", lossy(self.name(id)));
             return self.err_at(At::Previous(name), &message);
         }
@@ -3067,6 +3087,22 @@ impl Tu {
             aux: id,
             ..memx(self.gaddr(g, 0), ty)
         })
+    }
+    /// `((name))(arguments)` is read as `((name(arguments)))`.
+    #[cold]
+    pub(crate) fn call_within_parentheses(
+        &mut self,
+        call: impl FnOnce(&mut Tu) -> Res<Ex>,
+    ) -> Res<Ex> {
+        let (parenthesis, mut count) = (self.tok, 0);
+        while self.eat(RP)? {
+            count += 1;
+        }
+        let e = call(self)?;
+        let behind = core::mem::replace(&mut self.tok, parenthesis);
+        self.read_next(behind);
+        (1..count).for_each(|_| self.read_next(parenthesis));
+        Ok(e)
     }
     /// An array in it is an object, which is not the one from which the value comes.
     #[cold]
@@ -3099,9 +3135,15 @@ impl Tu {
                         return self.err_about("struct or union required, not", ty);
                     }
                     let m = self.identifier()?;
-                    let m = self.find_member(e.ty, m)?;
+                    let mut m = self.find_member(e.ty, m)?;
                     self.next()?;
-                    if e.fl & (X_NO_LVALUE | X_TEMP) == X_NO_LVALUE && self.kind(m.ty) == KARRAY {
+                    if m.unit & FITS_ITS_TYPE != 0 && (m.ty | e.ty) & Q_VOL != 0 {
+                        m = self.in_unit_of_its_type(m);
+                    }
+                    if self.kind(m.ty) == KARRAY
+                        && e.is_only_value()
+                        && (e.fl & X_TEMP == 0 || self.t(e.ty).align > 16)
+                    {
                         e = self.copy_of_value(e);
                     }
                     let mut at = self.add_off(e.n, m.off as i64);
@@ -3184,12 +3226,12 @@ impl Tu {
         a
     }
     #[inline(never)]
-    extern "C" fn pass_aggregate(&mut self, mut a: Ex, places: &mut Places) -> Res {
+    extern "C" fn pass_aggregate(&mut self, mut a: Ex, ty: Ty, places: &mut Places) -> Res {
         if self.is_complex(a.ty) {
             a = self.complex_in_memory(a)?;
         }
         let size = self.t(a.ty).size;
-        match self.pass(places, a.ty) {
+        match self.pass(places, ty) {
             Passed::NotAtAll => return self.discard(a),
             Passed::InRegisters(_) if a.k == E_PAIR => {
                 let (low, high) = (places.scalar(I64), places.scalar(I64));
@@ -3273,6 +3315,8 @@ impl Tu {
         let mut places = self.places_for(&ft)?;
         let convention = places.convention;
         places.begin_call(ft.fl);
+        let features = self.features_for_call(callee, f.n);
+        self.pass_vectors_as_with(features);
         let ret = ft.base & !3;
         let rmt = match self.may_come_back_in_memory(ret) {
             true => AGG,
@@ -3300,8 +3344,11 @@ impl Tu {
         if self.t(f.ty).fl & TF_BLOCK != 0 {
             target = self.pass_block(target, &mut places);
         }
-        let mut slot = self.hold(target);
-        let mut held = u32::MAX;
+        let mut held = Held {
+            slot: self.ir.stmts.n(),
+            count: (self.hold(target) != u32::MAX) as u32,
+            first: self.args.n(),
+        };
         self.next()?;
         let (mut i, mut dropped) = (0, ft.len);
         while self.tok.k() != RP {
@@ -3355,14 +3402,8 @@ impl Tu {
                     return Ok(e);
                 }
             }
-            if slot != u32::MAX {
-                if held == u32::MAX {
-                    target = self.release(slot, target);
-                } else {
-                    self.args[held] = self.release(slot, self.args[held]);
-                }
-                slot = u32::MAX;
-            }
+            let first = self.args.n();
+            self.pass_vectors_as_with(features);
             if mt < AGG {
                 if self.kind(pty) >= KVECTOR || mt == F80 {
                     (n, mt) =
@@ -3371,7 +3412,7 @@ impl Tu {
                 if mt > I64 && mt < V128 && places.floats != Floats::OwnRegisters {
                     (n, mt) = self.pass_float_like_integer(n, mt, &places);
                 }
-                held = self.args.add(n);
+                self.args.push(n);
                 let place = match self.kind(pty) >= KVECTOR {
                     true => self.following(convention, |it| {
                         it.place_of_rare_argument(pty, mt, &mut places)
@@ -3379,9 +3420,17 @@ impl Tu {
                     false => places.scalar(mt),
                 };
                 self.args.push(place);
-                slot = self.hold(n);
             } else {
-                self.following(convention, |it| it.pass_aggregate(a, &mut places))?;
+                self.following(convention, |it| it.pass_aggregate(a, pty, &mut places))?;
+            }
+            if held.count != 0 && held.slot + held.count != self.ir.stmts.n() {
+                target = self.release_arguments(&mut held, first, target);
+            }
+            if held.count == 0 {
+                (held.slot, held.first) = (self.ir.stmts.n(), first);
+            }
+            for at in (first..self.args.n()).step_by(2) {
+                held.count += (self.hold(self.args[at]) != u32::MAX) as u32;
             }
             i += 1;
             if self.tok.k() != lex::COMMA {
@@ -3392,8 +3441,10 @@ impl Tu {
                 return self.err("expression expected");
             }
         }
-        if slot != u32::MAX {
-            self.ir.stmts.pop();
+        if held.slot + held.count == self.ir.stmts.n() {
+            self.ir.stmts.truncate(held.slot);
+        } else if held.count != 0 {
+            target = self.release_arguments(&mut held, self.args.n(), target);
         }
         if i < ft.n && ft.fl & TF_OLD == 0 {
             return self.err("too few arguments");
@@ -3511,8 +3562,11 @@ impl Tu {
             }
             rvx(n, ret)
         };
+        let returns_alike = convention == self.convention_of_function()
+            && ((features ^ self.f.features) & (AVX | AVX512F) == 0
+                || !matches!(self.t(ret).size, 32 | 64));
         self.f.last_call = LastCall {
-            node: call * (stack_pointer == 0 && convention == self.convention_of_function()) as u32,
+            node: call * (stack_pointer == 0 && returns_alike) as u32,
             aligns_stack: stack_pointer != 0,
             result: [e.k as u32, e.n, e.aux],
             ty: ret,
@@ -3520,6 +3574,68 @@ impl Tu {
             lends_copies: places.lends_copies,
         };
         Ok(e)
+    }
+    /// Returns the function.
+    #[cold]
+    fn release_arguments(&mut self, held: &mut Held, end: u32, mut target: u32) -> u32 {
+        let mut slot = held.slot;
+        let mut release = |it: &mut Tu, n: u32| {
+            if it.nd(n).fl & F_SIDE == 0 {
+                return n;
+            }
+            let n = it.release_slow(slot, n);
+            slot += 1 + (it.f.expr_marker == slot) as u32;
+            n
+        };
+        target = release(self, target);
+        for at in (held.first..end).step_by(2) {
+            let d = *self.nd(self.args[at]);
+            self.args[at] = if d.op == OPAQUE {
+                let address = release(self, d.a);
+                self.mk2(OPAQUE, I64, 0, 0, address, d.b, 0)
+            } else {
+                release(self, self.args[at])
+            };
+        }
+        held.count = 0;
+        target
+    }
+    /// Other compilers go by the caller, and are saved by inlining where that is wrong.
+    #[inline(always)]
+    fn features_for_call(&mut self, callee: Ex, target: u32) -> Features {
+        let d = *self.nd(target);
+        if !self.g.has_wide_vectors || d.op != GADDR || d.a == 0 {
+            return self.f.features;
+        } else if let Some(features) = self.features_of_body(d.a) {
+            return features;
+        }
+        let s = self.lookup(if callee.k == E_MEM { callee.aux } else { 0 });
+        let mut features = self.f.features;
+        if self.syms[s].kind == SY_GLOBAL && self.syms[s].v == d.a {
+            let is_here = self.syms[s].fl & SF_STATIC != 0 && self.g.link.defines(d.a);
+            features = (features * !is_here as Features) | self.features_for(s);
+        }
+        let function = if callee.k == E_MEM {
+            callee.ty
+        } else {
+            self.t(callee.ty).base
+        };
+        if (self.types_in_function(function)).any(|it| matches!(self.t(it).size, 32 | 64)) {
+            self.assume(d.a, Assumed::Features(features));
+        }
+        features
+    }
+    pub(crate) fn features_of_body(&self, g: u32) -> Option<Features> {
+        let l = &self.g.link;
+        let body = Some(l.syms[l.aliased(g)].body).filter(|&it| it != 0)?;
+        let b = &self.g.bodies[body];
+        Some(self.unit(b.tu).features_for(b.sym))
+    }
+    #[cold]
+    fn is_left_to_builtin(&mut self, id: u32) -> bool {
+        let g = (self.g.link).global(self.idents[id].name(&self.long_names), true);
+        self.assume(g, Assumed::IsMissing);
+        !self.g.link.defines(g)
     }
     /// Returns the function, which takes its block for the first argument.
     #[cold]
@@ -3541,6 +3657,8 @@ impl Tu {
     fn address_of_copy(&mut self, n: u32, ty: Ty) -> u32 {
         let room = if self.t(ty).size < 16 { T_U128 } else { ty };
         let copy = self.address_of_temp(room);
+        let it = &mut self.ir.vars[self.ir.nodes[copy].a];
+        it.align = it.align.max(it.size);
         self.escapes(copy);
         let s = self.store(self.t(ty).mt, copy, n, false);
         self.comma(s, copy)
@@ -3613,6 +3731,12 @@ impl Tu {
         )
     }
     pub(crate) fn call_runtime(&mut self, name: &str, ty: u8, args: &[u32]) -> u32 {
+        match self.asm.reserved {
+            0 => self.call_by_name(name, ty, args),
+            _ => self.call_keeping_global_registers(name, ty, args),
+        }
+    }
+    pub(crate) fn call_by_name(&mut self, name: &str, ty: u8, args: &[u32]) -> u32 {
         let base = self.args.n();
         let mut places = self.places();
         for &a in args {

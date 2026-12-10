@@ -113,9 +113,21 @@ impl Tu {
         }
         Ok(())
     }
+    fn without_addend(&self, n: u32) -> (Node, i64) {
+        let (mut d, mut addend) = (*self.nd(n), 0i64);
+        loop {
+            match d.op {
+                TRUNC | EXT | SEXT => {}
+                ADD if self.is_const(d.b) => addend = addend.wrapping_add(self.nd(d.b).imm()),
+                SUB if self.is_const(d.b) => addend = addend.wrapping_sub(self.nd(d.b).imm()),
+                _ => return (d, addend),
+            }
+            d = *self.nd(d.a);
+        }
+    }
     #[cold]
     fn write_rare(&mut self, p: u32, mt: u8, n: u32) -> Res {
-        let mut d = *self.nd(n);
+        let d = *self.nd(n);
         if mt >= V128 || d.op == BITCAST || (d.op == LOAD && mt != F80) {
             let Some(bytes) = self.bytes_of_constant(n) else {
                 return self.err("initializer is not constant");
@@ -130,16 +142,7 @@ impl Tu {
             self.g.link.write(p, &v.to_bytes());
             return Ok(());
         }
-        let (size, mut addend) = (MT_SIZE[mt as usize] as u32, 0i64);
-        loop {
-            match d.op {
-                TRUNC | EXT | SEXT => {}
-                ADD if self.is_const(d.b) => addend = addend.wrapping_add(self.nd(d.b).imm()),
-                SUB if self.is_const(d.b) => addend = addend.wrapping_sub(self.nd(d.b).imm()),
-                _ => break,
-            }
-            d = *self.nd(d.a);
-        }
+        let (size, (d, addend)) = (MT_SIZE[mt as usize] as u32, self.without_addend(n));
         let is_label = |n| self.nd(n).op == LABELADDR;
         let note = match d.op {
             LABELADDR if mt == I64 => Some([p, d.a, 0]),
@@ -934,6 +937,7 @@ impl Tu {
         let base = *self.nd(l.n);
         if t.size < 0 {
             ty = self.array_of(t.base, len)? | l.ty & 3;
+            self.take_from_frame(d.end)?;
             self.ir.vars[base.a].size = d.end as u32;
         } else if d.end > t.size {
             return self.err("only a static object has room for its flexible array member");
@@ -1016,12 +1020,31 @@ impl Tu {
             });
         }
         self.require_initializable_type(ty)?;
-        self.take_from_frame(t.size)?;
         let align = (t.align.max(s.at.align)).max(self.least_alignment_of_variable(ty));
+        self.take_from_frame(t.size.saturating_add(align as i64))?;
         let v = self.block_var(AGG, t.size.max(0) as u32, align);
         let l = memx(self.laddr(v, 0), ty);
         let ty = self.local_init(l)?;
         Ok(Ex { ty, ..l })
+    }
+    pub(crate) fn may_initialize_static(&mut self, e: Ex) -> bool {
+        if e.k == E_MEM {
+            let d = self.nd(e.n);
+            return d.op == GADDR
+                && (d.a == 0
+                    || d.a == self.last_literal.0
+                    || self.g.link.syms[d.a].fl & G_CONSTANT != 0
+                    || (e.ty & 3 == Q_CONST && self.g.link.address(d.a) != 0));
+        }
+        let parts = [e.n, if e.k == E_PAIR { e.aux } else { e.n }];
+        parts.into_iter().all(|n| {
+            let d = self.without_addend(n).0;
+            matches!(d.op, FCONST | LABELADDR)
+                || (d.op == SUB && self.nd(d.a).op == LABELADDR)
+                || self.static_value(n).is_some()
+                || self.known_long_double(n).is_some()
+                || self.bytes_of_constant(n).is_some()
+        })
     }
     /// One of whose members has that value.
     #[cold]
@@ -1030,8 +1053,16 @@ impl Tu {
         let (g, noted, holds) = (l.local(b"", false), l.noted(), Holds::Variables);
         l.place(g, t.size as u64, t.align as u64, self.init_depth, holds);
         self.static_init(g, member, 1, holds, Some(value))?;
+        let l = &mut self.g.link;
+        l.syms[g].fl |= match noted == l.noted() {
+            true => G_CONSTANT,
+            false => G_HOLDS_ADDRESSES,
+        };
         self.last_literal = (g, noted);
-        Ok(memx(self.gaddr(g, 0), union))
+        Ok(Ex {
+            fl: X_NO_LVALUE,
+            ..memx(self.gaddr(g, 0), union)
+        })
     }
     /// A variable that outlives the expression that makes it.
     pub(crate) fn block_var(&mut self, mt: u8, size: u32, align: u32) -> u32 {

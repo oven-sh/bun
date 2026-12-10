@@ -29,6 +29,7 @@ attrs! {
     AT_ALIGN "align", AT_THREAD "thread", AT_SELECTANY "selectany", AT_PTR32 "ptr32", AT_NEEDS_AVX "needs_avx", AT_ALLOCATE "allocate", AT_WEAK_IMPORT "weak_import",
     AT_PRESERVE_MOST "preserve_most", AT_PRESERVE_ALL "preserve_all", AT_VECTOR_PCS "aarch64_vector_pcs", AT_SVE_PCS "aarch64_sve_pcs",
     AT_PRESERVE_NONE "preserve_none", AT_KEEPS_NONE "no_callee_saved_registers", AT_REGCALL "regcall", AT_SWIFTCALL "swiftcall", AT_VECTORCALL "vectorcall",
+    AT_PATCHABLE "patchable_function_entry",
 }
 /// What a program does is the same without them.
 static HINTS: &str = " access alloc_align alloc_size artificial assume assume_aligned common const counted_by designated_init error externally_visible \
@@ -105,6 +106,7 @@ pub(crate) struct Attr {
 #[derive(Copy, Clone)]
 pub(crate) enum Section {
     Other,
+    OfCode,
     OfConstructors(u16),
     OfDestructors(u16),
     OfCallbacksForThreads(u16),
@@ -132,6 +134,10 @@ impl Section {
                 (b'L', _) => OfCallbacksForThreads(order as u16),
                 _ => Other,
             },
+            [b'.', b't', b'e', b'x', b't'] | [b'.', b't', b'e', b'x', b't', b'.' | b'#', ..] => {
+                OfCode
+            }
+            _ if matches!(name.strip_prefix(b"__TEXT,__text"), Some([] | [b',', ..])) => OfCode,
             _ if name == b".preinit_array" => OfConstructors(0),
             _ if name.starts_with(b"__DATA,__mod_init_func") => OfConstructors(u16::MAX),
             _ if name.starts_with(b"__DATA,__mod_term_func") => OfDestructors(u16::MAX),
@@ -502,6 +508,15 @@ impl Tu {
             }
             AT_COPY => self.copy_attributes(at)?,
             AT_SSO => return self.err("unsupported: scalar_storage_order"),
+            AT_PATCHABLE => {
+                self.expect(LP)?;
+                if self.const_int()? != 0 {
+                    return self.err("unsupported: patchable_function_entry");
+                } else if self.eat(lex::COMMA)? {
+                    self.const_int()?;
+                }
+                self.expect(RP)?;
+            }
             AT_KEEPS_ALL | AT_INTERRUPT if self.g.options.target.arch == Arch::X64 => {
                 return self.err("unsupported: a function that keeps all registers");
             }
@@ -1037,9 +1052,11 @@ impl Tu {
                 for j in t.first..t.first + t.nall {
                     let inner = self.members[j];
                     if inner.name != 0 {
+                        let is_astray = !m.off.is_multiple_of(self.t(inner.ty).size as u32);
                         self.members.push(Member {
                             off: inner.off + m.off,
                             ty: inner.ty | m.ty & 3,
+                            unit: inner.unit & !(is_astray as u8 * FITS_ITS_TYPE),
                             ..inner
                         });
                         self.member_names.push(inner.name);
@@ -1659,7 +1676,7 @@ impl Tu {
             self.g.declares_bound |=
                 matches!(name, b"end" | b"_end") || name.starts_with(b"__start_");
         }
-        if self.name(id).starts_with(b"__") && storage != K_STATIC && self.kind(ty) == KFUNC {
+        if self.name(id).starts_with(b"_") && storage != K_STATIC && self.kind(ty) == KFUNC {
             self.note_declaration_of_builtin(id);
         }
         let s = self.declare(id, SY_GLOBAL, ty, 0);
@@ -1916,12 +1933,15 @@ impl Tu {
         }
         let constants = match set {
             Some(_) => Some(Holds::PartOfSet),
+            None if matches!(section, Some(Section::OfCode)) && !self.may_hold_address(ty) => {
+                Some(Holds::Code)
+            }
             None => self.constants_in(ty).filter(|_| section.is_none()),
         };
         if !matches!(initializer, Initializer::Absent) {
             let l = &mut self.g.link;
             match section.unwrap_or(self.section) {
-                Section::Other | Section::OfSet(_) => {}
+                Section::Other | Section::OfCode | Section::OfSet(_) => {}
                 Section::OfConstructors(priority) => l.ctors.push((priority, g)),
                 Section::OfDestructors(priority) => l.dtors.push((priority, g)),
                 Section::OfCallbacksForThreads(order) => l.callbacks_for_threads.push((order, g)),
@@ -2245,6 +2265,9 @@ impl Tu {
                 }
                 if at.asm_name != 0 {
                     self.give_label(sym, at.asm_name)?;
+                }
+                if self.tok.k() == LC || at.asm_name | at.alias | at.resolver != 0 {
+                    self.declared_builtins.remove(&name);
                 }
                 self.asm.note_if_naked(name, &mut at);
                 if is_fn {

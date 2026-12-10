@@ -206,6 +206,30 @@ impl Tu {
             }
     }
 
+    /// The processor may lack registers this wide.
+    #[cold]
+    pub(crate) fn assign_without_register(&mut self, l: Ex, value: u32) -> Option<Ex> {
+        let d = *self.nd(value);
+        let needs = if d.ty == V256 { AVX } else { AVX512F };
+        let is_zero = (d.op, d.b) == (FCONST, 0);
+        if self.features_with(VOID) & needs != 0
+            || l.ty & Q_VOL != 0
+            || !(is_zero || (d.op == LOAD && d.fl & F_VOL == 0))
+        {
+            return None;
+        }
+        self.ir.nodes[value].ty = VOID;
+        let ((first, again), size) = (self.twice(l.n), size_of(d.ty) as i64);
+        let n = match is_zero {
+            true => self.zero(first, size),
+            false => self.copy(first, d.a, size),
+        };
+        Some(Ex {
+            fl: X_NO_LVALUE,
+            ..memx(self.comma(n, again), l.ty & !3)
+        })
+    }
+
     fn widest_register(&self) -> u32 {
         let asked_for = self.features_asked_for();
         if self.arch() == Arch::Arm64 {
@@ -236,7 +260,8 @@ impl Tu {
             _ if size <= self.widest_register() || (needs_avx && size <= 64) => in_register(size),
             _ => AGG,
         };
-        let fl = (mt == V256 && !needs_avx && asked_for & AVX == 0) as u8 * TF_LACKS_AVX;
+        let may_be_in_register = matches!(size, 32 | 64) && b.mt < F80 && !needs_avx;
+        let fl = (may_be_in_register && target.arch == Arch::X64) as u8 * TF_AS_FEATURES_ALLOW;
         let is_predefined = self.p < self.g.files[0].start as usize;
         self.g.may_need_constants |= !is_predefined;
         let is_same = |it: &&Ty| {

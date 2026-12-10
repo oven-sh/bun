@@ -187,19 +187,67 @@ impl Tu {
     }
     #[cold]
     pub(crate) fn note_declaration_of_builtin(&mut self, id: u32) {
-        const EVERYWHERE: [&str; 4] = ["builtin_", "sync_", "atomic_", "c11_"];
+        const EVERYWHERE: [&str; 4] = ["__builtin_", "__sync_", "__atomic_", "__c11_"];
         // GCC has these in its headers.
-        const OFF_LINUX: [&str; 15] = [
-            "crc32", "rbit", "nop", "yield", "wf", "sev", "clrex", "dmb", "dsb", "isb", "prefetch",
-            "lzcnt", "rdtsc", "read", "write",
+        const OF_CLANG: &str = " __rdtsc _m_prefetch _m_prefetchw _mm_clflush _mm_getcsr _mm_lfence _mm_mfence \
+            _mm_pause _mm_prefetch _mm_setcsr _mm_sfence __dmb __dsb __isb __sev __sevl __wfe __wfi __yield ";
+        const OF_MICROSOFT: [&str; 15] = [
+            "__crc32",
+            "__rbit",
+            "__nop",
+            "__yield",
+            "__wf",
+            "__sev",
+            "__clrex",
+            "__dmb",
+            "__dsb",
+            "__isb",
+            "__prefetch",
+            "__lzcnt",
+            "__rdtsc",
+            "__read",
+            "__write",
         ];
-        let (before, rest) = (self.idents[id].sym, &self.name(id)[2..]);
-        let begins_with = |all: &[&str]| all.iter().any(|it| rest.starts_with(it.as_bytes()));
-        let may_be = self.syms[before].kind == SY_BUILTIN
-            || begins_with(&EVERYWHERE)
-            || (!self.g.options.target.is_linux() && begins_with(&OFF_LINUX));
-        if may_be && self.is_builtin(id) {
+        let (before, name) = (self.idents[id].sym, self.name(id));
+        let begins_with = |all: &[&str]| all.iter().any(|it| name.starts_with(it.as_bytes()));
+        let needs_no_header = match self.g.options.target.system {
+            System::MacOs => {
+                let word = [b" ", name, b" "].concat();
+                bun_highway::memmem(OF_CLANG.as_bytes(), &word).is_some()
+            }
+            System::Windows => begins_with(&OF_MICROSOFT),
+            _ => false,
+        };
+        let is_one = match self.syms[before].kind == SY_BUILTIN || begins_with(&EVERYWHERE) {
+            true => self.is_builtin(id),
+            false => {
+                (needs_no_header || (self.declares_intrinsics && name.starts_with(b"__")))
+                    && self.is_intrinsic(id)
+            }
+        };
+        if is_one {
             self.declared_builtins.entry(id).or_insert(before);
+        }
+    }
+    /// If not, it is a function of the program.
+    #[cold]
+    pub(crate) fn is_declared_like_builtin(&mut self, id: u32, ty: Ty) -> Res<bool> {
+        let (declared, name) = (*self.t(ty), self.name(id));
+        let of_objects: [&[u8]; 3] = [b"__sync_", b"__atomic_", b"__c11_"];
+        let of_no_object: [&[u8]; 3] = [b"_fence", b"_lock_free", b"_synchronize"];
+        if name.starts_with(b"__builtin_") {
+            Ok(true)
+        } else if of_objects.iter().any(|it| name.starts_with(it)) {
+            Ok(of_no_object.iter().any(|it| name.ends_with(it))
+                || declared.fl & TF_OLD != 0
+                || (declared.n != 0 && self.kind(self.params[declared.first].ty) == KPTR))
+        } else {
+            let own = self.type_of_intrinsic(id)?;
+            let kinds = |function| {
+                let shape = self.types_in_function(function);
+                shape.map(|it| (self.t(it).mt, self.t(it).size, self.kind(it) == KPTR))
+            };
+            Ok(own.is_none_or(|it| declared.fl & TF_OLD == 0 && kinds(it).eq(kinds(ty))))
         }
     }
     /// And whether it is to be quiet.
@@ -1333,10 +1381,8 @@ impl Tu {
         {
             return Ok(function);
         }
-        // The last parenthesis of the call stands in for the one behind the name.
-        let is_in_parentheses = self.tok.k() == RP && self.peek()?.k() == LP;
-        if is_in_parentheses {
-            self.next()?;
+        if self.tok.k() == RP {
+            return self.call_within_parentheses(|it| it.builtin(id, b));
         }
         self.expect(LP)?;
         let e = if (A_LOAD_N..=S_RELEASE).contains(&b) {
@@ -1345,9 +1391,7 @@ impl Tu {
         } else {
             self.builtin_value(b)?
         };
-        if !is_in_parentheses {
-            self.expect(RP)?;
-        }
+        self.expect(RP)?;
         Ok(e)
     }
     extern "C" fn builtin_value(&mut self, b: u32) -> Res<Ex> {
@@ -1447,7 +1491,7 @@ impl Tu {
             }
             STACK_RESTORE => {
                 let p = self.kept_pointer_arg()?;
-                self.f.flags |= FN_ALLOCA;
+                self.f.flags |= FN_ALLOCA | FN_VLA;
                 Ok(void(self.mk(SPRESTORE, VOID, F_SIDE | 0x10, 0, p.n, 0, 0)))
             }
             CPU_INIT => Ok(int(self, 0)),
@@ -1503,6 +1547,7 @@ impl Tu {
                     self.stash(ap)
                 };
                 let ty = self.type_name()?;
+                self.pass_vectors_as_with(self.f.features);
                 self.following(convention, |it| it.va_arg(ap, ty))
             }
             VA_COPY => {

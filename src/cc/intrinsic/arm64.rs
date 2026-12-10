@@ -239,6 +239,11 @@ pub(super) fn make(
     target: Target,
 ) -> Option<Made> {
     let prefixes: [&[u8]; 3] = [b"__builtin_arm_", b"__builtin_aarch64_", b"__"];
+    let full: &[u8] = if full == b"__prefetch" {
+        b"__pld"
+    } else {
+        full
+    };
     let dotted = prefixes.iter().find_map(|it| full.strip_prefix(*it));
     let dotted = dotted.map(|it| [b".", it].concat());
     let name = full.strip_prefix(b"v").filter(|_| has_header);

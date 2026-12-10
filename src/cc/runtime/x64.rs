@@ -47,13 +47,10 @@ pub(crate) unsafe extern "C" fn call_on_stack(
 #[unsafe(naked)]
 unsafe extern "C" fn first_call() {
     naked_asm!(
-        "push rbp", "mov rbp, rsp", "push rdi", "push rsi", "push rdx", "push rcx", "push r8", "push r9", "push rax", "push r10", "sub rsp, 136",
-        "movups [rsp], xmm0", "movups [rsp+16], xmm1", "movups [rsp+32], xmm2", "movups [rsp+48], xmm3",
-        "movups [rsp+64], xmm4", "movups [rsp+80], xmm5", "movups [rsp+96], xmm6", "movups [rsp+112], xmm7",
+        "push rbp", "mov rbp, rsp", "push rdi", "push rsi", "push rdx", "push rcx", "push r8", "push r9", "push rax", "push r10",
+        "sub rsp, 520", "fxsave [rsp]",
         "mov rdi, r11", "mov esi, [rbp+8]", "call [r11]", "mov r11, rax",
-        "movups xmm0, [rsp]", "movups xmm1, [rsp+16]", "movups xmm2, [rsp+32]", "movups xmm3, [rsp+48]",
-        "movups xmm4, [rsp+64]", "movups xmm5, [rsp+80]", "movups xmm6, [rsp+96]", "movups xmm7, [rsp+112]",
-        "add rsp, 136", "pop r10", "pop rax", "pop r9", "pop r8", "pop rcx", "pop rdx", "pop rsi", "pop rdi", "pop rbp", "add rsp, 8", "jmp r11",
+        "fxrstor [rsp]", "add rsp, 520", "pop r10", "pop rax", "pop r9", "pop r8", "pop rcx", "pop rdx", "pop rsi", "pop rdi", "pop rbp", "add rsp, 8", "jmp r11",
     )
 }
 
@@ -85,11 +82,11 @@ pub(crate) fn address_for_first_calls() -> u64 {
 #[unsafe(naked)]
 unsafe extern "C" fn first_call() {
     naked_asm!(
-        "push rbp", "mov rbp, rsp", "push rcx", "push rdx", "push r8", "push r9", "sub rsp, 104",
+        "push rbp", "mov rbp, rsp", "push rcx", "push rdx", "push r8", "push r9", "push r10", "sub rsp, 96",
         "movups [rsp+32], xmm0", "movups [rsp+48], xmm1", "movups [rsp+64], xmm2", "movups [rsp+80], xmm3",
         "mov rcx, r11", "mov edx, [rbp+8]", "call [r11]",
         "movups xmm0, [rsp+32]", "movups xmm1, [rsp+48]", "movups xmm2, [rsp+64]", "movups xmm3, [rsp+80]",
-        "add rsp, 104", "pop r9", "pop r8", "pop rdx", "pop rcx", "pop rbp", "add rsp, 8", "jmp rax",
+        "add rsp, 96", "pop r10", "pop r9", "pop r8", "pop rdx", "pop rcx", "pop rbp", "add rsp, 8", "jmp rax",
     )
 }
 

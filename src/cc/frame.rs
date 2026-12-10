@@ -4,7 +4,10 @@ use crate::util::*;
 use bun_sort::SortByNumber;
 
 /// What variables may get: integers, then floating point numbers.
+#[derive(Copy, Clone)]
 pub(crate) struct Registers {
+    /// What no call preserves.
+    pub(crate) temps: [u64; 2],
     pub(crate) between_calls: [u64; 2],
     pub(crate) of_no_argument: [u64; 2],
     pub(crate) saved: [u64; 2],
@@ -42,7 +45,7 @@ impl Variables<'_> {
             d.fl |= V_PARAM;
             if place < A_STACK {
                 d.hint = (registers.of_argument)(place);
-                d.weight += if d.weight != 0 { 16 } else { 0 };
+                d.weight = d.weight.saturating_add(if d.weight != 0 { 16 } else { 0 });
             }
         }
         if f.flags & FN_INLINED != 0 {
@@ -69,7 +72,7 @@ impl Variables<'_> {
                     into += self.vars[of].off as u32;
                     of = self.vars[of].same;
                 }
-                self.vars[of].weight += d.weight;
+                self.vars[of].weight = self.vars[of].weight.saturating_add(d.weight);
                 self.vars[of].fl |= d.fl & V_ZEXT;
                 (
                     self.vars[v as u32].scope,
@@ -122,6 +125,12 @@ impl Variables<'_> {
                 room = !busy & registers.between_calls[class];
             } else if d.fl & V_SHORT != 0 {
                 room = !busy & registers.of_no_argument[class];
+            }
+            // Assembly may have taken what is meant for expressions.
+            if f.flags & (FN_ASM | FN_NAKED) == FN_ASM
+                && (!busy & registers.temps[class]).count_ones() <= 3
+            {
+                room = 0;
             }
             if room == 0 && (d.mt <= registers.widest_saved || s.calls == 0) {
                 room = !busy & used & saved;

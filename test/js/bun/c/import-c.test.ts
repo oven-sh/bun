@@ -1381,6 +1381,22 @@ describe.skipIf(!isSupported).concurrent("errors", () => {
       "holds nothing but zeros",
     ],
     ["huge local", "int main(void) { char a[1ll << 40]; }", "local variables are too large"],
+    [
+      "huge locals with the length of their initializers",
+      "struct s { char a[1 << 28]; }; int main(void) { struct s a[] = { [3] = { { 1 } } }, b[] = { [3] = { { 1 } } }; }",
+      "local variables are too large",
+    ],
+    ["room for patches", "__attribute__((patchable_function_entry(2))) void f(void) {}", "unsupported: patchable"],
+    [
+      "global variable in a register that is needed",
+      `register long g asm("${isArm64 ? "x16" : "rcx"}");`,
+      "unsupported: a variable in this register",
+    ],
+    [
+      "assignment to the frame pointer",
+      `register long g asm("${isArm64 ? "x29" : "rbp"}"); int main(void) { g = 1; }`,
+      "unsupported: an assignment to the frame pointer",
+    ],
     ["no main", add, "has no main()"],
   ])("%s", async (_, source, message) => {
     const { stderr, exitCode, signalCode } = await run({ "main.c": source }, "main.c");
@@ -1610,6 +1626,10 @@ describe.skipIf(!isSupported).concurrent("bun file.c", () => {
     ["a computed goto", "static void *to[] = { &&again, &&out }; again: goto *to[caller() != first]; out:;"],
     ["a long double", "long double x = 1; while (caller() == first) x = x * 0.5L + 1; if (x > 2) return 1;"],
     ["an entry in the middle", "if (argc) goto middle; while (caller() == first) { argc++; middle: argc *= 3; }"],
+    [
+      "an operand of asm that has a size ahead of it",
+      `${isArm64 ? '__asm__("fabs %s0, %s0" : "+w"(argc))' : '__asm__("inc %k0" : "+r"(argc))'}; while (caller() == first);`,
+    ],
   ])("a loop with %s is taken over while it runs", async (_, loop) => {
     const source = `${caller}
       int main(int argc, char **argv) {

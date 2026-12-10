@@ -670,9 +670,9 @@ lu >63-__builtin_clzll(a)
 ee >__builtin_bswap$n(a)
  __bswapd/4 __bswapq/8 _bswap/4 _bswap64/8
 uul >a<<(b&$n-1)|a>>(-b&$n-1)
- __rolb/1 __rolw/2 __rold/4 __rolq/8 _rotwl/2 _rotl/4 _lrotl/8 .rolqi/1 .rolhi/2
+ __rolb/1 __rolw/2 __rold/4 __rolq/8 _rotwl/2 _rotl/4 _lrotl/8 W_lrotl/4 .rolqi/1 .rolhi/2
 uul >a>>(b&$n-1)|a<<(-b&$n-1)
- __rorb/1 __rorw/2 __rord/4 __rorq/8 _rotwr/2 _rotr/4 _lrotr/8 _rorx_u# .rorqi/1 .rorhi/2
+ __rorb/1 __rorw/2 __rord/4 __rorq/8 _rotwr/2 _rotr/4 _lrotr/8 W_lrotr/4 _rorx_u# .rorqi/1 .rorhi/2
 eeL >a<<(b&$n-1)
  _shlx_u#
 eeL >a>>(b&$n-1)

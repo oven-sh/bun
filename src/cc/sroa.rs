@@ -644,7 +644,7 @@ impl Tu {
             .iter()
             .find(|p| p.off == off)
             .map_or(0, |p| p.var);
-        self.ir.vars[v].weight += self.f.weight;
+        self.ir.vars[v].weight = self.ir.vars[v].weight.saturating_add(self.f.weight);
         v
     }
     /// A variable in memory that is only accessed directly becomes a number of scalars.

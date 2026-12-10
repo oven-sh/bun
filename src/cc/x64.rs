@@ -21,6 +21,7 @@ const R11: u8 = 11;
 const XMM0: u8 = 16;
 const RIP: u8 = 37;
 const ST0: u8 = 40;
+const MOST_KEPT_ON_X87: u8 = 4;
 const NONE: u8 = 48;
 const W: u8 = 8;
 /// What the calling convention makes of the registers and the stack.
@@ -41,6 +42,7 @@ static SYSTEM_V: Rules = Rules {
     temps: 0x7fff_07c7,
     scratch: XMM0 + 15,
     variables: Registers {
+        temps: [0x07c7, 0x7fff_0000],
         between_calls: [0x07c0, 0x7f00_0000],
         of_no_argument: [0x0400, 0x7f00_0000],
         saved: [0xf008, 0],
@@ -52,11 +54,16 @@ static SYSTEM_V: Rules = Rules {
     bytes_of_home: 0,
     is_windows: false,
 };
+static WITHOUT_RED_ZONE: Rules = Rules {
+    bytes_below_stack_pointer: 0,
+    ..SYSTEM_V
+};
 static WINDOWS: Rules = Rules {
     arguments: &[RCX, RDX, 8, 9],
     temps: 0x001f_0707,
     scratch: XMM0 + 5,
     variables: Registers {
+        temps: [0x0707, 0x001f_0000],
         between_calls: [0x0700, 0x0010_0000],
         of_no_argument: [0x0400, 0x0010_0000],
         saved: [0xf0c8, 0xffc0_0000],
@@ -323,6 +330,8 @@ struct Gen<'a> {
     avoids_sse: u32,
     flags_pc: usize,
     flags_reg: u8,
+    /// While another operand is evaluated.
+    kept_on_x87: u8,
     spill: i32,
     spill_max: i32,
     out: i32,
@@ -330,6 +339,8 @@ struct Gen<'a> {
     pushed: [u8; 7],
     saved_fprs: u64,
     has_handler: bool,
+    /// The compiler would destroy them, so only a call gets there.
+    hides_values: bool,
     exit: u32,
     counter: u32,
     func: u32,
@@ -450,6 +461,7 @@ impl Generator {
         ir.back.push(0);
         let rules = match link.target.convention() {
             Convention::WindowsX64 => &WINDOWS,
+            _ if link.spares_red_zone => &WITHOUT_RED_ZONE,
             _ => &SYSTEM_V,
         };
         let mut g = Gen {
@@ -471,6 +483,7 @@ impl Generator {
             fp: 0,
             live: false,
             failed: false,
+            kept_on_x87: 0,
             is_naked: false,
             has_vex: f.flags & FN_VEX != 0,
             avoids_sse: (f.flags & FN_VEX != 0) as u32 * (f.flags & (FN_256 | FN_512)),
@@ -488,6 +501,7 @@ impl Generator {
             pushed: [0; 7],
             saved_fprs: 0,
             has_handler: false,
+            hides_values: f.flags & FN_HIDES_VALUES != 0,
             exit: self.exit,
             counter: 0,
             func: f.func,
@@ -964,7 +978,7 @@ impl<'a> Gen<'a> {
                     reg(self.val(n, hint))
                 }
             }
-            LOAD if d.x >= I32 && d.x != F80 => self.addr(d.a),
+            LOAD if d.x >= I32 && d.x != F80 && d.fl & F_VOL == 0 => self.addr(d.a),
             FCONST if d.ty <= F64 => self.constant(d),
             _ => reg(self.val(n, hint)),
         }
@@ -1077,7 +1091,7 @@ impl<'a> Gen<'a> {
             let slot = l.slot(d.a);
             self.load(I64, t, mem(RIP, slot as i32));
         }
-        if !fits32(off) {
+        if off.unsigned_abs() >> 29 != 0 {
             self.mov_imm(R11, off, I64, true);
             self.lea(
                 W,
@@ -1136,7 +1150,7 @@ impl<'a> Gen<'a> {
                     && y.op == ADD
                     && self.n(y.a).op == VAR
                     && self.n(y.b).op == CONST
-                    && self.n(y.b).imm().unsigned_abs() >> 31 == 0
+                    && self.n(y.b).imm().unsigned_abs() >> 29 == 0
                 {
                     let c = self.n(y.b).b as i32;
                     self.alu(0, I64, reg(r), imm(c));
@@ -1210,13 +1224,18 @@ impl<'a> Gen<'a> {
             return Access { m, v };
         }
         let v = self.val(b, hint);
-        if self.crowds(x) && (self.is_temp(v) || (v == ST0 && x.fl >= 0x20)) {
+        let is_on_x87 = (v == ST0) as u8;
+        if (self.crowds(x) && (self.is_temp(v) || (v == ST0 && x.fl >= 0x20)))
+            || self.kept_on_x87 + is_on_x87 > MOST_KEPT_ON_X87
+        {
             let s = self.spill_reg(y.ty, v);
             let p = self.val(a, NONE);
             let (m, v) = (mem(p, 0), reg(self.load_any(y.ty, hint, s)));
             return Access { m, v };
         }
+        self.kept_on_x87 += is_on_x87;
         let (m, v) = (self.addr(a), reg(v));
+        self.kept_on_x87 -= is_on_x87;
         Access { m, v }
     }
     fn collapse(&mut self, m: Op) -> Op {
@@ -1340,6 +1359,7 @@ impl<'a> Gen<'a> {
                     opc = LOADS[x.x as usize];
                     self.addr(x.a)
                 } else if x.op == LOAD
+                    && x.fl & F_VOL == 0
                     && d.op == EXT
                     && MT_SIZE[x.x as usize] >= MT_SIZE[d.x as usize]
                 {
@@ -1362,7 +1382,10 @@ impl<'a> Gen<'a> {
                 self.val(d.a, hint)
             }
             ZEXT | TRUNC => {
-                let o = self.operand(d.a, hint);
+                let o = match self.n(d.a).op {
+                    CONST => reg(self.val(d.a, NONE)),
+                    _ => self.operand(d.a, hint),
+                };
                 self.release(o);
                 let r = self.dst(d.ty, hint);
                 self.rm(0x8b, 0, r, o);
@@ -1781,7 +1804,12 @@ impl<'a> Gen<'a> {
                 self.rm(E0F | 0x18, 0, 1, m);
                 self.release(m);
             }
-            SPRESTORE => self.into(d.a, RSP),
+            SPRESTORE => {
+                self.into(d.a, RSP);
+                if d.x == ABOVE_ARGUMENTS {
+                    self.lea(W, RSP, mem(RSP, -self.out));
+                }
+            }
             ASM if d.x == HAS_CODE => self.assembly(n),
             _ => {
                 let r = self.val(n, NONE);
@@ -1792,9 +1820,9 @@ impl<'a> Gen<'a> {
     #[cold]
     fn assembly(&mut self, n: u32) {
         let d = self.n(n);
-        let here = self.here();
-        let (bytes, align) = self.link.code_of_statement(d.a);
-        let at = here.next_multiple_of(align);
+        let (here, align) = (self.here(), self.link.code_of_statement(d.a).1);
+        let at = self.link.align_code(here, align);
+        let bytes = self.link.code_of_statement(d.a).0;
         let start = (at - self.origin) as usize;
         let end = start + bytes.len();
         self.code.resize(self.code.len().max(end), 0);
@@ -1970,8 +1998,10 @@ impl<'a> Gen<'a> {
     fn two_x87(&mut self, a: u32, b: u32) {
         self.val(a, NONE);
         let y = self.n(b);
-        if y.fl & F_CALL == 0 && y.need() < 2 {
+        if y.fl & F_CALL == 0 && y.need() < 2 && self.kept_on_x87 < MOST_KEPT_ON_X87 {
+            self.kept_on_x87 += 1;
             self.val(b, NONE);
+            self.kept_on_x87 -= 1;
             return;
         }
         let s = self.spill_reg(F80, ST0);
@@ -2273,6 +2303,11 @@ impl<'a> Gen<'a> {
             FRAMEADDR if matches!(d.x, ESTABLISHER_FRAME | FRAME_FOR_HANDLER) => {
                 let r = self.dst(I64, hint);
                 self.lea(W, r, mem(RBP, -self.bytes_saved()));
+                r
+            }
+            SPSAVE if d.x == ABOVE_ARGUMENTS => {
+                let r = self.dst(I64, hint);
+                self.lea(W, r, mem(RSP, self.out));
                 r
             }
             SPSAVE | FRAMEADDR => {
@@ -2773,6 +2808,14 @@ impl<'a> Gen<'a> {
         self.store_any(d.ty, to, v, false);
         self.release(v);
     }
+    /// Whether less than two registers of a kind are left once the arguments are in theirs.
+    fn is_tight_with_arguments(&self, first: u32, count: u32) -> bool {
+        let places = (0..count).map(|i| self.x(first + i * 2 + 1));
+        let taken = (places.filter(|&it| it < A_STACK))
+            .fold(0, |all: u64, it| all | 1 << self.rules.register_of(it));
+        let left = self.free & !taken;
+        (left & 0xffff).count_ones() < 2 || (left >> 16).count_ones() < 2
+    }
     fn call(&mut self, d: &Node) -> u8 {
         let (first, count) = (d.b + 4, d.c);
         let (mut calls, mut heavy) = (0, false);
@@ -2783,12 +2826,14 @@ impl<'a> Gen<'a> {
         }
         let direct = d.x & CALL_DIRECT != 0;
         let on_stack = self.x(d.b) > self.rules.bytes_of_home;
+        let is_tight = count >= 4 && self.is_tight_with_arguments(first, count);
         let mut target = None;
-        if !direct && (self.n(d.a).fl & F_CALL != 0 || self.n(d.a).fl >= 0x20) {
+        let most = if is_tight { 0x10 } else { 0x20 };
+        if !direct && (self.n(d.a).fl & F_CALL != 0 || self.n(d.a).fl >= most) {
             let r = self.val(d.a, NONE);
             target = Some(self.spill_reg(I64, r));
         }
-        if calls == 0 && !heavy && !on_stack {
+        if calls == 0 && !heavy && !on_stack && !is_tight {
             for i in 0..count {
                 let n = self.low(self.x(first + i * 2));
                 self.into(n, self.rules.register_of(self.x(first + i * 2 + 1)));
@@ -2808,6 +2853,9 @@ impl<'a> Gen<'a> {
                         let r = self.val(if x.op == OPAQUE { x.a } else { n }, NONE);
                         kept = self.spill_reg(x.ty, r).disp;
                     }
+                } else if is_tight && place < A_STACK && x.fl >= 0x10 {
+                    let r = self.val(n, NONE);
+                    kept = self.spill_reg(x.ty, r).disp;
                 }
                 self.order.push(kept as u32 as u64);
             }
@@ -3158,6 +3206,9 @@ impl<'a> Gen<'a> {
     }
     fn count(&mut self, amount: i32, id: u32) {
         self.alu(5, I32, mem(RIP, self.counter as i32), imm(amount));
+        if id != 0 && self.hides_values {
+            return;
+        }
         self.bytes(0x880f, 6);
         self.cold.push([self.here() - 4, id]);
     }
@@ -3194,7 +3245,7 @@ impl<'a> Gen<'a> {
         let mut used = self.variables(f).allocate(registers, &mut order);
         self.order = order;
         if f.flags & FN_SAVE_ALL != 0 {
-            used = registers.saved[0] | registers.saved[1];
+            used |= (registers.saved[0] | registers.saved[1]) & !self.scopes[f.scope0].own;
         } else if f.flags & FN_NAKED != 0 {
             used = 0;
         }
@@ -3257,13 +3308,32 @@ impl<'a> Gen<'a> {
             framed = true;
         }
     }
+    /// The frame pointer has been set, if there is one.
+    fn save_registers(&mut self) -> i32 {
+        for i in 0..self.saved {
+            let r = self.pushed[i as usize];
+            if r >= 8 {
+                self.bytes(0x5041 | ((r & 7) as u64) << 8, 2)
+            } else {
+                self.b(0x50 | r)
+            }
+        }
+        if self.saved_fprs == 0 {
+            return self.saved as i32 * 8;
+        }
+        self.lea(W, RSP, mem(RBP, -self.bytes_saved()));
+        self.move_saved_fprs(0x11);
+        self.bytes_saved()
+    }
     fn begin_handler(&mut self, s: &Stmt) {
         let handler = Handler::at(self.extra, s.c);
         let [begin, end, target] = handler.labels;
         if begin != 0 {
             self.tries.push([begin, end, s.a, target]);
         }
-        self.b(0x50 | RBP);
+        self.bytes(0xe589_4855, 4);
+        self.save_registers();
+        self.lea(W, RSP, mem(RBP, -self.bytes_saved()));
         self.lea(W, RBP, mem(RDX, self.bytes_saved()));
         for (v, from) in [(handler.argument, RCX), (handler.stack_pointer, RSP)] {
             let v = self.vars[v];
@@ -3298,20 +3368,7 @@ impl<'a> Gen<'a> {
         if self.fp == RBP {
             self.bytes(0xe589_4855, 4);
         }
-        for i in 0..self.saved {
-            let r = self.pushed[i as usize];
-            if r >= 8 {
-                self.bytes(0x5041 | ((r & 7) as u64) << 8, 2)
-            } else {
-                self.b(0x50 | r)
-            }
-        }
-        let mut taken = self.saved as i32 * 8;
-        if self.saved_fprs != 0 {
-            taken = self.bytes_saved();
-            self.lea(W, RSP, mem(RBP, -taken));
-            self.move_saved_fprs(0x11);
-        }
+        let taken = self.save_registers();
         let prologue = begin_of_prologue..self.here();
         let mut frame = 0;
         if self.fp == RBP {
@@ -3447,8 +3504,9 @@ impl<'a> Gen<'a> {
                             self.clear_upper_halves();
                         }
                         if s.x == ENDS_HANDLER {
-                            self.load(I64, RSP, mem(RBP, self.vars[s.b].off));
-                            self.bytes(0xc35d, 2);
+                            self.load(I64, RBP, mem(RBP, self.vars[s.b].off));
+                            self.lea(W, RBP, mem(RBP, self.bytes_saved()));
+                            self.epilogue();
                         } else if self.saved == 0 && self.saved_fprs == 0 {
                             self.epilogue();
                         } else if stmts[i..]

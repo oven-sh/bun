@@ -47,6 +47,8 @@ pub(crate) struct FnState {
     pub(crate) switch_ty: Ty,
     pub(crate) switch_depth: u32,
     pub(crate) is_as_on_windows: bool,
+    /// In bytes, for the arguments or the result at hand.
+    pub(crate) widest_register_in_calls: u8,
     pub(crate) gprs: u32,
     pub(crate) fprs: u32,
     pub(crate) stack: u32,
@@ -998,6 +1000,7 @@ impl Tu {
         let is_value = t.mt < AGG && self.f.ret_ptr == 0;
         if self.tok.k() != SEMI {
             let e = self.expr()?;
+            self.pass_vectors_as_with(self.f.features);
             let last = self.f.last_call;
             if ([e.k as u32, e.n, e.aux], e.ty & !3, ret & !3) == (last.result, last.ty, last.ty)
                 && last.end == self.ir.stmts.n()
@@ -1636,6 +1639,7 @@ impl Tu {
         let base = self.args.n();
         let mut places = self.places_for(&ft)?;
         let convention = places.convention;
+        self.pass_vectors_as_with(self.f.features);
         self.f.is_as_on_windows = ft.fl & TF_AS_ON_WINDOWS != 0;
         places.stack += self.f.is_as_on_windows as u32 * crate::x64::BYTES_OF_BRIDGE_FROM_WINDOWS;
         if ft.fl & TF_VARIADIC != 0 {

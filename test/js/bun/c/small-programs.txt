@@ -1947,3 +1947,804 @@ int __pause(void) __attribute__((alias("a")));
 int __nop(void) __attribute__((alias("a")));
 int __rold(int, int) __attribute__((alias("b")));
 int __clz(int) __attribute__((alias("c")));
+//// posix: intrinsics that are declared once more
+//// 1 3 3 3
+#include <stdio.h>
+#ifdef __x86_64__
+#include <x86intrin.h>
+unsigned long long __rdtsc(void);
+int __bsfd(int);
+int __popcntd(unsigned);
+int main(void) {
+  __m128 v = _mm_add_ps(_mm_set1_ps(1), _mm_set1_ps(2));
+  printf("%d %d %d %g\n", __rdtsc() != 0, __bsfd(8), __popcntd(7), v[0]);
+}
+#else
+#include <arm_acle.h>
+#include <arm_neon.h>
+unsigned __clz(uint32_t);
+uint32_t __rev(uint32_t);
+void __yield(void);
+int main(void) {
+  float32x4_t v = vaddq_f32(vdupq_n_f32(1), vdupq_n_f32(2));
+  __yield();
+  printf("%d %d %d %g\n", __rev(1) != 0, __clz(1 << 28), __rev(3 << 24), v[0]);
+}
+#endif
+//// posix: functions named like builtins, defined behind their calls
+//// 6 2 4 7
+#include <stdio.h>
+int __sync_swap(int, int, int);
+int __nop(int);
+int __crc32b(int);
+int __rbit(int, int);
+int main(void) { printf("%d %d %d %d\n", __sync_swap(1, 2, 3), __nop(1), __crc32b(2), __rbit(3, 4)); }
+int __sync_swap(int a, int b, int c) { return a + b + c; }
+int __nop(int a) { return a + 1; }
+int __crc32b(int a) { return a + 2; }
+int __rbit(int a, int b) { return a + b; }
+//// posix: casts to unions outside of functions
+//// 8 4 3 5 8
+#include <stdio.h>
+union U { char c; long long b; const char *s; };
+typedef union { int *i; char *c; } __attribute__((transparent_union)) T;
+int takes(T);
+long long x; int *p;
+int n = sizeof((union U)x), m = sizeof(takes(p)), k = _Generic((union U)x, union U: 3);
+static long long v = ((union U)5LL).b;
+int main(void) {
+  static int in_block = sizeof((union U)x);
+  printf("%d %d %d %lld %d\n", n, m, k, v, in_block);
+}
+//// windows: what is forced inline sees the frame of its caller
+//// 1 0 53
+#include <stdio.h>
+#include <windows.h>
+void *_ReturnAddress(void);
+static __forceinline void *who(void) { return _ReturnAddress(); }
+__declspec(noinline) int is_mine(void) { return who() == _ReturnAddress(); }
+int main(void) {
+  char b[8] = "1234567";
+  SecureZeroMemory(b, 4);
+  printf("%d %d %d\n", is_mine(), b[3], b[4]);
+}
+//// windows: #pragma intrinsic
+//// 1 2
+#include <stdio.h>
+#ifdef _M_X64
+unsigned char _addcarry_u32(unsigned char, unsigned, unsigned, unsigned *);
+#pragma intrinsic(_addcarry_u32)
+int main(void) { unsigned r; int c = _addcarry_u32(1, ~0u, 2, &r); printf("%d %u\n", c, r); }
+#else
+unsigned __clz(unsigned);
+#pragma intrinsic(__clz)
+int main(void) { printf("%d %u\n", 1, __clz(1 << 29)); }
+#endif
+//// posix: constants for bit-fields of 24 and 32 bits
+//// 7 11 16777215
+#include <stdio.h>
+struct S { unsigned long a : 20, b : 32; };
+static const struct S k = { 5, 7 };
+struct S g;
+struct __attribute__((packed)) A { unsigned f : 24; } a;
+__attribute__((noinline)) unsigned long f1(void) { return k.b; }
+__attribute__((noinline)) unsigned long f2(struct S *p) { return p->b = 11; }
+__attribute__((noinline)) unsigned f3(struct A *p) { return p->f = 0xffffff; }
+int main(void) { printf("%lu %lu ", f1(), f2(&g)); fflush(0); printf("%u\n", f3(&a)); }
+//// posix: long double nested deeply
+//// 129
+#include <stdio.h>
+__attribute__((noinline)) long double horner(long double x, long double a, long double b, long double c, long double d, long double e) {
+  return a + x * (b + x * (c + x * (d + x * e)));
+}
+int main(void) { printf("%Lg\n", horner(2, 1, 2, 3, 4, 5)); }
+//// posix: long double kept while addresses are computed
+//// 2
+#include <stdio.h>
+long double g[4];
+__attribute__((noinline)) long double f(long double *p, long double a) { return p[(int)(p[(int)(p[(int)(p[(int)(p[(int)(p[(int)(p[(int)(p[(int)(p[0] = a)] = a)] = a)] = a)] = a)] = a)] = a)] = a)] = a; }
+int main(void) { printf("%Lg\n", f(g, 2)); }
+//// posix: a call through a table in an arm of a condition
+//// 22
+int printf(const char *, ...);
+typedef long fn(long, long, long, long, long, long);
+static long g(long a, long b, long c, long d, long e, long f) { return a + b + c + d + e + f; }
+fn *tbl[2] = { g, g };
+__attribute__((noinline)) long f1(int c, int i) { return 1 + (c ? tbl[i](1, 2, 3, 4, 5, 6) : 0); }
+int main(void) { printf("%ld\n", f1(1, 1)); }
+//// all: a call through a table with four arguments
+//// 11
+#include <stdio.h>
+typedef long long fn(long long, long long, long long, long long);
+static long long g(long long a, long long b, long long c, long long d) { return a + b + c + d; }
+fn *tbl[2] = { g, g };
+long long f1(int c, int i) { return 1 + (c ? tbl[i](1, 2, 3, 4) : 0); }
+int main(void) { printf("%lld\12", f1(1, 1)); }
+//// posix x64: asm that clobbers all temporaries, with a variable that is aligned further
+//// 2
+#include <stdio.h>
+__attribute__((noinline)) void use(void *p) { __asm__ volatile("" :: "r"(p) : "memory"); }
+__attribute__((noinline)) long f(long a) { _Alignas(32) long x = a; use(&x);
+  __asm__("inc %0" : "+a"(x) :: "rcx", "rdx", "rsi", "rdi", "r8", "r9", "r10", "r11"); /* as around a call */
+  return x; }
+int main(void) { printf("%ld\n", f(1)); }
+//// linux x64: six global register variables
+//// 22
+#include <stdio.h>
+register long a __asm__("rbx"); register long b __asm__("r12"); register long c __asm__("r13"); register long d __asm__("r14"); register long e __asm__("r15"); register long f __asm__("r10");
+__attribute__((noinline)) long six(long a, long b, long c, long d, long e, long f) { return a + b + c + d + e + f; }
+long (*t[2])(long, long, long, long, long, long) = { six, six };
+__attribute__((noinline)) long g(int i) { return t[i](1, 2, 3, 4, 5, 6) + 1; }
+int main(void) { printf("%ld\n", g(1)); }
+//// posix: __builtin_stack_save in a function that gets hot
+//// 964000000
+#include <stdio.h>
+#include <string.h>
+__attribute__((noinline)) int use(char *p, int n) { memset(p, 1, n); int s = 0; for (int i = 0; i < n; i++) s += p[i]; return s; }
+__attribute__((noinline)) long f(int n, int turns) {
+  long s = 0, a = n * 3, b = n * 5;
+  void *sp = __builtin_stack_save();
+  for (int i = 0; i < turns; i++) {
+    char *p = __builtin_alloca(n + (i & 15));
+    s += use(p, n);
+    __builtin_stack_restore(sp);
+    s += use((char[64]){0}, 64) + a + b;
+  }
+  return s;
+}
+int main(void) { printf("%ld\n", f(100, 1000000)); }
+//// posix x64: asm that moves the stack in a function that gets hot
+//// 964000000
+#include <stdio.h>
+#include <string.h>
+__attribute__((noinline)) int use(char *p, int n) { memset(p, 1, n); int s = 0; for (int i = 0; i < n; i++) s += p[i]; return s; }
+__attribute__((noinline)) long f(int n, int turns) {
+  long s = 0, a = n * 3, b = n * 5;
+  void *sp; __asm__ volatile("mov %%rsp,%0" : "=r"(sp));
+  for (int i = 0; i < turns; i++) {
+    char *p = __builtin_alloca(n + (i & 15));
+    s += use(p, n);
+    __asm__ volatile("mov %0,%%rsp" :: "r"(sp));
+    s += use((char[64]){0}, 64) + a + b;
+  }
+  return s;
+}
+int main(void) { printf("%ld\n", f(100, 1000000)); }
+//// linux x64: a global register variable and what saves all registers
+//// 5 7
+#include <stdio.h>
+#include <stdlib.h>
+#define NI __attribute__((noinline))
+register long g __asm__("r12");
+NI void f(void) { void *b[5]; if (!__builtin_setjmp(b)) g = 5; }
+NI void h(void) { __builtin_unwind_init(); g += 2; }
+int main(void) { g = 1; f(); long a = g; h(); printf("%ld %ld\n", a, g); }
+//// linux: a decrement by almost 2 GB
+//// 6
+#include <stdio.h>
+#include <sys/mman.h>
+struct Big { char a[0x7fffff00]; };
+__attribute__((noinline)) int f(struct Big *p) { int r = (p--)->a[0x1000]; return r + (p != 0); }
+int main(void) {
+  struct Big *p = mmap(0, 3 * sizeof *p, 3, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+  p[2].a[0x1000] = 5;
+  printf("%d\n", f(p + 2));
+}
+//// all: a copy from almost 2 GB behind a variable
+////
+struct P { long a, b, c; }; char g[16];
+void k(struct P *o) { *o = *(struct P *)(g + 0x7ffffff8); }
+int main(void) { return 0; }
+//// linux x64: volatile objects are read as a whole
+//// 111111
+#include <signal.h>
+#include <stdio.h>
+#include <sys/mman.h>
+#define NI __attribute__((noinline))
+typedef unsigned __attribute__((aligned(1))) u32; typedef unsigned long __attribute__((aligned(1))) u64;
+static char *page; static volatile int is_read;
+static void on(int s) { is_read = 1; mprotect(page, 4096, 3); }
+NI int a(volatile u32 *p) { return *p & 0xff; }
+NI int b(volatile u64 *p) { return (int)*p + 1; }
+NI int c(volatile u64 *p) { if (*p & 0x1ff) return 1; return 0; }
+NI int d(volatile u32 *p) { return (char)*p; }
+NI int e(volatile u64 *p) { return (int)*p; }
+NI int f(volatile u64 *p) { return (int)*p < 5; }
+#define T(f, n) is_read = 0; mprotect(page, 4096, 0); f((void *)(page - n)); printf("%d", is_read);
+int main(void) { page = (char *)mmap(0, 8192, 3, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0) + 4096; struct sigaction old, new = { .sa_handler = on }; sigaction(SIGSEGV, &new, &old);
+  T(a, 1) T(b, 4) T(c, 4) T(d, 1) T(e, 4) T(f, 4) puts(""); sigaction(SIGSEGV, &old, 0); } /* 1: all bytes of the object are read */
+//// all: calls among the arguments of what is inlined
+//// 1290
+int one = 1;
+#include <stdio.h>
+__attribute__((noinline)) int f(int x) { return x + 1; }
+__attribute__((noinline)) int g(int x) { return x * 100; }
+static inline __attribute__((always_inline)) int mix(int a, int b) {
+  int t = a + b;
+  int v1 = t + 1, v2 = t + 2, v3 = t + 3, v4 = t + 4, v5 = t + 5, v6 = t + 6, v7 = t + 7, v8 = t + 8, v9 = t + 9, v10 = t + 10, v11 = t + 11;
+  if (__builtin_constant_p(t)) return 0;
+  return t + v1 + v2 + v3 + v4 + v5 + v6 + v7 + v8 + v9 + v10 + v11;
+}
+int main(int argc, char **argv) {
+  printf("%d\n", mix(f(one), g(one)));
+  return 0;
+}
+//// all: calls among the floating arguments of what is inlined
+//// 2109
+int one = 1;
+#include <stdio.h>
+__attribute__((noinline)) double f(double x) { return x + 1; }
+__attribute__((noinline)) double g(double x) { return x * 100; }
+static inline __attribute__((always_inline)) double mix(double a, double b) {
+  double t = a + b;
+  double v1 = t + 1, v2 = t + 2, v3 = t + 3, v4 = t + 4, v5 = t + 5, v6 = t + 6, v7 = t + 7, v8 = t + 8, v9 = t + 9, v10 = t + 10, v11 = t + 11, v12 = t + 12, v13 = t + 13, v14 = t + 14, v15 = t + 15, v16 = t + 16, v17 = t + 17, v18 = t + 18;
+  if (__builtin_constant_p(t)) return 0;
+  return t + v1 + v2 + v3 + v4 + v5 + v6 + v7 + v8 + v9 + v10 + v11 + v12 + v13 + v14 + v15 + v16 + v17 + v18;
+}
+int main(int argc, char **argv) { printf("%g\n", mix(f(one), g(one))); return 0; }
+//// posix arm64: many operands of asm in a leaf with many variables
+//// 65
+#include <stdio.h>
+__attribute__((noinline)) long f(const long *p) {
+  _Alignas(32) long t[4] = {p[0], p[1], p[2], p[3]};
+  long a = p[0], b = p[1], c = p[2], d = p[3], e = p[4], g = p[5], h = p[6], i = p[7], j = p[8], k = p[9];
+  long o0, o1, o2, o3;
+  __asm__("ldp %0, %1, [%4]\n\tldp %2, %3, [%4, #16]" : "=&r"(o0), "=&r"(o1), "=&r"(o2), "=r"(o3) : "r"(t) : "memory");
+  return o0 + o1 + o2 + o3 + a + b + c + d + e + g + h + i + j + k;
+}
+int main(void) { long p[10] = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10}; printf("%ld\n", f(p)); return 0; }
+//// posix: an atomic pair that is aligned further in a leaf with many variables
+//// 78
+#include <stdio.h>
+__attribute__((noinline)) long f(const long *p) {
+  _Alignas(64) __int128 v = p[0];
+  long a = p[0], b = p[1], c = p[2], d = p[3], e = p[4], g = p[5], h = p[6];
+  __sync_bool_compare_and_swap(&v, 1, 50);
+  return (long)v + a + b + c + d + e + g + h;
+}
+int main(void) { long p[7] = {1, 2, 3, 4, 5, 6, 7}; printf("%ld\n", f(p)); return 0; }
+//// posix arm64: a vector constant as an operand of asm that is inlined
+//// 67
+#include <stdio.h>
+typedef int v4 __attribute__((vector_size(16)));
+static inline __attribute__((always_inline)) long mix(v4 k, long a, long b, int n) {
+  long o0, o1, o2;
+  __asm__("umov %w0, %5.s[1]\n\tadd %1, %3, %6\n\tadd %2, %4, %0" : "=&r"(o0), "=&r"(o1), "=&r"(o2) : "r"(a), "r"(b), "w"(k), "i"(n));
+  return o0 + o1 + o2;
+}
+__attribute__((noinline)) long f(const long *p) {
+  long a = p[0], b = p[1], c = p[2], d = p[3], e = p[4], g = p[5], h = p[6], i = p[7], j = p[8], k = p[9];
+  long r = mix((v4){1, 2, 3, 4}, a, b, 5);
+  return r + a + b + c + d + e + g + h + i + j + k;
+}
+int main(void) { long p[10] = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10}; printf("%ld\n", f(p)); return 0; }
+//// linux: an assignment to the stack pointer
+//// 1
+#include <setjmp.h>
+#include <stdio.h>
+#ifdef __x86_64__
+register char *sp __asm__("rsp");
+#else
+register char *sp __asm__("sp");
+#endif
+static char stack[1 << 18] __attribute__((aligned(16)));
+static jmp_buf back;
+__attribute__((noinline, noreturn)) void look(void) { char c; printf("%d\n", &c > stack && &c < stack + sizeof stack); longjmp(back, 1); }
+int main(void) { if (!setjmp(back)) { sp = stack + sizeof stack; look(); } }
+//// all: data among the code
+//// 9 0
+#include <stdio.h>
+#ifdef __APPLE__
+#define CODE __attribute__((section("__TEXT,__text"), aligned(16)))
+#else
+#define CODE __attribute__((section(".text"), aligned(16)))
+#endif
+#if defined __x86_64__ || defined _M_X64
+static const unsigned char CODE code[64] = { 0xb8, 9, 0, 0, 0, 0xc3 };
+#else
+static const unsigned CODE code[64] = { 0x52800120, 0xd65f03c0 };
+#endif
+int main(void) { int (*volatile f)(void) = (int (*)(void))code; volatile int i = 63; printf("%d %d\n", f(), code[i]); }
+//// windows: handlers keep the registers of the system
+//// 111
+#include <stdio.h>
+#include <windows.h>
+#ifdef _M_X64
+#define SPOIL __asm__ volatile("xor %%ebx,%%ebx; xor %%esi,%%esi; xor %%edi,%%edi; xor %%r12d,%%r12d; xor %%r13d,%%r13d; xor %%r14d,%%r14d; xor %%r15d,%%r15d" ::: "rbx", "rsi", "rdi", "r12", "r13", "r14", "r15")
+#else
+#define SPOIL __asm__ volatile("mov x19,xzr; mov x20,xzr; mov x21,xzr; mov x22,xzr; mov x23,xzr; mov x24,xzr; mov x25,xzr; mov x26,xzr" ::: "x19", "x20", "x21", "x22", "x23", "x24", "x25", "x26")
+#endif
+int steps;
+__declspec(noinline) void inner(void) { __try { RaiseException(1, 0, 0, 0); } __finally { SPOIL; steps += 1; } }
+int main(void) {
+  __try { inner(); } __except (({ SPOIL; steps += 10; EXCEPTION_EXECUTE_HANDLER; })) { steps += 100; }
+  printf("%d\n", steps);
+}
+//// linux arm64: an empty statement of assembly that clobbers what is saved
+//// found 1
+#include <stdio.h>
+static long *top;
+__attribute__((noinline)) int scan(void) { for (long *p = __builtin_frame_address(0); p < top; p++) if (*p == 0x1234567812345678) return 1; return 0; }
+__attribute__((noinline)) int collect(void) { __asm__ volatile("" ::: "x19", "x20", "x21", "x22", "x23"); int r = scan(); __asm__ volatile(""); return r; }
+__attribute__((noinline)) int hold(void) { register long kept __asm__("x21") = 0x1234567812345678; __asm__ volatile("" : "+r"(kept)); register int r __asm__("x0");
+  __asm__ volatile("blr %1" : "=r"(r) : "r"(collect), "r"(kept) : "x1", "x2", "x3", "x4", "x5", "x6", "x7", "x8", "x9", "x10", "x11", "x12", "x13", "x14", "x15", "x16", "x17", "x30", "memory", "cc"); return r; }
+int main(void) { top = __builtin_frame_address(0); printf("found %d\n", hold()); }
+//// posix x64: an empty statement of assembly that clobbers what is saved
+//// found 1
+#include <stdio.h>
+static long *top;
+__attribute__((noinline)) int scan(void) { for (long *p = __builtin_frame_address(0); p < top; p++) if (*p == 0x1234567812345678) return 1; return 0; }
+/* The way of conservative collectors to get the registers on the stack */
+__attribute__((noinline)) int collect(void) { __asm__ volatile("" ::: "rbx", "r12", "r13", "r14", "r15"); int r = scan(); __asm__ volatile(""); return r; }
+int main(void) { top = __builtin_frame_address(0); int r;
+  __asm__ volatile("movabs $0x1234567812345678,%%r13; call *%1" : "=a"(r) : "b"(collect) : "r13", "rcx", "rdx", "rsi", "rdi", "r8", "r9", "r10", "r11", "memory", "cc");
+  printf("found %d\n", r); }
+//// posix: names of intrinsics in parentheses
+//// 3 4
+#include <stdio.h>
+#ifdef __x86_64__
+#include <x86intrin.h>
+int __bsfd(int);
+int main(void) { printf("%d %d\n", (__bsfd)(8), (__bsrd)(8) + 1); }
+#else
+#include <arm_acle.h>
+unsigned __clz(uint32_t);
+int main(void) { printf("%d %d\n", (__clz)(1 << 28), (__rev)(3 << 24) + 1); }
+#endif
+//// windows: _lrotl has the size of long
+//// 1
+#include <stdio.h>
+unsigned long _lrotl(unsigned long, int);
+#pragma intrinsic(_lrotl)
+int main(void) { volatile unsigned long x = 0x80000000; printf("%lu\n", _lrotl(x, 1)); }
+//// posix x64: wide vectors between functions with and without AVX
+//// 17 8
+#include <stdio.h>
+#define NI __attribute__((noinline))
+#define AVX __attribute__((target("avx2"), noinline))
+typedef float v8 __attribute__((vector_size(32)));
+struct S { v8 v; };
+static v8 later(v8);
+NI static v8 twice(v8 a) { return a + a; }
+NI static struct S same(struct S s) { return s; }
+AVX static v8 wide(v8 a) { return twice(a); }
+AVX static v8 wider(v8 a) { return later(wide(a)); }
+NI static v8 narrow(v8 a) { return wider(a); }
+AVX static struct S both(struct S s) { return same(s); }
+NI static v8 later(v8 a) { return a + 1; }
+int main(void) {
+  if (!__builtin_cpu_supports("avx2")) return puts("17 8"), 0;
+  static struct S s = { { 1, 2, 3, 4, 5, 6, 7, 8 } };
+  printf("%g %g\n", narrow(s.v)[7], both(s).v[7]);
+}
+//// posix x64: a vector of 32 bytes is passed like __m256
+//// 8
+#include <immintrin.h>
+#include <stdio.h>
+#define AVX __attribute__((target("avx2"), noinline))
+typedef float v8 __attribute__((vector_size(32)));
+AVX int take(__m256 a) { return a[7]; }
+int (*volatile p)(v8) = take; /* the same type */
+AVX void f(void) { printf("%d\n", p((v8){ 1, 2, 3, 4, 5, 6, 7, 8 })); }
+int main(void) { if (__builtin_cpu_supports("avx2")) f(); else puts("8"); }
+//// posix x64: vector registers kept between statements of assembly
+//// 86 86 86
+#include <stdio.h>
+#ifndef N
+#define N 5000050
+#endif
+/* As the RAID 6 code of Linux and snapraid do it: vector registers are kept from statement to statement. */
+static const unsigned char k[32] __attribute__((aligned(32))) = { [0 ... 31] = 3 };
+__attribute__((noinline)) void f(int n, unsigned char (*out)[32]) {
+  __asm__ volatile("vmovdqa %0,%%ymm7" :: "m"(k));
+  __asm__ volatile("vpxor %ymm3,%ymm3,%ymm3");
+  for (int i = 0; i < n; i++) __asm__ volatile("vpaddb %ymm7,%ymm3,%ymm3");
+  __asm__ volatile("vmovdqu %%ymm3,%0; vzeroupper" : "=m"(*out));
+}
+__attribute__((noinline)) void g(int n, unsigned char (*out)[32]) {
+  __asm__ volatile("movdqa %0,%%xmm15" :: "m"(k));
+  __asm__ volatile("pxor %xmm3,%xmm3");
+  for (int i = 0; i < n; i++) __asm__ volatile("paddb %xmm15,%xmm3");
+  __asm__ volatile("movdqu %%xmm3,%0" : "=m"(*out));
+}
+int main(void) { unsigned char o[32]; if (__builtin_cpu_supports("avx2")) f(N, &o); else o[0] = o[31] = 86; printf("%d %d ", o[0], o[31]); g(N, &o); printf("%d\n", o[0]); }
+//// posix x64: an array of vectors in a result
+//// 0
+#include <immintrin.h>
+#include <stdio.h>
+#define NI __attribute__((noinline, target("avx2")))
+struct S { __m256 v[1]; };
+NI struct S give(float x) { return (struct S){ { _mm256_set1_ps(x) } }; }
+NI int off(const __m256 *p) { __asm__ volatile("" : "+r"(p)); return (long)p & 31; } /* _mm256_load_ps of another compiler faults */
+NI int f(void) { return off(give(1).v); }
+NI int deep(int n) { char *volatile p = __builtin_alloca(n * 16 + 1); *p = 0; return f(); }
+int main(void) { printf("%d\n", __builtin_cpu_supports("avx2") ? deep(0) + deep(1) : 0); }
+//// glibc arm64: the width of volatile accesses
+//// 4 4 4
+#define _GNU_SOURCE
+#include <stdio.h>
+#include <signal.h>
+#include <ucontext.h>
+#include <sys/mman.h>
+static char *page; static int width;
+static void h(int s, siginfo_t *i, void *c) { width = 1 << (*(unsigned *)((ucontext_t *)c)->uc_mcontext.pc >> 30); mprotect(page, 65536, PROT_READ | PROT_WRITE); }
+struct R { volatile unsigned a : 8, b : 8, c : 16; };
+__attribute__((noinline)) int get(struct R *p) { return p->b; }
+__attribute__((noinline)) int low(volatile unsigned *p) { return *p & 0xff; }
+__attribute__((noinline)) int cut(volatile unsigned *p) { return (short)*p; }
+int main(void) {
+  page = mmap(0, 65536, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  struct sigaction sa = {.sa_sigaction = h, .sa_flags = SA_SIGINFO}; struct sigaction old; sigaction(SIGSEGV, &sa, &old);
+  get((void *)page); printf("%d ", width); mprotect(page, 65536, PROT_NONE);
+  low((void *)page); printf("%d ", width); mprotect(page, 65536, PROT_NONE);
+  cut((void *)page); printf("%d\n", width);
+  sigaction(SIGSEGV, &old, 0); return 0;
+}
+//// linux arm64: a global variable in a register that calls do not preserve
+//// 17
+#include <stdio.h>
+register long g __asm__("x13");
+__attribute__((noinline)) void bump(void) { g += 5; }
+__attribute__((noinline)) long calls(void) { g = 7; bump(); bump(); return g; }
+int main(void) { long r = calls(); printf("%ld\n", r); return 0; }
+//// arm64: a global register variable among those that are saved
+//// 26
+#include <stdio.h>
+register long long g __asm__("x19");
+__attribute__((noinline)) long long id(long long a) { return a; }
+__attribute__((noinline)) long long f(long long a) { long long s = 0; for (int i = 0; i < 3; i++) s += id(a); g += 5; return s; }
+__attribute__((noinline)) void h(void) { __builtin_unwind_init(); g += 20; }
+int main(void) { g = 1; f(2); h(); printf("%lld\12", g); }
+//// posix arm64: a global register variable of 32 bits
+//// ffffffff
+#include <stdio.h>
+register unsigned g __asm__("x19");
+__attribute__((noinline)) unsigned long rd(void) { return g; }
+int main(void) { __asm__ volatile("mov x19, #-1"); unsigned long a = rd(); printf("%lx\n", a); return 0; }
+//// linux arm64: variables in x30, x18 and x9
+//// 1 1 1
+#include <stdio.h>
+#ifdef GLOBAL
+register void *teb __asm__("x18");
+void *current(void) { return teb; }
+#endif
+__attribute__((noinline)) int lr(void) { register void *r __asm__("x30"); return r == __builtin_return_address(0); }
+__attribute__((noinline)) int x18(void) { __asm__ volatile("mov x18, #77" ::: "x18"); register long r __asm__("x18"); return r == 77; }
+__attribute__((noinline)) int x9(void) { __asm__ volatile("mov x9, #77" ::: "x9"); register long r __asm__("x9"); return r == 77; }
+int main(void) { printf("%d %d %d\n", lr(), x18(), x9()); return 0; }
+//// posix arm64: global register variables of other types
+//// 4 7 8
+#include <stdio.h>
+register double gd __asm__("d8");
+register short gs __asm__("x19");
+register float gf __asm__("s9");
+__attribute__((noinline)) void up(void) { gd += 1.5; gs += 2; gf *= 2; }
+int main(void) { gd = 1; gs = 3; gf = 2; up(); up(); printf("%g %d %g\n", gd, gs, gf); return 0; }
+//// all: atomic structures as arguments
+//// 11
+#include <stdio.h>
+#include <string.h>
+typedef _Atomic struct { float a, b; } F;
+typedef _Atomic struct { char a[3]; } C;
+__attribute__((noinline)) int f(F x, int k) { float v[2]; memcpy(v, (void *)&x, 8); return v[0] == 1 && v[1] == 2 && k == 3; }
+__attribute__((noinline)) int g(C x, int k) { char v[3]; memcpy(v, (void *)&x, 3); return v[0] == 1 && v[2] == 3 && k == 3; }
+int main(void) {
+  static F a; static C b;
+  memcpy((void *)&a, (float[]){1, 2}, 8); memcpy((void *)&b, "\1\2\3", 3);
+  printf("%d\12", f(a, 3) * 10 + g(b, 3));
+}
+//// linux arm64: the names that GCC has for vectors
+//// 9
+#include <stdio.h>
+#include <arm_neon.h>
+__attribute__((noinline)) long f(long a) { return a + 1; }
+int main(void) {
+  static uint8_t in[64] = {[63] = 9};
+  __Int32x4_t a = {1, 2, 3, 9}; printf("%d\n", a[3]);
+  return 0;
+}
+//// linux x64: a naked function that clobbers much
+//// 127 257 690
+#include <stdio.h>
+long g = 42;
+__attribute__((naked, noinline)) long f(void) { for (;;) __asm__ volatile("mov %0, %%rax; ret" :: "r"(g) : "rcx", "rdx", "rsi", "rdi"); }
+int main(int argc, char **v) { long a = argc, b = 2, c = 3; for (int i = 0; i < 3; i++) { a += f(); b += a; c += a + b; } printf("%ld %ld %ld\n", a, b, c); }
+//// posix arm64: a naked function that clobbers much
+//// 127 257 690
+int printf(const char*,...);
+long g = 42;
+__attribute__((naked, noinline)) long f(void) { __asm__ volatile("mov x0, %0\n ret" :: "r"(g) : "x0","x1","x2","x3","x4","x5","x6","x7","x9","x10","x11","x12"); }
+int main(int argc, char **v) { long a = 1, b = 2, c = 3; for (int i = 0; i < 3; i++) { a += f(); b += a; c += a + b; } printf("%ld %ld %ld\n", a, b, c); }
+//// posix x64: many operands, one of them aligned further
+//// 36 65
+#include <stdio.h>
+__attribute__((noinline)) void use(void *p) { __asm__ volatile("" :: "r"(p) : "memory"); }
+__attribute__((noinline)) long f(long a) { _Alignas(32) long x = a; use(&x);
+  long b=a+1,c=a+2,d=a+3,e=a+4,g=a+5,h=a+6,i=a+7;
+  __asm__("add %1,%0; add %2,%0; add %3,%0; add %4,%0; add %5,%0; add %6,%0; add %7,%0" : "+r"(x) : "r"(b),"r"(c),"r"(d),"r"(e),"r"(g),"r"(h),"r"(i));
+  return x; }
+__attribute__((noinline)) long f2(long a) { _Alignas(32) long x = a; use(&x);
+  long b=a+1,c=a+2,d=a+3,e=a+4,g=a+5,h=a+6,i=a+7,j=a+8,k=a+9;
+  __asm__("inc %0; inc %1; inc %2; inc %3; inc %4; inc %5; inc %6; inc %7; inc %8; inc %9" : "+r"(x), "+r"(b),"+r"(c),"+r"(d),"+r"(e),"+r"(g),"+r"(h),"+r"(i), "+r"(j), "+r"(k));
+  return x+b+c+d+e+g+h+i+j+k; }
+int main(void) { printf("%ld %ld\n", f(1), f2(1)); }
+//// linux x64: the stack pointer from a register variable in a function that gets hot
+//// 964000000
+#include <stdio.h>
+#include <string.h>
+__attribute__((noinline)) int use(char *p, int n) { memset(p, 1, n); int s = 0; for (int i = 0; i < n; i++) s += p[i]; return s; }
+register void *stack_pointer __asm__("rsp");
+__attribute__((noinline)) long f(int n, int turns) {
+  long s = 0, a = n * 3, b = n * 5;
+  void *sp = stack_pointer;
+  for (int i = 0; i < turns; i++) {
+    char *p = __builtin_alloca(n + (i & 15));
+    s += use(p, n);
+    __builtin_stack_restore(sp);
+    s += use((char[64]){0}, 64) + a + b;
+  }
+  return s;
+}
+int main(void) { printf("%ld\n", f(100, 1000000)); }
+//// posix x64: an own function in parentheses
+//// 2
+#include <stdio.h>
+#include <emmintrin.h>
+int _bswap(int);
+int main(void) { printf("%d\n", (_bswap)(1)); }
+int _bswap(int a) { return a + 1; }
+//// linux x64: own functions, aliases and labels beside a header of intrinsics
+//// 6 6 6 6
+#include <stdio.h>
+#include <emmintrin.h>
+int _bswap(int a) { return a ? _bswap(a - 1) + 2 : 0; }
+int _popcnt32(int);
+int _popcnt32(int a) { return a ? _popcnt32(a - 1) + 2 : 0; }
+int other(int a) { return a + 5; }
+int _bit_scan_forward(int) __attribute__((alias("other")));
+int _bit_scan_reverse(int) __asm__("other");
+int main(void) { printf("%d %d %d %d\n", _bswap(3), _popcnt32(3), _bit_scan_forward(1), _bit_scan_reverse(1)); }
+//// posix x64: #pragma intrinsic is for Windows
+//// 3
+#include <stdio.h>
+unsigned _lrotl(unsigned, int);
+#pragma intrinsic(_lrotl)
+unsigned _lrotl(unsigned x, int r) { return x << r | x >> (32 - r); }
+int main(void) { printf("%x\n", _lrotl(0x80000001u, 1)); }
+//// linux: labels cast to unions
+//// 1 1|a|b
+#include <stdio.h>
+union U { long d; char c; };
+int main(int argc, char **argv) {
+  static union U u = (union U)(&&b - &&a);
+  static union U v = (union U)((long)&&a + 1);
+  printf("%d %d\n", u.d == &&b - &&a, v.d == (long)&&a + 1);
+  if (argc > 5) goto *(&&a);
+a: puts("a");
+b: puts("b");
+}
+//// linux: addresses out of unions
+//// yo 4
+#include <stdio.h>
+union U { char c; const char *s; int *p; };
+int g = 4;
+static const char *ss = ((union U)(const char *)"yo").s;
+static int *pp = ((union U)&g).p;
+int main(void) { printf("%s %d\n", ss, *pp); }
+//// linux: a variable cast to a union is not constant
+//// 0|0
+#include <stdio.h>
+struct S { int a, b; }; union U { struct S s; long long d; };
+struct S s = {1, 2};
+int main(void) { s.a = 9; printf("%d\n", __builtin_constant_p(((union U)s).d)); static int k = __builtin_constant_p(((union U)s).d); printf("%d\n", k); }
+//// linux x64: an own function named like an instruction
+//// 1 9
+#include <stdio.h>
+#include <emmintrin.h>
+__m128i _mm_min_epi64(__m128i a, __m128i b) { return a[0] < b[0] ? a : b; }
+int main(void) { __m128i v = _mm_min_epi64(_mm_set_epi64x(9, 1), _mm_set_epi64x(3, 2)); printf("%lld %lld\n", v[0], v[1]); }
+//// posix x64: wide vectors for functions that are defined later, or inline
+//// 16 16 16 16
+#include <stdio.h>
+typedef float v8 __attribute__((vector_size(32)));
+#define AVX __attribute__((target("avx2"), noinline))
+static v8 with(v8);
+v8 without(v8);
+extern __inline __attribute__((gnu_inline, always_inline)) v8 only_inline(v8 a) { return a + a; }
+static inline __attribute__((always_inline)) v8 named_indirectly(v8 a) { return a + a; }
+AVX static void caller(float *p) {
+  v8 a = *(v8 *)p;
+  printf("%g %g %g %g\n", with(a)[7], without(a)[7], only_inline(a)[7], (*named_indirectly)(a)[7]);
+}
+AVX static v8 with(v8 a) { return a + a; }
+v8 without(v8 a) { return a + a; }
+int main(void) {
+  static float x[8] __attribute__((aligned(32))) = { 1, 2, 3, 4, 5, 6, 7, 8 };
+  if (__builtin_cpu_supports("avx2")) caller(x); else puts("16 16 16 16");
+}
+//// posix: ++ behind a global register variable, beside a call
+//// 2 11 11 11 11
+#include <stdio.h>
+#ifdef __x86_64__
+register long *sp __asm__("r15");
+register int cnt __asm__("r14");
+#else
+register long *sp __asm__("x25");
+register int cnt __asm__("x26");
+#endif
+long stack[16];
+__attribute__((noinline)) long f(void){ *sp++ = 1; return 2; }
+__attribute__((noinline)) int bump(void){ cnt += 10; return 1; }
+__attribute__((noinline)) int two(int a, int b){ return a + b; }
+int main(void){ sp = stack; *sp++ = f(); long d = sp - stack;
+  cnt = 0; int r = bump() + cnt++; int c1 = cnt;
+  cnt = 0; two(bump(), cnt++); int c2 = cnt;
+  cnt = 0; two(cnt++, bump()); int c3 = cnt;
+  cnt = 0; cnt += bump(); int c4 = cnt;
+  printf("%ld %d %d %d %d\n", d, c1, c2, c3, c4); }
+//// all: a volatile bit-field in a packed structure without a name
+//// 6 abcdef 1 2|0100efcdab02
+#include <stdio.h>
+#include <string.h>
+struct O { char c; struct __attribute__((packed)) { volatile unsigned a : 8, b : 24; }; char d; };
+struct O o;
+__attribute__((noinline)) unsigned get(struct O *p){ return p->b; }
+__attribute__((noinline)) void set(struct O *p, unsigned v){ p->b = v; }
+int main(void){ o.c = 1; o.d = 2; set(&o, 0xabcdef); printf("%zu %x %d %d\n", sizeof o, get(&o), o.c, o.d); unsigned char *p=(void*)&o; for (int i=0;i<sizeof o;i++) printf("%02x", p[i]); puts(""); }
+//// posix x64: own functions named like intrinsics, defined behind their calls
+//// 174841bc 108
+#include <stdio.h>
+#include <emmintrin.h>
+unsigned __crc32b(unsigned, unsigned char);
+int __bsfd(int);
+int main(void){ printf("%x %d\n", __crc32b(~0u, 'a'), __bsfd(8)); }
+unsigned __crc32b(unsigned c, unsigned char b){ c ^= b; for (int i=0;i<8;i++) c = c >> 1 ^ (0xedb88320 & -(c & 1)); return c; }
+int __bsfd(int a){ return a + 100; }
+//// posix arm64: own functions named like intrinsics of ARM, defined behind their calls
+//// 101 201
+#include <stdio.h>
+#include <arm_neon.h>
+unsigned __clz(unsigned);
+unsigned __rev(unsigned);
+int main(void){ printf("%d %d\n", __clz(1), __rev(1)); }
+unsigned __clz(unsigned a){ return a + 100; }
+unsigned __rev(unsigned a){ return a + 200; }
+//// linux: addresses among the code
+//// 1 7 bc
+#include <stdio.h>
+static int one(void){ return 1; }
+int g = 7;
+static int (*const tbl[2])(void) __attribute__((section(".text"))) = { one, one };
+static int *const pg __attribute__((section(".text"))) = &g;
+static const char *const names[] __attribute__((section(".text.tab"))) = { "a", "bc" };
+int main(int argc, char **argv){ volatile int i = 1; printf("%d %d %s\n", tbl[i](), *pg, names[i]); }
+//// linux x64: the order of variable arguments with ms_abi
+//// 1 2 3 4|5 6 7 8
+#include <stdio.h>
+static int n;
+__attribute__((noinline)) int a(void){ return ++n; }
+__attribute__((noinline)) double b(void){ return ++n; }
+__attribute__((ms_abi, noinline)) void pf(int k, ...){ __builtin_ms_va_list ap; __builtin_ms_va_start(ap, k); int x = __builtin_va_arg(ap, int); double y = __builtin_va_arg(ap, double); int z = __builtin_va_arg(ap, int);  double w = __builtin_va_arg(ap, double); printf("%d %g %d %g\n", x, y, z, w); }
+int main(void){ pf(0, a(), b(), a(), b()); printf("%d %g %d %g\n", a(), b(), a(), b()); }
+//// all: arguments from left to right
+//// 1 0 2|3 4 5|6 7 8|9 10 11|12 13 14 15|16 17 18
+#include <stdio.h>
+static int n;
+__attribute__((noinline)) int a(void) { return ++n; }
+struct s { long v[4]; };
+__attribute__((noinline)) struct s b(void) { return (struct s){ { ++n } }; }
+__attribute__((noinline)) void f(int x, int y, int z) { printf("%d %d %d\n", x, y, z); }
+__attribute__((noinline)) void g(int x, int y, struct s z, int w) { printf("%d %d %d %d\n", x, y, (int)z.v[0], w); }
+int main(int c, char **v) {
+  f(a(), 0, ({ int t = a(); t; }));
+  f(a(), a(), ({ int t = a(); t; }));
+  f(a(), a(), c ? a() : 0);
+  f(a(), a(), c && a() ? n : 0);
+  g(a(), a(), b(), a());
+  f(a(), a(), b().v[0]);
+}
+//// linux: arguments on a stack to which the pointer has been assigned
+//// 9 10|1 2 3 4
+#include <setjmp.h>
+#include <stdio.h>
+#ifdef __x86_64__
+register char *sp __asm__("rsp");
+#else
+register char *sp __asm__("sp");
+#endif
+static struct { char stack[1 << 18]; long guard[4]; } s __attribute__((aligned(16))) = { .guard = {1,2,3,4} };
+static jmp_buf back;
+__attribute__((noinline, noreturn)) void look(long a, long b, long c, long d, long e, long f, long g, long h, long i, long j) { printf("%ld %ld\n", i, j); longjmp(back, 1); }
+int main(void) { if (!setjmp(back)) { sp = s.stack + sizeof s.stack; look(1,2,3,4,5,6,7,8,9,10); } printf("%ld %ld %ld %ld\n", s.guard[0], s.guard[1], s.guard[2], s.guard[3]); }
+//// posix: casts to unions outside of functions
+//// 2 hey
+#include <stdio.h>
+struct P { const char *s; };
+union U { struct P p; long long d; };
+__typeof__(((union U)5LL).d) member;
+static const struct P constant = { "hey" };
+static union U a = (union U)constant;
+int main(void) { member = 2; printf("%lld %s\n", member, a.p.s); }
+//// linux x64: a global register variable beside a thread-local one
+//// 77
+int printf(const char *, ...);
+register long r __asm__("r10");
+__thread long tl = 5;
+int main(void){ r = 77; tl++; long a = r; printf("%ld\n", a); }
+//// linux arm64: a global register variable beside a wide shift
+//// 77
+int printf(const char *, ...);
+register long r __asm__("x12");
+volatile __int128 w = 1000, v = 7;
+long s;
+void f(void){ r = 77; s += w >> v; s = r; }
+int main(void){ f(); printf("%ld\n", s); }
+//// posix x64: vector registers kept across an inline function
+//// 86 86
+#include <stdio.h>
+#define N 5000050
+static const unsigned char k[32] __attribute__((aligned(32))) = { [0 ... 31] = 3 };
+static inline void step(void) { __asm__ volatile("vpaddb %ymm7,%ymm3,%ymm3"); }
+__attribute__((noinline)) void f(int n, unsigned char (*out)[32]) {
+  __asm__ volatile("vmovdqa %0,%%ymm7" :: "m"(k));
+  __asm__ volatile("vpxor %ymm3,%ymm3,%ymm3");
+  for (int i = 0; i < n; i++) step();
+  __asm__ volatile("vmovdqu %%ymm3,%0; vzeroupper" : "=m"(*out));
+}
+int main(void) { unsigned char o[32]; if (__builtin_cpu_supports("avx2")) f(N, &o); else o[0] = o[31] = 86; printf("%d %d\n", o[0], o[31]); }
+//// posix x64: vector registers kept although they are clobbered
+//// 86 86
+#include <stdio.h>
+#define N 5000050
+/* clobbers are named, as snapraid does in some places; values still live from statement to statement */
+static const unsigned char k[32] __attribute__((aligned(32))) = { [0 ... 31] = 3 };
+__attribute__((noinline, target("avx2"))) void f(int n, unsigned char (*out)[32]) {
+  __asm__ volatile("vmovdqa %0,%%ymm7" :: "m"(k) : "xmm7");
+  __asm__ volatile("vpxor %%ymm3,%%ymm3,%%ymm3" ::: "xmm3");
+  for (int i = 0; i < n; i++) __asm__ volatile("vpaddb %%ymm7,%%ymm3,%%ymm3" ::: "xmm3", "xmm7");
+  __asm__ volatile("vmovdqu %%ymm3,%0; vzeroupper" : "=m"(*out) :: "xmm3");
+}
+int main(void) { unsigned char o[32]; if (__builtin_cpu_supports("avx2")) f(N, &o); else o[0] = o[31] = 86; printf("%d %d\n", o[0], o[31]); }
+//// posix x64: the name of an intrinsic in two pairs of parentheses
+//// 3 3
+#include <stdio.h>
+#include <x86intrin.h>
+int main(void){ int x = 8; printf("%d %d\n", (__bsfd)(x), ((__bsfd))(x)); }
+//// windows: a set in sections named like that of the code
+//// 3
+#include <stdio.h>
+#ifdef _WIN32
+#pragma section(".text$a", read)
+__declspec(allocate(".text$z")) const int last = 0;
+__declspec(allocate(".text$m")) const int one = 1;
+__declspec(allocate(".text$a")) const int first = 0;
+__declspec(allocate(".text$m")) const int two = 2;
+#else
+__attribute__((section("__TEXT,__text_tab"), used)) static const int one = 1;
+__attribute__((section("__TEXT,__text_tab"), used)) static const int two = 2;
+extern const int first __asm("section$start$__TEXT$__text_tab"), last __asm("section$end$__TEXT$__text_tab");
+#endif
+int main(void) {
+  int sum = 0;
+  for (const int *volatile p = &first; p < &last; p++) sum += *p;
+  printf("%d\n", sum);
+}
+//// macos: a set in a section named like that of the code
+//// 3
+#include <stdio.h>
+#ifdef _WIN32
+#pragma section(".text$a", read)
+__declspec(allocate(".text$z")) const int last = 0;
+__declspec(allocate(".text$m")) const int one = 1;
+__declspec(allocate(".text$a")) const int first = 0;
+__declspec(allocate(".text$m")) const int two = 2;
+#else
+__attribute__((section("__TEXT,__text_tab"), used)) static const int one = 1;
+__attribute__((section("__TEXT,__text_tab"), used)) static const int two = 2;
+extern const int first __asm("section$start$__TEXT$__text_tab"), last __asm("section$end$__TEXT$__text_tab");
+#endif
+int main(void) {
+  int sum = 0;
+  for (const int *volatile p = &first; p < &last; p++) sum += *p;
+  printf("%d\n", sum);
+}

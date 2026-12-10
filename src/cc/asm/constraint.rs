@@ -26,6 +26,10 @@ pub(super) struct Registers {
     pub(super) order: &'static [core::ops::Range<u8>],
     /// The code around the statement leaves them alone if it is told to.
     pub(super) of_variables: Set,
+    /// A function gives them back as it has got them.
+    pub(super) saved: Set,
+    /// Those that may be global variables, beside the two that follow.
+    pub(super) of_globals: Set,
     pub(super) stack_pointer: u8,
     pub(super) frame_pointer: u8,
     /// By the count of the code generator.
@@ -35,6 +39,8 @@ pub(super) struct Registers {
 static SYSTEM_V: Registers = Registers {
     order: &[0..3, 6..11, 3..4, 12..16, 11..12, 32..88],
     of_variables: from(0, 4) | from(6, 5) | from(12, 4) | from(32, 15),
+    saved: one(3) | from(12, 4),
+    of_globals: one(3) | from(6, 5) | from(12, 4) | from(32, 15),
     stack_pointer: 4,
     frame_pointer: 5,
     first_vector: crate::x64::FIRST_FPR,
@@ -53,11 +59,15 @@ static WINDOWS_X64: Registers = Registers {
         64..88,
     ],
     of_variables: from(0, 4) | from(6, 5) | from(12, 4) | from(32, 5) | from(38, 10),
+    saved: one(3) | from(6, 2) | from(12, 4) | from(38, 10),
+    of_globals: one(3) | from(6, 5) | from(12, 4) | from(38, 10),
     ..SYSTEM_V
 };
 static ARM64: Registers = Registers {
     order: &[8..16, 0..8, 19..29, 58..62, 48..58, 32..48, 62..64],
     of_variables: from(0, 16) | from(19, 10) | from(32, 30),
+    saved: from(19, 10) | from(40, 8),
+    of_globals: from(0, 16) | from(18, 11) | from(40, 8),
     stack_pointer: 31,
     frame_pointer: 29,
     first_vector: crate::arm64::FIRST_FPR,

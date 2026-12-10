@@ -63,7 +63,7 @@ const STATE_OF_FLOATING_POINT_UNIT: [&[u8]; 12] = [
 #[derive(Default)]
 pub(super) struct Parsed {
     pub(super) text: Vec<u8>,
-    is_basic: bool,
+    pub(super) is_basic: bool,
     pub(super) is_volatile: bool,
     pub(super) operands: Vec<Operand>,
     pub(super) clobbered: Set,
@@ -280,7 +280,7 @@ impl Tu {
         if e.k == E_RV && e.fl & X_TEMP != 0 {
             e = self.object_for_literal(e);
         }
-        if !matches!(e.k, E_VAR | E_MEM) || size.is_some_and(|it| it != self.t(e.ty).size) {
+        if !matches!(e.k, E_VAR | E_MEM | E_REG) || size.is_some_and(|it| it != self.t(e.ty).size) {
             return self.err("lvalue required");
         }
         if self.kind(e.ty) != KARRAY {
@@ -351,7 +351,7 @@ impl Tu {
             let text = it.text.to_ascii_lowercase();
             let names = |word: &&[u8]| bun_highway::memmem(&text, word).is_some();
             self.f.flags |= STATE_OF_FLOATING_POINT_UNIT.iter().any(names) as u32 * FN_STRICT;
-            self.f.flags |= self.may_move_stack(&it) as u32 * FN_KEEPS_FRAME;
+            self.f.flags |= self.flags_for_registers(&it);
             if it.operands.is_empty()
                 && it.labels.is_empty()
                 && it.clobbered == 0
@@ -384,6 +384,7 @@ impl Tu {
 
     pub(super) fn pinned(&self, e: Ex) -> Option<u8> {
         let v = match e.k {
+            E_REG => return Some(e.n as u8),
             E_VAR => e.n,
             E_MEM if self.nd(e.n).op == LADDR && self.nd(e.n).b == 0 => self.nd(e.n).a,
             _ => return None,
@@ -417,6 +418,7 @@ impl Tu {
         (text.is_empty() || is_one(b"#") || is_one(b".p2align"))
             && self.f.flags & FN_NAKED == 0
             && it.labels.is_empty()
+            && it.clobbered & Registers::of(self.g.options.target).saved == 0
             && it.operands.iter().all(|it| is_free(it) && keeps_bits(it))
     }
 
@@ -553,8 +555,13 @@ impl Tu {
     }
 
     fn leaf(&mut self, n: u32) -> u32 {
-        let d = self.nd(n);
-        if d.op == VAR && d.fl == 0 {
+        let d = *self.nd(n);
+        if matches!(d.op, VAR | LADDR) && self.ir.vars[d.a].align > 16 {
+            let t = self.temp(d.ty);
+            let s = self.set_var(t, n);
+            self.eval(s);
+            self.var_node(t)
+        } else if d.op == VAR && d.fl == 0 {
             n
         } else {
             self.stash(n)
@@ -655,6 +662,9 @@ impl Tu {
     }
 
     fn pass_in(&mut self, l: &mut Lowering, register: u8, value: Ex) -> Res {
+        if (value.k, value.n) == (E_REG, register as u32) {
+            return Ok(());
+        }
         let value = self.rv(value)?;
         if register == l.registers.stack_pointer {
             return Ok(());
@@ -686,7 +696,8 @@ impl Tu {
 
     fn pass_out(&mut self, l: &mut Lowering, register: u8, to: Ex) -> Res {
         let mt = self.t(to.ty).mt;
-        if register == l.registers.stack_pointer {
+        if (to.k, to.n) == (E_REG, register as u32) {
+        } else if register == l.registers.stack_pointer {
             let n = self.mk(SPSAVE, I64, F_SIDE | 0x10, 0, 0, 0, 0);
             l.results.push((to, rvx(n, to.ty & !3)));
         } else if l.registers.of_variables & one(register) != 0
@@ -698,7 +709,7 @@ impl Tu {
                 (false, true) => vt + 2,
                 _ => vt,
             };
-            if to.k == E_VAR && held == mt {
+            if to.k == E_VAR && held == mt && self.ir.vars[to.n].align <= 16 {
                 l.outputs.push((register, to.n));
                 return Ok(());
             }
@@ -724,8 +735,15 @@ impl Tu {
 
     fn variable_in(&mut self, registers: &Registers, register: u8, mt: u8) -> u32 {
         let v = self.new_var(mt, 8, 8);
-        self.ir.vars[v].reg = registers.for_generator(one(register)).trailing_zeros() as u8;
+        self.ir.vars[v].reg = registers.for_optimizer(one(register)).trailing_zeros() as u8;
         v
+    }
+
+    fn open_scope_within(&mut self, outer: u32, registers: u64) -> u32 {
+        self.f.scope = outer;
+        self.open_scope(false);
+        self.ir.scopes[self.f.scope].own = registers;
+        self.f.scope
     }
 
     fn take_results(&mut self, l: &Lowering) -> Res {
@@ -1008,16 +1026,18 @@ impl Tu {
         }
         extend_with_given(&mut text, &behind);
 
-        self.open_scope(false);
-        let scope = self.f.scope;
-        self.ir.scopes[scope].own = registers.for_generator(l.taken[0] | l.taken[1]);
+        let outer = self.f.scope;
+        let in_use = |all: &[(u8, u32)]| all.iter().fold(0, |set, it| set | one(it.0));
+        self.open_scope_within(outer, registers.for_generator(in_use(&l.inputs)));
         for &(register, value) in &l.inputs {
             let v = self.variable_in(registers, register, self.nd(value).ty);
             let n = self.set_var(v, value);
             self.eval(n);
         }
+        self.open_scope_within(outer, registers.for_generator(l.taken[0] | l.taken[1]));
         let n = self.node_for_text(&text, origin, &l.nodes, &l.labels);
         self.eval(n);
+        let scope = self.open_scope_within(outer, registers.for_generator(in_use(&l.outputs)));
         self.take_results(&l)?;
         if !ways_out.is_empty() {
             let done = self.label();
@@ -1271,11 +1291,18 @@ impl Tu {
     fn read_register(&mut self, register: u8, v: u32) {
         let (registers, mt) = (Registers::of(self.g.options.target), self.ir.vars[v].mt);
         let n = if register == registers.stack_pointer {
-            self.mk(SPSAVE, I64, F_SIDE | 0x10, 0, 0, 0, 0)
+            self.mk(SPSAVE, I64, F_SIDE | 0x10, ABOVE_ARGUMENTS, 0, 0, 0)
         } else if register == registers.frame_pointer {
             self.f.flags |= FN_FRAME;
             self.mk(FRAMEADDR, I64, 0x10, 0, 0, 0, 0)
-        } else if register < VECTOR0 && registers.of_variables & one(register) != 0 {
+        } else if (self.g.options.target.arch, register) == (Arch::Arm64, 30) {
+            self.f.flags |= FN_FRAME;
+            let frame = self.mk(FRAMEADDR, I64, 0x10, 0, 0, 0, 0);
+            let place = self.add_off(frame, 8);
+            self.load(I64, place, false)
+        } else if register < VECTOR0
+            && (registers.of_variables | registers.of_globals) & one(register) != 0
+        {
             self.f.flags |= FN_ASM | FN_NO_TIER;
             self.open_scope(false);
             self.ir.scopes[self.f.scope].own = registers.for_generator(one(register));
@@ -1320,10 +1347,12 @@ impl Tu {
         let registers = Registers::of(self.g.options.target);
         let is_of_stack =
             register == registers.stack_pointer || register == registers.frame_pointer;
-        if !matches!(self.t(ty).mt, I32 | I64)
-            || register >= VECTOR0
-            || !(is_of_stack || registers.of_variables & one(register) != 0)
-        {
+        let is_of_kind = match self.t(ty).mt {
+            _ if self.kind(ty) > KPTR => false,
+            I8..=I64 => register < VECTOR0,
+            mt => register >= VECTOR0 && matches!(mt, F32 | F64),
+        };
+        if !is_of_kind || !(is_of_stack || registers.of_globals & one(register) != 0) {
             return self.err("unsupported: a variable in this register");
         }
         self.asm.reserved |= one(register) & registers.of_variables;
@@ -1331,21 +1360,107 @@ impl Tu {
         Ok(())
     }
 
+    /// What others have left beyond the bits of its type is anybody's guess.
     #[cold]
-    pub(crate) fn global_register(&mut self, register: u8, ty: Ty) -> Ex {
-        let (registers, mt) = (Registers::of(self.g.options.target), self.t(ty).mt);
-        let v = if self.asm.reserved & one(register) != 0 {
-            self.variable_in(registers, register, mt)
+    pub(crate) fn read_global_register(&mut self, e: Ex) -> Ex {
+        let (registers, mt) = (Registers::of(self.g.options.target), self.t(e.ty).mt);
+        let (register, held) = (e.n as u8, mt.max(I64));
+        let v = if registers.of_globals & one(register) != 0 {
+            self.f.flags |= FN_ASM | FN_NO_TIER;
+            self.variable_in(registers, register, held)
         } else {
-            let v = self.temp(mt);
+            let v = self.temp(held);
             self.read_register(register, v);
             v
         };
-        self.ir.vars[v].hint = PINNED + register;
-        Ex {
-            k: E_VAR,
-            ..rvx(v, ty)
+        let mut n = self.var_node(v);
+        if mt < I64 {
+            n = self.trunc(n);
         }
+        rvx(if mt < I32 { self.ext(mt, n) } else { n }, e.ty & !3)
+    }
+
+    #[cold]
+    pub(crate) fn write_global_register(&mut self, l: Ex, r: Ex) -> Res<Ex> {
+        let (registers, register) = (Registers::of(self.g.options.target), l.n as u8);
+        if l.k != E_REG {
+            return self.err("lvalue required");
+        } else if register == registers.frame_pointer {
+            return self.err("unsupported: an assignment to the frame pointer");
+        }
+        let (value, ty) = (self.conv(r, l.ty)?, l.ty & !3);
+        if register == registers.stack_pointer {
+            self.f.flags |= FN_ALLOCA | FN_VLA | FN_KEEPS_FRAME;
+            let (first, again) = self.twice(value);
+            let address = self.resize(first, I64);
+            let fl = F_SIDE | 0x10;
+            let n = self.mk(SPRESTORE, VOID, fl, ABOVE_ARGUMENTS, address, 0, 0);
+            return Ok(rvx(self.comma(n, again), ty));
+        }
+        self.f.flags |= FN_ASM | FN_NO_TIER;
+        let v = self.variable_in(registers, register, self.nd(value).ty);
+        Ok(rvx(self.set_var(v, value), ty))
+    }
+
+    #[cold]
+    pub(crate) fn update_global_register(
+        &mut self,
+        l: Ex,
+        k: u8,
+        mut r: Ex,
+        post: bool,
+    ) -> Res<Ex> {
+        if l.k != E_REG {
+            return self.err("lvalue required");
+        } else if r.k == E_RV && self.nd(r.n).fl & F_SIDE != 0 {
+            r.n = self.stash(r.n);
+        }
+        let mut old = self.read_global_register(l);
+        if post {
+            old.n = self.stash(old.n);
+        }
+        let new = self.binop(k, old, r)?;
+        let new = self.write_global_register(l, new)?;
+        if !post {
+            return Ok(new);
+        }
+        self.eval(new.n);
+        Ok(old)
+    }
+
+    /// The program has not asked for this call.
+    #[cold]
+    pub(crate) fn call_keeping_global_registers(
+        &mut self,
+        name: &str,
+        ty: u8,
+        args: &[u32],
+    ) -> u32 {
+        let registers = Registers::of(self.g.options.target);
+        let (mut ahead, mut behind, mut values) = (Vec::new(), Vec::new(), Vec::new());
+        for &it in args {
+            let (first, again) = self.twice(it);
+            ahead.push(first);
+            values.push(again);
+        }
+        let at_risk = self.asm.reserved & !registers.saved;
+        for register in (0..Set::BITS as u8).filter(|&it| at_risk & one(it) != 0) {
+            let mt = if register < VECTOR0 { I64 } else { F64 };
+            let (global, copy) = (self.variable_in(registers, register, mt), self.temp(mt));
+            let [held, kept] = [global, copy].map(|it| self.var_node(it));
+            ahead.push(self.set_var(copy, held));
+            behind.push(self.set_var(global, kept));
+        }
+        let call = self.call_by_name(name, ty, &values);
+        if behind.is_empty() || ty == VOID {
+            ahead.push(call);
+        } else {
+            let (first, again) = self.twice(call);
+            ahead.push(first);
+            behind.push(again);
+        }
+        let all = ahead.into_iter().chain(behind);
+        all.reduce(|a, b| self.comma(a, b)).unwrap_or(call)
     }
 
     #[cold]
@@ -1392,9 +1507,27 @@ impl Tu {
             let letter = |it| matches!(it, b'e' | b'i' | b'n' | b's' | b'I'..=b'O' | b'Z');
             matches!(*it, [b'"', it, b'"', ..] if letter(it))
         };
+        // A call may destroy what it leaves there for the next statement.
+        let names_vector_register = |it: &[u8]| match self.g.options.target.arch {
+            Arch::X64 => (it.array_windows())
+                .any(|it| matches!(it, [b'%', b'x'..=b'z', b'm', b'm', b'0'..=b'9'])),
+            Arch::Arm64 => it.array_windows().any(|it| {
+                matches!(
+                    it,
+                    [b' ' | b'\t' | b',' | b'{', b'v', b'0'..=b'9', b'.', _, _]
+                ) || matches!(
+                    it,
+                    [b' ' | b'\t' | b',' | b'{', b'v', b'1'..=b'3', _, b'.', _]
+                )
+            }),
+        };
         let mut pairs = tokens.array_windows();
-        let mut has_any =
-            pairs.any(|&[a, b]| a.k() == STR && b.k() == LP && is_constraint(self.spell(a)));
+        let mut has_any = names_vector_register(text)
+            || pairs.any(|&[a, b]| {
+                a.k() == STR
+                    && ((b.k() == LP && is_constraint(self.spell(a)))
+                        || names_vector_register(self.spell(a)))
+            });
         while !has_any && let Some(at) = bun_highway::index_of_char(text, b'"') {
             (has_any, text) = (is_constraint(&text[at..]), &text[at + 1..]);
         }
@@ -1417,12 +1550,20 @@ impl Tu {
         let is_in = |dirs: &[Vec<u8>], path: &[u8]| dirs.iter().any(|it| path.starts_with(it));
         let mentions_any = |mut text: &[u8]| {
             const START: &[u8] = b"__builtin_";
-            let ends: [&[u8]; 4] = [
+            let ends: [&[u8]; 7] = [
+                b"aarch64_",
+                b"arm_",
                 b"constant_p",
                 b"frame_address",
+                b"ia32_",
                 b"return_address",
                 b"unwind_init",
             ];
+            let of_microsoft: [&[u8]; 2] = [b"ReturnAddress", b"StatusReg"];
+            let mentions = |it: &&[u8]| bun_highway::memmem(text, it).is_some();
+            if g.options.target.follows_microsoft() && of_microsoft.iter().any(mentions) {
+                return true;
+            }
             while let Some(at) = bun_highway::memmem(text, START) {
                 text = &text[at + START.len()..];
                 if ends.iter().any(|it| text.starts_with(it)) {
@@ -1435,6 +1576,7 @@ impl Tu {
             || unseen.iter().any(|it| {
                 (is_in(&g.options.include_dirs, &it.path)
                     || !is_in(&g.options.system_include_dirs, &it.path))
+                    && !it.path.starts_with(crate::pp::OWN_HEADERS)
                     && mentions_any(it.text(&g.text))
             });
         g.may_need_constants

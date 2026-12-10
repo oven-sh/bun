@@ -139,6 +139,7 @@ pub(crate) enum Holds {
     Constants,
     ConstantAddresses,
     PartOfSet,
+    Code,
 }
 
 /// How what has been written depends on the place of an area.
@@ -247,6 +248,7 @@ pub(crate) struct Link {
     pub(crate) host: Box<dyn Host>,
     pub(crate) has_read_stream: AtomicBool,
     pub(crate) target: Target,
+    pub(crate) spares_red_zone: bool,
     memory: Option<Box<dyn Memory>>,
     pub(crate) base: u64,
     pub(crate) top: [u32; AREAS.len()],
@@ -642,6 +644,11 @@ impl Link {
         let at = address - self.base;
         self.end_of(area_of(at as u32)) as i64 - at as i64
     }
+    /// The first place from `at` on whose address is a multiple.
+    pub(crate) fn align_code(&mut self, at: u32, align: u32) -> u32 {
+        self.alignments[CODE] = self.alignments[CODE].max(align);
+        (align_up(self.base + at as u64, align as u64) - self.base) as u32
+    }
     pub(crate) fn end_function(&mut self, end: usize) {
         self.bump(CODE, end as u64 - self.top[CODE] as u64, 1);
     }
@@ -861,6 +868,11 @@ impl Link {
     pub(crate) fn place(&mut self, g: u32, size: u64, align: u64, depth: u32, holds: Holds) {
         let area = match holds {
             Holds::PartOfSet => ASIDE,
+            Holds::Code => {
+                let piece = &mut self.pieces[CODE];
+                piece.bytes.truncate((self.top[CODE] - piece.at) as usize);
+                CODE
+            }
             _ if depth != 0 => NESTED,
             _ if self.runs_here() => [DATA, BSS][(size >= 4096) as usize],
             Holds::Zeros => BSS,

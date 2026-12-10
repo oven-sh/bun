@@ -492,7 +492,7 @@ impl Link {
             self.add_to_set(set, at, section.size as u32, align as u32);
         }
         let list = match purpose {
-            Purpose::Other | Purpose::OfSet(_) => None,
+            Purpose::Other | Purpose::OfCode | Purpose::OfSet(_) => None,
             Purpose::OfConstructors(priority) => Some((priority, 0)),
             Purpose::OfDestructors(priority) => Some((priority, 1)),
             Purpose::OfCallbacksForThreads(order) => Some((order, 2)),

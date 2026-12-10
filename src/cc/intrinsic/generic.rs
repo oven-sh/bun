@@ -206,7 +206,7 @@ impl Tu {
 
     pub(crate) fn value_named(s: &Sym) -> Ex {
         Ex {
-            k: [E_RV, E_MEM, E_VAR, E_COND, E_PAIR][(s.val >> 32 & 7) as usize],
+            k: [E_RV, E_MEM, E_VAR, E_COND, E_PAIR, E_REG][(s.val >> 32 & 7) as usize],
             aux: s.val as u32,
             fl: (s.val >> 40) as u8,
             ..rvx(s.v, s.ty)

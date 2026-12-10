@@ -30,6 +30,7 @@ const TEMPS: u64 = 0x3fff_00ff_0000_ffff;
 const NOT_FOR_ARGUMENTS: u64 = 0xffff_0000_0000_fe00;
 /// That leaves x8 to x12 and v26 to v29 to expressions.
 static REGISTERS: Registers = Registers {
+    temps: [TEMPS & GPRS, TEMPS & !GPRS],
     between_calls: [0xe0ff, 0x03ff_00ff << 32],
     of_no_argument: [0xe000, 0x03ff << 48],
     saved: [0x1ff8_0000, 0xff << 40],
@@ -244,6 +245,10 @@ struct Gen<'a> {
     free: u64,
     pool: u64,
     saved: u64,
+    /// They keep what the function has put there, even if they are saved.
+    of_globals: u64,
+    /// The compiler would destroy them, so only a call gets there.
+    hides_values: bool,
     side: Side,
     framed: bool,
     moves_sp: bool,
@@ -286,6 +291,8 @@ impl Generator {
             free: 0,
             pool: 0,
             saved: 0,
+            of_globals: 0,
+            hides_values: f.flags & FN_HIDES_VALUES != 0,
             side: Side::AboveFramePointer,
             framed: false,
             moves_sp: f.out != 0 || f.flags & (FN_ALLOCA | FN_ASM) != 0,
@@ -928,7 +935,7 @@ impl<'a> Gen<'a> {
     }
     /// Where a value lies of which a part may be read in place of the whole.
     fn in_memory(&mut self, x: &Node, mt: u8) -> Option<Mem> {
-        if x.op == LOAD && x.c != ORDERED {
+        if x.op == LOAD && x.fl & F_VOL == 0 {
             let m = self.addr_once(x.a, mt);
             self.release_address(m);
             return Some(m);
@@ -1411,7 +1418,8 @@ impl<'a> Gen<'a> {
             ASM if d.x == HAS_CODE => self.assembly(n),
             SPRESTORE => {
                 let r = self.val(d.a, NONE);
-                self.add_imm(I64, SP, r, 0);
+                let room = (d.x == ABOVE_ARGUMENTS) as i64 * self.out as i64;
+                self.add_imm(I64, SP, r, -room);
                 self.release(r);
             }
             _ => {
@@ -1423,10 +1431,8 @@ impl<'a> Gen<'a> {
     #[cold]
     fn assembly(&mut self, n: u32) {
         let d = self.n(n);
-        while !self
-            .here()
-            .is_multiple_of(self.link.code_of_statement(d.a).1)
-        {
+        let (here, align) = (self.here(), self.link.code_of_statement(d.a).1);
+        for _ in (here..self.link.align_code(here, align)).step_by(4) {
             self.ins(NO_OPERATION);
         }
         self.link.statements_placed.push([n, self.here()]);
@@ -1758,6 +1764,11 @@ impl<'a> Gen<'a> {
             FRAMEADDR if d.x == ESTABLISHER_FRAME => {
                 let r = self.dst(I64, hint);
                 self.add_imm(I64, r, FP, 16 + self.bytes_of_home as i64);
+                r
+            }
+            SPSAVE if d.x == ABOVE_ARGUMENTS => {
+                let r = self.dst(I64, hint);
+                self.add_imm(I64, r, SP, self.out as i64);
                 r
             }
             SPSAVE | FRAMEADDR => {
@@ -2296,15 +2307,18 @@ impl<'a> Gen<'a> {
         self.save_or_restore_at(loads, FP, at);
     }
     fn save_or_restore_at(&mut self, loads: u32, base: u8, mut at: i32) {
+        let stay = if loads != 0 { self.of_globals } else { 0 };
         for (class, pair, mt) in [(GPRS, STP_X, I64), (!GPRS, STP_D, F64)] {
             let mut left = self.saved & class;
             while left != 0 {
                 let first = left.trailing_zeros() as u8;
                 left &= left - 1;
-                if left == 0 {
-                    self.access(STORES[mt as usize] | loads, 3, first, mem(base, at));
+                if left == 0 || (bit(first) | left.isolate_lowest_one()) & stay != 0 {
+                    if bit(first) & stay == 0 {
+                        self.access(STORES[mt as usize] | loads, 3, first, mem(base, at));
+                    }
                     at += 8;
-                    break;
+                    continue;
                 }
                 self.pair(
                     pair | loads,
@@ -2492,6 +2506,9 @@ impl<'a> Gen<'a> {
         }
         self.rr(SUB_IMM | SETS_FLAGS | (amount & 0xfff) << 10, X17, X17);
         self.store(I32, m, X17);
+        if id != 0 && self.hides_values {
+            return;
+        }
         let at = self.forward(B_COND | MI as u32);
         self.s.cold.push([at, id]);
     }
@@ -2508,6 +2525,7 @@ impl<'a> Gen<'a> {
         let mut order = take(&mut self.s.order);
         self.saved = self.variables(f).allocate(&REGISTERS, &mut order);
         self.s.order = order;
+        self.of_globals = self.scopes[f.scope0].own & !self.saved;
         if f.flags & FN_SAVE_ALL != 0 {
             self.saved = REGISTERS.saved[0] | REGISTERS.saved[1];
         }
@@ -2593,6 +2611,8 @@ impl<'a> Gen<'a> {
             self.tries.push([begin, end, s.a, target]);
         }
         self.pair(STP_X | MOVES_BASE_FIRST, 3, FP, LR, mem(SP, -16));
+        self.add_imm(I64, SP, SP, -self.bytes_saved() as i64);
+        self.save_or_restore_at(0, SP, 0);
         self.mov(I64, FP, X0 + 1);
         let (argument, sp) = (
             self.vars[handler.argument],
@@ -2708,7 +2728,8 @@ impl<'a> Gen<'a> {
                     self.free = self.pool;
                     if s.x == ENDS_HANDLER {
                         self.load(I64, X16, mem(FP, self.vars[s.b].off));
-                        self.add_imm(I64, SP, X16, 0);
+                        self.save_or_restore_at(LOADS_IT, X16, 0);
+                        self.add_imm(I64, SP, X16, self.bytes_saved() as i64);
                         self.pair(LDP_X_AND_MOVE_BASE, 3, FP, LR, mem(SP, 16));
                         self.ins(RET_LR);
                         self.live = false;

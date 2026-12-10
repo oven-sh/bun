@@ -164,7 +164,8 @@ __forceinline void __faststorefence(void) { __sync_synchronize(); }
         while (__count--)                                                              \
             *(T volatile*)__to++ = __v;                                                \
     }
-__bun_cc_strings(__b, unsigned char) __bun_cc_strings(w, unsigned short) __bun_cc_strings(d, unsigned long) __bun_cc_strings(q, unsigned long long)
+__forceinline void __int2c(void) { __asm__ volatile("int $0x2c"); }
+__bun_cc_strings(b, unsigned char) __bun_cc_strings(w, unsigned short) __bun_cc_strings(d, unsigned long) __bun_cc_strings(q, unsigned long long)
 #else
 __bun_cc_all_interlocked(_acq) __bun_cc_all_interlocked(_rel) __bun_cc_all_interlocked(_nf)
     __bun_cc_pair(_acq) __bun_cc_pair(_rel) __bun_cc_pair(_nf)

@@ -1,4 +1,5 @@
 #pragma once
+#pragma intrinsic
 #ifndef __x86_64__
 #error "this header is for x64"
 #endif

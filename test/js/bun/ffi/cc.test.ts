@@ -1103,6 +1103,18 @@ describe("flags", () => {
     expect(call({ "f.c": source }, () => ({ flags }))).toBe(expected);
   });
 
+  it.skipIf(isWindows || isArm64).each([
+    ["-mno-red-zone", 1],
+    ["-mno-red-zone -mred-zone", 0],
+  ])("%s", (flags, expected) => {
+    const source = `
+      register char *sp __asm__("rsp");
+      static char *volatile seen;
+      __attribute__((noinline)) static int leaf(void) { volatile int a = 1; seen = (char *)&a; return a; }
+      int f(void) { leaf(); return seen < sp - 16; }`;
+    expect(call({ "f.c": source }, () => ({ flags }))).toBe(expected);
+  });
+
   it("name directories and files", () => {
     const files = {
       "f.c": `#include <a.h>\n#include <b.h>\n#include <c.h>\n#include <stdbool.h>\nint f(void) { return A + B + C + D + true; }`,
@@ -1506,6 +1518,33 @@ describe.skipIf(!compiler || !archiver)("what another compiler has made", () => 
           dlopen("./calls-back.so", RTLD_NOW);
           return result;
         }${Buffer.alloc(1 << 20, "\n")}`,
+      "passes.c": `
+        #ifdef __x86_64__
+        #define WIDE __attribute__((target("avx2")))
+        #define RUNS __builtin_cpu_supports("avx2")
+        typedef float wide __attribute__((vector_size(32)));
+        #ifdef __APPLE__
+        struct empty { long : 64; long : 64; long : 64; };
+        #else
+        struct empty { long : 17; };
+        #endif
+        #else
+        #define WIDE
+        #define RUNS 1
+        typedef __int128 wide __attribute__((vector_size(16)));
+        struct empty {};
+        #endif
+        WIDE int take(wide, int);
+        WIDE wide give(int);
+        int last(int, int, int, int, int, int, struct empty, int);
+        #ifdef MADE
+        WIDE int take(wide a, int b) { return a[0] + b; }
+        WIDE wide give(int a) { return (wide){ a }; }
+        int last(int a, int b, int c, int d, int e, int f, struct empty g, int h) { return h; }
+        #else
+        WIDE static int both(void) { return take((wide){ 1 }, 2) * 10 + give(4)[0]; }
+        int f(void) { static struct empty e; return (RUNS ? both() : 34) * 10 + last(0, 0, 0, 0, 0, 0, e, 5); }
+        #endif`,
       "damaged.a": "!<arch>\n/               0",
       "helpers.c": `
         volatile unsigned __int128 x = (unsigned __int128)6 << 100, y = (unsigned __int128)1 << 100;
@@ -1532,6 +1571,7 @@ describe.skipIf(!compiler || !archiver)("what another compiler has made", () => 
     await Promise.all([
       ...["a", "b", "unused", "names"].map(name => run(compiler!, "-O1", "-w", "-c", name + ".c", "-o", name + ".o")),
       run(compiler!, "-O1", "-fstack-protector-all", "-c", "helpers.c", "-o", "helpers.o"),
+      run(compiler!, "-O1", "-w", "-DMADE", isArm64 ? "-w" : "-mavx2", "-c", "passes.c", "-o", "passes.o"),
       ...["statics", "throws"].map(name => ofCpp && run(ofCpp, "-O1", "-c", name + ".cpp", "-o", name + ".o")),
     ]);
     await run(archiver!, "rcs", "libsome.a", "a.o", "b.o", "unused.o", "names.o");
@@ -1576,6 +1616,12 @@ describe.skipIf(!compiler || !archiver)("what another compiler has made", () => 
       symbols: { [name]: { args: ["int"], returns: "int" } },
     });
     expect(symbols[name](0)).toBe(expected);
+    close();
+  });
+
+  it.skipIf(isWindows)("takes its arguments where they are put", () => {
+    const { symbols, close } = link(["passes.c", "passes.o"]);
+    expect(symbols.f()).toBe(345);
     close();
   });
 

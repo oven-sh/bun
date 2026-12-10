@@ -181,15 +181,15 @@ impl Tu {
             &self.g.templates[self.g.bodies[body].templates[tier] as usize - 1],
         )))
     }
+    /// Of the result and the parameters.
+    pub(crate) fn types_in_function(&self, function: Ty) -> impl Iterator<Item = Ty> {
+        let f = self.t(function);
+        let parameters = self.params.slice(f.first, f.first + f.n);
+        core::iter::once(f.base).chain(parameters.iter().map(|p| p.ty))
+    }
     /// A declaration may disagree with the definition, above all in another translation unit.
     fn shape_of(&self, function: Ty) -> impl Iterator<Item = (u8, bool, i64)> {
-        let f = self.t(function);
-        let types = core::iter::once(f.base).chain(
-            self.params
-                .slice(f.first, f.first + f.n)
-                .iter()
-                .map(|p| p.ty),
-        );
+        let types = self.types_in_function(function);
         types.map(|ty| (self.t(ty).mt, self.is_wide(ty), self.t(ty).size))
     }
     pub(crate) fn fits(&self, t: &Template, function: Ty) -> bool {
@@ -307,6 +307,7 @@ impl Tu {
         let flags = first.map_or(0, |it| it.f.flags);
         let template = self.template_of(body)?.filter(|t| {
             (t.f.flags | flags) & (FN_NEEDS_CONSTANTS | FN_FRAME | FN_SAVE_ALL) != 0
+                || (t.f.flags & FN_HIDES_VALUES != 0 && fl & SF_ALWAYS_INLINE != 0)
                 || (t.size <= limit
                     && t.f.flags & unwelcome == 0
                     && (t.bytes_of_variables <= MOST_BYTES || fl & SF_ALWAYS_INLINE != 0))
@@ -391,6 +392,8 @@ impl Tu {
                     && (matches!(d.op, CONST | FCONST | LADDR | GADDR)
                         || (uses & !BESIDE_READ == ONCE
                             && (uses == ONCE || d.fl & F_SIDE == 0)
+                            // Other variables count on the calls of their own function only.
+                            && (d.fl & F_CALL == 0 || t.f.var1 - 1 == t.f.nparams)
                             && i < 16)
                         || (d.ty > F80 && self.bytes_of_constant(n).is_some()))
                 {
@@ -486,7 +489,9 @@ impl Tu {
             | FN_ADDS_TO_SET
             | FN_FRAME
             | FN_SAVE_ALL
-            | FN_KEEPS_FRAME;
+            | FN_KEEPS_FRAME
+            | FN_VLA
+            | FN_HIDES_VALUES;
         self.f.flags |= t.f.flags & PASSED_ON | FN_INLINED;
         self.f.folds = self.f.folds.wrapping_add(1);
         self.subst.truncate(map);

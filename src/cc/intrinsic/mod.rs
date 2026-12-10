@@ -326,21 +326,59 @@ impl Tu {
         })
     }
 
-    /// The name has been read, and the parenthesis comes next.
-    pub(crate) fn intrinsic(&mut self, id: u32) -> Res<Option<Ex>> {
+    fn find_intrinsic(&mut self, id: u32) -> Res<Option<(Ty, Kind)>> {
         let features = self.f.features | self.g.features_of_machine;
         let known = &self.intrinsics.known;
         let at = known.partition_point(|it| (it.0, it.1) < (id, features));
-        let (ty, kind) = match known.get(at) {
-            Some(it) if (it.0, it.1) == (id, features) => (it.2, it.3),
-            _ => {
-                let Some(made) = self.make_intrinsic(id, features) else {
-                    return Ok(None);
-                };
-                let (ty, kind) = self.read_intrinsic(made)?;
-                self.intrinsics.known.insert(at, (id, features, ty, kind));
-                (ty, kind)
+        if let Some(it) = known.get(at).filter(|it| (it.0, it.1) == (id, features)) {
+            return Ok(Some((it.2, it.3)));
+        }
+        let Some(made) = self.make_intrinsic(id, features) else {
+            return Ok(None);
+        };
+        let (ty, kind) = self.read_intrinsic(made)?;
+        self.intrinsics.known.insert(at, (id, features, ty, kind));
+        Ok(Some((ty, kind)))
+    }
+
+    pub(crate) fn type_of_intrinsic(&mut self, id: u32) -> Res<Option<Ty>> {
+        let found = self.find_intrinsic(id)?;
+        Ok(found
+            .filter(|it| !matches!(it.1, Kind::List(_)))
+            .map(|it| it.0))
+    }
+
+    /// Or `#pragma function`, which takes it back. Without names it stands for what other compilers declare in that header.
+    pub(crate) fn pragma_intrinsic(&mut self, takes_back: bool) {
+        let path = &self.g.files[self.file as usize].path;
+        if path.starts_with(crate::pp::OWN_HEADERS) {
+            (self.declares_intrinsics, self.g.may_need_constants) = (true, true);
+        }
+        self.lex_d();
+        while let name = self.lex_d()
+            && name.k() == IDENT
+            && self.g.options.target.follows_microsoft()
+        {
+            let s = self.syms[self.lookup(name.v())];
+            if takes_back {
+                self.declared_builtins.remove(&name.v());
+            } else if s.kind == SY_GLOBAL
+                && s.body == 0
+                && (s.v == 0 || !self.g.link.defines(s.v))
+                && self.is_intrinsic(name.v())
+            {
+                self.declared_builtins.entry(name.v()).or_insert(0);
             }
+            if self.lex_d().k() != lex::COMMA {
+                break;
+            }
+        }
+    }
+
+    /// The name has been read, and the parenthesis comes next.
+    pub(crate) fn intrinsic(&mut self, id: u32) -> Res<Option<Ex>> {
+        let Some((ty, kind)) = self.find_intrinsic(id)? else {
+            return Ok(None);
         };
         match kind {
             Kind::Instruction(pattern, first, moved) => {

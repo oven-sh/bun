@@ -21,13 +21,32 @@ fn takes_liberties(text: &[u8], tells_of_registers: bool, arch: Arch) -> bool {
 }
 
 impl Tu {
-    pub(super) fn may_move_stack(&self, it: &Parsed) -> bool {
+    /// What follows for the function from the registers that it names.
+    pub(super) fn flags_for_registers(&self, it: &Parsed) -> u32 {
         let (target, is_letter) = (self.g.options.target, u8::is_ascii_alphanumeric);
         let registers = Registers::of(target);
-        let words = it.text.chunk_by(|a, b| is_letter(a) == is_letter(b));
-        let named = words.filter_map(|it| register_named(it, target.arch));
-        let all = named.fold(it.clobbered, |all, it| all | one(it));
-        all & (one(registers.frame_pointer) | one(registers.stack_pointer)) != 0
+        let mut pieces: Vec<&[u8]> = vec![b";"];
+        pieces.extend(it.text.chunk_by(|a, b| is_letter(a) == is_letter(b)));
+        pieces.extend([&b";"[..]; 2]);
+        let (mut named, mut flags) = (0, 0);
+        for &[ahead, word, behind, next] in pieces.array_windows() {
+            let register = register_named(word, target.arch);
+            let is_operand = !it.is_basic && ahead.ends_with(b"%") && !ahead.ends_with(b"%%");
+            let Some(register) = register.filter(|_| word[0].is_ascii_alphabetic() && !is_operand)
+            else {
+                continue;
+            };
+            named |= one(register);
+            let follows = behind.iter().find(|&&c| !matches!(c, b' ' | b'\t'));
+            let is_set = match ahead.ends_with(b"%") {
+                true => !matches!(follows, Some(b',' | b')')),
+                false => ahead.trim_ascii().is_empty() && follows == Some(&b',') && next != word,
+            };
+            flags |= (is_set && register == registers.stack_pointer) as u32 * FN_VLA;
+        }
+        let of_stack = one(registers.frame_pointer) | one(registers.stack_pointer);
+        flags |= ((named | it.clobbered) & of_stack != 0) as u32 * FN_KEEPS_FRAME;
+        flags | ((named >> VECTOR0 != 0) as u32 * FN_HIDES_VALUES)
     }
 
     fn suits_the_optimizer(&self, text: &[u8], tells_of_registers: bool) -> bool {

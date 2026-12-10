@@ -193,6 +193,8 @@ pub(crate) struct Tu {
     pub(crate) statics_by_label: BTreeMap<u32, u32>,
     /// By name: what has been there ahead of the declaration.
     pub(crate) declared_builtins: BTreeMap<u32, u32>,
+    /// A header has been read in which other compilers do.
+    pub(crate) declares_intrinsics: bool,
     /// By the symbol of the external one.
     pub(crate) inline_definitions: BTreeMap<u32, u32>,
     /// What `cp` is at those of which one begins the arguments of a call with `musttail`.
@@ -230,6 +232,7 @@ impl Tu {
             meant_by_labels: BTreeSet::new(),
             statics_by_label: BTreeMap::new(),
             declared_builtins: BTreeMap::new(),
+            declares_intrinsics: false,
             g,
             p: 0,
             cp: 0,
@@ -579,12 +582,15 @@ impl Tu {
             self.cp -= 1;
             return Ok(got);
         }
-        if self.ctxs.is_empty() {
-            self.macro_at = self.place_of(got);
-        }
-        let at = self.toks.add(got.plus(DONE));
-        self.read_top(at, at, 0);
+        self.read_next(got);
         Ok(got)
+    }
+    pub(crate) fn read_next(&mut self, t: Tok) {
+        if self.ctxs.is_empty() {
+            self.macro_at = self.place_of(t);
+        }
+        let at = self.toks.add(t.plus(DONE));
+        self.read_top(at, at, 0);
     }
     #[inline(always)]
     pub(crate) fn eat(&mut self, k: u8) -> Res<bool> {

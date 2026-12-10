@@ -1,4 +1,5 @@
 #pragma once
+#pragma intrinsic
 #ifndef __aarch64__
 #error "this header is for ARM64"
 #endif

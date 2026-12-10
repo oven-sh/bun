@@ -55,7 +55,7 @@ pub(crate) const TF_TRANSPARENT: u8 = 64;
 /// Of a function, on another system.
 pub(crate) const TF_AS_ON_WINDOWS: u8 = 64;
 /// Of a vector: the machine has a register for it, of which the program has not been told.
-pub(crate) const TF_LACKS_AVX: u8 = 64;
+pub(crate) const TF_AS_FEATURES_ALLOW: u8 = 64;
 /// Of a vector: a scalar that is converted to it goes to every element.
 pub(crate) const TF_SPREADS: u8 = 128;
 
@@ -92,9 +92,11 @@ pub(crate) struct Member {
 
 /// Beside the unit, which covers other memory locations then.
 pub(crate) const HAS_NEIGHBOURS: u8 = 64;
+/// Beside the unit: if it is volatile, a whole object of its type is read and written.
+pub(crate) const FITS_ITS_TYPE: u8 = 128;
 /// It is a type, or else 16 more than the number of bytes.
 pub(crate) fn bytes_of_unit(unit: u8) -> usize {
-    match unit & !HAS_NEIGHBOURS {
+    match unit & !(HAS_NEIGHBOURS | FITS_ITS_TYPE) {
         mt @ ..16 => MT_SIZE[mt as usize] as usize,
         other => other as usize - 16,
     }

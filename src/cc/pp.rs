@@ -2079,6 +2079,9 @@ impl Tu {
                 _ if matches!(self.name(t.v()), b"fenv_access" | b"float_control") => {
                     self.pragma_for_features(false, &[self.name(t.v()), b" "].concat());
                 }
+                _ if matches!(self.name(t.v()), b"intrinsic" | b"function") => {
+                    self.pragma_intrinsic(self.name(t.v()) == b"function")
+                }
                 _ if self.name(t.v()) == b"weak" => {
                     let [name, equals, other] = [(); 3].map(|()| self.lex_d());
                     match [name.k(), equals.k(), other.k()] {

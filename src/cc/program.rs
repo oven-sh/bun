@@ -409,6 +409,8 @@ pub(crate) struct Global {
     /// For exceptions of floating point arithmetic.
     pub(crate) has_traps: bool,
     pub(crate) has_wide_vectors: bool,
+    assumed: Vec<(u32, Assumed)>,
+    has_assumed_wrongly: bool,
     /// A packed structure may have some.
     pub(crate) misplaces_vectors: bool,
     pub(crate) intrinsics: Option<crate::intrinsic::Index>,
@@ -683,6 +685,7 @@ impl Compiler {
                 return Err(format!("could not load the library \"{}\"", lossy(name)).into());
             }
         }
+        g.link.spares_red_zone = g.options.features & crate::features::NO_RED_ZONE != 0;
         if let Some((context, first_call, counter_ran_out, optimizes_meanwhile)) = ways {
             g.lazy = g.options.needs_optimizer_to_link
                 || (g.bytes_read > MOST_BYTES_COMPILED_AT_ONCE && g.options.asked_for.is_empty());
@@ -846,7 +849,36 @@ impl Compiler {
     }
 }
 
+/// Of a function, by code that has been generated ahead of its definition.
+pub(crate) enum Assumed {
+    Features(Features),
+    IsMissing,
+}
+
 impl Tu {
+    pub(crate) fn assume(&mut self, g: u32, what: Assumed) {
+        if !self.g.lazy && !self.g.link.sealed {
+            self.g.assumed.push((g, what));
+        }
+    }
+    fn check_what_has_been_assumed(&mut self) -> Res {
+        for (g, what) in core::mem::take(&mut self.g.assumed) {
+            self.g.has_assumed_wrongly = match what {
+                Assumed::Features(it) => (self.features_of_body(g))
+                    .is_some_and(|real| (real ^ it) & (features::AVX | features::AVX512F) != 0),
+                Assumed::IsMissing => self.g.link.defines(g),
+            };
+            if self.g.has_assumed_wrongly {
+                let l = &mut self.g.link;
+                l.fail(format!(
+                    "unsupported: \"{}\" is called ahead of its definition, which tells how",
+                    lossy(l.name(g))
+                ));
+                break;
+            }
+        }
+        self.check_linking()
+    }
     fn report<T>(&mut self, result: Res<T>) -> Result<T, Diagnostic> {
         result.map_err(|Failed| core::mem::take(&mut self.g.error))
     }
@@ -857,7 +889,8 @@ impl Tu {
                 // It was found by reading what has now been skipped.
                 error = former.clone();
             }
-            let is_missing = error.message.starts_with("undefined ")
+            let is_missing = g.has_assumed_wrongly
+                || error.message.starts_with("undefined ")
                 || error.message.ends_with(" has to be constant");
             error.remedy = match is_missing {
                 _ if g.link.has_read_stream.load(Relaxed) => None,
@@ -909,6 +942,7 @@ impl Tu {
         self.g.link.add_given_objects();
         self.g.link.place_common();
         self.choose_among_weak_definitions();
+        self.check_what_has_been_assumed()?;
         let may_enable_traps = self.is_mentioned_beside(b"fenv.h", b"feenableexcept");
         self.g.has_traps |= self.is_mentioned_beside(b"mmintrin.h", b"_MM_SET_EXCEPTION_MASK");
         if may_enable_traps

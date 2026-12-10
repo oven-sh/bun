@@ -123,6 +123,8 @@ pub(crate) const BEGINS_HANDLER: u8 = 3;
 pub(crate) const BOUNDS_TRY: u8 = 4;
 /// Of `FRAMEADDR`: what identifies the frame to Windows.
 pub(crate) const ESTABLISHER_FRAME: u8 = 1;
+/// The room for the arguments of calls does not count for the stack pointer.
+pub(crate) const ABOVE_ARGUMENTS: u8 = 1;
 /// Of `FRAMEADDR`: what Windows tells a handler.
 pub(crate) const FRAME_FOR_HANDLER: u8 = 2;
 // A return may have in `c` the call of which it hands on the result as it comes.
@@ -228,7 +230,7 @@ pub(crate) const FN_LOOPS: u32 = 32;
 pub(crate) const FN_SAVE_ALL: u32 = 64;
 pub(crate) const FN_INLINED: u32 = 128;
 pub(crate) const FN_NO_TIER: u32 = 256;
-pub(crate) const FN_VLA: u32 = 512;
+pub(crate) const FN_VLA: u32 = 512; // remembers where the stack has ended
 pub(crate) const FN_TOO_DEEP: u32 = 1024; // for the stack of what walks its trees
 pub(crate) const FN_TRY: u32 = 2048; // a handler may run in the middle of any statement
 pub(crate) const FN_ENTRY_POINT: u32 = 4096;
@@ -249,6 +251,7 @@ pub(crate) const FN_FLOATS: u32 = 1 << 27; // may compute with floating point nu
 pub(crate) const FN_MUST_LEAVE: u32 = 1 << 28; // by way of a call, as the program demands
 pub(crate) const FN_KEEPS_FRAME: u32 = 1 << 29; // until its callees have returned
 pub(crate) const FN_ASKS_WHAT_IS_KNOWN: u32 = 1 << 30;
+pub(crate) const FN_HIDES_VALUES: u32 = 1 << 31; // in registers, from one statement of assembly to the next
 pub(crate) const FN_STRICT: u32 = 1 << 19; // looks at the state of the unit for floating point numbers
 
 #[derive(Copy, Clone, Default)]

@@ -53,7 +53,7 @@ ALWAYS_INLINE bool putDirectOrThrow(JSC::JSGlobalObject* globalObject, JSC::JSOb
 void markAsUncloneable(JSC::VM&, JSC::JSObject&);
 void markAsUntransferable(JSC::VM&, JSC::JSObject&);
 
-// Whether a name is worth a place in the cache of identifiers.
+// Whether a name gets a place in the cache of identifiers. What it replaces can run the finalizer of an addon.
 enum class NameIs : uint8_t {
     Common,
     Rare,

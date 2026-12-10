@@ -116,7 +116,7 @@ extern "C" EncodedJSValue JSC__JSFinalObject__createWithRoomFor(JSGlobalObject* 
 extern "C" bool JSC__JSFinalObject__deleteProperty(JSFinalObject* object, JSGlobalObject* globalObject, const EncodedSlice& name)
 {
     auto scope = DECLARE_THROW_SCOPE(globalObject->vm());
-    JSCell::deleteProperty(object, globalObject, toIdentifier(globalObject->vm(), name, NameIs::Common));
+    JSCell::deleteProperty(object, globalObject, toIdentifier(globalObject->vm(), name, NameIs::Rare));
     return !scope.exception();
 }
 

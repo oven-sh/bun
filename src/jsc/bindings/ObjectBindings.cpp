@@ -366,14 +366,14 @@ extern "C" uint32_t JSC__JSArray__skipHoles(JSArray* array, uint32_t index, uint
     return end;
 }
 
-extern "C" bool JSC__JSObject__putDirectMayBeIndex(JSObject* object, JSGlobalObject* globalObject, const EncodedSlice& name, NameIs guess, EncodedJSValue value)
+extern "C" bool JSC__JSObject__putDirectMayBeIndex(JSObject* object, JSGlobalObject* globalObject, const EncodedSlice& name, EncodedJSValue value)
 {
     VM& vm = globalObject->vm();
     auto scope = DECLARE_THROW_SCOPE(vm);
     if (auto index = isLatin1(name) ? parseIndex(latin1(name)) : std::nullopt)
         object->putDirectIndex(globalObject, *index, JSValue::decode(value));
     else
-        object->putDirectMayBeIndex(globalObject, toIdentifier(vm, name, guess), JSValue::decode(value));
+        object->putDirectMayBeIndex(globalObject, toIdentifier(vm, name, NameIs::Rare), JSValue::decode(value));
     return !scope.exception();
 }
 
@@ -382,9 +382,10 @@ extern "C" bool JSC__JSObject__putDirectNamedBy(JSObject* object, JSGlobalObject
     auto scope = DECLARE_THROW_SCOPE(globalObject->vm());
     auto* impl = name->tryGetValueImpl();
     RefPtr latin1IfPossible = impl && !impl->is8Bit() && !impl->isAtom() ? AtomStringImpl::add(impl->span16()) : nullptr;
-    Identifier identifier = name->toIdentifier(globalObject);
+    // toIdentifier() lets go of the last string that it was asked about, which can run the finalizer of an addon.
+    auto atom = name->toAtomString(globalObject);
     RETURN_IF_EXCEPTION(scope, false);
-    object->putDirectMayBeIndex(globalObject, identifier, JSValue::decode(value));
+    object->putDirectMayBeIndex(globalObject, Identifier::fromString(globalObject->vm(), Ref { *atom.data }), JSValue::decode(value));
     return !scope.exception();
 }
 

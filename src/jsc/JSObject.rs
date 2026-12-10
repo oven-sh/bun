@@ -169,14 +169,6 @@ impl PropertyNameArray {
     }
 }
 
-/// Whether a name is worth a place in the cache of identifiers.
-#[repr(u8)]
-#[derive(Clone, Copy)]
-pub enum NameIs {
-    Common,
-    Rare,
-}
-
 #[repr(u8)]
 #[derive(Clone, Copy)]
 pub enum Enumerable {
@@ -310,7 +302,6 @@ unsafe extern "C" {
         object: JsLocal<'_, Fresh<'_, Fillable>>,
         heap: &JsHeap<'_>,
         name: &EncodedSlice<'_>,
-        guess: NameIs,
         value: JsLocal<'_>,
     ) -> bool;
     safe fn JSC__JSObject__putDirectNamedBy(
@@ -597,10 +588,9 @@ impl<'a> JsLocal<'a, Fresh<'_, Fillable>> {
         self,
         heap: &JsHeap<'a>,
         name: EncodedSlice<'_>,
-        guess: NameIs,
         value: JsLocal<'a>,
     ) -> JsResult<()> {
-        heap.false_is_throw(|| JSC__JSObject__putDirectMayBeIndex(self, heap, &name, guess, value))
+        heap.false_is_throw(|| JSC__JSObject__putDirectMayBeIndex(self, heap, &name, value))
     }
 
     /// As [`put`](Self::put). `name` is made an atom once, however many objects have it.

@@ -681,6 +681,19 @@ napi_value createExternalUTF16String(napi_env env, napi_callback_info info)
     return result;
 }
 
+// Its characters are there for as long as the environment is.
+napi_value createExternalStringWithoutFinalizer(napi_env env, napi_callback_info)
+{
+    constexpr size_t length = 4096;
+    auto* text = static_cast<char*>(malloc(length));
+    fillWithText(text, length, 0);
+    CALL(napi_add_env_cleanup_hook(env, [](void* text) { free(memset(const_cast<void*>(static_cast<volatile void*>(text)), 0, length)); }, text));
+    napi_value result;
+    bool copied = false;
+    CALL(node_api_create_external_string_latin1(env, text, length, nullptr, nullptr, &result, &copied));
+    return result;
+}
+
 napi_value createExternal(napi_env env, napi_callback_info)
 {
     Loan* loan = lend("an external value", new Aligned, sizeof(Aligned::bytes), releaseAligned);
@@ -833,6 +846,7 @@ NAPI_MODULE_INIT()
         { "createExternalArrayBuffer", createExternalArrayBuffer },
         { "createExternalLatin1String", createExternalLatin1String },
         { "createExternalUTF16String", createExternalUTF16String },
+        { "createExternalStringWithoutFinalizer", createExternalStringWithoutFinalizer },
         { "createExternal", createExternal },
         { "wrapObject", wrapObject },
         { "addFinalizer", addFinalizer },

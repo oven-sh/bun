@@ -636,6 +636,10 @@ impl WTFStringImplStruct {
     pub fn hash(&self) -> u32 {
         WTFStringImpl__hash(self)
     }
+    #[inline]
+    pub fn borrows_characters(&self) -> bool {
+        WTFStringImpl__borrowsCharacters(self)
+    }
 }
 
 unsafe extern "C" {
@@ -652,6 +656,7 @@ unsafe extern "C" {
     safe fn WTFStringImpl__isThreadShareable(this: &WTFStringImplStruct) -> bool;
     safe fn Bun__WTFStringImpl__ensureHash(this: &WTFStringImplStruct);
     safe fn WTFStringImpl__hash(this: &WTFStringImplStruct) -> u32;
+    safe fn WTFStringImpl__borrowsCharacters(this: &WTFStringImplStruct) -> bool;
 }
 
 // ──────────────────────────────────────────────────────────────────────────

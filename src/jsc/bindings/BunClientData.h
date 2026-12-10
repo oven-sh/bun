@@ -280,7 +280,7 @@ public:
     ALWAYS_INLINE bool isStoppingOrStopped(const JSC::VM& vm) const { return !scriptAllowed() || vm.executionForbidden(); }
     Bun::JSCTaskScheduler deferredWorkTimer;
 
-    // Of the external strings of addons that wait for their finalizers. The last of them can outlive this.
+    // Of their long external strings that are alive, which stay on this thread. The last of them can outlive this.
     const Box<HashCountedSet<const void*>> charactersOfAddons { Box<HashCountedSet<const void*>>::create() };
 
     // One slot per string of the executable's module-info string table,

@@ -1036,7 +1036,7 @@ impl WebWorker {
         let global = vm.global();
         let result: jsc::JsResult<(JSValue, BunString)> = (|| {
             let err = vm.log.to_js(global, format_args!("Error in worker"))?;
-            let str = err.to_bun_string(global)?;
+            let str = err.to_bun_string(global)?.thread_isolated_copy();
             Ok((err, str))
         })();
         let (err, str) = match result {

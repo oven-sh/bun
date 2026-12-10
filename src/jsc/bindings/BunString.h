@@ -54,6 +54,8 @@ private:
 // Pre-hashed and never atomized in place, so any number of threads may hold
 // the result and use it as a property key. Copies only atoms, symbols and substrings.
 Ref<WTF::StringImpl> makeThreadShareable(WTF::StringImpl&);
+// A message copies a shorter one. It is likely to become a name, which what is shared cannot do in place.
+constexpr size_t minBytesOfSharedString = 256;
 // Latin-1, or UTF-16 at any alignment. Null if there is no memory.
 RefPtr<WTF::StringImpl> tryCopyCharacters(std::span<const uint8_t>, bool is8Bit);
 

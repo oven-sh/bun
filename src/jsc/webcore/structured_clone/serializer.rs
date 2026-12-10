@@ -990,9 +990,8 @@ impl<'a> Output<'_, 'a> {
 
     #[inline(never)]
     fn copy_for_next_attachment(&mut self, string: &WTFStringImplStruct) -> Option<SharedString> {
-        let (strings, writer, attachments) =
-            (&mut *self.strings, &mut self.writer, &*self.attachments);
-        if writer.has_failed {
+        let (strings, attachments) = (&mut *self.strings, &*self.attachments);
+        if self.writer.has_failed {
             return None;
         }
         let copy = SharedString::try_copy(string)?;
@@ -1007,10 +1006,6 @@ impl<'a> Output<'_, 'a> {
             return at(place).cloned();
         }
         strings.copied.push((hash, next));
-        if !writer.can_take(copy.byte_length() as u64) {
-            return None;
-        }
-        writer.count_attached(copy.byte_length());
         Some(copy)
     }
 

@@ -1,6 +1,7 @@
 #include "BunProcess.h"
 #include "headers.h"
 #include "BunClientData.h"
+#include "BunString.h"
 #include "node_api.h"
 #include "root.h"
 #include "JavaScriptCore/ConstructData.h"
@@ -1468,18 +1469,14 @@ static napi_status createExternalString(napi_env env, Char* str, size_t length, 
         NAPI_RETURN_SUCCESS(env);
     }
 
-    const auto& charactersOfAddons = WebCore::clientData(env->vm())->charactersOfAddons;
-    if (finalize_callback)
-        charactersOfAddons->add(str);
-    Ref<WTF::ExternalStringImpl> impl = WTF::ExternalStringImpl::create({ reinterpret_cast<const ExternalChar*>(str), static_cast<unsigned int>(length) }, finalize_hint, [finalize_callback, env = Ref { *env }, charactersOfAddons](void* hint, void* str, unsigned) {
+    bool isLong = length * sizeof(Char) >= Bun::minBytesOfSharedString;
+    if (isLong)
+        env->charactersOfAddons->add(str);
+    Ref<WTF::ExternalStringImpl> impl = WTF::ExternalStringImpl::create({ reinterpret_cast<const ExternalChar*>(str), static_cast<unsigned int>(length) }, finalize_hint, [finalize_callback, env = Ref { *env }, isLong](void* hint, void* str, unsigned) {
         NAPI_LOG("external string finalizer");
-        if (finalize_callback)
-            charactersOfAddons->remove(str);
-        // A cache of the engine can have the last reference, and lets go of it in the middle of a call.
-        if (Bun__VmHandle__scriptAllowed(env->vmHandle()) && !env->inGC())
-            Bun__napi_enqueue_finalizer(env.ptr(), finalize_callback, str, hint);
-        else
-            env->doFinalizer(finalize_callback, str, hint);
+        if (isLong)
+            env->charactersOfAddons->remove(str);
+        env->doFinalizer(finalize_callback, str, hint);
     });
 
     JSString* out = JSC::jsString(JSC::getVM(globalObject), WTF::String(WTF::move(impl)));

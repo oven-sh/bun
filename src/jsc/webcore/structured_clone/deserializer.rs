@@ -16,7 +16,6 @@ use crate::error_instance::ErrorParts;
 use crate::js_array::ArrayStorage;
 use crate::js_array_buffer::ArrayBufferContents;
 use crate::js_final_object::{DictionaryNames, InlineSlots, Shape};
-use crate::js_object::NameIs;
 use crate::js_string::RacyText;
 use crate::webcore::DOMException;
 use crate::webcore_types::serializable;
@@ -615,7 +614,7 @@ impl<'h, 'a, 'i> Deserializer<'_, 'h, 'a, 'i> {
             }
             (Expects::Property(name), Some(child)) => {
                 let object = self.made(number).fillable().unwrap();
-                self.put_property(object, name, NameIs::Common, child)?;
+                self.put_property(object, name, child)?;
                 self.properties(number, Pending::NONE)
             }
             (Expects::Property(_), None) => unreachable!(),
@@ -912,7 +911,7 @@ impl<'h, 'a, 'i> Deserializer<'_, 'h, 'a, 'i> {
             };
             if pending.is_none() {
                 let object = self.made(number).fillable().unwrap();
-                self.put_property(object, name, NameIs::Common, value)?;
+                self.put_property(object, name, value)?;
             } else if self.has_stopped_waiting(number, pending, value)? {
                 pending = Pending::NONE;
             }
@@ -976,7 +975,7 @@ impl<'h, 'a, 'i> Deserializer<'_, 'h, 'a, 'i> {
             None if self.values.len() > MAX_PENDING_VALUES => self.create_early(number as usize),
             None => return Ok(false),
         };
-        self.put_pending_properties(object, pending, NameIs::Common)?;
+        self.put_pending_properties(object, pending)?;
         self.scratch.names.truncate(pending.names as usize);
         Ok(true)
     }
@@ -1036,7 +1035,7 @@ impl<'h, 'a, 'i> Deserializer<'_, 'h, 'a, 'i> {
             .pending_names(pending)
             .filter(|&name| !may_be_index(name));
         let object = self.heap.create_object_with_room_for(slots.count());
-        self.put_pending_properties(object.upcast(), pending, NameIs::Rare)?;
+        self.put_pending_properties(object.upcast(), pending)?;
         Ok((object, shape_with(object, count)))
     }
 
@@ -1070,12 +1069,11 @@ impl<'h, 'a, 'i> Deserializer<'_, 'h, 'a, 'i> {
         &mut self,
         object: JsLocal<'a, Fresh<'h, Fillable>>,
         pending: Pending,
-        guess: NameIs,
     ) -> Result<()> {
         let values = pending.values as usize..self.values.len();
         for (value, name) in values.zip(pending.names as usize..) {
             let value = self.values.get(value).unwrap();
-            self.put_property(object, self.scratch.names[name], guess, value)?;
+            self.put_property(object, self.scratch.names[name], value)?;
         }
         self.values.truncate(pending.values as usize);
         Ok(())
@@ -1086,14 +1084,13 @@ impl<'h, 'a, 'i> Deserializer<'_, 'h, 'a, 'i> {
         &mut self,
         object: JsLocal<'a, Fresh<'h, Fillable>>,
         name: u32,
-        guess: NameIs,
         value: JsLocal<'a>,
     ) -> Result<()> {
         self.heap.check_before_allocating()?;
         let text = self.text(name);
         if text.bytes.len() <= MAX_SHORT_NAME {
             let mut room = Aligned::new();
-            return Ok(object.put(self.heap, text.aligned_in(&mut room), guess, value)?);
+            return Ok(object.put(self.heap, text.aligned_in(&mut room), value)?);
         }
         let name = self.pooled_string(name)?;
         Ok(object.put_named_by(self.heap, name, value)?)
@@ -1161,7 +1158,7 @@ impl<'h, 'a, 'i> Deserializer<'_, 'h, 'a, 'i> {
         for name in self.names_of(shape) {
             let (object, mut room) = (object.upcast::<Fresh<'h, Fillable>>(), Aligned::new());
             let name = name?.aligned_in(&mut room);
-            object.put(self.heap, name, NameIs::Rare, JsLocal::UNDEFINED)?;
+            object.put(self.heap, name, JsLocal::UNDEFINED)?;
         }
         let inline = InlineSlots::of(object.as_seen()).range();
         if inline.len() + object.as_seen().out_of_line_slots().len() != shape.count as usize {

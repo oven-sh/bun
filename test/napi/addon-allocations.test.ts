@@ -146,7 +146,7 @@ describe.skipIf(isWindows || !compiler)("a native addon's allocations", () => {
       );
     }, 120_000);
 
-    test("a message does not keep an external string", async () => {
+    test.concurrent("a message does not keep an external string", async () => {
       const result = await run("messages.js", [], { ...env, ADDON: addon });
       expect(result).toEqual({ stdout: expect.any(String), stderr: "", exitCode: 0, signalCode: null });
       const report = JSON.parse(result.stdout.split("\n")[0]);
@@ -156,7 +156,7 @@ describe.skipIf(isWindows || !compiler)("a native addon's allocations", () => {
       expect(report.grownMiB).toBeLessThan(isASAN || isDebug ? 70 : 50);
     });
 
-    test.each(["workerData", "argv", "env", "message", "url", "error"])(
+    test.concurrent.each(["workerData", "argv", "env", "message", "url", "error", "cleanup"])(
       "another thread gets a copy of an external string: %s",
       async way => {
         const result = await run("threads.js", [way], { ...env, ADDON: addon });
@@ -167,12 +167,10 @@ describe.skipIf(isWindows || !compiler)("a native addon's allocations", () => {
       },
     );
 
-    test("the finalizer of an external string does not run in the middle of a call", async () => {
+    test.concurrent("reading a message does not run the finalizer of an external string", async () => {
       const result = await run("names.js", [], { ...env, ADDON: addon });
       expect(result).toEqual({ stdout: expect.any(String), stderr: "", exitCode: 0, signalCode: null });
-      const report = JSON.parse(result.stdout.split("\n")[0]);
-      expect(report.interrupted).toBe(0);
-      expect(report.blocksOnLoan).toBeLessThan(10);
+      expect(JSON.parse(result.stdout.split("\n")[0])).toEqual({ interrupted: 0, kept: 0 });
     });
 
     // AddressSanitizer sees the allocations of the engine if Malloc is set.

@@ -564,6 +564,11 @@ impl String {
         }
         debug_assert!(self.is_thread_shareable());
     }
+    /// An external string, whose owner gets the characters back.
+    #[inline]
+    pub fn borrows_characters(&self) -> bool {
+        self.tag == Tag::WTFStringImpl && self.as_wtf().borrows_characters()
+    }
     /// What [`thread_isolated_copy`] yields: no thread-affine state (not an
     /// atom, symbol or substring), so the value may be handed to one other
     /// thread. Non-WTF tags are inert and always qualify.

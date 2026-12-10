@@ -963,17 +963,16 @@ extern "C" [[ZIG_EXPORT(nothrow)]] void Bun__WTFStringImpl__ensureHash(WTF::Stri
     str->hash();
 }
 
+extern "C" bool WTFStringImpl__borrowsCharacters(const WTF::StringImpl& string) { return string.isExternal() && !string.isStatic(); }
+
 extern "C" uint32_t WTFStringImpl__hash(const WTF::StringImpl& string) { return string.hash(); }
 
 static std::span<const uint8_t> bytesOf(const WTF::StringImpl& string) { return string.is8Bit() ? asBytes(string.span8()) : asBytes(string.span16()); }
 
 extern "C" WTF::StringImpl* WTFStringImpl__shareInPlace(WTF::StringImpl& string, JSC::JSGlobalObject* globalObject)
 {
-    // A shorter one is likely to become a name, which what is shared cannot do in place.
-    constexpr size_t minBytesToShare = 256;
-    if (bytesOf(string).size() < minBytesToShare || !WTFStringImpl__isThreadIsolated(&string))
+    if (bytesOf(string).size() < Bun::minBytesOfSharedString || !WTFStringImpl__isThreadIsolated(&string))
         return nullptr;
-    // The finalizer of an addon runs on the thread of its environment.
     if (string.isExternal() && WebCore::clientData(globalObject->vm())->charactersOfAddons->contains(bytesOf(string).data()))
         return nullptr;
     return &Bun::makeThreadShareable(string).leakRef();

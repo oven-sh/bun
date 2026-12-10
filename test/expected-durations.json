@@ -51953,6 +51953,10 @@
     "default": 2500,
     "asan": 10000
   },
+  "aot/proof-checks-of-copied-loops.test.ts": {
+    "default": 2000,
+    "asan": 8000
+  },
   "aot/recursion-through-frames-of-many-sizes.test.ts": {
     "default": 3500,
     "asan": 14000

@@ -120,9 +120,12 @@ const cases: Record<string, () => unknown> = {
   },
 
   "one iterator gives each entry once"() {
-    const iterator = new URLSearchParams(Array.from({ length: STEPS }, (_, i) => ["k" + i, ""])).keys();
-    const keys = race(() => [...iterator]).flat();
-    assert.deepEqual([keys.length, new Set(keys).size], [STEPS, STEPS]);
+    const entries = Array.from({ length: STEPS * 5 }, (_, i): [string, string] => ["k" + i, "v"]);
+    for (const Collection of [URLSearchParams, Headers, Bun.CookieMap]) {
+      const iterator = new Collection(entries).keys();
+      const keys = race(() => [...iterator]).flat();
+      assert.deepEqual([keys.length, new Set(keys).size], [entries.length, entries.length]);
+    }
   },
 
   "FormData and cookies"() {
@@ -388,9 +391,10 @@ const cases: Record<string, () => unknown> = {
       refusedElsewhere(
         () => structuredClone(restricted),
         () => structuredClone({ restricted }),
-        () => Bun.deepEquals(restricted, make()),
         () => isDeepStrictEqual(make(), restricted),
       );
+      // The entries of a Map or a Set are not properties.
+      if (!("size" in restricted)) refusedElsewhere(() => Bun.deepEquals(restricted, make()));
       assert.deepEqual(structuredClone(restricted), make());
       assert.deepEqual(restricted, make());
       assert.equal(Bun.inspect(restricted), Bun.inspect(make()));

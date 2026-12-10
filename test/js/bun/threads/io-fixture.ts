@@ -162,7 +162,7 @@ const scenarios: Record<string, () => unknown> = {
 
   async "collects during spawnSync"() {
     using server = serve(() => (Bun.gc(true), new Response("7")));
-    const cmd = [process.execPath, "-e", `process.exit(await (await fetch("${server.url}")).json())`];
+    const cmd = [process.env.TEST_BUN!, "-e", `process.exit(await (await fetch("${server.url}")).json())`];
     return await Promise.all([
       onThread(() => Bun.spawnSync(cmd).exitCode),
       onThread(() => Bun.spawnSync(cmd, { stdio: ["ignore", "ignore", "ignore"] }).exitCode),
@@ -321,7 +321,7 @@ const scenarios: Record<string, () => unknown> = {
 
   "spawn and shell": () =>
     onThreads(async i => {
-      const child = Bun.spawn([process.execPath, "-p", `"${i}"`]);
+      const child = Bun.spawn([process.env.TEST_BUN!, "-p", `"${i}"`]);
       const results = [here(child.stdout.text()), here(child.exited), here(Bun.$`echo ${i} > f${i}; ls f${i}`.text())];
       return (await Promise.all(results)).join("");
     }),

@@ -3,6 +3,7 @@ import { describe, expect, test } from "bun:test";
 import { bunEnv, bunExe, tls as certs, isLinux, isWindows, tempDir } from "harness";
 import net from "node:net";
 import { join } from "node:path";
+import nodeTls from "node:tls";
 
 const skip = !fault.available() || isWindows;
 
@@ -192,12 +193,20 @@ describe.skipIf(skip)("Bun.serve under injected syscall faults", () => {
     expect(proc.exitCode).toBe(0);
   });
 
-  test("server.timeout() holds until the end of a response that the socket doesn't take from the cork buffer is out", async () => {
-    const { proc, port } = await spawnServer(/* js */ `
+  // Over https the bytes that no send takes are sealed records, which wait in the TLS layer and not in uWS.
+  test.each([
+    ["http", false],
+    ["https", true],
+  ] as const)(
+    "server.timeout() holds until the end of a response that no send takes from the cork buffer is out over %s",
+    async (protocol, secure) => {
+      const { proc, port } = await spawnServer(
+        /* js */ `
       const { socketFaultInjection: fault, sweepSocketTimers } = require("bun:internal-for-testing");
       const turn = () => new Promise(setImmediate);
       let requests = 0;
       const s = Bun.serve({ port: 0, hostname: "127.0.0.1", idleTimeout: 1,
+        tls: process.env.KEY ? { key: process.env.KEY, cert: process.env.CERT } : undefined,
         routes: {
           // One second ends at the first or the second sweep.
           "/sweep": async (req, server) => {
@@ -222,39 +231,45 @@ describe.skipIf(skip)("Bun.serve under injected syscall faults", () => {
         } });
       console.log(s.port);
       process.on("SIGTERM", () => { fault.clear(); s.stop(true); process.exit(0); });
-    `);
-    const socket = net.connect(port, "127.0.0.1");
-    try {
-      const request = "GET / HTTP/1.1\r\nHost: x\r\n\r\n";
-      let wire = "";
-      let isClosed = false;
-      let wake = Promise.withResolvers<void>();
-      socket.on("error", () => {});
-      socket.on("data", chunk => ((wire += chunk), wake.resolve()));
-      socket.on("close", () => ((isClosed = true), wake.resolve()));
-      // Resolves with the wire once it ends with the response, or once the server has closed the connection.
-      async function response() {
-        while (!wire.endsWith("\r\n\r\ntail") && !isClosed) {
-          wake = Promise.withResolvers<void>();
-          await wake.promise;
+    `,
+        secure ? { KEY: certs.key, CERT: certs.cert } : {},
+      );
+      const socket = secure
+        ? nodeTls.connect({ port, host: "127.0.0.1", ca: certs.cert })
+        : net.connect(port, "127.0.0.1");
+      try {
+        const request = "GET / HTTP/1.1\r\nHost: x\r\n\r\n";
+        let wire = "";
+        let isClosed = false;
+        let wake = Promise.withResolvers<void>();
+        socket.on("error", () => {});
+        socket.on("data", chunk => ((wire += chunk), wake.resolve()));
+        socket.on("close", () => ((isClosed = true), wake.resolve()));
+        // Resolves with the wire once it ends with the response, or once the server has closed the connection.
+        async function response() {
+          while (!wire.endsWith("\r\n\r\ntail") && !isClosed) {
+            wake = Promise.withResolvers<void>();
+            await wake.promise;
+          }
+          return wire;
         }
-        return wire;
+        socket.write(request);
+        expect(await response()).toEndWith("\r\n\r\ntail");
+        // The response is out, so the connection is under idleTimeout again.
+        wire = "";
+        const swept = await fetch(`${protocol}://127.0.0.1:${port}/sweep`, { tls: { ca: certs.cert } });
+        expect(await swept.text()).toBe("swept");
+        socket.write(request);
+        expect({ wire: await response(), isClosed }).toEqual({ wire: "", isClosed: true });
+      } finally {
+        socket.destroy();
+        proc.kill("SIGTERM");
+        await proc.exited;
       }
-      socket.write(request);
-      expect(await response()).toEndWith("\r\n\r\ntail");
-      // The response is out, so the connection is under idleTimeout again.
-      wire = "";
-      expect(await (await fetch(`http://127.0.0.1:${port}/sweep`)).text()).toBe("swept");
-      socket.write(request);
-      expect({ wire: await response(), isClosed }).toEqual({ wire: "", isClosed: true });
-    } finally {
-      socket.destroy();
-      proc.kill("SIGTERM");
-      await proc.exited;
-    }
-    expect(proc.signalCode).toBeNull();
-    expect(proc.exitCode).toBe(0);
-  });
+      expect(proc.signalCode).toBeNull();
+      expect(proc.exitCode).toBe(0);
+    },
+  );
 
   test("server.timeout() before server.upgrade() leaves the 101 and the first frame in one send", async () => {
     const { proc, port } = await spawnServer(/* js */ `

@@ -1028,7 +1028,7 @@ private:
         }
 
         /* The rest of a response that ended under backpressure can be out now. */
-        reinterpret_cast<HttpResponse<SSL> *>(s)->endTimeoutOverrideIfDrained();
+        reinterpret_cast<HttpResponse<SSL> *>(s)->endRaisedTimeoutIfDrained();
 
         /* Expect another writable event, or another request within the timeout */
         reinterpret_cast<HttpResponse<SSL> *>(s)->resetTimeout();

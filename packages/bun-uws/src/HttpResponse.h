@@ -61,21 +61,22 @@ public:
         Super::timeout(data->idleTimeout);
     }
 
-    /* server.timeout(): `seconds` replaces the server's idle timeout for the response in flight. */
+    /* server.timeout(). A value that lets the connection idle longer than the server's (0 is no limit) is for the response in flight: endRaisedTimeoutIfDrained() ends it. A lower value also bounds the wait for the next request. */
     void overrideTimeout(uint8_t seconds) {
         setTimeout(seconds);
-        getHttpResponseData()->idleTimeoutOverridden = true;
+        const uint8_t serverTimeout = HttpContext<SSL>::getSocketContextDataS((us_socket_t *) this)->idleTimeout;
+        getHttpResponseData()->idleTimeoutRaised = serverTimeout && (!seconds || seconds > serverTimeout);
     }
 
-    /* Ends a server.timeout() override once its response is complete and every byte of it is out. From there on the connection waits for its next request, which the server's idle timeout is for. */
-    void endTimeoutOverrideIfDrained() {
-        if (getHttpResponseData()->idleTimeoutOverridden) [[unlikely]] {
-            endTimeoutOverrideIfDrainedSlow();
+    /* Puts the server's idle timeout back once the response that server.timeout() raised it for is complete and every byte of it is out. The connection then waits for its next request no longer than the server allows. */
+    void endRaisedTimeoutIfDrained() {
+        if (getHttpResponseData()->idleTimeoutRaised) [[unlikely]] {
+            endRaisedTimeoutIfDrainedSlow();
         }
     }
 
-    /* Out of line, so that a response without an override only pays for the test above. */
-    NEVER_INLINE void endTimeoutOverrideIfDrainedSlow() {
+    /* A function of its own, so that a response without a raised timeout only pays for the test above. */
+    void endRaisedTimeoutIfDrainedSlow() {
         auto* data = getHttpResponseData();
         if (data->state & HttpResponseData<SSL>::HTTP_RESPONSE_PENDING) {
             return;
@@ -83,7 +84,7 @@ public:
         /* The end of the response can still be in the cork buffer. What the socket doesn't take of it blocks like any other write. */
         Super::sendCorked();
         if (Super::hasFullyDrained()) {
-            data->idleTimeoutOverridden = false;
+            data->idleTimeoutRaised = false;
             setTimeout(HttpContext<SSL>::getSocketContextDataS((us_socket_t *) this)->idleTimeout);
         }
     }
@@ -419,7 +420,7 @@ public:
             return;
         }
         data->idleTimeout = timeoutAfterStop(data->idleTimeout);
-        data->idleTimeoutOverridden = false;
+        data->idleTimeoutRaised = false;
         /* A TLS handshake keeps its own deadline, and onHandshake arms this one. */
         if (data->filteredOpen) {
             resetTimeout();
@@ -575,8 +576,8 @@ public:
 
         /* Or markDone() requests a replay. */
         responseData->parkedRequestBytes.clear();
-        /* Or it ends a server.timeout() override, which sends the 101 without the frames that an open handler corks behind it. */
-        responseData->idleTimeoutOverridden = false;
+        /* Or it ends a timeout that server.timeout() raised, which sends the 101 without the frames that an open handler corks behind it. */
+        responseData->idleTimeoutRaised = false;
         const bool readsPaused = responseData->readPauseReasons != 0;
 
         responseData->state |= HttpResponseData<SSL>::HTTP_END_CALLED;

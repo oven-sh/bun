@@ -408,7 +408,7 @@ build.onLoad({ filter: /./, namespace: "sheet" }, async args => {
 });
 ```
 
-`onLoad` runs once for each set of attributes that a file is imported with. A `type` that names the file's own loader does not count: a file imported both with and without one is a single module, and `onLoad` does not get that `type`. To keep the two apart, return a `namespace` from `onResolve`, as above. In the development server and with `--aot`, `onLoad` runs once for the file.
+`onLoad` runs once for each set of attributes that a file is imported with. A `type` that names the file's own loader does not count: a file imported both with and without one is a single module, and `onLoad` does not get that `type`. To keep the two apart, return a `namespace` from `onResolve`, as above. In the development server and with `--aot`, `onLoad` runs once for the file. If its imports have different attributes, `onLoad` can get those of any of them.
 
 ### resolve
 
@@ -422,7 +422,7 @@ build.onResolve({ filter: /^react$/ }, async ({ kind, importer, resolveDir }) =>
 });
 ```
 
-The options are the arguments of an `onResolve` callback, and `kind` is required. If your own filter matches `path`, pass `pluginData` so that the callback can tell the nested call apart. In a build that has both server and browser files, Bun resolves for the target of the calling callback. From an event listener, pass `importer` to resolve for the target of that file.
+The options are the arguments of an `onResolve` callback, and `kind` is required. If an `onResolve` callback returns no `namespace`, its path is a file, whichever `namespace` you pass. If your own filter matches `path`, pass `pluginData` so that the callback can tell the nested call apart. In a build that has both server and browser files, Bun resolves for the target of the calling callback. From an event listener, pass `importer` to resolve for the target of that file.
 
 ## Native plugins
 

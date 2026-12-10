@@ -1678,6 +1678,20 @@ describe("bundler", () => {
         expect(resolved).toEqual({ "entry.js": "other.js", "client.js": "browser.js" });
       });
 
+      test("a result without a namespace is a file", async () => {
+        using dir = tempDir("plugin-resolve-namespace", { "entry.js": "" });
+        const entry = join(String(dir), "entry.js");
+        let result: unknown;
+        const setup = (build: Bun.PluginBuilder) => {
+          build.onResolve({ filter: /./, namespace: "ns" }, () => ({ path: entry }));
+          build.onLoad({ filter: /./ }, async () => {
+            result = await build.resolve("name", { kind, namespace: "ns" });
+          });
+        };
+        await Bun.build({ entrypoints: [entry], plugins: [{ name: "ns", setup }] });
+        expect(result).toMatchObject({ path: entry, namespace: "file", errors: [] });
+      });
+
       test.each(["onResolve", "onLoad"] as const)("uses the target of the %s callback", async hook => {
         using dir = tempDir("plugin-resolve-target", {
           ...files,

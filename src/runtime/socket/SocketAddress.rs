@@ -28,11 +28,10 @@ pub(crate) struct SocketAddress {
     /// - `.Empty` is used for default ipv4 and ipv6 addresses (`127.0.0.1` and `::`, respectively).
     ///
     /// @internal
+    ///
+    /// Once there is a wrapper, only `"locked"` members use it.
     _presentation: JsCell<BunString>,
 }
-
-// SAFETY: once it has a wrapper, only `"locked"` members use `_presentation`.
-unsafe impl Sync for SocketAddress {}
 
 pub(crate) struct Options {
     pub(crate) family: AF,

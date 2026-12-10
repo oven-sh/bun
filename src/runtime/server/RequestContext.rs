@@ -520,6 +520,13 @@ impl<const SSL_ENABLED: bool, const MUX: bool> RequestContext<SSL_ENABLED, MUX> 
         resp.on_aborted(Self::on_close, self.as_ctx_ptr());
     }
 
+    #[inline]
+    pub(crate) fn take_cookies(&self) -> Option<CookieMapRef> {
+        let request = jsc::js_threads::enabled().then(|| self.request()).flatten();
+        let _locker = request.map(|it| it.head_lock.lock());
+        self.cookies.replace(None)
+    }
+
     pub(crate) fn set_cookies(&self, cookie_map: Option<&CookieMap>) {
         // `new_ref` takes a ref for storage. Replacing drops (and so unrefs)
         // the old one.
@@ -623,6 +630,12 @@ impl<const SSL_ENABLED: bool, const MUX: bool> RequestContext<SSL_ENABLED, MUX> 
     }
 
     fn render_missing_invalid_response(&self, value: JSValue) {
+        if let Some(server) = self.try_server()
+            && let global = server.global_this()
+            && let Err(error) = crate::webcore::body::refuse_if_of_another_thread(global, value)
+        {
+            return self.run_error_handler(global.take_exception(error));
+        }
         let inspect_error = self
             .try_server()
             .and_then(|server| print_invalid_response_error(server.global_this(), value));
@@ -649,7 +662,6 @@ impl<const SSL_ENABLED: bool, const MUX: bool> RequestContext<SSL_ENABLED, MUX> 
             return;
         }
 
-        let value = Response::adopt(global_this, value);
         if let Some((error, status)) = self.deferred_error.replace(None) {
             let sendable = Response::from_js(&value)
                 .is_some_and(|response| HTTPStatusText::is_sendable(response.status_code()));
@@ -1393,7 +1405,7 @@ impl<const SSL_ENABLED: bool, const MUX: bool> RequestContext<SSL_ENABLED, MUX> 
         }
 
         if let Some(request) = this.request() {
-            request.request_context.set(AnyRequestContext::NULL);
+            request.leave_context();
             this.request_weakref.set(request::WeakRef::EMPTY);
         }
         // if signal is not aborted, abort the signal
@@ -1475,13 +1487,13 @@ impl<const SSL_ENABLED: bool, const MUX: bool> RequestContext<SSL_ENABLED, MUX> 
         // The stream ref itself is errored and released by `end_request_streaming()` below.
         self.detach_request_body_producer();
 
-        // Releases the ref taken in `set_cookies` (via `CookieMapRef::drop`).
-        drop(self.cookies.replace(None));
-
         if let Some(request) = self.request() {
-            request.request_context.set(AnyRequestContext::NULL);
+            request.leave_context();
             self.request_weakref.set(request::WeakRef::EMPTY);
         }
+
+        // Releases the ref taken in `set_cookies` (via `CookieMapRef::drop`).
+        drop(self.cookies.replace(None));
 
         // if signal is not aborted, abort the signal
         if let Some(signal) = self.signal.take()
@@ -2450,7 +2462,6 @@ impl<const SSL_ENABLED: bool, const MUX: bool> RequestContext<SSL_ENABLED, MUX> 
             return;
         }
 
-        let response_value = Response::adopt(this.global_this(), response_value);
         if let Some(err_value) = response_value.to_error() {
             ctx.run_error_handler(err_value);
             return;
@@ -2504,7 +2515,6 @@ impl<const SSL_ENABLED: bool, const MUX: bool> RequestContext<SSL_ENABLED, MUX> 
                         ctx.render_missing_invalid_response(fulfilled_value);
                         return;
                     }
-                    let fulfilled_value = Response::adopt(this.global_this(), fulfilled_value);
                     let Some(response) = Response::from_js(&fulfilled_value) else {
                         ctx.render_missing_invalid_response(fulfilled_value);
                         return;
@@ -3368,7 +3378,6 @@ impl<const SSL_ENABLED: bool, const MUX: bool> RequestContext<SSL_ENABLED, MUX> 
                     return;
                 }
                 if !result.is_empty_or_undefined_or_null() {
-                    let result = Response::adopt(server.global_this(), result);
                     if let Some(err) = result.to_error() {
                         self.finish_running_error_handler(err, 500);
                         return;
@@ -3422,7 +3431,6 @@ impl<const SSL_ENABLED: bool, const MUX: bool> RequestContext<SSL_ENABLED, MUX> 
                 ); // TODO: properly propagate exception upwards
             }
             jsc::PromiseResult::Fulfilled(fulfilled_value) => {
-                let fulfilled_value = Response::adopt(server.global_this(), fulfilled_value);
                 let Some(response) = Response::from_js(&fulfilled_value) else {
                     ctx.finish_running_error_handler(value, status);
                     return;
@@ -3499,7 +3507,7 @@ impl<const SSL_ENABLED: bool, const MUX: bool> RequestContext<SSL_ENABLED, MUX> 
             self.do_write_status(status);
         }
 
-        if let Some(cookies) = self.cookies.replace(None) {
+        if let Some(cookies) = self.take_cookies() {
             let server = self.server();
             let global_this = server.global_this();
             let resp = self.resp.get().expect("infallible: resp bound");

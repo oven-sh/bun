@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { names } from "./bindings-fixture";
 
 for (const name of names) {
-  // Windows has no SIGUSR2, and TinyCC's setjmp does not work under ASAN.
+  // Windows has no SIGUSR2, and cc() cannot use Node-API there or under ASAN.
   const skip = (isWindows && name.includes("signal")) || ((isWindows || isASAN) && name.includes("Node-API"));
   test.concurrent.skipIf(skip)(name, async () => {
     using dir = tempDir("threads-bindings", {});

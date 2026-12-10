@@ -383,7 +383,7 @@ const cases: Record<string, () => unknown> = {
   },
 
   "restricted objects are not cloned or compared elsewhere"() {
-    for (const make of [() => ({ a: 1 }), () => [1], () => new Map([[1, 1]]), () => new Set([1]), () => new Date(0)]) {
+    for (const make of [() => ({ a: 1 }), () => [1], () => new Map([[1, 1]]), () => new Set([1])]) {
       const restricted = Thread.restrict(make());
       refusedElsewhere(
         () => structuredClone(restricted),

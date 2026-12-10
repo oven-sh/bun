@@ -307,6 +307,7 @@ unsafe extern "C" fn Bun__JSThreads__runThread(call_function: *const c_void) {
     while vm.script_allowed() && vm.close_what_js_thread_left_open() {
         run_event_loop(vm);
     }
+    vm.close_sqlite_databases_for_exit();
     vm.unhandled_error_counter.set(0);
     bun_core::Output::flush();
 }

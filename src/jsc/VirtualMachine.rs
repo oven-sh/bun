@@ -2109,7 +2109,7 @@ impl VirtualMachine {
     /// worker still running when the main thread exits without joining it owns
     /// live objects on another thread; its WAL is recovered on next open, as
     /// after any abrupt exit (and as in Node).
-    fn close_sqlite_databases_for_exit(&self) {
+    pub(crate) fn close_sqlite_databases_for_exit(&self) {
         bun_removable_features::call_removable!(
             Sqlite,
             ReturnDefault,

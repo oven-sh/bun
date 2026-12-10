@@ -101,6 +101,7 @@ unsafe extern "system" {
         system: &mut u64,
         user: &mut u64,
     ) -> i32;
+    fn K32QueryWorkingSetEx(process: Handle, page: &mut [usize; 2], size: u32) -> i32;
     fn K32GetProcessMemoryInfo(process: Handle, counters: &mut MemoryCounters, size: u32) -> i32;
 }
 
@@ -300,9 +301,16 @@ pub(crate) fn prefer_huge_pages(_start: usize, _size: usize) {}
 
 pub(crate) fn populate(_start: usize, _size: usize) {}
 
-/// Takes all of them to be.
-pub(crate) fn resident_units(_start: usize, count: usize, _unit: usize) -> u64 {
-    crate::bits::below(count)
+/// A bit for each of `count` units whose first page is resident. Only a hint.
+pub(crate) fn resident_units(start: usize, count: usize, unit: usize) -> u64 {
+    let _error = keep_last_error();
+    let is_resident = |index: &usize| {
+        let mut page = [start + index * unit, 0];
+        let size = size_of_val(&page) as u32;
+        // SAFETY: that is the size of `page`.
+        unsafe { K32QueryWorkingSetEx(CURRENT_PROCESS, &mut page, size) == 0 || page[1] & 1 != 0 }
+    };
+    (0..count).filter(is_resident).map(|index| 1 << index).sum()
 }
 
 pub(crate) unsafe fn absent_tail(_start: usize, _count: usize, _unit: usize) -> usize {

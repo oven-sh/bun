@@ -200,6 +200,16 @@ fn is_adopted_for_one_block(slab: Slab) -> bool {
     orphans::blocks_worth_adopting(slab) == 1
 }
 
+/// For the main shard of a thread that ends, and so never moves on.
+pub(crate) fn list_put_off(shard: &Shard) {
+    for page in shard.last_foreign.iter().filter_map(|it| it.take()) {
+        let list = page.published_list();
+        if list.is_of_orphans() {
+            did_free_remotely(page, shard.heap(), list);
+        }
+    }
+}
+
 /// Makes an orphan this thread's, so that the rest of its blocks are freed without atomic operations.
 #[inline]
 fn take_over(page: &'static Page, kind: Kind, heap: &'static Heap) -> Option<Interest> {

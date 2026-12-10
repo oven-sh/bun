@@ -71,6 +71,21 @@ unsafe extern "C" {
     pub(crate) safe fn _IO_list_resetlock();
 }
 
+/// It does where the executable exports `malloc`.
+#[cfg(target_env = "gnu")]
+pub(crate) fn does_c_library_allocate_here() -> bool {
+    // Inside glibc, these only call `malloc` and `free`.
+    unsafe extern "C" {
+        safe fn __sched_cpualloc(count: usize) -> *mut c_void;
+        fn __sched_cpufree(set: *mut c_void);
+    }
+    let set = __sched_cpualloc(1);
+    let is_here = crate::mi_is_in_heap_region(set);
+    // SAFETY: it was just allocated.
+    unsafe { __sched_cpufree(set) };
+    is_here
+}
+
 #[cfg(all(target_os = "linux", not(miri)))]
 unsafe extern "C" {
     /// Preloaded libraries wrap the name without the underscores.

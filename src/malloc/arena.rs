@@ -581,6 +581,9 @@ impl Arena {
     /// Commits slices that the caller took, and a few after them to save the next calls.
     #[cold]
     fn commit(&self, index: usize, count: usize) -> bool {
+        if count > 1 && !self.is_exclusive {
+            BUFFERS_GREW.set(true);
+        }
         let ahead = self.free_from(index + count, COMMIT_AHEAD);
         let ahead = ahead * usize::from(self.try_take(index + count, ahead));
         let is_done = (ahead != 0 && self.commit_exactly(index, count + ahead, false))
@@ -793,6 +796,8 @@ fn would_commit(size: usize, may_wait: bool) -> Option<bool> {
     })
 }
 
+/// Since `leaves_room_to_collect` last gave credit.
+static BUFFERS_GREW: AtomicBool = AtomicBool::new(false);
 /// How many slices the exclusive arenas have committed.
 static EXCLUSIVE_SLICES: AtomicUsize = AtomicUsize::new(0);
 
@@ -814,13 +819,17 @@ fn leaves_room_to_collect(size: usize, may_wait: bool) -> bool {
     if is_plenty {
         CREDIT.set(credit);
         OVERDRAWN.set(0);
+        BUFFERS_GREW.set(false);
         return true;
     }
     // This credit also spaces out the collections.
     let (reserve, credit) = (2 * credit, credit / 2);
-    let is_granted = would_commit(size + reserve + credit, may_wait) != Some(false)
+    // Buffers take the reserve anyway, and a program can catch their failure but rarely that of an object.
+    let is_granted = (BUFFERS_GREW.get()
+        || would_commit(size + reserve + credit, may_wait) != Some(false))
         && ON_LOW_MEMORY.get().is_some_and(|call| call());
     CREDIT.set(if is_granted { credit } else { 0 });
+    BUFFERS_GREW.fetch_and(!is_granted, Relaxed);
     // Elsewhere a purge gives no commit back.
     if cfg!(windows) && is_granted {
         OVERDRAWN.fetch_add((size + credit) / SLICE, Relaxed);
@@ -1051,9 +1060,9 @@ pub(crate) unsafe fn clear_before_purge(start: usize, count: usize, unit: usize)
 
 /// Zeroes the first `size` bytes of a new claim without making most of it resident. May return a new mapping instead.
 #[expect(unsafe_code)]
-pub(crate) fn zeroed(claim: Claim, size: usize, align: usize) -> Claim {
+pub(crate) fn zeroed(claim: Claim, size: usize, align: usize) -> Option<Claim> {
     let Some(arena) = containing(claim.span.start) else {
-        return claim;
+        return Some(claim);
     };
     let (index, slices) = (arena.index_of(claim.span.start), claim.span.slices);
     let nonzero_spans = || {
@@ -1068,15 +1077,26 @@ pub(crate) fn zeroed(claim: Claim, size: usize, align: usize) -> Claim {
     // A dirty slice may never have been touched. It may also be swapped out, so this does not show that it holds zeros.
     let absent = |it: Span| it.slices * usize::from(!is_resident(it.start + it.size() / 2));
     let spend = |filled: usize| filled.checked_sub(slices);
+    let is_mostly_absent = || nonzero_spans().map(absent).sum::<usize>() > slices / 2;
+    let undo_prepare = || {
+        let clean = |it: Part| bits::count(!arena.groups[it.group].dirty.get() & it.mask);
+        stats::COMMITTED.sub(parts(index, slices).map(clean).sum::<usize>() * SLICE);
+    };
+    let may_purge = !arena.is_pinned && Opt::PurgeDelay.get() >= 0;
+    let may_decommit = cfg!(windows) && may_purge && Opt::PurgeDecommits.is_on();
+    if may_decommit && size >= 16 << 20 && is_mostly_absent() {
+        undo_prepare();
+        parts(index, slices).for_each(|it| arena.purge_taken(it.group, it.mask));
+        return arena.prepare(index, slices);
+    }
     if os::PURGE_KEEPS_CONTENTS
-        && nonzero_spans().map(absent).sum::<usize>() > slices / 2
+        && is_mostly_absent()
         && FILLED_SLICES.try_update(Relaxed, Relaxed, spend).is_err()
         && let Some(mapped) = map(slices, align.max(SLICE))
     {
-        let clean = |it: Part| bits::count(!arena.groups[it.group].dirty.get() & it.mask);
-        stats::COMMITTED.sub(parts(index, slices).map(clean).sum::<usize>() * SLICE);
+        undo_prepare();
         arena.put_back(index, slices);
-        return mapped;
+        return Some(mapped);
     }
     for span in nonzero_spans() {
         let wanted = (claim.span.start + size).saturating_sub(span.start);
@@ -1085,16 +1105,15 @@ pub(crate) fn zeroed(claim: Claim, size: usize, align: usize) -> Claim {
             // A page that `clear` only read faults again when it is written, and that interrupts the other threads.
             let absent = os::absent_tail(span.start, span.slices, SLICE);
             let (head, tail) = span.split(span.slices - absent);
-            let is_tail_zero =
-                absent != 0 && Opt::PurgeDelay.get() >= 0 && discard(tail.start, tail.size());
+            let is_tail_zero = absent != 0 && may_purge && discard(tail.start, tail.size());
             let rest = if is_tail_zero { head } else { span };
             os::clear(rest.start, rest.size().min(wanted));
         }
     }
-    Claim {
+    Some(Claim {
         nonzero_slices: 0,
         ..claim
-    }
+    })
 }
 
 /// A span that is in no arena.

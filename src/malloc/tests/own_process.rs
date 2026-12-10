@@ -447,39 +447,90 @@ fn a_zeroed_block_faults_once_for_each_page_where_an_untouched_one_was() {
     });
 }
 
+unsafe extern "C" {
+    safe fn mi_let_exclusive_arenas_fail(on_low_memory: &'static extern "C" fn() -> bool);
+}
+
+fn set_data_limit(rlim_cur: libc::rlim_t) {
+    let limit = libc::rlimit {
+        rlim_cur,
+        rlim_max: 8 << 30,
+    };
+    // SAFETY: the pointer outlives the call.
+    let result = unsafe { libc::setrlimit(libc::RLIMIT_DATA, &raw const limit) };
+    assert_eq!(result, 0);
+}
+
+/// Before the first allocation.
+fn heap_in_uncommitted_arena() -> &'static Heap {
+    let (size, mut arena) = (1024 * MIB, None);
+    // SAFETY: no other thread reads the environment, and the mapping is new and is never unmapped.
+    unsafe {
+        libc::setenv(c"MIMALLOC_ARENA_EAGER_COMMIT".as_ptr(), c"0".as_ptr(), 1);
+        let flags = libc::MAP_PRIVATE | libc::MAP_ANON;
+        let start = libc::mmap(at(0), size, libc::PROT_NONE, flags, -1, 0);
+        mi_manage_os_memory_ex(start, size, false, false, true, -1, true, &mut arena);
+    }
+    mi_heap_new_in_arena(arena).unwrap()
+}
+
 #[test]
 fn buffers_do_not_add_to_the_room_for_the_collector() {
-    unsafe extern "C" {
-        safe fn mi_let_exclusive_arenas_fail(on_low_memory: &'static extern "C" fn() -> bool);
-    }
     extern "C" fn refuse() -> bool {
         false
     }
     static REFUSE: extern "C" fn() -> bool = refuse;
     in_own_process(|| {
-        let (size, mut arena) = (1024 * MIB, None);
-        let set_limit = |rlim_cur| {
-            let limit = libc::rlimit {
-                rlim_cur,
-                rlim_max: 8 << 30,
-            };
-            // SAFETY: the pointer outlives the call.
-            let result = unsafe { libc::setrlimit(libc::RLIMIT_DATA, &raw const limit) };
-            assert_eq!(result, 0);
-        };
-        // SAFETY: no other thread reads the environment, and the mapping is new and is never unmapped.
-        unsafe {
-            libc::setenv(c"MIMALLOC_ARENA_EAGER_COMMIT".as_ptr(), c"0".as_ptr(), 1);
-            let flags = libc::MAP_PRIVATE | libc::MAP_ANON;
-            let start = libc::mmap(at(0), size, libc::PROT_NONE, flags, -1, 0);
-            mi_manage_os_memory_ex(start, size, false, false, true, -1, true, &mut arena);
-        }
-        set_limit(4096 << 20);
+        let heap = heap_in_uncommitted_arena();
+        set_data_limit(4096 << 20);
         mi_let_exclusive_arenas_fail(&REFUSE);
         let has_buffers = (0..40).all(|_| !mi_malloc(100 * MIB).is_null());
-        let heap = mi_heap_new_in_arena(arena).unwrap();
         let has_objects = (0..1000).all(|_| !mi_heap_malloc(heap, 16_000).is_null());
-        set_limit(8 << 30);
+        set_data_limit(8 << 30);
         assert!(has_buffers && has_objects, "{has_buffers} {has_objects}");
+    });
+}
+
+#[test]
+#[cfg(target_env = "gnu")]
+fn an_earlier_fork_handler_can_wait_for_a_thread_that_opens_a_stream() {
+    static STEP: std::sync::Barrier = std::sync::Barrier::new(2);
+    extern "C" fn prepare() {
+        STEP.wait();
+        STEP.wait();
+    }
+    // SAFETY: the strings are C strings, the stream is open, and the child exits at once.
+    in_own_process(|| unsafe {
+        libc::alarm(20);
+        libc::pthread_atfork(Some(prepare), None, None);
+        free(&allocate(1, KIB));
+        let other = thread::spawn(|| {
+            STEP.wait();
+            libc::fclose(libc::fopen(c"/dev/null".as_ptr(), c"r".as_ptr()));
+            STEP.wait();
+        });
+        match libc::fork() {
+            0 => libc::_exit(0),
+            child => assert_eq!(libc::waitpid(child, at(0), 0), child),
+        }
+        other.join().unwrap();
+    });
+}
+
+#[test]
+fn objects_are_not_refused_early_while_buffers_grow() {
+    extern "C" fn grant() -> bool {
+        true
+    }
+    static GRANT: extern "C" fn() -> bool = grant;
+    in_own_process(|| {
+        let heap = heap_in_uncommitted_arena();
+        set_data_limit(512 << 20);
+        mi_let_exclusive_arenas_fail(&GRANT);
+        while !mi_malloc(100_000).is_null() && !mi_heap_malloc(heap, 100_000).is_null() {}
+        let left = (0..1000).take_while(|_| !mi_malloc(100_000).is_null());
+        let left = left.count();
+        set_data_limit(8 << 30);
+        assert!(left < 50, "{left}");
     });
 }

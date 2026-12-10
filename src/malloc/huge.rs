@@ -72,7 +72,7 @@ pub(crate) fn allocate(
     };
     // The block begins less than a unit into the claim.
     let claim = match zero && only.is_none() && slices > 1 && !cfg!(bun_asan) {
-        true => arena::zeroed(claim, size + UNIT, align),
+        true => arena::zeroed(claim, size + UNIT, align)?,
         false => claim,
     };
     // Buffers that all start on a system page compete for the same cache sets.

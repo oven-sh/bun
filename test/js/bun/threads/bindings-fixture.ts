@@ -3,7 +3,6 @@ import { Database } from "bun:sqlite";
 import { mock, vi } from "bun:test";
 import assert from "node:assert/strict";
 import { createCipheriv, createHash, createHmac } from "node:crypto";
-import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { StringDecoder } from "node:string_decoder";
 import { MIMEType, isDeepStrictEqual } from "node:util";
@@ -21,7 +20,7 @@ function race<T>(fn: (thread: number) => T): T[] {
       new Thread(() => {
         Atomics.add(gate, "arrived", 1);
         Atomics.notify(gate, "arrived");
-        for (let seen; (seen = Atomics.load(gate, "arrived")) < THREADS; ) Atomics.wait(gate, "arrived", seen);
+        for (let seen; (seen = Atomics.load(gate, "arrived")) < THREADS;) Atomics.wait(gate, "arrived", seen);
         return fn(thread);
       }),
   ).map(it => it.join());
@@ -154,7 +153,7 @@ const cases: Record<string, () => unknown> = {
       () => parsed.push(new Response(form).formData()),
     );
     for (const copy of await Promise.all(parsed))
-      for (const [name, value] of copy) assert.equal(await new Response(value).text(), name);
+      for (const [name, value] of copy.entries()) assert.equal(await new Response(value).text(), name);
   },
 
   "hashes and ciphers"() {
@@ -347,7 +346,7 @@ const cases: Record<string, () => unknown> = {
   async "Node-API stays on the main thread"() {
     const compile = () =>
       cc({
-        source: join(import.meta.dir, "bindings-fixture.c"),
+        source: "addon.c",
         symbols: {
           make_counter: { args: ["napi_env"], returns: "napi_value" },
           watch: { args: ["napi_env", "napi_value"], returns: "napi_value" },
@@ -370,8 +369,7 @@ const cases: Record<string, () => unknown> = {
   },
 
   async "a bundler plugin's promise is settled by another thread"() {
-    const elsewhere = <T>(value: T) =>
-      new Promise<T>(resolve => setImmediate(() => new Thread(() => resolve(value))));
+    const elsewhere = <T>(value: T) => new Promise<T>(resolve => setImmediate(() => new Thread(() => resolve(value))));
     const { outputs } = await Bun.build({
       entrypoints: ["virtual"],
       plugins: [

@@ -588,6 +588,8 @@ impl Checker<'_, '_> {
         is_checked_once: bool,
     ) -> TypeId {
         self.push_contextual_type(file, e, Some(contextual_type), false);
+        let outer_node = self.node_in_progress;
+        self.begin_jsx_attributes(file, e);
         let ty = if is_checked_once {
             self.inference_contexts.push(InferenceContextInfo {
                 file,
@@ -619,8 +621,18 @@ impl Checker<'_, '_> {
                 |c, _| c.jsx_attributes_type(file, e),
             )
         };
+        self.node_in_progress = outer_node;
         self.pop_contextual_type();
         ty
+    }
+
+    /// `checkExpressionEx(node.Attributes(), ..)` sets `currentNode`.
+    fn begin_jsx_attributes(&mut self, file: FileId, e: ExprId) {
+        let hir = self.hir(file);
+        if matches!(hir[e].kind, ExprKind::Jsx(j) if !hir[j].attrs.is_empty()) {
+            let attributes = CurrentNode::JsxAttributes(file, e);
+            self.node_in_progress = Some((attributes, self.stack.len()));
+        }
     }
 
     /// `checkApplicableSignatureForJsxCallLikeElement`
@@ -719,7 +731,12 @@ impl Checker<'_, '_> {
         let ExprKind::Jsx(j) = hir[e].kind else {
             return true;
         };
-        if self.related(source, target, relation) {
+        // `checkJsxAttribute` has got the contextual type of each attribute, which is resolved here.
+        let outer_node = self.node_in_progress;
+        self.begin_jsx_attributes(file, e);
+        let are_related = self.related(source, target, relation);
+        self.node_in_progress = outer_node;
+        if are_related {
             return true;
         }
         // `elaborateError`: a fragment has no attributes to elaborate into.

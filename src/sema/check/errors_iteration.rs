@@ -427,11 +427,11 @@ impl Checker<'_, '_> {
             self.has_default_value(file, property.value),
         );
         let element_type = self
-            .indexed_access_of_binding_element(
-                object_literal_type,
-                expr_type,
+            .indexed_access_of_property_in_pattern(
+                (object_literal_type, expr_type),
                 access_flags,
                 AccessNode::Name(name),
+                (file, key),
             )
             .unwrap_or(TypeId::ERROR);
         let ty = self.narrow_destructured_assignment(file, property.value, None, element_type);

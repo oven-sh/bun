@@ -1002,6 +1002,14 @@ impl Checker<'_, '_> {
     /// diagnostics are kept. Runs after all passes.
     pub(super) fn remove_diagnostics_in_unchecked_ranges(&mut self, file: FileId) {
         let hir = self.hir(file);
+        // Whether something has resolved the type node depends on which files were checked before.
+        let is_unvisited = |start| {
+            let mut nodes = self.unvisited_type_nodes.iter();
+            nodes.any(|&node| (hir[node].pos..hir[node].end).contains(&start))
+        };
+        if (self.reported.iter()).any(|d| d.file == file && is_unvisited(d.start)) {
+            self.discard_task_unless_it_sees_earlier_visits(file);
+        }
         let discarded = self.ranges_checked_discarding(file);
         let never_checked = [&self.never_checked.borrow()[..], &discarded[..]].concat();
         let mut drops_discarded = false;

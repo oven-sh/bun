@@ -3,6 +3,7 @@
 use super::aot::enum_constants::{
     ALL_RUN_TIME_INPUTS, READS_OTHER_FILE_OR_VARIABLE, run_time_inputs_of_operator,
 };
+use super::errors_aliases::SpecifierSite;
 use super::errors_enums_names::{Location, is_ambient_enum, is_declared_before_use};
 use super::errors_names_and_exports::fully_qualified_name_of;
 use super::*;
@@ -1279,8 +1280,12 @@ impl<'p, 's> Checker<'p, 's> {
             return MapperId::IDENTITY;
         }
         // `getObjectTypeInstantiation`, `getTypeFromConditionalTypeNode`: the type a generic alias
-        // refers to depends on all of them, referenced or not.
-        if self.is_body_of_generic_alias(file, scope, node) {
+        // refers to depends on all of them, referenced or not. That of a type query has no alias.
+        let is_type_query = matches!(
+            self.hir(file)[node].kind,
+            TypeNodeKind::Typeof { .. } | TypeNodeKind::Import { .. }
+        );
+        if !is_type_query && self.is_body_of_generic_alias(file, scope, node) {
             return self.identity_mapper(file, scope);
         }
         let mut mentioned = Mentioned {
@@ -3715,11 +3720,12 @@ impl<'p, 's> Checker<'p, 's> {
             let mut uses = hir.specifier_uses.iter();
             if reports_errors
                 && hir.is_js
-                && let Some(used) = uses.find(|it| it.spec == spec && range.contains(&it.pos))
+                && let Some(&used) = uses.find(|it| it.spec == spec && range.contains(&it.pos))
             {
-                self.note_error_in(file);
-                if self.keep_unreached_jsdoc_until_checked(file, used.pos) {
-                    self.note_error_met_in_later_file(file, used.pos);
+                if self.unchecked_jsdoc_types(file).contain(used.pos) {
+                    self.resolve_external_module(file, used, SpecifierSite::default());
+                } else {
+                    self.note_error_in(file);
                 }
             }
             return None;

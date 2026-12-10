@@ -1198,6 +1198,7 @@ impl<'s> Checker<'_, 's> {
                 self.instantiations_up_to_a_limit.clear();
                 self.mapped_constraints_up_to_a_limit.clear();
                 self.members_up_to_a_limit.clear();
+                self.property_types_up_to_a_limit.clear();
                 let hits = self.instantiation_limit_hits;
                 self.instantiate(ty, mapper);
                 self.instantiations_spent_on_refused += u64::from(self.instantiation_count);
@@ -1224,6 +1225,7 @@ impl<'s> Checker<'_, 's> {
         self.instantiations_up_to_a_limit.clear();
         self.mapped_constraints_up_to_a_limit.clear();
         self.members_up_to_a_limit.clear();
+        self.property_types_up_to_a_limit.clear();
         match has_computed {
             true => RefusedInstantiations::Computed,
             false => RefusedInstantiations::StillRefused,

@@ -24,9 +24,9 @@ use bun_ast as js_ast;
 use bun_ast::DeclaredSymbol;
 use bun_ast::{B, E, Expr, G, S, Stmt};
 
-// Named instantiations of `P<'_, TS, SCAN>`.
-pub type JavaScriptParser<'a, 'log> = P<'a, 'log, false, false>;
-pub type TSXParser<'a, 'log> = P<'a, 'log, true, false>;
+// Named instantiations of `P<'_, TS>`.
+pub type JavaScriptParser<'a, 'log> = P<'a, 'log, false>;
+pub type TSXParser<'a, 'log> = P<'a, 'log, true>;
 
 // In AST crates, ListManaged(T) backed by the arena → bumpalo Vec.
 type BumpVec<'bump, T> = bun_alloc::ArenaVec<'bump, T>;
@@ -34,7 +34,7 @@ type BumpVec<'bump, T> = bun_alloc::ArenaVec<'bump, T>;
 /// What `Parser::parse_only` parsed.
 pub struct ParsedOnly<'p, 'a> {
     pub stmts: &'p [js_ast::Stmt],
-    p: &'p P<'a, 'p, false, false>,
+    p: &'p P<'a, 'p, false>,
 }
 
 impl<'a> ParsedOnly<'_, 'a> {
@@ -498,13 +498,16 @@ impl<'a, 'log> Parser<'a, 'log> {
         self,
         scan_pass: &mut ScanPassResult<'a>,
     ) -> Result<(), Error> {
-        let p = &mut P::<TS, true>::init(
+        let p = &mut P::<TS>::init(
             self.bump,
             self.source,
             self.define,
             self.lexer,
             self.options,
         );
+        p.scan_only = true;
+        p.fn_or_arrow_data_parse.allow_await = crate::AwaitOrYield::AllowExpr;
+        p.fn_or_arrow_data_parse.is_top_level = true;
 
         // `p` holds the result's containers while it scans.
         p.import_records =
@@ -523,7 +526,7 @@ impl<'a, 'log> Parser<'a, 'log> {
     }
 
     #[cold]
-    fn scan_imports_with<const TS: bool>(p: &mut P<'a, '_, TS, true>) -> Result<(), Error> {
+    fn scan_imports_with<const TS: bool>(p: &mut P<'a, '_, TS>) -> Result<(), Error> {
         // The problem with our scan pass approach is type-only imports.
         // We don't have accurate symbol counts.
         // So we don't have a good way to distinguish between a type-only import and not.
@@ -869,7 +872,7 @@ impl<'a, 'log> Parser<'a, 'log> {
             orig_error_count,
         } = self;
 
-        let p = &mut P::<TS, false>::init(bump, source, define, lexer, options);
+        let p = &mut P::<TS>::init(bump, source, define, lexer, options);
 
         if p.options.features.hot_module_reloading {
             debug_assert!(!p.options.tree_shaking);

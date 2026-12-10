@@ -1740,6 +1740,9 @@ impl Build<'_> {
                     admits_inspector: self.options.aot.admits_inspector,
                     isolates_code_from_disk: self.options.aot.isolates_code_from_disk,
                     mocks_any_module: contents.mocks_any_module || contents.stores_loader_functions,
+                    calls_pass_namespaces: self.options.load.runs_tests
+                        || self.options.aot.runs_in_place
+                        || contents.mocks_any_module,
                     makes_executable: !self.options.load.runs_tests
                         && !self.options.aot.runs_in_place,
                     files_started_by_runner: &files_started_by_runner,
@@ -1791,6 +1794,9 @@ impl Build<'_> {
                 finish_modules(&mut graph, &reached, &left_out.files);
                 if reached.stores_loader_function {
                     graph.set_computed_names_ask_loader_functions();
+                }
+                if let Some(functions) = &reached.functions_given_namespaces {
+                    graph.set_functions_given_namespaces(functions.clone());
                 }
                 steps.end_with(|| format!("{project_name}: finish modules"));
                 if !self.options.load.runs_tests {

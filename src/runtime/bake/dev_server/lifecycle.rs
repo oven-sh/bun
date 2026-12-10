@@ -569,9 +569,9 @@ impl DevServer {
 
     /// Returns true if a catch-all handler was attached.
     #[inline(never)] // --trim cuts the routes of the development server at this call.
-    pub(crate) fn set_routes<const SSL: bool, const DEBUG: bool>(
+    pub(crate) fn set_routes<const SSL: bool>(
         &mut self,
-        server: &crate::server::NewServer<SSL, DEBUG>,
+        server: &crate::server::NewServer<SSL>,
         router: Router<'_, uws::NewApp<SSL>>,
     ) -> crate::Result<bool> {
         // TODO: all paths here must be prefixed with publicPath if set.

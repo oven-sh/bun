@@ -111,6 +111,7 @@ impl<'s> Checker<'_, 's> {
         self.is_deferred_node.clear();
         self.renamed_binding_elements_in_types.clear();
         self.unvisited_exprs.clear();
+        self.unvisited_type_nodes.clear();
         let hir = self.hir(file);
         // `parseDeclaration`, `parseClassElement`: outside a declaration file only a `declare`
         // sets `NodeFlagsAmbient`.
@@ -203,6 +204,7 @@ impl<'s> Checker<'_, 's> {
         self.never_check_with_bodies(file);
         self.never_check_specifier_expressions(file);
         self.never_check_options_of_import_types(file);
+        self.never_check_unvisited_arguments_of_import_types(file);
     }
 
     /// True if `pos` is in a range given to `never_check`.
@@ -372,6 +374,9 @@ impl<'s> Checker<'_, 's> {
                         self.type_of_literal_prop(file, getter.unwrap_or(p));
                     }
                 } else if hir[func].ret.is_none() {
+                    if matches!(hir[func].body, FnBody::Block(_)) {
+                        self.check_calls_in_comma_expressions(file, func);
+                    }
                     self.return_type_of_fn(file, func);
                 }
                 self.check_all_code_paths_in_non_void_function_return_or_throw(file, func);

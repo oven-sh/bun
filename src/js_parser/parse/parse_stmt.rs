@@ -37,7 +37,7 @@ fn export_star_name<'a>(arena: &'a bun_alloc::Arena, path: &[u8]) -> &'a [u8] {
     arena.alloc_slice_copy(&buf)
 }
 
-impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, '_, TYPESCRIPT, SCAN_ONLY> {
+impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
     // Note on `#[inline]` / `#[inline(never)]` / `#[cold]` annotations across the `t_*` arms:
     // `parse_stmt` is invoked once per leading statement token; profiling showed its
     // stack-adjust prologue/epilogue dominating because LLVM was hoisting the larger
@@ -46,9 +46,9 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, '_, TYPESCRIPT, SC
     // trivial forwarders in so the `parse_stmts_up_to → parse_stmt → t_* → parse_*` chain
     // loses a hop on the hot statements (`;`, `function`, `var`, `const`, `return`, …).
     //
-    // `P` is monomorphized over `(TYPESCRIPT, SCAN_ONLY)` (JSX is a runtime field, not a
+    // `P` is monomorphized over `TYPESCRIPT` (JSX is a runtime field, not a
     // type parameter — see `parser.rs`), so every `#[inline(never)]`
-    // `t_*` becomes 2-3 sibling symbols that the linker would otherwise interleave with the
+    // `t_*` becomes 2 sibling symbols that the linker would otherwise interleave with the
     // hot ones. Anything that can't fire on a plain `bun run` of a `.js`/`.ts` script — the
     // TS-only keyword forms (`enum`, `@decorator`, `type`/`namespace`/`module`/`declare`),
     // `with` (illegal in strict/module code), `do … while`, `debugger`, and `label:` — is
@@ -1282,7 +1282,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, '_, TYPESCRIPT, SC
                     );
                 }
 
-                if Self::TRACK_SYMBOL_USAGE_DURING_PARSE_PASS {
+                if p.parse_pass_symbol_uses.is_some() {
                     // In the scan pass, we need _some_ way of knowing *not* to mark as unused
                     p.import_records.items_mut()[import_record_index as usize]
                         .flags
@@ -1352,7 +1352,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, '_, TYPESCRIPT, SC
                         p.store_name_in_ref(p.arena.alloc_slice_copy(&buf))
                     };
 
-                    if Self::TRACK_SYMBOL_USAGE_DURING_PARSE_PASS {
+                    if p.parse_pass_symbol_uses.is_some() {
                         // In the scan pass, we need _some_ way of knowing *not* to mark as unused
                         p.import_records.items_mut()[import_record_index as usize]
                             .flags

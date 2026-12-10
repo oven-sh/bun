@@ -277,7 +277,7 @@ fn ssl_ctx_cache_get_or_create(
 /// VM init does that names a `bun_runtime` type.
 fn init_runtime_state(vm: &VirtualMachine, opts: &InitOptions) -> OpaqueRuntimeState {
     let state = bun_core::heap::into_raw(Box::new(RuntimeState {
-        timer: timer::All::init(),
+        timer: timer::All::init(vm),
         sql_rare: Default::default(),
         ssl_ctx_cache: Default::default(),
         dns_resolver: core::cell::OnceCell::new(),

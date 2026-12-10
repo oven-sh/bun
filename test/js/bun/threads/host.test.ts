@@ -1,0 +1,502 @@
+import { describe, expect, test } from "bun:test";
+import { bunEnv, bunExe, tempDir } from "harness";
+
+type Options = { files?: Record<string, string>; env?: Record<string, string>; args?: string[] };
+
+async function run(source: string, { files, env, args = ["--useJSThreads", "main.js"] }: Options = {}) {
+  using dir = tempDir("threads-host", { "main.js": source, ...files });
+  await using proc = Bun.spawn({
+    cmd: [bunExe(), ...args],
+    // The collector's timer would make up for a missing wakeup.
+    env: { ...bunEnv, BUN_GC_TIMER_DISABLE: "1", ...env },
+    cwd: String(dir),
+    stderr: "pipe",
+  });
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  return { stdout: stdout.trim().split(/\r?\n/), stderr, exitCode };
+}
+
+function prints(name: string, source: string, stdout: string[], options?: Options & { exitCode?: number }) {
+  test.concurrent(name, async () => {
+    expect(await run(source, options)).toEqual({ stdout, stderr: "", exitCode: options?.exitCode ?? 0 });
+  });
+}
+
+function fails(name: string, source: string, stdout: string[], message: string, exitCode = 1) {
+  test.concurrent(name, async () => {
+    expect(await run(source)).toEqual({ stdout, stderr: expect.stringContaining(message), exitCode });
+  });
+}
+
+const gate = `
+  function gate() {
+    const state = { open: 0 };
+    return {
+      open() { Atomics.store(state, "open", 1); Atomics.notify(state, "open"); },
+      wait() { while (!Atomics.load(state, "open")) Atomics.wait(state, "open", 0); },
+    };
+  }`;
+
+// Starts a thread in each state that a thread can be in, and returns when all are there.
+const busyThreads = `${gate}
+  for (const stay of [
+    () => { for (;;); },
+    () => { for (;;) globalThis.garbage = [{}]; },
+    () => gate().wait(),
+    () => setInterval(() => {}, 1e6),
+    () => Bun.serve({ port: 0, fetch: () => new Response() }),
+    async () => { for (;;) await null; },
+    () => {},
+  ]) {
+    const started = gate();
+    new Thread(() => { started.open(); stay(); });
+    started.wait();
+  }`;
+
+describe("the flag", () => {
+  const source = `console.log(typeof Thread, typeof Lock, typeof Condition, typeof ThreadLocal);`;
+  const present = ["function function function function"];
+  prints("off", source, ["undefined undefined undefined undefined"], { args: ["main.js"] });
+  prints("bun run", source, present, { args: ["run", "--useJSThreads", "main.js"] });
+  prints("bun -e", "", present, { args: ["--useJSThreads", "-e", source] });
+  prints("BUN_OPTIONS", source, present, { args: ["main.js"], env: { BUN_OPTIONS: "--useJSThreads" } });
+  prints("BUN_JSC_useJSThreads", source, present, { args: ["main.js"], env: { BUN_JSC_useJSThreads: "1" } });
+  prints("fork() hands it on", `require("node:child_process").fork("child.js");`, present, {
+    files: { "child.js": source },
+  });
+});
+
+describe("the event loop of a thread", () => {
+  prints(
+    "runs while the main thread is blocked in join()",
+    `new Thread(() => {
+       setTimeout(() => { console.log("timeout"); setImmediate(() => console.log("immediate")); }, 1);
+       queueMicrotask(() => console.log("microtask"));
+       console.log("function");
+     }).join();
+     console.log("joined");`,
+    ["function", "microtask", "timeout", "immediate", "joined"],
+  );
+
+  prints(
+    "keeps the process alive",
+    `process.on("beforeExit", () => console.log("beforeExit", Thread.current.id));
+     process.on("exit", () => console.log("exit", Thread.current.id));
+     new Thread(() => { new Thread(() => setTimeout(() => console.log("nested"), 20)); });`,
+    ["nested", "beforeExit 0", "exit 0"],
+  );
+
+  prints(
+    "can start in beforeExit",
+    `process.once("beforeExit", () => new Thread(() => setTimeout(() => console.log("late"), 1)));`,
+    ["late"],
+  );
+
+  prints(
+    "what was unref'd ends with the thread",
+    `let ticks = 0;
+     const channel = new BroadcastChannel("name");
+     const url = new Thread(() => {
+       setInterval(() => ticks++, 1).unref();
+       const listener = new BroadcastChannel("name");
+       listener.onmessage = () => ticks++;
+       listener.unref();
+       const server = Bun.serve({ port: 0, fetch: () => new Response() });
+       server.unref();
+       return server.url.href;
+     }).join();
+     ticks = 0;
+     channel.postMessage(1);
+     channel.close();
+     console.log(await new Thread(async () => {
+       await Bun.sleep(5);
+       return fetch(url).then(() => "open", () => "closed");
+     }).asyncJoin(), ticks);`,
+    ["closed 0"],
+  );
+
+  prints(
+    "a client that connects again does not keep it alive",
+    `using server = Bun.listen({ hostname: "127.0.0.1", port: 0, socket: { data(socket) { socket.write("+OK\\r\\n"); } } });
+     const { hostname, port } = server;
+     await new Thread(async function connect() {
+       (await Bun.connect({ hostname, port, socket: { data() {}, close() { setTimeout(connect, 1); } } })).unref();
+     }).asyncJoin();
+     console.log(await new Thread(() => (globalThis.client = new Bun.RedisClient("redis://127.0.0.1:" + port)).ping()).asyncJoin());`,
+    ["OK"],
+  );
+
+  prints(
+    "does not hold up a collection while it sleeps",
+    `${gate}
+     const woken = gate(), state = { done: 0 };
+     const thread = new Thread(async () => {
+       await Bun.file(import.meta.path).text();
+       woken.open();
+       await Atomics.waitAsync(state, "done", 0).value;
+     });
+     woken.wait();
+     for (let i = 0; i < 3; i++) Bun.gc(true);
+     Atomics.store(state, "done", 1);
+     Atomics.notify(state, "done");
+     thread.join();
+     console.log("collected");`,
+    ["collected"],
+  );
+
+  prints(
+    "finishes work that comes back after the thread has ended",
+    `const { promise, resolve } = Promise.withResolvers();
+     const [text] = new Thread(() => {
+       const rewriter = new HTMLRewriter().on("a", { async element(a) { await promise; } });
+       return [rewriter.transform(new Response("<a></a>")).text()];
+     }).join();
+     resolve();
+     text.then(console.log);`,
+    ["<a></a>"],
+  );
+
+  prints(
+    "has the realm's clock and arguments",
+    `const ask = () => JSON.stringify([performance.timeOrigin, process.argv, process.execArgv, Bun.main, Bun.argv]);
+     const before = performance.now();
+     const [there, now] = new Thread(() => [ask(), performance.now()]).join();
+     console.log(there === ask(), before <= now && now <= performance.now());`,
+    ["true true"],
+  );
+
+  prints(
+    "isMainThread tells a Worker from the main realm, whichever thread asks first",
+    `console.log(...new Thread(() => [Bun.isMainThread, require("node:worker_threads").isMainThread, require("node:worker_threads").threadId]).join());`,
+    ["true true 0"],
+  );
+});
+
+describe("the timer of another thread", () => {
+  for (const clear of [
+    "clearTimeout(timer)",
+    "clearInterval(timer)",
+    "timer.close()",
+    "timer[Symbol.dispose]()",
+    "clearTimeout(+timer)",
+    "clearTimeout(String(+timer))",
+  ]) {
+    prints(
+      clear,
+      `for (const delay of [1, 1e6]) {
+         const timer = setTimeout(() => console.log("fired"), delay);
+         console.log(new Thread(() => { Bun.sleepSync(2); ${clear}; return timer._destroyed; }).join(), timer._destroyed);
+       }`,
+      ["true true", "true true"],
+    );
+  }
+
+  prints(
+    "clearImmediate(immediate)",
+    `const immediate = setImmediate(() => console.log("fired"));
+     console.log(new Thread(() => { clearImmediate(immediate); return immediate._destroyed; }).join());`,
+    ["true"],
+  );
+
+  for (const release of ["clearInterval(timer)", "clearInterval(id)", "timer.unref()"]) {
+    prints(
+      `${release} lets it end`,
+      `${gate}
+       const armed = gate();
+       let timer, id;
+       const thread = new Thread(() => { timer = setInterval(() => {}, 1e6); id = +timer; armed.open(); });
+       armed.wait();
+       console.log(timer.hasRef());
+       ${release};
+       console.log(timer.hasRef());
+       thread.join();`,
+      ["true", "false"],
+    );
+  }
+
+  prints(
+    "ref()",
+    `const timer = setTimeout(() => console.log("fired", Thread.current.id), 30).unref();
+     console.log(new Thread(() => timer.ref().hasRef()).join());`,
+    ["true", "fired 0"],
+  );
+
+  prints(
+    "refresh()",
+    `let count = 0;
+     const timer = setTimeout(() => {
+       console.log("fired", Thread.current.id);
+       if (++count < 2) setImmediate(() => new Thread(() => timer.refresh()).join());
+     }, 1);`,
+    ["fired 0", "fired 0"],
+  );
+
+  prints(
+    "refresh() after its thread has ended",
+    `new Thread(() => setTimeout(() => console.log("fired", Thread.current.id !== 0), 1)).join().refresh();`,
+    ["fired true", "fired true"],
+  );
+
+  prints(
+    "ids are not used twice",
+    `const take = () => Array.from({ length: 1100 }, () => +setTimeout(() => {}, 1));
+     const ids = [take(), ...[1, 2, 3].map(() => new Thread(take)).map(thread => thread.join()), take()];
+     console.log(new Set(ids.flat()).size);`,
+    ["5500"],
+  );
+
+  prints(
+    "a deadline that is cleared after the continuation has moved",
+    `const { promise, resolve } = Promise.withResolvers();
+     (async () => {
+       const deadline = setTimeout(() => console.log("late"), 1e6);
+       await promise;
+       clearTimeout(deadline);
+       console.log(Thread.current.id !== 0);
+     })();
+     new Thread(resolve);`,
+    ["true"],
+  );
+
+  prints(
+    "races with its owner",
+    `const timers = [], state = { stop: false };
+     for (let i = 0; i < 16; i++) timers.push(setInterval(() => {}, 1));
+     const threads = [0, 1, 2].map(() => new Thread(async () => {
+       for (let i = 0; i < 2000; i++) {
+         const timer = timers[i % 16];
+         timer.unref().refresh().ref().hasRef();
+         if (i % 7 === 0) clearInterval(+Atomics.exchange(timers, i % 16, setInterval(() => {}, 1)));
+         if (i % 100 === 0) await Bun.sleep(0);
+       }
+       for (const timer of timers) clearInterval(timer);
+     }));
+     await Promise.all(threads.map(thread => thread.asyncJoin()));
+     console.log(timers.every(timer => timer._destroyed));`,
+    ["true"],
+  );
+});
+
+describe.each([
+  ["exit", {}],
+  ["exit that destroys the VM", { BUN_DESTRUCT_VM_ON_EXIT: "1" }],
+])("%s", (_, env) => {
+  const onExit = `process.on("exit", code => console.log("exit", code));`;
+
+  prints("after threads have ended", `${onExit} new Thread(() => { process.exitCode = 4; });`, ["exit 4"], {
+    env,
+    exitCode: 4,
+  });
+
+  prints("process.exit() ends the threads", `${onExit} ${busyThreads} process.exit(3);`, ["exit 3"], {
+    env,
+    exitCode: 3,
+  });
+
+  for (const [state, wait] of Object.entries({
+    "is idle": "",
+    "is in join()": "thread.join();",
+    "awaits": "await thread.asyncJoin();",
+    "spins": "for (;;);",
+    "spins in a timer": "setTimeout(() => { for (;;); });",
+    "is in a system call": "Bun.sleepSync(1e6);",
+  })) {
+    prints(
+      `process.exit() in a thread while the main thread ${state}`,
+      `${onExit} ${busyThreads}
+       const thread = new Thread(() => {
+         Bun.sleepSync(10);
+         try { process.exit(5); } finally { console.log("went on"); }
+       });
+       ${wait}`,
+      ["exit 5"],
+      { env, exitCode: 5 },
+    );
+  }
+
+  prints(
+    "process.exit() in every thread waits for the listeners",
+    `process.on("exit", code => { Bun.sleepSync(20); console.log("exit", code); });
+     for (let i = 0; i < 4; i++) new Thread(() => process.exit(6));
+     Bun.sleepSync(10);
+     process.exit(6);`,
+    ["exit 6"],
+    { env, exitCode: 6 },
+  );
+
+  prints(
+    "an exit listener can join a thread",
+    `process.on("exit", () => console.log(new Thread(() => "joined").join()));`,
+    ["joined"],
+    { env },
+  );
+});
+
+describe("uncaught errors", () => {
+  const onExit = `process.on("exit", code => console.log("exit", code));`;
+
+  fails(
+    "in a task of a thread",
+    `${onExit} new Thread(() => { setTimeout(() => { throw new Error("bo" + "om"); }); }).join(); console.log("went on");`,
+    ["exit 1"],
+    "error: boom",
+  );
+
+  fails(
+    "a rejection in a thread",
+    `${onExit} new Thread(() => { Promise.reject(new Error("bo" + "om")); }).join(); console.log("went on");`,
+    ["exit 1"],
+    "error: boom",
+  );
+
+  fails("on the main thread", `${onExit} ${busyThreads} throw new Error("bo" + "om");`, ["exit 1"], "error: boom");
+
+  fails(
+    "in a task of the main thread",
+    `${onExit} ${busyThreads} setTimeout(() => { throw new Error("bo" + "om"); });`,
+    ["exit 1"],
+    "error: boom",
+  );
+
+  fails(
+    "in the entry point after its await has moved to a thread",
+    `${onExit}
+     await new Promise(resolve => setImmediate(() => new Thread(() => { setInterval(() => {}, 1e6); setTimeout(resolve, 10); })));
+     throw new Error("bo" + "om");`,
+    ["exit 1"],
+    "error: boom",
+  );
+
+  fails(
+    "in an uncaughtException listener",
+    `process.on("uncaughtException", () => { throw new Error("bo" + "om"); });
+     new Thread(() => { setTimeout(() => { throw 1; }); }).join();`,
+    [""],
+    "error: boom",
+    7,
+  );
+
+  prints(
+    "go to the listeners of process, on the thread",
+    `for (const event of ["uncaughtException", "unhandledRejection"])
+       process.on(event, error => console.log(event, error, Thread.current.id !== 0));
+     console.log(new Thread(() => {
+       Promise.reject("rejected");
+       setTimeout(() => { throw "thrown"; });
+       return "returned";
+     }).join());`,
+    ["unhandledRejection rejected true", "uncaughtException thrown true", "returned"],
+  );
+});
+
+describe("Workers", () => {
+  const parent = `
+    const worker = new (require("node:worker_threads").Worker)("./worker.js");
+    worker.on("message", message => message === "terminate" ? worker.terminate() : console.log(message));
+    worker.on("error", error => console.log("error", error.message));
+    worker.on("exit", code => console.log("exit", code));`;
+  const worker = (source: string) => ({
+    files: { "worker.js": `const { parentPort } = require("node:worker_threads"); ${source}` },
+  });
+
+  prints(
+    "a thread keeps its Worker alive",
+    parent,
+    ["false 1", "exit 0"],
+    worker(`let seen;
+            new Thread(() => setTimeout(() => (seen = Bun.isMainThread + " " + Thread.current.id), 10));
+            process.once("beforeExit", () => parentPort.postMessage(seen));`),
+  );
+
+  prints("terminate()", parent, ["exit 1"], worker(`${busyThreads} parentPort.postMessage("terminate");`));
+
+  prints(
+    "terminate() during join()",
+    parent,
+    ["exit 1"],
+    worker(`const thread = new Thread(() => { for (;;); }); parentPort.postMessage("terminate"); thread.join();`),
+  );
+
+  prints(
+    "process.exit() in a thread ends only the Worker",
+    parent,
+    ["exit 9"],
+    worker(`${busyThreads} new Thread(() => process.exit(9)).join();`),
+  );
+
+  prints(
+    "an uncaught error in a thread is the Worker's",
+    parent,
+    ["error boom", "exit 1"],
+    worker(`new Thread(() => setTimeout(() => { throw new Error("boom"); })).join();`),
+  );
+
+  prints(
+    "a thread can start one",
+    `new Thread(() => { ${parent} }).join(); console.log("joined");`,
+    ["3", "exit 0", "joined"],
+    worker(`parentPort.postMessage(new Thread(() => 1 + 2).join());`),
+  );
+
+  prints(
+    "an unref'd one ends with its thread",
+    `new Thread(() => {
+       const worker = new Worker("./worker.js");
+       worker.onmessage = () => worker.unref();
+     }).join();
+     console.log("joined");`,
+    ["joined"],
+    worker(`postMessage(1); for (;;);`),
+  );
+
+  prints(
+    "a thread of a Worker can post to the parent",
+    `const worker = new Worker("./worker.js"); worker.onmessage = event => console.log(event.data);`,
+    ["from a thread"],
+    { files: { "worker.js": `new Thread(() => postMessage("from a thread"));` } },
+  );
+});
+
+describe("bun test", () => {
+  const passes = `test("joins", async () => expect(await new Thread(() => Bun.sleep(1).then(() => Array)).asyncJoin()).toBe(Array));`;
+  const leaves = `test("leaves threads behind", () => { ${busyThreads} });`;
+
+  test.concurrent.each([[[]], [["--isolate"]], [["--parallel=2"]]])("%j", async flags => {
+    const files = { "a.test.js": passes + leaves, "b.test.js": passes + leaves, "c.test.js": passes };
+    expect(await run("", { files, args: ["test", "--useJSThreads", ...flags] })).toMatchObject({
+      stderr: expect.stringContaining(" 5 pass\n 0 fail"),
+      exitCode: 0,
+    });
+  });
+
+  test.concurrent("--isolate ends the threads of a file", async () => {
+    const source = `test("has the port to itself", async () => {
+      const port = (await Bun.file("port").exists()) ? await Bun.file("port").json() : 0;
+      const state = { port: 0 };
+      new Thread(() => {
+        try { state.port = Bun.listen({ hostname: "127.0.0.1", port, exclusive: true, socket: { data() {} } }).port; }
+        catch { state.port = -1; }
+        Atomics.notify(state, "port");
+        for (;;);
+      });
+      Atomics.wait(state, "port", 0);
+      expect(state.port).toBeGreaterThan(0);
+      await Bun.write("port", String(state.port));
+    });`;
+    const files = { "a.test.js": source, "b.test.js": source };
+    expect(await run("", { files, args: ["test", "--useJSThreads", "--isolate"] })).toMatchObject({
+      stderr: expect.stringContaining(" 2 pass\n 0 fail"),
+      exitCode: 0,
+    });
+  });
+
+  test.concurrent("an uncaught error in a thread fails the test", async () => {
+    const files = {
+      "a.test.js": `test("throws", () => new Thread(() => { setTimeout(() => { throw new Error("boom"); }); }).asyncJoin()); ${passes}`,
+    };
+    expect(await run("", { files, args: ["test", "--useJSThreads"] })).toMatchObject({
+      stderr: expect.stringContaining(" 1 pass\n 1 fail"),
+      exitCode: 1,
+    });
+  });
+});

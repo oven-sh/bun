@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/node/net.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 809c46ef2c30b3045d805142e7ea86a43e0949820598cfb115b6271184ef74c6.
+// Written against that file with the SHA-256 db847ef9834eb2ff3cd721646e3cf489fbd408aa72981d14389302ba2341d28c.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // Hardcoded module "node:net"
@@ -2371,6 +2371,7 @@ function startReadingNT(self) {
 }
 
 Socket.prototype.connect = function connect(this: $Node.Socket, ...args) {
+  if (USES_THREADS) require("internal/threads").checkOwner(this, "A socket");
   $debug("Socket.prototype.connect");
   // The closed handle cancels its queued write from the event loop. By then that would fail this connection.
   if (this.destroyed && this[kWriteReq]) onWriteComplete(this, this[kWriteReq].writeHandle, uv().UV_ECANCELED);
@@ -3826,6 +3827,7 @@ Server.prototype.unref = function unref(this: $Node.NetServer) {
 };
 
 Server.prototype.close = function close(this: $Node.NetServer, callback?: (err?: Error) => void) {
+  if (USES_THREADS) require("internal/threads").checkOwner(this._handle, "A listening socket");
   this[kClusterListeningId] = (this[kClusterListeningId] || 0) + 1;
   if (typeof callback === "function") {
     if (!this._handle) {

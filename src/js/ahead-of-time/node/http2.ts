@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/node/http2.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 6a858e424acc5fd8dfb9372f58204e3adfa18748e54c75952837876f1e8de943.
+// Written against that file with the SHA-256 1dc89db507dd8a48355755bf21658a58b0950d9a251b5374be2d480212d286f5.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // Hardcoded module "node:http2"
@@ -6230,6 +6230,7 @@ class ClientHttp2Session extends Http2Session {
   }
 
   request(headers?: HeadersObject | any[] | null, options?: ClientRequestOptions) {
+    if (USES_THREADS) require("internal/threads").checkOwner(this, "An HTTP/2 session");
     // Set once a stream id was allocated.
     let allocated = false;
     try {

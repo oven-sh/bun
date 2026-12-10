@@ -1,7 +1,9 @@
+import { cc } from "bun:ffi";
 import { Database } from "bun:sqlite";
 import { mock } from "bun:test";
 import assert from "node:assert/strict";
 import { createCipheriv, createHash, createHmac } from "node:crypto";
+import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { StringDecoder } from "node:string_decoder";
 import { MIMEType, isDeepStrictEqual } from "node:util";
@@ -137,6 +139,21 @@ const cases: Record<string, () => unknown> = {
     assert.deepEqual([form.getAll("k").length, cookies.size], [THREADS * STEPS, THREADS + 1]);
   },
 
+  async "FormData that changes while it is encoded"() {
+    const form = new FormData();
+    const parsed: Promise<FormData>[] = [];
+    whileChanging(
+      step => {
+        const name = "k" + (step % 5);
+        if (step % 10 < 5) form.set(name, step % 2 ? name : new Blob([name]));
+        else form.delete(name);
+      },
+      () => parsed.push(new Response(form).formData()),
+    );
+    for (const copy of await Promise.all(parsed))
+      for (const [name, value] of copy) assert.equal(await new Response(value).text(), name);
+  },
+
   "hashes and ciphers"() {
     const key = Buffer.alloc(16);
     const [hash, hmac, cipher] = [createHash("sha1"), createHmac("sha1", key), createCipheriv("aes-128-cbc", key, key)];
@@ -235,10 +252,13 @@ const cases: Record<string, () => unknown> = {
 
   async "a thread listens for a signal"() {
     const { promise, resolve } = Promise.withResolvers();
-    await new Thread(() => process.on("SIGWINCH", () => resolve(Thread.current.id))).asyncJoin();
-    const sender = setInterval(() => process.kill(process.pid, "SIGWINCH"), 1);
+    const keepAlive = setInterval(() => {}, 1 << 30);
+    new Thread(() => {
+      process.on("SIGUSR2", () => resolve(Thread.current.id));
+      process.kill(process.pid, "SIGUSR2");
+    }).join();
     assert.equal(await promise, 0);
-    clearInterval(sender);
+    clearInterval(keepAlive);
   },
 
   "what only the main thread does"() {
@@ -287,6 +307,93 @@ const cases: Record<string, () => unknown> = {
         return (own.prepare("select ? as thread").get(thread) as any).thread;
       });
       assert.deepEqual(rows, [0, 1, 2, 3]);
+    }
+  },
+
+  "a thread collects while another waits for its transaction"() {
+    for (const Connection of [Database, DatabaseSync]) {
+      const file = Connection.name + ".db";
+      using db = new Connection(file);
+      db.exec("create table t (n); insert into t values (0)");
+      race(() => {
+        using own = new Connection(file);
+        own.exec("pragma busy_timeout = 1000000; pragma synchronous = off; begin immediate");
+        Bun.gc(true);
+        own.exec("update t set n = n + 1; commit");
+      });
+      assert.deepEqual({ ...db.prepare("select n from t").get()! }, { n: THREADS });
+    }
+  },
+
+  "the connections of a thread are closed when it ends"() {
+    for (const Connection of [Database, DatabaseSync]) {
+      const file = Connection.name + ".db";
+      const left = new Thread(() => {
+        const own = new Connection(file);
+        own.exec("begin exclusive");
+        return own;
+      }).join();
+      using db = new Connection(file);
+      db.exec("create table t (n)");
+      assert.throws(() => left.exec("commit"), ConcurrentAccessError);
+    }
+  },
+
+  async "Node-API stays on the main thread"() {
+    const compile = () =>
+      cc({
+        source: join(import.meta.dir, "bindings-fixture.c"),
+        symbols: {
+          make_counter: { args: ["napi_env"], returns: "napi_value" },
+          watch: { args: ["napi_env", "napi_value"], returns: "napi_value" },
+        },
+      });
+    const { make_counter, watch } = compile().symbols as any;
+    const counter = make_counter();
+    refusedElsewhere(compile, make_counter, counter);
+
+    const objects = race(() => Array.from({ length: 25 }, () => ({}))).flatMap(it => it.splice(0));
+    for (const object of objects) assert.equal(watch(null, object), object);
+    Bun.gc(true);
+    await new Promise(setImmediate);
+    assert.equal(counter(), 0);
+    objects.fill(0);
+    while (counter() < objects.length) {
+      Bun.gc(true);
+      await new Promise(setImmediate);
+    }
+  },
+
+  async "a bundler plugin's promise is settled by another thread"() {
+    const elsewhere = <T>(value: T) =>
+      new Promise<T>(resolve => setImmediate(() => new Thread(() => resolve(value))));
+    const { outputs } = await Bun.build({
+      entrypoints: ["virtual"],
+      plugins: [
+        {
+          name: "elsewhere",
+          setup(build) {
+            build.onResolve({ filter: /virtual/ }, ({ path }) => elsewhere({ path, namespace: "virtual" }));
+            build.onLoad({ filter: /./, namespace: "virtual" }, () => elsewhere({ contents: "use(42)", loader: "js" }));
+          },
+        },
+      ],
+    });
+    assert.match(await outputs[0].text(), /use\(42\)/);
+  },
+
+  "restricted objects are not cloned or compared elsewhere"() {
+    for (const make of [() => ({ a: 1 }), () => [1], () => new Map([[1, 1]]), () => new Set([1])]) {
+      const restricted = Thread.restrict(make());
+      refusedElsewhere(
+        () => structuredClone(restricted),
+        () => structuredClone({ restricted }),
+        () => Bun.deepEquals(restricted, make()),
+        () => isDeepStrictEqual(make(), restricted),
+      );
+      assert.deepEqual(structuredClone(restricted), make());
+      assert.deepEqual(restricted, make());
+      assert.equal(Bun.inspect(restricted), Bun.inspect(make()));
     }
   },
 

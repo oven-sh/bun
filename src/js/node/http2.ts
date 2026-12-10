@@ -6106,6 +6106,7 @@ class ClientHttp2Session extends Http2Session {
   }
 
   request(headers?: HeadersObject | any[] | null, options?: ClientRequestOptions) {
+    if (USES_THREADS) require("internal/threads").checkOwner(this, "An HTTP/2 session");
     // Set once a stream id was allocated.
     let allocated = false;
     try {

@@ -90,7 +90,7 @@ JSC_DEFINE_HOST_FUNCTION(jsCheckPrimeSync, (JSC::JSGlobalObject * lexicalGlobalO
         }
     }
 
-    auto res = candidate.isPrime(checks, whileScriptAllowed(lexicalGlobalObject));
+    auto res = withoutHeapAccess([&] { return candidate.isPrime(checks, whileScriptAllowed(lexicalGlobalObject)); });
     if (res < 0) [[unlikely]]
         return ERR::CRYPTO_OPERATION_FAILED(scope, lexicalGlobalObject, "could not check prime"_s);
 
@@ -417,7 +417,7 @@ JSC_DEFINE_HOST_FUNCTION(jsGeneratePrimeSync, (JSC::JSGlobalObject * lexicalGlob
         return ERR::CRYPTO_OPERATION_FAILED(scope, lexicalGlobalObject, "could not generate prime"_s);
     }
 
-    if (!prime.generate({ .bits = size, .safe = safe, .add = add, .rem = rem }, whileScriptAllowed(lexicalGlobalObject))) [[unlikely]] {
+    if (!withoutHeapAccess([&] { return prime.generate({ .bits = size, .safe = safe, .add = add, .rem = rem }, whileScriptAllowed(lexicalGlobalObject)); })) [[unlikely]] {
         JSValue error = createGeneratePrimeError(lexicalGlobalObject, scope, ERR_get_error());
         RETURN_IF_EXCEPTION(scope, {});
         throwException(lexicalGlobalObject, scope, error);

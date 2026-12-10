@@ -6,10 +6,11 @@
 
 use core::ffi::c_void;
 use core::ptr::NonNull;
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicPtr, Ordering, fence};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use bun_core::scoped::ScopedFlag as _;
 use bun_options_types::schema::api::{DotEnvBehavior, TransformOptions};
 use bun_threading::Guarded;
 
@@ -17,12 +18,15 @@ use super::Blocking;
 use super::settings::SharedSettings;
 use crate::cpp_task::CppTask;
 use crate::virtual_machine::{ExitHandler, InitOptions, VirtualMachine, isBunTest};
-use crate::{JSGlobalObject, JSValue, JsResult, VM, VmHandle};
+use crate::{JSGlobalObject, JSPromise, JSValue, JsResult, VM, VmHandle};
 
 unsafe extern "C" {
     fn Bun__JSThreads__call(function: *const c_void);
     safe fn Bun__JSThreads__terminate(vm: &VM);
+    safe fn Bun__JSThreads__waitUntilNoneRuns(vm: &VM);
     safe fn Bun__JSThreads__shutDown(vm: &VM);
+    safe fn Bun__JSThreads__resume(vm: &VM);
+    safe fn Bun__JSThreads__wakeWhenSettled(global: &JSGlobalObject, promise: JSValue);
     safe fn Bun__JSThreads__ownerOf(cell: JSValue) -> NonNull<c_void>;
     safe fn Bun__JSThreads__createTask(
         global: &JSGlobalObject,
@@ -42,6 +46,8 @@ pub struct Group {
     root_runs_no_compiled_program: bool,
     seed: Guarded<Seed>,
     pub(crate) settings: SharedSettings,
+    /// The thread whose turn it is to run the `exit` listeners and to choose the exit code.
+    exiting: AtomicPtr<VirtualMachine>,
     is_exit_requested: AtomicBool,
     is_root_exiting: AtomicBool,
 }
@@ -73,6 +79,7 @@ impl Group {
                 env_loader: bun_core::handle_oom(root.env_loader().clone_for_worker()),
             }),
             settings: SharedSettings::of(root),
+            exiting: AtomicPtr::default(),
             is_exit_requested: AtomicBool::new(false),
             is_root_exiting: AtomicBool::new(false),
         }
@@ -122,6 +129,22 @@ impl VirtualMachine {
         }
     }
 
+    /// `bun test --isolate` is done with the realm.
+    pub(crate) fn end_js_threads_of_realm(&self) {
+        if self.js_thread_group().is_some() {
+            Bun__JSThreads__terminate(self.jsc_vm());
+            Bun__JSThreads__waitUntilNoneRuns(self.jsc_vm());
+        }
+    }
+
+    /// For a loop that runs until `promise` settles, which another thread can do while this one sleeps.
+    #[inline]
+    pub fn wake_when_settled(&self, promise: &JSPromise) {
+        if super::enabled() && promise.status() == crate::js_promise::Status::Pending {
+            Bun__JSThreads__wakeWhenSettled(self.global(), promise.to_js());
+        }
+    }
+
     /// Returns when each thread has closed what it had open.
     pub(crate) fn shut_down_js_threads(&self) {
         if self.js_thread_group().is_some() {
@@ -136,6 +159,10 @@ impl VirtualMachine {
         const PATIENCE: Duration = Duration::from_secs(1);
 
         let group = self.js_thread_group().expect("a thread has a group");
+        take_turn_to_exit(self);
+        if !self.script_allowed() {
+            return;
+        }
         ExitHandler::dispatch_on_exit(self);
         self.flush_before_exit();
         bun_core::Output::flush();
@@ -147,14 +174,55 @@ impl VirtualMachine {
         group.is_exit_requested.store(true, Ordering::Release);
         group.root_handle.request_termination();
 
-        let _blocking = Blocking::enter();
-        let start = Instant::now();
-        while !group.is_root_exiting.load(Ordering::Acquire) {
-            if start.elapsed() > PATIENCE {
-                bun_core::Global::exit(u32::from(self.exit_handler.exit_code.get()));
-            }
-            std::thread::sleep(Duration::from_millis(1));
+        if !wait_until(PATIENCE, || group.is_root_exiting.load(Ordering::Acquire)) {
+            bun_core::Global::exit(u32::from(self.exit_handler.exit_code.get()));
         }
+    }
+}
+
+fn wait_until(patience: Duration, is_done: impl Fn() -> bool) -> bool {
+    let _blocking = Blocking::enter();
+    let start = Instant::now();
+    while !is_done() {
+        if start.elapsed() > patience {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    true
+}
+
+/// Waits while another thread is exiting, until that terminates this one. False if it is this thread's turn already.
+// HOST_EXPORT(Bun__JSThreads__takeTurnToExit, c)
+pub fn take_turn_to_exit(vm: &VirtualMachine) -> bool {
+    // An `exit` listener can be waiting for this thread.
+    const PATIENCE: Duration = Duration::from_secs(5);
+
+    let Some(Group { exiting, .. }) = vm.js_thread_group().map(Arc::as_ref) else {
+        return false;
+    };
+    let (nobody, this) = (core::ptr::null_mut(), core::ptr::from_ref(vm).cast_mut());
+    if exiting.load(Ordering::Relaxed) == this {
+        return false;
+    }
+    let may_go_on = || {
+        !vm.script_allowed()
+            || (exiting.compare_exchange(nobody, this, Ordering::Acquire, Ordering::Relaxed))
+                .is_ok()
+    };
+    if !may_go_on() && !wait_until(PATIENCE, may_go_on) {
+        exiting.store(this, Ordering::Relaxed);
+    }
+    true
+}
+
+/// `process.exit()` is returning. Script goes on if it threw, or if `process.reallyExit` was replaced.
+// HOST_EXPORT(Bun__JSThreads__didNotExit, c)
+pub fn did_not_exit(vm: &VirtualMachine) {
+    if let Some(group) = vm.js_thread_group()
+        && vm.script_allowed()
+    {
+        (group.exiting).store(core::ptr::null_mut(), Ordering::Release);
     }
 }
 
@@ -191,7 +259,12 @@ pub(crate) fn will_run_tasks(vm: &VirtualMachine) {
 // HOST_EXPORT(Bun__JSThreads__willStartThread, c)
 pub fn will_start_thread(vm: &VirtualMachine) -> *const c_void {
     let group = vm.js_thread_group.get_or_init(|| Arc::new(Group::new(vm)));
-    group.root_handle.add_keep_alive(1);
+    if vm.is_js_thread() {
+        group.root_handle.add_keep_alive(1);
+    } else {
+        // At once: a count that went up and down between two looks would hide the thread's last task.
+        vm.event_loop().ref_keep_alive();
+    }
     core::ptr::from_ref(group).cast()
 }
 
@@ -296,6 +369,7 @@ pub fn attach_global(vm: &VirtualMachine, global: &JSGlobalObject) {
 #[unsafe(no_mangle)]
 unsafe extern "C" fn Bun__JSThreads__runThread(call_function: *const c_void) {
     let vm = VirtualMachine::get();
+    vm.is_idle_js_thread.store(false, Ordering::Relaxed);
     vm.take_realm_settings();
     {
         let _scope = vm.event_loop().enter_scope();
@@ -306,14 +380,63 @@ unsafe extern "C" fn Bun__JSThreads__runThread(call_function: *const c_void) {
         });
     }
 
-    // What is left was unref'd, and must not go on as part of the next thread. Closing it calls
-    // listeners, which can start more.
-    run_event_loop(vm);
-    while vm.script_allowed() && vm.close_what_js_thread_left_open() {
+    let group = vm.js_thread_group().expect("a thread has a group");
+    loop {
         run_event_loop(vm);
+        if group.is_root_exiting.load(Ordering::Acquire) {
+            break;
+        }
+        close_what_is_left(vm);
+        if !vm.script_allowed() || try_become_idle(vm) {
+            break;
+        }
     }
-    vm.unhandled_error_counter.set(0);
+    vm.close_sqlite_databases_for_exit();
     bun_core::Output::flush();
+}
+
+/// It was unref'd, and must not go on as part of the next thread. Nor must what its `close`
+/// listeners start, which is often a timer to connect again.
+fn close_what_is_left(vm: &VirtualMachine) {
+    let _ending = vm.is_ending_js_thread.raise_for_scope();
+    for step in [VirtualMachine::tick, VirtualMachine::auto_tick_active]
+        .iter()
+        .cycle()
+    {
+        vm.close_what_js_thread_left_open();
+        if !vm.script_allowed()
+            || !vm.is_event_loop_alive_despite_errors()
+            || vm.event_loop().has_concurrent_tasks()
+        {
+            return;
+        }
+        step(vm);
+    }
+}
+
+/// False if a task has come whose sender did not see that.
+fn try_become_idle(vm: &VirtualMachine) -> bool {
+    vm.is_idle_js_thread.store(true, Ordering::Release);
+    fence(Ordering::SeqCst);
+    !(vm.event_loop().has_concurrent_tasks() && vm.is_idle_js_thread.swap(false, Ordering::AcqRel))
+}
+
+/// A task has been posted to `vm`. If its thread has ended, nothing is running its event loop.
+///
+/// # Safety
+/// `vm` is alive. Any thread.
+#[cold]
+pub(crate) unsafe fn did_post_task(vm: *const VirtualMachine) {
+    // SAFETY: fn contract. The fields that are read here are atomic, or do not change once it has been idle.
+    unsafe {
+        let is_idle = &(*vm).is_idle_js_thread;
+        fence(Ordering::SeqCst);
+        if is_idle.load(Ordering::Relaxed) && is_idle.swap(false, Ordering::AcqRel) {
+            let group = (*vm).js_thread_group.get().expect("a thread has a group");
+            group.root_handle.add_keep_alive(1);
+            Bun__JSThreads__resume(&*(*vm).jsc_vm.get());
+        }
+    }
 }
 
 fn run_event_loop(vm: &VirtualMachine) {
@@ -343,7 +466,10 @@ pub fn will_destroy_vm(vm: &VirtualMachine) {
 /// root's own thread, it ends the process or the Worker.
 fn on_unhandled_error(vm: &VirtualMachine, global: &JSGlobalObject, error: JSValue) {
     let group = vm.js_thread_group().expect("a thread has a group");
+    // Where it is not fatal, it does not stop this event loop either.
+    vm.unhandled_error_counter.set(0);
     if let Some(worker) = vm.worker_ref() {
+        take_turn_to_exit(vm);
         crate::web_worker::on_unhandled_rejection(vm, global, error);
         return worker.exit();
     }
@@ -354,7 +480,11 @@ fn on_unhandled_error(vm: &VirtualMachine, global: &JSGlobalObject, error: JSVal
         });
     }
     vm.run_error_handler(error, None);
-    if !group.root_outlives_errors {
+    if group.root_outlives_errors {
+        return;
+    }
+    take_turn_to_exit(vm);
+    if vm.script_allowed() {
         vm.exit_handler.exit_code.set(1);
         vm.exit_from_js_thread();
     }
@@ -362,7 +492,8 @@ fn on_unhandled_error(vm: &VirtualMachine, global: &JSGlobalObject, error: JSVal
 
 pub type PostedFunction = fn(&JSGlobalObject, JSValue) -> JsResult<()>;
 
-fn post(to: &VmHandle, global: &JSGlobalObject, value: JSValue, function: PostedFunction) {
+/// Calls `function` with `value` in a task of `to`, which is a thread of the same realm.
+pub fn post(to: &VmHandle, global: &JSGlobalObject, value: JSValue, function: PostedFunction) {
     unsafe extern "C" fn run(global: &JSGlobalObject, value: JSValue, function: *const ()) {
         // SAFETY: it is the argument of `post`.
         let function = unsafe { core::mem::transmute::<*const (), PostedFunction>(function) };
@@ -375,17 +506,17 @@ fn post(to: &VmHandle, global: &JSGlobalObject, value: JSValue, function: Posted
     drop(to.post::<CppTask>(task));
 }
 
-/// Calls `function` with `cell` in a task of the native thread that allocated it. If that is between
-/// two `new Thread`s, the task waits for the next.
-pub fn post_to_owner(global: &JSGlobalObject, cell: JSValue, function: PostedFunction) {
+/// The native thread that allocated `cell`.
+pub fn owner_of(cell: JSValue) -> VmHandle {
     let owner = Bun__JSThreads__ownerOf(cell).cast::<VirtualMachine>();
     // SAFETY: a VM outlives its cells. The handle is for other threads.
-    post(
-        unsafe { owner.as_ref() }.handle_ref(),
-        global,
-        cell,
-        function,
-    );
+    unsafe { owner.as_ref() }.handle_ref().clone()
+}
+
+/// Calls `function` with `cell` in a task of the native thread that allocated it. If the `Thread`
+/// that did has ended, the task is part of a later one.
+pub fn post_to_owner(global: &JSGlobalObject, cell: JSValue, function: PostedFunction) {
+    post(&owner_of(cell), global, cell, function);
 }
 
 /// Calls `function` with `value` in a task of the thread that made the realm.

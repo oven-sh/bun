@@ -1603,7 +1603,7 @@ static NEVER_INLINE void leaveRejectionToThreadOfPromise(GlobalObject* globalObj
 static NEVER_INLINE void didHandleReportedRejection(GlobalObject* globalObject, JSPromise* promise)
 {
     VM& vm = globalObject->vm();
-    if (!Bun::isOfOtherThread(vm, promise))
+    if (!Bun::belongsToAnotherThread(promise))
         return Bun__handleHandledPromise(globalObject, promise);
     Bun::postToThreadOf(promise, [realm = Strong<GlobalObject>(vm, globalObject), promise = Strong<JSPromise>(vm, promise)] {
         Bun__handleHandledPromise(realm.get(), promise.get());
@@ -2290,7 +2290,7 @@ JSC_DEFINE_HOST_FUNCTION(jsBunPokePromiseAsHandled, (JSGlobalObject*, CallFrame*
 // isReadableStream()/isWritableStream() first, so the argument is always one of the two.
 JSC_DEFINE_HOST_FUNCTION(jsWebStreamClosedPromise, (JSGlobalObject * globalObject, CallFrame* callFrame))
 {
-    if (Bun::throwIfStreamOfOtherThread(globalObject, callFrame->argument(0))) [[unlikely]]
+    if (Bun::throwIfOfAnotherThread(globalObject, callFrame->argument(0))) [[unlikely]]
         return {};
     JSValue streamValue = callFrame->argument(0);
     if (auto* readable = dynamicDowncast<WebCore::JSReadableStream>(streamValue))
@@ -2307,7 +2307,7 @@ JSC_DEFINE_HOST_FUNCTION(jsWebStreamClosedPromise, (JSGlobalObject * globalObjec
 // never sets kControllerErrorFunction on one), so the throw below is reachable, not dead code.
 JSC_DEFINE_HOST_FUNCTION(jsWebStreamControllerError, (JSGlobalObject * globalObject, CallFrame* callFrame))
 {
-    if (Bun::throwIfStreamOfOtherThread(globalObject, callFrame->argument(0))) [[unlikely]]
+    if (Bun::throwIfOfAnotherThread(globalObject, callFrame->argument(0))) [[unlikely]]
         return {};
     auto scope = DECLARE_THROW_SCOPE(getVM(globalObject));
     JSValue streamValue = callFrame->argument(0);
@@ -3901,7 +3901,7 @@ void GlobalObject::handleRejectedPromises()
             auto* promise = static_cast<JSC::JSPromise*>(promises.at(i).asCell());
             if (promise->isHandled())
                 continue;
-            if (Bun::isOfOtherThread(virtual_machine, promise)) [[unlikely]] {
+            if (Bun::belongsToAnotherThread(promise)) [[unlikely]] {
                 leaveRejectionToThreadOfPromise(this, m_aboutToBeNotifiedRejectedPromises, promise, rejectionOwners.at(i).getObject());
                 continue;
             }

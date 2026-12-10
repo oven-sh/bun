@@ -423,6 +423,16 @@ const cases = {
     });
   },
 
+  async "threads share a FileHandle"() {
+    const handle = await require("node:fs/promises").open("shared.txt", "w+");
+    let closes = 0;
+    handle.on("close", () => closes++);
+    await race(id => Promise.all(Array.from({ length: 500 }, (_, i) => handle.write(String(id), i * 4 + id))));
+    assert.strictEqual(await handle.readFile("utf8"), Buffer.alloc(2000, "0123").toString());
+    await race(() => handle.close());
+    assert.deepStrictEqual([handle.fd, closes], [-1, 1]);
+  },
+
   async "node:diagnostics_channel"() {
     const channels = await race(id => {
       const dc = require("node:diagnostics_channel");

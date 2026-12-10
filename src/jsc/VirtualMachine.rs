@@ -1530,6 +1530,7 @@ impl VirtualMachine {
             || self.has_handles(timers.holds_loop_ref, refs)
             || self.has_handles_off_the_loop()
             || crate::cpp::Bun__hasDeferredWorkNotKeepingEventLoopAlive(self.global())
+            || crate::cpp::Bun__FFI__hasThreadsafeCallbacks()
     }
 
     /// Handles that wake the loop from their own thread: a `Worker`, `fs.watch()`, a napi threadsafe function.
@@ -3266,7 +3267,7 @@ impl VirtualMachine {
     }
 
     /// `loadEntryPoint(entry_path)` — `reload_entry_point` + spin until the
-    /// returned promise settles.
+    /// returned promise settles, or until nothing is left that could settle it.
     pub fn load_entry_point(
         &self,
         entry_path: Option<&[u8]>,
@@ -3294,7 +3295,8 @@ impl VirtualMachine {
             if promise.status() == crate::js_promise::Status::Rejected {
                 return Ok(promise);
             }
-            let _ = self.wait_for_promise(jsc::AnyPromise(promise));
+            // With nothing left it stays pending, for `report_unsettled_entry_point` after 'beforeExit'.
+            let _ = (self.event_loop()).wait_for_entry_point(jsc::AnyPromise(promise));
         }
 
         Ok(self.pending_internal_promise().unwrap_or(promise))

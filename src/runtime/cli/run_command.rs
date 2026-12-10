@@ -1565,45 +1565,18 @@ impl Run<'_> {
                 vm.auto_tick_active();
             }
 
-            if ctx.runtime_options.eval.eval_and_print {
-                let to_print: JSValue = 'brk: {
-                    let result = vm
-                        .entry_point_result
-                        .value
-                        .get()
-                        .get()
-                        .unwrap_or(JSValue::UNDEFINED);
-                    if let Some(promise) = result.as_any_promise() {
-                        match promise.status() {
-                            PromiseStatus::Pending => {
-                                result.then2(
-                                    global,
-                                    JSValue::UNDEFINED,
-                                    crate::generated_bindgen::hw_exports::Bun__onResolveEntryPointResult,
-                                    crate::generated_bindgen::hw_exports::Bun__onRejectEntryPointResult,
-                                );
-                                vm.tick();
-                                vm.auto_tick_active();
-                                while vm.is_event_loop_alive() {
-                                    vm.tick();
-                                    vm.auto_tick_active();
-                                }
-                                break 'brk result;
-                            }
-                            _ => break 'brk promise.result(vm.jsc_vm()),
-                        }
-                    }
-                    result
-                };
-                bun_jsc::ConsoleObject::message_with_type_and_level(
-                    bun_jsc::ConsoleObject::MessageType::Log,
-                    bun_jsc::ConsoleObject::MessageLevel::Log,
-                    global,
-                    &[to_print],
-                );
+            let prints = ctx.runtime_options.eval.eval_and_print;
+            let entry_is_pending = (vm.pending_internal_promise())
+                .is_some_and(|it| it.status() == PromiseStatus::Pending);
+            if prints && !entry_is_pending {
+                print_entry_point_result(vm, global);
             }
 
             vm.on_before_exit();
+
+            if entry_is_pending {
+                unsettled_entry_point(vm, global, prints);
+            }
         }
 
         if !vm.log.msgs.is_empty() {
@@ -1637,6 +1610,91 @@ impl Run<'_> {
             crate::napi::fix_dead_code_elimination
         );
         vm.global_exit();
+    }
+}
+
+/// `--print`
+fn print_entry_point_result(vm: &VirtualMachine, global: &JSGlobalObject) {
+    let to_print: JSValue = 'brk: {
+        let result = vm
+            .entry_point_result
+            .value
+            .get()
+            .get()
+            .unwrap_or(JSValue::UNDEFINED);
+        if let Some(promise) = result.as_any_promise() {
+            match promise.status() {
+                PromiseStatus::Pending => {
+                    result.then2(
+                        global,
+                        JSValue::UNDEFINED,
+                        crate::generated_bindgen::hw_exports::Bun__onResolveEntryPointResult,
+                        crate::generated_bindgen::hw_exports::Bun__onRejectEntryPointResult,
+                    );
+                    vm.tick();
+                    vm.auto_tick_active();
+                    while vm.is_event_loop_alive() {
+                        vm.tick();
+                        vm.auto_tick_active();
+                    }
+                    break 'brk result;
+                }
+                _ => break 'brk promise.result(vm.jsc_vm()),
+            }
+        }
+        result
+    };
+    bun_jsc::ConsoleObject::message_with_type_and_level(
+        bun_jsc::ConsoleObject::MessageType::Log,
+        bun_jsc::ConsoleObject::MessageLevel::Log,
+        global,
+        &[to_print],
+    );
+}
+
+/// Nothing was left that could settle the entry point, except perhaps a 'beforeExit' listener, and those have run.
+#[cold]
+#[inline(never)]
+#[cfg_attr(
+    any(target_os = "linux", target_os = "android"),
+    unsafe(link_section = ".text.unlikely.unsettled_entry_point")
+)]
+fn unsettled_entry_point(vm: &VirtualMachine, global: &JSGlobalObject, prints: bool) {
+    let Some(promise) = vm.pending_internal_promise() else {
+        return;
+    };
+    // A rejection of the last turn still has to reach its listeners, and they can settle the entry point or start work.
+    let has_jobs = || bun_jsc::cpp::Bun__hasJobsForCheckpoint(global);
+    while promise.status() == PromiseStatus::Pending && (has_jobs() || vm.is_event_loop_alive()) {
+        let mut loop_was_alive = false;
+        while vm.is_event_loop_alive() || has_jobs() {
+            vm.tick();
+            if vm.is_event_loop_alive() {
+                vm.auto_tick_active();
+                loop_was_alive = true;
+            }
+        }
+        // As in Node, 'beforeExit' comes again only behind work of the loop.
+        if !loop_was_alive || vm.unhandled_error_counter.get() > 0 {
+            break;
+        }
+        vm.on_before_exit();
+    }
+    match promise.status() {
+        PromiseStatus::Pending => vm.report_unsettled_entry_point(),
+        PromiseStatus::Fulfilled => {
+            if prints {
+                print_entry_point_result(vm, global);
+            }
+        }
+        PromiseStatus::Rejected => {
+            let is_rejection = !vm.entry_point_is_commonjs();
+            let handled = vm.uncaught_exception(global, promise.result(vm.jsc_vm()), is_rejection);
+            promise.set_handled();
+            if !handled {
+                exit_with_unhandled_note(vm);
+            }
+        }
     }
 }
 

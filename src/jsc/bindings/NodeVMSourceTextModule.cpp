@@ -355,7 +355,7 @@ JSValue NodeVMSourceTextModule::link(JSGlobalObject* globalObject, JSArray* spec
                 Bun::ERR::INVALID_THIS(scope, globalObject, "Module"_s);
                 return {};
             }
-            if (Bun::throwIfOfOtherThread(globalObject, moduleNative, "A vm.Module"_s)) [[unlikely]]
+            if (Bun::throwIfOfAnotherThread(globalObject, moduleNative)) [[unlikely]]
                 return {};
             AbstractModuleRecord* resolvedRecord = moduleNative->moduleRecord(globalObject);
             RETURN_IF_EXCEPTION(scope, {});

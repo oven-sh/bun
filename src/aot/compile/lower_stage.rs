@@ -40,7 +40,7 @@ use bun_sema::check::aot::{
 use bun_sema::hir_from_data::DataValue;
 use bun_sema::import_sites::ImportSiteKind;
 use bun_sema::messages;
-use bun_sema::program::{FileId, FileRole, Files};
+use bun_sema::program::{FileId, FileRole, Files, THREAD_DECLARATIONS_PATH};
 use bun_sema::util::SharedSort;
 use bun_sema_driver::{
     self as driver, BuildDiagnostic, CheckedProgram, CompileRequest, Incomplete, PartsOfVisit,
@@ -84,6 +84,7 @@ struct ViewsOfProject<'a> {
     list_own_modules: &'a dyn Fn() -> FxHashMap<Vec<u8>, FileId>,
     /// The position is not in code that the executable leaves out: a function that nothing calls, a branch that never runs.
     is_checked_by_build: &'a dyn Fn(FileId, u32) -> bool,
+    has_thread_declarations: bool,
 }
 
 struct DecidedProject {
@@ -746,6 +747,7 @@ impl Build<'_> {
             is_own_module: &is_own_module,
             list_own_modules: &list_own_modules,
             is_checked_by_build: &is_checked_by_build,
+            has_thread_declarations: files.has_thread_declarations(),
         };
         self.keep_what_project_itself_reports(&mut found, &views, |it| {
             let file = it.diagnostic.file;
@@ -857,6 +859,10 @@ impl Build<'_> {
         let read_texts_of_build = || {
             let mut texts = read_texts_of_build();
             texts.extend([promised_types()]);
+            texts.extend(views.has_thread_declarations.then(|| {
+                let path = THREAD_DECLARATIONS_PATH.to_vec();
+                (path, runtime_types::thread_declarations().to_vec())
+            }));
             texts
         };
         let request = driver::Request {
@@ -881,6 +887,7 @@ impl Build<'_> {
                 takes_aot_sources_last: true,
                 shares_every_file: true,
                 declarations_of_last_resort: Some(runtime_types::PROMISED_TYPES_PATH),
+                has_thread_declarations: views.has_thread_declarations,
                 ..Default::default()
             },
             stops_like_tsc: false,

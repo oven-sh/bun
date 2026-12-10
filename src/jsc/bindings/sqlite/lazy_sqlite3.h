@@ -68,6 +68,8 @@ typedef int (*lazy_sqlite3_db_config_type)(sqlite3*, int op, ...);
 typedef const char* (*lazy_sqlite3_db_filename_type)(sqlite3*, const char* zDbName);
 typedef sqlite3* (*lazy_sqlite3_db_handle_type)(sqlite3_stmt*);
 typedef int (*lazy_sqlite3_busy_timeout_type)(sqlite3*, int ms);
+typedef void (*lazy_sqlite3_progress_handler_type)(sqlite3*, int, int (*)(void*), void*);
+typedef sqlite3_vfs* (*lazy_sqlite3_vfs_find_type)(const char*);
 typedef int (*lazy_sqlite3_wal_checkpoint_v2_type)(sqlite3*, const char* zDb, int eMode, int* pnLog, int* pnCkpt);
 typedef const char* (*lazy_sqlite3_bind_parameter_name_type)(sqlite3_stmt*, int);
 typedef int (*lazy_sqlite3_exec_type)(sqlite3*, const char* sql, int (*callback)(void*, int, char**, char**), void*, char** errmsg);
@@ -138,6 +140,8 @@ inline lazy_sqlite3_changes64_type lazy_sqlite3_changes64;
 inline lazy_sqlite3_clear_bindings_type lazy_sqlite3_clear_bindings;
 inline lazy_sqlite3_close_v2_type lazy_sqlite3_close_v2;
 inline lazy_sqlite3_busy_timeout_type lazy_sqlite3_busy_timeout;
+inline lazy_sqlite3_progress_handler_type lazy_sqlite3_progress_handler;
+inline lazy_sqlite3_vfs_find_type lazy_sqlite3_vfs_find;
 inline lazy_sqlite3_wal_checkpoint_v2_type lazy_sqlite3_wal_checkpoint_v2;
 inline lazy_sqlite3_file_control_type lazy_sqlite3_file_control;
 inline lazy_sqlite3_column_blob_type lazy_sqlite3_column_blob;
@@ -234,6 +238,8 @@ inline lazy_sqlite3changeset_apply_type lazy_sqlite3changeset_apply;
 #define sqlite3_clear_bindings lazy_sqlite3_clear_bindings
 #define sqlite3_close_v2 lazy_sqlite3_close_v2
 #define sqlite3_busy_timeout lazy_sqlite3_busy_timeout
+#define sqlite3_progress_handler lazy_sqlite3_progress_handler
+#define sqlite3_vfs_find lazy_sqlite3_vfs_find
 #define sqlite3_wal_checkpoint_v2 lazy_sqlite3_wal_checkpoint_v2
 #define sqlite3_file_control lazy_sqlite3_file_control
 #define sqlite3_column_blob lazy_sqlite3_column_blob
@@ -387,6 +393,8 @@ inline int lazyLoadSQLiteUnlocked(WTF::String* errorMessage = nullptr)
     lazy_sqlite3_clear_bindings = (lazy_sqlite3_clear_bindings_type)dlsym(sqlite3_handle, "sqlite3_clear_bindings");
     lazy_sqlite3_close_v2 = (lazy_sqlite3_close_v2_type)dlsym(sqlite3_handle, "sqlite3_close_v2");
     lazy_sqlite3_busy_timeout = (lazy_sqlite3_busy_timeout_type)dlsym(sqlite3_handle, "sqlite3_busy_timeout");
+    lazy_sqlite3_progress_handler = (lazy_sqlite3_progress_handler_type)dlsym(sqlite3_handle, "sqlite3_progress_handler");
+    lazy_sqlite3_vfs_find = (lazy_sqlite3_vfs_find_type)dlsym(sqlite3_handle, "sqlite3_vfs_find");
     lazy_sqlite3_wal_checkpoint_v2 = (lazy_sqlite3_wal_checkpoint_v2_type)dlsym(sqlite3_handle, "sqlite3_wal_checkpoint_v2");
     lazy_sqlite3_file_control = (lazy_sqlite3_file_control_type)dlsym(sqlite3_handle, "sqlite3_file_control");
     lazy_sqlite3_column_blob = (lazy_sqlite3_column_blob_type)dlsym(sqlite3_handle, "sqlite3_column_blob");

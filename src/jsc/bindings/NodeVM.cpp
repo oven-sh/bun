@@ -1141,7 +1141,7 @@ void NodeVMGlobalObject::drainOwnMicrotasks()
         return;
 
     VM& vm = this->vm();
-    if (Bun::isOfOtherThread(vm, this)) [[unlikely]]
+    if (Bun::belongsToAnotherThread(this)) [[unlikely]]
         return;
     // Same drain mode as VM::drainMicrotasks so process.nextTick interop
     // (the microtask tick callback) keeps working inside the checkpoint.

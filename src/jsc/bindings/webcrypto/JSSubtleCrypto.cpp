@@ -159,7 +159,7 @@ static SubtleCrypto& subtleCryptoOfThisThread(JSSubtleCrypto& shared)
     if (!threadsEnabled()) [[likely]]
         return shared.wrapped();
     VM& vm = shared.vm();
-    if (!Bun::isOfOtherThread(vm, &shared))
+    if (!Bun::belongsToAnotherThread(&shared))
         return shared.wrapped();
     auto* globalObject = defaultGlobalObject(vm);
     auto* context = globalObject->scriptExecutionContext();

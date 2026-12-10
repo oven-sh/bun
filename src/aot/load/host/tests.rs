@@ -1255,6 +1255,23 @@ fn bundled_function_may_end_behind_a_template_or_before_a_comment() {
 }
 
 #[test]
+fn footer_inside_the_bundled_function_is_parsed_with_the_body() {
+    let head = "// @bun @bun-cjs\n(function(exports, require, module, __filename, __dirname) {";
+    let tail =
+        "})\n\n//# debugId=24CCD3B14829007064756E2164756E21\n//# sourceMappingURL=a.js.map\n";
+    let code = format!("{head}module.exports = 1;\n\nconsole.log(module.exports);\n{tail}");
+    let comment = format!("{head}module.exports = 1;\n\n// license\n{tail}");
+    let files = [("code.js", &*code), ("comment.js", &*comment)];
+    with_host(&files, |fixture| {
+        for (path, statements) in [(&b"/project/code.js"[..], 2), (b"/project/comment.js", 1)] {
+            let bundled = fixture.parse(path, BY_NAME);
+            assert_eq!(bundled.hir.ids(bundled.hir.body).len(), statements);
+            assert!(fixture.take_messages().is_empty());
+        }
+    });
+}
+
+#[test]
 fn file_marked_as_bundled_commonjs_without_the_function_is_refused() {
     let files = [("bare.js", "// @bun @bun-cjs\nmodule.exports = 1;")];
     with_host(&files, |fixture| {

@@ -420,8 +420,9 @@ pub(crate) fn post_process_js_chunk(
 
     // Add @bun comments and CJS wrapper start for each chunk when targeting Bun.
     let is_bun = c.graph.ast.items_target()[chunk.entry_point.source_index() as usize].is_bun();
+    let is_bun_cjs = is_bun && output_format == options::OutputFormat::Cjs;
     if is_bun {
-        if c.options.generate_bytecode_cache && output_format == options::OutputFormat::Cjs {
+        if c.options.generate_bytecode_cache && is_bun_cjs {
             const INPUT: &[u8] =
                 b"// @bun @bytecode @bun-cjs\n(function(exports, require, module, __filename, __dirname) {";
             j.push_static(INPUT);
@@ -429,7 +430,7 @@ pub(crate) fn post_process_js_chunk(
         } else if c.options.generate_bytecode_cache {
             j.push_static(b"// @bun @bytecode\n");
             line_offset.advance(b"// @bun @bytecode\n");
-        } else if output_format == options::OutputFormat::Cjs {
+        } else if is_bun_cjs {
             const INPUT: &[u8] =
                 b"// @bun @bun-cjs\n(function(exports, require, module, __filename, __dirname) {";
             j.push_static(INPUT);
@@ -741,16 +742,13 @@ pub(crate) fn post_process_js_chunk(
                 line_offset.advance(str);
             }
         }
-        options::OutputFormat::Cjs => {
-            if is_bun {
-                j.push_static(b"})\n");
-                line_offset.advance(b"})\n");
-            }
-        }
         _ => {}
     }
 
-    j.ensure_newline_at_end();
+    // With no footer, minified `@bun-cjs` output keeps `})` right after the last statement.
+    if !is_bun_cjs || !c.options.footer.is_empty() {
+        j.ensure_newline_at_end();
+    }
     // TODO: maybeAppendLegalComments
 
     if !c.options.footer.is_empty() {
@@ -762,6 +760,12 @@ pub(crate) fn post_process_js_chunk(
         line_offset.advance(c.options.footer);
         j.push_static(b"\n");
         line_offset.advance(b"\n");
+    }
+
+    // `})` comes last: the loader calls the file's completion value, which code behind it would replace.
+    if is_bun_cjs {
+        j.push_static(b"})\n");
+        line_offset.advance(b"})\n");
     }
 
     // SAFETY: every borrowed node in `j` points into `chunk.compile_results_for_chunk`

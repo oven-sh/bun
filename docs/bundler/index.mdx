@@ -1280,6 +1280,8 @@ A footer added to the final bundle. This can be a comment block for a license or
   </Tab>
 </Tabs>
 
+With `format: "cjs"` and `target: "bun"`, Bun wraps each JavaScript entry point and chunk that runs in Bun in a function. The banner and the footer go inside that function, so footer code runs after the module and can use `module`, `exports` and `require`. A declaration in the banner or the footer is local to that function and does not define a global. The browser chunks of an HTML import have no wrapper. Bun adds the same banner and footer to them at the top level.
+
 ### drop
 
 Removes function calls from a bundle. For example, `--drop=console` removes all calls to `console.log`. Bun also removes the arguments to dropped calls, even if they have side effects. Dropping `debugger` removes all `debugger` statements.

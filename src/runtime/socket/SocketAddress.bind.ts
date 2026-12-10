@@ -10,7 +10,6 @@ export const SocketAddress = b.class({
   construct: { args: { options: b.any }, capability: "js", throws: true, length: 0 },
   proto: {
     address: { getter: b.any.returning("string"), cache: true, capability: "js", throws: true },
-    addrfamily: { getter: b.u16, configurable: false, pure: true },
     family: { getter: b.string.local, cache: true, capability: "heap" },
     flowlabel: { getter: b.u32, pure: true },
     port: { getter: b.u16, pure: true },

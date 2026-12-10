@@ -15,6 +15,9 @@ export const BlockList = b.class({
     addRange: { ...js, args: { start: b.any, end: b.any, family: b.any }, length: 2 },
     addSubnet: { ...js, args: { network: b.any, prefix: b.any, family: b.any }, length: 2 },
     check: { ...js, args: { address: b.any, family: b.any }, returns: b.bool, length: 1 },
+    /** `data` is what `toJSON()` returned, or that as JSON. */
+    fromJSON: { ...js, args: { data: b.any } },
+    toJSON: { ...js, returns: b.any.returning("Array") },
     rules: { ...js, getter: b.any.returning("Array") },
   },
   static: {

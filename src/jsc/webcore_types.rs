@@ -972,6 +972,7 @@ pub mod serializable {
         Blob,
         BlockList,
         Histogram,
+        SocketAddress,
     }
 
     /// What an object and its clones have in common.
@@ -995,7 +996,7 @@ pub mod serializable {
         }
     }
 
-    /// `None` unless it is a `BlockList` or a `Histogram`.
+    /// `None` unless it is a `BlockList`, a `Histogram` or a `SocketAddress`.
     pub(crate) fn share(value: JSValue) -> Option<Box<dyn Shared>> {
         __bun_share_with_clones(value)
     }

@@ -80,17 +80,12 @@ impl Options {
             AF::INET
         };
 
-        // required. Validated by `validatePort`.
         let _port: u16 = if let Some(p) = obj.get(global, "port")? {
-            // Note: shim until `JSValue::is_finite` lands in bun_jsc.
-            if !(p.is_number() && p.as_number().is_finite()) {
-                return Err(Self::throw_bad_port(global, p));
-            }
-            let port32 = p.to_int32();
-            if port32 < 0 || port32 > i32::from(u16::MAX) {
-                return Err(Self::throw_bad_port(global, p));
-            }
-            u16::try_from(port32).expect("int cast")
+            let name = BunString::static_("options.port").to_js(global)?;
+            let port = bun_jsc::from_js_host_call(global, || {
+                Bun__NodeValidator__validatePort(global, p, name, JSValue::TRUE)
+            })?;
+            u16::try_from(port.to_int32()).expect("validatePort gives a port")
         } else {
             0
         };
@@ -126,25 +121,16 @@ impl Options {
             flowlabel: _flowlabel,
         })
     }
+}
 
-    fn throw_bad_port(global: &JSGlobalObject, port_: JSValue) -> JsError {
-        let Ok(ty) = JSGlobalObject::determine_specific_type(global, port_) else {
-            return global
-                .err(
-                    bun_jsc::ErrorCode::SOCKET_BAD_PORT,
-                    format_args!("The \"options.port\" argument must be a valid IP port number."),
-                )
-                .throw();
-        };
-        global
-            .err(
-                bun_jsc::ErrorCode::SOCKET_BAD_PORT,
-                format_args!(
-                    "The \"options.port\" argument must be a valid IP port number. Got {ty}."
-                ),
-            )
-            .throw()
-    }
+bun_jsc::jsc_abi_extern! {
+    /// Node's `validatePort(port, name, allowZero)`: a numeric string is a port too.
+    safe fn Bun__NodeValidator__validatePort(
+        global: &JSGlobalObject,
+        port: JSValue,
+        name: JSValue,
+        allow_zero: JSValue,
+    ) -> JSValue;
 }
 
 // =============================================================================
@@ -422,6 +408,14 @@ unsafe extern "C" {
 // =============================================================================
 
 impl SocketAddress {
+    /// What a structured clone of this is made from.
+    pub(crate) fn from_sockaddr(addr: sockaddr) -> Self {
+        Self {
+            _addr: addr,
+            _presentation: JsCell::new(BunString::DEAD),
+        }
+    }
+
     pub(crate) fn get_address(&self, cx: &mut JsScope<'_>) -> JsResult<JSValue> {
         let global = cx.global();
         // toJS increments ref count
@@ -462,8 +456,7 @@ impl SocketAddress {
 
     /// `sockaddr.family`
     ///
-    /// Returns a string representation of this address' family. Use `getAddrFamily`
-    /// for the numeric value.
+    /// Returns a string representation of this address' family.
     ///
     /// NOTE: node's `net.SocketAddress` wants `"ipv4"` and `"ipv6"` while Bun's APIs
     /// use `"IPv4"` and `"IPv6"`. This is annoying.
@@ -472,11 +465,6 @@ impl SocketAddress {
             AF::INET => CommonString::Ipv4Lower,
             AF::INET6 => CommonString::Ipv6Lower,
         })
-    }
-
-    /// `sockaddr.addrfamily`
-    pub(crate) fn get_addrfamily(&self) -> u16 {
-        self.family() as u16
     }
 
     /// NOTE: this returns whatever address-family value the system uses,
@@ -533,8 +521,8 @@ impl SocketAddress {
                 mut put: impl FnMut(&'static [u8], JSValue) -> JsResult<()>,
             ) -> JsResult<()> {
                 put(b"address", self.address)?;
-                put(b"family", self.family)?;
                 put(b"port", self.port)?;
+                put(b"family", self.family)?;
                 put(b"flowlabel", self.flowlabel)?;
                 Ok(())
             }

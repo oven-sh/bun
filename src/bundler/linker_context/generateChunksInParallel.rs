@@ -177,6 +177,7 @@ pub(crate) fn generate_chunks_in_parallel<'a, const IS_DEV_SERVER: bool>(
             // Without code splitting a failing file is printed once per chunk
             // that includes it; report each file once.
             let mut reported_sources = AutoBitSet::init_empty(c.parse_graph().input_files.len())?;
+            let mut chains_toward_top_level_await = None;
             for chunk in chunks.iter() {
                 for compile_result in chunk.compile_results_for_chunk.iter() {
                     let message: Cow<'static, [u8]> = match compile_result {
@@ -212,6 +213,26 @@ pub(crate) fn generate_chunks_in_parallel<'a, const IS_DEV_SERVER: bool>(
                     } else {
                         None
                     };
+                    // One error at each import that the file cannot wait for, in place of a message without a position.
+                    if matches!(
+                        compile_result,
+                        CompileResult::Javascript {
+                            result: bun_js_printer::PrintResult::Err(
+                                bun_js_printer::Error::AwaitInNonAsyncWrapper
+                            ),
+                            ..
+                        }
+                    ) {
+                        let reported = c.report_await_in_non_async_wrapper(
+                            log,
+                            source_index,
+                            &mut chains_toward_top_level_await,
+                        );
+                        debug_assert!(reported);
+                        if reported {
+                            continue;
+                        }
+                    }
                     log.add_error(source, bun_ast::Loc::EMPTY, message);
                 }
             }

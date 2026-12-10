@@ -4,6 +4,10 @@ pub enum Error {
     WriteFailed,
     #[error("StackOverflow")]
     StackOverflow,
+    /// From the bundler's linker, whose print tasks report through this type: the wrapper of a
+    /// file is not an async function and its statements would `await`.
+    #[error("AwaitInNonAsyncWrapper")]
+    AwaitInNonAsyncWrapper,
     #[error(transparent)]
     Alloc(#[from] bun_alloc::AllocError),
     #[error(transparent)]
@@ -16,6 +20,7 @@ impl Error {
         match self {
             Self::WriteFailed => "WriteFailed",
             Self::StackOverflow => "StackOverflow",
+            Self::AwaitInNonAsyncWrapper => "AwaitInNonAsyncWrapper",
             Self::Alloc(_) => "OutOfMemory",
             Self::Core(e) => e.name(),
         }

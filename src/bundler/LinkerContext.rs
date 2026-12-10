@@ -1480,22 +1480,10 @@ impl<'a> LinkerContext<'_, 'a> {
                             if parent_result_tla_keyword.len > 0 {
                                 let source = &input_files[other_source_index as usize];
                                 tla_pretty_path = source.path.pretty;
-                                let mut text = Vec::new();
-                                use std::io::Write;
-                                write!(
-                                    &mut text,
-                                    "The top-level await in {} is here:",
-                                    bstr::BStr::new(tla_pretty_path)
-                                )
-                                .expect("infallible: in-memory write");
-                                notes.push(Data {
-                                    text: text.into(),
-                                    location: bun_ast::Location::init_or_null(
-                                        Some(source),
-                                        parent_result_tla_keyword,
-                                    ),
-                                    ..Default::default()
-                                });
+                                notes.push(Self::top_level_await_note(
+                                    source,
+                                    parent_result_tla_keyword,
+                                ));
                                 break;
                             }
 
@@ -1509,31 +1497,14 @@ impl<'a> LinkerContext<'_, 'a> {
 
                             other_source_index = parent_tla_check.parent;
 
-                            let mut text = Vec::new();
-                            use std::io::Write;
-                            write!(
-                                &mut text,
-                                "The file {} imports the file {} here:",
-                                bstr::BStr::new(
-                                    &input_files[parent_source_index as usize].path.pretty
-                                ),
-                                bstr::BStr::new(
-                                    &input_files[other_source_index as usize].path.pretty
-                                ),
-                            )
-                            .unwrap();
-                            notes.push(Data {
-                                text: text.into(),
-                                location: bun_ast::Location::init_or_null(
-                                    Some(&input_files[parent_source_index as usize]),
-                                    ast_import_records[parent_source_index as usize].as_slice()
-                                        [tla_checks[parent_source_index as usize]
-                                            .import_record_index
-                                            as usize]
-                                        .range,
-                                ),
-                                ..Default::default()
-                            });
+                            notes.push(Self::import_toward_top_level_await_note(
+                                &input_files[parent_source_index as usize],
+                                &input_files[other_source_index as usize],
+                                ast_import_records[parent_source_index as usize].as_slice()
+                                    [tla_checks[parent_source_index as usize].import_record_index
+                                        as usize]
+                                    .range,
+                            ));
                         }
 
                         let source: &Source = &input_files[source_index as usize];
@@ -1690,6 +1661,226 @@ impl<'a> LinkerContext<'_, 'a> {
         }
 
         Ok(true)
+    }
+
+    /// Whether `should_remove_import_export_stmt` awaits the `init_x()` that it prints for an
+    /// `import` of `record`.
+    fn import_is_awaited(&self, record: &ImportRecord) -> bool {
+        if record.flags.contains(bun_ast::ImportRecordFlags::IS_UNUSED)
+            || !record.source_index.is_valid()
+        {
+            return false;
+        }
+        let imported = record.source_index.get() as usize;
+        let imported_flags = self.graph.meta.items_flags()[imported];
+        imported_flags.wrap == WrapKind::Esm
+            && imported_flags.is_async_or_has_async_dependency
+            && self.graph.files_live.is_set(imported)
+            && !self.graph.ast.items_wrapper_ref()[imported].is_empty()
+    }
+
+    /// Logs one error for each `import` that made the print task of `source_index` return
+    /// `AwaitInNonAsyncWrapper`. Returns false if it finds none.
+    ///
+    /// `chains` is `imports_toward_top_level_await`, built for the first error of a build.
+    #[cold]
+    pub(crate) fn report_await_in_non_async_wrapper(
+        &self,
+        log: &Log,
+        source_index: crate::IndexInt,
+        chains: &mut Option<Vec<Option<(u32, u32)>>>,
+    ) -> bool {
+        let id = source_index as usize;
+        let sources = self.parse_graph().input_files.items_source();
+        let tla_keywords = self.graph.ast.items_top_level_await_keyword();
+        let import_records = self.graph.ast.items_import_records();
+        let source = &sources[id];
+        let importer_path = bun_core::fmt::quote(source.path.pretty);
+        let is_commonjs = self.graph.meta.items_flags()[id].wrap == WrapKind::Cjs;
+        // The linker sets these flags in its own copy too. The parser's copy says why the file is CommonJS.
+        let parser_flags = self.parse_graph().ast.items_flags()[id];
+        let has_direct_eval = self.graph.ast.items_module_scope()[id].contains_direct_eval;
+        let mut reported = false;
+
+        // The statements that `convert_stmts_for_chunk` lowers with
+        // `should_remove_import_export_stmt`.
+        let parts_live = &self.graph.parts_live[id];
+        for (part_index, part) in self.graph.ast.items_parts()[id]
+            .as_slice()
+            .iter()
+            .enumerate()
+        {
+            if !parts_live.is_set(part_index) {
+                continue;
+            }
+            for stmt in part.stmts.slice() {
+                let import_record_index = match stmt.data {
+                    bun_ast::StmtData::SImport(s) => s.import_record_index,
+                    bun_ast::StmtData::SExportFrom(s) => s.import_record_index,
+                    bun_ast::StmtData::SExportStar(s) if s.alias.is_some() => s.import_record_index,
+                    _ => continue,
+                };
+                let record = &import_records[id].as_slice()[import_record_index as usize];
+                if !self.import_is_awaited(record) {
+                    continue;
+                }
+                let imported = record.source_index.get() as usize;
+
+                // One note for each `import` on the way to the `await`, then one for the `await`.
+                let chains = chains.get_or_insert_with(|| self.imports_toward_top_level_await());
+                let mut notes: Vec<Data> = Vec::new();
+                let mut tla = imported;
+                while let Some((next, record_index)) = chains[tla] {
+                    notes.push(Self::import_toward_top_level_await_note(
+                        &sources[tla],
+                        &sources[next as usize],
+                        import_records[tla].as_slice()[record_index as usize].range,
+                    ));
+                    tla = next as usize;
+                }
+                debug_assert!(!tla_keywords[tla].is_empty());
+                notes.push(Self::top_level_await_note(&sources[tla], tla_keywords[tla]));
+
+                let imported_path = bun_core::fmt::quote(sources[imported].path.pretty);
+                let tla_path = bun_core::fmt::quote(sources[tla].path.pretty);
+                let specifier = bun_core::fmt::quote(record.original_path);
+                let dependency = if tla == imported {
+                    "imported file"
+                } else {
+                    "transitive dependency"
+                };
+                let mut note = |text: std::borrow::Cow<'static, [u8]>| {
+                    notes.push(Data {
+                        text,
+                        ..Default::default()
+                    })
+                };
+                let text = if is_commonjs {
+                    if has_direct_eval {
+                        note(
+                            b"This file is CommonJS because it has a direct eval and no \"export\""
+                                [..]
+                                .into(),
+                        );
+                        note(bun_ast::alloc_print(format_args!(
+                            "CommonJS modules are loaded synchronously and cannot wait for a top-level await. Add an \"export\" to this file, or call import({specifier}) in an async function",
+                        )));
+                    } else {
+                        if parser_flags.contains(AstFlags::USES_MODULE_REF) {
+                            note(b"This file is CommonJS because 'module' was used"[..].into());
+                        }
+                        if parser_flags.contains(AstFlags::USES_EXPORTS_REF) {
+                            note(b"This file is CommonJS because 'exports' was used"[..].into());
+                        }
+                        note(bun_ast::alloc_print(format_args!(
+                            "CommonJS modules are loaded synchronously and cannot wait for a top-level await. Use \"export\" in place of \"module.exports\" and \"exports\", or call import({specifier}) in an async function",
+                        )));
+                    }
+                    bun_ast::alloc_print(format_args!(
+                        "This import is not allowed because {importer_path} is bundled as CommonJS and the {dependency} {tla_path} contains a top-level await",
+                    ))
+                } else {
+                    // An `__esm` wrapper that is not async: `propagate_async_dependencies` reads a
+                    // file that is still on its stack, so it can miss a file on an import cycle.
+                    note(bun_ast::alloc_print(format_args!(
+                        "This is a limit of the bundler. To avoid it, call import({specifier}) in an async function",
+                    )));
+                    bun_ast::alloc_print(format_args!(
+                        "This import cannot be bundled because {importer_path} is on an import cycle with {imported_path} and the {dependency} {tla_path} contains a top-level await",
+                    ))
+                };
+                log.add_range_error_with_notes(
+                    Some(source),
+                    record.range,
+                    text,
+                    notes.into_boxed_slice(),
+                );
+                reported = true;
+            }
+        }
+
+        reported
+    }
+
+    /// For each file, the `import` to follow on a shortest chain of static imports to a file
+    /// with a top-level await: (imported file, import record). `None` for a file that has the
+    /// `await` itself, and for a file with no such chain.
+    #[cold]
+    fn imports_toward_top_level_await(&self) -> Vec<Option<(u32, u32)>> {
+        let tla_keywords = self.graph.ast.items_top_level_await_keyword();
+        let import_records = self.graph.ast.items_import_records();
+        let len = import_records.len();
+
+        let mut importers: Vec<Vec<(u32, u32)>> = vec![Vec::new(); len];
+        for (importer, records) in import_records.iter().enumerate() {
+            for (record_index, record) in records.as_slice().iter().enumerate() {
+                if record.kind != ImportKind::Stmt || !record.source_index.is_valid() {
+                    continue;
+                }
+                if let Some(importers) = importers.get_mut(record.source_index.get() as usize) {
+                    importers.push((importer as u32, record_index as u32));
+                }
+            }
+        }
+
+        // Breadth-first from the files with a top-level await.
+        let mut next: Vec<Option<(u32, u32)>> = vec![None; len];
+        let mut distance = vec![u32::MAX; len];
+        let mut queue: Vec<u32> = Vec::new();
+        for (file, keyword) in tla_keywords.iter().enumerate() {
+            if !keyword.is_empty() {
+                distance[file] = 0;
+                queue.push(file as u32);
+            }
+        }
+        let mut head = 0;
+        while let Some(&imported) = queue.get(head) {
+            head += 1;
+            let importer_distance = distance[imported as usize] + 1;
+            for &(importer, record_index) in &importers[imported as usize] {
+                let importer = importer as usize;
+                if distance[importer] == u32::MAX {
+                    distance[importer] = importer_distance;
+                    queue.push(importer as u32);
+                    next[importer] = Some((imported, record_index));
+                } else if distance[importer] == importer_distance
+                    && next[importer].is_some_and(|(_, first)| record_index < first)
+                {
+                    // Of two imports at the same distance, the first one in the file.
+                    next[importer] = Some((imported, record_index));
+                }
+            }
+        }
+        next
+    }
+
+    /// The note that points at the top-level await of `source`.
+    fn top_level_await_note(source: &Source, keyword: Range) -> Data {
+        bun_ast::range_data(
+            Some(source),
+            keyword,
+            bun_ast::alloc_print(format_args!(
+                "The top-level await in {} is here:",
+                bstr::BStr::new(source.path.pretty)
+            )),
+        )
+    }
+
+    /// The note that points at an `import` on the way to a top-level await.
+    fn import_toward_top_level_await_note(
+        importer: &Source,
+        imported: &Source,
+        import: Range,
+    ) -> Data {
+        bun_ast::range_data(
+            Some(importer),
+            import,
+            bun_ast::alloc_print(format_args!(
+                "The file {} imports the file {} here:",
+                bstr::BStr::new(importer.path.pretty),
+                bstr::BStr::new(imported.path.pretty),
+            )),
+        )
     }
 
     pub(crate) fn print_code_for_file_in_chunk_js(
@@ -4466,6 +4657,7 @@ pub struct InsideWrapperPrefix {
     // if true it will exist at `sync_dependencies_end`
     pub(crate) has_async_dependency: bool,
     /// `Flags::can_await_at_top_level` of the file that these statements are the prefix of.
+    /// `await_expr` builds no `await` without it.
     pub(crate) can_await: bool,
 }
 
@@ -4529,43 +4721,52 @@ impl InsideWrapperPrefix {
         call_expr: Expr,
         is_async: bool,
         promise_all_ref: Ref,
-    ) -> Result<(), AllocError> {
+    ) -> Result<(), js_printer::Error> {
         let is_async = is_async && self.can_await;
         let dependencies = self.sync_dependencies_end + usize::from(self.has_async_dependency);
         if self.stmts.len() == dependencies {
-            return if is_async || self.has_async_dependency {
-                self.append_async_dependency(call_expr, promise_all_ref)
-            } else {
-                self.append_sync_dependency(call_expr)
-            };
+            if is_async || self.has_async_dependency {
+                return self.append_async_dependency(call_expr, promise_all_ref);
+            }
+            return Ok(self.append_sync_dependency(call_expr)?);
         }
         let loc = call_expr.loc;
         let value = if is_async {
-            Expr::init(E::Await { value: call_expr }, loc)
+            self.await_expr(call_expr, loc)?
         } else {
             call_expr
         };
-        self.append_non_dependency(Stmt::alloc(
+        Ok(self.append_non_dependency(Stmt::alloc(
             S::SExpr {
                 value,
                 ..Default::default()
             },
             loc,
-        ))
+        ))?)
+    }
+
+    /// Every `await` of a prefix is built here. One that would not parse where the file is
+    /// printed is refused.
+    fn await_expr(&self, value: Expr, loc: Loc) -> Result<Expr, js_printer::Error> {
+        if !self.can_await {
+            return Err(js_printer::Error::AwaitInNonAsyncWrapper);
+        }
+        Ok(Expr::init(E::Await { value }, loc))
     }
 
     fn append_async_dependency(
         &mut self,
         call_expr: Expr,
         promise_all_ref: Ref,
-    ) -> Result<(), AllocError> {
+    ) -> Result<(), js_printer::Error> {
         if !self.has_async_dependency {
+            let awaited = self.await_expr(call_expr, Loc::EMPTY)?;
             self.has_async_dependency = true;
             self.stmts.insert(
                 self.sync_dependencies_end,
                 Stmt::alloc(
                     S::SExpr {
-                        value: Expr::init(E::Await { value: call_expr }, Loc::EMPTY),
+                        value: awaited,
                         ..Default::default()
                     },
                     Loc::EMPTY,
@@ -4642,12 +4843,7 @@ impl InsideWrapperPrefix {
             // replace the `await init_` expr with `await __promiseAll`
             self.stmts[self.sync_dependencies_end] = Stmt::alloc(
                 S::SExpr {
-                    value: Expr::init(
-                        E::Await {
-                            value: promise_all_call,
-                        },
-                        Loc::EMPTY,
-                    ),
+                    value: self.await_expr(promise_all_call, Loc::EMPTY)?,
                     ..Default::default()
                 },
                 Loc::EMPTY,

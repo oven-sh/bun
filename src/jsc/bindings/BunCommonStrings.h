@@ -6,7 +6,6 @@
     macro(require, require) \
     macro(resolve, resolve) \
     macro(mockedFunction, mockedFunction) \
-    macro(binaryTypeBlob, blob) \
     macro(close, close) \
     macro(end, end) \
     macro(flush, flush) \
@@ -93,7 +92,6 @@
     macro(base64, "base64") \
     macro(base64url, "base64url") \
     macro(binaryTypeArrayBuffer, "arraybuffer") \
-    macro(binaryTypeNodeBuffer, "nodebuffer") \
     macro(binaryTypeUint8Array, "uint8array") \
     macro(buffer, "buffer") \
     macro(fetchBasic, "basic") \

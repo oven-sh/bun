@@ -22,7 +22,6 @@ extern "C" void* Blob__dupeFromJS(JSC::EncodedJSValue impl);
 extern "C" void* Blob__dupe(void* impl);
 // Borrows the bytes of the Blob that `value` holds: a Blob, or a `Bun.build()` output. Writes `ptr` and `len` only for `InMemory`. `ptr` is only valid while `value` is alive.
 extern "C" BlobBytes Blob__sharedView(JSC::EncodedJSValue value, const uint8_t** ptr, size_t* len);
-extern "C" void* Blob__fromBytes(JSC::JSGlobalObject* globalThis, const void* ptr, size_t len);
 extern "C" void Blob__ref(void* impl);
 extern "C" void Blob__deref(void* impl);
 
@@ -69,11 +68,6 @@ public:
     static RefPtr<Blob> create(JSC::JSValue impl)
     {
         return createAdopted(Blob__dupeFromJS(JSValue::encode(impl)));
-    }
-
-    static RefPtr<Blob> create(std::span<const uint8_t> bytes, JSC::JSGlobalObject* globalThis)
-    {
-        return createAdopted(Blob__fromBytes(globalThis, bytes.data(), bytes.size()));
     }
 
     static RefPtr<Blob> create(void* ptr)

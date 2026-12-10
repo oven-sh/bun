@@ -1203,7 +1203,7 @@ impl JSTranspiler {
         let log = bun_ast::Log::init();
         log.level.set(self.config.log.level.get());
 
-        let last_argument = macro_context.as_ref().map(jsc::SerializedScriptValue::data);
+        let last_argument = macro_context.as_deref();
         let Some(parse_result) =
             self.get_parse_result(global, &arena, code, loader, last_argument, &log)?
         else {
@@ -1238,16 +1238,9 @@ impl JSTranspiler {
 }
 
 #[inline(never)]
-fn clone_for_macros(
-    global: &JSGlobalObject,
-    value: JSValue,
-) -> JsResult<jsc::SerializedScriptValue> {
+fn clone_for_macros(global: &JSGlobalObject, value: JSValue) -> JsResult<Box<[u8]>> {
     // All of the value is in the bytes, Blobs included.
-    let flags = jsc::SerializedFlags {
-        for_cross_process_transfer: false,
-        for_storage: true,
-    };
-    value.serialize(global, flags)
+    (value.serialize(global, jsc::SerializeFor::Storage)).map(Vec::into_boxed_slice)
 }
 
 fn named_exports_to_js(

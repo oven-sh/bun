@@ -7,7 +7,7 @@
 #include "JSCTaskScheduler.h"
 #include "BunClientData.h"
 #include "ZigGlobalObject.h"
-#include "ScriptExecutionContext.h"
+#include "GeneratedDomContext.h"
 #include "ModuleGraph.h"
 #include <JavaScriptCore/JSFinalizationRegistry.h>
 
@@ -139,11 +139,8 @@ static void runPendingWork(std::unique_ptr<JSCDeferredWorkTask> job)
 
     // The Bun.ModuleGraph whose script asked for the work was disposed (or collected) since: like its
     // other callbacks, this one is not called.
-    if (graphContext) {
-        RefPtr context = WebCore::ScriptExecutionContext::getScriptExecutionContext(graphContext);
-        if (!context || context->isStopped())
-            wasPending = false;
-    }
+    if (graphContext && !WebCore::ScriptExecutionContext::isModuleGraphLive(graphContext))
+        wasPending = false;
 
     // Deferred work runs script (FinalizationRegistry callbacks, wasm
     // completions); not once the VM's stop was requested. Like any other

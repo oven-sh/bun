@@ -3161,7 +3161,7 @@ impl<'a> Resolver<'a> {
                 match package_dir_info {
                     Ok(dir_info_to_use_) => {
                         if let Some(pkg_dir_info) = dir_info_to_use_ {
-                            if let Some(status) = this.resolve_from_package_exports(
+                            if let Some(status) = this.resolve_from_package_exports_outlined(
                                 esm.subpath,
                                 pkg_dir_info.abs_path,
                                 pkg_dir_info,
@@ -3436,7 +3436,10 @@ impl<'a> Resolver<'a> {
     /// `None` means that the package has no "exports", so the caller looks for the file itself.
     /// `Some(MatchStatus::NotFound)` means that "exports" does not have `subpath`. That ends the
     /// search: the caller must not look in another directory.
-    #[inline]
+    ///
+    /// Inline for the `node_modules` walk, which is the hot caller. The other callers share
+    /// [`Self::resolve_from_package_exports_outlined`].
+    #[inline(always)]
     fn resolve_from_package_exports(
         &mut self,
         subpath: &[u8],
@@ -3449,26 +3452,8 @@ impl<'a> Resolver<'a> {
         let package_json = pkg_dir_info.package_json?;
         let exports_map = package_json.exports.as_ref()?;
 
-        // Some popular packages forget to include the extension in their
-        // exports map, so we try again without the extension.
-        //
-        // This is useful for browser-like environments
-        // where you want a file extension in the URL
-        // pathname by convention. Vite does this.
-        //
-        // React is an example of a package that doesn't include file extensions.
-        // {
-        //     "exports": {
-        //         ".": "./index.js",
-        //         "./jsx-runtime": "./jsx-runtime.js",
-        //     }
-        // }
-        //
-        // We limit this behavior just to ".js" files.
-        let without_js = (bun_paths::extension(subpath) == b".js" && subpath.len() > 3)
-            .then(|| &subpath[..subpath.len() - 3]);
-
-        for key in core::iter::once(subpath).chain(without_js) {
+        let mut key = subpath;
+        loop {
             // Resolve against the path "/", then join it with the absolute
             // directory path. This is done because ESM package resolution uses
             // URLs while our path resolution uses file system paths. We don't
@@ -3508,6 +3493,28 @@ impl<'a> Resolver<'a> {
                 out.is_node_module = true;
                 return Some(MatchStatus::Success);
             }
+
+            // Some popular packages forget to include the extension in their
+            // exports map, so we try again without the extension.
+            //
+            // This is useful for browser-like environments
+            // where you want a file extension in the URL
+            // pathname by convention. Vite does this.
+            //
+            // React is an example of a package that doesn't include file extensions.
+            // {
+            //     "exports": {
+            //         ".": "./index.js",
+            //         "./jsx-runtime": "./jsx-runtime.js",
+            //     }
+            // }
+            //
+            // We limit this behavior just to ".js" files.
+            let is_first_try = key.len() == subpath.len();
+            if !is_first_try || subpath.len() <= 3 || bun_paths::extension(subpath) != b".js" {
+                break;
+            }
+            key = &subpath[..subpath.len() - 3];
         }
 
         // if they hid "package.json" from "exports", still allow importing it.
@@ -3529,6 +3536,27 @@ impl<'a> Resolver<'a> {
         }
 
         Some(MatchStatus::NotFound)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn resolve_from_package_exports_outlined(
+        &mut self,
+        subpath: &[u8],
+        abs_package_path: &[u8],
+        pkg_dir_info: DirInfoRef,
+        importer_dir_info: DirInfoRef,
+        kind: ast::ImportKind,
+        out: &mut MatchResult,
+    ) -> Option<MatchStatus> {
+        self.resolve_from_package_exports(
+            subpath,
+            abs_package_path,
+            pkg_dir_info,
+            importer_dir_info,
+            kind,
+            out,
+        )
     }
 
     /// Resolves `esm` through the "exports" of the package of that name in `node_path`, a
@@ -3561,7 +3589,7 @@ impl<'a> Resolver<'a> {
                 bstr::BStr::new(abs_package_path)
             ));
         }
-        self.resolve_from_package_exports(
+        self.resolve_from_package_exports_outlined(
             esm.subpath,
             abs_package_path,
             pkg_dir_info,

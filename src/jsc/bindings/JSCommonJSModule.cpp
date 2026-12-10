@@ -976,7 +976,6 @@ JSC_DEFINE_HOST_FUNCTION(functionJSCommonJSModule_compile, (JSGlobalObject * glo
     String dirnameString = dirnameValue.toWTFString(globalObject);
     RETURN_IF_EXCEPTION(throwScope, {});
 
-    WTF::NakedPtr<JSC::Exception> exception;
     evaluateCommonJSModuleOnce(
         vm,
         uncheckedDowncast<Zig::GlobalObject>(globalObject),
@@ -1767,8 +1766,6 @@ void JSCommonJSModule::evaluateWithPotentiallyOverriddenCompile(
         auto trimStart = sourceString.find('\n');
         WTF::String sourceStringWithoutWrapper;
         if (trimStart != WTF::notFound) {
-            auto wrapperStart = globalObject->m_moduleWrapperStart;
-            auto wrapperEnd = globalObject->m_moduleWrapperEnd;
             sourceStringWithoutWrapper = sourceString.substring(trimStart, sourceString.length() - trimStart - 4);
         } else {
             sourceStringWithoutWrapper = sourceString;

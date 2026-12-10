@@ -603,8 +603,6 @@ static JSObject* jsDOMURLMakeURLContext(JSGlobalObject* lexicalGlobalObject, DOM
     const String hostname = impl.hostname();
     const String portStr = impl.port();
     const String pathname = impl.pathname();
-    const String search = impl.search();
-    const String hash = impl.hash();
 
     unsigned protocolEnd = protocol.length();
     bool hasSlashes = StringView(href).substring(protocolEnd).startsWith("//"_s);

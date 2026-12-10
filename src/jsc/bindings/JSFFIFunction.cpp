@@ -30,6 +30,7 @@
 #include <JavaScriptCore/JSCJSValueInlines.h>
 #include <JavaScriptCore/StackVisitor.h>
 #include <JavaScriptCore/VM.h>
+#include <JavaScriptCore/VMGroup.h>
 #include "GeneratedFfi.h"
 #include "ZigGlobalObject.h"
 
@@ -103,7 +104,8 @@ extern "C" bool Bun__FFI__closeFunctions(Zig::GlobalObject* globalObject, JSC::E
     }
 
     auto& vm = JSC::getVM(globalObject);
-    bool isRunning = false;
+    // The stacks of other threads cannot be walked.
+    bool isRunning = JSC::threadsEnabled() && vm.group()->hasThreads();
     JSC::StackVisitor::visit(vm.topCallFrame, vm, [&](JSC::StackVisitor& visitor) -> WTF::IterationStatus {
         JSC::CalleeBits callee = visitor->callee();
         if (!callee.isCell() || !callee.asCell())

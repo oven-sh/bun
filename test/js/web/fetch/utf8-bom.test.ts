@@ -1,7 +1,7 @@
 import { describe, expect, it, test } from "bun:test";
-import { Readable } from "node:stream";
 import { tempDir } from "harness";
 import { join } from "node:path";
+import { Readable } from "node:stream";
 
 describe("UTF-8 BOM should be ignored", () => {
   test("handles empty strings", async () => {

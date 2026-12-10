@@ -1,6 +1,8 @@
 import { describe, expect, it, test } from "bun:test";
 import { bunEnv, bunExe, isASAN, isDebug } from "harness";
 import { join } from "path";
+// Vendored from web-platform-tests/wpt @ a3f8165489f4e0754b5caf557a2728bc591cfd2a: fetch/content-type/resources/content-types.json
+import wptContentTypes from "../fetch/wpt/content-type/resources/content-types.json";
 
 describe("FormData", () => {
   it("should be able to append a string", () => {
@@ -473,9 +475,10 @@ describe("FormData", () => {
     });
   });
 
+  // The essence of the MIME type of Content-Type chooses the parser (https://fetch.spec.whatwg.org/#dom-body-formdata).
   // The boundary is the value that https://mimesniff.spec.whatwg.org/#parse-a-mime-type reads for the parameter.
   // test/js/web/fetch/wpt/formdata.any.js has the rows of WPT. These are the readers and the values it does not have.
-  describe("the boundary parameter of Content-Type", () => {
+  describe("the MIME type and the boundary parameter of Content-Type", () => {
     const parsed = [["k", "v"]];
     const parseError = (message: string) => ({ name: "TypeError", code: "ERR_FORMDATA_PARSE_ERROR", message });
     const noParser = parseError("Can't decode form data from body because of incorrect MIME type/boundary");
@@ -512,9 +515,49 @@ describe("FormData", () => {
       ["multipart/form-data; xboundary=FAKE; boundary=abc", "abc", parsed],
       ['multipart/form-data; x="; boundary=FAKE"; boundary=abc', "abc", parsed],
       ['multipart/form-data; x="; boundary=abc"', "abc", noParser],
-      // A form type anywhere in the value chooses the parser.
-      ["text/plain; x=Multipart/Form-Data; boundary=abc", "abc", parsed],
-      ["text/plain; x=/Application/X-WWW-Form-Urlencoded", null, [["a", "1"]]],
+    ];
+    const typeRows: typeof rows = [
+      // A parameter can name a form type. It does not choose the parser.
+      ['multipart/form-data; boundary=abc; x="application/x-www-form-urlencoded"', "abc", parsed],
+      ["multipart/form-data; boundary=abc; x=application/x-www-form-urlencoded", "abc", parsed],
+      ["text/plain; x=multipart/form-data; boundary=abc", "abc", noParser],
+      ["text/plain; x=Multipart/Form-Data; boundary=abc", "abc", noParser],
+      ["text/plain;x=application/x-www-form-urlencoded", null, noParser],
+      ["text/plain; x=/Application/X-WWW-Form-Urlencoded", null, noParser],
+      // The subtype ends at the ";" or at the end. Only HTTP whitespace can stand before that.
+      ["multipart/form-datax; boundary=abc", "abc", noParser],
+      ["xmultipart/form-data; boundary=abc", "abc", noParser],
+      ["multipart/form-data x; boundary=abc", "abc", noParser],
+      ["application/x-www-form-urlencodedx", null, noParser],
+      ["application/x-www-form-urlencoded charset=UTF-8", null, noParser],
+      // Two Content-Type headers are one value with a comma. The last that is a MIME type other than */* counts,
+      ["application/x-www-form-urlencoded, text/plain", null, noParser],
+      ["application/x-www-form-urlencoded, text/*", null, noParser],
+      ["application/x-www-form-urlencoded, */plain", null, noParser],
+      ["application/x-www-form-urlencoded, multipart/form-data; boundary=abc", "abc", parsed],
+      ["multipart/form-data; boundary=abc, text/plain", "abc", noParser],
+      ["multipart/form-data, text/plain; boundary=abc", "abc", noParser],
+      ["multipart/form-data; boundary=abc, not a type", "abc", parsed],
+      ["multipart/form-data; boundary=abc, */*", "abc", parsed],
+      // and the boundary is its own.
+      ["multipart/form-data; boundary=abc, multipart/form-data; boundary=def", "def", parsed],
+      ["multipart/form-data; boundary=a,b", "a,b", noFinalBoundary],
+      ["multipart/form-data; boundary=a,b", "a", parsed],
+    ];
+    // Controls: a form type that the value starts with, or ends with after a comma, chose the parser before too.
+    const typeControls: typeof rows = [
+      ["application/x-www-form-urlencoded; x=multipart/form-data; boundary=abc", null, [["a", "1"]]],
+      ["multipart/form-data ; boundary=abc", "abc", parsed],
+      [" multipart/form-data; boundary=abc", "abc", parsed],
+      ["text/plain, Multipart/Form-Data; Boundary=abc", "abc", parsed],
+      ["not a type, multipart/form-data; boundary=abc", "abc", parsed],
+      ["multipart/form-data; boundary=abc, application/x-www-form-urlencoded", null, [["a", "1"]]],
+      [",application/x-www-form-urlencoded", null, [["a", "1"]]],
+      // The shortest list that has a parser.
+      [",multipart/form-data;boundary=x", "x", parsed],
+      // A comma in a quoted string does not end a value.
+      ['multipart/form-data; boundary="a,b"', "a,b", parsed],
+      ['text/plain; x=", multipart/form-data; boundary=abc"', "abc", noParser],
     ];
 
     const readers: Record<string, (body: string, type: string) => Promise<FormData>> = {
@@ -536,7 +579,7 @@ describe("FormData", () => {
     const blobReads = (type: string) => /^[\x20-\x7e]*$/.test(type);
     const blobNoParser = { name: "Error", message: "Invalid encoding" };
 
-    const cases = [...rows, ...controls].flatMap(([type, delimiter, result]) =>
+    const cases = [...rows, ...controls, ...typeRows, ...typeControls].flatMap(([type, delimiter, result]) =>
       Object.keys(readers)
         .filter(reader => reader !== "Blob" || blobReads(type))
         .map(reader => ({
@@ -561,6 +604,37 @@ describe("FormData", () => {
     it("Blob: a type with a space at its end", async () => {
       const body = '--abc\r\nContent-Disposition: form-data; name="k"\r\n\r\nv\r\n--abc--\r\n';
       expect([...(await new Blob([body], { type: "multipart/form-data; boundary=abc " }).formData())]).toEqual(parsed);
+    });
+
+    const readWithHeaders = (body: string, contentTypes: string[]) => {
+      const headers = new Headers();
+      for (const contentType of contentTypes) headers.append("Content-Type", contentType);
+      return new Response(body, { headers }).formData().then(
+        form => [...form],
+        ({ name, code, message }) => ({ name, code, message }),
+      );
+    };
+
+    it("two Content-Type headers: the last one chooses the parser", async () => {
+      const body = '--abc\r\nContent-Disposition: form-data; name="k"\r\n\r\nv\r\n--abc--\r\n';
+      const form = "multipart/form-data; boundary=abc";
+      expect({
+        "the form type last": await readWithHeaders(body, ["text/plain", form]),
+        "the form type first": await readWithHeaders(body, [form, "text/plain"]),
+        "the form type twice": await readWithHeaders(body, [form, form]),
+      }).toEqual({ "the form type last": parsed, "the form type first": noParser, "the form type twice": parsed });
+    });
+
+    // The rows of WPT for https://fetch.spec.whatwg.org/#concept-header-extract-mime-type: Content-Type headers and
+    // the MIME type that they give. WPT reads it from blob().type (fetch/content-type/response.window.js). Here a
+    // form type stands where one of the two types of the table is, and formData() has to parse exactly the rows
+    // whose MIME type has that one as its essence.
+    describe.each(["text/plain", "text/html"])("WPT content-types.json with a form type for %s", replaced => {
+      it.each(wptContentTypes)("$contentType", async ({ contentType, mimeType }) => {
+        const headers = contentType.map(value => value.replaceAll(replaced, "application/x-www-form-urlencoded"));
+        const [essence] = mimeType.split(";");
+        expect(await readWithHeaders("a=1", headers)).toEqual(essence === replaced ? [["a", "1"]] : noParser);
+      });
     });
   });
 

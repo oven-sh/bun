@@ -42,37 +42,49 @@ pub(crate) enum Encoding {
 }
 
 impl Encoding {
+    /// https://fetch.spec.whatwg.org/#dom-body-formdata: the essence of the MIME type of `content_type` chooses.
     pub(crate) fn get(content_type: &[u8]) -> Option<Encoding> {
-        // In any case (RFC 2045 §5.1), and anywhere in the value: Fetch would compare the essence.
-        if contains_media_type(content_type, b"application/x-www-form-urlencoded") {
-            return Some(Encoding::URLEncoded);
+        let leading = FormType::of(content_type);
+        // The name of a form type has no `,`, so only what follows it can make the value a list.
+        let unread = match leading {
+            Some((_, parameters)) => parameters,
+            // Too short for a list with a form type in it.
+            None if content_type.len() <= FormType::MULTIPART.len() => return None,
+            None => content_type,
+        };
+        let (form_type, parameters) = if strings::contains_char(unread, b',') {
+            FormType::of(MimeType::last_in_list(content_type)?)?
+        } else {
+            leading?
+        };
+        match form_type {
+            FormType::UrlEncoded => Some(Encoding::URLEncoded),
+            FormType::Multipart => {
+                let boundary = MimeType::parameter(parameters, b"boundary")?;
+                Boundary::new(boundary).map(Encoding::Multipart)
+            }
         }
-        if !contains_media_type(content_type, b"multipart/form-data") {
-            return None;
-        }
-        let boundary = MimeType::parameter(content_type, b"boundary")?;
-        Boundary::new(boundary).map(Encoding::Multipart)
     }
 }
 
-/// `strings::contains_case_insensitive_ascii` for a `media_type`, which compares only where its `/` can be.
-fn contains_media_type(content_type: &[u8], media_type: &[u8]) -> bool {
-    if strings::starts_with_case_insensitive_ascii(content_type, media_type) {
-        return true;
-    }
-    if content_type.len() <= media_type.len() {
-        return false;
-    }
-    let slash = strings::index_of_char_usize(media_type, b'/').expect("a media type has a `/`");
-    let mut from = slash + 1;
-    while let Some(found) = strings::index_of_char_usize(&content_type[from..], b'/') {
-        let at = from + found;
-        if strings::starts_with_case_insensitive_ascii(&content_type[at - slash..], media_type) {
-            return true;
+enum FormType {
+    UrlEncoded,
+    Multipart,
+}
+
+impl FormType {
+    const URL_ENCODED: &[u8] = b"application/x-www-form-urlencoded";
+    /// The shorter name of the two.
+    const MULTIPART: &[u8] = b"multipart/form-data";
+
+    /// The form type that is the essence of `mime_type`, and what follows it: nothing, or the text from the `;` on.
+    fn of(mime_type: &[u8]) -> Option<(FormType, &[u8])> {
+        if let Some(parameters) = MimeType::parameters_if_essence(mime_type, Self::URL_ENCODED) {
+            return Some((FormType::UrlEncoded, parameters));
         }
-        from = at + 1;
+        MimeType::parameters_if_essence(mime_type, Self::MULTIPART)
+            .map(|parameters| (FormType::Multipart, parameters))
     }
-    false
 }
 
 /// Raw slice into the input buffer. Not using `bun.Semver.String` because

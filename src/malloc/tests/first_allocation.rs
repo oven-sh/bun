@@ -2,7 +2,7 @@
 #![cfg(all(target_os = "linux", target_env = "gnu", not(miri)))]
 
 use core::cell::Cell;
-use core::ffi::{c_int, c_long, c_void};
+use core::ffi::{c_int, c_long, c_ulong, c_void};
 
 thread_local!(static CALLED: Cell<Option<&'static str>> = const { Cell::new(None) });
 thread_local!(static ALLOCATES_FOR_KEY: Cell<bool> = const { Cell::new(false) });
@@ -26,6 +26,9 @@ macro_rules! wrap {
 wrap! {
     clock_gettime(clock: c_int, time: *mut c_void) -> c_int;
     close(fd: c_int) -> c_int;
+    getauxval(kind: c_ulong) -> c_ulong;
+    madvise(start: *mut c_void, size: usize, advice: c_int) -> c_int;
+    mprotect(start: *mut c_void, size: usize, protection: c_int) -> c_int;
     read(fd: c_int, buffer: *mut c_void, size: usize) -> isize;
     syscall(number: c_long, a: usize, b: usize, c: usize, d: usize, e: usize, f: usize) -> c_long;
     sysconf(setting: c_int) -> c_long;

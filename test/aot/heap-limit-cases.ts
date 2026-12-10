@@ -1494,7 +1494,10 @@ both("strings", 400_000, i => "s" + i);
         });
         const { stdout, stderr, exitCode } = await run([await build(String(folder))], String(folder), smallHeap);
         expect({ stdout: stdout.trim().split("\n"), stderr, exitCode }).toEqual({
-          stdout: ["dates", "views", "strings"].flatMap(it => [`${it} from bytes RangeError`, `${it} in a set RangeError`]),
+          stdout: ["dates", "views", "strings"].flatMap(it => [
+            `${it} from bytes RangeError`,
+            `${it} in a set RangeError`,
+          ]),
           stderr: "",
           exitCode: 0,
         });
@@ -2748,6 +2751,31 @@ console.log(Array.from({ length: 16000 }, () => chain(400)).length);
           stderr: "",
           exitCode: 0,
         });
+      },
+      120_000,
+    );
+
+    inPart(test.skipIf(isWindows || isASAN))(
+      "dropped objects are given back after a spawn that forks",
+      async () => {
+        using folder = tempDir("aot-heap-limit", {
+          "program.ts": `${chainOfObjects}
+const megabytes = () => (process.platform === "darwin" ? Bun.unsafe.memoryFootprint()! : process.memoryUsage.rss()) / 2 ** 20;
+const start = megabytes();
+const held: (Link | null)[] = Array.from({ length: 10000 }, () => chain(400));
+const filled = megabytes() - start;
+const { exitCode } = Bun.spawnSync(["/bin/sh", "-c", "exit 3"], { uid: process.getuid!() });
+held.fill(null);
+const deadline = performance.now() + 10_000;
+do {
+  Bun.gc(true);
+  await Bun.sleep(50);
+} while (megabytes() - start > filled / 4 && performance.now() < deadline);
+console.log(exitCode, filled > 150, megabytes() - start <= filled / 4);
+`,
+        });
+        const cwd = String(folder);
+        expect(await run([await build(cwd)], cwd)).toEqual({ stdout: "3 true true\n", stderr: "", exitCode: 0 });
       },
       120_000,
     );

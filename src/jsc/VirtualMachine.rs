@@ -561,14 +561,8 @@ pub extern "C" fn Bun__hasStandaloneModuleGraph() -> bool {
 /// `StandaloneGlobalObject::moduleLoaderResolve`: an embedded import specifier names its file directly, so it resolves
 /// without entering the resolver. Returns the graph's own spelling of the key (the same bytes on POSIX; on Windows the
 /// canonical separator form) so every importer lands on one registry entry, or null if `name` is not an embedded file.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn Bun__standaloneModuleKey(
-    name: *const u8,
-    len: usize,
-    out_len: &mut usize,
-) -> *const u8 {
-    // SAFETY: `name[..len]` is the caller's live 8-bit string buffer.
-    let name = unsafe { bun_core::ffi::slice(name, len) };
+// HOST_EXPORT(Bun__standaloneModuleKey, c)
+pub fn standalone_module_key(name: &[u8], out_len: &mut usize) -> *const u8 {
     if !bun_options_types::standalone_path::is_bun_standalone_file_path(name) {
         return core::ptr::null();
     }
@@ -584,10 +578,8 @@ pub unsafe extern "C" fn Bun__standaloneModuleKey(
 
 /// `StandaloneGlobalObject::moduleLoaderFetch`: an embedded key whose file carries a serialized ES module record, i.e.
 /// one the loader can register ahead of JSC's graph walk (CommonJS, JSON, assets take the normal path).
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn Bun__standaloneModuleHasModuleInfo(name: *const u8, len: usize) -> bool {
-    // SAFETY: `name[..len]` is the caller's live 8-bit string buffer.
-    let name = unsafe { bun_core::ffi::slice(name, len) };
+// HOST_EXPORT(Bun__standaloneModuleHasModuleInfo, c)
+pub fn standalone_module_has_module_info(name: &[u8]) -> bool {
     bun_options_types::standalone_path::is_bun_standalone_file_path(name)
         && standalone_module_graph().is_some_and(|graph| graph.has_module_info(name))
 }
@@ -617,10 +609,8 @@ pub extern "C" fn Bun__standalonePrelinkedModuleGraph(
 }
 
 /// The graph module index of an embedded module key, or `u32::MAX` when it is not a module of the pre-resolved graph.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn Bun__standalonePrelinkedModuleIndex(name: *const u8, len: usize) -> u32 {
-    // SAFETY: `name[..len]` is the caller's live 8-bit string buffer.
-    let name = unsafe { bun_core::ffi::slice(name, len) };
+// HOST_EXPORT(Bun__standalonePrelinkedModuleIndex, c)
+pub fn standalone_prelinked_module_index(name: &[u8]) -> u32 {
     if !bun_options_types::standalone_path::is_bun_standalone_file_path(name) {
         return u32::MAX;
     }
@@ -3176,7 +3166,11 @@ impl VirtualMachine {
     ) -> crate::CrateResult<&JSInternalPromise> {
         match then {
             AfterPreloads::Main => self.load_main_after_preloads(),
-            AfterPreloads::TestFile => self.load_test_file(),
+            AfterPreloads::TestFile => {
+                bun_removable_features::removable_body_behind_value!(Test, {
+                    self.load_test_file()
+                })
+            }
             AfterPreloads::Nothing => {
                 let loaded = crate::JSPromise::resolved_promise(self.global(), JSValue::UNDEFINED);
                 self.set_pending_internal_promise(Some(loaded));
@@ -4058,7 +4052,7 @@ impl VirtualMachine {
             if !self.hot_reload_deferred.get() {
                 break;
             }
-            self.reload();
+            bun_removable_features::removable_body_behind_value!(HotReload, { self.reload() });
             // This reload wasn't started by a task, so run its microtasks here before the loop sleeps.
             self.tick();
         }

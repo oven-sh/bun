@@ -15,7 +15,7 @@ pub struct BodyReaderMixin<H: BodyReaderHandler> {
 const MAX_BODY_SIZE: usize = 1024 * 1024 * 128;
 
 impl<H: BodyReaderHandler> BodyReaderMixin<H> {
-    pub fn read_body<const SSL: bool>(handler: H, resp: &mut Response<SSL>) {
+    pub fn read_body<const SSL: bool>(handler: H, resp: &Response<SSL>) {
         let this = bun_core::heap::into_raw(Box::new(Self {
             handler,
             body: Vec::new(),

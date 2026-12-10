@@ -1152,6 +1152,21 @@ pub(crate) mod command {
 
     type CmdResult = crate::Result<()>;
 
+    /// `fork()` in an executable starts it with `--bun-fork=<module of the executable>` in front of the arguments.
+    fn take_forked_module(
+        graph: &bun_standalone_graph::Graph,
+        arguments: &mut Vec<Box<[u8]>>,
+    ) -> Option<Box<[u8]>> {
+        bun_core::env_var::NODE_CHANNEL_FD.get()?;
+        let module: Box<[u8]> = (arguments.first()?).strip_prefix(b"--bun-fork=")?.into();
+        let is_held = graph.find(&module).is_some()
+            || bun_resolver::StandaloneModuleGraph::compiled_entry_point(graph, &module).is_some();
+        is_held.then(|| {
+            arguments.remove(0);
+            module
+        })
+    }
+
     /// `bun build --compile` standalone-executable boot. Never taken for a
     /// plain `bun` binary; out-lined so the ~2 KB of argv-splice / ctx-setup
     /// code is not decoded on the `bun --version` path.
@@ -1235,7 +1250,8 @@ pub(crate) mod command {
             .map(|a| a.to_vec().into_boxed_slice())
             .collect();
 
-        let entry_name = graph.main_module_path().to_vec().into_boxed_slice();
+        let entry_name = take_forked_module(graph, &mut ctx.passthrough)
+            .unwrap_or_else(|| graph.main_module_path().into());
         super::run_command::RunCommand::boot_standalone(ctx, entry_name, graph)?;
         Ok(())
     }
@@ -2340,12 +2356,7 @@ pub(crate) use command as Command;
 // `#[cold]` relocates the body to `.text.unlikely` ~40 MB past the
 // startup.order cluster. The symbol is listed in src/startup.order instead.
 pub(crate) fn print_version_and_exit() -> ! {
-    // The version string is plain ASCII (no `<tag>` markup), so bypass
-    // `Output::pretty(format_args!(..))` — that path renders the `Arguments`
-    // into a heap `String`, then runs the runtime `<tag>` rewriter into a
-    // second `Vec<u8>`, all to print a ~10-byte constant. Write the bytes
-    // straight to the buffered stdout writer instead. One `write_all` (the
-    // `\n` is baked into the constant) → one syscall.
+    // One `write_all` (the `\n` is baked into the constant) → one syscall.
     let w = Output::writer();
     let _ = w.write_all(Global::package_json_version_nl.as_bytes());
     Output::flush();
@@ -2354,7 +2365,6 @@ pub(crate) fn print_version_and_exit() -> ! {
 
 #[cold]
 pub(crate) fn print_revision_and_exit() -> ! {
-    // See `print_version_and_exit` — plain bytes, no `<tag>` rewrite needed.
     let w = Output::writer();
     let _ = w.write_all(Global::package_json_version_with_revision.as_bytes());
     let _ = w.write_all(b"\n");

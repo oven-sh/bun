@@ -38,12 +38,12 @@ use bun_jsc::{
 use bun_paths as paths;
 use bun_paths::Path;
 use bun_ptr::{OptionCellExt as _, RefPtr};
-use bun_removable_features::{Feature, is_removed};
+use bun_removable_features::{Feature, is_removed, removable_body_behind_value};
 use bun_resolver::fs::FileSystem;
 use bun_standalone_graph::StandaloneModuleGraph;
 use bun_sys as sys;
 use bun_url::URL;
-use bun_uws::{self as uws, ResponseKind, WebSocketUpgradeContext};
+use bun_uws::{self as uws, WebSocketUpgradeContext};
 use bun_uws_sys as uws_sys;
 use bun_uws_sys::app::WebSocketUpgrade;
 use bun_uws_sys::router::{Router, clear_routes, with_router};
@@ -351,18 +351,20 @@ impl AnyRoute {
     ) -> JsResult<Option<AnyRoute>> {
         use bun_collections::zig_hash_map::MapEntry as StdEntry;
         if let Some(html_bundle) = js_HTMLBundle::ref_from_js(argument) {
-            let entry = init_ctx
-                .dedupe_html_bundle_map
-                .entry(html_bundle.as_ptr().cast_const());
-            // HashMap aborts on OOM (repo-wide abort-on-OOM policy).
-            return Ok(Some(match entry {
-                StdEntry::Vacant(v) => {
-                    let route = html_bundle::Route::init(html_bundle);
-                    v.insert(route.clone());
-                    AnyRoute::Html(route)
+            return Ok(Some(removable_body_behind_value!(Bundler, {
+                let entry = init_ctx
+                    .dedupe_html_bundle_map
+                    .entry(html_bundle.as_ptr().cast_const());
+                // HashMap aborts on OOM (repo-wide abort-on-OOM policy).
+                match entry {
+                    StdEntry::Vacant(v) => {
+                        let route = html_bundle::Route::init(html_bundle);
+                        v.insert(route.clone());
+                        AnyRoute::Html(route)
+                    }
+                    StdEntry::Occupied(o) => AnyRoute::Html(o.get().clone()),
                 }
-                StdEntry::Occupied(o) => AnyRoute::Html(o.get().clone()),
-            }));
+            })));
         }
 
         if let Some(html_route) = Self::bundled_html_manifest_from_js(argument, init_ctx)? {
@@ -934,7 +936,7 @@ fn warn_about_idle_timeout_once() {
 // methods on the same type — there is no separate Phase-A struct.
 pub(super) use super::{DispatchedRequest, NewServer, ServerRequestContext};
 
-impl<const SSL: bool, const DEBUG: bool> NewServer<SSL, DEBUG> {
+impl<const SSL: bool> NewServer<SSL> {
     #[inline]
     pub(super) fn as_any_server(&self) -> super::AnyServer {
         super::AnyServer::from(std::ptr::from_ref::<Self>(self))
@@ -1109,7 +1111,7 @@ fn set_request_timeout<'a>(
     Ok(())
 }
 
-impl<const SSL: bool, const DEBUG: bool> NewServer<SSL, DEBUG> {
+impl<const SSL: bool> NewServer<SSL> {
     /// Returns:
     /// - .ready if no plugin has to be loaded
     /// - .err if there is a cached failure. Currently, this requires restarting the entire server.
@@ -1254,11 +1256,11 @@ impl<const SSL: bool, const DEBUG: bool> NewServer<SSL, DEBUG> {
             )));
         }
 
-        let Some(upgrader_ptr) = request.request_context.get().get::<ServerRequestContext<
-            SSL,
-            DEBUG,
-            false,
-        >>() else {
+        let Some(upgrader_ptr) = request
+            .request_context
+            .get()
+            .get::<ServerRequestContext<SSL, false>>()
+        else {
             return Ok(false);
         };
         // SAFETY: tagged pointer just matched this monomorphization.
@@ -1336,19 +1338,10 @@ impl<const SSL: bool, const DEBUG: bool> NewServer<SSL, DEBUG> {
             if options.headers.is_some() || cookies_to_write.is_some() {
                 resp.write_status(b"101 Switching Protocols");
                 if let Some(headers) = options.headers() {
-                    headers
-                        .to_uws_response_for_websocket_upgrade(SSL, resp.socket().cast::<c_void>());
+                    headers.to_uws_response_for_websocket_upgrade(resp);
                 }
                 if let Some(c) = &cookies_to_write
-                    && let Err(err) = c.write(
-                        global,
-                        if SSL {
-                            ResponseKind::Ssl
-                        } else {
-                            ResponseKind::Tcp
-                        },
-                        resp.socket().cast::<c_void>(),
-                    )
+                    && let Err(err) = c.write(global, resp)
                 {
                     upgraded = Err(err);
                     return;
@@ -1374,7 +1367,7 @@ impl<const SSL: bool, const DEBUG: bool> NewServer<SSL, DEBUG> {
                 &self.config.get().websocket.as_ref().unwrap().handler,
                 options.data,
                 signal,
-                super::server_web_socket::Flags::default(),
+                super::server_web_socket::Flags::UNOPENED,
             )
             .payload_guard();
             options.data.ensure_still_alive();
@@ -1390,13 +1383,19 @@ impl<const SSL: bool, const DEBUG: bool> NewServer<SSL, DEBUG> {
             upgrader.reclaim_promise_cell();
             drop(detached);
 
-            if !resp.upgrade(
-                ws.as_ptr(),
-                sec_websocket_key.slice(),
-                sec_websocket_protocol,
-                sec_websocket_extensions.slice(),
-                &upgrade_ctx,
-            ) {
+            // SAFETY: `upgrade_ctx` is the context that `set_routes` registered for this request's route. `ws` is
+            // rooted by `init` until `on_close` returns, then by the stack frame of any event that `Close` is nested
+            // in. The response is detached from `upgrader`, and `corked` does not access it after the upgrade.
+            let is_upgraded = unsafe {
+                resp.assert_http1::<SSL>().upgrade(
+                    ws.as_ptr().cast(),
+                    sec_websocket_key.slice(),
+                    sec_websocket_protocol,
+                    sec_websocket_extensions.slice(),
+                    &upgrade_ctx,
+                )
+            };
+            if !is_upgraded {
                 ws.discard_unopened();
                 return;
             }
@@ -1903,7 +1902,7 @@ impl<const SSL: bool, const DEBUG: bool> NewServer<SSL, DEBUG> {
     }
 
     pub(crate) fn get_development(&self) -> bool {
-        DEBUG
+        self.is_development
     }
 
     pub(crate) fn finalize(&self) {
@@ -1928,18 +1927,14 @@ impl<const SSL: bool, const DEBUG: bool> NewServer<SSL, DEBUG> {
 
     /// Route handler for the HTTP/2 and HTTP/3 apps (`R` = `uws::H2::Response`
     /// or `uws::H3::Response`); both hand us the same decoded-header request.
-    pub(super) fn on_mux_request<R>(&self, req: &uws::H3::Request, resp: &mut R)
+    pub(super) fn on_mux_request<R>(&self, req: &uws::H3::Request, resp: &R)
     where
-        uws::AnyResponse: From<*mut R>,
+        for<'a> uws::AnyResponse<'a>: From<&'a R>,
     {
         if self.config.get().on_request.is_empty() {
             return Self::on_mux_404(self, req, resp);
         }
-        self.on_request::<true>(
-            req.into(),
-            uws::AnyResponse::from(std::ptr::from_mut(resp)),
-            None,
-        );
+        self.on_request::<true>(req.into(), resp.into(), None);
     }
 
     pub(super) fn upgrade_web_socket_user_route(
@@ -1973,11 +1968,11 @@ impl<const SSL: bool, const DEBUG: bool> NewServer<SSL, DEBUG> {
         self.on_request::<false>(req.into(), resp, Some(upgrade_ctx));
     }
 
-    pub(super) fn on_mux_404<R>(_this: &Self, _req: &uws::H3::Request, resp: &mut R)
+    pub(super) fn on_mux_404<R>(_this: &Self, _req: &uws::H3::Request, resp: &R)
     where
-        uws::AnyResponse: From<*mut R>,
+        for<'a> uws::AnyResponse<'a>: From<&'a R>,
     {
-        let resp = uws::AnyResponse::from(std::ptr::from_mut(resp));
+        let resp = uws::AnyResponse::from(resp);
         resp.write_status(b"404 Not Found");
         resp.end_without_body(false);
     }
@@ -1996,7 +1991,7 @@ impl<const SSL: bool, const DEBUG: bool> NewServer<SSL, DEBUG> {
     pub(crate) fn on_bun_info_request(
         &self,
         req: &uws::Request,
-        resp: &mut uws_sys::NewAppResponse<SSL>,
+        resp: &uws_sys::NewAppResponse<SSL>,
     ) {
         bun_removable_features::removable_definition!(BunInfo, Self::on_bun_info_request);
         jsc::mark_binding!();
@@ -2103,7 +2098,7 @@ impl<const SSL: bool, const DEBUG: bool> NewServer<SSL, DEBUG> {
     fn handle_request<const MUX: bool>(
         &self,
         request: &DispatchedRequest<'_>,
-        ctx: Dispatch<SSL, DEBUG, MUX>,
+        ctx: Dispatch<SSL, MUX>,
         req: uws::AnyRequest,
         response_value: JSValue,
     ) {
@@ -2120,7 +2115,7 @@ impl<const SSL: bool, const DEBUG: bool> NewServer<SSL, DEBUG> {
     }
 
     fn should_warn_about_idle_timeout(&self) -> bool {
-        DEBUG
+        self.is_development
             && !self.config.get().has_idle_timeout
             && !IDLE_TIMEOUT_WARNED.load(core::sync::atomic::Ordering::Relaxed)
             && !self.vm().transpiler.get().options.cli_args().silent
@@ -2133,7 +2128,7 @@ impl<const SSL: bool, const DEBUG: bool> NewServer<SSL, DEBUG> {
         resp: uws::AnyResponse,
         method: Option<http::Method>,
         upgrade_ctx: Option<&WebSocketUpgradeContext>,
-    ) -> Option<(RefPtr<Request>, Dispatch<SSL, DEBUG, MUX>)> {
+    ) -> Option<(RefPtr<Request>, Dispatch<SSL, MUX>)> {
         debug_assert!(match resp {
             uws::AnyResponse::SSL(_) => SSL && !MUX,
             uws::AnyResponse::TCP(_) => !SSL && !MUX,
@@ -2176,6 +2171,7 @@ impl<const SSL: bool, const DEBUG: bool> NewServer<SSL, DEBUG> {
         // SAFETY: each caller wraps the returned `Request` in a `DispatchedRequest`, whose `Drop` calls
         // `detach_request`. Code that resets `Request::request_context` first removes the response from the context,
         // and every other path to `req()` starts by checking for a response. No reference from `req()` is stored.
+        // Each caller then calls `respond` and `to_async`, or `save`.
         let ctx = unsafe { ServerRequestContext::create(slot, self, req, resp, method) };
         let ctx_ptr = ctx.as_non_null();
         if let Some(upgrade_ctx) = upgrade_ctx {
@@ -2185,9 +2181,7 @@ impl<const SSL: bool, const DEBUG: bool> NewServer<SSL, DEBUG> {
 
         self.vm()
             .jsc_vm()
-            .deprecated_report_extra_memory(core::mem::size_of::<
-                ServerRequestContext<SSL, DEBUG, MUX>,
-            >());
+            .deprecated_report_extra_memory(core::mem::size_of::<ServerRequestContext<SSL, MUX>>());
 
         let global = self.global_this();
         let is_transfer_encoding = request_body_length.is_some() && req.has_transfer_encoding();
@@ -2221,7 +2215,7 @@ impl<const SSL: bool, const DEBUG: bool> NewServer<SSL, DEBUG> {
             copy_url_and_headers_of_mux_request(&request, req, SSL);
         }
 
-        if DEBUG {
+        if self.is_development {
             ctx.flags.set_is_web_browser_navigation(
                 req.header(b"sec-fetch-dest")
                     .is_some_and(|fetch_dest| fetch_dest == b"document"),
@@ -2250,7 +2244,7 @@ impl<const SSL: bool, const DEBUG: bool> NewServer<SSL, DEBUG> {
     pub(super) fn on_chrome_dev_tools_json_request(
         &self,
         req: &uws::Request,
-        resp: &mut uws_sys::NewAppResponse<SSL>,
+        resp: &uws_sys::NewAppResponse<SSL>,
     ) {
         if cfg!(debug_assertions) {
             httplog!("{} - {}", BStr::new(req.method()), BStr::new(req.url()));

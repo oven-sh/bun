@@ -10,6 +10,7 @@ use bun_sema::hir::{
 use bun_sema::module_format::ModuleFormat;
 use bun_sema::resolve::TransformRequest;
 use bun_sema::util::FxHashMap;
+use bun_sort::SortByNumber;
 
 use crate::builtins::{RuntimeModule, table};
 
@@ -485,7 +486,7 @@ fn find_callees(file: &FileBuilder) -> Vec<ExprId> {
             callee
         })
         .collect();
-    callees.sort_unstable();
+    callees.sort_numbers();
     callees
 }
 
@@ -608,7 +609,7 @@ impl Plan {
             (it.1, atoms.intern(&local))
         });
         let mut locals: Vec<(ImportId, Atom)> = locals.collect();
-        locals.sort_unstable_by_key(|it| it.0);
+        locals.sort_by_number(|it| it.0);
         let local_of = |import: ImportId| {
             let position = locals.binary_search_by_key(&import, |it| it.0);
             locals[position.expect("a use names an import that is lowered")].1
@@ -624,7 +625,7 @@ impl Plan {
                 is_callee,
             );
         }
-        file.parens.sort_by_key(|it| it.0);
+        file.parens.sort_by_number(|it| it.0);
         let find_use = |expression: ExprId| {
             let position = self
                 .uses

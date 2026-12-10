@@ -3,6 +3,7 @@ use bun_sema::atom::Interner;
 use bun_sema::hir::ModuleName;
 use bun_sema::resolve::{Dialect, ScriptKind};
 use bun_sema::session::Session;
+use bun_sort::SortByNumber;
 
 const DECLARATIONS_AND_JAVASCRIPT: [(&[u8], &[u8]); 3] = [
     (b".d.ts", b".js"),
@@ -38,7 +39,7 @@ pub fn name_imported_files(
         .filter(|it| matches!(it.name, ModuleName::String(_)))
         .map(|it| it.name_pos as usize);
     let mut literals: Vec<usize> = imports.chain(augmented).collect();
-    literals.sort_unstable();
+    literals.sort_numbers();
     literals.dedup();
     let directory = &path[..strings::last_index_of_char(path, b'/').unwrap_or(0)];
     let mut named = Vec::with_capacity(text.len() + literals.len() * 3);

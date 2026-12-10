@@ -4,6 +4,7 @@ use bun_sema::hir::{
     MemberId, MemberKind, ModifierKind, PropKey, Span, StmtId, StmtKind, VarKind,
 };
 use bun_sema::program::CompiledModule;
+use bun_sort::SortByNumber;
 use rustc_hash::FxHashMap;
 
 use super::class::{
@@ -184,7 +185,7 @@ impl Finder<'_, '_> {
                 ranges.push((start, end, Ok(id)));
             }
         }
-        ranges.sort_unstable_by_key(|&(start, end, _)| (start, u32::MAX - end));
+        ranges.sort_by_number(|&(start, end, _)| (start, u32::MAX - end));
         let mut open: Vec<usize> = Vec::new();
         for (start, end, id) in ranges {
             while open
@@ -256,7 +257,7 @@ impl Finder<'_, '_> {
                 self.suspensions.push(statement.start);
             }
         }
-        self.suspensions.sort_unstable();
+        self.suspensions.sort_numbers();
     }
 
     fn suspends(&self, statement: StmtId) -> bool {

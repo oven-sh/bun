@@ -61,7 +61,7 @@ impl core::fmt::Display for SystemError {
     /// Emits the colorless variant
     /// (`<r>/<red>/<d>/<b>` markup collapsed to nothing) so
     /// `Display` stays side-effect-free. The colored path is handled by
-    /// `bun_core::Output::pretty*` at the call site that prints the error.
+    /// `bun_core::pretty*!` at the call site that prints the error.
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         self.fmt_with_path(&self.path, f)
     }
@@ -2547,7 +2547,7 @@ mod posix_impl {
             })?;
             attributes.push((name.to_vec(), value));
         }
-        attributes.sort_unstable();
+        bun_sort::index_sort::sort_slice(&mut attributes);
         Ok(attributes)
     }
     pub fn ftruncate(fd: Fd, len: i64) -> Maybe<()> {
@@ -4613,7 +4613,7 @@ pub mod darwin {
     use core::ffi::{c_char, c_int, c_void};
     use core::sync::atomic::AtomicU32;
 
-    bun_opaque::opaque_ffi! {
+    bun_opaque::opaque_handle! {
         /// Opaque `os_log_t` handle (`<os/log.h>`).
         pub struct OSLog;
     }
@@ -4849,7 +4849,7 @@ pub mod macho {
     pub struct segment_command_64 {
         pub cmd: u32,
         pub cmdsize: u32,
-        pub(crate) segname: [u8; 16],
+        pub segname: [u8; 16],
         pub vmaddr: u64,
         pub vmsize: u64,
         pub fileoff: u64,

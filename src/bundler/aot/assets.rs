@@ -1,6 +1,7 @@
 use bun_aot::diagnostic_codes::Code;
 use bun_aot::diagnostics::log_diagnostic;
 use bun_aot::load::source_provider::{Failed, SourceFile};
+use bun_aot::module_list::ModuleInput;
 use bun_ast::{Loader, Log, Target};
 use bun_sema::util::SharedSort;
 use bun_threading::Guarded;
@@ -16,6 +17,8 @@ use crate::output_file::{Options, OptionsData};
 #[derive(Default)]
 pub(crate) struct EmbeddedFiles {
     files: Guarded<Vec<OutputFile>>,
+    /// `list_inputs_of_pages`
+    inputs_of_pages: Guarded<Vec<ModuleInput>>,
 }
 
 impl EmbeddedFiles {
@@ -48,7 +51,9 @@ impl EmbeddedFiles {
         Ok(())
     }
 
-    pub(crate) fn embed_page_outputs(&self, mut files: Vec<OutputFile>) {
+    /// A build bundles its pages once.
+    pub(crate) fn embed_page_outputs(&self, mut files: Vec<OutputFile>, inputs: Vec<ModuleInput>) {
+        *self.inputs_of_pages.lock() = inputs;
         let mut embedded = self.files.lock();
         let embedded_length = embedded.len() as u32;
         for file in &mut files {
@@ -66,6 +71,10 @@ impl EmbeddedFiles {
         let retained = retain_distinct_names(&files, &order, &mut final_indices, log)?;
         *files = finish_retained_files(core::mem::take(&mut *files), &retained, &final_indices);
         Ok(())
+    }
+
+    pub(crate) fn take_inputs_of_pages(&self) -> Vec<ModuleInput> {
+        core::mem::take(&mut *self.inputs_of_pages.lock())
     }
 
     pub(crate) fn into_output_files(mut self) -> Vec<OutputFile> {

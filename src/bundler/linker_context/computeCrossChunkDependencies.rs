@@ -1,6 +1,7 @@
 use crate::mal_prelude::*;
 use bun_alloc::ArenaVecExt as _;
 use bun_collections::{ArrayHashMap, AutoBitSet, VecExt, index_sort};
+use bun_sort::SortByNumber;
 use core::sync::atomic::{AtomicU32, Ordering};
 
 use crate::LinkerContext;
@@ -363,7 +364,7 @@ fn inert_chunks(c: &LinkerContext, chunks: &[Chunk]) -> Result<AutoBitSet, bun_a
         }
     }
     for imported in imported_chunks.iter_mut() {
-        imported.sort_unstable();
+        imported.sort_numbers();
         imported.dedup();
     }
     loop {

@@ -1023,7 +1023,7 @@ pub fn compute_cache_dir_and_subpath<'a>(
     let too_long = |_| {
         Output::err(
             "ENAMETOOLONG",
-            "folder path for package <b>{}<r> is too long",
+            bun_core::pretty_str!(stderr, "folder path for package <b>{}<r> is too long"),
             (bun_fmt::s(name),),
         );
         Global::exit(1)
@@ -1073,7 +1073,10 @@ pub fn compute_cache_dir_and_subpath<'a>(
             );
             if cache_dir_subpath.is_empty() {
                 Output::err_generic(
-                    "no integrity in lockfile for <b>{}@{}<r>, run <cyan>bun install<r> first",
+                    bun_core::pretty_str!(
+                        stderr,
+                        "no integrity in lockfile for <b>{}@{}<r>, run <cyan>bun install<r> first"
+                    ),
                     (
                         bun_fmt::s(name),
                         bun_fmt::for_terminal(resolution.fmt(

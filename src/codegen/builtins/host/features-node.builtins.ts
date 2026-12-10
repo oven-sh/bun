@@ -23,7 +23,7 @@ export default b.declarations(
   ),
 
   extendAll(
-    ["NodeVm", "RuntimeTranspiler", "Buffer", "RegExp", "BuiltinSourceText"],
+    ["NodeVm", "RuntimeTranspiler", "Macros", "Buffer", "RegExp", "BuiltinSourceText"],
     ...nativeBindings("Cpp", "NodeVM.cpp", "Bun::createNodeVMBinding"),
   ),
   extendAll(["NodeVm"], "node:vm"),
@@ -239,6 +239,7 @@ export default b.declarations(
       "extractedSplitNewLinesFastPathStringsOnly",
       "internalErrorEntries",
       "internalErrorName",
+      "moduleToForkInExecutable",
       "normalizeEncoding",
       "parseEnv",
       "uvTranslateSysError",

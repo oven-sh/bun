@@ -12,6 +12,7 @@ mod runtime_json;
 mod tests;
 mod threads;
 
+use bun_sort::SortByNumber;
 pub use check::{
     PassCount, Passes, check_and_lower, check_and_lower_noting_commits, check_whole_files,
 };
@@ -140,7 +141,7 @@ impl<'s> LoadedProgram<'s> {
     }
 
     pub fn leave_files_to_loader(&self, mut files: Vec<FileId>) {
-        files.sort_unstable();
+        files.sort_numbers();
         let _ = self.files_left_to_loader.set(files.into_boxed_slice());
     }
 

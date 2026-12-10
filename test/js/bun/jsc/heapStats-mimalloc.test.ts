@@ -604,6 +604,36 @@ describe.concurrent.skipIf(isASAN)("the native allocator", () => {
     expect(exitCode).toBeGreaterThan(128);
   });
 
+  // A page that is filled with blocks of one of these sizes has a gap left that is a little too short for another.
+  test.each([44, 52, 176, 208])("reuses the gaps between buffers of %d KiB", async kibibytes => {
+    await using proc = Bun.spawn({
+      cmd: [
+        bunExe(),
+        "-e",
+        `
+        import { ptr } from "bun:ffi";
+        const allocate = length => Array.from({ length }, () => new ArrayBuffer(${kibibytes} * 1024 - 64));
+        globalThis.buffers = allocate(400);
+        let reused = 0;
+        for (let round = 0; round < 7; round++) {
+          const freed = buffers.slice(120, 400).filter((_, index) => index % 7 === round);
+          const gaps = new Set(freed.map(buffer => ptr(buffer)));
+          for (const buffer of freed) buffer.transfer(0);
+          const added = allocate(freed.length);
+          buffers.push(...added);
+          reused += added.filter(buffer => gaps.has(ptr(buffer))).length;
+        }
+        console.log(reused / 280);
+        `,
+      ],
+      env: bunEnv,
+      stderr: "inherit",
+    });
+    const [stdout, exitCode] = await Promise.all([proc.stdout.text(), proc.exited]);
+    expect(Number(stdout)).toBeGreaterThan(0.75);
+    expect(exitCode).toBe(0);
+  });
+
   // A system call fails where a load would end the process.
   test.skipIf(!isLinux)("puts a guard page after a sampled block, and over it once it is freed", async () => {
     using dir = tempDir("guarded-block", {});

@@ -133,6 +133,7 @@ Aim for no warnings rather than 100%. Each access counts once, however often it 
 | `--explain=guards-json` | The same guards, one JSON object per line                   |
 | `--explain=trim`        | [What `--trim` kept, and why](/compiler/size)               |
 | `--explain=allocations` | Where objects are allocated                                 |
+| `--explain=sharing`     | Which reads and writes can race with another thread         |
 
 You can pass `--explain` more than once. In `Bun.build`, `compile: { aotExplain: ["guards"] }` adds the lines to `result.logs`. The message of an entry starts with `warn:` or `note:`.
 

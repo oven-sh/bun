@@ -25,6 +25,7 @@ bitflags::bitflags! {
         const ALLOCATIONS = 1 << 5;
         const FORMS = 1 << 6;
         const STATISTICS = 1 << 7;
+        const SHARING = 1 << 8;
     }
 }
 
@@ -228,7 +229,7 @@ impl Default for AotOptions {
 mod tests {
     use super::*;
 
-    const MEMBERS: [ExplainSet; 8] = [
+    const MEMBERS: [ExplainSet; 9] = [
         ExplainSet::TEXT,
         ExplainSet::JSON,
         ExplainSet::CHECKS,
@@ -237,6 +238,7 @@ mod tests {
         ExplainSet::ALLOCATIONS,
         ExplainSet::FORMS,
         ExplainSet::STATISTICS,
+        ExplainSet::SHARING,
     ];
 
     #[test]

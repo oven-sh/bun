@@ -162,7 +162,7 @@ const scenarios: Record<string, () => unknown> = {
 
   async "collects during spawnSync"() {
     using server = serve(() => (Bun.gc(true), new Response("7")));
-    const cmd = [process.execPath, "-e", `process.exit(await (await fetch("${server.url}")).json())`];
+    const cmd = [process.env.TEST_BUN!, "-e", `process.exit(await (await fetch("${server.url}")).json())`];
     return await Promise.all([
       onThread(() => Bun.spawnSync(cmd).exitCode),
       onThread(() => Bun.spawnSync(cmd, { stdio: ["ignore", "ignore", "ignore"] }).exitCode),
@@ -321,7 +321,7 @@ const scenarios: Record<string, () => unknown> = {
 
   "spawn and shell": () =>
     onThreads(async i => {
-      const child = Bun.spawn([process.execPath, "-p", `"${i}"`]);
+      const child = Bun.spawn([process.env.TEST_BUN!, "-p", `"${i}"`]);
       const results = [here(child.stdout.text()), here(child.exited), here(Bun.$`echo ${i} > f${i}; ls f${i}`.text())];
       return (await Promise.all(results)).join("");
     }),
@@ -426,6 +426,19 @@ const scenarios: Record<string, () => unknown> = {
     const withHandle = await onThread(() => process.send!("", {} as any)).catch(error => error.name);
     const connected = new Thread(() => (process.send!("last"), process.disconnect!(), process.connected)).join();
     return [await sent, withHandle, connected, process.connected];
+  },
+
+  "callback of process.send": () =>
+    onThread(() => {
+      const state = { calledOn: -1 };
+      process.send!("sent", () => (state.calledOn = Thread.current.id));
+      while (state.calledOn < 0);
+      return state.calledOn;
+    }),
+
+  "process.channel.unref"() {
+    process.on("message", () => {});
+    new Thread(() => process.channel!.unref());
   },
 
   "process.send is the last thing that the process does"() {

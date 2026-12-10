@@ -1,5 +1,10 @@
 // What the hooks of a plugin of `Bun.build` are told, and when, with `compile: { aot: true }` and without `aot`: build-both-ways.ts.
+import { bunEnv, bunExe, isWindows, tempDir } from "harness";
+import { join } from "path";
+import { expect } from "bun:test";
 import { buildBothWays } from "./build-both-ways";
+import { spawned } from "./harness/commands";
+import { test } from "./supported";
 
 const tellEverything = `build.onResolve({ filter: /.*/ }, (args: any) => void tell("onResolve", args));
 build.onLoad({ filter: /.*/ }, (args: any) => void tell("onLoad", args));`;
@@ -330,4 +335,35 @@ build.onLoad({ filter: /seen\\.ts$/ }, async (args: any) => { await args.defer()
     ],
     prints: "a.ts,b.ts,c.ts ac b\n",
   },
+});
+
+// Without `aot` the import with a query does not resolve.
+test.concurrent("the resolveDir that an onLoad returns is also for a module with a query", async () => {
+  using dir = tempDir("aot-resolve-dir-query", {
+    "main.js": `import { v } from "./on-disk.ts"; import { v as q } from "./on-disk.ts?query"; console.log(v, q);`,
+    "on-disk.ts": `export const v = "";`,
+    "word.ts": `export const word = "next to main";`,
+    "lib/word.ts": `export const word = "in lib";`,
+    "build.ts": `
+      await Bun.build({
+        entrypoints: ["./main.js"],
+        compile: { outfile: process.argv[2], aot: true },
+        plugins: [{
+          name: "plugin",
+          setup(build) {
+            build.onLoad({ filter: /on-disk\\.ts/ }, () => ({
+              contents: 'import { word } from "./word"; export const v = word;',
+              loader: "ts",
+              resolveDir: import.meta.dir + "/lib",
+            }));
+          },
+        }],
+      });
+    `,
+  });
+  const executable = join(String(dir), isWindows ? "out.exe" : "out");
+  const build = await spawned([bunExe(), "build.ts", executable], String(dir), bunEnv);
+  expect({ stdout: build.stdout, exitCode: build.exitCode }).toEqual({ stdout: "", exitCode: 0 });
+  const ran = await spawned([executable], String(dir), bunEnv);
+  expect({ stdout: ran.stdout, exitCode: ran.exitCode }).toEqual({ stdout: "in lib in lib\n", exitCode: 0 });
 });

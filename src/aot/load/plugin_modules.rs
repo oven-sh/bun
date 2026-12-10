@@ -156,7 +156,12 @@ impl<'a> PluginModules<'a> {
         failed
     }
 
-    pub(crate) fn resolve(&self, request: &CodeRequest<'_>) -> PluginResolution {
+    /// `importer_file`: the file behind the importer, if that has a query.
+    pub(crate) fn resolve(
+        &self,
+        request: &CodeRequest<'_>,
+        importer_file: &[u8],
+    ) -> PluginResolution {
         if !self.provider.has_resolve_plugins() {
             return PluginResolution::NotHandled;
         }
@@ -171,7 +176,7 @@ impl<'a> PluginModules<'a> {
             None => self.resolutions.insert_ref(key, OnceLock::new()),
         };
         let resolve = || {
-            let importer = self.loaded(request.importer);
+            let importer = self.loaded(importer_file);
             let provider_request = ResolveRequest {
                 specifier: request.specifier,
                 importer: self.module_name(request.importer),

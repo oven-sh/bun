@@ -2,6 +2,7 @@ import { heapStats } from "bun:jsc";
 import { describe, expect, test } from "bun:test";
 import { bunEnv, bunExe, isASAN, isDebug, isLinux, isMacOS, isWindows, tempDir, tls } from "harness";
 import { linkSync, readFileSync, statSync, symlinkSync } from "node:fs";
+import { basename } from "node:path";
 
 describe("heapStats() mimalloc integration", () => {
   test("mimalloc aggregate stats are present", () => {
@@ -163,6 +164,56 @@ describe("heapStats() mimalloc integration", () => {
       });
       const [stdout, exitCode] = await Promise.all([proc.stdout.text(), proc.exited]);
       expect(stdout).toBe("50000\n");
+      expect(exitCode).toBe(0);
+    },
+  );
+
+  // Where Linux never overcommits it keeps 1/32 of what a process has mapped from it, up to a reserve. The process only reads that it is so.
+  const filesOfSystem = ["/proc/sys/vm/overcommit_memory", "/proc/sys/vm/user_reserve_kbytes", "/proc/meminfo"];
+  const withOtherFiles = (from: (file: string) => string) => [
+    ...["unshare", "-Urm", "sh", "-c"],
+    filesOfSystem.map(file => `mount --bind ${from(file)} ${file} && `).join("") + `exec "$@"`,
+    "sh",
+  ];
+  const canMount =
+    isLinux &&
+    !isASAN &&
+    !isDebug &&
+    !!Bun.which("unshare") &&
+    Bun.spawnSync({ cmd: [...withOtherFiles(() => "/dev/null"), "true"], stdout: "ignore", stderr: "ignore" })
+      .exitCode === 0;
+  test.concurrent.skipIf(!canMount).each([
+    { free: 16384, reserve: 128, size: 4096 },
+    { free: 250, reserve: 128, size: 512 },
+    { free: 150, reserve: 128, size: 256 },
+    { free: 150, reserve: 16, size: 4096 },
+  ])(
+    "the structure heap has $size MB where $free MB can be committed and $reserve MB are kept at most",
+    async ({ free, reserve, size }) => {
+      using dir = tempDir("structure-heap-size", {
+        overcommit_memory: "2\n",
+        user_reserve_kbytes: `${reserve * 1024}\n`,
+        meminfo: readFileSync("/proc/meminfo", "utf8")
+          .replace(/^(CommitLimit:\s+)\d+/m, `$1${(1000 + free) * 1024}`)
+          .replace(/^(Committed_AS:\s+)\d+/m, `$1${1000 * 1024}`),
+      });
+      await using proc = Bun.spawn({
+        cmd: [
+          ...withOtherFiles(basename),
+          ...[bunExe(), "-e"],
+          `
+          const readOnly = require("fs").readFileSync("/proc/self/maps", "utf8").matchAll(/^(\\w+)-(\\w+) r--p \\S+ 00:00 0\\s*($|\\[anon)/gm);
+          const sizes = [...readOnly].map(([, start, end]) => Number((BigInt("0x" + end) - BigInt("0x" + start)) >> 20n));
+          console.log(Math.max(0, ...sizes));
+          `,
+        ],
+        env: bunEnv,
+        cwd: String(dir),
+        stdout: "pipe",
+        stderr: "inherit",
+      });
+      const [stdout, exitCode] = await Promise.all([proc.stdout.text(), proc.exited]);
+      expect(stdout).toBe(`${size - 16}\n`);
       expect(exitCode).toBe(0);
     },
   );

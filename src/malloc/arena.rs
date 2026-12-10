@@ -903,9 +903,31 @@ pub(crate) fn claim(
         Some((arena, (index, slices))) => {
             (arena.prepare(index, slices)).or_else(|| claim_after_refusal(only, least))
         }
-        None if only.is_some() => None,
+        None if only.is_some() || (least > 1 && !may_map_buffer(least)) => None,
         None => map(least, SLICE),
     }
+}
+
+/// An allocation has failed since there last was plenty of address space.
+pub(crate) static HAS_FAILED: AtomicBool = AtomicBool::new(false);
+
+/// Where no arena fits any more, the first buffer to fail leaves room for the stacks of the threads that start next.
+#[cold]
+#[expect(unsafe_code)]
+fn may_map_buffer(slices: usize) -> bool {
+    const ROOM: usize = 16 << 20;
+    // Such a program sets its own room aside.
+    if ON_LOW_MEMORY.get().is_some() {
+        return true;
+    }
+    let size = slices * SLICE + ROOM;
+    let Some(start) = os::reserve(0, size, false) else {
+        return HAS_FAILED.get();
+    };
+    // SAFETY: the mapping was just made.
+    unsafe { os::release(start, size) };
+    HAS_FAILED.set(false);
+    true
 }
 
 /// Dirty slices and the lowest ones may be committed already.

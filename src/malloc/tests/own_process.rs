@@ -7,6 +7,7 @@
 )]
 
 use core::ptr::with_exposed_provenance_mut as at;
+use core::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use core::time::Duration;
 use std::thread;
 
@@ -290,4 +291,73 @@ mod with_system_pages_of_16_kib {
             }
         });
     }
+}
+
+/// A filter that was made by tracing a program leaves out what the vDSO answers.
+#[test]
+fn the_clock_takes_no_system_call_where_the_c_library_takes_none() {
+    use libc::{BPF_ABS, BPF_JEQ, BPF_JMP, BPF_LD, BPF_RET};
+    in_own_process(|| {
+        let step = |code: u32, jf, k| libc::sock_filter {
+            code: code as u16,
+            jt: 0,
+            jf,
+            k,
+        };
+        let mut filter = [
+            step(BPF_LD | BPF_ABS, 0, 0),
+            step(BPF_JMP | BPF_JEQ, 1, libc::SYS_clock_gettime as u32),
+            step(BPF_RET, 0, libc::SECCOMP_RET_TRAP),
+            step(BPF_RET, 0, libc::SECCOMP_RET_ALLOW),
+        ];
+        let program = libc::sock_fprog {
+            len: filter.len() as u16,
+            filter: filter.as_mut_ptr(),
+        };
+        static WAS_CALLED: AtomicBool = AtomicBool::new(false);
+        extern "C" fn on_call(_: libc::c_int) {
+            WAS_CALLED.store(true, Relaxed);
+        }
+        let mut time = libc::timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        };
+        // SAFETY: the pointers outlive the calls, and the handler only stores to an atomic.
+        unsafe {
+            libc::signal(libc::SIGSYS, on_call as *const () as libc::sighandler_t);
+            libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1usize, 0usize, 0usize, 0usize);
+            libc::prctl(
+                libc::PR_SET_SECCOMP,
+                libc::SECCOMP_MODE_FILTER as usize,
+                &raw const program,
+            );
+            libc::clock_gettime(libc::CLOCK_MONOTONIC, &raw mut time);
+        }
+        let by_c_library = WAS_CALLED.load(Relaxed);
+        free(&allocate(4, MIB));
+        mi_on_thread_idle();
+        assert_eq!(WAS_CALLED.load(Relaxed), by_c_library);
+    });
+}
+
+#[test]
+fn a_thread_can_start_after_buffers_ran_out_of_address_space() {
+    in_own_process(|| {
+        let statm = std::fs::read_to_string("/proc/self/statm").unwrap();
+        let pages: u64 = statm.split(' ').next().unwrap().parse().unwrap();
+        // SAFETY: the pointer outlives the call.
+        unsafe {
+            let bytes = pages * libc::sysconf(libc::_SC_PAGESIZE) as u64 + (350 << 20);
+            let limit = libc::rlimit {
+                rlim_cur: bytes,
+                rlim_max: bytes,
+            };
+            assert_eq!(libc::setrlimit(libc::RLIMIT_AS, &raw const limit), 0);
+        }
+        while !mi_malloc(200_000).is_null() {}
+        let other = thread::Builder::new().stack_size(8 * MIB).spawn(|| ());
+        other.unwrap().join().unwrap();
+        // What was left is for any request from then on.
+        assert!(!mi_malloc(200_000).is_null());
+    });
 }

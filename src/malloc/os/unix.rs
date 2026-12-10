@@ -71,14 +71,22 @@ unsafe extern "C" {
     pub(crate) safe fn _IO_list_resetlock();
 }
 
+#[cfg(all(target_os = "linux", not(miri)))]
+pub(crate) fn init() {
+    unsafe extern "C" {
+        /// Preloaded libraries wrap the name without the underscores.
+        #[cfg_attr(target_env = "gnu", link_name = "__getauxval")]
+        safe fn getauxval(kind: libc::c_ulong) -> libc::c_ulong;
+    }
+    PAGE_SIZE.set(getauxval(libc::AT_PAGESZ) as usize);
+    // SAFETY: that is the value it asks for.
+    unsafe { super::vdso::init(getauxval(libc::AT_SYSINFO_EHDR) as usize) };
+}
+
+#[cfg(any(not(target_os = "linux"), miri))]
 pub(crate) fn init() {
     // SAFETY: no preconditions.
-    PAGE_SIZE.set(unsafe {
-        cfg_select! {
-            all(target_os = "linux", not(miri)) => libc::getauxval(libc::AT_PAGESZ) as usize,
-            _ => libc::sysconf(libc::_SC_PAGESIZE) as usize,
-        }
-    });
+    PAGE_SIZE.set(unsafe { libc::sysconf(libc::_SC_PAGESIZE) as usize });
 }
 
 pub(crate) fn create_exit_key() {
@@ -249,7 +257,15 @@ pub(crate) unsafe fn release(start: usize, size: usize) {
 unsafe fn set_access(start: usize, size: usize, protection: c_int) -> bool {
     let _errno = keep_errno();
     // SAFETY: the range is the caller's.
-    cfg!(miri) || unsafe { libc::mprotect(at(start), size, protection) } == 0
+    let call = || unsafe {
+        cfg_select! {
+            all(target_os = "linux", not(miri)) => {
+                system_call(libc::SYS_mprotect, [start, size, protection as usize, 0])
+            }
+            _ => libc::mprotect(at(start), size, protection),
+        }
+    };
+    cfg!(miri) || call() == 0
 }
 
 pub(crate) unsafe fn commit(start: usize, size: usize, _may_wait: bool) -> bool {
@@ -265,7 +281,15 @@ pub(crate) unsafe fn protect(start: usize, size: usize) -> bool {
 unsafe fn advise(start: usize, size: usize, advice: c_int) -> bool {
     let _errno = keep_errno();
     // SAFETY: the caller can do without the contents, unless the advice keeps them.
-    !cfg!(miri) && unsafe { libc::madvise(at(start), size, advice) } == 0
+    let call = || unsafe {
+        cfg_select! {
+            all(target_os = "linux", not(miri)) => {
+                system_call(libc::SYS_madvise, [start, size, advice as usize, 0])
+            }
+            _ => libc::madvise(at(start), size, advice),
+        }
+    };
+    !cfg!(miri) && call() == 0
 }
 
 pub(crate) fn prefer_huge_pages(_start: usize, _size: usize) {
@@ -349,10 +373,13 @@ pub(crate) fn now() -> u64 {
     let time = unsafe {
         let (clock, out) = (libc::CLOCK_MONOTONIC, time.as_mut_ptr());
         cfg_select! {
-            all(target_os = "linux", not(miri)) => system_call(
-                libc::SYS_clock_gettime,
-                [clock as usize, out.expose_provenance(), 0, 0],
-            ),
+            all(target_os = "linux", not(miri)) => match super::vdso::clock_gettime() {
+                Some(call) => call(clock, &mut *out) as isize,
+                None => system_call(
+                    libc::SYS_clock_gettime,
+                    [clock as usize, out.expose_provenance(), 0, 0],
+                ),
+            },
             _ => libc::clock_gettime(clock, out),
         };
         time.assume_init()

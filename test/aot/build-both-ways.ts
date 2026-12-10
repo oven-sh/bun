@@ -7,6 +7,7 @@
 //   compile    more properties for its `compile`, as text
 //   prints     what both executables print
 //   fails      the build fails both ways, and the messages of both hold this text
+//   errors     with `fails`: every error of the build with `aot`, in full
 //   differs    where the executable built with `aot` is meant to differ from the other one, and the case says why: what it prints,
 //              its exit code, what the plugins are told ("<folder>" stands for the folder of the program)
 //   refused    the build with `aot` fails, and one of its messages holds this text; the other build succeeds
@@ -30,6 +31,7 @@ export type Case = {
   compile?: string;
   prints?: string;
   fails?: string;
+  errors?: string[];
   differs?: { stdout?: string; exitCode?: number; told?: string[]; outputs?: string[] };
   refused?: string;
   interprets?: true;
@@ -173,6 +175,7 @@ function check(it: Case, plain: Record<string, any>, aot: Record<string, any>) {
         success: false,
         messages: expect.arrayContaining([expect.stringContaining(it.fails)]),
       });
+    if (it.errors !== undefined) expect(aot.messages).toEqual(it.errors);
   } else {
     expect(plain).toMatchObject({
       success: true,

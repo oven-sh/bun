@@ -125,7 +125,7 @@ impl Diagnostics {
         for failure in modules.errors().iter().chain(modules.failures()) {
             if let ModuleFailureKind::ExportNotFound { exporter, .. } = failure.kind
                 && let ModuleRef::File(exporter) = exporter
-                && parsed_source(view.files(), exporter).is_some_and(|it| it.refused_at.is_some())
+                && parsed_source(view.files(), exporter).is_some_and(|it| it.refused.is_some())
             {
                 continue;
             }
@@ -165,9 +165,9 @@ impl Diagnostics {
                     let reason = source.and_then(|source| source.parse_failure.as_deref());
                     let path = module_name(view, ModuleRef::File(failure.importer));
                     let reason = reason.unwrap_or_default();
-                    match source.and_then(|source| source.refused_at.as_ref()) {
-                        Some((loader, _)) => {
-                            let kind = type_attribute_of(*loader).as_bytes();
+                    match source.and_then(|source| source.refused.as_ref()) {
+                        Some(refusal) => {
+                            let kind = type_attribute_of(refusal.loader).as_bytes();
                             Diagnostic::new(Code::DataFileIsRefused, None, &[path, kind, reason])
                         }
                         None => Diagnostic::new(Code::FileIsNotAProgram, None, &[path, reason]),

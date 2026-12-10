@@ -1432,6 +1432,43 @@ attempt("a small copy afterward", () => structuredClone([1, { a: 2 }]));
       120_000,
     );
 
+    inPart(test.skipIf(runsOutOfRoomEarly))(
+      "one message with more values without members than fit is a RangeError",
+      async () => {
+        using folder = tempDir("aot-heap-limit", {
+          "program.ts": `import { deserialize, serialize } from "bun:jsc";
+function attempt(what: string, copy: () => unknown) {
+  const all: unknown[] = [];
+  try {
+    for (let i = 0; i < 12; i++) all.push(copy());
+    console.log(what, "finished");
+  } catch (error) {
+    all.length = 0;
+    console.log(what, (error as Error).name);
+  }
+}
+function both(what: string, count: number, make: (i: number) => unknown) {
+  const part: unknown[] = [];
+  for (let i = 0; i < count; i++) part.push(make(i));
+  const bytes = serialize(part);
+  attempt(what + " from bytes", () => deserialize(bytes));
+  attempt(what + " in a set", () => structuredClone(new Set(part)));
+}
+both("dates", 200_000, i => new Date(i));
+both("views", 100_000, () => new Uint8Array(8));
+both("strings", 400_000, i => "s" + i);
+`,
+        });
+        const { stdout, stderr, exitCode } = await run([await build(String(folder))], String(folder), smallHeap);
+        expect({ stdout: stdout.trim().split("\n"), stderr, exitCode }).toEqual({
+          stdout: ["dates", "views", "strings"].flatMap(it => [`${it} from bytes RangeError`, `${it} in a set RangeError`]),
+          stderr: "",
+          exitCode: 0,
+        });
+      },
+      120_000,
+    );
+
     const case1 = together("1", {
       "program.ts": `import { Worker } from "node:worker_threads";
 const worker = new Worker("./worker.ts");

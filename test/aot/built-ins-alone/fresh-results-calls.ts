@@ -637,6 +637,7 @@ export const notCalled: Record<string, string> = {
   "%CompilerHelpers%.plainQueryValues": ofTheCompiler,
   "%CompilerHelpers%.toSortedByDifference": ofTheCompiler,
   "%CompilerHelpers%.toSortedByReversedDifference": ofTheCompiler,
+  "native:Bindgen:WebSocket.bind.ts:remoteAddress": ofOneModule("ws"),
   "native:Bindgen:ffi.bind.ts:linkLibrary": ofOneModule("bun:ffi"),
   "native:Bindgen:ffi.bind.ts:openLibrary": ofOneModule("bun:ffi"),
   "native:Bindgen:ffi.bind.ts:printSource": ofOneModule("bun:ffi"),

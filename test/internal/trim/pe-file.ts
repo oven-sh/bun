@@ -65,7 +65,11 @@ function functionEntriesOf(pe: PeFile) {
   });
 }
 
-/** The exception directory and its section hold the entries of `original` whose function and record stay, and nothing else. */
+/**
+ * The exception directory and its section hold the entries of `original` whose function and record stay, one for the compiled
+ * code of the program's payload if there is any, and nothing else. Where the section has no room for that one, the directory
+ * lies behind the payload.
+ */
 export function expectFunctionTableWithout(
   trimmed: PeFile,
   original: PeFile,
@@ -75,7 +79,13 @@ export function expectFunctionTableWithout(
   const kept = entries.filter(
     ({ start, record }) => !isRemoved(start, true) && (record === undefined || !isRemoved(record, false)),
   );
-  const expected = Buffer.concat(kept.map(entry => entry.bytes));
+  const payload = trimmed.sections.find(({ name }) => name === ".bun" || name === ".bundata");
+  const startOfPayload = payload?.address ?? Infinity;
+  const ofPayload = functionEntriesOf(trimmed).filter(({ start }) => start >= startOfPayload);
+  expect(ofPayload.length).toBeLessThanOrEqual(1);
+  const expected = Buffer.concat([...kept, ...ofPayload].map(entry => entry.bytes));
+  const directoryAddress = trimmed.directoryAddress(exceptionDirectory);
+  const isInSection = directoryAddress < startOfPayload;
   expect({
     count: functionEntriesOf(trimmed).length,
     isAsExpected: trimmed.directoryBytes(exceptionDirectory).equals(expected),
@@ -83,10 +93,17 @@ export function expectFunctionTableWithout(
       .filter(section => section.name === ".pdata")
       .map(({ address, virtualSize }) => ({ address, virtualSize })),
   }).toEqual({
-    count: kept.length,
+    count: kept.length + ofPayload.length,
     isAsExpected: true,
     sections:
-      kept.length > 0 ? [{ address: trimmed.directoryAddress(exceptionDirectory), virtualSize: expected.length }] : [],
+      kept.length > 0
+        ? [
+            {
+              address: isInSection ? directoryAddress : trimmed.sections.find(({ name }) => name === ".pdata")?.address,
+              virtualSize: isInSection ? expected.length : Buffer.concat(kept.map(entry => entry.bytes)).length,
+            },
+          ]
+        : [],
   });
   return { before: entries.length, after: kept.length };
 }

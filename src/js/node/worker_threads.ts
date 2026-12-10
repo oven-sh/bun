@@ -86,7 +86,7 @@ const {
   14: MessageChannel,
   15: BroadcastChannel,
   16: WebWorker,
-} = $cpp("Worker.cpp", "createNodeWorkerThreadsBinding") as [
+} = $bindgen("Worker.bind.ts", "binding") as [
   unknown,
   number,
   (port: unknown) => unknown,
@@ -666,7 +666,7 @@ function fakeParentPort() {
     },
   });
 
-  const postMessage = $newCppFunction("Worker.cpp", "jsFunctionPostMessage", 1);
+  const postMessage = $bindgen("Worker.bind.ts", "postMessageToParent");
   Object.defineProperty(fake, "postMessage", {
     value(...args: [any, any]) {
       return postMessage.$apply(null, args);

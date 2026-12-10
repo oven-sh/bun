@@ -259,10 +259,19 @@ impl<'p, 's> Checker<'p, 's> {
 
     #[inline(never)]
     fn resolve_type_of_symbol(&mut self, sym: Sym) -> TypeId {
+        let evaluations = self.evaluations.len();
+        if self.awaits_evaluations
+            && self.files().flags(sym).intersects(SymFlags::VARIABLE)
+            && self.waits_for_evaluation(Query::Symbol(sym), sym.file)
+            && let Some(known) = self.p.symbol_types.get(&self.task, &sym)
+        {
+            return known;
+        }
         loop {
             let ty = self.resolve_type_of_symbol_once(sym);
             if self.unwind_to != self.stack.len() || !self.retry_too_deep_query(Query::Symbol(sym))
             {
+                self.evaluated(evaluations);
                 return ty;
             }
             if let Some(known) = self.p.symbol_types.get(&self.task, &sym) {
@@ -4964,11 +4973,20 @@ impl<'p, 's> Checker<'p, 's> {
 
     #[inline(never)]
     fn resolve_return_type_of_fn(&mut self, file: FileId, func: FnId) -> TypeId {
+        let evaluations = self.evaluations.len();
+        if self.awaits_evaluations
+            && self.hir(file)[func].ret.is_none()
+            && self.waits_for_evaluation(Query::Return(file, func), file)
+            && let Some((known, _)) = self.p.fn_return_types.get(&self.task, &(file, func))
+        {
+            return known;
+        }
         loop {
             let ty = self.resolve_return_type_of_fn_once(file, func);
             if self.unwind_to != self.stack.len()
                 || !self.retry_too_deep_query(Query::Return(file, func))
             {
+                self.evaluated(evaluations);
                 return ty;
             }
             if let Some((known, _)) = self.p.fn_return_types.get(&self.task, &(file, func)) {

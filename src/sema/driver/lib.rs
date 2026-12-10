@@ -6364,12 +6364,14 @@ fn check_loaded_files<'s>(loaded: LoadedFiles<'_, 's>) -> Report {
                 let passes_over_depth_limit = file_work.is_some() && is_last_round;
                 checker.leave_depth_limit_unreported(passes_over_depth_limit);
                 checker.allow_refused_instantiations_of_next_file();
+                checker.wait_for_evaluations(workers > 1);
                 let step = file_steps::count(FileStep::Check);
                 let began = step.as_ref().map(|it| it.now());
                 let check_began = times_files.then(Instant::now);
                 let mut checked = checker.check_file(file);
                 note_time(file, check_began);
                 drop(step);
+                checker.wait_for_evaluations(false);
                 if passes_over_depth_limit && questions.is_none() {
                     loop {
                         match checker.compute_refused_instantiations() {

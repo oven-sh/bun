@@ -118,6 +118,7 @@ pub(super) struct Commits<'s> {
     committing: Guarded<u32>,
     numbers: &'s Numbers,
     claims: Claims,
+    evaluations: Evaluations,
     /// The commits of tasks that `Task::close_cycle` trusted, ordered by number.
     cycle_commits: Guarded<Vec<CycleCommit>>,
     /// `Files::rank_of_file`, indexed by file.
@@ -283,6 +284,7 @@ impl<'s> Commits<'s> {
                 table: Guarded::default(),
                 has_changed: Condvar::new(),
             },
+            evaluations: Evaluations::default(),
             cycle_commits: Guarded::default(),
             ranks_of_files: &[],
             with_errors: &[],
@@ -333,6 +335,7 @@ impl<'s> Commits<'s> {
     /// See `Program::release`.
     pub(super) fn release(&mut self) {
         *self.claims.table.get_mut() = FxHashMap::default();
+        self.evaluations = Evaluations::default();
         *self.cycle_commits.get_mut() = Vec::new();
         *self.numbers.ranks.lock() = Vec::new();
         *self.numbers.began.lock() = Vec::new();
@@ -528,6 +531,18 @@ impl View<'_> {
         stored
     }
 
+    /// From now on the task sees in `file`, which isn't pinned, what has been stored there until now.
+    pub(super) fn see_newest(&self, file: FileId) {
+        match self.file_snapshots.get(file.idx()) {
+            Some(snapshot) if snapshot.get() != 0 => {
+                snapshot.set(self.numbers.stored.load(Ordering::Acquire) + 1)
+            }
+            _ => {
+                self.touch(file);
+            }
+        }
+    }
+
     /// Drops the snapshots of all files except the pinned one. Call when nothing in progress in the task has looked at
     /// a table.
     pub(super) fn forget(&self) {
@@ -704,6 +719,115 @@ struct Claim {
     failures: u8,
     /// No thread claims it again or waits for it. Every thread measures for itself.
     is_given_up: bool,
+}
+
+/// The evaluations in progress that other tasks wait for instead of doing the same: of types that tasks ask for about files
+/// that they don't visit, of inferred return types, variables and type aliases (`Checker::waits_for_evaluation`).
+///
+/// Many files ask for the type of the same function at about the same time, and none of their tasks finds what another has
+/// evaluated until that one has committed.
+///
+/// - The first task that gets there enters the query here. Any other waits until the first one has committed, at its next
+///   idle moment, and looks the result up then.
+/// - If the first task can't commit there, or its result isn't visible to the other, the other evaluates it too.
+/// - What took less than `SHORT_EVALUATION` isn't worth a wait for a commit.
+///
+/// A wait changes when a task sees a commit, as a slow thread would, and nothing else.
+///
+/// **No deadlock.** A wait is for a task that is in the middle of a visit, on a thread of its own. `waiting` has which task
+/// waits for which, and no task begins a wait that would close a ring, so some task at the end of each chain doesn't wait
+/// here. It may wait for a claim on variances (`Claims`), but a thread that has one is measuring, and that one doesn't wait
+/// here, nor for a claim. It has no other wait: a task enters and waits only during `Checker::check_file`, which runs no other
+/// task and asks no other thread for anything (`Checker::wait_for_evaluations`). So it gets to the end of a statement or of
+/// its file, and removes there what it has entered, whether it commits, has been discarded, or has met an error or a limit.
+/// The waiting task holds no lock and evaluates nothing inside a `OnceLock`.
+#[derive(Default)]
+struct Evaluations {
+    shards: [EvaluationShard; 32],
+    /// The task that a task waits for, both by `Task::number`. Lock order: take a shard's lock before this.
+    waiting: Guarded<FxHashMap<u64, u64>>,
+}
+
+#[derive(Default)]
+struct EvaluationShard {
+    table: Guarded<FxHashMap<Query, Evaluation>>,
+    /// Signaled when an awaited evaluation is removed.
+    has_changed: Condvar,
+}
+
+struct Evaluation {
+    /// `Task::number`
+    task: u64,
+    is_awaited: bool,
+}
+
+/// The result of `Evaluations::enter`.
+enum Entered {
+    First,
+    /// Another task has entered it, or the same one has.
+    AsWell,
+    /// Another task had entered it, and has removed it.
+    AfterWait,
+}
+
+/// A task that has evaluated something for less time than this doesn't keep others waiting for its commit.
+const SHORT_EVALUATION: Duration = Duration::from_micros(100);
+
+impl Evaluations {
+    fn shard_of(&self, query: &Query) -> &EvaluationShard {
+        &self.shards[FxBuild.hash_one(query) as usize >> 7 & 31]
+    }
+
+    /// Enters `query` for `task`, unless another task has entered it. Then waits for that one, if `may_wait` and the wait closes
+    /// no ring.
+    fn enter(&self, query: Query, task: u64, may_wait: impl FnOnce() -> bool) -> Entered {
+        let shard = self.shard_of(&query);
+        let mut table = shard.table.lock();
+        let Some(found) = table.get(&query) else {
+            let is_awaited = false;
+            table.insert(query, Evaluation { task, is_awaited });
+            return Entered::First;
+        };
+        let other = found.task;
+        if other == task || !may_wait() || !self.may_wait(task, other) {
+            return Entered::AsWell;
+        }
+        // The other task may enter the query again before this thread wakes up.
+        while let Some(found) = table.get_mut(&query).filter(|it| it.task == other) {
+            found.is_awaited = true;
+            shard.has_changed.wait_guarded(&mut table);
+        }
+        drop(table);
+        self.waiting.lock().remove(&task);
+        Entered::AfterWait
+    }
+
+    /// Notes that `task` waits for `other`, unless that one waits for `task`, if only by way of others.
+    fn may_wait(&self, task: u64, other: u64) -> bool {
+        let mut waiting = self.waiting.lock();
+        let mut last = other;
+        while let Some(&next) = waiting.get(&last) {
+            if next == task {
+                return false;
+            }
+            last = next;
+        }
+        waiting.insert(task, other);
+        true
+    }
+
+    /// Removes what `task` has entered.
+    fn remove(&self, query: &Query, task: u64) {
+        let shard = self.shard_of(query);
+        let mut table = shard.table.lock();
+        if table.get(query).is_some_and(|it| it.task == task)
+            && let Some(removed) = table.remove(query)
+            && removed.is_awaited
+        {
+            drop(table);
+            shard.has_changed.notify_all();
+        }
+    }
 }
 
 /// The result of `Program::claim_variances`.
@@ -1055,7 +1179,8 @@ impl<'s> Checker<'_, 's> {
     fn on_idle(&mut self) {
         self.discard_if_missed_cycle_member();
         // A commit here would store the members of a cycle that are in other files, and withhold those in this one.
-        if self.is_commit_due()
+        let is_awaited = self.is_evaluation_awaited();
+        if (self.is_commit_due() || is_awaited && !self.task.is_trusted())
             && !self.task.was_discarded()
             && !self.task.has_resolved_a_cycle()
             && !self.task.commits_only_between_files()
@@ -1066,6 +1191,7 @@ impl<'s> Checker<'_, 's> {
             view.forget();
         }
         self.task.note_idle();
+        self.end_evaluations();
     }
 
     /// Call when the task is idle. Discards the task if it missed a member of a cycle that some commit has. Such a task
@@ -1342,6 +1468,7 @@ impl<'s> Checker<'_, 's> {
         // The last round's task commits once, when it ends. See `is_commit_due`. It's never discarded.
         let commits_later = self.task.is_trusted() && !is_last && !self.task.was_discarded();
         let is_kept = commits_later || self.commit(true);
+        self.end_evaluations();
         if is_kept && let Some(file) = self.task.file {
             self.p.clear_check_pending(file);
             if let Some(word) = self.p.commits.checked.get(file.idx() / 32) {
@@ -1496,8 +1623,75 @@ impl<'s> Checker<'_, 's> {
 
     /// Ends a task that `see_commits` was called for, after its last `commit_after_file`, on its own thread.
     pub fn end_task_after_commits(&mut self) {
+        self.end_evaluations();
         self.aot_answers.outlives_task = !self.task.was_discarded() && self.task.own.is_empty();
         self.task.end(self.p)
+    }
+}
+
+impl Checker<'_, '_> {
+    /// Whether the visit waits for what other tasks evaluate, and they for what it does. See `Evaluations`. Only for a task that
+    /// other threads don't wait for, unless they can wait for it to end.
+    pub fn wait_for_evaluations(&mut self, waits: bool) {
+        self.end_evaluations();
+        self.awaits_evaluations = waits;
+    }
+
+    /// Call where the task has found no result of `query`, which is about `file`, and is about to evaluate it. Returns true if
+    /// it has waited for another task that did: then the result may be there.
+    #[cold]
+    #[inline(never)]
+    pub(super) fn waits_for_evaluation(&mut self, query: Query, file: FileId) -> bool {
+        if self.task.file == Some(file) || self.in_variance_computation || self.task.was_discarded()
+        {
+            return false;
+        }
+        // What's in progress there must not find its own result.
+        let is_about_file = |it: &Query| it.file_that_names_it() == Some(file);
+        let may_wait = || !self.stack.iter().any(is_about_file);
+        let evaluations = &self.p.commits.evaluations;
+        match evaluations.enter(query, self.task.number(), may_wait) {
+            Entered::First => {
+                self.evaluations.push((query, Instant::now()));
+                false
+            }
+            Entered::AsWell => false,
+            Entered::AfterWait => {
+                if let Some(view) = self.task.view() {
+                    view.see_newest(file);
+                }
+                true
+            }
+        }
+    }
+
+    /// Call when the evaluations that the task has entered since `evaluations` had this length have ended.
+    #[inline]
+    pub(super) fn evaluated(&mut self, length: usize) {
+        while self.evaluations.len() > length
+            && let Some((query, began)) = self.evaluations.last()
+            && began.elapsed() < SHORT_EVALUATION
+        {
+            (self.p.commits.evaluations).remove(query, self.task.number());
+            self.evaluations.pop();
+        }
+    }
+
+    /// Whether another task waits for the next commit of this one.
+    #[inline]
+    fn is_evaluation_awaited(&self) -> bool {
+        let evaluations = &self.p.commits.evaluations;
+        self.evaluations.iter().any(|(query, _)| {
+            let table = evaluations.shard_of(query).table.lock();
+            table.get(query).is_some_and(|it| it.is_awaited)
+        })
+    }
+
+    #[inline]
+    fn end_evaluations(&mut self) {
+        for (query, _) in self.evaluations.drain(..) {
+            (self.p.commits.evaluations).remove(&query, self.task.number());
+        }
     }
 }
 
@@ -1581,7 +1775,11 @@ pub enum RefusedInstantiations {
 
 #[cfg(test)]
 mod tests {
-    use super::{Commits, CycleCommit, KeyFilter, SortedKeys, with_hashes};
+    use super::{
+        Commits, CycleCommit, Entered, Evaluations, KeyFilter, Query, SortedKeys, with_hashes,
+    };
+    use crate::bind::SymbolId;
+    use crate::program::{FileId, Sym};
     use crate::session::Session;
     use std::sync::atomic::Ordering;
 
@@ -1606,6 +1804,57 @@ mod tests {
         assert!(are_registered);
         assert_eq!(commits.numbers.begun.load(Ordering::Acquire), 0);
         assert_eq!(commits.cycle_commits.lock()[0].number, 1);
+    }
+
+    /// Each task enters the same few queries in another order. Some it removes at once, and may enter them again before the
+    /// tasks that waited for them wake up.
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn every_wait_for_an_evaluation_ends() {
+        let evaluations = &Evaluations::default();
+        let visit = |task: u64, random: &mut u64| {
+            let mut entered = Vec::new();
+            for _ in 0..12 {
+                *random = random.wrapping_mul(6364136223846793005).wrapping_add(1);
+                let id = SymbolId((*random >> 40) as u32 % 5);
+                let query = Query::Declared(Sym {
+                    file: FileId(0),
+                    id,
+                });
+                if let Entered::First = evaluations.enter(query, task, || true) {
+                    match *random >> 50 & 1 {
+                        0 => entered.push(query),
+                        _ => evaluations.remove(&query, task),
+                    }
+                }
+            }
+            for query in entered {
+                evaluations.remove(&query, task);
+            }
+        };
+        std::thread::scope(|scope| {
+            for thread in 0..8 {
+                scope.spawn(move || {
+                    let mut random = thread;
+                    for round in 0..2000 {
+                        visit(round << 32 | thread, &mut random);
+                    }
+                });
+            }
+        });
+        assert!(evaluations.waiting.lock().is_empty());
+    }
+
+    #[test]
+    fn a_task_waits_for_none_that_waits_for_it() {
+        let evaluations = Evaluations::default();
+        assert!(evaluations.may_wait(1, 2));
+        assert!(evaluations.may_wait(2, 3));
+        assert!(!evaluations.may_wait(3, 1));
+        assert!(!evaluations.may_wait(2, 1));
+        assert!(evaluations.may_wait(4, 1));
+        evaluations.waiting.lock().remove(&2);
+        assert!(evaluations.may_wait(3, 1));
     }
 
     #[test]

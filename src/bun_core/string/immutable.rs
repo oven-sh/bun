@@ -1,6 +1,7 @@
 //! The `bun.strings` namespace:
 //! SIMD-accelerated immutable string utilities operating on `&[u8]` (NOT `&str`).
 
+use bun_sort::SharedSort;
 use core::cmp::Ordering;
 use core::mem::MaybeUninit;
 use core::num::NonZeroU8;
@@ -515,6 +516,12 @@ pub fn index_of_char_neg(self_: &[u8], char: u8) -> i32 {
 pub fn last_index_before_char(in_: &[u8], char: u8, before: u8) -> Option<usize> {
     let before_pos = index_of_char(in_, before).map_or(in_.len(), |i| i as usize);
     last_index_of_char(&in_[0..before_pos], char)
+}
+
+/// The part of `text` after its last `char`, or all of it.
+#[inline]
+pub fn after_last_char(text: &[u8], char: u8) -> &[u8] {
+    last_index_of_char(text, char).map_or(text, |at| &text[at + 1..])
 }
 
 #[inline]
@@ -1740,12 +1747,12 @@ pub type U3Fast = u8;
 
 pub fn sort_asc(in_: &mut [&[u8]]) {
     // Perf: a SIMD comparator might be faster here; never measured.
-    in_.sort_unstable_by(|a, b| order(a, b));
+    in_.shared_sort_by(|a, b| order(a, b));
 }
 
 pub fn sort_desc(in_: &mut [&[u8]]) {
     // Perf: a SIMD comparator might be faster here; never measured.
-    in_.sort_unstable_by(|a, b| order(b, a));
+    in_.shared_sort_by(|a, b| order(b, a));
 }
 
 #[inline]

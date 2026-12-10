@@ -72,6 +72,7 @@
 #include "AddEventListenerOptions.h"
 #include "AsyncContextFrame.h"
 #include "BunClientData.h"
+#include "bun_malloc.h"
 #include "BunObject.h"
 #include "GeneratedBlob.h"
 #include "GeneratedBunObject.h"
@@ -309,10 +310,6 @@ void discardBackEndOptionsOfEnvironment();
 }
 
 extern "C" [[noreturn]] void Bun__outOfMemory();
-#if OS(LINUX)
-// Declared in mimalloc's internal headers, and compiled as C++ here. mimalloc reads vm.overcommit_memory when it starts.
-bool _mi_os_has_overcommit(void);
-#endif
 extern "C" void* Bun__getVM();
 extern "C" void WebWorker__endForExhaustedHeap(void* bunVM);
 
@@ -387,7 +384,7 @@ extern "C" void JSCInitialize(const char* envp[], size_t envc, void (*onCrash)(F
 #endif
         JSC::MarkedBlockCage::setExhaustionHandler(Bun__outOfMemory);
 #if OS(LINUX)
-        JSC::MarkedBlockCage::setCommitsOnDemand(!_mi_os_has_overcommit());
+        JSC::MarkedBlockCage::setCommitsOnDemand(!mi_os_has_overcommit());
 #endif
         JSC::MarkedBlockCage::setLastReserveHandler([](JSC::VM&) { WebWorker__endForExhaustedHeap(Bun__getVM()); });
         JSC::initialize([&] {
@@ -513,7 +510,7 @@ extern "C" void JSCInitialize(const char* envp[], size_t envc, void (*onCrash)(F
             // After the loop: BUN_JSC_useShadowRealm=1 does not bring it back.
             JSC::Options::useShadowRealm() = false;
 #endif
-            if (runsCompiledCode || locksBuiltins)
+            if (runsCompiledCode || locksBuiltins || JSC::isFeatureRemoved(JSC::RemovableFeature::ShadowRealm))
                 JSC::Options::useShadowRealm() = false;
             // After the loop: DecimalOptions::of_process() in decimal_options.rs has read the variables.
             JSC::Options::useDecimal() = decimalOptions & (1 << 0);

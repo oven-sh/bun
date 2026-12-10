@@ -476,7 +476,7 @@ fn report_failed_download_as_required(
     let lockfile = &*this.lockfile;
     let package = lockfile.packages.get(package_id as usize);
     Output::err_generic(
-        "failed to download <b>{}@{}<r>",
+        bun_core::pretty_str!(stderr, "failed to download <b>{}@{}<r>"),
         (
             bun_fmt::for_terminal(bstr::BStr::new(lockfile.str(&package.name))),
             bun_fmt::for_terminal(
@@ -4211,7 +4211,7 @@ fn index_peer_askers(this: &mut PackageManager) {
             }
         }
     }
-    bun_collections::index_sort::sort_vec_by(&mut askers, |a, b| a.0.cmp(&b.0));
+    bun_collections::index_sort::sort_slice_by(&mut askers, |a, b| a.0.cmp(&b.0));
     // As in pnpm, only the packages that nobody provides the peer for have to agree on a version.
     // A package that has a provider in one place and none in another uses the provider's version,
     // but the others still have to agree with its range, because they can be loaded together.

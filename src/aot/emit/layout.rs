@@ -1,6 +1,7 @@
 #[cfg(test)]
 mod tests;
 
+use bun_sort::SortByNumber;
 use std::fmt::Write;
 use std::mem::MaybeUninit;
 use std::sync::Arc;
@@ -65,7 +66,7 @@ pub(super) fn emit_program<'p>(
 fn describe_sections(totals: &ListCounts) -> String {
     let sizes = ProgramList::ALL.map(|list| (byte_count(list, totals[list as usize]), list));
     let mut sizes: Vec<(usize, ProgramList)> = sizes.into_iter().collect();
-    sizes.sort_by_key(|&(size, _)| core::cmp::Reverse(size));
+    sizes.sort_by_number(|&(size, _)| core::cmp::Reverse(size));
     let mut text = String::from("emit: give each task its place; KB of each list:");
     for (size, list) in sizes.into_iter().filter(|&(size, _)| size >= 1 << 10) {
         let _ = write!(text, " {} {}", list.name(), size >> 10);

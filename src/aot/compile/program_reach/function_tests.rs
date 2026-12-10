@@ -20,6 +20,7 @@ fn find_lines_left_out(main: &str) -> Vec<String> {
             isolates_code_from_disk: false,
             mocks_any_module: false,
             makes_executable: true,
+            calls_pass_namespaces: true,
             files_started_by_runner: &[],
             files_with_kept_imports: &[],
             starts_of_workers: &[],
@@ -270,6 +271,7 @@ fn variable_that_a_function_in_a_function_names_stays_with_the_outer_function() 
             isolates_code_from_disk: false,
             mocks_any_module: false,
             makes_executable: true,
+            calls_pass_namespaces: true,
             files_started_by_runner: &[],
             files_with_kept_imports: &[],
             starts_of_workers: &[],
@@ -300,6 +302,7 @@ fn find_files_left_out(files: &[(&str, &str)]) -> Vec<String> {
             isolates_code_from_disk: false,
             mocks_any_module: false,
             makes_executable: true,
+            calls_pass_namespaces: true,
             files_started_by_runner: &[],
             files_with_kept_imports: &[],
             starts_of_workers: &[],
@@ -308,7 +311,7 @@ fn find_files_left_out(files: &[(&str, &str)]) -> Vec<String> {
         let (left_out, _) = find_left_out_code(&input, &run_serially);
         let names = left_out.files.iter().map(|&file| {
             let name = input.files.module(file).file_name();
-            let name = name.rsplit(|&byte| byte == b'/').next().expect("a name");
+            let name = bun_core::strings::after_last_char(name, b'/');
             String::from_utf8_lossy(name).into_owned()
         });
         names.collect()

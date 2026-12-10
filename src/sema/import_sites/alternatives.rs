@@ -1,8 +1,8 @@
 use super::call_sites::{expr_kind, is_free_common_js, is_free_name, is_process};
 use super::changed_files::{find_list_iterated_by_read, find_name_resolved_at_run_time};
 use super::made_requires::{
-    find_imported_export, find_mentions_of, follow_settled_bindings, may_be_modified,
-    names_own_file, settled_symbol,
+    find_imported_export, find_mentions_of, follow_settled_bindings, is_declared_or_assigned,
+    may_be_modified, names_own_file, settled_symbol,
 };
 use super::parameters::{
     ExportedNames, find_name_of, find_only_name_of, find_parameter_key_path, find_parameter_place,
@@ -33,7 +33,7 @@ use crate::hir::{
 use crate::hir::{CallId, FnKind};
 use crate::util::{FxBuild, FxHashMap, FxHashSet, SharedSort};
 use bun_core::strings;
-use bun_sort_by_number::SortByNumber;
+use bun_sort::SortByNumber;
 use smallvec::SmallVec;
 use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::hash_map::Entry;
@@ -761,6 +761,7 @@ struct FollowerMode {
     follows_key: bool,
     keeps_known_alternatives: bool,
     skips_reassigned_bindings: bool,
+    follows_bindings_assigned_once: bool,
     trusts_import_meta: bool,
     follows_fields: bool,
     reads_other_files: bool,
@@ -826,6 +827,7 @@ struct Follower<'i, 'a, 's> {
     takes_all_as_written: bool,
     keeps_known_alternatives: bool,
     skips_reassigned_bindings: bool,
+    follows_bindings_assigned_once: bool,
     trusts_import_meta: bool,
     follows_fields: bool,
     /// The argument is a list, and what is asked for is what it holds.
@@ -898,6 +900,7 @@ pub(super) struct Found {
 }
 
 impl<'i, 'a, 's> Follower<'i, 'a, 's> {
+    #[inline(never)]
     fn new(
         inputs: &'i ScanInputs<'a, 's>,
         written_names: &'i WrittenNames,
@@ -915,6 +918,7 @@ impl<'i, 'a, 's> Follower<'i, 'a, 's> {
             takes_all_as_written: false,
             keeps_known_alternatives: false,
             skips_reassigned_bindings: false,
+            follows_bindings_assigned_once: false,
             trusts_import_meta: false,
             follows_fields: false,
             needs_elements: false,
@@ -1178,13 +1182,20 @@ pub(super) fn find_known_load_names(
     data_file_queries: &AskedOfDataFiles,
     argument: ExprId,
     findings_of_file: &FindingsOfFile,
-) -> Option<Found> {
-    let folder = Folder::OfFile;
-    let mut follower = Follower::new(inputs, written_names, data_file_queries, false, folder);
-    follower.keeps_known_alternatives = true;
-    follower.skips_reassigned_bindings = true;
-    follower.findings_of_file = Some(findings_of_file);
-    find_alternatives_with(&mut follower, argument)
+) -> Vec<Found> {
+    let find_names = |follows_bindings_assigned_once| {
+        let folder = Folder::OfFile;
+        let mut follower = Follower::new(inputs, written_names, data_file_queries, false, folder);
+        follower.keeps_known_alternatives = true;
+        follower.skips_reassigned_bindings = true;
+        follower.follows_bindings_assigned_once = follows_bindings_assigned_once;
+        follower.findings_of_file = Some(findings_of_file);
+        find_alternatives_apart(&mut follower, argument)
+    };
+    // What such a binding holds may make the rest unknown: `path.join(folder ?? __dirname, "a.js")`.
+    let mut found = find_names(true);
+    found.extend(find_names(false));
+    found
 }
 
 /// `mention` names a parameter. What `argument` is where that, or its `property`, holds the `import.meta.url` of the file that calls: the own directory is that file's.
@@ -1414,6 +1425,7 @@ impl Follower<'_, '_, '_> {
             follows_key: self.follows_key,
             keeps_known_alternatives: self.keeps_known_alternatives,
             skips_reassigned_bindings: self.skips_reassigned_bindings,
+            follows_bindings_assigned_once: self.follows_bindings_assigned_once,
             trusts_import_meta: self.trusts_import_meta,
             follows_fields: self.follows_fields,
             reads_other_files: self.other_file_queries.is_some(),
@@ -2076,15 +2088,21 @@ impl Follower<'_, '_, '_> {
             Folder::OfCaller => return false,
         }
         if is_free_common_js(hir, bound, e, CommonJsVariable::Dirname) {
-            return !may_be_modified(hir, bound, CommonJsVariable::Dirname);
+            return !self.may_be_modified(CommonJsVariable::Dirname);
         }
         if let Some(ExprKind::Call(call)) = expr_kind(hir, e) {
             let call = hir[call];
-            return call.args.len() == 1
-                && self.find_export_of(call.callee, &[b"path", b"node:path"])
-                    == Some(known::meta_dirname)
-                && (names_own_file(hir, bound, hir.id_at(call.args, 0))
-                    || self.names_own_module_by(hir.id_at(call.args, 0), known::meta_filename));
+            if call.args.len() != 1
+                || self.find_export_of(call.callee, &[b"path", b"node:path"])
+                    != Some(known::meta_dirname)
+            {
+                return false;
+            }
+            let file = hir.id_at(call.args, 0);
+            return names_own_file(hir, bound, file)
+                || self.names_own_module_by(file, known::meta_filename)
+                || is_free_common_js(hir, bound, file, CommonJsVariable::Filename)
+                    && !self.may_be_modified(CommonJsVariable::Filename);
         }
         if self.names_own_module_by(e, known::path) {
             return true;
@@ -2115,13 +2133,21 @@ impl Follower<'_, '_, '_> {
             && matches!(expr_kind(hir, hir.skip_type_assertions(e)), Some(ExprKind::Dot { obj, name, chain: Chain::No, .. })
                 if name == property
                     && is_free_common_js(hir, bound, hir.skip_type_assertions(obj), CommonJsVariable::Module))
-            && !may_be_modified(hir, bound, CommonJsVariable::Module)
+            && !self.may_be_modified(CommonJsVariable::Module)
+    }
+
+    fn may_be_modified(&self, variable: CommonJsVariable) -> bool {
+        let &ScanInputs { hir, bound, .. } = self.inputs;
+        match self.follows_bindings_assigned_once {
+            true => is_declared_or_assigned(bound, variable),
+            false => may_be_modified(hir, bound, variable),
+        }
     }
 
     fn find_own_file(&self, e: ExprId) -> Option<Text> {
         let &ScanInputs { hir, bound, .. } = self.inputs;
         let is_file_url = if is_free_common_js(hir, bound, e, CommonJsVariable::Filename) {
-            if may_be_modified(hir, bound, CommonJsVariable::Filename) {
+            if self.may_be_modified(CommonJsVariable::Filename) {
                 return None;
             }
             false
@@ -2480,7 +2506,7 @@ impl Follower<'_, '_, '_> {
                     _ => None,
                 })
                 .collect();
-            mentions.sort_unstable();
+            mentions.sort_numbers();
             mentions
         });
         let first = mentions.partition_point(|it| it.0 < symbol);
@@ -2497,9 +2523,9 @@ impl Follower<'_, '_, '_> {
         let Binding::Symbol(symbol) = bound.binding(name) else {
             return None;
         };
-        if bound.dynamic_lookup_scope(NodeData::Expr(name)).is_some()
-            || bound.is_visible_to_eval(symbol)
-        {
+        // What a direct eval stores is unknown. A load of something else fails as it does without the file.
+        let is_unknown = bound.is_visible_to_eval(symbol) && !self.follows_bindings_assigned_once;
+        if bound.dynamic_lookup_scope(NodeData::Expr(name)).is_some() || is_unknown {
             return None;
         }
         if self.stand_in == Some(symbol) {
@@ -3125,12 +3151,25 @@ impl Follower<'_, '_, '_> {
         })
     }
 
+    fn is_assigned_once(&self, symbol: SymbolId) -> bool {
+        let &ScanInputs { hir, bound, .. } = self.inputs;
+        let &[Decl::Var(pattern)] = bound.symbol(symbol).decls else {
+            return false;
+        };
+        let is_initialized = bound.pat_parent[pattern.idx()].initializer(hir).is_some();
+        bound.stores_to(symbol).len() + usize::from(is_initialized) == 1
+    }
+
     fn values_of_variable(&mut self, symbol: SymbolId) -> Option<Values> {
         let &ScanInputs { hir, bound, .. } = self.inputs;
         let is_followed = match bound.binding_stability(symbol) {
             BindingStability::Stable => true,
             BindingStability::Stored | BindingStability::NotInitializedOnce => {
                 !self.skips_reassigned_bindings
+                    || self.follows_bindings_assigned_once && self.is_assigned_once(symbol)
+            }
+            BindingStability::VisibleToEval => {
+                self.follows_bindings_assigned_once && self.is_assigned_once(symbol)
             }
             _ => false,
         };
@@ -3177,6 +3216,12 @@ impl Follower<'_, '_, '_> {
         }
         if bound.binding_kind(symbol) == BindingKind::Var && overwriting.is_none() {
             add(&mut values, Held::Primitive(Constant::Undefined));
+        }
+        // A load sees what its path is made of, not what was there before.
+        if self.follows_bindings_assigned_once && self.is_assigned_once(symbol) {
+            let held = values.all.into_iter();
+            let held = held.filter(|it| *it != Held::Primitive(Constant::Undefined));
+            values = Distinct::from(held.collect::<Values>());
         }
         let mut appended: Vec<(ExprId, ExprId)> = Vec::new();
         for store in bound.stores_to(symbol) {
@@ -4654,8 +4699,7 @@ impl Follower<'_, '_, '_> {
             return false;
         };
         let name = atoms.bytes(name);
-        let mut parts = name.rsplit(|&it| it == b'/' || it == b'\\');
-        let last = parts.next().unwrap_or(name);
+        let last = strings::after_last_char(strings::after_last_char(name, b'/'), b'\\');
         let stem = file.own_name.rsplitn(2, |&it| it == b'.').last();
         let stem = stem.unwrap_or(file.own_name);
         !file.own_name.is_empty()
@@ -7167,6 +7211,7 @@ impl Follower<'_, '_, '_> {
         let passes = Passes {
             awaited_imports: false,
             wrappers,
+            variables_assigned_once: wrappers && self.follows_bindings_assigned_once,
         };
         find_export_of_module_with(
             hir,
@@ -8054,8 +8099,8 @@ fn name_from_url_of_folder(folder: &[u8], text: &Text) -> Option<Text> {
         return None;
     }
     let mut name = text.clone();
-    let last = name.start.rsplit(|&byte| byte == b'/').next();
-    if name.end.is_none() && matches!(last, Some(b"." | b"..")) {
+    let last = strings::after_last_char(&name.start, b'/');
+    if name.end.is_none() && matches!(last, b"." | b"..") {
         name.start.push(b'/');
     }
     if folder == b"./" && name.start.starts_with(b"../") {

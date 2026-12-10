@@ -1,0 +1,714 @@
+#![expect(clippy::disallowed_methods, reason = "bun_sys depends on this crate")]
+
+use core::ffi::{CStr, c_char, c_int, c_void};
+use core::mem::MaybeUninit;
+use core::ptr::{self, with_exposed_provenance_mut as at};
+use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicUsize};
+
+use super::{ProcessInfo, Purged};
+use crate::cell::Plain;
+use crate::options::Opt;
+use crate::thread::Thread;
+
+const IS_LINUX: bool = cfg!(any(target_os = "linux", target_os = "android"));
+
+static PAGE_SIZE: AtomicUsize = AtomicUsize::new(4096);
+/// One more than the key.
+static EXIT_KEY: AtomicUsize = AtomicUsize::new(0);
+
+fn errno() -> &'static core::cell::Cell<c_int> {
+    // SAFETY: the C library keeps this for the thread, and a `&Cell` cannot leave the thread.
+    unsafe {
+        let location = cfg_select! {
+            target_os = "linux" => libc::__errno_location(),
+            target_os = "android" => libc::__errno(),
+            _ => libc::__error(),
+        };
+        &*location.cast()
+    }
+}
+
+/// `free`, and a `malloc` that succeeds, leave `errno` alone.
+struct KeepErrno(c_int);
+
+fn keep_errno() -> KeepErrno {
+    KeepErrno(errno().get())
+}
+
+impl Drop for KeepErrno {
+    fn drop(&mut self) {
+        errno().set(self.0);
+    }
+}
+
+pub(crate) fn set_errno(value: c_int) {
+    errno().set(value);
+}
+
+/// Bypasses the C library, where a preloaded library can wrap even `syscall` with something that allocates.
+#[cfg(all(target_os = "linux", not(miri)))]
+unsafe fn system_call(number: libc::c_long, [a, b, c, d]: [usize; 4]) -> isize {
+    let result;
+    // SAFETY: the caller's arguments suit the call.
+    unsafe {
+        #[cfg(target_arch = "x86_64")]
+        core::arch::asm!(
+            "syscall", inlateout("rax") number as isize => result, in("rdi") a, in("rsi") b, in("rdx") c, in("r10") d,
+            lateout("rcx") _, lateout("r11") _, options(nostack),
+        );
+        #[cfg(target_arch = "aarch64")]
+        core::arch::asm!(
+            "svc 0", in("x8") number, inlateout("x0") a => result, in("x1") b, in("x2") c, in("x3") d, options(nostack),
+        );
+    }
+    result
+}
+
+pub(crate) fn init() {
+    // SAFETY: no preconditions.
+    PAGE_SIZE.set(unsafe {
+        cfg_select! {
+            all(target_os = "linux", not(miri)) => libc::getauxval(libc::AT_PAGESZ) as usize,
+            _ => libc::sysconf(libc::_SC_PAGESIZE) as usize,
+        }
+    });
+}
+
+pub(crate) fn create_exit_key() {
+    unsafe extern "C" fn thread_exits(thread: *mut c_void) {
+        // SAFETY: `call_at_thread_exit` stored it, and this is not called for null.
+        let thread = unsafe { &*thread.cast::<Thread>() };
+        match thread.is_started() {
+            true => thread.end(),
+            // On Android this key also says that the thread ended, and each round of destructors clears it.
+            false => super::tls::set(thread),
+        }
+    }
+    let mut key = 0;
+    // SAFETY: `key` is writable.
+    unsafe {
+        if libc::pthread_key_create(&raw mut key, Some(thread_exits)) == 0 {
+            EXIT_KEY.set(key as usize + 1);
+        }
+    }
+}
+
+#[inline(always)]
+pub(super) fn exit_key() -> Option<libc::pthread_key_t> {
+    Some(EXIT_KEY.get().checked_sub(1)? as libc::pthread_key_t)
+}
+
+pub(crate) fn call_at_thread_exit(thread: &'static Thread) {
+    if let Some(key) = exit_key() {
+        // SAFETY: `create_exit_key` made it.
+        unsafe { libc::pthread_setspecific(key, ptr::from_ref(thread).cast()) };
+    }
+}
+
+/// No other live thread has it, unless it is 0.
+pub(crate) fn thread_id() -> u32 {
+    if cfg!(miri) {
+        return 0;
+    }
+    // SAFETY: each only asks about the calling thread.
+    unsafe {
+        cfg_select! {
+            target_os = "macos" => libc::pthread_mach_thread_np(libc::pthread_self()),
+            target_os = "freebsd" => libc::pthread_getthreadid_np() as u32,
+            all(target_os = "linux", not(miri)) => system_call(libc::SYS_gettid, [0; 4]) as u32,
+            _ => libc::syscall(libc::SYS_gettid) as u32,
+        }
+    }
+}
+
+pub(crate) fn at_fork(prepare: extern "C" fn(), parent: extern "C" fn(), child: extern "C" fn()) {
+    // SAFETY: the functions live for good.
+    unsafe { libc::pthread_atfork(Some(prepare), Some(parent), Some(child)) };
+}
+
+#[inline]
+pub(crate) fn page_size() -> usize {
+    PAGE_SIZE.get()
+}
+
+/// Whether writable memory that is never touched counts against no limit.
+pub(crate) fn has_overcommit() -> bool {
+    static ANSWER: AtomicU8 = AtomicU8::new(u8::MAX);
+    if ANSWER.get() == u8::MAX {
+        let answer = cfg_select! {
+            any(miri, target_os = "macos") => true,
+            target_os = "freebsd" => {{
+                let (mut value, mut size): (c_int, _) = (1, size_of::<c_int>());
+                let (name, out) = (c"vm.overcommit".as_ptr(), (&raw mut value).cast());
+                // SAFETY: `size` is that of `value`.
+                unsafe { libc::sysctlbyname(name, out, &raw mut size, ptr::null(), 0) };
+                value != 0
+            }}
+            _ => File::open(c"/proc/sys/vm/overcommit_memory")
+                .is_none_or(|it| it.read(&mut [0]) != b"2"),
+        };
+        ANSWER.set(answer.into());
+    }
+    ANSWER.get() != 0
+}
+
+/// macOS takes a tag for the memory in place of the file.
+fn tag() -> c_int {
+    match Opt::OsTag.get() {
+        _ if !cfg!(target_os = "macos") || cfg!(miri) => -1,
+        tag @ 100..=255 => (tag as c_int) << 24,
+        _ => 254 << 24,
+    }
+}
+
+fn map(hint: usize, size: usize, protection: c_int, flags: c_int) -> Option<usize> {
+    let _errno = keep_errno();
+    // `PROT_MAX`, which may otherwise be implied to be `protection`.
+    #[cfg(target_os = "freebsd")]
+    let protection = protection | ((libc::PROT_READ | libc::PROT_WRITE) << 16);
+    let flags = flags | libc::MAP_PRIVATE | libc::MAP_ANON;
+    // SAFETY: without `MAP_FIXED`, this replaces no mapping.
+    let start = unsafe {
+        libc::mmap(
+            ptr::without_provenance_mut(hint),
+            size,
+            protection,
+            flags,
+            tag(),
+            0,
+        )
+    };
+    (start != libc::MAP_FAILED).then(|| start.expose_provenance())
+}
+
+pub(crate) fn reserve(hint: usize, size: usize, commit: bool) -> Option<usize> {
+    let protection = match commit || cfg!(miri) {
+        true => libc::PROT_READ | libc::PROT_WRITE,
+        false => libc::PROT_NONE,
+    };
+    cfg_select! {
+        all(any(target_os = "linux", target_os = "android"), not(miri)) => {
+            let start = map(hint, size, protection, libc::MAP_NORESERVE)?;
+            if !Opt::AllowThp.is_on() {
+                avoid_huge_pages(start, size);
+            }
+            Some(start)
+        }
+        _ => map(hint, size, protection, 0),
+    }
+}
+
+/// Committed.
+pub(crate) fn reserve_aligned(size: usize, align: usize) -> Option<usize> {
+    let padding = align.saturating_sub(page_size());
+    let mapped = reserve(0, size + padding, true)?;
+    let start = mapped.next_multiple_of(align);
+    // SAFETY: both ends are part of the mapping that was just made.
+    unsafe {
+        release(mapped, start - mapped);
+        release(start + size, mapped + padding - start);
+    }
+    Some(start)
+}
+
+/// Committed memory in pages of `page_size` that the system has set aside.
+pub(crate) fn reserve_large(_size: usize, _page_size: usize) -> Option<usize> {
+    cfg_select! {
+        any(target_os = "linux", target_os = "android") => {
+            let flags = libc::MAP_HUGETLB | ((_page_size.ilog2() as c_int) << libc::MAP_HUGE_SHIFT);
+            map(0, _size, libc::PROT_READ | libc::PROT_WRITE, flags)
+        }
+        target_os = "freebsd" => map(
+            0,
+            _size,
+            libc::PROT_READ | libc::PROT_WRITE,
+            libc::MAP_ALIGNED_SUPER,
+        ),
+        _ => None,
+    }
+}
+
+pub(crate) unsafe fn release(start: usize, size: usize) {
+    // Miri cannot unmap part of a mapping.
+    if size != 0 && !cfg!(miri) {
+        let _errno = keep_errno();
+        // SAFETY: the caller is done with the range.
+        unsafe { libc::munmap(at(start), size) };
+    }
+}
+
+unsafe fn set_access(start: usize, size: usize, protection: c_int) -> bool {
+    let _errno = keep_errno();
+    // SAFETY: the range is the caller's.
+    cfg!(miri) || unsafe { libc::mprotect(at(start), size, protection) } == 0
+}
+
+pub(crate) unsafe fn commit(start: usize, size: usize, _may_wait: bool) -> bool {
+    // SAFETY: the range is the caller's.
+    unsafe { set_access(start, size, libc::PROT_READ | libc::PROT_WRITE) }
+}
+
+pub(crate) unsafe fn protect(start: usize, size: usize) -> bool {
+    // SAFETY: the range is the caller's, and nothing uses it.
+    unsafe { set_access(start, size, libc::PROT_NONE) }
+}
+
+unsafe fn advise(start: usize, size: usize, advice: c_int) -> bool {
+    let _errno = keep_errno();
+    // SAFETY: the caller can do without the contents, unless the advice keeps them.
+    !cfg!(miri) && unsafe { libc::madvise(at(start), size, advice) } == 0
+}
+
+/// For this range only, so that child processes keep the system's policy.
+pub(crate) fn avoid_huge_pages(_start: usize, _size: usize) {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    // SAFETY: this advice does not change what the memory holds.
+    unsafe {
+        advise(_start, _size, libc::MADV_NOHUGEPAGE)
+    };
+}
+
+pub(crate) fn prefer_huge_pages(_start: usize, _size: usize) {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    // SAFETY: this advice does not change what the memory holds.
+    unsafe {
+        advise(_start, _size, libc::MADV_HUGEPAGE)
+    };
+}
+
+/// Makes the range resident with one system call instead of a fault for each page.
+pub(crate) fn populate(start: usize, size: usize) {
+    /// Since Linux 5.14.
+    const MADV_POPULATE_WRITE: c_int = 23;
+    static WORKS: AtomicBool = AtomicBool::new(IS_LINUX);
+    // SAFETY: this advice does not change what the memory holds.
+    if WORKS.get() && !unsafe { advise(start, size, MADV_POPULATE_WRITE) } {
+        WORKS.set(false);
+    }
+}
+
+/// The range stays accessible.
+pub(crate) unsafe fn discard(start: usize, size: usize) -> Purged {
+    // SAFETY: the caller can do without the contents.
+    let is_zeroed = unsafe {
+        cfg_select! {
+            miri => {
+                at::<u8>(start).write_bytes(0, size);
+                true
+            }
+            target_os = "macos" => {
+                // The system can ignore the advice until the range is written again. ASAN may have poisoned it.
+                if !cfg!(bun_asan) {
+                    AtomicUsize::from_ptr(at(start)).set(0);
+                }
+                // No `MADV_FREE_REUSE` follows: it would charge the whole range again, touched or not.
+                _ = advise(start, size, libc::MADV_FREE_REUSABLE)
+                    || advise(start, size, libc::MADV_DONTNEED);
+                false
+            }
+            _ => advise(start, size, libc::MADV_DONTNEED) && IS_LINUX,
+        }
+    };
+    if is_zeroed {
+        Purged::Zeroed
+    } else {
+        Purged::Undefined
+    }
+}
+
+/// Unless `at_once`, the system takes the memory when it needs it.
+pub(crate) unsafe fn purge(start: usize, size: usize, at_once: bool) -> Purged {
+    // SAFETY: the caller can do without the contents.
+    unsafe {
+        match !at_once && advise(start, size, libc::MADV_FREE) {
+            true => Purged::Undefined,
+            false => discard(start, size),
+        }
+    }
+}
+
+/// Monotonic milliseconds.
+pub(crate) fn now() -> u64 {
+    let mut time = MaybeUninit::<libc::timespec>::zeroed();
+    // SAFETY: `time` is writable, and all zeros is a `timespec`.
+    let time = unsafe {
+        let (clock, out) = (libc::CLOCK_MONOTONIC, time.as_mut_ptr());
+        cfg_select! {
+            all(target_os = "linux", not(miri)) => system_call(
+                libc::SYS_clock_gettime,
+                [clock as usize, out.expose_provenance(), 0, 0],
+            ),
+            _ => libc::clock_gettime(clock, out),
+        };
+        time.assume_init()
+    };
+    time.tv_sec as u64 * 1000 + time.tv_nsec as u64 / 1_000_000
+}
+
+/// Other threads run until the process is gone.
+pub(crate) fn were_other_threads_killed() -> bool {
+    false
+}
+
+#[cfg(target_os = "macos")]
+unsafe extern "C" {
+    safe fn __ulock_wait(operation: u32, word: &AtomicU32, value: u64, microseconds: u32) -> c_int;
+    safe fn __ulock_wake(operation: u32, word: &AtomicU32, value: u64) -> c_int;
+}
+#[cfg(target_os = "macos")]
+const UL_COMPARE_AND_WAIT: u32 = 1;
+
+/// Sleeps if `word` is `expected`. May return early.
+pub(crate) fn wait(word: &AtomicU32, expected: u32, timeout_ms: Option<u32>) {
+    let _errno = keep_errno();
+    cfg_select! {
+        target_os = "macos" => {
+            __ulock_wait(
+                UL_COMPARE_AND_WAIT,
+                word,
+                expected.into(),
+                timeout_ms.unwrap_or(0) * 1000,
+            );
+        }
+        _ => {
+            let mut timeout = timeout_ms.map(|ms| libc::timespec {
+                tv_sec: (ms / 1000).into(),
+                tv_nsec: (ms % 1000 * 1_000_000).into(),
+            });
+            let timeout = timeout.as_mut().map_or(ptr::null_mut(), ptr::from_mut);
+            // SAFETY: both pointers outlive the call.
+            unsafe {
+                #[cfg(target_os = "freebsd")]
+                libc::_umtx_op(
+                    word.as_ptr().cast(),
+                    libc::UMTX_OP_WAIT_UINT_PRIVATE,
+                    expected.into(),
+                    ptr::null_mut(),
+                    timeout.cast(),
+                );
+                #[cfg(all(target_os = "linux", not(miri)))]
+                system_call(
+                    libc::SYS_futex,
+                    [
+                        word.as_ptr().expose_provenance(),
+                        (libc::FUTEX_WAIT | libc::FUTEX_PRIVATE_FLAG) as usize,
+                        expected as usize,
+                        timeout.expose_provenance(),
+                    ],
+                );
+                #[cfg(any(target_os = "android", all(target_os = "linux", miri)))]
+                libc::syscall(
+                    libc::SYS_futex,
+                    word.as_ptr(),
+                    libc::FUTEX_WAIT | libc::FUTEX_PRIVATE_FLAG,
+                    expected,
+                    timeout,
+                );
+            }
+        }
+    }
+}
+
+#[cfg(all(test, not(miri), target_os = "linux"))]
+pub(crate) fn times_slept() -> libc::c_long {
+    let mut usage = MaybeUninit::<libc::rusage>::zeroed();
+    // SAFETY: the pointer outlives the call, and zeros are a valid `rusage`.
+    unsafe {
+        libc::getrusage(libc::RUSAGE_THREAD, usage.as_mut_ptr());
+        usage.assume_init().ru_nvcsw
+    }
+}
+
+/// Wakes one thread that waits on `word`.
+pub(crate) fn wake(word: &AtomicU32) {
+    let _errno = keep_errno();
+    #[cfg(target_os = "macos")]
+    __ulock_wake(UL_COMPARE_AND_WAIT, word, 0);
+    #[cfg(not(target_os = "macos"))]
+    // SAFETY: the pointer outlives the call.
+    unsafe {
+        #[cfg(target_os = "freebsd")]
+        libc::_umtx_op(
+            word.as_ptr().cast(),
+            libc::UMTX_OP_WAKE_PRIVATE,
+            1,
+            ptr::null_mut(),
+            ptr::null_mut(),
+        );
+        #[cfg(all(target_os = "linux", not(miri)))]
+        system_call(
+            libc::SYS_futex,
+            [
+                word.as_ptr().expose_provenance(),
+                (libc::FUTEX_WAKE | libc::FUTEX_PRIVATE_FLAG) as usize,
+                1,
+                0,
+            ],
+        );
+        #[cfg(any(target_os = "android", all(target_os = "linux", miri)))]
+        libc::syscall(
+            libc::SYS_futex,
+            word.as_ptr(),
+            libc::FUTEX_WAKE | libc::FUTEX_PRIVATE_FLAG,
+            1,
+        );
+    }
+}
+
+pub(crate) fn spawn_scavenger() -> bool {
+    extern "C" fn main(_: *mut c_void) -> *mut c_void {
+        let name = c"mi-scavenger".as_ptr();
+        // SAFETY: the name is a C string.
+        unsafe {
+            cfg_select! {
+                target_os = "macos" => libc::pthread_setname_np(name),
+                target_os = "freebsd" => libc::pthread_set_name_np(libc::pthread_self(), name),
+                _ => libc::prctl(libc::PR_SET_NAME, name),
+            }
+        };
+        crate::scavenger::run()
+    }
+    use libc::{SIGABRT, SIGBUS, SIGFPE, SIGILL, SIGSEGV, SIGSYS, SIGTRAP};
+    let _errno = keep_errno();
+    let (mut blocked, mut old, mut thread) = (
+        MaybeUninit::uninit(),
+        MaybeUninit::uninit(),
+        MaybeUninit::uninit(),
+    );
+    // SAFETY: each set is written before it is read.
+    unsafe {
+        // The thread would swallow signals meant for the process. A blocked fault would skip the crash handler.
+        libc::sigfillset(blocked.as_mut_ptr());
+        for fault in [SIGSEGV, SIGBUS, SIGILL, SIGFPE, SIGTRAP, SIGABRT, SIGSYS] {
+            libc::sigdelset(blocked.as_mut_ptr(), fault);
+        }
+        libc::pthread_sigmask(libc::SIG_SETMASK, blocked.as_ptr(), old.as_mut_ptr());
+        let error = libc::pthread_create(thread.as_mut_ptr(), ptr::null(), main, ptr::null_mut());
+        libc::pthread_sigmask(libc::SIG_SETMASK, old.as_ptr(), ptr::null_mut());
+        error == 0
+    }
+}
+
+pub(crate) fn random() -> u64 {
+    let _errno = keep_errno();
+    let mut value = super::weak_random();
+    let (out, size) = ((&raw mut value).cast::<c_void>(), size_of_val(&value));
+    // SAFETY: `out` has `size` writable bytes.
+    unsafe {
+        cfg_select! {
+            any(target_os = "macos", target_os = "freebsd") => libc::arc4random_buf(out, size),
+            all(target_os = "linux", not(miri)) => system_call(
+                libc::SYS_getrandom,
+                [
+                    out.expose_provenance(),
+                    size,
+                    libc::GRND_NONBLOCK as usize,
+                    0,
+                ],
+            ),
+            _ => libc::syscall(libc::SYS_getrandom, out, size, libc::GRND_NONBLOCK),
+        }
+    };
+    value
+}
+
+/// Whether the process has more rights than whoever made its environment.
+pub(crate) fn is_elevated() -> bool {
+    // SAFETY: no preconditions.
+    unsafe {
+        cfg_select! {
+            any(target_os = "linux", target_os = "android") => {
+                libc::getauxval(libc::AT_SECURE) != 0
+            }
+            _ => libc::issetugid() != 0,
+        }
+    }
+}
+
+/// Calls `each` with every `NAME=value` that starts with `prefix`, in any case.
+pub(crate) fn for_each_variable(prefix: &[u8], each: &mut dyn FnMut(&[u8])) {
+    unsafe extern "C" {
+        static mut environ: *const *const c_char;
+    }
+    // SAFETY: `environ` is null or ends with a null. This runs at the first allocation, before anything changes it.
+    unsafe {
+        let mut next = environ;
+        while let Some(&entry) = next.as_ref().filter(|entry| !entry.is_null()) {
+            if (*entry as u8).eq_ignore_ascii_case(&prefix[0]) {
+                let entry = CStr::from_ptr(entry).to_bytes();
+                if super::has_prefix(entry, prefix) {
+                    each(entry);
+                }
+            }
+            next = next.add(1);
+        }
+    }
+}
+
+fn write_all(fd: c_int, mut bytes: &[u8]) {
+    let _errno = keep_errno();
+    while !bytes.is_empty() {
+        // SAFETY: `bytes` is readable.
+        match unsafe { libc::write(fd, bytes.as_ptr().cast(), bytes.len()) } {
+            written @ 1.. => bytes = &bytes[written as usize..],
+            -1 if errno().get() == libc::EINTR => {}
+            _ => return,
+        }
+    }
+}
+
+pub(crate) fn write_to_stderr(bytes: &[u8]) {
+    write_all(libc::STDERR_FILENO, bytes);
+}
+
+pub(crate) struct File(c_int);
+
+impl File {
+    fn with_flags(path: &CStr, flags: c_int) -> Option<File> {
+        let _errno = keep_errno();
+        let (path, flags) = (path.as_ptr(), flags | libc::O_CLOEXEC);
+        // SAFETY: the path is a C string.
+        let fd = unsafe {
+            cfg_select! {
+                all(target_os = "linux", not(miri)) => system_call(
+                    libc::SYS_openat,
+                    [
+                        libc::AT_FDCWD as usize,
+                        path.expose_provenance(),
+                        flags as usize,
+                        0o600,
+                    ],
+                ) as c_int,
+                _ => libc::open(path, flags, 0o600),
+            }
+        };
+        (fd >= 0).then(|| File(fd))
+    }
+
+    pub(crate) fn open(path: &CStr) -> Option<File> {
+        File::with_flags(path, libc::O_RDONLY)
+    }
+
+    /// Replaces a file or link that has the name, which may be another user's.
+    pub(crate) fn create(path: &CStr) -> Option<File> {
+        let _errno = keep_errno();
+        // SAFETY: the path is a C string.
+        unsafe { libc::unlink(path.as_ptr()) };
+        File::with_flags(path, libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL)
+    }
+
+    /// Empty at the end of the file, or after an error.
+    pub(crate) fn read<'a>(&self, buffer: &'a mut [u8]) -> &'a [u8] {
+        let _errno = keep_errno();
+        let (out, size) = (buffer.as_mut_ptr(), buffer.len());
+        // SAFETY: `buffer` is writable.
+        let length = unsafe {
+            cfg_select! {
+                all(target_os = "linux", not(miri)) => system_call(
+                    libc::SYS_read,
+                    [self.0 as usize, out.expose_provenance(), size, 0],
+                ),
+                _ => libc::read(self.0, out.cast(), size),
+            }
+        };
+        &buffer[..length.max(0) as usize]
+    }
+
+    pub(crate) fn write(&self, bytes: &[u8]) {
+        write_all(self.0, bytes);
+    }
+}
+
+impl Drop for File {
+    fn drop(&mut self) {
+        // SAFETY: the descriptor is this value's.
+        unsafe {
+            cfg_select! {
+                all(target_os = "linux", not(miri)) => {
+                    system_call(libc::SYS_close, [self.0 as usize, 0, 0, 0])
+                }
+                _ => libc::close(self.0),
+            }
+        };
+    }
+}
+
+/// Follows the frame pointers: a release build has no unwind tables.
+#[inline(never)]
+pub(crate) fn backtrace(frames: &mut [usize]) -> usize {
+    let _errno = keep_errno();
+    let mut frame: usize;
+    // SAFETY: only reads a register.
+    unsafe {
+        #[cfg(target_arch = "x86_64")]
+        core::arch::asm!("mov {}, rbp", out(reg) frame, options(nomem, nostack, preserves_flags));
+        #[cfg(target_arch = "aarch64")]
+        core::arch::asm!("mov {}, x29", out(reg) frame, options(nomem, nostack, preserves_flags));
+    }
+    // Code without frame pointers leaves anything in the register, so the system is asked about each page.
+    let mut readable_page = 0;
+    let mut is_readable = |address: usize| {
+        let is_known = core::mem::replace(&mut readable_page, address / 4096) == address / 4096;
+        // SAFETY: the system checks the pointer.
+        is_known
+            || unsafe { libc::access(at(address), libc::F_OK) } == 0
+            || errno().get() != libc::EFAULT
+    };
+    let mut below = (&raw const _errno).addr();
+    for (count, slot) in frames.iter_mut().enumerate() {
+        let is_plausible = frame.is_multiple_of(8) && (below..below + (1 << 20)).contains(&frame);
+        if !is_plausible || !is_readable(frame) || !is_readable(frame + 8) {
+            return count;
+        }
+        below = frame + 16;
+        // SAFETY: both words are readable.
+        [frame, *slot] = unsafe { at::<[usize; 2]>(frame).read_volatile() };
+    }
+    frames.len()
+}
+
+pub(crate) fn fill_process_info(info: &mut ProcessInfo) {
+    let mut usage = MaybeUninit::<libc::rusage>::zeroed();
+    // SAFETY: `usage` is writable, and all zeros is an `rusage`.
+    let usage = unsafe {
+        libc::getrusage(libc::RUSAGE_SELF, usage.as_mut_ptr());
+        usage.assume_init()
+    };
+    let milliseconds =
+        |time: libc::timeval| time.tv_sec as usize * 1000 + time.tv_usec as usize / 1000;
+    info.user_ms = milliseconds(usage.ru_utime);
+    info.system_ms = milliseconds(usage.ru_stime);
+    info.page_faults = usage.ru_majflt as usize;
+    info.peak_rss = usage.ru_maxrss as usize * if cfg!(target_os = "macos") { 1 } else { 1024 };
+    info.rss = resident_size().unwrap_or(info.commit);
+}
+
+#[cfg(target_os = "macos")]
+fn resident_size() -> Option<usize> {
+    let mut task = MaybeUninit::<libc::proc_taskinfo>::zeroed();
+    let size = size_of_val(&task) as c_int;
+    // SAFETY: `task` has `size` writable bytes, and all zeros is a `proc_taskinfo`.
+    unsafe {
+        let written = libc::proc_pidinfo(
+            libc::getpid(),
+            libc::PROC_PIDTASKINFO,
+            0,
+            task.as_mut_ptr().cast(),
+            size,
+        );
+        (written == size).then_some(task.assume_init().pti_resident_size as usize)
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn resident_size() -> Option<usize> {
+    let mut buffer = [0; 64];
+    let text = core::str::from_utf8(File::open(c"/proc/self/statm")?.read(&mut buffer)).ok()?;
+    Some(
+        text.split_ascii_whitespace()
+            .nth(1)?
+            .parse::<usize>()
+            .ok()?
+            * page_size(),
+    )
+}

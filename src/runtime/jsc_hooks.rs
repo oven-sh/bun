@@ -35,6 +35,7 @@ use bun_jsc::{
 use bun_ast::ImportKind;
 use bun_ast::Loader;
 use bun_bundler::options::{self, ModuleType};
+use bun_removable_features::{Feature, is_removed, removable_body_behind_value};
 use bun_resolve_builtins::Module as HardcodedModule;
 use bun_resolver::fs as Fs;
 use bun_resolver::node_fallbacks;
@@ -602,9 +603,10 @@ fn continue_load<'a>(
     unsafe {
         (*transpiler).options.test_file_imports_vitest = false;
         if (*transpiler).options.rewrite_jest_for_tests {
-            (*transpiler).options.own_test_globals =
+            (*transpiler).options.own_test_globals = removable_body_behind_value!(Test, {
                 crate::test_runner::jest::Jest::own_globals(global)
-                    .map_err(|_| bun_jsc::CrateError::JSError)?;
+            })
+            .map_err(|_| bun_jsc::CrateError::JSError)?;
         }
     }
 
@@ -1036,7 +1038,6 @@ fn body_mixin_get_blob(
     global: &JSGlobalObject,
 ) -> bun_jsc::JsResult<Option<JSValue>> {
     use crate::webcore::body::{Action, BodyMixin as _};
-    use bun_removable_features::removable_body_behind_value;
     let cx = global.js_thread_of_caller();
     if let Some(resp) = value.as_class_ref::<crate::webcore::Response>() {
         return removable_body_behind_value!(Bodies, {
@@ -1386,7 +1387,9 @@ fn cancel_timers(vm: &VirtualMachine, only: Option<&bun_jsc::ScriptExecutionCont
         return;
     }
     // Fake-timer state lives in the per-thread `timer::All`, so it would outlive this global.
-    all.fake_timers.forget_realm(vm.global());
+    if !is_removed(Feature::Test) {
+        removable_body_behind_value!(Test, { all.fake_timers.forget_realm(vm.global()) });
+    }
     all.cancel_all_timeout_objects();
 }
 
@@ -1453,6 +1456,16 @@ fn retroactively_report_discovered_tests(
     agent: &bun_jsc::debugger::TestReporterHandle,
     next_test_id: i32,
 ) -> i32 {
+    if crate::test_runner::jest::Jest::runner().is_none() {
+        return next_test_id;
+    }
+    removable_body_behind_value!(Test, { report_tests_of_active_file(agent, next_test_id) })
+}
+
+fn report_tests_of_active_file(
+    agent: &bun_jsc::debugger::TestReporterHandle,
+    next_test_id: i32,
+) -> i32 {
     use crate::test_runner::bun_test::{Phase, ScopeId, TestScheduleEntry, clone_active_strong};
     use bun_jsc::debugger::TestType;
     use bun_ptr::CellExt as _;
@@ -1515,7 +1528,7 @@ fn retroactively_report_discovered_tests(
 /// line state before user `console.log` output interleaves with it.
 fn console_on_before_print() {
     if let Some(runner) = crate::test_runner::jest::Jest::runner() {
-        runner.bun_test_root.on_before_print();
+        removable_body_behind_value!(Test, { runner.bun_test_root.on_before_print() });
     }
 }
 
@@ -1871,7 +1884,7 @@ fn transpile_source_code_of_any_provenance<const DATA_ONLY: bool>(
                 .unwrap_or_else(|| Box::new(bun_alloc::Arena::new()));
             // Captured before `arena` moves into `arena_guard` (the Box
             // interior is address-stable across the move).
-            let arena_heap: *mut bun_alloc::mimalloc::Heap = arena.heap_ptr();
+            let arena_heap = arena.heap_ptr();
             let give_back_arena = Cell::new(true);
             // Note: a scopeguard so `?`-early-returns still run the cleanup.
             let arena_guard = scopeguard::guard(
@@ -3775,7 +3788,9 @@ fn transpile_file<const DATA_ONLY: bool>(
             ModuleType::Cjs => ResolvedSourceTag::PackageJsonTypeCommonjs,
             ModuleType::Unknown => ResolvedSourceTag::Javascript,
         };
-        let loaded = crate::read_ahead::load(jsc_vm, specifier, &lr.path, loader, module_type, tag);
+        let loaded = removable_body_behind_value!(LintModuleLoading, {
+            crate::read_ahead::load(jsc_vm, specifier, &lr.path, loader, module_type, tag)
+        });
         if let Some(loaded) = loaded {
             *ret = ErrorableResolvedSource::ok(loaded);
             return ptr::null_mut();

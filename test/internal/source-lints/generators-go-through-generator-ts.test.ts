@@ -34,8 +34,6 @@ test("only these do", () => {
       .map(([what]) => `${file} ${what}`);
   });
   expect(found).toEqual([
-    // perl, whose script is an input of the step.
-    "codegen/create-hash-table.ts spawns",
     // What the engine's files are imported from has to be known before anything runs.
     "codegen/engine-directory.ts reads argv",
     "codegen/generator.ts writes",

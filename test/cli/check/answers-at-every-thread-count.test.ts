@@ -1,4 +1,5 @@
-// What `bun check` reports must not depend on how many threads check the program. The errors below are TypeScript's.
+// What `bun check` reports must not depend on how many threads check the program. The errors below are TypeScript's, but a name that isn't declared is always
+// reported. TypeScript 7.0 can lose that error inside two messages.
 // With several threads, the check of a file can begin before the check of an earlier one ends. It's then discarded if what it found depends on that, and
 // the file is checked again. Whatever the discarded check has published stays, and must not keep the next check from finding an error.
 import { expect, test } from "bun:test";
@@ -214,6 +215,7 @@ const programs: Record<string, { files: Record<string, string>; options?: object
     errors: [
       "m1.ts(1,17): error TS7006: Parameter 'async' implicitly has an 'any' type.",
       "m1.ts(1,41): error TS2507: Type '() => Generator<any, void, unknown>' is not a constructor function type.",
+      "m1.ts(1,62): error TS2304: Cannot find name 'v24'.",
       "m1.ts(1,9): error TS2339: Property 'v0' does not exist on type '(async: any) => typeof (Anonymous class)'.",
     ],
   },
@@ -335,7 +337,7 @@ const programs: Record<string, { files: Record<string, string>; options?: object
     errors: [
       "a1.js(2,35): error TS2507: Type '() => Generator<any[], void, unknown>' is not a constructor function type.",
       "a1.js(2,9): error TS2339: Property 'v' does not exist on type '() => typeof (Anonymous class)'.",
-      "b.js(5,1): error TS2578: Unused '@ts-expect-error' directive.",
+      "b.js(3,19): error TS2304: Cannot find name 'x'.",
       "b.js(8,19): error TS2304: Cannot find name 'z'.",
     ],
   },
@@ -548,6 +550,7 @@ const programs: Record<string, { files: Record<string, string>; options?: object
     errors: [
       "a1.js(102,35): error TS2507: Type '() => Generator<any[], void, unknown>' is not a constructor function type.",
       "a1.js(102,9): error TS2339: Property 'v' does not exist on type '() => typeof (Anonymous class)'.",
+      "b.js(5,20): error TS2304: Cannot find name 'y'.",
       "b.js(7,13): error TS2304: Cannot find name 'Z'.",
     ],
   },

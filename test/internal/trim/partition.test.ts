@@ -284,18 +284,48 @@ describe("the partition", () => {
         guardA: { to: ["entryA"] },
         guardB: { to: ["entryB"] },
         guardC: { to: ["entryC"] },
-        entryA: { size: 16, to: ["sharedAB"] },
-        entryB: { to: ["sharedAB"] },
-        entryC: { size: 16 },
-        sharedAB: { size: 0x4000 },
+        entryA: { to: ["sharedAB", "sharedABC"] },
+        entryB: { to: ["sharedAB", "sharedABC"] },
+        entryC: { to: ["sharedABC"] },
+        sharedAB: { size: 16 },
+        sharedABC: { size: 0x4000 },
       },
       [...twoFeaturesGuards, ["guardC", "entryC", C]],
     );
     expect(result.failures).toEqual([]);
-    expect(result.exactFeatures("entryA")).toEqual([A]);
-    expect(result.features("entryA")).toEqual([A, B]);
-    expect(result.features("entryC")).toEqual([C]);
-    expect(result.groupOfSet.has(result.setOf[result.node("entryC")]!)).toBe(false);
+    expect(result.exactFeatures("sharedAB")).toEqual([A, B]);
+    expect(result.features("sharedAB")).toEqual([A, B, C]);
+
+    const alone = partitioned(
+      {
+        main: { root: true, to: ["guardA", "guardB"] },
+        guardA: { to: ["entryA"] },
+        guardB: { to: ["entryB"] },
+        entryA: { to: ["sharedAB"] },
+        entryB: { to: ["sharedAB"] },
+        sharedAB: { size: 16 },
+      },
+      twoFeaturesGuards,
+    );
+    expect(alone.features("sharedAB")).toEqual([A, B]);
+    expect(alone.groupOfSet.has(alone.setOf[alone.node("sharedAB")]!)).toBe(false);
+  });
+
+  test("the small set of one feature joins no superset, so its functions leave with it", () => {
+    const result = partitioned(
+      {
+        main: { root: true, to: ["guardA", "guardB"] },
+        guardA: { to: ["entryA"] },
+        guardB: { to: ["entryB"] },
+        entryA: { size: 16, to: ["sharedAB"] },
+        entryB: { to: ["sharedAB"] },
+        sharedAB: { size: 0x4000 },
+      },
+      twoFeaturesGuards,
+    );
+    expect(result.failures).toEqual([]);
+    expect(result.features("entryA")).toEqual([A]);
+    expect(result.groupOfSet.has(result.setOf[result.node("entryA")]!)).toBe(false);
   });
 
   test("groups of features that only the command line enters come first, and features with dependents come last", () => {
@@ -443,22 +473,25 @@ describe("an address in a static table", () => {
   test("keeps a small function in its own set, while its small neighbors join a superset", () => {
     const result = partitioned(
       {
-        main: { root: true, to: ["table", "guardA", "guardB"] },
+        main: { root: true, to: ["table", "guardA", "guardB", "guardC"] },
         table: { output: tableOutput, to: ["listedA"] },
         guardA: { to: ["entryA"] },
         guardB: { to: ["entryB"] },
-        listedA: { size: 16, to: ["sharedAB"] },
-        entryA: { size: 16, to: ["sharedAB"] },
-        entryB: { to: ["sharedAB"] },
-        sharedAB: { size: 0x4000 },
+        guardC: { to: ["entryC"] },
+        listedA: { size: 16, to: ["sharedABC"] },
+        entryA: { to: ["sharedAB", "sharedABC"] },
+        entryB: { to: ["listedA", "sharedAB", "sharedABC"] },
+        entryC: { to: ["sharedABC"] },
+        sharedAB: { size: 16 },
+        sharedABC: { size: 0x4000 },
       },
-      [["table", "listedA", A, builtinOfA], ...twoFeaturesGuards],
+      [["table", "listedA", A, builtinOfA], ...twoFeaturesGuards, ["guardC", "entryC", C]],
     );
     expect(result.failures).toEqual([]);
-    expect(result.exactFeatures("entryA")).toEqual([A]);
-    expect(result.features("entryA")).toEqual([A, B]);
-    expect(result.exactFeatures("listedA")).toEqual([A]);
-    expect(result.features("listedA")).toEqual([A]);
+    expect(result.exactFeatures("sharedAB")).toEqual([A, B]);
+    expect(result.features("sharedAB")).toEqual([A, B, C]);
+    expect(result.exactFeatures("listedA")).toEqual([A, B]);
+    expect(result.features("listedA")).toEqual([A, B]);
   });
 });
 

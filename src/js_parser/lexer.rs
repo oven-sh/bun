@@ -3417,10 +3417,18 @@ fn latin1_identifier_continue_length(name: &[u8]) -> usize {
 
 #[inline(always)]
 pub(crate) fn latin1_identifier_continue_length_scalar(name: &[u8]) -> usize {
+    static CONTINUES: [bool; 256] = {
+        let mut table = [false; 256];
+        let mut c = 0u8;
+        while c < 0x80 {
+            table[c as usize] = matches!(c, b'0'..=b'9' | b'a'..=b'z' | b'A'..=b'Z' | b'$' | b'_');
+            c += 1;
+        }
+        table
+    };
     for (i, &c) in name.iter().enumerate() {
-        match c {
-            b'0'..=b'9' | b'a'..=b'z' | b'A'..=b'Z' | b'$' | b'_' => {}
-            _ => return i,
+        if !CONTINUES[c as usize] {
+            return i;
         }
     }
 

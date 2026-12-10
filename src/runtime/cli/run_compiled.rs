@@ -1,3 +1,4 @@
+use bun_sort::{SharedSort, SortByNumber};
 use core::sync::atomic::{AtomicBool, Ordering};
 use std::collections::BTreeSet;
 use std::sync::{Arc, OnceLock};
@@ -150,7 +151,7 @@ pub(crate) fn start(ctx: Context<'_>, entry_points: Vec<Box<[u8]>>, test_file_co
         if shares_process {
             let replaced = &mut aot.replaced_by_tests.builtins;
             replaced.extend(bun_aot::builtins::lists_laid_anew_between_test_files());
-            replaced.sort_unstable();
+            replaced.sort_numbers();
             replaced.dedup();
         }
     }
@@ -508,7 +509,7 @@ fn write_check_result(watched: Option<&WatchedFiles>, names_added: &[(u32, Vec<u
     let mut paths = watched.map_or_else(Vec::new, |watched| {
         core::mem::take(&mut *watched.paths.lock())
     });
-    paths.sort_unstable();
+    paths.shared_sort();
     paths.dedup();
     let mut result = Vec::new();
     for path in paths {
@@ -1295,14 +1296,19 @@ pub(crate) extern "C" fn Bun__AOT__runsTestFilesAgain() -> bool {
 pub(crate) extern "C" fn Bun__AOT__isBetweenLoadOfTestFileAndItsCallbacks(
     global: &bun_jsc::JSGlobalObject,
 ) -> bool {
-    let Some(file) = crate::test_runner::bun_test::clone_active_strong() else {
+    if crate::test_runner::jest::Jest::runner().is_none() {
         return false;
-    };
-    file.is_loading.get()
-        && global
-            .bun_vm()
-            .pending_internal_promise()
-            .is_some_and(|load| load.status() != bun_jsc::js_promise::Status::Pending)
+    }
+    bun_removable_features::removable_body_behind_value!(Test, {
+        let Some(file) = crate::test_runner::bun_test::clone_active_strong() else {
+            return false;
+        };
+        file.is_loading.get()
+            && global
+                .bun_vm()
+                .pending_internal_promise()
+                .is_some_and(|load| load.status() != bun_jsc::js_promise::Status::Pending)
+    })
 }
 
 /// BunCompiledModules.cpp. Immediates that were set have yet to run.
@@ -1448,7 +1454,7 @@ pub(crate) fn find_why_askers_are_of_product(refusals: &[Vec<u8>]) -> Vec<(Vec<u
             place.rsplitn(3, |&byte| byte == b':').nth(2)
         })
         .collect();
-    askers.sort_unstable();
+    askers.shared_sort();
     askers.dedup();
     if askers.is_empty() {
         return Vec::new();

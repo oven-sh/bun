@@ -10,6 +10,7 @@ use crate::tokens::skip_trivia;
 use bun_sema::atom::{Atom, known};
 use bun_sema::bind::{ClassOwner, Decl, FnOwner, Parent, PatParent};
 use bun_sema::hir::{self, FnKind, NameKind, PatKind, StmtKind, VarKind};
+use bun_sort::SortByNumber;
 use rustc_hash::FxHashMap;
 
 /// ESLint's `variable.isValueVariable`.
@@ -455,7 +456,7 @@ fn entries_in_order(
         }
     }
     // Each list is nearly in source order.
-    in_order.sort();
+    in_order.sort_numbers();
     (entries, in_order)
 }
 
@@ -686,7 +687,7 @@ impl Variables {
             mut later,
         } = builder;
         starts.push(list.len() as u32);
-        others.sort_unstable();
+        others.sort_numbers();
         let declared_at = others.iter().map(|it| (it.0, it.2)).collect();
 
         // Group the variables by name.

@@ -6,8 +6,8 @@ holdBothWays(
   { hono: 92, express: 77 },
   { equal: { hono: 92, express: 76 }, equalBehindAnotherFile: { express: 76 } },
   {
-    equal: { express: 74 },
-    equalBehindAnotherFile: { express: 74 },
+    equal: { express: 70 },
+    equalBehindAnotherFile: { express: 70 },
     why: "the executable sees every caller of object-inspect and leaves nine of its functions out; a test run keeps them",
   },
 );

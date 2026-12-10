@@ -492,7 +492,7 @@ export interface PartialConfig {
   webkit?: WebKitMode;
   /**
    * `name=path[,name=path...]` — build these deps from a local checkout
-   * (e.g. `mimalloc=~/code/mimalloc`). `~` expands to $HOME; relative paths
+   * (e.g. `tinycc=~/code/tinycc`). `~` expands to $HOME; relative paths
    * resolve against the repo root. See `Config.localDeps`.
    */
   localDeps?: string;
@@ -991,7 +991,7 @@ function resolveBase(partial: PartialConfig, host: Host, os: OS, arch: Arch, js:
 }
 
 /**
- * The fields of {@link Config} the code generators read. They need bun, the root install and perl, and no compiler,
+ * The fields of {@link Config} the code generators read. They need bun and the root install, and no compiler,
  * linker, cmake or cargo. codegen.ts takes this type, so a generator that starts reading a native tool does not compile.
  */
 export type CodegenFields = Pick<
@@ -1754,7 +1754,7 @@ function parseLocalDeps(spec: string | undefined, cwd: string): Record<string, s
     const eq = entry.indexOf("=");
     if (eq <= 0 || eq === entry.length - 1) {
       throw new BuildError(`--local-deps: expected name=path, got '${entry}'`, {
-        hint: "Example: --local-deps=mimalloc=~/code/mimalloc",
+        hint: "Example: --local-deps=tinycc=~/code/tinycc",
       });
     }
     out[entry.slice(0, eq)] = expandLocalPath(entry.slice(eq + 1), cwd);

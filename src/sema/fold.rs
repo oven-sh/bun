@@ -447,6 +447,17 @@ impl<'s> Decisions<'s> {
         operands.find(|operand| self.stands_alone_in_bun_run.has(operand.idx()))
     }
 
+    /// Whether Bun prints a Decimal literal for `expr`, as it does for `true ? 1m : 0`.
+    pub fn is_decimal_literal_in_bun_run(&self, hir: &File<'_>, mut expr: ExprId) -> bool {
+        loop {
+            expr = hir.skip_type_assertions(expr);
+            match self.find_operand_alone_in_bun_run(hir, expr) {
+                Some(operand) => expr = operand,
+                None => return hir.decimal_literal(expr).is_some(),
+            }
+        }
+    }
+
     pub(crate) fn has_same_code_and_specifiers(&self, other: &Decisions<'_>) -> bool {
         self.dead_exprs.0 == other.dead_exprs.0
             && self.dead_stmts.0 == other.dead_stmts.0

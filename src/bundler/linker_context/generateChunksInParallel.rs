@@ -1,4 +1,5 @@
 use crate::mal_prelude::*;
+use bun_sort::{SharedSort, SortByNumber};
 use std::borrow::Cow;
 use std::io::Write as _;
 
@@ -1242,8 +1243,9 @@ pub(crate) fn generate_chunks_in_parallel<'a, const IS_DEV_SERVER: bool>(
             .and_then(|table| table.get())
             .expect("an order file is only loaded for --compile --bytecode");
         let encoder = crate::bundle_v2::dispatch::BytecodeLinkEncoderHandle::new(table, order);
-        linked_bytecode_chunks
-            .sort_by_key(|&(chunk_index, _, _)| output_files.output_files[chunk_index].load_order);
+        linked_bytecode_chunks.sort_by_number(|&(chunk_index, _, _)| {
+            output_files.output_files[chunk_index].load_order
+        });
         let is_esm = c.options.output_format == options::Format::Esm;
         // What `IntermediateOutput::code` wrote where a text imports a chunk.
         let mut chunk_paths: Vec<Vec<u8>> = chunks
@@ -1253,7 +1255,7 @@ pub(crate) fn generate_chunks_in_parallel<'a, const IS_DEV_SERVER: bool>(
                 cheap_prefix_normalizer(public_path, &chunk.final_rel_path).concat()
             })
             .collect();
-        chunk_paths.sort_unstable();
+        chunk_paths.shared_sort();
         let chunk_paths: Vec<&[u8]> = chunk_paths.iter().map(Vec::as_slice).collect();
         // Everything the link will hold is named in one go: the chunks, then the internal modules.
         let mut named: Vec<crate::bytecode_order::Named<'_>> = linked_bytecode_chunks

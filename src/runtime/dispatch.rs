@@ -138,10 +138,7 @@ use crate::node::node_fs_stat_watcher::StatWatcherScheduler;
 use crate::node::node_fs_watcher::FSWatchTask;
 
 use crate::dns_jsc::Resolver as DNSResolver;
-use crate::server::{
-    DebugHTTPSServer, DebugHTTPServer, FileResponseStream, HTTPSServer, HTTPServer,
-    ServerAllConnectionsClosedTask,
-};
+use crate::server::{FileResponseStream, HTTPSServer, HTTPServer, ServerAllConnectionsClosedTask};
 
 use crate::cli::test::parallel::worker::Worker as TestParallelWorker;
 use crate::cli::{filter_run, multi_run};
@@ -393,14 +390,6 @@ pub(crate) fn run_task(
         task_tag::HTTPSServerDeinit => task_arm!(task, [TlsSockets], |server: HTTPSServer| {
             drop(server);
         }),
-        task_tag::DebugHTTPServerDeinit => task_arm!(task, [Serve], |server: DebugHTTPServer| {
-            drop(server);
-        }),
-        task_tag::DebugHTTPSServerDeinit => {
-            task_arm!(task, [TlsSockets], |server: DebugHTTPSServer| {
-                drop(server);
-            })
-        }
         #[cfg(windows)]
         task_tag::ChromePipeEvent => task_arm!(
             task,
@@ -533,11 +522,9 @@ pub(crate) fn run_task(
                 vm.transpiler_store.run_from_js_thread(el, global, vm);
             }
         ),
-        task_tag::MacroInvocation => task_arm!(
-            task,
-            [RuntimeTranspiler, Bundler],
-            |invocation: MacroInvocation| { invocation.run(VirtualMachine::get()) }
-        ),
+        task_tag::MacroInvocation => task_arm!(task, [Macros], |invocation: MacroInvocation| {
+            invocation.run(VirtualMachine::get())
+        }),
 
         // ── hot-reload (early-returns from the drain loop) ───────────────
         task_tag::HotReloadTask => {
@@ -678,7 +665,7 @@ fn run_task_cold(task: Task) {
 /// `release_task_unrun` track `bun_event_loop::task_tag::COUNT`. Bump when
 /// adding a variant — and give it an arm in both.
 const _: () = assert!(
-    task_tag::COUNT == 78,
+    task_tag::COUNT == 76,
     "dispatch::run_task / release_task_unrun arm count out of sync with bun_event_loop::task_tag",
 );
 
@@ -1119,7 +1106,11 @@ pub(crate) unsafe fn fire_timer(
                 |c, _now, vm| (*c).on_gc_repeating_timer(vm)
             )
         }
-        EventLoopTimerTag::FakeTimersTick => crate::timer::FakeTimers::on_tick_timer(vm.global()),
+        EventLoopTimerTag::FakeTimersTick => {
+            in_features!([Test], (vm: &VirtualMachine = vm) -> JsResult<()> {
+                crate::timer::FakeTimers::on_tick_timer(vm.global())
+            })
+        }
         EventLoopTimerTag::DateHeaderTimer => {
             timer_arm!(DateHeaderTimer, event_loop_timer, |c, _now, vm| (*c)
                 .run(vm))
@@ -1401,7 +1392,7 @@ unsafe fn __bun_release_task_unrun(task: bun_event_loop::Task) {
         task_tag::JSBundleCompletionTask => release_in!([Bundler], JSBundleCompletionTask),
         task_tag::StuckBuildsProbe => release_in!([Bundler], StuckBuildsProbe),
         task_tag::JSCDeferredWorkTask => release!(JSCDeferredWorkTask),
-        task_tag::MacroInvocation => release_in!([RuntimeTranspiler, Bundler], MacroInvocation),
+        task_tag::MacroInvocation => release_in!([Macros], MacroInvocation),
         task_tag::BundleV2PluginResolveAnswered => {
             release_in!(
                 [Bundler],
@@ -1444,8 +1435,6 @@ unsafe fn __bun_release_task_unrun(task: bun_event_loop::Task) {
         task_tag::GraphContextStopAndFree => release!(GraphContextStopAndFree),
         task_tag::HTTPServerDeinit => release_in!([Serve], HTTPServer),
         task_tag::HTTPSServerDeinit => release_in!([TlsSockets], HTTPSServer),
-        task_tag::DebugHTTPServerDeinit => release_in!([Serve], DebugHTTPServer),
-        task_tag::DebugHTTPSServerDeinit => release_in!([TlsSockets], DebugHTTPSServer),
         task_tag::NapiAsyncWork => release_in!([NativeAddons], FinishedAsyncWork),
         task_tag::NapiFinalizerTask => release_in!([NativeAddons], NapiFinalizerTask),
         task_tag::NativePromiseContextDeferredDerefTask => {

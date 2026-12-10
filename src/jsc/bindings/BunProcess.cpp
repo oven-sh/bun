@@ -171,6 +171,7 @@ extern "C" bool Bun__Node__ProcessPendingDeprecation;
 extern "C" void Bun__writeProfilesBeforeSelfKill(bool signalEndsProcess);
 #if !OS(WINDOWS)
 extern "C" void onExitSignal(int);
+extern "C" [[noreturn]] void Bun__raiseDefaultAction(int);
 #endif
 extern "C" int32_t bun_stdio_tty[3];
 BUN_DECLARE_FFI_DELETER(DlOpenAction, CrashHandler__endDlOpenAction);
@@ -302,7 +303,8 @@ static JSValue constructVersions(VM& vm, JSObject* processObject)
         { "openssl", "1.1.0" },
         // Not linked: src/http1/message parses in its place.
         { "llhttp", "9.4.2" },
-        { "mimalloc", BUN_VERSION_MIMALLOC },
+        // Not linked: src/malloc has its interface.
+        { "mimalloc", "3.6.0" },
         { "uwebsockets", BUN_VERSION_UWS },
         { "webkit", BUN_VERSION_WEBKIT },
         { "zig", BUN_VERSION_ZIG },
@@ -5965,12 +5967,12 @@ static bool selfSentSignalEndsProcess(int pid, int ownPid, int signal)
     sigset_t blocked;
     if (pthread_sigmask(SIG_SETMASK, nullptr, &blocked) || sigismember(&blocked, signal))
         return false;
-    // The default action, or Bun's own handler for SIGINT and SIGTERM when stdio is a terminal, which restores the
-    // terminal and raises the signal again with the default action.
+    // The default action, or one of Bun's own handlers, which raise the signal again with the default action: one restores
+    // the terminal first, and one is there since a build wrote an executable.
     struct sigaction current;
     if (sigaction(signal, nullptr, &current) || (current.sa_flags & SA_SIGINFO))
         return false;
-    return current.sa_handler == SIG_DFL || current.sa_handler == onExitSignal;
+    return current.sa_handler == SIG_DFL || current.sa_handler == onExitSignal || current.sa_handler == Bun__raiseDefaultAction;
 #endif
 }
 

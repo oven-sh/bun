@@ -35,11 +35,11 @@ struct DeduplicatedImportResult {
 }
 
 impl<'a> ConvertESMExportsForHmr<'a> {
-    // Note: takes the concrete `P<'p, '_, TS, SCAN>`; `AstBuilder` instead
+    // Note: takes the concrete `P<'p, '_, TS>`; `AstBuilder` instead
     // open-codes the equivalent transform (see bundler/AstBuilder.rs).
-    pub(crate) fn convert_stmt<'p, const TS: bool, const SCAN: bool>(
+    pub(crate) fn convert_stmt<'p, const TS: bool>(
         &mut self,
-        p: &mut P<'p, '_, TS, SCAN>,
+        p: &mut P<'p, '_, TS>,
         stmt: Stmt,
     ) -> Result<(), AllocError> {
         let new_stmt: Stmt = match stmt.data {
@@ -384,9 +384,9 @@ impl<'a> ConvertESMExportsForHmr<'a> {
 
     /// Deduplicates imports, returning a previously used Ref and import record
     /// index if present.
-    fn deduplicated_import<'p, const TS: bool, const SCAN: bool>(
+    fn deduplicated_import<'p, const TS: bool>(
         &mut self,
-        p: &mut P<'p, '_, TS, SCAN>,
+        p: &mut P<'p, '_, TS>,
         import_record_index: u32,
         namespace_ref: Ref,
         items: js_ast::StoreSlice<js_ast::ClauseItem>,
@@ -491,9 +491,9 @@ impl<'a> ConvertESMExportsForHmr<'a> {
         })
     }
 
-    fn visit_binding_to_export<'p, const TS: bool, const SCAN: bool>(
+    fn visit_binding_to_export<'p, const TS: bool>(
         &mut self,
-        p: &mut P<'p, '_, TS, SCAN>,
+        p: &mut P<'p, '_, TS>,
         binding: Binding,
     ) -> Result<(), AllocError> {
         match binding.data {
@@ -515,9 +515,9 @@ impl<'a> ConvertESMExportsForHmr<'a> {
         Ok(())
     }
 
-    fn visit_ref_to_export<'p, const TS: bool, const SCAN: bool>(
+    fn visit_ref_to_export<'p, const TS: bool>(
         &mut self,
-        p: &mut P<'p, '_, TS, SCAN>,
+        p: &mut P<'p, '_, TS>,
         ref_: Ref,
         export_symbol_name: Option<js_ast::StoreStr>,
         loc: bun_ast::Loc,
@@ -611,9 +611,9 @@ impl<'a> ConvertESMExportsForHmr<'a> {
         Ok(())
     }
 
-    pub(crate) fn finalize<'p, const TS: bool, const SCAN: bool>(
+    pub(crate) fn finalize<'p, const TS: bool>(
         &mut self,
-        p: &mut P<'p, '_, TS, SCAN>,
+        p: &mut P<'p, '_, TS>,
         // Note: `self.last_part` must not alias into this slice
         // (Stacked Borrows: `&mut [Part]` asserts
         // exclusive access to every element). Caller passes the `[0..len-1]`

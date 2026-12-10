@@ -1,0 +1,486 @@
+use core::ffi::{CStr, c_char, c_int, c_void};
+use core::ptr::{self, with_exposed_provenance_mut as at};
+use core::sync::atomic::Ordering::Relaxed;
+use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32};
+
+use super::{ProcessInfo, Purged};
+use crate::cell::Plain;
+use crate::options::Opt;
+use crate::thread::Thread;
+
+type Handle = isize;
+
+const MEM_COMMIT: u32 = 0x1000;
+const MEM_RESERVE: u32 = 0x2000;
+const MEM_DECOMMIT: u32 = 0x4000;
+const MEM_RELEASE: u32 = 0x8000;
+const MEM_RESET: u32 = 0x8_0000;
+const MEM_LARGE_PAGES: u32 = 0x2000_0000;
+const PAGE_READWRITE: u32 = 4;
+const CURRENT_PROCESS: Handle = -1;
+const CURRENT_THREAD: Handle = -2;
+
+#[repr(C)]
+#[derive(Default)]
+struct MemoryCounters {
+    size: u32,
+    page_faults: u32,
+    peak_working_set: usize,
+    working_set: usize,
+    pool_quotas: [usize; 4],
+    pagefile: usize,
+    peak_pagefile: usize,
+}
+
+#[repr(C)]
+struct OnePrivilege {
+    count: u32,
+    id: [u32; 2],
+    attributes: u32,
+}
+
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn VirtualAlloc(start: *mut c_void, size: usize, kind: u32, protection: u32) -> *mut c_void;
+    fn VirtualFree(start: *mut c_void, size: usize, kind: u32) -> i32;
+    safe fn VirtualUnlock(start: *mut c_void, size: usize) -> i32;
+    safe fn GetCurrentThreadId() -> u32;
+    safe fn GetLastError() -> u32;
+    safe fn SetLastError(error: u32);
+    safe fn Sleep(milliseconds: u32);
+    safe fn QueryPerformanceCounter(count: &mut u64) -> i32;
+    safe fn QueryPerformanceFrequency(per_second: &mut u64) -> i32;
+    safe fn CreateThread(
+        attributes: Option<&c_void>,
+        stack_size: usize,
+        main: extern "system" fn(usize) -> u32,
+        argument: usize,
+        flags: u32,
+        id: Option<&mut u32>,
+    ) -> Handle;
+    fn SetThreadDescription(thread: Handle, name: *const u16) -> i32;
+    fn CloseHandle(handle: Handle) -> i32;
+    fn GetModuleHandleA(name: *const c_char) -> Handle;
+    fn GetProcAddress(module: Handle, name: *const c_char) -> *const c_void;
+    safe fn GetStdHandle(which: i32) -> Handle;
+    fn DeleteFileA(path: *const c_char) -> i32;
+    fn CreateFileA(
+        path: *const c_char,
+        access: u32,
+        share: u32,
+        attributes: Option<&c_void>,
+        disposition: u32,
+        flags: u32,
+        template: Handle,
+    ) -> Handle;
+    fn WriteFile(
+        file: Handle,
+        bytes: *const u8,
+        length: u32,
+        written: &mut u32,
+        overlapped: Option<&c_void>,
+    ) -> i32;
+    safe fn GetEnvironmentStringsW() -> *mut u16;
+    fn FreeEnvironmentStringsW(block: *mut u16) -> i32;
+    safe fn GetProcessTimes(
+        process: Handle,
+        created: &mut u64,
+        exited: &mut u64,
+        system: &mut u64,
+        user: &mut u64,
+    ) -> i32;
+    fn K32GetProcessMemoryInfo(process: Handle, counters: &mut MemoryCounters, size: u32) -> i32;
+}
+
+#[link(name = "ntdll")]
+unsafe extern "system" {
+    fn RtlWaitOnAddress(
+        word: &AtomicU32,
+        expected: &u32,
+        size: usize,
+        timeout: Option<&i64>,
+    ) -> i32;
+    safe fn RtlWakeAddressSingle(word: &AtomicU32);
+}
+
+// Bun loads this library on first use, so nothing on the way to the first block may call it.
+#[link(name = "advapi32")]
+unsafe extern "system" {
+    safe fn OpenProcessToken(process: Handle, access: u32, token: &mut Handle) -> i32;
+    fn LookupPrivilegeValueA(system: *const c_char, name: *const c_char, id: &mut [u32; 2]) -> i32;
+    fn AdjustTokenPrivileges(
+        token: Handle,
+        disable_all: i32,
+        new: &OnePrivilege,
+        length: u32,
+        old: Option<&mut c_void>,
+        old_length: Option<&mut u32>,
+    ) -> i32;
+}
+
+unsafe extern "C" {
+    safe fn _set_errno(value: c_int) -> c_int;
+}
+
+/// `free`, and a `malloc` that succeeds, leave `GetLastError` alone.
+struct KeepLastError(u32);
+
+fn keep_last_error() -> KeepLastError {
+    KeepLastError(GetLastError())
+}
+
+impl Drop for KeepLastError {
+    fn drop(&mut self) {
+        SetLastError(self.0);
+    }
+}
+
+pub(crate) fn set_errno(value: c_int) {
+    _set_errno(value);
+}
+
+extern "system" fn on_tls_event(_module: usize, reason: u32, _reserved: usize) {
+    const DLL_THREAD_DETACH: u32 = 3;
+    let thread = super::tls::get();
+    if reason == DLL_THREAD_DETACH && thread.is_started() {
+        thread.end();
+    }
+}
+
+/// The loader calls these in the order of their sections' names, so this comes after the destructors of thread locals.
+#[used]
+#[unsafe(link_section = ".CRT$XLY")]
+static TLS_CALLBACK: extern "system" fn(usize, u32, usize) = on_tls_event;
+
+/// `RtlDllShutdownInProgress`, which is in no import library.
+static IS_SHUTTING_DOWN: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
+
+pub(crate) fn init() {
+    let _error = keep_last_error();
+    let (library, name) = (c"ntdll.dll".as_ptr(), c"RtlDllShutdownInProgress".as_ptr());
+    // SAFETY: the names are C strings.
+    let function = unsafe { GetProcAddress(GetModuleHandleA(library), name) };
+    IS_SHUTTING_DOWN.store(function.cast_mut(), Relaxed);
+}
+
+/// `ExitProcess` does that first, and then runs destructors on its own thread.
+pub(crate) fn were_other_threads_killed() -> bool {
+    // SAFETY: the pointer is null or a function of this type.
+    let function: Option<extern "system" fn() -> u8> =
+        unsafe { core::mem::transmute(IS_SHUTTING_DOWN.load(Relaxed)) };
+    function.is_some_and(|it| it() != 0)
+}
+
+pub(crate) fn is_elevated() -> bool {
+    false
+}
+
+pub(crate) fn call_at_thread_exit(_: &'static Thread) {
+    // Keeps the linker from dropping it.
+    core::hint::black_box(&TLS_CALLBACK);
+}
+
+pub(crate) fn thread_id() -> u32 {
+    GetCurrentThreadId()
+}
+
+#[inline]
+pub(crate) fn page_size() -> usize {
+    4096
+}
+
+pub(crate) fn has_overcommit() -> bool {
+    false
+}
+
+fn allocate(start: usize, size: usize, kind: u32) -> Option<usize> {
+    allocate_or_wait(start, size, kind, true)
+}
+
+/// `kind` must not discard anything.
+fn allocate_or_wait(start: usize, size: usize, kind: u32, may_wait: bool) -> Option<usize> {
+    /// A wait was in vain, and nothing was committed since.
+    static GAVE_UP: AtomicBool = AtomicBool::new(false);
+    /// ERROR_NOT_ENOUGH_MEMORY, ERROR_COMMITMENT_MINIMUM, ERROR_PAGEFILE_QUOTA and ERROR_COMMITMENT_LIMIT.
+    const fn is_out_of_memory(error: u32) -> bool {
+        matches!(error, 8 | 635 | 1454 | 1455)
+    }
+    let _error = keep_last_error();
+    // Windows refuses to commit while it grows the page file: https://github.com/microsoft/mimalloc/issues/894
+    let mut patience = match kind & (MEM_COMMIT | MEM_LARGE_PAGES) {
+        MEM_COMMIT if may_wait && size <= 4 << 30 && !GAVE_UP.get() => {
+            Opt::RetryOnOom.amount().min(2000) as u32
+        }
+        _ => 0,
+    };
+    loop {
+        // SAFETY: reserving and committing change no memory that is in use.
+        let result = unsafe { VirtualAlloc(at(start), size, kind, PAGE_READWRITE) };
+        if !result.is_null() {
+            if kind & MEM_COMMIT != 0 {
+                GAVE_UP.set(false);
+            }
+            return Some(result.expose_provenance());
+        }
+        if patience == 0 || !is_out_of_memory(GetLastError()) {
+            return None;
+        }
+        Sleep(patience.min(50));
+        patience = patience.saturating_sub(50);
+        if patience == 0 {
+            GAVE_UP.set(true);
+        }
+    }
+}
+
+pub(crate) fn reserve(hint: usize, size: usize, commit: bool) -> Option<usize> {
+    let kind = MEM_RESERVE | if commit { MEM_COMMIT } else { 0 };
+    allocate(hint, size, kind).or_else(|| (hint != 0).then(|| allocate(0, size, kind))?)
+}
+
+/// Committed.
+pub(crate) fn reserve_aligned(size: usize, align: usize) -> Option<usize> {
+    const GRANULARITY: usize = 64 << 10;
+    if align <= GRANULARITY {
+        return reserve(0, size, true);
+    }
+    // Part of a reservation cannot be released, and another thread can take the range between the two calls.
+    (0..8).find_map(|_| {
+        let room = reserve(0, size + align, false)?;
+        // SAFETY: it was just reserved.
+        unsafe { release(room, size + align) };
+        allocate(room.next_multiple_of(align), size, MEM_RESERVE | MEM_COMMIT)
+    })
+}
+
+/// Committed memory in large pages, for a user who has the right to lock pages in memory.
+pub(crate) fn reserve_large(size: usize, _page_size: usize) -> Option<usize> {
+    const TOKEN_ADJUST_PRIVILEGES: u32 = 0x20;
+    const SE_PRIVILEGE_ENABLED: u32 = 2;
+    let _error = keep_last_error();
+    let mut token = 0;
+    if OpenProcessToken(CURRENT_PROCESS, TOKEN_ADJUST_PRIVILEGES, &mut token) == 0 {
+        return None;
+    }
+    let mut privilege = OnePrivilege {
+        count: 1,
+        id: [0; 2],
+        attributes: SE_PRIVILEGE_ENABLED,
+    };
+    // SAFETY: the name is a C string, `count` is right, and the token was just opened.
+    unsafe {
+        LookupPrivilegeValueA(
+            ptr::null(),
+            c"SeLockMemoryPrivilege".as_ptr(),
+            &mut privilege.id,
+        );
+        AdjustTokenPrivileges(token, 0, &privilege, 0, None, None);
+        CloseHandle(token);
+    }
+    allocate(0, size, MEM_RESERVE | MEM_COMMIT | MEM_LARGE_PAGES)
+}
+
+pub(crate) unsafe fn release(start: usize, _size: usize) {
+    // SAFETY: the caller is done with the whole reservation.
+    unsafe { VirtualFree(at(start), 0, MEM_RELEASE) };
+}
+
+pub(crate) unsafe fn commit(start: usize, size: usize, may_wait: bool) -> bool {
+    allocate_or_wait(start, size, MEM_COMMIT, may_wait).is_some()
+}
+
+pub(crate) unsafe fn protect(start: usize, size: usize) -> bool {
+    let _error = keep_last_error();
+    // SAFETY: the range is the caller's, and nothing uses it.
+    unsafe { VirtualFree(at(start), size, MEM_DECOMMIT) != 0 }
+}
+
+pub(crate) fn avoid_huge_pages(_start: usize, _size: usize) {}
+
+pub(crate) fn prefer_huge_pages(_start: usize, _size: usize) {}
+
+pub(crate) fn populate(_start: usize, _size: usize) {}
+
+/// The range stays accessible.
+pub(crate) unsafe fn discard(start: usize, size: usize) -> Purged {
+    let _error = keep_last_error();
+    // SAFETY: the caller can do without the contents.
+    unsafe { VirtualAlloc(at(start), size, MEM_RESET, PAGE_READWRITE) };
+    // This fails, since the range is not locked, and takes it out of the working set.
+    VirtualUnlock(at(start), size);
+    Purged::Undefined
+}
+
+pub(crate) unsafe fn purge(start: usize, size: usize, decommit: bool) -> Purged {
+    // SAFETY: the caller can do without the contents.
+    unsafe {
+        match decommit && protect(start, size) {
+            true => Purged::Decommitted,
+            false => discard(start, size),
+        }
+    }
+}
+
+/// Monotonic milliseconds.
+pub(crate) fn now() -> u64 {
+    let (mut count, mut per_second) = (0, 1);
+    QueryPerformanceCounter(&mut count);
+    QueryPerformanceFrequency(&mut per_second);
+    count / per_second * 1000 + count % per_second * 1000 / per_second
+}
+
+/// Sleeps if `word` is `expected`. May return early.
+pub(crate) fn wait(word: &AtomicU32, expected: u32, timeout_ms: Option<u32>) {
+    // In units of 100 ns, and negative for a time from now.
+    let timeout = timeout_ms.map(|it| i64::from(it) * -10_000);
+    // SAFETY: both values have that size.
+    unsafe { RtlWaitOnAddress(word, &expected, size_of::<u32>(), timeout.as_ref()) };
+}
+
+/// Wakes one thread that waits on `word`.
+pub(crate) fn wake(word: &AtomicU32) {
+    RtlWakeAddressSingle(word);
+}
+
+pub(crate) fn spawn_scavenger() -> bool {
+    extern "system" fn main(_: usize) -> u32 {
+        let name = b"mi-scavenger\0".map(u16::from);
+        // SAFETY: the name ends with a zero.
+        unsafe { SetThreadDescription(CURRENT_THREAD, name.as_ptr()) };
+        crate::scavenger::run()
+    }
+    let _error = keep_last_error();
+    let thread = CreateThread(None, 0, main, 0, 0, None);
+    if thread != 0 {
+        // SAFETY: the handle was just made.
+        unsafe { CloseHandle(thread) };
+    }
+    thread != 0
+}
+
+pub(crate) fn random() -> u64 {
+    let _error = keep_last_error();
+    let mut value = super::weak_random();
+    // SAFETY: the names are C strings, the function has this type, and `value` has that size.
+    unsafe {
+        let library = GetModuleHandleA(c"bcryptprimitives.dll".as_ptr());
+        let fill: Option<unsafe extern "system" fn(&mut u64, usize) -> i32> =
+            core::mem::transmute(GetProcAddress(library, c"ProcessPrng".as_ptr()));
+        if let Some(fill) = fill {
+            fill(&mut value, size_of::<u64>());
+        }
+    }
+    value
+}
+
+/// Calls `each` with every `NAME=value` that starts with `prefix`, in any case, and is short and in ASCII.
+pub(crate) fn for_each_variable(prefix: &[u8], each: &mut dyn FnMut(&[u8])) {
+    let block = GetEnvironmentStringsW();
+    if block.is_null() {
+        return;
+    }
+    let mut buffer = [0; 320];
+    // SAFETY: the block is this function's copy. Each entry ends with a zero, and an empty one is the last.
+    unsafe {
+        let mut next = block;
+        while *next != 0 {
+            let length = (0..).take_while(|&index| *next.add(index) != 0).count();
+            let wide = core::slice::from_raw_parts(next, length);
+            next = next.add(length + 1);
+            let Some(entry) = buffer.get_mut(..length) else {
+                continue;
+            };
+            core::iter::zip(&mut *entry, wide)
+                .for_each(|(byte, &unit)| *byte = unit.min(255) as u8);
+            if super::has_prefix(entry, prefix) && entry.is_ascii() {
+                each(entry);
+            }
+        }
+        FreeEnvironmentStringsW(block);
+    }
+}
+
+fn write_all(file: Handle, bytes: &[u8]) {
+    let _error = keep_last_error();
+    // SAFETY: `bytes` is readable.
+    unsafe { WriteFile(file, bytes.as_ptr(), bytes.len() as u32, &mut 0, None) };
+}
+
+pub(crate) fn write_to_stderr(bytes: &[u8]) {
+    const STD_ERROR_HANDLE: i32 = -12;
+    write_all(GetStdHandle(STD_ERROR_HANDLE), bytes);
+}
+
+pub(crate) struct File(Handle);
+
+impl File {
+    pub(crate) fn create(path: &CStr) -> Option<File> {
+        const GENERIC_WRITE: u32 = 0x4000_0000;
+        const CREATE_NEW: u32 = 1;
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x20_0000;
+        let _error = keep_last_error();
+        // SAFETY: the path is a C string.
+        let file = unsafe {
+            // Replaces a symbolic link instead of following it.
+            DeleteFileA(path.as_ptr());
+            CreateFileA(
+                path.as_ptr(),
+                GENERIC_WRITE,
+                0,
+                None,
+                CREATE_NEW,
+                FILE_FLAG_OPEN_REPARSE_POINT,
+                0,
+            )
+        };
+        (file != -1).then(|| File(file))
+    }
+
+    pub(crate) fn write(&self, bytes: &[u8]) {
+        write_all(self.0, bytes);
+    }
+}
+
+impl Drop for File {
+    fn drop(&mut self) {
+        // SAFETY: the handle is this value's.
+        unsafe { CloseHandle(self.0) };
+    }
+}
+
+pub(crate) fn backtrace(frames: &mut [usize]) -> usize {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn RtlCaptureStackBackTrace(
+            skip: u32,
+            count: u32,
+            frames: *mut usize,
+            hash: Option<&mut u32>,
+        ) -> u16;
+    }
+    // SAFETY: `frames` has room for that many.
+    unsafe { RtlCaptureStackBackTrace(0, frames.len() as u32, frames.as_mut_ptr(), None).into() }
+}
+
+pub(crate) fn fill_process_info(info: &mut ProcessInfo) {
+    let (mut system, mut user) = (0, 0);
+    GetProcessTimes(CURRENT_PROCESS, &mut 0, &mut 0, &mut system, &mut user);
+    let mut counters = MemoryCounters::default();
+    // SAFETY: `counters` has that size.
+    unsafe {
+        K32GetProcessMemoryInfo(
+            CURRENT_PROCESS,
+            &mut counters,
+            size_of::<MemoryCounters>() as u32,
+        )
+    };
+    *info = ProcessInfo {
+        user_ms: user as usize / 10_000,
+        system_ms: system as usize / 10_000,
+        rss: counters.working_set,
+        peak_rss: counters.peak_working_set,
+        commit: counters.pagefile,
+        peak_commit: counters.peak_pagefile,
+        page_faults: counters.page_faults as usize,
+    };
+}

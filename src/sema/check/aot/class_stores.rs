@@ -12,6 +12,7 @@ use crate::hir::{
 };
 use crate::program::FileId;
 use crate::util::{FxHashMap, FxHashSet, SharedSort};
+use bun_sort::SortByNumber;
 use smallvec::SmallVec;
 use std::sync::OnceLock;
 
@@ -279,7 +280,7 @@ impl<'s> Checker<'_, 's> {
             .collect();
         prototype_functions.shared_sort_unstable_by_key(|&held| held);
         prototype_functions.dedup();
-        named_prototype_literals.sort_unstable();
+        named_prototype_literals.sort_numbers();
         named_prototype_literals.dedup();
         *self
             .p
@@ -363,7 +364,7 @@ impl<'c, 'p, 's> Queries<'c, 'p, 's> {
         let mut defined_names = Vec::new();
         let mentions_of_super = assigns.of(ExprTag::Super).iter();
         let mut mentions_of_super: Vec<u32> = mentions_of_super.map(|&it| hir[it].pos).collect();
-        mentions_of_super.sort_unstable();
+        mentions_of_super.sort_numbers();
         let mut first_exits = FirstExits {
             mentions_of_super,
             of_functions: FxHashMap::default(),
@@ -592,7 +593,7 @@ impl<'c, 'p, 's> Queries<'c, 'p, 's> {
                 }
             }
         }
-        handed.sort_unstable();
+        handed.shared_sort();
         handed.dedup_by_key(|&mut (parameter, owner, ..)| (parameter, owner));
         handed
     }

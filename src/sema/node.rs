@@ -907,6 +907,7 @@ impl<const FOR_PARENTS: bool, V: FnMut(Node) -> bool + ?Sized> Children<'_, '_, 
             || self.span(func.params)
             || self.one(func.ret)
             || self.one(self.file.jsdoc_type(JsDocTypeOwner::Fn(f)))
+            || self.one(self.file.jsdoc_type(JsDocTypeOwner::Arguments(f)))
             || match func.body {
                 FnBody::None => false,
                 FnBody::Block(_) => self.one(node.with(Part::Body)),
@@ -1790,7 +1791,7 @@ impl<'s> File<'s> {
     }
 
     /// Returns the key of a member, property, binding element or enum member, and its syntactic form.
-    pub(crate) fn key_of(&self, row: Node) -> (PropKey, NameKind) {
+    pub fn key_of(&self, row: Node) -> (PropKey, NameKind) {
         match self.data(row) {
             NodeData::Member(m) => {
                 let flags = self[m].flags;
@@ -2084,6 +2085,11 @@ impl<'s> File<'s> {
                 .get(kind as usize)
                 .map_or(Kind::Unknown, |&kind| kind),
         }
+    }
+
+    /// `kind` for a check that runs in almost every file, and would make each of them allocate `known_kinds`.
+    pub(crate) fn kind_uncached(&self, node: Node) -> Kind {
+        self.kind_from_hir(node)
     }
 
     /// Returns the kind of each HIR node that `kind` has computed, and 0, which is `Kind::Unknown`, for the others.
@@ -3111,8 +3117,8 @@ impl File<'_> {
 
     /// `IsPrologueDirective`
     fn is_prologue_directive(&self, node: Node) -> bool {
-        self.kind(node) == Kind::ExpressionStatement
-            && self.kind(self.expression(node)) == Kind::StringLiteral
+        self.kind_uncached(node) == Kind::ExpressionStatement
+            && self.kind_uncached(self.expression(node)) == Kind::StringLiteral
     }
 
     /// `FindUseStrictPrologue`

@@ -4482,6 +4482,16 @@ static void scheduleDetachedLoadRetry(Zig::GlobalObject*, JSModuleMock*, JSC::AO
 #endif
 
 #if ENABLE(AOT)
+// A data file that was imported as another type isn't among the variants of its own path, and is mocked as its own type too.
+static Vector<JSC::AOT::ModuleID, 2> otherFormsToMock(Zig::GlobalObject* globalObject, const String& specifier)
+{
+    auto forms = JSC::AOT::importAttributeVariants(globalObject, specifier);
+    auto file = forms.isEmpty() ? std::nullopt : Bun::findMockedModule(specifier);
+    if (file && JSC::AOT::isDataFile(*file) && !JSC::AOT::hasStartedLoading(globalObject, *file) && !forms.contains(*file))
+        forms.append(*file);
+    return forms;
+}
+
 // In `bun test` a key belongs to the test file that fetched it, and nothing has fetched this one.
 static void noteRestoredOriginal(Zig::GlobalObject* globalObject, JSModuleMock* mock, const String& specifier)
 {
@@ -7092,7 +7102,7 @@ __attribute__((minsize)) static JSC::EncodedJSValue mockModule(JSC::JSGlobalObje
     if (loaded.compiledModule && !mock->wasInstalledOverFailedLoad && (!endedMockModule || activatesOnNextLoad) && !loaded.esmNamespace && !loaded.commonJSModule && (activatesOnNextLoad || keepsCompiledModule || waitsOverActiveMock || isEarlierMockPending || !hasLoaded(*loaded.compiledModule))) {
         wait(*loaded.compiledModule);
         RETURN_IF_EXCEPTION(scope, {});
-        for (JSC::AOT::ModuleID variant : JSC::AOT::importAttributeVariants(globalObject, specifier)) {
+        for (JSC::AOT::ModuleID variant : otherFormsToMock(globalObject, specifier)) {
             wait(variant);
             RETURN_IF_EXCEPTION(scope, {});
         }
@@ -7155,7 +7165,7 @@ __attribute__((minsize)) static JSC::EncodedJSValue mockModule(JSC::JSGlobalObje
             }
             wait(compiled);
             RETURN_IF_EXCEPTION(scope, {});
-            for (JSC::AOT::ModuleID variant : JSC::AOT::importAttributeVariants(globalObject, specifier)) {
+            for (JSC::AOT::ModuleID variant : otherFormsToMock(globalObject, specifier)) {
                 wait(variant);
                 RETURN_IF_EXCEPTION(scope, {});
             }
@@ -7190,7 +7200,7 @@ __attribute__((minsize)) static JSC::EncodedJSValue mockModule(JSC::JSGlobalObje
         if (isCurrent) {
             wait(*loaded.compiledModule);
             RETURN_IF_EXCEPTION(scope, {});
-            for (JSC::AOT::ModuleID variant : JSC::AOT::importAttributeVariants(globalObject, specifier)) {
+            for (JSC::AOT::ModuleID variant : otherFormsToMock(globalObject, specifier)) {
                 wait(variant);
                 RETURN_IF_EXCEPTION(scope, {});
             }
@@ -7262,7 +7272,7 @@ __attribute__((minsize)) static JSC::EncodedJSValue mockModule(JSC::JSGlobalObje
         if (previous && !mock->wasInstalledOverFailedLoad)
             globalObject->onLoadPlugins.pendingCompiledMocks.removeAllMatching([&](const auto& waiting) { return waiting.second.get() == previous; });
         if (vm.hasCompiledCode() && !formsWait && !endedMockModule && mock->factory.get()) {
-            for (JSC::AOT::ModuleID variant : JSC::AOT::importAttributeVariants(globalObject, specifier)) {
+            for (JSC::AOT::ModuleID variant : otherFormsToMock(globalObject, specifier)) {
                 if (JSC::AOT::hasStartedLoading(globalObject, variant))
                     continue;
                 wait(variant);

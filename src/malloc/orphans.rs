@@ -4,6 +4,7 @@ use core::sync::atomic::Ordering::SeqCst;
 use core::sync::atomic::{AtomicBool, AtomicU32};
 
 use crate::cell::Plain;
+use crate::class::Slab;
 use crate::heap::Heap;
 use crate::list::{List, Ring};
 use crate::lock::Lock;
@@ -40,13 +41,18 @@ fn place(heap: &'static Heap, index: usize) -> (&'static Lock, &'static Rings) {
     }
 }
 
+/// Adopting takes a lock that all threads share, so it has to bring several blocks, or an eighth of the slab.
+#[inline]
+pub(crate) fn blocks_worth_adopting(slab: Slab) -> usize {
+    (slab.count() / 8).clamp(1, 3)
+}
+
 /// From what `Page::destination` returns.
 #[inline]
 fn list_for(page: &'static Page, (list, used): (List, usize)) -> List {
-    // Adopting takes a lock that all threads share, so it has to bring several blocks, or an eighth of the slab.
     let is_worth_adopting = list != List::FULL
         && match page.kind() {
-            Kind::Slab(slab) => used + (slab.count() / 8).clamp(1, 3) <= slab.count(),
+            Kind::Slab(slab) => used + blocks_worth_adopting(slab) <= slab.count(),
             Kind::Runs(runs) => !(page.heap().is_main() && runs.has_only_scraps(list)),
             Kind::Huge => true,
         };

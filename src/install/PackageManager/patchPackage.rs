@@ -454,7 +454,10 @@ pub fn do_patch_commit(
     match load_result {
         lockfile::LoadResult::NotFound => {
             Output::err_generic(
-                "Cannot find lockfile. Install packages with `<cyan>bun install<r>` before patching them.",
+                bun_core::pretty_str!(
+                    stderr,
+                    "Cannot find lockfile. Install packages with `<cyan>bun install<r>` before patching them."
+                ),
                 (),
             );
             Global::crash();
@@ -737,7 +740,7 @@ fn diff_against_cache(old_folder: &[u8], new_folder: &[u8]) -> Option<Vec<u8>> {
         Err(e) => {
             Output::err(
                 e,
-                "failed to prepare <b>{s}<r> for the diff",
+                bun_core::pretty_str!(stderr, "failed to prepare <b>{s}<r> for the diff"),
                 (bstr::BStr::new(new_folder),),
             );
             return None;
@@ -1236,7 +1239,11 @@ fn real_folder(
     let resolve = |path: &[u8]| match resolve_links(path) {
         Ok(real) => real,
         Err(e) => {
-            Output::err(e, "failed to resolve <b>{s}<r>", (bstr::BStr::new(folder),));
+            Output::err(
+                e,
+                bun_core::pretty_str!(stderr, "failed to resolve <b>{s}<r>"),
+                (bstr::BStr::new(folder),),
+            );
             Global::crash();
         }
     };

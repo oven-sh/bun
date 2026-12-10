@@ -1016,6 +1016,7 @@ impl<'s> Program<'s> {
             non_circular_returns: Vec::new(),
             any_returns_in_resolution: 0,
             comparisons_waiting_for_returns: Vec::new(),
+            replaced_any_return_comparisons: Vec::new(),
             array_or_tuple_constraint_requests: Vec::new(),
             mapped_instantiations_in_progress: Vec::new(),
             contextual_binding_patterns: Vec::new(),
@@ -1037,6 +1038,7 @@ impl<'s> Program<'s> {
             permanently_early_bound: Default::default(),
             declared_members_in_progress: Vec::new(),
             reporting_nonexistent: Vec::new(),
+            checking_end_of: None,
             resolving_aliases_in_reach: Vec::new(),
             declared_index_infos_in_progress: Vec::new(),
             anonymous_members_in_place: Vec::new(),
@@ -1093,6 +1095,7 @@ impl<'s> Program<'s> {
             partial_sig_params: Default::default(),
             declared_parameters: Default::default(),
             listed_in_unions: Default::default(),
+            conditional_types_built_from: Default::default(),
             quick_initializers: Vec::new(),
             contextual: Default::default(),
             pulls_contextual_types_at: usize::MAX,
@@ -1154,6 +1157,7 @@ impl<'s> Program<'s> {
             keys_of_properties_in_progress: Vec::new(),
             instantiations_up_to_a_limit: Default::default(),
             members_up_to_a_limit: Default::default(),
+            property_types_up_to_a_limit: Default::default(),
             mapped_constraints_up_to_a_limit: Default::default(),
             relations_cut_short: Default::default(),
             enum_relation: Default::default(),
@@ -1361,6 +1365,7 @@ impl<'s> Program<'s> {
             reported_unreachable_nodes: Default::default(),
             renamed_binding_elements_in_types: Vec::new(),
             unvisited_exprs: Vec::new(),
+            unvisited_type_nodes: Vec::new(),
             checked_with_contextual_type: Vec::new(),
             contextual_signatures_at_check: Vec::new(),
             call_resolution_errors: None,
@@ -1393,7 +1398,7 @@ impl<'s> Program<'s> {
             unresolved_renamed_params: Default::default(),
             pinned_restrictive_instantiations: Default::default(),
             left_a_renamed_param_unchanged: Default::default(),
-            instantiating_generic_argument: None,
+            node_in_progress: None,
             prepared: Default::default(),
             last_prepared: (FileId(u32::MAX), FnId::NONE),
             prepared_exprs: (FileId(u32::MAX), Vec::new()),
@@ -1831,6 +1836,8 @@ enum EnterOutcome {
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
 pub(super) enum CurrentNode {
     Expr(FileId, ExprId),
+    /// The `JsxAttributes` of an element that has some.
+    JsxAttributes(FileId, ExprId),
     TypeNode(FileId, TypeNodeId),
     Node(FileId, Node),
 }
@@ -2479,6 +2486,8 @@ pub struct Checker<'p, 's> {
     /// The members of the references whose index infos were instantiated up to the limit, where they can't be stored.
     /// `ObjectFlagsMembersResolved` is set at any limit, so the next request reports nothing.
     members_up_to_a_limit: FxHashMap<TypeId, shape::Built<'p>>,
+    /// The types of the properties that were requested past 5,000,000 instantiations: `links.resolvedType`.
+    property_types_up_to_a_limit: FxHashMap<(Atom, TypeId, MapperId), TypeId>,
     /// The same for `mapped_constraint`: tsgo assigns `constraintType` at any depth, and each level of `Partial<Partial<..>>`
     /// requests that of the next one twice. If `limits` changed, the number is that of the outermost activation, and
     /// otherwise 0.
@@ -2612,6 +2621,8 @@ pub struct Checker<'p, 's> {
     /// Pairs of a type and a union for which `is_empty_intersection` has looked up every property
     /// name of the type in the union, and the results are stored.
     listed_in_unions: crate::util::FxHashSet<(TypeId, TypeId)>,
+    /// The results of `is_conditional_type_built_from`.
+    conditional_types_built_from: FxHashMap<(TypeId, TypeId), bool>,
     /// The results of `declared_parameter` for all parameters of a function, once `is_declared_parameter_settled`.
     declared_parameters: FxHashMap<(FileId, FnId), &'p [SigParam]>,
     /// `cachedTypes[CachedTypeKindRestrictiveInstantiation][t] == t`: the conditional types that
@@ -2934,6 +2945,8 @@ pub struct Checker<'p, 's> {
     /// `nonExistentProperties`: property accesses whose 2339 message is being printed, with
     /// `stack.len()` when printing started.
     reporting_nonexistent: Vec<(FileId, ExprId, usize)>,
+    /// The function that `checkAllCodePathsInNonVoidFunctionReturnOrThrow` is checking before its return type is resolved.
+    checking_end_of: Option<(FileId, FnId)>,
     /// How many queries were in progress at each search for a suggestion, which resolves the aliases in reach of a name.
     resolving_aliases_in_reach: Vec<usize>,
     /// The `resolveDeclaredMembers` calls that are inside `getIndexInfosOfSymbol`, with `declaredMembersResolved` set.
@@ -3014,6 +3027,8 @@ pub struct Checker<'p, 's> {
     any_returns_in_resolution: u64,
     /// The comparisons in progress that have requested one of them.
     comparisons_waiting_for_returns: Vec<Vec<relate::Key>>,
+    /// The entries of `relations_of_this_task` that one of those will replace.
+    replaced_any_return_comparisons: Vec<relate::Key>,
     /// The height of `stack` at each request of `hasArrayOrTypeTypeConstraint` in progress.
     array_or_tuple_constraint_requests: Vec<usize>,
     /// The `getObjectTypeInstantiation` calls on mapped types that missed the cache on their key
@@ -3234,6 +3249,9 @@ pub struct Checker<'p, 's> {
     /// (`checkVariableLikeDeclaration`), operands of `yield` (`checkYieldExpression`). Such an
     /// expression is checked only if the type of a declaration is computed from it.
     unvisited_exprs: Vec<(u32, ExprId)>,
+    /// The type nodes in the type arguments of import types in the file being checked whose members or signature are only
+    /// resolved if something needs them.
+    unvisited_type_nodes: Vec<TypeNodeId>,
     /// The initializers in the parameters of functions without a body that `getTypeFromBindingElement`
     /// has checked. `checkExpressionWithContextualType` doesn't store a type, and with a type parameter in scope nothing
     /// else does either.
@@ -3313,9 +3331,9 @@ pub struct Checker<'p, 's> {
     frames_with_result: std::cell::RefCell<std::collections::BinaryHeap<(u32, u64)>>,
     /// What becomes an entry of `diagnostics_of_re_resolved_calls` when the outermost resolution returns.
     errors_of_nested_resolutions: Vec<(FileId, ExprId, Vec<Reported>)>,
-    /// The argument whose generic signature `instantiateTypeWithSingleGenericCallSignature` is
-    /// instantiating, and the depth of `stack` when it began. `currentNode` is still the argument.
-    instantiating_generic_argument: Option<(FileId, ExprId, usize)>,
+    /// `currentNode` where no query in progress says so, and the depth of `stack` when it was set: the argument whose generic
+    /// signature `instantiateTypeWithSingleGenericCallSignature` is instantiating, or the attributes being checked.
+    node_in_progress: Option<(CurrentNode, usize)>,
     /// During declaration emit: the indentation depth of the current line.
     declaration_indent: Option<usize>,
     /// `varianceTypeParameter`: its name.
@@ -4113,6 +4131,27 @@ impl<'p, 's> Checker<'p, 's> {
     /// is rejected then. The members of a class are one statement, and each of them would descend the chain again.
     fn waits_for_last_round(&self) -> bool {
         self.needs_stack_of_last_round.get() && self.task.was_discarded()
+    }
+
+    /// True if every query is rejected until some frame has been popped. Then a comparison is too: it would expand generic
+    /// types that refer to each other without end, because it keeps neither their variances nor any result.
+    #[inline]
+    fn rejects_comparison(&mut self) -> bool {
+        self.work_trap != WORK_TRAP_DISARMED && self.rejects_comparison_slowly()
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn rejects_comparison_slowly(&mut self) -> bool {
+        let from = if self.waits_for_last_round() {
+            0
+        } else if self.unwind_to < self.stack.len() && self.unwind_work == self.work + 1 {
+            self.unwind_to
+        } else {
+            return false;
+        };
+        self.bailed_out_from(from);
+        true
     }
 
     /// The slow path of the first test in `enter`. Returns false if `q` isn't rejected.
@@ -6194,11 +6233,11 @@ impl<'p, 's> Checker<'p, 's> {
     /// type node reached through any other query is resolved on demand and doesn't change `currentNode`. Returns
     /// `None` if `currentNode` is what `checkSourceElement` set, see `current_source_element`.
     pub(super) fn current_node(&self) -> Option<CurrentNode> {
-        if let Some((file, e, depth)) = self.instantiating_generic_argument
+        if let Some((current, depth)) = self.node_in_progress
             && !(self.stack.iter().zip(&self.frames).skip(depth))
                 .any(|(&q, frame)| !frame.is_quick_type && self.is_check_expression(q))
         {
-            return Some(CurrentNode::Expr(file, e));
+            return Some(current);
         }
         let innermost_expr = (self.stack.iter().zip(&self.frames))
             .rposition(|(&q, frame)| !frame.is_quick_type && self.is_check_expression(q));
@@ -6252,7 +6291,9 @@ impl<'p, 's> Checker<'p, 's> {
 
     fn node_of_current_node(&self, current: CurrentNode) -> (FileId, Node) {
         match current {
-            CurrentNode::Expr(file, e) => (file, self.hir(file).node(e)),
+            CurrentNode::Expr(file, e) | CurrentNode::JsxAttributes(file, e) => {
+                (file, self.hir(file).node(e))
+            }
             CurrentNode::TypeNode(file, node) => (file, self.hir(file).node(node)),
             CurrentNode::Node(file, node) => (file, node),
         }
@@ -6266,6 +6307,16 @@ impl<'p, 's> Checker<'p, 's> {
                 self.error_start_inside_parentheses(file, e),
                 self.error_end_inside_parentheses(file, e),
             ),
+            CurrentNode::JsxAttributes(file, e) => {
+                let hir = self.hir(file);
+                let attributes = match hir[e].kind {
+                    ExprKind::Jsx(j) => hir[j].attrs,
+                    _ => Span::EMPTY,
+                };
+                let (first, last) = (attributes.iter().next(), attributes.iter().next_back());
+                let start = first.map_or(hir[e].pos, |p| hir[p].start);
+                (file, start, last.map_or(start, |p| hir[p].end))
+            }
             CurrentNode::TypeNode(file, node) => (
                 file,
                 self.hir(file)

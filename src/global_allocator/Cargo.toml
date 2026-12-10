@@ -13,4 +13,4 @@ doctest = false
 workspace = true
 
 [dependencies]
-bun_alloc.workspace = true
+bun_malloc.workspace = true

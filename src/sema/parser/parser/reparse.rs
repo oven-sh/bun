@@ -1224,9 +1224,14 @@ impl<'a, const GENERAL: bool> Parser<'a, GENERAL> {
         if let [_] = last.name[..]
             && is_matched.last() == Some(&false)
             && !matches!(last.ty, TagType::None)
-            && !Self::is_array_type(&last.ty)
+            && self.may_refer_to_arguments(func)
         {
             errors.push((&last.name, 8029));
+            if let TagType::Expr(expr) = last.ty {
+                let ty = self.reparse_unchecked_type(expr);
+                let owner = JsDocTypeOwner::Arguments(func);
+                self.f.jsdoc_types.push((owner, ty));
+            }
         }
         push_unmatched_names(&tags, &is_matched, &mut errors);
         for (name, code) in errors {
@@ -1247,16 +1252,9 @@ impl<'a, const GENERAL: bool> Parser<'a, GENERAL> {
         }
     }
 
-    /// `isArrayType`, decided from the syntax of the type.
-    fn is_array_type(ty: &TagType<'_>) -> bool {
-        match *ty {
-            TagType::None => false,
-            TagType::Literal { is_array, .. } => is_array,
-            TagType::Expr(expr) if expr.shape.contains(TypeShape::OPTIONAL) => false,
-            TagType::Expr(expr) if expr.shape.contains(TypeShape::VARIADIC) => true,
-            TagType::Expr(expr) => expr
-                .shape
-                .intersects(TypeShape::ARRAY | TypeShape::ARRAY_REFERENCE),
-        }
+    /// False if the text of `func`, which the parser has just read, has no name `arguments`.
+    fn may_refer_to_arguments(&self, func: FnId) -> bool {
+        let text = &self.lx.src[self.f[func].start as usize..self.pos() as usize];
+        bun_core::strings::contains(text, b"arguments") || bun_core::strings::contains(text, b"\\u")
     }
 }

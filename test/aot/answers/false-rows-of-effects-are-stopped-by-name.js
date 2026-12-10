@@ -2,7 +2,7 @@
 // # testing=CheckEffectsAtRunTime (ir/AOTEffectsNet.h): what the entries of the effects tables say that a call does not do is checked against what the call did.
 // # Where the two differ, the process crashes with a named error.
 // # Fault injection, testing=UnderstateEffects:<kind>/<row>/<part>: the walk, the sweep and the back end alike read one entry as claiming fewer effects than it does.
-// # Each kind of entry and each part is understated once.
+// # Each kind of entry is understated, and each part but ArrayStorage: a call that may change the capacity of an array may change its storage too.
 // # f2 = bump
 // # RUN(NET): run-in-shell testing=CheckEffectsAtRunTime mechanisms=all globalThis.report = value => print(String(value));
 // # NET: 491

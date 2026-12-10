@@ -89,6 +89,8 @@ extern "C" void Bun__JSThreads__didRequestTermination(void* bunVM);
 extern "C" void Bun__JSThreads__willDestroyVM(void* bunVM);
 extern "C" void* Bun__getVM();
 void willCreateVM();
+void requireCellCage(VM&);
+void leaveCellCage();
 
 static thread_local ThreadState* stateOfThisThread;
 
@@ -96,6 +98,8 @@ static thread_local ThreadState* stateOfThisThread;
 class ThreadHost final : public ThreadScheduler::Client {
     void willStartThread(VM& vm, JSGlobalObject*) final
     {
+        // It belongs to the context of the thread that makes it, which has to be the one that lasts.
+        defaultGlobalObject(vm)->processObject();
         const void* group = Bun__JSThreads__willStartThread(WebCore::clientData(vm)->bunVM);
         if (!m_group)
             m_group = group;
@@ -122,6 +126,7 @@ class ThreadHost final : public ThreadScheduler::Client {
     {
         ASSERT(vm.runLoop().kind() == WTF::RunLoop::Kind::Bun);
         vm.heap.disableStopIfNecessaryTimer();
+        requireCellCage(vm);
         vm.setOnComputeErrorInfo(computeErrorInfoWrapperToString);
         vm.setOnComputeErrorInfoJSValue(computeErrorInfoWrapperToJSValue);
         vm.setComputeLineColumnWithSourcemap(computeLineColumnWithSourcemap);
@@ -190,6 +195,7 @@ class ThreadHost final : public ThreadScheduler::Client {
     {
         auto* clientData = WebCore::clientData(vm);
         Bun__JSThreads__willDestroyVM(clientData->bunVM);
+        leaveCellCage();
         clientData->threadState->context->globalObjectDestroyed();
         clientData->threadState->ownerOfRejectedPromises = nullptr;
     }

@@ -212,6 +212,7 @@ async function opendir(dir: string, options?) {
 // ERR_INVALID_STATE (DEP0137 end-of-life) when collected without close().
 // Mirror that with a FinalizationRegistry so dropped handles don't leak fds.
 let fileHandleRegistry: FinalizationRegistry<{ fd: number; path: string | undefined }> | undefined;
+if (USES_THREADS) fileHandleRegistry = new FinalizationRegistry(onFileHandleCollected);
 function onFileHandleCollected(held: { fd: number; path: string | undefined }) {
   try {
     fs.closeSync(held.fd);

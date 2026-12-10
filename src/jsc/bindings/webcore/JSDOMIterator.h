@@ -27,6 +27,7 @@
 #pragma once
 
 #include "JSDOMConvert.h"
+#include "SharedNative.h"
 #include <JavaScriptCore/JSIteratorPrototype.h>
 #include <JavaScriptCore/PropertySlot.h>
 #include <type_traits>
@@ -251,8 +252,11 @@ void JSDOMIteratorBase<JSWrapper, IteratorTraits>::destroy(JSCell* cell)
 template<typename JSWrapper, typename IteratorTraits>
 JSC::JSValue JSDOMIteratorBase<JSWrapper, IteratorTraits>::next(JSC::JSGlobalObject& lexicalGlobalObject)
 {
+    JSC::CellLocker iteratorLocker { this };
     if (m_iterator) {
+        Bun::NativeLocker locker { m_iterator->target() };
         auto iteratorValue = m_iterator->next();
+        locker.unlockEarly();
         if (iteratorValue)
             return createIteratorResultObject(&lexicalGlobalObject, asJS(lexicalGlobalObject, iteratorValue), false);
         m_iterator = std::nullopt;

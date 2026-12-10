@@ -1,4 +1,5 @@
 #include "root.h"
+#include "SharedNative.h"
 
 #if ENABLE(AOT)
 
@@ -108,6 +109,8 @@ static JSC::JSUint8Array* encodeUTF8(JSC::JSGlobalObject* globalObject, std::spa
 
 static bool hasFixedUnsharedBytes(JSC::JSUint8Array* view)
 {
+    if (JSC::threadsEnabled() && hasRacyBytes(view)) [[unlikely]]
+        return false;
     return !view->hasArrayBuffer() || (!view->isShared() && !view->isDetached() && !view->isResizableOrGrowableShared());
 }
 

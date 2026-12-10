@@ -75,6 +75,7 @@ fn lower_files(files: &[(&str, &str)]) -> LoweredFiles {
         counts_executions: false,
         runs_tests: false,
         divides_small_files: false,
+        uses_threads: false,
     };
     let files = lower_program(files, options);
     let mut tables: Vec<(Arc<SharedTables>, UnitTables)> = Vec::new();

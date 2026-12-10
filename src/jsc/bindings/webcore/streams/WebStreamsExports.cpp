@@ -11,6 +11,7 @@
 #include "WebCoreJSBuiltins.h"
 #include "GeneratedReadableStream.h"
 #include "ZigGlobalObject.h"
+#include "SharedNative.h"
 
 #include <JavaScriptCore/CallData.h>
 #include <JavaScriptCore/FunctionExecutable.h>
@@ -33,6 +34,8 @@ static JSReadableStream* toReadableStream(Zig::GlobalObject* globalObject, Throw
 {
     JSValue streamValue = JSValue::decode(encodedStream);
     auto* stream = dynamicDowncast<JSReadableStream>(streamValue);
+    if (Bun::throwIfStreamOfOtherThread(globalObject, stream)) [[unlikely]]
+        return {};
     if (!stream) [[unlikely]]
         Bun::ERR::INVALID_ARG_TYPE(scope, globalObject, "stream"_s, "ReadableStream"_s, streamValue);
     return stream;
@@ -48,11 +51,17 @@ using Bun::Bindgen::Generated::JSBlobInternalReadableStreamSource;
 using Bun::Bindgen::Generated::JSBytesInternalReadableStreamSource;
 using Bun::Bindgen::Generated::JSFileInternalReadableStreamSource;
 
+static JSReadableStream* streamOfThisThread(EncodedJSValue value)
+{
+    auto* stream = dynamicDowncast<JSReadableStream>(JSValue::decode(value));
+    return stream && Bun::isOfOtherThread(stream->vm(), stream) ? nullptr : stream;
+}
+
 // A JSReadableStream's tag and native source. Pure: no scope, no traps, no script.
 static int32_t tagOfStream(JSReadableStream* stream, void** ptr)
 {
     // An errored stream reads as a JS stream: its readers get the stored error, which the native source does not have.
-    if (stream->m_state == ReadableStreamState::Errored)
+    if (stream->m_state == ReadableStreamState::Errored || Bun::isOfOtherThread(stream->vm(), stream))
         return 0;
     // The RAW handle slot, not nativePtrForJS(): a transferred stream still tags.
     JSValue handle = stream->m_nativePtr.get();
@@ -102,7 +111,7 @@ extern "C" int32_t ReadableStreamTag__tagged(Zig::GlobalObject* globalObject, JS
     auto& vm = JSC::getVM(globalObject);
 
     if (auto* stream = dynamicDowncast<JSReadableStream>(object))
-        return tagOfStream(stream, ptr);
+        return Bun::throwIfStreamOfOtherThread(globalObject, stream) ? -1 : tagOfStream(stream, ptr);
 
     auto scope = DECLARE_THROW_SCOPE(vm);
     if (!isNonHostAsyncGeneratorFunction(object)) {
@@ -121,6 +130,8 @@ extern "C" int32_t ReadableStreamTag__tagged(Zig::GlobalObject* globalObject, JS
 extern "C" bool ReadableStream__tee(JSC::EncodedJSValue possibleReadableStream, Zig::GlobalObject* globalObject, JSC::EncodedJSValue* possibleReadableStream1, JSC::EncodedJSValue* possibleReadableStream2)
 {
     auto* stream = dynamicDowncast<JSReadableStream>(JSValue::decode(possibleReadableStream));
+    if (Bun::throwIfStreamOfOtherThread(globalObject, stream)) [[unlikely]]
+        return false;
     if (!stream) [[unlikely]]
         return false;
 
@@ -156,7 +167,7 @@ extern "C" bool ReadableStream__isLocked(JSC::EncodedJSValue possibleReadableStr
 // (marked handled); anything thrown synchronously is left pending for the Rust wrapper (check_slow).
 extern "C" [[ZIG_EXPORT(check_slow)]] void ReadableStream__cancel(JSC::EncodedJSValue possibleReadableStream, Zig::GlobalObject* globalObject)
 {
-    auto* stream = dynamicDowncast<JSReadableStream>(JSValue::decode(possibleReadableStream));
+    auto* stream = streamOfThisThread(possibleReadableStream);
     if (!stream) [[unlikely]]
         return;
     // A direct/native consumer locks the stream without a reader; its teardown is owned by
@@ -175,7 +186,7 @@ extern "C" [[ZIG_EXPORT(check_slow)]] void ReadableStream__cancel(JSC::EncodedJS
 
 extern "C" [[ZIG_EXPORT(check_slow)]] void ReadableStream__cancelWithReason(JSC::EncodedJSValue possibleReadableStream, Zig::GlobalObject* globalObject, JSC::EncodedJSValue reason)
 {
-    auto* stream = dynamicDowncast<JSReadableStream>(JSValue::decode(possibleReadableStream));
+    auto* stream = streamOfThisThread(possibleReadableStream);
     if (!stream) [[unlikely]]
         return;
 
@@ -188,7 +199,7 @@ extern "C" [[ZIG_EXPORT(check_slow)]] void ReadableStream__cancelWithReason(JSC:
 
 extern "C" [[ZIG_EXPORT(check_slow)]] void ReadableStream__error(JSC::EncodedJSValue possibleReadableStream, Zig::GlobalObject* globalObject, JSC::EncodedJSValue reason)
 {
-    auto* stream = dynamicDowncast<JSReadableStream>(JSValue::decode(possibleReadableStream));
+    auto* stream = streamOfThisThread(possibleReadableStream);
     if (!stream) [[unlikely]]
         return;
 
@@ -203,7 +214,7 @@ extern "C" uint8_t ReadableStream__bodyFacts(JSC::EncodedJSValue possibleReadabl
 
 extern "C" void ReadableStream__setBodyFacts(JSC::EncodedJSValue possibleReadableStream, uint8_t facts)
 {
-    if (auto* stream = dynamicDowncast<JSReadableStream>(JSValue::decode(possibleReadableStream)))
+    if (auto* stream = streamOfThisThread(possibleReadableStream))
         stream->m_bodyFacts = facts;
 }
 
@@ -217,7 +228,7 @@ extern "C" bool ReadableStream__isClosedUnread(JSC::EncodedJSValue possibleReada
 // A Body consumer took this stream's contents; its spec reader is never released.
 extern "C" void ReadableStream__markConsumedAsBody(JSC::EncodedJSValue possibleReadableStream, Zig::GlobalObject*)
 {
-    auto* stream = dynamicDowncast<JSReadableStream>(JSValue::decode(possibleReadableStream));
+    auto* stream = streamOfThisThread(possibleReadableStream);
     if (!stream) [[unlikely]]
         return;
     stream->markConsumedAsBody();
@@ -226,7 +237,7 @@ extern "C" void ReadableStream__markConsumedAsBody(JSC::EncodedJSValue possibleR
 // markConsumedAsBody for Rust `to_any_blob`, which took the payload of a stream nothing started: no reader exists to close it.
 extern "C" void ReadableStream__closeConsumedAsBody(JSC::EncodedJSValue possibleReadableStream, Zig::GlobalObject* globalObject)
 {
-    auto* stream = dynamicDowncast<JSReadableStream>(JSValue::decode(possibleReadableStream));
+    auto* stream = streamOfThisThread(possibleReadableStream);
     if (!stream) [[unlikely]]
         return;
     stream->markConsumedAsBody();
@@ -260,7 +271,7 @@ static void lockNative(JSC::VM& vm, JSReadableStream* stream)
 // Locks the stream for a native sink about to attach to its source. Returns false, changing nothing, if it was started or locked: the caller reads it through a reader.
 extern "C" bool ReadableStream__tryLockNative(JSC::EncodedJSValue possibleReadableStream, Zig::GlobalObject* globalObject)
 {
-    auto* stream = dynamicDowncast<JSReadableStream>(JSValue::decode(possibleReadableStream));
+    auto* stream = streamOfThisThread(possibleReadableStream);
     if (!stream || !stream->hasPendingNativeSource())
         return false;
     lockNative(JSC::getVM(globalObject), stream);
@@ -370,6 +381,8 @@ extern "C" JSC::EncodedJSValue ReadableStream__textDecodeFrom(Zig::GlobalObject*
     auto& vm = JSC::getVM(globalObject);
     auto scope = DECLARE_THROW_SCOPE(vm);
     auto* source = dynamicDowncast<JSReadableStream>(JSValue::decode(sourceValue));
+    if (Bun::throwIfStreamOfOtherThread(globalObject, source)) [[unlikely]]
+        return {};
     if (!source) [[unlikely]]
         return throwVMTypeError(globalObject, scope, "Expected a ReadableStream"_s);
     auto* stream = readableStreamTextDecodeFrom(globalObject, source);

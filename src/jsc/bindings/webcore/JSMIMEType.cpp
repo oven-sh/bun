@@ -338,6 +338,7 @@ JSMIMETypePrototype::JSMIMETypePrototype(VM& vm, Structure* structure)
 // Host function implementations
 JSC_DEFINE_CUSTOM_GETTER(jsMIMETypeProtoGetterType, (JSGlobalObject * globalObject, JSC::EncodedJSValue thisValue, PropertyName))
 {
+    JSC::CellLocker locker { JSC::objectToLock(JSC::JSValue::decode(thisValue)) };
     VM& vm = globalObject->vm();
     auto scope = DECLARE_THROW_SCOPE(vm);
 
@@ -352,6 +353,7 @@ JSC_DEFINE_CUSTOM_GETTER(jsMIMETypeProtoGetterType, (JSGlobalObject * globalObje
 
 JSC_DEFINE_CUSTOM_SETTER(jsMIMETypeProtoSetterType, (JSGlobalObject * globalObject, JSC::EncodedJSValue thisValue, JSC::EncodedJSValue encodedValue, PropertyName))
 {
+    JSC::CellLocker locker { JSC::objectToLock(JSC::JSValue::decode(thisValue)) };
     VM& vm = globalObject->vm();
     auto scope = DECLARE_THROW_SCOPE(vm);
 
@@ -378,6 +380,7 @@ JSC_DEFINE_CUSTOM_SETTER(jsMIMETypeProtoSetterType, (JSGlobalObject * globalObje
 
 JSC_DEFINE_CUSTOM_GETTER(jsMIMETypeProtoGetterSubtype, (JSGlobalObject * globalObject, JSC::EncodedJSValue thisValue, PropertyName))
 {
+    JSC::CellLocker locker { JSC::objectToLock(JSC::JSValue::decode(thisValue)) };
     VM& vm = globalObject->vm();
     auto scope = DECLARE_THROW_SCOPE(vm);
 
@@ -392,6 +395,7 @@ JSC_DEFINE_CUSTOM_GETTER(jsMIMETypeProtoGetterSubtype, (JSGlobalObject * globalO
 
 JSC_DEFINE_CUSTOM_SETTER(jsMIMETypeProtoSetterSubtype, (JSGlobalObject * globalObject, JSC::EncodedJSValue thisValue, JSC::EncodedJSValue encodedValue, PropertyName))
 {
+    JSC::CellLocker locker { JSC::objectToLock(JSC::JSValue::decode(thisValue)) };
     VM& vm = globalObject->vm();
     auto scope = DECLARE_THROW_SCOPE(vm);
 
@@ -418,6 +422,7 @@ JSC_DEFINE_CUSTOM_SETTER(jsMIMETypeProtoSetterSubtype, (JSGlobalObject * globalO
 
 JSC_DEFINE_CUSTOM_GETTER(jsMIMETypeProtoGetterEssence, (JSGlobalObject * globalObject, JSC::EncodedJSValue thisValue, PropertyName))
 {
+    JSC::CellLocker locker { JSC::objectToLock(JSC::JSValue::decode(thisValue)) };
     VM& vm = globalObject->vm();
     auto scope = DECLARE_THROW_SCOPE(vm);
 
@@ -437,6 +442,7 @@ JSC_DEFINE_CUSTOM_GETTER(jsMIMETypeProtoGetterEssence, (JSGlobalObject * globalO
 
 JSC_DEFINE_CUSTOM_GETTER(jsMIMETypeProtoGetterParams, (JSGlobalObject * globalObject, JSC::EncodedJSValue thisValue, PropertyName))
 {
+    JSC::CellLocker locker { JSC::objectToLock(JSC::JSValue::decode(thisValue)) };
     VM& vm = globalObject->vm();
     auto scope = DECLARE_THROW_SCOPE(vm);
 
@@ -451,6 +457,7 @@ JSC_DEFINE_CUSTOM_GETTER(jsMIMETypeProtoGetterParams, (JSGlobalObject * globalOb
 
 JSC_DEFINE_HOST_FUNCTION(jsMIMETypeProtoFuncToString, (JSGlobalObject * globalObject, CallFrame* callFrame))
 {
+    JSC::CellLocker locker { JSC::objectToLock(callFrame->thisValue()) };
     VM& vm = globalObject->vm();
     auto scope = DECLARE_THROW_SCOPE(vm);
 

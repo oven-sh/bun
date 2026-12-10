@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/node/_http_client.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 46f9db3b8cdb8ba82d5d9fc1ce323afec6ffa6472b75a3ec8cff44fe13e98d3a.
+// Written against that file with the SHA-256 b3393eb0a15d1bff291f4ac1d7e79a821e4b9965b5f95710a43cfb95cbcb5d45.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // Hardcoded module "node:_http_client"
@@ -361,7 +361,9 @@ function ClientRequest(
     checkServerIdentity !== require("node:tls").checkServerIdentity &&
     this.agent?.options?.checkServerIdentity === undefined
   ) {
-    options[kPerRequestCheckServerIdentity] = ++perRequestCheckServerIdentityIndex;
+    options[kPerRequestCheckServerIdentity] = USES_THREADS
+      ? require("internal/threads").exclusively(() => ++perRequestCheckServerIdentityIndex)
+      : ++perRequestCheckServerIdentityIndex;
   }
 
   const defaultPort = options.defaultPort || this.agent?.defaultPort;
@@ -641,6 +643,7 @@ ClientRequest.prototype.abort = function abort(this: $Node.ClientRequest) {
 };
 
 ClientRequest.prototype.destroy = function destroy(this: $Node.ClientRequest, err?: Error | null) {
+  if (USES_THREADS) require("internal/threads").checkOwner(this, "An HTTP message");
   if (this.destroyed) {
     return this;
   }

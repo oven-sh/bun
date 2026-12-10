@@ -4,6 +4,7 @@
 #include "../../../packages/bun-native-bundler-plugin-api/bundler_plugin.h"
 #include "JavaScriptCore/CallData.h"
 #include "headers-handwritten.h"
+#include "SharedNative.h"
 #include <JavaScriptCore/TopExceptionScope.h>
 #include <JavaScriptCore/JSGlobalObject.h>
 #include <JavaScriptCore/JSTypeInfo.h>
@@ -232,7 +233,7 @@ static BundlerPlugin::RequestID pluginRequestID(JSC::CallFrame* callFrame)
 JSC_DEFINE_HOST_FUNCTION(jsBundlerPluginFunction_addFilter, (JSC::JSGlobalObject * globalObject, JSC::CallFrame* callFrame))
 {
     JSBundlerPlugin* thisObject = pluginReceiver(globalObject, callFrame);
-    if (!thisObject) [[unlikely]]
+    if (!thisObject || throwIfOfOtherThread(globalObject, thisObject, "The builder of a plugin"_s)) [[unlikely]]
         return {};
 
     if (thisObject->plugin.tombstoned) {
@@ -367,7 +368,7 @@ int BundlerPlugin::NativePluginList::call(JSC::VM& vm, BundlerPlugin* plugin, in
 JSC_DEFINE_HOST_FUNCTION(jsBundlerPluginFunction_onBeforeParse, (JSC::JSGlobalObject * globalObject, JSC::CallFrame* callFrame))
 {
     JSBundlerPlugin* thisObject = pluginReceiver(globalObject, callFrame);
-    if (!thisObject) [[unlikely]]
+    if (!thisObject || throwIfOfOtherThread(globalObject, thisObject, "The builder of a plugin"_s)) [[unlikely]]
         return {};
 
     auto& vm = JSC::getVM(globalObject);
@@ -460,6 +461,8 @@ JSC_DEFINE_HOST_FUNCTION(jsBundlerPluginFunction_addError, (JSC::JSGlobalObject 
     JSBundlerPlugin* thisObject = pluginReceiver(globalObject, callFrame);
     if (!thisObject) [[unlikely]]
         return {};
+    if (isOfOtherThread(globalObject->vm(), thisObject)) [[unlikely]]
+        return repeatCallOnThreadOf(thisObject, globalObject, callFrame);
 
     if (auto request = thisObject->plugin.takeRequest(pluginRequestID(callFrame)))
         thisObject->plugin.addError(request->context, thisObject, JSValue::encode(callFrame->argument(1)), static_cast<uint8_t>(request->kind));
@@ -471,6 +474,8 @@ JSC_DEFINE_HOST_FUNCTION(jsBundlerPluginFunction_onLoadAsync, (JSC::JSGlobalObje
     JSBundlerPlugin* thisObject = pluginReceiver(globalObject, callFrame);
     if (!thisObject) [[unlikely]]
         return {};
+    if (isOfOtherThread(globalObject->vm(), thisObject)) [[unlikely]]
+        return repeatCallOnThreadOf(thisObject, globalObject, callFrame);
 
     if (void* context = thisObject->plugin.takeRequest(BundlerPlugin::RequestKind::Load, pluginRequestID(callFrame))) {
         thisObject->plugin.onLoadAsync(
@@ -486,6 +491,8 @@ JSC_DEFINE_HOST_FUNCTION(jsBundlerPluginFunction_onResolveAsync, (JSC::JSGlobalO
     JSBundlerPlugin* thisObject = pluginReceiver(globalObject, callFrame);
     if (!thisObject) [[unlikely]]
         return {};
+    if (isOfOtherThread(globalObject->vm(), thisObject)) [[unlikely]]
+        return repeatCallOnThreadOf(thisObject, globalObject, callFrame);
 
     if (void* context = thisObject->plugin.takeRequest(BundlerPlugin::RequestKind::Resolve, pluginRequestID(callFrame))) {
         thisObject->plugin.onResolveAsync(
@@ -514,6 +521,8 @@ JSC_DEFINE_HOST_FUNCTION(jsBundlerPluginFunction_generateDeferPromise, (JSC::JSG
     JSBundlerPlugin* thisObject = pluginReceiver(globalObject, callFrame);
     if (!thisObject) [[unlikely]]
         return {};
+    if (isOfOtherThread(globalObject->vm(), thisObject)) [[unlikely]]
+        return repeatCallOnThreadOf(thisObject, globalObject, callFrame);
 
     void* context = thisObject->plugin.heldRequest(BundlerPlugin::RequestKind::Load, pluginRequestID(callFrame));
     // Only a request the plugins still hold can defer: once answered it is the bundle thread's again.

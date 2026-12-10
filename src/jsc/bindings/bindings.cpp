@@ -194,6 +194,7 @@
 #include "JSURLSearchParams.h"
 
 #include "AsyncContextFrame.h"
+#include "NativePromiseContext.h"
 #include "ModuleGraph.h"
 #include "JavaScriptCore/InternalFieldTuple.h"
 #include "JavaScriptCore/JSAsyncFunctionGenerator.h"
@@ -628,6 +629,9 @@ static void handlePromise(PromiseType* promise, JSC::JSGlobalObject* globalObjec
     auto globalThis = static_cast<Zig::GlobalObject*>(globalObject);
 
     if constexpr (!isInternal) {
+        if (JSC::threadsEnabled()) [[unlikely]]
+            return Bun::NativeReaction::add(globalThis, promise, resolverFunction, rejecterFunction, JSValue::decode(ctx));
+
         JSFunction* performPromiseThenFunction = globalObject->performPromiseThenFunction();
         auto callData = JSC::getCallData(performPromiseThenFunction);
         ASSERT(callData.type != CallData::Type::None);
@@ -749,6 +753,7 @@ static JSValue asymmetricMatchMethod(JSGlobalObject* globalObject, JSValue value
 #endif
         if (object->type() != FinalObjectType && object->type() != ObjectType)
             return {};
+        JSC::SharedCellLocker locker { object };
         Structure* structure = object->structure();
         unsigned attributes;
         PropertyOffset offset = structure->get(vm, name, attributes);
@@ -1486,6 +1491,8 @@ bool Bun__deepEquals(JSC::JSGlobalObject* globalObject, JSValue v1, JSValue v2, 
         }
     }
 
+    JSC::SharedCellLocker locker1 { o1 };
+    JSC::SharedCellLocker locker2 { o2 };
     JSC::Structure* o1Structure = o1->structure();
     if (Bun::listsOwnProperties(o1Structure)) {
         JSC::Structure* o2Structure = o2->structure();
@@ -1582,6 +1589,8 @@ bool Bun__deepEquals(JSC::JSGlobalObject* globalObject, JSValue v1, JSValue v2, 
             }
 
             // An equality tester can say a value doesn't equal itself, so identical pairs can't be skipped.
+            locker2.unlockEarly();
+            locker1.unlockEarly();
             bool sameIsEqual = true;
             if constexpr (enableAsymmetricMatchers)
                 sameIsEqual = !hasEqualityTesters(globalObject);
@@ -1607,6 +1616,8 @@ bool Bun__deepEquals(JSC::JSGlobalObject* globalObject, JSValue v1, JSValue v2, 
             return true;
         }
     }
+    locker2.unlockEarly();
+    locker1.unlockEarly();
 
 #if ENABLE(AOT)
     if (JSC::AOT::PropertyWalk::isCompiledObject(o1) || JSC::AOT::PropertyWalk::isCompiledObject(o2)) {
@@ -2130,7 +2141,7 @@ static std::optional<bool> specialObjectsDequalSlow(const DeepEqualsMode& mode, 
                 // But you could have added additional properties onto the
                 // url object itself, so we must check those as well
                 // But it's definitely not equal if the href() is not the same
-                if (url1->wrapped().href() != url2->wrapped().href()) {
+                if (url1->wrapped().lockedHref() != url2->wrapped().lockedHref()) {
                     return false;
                 }
 
@@ -2146,6 +2157,8 @@ static std::optional<bool> specialObjectsDequalSlow(const DeepEqualsMode& mode, 
                 if (urlSearchParams1 && urlSearchParams2) {
                     auto& wrapped1 = urlSearchParams1->wrapped();
                     const auto& wrapped2 = urlSearchParams2->wrapped();
+                    Bun::NativeLocker locker1 { wrapped1 };
+                    Bun::NativeLocker locker2 { wrapped2 };
                     if (wrapped1.size() != wrapped2.size()) {
                         return false;
                     }
@@ -2181,6 +2194,8 @@ static std::optional<bool> specialObjectsDequalSlow(const DeepEqualsMode& mode, 
                 if (headers1 && headers2) {
                     auto& wrapped1 = headers1->wrapped();
                     const auto& wrapped2 = headers2->wrapped();
+                    Bun::NativeLocker locker1 { wrapped1 };
+                    Bun::NativeLocker locker2 { wrapped2 };
                     if (wrapped1.size() != wrapped2.size()) {
                         return false;
                     }
@@ -2786,6 +2801,7 @@ extern "C" {
 
 bool WebCore__FetchHeaders__isEmpty(WebCore::FetchHeaders* arg0)
 {
+    Bun::NativeLocker locker { *arg0 };
     return arg0->size() == 0;
 }
 
@@ -2905,6 +2921,7 @@ extern "C" WebCore::FetchHeaders::Init* WebCore__HeadersInit__fromJS(JSC::JSGlob
 
 extern "C" WebCore::FetchHeaders::Init* WebCore__HeadersInit__copyOf(WebCore::FetchHeaders* headers)
 {
+    Bun::NativeLocker locker { *headers };
     Vector<KeyValuePair<String, String>> pairs;
     auto iterator = headers->createIterator(false);
     while (auto pair = iterator.next())
@@ -2961,12 +2978,14 @@ WebCore::FetchHeaders* WebCore__FetchHeaders__cloneThis(WebCore::FetchHeaders* h
 
 bool WebCore__FetchHeaders__fastHas_(WebCore::FetchHeaders* arg0, unsigned char HTTPHeaderName1)
 {
+    Bun::NativeLocker locker { *arg0 };
     return arg0->fastHas(static_cast<HTTPHeaderName>(HTTPHeaderName1));
 }
 
 // `names` and `values` each have room for `count` entries, and `buf` has room for `buf_len` bytes.
 void WebCore__FetchHeaders__copyTo(WebCore::FetchHeaders* headers, StringPointer* names, StringPointer* values, uint32_t count, unsigned char* buf, uint32_t buf_len)
 {
+    Bun::NativeLocker locker { *headers };
     auto iter = headers->createIterator(false);
     uint32_t i = 0;
 
@@ -3020,6 +3039,7 @@ void WebCore__FetchHeaders__copyTo(WebCore::FetchHeaders* headers, StringPointer
 // Returns false if the total length of the names and values overflows a StringPointer's uint32_t fields.
 bool WebCore__FetchHeaders__count(WebCore::FetchHeaders* headers, uint32_t* count, uint32_t* buf_len)
 {
+    Bun::NativeLocker locker { *headers };
     uint32_t entries = 0;
     size_t bytes = 0;
     auto add = [&](const String& name, const String& value) {
@@ -3124,17 +3144,20 @@ void WebCore__FetchHeaders__deref(WebCore::FetchHeaders* arg0)
     arg0->deref();
 }
 
-void WebCore__FetchHeaders__get_(WebCore::FetchHeaders* headers, const EncodedSlice* arg1, EncodedSlice* arg2, JSC::JSGlobalObject* global)
+BunString WebCore__FetchHeaders__get_(WebCore::FetchHeaders* headers, const EncodedSlice* arg1, JSC::JSGlobalObject* global)
 {
+    Bun::NativeLocker locker { *headers };
     auto throwScope = DECLARE_THROW_SCOPE(global->vm());
     auto result = headers->get(Zig::toString(*arg1));
-    if (result.hasException())
+    if (result.hasException()) {
         WebCore::propagateException(*global, throwScope, result.releaseException());
-    else
-        *arg2 = Zig::toEncodedSlice(result.releaseReturnValue());
+        return BunStringEmpty;
+    }
+    return Bun::toStringRef(result.releaseReturnValue()).leak();
 }
 extern "C" void WebCore__FetchHeaders__put(WebCore::FetchHeaders* headers, HTTPHeaderName name, const BunString* arg2, JSC::JSGlobalObject* global)
 {
+    Bun::NativeLocker locker { *headers };
     auto throwScope = DECLARE_THROW_SCOPE(global->vm());
     throwScope.assertNoException(); // can't throw an exception when there's already one.
     // `toWTFString()` refs a `WTFStringImpl`-tagged value instead of copying it.
@@ -3146,6 +3169,7 @@ extern "C" void WebCore__FetchHeaders__put(WebCore::FetchHeaders* headers, HTTPH
 }
 void WebCore__FetchHeaders__fastRemove_(WebCore::FetchHeaders* headers, unsigned char headerName)
 {
+    Bun::NativeLocker locker { *headers };
     headers->fastRemove(static_cast<WebCore::HTTPHeaderName>(headerName));
 }
 
@@ -3156,17 +3180,19 @@ uint8_t WebCore__FetchHeaders__bodyFacts(WebCore::FetchHeaders* headers)
 
 void WebCore__FetchHeaders__setBodyFacts(WebCore::FetchHeaders* headers, uint8_t facts)
 {
+    Bun::NativeLocker locker { *headers };
     headers->setBodyFacts(facts);
 }
 
-void WebCore__FetchHeaders__fastGet_(WebCore::FetchHeaders* headers, unsigned char headerName, EncodedSlice* arg2)
+BunString WebCore__FetchHeaders__fastGet_(WebCore::FetchHeaders* headers, unsigned char headerName)
 {
-    auto str = headers->fastGet(static_cast<WebCore::HTTPHeaderName>(headerName));
-    if (!str) {
-        return;
-    }
+    Bun::NativeLocker locker { *headers };
+    return Bun::toStringRef(headers->fastGet(static_cast<WebCore::HTTPHeaderName>(headerName))).leak();
+}
 
-    *arg2 = Zig::toEncodedSlice(str);
+extern "C" const JSC::SharedStateLock* WebCore__FetchHeaders__threadLock(WebCore::FetchHeaders* headers)
+{
+    return &headers->threadLock();
 }
 
 WebCore::DOMURL* WebCore__DOMURL__cast_(JSC::EncodedJSValue JSValue0, JSC::VM* vm)
@@ -3176,6 +3202,7 @@ WebCore::DOMURL* WebCore__DOMURL__cast_(JSC::EncodedJSValue JSValue0, JSC::VM* v
 
 extern "C" BunString WebCore__DOMURL__validHref(WebCore::DOMURL* url)
 {
+    Bun::NativeLocker locker { *url };
     if (!url->href().isValid())
         return { BunStringTag::Dead };
     return Bun::toStringRef(url->href().string()).leak();
@@ -3183,6 +3210,7 @@ extern "C" BunString WebCore__DOMURL__validHref(WebCore::DOMURL* url)
 
 BunString WebCore__DOMURL__fileSystemPath(WebCore::DOMURL* arg0, int* errorCode)
 {
+    Bun::NativeLocker locker { *arg0 };
     const WTF::URL& url = arg0->href();
     if (url.protocolIsFile()) {
 #if !OS(WINDOWS)
@@ -6089,6 +6117,9 @@ restart:
         } else
 #endif
         {
+            JSC::SharedCellLocker locker { objectToUse };
+            if (JSC::threadsEnabled()) [[unlikely]]
+                structure = objectToUse->structure();
             structure->forEachProperty(vm, [&](const PropertyTableEntry& entry) -> bool {
 #if ENABLE(AOT)
                 if (entry.key()->isSymbol() && vm.hasCompiledCode() && JSC::AOT::PropertyWalk::isRuntimeProperty(vm, entry.key(), objectToUse->getDirect(entry.offset()))) [[unlikely]]
@@ -7520,7 +7551,7 @@ extern "C" const JSC::EncodedJSValue* Bun__JSArray__getContiguousVector(
         return nullptr;
 
     JSC::JSCell* cell = value.asCell();
-    if (!JSC::isJSArray(cell))
+    if (!JSC::isJSArray(cell) || JSC::threadsEnabled())
         return nullptr;
 
     JSC::JSArray* array = uncheckedDowncast<JSC::JSArray>(cell);
@@ -7575,6 +7606,7 @@ extern "C" uint64_t Bun__JSArray__nextPresentIndex(
 
     JSC::JSArray* array = uncheckedDowncast<JSC::JSArray>(JSC::JSValue::decode(encodedValue).asCell());
 
+    JSC::SharedCellLocker locker { array };
     switch (array->indexingType()) {
     case ALL_BLANK_INDEXING_TYPES:
     case ALL_UNDECIDED_INDEXING_TYPES:

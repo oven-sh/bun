@@ -297,9 +297,9 @@ impl<const SSL: bool, const MUX: bool> AnyRefCounted for RequestContext<SSL, MUX
 }
 
 /// Reports an error that no `error()` handled. The server keeps running, so a
-/// Worker prints it like the main thread does. Its own handler ends the Worker.
+/// Worker or a `Thread` prints it like the main thread does. Its own handler would end it.
 fn report_unhandled_error(vm: &jsc::VirtualMachine, global: &JSGlobalObject, value: JSValue) {
-    if vm.worker_ref().is_some() {
+    if vm.worker_ref().is_some() || vm.is_js_thread() {
         jsc::VirtualMachine::default_on_unhandled_rejection(vm, global, value);
     } else {
         (vm.on_unhandled_rejection.get())(vm, global, value);
@@ -2304,7 +2304,6 @@ impl<const SSL_ENABLED: bool, const MUX: bool> RequestContext<SSL_ENABLED, MUX> 
                     return;
                 }
                 if let Some(content_length) = headers.fast_get(jsc::HTTPHeaderName::ContentLength) {
-                    // Parse before renderMetadata(), which derefs the FetchHeaders and frees the borrowed StringImpl.
                     let content_length_str = content_length.to_utf8();
                     let len = HTTP::parse_content_length_strict(content_length_str.slice());
                     drop(content_length_str);
@@ -3182,7 +3181,7 @@ impl<const SSL_ENABLED: bool, const MUX: bool> RequestContext<SSL_ENABLED, MUX> 
                     let s = response
                         .get_init_headers()?
                         .fast_get(jsc::HTTPHeaderName::ContentLength)?
-                        .to_utf8();
+                        .into_utf8();
                     HTTP::parse_content_length_strict(s.slice())
                 })
                 .flatten();

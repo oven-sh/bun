@@ -12,6 +12,7 @@
 #include "DLHandleMap.h"
 #include "WebCoreJSBuiltins.h"
 #include "v8/node.h"
+#include "SharedNative.h"
 
 // Include the CMake-generated dependency versions header
 #include "bun_dependency_versions.h"
@@ -111,6 +112,7 @@ extern "C" uint32_t Bun__setUmask(uint32_t);
 #define umask Bun__setUmask
 #endif
 #include "JSNextTickQueue.h"
+#include <JavaScriptCore/VMGroup.h>
 #include "ProcessBindingUV.h"
 #include "ProcessBindingNatives.h"
 
@@ -492,6 +494,8 @@ using Library = std::unique_ptr<std::remove_pointer_t<Bun::DLHandleMap::DLHandle
 JSC_DEFINE_HOST_FUNCTION_WITH_ATTRIBUTES(Process_functionDlopen, __attribute__((minsize)), (JSC::JSGlobalObject * globalObject_, JSC::CallFrame* callFrame))
 {
     BUN_REMOVABLE_HOST_FUNCTION_DEFINITION(NativeAddons, Process_functionDlopen);
+    if (Bun::throwIfSpawnedThread(globalObject_, "A native addon"_s)) [[unlikely]]
+        return {};
     Zig::GlobalObject* globalObject = static_cast<Zig::GlobalObject*>(globalObject_);
     auto scope = DECLARE_THROW_SCOPE(JSC::getVM(globalObject));
     auto& vm = JSC::getVM(globalObject);
@@ -1049,6 +1053,8 @@ JSC_DEFINE_HOST_FUNCTION(Process_functionHRTimeBigInt, (JSC::JSGlobalObject * gl
 
 JSC_DEFINE_HOST_FUNCTION(Process_functionChdir, (JSC::JSGlobalObject * globalObject, JSC::CallFrame* callFrame))
 {
+    if (Bun::throwIfSpawnedThread(globalObject, "process.chdir()"_s)) [[unlikely]]
+        return {};
     auto& vm = JSC::getVM(globalObject);
     auto scope = DECLARE_THROW_SCOPE(vm);
 
@@ -1065,6 +1071,7 @@ JSC_DEFINE_HOST_FUNCTION(Process_functionChdir, (JSC::JSGlobalObject * globalObj
     auto* processObject = defaultGlobalObject(globalObject)->processObject();
     // Node clears its cwd cache on chdir (does_own_process_state.js) and lets
     // the next process.cwd() re-query the OS - do not re-populate it here.
+    JSC::CellLocker locker { processObject };
     processObject->clearCachedCwd();
     RELEASE_AND_RETURN(scope, JSC::JSValue::encode(result));
 }
@@ -1636,13 +1643,14 @@ static int listenerCountForSignal(EventEmitter& eventEmitter, const Identifier& 
     return listenerCount;
 }
 
-static void onDidChangeListeners(EventEmitter& eventEmitter, const Identifier& eventName, bool isAdded)
+// `isLate`: another thread made the change, and there can have been more since.
+static void updateSourcesOfEvents(EventEmitter& eventEmitter, const Identifier& eventName, bool isAdded, bool isLate)
 {
     if (Bun__isMainThreadVM()) {
         if (eventName == "memoryPressure") {
             auto* global = eventEmitter.scriptExecutionContext()->globalObject();
             if (isAdded) {
-                if (eventEmitter.listenerCount(eventName) == 1) {
+                if (isLate || eventEmitter.listenerCount(eventName) == 1) {
                     Bun__MemoryPressure__install(global);
                 }
             } else if (eventEmitter.listenerCount(eventName) == 0) {
@@ -1663,7 +1671,7 @@ static void onDidChangeListeners(EventEmitter& eventEmitter, const Identifier& e
             auto totalListenerCount = messageListenerCount + disconnectListenerCount;
             if (isAdded) {
                 if (Bun__GlobalObject__hasIPC(global)
-                    && totalListenerCount == 1) {
+                    && (isLate ? totalListenerCount >= 1 : totalListenerCount == 1)) {
                     JSC::callRemovable<Bun::Feature::Ipc, JSC::RemovedFeatureStub::ReturnDefault, Bun__ensureProcessIPCInitialized>(global);
                     Bun__refChannelUnlessOverridden(global);
                     global->processObject()->releaseChannelEvents();
@@ -1728,6 +1736,23 @@ static void onDidChangeListeners(EventEmitter& eventEmitter, const Identifier& e
             }
         }
     }
+}
+
+static void onDidChangeListeners(EventEmitter& eventEmitter, const Identifier& eventName, bool isAdded)
+{
+    if (!Bun::isSpawnedThread(defaultGlobalObject()->vm())) [[likely]]
+        return updateSourcesOfEvents(eventEmitter, eventName, isAdded, false);
+
+    const String& name = eventName.string();
+    if (eventName.isSymbol() || !(name.startsWith("SIG"_s) || name == "message"_s || name == "disconnect"_s || name == "memoryPressure"_s))
+        return;
+    Bun::postToThreadOf(defaultGlobalObject(), [name = name.isolatedCopy()] {
+        auto* globalObject = defaultGlobalObject();
+        EventEmitter& eventEmitter = globalObject->processObject()->wrapped();
+        Identifier eventName = Identifier::fromString(globalObject->vm(), name);
+        Bun::NativeLocker locker { eventEmitter };
+        updateSourcesOfEvents(eventEmitter, eventName, eventEmitter.listenerCount(eventName), true);
+    });
 }
 
 Process::~Process()
@@ -3328,7 +3353,23 @@ JSC_DEFINE_HOST_FUNCTION(Process_functionWriteToStandardSink, (JSC::JSGlobalObje
     RELEASE_AND_RETURN(scope, JSValue::encode(callMethod(globalObject, sink, "write"_s, args)));
 }
 
-// write(data) of a stream for which no sink could be opened. It takes what write() of a sink takes and answers as that does: a number, or a promise that is rejected.
+extern "C" void Bun__ConsoleObject__lockStream(bool isStderr);
+extern "C" void Bun__ConsoleObject__unlockStream(bool isStderr);
+
+static int writeToSharedStandardDescriptor(int fd, std::span<const char> bytes)
+{
+    // Another thread may detach the buffer while this one waits.
+    Vector<char, 512> copy;
+    if (!copy.tryAppend(bytes))
+        return ENOMEM;
+    JSC::BlockingScope blocking;
+    Bun__ConsoleObject__lockStream(fd == 2);
+    int error = writeToStandardDescriptor(fd, copy.span());
+    Bun__ConsoleObject__unlockStream(fd == 2);
+    return error;
+}
+
+// write(data) of a stream for which no sink could be opened, or which threads share. It takes what write() of a sink takes and answers as that does: a number, or a promise that is rejected.
 static JSC::EncodedJSValue writeWithoutDescriptorOfItsOwn(JSC::JSGlobalObject* globalObject, CallFrame* callFrame, int fd)
 {
     auto& vm = JSC::getVM(globalObject);
@@ -3338,7 +3379,7 @@ static JSC::EncodedJSValue writeWithoutDescriptorOfItsOwn(JSC::JSGlobalObject* g
     int error = 0;
     auto write = [&](std::span<const uint8_t> bytes) {
         length = bytes.size();
-        error = writeToStandardDescriptor(fd, byteCast<char>(bytes));
+        error = JSC::threadsEnabled() ? writeToSharedStandardDescriptor(fd, byteCast<char>(bytes)) : writeToStandardDescriptor(fd, byteCast<char>(bytes));
     };
     if (auto* view = dynamicDowncast<JSC::JSArrayBufferView>(data)) {
         if (!view->isDetached())
@@ -3367,11 +3408,21 @@ JSC_DEFINE_HOST_FUNCTION(Process_functionWriteToStandardErrorWithoutSink, (JSC::
     return writeWithoutDescriptorOfItsOwn(globalObject, callFrame, 2);
 }
 
+static JSObject* createSinkWithoutDescriptor(JSC::JSGlobalObject* globalObject, int fd)
+{
+    auto& vm = JSC::getVM(globalObject);
+    JSObject* withoutDescriptor = JSC::constructEmptyObject(vm, globalObject->nullPrototypeObjectStructure());
+    withoutDescriptor->putDirect(vm, Identifier::fromString(vm, "write"_s), JSFunction::create(vm, globalObject, 1, "write"_s, fd == 1 ? Process_functionWriteToStandardOutputWithoutSink : Process_functionWriteToStandardErrorWithoutSink, JSC::ImplementationVisibility::Private));
+    return withoutDescriptor;
+}
+
 // Bun.file(fd).writer(), whatever the program has stored in Bun.file.
 // The writer takes a descriptor of its own, and a process that has opened as many files as it may gets none. The constructor of fs.WriteStream catches that and writes to the descriptor
 // that it was given. So here: what is answered then has write() alone, which is all that these streams ask of a sink. A read of process.stderr does not throw for want of a descriptor.
 static JSValue openStandardSink(JSC::JSGlobalObject* globalObject, int fd)
 {
+    if (JSC::threadsEnabled())
+        return createSinkWithoutDescriptor(globalObject, fd);
     auto& vm = JSC::getVM(globalObject);
     auto scope = DECLARE_THROW_SCOPE(vm);
     JSFunction* file = JSFunction::create(vm, globalObject, 1, "file"_s, Bun::Bindgen::Generated::Blob::jsFile, JSC::ImplementationVisibility::Private);
@@ -3388,9 +3439,7 @@ static JSValue openStandardSink(JSC::JSGlobalObject* globalObject, int fd)
         if (!catchScope.tryClearException())
             return {};
     }
-    JSObject* withoutDescriptor = JSC::constructEmptyObject(vm, globalObject->nullPrototypeObjectStructure());
-    withoutDescriptor->putDirect(vm, Identifier::fromString(vm, "write"_s), JSFunction::create(vm, globalObject, 1, "write"_s, fd == 1 ? Process_functionWriteToStandardOutputWithoutSink : Process_functionWriteToStandardErrorWithoutSink, JSC::ImplementationVisibility::Private));
-    return withoutDescriptor;
+    return createSinkWithoutDescriptor(globalObject, fd);
 }
 
 static bool writesSynchronously(BunProcessStdinFdType fdType)
@@ -3401,6 +3450,16 @@ static bool writesSynchronously(BunProcessStdinFdType fdType)
     UNUSED_PARAM(fdType);
     return true;
 #endif
+}
+
+// Answers what another thread has kept under the name meanwhile, if one has.
+static JSObject* keepFirst(JSC::VM& vm, JSC::JSObject* processObject, const Identifier& name, JSC::JSObject* made)
+{
+    JSC::CellLocker locker { processObject };
+    if (JSValue kept = processObject->getDirect(vm, name))
+        return asObject(kept);
+    processObject->putDirect(vm, name, made);
+    return made;
 }
 
 // A list: what getLightStdioWriteStreams() answered and then, under its descriptor, the sink of each stream that was read.
@@ -3426,8 +3485,7 @@ static JSObject* lightStandardStreamsOf(JSC::JSGlobalObject* globalObject, JSC::
     RETURN_IF_EXCEPTION(scope, nullptr);
     kept->putDirectIndex(globalObject, 0, made);
     RETURN_IF_EXCEPTION(scope, nullptr);
-    processObject->putDirect(vm, name, kept);
-    return kept;
+    return keepFirst(vm, processObject, name, kept);
 }
 
 // Which object of a bare stream: one of the prototypes, or the stream itself.
@@ -3929,7 +3987,7 @@ static JSObject* prototypeOfBareStream(JSC::JSGlobalObject* globalObject, JSC::J
     if (!kept) {
         kept = JSC::constructEmptyArray(globalObject, nullptr, 3);
         RETURN_IF_EXCEPTION(scope, nullptr);
-        processObject->putDirect(vm, name, kept);
+        kept = keepFirst(vm, processObject, name, asObject(kept));
     }
     auto find = [&](BareStreamLevel level, std::span<const BareStreamMethod> methods, JSObject* parent) -> JSObject* {
         unsigned index = static_cast<unsigned>(level);
@@ -4002,7 +4060,7 @@ static JSValue constructBareStdioWriteStream(JSC::JSGlobalObject* globalObject, 
         // Both streams have one function for `write`.
         asObject(kept)->putDirectIndex(globalObject, 0, JSFunction::create(vm, globalObject, 3, "writeFast"_s, Process_functionWriteOfBareStream, JSC::ImplementationVisibility::Public));
         RETURN_IF_EXCEPTION(scope, {});
-        processObject->putDirect(vm, name, kept);
+        kept = keepFirst(vm, processObject, name, asObject(kept));
     }
     JSValue write = asObject(kept)->getDirectIndex(globalObject, 0);
     RETURN_IF_EXCEPTION(scope, {});
@@ -5096,7 +5154,7 @@ JSC_DEFINE_HOST_FUNCTION(Process_functionCpuUsage, (JSC::JSGlobalObject * global
             JSValue userValue;
             JSValue systemValue;
 
-            if (comparator->structureID() == cpuUsageStructure->id()) [[likely]] {
+            if (comparator->structureID() == cpuUsageStructure->id() && !JSC::threadsEnabled()) [[likely]] {
                 userValue = comparator->getDirect(0);
                 systemValue = comparator->getDirect(1);
             } else {
@@ -5773,6 +5831,11 @@ JSValue Process::constructNextTickFn(JSC::VM& vm, Zig::GlobalObject* globalObjec
     JSNextTickQueue* nextTickQueueObject;
     if (JSC::CellLocker locker { this }; !globalObject->m_nextTickQueue) {
         nextTickQueueObject = JSNextTickQueue::create(globalObject);
+        if (JSC::threadsEnabled()) {
+            // Several threads may run the initializer, the last one after the first tick was queued.
+            nextTickQueueObject->discard(vm);
+            WTF::storeStoreFence();
+        }
         globalObject->m_nextTickQueue.set(vm, globalObject, nextTickQueueObject);
         if (!vm.isThreadVM())
             Bun__didCreateNextTickQueue(&vm);
@@ -5922,6 +5985,7 @@ JSValue getCachedCwd(JSC::JSGlobalObject* globalObject)
         return cached;
     }
 
+    JSC::CellLocker locker { processObject };
     auto cwd = Bun__Process__getCwd(globalObject);
     RETURN_IF_EXCEPTION(scope, {});
     JSString* cwdStr = uncheckedDowncast<JSString>(JSValue::decode(cwd));

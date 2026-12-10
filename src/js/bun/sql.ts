@@ -392,7 +392,7 @@ function leave(scope: Scope, prepared = false) {
   }
   scope.pool.detachConnectionCloseHandler(connection, scope.onConnectionClosed!);
   if (scope.kind === Kind.reservation) {
-    reservations!.unregister(scope);
+    getReservations().unregister(scope);
   }
   scope.pool.release(connection, prepared);
 }
@@ -438,7 +438,7 @@ function onConnectionClosed(this: Scope, err: Error) {
   }
   abandon(this, err);
   if (this.kind === Kind.reservation) {
-    reservations!.unregister(this);
+    getReservations().unregister(this);
   }
   this.pool.release(connection);
 }
@@ -554,6 +554,10 @@ async function run(scope: Scope, callback: TransactionCallback) {
   } catch (error) {
     scope.failure = { error };
   }
+  // Another thread has settled what the callback awaited.
+  if (USES_THREADS && require("internal/threads").isOfAnotherThread(scope)) {
+    await { then: (resolve: () => void) => require("internal/threads").callOnThreadOf(scope, resolve) };
+  }
   if (!isIdle(scope)) {
     const copies = abandonCopies(scope, scope);
     if (copies.length > 0) {
@@ -641,6 +645,7 @@ function inCallerContext<Rest extends unknown[]>(
 }
 
 function begin(this: Client | Scope, distributed: boolean, optionsOrFn: unknown, fn?: unknown) {
+  if (USES_THREADS) require("internal/threads").checkOwner(this.pool, "An SQL client");
   const pool = this.pool;
   const reservation = this instanceof Scope ? this : null;
   if (reservation !== null ? !reservation.accepting : pool.closed) {
@@ -703,6 +708,7 @@ function beginInsideTransaction(this: Scope, method: string) {
 
 /// savepoint(fn), savepoint(name, fn), and the untyped savepoint(fn, name).
 function savepoint(this: Scope, nameOrFn: unknown, fnOrName?: unknown) {
+  if (USES_THREADS) require("internal/threads").checkOwner(this.pool, "An SQL client");
   let name: unknown;
   let callback: unknown;
   if ($isCallable(fnOrName)) {
@@ -746,6 +752,7 @@ function savepoint(this: Scope, nameOrFn: unknown, fnOrName?: unknown) {
 }
 
 async function closeTransaction(this: Scope, options?: CloseOptions) {
+  if (USES_THREADS) require("internal/threads").checkOwner(this.pool, "An SQL client");
   const grace = closeTimeoutMs(options) ?? 0;
   if (this.connection === null) {
     return;
@@ -768,6 +775,12 @@ async function closeTransaction(this: Scope, options?: CloseOptions) {
 }
 
 let reservations: FinalizationRegistry<Scope> | undefined;
+function newReservations() {
+  return new FinalizationRegistry(releaseDropped);
+}
+function getReservations(): FinalizationRegistry<Scope> {
+  return USES_THREADS ? require("internal/threads").ofThread(newReservations) : (reservations ??= newReservations());
+}
 
 function releaseDropped(scope: Scope) {
   release.$call(scope);
@@ -775,6 +788,7 @@ function releaseDropped(scope: Scope) {
 
 /// Does not wait for the hand-back: the caller can be the callback of a transaction that it waits for.
 function release(this: Scope) {
+  if (USES_THREADS) require("internal/threads").checkOwner(this.pool, "An SQL client");
   if (this.accepting) {
     this.accepting = false;
     if (isIdle(this)) {
@@ -801,6 +815,7 @@ async function endReservation(scope: Scope, grace: number) {
 }
 
 async function closeReservation(this: Scope, options?: CloseOptions) {
+  if (USES_THREADS) require("internal/threads").checkOwner(this.pool, "An SQL client");
   const grace = closeTimeoutMs(options) ?? 0;
   if (this.accepting) {
     this.accepting = false;
@@ -826,7 +841,7 @@ function onReserveConnected(this: PendingReservation, err: Error | null, pooledC
   const scope = new Scope(this.client, Kind.reservation, null, pooledConnection);
   ownConnection(scope);
   const handle = makeHandle(scope);
-  (reservations ??= new FinalizationRegistry(releaseDropped)).register(handle, scope, scope);
+  getReservations().register(handle, scope, scope);
   this.resolve(handle);
 }
 
@@ -838,6 +853,7 @@ function onReserveAbort(this: PendingReservation) {
 }
 
 function reserve(this: Client, options?: { signal?: AbortSignal }) {
+  if (USES_THREADS) require("internal/threads").checkOwner(this.pool, "An SQL client");
   const pool = this.pool;
   if (pool.closed) {
     return Promise.$reject(pool.connectionClosedError());
@@ -900,6 +916,7 @@ function listenUnsupported() {
 }
 
 async function listen(this: Client, channel: unknown, onnotify: unknown, onlisten: unknown) {
+  if (USES_THREADS) require("internal/threads").checkOwner(this.pool, "An SQL client");
   validateChannel(channel);
   validateCallback("onnotify", onnotify, false);
   validateCallback("onlisten", onlisten, true);
@@ -959,6 +976,7 @@ function onClientConnected(
 }
 
 function connectClient(this: Client, handle: Bun.SQL) {
+  if (USES_THREADS) require("internal/threads").checkOwner(this.pool, "An SQL client");
   const pool = this.pool;
   if (pool.closed) {
     return Promise.$reject(pool.connectionClosedError());
@@ -976,14 +994,17 @@ function connectScope(this: Scope, handle: Bun.SQL) {
 }
 
 async function closeClient(this: Client, options?: CloseOptions) {
+  if (USES_THREADS) require("internal/threads").checkOwner(this.pool, "An SQL client");
   await this.pool.close(options);
 }
 
 function flushClient(this: Client) {
+  if (USES_THREADS) require("internal/threads").checkOwner(this.pool, "An SQL client");
   return this.pool.flush();
 }
 
 function flushScope(this: Scope) {
+  if (USES_THREADS) require("internal/threads").checkOwner(this.pool, "An SQL client");
   const connection = this.connection;
   if (connection === null) {
     throw this.pool.connectionClosedError();
@@ -1068,9 +1089,13 @@ Object.assign(SQL, transforms);
 
 let lazyDefaultSQL: any;
 
-function defaultSQL() {
+function newDefaultSQL(): any {
   // Shared by everything in the realm: not owned by whichever Bun.ModuleGraph uses it first.
-  return (lazyDefaultSQL ??= AsyncContextFrame.run(undefined, SQL, undefined, undefined));
+  return AsyncContextFrame.run(undefined, SQL, undefined, undefined);
+}
+
+function defaultSQL() {
+  return USES_THREADS ? require("internal/threads").ofThread(newDefaultSQL) : (lazyDefaultSQL ??= newDefaultSQL());
 }
 
 function callDefaultSQL(member: string, ...args: unknown[]) {

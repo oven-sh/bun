@@ -44,6 +44,7 @@
 #include "JavaScriptCore/JSMicrotask.h"
 #include "JavaScriptCore/MicrotaskQueue.h"
 #include "JavaScriptCore/JSModuleLoader.h"
+#include "JavaScriptCore/VMGroup.h"
 #include "JavaScriptCore/CyclicModuleRecord.h"
 #include "JavaScriptCore/ModuleRegistryEntry.h"
 #include "JavaScriptCore/JSModuleNamespaceObject.h"
@@ -889,8 +890,11 @@ extern "C" JSC::JSGlobalObject* Zig__GlobalObject__createForTestIsolation(Zig::G
 
     // The plugin registries hold Strong<> roots into the old realm; owned by the global itself,
     // they would keep it (and everything it loaded) alive for the rest of the run.
-    oldGlobal->onLoadPlugins.clear();
-    oldGlobal->onResolvePlugins.clear();
+    {
+        JSC::ModuleLocker moduleLocker;
+        oldGlobal->onLoadPlugins.clear();
+        oldGlobal->onResolvePlugins.clear();
+    }
     // If JSC's CodeCache holds fewer entries than a file loads modules, each file evicts what the next one needs.
     // Capped because an entry keeps 20 to 100 KB of unlinked and Baseline code alive.
     size_t loadedModules = oldGlobal->moduleLoader()->moduleMap().size() + oldGlobal->requireMap()->size();
@@ -961,6 +965,7 @@ static bool isModuleLoadSettled(JSC::ModuleRegistryEntry* entry)
 // Lets the next importer load them again. Returns "\nnote: " lines naming the modules the others were stuck on.
 extern "C" [[ZIG_EXPORT(nothrow)]] __attribute__((minsize)) BunString Bun__evictUnfinishedModules(Zig::GlobalObject* globalObject)
 {
+    JSC::ModuleLocker moduleLocker;
     auto& vm = JSC::getVM(globalObject);
     auto* loader = Bun::testFileModuleLoader(globalObject);
 
@@ -1055,6 +1060,7 @@ static bool seesCompiledModules(JSC::JSGlobalObject* globalObject, JSValue requi
 // A key that is not an atom already names no module, and does not become one.
 static JSC::AbstractModuleRecord* evaluatedModuleRecord(JSC::JSGlobalObject* globalObject, JSValue keyValue, JSValue requirer)
 {
+    JSC::ModuleLocker moduleLocker;
     if (!keyValue.isString())
         return nullptr;
     auto atom = asString(keyValue)->toExistingAtomString(globalObject);
@@ -1069,6 +1075,7 @@ static JSC::AbstractModuleRecord* evaluatedModuleRecord(JSC::JSGlobalObject* glo
 
 JSC_DEFINE_HOST_FUNCTION(functionEsmNamespaceForCjs, (JSC::JSGlobalObject * globalObject, JSC::CallFrame* callFrame))
 {
+    JSC::ModuleLocker moduleLocker;
     auto& vm = JSC::getVM(globalObject);
     auto scope = DECLARE_THROW_SCOPE(vm);
     auto* record = evaluatedModuleRecord(globalObject, callFrame->argument(0), callFrame->argument(1));
@@ -1089,6 +1096,7 @@ JSC_DEFINE_HOST_FUNCTION(functionEsmNamespaceForCjs, (JSC::JSGlobalObject * glob
 
 JSC_DEFINE_HOST_FUNCTION(functionEsmRegistryHasEvaluated, (JSC::JSGlobalObject * globalObject, JSC::CallFrame* callFrame))
 {
+    JSC::ModuleLocker moduleLocker;
     auto& vm = JSC::getVM(globalObject);
     auto scope = DECLARE_THROW_SCOPE(vm);
     auto* record = evaluatedModuleRecord(globalObject, callFrame->argument(0), callFrame->argument(1));
@@ -1103,9 +1111,19 @@ JSC_DEFINE_HOST_FUNCTION(functionEsmRegistryHasEvaluated, (JSC::JSGlobalObject *
 
 JSC_DEFINE_HOST_FUNCTION(functionEsmRegistryDelete, (JSC::JSGlobalObject * globalObject, JSC::CallFrame* callFrame))
 {
+    JSC::ModuleLocker moduleLocker;
     auto& vm = JSC::getVM(globalObject);
     auto scope = DECLARE_THROW_SCOPE(vm);
     JSValue keyValue = callFrame->argument(0);
+    JSC::ModuleClaim claim;
+    if (auto* requireMap = JSC::threadsEnabled() ? dynamicDowncast<JSC::JSMap>(callFrame->argument(2)) : nullptr) [[unlikely]] {
+        auto path = keyValue.toPropertyKey(globalObject);
+        RETURN_IF_EXCEPTION(scope, {});
+        claim.acquire(vm, path);
+        RETURN_IF_EXCEPTION(scope, {});
+        JSC__JSMap__remove(requireMap, globalObject, JSValue::encode(keyValue));
+        RETURN_IF_EXCEPTION(scope, {});
+    }
     if (!keyValue.isString())
         return JSValue::encode(jsBoolean(false));
     auto key = JSC::Identifier::fromString(vm, asString(keyValue)->value(globalObject));
@@ -1184,6 +1202,7 @@ JSC_DEFINE_HOST_FUNCTION(functionIsHiddenFromRequireCache, (JSC::JSGlobalObject 
 
 JSC_DEFINE_HOST_FUNCTION(functionEsmRegistryEvaluatedKeys, (JSC::JSGlobalObject * globalObject, JSC::CallFrame* callFrame))
 {
+    JSC::ModuleLocker moduleLocker;
     auto& vm = JSC::getVM(globalObject);
     auto scope = DECLARE_THROW_SCOPE(vm);
     JSC::MarkedArgumentBuffer keys;
@@ -1212,18 +1231,22 @@ JSC_DEFINE_HOST_FUNCTION(functionEsmRegistryEvaluatedKeys, (JSC::JSGlobalObject 
     return JSValue::encode(array);
 }
 
-JSC_DEFINE_HOST_FUNCTION(functionEsmLoadSync, (JSC::JSGlobalObject * lexicalGlobalObject, JSC::CallFrame* callFrame))
+JSC_DEFINE_HOST_FUNCTION(functionEsmLoadSync, (JSC::JSGlobalObject * globalObject, JSC::CallFrame* callFrame))
 {
-    Zig::GlobalObject* globalObject = uncheckedDowncast<Zig::GlobalObject>(lexicalGlobalObject);
+    return Bun::loadESModuleSync(uncheckedDowncast<Zig::GlobalObject>(globalObject), callFrame->argument(0), callFrame->argument(1));
+}
+
+JSC::EncodedJSValue Bun::loadESModuleSync(Zig::GlobalObject* globalObject, JSValue keyValue, JSValue requirerValue)
+{
+    JSC::ModuleLocker moduleLocker;
     auto& vm = JSC::getVM(globalObject);
     auto scope = DECLARE_THROW_SCOPE(vm);
-    JSValue keyValue = callFrame->argument(0);
     auto keyString = keyValue.toWTFString(globalObject);
     RETURN_IF_EXCEPTION(scope, {});
     auto key = JSC::Identifier::fromString(vm, keyString);
 
     // The loader the requirer's require() binds ES modules to (CommonJS.ts requireESM).
-    auto* requirer = dynamicDowncast<Bun::JSCommonJSModule>(callFrame->argument(1));
+    auto* requirer = dynamicDowncast<Bun::JSCommonJSModule>(requirerValue);
     JSC::JSModuleLoader* loader = Bun::moduleLoaderOf(globalObject, scope, requirer ? requirer->moduleGraph() : nullptr);
     RETURN_IF_EXCEPTION(scope, {});
     if (loader == globalObject->moduleLoader()) {
@@ -1234,6 +1257,10 @@ JSC_DEFINE_HOST_FUNCTION(functionEsmLoadSync, (JSC::JSGlobalObject * lexicalGlob
     }
     auto* entryBefore = loader->registryEntry(key);
     if (auto* entry = entryBefore) {
+        if (JSC::threadsEnabled() && entry->record()) [[unlikely]] {
+            JSC::waitForEvaluationByOtherThreads(globalObject, entry->record());
+            RETURN_IF_EXCEPTION(scope, {});
+        }
         if (isModuleEvaluated(entry->record()) || isModuleEvaluatingSync(entry->record())) {
             // A mock answers for a module of native code that compiled code has imported: the entry is the image's, and so is its namespace object.
             if (Bun::isRecordOfCompiledModule(entry->record())) [[unlikely]]
@@ -1246,6 +1273,14 @@ JSC_DEFINE_HOST_FUNCTION(functionEsmLoadSync, (JSC::JSGlobalObject * lexicalGlob
         // reach loadModuleSync: Link() and Evaluate() reject that status.
         if (isModuleEvaluating(entry->record()))
             return JSValue::encode(throwException(globalObject, scope, Bun::createAsyncModuleRequiredError(globalObject, keyString)));
+    }
+
+    if (JSC::threadsEnabled() && JSC::loadsModulesDirectly(vm)) [[unlikely]] {
+        auto* record = JSC::requireModuleDirectly(globalObject, loader, key);
+        RETURN_IF_EXCEPTION(scope, {});
+        if (!record)
+            return JSValue::encode(throwException(globalObject, scope, Bun::createAsyncModuleRequiredError(globalObject, keyString)));
+        RELEASE_AND_RETURN(scope, JSValue::encode(record->getModuleNamespace(globalObject, false)));
     }
 
     JSPromise* promise = loader->loadModuleSync(globalObject, key, nullptr, nullptr);
@@ -2338,6 +2373,7 @@ extern "C" JSC::EncodedJSValue Bun__Jest__testModuleObject(Zig::GlobalObject* gl
 extern "C" JSC::EncodedJSValue Bun__Jest__createVitestModuleObject(JSC::JSGlobalObject*);
 extern "C" JSC::EncodedJSValue Bun__Jest__vitestModuleObject(Zig::GlobalObject* globalObject)
 {
+    JSC::ModuleLocker moduleLocker;
     auto& vm = JSC::getVM(globalObject);
     auto scope = DECLARE_THROW_SCOPE(vm);
     auto& cached = globalObject->nativeModuleDefaultObject(NativeModuleDefaultSlot::BunTestVitest);
@@ -4104,6 +4140,7 @@ JSC::Identifier GlobalObject::moduleLoaderResolve(JSGlobalObject* jsGlobalObject
         BunString referrerZ = Bun::toString(referrerString);
         Bun::OwnedString queryZ;
         SetForScope importStatement(globalObject->onResolvePlugins.isResolvingImportStatement, isImportStatement);
+        JSC::SuspendLocksScope suspendLocks;
         Zig__GlobalObject__resolve(&res, globalObject, &keyZ, &referrerZ, &queryZ);
         RETURN_IF_EXCEPTION(scope, {});
         if (!res.success) {
@@ -4126,7 +4163,7 @@ JSC::Identifier GlobalObject::moduleLoaderResolve(JSGlobalObject* jsGlobalObject
         RETURN_IF_EXCEPTION(scope, {});
     }
     // Only module mocks need these, and only the end of a test file is sure to clear them.
-    if (isImportCall && globalObject->m_lazyTestModuleObject.isInitialized()) [[unlikely]] {
+    if (isImportCall && globalObject->m_lazyTestModuleObject.isInitialized() && !vm.isThreadVM()) [[unlikely]] {
         globalObject->onLoadPlugins.keyOfImportCall = resolved;
         if (globalObject->onLoadPlugins.loadRoots.add(resolved).isNewEntry)
             globalObject->onLoadPlugins.hasNewLoad = true;
@@ -4178,6 +4215,7 @@ JSC::JSPromise* GlobalObject::importModuleWithLoader(Zig::GlobalObject* globalOb
     RefPtr<JSC::ScriptFetchParameters>&& parameters,
     const SourceOrigin& sourceOrigin)
 {
+    JSC::ModuleLocker moduleLocker;
     VM& vm = JSC::getVM(globalObject);
     auto scope = DECLARE_THROW_SCOPE(vm);
 
@@ -4232,7 +4270,7 @@ JSC::JSPromise* GlobalObject::importModuleWithLoader(Zig::GlobalObject* globalOb
         if (scope.exception()) [[unlikely]]
             return JSC::JSPromise::rejectedPromiseWithCaughtException(globalObject, scope);
 #if ENABLE(AOT)
-        if (imported && globalObject->m_lazyTestModuleObject.isInitialized()) [[unlikely]] {
+        if (imported && globalObject->m_lazyTestModuleObject.isInitialized() && !vm.isThreadVM()) [[unlikely]] {
             Bun::didStartDynamicImport(globalObject, imported, std::exchange(globalObject->onLoadPlugins.keyOfImportCall, {}));
             RETURN_IF_EXCEPTION(scope, nullptr);
         }
@@ -4247,7 +4285,7 @@ JSC::JSPromise* GlobalObject::importModuleWithLoader(Zig::GlobalObject* globalOb
     }
 
     ASSERT(result);
-    if (globalObject->m_lazyTestModuleObject.isInitialized()) [[unlikely]] {
+    if (globalObject->m_lazyTestModuleObject.isInitialized() && !vm.isThreadVM()) [[unlikely]] {
         Bun::didStartDynamicImport(globalObject, result, std::exchange(globalObject->onLoadPlugins.keyOfImportCall, {}));
         RETURN_IF_EXCEPTION(scope, nullptr);
     }
@@ -4355,7 +4393,9 @@ JSC::JSPromise* GlobalObject::moduleLoaderFetch(JSGlobalObject* globalObject,
     // JSC treats a New entry as never requested, so mark it Fetching first.
     auto& plugins = static_cast<Zig::GlobalObject*>(globalObject)->onLoadPlugins;
     bool runsScript = plugins.hasVirtualModules() || !plugins.isEmpty();
-    JSC::ModuleRegistryEntry* entry = loader->getRegisteredMayBeNull(JSC::Identifier::fromString(vm, moduleKey), parameters ? parameters->type() : ScriptFetchParameters::Type::JavaScript);
+    // The entry's promises are for the loads of the main thread.
+    bool loadsDirectly = JSC::threadsEnabled() && JSC::loadsModulesDirectly(vm);
+    JSC::ModuleRegistryEntry* entry = loadsDirectly ? nullptr : loader->getRegisteredMayBeNull(JSC::Identifier::fromString(vm, moduleKey), parameters ? parameters->type() : ScriptFetchParameters::Type::JavaScript);
     bool isFirstFetch = entry && entry->status() == EntryStatus::New;
     if (isFirstFetch && runsScript)
         entry->setStatus(EntryStatus::Fetching);
@@ -4425,7 +4465,7 @@ JSC::JSPromise* GlobalObject::moduleLoaderFetch(JSGlobalObject* globalObject,
     ASSERT(result);
     if (auto* promise = dynamicDowncast<JSC::JSPromise>(result)) {
         // JSC doesn't add a registry entry for the module passed to import() until this settles.
-        if (!entry && plugins.loadRoots.contains(moduleKey) && !plugins.moduleMocksBeingLoaded.contains(moduleKey))
+        if (!entry && !loadsDirectly && plugins.loadRoots.contains(moduleKey) && !plugins.moduleMocksBeingLoaded.contains(moduleKey))
             plugins.loadRootFetches.set(moduleKey, JSC::Strong<JSC::JSObject> { vm, promise });
         return unlessFetchedMeanwhile(promise);
     }
@@ -4809,7 +4849,9 @@ JSC::JSPromise* StandaloneGlobalObject::moduleLoaderFetch(JSGlobalObject* jsGlob
     auto scope = DECLARE_THROW_SCOPE(vm);
 
     bool plainJS = !parameters || parameters->type() == ScriptFetchParameters::Type::JavaScript;
-    if (!plainJS || globalObject->onLoadPlugins.hasVirtualModules() || Bun__hasPlugins(globalObject))
+    // Other threads could register parts of the closure while this one collects it.
+    bool hasThreads = JSC::threadsEnabled() && vm.group()->hasThreads();
+    if (!plainJS || hasThreads || globalObject->onLoadPlugins.hasVirtualModules() || Bun__hasPlugins(globalObject))
         RELEASE_AND_RETURN(scope, GlobalObject::moduleLoaderFetch(jsGlobalObject, loader, key, referrer, WTF::move(parameters), WTF::move(fetcher)));
 
     JSString* keyJS = key.toString(globalObject);

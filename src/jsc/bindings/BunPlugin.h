@@ -371,7 +371,7 @@ public:
         // Set by import() and consumed by the loader's resolve hook.
         bool isResolvingImportCall { false };
         // Cleared while a callback runs: anything the callback resolves is a separate request.
-        bool isResolvingImportStatement { false };
+        static inline constinit thread_local bool isResolvingImportStatement { false };
     };
 };
 

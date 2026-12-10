@@ -29,13 +29,13 @@ declare module "bun" {
    * chunks of different types, consider {@link readableStreamToBlob}.
    *
    * @param stream The stream to consume.
-   * @returns The concatenated chunks as a {@link Uint8Array}, or a promise that resolves with them.
+   * @returns A promise that resolves with the concatenated chunks as a {@link Uint8Array}.
    *
    * @deprecated Use {@link ReadableStream.bytes}
    */
   function readableStreamToBytes(
     stream: ReadableStream<ArrayBufferView | ArrayBufferLike>,
-  ): Promise<Uint8Array<ArrayBuffer>> | Uint8Array<ArrayBuffer>;
+  ): Promise<Uint8Array<ArrayBuffer>>;
 
   /**
    * Consumes all data from a {@link ReadableStream} until it closes or errors.

@@ -79,6 +79,13 @@ expectType(new ReadableStream().arrayBuffer());
 // @ts-expect-error These properties do not exist right now
 expectType(new ReadableStream().formData());
 
+declare const stringStream: ReadableStream<string>;
+
+expectType(Bun.readableStreamToArrayBuffer(stream)).is<Promise<ArrayBuffer>>();
+expectType(Bun.readableStreamToBytes(stream)).is<Promise<Uint8Array<ArrayBuffer>>>();
+expectType(Bun.readableStreamToArray(stream)).is<Promise<Uint8Array[]>>();
+expectType(Bun.readableStreamToArray(stringStream)).is<Promise<string[]>>();
+
 expectType(new Blob([]).text()).is<Promise<string>>();
 expectType(new Blob([]).arrayBuffer()).is<Promise<ArrayBuffer>>();
 expectType(new Blob([]).bytes()).is<Promise<Uint8Array<ArrayBuffer>>>();

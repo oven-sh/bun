@@ -1315,13 +1315,13 @@ it.each([
   const source = (run: number, tail: string) => `
     globalThis.run = ${run};
     globalThis.kept ??= setInterval(() => console.log("kept interval in run " + globalThis.run), 1);
-    require("fs").watchFile("watched", { interval: 1 }, () => {
-      console.log("watchFile listener of run ${run}");
-      if (${run} === 3) process.exit(0);
+    require("fs").watchFile("watched", { interval: 1 }, ({ size }) => {
+      console.log("watchFile listener of run ${run}: " + size + " bytes");
+      if (${run} === 3 && size) process.exit(0);
     });
     ${tail}
   `;
-  using dir = tempDir("hot-kept-timers", { "main.js": source(1, ""), "watched": "" });
+  using dir = tempDir("hot-kept-timers", { "main.js": source(1, "") });
   await using runner = spawn({
     cmd: [bunExe(), "--hot", "--no-clear-screen", "main.js"],
     env: bunEnv,
@@ -1333,6 +1333,8 @@ it.each([
   const stdout = follow(runner.stdout);
   const stderr = follow(runner.stderr);
   expect(await stdout("kept interval in run 1")).toBe(true);
+  // What is written ahead of the first stat() is no change. That of a missing file is reported.
+  expect(await stdout("watchFile listener of run 1: 0 bytes")).toBe(true);
 
   writeFileSync(join(String(dir), "main.js"), source(2, bug));
   expect(await stderr("error: ")).toBe(true);
@@ -1340,7 +1342,7 @@ it.each([
   writeFileSync(join(String(dir), "main.js"), source(3, ""));
   expect(await stdout("kept interval in run 3")).toBe(true);
   writeFileSync(join(String(dir), "watched"), "changed");
-  expect(await stdout("watchFile listener of run 3")).toBe(true);
+  expect(await stdout("watchFile listener of run 3: 7 bytes")).toBe(true);
   expect(await stdout("failed run's interval in run 3")).not.toBe(true);
   expect(await runner.exited).toBe(0);
 });

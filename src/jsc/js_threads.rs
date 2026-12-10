@@ -5,8 +5,10 @@ use core::ptr::NonNull;
 use core::sync::atomic::AtomicU8;
 
 pub use bun_core::js_threads::{Blocking, enabled};
-pub use runner::{Group, PostedFunction, post_to_owner, post_to_root};
+pub use runner::{Group, PostedFunction, owner_of, post, post_to_owner, post_to_root};
 
+#[path = "js_threads/loader.rs"]
+mod loader;
 #[path = "js_threads/runner.rs"]
 pub mod runner;
 #[path = "js_threads/settings.rs"]

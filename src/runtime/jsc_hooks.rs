@@ -277,7 +277,7 @@ fn ssl_ctx_cache_get_or_create(
 /// VM init does that names a `bun_runtime` type.
 fn init_runtime_state(vm: &VirtualMachine, opts: &InitOptions) -> OpaqueRuntimeState {
     let state = bun_core::heap::into_raw(Box::new(RuntimeState {
-        timer: timer::All::init(),
+        timer: timer::All::init(vm),
         sql_rare: Default::default(),
         ssl_ctx_cache: Default::default(),
         dns_resolver: core::cell::OnceCell::new(),
@@ -1550,8 +1550,7 @@ fn console_print_runtime_object_inner<const C: bool>(
 ) -> JsResult<bool> {
     use crate::api::BuildArtifact;
     use crate::api::archive::Archive;
-    use crate::generated_bindgen::response::{js_Request, js_Response};
-    use crate::webcore::{Blob, S3Client};
+    use crate::webcore::{Blob, Request, Response, S3Client};
     use core::fmt::Write as _;
 
     macro_rules! pf {
@@ -1577,14 +1576,13 @@ fn console_print_runtime_object_inner<const C: bool>(
     }
     let global = formatter.global_this;
 
-    // SAFETY: it is only read.
-    if let Some(response) = unsafe { js_Response::from_js_of_any_thread(&value) } {
+    let value = crate::webcore::body::for_printing(global, value)?;
+    if let Some(response) = value.as_class_ref::<Response>() {
         let mut w = AsFmt::new(writer_);
         let result = response.write_format::<_, _, C>(formatter, &mut w);
         return rethrow_pending(global, result.is_err());
     }
-    // SAFETY: it is only read.
-    if let Some(request) = unsafe { js_Request::from_js_of_any_thread(&value) } {
+    if let Some(request) = value.as_class_ref::<Request>() {
         let mut w = AsFmt::new(writer_);
         let result = request.write_format::<_, _, C>(value, formatter, &mut w);
         return rethrow_pending(global, result.is_err());
@@ -1779,6 +1777,7 @@ fn transpile_source_code<const DATA_ONLY: bool>(
     jsc_vm: &VirtualMachine,
     args: &TranspileArgs<'_>,
 ) -> crate::Result<ResolvedSource> {
+    jsc_vm.take_loader_settings();
     let mut resolved_source = transpile_source_code_of_any_provenance::<DATA_ONLY>(jsc_vm, args)?;
     resolved_source.is_static |= is_input_static(jsc_vm, args);
     Ok(resolved_source)
@@ -2730,7 +2729,7 @@ fn maybe_watch_file(
     path: &Fs::Path,
     hash: u32,
 ) {
-    let Some(watcher) = jsc_vm.bun_watcher.get() else {
+    let Some(watcher) = &jsc_vm.transpiler.get().resolver.watcher else {
         return;
     };
     if input_file.is_none() {
@@ -2747,7 +2746,7 @@ fn maybe_watch_file(
 
 /// Like `maybe_watch_file`, for a file the transpiler didn't open itself.
 fn auto_watch_file(jsc_vm: &VirtualMachine, path_text: &[u8]) {
-    let Some(watcher) = jsc_vm.bun_watcher.get() else {
+    let Some(watcher) = &jsc_vm.transpiler.get().resolver.watcher else {
         return;
     };
     if !bun_paths::is_absolute(path_text) || bun_core::strings::contains(path_text, b"node_modules")
@@ -3683,6 +3682,7 @@ fn transpile_file<const DATA_ONLY: bool>(
 ) -> *mut c_void {
     use bun_jsc::resolved_source::Tag as ResolvedSourceTag;
 
+    jsc_vm.take_loader_settings();
     let force_loader_type: Option<Loader> = force_loader_from_api_u8(force_loader);
 
     // Create a fresh parse log.

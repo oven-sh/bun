@@ -1330,7 +1330,7 @@ impl<const SSL: bool> NewServer<SSL> {
         }
 
         // `CookieMapRef` releases the moved-out ref once `cookies_to_write` drops.
-        let cookies_to_write = upgrader.cookies.replace(None);
+        let cookies_to_write = upgrader.take_cookies();
 
         let mut upgraded: JsResult<bool> = Ok(false);
         // Cork once for the whole 101 response. `upgrade()` releases the cork.
@@ -1359,7 +1359,7 @@ impl<const SSL: bool> NewServer<SSL> {
                 request.url.set(BunString::EMPTY);
             }
 
-            request.request_context.set(AnyRequestContext::NULL);
+            request.leave_context();
             upgrader.request_weakref.set(request::WeakRef::EMPTY);
 
             options.data.ensure_still_alive();

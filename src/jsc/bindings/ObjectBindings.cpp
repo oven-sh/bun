@@ -15,6 +15,7 @@
 #include <JavaScriptCore/PropertySlot.h>
 #include <JavaScriptCore/SymbolObject.h>
 #include <JavaScriptCore/JSGlobalObject.h>
+#include <JavaScriptCore/ThreadRestriction.h>
 
 namespace Bun {
 
@@ -168,6 +169,11 @@ extern "C" PropertyNameArray* JSC__JSObject__ownEnumerableNames(JSObject* object
     VM& vm = globalObject->vm();
     auto scope = DECLARE_THROW_SCOPE(vm);
     PropertyNameArrayBuilder found(vm, PropertyNameMode::Strings, PrivateSymbolMode::Exclude);
+    if (isRestrictedToThread(object)) [[unlikely]] {
+        // Throws on another thread. The names of an array are not listed through its method table.
+        object->isExtensible(globalObject);
+        RETURN_IF_EXCEPTION(scope, nullptr);
+    }
     if (skipsElementsOfArray && object->inherits<JSArray>())
         object->getOwnNonIndexPropertyNames(globalObject, found, DontEnumPropertiesMode::Exclude);
     else
@@ -296,7 +302,7 @@ extern "C" bool JSC__JSObject__mayHaveEnumerableNames(JSObject* collection)
 {
     SharedCellLocker locker { collection };
     Structure* structure = collection->structure();
-    if (structure->maxOffset() != invalidOffset || structure->hasNonReifiedStaticProperties())
+    if (structure->maxOffset() != invalidOffset || structure->hasNonReifiedStaticProperties() || isRestrictedToThread(collection))
         return true;
     return collection->type() != ArrayType && (collection->type() == DerivedArrayType || hasIndexedProperties(structure->indexingType()));
 }

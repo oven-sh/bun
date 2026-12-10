@@ -439,6 +439,7 @@ fn fetch_impl(
         break 'brk None;
     };
 
+    crate::webcore::body::refuse_if_of_another_thread(global_this, first_arg)?;
     let request = first_arg.as_direct::<Request>();
     let request = request.as_deref();
 

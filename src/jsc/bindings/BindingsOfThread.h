@@ -23,6 +23,7 @@ struct BindingsOfThread {
     JSC::Strong<JSC::JSObject> subtleCrypto;
     // A WeakMap, for standInOnThisThread().
     JSC::Strong<JSC::JSObject> standIns;
+    JSC::Strong<JSC::JSObject> standInsOfClasses; // Bindgen/OwningThread.cpp
     std::unique_ptr<SecureContextCache> secureContextCache;
     bool isInsideErrorPrepareStackTraceCallback { false };
 };

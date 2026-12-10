@@ -1108,6 +1108,7 @@ impl EventLoop {
     pub fn wait_for_promise(&self, promise: jsc::AnyPromise) -> Result<(), jsc::Stopped> {
         let jsc_vm = self.vm_ref().jsc_vm();
         debug_assert!(self.is_at_top_level());
+        self.vm_ref().wake_when_settled(promise.0);
         while promise.status() == PromiseStatus::Pending {
             if jsc_vm.execution_forbidden() || !self.vm_ref().script_allowed() {
                 return Err(jsc::Stopped);

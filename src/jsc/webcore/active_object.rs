@@ -32,6 +32,12 @@ impl ActiveObjects {
         }
     }
 
+    /// Those that are made afterwards are not stopped.
+    pub(super) fn stop_those_so_far(&self) {
+        self.for_each(|it| it.stop());
+        self.all.take();
+    }
+
     pub(super) fn has_stopped(&self) -> bool {
         self.has_stopped.get()
     }

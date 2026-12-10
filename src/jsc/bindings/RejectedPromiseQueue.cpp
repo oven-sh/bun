@@ -25,7 +25,7 @@ NEVER_INLINE void RejectedPromiseQueue::makeRoom()
         m_entries.reserveCapacity(std::max<size_t>(16, capacity * 2));
 }
 
-void RejectedPromiseQueue::markReported(JSC::JSGlobalObject* owner, JSC::JSPromise* promise)
+bool RejectedPromiseQueue::markReported(JSC::JSGlobalObject* owner, JSC::JSPromise* promise)
 {
     JSC::VM& vm = owner->vm();
     JSC::CellLocker ownerLocker { owner };
@@ -36,7 +36,11 @@ void RejectedPromiseQueue::markReported(JSC::JSGlobalObject* owner, JSC::JSPromi
         m_reported.set(vm, owner, reported);
     }
     JSC::CellLocker setLocker { reported };
+    JSC::SharedCellLocker promiseLocker { promise };
+    if (promise->isHandled())
+        return false;
     reported->add(vm, promise);
+    return true;
 }
 
 void RejectedPromiseQueue::drainTo(JSC::JSCell* owner, JSC::MarkedArgumentBuffer& promises, JSC::MarkedArgumentBuffer& rejectionOwners)

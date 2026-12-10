@@ -25,8 +25,8 @@ public:
     size_t hold(JSC::JSCell* owner);
     // Puts back, as the oldest entries, what the hold() that returned `mark` set aside and still has no handler.
     void release(JSC::JSCell* owner, size_t mark);
-    // Right before a drained promise is reported as unhandled.
-    void markReported(JSC::JSGlobalObject* owner, JSC::JSPromise*);
+    // Right before a drained promise is reported as unhandled. False if another thread has given it a handler first.
+    bool markReported(JSC::JSGlobalObject* owner, JSC::JSPromise*);
     bool wasReported(JSC::JSPromise*);
     template<typename Visitor> void visit(JSC::JSCell* owner, Visitor&);
     bool isEmpty() const { return m_entries.isEmpty(); }

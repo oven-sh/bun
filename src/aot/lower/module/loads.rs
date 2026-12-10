@@ -2174,24 +2174,20 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
         let directories = self.emit_own_directories();
         let mut targets = None;
         let written_below = bytes.strip_prefix(b".").unwrap_or(&bytes);
-        let leaves_own_folder = (written_below.strip_prefix(b"/.."))
-            .is_some_and(|rest| rest.is_empty() || rest.starts_with(b"/"));
-        let spellings: Vec<(ValueId, bool)> = (directories.into_iter())
-            .flat_map(|directory| {
-                let as_joined = Some((directory, true));
-                as_joined
-                    .into_iter()
-                    .chain(leaves_own_folder.then_some((directory, false)))
-            })
+        let steps_up = std::iter::successors(Some(written_below), |below| {
+            let rest = below.strip_prefix(b"/..")?;
+            (rest.is_empty() || rest.starts_with(b"/")).then_some(rest)
+        })
+        .skip(1)
+        .count();
+        // `path.join(__dirname, "..") + "/../a.js"`: the call has taken one of the two steps.
+        let spellings: Vec<(ValueId, usize)> = (directories.into_iter())
+            .flat_map(|directory| (0..=steps_up).rev().map(move |taken| (directory, taken)))
             .collect();
         let count = spellings.len();
-        for (index, (mut directory, is_joined)) in spellings.into_iter().enumerate() {
-            let mut below = written_below;
-            while is_joined
-                && let Some(rest) = below.strip_prefix(b"/..")
-                && (rest.is_empty() || rest.starts_with(b"/"))
-            {
-                below = rest;
+        for (index, (mut directory, steps_taken)) in spellings.into_iter().enumerate() {
+            let below = &written_below[steps_taken * b"/..".len()..];
+            for _ in 0..steps_taken {
                 let separator = self.emit_text(separator);
                 let last_index_of = self.emit_builtin_itself(BuiltinId::StringPrototypeLastIndexOf);
                 let end = call::emit_call(self, last_index_of, Some(directory), &[separator]);

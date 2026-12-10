@@ -321,16 +321,13 @@ impl Shard {
     /// Puts a page that is not current where it belongs now.
     pub(crate) fn file(&self, page: &'static Page) {
         loop {
-            let is_shared = page.merge_all();
+            page.merge_all();
             let Some((list, countdown)) = page.destination().or_else(|| self.keep_empty(page))
             else {
                 self.remove(page).release_if_empty();
                 return;
             };
             self.put(page, list, countdown);
-            if !is_shared {
-                return;
-            }
             page.publish_list(list);
             if !page.has_remote.load(SeqCst) || page.destination().is_some_and(|it| it.0 == list) {
                 return;

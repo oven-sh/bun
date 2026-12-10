@@ -118,6 +118,60 @@ fn a_gap_is_reused_behind_a_page_with_a_shorter_one() {
 }
 
 #[test]
+fn a_page_that_another_thread_empties_while_it_is_put_down_is_not_kept() {
+    use core::sync::atomic::{AtomicUsize, Ordering::*};
+
+    const BLOCKS: usize = 100_000;
+    const PLACES: usize = 64;
+
+    fn wait_until(place: &AtomicUsize, is_wanted: impl Fn(usize) -> bool) -> usize {
+        let start = std::time::Instant::now();
+        loop {
+            for _ in 0..4096 {
+                let block = place.load(Acquire);
+                if is_wanted(block) {
+                    return block;
+                }
+                core::hint::spin_loop();
+            }
+            assert!(start.elapsed() < Duration::from_secs(60));
+            thread::yield_now();
+        }
+    }
+
+    in_own_process(|| {
+        let rounds = if cfg!(bun_debug) { 2 } else { 15 };
+        for size in [5 * KIB, 8 * KIB, 12 * KIB, 16 * KIB, 20 * KIB].repeat(rounds) {
+            let places = [const { AtomicUsize::new(0) }; PLACES];
+            let freed = AtomicUsize::new(0);
+            thread::scope(|scope| {
+                scope.spawn(|| {
+                    for place in places.iter().cycle().take(BLOCKS) {
+                        let block = wait_until(place, |it| it != 0);
+                        place.store(0, Release);
+                        free(&[block]);
+                    }
+                    freed.store(BLOCKS, Release);
+                });
+                for place in places.iter().cycle().take(BLOCKS) {
+                    let block = mi_malloc(size - TRAILER).expose_provenance();
+                    assert!(block != 0);
+                    wait_until(place, |it| it == 0);
+                    place.store(block, Release);
+                }
+                wait_until(&freed, |it| it == BLOCKS);
+            });
+            mi_collect(false);
+            let pages = statistic("pages");
+            assert!(
+                pages <= 4,
+                "{pages} pages are left of blocks of {size} bytes"
+            );
+        }
+    });
+}
+
+#[test]
 fn a_slab_that_two_threads_emptied_is_reused_for_another_size() {
     in_own_process(|| {
         for other_size in [2 * KIB, 32 * KIB, MIB] {

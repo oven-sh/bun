@@ -19,7 +19,12 @@ export const SecureContext = b.class({
     getTicketKeys: { returns: b.bufferSource, capability: "heap", throws: true, threads: "owner" },
     setSessionIdContext: { args: { name: b.string.utf8 }, capability: "js", throws: true, threads: "owner" },
     /** `node:tls` has checked the type and the length, with Node's messages. */
-    setTicketKeys: { args: { keys: b.bytes({ from: ["buffer"] }) }, capability: "heap", throws: true, threads: "owner" },
+    setTicketKeys: {
+      args: { keys: b.bytes({ from: ["buffer"] }) },
+      capability: "heap",
+      throws: true,
+      threads: "owner",
+    },
   },
   static: {
     /** Owns its `SSL_CTX`, so `addCACert` affects nothing else. */

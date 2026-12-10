@@ -1,6 +1,8 @@
 //! https://dom.spec.whatwg.org/#interface-abortcontroller
 
-use super::abort_signal::{AbortSignal, AbortSignalRef, Outcome, across_threads, for_native_caller};
+use super::abort_signal::{
+    AbortSignal, AbortSignalRef, Outcome, across_threads, for_native_caller,
+};
 use crate::bindgen::{JsHeap, JsLocal, JsPayload as _, JsScope, JsStructure, JsWrapper};
 use crate::generated_bindgen::event_target::js_AbortController as js;
 use crate::{CommonAbortReason, Stopped, WeakDomContext};

@@ -263,7 +263,8 @@ const _: () = {
                 return None;
             }
             // SAFETY: `value` is a cell, and the cast is the one for a `JSBlob` in `from_js`.
-            unsafe { WrapperGuard::new(value, Bun__Bindgen__Blob__fromJSDirect(*value).cast()) }.map(WrapperGuard::locked)
+            unsafe { WrapperGuard::new(value, Bun__Bindgen__Blob__fromJSDirect(*value).cast()) }
+                .map(WrapperGuard::locked)
         }
         fn to_js(self, global: &JSGlobalObject) -> JSValue {
             // Heap-promote and hand

@@ -49,12 +49,17 @@ impl GlobalScope {
 
     /// `None` if it has never had a listener.
     pub(super) fn existing_target<'a>(heap: &JsHeap<'a>) -> Option<Target<'a>> {
-        js::event_target(Self::existing(heap)?, heap).filter(|it| !it.to_js().belongs_to_another_thread())
+        js::event_target(Self::existing(heap)?, heap)
+            .filter(|it| !it.to_js().belongs_to_another_thread())
     }
 
     /// `None` on a `Thread`: the events of a realm are for the thread that has made it.
     pub(super) fn target<'a>(heap: &JsHeap<'a>) -> Option<Target<'a>> {
-        if heap.global_object_value().to_js().belongs_to_another_thread() {
+        if heap
+            .global_object_value()
+            .to_js()
+            .belongs_to_another_thread()
+        {
             return None;
         }
         let this = Self::of(heap);
@@ -67,7 +72,9 @@ impl GlobalScope {
     }
 
     fn target_or_throw<'a>(heap: &JsHeap<'a>) -> Result<'a, Target<'a>> {
-        Self::target(heap).ok_or_else(|| heap.concurrent_access_error("The events of globalThis belong to another thread"))
+        Self::target(heap).ok_or_else(|| {
+            heap.concurrent_access_error("The events of globalThis belong to another thread")
+        })
     }
 
     fn event_handler<'a>(heap: &JsHeap<'a>, name: EventName) -> JsLocal<'a> {
@@ -80,7 +87,12 @@ impl GlobalScope {
     }
 
     pub(crate) fn set_onmessage<'a>(heap: &JsHeap<'a>, value: JsLocal<'a>) -> Result<'a, ()> {
-        EventTarget::set_event_handler(Self::target_or_throw(heap)?, heap, EventName::Message, value)
+        EventTarget::set_event_handler(
+            Self::target_or_throw(heap)?,
+            heap,
+            EventName::Message,
+            value,
+        )
     }
 
     pub(crate) fn onerror<'a>(heap: &JsHeap<'a>) -> JsLocal<'a> {
@@ -128,7 +140,10 @@ impl GlobalScope {
     /// As in Node, `parentPort` delivers nothing while the module that handles its messages is loading.
     pub(super) fn holds_back<'a>(heap: &JsHeap<'a>, port: JsWrapper<'a, MessagePortRef>) -> bool {
         Self::existing(heap).is_some_and(|this| {
-            !this.payload_guard().has_entry_settled.load(Ordering::Relaxed)
+            !this
+                .payload_guard()
+                .has_entry_settled
+                .load(Ordering::Relaxed)
                 && js::parent_port(this, heap).is_some_and(|it| it.to_js() == port.to_js())
         })
     }
@@ -136,8 +151,12 @@ impl GlobalScope {
     /// The entry module of the worker has been evaluated, or has failed. What it has thrown is dropped.
     pub(crate) fn entry_settled(cx: &mut JsScope<'_>) -> core::result::Result<(), Stopped> {
         let (heap, this) = (&cx.heap, Self::of(&cx.heap));
-        this.payload_guard().has_entry_settled.store(true, Ordering::Relaxed);
-        if let Some(port) = js::parent_port(this, heap) && !port.to_js().belongs_to_another_thread() {
+        this.payload_guard()
+            .has_entry_settled
+            .store(true, Ordering::Relaxed);
+        if let Some(port) = js::parent_port(this, heap)
+            && !port.to_js().belongs_to_another_thread()
+        {
             port.payload_guard().start_if_held_back(port, heap);
         }
         let Some(hook) = js::entry_evaluated_hook(this, heap) else {

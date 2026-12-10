@@ -4213,7 +4213,15 @@ export class ClassType extends NamedType {
           return new Getter(name, { ...field, getter: own(field.getter) }, isStatic, this.sharedThis);
         }
         const overloads: readonly FunctionField[] = Array.isArray(field) ? field : [field];
-        for (const key of ["privateSymbol", "invalidThis", "standInForThis", "threads", "name", "enumerable", "configurable"])
+        for (const key of [
+          "privateSymbol",
+          "invalidThis",
+          "standInForThis",
+          "threads",
+          "name",
+          "enumerable",
+          "configurable",
+        ])
           assert(
             overloads.every(overload => Reflect.get(overload, key) === Reflect.get(overloads[0], key)),
             `${name}: every overload gives ${key} the same value`,

@@ -390,7 +390,8 @@ impl Request {
     /// For one that no server knows of.
     fn for_script(self) -> RefPtr<Self> {
         self.is_shared.set(
-            bun_jsc::js_threads::enabled() && !matches!(self.get_body_value(), BodyValue::Locked(_)),
+            bun_jsc::js_threads::enabled()
+                && !matches!(self.get_body_value(), BodyValue::Locked(_)),
         );
         RefPtr::new(self)
     }

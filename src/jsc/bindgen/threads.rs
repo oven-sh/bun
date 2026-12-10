@@ -2,9 +2,8 @@
 
 use core::ffi::c_void;
 
-
 use super::{Error, JsHeap, JsInstance, JsLocal, JsWrapper};
-use crate::{JSValue,  VmHandle, WrapperGuard, js_threads};
+use crate::{JSValue, VmHandle, WrapperGuard, js_threads};
 
 unsafe extern "C" {
     fn Bun__Bindgen__forThisThread(cell: JSValue) -> JSValue;

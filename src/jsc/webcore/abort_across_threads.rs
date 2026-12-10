@@ -45,7 +45,11 @@ pub(super) fn published_reason<'a>(heap: &JsHeap<'a>, signal: Object<'a>) -> Opt
 }
 
 /// If it has been published before, the reason from then.
-pub(super) fn publish<'a>(heap: &JsHeap<'a>, signal: Object<'a>, reason: JsLocal<'a>) -> Option<JsLocal<'a>> {
+pub(super) fn publish<'a>(
+    heap: &JsHeap<'a>,
+    signal: Object<'a>,
+    reason: JsLocal<'a>,
+) -> Option<JsLocal<'a>> {
     let state = &signal.payload_guard().across_threads;
     let locker = Locker::cell(signal.to_js());
     if let Some(earlier) = published_reason(heap, signal) {
@@ -62,7 +66,11 @@ pub(super) fn publish<'a>(heap: &JsHeap<'a>, signal: Object<'a>, reason: JsLocal
 }
 
 /// `controller.abort()` on a thread other than the owner.
-pub(in crate::webcore) fn abort<'a>(cx: &mut JsScope<'a>, signal: Object<'a>, mut reason: JsLocal<'a>) -> Outcome {
+pub(in crate::webcore) fn abort<'a>(
+    cx: &mut JsScope<'a>,
+    signal: Object<'a>,
+    mut reason: JsLocal<'a>,
+) -> Outcome {
     if reason.is_undefined() {
         reason = create_common_reason(&cx.heap, CommonAbortReason::UserAbort);
     }
@@ -85,7 +93,11 @@ fn catch_up<'a>(cx: &mut JsScope<'a>, signal: Object<'a>) -> Outcome {
 }
 
 impl AbortSignalRef {
-    pub(crate) fn create_stand_in<'a>(&self, original: Object<'a>, heap: &JsHeap<'a>) -> Object<'a> {
+    pub(crate) fn create_stand_in<'a>(
+        &self,
+        original: Object<'a>,
+        heap: &JsHeap<'a>,
+    ) -> Object<'a> {
         let state = &self.across_threads;
         let locker = Locker::cell(original.to_js());
         if let Some(reason) = published_reason(heap, original) {
@@ -127,9 +139,7 @@ impl AbortCatchUpTask {
     }
 
     pub fn run(self, global: &JSGlobalObject) -> JsResult<()> {
-        let outcome = JsScope::of(global, |cx| {
-            catch_up(cx, self.0.get(&cx.heap))
-        });
+        let outcome = JsScope::of(global, |cx| catch_up(cx, self.0.get(&cx.heap)));
         outcome.map_err(|_| Stopped.throw(global))
     }
 }

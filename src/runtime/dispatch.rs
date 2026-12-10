@@ -131,8 +131,8 @@ use bun_jsc::hot_reloader;
 use bun_jsc::job::FinishedJob;
 use bun_jsc::jsc_scheduler::JSCDeferredWorkTask;
 use bun_jsc::webcore::{
-    AbortCatchUpTask, AbortStepsTask, BroadcastTask, CloseEventTask, DomContextTask, PerformanceTask, PipeTask,
-    ToParentTask, ToWorkerTask,
+    AbortCatchUpTask, AbortStepsTask, BroadcastTask, CloseEventTask, DomContextTask,
+    PerformanceTask, PipeTask, ToParentTask, ToWorkerTask,
 };
 
 use crate::bake::dev_server::DevServer;

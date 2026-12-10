@@ -9,7 +9,8 @@ pub use abort_controller::AbortController;
 #[path = "webcore/AbortSignal.rs"]
 mod abort_signal;
 pub use abort_signal::{
-    AbortReason, AbortSignal, AbortSignalRef, AbortStepsTask, PendingAbortSignal, across_threads::AbortCatchUpTask,
+    AbortReason, AbortSignal, AbortSignalRef, AbortStepsTask, PendingAbortSignal,
+    across_threads::AbortCatchUpTask,
 };
 pub(crate) use abort_signal::{WeakAbortSignal, create_common_reason};
 #[path = "webcore/active_object.rs"]

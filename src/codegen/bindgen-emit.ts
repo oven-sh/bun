@@ -1307,9 +1307,11 @@ function cppEnterReceiver(
   threads ??= type.threads;
   if (threads === "any") return "";
   const unless = (condition: string) => `    if (${condition}) [[unlikely]]\n        ${refuse}\n`;
-  const lock = type.threads === "locked" || threads === "locked" ? "    JSC::CellLocker threadLocker { thisObject };\n" : "";
+  const lock =
+    type.threads === "locked" || threads === "locked" ? "    JSC::CellLocker threadLocker { thisObject };\n" : "";
   const isShared = `*${symbolName(type, "isShared")}(thisObject->${type.refCounted ? "wrapped" : "payload"}())`;
-  const claim = type.sharedWhile === undefined ? "" : `    if (JSC::threadsEnabled()) [[unlikely]]\n        ${isShared} = false;\n`;
+  const claim =
+    type.sharedWhile === undefined ? "" : `    if (JSC::threadsEnabled()) [[unlikely]]\n        ${isShared} = false;\n`;
   if (threads === "owner") return unless("!Bun::Bindgen::useOnThisThread(thisObject)") + lock + claim;
   assert(type.threads !== "owner", `${type.name}: its owner takes no lock, so no member is "locked"`);
   if (type.sharedWhile === undefined) return lock;
@@ -1441,13 +1443,15 @@ ${cppMemberFunction(signature, type)}
 {
 ${cppPrologue}
 ${enter(`RELEASE_AND_RETURN(scope, ${throwing});`)}${cppCallBody(
-  method,
-  symbol,
-  ["thisObject"],
-  call =>
-    returnsNothing ? ["scope.release();", `${call};`] : [`RELEASE_AND_RETURN(scope, JSC::JSValue::decode(${call}));`],
-  { failure: returnsNothing ? "void()" : "{}" },
-)}
+      method,
+      symbol,
+      ["thisObject"],
+      call =>
+        returnsNothing
+          ? ["scope.release();", `${call};`]
+          : [`RELEASE_AND_RETURN(scope, JSC::JSValue::decode(${call}));`],
+      { failure: returnsNothing ? "void()" : "{}" },
+    )}
 }
 `;
   const isPrimitive = method.returns instanceof PrimitiveType;
@@ -1514,7 +1518,10 @@ const cppSetterPrologue = (type: ClassType) => `${cppPrologue}
     }`;
 
 /** Stores any value assigned to the property in its internal field. */
-const cppInternalFieldSetter = (type: ClassType, accessor: { name: string; internalField?: string; threads?: Threads }) => `
+const cppInternalFieldSetter = (
+  type: ClassType,
+  accessor: { name: string; internalField?: string; threads?: Threads },
+) => `
 static JSC_DECLARE_CUSTOM_SETTER(${setterHostFunctionName(type, accessor)});
 JSC_DEFINE_CUSTOM_SETTER(${setterHostFunctionName(type, accessor)}, (JSC::JSGlobalObject * globalObject, JSC::EncodedJSValue thisValue, JSC::EncodedJSValue encodedValue, JSC::PropertyName attributeName))
 {
@@ -2714,7 +2721,9 @@ pub extern "C" fn ${symbolName(type, "isShared")}(this: &${rustPath}) -> &core::
 
 /** What `from_js` does to an `Option<WrapperGuard>`. Its callers keep refs, so it ends `sharedWhile`. */
 const rustEnterGuard = (type: ClassType) =>
-  (type.threads === "owner" || type.sharedWhile !== undefined ? ".filter(|_| !value.belongs_to_another_thread())" : "") +
+  (type.threads === "owner" || type.sharedWhile !== undefined
+    ? ".filter(|_| !value.belongs_to_another_thread())"
+    : "") +
   (type.threads === "locked" ? ".map(bun_jsc::WrapperGuard::locked)" : "") +
   (type.sharedWhile === undefined ? "" : `.inspect(|it| it.${type.sharedWhile}.set(false))`);
 

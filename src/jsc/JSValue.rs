@@ -881,7 +881,9 @@ impl JSValue {
     /// Whether [`as_direct`](Self::as_direct) is `Some`. Does not keep the value alive.
     #[inline]
     pub fn is_direct<T: JsClass>(self) -> bool {
-        T::from_js_direct(&self).map(WrapperGuard::into_ptr).is_some()
+        T::from_js_direct(&self)
+            .map(WrapperGuard::into_ptr)
+            .is_some()
     }
     /// Dispatches via [`JsClass::from_js_direct`], so subclasses are *not* matched.
     #[inline]

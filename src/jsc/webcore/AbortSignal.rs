@@ -21,7 +21,8 @@ use crate::strong::StrongCell;
 use crate::virtual_machine::VirtualMachine;
 use crate::{
     CommonAbortReason, DOMExceptionCode, ErrorCode, JSGlobalObject, JSObject, JSValue, JsCell,
-    JsError, JsRef, JsResult, MarkedList, Stopped, Strong, WeakDomContext, WrapperGuard, js_threads,
+    JsError, JsRef, JsResult, MarkedList, Stopped, Strong, WeakDomContext, WrapperGuard,
+    js_threads,
 };
 
 #[path = "abort_across_threads.rs"]
@@ -270,7 +271,9 @@ impl AbortSignal {
     }
 
     fn has_listener(&self) -> bool {
-        self.has_js_listener.get() || !self.followers.is_empty() || self.across_threads.has_stand_ins()
+        self.has_js_listener.get()
+            || !self.followers.is_empty()
+            || self.across_threads.has_stand_ins()
     }
 
     /// Something that script cannot reach from it can abort it, and that would be noticed.
@@ -742,7 +745,11 @@ impl AbortSignalRef {
         EventTarget::set_event_handler(this.base(), heap, EventName::Abort, value)
     }
 
-    pub(crate) fn throw_if_aborted<'a>(&self, this: Object<'a>, heap: &JsHeap<'a>) -> Result<'a, ()> {
+    pub(crate) fn throw_if_aborted<'a>(
+        &self,
+        this: Object<'a>,
+        heap: &JsHeap<'a>,
+    ) -> Result<'a, ()> {
         if self.get_aborted() {
             return Err(Error::from_value(self.get_reason(this, heap)));
         }

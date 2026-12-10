@@ -780,6 +780,21 @@ describe("destroy()", () => {
       `stdin.on("data", onData); setImmediate(() => { stdin.destroy(new Error("mine")); done(); });`,
       ["uncaught mine"],
     ],
+    // The stream layer keeps the process.nextTick that it read when it loaded, so its tick runs ahead of the tick of _destroy.
+    [
+      "destroy(err) while process.nextTick is replaced",
+      ["pipe"],
+      `stdin.on("error", err => events.push("error " + err.message));
+       stdin.on("close", onClose);
+       stdin.on("data", onData);
+       const { nextTick } = process;
+       const late = [];
+       process.nextTick = (callback, ...args) => void late.push(() => callback(...args));
+       stdin.destroy(new Error("mine"));
+       process.nextTick = nextTick;
+       setImmediate(() => { for (const tick of late) tick(); done(); });`,
+      ["error mine", "close true"],
+    ],
     [
       "on('data'), removeAllListeners('end') then push(null)",
       ["pipe"],
@@ -954,11 +969,13 @@ describe("destroy()", () => {
   });
 
   // A prompt that ends on Ctrl-D emits 'end' by hand, and the next prompt reads again.
-  test.concurrent.skipIf(!isPosix)("emit('end') by the user does not destroy stdin", async () => {
-    const body = `
+  test.concurrent.each(["pipe", "tty"] as const)(
+    "%s stdin: emit('end') by the user does not destroy stdin",
+    async kind => {
+      const body = `
       function prompt(tag) {
         return new Promise(resolve => {
-          stdin.setRawMode(true);
+          stdin.setRawMode?.(true);
           stdin.resume();
           let line = "";
           const onData = chunk => {
@@ -969,7 +986,7 @@ describe("destroy()", () => {
           stdin.on("data", onData);
           stdin.once("end", () => {
             stdin.removeListener("data", onData);
-            stdin.setRawMode(false);
+            stdin.setRawMode?.(false);
             stdin.pause();
             resolve(line);
           });
@@ -983,12 +1000,13 @@ describe("destroy()", () => {
         done();
       })();
     `;
-    const steps: Step[] = [
-      ["READY1", io => io.feed("abc\x04")],
-      ["READY2", io => io.feed("def\x04")],
-    ];
-    expect(await run("tty", body, steps)).toEqual({ ...released(["first abc", "second def"]), destroyed: false });
-  });
+      const steps: Step[] = [
+        ["READY1", io => io.feed("abc\x04")],
+        ["READY2", io => io.feed("def\x04")],
+      ];
+      expect(await run(kind, body, steps)).toEqual({ ...released(["first abc", "second def"]), destroyed: false });
+    },
+  );
 
   // Bun destroys a file stdin after 'end', but only after an 'end' that the stream itself emitted.
   test.concurrent("emit('end') by the user does not destroy a file stdin", async () => {
@@ -1012,6 +1030,7 @@ describe("destroy()", () => {
       "on('readable')",
       `stdin.on("readable", () => { const chunk = stdin.read(); if (chunk) events.push("data " + chunk); });`,
     ],
+    // POSIX only: the case ends a terminal's input with Ctrl-D. A Windows console has no key that ends process.stdin.
     ...(isPosix ? ([["tty", "on('data')", `stdin.on("data", chunk => events.push("data " + chunk));`]] as const) : []),
   ] as const)("%s stdin: removeAllListeners() in the first turn, then %s, still reads", async (kind, _arm, arm) => {
     const body = `
@@ -1151,16 +1170,13 @@ describe("destroy()", () => {
       `const reader = Bun.file(0).stream().getReader();
        reader.read().then(({ value }) => { events.push("fresh " + Buffer.from(value).toString().trim()); reader.cancel(); done(); });`,
     ],
-    ...(isPosix
-      ? ([
-          [
-            "tty",
-            "new tty.ReadStream(0)",
-            `const fresh = new (require("node:tty").ReadStream)(0);
-             fresh.once("data", chunk => { events.push("fresh " + String(chunk).trim()); fresh.destroy(); done(); });`,
-          ],
-        ] as const)
-      : []),
+    // It is destroyed in its 'data' callback. Destroyed later, a tty.ReadStream keeps a read pending: #47964.
+    [
+      "tty",
+      "new tty.ReadStream(0)",
+      `const fresh = new (require("node:tty").ReadStream)(0);
+       fresh.once("data", chunk => { events.push("fresh " + String(chunk).trim()); fresh.destroy(); done(); });`,
+    ],
   ] as const)("%s stdin: %s reads fd 0 after removeAllListeners() and destroy()", async (kind, _name, fresh) => {
     const body = `
       stdin.once("data", chunk => {
@@ -1174,9 +1190,10 @@ describe("destroy()", () => {
       });
       console.log("READY1");
     `;
+    // Enter is CR. A POSIX terminal makes LF of it.
     const steps: Step[] = [
-      ["READY1", io => io.feed("one\n")],
-      ["READY2", io => io.feed("two\n")],
+      ["READY1", io => io.feed("one\r")],
+      ["READY2", io => io.feed("two\r")],
     ];
     expect(await run(kind, body, steps)).toEqual(released(["data one", "fresh two"]));
   });
@@ -1258,6 +1275,7 @@ describe("destroy()", () => {
     expect({ exitCode: proc.exitCode, signalCode: proc.signalCode }).toEqual({ exitCode: 0, signalCode: null });
   });
 
+  // POSIX only: the parent keeps a second descriptor of the child's end of a socket pair, and SIGUSR2 tells the child when to go.
   describe.skipIf(!isPosix)("bytes written after destroy() stay in the socket", () => {
     // The child stays for two turns of the loop after the bytes were written: a reader that
     // still watched fd 0 has taken them by then. The parent holds a copy of the child's end,
@@ -1352,6 +1370,7 @@ describe("destroy()", () => {
   // echo shows that the terminal has taken it. Two turns later the program starts a child that
   // reads one line from the terminal that it inherits. A reader that still watched fd 0 has
   // taken the line by then.
+  // POSIX only: `sh` reads the line, and SIGUSR2 starts it. test/js/node/tty.test.ts has the hand-off for every platform.
   test.concurrent.skipIf(!isPosix).each([
     ["removeAllListeners() and destroy()", `stdin.removeAllListeners(); stdin.destroy();`, []],
     ["destroy(err)", `stdin.destroy(new Error("mine"));`, ["uncaught mine"]],

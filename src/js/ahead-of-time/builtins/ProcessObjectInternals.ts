@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/builtins/ProcessObjectInternals.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 5199043f12bb74063cceca29e2546e689124c935a2058dc39a595d293a527d8b.
+// Written against that file with the SHA-256 ea7b19c09145c609fe1f580f11e10193aca4e478abb715050fee10887913b794.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 /*
@@ -239,8 +239,11 @@ export function getStdinStream(process: NodeJS.Process, fd: number, isTTY: boole
   // Both in one tick, as in the stream layer: when 'error' throws because nothing listens, no 'close' listener runs after it. Node exits there.
   function emitErrorAndClose(err: Error) {
     const state = stream._readableState;
-    state.errorEmitted = true;
-    stream.emit("error", err);
+    // The stream layer read process.nextTick when it loaded. When the program replaced it since, the layer's tick came first.
+    if (!state.errorEmitted) {
+      state.errorEmitted = true;
+      stream.emit("error", err);
+    }
     state.closeEmitted = true;
     stream.emit("close", true);
   }

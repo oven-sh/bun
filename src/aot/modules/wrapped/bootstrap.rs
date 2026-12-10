@@ -1209,22 +1209,27 @@ impl Finder<'_, '_> {
             scopes_around.push(CodeUnit::Function(function));
             next = bound.fns[function.idx()].enclosing.some();
         }
+        let is_declared_around = |binding: Binding| match binding {
+            Binding::Symbol(symbol) => {
+                scopes_around.contains(&bound.code_unit(bound.symbol_scope(symbol)))
+            }
+            Binding::Arguments(_) | Binding::CommonJs(_) | Binding::Free => false,
+        };
         let names_scope_around = (0..hir.exprs.len() as u32).map(ExprId).any(|name| {
+            // The text of a known eval stands behind the file, wherever its call is.
+            let position = hir[name].pos;
             if !matches!(hir[name].kind, ExprKind::Ident(_))
                 || !bound.is_evaluated_ident(name)
-                || !bootstrap.is_in_body(hir[name].pos)
+                || !(bootstrap.is_in_body(position) || hir.is_in_known_evaluation(position))
                 || matches!(self.decisions.decision(name), Decision::Constant(_))
             {
                 return false;
             }
-            match bound.binding(name) {
-                Binding::Symbol(symbol) => {
-                    scopes_around.contains(&bound.code_unit(bound.symbol_scope(symbol)))
-                }
-                Binding::Arguments(_) | Binding::CommonJs(_) | Binding::Free => false,
-            }
+            is_declared_around(bound.binding(name))
         });
-        if names_scope_around {
+        let analysis = self.files.analysis(self.file);
+        let mut implicit_reads = analysis.bindings_read_without_expression(hir, bound);
+        if names_scope_around || implicit_reads.any(is_declared_around) {
             self.refuse_bootstrap();
         }
     }

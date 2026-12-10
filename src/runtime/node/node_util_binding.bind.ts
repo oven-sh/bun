@@ -14,8 +14,8 @@ export const ecanceledErrorCode = b.value({ returns: b.i32 });
 export const uvTranslateSysError = b.fn({ args: { errno: b.f64 }, returns: b.i32 });
 
 /**
- * In an executable, the module of its own that fork() of `path` starts, or "" where it has none. Outside of an
- * executable, `undefined`.
+ * In an executable, the module of its own that fork() of `path` starts, or "" where the child is to run as `bun`.
+ * Otherwise, `undefined`.
  */
 export const moduleToForkInExecutable = b.fn({
   args: { path: b.string.utf8 },

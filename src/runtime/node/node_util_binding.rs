@@ -1,7 +1,7 @@
 use std::borrow::Cow;
 
 use bun_core::strings::EncodingNonAscii;
-use bun_core::{String as BunString, StringView, ZBox, strings};
+use bun_core::{String as BunString, StringView, strings};
 use bun_jsc::bindgen::{self, JsHeap, JsLocal};
 use bun_jsc::virtual_machine::VirtualMachine;
 use bun_jsc::{JSValue, bun_string_jsc};
@@ -63,6 +63,10 @@ pub(crate) fn ecanceled_error_code() -> i32 {
 }
 
 pub(crate) fn module_to_fork_in_executable(path: &[u8]) -> Option<BunString> {
+    // A script that an executable runs as `bun`: what it starts is `bun` too, whatever environment it passes on.
+    if bun_core::env_var::feature_flag::BUN_BE_BUN::get().unwrap_or(false) {
+        return Some(BunString::EMPTY);
+    }
     let vm = VirtualMachine::get();
     let graph = vm.standalone_module_graph?;
     if crate::cli::run_compiled::runs_compiled_code() {
@@ -80,9 +84,9 @@ pub(crate) fn module_to_fork_in_executable(path: &[u8]) -> Option<BunString> {
     if let Some(module) = module {
         return Some(BunString::clone_utf8(module));
     }
-    // `__filename` of a bundle is the path that the file had at the build: `fork(__filename)` starts the program again.
-    let may_be_own_file = graph.compiled_program.is_none() && is_absolute;
-    if may_be_own_file && !bun_sys::exists_z(&ZBox::from_bytes(path)) {
+    // `__filename` of a bundle is the path that the file had at the build, and the file may still lie there:
+    // `fork(__filename)` starts the program again.
+    if graph.compiled_program.is_none() && is_absolute {
         return None;
     }
     Some(BunString::EMPTY)

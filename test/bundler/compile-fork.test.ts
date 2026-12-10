@@ -23,7 +23,9 @@ const program = {
         });
       });
     }
-    for (const path of process.argv.slice(2)) await start(path === "own" ? process.argv[1] : path);
+    for (const path of process.argv.slice(2)) {
+      await start(path === "own" ? process.argv[1] : path === "source" ? __filename : path);
+    }
   `,
   "held.ts": `
     process.send!({ held: process.argv.slice(2) }, () => process.disconnect());
@@ -85,6 +87,43 @@ describe.concurrent.each(unsupported ? [[]] : [[], ["--aot"]])("fork() in an exe
         expect.stringMatching(/ ends with 3$/),
       ]);
       if (onDisk.length) expect(stderr).toContain("missing.js");
+      expect(exitCode).toBe(0);
+    },
+    TIMEOUT,
+  );
+
+  // The file of the source still lies where the build found it.
+  test(
+    "starts the program again for the __filename of the build",
+    async () => {
+      const { lines, stderr, exitCode } = await run({}, ["source"]);
+      expect(lines).toEqual([
+        // Without --aot the program gets the path as its first argument.
+        expect.stringMatching(flags.length > 0 ? /again: one two$/ : /again: .*main\.ts one two$/),
+        expect.stringMatching(/ ends with 3$/),
+      ]);
+      expect(stderr).toBe("");
+      expect(exitCode).toBe(0);
+    },
+    TIMEOUT,
+  );
+
+  test.skipIf(flags.length > 0)(
+    "a script that the executable runs as bun starts another script with an environment of its own",
+    async () => {
+      const files = {
+        "disk.js": `process.send({ disk: process.argv.slice(2) }, () => process.disconnect());`,
+        "above.js": `
+          const { fork } = require("node:child_process");
+          const { BUN_BE_BUN, ...env } = process.env;
+          fork("./disk.js", ["three"], { env }).on("message", message =>
+            process.send(message, () => process.disconnect()),
+          );
+        `,
+      };
+      const { lines, stderr, exitCode } = await run(files, ["./above.js"]);
+      expect(lines).toEqual([`./above.js says {"disk":["three"]}`, `./above.js ends with 0`]);
+      expect(stderr).toBe("");
       expect(exitCode).toBe(0);
     },
     TIMEOUT,

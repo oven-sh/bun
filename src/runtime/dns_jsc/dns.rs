@@ -803,6 +803,7 @@ impl Resolver {
     ) -> bun_jsc::virtual_machine::SweepResult {
         use bun_jsc::virtual_machine::SweepResult;
         let client = self.client.take();
+        self.realm_servers.set(None);
         let result = if client.is_some() {
             SweepResult::Stopped
         } else {
@@ -2624,6 +2625,7 @@ impl Resolver {
 
     /// The `node:dns` of a new global starts from the default order.
     pub(crate) fn reset_for_test_isolation(vm: &VirtualMachine) {
+        *vm.realm_state().dns_servers.lock() = None;
         if !vm.test_isolation_state.shares_global.get() {
             internal::set_connect_order(Self::runtime_default_result_order());
         }

@@ -1054,6 +1054,9 @@ pub(crate) fn serve(cx: &mut JsScope<'_>, options: JsLocal<'_>) -> JsResult<JSVa
             let Some((server, route_list_object)) = <$ServerType>::listen(server) else {
                 return Ok(JSValue::ZERO);
             };
+            if bun_core::js_threads::enabled() {
+                server.share_location();
+            }
             let server = crate::generated_bindgen::server::$js::wrap(server, global_object);
             let server_ref: &$ServerType = &server;
             let obj = server.to_js();
@@ -1318,12 +1321,28 @@ fn create_s3_default_client(global_this: &JSGlobalObject) -> JsResult<JSValue> {
 }
 
 fn get_valkey_default_client(global_this: &JSGlobalObject, _: &JSObject) -> JSValue {
-    use crate::valkey_jsc::JSValkeyClient;
-
     if bun_removable_features::is_removed(bun_removable_features::Feature::Valkey) {
         let constructor = crate::valkey_jsc::js_valkey::js::get_constructor(global_this);
         return crate::removed_feature::stand_in_for_removed_instance(global_this, constructor);
     }
+
+    let client = create_valkey_default_client(global_this);
+    if bun_core::js_threads::enabled() && !client.is_empty() {
+        // SAFETY: it is an object, and the function makes more of its class.
+        unsafe { Bun__Bindgen__didCreateDefaultRedisClient(client, create_valkey_default_client) };
+    }
+    client
+}
+
+unsafe extern "C" {
+    fn Bun__Bindgen__didCreateDefaultRedisClient(
+        client: JSValue,
+        create_stand_in: extern "C" fn(&JSGlobalObject) -> JSValue,
+    );
+}
+
+extern "C" fn create_valkey_default_client(global_this: &JSGlobalObject) -> JSValue {
+    use crate::valkey_jsc::JSValkeyClient;
 
     // `Bun.redis` is the realm's: not owned (and closed at dispose()) by whichever
     // Bun.ModuleGraph reads the property first.
@@ -1640,7 +1659,7 @@ pub(crate) mod JSZlib {
 
         let mut out = OutputScratch::for_decoder(compressed);
         let max_output = ArrayBuffer::MAX_SIZE;
-        let status = bun_core::js_threads::blocking_on([compressed], |[compressed]| {
+        let status = bun_jsc::js_threads::blocking_on([compressed], |[compressed]| {
             inflate::reserve_for(compressed, is_gzip, &mut out.0, max_output)
                 .and_then(|()| Inflater::from_zlib_window_bits(window_bits))
                 .and_then(|mut inflater| {
@@ -1689,7 +1708,7 @@ pub(crate) mod JSZlib {
                         memory_level: options.mem_level as u8,
                         ..Default::default()
                     };
-                    bun_core::js_threads::blocking_on([data], |[data]| {
+                    bun_jsc::js_threads::blocking_on([data], |[data]| {
                         deflate::compress(data, &mut out.0, container, options)
                     })
                 };
@@ -1703,7 +1722,7 @@ pub(crate) mod JSZlib {
                         Level::MAX,
                     )));
                 };
-                match bun_core::js_threads::blocking_on([data], |[data]| {
+                match bun_jsc::js_threads::blocking_on([data], |[data]| {
                     compress_to_vec(data, container, level)
                 }) {
                     Ok(list) => heap.create_uint8_array_from_box(list.into_boxed_slice()),
@@ -1823,7 +1842,7 @@ pub(crate) mod JSZstd {
     ) -> bindgen::Result<'a, JsLocal<'a, BufferSource>> {
         let level = level_of(heap, options)?;
         let mut out = OutputScratch::for_encoder();
-        bun_core::js_threads::blocking_on([data], |[data]| {
+        bun_jsc::js_threads::blocking_on([data], |[data]| {
             SpareCodecMemory::with(|it| compress_to(&mut it.zstd_encoder, &mut out.0, data, level))
         })
         .map_err(|failure| failure.into_error(heap))?;
@@ -1837,7 +1856,7 @@ pub(crate) mod JSZstd {
         heap: &JsHeap<'a>,
         data: &[u8],
     ) -> bindgen::Result<'a, JsLocal<'a, BufferSource>> {
-        let output = bun_core::js_threads::blocking_on([data], |[data]| {
+        let output = bun_jsc::js_threads::blocking_on([data], |[data]| {
             SpareCodecMemory::with(|it| decompress_to_box(&mut it.zstd_decoder, data))
         })
         .map_err(|failure| failure.into_error(heap))?;

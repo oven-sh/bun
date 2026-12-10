@@ -1071,6 +1071,10 @@ impl JSValkeyClient {
                         error
                     }
                 };
+                // If it is `Bun.redis`, the next `Thread` of this native thread uses it too.
+                if self.vm.is_ending_js_thread.get() && !object.has_handler() {
+                    (self.client).with_mut(|client| *client = Client::new(client.config().clone()));
+                }
                 self.reject_all(pending, error)?;
                 self.on_closed(object, error)
             }

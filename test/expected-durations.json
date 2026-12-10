@@ -51897,6 +51897,10 @@
     "default": 1700,
     "asan": 6800
   },
+  "aot/subclasses-whose-arguments-construct-other-builtins.test.ts": {
+    "default": 3200,
+    "asan": 12800
+  },
   "aot/sums-of-numbers.test.ts": {
     "default": 1900,
     "asan": 7600

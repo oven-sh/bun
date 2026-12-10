@@ -52,12 +52,9 @@ private:
 };
 
 // Pre-hashed and never atomized in place, so any number of threads may hold
-// the result and use it as a property key. Copies only what belongsToItsThread().
+// the result and use it as a property key. Copies only atoms, symbols and substrings.
 Ref<WTF::StringImpl> makeThreadShareable(WTF::StringImpl&);
-bool belongsToItsThread(const WTF::StringImpl&);
 // Latin-1, or UTF-16 at any alignment. Null if there is no memory.
 RefPtr<WTF::StringImpl> tryCopyCharacters(std::span<const uint8_t>, bool is8Bit);
-// For one that has to be freed on its own thread. From then on, that is assumed of all external strings.
-void didCreateThreadBoundExternalString();
 
 }

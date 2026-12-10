@@ -37,9 +37,6 @@ extern "C" void Bun__crashHandler(const char* message, size_t message_len);
 
 namespace Zig {
 class NapiRef;
-
-// Whether an addon owns them. The untransferable mark is on an object, and `ArrayBuffer.prototype.transfer()` moves them to another.
-bool areNapiExternalBytes(const void*);
 }
 
 // What the value constructors/accessors Node gates with CHECK_ENV only run under (NAPI_PREAMBLE_NO_PENDING_CHECK

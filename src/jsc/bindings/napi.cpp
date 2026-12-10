@@ -1,7 +1,6 @@
 #include "BunProcess.h"
 #include "headers.h"
 #include "BunClientData.h"
-#include "BunString.h"
 #include "node_api.h"
 #include "root.h"
 #include "JavaScriptCore/ConstructData.h"
@@ -22,7 +21,6 @@
 #include <JavaScriptCore/VMTrapsInlines.h>
 #include <JavaScriptCore/JSObjectInlines.h>
 #include <JavaScriptCore/JSCellInlines.h>
-#include <wtf/HashCountedSet.h>
 #include <wtf/text/ExternalStringImpl.h>
 #include <wtf/text/StringCommon.h>
 #include <wtf/text/StringImpl.h>
@@ -1470,14 +1468,9 @@ static napi_status createExternalString(napi_env env, Char* str, size_t length, 
         NAPI_RETURN_SUCCESS(env);
     }
 
-    Bun::didCreateThreadBoundExternalString();
-    Ref<WTF::ExternalStringImpl> impl = WTF::ExternalStringImpl::create({ reinterpret_cast<const ExternalChar*>(str), static_cast<unsigned int>(length) }, finalize_hint, [finalize_callback, env = Ref { *env }](void* hint, void* str, unsigned) {
+    Ref<WTF::ExternalStringImpl> impl = WTF::ExternalStringImpl::create({ reinterpret_cast<const ExternalChar*>(str), static_cast<unsigned int>(length) }, finalize_hint, [finalize_callback, env](void* hint, void* str, unsigned) {
         NAPI_LOG("external string finalizer");
-        // A cache of the engine can have the last reference, and lets go of it where JavaScript must not run.
-        if (Bun__VmHandle__scriptAllowed(env->vmHandle()) && !env->inGC())
-            Bun__napi_enqueue_finalizer(env.ptr(), finalize_callback, str, hint);
-        else
-            env->doFinalizer(finalize_callback, str, hint);
+        env->doFinalizer(finalize_callback, str, hint);
     });
 
     JSString* out = JSC::jsString(JSC::getVM(globalObject), WTF::String(WTF::move(impl)));
@@ -2346,22 +2339,6 @@ extern "C" napi_status napi_create_buffer_copy(napi_env env, size_t length,
     return napi_set_last_error(env, napi_ok);
 }
 
-static Lock externalBytesLock;
-static WTF::Atomic<bool> hasHadExternalBytes;
-static HashCountedSet<const void*>& externalBytes() WTF_REQUIRES_LOCK(externalBytesLock)
-{
-    static NeverDestroyed<HashCountedSet<const void*>> all;
-    return all;
-}
-
-bool areNapiExternalBytes(const void* bytes)
-{
-    if (!hasHadExternalBytes.loadRelaxed()) [[likely]]
-        return false;
-    Locker locker { externalBytesLock };
-    return externalBytes().contains(bytes);
-}
-
 // SharedTask subclass with an armed flag so that the destructor can be
 // armed only after the wrapping JS object (JSUint8Array / JSArrayBuffer)
 // is successfully created. If creation throws, the destructor runs
@@ -2383,13 +2360,7 @@ public:
     // The contents died (GC, or the heap going away).
     void run(void* data) override
     {
-        if (!m_armed)
-            return;
-        if (data) {
-            Locker locker { externalBytesLock };
-            externalBytes().remove(data);
-        }
-        if (m_finalized)
+        if (!m_armed || m_finalized)
             return;
         m_finalized = true;
         if (m_bound) {
@@ -2403,11 +2374,6 @@ public:
     void arm(void* data)
     {
         m_armed = true;
-        if (data) {
-            Locker locker { externalBytesLock };
-            externalBytes().add(data);
-            hasHadExternalBytes.storeRelaxed(true);
-        }
         if (m_cb)
             m_bound = &m_env->addFinalizer(finalizeAtEnvCleanup, this, data);
     }

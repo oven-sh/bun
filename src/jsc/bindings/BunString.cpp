@@ -363,14 +363,7 @@ RefPtr<WTF::StringImpl> tryCopyCharacters(std::span<const uint8_t> bytes, bool i
     return is8Bit ? tryCopyCharacters<Latin1Character>(bytes) : tryCopyCharacters<char16_t>(bytes);
 }
 
-static std::atomic<bool> hasThreadBoundExternalStrings;
-
-void didCreateThreadBoundExternalString() { hasThreadBoundExternalStrings.store(true, std::memory_order_relaxed); }
-
-bool belongsToItsThread(const WTF::StringImpl& impl)
-{
-    return impl.isAtom() || impl.isSymbol() || impl.isSubString() || (impl.isExternal() && !impl.isStatic() && hasThreadBoundExternalStrings.load(std::memory_order_relaxed));
-}
+static bool belongsToItsThread(const WTF::StringImpl& impl) { return impl.isAtom() || impl.isSymbol() || impl.isSubString(); }
 
 Ref<WTF::StringImpl> makeThreadShareable(WTF::StringImpl& impl)
 {
@@ -978,9 +971,12 @@ extern "C" bool WTFStringImpl__belongsToItsThread(const WTF::StringImpl& string)
 
 extern "C" WTF::StringImpl* WTFStringImpl__tryShare(WTF::StringImpl& string)
 {
-    if (!Bun::belongsToItsThread(string))
+    // A shorter one is likely to become a name, which what is shared cannot do in place.
+    constexpr size_t minBytesToShare = 256;
+    auto bytes = string.is8Bit() ? asBytes(string.span8()) : asBytes(string.span16());
+    if (bytes.size() >= minBytesToShare && !Bun::belongsToItsThread(string))
         return &Bun::makeThreadShareable(string).leakRef();
-    RefPtr copy = Bun::tryCopyCharacters(string.is8Bit() ? asBytes(string.span8()) : asBytes(string.span16()), string.is8Bit());
+    RefPtr copy = Bun::tryCopyCharacters(bytes, string.is8Bit());
     return copy ? &Bun::makeThreadShareable(*copy).leakRef() : nullptr;
 }
 

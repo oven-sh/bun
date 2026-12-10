@@ -4,7 +4,6 @@
 #include "MimallocWTFMalloc.h"
 #include "ZigGlobalObject.h"
 #include "headers-handwritten.h"
-#include "napi.h"
 #include <JavaScriptCore/GenericTypedArrayViewInlines.h>
 #include <JavaScriptCore/JSCInlines.h>
 #include <JavaScriptCore/JSDataView.h>
@@ -86,17 +85,8 @@ extern "C" ArrayBufferContents* JSC__JSArrayBuffer__tryTransferContents(JSArrayB
     ArrayBuffer& source = *buffer->impl();
     if (source.isShared())
         return nullptr;
-    if (source.isResizableNonShared() || !Zig::areNapiExternalBytes(source.data())) [[likely]] {
-        ArrayBufferContents contents;
-        return source.transferTo(globalObject->vm(), contents) ? new ArrayBufferContents(WTF::move(contents)) : nullptr;
-    }
-    auto copy = ArrayBufferContents::fromSpan(source.span());
-    if (!copy)
-        return nullptr;
-    // The finalizer of the addon can run JavaScript, so it is left to the collector.
-    if (ArrayBufferContents original; source.isDetachable() && source.transferTo(globalObject->vm(), original))
-        wrap(globalObject, ArrayBuffer::create(WTF::move(original)));
-    return new ArrayBufferContents(WTF::move(*copy));
+    ArrayBufferContents contents;
+    return source.transferTo(globalObject->vm(), contents) ? new ArrayBufferContents(WTF::move(contents)) : nullptr;
 }
 
 static Ref<ArrayBuffer> adopt(ArrayBufferContents* contents) { return ArrayBuffer::create(WTF::move(*std::unique_ptr<ArrayBufferContents>(contents))); }
@@ -108,8 +98,7 @@ extern "C" EncodedJSValue JSC__JSArrayBuffer__tryAdopt(JSGlobalObject* globalObj
 // It takes over `bytes`, which are from the default allocator.
 extern "C" EncodedJSValue JSC__JSArrayBuffer__adoptAsShared(Zig::GlobalObject* globalObject, const FfiSlice<uint8_t>& bytes, bool asNodeBuffer)
 {
-    static NeverDestroyed<Ref<SharedTask<void(void*)>>> destructor = createSharedTask<void(void*)>([](void* data) { defaultAllocatorFree(data); });
-    auto buffer = ArrayBuffer::createFromBytes(bytes.span(), destructor->copyRef());
+    auto buffer = ArrayBuffer::createFromBytes(bytes.span(), createSharedTask<void(void*)>([](void* data) { defaultAllocatorFree(data); }));
     buffer->makeShared();
     if (asNodeBuffer)
         return JSValue::encode(JSUint8Array::create(globalObject, globalObject->JSBufferSubclassStructure(), WTF::move(buffer), 0, bytes.len));

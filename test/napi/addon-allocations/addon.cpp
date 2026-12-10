@@ -582,7 +582,6 @@ struct Loan {
     size_t size;
     unsigned seed;
     void (*release)(void*);
-    std::thread::id lender;
 };
 
 Loan* lend(const char* kind, void* block, size_t size, void (*release)(void*))
@@ -590,7 +589,7 @@ Loan* lend(const char* kind, void* block, size_t size, void (*release)(void*))
     unsigned seed = nextSeed++;
     fill(block, size, seed);
     lentBlocks++;
-    return new Loan { kind, block, size, seed, release, std::this_thread::get_id() };
+    return new Loan { kind, block, size, seed, release };
 }
 
 void takeBack(napi_env, void* data, void* hint)
@@ -598,8 +597,6 @@ void takeBack(napi_env, void* data, void* hint)
     auto* loan = static_cast<Loan*>(hint);
     if (data != loan->block)
         writeLine(2, "the finalizer got another pointer than was lent for ", loan->kind);
-    if (loan->lender != std::this_thread::get_id())
-        writeLine(2, "the finalizer ran on another thread for ", loan->kind);
     if (!holds(loan->block, loan->size, loan->seed))
         reportDamage("a finalizer", loan->kind);
     loan->release(loan->block);

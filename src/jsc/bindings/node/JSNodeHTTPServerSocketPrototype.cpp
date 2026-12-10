@@ -1,6 +1,7 @@
 #include "JSNodeHTTPServerSocketPrototype.h"
 #include "JSNodeHTTPServerSocket.h"
 #include "AsyncContextFrame.h"
+#include "Bindgen/OwningThread.h"
 #include "ZigGlobalObject.h"
 #include "helpers.h"
 #include <JavaScriptCore/GetterSetter.h>
@@ -22,6 +23,14 @@ static JSValue storedCallback(JSObject* stored)
     if (auto* wrapper = dynamicDowncast<AsyncContextFrame>(stored))
         return wrapper->callback.get();
     return stored;
+}
+
+static ALWAYS_INLINE bool throwIfSocketOfAnotherThread(JSGlobalObject* globalObject, JSValue thisValue)
+{
+    if (!threadsEnabled() || !thisValue.inherits<JSNodeHTTPServerSocket>() || !Bindgen::belongsToAnotherThread(thisValue.asCell())) [[likely]]
+        return false;
+    Bindgen::throwBelongsToAnotherThread(globalObject, thisValue.asCell());
+    return true;
 }
 
 // Declare custom getters/setters and host functions
@@ -88,6 +97,8 @@ void JSNodeHTTPServerSocketPrototype::finishCreation(JSC::VM& vm)
 // Implementation of host functions
 JSC_DEFINE_HOST_FUNCTION(jsFunctionNodeHTTPServerSocketClose, (JSC::JSGlobalObject * globalObject, JSC::CallFrame* callFrame))
 {
+    if (throwIfSocketOfAnotherThread(globalObject, callFrame->thisValue())) [[unlikely]]
+        return {};
     auto* thisObject = dynamicDowncast<JSNodeHTTPServerSocket>(callFrame->thisValue());
     if (!thisObject) [[unlikely]] {
         return JSValue::encode(JSC::jsUndefined());
@@ -102,12 +113,16 @@ JSC_DEFINE_HOST_FUNCTION(jsFunctionNodeHTTPServerSocketClose, (JSC::JSGlobalObje
 
 JSC_DEFINE_HOST_FUNCTION(jsFunctionNodeHTTPServerSocketLeaveHttp, (JSC::JSGlobalObject * globalObject, JSC::CallFrame* callFrame))
 {
+    if (throwIfSocketOfAnotherThread(globalObject, callFrame->thisValue())) [[unlikely]]
+        return {};
     auto* thisObject = dynamicDowncast<JSNodeHTTPServerSocket>(callFrame->thisValue());
     return JSValue::encode(JSC::jsBoolean(thisObject && thisObject->leaveHttp(callFrame->argument(0).isTrue())));
 }
 
 JSC_DEFINE_HOST_FUNCTION(jsFunctionNodeHTTPServerSocketLeaveHttpAfterBody, (JSC::JSGlobalObject * globalObject, JSC::CallFrame* callFrame))
 {
+    if (throwIfSocketOfAnotherThread(globalObject, callFrame->thisValue())) [[unlikely]]
+        return {};
     if (auto* thisObject = dynamicDowncast<JSNodeHTTPServerSocket>(callFrame->thisValue())) [[likely]] {
         thisObject->leaveHttpAfterBody();
     }
@@ -116,6 +131,8 @@ JSC_DEFINE_HOST_FUNCTION(jsFunctionNodeHTTPServerSocketLeaveHttpAfterBody, (JSC:
 
 JSC_DEFINE_HOST_FUNCTION(jsFunctionNodeHTTPServerSocketSetRawReads, (JSC::JSGlobalObject * globalObject, JSC::CallFrame* callFrame))
 {
+    if (throwIfSocketOfAnotherThread(globalObject, callFrame->thisValue())) [[unlikely]]
+        return {};
     if (auto* thisObject = dynamicDowncast<JSNodeHTTPServerSocket>(callFrame->thisValue())) [[likely]] {
         thisObject->setRawReads(callFrame->argument(0).isTrue());
     }
@@ -124,6 +141,8 @@ JSC_DEFINE_HOST_FUNCTION(jsFunctionNodeHTTPServerSocketSetRawReads, (JSC::JSGlob
 
 JSC_DEFINE_HOST_FUNCTION(jsFunctionNodeHTTPServerSocketIsRequestTimedOut, (JSC::JSGlobalObject * globalObject, JSC::CallFrame* callFrame))
 {
+    if (throwIfSocketOfAnotherThread(globalObject, callFrame->thisValue())) [[unlikely]]
+        return {};
     auto& vm = globalObject->vm();
     auto scope = DECLARE_THROW_SCOPE(vm);
 
@@ -154,6 +173,8 @@ JSC_DEFINE_HOST_FUNCTION(jsFunctionNodeHTTPServerSocketIsRequestTimedOut, (JSC::
 // emitted 'close' on the socket - Node frees the parser there).
 JSC_DEFINE_HOST_FUNCTION(jsFunctionNodeHTTPServerSocketStopParsing, (JSC::JSGlobalObject * globalObject, JSC::CallFrame* callFrame))
 {
+    if (throwIfSocketOfAnotherThread(globalObject, callFrame->thisValue())) [[unlikely]]
+        return {};
     auto* thisObject = dynamicDowncast<JSNodeHTTPServerSocket>(callFrame->thisValue());
     if (thisObject) [[likely]] {
         thisObject->stopHTTPParsing();
@@ -163,6 +184,8 @@ JSC_DEFINE_HOST_FUNCTION(jsFunctionNodeHTTPServerSocketStopParsing, (JSC::JSGlob
 
 JSC_DEFINE_HOST_FUNCTION(jsFunctionNodeHTTPServerSocketDetachParser, (JSC::JSGlobalObject * globalObject, JSC::CallFrame* callFrame))
 {
+    if (throwIfSocketOfAnotherThread(globalObject, callFrame->thisValue())) [[unlikely]]
+        return {};
     if (auto* thisObject = dynamicDowncast<JSNodeHTTPServerSocket>(callFrame->thisValue())) [[likely]] {
         thisObject->detachParser(callFrame->argument(0).isTrue());
     }
@@ -171,6 +194,8 @@ JSC_DEFINE_HOST_FUNCTION(jsFunctionNodeHTTPServerSocketDetachParser, (JSC::JSGlo
 
 JSC_DEFINE_HOST_FUNCTION(jsFunctionNodeHTTPServerSocketDetachParserAfterRead, (JSC::JSGlobalObject * globalObject, JSC::CallFrame* callFrame))
 {
+    if (throwIfSocketOfAnotherThread(globalObject, callFrame->thisValue())) [[unlikely]]
+        return {};
     if (auto* thisObject = dynamicDowncast<JSNodeHTTPServerSocket>(callFrame->thisValue())) [[likely]] {
         thisObject->detachParserAfterRead();
     }
@@ -194,6 +219,8 @@ JSC_DEFINE_HOST_FUNCTION(jsFunctionNodeHTTPServerSocketCopyAccessors, (JSC::JSGl
     };
     std::array<Accessor, 3> accessors;
     size_t count = 0;
+    JSC::CellLocker toLocker { to };
+    JSC::SharedCellLocker fromLocker { from };
     from->structure()->forEachProperty(vm, [&](const JSC::PropertyTableEntry& entry) {
         if (entry.attributes() & JSC::PropertyAttribute::Accessor) {
             accessors[count++] = { JSC::Identifier::fromUid(vm, entry.key()), uncheckedDowncast<JSC::GetterSetter>(from->getDirect(entry.offset())), entry.attributes() };
@@ -219,12 +246,16 @@ JSC_DEFINE_HOST_FUNCTION(jsFunctionNodeHTTPServerSocketCopyAccessors, (JSC::JSGl
 
 JSC_DEFINE_HOST_FUNCTION(jsFunctionNodeHTTPServerSocketFinishParsing, (JSC::JSGlobalObject * globalObject, JSC::CallFrame* callFrame))
 {
+    if (throwIfSocketOfAnotherThread(globalObject, callFrame->thisValue())) [[unlikely]]
+        return {};
     auto* thisObject = dynamicDowncast<JSNodeHTTPServerSocket>(callFrame->thisValue());
     return JSValue::encode(JSC::jsBoolean(thisObject && thisObject->finishParsing()));
 }
 
 JSC_DEFINE_HOST_FUNCTION(jsFunctionNodeHTTPServerSocketCloseIfIdle, (JSC::JSGlobalObject * globalObject, JSC::CallFrame* callFrame))
 {
+    if (throwIfSocketOfAnotherThread(globalObject, callFrame->thisValue())) [[unlikely]]
+        return {};
     auto* thisObject = dynamicDowncast<JSNodeHTTPServerSocket>(callFrame->thisValue());
     return JSValue::encode(JSC::jsBoolean(thisObject && thisObject->closeIfIdle()));
 }
@@ -232,6 +263,8 @@ JSC_DEFINE_HOST_FUNCTION(jsFunctionNodeHTTPServerSocketCloseIfIdle, (JSC::JSGlob
 // The error of the read that closed the connection (`read ECONNRESET` for a peer RST), or undefined.
 JSC_DEFINE_CUSTOM_GETTER(jsNodeHttpServerSocketGetterCloseError, (JSC::JSGlobalObject * globalObject, JSC::EncodedJSValue thisValue, JSC::PropertyName))
 {
+    if (throwIfSocketOfAnotherThread(globalObject, JSC::JSValue::decode(thisValue))) [[unlikely]]
+        return {};
     auto* thisObject = dynamicDowncast<JSNodeHTTPServerSocket>(JSC::JSValue::decode(thisValue));
     if (!thisObject || !thisObject->closeReadError) {
         return JSValue::encode(JSC::jsUndefined());
@@ -241,6 +274,8 @@ JSC_DEFINE_CUSTOM_GETTER(jsNodeHttpServerSocketGetterCloseError, (JSC::JSGlobalO
 
 JSC_DEFINE_CUSTOM_GETTER(jsNodeHttpServerSocketGetterPeerEnded, (JSC::JSGlobalObject * globalObject, JSC::EncodedJSValue thisValue, JSC::PropertyName))
 {
+    if (throwIfSocketOfAnotherThread(globalObject, JSC::JSValue::decode(thisValue))) [[unlikely]]
+        return {};
     auto* thisObject = dynamicDowncast<JSNodeHTTPServerSocket>(JSC::JSValue::decode(thisValue));
     if (!thisObject) [[unlikely]] {
         return JSValue::encode(JSC::jsUndefined());
@@ -251,6 +286,8 @@ JSC_DEFINE_CUSTOM_GETTER(jsNodeHttpServerSocketGetterPeerEnded, (JSC::JSGlobalOb
 // The FIN of socket.end() has left. It waits for bytes that are still queued.
 JSC_DEFINE_CUSTOM_GETTER(jsNodeHttpServerSocketGetterFinSent, (JSC::JSGlobalObject * globalObject, JSC::EncodedJSValue thisValue, JSC::PropertyName))
 {
+    if (throwIfSocketOfAnotherThread(globalObject, JSC::JSValue::decode(thisValue))) [[unlikely]]
+        return {};
     auto* thisObject = dynamicDowncast<JSNodeHTTPServerSocket>(JSC::JSValue::decode(thisValue));
     if (!thisObject) [[unlikely]] {
         return JSValue::encode(JSC::jsUndefined());
@@ -260,6 +297,8 @@ JSC_DEFINE_CUSTOM_GETTER(jsNodeHttpServerSocketGetterFinSent, (JSC::JSGlobalObje
 
 JSC_DEFINE_CUSTOM_GETTER(jsNodeHttpServerSocketGetterMayCloseLate, (JSC::JSGlobalObject * globalObject, JSC::EncodedJSValue thisValue, JSC::PropertyName))
 {
+    if (throwIfSocketOfAnotherThread(globalObject, JSC::JSValue::decode(thisValue))) [[unlikely]]
+        return {};
     auto* thisObject = dynamicDowncast<JSNodeHTTPServerSocket>(JSC::JSValue::decode(thisValue));
     if (!thisObject) [[unlikely]] {
         return JSValue::encode(JSC::jsUndefined());
@@ -269,6 +308,8 @@ JSC_DEFINE_CUSTOM_GETTER(jsNodeHttpServerSocketGetterMayCloseLate, (JSC::JSGloba
 
 JSC_DEFINE_CUSTOM_GETTER(jsNodeHttpServerSocketGetterDuplex, (JSC::JSGlobalObject * globalObject, JSC::EncodedJSValue thisValue, JSC::PropertyName))
 {
+    if (throwIfSocketOfAnotherThread(globalObject, JSC::JSValue::decode(thisValue))) [[unlikely]]
+        return {};
     auto* thisObject = dynamicDowncast<JSNodeHTTPServerSocket>(JSC::JSValue::decode(thisValue));
     if (!thisObject) [[unlikely]] {
         return JSValue::encode(JSC::jsUndefined());
@@ -281,6 +322,8 @@ JSC_DEFINE_CUSTOM_GETTER(jsNodeHttpServerSocketGetterDuplex, (JSC::JSGlobalObjec
 
 JSC_DEFINE_CUSTOM_SETTER(jsNodeHttpServerSocketSetterDuplex, (JSC::JSGlobalObject * globalObject, JSC::EncodedJSValue thisValue, JSC::EncodedJSValue encodedValue, JSC::PropertyName propertyName))
 {
+    if (throwIfSocketOfAnotherThread(globalObject, JSC::JSValue::decode(thisValue))) [[unlikely]]
+        return {};
     auto& vm = globalObject->vm();
     auto* thisObject = dynamicDowncast<JSNodeHTTPServerSocket>(JSC::JSValue::decode(thisValue));
     if (!thisObject) [[unlikely]] {
@@ -298,6 +341,8 @@ JSC_DEFINE_CUSTOM_SETTER(jsNodeHttpServerSocketSetterDuplex, (JSC::JSGlobalObjec
 
 JSC_DEFINE_CUSTOM_GETTER(jsNodeHttpServerSocketGetterOnClose, (JSC::JSGlobalObject * globalObject, JSC::EncodedJSValue thisValue, JSC::PropertyName))
 {
+    if (throwIfSocketOfAnotherThread(globalObject, JSC::JSValue::decode(thisValue))) [[unlikely]]
+        return {};
     auto* thisObject = dynamicDowncast<JSNodeHTTPServerSocket>(JSC::JSValue::decode(thisValue));
     if (!thisObject) [[unlikely]] {
         return JSValue::encode(JSC::jsUndefined());
@@ -312,6 +357,8 @@ JSC_DEFINE_CUSTOM_GETTER(jsNodeHttpServerSocketGetterOnClose, (JSC::JSGlobalObje
 
 JSC_DEFINE_CUSTOM_SETTER(jsNodeHttpServerSocketSetterOnClose, (JSC::JSGlobalObject * globalObject, JSC::EncodedJSValue thisValue, JSC::EncodedJSValue encodedValue, JSC::PropertyName propertyName))
 {
+    if (throwIfSocketOfAnotherThread(globalObject, JSC::JSValue::decode(thisValue))) [[unlikely]]
+        return {};
     auto& vm = globalObject->vm();
     auto scope = DECLARE_THROW_SCOPE(vm);
 
@@ -336,6 +383,8 @@ JSC_DEFINE_CUSTOM_SETTER(jsNodeHttpServerSocketSetterOnClose, (JSC::JSGlobalObje
 
 JSC_DEFINE_CUSTOM_GETTER(jsNodeHttpServerSocketGetterClosed, (JSC::JSGlobalObject * globalObject, JSC::EncodedJSValue thisValue, JSC::PropertyName propertyName))
 {
+    if (throwIfSocketOfAnotherThread(globalObject, JSC::JSValue::decode(thisValue))) [[unlikely]]
+        return {};
     auto* thisObject = dynamicDowncast<JSNodeHTTPServerSocket>(JSC::JSValue::decode(thisValue));
     if (!thisObject) [[unlikely]] {
         return JSValue::encode(JSC::jsUndefined());
@@ -345,6 +394,8 @@ JSC_DEFINE_CUSTOM_GETTER(jsNodeHttpServerSocketGetterClosed, (JSC::JSGlobalObjec
 
 JSC_DEFINE_CUSTOM_GETTER(jsNodeHttpServerSocketGetterResponse, (JSC::JSGlobalObject * globalObject, JSC::EncodedJSValue thisValue, JSC::PropertyName propertyName))
 {
+    if (throwIfSocketOfAnotherThread(globalObject, JSC::JSValue::decode(thisValue))) [[unlikely]]
+        return {};
     auto* thisObject = dynamicDowncast<JSNodeHTTPServerSocket>(JSC::JSValue::decode(thisValue));
     if (!thisObject) [[unlikely]] {
         return JSValue::encode(JSC::jsUndefined());

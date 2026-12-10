@@ -210,6 +210,7 @@ JSC_DEFINE_CUSTOM_GETTER(jsCookieMapPrototypeGetter_size, (JSGlobalObject * lexi
     auto* thisObject = dynamicDowncast<JSCookieMap>(JSValue::decode(thisValue));
     if (!thisObject) [[unlikely]]
         return throwVMTypeError(lexicalGlobalObject, throwScope);
+    Bun::NativeLocker locker { thisObject->wrapped() };
     return JSValue::encode(jsNumber(thisObject->wrapped().size()));
 }
 
@@ -449,6 +450,7 @@ static inline JSC::EncodedJSValue jsCookieMapPrototypeFunction_toJSONBody(JSC::J
 
 JSC::JSValue getInternalProperties(JSC::VM& vm, JSC::JSGlobalObject* lexicalGlobalObject, JSCookieMap* castedThis)
 {
+    Bun::NativeLocker locker { castedThis->wrapped() };
     return castedThis->wrapped().toJSON(lexicalGlobalObject);
 }
 
@@ -558,6 +560,7 @@ size_t JSCookieMap::estimatedSize(JSC::JSCell* cell, JSC::VM& vm)
 {
     auto* thisObject = uncheckedDowncast<JSCookieMap>(cell);
     auto& wrapped = thisObject->wrapped();
+    Bun::NativeLocker locker { wrapped };
     return Base::estimatedSize(cell, vm) + wrapped.memoryCost();
 }
 

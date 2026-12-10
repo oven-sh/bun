@@ -152,7 +152,10 @@ fn find_writer(function: BuiltinId) -> Option<Writer> {
         | BuiltinId::BunTestViSpyOn
         | BuiltinId::BunTestVitestSpyOn
         | BuiltinId::BunTestVitestViSpyOn => Writer::Spy,
-        BuiltinId::ObjectDefineProperty
+        BuiltinId::AtomicsCompareExchange
+        | BuiltinId::AtomicsExchange
+        | BuiltinId::AtomicsStore
+        | BuiltinId::ObjectDefineProperty
         | BuiltinId::ReflectDefineProperty
         | BuiltinId::ReflectDeleteProperty
         | BuiltinId::ObjectGetOwnPropertyDescriptor

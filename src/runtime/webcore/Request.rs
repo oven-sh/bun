@@ -78,6 +78,8 @@ pub(crate) struct Request {
     ref_count: Cell<u32>,
     /// Bun.serve's RequestContext holds a weak reference, which can outlive the wrapper.
     pub(crate) weak_ptr_data: WeakPtrData,
+    /// Only script has it, and its body is no stream. `sharedWhile` in `docs/project/bindgen.mdx`.
+    pub(crate) is_shared: Cell<bool>,
     pub(crate) flags: Flags,
     // We must report a consistent value for this
     reported_estimated_size: Cell<usize>,
@@ -287,7 +289,7 @@ impl Request {
         // The header list has what the handler changed, so the request it was made from comes second.
         if let Some(headers) = self.headers.get() {
             if let Some(value) = headers.fast_get(HTTPHeaderName::ContentType) {
-                return Some(value.to_utf8());
+                return Some(value.into_utf8());
             }
         } else if let Some(req) = AnyRequestContext::get_request(&self.request_context) {
             if let Some(value) = req.header(b"content-type") {
@@ -358,6 +360,7 @@ impl Request {
             request_context: Cell::new(AnyRequestContext::NULL),
             ref_count: Cell::new(1),
             weak_ptr_data: WeakPtrData::EMPTY,
+            is_shared: Cell::new(false),
             reported_estimated_size: Cell::new(0),
         }
     }
@@ -382,6 +385,15 @@ impl Request {
     /// The wrapper takes over `self`.
     pub(crate) fn to_js(self: RefPtr<Self>, global_object: &JSGlobalObject) -> JSValue {
         self.wrap(global_object).to_js()
+    }
+
+    /// For one that no server knows of.
+    fn for_script(self) -> RefPtr<Self> {
+        self.is_shared.set(
+            bun_jsc::js_threads::enabled()
+                && !matches!(self.get_body_value(), BodyValue::Locked(_)),
+        );
+        RefPtr::new(self)
     }
 
     /// As `to_js`, for code that goes on to use the struct.
@@ -616,7 +628,7 @@ impl Request {
         let global_object = cx.global();
         if let Some(headers_ref) = self.headers.get() {
             if let Some(referrer) = headers_ref.get(b"referrer", global_object) {
-                return referrer.to_js(global_object);
+                return referrer.to_encoded_slice().to_js(global_object);
             }
         }
 
@@ -867,6 +879,7 @@ impl Request {
             request_context: Cell::new(AnyRequestContext::NULL),
             ref_count: Cell::new(1),
             weak_ptr_data: WeakPtrData::EMPTY,
+            is_shared: Cell::new(false),
             reported_estimated_size: Cell::new(0),
         }
     }
@@ -1053,7 +1066,7 @@ impl Request {
         init: JsLocal<'a>,
     ) -> JsResult<JsWrapper<'a, Self>> {
         let request = Self::construct_into(&cx.js_thread(), input.to_js(), init.to_js())?;
-        let request = RefPtr::new(request);
+        let request = request.for_script();
         let this_value = structure.create(&cx.heap, request);
         this_value.set_js_ref_weak();
         Self::wrapped_by(this_value).check_body_stream_ref(cx.global());
@@ -1068,7 +1081,7 @@ impl Request {
         let cx = cx.js_thread();
         let global_this = cx.global();
         self.throw_if_body_unusable(global_this)?;
-        let js_wrapper = RefPtr::new(self.clone(&cx)?).to_js(global_this);
+        let js_wrapper = self.clone(&cx)?.for_script().to_js(global_this);
         self.sync_cloned_body_stream_caches(this_value.to_js(), js_wrapper, global_this);
         Ok(js_wrapper)
     }
@@ -1115,6 +1128,7 @@ impl Request {
             request_context: Cell::new(request_context),
             ref_count: Cell::new(1),
             weak_ptr_data: WeakPtrData::EMPTY,
+            is_shared: Cell::new(false),
             reported_estimated_size: Cell::new(0),
         }
     }

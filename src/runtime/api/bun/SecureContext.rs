@@ -44,6 +44,10 @@ pub(crate) struct SecureContext {
     pub(crate) shared: bool,
 }
 
+// SAFETY: only `"owner"` members use the cells, except that `intern` reads the digest of a `shared`
+// one, which does not change. Any thread can make an `SSL` from an `SSL_CTX`.
+unsafe impl Sync for SecureContext {}
+
 /// Exposed via `bun:internal-for-testing` so churn tests can assert
 /// `SSL_CTX_new` was called O(1) times, not O(connections).
 pub(crate) fn live_count() -> f64 {

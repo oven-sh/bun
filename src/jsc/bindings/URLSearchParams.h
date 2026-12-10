@@ -24,6 +24,7 @@
 
 #pragma once
 #include "root.h"
+#include "SharedNative.h"
 
 #include "ExceptionOr.h"
 #include <wtf/Vector.h>
@@ -33,15 +34,14 @@
 
 namespace WebCore {
 
-class DOMURL;
 class ScriptExecutionContext;
 
-class URLSearchParams : public RefCounted<URLSearchParams> {
+class URLSearchParams : public Bun::SharedNative<URLSearchParams> {
 public:
     ~URLSearchParams();
 
     static ExceptionOr<Ref<URLSearchParams>> create(std::variant<Vector<Vector<String>>, Vector<KeyValuePair<String, String>>, String>&&);
-    static ExceptionOr<Ref<URLSearchParams>> create(const String& string, DOMURL* associatedURL);
+    static ExceptionOr<Ref<URLSearchParams>> createFromSearch(const String&);
 
     // Use this instead of WTF::URLParser::parseURLEncodedForm, which aborts if a name, a value or the list of pairs is too big for a Vector.
     static ExceptionOr<Vector<KeyValuePair<String, String>>> parseURLEncodedForm(StringView);
@@ -53,7 +53,8 @@ public:
     bool has(const StringView name, const String& value = {}) const;
     ExceptionOr<void> set(const String& name, const String& value);
     String toString() const;
-    ExceptionOr<void> updateFromAssociatedURL();
+    ExceptionOr<void> updateFromAssociatedURL(const String& search);
+    bool takeDidChange() { return std::exchange(m_didChange, false); }
     void sort();
     size_t size() const { return m_pairs.size(); }
     size_t memoryCost() const;
@@ -62,6 +63,7 @@ public:
     public:
         explicit Iterator(URLSearchParams&);
         std::optional<KeyValuePair<String, String>> next();
+        const URLSearchParams& target() const { return m_target.get(); }
 
     private:
         Ref<URLSearchParams> m_target;
@@ -72,11 +74,11 @@ public:
 
 private:
     const Vector<KeyValuePair<String, String>>& pairs() const { return m_pairs; }
-    URLSearchParams(Vector<KeyValuePair<String, String>>&&, DOMURL*);
+    URLSearchParams(Vector<KeyValuePair<String, String>>&&);
     URLSearchParams(const Vector<KeyValuePair<String, String>>&);
     void updateURL();
 
-    WeakPtr<DOMURL> m_associatedURL;
+    bool m_didChange { false };
     Vector<KeyValuePair<String, String>> m_pairs;
     bool needsSorting { true };
 };

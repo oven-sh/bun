@@ -32,13 +32,19 @@ using JSGlobalObject = JSC::JSGlobalObject;
 
 using String = WTF::String;
 
+// The inspector's agents belong to the thread that made the realm.
+static bool reportsToInspector(JSGlobalObject* globalObject)
+{
+    return globalObject->inspectable() && !JSC::getVM(globalObject).isThreadVM();
+}
+
 void ConsoleObject::messageWithTypeAndLevel(MessageType type, MessageLevel level,
     JSC::JSGlobalObject* globalObject,
     Ref<ScriptArguments>&& arguments)
 {
     auto& vm = JSC::getVM(globalObject);
     auto scope = DECLARE_THROW_SCOPE(vm);
-    if (globalObject->inspectable()) {
+    if (reportsToInspector(globalObject)) {
         if (auto client = globalObject->inspectorController().consoleClient()) {
             client->messageWithTypeAndLevel(type, level, globalObject, arguments.copyRef());
             RETURN_IF_EXCEPTION(scope, );
@@ -148,7 +154,7 @@ void ConsoleObject::screenshot(JSGlobalObject*, Ref<ScriptArguments>&&)
 
 void ConsoleObject::profile(JSC::JSGlobalObject* globalObject, const String& title)
 {
-    if (globalObject->inspectable()) {
+    if (reportsToInspector(globalObject)) {
         if (auto client = globalObject->inspectorController().consoleClient()) {
             client->profile(globalObject, title);
         }
@@ -157,7 +163,7 @@ void ConsoleObject::profile(JSC::JSGlobalObject* globalObject, const String& tit
 
 void ConsoleObject::profileEnd(JSC::JSGlobalObject* globalObject, const String& title)
 {
-    if (globalObject->inspectable()) {
+    if (reportsToInspector(globalObject)) {
         if (auto client = globalObject->inspectorController().consoleClient()) {
             client->profileEnd(globalObject, title);
         }

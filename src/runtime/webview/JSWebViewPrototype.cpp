@@ -7,6 +7,7 @@
 #include "JSWebView.h"
 #include "ZigGlobalObject.h"
 #include "ErrorCode.h"
+#include "SharedNative.h"
 #include <JavaScriptCore/JSCInlines.h>
 #include <JavaScriptCore/ObjectConstructor.h>
 #include <JavaScriptCore/VMTrapsInlines.h>
@@ -131,6 +132,8 @@ using WebViewProto::VirtualKey;
 
 static JSWebView* unwrapThis(JSGlobalObject* globalObject, ThrowScope& scope, CallFrame* callFrame, ASCIILiteral method)
 {
+    if (Bun::throwIfSpawnedThread(globalObject, "Bun.WebView"_s)) [[unlikely]]
+        return nullptr;
     auto* thisObject = dynamicDowncast<JSWebView>(callFrame->thisValue());
     if (!thisObject) [[unlikely]] {
         Bun::ERR::INVALID_THIS(scope, globalObject, "WebView"_s);
@@ -666,6 +669,8 @@ JSC_DEFINE_HOST_FUNCTION(jsWebViewProtoFuncReload, (JSGlobalObject * globalObjec
 JSC_DEFINE_HOST_FUNCTION(jsWebViewProtoFuncClose, (JSGlobalObject * globalObject, CallFrame* callFrame))
 {
     BUN_REMOVABLE_HOST_FUNCTION_DEFINITION(WebView, jsWebViewProtoFuncClose);
+    if (Bun::throwIfSpawnedThread(globalObject, "Bun.WebView"_s)) [[unlikely]]
+        return {};
     auto* thisObject = dynamicDowncast<JSWebView>(callFrame->thisValue());
     if (!thisObject || thisObject->m_closed) return JSValue::encode(jsUndefined());
     thisObject->doClose();
@@ -676,6 +681,8 @@ JSC_DEFINE_HOST_FUNCTION(jsWebViewProtoFuncClose, (JSGlobalObject * globalObject
 
 JSC_DEFINE_CUSTOM_GETTER(jsWebViewGetter_url, (JSGlobalObject * globalObject, EncodedJSValue thisValue, PropertyName))
 {
+    if (Bun::throwIfSpawnedThread(globalObject, "Bun.WebView"_s)) [[unlikely]]
+        return {};
     auto* thisObject = dynamicDowncast<JSWebView>(JSValue::decode(thisValue));
     if (!thisObject) return JSValue::encode(jsEmptyString(globalObject->vm()));
     return JSValue::encode(jsString(globalObject->vm(), thisObject->m_url));
@@ -683,6 +690,8 @@ JSC_DEFINE_CUSTOM_GETTER(jsWebViewGetter_url, (JSGlobalObject * globalObject, En
 
 JSC_DEFINE_CUSTOM_GETTER(jsWebViewGetter_title, (JSGlobalObject * globalObject, EncodedJSValue thisValue, PropertyName))
 {
+    if (Bun::throwIfSpawnedThread(globalObject, "Bun.WebView"_s)) [[unlikely]]
+        return {};
     auto* thisObject = dynamicDowncast<JSWebView>(JSValue::decode(thisValue));
     if (!thisObject) return JSValue::encode(jsEmptyString(globalObject->vm()));
     return JSValue::encode(jsString(globalObject->vm(), thisObject->m_title));

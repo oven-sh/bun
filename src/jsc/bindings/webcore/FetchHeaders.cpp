@@ -199,6 +199,7 @@ ExceptionOr<void> FetchHeaders::fill(const Init& headerInit)
 
 ExceptionOr<void> FetchHeaders::fill(const FetchHeaders& otherHeaders)
 {
+    Bun::NativeLocker locker { otherHeaders };
     if (this->size() == 0) {
         HTTPHeaderMap headers;
         headers.commonHeaders().appendVector(otherHeaders.internalHeaders().commonHeaders());

@@ -134,7 +134,9 @@ fn fill_record(record: &mut CompileOptions, request: &EngineRequest<'_>) {
     if options.runs_tests {
         record.admitted_code |= AdmittedCode::REPLACED_BUILTINS;
     }
-    if bun_core::env_var::BUN_DEBUG_TEST_AOT_THREADS.get() == Some(true) {
+    if options.asks_for_js_threads
+        || bun_core::env_var::BUN_DEBUG_TEST_AOT_THREADS.get() == Some(true)
+    {
         record.admitted_code |= AdmittedCode::THREADS;
     }
     if !options.omits_builtin_modules {

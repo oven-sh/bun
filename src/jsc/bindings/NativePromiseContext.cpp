@@ -1,6 +1,12 @@
 #include "NativePromiseContext.h"
 
+#include "AsyncContextFrame.h"
+#include "GeneratedDomContext.h"
 #include "ZigGlobalObject.h"
+#include <JavaScriptCore/JSCellButterfly.h>
+#include <JavaScriptCore/JSPromise.h>
+#include <JavaScriptCore/Protect.h>
+#include <wtf/Scope.h>
 
 // Implemented in src/runtime/api/NativePromiseContext.rs. Switches on
 // tag to release the ref on the right native type.
@@ -77,3 +83,68 @@ extern "C" JSC::EncodedJSValue Bun__NativePromiseContext__takeHeld(JSC::EncodedJ
     auto* cell = uncheckedDowncast<Bun::NativePromiseContext>(JSC::JSValue::decode(encodedValue));
     return JSC::JSValue::encode(cell->takeHeld());
 }
+
+namespace Bun::NativeReaction {
+
+using namespace JSC;
+
+enum Field : unsigned {
+    OnFulfilled,
+    OnRejected,
+    Context,
+    ThreadIdentifier,
+    Result,
+    NumberOfFields,
+};
+
+static JSValue run(JSGlobalObject* globalObject, JSCellButterfly* reaction, Field handler)
+{
+    MarkedArgumentBuffer arguments;
+    arguments.append(reaction->get(Result));
+    arguments.append(reaction->get(Context));
+    return AsyncContextFrame::call(globalObject, reaction->get(handler), jsUndefined(), arguments);
+}
+
+static JSValue didSettle(JSGlobalObject* globalObject, CallFrame* callFrame, Field handler)
+{
+    auto& vm = getVM(globalObject);
+    auto* reaction = uncheckedDowncast<JSCellButterfly>(callFrame->uncheckedArgument(1));
+    reaction->setIndex(vm, Result, callFrame->uncheckedArgument(0));
+    auto thread = reaction->get(ThreadIdentifier).asUInt32AsAnyInt();
+    if (thread == defaultGlobalObject(globalObject)->scriptExecutionContext()->identifier())
+        return run(globalObject, reaction, handler);
+
+    reaction->setIndex(vm, handler, AsyncContextFrame::withAsyncContextIfNeeded(globalObject, reaction->get(handler)));
+    // Unlike a Strong, this can be undone by either thread.
+    gcProtect(reaction);
+    auto unprotect = makeScopeExit([reaction] { gcUnprotect(reaction); });
+    WebCore::ScriptExecutionContext::postTaskTo(thread, [globalObject, reaction, handler, unprotect = WTF::move(unprotect)](WebCore::ScriptExecutionContext&) {
+        run(globalObject, reaction, handler);
+    });
+    return jsUndefined();
+}
+
+static JSC_DECLARE_HOST_FUNCTION(didFulfill);
+JSC_DEFINE_HOST_FUNCTION(didFulfill, (JSGlobalObject * globalObject, CallFrame* callFrame))
+{
+    return JSValue::encode(didSettle(globalObject, callFrame, OnFulfilled));
+}
+
+static JSC_DECLARE_HOST_FUNCTION(didReject);
+JSC_DEFINE_HOST_FUNCTION(didReject, (JSGlobalObject * globalObject, CallFrame* callFrame))
+{
+    return JSValue::encode(didSettle(globalObject, callFrame, OnRejected));
+}
+
+void add(Zig::GlobalObject* globalObject, JSPromise* promise, Handler onFulfilled, Handler onRejected, JSValue context)
+{
+    auto& vm = getVM(globalObject);
+    auto* reaction = JSCellButterfly::create(vm, CopyOnWriteArrayWithContiguous, NumberOfFields);
+    reaction->setIndex(vm, OnFulfilled, globalObject->thenable(onFulfilled));
+    reaction->setIndex(vm, OnRejected, globalObject->thenable(onRejected));
+    reaction->setIndex(vm, Context, context);
+    reaction->setIndex(vm, ThreadIdentifier, jsNumber(defaultGlobalObject(globalObject)->scriptExecutionContext()->identifier()));
+    promise->performPromiseThenWithContext(vm, globalObject, globalObject->thenable(didFulfill), globalObject->thenable(didReject), jsUndefined(), reaction);
+}
+
+} // namespace Bun::NativeReaction

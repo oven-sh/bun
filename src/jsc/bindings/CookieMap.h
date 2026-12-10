@@ -1,5 +1,6 @@
 #pragma once
 #include "root.h"
+#include "SharedNative.h"
 
 #include "Cookie.h"
 #include "ExceptionOr.h"
@@ -17,7 +18,7 @@ struct CookieStoreDeleteOptions {
     String path {};
 };
 
-class CookieMap : public RefCounted<CookieMap> {
+class CookieMap : public Bun::SharedNative<CookieMap> {
 public:
     ~CookieMap();
 
@@ -45,6 +46,7 @@ public:
         explicit Iterator(CookieMap&);
 
         std::optional<KeyValuePair<String, String>> next();
+        const CookieMap& target() const { return m_target.get(); }
 
     private:
         Ref<CookieMap> m_target;

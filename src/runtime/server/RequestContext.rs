@@ -297,9 +297,9 @@ impl<const SSL: bool, const MUX: bool> AnyRefCounted for RequestContext<SSL, MUX
 }
 
 /// Reports an error that no `error()` handled. The server keeps running, so a
-/// Worker prints it like the main thread does. Its own handler ends the Worker.
+/// Worker or a `Thread` prints it like the main thread does. Its own handler would end it.
 fn report_unhandled_error(vm: &jsc::VirtualMachine, global: &JSGlobalObject, value: JSValue) {
-    if vm.worker_ref().is_some() {
+    if vm.worker_ref().is_some() || vm.is_js_thread() {
         jsc::VirtualMachine::default_on_unhandled_rejection(vm, global, value);
     } else {
         (vm.on_unhandled_rejection.get())(vm, global, value);
@@ -649,6 +649,7 @@ impl<const SSL_ENABLED: bool, const MUX: bool> RequestContext<SSL_ENABLED, MUX> 
             return;
         }
 
+        let value = Response::adopt(global_this, value);
         if let Some((error, status)) = self.deferred_error.replace(None) {
             let sendable = Response::from_js(&value)
                 .is_some_and(|response| HTTPStatusText::is_sendable(response.status_code()));
@@ -2303,7 +2304,6 @@ impl<const SSL_ENABLED: bool, const MUX: bool> RequestContext<SSL_ENABLED, MUX> 
                     return;
                 }
                 if let Some(content_length) = headers.fast_get(jsc::HTTPHeaderName::ContentLength) {
-                    // Parse before renderMetadata(), which derefs the FetchHeaders and frees the borrowed StringImpl.
                     let content_length_str = content_length.to_utf8();
                     let len = HTTP::parse_content_length_strict(content_length_str.slice());
                     drop(content_length_str);
@@ -2450,6 +2450,7 @@ impl<const SSL_ENABLED: bool, const MUX: bool> RequestContext<SSL_ENABLED, MUX> 
             return;
         }
 
+        let response_value = Response::adopt(this.global_this(), response_value);
         if let Some(err_value) = response_value.to_error() {
             ctx.run_error_handler(err_value);
             return;
@@ -2503,6 +2504,7 @@ impl<const SSL_ENABLED: bool, const MUX: bool> RequestContext<SSL_ENABLED, MUX> 
                         ctx.render_missing_invalid_response(fulfilled_value);
                         return;
                     }
+                    let fulfilled_value = Response::adopt(this.global_this(), fulfilled_value);
                     let Some(response) = Response::from_js(&fulfilled_value) else {
                         ctx.render_missing_invalid_response(fulfilled_value);
                         return;
@@ -3179,7 +3181,7 @@ impl<const SSL_ENABLED: bool, const MUX: bool> RequestContext<SSL_ENABLED, MUX> 
                     let s = response
                         .get_init_headers()?
                         .fast_get(jsc::HTTPHeaderName::ContentLength)?
-                        .to_utf8();
+                        .into_utf8();
                     HTTP::parse_content_length_strict(s.slice())
                 })
                 .flatten();
@@ -3366,6 +3368,7 @@ impl<const SSL_ENABLED: bool, const MUX: bool> RequestContext<SSL_ENABLED, MUX> 
                     return;
                 }
                 if !result.is_empty_or_undefined_or_null() {
+                    let result = Response::adopt(server.global_this(), result);
                     if let Some(err) = result.to_error() {
                         self.finish_running_error_handler(err, 500);
                         return;
@@ -3419,6 +3422,7 @@ impl<const SSL_ENABLED: bool, const MUX: bool> RequestContext<SSL_ENABLED, MUX> 
                 ); // TODO: properly propagate exception upwards
             }
             jsc::PromiseResult::Fulfilled(fulfilled_value) => {
+                let fulfilled_value = Response::adopt(server.global_this(), fulfilled_value);
                 let Some(response) = Response::from_js(&fulfilled_value) else {
                     ctx.finish_running_error_handler(value, status);
                     return;

@@ -333,6 +333,7 @@ mod tests {
             counts_executions: false,
             runs_tests: false,
             divides_small_files: false,
+            uses_threads: false,
         };
         let lowered = lower_program(&[("main.ts", source)], options);
         let fragments = lowered.iter().map(|(_, lowered)| &lowered.fragment);

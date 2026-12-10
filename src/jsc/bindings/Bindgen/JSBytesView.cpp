@@ -3,6 +3,7 @@
 #include "Bindgen/ExternTraits.h"
 #include "ErrorCode.h"
 #include "blob.h"
+#include "SharedNative.h"
 #include <JavaScriptCore/JSArrayBuffer.h>
 #include <JavaScriptCore/JSArrayBufferView.h>
 #include <openssl/mem.h>
@@ -45,10 +46,10 @@ static ALWAYS_INLINE std::span<const uint8_t> bytesAndIsShared(JSValue value, bo
     std::span<const uint8_t> bytes;
     if (auto* view = dynamicDowncast<JSArrayBufferView>(value)) {
         bytes = view->span();
-        isShared = view->isShared();
+        isShared = Bun::hasRacyBytes(view);
     } else if (auto* buffer = dynamicDowncast<JSArrayBuffer>(value)) {
         bytes = buffer->impl()->span();
-        isShared = buffer->impl()->isShared();
+        isShared = Bun::hasRacyBytes(buffer->impl());
     } else {
         const uint8_t* data = nullptr;
         size_t length = 0;
@@ -75,9 +76,9 @@ std::span<const uint8_t> bytesOfBlobOrBuffer(JSValue value, bool& isShared)
 bool isSharedBuffer(JSValue value)
 {
     if (auto* view = dynamicDowncast<JSArrayBufferView>(value))
-        return view->isShared();
+        return hasRacyBytes(view);
     if (auto* buffer = dynamicDowncast<JSArrayBuffer>(value))
-        return buffer->impl()->isShared();
+        return hasRacyBytes(buffer->impl());
     return false;
 }
 

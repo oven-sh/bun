@@ -31,6 +31,9 @@ pub(crate) struct SocketAddress {
     _presentation: JsCell<BunString>,
 }
 
+// SAFETY: once it has a wrapper, only `"locked"` members use `_presentation`.
+unsafe impl Sync for SocketAddress {}
+
 pub(crate) struct Options {
     pub(crate) family: AF,
     /// When `None`, default is determined by address family.
@@ -444,7 +447,7 @@ impl SocketAddress {
     /// ### TODO
     /// - replace `addressToString` in the dns module with this
     /// - use this impl in the server module
-    pub(crate) fn address(&self) -> &BunString {
+    fn address(&self) -> &BunString {
         if self._presentation.get().tag() == bun_core::Tag::Dead {
             self._presentation.set(self.fmt_presentation());
         }

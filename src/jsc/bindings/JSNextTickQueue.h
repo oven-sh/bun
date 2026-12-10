@@ -30,6 +30,7 @@ public:
         return globalObject->m_nextTickQueue.get();
     }
     static JSNextTickQueue* ofSpawnedThread(JSC::ThreadRealmState&);
+    static JSNextTickQueue* ensureOfSpawnedThread(JSC::JSGlobalObject*, JSC::ThreadRealmState&);
 
     DECLARE_EXPORT_INFO;
     DECLARE_VISIT_CHILDREN;
@@ -48,9 +49,4 @@ public:
     // drain function). The queued callbacks go with the heap.
     void discard(JSC::VM& vm);
 };
-
-// For internal/threads.
-JSC_DECLARE_HOST_FUNCTION(jsFunctionTickQueueOfSpawnedThread);
-JSC_DECLARE_HOST_FUNCTION(jsFunctionAsyncContextOfMainThread);
-
 }

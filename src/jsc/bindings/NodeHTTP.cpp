@@ -354,6 +354,7 @@ static bool isReservedWebSocketUpgradeHeader(WebCore::HTTPHeaderName name)
 template<bool forWebSocketUpgrade = false, typename Response>
 static void writeFetchHeadersToUWSResponse(WebCore::FetchHeaders& headers, Response* res)
 {
+    Bun::NativeLocker locker { headers };
     auto& internalHeaders = headers.internalHeaders();
 
     for (auto& value : internalHeaders.getSetCookieHeaders()) {
@@ -460,6 +461,7 @@ public:
     // `pairs` is a flat [name, value, ...] array, so that a repeated name (Set-Cookie) gets one line per value. Returns false if it holds anything but resolved Latin-1 strings.
     ALWAYS_INLINE bool tryAddInPlace(JSC::JSArray* pairs)
     {
+        SharedCellLocker locker { pairs };
         unsigned length = pairs->length() & ~1u;
         for (unsigned i = 0; i < length; ++i) {
             JSValue value = pairs->tryGetIndexQuickly(i);

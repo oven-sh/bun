@@ -757,6 +757,7 @@ Server.prototype.closeIdleConnections = function () {
 };
 
 Server.prototype.close = function (optionalCallback?) {
+  if (USES_THREADS) require("internal/threads").checkOwner(this[serverSymbol], "A listening socket");
   const server = this[serverSymbol];
   // Node.js's httpServerPreClose clears the connections-checking interval
   // even when the server was never listening.
@@ -1276,7 +1277,7 @@ Server.prototype[kRealListen] = function (
         // subclasses (options.ServerResponse) might retain options, so they
         // keep getting a fresh object.
         let http_res;
-        if (ResponseClass === ServerResponse) {
+        if (ResponseClass === ServerResponse && !USES_THREADS) {
           scratchResponseOptions[kHandle] = handle;
           scratchResponseOptions.highWaterMark = socket.writableHighWaterMark;
           scratchResponseOptions.rejectNonStandardBodyWrites = server.rejectNonStandardBodyWrites;
@@ -2577,7 +2578,8 @@ function assignablePeerMember(name, member) {
   };
 }
 function loadNet(tls) {
-  if (NetSocket === undefined) {
+  // Another thread may have stored the first of these and not yet the rest.
+  if (NetSocket === undefined || USES_THREADS) {
     NetSocket = require("node:net").Socket;
     assignablePeerAddress = Object.create(null, {
       remoteAddress: assignablePeerMember("remoteAddress", "address"),
@@ -3117,6 +3119,17 @@ const kMaxNativeKeepAliveSecs = 0x7fffffff;
 // tick (no JS can run in between).
 let renderedAutoHeaders = 0;
 let renderedKeepAliveSecs = 0;
+function newRendered() {
+  return { autoHeaders: 0, keepAliveSecs: 0 };
+}
+function renderedOfThread() {
+  return require("internal/threads").ofThread(newRendered);
+}
+function setRenderedOfThread(autoHeaders: number, keepAliveSecs: number) {
+  const rendered = renderedOfThread();
+  rendered.autoHeaders = autoHeaders;
+  rendered.keepAliveSecs = keepAliveSecs;
+}
 
 function renderNativeHeaders(res) {
   // Computed in locals and published to the module out-params only at
@@ -3127,7 +3140,7 @@ function renderNativeHeaders(res) {
   let keepAliveSecs = 0;
   const headersMap = res[kOutHeaders];
   let flat: string[];
-  if (scratchFlatHeadersBusy) {
+  if (scratchFlatHeadersBusy || USES_THREADS) {
     flat = [];
   } else {
     scratchFlatHeadersBusy = true;
@@ -3306,8 +3319,11 @@ function renderNativeHeaders(res) {
     if (flat === scratchFlatHeaders) scratchFlatHeadersBusy = false;
     throw e;
   }
-  renderedAutoHeaders = autoHeaders;
-  renderedKeepAliveSecs = keepAliveSecs;
+  if (USES_THREADS) setRenderedOfThread(autoHeaders, keepAliveSecs);
+  else {
+    renderedAutoHeaders = autoHeaders;
+    renderedKeepAliveSecs = keepAliveSecs;
+  }
   return flat;
 }
 
@@ -3701,6 +3717,7 @@ function toOutgoingChunk(res, chunk) {
 }
 
 ServerResponse.prototype.end = function (chunk, encoding, callback) {
+  if (USES_THREADS) require("internal/threads").checkOwner(this, "An HTTP message");
   const handle = this[kHandle];
   // A late end() gets the same answer whatever carries the response.
   if (!handle || this.finished) {
@@ -3775,8 +3792,8 @@ ServerResponse.prototype.end = function (chunk, encoding, callback) {
           chunk,
           encoding,
           strictContentLength(this, true, true),
-          renderedAutoHeaders,
-          renderedKeepAliveSecs,
+          USES_THREADS ? renderedOfThread().autoHeaders : renderedAutoHeaders,
+          USES_THREADS ? renderedOfThread().keepAliveSecs : renderedKeepAliveSecs,
         );
       } finally {
         releaseRenderedHeaders(renderedHeaders);
@@ -3856,6 +3873,7 @@ function flushPendingFinish(this: any) {
 }
 
 ServerResponse.prototype.write = function (chunk, encoding, callback) {
+  if (USES_THREADS) require("internal/threads").checkOwner(this, "An HTTP message");
   const handle = this[kHandle];
   // So does a late write().
   if (!handle || this.finished || this.destroyed) {
@@ -4083,8 +4101,8 @@ function writeToHandle(res, handle, chunk, encoding, strict) {
       encoding,
       undefined,
       strict,
-      renderedAutoHeaders,
-      renderedKeepAliveSecs,
+      USES_THREADS ? renderedOfThread().autoHeaders : renderedAutoHeaders,
+      USES_THREADS ? renderedOfThread().keepAliveSecs : renderedKeepAliveSecs,
     );
   } finally {
     releaseRenderedHeaders(renderedHeaders);
@@ -4160,6 +4178,7 @@ ServerResponse.prototype.assignSocket = function (socket) {
 };
 
 ServerResponse.prototype.destroy = function (err?: Error) {
+  if (USES_THREADS) require("internal/threads").checkOwner(this, "An HTTP message");
   if (this.destroyed) return this;
   const handle = this[kHandle];
   this.destroyed = true;
@@ -4219,6 +4238,7 @@ function emitResponseFinishedThenClose(res, callback) {
 }
 
 ServerResponse.prototype.flushHeaders = function () {
+  if (USES_THREADS) require("internal/threads").checkOwner(this, "An HTTP message");
   const handle = this[kHandle];
   if (!this._header) {
     if (this._implicitHeader === OriginalImplicitHeadFn) this.writeHead(this.statusCode);
@@ -4241,8 +4261,8 @@ ServerResponse.prototype.flushHeaders = function () {
       this[kSnapshotStatusCode] ?? this.statusCode,
       this[kSnapshotStatusMessage] ?? this.statusMessage,
       renderedHeaders,
-      renderedAutoHeaders,
-      renderedKeepAliveSecs,
+      USES_THREADS ? renderedOfThread().autoHeaders : renderedAutoHeaders,
+      USES_THREADS ? renderedOfThread().keepAliveSecs : renderedKeepAliveSecs,
     );
   } catch (err) {
     this._headerSent = false;

@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/node/_http_server.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 bea980338f82c46913cd1df0a047fed24d2bc89714e4e6e3a2428280bbc8f752.
+// Written against that file with the SHA-256 cd6c8497d9da6c9d7141158bfe977f23a80e8591a03d08d00681427ca4a24c80.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // Hardcoded module "node:_http_server"
@@ -1200,6 +1200,7 @@ Server.prototype.closeIdleConnections = function (this: $Node.HttpServer) {
 };
 
 Server.prototype.close = function (this: $Node.HttpServer, optionalCallback?: (error?: Error) => void) {
+  if (USES_THREADS) require("internal/threads").checkOwner(this[serverSymbol], "A listening socket");
   const server = this[serverSymbol];
   // Node.js's httpServerPreClose clears the connections-checking interval
   // even when the server was never listening.
@@ -3395,7 +3396,8 @@ function assignablePeerMember(name: string, member: "address" | "port" | "family
   };
 }
 function loadNet(tls: $Node.HttpServerTLSOptions | null) {
-  if (NetSocket === undefined) {
+  // Another thread may have stored the first of these and not yet the rest.
+  if (NetSocket === undefined || USES_THREADS) {
     NetSocket = require("node:net").Socket;
     // Where a program has stored another class in `net.Socket`, no socket has this prototype and no short road is taken.
     const ownPrototype = netSymbols.constructors.Socket!.prototype;
@@ -4382,6 +4384,17 @@ const enum AutoHeaders {
 const kMaxNativeKeepAliveSecs = 0x7fffffff;
 let renderedAutoHeaders = 0;
 let renderedKeepAliveSecs = 0;
+function newRendered() {
+  return { autoHeaders: 0, keepAliveSecs: 0 };
+}
+function renderedOfThread() {
+  return require("internal/threads").ofThread(newRendered);
+}
+function setRenderedOfThread(autoHeaders: number, keepAliveSecs: number) {
+  const rendered = renderedOfThread();
+  rendered.autoHeaders = autoHeaders;
+  rendered.keepAliveSecs = keepAliveSecs;
+}
 let lastKeepAliveTimeout = 0;
 let lastKeepAliveSecs = 0;
 let lastKeepAliveIsNative = false;
@@ -4475,13 +4488,21 @@ function renderNativeHeaders(res: $Node.ServerResponse, exchange: Exchange | und
     res.maxRequestsOnConnectionReached === false &&
     res.shouldKeepAlive === true &&
     lastKeepAliveIsNative &&
+    !(USES_THREADS && require("internal/threads").onSpawnedThread()) &&
     res.req?.[kReqShouldKeepAlive] === true &&
     res._keepAliveTimeout === lastKeepAliveTimeout &&
     res._maxRequestsPerSocket === undefined &&
     res._hasBody === true
   ) {
-    renderedAutoHeaders = AutoHeaders.date | AutoHeaders.conn_keep_alive | AutoHeaders.keep_alive_timeout;
-    renderedKeepAliveSecs = lastKeepAliveSecs;
+    if (USES_THREADS)
+      setRenderedOfThread(
+        AutoHeaders.date | AutoHeaders.conn_keep_alive | AutoHeaders.keep_alive_timeout,
+        lastKeepAliveSecs,
+      );
+    else {
+      renderedAutoHeaders = AutoHeaders.date | AutoHeaders.conn_keep_alive | AutoHeaders.keep_alive_timeout;
+      renderedKeepAliveSecs = lastKeepAliveSecs;
+    }
     return flat;
   }
   const hasTransferEncoding = (bits & HeaderBits.transfer_encoding) !== 0;
@@ -4564,7 +4585,9 @@ function renderNativeHeaders(res: $Node.ServerResponse, exchange: Exchange | und
       const maxRequestsPerSocket = res._maxRequestsPerSocket;
       if (keepAliveTimeout && (bits & HeaderBits.keep_alive) === 0) {
         let timeoutSecs = lastKeepAliveSecs;
-        if (keepAliveTimeout !== lastKeepAliveTimeout) {
+        if (USES_THREADS && require("internal/threads").onSpawnedThread()) {
+          timeoutSecs = MathFloor(keepAliveTimeout / 1000);
+        } else if (keepAliveTimeout !== lastKeepAliveTimeout) {
           timeoutSecs = MathFloor(keepAliveTimeout / 1000);
           if (typeof keepAliveTimeout === "number") {
             lastKeepAliveSecs = timeoutSecs;
@@ -4603,8 +4626,11 @@ function renderNativeHeaders(res: $Node.ServerResponse, exchange: Exchange | und
   } else if (forceChunked) {
     autoHeaders |= AutoHeaders.transfer_encoding_chunked | AutoHeaders.body_chunked;
   }
-  renderedAutoHeaders = autoHeaders;
-  renderedKeepAliveSecs = keepAliveSecs;
+  if (USES_THREADS) setRenderedOfThread(autoHeaders, keepAliveSecs);
+  else {
+    renderedAutoHeaders = autoHeaders;
+    renderedKeepAliveSecs = keepAliveSecs;
+  }
   return flat;
 }
 
@@ -5596,6 +5622,7 @@ ServerResponse.prototype.end = function (
   encoding?: string | null | $Node.HttpWriteCallback,
   callback?: $Node.HttpWriteCallback | null,
 ) {
+  if (USES_THREADS) require("internal/threads").checkOwner(this, "An HTTP message");
   const exchange = this.$exchange;
   // The short road is for a response as its class made it: no field of it has become an accessor, so what is read off it below runs no code of the program.
   if (
@@ -5669,8 +5696,8 @@ ServerResponse.prototype.end = function (
         ? (this[kSnapshotStatusMessage] ?? this.statusMessage)
         : this.statusMessage;
     const strict = this.strictContentLength ? contentLengthToKeepTo(this, true, true) : undefined;
-    const autoHeaders = renderedAutoHeaders;
-    const keepAliveSecs = renderedKeepAliveSecs;
+    const autoHeaders = USES_THREADS ? renderedOfThread().autoHeaders : renderedAutoHeaders;
+    const keepAliveSecs = USES_THREADS ? renderedOfThread().keepAliveSecs : renderedKeepAliveSecs;
     let contentLength =
       handle.writeWholeResponse(
         statusCode,
@@ -5833,6 +5860,7 @@ ServerResponse.prototype.write = function (
   encoding?: string | null | $Node.HttpWriteCallback,
   callback?: $Node.HttpWriteCallback | null,
 ) {
+  if (USES_THREADS) require("internal/threads").checkOwner(this, "An HTTP message");
   const exchange = this.$exchange;
   if (
     exchange === undefined ||
@@ -5995,7 +6023,7 @@ function scheduleWriteAccountingFlush(res: $Node.ServerResponse) {
   if (exchange !== undefined) exchange.flags |= ExchangeFlags.counts_bytes;
   if (res[kAccountingFlushScheduled]) return;
   res[kAccountingFlushScheduled] = true;
-  lastFlushTick = ring.write;
+  if (!(USES_THREADS && require("internal/threads").onSpawnedThread())) lastFlushTick = ring.write;
   queueTick1(flushWriteAccountingNT, res);
 }
 
@@ -6137,8 +6165,8 @@ function writeToHandle(
   const renderedHeaders = renderNativeHeaders(res, exchange, isOfExchange) as string[];
   const statusCode = statusCodeToSend(res);
   const statusMessage = statusMessageToSend(res);
-  const autoHeaders = renderedAutoHeaders;
-  const keepAliveSecs = renderedKeepAliveSecs;
+  const autoHeaders = USES_THREADS ? renderedOfThread().autoHeaders : renderedAutoHeaders;
+  const keepAliveSecs = USES_THREADS ? renderedOfThread().keepAliveSecs : renderedKeepAliveSecs;
   let result: number | undefined;
   // The higher bits are for bodies that no Content-Length counts.
   if (autoHeaders < AutoHeaders.transfer_encoding_chunked) {
@@ -6276,6 +6304,7 @@ ServerResponse.prototype.assignSocket = function (this: $Node.ServerResponse, so
 };
 
 ServerResponse.prototype.destroy = function (this: $Node.ServerResponse, err?: Error | null) {
+  if (USES_THREADS) require("internal/threads").checkOwner(this, "An HTTP message");
   if (this.destroyed) return this;
   const handle = this[kHandle];
   this.destroyed = true;
@@ -6337,6 +6366,7 @@ function emitResponseFinishedThenClose(res: $Node.ServerResponse, callback: $Nod
 }
 
 ServerResponse.prototype.flushHeaders = function (this: $Node.ServerResponse) {
+  if (USES_THREADS) require("internal/threads").checkOwner(this, "An HTTP message");
   const exchange = this.$exchange;
   if (exchange === undefined || exchange.response !== this) spillStateReachedThrough(this);
   const handle = this[kHandle];
@@ -6587,7 +6617,13 @@ function writeHeadToHandle(
   const renderedHeaders = renderNativeHeaders(res, exchange, exchange !== undefined && exchange.response === res);
   const statusCode = statusCodeToSend(res);
   const statusMessage = statusMessageToSend(res);
-  handle.writeHead(statusCode, statusMessage, renderedHeaders as string[], renderedAutoHeaders, renderedKeepAliveSecs);
+  handle.writeHead(
+    statusCode,
+    statusMessage,
+    renderedHeaders as string[],
+    USES_THREADS ? renderedOfThread().autoHeaders : renderedAutoHeaders,
+    USES_THREADS ? renderedOfThread().keepAliveSecs : renderedKeepAliveSecs,
+  );
 }
 
 function endInFull(
@@ -6672,8 +6708,8 @@ function endInFullBehindHead(
       chunk,
       encoding,
       strictContentLength(res, true, true),
-      renderedAutoHeaders,
-      renderedKeepAliveSecs,
+      USES_THREADS ? renderedOfThread().autoHeaders : renderedAutoHeaders,
+      USES_THREADS ? renderedOfThread().keepAliveSecs : renderedKeepAliveSecs,
     )!;
     res._headerSent = true;
     if (contentLength < 0) {

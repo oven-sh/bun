@@ -13,6 +13,7 @@
 #include <JavaScriptCore/StrongInlines.h>
 #include <JavaScriptCore/TopExceptionScope.h>
 #include <JavaScriptCore/TypedArrayInlines.h>
+#include <JavaScriptCore/VMGroup.h>
 #include <span>
 #include <wtf/SetForScope.h>
 
@@ -33,6 +34,20 @@ inline bool loadSQLite(JSC::JSGlobalObject* globalObject, JSC::ThrowScope& scope
 #endif
     Bun__initializeSQLite();
     return true;
+}
+
+inline void letOtherThreadsCollectDuringQueries(sqlite3* db)
+{
+    // Null in a custom library built with SQLITE_OMIT_PROGRESS_CALLBACK.
+    auto* setProgressHandler = sqlite3_progress_handler;
+    if (!JSC::threadsEnabled() || !setProgressHandler)
+        return;
+    constexpr int instructionsPerPoll = 10000;
+    auto poll = [](void*) {
+        JSC::BlockingScope blocking;
+        return 0;
+    };
+    setProgressHandler(db, instructionsPerPoll, poll, nullptr);
 }
 
 // SQLite TEXT / column names / errmsg can carry non-UTF-8 bytes (a Latin-1

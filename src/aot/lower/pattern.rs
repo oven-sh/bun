@@ -9,7 +9,7 @@ use self::view::NodeShape;
 use super::FunctionLowering;
 use super::expression::AssignmentTarget;
 use super::member::{KeyConversion, Reference};
-use crate::ir::ValueId;
+use crate::ir::{LocalVariable, ValueId};
 
 #[derive(Copy, Clone, Debug)]
 pub(super) enum PatternNode {
@@ -94,10 +94,28 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
             }
             NodeShape::Array => {
                 if self.enter_pattern(node) {
-                    array::destructure_array(self, node, value);
+                    array::destructure_array(self, node, value, None);
                     self.leave_nesting();
                 }
             }
+        }
+    }
+
+    /// All that an array pattern does, but for binding its names.
+    pub(in crate::lower) fn read_elements_for_pattern(
+        &mut self,
+        pattern: PatId,
+        value: ValueId,
+        source: ExprId,
+        variables: &[LocalVariable],
+    ) {
+        let node = PatternNode::Binding(pattern);
+        if self.enter_pattern(node) {
+            let position = self.file.destructured_position(source);
+            let outer = core::mem::replace(&mut self.destructured_position, position);
+            array::destructure_array(self, node, value, Some(variables));
+            self.destructured_position = outer;
+            self.leave_nesting();
         }
     }
 

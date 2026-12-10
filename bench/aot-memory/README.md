@@ -106,10 +106,18 @@ Without the types → with them. No profile, `$gc` as above, Linux x64 with LTO,
 |     1,000 | 105 → 72 |  8.9 → 6.3 | 1.6 → 1.5 |   4.5 → 4.6 |
 | 1,000,000 | 108 → 76 |    65 → 48 | 8.8 → 5.6 |    22 → 7.3 |
 
-Two forms are slower in such a loop over 1,000 objects: `p.at = { ...variable }` (3.7 → 48 ns) and destructuring a tuple (5.2 → 9.0 ns).
+`value-forms.ts` times other ways to use a value in such a loop. Spreading a variable takes 3.8 → 4.1 ns, and destructuring a tuple 5.2 → 3.3 ns.
 
 meriyah, from its TypeScript sources, parsing `three.webgpu.js` with `ranges` and `loc`. Its base node type is `Exact`, and `loc` and `range` are `Value`s. That takes about 20 lines, and its `source` option had to go, because a `Value` holds no string. Every node has four such objects, so this is a favorable case.
 
 | live heap, MiB | peak RSS, MiB | parse, ms | read every position, ms | `JSON.stringify`, ms |
 | -------------: | ------------: | --------: | ----------------------: | -------------------: |
 |    65.0 → 22.7 |       99 → 54 |   91 → 63 |                31 → 2.9 |            363 → 297 |
+
+Two less favorable cases. marked 18.2.1 lexes Bun's documentation, with its token types `Exact` and no `Value`. @adobe/css-tools 4.3.3 parses `bulma.css`, with an `Exact` that holds two `Value`s in place of its class `Position`. Its `addParent` reads every property by a computed key, which makes an object of each value. In the last row it skips `position`, with and without the types.
+
+|                     | live heap, MiB | parse, ms | `JSON.stringify`, ms |
+| ------------------- | -------------: | --------: | -------------------: |
+| marked              |    30.5 → 27.7 | 180 → 179 |              80 → 77 |
+| css-tools           |    4.37 → 4.14 |   38 → 43 |            9.2 → 9.7 |
+| css-tools, skipping |    4.37 → 3.26 |   36 → 35 |           9.3 → 11.0 |

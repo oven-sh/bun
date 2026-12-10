@@ -10,7 +10,7 @@ mod store;
 use std::rc::Rc;
 
 use bun_sema::atom::Atom;
-use bun_sema::bind::Parent;
+use bun_sema::bind::{Binding, BindingKind, Parent};
 use bun_sema::check::aot::{
     LayoutTag, MemberLookup, MemberName, ObjectMember, ObjectMemberKind, ObjectOrigin, ShapeKind,
     TupleElementKind,
@@ -24,6 +24,7 @@ use smallvec::{SmallVec, smallvec};
 use self::rules::UseOfValue;
 use self::store::WrittenValue;
 use super::member::{PropertyName, Reference, emit_member_read};
+use super::scope::{BindingRef, Storage};
 use super::{CheckerTypeId, FileLowering, FunctionLowering, object};
 use crate::diagnostic_codes::Code;
 use crate::ir::generated::BlockFrequency;
@@ -795,17 +796,81 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
         self.read_value(at, usage, &mut |lowering| lowering.emit_get(object, name))
     }
 
+    /// Nothing can see when a block-scoped name is bound that lies in no environment and that no default reads.
+    fn may_bind_elements_late(&self, pattern: PatId) -> bool {
+        let (hir, bound) = (self.file.hir, self.file.bound);
+        let PatKind::Array(elements) = hir[pattern].kind else {
+            return false;
+        };
+        let is_unseen = |name| {
+            matches!(
+                bound.binding_kind(name),
+                BindingKind::Const | BindingKind::Let
+            ) && (self.file.scopes.placement(BindingRef::Symbol(name)))
+                .is_some_and(|it| it.storage == Storage::Local)
+        };
+        elements.iter().all(|id| match hir[hir[id].pat].kind {
+            PatKind::Missing => true,
+            PatKind::Ident(_) if hir[id].default.is_none() => {
+                matches!(bound.initialized_binding(hir[id].pat), Binding::Symbol(it) if is_unseen(it))
+            }
+            _ => false,
+        })
+    }
+
+    fn bind_leaves_of_tuple(&mut self, pattern: PatId, at: &Located, path: &Path, source: ExprId) {
+        let hir = self.file.hir;
+        let PatKind::Array(elements) = hir[pattern].kind else {
+            unreachable!("only an array pattern binds elements");
+        };
+        let variables: Vec<_> = elements
+            .iter()
+            .map(|_| self.builder.create_variable(None))
+            .collect();
+        let names = elements.iter().map(|id| hir[id].pat).enumerate();
+        let names: Vec<_> = names
+            .filter(|&(_, it)| !matches!(hir[it].kind, PatKind::Missing))
+            .collect();
+        let ordinary = self.create_block();
+        let join = self.create_block();
+        let split = self.split_on_truthiness(at.place);
+        let place = self.continue_if(split, ordinary);
+        for &(index, _) in &names {
+            let leaf = self.read_embedded(at.holder, at.key, place, &at.part.parts[index]);
+            self.builder.write_variable(variables[index], leaf);
+        }
+        self.jump(join);
+
+        (self.builder).set_frequency(ordinary, BlockFrequency::Unlikely);
+        self.continue_in(ordinary);
+        let iterable = self.read_path_of_objects(at.holder, path, None);
+        self.read_elements_for_pattern(pattern, iterable, source, &variables);
+        self.jump(join);
+        self.continue_in(join);
+        for (index, name) in names {
+            let leaf = self.builder.read_variable(variables[index]);
+            self.bind_pattern(name, leaf, None);
+        }
+    }
+
     /// `const { line } = node.loc.start`. False, with nothing lowered, for any other declaration.
     pub(super) fn try_bind_parts_of_value(&mut self, pattern: PatId, initializer: ExprId) -> bool {
         if self.file.has_exact_types()
-            && matches!(self.file.hir[pattern].kind, PatKind::Object(_))
+            && let is_object = matches!(self.file.hir[pattern].kind, PatKind::Object(_))
+            && (is_object || self.may_bind_elements_late(pattern))
             && let Some(path) = self.file.find_whole_path(initializer)
+            && (is_object || path.is_of_exact)
             && let Some(part) = self.file.find_part_at(&path)
             && self.file.takes_apart(pattern, part)
         {
             let counted = self.enter_counted_expression(initializer);
             let field = self.lower_holder(&path, None);
             let at = self.locate(field, &path.ty, part, path.is_of_exact);
+            if !is_object {
+                self.leave_counted_expression(counted);
+                self.bind_leaves_of_tuple(pattern, &at, &path, initializer);
+                return true;
+            }
             let value = self.read_value(&at, UseOfValue::IsTested, &mut |lowering| {
                 lowering.read_path_of_objects(at.holder, &path, None)
             });

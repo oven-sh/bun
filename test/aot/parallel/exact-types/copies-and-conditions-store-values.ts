@@ -2,6 +2,7 @@
 // STATISTIC: FieldsWithEmbeddedValues = 3
 // COUNTER: operationAOTHasOnlyNames >= 50
 import type { Exact, Value } from "bun";
+import { runInNewContext } from "node:vm";
 
 type Point = Value<{ x: number; y: number }>;
 type Shape = Exact<{ at: Point; box?: Value<{ from: Point; to: Point }> | null; size: Value<[number, number]> }>;
@@ -15,7 +16,9 @@ class Made { x = 1; y = 2; }
 const sources: any[] = [
   { x: 5, y: 6 }, { y: 6, x: 5 }, { x: 5 }, {}, { x: 5, y: 6, z: 7 }, { "x,y": 1 }, { x: 5, y: 6, 0: 7 }, { x: 5, y: 6, [Symbol.for("s")]: 7 }, { x: 5, [Symbol("y")]: 6 },
   { x: "a", y: null }, { get x() { return note(5); }, y: 6 }, { x: 5, get y() { throw new RangeError(); } }, Object.create({ x: 5, y: 6 }), Object.freeze({ x: 5, y: 6 }),
-  Object.defineProperty({ x: 5, y: 6 }, "y", { enumerable: false }), new Proxy({ x: 5, y: 6 }, { get: (_, key) => note(key).toString().length }), new Made(), null, undefined, "ab", [5, 6],
+  ...[{ enumerable: false }, { writable: false }, { get: () => note(6) }].flatMap(how => [{ x: 5, y: 6 }, JSON.parse('{"x":5,"y":6}'), runInNewContext("({ x: 5, y: 6 })")].map(it => Object.defineProperty(it, "y", how))),
+  ...[{ z: 7 }, { 0: 7 }, { [Symbol.for("s")]: 7 }].map(more => Object.assign({ x: 5, y: 6 }, more)), Object.assign(() => {}, { x: 5, y: 6 }), Object.assign([7], { x: 5, y: 6 }), 5, make(),
+  new Proxy({ x: 5, y: 6 }, { get: (_, key) => note(key).toString().length }), new Made(), null, undefined, "ab", [5, 6],
   ...['{"x":5,"y":6}', '{"y":6,"x":5}', '{"x":5}', '{"x":5,"y":6,"z":7}', '{"x":5,"y":6,"0":7}', '{"x":5,"y":6,"__proto__":7}'].map(text => JSON.parse(text)),
 ];
 for (const source of sources as Point[]) attempt(() => {
@@ -37,6 +40,19 @@ for (const source of [null, [5, 6], [5], [5, 6, 7], [5, , ], "ab", new Set([5, 6
   if (source) (b as any).size = source;
   const [width, height = note(0)] = b.size;
   show([width, height, b.size.length, Math.max(...b.size), b]);
+}
+
+function* breaks() { try { yield note(5); throw new RangeError(); } finally { note("closed"); } }
+for (const create of [null, () => [5], () => "ab", breaks, () => 5, () => undefined]) {
+  const shape = make();
+  const reset = () => create && ((shape as any).size = create());
+  attempt(() => { reset(); const [width, height] = shape.size; show([width, height]); });
+  attempt(() => { reset(); let [width] = shape.size; show(++width); });
+  attempt(() => { reset(); const [, height] = shape.size; show(height); });
+  attempt(() => { reset(); try { var [width, height] = shape.size; } finally { show([width!, height!]); } });
+  let peek = () => 0;
+  attempt(() => { reset(); peek = () => width; const [width, height] = shape.size; show(height); });
+  attempt(() => show(peek()));
 }
 
 // A copy is taken before what follows it runs.

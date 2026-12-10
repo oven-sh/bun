@@ -157,10 +157,13 @@ The build can't check `any`, type assertions, JavaScript or code that takes obje
 - When it reads a `Value` property, Bun creates the object and keeps it until you next assign the property. `token[key]`, `Object.values`, `console.log` and `structuredClone` do that. `JSON.stringify` doesn't, unless it has a replacer or the object has lost a property or gained an undeclared one.
 - What it creates, such as the result of `JSON.parse`, holds ordinary objects.
 
+So a walk such as `for (const key in node) visit(node[key])` undoes the saving for the whole tree. Have it skip the keys that hold a `Value`.
+
 Limits:
 
 - Each read of a `Value` checks that it's still stored inside its holder. Where it isn't, the read is several times slower than without these types.
-- Spreading a variable into a `Value` is slower than listing its properties. If the object has other keys at runtime, or has them in another order, the whole `Value` is stored as ordinary objects.
+- If an object that you spread into a `Value` has other keys at runtime, or has them in another order, the whole `Value` is stored as ordinary objects.
+- Spreading an object into a `Value` is about ten times slower than listing its properties, unless a literal with at most 12 properties created it.
 - The build doesn't report two reads that create the object: through a union whose members have different `Value` types under one name, and by a nested destructuring assignment.
 - Two `Exact` types with the same property names use eight bytes for a property whose type differs between them.
 - Ordinary objects with the same property names as an object that holds a `Value` can grow by 16 bytes.

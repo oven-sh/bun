@@ -326,26 +326,31 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
             self.lower_expression(hir[from].value)
         };
         self.set_position(hir[from].pos);
-        let copy = self.begin_copy(original);
-        let copy = object::finish_object(self, copy);
+        let keys: Vec<_> = part.names().map(|it| self.file.name_key(it)).collect();
         let names: Vec<&[u8]> = part
             .names()
             .map(|name| self.file.queries.atom_bytes(name))
             .collect();
         let names = self.file.intern_bytes(&names.join(&b','));
         let names = self.file.text_key(names);
-        let has_its_keys = self.builder.has_only_names(copy, names);
-        let other = self.create_block();
-        let split = self.split_on_truthiness(has_its_keys);
-        self.continue_if(split, other);
-        // The spread has run any getter, so these reads run no code.
-        for ((leaf, name), inner) in part.parts.iter().zip(part.names()).zip(&mut held.parts) {
-            let name = PropertyName::Constant(self.file.name_key(name));
-            let value = self.emit_get(copy, name);
-            self.hold_leaf_unboxed(leaf, inner, value);
-        }
-        self.jump(join);
-        self.continue_in(other);
+        // Goes on where the object does not have just these names, as data.
+        let mut try_take_leaves = |lowering: &mut Self, object| {
+            let other = lowering.create_block();
+            let has_its_keys = lowering.builder.has_only_names(object, names, &keys);
+            let split = lowering.split_on_truthiness(has_its_keys);
+            lowering.continue_if(split, other);
+            for ((leaf, &key), inner) in part.parts.iter().zip(&keys).zip(&mut held.parts) {
+                let value = lowering.emit_get(object, PropertyName::Constant(key));
+                lowering.hold_leaf_unboxed(leaf, inner, value);
+            }
+            lowering.jump(join);
+            (lowering.builder).set_frequency(other, BlockFrequency::Unlikely);
+            lowering.continue_in(other);
+        };
+        try_take_leaves(self, original);
+        let copy = self.begin_copy(original);
+        let copy = object::finish_object(self, copy);
+        try_take_leaves(self, copy);
         self.hold_other(held, copy);
         self.jump(join);
         self.continue_in(join);

@@ -1,15 +1,17 @@
 use super::view::NodeShape;
 use super::{DefaultHolder, PatternNode};
 use crate::ir::generated::{BlockRole, IteratorCompletion, IteratorKind};
-use crate::ir::{Edge, TypeTable, ValueId};
+use crate::ir::{Edge, LocalVariable, TypeTable, ValueId};
 use crate::lower::FunctionLowering;
 use crate::lower::control::{CleanupLanding, CleanupPath};
 use crate::lower::iteration::{IteratorStep, PatternShape};
 
+/// With `variables`, each element goes into the one at its place, and not to its target.
 pub(super) fn destructure_array(
     lowering: &mut FunctionLowering<'_, '_, '_, '_, '_>,
     node: PatternNode,
     value: ValueId,
+    variables: Option<&[LocalVariable]>,
 ) {
     let elements = lowering.file.pattern_elements(node);
     let has_rest = elements.last().is_some_and(|element| element.is_rest);
@@ -38,7 +40,10 @@ pub(super) fn destructure_array(
         };
         let holder = DefaultHolder::ArrayPattern;
         let read = super::apply_default(lowering, read, element.default, element.target, holder);
-        lowering.finish_target(element.target, prepared, read);
+        match variables {
+            Some(variables) => lowering.builder.write_variable(variables[index], read),
+            None => lowering.finish_target(element.target, prepared, read),
+        }
     }
     lowering.end_cleanup_per_exit(CleanupLanding::KeepsException, &mut |lowering, path| {
         lowering.set_position(position);

@@ -342,8 +342,10 @@ describe("Exact and Value", () => {
       console.log(sizeOf((i): Exact<{ x: string; y: Pos }> => ({ x: "a", y: { line: i, column: i } })));
       function* marks(i: int32): Generator<Exact<{ from: Pos; to: Pos }>> { yield { from: { line: i, column: 0 }, to: { line: i, column: 1 } }; }
       console.log(sizeOf(i => marks(i).next().value));
+      const behindProxy: Pos = new Proxy({ line: 1, column: 2 }, {});
+      console.log(sizeOf((): Exact<{ from: Pos; to: Pos }> => ({ from: { ...behindProxy }, to: { ...behindProxy } })));
       console.log(sizeOf(i => ({ x: i + 0.5, y: i + 0.25 })));`);
-    expect({ said, stdout }).toEqual({ said: [], stdout: "64\n64\n48\n48\n48\n" });
+    expect({ said, stdout }).toEqual({ said: [], stdout: "64\n64\n48\n48\n48\n48\n" });
   });
 
   test("the build refuses what would take more memory than they say", async () => {
@@ -395,7 +397,7 @@ describe("Exact and Value", () => {
     const { said, stdout } = await compile(`
       type Token = Exact<{ text: string; id: int32; isLast: boolean; at: Value<{ line: int32; scale: number }> }>;
       function* tokens(limit: number): Generator<Token> {
-        for (let i = 0; i < limit; i++) yield { text: "t", id: 1, isLast: true, at: { line: 2, scale: i } };
+        for (let i = 0; i < limit; i++) yield { text: "t", id: i | 0, isLast: true, at: { line: i | 2, scale: i } };
       }
       const all = [...tokens(2)];
       const generators = Object.getPrototypeOf(Object.getPrototypeOf((function* () {})())), { next } = generators;
@@ -410,7 +412,7 @@ describe("Exact and Value", () => {
       console.log(first() + " " + first(), all.map(token => token.at.scale).join(), JSON.stringify(all[3]));`);
     expect({ said, stdout }).toEqual({
       said: [],
-      stdout: `2 2 0,1,1,2,1,2 {"text":"t","id":1,"isLast":true,"at":{"line":2,"scale":2}}\n`,
+      stdout: `2 2 0,1,1,2,1,2 {"text":"t","id":2,"isLast":true,"at":{"line":2,"scale":2}}\n`,
     });
   });
 

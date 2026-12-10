@@ -518,7 +518,9 @@ describe("the default congestion controller", () => {
     // If the sender had to be killed, its output and the bytes it sent show where it hung.
     expect({ stderr, killed: proc.signalCode && { stdout, received } }).toEqual({ stderr: "", killed: null });
     // BBRv1 takes loop latency for the path and shrinks to its 4-packet floor, 5840 bytes. Cubic only reacts to loss.
-    expect(JSON.parse(stdout).minCwnd).toBeGreaterThanOrEqual(16 * 1024);
+    const { shrankWithoutLoss, minCwnd } = JSON.parse(stdout);
+    expect(shrankWithoutLoss).toBe(0);
+    expect(minCwnd).toBeGreaterThanOrEqual(16 * 1024);
     expect(exitCode).toBe(0);
   }, 20_000);
 });

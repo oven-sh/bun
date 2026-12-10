@@ -4011,7 +4011,8 @@ extern "C" uint32_t JSC__JSString__firstCharacters(const JSC::JSString* string, 
 // How many pieces the rope has. 0 for no rope or a substring (resolving it copies nothing), more than `capacity` pieces, or a surrogate pair that may be split.
 extern "C" uint32_t JSC__JSString__leavesOfRope(const JSC::JSString* string, BunString* leaves, uint32_t capacity)
 {
-    if (!string->isRope() || string->isSubstring())
+    // Another thread could resolve the rope, after which nothing keeps the pieces alive.
+    if (!string->isRope() || string->isSubstring() || JSC::threadsEnabled())
         return 0;
     static_assert(JSC::JSRopeString::CompactFibers::offsetOfLength() == 0 && JSC::JSRopeString::s_maxInternalRopeLength == 3);
     // Not a LeafIterator over the whole rope, which goes all the way down a deep one for its first piece.

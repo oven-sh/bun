@@ -33,7 +33,6 @@ class IDLAttribute {
 public:
     using Setter = bool(JSC::JSGlobalObject&, JSClass&, JSC::JSValue);
     using Getter = JSC::JSValue(JSC::JSGlobalObject&, JSClass&);
-    using StaticGetter = JSC::JSValue(JSC::JSGlobalObject&);
 
     template<Setter setter, CastedThisErrorBehavior shouldThrow = CastedThisErrorBehavior::Throw>
     static bool set(JSC::JSGlobalObject& lexicalGlobalObject, JSC::EncodedJSValue thisValue, JSC::EncodedJSValue encodedValue, JSC::PropertyName attributeName)
@@ -73,12 +72,6 @@ public:
 
             RELEASE_AND_RETURN(throwScope, (JSC::JSValue::encode(getter(lexicalGlobalObject, *thisObject))));
         }
-    }
-
-    template<StaticGetter getter, CastedThisErrorBehavior shouldThrow = CastedThisErrorBehavior::Throw>
-    static JSC::EncodedJSValue getStatic(JSC::JSGlobalObject& lexicalGlobalObject, JSC::EncodedJSValue, JSC::PropertyName)
-    {
-        return JSC::JSValue::encode(getter(lexicalGlobalObject));
     }
 };
 

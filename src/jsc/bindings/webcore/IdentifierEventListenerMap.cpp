@@ -1,8 +1,6 @@
 #include "config.h"
 #include "IdentifierEventListenerMap.h"
 
-#include "Event.h"
-#include "EventTarget.h"
 #include "JSEventListener.h"
 #include <wtf/MainThread.h>
 #include <wtf/StdLibExtras.h>

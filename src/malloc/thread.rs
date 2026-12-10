@@ -14,14 +14,16 @@ use crate::options::{self, Opt};
 use crate::page::Page;
 use crate::shard::Shard;
 use crate::spares::Spares;
-use crate::{arena, map, os, sample, scavenger, slab, stats, sweep};
+use crate::{arena, map, orphans, os, sample, scavenger, slab, stats, sweep};
 
 #[repr(C)]
 pub(crate) struct Thread {
     /// Of the main heap.
     pub(crate) main: Shard,
-    /// From 1.
+    /// From 1. New for each thread, which would otherwise take the orphans of the record's last one for its own.
     pub(crate) number: AtomicU32,
+    /// From 1. For locks: `number` wraps around, so two live threads can share it.
+    pub(crate) record_number: AtomicU32,
     pub(crate) park: AtomicU32,
     pub(crate) spares: Spares,
     /// For single slices and for runs of them, so that the two take new memory in different places.
@@ -58,7 +60,7 @@ impl Pooled for Thread {
     }
 
     fn init(&self, number: u32) {
-        self.number.set(number);
+        self.record_number.set(number);
     }
 }
 
@@ -145,6 +147,7 @@ impl Thread {
             return Some(os::tls::get());
         }
         let thread = THREADS.take()?;
+        thread.number.set(orphans::new_thread_number());
         thread.attach(&thread.main, &MAIN);
         os::tls::set(thread);
         os::call_at_thread_exit(thread);
@@ -265,7 +268,7 @@ impl Thread {
 mod fork {
     use super::*;
     use crate::shard::SHARDS;
-    use crate::{bitmap, heap, meta, orphans, profile};
+    use crate::{bitmap, heap, meta, profile};
 
     /// Once these are held, no record is added.
     static OUTER: [&Lock; 4] = [&INIT_LOCK, &THREADS.lock, &HEAPS.lock, &SHARDS.lock];

@@ -248,7 +248,7 @@ impl EventLoopDelayMonitor {
     }
 }
 
-pub(crate) use crate::jsc::abort_signal::Timeout as AbortSignalTimeout;
+pub(crate) use crate::jsc::AbortSignalTimeout;
 
 /// Ends a timer that script set, without running it. Runs no JS, and frees nothing but its owner.
 ///

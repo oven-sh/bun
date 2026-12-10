@@ -20,10 +20,11 @@ const EXISTS: usize = 5;
 const DECOMMITTED: usize = 6;
 
 /// Pages are listed by their longest free run. The last bin has the empty pages that are kept.
-pub(crate) const BINS: usize = 6;
+pub(crate) const BINS: usize = bin_of(LONGEST) + 2;
 pub(crate) const EMPTY_BIN: usize = BINS - 1;
 /// A shorter block is in a smaller class, unless it is here for its alignment.
 const SHORTEST: usize = 5;
+const LONGEST: usize = 16;
 
 /// `continues` without the units of the blocks that begin at `starts`.
 #[inline(always)]
@@ -31,13 +32,10 @@ fn without(continues: u64, starts: u64) -> u64 {
     continues & continues.wrapping_add((starts << 1) & continues)
 }
 
+/// One for each length from `SHORTEST`: only the first page of a bin is tried, and one that did not fit would hide the rest.
 #[inline(always)]
-fn bin_of(length: usize) -> usize {
-    if length < SHORTEST {
-        0
-    } else {
-        length.min(16) / 4
-    }
+const fn bin_of(length: usize) -> usize {
+    (length + 1).saturating_sub(SHORTEST)
 }
 
 /// A page of runs.
@@ -103,11 +101,9 @@ impl Runs {
     pub(crate) fn destination(self) -> Option<List> {
         let occupied = Some(self.occupied()).filter(|&it| it != 0)?;
         let free = self.words()[EXISTS].get() & !occupied;
-        let bins =
-            [SHORTEST, 8, 12, 16].map(|length| usize::from(bits::run_starts(free, length) != 0));
-        Some(match free {
-            0 => List::FULL,
-            _ => List::of_runs(self.class.into(), bins.iter().sum()),
+        Some(match bits::runs(free).map(|it| it.len()).max() {
+            None => List::FULL,
+            Some(length) => List::of_runs(self.class.into(), bin_of(length.min(LONGEST))),
         })
     }
 
@@ -186,9 +182,10 @@ impl Runs {
         fits.then_some(length << shift)
     }
 
-    /// The resident units without a live block.
+    /// The units of resident system pages that have no live block.
     pub(crate) fn idle_units(self) -> u64 {
-        self.words()[RESIDENT].get() & !self.occupied()
+        let per_page = os::page_size().div_ceil(self.unit_size());
+        bits::touched_groups(self.words()[RESIDENT].get(), per_page) & !self.occupied()
     }
 
     pub(crate) fn did_discard(self, units: u64, zeroed: u64) {

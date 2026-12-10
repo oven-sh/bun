@@ -3,13 +3,17 @@ use core::marker::PhantomData;
 use bun_collections::smallvec::SmallVec;
 use bun_core::{EncodedSlice, String};
 
-use super::{Error, InvariantLifetime, JsHeap, NotSend, Result};
+use super::{Error, InvariantLifetime, JsHandle, JsHeap, JsLocal, Maybe, NotSend, Result};
 use crate::regular_expression::Flags;
-use crate::{JSGlobalObject, JSValue};
+use crate::{JSGlobalObject, JSString, JSValue};
 
 /// A `JSC::RegExp`, the compiled pattern behind a `RegExp` object, held by a host call. It is a cell, but no JS value.
 #[derive(Clone, Copy)]
+#[repr(transparent)]
 pub struct JsRegExp<'a>(JSValue, InvariantLifetime<'a>, NotSend);
+
+// SAFETY: `repr(transparent)`.
+unsafe impl JsHandle for JsRegExp<'_> {}
 
 /// Where each group starts and ends, in code units. The start of one that took no part is negative.
 pub type Captures = SmallVec<[[i32; 2]; 8]>;
@@ -36,24 +40,6 @@ impl<'a> JsHeap<'a> {
         let flags = flags.iter().fold(0, |all, &flag| all | flag as u8);
         let reg_exp = JSC__RegExp__create(self.global_object(), pattern, flags);
         (!reg_exp.is_empty()).then_some(JsRegExp(reg_exp, PhantomData, PhantomData))
-    }
-}
-
-impl<'a> JsRegExp<'a> {
-    /// # Safety
-    /// `cell` is a `JSC::RegExp` that something holds for the call `heap` belongs to.
-    #[doc(hidden)]
-    #[inline]
-    pub unsafe fn from_extern(cell: JSValue, _: &JsHeap<'a>) -> Self {
-        Self(cell, PhantomData, PhantomData)
-    }
-
-    /// # Safety
-    /// JavaScript does not get the result.
-    #[doc(hidden)]
-    #[inline]
-    pub unsafe fn to_js(self) -> JSValue {
-        self.0
     }
 }
 
@@ -95,5 +81,55 @@ impl<'a> JsRegExp<'a> {
             true
         })
         .map_err(Error::pending)
+    }
+}
+
+bun_opaque::opaque_handle! {
+    /// `JSC::RegExpObject`.
+    pub struct RegExpObject;
+}
+
+unsafe extern "C" {
+    safe fn JSC__RegExpObject__pattern(object: JsLocal<'_, RegExpObject>) -> String;
+    safe fn JSC__RegExpObject__flags(
+        object: JsLocal<'_, RegExpObject>,
+        flags: &mut [u8; 16],
+    ) -> usize;
+    safe fn JSC__RegExpObject__copy<'a>(
+        object: JsLocal<'a, RegExpObject>,
+        heap: &JsHeap<'a>,
+    ) -> JsLocal<'a, RegExpObject>;
+    safe fn JSC__RegExpObject__tryCreate<'a>(
+        heap: &JsHeap<'a>,
+        pattern: JsLocal<'a, JSString>,
+        flags: JsLocal<'a, JSString>,
+    ) -> Maybe<'a, RegExpObject>;
+}
+
+impl<'a> JsLocal<'a, RegExpObject> {
+    /// As it was written.
+    pub fn pattern(self) -> String {
+        JSC__RegExpObject__pattern(self)
+    }
+
+    pub fn flags(self, letters: &mut [u8; 16]) -> &[u8] {
+        let count = JSC__RegExpObject__flags(self, letters);
+        &letters[..count]
+    }
+
+    /// With the same pattern and flags.
+    pub fn copy(self, heap: &JsHeap<'a>) -> Self {
+        JSC__RegExpObject__copy(self, heap)
+    }
+}
+
+impl<'a> JsHeap<'a> {
+    /// `None` if either is not valid.
+    pub fn create_reg_exp_object(
+        &self,
+        pattern: JsLocal<'a, JSString>,
+        flags: JsLocal<'a, JSString>,
+    ) -> Option<JsLocal<'a, RegExpObject>> {
+        JSC__RegExpObject__tryCreate(self, pattern, flags).get()
     }
 }

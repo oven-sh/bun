@@ -1,8 +1,6 @@
 use core::ffi::c_void;
 
-use crate::{
-    CppTask, JSGlobalObject, JSPromise, JSValue, Strong, Task, VirtualMachineRef as VirtualMachine,
-};
+use crate::{JSGlobalObject, JSPromise, JSValue, Strong, VirtualMachineRef as VirtualMachine};
 use bun_core::String as BunString;
 use bun_sourcemap::SourceProviderMap;
 use bun_sourcemap::parsed_source_map::AnySourceProvider;
@@ -85,23 +83,6 @@ pub fn report_unhandled_error(global: &JSGlobalObject, value: JSValue) {
     }
 }
 
-/// `ScriptExecutionContext::postTask` — the context addresses the thread's VM
-/// directly because it outlives the `Zig::GlobalObject` it was created with.
-// HOST_EXPORT(Bun__VM__queueTask, c)
-pub fn vm_queue_task(this: &VirtualMachine, task: crate::cpp_task::CppTask) {
-    crate::mark_binding!();
-    this.event_loop().enqueue_task(Task::new::<CppTask>(task));
-}
-
-/// [`vm_queue_task`] for a task that must let the loop poll I/O and timers
-/// first (a drain re-posting its own continuation).
-// HOST_EXPORT(Bun__VM__queueTaskAfterYield, c)
-pub fn vm_queue_task_after_yield(this: &VirtualMachine, task: crate::cpp_task::CppTask) {
-    crate::mark_binding!();
-    this.event_loop()
-        .enqueue_task_after_yield(Task::new::<CppTask>(task));
-}
-
 // HOST_EXPORT(Bun__handleRejectedPromise, c)
 /// `rejection_owner`: the `Bun.ModuleGraph` whose code rejected the promise
 /// (decided by promiseRejectionTracker when it happened), or null.
@@ -172,25 +153,6 @@ pub fn set_tls_reject_unauthorized_value(value: i32) {
     VirtualMachine::get()
         .default_tls_reject_unauthorized
         .set(Some(value != 0));
-}
-
-// HOST_EXPORT(Bun__getTLSRejectUnauthorizedValue, c)
-pub fn get_tls_reject_unauthorized_value() -> i32 {
-    if VirtualMachine::get().get_tls_reject_unauthorized() {
-        1
-    } else {
-        0
-    }
-}
-
-// HOST_EXPORT(Bun__isNoProxy, c)
-pub fn is_no_proxy(hostname: &[u8], port: u16) -> bool {
-    if hostname.is_empty() {
-        return false;
-    }
-    // SAFETY: VM singleton is process-lifetime.
-    let vm = VirtualMachine::get();
-    vm.env_loader().is_no_proxy(hostname, port)
 }
 
 // HOST_EXPORT(Bun__setVerboseFetchValue, c)

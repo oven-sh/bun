@@ -56,7 +56,6 @@ const noUnify: readonly string[] = [
   "src/jsc/bindings/BunProcess.cpp",
   "src/jsc/bindings/JSBuffer.cpp",
   "src/jsc/bindings/napi.cpp",
-  "src/jsc/bindings/webcore/SerializedScriptValue.cpp",
   "packages/bun-usockets/src/crypto/openssl.cpp",
 
   // Defines malloc and operator new; nothing else belongs in that translation unit.
@@ -85,7 +84,6 @@ const noUnify: readonly string[] = [
   // file in the bundle already parsed JSDOMConvertInterface.h /
   // JSDOMWrapperCache.h before the overload was visible.
   "src/jsc/bindings/webcore/JSDOMPromiseDeferred.cpp",
-  "src/jsc/bindings/webcore/JSMessageEventCustom.cpp",
   "src/jsc/bindings/sqlite/JSSQLStatement.cpp",
   "src/jsc/bindings/sqlite/NodeSqlite.cpp",
 

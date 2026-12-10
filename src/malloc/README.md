@@ -51,7 +51,8 @@ takes it back if it frees in it.
 
 The scavenger's thread purges slices that stay free, within `purge_delay`. A thread that is about to block calls
 `mi_on_thread_idle_start`, and the scavenger _sweeps_ it while it sleeps: it releases the thread's empty pages and discards
-the free parts of the others (`sweep.rs`).
+the free parts of the others (`sweep.rs`). Sweeps skip the orphans that are already swept, and the threads that have not woken
+since their last sweep. So a remote free in such a page always moves or posts it.
 
 On Linux and Windows, purged memory reads as zeros without being resident, so `calloc` does not touch it. macOS keeps
 the contents until it needs the memory, so there a purge first clears what is resident. A huge zeroed block that is mostly not

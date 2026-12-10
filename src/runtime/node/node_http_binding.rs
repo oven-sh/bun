@@ -5,8 +5,9 @@ use bun_jsc::{JSValue, JsResult};
 use bun_uws_sys::{Opcode, WebSocketBehavior};
 use bun_websocket::deflate::Params;
 
-use crate::generated_bindgen::node_http_binding::{BunServer, DeflateParams};
+use crate::generated_bindgen::node_http_binding::BunServer;
 use crate::generated_bindgen::socket_body::SocketHandle;
+use crate::generated_bindgen::web_socket::DeflateParams;
 use crate::server::{AnyServer, ServerWebSocket};
 use crate::socket::node_http_socket::{self, WebSocketUpgrade};
 
@@ -125,12 +126,7 @@ pub(crate) fn upgrade_socket_to_web_socket<'a>(
             flags & SKIP_UTF8_VALIDATION != 0,
             deflate.is_some(),
         ),
-        deflate_params: deflate.map(|deflate| Params {
-            server_max_window_bits: deflate.server_max_window_bits as u8,
-            client_max_window_bits: deflate.client_max_window_bits as u8,
-            server_no_context_takeover: deflate.server_no_context_takeover.into(),
-            client_no_context_takeover: deflate.client_no_context_takeover.into(),
-        }),
+        deflate_params: deflate.map(Params::from),
     };
     macro_rules! adopt {
         ($server:expr, $socket:expr) => {

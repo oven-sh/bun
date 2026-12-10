@@ -9,6 +9,9 @@
  */
 #include "root.h"
 
+#include "CodeGenerationFromStrings.h"
+#include <JavaScriptCore/OwedOutOfMemoryError.h>
+
 #include "JavaScriptCore/ErrorType.h"
 #include "JavaScriptCore/TopExceptionScope.h"
 #include "JavaScriptCore/Exception.h"
@@ -173,13 +176,12 @@
 #include "wtf/text/AtomString.h"
 #include "wtf/Scope.h"
 #include "HTTPHeaderNames.h"
+#include "HTTPParsers.h"
 #include "JSDOMPromiseDeferred.h"
 #include "JavaScriptCore/TestRunnerUtils.h"
 #include "JavaScriptCore/DateInstance.h"
 #include "JavaScriptCore/RegExpObject.h"
 #include "JavaScriptCore/PropertyNameArray.h"
-#include "webcore/JSAbortSignal.h"
-#include "JSAbortAlgorithm.h"
 
 #include "DOMFormData.h"
 #include "JSDOMFormData.h"
@@ -2892,6 +2894,44 @@ WebCore::FetchHeaders* WebCore__FetchHeaders__createFromJS(JSC::JSGlobalObject* 
     return &headers.leakRef();
 }
 
+extern "C" WebCore::FetchHeaders::Init* WebCore__HeadersInit__fromJS(JSC::JSGlobalObject* globalObject, JSC::EncodedJSValue value)
+{
+    auto scope = DECLARE_THROW_SCOPE(JSC::getVM(globalObject));
+    auto init = convert<IDLUnion<IDLSequence<IDLSequence<IDLByteString>>, IDLRecord<IDLByteString, IDLByteString>>>(*globalObject, JSC::JSValue::decode(value));
+    RETURN_IF_EXCEPTION(scope, nullptr);
+    return new WebCore::FetchHeaders::Init(WTF::move(init));
+}
+
+extern "C" WebCore::FetchHeaders::Init* WebCore__HeadersInit__copyOf(WebCore::FetchHeaders* headers)
+{
+    Vector<KeyValuePair<String, String>> pairs;
+    auto iterator = headers->createIterator(false);
+    while (auto pair = iterator.next())
+        pairs.append(WTF::move(*pair));
+    return new WebCore::FetchHeaders::Init(WTF::move(pairs));
+}
+
+extern "C" void WebCore__HeadersInit__delete(WebCore::FetchHeaders::Init* init)
+{
+    delete init;
+}
+
+extern "C" WebCore::FetchHeaders* WebCore__FetchHeaders__createFromInit(JSC::JSGlobalObject* globalObject, WebCore::FetchHeaders::Init* init)
+{
+    auto scope = DECLARE_THROW_SCOPE(JSC::getVM(globalObject));
+    auto headers = WebCore::FetchHeaders::create(WTF::move(*std::unique_ptr<WebCore::FetchHeaders::Init>(init)));
+    if (headers.hasException()) {
+        WebCore::propagateException(*globalObject, scope, headers.releaseException());
+        return nullptr;
+    }
+    return &headers.releaseReturnValue().leakRef();
+}
+
+extern "C" bool WebCore__isValidHTTPHeaderValue(const BunString* value)
+{
+    return WebCore::isValidHTTPHeaderValue(value->toWTFString(BunString::ZeroCopy));
+}
+
 JSC::EncodedJSValue WebCore__FetchHeaders__toJS(WebCore::FetchHeaders* headers, JSC::JSGlobalObject* lexicalGlobalObject)
 {
     Zig::GlobalObject* globalObject = static_cast<Zig::GlobalObject*>(lexicalGlobalObject);
@@ -3133,6 +3173,13 @@ WebCore::DOMURL* WebCore__DOMURL__cast_(JSC::EncodedJSValue JSValue0, JSC::VM* v
     return WebCoreCast<WebCore::JSDOMURL, WebCore::DOMURL>(JSValue0);
 }
 
+extern "C" BunString WebCore__DOMURL__validHref(WebCore::DOMURL* url)
+{
+    if (!url->href().isValid())
+        return { BunStringTag::Dead };
+    return Bun::toStringRef(url->href().string()).leak();
+}
+
 BunString WebCore__DOMURL__fileSystemPath(WebCore::DOMURL* arg0, int* errorCode)
 {
     const WTF::URL& url = arg0->href();
@@ -3234,6 +3281,23 @@ JSC::EncodedJSValue JSGlobalObject__createOutOfMemoryError(JSC::JSGlobalObject* 
 {
     JSObject* exception = createOutOfMemoryError(globalObject);
     return JSValue::encode(exception);
+}
+
+extern "C" BunString JSC__describeLimitOfHeap() { return Bun::toStringRef(describeLimitOfMarkedBlockCage()).leak(); }
+
+extern "C" JSC::EncodedJSValue JSC__createErrorForLimitOfHeap(JSC::JSGlobalObject* globalObject)
+{
+    return JSValue::encode(createOutOfMemoryError(globalObject, describeLimitOfMarkedBlockCage()));
+}
+
+extern "C" JSC::EncodedJSValue Bun__createCodeGenerationFromStringsError(JSC::JSGlobalObject* globalObject)
+{
+    return JSValue::encode(Bun::createCodeGenerationFromStringsError(globalObject));
+}
+
+extern "C" JSC::EncodedJSValue JSC__createStackOverflowError(JSC::JSGlobalObject* globalObject)
+{
+    return JSValue::encode(createStackOverflowError(globalObject));
 }
 
 static JSC::EncodedJSValue systemErrorToErrorInstance(const SystemError* arg0, JSC::JSGlobalObject* globalObject, JSC::ErrorType errorType)
@@ -3598,6 +3662,9 @@ size_t JSC__VM__heapSize(JSC::VM* arg0)
 {
     return arg0->heap.size();
 }
+
+extern "C" size_t JSC__VM__heapCapacity(JSC::VM* vm) { return vm->heap.capacity(); }
+extern "C" size_t JSC__VM__extraMemorySize(JSC::VM* vm) { return vm->heap.extraMemorySize(); }
 
 bool JSC__JSValue__isStrictEqual(JSC::EncodedJSValue l, JSC::EncodedJSValue r, JSC::JSGlobalObject* globalObject)
 {
@@ -4412,11 +4479,6 @@ JSC::EncodedJSValue EncodedSlice__external(const EncodedSlice* arg0, JSC::JSGlob
     }
 }
 
-JSC::EncodedJSValue EncodedSlice__toDOMExceptionInstance(const EncodedSlice* str, JSC::JSGlobalObject* globalObject, WebCore::ExceptionCode code)
-{
-    return JSValue::encode(createDOMException(globalObject, code, toStringCopy(*str)));
-}
-
 JSC::JSPromise*
 JSC__JSModuleLoader__loadAndEvaluateModule(JSC::JSGlobalObject* globalObject,
     const BunString* arg1)
@@ -4830,6 +4892,13 @@ void JSC__JSValue__forEach(JSC::EncodedJSValue JSValue0, JSC::JSGlobalObject* ar
         [ArgFn3, ctx](JSC::VM& vm, JSC::JSGlobalObject* global, JSC::JSValue value) -> void {
             ArgFn3(&vm, global, ctx, JSC::JSValue::encode(value));
         });
+}
+
+extern "C" void JSC__JSObject__forEachWithIteratorMethod(JSC::JSObject* iterable, JSC::JSGlobalObject* globalObject, JSC::JSObject* method, void* context, void (*callback)(JSC::VM*, JSC::JSGlobalObject*, void*, JSC::EncodedJSValue))
+{
+    JSC::forEachInIterable(*globalObject, iterable, method, [&](JSC::VM& vm, JSC::JSGlobalObject& globalObject, JSC::JSValue value) {
+        callback(&vm, &globalObject, context, JSC::JSValue::encode(value));
+    });
 }
 
 [[ZIG_EXPORT(nothrow)]] bool JSC__JSValue__isCallable(JSC::EncodedJSValue JSValue0)
@@ -5652,11 +5721,23 @@ enum class BuiltinNamesMap : uint8_t {
     cmd,
     errors,
     maxHeaderPairs,
+    line,
+    column,
+    sourceURL,
+    stack,
+    cause,
+    handleEvent,
+    then,
+    target,
+    code,
+    next,
+    iterator,
     // Private names below: set by builtins via $putByIdDirectPrivate, unreachable from user code.
     internal,
     sharedFd,
     defaultTimeout,
     fdIsWriteOnly,
+    detail,
 };
 
 static inline const JSC::Identifier& builtinNameMap(JSC::VM& vm, unsigned char name)
@@ -5733,6 +5814,39 @@ static inline const JSC::Identifier& builtinNameMap(JSC::VM& vm, unsigned char n
     case BuiltinNamesMap::maxHeaderPairs: {
         return clientData->builtinNames().maxHeaderPairsPublicName();
     }
+    case BuiltinNamesMap::line: {
+        return vm.propertyNames->line;
+    }
+    case BuiltinNamesMap::column: {
+        return vm.propertyNames->column;
+    }
+    case BuiltinNamesMap::sourceURL: {
+        return vm.propertyNames->sourceURL;
+    }
+    case BuiltinNamesMap::stack: {
+        return vm.propertyNames->stack;
+    }
+    case BuiltinNamesMap::cause: {
+        return vm.propertyNames->cause;
+    }
+    case BuiltinNamesMap::handleEvent: {
+        return clientData->builtinNames().handleEventPublicName();
+    }
+    case BuiltinNamesMap::then: {
+        return vm.propertyNames->then;
+    }
+    case BuiltinNamesMap::target: {
+        return vm.propertyNames->target;
+    }
+    case BuiltinNamesMap::code: {
+        return clientData->builtinNames().codePublicName();
+    }
+    case BuiltinNamesMap::next: {
+        return vm.propertyNames->next;
+    }
+    case BuiltinNamesMap::iterator: {
+        return vm.propertyNames->iteratorSymbol;
+    }
     case BuiltinNamesMap::internal: {
         return clientData->builtinNames().internalPrivateName();
     }
@@ -5744,6 +5858,9 @@ static inline const JSC::Identifier& builtinNameMap(JSC::VM& vm, unsigned char n
     }
     case BuiltinNamesMap::fdIsWriteOnly: {
         return clientData->builtinNames().fdIsWriteOnlyPrivateName();
+    }
+    case BuiltinNamesMap::detail: {
+        return clientData->builtinNames().detailPrivateName();
     }
     default: {
         ASSERT_NOT_REACHED();
@@ -5778,6 +5895,38 @@ JSC::EncodedJSValue JSC__JSValue__fastGet(JSC::EncodedJSValue JSValue0, JSC::JSG
         }
     }
     return JSC::JSValue::encode(Bun::getIfPropertyExistsPrototypePollutionMitigationUnsafe(vm, globalObject, object, property));
+}
+
+extern "C" JSC::EncodedJSValue JSC__JSObject__getByBuiltinName(JSC::JSObject* object, JSC::JSGlobalObject* globalObject, unsigned char name)
+{
+    auto& vm = JSC::getVM(globalObject);
+    auto scope = DECLARE_THROW_SCOPE(vm);
+    JSC::JSValue value = object->get(globalObject, builtinNameMap(vm, name));
+    RETURN_IF_EXCEPTION(scope, {});
+    return JSC::JSValue::encode(value);
+}
+
+extern "C" JSC::EncodedJSValue JSC__JSObject__getIfExistsByBuiltinName(JSC::JSObject* object, JSC::JSGlobalObject* globalObject, unsigned char name)
+{
+    return JSC::JSValue::encode(object->getIfPropertyExists(globalObject, builtinNameMap(JSC::getVM(globalObject), name)));
+}
+
+extern "C" void JSC__JSObject__putDirectByBuiltinName(JSC::JSObject* object, JSC::JSGlobalObject* globalObject, unsigned char name, JSC::EncodedJSValue value, bool isEnumerable)
+{
+    RELEASE_ASSERT(object->type() != JSC::WebAssemblyGCObjectType);
+    auto& vm = JSC::getVM(globalObject);
+    object->putDirect(vm, builtinNameMap(vm, name), JSC::JSValue::decode(value), isEnumerable ? 0 : static_cast<unsigned>(JSC::PropertyAttribute::DontEnum));
+}
+
+// Empty if there is no such property, or if it is an accessor.
+extern "C" JSC::EncodedJSValue JSC__JSObject__getOwnDataByBuiltinName(JSC::JSObject* object, JSC::JSGlobalObject* globalObject, unsigned char name)
+{
+    auto& vm = JSC::getVM(globalObject);
+    auto scope = DECLARE_THROW_SCOPE(vm);
+    JSC::PropertyDescriptor descriptor;
+    bool found = object->getOwnPropertyDescriptor(globalObject, builtinNameMap(vm, name), descriptor);
+    RETURN_IF_EXCEPTION(scope, {});
+    return found && descriptor.isDataDescriptor() ? JSC::JSValue::encode(descriptor.value()) : JSC::encodedJSValue();
 }
 
 __attribute__((__always_inline__)) bool JSC__JSValue__toBoolean(JSC::EncodedJSValue JSValue0)
@@ -6367,130 +6516,6 @@ extern "C" void JSC__JSGlobalObject__queueMicrotaskJob(JSC::JSGlobalObject* arg0
     globalObject->vm().queueMicrotask(WTF::move(task));
 }
 
-extern "C" WebCore::AbortSignal* WebCore__AbortSignal__new(JSC::JSGlobalObject* globalObject)
-{
-    Zig::GlobalObject* thisObject = uncheckedDowncast<Zig::GlobalObject>(globalObject);
-    auto* context = thisObject->currentScriptExecutionContext();
-    RefPtr<WebCore::AbortSignal> abortSignal = WebCore::AbortSignal::create(context);
-    return abortSignal.leakRef();
-}
-
-extern "C" JSC::EncodedJSValue WebCore__AbortSignal__create(JSC::JSGlobalObject* globalObject)
-{
-    Zig::GlobalObject* thisObject = uncheckedDowncast<Zig::GlobalObject>(globalObject);
-    auto* context = thisObject->currentScriptExecutionContext();
-    auto abortSignal = WebCore::AbortSignal::create(context);
-
-    return JSValue::encode(toJSNewlyCreated<IDLInterface<WebCore::AbortSignal>>(*globalObject, *uncheckedDowncast<JSDOMGlobalObject>(globalObject), WTF::move(abortSignal)));
-}
-extern "C" JSC::EncodedJSValue WebCore__AbortSignal__toJS(WebCore::AbortSignal* arg0, JSC::JSGlobalObject* globalObject)
-{
-    WebCore::AbortSignal* abortSignal = reinterpret_cast<WebCore::AbortSignal*>(arg0);
-
-    return JSValue::encode(toJS<IDLInterface<WebCore::AbortSignal>>(*globalObject, *uncheckedDowncast<JSDOMGlobalObject>(globalObject), *abortSignal));
-}
-
-extern "C" void WebCore__AbortSignal__incrementPendingActivity(WebCore::AbortSignal* arg0)
-{
-    WebCore::AbortSignal* abortSignal = reinterpret_cast<WebCore::AbortSignal*>(arg0);
-    abortSignal->incrementPendingActivityCount();
-}
-
-extern "C" void WebCore__AbortSignal__decrementPendingActivity(WebCore::AbortSignal* arg0)
-{
-    WebCore::AbortSignal* abortSignal = reinterpret_cast<WebCore::AbortSignal*>(arg0);
-    abortSignal->decrementPendingActivityCount();
-}
-
-extern "C" void WebCore__AbortSignal__signal(WebCore::AbortSignal* arg0, JSC::JSGlobalObject* globalObject, uint8_t reason)
-{
-    WebCore::AbortSignal* abortSignal = reinterpret_cast<WebCore::AbortSignal*>(arg0);
-    abortSignal->signalAbort(
-        globalObject,
-        static_cast<WebCore::CommonAbortReason>(reason));
-}
-
-extern "C" JSC::EncodedJSValue WebCore__AbortSignal__reasonIfAborted(WebCore::AbortSignal* signal, JSC::JSGlobalObject* globalObject, CommonAbortReason* reason)
-{
-    if (signal->aborted()) {
-        *reason = signal->commonReason();
-        if (signal->commonReason() != WebCore::CommonAbortReason::None) {
-            return JSValue::encode(jsUndefined());
-        }
-
-        return JSValue::encode(signal->jsReason(*globalObject));
-    }
-
-    return {};
-}
-
-extern "C" bool WebCore__AbortSignal__aborted(WebCore::AbortSignal* arg0)
-{
-    WebCore::AbortSignal* abortSignal = reinterpret_cast<WebCore::AbortSignal*>(arg0);
-    return abortSignal->aborted();
-}
-
-// Same value the JS `signal.reason` getter returns: lazily materializes the
-// `DOMException` for a common abort reason and caches it, so repeated reads
-// (native or JS) observe the identical object.
-extern "C" JSC::EncodedJSValue WebCore__AbortSignal__jsReason(WebCore::AbortSignal* signal, JSC::JSGlobalObject* globalObject)
-{
-    return JSC::JSValue::encode(signal->jsReason(*globalObject));
-}
-
-extern "C" AbortSignalTimeout* WebCore__AbortSignal__getTimeout(WebCore::AbortSignal* arg0)
-{
-    WebCore::AbortSignal* abortSignal = reinterpret_cast<WebCore::AbortSignal*>(arg0);
-    if (!abortSignal->hasActiveTimeoutTimer()) {
-        return nullptr;
-    }
-    return abortSignal->getTimeout();
-}
-
-extern "C" void WebCore__AbortSignal__cancelTimer(WebCore::AbortSignal* abortSignal)
-{
-    abortSignal->cancelTimer();
-}
-
-extern "C" WebCore::AbortSignal* WebCore__AbortSignal__ref(WebCore::AbortSignal* abortSignal)
-{
-    abortSignal->ref();
-    return abortSignal;
-}
-
-extern "C" void WebCore__AbortSignal__unref(WebCore::AbortSignal* abortSignal)
-{
-    abortSignal->deref();
-}
-
-extern "C" void WebCore__AbortSignal__cleanNativeBindings(WebCore::AbortSignal* abortSignal, void* arg1)
-{
-    abortSignal->cleanNativeBindings(arg1);
-}
-
-extern "C" WebCore::AbortSignal* WebCore__AbortSignal__addListener(WebCore::AbortSignal* abortSignal, void* ctx, void (*callback)(void* ctx, JSC::EncodedJSValue reason))
-{
-    if (abortSignal->aborted()) {
-        auto* context = static_cast<WebCore::EventTarget*>(abortSignal)->scriptExecutionContext();
-        auto reason = context ? abortSignal->jsReason(*context->jsGlobalObject()) : abortSignal->reason().getValue(jsNull());
-        callback(ctx, JSC::JSValue::encode(reason));
-        return abortSignal;
-    }
-    abortSignal->addNativeCallback(std::make_tuple(ctx, callback));
-    return abortSignal;
-}
-extern "C" WebCore::AbortSignal* WebCore__AbortSignal__fromJS(JSC::EncodedJSValue value)
-{
-    JSC::JSValue decodedValue = JSC::JSValue::decode(value);
-    if (decodedValue.isEmpty())
-        return nullptr;
-    WebCore::JSAbortSignal* object = dynamicDowncast<WebCore::JSAbortSignal>(decodedValue);
-    if (!object)
-        return nullptr;
-
-    return reinterpret_cast<WebCore::AbortSignal*>(&object->wrapped());
-}
-
 CPP_DECL double JSC__JSValue__getUnixTimestamp(JSC::EncodedJSValue timeValue)
 {
     JSC::JSValue decodedValue = JSC::JSValue::decode(timeValue);
@@ -6804,7 +6829,7 @@ CPP_DECL JSC::EncodedJSValue WebCore__DOMFormData__createFromURLQuery(JSC::JSGlo
         auto scope = DECLARE_THROW_SCOPE(globalObject->vm());
         return Bun::ERR::STRING_TOO_LONG(scope, globalObject);
     }
-    auto formData = DOMFormData::create(globalObject->scriptExecutionContext(), str);
+    auto formData = DOMFormData::create(str);
     if (formData.hasException()) [[unlikely]] {
         auto scope = DECLARE_THROW_SCOPE(globalObject->vm());
         WebCore::propagateException(*globalObject, scope, formData.releaseException());
@@ -6816,7 +6841,7 @@ CPP_DECL JSC::EncodedJSValue WebCore__DOMFormData__createFromURLQuery(JSC::JSGlo
 CPP_DECL JSC::EncodedJSValue WebCore__DOMFormData__create(JSC::JSGlobalObject* arg0)
 {
     Zig::GlobalObject* globalObject = static_cast<Zig::GlobalObject*>(arg0);
-    auto formData = DOMFormData::create(globalObject->scriptExecutionContext());
+    auto formData = DOMFormData::create();
     return JSValue::encode(toJSNewlyCreated(arg0, globalObject, WTF::move(formData)));
 }
 

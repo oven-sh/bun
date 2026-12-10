@@ -328,6 +328,13 @@ impl Group {
     fn purgeable(&self) -> u64 {
         self.available(Want::Any) & self.unpurged()
     }
+
+    /// The free granules that have unpurged slices, all of which are `aged`.
+    fn due(&self, aged: u64, granule: usize) -> u64 {
+        let (free, unpurged) = (self.available(Want::Any), self.unpurged());
+        bits::whole_groups(free & (aged | !unpurged), granule)
+            & bits::touched_groups(unpurged, granule)
+    }
 }
 
 impl Arena {
@@ -669,6 +676,7 @@ impl Arena {
     }
 
     /// `mask` has unpurged slices that the caller took and that hold no block.
+    /// One that is committed need not be unpurged.
     #[expect(unsafe_code)]
     fn purge_taken(&self, index: usize, mask: u64) {
         let group = &self.groups[index];
@@ -686,11 +694,12 @@ impl Arena {
                 map::records(start, run.len()).for_each(|it| _ = it.give_back_bitmap());
             }
             stats::COMMITTED.sub(bits::count(group.dirty.get() & mask) * SLICE);
+            let unpurged = group.unpurged() & mask;
             clear_bits(&group.dirty, mask);
             clear_bits(&group.charged, mask);
             clear_bits(&group.aged, mask);
             match purged {
-                os::Purged::Undefined => set_bits(&group.stale, mask),
+                os::Purged::Undefined => set_bits(&group.stale, unpurged),
                 _ => clear_bits(&group.stale, mask),
             }
             clear_bits(&group.stale, cleared);
@@ -724,10 +733,16 @@ impl Arena {
             let _guard = PURGE_LOCK.lock();
             let group = &self.groups[index];
             let aged = if everything { !0 } else { group.aged.get() };
-            let due = bits::whole_groups(group.purgeable() & aged, granule);
+            let due = group.due(aged, granule);
             if due != 0 {
                 let taken = due & !group.used.fetch_or(due, SeqCst);
-                self.purge_taken(index, taken & group.unpurged());
+                // A huge page also makes the slices resident that are not dirty.
+                let committed = !self.uncommitted(Part {
+                    group: index,
+                    mask: !0,
+                    offset: 0,
+                });
+                self.purge_taken(index, taken & (group.unpurged() | committed));
                 group.used.fetch_and(!taken, SeqCst);
                 self.announce(index);
                 self.purge_records(index * 64);
@@ -737,7 +752,7 @@ impl Arena {
             group.aged.set(left);
             if left == 0 {
                 self.skip_from_now_on(index, Want::Dirty);
-            } else if bits::whole_groups(left, granule) != 0 {
+            } else if group.due(left, granule) != 0 {
                 scavenger::schedule_purge();
             }
         }

@@ -135,9 +135,11 @@ fn free_elsewhere(address: usize, page: &'static Page, index: u16) {
     if !page.has_remote.load(SeqCst) {
         page.has_remote.swap(true, SeqCst);
     }
-    let list = page.published_list();
+    // In this order: a sweep lists the page with a plain store before it sets the flag.
+    let (is_swept, list) = (page.is_swept.load(SeqCst), page.published_list());
     let may_move = match kind {
         _ if matches!(list, List::NONE | List::HELD | List::CURRENT) => false,
+        _ if is_swept && (list.is_of_orphans() || thread_had_its_sweep(page)) => true,
         Kind::Slab(slab) => {
             let used = bitmap[word].get() & !(freed | bit);
             let is_put_off = interest.is_some() && is_adopted_for_one_block(slab) && used != 0;
@@ -148,6 +150,11 @@ fn free_elsewhere(address: usize, page: &'static Page, index: u16) {
     if may_move {
         did_free_remotely(page, heap, list);
     }
+}
+
+#[inline]
+fn thread_had_its_sweep(page: &Page) -> bool {
+    page.thread.get().is_some_and(scavenger::has_had_its_sweep)
 }
 
 /// Judges by the one word that changed, where it can.
@@ -164,11 +171,15 @@ fn slab_may_move(page: &Page, slab: Slab, list: List, word: usize, used: u64) ->
 #[inline(never)]
 fn did_free_remotely(page: &'static Page, heap: &'static Heap, list: List) {
     if list.is_of_orphans() {
-        if orphans::has_outgrown(page, list) && orphans::hold(page, heap) {
-            orphans::abandon(page);
+        let has_outgrown = orphans::has_outgrown(page, list);
+        if (has_outgrown || page.is_swept.get()) && orphans::hold(page, heap) {
+            match has_outgrown {
+                true => orphans::abandon(page),
+                false => orphans::put_back(page),
+            }
         }
     } else if !page.is_in_inbox.load(SeqCst)
-        && page.destination().is_none_or(|it| it.0 != list)
+        && (thread_had_its_sweep(page) || page.destination().is_none_or(|it| it.0 != list))
         && !page.is_in_inbox.swap(true, SeqCst)
         && let Some(thread) = page.thread.get()
     {

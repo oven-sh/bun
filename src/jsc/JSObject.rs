@@ -584,6 +584,7 @@ impl<'a> JsLocal<'a, OrdinaryElements> {
         which: SparseIndices,
         indices: &mut Vec<u32>,
     ) -> Result<(), AllocError> {
+        let _locker = crate::js_threads::Locker::shared_cell(self.to_js());
         let count = self.sparse_element_count();
         indices
             .try_reserve(count as usize)

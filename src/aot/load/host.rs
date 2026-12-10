@@ -17,7 +17,7 @@ use bun_sema::fold::Decisions;
 use bun_sema::hir::{self, CallId, ExprId, ExprKind, File, NodeData, StmtId, StmtKind};
 use bun_sema::hir_from_data::{DataValue, FOLDER_OF_DATABASE, HostValue};
 use bun_sema::module_format::ModuleFormat;
-use bun_sema::program::{HostLoader, HostModuleId};
+use bun_sema::program::{HostLoader, HostModuleId, THREAD_DECLARATIONS_PATH};
 use bun_sema::resolve::{
     CodeHost, CodeImportForm, CodeImportKind, CodeParseRequest, CodeRead, CodeRequest,
     ComputedCodeRequest, EarlyTransformRequest, ExternalKind, FileSearch, FileStamp, FinishedFile,
@@ -584,6 +584,9 @@ impl<'a> LoadHost<'a> {
         }
         if path == compiler_declarations::PATH {
             return ServedBy::Declarations(compiler_declarations::TEXT);
+        }
+        if path == THREAD_DECLARATIONS_PATH {
+            return ServedBy::Declarations(runtime_types::thread_declarations());
         }
         if path == runtime_types::GLOBALS_THAT_NOTHING_DECLARES_PATH {
             return ServedBy::Declarations(runtime_types::globals_that_nothing_declares());
@@ -1576,10 +1579,11 @@ impl CodeHost for LoadHost<'_> {
     }
 
     fn declarations_beside_bun_types(&self, are_installed: bool) -> Vec<Vec<u8>> {
+        let mut files = vec![THREAD_DECLARATIONS_PATH.to_vec()];
         if !self.input.options.load.runs_tests {
-            return Vec::new();
+            return files;
         }
-        let mut files = vec![runtime_types::OTHER_NAMES_OF_TEST_RUNNER_PATH.to_vec()];
+        files.push(runtime_types::OTHER_NAMES_OF_TEST_RUNNER_PATH.to_vec());
         if !are_installed {
             files.push(runtime_types::GLOBALS_OF_TEST_RUNNER.to_vec());
         }

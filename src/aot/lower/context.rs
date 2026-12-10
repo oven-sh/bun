@@ -135,6 +135,7 @@ pub struct LoweringOptions {
     pub counts_executions: bool,
     pub runs_tests: bool,
     pub divides_small_files: bool,
+    pub uses_threads: bool,
 }
 
 pub struct LoweringInputs<'a> {

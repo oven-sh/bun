@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/node/net.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 7c389cbcd55dcc602ed1b6e500151a220a5767f2893156419fa62f22c272bbe1.
+// Written against that file with the SHA-256 db847ef9834eb2ff3cd721646e3cf489fbd408aa72981d14389302ba2341d28c.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // Hardcoded module "node:net"
@@ -65,6 +65,11 @@ const kUpgradeClientTLS: typeof netSymbols.kUpgradeClientTLS = netSymbols.kUpgra
 const kVerifyError: typeof netSymbols.kVerifyError = netSymbols.kVerifyError;
 const { addServerAbortSignalOption } = require("internal/net/server_abort_signal");
 const AsyncContextFrame = require("internal/async_context_frame");
+if (USES_THREADS) {
+  const nothing = () => undefined;
+  Object.$defineProperty(readInProgress, "socket", require("internal/threads").perThread(nothing));
+  Object.$defineProperty(readInProgress, "chunk", require("internal/threads").perThread(nothing));
+}
 
 type SocketHandle = $Node.SocketHandle<$Node.Socket>;
 type ListenerHandle = $Node.ListenerHandle;
@@ -2366,6 +2371,7 @@ function startReadingNT(self) {
 }
 
 Socket.prototype.connect = function connect(this: $Node.Socket, ...args) {
+  if (USES_THREADS) require("internal/threads").checkOwner(this, "A socket");
   $debug("Socket.prototype.connect");
   // The closed handle cancels its queued write from the event loop. By then that would fail this connection.
   if (this.destroyed && this[kWriteReq]) onWriteComplete(this, this[kWriteReq].writeHandle, uv().UV_ECANCELED);
@@ -3821,6 +3827,7 @@ Server.prototype.unref = function unref(this: $Node.NetServer) {
 };
 
 Server.prototype.close = function close(this: $Node.NetServer, callback?: (err?: Error) => void) {
+  if (USES_THREADS) require("internal/threads").checkOwner(this._handle, "A listening socket");
   this[kClusterListeningId] = (this[kClusterListeningId] || 0) + 1;
   if (typeof callback === "function") {
     if (!this._handle) {

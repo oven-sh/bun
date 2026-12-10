@@ -184,6 +184,10 @@ function pushWithList(cb: TickCallback, args: unknown[], frame: Frame): void {
 
 function pushWithInitHooks(cb: TickCallback, args: unknown[] | undefined, frame: Frame): void {
   const tock = newTickObject(cb, args, frame);
+  if (USES_THREADS) {
+    require("internal/process/thread_ticks").runInitHooks(tock);
+    return pushTickObject(tock);
+  }
   const asyncId = asyncHooksTick.newAsyncId();
   const count = tickInitHooks.length;
   const hooks = $newArrayWithSize<(typeof tickInitHooks)[number]>(count);
@@ -213,6 +217,10 @@ function start(process: NodeJS.Process, marker: any, processTicksAndRejections: 
 function pushInsideNextTick(cb: TickCallback, args: unknown[] | undefined, frame: Frame): void {
   ("has no frames");
   const tock = newTickObject(cb, args, frame);
+  if (USES_THREADS) {
+    require("internal/process/thread_ticks").runInitHooks(tock);
+    return pushTickObject(tock);
+  }
   const asyncId = asyncHooksTick.newAsyncId();
   const count = tickInitHooks.length;
   const hooks = $newArrayWithSize<(typeof tickInitHooks)[number]>(count);

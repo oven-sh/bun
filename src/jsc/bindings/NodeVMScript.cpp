@@ -13,6 +13,7 @@
 
 #include "NodeVMScriptFetcher.h"
 #include "../vm/NodeVMRunTermination.h"
+#include "SharedNative.h"
 
 #include <bit>
 
@@ -202,6 +203,7 @@ JSC_DEFINE_HOST_FUNCTION(scriptConstructorConstruct, (JSGlobalObject * globalObj
 
 JSC::UnlinkedProgramCodeBlock* NodeVMScript::unlinkedCodeBlockFor(JSGlobalObject* globalObject, JSC::ParserError& error)
 {
+    JSC::EngineLocker locker { JSC::EngineLock::Code };
     VM& vm = JSC::getVM(globalObject);
     OptionSet<JSC::CodeGenerationMode> codeGenerationMode = globalObject->defaultCodeGenerationMode();
 
@@ -225,12 +227,14 @@ JSValue NodeVMScript::evaluate(JSGlobalObject* globalObject, NakedPtr<JSC::Excep
 
 void NodeVMScript::cacheBytecode()
 {
+    JSC::EngineLocker locker { JSC::EngineLock::Code };
     m_cachedBytecode = getBytecode(globalObject(), JSC::SourceCodeType::ProgramType, m_source);
     m_cachedDataProduced = m_cachedBytecode != nullptr;
 }
 
 JSC::JSUint8Array* NodeVMScript::getBytecodeBuffer()
 {
+    JSC::EngineLocker locker { JSC::EngineLock::Code };
     auto scope = DECLARE_THROW_SCOPE(vm());
     if (!m_options.produceCachedData) {
         return nullptr;
@@ -305,6 +309,8 @@ void NodeVMScript::destroy(JSCell* cell)
 
 static JSC::EncodedJSValue runInContext(NodeVMGlobalObject* globalObject, NodeVMScript* script, JSValue optionsArg, bool allowStringInPlaceOfOptions = false)
 {
+    if (globalObject->hasOwnMicrotaskQueue() && Bun::throwIfOfAnotherThread(globalObject, globalObject)) [[unlikely]]
+        return {};
     VM& vm = JSC::getVM(globalObject);
     auto scope = DECLARE_THROW_SCOPE(vm);
 

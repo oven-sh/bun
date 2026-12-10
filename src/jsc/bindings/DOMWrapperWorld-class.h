@@ -1,12 +1,13 @@
 #pragma once
 
 #include "root.h"
+#include "SharedNative.h"
 
 #include <wtf/Forward.h>
 
 namespace WebCore {
 
-class DOMWrapperWorld : public RefCounted<DOMWrapperWorld> {
+class DOMWrapperWorld : public Bun::SharedRefCounted<DOMWrapperWorld> {
 public:
     static Ref<DOMWrapperWorld> create(JSC::VM& vm)
     {

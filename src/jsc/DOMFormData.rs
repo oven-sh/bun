@@ -34,6 +34,12 @@ unsafe extern "C" {
         arg4: &EncodedSlice,
     ) -> bool;
     safe fn WebCore__DOMFormData__count(arg0: &DOMFormData) -> usize;
+    safe fn WebCore__DOMFormData__copy(arg0: &DOMFormData) -> DOMFormDataRef;
+    fn WebCore__DOMFormData__deref(arg0: *mut DOMFormData);
+}
+
+bun_opaque::owned_handle! {
+    pub DOMFormDataRef(DOMFormData) => WebCore__DOMFormData__deref;
 }
 
 impl DOMFormData {
@@ -82,6 +88,11 @@ impl DOMFormData {
         crate::call_false_is_throw(global, || {
             WebCore__DOMFormData__appendBlob(self, global, name_, blob, filename_)
         })
+    }
+
+    /// With threads, a copy that no other thread can change while its entries are borrowed.
+    pub fn snapshot(&self) -> Option<DOMFormDataRef> {
+        crate::js_threads::enabled().then(|| WebCore__DOMFormData__copy(self))
     }
 
     pub fn count(&self) -> usize {

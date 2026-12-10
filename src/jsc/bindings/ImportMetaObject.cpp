@@ -90,7 +90,7 @@ ImportMetaObject* ImportMetaObject::create(JSC::JSGlobalObject* globalObject, co
 ImportMetaObject* ImportMetaObject::create(JSC::JSGlobalObject* globalObject, JSValue specifierOrURL)
 {
     if (WebCore::DOMURL* url = WebCoreCast<WebCore::JSDOMURL, WebCore::DOMURL>(JSValue::encode(specifierOrURL))) {
-        return create(globalObject, url->href().string());
+        return create(globalObject, url->lockedHref());
     }
 
     WTF::String specifier = specifierOrURL.toWTFString(globalObject);
@@ -315,8 +315,7 @@ extern "C" JSC::EncodedJSValue functionImportMeta__resolveSyncPrivate(JSC::JSGlo
 
     if (!isESM) {
         if (globalObject) [[likely]] {
-            if (globalObject->hasOverriddenModuleResolveFilenameFunction) [[unlikely]] {
-                JSValue overrideHandler = globalObject->m_moduleResolveFilenameOverride.get();
+            if (JSValue overrideHandler = globalObject->m_moduleResolveFilenameOverride.get()) [[unlikely]] {
                 JSC::CallData overrideCallData = JSC::getCallData(overrideHandler);
                 if (overrideCallData.type == JSC::CallData::Type::None) [[unlikely]] {
                     return JSC::throwVMTypeError(lexicalGlobalObject, scope, "Module._resolveFilename is not a function"_s);

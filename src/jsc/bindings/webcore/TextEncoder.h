@@ -28,12 +28,13 @@
 #include <wtf/RefCounted.h>
 #include <wtf/RefPtr.h>
 #include <wtf/text/WTFString.h>
+#include "SharedNative.h"
 
 // THIS FILE IS UNUSED
 // IT EXISTS TO MAKE THE BINDINGS HAPPY
 namespace WebCore {
 
-class TextEncoder : public RefCounted<TextEncoder> {
+class TextEncoder : public Bun::SharedRefCounted<TextEncoder> {
 public:
     static Ref<TextEncoder> create() { return adoptRef(*new TextEncoder); }
 

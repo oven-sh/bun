@@ -153,6 +153,7 @@ impl CronJob {
         let vm = global.bun_vm();
         if vm.hot_reload.get() == HotReload::Hot
             && vm.worker_ref().is_none()
+            && !vm.is_js_thread()
             && let Some(state) = try_runtime_state()
         {
             let entry = Strong::create(js_value, global);

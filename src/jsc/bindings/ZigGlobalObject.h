@@ -157,6 +157,7 @@ public:
     JSC::Structure* setDOMStructure(WebCore::DOMStructureSlot slot, JSC::Structure* structure)
     {
         ASSERT(!m_domStructures[static_cast<size_t>(slot)]);
+        JSC::publicationFence();
         m_domStructures[static_cast<size_t>(slot)].set(vm(), this, structure);
         didCreateDOMStructure(structure);
         return structure;

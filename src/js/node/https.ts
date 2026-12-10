@@ -410,6 +410,12 @@ function Agent(options): void {
     map: {},
     list: [],
   };
+  if (USES_THREADS)
+    Object.$defineProperty(
+      this,
+      "_sessionCache",
+      require("internal/threads").perThread(() => ({ map: {}, list: [] })),
+    );
 }
 $toClass(Agent, "Agent", http.Agent);
 Agent.prototype.createConnection = createConnection;
@@ -430,7 +436,12 @@ function poolKeyPart(value: unknown): unknown {
   if (pem != null) return poolKeyPart(pem);
   // Any other object (a Blob, a BunFile) has no contents to read here: key it by identity.
   let id = WeakMapPrototypeGet.$call(poolKeyObjectIds, value);
-  if (id === undefined) WeakMapPrototypeSet.$call(poolKeyObjectIds, value, (id = ++poolKeyObjectCount));
+  if (id === undefined)
+    WeakMapPrototypeSet.$call(
+      poolKeyObjectIds,
+      value,
+      (id = USES_THREADS ? require("internal/threads").exclusively(() => ++poolKeyObjectCount) : ++poolKeyObjectCount),
+    );
   return `[object #${id}]`;
 }
 

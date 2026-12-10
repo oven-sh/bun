@@ -43,6 +43,7 @@ typedef void (*URLSearchParams__toStringCallback)(void* ctx, const EncodedSlice*
 
 extern "C" void URLSearchParams__toString(WebCore::URLSearchParams* urlSearchParams, void* ctx, URLSearchParams__toStringCallback callback)
 {
+    Bun::NativeLocker locker { *urlSearchParams };
     String str = urlSearchParams->toString();
     auto slice = Zig::toEncodedSlice(str);
     callback(ctx, &slice);
@@ -88,9 +89,8 @@ static ExceptionOr<Vector<KeyValuePair<String, String>>> parseSearch(const Strin
     return URLSearchParams::parseURLEncodedForm(search.startsWith('?') ? StringView(search).substring(1) : StringView(search));
 }
 
-URLSearchParams::URLSearchParams(Vector<KeyValuePair<String, String>>&& pairs, DOMURL* associatedURL)
-    : m_associatedURL(associatedURL)
-    , m_pairs(WTF::move(pairs))
+URLSearchParams::URLSearchParams(Vector<KeyValuePair<String, String>>&& pairs)
+    : m_pairs(WTF::move(pairs))
 {
 }
 
@@ -101,12 +101,12 @@ URLSearchParams::URLSearchParams(const Vector<KeyValuePair<String, String>>& pai
 
 URLSearchParams::~URLSearchParams() = default;
 
-ExceptionOr<Ref<URLSearchParams>> URLSearchParams::create(const String& init, DOMURL* associatedURL)
+ExceptionOr<Ref<URLSearchParams>> URLSearchParams::createFromSearch(const String& init)
 {
     auto pairs = parseSearch(init);
     if (pairs.hasException())
         return pairs.releaseException();
-    return adoptRef(*new URLSearchParams(pairs.releaseReturnValue(), associatedURL));
+    return adoptRef(*new URLSearchParams(pairs.releaseReturnValue()));
 }
 
 ExceptionOr<Ref<URLSearchParams>> URLSearchParams::create(std::variant<Vector<Vector<String>>, Vector<KeyValuePair<String, String>>, String>&& variant)
@@ -119,7 +119,7 @@ ExceptionOr<Ref<URLSearchParams>> URLSearchParams::create(std::variant<Vector<Ve
             if (!tryAppendPair(pairs, { pair[0], pair[1] })) [[unlikely]]
                 return Exception { OutOfMemoryError };
         }
-        return adoptRef(*new URLSearchParams(WTF::move(pairs))); }, [&](const Vector<KeyValuePair<String, String>>& pairs) -> ExceptionOr<Ref<URLSearchParams>> { return adoptRef(*new URLSearchParams(pairs)); }, [&](const String& string) -> ExceptionOr<Ref<URLSearchParams>> { return create(string, nullptr); });
+        return adoptRef(*new URLSearchParams(WTF::move(pairs))); }, [&](const Vector<KeyValuePair<String, String>>& pairs) -> ExceptionOr<Ref<URLSearchParams>> { return adoptRef(*new URLSearchParams(pairs)); }, [&](const String& string) -> ExceptionOr<Ref<URLSearchParams>> { return createFromSearch(string); });
     return std::visit(visitor, variant);
 }
 
@@ -210,15 +210,15 @@ String URLSearchParams::toString() const
 
 void URLSearchParams::updateURL()
 {
-    if (m_associatedURL)
-        m_associatedURL->markSearchParamsDirty();
+    m_didChange = true;
 }
 
-ExceptionOr<void> URLSearchParams::updateFromAssociatedURL()
+ExceptionOr<void> URLSearchParams::updateFromAssociatedURL(const String& search)
 {
-    ASSERT(m_associatedURL);
+    Bun::NativeLocker locker { *this };
+    m_didChange = false;
     m_pairs.clear();
-    auto pairs = parseSearch(m_associatedURL->search());
+    auto pairs = parseSearch(search);
     if (pairs.hasException())
         return pairs.releaseException();
     m_pairs = pairs.releaseReturnValue();

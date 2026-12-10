@@ -143,6 +143,7 @@ fn lower_library_file_for(
         counts_executions: false,
         runs_tests: false,
         divides_small_files: false,
+        uses_threads: false,
     };
     let mut lowered = lower_program(&files, options);
     assert_eq!(lowered.len(), 2, "the entry point and the library file");

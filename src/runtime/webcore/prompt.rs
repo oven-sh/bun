@@ -5,10 +5,29 @@ use bun_collections::VecExt as _;
 use bun_core::EncodedSlice;
 use bun_core::Output;
 use bun_jsc::EncodedSliceJsc as _;
-use bun_jsc::bindgen::{JsLocal, JsScope};
+use bun_jsc::bindgen::{JsHeap, JsLocal, JsScope};
+
+/// One thread at a time waits for a line. The JavaScript heap is not used meanwhile.
+struct StdinTurn {
+    // First, so that it is released before this thread can wait for a collection.
+    _lock: bun_threading::MutexGuard,
+    _blocking: bun_core::js_threads::Blocking,
+}
+
+impl StdinTurn {
+    /// A collection can run until it is dropped.
+    fn take(_: &JsHeap<'_>) -> Self {
+        static STDIN: bun_threading::Mutex = bun_threading::Mutex::new();
+        let _blocking = bun_core::js_threads::Blocking::enter();
+        Self {
+            _lock: STDIN.lock_guard(),
+            _blocking,
+        }
+    }
+}
 
 /// https://html.spec.whatwg.org/multipage/timers-and-user-prompts.html#dom-alert
-pub(crate) fn alert(message: Option<&[u8]>) {
+pub(crate) fn alert(heap: &JsHeap<'_>, message: Option<&[u8]>) {
     let output = Output::writer();
 
     // 2. If the method was invoked with no arguments, then let message be the empty string; otherwise, let message be the method's first argument.
@@ -45,6 +64,7 @@ pub(crate) fn alert(message: Option<&[u8]>) {
     Output::flush();
 
     // 7. Optionally, pause while waiting for the user to acknowledge the message.
+    let _turn = StdinTurn::take(heap);
     let mut reader = Output::stdin_reader();
     loop {
         let Ok(byte) = reader.take_byte() else { break };
@@ -57,7 +77,7 @@ pub(crate) fn alert(message: Option<&[u8]>) {
     // *  Again, not necessary in a server context.
 }
 
-pub(crate) fn confirm(message: Option<&[u8]>) -> bool {
+pub(crate) fn confirm(heap: &JsHeap<'_>, message: Option<&[u8]>) -> bool {
     let output = Output::writer();
 
     if let Some(message) = message {
@@ -92,6 +112,7 @@ pub(crate) fn confirm(message: Option<&[u8]>) -> bool {
     Output::flush();
 
     // 6. Pause until the user responds either positively or negatively.
+    let _turn = StdinTurn::take(heap);
     let mut reader = Output::stdin_reader();
 
     let Ok(first_byte) = reader.take_byte() else {
@@ -284,9 +305,8 @@ pub(crate) fn prompt<'a>(
         });
 
     // 7. Pause while waiting for the user's response.
-    // `bun.Output.buffered_stdin.reader()` — process-global 4 KiB buffered stdin.
-    // SAFETY: process-global static; prompt() runs single-threaded on the JS
-    // main thread, so the exclusive borrow is sound for this scope.
+    let turn = StdinTurn::take(&cx.heap);
+    // SAFETY: only this function uses the process-global buffer, and only while it has the turn.
     let reader: &mut bun_core::output::BufferedStdin =
         unsafe { &mut *Output::buffered_stdin_reader() };
     let mut second_byte: Option<u8> = None;
@@ -359,6 +379,8 @@ pub(crate) fn prompt<'a>(
         input.truncate(input.len() - 1);
     }
 
+    drop(turn);
+
     debug_assert!(!input.is_empty());
 
     // 8. Let result be null if the user aborts, or otherwise the string
@@ -370,5 +392,5 @@ pub(crate) fn prompt<'a>(
     // *  Too complex for server context.
 
     // 9. Return result.
-    Ok(result.to_js(global))
+    Ok(result.to_js(cx.global()))
 }

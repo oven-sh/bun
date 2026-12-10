@@ -557,7 +557,7 @@ describe("cookie name parsing from Cookie header", () => {
 // The value of a cookie made from a cookie string is the text of that string.
 // toString() must not percent-encode that text a second time.
 describe("the value of a cookie made from a cookie string", () => {
-  // Each value is an RFC 6265 cookie-value in which every "%" starts an escape.
+  // Each value is an RFC 6265 cookie-value.
   const keptPairs = [
     "a=b%20c",
     "sid=s%3Aabc",
@@ -573,19 +573,17 @@ describe("the value of a cookie made from a cookie string", () => {
     'q="b%20c"',
     'e=""',
     "n=",
-  ];
-  // [pair, the pair that toString() writes]. These values have a "%" that does not start an escape.
-  const strayPercentPairs: [string, string][] = [
-    ["a=100%", "a=100%25"],
-    ["a=50%-off", "a=50%25-off"],
-    ["a=%zz", "a=%25zz"],
-    ["a=a%2", "a=a%252"],
-    ["a=%", "a=%25"],
-    ["a=x%%20y", "a=x%25%2520y"],
-    ["a=a%2Gb", "a=a%252Gb"],
-    ["a=%G2", "a=%25G2"],
-    ["a=%u00e9", "a=%25u00e9"],
-    ['a="a%"', "a=%22a%25%22"],
+    // a "%" that does not start an escape
+    "a=100%",
+    "a=50%-off",
+    "a=%zz",
+    "a=a%2",
+    "a=%",
+    "a=x%%20y",
+    "a=a%2Gb",
+    "a=%G2",
+    "a=%u00e9",
+    'a="a%"',
   ];
   // [pair, the pair that toString() writes]. These values keep the bytes that Bun 1.4.3 writes.
   const encodedPairs: [string, string][] = [
@@ -603,7 +601,6 @@ describe("the value of a cookie made from a cookie string", () => {
     ['a=abc"', "a=abc%22"],
     ['a=b"c', "a=b%22c"],
     ['a="', "a=%22"],
-    ...strayPercentPairs,
     // one such character sends the whole value to the encoder
     ["a=b%20c d", "a=b%2520c%20d"],
     ["a=caf\u00e9%20x", "a=caf%C3%A9%2520x"],
@@ -714,21 +711,11 @@ describe("the value of a cookie made from a cookie string", () => {
     ]);
   });
 
-  // Bun.CookieMap reads a "%" that does not start an escape as U+FFFD. So toString() percent-encodes
-  // a parsed value that has one, and Bun.CookieMap reads the text back.
   test("Bun.CookieMap reads back a written value with a '%' that does not start an escape", () => {
-    const readBack = strayPercentPairs.map(([pair]) => {
-      const written = Bun.Cookie.parse(pair).toString().split(";")[0];
-      return new Bun.CookieMap(written).get("a");
-    });
-    expect(readBack).toEqual(strayPercentPairs.map(([pair]) => valueOf(pair)));
-  });
-
-  // When this test passes, Bun.CookieMap keeps such a "%", and toString() can write these values as parsed.
-  // Then remove the "%" check from isEncodedCookieValue in Cookie.cpp and move strayPercentPairs into keptPairs.
-  test.failing("Bun.CookieMap reads a '%' that does not start an escape without U+FFFD", () => {
-    const read = strayPercentPairs.map(([pair]) => new Bun.CookieMap(pair).get("a")!);
-    expect(read.filter(value => value.includes("\uFFFD"))).toEqual([]);
+    const pairs = keptPairs.filter(pair => /%(?![0-9a-f]{2})/i.test(pair));
+    const readBack = pairs.map(pair => new Bun.CookieMap(Bun.Cookie.parse(pair).toString().split(";")[0]).get("a"));
+    expect(readBack).toEqual(pairs.map(pair => new Bun.CookieMap(pair).get("a")));
+    expect(readBack.filter(value => !value || value.includes("\uFFFD"))).toEqual([]);
   });
 });
 

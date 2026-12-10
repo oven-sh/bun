@@ -249,8 +249,6 @@ static bool isEncodedCookieValue(std::span<const CharacterType> value)
         value = value.subspan(1, value.size() - 2);
     for (size_t i = 0; i < value.size(); i++) {
         if (!isCookieOctet(value[i])) return false;
-        // CookieMap reads a '%' that does not start an escape back as U+FFFD, so a value with one stays percent-encoded.
-        if (value[i] == '%' && (value.size() - i < 3 || !isASCIIHexDigit(value[i + 1]) || !isASCIIHexDigit(value[i + 2]))) return false;
     }
     return true;
 }

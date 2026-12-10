@@ -44,7 +44,7 @@ describe.concurrent("run-shell", () => {
       name: "a shell file",
       files: { "script.sh": `touch MARKER\necho "start` },
       args: ["script.sh"],
-      expectedStderr: "error: Failed to run script.sh due to error Unclosed double quote\n",
+      expectedStderr: "error: Failed to run script.sh: Unclosed double quote\n",
     },
     {
       name: "a package.json script run by the Bun shell",
@@ -57,7 +57,7 @@ describe.concurrent("run-shell", () => {
       args: ["run", "--shell=bun", "apostrophe"],
       expectedStderr:
         "$ touch MARKER && echo it's done\n" +
-        "error: Failed to run script apostrophe due to error Unclosed single quote\n",
+        "error: Failed to run script apostrophe: Unclosed single quote\n",
     },
   ])("$name that ends inside an open quote is refused", async ({ files, args, expectedStderr }) => {
     using dir = tempDir("run-shell-unclosed-quote", files);

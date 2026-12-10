@@ -11878,8 +11878,7 @@ declare module "bun" {
      * one exception. A cookie that was made from a cookie string
      * ({@link Cookie.parse} or `new Bun.Cookie(cookieString)`), and whose
      * `value` was not assigned since, keeps the value text of that string.
-     * This applies when the text is a `cookie-value` of RFC 6265 section 4.1.1
-     * in which two hex digits follow every `%`. A `cookie-value` is printable
+     * This applies when the text is a `cookie-value` of RFC 6265 section 4.1.1. A `cookie-value` is printable
      * ASCII other than space, `"`, `,`, `;` and `\`, optionally inside one
      * pair of double quotes.
      *

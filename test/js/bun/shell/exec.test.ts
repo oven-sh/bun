@@ -26,7 +26,7 @@ describe("bun exec", () => {
       .stdout("")
       .stderr((stderr, dir) =>
         expect(normalizeBunSnapshot(stderr, dir)).toBe(
-          "error: Failed to run script <dir>/[eval] due to error Unclosed double quote",
+          "error: Failed to run script <dir>/[eval]: Unclosed double quote",
         ),
       )
       .exitCode(1)

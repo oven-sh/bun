@@ -4,6 +4,7 @@
 #include "BunProcess.h"
 #include "GeneratedGlobalScope.h"
 #include "BunCompiledModules.h"
+#include "BunJSThreads.h"
 #include "BunSignalActions.h"
 #include "ObjectBindings.h"
 #include "OutPtr.h"
@@ -927,6 +928,9 @@ JSC_DEFINE_HOST_FUNCTION(Process_functionExit, (JSC::JSGlobalObject * globalObje
     auto throwScope = DECLARE_THROW_SCOPE(vm);
     auto* zigGlobal = defaultGlobalObject(globalObject);
     auto process = zigGlobal->processObject();
+
+    TurnToExit turn { vm };
+    RETURN_IF_EXCEPTION(throwScope, {});
 
     auto code = callFrame->argument(0);
 
@@ -4914,6 +4918,8 @@ JSC_DEFINE_HOST_FUNCTION(Process_functionReallyExit, (JSGlobalObject * globalObj
 {
     auto& vm = JSC::getVM(globalObject);
     auto throwScope = DECLARE_THROW_SCOPE(vm);
+    TurnToExit turn { vm };
+    RETURN_IF_EXCEPTION(throwScope, {});
     uint8_t exitCode = 0;
     JSValue arg0 = callFrame->argument(0);
     if (arg0.isAnyInt()) {

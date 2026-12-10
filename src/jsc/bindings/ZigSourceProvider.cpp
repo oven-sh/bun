@@ -112,11 +112,13 @@ Ref<SourceProvider> SourceProvider::create(
         return toSourceOrigin(sourceURLString, isBuiltin);
     };
 
+    // The provider can outlive the thread that loads it.
+    void* rootBunVM = WebCore::clientData(globalObject->vm().rootVM())->bunVM;
     const auto getProvider = [&]() -> Ref<SourceProvider> {
         auto origin = getSourceOrigin();
         if (auto bytecode = resolvedSource.bytecode_cache.take()) {
             auto provider = adoptRef(*new SourceProvider(
-                globalObject->bunVM(),
+                rootBunVM,
                 resolvedSource,
                 string.isNull() ? Ref { *StringImpl::empty() } : Ref { *string.impl() },
                 JSC::SourceTaintedOrigin::Untainted,
@@ -129,7 +131,7 @@ Ref<SourceProvider> SourceProvider::create(
         }
 
         return adoptRef(*new SourceProvider(
-            globalObject->bunVM(),
+            rootBunVM,
             resolvedSource,
             string.isNull() ? Ref { *StringImpl::empty() } : Ref { *string.impl() },
             JSC::SourceTaintedOrigin::Untainted,

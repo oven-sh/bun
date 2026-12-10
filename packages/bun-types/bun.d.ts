@@ -3990,7 +3990,16 @@ declare module "bun" {
     compile?: boolean | Bun.Build.CompileTarget | CompileBuildOptions;
   }
 
-  type AotReport = "text" | "json" | "guards" | "guards-json" | "trim" | "allocations" | "forms" | "statistics";
+  type AotReport =
+    | "text"
+    | "json"
+    | "guards"
+    | "guards-json"
+    | "trim"
+    | "allocations"
+    | "sharing"
+    | "forms"
+    | "statistics";
 
   interface TrimOptions {
     /**
@@ -4187,6 +4196,7 @@ declare module "bun" {
      * - `"guards-json"`: the same, one JSON object per line
      * - `"trim"`: which Bun and Node.js APIs the program uses, and why `trim` kept or removed each feature
      * - `"allocations"`: where each object is allocated (stack, heap or removed), and why
+     * - `"sharing"`: which reads and writes can race with another thread, and why
      * - `"forms"`: how many operations of each kind compiled to inline code, to a call of shared code, or to a call into the runtime
      * - `"statistics"`: what the build counted, one name and number per line
      *

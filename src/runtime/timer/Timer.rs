@@ -298,9 +298,7 @@ impl All {
                 Self::timer_id_from_digits(string.latin1())
             }
         } else {
-            if let Some(timeout) = timer.as_class_ref::<TimeoutObject>() {
-                timeout.cancel();
-            }
+            TimeoutObject::clear(timer);
             None
         };
         if let Some(id) = id {
@@ -474,7 +472,9 @@ pub(crate) fn fake_request_animation_frame_export(
         JSValue::js_number((now_ns + to_next_frame * NS_PER_MS) as f64 / NS_PER_MS as f64),
         clock,
     );
-    timeout.to_primitive().map(JSValue::js_number_from_uint64)
+    timeout
+        .read_id(timeout.to_js())
+        .map(JSValue::js_number_from_uint64)
 }
 
 // HOST_EXPORT(Bun__FakeTimers__queueTick, c)
@@ -520,9 +520,7 @@ pub(crate) fn clear_immediate_export(global: &JSGlobalObject, id: JSValue) -> Js
     if id.is_number() || id.is_string_literal() {
         return All::clear_timeout(global, id);
     }
-    if let Some(immediate) = id.as_class_ref::<ImmediateObject>() {
-        immediate.cancel();
-    }
+    ImmediateObject::clear(id);
     Ok(JSValue::UNDEFINED)
 }
 

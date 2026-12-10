@@ -28,7 +28,9 @@ use bun_jsc::AbortSignalRef;
 use bun_jsc::EncodedSliceJsc as _;
 use bun_jsc::HasJsRef as _;
 use bun_jsc::StringJsc as _;
+use bun_jsc::bindgen::threads::{Claimable, Sharing};
 use bun_jsc::bindgen::{JsLocal, JsScope, JsStructure, JsWrapper};
+use bun_jsc::js_threads::{self, SharedStateLock};
 use bun_ptr::RefPtr;
 use bun_ptr::weak_ptr::WeakPtrData;
 
@@ -78,8 +80,9 @@ pub(crate) struct Request {
     ref_count: Cell<u32>,
     /// Bun.serve's RequestContext holds a weak reference, which can outlive the wrapper.
     pub(crate) weak_ptr_data: WeakPtrData,
-    /// Only script has it, and its body is no stream. `sharedWhile` in `docs/project/bindgen.mdx`.
-    pub(crate) is_shared: Cell<bool>,
+    sharing: Cell<Sharing>,
+    /// Other threads fill `url` and `headers` through `request_context`, and set its cookies.
+    pub(crate) head_lock: SharedStateLock,
     pub(crate) flags: Flags,
     // We must report a consistent value for this
     reported_estimated_size: Cell<usize>,
@@ -136,6 +139,28 @@ impl crate::webcore::body::BodyOwnerJs for Request {
     }
 }
 
+impl Claimable for Request {
+    fn struct_of(value: JSValue) -> *mut Self {
+        js::struct_of(value)
+    }
+    fn sharing(&self) -> &Cell<Sharing> {
+        &self.sharing
+    }
+    fn move_to_this_thread(&self, wrapper: JSValue) {
+        bun_removable_features::call_removable!(
+            Bodies,
+            Abort,
+            Request::create_stand_in,
+            self,
+            wrapper
+        );
+    }
+    /// What is left has no use for a stream.
+    fn stand_in(wrapper: JSValue) -> JSValue {
+        js::stream_get_cached(wrapper).expect("it has moved")
+    }
+}
+
 impl BodyMixin for Request {
     #[inline]
     fn get_body_value(&self) -> &mut BodyValue {
@@ -188,6 +213,7 @@ impl Request {
 
     /// Copies the URL and headers out of `req`, which is `None` for HTTP/2 and HTTP/3.
     pub(crate) fn detach_uws_request(&self, req: Option<&bun_uws::Request>) {
+        let _locker = self.head_lock.lock();
         if self.ensure_url().is_err() {
             self.url.set(BunString::EMPTY);
         }
@@ -209,6 +235,7 @@ impl Request {
         &self,
         global_this: &JSGlobalObject,
     ) -> JsResult<&FetchHeaders> {
+        let _locker = self.head_lock.lock();
         if let Some(headers) = self.headers.get() {
             // headers is already set
             return Ok(headers);
@@ -244,6 +271,7 @@ impl Request {
     }
 
     pub(crate) fn get_fetch_headers_unless_empty(&self) -> Option<&FetchHeaders> {
+        let _locker = self.head_lock.lock();
         if self.headers.get().is_none() {
             if let Some(req) = AnyRequestContext::get_request(&self.request_context) {
                 // we have a request context, so we can get the headers from it
@@ -261,13 +289,38 @@ impl Request {
     /// This should only be called by the JS code. use getFetchHeaders to get the current headers or ensureFetchHeaders to get the headers and create them if they don't exist.
     pub(crate) fn get_headers(&self, cx: &mut JsScope<'_>) -> JsResult<JSValue> {
         let global_this = cx.global();
+        if js_threads::enabled() {
+            return self.get_headers_with_threads(global_this);
+        }
         Ok(self.ensure_fetch_headers(global_this)?.to_js(global_this))
+    }
+
+    #[inline(never)]
+    fn get_headers_with_threads(&self, global: &JSGlobalObject) -> JsResult<JSValue> {
+        if self.sharing.get() == Sharing::Moved {
+            let stand_in = Self::stand_in(self.js_ref.get().get());
+            // SAFETY: the wrapper of `self` keeps it alive.
+            return unsafe { &*js::struct_of(stand_in) }.get_headers_with_threads(global);
+        }
+        let locker = self.head_lock.lock();
+        // Nothing but the body could say what they are.
+        if self.sharing.get() == Sharing::Owned
+            && !self.has_fetch_headers()
+            && AnyRequestContext::get_request(&self.request_context).is_none()
+            && let Some(wrapper) = self.wrapper_of_another_thread()
+        {
+            wrapper.throw_belongs_to_another_thread(global)?;
+        }
+        let headers = self.ensure_fetch_headers(global)?;
+        drop(locker);
+        Ok(headers.to_js(global))
     }
 
     pub(crate) fn clone_headers(
         &self,
         global_this: &JSGlobalObject,
     ) -> JsResult<Option<HeadersRef>> {
+        let _locker = self.head_lock.lock();
         if self.headers.get().is_none() {
             if let Some(uws_req) = AnyRequestContext::get_request(&self.request_context) {
                 self.headers.set(Some(HeadersRef::create_from_uws(uws_req)));
@@ -286,6 +339,7 @@ impl Request {
     }
 
     pub(crate) fn get_content_type(&self) -> Option<bun_core::Utf8Bytes<'_>> {
+        let _locker = self.head_lock.lock();
         // The header list has what the handler changed, so the request it was made from comes second.
         if let Some(headers) = self.headers.get() {
             if let Some(value) = headers.fast_get(HTTPHeaderName::ContentType) {
@@ -311,6 +365,7 @@ impl Request {
 
     #[bun_uws::uws_callback(export = "Request__setCookiesOnRequestContext")]
     pub(crate) fn ffi_set_cookies_on_request_context(&self, cookie_map: Option<&CookieMap>) {
+        let _locker = self.head_lock.lock();
         self.request_context.get().set_cookies(cookie_map);
     }
 
@@ -360,7 +415,8 @@ impl Request {
             request_context: Cell::new(AnyRequestContext::NULL),
             ref_count: Cell::new(1),
             weak_ptr_data: WeakPtrData::EMPTY,
-            is_shared: Cell::new(false),
+            sharing: Cell::new(Sharing::Owned),
+            head_lock: SharedStateLock::new(),
             reported_estimated_size: Cell::new(0),
         }
     }
@@ -389,11 +445,61 @@ impl Request {
 
     /// For one that no server knows of.
     fn for_script(self) -> RefPtr<Self> {
-        self.is_shared.set(
-            bun_jsc::js_threads::enabled()
-                && !matches!(self.get_body_value(), BodyValue::Locked(_)),
-        );
+        if js_threads::enabled() && !matches!(self.body_value(), BodyValue::Locked(_)) {
+            self.sharing.set(Sharing::Shared);
+        }
         RefPtr::new(self)
+    }
+
+    /// Only this thread may use `signal`. The others go through its JS object.
+    #[inline]
+    fn prepare_for_threads(&self, wrapper: JSValue, global: &JSGlobalObject) {
+        if js_threads::enabled()
+            && let Some(signal) = self.signal.get()
+        {
+            js::signal_set_cached(wrapper, global, signal.to_js(global));
+        }
+    }
+
+    #[inline]
+    fn wrapper_of_another_thread(&self) -> Option<JSValue> {
+        if !js_threads::enabled() {
+            return None;
+        }
+        (self.js_ref.get().try_get()).filter(|it| it.belongs_to_another_thread())
+    }
+
+    fn signal_for_this_thread(&self) -> Option<AbortSignalRef> {
+        match self.wrapper_of_another_thread() {
+            Some(wrapper) => AbortSignal::ref_from_js(js::signal_get_cached(wrapper)?),
+            None => self.signal.get().clone(),
+        }
+    }
+
+    fn with_parts(&self, headers: Option<HeadersRef>, body: BodyValue) -> Self {
+        let (url, signal) = (self.url.get().clone(), self.signal_for_this_thread());
+        Self::from_members(url, self.method.clone(), headers, signal, body, self.flags)
+    }
+
+    fn create_stand_in(&self, wrapper: JSValue) {
+        let global = bun_jsc::virtual_machine::VirtualMachine::get().global();
+        let body = core::mem::replace(self.get_body_value(), BodyValue::Used);
+        let stand_in = RefPtr::new(self.with_parts(self.headers.replace(None), body));
+        js::stream_set_cached(wrapper, global, stand_in.wrap(global).to_js());
+    }
+
+    /// A copy of one that is shared, and stays so.
+    pub(crate) fn snapshot(&self, global: &JSGlobalObject) -> JsResult<JSValue> {
+        let headers = self.clone_headers(global)?;
+        let copy = self.with_parts(headers, self.get_body_value().snapshot(global));
+        Ok(copy.for_script().to_js(global))
+    }
+
+    /// The context is about to go away.
+    #[inline]
+    pub(crate) fn leave_context(&self) {
+        let _locker = self.head_lock.lock();
+        self.request_context.set(AnyRequestContext::NULL);
     }
 
     /// As `to_js`, for code that goes on to use the struct.
@@ -406,8 +512,15 @@ impl Request {
         this.set_js_ref_weak();
 
         this.check_body_stream_ref(global_object);
+        this.prepare_for_threads(this.to_js(), global_object);
         this
     }
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn Request__prepareForThreads(wrapper: JsWrapper<'_, Request>, global: &JSGlobalObject) {
+    wrapper.set_js_ref_weak();
+    Request::wrapped_by(wrapper).prepare_for_threads(wrapper.to_js(), global);
 }
 
 // C++ side defines `extern "C" SYSV_ABI` (JSBunRequest.cpp).
@@ -595,6 +708,10 @@ impl Request {
 
     pub(crate) fn get_signal(&self, cx: &mut JsScope<'_>) -> JSValue {
         let global_this = cx.global();
+        // It has none, or `prepare_for_threads` would have cached it.
+        if js_threads::enabled() {
+            return AbortSignal::create(global_this);
+        }
         // Already have a C++ instance
         if let Some(signal) = self.signal.get() {
             return signal.to_js(global_this);
@@ -625,6 +742,7 @@ impl Request {
     }
 
     pub(crate) fn get_referrer(&self, cx: &mut JsScope<'_>) -> JSValue {
+        let _locker = self.head_lock.lock();
         let global_object = cx.global();
         if let Some(headers_ref) = self.headers.get() {
             if let Some(referrer) = headers_ref.get(b"referrer", global_object) {
@@ -736,6 +854,7 @@ impl Request {
     }
 
     pub(crate) fn ensure_url(&self) -> Result<(), AllocError> {
+        let _locker = self.head_lock.lock();
         if !self.url.get().is_empty() {
             return Ok(());
         }
@@ -879,7 +998,8 @@ impl Request {
             request_context: Cell::new(AnyRequestContext::NULL),
             ref_count: Cell::new(1),
             weak_ptr_data: WeakPtrData::EMPTY,
-            is_shared: Cell::new(false),
+            sharing: Cell::new(Sharing::Owned),
+            head_lock: SharedStateLock::new(),
             reported_estimated_size: Cell::new(0),
         }
     }
@@ -1070,6 +1190,7 @@ impl Request {
         let this_value = structure.create(&cx.heap, request);
         this_value.set_js_ref_weak();
         Self::wrapped_by(this_value).check_body_stream_ref(cx.global());
+        Self::wrapped_by(this_value).prepare_for_threads(this_value.to_js(), cx.global());
         Ok(this_value)
     }
 
@@ -1081,8 +1202,25 @@ impl Request {
         let cx = cx.js_thread();
         let global_this = cx.global();
         self.throw_if_body_unusable(global_this)?;
-        let js_wrapper = self.clone(&cx)?.for_script().to_js(global_this);
-        self.sync_cloned_body_stream_caches(this_value.to_js(), js_wrapper, global_this);
+        if self.sharing.get() == Sharing::Shared {
+            return self.clone_shared(this_value.to_js(), &cx);
+        }
+        self.clone_owned(this_value.to_js(), &cx)
+    }
+
+    #[inline(never)]
+    fn clone_shared(&self, wrapper: JSValue, cx: &bun_jsc::JsThread<'_>) -> JsResult<JSValue> {
+        if !self.get_body_value().yields_bytes_once() {
+            return self.snapshot(cx.global());
+        }
+        let owned = js::from_js(&wrapper).expect("it is shared and locked");
+        owned.clone_owned(owned.to_js(), cx)
+    }
+
+    fn clone_owned(&self, wrapper: JSValue, cx: &bun_jsc::JsThread<'_>) -> JsResult<JSValue> {
+        let global_this = cx.global();
+        let js_wrapper = self.clone(cx)?.for_script().to_js(global_this);
+        self.sync_cloned_body_stream_caches(wrapper, js_wrapper, global_this);
         Ok(js_wrapper)
     }
 
@@ -1128,7 +1266,8 @@ impl Request {
             request_context: Cell::new(request_context),
             ref_count: Cell::new(1),
             weak_ptr_data: WeakPtrData::EMPTY,
-            is_shared: Cell::new(false),
+            sharing: Cell::new(Sharing::Owned),
+            head_lock: SharedStateLock::new(),
             reported_estimated_size: Cell::new(0),
         }
     }

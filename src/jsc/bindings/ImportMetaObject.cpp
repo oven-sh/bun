@@ -315,8 +315,7 @@ extern "C" JSC::EncodedJSValue functionImportMeta__resolveSyncPrivate(JSC::JSGlo
 
     if (!isESM) {
         if (globalObject) [[likely]] {
-            if (globalObject->hasOverriddenModuleResolveFilenameFunction) [[unlikely]] {
-                JSValue overrideHandler = globalObject->m_moduleResolveFilenameOverride.get();
+            if (JSValue overrideHandler = globalObject->m_moduleResolveFilenameOverride.get()) [[unlikely]] {
                 JSC::CallData overrideCallData = JSC::getCallData(overrideHandler);
                 if (overrideCallData.type == JSC::CallData::Type::None) [[unlikely]] {
                     return JSC::throwVMTypeError(lexicalGlobalObject, scope, "Module._resolveFilename is not a function"_s);

@@ -220,12 +220,12 @@ impl AbortSignal {
     }
 
     pub fn from_js(value: &JSValue) -> Option<WrapperGuard<'_, AbortSignal, true>> {
-        let guard = value.payload_or_stand_in::<AbortSignalRef>()?;
+        let guard = value.payload_of_replacement::<AbortSignalRef>(across_threads::to_follow)?;
         Some(WrapperGuard::map(guard, |it| &**it))
     }
 
     pub fn ref_from_js(value: JSValue) -> Option<AbortSignalRef> {
-        js::from_js(&value.or_stand_in()).map(|it| AbortSignalRef::clone(&it))
+        js::from_js(&across_threads::to_follow(value)).map(|it| AbortSignalRef::clone(&it))
     }
 
     pub fn to_js(&self, global: &JSGlobalObject) -> JSValue {
@@ -785,7 +785,8 @@ impl AbortSignalRef {
         }
         MarkedList::<Object<'a>>::scope(|sources| {
             signals.try_for_each(cx, |cx, item| {
-                let source = JsLocal::new(&cx.heap, item.to_js().or_stand_in()).as_wrapper();
+                let source =
+                    JsLocal::new(&cx.heap, across_threads::to_follow(item.to_js())).as_wrapper();
                 sources.push(source.ok_or_else(|| not_a_signal(cx, sources.len(), item))?);
                 JsResult::Ok(())
             })?;

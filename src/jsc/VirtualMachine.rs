@@ -359,8 +359,13 @@ pub struct VirtualMachine {
     /// The `WebWorker` whose thread this VM runs on (`None` on the main thread).
     pub(crate) worker: OnceCell<std::sync::Arc<crate::web_worker::WebWorker>>,
     pub(crate) is_js_thread: bool,
+    /// Nothing kept the `Thread` alive, and what it left open is being closed.
+    pub is_ending_js_thread: Cell<bool>,
+    /// Between two `Thread`s. Whoever posts a task clears it and has the event loop run.
+    pub(crate) is_idle_js_thread: core::sync::atomic::AtomicBool,
     pub(crate) js_thread_group: OnceCell<std::sync::Arc<crate::js_threads::Group>>,
     pub(crate) realm_settings_version: Cell<u32>,
+    pub(crate) loader_settings_version: Cell<u32>,
     /// Workers created on this thread and not yet released by it. Parent-thread
     /// only: the constructor inserts, `WorkerThread::release` removes,
     /// `teardown` takes the rest for `join_child_workers`.
@@ -1844,7 +1849,7 @@ impl VirtualMachine {
 
         let hooks = runtime_hooks().expect("RuntimeHooks not installed");
         if self.is_handling_uncaught_exception.get() {
-            if !self.is_main_thread() {
+            if self.worker_ref().is_some() {
                 // node parity: a throw inside the uncaughtException handler in a
                 // worker exits the worker with code 1 (not the main-thread fatal
                 // code 7). Report it to the parent + arm termination via the
@@ -1856,7 +1861,11 @@ impl VirtualMachine {
             }
             self.run_error_handler(err, None);
             (hooks.process_exit)(global_object, 7);
-            panic!("Uncaught exception while handling uncaught exception");
+            assert!(
+                self.is_js_thread,
+                "Uncaught exception while handling uncaught exception"
+            );
+            return true;
         }
         // Held across `on_unhandled_rejection`: a handler that throws there exits with code 7.
         let handling = self.is_handling_uncaught_exception.raise_for_scope();
@@ -1974,6 +1983,8 @@ impl VirtualMachine {
     }
 
     pub fn on_exit(&self) {
+        crate::js_threads::runner::take_turn_to_exit(self);
+
         // Decide once whether the exit sequence may run script. It can be
         // entered with an exception pending: `process.exit()` from inside a
         // throwing/catching callback (an ordinary exception — cleared here, as
@@ -2298,22 +2309,19 @@ impl VirtualMachine {
         uws::Loop::get().flush_pending_writes();
     }
 
-    /// Returns whether that left the event loop something to do.
-    pub(crate) fn close_what_js_thread_left_open(&self) -> bool {
+    pub(crate) fn close_what_js_thread_left_open(&self) {
         self.flush_before_exit();
         {
             let _scope = self.event_loop().enter_scope();
+            DomContext::of_realm(JsHeap::from_global(self.global()))
+                .stop_active_objects_of_thread();
             let _ = self.stop_context_handles(crate::StopReason::Disposed);
             self.close_test_file_sockets();
         }
         crate::web_worker::join_child_workers(&self.child_workers.take());
-        if self.is_event_loop_alive_despite_errors() {
-            return true;
-        }
         if let Some(hooks) = runtime_hooks() {
             (hooks.cancel_timers)(self, None);
         }
-        false
     }
 
     /// The teardown of a thread's VM, up to where JavaScriptCore destroys its own.
@@ -2978,8 +2986,11 @@ impl VirtualMachine {
             gc_controller: Default::default(),
             worker: OnceCell::new(),
             is_js_thread: root.is_some(),
+            is_ending_js_thread: Cell::new(false),
+            is_idle_js_thread: Default::default(),
             js_thread_group: group.clone().map_or_else(OnceCell::new, OnceCell::from),
             realm_settings_version: Cell::new(0),
+            loader_settings_version: Cell::new(0),
             child_workers: JsCell::default(),
             jobs: JsCell::default(),
             handle: crate::VmHandle::new(this.as_ptr()),
@@ -4134,6 +4145,9 @@ impl VirtualMachine {
     }
 
     pub fn set_pending_internal_promise(&self, promise: Option<&JSInternalPromise>) {
+        if let Some(promise) = promise {
+            self.wake_when_settled(promise);
+        }
         self.pending_internal_promise
             .with_mut(|slot| match promise {
                 Some(promise) => slot.set(self.global(), promise.to_js()),
@@ -4935,6 +4949,7 @@ impl VirtualMachine {
         }
 
         // Swap in a fresh log so resolver errors don't pollute the VM's main log.
+        jsc_vm.take_loader_settings();
         let log = jsc_vm.log.set_for_scope(bun_ast::Log::default());
 
         if mode == ResolveMode::Esm {
@@ -5319,6 +5334,7 @@ impl VirtualMachine {
         // first (no events dispatched), before its socket groups and timers are
         // swept and before the new global exists.
         if !shares_global {
+            self.end_js_threads_of_realm();
             Zig__GlobalObject__stopActiveDOMObjectsForTestIsolation(self.global());
         }
 

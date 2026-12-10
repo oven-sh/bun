@@ -393,7 +393,8 @@ declare function $fatal(): TODO;
 declare function $format(): TODO;
 // `requirer`: a CommonJS module; the registry is its Bun.ModuleGraph's loader's. Omitted: the global object's.
 declare function $esmNamespaceForCjs(key: string, requirer?: JSCommonJSModule): any | undefined;
-declare function $esmRegistryDelete(key: string, requirer?: JSCommonJSModule): boolean;
+/** With threads it deletes the key from `requireMap` too, in the same step. */
+declare function $esmRegistryDelete(key: string, requirer?: JSCommonJSModule, requireMap?: RequireMap): boolean;
 declare function $esmRegistryEvaluatedKeys(requirer?: JSCommonJSModule): string[];
 declare function $esmRegistryHasEvaluated(key: string, requirer?: JSCommonJSModule): boolean;
 declare function $requireCacheCompiledEntry(key: string, requirer?: JSCommonJSModule, onlyAsks?: boolean): any;
@@ -435,6 +436,8 @@ declare function $requireCommonJS(
   userArgumentCount: number,
   userOptions: unknown,
 ): JSCommonJSModule | -1;
+/** Only with threads: waits for the thread that is loading this entry of the require map. `undefined` if it has yet to be loaded. */
+declare function $requireCommonJS(id: string, entry: JSCommonJSModule | undefined): JSCommonJSModule | undefined;
 declare function $requireESM(path: string, requirer?: JSCommonJSModule): any;
 declare function $requireNativeModule(id: string): any;
 declare const $requireMap: Map<string, JSCommonJSModule> & {

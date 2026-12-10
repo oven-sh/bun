@@ -1,0 +1,65 @@
+//! System calls. This crate is below `bun_sys`, and nothing here may allocate while a lock is held.
+
+pub(crate) mod tls;
+
+#[cfg(unix)]
+mod unix;
+#[cfg(unix)]
+pub(crate) use unix::*;
+
+#[cfg(windows)]
+mod windows;
+#[cfg(windows)]
+pub(crate) use windows::*;
+
+/// What memory holds after the system took it back.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Purged {
+    #[cfg(unix)]
+    Zeroed,
+    /// Faults until it is committed, and is zero then.
+    #[cfg(windows)]
+    Decommitted,
+    Undefined,
+}
+
+#[derive(Default)]
+pub(crate) struct ProcessInfo {
+    pub(crate) user_ms: usize,
+    pub(crate) system_ms: usize,
+    pub(crate) rss: usize,
+    pub(crate) peak_rss: usize,
+    pub(crate) commit: usize,
+    pub(crate) peak_commit: usize,
+    pub(crate) page_faults: usize,
+}
+
+/// For when the system has no random bytes to give: the clock, and where the stack is.
+fn weak_random() -> u64 {
+    let local = 0u8;
+    crate::bits::mix(now() ^ crate::bits::mix((&raw const local).addr() as u64))
+}
+
+fn has_prefix(entry: &[u8], prefix: &[u8]) -> bool {
+    (entry.get(..prefix.len())).is_some_and(|start| start.eq_ignore_ascii_case(prefix))
+}
+
+pub(crate) mod asan {
+    #[cfg(bun_asan)]
+    unsafe extern "C" {
+        safe fn __asan_poison_memory_region(start: usize, size: usize);
+        safe fn __asan_unpoison_memory_region(start: usize, size: usize);
+    }
+
+    #[inline(always)]
+    pub(crate) fn poison(_start: usize, _size: usize) {
+        #[cfg(bun_asan)]
+        __asan_poison_memory_region(_start, _size);
+    }
+
+    #[inline(always)]
+    pub(crate) fn unpoison(_start: usize, _size: usize) {
+        #[cfg(bun_asan)]
+        __asan_unpoison_memory_region(_start, _size);
+    }
+}

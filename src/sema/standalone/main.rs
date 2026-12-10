@@ -8,7 +8,7 @@ fn variable(name: &bun_core::ZStr) -> Option<String> {
 
 #[cfg(bun_sema_mimalloc)]
 #[global_allocator]
-static ALLOC: bun_alloc::Mimalloc = bun_alloc::Mimalloc;
+static ALLOC: bun_alloc::mimalloc::Global = bun_alloc::mimalloc::Global;
 
 fn main() {
     bun_core::output::stdio::init();

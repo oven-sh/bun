@@ -2284,7 +2284,7 @@ fn print_summary(left: &Tree, right: &Tree, changes: &[FileChange<'_>], style: S
     prettyln!("");
     print_header(left, right, style);
     if style.pretty {
-        let mut line = format!(
+        pretty!(
             "<d>{} file{}<r>  <green>+{}<r> <red>-{}<r>",
             changes.len(),
             if changes.len() == 1 { "" } else { "s" },
@@ -2292,34 +2292,33 @@ fn print_summary(left: &Tree, right: &Tree, changes: &[FileChange<'_>], style: S
             lines_removed
         );
         if files_added > 0 {
-            line.push_str(&format!("  <d>·<r>  <green>{files_added} new<r>"));
+            pretty!("  <d>·<r>  <green>{} new<r>", files_added);
         }
         if files_removed > 0 {
-            line.push_str(&format!("  <d>·<r>  <red>{files_removed} deleted<r>"));
+            pretty!("  <d>·<r>  <red>{} deleted<r>", files_removed);
         }
         let formatting_only = changes
             .iter()
             .filter(|c| c.semantic == Semantic::FormattingOnly && c.gained_invisible == 0)
             .count();
         if formatting_only > 0 {
-            line.push_str(&format!("  <d>·  {formatting_only} formatting only<r>"));
+            pretty!("  <d>·  {} formatting only<r>", formatting_only);
         }
         let whitespace_only = changes
             .iter()
             .filter(|c| c.semantic == Semantic::WhitespaceOnly)
             .count();
         if whitespace_only > 0 {
-            line.push_str(&format!("  <d>·  {whitespace_only} whitespace only<r>"));
+            pretty!("  <d>·  {} whitespace only<r>", whitespace_only);
         }
         let endings_only = changes
             .iter()
             .filter(|c| c.semantic == Semantic::LineEndingsOnly)
             .count();
         if endings_only > 0 {
-            line.push_str(&format!("  <d>·  {endings_only} line endings only<r>"));
+            pretty!("  <d>·  {} line endings only<r>", endings_only);
         }
-        #[allow(clippy::disallowed_methods)]
-        Output::pretty(format_args!("{line}\n"));
+        pretty!("\n");
     } else {
         prettyln!(
             "{} file{} changed, {} added, {} removed  (+{} -{} lines)",

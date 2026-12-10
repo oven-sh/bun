@@ -697,7 +697,13 @@ impl PublishCommand {
 
     fn require_credentials(registry: &Npm::Registry::Scope) {
         if registry.authorization_parts(&registry.url.url()).is_none() {
-            Output::err_generic("missing authentication (run <cyan>`bunx npm login`<r>)", ());
+            Output::err_generic(
+                bun_core::pretty_str!(
+                    stderr,
+                    "missing authentication (run <cyan>`bunx npm login`<r>)"
+                ),
+                (),
+            );
             Global::crash();
         }
     }

@@ -907,6 +907,7 @@ impl<const FOR_PARENTS: bool, V: FnMut(Node) -> bool + ?Sized> Children<'_, '_, 
             || self.span(func.params)
             || self.one(func.ret)
             || self.one(self.file.jsdoc_type(JsDocTypeOwner::Fn(f)))
+            || self.one(self.file.jsdoc_type(JsDocTypeOwner::Arguments(f)))
             || match func.body {
                 FnBody::None => false,
                 FnBody::Block(_) => self.one(node.with(Part::Body)),
@@ -1788,7 +1789,7 @@ impl<'s> File<'s> {
     }
 
     /// Returns the key of a member, property, binding element or enum member, and its syntactic form.
-    pub(crate) fn key_of(&self, row: Node) -> (PropKey, NameKind) {
+    pub fn key_of(&self, row: Node) -> (PropKey, NameKind) {
         match self.data(row) {
             NodeData::Member(m) => {
                 let flags = self[m].flags;

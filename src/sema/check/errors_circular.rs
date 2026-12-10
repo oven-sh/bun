@@ -265,6 +265,13 @@ impl Checker<'_, '_> {
     /// `module.exports = e`.
     fn check_circular_exports(&mut self, file: FileId) {
         for (i, symbol) in self.bound(file).symbols.iter().enumerate() {
+            let is_requested = |decl: &Decl| match *decl {
+                Decl::ExportExpr(_) => true,
+                Decl::ModuleExports(assignment) => {
+                    self.assigns_to_commonjs_module(file, assignment)
+                }
+                _ => false,
+            };
             if symbol
                 .flags
                 .intersects(SymFlags::VARIABLE | SymFlags::PROPERTY)
@@ -272,11 +279,27 @@ impl Checker<'_, '_> {
                     symbol.decls.first(),
                     Some(Decl::ExportExpr(_) | Decl::ModuleExports(_))
                 )
+                && symbol.decls.iter().any(is_requested)
             {
                 let sym = self.files().sym(file, SymbolId(i as u32));
                 self.type_of_symbol(sym);
             }
         }
+    }
+
+    /// False if `module` in `assignment`, which is `module.exports = e`, isn't CommonJS's, but a parameter or a variable of
+    /// the file.
+    fn assigns_to_commonjs_module(&self, file: FileId, assignment: ExprId) -> bool {
+        let (hir, bound) = (self.hir(file), self.bound(file));
+        let ExprKind::Assign { target, .. } = hir[assignment].kind else {
+            return true;
+        };
+        let (ExprKind::Dot { obj, .. } | ExprKind::Index { obj, .. }) = hir.checked_kind(target)
+        else {
+            return true;
+        };
+        let module = bound.symbol_of_expr(obj);
+        module.is_none() || (bound.symbol(module).flags).contains(SymFlags::MODULE_EXPORTS)
     }
 
     /// `checkPropertyAccessExpression` resolves the type of a property declared by `f.a = e`, `this.a = e` or
@@ -351,38 +374,38 @@ impl Checker<'_, '_> {
             }
             false
         };
-        if matches!(hir[func].kind, FnKind::Getter | FnKind::Setter) {
-            // Accessors of classes, interfaces and type literals are reported with the property they declare.
-            if let FnOwner::Expr(e) = fn_owner {
-                // `symbolToString`: the name of the symbol's first declaration.
-                let symbol = match bound.parent_of_expr(e) {
-                    Parent::Prop(p) => {
-                        let first = self.first_declaration_of_literal_member(file, p);
-                        Some(hir[first].pos)
-                    }
-                    _ => None,
-                };
-                let getter = (hir[func].kind == FnKind::Getter).then_some(func);
-                let setter = match getter {
-                    Some(getter) => (self.sibling_accessor(file, getter, FnKind::Setter))
-                        .map(|(_, setter)| setter),
-                    None => Some(func),
-                };
-                let setter = setter.filter(|&s| {
-                    let node = hir[s].effective_set_accessor_type_annotation_node(hir);
-                    node.is_some()
-                });
-                match (getter, setter) {
-                    (Some(getter), _) if hir[getter].ret.is_some() => {
-                        report_at_name(self, getter, 2502, symbol)
-                    }
-                    (_, Some(setter)) => report_at_name(self, setter, 2502, symbol),
-                    (Some(getter), None) => {
-                        no_implicit_any && report_at_name(self, getter, 7023, symbol)
-                    }
-                    (None, None) => false,
-                };
-            }
+        if let FnOwner::Expr(e) = fn_owner
+            && matches!(hir[func].kind, FnKind::Getter | FnKind::Setter)
+        {
+            // `symbolToString`: the name of the symbol's first declaration.
+            let symbol = match bound.parent_of_expr(e) {
+                Parent::Prop(p) => {
+                    let first = self.first_declaration_of_literal_member(file, p);
+                    Some(hir[first].pos)
+                }
+                _ => None,
+            };
+            let getter = (hir[func].kind == FnKind::Getter).then_some(func);
+            let setter = match getter {
+                Some(getter) => {
+                    (self.sibling_accessor(file, getter, FnKind::Setter)).map(|(_, setter)| setter)
+                }
+                None => Some(func),
+            };
+            let setter = setter.filter(|&s| {
+                let node = hir[s].effective_set_accessor_type_annotation_node(hir);
+                node.is_some()
+            });
+            match (getter, setter) {
+                (Some(getter), _) if hir[getter].ret.is_some() => {
+                    report_at_name(self, getter, 2502, symbol)
+                }
+                (_, Some(setter)) => report_at_name(self, setter, 2502, symbol),
+                (Some(getter), None) => {
+                    no_implicit_any && report_at_name(self, getter, 7023, symbol)
+                }
+                (None, None) => false,
+            };
         } else if hir[func].ret.is_some() {
             let ret = hir[func].ret;
             let start = start_of_type(hir, ret);

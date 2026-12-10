@@ -460,6 +460,7 @@ describe("bun", () => {
       ["test", "--rerun-each", "Re-run each test file <NUMBER> times"],
       ["test", "--bail", "Exit the test suite after <NUMBER> failures"],
       ["build", "--allow-unresolved", "Use '<empty>' for opaque specifiers"],
+      ["build", "--no-module-preload", "don't emit <link rel=modulepreload> for the chunks"],
       ["add", "-F, --filter", "Add the package(s) to the matching workspaces instead of the current package"],
       ["add", "--catalog", 'depend on it as "catalog:" (use --catalog=NAME for a named catalog)'],
       ["remove", "-F, --filter", "Remove the package(s) from the matching workspaces instead of the current package"],

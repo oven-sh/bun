@@ -245,7 +245,7 @@ pub(crate) fn post_process_js_chunk(
                 .slice_mut()
         });
 
-        cross_chunk_prefix = js_printer::print::<false>(
+        cross_chunk_prefix = js_printer::print(
             worker_arena,
             target,
             &ast_view,
@@ -273,7 +273,7 @@ pub(crate) fn post_process_js_chunk(
                 }
             }
         }
-        cross_chunk_suffix = js_printer::print::<false>(
+        cross_chunk_suffix = js_printer::print(
             worker_arena,
             target,
             &ast_view,
@@ -1260,7 +1260,7 @@ pub(crate) fn generate_entry_point_tail_js(
     };
 
     CompileResult::Javascript {
-        result: js_printer::print::<false>(
+        result: js_printer::print(
             arena,
             c.resolver.opts.target,
             &ast.as_printer_view(),

@@ -152,7 +152,7 @@ extern "C" EncodedJSValue JSC__JSString__existingFor(JSGlobalObject* globalObjec
     return string[0] <= maxSingleCharacterString ? JSValue::encode(vm.smallStrings.singleCharacterString(string[0])) : EncodedJSValue {};
 }
 
-extern "C" EncodedJSValue JSC__JSString__adoptAndRemember(JSGlobalObject* globalObject, StringImpl* string)
+extern "C" NEVER_INLINE EncodedJSValue JSC__JSString__adoptAndRemember(JSGlobalObject* globalObject, StringImpl* string)
 {
     VM& vm = globalObject->vm();
     if (string->length() < 2) [[unlikely]]

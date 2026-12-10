@@ -110,17 +110,16 @@ impl WTFString {
 
     /// It shares the characters of a string of the engine. It fails for a dead one.
     pub fn try_from_string(string: String) -> Result<Self, AllocError> {
+        if string.tag() == super::Tag::WTFStringImpl {
+            return string.into_wtf().ok_or(AllocError);
+        }
         if string.is_dead() {
             return Err(AllocError);
         }
         if string.is_empty() {
             return Ok(Self::empty());
         }
-        let string = match string.tag() {
-            super::Tag::WTFStringImpl => string,
-            _ => string.to_encoded_slice().to_owned_string(),
-        };
-        string.into_wtf().ok_or(AllocError)
+        (string.to_encoded_slice().to_owned_string().into_wtf()).ok_or(AllocError)
     }
 
     /// Of Latin-1 and UTF-16. It also fails above [`String::max_length`].
@@ -145,6 +144,26 @@ impl WTFString {
             )
         });
         let length = length.saturating_sub(separator.len());
+        Self::try_join_measured((length, is_16bit), parts, separator)
+    }
+
+    /// With `new` for each `old`, which is ASCII. It also fails above [`String::max_length`].
+    pub fn try_copy_expanding(
+        text: EncodedSlice<'_>,
+        old: u8,
+        new: &[u8],
+    ) -> Result<Self, AllocError> {
+        let count = text.count(|unit| unit == u16::from(old));
+        let length = text.len - count + count * new.len();
+        Self::try_join_measured((length, text.is_16bit()), text.split_ascii(old), new)
+    }
+
+    #[inline]
+    fn try_join_measured<'p>(
+        (length, is_16bit): (usize, bool),
+        parts: impl Iterator<Item = EncodedSlice<'p>>,
+        separator: &[u8],
+    ) -> Result<Self, AllocError> {
         if length > String::max_length() {
             return Err(AllocError);
         }
@@ -153,7 +172,9 @@ impl WTFString {
             return Self::try_latin1_with(length, |mut to| {
                 for (part, before) in parts {
                     debug_assert!(!part.is_utf8());
-                    to.append(before);
+                    if !before.is_empty() {
+                        to.append(before);
+                    }
                     to.append(part.slice());
                 }
             });
@@ -272,6 +293,8 @@ pub trait WTFStringImplExt {
     fn to_encoded_slice(&self) -> EncodedSlice<'_>;
     fn to_utf8(&self) -> Utf8Bytes<'_>;
     fn to_owned_slice_z(&self) -> crate::ZBox;
+    fn eq_code_units(&self, other: EncodedSlice<'_>) -> bool;
+    fn eq_ignore_ascii_case(&self, other: EncodedSlice<'_>) -> bool;
     fn can_use_as_utf8(&self) -> bool;
     fn utf8_byte_length(&self) -> usize;
     fn utf8_slice(&self) -> &[u8];
@@ -283,6 +306,28 @@ impl WTFStringImplExt for WTFStringImplStruct {
     #[inline]
     fn cost_during_gc(&self) -> usize {
         WTFStringImpl__costDuringGC(self)
+    }
+
+    #[inline]
+    fn eq_code_units(&self, other: EncodedSlice<'_>) -> bool {
+        #[inline(never)]
+        fn compare(this: &WTFStringImplStruct, other: EncodedSlice<'_>) -> bool {
+            if this.is_8bit() && !other.is_16bit() {
+                let (ours, theirs) = (this.latin1_slice(), other.slice());
+                return ours.len() == theirs.len() && super::code_units::latin1_eq(ours, theirs);
+            }
+            this.to_encoded_slice().eq_code_units(other)
+        }
+        self.length() as usize == other.len && compare(self, other)
+    }
+
+    #[inline]
+    fn eq_ignore_ascii_case(&self, other: EncodedSlice<'_>) -> bool {
+        #[inline(never)]
+        fn compare(this: &WTFStringImplStruct, other: EncodedSlice<'_>) -> bool {
+            this.to_encoded_slice().eq_ignore_ascii_case(other)
+        }
+        self.length() as usize == other.len && compare(self, other)
     }
 
     #[inline]

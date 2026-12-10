@@ -32,13 +32,13 @@ struct Cookies {
 }
 
 fn is_named(candidate: &WTFString, name: EncodedSlice<'_>) -> bool {
-    candidate.to_encoded_slice().eq_code_units(name)
+    candidate.eq_code_units(name)
 }
 
 impl Cookies {
     fn find<R>(&self, name: EncodedSlice<'_>, f: impl FnOnce(&WTFString) -> R) -> Option<R> {
         match self.modified.iter().find(|it| is_named(&it.name, name)) {
-            Some(cookie) => cookie.has_value().then(|| f(&cookie.value())),
+            Some(cookie) => cookie.with_value(|it| (it.length() > 0).then(|| f(it))),
             None => (self.original.iter().find(|it| is_named(&it.0, name))).map(|it| f(&it.1)),
         }
     }
@@ -64,7 +64,7 @@ impl Cookies {
         while let Some(cookie) = self.modified.get(index.get()) {
             index.update(|it| it + 1);
             if cookie.has_value() {
-                return Some(f(&cookie.name, &cookie.value()));
+                return Some(cookie.with_value(|it| f(&cookie.name, it)));
             }
         }
         let (name, value) = self.original.get(index.get() - self.modified.len())?;
@@ -160,13 +160,14 @@ impl CookieMapRef {
     pub(crate) fn write(&self, global: &JSGlobalObject, response: AnyResponse) -> JsResult<()> {
         let mut header = Vec::new();
         let result = self.borrow().modified.iter().try_for_each(|cookie| {
-            cookie.serialize(|length, write| {
+            cookie.serialize(&mut |length, write| {
                 header.clear();
                 header.try_reserve(length).map_err(|_| AllocError)?;
                 bun_core::vec::append_with(&mut header, length, write);
-                response.write_header(b"Set-Cookie", &header);
                 Ok(())
-            })
+            })?;
+            response.write_header(b"Set-Cookie", &header);
+            Ok(())
         });
         result.map_err(|AllocError| global.throw_out_of_memory())
     }
@@ -262,8 +263,9 @@ impl CookieMap {
         &self,
         heap: &JsHeap<'a>,
     ) -> Result<'a, JsLocal<'a, JSArray>> {
-        let cookies: SmallVec<[_; 8]> = self.cookies.borrow().modified.iter().cloned().collect();
-        heap.create_array(cookies, |heap, it| {
+        let mut cookies = SmallVec::<[_; 8]>::new();
+        cookies.extend(self.cookies.borrow().modified.iter().cloned());
+        heap.create_array(cookies.drain(..), |heap, it| {
             Ok(heap.adopt_string(it.to_wtf_string()?).as_value())
         })
     }

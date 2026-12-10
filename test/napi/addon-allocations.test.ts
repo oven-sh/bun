@@ -176,6 +176,7 @@ describe.skipIf(isWindows || !compiler)("a native addon's allocations", () => {
     test.concurrent.each([
       ...["clearMarks", "clearMeasures", "abort", "clone"],
       ...["headers", "searchParams", "formData", "cookieMap", "url", "urlAgain"],
+      ...["searchParamsInOrder", "formDataInOrder"],
     ])("the finalizer of an external string can use what has released it: %s", async way => {
       const result = await run("reentry.js", [way], { ...env, ADDON: addon });
       expect(result).toEqual({ stdout: expect.any(String), stderr: "", exitCode: 0, signalCode: null });

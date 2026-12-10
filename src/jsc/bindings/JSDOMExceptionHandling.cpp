@@ -25,6 +25,7 @@
 
 #include "GeneratedDOMException.h"
 #include "JSDOMExceptionHandling.h"
+#include "JSDOMOperation.h"
 #include "JSDOMPromiseDeferred.h"
 
 #include <JavaScriptCore/ErrorHandlingScope.h>
@@ -275,6 +276,31 @@ String makeThisTypeErrorMessage(ASCIILiteral interfaceName, ASCIILiteral functio
 EncodedJSValue throwThisTypeError(JSC::JSGlobalObject& lexicalGlobalObject, JSC::ThrowScope& scope, ASCIILiteral interfaceName, ASCIILiteral attributeName)
 {
     scope.throwException(&lexicalGlobalObject, Bun::createInvalidThisError(&lexicalGlobalObject, makeThisTypeErrorMessage(interfaceName, attributeName)));
+    return {};
+}
+
+NEVER_INLINE EncodedJSValue throwThisTypeError(JSC::JSGlobalObject& lexicalGlobalObject, ASCIILiteral interfaceName, ASCIILiteral functionName)
+{
+    auto scope = DECLARE_THROW_SCOPE(JSC::getVM(&lexicalGlobalObject));
+    return throwThisTypeError(lexicalGlobalObject, scope, interfaceName, functionName);
+}
+
+NEVER_INLINE EncodedJSValue throwThisTypeError(JSC::JSGlobalObject& lexicalGlobalObject, ASCIILiteral message)
+{
+    auto scope = DECLARE_THROW_SCOPE(JSC::getVM(&lexicalGlobalObject));
+    return Bun::throwError(&lexicalGlobalObject, scope, Bun::ErrorCode::ERR_INVALID_THIS, message);
+}
+
+NEVER_INLINE void throwSetterTypeError(JSC::JSGlobalObject& lexicalGlobalObject, const JSC::ClassInfo* classInfo, JSC::PropertyName attributeName)
+{
+    auto scope = DECLARE_THROW_SCOPE(JSC::getVM(&lexicalGlobalObject));
+    JSC::throwDOMAttributeSetterTypeError(&lexicalGlobalObject, scope, classInfo, attributeName);
+}
+
+NEVER_INLINE EncodedJSValue throwNotEnoughArgumentsError(JSC::JSGlobalObject& lexicalGlobalObject)
+{
+    auto scope = DECLARE_THROW_SCOPE(JSC::getVM(&lexicalGlobalObject));
+    throwException(&lexicalGlobalObject, scope, createNotEnoughArgumentsErrorBun(&lexicalGlobalObject));
     return {};
 }
 

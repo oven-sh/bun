@@ -35,7 +35,7 @@ static DECODES_TO_ITSELF: ByteSet = ByteSet::new(&[0..=b'$', b'&'..=b'*', b','..
 
 fn decode(part: EncodedSlice<'_>) -> Result<WTFString, AllocError> {
     if let CodeUnits::U8(latin1) = part.code_units()
-        && DECODES_TO_ITSELF.prefix_len(latin1) == latin1.len()
+        && DECODES_TO_ITSELF.contains_all(latin1)
     {
         return WTFString::try_from_latin1(latin1);
     }
@@ -54,9 +54,17 @@ fn decode(part: EncodedSlice<'_>) -> Result<WTFString, AllocError> {
             (length, rest) = (length + 1, after);
             continue;
         }
-        decoded[length] = if *first == b'+' { b' ' } else { *first };
+        let literal = |&it| if it == b'+' { b' ' } else { it };
+        decoded[length] = literal(first);
         if let [b'%', ..] = after_first {
             (length, rest) = (length + 1, after_first);
+            continue;
+        }
+        if let [second, after_second @ ..] = after_first
+            && let [b'%', ..] = after_second
+        {
+            decoded[length + 1] = literal(second);
+            (length, rest) = (length + 2, after_second);
             continue;
         }
         let to = &mut decoded[length + 1..];
@@ -66,17 +74,15 @@ fn decode(part: EncodedSlice<'_>) -> Result<WTFString, AllocError> {
     WTFString::try_from_utf8(&decoded[..length])
 }
 
-static FORM: PercentEncoding = PercentEncoding {
-    encodes_to_itself: ByteSet::new(&[
-        b'*'..=b'*',
-        b'-'..=b'.',
-        b'0'..=b'9',
-        b'A'..=b'Z',
-        b'_'..=b'_',
-        b'a'..=b'z',
-    ]),
-    is_space_plus: true,
-};
+static FORM: PercentEncoding = PercentEncoding::keeping(&[
+    b'*'..=b'*',
+    b'-'..=b'.',
+    b'0'..=b'9',
+    b'A'..=b'Z',
+    b'_'..=b'_',
+    b'a'..=b'z',
+])
+.with_plus_for_space();
 
 type Pairs = [(WTFString, WTFString)];
 

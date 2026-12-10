@@ -199,7 +199,7 @@ impl<T> JsHidden<'_, T> {
     /// The collector sees the cell up to here.
     #[inline]
     pub fn keep_alive(self) {
-        core::hint::black_box(self.0);
+        drop(crate::EnsureStillAlive(self.0));
     }
 }
 

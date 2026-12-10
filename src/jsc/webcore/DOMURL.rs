@@ -103,8 +103,7 @@ fn parse_against(
 ) -> JsResult<Parsed> {
     let last = &VirtualMachine::get().rare_data().last_base_url.0;
     if let Some((text, parsed)) = &*last.borrow()
-        && (core::ptr::eq(&raw const **text, base)
-            || (text.to_encoded_slice()).eq_code_units(base.to_encoded_slice()))
+        && (core::ptr::eq(&raw const **text, base) || text.eq_code_units(base.to_encoded_slice()))
     {
         return Ok(Parsed::from_wtf(input, Some(parsed)));
     }
@@ -234,7 +233,10 @@ fn needs_host(url: &URL) -> bool {
 }
 
 fn has_acceptable_host(url: &URL) -> bool {
-    url.is_valid() && (!url.has_special_scheme() || has_valid_punycode(url.host()))
+    url.is_valid()
+        && (!has_punycode_prefix(url.host())
+            || !url.has_special_scheme()
+            || has_valid_punycode(url.host()))
 }
 
 fn set_host_and_port(url: &mut Parsed, value: EncodedSlice<'_>) -> bool {
@@ -279,10 +281,13 @@ impl DOMURL {
     /// With what has been done to `searchParams`.
     #[inline]
     fn url<'a>(&self, this: This<'a>, heap: &JsHeap<'a>) -> JsResult<Ref<'_, Parsed>> {
-        if let Some(params) = changed_params(this, heap) {
-            self.catch_up_with(this, heap, params)?;
-        }
+        self.catch_up(this, heap)?;
         Ok(self.url.borrow())
+    }
+
+    #[inline]
+    fn catch_up<'a>(&self, this: This<'a>, heap: &JsHeap<'a>) -> JsResult<()> {
+        changed_params(this, heap).map_or(Ok(()), |it| self.catch_up_with(this, heap, it))
     }
 
     #[cold]
@@ -419,14 +424,17 @@ impl DOMURL {
         }
     }
 
+    #[inline]
     pub(crate) fn get_href<'a>(&self, this: This<'a>, heap: &JsHeap<'a>) -> Result<'a, Text<'a>> {
-        let href = {
-            let url = self.url(this, heap)?;
-            if let Some(href) = js_URL::href(this, heap) {
-                return Ok(href);
-            }
-            WTFString::from(url.string())
-        };
+        match js_URL::href(this, heap) {
+            Some(href) if changed_params(this, heap).is_none() => Ok(href),
+            _ => self.create_href(this, heap),
+        }
+    }
+
+    #[inline(never)]
+    fn create_href<'a>(&self, this: This<'a>, heap: &JsHeap<'a>) -> Result<'a, Text<'a>> {
+        let href = WTFString::from(self.url(this, heap)?.string());
         let href = heap.adopt_string(href);
         js_URL::set_href(this, heap, href);
         Ok(href)
@@ -442,10 +450,12 @@ impl DOMURL {
             return Ok(JsLocal::boolean(false));
         };
         let payload = other.payload_guard();
-        drop(payload.url(other, heap)?);
-        let (ours, theirs) = (self.url(this, heap)?, payload.url.borrow());
-        let [ours, theirs] = [ours.string(), theirs.string()].map(|it| it.to_encoded_slice());
-        Ok(JsLocal::boolean(ours.eq_code_units(theirs)))
+        payload.catch_up(other, heap)?;
+        self.catch_up(this, heap)?;
+        let (ours, theirs) = (self.url.borrow(), payload.url.borrow());
+        let (ours, theirs) = (ours.string(), theirs.string());
+        let is_same = core::ptr::eq(ours, theirs) || ours.eq_code_units(theirs.to_encoded_slice());
+        Ok(JsLocal::boolean(is_same))
     }
 
     pub(crate) fn set_href<'a>(
@@ -642,7 +652,7 @@ impl DOMURL {
             } else if !value.contains_ascii(b'#') {
                 url.set_query(value);
             } else {
-                result = WTFString::try_join(value.split_ascii(b'#'), b"%23")
+                result = WTFString::try_copy_expanding(value, b'#', b"%23")
                     .map(|escaped| url.set_query(escaped.to_encoded_slice()));
             }
             result.is_ok()
@@ -650,14 +660,22 @@ impl DOMURL {
         Ok(result?)
     }
 
+    #[inline]
     pub(crate) fn get_search_params<'a>(
         &self,
         this: This<'a>,
         heap: &JsHeap<'a>,
     ) -> Result<'a, Params<'a>> {
-        if let Some(params) = js_URL::search_params(this, heap) {
-            return Ok(params);
-        }
+        (js_URL::search_params(this, heap))
+            .map_or_else(|| self.create_search_params(this, heap), Ok)
+    }
+
+    #[inline(never)]
+    fn create_search_params<'a>(
+        &self,
+        this: This<'a>,
+        heap: &JsHeap<'a>,
+    ) -> Result<'a, Params<'a>> {
         let params = URLSearchParams::from_search(search(&self.url.borrow()))?;
         let params = params.into_js(this.realm(heap));
         js_URL::set_search_params(this, heap, params);

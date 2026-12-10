@@ -1,6 +1,6 @@
 import { setSyntheticAllocationLimitForTesting } from "bun:internal-for-testing";
 import { describe, expect, it, test } from "bun:test";
-import { bunEnv, bunExe, isASAN, isDebug } from "harness";
+import { bunEnv, bunExe, isASAN, isDebug, isWindows, tempDir } from "harness";
 import { join } from "path";
 
 describe("FormData", () => {
@@ -474,29 +474,45 @@ describe("FormData", () => {
     expect((form.get("a") as File).name).toBe("\ufffd");
   });
 
-  it("from() parses a copy of a buffer", async () => {
-    await using proc = Bun.spawn({
-      cmd: [
-        bunExe(),
-        "-e",
-        `const bytes = new Uint8Array(new SharedArrayBuffer(1 << 16)).fill(0x61);
-         bytes.set(Buffer.from("a=%41"));
-         const code = "onmessage = ({ data }) => { postMessage(0); for (;;) data.fill(0x61, 8).fill(0xe9, 8); }";
-         const worker = new Worker(URL.createObjectURL(new Blob([code])));
-         worker.postMessage(bytes);
-         worker.onmessage = () => {
-           const lengths = new Set();
-           for (let i = 0; i < ${isDebug || isASAN ? 50 : 1000}; i++) lengths.add(FormData.from(bytes).length);
-           console.log([...lengths].join());
-           process.exit(0);
-         };`,
-      ],
-      env: bunEnv,
-      stderr: "inherit",
+  describe.each([
+    ["a SharedArrayBuffer", "new SharedArrayBuffer(1 << 16)", "new Uint8Array(it)"],
+    ...(isWindows ? [] : [["a mapped file", `"./form"`, "Bun.mmap(it)"]]),
+  ])("from() parses a copy of %s", (_, memory, open) => {
+    it.concurrent.each([
+      ["URL-encoded", "a=%41", "", undefined],
+      ["multipart", '--b\r\nContent-Disposition: form-data; name="a"\r\n\r\n€', "\r\n--b--\r\n", "b"],
+    ])("%s", async (_, start, end, boundary) => {
+      using dir = tempDir("form-data-from", { form: Buffer.alloc(1 << 16) });
+      await using proc = Bun.spawn({
+        cmd: [
+          bunExe(),
+          "-e",
+          `const it = ${memory}, bytes = ${open}.fill(0x61), end = Buffer.from(${JSON.stringify(end)});
+           bytes.set(Buffer.from(${JSON.stringify(start)}));
+           bytes.set(end, bytes.length - end.length);
+           const code = \`onmessage = ({ data: it }) => {
+             const middle = ${open}.subarray(64, -64);
+             postMessage(0);
+             for (;;) Buffer.prototype.fill.call(middle.fill(0x61), "é");
+           }\`;
+           const worker = new Worker(URL.createObjectURL(new Blob([code])));
+           worker.postMessage(it);
+           worker.onmessage = () => {
+             const lengths = new Set();
+             for (let i = 0; i < ${isDebug || isASAN ? 50 : 1000}; i++)
+               lengths.add(FormData.from(bytes, ${JSON.stringify(boundary)}).length);
+             console.log([...lengths].join());
+             process.exit(0);
+           };`,
+        ],
+        env: bunEnv,
+        cwd: String(dir),
+        stderr: "inherit",
+      });
+      const [stdout, exitCode] = await Promise.all([proc.stdout.text(), proc.exited]);
+      expect(stdout).toBe("1\n");
+      expect(exitCode).toBe(0);
     });
-    const [stdout, exitCode] = await Promise.all([proc.stdout.text(), proc.exited]);
-    expect(stdout).toBe("1\n");
-    expect(exitCode).toBe(0);
   });
 
   it("throws when the entry list can't grow", async () => {

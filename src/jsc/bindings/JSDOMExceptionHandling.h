@@ -50,6 +50,11 @@ JSC::EncodedJSValue throwConstructorScriptExecutionContextUnavailableError(JSC::
 String makeThisTypeErrorMessage(ASCIILiteral interfaceName, ASCIILiteral functionName);
 
 WEBCORE_EXPORT JSC::EncodedJSValue throwThisTypeError(JSC::JSGlobalObject&, JSC::ThrowScope&, ASCIILiteral interfaceName, ASCIILiteral attributeName);
+// Without a scope, a generated host function jumps to these and needs no frame for them.
+JSC::EncodedJSValue throwThisTypeError(JSC::JSGlobalObject&, ASCIILiteral interfaceName, ASCIILiteral functionName);
+JSC::EncodedJSValue throwThisTypeError(JSC::JSGlobalObject&, ASCIILiteral message);
+void throwSetterTypeError(JSC::JSGlobalObject&, const JSC::ClassInfo*, JSC::PropertyName attributeName);
+JSC::EncodedJSValue throwNotEnoughArgumentsError(JSC::JSGlobalObject&);
 
 WEBCORE_EXPORT JSC::EncodedJSValue rejectPromiseWithGetterTypeError(JSC::JSGlobalObject&, const JSC::ClassInfo*, JSC::PropertyName attributeName);
 WEBCORE_EXPORT JSC::EncodedJSValue rejectPromiseWithThisTypeError(DeferredPromise&, ASCIILiteral interfaceName, ASCIILiteral operationName);

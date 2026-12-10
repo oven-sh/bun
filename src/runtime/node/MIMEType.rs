@@ -22,7 +22,7 @@ fn is_whitespace(unit: u16) -> bool {
     matches!(unit, 0x09 | 0x0a | 0x0d | 0x20)
 }
 
-#[inline(never)]
+#[cold]
 fn first_outside(set: &ByteSet, text: EncodedSlice<'_>) -> Option<usize> {
     match text.code_units() {
         CodeUnits::U8(latin1) => Some(set.prefix_len(latin1)).filter(|&it| it < latin1.len()),
@@ -30,8 +30,13 @@ fn first_outside(set: &ByteSet, text: EncodedSlice<'_>) -> Option<usize> {
     }
 }
 
+#[inline(never)]
+fn is_made_of(set: &ByteSet, text: EncodedSlice<'_>) -> bool {
+    text.is_made_of(set)
+}
+
 fn is_token(text: EncodedSlice<'_>) -> bool {
-    text.len > 0 && first_outside(&TOKEN, text).is_none()
+    text.len > 0 && is_made_of(&TOKEN, text)
 }
 
 #[cold]
@@ -56,8 +61,8 @@ fn require_token<'a>(
     input: EncodedSlice<'_>,
     token: EncodedSlice<'_>,
 ) -> Result<'a, ()> {
-    let position = first_outside(&TOKEN, token);
-    if token.len == 0 || position.is_some() {
+    if !is_token(token) {
+        let position = first_outside(&TOKEN, token);
         return Err(invalid_syntax(heap, part, input, position));
     }
     Ok(())
@@ -72,6 +77,10 @@ fn called_without_new<'a>(heap: &JsHeap<'a>, class: &str) -> Result<'a, ()> {
 
 const QUOTE: u16 = b'"' as u16;
 const BACKSLASH: u16 = b'\\' as u16;
+
+fn needs_escape(unit: u16) -> bool {
+    (unit == QUOTE) | (unit == BACKSLASH)
+}
 
 fn units(text: EncodedSlice<'_>) -> impl Iterator<Item = u16> {
     (0..text.len).map(move |index| text.char_at(index))
@@ -148,6 +157,27 @@ impl Serialized {
         }
     }
 
+    /// What is skipped stays a backslash.
+    fn append_escaped(&mut self, text: EncodedSlice<'_>, escapes: usize) {
+        let (mut end, length) = (self.len(), self.len() + text.len + escapes);
+        let placed = units(text).map(|unit| {
+            end += 1 + usize::from(needs_escape(unit));
+            (end - 1, unit)
+        });
+        match self {
+            Self::Latin1(it) => {
+                it.resize(length, b'\\');
+                let to = &mut it[..];
+                placed.for_each(|(index, unit)| to[index] = unit as u8);
+            }
+            Self::Utf16(it) => {
+                it.resize(length, BACKSLASH);
+                let to = &mut it[..];
+                placed.for_each(|(index, unit)| to[index] = unit);
+            }
+        }
+    }
+
     fn append_param(
         &mut self,
         name: EncodedSlice<'_>,
@@ -157,7 +187,6 @@ impl Serialized {
             self.widen()?;
         }
         let (semicolon, is_token) = (self.len() > 0, is_token(value));
-        let needs_escape = |it| matches!(it, QUOTE | BACKSLASH);
         let (quotes, escapes) = if is_token {
             (0, 0)
         } else {
@@ -177,15 +206,7 @@ impl Serialized {
         if escapes == 0 {
             self.append(value);
         } else {
-            let (mut units, mut escaped) = (units(value), None);
-            self.extend(core::iter::from_fn(|| {
-                if escaped.is_some() {
-                    return escaped.take();
-                }
-                let unit = units.next()?;
-                escaped = needs_escape(unit).then_some(unit);
-                Some(escaped.map_or(unit, |_| BACKSLASH))
-            }));
+            self.append_escaped(value, escapes);
         }
         self.push(QUOTE);
         Ok(())
@@ -231,10 +252,7 @@ fn parse_params<'a>(
             rest = rest.substring(value.len);
             value.trim_end_matches(is_whitespace)
         };
-        if (!is_quoted && value.len == 0)
-            || !is_token(name)
-            || first_outside(&CONTENT, value).is_some()
-        {
+        if (!is_quoted && value.len == 0) || !is_token(name) || !is_made_of(&CONTENT, value) {
             continue;
         }
         let name = heap.adopt_string(WTFString::try_copy_ascii_lowercase(name)?);
@@ -311,7 +329,8 @@ impl MIMEParams {
         let (name_text, value_text) = (name.view(heap)?, value.view(heap)?);
         let (name_text, value_text) = (name_text.to_encoded_slice(), value_text.to_encoded_slice());
         require_token(heap, "parameter name", name_text, name_text)?;
-        if let position @ Some(_) = first_outside(&CONTENT, value_text) {
+        if !is_made_of(&CONTENT, value_text) {
+            let position = first_outside(&CONTENT, value_text);
             return Err(invalid_syntax(
                 heap,
                 "parameter value",
@@ -380,10 +399,7 @@ type Part = Cell<Option<WTFString>>;
 
 #[inline]
 fn read_part<R>(part: &Part, f: impl FnOnce(&WTFString) -> R) -> R {
-    let taken = part.take();
-    let result = f(taken.as_ref().expect("no script runs meanwhile"));
-    part.put_back(taken);
-    result
+    part.read(|it| f(it.as_ref().expect("no script runs meanwhile")))
 }
 
 fn get_part<'a>(part: &Part, heap: &JsHeap<'a>) -> JsResult<Text<'a>> {

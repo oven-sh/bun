@@ -1289,7 +1289,7 @@ pub(crate) mod strings_impl {
         [0xC0 | (cp >> 6) as u8, 0x80 | (cp & 0x3F) as u8]
     }
 
-    fn append_latin1_as_utf8(list: &mut Vec<u8>, latin1: WithUtf8Len<'_, u8>) {
+    pub(crate) fn append_latin1_as_utf8(list: &mut Vec<u8>, latin1: WithUtf8Len<'_, u8>) {
         list.reserve(latin1.utf8_len());
         crate::vec::append_with(list, usize::MAX, |out| {
             simdutf::convert::latin1::to::utf8(latin1, out)
@@ -1499,12 +1499,16 @@ pub(crate) mod strings_impl {
         let mut tmp = [0u8; 4];
         while read < utf16.len() {
             let (cp, adv) = decode_utf16_with_fffd(&utf16[read..]);
-            let n = encode_wtf8_rune(&mut tmp, cp);
-            if written + n > buf.len() {
-                break;
+            if let Some(to) = buf[written..].first_chunk_mut() {
+                written += encode_wtf8_rune(to, cp);
+            } else {
+                let n = encode_wtf8_rune(&mut tmp, cp);
+                if written + n > buf.len() {
+                    break;
+                }
+                buf[written..written + n].copy_from_slice(&tmp[..n]);
+                written += n;
             }
-            buf[written..written + n].copy_from_slice(&tmp[..n]);
-            written += n;
             read += adv as usize;
         }
         EncodeIntoResult { read, written }

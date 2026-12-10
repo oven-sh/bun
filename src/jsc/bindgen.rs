@@ -815,7 +815,7 @@ impl<'a, T> JsLocal<'a, T> {
     #[doc(hidden)]
     #[inline(always)]
     pub fn keep_alive(self) {
-        core::hint::black_box(self.0);
+        drop(crate::EnsureStillAlive(self.0));
     }
 }
 
@@ -1948,14 +1948,25 @@ pub mod to_js {
     ) -> Result<'a, JsLocal<'a>> {
         // SAFETY: forwarded; this cannot throw.
         Ok(JsLocal::from_raw(unsafe {
-            extern_types::Bun__Bindgen__createObject(
-                heap.global_ptr(),
-                first_member_name_index,
-                dictionary_index,
-                has_every_member,
-                values.as_ptr(),
-                values.len(),
-            )
+            match *values {
+                [first, second] if has_every_member => {
+                    extern_types::Bun__Bindgen__createObjectOfTwo(
+                        heap.global_ptr(),
+                        first_member_name_index,
+                        dictionary_index,
+                        first,
+                        second,
+                    )
+                }
+                _ => extern_types::Bun__Bindgen__createObject(
+                    heap.global_ptr(),
+                    first_member_name_index,
+                    dictionary_index,
+                    has_every_member,
+                    values.as_ptr(),
+                    values.len(),
+                ),
+            }
         }))
     }
 
@@ -2045,10 +2056,13 @@ pub fn hold_to_declared_type<'a>(
     member: &'static str,
     declared: &'static str,
 ) -> JSValue {
-    if !holds_results_to_declared_types() || returned.is_empty() || is_declared(returned) {
-        return returned;
+    if holds_results_to_declared_types() {
+        core::hint::cold_path();
+        if !returned.is_empty() && !is_declared(returned) {
+            return throw_outside_declared_type(cx, member, declared);
+        }
     }
-    throw_outside_declared_type(cx, member, declared)
+    returned
 }
 
 #[cold]

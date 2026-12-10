@@ -1,6 +1,7 @@
 import * as b from "../../codegen/bindgen-lib.ts";
 
-const js = { capability: "js", throws: true } as const;
+// The bodies look, which leaves a jump to them.
+const js = { capability: "js", throws: true, checksTermination: false } as const;
 
 export const TextEncoderEncoding = b.enumeration(["utf-8"], { toJS: true });
 export const TextEncoderEncodeIntoResult = b.dictionary({ read: b.usize, written: b.usize }, { toJS: true });

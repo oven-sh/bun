@@ -142,13 +142,19 @@ impl<'a> JsLocal<'a, JSFinalObject> {
         heap: &JsHeap<'a>,
         f: impl FnOnce(&[OwnProperty<'_>]) -> R + Send,
     ) -> Result<R, AllocError> {
-        let result = f(&self.enumerable_slots(heap)?);
+        let mut properties = OwnProperties::new();
+        self.copy_enumerable_slots(heap, &mut properties)?;
+        let result = f(&properties);
         self.keep_alive();
         Ok(result)
     }
 
-    fn enumerable_slots<'p>(self, heap: &JsHeap<'a>) -> Result<OwnProperties<'p>, AllocError> {
-        let mut properties = OwnProperties::new();
+    /// `properties` is empty.
+    fn copy_enumerable_slots(
+        self,
+        heap: &JsHeap<'a>,
+        properties: &mut OwnProperties<'_>,
+    ) -> Result<(), AllocError> {
         let count = JSC__JSFinalObject__slotCount(self);
         properties.try_reserve(count).map_err(|_| AllocError)?;
         // SAFETY: each property has a slot, and C++ returns how many it wrote.
@@ -156,7 +162,7 @@ impl<'a> JsLocal<'a, JSFinalObject> {
             let room = properties.as_mut_ptr();
             properties.set_len(JSC__JSFinalObject__copyEnumerableSlots(self, heap, room));
         }
-        Ok(properties)
+        Ok(())
     }
 
     #[inline]

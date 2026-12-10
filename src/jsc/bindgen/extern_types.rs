@@ -180,6 +180,13 @@ unsafe extern "C" {
         values: *const JSValue,
         count: usize,
     ) -> JSValue;
+    pub(super) fn Bun__Bindgen__createObjectOfTwo(
+        global: *mut JSGlobalObject,
+        first_member_name_index: u32,
+        dictionary_index: u32,
+        first: JSValue,
+        second: JSValue,
+    ) -> JSValue;
     pub(super) fn Bun__Bindgen__createObject(
         global: *mut JSGlobalObject,
         first_member_name_index: u32,

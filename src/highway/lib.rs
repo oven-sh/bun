@@ -712,8 +712,8 @@ impl ByteSet {
     }
 
     #[inline(always)]
-    pub fn contains(&self, byte: u8) -> bool {
-        self.is_member[usize::from(byte)]
+    pub const fn contains(&self, byte: u8) -> bool {
+        self.is_member[byte as usize]
     }
 
     /// How many members `text` starts with.
@@ -728,6 +728,14 @@ impl ByteSet {
         let len = unsafe { highway_byte_set_prefix_length(text.as_ptr(), text.len(), self) };
         debug_assert_eq!(len, scalar());
         len
+    }
+
+    #[inline]
+    pub fn contains_all(&self, text: &[u8]) -> bool {
+        if scalar_only(text.len()) {
+            return (text.iter()).fold(true, |all, &byte| all & self.contains(byte));
+        }
+        self.prefix_len(text) == text.len()
     }
 
     /// [`Self::prefix_len`] for a loop over many short runs, each of which would pay for a call.

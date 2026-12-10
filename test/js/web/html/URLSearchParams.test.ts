@@ -435,7 +435,7 @@ it("sort() orders by code units, whatever the length and the width of the names"
 
 it("a name only matches the same code units", () => {
   const wide = (text: string) => Buffer.from(text, "utf16le").toString("utf16le");
-  for (const length of [1, 2, 3, 4, 5, 7, 8, 9, 15, 16, 17, 33, 128, 129, 200]) {
+  for (const length of [1, 2, 3, 4, 5, 7, 8, 9, 15, 16, 17, 32, 33, 128, 129, 200]) {
     const name = letters(length);
     for (const params of [new URLSearchParams([[name, ""]]), new URLSearchParams([[wide(name), ""]])]) {
       expect([params.has(name), params.has(wide(name))]).toEqual([true, true]);

@@ -313,6 +313,32 @@ impl<T, A: Allocator + Copy> BabyVec<T, A> {
         self.truncate(kept);
     }
 
+    /// `vec.extract_if(start.., is_extracted).for_each(take)`
+    #[inline]
+    pub fn extract_if(
+        &mut self,
+        start: usize,
+        mut is_extracted: impl FnMut(&T) -> bool,
+        mut take: impl FnMut(T),
+    ) {
+        let (first, len) = (self.ptr.as_ptr(), self.len as usize);
+        assert!(start <= len);
+        self.len = start as u32;
+        for index in start..len {
+            // SAFETY: `self.len <= index < len`. What is at `index` is initialized, and `self` does not own it, so
+            // it moves once, and a panic leaks it.
+            unsafe {
+                let element = first.add(index);
+                if is_extracted(&*element) {
+                    take(element.read());
+                } else {
+                    ptr::copy(element, first.add(self.len as usize), 1);
+                    self.len += 1;
+                }
+            }
+        }
+    }
+
     /// Drain all elements. Only the full range is supported — the `RangeBounds`
     /// parameter exists for drop-in `ArenaVec` alias parity with `Vec::drain(..)`.
     /// No caller needs a partial drain.
@@ -588,6 +614,21 @@ mod tests {
         let mut list = BabyVec::from(Box::from([()]));
         assert_eq!(list.try_reserve_exact(u32::MAX as usize - 1), Ok(()));
         assert_eq!(list.try_reserve_exact(u32::MAX as usize), Err(AllocError));
+    }
+
+    #[test]
+    fn extracts_in_order() {
+        for (start, kept, taken) in [
+            (0, &[1, 3, 5][..], &[0, 2, 4, 6][..]),
+            (3, &[0, 1, 2, 3, 5], &[4, 6]),
+            (7, &[0, 1, 2, 3, 4, 5, 6], &[]),
+        ] {
+            let (mut list, mut extracted) = (BabyVec::new(), Vec::new());
+            list.extend((0..7).map(Box::new));
+            list.extract_if(start, |it| **it % 2 == 0, |it| extracted.push(*it));
+            assert!(list.iter().map(|it| &**it).eq(kept));
+            assert_eq!(extracted, taken);
+        }
     }
 
     #[test]

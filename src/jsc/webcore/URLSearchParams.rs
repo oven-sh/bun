@@ -34,8 +34,29 @@ fn parse(search: EncodedSlice<'_>) -> core::result::Result<BabyVec<Pair>, AllocE
 }
 
 fn matches(pair: &Pair, name: EncodedSlice<'_>, value: Option<EncodedSlice<'_>>) -> bool {
-    pair.0.to_encoded_slice().eq_code_units(name)
-        && value.is_none_or(|value| pair.1.to_encoded_slice().eq_code_units(value))
+    pair.0.eq_code_units(name) && value.is_none_or(|value| pair.1.eq_code_units(value))
+}
+
+/// They have the same length. `None` if they are long, and much is in another order.
+fn match_in_few_steps(ours: &[Pair], theirs: &[Pair]) -> Option<bool> {
+    let mut is_matched = SmallVec::<[_; 32]>::from_elem(false, theirs.len());
+    let is_matched = &mut is_matched[..];
+    let (mut start, mut steps) = (0, 32 * 32 / 2 + 2 * theirs.len());
+    for (name, value) in ours {
+        let name = name.to_encoded_slice();
+        let mut rest = theirs[start..].iter().zip(&is_matched[start..]);
+        let Some(index) = rest.position(|(it, is_matched)| !is_matched && matches(it, name, None))
+        else {
+            return Some(false);
+        };
+        if !value.eq_code_units(theirs[start + index].1.to_encoded_slice()) {
+            return Some(false);
+        }
+        is_matched[start + index] = true;
+        start += is_matched[start..].iter().take_while(|&&it| it).count();
+        steps = steps.checked_sub(index)?;
+    }
+    Some(true)
 }
 
 /// What is wrong with an argument, which is thrown once all of it has been converted.
@@ -45,6 +66,16 @@ enum Refusal {
 }
 
 type Converted = SmallVec<[Pair; 16]>;
+
+fn take(pairs: &mut Converted) -> BabyVec<Pair> {
+    if pairs.spilled() {
+        return core::mem::take(pairs).into_boxed_slice().into();
+    }
+    let mut list = BabyVec::new();
+    list.reserve_exact(pairs.len());
+    list.extend(pairs.drain(..));
+    list
+}
 
 enum Init {
     Pairs(core::result::Result<BabyVec<Pair>, Refusal>),
@@ -62,23 +93,24 @@ impl Init {
         let Some(method) = object.iterator_method(cx)? else {
             return Ok(Self::Pairs(Ok(Self::convert_record(cx, object)?)));
         };
-        let (mut result, limit) = (
-            Ok(Converted::new()),
-            String::max_length() / size_of::<Pair>(),
-        );
+        let (mut pairs, mut refusal) = (Converted::new(), None);
+        let limit = String::max_length() / size_of::<Pair>();
         webidl::convert_sequence_of_pairs(cx, object, method, StringType::Usv, |pair| {
-            if let Ok(pairs) = &mut result {
-                match pair {
-                    Some(pair) if pairs.len() < limit && pairs.try_reserve(1).is_ok() => {
-                        pairs.push(pair);
-                    }
-                    Some(_) => result = Err(Refusal::TooMany),
-                    None => result = Err(Refusal::NoPair),
+            match pair {
+                _ if refusal.is_some() => {}
+                Some(pair) if pairs.len() < limit && pairs.try_reserve(1).is_ok() => {
+                    pairs.push(pair);
+                }
+                pair => {
+                    pairs = Converted::new();
+                    refusal = Some(pair.map_or(Refusal::NoPair, |_| Refusal::TooMany));
                 }
             }
             Ok(())
         })?;
-        Ok(Self::Pairs(result.map(|it| it.into_boxed_slice().into())))
+        Ok(Self::Pairs(
+            refusal.map_or_else(|| Ok(take(&mut pairs)), Err),
+        ))
     }
 
     fn convert_record<'a>(
@@ -93,9 +125,9 @@ impl Init {
             Ok(())
         })?;
         if may_repeat_names {
-            pairs = (cx.heap).unless_thrown(|| keep_last_values(&cx.heap, pairs))?;
+            (cx.heap).unless_thrown(|| keep_last_values(&cx.heap, &mut pairs))?;
         }
-        Ok(pairs.into_boxed_slice().into())
+        Ok(take(&mut pairs))
     }
 }
 
@@ -107,10 +139,10 @@ fn has_replacement_character(string: &WTFString) -> bool {
 }
 
 #[cold]
-fn keep_last_values(heap: &JsHeap<'_>, pairs: Converted) -> Converted {
+fn keep_last_values(heap: &JsHeap<'_>, pairs: &mut Converted) {
     let mut places = HashMap::<usize, (Identifier, usize)>::default();
     let mut unique = Converted::with_capacity(pairs.len());
-    for pair in pairs {
+    for pair in pairs.drain(..) {
         let name = Identifier::from_wtf(heap, &pair.0);
         match places.get(&name.address()) {
             Some(&(_, place)) => unique[place].1 = pair.1,
@@ -120,7 +152,7 @@ fn keep_last_values(heap: &JsHeap<'_>, pairs: Converted) -> Converted {
             }
         }
     }
-    unique
+    *pairs = unique;
 }
 
 impl URLSearchParams {
@@ -231,11 +263,15 @@ impl URLSearchParams {
         name: JsLocal<'a, JSString>,
     ) -> Result<'a, JsLocal<'a, JSArray>> {
         let name = name.resolve(heap)?;
-        let values: SmallVec<[WTFString; 8]> = (self.pairs.borrow().iter())
-            .filter(|pair| matches(pair, name.to_encoded_slice(), None))
-            .map(|pair| pair.1.clone())
-            .collect();
-        (this.realm(heap)).create_array(values, |heap, it| Ok(heap.adopt_string(it).as_value()))
+        let mut values = SmallVec::<[_; 8]>::new();
+        values.extend(
+            (self.pairs.borrow().iter())
+                .filter(|pair| matches(pair, name.to_encoded_slice(), None))
+                .map(|pair| pair.1.clone()),
+        );
+        (this.realm(heap)).create_array(values.drain(..), |heap, it| {
+            Ok(heap.adopt_string(it).as_value())
+        })
     }
 
     pub(crate) fn has<'a>(
@@ -341,16 +377,12 @@ impl URLSearchParams {
         };
         let in_step = (ours.iter().zip(theirs.iter())).take_while(|(a, b)| is_same(a, b));
         let in_step = in_step.count();
-        let Some(first) = ours.get(in_step) else {
-            return true;
-        };
-        let is_named = |it: &&Pair| matches(it, first.0.to_encoded_slice(), None);
-        if !(theirs[in_step..].iter().find(is_named)).is_some_and(|it| is_same(first, it)) {
-            return false;
+        let (ours, theirs) = (&ours[in_step..], &theirs[in_step..]);
+        if let Some(is_same) = match_in_few_steps(ours, theirs) {
+            return is_same;
         }
-        let mut rest = SmallVec::<[&Pair; 32]>::new();
-        rest.extend(ours[in_step..].iter().chain(&theirs[in_step..]));
-        let (ours, theirs) = rest.split_at_mut(ours.len() - in_step);
+        let mut rest: Vec<_> = ours.iter().chain(theirs).collect();
+        let (ours, theirs) = rest.split_at_mut(ours.len());
         for list in [&mut *ours, &mut *theirs] {
             webidl::sort_by_name(list, |it| it.0.to_encoded_slice());
         }

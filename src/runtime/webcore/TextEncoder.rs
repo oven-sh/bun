@@ -25,10 +25,10 @@ fn encode_latin1<'a>(heap: &JsHeap<'a>, latin1: &[u8]) -> JsResult<Bytes<'a>> {
         let length = strings::copy_latin1_into_utf8(&mut utf8, latin1).written;
         return copy(heap, &utf8[..length]);
     }
-    let input = WithUtf8Len::latin1(latin1);
-    if input.utf8_len() == latin1.len() {
+    if strings::first_non_ascii(latin1).is_none() {
         return copy(heap, latin1);
     }
+    let input = WithUtf8Len::latin1(latin1);
     heap.create_uint8_array_with(input.utf8_len(), |to| {
         simdutf::convert::latin1::to::utf8(input, to);
     })
@@ -68,6 +68,7 @@ impl TextEncoder {
         cx: &mut JsScope<'a>,
         input: JsLocal<'a>,
     ) -> Result<'a, Bytes<'a>> {
+        cx.heap.check_termination()?;
         if input.is_undefined() {
             return Ok(copy(&cx.heap, &[])?);
         }
@@ -88,6 +89,7 @@ impl TextEncoder {
         source: JsLocal<'a>,
         destination: JsLocal<'a>,
     ) -> Result<'a, JsLocal<'a>> {
+        cx.heap.check_termination()?;
         let source = to_string(cx, source)?.view(&cx.heap)?;
         let Some(destination) = destination.downcast::<JSArrayBufferView>() else {
             return Err(cx.heap.type_error(format_args!("Expected Uint8Array")));

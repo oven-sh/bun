@@ -5,8 +5,11 @@ use core::cmp::Ordering;
 
 use bun_alloc::AllocError;
 
-use super::{EncodedSlice, StringView, Utf8Bytes};
-use crate::strings::{self, CodeUnits};
+use bun_simdutf_sys::simdutf::WithUtf8Len;
+
+use super::{EncodedSlice, Utf8Bytes};
+use crate::strings::{self, ByteSet, CodeUnits};
+use crate::strings_impl::{append_latin1_as_utf8, append_utf16_as_utf8};
 
 #[inline]
 fn to_ascii_lowercase(unit: u16) -> u16 {
@@ -32,22 +35,42 @@ fn difference_ignoring_case(a: u64, b: u64) -> u64 {
     (a ^ b) & !(is_letter >> 2)
 }
 
+#[inline]
+fn latin1_has_ascii_uppercase(units: &[u8]) -> bool {
+    let has_it = |word: u64| {
+        let ascii = word & (EACH * 0x7f);
+        let is_from_a = ascii + EACH * u64::from(0x80 - b'A');
+        let is_after_z = ascii + EACH * u64::from(0x7f - b'Z');
+        is_from_a & !is_after_z & !word & (EACH * 0x80) != 0
+    };
+    if units.len() > 16 {
+        return bun_highway::has_ascii_uppercase(units);
+    }
+    match units.first_chunk().zip(units.last_chunk()) {
+        Some((&first, &last)) => {
+            has_it(u64::from_ne_bytes(first)) | has_it(u64::from_ne_bytes(last))
+        }
+        None => ends(units).map_or_else(|| units.iter().any(u8::is_ascii_uppercase), has_it),
+    }
+}
+
 /// They have the same length.
 #[inline]
-fn latin1_eq(a: &[u8], b: &[u8]) -> bool {
+pub(super) fn latin1_eq(a: &[u8], b: &[u8]) -> bool {
     #[inline]
     fn ends_eq<const N: usize>(a: &[u8], b: &[u8]) -> Option<bool> {
         let is_first_same = a.first_chunk::<N>()? == b.first_chunk()?;
         Some(is_first_same & (a.last_chunk::<N>()? == b.last_chunk()?))
     }
     let b = &b[..a.len()];
-    if a.len() > 32 {
-        return a == b;
+    if a.len() < 8 {
+        return (ends_eq::<4>(a, b).or_else(|| ends_eq::<2>(a, b)))
+            .unwrap_or_else(|| a.first() == b.first());
     }
-    (ends_eq::<16>(a, b).or_else(|| ends_eq::<8>(a, b)))
-        .or_else(|| ends_eq::<4>(a, b))
-        .or_else(|| ends_eq::<2>(a, b))
-        .unwrap_or_else(|| a.first() == b.first())
+    if a.len() > 32 {
+        return core::ptr::eq(a, b) || a == b;
+    }
+    ends_eq::<16>(a, b).or_else(|| ends_eq::<8>(a, b)) == Some(true)
 }
 
 /// They have the same length.
@@ -90,6 +113,29 @@ fn find_in_chunk(chunk: u64, character: u8) -> u64 {
     zero_where_equal.wrapping_sub(EACH) & !zero_where_equal & (EACH * 0x80)
 }
 
+#[inline]
+fn index_in_chunk<T: Copy + Eq>(chunk: &[T; 16], unit: T) -> Option<usize> {
+    let found = (chunk.iter().zip(0..)).fold(0, |all, (&it, at)| all | u16::from(it == unit) << at);
+    (found != 0).then(|| found.trailing_zeros() as usize)
+}
+
+#[inline(never)]
+fn utf16_near_index_of(units: &[u16], unit: u16) -> Option<usize> {
+    (units.iter().take(4).position(|&it| it == unit)).or_else(|| utf16_index_of(units, unit))
+}
+
+#[inline(never)]
+fn utf16_index_of(units: &[u16], unit: u16) -> Option<usize> {
+    let (near, far) = units.split_at(units.len().min(64));
+    let Some(last) = near.last_chunk() else {
+        return near.iter().position(|&it| it == unit);
+    };
+    let chunks = near.as_chunks().0.iter().zip((0..).step_by(16));
+    (chunks.chain([(last, near.len() - 16)]))
+        .find_map(|(chunk, start)| Some(start + index_in_chunk(chunk, unit)?))
+        .or_else(|| Some(near.len() + strings::index_of_scalar(far, unit)?))
+}
+
 /// Copies what `text` has before `stop`, and returns its length. `to` is no shorter than `text`, and is overwritten past the copy.
 #[inline]
 pub fn copy_replacing_until<const OLD: u8, const NEW: u8>(
@@ -102,10 +148,8 @@ pub fn copy_replacing_until<const OLD: u8, const NEW: u8>(
     let mut length = 0;
     for (from, to) in chunks.iter().zip(to.as_chunks_mut().0) {
         *to = from.map(replace);
-        let stops =
-            (from.iter().zip(0..)).fold(0, |all, (&it, at)| all | u16::from(it == stop) << at);
-        if stops != 0 {
-            return length + stops.trailing_zeros() as usize;
+        if let Some(index) = index_in_chunk(from, stop) {
+            return length + index;
         }
         length += 16;
     }
@@ -117,6 +161,40 @@ pub fn copy_replacing_until<const OLD: u8, const NEW: u8>(
         length += 1;
     }
     length
+}
+
+#[inline]
+fn index_in_word(word: [u8; 8], character: u8) -> Option<usize> {
+    let found = find_in_chunk(u64::from_le_bytes(word), character);
+    (found != 0).then(|| found.trailing_zeros() as usize / 8)
+}
+
+/// It is none of the first eight `units`.
+#[inline(never)]
+fn latin1_index_after_eight(units: &[u8], character: u8) -> Option<usize> {
+    if let Some(next) = units[8..].first_chunk() {
+        return (index_in_chunk(next, character).map(|it| 8 + it))
+            .or_else(|| strings::index_of_char_pos(units, character, 8 + 16));
+    }
+    match units.last_chunk() {
+        Some(last) => Some(units.len() - 16 + index_in_chunk(last, character)?),
+        None => Some(units.len() - 8 + index_in_word(*units.last_chunk()?, character)?),
+    }
+}
+
+/// For a loop over many short parts, each of which would pay for a call.
+#[inline]
+fn near_index_of(units: &[u8], character: u8) -> Option<usize> {
+    let Some(&first) = units.first_chunk() else {
+        return strings::index_of_char_usize(units, character);
+    };
+    index_in_word(first, character).or_else(|| latin1_index_after_eight(units, character))
+}
+
+#[inline]
+fn split_at_unit<T>(units: &[T], index: usize) -> Option<(&[T], &[T])> {
+    let (before, rest) = units.split_at_checked(index)?;
+    Some((before, rest.get(1..)?))
 }
 
 #[inline]
@@ -167,22 +245,8 @@ impl<'a> EncodedSlice<'a> {
     pub fn index_of_ascii(self, character: u8) -> Option<usize> {
         match self.code_units() {
             CodeUnits::U8(units) => strings::index_of_scalar(units, character),
-            CodeUnits::U16(units) => strings::index_of_scalar(units, character.into()),
+            CodeUnits::U16(units) => utf16_index_of(units, character.into()),
         }
-    }
-
-    /// [`Self::index_of_ascii`] for a loop over many short parts, each of which would pay for a call.
-    #[inline]
-    fn near_index_of_ascii(self, character: u8) -> Option<usize> {
-        let near = match self.code_units() {
-            CodeUnits::U8(units) => (units.first_chunk())
-                .map(|&it| find_in_chunk(u64::from_le_bytes(it), character))
-                .filter(|&found| found != 0)
-                .map(|found| found.trailing_zeros() as usize / 8),
-            CodeUnits::U16(units) => (units.first_chunk::<4>())
-                .and_then(|it| it.iter().position(|&unit| unit == u16::from(character))),
-        };
-        near.or_else(|| self.index_of_ascii(character))
     }
 
     #[inline]
@@ -206,8 +270,17 @@ impl<'a> EncodedSlice<'a> {
     /// What comes before and after the first `separator`.
     #[inline]
     pub fn split_once_ascii(self, separator: u8) -> Option<(Self, Self)> {
-        let index = self.near_index_of_ascii(separator)?;
-        Some((self.trunc(index), self.substring(index + 1)))
+        match self.code_units() {
+            CodeUnits::U8(units) => {
+                let (before, after) = split_at_unit(units, near_index_of(units, separator)?)?;
+                Some((Self::latin1(before), Self::latin1(after)))
+            }
+            CodeUnits::U16(units) => {
+                let index = utf16_near_index_of(units, separator.into())?;
+                let (before, after) = split_at_unit(units, index)?;
+                Some((Self::utf16(before), Self::utf16(after)))
+            }
+        }
     }
 
     /// As `split()` of JavaScript.
@@ -286,6 +359,14 @@ impl<'a> EncodedSlice<'a> {
     }
 
     #[inline]
+    pub fn is_made_of(self, set: &ByteSet) -> bool {
+        match self.code_units() {
+            CodeUnits::U8(units) => set.contains_all(units),
+            CodeUnits::U16(_) => self.all(|it| u8::try_from(it).is_ok_and(|it| set.contains(it))),
+        }
+    }
+
+    #[inline]
     pub fn is_ascii(self) -> bool {
         match self.code_units() {
             CodeUnits::U8(units) => strings::is_all_ascii(units),
@@ -293,17 +374,34 @@ impl<'a> EncodedSlice<'a> {
         }
     }
 
-    /// As [`to_utf8`](Self::to_utf8). It fails for 2 GiB or more, or if there is no memory.
+    /// An unpaired surrogate becomes U+FFFD. It fails for 2 GiB or more, or if there is no memory.
+    #[inline]
     pub fn try_to_utf8(self) -> Result<Utf8Bytes<'a>, AllocError> {
-        let length = self.utf8_byte_length();
-        if !self.is_16bit() && length == self.len {
-            return Ok(Utf8Bytes::Borrowed(self.slice()));
+        match self.code_units() {
+            CodeUnits::U8(ascii) if strings::is_all_ascii(ascii) => Ok(Utf8Bytes::Borrowed(ascii)),
+            _ => self.try_convert_to_utf8().map(Utf8Bytes::Owned),
         }
-        if length > i32::MAX as usize {
-            return Err(AllocError);
+    }
+
+    fn try_convert_to_utf8(self) -> Result<Vec<u8>, AllocError> {
+        let mut utf8 = Vec::new();
+        let mut reserve = |length| {
+            let has_room = length <= i32::MAX as usize && utf8.try_reserve_exact(length).is_ok();
+            has_room.then_some(()).ok_or(AllocError)
+        };
+        match self.code_units() {
+            CodeUnits::U8(latin1) => {
+                let input = WithUtf8Len::latin1(latin1);
+                reserve(input.utf8_len())?;
+                append_latin1_as_utf8(&mut utf8, input);
+            }
+            CodeUnits::U16(utf16) => {
+                let input = WithUtf8Len::utf16_with_replacement(utf16);
+                reserve(input.utf8_len())?;
+                append_utf16_as_utf8(&mut utf8, input);
+            }
         }
-        let utf8 = strings::try_concat_to_utf8(&[StringView::from_encoded(self)]);
-        utf8.map(Utf8Bytes::Owned).ok_or(AllocError)
+        Ok(utf8)
     }
 
     #[inline]
@@ -317,7 +415,7 @@ impl<'a> EncodedSlice<'a> {
     #[inline]
     pub fn has_ascii_uppercase(self) -> bool {
         match self.code_units() {
-            CodeUnits::U8(units) => bun_highway::has_ascii_uppercase(units),
+            CodeUnits::U8(units) => latin1_has_ascii_uppercase(units),
             CodeUnits::U16(units) => bun_highway::has_ascii_uppercase16(units),
         }
     }
@@ -330,8 +428,15 @@ impl<'a> EncodedSlice<'a> {
 
     #[inline]
     fn eq_of_same_length(self, other: EncodedSlice<'_>) -> bool {
+        if !self.is_16bit() && !other.is_16bit() {
+            return latin1_eq(self.slice(), other.slice());
+        }
+        self.wide_eq_code_units(other)
+    }
+
+    #[inline(never)]
+    fn wide_eq_code_units(self, other: EncodedSlice<'_>) -> bool {
         match (self.code_units(), other.code_units()) {
-            (CodeUnits::U8(a), CodeUnits::U8(b)) => latin1_eq(a, b),
             (CodeUnits::U16(a), CodeUnits::U16(b)) => a == b,
             _ => self.wide_eq(other, |unit| unit),
         }
@@ -349,6 +454,11 @@ impl<'a> EncodedSlice<'a> {
         if !self.is_16bit() && !other.is_16bit() {
             return latin1_eq_ignore_ascii_case(self.slice(), other.slice());
         }
+        self.wide_eq_ignore_ascii_case(other)
+    }
+
+    #[inline(never)]
+    fn wide_eq_ignore_ascii_case(self, other: EncodedSlice<'_>) -> bool {
         self.wide_eq(other, to_ascii_lowercase)
     }
 

@@ -115,7 +115,7 @@ static NEVER_INLINE EncodedJSValue createObjectMemberByMember(JSGlobalObject* gl
     return putMembers(getVM(globalObject), object, firstMemberNameIndex, values, count);
 }
 
-extern "C" EncodedJSValue Bun__Bindgen__createObject(JSGlobalObject* globalObject, unsigned firstMemberNameIndex, unsigned dictionaryIndex, bool hasEveryMember, const JSValue* values, size_t count)
+extern "C" NEVER_INLINE EncodedJSValue Bun__Bindgen__createObject(JSGlobalObject* globalObject, unsigned firstMemberNameIndex, unsigned dictionaryIndex, bool hasEveryMember, const JSValue* values, size_t count)
 {
     VM& vm = getVM(globalObject);
     if (!hasEveryMember) {
@@ -133,6 +133,20 @@ extern "C" EncodedJSValue Bun__Bindgen__createObject(JSGlobalObject* globalObjec
         return JSValue::encode(JSFinalObject::createWithButterflyCopyingInlineStorage(vm, structure, nullptr, reinterpret_cast<const WriteBarrierBase<Unknown>*>(values)));
     }
     return createObjectMemberByMember(globalObject, firstMemberNameIndex, values, count);
+}
+
+// The most common size. It is a constant here, which halves the instructions.
+extern "C" EncodedJSValue Bun__Bindgen__createObjectOfTwo(JSGlobalObject* globalObject, unsigned firstMemberNameIndex, unsigned dictionaryIndex, EncodedJSValue first, EncodedJSValue second)
+{
+    if (auto* owner = dynamicDowncast<Zig::GlobalObject>(globalObject)) [[likely]] {
+        Structure* structure = owner->m_bindgenAdditions.m_returnedDictionaryStructures[dictionaryIndex].get();
+        if (structure && structure->inlineCapacity() == 2) [[likely]] {
+            const EncodedJSValue values[] = { first, second };
+            return JSValue::encode(JSFinalObject::createWithButterflyCopyingInlineStorage(getVM(globalObject), structure, nullptr, reinterpret_cast<const WriteBarrierBase<Unknown>*>(values)));
+        }
+    }
+    const JSValue values[] = { JSValue::decode(first), JSValue::decode(second) };
+    return Bun__Bindgen__createObject(globalObject, firstMemberNameIndex, dictionaryIndex, true, values, 2);
 }
 
 extern "C" EncodedJSValue Bun__Bindgen__createNullPrototypeObject(JSGlobalObject* globalObject, unsigned firstMemberNameIndex, const JSValue* values, size_t count)

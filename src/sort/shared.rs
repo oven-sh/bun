@@ -41,7 +41,12 @@ impl<T> SharedSort<T> for [T] {
         if self.len() > 20 {
             return self.shared_sort_by(compare);
         }
-        for end in 1..self.len() {
+        let descents = self
+            .array_windows()
+            .take_while(|[a, b]| compare(b, a).is_lt())
+            .count();
+        self[..descents + usize::from(descents > 0)].reverse();
+        for end in descents.max(1) + 1..self.len() {
             let mut at = end;
             while at > 0 && compare(&self[at], &self[at - 1]).is_lt() {
                 self.swap(at - 1, at);

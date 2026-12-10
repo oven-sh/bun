@@ -2037,6 +2037,12 @@ NEVER_INLINE JSC::EncodedJSValue Bun::throwInvalidThisCallError(JSC::JSGlobalObj
     return {};
 }
 
+NEVER_INLINE void Bun::throwInvalidThisError(JSC::JSGlobalObject* globalObject, JSC::EncodedJSValue thisValue, const ASCIILiteral typeName)
+{
+    auto scope = DECLARE_THROW_SCOPE(JSC::getVM(globalObject));
+    throwInvalidThisError(globalObject, scope, JSC::JSValue::decode(thisValue), typeName);
+}
+
 void Bun::throwInvalidThisError(JSC::JSGlobalObject* globalObject, JSC::ThrowScope& scope, JSC::JSValue thisValue, const ASCIILiteral typeName)
 {
     auto& vm = JSC::getVM(globalObject);

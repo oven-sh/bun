@@ -1451,7 +1451,8 @@ impl<const SSL: bool> NewServer<SSL> {
             self.user_routes.set(user_routes);
             // The paths are ASCII: `ServerConfig` has validated them.
             let paths = (self.user_routes.get().iter()).map(|r| r.route.path.as_bytes());
-            route_list_value = ServerRouteList::create(self.global_this(), paths.zip(callbacks));
+            route_list_value =
+                ServerRouteList::create(self.global_this(), &mut paths.zip(callbacks));
             // The list holds the callbacks now.
             drop(to_build);
         }

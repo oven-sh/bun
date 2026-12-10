@@ -23,6 +23,16 @@ function deleteFrom(list, add) {
   return () => list.delete("released");
 }
 
+function deleteInOrder(list) {
+  let order = "";
+  for (const name of "abcd") {
+    const use = () => (order += name).length === 4 && (seen += order === "abcd" ? 1 : 100);
+    list.append("released", addon.createExternalStringThatCalls(unique(), use));
+    list.append("kept", "1");
+  }
+  return () => (order ? (order = "too early") : list.delete("released"));
+}
+
 const ways = {
   clearMarks() {
     const use = () => (performance.mark("again"), (seen += performance.getEntriesByType("mark").length));
@@ -44,6 +54,8 @@ const ways = {
   searchParams: () => deleteFrom(new URLSearchParams(), "append"),
   formData: () => deleteFrom(new FormData(), "append"),
   cookieMap: () => deleteFrom(new Bun.CookieMap(), "set"),
+  searchParamsInOrder: () => deleteInOrder(new URLSearchParams()),
+  formDataInOrder: () => deleteInOrder(new FormData()),
   url() {
     const url = new URL("http://a/");
     const use = () => (url.searchParams.append("again", "1"), (seen += url.search === "?new=1&again=1" ? 1 : 100));

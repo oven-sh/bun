@@ -734,9 +734,12 @@ function cppDeclareConverted(
   ];
 }
 
+/** The Rust side of the thunk keeps it alive. */
+const isLocalString = (type: Type) => (type instanceof OptionalType ? type.inner : type) instanceof LocalStringType;
+
 /** EnsureStillAliveScope is for a pointer a conversion takes out of the value. A Rust type with no lifetime has none. */
 const cppHeldValue = (type: Type, variable: string) =>
-  type.returnsValueUnchanged || !(type.needsLifetime || type.borrowsCell || type.passesValue)
+  type.returnsValueUnchanged || isLocalString(type) || !(type.needsLifetime || type.borrowsCell || type.passesValue)
     ? { holder: "JSC::JSValue", value: variable }
     : { holder: "JSC::EnsureStillAliveScope", value: `${variable}.value()` };
 
@@ -1296,14 +1299,14 @@ const cppCastThisValue = (type: ClassType, value: string) =>
 /** What a function throws when `this` is not an instance. */
 const cppThrowThisTypeError = (type: ClassType, member: string) =>
   type.prototypeBase === "Iterator"
-    ? `Bun::throwError(globalObject, scope, Bun::ErrorCode::ERR_INVALID_THIS, ${asciiLiteral(`Cannot call ${member}() on a non-Iterator object`)})`
-    : `WebCore::throwThisTypeError(*globalObject, scope, ${asciiLiteral(type.className)}, ${asciiLiteral(member)})`;
+    ? `(scope.release(), WebCore::throwThisTypeError(*globalObject, ${asciiLiteral(`Cannot call ${member}() on a non-Iterator object`)}))`
+    : `(scope.release(), WebCore::throwThisTypeError(*globalObject, ${asciiLiteral(type.className)}, ${asciiLiteral(member)}))`;
 
 /** The same, in an accessor. */
 const cppThrowThisTypeErrorOfAccessor = (type: ClassType, member: string) =>
   type.webIDL
     ? cppThrowThisTypeError(type, member)
-    : `Bun::throwInvalidThisError(globalObject, scope, JSC::JSValue::decode(thisValue), ${asciiLiteral(type.className)})`;
+    : `(scope.release(), Bun::throwInvalidThisError(globalObject, thisValue, ${asciiLiteral(type.className)}))`;
 
 /** Code compiled ahead of time enters the method of an instance by its address. */
 const cppMethodLinkage = (type: ClassType, fn: FunctionDefinition) =>
@@ -1505,7 +1508,7 @@ const cppGetterLinkage = (type: ClassType) => (type.forBind ? "static " : "");
 const cppSetterPrologue = (type: ClassType, getter?: Getter) => `${cppPrologue}
     auto* thisObject = dynamicDowncast<${type.cpp}>(JSC::JSValue::decode(thisValue));
     if (!thisObject) [[unlikely]] {
-        ${getter?.invalidThis ? cppThrowThisTypeErrorOfAccessor(type, getter.name) : `JSC::throwDOMAttributeSetterTypeError(globalObject, scope, ${type.cpp}::info(), attributeName)`};
+        ${getter?.invalidThis ? cppThrowThisTypeErrorOfAccessor(type, getter.name) : `(scope.release(), WebCore::throwSetterTypeError(*globalObject, ${type.cpp}::info(), attributeName))`};
         return false;
     }`;
 
@@ -1551,12 +1554,7 @@ extern "C" SYSV_ABI bool ${setSymbol}(JSC::JSGlobalObject*, ${getter.isStatic ? 
 static JSC_DECLARE_CUSTOM_SETTER(${set});
 JSC_DEFINE_CUSTOM_SETTER(${set}, (JSC::JSGlobalObject * globalObject, JSC::EncodedJSValue${getter.isStatic ? "" : " thisValue"}, JSC::EncodedJSValue encodedValue, JSC::PropertyName${getter.isStatic || getter.invalidThis ? "" : " attributeName"}))
 {
-${
-  getter.isStatic
-    ? cppPrologue
-    : `${cppSetterPrologue(type, getter)}
-    JSC::EnsureStillAliveScope ensureThisStillAlive { thisObject };`
-}
+${getter.isStatic ? cppPrologue : cppSetterPrologue(type, getter)}
     ${holder} assigned { JSC::JSValue::decode(encodedValue) };
     ${cppStaticContext("ctx", `LiteralConversionContext { ${asciiLiteral(`${type.name}.${getter.name}`)} }`)}
     ${cppDeclareConverted(getter.type, "value", value, "ctx", getter.name, "false").join("\n    ")}
@@ -1587,7 +1585,6 @@ ${
       : `    // DOMAttribute: JSC has checked the receiver's ClassInfo.
     auto* thisObject = uncheckedDowncast<${type.cpp}>(JSC::JSValue::decode(thisValue));`
 }
-    JSC::EnsureStillAliveScope ensureThisStillAlive { thisObject };
 ${
   getter.internalField === undefined
     ? `    RELEASE_AND_RETURN(scope, ${getSymbol}(globalObject, thisObject));`
@@ -2005,10 +2002,8 @@ function cppThrowIfArgumentsMissing(signature: Signature): string {
   const names = signature.args.slice(0, signature.requiredArguments).map(arg => `"${arg.name}"`);
   if (names.length === 0) return "";
   if (signature.webIDL)
-    return `    if (callFrame->argumentCount() < ${names.length}) [[unlikely]] {
-        JSC::throwException(globalObject, scope, WebCore::createNotEnoughArgumentsErrorBun(globalObject));
-        return {};
-    }
+    return `    if (callFrame->argumentCount() < ${names.length}) [[unlikely]]
+        RELEASE_AND_RETURN(scope, WebCore::throwNotEnoughArgumentsError(*globalObject));
 `;
   const message = `The ${new Intl.ListFormat("en").format(names)} argument${names.length > 1 ? "s" : ""} must be specified`;
   return `    if (callFrame->argumentCount() < ${names.length}) [[unlikely]]
@@ -2321,7 +2316,7 @@ const rustThunk = (symbol: string, parameters: string[], returns: string, body: 
 #[bun_jsc::host_call]
 #[unsafe(no_mangle)]
 pub fn ${symbol}(${["global: *mut JSGlobalObject", ...parameters].join(", ")}) -> ${returns} {
-    // SAFETY: called by ${calledByJSC ? "JSC" : "generated C++ or by compiled code"}, whose frame holds what it passes until this returns.
+    // SAFETY: called by ${calledByJSC ? "JSC" : "generated C++ or by compiled code"}. What it passes is in a frame until this returns.
     unsafe {
         bindgen::JsScope::with(global, |${/\bcx\b/.test(body) ? "cx" : "_"}| {
 ${indent(body, 12)}
@@ -2331,15 +2326,17 @@ ${indent(body, 12)}
 `;
 
 /** Rust that ends a thunk with `returned`. */
-function rustReturnKeepingStringsAlive(signature: Signature, returned: string): string {
-  const keepAlive = signature.args.flatMap(arg => {
+function rustReturnKeepingStringsAlive(
+  { args }: { args: readonly { name: string; type: Type }[] },
+  returned: string,
+): string {
+  const keepAlive = args.flatMap(arg => {
     const name = rustArgumentName(arg);
     if (arg.type instanceof LocalStringType) return [`${name}.keep_alive();\n`];
-    const isOptionalString = arg.type instanceof OptionalType && arg.type.inner instanceof LocalStringType;
-    return isOptionalString ? [`if let Some(value) = ${name} {\n    value.keep_alive();\n}\n`] : [];
+    return isLocalString(arg.type) ? [`if let Some(value) = ${name} {\n    value.keep_alive();\n}\n`] : [];
   });
-  if (signature.capability === "none" || keepAlive.length === 0) return returned;
-  return `let returned = ${returned};\n${keepAlive.join("")}returned`;
+  if (keepAlive.length === 0) return returned;
+  return `{\n${indent(`let returned = ${returned};\n${keepAlive.join("")}returned`, 4)}\n}`;
 }
 
 function rustForEnumeration(type: EnumerationType): string {
@@ -2611,13 +2608,14 @@ function rustForClass(type: ClassType, scope: RustScope): string {
       [...(returnsPointer ? [] : ["structure: *mut core::ffi::c_void"]), ...rustExternParameters(signature, scope)],
       returnsPointer ? `Option<bun_ptr::RefPtr<${rustPath}>>` : "JSValue",
       `${type.passStructure ? `let structure = bindgen::${type.structureOnDemand ? "JsNewTarget" : "JsStructure"}::from_extern(structure, &cx.heap);\n` : ""}${rustTakeArguments(signature.args, scope)}let result = ${infallible(call, signature.throws)};
-${
+${rustReturnKeepingStringsAlive(
+  signature,
   returnsPointer
     ? "bindgen::host_fn_construct_return(cx, result)"
     : type.passStructure
       ? "bindgen::host_fn_return(cx, result, bindgen::to_js::any)"
-      : "bindgen::host_fn_return(cx, result, |heap, value| bindgen::to_js::any(heap, bindgen::JsWrapper::create_with_structure(heap, structure, value)))"
-}`,
+      : "bindgen::host_fn_return(cx, result, |heap, value| bindgen::to_js::any(heap, bindgen::JsWrapper::create_with_structure(heap, structure, value)))",
+)}`,
     );
   }
 
@@ -2655,7 +2653,7 @@ ${
       ...((!method.isProperty && method.returns instanceof PrimitiveType
         ? [
             method.returns.rustType(),
-            `${takeThis(method.receiver, method.passThis)}${rustTakeArguments(method.args, scope)}${call}`,
+            `${takeThis(method.receiver, method.passThis)}${rustTakeArguments(method.args, scope)}${rustReturnKeepingStringsAlive(method, call)}`,
           ]
         : [
             "JSValue",
@@ -2665,30 +2663,35 @@ ${
                   `<${rustTarget}>::${type.protoCaller}(${[...leading("ref", true, "js"), ...args.map(rustArgumentName)].join(", ")}, |this, cx, ${method.args.length ? "all_arguments" : "_"}| ${call})`
                 : infallible(call, method.throws, method.returns)
             };
-${rustReturnKeepingStringsAlive(method, rustHoldResult(method.answersThis ? unit : method.returns, { member: `${type.name}.${method.name}`, receiver: isStatic ? undefined : "receiver" }, `bindgen::host_fn_return(cx, result, |heap, value| ${inRealmOfReceiver(method.returns)})`))}`,
+${rustHoldResult(method.answersThis ? unit : method.returns, { member: `${type.name}.${method.name}`, receiver: isStatic ? undefined : "receiver" }, rustReturnKeepingStringsAlive(method, `bindgen::host_fn_return(cx, result, |heap, value| ${inRealmOfReceiver(method.returns)})`))}`,
           ]) as [string, string]),
     );
   }
 
   for (const getter of [...type.getters, ...type.staticGetters]) {
+    // JSC passes the receiver of an accessor in a register.
+    const holdReceiver = getter.isStatic ? "" : "let receiver = bun_jsc::EnsureStillAlive(JSValue::from_cell(this));\n";
+    const releaseReceiver = (returned: string) =>
+      getter.isStatic ? returned : `{\n    let returned = ${returned};\n    drop(receiver);\n    returned\n}`;
     const get = `<${rustTarget}>::${getter.rustName}(${leading(getter.receiver, getter.passThis, getter.capability).join(", ")})`;
     thunks += rustThunk(
       getterSymbolName(type, getter),
       // The table of a constructor points at the thunk itself: a custom getter's receiver and property name follow.
       getter.isStatic ? ["_: JSValue", "_: *const core::ffi::c_void"] : ["this: *mut core::ffi::c_void"],
       "JSValue",
-      `${takeThis(getter.receiver, getter.passThis)}let result = ${infallible(get, getter.throws)};
-${rustHoldResult(getter.type, { member: `${type.name}.${getter.name}` }, `bindgen::host_fn_return(cx, result, |heap, value| ${inRealmOfReceiver(getter.type)})`)}`,
+      `${holdReceiver}${takeThis(getter.receiver, getter.passThis)}let result = ${infallible(get, getter.throws)};
+${rustHoldResult(getter.type, { member: `${type.name}.${getter.name}` }, releaseReceiver(`bindgen::host_fn_return(cx, result, |heap, value| ${inRealmOfReceiver(getter.type)})`))}`,
       getter.isStatic,
     );
     if (!getter.hasSetter) continue;
+    const assigned = { args: [{ name: "value", type: getter.type }] };
     const set = `<${rustTarget}>::${getter.setterRustName}(${[...leading(getter.setterReceiver, getter.passThis, getter.setterCapability), "value"].join(", ")})`;
     thunks += rustThunk(
       setterSymbolName(type, getter),
       [...(getter.isStatic ? [] : ["this: *mut core::ffi::c_void"]), `value: ${getter.type.rustExternType(scope)}`],
       "bool",
-      `${takeThis(getter.setterReceiver, getter.passThis)}${rustTakeArguments([{ name: "value", type: getter.type }], scope)}let result = ${infallible(set, getter.throws, unit)};
-!bindgen::host_fn_return(cx, result, bindgen::to_js::undefined).is_empty()`,
+      `${holdReceiver}${takeThis(getter.setterReceiver, getter.passThis)}${rustTakeArguments(assigned.args, scope)}let result = ${infallible(set, getter.throws, unit)};
+${rustReturnKeepingStringsAlive(assigned, releaseReceiver("!bindgen::host_fn_return(cx, result, bindgen::to_js::undefined).is_empty()"))}`,
     );
   }
 
@@ -3123,7 +3126,7 @@ bun_jsc::jsc_abi_extern! {
           [...leading.map(name => `${name}: JSValue`), ...rustExternParameters(signature, scope)],
           "JSValue",
           `${leading.map(name => `let ${name} = bindgen::JsLocal::new(&cx.heap, ${name});\n`).join("")}${rustTakeArguments(signature.args, scope)}let result = ${infallible(call, signature.throws, signature.returns)};
-${rustReturnKeepingStringsAlive(signature, rustHoldResult(signature.returns, { member: `${scope.namespace}.${fn.name}` }, `bindgen::host_fn_return(cx, result, |heap, value| ${signature.returns.rustToJS("value", scope)})`))}`,
+${rustHoldResult(signature.returns, { member: `${scope.namespace}.${fn.name}` }, rustReturnKeepingStringsAlive(signature, `bindgen::host_fn_return(cx, result, |heap, value| ${signature.returns.rustToJS("value", scope)})`))}`,
         );
       })
       .join("")

@@ -1512,6 +1512,28 @@ describe("names", () => {
     }
   });
 
+  test("are listed in order, whatever order they were added in", () => {
+    for (const length of [1, 2, 3, 4, 8, 9, 20, 21]) {
+      const names = Array.from({ length }, (_, i) => "x-" + String.fromCharCode(0x61 + i));
+      for (let start = 0; start < length; start++) {
+        const rotated = [...names.slice(start), ...names.slice(0, start)];
+        for (const order of [rotated, rotated.toReversed()])
+          for (const spell of [(name: string) => name, wide])
+            expect([...new Headers(order.map(name => [spell(name), ""] as [string, string])).keys()]).toEqual(names);
+      }
+    }
+  });
+
+  test("are listed in lowercase, wherever the capital letter is", () => {
+    for (let length = 1; length <= 18; length++) {
+      const name = Buffer.alloc(length, "z^`a").toString();
+      for (let at = 0; at < length; at++) {
+        const spelling = name.slice(0, at) + name[at].toUpperCase() + name.slice(at + 1);
+        expect([...new Headers([[spelling, ""]]).keys()]).toEqual([name]);
+      }
+    }
+  });
+
   test("one character away from a well-known name are names of their own", () => {
     for (const known of ["te", "age", "host", "accept", "set-cookie2", "content-type", "sec-websocket-extensions"]) {
       const headers = new Headers({ [known]: "1" });

@@ -82,10 +82,16 @@ pub(crate) fn from_bytes<'a>(
     if boundary.is_none_or(<[u8]>::is_empty) && is_too_long(strings::without_utf8_bom(bytes)) {
         return Err(heap.string_too_long());
     }
+    Ok(parse(heap, &try_copy(bytes)?, boundary)?)
+}
+
+/// Never inlined, so the compiler can't read `bytes` in place of the copy.
+#[inline(never)]
+fn try_copy(bytes: &[u8]) -> JsResult<Vec<u8>> {
     let mut copy = Vec::new();
     (copy.try_reserve_exact(bytes.len())).map_err(|_| JsError::OutOfMemory)?;
     copy.extend_from_slice(bytes);
-    Ok(parse(heap, &copy, boundary)?)
+    Ok(copy)
 }
 
 fn parse(heap: &JsHeap<'_>, input: &[u8], boundary: Option<&[u8]>) -> JsResult<JSValue> {

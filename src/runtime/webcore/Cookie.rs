@@ -1,7 +1,7 @@
 //! `Bun.Cookie`
 #![forbid(unsafe_code)]
 
-use core::cell::{Cell, Ref, RefCell, RefMut};
+use core::cell::Cell;
 
 use bun_alloc::AllocError;
 use bun_core::fmt::FormatDouble;
@@ -16,7 +16,7 @@ use bun_jsc::bindgen::{
 use bun_jsc::fetch_headers::is_valid_header_value;
 use bun_jsc::webcore::webidl::{Pair, StringType};
 use bun_jsc::{ErrorCode, JSGlobalObject, JSObject, JSString, JsResult};
-use bun_ptr::{CellRefCounted, RefPtr};
+use bun_ptr::{CellExt as _, CellRefCounted, RefPtr};
 use bun_url::uri_component::{self, URI_COMPONENT};
 
 use crate::generated_bindgen::cookie::{
@@ -50,12 +50,7 @@ static PATH: ByteSet = ByteSet::new(&[0x20..=0x3a, 0x3d..=0x7e]);
 static DOMAIN: ByteSet = ByteSet::new(&[b'-'..=b'.', b'0'..=b'9', b'a'..=b'z']);
 
 fn is_made_of(set: &ByteSet, string: &WTFString) -> bool {
-    match string.to_encoded_slice().code_units() {
-        CodeUnits::U8(latin1) => set.prefix_len(latin1) == latin1.len(),
-        CodeUnits::U16(utf16) => {
-            (utf16.iter()).all(|&it| u8::try_from(it).is_ok_and(|it| set.contains(it)))
-        }
-    }
+    string.to_encoded_slice().is_made_of(set)
 }
 
 fn validate_path(path: &WTFString) -> core::result::Result<(), Invalid> {
@@ -72,16 +67,16 @@ pub(super) fn trim(text: EncodedSlice<'_>) -> EncodedSlice<'_> {
     text.trim_matches(|it| matches!(it, 0x09 | 0x0a | 0x0c | 0x0d | 0x20))
 }
 
-fn same_site_from<'t>(
-    text: EncodedSlice<'t>,
-    is_equal: impl Fn(EncodedSlice<'t>, EncodedSlice<'static>) -> bool,
-) -> Option<SameSite> {
+/// In either case.
+fn same_site_from(text: EncodedSlice<'_>) -> Option<SameSite> {
     let (name, same_site): (&[u8], _) = match text.len {
         3 => (b"lax", SameSite::Lax),
         4 => (b"none", SameSite::None),
-        _ => (b"strict", SameSite::Strict),
+        6 => (b"strict", SameSite::Strict),
+        _ => return None,
     };
-    is_equal(text, EncodedSlice::latin1(name)).then_some(same_site)
+    let is_same = |(index, &letter)| text.char_at(index) | 0x20 == u16::from(letter);
+    name.iter().enumerate().all(is_same).then_some(same_site)
 }
 
 const INVALID_SAME_SITE: Invalid = Invalid(Some(
@@ -235,7 +230,8 @@ impl Flags {
         let partitioned = flag(CookieOption::Partitioned)?;
         let same_site = match get_string_option(cx, options, CookieOption::SameSite)? {
             None => SameSite::Lax,
-            Some(text) => same_site_from(text.to_encoded_slice(), EncodedSlice::eq_code_units)
+            Some(text) => same_site_from(text.to_encoded_slice())
+                .filter(|_| !text.to_encoded_slice().has_ascii_uppercase())
                 .ok_or_else(|| INVALID_SAME_SITE.into_error(&cx.heap))?,
         };
         Ok(Self {
@@ -250,21 +246,24 @@ impl Flags {
     }
 }
 
-struct Strings {
-    value: WTFString,
-    scope: Scope,
-}
+type Create<'c> = &'c mut dyn FnMut(
+    usize,
+    &dyn Fn(BorrowedCursor<'_, u8>),
+) -> core::result::Result<(), AllocError>;
 
-/// To release a string can run the finalizer of an addon, so none is while `strings` is borrowed.
+/// To release a string can run the finalizer of an addon, so none is while a cell is read, which leaves it empty.
 #[derive(CellRefCounted)]
 pub(super) struct CookieData {
     ref_count: Cell<u32>,
     pub(super) name: WTFString,
-    strings: RefCell<Strings>,
+    value: Cell<Option<WTFString>>,
+    domain: Cell<Option<WTFString>>,
+    /// `None` is `/`.
+    path: Cell<Option<WTFString>>,
     flags: Cell<Flags>,
 }
 
-const _: () = assert!(size_of::<CookieData>() == 72);
+const _: () = assert!(size_of::<CookieData>() == 64);
 
 pub(super) type CookieRef = RefPtr<CookieData>;
 
@@ -291,7 +290,9 @@ impl CookieData {
         Ok(RefPtr::new(Self {
             ref_count: Cell::new(1),
             name,
-            strings: RefCell::new(Strings { value, scope }),
+            value: Cell::new(Some(value)),
+            domain: Cell::new(scope.domain),
+            path: Cell::new(scope.path),
             flags: Cell::new(flags),
         }))
     }
@@ -381,8 +382,7 @@ impl CookieData {
             } else if is(b"partitioned") {
                 flags.partitioned = true;
             } else if is(b"samesite") {
-                flags.same_site = same_site_from(value, EncodedSlice::eq_ignore_ascii_case)
-                    .unwrap_or(flags.same_site);
+                flags.same_site = same_site_from(value).unwrap_or(flags.same_site);
             }
         }
         flags.set_expires(expires);
@@ -395,32 +395,34 @@ impl CookieData {
         Self::new(pair, scope, flags)
     }
 
-    pub(super) fn value(&self) -> Ref<'_, WTFString> {
-        Ref::map(self.strings.borrow(), |it| &it.value)
-    }
-
-    fn scope(&self) -> Ref<'_, Scope> {
-        Ref::map(self.strings.borrow(), |it| &it.scope)
-    }
-
-    fn scope_mut(&self) -> RefMut<'_, Scope> {
-        RefMut::map(self.strings.borrow_mut(), |it| &mut it.scope)
+    #[inline]
+    pub(super) fn with_value<R>(&self, f: impl FnOnce(&WTFString) -> R) -> R {
+        (self.value).read(|it| f(it.as_ref().expect("no script runs meanwhile")))
     }
 
     /// `delete()` leaves a cookie without a value.
     pub(super) fn has_value(&self) -> bool {
-        self.value().length() > 0
+        self.with_value(|it| it.length() > 0)
     }
 
     /// `create` gets the length of the value of `Set-Cookie`, and what writes it.
-    pub(super) fn serialize<R>(
+    pub(super) fn serialize(&self, create: Create<'_>) -> core::result::Result<(), AllocError> {
+        let (domain, path) = (self.domain.take(), self.path.take());
+        let scope = Scope { domain, path };
+        let result = self.with_value(|value| self.serialize_with(value, &scope, create));
+        self.domain.put_back(scope.domain);
+        self.path.put_back(scope.path);
+        result
+    }
+
+    #[inline]
+    fn serialize_with(
         &self,
-        create: impl FnOnce(
-            usize,
-            &dyn Fn(BorrowedCursor<'_, u8>),
-        ) -> core::result::Result<R, AllocError>,
-    ) -> core::result::Result<R, AllocError> {
-        let (Strings { value, scope }, flags) = (&*self.strings.borrow(), self.flags.get());
+        value: &WTFString,
+        scope: &Scope,
+        create: Create<'_>,
+    ) -> core::result::Result<(), AllocError> {
+        let flags = self.flags.get();
         let (mut date, mut number) = ([0; 32], [0; 124]);
         let expires = (flags.expires()).and_then(|it| write_utc_string(&mut date, it));
         let max_age = (flags.max_age()).map(|it| FormatDouble::dtoa(&mut number, it));
@@ -460,11 +462,16 @@ impl CookieData {
     }
 
     pub(super) fn to_wtf_string(&self) -> core::result::Result<WTFString, AllocError> {
-        self.serialize(|length, write| WTFString::try_latin1_with(length, write))
+        let mut string = None;
+        self.serialize(&mut |length, write| {
+            string = Some(WTFString::try_latin1_with(length, write)?);
+            Ok(())
+        })?;
+        string.ok_or(AllocError)
     }
 
     pub(super) fn name_and_value_cost(&self) -> usize {
-        self.name.byte_length() + self.value().byte_length()
+        self.name.byte_length() + self.with_value(|it| it.byte_length())
     }
 }
 
@@ -480,6 +487,13 @@ pub(super) fn options_are_no_object<'a>(heap: &JsHeap<'a>) -> Error<'a> {
     heap.type_error(format_args!("Options must be an object"))
 }
 
+#[inline(never)]
+fn create_expires<'a>(this: JsWrapper<'a, Cookie>, heap: &JsHeap<'a>, expires: f64) -> JsLocal<'a> {
+    let date = heap.create_date(expires);
+    js::set_expires(this, heap, date);
+    date
+}
+
 pub(crate) struct Cookie {
     pub(super) data: CookieRef,
 }
@@ -492,11 +506,11 @@ impl Cookie {
     }
 
     pub(crate) fn memory_cost(&self) -> usize {
-        let scope = self.data.scope();
-        let strings = scope.domain.iter().chain(&scope.path);
+        let cost = |it: &Option<WTFString>| it.as_ref().map_or(0, |it| it.byte_length());
         size_of::<CookieData>()
             + self.data.name_and_value_cost()
-            + strings.map(|it| it.byte_length()).sum::<usize>()
+            + self.data.domain.read(cost)
+            + self.data.path.read(cost)
     }
 
     pub(crate) fn constructor<'a>(
@@ -552,18 +566,17 @@ impl Cookie {
     }
 
     pub(crate) fn get_value<'a>(&self, heap: &JsHeap<'a>) -> JsResult<Text<'a>> {
-        let value = heap.prepare_string(&self.data.value());
+        let value = self.data.with_value(|it| heap.prepare_string(it));
         Ok(value.finish(heap))
     }
 
     pub(crate) fn set_value<'a>(&self, heap: &JsHeap<'a>, value: Text<'a>) -> JsResult<()> {
         let value = WTFString::from(&*value.resolve(heap)?);
-        let old = core::mem::replace(&mut self.data.strings.borrow_mut().value, value);
-        heap.release(old)
+        heap.release(self.data.value.replace(Some(value)))
     }
 
     pub(crate) fn get_domain<'a>(&self, heap: &JsHeap<'a>) -> JsResult<JsLocal<'a>> {
-        let domain = (self.data.scope().domain.as_ref()).map(|it| heap.prepare_string(it));
+        let domain = (self.data.domain).read(|it| it.as_ref().map(|it| heap.prepare_string(it)));
         Ok(domain.map_or(JsLocal::NULL, |it| it.finish(heap).as_value()))
     }
 
@@ -574,19 +587,19 @@ impl Cookie {
     ) -> Result<'a, ()> {
         let domain = StringType::Usv.convert(cx, domain)?;
         validate_domain(&domain).map_err(|it| it.into_error(&cx.heap))?;
-        let old = self.data.scope_mut().domain.replace(domain);
+        let old = self.data.domain.replace(Some(domain));
         Ok(cx.heap.release(old)?)
     }
 
     pub(crate) fn get_path<'a>(&self, heap: &JsHeap<'a>) -> JsResult<Text<'a>> {
-        let path = (self.data.scope().path.as_ref()).map(|it| heap.prepare_string(it));
+        let path = (self.data.path).read(|it| it.as_ref().map(|it| heap.prepare_string(it)));
         Ok(path.map_or_else(|| heap.create_latin1_string(b"/"), |it| it.finish(heap)))
     }
 
     pub(crate) fn set_path<'a>(&self, heap: &JsHeap<'a>, path: Text<'a>) -> Result<'a, ()> {
         let path = WTFString::from(&*path.resolve(heap)?);
         validate_path(&path).map_err(|it| it.into_error(heap))?;
-        let old = self.data.scope_mut().path.replace(path);
+        let old = self.data.path.replace(Some(path));
         Ok(heap.release(old)?)
     }
 
@@ -603,9 +616,7 @@ impl Cookie {
         {
             return Ok(date);
         }
-        let date = heap.create_date(expires);
-        js::set_expires(this, heap, date);
-        Ok(date)
+        Ok(create_expires(this, heap, expires))
     }
 
     pub(crate) fn set_expires<'a>(
@@ -669,8 +680,8 @@ impl Cookie {
     }
 
     pub(crate) fn set_same_site<'a>(&self, heap: &JsHeap<'a>, text: Text<'a>) -> Result<'a, ()> {
-        let text = text.view(heap)?;
-        let same_site = same_site_from(text.to_encoded_slice(), EncodedSlice::eq_ignore_ascii_case)
+        let text = text.resolve(heap)?;
+        let same_site = same_site_from(text.to_encoded_slice())
             .ok_or_else(|| INVALID_SAME_SITE.into_error(heap))?;
         self.change_flags(|it| it.same_site = same_site);
         Ok(())
@@ -691,7 +702,7 @@ impl Cookie {
     }
 
     pub(crate) fn to_json<'a>(&self, heap: &JsHeap<'a>) -> JsResult<CookieJSON<'a>> {
-        let domain = self.data.scope().domain.clone();
+        let domain = self.data.domain.read(Option::clone);
         let flags = self.data.flags.get();
         Ok(CookieJSON {
             name: self.get_name(heap),

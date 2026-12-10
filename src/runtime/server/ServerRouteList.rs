@@ -38,9 +38,9 @@ fn can_have_shape(names: &[Option<Identifier>]) -> bool {
 }
 
 impl ServerRouteList {
-    pub(super) fn create<'p>(
+    pub(super) fn create(
         global: &JSGlobalObject,
-        routes: impl ExactSizeIterator<Item = (&'p [u8], JSValue)>,
+        routes: &mut dyn ExactSizeIterator<Item = (&[u8], JSValue)>,
     ) -> JSValue {
         let (heap, count) = (JsHeap::from_global(global), routes.len() as u32);
         let (Some(handlers), Some(shapes)) = (

@@ -201,6 +201,19 @@ mod tests {
     }
 
     #[test]
+    fn every_short_list_comes_out_as_from_the_stable_sort_of_the_standard_library() {
+        for length in 0..=if cfg!(miri) { 4 } else { 6 } {
+            for digits in 0..4u32.pow(length) {
+                let list = (0..length).map(|index| (digits >> (2 * index) & 3, index));
+                let (mut list, mut expected): (Vec<_>, Vec<_>) = list.map(|it| (it, it)).unzip();
+                list.sort_short_by(|a, b| a.0.cmp(&b.0));
+                expected.sort_by_key(|it| it.0);
+                assert_eq!(list, expected);
+            }
+        }
+    }
+
+    #[test]
     fn texts_come_out_as_from_the_stable_sort_of_the_standard_library() {
         agrees_with_the_standard_library([0, b'a', 0xff], TextPart::of_bytes);
         agrees_with_the_standard_library([0, b'a', 0xff], TextPart::of_16_bit_units);

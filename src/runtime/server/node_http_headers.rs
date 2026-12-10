@@ -124,9 +124,7 @@ impl CapturedHeaders {
                 .upcast::<JSObject>()
                 .get_direct_by_identifier(heap, &name);
             existing.downcast::<JSString>().filter(|it| {
-                (it.resolved(heap)).is_some_and(|it| {
-                    (it.to_encoded_slice()).eq_code_units(EncodedSlice::latin1(value))
-                })
+                (it.resolved(heap)).is_some_and(|it| it.eq_code_units(EncodedSlice::latin1(value)))
             })
         };
         let remembered = remembered_values();

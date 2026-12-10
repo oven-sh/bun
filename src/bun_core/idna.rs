@@ -62,7 +62,7 @@ fn convert(form: Form, name: EncodedSlice<'_>) -> Result<(WTFString, u32), Error
 /// Whether `xn--` is anywhere in `text`, in either case.
 #[inline]
 pub fn has_punycode_prefix(text: EncodedSlice<'_>) -> bool {
-    text.contains_ascii(b'-') && text.contains_ignore_ascii_case(b"xn--")
+    text.len >= 4 && text.contains_ascii(b'-') && text.contains_ignore_ascii_case(b"xn--")
 }
 
 /// As https://github.com/nodejs/node/blob/9f5000e0f2a2^/src/node_i18n.cc

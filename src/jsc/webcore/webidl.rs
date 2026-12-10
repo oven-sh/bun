@@ -45,7 +45,7 @@ pub fn try_push<T>(list: &mut BabyVec<T>, element: T) -> core::result::Result<()
     Ok(())
 }
 
-/// One element, or several.
+/// The first element, and the others.
 pub type Removed<T> = (Option<T>, Vec<T>);
 
 /// Of what is at `start` or after it.
@@ -58,20 +58,15 @@ pub fn remove_all<T>(
     let Some(first) = list[start..].iter().position(&is_removed) else {
         return (None, Vec::new());
     };
-    let mut kept = start + first;
-    for index in kept + 1..list.len() {
-        if !is_removed(&list[index]) {
-            list.swap(kept, index);
-            kept += 1;
+    let (first, mut others) = (start + first, Vec::new());
+    let after_first = list.len() - first - 1;
+    list.extract_if(first + 1, is_removed, |it| {
+        if others.len() == others.capacity() {
+            others.reserve_exact((3 * others.len() + 16).min(after_first - others.len()));
         }
-    }
-    if kept + 1 == list.len() {
-        return (list.pop(), Vec::new());
-    }
-    let mut removed = Vec::with_capacity(list.len() - kept);
-    removed.extend((kept..list.len()).map_while(|_| list.pop()));
-    removed.reverse();
-    (None, removed)
+        others.push(it);
+    });
+    (Some(list.remove(first)), others)
 }
 
 /// By code units. It is stable.
@@ -217,7 +212,7 @@ pub fn convert_record<'a>(
     {
         let (structure, id) = (object.structure(), object.structure_id());
         let slots = object.with_enumerable_slots(&cx.heap, hold_names);
-        let slots = slots.map_err(|AllocError| throw_type_error(cx))?;
+        let mut slots = slots.map_err(|AllocError| throw_type_error(cx))?;
         for (name, slot) in &slots {
             let is_as_listed = object.structure_id() == id;
             entry(
@@ -227,7 +222,7 @@ pub fn convert_record<'a>(
             )?;
         }
         structure.keep_alive();
-        return cx.heap.release(slots);
+        return cx.heap.unless_thrown(|| slots.clear());
     }
 
     if let Some(object) = record.downcast::<JSCompiledObject>() {

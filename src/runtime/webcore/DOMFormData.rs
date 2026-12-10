@@ -43,7 +43,7 @@ impl File {
     }
 
     fn to_js<'a>(&self, heap: &JsHeap<'a>) -> JsLocal<'a> {
-        if let Some(object) = self.object.with_taken(|it| it.as_ref()?.get(heap)) {
+        if let Some(object) = self.object.read(|it| it.as_ref()?.get(heap)) {
             return object.as_value();
         }
         let blob = self.blob.dupe();
@@ -127,7 +127,7 @@ impl<'a> PreparedValue<'a> {
 pub(crate) type Entry = (WTFString, Value);
 
 fn is_named(entry: &Entry, name: EncodedSlice<'_>) -> bool {
-    entry.0.to_encoded_slice().eq_code_units(name)
+    entry.0.eq_code_units(name)
 }
 
 /// To release a string can run the finalizer of an addon, so none is while `entries` is borrowed.
@@ -141,6 +141,7 @@ impl DOMFormData {
         Ref::map(self.entries.borrow(), BabyVec::as_slice)
     }
 
+    #[inline]
     pub(crate) fn push(&self, entry: Entry) -> core::result::Result<(), AllocError> {
         let result = webidl::try_push(&mut self.entries.borrow_mut(), entry);
         result.map_err(|_| AllocError)
@@ -228,14 +229,13 @@ impl DOMFormData {
         heap: &JsHeap<'a>,
         name: Text<'a>,
     ) -> Result<'a, JsLocal<'a, JSArray>> {
-        let values: SmallVec<[Value; 8]> = {
-            let name = name.resolve(heap)?;
+        let (name, mut values) = (name.resolve(heap)?, SmallVec::<[_; 8]>::new());
+        values.extend(
             (self.entries.borrow().iter())
                 .filter(|it| is_named(it, name.to_encoded_slice()))
-                .map(|it| it.1.clone())
-                .collect()
-        };
-        heap.create_array(values, |heap, it| Ok(it.into_js(heap)))
+                .map(|it| it.1.clone()),
+        );
+        heap.create_array(values.drain(..), |heap, it| Ok(it.into_js(heap)))
     }
 
     pub(crate) fn has<'a>(&self, heap: &JsHeap<'a>, name: Text<'a>) -> JsResult<bool> {

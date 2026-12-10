@@ -37,7 +37,7 @@ fn find_pseudo_header(name: &[u8]) -> Option<H2PseudoHeader> {
 
 impl InboundFields {
     pub(crate) fn push(&mut self, name: &[u8], value: &[u8], is_sensitive: bool) {
-        debug_assert!(name.len() < IS_SENSITIVE as usize);
+        assert!(name.len() < IS_SENSITIVE as usize);
         self.bytes.extend_from_slice(name);
         self.bytes.extend_from_slice(value);
         self.lengths.push(Lengths {

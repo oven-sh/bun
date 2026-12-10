@@ -99,6 +99,17 @@ describe.each([true, false])("Bun.deepEquals(a, b, strict: %p)", strict => {
     expect(deepEquals(new URLSearchParams(b), new URLSearchParams(a))).toBe(expected);
   });
 
+  it.each([3, 32, 33, 200])("%d URLSearchParams in another order", length => {
+    const pairs = Array.from({ length }, (_, i) => [`name-${i}`, `${i}`]);
+    const isSame = (a: string[][], b: string[][]) => deepEquals(new URLSearchParams(a), new URLSearchParams(b));
+    const reversed = pairs.toReversed();
+    expect(isSame(pairs, reversed)).toBe(true);
+    expect(isSame(pairs, reversed.with(0, [reversed[0][0], "x"]))).toBe(false);
+    expect(isSame(pairs, reversed.with(-1, ["x", "0"]))).toBe(false);
+    expect(isSame([["x", "1"], ...pairs, ["x", "2"]], [...reversed, ["x", "1"], ["x", "2"]])).toBe(true);
+    expect(isSame([["x", "1"], ...pairs, ["x", "2"]], [...reversed, ["x", "2"], ["x", "1"]])).toBe(false);
+  });
+
   it("Headers with several Set-Cookie fields", () => {
     const cookies = (...values: string[]) =>
       new Headers(values.map(value => ["set-cookie", value] as [string, string]));

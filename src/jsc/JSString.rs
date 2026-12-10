@@ -85,8 +85,7 @@ impl JSString {
 
     #[inline]
     pub fn ensure_still_alive(&self) {
-        // Keep the cell pointer observable to the GC's conservative stack scan.
-        core::hint::black_box(std::ptr::from_ref::<Self>(self));
+        drop(crate::EnsureStillAlive(self.to_js()));
     }
 
     /// Throws when resolving a rope runs out of memory.
@@ -590,7 +589,10 @@ impl<'a> JsHeap<'a> {
     pub fn prepare_string(&self, string: &WTFStringImplStruct) -> PreparedString<'a> {
         match JSC__JSString__existingFor(self, string).get() {
             Some(existing) => PreparedString::Exists(existing),
-            None => PreparedString::ToCreate(string.into()),
+            None => {
+                core::hint::cold_path();
+                PreparedString::ToCreate(string.into())
+            }
         }
     }
 

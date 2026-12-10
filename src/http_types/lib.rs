@@ -70,7 +70,7 @@ pub fn is_token_char(c: u8) -> bool {
 /// RFC 9110 §5.6.2 `token`.
 #[inline]
 pub fn is_token(bytes: &[u8]) -> bool {
-    !bytes.is_empty() && TOKEN.prefix_len(bytes) == bytes.len()
+    !bytes.is_empty() && TOKEN.contains_all(bytes)
 }
 
 /// A response `:status`: three digits, 100 to 999, and never 101, which HTTP/2 and HTTP/3 don't have (RFC 9113 §8.6, RFC 9114 §4.5).

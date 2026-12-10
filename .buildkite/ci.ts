@@ -573,9 +573,16 @@ function getBuildArgs(target: Target, options: PipelineOptions): string {
   if (baseline) args.push("--baseline=on");
   if (profile === "asan") args.push("--asan=on");
   if (profile === "hardened") args.push("--hardened=on");
-  // The one WebKit prebuilt with domains has no WebAssembly. aot/cells-lie-apart-by-kind needs an open environment.
+  // The one WebKit prebuilt with domains has no WebAssembly, which a trimmable link expects to find.
+  // aot/cells-lie-apart-by-kind needs an open environment.
   if (profile === "hardened-malloc")
-    args.push("--hardened=on", "--hardened-malloc=on", "--web-assembly=off", "--lock-environment=off");
+    args.push(
+      "--hardened=on",
+      "--hardened-malloc=on",
+      "--web-assembly=off",
+      "--trimmable=off",
+      "--lock-environment=off",
+    );
 
   if (canary === false) args.push("--canary=off");
 

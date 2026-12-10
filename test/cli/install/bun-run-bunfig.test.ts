@@ -361,18 +361,21 @@ describe.skipIf(!nodeExe()).concurrent("`node` in scripts and packages", () => {
   });
 
   // Another build of Bun, started by a script of `bun run`.
-  test.skipIf(isWindows)("the lifecycle scripts of bun install run in node behind the shim of another build", async () => {
-    const { last: shim } = await run(["run", "--silent", "--bun", "shim"]);
-    const other = `${shim}-other-${process.pid}`;
-    mkdirSync(other, { recursive: true });
-    try {
-      symlinkSync(bunExe(), pathJoin(other, "node"));
-      const { postinstall, exitCode } = await run(["install"], { env: { PATH: `${other}:${process.env.PATH}` } });
-      expect({ postinstall, exitCode }).toEqual({ postinstall: "node", exitCode: 0 });
-    } finally {
-      rmSync(other, { recursive: true, force: true });
-    }
-  });
+  test.skipIf(isWindows)(
+    "the lifecycle scripts of bun install run in node behind the shim of another build",
+    async () => {
+      const { last: shim } = await run(["run", "--silent", "--bun", "shim"]);
+      const other = `${shim}-other-${process.pid}`;
+      mkdirSync(other, { recursive: true });
+      try {
+        symlinkSync(bunExe(), pathJoin(other, "node"));
+        const { postinstall, exitCode } = await run(["install"], { env: { PATH: `${other}:${process.env.PATH}` } });
+        expect({ postinstall, exitCode }).toEqual({ postinstall: "node", exitCode: 0 });
+      } finally {
+        rmSync(other, { recursive: true, force: true });
+      }
+    },
+  );
 
   test("the lifecycle scripts of bun pm pack run in node", async () => {
     const { lines, exitCode } = await run(["pm", "pack", "--dry-run"]);

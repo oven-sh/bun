@@ -606,7 +606,7 @@ static void checkIfNextTickWasCalledDuringMicrotask(JSC::VM& vm)
         vm.requestMicrotaskTickCallback();
     if (!drainsNextTickQueue)
         return;
-    if (auto queue = globalObject->m_nextTickQueue.get())
+    if (auto queue = JSNextTickQueue::ofCurrentThread(globalObject))
         queue->drain(vm, globalObject);
 }
 
@@ -3439,6 +3439,7 @@ void GlobalObject::addBuiltinGlobals(JSC::VM& vm)
     staticGlobals.append(GlobalPropertyInfo(builtinNames.processBindingConstantsPrivateName(), this->processBindingConstants(), PropertyAttribute::DontDelete | PropertyAttribute::ReadOnly));
     staticGlobals.append(GlobalPropertyInfo(builtinNames.requireMapPrivateName(), this->requireMap(), PropertyAttribute::DontDelete | PropertyAttribute::ReadOnly | 0));
     staticGlobals.append(GlobalPropertyInfo(builtinNames.nativesPrivateName(), NativeGlobals::create(vm, this), PropertyAttribute::DontDelete | PropertyAttribute::ReadOnly));
+    staticGlobals.append(GlobalPropertyInfo(builtinNames.usesThreadsPrivateName(), jsBoolean(JSC::threadsEnabled()), PropertyAttribute::DontDelete | PropertyAttribute::ReadOnly));
     addStaticGlobals(staticGlobals.mutableSpan());
 
     // TODO: most/all of these private properties can be made as static globals.
@@ -3619,7 +3620,7 @@ uint8_t GlobalObject::drainMicrotasks()
     };
 
     // Scheduled ticks run first, and processTicksAndRejections runs the microtasks after them.
-    auto* nextTickQueue = this->m_nextTickQueue.get();
+    auto* nextTickQueue = JSNextTickQueue::ofCurrentThread(this);
     if (nextTickQueue && !nextTickQueue->isEmpty()) {
         nextTickQueue->drain(vm, this);
         if (auto result = endedByException())
@@ -3631,7 +3632,7 @@ uint8_t GlobalObject::drainMicrotasks()
         return *result;
 
     // A microtask can schedule a tick, and it can create the queue.
-    nextTickQueue = this->m_nextTickQueue.get();
+    nextTickQueue = JSNextTickQueue::ofCurrentThread(this);
     if (nextTickQueue && !nextTickQueue->isEmpty()) {
         nextTickQueue->drain(vm, this);
         if (auto result = endedByException())
@@ -5057,7 +5058,7 @@ void GlobalObject::prepareForDestruction()
     // runs 'exit' handlers and nothing after them (Node), and a worker's stop phase dispatches
     // close events, not stale microtasks. Anything the stop phase itself queues drains with it.
     vm.defaultMicrotaskQueue().clear();
-    if (auto* nextTickQueue = m_nextTickQueue.get())
+    if (auto* nextTickQueue = JSNextTickQueue::ofCurrentThread(this))
         nextTickQueue->discard(vm);
 
     // Tell cross-thread posters not to bother from here (what still lands is queued and released

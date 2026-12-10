@@ -47,7 +47,7 @@ function canonicalJSON(name: string, text: string): string {
   }
 }
 
-for (const [key, value] of Object.entries(definesFor({ ...options, debug: false }))) {
+for (const [key, value] of Object.entries({ ...definesFor({ ...options, debug: false }), USES_THREADS: "false" })) {
   if (globalsToPrefix.includes(key) || value.startsWith("__intrinsic__natives.")) continue;
   const name = key.startsWith("__intrinsic__") ? "$" + key.slice("__intrinsic__".length) : key;
   lines.push(`define\t${name}\t${canonicalJSON(name, value)}`);

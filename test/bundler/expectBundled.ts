@@ -1573,7 +1573,10 @@ for (const [key, blob] of build.outputs) {
     } satisfies BundlerTestBundleAPI;
 
     // DCE keep scan
-    let keepMarkers: Record<string, number> = typeof dceKeepMarkerCount === "object" ? dceKeepMarkerCount : {};
+    let keepMarkers: Record<string, number> = {};
+    if (typeof dceKeepMarkerCount === "object") {
+      for (const [file, count] of Object.entries(dceKeepMarkerCount)) keepMarkers[path.normalize(file)] = count;
+    }
     let keepMarkersFound = 0;
     if (dce && typeof dceKeepMarkerCount !== "number" && dceKeepMarkerCount !== false) {
       for (const file of Object.entries(files)) {

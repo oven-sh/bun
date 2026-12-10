@@ -1,8 +1,9 @@
 import assert from "assert";
 import { describe, expect, test } from "bun:test";
+import { transform } from "esbuild";
 import { bunEnv, bunExe, osSlashes, tempDir } from "harness";
 import path from "path";
-import { dedent, ESBUILD_PATH, itBundled } from "../expectBundled";
+import { dedent, itBundled } from "../expectBundled";
 
 // Tests ported from:
 // https://github.com/evanw/esbuild/blob/main/internal/bundler_tests/bundler_default_test.go
@@ -5027,12 +5028,11 @@ describe.concurrent("bundler", () => {
     keepNames: true,
     dce: true,
     dceKeepMarkerCount: 4,
-    onAfterBundle(api) {
+    async onAfterBundle(api) {
       // to properly check that keep names actually worked, we need to minify the
       // file and THEN check for the names. we do this separatly just so that we know that
       // the bundler's minifier doesn't mess anything up.
-      Bun.spawnSync([ESBUILD_PATH, "--minify-identifiers", "--outfile=out.min.js", "out.js"], { cwd: api.root });
-      const code = api.readFile("/out.min.js");
+      const { code } = await transform(api.readFile("/out.js"), { minifyIdentifiers: true });
       const checks = ["fnStmtKeep", "keepFn", "clsStmtKeep", "keepClass"];
       for (const check of checks) {
         assert(code.includes(check), `code should contain ${check} past minifying`);

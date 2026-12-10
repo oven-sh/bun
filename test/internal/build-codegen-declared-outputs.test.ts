@@ -5,7 +5,7 @@
  */
 import { describe, expect, test } from "bun:test";
 import { bunEnv, bunExe, bunRun, tempDir } from "harness";
-import { readdirSync, readFileSync, statSync, symlinkSync, utimesSync } from "node:fs";
+import { cpSync, readdirSync, readFileSync, statSync, symlinkSync, utimesSync } from "node:fs";
 import { join, resolve } from "node:path";
 
 import {
@@ -394,7 +394,16 @@ describe.concurrent("bake", () => {
   });
 
   test("a debug build of each runtime defines DEBUG", async () => {
-    const { stderr, exitCode, written } = await bake({}, [`--sources=${join(codegen, "../runtime/bake")}`, "--debug"]);
+    // A checkout that was not built has no generated.ts.
+    using copy = tempDir("build-bake-sources", {});
+    for (const path of ["tsconfig.base.json", "src/runtime.js", "src/runtime.bun.js", "src/runtime/bake"]) {
+      cpSync(join(codegen, "../..", path), join(String(copy), path), { recursive: true });
+    }
+    const sources = join(String(copy), "src/runtime/bake");
+    const protocol = [join(codegen, "bake-protocol.ts"), "--input=dev_server/protocol.rs", "--output=generated.ts"];
+    expect(await run(sources, protocol)).toMatchObject({ stderr: "", exitCode: 0 });
+
+    const { stderr, exitCode, written } = await bake({}, [`--sources=${sources}`, "--debug"]);
     expect({ stderr, exitCode }).toEqual({ stderr: "", exitCode: 0 });
     expect(Object.values(written).map(code => code.includes("globalThis.DEBUG ="))).toEqual([true, true, true]);
   });

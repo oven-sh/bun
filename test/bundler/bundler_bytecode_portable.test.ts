@@ -507,24 +507,24 @@ describe("bytecode cache portability", () => {
           },
         },
         "bun build --bytecode happy-dom/lib/index.js": {
-          "js": "62afdf7895d0bf1ada5b0a9d3d5db79b9e68be7c593740b7beed57cf9beaf382",
+          "js": "f7d022e141536a1bea0521f423be0d0379576dc8c02262fd6850833f78d36caa",
           "jsc": {
-            "bytes": 2209920,
-            "sha256": "aec39c6e2a2a09bcca89d4ea7964c9defeadd485f846e935a4e4c608243a165e",
+            "bytes": 2210768,
+            "sha256": "af4e53b34911096327598537cd72f808e8a3bd6e78000dd7f697efe54b7dae95",
           },
         },
         "bun build --bytecode immutable/dist/immutable.es.js": {
-          "js": "d011b6c5105dad96f17aaf541c848b8d2be1b2e65a1de050112380352979bb6b",
+          "js": "2fca73dac67d447be5beebe98218929ed3dfa9194a4355fa70c16dae54943ee0",
           "jsc": {
-            "bytes": 239072,
-            "sha256": "fbd43aedb2cf48466cb80b6aa3a1b34db54182a58030d2528ebd5aaa87115298",
+            "bytes": 239104,
+            "sha256": "ac3ea69ee5b5ea321920ba01ef952d06168fd9ad6aa1d8d1624a588b78fba9a5",
           },
         },
         "bun build --bytecode libraries.js": {
-          "js": "0dfadfbf64ade596820ae6768247f9d068a6cceb198b725f8fa9ebc0afba6efc",
+          "js": "41ce305a6ff1fe5a7676419e20b85ce248693ee5dcee5658b74072a9c3391abe",
           "jsc": {
-            "bytes": 20987296,
-            "sha256": "01bc60a5d2b602d907869a84c769ae420d760644ee38c6abed71d163b220a25e",
+            "bytes": 21403320,
+            "sha256": "57fc025620d8079dc6c859d0f21fcd6063119b27729976200af729f0247117af",
           },
         },
         "bun build --bytecode lodash/lodash.js": {
@@ -563,10 +563,10 @@ describe("bytecode cache portability", () => {
           },
         },
         "bun build --bytecode undici/index.js": {
-          "js": "3f3ae90a994abc857ad1296cc2167697e57bb9e5980cce919a4297c435bff7b9",
+          "js": "b1e3ebc3b56be5191f7f6d12f86fd2ac239dc16e40242b62571448e973089fc3",
           "jsc": {
-            "bytes": 847600,
-            "sha256": "6619d4896056785977e67605c52c956c32ddcfeb825cde3b1015225fad5e9b0b",
+            "bytes": 856808,
+            "sha256": "2958f63ded88b1868697629800acdce5d7b0249e0af59b027205775cfddb3197",
           },
         },
         "vm.Script big.js": {

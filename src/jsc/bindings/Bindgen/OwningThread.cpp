@@ -4,7 +4,11 @@
 #include "BunClientData.h"
 #include "GeneratedEventTarget.h"
 #include "GeneratedPerformance.h"
+#include "SharedNative.h"
 #include <JavaScriptCore/DeferGCInlines.h>
+#include <JavaScriptCore/DeferredWorkTimer.h>
+#include <JavaScriptCore/JSNativeStdFunction.h>
+#include <JavaScriptCore/JSPromise.h>
 #include <JavaScriptCore/JSThread.h>
 #include <JavaScriptCore/JSWeakMapInlines.h>
 
@@ -48,6 +52,35 @@ JSC::EncodedJSValue throwBelongsToAnotherThread(JSC::JSGlobalObject* globalObjec
     auto scope = DECLARE_THROW_SCOPE(JSC::getVM(globalObject));
     JSC::throwConcurrentAccessError(globalObject, scope, makeString("This "_s, cell->classInfo()->className, " belongs to another thread"_s));
     return {};
+}
+
+JSC::EncodedJSValue forwardToOwningThread(JSC::JSGlobalObject* globalObject, JSC::JSCell* cell, JSC::CallFrame* callFrame)
+{
+    JSC::VM& vm = globalObject->vm();
+    auto scope = DECLARE_THROW_SCOPE(vm);
+    auto* answer = JSC::JSPromise::create(vm, globalObject->promiseStructure());
+    answer->markAsHandled();
+    repeatCallOnThreadOf(cell, globalObject, callFrame, answer);
+    RETURN_IF_EXCEPTION(scope, {});
+
+    auto* result = JSC::JSPromise::create(vm, globalObject->promiseStructure());
+    auto ticket = vm.deferredWorkTimer->addPendingWork(JSC::DeferredWorkTimer::WorkType::ImminentlyScheduled, vm, result, { answer });
+    auto* didAnswer = JSC::JSNativeStdFunction::create(vm, globalObject, 0, String(), [&vm, ticket, answer, result](JSC::JSGlobalObject*, JSC::CallFrame*) {
+        vm.deferredWorkTimer->scheduleWorkSoonIfActive(ticket, [&vm, answer, result](auto&) {
+            if (answer->status() == JSC::JSPromise::Status::Fulfilled)
+                result->fulfill(vm, answer->result());
+            else
+                result->reject(vm, answer->result());
+        });
+        return JSC::encodedJSUndefined();
+    });
+    answer->performPromiseThenWithContext(vm, globalObject, didAnswer, didAnswer, JSC::jsUndefined(), JSC::jsUndefined());
+    RELEASE_AND_RETURN(scope, JSC::JSValue::encode(result));
+}
+
+extern "C" void Bun__Bindgen__throwBelongsToAnotherThread(JSC::JSGlobalObject* globalObject, JSC::EncodedJSValue cell)
+{
+    throwBelongsToAnotherThread(globalObject, JSC::JSValue::decode(cell).asCell());
 }
 
 extern "C" JSC::JSCell* Bun__Bindgen__forThisThread(JSC::JSCell* cell)

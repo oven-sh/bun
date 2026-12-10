@@ -49,7 +49,7 @@ void postToThreadOf(JSC::JSCell* cell, WTF::Function<void()>&& task)
     Bun__VmHandle__postTask(WebCore::clientData(cell->owningVM())->vmHandle.get(), new WebCore::EventLoopTask(WTF::move(task)));
 }
 
-JSC::EncodedJSValue repeatCallOnThreadOf(JSC::JSCell* cell, JSC::JSGlobalObject* globalObject, JSC::CallFrame* callFrame)
+JSC::EncodedJSValue repeatCallOnThreadOf(JSC::JSCell* cell, JSC::JSGlobalObject* globalObject, JSC::CallFrame* callFrame, JSC::JSPromise* result)
 {
     JSC::VM& vm = globalObject->vm();
     auto scope = DECLARE_THROW_SCOPE(vm);
@@ -57,7 +57,8 @@ JSC::EncodedJSValue repeatCallOnThreadOf(JSC::JSCell* cell, JSC::JSGlobalObject*
     RETURN_IF_EXCEPTION(scope, {});
     // As a reaction it keeps the async context.
     auto* arrival = JSC::JSPromise::create(vm, globalObject->promiseStructure());
-    auto* result = JSC::JSPromise::create(vm, globalObject->promiseStructure());
+    if (!result)
+        result = JSC::JSPromise::create(vm, globalObject->promiseStructure());
     arrival->performPromiseThenWithContext(vm, globalObject, call, JSC::jsUndefined(), result, JSC::jsUndefined());
     RETURN_IF_EXCEPTION(scope, {});
     postToThreadOf(cell, [arrival = JSC::Strong<JSC::JSPromise>(vm, arrival)] {

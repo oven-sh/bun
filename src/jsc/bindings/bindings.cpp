@@ -3541,6 +3541,7 @@ double JSC__JSValue__getLengthIfPropertyExistsInternal(JSC::EncodedJSValue value
             return static_cast<double>(uncheckedDowncast<WebCore::JSFetchHeaders>(cell)->wrapped().size());
 
         if (auto* blob = dynamicDowncast<Bun::Bindgen::Generated::JSBlob>(cell)) {
+            JSC::CellLocker threadLocker { blob };
             uint64_t size = Bun__Blob__getSizeForBindings(blob->wrapped());
             if (size == std::numeric_limits<uint64_t>::max())
                 return std::numeric_limits<double>::max();

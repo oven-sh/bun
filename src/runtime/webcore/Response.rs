@@ -1,7 +1,9 @@
 use core::cell::{Cell, OnceCell};
 
 use bun_jsc::JsCell;
+use bun_jsc::bindgen::threads::{Claimable, Sharing};
 use bun_jsc::bindgen::{JsLocal, JsScope, JsStructure, JsWrapper};
+use bun_jsc::js_threads;
 use bun_jsc::{AbortSignal, GlobalRef, HasJsRef as _};
 use bun_ptr::RefPtr;
 
@@ -90,8 +92,7 @@ pub(crate) struct Response {
     init: JsCell<Init>,
     url: JsCell<BunString>,
     redirected: Cell<bool>,
-    /// Only script has it, and its body is no stream. `sharedWhile` in `docs/project/bindgen.mdx`.
-    pub(crate) is_shared: Cell<bool>,
+    sharing: Cell<Sharing>,
     /// The JS wrapper, fetch (so a discarded JS Response can still resolve
     /// its body) and HTMLRewriter each hold a ref.
     ref_count: Cell<u32>,
@@ -118,7 +119,7 @@ impl Default for Response {
             redirected: Cell::new(false),
             ref_count: Cell::new(1),
             weak_ptr_data: WeakPtrData::EMPTY,
-            is_shared: Cell::new(false),
+            sharing: Cell::new(Sharing::Owned),
             js_ref: JsCell::new(JsRef::empty()),
             reported_estimated_size: Cell::new(0),
             abort_listener: OnceCell::new(),
@@ -160,6 +161,28 @@ impl crate::webcore::body::BodyOwnerJs for Response {
 // getBody/getBytes/getBodyUsed/getJSON/getArrayBuffer/getBlob/getBlobWithoutCallFrame/
 // getFormData over any type exposing getBodyValue()/getFormDataEncoding()/etc.
 // Response implements it.
+
+impl Claimable for Response {
+    fn struct_of(value: JSValue) -> *mut Self {
+        js::struct_of(value)
+    }
+    fn sharing(&self) -> &Cell<Sharing> {
+        &self.sharing
+    }
+    fn move_to_this_thread(&self, wrapper: JSValue) {
+        bun_removable_features::call_removable!(
+            Bodies,
+            Abort,
+            Response::create_stand_in,
+            self,
+            wrapper
+        );
+    }
+    /// What is left has no use for a stream.
+    fn stand_in(wrapper: JSValue) -> JSValue {
+        js::stream_get_cached(wrapper).expect("it has moved")
+    }
+}
 
 impl BodyMixin for Response {
     #[inline]
@@ -350,45 +373,58 @@ impl Response {
 
     /// For a caller that gives its ref to a new wrapper.
     fn leave_to_script(&self) {
-        self.is_shared.set(
-            bun_jsc::js_threads::enabled()
-                && self.ref_count.get() == 1
-                && self.abort_listener.get().is_none()
-                && !matches!(self.get_body_value(), BodyValue::Locked(_)),
-        );
-    }
-
-    /// If `value` is a `Response` that another thread shares, one of this thread that has taken its body.
-    #[inline]
-    pub(crate) fn adopt(global: &JSGlobalObject, value: JSValue) -> JSValue {
-        if value.belongs_to_another_thread() {
-            Self::adopt_from_another_thread(global, value).unwrap_or(value)
-        } else {
-            value
+        if js_threads::enabled()
+            && self.ref_count.get() == 1
+            && !matches!(self.get_body_value(), BodyValue::Locked(_))
+        {
+            self.sharing.set(Sharing::Shared);
         }
     }
 
+    fn with_parts(&self, headers: Option<HeadersRef>, body: BodyValue) -> Self {
+        let init = self.init.get();
+        let init = Init {
+            headers,
+            status_text: init.status_text.clone(),
+            ..*init
+        };
+        Response::init(
+            init,
+            Body::new(body),
+            self.url().clone(),
+            self.redirected.get(),
+        )
+    }
+
+    fn create_stand_in(&self, wrapper: JSValue) {
+        let global = bun_jsc::virtual_machine::VirtualMachine::get().global();
+        let body = core::mem::replace(self.get_body_value(), BodyValue::Used);
+        let stand_in = RefPtr::new(self.with_parts(self.swap_init_headers(), body));
+        js::stream_set_cached(wrapper, global, stand_in.wrap(global).to_js());
+    }
+
+    /// A copy of one that is shared, and stays so.
+    pub(crate) fn snapshot(&self, global: &JSGlobalObject) -> JsResult<JSValue> {
+        let headers = self.clone_init_headers(global)?;
+        let copy = self.with_parts(headers, self.get_body_value().snapshot(global));
+        Ok(RefPtr::new(copy).to_js(global))
+    }
+
+    /// Any thread can read a getter that is cached.
     #[cold]
-    fn adopt_from_another_thread(global: &JSGlobalObject, value: JSValue) -> Option<JSValue> {
-        // SAFETY: this is what `clone()` and `blob()` do.
-        let other = unsafe { js::from_js_of_any_thread(&value) }?;
-        let init = match other.init.get().clone(global) {
-            Ok(init) => init,
-            Err(error) => return Some(global.take_error(error)),
-        };
-        let body = match other.get_body_value() {
-            BodyValue::Null => BodyValue::Null,
-            BodyValue::Empty => BodyValue::Empty,
-            body => core::mem::replace(body, BodyValue::Used),
-        };
-        let response = Response {
-            body: Body::new(body),
-            init: JsCell::new(init),
-            url: JsCell::new(other.url.get().clone()),
-            redirected: other.redirected.clone(),
-            ..Default::default()
-        };
-        Some(RefPtr::new(response).to_js(global))
+    pub(crate) fn cache_head(
+        this: &bun_jsc::WrapperGuard<'_, Self>,
+        global: &JSGlobalObject,
+    ) -> JsResult<()> {
+        let wrapper = this.to_js();
+        js::url_set_cached(wrapper, global, this.url().to_js(global)?);
+        js::status_text_set_cached(wrapper, global, this.get_init_status_text().to_js(global)?);
+        js::headers_set_cached(
+            wrapper,
+            global,
+            this.get_or_create_headers(global)?.to_js(global),
+        );
+        Ok(())
     }
 
     /// As `to_js`, for code that goes on to use the struct.
@@ -649,22 +685,27 @@ impl Response {
         let cx = cx.js_thread();
         let global_this = cx.global();
         self.throw_if_body_unusable(global_this)?;
-        // To clone a file can turn it into a stream.
-        if self.is_shared.get()
-            && matches!(self.get_body_value(), BodyValue::Blob(blob) if blob.needs_to_read_file() || blob.is_s3())
-        {
-            if this_value.to_js().belongs_to_another_thread() {
-                return Err(bun_jsc::js_threads::throw_concurrent_access_error(
-                    global_this,
-                    "This Response belongs to another thread",
-                ));
-            }
-            self.is_shared.set(false);
+        if self.sharing.get() == Sharing::Shared {
+            return self.clone_shared(this_value.to_js(), &cx);
         }
-        let cloned = self.clone(&cx)?;
+        self.clone_owned(this_value.to_js(), &cx)
+    }
+
+    #[inline(never)]
+    fn clone_shared(&self, wrapper: JSValue, cx: &bun_jsc::JsThread<'_>) -> JsResult<JSValue> {
+        if !self.get_body_value().yields_bytes_once() {
+            return self.snapshot(cx.global());
+        }
+        let owned = js::from_js(&wrapper).expect("it is shared and locked");
+        owned.clone_owned(owned.to_js(), cx)
+    }
+
+    fn clone_owned(&self, wrapper: JSValue, cx: &bun_jsc::JsThread<'_>) -> JsResult<JSValue> {
+        let global_this = cx.global();
+        let cloned = self.clone(cx)?;
 
         let js_wrapper = cloned.to_js(global_this);
-        self.sync_cloned_body_stream_caches(this_value.to_js(), js_wrapper, global_this);
+        self.sync_cloned_body_stream_caches(wrapper, js_wrapper, global_this);
         Ok(js_wrapper)
     }
 

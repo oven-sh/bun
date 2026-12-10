@@ -50,7 +50,7 @@ import {
   VariadicType,
   wellKnownSymbol,
   withoutModifiers,
-  type Threads,
+  type MemberThreads,
 } from "./bindgen-lib-internal.ts";
 import {
   type Guard,
@@ -1089,7 +1089,7 @@ class JS${name}${type.final ? " final" : ""} : public ${base} {
 public:
     using Base = ${base};
     static constexpr unsigned classIndex = ${type.classIndex};
-    static constexpr auto threads = Bun::Bindgen::Threads::${{ owner: "Owner", locked: "Locked", any: "Any" }[type.threads]};
+    static constexpr auto threads = Bun::Bindgen::Threads::${{ owner: "Owner", locked: "Locked", claimed: "Locked", any: "Any" }[type.threads]};
 ${
   type.callInstance
     ? `    static constexpr unsigned StructureFlags = Base::StructureFlags | JSC::OverridesGetCallData;
@@ -1210,7 +1210,7 @@ ${keepWithInstances}${refCounted ? `    static_assert(OBJECT_OFFSETOF(${cpp}, m_
 }
 `;
   if (!type.hasOwnStruct) return create;
-  return `${create}${type.sharedWhile === undefined ? "" : `\nextern "C" bool* ${symbolName(type, "isShared")}(void*);\n`}${
+  return `${create}${type.threads === "claimed" ? `\nextern "C" Bun::Bindgen::OwnedForm ${symbolName(type, "ownedForm")};\n` : ""}${
     type.structForCppSubclass
       ? `
 extern "C" void ${symbolName(type, "initializePayload")}(JSC::JSGlobalObject*, void* payload);
@@ -1301,21 +1301,25 @@ const isCalledByProtoCaller = (type: ClassType, fn: FunctionDefinition) =>
 /** What has to come before `thisObject`'s struct is used. It can make `thisObject` a stand-in. */
 function cppEnterReceiver(
   type: ClassType,
-  threads: Threads | undefined,
+  ofMember: MemberThreads | undefined,
   refuse = "RELEASE_AND_RETURN(scope, Bun::Bindgen::throwBelongsToAnotherThread(globalObject, thisObject));",
 ): string {
-  threads ??= type.threads;
+  const threads = ofMember ?? type.threads;
   if (threads === "any") return "";
   const unless = (condition: string) => `    if (${condition}) [[unlikely]]\n        ${refuse}\n`;
-  const lock =
-    type.threads === "locked" || threads === "locked" ? "    JSC::CellLocker threadLocker { thisObject };\n" : "";
-  const isShared = `*${symbolName(type, "isShared")}(thisObject->${type.refCounted ? "wrapped" : "payload"}())`;
-  const claim =
-    type.sharedWhile === undefined ? "" : `    if (JSC::threadsEnabled()) [[unlikely]]\n        ${isShared} = false;\n`;
-  if (threads === "owner") return unless("!Bun::Bindgen::useOnThisThread(thisObject)") + lock + claim;
+  const lock = "    JSC::CellLocker threadLocker { thisObject };\n";
+  if (type.threads === "claimed") {
+    if (threads === "forwarded")
+      refuse = "RELEASE_AND_RETURN(scope, Bun::Bindgen::forwardToOwningThread(globalObject, thisObject, callFrame));";
+    return (
+      lock + unless(`!Bun::Bindgen::useClaimable(thisObject, ${symbolName(type, "ownedForm")}, ${threads === "owner"})`)
+    );
+  }
+  assert(threads !== "forwarded", `${type.name}: only a "claimed" class has "forwarded" members`);
+  if (threads === "owner")
+    return unless("!Bun::Bindgen::useOnThisThread(thisObject)") + (type.threads === "locked" ? lock : "");
   assert(type.threads !== "owner", `${type.name}: its owner takes no lock, so no member is "locked"`);
-  if (type.sharedWhile === undefined) return lock;
-  return lock + unless(`Bun::Bindgen::belongsToAnotherThread(thisObject) && !${isShared}`);
+  return lock;
 }
 
 function cppMethod(type: ClassType, declared: FunctionDefinition): string {
@@ -1520,7 +1524,7 @@ const cppSetterPrologue = (type: ClassType) => `${cppPrologue}
 /** Stores any value assigned to the property in its internal field. */
 const cppInternalFieldSetter = (
   type: ClassType,
-  accessor: { name: string; internalField?: string; threads?: Threads },
+  accessor: { name: string; internalField?: string; threads?: MemberThreads },
 ) => `
 static JSC_DECLARE_CUSTOM_SETTER(${setterHostFunctionName(type, accessor)});
 JSC_DEFINE_CUSTOM_SETTER(${setterHostFunctionName(type, accessor)}, (JSC::JSGlobalObject * globalObject, JSC::EncodedJSValue thisValue, JSC::EncodedJSValue encodedValue, JSC::PropertyName attributeName))
@@ -2708,24 +2712,25 @@ unsafe impl bindgen::JsStructureOnDemand for ${rustPath} {
 }
 
 function rustForThreads(type: ClassType): string {
-  const { rustPath, threads, sharedWhile } = type;
+  const { rustPath, threads } = type;
   if (threads === "owner" || !type.hasOwnStruct) return "";
-  if (sharedWhile === undefined)
+  if (threads !== "claimed")
     return `const _: () = bindgen::threads::assert_usable_${threads === "any" ? "by_any_thread" : "under_a_lock"}::<${rustPath}>();\n`;
   return `#[unsafe(no_mangle)]
-pub extern "C" fn ${symbolName(type, "isShared")}(this: &${rustPath}) -> &core::cell::Cell<bool> {
-    &this.${sharedWhile}
+pub extern "C" fn ${symbolName(type, "ownedForm")}(this: &${rustPath}, wrapper: JSValue, claims: bool) -> JSValue {
+    bindgen::threads::owned_form(this, wrapper, claims).unwrap_or(JSValue::ZERO)
 }
 `;
 }
 
-/** What `from_js` does to an `Option<WrapperGuard>`. Its callers keep refs, so it ends `sharedWhile`. */
+/** What `from_js` does to an `Option<WrapperGuard>`. */
 const rustEnterGuard = (type: ClassType) =>
-  (type.threads === "owner" || type.sharedWhile !== undefined
-    ? ".filter(|_| !value.belongs_to_another_thread())"
-    : "") +
-  (type.threads === "locked" ? ".map(bun_jsc::WrapperGuard::locked)" : "") +
-  (type.sharedWhile === undefined ? "" : `.inspect(|it| it.${type.sharedWhile}.set(false))`);
+  ({
+    owner: ".filter(|_| !value.belongs_to_another_thread())",
+    locked: ".map(bun_jsc::WrapperGuard::locked)",
+    claimed: ".and_then(bindgen::threads::claim)",
+    any: "",
+  })[type.threads];
 
 const rustDeclareCreateCell = (type: ClassType) => `
 unsafe extern "C" {
@@ -2764,7 +2769,7 @@ unsafe impl bindgen::JsDerived for ${rustPath} {
       : ""
 }${
     // A `JsWrapper` holds no lock.
-    type.sharedThis && type.threads !== "locked"
+    type.sharedThis && (type.threads === "owner" || type.threads === "any")
       ? `
 // SAFETY: C++ casts it.
 unsafe impl bindgen::JsInstance for ${rustPath} {
@@ -2910,19 +2915,13 @@ ${
         // SAFETY: the object ${type.refCounted ? "holds a ref on the struct" : "owns the struct"}, and no member takes \`&mut self\`.
         unsafe { bun_jsc::WrapperGuard::new(value, ${fromJS}(*value).cast::<${rustPath}>()) }${rustEnterGuard(type)}
     }${
-      type.sharedWhile === undefined
+      type.threads !== "claimed"
         ? ""
         : `
-    /// Also another thread's, while that is shared. It stays so.
-    ///
-    /// # Safety
-    /// The caller does only what a "locked" member does, and takes no ref.
+    /// Without claiming it. Null if it is no instance.
     #[inline]
-    pub unsafe fn from_js_of_any_thread(value: &JSValue) -> Option<bun_jsc::WrapperGuard<'_, ${rustPath}>> {
-        // SAFETY: as above.
-        unsafe { bun_jsc::WrapperGuard::new(value, ${fromJS}(*value).cast::<${rustPath}>()) }
-            .map(bun_jsc::WrapperGuard::locked)
-            .filter(|it| !value.belongs_to_another_thread() || it.${type.sharedWhile}.get())
+    pub fn struct_of(value: JSValue) -> *mut ${rustPath} {
+        ${fromJS}(value).cast()
     }`
     }
     /// Whichever thread it belongs to.

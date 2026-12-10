@@ -109,7 +109,7 @@ bool throwIfSpawnedThreadSlow(JSC::JSGlobalObject*, ASCIILiteral what);
 void postToThreadOf(JSC::JSCell*, WTF::Function<void()>&&);
 
 // Makes the same call again, from a task of the thread that made the cell. Gives a promise for the result.
-JSC::EncodedJSValue repeatCallOnThreadOf(JSC::JSCell*, JSC::JSGlobalObject*, JSC::CallFrame*);
+JSC::EncodedJSValue repeatCallOnThreadOf(JSC::JSCell*, JSC::JSGlobalObject*, JSC::CallFrame*, JSC::JSPromise* result = nullptr);
 
 // A finalizer runs on the thread whose heap has the cell. For a cell of another thread this gives one of this thread's, which
 // dies with it.

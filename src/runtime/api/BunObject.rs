@@ -521,7 +521,7 @@ fn enable_ansi_colors(_global_this: &JSGlobalObject, _: &JSObject) -> JSValue {
 pub(crate) fn get_main(global_this: &JSGlobalObject) -> JSValue {
     let vm = global_this.bun_vm();
     // If JS has set it to a custom value, use that one
-    if let Some(overridden_main) = vm.overridden_main.get().get() {
+    if let Some(overridden_main) = vm.overridden_main() {
         return overridden_main;
     }
     // No entry module (`bun bake`): an empty string, as `Bun.main` is always a string.
@@ -597,7 +597,7 @@ pub(crate) fn get_main(global_this: &JSGlobalObject) -> JSValue {
 
 // HOST_EXPORT(BunObject_setter_main, jsc)
 pub(crate) fn set_main(global_this: &JSGlobalObject, new_value: JSValue) -> bool {
-    (global_this.bun_vm().overridden_main).with_mut(|main| main.set(global_this, new_value));
+    global_this.bun_vm().override_main(Some(new_value));
     true
 }
 

@@ -71,6 +71,11 @@ pub mod whatwg {
         safe fn URL__query(url: &URL) -> EncodedSlice<'_>;
         safe fn URL__fragmentIdentifier(url: &URL) -> EncodedSlice<'_>;
         safe fn URL__hasOpaquePath(url: &URL) -> bool;
+        safe fn URL__hasFragmentIdentifier(url: &URL) -> bool;
+        safe fn URL__queryWithLeadingQuestionMark(url: &URL) -> EncodedSlice<'_>;
+        safe fn URL__protocolHostAndPort(url: &URL) -> String;
+        safe fn URL__setProtocol(url: &mut URL, value: &EncodedSlice<'_>);
+        safe fn URL__removeCredentials(url: &mut URL);
         safe fn URL__setUsername(url: &mut URL, value: &EncodedSlice<'_>);
         safe fn URL__setPassword(url: &mut URL, value: &EncodedSlice<'_>);
         safe fn URL__setHost(url: &mut URL, value: &EncodedSlice<'_>) -> bool;
@@ -138,8 +143,20 @@ pub mod whatwg {
         pub fn query(&self) -> EncodedSlice<'_> {
             URL__query(self)
         }
+        /// Also if nothing follows the '#'.
+        pub fn has_fragment_identifier(&self) -> bool {
+            URL__hasFragmentIdentifier(self)
+        }
+        /// Empty if there is no '?'.
+        pub fn query_with_leading_question_mark(&self) -> EncodedSlice<'_> {
+            URL__queryWithLeadingQuestionMark(self)
+        }
         pub fn protocol(&self) -> EncodedSlice<'_> {
             URL__protocol(self)
+        }
+        /// What comes before the path, without credentials.
+        pub fn protocol_host_and_port(&self) -> String {
+            URL__protocolHostAndPort(self)
         }
         pub fn href(&self) -> String {
             URL__href(self)
@@ -206,6 +223,12 @@ pub mod whatwg {
 
     /// A setter takes Latin-1 or UTF-16 and parses the URL again. If that fails, every part is empty.
     impl Parsed {
+        pub fn set_protocol(&mut self, value: EncodedSlice<'_>) {
+            URL__setProtocol(&mut self.0, &value)
+        }
+        pub fn remove_credentials(&mut self) {
+            URL__removeCredentials(&mut self.0)
+        }
         pub fn set_username(&mut self, value: EncodedSlice<'_>) {
             URL__setUsername(&mut self.0, &value)
         }

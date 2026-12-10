@@ -1025,13 +1025,13 @@ impl Tu {
     }
     /// One of whose members has that value.
     #[cold]
-    pub(crate) fn static_union(&mut self, ty: Ty, member: Ty, value: Ex) -> Res<Ex> {
-        let (t, l) = (*self.t(ty), &mut self.g.link);
+    pub(crate) fn static_union(&mut self, union: Ty, member: Ty, value: Ex) -> Res<Ex> {
+        let (t, l) = (*self.t(union), &mut self.g.link);
         let (g, noted, holds) = (l.local(b"", false), l.noted(), Holds::Variables);
         l.place(g, t.size as u64, t.align as u64, self.init_depth, holds);
         self.static_init(g, member, 1, holds, Some(value))?;
         self.last_literal = (g, noted);
-        Ok(memx(self.gaddr(g, 0), ty))
+        Ok(memx(self.gaddr(g, 0), union))
     }
     /// A variable that outlives the expression that makes it.
     pub(crate) fn block_var(&mut self, mt: u8, size: u32, align: u32) -> u32 {

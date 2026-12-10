@@ -100,33 +100,44 @@ unsafe extern "C" fn long_double_to_int128(out: *mut u128, a: u64, b: u64) {
 }
 
 /// For an atomic object that no instruction reads or writes at once.
-fn with_lock<T>(object: *const u8, work: impl FnOnce() -> T) -> T {
-    static LOCKS: [AtomicBool; 256] = [const { AtomicBool::new(false) }; 256];
-    let lock = &LOCKS[object.addr() / 16 % LOCKS.len()];
-    while lock.swap(true, Ordering::SeqCst) {
-        std::thread::yield_now();
+struct Locked(&'static AtomicBool);
+
+impl Locked {
+    fn new(object: *const u8) -> Locked {
+        static LOCKS: [AtomicBool; 256] = [const { AtomicBool::new(false) }; 256];
+        let lock = &LOCKS[object.addr() / 16 % LOCKS.len()];
+        while lock.swap(true, Ordering::SeqCst) {
+            std::thread::yield_now();
+        }
+        Locked(lock)
     }
-    let result = work();
-    lock.store(false, Ordering::SeqCst);
-    result
+}
+
+impl Drop for Locked {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::SeqCst);
+    }
 }
 
 unsafe extern "C" fn load(size: usize, object: *const u8, to: *mut u8) {
+    let _locked = Locked::new(object);
     // SAFETY: both have that size.
-    with_lock(object, || unsafe { object.copy_to(to, size) });
+    unsafe { object.copy_to(to, size) };
 }
 
 unsafe extern "C" fn store(size: usize, object: *mut u8, from: *const u8) {
+    let _locked = Locked::new(object);
     // SAFETY: both have that size.
-    with_lock(object, || unsafe { from.copy_to(object, size) });
+    unsafe { from.copy_to(object, size) };
 }
 
 unsafe extern "C" fn exchange(size: usize, object: *mut u8, from: *const u8, to: *mut u8) {
+    let _locked = Locked::new(object);
     // SAFETY: all have that size.
-    with_lock(object, || unsafe {
+    unsafe {
         object.copy_to(to, size);
         from.copy_to(object, size);
-    });
+    }
 }
 
 unsafe extern "C" {
@@ -139,15 +150,16 @@ unsafe extern "C" fn compare_exchange(
     expected: *mut u8,
     desired: *const u8,
 ) -> bool {
+    let _locked = Locked::new(object);
     // SAFETY: all have that size.
-    with_lock(object, || unsafe {
+    unsafe {
         let is_same = memcmp(object.cast(), expected.cast(), size) == 0;
         match is_same {
             true => desired.copy_to(object, size),
             false => object.copy_to(expected, size),
         }
         is_same
-    })
+    }
 }
 
 /// That of the library with which other compilers guard the same objects, if it is there.

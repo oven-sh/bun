@@ -1680,7 +1680,8 @@ impl Tu {
             self.syms[s].val = other.map_or(0, |it| it[1] as i64);
         }
         let (label, has_label) = (name, name != d.ident);
-        let size = u32::try_from(self.t(d.ty).size).unwrap_or(0);
+        let size = self.t(d.ty).size;
+        let size = if size >> 32 == 0 { size as u32 } else { 0 };
         let name = self.idents[name].name(&self.long_names);
         let l = &mut self.g.link;
         let g = if d.fl & SF_STATIC != 0 {

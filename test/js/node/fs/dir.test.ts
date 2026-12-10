@@ -351,6 +351,8 @@ describe("recursive opendir and symlinks to directories", () => {
     expect(await walkEveryForm(tree.root, { recursive: true })).toEqual(everyForm(expected));
   });
 
+  // This pins the walk alone, not the shape of an entry. Bun returns a Buffer of each path here. node returns Dirents
+  // with Buffer names and throws ERR_INVALID_ARG_TYPE at the first subdirectory (path.join of a Buffer in its Dir).
   it("does the same with `encoding: 'buffer'`", async () => {
     using tree = makeTree("opendir-recursive-symlink-buffer");
     expect(await walkEveryForm(tree.root, { recursive: true, encoding: "buffer" })).toEqual(everyForm(expected));
@@ -390,6 +392,8 @@ describe("recursive opendir and symlinks to directories", () => {
     expect(found).toEqual({ "read() first": expected, "readSync() first": expected });
   });
 
+  // Windows: the thread-pool walker opens the root with `no_follow` (`readdir_open` in node_fs.rs), which opens the
+  // junction and not its target. The sync walker opens the target, so the read forms differ there.
   it.skipIf(isWindows)("enters a root that is a symlink to a directory", async () => {
     using tree = makeTree("opendir-recursive-symlink-root");
     expect(await walkEveryForm(tree.rootLink, { recursive: true })).toEqual(everyForm(expected));

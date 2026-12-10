@@ -1996,6 +1996,8 @@ it.skipIf(isWindows)(
 
 // A recursive `Dir` does not enter a symlink to a directory (dir.test.ts) and shares the walker of readdir.
 // Every recursive readdir of node enters it.
+// Windows: the thread-pool walker opens a subdirectory with `no_follow` (`readdir_open` in node_fs.rs) and does not
+// enter a junction. The sync walker does, so the forms differ there.
 it.skipIf(isWindows)("readdir({ recursive: true }) enters a symlink to a directory in every form", async () => {
   using dir = tempDir("readdir-recursive-symlink-follow", {
     "root/inside.txt": "x",

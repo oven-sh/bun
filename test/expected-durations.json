@@ -16,6 +16,10 @@
       "windows-aarch64": "windows-aarch64-11-test-bun"
     }
   },
+  "aot/a-bare-undici-is-the-package-or-the-built-in-module-that-stands-in-for-it.test.ts": {
+    "default": 2000,
+    "asan": 8000
+  },
   "aot/console-log-of-objects-that-lost-many-keys.test.ts": {
     "default": 2500,
     "asan": 10000

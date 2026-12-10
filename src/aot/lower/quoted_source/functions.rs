@@ -1204,6 +1204,29 @@ impl Printer<'_, '_, '_, '_, '_> {
         self.text.push(b'}');
     }
 
+    /// `text` is made to stand among the written parentheses and spaces, which are not printed.
+    fn replaced_expression(&mut self, text: &[u8], level: Level) {
+        let wraps = match text.first() {
+            Some(b'{') => self.brace_would_open_block(),
+            Some(b'-') => level >= Level::Prefix,
+            _ => false,
+        };
+        if wraps {
+            self.text.push(b'(');
+        }
+        self.space_before_name();
+        if text.starts_with(b"-") && self.text.ends_with(b"-") {
+            self.text.push(b' ');
+        }
+        self.text.extend_from_slice(text);
+        if text.iter().all(u8::is_ascii_digit) {
+            self.end_of_number = self.text.len();
+        }
+        if wraps {
+            self.text.push(b')');
+        }
+    }
+
     /// Returns false if the expression is printed as in a quoted text.
     pub(super) fn expression_of_function(&mut self, expression: ExprId, level: Level) -> bool {
         let hir = self.file.hir;
@@ -1214,8 +1237,7 @@ impl Printer<'_, '_, '_, '_, '_> {
             return true;
         }
         if let Some(text) = self.find_replaced_text(start, end) {
-            self.space_before_name();
-            self.text.extend_from_slice(text);
+            self.replaced_expression(text, level);
             return true;
         }
         let wraps = match hir[expression].kind {

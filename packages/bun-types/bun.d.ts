@@ -424,6 +424,18 @@ declare module "bun" {
     /** Returns the MessagePort array sent with the message, for cross-document messaging and channel messaging. */
     readonly ports: readonly MessagePort[]; // ReadonlyArray<typeof import("worker_threads").MessagePort["prototype"]>;
     readonly source: Bun.MessageEventSource | null;
+    /**
+     * @deprecated
+     */
+    initMessageEvent(
+      type: string,
+      bubbles?: boolean,
+      cancelable?: boolean,
+      data?: any,
+      origin?: string,
+      lastEventId?: string,
+      source?: null,
+    ): void;
   }
 
   type MessageEvent<T = any> = Bun.__internal.UseLibDomIfAvailable<"MessageEvent", BunMessageEvent<T>>;
@@ -2357,6 +2369,59 @@ declare module "bun" {
    * @returns A promise that resolves with the chunks as an array
    */
   function readableStreamToArray<T>(stream: ReadableStream<T>): Promise<T[]>;
+
+  /**
+   * Consumes all data from a {@link ReadableStream} until it closes or errors.
+   *
+   * Concatenates the chunks into a single {@link Uint8Array}.
+   *
+   * Each chunk must be a TypedArray or an ArrayBuffer. If you need to support
+   * chunks of different types, consider {@link readableStreamToBlob}.
+   *
+   * @param stream The stream to consume.
+   * @returns A promise that resolves with the concatenated chunks as a {@link Uint8Array}.
+   *
+   * @deprecated Use {@link ReadableStream.bytes}
+   */
+  function readableStreamToBytes(
+    stream: ReadableStream<ArrayBufferView | ArrayBufferLike>,
+  ): Promise<Uint8Array<ArrayBuffer>>;
+
+  /**
+   * Consumes all data from a {@link ReadableStream} until it closes or errors.
+   *
+   * Concatenates the chunks into a single {@link Blob}.
+   *
+   * @param stream The stream to consume.
+   * @returns A promise that resolves with the concatenated chunks as a {@link Blob}.
+   *
+   * @deprecated Use {@link ReadableStream.blob}
+   */
+  function readableStreamToBlob(stream: ReadableStream): Promise<Blob>;
+
+  /**
+   * Consumes all data from a {@link ReadableStream} until it closes or errors.
+   *
+   * Concatenates the chunks into a single string. Each chunk must be a TypedArray or an ArrayBuffer. If you need to support chunks of different types, consider {@link readableStreamToBlob}.
+   *
+   * @param stream The stream to consume.
+   * @returns A promise that resolves with the concatenated chunks as a {@link String}.
+   *
+   * @deprecated Use {@link ReadableStream.text}
+   */
+  function readableStreamToText(stream: ReadableStream): Promise<string>;
+
+  /**
+   * Consumes all data from a {@link ReadableStream} until it closes or errors.
+   *
+   * Concatenates the chunks into a single string and parses it as JSON. Each chunk must be a TypedArray or an ArrayBuffer. If you need to support chunks of different types, consider {@link readableStreamToBlob}.
+   *
+   * @param stream The stream to consume.
+   * @returns A promise that resolves with the concatenated chunks parsed as JSON.
+   *
+   * @deprecated Use {@link ReadableStream.json}
+   */
+  function readableStreamToJSON(stream: ReadableStream): Promise<any>;
 
   /**
    * Escape the following characters in a string:
@@ -5361,6 +5426,31 @@ declare module "bun" {
      * connections, pass a list without that group.
      */
     ecdhCurve?: string | undefined;
+
+    /**
+     * File path to a TLS key
+     *
+     * To enable TLS, this option is required.
+     *
+     * @deprecated since v0.6.3 - Use `key: Bun.file(path)` instead.
+     */
+    keyFile?: string;
+
+    /**
+     * File path to a TLS certificate
+     *
+     * To enable TLS, this option is required.
+     *
+     * @deprecated since v0.6.3 - Use `cert: Bun.file(path)` instead.
+     */
+    certFile?: string;
+
+    /**
+     * File path to a .pem file for a custom root CA
+     *
+     * @deprecated since v0.6.3 - Use `ca: Bun.file(path)` instead.
+     */
+    caFile?: string;
   }
 
   interface SocketAddress {

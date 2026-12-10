@@ -1,4 +1,4 @@
-import { serve, ServeOptions, Server } from "bun";
+import { serve, Server } from "bun";
 import { afterAll, describe, expect, it } from "bun:test";
 import { once } from "events";
 import { mkdirSync, rmSync } from "fs";
@@ -133,9 +133,9 @@ if (process.platform === "linux" || process.platform === "darwin") {
 let server_unix: Server<undefined>,
   socketPath: string = "";
 
-function startServerUnix({ fetch, ...options }: ServeOptions): string {
+function startServerUnix({ fetch, ...options }: Bun.Serve.Options<undefined>): string {
   if (socketPath) {
-    server_unix.reload({ ...options, fetch } as ServeOptions);
+    server_unix.reload({ ...options, fetch } as Bun.Serve.Options<undefined>);
     return socketPath;
   }
   const unix = `.${Math.random().toString(36).slice(2)}-socket`.slice(0, 103);
@@ -143,22 +143,22 @@ function startServerUnix({ fetch, ...options }: ServeOptions): string {
     ...options,
     fetch,
     unix,
-  } as ServeOptions);
+  } as Bun.Serve.Options<undefined>);
   return (socketPath = unix);
 }
 
 let server: Server<undefined>;
 
-function startServer({ fetch, ...options }: ServeOptions) {
+function startServer({ fetch, ...options }: Bun.Serve.Options<undefined>) {
   if (server) {
-    server.reload({ ...options, fetch } as ServeOptions);
+    server.reload({ ...options, fetch } as Bun.Serve.Options<undefined>);
     return;
   }
   server = serve({
     ...options,
     fetch,
     port: 0,
-  } as ServeOptions);
+  } as Bun.Serve.Options<undefined>);
 }
 
 afterAll(() => {

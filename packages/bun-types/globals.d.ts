@@ -678,6 +678,8 @@ declare var MessageEvent: Bun.__internal.UseLibDomIfAvailable<
 interface CustomEvent<T = any> extends Event {
   /** Any custom data the event was created with. Typically used for synthetic events. */
   readonly detail: T;
+  /** @deprecated */
+  initCustomEvent(type: string, bubbles?: boolean, cancelable?: boolean, detail?: T): void;
 }
 
 declare var CustomEvent: {
@@ -968,6 +970,8 @@ interface ErrnoException extends Error {
 interface DOMException extends Error {
   readonly message: string;
   readonly name: string;
+  /** @deprecated */
+  readonly code: number;
   readonly INDEX_SIZE_ERR: 1;
   readonly DOMSTRING_SIZE_ERR: 2;
   readonly HIERARCHY_REQUEST_ERR: 3;
@@ -1075,12 +1079,22 @@ declare class ResolveMessage {
   toString(): string;
 }
 
+/**
+ * @deprecated Renamed to `ResolveMessage`
+ */
+declare var ResolveError: typeof ResolveMessage;
+
 declare class BuildMessage {
   readonly name: "BuildMessage";
   readonly position: Position | null;
   readonly message: string;
   readonly level: "error" | "warning" | "info" | "debug" | "verbose";
 }
+
+/**
+ * @deprecated Renamed to `BuildMessage`
+ */
+declare var BuildError: typeof BuildMessage;
 
 interface ErrorOptions {
   /**

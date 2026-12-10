@@ -346,10 +346,11 @@ sql([undefined], "name");
 sql([null]);
 sql([1, null, 2]);
 
-// check the deprecated stuff still exists
+// the old names of these types are gone
+// @ts-expect-error - Bun.SQL.Query
 expectType<Bun.SQLQuery<"hey">>();
-expectType<Bun.SQLTransactionContextCallback<"hey">>();
-expectType<Bun.SQLSavepointContextCallback<"hey">>();
+// @ts-expect-error - Bun.SQL.Options
+expectType<Bun.SQLOptions>();
 
 // check some types exist
 expectType<Bun.SQL.AwaitPromisesArray<[]>>;

@@ -1,5 +1,5 @@
 // @ts-expect-error no such export
-import { AnyFunction, serve, ServeOptions, Server, sleep, TCPSocketListener } from "bun";
+import { AnyFunction, serve, Server, sleep, TCPSocketListener } from "bun";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "bun:test";
 import { chmodSync, closeSync, ftruncateSync, openSync, rmSync, writeFileSync } from "fs";
 import {
@@ -36,13 +36,13 @@ const tmp_dir = tmpdirSync();
 const fetchFixture3 = join(import.meta.dir, "fetch-leak-test-fixture-3.js");
 const fetchFixture4 = join(import.meta.dir, "fetch-leak-test-fixture-4.js");
 let server: Server<undefined>;
-function startServer({ fetch, ...options }: ServeOptions) {
+function startServer({ fetch, ...options }: Bun.Serve.Options<undefined>) {
   server = serve({
     idleTimeout: 0,
     ...options,
     fetch,
     port: 0,
-  } as ServeOptions);
+  } as Bun.Serve.Options<undefined>);
   return server;
 }
 

@@ -56,6 +56,11 @@ declare global {
     interface ProcessEnv extends Bun.Env {}
 
     interface Process {
+      /**
+       * @deprecated Use the `node:assert` module instead.
+       */
+      assert(value: unknown, message?: string | Error): asserts value;
+
       readonly version: string;
       browser: boolean;
 

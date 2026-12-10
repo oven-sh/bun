@@ -479,10 +479,10 @@ describe("bytecode cache portability", () => {
           },
         },
         "bun build --bytecode acorn/dist/acorn.mjs": {
-          "js": "aa22cb20382fa5d66ff2ddd90817c0899f82b346bdd1da87dc9e193d203a0ce9",
+          "js": "dca46ea44203b85ab4bf10a7a8cf0824a1ae1b932707d682af2cbf45268cb10e",
           "jsc": {
-            "bytes": 236672,
-            "sha256": "e6a1a4fbdcc56878e445c50403238b86d0f2b0311137569075103a2e125003fc",
+            "bytes": 236224,
+            "sha256": "1e9d2acc54d4325e61f5aeb75d5d71f2c1f1a725ffe7069bd0622354d2812905",
           },
         },
         "bun build --bytecode all.js": {

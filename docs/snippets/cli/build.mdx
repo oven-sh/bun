@@ -151,9 +151,9 @@ bun build <entry points>
   Re-emit Dead Code Elimination annotations. Disabled when <code>--minify-whitespace</code> is used
 </ParamField>
 
-<ParamField path="--no-deprecated-namespace-object-setters" type="boolean">
-  Emit getter-only module namespace objects (assigning to a property throws, like a real namespace). This becomes the
-  default in a future release
+<ParamField path="--deprecated-namespace-object-setters" type="boolean">
+  Give module namespace objects a setter per export, so assigning to a property doesn't throw. This was the default
+  before Bun 1.5 and is removed in a future release
 </ParamField>
 
 <ParamField path="--minify" type="boolean">

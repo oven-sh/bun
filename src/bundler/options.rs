@@ -1834,7 +1834,7 @@ impl<'a> BundleOptions<'a> {
             repl_mode: false,
             ignore_dce_annotations: false,
             emit_dce_annotations: false,
-            deprecated_namespace_object_setters: true,
+            deprecated_namespace_object_setters: false,
             bytecode: false,
             bytecode_depth: u32::MAX,
             optimize_bytecode: true,

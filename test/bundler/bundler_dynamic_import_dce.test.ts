@@ -3479,15 +3479,20 @@ describe("bundler", () => {
     files: {
       "/entry.js": /* js */ `
         async function f() {
-          (await import("./b.js")).foo = 1;
-          console.log("ok");
+          let caught;
+          try {
+            (await import("./b.js")).foo = 1;
+          } catch (e) {
+            caught = e;
+          }
+          console.log(caught instanceof TypeError);
         }
         await f();
       `,
       "/b.js": `export const foo = 0; export const bar = "KEEP_BAR";`,
     },
     format: "esm",
-    run: { stdout: "ok" },
+    run: { stdout: "true" },
     onAfterBundle(api) {
       api.expectFile("/out.js").toContain("KEEP_BAR");
     },
@@ -3541,15 +3546,20 @@ describe("bundler", () => {
       "/entry.js": /* js */ `
         async function f() {
           const ns = await import("./a.js");
-          ns.foo = 1;
-          console.log(ns.foo, ns.bar);
+          let caught;
+          try {
+            ns.foo = 1;
+          } catch (e) {
+            caught = e;
+          }
+          console.log(caught instanceof TypeError, ns.foo, ns.bar);
         }
         await f();
       `,
       "/a.js": `export let foo = 0; export const bar = "KEEP_BAR";`,
     },
     format: "esm",
-    run: { stdout: "0 KEEP_BAR" },
+    run: { stdout: "true 0 KEEP_BAR" },
     onAfterBundle(api) {
       api.expectFile("/out.js").toContain("KEEP_BAR");
     },
@@ -4779,7 +4789,7 @@ describe("bundler", () => {
       "/x.js": `export const a = "a"; export const b = "b";`,
     },
     stdout: "a,b",
-    expected: "__export(exports_x",
+    expected: "__exportGetters(exports_x",
   });
 
   itKeepsNamespace("CommonJS", {
@@ -4806,7 +4816,7 @@ describe("bundler", () => {
       "/x.js": `export const a = "a";`,
     },
     stdout: "object\na",
-    expected: "__export(exports_x",
+    expected: "__exportGetters(exports_x",
   });
 
   // A read with no local to bind (`(await import(x)).a`, `require(x).a`) reads
@@ -4823,7 +4833,7 @@ describe("bundler", () => {
       "/x.js": `export let b = 1; export function bump() { b++; }`,
     },
     stdout: "1 1\n2",
-    expected: "__export(exports_x",
+    expected: "__exportGetters(exports_x",
   });
 
   // A local that may hold either namespace, or null.
@@ -4833,7 +4843,7 @@ describe("bundler", () => {
       "/x.js": `export const a = "a";`,
     },
     stdout: "a",
-    expected: "__export(exports_x",
+    expected: "__exportGetters(exports_x",
   });
 
   // `require()` of an ES module reads `__esModule` off the `__toCommonJS()` copy.

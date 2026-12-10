@@ -1613,7 +1613,9 @@ When code uses `React` itself as a value (`fn(React)`, `Object.keys(React)`, `co
 
 ### deprecatedNamespaceObjectSetters
 
-Default `true`. When Bun has to create a namespace object, each property gets a getter and a setter. The setter accepts `ns.foo = value` without throwing, but reads still return the module's binding. Set this to `false` to emit namespace objects with getters only, which a future Bun release will always do.
+Default `false`. When Bun has to create a namespace object, each property gets a getter only, so `ns.foo = value` throws a `TypeError` in strict mode, as it does for the namespace object of an ES module that isn't bundled.
+
+Set this to `true` to give each property a setter as well, as Bun did before version 1.5. The setter accepts `ns.foo = value` without throwing, but reads still return the module's binding. A future Bun release will remove this option.
 
 The namespace of a lifted CommonJS module isn't affected: it stands in for `module.exports`, so its setters assign the lifted bindings either way.
 
@@ -1623,13 +1625,13 @@ The namespace of a lifted CommonJS module isn't affected: it stands in for `modu
     await Bun.build({
       entrypoints: ['./index.tsx'],
       outdir: './out',
-      deprecatedNamespaceObjectSetters: false,
+      deprecatedNamespaceObjectSetters: true,
     })
     ```
   </Tab>
   <Tab title="CLI">
     ```bash terminal icon="terminal"
-    bun build ./index.tsx --outdir ./out --no-deprecated-namespace-object-setters
+    bun build ./index.tsx --outdir ./out --deprecated-namespace-object-setters
     ```
   </Tab>
 </Tabs>
@@ -2054,9 +2056,10 @@ interface BuildConfig {
    */
   emitDCEAnnotations?: boolean;
   /**
-   * Emit a setter per property on bundled module namespace objects (default).
-   * @deprecated set to `false` for getter-only namespace objects; this becomes
-   * the only behavior in a future release.
+   * Emit a setter per property on bundled module namespace objects.
+   * @deprecated namespace objects are getter-only by default, and this option
+   * will be removed in a future release.
+   * @default false
    */
   deprecatedNamespaceObjectSetters?: boolean;
 

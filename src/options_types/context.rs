@@ -191,7 +191,7 @@ impl Default for BundlerOptions {
             keep_names: false,
             ignore_dce_annotations: false,
             emit_dce_annotations: true,
-            deprecated_namespace_object_setters: true,
+            deprecated_namespace_object_setters: false,
             output_format: bundle_enums::Format::Esm,
             bytecode: false,
             bytecode_depth: u32::MAX,

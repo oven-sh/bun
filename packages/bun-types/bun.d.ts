@@ -3682,13 +3682,13 @@ declare module "bun" {
     /**
      * Give bundled module namespace objects (`import * as ns`, `export * as ns`)
      * a setter per export, so assigning `ns.foo = value` is silently accepted
-     * (reads still return the module's binding) instead of throwing like a
-     * real module namespace object. When `false`, namespace objects are
-     * getter-only.
+     * (reads still return the module's binding). When `false`, namespace objects
+     * are getter-only, and assigning to one throws in strict mode like a real
+     * module namespace object.
      *
-     * @deprecated This exists for backwards compatibility and will be removed
-     * (behaving as `false`) in a future release.
-     * @default true
+     * @deprecated This exists for backwards compatibility with Bun 1.4 and
+     * earlier, and will be removed (behaving as `false`) in a future release.
+     * @default false
      */
     deprecatedNamespaceObjectSetters?: boolean;
 

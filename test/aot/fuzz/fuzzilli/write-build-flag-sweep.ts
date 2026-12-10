@@ -56,7 +56,7 @@ const flags: [string, string][] = [
   ["the-environment-kept-out", "--env=disable"],
   ["the-environment-inlined", "--env=inline"],
   ["dce-annotations", "--emit-dce-annotations"],
-  ["namespace-objects-without-setters", "--no-deprecated-namespace-object-setters"],
+  ["namespace-objects-with-setters", "--deprecated-namespace-object-setters"],
   ["arguments-for-the-executable", "--compile-exec-argv=--smol"],
   ["one-thread", "--aot-threads=1"],
   ["four-threads", "--aot-threads=4"],

@@ -561,6 +561,8 @@ describe("bundler", () => {
         },
         reactCompiler: true,
         target: "browser",
+        // Without setters the writes throw.
+        deprecatedNamespaceObjectSetters: true,
         backend: "api",
         run: { stdout: "a" },
         onAfterBundle(api) {

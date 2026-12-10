@@ -409,7 +409,7 @@ fn find_required_ranges(pe: &[u8], headers: &Headers) -> Result<Vec<AddressRange
     Ok(required)
 }
 
-fn is_hole(section: &SectionHeader) -> bool {
+pub(crate) fn is_hole(section: &SectionHeader) -> bool {
     section.name == REMOVED_SECTION_NAME && section.size_of_raw_data == 0
 }
 

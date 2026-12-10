@@ -117,6 +117,70 @@ it("hostname", () => {
   expect(os.hostname() !== "unknown").toBe(true);
 });
 
+// The first socket of a family loads its service provider. Starting Winsock does it on the calling thread.
+it.skipIf(!isWindows)("hostname opens a socket of each address family", async () => {
+  using dir = tempDir("os-hostname-winsock", {
+    "hook.c": `
+      typedef unsigned long long (*Function)(int, int, int, void *, unsigned, unsigned);
+      static Function original;
+      static int families[8], count;
+      static unsigned long long hook(int family, int type, int protocol, void *info, unsigned group, unsigned flags) {
+        if (count < 8) families[count++] = family;
+        return original(family, type, protocol, info, group, flags);
+      }
+      void install(void **slot, void *function) {
+        original = function;
+        *slot = hook;
+      }
+      int socket_count(void) { return count; }
+      int socket_family(int index) { return families[index]; }
+    `,
+    "main.js": `
+      const { cc, dlopen, read, CString } = require("bun:ffi");
+      const { GetModuleHandleW, VirtualProtect } = dlopen("kernel32.dll", {
+        GetModuleHandleW: { args: ["ptr"], returns: "ptr" },
+        VirtualProtect: { args: ["ptr", "usize", "u32", "ptr"], returns: "i32" },
+      }).symbols;
+      const { WSASocketW } = dlopen("ws2_32.dll", { WSASocketW: {} }).symbols;
+      const { install, socket_count, socket_family } = cc({
+        source: "hook.c",
+        symbols: {
+          install: { args: ["ptr", "ptr"] },
+          socket_count: { returns: "i32" },
+          socket_family: { args: ["i32"], returns: "i32" },
+        },
+      }).symbols;
+      const image = GetModuleHandleW(null);
+      // Release builds delay-load ws2_32.dll.
+      for (const [directory, size, names, slots] of [[1, 20, 0, 16], [13, 32, 16, 12]]) {
+        const first = read.u32(image + read.u32(image, 0x3c) + 24 + 112 + directory * 8);
+        for (let library = image + first; first && read.u32(library, slots); library += size) {
+          for (let i = 0, name; (name = read.u64(image + read.u32(library, names), i)); i += 8) {
+            if (name >> 63n || String(new CString(image + Number(name) + 2)) !== "WSASocketW") continue;
+            const slot = image + read.u32(library, slots) + i;
+            VirtualProtect(slot, 8, 4 /* PAGE_READWRITE */, new Uint32Array(1));
+            install(slot, WSASocketW.ptr);
+          }
+        }
+      }
+      const { hostname } = require("os");
+      hostname();
+      hostname();
+      console.log(JSON.stringify(Array.from({ length: socket_count() }, (_, index) => socket_family(index))));
+    `,
+  });
+  await using proc = Bun.spawn({
+    cmd: [bunExe(), "main.js"],
+    cwd: String(dir),
+    env: bunEnv,
+    stdout: "pipe",
+    stderr: "inherit",
+  });
+  const [stdout, exitCode] = await Promise.all([proc.stdout.text(), proc.exited]);
+  expect(stdout.trim()).toBe("[2,23]"); // AF_INET, AF_INET6
+  expect(exitCode).toBe(0);
+});
+
 it("platform", () => {
   expect(["win32", "darwin", "linux", "wasm"].some(platform => os.platform() === platform)).toBe(true);
 });

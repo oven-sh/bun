@@ -157,6 +157,8 @@ pub struct S3Credentials {
     pub scheme: HttpScheme,
     /// indicates if the endpoint is a virtual hosted style bucket
     pub virtual_hosted_style: bool,
+    /// The environment gave an endpoint without a host. Read it through `endpoint_is_refused`.
+    endpoint_has_no_host: bool,
 }
 
 // `S3Credentials` owns its bytes via
@@ -176,6 +178,7 @@ impl Clone for S3Credentials {
             storage_class: self.storage_class,
             scheme: self.scheme,
             virtual_hosted_style: self.virtual_hosted_style,
+            endpoint_has_no_host: self.endpoint_has_no_host,
         }
     }
 }
@@ -193,6 +196,7 @@ impl Default for S3Credentials {
             storage_class: None,
             scheme: HttpScheme::Https,
             virtual_hosted_style: false,
+            endpoint_has_no_host: false,
         }
     }
 }
@@ -210,6 +214,7 @@ impl S3Credentials {
         bucket: Box<[u8]>,
         session_token: Box<[u8]>,
         scheme: HttpScheme,
+        endpoint_has_no_host: bool,
     ) -> Self {
         Self {
             ref_count: RefCount::init(),
@@ -222,7 +227,13 @@ impl S3Credentials {
             storage_class: None,
             scheme,
             virtual_hosted_style: false,
+            endpoint_has_no_host,
         }
+    }
+
+    /// The environment gave an endpoint without a host and no `endpoint` option replaced it, so nothing can be signed.
+    pub fn endpoint_is_refused(&self) -> bool {
+        self.endpoint.is_empty() && self.endpoint_has_no_host
     }
 
     pub fn estimated_size(&self) -> usize {
@@ -246,6 +257,7 @@ impl S3Credentials {
             storage_class: None,
             scheme: self.scheme,
             virtual_hosted_style: self.virtual_hosted_style,
+            endpoint_has_no_host: self.endpoint_has_no_host,
         })
     }
 
@@ -378,6 +390,9 @@ impl S3Credentials {
                 // only the host part is needed here
                 break 'brk_host Box::<[u8]>::from(host);
             } else {
+                if self.endpoint_is_refused() {
+                    return Err(SignError::EndpointHasNoHost);
+                }
                 if !is_valid_host_component(region) {
                     return Err(SignError::InvalidEndpoint);
                 }
@@ -1069,6 +1084,8 @@ pub enum SignError {
     InvalidPath,
     #[error("InvalidEndpoint")]
     InvalidEndpoint,
+    #[error("EndpointHasNoHost")]
+    EndpointHasNoHost,
     #[error("InvalidSessionToken")]
     InvalidSessionToken,
     #[error("InvalidHeaderValue")]

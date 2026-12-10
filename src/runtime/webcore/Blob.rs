@@ -1152,7 +1152,7 @@ impl BlobExt for Blob {
                 let credentials_with_options =
                     s3.get_credentials_with_options(Some(options), global_this)?;
                 // `defer credentialsWithOptions.deinit()` → Drop handles slices.
-                return Ok(crate::webcore::s3::client::writable_stream(
+                return crate::webcore::s3::client::writable_stream(
                     credentials_with_options.credentials.dupe(),
                     path,
                     &cx,
@@ -1162,10 +1162,10 @@ impl BlobExt for Blob {
                     content_encoding_str.as_ref().map(|s| s.slice()),
                     credentials_with_options.storage_class,
                     credentials_with_options.request_payer,
-                ));
+                );
             }
 
-            return Ok(crate::webcore::s3::client::writable_stream(
+            return crate::webcore::s3::client::writable_stream(
                 s3.get_credentials().clone(),
                 path,
                 &cx,
@@ -1175,7 +1175,7 @@ impl BlobExt for Blob {
                 None,
                 None,
                 s3.request_payer,
-            ));
+            );
         }
 
         if options.is_object()

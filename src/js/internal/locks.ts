@@ -254,7 +254,7 @@ class LockManager {
         signal.addEventListener("abort", abortListener, { once: true });
 
         const wrappedCallback = lock => {
-          return Promise.resolve().then(() => {
+          return PromisePrototypeThen.$call(Promise.$resolve(), () => {
             if (signal.aborted) {
               return undefined;
             }
@@ -268,19 +268,20 @@ class LockManager {
         try {
           const released = locks.request(name, clientId, mode, steal, ifAvailable, wrappedCallback);
 
-          released
-            .then(
-              result => {
-                publishLockRequestEnd(name, mode, ifAvailable, steal, undefined);
-                resolve(result);
-              },
-              error => {
-                const convertedError = convertLockError(error);
-                publishLockRequestEnd(name, mode, ifAvailable, steal, convertedError);
-                reject(convertedError);
-              },
-            )
-            .finally(() => signal.removeEventListener("abort", abortListener));
+          PromisePrototypeThen.$call(
+            released,
+            result => {
+              signal.removeEventListener("abort", abortListener);
+              publishLockRequestEnd(name, mode, ifAvailable, steal, undefined);
+              resolve(result);
+            },
+            error => {
+              signal.removeEventListener("abort", abortListener);
+              const convertedError = convertLockError(error);
+              publishLockRequestEnd(name, mode, ifAvailable, steal, convertedError);
+              reject(convertedError);
+            },
+          );
         } catch (error) {
           signal.removeEventListener("abort", abortListener);
           const convertedError = convertLockError(error);

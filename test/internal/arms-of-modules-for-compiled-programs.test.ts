@@ -44,10 +44,6 @@ const witnessed: Record<string, [line: string, witness: string][]> = {
       "parallel/code-from-disk-beside-the-compiled-library/it-hooks-the-ticks-of-the-program.cjs",
     ],
     [
-      "if (LOADS_BY_UNKNOWN_NAME) (target.nextTick as $AnyCallable).$call(target, callback, first);",
-      "parallel/library-modules/get-builtin-module-of-a-computed-name.js",
-    ],
-    [
       '((IS_COMPILED_AHEAD_OF_TIME && $findsDeclaredMember(process, "nextTick")) ||',
       "parallel/a-member-of-a-built-in-as-built/it-is-stored-over.mjs",
     ],

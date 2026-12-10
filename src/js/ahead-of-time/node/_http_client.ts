@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/node/_http_client.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 97d2d1603d104030c931a816154531dc88bbb998eeb1c41f088a0f031741e9b0.
+// Written against that file with the SHA-256 d4ec546d111b3d72e8341e12a5b81b648b557158f590e298bafc5df713682c67.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // Hardcoded module "node:_http_client"
@@ -15,7 +15,6 @@ const {
   startPerf,
   stopPerf,
   builtinChannel,
-  domainHooks,
 } = require("internal/shared");
 const kClientRequestStatistics = Symbol("ClientRequestStatistics");
 const {
@@ -623,7 +622,7 @@ function ClientRequest(
   // node's domain integration attaches every EventEmitter created inside
   // domain.run() to that domain via async context propagation. Capture the
   // active domain here so the response can be bound to it when it arrives.
-  const activeDomain = domainHooks.active?.();
+  const activeDomain = process.domain;
   if (activeDomain != null) {
     this.domain = activeDomain;
   }

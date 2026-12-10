@@ -133,33 +133,36 @@ function enqueueTick1(callback: TickCallback, first: unknown): void {
 function queueTick1(callback: TickCallback, first: unknown): void {
   if (IS_COMPILED_AHEAD_OF_TIME && isSetUp && $findsDeclaredMember(process, "nextTick"))
     return enqueueTick(callback, 1, first, undefined, undefined);
-  if (process.nextTick === installedNextTick) enqueueTick(callback, 1, first, undefined, undefined);
+  const target = process;
+  const current = target.nextTick;
+  if (current === installedNextTick) enqueueTick(callback, 1, first, undefined, undefined);
   else {
     ("unlikely");
-    const target = process;
-    // Handed on, `process` brings node:dgram, node:dns and node:net into the executable.
-    if (LOADS_BY_UNKNOWN_NAME) (target.nextTick as $AnyCallable).$call(target, callback, first);
-    else process.nextTick(callback, first);
+    current.$call(target, callback, first);
   }
 }
 
 function queueTick2(callback: TickCallback, first: unknown, second: unknown): void {
   if (IS_COMPILED_AHEAD_OF_TIME && isSetUp && $findsDeclaredMember(process, "nextTick"))
     return enqueueTick(callback, 2, first, second, undefined);
-  if (process.nextTick === installedNextTick) enqueueTick(callback, 2, first, second, undefined);
+  const target = process;
+  const current = target.nextTick;
+  if (current === installedNextTick) enqueueTick(callback, 2, first, second, undefined);
   else {
     ("unlikely");
-    process.nextTick(callback, first, second);
+    current.$call(target, callback, first, second);
   }
 }
 
 function queueTick3(callback: TickCallback, first: unknown, second: unknown, third: unknown): void {
   if (IS_COMPILED_AHEAD_OF_TIME && isSetUp && $findsDeclaredMember(process, "nextTick"))
     return enqueueTick(callback, 3, first, second, third);
-  if (process.nextTick === installedNextTick) enqueueTick(callback, 3, first, second, third);
+  const target = process;
+  const current = target.nextTick;
+  if (current === installedNextTick) enqueueTick(callback, 3, first, second, third);
   else {
     ("unlikely");
-    process.nextTick(callback, first, second, third);
+    current.$call(target, callback, first, second, third);
   }
 }
 

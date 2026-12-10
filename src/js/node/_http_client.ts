@@ -11,7 +11,6 @@ const {
   startPerf,
   stopPerf,
   builtinChannel,
-  domainHooks,
 } = require("internal/shared");
 const kClientRequestStatistics = Symbol("ClientRequestStatistics");
 const {
@@ -489,7 +488,7 @@ function ClientRequest(input?, options?, cb?): void {
   // node's domain integration attaches every EventEmitter created inside
   // domain.run() to that domain via async context propagation. Capture the
   // active domain here so the response can be bound to it when it arrives.
-  const activeDomain = domainHooks.active?.();
+  const activeDomain = process.domain;
   if (activeDomain != null) {
     this.domain = activeDomain;
   }

@@ -1,6 +1,7 @@
 use crate::ir::*;
 use crate::target::Arch;
 use crate::{Res, Tu};
+use std::collections::BTreeSet;
 
 /// Index << 2 | qualifiers.
 pub(crate) type Ty = u32;
@@ -43,6 +44,7 @@ pub(crate) const TF_ENUM: u8 = 16;
 /// Of a pointer.
 pub(crate) const TF_NULLPTR: u8 = 2;
 /// Of a structure or a union.
+pub(crate) const TF_FLEXIBLE: u8 = 1;
 pub(crate) const TF_HAS_VOLATILE: u8 = 2;
 pub(crate) const TF_PACKED: u8 = 4;
 pub(crate) const TF_HAS_CONST: u8 = 32;
@@ -52,6 +54,8 @@ pub(crate) const TF_BLOCK: u8 = 32;
 pub(crate) const TF_TRANSPARENT: u8 = 64;
 /// Of a function, on another system.
 pub(crate) const TF_AS_ON_WINDOWS: u8 = 64;
+/// Of a vector: the machine has a register for it, of which the program has not been told.
+pub(crate) const TF_LACKS_AVX: u8 = 64;
 /// Of a vector: a scalar that is converted to it goes to every element.
 pub(crate) const TF_SPREADS: u8 = 128;
 
@@ -86,18 +90,41 @@ pub(crate) struct Member {
     pub(crate) unit: u8, // in which a bit-field is read
 }
 
+/// Beside the unit, which covers other memory locations then.
+pub(crate) const HAS_NEIGHBOURS: u8 = 64;
+/// It is a type, or else 16 more than the number of bytes.
+pub(crate) fn bytes_of_unit(unit: u8) -> usize {
+    match unit & !HAS_NEIGHBOURS {
+        mt @ ..16 => MT_SIZE[mt as usize] as usize,
+        other => other as usize - 16,
+    }
+}
+pub(crate) fn unit_of(bytes: u64) -> u8 {
+    match bytes {
+        1 => U8,
+        2 => U16,
+        4 => I32,
+        8 => I64,
+        _ => 16 + bytes as u8,
+    }
+}
+
 /// A few lines of `typedef` make a type of any depth, or one with more parts than can be visited.
 pub(crate) struct Steps {
     left: u32,
-    structures_compared: Vec<[u32; 2]>,
+    /// Structures, which count as alike meanwhile, and functions that are.
+    compared: BTreeSet<[u32; 2]>,
     second_type_is_news: bool,
+    tags_count: bool,
 }
 impl Steps {
+    const ALL: u32 = 20_000;
     pub(crate) fn new() -> Steps {
         Steps {
-            left: 20_000,
-            structures_compared: Vec::new(),
+            left: Steps::ALL,
+            compared: BTreeSet::new(),
             second_type_is_news: false,
+            tags_count: true,
         }
     }
     pub(crate) fn take(&mut self) -> bool {
@@ -327,7 +354,7 @@ impl Tu {
         let atomic = self.types.add(Type { ptr: [0; 4], ..t }) << 2 | ty & 3;
         self.make_atomic(atomic);
         if t.size < 0 {
-            self.atomic_but_incomplete.push(atomic);
+            self.variants_of_incomplete.push((atomic, 0));
         }
         Ok(atomic)
     }
@@ -343,17 +370,26 @@ impl Tu {
         }
     }
     #[cold]
-    pub(crate) fn complete_atomic_types(&mut self, record: Ty) {
-        for atomic in core::mem::take(&mut self.atomic_but_incomplete) {
-            let Type { origin, ptr, .. } = *self.t(atomic);
-            if origin == record >> 2 {
-                *self.tm(atomic) = Type {
-                    ptr,
-                    ..*self.t(record)
-                };
-                self.make_atomic(atomic);
-            } else {
-                self.atomic_but_incomplete.push(atomic);
+    pub(crate) fn complete_variants(&mut self, record: Ty) {
+        for (variant, align) in core::mem::take(&mut self.variants_of_incomplete) {
+            let former = *self.t(variant);
+            if former.origin != record >> 2 {
+                self.variants_of_incomplete.push((variant, align));
+                continue;
+            }
+            *self.tm(variant) = Type {
+                ptr: former.ptr,
+                ..*self.t(record)
+            };
+            if former.fl & TF_ATOMIC != 0 {
+                self.make_atomic(variant);
+            }
+            let follows_gcc = self.g.options.target.is_linux();
+            let t = self.tm(variant);
+            if align > t.align * follows_gcc as u32 {
+                self.g.misplaces_vectors |= align < self.t(variant).align;
+                let t = self.tm(variant);
+                (t.align, t.insists_on) = (align, align.trailing_zeros() as u8);
             }
         }
     }
@@ -410,6 +446,19 @@ impl Tu {
     pub(crate) fn compatible(&self, a: Ty, b: Ty) -> bool {
         a == b || self.alike(a, b, &mut Steps::new())
     }
+    /// Where a program asks. Ahead of C23 a tag in another scope is another type.
+    pub(crate) fn compatible_to_the_letter(&self, a: Ty, b: Ty) -> bool {
+        let tags_count = self.g.options.is_c23;
+        let steps = Steps::new();
+        self.alike(
+            a,
+            b,
+            &mut Steps {
+                tags_count,
+                ..steps
+            },
+        )
+    }
     /// Objects of these types.
     pub(crate) fn hold_the_same(&self, a: Ty, b: Ty) -> bool {
         self.compatible(self.without_atomic(a), self.without_atomic(b))
@@ -447,17 +496,27 @@ impl Tu {
             KVECTOR => x.len == y.len && self.alike(x.base, y.base, steps),
             KFLOAT..=KLDOUBLE | KSOFT | KCOMPLEX => x.base == y.base,
             KSTRUCT | KUNION => x.origin == y.origin || self.are_defined_alike(x, y, steps),
+            KFUNC if steps.compared.contains(&[a >> 2, b >> 2]) => true,
             KFUNC => {
-                (x.fl ^ y.fl) & TF_AS_ON_WINDOWS == 0
+                let are_alike = (x.fl ^ y.fl) & TF_AS_ON_WINDOWS == 0
                     && self.alike(x.base & !3, y.base & !3, steps)
                     && match (x.fl & TF_OLD, y.fl & TF_OLD) {
                         (0, 0) => x.fl == y.fl && self.take_alike(x, y, steps),
                         (0, _) => self.goes_with_prototype(y, x, steps),
                         (_, 0) => self.goes_with_prototype(x, y, steps),
                         _ => true,
-                    }
+                    };
+                // Few declarations go on for so long.
+                if are_alike && steps.left < Steps::ALL - 32 {
+                    steps.compared.insert([a >> 2, b >> 2]);
+                }
+                are_alike
             }
-            _ => x.fl & y.fl & TF_ENUM == 0 || x.origin == y.origin || has_same_tag(x, y),
+            _ => {
+                x.fl & y.fl & TF_ENUM == 0
+                    || x.origin == y.origin
+                    || (steps.tags_count && has_same_tag(x, y))
+            }
         }
     }
     fn take_alike(&self, x: &Type, y: &Type, steps: &mut Steps) -> bool {
@@ -505,12 +564,14 @@ impl Tu {
     }
     #[cold]
     fn are_defined_alike(&self, x: &Type, y: &Type, steps: &mut Steps) -> bool {
-        if !has_same_tag(x, y) || x.size < 0 || (x.size, x.align, x.n) != (y.size, y.align, y.n) {
+        if !(steps.tags_count && has_same_tag(x, y))
+            || x.size < 0
+            || (x.size, x.align, x.n) != (y.size, y.align, y.n)
+        {
             return false;
-        } else if steps.structures_compared.contains(&[x.origin, y.origin]) {
+        } else if !steps.compared.insert([x.origin, y.origin]) {
             return true;
         }
-        steps.structures_compared.push([x.origin, y.origin]);
         let [ours, theirs] = [x, y].map(|it| self.members.slice(it.first, it.first + it.n));
         ours.iter().all(|p| {
             let place = |m: &Member| (m.name, m.off, m.bfo, m.bfw, m.is_bf);

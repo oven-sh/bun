@@ -365,8 +365,10 @@ impl Func {
             [(d.a, d.b), (d.b, d.a)]
         };
         let (base, index) = pairs.into_iter().find(is_it)?;
-        let base = self.plus(base, offset);
-        Some(self.intern(Inst::new(ADD, I64, 0, base, index, 0).with(FINAL)))
+        let points = self.pointer_and_distance(&d) == Some((base, index));
+        let (offset, fl) = (self.int(I64, offset), points as u8 * POINTS);
+        let base = self.bin_with(ADD, I64, fl, base, offset);
+        Some(self.intern(Inst::new(ADD, I64, 0, base, index, 0).with(FINAL | fl)))
     }
 }
 
@@ -534,10 +536,11 @@ fn lower_switch(f: &mut Func, b: B) {
     f.block_mut(b).insts.pop();
     let succs = core::mem::take(&mut f.block_mut(b).succs);
     succs.iter().for_each(|&to| f.block_mut(to).preds.clear());
+    let value = f.find(d.a);
     let (known, lacks_default) = (f.known[d.a], f.never_runs(succs[0]));
     let mut it = Switch {
         f,
-        value: d.a,
+        value,
         succs,
         lacks_default,
     };

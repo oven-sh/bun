@@ -1195,8 +1195,11 @@ impl Tu {
         let (mut code, mut waits) = (Err("an operand has to be constant".into()), None);
         if let Some(text) = self.fill_holes(text, nodes) {
             let me = self.turn_into(unit);
+            let before = self.asm.traces();
             code = self.assemble_statement(&text);
+            let leaves_traces = before != self.asm.traces();
             self.turn_into(me);
+            self.f.flags |= leaves_traces as u32 * FN_NO_TIER;
         } else {
             self.f.flags |= FN_NEEDS_CONSTANTS;
             waits = Some((unit, text.to_vec()));
@@ -1248,6 +1251,10 @@ impl Tu {
             statement = self.add_statement(unit, &text, origin, nodes);
         }
         self.node_for_statement(statement, nodes, labels)
+    }
+
+    pub(crate) fn has_holes(&self, statement: u32) -> bool {
+        self.g.link.statements[statement as usize].waits.is_some()
     }
 
     fn register_for_variable(&mut self, name: u32) -> Res<u8> {
@@ -1381,8 +1388,10 @@ impl Tu {
             }
             return;
         }
-        let is_constraint =
-            |it: &[u8]| matches!(it, [b'"', b'i' | b'n' | b's' | b'I'..=b'O', b'"', ..]);
+        let is_constraint = |it: &[u8]| {
+            let letter = |it| matches!(it, b'e' | b'i' | b'n' | b's' | b'I'..=b'O' | b'Z');
+            matches!(*it, [b'"', it, b'"', ..] if letter(it))
+        };
         let mut pairs = tokens.array_windows();
         let mut has_any =
             pairs.any(|&[a, b]| a.k() == STR && b.k() == LP && is_constraint(self.spell(a)));
@@ -1406,11 +1415,27 @@ impl Tu {
                 .any(|it| bun_highway::memmem(unseen, *it).is_some());
         let unseen = &g.files[core::mem::replace(&mut g.files_searched, g.files.len())..];
         let is_in = |dirs: &[Vec<u8>], path: &[u8]| dirs.iter().any(|it| path.starts_with(it));
+        let mentions_any = |mut text: &[u8]| {
+            const START: &[u8] = b"__builtin_";
+            let ends: [&[u8]; 4] = [
+                b"constant_p",
+                b"frame_address",
+                b"return_address",
+                b"unwind_init",
+            ];
+            while let Some(at) = bun_highway::memmem(text, START) {
+                text = &text[at + START.len()..];
+                if ends.iter().any(|it| text.starts_with(it)) {
+                    return true;
+                }
+            }
+            false
+        };
         g.may_need_constants = g.may_need_constants
             || unseen.iter().any(|it| {
                 (is_in(&g.options.include_dirs, &it.path)
                     || !is_in(&g.options.system_include_dirs, &it.path))
-                    && bun_highway::memmem(it.text(&g.text), b"__builtin_constant_p").is_some()
+                    && mentions_any(it.text(&g.text))
             });
         g.may_need_constants
     }

@@ -78,6 +78,20 @@ test.skipIf(isSupported)("other platforms say how to get the path", async () => 
 });
 
 describe.skipIf(!isSupported).concurrent("import", () => {
+  test("__BUNC__ has the version", async () => {
+    const [major, minor, patch] = Bun.version.split(/[.-]/).map(Number);
+    using dir = tempDir("import-c", {
+      "a.c": `#pragma comment(lib, "b.S")\nextern int b;\n#if __BUNC__ > 1000000\nint f(void) { return b == __BUNC__ ? b : 0; }\n#endif`,
+      "b.S": `.data\n.balign 4\n.globl b, _b\nb: _b: .long __BUNC__\n`,
+      "index.js": `console.log(require("./a.c").f());`,
+    });
+    const expected = { stdout: String(major * 1_000_000 + minor * 1000 + patch), stderr: "", exitCode: 0 };
+    expect(await spawn([bunExe(), "index.js"], String(dir))).toMatchObject(expected);
+    const built = await spawn([bunExe(), "build", "--target=bun", "index.js", "--outdir=out"], String(dir));
+    expect(built).toMatchObject({ stderr: "", exitCode: 0 });
+    expect(await spawn([bunExe(), "out/index.js"], String(dir))).toMatchObject(expected);
+  });
+
   test("what assembly defines and C declares", async () => {
     const define = (name: string, value: number) =>
       `.globl ${name}\n${name}: ${isArm64 ? `mov w0, #${value}` : `movl $${value}, %eax`}\nret\n`;
@@ -1267,7 +1281,16 @@ describe.skipIf(!isSupported).concurrent("errors", () => {
     ["deep expression", `int x = ${Buffer.alloc(200_000, "(")}1;`, "nesting is too deep"],
     ["deep blocks", `void f(void) ${Buffer.alloc(200_000, "{")}`, "nesting is too deep"],
     ["deep declarator", `int ${Buffer.alloc(200_000, "(")}x;`, "nesting is too deep"],
-    ["long sum", `int f(int x) { return x${Buffer.alloc(100_000, "+x")}; }`, "nested too deeply"],
+    [
+      "long chain",
+      `struct n { struct n *n; }; void *f(struct n *p) { return p${Buffer.alloc(300_000, "->n")}; }`,
+      "nested too deeply",
+    ],
+    [
+      "unclosed behind __COUNTER__",
+      "#define C(a, b) a##b\nint a = C(__COUN, TER__); inline int f(void) { {",
+      "unexpected end",
+    ],
     ["alias of itself", 'void a(void) __attribute__((alias("a"))); int main(void) { a(); }', "alias of itself"],
     ["unterminated attribute", "int x __attribute__((", "identifier expected"],
     ["unterminated __label__", "void f(void) { __label__ a,", "identifier expected"],
@@ -2041,6 +2064,12 @@ describe.skipIf(!isSupported).concurrent("bun file.c", () => {
     expect(await run({ "main.c": source }, "main.c")).toMatchObject({ stderr: "", exitCode: 3 });
   });
 
+  test("many zeros in a line", async () => {
+    const zeros = Buffer.alloc(400_000, "\0a");
+    const source = `/* ${zeros} */ char s[] = "${zeros}"; int main(void) { return sizeof s != 400001 || s[399998] || !s[399999]; }`;
+    expect(await run({ "main.c": source }, "main.c")).toMatchObject({ stderr: "", exitCode: 0 });
+  });
+
   test("tokens may lie far apart", async () => {
     const far = (fill: string) => Buffer.alloc(70_000, fill);
     const source = `#include <stdio.h>
@@ -2059,7 +2088,7 @@ describe.skipIf(!isSupported).concurrent("bun file.c", () => {
         printf("%d %d %d %d %d %d", string(), name(), number(), spaces(), comments(), lines());
       }`;
     expect(await run({ "main.c": source }, "main.c")).toMatchObject({
-      stdout: "70000 1 2 3 4 -1",
+      stdout: "70000 1 2 3 4 " + (isLinux ? 0 : -1),
       stderr: "",
       exitCode: 0,
     });
@@ -2396,6 +2425,63 @@ describe.skipIf(!isSupported).concurrent("programs", () => {
   test.each(names)("%s, in an executable", name =>
     check(name, undefined, fixtures, { PROGRAM: name.replace(/\.c$/, ".js") }),
   );
+});
+
+// "//// where it applies: title", "//// the lines that it prints, with | between them", and the program.
+describe.skipIf(!isSupported).concurrent("small programs", () => {
+  const applies = {
+    all: true,
+    posix: !isWindows,
+    linux: isLinux,
+    glibc: isLinux && !isMusl,
+    macos: isMacOS,
+    windows: isWindows,
+    x64: !isArm64,
+    arm64: isArm64,
+    small: true,
+  };
+  const text = readFileSync(join(import.meta.dir, "small-programs.txt"), "utf8").replaceAll("\r", "");
+  const all = [...text.matchAll(/^\/{4} ([\w ]+): (.*)\n\/{4} ?(.*)\n((?:(?!\/{4} ).*\n)*)/gm)]
+    .map(([, where, title, prints, source]) => ({ where: where.split(" "), title, prints, source }))
+    .filter(it => it.where.every(name => applies[name]));
+  const withControls = (source: string) =>
+    source.replace(/[\u2400-\u241f]/g, it => String.fromCharCode(it.charCodeAt(0) - 0x2400));
+  const groups = Array.from({ length: Math.ceil(all.length / 24) }, (_, i) => all.slice(i * 24, i * 24 + 24));
+
+  async function check(programs: typeof all, { padding = "", env = {}, isBundled = false } = {}) {
+    using dir = tempDir("small-c", {
+      ...Object.fromEntries(programs.map((it, i) => [i + ".c", withControls(it.source) + padding])),
+      "next.c": `#include <stdio.h>\nvoid next(void) { puts("\\n////"); fflush(stdout); }
+        char **argv(void) { static char *all[] = { "main", 0 }; return all; }`,
+      "index.js": `const { next, argv } = require("./next.c");
+        ${programs.map((_, i) => `require("./${i}.c").main(1, argv()); next();`).join("\n")}`,
+    });
+    if (isBundled) {
+      const built = await spawn([bunExe(), "build", "--target=bun", "index.js", "--outdir=out"], String(dir));
+      expect(built).toMatchObject({ stderr: "", exitCode: 0 });
+    }
+    const { stdout, stderr, exitCode } = await spawn(
+      [bunExe(), isBundled ? "out/index.js" : "index.js"],
+      String(dir),
+      env,
+    );
+    const printed = stdout.split("////").map(it => it.trim().replaceAll("\n", "|"));
+    expect(programs.map((it, i) => `${it.title}: ${printed[i]}`)).toEqual(
+      programs.map(it => `${it.title}: ${it.prints.trim()}`),
+    );
+    expect(stderr).toBe("");
+    expect(exitCode).toBe(0);
+  }
+  describe.each(groups.map(it => [it[0].title, it] as const))('from "%s" on', (_, group) => {
+    test("as they are", () => check(group));
+    test("function by function", () =>
+      check(
+        group.filter(it => !it.where.includes("small")),
+        { padding: Buffer.alloc(1 << 20, "\n").toString() },
+      ));
+    test.each(["1", "20"])("optimized after %s", n => check(group, { env: { BUN_DEBUG_C_OPTIMIZE_AFTER: n } }));
+    test("bundled", () => check(group, { isBundled: true }));
+  });
 });
 
 const ofGcc =

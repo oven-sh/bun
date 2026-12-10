@@ -86,11 +86,15 @@ Functions that ask for it (`optnone`, `optimize("O0")` and the like), have `__tr
 - `musttail` with `ms_abi`, `__try`, and arguments that are passed by reference, very large or aligned to more than 16 bytes.
 - Literals of blocks, and the intrinsics of AMX, SVE and SME.
 - On Linux, shared libraries do not see what the program defines: the C library keeps to its own `malloc`, `optind` and `argp_program_version`.
+- `_Complex __int128`, `__builtin_apply`, `restrict` as a part of types, and `preserve_most` and its like for functions that other compilers' code calls.
+- More than 718 MB of variables that are zero at first.
+- `-mstackrealign` and `-fstack-clash-protection`, which are ignored. `-ffast-math` does nothing but define its macros.
+- In a file that is compiled function by function: `__COUNTER__` that is made with `##`.
 - FreeBSD and Android.
 - More than one file and flags (`flags.rs`) but for `cc()`.
 - In assembly: SVE and SME, `__asm { }`, addresses in 32 bits, and `.cfi_*`, which is ignored.
 - In object files and assembly: thread-local variables, indirect functions, and exceptions on macOS.
-- In the optimizer: `restrict`, and unrolling of loops with many turns.
+- In the optimizer: `restrict`, unrolling of loops with many turns, and `asm` that jumps to labels, aligns, or names a symbol in its text.
 - Rounding modes and exceptions for what the processor cannot compute, like `_Float128`.
 - Debug information, and unwind information but on Windows.
 

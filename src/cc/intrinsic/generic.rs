@@ -156,17 +156,33 @@ impl Tu {
             b";",
         ]
         .concat();
-        let body = self.body_with(&text);
+        let types: [(&[u8], Ty); 2] = [(b"T", plain), (b"U", unsigned)];
+        let values = Vec::from_iter(NAMES.chunks(1).zip(args));
+        let e = self.evaluate(&text, &types, &values);
+        e.or_else(|_| match word_is_given {
+            true => self.err("bad operands"),
+            false => self.err(&complaint()),
+        })
+    }
+
+    /// An expression with a `;` behind it.
+    pub(crate) fn evaluate(
+        &mut self,
+        text: &[u8],
+        types: &[(&[u8], Ty)],
+        values: &[(&[u8], Ex)],
+    ) -> Res<Ex> {
+        let body = self.body_with(text);
         let (depth, syms) = (self.depth, self.syms.n());
         let mut outer = self.begin_late(&body)?;
         (self.depth, self.f.at_statement) = (depth, false);
-        for (name, ty) in [(b"T", plain), (b"U", unsigned)] {
+        for &(name, ty) in types {
             let name = self.intern_str(name);
             self.declare(name, SY_TYPEDEF, ty, 0);
         }
-        for (e, name) in args.iter().zip(NAMES.chunks(1)) {
+        for &(name, e) in values {
             let name = self.intern_str(name);
-            self.declare_value(name, *e);
+            self.declare_value(name, e);
         }
         self.builtins_being_read += 1;
         let e = self.next().and_then(|()| self.expr());
@@ -175,14 +191,15 @@ impl Tu {
         self.pop_syms(syms);
         outer.keep_state_of_function(&self.f);
         self.end_late(outer);
-        e.or_else(|_| match word_is_given {
-            true => self.err("bad operands"),
-            false => self.err(&complaint()),
-        })
+        e
     }
 
     pub(crate) fn declare_value(&mut self, name: u32, e: Ex) {
         let s = self.declare(name, SY_VALUE, e.ty, e.n);
+        if e.k == E_RV && self.nd(e.n).op == LADDR {
+            let v = self.nd(e.n).a;
+            self.ir.vars[v].addrs += 1;
+        }
         let fl = if e.k == E_MEM { e.fl & !X_BITFIELD } else { 0 };
         self.syms[s].val = (fl as i64) << 40 | (e.k as i64) << 32 | e.aux as i64;
     }

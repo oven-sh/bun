@@ -1,7 +1,21 @@
 Builtin functions for arguments of any type, in the format of x64.txt. src/cc/intrinsic/generic.rs says what the letters mean.
 
 v. a
- annotation arithmetic_fence assoc_barrier launder preserve_access_index speculation_safe_value
+ annotation arithmetic_fence assoc_barrier launder preserve_access_index
+v. ({__asm__ volatile("@":::"memory");a;})
+ speculation_safe_value:lfence Aspeculation_safe_value:isb\ndsb`sy
+v (U)a+(1ULL<<53)>>54?a&-2048|(a&2047)+2047&2048:a
+ __bun_cc_with_53_bits
+vvv (_Float16)((double)(_Float16)a*(_Float16)b+(_Float16)c)
+ fmaf16
+vv ({_Float16 x=a,y=b;short s=__builtin_bit_cast(short,x);x!=x||y!=y?x+y:x==y?y:__builtin_bit_cast(_Float16,(short)(x?s+((x<y)==(x>0)?1:-1):y>0?1:-32767));})
+ nextafterf16
+v __builtin_isnan((@)a)
+ isnanf:float isnanl:long`double
+v __builtin_isinf((@)a)
+ isinff:float isinfl:long`double
+v __builtin_isfinite((@)a)
+ finite:double finitef:float finitel:long`double
 v (long)a
  unpredictable
 u (void)0
@@ -121,8 +135,10 @@ v a==0
  iszero
 v a!=0&&__builtin_isfinite(a)&&!__builtin_isnormal(a)
  issubnormal
-v __builtin_isnan(a)&&!(__builtin_bit_cast(U,a)>>@&1)
- HFissignaling:9 HFJissignaling:6 WFissignaling:22 XFissignaling:51 OFissignaling:62 AOFissignaling:111 KOFissignaling:111
+v (U)(__builtin_bit_cast(U,a)<<1)>(U)(__builtin_bit_cast(U,(T)__builtin_inf())<<1)&&!(__builtin_bit_cast(U,a)>>@&1)
+ HFissignaling:9 HFJissignaling:6 WFissignaling:22 XFissignaling:51 AOFissignaling:111 KOFissignaling:111
+v __builtin_bit_cast(U,a)<<49>(U)0xffff<<112&&!(__builtin_bit_cast(U,a)>>62&1)
+ OFissignaling
 v __bun_cc_double_for(__builtin_bit_cast(U,a))
  __bun_cc_double_like
 v __builtin_bit_cast(double,(unsigned long long)(a>>127)<<63|(~a<<1>>113?a<<1>>113?1023ull:0:2047ull)<<52|(unsigned long long)(a<<16!=0)<<51)
@@ -165,8 +181,6 @@ vv (float)__builtin_@((float)a,b)
  Nfrexpf:frexp Nldexpf:ldexp
 vv (float)__builtin_hypot((float)a,(float)b)
  Nhypotf
-v __builtin_bit_cast(@)
- nansf16:_Float16,(short)0x7d00 nansf16b:__bf16,(short)0x7fa0
 
 v ({T x=a;for(int i=0;i<sizeof x/sizeof x[0];i++)x[i]=__builtin_@(x[i]);x;})
  VVelementwise_abs VVelementwise_acos VVelementwise_asin VVelementwise_atan VVelementwise_bitreverse VVelementwise_canonicalize VVelementwise_ceil VVelementwise_clzg
@@ -256,6 +270,8 @@ pcc. ({unsigned long long l,h;int w;__asm__ volatile("1:ldaxp %0,%1,%3\ncmp %0,%
 pcc. (_Bool)(__sync_val_compare_and_swap(a,b,c)==b)
  Q__sync_bool_compare_and_swap
 pv __sync_val_compare_and_swap(a,0,0)
+ AQ__atomic_load_n
+pv __builtin_cpu_supports("avx")?({long long __attribute__((vector_size(16))) v;__asm__ volatile("movdqa %1,%0":"=x"(v):"m"(*(U*)a):"memory");__builtin_bit_cast(T,v);}):__sync_val_compare_and_swap(a,0,0)
  Q__atomic_load_n
 pv ({long long __attribute__((vector_size(16))) v;__asm__ volatile("vmovdqa %1,%0":"=x"(v):"m"(*(U*)a):"memory");__builtin_bit_cast(T,v);})
  EQ__atomic_load_n
@@ -293,13 +309,13 @@ pvvv (void)(*(U*)c=__atomic_exchange_n((U*)a,*(U*)b,d))
  __atomic_exchange __bun_cc_aligned_exchange
 pvvvvv __atomic_compare_exchange_n((U*)a,(U*)b,*(U*)c,d,e,f)
  __atomic_compare_exchange __bun_cc_aligned_compare_exchange
-pvv ({__bun_cc_lock(a);*(T*)b=*(T*)a;__bun_cc_unlock(a);})
+pvv __bun_cc_load(sizeof(T),(void*)a,(void*)b,c)
  S__atomic_load __bun_cc_locked_load
-pvv ({__bun_cc_lock(a);*(T*)a=*(T*)b;__bun_cc_unlock(a);})
+pvv __bun_cc_store(sizeof(T),(void*)a,(void*)b,c)
  S__atomic_store __bun_cc_locked_store
-pvvv ({T v=*(T*)b;__bun_cc_lock(a);*(T*)c=*(T*)a;*(T*)a=v;__bun_cc_unlock(a);})
+pvvv __bun_cc_exchange(sizeof(T),(void*)a,(void*)b,(void*)c,d)
  S__atomic_exchange __bun_cc_locked_exchange
-pvvvvv ({__bun_cc_lock(a);_Bool r=!__builtin_memcmp(a,b,sizeof(T));__builtin_memcpy(r?(void*)a:b,r?(void*)c:a,sizeof(T));__bun_cc_unlock(a);r;})
+pvvvvv __bun_cc_compare_exchange(sizeof(T),(void*)a,(void*)b,(void*)c,e,f)
  S__atomic_compare_exchange __bun_cc_locked_compare_exchange
 pvv (void)(*(T*)b=__atomic_load_n(a,c))
  G__atomic_load

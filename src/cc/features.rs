@@ -7,6 +7,7 @@ use crate::program::Options;
 use crate::target::{Arch, System, Target};
 use crate::types::T_INT;
 use crate::*;
+use std::collections::BTreeMap;
 use std::sync::OnceLock;
 
 pub(crate) type Features = u128;
@@ -38,6 +39,14 @@ pub(crate) const STRICT: Features = 1 << 124;
 pub(crate) const KEEPS_FRAME: Features = 1 << 123;
 /// Those who call it by its name keep their frames.
 pub(crate) const HAS_TO_RETURN: Features = 1 << 122;
+const LEAVES_VECTORS_ALONE: Features = 1 << 121;
+pub(crate) const SHORT_ENUMS: Features = 1 << 120;
+/// If a signed number overflows.
+pub(crate) const TRAPS: Features = 1 << 119;
+pub(crate) const FRAME_POINTER: Features = 1 << 118;
+pub(crate) const NO_RED_ZONE: Features = 1 << 117;
+const OF_PROCESSOR: Features = NO_RED_ZONE - 1;
+const _: () = assert!(1 << OF_X64.len() <= NO_RED_ZONE && 1 << OF_ARM64.len() <= NO_RED_ZONE);
 pub(crate) const DOTPROD: Features = bit_of(OF_ARM64, "dotprod");
 pub(crate) const LSE: Features = bit_of(OF_ARM64, "lse");
 
@@ -92,6 +101,7 @@ const OF_X64: &[&str] = &[
     "lzcnt",
     "movbe",
     "pclmul",
+    "pku",
     "popcnt",
     "prfchw",
     "rdpid",
@@ -115,6 +125,9 @@ const OF_X64: &[&str] = &[
 ];
 const PROCESSORS_OF_X64: &[&str] = &[
     "sse4 sse4.2",
+    "cmpxchg16b cx16",
+    "lahf_lm sahf",
+    "osxsave xsave",
     "core2 ssse3 cx16 sahf",
     "x86-64-v2 sse4.2 cx16 sahf",
     "x86-64-v3 x86-64-v2 avx2 bmi bmi2 f16c fma lzcnt movbe",
@@ -130,18 +143,18 @@ const PROCESSORS_OF_X64: &[&str] = &[
     "core-avx2 haswell",
     "broadwell haswell adx prfchw rdseed",
     "skylake broadwell aes clflushopt xsavec xsaves",
-    "alderlake skylake avxvnni clwb gfni rdpid sha vaes vpclmulqdq",
-    "skylake-avx512 skylake x86-64-v4 clwb",
+    "alderlake skylake avxvnni clwb gfni pku rdpid sha vaes vpclmulqdq",
+    "skylake-avx512 skylake x86-64-v4 clwb pku",
     "skx skylake-avx512",
     "cascadelake skylake-avx512 avx512vnni",
-    "cannonlake skylake x86-64-v4 avx512ifma avx512vbmi sha",
+    "cannonlake skylake x86-64-v4 avx512ifma avx512vbmi pku sha",
     "icelake-client cannonlake avx512bitalg avx512vbmi2 avx512vnni avx512vpopcntdq gfni rdpid vaes vpclmulqdq",
     "icelake-server icelake-client clwb",
     "tigerlake icelake-server avx512vp2intersect",
     "sapphirerapids icelake-server avx512bf16 avx512fp16 avxvnni",
     "znver1 skylake sha sse4a",
     "znver2 znver1 clwb rdpid",
-    "znver3 znver2 vaes vpclmulqdq",
+    "znver3 znver2 pku vaes vpclmulqdq",
     "znver4 znver3 icelake-server avx512bf16",
     "znver5 znver4 avx512vp2intersect avxvnni",
 ];
@@ -210,7 +223,7 @@ fn named(name: &[u8], arch: Arch) -> Features {
 }
 
 /// `list` is something like `arch=haswell,no-bmi` or `armv8-a+crc`.
-pub(crate) fn changed_by(list: &[u8], mut features: Features, arch: Arch) -> Features {
+fn changed_by(list: &[u8], mut features: Features, arch: Arch, is_in_text: bool) -> Features {
     let mut is_tuning = false;
     for word in words(list) {
         let without = (word.strip_prefix(b"no-")).or_else(|| word.strip_prefix(b"no"));
@@ -220,12 +233,18 @@ pub(crate) fn changed_by(list: &[u8], mut features: Features, arch: Arch) -> Fea
         match (word.strip_prefix(b"-f")).unwrap_or(word) {
             b"O0" | b"-O0" | b"0" => features |= UNOPTIMIZED,
             [b'O', ..] | [b'-', b'O', ..] => features &= !UNOPTIMIZED,
-            b"wrapv" | b"no-strict-overflow" => features |= WRAPS,
+            b"wrapv" | b"no-strict-overflow" => features = features & !TRAPS | WRAPS,
+            b"trapv" => features = features & !WRAPS | TRAPS,
+            b"no-trapv" => features &= !TRAPS,
             b"rounding-math" | b"trapping-math" | b"signaling-nans" => features |= STRICT,
             b"noipa" => features |= OPAQUE,
             b"no-optimize-sibling-calls" => features |= KEEPS_FRAME,
             b"optimize-sibling-calls" => features &= !KEEPS_FRAME,
             b"not_tail_called" => features |= HAS_TO_RETURN,
+            b"general-regs-only" => features |= LEAVES_VECTORS_ALONE,
+            b"short-enums" => features |= SHORT_ENUMS,
+            b"no-short-enums" => features &= !SHORT_ENUMS,
+            b"arch" | b"cpu" if is_in_text => features &= !OF_PROCESSOR,
             _ => {}
         }
         let Some(name) = without else {
@@ -291,6 +310,27 @@ pub(crate) fn of_this_machine() -> Features {
     #[cfg(target_arch = "aarch64")]
     let all = detected!(is_aarch64_feature_detected:
         "aes", "bf16", "dotprod", "fcma", "fhm" "fp16fml", "fp16", "frintts", "i8mm", "jsconv" "jscvt", "lse", "rcpc", "rdm", "sha2", "sha3", "sm4");
+    #[cfg(target_arch = "x86_64")]
+    let all = {
+        use std::arch::x86_64::__cpuid_count;
+        let of_leaf_7 = (__cpuid_count(0, 0).eax >= 7).then(|| __cpuid_count(7, 0));
+        let [b, c] = of_leaf_7.map_or([0; 2], |it| [it.ebx, it.ecx]);
+        let extended = __cpuid_count(0x8000_0001, 0).ecx;
+        let with_avx = extended * std::arch::is_x86_feature_detected!("avx") as u32;
+        let more = [
+            (b, 0, "fsgsbase"),
+            (b, 23, "clflushopt"),
+            (b, 24, "clwb"),
+            (c, 4, "pku"),
+            (c, 22, "rdpid"),
+            (extended, 5, "abm"),
+            (extended, 8, "prfchw"),
+            (with_avx, 11, "xop"),
+            (with_avx, 16, "fma4"),
+        ];
+        let more = more.map(|(register, bit, name)| (register >> bit & 1 != 0, name));
+        all.into_iter().chain(more)
+    };
     (all.into_iter().filter(|it| it.0)).fold(of_target(Target::HOST), |all, it| {
         all | named(it.1.as_bytes(), Target::HOST.arch)
     })
@@ -309,7 +349,8 @@ impl Options {
     /// What follows `-m`.
     pub(crate) fn take_flag_for_machine(&mut self, flag: &[u8]) {
         if !matches!(flag, b"arch=native" | b"cpu=native") {
-            self.features = changed_by(flag, self.features, self.target.arch);
+            let features = changed_by(flag, self.features, self.target.arch, false);
+            self.features = features & !LEAVES_VECTORS_ALONE;
         } else if self.target == Target::HOST {
             self.features |= of_this_machine();
         }
@@ -329,7 +370,11 @@ pub(crate) struct State {
     pub(crate) now: Features,
     pushed: Vec<Features>,
     has_become_strict: bool,
-    of_functions: Vec<(u32, Features)>,
+    /// How many there are behind a pragma, by where it ends and how many there are ahead of it.
+    macros_added: BTreeMap<(usize, u32), u32>,
+    of_functions: BTreeMap<u32, Features>,
+    /// By an attribute, which a pragma does not give back.
+    taken_away: BTreeMap<u32, Features>,
 }
 
 impl State {
@@ -356,14 +401,28 @@ impl Tu {
         } else {
             b""
         };
-        let features = changed_by(list, self.features_for(sym), self.g.options.target.arch);
-        (self.features.of_functions).push((sym, features | self.features.now));
+        let (it, arch) = (&self.features, self.g.options.target.arch);
+        let taken_away = it.taken_away.get(&sym).copied().unwrap_or(0);
+        let so_far = it.now & !taken_away | it.of_functions.get(&sym).copied().unwrap_or(0);
+        let features = changed_by(list, so_far, arch, true);
+        let forbidden = !changed_by(list, Features::MAX, arch, true);
+        if forbidden != 0 {
+            self.features.taken_away.insert(sym, taken_away | forbidden);
+        }
+        self.features.of_functions.insert(sym, features);
+        if features & LEAVES_VECTORS_ALONE != 0 {
+            let g = self.gsym_of(sym);
+            self.g.link.syms[g].called = crate::link::Called::KeepingMore;
+        }
     }
 
     pub(crate) fn pass_features_on(&mut self, from: u32, to: u32, more: Features) {
         let features = self.features_for(from) | more;
         if features != self.g.options.features {
-            self.features.of_functions.push((to, features));
+            self.features.of_functions.insert(to, features);
+        }
+        if let Some(&taken_away) = self.features.taken_away.get(&from) {
+            self.features.taken_away.insert(to, taken_away);
         }
     }
 
@@ -378,7 +437,7 @@ impl Tu {
         read(self)?;
         if self.features.has_become_strict {
             let features = self.features_for(sym) | STRICT;
-            self.features.of_functions.push((sym, features));
+            self.features.of_functions.insert(sym, features);
         }
         self.features.now = self.features.now & !STRICT | before;
         Ok(())
@@ -396,6 +455,7 @@ impl Tu {
             let is_common = matches!(
                 name,
                 b"cmov"
+                    | b"cmpxchg8b"
                     | b"cx8"
                     | b"fxsave"
                     | b"lm"
@@ -423,13 +483,14 @@ impl Tu {
     }
 
     pub(crate) fn features_for(&self, sym: u32) -> Features {
-        let known = self.features.of_functions.iter().rfind(|it| it.0 == sym);
-        known.map_or(self.g.options.features, |it| it.1)
+        let known = self.features.of_functions.get(&sym).copied();
+        known.unwrap_or(self.g.options.features)
     }
 
     fn change_features(&mut self, to: Features, changes_macros: bool) {
         let (from, arch) = (self.features.now, self.g.options.target.arch);
         self.features.now = to;
+        let before = self.macros.n() - 1;
         for (changed, kind) in [(to & !from, M_OBJ), (from & !to, M_UNDEF)] {
             for name in macros_for(changed, arch).filter(|_| changes_macros) {
                 let definition = self.g.text.add(&[&name, b" 1\n"]);
@@ -437,6 +498,7 @@ impl Tu {
                 self.add_macro(name, kind, value as u32);
             }
         }
+        (self.features.macros_added).insert((self.p, before), self.macros.n() - 1);
     }
 
     /// Behind `#pragma GCC` or `#pragma clang`, or what has been read of the rest.
@@ -461,6 +523,8 @@ impl Tu {
             || names == b"fp exceptions maytrap ";
         self.f.flags |= makes_strict as u32 * crate::ir::FN_STRICT;
         if self.mac_limit != u32::MAX {
+            let behind = self.features.macros_added.get(&(self.p, self.mac_limit));
+            self.mac_limit = behind.copied().unwrap_or(self.mac_limit);
             return;
         }
         if names == b"push_options " || names.starts_with(b"attribute push ") {
@@ -483,7 +547,7 @@ impl Tu {
         } else if words(&names).any(|it| it == b"disable_tail_calls") {
             self.features.now |= KEEPS_FRAME;
         } else if words(&names).any(|it| matches!(it, b"target" | b"__target__" | b"optimize")) {
-            self.change_features(changed_by(&list, now, arch), is_of_gcc);
+            self.change_features(changed_by(&list, now, arch, true), is_of_gcc);
         }
     }
 }

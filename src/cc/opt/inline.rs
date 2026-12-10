@@ -144,6 +144,9 @@ impl Func {
             let (Home::Incoming(start), Some(new)) = (slot.home, it.copy_of_slot(number)) else {
                 continue;
             };
+            if slot.align > 16 {
+                return None;
+            }
             for &[value, place, size] in arguments.iter().filter(|it| is_on_stack(it[1])) {
                 let (offset, value) = ((place & A_OFFSET).wrapping_sub(start), it.to.find(value));
                 if offset >= slot.size {
@@ -200,6 +203,7 @@ impl Func {
             };
             self.replace(result, value);
         }
+        self.keeps_off_floats |= callee.keeps_off_floats;
         self.flags |= callee.flags
             & (FN_256 | FN_512 | FN_STRICT | FN_FLOATS | FN_ASKS_WHAT_IS_KNOWN)
             | callee.flags & (FN_LOOPS | FN_ASM | FN_MAY_NOT_END | FN_FRAME | FN_KEEPS_FRAME);

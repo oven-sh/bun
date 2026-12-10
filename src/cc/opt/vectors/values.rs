@@ -497,6 +497,9 @@ impl Stage<'_, '_> {
     }
     /// They have enough digits for the quotient not to be rounded up to the next integer.
     fn by_way_of_floats(&mut self, d: &Inst) -> Option<V> {
+        if self.m.f.keeps_off_floats {
+            return no();
+        }
         let (x, y, is_signed) = (
             self.range_of(d.a),
             self.range_of(d.b),
@@ -803,7 +806,12 @@ impl Stage<'_, '_> {
                 .all(|&it| f.ty(it) <= I64 && f.known[it].is_truth());
         match d.op {
             _ if !self.plan.varies(f, c) => {
-                let all = f.un(NEG, d.ty, 0, c);
+                let all = if f.known[c].is_truth() {
+                    f.un(NEG, d.ty, 0, c)
+                } else {
+                    let (zero, all) = (f.int(d.ty, 0), f.int(d.ty, -1));
+                    f.select(c, all, zero)
+                };
                 self.m.charge(all, 3);
                 let f = &mut *self.m.f;
                 let all = if size == 8 { f.widened(SEXT, all) } else { all };

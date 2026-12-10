@@ -55,8 +55,11 @@ pub(super) struct Objects<'a> {
     roots: Vec<V>,
     /// By root: how others have got hold of the address.
     escapes: Vec<u8>,
+    /// Of a variable that shares the stack with others.
+    has_lost_track: bool,
 }
 
+const MOST_LEVELS: u32 = 16;
 const IS_RETURNED: u8 = 1;
 const GETS_AROUND: u8 = 2;
 /// To a function that is trusted not to keep it. That does not count.
@@ -87,6 +90,9 @@ impl Func {
         let d = self.at(root);
         matches!(d.op, SLOT | ALLOCA) || (d.op == CALL && d.fl & FRESH != 0)
     }
+    fn is_named(&self, root: V) -> bool {
+        self.is_local(root) || self.at(root).op == GADDR
+    }
     /// The number among those that come in general registers, and the value.
     pub(super) fn general_arguments(&self, call: V) -> impl Iterator<Item = (u32, V)> {
         let all = self.arguments(call).iter();
@@ -101,6 +107,7 @@ impl<'a> Objects<'a> {
             world,
             roots: Vec::new(),
             escapes: Vec::new(),
+            has_lost_track: true,
         }
     }
     /// Uses have been counted.
@@ -110,6 +117,7 @@ impl<'a> Objects<'a> {
             world,
             roots: (0..count).collect(),
             escapes: vec![(f.flags & FN_TWICE != 0) as u8 * GETS_AROUND; count as usize],
+            has_lost_track: false,
         };
         let is_derived = |&v: &V| {
             let d = f.at(v);
@@ -122,7 +130,7 @@ impl<'a> Objects<'a> {
         let mut has_changed = true;
         while core::mem::take(&mut has_changed) {
             for &v in &derived {
-                let (old, new) = (it.roots[v as usize], it.find_root(f, v));
+                let (old, new) = (it.roots[v as usize], it.find_root(f, v, MOST_LEVELS));
                 if old != new && old != v {
                     it.roots[v as usize] = if old != 0 && f.at(v).op == PHI {
                         v
@@ -144,13 +152,16 @@ impl<'a> Objects<'a> {
                 .chain(&block.insts)
                 .for_each(|&v| it.note_escapes(f, v));
         }
+        let shares = |v: V| f.at(v).op == SLOT && f.slots[f.at(v).a as usize].scope != 0;
+        it.has_lost_track = (1..count).any(|v| it.escapes(v) && shares(v));
         it
     }
     /// Zero if it points to nothing, as far as is known.
-    fn find_root(&self, f: &Func, v: V) -> V {
+    fn find_root(&self, f: &Func, v: V, depth: u32) -> V {
         let d = f.at(v);
         let common = |all: &mut dyn Iterator<Item = V>| {
-            let mut roots = all.map(|it| self.root(f, it)).filter(|&it| it != 0);
+            let roots = all.map(|it| self.root_within(f, it, depth / 2));
+            let mut roots = roots.filter(|&it| it != 0);
             let first = roots.next().unwrap_or(0);
             if roots.all(|it| it == first) {
                 first
@@ -167,30 +178,43 @@ impl<'a> Objects<'a> {
                 .next()
                 .map_or(v, |it| self.root(f, it.1)),
             _ => match f.pointer_and_distance(d) {
-                Some((pointer, distance)) if !self.leads_elsewhere(f, distance) => {
-                    self.root(f, pointer)
+                Some((pointer, distance)) if !self.leads_elsewhere(f, distance, depth / 4) => {
+                    self.root_within(f, pointer, depth - 1)
                 }
                 _ => v,
             },
         }
     }
     /// C does not allow it, but that is how pointers follow what has moved.
-    fn leads_elsewhere(&self, f: &Func, distance: V) -> bool {
+    fn leads_elsewhere(&self, f: &Func, distance: V, depth: u32) -> bool {
         let d = f.at(distance);
-        d.op == SUB
-            && self.root(f, d.a) != self.root(f, d.b)
-            && (self.leads_to_object(f, d.a) || self.leads_to_object(f, d.b))
+        if d.op != SUB {
+            return false;
+        }
+        let roots = [d.a, d.b].map(|it| self.root_within(f, it, depth));
+        let may_be_object = |&it: &V| f.is_named(it) || !self.has_been_seen(f, it);
+        roots[0] != roots[1] && roots.iter().any(may_be_object)
     }
     pub(super) fn leads_to_object(&self, f: &Func, v: V) -> bool {
-        let root = self.root(f, v);
-        f.is_local(root) || f.at(root).op == GADDR
+        f.is_named(self.root(f, v))
     }
     pub(super) fn root(&self, f: &Func, v: V) -> V {
+        self.root_within(f, v, MOST_LEVELS)
+    }
+    fn root_within(&self, f: &Func, v: V, depth: u32) -> V {
         match self.roots.get(v as usize) {
             Some(&known) if known != NONE => known,
-            _ if f.at(v).floats() => self.find_root(f, v),
+            _ if f.at(v).floats() && depth != 0 => self.find_root(f, v, depth),
             _ => v,
         }
+    }
+    /// What it is made of counts as having got around.
+    fn has_been_seen(&self, f: &Func, v: V) -> bool {
+        !f.at(v).floats() || ((v as usize) < self.escapes.len() && f.uses[v] != 0)
+    }
+    /// Without telling which.
+    pub(super) fn may_be_variable_of_block(&self, f: &Func, root: V) -> bool {
+        self.has_lost_track && !f.is_named(root) && f.at(root).op != PARAM
     }
     /// It has been made since.
     pub(super) fn note_stand_in(&mut self, f: &Func, new: V, old: V) {
@@ -258,7 +282,7 @@ impl<'a> Objects<'a> {
     }
     /// Only addresses that have been computed from the root lead there.
     pub(super) fn is_hidden(&self, f: &Func, root: V) -> bool {
-        (f.is_local(root) && !self.escapes(root)) || self.private_bit(f, root) != 0
+        (f.is_local(root) || self.private_bit(f, root) != 0) && !self.escapes(root)
     }
     pub(super) fn private_bit(&self, f: &Func, root: V) -> u64 {
         let d = f.at(root);
@@ -325,15 +349,14 @@ impl<'a> Objects<'a> {
         } else if a == 0 || b == 0 {
             return true;
         }
-        let is_named = |v: V| f.is_local(v) || f.at(v).op == GADDR;
         let is_older = |v: V| f.at(v).op == PARAM;
         // A library may have several names for it.
         let is_imported = |v: V| f.at(v).op == GADDR && f.at(v).x & THROUGH_WORD != 0;
-        (is_named(a) && is_named(b) && !(is_imported(a) && is_imported(b)))
+        (f.is_named(a) && f.is_named(b) && !(is_imported(a) && is_imported(b)))
             || (f.is_local(a) && is_older(b))
             || (f.is_local(b) && is_older(a))
-            || self.is_hidden(f, a)
-            || self.is_hidden(f, b)
+            || (self.is_hidden(f, a) && self.has_been_seen(f, b))
+            || (self.is_hidden(f, b) && self.has_been_seen(f, a))
     }
     pub(super) fn overlap(&self, f: &Func, x: &Place, y: &Place) -> Overlap {
         let are_sized = x.size != ANY_SIZE && y.size != ANY_SIZE;
@@ -414,14 +437,16 @@ impl<'a> Objects<'a> {
             CALL => {
                 let it = self.world.traits_of(d);
                 let may_be_errno = place.size <= 4 || place.size == ANY_SIZE;
-                let is_named = f.is_local(place.root) || f.at(place.root).op == GADDR;
-                (it.fl & SETS_ERRNO != 0 && may_be_errno && !is_named)
+                (it.fl & SETS_ERRNO != 0 && may_be_errno && !f.is_named(place.root))
                     || self.is_reached_by_call(f, v, it.writes, it.writes_private, place)
             }
             FENCE => self.is_shared(f, place),
             ATOMIC | CMPXCHG => self.is_shared(f, place) || self.touches(f, d.a, 16, place),
             INSN => d.x as u32 & P_WRITES != 0 && self.is_reached_by_instruction(f, v, place),
-            SPRESTORE => f.at(place.root).op == ALLOCA,
+            SPRESTORE => match f.at(place.root).op {
+                ALLOCA => true,
+                op => op != PARAM && !f.is_named(place.root),
+            },
             _ => false,
         }
     }

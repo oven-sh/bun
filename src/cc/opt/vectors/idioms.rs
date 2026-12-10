@@ -144,8 +144,10 @@ impl Stage<'_, '_> {
             u64::MAX >> (64 - wanted * 8),
         );
         let gives = |from: i64, to: i64, bound: i64| {
-            let known = f.known_provided(outside, of, Known::between(from, to), 3);
-            from > to || (known.lo == known.hi && (known.lo ^ bound) as u64 & bits == 0)
+            from > to || {
+                let known = f.known_provided(outside, of, Known::between(from, to), 3);
+                known.lo == known.hi && (known.lo ^ bound) as u64 & bits == 0
+            }
         };
         ((test.a == of || base == of)
             && f.ty(of) == d.ty

@@ -1,5 +1,6 @@
 //! Assembly outside of functions, and how it finds what C declares.
 use super::constraint::Set;
+use super::macros::Macro;
 use super::{Assembler, Shared, Within};
 use crate::decl::{A_NAKED, Attr};
 use crate::lex::*;
@@ -23,6 +24,8 @@ pub(crate) struct State {
     undeclared: Vec<(Vec<u8>, u32)>,
 }
 
+pub(crate) struct Defined(Vec<Macro>, Vec<(Vec<u8>, i64)>);
+
 impl State {
     /// Whether it means the same whatever has been read ahead of it, if it means anything.
     pub(super) fn reads_as_it_is(&self, text: &[u8]) -> bool {
@@ -31,12 +34,24 @@ impl State {
             && (it.macros.iter()).all(|it| bun_highway::memmem(text, it.name()).is_none())
     }
 
+    pub(super) fn traces(&self) -> [usize; 2] {
+        [self.shared.macros.len(), self.shared.numbers.len()]
+    }
+
+    pub(crate) fn begin_trial(&mut self) -> Defined {
+        Defined(self.shared.macros.clone(), self.shared.numbers.clone())
+    }
+
+    pub(crate) fn end_trial(&mut self, before: Defined) {
+        Defined(self.shared.macros, self.shared.numbers) = before;
+    }
+
     /// A definition need not repeat it.
     #[inline(always)]
-    pub(crate) fn note_if_naked(&mut self, sym: u32, at: &mut Attr) {
+    pub(crate) fn note_if_naked(&mut self, name: u32, at: &mut Attr) {
         if at.fl & A_NAKED != 0 {
-            self.declared_naked.push(sym);
-        } else if self.declared_naked.contains(&sym) {
+            self.declared_naked.push(name);
+        } else if self.declared_naked.contains(&name) {
             at.fl |= A_NAKED;
         }
     }
@@ -290,15 +305,19 @@ impl Tu {
     }
 
     /// In place of `translation_unit`.
-    pub(crate) fn file_of_assembly(&mut self) -> Res {
+    pub(crate) fn file_of_assembly(&mut self, is_plain: bool) -> Res {
         self.asm.is_file_of_assembly = true;
         let mut it = Assembler::new(self.g.options.target, Within::File);
         let file = &self.g.files[self.main as usize];
         let (mut at, end) = (file.start as usize, (file.start + file.len) as usize);
-        let is_plain = file.path.ends_with(b".s");
         let definition = self.g.text.add(&[b"__ASSEMBLER__ 1\n"]);
         let (name, value) = self.lex_ident(definition as usize);
         self.add_macro(name, M_OBJ, value as u32);
+        for line in self.g.options.ahead_of_assembly.clone() {
+            if let Err(message) = self.feed(&mut it, &line) {
+                return self.err_in_assembly(at as u32, &message);
+            }
+        }
         let mut line = Vec::new();
         loop {
             line.clear();

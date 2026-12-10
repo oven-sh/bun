@@ -208,7 +208,7 @@ impl LongDouble {
     fn is_finite(self) -> bool {
         self.top & 0x7fff != 0x7fff
     }
-    fn is_nan(self) -> bool {
+    pub(crate) fn is_nan(self) -> bool {
         !self.is_finite() && self.mantissa & (self.format.one() - 1) != 0
     }
     fn quiet(self) -> LongDouble {
@@ -262,6 +262,114 @@ impl LongDouble {
             magnitude.wrapping_neg()
         } else {
             magnitude
+        }
+    }
+    pub(crate) fn without_fraction(self) -> LongDouble {
+        let Exact { mantissa, exponent } = self.exact();
+        if exponent >= 0 {
+            return self;
+        }
+        let mantissa = mantissa.unbounded_shr(exponent.unsigned_abs());
+        LongDouble::from_integer(self.format, self.is_negative(), mantissa)
+    }
+    pub(crate) fn floor(self) -> LongDouble {
+        let whole = self.without_fraction();
+        match whole.compare(self) {
+            Some(Ordering::Greater) => whole.sub(LongDouble::from_integer(self.format, false, 1)),
+            _ => whole,
+        }
+    }
+    /// Of a number that has one.
+    pub(crate) fn square_root(self) -> Option<LongDouble> {
+        const BITS: i32 = 120;
+        if self.is_negative() || !self.is_finite() {
+            return None;
+        }
+        let Exact { mantissa, exponent } = self.exact();
+        let zeros = mantissa.leading_zeros().min(126) as i32;
+        let shift = zeros - (exponent - zeros).rem_euclid(2);
+        let (mut digits, mut root, mut rest) = (mantissa << shift, 0u128, 0u128);
+        for _ in 0..BITS {
+            rest = rest << 2 | digits >> 126;
+            digits <<= 2;
+            let trial = root << 2 | 1;
+            let fits = rest >= trial;
+            rest -= fits as u128 * trial;
+            root = root << 1 | fits as u128;
+        }
+        let value = Exact {
+            mantissa: root << 1 | (rest != 0) as u128,
+            exponent: (exponent - shift) / 2 + 64 - BITS - 1,
+        };
+        Some(LongDouble::new(self.format, false, value))
+    }
+    fn scaled(self, by: i32) -> LongDouble {
+        let Exact { mantissa, exponent } = self.exact();
+        let exponent = exponent + by;
+        match self.is_finite() {
+            true => LongDouble::new(
+                self.format,
+                self.is_negative(),
+                Exact { mantissa, exponent },
+            ),
+            false => self,
+        }
+    }
+    fn is_infinite(self) -> bool {
+        !self.is_finite() && !self.is_nan()
+    }
+    /// One if it is infinite, or else zero.
+    fn boxed(self) -> LongDouble {
+        LongDouble::from_integer(self.format, self.is_negative(), self.is_infinite() as u128)
+    }
+    /// Of `a + bi` and `c + di`. What is infinite stays so.
+    pub(crate) fn complex_product(mut v: [LongDouble; 4]) -> [LongDouble; 2] {
+        let plain =
+            |[a, b, c, d]: [LongDouble; 4]| [a.mul(c).sub(b.mul(d)), a.mul(d).add(b.mul(c))];
+        let [a, b, c, d] = v;
+        let overflows = [a.mul(c), b.mul(d), a.mul(d), b.mul(c)].map(LongDouble::is_infinite);
+        let are_infinite = [[a, b], [c, d]].map(|it| it[0].is_infinite() || it[1].is_infinite());
+        if !plain(v).iter().all(|it| it.is_nan())
+            || (overflows, are_infinite) == ([false; 4], [false; 2])
+        {
+            return plain(v);
+        }
+        for (i, it) in v.iter_mut().enumerate() {
+            if are_infinite[i / 2] || it.is_nan() {
+                *it = it.boxed();
+            }
+        }
+        plain(v).map(|it| it.mul(LongDouble::infinity(it.format, false)))
+    }
+    pub(crate) fn complex_quotient([a, b, c, d]: [LongDouble; 4]) -> [LongDouble; 2] {
+        let above =
+            |[a, b, c, d]: [LongDouble; 4]| [a.mul(c).add(b.mul(d)), b.mul(c).sub(a.mul(d))];
+        let order = |x: LongDouble, y: LongDouble| {
+            (x.top & 0x7fff).max(y.top & 0x7fff) as i32 - x.format.bias
+        };
+        let (up, down) = (order(a, b), order(c, d));
+        let near_one = [
+            a.scaled(-up),
+            b.scaled(-up),
+            c.scaled(-down),
+            d.scaled(-down),
+        ];
+        let below = near_one[2]
+            .mul(near_one[2])
+            .add(near_one[3].mul(near_one[3]));
+        let result = above(near_one).map(|it| it.div(below).scaled(up - down));
+        let infinity = LongDouble::infinity(a.format, false);
+        if !result.iter().all(|it| it.is_nan()) {
+            result
+        } else if c.mantissa | d.mantissa == 0 {
+            [a, b].map(|it| it.mul(LongDouble::infinity(a.format, c.is_negative())))
+        } else if (a.is_infinite() || b.is_infinite()) && c.is_finite() && d.is_finite() {
+            above([a.boxed(), b.boxed(), c, d]).map(|it| it.mul(infinity))
+        } else if (c.is_infinite() || d.is_infinite()) && a.is_finite() && b.is_finite() {
+            let zero = LongDouble::from_integer(a.format, false, 0);
+            above([near_one[0], near_one[1], c.boxed(), d.boxed()]).map(|it| it.mul(zero))
+        } else {
+            result
         }
     }
     pub(crate) fn compare(self, other: LongDouble) -> Option<Ordering> {

@@ -1,7 +1,7 @@
-use crate::decl::Section;
+use crate::decl::{MS_STRUCT, Section};
 use crate::lex::*;
 use crate::program::{Diagnostic, Failed, Global, Res, Sink, Source};
-use crate::target::{System, Target};
+use crate::target::{Arch, System, Target};
 use crate::util::*;
 use crate::{MOST_BYTES_OF_TEXT, MOST_TOKENS, Tu};
 
@@ -10,6 +10,8 @@ pub(crate) const M_OBJ: u8 = 1;
 pub(crate) const M_FN: u8 = 2;
 pub(crate) const M_BUILTIN: u8 = 3;
 const RAWARG: u8 = 8;
+/// Of the name of a macro among arguments: it has its place in the file.
+const IN_TEXT: u8 = 64;
 
 #[derive(Copy, Clone)]
 pub(crate) struct Macro {
@@ -57,6 +59,7 @@ struct Arg {
     xstart: u32,
     xend: u32,
     state: u8, // 0: holds no macro, 1: to be expanded, 2: expanded
+    is_left_out: bool,
 }
 pub(crate) struct File {
     pub(crate) path: Vec<u8>,
@@ -105,20 +108,33 @@ specials! {
     S_ONCE "once", S_PACK "pack", S_PUSH "push", S_POP "pop", S_PUSH_MACRO "push_macro", S_POP_MACRO "pop_macro", S_COMMENT "comment", S_DATA_SEG "data_seg", S_CONST_SEG "const_seg", S_GCC "GCC", S_CLANG "clang",
     S_TRY "__try", S_EXCEPT "__except", S_FINALLY "__finally", S_LEAVE "__leave",
     B_FILE "__FILE__", B_LINE "__LINE__", B_COUNTER "__COUNTER__", B_PRAGMA "_Pragma", B_HAS_INCLUDE "__has_include", B_HAS_INCLUDE_NEXT "__has_include_next", B_HAS_EMBED "__has_embed", B_HAS_BUILTIN "__has_builtin",
-    B_HAS_ATTRIBUTE "__has_attribute", B_HAS_FEATURE "__has_feature", B_HAS_EXTENSION "__has_extension", B_HAS_C_ATTRIBUTE "__has_c_attribute", B_BASE_FILE "__BASE_FILE__", B_FILE_NAME "__FILE_NAME__", B_INCLUDE_LEVEL "__INCLUDE_LEVEL__",
+    B_HAS_ATTRIBUTE "__has_attribute", B_HAS_FEATURE "__has_feature", B_HAS_EXTENSION "__has_extension", B_HAS_C_ATTRIBUTE "__has_c_attribute", B_HAS_CPP_ATTRIBUTE "__has_cpp_attribute", B_BASE_FILE "__BASE_FILE__", B_FILE_NAME "__FILE_NAME__", B_INCLUDE_LEVEL "__INCLUDE_LEVEL__", B_IS_IDENTIFIER "__bun_cc_is_identifier", B_BLOCKS "__BLOCKS__",
 }
 
 pub(crate) const OWN_HEADERS: &[u8] = b"<bun>/";
 macro_rules! own { ($($dir:literal: $($name:literal),*;)*) => { static OWN: &[(&[u8], &[u8])] = &[$($(($name.as_bytes(), include_bytes!(concat!($dir, $name)))),*),*]; } }
 own! {
-    "include/": "linux/unwind.h", "macos/AvailabilityInternalLegacy.h", "macos/AvailabilityMacros.h", "arm_acle.h", "arm_neon.h", "complex.h", "cpuid.h", "float.h", "immintrin.h", "iso646.h", "limits.h", "mm_malloc.h", "stdalign.h", "stdarg.h", "stdatomic.h", "stdbit.h", "stdbool.h", "stdckdint.h", "stddef.h", "stdint.h", "stdnoreturn.h", "tgmath.h", "varargs.h",
+    "include/": "linux/unwind.h", "macos/AvailabilityInternalLegacy.h", "macos/AvailabilityMacros.h", "arm_acle.h", "arm_neon.h", "cet.h", "complex.h", "cpuid.h", "float.h", "immintrin.h", "iso646.h", "limits.h", "mm_malloc.h", "stdalign.h", "stdarg.h", "stdatomic.h", "stdbit.h", "stdbool.h", "stdckdint.h", "stddef.h", "stdint.h", "stdnoreturn.h", "tgmath.h", "varargs.h",
         "windows/crtdefs.h", "windows/excpt.h", "windows/intrin.h", "windows/intrin0.h", "windows/setjmp.h", "windows/vadefs.h", "windows/vcruntime.h", "windows/vcruntime_new_debug.h", "windows/vcruntime_startup.h", "windows/vcruntime_string.h";
     "../runtime/napi/": "js_native_api.h", "js_native_api_types.h", "node_api.h", "node_api_types.h";
 }
-fn own_header(name: &[u8]) -> Option<&'static [u8]> {
+fn own_header(name: &[u8], target: Target) -> Option<&'static [u8]> {
+    let is_for_other_processor = match target.arch {
+        Arch::X64 => name.starts_with(b"arm"),
+        Arch::Arm64 => {
+            name.ends_with(b"intrin.h")
+                || matches!(name, b"cet.h" | b"cpuid.h" | b"mm3dnow.h" | b"mm_malloc.h")
+        }
+    };
+    if is_for_other_processor && target.is_linux() {
+        return None;
+    }
     let of_node = name.strip_prefix(b"node/");
     let is_of_node = |it: &&[u8]| it.starts_with(b"node_") || it.starts_with(b"js_");
     let name: &[u8] = match of_node.filter(is_of_node).unwrap_or(name) {
+        b"stdint-gcc.h" => b"#include <stdint.h>\n",
+        b"windows/setjmpex.h" => b"#include <setjmp.h>\n",
+        b"windows/arm64intr.h" => b"#include <intrin0.h>\n",
         name if is_part_of_immintrin(name) || name == b"mm3dnow.h" => b"#include <immintrin.h>\n",
         b"arm_fp16.h" | b"arm_bf16.h" | b"arm64_neon.h" => b"#include <arm_neon.h>\n",
         name => return Some(OWN.iter().find(|header| header.0 == name)?.1),
@@ -133,6 +149,9 @@ fn is_part_of_immintrin(name: &[u8]) -> bool {
             | b"amm"
             | b"bmi"
             | b"bmi2"
+            | b"clflushopt"
+            | b"clwb"
+            | b"clzero"
             | b"emm"
             | b"f16c"
             | b"fma"
@@ -140,6 +159,8 @@ fn is_part_of_immintrin(name: &[u8]) -> bool {
             | b"ia32"
             | b"lzcnt"
             | b"mm"
+            | b"mwait"
+            | b"mwaitx"
             | b"nmm"
             | b"pmm"
             | b"popcnt"
@@ -231,7 +252,7 @@ impl Global {
     pub(crate) fn note_mention(&mut self, of: u8) {
         // `__COUNTER__` counts in the order of the text.
         self.expands_bodies |= of & COUNTER != 0;
-        self.declares_bound |= of & END_OF_SET != 0;
+        self.declares_bound |= of & SET != 0;
         self.has_traps |= of & MASK_OF_TRAPS != 0;
     }
     pub(crate) fn open_source(&mut self, Source { path, contents }: Source<'_>) -> Option<u32> {
@@ -241,8 +262,8 @@ impl Global {
         if let Some(known) = alike.find(|known| known.2 == path) {
             return (known.1 != u32::MAX).then_some(known.1);
         }
-        let own = path.strip_prefix(OWN_HEADERS).map(own_header);
-        let loaded = self.text.add_file(|text| {
+        let own = (path.strip_prefix(OWN_HEADERS)).map(|it| own_header(it, self.options.target));
+        let loaded = self.text.add_file(self.options.kind_of_text(path), |text| {
             let into = Sink::new(text, &self.link.has_read_stream);
             match contents.map(Some).or(own) {
                 None => self.link.host.read_file(path, into),
@@ -356,7 +377,10 @@ impl Tu {
         m
     }
     pub(crate) fn is_defined(&self, id: u32) -> bool {
-        self.macros[self.mac_of(self.idents[id].mac)].kind != M_UNDEF
+        match self.macros[self.mac_of(self.idents[id].mac)].kind {
+            M_BUILTIN if self.idents[id].special == B_BLOCKS => self.dir >= self.g.first_system_dir,
+            kind => kind != M_UNDEF,
+        }
     }
     pub(crate) fn add_macro(&mut self, id: u32, kind: u8, at: u32) {
         if self.mac_limit != u32::MAX {
@@ -434,7 +458,7 @@ impl Tu {
             } else if self.refill() {
                 continue;
             } else {
-                t = self.lex_n();
+                t = self.lex_n().plus(core::mem::take(&mut self.sp));
                 if t.k() == HASH {
                     if t.fl() & BOL != 0 {
                         self.directive()?;
@@ -517,7 +541,7 @@ impl Tu {
             self.p = p + 1;
             return true;
         }
-        let t = if self.in_directive {
+        let t = if self.in_directive && !self.asm.is_file_of_assembly {
             self.lex_d()
         } else {
             self.lex_n()
@@ -593,6 +617,9 @@ impl Tu {
                         if last.k() == HASH {
                             *last = last.with_k(STRINGIZE).with_aux(i as u16);
                             continue;
+                        } else if last.k() == CHARIZE {
+                            *last = last.with_aux(i as u16);
+                            continue;
                         }
                         if last.k() == PASTE {
                             t = t.plus(RAWARG);
@@ -605,6 +632,14 @@ impl Tu {
                         *last = last.with_k(VAOPT).with_aux(STRINGIZE as u16);
                         continue;
                     }
+                }
+            }
+            if is_fn && t.k() == HASH && self.g.options.target.follows_microsoft() {
+                let ahead = self.macro_toks.all().last().copied().unwrap_or(t);
+                if self.g.text[self.p] == b'@' {
+                    (self.p, t) = (self.p + 1, t.with_k(CHARIZE));
+                } else if !is_first && !t.has(SPACE) && self.spell(ahead) == b"L" {
+                    self.macro_toks.push(t.with_k(PASTE));
                 }
             }
             if is_first {
@@ -645,7 +680,7 @@ impl Tu {
     fn expand(&mut self, t: &mut Tok, m: u32) -> Res<bool> {
         let m = self.mac_of(m);
         let d = self.macros[m];
-        if self.ctxs.is_empty() {
+        if self.ctxs.is_empty() || t.has(IN_TEXT) {
             self.macro_at = self.place_of(*t);
         }
         if d.busy {
@@ -683,6 +718,7 @@ impl Tu {
         if d.pastes {
             self.substitute(d.body, d.body + d.nbody, &mut [], false)?;
         } else if d.nbody == 0 {
+            self.sp = t.fl() & SPACE;
             return Ok(true);
         } else if d.nbody == 1 && self.macro_toks[d.body].k() != IDENT {
             let only = self.macro_toks[d.body].with_aux(t.aux());
@@ -699,10 +735,50 @@ impl Tu {
     }
     /// Assembly is read by the line, like a directive.
     #[cold]
-    fn goes_on_in_next_line(&mut self) -> bool {
-        let goes_on = self.asm.is_file_of_assembly && self.g.text[self.p] == b'\n';
-        self.p += goes_on as usize;
-        goes_on
+    fn goes_on_in_next_line(&mut self) -> Res<bool> {
+        while self.asm.is_file_of_assembly && self.g.text[self.p] == b'\n' {
+            let t = self.lex_n();
+            if t.k() == EOF {
+                break;
+            } else if t.k() != HASH || !self.names_directive() {
+                self.p = self.place_of(t);
+                self.spaced_at = self.p;
+                return Ok(true);
+            }
+            let arguments = self.toks.n();
+            self.directive()?;
+            self.toks.truncate(arguments);
+            self.in_directive = true;
+        }
+        Ok(false)
+    }
+    fn names_directive(&self) -> bool {
+        let rest = &self.g.text[skip_blanks(&self.g.text, self.p)..];
+        let word = rest.chunk_by(|a, b| is_id(*a) == is_id(*b)).next();
+        matches!(
+            word.unwrap_or_default(),
+            b"if"
+                | b"ifdef"
+                | b"ifndef"
+                | b"elif"
+                | b"elifdef"
+                | b"elifndef"
+                | b"else"
+                | b"endif"
+                | b"define"
+                | b"undef"
+                | b"include"
+                | b"error"
+                | b"warning"
+                | b"pragma"
+                | b"line"
+        )
+    }
+    /// For GCC `__LINE__` is that of the name.
+    fn note_end_of_call(&mut self, at: usize) {
+        if !self.g.options.target.is_linux() {
+            self.macro_at = at;
+        }
     }
     fn skip_args(&mut self, takes_some: bool) -> Res {
         let mut depth = 1;
@@ -717,12 +793,12 @@ impl Tu {
                     depth -= 1;
                     if depth == 0 {
                         if self.ctxs.is_empty() {
-                            self.macro_at = self.place_of(t);
+                            self.note_end_of_call(self.place_of(t));
                         }
                         return Ok(());
                     }
                 }
-                EOL if self.goes_on_in_next_line() => {}
+                EOL if self.goes_on_in_next_line()? => {}
                 EOL | ENDARG | EOF => return self.err_at(At::Macro, "unterminated macro call"),
                 _ if !takes_some => return self.err_at(At::Macro, "too many macro arguments"),
                 k => depth += (k == LP) as i32,
@@ -731,7 +807,7 @@ impl Tu {
         loop {
             self.p = skip_nested(&self.g.text, self.p, b'(', b')', &mut depth);
             if depth == 0 {
-                self.macro_at = self.p - 1;
+                self.note_end_of_call(self.p - 1);
                 return Ok(());
             }
             if self.g.text[self.p] == 0 {
@@ -750,6 +826,7 @@ impl Tu {
             xstart: 0,
             xend: 0,
             state: 0,
+            is_left_out: false,
         }; 8];
         let mut large;
         let args: &mut [Arg] = if np <= 8 {
@@ -779,6 +856,7 @@ impl Tu {
                                 t = t.plus(NOEXP);
                             } else {
                                 args[i].state = 1;
+                                t = t.plus(self.ctxs.is_empty() as u8 * IN_TEXT);
                             }
                         }
                         self.toks.push(t);
@@ -789,7 +867,7 @@ impl Tu {
                 RP => {
                     if depth == 0 {
                         if self.ctxs.is_empty() {
-                            self.macro_at = self.place_of(t);
+                            self.note_end_of_call(self.place_of(t));
                         }
                         break;
                     }
@@ -805,7 +883,7 @@ impl Tu {
                     args[i].start = self.toks.n();
                     continue;
                 }
-                EOL if self.goes_on_in_next_line() => continue,
+                EOL if self.goes_on_in_next_line()? => continue,
                 EOF | EOL | ENDARG => return self.err_at(At::Macro, "unterminated macro call"),
                 _ => {}
             }
@@ -819,13 +897,21 @@ impl Tu {
             }
             args[i + 1].start = self.toks.n();
             args[i + 1].end = self.toks.n();
+            args[i + 1].is_left_out = true;
+        } else if np == 1 && args[0].start == args[0].end {
+            args[0].is_left_out = !self.g.options.is_strict;
         }
-        let mark = self.xout.n();
+        let (mark, macro_at) = (self.xout.n(), self.macro_at);
         let (body, end) = (d.body, d.body + d.nbody);
         for p in body..end {
             let b = self.macro_toks[p];
-            if b.k() == PARAM && b.fl() & RAWARG == 0 && args[b.aux() as usize].state == 1 {
-                let a = &mut args[b.aux() as usize];
+            let number = match b.k() {
+                PARAM if b.fl() & RAWARG == 0 => b.aux() as usize,
+                VAOPT => np - 1,
+                _ => continue,
+            };
+            if args[number].state == 1 {
+                let a = &mut args[number];
                 self.push_ctx(a.start, a.end + 1, 0, 0);
                 a.xstart = self.xout.n();
                 loop {
@@ -836,11 +922,12 @@ impl Tu {
                     if t.k() == EOF || t.k() == EOL {
                         return self.err_at(At::Macro, "unterminated macro call");
                     }
-                    self.xout.push(t);
+                    self.xout.push(t.with_fl(t.fl() & !IN_TEXT));
                 }
                 self.pop_ctx();
                 a.xend = self.xout.n();
                 a.state = 2;
+                self.macro_at = macro_at;
             }
         }
         let start = self.toks.n();
@@ -855,12 +942,12 @@ impl Tu {
     #[inline(always)]
     fn substitute(&mut self, mut p: u32, end: u32, args: &mut [Arg], variadic: bool) -> Res {
         let start = self.toks.n();
-        let mut paste = false;
-        let (mut opt_end, mut to_stringize) = (u32::MAX, None);
+        let (mut paste, mut has_places, mut space) = (false, false, 0);
+        let (mut opt_start, mut opt_end, mut to_stringize) = (0, u32::MAX, None);
         while p != end {
             let b = self.macro_toks[p];
             p += 1;
-            let at = self.toks.n();
+            let mut at = self.toks.n();
             match b.k() {
                 PARAM => {
                     let a = args[b.aux() as usize];
@@ -870,27 +957,27 @@ impl Tu {
                     } else {
                         a.end - a.start
                     };
-                    if paste
+                    if (paste || (a.is_left_out && self.g.options.target.follows_microsoft()))
                         && variadic
                         && b.aux() as usize + 1 == args.len()
+                        && at != start
                         && self.toks[at - 1].k() == COMMA
                     {
                         paste = false;
                         if n == 0 {
-                            self.toks.pop();
+                            if a.is_left_out {
+                                self.toks.pop();
+                            }
                             continue;
                         }
                     }
                     if n == 0 {
-                        if b.has(RAWARG) && !paste {
+                        if core::mem::take(&mut paste) {
+                        } else if b.has(RAWARG) {
                             self.toks.push(Tok::new(PLACE, b.fl() & SPACE, 0));
-                        }
-                        paste = false;
-                        if !(p != end && self.macro_toks[p].k() == PASTE)
-                            && b.has(RAWARG)
-                            && self.toks.last().k() == PLACE
-                        {
-                            self.toks.pop();
+                            has_places = true;
+                        } else {
+                            space |= b.fl() & SPACE;
                         }
                         continue;
                     }
@@ -901,6 +988,10 @@ impl Tu {
                         self.toks.extend(self.xout.slice(a.xstart, a.xend));
                     } else {
                         self.toks.extend_from_within(a.start, a.end);
+                        if a.state != 0 {
+                            let all = self.toks.slice_mut(at, at + n).iter_mut();
+                            all.for_each(|it| *it = it.with_fl(it.fl() & !IN_TEXT));
+                        }
                     }
                     let first = self.toks[at];
                     self.toks[at] = first.with_fl(first.fl() & !SPACE | b.fl() & SPACE);
@@ -909,9 +1000,9 @@ impl Tu {
                     paste = at != start;
                     continue;
                 }
-                STRINGIZE => {
-                    let a = args[b.aux() as usize];
-                    let t = self.stringize(a.start, a.end, b.fl() & SPACE)?;
+                k @ (STRINGIZE | CHARIZE) => {
+                    let (a, quote) = (args[b.aux() as usize], b"'\""[(k == STRINGIZE) as usize]);
+                    let t = self.stringize(a.start, a.end, b.fl() & SPACE, quote)?;
                     self.toks.push(t);
                 }
                 VAOPT => {
@@ -929,35 +1020,34 @@ impl Tu {
                         q += 1;
                     }
                     let a = args[args.len() - 1];
-                    let is_empty =
-                        (a.state == 2 && a.xstart == a.xend) || a.start == a.end || q == p + 1;
+                    let is_empty = (a.state == 2 && a.xstart == a.xend) || a.start == a.end;
                     if b.aux() == STRINGIZE as u16 {
-                        to_stringize = Some((at, b.fl() & SPACE));
-                        (p, opt_end) = (if is_empty { q } else { p + 1 }, q);
-                    } else if is_empty {
-                        p = q + 1;
-                        let pastes = p != end && self.macro_toks[p].k() == PASTE;
-                        if pastes && !paste {
-                            self.toks.push(Tok::new(PLACE, b.fl() & SPACE, 0));
-                        } else if paste && !pastes && self.toks.last().k() == PLACE {
-                            self.toks.pop();
-                        }
-                        paste = false;
+                        to_stringize = Some((b.fl() & SPACE, core::mem::take(&mut paste)));
                     } else {
-                        p += 1;
-                        opt_end = q;
+                        space |= b.fl() & SPACE;
                     }
+                    opt_start = if paste { u32::MAX } else { at };
+                    (p, opt_end) = (if is_empty { q } else { q.min(p + 1) }, q);
                     continue;
                 }
-                RP if p - 1 == opt_end => {
-                    if let Some((from, fl)) = to_stringize.take() {
-                        let t = self.stringize(from, at, fl)?;
-                        self.toks.truncate(from);
-                        self.toks.push(t);
-                    }
-                    continue;
+                _ if p - 1 == opt_end => {
+                    let Some((fl, pastes)) = to_stringize.take() else {
+                        if !core::mem::take(&mut paste) && at == opt_start {
+                            self.toks
+                                .push(Tok::new(PLACE, core::mem::take(&mut space), 0));
+                            has_places = true;
+                        }
+                        continue;
+                    };
+                    let t = self.stringize(opt_start, at, fl, b'"')?;
+                    self.toks.truncate(opt_start);
+                    self.toks.push(t);
+                    (at, paste, space) = (opt_start, pastes, 0);
                 }
                 _ => self.toks.push(b),
+            }
+            if space != 0 {
+                self.toks[at] = self.toks[at].plus(core::mem::take(&mut space));
             }
             if paste {
                 paste = false;
@@ -973,7 +1063,24 @@ impl Tu {
                 self.toks.pop();
             }
         }
+        if has_places {
+            self.drop_places(start);
+        }
         Ok(())
+    }
+    #[cold]
+    fn drop_places(&mut self, start: u32) {
+        let (mut kept, mut space) = (start, 0);
+        for i in start..self.toks.n() {
+            let t = self.toks[i].plus(core::mem::take(&mut space));
+            if t.k() == PLACE {
+                space = t.fl() & SPACE;
+            } else {
+                self.toks[kept] = t;
+                kept += 1;
+            }
+        }
+        self.toks.truncate(kept);
     }
     #[inline(never)]
     fn paste(&mut self, l: Tok, r: Tok) -> Res<Tok> {
@@ -1006,14 +1113,17 @@ impl Tu {
         Ok(t.with_fl(l.fl() & SPACE))
     }
     #[inline(never)]
-    fn stringize(&mut self, start: u32, end: u32, fl: u8) -> Res<Tok> {
+    fn stringize(&mut self, start: u32, end: u32, fl: u8, quote: u8) -> Res<Tok> {
         self.check_sizes()?;
-        let mut s = vec![b'"'];
+        let (mut s, mut space) = (vec![quote], false);
         for &t in self.toks.slice(start, end) {
             if s.len() > MOST_BYTES_OF_TEXT / 4 {
                 return self.err_at(At::Macro, "macro expansion is too large");
             }
-            if t.has(SPACE) && s.len() > 1 {
+            space |= t.has(SPACE);
+            if t.k() == PLACE {
+                continue;
+            } else if core::mem::take(&mut space) && s.len() > 1 {
                 s.push(b' ');
             }
             for &c in self.spell(t) {
@@ -1028,8 +1138,9 @@ impl Tu {
                 s.push(c);
             }
         }
-        s.push(b'"');
-        Ok(Tok::new(STR, fl, self.g.text.add(&[&s])))
+        s.push(quote);
+        let k = if quote == b'"' { STR } else { CHR };
+        Ok(Tok::new(k, fl, self.g.text.add(&[&s])))
     }
     fn num_tok(&mut self, n: u32, t: &mut Tok) -> bool {
         let mut buf = [0u8; 12];
@@ -1053,13 +1164,24 @@ impl Tu {
                 let line = self.line_at(self.file, self.macro_at);
                 self.num_tok(line.wrapping_add_signed(self.presumed.lines_more), t)
             }
+            B_COUNTER if !self.has_been_expanded() => {
+                return self.err_at(At::Macro, "unsupported: __COUNTER__ from ##");
+            }
             B_COUNTER => {
                 self.counter += 1;
                 self.num_tok(self.counter - 1, t)
             }
             B_INCLUDE_LEVEL => self.num_tok(self.levels_left + self.frames.n(), t),
+            // Apple's headers need the types, and programs would write down blocks.
+            B_BLOCKS => self.is_defined(t.v()) && self.num_tok(1, t),
             B_FILE if self.presumed.name != 0 => {
                 *t = t.with_k(STR).with_v(self.presumed.name);
+                false
+            }
+            B_FILE_NAME if self.presumed.name != 0 => {
+                let literal = self.spell(t.with_k(STR).with_v(self.presumed.name));
+                let name = literal[directory_of(literal).len().max(1)..].to_vec();
+                *t = t.with_k(STR).with_v(self.g.text.add(&[b"\"", &name]));
                 false
             }
             B_FILE | B_BASE_FILE | B_FILE_NAME => {
@@ -1074,7 +1196,11 @@ impl Tu {
                 } else {
                     0
                 };
-                for &c in &file.path[ahead..] {
+                let mut pairs = self.g.options.prefixes_of_files.iter().rev();
+                let mapped = pairs
+                    .find_map(|[old, new]| Some([new, file.path.strip_prefix(&old[..])?].concat()));
+                let mapped = mapped.filter(|_| sp != B_FILE_NAME);
+                for &c in mapped.as_deref().unwrap_or_else(|| &file.path[ahead..]) {
                     match c {
                         b'"' | b'\\' => literal.extend([b'\\', c]),
                         b'\n' => literal.extend(b"\\n"),
@@ -1110,7 +1236,7 @@ impl Tu {
                     .map_or(0, |it| 1 + it.bytes.is_empty() as u32);
                 self.num_tok(state, t)
             }
-            B_HAS_C_ATTRIBUTE => {
+            B_HAS_C_ATTRIBUTE | B_HAS_CPP_ATTRIBUTE => {
                 if !self.eat_lparen() {
                     return Ok(false);
                 }
@@ -1133,10 +1259,14 @@ impl Tu {
                 if !self.eat_lparen() {
                     return Ok(false);
                 }
-                let a = self.raw_x()?;
+                let a = match self.g.options.target.is_linux() {
+                    true => self.next_x()?,
+                    false => self.raw_x()?,
+                };
                 self.skip_args(true)?;
-                let yes = a.k() == IDENT
+                let yes = (a.k() == IDENT || a.k() >= KW0)
                     && match sp {
+                        B_IS_IDENTIFIER => self.idents[a.v()].kind() == IDENT,
                         B_HAS_BUILTIN => self.is_builtin(a.v()),
                         B_HAS_ATTRIBUTE => self.knows_attribute(a.v()),
                         B_HAS_FEATURE | B_HAS_EXTENSION => {
@@ -1154,7 +1284,8 @@ impl Tu {
         let mut text = Vec::new();
         literal.next();
         while let Some(&c) = literal.next().filter(|&&c| c != b'"') {
-            text.extend(if c == b'\\' { literal.next() } else { Some(&c) });
+            let c = if c == b'\\' { literal.next() } else { Some(&c) };
+            text.extend(c.filter(|&&c| c != b'\n'));
         }
         text
     }
@@ -1164,7 +1295,7 @@ impl Tu {
         } else {
             Tok::END
         };
-        if operand.k() != STR || self.raw_x()?.k() != RP {
+        if operand.k() != STR || self.next_x()?.k() != RP {
             return self.err_at(At::Macro, "_Pragma takes a string in parentheses");
         }
         let text = self.unquoted(operand);
@@ -1175,7 +1306,7 @@ impl Tu {
         self.p = saved;
         result?;
         if macros != (self.macros.n(), self.pushed.len(), self.mac_limit) {
-            if self.depth != 0 && !self.g.expands_bodies {
+            if self.depth != 0 && !self.has_been_expanded() {
                 return self.err_at(At::Macro, "unsupported: this _Pragma in a function");
             }
             self.forget_batch();
@@ -1191,16 +1322,29 @@ impl Tu {
         let next = std::mem::replace(cp, ce);
         if next != ce {
             let t = self.toks[next];
-            self.p = self.place_of(t) - t.has(SPACE) as usize;
+            self.p = self.place_of(t);
+            self.spaced_at = t.has(SPACE) as usize * self.p;
+        }
+    }
+    /// The body that is being read late when it was skipped, or else all of them.
+    fn has_been_expanded(&self) -> bool {
+        match self.mac_limit {
+            u32::MAX => self.g.expands_bodies,
+            _ => self.was_expanded,
         }
     }
 
     // ---- files
     fn find_include(&mut self, name: &[u8], quoted: bool, next: bool) -> Option<(u32, i32)> {
         let g = &mut self.g;
+        let follows_microsoft = g.options.target.follows_microsoft();
+        let with_slashes = (follows_microsoft && !cfg!(windows))
+            .then(|| Vec::from_iter(name.iter().map(|&c| if c == b'\\' { b'/' } else { c })));
+        let name = with_slashes.as_deref().unwrap_or(name);
         if is_absolute(name) {
             return g.open_file(name).map(|f| (f, -1));
         }
+        let next = next && !(self.frames.is_empty() && self.file == self.main);
         let mut path = Vec::with_capacity(128);
         if quoted && !next {
             // What a flag includes is looked for in the working directory.
@@ -1211,8 +1355,18 @@ impl Tu {
             if let Some(f) = g.open_file(&path) {
                 return Some((f, -1));
             }
+            for includer in self.frames.all().iter().rev().filter(|_| follows_microsoft) {
+                let beside = [g.files[includer.file as usize].dir(), name].concat();
+                if let Some(f) = g.open_file(&beside) {
+                    return Some((f, -1));
+                }
+            }
         }
-        let first = if next { self.dir + 1 } else { 0 };
+        let first = match (next, quoted) {
+            (true, _) => self.dir + 1,
+            (false, true) => 0,
+            (false, false) => g.first_plain_dir,
+        };
         let behind_all = g.include_dirs.len() as i32;
         let found = (first..behind_all).find_map(|i| {
             path.clear();
@@ -1254,21 +1408,24 @@ impl Tu {
     }
     fn header_name(&mut self) -> Res<(Vec<u8>, bool)> {
         if self.ctxs.is_empty() {
-            let (s, mut p) = (&*self.g.text, self.p);
-            while s[p] == b' ' || s[p] == b'\t' {
-                p += 1;
-            }
+            let (s, mut name) = (&*self.g.text, Vec::new());
+            let p = skip_blanks(s, self.p);
             if s[p] == b'<' || s[p] == b'"' {
                 let close = if s[p] == b'<' { b'>' } else { b'"' };
                 let mut q = p + 1;
                 while s[q] != close && s[q] != b'\n' && s[q] != 0 {
+                    if chunk(s, q) == b"\\\n" {
+                        q += 1;
+                    } else {
+                        name.push(s[q]);
+                    }
                     q += 1;
                 }
                 if s[q] != close {
                     return self.err_at(At::Text, "unterminated name of a file");
                 }
                 self.p = q + 1;
-                return Ok((s[p + 1..q].to_vec(), close == b'"'));
+                return Ok((name, close == b'"'));
             }
         }
         let t = self.next_x()?;
@@ -1303,7 +1460,9 @@ impl Tu {
     }
     pub(crate) fn enter_file(&mut self, f: u32, dir: i32) -> Res {
         self.push_frame();
-        self.once.push(f | JUST_ENTERED);
+        if !self.once_so_far().any(|it| it == f | JUST_ENTERED) {
+            self.once.push(f | JUST_ENTERED);
+        }
         self.file = f;
         self.dir = dir;
         self.guard = 0;
@@ -1393,6 +1552,11 @@ impl Tu {
         let mut x = false;
         self.p = skip_directive(&self.g.text, self.p, &mut x);
     }
+    fn once_so_far(&self) -> impl Iterator<Item = u32> {
+        let [from, to] = self.once_hidden;
+        let both = [self.once.slice(0, from), self.once.slice(to, self.once.n())];
+        both.into_iter().flatten().copied()
+    }
     fn include(&mut self, directive: u8) -> Res {
         let (name, quoted) = self.header_name()?;
         self.drop_ctxs();
@@ -1415,8 +1579,7 @@ impl Tu {
             let id = self.lex_ident(guard as usize).0;
             self.is_defined(id)
         };
-        let ([from, to], imports) = (self.once_hidden, directive == D_IMPORT);
-        let once = [self.once.slice(0, from), self.once.slice(to, self.once.n())];
+        let imports = directive == D_IMPORT;
         let counts = |it: u32| imports || it & JUST_ENTERED == 0;
         let mut open = self
             .frames
@@ -1426,8 +1589,8 @@ impl Tu {
             .chain([self.file]);
         let is_done = is_guarded
             || (imports && open.any(|it| self.g.is_same_file(it, f)))
-            || (once.into_iter().flatten())
-                .any(|&it| counts(it) && self.g.is_same_file(it & !JUST_ENTERED, f));
+            || (self.once_so_far())
+                .any(|it| counts(it) && self.g.is_same_file(it & !JUST_ENTERED, f));
         if imports {
             self.once.push(f);
         }
@@ -1502,7 +1665,7 @@ impl Tu {
                 }
             }
         }
-        let g = &mut self.g;
+        let (may_be_read_again, g) = (self.depth != 0 || self.is_skipping_body, &mut self.g);
         let here = quoted.then(|| g.files[self.file as usize].dir());
         let installed = (g.include_dirs.iter()).filter(|it| !it.starts_with(OWN_HEADERS));
         let directories: Vec<&[u8]> = match is_absolute(&name) {
@@ -1514,7 +1677,12 @@ impl Tu {
         };
         let found = directories.into_iter().find_map(|directory| {
             let path = [directory, &name].concat();
-            Some((g.link.read_file(&path)?, path))
+            let read = |path: &Vec<u8>| g.link.read_file(path);
+            if !may_be_read_again {
+                return Some((read(&path)?, path));
+            }
+            let bytes = g.resources.entry(path.clone()).or_insert_with_key(read);
+            Some((bytes.clone()?, path))
         });
         let Some((bytes, path)) = found.filter(|_| is_known) else {
             return Ok(None);
@@ -1700,6 +1868,7 @@ impl Tu {
             if t.k() != IDENT {
                 continue;
             }
+            let o = &self.g.options;
             match self.idents[t.v()].special {
                 D_IF | D_IFDEF | D_IFNDEF => depth += 1,
                 D_ENDIF => {
@@ -1709,6 +1878,7 @@ impl Tu {
                     }
                     depth -= 1;
                 }
+                D_ELIFDEF | D_ELIFNDEF if o.is_strict && o.is_older_than_c23 => {}
                 d @ (D_ELIF | D_ELSE | D_ELIFDEF | D_ELIFNDEF) if depth == 0 => {
                     self.note_alternative(d)?;
                     if *self.conds.last() & 1 != 0 {
@@ -1740,7 +1910,7 @@ impl Tu {
         let here = std::mem::replace(&mut self.p, m.src as usize);
         let value = self.lex_d();
         self.p = here;
-        (value.k() == NUM).then_some(value)
+        matches!(value.k(), NUM | IDENT).then_some(value)
     }
     fn strings_of_pragma(&mut self, is_directive: bool) -> Res<Vec<u8>> {
         let mut text = Vec::new();
@@ -1769,8 +1939,82 @@ impl Tu {
         }
         Ok(t)
     }
+    fn set_pack(&mut self, pack: u8) {
+        self.pack = self.pack & MS_STRUCT | pack & !MS_STRUCT;
+    }
+    fn push_pack(&mut self, label: u32) {
+        self.packs.push((self.pack, self.pack_pushed, label));
+        self.pack_pushed = self.packs.n();
+    }
+    fn pop_pack(&mut self, label: u32) {
+        let mut number = self.pack_pushed;
+        while number != 0 && label != 0 && self.packs[number - 1].2 != label {
+            number = self.packs[number - 1].1;
+        }
+        if number == 0 && self.g.options.target.is_linux() {
+            number = self.pack_pushed;
+        }
+        if number != 0 {
+            let (pack, pushed, _) = self.packs[number - 1];
+            self.set_pack(pack);
+            self.pack_pushed = pushed;
+        }
+    }
+    /// One that is malformed has no effect.
+    fn pragma_pack(&mut self) {
+        let follows_gcc = self.g.options.target.is_linux();
+        let (mut action, mut label, mut number) = (0, 0, None);
+        if self.lex_d().k() != LP {
+            return;
+        }
+        loop {
+            let mut t = self.lex_d();
+            for _ in 0..16 {
+                if t.k() == IDENT && !follows_gcc {
+                    t = self.number_defined_as(t.v()).unwrap_or(t);
+                }
+            }
+            match t.k() {
+                RP => break,
+                COMMA => {}
+                NUM if number.is_none() => number = Some(self.parse_int(t.v()).0),
+                IDENT if action != 0 && label == 0 => label = t.v(),
+                IDENT if action == 0 && number.is_none() => {
+                    action = self.idents[t.v()].special;
+                    if !matches!(action, S_PUSH | S_POP) {
+                        return;
+                    }
+                }
+                _ => return,
+            }
+        }
+        if !matches!(number, None | Some(0 | 1 | 2 | 4 | 8 | 16)) {
+            return;
+        }
+        match action {
+            S_PUSH => self.push_pack(label),
+            S_POP if number.is_some() && follows_gcc => return,
+            S_POP => self.pop_pack(label),
+            _ => number = number.or_else(|| Some(self.g.options.pack.into())),
+        }
+        if let Some(number) = number {
+            self.set_pack(number as u8);
+        }
+    }
+    fn pragma_align(&mut self) {
+        let [_, kind] = [(); 2].map(|()| self.lex_d());
+        let pack = match self.spell(kind) {
+            b"native" | b"natural" | b"power" => 0,
+            b"packed" => 1,
+            b"reset" if self.pack_pushed == 0 => return self.set_pack(self.g.options.pack),
+            b"reset" => return self.pop_pack(0),
+            _ => return,
+        };
+        self.push_pack(0);
+        self.set_pack(pack);
+    }
     fn pragma(&mut self, is_directive: bool) -> Res {
-        let t = self.lex_d();
+        let (t, system) = (self.lex_d(), self.g.options.target.system);
         if t.k() == IDENT {
             match self.idents[t.v()].special {
                 S_ONCE => self.once.push(self.file),
@@ -1780,7 +2024,8 @@ impl Tu {
                     if name.k() != STR {
                         return self.err_at(At::Text, "string expected");
                     }
-                    let id = self.lex_ident(name.v() as usize + 1).0;
+                    let quote = bun_highway::index_of_char(self.spell(name), b'"');
+                    let id = (self.lex_ident(name.v() as usize + quote.unwrap_or(0) + 1)).0;
                     let now = self.mac_of(self.idents[id].mac);
                     if sp == S_PUSH_MACRO {
                         self.pushed.push([id, now]);
@@ -1793,38 +2038,16 @@ impl Tu {
                 }
                 sp @ (S_GCC | S_CLANG) => self.pragma_for_features(sp == S_GCC, b""),
                 crate::decl::AT_OPTIMIZE => self.pragma_for_features(false, b"optimize "),
-                S_PACK => {
+                S_PACK => self.pragma_pack(),
+                crate::decl::AT_ALIGN if system == System::MacOs => self.pragma_align(),
+                crate::decl::AT_MS_STRUCT if system == System::MacOs => {
+                    let t = self.lex_d();
+                    let is_on = t.k() == IDENT && self.name(t.v()) == b"on";
+                    self.pack = self.pack & !MS_STRUCT | (is_on as u8 * MS_STRUCT);
+                }
+                _ if self.name(t.v()) == b"options" && system == System::MacOs => {
                     self.lex_d();
-                    let mut t = self.lex_d();
-                    let (mut n, mut set) = (self.g.options.pack, true);
-                    while t.k() != RP && t.k() != EOL {
-                        if t.k() == NUM {
-                            n = self.parse_int(t.v()).0 as u8;
-                            if n & n.wrapping_sub(1) != 0 {
-                                return self.err_at(At::Text, "alignment is not a power of two");
-                            }
-                            set = true;
-                        } else if t.k() == IDENT
-                            && let Some(value) = self.number_defined_as(t.v())
-                        {
-                            t = value;
-                            continue;
-                        } else if t.k() == IDENT && self.idents[t.v()].special == S_PUSH {
-                            self.packs.push((self.pack, self.pack_pushed));
-                            self.pack_pushed = self.packs.n();
-                            set = false;
-                        } else if t.k() == IDENT && self.idents[t.v()].special == S_POP {
-                            (self.pack, self.pack_pushed) = match self.pack_pushed {
-                                0 => (self.g.options.pack, 0),
-                                number => self.packs[number - 1],
-                            };
-                            set = false;
-                        }
-                        t = self.lex_d();
-                    }
-                    if set {
-                        self.pack = n;
-                    }
+                    self.pragma_align();
                 }
                 S_COMMENT => {
                     let [_, kind, _] = [(); 3].map(|()| self.lex_d());
@@ -1832,6 +2055,10 @@ impl Tu {
                         let name = self.strings_of_pragma(is_directive)?;
                         let (g, file) = (&mut self.g, self.file as usize);
                         g.link.link_with(&name, Some(g.files[file].dir()));
+                    } else if kind.k() == IDENT && self.name(kind.v()) == b"linker" {
+                        let text = self.strings_of_pragma(is_directive)?;
+                        let (g, file) = (&mut self.g, self.file as usize);
+                        g.link.follow_directives(&text, &g.files[file].path);
                     }
                 }
                 S_DATA_SEG | S_CONST_SEG => {
@@ -1898,7 +2125,7 @@ impl Tu {
             return Ok(c);
         }
         self.ptok = self.next_x()?;
-        let a = self.pp_unless(c.v == 0, Self::pp_cond)?;
+        let a = self.pp_unless(c.v == 0, Self::pp_commas)?;
         if self.ptok.k() != COLON {
             return self.err("bad #if");
         }
@@ -1908,6 +2135,14 @@ impl Tu {
             v: if c.v != 0 { a.v } else { b.v },
             u: a.u || b.u,
         })
+    }
+    fn pp_commas(&mut self) -> Res<PpVal> {
+        let mut v = self.pp_cond()?;
+        while self.ptok.k() == COMMA {
+            self.ptok = self.next_x()?;
+            v = self.pp_cond()?;
+        }
+        Ok(v)
     }
     fn pp_unless(
         &mut self,
@@ -1969,18 +2204,16 @@ impl Tu {
                     v: a.wrapping_sub(b),
                     u,
                 },
-                SHL => PpVal {
-                    v: a.wrapping_shl(b as u32),
-                    u: l.u,
-                },
-                SHR => PpVal {
-                    v: if l.u {
-                        (a as u64).wrapping_shr(b as u32) as i64
-                    } else {
-                        a.wrapping_shr(b as u32)
-                    },
-                    u: l.u,
-                },
+                SHL | SHR => {
+                    let turns = !r.u && b < 0;
+                    let by = if turns { b.unsigned_abs() } else { b as u64 }.min(64) as u32;
+                    let v = match (k == SHL) != turns {
+                        true => a.unbounded_shl(by),
+                        false if l.u => (a as u64).unbounded_shr(by) as i64,
+                        false => a.unbounded_shr(by),
+                    };
+                    PpVal { v, u: l.u }
+                }
                 AMP => PpVal { v: a & b, u },
                 CARET => PpVal { v: a ^ b, u },
                 BAR => PpVal { v: a | b, u },
@@ -2030,24 +2263,24 @@ impl Tu {
                 }
                 Ok(PpVal {
                     v: v as i64,
-                    u: fl & 1 != 0 || (v as i64) < 0,
+                    u: fl & 1 != 0 || ((v as i64) < 0 && fl >> 8 == 0),
                 })
             }
             CHR => {
                 let (v, prefix) = self.parse_char(t.v())?;
-                let u = matches!(prefix, b'8' | b'u' | b'U');
+                let u = match prefix {
+                    0 => self.g.options.char_is_unsigned() && (0..256).contains(&v),
+                    b'L' => self.is_unsigned(self.t_wchar),
+                    _ => true,
+                };
                 Ok(PpVal { v, u })
             }
             IDENT => Ok(PpVal {
-                v: (self.name(t.v()) == b"true") as i64,
+                v: (!self.g.options.is_older_than_c23 && self.name(t.v()) == b"true") as i64,
                 u: false,
             }),
             LP => {
-                let mut v = self.pp_cond()?;
-                while self.ptok.k() == COMMA {
-                    self.ptok = self.next_x()?;
-                    v = self.pp_cond()?;
-                }
+                let v = self.pp_commas()?;
                 if self.ptok.k() != RP {
                     return self.err("bad #if");
                 }
@@ -2081,7 +2314,7 @@ impl Tu {
         text.retain(|&c| c != b'\'');
         self.g.text.add(&[&text])
     }
-    /// Value and flags: 1 unsigned, 2 long, 4 decimal, 8 not an integer.
+    /// Value and flags: 1 unsigned, 2 long, 4 decimal, 8 not an integer, from 256 on the bits that a suffix of Microsoft names.
     #[inline]
     pub(crate) fn parse_int(&self, at: u32) -> (u64, u32) {
         let (s, mut p) = (&*self.g.text, at as usize);
@@ -2121,11 +2354,19 @@ impl Tu {
                 b'l' | b'L' if fl & 2 == 0 => fl |= 2,
                 c @ (b'l' | b'L') if fl & 16 == 0 && s[p - 1] == c => fl |= 16,
                 b'i' | b'I' if self.g.options.target.follows_microsoft() => {
-                    return match chunk(s, p + 1) {
-                        [b'6', b'4'] => (v, fl | 18),
-                        [b'3', b'2'] | [b'1', b'6'] | [b'8', _] => (v, fl),
-                        _ => (0, 8),
+                    let bits = match chunk(s, p + 1) {
+                        [b'6', b'4'] => return (v, fl | 18),
+                        [b'3', b'2'] => 32,
+                        [b'1', b'6'] => 16,
+                        [b'8', _] => 8,
+                        _ => return (0, 8),
                     };
+                    let high = v << (64 - bits);
+                    let v = match fl & 1 {
+                        0 => (high as i64 >> (64 - bits)) as u64,
+                        _ => high >> (64 - bits),
+                    };
+                    return (v, fl | bits << 8);
                 }
                 b'.' | b'e' | b'E' | b'p' | b'P' => return (0, 8),
                 c if is_id(c) || (c == b'\'' && is_id(s[p + 1])) => return (0, 8),
@@ -2235,12 +2476,15 @@ impl Tu {
                 if is_ucn && names_no_character(c) {
                     return self.err("bad escape sequence");
                 }
-                v = if pfx != 0 {
-                    c as i32
+                if pfx != 0 {
+                    (v, n) = (c as i32, n + 1);
+                } else if let Some(c) = char::from_u32(c).filter(|_| is_ucn) {
+                    for byte in c.encode_utf8(&mut [0; 4]).bytes() {
+                        (v, n) = (v << 8 | byte as i32, n + 1);
+                    }
                 } else {
-                    v << 8 | (c & 255) as i32
-                };
-                n += 1;
+                    (v, n) = (v << 8 | (c & 255) as i32, n + 1);
+                }
             }
         }
         if n == 0 {

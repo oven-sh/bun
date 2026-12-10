@@ -108,6 +108,7 @@ impl Code {
     /// Each way gets its own jump, whose target is easier to predict. Short blocks are not worth a jump.
     fn copy_tails(&mut self, ops: &Ops) {
         const MOST_FOR_COMPUTED_JUMP: usize = 20;
+        let mut edges_left = 1usize << 22;
         let dispatches = |c: &Code, b: B| {
             c.last(b) == ops.computed_jump && c.size_of(b) <= MOST_FOR_COMPUTED_JUMP
         };
@@ -128,16 +129,19 @@ impl Code {
                     || other.preds.len() < 2
                     || other.has_avx2 != it.has_avx2
                     || (it.frame & TAKES_DOWN_FRAME | other.frame & !HAS_FRAME) != 0
+                    || edges_left == 0
                 {
                     break;
                 } else if let (Some(next), true) = (next, last == ops.branch && size <= 10) {
                     self.append_copy(b, to);
                     let table = self.blocks[b as usize].succs[next];
                     self.blocks[b as usize].succs[next] = self.new_copy(table, often);
+                    edges_left = edges_left.saturating_sub(self.blocks[table as usize].succs.len());
                 } else if dispatches(self, to)
                     || (size <= 2 && last != ops.returns && last != ops.end && to > b)
                 {
                     self.append_copy(b, to);
+                    edges_left = edges_left.saturating_sub(self.blocks[to as usize].succs.len());
                 } else {
                     break;
                 }

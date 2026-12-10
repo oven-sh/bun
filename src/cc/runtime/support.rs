@@ -100,19 +100,71 @@ unsafe extern "C" fn long_double_to_int128(out: *mut u128, a: u64, b: u64) {
 }
 
 /// For an atomic object that no instruction reads or writes at once.
-fn lock_for(address: usize) -> &'static AtomicBool {
+fn with_lock<T>(object: *const u8, work: impl FnOnce() -> T) -> T {
     static LOCKS: [AtomicBool; 256] = [const { AtomicBool::new(false) }; 256];
-    &LOCKS[address / 16 % LOCKS.len()]
-}
-
-extern "C" fn lock(address: usize) {
-    while lock_for(address).swap(true, Ordering::SeqCst) {
+    let lock = &LOCKS[object.addr() / 16 % LOCKS.len()];
+    while lock.swap(true, Ordering::SeqCst) {
         std::thread::yield_now();
     }
+    let result = work();
+    lock.store(false, Ordering::SeqCst);
+    result
 }
 
-extern "C" fn unlock(address: usize) {
-    lock_for(address).store(false, Ordering::SeqCst);
+unsafe extern "C" fn load(size: usize, object: *const u8, to: *mut u8) {
+    // SAFETY: both have that size.
+    with_lock(object, || unsafe { object.copy_to(to, size) });
+}
+
+unsafe extern "C" fn store(size: usize, object: *mut u8, from: *const u8) {
+    // SAFETY: both have that size.
+    with_lock(object, || unsafe { from.copy_to(object, size) });
+}
+
+unsafe extern "C" fn exchange(size: usize, object: *mut u8, from: *const u8, to: *mut u8) {
+    with_lock(object, || {
+        for i in 0..size {
+            // SAFETY: all have that size. The last two may be the same.
+            unsafe { to.add(i).write(object.add(i).replace(from.add(i).read())) };
+        }
+    });
+}
+
+unsafe extern "C" fn compare_exchange(
+    size: usize,
+    object: *mut u8,
+    expected: *mut u8,
+    desired: *const u8,
+) -> bool {
+    // SAFETY: all have that size.
+    with_lock(object, || unsafe {
+        let is_same = libc::memcmp(object.cast(), expected.cast(), size) == 0;
+        match is_same {
+            true => desired.copy_to(object, size),
+            false => object.copy_to(expected, size),
+        }
+        is_same
+    })
+}
+
+/// That of the library with which other compilers guard the same objects, if it is there.
+fn atomic_operation(symbol: Lookup<'_>, name: &[u8]) -> Option<*const ()> {
+    let (of_library, own) = match name {
+        b"__bun_cc_load" => (c"__atomic_load", load as *const ()),
+        b"__bun_cc_store" => (c"__atomic_store", store as *const ()),
+        b"__bun_cc_exchange" => (c"__atomic_exchange", exchange as *const ()),
+        b"__bun_cc_compare_exchange" => {
+            (c"__atomic_compare_exchange", compare_exchange as *const ())
+        }
+        _ => return None,
+    };
+    // All take the same locks, even if it is loaded later.
+    static HAS_BEEN_MISSED: AtomicBool = AtomicBool::new(false);
+    let found = symbol(of_library);
+    if HAS_BEEN_MISSED.fetch_or(found.is_null(), Ordering::Relaxed) || found.is_null() {
+        return Some(own);
+    }
+    Some(found.cast())
 }
 
 pub(crate) type Lookup<'a> = &'a dyn Fn(&CStr) -> *const c_void;
@@ -130,13 +182,12 @@ pub(crate) fn resolve(symbol: Lookup<'_>, name: &[u8]) -> u64 {
         b"__bun_cc_int128_to_float" => int128_to_float as *const (),
         b"__bun_cc_double_to_int128" => double_to_int128 as *const (),
         b"__bun_cc_long_double_to_int128" => long_double_to_int128 as *const (),
-        b"__bun_cc_lock" => lock as *const (),
-        b"__bun_cc_unlock" => unlock as *const (),
         b"__bun_cc_machine_has" => bun_cc::this_machine_has as *const (),
         b"__bun_cc_if_avx2" => return bun_cc::this_machine_has_avx2() as u64,
         b"__bun_cc_float_from_half" => bun_cc::float_from_half as *const (),
         b"__bun_cc_half_from_double" => bun_cc::half_from_double as *const (),
         b"__bun_cc_half_from_long_double" => bun_cc::half_from_long_double as *const (),
+        _ if let Some(function) = atomic_operation(symbol, name) => function,
         #[cfg(target_os = "linux")]
         _ if let Some(function) = helper_for_quads(name) => function,
         _ => match cpu::helper(name) {

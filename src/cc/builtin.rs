@@ -18,6 +18,7 @@ builtins! {
     EXPECT "__builtin_expect", EXPECT_WITH "__builtin_expect_with_probability", ADDRESS_OF "__builtin_addressof", BIT_CAST "__builtin_bit_cast", COMPLEX "__builtin_complex", TGMATH "__builtin_tgmath", CLEAR_PADDING "__builtin_clear_padding", UNWIND_INIT "__builtin_unwind_init",
     CONSTANT_P "__builtin_constant_p", OFFSETOF "__builtin_offsetof", VA_START "__builtin_va_start", C23_VA_START "__builtin_c23_va_start", VA_ARG "__builtin_va_arg", VA_END "__builtin_va_end", VA_COPY "__builtin_va_copy", VA_ARG_PACK "__builtin_va_arg_pack", VA_ARG_PACK_LEN "__builtin_va_arg_pack_len",
     COMPATIBLE "__builtin_types_compatible_p", CHOOSE "__builtin_choose_expr", UNREACHABLE "__builtin_unreachable", TRAP_ "__builtin_trap", ALLOCA_ "__builtin_alloca", ALLOCA_UNINITIALIZED "__builtin_alloca_uninitialized",
+    STACK_SAVE "__builtin_stack_save", STACK_RESTORE "__builtin_stack_restore",
     FRAME "__builtin_frame_address", RETURN "__builtin_return_address", PREFETCH_ "__builtin_prefetch", ASSUME_ALIGNED "__builtin_assume_aligned", OBJECT_SIZE "__builtin_object_size", DYNAMIC_OBJECT_SIZE "__builtin_dynamic_object_size",
     CLZ_ "__builtin_clz", "__builtin_clzl", "__builtin_clzll", "__builtin_ctz", "__builtin_ctzl", "__builtin_ctzll",
     "__builtin_popcount", "__builtin_popcountl", "__builtin_popcountll", "__builtin_parity", "__builtin_parityl", "__builtin_parityll",
@@ -37,45 +38,45 @@ builtins! {
     "__sync_fetch_and_add", "__sync_fetch_and_sub", "__sync_fetch_and_and", "__sync_fetch_and_or", "__sync_fetch_and_xor",
     "__sync_add_and_fetch", "__sync_sub_and_fetch", "__sync_and_and_fetch", "__sync_or_and_fetch", "__sync_xor_and_fetch",
     S_BOOL_CAS "__sync_bool_compare_and_swap", S_VAL_CAS "__sync_val_compare_and_swap", S_TAS "__sync_lock_test_and_set", S_RELEASE "__sync_lock_release",
-    A_THREAD_FENCE "__atomic_thread_fence", A_SIGNAL_FENCE "__atomic_signal_fence", S_SYNC "__sync_synchronize", A_TAS "__atomic_test_and_set", A_CLEAR "__atomic_clear", "__atomic_always_lock_free",
+    A_THREAD_FENCE "__atomic_thread_fence", A_SIGNAL_FENCE "__atomic_signal_fence", S_SYNC "__sync_synchronize", A_TAS "__atomic_test_and_set", A_CLEAR "__atomic_clear", A_ALWAYS_LOCK_FREE "__atomic_always_lock_free",
 }
 const RELAXED: i64 = 0;
 const RELEASE: i64 = 3;
 const SEQUENTIALLY_CONSISTENT: i64 = 5;
-pub(crate) const LIBC0: u8 = 110;
-const L_MEMCPY: u8 = 110;
-const L_MEMMOVE: u8 = 111;
-const L_MEMSET: u8 = 112;
-const L_STRLEN: u8 = 113;
-const L_ABS: u8 = 114;
-const L_FABS: u8 = 115;
-const L_SQRT: u8 = 116;
-const L_ALLOCA: u8 = 117;
-pub(crate) const L_SETJMP: u8 = 118;
-const L_FLOOR: u8 = 119;
-const L_CEIL: u8 = 120;
-const L_TRUNC: u8 = 121;
-const L_RINT: u8 = 122;
-const L_NEARBYINT: u8 = 123;
-const L_ROUNDEVEN: u8 = 124;
-const L_ROUND: u8 = 125;
-const L_FMAX: u8 = 126;
-const L_FMIN: u8 = 127;
-const L_FMA: u8 = 128;
-const L_COPYSIGN: u8 = 129;
-const L_CREAL: u8 = 130;
-const L_CIMAG: u8 = 131;
-const L_CONJ: u8 = 132;
-const L_MEMPCPY: u8 = 133;
-const L_LRINT: u8 = 134;
-const L_LROUND: u8 = 135;
+pub(crate) const LIBC0: u8 = 130;
+const L_MEMCPY: u8 = 130;
+const L_MEMMOVE: u8 = 131;
+const L_MEMSET: u8 = 132;
+const L_STRLEN: u8 = 133;
+const L_ABS: u8 = 134;
+const L_FABS: u8 = 135;
+const L_SQRT: u8 = 136;
+const L_ALLOCA: u8 = 137;
+const L_LOOKS_AT_EXCEPTIONS: u8 = 138;
+const L_FLOOR: u8 = 139;
+const L_CEIL: u8 = 140;
+const L_TRUNC: u8 = 141;
+const L_RINT: u8 = 142;
+const L_NEARBYINT: u8 = 143;
+const L_ROUNDEVEN: u8 = 144;
+const L_ROUND: u8 = 145;
+const L_FMAX: u8 = 146;
+const L_FMIN: u8 = 147;
+const L_FMA: u8 = 148;
+const L_COPYSIGN: u8 = 149;
+const L_CREAL: u8 = 150;
+const L_CIMAG: u8 = 151;
+const L_CONJ: u8 = 152;
+const L_MEMPCPY: u8 = 153;
+const L_LRINT: u8 = 154;
+const L_LROUND: u8 = 155;
 // Microsoft's, which no library has.
-const L_RETURN_ADDRESS: u8 = 136;
-const L_PLACE_OF_RETURN_ADDRESS: u8 = 137;
-const L_ALLOCA_OF_MICROSOFT: u8 = 138;
-const L_EXCEPTION_INFO: u8 = 139;
-const L_EXCEPTION_CODE: u8 = 140;
-const L_ABNORMAL_TERMINATION: u8 = 141;
+const L_RETURN_ADDRESS: u8 = 156;
+const L_PLACE_OF_RETURN_ADDRESS: u8 = 157;
+const L_ALLOCA_OF_MICROSOFT: u8 = 158;
+const L_EXCEPTION_INFO: u8 = 159;
+const L_EXCEPTION_CODE: u8 = 160;
+const L_ABNORMAL_TERMINATION: u8 = 161;
 pub(crate) static LIBC: &[(&str, u8)] = &[
     ("memcpy", L_MEMCPY),
     ("mempcpy", L_MEMPCPY),
@@ -136,24 +137,29 @@ pub(crate) static LIBC: &[(&str, u8)] = &[
     ("_exception_info", L_EXCEPTION_INFO),
     ("_exception_code", L_EXCEPTION_CODE),
     ("_abnormal_termination", L_ABNORMAL_TERMINATION),
-    ("setjmp", L_SETJMP),
-    ("_setjmp", L_SETJMP),
-    ("_setjmpex", L_SETJMP),
-    ("sigsetjmp", L_SETJMP),
-    ("__sigsetjmp", L_SETJMP),
-    ("vfork", L_SETJMP),
-    ("getcontext", L_SETJMP),
+    ("feclearexcept", L_LOOKS_AT_EXCEPTIONS),
+    ("feenableexcept", L_LOOKS_AT_EXCEPTIONS),
+    ("feholdexcept", L_LOOKS_AT_EXCEPTIONS),
+    ("_clearfp", L_LOOKS_AT_EXCEPTIONS),
 ];
+pub(crate) fn returns_twice(name: &[u8]) -> bool {
+    let bare = name.strip_prefix(b"_").unwrap_or(name);
+    matches!(
+        bare.strip_prefix(b"_").unwrap_or(bare),
+        b"setjmp" | b"setjmpex" | b"sigsetjmp" | b"savectx" | b"vfork" | b"getcontext"
+    )
+}
 /// What is known of functions that have not been declared: the result, then the parameters.
 static SIGNATURES: &str = " abort:v exit:vi _exit:vi _Exit:vi malloc:pz calloc:pzz realloc:ppz free:vp alloca:pz memcpy:pppz memccpy:pppiz mempcpy:pppz memmove:pppz memset:ppiz memcmp:ippz memchr:ppiz bcmp:ippz bcopy:vppz bzero:vpz \
     strlen:zc strnlen:zcz strcpy:ccc stpcpy:ccc strncpy:cccz stpncpy:cccz strlcpy:zccz strlcat:zccz strcat:ccc strncat:cccz strcmp:icc strncmp:iccz strcasecmp:icc strncasecmp:iccz strchr:cci strrchr:cci index:cci rindex:cci strstr:ccc strpbrk:ccc strspn:zcc strcspn:zcc strdup:cc strndup:ccz \
     printf:ic. sprintf:icc. snprintf:iczc. fprintf:ipc. vprintf:icV vsprintf:iccV vsnprintf:iczcV vfprintf:ipcV sscanf:icc. puts:ic putchar:ii fputs:icp fputc:iip fwrite:zpzzp \
     scanf:ic. fscanf:ipc. vscanf:icV vsscanf:iccV vfscanf:ipcV putc:iip putc_unlocked:iip putchar_unlocked:ii fputc_unlocked:iip fputs_unlocked:icp fwrite_unlocked:zpzzp strftime:zczcp \
     aligned_alloc:pzz posix_memalign:ipzz wcslen:zp wcscmp:ipp wcsncmp:ippz wcschr:wpi wmemchr:wpiz wmemcmp:ippz wmemcpy:wppz wmemmove:wppz fork:i execv:icp execvp:icp execve:icpp execl:icc. execlp:icc. execle:icc. \
-    abs:ii labs:ll llabs:LL imaxabs:LL ffs:ii isalnum:ii isalpha:ii isascii:ii isblank:ii iscntrl:ii isdigit:ii isgraph:ii islower:ii isprint:ii ispunct:ii isspace:ii isupper:ii isxdigit:ii \
+    abs:ii labs:ll llabs:LL imaxabs:jj ffs:ii isalnum:ii isalpha:ii isascii:ii isblank:ii iscntrl:ii isdigit:ii isgraph:ii islower:ii isprint:ii ispunct:ii isspace:ii isupper:ii isxdigit:ii \
     toascii:ii toupper:ii tolower:ii setjmp:ip longjmp:vpi fegetround:i fesetround:ii feclearexcept:ii feraiseexcept:ii fetestexcept:ii fegetenv:ip fesetenv:ip feholdexcept:ip feupdateenv:ip fegetexceptflag:ipi fesetexceptflag:ipi \
-    iswalnum:iu iswalpha:iu iswblank:iu iswcntrl:iu iswdigit:iu iswgraph:iu iswlower:iu iswprint:iu iswpunct:iu iswspace:iu iswupper:iu iswxdigit:iu towlower:uu towupper:uu \
-    gettext:cc dgettext:ccc dcgettext:ccci strfmon:lczc. lgamma_r:ddp lgammaf_r:ffp lgammal_r:DDp __bun_cc_lock:vp __bun_cc_unlock:vp ";
+    iswalnum:iu iswalpha:iu iswblank:iu iswcntrl:iu iswdigit:iu iswgraph:iu iswlower:iu iswprint:iu iswpunct:iu iswspace:iu iswupper:iu iswxdigit:iu towlower:WW towupper:WW \
+    gettext:cc dgettext:ccc dcgettext:ccci strfmon:lczc. lgamma_r:ddp lgammaf_r:ffp lgammal_r:DDp \
+    __bun_cc_load:vzppi __bun_cc_store:vzppi __bun_cc_exchange:vzpppi __bun_cc_compare_exchange:bzpppii ";
 /// With `f` or `l` behind the name, `d` stands for `float` or `long double`. `x` has two of them.
 static FAMILIES: &str = " acos:dd acosh:dd asin:dd asinh:dd atan:dd atanh:dd cbrt:dd ceil:dd cos:dd cosh:dd erf:dd erfc:dd exp:dd exp10:dd exp2:dd expm1:dd fabs:dd floor:dd gamma:dd j0:dd j1:dd lgamma:dd \
     log:dd log10:dd log1p:dd log2:dd logb:dd nearbyint:dd pow10:dd rint:dd round:dd roundeven:dd significand:dd sin:dd sinh:dd sqrt:dd tan:dd tanh:dd tgamma:dd trunc:dd y0:dd y1:dd \
@@ -177,24 +183,44 @@ impl Tu {
             || (name.is_some() && self.is_defined(id))
             || (self.is_generic(id) && !lacks_type)
             || self.is_intrinsic(id)
-            || self.asks_for_no_quad(id).is_some()
+            || self.asks_for_no_number(id).is_some()
     }
-    /// Whether it is to be quiet.
-    fn asks_for_no_quad(&self, id: u32) -> Option<bool> {
-        match self.name(id).strip_prefix(b"__builtin_nan")? {
-            _ if !self.is_quad(T_FLOAT128) => None,
-            b"q" | b"f128" => Some(true),
-            b"sq" | b"sf128" => Some(false),
-            _ => None,
+    #[cold]
+    pub(crate) fn note_declaration_of_builtin(&mut self, id: u32) {
+        if self.is_builtin(id) {
+            let before = self.idents[id].sym;
+            self.declared_builtins.entry(id).or_insert(before);
         }
+    }
+    /// And whether it is to be quiet.
+    fn asks_for_no_number(&self, id: u32) -> Option<(Ty, bool)> {
+        let rest = self.name(id).strip_prefix(b"__builtin_nan")?;
+        let suffix = rest.strip_prefix(b"s");
+        let ty = match suffix.unwrap_or(rest) {
+            b"q" | b"f128" if self.is_quad(T_FLOAT128) => T_FLOAT128,
+            b"f16" => T_HALF,
+            b"f16b" => T_BRAIN,
+            _ => return None,
+        };
+        Some((ty, suffix.is_none()))
     }
     /// What `__builtin_sqrtf32` and `__atomic_load_4` come to, and the type that the name has told.
     fn for_other_type(&mut self, id: u32) -> Option<(u32, Ty)> {
+        const LONGEST_NAME: usize = 64;
         let (name, target) = (self.name(id), self.g.options.target);
-        let (stem, suffix, ty): (_, &[u8], _) = if name.starts_with(b"__builtin_") {
+        let (stem, suffix, ty): (_, &[u8], _) = if name.len() > LONGEST_NAME {
+            return None;
+        } else if name.starts_with(b"__builtin_") {
             let (stem, suffix) = name.split_at(bun_highway::last_index_of_char(name, b'f')?);
             match suffix {
-                b"f16" if matches!(stem, b"__builtin_modf" | b"__builtin_sincos") => return None,
+                b"f16"
+                    if matches!(
+                        &stem[b"__builtin_".len() - 1..],
+                        b"_modf" | b"_sincos" | b"_nextafter" | b"_nexttoward"
+                    ) =>
+                {
+                    return None;
+                }
                 b"f16" => (stem, b"f", T_HALF),
                 b"f32" => (stem, b"f", T_FLOAT32),
                 b"f64" => (stem, b"", T_FLOAT64),
@@ -231,9 +257,9 @@ impl Tu {
             self.expect(RP)?;
             return Ok(Some(e));
         }
-        if let Some(is_quiet) = self.asks_for_no_quad(id) {
+        if let Some((ty, is_quiet)) = self.asks_for_no_number(id) {
             self.next()?;
-            let e = self.not_a_number(T_FLOAT128, is_quiet)?;
+            let e = self.not_a_number(ty, is_quiet)?;
             self.expect(RP)?;
             return Ok(Some(e));
         }
@@ -309,6 +335,11 @@ impl Tu {
         let full = self.name(id).to_vec();
         let name = full.strip_prefix(b"__builtin_").unwrap_or(&full);
         let (mut name, dropped) = Self::without_checks(name);
+        let classifies = matches!(name, b"isinff" | b"isinfl" | b"isnanf" | b"isnanl")
+            || name.starts_with(b"finite");
+        if classifies && name.len() != full.len() {
+            return None;
+        }
         let (sig, real) = self.signature(name)?;
         // Microsoft's headers define these.
         if self.g.options.target.follows_microsoft() {
@@ -322,15 +353,25 @@ impl Tu {
         } else {
             self.intern_str(name)
         };
+        // A label has given it another name.
+        let declared = self.lookup(plain);
+        let labelled = (self.syms[declared].kind == SY_GLOBAL
+            && self.syms[declared].val != 0
+            && self.kind(self.syms[declared].ty) == KFUNC)
+            .then(|| self.gsym_of(declared));
         let (charp, list) = (self.ptr_to(T_CHAR), self.adjust_parameter(self.t_valist));
         let (wide, complex) = (self.ptr_to(self.t_wchar), self.complex_of(real).ok()?);
         let of = |s: &Self, c: u8| match c {
             b'v' => T_VOID,
+            b'b' => T_BOOL,
             b'i' => T_INT,
             b'u' => T_UINT,
             b'f' => T_FLOAT,
             b'l' => T_LONG,
             b'L' => T_LLONG,
+            b'j' => s.t_ptrdiff,
+            b'W' if s.g.options.target.follows_microsoft() => T_USHORT,
+            b'W' => T_UINT,
             b'z' => s.t_size,
             b'p' => s.t_voidp,
             b'c' => charp,
@@ -358,7 +399,7 @@ impl Tu {
             n,
             if sig.ends_with(b".") { TF_VARIADIC } else { 0 },
         );
-        let g = self.g.link.global(name, true);
+        let g = labelled.unwrap_or_else(|| self.g.link.global(name, true));
         let fl = if matches!(name, b"abort" | b"exit" | b"_exit" | b"_Exit" | b"longjmp") {
             X_NORETURN
         } else if name == b"setjmp" {
@@ -385,9 +426,40 @@ impl Tu {
             && (s.fl & SF_STATIC != 0
                 || (self.g.bodies[s.body].is_only_for_calls && !self.is_outside_of_code())
                 || match self.idents[callee.aux].special {
-                    ..L_RETURN_ADDRESS => !self.g.options.trusts_name(self.name(callee.aux)),
+                    ..L_RETURN_ADDRESS => {
+                        !self.g.options.trusts_name(self.name(callee.aux))
+                            || !self.has_type_of_library(callee)
+                    }
                     _ => !self.g.options.target.follows_microsoft(),
                 })
+    }
+    /// As far as registers can tell.
+    fn has_type_of_library(&self, callee: Ex) -> bool {
+        let Some((signature, real)) = self.signature(self.name(callee.aux)) else {
+            return true;
+        };
+        let fits = |letter: u8, ty: Ty| {
+            let wanted = match letter {
+                b'p' | b'c' | b'w' => return self.kind(ty) == KPTR,
+                b'x' => return self.is_complex(ty) && self.t(ty).size == self.t(real).size * 2,
+                b'i' | b'u' => T_INT,
+                b'l' => T_LONG,
+                b'L' | b'j' | b'z' => T_LLONG,
+                b'f' => T_FLOAT,
+                b'd' => real,
+                b'D' => T_LDOUBLE,
+                _ => return true,
+            };
+            self.kind(ty) < KPTR && self.t(ty).mt == self.t(wanted).mt
+        };
+        let (t, letters) = (self.t(callee.ty), &signature[1..]);
+        let mut parameters = letters
+            .iter()
+            .zip(self.params.slice(t.first, t.first + t.n));
+        fits(signature[0], t.base)
+            && (t.fl & TF_OLD != 0
+                || (letters.len() as u32 == t.n + (t.fl & TF_VARIADIC != 0) as u32
+                    && parameters.all(|it| fits(*it.0, it.1.ty))))
     }
     /// The same for a function whose only parameter is complex.
     #[cold]
@@ -439,8 +511,15 @@ impl Tu {
                 };
                 Some(rvx(self.comma(c, again), self.t_voidp))
             }
+            (L_LOOKS_AT_EXCEPTIONS, _) => {
+                self.f.flags |= FN_STRICT;
+                None
+            }
             // Not every system has it.
-            (L_MEMPCPY, 3) if (0..3).all(|i| self.nd(arg(self, i)).ty == I64) => {
+            (L_MEMPCPY, 3)
+                if (0..3).all(|i| self.nd(arg(self, i)).ty == I64)
+                    && self.syms[self.lookup(id)].val == 0 =>
+            {
                 let (size, size_again) = self.twice(arg(self, 2));
                 let call = self.call_runtime("memcpy", I64, &[arg(self, 0), arg(self, 1), size]);
                 let (first, again) = self.twice(call);
@@ -448,14 +527,8 @@ impl Tu {
                 Some(rvx(self.comma(first, end), self.t_voidp))
             }
             (L_STRLEN, 1) => {
-                let d = *self.nd(arg(self, 0));
-                if d.op != GADDR || d.a != 0 {
-                    return Ok(None);
-                }
-                let end = self.g.link.top[crate::link::LITERALS];
-                self.literal_at(arg(self, 0), 1)
-                    .and_then(|at| (at..end).position(|p| self.g.link.read_array(p) == [0]))
-                    .map(|len| rvx(self.iconst(I64, len as i64), self.t_size))
+                let text = self.known_text(arg(self, 0));
+                text.map(|it| rvx(self.iconst(I64, it.len() as i64), self.t_size))
             }
             (L_ABS, 1) if self.nd(arg(self, 0)).ty <= I64 => {
                 let vt = self.nd(arg(self, 0)).ty;
@@ -546,6 +619,87 @@ impl Tu {
             _ => None,
         })
     }
+    /// Where it is, and where what is known ends.
+    fn known_text_and_more(&self, address: u32) -> Option<[u32; 2]> {
+        let (d, l) = (self.nd(address), &self.g.link);
+        let object = &l.syms[if d.op == GADDR { d.a } else { return None }];
+        if d.a == 0 {
+            return Some([self.literal_at(address, 1)?, l.top[crate::link::LITERALS]]);
+        }
+        let start = (object.addr.wrapping_sub(l.base)) as u32;
+        let is_known = object.fl & crate::link::G_CONSTANT != 0
+            && (d.imm() as u64) < object.size as u64
+            && self.is_outside_of_code();
+        is_known.then(|| [start + d.b, start + object.size])
+    }
+    /// Without the zero at its end.
+    fn known_text(&self, address: u32) -> Option<core::ops::Range<u32>> {
+        let [at, end] = self.known_text_and_more(address)?;
+        Some(at..(at..end).find(|&it| self.g.link.read_array(it) == [0])?)
+    }
+    #[cold]
+    fn value_of_function_of_text(&mut self, name: &[u8], base: u32) -> Option<u32> {
+        let args: Vec<u32> = (base..self.args.n())
+            .step_by(2)
+            .map(|i| self.args[i])
+            .collect();
+        let bytes = |it: &Self, range: core::ops::Range<u32>| {
+            let mut all = vec![0; range.len()];
+            it.g.link.read(range.start, &mut all);
+            all
+        };
+        let text = |n: u32| Some(bytes(self, self.known_text(n)?));
+        let number = |n: u32| self.is_const(n).then(|| self.nd(n).imm());
+        let memory = |n: u32, count: u32| {
+            let [at, end] = self.known_text_and_more(n)?;
+            let count = u32::try_from(number(count)?)
+                .ok()
+                .filter(|&it| it <= end - at)?;
+            Some(bytes(self, at..at + count))
+        };
+        let with_end = |n: u32| Some([&text(n)?[..], &[0]].concat());
+        let order = match (name, &args[..]) {
+            (b"strcmp", &[a, b]) => Some(text(a)?.cmp(&text(b)?)),
+            (b"strncmp", &[a, b, count]) => {
+                let (a, b, most) = (text(a)?, text(b)?, number(count)? as usize);
+                Some(a[..a.len().min(most)].cmp(&b[..b.len().min(most)]))
+            }
+            (b"memcmp", &[a, b, count]) => Some(memory(a, count)?.cmp(&memory(b, count)?)),
+            _ => None,
+        };
+        if let Some(order) = order {
+            return Some(self.iconst(I32, order as i64));
+        }
+        let found = match (name, &args[..]) {
+            (b"strchr" | b"index", &[a, c]) => {
+                bun_highway::index_of_char(&with_end(a)?, number(c)? as u8)
+            }
+            (b"strrchr" | b"rindex", &[a, c]) => {
+                bun_highway::last_index_of_char(&with_end(a)?, number(c)? as u8)
+            }
+            (b"memchr", &[a, c, count]) => {
+                bun_highway::index_of_char(&memory(a, count)?, number(c)? as u8)
+            }
+            (b"strstr", &[a, b]) => bun_highway::memmem(&text(a)?, &text(b)?),
+            _ => return None,
+        };
+        Some(match found {
+            Some(at) => self.add_off(args[0], at as i64),
+            None => self.iconst(I64, 0),
+        })
+    }
+    #[cold]
+    fn value_of_function_of_long_double(&mut self, name: &[u8], base: u32) -> Option<u32> {
+        let x = self.known_long_double(*self.args.slice(base, self.args.n()).first()?)?;
+        let value = match name {
+            b"sqrtl" => x.square_root()?,
+            b"truncl" => x.without_fraction(),
+            b"floorl" => x.floor(),
+            b"ceill" => x.neg().floor().neg(),
+            _ => return None,
+        };
+        Some(self.long_double(value))
+    }
     fn magnitude(&mut self, n: u32) -> u32 {
         let d = *self.nd(n);
         if d.op == FCONST {
@@ -561,12 +715,14 @@ impl Tu {
         let d = *self.nd(n);
         let is_known = self.is_known(n) || (d.op == GADDR && d.a == 0);
         if is_known
-            || !(self.f.template || self.g.tier.is_optimizing)
             || self.f.wants_constant
             || self.is_outside_of_code()
             || !self.may_become_known(n, 8)
         {
             return self.iconst(I32, is_known as i64);
+        } else if !(self.f.template || self.g.tier.is_optimizing) {
+            self.f.flags |= FN_ASKS_WHAT_IS_KNOWN;
+            return self.iconst(I32, 0);
         }
         let of = self.syms[self.g.bodies[self.f.body].sym];
         let has_to_be_inlined = self.f.template && of.fl & SF_ALWAYS_INLINE != 0;
@@ -594,6 +750,15 @@ impl Tu {
     /// For where nothing can be called.
     #[cold]
     pub(crate) fn value_of_function(&mut self, callee: Ex, base: u32, mt: u8) -> Option<u32> {
+        if self.is_like_any_function(callee) {
+            return None;
+        } else if !matches!(mt, F32 | F64) {
+            let name = self.name(callee.aux).to_vec();
+            return match mt {
+                F80 => self.value_of_function_of_long_double(&name, base),
+                _ => self.value_of_function_of_text(&name, base),
+            };
+        }
         let number = |&[n, _]: &[u32; 2]| match self.nd(n).op {
             FCONST => Some(self.fval(n)),
             CONST => Some(self.nd(n).imm() as f64),
@@ -602,10 +767,8 @@ impl Tu {
         let args = self.args.slice(base, self.args.n()).as_chunks().0.iter();
         let args: Vec<f64> = args.map(number).collect::<Option<_>>()?;
         let name = match mt {
-            _ if self.is_like_any_function(callee) => return None,
             F32 => self.name(callee.aux).strip_suffix(b"f")?,
-            F64 => self.name(callee.aux),
-            _ => return None,
+            _ => self.name(callee.aux),
         };
         let value = match (name, &args[..]) {
             (b"acos", [x]) => x.acos(),
@@ -658,7 +821,7 @@ impl Tu {
         while self.tok.k() != RP {
             let e = self.assignment()?;
             let mut kept = self.kept_value(e)?;
-            if self.kind(e.ty) == KFUNC {
+            if e.k == E_MEM && self.kind(e.ty) == KFUNC {
                 kept.aux = e.aux;
             }
             all.push(kept);
@@ -775,7 +938,7 @@ impl Tu {
                 let pairs = used.iter_mut().zip(one.iter().cycle());
                 pairs.for_each(|(to, from)| *to |= from);
             }
-            _ if t.mt == F80 => used[..10].fill(255),
+            _ if t.mt == F80 && self.g.options.target.arch == Arch::X64 => used[..10].fill(255),
             _ => used.fill(255),
         }
         true
@@ -923,7 +1086,9 @@ impl Tu {
     fn list_arg(&mut self) -> Res<(u32, Convention)> {
         let e = self.assignment()?;
         self.end_of_arg()?;
-        if self.kind(self.t_valist) != KARRAY {
+        if e.k == E_COND {
+            return self.err("va_list required");
+        } else if self.kind(self.t_valist) != KARRAY {
             if !self.compatible(e.ty & !3, self.t_valist) {
                 return self.err("va_list required");
             }
@@ -943,10 +1108,19 @@ impl Tu {
         self.discard(e)?;
         Ok(SEQUENTIALLY_CONSISTENT)
     }
-    fn drop_args(&mut self) -> Res {
+    pub(crate) fn drop_args(&mut self) -> Res {
         while self.tok.k() != RP {
             let e = self.arg()?;
             self.discard(e)?;
+        }
+        Ok(())
+    }
+    /// The order of `__atomic_` functions is evaluated, and the list of variables of `__sync_` functions is not.
+    fn drop_last_args(&mut self, id: u32) -> Res {
+        let mark = self.mark();
+        self.drop_args()?;
+        if self.name(id).starts_with(b"__sync_") {
+            self.rewind(mark);
         }
         Ok(())
     }
@@ -981,7 +1155,10 @@ impl Tu {
         } else if self.is_wide(ty) || a.k == E_PAIR || b.k == E_PAIR {
             let to = match store {
                 true => self.stash(r.n),
-                false => self.address_of_temp(ty),
+                false => {
+                    self.discard(r)?;
+                    self.address_of_temp(ty)
+                }
             };
             let name: &[u8] = match k {
                 PLUS => b"__bun_cc_add_overflow",
@@ -1097,7 +1274,7 @@ impl Tu {
         })
     }
     fn not_a_number(&mut self, ty: Ty, is_quiet: bool) -> Res<Ex> {
-        if self.tok.k() != STR {
+        if self.tok.k() != STR && !self.is_half(ty) {
             let (text, mt) = (self.pointer_arg()?, self.t(ty).mt);
             let name = ["nanf", "nan", "nanl", "nanf128"][(mt - F32) as usize];
             return Ok(rvx(self.call_runtime(name, mt, &[text.n]), ty));
@@ -1112,20 +1289,24 @@ impl Tu {
         let payload = u128::from_str_radix(&lossy(digits), radix).unwrap_or(0);
         let mt = self.t(ty).mt;
         let (quiet, infinity): (u128, u128) = match (mt, self.g.options.target.arch) {
+            (U16, _) if ty == T_BRAIN => (1 << 6, 0xff << 7),
+            (U16, _) => (1 << 9, 0x1f << 10),
             (F32, _) => (1 << 22, 0xff << 23),
             (F64, _) => (1 << 51, 0x7ff << 52),
             (F80, Arch::X64) => (1 << 62, 0xffff << 63),
             _ => (1 << 111, 0x7fff << 112),
         };
         let bits = match payload & (quiet - 1) {
-            0 if is_quiet && mt != V128 => {
+            0 if is_quiet && !matches!(mt, U16 | V128) => {
                 return Ok(rvx(self.fconst(mt, f64::from_bits(0x7ff8 << 48)), ty));
             }
             payload if is_quiet => infinity | quiet | payload,
             0 => infinity | quiet >> 1,
             payload => infinity | payload,
         };
-        if mt == V128 {
+        if mt == U16 {
+            return Ok(rvx(self.iconst(I32, bits as i64), ty));
+        } else if mt == V128 {
             return Ok(rvx(self.value_of_bytes(mt, &bits.to_le_bytes()), ty));
         } else if mt == F80 {
             let at = self.literal(&bits.to_le_bytes(), 16);
@@ -1142,6 +1323,11 @@ impl Tu {
         {
             return Ok(function);
         }
+        // The last parenthesis of the call stands in for the one behind the name.
+        let is_in_parentheses = self.tok.k() == RP && self.peek()?.k() == LP;
+        if is_in_parentheses {
+            self.next()?;
+        }
         self.expect(LP)?;
         let e = if (A_LOAD_N..=S_RELEASE).contains(&b) {
             let p = self.kept_pointer_arg()?;
@@ -1149,7 +1335,9 @@ impl Tu {
         } else {
             self.builtin_value(b)?
         };
-        self.expect(RP)?;
+        if !is_in_parentheses {
+            self.expect(RP)?;
+        }
         Ok(e)
     }
     extern "C" fn builtin_value(&mut self, b: u32) -> Res<Ex> {
@@ -1157,8 +1345,11 @@ impl Tu {
         let void = |n| rvx(n, T_VOID);
         match b {
             EXPECT | EXPECT_WITH => {
-                let e = self.assignment()?;
+                let mut e = self.assignment()?;
                 self.expect(lex::COMMA)?;
+                if !matches!(self.tok.k(), SMALL | NUM) && e.k == E_COND {
+                    e = self.rv(e)?;
+                }
                 let c = self.arg()?;
                 let hint = if !self.is_const(c.n) {
                     0
@@ -1170,14 +1361,8 @@ impl Tu {
                 self.discard(c)?;
                 self.drop_args()?;
                 if e.k == E_COND {
-                    return Ok(Ex { fl: hint, ..e });
-                }
-                let e = self.rv(e)?;
-                if self.nd(e.n).op == CMP
-                    && self.tok.k() == RP
-                    && matches!(self.peek()?.k(), RP | QUEST | ANDAND | OROR)
-                {
-                    return Ok(Ex { fl: hint, ..e });
+                    let bfw = IS_LONG;
+                    return Ok(Ex { fl: hint, bfw, ..e });
                 }
                 Ok(Ex {
                     fl: hint,
@@ -1192,7 +1377,7 @@ impl Tu {
                 let ty = self.type_name()?;
                 self.expect(lex::COMMA)?;
                 let e = match self.assignment()? {
-                    e if self.kind(e.ty) == KARRAY && e.k == E_MEM => e,
+                    e if e.k == E_MEM && self.kind(e.ty) == KARRAY => e,
                     e => self.rv(e)?,
                 };
                 self.bit_cast(e, ty & !3)
@@ -1205,7 +1390,7 @@ impl Tu {
             TGMATH => self.call_that_suits_types(),
             CLEAR_PADDING => self.clear_padding(),
             VA_ARG_PACK | VA_ARG_PACK_LEN => match self.g.bodies[self.f.body].pack_of_arguments {
-                Pack::Holds { count, .. } if b == VA_ARG_PACK_LEN => Ok(int(self, count as i64)),
+                Pack::Holds { count } if b == VA_ARG_PACK_LEN => Ok(int(self, count as i64)),
                 // Nothing defines that: it is an error where code is made of it.
                 _ => Ok(rvx(
                     self.call_runtime("__builtin_va_arg_pack", I32, &[]),
@@ -1242,6 +1427,18 @@ impl Tu {
                     self.f.folds = self.f.folds.wrapping_add(1);
                 }
                 Ok(rvx(n, T_INT))
+            }
+            STACK_SAVE => {
+                self.f.flags |= FN_ALLOCA;
+                Ok(rvx(
+                    self.mk(SPSAVE, I64, F_SIDE | 0x10, 0, 0, 0, 0),
+                    self.t_voidp,
+                ))
+            }
+            STACK_RESTORE => {
+                let p = self.kept_pointer_arg()?;
+                self.f.flags |= FN_ALLOCA;
+                Ok(void(self.mk(SPRESTORE, VOID, F_SIDE | 0x10, 0, p.n, 0, 0)))
             }
             CPU_INIT => Ok(int(self, 0)),
             CPU_SUPPORTS => self.cpu_supports(),
@@ -1319,11 +1516,13 @@ impl Tu {
                 Ok(void(self.mk(FENCE, VOID, F_SIDE, 0, 0, 0, 0)))
             }
             COMPATIBLE => {
+                let mark = self.mark();
                 let a = self.type_name()?;
                 self.expect(lex::COMMA)?;
                 let c = self.type_name()?;
+                self.rewind(mark);
                 let [a, c] = [a, c].map(|it| self.without_atomic(it) | 3);
-                let yes = self.compatible(a, c);
+                let yes = self.compatible_to_the_letter(a, c);
                 Ok(int(self, yes as i64))
             }
             CHOOSE => {
@@ -1598,6 +1797,7 @@ impl Tu {
                 );
                 if b == SETJMP {
                     self.f.flags |= FN_TWICE | FN_SAVE_ALL;
+                    self.f.nlabels += 1;
                     self.ir.nodes[n].x |= CALL_TWICE;
                 }
                 Ok(rvx(n, T_INT))
@@ -1645,9 +1845,14 @@ impl Tu {
                 let p = self.arg()?;
                 self.rewind(mark);
                 let object = self.t(self.t(p.ty).base);
-                let is_aligned =
-                    self.kind(p.ty) != KPTR || object.kind == KVOID || object.align as i64 >= size;
-                let yes = is_aligned && matches!(size, 1 | 2 | 4 | 8 | 16);
+                let is_aligned = match self.is_const(p.n) {
+                    true => self.nd(p.n).imm() & size.wrapping_sub(1) == 0,
+                    false => object.kind == KVOID || object.align as i64 >= size,
+                };
+                // GCC leaves those to its library.
+                let takes_pairs = b != A_ALWAYS_LOCK_FREE || !self.g.options.target.is_linux();
+                let yes =
+                    is_aligned && (matches!(size, 1 | 2 | 4 | 8) || (size == 16 && takes_pairs));
                 Ok(rvx(self.iconst(I32, yes as i64), T_BOOL))
             }
         }
@@ -1679,8 +1884,8 @@ impl Tu {
                 Ok(rvx(n, T_VOID))
             }
             A_XCHG_N | S_TAS => {
-                let v = self.arg()?;
-                self.drop_args()?;
+                let v = self.kept_arg()?;
+                self.drop_last_args(id)?;
                 self.atomic(p, v, NOP)
             }
             A_CAS_N => {
@@ -1700,7 +1905,7 @@ impl Tu {
             }
             S_BOOL_CAS | S_VAL_CAS => {
                 let (e, d) = (self.kept_arg()?, self.kept_arg()?);
-                self.drop_args()?;
+                self.drop_last_args(id)?;
                 let (e, d) = (self.conv(e, ty)?, self.conv(d, ty)?);
                 let (e, d) = (self.stash(e), self.stash(d));
                 let old = self.cas(p, e, d);
@@ -1711,7 +1916,7 @@ impl Tu {
                 })
             }
             S_RELEASE => {
-                self.drop_args()?;
+                self.drop_last_args(id)?;
                 let zero = self.iconst(vt_of(mt), 0);
                 Ok(rvx(self.store_atomic(mt, p.n, zero, true), T_VOID))
             }
@@ -1719,7 +1924,7 @@ impl Tu {
                 let i = b - A_FETCH_ADD;
                 let op = [ADD, SUB, AND, OR, XOR][(i % 5) as usize];
                 let v = self.kept_arg()?;
-                self.drop_args()?;
+                self.drop_last_args(id)?;
                 let old = self.atomic(p, v, op)?;
                 if i / 5 % 2 == 0 {
                     return Ok(old);
@@ -1729,6 +1934,34 @@ impl Tu {
                 Ok(rvx(if mt < I32 { self.ext(mt, n) } else { n }, ty))
             }
         }
+    }
+    /// `__builtin_available(macOS 14.2, iOS 17, *)`
+    #[cold]
+    pub(crate) fn whether_system_is_new_enough(&mut self) -> Res<Ex> {
+        const OLDEST_SUPPORTED: u32 = 13 << 16;
+        let (mut wanted, mut is_meant) = (0, false);
+        self.expect(LP)?;
+        while !self.eat(RP)? {
+            let word = self.spell(self.tok);
+            match self.tok.k() {
+                EOF => return self.err("')' expected"),
+                IDENT => is_meant = matches!(word, b"macOS" | b"macos" | b"macosx" | b"OSX"),
+                NUM | SMALL if is_meant => {
+                    let number = |it: &[u8]| lossy(it).parse::<u8>().unwrap_or(0) as u32;
+                    let parts = word.split(|it| !it.is_ascii_digit()).map(number);
+                    wanted = parts.zip([16, 8, 0]).map(|it| it.0 << it.1).sum();
+                }
+                _ => {}
+            }
+            self.next()?;
+        }
+        if wanted <= OLDEST_SUPPORTED {
+            return Ok(rvx(self.iconst(I32, 1), T_BOOL));
+        }
+        let text = format!(
+            "({{_Bool _availability_version_check(unsigned,unsigned*);unsigned v[2]={{1,{wanted}}};_availability_version_check(1,v);}});"
+        );
+        self.evaluate(text.as_bytes(), &[], &[])
     }
     #[cold]
     extern "C" fn string_of_core_foundation(&mut self) -> Res<Ex> {

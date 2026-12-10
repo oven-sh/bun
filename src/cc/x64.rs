@@ -1432,7 +1432,12 @@ impl<'a> Gen<'a> {
                 self.load(if c == 255 { U8 } else { U16 }, r, o);
                 return r;
             }
-            if d.op == ADD && d.ty == I64 && x.op == ADD && self.spare(I64) >= 2 {
+            if d.op == ADD
+                && d.ty == I64
+                && x.op == ADD
+                && c.unsigned_abs() < 1 << 29
+                && self.spare(I64) >= 2
+            {
                 let m = self.indexed(x).plus(c);
                 self.release(m);
                 let r = self.dst(I64, hint);
@@ -3467,7 +3472,7 @@ impl<'a> Gen<'a> {
                 }
                 S_IJMP if self.counter != 0 => {
                     self.into(s.a, RAX);
-                    self.count(Tuning::COST_OF_TURN, crate::tier::DISPATCH);
+                    self.count(Tuning::COST_OF_TURN, s.c);
                     self.rm(0xff, 0, 4, reg(RAX));
                     self.free = self.pool;
                     self.live = false;

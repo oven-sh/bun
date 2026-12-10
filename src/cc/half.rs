@@ -102,6 +102,10 @@ impl Tu {
             return self.conv(e, T_FLOAT);
         }
         let is_brain = t.base == T_BRAIN;
+        if is_brain && e.k == E_RV && from.mt == I64 {
+            e = self.kept_value(e)?;
+            e = self.apply_generic(b"__bun_cc_with_53_bits", None, vec![e])?;
+        }
         let n = match self.is_float(e.ty) {
             true => e.n,
             false => self.conv(e, if is_brain { T_DOUBLE } else { T_FLOAT })?,
@@ -144,7 +148,7 @@ impl Tu {
             return self.binop(k, l, r);
         }
         let base = self.t(ty).base;
-        let rounds = base == T_HALF && self.has(AVX512FP16, FP16);
+        let rounds = self.rounds_at_once(base);
         let (l, r) = match rounds {
             true => (self.cast(l, base)?, self.cast(r, base)?),
             false => (l, r),
@@ -160,8 +164,30 @@ impl Tu {
         }
     }
 
+    /// That shows in the values, so the machine has no say.
+    fn rounds_at_once(&self, base: Ty) -> bool {
+        let target = self.g.options.target;
+        (base == T_HALF && self.f.features & (AVX512FP16 | FP16) != 0)
+            || self.g.options.rounds_halves
+            || (base == T_HALF && target.arch == Arch::Arm64 && !target.is_linux())
+    }
+
+    /// For GCC it has the precision with which it computes.
+    pub(crate) fn literal_half(&mut self, (bits, wider): (u64, f32), ty: Ty) -> Ex {
+        let narrow = rvx(self.iconst(I32, bits as i64), ty);
+        let exact = self.half_as_float(narrow).n;
+        if self.rounds_at_once(ty)
+            || !self.g.options.target.is_linux()
+            || (self.nd(exact).op == FCONST && self.fval(exact) == wider as f64)
+        {
+            return narrow;
+        }
+        rvx(self.fconst(F32, wider as f64), ty + 4)
+    }
+
     pub(crate) fn negative_of_half(&mut self, e: Ex) -> Ex {
         let n = match self.t(e.ty).mt {
+            F32 if self.nd(e.n).op == FCONST => self.fconst(F32, -self.fval(e.n)),
             F32 => self.un(NEG, F32, 0, e.n),
             _ => {
                 let sign = self.iconst(I32, 0x8000);

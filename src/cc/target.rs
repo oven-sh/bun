@@ -214,7 +214,8 @@ impl Target {
                 Arch::Arm64 => b"#define __aarch64__ 1\n",
             },
             match self.system {
-                System::LinuxGnu | System::LinuxMusl => b"#define __linux__ 1\n",
+                System::LinuxGnu => b"#define __linux__ 1\n#define __gnu_linux__ 1\n",
+                System::LinuxMusl => b"#define __linux__ 1\n",
                 System::MacOs => b"#define __APPLE__ 1\n",
                 System::Windows => b"#define _WIN32 1\n",
             },

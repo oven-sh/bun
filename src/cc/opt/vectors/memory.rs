@@ -225,12 +225,11 @@ impl Plan<'_> {
             (it.manner, it.place, it.is_harmless) =
                 (Manner::InGroup(self.groups.len() as u32), place, true);
         }
-        let start = f.plus(
-            lowest.at.start,
-            if step > 0 || is_piece { 0 } else { end + step },
-        );
+        let ahead = if step > 0 || is_piece { 0 } else { end + step };
+        let start = f.plus(lowest.at.start, ahead);
         self.groups.push(Group {
             at: Affine { start, step },
+            offset: f.parts_of_address(lowest.at.start).1 + ahead,
             bytes: if is_piece { end } else { step.abs() } as u32,
             members,
         });
@@ -291,8 +290,7 @@ impl Plan<'_> {
         let Manner::InGroup(group) = it.manner else {
             return None;
         };
-        let offset = |address: V| f.parts_of_address(address).1;
-        let distance = offset(it.at.start) - offset(self.groups[group as usize].at.start);
+        let distance = f.parts_of_address(it.at.start).1 - self.groups[group as usize].offset;
         (distance % it.size == 0).then_some((group, distance / it.size))
     }
     /// One is made of the first members of groups like the other of those with this number.

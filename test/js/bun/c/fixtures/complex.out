@@ -2,7 +2,7 @@ folded 12 -9
 longest 1.1 0.2
 from_integer 3 0
 pair 1 2
-whole 3 -2
+whole 2 -4
 record.s 2 3
 record.d[1] 0 5
 real_only 6 0

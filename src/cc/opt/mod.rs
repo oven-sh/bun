@@ -66,7 +66,7 @@ use func::*;
 pub(crate) use library::{IS_THERE_WITH_AVX2, Library, library};
 pub(crate) use program::{Kept, Outcome, compile_all};
 use sweep::Search;
-use traits::Traits;
+use traits::{AsWritten, Traits};
 use unroll::Aim;
 
 /// A function as it has been read.
@@ -365,7 +365,7 @@ fn settle(f: &mut Func, c: Cfg, world: &World<'_>, is_late: bool) -> Cfg {
 }
 
 /// None if that is left to the baseline.
-fn prepare(input: &Input, world: &World<'_>) -> Option<(Func, Cfg)> {
+fn prepare(input: &Input, world: &World<'_>) -> Option<(Func, Cfg, AsWritten)> {
     #[cfg(debug_assertions)]
     if debug::is_left_out(input.header.func, world) {
         return None;
@@ -381,6 +381,10 @@ fn prepare(input: &Input, world: &World<'_>) -> Option<(Func, Cfg)> {
     }
     pass!(f, world, "built", ());
     pass!(f, world, "rename", rename::rename(f, &c));
+    let written = match world.link.runs_here() {
+        true => AsWritten::of(f, &c, world),
+        false => AsWritten::default(),
+    };
     if c.is_irreducible
         && optional!(
             f,
@@ -396,7 +400,8 @@ fn prepare(input: &Input, world: &World<'_>) -> Option<(Func, Cfg)> {
     let c = save_calls(f, c, world, Phase::Early);
     let c = split_slots(f, c, world, Phase::Early);
     cfg::find_cold_blocks(f, &c);
-    Some(compact(f, &c))
+    let (f, c) = compact(f, &c);
+    Some((f, c, written))
 }
 
 fn split_slots(f: &mut Func, mut c: Cfg, world: &World<'_>, phase: Phase) -> Cfg {

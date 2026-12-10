@@ -121,6 +121,8 @@ enum Manner {
 struct Group {
     /// The lowest address.
     at: Affine,
+    /// Its distance from what the addresses of the members have in common.
+    offset: i64,
     /// In each turn. What lies between them and those of the next turn is left alone.
     bytes: u32,
     /// By their numbers, in the order of the addresses.
@@ -316,6 +318,7 @@ impl Shape {
         };
         let fits = |&b: &B| {
             c.loop_of[b as usize] == number
+                && f.block(b).has_avx2 == f.block(head).has_avx2
                 && f.block(b).insts.iter().all(is_plain)
                 && f.block(b).phis.iter().all(|&it| f.ty(it) <= F64)
                 && (b == test || f.block(b).succs.iter().all(|&to| c.is_in(to, number)))
@@ -728,6 +731,8 @@ impl<'a> Plan<'a> {
         {
             return no();
         }
+        // What happens in one scope and in another is no longer in order.
+        (self.accesses.iter()).for_each(|it| f.keep_apart(it.at.start));
         #[cfg(debug_assertions)]
         super::debug::tell("why", format_args!("vectors: {most} lanes"));
 

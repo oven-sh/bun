@@ -1058,6 +1058,27 @@ describe("flags", () => {
     ["-fpack-struct=2", "sizeof(struct { char x; int y; })", 6],
     ["-mms-bitfields", "sizeof(struct { char x : 1; int y : 1; })", 8],
     ["-bt10 -Xlinker -x -z now", "sizeof(struct __attribute__((ms_struct)) { char x : 1; int y : 1; })", 8],
+    ["-g", "__BUNC__ > 1000000", 1],
+    ["-U__BUNC__ -D__BUNC__=2", "__BUNC__", 2],
+    ["--std=c99", "__STDC_VERSION__", 199901],
+    ["-O0", "__NO_INLINE__", 1],
+    ["-O0 -Os", "__OPTIMIZE__ + __OPTIMIZE_SIZE__", 2],
+    ["-Ofast", "__FAST_MATH__ + __FINITE_MATH_ONLY__ + __NO_MATH_ERRNO__", 3],
+    ["-ffast-math -fno-finite-math-only", "__FAST_MATH__ + __FINITE_MATH_ONLY__", 1],
+    ["-fno-inline", "__NO_INLINE__", 1],
+    ["-ffreestanding -fhosted", "__STDC_HOSTED__", 1],
+    ["-Xpreprocessor -DA=3 -Wp,-MD,there-is-none/a.d,-DB=4", "A + B", 7],
+    ["-falign-functions=256", "(int)((__UINTPTR_TYPE__)f % 256)", 0],
+    ["-fshort-wchar", "__WCHAR_MAX__", 65535],
+    ["-fpack-struct", "sizeof(struct { char x; int y; })", 5],
+    ["-std=gnu89 -std=gnu99", "__GNUC_STDC_INLINE__", 1],
+    ['-std=c11 -DR=\\"ab\\"', 'sizeof R"(c)"', 6],
+    ["-fexcess-precision=16", "({ volatile _Float16 a = 2048, b = 1; (int)(a + b + b); })", 2048],
+    [
+      "-ftrivial-auto-var-init=zero",
+      '({ volatile char *a = __builtin_alloca(1); int b[64]; __asm__ volatile("" :: "r"(b) : "memory"); int c = 0; for (int i = 0; i < 64; i++) c |= b[i]; c; })',
+      0,
+    ],
     ["-std=c11 -Wl,--export-all-symbols -g -O2 -Wall -fPIC -m64 -arch x -o x -lthere-is-none -lm", "9", 9],
   ])("%s", (flags, expression, expected) => {
     const source = `#include <limits.h>\nstruct a { int x; }; int f(void) { return ${expression}; }`;
@@ -1093,6 +1114,35 @@ describe("flags", () => {
     expect(call(files, options)).toBe(54321);
   });
 
+  it("have their order", () => {
+    const files = {
+      "f.c": `#include "who.h"\nint z = 1;\nint f(void) { return WHO + A + B + sizeof __FILE__ * 1000; }`,
+      "a/who.h": "#define WHO 1",
+      "b/who.h": "#define WHO 2",
+      "included.h": "#ifdef LATER\n#define A 10\n#endif",
+      "macros.h": "#define B 100\nint z = 2;",
+    };
+    const options = (dir: string) => ({
+      flags: [
+        `-I${dir}/a -iquote ${dir}/b -include ${dir}/included.h -imacros ${dir}/macros.h -DLATER`,
+        `-fmacro-prefix-map=${dir}=`,
+      ].map(it => it.replaceAll("\\", "\\\\")),
+    });
+    expect(call(files, options)).toBe(5112);
+  });
+
+  it("say what is in a file", () => {
+    const files = {
+      "f.c": "extern int a, b; int g(void); int f(void) { return a + b + g(); }",
+      "g.txt": "int g(void) { return 1; }",
+      "a.txt": ".data\n.balign 4\n.globl a, _a\na: _a: .long GIVEN\n",
+      "b.txt": "#define B 100\n.data\n.balign 4\n.globl b, _b\nb: _b: .long B\n",
+    };
+    const flags = (dir: string) =>
+      `-Wa,--defsym,GIVEN=10 -x c ${dir}/g.txt -x assembler ${dir}/a.txt -x assembler-with-cpp ${dir}/b.txt -x none`;
+    expect(call(files, dir => ({ flags: flags(dir.replaceAll("\\", "/")) }))).toBe(111);
+  });
+
   it.skipIf(isWindows)("name the root of the system", () => {
     const files = { "f.c": "#include <a.h>\nint f(void) { return A; }", "root/usr/include/a.h": "#define A 1" };
     expect(call(files, dir => ({ flags: `--sysroot=${dir}/root` }))).toBe(1);
@@ -1105,6 +1155,11 @@ describe("flags", () => {
     [{ flags: "-mpreferred-stack-boundary=6" }, "unsupported: -mpreferred-stack-boundary=6"],
     [{ flags: "-funsigned-bitfields" }, "unsupported: -funsigned-bitfields"],
     [{ flags: "-fexec-charset=latin1" }, "unsupported: -fexec-charset=latin1"],
+    [{ flags: "-masm=intel" }, "unsupported: -masm=intel"],
+    [{ flags: "-mfpmath=387" }, "unsupported: -mfpmath=387"],
+    [{ flags: "-finstrument-functions" }, "unsupported: -finstrument-functions"],
+    [{ flags: "-x c++" }, "unsupported: -x c++"],
+    [{ flags: "-Wa,--32" }, "unsupported: --32"],
     [{ flags: "-Wl,--wrap=f" }, "unsupported: --wrap=f"],
     [{ library: "there-is-none" }, 'could not load the library "there-is-none"'],
     [{ source: "there-is-none.c" }, 'could not read "there-is-none.c"'],

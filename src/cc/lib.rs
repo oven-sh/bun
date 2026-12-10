@@ -24,6 +24,7 @@ mod init;
 mod inline;
 mod intrinsic;
 mod ir;
+mod layout;
 mod lex;
 mod library;
 mod link;

@@ -17,6 +17,7 @@ struct Definition {
     body: Vec<u8>,
 }
 
+#[derive(Clone)]
 pub(super) struct Macro {
     definition: Arc<Definition>,
     uses: u32,

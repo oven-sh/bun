@@ -2734,7 +2734,7 @@ impl<'a> Gen<'a> {
                     let mut r = REGISTER_OF_TARGET;
                     if self.counter != 0 {
                         self.into(s.a, r);
-                        self.count(Tuning::COST_OF_TURN, crate::tier::DISPATCH);
+                        self.count(Tuning::COST_OF_TURN, s.c);
                     } else {
                         r = self.val(s.a, NONE);
                     }

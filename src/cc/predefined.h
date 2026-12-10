@@ -218,21 +218,43 @@
 #define __INT_LEAST8_WIDTH__ 8
 #define __UINT_LEAST8_MAX__ __UINT8_MAX__
 #define __UINT_LEAST8_TYPE__ __UINT8_TYPE__
+#ifdef __gnu_linux__
+#define __INT_FAST16_MAX__ __INT64_MAX__
+#define __INT_FAST16_TYPE__ __INT64_TYPE__
+#define __INT_FAST16_WIDTH__ 64
+#define __UINT_FAST16_MAX__ __UINT64_MAX__
+#define __UINT_FAST16_TYPE__ __UINT64_TYPE__
+#elif defined __linux__
+#define __INT_FAST16_MAX__ __INT32_MAX__
+#define __INT_FAST16_TYPE__ __INT32_TYPE__
+#define __INT_FAST16_WIDTH__ 32
+#define __UINT_FAST16_MAX__ __UINT32_MAX__
+#define __UINT_FAST16_TYPE__ __UINT32_TYPE__
+#else
 #define __INT_FAST16_MAX__ __INT16_MAX__
 #define __INT_FAST16_TYPE__ __INT16_TYPE__
 #define __INT_FAST16_WIDTH__ 16
 #define __UINT_FAST16_MAX__ __UINT16_MAX__
 #define __UINT_FAST16_TYPE__ __UINT16_TYPE__
+#endif
 #define __INT_LEAST16_MAX__ __INT16_MAX__
 #define __INT_LEAST16_TYPE__ __INT16_TYPE__
 #define __INT_LEAST16_WIDTH__ 16
 #define __UINT_LEAST16_MAX__ __UINT16_MAX__
 #define __UINT_LEAST16_TYPE__ __UINT16_TYPE__
+#ifdef __gnu_linux__
+#define __INT_FAST32_MAX__ __INT64_MAX__
+#define __INT_FAST32_TYPE__ __INT64_TYPE__
+#define __INT_FAST32_WIDTH__ 64
+#define __UINT_FAST32_MAX__ __UINT64_MAX__
+#define __UINT_FAST32_TYPE__ __UINT64_TYPE__
+#else
 #define __INT_FAST32_MAX__ __INT32_MAX__
 #define __INT_FAST32_TYPE__ __INT32_TYPE__
 #define __INT_FAST32_WIDTH__ 32
 #define __UINT_FAST32_MAX__ __UINT32_MAX__
 #define __UINT_FAST32_TYPE__ __UINT32_TYPE__
+#endif
 #define __INT_LEAST32_MAX__ __INT32_MAX__
 #define __INT_LEAST32_TYPE__ __INT32_TYPE__
 #define __INT_LEAST32_WIDTH__ 32
@@ -331,6 +353,9 @@
 #define __WINT_WIDTH__ 16
 #define __FUNCDNAME__ __func__
 #define __FUNCSIG__ __func__
+#define L__FUNCTION__ L"" __FUNCTION__
+#define L__FUNCSIG__ L"" __FUNCTION__
+#define __FUNCTIONW__ L"" __FUNCTION__
 #define __assume(x) (__builtin_constant_p(x) && !(x) ? __builtin_unreachable() : (void)0)
 #define __cdecl
 #define __fastcall
@@ -339,22 +364,42 @@
 #define __int32 int
 #define __int64 long long
 #define __int8 char
-#define __noop(...) 0
 #define __bun_cc_pragma(...) _Pragma(#__VA_ARGS__)
 #define __pragma(...) __bun_cc_pragma(__VA_ARGS__)
 #define __ptr32 __attribute__((__ptr32__))
 #define __ptr64
 #define __sptr
 #define __stdcall
+#define __thiscall
 #define __unaligned
 #define __uptr
-#define __vectorcall
+#define __vectorcall __attribute__((__vectorcall__))
 #define __w64
+#define __wchar_t unsigned short
+#define __builtin_alignof __alignof__
+#define __identifier(x) x
+#define _alignof __alignof__
 #define _cdecl
 #define _declspec __declspec
+#define _except __except
 #define _fastcall
+#define _finally __finally
+#define _forceinline __forceinline
 #define _inline __inline__
+#define _int16 short
+#define _int32 int
+#define _int64 long long
+#define _int8 char
+#define _leave __leave
+#define _ptr32 __ptr32
+#define _ptr64
+#define _restrict __restrict
 #define _stdcall
+#define _thiscall
+#define _try __try
+#define _unaligned
+#define _vectorcall __vectorcall
+#define _w64
 #endif
 #ifdef __x86_64__
 #define __ATOMIC_HLE_ACQUIRE 65536
@@ -449,7 +494,6 @@
 #define __WINT_TYPE__ unsigned int
 #define __WINT_UNSIGNED__ 1
 #define __PIE__ 2
-#define __gnu_linux__ 1
 #define __linux 1
 #define __pie__ 2
 #define __unix 1
@@ -470,6 +514,27 @@
 #define __UINT64_TYPE__ long long unsigned int
 #endif
 #ifdef __APPLE__
+#define TARGET_IPHONE_SIMULATOR 0
+#define TARGET_OS_DRIVERKIT 0
+#define TARGET_OS_EMBEDDED 0
+#define TARGET_OS_IOS 0
+#define TARGET_OS_IPHONE 0
+#define TARGET_OS_LINUX 0
+#define TARGET_OS_MAC 1
+#define TARGET_OS_MACCATALYST 0
+#define TARGET_OS_NANO 0
+#define TARGET_OS_OSX 1
+#define TARGET_OS_SIMULATOR 0
+#define TARGET_OS_TV 0
+#define TARGET_OS_UIKITFORMAC 0
+#define TARGET_OS_UNIX 0
+#define TARGET_OS_VISION 0
+#define TARGET_OS_WATCH 0
+#define TARGET_OS_WIN32 0
+#define TARGET_OS_WINDOWS 0
+#define _Nonnull
+#define _Null_unspecified
+#define _Nullable
 #define __APPLE_CC__ 6000
 #define __CONSTANT_CFSTRINGS__ 1
 #define __DYNAMIC__ 1
@@ -481,6 +546,27 @@
 #define __WINT_MAX__ 2147483647
 #define __WINT_MIN__ (-__WINT_MAX__ - 1)
 #define __WINT_TYPE__ int
+#define __building_module(x) 0
+#define __bun_cc_is_apple 1
+#define __bun_cc_is_darwin 1
+#define __bun_cc_is_macos 1
+#define __bun_cc_is_macosx 1
+#define __bun_cc_is_unknown 1
+#ifdef __x86_64__
+#define __bun_cc_is_x86_64 1
+#else
+#define __bun_cc_is_aarch64 1
+#define __bun_cc_is_arm64 1
+#endif
+#define __has_warning(x) 0
+#define __is_identifier(x) __bun_cc_is_identifier(x)
+#define __is_target_arch(x) __bun_cc_is_##x
+#define __is_target_environment(x) __bun_cc_is_##x
+#define __is_target_os(x) __bun_cc_is_##x
+#define __is_target_vendor(x) __bun_cc_is_##x
+#define __nonnull
+#define __null_unspecified
+#define __nullable
 #endif
 #if defined __x86_64__ && !defined _WIN32
 #define __FLT64X_DECIMAL_DIG__ 21

@@ -18,7 +18,7 @@ static void show(const char *what, double real, double imaginary) {
 static _Complex double folded = (1.0 + 2.0i) * (3 - 4.0i) / (0.5 + 0.5i) - 1;
 static _Complex long double longest = 1.1L + 2.0Li * 0.1L;
 static _Complex float from_integer = 3, pair = {1, 2};
-static const _Complex int whole = (7 + 4i) / (1 + 2i);
+static const _Complex int whole = (8 + 4i) / 2i;
 static struct { char c; _Complex short s; _Complex double d[2]; } record = {1, 2 + 3i, {4, 5.0i}};
 static double real_only = 6 + 7.0i;
 static int compared[1.5L > 1.25L && (int)2.9L == 2 ? 2 : -1];

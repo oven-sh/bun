@@ -2,6 +2,7 @@
 #include_next <float.h>
 #elif !defined _FLOAT_H
 #define _FLOAT_H
+#define _FLOAT_H___
 #define FLT_MANT_DIG __FLT_MANT_DIG__
 #define FLT_DIG __FLT_DIG__
 #define FLT_EPSILON __FLT_EPSILON__
@@ -39,7 +40,11 @@
 #define LDBL_TRUE_MIN __LDBL_DENORM_MIN__
 #define LDBL_HAS_SUBNORM 1
 #define FLT_RADIX 2
+#ifdef __linux__
+#define FLT_ROUNDS 1
+#else
 #define FLT_ROUNDS __builtin_flt_rounds()
+#endif
 #define FLT_EVAL_METHOD 0
 #define DECIMAL_DIG __DECIMAL_DIG__
 #endif

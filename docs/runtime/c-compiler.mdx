@@ -94,7 +94,14 @@ int main(void) {
 
 ### Dialect
 
-On Linux and macOS Bun compiles the dialect of GCC. `__GNUC__` is 12, and `__OPTIMIZE__` is always defined. `_Float128` is available on Linux.
+On Linux and macOS Bun compiles the dialect of GCC. `__GNUC__` is 12, and `__OPTIMIZE__` is defined unless `cc()` is given `-O0`. `_Float128` is available on Linux.
+
+To tell Bun from other compilers, check for `__BUNC__`. It is defined on all platforms, as `major * 1000000 + minor * 1000 + patch` of the version of Bun that compiles the file:
+
+```c
+#if __BUNC__ >= 1004006 // Bun 1.4.6 or later
+#endif
+```
 
 ### SIMD
 

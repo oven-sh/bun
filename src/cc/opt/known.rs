@@ -242,7 +242,13 @@ impl Func {
             CONST => Known::exactly(d.imm()),
             LOAD => known_of_type(d.x),
             SLOT => {
-                let align = self.slots[d.a as usize].align.max(1) as u64;
+                let it = self.slots[d.a as usize];
+                let most = if matches!(it.home, Home::Frame) {
+                    16
+                } else {
+                    8
+                };
+                let align = it.align.clamp(1, most) as u64;
                 Known::between(4096, 1 << 60).with_zeros(align - 1)
             }
             GADDR if d.x & MAY_BE_NULL != 0 => Known::between(0, 1 << 60),

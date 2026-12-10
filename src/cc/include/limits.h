@@ -1,5 +1,6 @@
 #ifndef _GCC_LIMITS_H_
 #define _GCC_LIMITS_H_
+#define _LIMITS_H___
 #ifdef _WIN32
 #include <vcruntime.h>
 #define MB_LEN_MAX 5
@@ -46,6 +47,14 @@
 #define LLONG_MAX 9223372036854775807LL
 #define LLONG_MIN (-LLONG_MAX - 1LL)
 #define ULLONG_MAX 18446744073709551615ULL
+#if defined _GNU_SOURCE || (!defined __GNU_LIBRARY__ && !defined __STRICT_ANSI__)
+#undef LONG_LONG_MAX
+#undef LONG_LONG_MIN
+#undef ULONG_LONG_MAX
+#define LONG_LONG_MAX LLONG_MAX
+#define LONG_LONG_MIN LLONG_MIN
+#define ULONG_LONG_MAX ULLONG_MAX
+#endif
 #if (__STDC_VERSION__ > 201710L || defined __STDC_WANT_IEC_60559_BFP_EXT__) && !defined CHAR_WIDTH
 #define CHAR_WIDTH 8
 #define SCHAR_WIDTH 8

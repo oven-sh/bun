@@ -6,6 +6,9 @@ use crate::ir::*;
 use crate::target::Arch;
 use crate::*;
 
+/// By statement and node.
+type Known = std::collections::BTreeMap<[u32; 2], Option<i64>>;
+
 /// In a description.
 pub(crate) fn letter_for(size: u32) -> char {
     b"bwdqxy"[size.ilog2() as usize] as char
@@ -68,15 +71,30 @@ impl Tu {
     }
 
     /// The value that an operand of this statement has whenever it runs.
-    fn value_in(&mut self, f: &FnIr, statement: u32, n: u32) -> Option<i64> {
+    fn value_in(&mut self, f: &FnIr, statement: u32, n: u32, known: &mut Known) -> Option<i64> {
+        if let Some(&value) = known.get(&[statement, n]) {
+            return value;
+        }
+        let value = self.find_value_in(f, statement, n, known);
+        known.insert([statement, n], value);
+        value
+    }
+
+    fn find_value_in(
+        &mut self,
+        f: &FnIr,
+        statement: u32,
+        n: u32,
+        known: &mut Known,
+    ) -> Option<i64> {
         let d = *self.nd(n);
         match d.op {
             _ if self.stack_is_exhausted() => None,
             CONST => Some(d.imm()),
             ADD..=SAR if d.ty == I32 => {
                 let (a, b) = (
-                    self.value_in(f, statement, d.a)?,
-                    self.value_in(f, statement, d.b)?,
+                    self.value_in(f, statement, d.a, known)?,
+                    self.value_in(f, statement, d.b, known)?,
                 );
                 self.fold(d.op, d.ty, a, b).map(|it| it as i32 as i64)
             }
@@ -95,7 +113,7 @@ impl Tu {
                 let is_parameter = (0..f.nparams).any(|i| self.ir.extra[f.params + i * 4] == d.a);
                 let value = self.nd(all[at].a).b;
                 ((count == 1 && !is_parameter) || is_straight())
-                    .then(|| self.value_in(f, at as u32, value))?
+                    .then(|| self.value_in(f, at as u32, value, known))?
             }
             _ => None,
         }
@@ -110,10 +128,11 @@ impl Tu {
         }
         let p = self.g.link.patterns.at(d.a);
         for i in 0..d.c {
-            let operand = *self.nd(self.ir.extra[d.b + i]);
+            let (n, mut known) = (self.ir.extra[d.b + i], Known::new());
+            let operand = *self.nd(n);
             if self.g.link.patterns.how(p, p.results + i) & (H_NUMBER | H_OR_REGISTER) == H_NUMBER
                 && operand.op != CONST
-                && let Some(value) = self.value_in(f, statement, self.ir.extra[d.b + i])
+                && let Some(value) = self.value_in(f, statement, n, &mut known)
             {
                 self.ir.extra[d.b + i] = self.iconst(operand.ty, value);
             }
@@ -129,6 +148,28 @@ impl Tu {
                 self.find_constants_in(f, i, s.a);
             }
         }
+    }
+
+    fn lacks_constants_in(&self, n: u32) -> bool {
+        let (d, patterns) = (self.nd(n), &self.g.link.patterns);
+        let mut does = (d.op, d.x) == (ASM, HAS_CODE) && self.has_holes(d.a);
+        for i in 0..d.c * (d.op == INSN) as u32 {
+            let p = patterns.at(d.a);
+            does |= patterns.how(p, p.results + i) & (H_NUMBER | H_OR_REGISTER) == H_NUMBER
+                && self.nd(self.ir.extra[d.b + i]).op != CONST;
+        }
+        each_child!(d, self.ir.extra, |c| does |= self.lacks_constants_in(c));
+        does
+    }
+
+    /// The optimizer may find them.
+    pub(crate) fn lacks_constants(&self, flags: u32) -> bool {
+        flags & (FN_NEEDS_CONSTANTS | FN_TOO_DEEP) == FN_NEEDS_CONSTANTS
+            && self.ir.stmts.all().iter().any(|s| match s.op {
+                S_NOP | S_LABEL | S_JMP | S_SCOPE => false,
+                S_RET2 => self.lacks_constants_in(s.a) || self.lacks_constants_in(s.b),
+                _ => self.lacks_constants_in(s.a),
+            })
     }
 
     fn fold_instruction(&mut self, effects: u32, ty: u8, base: u32) -> Option<u32> {

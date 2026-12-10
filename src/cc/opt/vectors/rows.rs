@@ -916,6 +916,16 @@ impl Finder<'_> {
             return false;
         }
         for Joined { old, new, behind } in change.stores {
+            if !old.contains(&behind) {
+                // The scope may have come to an end by then.
+                let first = old.iter().map(|&it| order.place_of(f, it)).min();
+                let (b, last) = (f.block_of[behind], order.place_of(f, behind));
+                for at in first.unwrap_or(last)..=last {
+                    for it in Vec::from_iter(f.operands(f.block(b).insts[at])) {
+                        f.keep_apart(it);
+                    }
+                }
+            }
             old.iter()
                 .for_each(|&it| f.insts[it] = Inst::new(NOP, VOID, 0, 0, 0, 0));
             let (b, next) = (f.block_of[behind], order.place_of(f, behind) + 1);

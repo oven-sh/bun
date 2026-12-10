@@ -2,7 +2,7 @@ use crate::asm::is_assembly;
 use crate::entries::Engine;
 use crate::features::{self, Features};
 use crate::ir::{AGG, F64, FN_ASM, FnIr, I8, I32, Ir, labels_of_asm};
-use crate::lex::{Text, tidy};
+use crate::lex::{KindOfText, Text, tidy};
 use crate::link::{G_FUNC, G_OF_OBJECT, G_POINTED_TO, Link, hash};
 use crate::object::{Place, Surroundings};
 use crate::pp::{File, OWN_HEADERS};
@@ -15,6 +15,7 @@ use crate::util::{UVec, lossy};
 use crate::{arm64, inline, stmt, tier, x64};
 use bun_sort::SortByNumber;
 use core::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 /// Where the text of a file is appended.
@@ -177,6 +178,9 @@ const MOST_BYTES_COMPILED_AT_ONCE: u64 = 1 << 20;
 #[derive(Clone, Default)]
 pub struct Options {
     pub target: Target,
+    /// Major, minor and patch.
+    pub version_of_bun: [u32; 3],
+    pub(crate) quote_include_dirs: Vec<Vec<u8>>,
     pub include_dirs: Vec<Vec<u8>>,
     pub(crate) first_system_include_dirs: Vec<Vec<u8>>,
     /// Searched after the compiler's own headers.
@@ -187,27 +191,43 @@ pub struct Options {
     pub library_dirs: Vec<Vec<u8>>,
     pub system_library_dirs: Vec<Vec<u8>>,
     pub libraries: Vec<Library>,
-    /// Read ahead of every file: what `-D`, `-U` and `-include` stand for.
-    pub(crate) prelude: Vec<u8>,
+    pub(crate) predefined: Vec<(&'static [u8], Option<&'static [u8]>)>,
+    /// The directives for which `-D` and `-U`, `-imacros`, and `-include` stand.
+    pub(crate) definitions: Vec<u8>,
+    pub(crate) read_for_macros: Vec<u8>,
+    pub(crate) included: Vec<u8>,
+    pub(crate) ahead_of_assembly: Vec<Vec<u8>>,
+    /// In `__FILE__`, and what takes their place.
+    pub(crate) prefixes_of_files: Vec<[Vec<u8>; 2]>,
+    /// What `-x` has said last, and ahead of each file among the flags.
+    pub(crate) language: Option<Language>,
+    pub(crate) languages: Vec<(Vec<u8>, Option<Language>)>,
+    pub(crate) alignment_of_functions: u32,
+    pub(crate) packs_members: bool,
     pub(crate) char_is_unsigned: Option<bool>,
     /// Of the processor.
     pub(crate) features: Features,
     pub(crate) common: bool,
     pub(crate) gnu89_inline: bool,
     pub(crate) is_c23: bool,
+    /// A flag says so.
+    pub(crate) is_older_than_c23: bool,
     pub(crate) is_c90: bool,
+    pub(crate) is_older_than_c11: bool,
+    pub(crate) finite_loops: Option<bool>,
+    pub(crate) clears_variables: bool,
     pub(crate) is_strict: bool,
     pub(crate) lacks_asm: bool,
     pub(crate) not_built_in: Vec<Vec<u8>>,
-    pub(crate) ms_bitfields: bool,
+    pub(crate) ms_bitfields: Option<bool>,
     pub(crate) ms_extensions: bool,
     pub(crate) no_builtin: bool,
+    pub(crate) rounds_halves: bool,
     pub(crate) no_math_errno: bool,
     pub(crate) reasons_to_be_strict: u8,
     pub(crate) no_system_headers: bool,
     pub(crate) pack: u8,
     pub(crate) prefers_archives: bool,
-    pub(crate) short_enums: bool,
     pub(crate) short_wchar: bool,
     /// Of functions that are not exported, in what is relocatable.
     pub leaves_out_names: bool,
@@ -222,16 +242,50 @@ pub struct Options {
     pub(crate) needs_optimizer_to_link: bool,
     /// The braces in the text of a function need not pair up.
     pub(crate) expands_what_is_skipped: bool,
+    pub(crate) former_error: Option<Diagnostic>,
     /// For `Export::entry`.
     pub entries_for: Option<Engine>,
 }
 
+#[derive(Copy, Clone, PartialEq)]
+pub(crate) enum Language {
+    C,
+    Assembly,
+    AssemblyWithMacros,
+}
+
 impl Options {
+    /// None if the contents have to tell.
+    pub(crate) fn language_of(&self, path: &[u8]) -> Option<Language> {
+        let said = match self.languages.iter().find(|it| it.0 == path) {
+            Some(it) => it.1,
+            None => self
+                .language
+                .filter(|&it| it != Language::C && is_assembly(path)),
+        };
+        said.or_else(|| match path {
+            [.., b'.', b'c'] => Some(Language::C),
+            [.., b'.', b's'] => Some(Language::Assembly),
+            _ => is_assembly(path).then_some(Language::AssemblyWithMacros),
+        })
+    }
+    pub(crate) fn kind_of_text(&self, path: &[u8]) -> KindOfText {
+        match self.language_of(path) {
+            Some(Language::Assembly) => KindOfText::Assembly,
+            _ if self.target.follows_microsoft() => KindOfText::OfMicrosoft,
+            _ => KindOfText::Usual,
+        }
+    }
     /// False if another attempt would end the same way.
     pub fn change_after(&mut self, error: &Diagnostic) -> bool {
         match error.remedy {
             Some(Remedy::OptimizeToLink) => self.needs_optimizer_to_link = true,
-            Some(Remedy::ExpandWhatIsSkipped) => self.expands_what_is_skipped = true,
+            Some(Remedy::ExpandWhatIsSkipped) => {
+                self.expands_what_is_skipped = true;
+                let is_due_to_skipping = error.message.starts_with("unsupported: ")
+                    || error.message == "unexpected brace";
+                self.former_error = (!is_due_to_skipping).then(|| error.clone());
+            }
             None => {}
         }
         error.remedy.is_some()
@@ -327,6 +381,8 @@ pub(crate) struct Global {
     pub(crate) lazy: bool,
     /// Keeps the tokens of a skipped body instead of pairing up braces in the text.
     pub(crate) expands_bodies: bool,
+    /// By path, for functions are read again while the program runs.
+    pub(crate) resources: BTreeMap<Vec<u8>, Option<Vec<u8>>>,
     /// Bodies that have been skipped.
     pub(crate) to_check: Vec<u32>,
     pub(crate) stack_limit: usize,
@@ -337,6 +393,8 @@ pub(crate) struct Global {
     /// By the hash of the path.
     pub(crate) file_index: Vec<(u32, u32, Vec<u8>)>,
     pub(crate) include_dirs: Vec<Vec<u8>>,
+    /// Those ahead of it are for names in quotation marks.
+    pub(crate) first_plain_dir: i32,
     pub(crate) first_system_dir: i32,
     pub(crate) framework_dirs: Vec<Vec<u8>>,
     /// All but the one that is being read.
@@ -366,7 +424,7 @@ pub(crate) struct Global {
     pub(crate) may_define_labels: Vec<u32>,
     pub(crate) statements_read: u32,
     pub(crate) spare: Vec<Ir>,
-    pub(crate) statics: UVec<[u32; 3]>,
+    pub(crate) statics: UVec<crate::decl::Static>,
     /// The symbol, the translation unit, the type.
     pub(crate) exported: UVec<[u32; 3]>,
     /// Where the code of the baseline starts, the symbol, the file.
@@ -530,15 +588,16 @@ impl Compiler {
             features_of_machine: ways.map_or(0, |_| features::of_this_machine()),
             link: Link::new(host, options.target, memory),
             expands_bodies: options.expands_what_is_skipped,
+            resources: BTreeMap::new(),
             options,
             stack_limit,
             text: Text::new(),
             bodies: UVec::with_first(1, stmt::Body::NONE),
-            statics: UVec::with_first(64, [0; 3]),
+            statics: UVec::with_first(64, Default::default()),
             ..Global::default()
         };
         let o = &g.options;
-        let inline: &[u8] = if o.gnu89_inline {
+        let inline: &[u8] = if o.has_inline_of_gnu89() {
             b"#define __GNUC_GNU_INLINE__ 1\n"
         } else {
             b"#define __GNUC_STDC_INLINE__ 1\n"
@@ -549,8 +608,13 @@ impl Compiler {
             true => b"\n#define __STRICT_ANSI__ 1\n",
             false => b"\n",
         };
-        g.prelude = (g.text).add(&[first, arch, system, rest, inline, &features, &o.prelude]);
-        g.first_system_dir = o.include_dirs.len() as i32;
+        let [major, minor, patch] = o.version_of_bun;
+        let version = major * 1_000_000 + minor * 1000 + patch;
+        let version = format!("#define __BUNC__ {version}\n").into_bytes();
+        let mut prelude = o.prelude();
+        g.prelude = (g.text).add(&[
+            first, arch, system, rest, inline, &version, &features, &prelude,
+        ]);
         let mut own = vec![OWN_HEADERS.to_vec()];
         if o.target.follows_microsoft() {
             own.push([OWN_HEADERS, b"windows/"].concat());
@@ -565,13 +629,25 @@ impl Compiler {
             let dirs = lists.iter().copied().flatten();
             dirs.map(|dir| [dir, slash(dir)].concat()).collect()
         };
-        g.include_dirs = with_slashes(&[
-            &o.include_dirs,
+        // A directory is searched once, and as one of the system if it is that as well.
+        let without_repeats = |all: Vec<Vec<u8>>, elsewhere: &[Vec<u8>]| {
+            let is_new = |(i, it): &(usize, &Vec<u8>)| {
+                !(all[..*i].iter().chain(elsewhere)).any(|other| other == *it)
+            };
+            Vec::from_iter(all.iter().enumerate().filter(is_new).map(|it| it.1.clone()))
+        };
+        let of_the_system = with_slashes(&[
             &o.first_system_include_dirs,
             &own,
             of_system(&o.system_include_dirs),
             &o.last_include_dirs,
         ]);
+        let of_the_system = without_repeats(of_the_system, &[]);
+        let [quoted, plain] = [&o.quote_include_dirs, &o.include_dirs]
+            .map(|it| without_repeats(with_slashes(&[it]), &of_the_system));
+        g.first_plain_dir = quoted.len() as i32;
+        g.first_system_dir = (quoted.len() + plain.len()) as i32;
+        g.include_dirs = [quoted, plain, of_the_system].concat();
         g.framework_dirs = with_slashes(&[&o.framework_dirs, of_system(&o.system_framework_dirs)]);
         let search = &mut g.link.search;
         search.first.clone_from(&o.library_dirs);
@@ -582,13 +658,13 @@ impl Compiler {
             g.generators.x64.place_constants(&mut g.link);
         }
 
-        g.note_mention(tidy(&mut g.options.prelude.clone(), 0));
+        g.note_mention(tidy(&mut prelude, 0, KindOfText::Usual));
         let mut files = Vec::with_capacity(sources.len());
         for &(mut source) in sources {
             let text;
             let (path, before) = (source.path, g.bytes_read);
             let could_not_read = || format!("could not read \"{}\"", lossy(path));
-            if !path.ends_with(b".c") && !is_assembly(path) {
+            if g.options.language_of(path).is_none() {
                 let bytes = source.contents.map(<[u8]>::to_vec);
                 let bytes = bytes.or_else(|| g.link.read_file(path));
                 match g.link.add_file(path, bytes.ok_or_else(could_not_read)?) {
@@ -639,9 +715,9 @@ impl Compiler {
                 tu.g.tus[i - 1] = Some(before);
             }
             tu.start_main(file);
-            let result = match is_assembly(&tu.g.files[file as usize].path) {
-                true => tu.file_of_assembly(),
-                false => tu.translation_unit(),
+            let result = match tu.g.options.language_of(&tu.g.files[file as usize].path) {
+                None | Some(Language::C) => tu.translation_unit(),
+                Some(language) => tu.file_of_assembly(language == Language::Assembly),
             };
             tu.report_with_remedy(result)?;
         }
@@ -757,7 +833,7 @@ impl Compiler {
                         .host
                         .read_file(path, Sink::new(&mut now, &g.link.has_read_stream)),
                 };
-                tidy(&mut now, 0);
+                tidy(&mut now, 0, g.options.kind_of_text(path));
                 g.files.get(*file as usize).map(|file| file.text(&g.text))
                     == exists.then_some(&now[..])
             })
@@ -777,11 +853,17 @@ impl Tu {
     fn report_with_remedy<T>(&mut self, result: Res<T>) -> Result<T, Diagnostic> {
         self.report(result).map_err(|mut error| {
             let g = &self.g;
-            error.remedy = match error.message.starts_with("undefined ") {
+            if let (Some(former), "unexpected end") = (&g.options.former_error, &*error.message) {
+                // It was found by reading what has now been skipped.
+                error = former.clone();
+            }
+            let is_missing = error.message.starts_with("undefined ")
+                || error.message.ends_with(" has to be constant");
+            error.remedy = match is_missing {
                 _ if g.link.has_read_stream.load(Relaxed) => None,
                 true if g.options.needs_optimizer_to_link || g.optimizes_ahead() => None,
                 true => Some(Remedy::OptimizeToLink),
-                false if g.expands_bodies || error.path.is_empty() => None,
+                false if g.options.expands_what_is_skipped || error.path.is_empty() => None,
                 false => Some(Remedy::ExpandWhatIsSkipped),
             };
             error

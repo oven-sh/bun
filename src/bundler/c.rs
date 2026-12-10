@@ -441,6 +441,8 @@ pub mod compiler {
     ) -> Result<Program, Diagnostic> {
         let (target, sysroot) = (options.target, options.sysroot.as_deref());
         let sdk = sdk_of_macos(sysroot);
+        let version = bun_core::env::VERSION;
+        options.version_of_bun = [version.major, version.minor, version.patch];
         options.system_include_dirs = directories_of_headers(target, sysroot);
         options.system_library_dirs = target.directories_of_libraries(&options.system_include_dirs);
         (options.library_dirs).extend(listed(env_var::LIBRARY_PATH::platform_get()));

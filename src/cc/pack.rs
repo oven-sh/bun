@@ -15,7 +15,6 @@ pub(crate) enum Pack {
     /// So many arguments, which are the last parameters.
     Holds {
         count: u16,
-        copy_of: u32,
     },
 }
 
@@ -45,20 +44,10 @@ impl Tu {
 
     #[cold]
     fn look_for_pack(&mut self, b: &Body) -> Res<Pack> {
-        let (outer, mut depth, mut found) = (self.begin_late(b)?, 1, Pack::NotUsed);
-        while depth != 0 {
-            self.next()?;
-            depth += (self.tok.k() == LC) as i32 - (self.tok.k() == RC) as i32;
-            if self.tok.k() == IDENT
-                && self
-                    .name(self.tok.v())
-                    .starts_with(b"__builtin_va_arg_pack")
-            {
-                found = Pack::Used;
-            }
-        }
-        self.end_late(outer);
-        Ok(found)
+        let is_used = self.body_has(b, |it| {
+            it.tok.k() == IDENT && it.name(it.tok.v()).starts_with(b"__builtin_va_arg_pack")
+        });
+        Ok(if is_used? { Pack::Used } else { Pack::NotUsed })
     }
 
     fn name_of_argument(&mut self, kind: &str, number: usize) -> u32 {
@@ -84,15 +73,21 @@ impl Tu {
 
     /// At the beginning of an argument.
     pub(crate) fn unpack_arguments(&mut self) -> Res<bool> {
-        let Pack::Holds { count, .. } = self.g.bodies[self.f.body].pack_of_arguments else {
+        let Pack::Holds { count } = self.g.bodies[self.f.body].pack_of_arguments else {
             return Ok(false);
         };
-        if self.tok.k() != IDENT || self.name(self.tok.v()) != b"__builtin_va_arg_pack" {
+        let is_enclosed = self.tok.k() == LP;
+        let first = if is_enclosed { self.peek()? } else { self.tok };
+        if first.k() != IDENT || self.name(first.v()) != b"__builtin_va_arg_pack" {
             return Ok(false);
         }
+        self.eat(LP)?;
         self.next()?;
         self.expect(LP)?;
         self.expect(RP)?;
+        if is_enclosed {
+            self.expect(RP)?;
+        }
         self.read_names("packed", count as usize);
         self.next()?;
         Ok(true)
@@ -122,8 +117,8 @@ impl Tu {
             ty,
             pack_of_arguments: Pack::Holds {
                 count: key.1.len() as u16,
-                copy_of: body,
             },
+            original: if b.original != 0 { b.original } else { body },
             ..b.unread()
         });
         let name = self.idents[self.syms[b.sym].ident].name(&self.long_names);

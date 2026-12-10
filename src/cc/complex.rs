@@ -1,6 +1,6 @@
 //! `_Complex`. A value is a pair of nodes.
 use crate::expr::*;
-use crate::float::{Format, LongDouble};
+use crate::float::LongDouble;
 use crate::ir::*;
 use crate::lex::{self, *};
 use crate::target::Arch;
@@ -19,7 +19,7 @@ const QUOTIENT: &str = "{T v[4]={a,b,c,d},s=1,r,t,x,y,m=a<0?-a:a,n=b<0?-b:b,p=c<
     if(n>m)m=n;if(q>p)t=a,a=b,b=-t,t=c,c=d,d=-t,p=q;\
     if(m>=H)a/=2,b/=2,s*=2;if(p>=H)c/=2,d/=2,s/=2;if(m<=N*E*2)a*=E*E*2,b*=E*E*2,s/=E*E*2;if(p<=N*E*2)c*=E*E*2,d*=E*E*2,s*=E*E*2;\
     r=d/c;t=c+d*r;\
-    if(r>-N&&r<N)x=(a+d*(b/c))/t,y=(b-d*(a/c))/t;else x=b*r!=0||b==0?(a+b*r)/t:a/t+b/t*r,y=a*r!=0||a==0?(b-a*r)/t:b/t-a/t*r;\
+    if(d==0)x=(a+b*r)/t,y=(b-a*r)/t;else if(r>-N&&r<N)x=(a+d*(b/c))/t,y=(b-d*(a/c))/t;else x=b*r!=0||b==0?(a+b*r)/t:a/t+b/t*r,y=a*r!=0||a==0?(b-a*r)/t:b/t-a/t*r;\
     x*=s;y*=s;}if(x!=x&&y!=y){\
     int f[2]={__builtin_isinf(v[0])|__builtin_isinf(v[1]),__builtin_isinf(v[2])|__builtin_isinf(v[3])},i=f[1]*2;\
     if(v[2]==0&&v[3]==0)t=__builtin_signbit(v[2])?-__builtin_inf():__builtin_inf(),x=t*v[0],y=t*v[1];\
@@ -272,6 +272,23 @@ impl Tu {
         self.complex_from(real, imaginary, ty)
     }
 
+    fn known_as_quads(&mut self, parts: [Ex; 4]) -> Option<[LongDouble; 4]> {
+        let [a, b, c, d] = parts.map(|it| self.known_quad(it.n).or_else(|| self.known_as_quad(it)));
+        Some([a?, b?, c?, d?])
+    }
+
+    fn from_quads(&mut self, [real, imaginary]: [LongDouble; 2], ty: Ty) -> [Ex; 2] {
+        [real, imaginary].map(|it| {
+            let n = match (self.t(ty).mt, self.g.options.target.long_double()) {
+                (F32, _) => self.fconst(F32, it.to_f32() as f64),
+                (F80, Some(format)) => self.long_double(it.in_format(format)),
+                (V128, _) => self.quad(it),
+                _ => self.fconst(F64, it.to_f64()),
+            };
+            rvx(n, ty)
+        })
+    }
+
     fn product(&mut self, parts: [Ex; 4]) -> Res<[Ex; 2]> {
         let ([a, b, c, d], ty) = (parts, parts[0].ty);
         let real = self.two_products([a, c], MINUS, [b, d])?;
@@ -280,11 +297,12 @@ impl Tu {
             true => self.are_unordered(ty, real.n, imaginary.n),
             false => 0,
         };
-        let is_known = self.is_const(is_unordered);
-        if is_unordered == 0
-            || (is_known && (self.nd(is_unordered).imm() == 0 || self.is_outside_of_code()))
-        {
+        if is_unordered == 0 || (self.is_const(is_unordered) && self.nd(is_unordered).imm() == 0) {
             return Ok([real, imaginary]);
+        } else if self.is_outside_of_code()
+            && let Some(known) = self.known_as_quads(parts)
+        {
+            return Ok(self.from_quads(LongDouble::complex_product(known), ty));
         }
         let mt = self.t(ty).mt;
         let (variables, done) = ([self.temp(mt), self.temp(mt)], self.label());
@@ -306,22 +324,17 @@ impl Tu {
 
     fn quotient(&mut self, parts: [Ex; 4]) -> Res<[Ex; 2]> {
         let ([a, b, c, d], ty) = (parts, parts[0].ty);
-        let mt = self.t(ty).mt;
-        if parts.iter().all(|it| self.nd(it.n).op == FCONST) && mt < F80 && !self.is_strict() {
-            let exact = |it: Ex| LongDouble::from_f64(Format::QUADRUPLE, self.fval(it.n));
-            let [a, b, c, d] = parts.map(exact);
-            let below = c.mul(c).add(d.mul(d));
-            let above = [a.mul(c).add(b.mul(d)), b.mul(c).sub(a.mul(d))];
-            let result = above.map(|it| match mt {
-                F32 => it.div(below).to_f32() as f64,
-                _ => it.div(below).to_f64(),
-            });
-            if !result.iter().any(|it| it.is_nan()) || self.is_outside_of_code() {
-                return Ok(result.map(|it| rvx(self.fconst(mt, it), ty)));
-            }
-        }
-        if !self.is_int(ty) && !self.is_outside_of_code() {
-            return self.computed_by("quotient", QUOTIENT, parts);
+        if !self.is_int(ty) {
+            let folds = self.is_outside_of_code() || (self.t(ty).mt < F80 && !self.is_strict());
+            let known = self.known_as_quads(parts).filter(|_| folds);
+            let result = known.map(LongDouble::complex_quotient);
+            let has_value = |it: &[LongDouble; 2]| !it.iter().any(|it| it.is_nan());
+            return match result.filter(|it| has_value(it) || self.is_outside_of_code()) {
+                Some(result) => Ok(self.from_quads(result, ty)),
+                None => self.computed_by("quotient", QUOTIENT, parts),
+            };
+        } else if self.g.options.target.is_linux() {
+            return self.quotient_of_integers(parts);
         }
         let below = self.two_products([c, c], PLUS, [d, d])?;
         let below = self.kept_as(below, below.ty)?;
@@ -331,6 +344,19 @@ impl Tu {
             self.binop(SLASH, real, below)?,
             self.binop(SLASH, imaginary, below)?,
         ])
+    }
+
+    /// As GCC has it: the method of Smith, though all its divisions are cut off.
+    fn quotient_of_integers(&mut self, parts: [Ex; 4]) -> Res<[Ex; 2]> {
+        const TEXTS: [&[u8]; 2] = [
+            b"(U)(c<0?-c:c)<(U)(d<0?-d:d)?(a*(c/d)+b)/(c*(c/d)+d):(b*(d/c)+a)/(d*(d/c)+c);",
+            b"(U)(c<0?-c:c)<(U)(d<0?-d:d)?(b*(c/d)-a)/(c*(c/d)+d):(b-a*(d/c))/(d*(d/c)+c);",
+        ];
+        let values = Vec::from_iter(b"abcd".chunks(1).zip(parts));
+        let types = [(&b"U"[..], parts[0].ty)];
+        let real = self.evaluate(TEXTS[0], &types, &values)?;
+        let real = self.kept_as(real, parts[0].ty)?;
+        Ok([real, self.evaluate(TEXTS[1], &types, &values)?])
     }
 
     fn computed_by(&mut self, name: &str, text: &str, parts: [Ex; 4]) -> Res<[Ex; 2]> {

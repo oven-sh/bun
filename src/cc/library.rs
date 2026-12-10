@@ -30,6 +30,10 @@ pub(crate) struct Search {
     known: Vec<(Vec<u8>, bool)>,
 }
 
+pub(crate) fn is_part_of_c_library(name: &[u8]) -> bool {
+    PARTS_OF_C_LIBRARY.contains(&name)
+}
+
 fn without_extension<'a>(name: &'a [u8], extension: &[u8]) -> Option<&'a [u8]> {
     let (stem, end) = name.split_at_checked(name.len().checked_sub(extension.len())?)?;
     end.eq_ignore_ascii_case(extension).then_some(stem)
@@ -134,7 +138,7 @@ impl Link {
     }
 
     fn look_for(&mut self, library: &[u8], beside: Option<&[u8]>, search: &Search) -> bool {
-        if PARTS_OF_C_LIBRARY.contains(&library) {
+        if is_part_of_c_library(library) {
             return true;
         }
         let first = match library.ends_with(b".framework") {

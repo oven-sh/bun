@@ -10,6 +10,7 @@ typedef double max_align_t;
 #define _STDDEF_H
 #define _STDDEF_H_
 #define __STDDEF_H
+#define _ANSI_STDDEF_H
 #define __need_size_t
 #define __need_ptrdiff_t
 #define __need_wchar_t
@@ -18,10 +19,18 @@ typedef double max_align_t;
 #if __STDC_VERSION__ >= 201112L && !defined _GCC_MAX_ALIGN_T && !defined __CLANG_MAX_ALIGN_T_DEFINED
 #define _GCC_MAX_ALIGN_T
 #define __CLANG_MAX_ALIGN_T_DEFINED
+#ifdef __APPLE__
+typedef long double max_align_t;
+#else
 typedef struct {
-    long long __ll;
-    long double __ld;
+    long long __max_align_ll;
+    long double __max_align_ld;
 } max_align_t;
+#endif
+#endif
+#if defined __APPLE__ && __STDC_WANT_LIB_EXT1__ >= 1 && !defined _RSIZE_T
+#define _RSIZE_T
+typedef __SIZE_TYPE__ rsize_t;
 #endif
 #endif
 #if defined __need_size_t && !defined _SIZE_T && !defined _SIZE_T_ && !defined __SIZE_T && !defined _SIZE_T_DEFINED && !defined _SIZE_T_DEFINED_ && !defined _SIZE_T_DECLARED && !defined _GCC_SIZE_T && !defined __DEFINED_size_t

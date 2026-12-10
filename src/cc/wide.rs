@@ -41,6 +41,75 @@ impl Tu {
         }
         Ok(r)
     }
+    pub(crate) fn are_wide_bits(&self, e: Ex) -> bool {
+        e.fl & X_BITFIELD != 0 && (self.is_wide(e.ty) || bytes_of_unit(e.aux as u8) > 8)
+    }
+    /// The places and the units of the halves of the bytes that a bit-field takes. The upper one may not be there.
+    fn halves_of_bits(&mut self, e: Ex) -> impl Iterator<Item = (u32, u8)> + use<> {
+        let (a, bytes) = (self.stash(e.n), (e.bfo % 8 + e.bfw).div_ceil(8) as u64);
+        let low = self.add_off(a, e.bfo as i64 / 8);
+        let high = self.add_off(low, 8);
+        let both = [(low, bytes.min(8)), (high, bytes.saturating_sub(8))];
+        (both.into_iter().filter(|it| it.1 != 0)).map(|(at, bytes)| (at, unit_of(bytes)))
+    }
+    fn load_halves(&mut self, e: Ex) -> Ex {
+        let mut halves = [self.iconst(I64, 0); 2];
+        for (half, (at, unit)) in halves.iter_mut().zip(self.halves_of_bits(e)) {
+            let known = (e.ty & 3 == Q_CONST).then(|| self.constant_at(unit, at));
+            let n =
+                (known.flatten()).unwrap_or_else(|| self.load_unit(unit, at, e.ty & Q_VOL != 0));
+            *half = self.resize(n, I64);
+        }
+        self.stashed(halves[0], halves[1], T_U128)
+    }
+    /// Those from `first` on.
+    fn extract_wide_bits(&mut self, bits: Ex, e: Ex, first: u8) -> Ex {
+        let unused = 128 - e.bfw as i64;
+        let (up, down) = (
+            self.iconst(I32, unused - first as i64),
+            self.iconst(I32, unused),
+        );
+        let wide = T_I128 + self.is_unsigned(e.ty) as u32 * 4;
+        let bits = self.wide_shift(lex::SHL, pair(bits.n, bits.aux, wide), up);
+        let value = self.wide_shift(lex::SHR, bits, down);
+        match e.bfw <= 32 || !self.is_wide(e.ty) {
+            true => self.extract_bits(value.n, e, 0),
+            false => value,
+        }
+    }
+    #[cold]
+    pub(crate) fn load_wide_bits(&mut self, e: Ex) -> Res<Ex> {
+        let bits = self.load_halves(e);
+        Ok(self.extract_wide_bits(bits, e, e.bfo % 8))
+    }
+    #[cold]
+    pub(crate) fn store_wide_bits(&mut self, l: Ex, r: Ex) -> Res<Ex> {
+        let l = Ex {
+            n: self.stash(l.n),
+            ..l
+        };
+        let value = self.cast(r, l.ty)?;
+        let value = self.to_wide(value, T_U128)?;
+        let (old, first) = (self.load_halves(l), self.iconst(I32, l.bfo as i64 % 8));
+        let new = self.wide_shift(lex::SHL, value, first);
+        let mask = u128::MAX >> (128 - l.bfw) << (l.bfo % 8);
+        let halves = [(old.n, new.n, mask), (old.aux, new.aux, mask >> 64)];
+        for ((at, unit), (old, new, mask)) in self.halves_of_bits(l).zip(halves) {
+            let (take, keep) = (
+                self.iconst(I64, mask as i64),
+                self.iconst(I64, !mask as i64),
+            );
+            let (new, old) = (self.bin(AND, I64, new, take), self.bin(AND, I64, old, keep));
+            let both = self.bin(OR, I64, old, new);
+            let both = self.resize(both, if unit >= 16 { I64 } else { vt_of(unit) });
+            let s = self.store_unit(unit, at, both, l.ty & Q_VOL != 0);
+            self.eval(s);
+        }
+        Ok(self.extract_wide_bits(value, l, 0))
+    }
+    fn widens_with_zeros(&self, ty: Ty) -> bool {
+        self.is_unsigned(ty) && !(self.kind(ty) == KPTR && self.g.options.target.is_linux())
+    }
     /// One node that converts a value and puts it into two variables.
     pub(crate) extern "C" fn set_pair(&mut self, lo: u32, hi: u32, e: Ex) -> Res<u32> {
         if e.k == E_PAIR {
@@ -49,7 +118,7 @@ impl Tu {
         }
         let v = self.conv(e, T_LLONG)?;
         let a = self.set_var(lo, v);
-        let top = if self.is_unsigned(e.ty) {
+        let top = if self.widens_with_zeros(e.ty) {
             self.iconst(I64, 0)
         } else {
             let (x, s) = (self.var_node(lo), self.iconst(I32, 63));
@@ -104,7 +173,7 @@ impl Tu {
         }
         let lo = self.conv(e, T_LLONG)?;
         let lo = self.stash(lo);
-        if self.is_unsigned(e.ty) {
+        if self.widens_with_zeros(e.ty) {
             return Ok(pair(lo, self.iconst(I64, 0), to));
         }
         let s = self.iconst(I32, 63);

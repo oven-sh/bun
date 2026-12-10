@@ -63,7 +63,7 @@ pub(crate) const STOP: u8 = 32;
 
 macro_rules! kinds { ($($n:ident = $v:expr_2021),* $(,)?) => { $(pub(crate) const $n: u8 = $v;)* } }
 kinds! {
-    EOF = 0, IDENT = 1, NUM = 2, CHR = 3, STR = 4, EOL = 5, PARAM = 6, PLACE = 7, OTHER = 8, ENDARG = 9, PASTE = 10, STRINGIZE = 11, VAOPT = 12, SMALL = 13, PACK = 14,
+    EOF = 0, IDENT = 1, NUM = 2, CHR = 3, STR = 4, EOL = 5, PARAM = 6, PLACE = 7, OTHER = 8, ENDARG = 9, PASTE = 10, STRINGIZE = 11, VAOPT = 12, SMALL = 13, PACK = 14, CHARIZE = 15,
     LP = 16, RP = 17, LB = 18, RB = 19, LC = 20, RC = 21, SEMI = 22, COMMA = 23, DOT = 24, ARROW = 25, INC = 26, DEC = 27, TILDE = 28, NOT = 29,
     QUEST = 30, COLON = 31, ELLIPSIS = 32, HASH = 33, HASHHASH = 34,
     STAR = 36, SLASH = 37, PERCENT = 38, PLUS = 39, MINUS = 40, SHL = 41, SHR = 42, AMP = 43, CARET = 44, BAR = 45,
@@ -146,7 +146,7 @@ macro_rules! keywords { ($base:expr_2021; $($($n:ident)? $s:literal),* $(,)?) =>
 pub(crate) const KW0: u8 = 72;
 keywords! { KW0;
     K_VOID "void", K_CHAR "char", K_SHORT "short", K_INT "int", K_LONG "long", K_FLOAT "float", K_DOUBLE "double", K_SIGNED "signed", K_UNSIGNED "unsigned",
-    K_BOOL "_Bool", K_INT128 "__int128", K_COMPLEX "_Complex", K_STRUCT "struct", K_UNION "union", K_ENUM "enum", K_TYPEOF "typeof", K_TYPEOF_UNQUAL "typeof_unqual", K_AUTOTYPE "__auto_type",
+    K_BOOL "_Bool", K_INT128 "__int128", K_COMPLEX "_Complex", K_STRUCT "struct", K_UNION "union", K_ENUM "enum", K_TYPEOF "typeof", K_TYPEOF_UNQUAL "__typeof_unqual__", K_AUTOTYPE "__auto_type",
     K_VALIST "__builtin_va_list",
     K_CONST "const", K_VOLATILE "volatile", K_RESTRICT "restrict", K_ATOMIC "_Atomic", K_ATTRIBUTE "__attribute__", K_ALIGNAS "_Alignas",
     K_TYPEDEF "typedef", K_EXTERN "extern", K_STATIC "static", K_REGISTER "register", K_AUTO "auto", K_CONSTEXPR "_Constexpr", K_THREAD "_Thread_local", K_INLINE "inline", K_NORETURN "_Noreturn",
@@ -170,7 +170,6 @@ pub(crate) static ALIASES: &[(&str, u8)] = &[
     ("__private_extern__", K_EXTERN),
     ("__typeof__", K_TYPEOF),
     ("__typeof", K_TYPEOF),
-    ("__typeof_unqual__", K_TYPEOF_UNQUAL),
     ("__typeof_unqual", K_TYPEOF_UNQUAL),
     ("__attribute", K_ATTRIBUTE),
     ("__declspec", K_ATTRIBUTE),
@@ -194,6 +193,7 @@ pub(crate) static SOFT_KEYWORDS: &[(&str, u8)] = &[
     ("constexpr", K_CONSTEXPR),
     ("static_assert", K_STATIC_ASSERT),
     ("thread_local", K_THREAD),
+    ("typeof_unqual", K_TYPEOF_UNQUAL),
 ];
 /// What is special about them.
 pub(crate) const SOFT: u8 = 255;
@@ -299,17 +299,18 @@ impl Text {
     /// A newline lies ahead of a file. Returns where it starts, its length, and what it mentions.
     pub(crate) fn add_file(
         &mut self,
+        kind: KindOfText,
         fill: impl FnOnce(&mut Vec<u8>) -> bool,
     ) -> Option<(u32, u32, u8)> {
         let before = self.end();
         self.0.truncate(before);
         self.0.push(b'\n');
-        if !fill(&mut self.0) || self.0.len() > MOST_BYTES_OF_TEXT {
+        let mentioned = fill(&mut self.0).then(|| tidy(&mut self.0, before + 1, kind));
+        let Some(mentioned) = mentioned.filter(|_| self.0.len() <= MOST_BYTES_OF_TEXT) else {
             self.0.truncate(before);
             self.0.extend_from_slice(&[0; MARGIN]);
             return None;
-        }
-        let mentioned = tidy(&mut self.0, before + 1);
+        };
         let len = self.0.len() - before - 1;
         self.0.extend_from_slice(BEHIND_FILE);
         self.0.extend_from_slice(&[0; 64 + MARGIN]);
@@ -333,17 +334,30 @@ fn belongs_to(before: &[u8], next: u8) -> bool {
 /// Where a line splice ends that starts at `p`.
 fn end_of_splice(text: &[u8], p: usize) -> Option<usize> {
     let rest = text[p..].strip_prefix(b"\\")?;
-    let blanks = rest.iter().take_while(|c| b" \t\r".contains(c)).count();
+    let blanks = rest
+        .iter()
+        .take_while(|c| b" \t\r\x0b\x0c".contains(c))
+        .count();
     (rest.get(blanks) == Some(&b'\n')).then_some(p + blanks + 2)
 }
 pub(crate) const COUNTER: u8 = 1;
-pub(crate) const END_OF_SET: u8 = 2;
+pub(crate) const SET: u8 = 2;
 pub(crate) const MASK_OF_TRAPS: u8 = 4;
 /// What matters in text that is skipped, and where it has the bytes that `RARE` lists.
-const WORDS: [(u8, &[u8], usize); 5] = [
+const WORDS: [(u8, &[u8], usize); 15] = [
     (COUNTER, b"__COUNTER__", 8),
-    (END_OF_SET, b"__stop_", 4),
-    (END_OF_SET, b"section$end$", 7),
+    (COUNTER, b"\"pop_macro", 2),
+    (COUNTER, b"(pop_macro", 2),
+    (SET, b"__stop_", 4),
+    (SET, b"section$end$", 7),
+    (SET, b"\".CRT$X", 0),
+    (SET, b"\".ctors", 0),
+    (SET, b"\".dtors", 0),
+    (SET, b"\".fini_array", 0),
+    (SET, b"\".init_array", 0),
+    (SET, b"\".preinit_array", 0),
+    (SET, b",__mod_init_func", 0),
+    (SET, b",__mod_term_func", 0),
     (MASK_OF_TRAPS, b"ldmxcsr", 2),
     (MASK_OF_TRAPS, b"xrstor", 0),
 ];
@@ -351,25 +365,94 @@ static RARE: Triples = Triples::new(&[
     [b"R", b"_", b"_"],
     [b"o", b"p", b"_"],
     [b"$", b"e", b"n"],
-    [b"mM", b"xX", b"cC"],
-    [b"xX", b"rR", b"sS"],
-    [b"\\", b" \t\r\n", b""],
+    [b"mMxX", b"xXrR", b"cCsS"],
+    [b"\0\r", b"", b""],
+    [b"\"", b".", b"Ccdfip"],
+    [b",", b"_", b"_"],
+    [b"\\", b" \t\r\n\x0b\x0c", b""],
 ]);
-/// Drops the byte order mark of a file, and leaves no line splice but of two bytes, and none in an identifier, a number, a punctuator or an escape sequence.
+#[derive(Copy, Clone, PartialEq)]
+pub(crate) enum KindOfText {
+    Usual,
+    /// Control-Z ends it.
+    OfMicrosoft,
+    /// That is not for the preprocessor.
+    Assembly,
+}
+/// Leaves no zero and no carriage return but ahead of a newline. Drops the byte order mark of a file, and leaves no line splice but of two bytes, and none in an identifier, a number, a punctuator or an escape sequence.
 /// Returns what it mentions.
-pub(crate) fn tidy(text: &mut Vec<u8>, start: usize) -> u8 {
+pub(crate) fn tidy(text: &mut Vec<u8>, start: usize, kind: KindOfText) -> u8 {
+    if kind == KindOfText::OfMicrosoft
+        && let Some(end) = bun_highway::index_of_char(&text[start..], 0x1a)
+    {
+        text.truncate(start + end);
+    }
+    join_lines(text, start, kind)
+}
+#[cold]
+fn replace_zeros_and_returns(text: &mut Vec<u8>, start: usize) {
+    let (old, mut quote, mut is_escaped) = (text.split_off(start), 0, false);
+    for (i, &c) in old.iter().enumerate() {
+        match c {
+            0 if quote != 0 => text.extend(b"\\000"),
+            0 => text.push(b' '),
+            b'\r' if old.get(i + 1) != Some(&b'\n') => text.push(b'\n'),
+            _ => text.push(c),
+        }
+        if matches!(c, b'\n' | b'\r') {
+            quote = 0;
+        } else if !is_escaped && (c == quote || (quote == 0 && matches!(c, b'"' | b'\''))) {
+            quote ^= c;
+        }
+        is_escaped = !is_escaped && c == b'\\';
+    }
+}
+/// Where it ends, if one has begun ahead of `at` and goes on there.
+#[cold]
+fn end_of_raw_string_around(text: &[u8], mut from: usize, at: usize) -> Result<usize, usize> {
+    while let Some(distance) = bun_highway::memmem(&text[from..at], b"R\"") {
+        let quote = from + distance + 1;
+        let raw = (quote + 18 < text.len() && is_prefix_of_raw_string(word_ahead_of(text, quote)))
+            .then(|| parts_of_raw_string(text, quote + 1));
+        from = raw.flatten().map_or(quote, |it| it.1);
+        if from > at {
+            return Ok(from);
+        }
+    }
+    Err(at)
+}
+fn join_lines(text: &mut Vec<u8>, start: usize, kind: KindOfText) -> u8 {
     let has_mark = text[start..].starts_with(b"\xef\xbb\xbf");
     let (mut from, mut to) = (start + 3 * has_mark as usize, start);
     let (mut seen, mut mentioned, mut has_joined) = (from, 0, false);
+    let mut searched = from;
     while let Some(distance) = RARE.index_of_candidate(&text[seen..]) {
         let at = seen + distance;
         seen = at + 1;
-        if end_of_splice(text, at).is_none() {
+        match text[at..] {
+            [b'\r', b'\n', ..] => continue,
+            [0 | b'\r', ..] => {
+                text.drain(to..from);
+                replace_zeros_and_returns(text, start);
+                return join_lines(text, start, kind);
+            }
+            _ => {}
+        }
+        let Some(end) = end_of_splice(text, at).filter(|_| kind != KindOfText::Assembly) else {
             for (meaning, word, ahead) in WORDS {
                 let here = text[at.saturating_sub(ahead)..].get(..word.len());
                 mentioned |= meaning * here.is_some_and(|it| it.eq_ignore_ascii_case(word)) as u8;
             }
             continue;
+        };
+        if at != from && end < text.len() && belongs_to(&text[from..at], text[end]) {
+            match end_of_raw_string_around(text, searched.max(from), at) {
+                Ok(end) => {
+                    (seen, searched) = (end, end);
+                    continue;
+                }
+                Err(at) => searched = at,
+            }
         }
         if from != to {
             text.copy_within(from..at, to);
@@ -395,7 +478,12 @@ pub(crate) fn tidy(text: &mut Vec<u8>, start: usize) -> u8 {
         seen = from;
     }
     text.drain(to..from);
-    mentioned | if has_joined { tidy(text, start) } else { 0 }
+    mentioned
+        | if has_joined {
+            join_lines(text, start, kind)
+        } else {
+            0
+        }
 }
 
 const C_OTHER: u8 = 0;
@@ -559,8 +647,27 @@ fn skip_line_comment(s: &[u8], mut p: usize) -> usize {
 #[cold]
 fn word_ahead_of(s: &[u8], p: usize) -> &[u8] {
     let is_part = |c: &&u8| is_id(**c) || matches!(c, b'.' | b'\'');
-    let word = &s[p - s[..p].iter().rev().take_while(is_part).count()..p];
+    let word = &s[p - s[..p].iter().rev().take(80).take_while(is_part).count()..p];
     &word[word.iter().take_while(|&&c| !is_id(c)).count()..]
+}
+/// Ahead of C23 a character constant may follow a number.
+fn goes_on_behind_separator(number: &[u8], next: u8) -> bool {
+    match number {
+        [b'0', b'x' | b'X', ..] => next.is_ascii_hexdigit(),
+        [b'0'..=b'9', ..] => next.is_ascii_digit(),
+        _ => false,
+    }
+}
+/// And comments, in a directive.
+pub(crate) fn skip_blanks(s: &[u8], mut p: usize) -> usize {
+    loop {
+        p = match chunk(s, p) {
+            b"/*" => skip_block_comment(s, p + 2),
+            b"\\\n" => p + 2,
+            &[c, _] if CLASS[c as usize] == C_SPACE => p + 1,
+            _ => return p,
+        }
+    }
 }
 fn is_prefix_of_raw_string(word: &[u8]) -> bool {
     matches!(word, b"R" | b"LR" | b"uR" | b"UR" | b"u8R")
@@ -573,15 +680,15 @@ fn parts_of_raw_string(s: &[u8], p: usize) -> Option<(&[u8], usize)> {
         return None;
     }
     let close = [b")", &s[p..open], b"\""].concat();
-    let file = &s[open + 1..][..bun_highway::index_of_char(&s[open + 1..], 0)?];
-    let len = bun_highway::memmem(file, &close)?;
-    Some((&file[..len], open + 1 + len + close.len()))
+    let characters = &s[open + 1..][..bun_highway::memmem(&s[open + 1..], &close)?];
+    let is_in_file = bun_highway::index_of_char(characters, 0).is_none();
+    is_in_file.then_some((characters, open + 1 + characters.len() + close.len()))
 }
 /// `p` is behind the opening quote. Stops behind the closing one, or at the end of the line.
 #[inline(always)]
 fn skip_quoted(s: &[u8], mut p: usize, q: u8) -> usize {
     if is_id(s[p - 2]) {
-        if q == b'\'' && is_id(s[p]) && word_ahead_of(s, p - 1)[0].is_ascii_digit() {
+        if q == b'\'' && goes_on_behind_separator(word_ahead_of(s, p - 1), s[p]) {
             return p;
         } else if q == b'"' && is_prefix_of_raw_string(word_ahead_of(s, p - 1)) {
             return parts_of_raw_string(s, p).map_or(p, |it| it.1);
@@ -646,13 +753,20 @@ pub(crate) fn skip_directive(s: &[u8], mut p: usize, unbalanced: &mut bool) -> u
             b'{' => {
                 depth += 1;
                 p += 1;
+                // It is the argument of another macro.
+                *unbalanced |= matches!(s[skip_blanks(s, p)], b',' | b')');
             }
             b'}' => {
                 depth -= 1;
                 *unbalanced |= depth < 0;
                 p += 1;
             }
-            b'#' | b'%' => p += 1,
+            b'%' => {
+                let ahead = &s[..p - (s[p - 1] == b' ') as usize];
+                p += 1;
+                *unbalanced |= chunk(s, skip_blanks(s, p)) == b"##" || ahead.ends_with(b"##");
+            }
+            b'#' => p += 1,
             q => p = skip_quoted(s, p + 1, q),
         }
     }
@@ -668,8 +782,9 @@ fn starts_line(s: &[u8], hash: usize, after_comment: usize) -> bool {
         }
         q -= 1;
         match s[q] {
-            b'\n' => return !is_spliced(s, q),
-            b' ' | b'\t' => {}
+            b'\n' if is_spliced(s, q) => q -= (q - 1 != after_comment) as usize,
+            b'\n' => return true,
+            1..=b' ' => {}
             _ => return false,
         }
     }
@@ -706,6 +821,7 @@ pub(crate) fn skip_to_directive(s: &[u8], mut p: usize) -> usize {
     }
 }
 /// Pairs up brackets without making tokens. Stops behind the closing one (depth 0), behind the `#` of a directive, or at the end.
+/// Gives up at a brace that is the argument of a macro (depth -1).
 #[inline(always)]
 pub(crate) fn skip_nested(s: &[u8], mut p: usize, open: u8, close: u8, depth: &mut i32) -> usize {
     let mut inside = if open == b'{' {
@@ -731,7 +847,15 @@ pub(crate) fn skip_nested(s: &[u8], mut p: usize, open: u8, close: u8, depth: &m
         if c == open {
             *depth += 1;
             p += 1;
+            if c == b'{' && matches!(s[p], b')' | b',') {
+                *depth = -1;
+                return p;
+            }
         } else if c == close {
+            if c == b'}' && s[p - 1] == b'(' {
+                *depth = -1;
+                return p;
+            }
             *depth -= 1;
             p += 1 + (s[p] == b'%') as usize;
             if *depth == 0 {
@@ -846,7 +970,9 @@ pub(crate) fn listed_integers(
     }
     behind_comma
 }
+/// `p` is behind the first byte.
 pub(crate) fn num_end(s: &[u8], mut p: usize) -> usize {
+    let first = p - 1 + (s[p - 1] == b'.') as usize;
     loop {
         let c = s[p];
         if !is_id(c)
@@ -854,7 +980,7 @@ pub(crate) fn num_end(s: &[u8], mut p: usize) -> usize {
             && !((c == b'+' || c == b'-')
                 && matches!(s[p - 1] | 32, b'e' | b'p')
                 && s[p - 2] != b'\'')
-            && !(c == b'\'' && is_id(s[p + 1]))
+            && !(c == b'\'' && goes_on_behind_separator(&s[first..p], s[p + 1]))
         {
             return p;
         }
@@ -1044,7 +1170,8 @@ impl Tu {
         let (s, mut p) = (&*self.g.text, self.p);
         if s[p] == b'"' {
             let prefix = &s[start..p];
-            let raw = is_prefix_of_raw_string(prefix).then(|| parts_of_raw_string(s, p + 1));
+            let raw = (is_prefix_of_raw_string(prefix) && !self.g.options.is_strict)
+                .then(|| parts_of_raw_string(s, p + 1));
             let Some((characters, end)) = raw.flatten() else {
                 return t;
             };
@@ -1053,11 +1180,14 @@ impl Tu {
                 match c {
                     b'"' | b'\\' => cooked.extend([b'\\', c]),
                     b'\n' => cooked.extend(b"\\n"),
+                    b'\r' => {}
                     _ => cooked.push(c),
                 }
             }
             self.p = end;
             return t.with_k(STR).with_v(self.g.text.add(&[&cooked, b"\""]));
+        } else if self.asm.is_file_of_assembly {
+            return t;
         }
         let mut name = s[start..p].to_vec();
         loop {
@@ -1080,7 +1210,7 @@ impl Tu {
     pub(crate) fn lex<const DIRECTIVE: bool>(&mut self) -> Tok {
         let s = &*self.g.text;
         let mut p = self.p;
-        let mut fl = 0u8;
+        let mut fl = (p == self.spaced_at) as u8 * SPACE;
         let t = loop {
             let &[c, d, e] = chunk(s, p);
             match CLASS[c as usize] {
@@ -1238,7 +1368,11 @@ impl Tu {
                                 (HASH, 1)
                             }
                         }
-                        b'\\' if d | 32 == b'u' && e.is_ascii_hexdigit() => {
+                        b'\\'
+                            if d | 32 == b'u'
+                                && e.is_ascii_hexdigit()
+                                && !self.asm.is_file_of_assembly =>
+                        {
                             self.p = p;
                             break self.more_than_identifier(p, Tok::new(IDENT, fl, 0));
                         }
@@ -1270,7 +1404,7 @@ impl Tu {
             } else {
                 (0, 8)
             };
-            if fl & 11 != 0 {
+            if fl & !4 != 0 {
                 return Found {
                     bits: Tok::new(NUM, DONE, q as u32).0,
                     end,
@@ -1305,7 +1439,7 @@ impl Tu {
         let mut out = 0u8;
         let mut end = self.p;
         let too_far = end + self.end_of_body.wrapping_sub(end).min(BYTES_OF_BATCH);
-        let mut glued = end;
+        let mut glued = end * (end != self.spaced_at) as usize;
         let mut block = self.block;
         let mut goes_on = self.block_goes_on;
         'blocks: while out < ENOUGH {
@@ -1371,7 +1505,7 @@ impl Tu {
                     end = q + 1;
                     glued = end;
                     from = i + 1;
-                    starts &= starts - 1;
+                    starts = starts & (starts - 1) | self.block_solid & SEEN & 1 << from;
                     continue;
                 }
                 if c == b'/' && d == b'/' {
@@ -1416,9 +1550,12 @@ impl Tu {
             && (is_id(s[end - 1]) || s[end - 1] == b'<')
         {
             out -= 1;
-            end -= end.wrapping_sub(self.toks[self.batch + out as u32].aux() as usize) & 0xffff;
-            // The space ahead of the token is for `lex` to see.
-            end -= (s[end - 1] <= b' ') as usize;
+            let t = self.toks[self.batch + out as u32];
+            end -= end.wrapping_sub(t.aux() as usize) & 0xffff;
+            glued = end * !t.has(SPACE) as usize;
+        }
+        if glued != end {
+            self.spaced_at = end;
         }
         (self.block, self.block_goes_on) = (block, goes_on);
         self.p = end;

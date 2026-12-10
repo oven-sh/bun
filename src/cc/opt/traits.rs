@@ -93,12 +93,11 @@ impl Traits {
 }
 
 /// By symbol.
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub(crate) struct Table {
     all: Vec<Traits>,
     /// What code that is not known may read and write of what is private.
     by_strangers: Option<[u64; 2]>,
-    all_arguments_matter: bool,
 }
 
 impl Table {
@@ -119,10 +118,6 @@ impl Table {
             self.all.resize(symbol as usize * 2 + 64, Traits::UNKNOWN);
         }
         &mut self.all[symbol as usize]
-    }
-    pub(super) fn let_all_arguments_matter(&mut self) {
-        self.all_arguments_matter = true;
-        self.all.iter_mut().for_each(|it| it.ignores = 0);
     }
     /// For a function that the program does not define.
     pub(crate) fn look_up(&mut self, symbol: u32, name: &[u8], target: Target, is_trusted: bool) {
@@ -219,8 +214,58 @@ pub(super) struct Summary {
     hands_on: Option<Vec<u32>>,
 }
 
+/// What the baseline does, which computes in vain as well.
+#[derive(Default)]
+pub(super) struct AsWritten {
+    reads: u8,
+    /// Of what does not belong to the C library.
+    calls: Option<usize>,
+}
+
+impl AsWritten {
+    /// Variables have been turned into values, and nothing has been left out yet.
+    pub(super) fn of(f: &Func, c: &Cfg, world: &World<'_>) -> AsWritten {
+        let source = |mut v: V| loop {
+            let d = f.at(f.find(v));
+            match (d.op, f.pointer_and_distance(d)) {
+                (SLOT | ALLOCA, _) => return 0,
+                (GADDR, _) => return ELSEWHERE,
+                (PARAM, _) => return bit_of_argument(d.a),
+                (_, Some((pointer, distance))) if f.at(f.find(distance)).op != SUB => v = pointer,
+                _ => return !0,
+            }
+        };
+        let (mut reads, mut calls) = (0, 0);
+        for &v in c.order.iter().flat_map(|&b| &f.block(b).insts) {
+            let d = f.at(v);
+            match d.op {
+                LOAD => reads |= source(d.a),
+                COPY => reads |= source(d.b),
+                INSN if d.x as u32 & P_READS != 0 => reads = !0,
+                CALL => {
+                    let callee = world.traits_of(d);
+                    let is_described = callee.fl & IS_DESCRIBED != 0;
+                    calls += !is_described as usize;
+                    if is_described && callee.reads & ELSEWHERE != 0 {
+                        reads = !0;
+                    }
+                    for &[value, place, _] in f.arguments(v) {
+                        let is_read = is_described && callee.reads & bit_of_argument(place) != 0;
+                        if place >= A_COPY || is_read {
+                            reads |= source(value);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        let calls = Some(calls);
+        AsWritten { reads, calls }
+    }
+}
+
 impl Summary {
-    pub(super) fn of(f: &Func, c: &Cfg, world: &World<'_>) -> Summary {
+    pub(super) fn of(f: &Func, c: &Cfg, written: &AsWritten, world: &World<'_>) -> Summary {
         let trusting = world.trusting();
         let objects = Objects::of(f, c, &trusting);
         let mut it = Summary {
@@ -344,6 +389,12 @@ impl Summary {
         if c.is_irreducible || may_not_end || !(0..c.loops.len() as u32).all(has_exit) {
             it.own.fl |= ACTS;
         }
+        let is_of_library = |it: &&Site| world.traits.flags(it.callee) & IS_DESCRIBED != 0;
+        let calls = it.sites.len() - it.sites.iter().filter(is_of_library).count();
+        it.own.reads |= match written.calls {
+            Some(all) if all != calls => !0,
+            _ => written.reads,
+        };
         // What it finds out may depend on the place of the call.
         it.own.fl |= (f.flags & (FN_FRAME | FN_STRICT) != 0) as u16 * ACTS;
         it.own.keeps |= ELSEWHERE;
@@ -391,7 +442,6 @@ impl Table {
             }
             (summary.written.iter()).for_each(|&it| self.at_mut(it).fl &= !IS_NEVER_WRITTEN);
             it.fl |= self.flags(g) & (IS_COLD | LOOKS_AT_FLOATING_POINT_STATE);
-            it.ignores *= !self.all_arguments_matter as u32;
             *self.at_mut(g) = it;
         }
         self.by_strangers = is_called_by_strangers.map(|_| [0; 2]).or(self.by_strangers);

@@ -404,7 +404,8 @@ impl Stage<'_, '_> {
             self.plan.groups[group as usize].at,
             it.size as u32,
         );
-        let offset = (f.parts_of_address(it.at.start).1 - f.parts_of_address(at.start).1) as u32;
+        let offset =
+            (f.parts_of_address(it.at.start).1 - self.plan.groups[group as usize].offset) as u32;
         let grown = |s: &mut Self, parts: Parts| s.extended(parts, own, size, is_unsigned);
         if let Some(parts) = self.sorted_out(group, offset, own) {
             let parts = self.in_order_of_lanes(parts, at.step, own)?;

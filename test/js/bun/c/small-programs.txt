@@ -1,0 +1,1918 @@
+//// all: a structure that is replaced by what it points to
+//// 2
+#include <stdio.h>
+struct N { struct N *next; long v; };
+struct N c = { 0, 3 }, b = { &c, 2 }, a = { &b, 1 };
+__attribute__((noinline)) long second(struct N *p) { struct N n = *p; n = *n.next; return n.v; }
+int main(void) { printf("%ld\n", second(&a)); return 0; }
+//// all: members that are set in a chain
+//// 7 7
+#include <stdio.h>
+struct S { int a, b; };
+__attribute__((noinline)) struct S f(struct S s, int x) { s.a = s.b = x; return s; }
+int main(void) { struct S s = f((struct S){1, 2}, 7); printf("%d %d\n", s.a, s.b); return 0; }
+//// posix: the upper half of a narrow argument
+//// 5
+#include <stdio.h>
+__attribute__((noinline)) unsigned long h(int x) { return *(unsigned *)&x; }
+int main(void) { volatile long big = 0x1234567800000005; printf("%lx\n", h(big)); return 0; }
+//// linux: an initializer switches to another member of a union
+//// 0 0
+#include <stdio.h>
+union V { struct { int a, b; } s; long l; } v = { .l = -1, .s.b = 1 };
+__attribute__((noinline)) int f(long x) { union V w = { .l = x, .s.b = 1 }; return w.s.a; }
+int main(void) { printf("%d %d\n", v.s.a, f(-1)); return 0; }
+//// all: an initializer overrides bit-fields
+//// 0 0 0
+#include <stdio.h>
+struct G { struct { unsigned a : 1, b : 1; } f; };
+#define DEFAULTS .f = { .a = 1, .b = 1 }
+struct G g = { DEFAULTS, .f = { .a = 1 } };
+__attribute__((noinline)) int l(int x) { struct G g = { DEFAULTS, .f = { .a = x } }; return g.f.b; }
+__attribute__((noinline)) int m(int x) { struct { int a : 32; int b; } c = { .a = x, .a = 0 }; return c.a; }
+int main(void) { printf("%d %d %d\n", g.f.b, l(1), m(77)); return 0; }
+//// linux: the room of a flexible array
+//// 0 55555555 9
+#include <stdio.h>
+struct S { int n; struct { int a, b; } f[]; } x = { .f[2].a = 1 };
+int after = 0x55555555;
+union U { int n; char a[]; } u = { .a = { 1, 2, 3, 4, 5, 6, 7, 8, 9 } };
+int after2 = 0x55555555, after3 = 0x55555555;
+int main(void) { printf("%x ", x.f[2].b); x.f[2].b = 7; printf("%x %d\n", after, u.a[8]); return 0; }
+//// all: declarations in the initializer of a static variable
+//// 405 803 1
+#define DIES
+#include <stdio.h>
+enum { A = 1, B = 7 };
+__attribute__((noinline)) int g(void) { static int n = sizeof(enum { A = 5 }); return n * 100 + A; }
+__attribute__((noinline)) int h(void) { static int a = sizeof(({ static long y = 9; y; })); static int b = 3; return a * 100 + b; }
+int p(enum { X, B } e) { return B; }
+#ifdef DIES
+__attribute__((noinline)) int f(void) { static int n = sizeof(struct T { int a, b; }); struct T t = {1, 2}; return n + t.b; }
+#else
+int f(void) { return 0; }
+#endif
+int main(void) { for (int i = 0; i < 300; i++) g(), h(), f(); printf("%d %d %d\n", g(), h(), p(0)); return 0; }
+//// all: what inlining must not take for a constant
+//// 5 2
+#include <stdio.h>
+struct S { struct S *self; int v; };
+static inline __attribute__((always_inline)) void init(struct S *p) { p->self = p; }
+__attribute__((noinline)) int f(int x) { struct S s; init(&s); s.v = x; return s.self->v; }
+static inline int twice(int a, int *p) { *p = 5; return a + a; }
+__attribute__((noinline)) int g(int x) { __asm__ goto("" : : : : l); l: return twice(x, &x); }
+int main(void) { printf("%d %d\n", f(5), g(1)); return 0; }
+//// linux x64: typedefs that change the alignment of arguments
+//// 1 1 8 1
+#include <stdio.h>
+#include <stdarg.h>
+typedef long L16 __attribute__((aligned(16)));
+typedef float v4u __attribute__((vector_size(16), aligned(4)));
+typedef struct { long a, b, c; } T __attribute__((aligned(16)));
+typedef struct { long a; } T8 __attribute__((aligned(16)));
+int f(int a, int b, int c, int d, int e, int g, int on_stack, T t);
+__attribute__((ms_abi)) int m(int a, int b, int c, int d, int on_stack, T8 t);
+int f(int a, int b, int c, int d, int e, int g, int on_stack, T t) { return t.b; }
+__attribute__((ms_abi)) int m(int a, int b, int c, int d, int on_stack, T8 t) { return t.a == 6; }
+long sum(int n, ...) { va_list ap; va_start(ap, n); long s = 0; while (n--) s = s * 10 + va_arg(ap, L16); va_end(ap); return s; }
+float vec(int n, ...) { va_list ap; va_start(ap, n); while (n--) va_arg(ap, double); float r = va_arg(ap, v4u)[0]; va_end(ap); return r; }
+int main(void) { T t = {7, 8, 9};
+  printf("%d %d %d %d\n", sum(8, 1L, 2L, 3L, 4L, 5L, 6L, 7L, 8L) == 12345678, vec(9, 1., 1., 1., 1., 1., 1., 1., 1., 1., (v4u){5}) == 5,
+         f(0, 0, 0, 0, 0, 0, 0, t), m(0, 0, 0, 0, 0, (T8){6})); return 0; }
+//// linux x64: alignments that vector instructions count on
+//// 0|-2|2
+#include <stdio.h>
+#include <stdint.h>
+#include <xmmintrin.h>
+typedef struct { __m128 v; } T __attribute__((aligned(4)));
+struct W { int pad; T t; } w __attribute__((aligned(16))) = { 1, { { 1, 2, 3, 4 } } };
+__attribute__((noinline)) __m128 lowered(struct W *w, __m128 x) { return x - w->t.v; }
+__attribute__((noinline)) void use(void *p) { __asm__ volatile("" : : "r"(p) : "memory"); }
+__attribute__((noinline)) float array(__m128 x) { char b[17]; float c[4]; use(b); _mm_stream_ps(c, x); use(c); return c[1]; }
+typedef long L32 __attribute__((aligned(32)));
+__attribute__((noinline)) int param(int a, int b, int c, int d, int e, int f, L32 x) { L32 *volatile p = &x; return (uintptr_t)p % 32; }
+__attribute__((noinline)) int shifted(int n) { use(__builtin_alloca(n)); return param(0, 0, 0, 0, 0, 0, 1); }
+int main(void) {
+  printf("%d\n", shifted(16) + shifted(32)); fflush(stdout);
+  printf("%g\n", lowered(&w, (__m128){1, 1, 1, 1})[2]); fflush(stdout);
+  printf("%g\n", array((__m128){1, 2, 3, 4}));
+  return 0; }
+//// posix x64: copies for the convention of Windows are aligned
+//// 0
+#include <stdio.h>
+struct S { long a, b, c; };
+__attribute__((ms_abi, noinline)) int f(struct S *p, struct S *q) { return (long)p % 16 + (long)q % 16; }
+int main(void) { struct S s = {1}; int (__attribute__((ms_abi)) *volatile g)(struct S, struct S) = (void *)f; printf("%d\n", g(s, s)); return 0; }
+//// linux: overaligned arguments, and va_arg with effects
+//// 0 12
+#include <stdio.h>
+#include <stdarg.h>
+#include <stdint.h>
+struct __attribute__((aligned(32))) H { double a, b, c, d; };
+__attribute__((noinline)) int f(double a, double b, double c, double d, double e, double f, double g, double h, long double pad, struct H x) { return (uintptr_t)&x % 32; }
+__attribute__((noinline)) int f2(double a, double b, double c, double d, double e, double f, double g, double h, struct H x) { return (uintptr_t)&x % 32; }
+int v(va_list *p) { int a = va_arg(*p++, int); return a; }
+int w(int n, ...) { va_list ap[2]; va_start(ap[0], n); va_start(ap[1], n); int r = v(ap); r = r * 10 + v(ap); va_end(ap[0]); va_end(ap[1]); return r; }
+int main(void) { struct H h = {0}; printf("%d %d\n", f(1,2,3,4,5,6,7,8,9,h) + f2(1,2,3,4,5,6,7,8,h), w(0, 1, 2)); return 0; }
+//// posix: a structure of two bytes at the end of a page
+//// 5
+#include <stdio.h>
+#include <sys/mman.h>
+struct H { _Float16 h; };
+__attribute__((noinline)) int f(struct H x) { return x.h; }
+int main(void) {
+  char *m = mmap(0, 1 << 17, 3, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0); mprotect(m + 65536, 65536, 0);
+  struct H *p = (struct H *)(m + 65534); p->h = 5;
+  printf("%d\n", f(*p)); return 0; }
+//// linux: an array literal among initializers without braces
+//// 1 2 3
+#include <stdio.h>
+struct S { long a[2]; long b; } s = { (long[2]){1, 2}, 3 };
+#ifdef REFUSED
+struct T { int a[2]; int b; } t = { (int[2]){1, 2}, 3 };
+#endif
+int main(void) { printf("%d %ld %ld\n", s.a[0] == 1, s.a[1], s.b); return 0; }
+//// linux: several modes
+//// 2 294 4
+int printf(const char *, ...);
+int x __attribute__((mode(QI), mode(HI), mode(SI), mode(DI), mode(TI)));
+typedef int T __attribute__((mode(QI), mode(HI)));
+int __attribute__((mode(DI))) *q;
+int main(void) { T x = 300; printf("%d %d %d\n", (int)sizeof(T), (int)(x / 7 * 7), (int)sizeof *q); return 0; }
+//// linux: a range of empty structures
+//// 2 294 4
+int printf(const char *, ...);
+struct Z {} a[2000000000] = { [0 ... 1999999999] = {} };
+typedef int T __attribute__((mode(QI), mode(HI)));
+int __attribute__((mode(DI))) *q;
+int main(void) { T x = 300; printf("%d %d %d\n", (int)sizeof(T), (int)(x / 7 * 7), (int)sizeof *q); return 0; }
+//// linux: declarations that GCC takes
+//// ok
+int puts(const char *);
+char pad; int a; int a __attribute__((aligned(64))) = 1;
+int f2(int i) { static const int d[] = { &&a - &&a, (&&b - &&a) + 1 }; goto *(&&a + d[i] - i); a: return 1; b: return 2; }
+int f3(void) { static void *e = &&c + 1; goto *(e - 1); c: return 3; }
+union U { int i; double d; }; static union U u = (union U)5;
+struct S5 { unsigned __int128 a : 70, b : 58; };
+struct __attribute__((packed)) S6 { char a : 3; unsigned long long b : 64; };
+extern int (*p)[3]; int f7(void) { extern int (*p)[]; return sizeof *p; }
+struct S9 { int a; }; int f9(void) { struct S9 *p; struct S9 { int a; } *q; return _Generic(p, __typeof__(q): (void)0, default: 1); }
+int x __attribute__((aligned())); float n = -__builtin_nansf("");
+struct S13 { int a; }; void f13(void) { const struct S13; struct S13 x; x.a = 1; }
+int v = 5, *q __attribute__((mode(pointer))) = &v;
+int main(void) { if ((long)&a % 64 == 0 && f2(1) == 2 && f3() == 3 && u.i == 5 && f7() == 12 && f9() == 1 && n != n && *q == 5) puts("ok"); }
+//// linux: bit-fields that take more than eight bytes
+//// 16 9 2 3ffffffffffffff 1 ffffffffffffffff
+#include <stdio.h>
+struct S { unsigned __int128 a : 70, b : 58; } s = { -1, 5 };
+struct __attribute__((packed)) T { char a : 3; unsigned long long b : 64; } t = { 1, -2 };
+int main(void) {
+  s.a += 3, s.b -= 6, t.b += 1;
+  printf("%d %d %llx %llx %d %llx\n", (int)sizeof s, (int)sizeof t, (unsigned long long)s.a, (unsigned long long)s.b, t.a, t.b);
+}
+//// all: types that are compared over and over
+//// ok
+typedef void (*A0)(int); typedef void (*B0)(int);
+typedef void (*A1)(A0, A0); typedef void (*B1)(B0, B0);
+typedef void (*A2)(A1, A1); typedef void (*B2)(B1, B1);
+typedef void (*A3)(A2, A2); typedef void (*B3)(B2, B2);
+typedef void (*A4)(A3, A3); typedef void (*B4)(B3, B3);
+typedef void (*A5)(A4, A4); typedef void (*B5)(B4, B4);
+typedef void (*A6)(A5, A5); typedef void (*B6)(B5, B5);
+typedef void (*A7)(A6, A6); typedef void (*B7)(B6, B6);
+typedef void (*A8)(A7, A7); typedef void (*B8)(B7, B7);
+typedef void (*A9)(A8, A8); typedef void (*B9)(B8, B8);
+typedef void (*A10)(A9, A9); typedef void (*B10)(B9, B9);
+typedef void (*A11)(A10, A10); typedef void (*B11)(B10, B10);
+typedef void (*A12)(A11, A11); typedef void (*B12)(B11, B11);
+typedef void (*A13)(A12, A12); typedef void (*B13)(B12, B12);
+typedef void (*A14)(A13, A13); typedef void (*B14)(B13, B13);
+void f(A14); void f(B14 x) {}
+int puts(const char *);
+int main(void) { puts("ok"); }
+//// linux: layout
+//// 4/16 32/16 4/16 4/4 4/4 16/8
+#include <stdio.h>
+#define P(T) printf("%d/%d ", (int)sizeof(T), (int)_Alignof(T))
+typedef struct S T __attribute__((aligned(16))); struct S { int a; };
+struct W { char c; T t; };
+typedef int U; typedef int U __attribute__((aligned(16)));
+struct B1 { char c; int a : 3 __attribute__((aligned(2))); char d; };
+#pragma pack(4)
+struct __attribute__((packed)) B2 { char c; int a : 3; };
+#pragma pack()
+typedef int I8 __attribute__((aligned(8)));
+struct B3 { char c; I8 a : 3; };
+int main(void) { P(T); P(struct W); P(U); P(struct B1); P(struct B2); P(struct B3); printf("\n"); return 0; }
+//// linux x64: layout as Microsoft has it
+//// 6/1 4/4
+#include <stdio.h>
+#define P(T) printf("%d/%d ", (int)sizeof(T), (int)_Alignof(T))
+typedef int I16 __attribute__((aligned(16)));
+struct __attribute__((ms_struct, packed)) B { char c; I16 i; char d; };
+union __attribute__((ms_struct)) D { int a : 3; };
+int main(void) { P(struct B); P(union D); printf("\n"); }
+//// linux: attributes that do not count
+//// 312 8 8
+#include <stdio.h>
+static int order;
+__attribute__((constructor(200), destructor(300))) static void a(void) { order = order * 10 + 1; }
+__attribute__((constructor(250))) static void b(void) { order = order * 10 + 2; }
+__attribute__((constructor(0))) static void c(void) { order = order * 10 + 3; }
+struct S { char c; int i __attribute__((align(8))); };          
+struct T { char c; __attribute__((aligned(8))) struct { int i; }; };   
+int main(void) { printf("%d %d %d\
+", order, (int)sizeof(struct S), (int)sizeof(struct T)); return 0; }
+//// windows: layout
+//// ok
+#include <stdio.h>
+#include <windows.h>
+#include <ntddscsi.h>
+long labs(long);
+struct S1 { int a; void * __ptr32 p; }; _Static_assert(sizeof(struct S1) == 8, "");
+_Static_assert(sizeof(SCSI_PASS_THROUGH_DIRECT32) == 44, "");
+struct __declspec(align(4)) A { double d; };
+#pragma pack(1)
+struct S3 { char c; struct A a; }; _Static_assert(sizeof(struct S3) == 16, "");
+#pragma pack()
+struct S4 { int a; } __declspec(align(16)) x; _Static_assert(sizeof(struct S4) == 4, "");
+struct __declspec(align(16)) S5; struct S5 { int a; }; _Static_assert(sizeof(struct S5) == 16, "");
+struct S6 { char c; _Atomic(_Complex float) z; }; _Static_assert(sizeof(struct S6) == 16, "");
+#pragma pack(push, 1)
+struct S7 { char c; int i;
+#pragma pack(pop)
+}; _Static_assert(sizeof(struct S7) == 5, "");
+_Static_assert(_Generic(labs(1ll), long: 1, default: 0), "");
+int main(void) { puts("ok"); }
+//// macos: what Clang has there
+//// 1 1 1 0 ffffffffff00
+#define __STDC_WANT_LIB_EXT1__ 1
+#if !TARGET_OS_OSX || TARGET_OS_IPHONE || !__is_identifier(foo) || __is_identifier(int) || !__is_target_os(macos) || __is_target_os(ios) || __building_module(foo)
+#error
+#endif
+int *__nullable a, *_Nonnull b;
+#include <stddef.h>
+rsize_t c;
+_Static_assert(sizeof(max_align_t) == sizeof(long double), "");
+#include <IOKit/hid/IOHIDLib.h>
+#include <IOKit/scsi/SCSICmds_MODE_Definitions.h>
+#include <stdio.h>
+#include <tgmath.h>
+_Static_assert(_Generic(fabs(1.0L), long double: 1, default: 0), "");
+struct S1 { char c; int i; }; _Static_assert(sizeof(struct S1) == 8, "");
+#pragma options align=packed
+struct S2 { char c; int i; }; _Static_assert(sizeof(struct S2) == 5, "");
+#pragma options align=reset
+#pragma ms_struct on
+struct S3 { char a : 4; int b : 4; }; _Static_assert(sizeof(struct S3) == 8, "");
+#pragma ms_struct off
+struct __attribute__((packed)) S4; struct S4 { char c; int i; }; _Static_assert(sizeof(struct S4) == 5, "");
+extern int missing(void) __attribute__((weak_import)); int (*volatile p)(void) = missing;
+struct { unsigned long long u : 40; } bits = { -1 };
+int main(void) {
+  printf("%d %d %d %d %llx\n", !p, __builtin_available(macOS 10.15, *), __builtin_available(macOS 13.0.1, iOS 200, *), __builtin_available(macOS 200, *), bits.u << 8);
+}
+//// all: statements within an expression whose operands wait
+//// 1 2 3 4 5 6|101
+#include <stdio.h>
+__attribute__((noinline)) int f(void) { return printf("%d %d %d %d %d %d\n", 1, 2, 3, 4, 5, 6) > 0; }
+__attribute__((noinline)) int t(int c, int *p, int *q) { return (c ? *p : *q) + ({ int r; __builtin_add_overflow(*p, *q, &r); r; }) + f(); }
+int main(int c, char **v) { int a = 30, b = 40; printf("%d\n", t(c, &a, &b)); return 0; }
+//// all: the same with long double
+//// 40
+#include <stdio.h>
+__attribute__((noinline)) int t(int c, int *p, int *q, long double *a) { return (int)(*a * *a) + ({ 1; }) + (c ? *p : *q); }
+int main(int c, char **v) { int x = 30, y = 40; long double a = 3; printf("%d\n", t(c, &x, &y, &a)); return 0; }
+//// all: the arguments of an inlined function come first
+//// 77 21 21
+#include <stdio.h>
+int g;
+static inline __attribute__((always_inline)) int f(int x) { return g * 10 + x; }
+static inline __attribute__((always_inline)) int k(int x, int n) { return g * 10 + x + __builtin_constant_p(n) * 0; }
+__attribute__((noinline)) int set(int v) { return g = v; }
+int main() { g = 1; int a = f(set(7)); g = 1; int b = f(g++); g = 1; int c = k(g++, 1); printf("%d %d %d\n", a, b, c); return 0; }
+//// linux: the right side of a compound assignment comes first
+//// 22 13 13 13
+#include <stdio.h>
+int g; double d; __int128 w;
+__attribute__((noinline)) int f(void) { g += 10; d += 10; w += 10; return 2; }
+__attribute__((noinline)) int via(int *p) { *p += 10; return 2; }
+int main() { g = 1; g *= f(); int a = g; d = 1; d += f(); double b = d; w = 1; w += f(); int v = 1; v += via(&v); printf("%d %g %d %d\n", a, b, (int)w, v); return 0; }
+//// linux: a jump out of the condition of a loop into its body
+//// 104
+#include <stdio.h>
+__attribute__((noinline)) int k(int n) {
+  int r = 0;
+  while (({ if (n == 2) goto in; n-- > 0; })) { r += 1; continue; in: r += 100; n--; }
+  return r;
+}
+int main() { printf("%d\n", k(5)); return 0; }
+//// all: the length of an array outlives the statements that compute it
+//// 1 2 3 4 5 6|12 4
+#include <stdio.h>
+#define ROWS(n, x) ({ int (*q)[n] = (x); q; })
+__attribute__((noinline)) void f(int n, void *x) {
+  __auto_type p = ROWS(n, x);
+  printf("%d %d %d %d %d %d\n", 1, 2, 3, 4, 5, 6);
+  printf("%d %d\n", (int)sizeof *p, p[1][0]);
+}
+int main() { int a[2][3] = {{1, 2, 3}, {4, 5, 6}}; f(3, a); return 0; }
+//// posix: variables in the initializer of a static variable
+//// 8001003000
+#include <stdio.h>
+__attribute__((noinline)) long f(int n) {
+  static int k = sizeof(({ long q = 1; q; }));
+  long a = 1, b = 1000;
+  for (int i = 0; i < n; i++) a += k, b += 2;
+  return a * 1000000 + b;
+}
+int main() { printf("%ld\n", f(1000)); return 0; }
+//// posix: static variables in the initializer of another
+//// 48085
+#include <stdio.h>
+__attribute__((noinline)) int t(void){
+  static int x = sizeof(({ static long q = 77; q; }));
+  static int y = 5;
+  x++; y += 2;
+  return x * 1000 + y;
+}
+int main(){ int r = 0; for (int i = 0; i < 40; i++) r = t(); printf("%d\n", r); return 0; }
+//// linux: commas in the initializer of a static variable
+//// 46
+#include <stdio.h>
+__attribute__((noinline)) int t(int c) {
+  static int x = 0 ? 2, 3 : 4;
+  static int a[3] = {1,2,3}, *p = &a[0 ? 0, 1 : 2];
+  return x + *p + c;
+}
+int main() { int r = 0; for (int i = 0; i < 40; i++) r = t(i); printf("%d\n", r); return 0; }
+//// linux: the address of a label in a section
+//// 49780 1
+#include <stdio.h>
+struct tp { const char *name; void *pc; };
+extern struct tp __start_tps[], __stop_tps[];
+__attribute__((noinline)) int f(int x) {
+  static struct tp t __attribute__((section("tps"), used)) = { "f", &&here };
+  for (int i = 0; i < 50; i++) x += i;
+  here: return x;
+}
+int main() { int s = 0; for (int i = 0; i < 40; i++) s += f(i); int n = 0; for (struct tp *p = __start_tps; p < __stop_tps; p++) n += 1 + (p->pc == 0) * 100; printf("%d %d\n", s, n); return 0; }
+//// linux: an inline function with a static variable
+//// 1 2 3
+#include <stdio.h>
+inline int counter(void) { static int n; return ++n; }
+int a(void) { return counter(); }
+extern int counter(void);
+int b(void) { return counter(); }
+int main() { int x = a(); int y = b(); int z = a(); printf("%d %d %d\n", x, y, z); return 0; }
+//// linux: a computed jump within an expression
+//// 8000
+#include <stdio.h>
+#define N __attribute__((noinline))
+N int f(int x) { return x * 1000; }
+N int t(int n) {
+  static const void *tb[] = { &&l1, &&l2 };
+  int r = f(n) + ({ int i = 0; l1: i++; goto *tb[i >= 1000]; l2: i; });
+  return r;
+}
+int main(){ printf("%d\n", t(7)); return 0; }
+//// posix: cleanup functions with results
+//// body|cleanup 3|3.000000
+#include <stdio.h>
+struct big { long a[4]; };
+static struct big c(int *p){ printf("cleanup %d\n", *p); return (struct big){{1,2,3,4}}; }
+static long double d(int *p){ return *p; }
+__attribute__((noinline)) void t(int n){ int a __attribute__((cleanup(c))) = n; printf("body\n"); }
+__attribute__((noinline)) void u(int n){ int a __attribute__((cleanup(d))) = n; }
+int main(){ t(3); for (int i = 0; i < 10; i++) u(i); volatile long double x = 1.5L; printf("%Lf\n", x * 2); return 0; }
+//// posix x64: a cleanup function with another convention
+//// c 5
+#include <stdio.h>
+__attribute__((ms_abi)) static void c(int *p) { printf("c %d\n", *p); }
+int main() { int x __attribute__((cleanup(c))) = 5; return 0; }
+//// linux: a jump into the scope of a cleanup
+//// cleanup 10|cleanup 2|cleanup 11|cleanup 2|cleanup 12
+#include <stdio.h>
+static void c(int *p){ printf("cleanup %d\n", *p); }
+int main(){
+  int n = 0;
+  { int a __attribute__((cleanup(c))) = 1; L: a = 10 + n; }
+  if (n++ < 2) { int b __attribute__((cleanup(c))) = 2; goto L; }
+  return 0; }
+//// all: the cleanup of an array of variable length
+//// body|cleanup 7
+#include <stdio.h>
+static void c(void *p){ printf("cleanup %d\n", *(int*)p); }
+__attribute__((noinline)) void t(int n){ int a[n] __attribute__((cleanup(c))); a[0] = 7; printf("body\n"); }
+int main(){ t(3); return 0; }
+//// linux x64: macros behind a pragma in a function
+//// 5
+#include <stdio.h>
+#pragma GCC push_options
+#pragma GCC target("avx2")
+static inline int f(void) {
+#pragma GCC pop_options
+#define X 5
+ return X; }
+int main() { printf("%d\n", f()); return 0; }
+//// linux: a named pack is popped with what lies above
+//// 16
+#include <stdio.h>
+#pragma pack(push, a, 1)
+#pragma pack(push, 2)
+#pragma pack(push, 4)
+#pragma pack(pop, a)
+struct E { char a; long b; };
+int main() { printf("%d\n", (int)sizeof(struct E)); return 0; }
+//// all: an enumerator among the parameters
+//// 7
+#include <stdio.h>
+enum { B = 1 };
+int f(enum { A, B = 7 } x) { return B; }
+int main() { printf("%d\n", f(1)); return 0; }
+//// all: a tag among the parameters
+//// 10
+#include <stdio.h>
+int g(struct T { int a, b; } *p) { struct T q = { 1, 2 }; return q.b + sizeof(struct T); }
+int main() { printf("%d\n", g(0)); return 0; }
+//// linux: an attribute takes back what a pragma has said
+//// 50000005000000
+#include <stdio.h>
+#pragma GCC optimize("O0")
+__attribute__((optimize("O2"), noinline)) long f(long n, long s) { if (n == 0) return s; return f(n - 1, s + n); }
+int main() { printf("%ld\n", f(10000000, 0)); return 0; }
+//// linux x64: short enumerations by a pragma
+//// 1 1 | 1
+#include <stdio.h>
+#define T(x) printf("%d ", !!__builtin_cpu_supports(x))
+#pragma GCC optimize("short-enums")
+enum E { A, B };
+int main() { __builtin_cpu_init(); T("cmpxchg16b"); T("lahf_lm"); printf("| %d\n", (int)sizeof(enum E)); return 0; }
+//// linux x64: a global register as an argument
+//// 2022
+#include <stdio.h>
+register long g asm("r15");
+static inline long f(long a) { g = 5; return a + a; }
+__attribute__((noinline)) void bump(void) { g++; }
+static inline long h(long a) { bump(); return a * 10 + a; }
+__attribute__((noinline)) long t(void) { g = 1; long r = f(g); g = 2; return r * 1000 + h(g); }
+int main() { printf("%ld\n", t()); return 0; }
+//// linux x64: registers are saved for a function that is inlined
+//// found 1
+#include <stdio.h>
+#include <stdint.h>
+#define N __attribute__((noinline))
+static uintptr_t *top;
+N void scan(void) { uintptr_t here = 0, *p = &here; int found = 0; for (; p < top; p++) found |= *p == 0x1234567890abcdef; printf("found %d\n", found); }
+static inline __attribute__((always_inline)) void flush(void (*f)(void)) { __builtin_unwind_init(); f(); asm volatile(""); }
+__attribute__((noinline, optimize("O0"))) void collect(void) { flush(scan); }
+N void outer(void) {
+  asm volatile("push %%rbp\n mov %%rsp, %%rbp\n sub $128, %%rsp\n and $-16, %%rsp\n movabs $0x1234567890abcdee, %%r14\n inc %%r14\n call *%0\n xor %%r14d, %%r14d\n mov %%rbp, %%rsp\n pop %%rbp" :: "a"(collect) : "r14", "rdi", "rsi", "rdx", "rcx", "r8", "r9", "r10", "r11", "memory", "cc", "xmm0", "xmm1", "xmm2", "xmm3", "xmm4", "xmm5", "xmm6", "xmm7");
+}
+int main() { top = __builtin_frame_address(0); outer(); return 0; }
+//// posix: the return address in a function that is inlined
+//// 1
+#include <stdio.h>
+static inline __attribute__((always_inline)) void *ra(void) { return __builtin_return_address(0); }
+__attribute__((noinline)) int t(void) { return ra() == __builtin_return_address(0); }
+int main() { printf("%d\n", t()); return 0; }
+//// all: braces in the arguments of macros
+//// {|}|5
+#include <stdio.h>
+#define STR(x) #x
+void f(void) { puts(STR({)); }
+int hidden = 5;
+void g(void) { puts(STR(})); }
+int main(){ f(); g(); printf("%d\n", hidden); return 0; }
+//// linux: _Pragma in a function
+//// 21
+#include <stdio.h>
+#define X 1
+int f(void) { _Pragma("push_macro(\"X\")")
+#undef X
+#define X 2
+ int a = X; _Pragma("pop_macro(\"X\")") return a * 10 + X; }
+int main() { printf("%d\n", f()); return 0; }
+//// all: a macro that a function defines
+//// 5 12
+#include <stdio.h>
+static inline int f(void) {
+␌#define X 5
+ return X; }
+#define Y 7
+int main() { printf("%d %d\n", f(), X + Y); return 0; }
+//// linux x64: a label in assembly from a macro
+//// 42
+#include <stdio.h>
+#define TRAMP(name) __asm__ volatile("jmp 1f\n.globl " #name "\n" #name ": movl $42, %eax\n ret\n1:")
+void holder(void) { TRAMP(foo); }
+int foo(void);
+int main() { printf("%d\n", foo()); return 0; }
+//// linux: a constructor in a function that is never called
+//// init|main
+#include <stdio.h>
+static void init(void) { puts("init"); }
+void never_called(void) { static void (*p)(void) __attribute__((section(".init_array"), used)) = init; }
+int main() { puts("main"); return 0; }
+//// linux x64: naked in a declaration without prototype
+//// 5
+#include <stdio.h>
+__attribute__((naked)) int f();
+int f(void) { asm("movl $5, %eax; ret"); }
+int main() { printf("%d\n", f()); return 0; }
+//// linux x64: a label for a static variable in a function
+//// 5 5
+#include <stdio.h>
+int *f(void) { static int x asm("my_x") = 5; return &x; }
+int g(void) { int r; asm("movl my_x(%%rip), %0" : "=r"(r)); return r; }
+int main() { printf("%d %d\n", *f(), g()); return 0; }
+//// linux x64: an operand that doubles itself
+//// 1
+#include <stdio.h>
+#include <emmintrin.h>
+#define D a = a + a;
+#define D8 D D D D D D D D
+__attribute__((noinline)) int f(__m128i x) { unsigned a = 1; D8 D8 D8 D8 D8 return _mm_cvtsi128_si32(_mm_shuffle_epi32(x, a & 3)); }
+int main() { printf("%d\n", f(_mm_set_epi32(4, 3, 2, 1))); return 0; }
+//// linux x64: constants for assembly by way of inlining
+//// 6 8
+#include <stdio.h>
+static inline __attribute__((always_inline)) long add(long a, int n) { asm("addq %1, %0" : "+r"(a) : "e"(n)); return a; }
+static inline __attribute__((always_inline)) long add2(long a, int n) { asm("addq %1, %0" : "+r"(a) : [x] "Z"(n)); return a; }
+int main() { printf("%ld %ld\n", add(1, 5), add2(2, 6)); return 0; }
+//// linux x64: constants for intrinsics by way of inlining
+//// 4 3
+#include <stdio.h>
+#include <immintrin.h>
+static inline __attribute__((always_inline)) __m128i rot(__m128i x, const int n) { return _mm_shuffle_epi32(x, n); }
+static inline __m128i rot2(__m128i x, const int n) { return _mm_shuffle_epi32(x, n); }
+int main() { __m128i v = _mm_set_epi32(4,3,2,1); printf("%d %d\n", _mm_cvtsi128_si32(rot(v, 0x1b)), _mm_cvtsi128_si32(rot2(v, 0x2))); return 0; }
+//// all x64: always_inline ahead of the definition
+//// 6
+#include <stdio.h>
+static inline int add(int a, int n) __attribute__((always_inline));
+int main() { printf("%d\n", add(1, 5)); return 0; }
+static inline int add(int a, int n) { asm("addl %1, %0" : "+r"(a) : "i"(n)); return a; }
+//// linux x64: constants in structures and tables
+//// 6 10 4
+#include <stdio.h>
+struct K { int a, b; };
+static inline __attribute__((always_inline)) int add(int a, struct K k) { asm("addl %1, %0" : "+r"(a) : "i"(k.b)); return a; }
+static inline __attribute__((always_inline)) int add3(int a, const int *k) { asm("addl %1, %0" : "+r"(a) : "i"(k[1])); return a; }
+static const int tb[] = {1, 9};
+static inline __attribute__((always_inline)) int add4(int a, int n) { int m = n; m += 2; asm("addl %1, %0" : "+r"(a) : "i"(m)); return a; }
+int main(int c, char **v) { printf("%d %d %d\n", add(1, (struct K){1, 5}), add3(1, tb), add4(1, 1)); return 0; }
+//// linux: gnu_inline without prototype
+//// 1
+#include <stdio.h>
+extern inline int f() __attribute__((gnu_inline, always_inline));
+static inline int g(void) { return f(); }
+extern inline __attribute__((gnu_inline, always_inline)) int f(void) { return 1; }
+int main() { printf("%d\n", g()); return 0; }
+//// linux: __builtin_va_arg_pack in parentheses
+//// 1 a
+#include <stdio.h>
+static inline __attribute__((always_inline)) int my(const char *f, ...) { return printf(f, (__builtin_va_arg_pack())); }
+int main() { my("%d %s\n", 1, "a"); return 0; }
+//// linux: memcpy as an operand
+//// 1065353216 1
+#include <stdio.h>
+#include <string.h>
+int main(int c, char **v) { float a = 1; int b = 5; void *floor; floor = memcpy(&b, &a, 4); strlen(v[0]) && memcpy(&b, &a, 4); printf("%d %d\n", b, floor == &b); return 0; }
+//// linux: a label in the last statement of an expression
+//// 3
+#include <stdio.h>
+int main(int c, char **v) { printf("%d\n", ({ l: __attribute__((unused)) c + 2; })); return 0; }
+//// linux: an empty statement behind the value
+//// 5
+#include <stdio.h>
+int main(){ int x = ({ int y = 4; y + 1; ; }); printf("%d\n", x); return 0; }
+//// linux: a local label that is not used
+//// ok
+#include <stdio.h>
+int main(){ __label__ foo; printf("ok\n"); return 0; }
+//// linux: __extension__ behind a case
+//// 5
+#include <stdio.h>
+int main(int c, char **v) { switch (c) { case 1: __extension__ int y = 5; printf("%d\n", y); } return 0; }
+//// linux x64: assembly that is tried out leaves no traces
+//// 6
+#include <stdio.h>
+int f(int x) { asm(".ifndef once\n.set once, 1\n.pushsection .data\n five: .long 5\n.popsection\n.endif\n addl five(%%rip), %0" : "+r"(x)); return x; }
+int main() { printf("%d\n", f(1)); return 0; }
+//// all: a copy out of a block whose room is used again
+//// 6120 103 208
+#include <stdio.h>
+#include <string.h>
+struct S { int v[40]; };
+__attribute__((noinline)) void fill(struct S *s, int x) { for (int i = 0; i < 40; i++) s->v[i] = x + i; }
+__attribute__((noinline)) int f(int c, int k, int j) {
+  struct S r;
+  {
+    struct S a, b;
+    fill(&a, 100);
+    fill(&b, 200);
+    struct S *p = c ? &a : &b;
+    r = *p;
+  }
+  int sum;
+  {
+    int t[80];
+    memset(t, 0, sizeof t);
+    t[k] = 5;
+    sum = t[j];
+  }
+  return sum + r.v[3];
+}
+int main(void) {
+  int s = 0;
+  for (int i = 0; i < 40; i++) s += f(i & 1, i, i + 1);
+  printf("%d %d %d\n", s, f(1, 2, 3), f(0, 3, 3));
+  return 0;
+}
+//// posix: a division stays behind its condition
+//// 81600|0
+#include <stdio.h>
+int table[128];
+__attribute__((noinline)) long f(unsigned x, unsigned z, int n, const unsigned char *flags) {
+  long s = 0;
+  unsigned y = (z & 255) | 1;
+  for (int i = 0; i < n; i++) {
+    if (flags[i] && x < 100) {
+      unsigned q = x / y;
+      s += table[q + 1];
+    }
+  }
+  return s;
+}
+int main(int argc, char **argv) {
+  unsigned char flags[64];
+  for (int i = 0; i < 64; i++) flags[i] = i & 1;
+  for (int i = 0; i < 128; i++) table[i] = i;
+  volatile unsigned big = 0xfff00000u, one = 1;
+  long a = 0;
+  for (int i = 0; i < 50; i++) a += f(50, one, 64, flags);
+  printf("%ld\n", a);
+  printf("%ld\n", f(big, one, 64, flags));
+  return 0;
+}
+//// all: a store into a block whose room is used again
+//// 442200 3003 3003 3003 3003
+#include <stdio.h>
+#include <string.h>
+__attribute__((noinline)) int f(int c, int n, int k, int j) {
+  int s = 0;
+  for (int i = 0;; i++) {
+    {
+      int a[8], b[8];
+      int *p = c ? a : b;
+      p[0] = i + 1000;
+      s += p[0];
+    }
+    {
+      int t[16];
+      memset(t, 0, sizeof t);
+      t[k] = 5;
+      if (i == n) return s + t[j];
+    }
+  }
+}
+int main(void) {
+  int s = 0;
+  for (int i = 0; i < 40; i++) s += f(i & 1, 10, 3, (i & 2) * 4);
+  printf("%d %d %d %d %d\n", s, f(1, 2, 3, 0), f(0, 2, 3, 0), f(1, 2, 3, 8), f(0, 2, 3, 8));
+  return 0;
+}
+//// all: arrays of variable length that follow each other
+//// 4017 103 108
+#include <stdio.h>
+#include <string.h>
+struct S { int v[40]; };
+__attribute__((noinline)) struct S *fill(struct S *s, int x) { for (int i = 0; i < 40; i++) s->v[i] = x + i; return s + (x < 0); }
+struct S *volatile last;
+__attribute__((noinline)) int f(int n, int k, int j) {
+  struct S r;
+  {
+    struct S a[n];
+    fill(a, 100);
+    last = a;
+    r = *last;
+  }
+  int sum;
+  {
+    int t[n * 40];
+    memset(t, 0, 160);
+    t[k] = 5;
+    sum = t[j];
+  }
+  return sum + r.v[3];
+}
+int main(void) {
+  int s = 0;
+  for (int i = 0; i < 39; i++) s += f(1, i, i + 1);
+  printf("%d %d %d\n", s, f(1, 2, 3), f(1, 3, 3));
+  return 0;
+}
+//// posix: an overaligned parameter of a function that is inlined
+//// 0
+#include <stdio.h>
+#include <stdint.h>
+#include <string.h>
+struct __attribute__((aligned(32))) A { char c[64]; };
+__attribute__((noinline)) int low(void *p) { __asm__ volatile("" : "+r"(p)); return (uintptr_t)p & 31; }
+static int byval(struct A a) { return low(&a); }
+__attribute__((noinline)) int f(struct A *p) { return byval(*p); }
+__attribute__((noinline)) int g(int d, struct A *p) { volatile char pad[16 * (d + 1)]; pad[0] = 0; return f(p) + pad[0]; }
+struct A a;
+int main(void) {
+  int s = 0;
+  for (int i = 0; i < 64; i++) s += g(i & 7, &a);
+  printf("%d\n", s);
+  return 0;
+}
+//// posix: choices between pointers that nest
+//// 60
+#include <stdio.h>
+__attribute__((noinline)) int f(char *p, char *q, unsigned long m, unsigned long k, int c) {
+  char *t;
+#define STEP(i) t = (m >> (i) & 1) ? p : q; q = (k >> (i) & 1) ? p : q; p = t;
+#define TEN(i) STEP(i) STEP(i + 1) STEP(i + 2) STEP(i + 3) STEP(i + 4) STEP(i + 5) STEP(i + 6) STEP(i + 7) STEP(i + 8) STEP(i + 9)
+  TEN(0) TEN(10) TEN(20) TEN(30)
+  int r = 0;
+  if (c) r = *p;
+  return r + *q;
+}
+int main(void) {
+  char a = 1, b = 2;
+  int s = 0;
+  for (int i = 0; i < 30; i++) s += f(&a, &b, i * 12345, i * 777, i & 1);
+  printf("%d\n", s);
+  return 0;
+}
+//// all: addresses that wrap around
+//// 0
+#include <stdio.h>
+#include <stdint.h>
+#include <stddef.h>
+char buf[16];
+static int wraps(const void *p, size_t n) { return (uintptr_t)p + n < (uintptr_t)p; }
+__attribute__((noinline)) int f(void) {
+  char local[16];
+  int r = 0;
+  r |= wraps(buf, -((size_t)1 << 50));
+  r |= wraps(local, -((size_t)1 << 50)) << 1;
+  r |= ((uintptr_t)buf - ((uintptr_t)1 << 52) < (uintptr_t)buf) << 3;
+  return r;
+}
+int main(void) {
+  int s = 0;
+  for (int i = 0; i < 40; i++) s = f();
+  printf("%d\n", s);
+  return 0;
+}
+//// posix: statements behind a condition that has yet to be decided
+//// 1013 9
+#include <stdio.h>
+#include <string.h>
+struct s { int x, y; };
+__attribute__((noinline)) int len(int x) { char b[32]; snprintf(b, sizeof b, "%d", x); return strlen(b); }
+__attribute__((noinline)) int k(struct s *p, int a, int b) {
+  return (a && b ? 1000 : 2000) + ({ struct s t = a ? p[0] : p[1]; t.x; }) + (a ? len(a) : 0);
+}
+__attribute__((noinline)) unsigned long f(unsigned b, unsigned c) {
+  return (c && b ? 9 : 8) + (int)(({ int t; __builtin_mul_overflow(122L, b, &t); t; }) % (__int128)c);
+}
+int main(void) {
+  struct s w[] = {{10, 20}, {30, 40}};
+  printf("%d %lu\n", k(w, 123, 1), f(1 << 24, 1 << 24));
+}
+//// posix: pointers into private variables
+//// 60 5490 120
+#include <stdio.h>
+static int P[4];
+__attribute__((noinline)) int f(long n, int c) {
+  int *p;
+  if (n < 0) p = P; else p = 0;
+  P[0] = 1;
+  if (c) *p = 2;
+  return P[0];
+}
+static int Q[300];
+__attribute__((noinline)) long g(unsigned char b) {
+  long h = 1;
+  for (int i = 0; i < 3; i++) { h = h * 3 + Q[i + 1]; Q[b % 255 + 3] ^= h; }
+  return h;
+}
+static int grid[4 * 8192];
+__attribute__((noinline)) int k(long x, long y) {
+  int *p = &grid[x], s = 0;
+  for (int r = 0; r < 3; r++, p += 8192) { *p = 1; grid[y] = 2; s += *p; }
+  return s;
+}
+int main(void) {
+  int s = 0, u = 0; long t = 0;
+  for (int i = 0; i < 30; i++) {
+    for (int j = 0; j < 8; j++) Q[j] = j * 7;
+    s += f(-1, 1); t += g(0); u += k(i, i + 16384);
+  }
+  printf("%d %ld %d\n", s, t, u);
+}
+//// posix: a remainder in a loop with vectors
+//// 49225
+#include <stdio.h>
+__attribute__((noinline)) unsigned long f(unsigned long h) {
+  for (long i = 0; i < 8; i++)
+    for (long j = 0; j < 64; j++)
+      h += 1u << j % 10;
+  return h;
+}
+int main(void) { printf("%lu\n", f(1)); }
+//// posix: large distances from a pointer
+//// 16843010 4
+#include <stdio.h>
+#include <string.h>
+struct big { char pad[70000]; int x; };
+__attribute__((noinline)) int f(int i) {
+  struct big a[2];
+  memset(a, 1, sizeof a);
+  struct big t = a[i];
+  a[0].x = 5; a[1].x = 6;
+  return t.x + a[i].pad[i];
+}
+__attribute__((noinline)) int h(long i, long j, int c) {
+  char buf[200000], *p = buf + i, *q;
+  if (c) { p[80000] = 3; buf[j] = 4; q = p + 40000; } else { p[70000] = 5; q = p + 30000; }
+  return q[40000];
+}
+int main(void) {
+  int s = 0, t = 0;
+  for (int i = 0; i < 30; i++) { s = f(i & 1); t = h(i, i + 80000, i); }
+  printf("%d %d\n", s, t);
+}
+//// posix: a load that a division uses
+//// 5050 550
+#include <stdio.h>
+int table[10] = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10};
+__attribute__((noinline)) unsigned f(unsigned a, unsigned *p) {
+  unsigned c = a ^ *p;
+  *p = 77;
+  return table[c % 10] + a;
+}
+__attribute__((noinline)) long g(int *p) {
+  long c = *p;
+  *p = 77;
+  return table[c / 10];
+}
+int main(void) {
+  unsigned s = 0; long t = 0;
+  for (int i = 0; i < 100; i++) { unsigned x = i; int y = i; s += f(i, &x); t += g(&y); }
+  printf("%u %ld\n", s, t);
+}
+//// all: the baseline reads what the optimizer finds to be in vain
+//// 499952
+#include <stdio.h>
+#include <string.h>
+#define APART __attribute__((noinline))
+static int numbers[4] = { 1, 2, 3, 4 };
+APART static int reads_in_vain(int **p, int turns) {
+  int s = (*p)[1];
+  s = turns;
+  *p = numbers;
+  return s;
+}
+APART static int calls_in_vain(const char **p) {
+  int n = strlen(*p);
+  n = 1;
+  *p = "";
+  return n;
+}
+APART static void dirty(void) { volatile long long junk[64]; for (int i = 0; i < 64; i++) junk[i] = 8; }
+APART static int f(int rarely, int *p, const char *text) {
+  int s = 0;
+  for (int i = 0; i < 100; i++) s += i ^ rarely;
+  if (rarely) { int *a = p; const char *b = text; s += reads_in_vain(&a, 1) + calls_in_vain(&b); }
+  return s;
+}
+int main(void) {
+  int s = 0;
+  for (int i = 0; i < 100; i++) s += f(0, numbers, "a");
+  dirty();
+  printf("%d\n", s + f(1, numbers, "a"));
+}
+//// all: compare and swap with a local variable
+//// 1001
+#include <stdio.h>
+#include <stdatomic.h>
+_Atomic double total = 1;
+__attribute__((noinline)) void add(double x) {
+  double old = atomic_load(&total);
+  while (!atomic_compare_exchange_weak(&total, &old, old + x));
+}
+int main(void) {
+  for (int i = 0; i < 1000; i++) add(1);
+  printf("%g\n", total);
+}
+//// all: memcpy with an atomic variable
+//// 7 8
+#include <stdio.h>
+#include <string.h>
+__attribute__((noinline)) int f(int v){
+  _Atomic int a = 1;
+  memcpy((void *)&a, &v, sizeof a);
+  return a; }
+__attribute__((noinline)) int g(int v){
+  _Atomic int a = v; int b;
+  memcpy(&b, (void *)&a, sizeof a);
+  memcpy(&b, (void *)&a, sizeof a);
+  return b; }
+int main(void){ printf("%d %d\n", f(7), g(8)); return 0; }
+//// posix: sums with large constants
+//// 2147483648 -2147483649 2500000000
+#include <stdio.h>
+__attribute__((noinline)) long f(long a, long b) { return a + 1 + b + 0x7fffffff; }
+__attribute__((noinline)) long g(long a, long b) { return a - 1 + b - 0x80000000L; }
+__attribute__((noinline)) long h(long a, long b) { return a + 500000000 + b * 4 + 2000000000; }
+int main(void) { printf("%ld %ld %ld\n", f(0, 0), g(0, 0), h(0, 0)); }
+//// linux: addresses ahead of a symbol
+//// 1 1 0|0 1 1
+#include <stdio.h>
+#include <stdint.h>
+char x[16]; extern char mid[]; 
+__asm__(".globl mid\n.set mid, x+8");
+int main(void) { uintptr_t r;
+  printf("%d %d %d|", (uintptr_t)x - 1 < (uintptr_t)x, mid - 1 < mid, mid - 8 >= mid);
+  printf("%d %d %d\n", __builtin_add_overflow((uintptr_t)x, -1, &r), __builtin_add_overflow((uintptr_t)x, UINTPTR_MAX, &r), (__int128)(uintptr_t)x + -1 > 0);
+}
+//// posix: the result of __builtin_expect
+//// 10000000000 1 8|-1 -1 -1 -1 -1 -1 -1 -1 -1|0 0 0 0 0 0 0 0 1
+#include <stdio.h>
+#define likely(x) (__builtin_expect(!!(x), 1))
+int n;
+__attribute__((noinline)) int f(void) { return ++n; }
+__attribute__((noinline)) long a(int x, int y) { return likely(x == y) << 40; }
+__attribute__((noinline)) long b(int x, int y) { return __builtin_expect(x && y, f()); }
+__attribute__((noinline)) void c(int x, int y) {
+  printf("%ld %ld %ld %ld %ld %ld %ld %ld %ld|", -1L, -1L, -1L, -1L, -1L, -1L, -1L, -1L, -1L);
+  printf("%d %d %d %d %d %d %d %d %lx\n", 0, 0, 0, 0, 0, 0, 0, 0, likely(x == y));
+}
+int main(void) { b(0, 1); printf("%lx %d %d\n", a(1, 1), n, (int)sizeof likely(n)); c(1, 1); }
+//// glibc: calls that return twice
+//// 105 105 105 105 105
+int printf(const char *, ...);
+int _setjmp(long *); void longjmp(long *, int);
+int savectx(long *) __asm__("_setjmp"), __setjmp(long *) __asm__("_setjmp");
+long b[64];
+__attribute__((noinline)) void j(void) { longjmp(b, 1); }
+__attribute__((noinline)) long id(long x) { static volatile long n; n += x; return x + (n < 0); }
+#define V(n) long n##0 = id(x), n##1 = id(x+1), n##2 = id(x+2), n##3 = id(x+3), n##4 = id(x+4), n##5 = id(x+5), n##6 = id(x+6), \
+  n##7 = id(x+7), n##8 = id(x+8), n##9 = id(x+9), n##a = id(x+10), n##b = id(x+11), n##c = id(x+12), n##d = id(x+13)
+#define S(n) (n##0 + n##1 + n##2 + n##3 + n##4 + n##5 + n##6 + n##7 + n##8 + n##9 + n##a + n##b + n##c + n##d)
+#define F(name, call) __attribute__((noinline)) long name(long x) { V(a); if (call) return S(a); x += 100; { V(c); id(S(c)); } j(); return 0; }
+F(f0, _setjmp(b)) F(f1, (*_setjmp)(b)) F(f2, ((int (*)(void *))_setjmp)(b)) F(f3, savectx(b)) F(f4, __setjmp(b))
+int main(void) { printf("%ld %ld %ld %ld %ld\n", f0(1), f1(1), f2(1), f3(1), f4(1)); return 0; }
+//// linux: an array that ends with its memory
+//// 3
+#include <stdio.h>
+#include <sys/mman.h>
+#include <unistd.h>
+char area[2 << 16] __attribute__((aligned(4096)));
+extern int tail[];
+__asm__(".globl tail\n.set tail, area+4092");
+__attribute__((noinline)) int f(int c) { return c ? tail[1] : 3; }
+int main(void) {
+  if (getpagesize() == 4096) mprotect(area + 4096, 4096, PROT_NONE);
+  printf("%d\n", f(0));
+}
+//// posix: a constant atomic object of 16 bytes
+//// 5
+#include <stdio.h>
+static const _Atomic __int128 x = 5;
+int main(void){ printf("%d\n", (int)x); return 0; }
+//// linux: a variable that the operation overwrites
+//// 1 1 8 6
+#define _GNU_SOURCE
+#include <stdio.h>
+#include <string.h>
+int main(void) {
+  char *q = 0, *p = (char *)&p, *self = p;
+  printf("%d ", memcpy(p, &q, 8) == self);
+  p = (char *)&p;
+  printf("%d ", memset(p, 0, 8) == self);
+  size_t n = 8, m = 3;
+  char *e = mempcpy(&n, &m, n);
+  printf("%d ", (int)(e - (char *)&n));
+  int v = 5;
+  printf("%d\n", *(_Atomic int *)&v = v + 1);
+}
+//// linux: the padding of long double
+//// 1.5 -2.5
+#include <stdio.h>
+int main(void) {
+  long double x = 1.5L; __builtin_clear_padding(&x);
+  struct { char c; long double y; } s = {1, -2.5L}; __builtin_clear_padding(&s);
+  printf("%Lg %Lg\n", x, s.y);
+}
+//// all: the value of an assignment to an atomic structure
+//// 1
+#include <stdio.h>
+struct Big { long long a[4]; };
+_Atomic struct Big x;
+__attribute__((noinline)) long long f(struct Big b) { b.a[0] = 99; __asm__ volatile("" :: "r"(&b) : "memory"); return b.a[1]; }
+int main(void) { struct Big y = {{1, 2, 3, 4}}; f(x = y); printf("%lld\n", y.a[0]); }
+//// all: an array in the value of a conditional expression
+//// 1
+#include <stdio.h>
+struct Big { int v[16]; } a = {{1}}, b = {{2}};
+__attribute__((noinline)) int g(int *p) { a.v[0] = 5; return p[0]; }
+int main(int argc, char **argv) { printf("%d\n", g((argc ? a : b).v)); }
+//// all: the composite type of pointers to functions
+//// 3 3
+#include <stdio.h>
+int g(int x) { return x; }
+int main(int argc, char **argv) {
+  int (*old)() = g, (*proto)(int) = g;
+  printf("%d %d\n", (argc ? old : proto)(3.0), (argc ? proto : old)(3.0));
+}
+//// linux: functions with the names but not the types of those of the library
+//// 2 1 -1 1 -4|6
+int printf(const char *, ...);
+long mempcpy(long a, long b, long c) { return a + b + c; }
+float fabs(float x) { return x + 1; }
+char *alloca(int x) { static char b[9] = "mine"; return b; }
+int strlen(const char *s) { return -1; }
+int memset(char *p, int a, int n) { return 7; }
+long abs(long x) { return x + 1; }
+int main(void) { char b[8];
+  printf("%g %d %d %d %ld\n", fabs(1.0f), *(char *)alloca(3) == 'm', strlen("abc"), memset(b, 0, 4) == 7, abs(-5));
+  printf("%ld\n", mempcpy(1, 2, 3));
+}
+//// linux: labels for functions of the library
+//// 1 44 <x>
+#include <stdio.h>
+__SIZE_TYPE__ my_strlen(const char *s) { return 42; }
+__SIZE_TYPE__ strlen(const char *) __asm__("my_strlen");
+void *my_mempcpy(void *d, const void *s, __SIZE_TYPE__ n) { return (char *)d + 44; }
+void *mempcpy(void *, const void *, __SIZE_TYPE__) __asm__("my_mempcpy");
+int my_puts(const char *s) { return printf("<%s>", s); }
+int puts(const char *) __asm__("my_puts");
+int main(int argc, char **argv) { char b[9];
+  printf("%d %d ", __builtin_strlen(argv[0]) == 42, (int)((char *)mempcpy(b, "a", argc) - b)); __builtin_puts("x"); printf("\n"); }
+//// linux x64: compound assignment by way of a helper
+//// 2 1
+#include <stdio.h>
+int main(void) { __bf16 a[2] = {1.0bf16, 2.0bf16}, *p = a; volatile _Float128 q = 1;
+  *p++ += q; printf("%g %d\n", (double)a[0], (int)(p - a)); }
+//// linux: half precision is rounded once
+//// 5e81 5e81 3c31 3c01 7e01 0.1
+#include <stdio.h>
+#define B(T, e) ({ T h = e; unsigned short u; __builtin_memcpy(&u, &h, 2); u; })
+int main(void) { volatile long long x = 0x4040000000000001LL; volatile double d = 1;
+  printf("%x %x %x %x %x %g\n", B(__bf16, x), B(__bf16, 0x4040000000000001LL), B(_Float16, __builtin_fmaf16(0x1.04p0f16, 0x1.08p0f16, 0x1p-24f16)),
+    B(_Float16, __builtin_nextafterf16(1.0f16, 2.0f16)), B(_Float16, __builtin_nanf16("0x1")), d * 0.1f16); }
+//// linux: half precision does not depend on the machine
+//// 2050 6 0
+#include <stdio.h>
+int main(void) { volatile _Float16 x = 2048, y = 6; printf("%g %g %d\n", (double)(x + 1 + 1), (double)(y * 20000 / 20000), __FLT_EVAL_METHOD__); }
+//// linux: complex products and quotients
+//// 1 0|inf inf|0 0|inf inf|inf inf|5 -2|
+#include <stdio.h>
+#define P(z) printf("%Lg %Lg|", (long double)__real__ z, (long double)__imag__ z)
+#define I __builtin_inf()
+static _Complex long double s1 = (1e4000L + 1e4000Li) / (1e4000L + 1e4000Li);
+static _Complex double s2 = (1.0 + 1.0i) / (0.0 + 0.0i), s3 = (1.0 + 1.0i) / __builtin_complex(I, I), s4 = __builtin_complex(I, I) * (1.0 + 0.0i);
+int main(void) {
+  volatile double big = 1.7e308, tiny = 1e-200, zero = 0;
+  _Complex double q = __builtin_complex(big, big) / __builtin_complex(tiny, zero);
+  volatile int k = 0; _Complex int c = 10 + 20i + k, d = 3 + 4i, r = c / d; 
+  P(s1); P(s2); P(s3); P(s4); P(q); P(r); puts("");
+}
+//// linux: which arguments of builtin functions are evaluated
+//// 1 2 1 1 0
+#include <stdio.h>
+int main(int argc, char **argv) { int a = 0, b = 0, c = 0, d = 1, e = 0, r = 0; char buf[8]; __int128 w = argc;
+  __builtin___memcpy_chk(buf, "abc", argc + 2, (a++, 8));
+  __builtin___snprintf_chk(buf, 8, b++, (b++, 20), "%d", 1);
+  __builtin_add_overflow_p(w, 1, c++);
+  r = __builtin_types_compatible_p(int[d++], int[]);
+  __sync_fetch_and_add(&r, 1, e++);
+  printf("%d %d %d %d %d\n", a, b, c, d, e);
+}
+//// linux: the types of large numbers and of results
+//// 1 16 LL L
+int printf(const char *, ...); long labs(long); long long llabs(long long);
+#define T(x) _Generic((x), long: "L", long long: "LL", default: "other")
+int main(int argc, char **argv) { long long a = argc;
+  printf("%d %d %s %s\n", -9223372036854775808 < 0, (int)sizeof(18446744073709551615), T(llabs(a)), T(__builtin_imaxabs(a)));
+}
+//// posix: null pointer constants
+//// 0 0 0 0 0 0|1 1 1
+#include <stdio.h>
+#define is_constexpr(x) (int)(sizeof(int) == sizeof(*(8 ? ((void *)((long)(x) * 0l)) : (int *)8)))
+#define NPC(x) (int)sizeof(*(1 ? (void *)(x) : (int *)8))
+int g; const int cg = 0;
+int main(int argc, char **argv) { int a = argc;
+  printf("%d %d %d %d %d %d|", is_constexpr(0 && a), is_constexpr(1 || a), is_constexpr(1 ? 0 : a), is_constexpr((0, 0)), is_constexpr(cg), is_constexpr(&g == 0));
+  printf("%d %d %d\n", NPC((void *)0), NPC((char *)0), NPC(0.0 == 1.0));
+}
+//// linux: bit-fields that are wider than int
+//// 1 1 1 1|ffffffff00 1 1|ffffff80ffffffff
+#include <stdio.h>
+struct { unsigned long long u40:40, u33:33; long long s41:41, s40:40; } s = {-1, -1, -1, -1};
+typedef unsigned long long U;
+int main(int argc, char **argv) {
+  printf("%d %d %d %d|", s.u40 == -1, s.s41 < s.u40, s.s40 == s.u40, s.s40 < s.u33);
+  printf("%llx %llx %llx|", (U)((argc ? s.u40 : 0) << 8), (U)(s.u40 / -1), (U)(s.u40 % -2));
+  printf("%llx\n", (U)((s.s41 + s.u33 - s.u40) >> 1)); 
+}
+//// all: the type of a condition
+//// 10
+int printf(const char *, ...);
+#define A if (a) b++;
+#define B A A A A A A A A A A
+#define C B B B B B B B B B B
+int f(int a, int b) { C C C
+  __typeof__(a && b) r = 5; return r + sizeof(a && b) + __builtin_bit_cast(unsigned, a && b); }
+int main(void) { printf("%d\n", f(1, 1)); }
+//// linux: a long name with many suffixes
+//// 4
+#define C2(a, b) a##b
+#define C(a, b) C2(a, b)
+#define D(a) C(a, a)
+#define MORE D
+#define NAME C(__builtin_x, MORE(D(D(D(D(D(D(D(D(D(D(D(D(D(D(f64))))))))))))))))
+int main(void) { __builtin_printf("%d", (int)sizeof(NAME())); }
+//// posix: builtin functions that are declared, values and constants
+//// ok
+int puts(const char *); int x, y; struct S { int a; }; const struct S cs = {1};
+extern void __sync_synchronize(void); void f1(void) { __sync_synchronize(); }
+void *__builtin_alloca(__SIZE_TYPE__); void *f2(void) { return __builtin_alloca(3); }
+long __builtin_expect(long, long); int f3(void) { return __builtin_expect(x, 1); }
+void *__builtin_memcpy(void *, const void *, __SIZE_TYPE__); void f4(void) { __builtin_memcpy(&x, &y, 4); }
+int f5(void) { return (__builtin_expect)(x, 0) + (__builtin_clz)(~0u); }
+void f6(void) { __typeof__((0, cs)) v; v.a = 1; }
+void f7(void) { __typeof__(x ? cs : cs) v; v.a = 1; }
+void f8(void) { __typeof__(({ cs; })) v; v.a = 1; }
+void f9(void) { char a[8] = "", b[8]; __atomic_load(&a, &b, 5); }
+_Static_assert(__builtin_strcmp("a", "a") == 0 && __builtin_strncmp("ab", "ac", 2) < 0 && __builtin_memcmp("b", "a", 1) > 0, "");
+static const char *a11 = __builtin_strchr("abc", 'b'), *b11 = __builtin_strrchr("abcb", 'b'), *c11 = __builtin_strchr("abc", 'x');
+static int a12 = 0 == &x, b12 = &x == &y;
+static _Float16 a13 = -(1.0f16 + 2.0f16);
+static const double n = __builtin_nan(""); static float a15 = n;
+static const char t[] = "abc"; static int a16 = __builtin_strlen(t);
+int main(void) { if (a11[1] == 'c' && !b11[1] && !c11 && a12 + b12 == 0 && a13 == -3 && a15 != a15 && a16 == 3) puts("ok"); }
+//// linux: more constants
+//// 3 1 -271 4 1
+#include <stdio.h>
+struct S { int a, b; }; const struct S cs = {1};
+int f(void) { enum { N = (int)__builtin_log2(8.0) }; return N; }
+static long double root = __builtin_sqrtl(2.0L), whole = __builtin_floorl(-2.5L) * 100 + __builtin_ceill(2.5L) * 10 + __builtin_truncl(-1.5L);
+static int distance = (int)(long)&cs.b - (int)(long)&cs;
+int g(int n) { void *s = __builtin_stack_save(); char *a = __builtin_alloca(n); __builtin_stack_restore(s); return a == __builtin_alloca(n); }
+int main(void) { volatile long double two = 2; printf("%d %d %Lg %d %d\n", f(), root == __builtin_sqrtl(two), whole, distance, g(40)); }
+//// all: classification takes no call
+//// 17 8
+#include <stdio.h>
+int f(float a, long double b) { return __builtin_isnanf(a) + __builtin_isinff(a) * 2 + __builtin_isnanl(b) * 4 + !!__builtin_isinfl(b) * 8 + __builtin_finitel(b) * 16; }
+int main(void) { printf("%d %d\n", f(__builtin_nanf(""), 1), f(1, -__builtin_infl())); }
+//// all: an expression with many operands
+//// 30000
+int printf(const char *, ...);
+#define A x + x + x + x + x + x + x + x + x + x +
+#define B A A A A A A A A A A
+#define C B B B B B B B B B B
+#define D C C C C C C C C C C
+int main(int x, char **v) { printf("%d\n", D D D 0); }
+//// all: atomic structures
+//// 0 1 3 6 3
+#include <stdatomic.h>
+#include <stdio.h>
+struct T { long long a, b, c; };
+_Atomic struct T x;
+int main(void) {
+  struct T one = { 1, 2, 3 }, two = { 4, 5, 6 }, seen = { 0 };
+  x = one;
+  int first = atomic_compare_exchange_strong(&x, &seen, two), second = atomic_compare_exchange_strong(&x, &seen, two);
+  struct T old = atomic_exchange(&x, one), now = x;
+  printf("%d %d %lld %lld %lld\n", first, second, seen.c, old.c, now.c);
+}
+//// linux: alignments, locks and signs
+//// 1 32|0 0 1|1|nan
+#include <stdio.h>
+struct C { char c[3]; };
+static double z = 0.0 / 0.0;
+int f(struct C a) { return __alignof__(a); }
+int main(int argc, char **argv) { _Alignas(32) char vla[argc]; 
+  printf("%d %d|%d %d %d|%d|%f\n", f((struct C){0}), (int)__alignof__(vla),
+    __atomic_always_lock_free(4, (void *)2), __atomic_always_lock_free(16, 0), __atomic_always_lock_free(8, (char *)0),
+    (__int128)(void *)-1 < 0, z); }
+//// glibc: exceptions are not folded away
+//// 1 1 1 1 0
+#include <stdio.h>
+#include <fenv.h>
+#define T(e) (feclearexcept(FE_ALL_EXCEPT), sink = (e), printf("%d ", !!fetestexcept(FE_ALL_EXCEPT & ~FE_INEXACT)))
+volatile double sink, q = __builtin_nan(""), s = __builtin_nans("");
+int main(void) { T(1.0 / 0.0); T(0.0 / 0.0); T(1e308 * 10); T(q < 1); T(__builtin_issignaling(s)); puts(""); }
+//// posix: __LINE__ in the arguments of a macro
+//// 1 2 12 13
+int printf(const char *, ...);
+#define ID(...) __VA_ARGS__
+#define YIELD(v) do { state = __LINE__; return v; case __LINE__:; } while (0)
+static int state;
+int next(void) {
+  ID(switch (state) { case 0:
+    YIELD(1);
+    YIELD(2);
+  })
+  return 0;
+}
+int main(void) { int a = next(), b = next(); printf("%d %d %d %d\n", a, b, ID(__LINE__,
+  __LINE__)); }
+//// all: __FILE_NAME__ behind #line
+//// foo.c
+int puts(const char *);
+#line 7 "dir/foo.c"
+int main(void) { puts(__FILE_NAME__); return 0; }
+//// linux arm64: characters in conditions
+//// 0 4294967295 1
+#if L'\0'-1 > 0
+#define WCHAR_MAX (0xffffffffu+L'\0')
+#define WCHAR_MIN (0+L'\0')
+#else
+#define WCHAR_MAX (0x7fffffff+L'\0')
+#define WCHAR_MIN (-1-0x7fffffff+L'\0')
+#endif
+#if '\0'-1 > 0
+#define U 1
+#else
+#define U 0
+#endif
+int printf(const char *, ...);
+int main(void) { printf("%lld %lld %d\n", (long long)WCHAR_MIN, (long long)WCHAR_MAX, U); return 0; }
+//// linux: universal names in characters
+//// 50089 14844588
+int printf(const char *, ...);
+int main(void) { printf("%d %d\n", '\u00e9', '\u20ac'); return 0; }
+//// posix: braces that macros pick
+//// 1 7
+#define FIRST(a, b) a
+#define SECOND(a, b) b
+#define BEGIN FIRST({, })
+#define END SECOND({, })
+int printf(const char *, ...);
+int x;
+static inline int f(void) { return 1; END
+__attribute__((constructor)) static void init(void) BEGIN x = 7; }
+int main(void) { printf("%d %d\n", f(), x); return 0; }
+//// posix: braces that macros paste
+//// 1 7
+#define BEGIN < ## %
+#define END % ## >
+int printf(const char *, ...);
+int x;
+static inline int f(void) { return 1; END
+__attribute__((constructor)) static void init(void) BEGIN x = 7; }
+int main(void) { printf("%d %d\n", f(), x); return 0; }
+//// all small: __COUNTER__ from pieces
+//// 0 1 2
+int printf(const char *, ...);
+#define CAT(a, b) a##b
+static inline int f(void) { return CAT(__COUN, TER__); }
+static inline int g(void) { return CAT(__COUN, TER__); }
+int main(void) { printf("%d %d %d\n", f(), g(), CAT(__COUN, TER__)); return 0; }
+//// posix: _Pragma within an expression, and over two lines
+//// 10 5
+int printf(const char *, ...);
+int a = 8 _Pragma("push_macro(\"X\")")/**/+ 2;
+_Pragma("pack(push, \
+1)")
+struct S { char c; int i; };
+_Pragma("pack(pop)")
+#define E
+_Pragma(E "pack()" E)
+int main(void) { printf("%d %d\n", a, (int)sizeof(struct S)); return 0; }
+//// posix: empty arguments
+//// 2 0 a b
+int printf(const char *, ...);
+#define E
+#define S(...) #__VA_ARGS__
+#define X(...) S(__VA_ARGS__)
+#define COUNT(a, ...) PICK(a, ## __VA_ARGS__, 2, 1, 0)
+#define PICK(a, b, c, ...) c
+#define HAS(...) (0 __VA_OPT__(+ 1))
+#define H4(X, ...) __VA_OPT__(a X ## X) ## b /* C23 6.10.5.1, example 3 */
+int main(void) { printf("%d %d %s\n", COUNT(x,), HAS(E), X(H4(, 1))); return 0; }
+//// all: a splice ahead of a directive
+//// 1 3
+#include <stdio.h>
+#define V 1
+static inline int f(void) {
+  \
+#undef NOTHING
+  \
+#undef NOTHING
+  return V;
+}
+#undef V
+#define V 2
+#if 0
+\
+#else
+#define W 3
+#endif
+#ifndef W
+#define W 4
+#endif
+int main(void) { printf("%d %d\n", f(), W); return 0; }
+//// all: a form feed ahead of a comment and a directive
+//// 1
+int printf(const char*,...);
+␌/* c */ #define A 1
+int main(void){ printf("%d\n", A); return 0; }
+//// all: a form feed ahead of #else
+//// 1
+int printf(const char*,...);
+#if 0
+␌#else
+#define A 1
+#endif
+#ifndef A
+#define A 2
+#endif
+int main(void){ printf("%d\n", A); return 0; }
+//// posix: zeros and lone carriage returns
+//// 1 2 4
+#define A 1
+int printf(const char *, ...);
+int main(void) { int b = 1; // c␍ b = 2;
+  printf("%d %d %d\n", A, b, (int)sizeof "a␀b"); }
+//// posix: lines that end in carriage returns
+//// ok 3
+#include <stdio.h>␍int main(void) { // c␍ printf("ok %d\n", __LINE__);␍ return 0; }␍
+//// linux: a splice with a form feed
+//// 2
+int printf(const char*,...);
+#define A 1 \␌
++ 1
+int main(void){ printf("%d\n", A); return 0; }
+//// linux: blanks in strings from macros
+//// $x .= "y"; p.==q|a +b|int cd|a L"x"
+int puts(const char *);
+#define E
+#define S(...) #__VA_ARGS__
+#define X(...) S(__VA_ARGS__)
+#define O(...) X(int __VA_OPT__(c)d)
+asm(S(.data; a: .byte 1; .=.+3; b: .byte 2; .text));
+int main(void) {
+  puts(S($x .= "y"; p.==q));
+  puts(X(a E+b));     /* a macro that expands to nothing */
+  puts(O(1));         /* __VA_OPT__ */
+  puts(S(a/**/L"x")); /* a comment ahead of a token that refill leaves to lex */
+  return 0;
+}
+//// linux: raw strings keep their splices
+//// 615c0a62 610a62
+int printf(const char *, ...);
+static void show(const char *p) { while (*p) printf("%02x", *p++); printf(" "); }
+int main(void) {
+  show(R"(a\
+b)");
+  show(R"(a␍
+b)");
+  printf("\n");
+}
+//// linux: conditions
+//// 1
+int printf(const char *, ...);
+#define X __builtin_expect
+#define Y noreturn
+#if __has_builtin(X) && __has_attribute(Y) && (-1 >> 64) == -1 && (1 << 64) == 0 && (4 << -1) == 2 && (1 ? 2, 0 : 3) == 0 && !__has_cpp_attribute(none)
+int main(void) { printf("%d\n", __has_attribute(const)); }
+#endif
+//// posix: __VA_OPT__ and ##
+//// [] 1 3 2 3
+int printf(const char *, ...);
+#define F(x, y, z, ...) x ## #__VA_OPT__(y ## z)
+#define G(x, y, ...) x ## __VA_OPT__(y) 1
+#define W(p, ...) p ## #__VA_OPT__(ab)
+#define J(...) g##__VA_OPT__(h)##i
+int main(void) { int ghi = 2, gi = 3; printf("[%s] %d %d %d %d\n", F(,,,1), G(,,a), (int)(sizeof W(L, 1) / sizeof L'a'), J(1), J()); }
+//// all: macros with the names of parameters
+//// 3
+#define ull unsigned long long
+#define ul unsigned long
+#define uint8 unsigned char
+#define int32 int
+#define low 0
+#define high 1
+#ifndef __APPLE__
+#define count 10
+#endif
+#define n 100
+#define code 5
+#define p 5
+#define v 1
+#define out 1
+#include <stdbit.h>
+#include <stdio.h>
+#ifdef __aarch64__
+#include <arm_neon.h>
+#else
+#include <immintrin.h>
+#endif
+int main(void) { printf("%u\n", stdc_count_ones_ull(7)); }
+//// glibc: the headers of the compiler
+//// 9223372036854775807 1 8 8
+#define _GNU_SOURCE
+#include <float.h>
+#include <limits.h>
+#include <stdatomic.h>
+typedef unsigned long long uint64_t;
+typedef unsigned size_t;
+int printf(const char *, ...);
+long long a = LONG_LONG_MAX;
+int b = FLT_ROUNDS;
+#define N 1
+#pragma pack(push, N)
+struct S { char c; int i; };
+#pragma pack(3)
+struct T { char c; int i; };
+#if __has_include(<arm_neon.h>) + __has_include(<immintrin.h>) != 1
+#error the headers of the other processor
+#endif
+#include /* c */ <linux/limits.h>
+#include <linux/\
+version.h>
+int main(void) { printf("%lld %d %d %d\n", a, b, (int)sizeof(struct S), (int)sizeof(struct T)); }
+//// linux: the fastest types
+//// ok
+#include <stdint.h>
+#include <stdio.h>
+typedef __INT_FAST16_TYPE__ int_fast16_t; typedef __UINT_FAST32_TYPE__ uint_fast32_t;
+int main(void) { puts("ok"); }
+//// windows: what Microsoft has
+//// x name 4 7 6 3 3
+#include <intrin.h>
+#include <intsafe.h>
+#include <setjmpex.h>
+#include <stdio.h>
+#include <windows.h>
+#define LOG(format, ...) printf(format, __VA_ARGS__)
+#define W(x) L#x
+#define C(x) #@x
+_Static_assert(-1 < UINT8_MAX && sizeof(INT8_MAX) == 1 && sizeof(INT16_MAX) == 2 && 0xffffffffi32 < 0, "");
+_Static_assert(sizeof(W(ab)) == 6 && C(a) == 'a', "");
+unsigned _int64 a; _int8 b;
+void nothing(void) { NOP_FUNCTION; __noop("x", 1); }
+const wchar_t *name(void) { return __FUNCTIONW__; }
+_forceinline int f(char *_restrict p) { return _alignof(int); } void __thiscall g(__wchar_t c);
+#pragma comment(linker, "/alternatename:missing=present")
+int missing(void); int present(void) { return 7; }
+#define A B
+#define B 2
+#pragma pack(push, A)
+struct S { char c; int i; };
+#pragma pack(pop)
+int h(int x) { return ({ int r; __try { r = x; } __except (1) { r = -1; } r; }); }
+int main(void) { LOG("x"); printf(" %ls %d %d %d %d %d\n", name(), f(0), missing(), (int)sizeof(struct S), h(3), __popcnt(7)); }
+//// windows arm64: intrinsics
+//// 1 3 30 3ff0000000000000 1
+#include <arm64intr.h>
+#include <intrin.h>
+#include <stdio.h>
+__declspec(align(16)) __int64 d[2], c[2];
+int main(void) {
+  printf("%d %d %d %llx %d\n", _ReadStatusReg(0x5f02) != 0, _CountLeadingOnes(0xe0000000), _CountLeadingSigns(1), _CopyInt64FromDouble(1.0), _InterlockedCompareExchange128_acq(d, 1, 2, c));
+}
+//// all: what is known differs between the tiers
+//// 4
+#include <stdio.h>
+__attribute__((noinline)) void g(int *p, int *q) { int y = 5; if (__builtin_constant_p(y)) ++*p; else ++*q; }
+__attribute__((noinline)) int f(int rare) { int a = 0, b = 0; if (rare) g(&a, &b); return a + b; }
+int main(void) { int s = 0; for (int i = 0; i < 2000; i++) s += f(i % 500 == 499); printf("%d\n", s); }
+//// linux: the same where the optimizer gives up late
+//// 1
+#include <stdio.h>
+int g1, last;
+__attribute__((noinline)) int g(void) {
+  int y = 5;
+#ifdef __x86_64__ /* names a symbol, so the function is refused when its code is emitted */
+  __asm__ volatile("incl g1(%%rip)" ::: "memory");
+#else
+  __asm__ volatile("adrp x9, g1" ::: "x9");
+#endif
+  return last = __builtin_constant_p(y) ? 1 : 2;
+}
+int main(void) { int r = g(); printf("%d\n", r == last); }
+//// all: a loop is handed over to code that knows more
+//// 3000|3000|3000|3000|2100
+#include <stdio.h>
+#define NI __attribute__((noinline))
+volatile int N = 300;
+struct P { long a, b; };
+struct Q { long a, b, c; };
+NI int h2(struct P k) { int s = 0; for (int i = 0; i < N; i++) { int y = 5; if (__builtin_constant_p(y)) s += k.a; else s += 7; s += k.b; } return s; }
+NI int h3(struct Q k) { int s = 0; for (int i = 0; i < N; i++) { int y = 5; if (__builtin_constant_p(y)) s += k.a; else s += 7; s += k.b; } return s; }
+NI struct P mk(void) { return (struct P){7, 3}; }
+NI int h4(void) { struct P k = mk(); int s = 0; for (int i = 0; i < N; i++) { int y = 5; if (__builtin_constant_p(y)) s += k.a; else s += 7; s += k.b; } return s; }
+struct Q gq = {7, 3, 1};
+NI int h5(void) { struct Q k = gq; int s = 0; for (int i = 0; i < N; i++) { int y = 5; if (__builtin_constant_p(y)) s += k.a; else s += 7; s += k.b; } return s; }
+NI int h6(void) { struct Q k = {0}; int s = 0; for (int i = 0; i < N; i++) { int y = 5; if (__builtin_constant_p(y)) s += k.a + 7; else s += 7; s += k.b; } return s; }
+int main(void) { printf("%d\n", h2((struct P){7, 3})); printf("%d\n", h3((struct Q){7, 3})); printf("%d\n", h4()); printf("%d\n", h5()); printf("%d\n", h6()); }
+//// posix: labels whose jump is folded away
+//// 1 2
+#include <stdio.h>
+volatile int z;
+int which(int i) {
+  static void *t[] = {&&a, &&b};
+  void *volatile p = t[i];
+  if (z) goto *&&b; /* becomes a plain jump, so no computed goto is left */
+  if (p == &&a) return 1;
+  if (p == &&b) return 2;
+  return 0;
+a: z++;
+b: z++;
+  return 9;
+}
+int main(void) { printf("%d %d\n", which(0), which(1)); }
+//// posix: padding in a result
+//// 40
+#include <stdio.h>
+#include <string.h>
+#define NI __attribute__((noinline))
+struct R { int a; unsigned char b; };
+struct W { int a; int b; };
+volatile int sink;
+NI struct W other(int k) { struct W w; w.a = -k; w.b = -k; return w; }
+NI unsigned long pack(int k) { struct R r; r.a = k; r.b = k & 7; unsigned long u; memcpy(&u, &r, sizeof r); return u; }
+NI long f(int rare, int k) { if (!rare) return 0; sink = other(k).b; return pack(k) >> 32 & 0xff; }
+int main(void) { long s = 0; for (int i = 0; i < 4000; i++) s += f(i % 500 == 3, i); printf("%ld\n", s); }
+//// linux: padding in an argument
+//// 4
+#include <stdio.h>
+#include <string.h>
+struct R { int a; unsigned char b; };
+int g1;
+__attribute__((noinline)) void dirty(void) { volatile long t[8]; for (int i = 0; i < 8; i++) t[i] = -1; }
+__attribute__((noinline)) static long long mask(unsigned long long u) { return u >> 32 & 0xff; }
+__attribute__((noinline)) long long pack(int k) {
+  struct R r; r.a = k; r.b = k & 7;
+  unsigned long long u; memcpy(&u, &r, sizeof r);
+#ifdef __x86_64__ /* names a symbol, so the function is refused when its code is emitted */
+  __asm__ volatile("incl g1(%%rip)" ::: "memory");
+#else
+  __asm__ volatile("adrp x9, g1" ::: "x9");
+#endif
+  return mask(u) + 1;
+}
+int main(int argc, char **argv) { dirty(); printf("%lld\n", pack(3)); }
+//// linux: padding in the result of a function that is optimized at once
+//// 3
+#include <stdio.h>
+#include <string.h>
+struct R { int a; unsigned char b; };
+__attribute__((noinline)) void dirty(void) { volatile long t[8]; for (int i = 0; i < 8; i++) t[i] = -1; }
+__attribute__((noinline)) unsigned long long pack(int k) {
+  struct R r; r.a = k; r.b = k & 7;
+  unsigned long long u; memcpy(&u, &r, sizeof r);
+  return u;
+}
+int main(int argc, char **argv) {
+  void *volatile l = &&a; /* optimized ahead of its first call */
+  goto *l;
+a:
+  dirty();
+  printf("%llu\n", pack(3) >> 32 & 0xff);
+}
+//// linux: what is held back for its section writes a variable
+//// 5 1
+#include <stdio.h>
+extern char __start_mysec[], __stop_mysec[];
+static int v = 1;
+__attribute__((section("mysec"), noinline, optimize("O0"))) void w(int x) { v = x; }
+int main(void) { w(5); printf("%d %d\n", v, (char *)w >= __start_mysec && (char *)w < __stop_mysec); }
+//// posix: a label that a static function has too
+//// 1050
+#include <stdio.h>
+__attribute__((used)) static int p(int x) __asm__("pp");
+static int p(int x) { return x + 1000; }
+extern int q(int) __asm__("pp");
+int main(void) { printf("%d\n", q(50)); }
+//// linux: arguments for a function that is given up late
+//// 4
+#include <stdio.h>
+#define R10(x) x x x x x x x x x x
+#ifdef __x86_64__ /* names a symbol, so whoever has it is refused when the code is emitted */
+#define BUMP() __asm__ volatile("incl g1(%%rip)" ::: "memory")
+#else
+#define BUMP() __asm__ volatile("adrp x9, g1" ::: "x9")
+#endif
+int g1;
+volatile int z;
+static int h(const int *p, int k) {
+  int unused = *p;
+  BUMP();
+  R10(z += k;) /* too large for the inliner of the baseline */
+  return k;
+}
+static int mid(int k) { static int x; R10(z += k;) return h(&x, k) + 1; }
+__attribute__((noipa)) int f(int k) { return mid(k); }
+int main(void) { printf("%d\n", f(3)); }
+//// posix: a group that goes down from a hidden address
+//// 100|400 398 202
+#include <stdio.h>
+#include <stdint.h>
+// pointers that are hidden from a conservative collector: HIDE(p) = ~p
+__attribute__((noinline)) unsigned f(uintptr_t hidden, int n) {
+  const unsigned char *p = (const unsigned char *)~hidden;
+  unsigned s = 0;
+  for (long i = 0; i < n; i++) s += p[400 - 2 * i];
+  return s;
+}
+__attribute__((noinline)) void g(uintptr_t hidden, int *out, int n) {
+  const int *p = (const int *)~hidden;
+  for (long i = 0; i < n; i++) out[i] = p[400 - 2 * i];
+}
+int main(void) {
+  static unsigned char a[512]; static int b[512], o[128];
+  for (int i = 0; i < 512; i++) a[i] = i & 1 ? 100 : 1, b[i] = i;
+  printf("%u\n", f(~(uintptr_t)a, 100));
+  g(~(uintptr_t)b, o, 100);
+  printf("%d %d %d\n", o[0], o[1], o[99]);
+}
+//// all: the mask of a condition that holds only in its place
+//// 4928 29984|0
+#include <stdio.h>
+static unsigned char tab[131072];
+static short a[64], b[64];
+__attribute__((noinline)) int f(unsigned u) {
+  int s = 0;
+  for (int i = 0; i < 64; i++)
+    if (u <= 1) {
+      int k = 0;
+      if (u & 1) k = a[i] + b[i];
+      s += tab[65536 + k] * 3 + (k >> 3) * 5 + (k ^ 77);
+    }
+  return s;
+}
+int main(void) {
+  for (int i = 0; i < 64; i++) a[i] = -i - 1, b[i] = -i;
+  for (int i = 0; i < 131072; i++) tab[i] = i;
+  printf("%d %d\n", f(0), f(1));
+  fflush(stdout);
+  printf("%d\n", f(0x10000000));
+}
+//// all: lookups stay with the vectors that have their addresses
+//// 3 183
+#include <stdio.h>
+static unsigned char a[48], out[8][48], table[65536];
+__attribute__((noinline)) void f(int rows) {
+  for (int r = 0; r < rows; r++)
+    for (int i = 0; i < 48; i++) out[r][i] = table[a[i] * 5] + r;
+}
+int main(void) {
+  for (int i = 0; i < 48; i++) a[i] = i * 3;
+  for (int i = 0; i < 65536; i++) table[i] = i >> 2;
+  f(8);
+  printf("%d %d\n", out[0][1], out[7][47]);
+}
+//// linux: an index that wraps around in the last turn
+//// 1800
+#include <stdio.h>
+#include <sys/mman.h>
+__attribute__((noinline)) unsigned f(unsigned char *p, unsigned first, unsigned end) {
+  unsigned s = 0;
+  for (unsigned i = first; i != end; i++) { unsigned char v = p[i]; s += v; p[0] = v + 1; }
+  return s;
+}
+int main(void) {
+  unsigned char *p = mmap(0, 1ul << 32, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+  if (p == MAP_FAILED) return 1;
+  for (unsigned i = -256; i; i++) p[i] = 7;
+  p[0] = 200;
+  printf("%u\n", f(p, -256, 1));
+}
+//// all: a range that is empty
+//// 15 -4
+#include <stdio.h>
+__attribute__((noinline)) void f(const unsigned char *a, int *o, unsigned *t, int n) {
+  for (int i = 0; i < n; i++) {
+    int x = a[i] | 2, q = -1000 / x;
+    unsigned u = x - 1;
+    t[i] = u;
+    o[i] = u > 99 ? q : x;
+  }
+}
+int main(void) {
+  static unsigned char a[64]; static int o[64]; static unsigned t[64];
+  for (int i = 0; i < 64; i++) a[i] = i * 5;
+  f(a, o, t, 64);
+  printf("%d %d\n", o[3], o[40]);
+}
+//// all: a pointer that is summed up in lanes
+//// 5
+#include <stdio.h>
+static int buf[1000];
+__attribute__((noinline)) int f(const int *step, int n) {
+  int *p = buf, s = 0;
+  for (int i = 0; i < n; i++) p += step[i];
+  for (int r = 0; r < 4; r++, p++) { buf[66] = 1; *p = 2; s += buf[66]; }
+  return s;
+}
+int main(void) {
+  static int step[64];
+  for (int i = 0; i < 64; i++) step[i] = 1;
+  printf("%d\n", f(step, 64));
+}
+//// all: a row at a large distance
+//// 1234 1
+#include <stdio.h>
+static unsigned char g[70000];
+__attribute__((noinline)) int f(unsigned x, const int *a) {
+  unsigned char *p = g + (x & 3);
+  g[65540] = 9;
+  int s = (p[65532] * 70001 >> 9) + (p[65533] * 70001 >> 9) + (p[65534] * 70001 >> 9) + (p[65535] * 70001 >> 9) +
+          (p[65536] * 70001 >> 9) + (p[65537] * 70001 >> 9) + (p[65538] * 70001 >> 9) + (p[65539] * 70001 >> 9);
+  g[65540] = 0;
+  int t[4] = {a[0] + 1, a[1] + 2, a[2] + 3, a[3] + 4};
+  return s + t[x & 3];
+}
+int main(void) {
+  int a[4] = {0, 0, 0, 0};
+  printf("%d %d\n", f(3, a), f(0, a));
+}
+//// all: stores that wait beyond their scope
+//// 210 967 3855
+#include <stdio.h>
+static void clear(int *t) { t[0] = 0; }
+static int first(int *u) { return u[0]; }
+void (*volatile init)(int *) = clear;
+int (*volatile use)(int *) = first;
+__attribute__((noinline)) int f(const int *p, const int *q, int *o, int (*use)(int *)) {
+  int a0, a1;
+  {
+    int t[4];
+    init(t);
+    a0 = (p[0] * 77 >> 3) + 5, a1 = (p[1] * 77 >> 3) + 5;
+    t[0] = a0, t[1] = a1, t[2] = a1, t[3] = a0;
+  }
+  {
+    int u[4];
+    u[0] = 7;
+    int a2 = (q[0] * 77 >> 3) + 5, a3 = (q[1] * 77 >> 3) + 5;
+    o[0] = a0, o[1] = a1, o[2] = a2, o[3] = a3;
+    return use(u);
+  }
+}
+int main(void) {
+  int p[2] = {100, 200}, q[2] = {300, 400}, o[4], s = 0;
+  for (int i = 0; i < 30; i++) s += f(p, q, o, use);
+  printf("%d %d %d\n", s, o[0], o[3]);
+}
+//// all: arrays of two scopes in a loop with vectors
+//// 3200
+#include <stdio.h>
+__attribute__((noinline)) void f(const int *a, const int *c, int *o, unsigned k) {
+  k &= 1;
+  for (int i = 0; i < 64; i++) {
+    int x;
+    {
+      int t[80];
+      t[i] = a[i];
+      if (c[i]) {
+        x = 99;
+      } else {
+        o[i] = t[i + k];
+        continue;
+      }
+    }
+    {
+      int u[80];
+      u[i + 1] = x;
+      o[i] = u[i + 1 + k];
+    }
+  }
+}
+int main(void) {
+  static int a[64], c[64], o[64];
+  int s = 0;
+  for (int i = 0; i < 64; i++) a[i] = 1, c[i] = i & 1;
+  for (int n = 0; n < 30; n++) f(a, c, o, 0);
+  for (int i = 0; i < 64; i++) s += o[i];
+  printf("%d\n", s);
+}
+//// all: a loop with many accesses
+//// 7
+#include <stdio.h>
+#define X4(M, k) M(k##0) M(k##1) M(k##2) M(k##3)
+#define X16(M, k) X4(M, k##0) X4(M, k##1) X4(M, k##2) X4(M, k##3)
+#define X64(M, k) X16(M, k##0) X16(M, k##1) X16(M, k##2) X16(M, k##3)
+#define X256(M, k) X64(M, k##0) X64(M, k##1) X64(M, k##2) X64(M, k##3)
+#define X1024(M) X256(M, p0) X256(M, p1) X256(M, p2) X256(M, p3)
+#define TAKE(p) int *p = *t++;
+#define WRITE(p) p[i] = 7;
+__attribute__((noinline)) void f(int **t, int n) {
+  X1024(TAKE)
+  for (int i = 0; i < n; i++) {
+    X1024(WRITE)
+  }
+}
+static int b[64], *t[1024];
+int main(void) {
+  for (int i = 0; i < 1024; i++) t[i] = b;
+  f(t, 64);
+  printf("%d\n", b[9]);
+}
+//// posix: arguments that are aligned to 128 bytes
+//// 0
+#include <stdio.h>
+#include <stdint.h>
+struct __attribute__((aligned(128))) A { char c[128]; } ga;
+struct B { char c[192]; } gb;
+__attribute__((noinline)) int a(struct A x) { volatile uintptr_t p = (uintptr_t)&x; return p % 128; }
+__attribute__((noinline)) int b(struct B x) { volatile uintptr_t p = (uintptr_t)&x; return x.c[191]; }
+__attribute__((noinline)) int f(void) { return a(ga) + b(gb); }
+int main(void) { printf("%d\n", f()); return 0; }
+//// linux: alignment in a statement of assembly
+//// 4
+#include <stdio.h>
+typedef int v4 __attribute__((vector_size(16)));
+__attribute__((noinline)) int f(int x) {
+#ifdef __x86_64__
+  v4 v;
+  __asm__ volatile("jmp 1f\n.p2align 4\n2: .long 1,2,3,4\n1: movaps 2b(%%rip), %0" : "=x"(v) : "r"(x * 5));
+  return v[3];
+#else
+  long p;
+  __asm__ volatile("adr %0, 2f\n b 1f\n.p2align 6\n2: .long 1,2,3,4\n1:" : "=r"(p));
+  return 4 + (p & 63);
+#endif
+}
+int main(int c, char **v) { printf("%d\n", f(c)); return 0; }
+//// linux arm64: a literal in a statement of assembly
+//// 123456789abcdef1
+#include <stdio.h>
+__attribute__((noinline)) long f(long y) {
+  long x;
+  __asm__ volatile("ldr %0, =0x123456789abcdef0" : "=r"(x));
+  return x + y;
+}
+int main(int c, char **v) { printf("%lx\n", f(1)); return 0; }
+//// posix: an early result and a fixed register
+//// 105
+#include <stdio.h>
+__attribute__((noinline)) long f(long x, int n) {
+  for (int i = 0; i < n; i++) {
+#ifdef __x86_64__
+    __asm__("mov $1, %0\n\tadd %1, %0" : "=&r"(x) : "c"(x) : "cc");
+#else
+    register long in __asm__("x3") = x;
+    __asm__("mov %0, #1\n\tadd %0, %0, %1" : "=&r"(x) : "r"(in));
+#endif
+  }
+  return x;
+}
+int main(int c, char **v) { printf("%ld\n", f(100, 5)); return 0; }
+//// all: a switch on a comparison of long doubles
+//// 1 0 1 0
+#include <stdio.h>
+__attribute__((noinline)) int g(int x) { return printf("%d ", x); }
+__attribute__((noinline)) void f(long double x) {
+  switch (x <= 17.0L) {
+  case 0: g(0); break;
+  case 1: g(1); break;
+  }
+}
+int main(void) { f(1); f(100); f(-5); f(18); puts(""); return 0; }
+//// all: a structure with a long double that nobody takes
+//// 2
+#include <stdio.h>
+volatile long double one = 1;
+struct P { long double a; };
+__attribute__((noinline)) struct P p(void) { struct P r = {one}; return r; }
+__attribute__((noinline)) void f(void) { p(); }
+int main(void) { for (int i = 0; i < 40; i++) f(); printf("%Lg\n", one + one); }
+//// posix: pairs of loads and the scratch register
+//// 4 1 2 40 6 5 978.96
+int printf(const char *, ...);
+volatile long z; double d;
+__attribute__((noinline)) long g(void) { return ++z; }
+__attribute__((noinline)) void use(long x) { printf("%ld ", x); }
+__attribute__((noinline)) void f(int c) {
+  long a = g(), b = g(), x = g(), y = g();
+  use(a * z);
+  if (c) { d = y * 122.37; long t = b; b = a; a = t; } else d = x * 249.37;
+  use(a);
+  use(b);
+}
+int main(void) { f(0); f(1); printf("%g\n", d); return 0; }
+//// linux x64: the home area of a function that does not return
+//// 1 2|1 2|1 2|
+#include <stdio.h>
+#include <setjmp.h>
+static jmp_buf jb; int yes = 1;
+__attribute__((ms_abi, noreturn)) void die(long a, long b, long c, long d);
+__asm__(".text\n.globl die\ndie: mov %rcx,8(%rsp)\nmov %rdx,16(%rsp)\nmov %r8,24(%rsp)\nmov %r9,32(%rsp)\nsub $8,%rsp\ncall out");
+void out(void) { longjmp(jb, 1); }
+__attribute__((noinline)) int f(void) { if (yes) die(-1, -1, -1, -1); return 0; }
+__attribute__((noinline)) void g(void) { volatile long a[2] = {1, 2}; if (!setjmp(jb)) f(); printf("%ld %ld|", a[0], a[1]); }
+int main(void) { g(); g(); g(); puts(""); return 0; }

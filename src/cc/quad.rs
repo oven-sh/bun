@@ -36,7 +36,7 @@ impl Tu {
         Ok(self.call_runtime(name, mt, &[n]))
     }
 
-    fn known_as_quad(&mut self, e: Ex) -> Option<LongDouble> {
+    pub(crate) fn known_as_quad(&mut self, e: Ex) -> Option<LongDouble> {
         let (d, is_unsigned) = (*self.nd(e.n), self.is_unsigned(e.ty));
         let exact = match d.op {
             FCONST => return Some(LongDouble::from_f64(Format::QUADRUPLE, self.fval(e.n))),

@@ -82,7 +82,10 @@ impl Allocator<'_> {
             .code
             .operands_of(&self.code.insts[position as usize / 2])
             .iter();
-        if position % 2 != 0 && operands.clone().any(|it| it.r == set && it.how & DEF != 0) {
+        let is_written = |it: &Operand| {
+            it.r == set && it.how & DEF != 0 && (position % 2 != 0 || it.how & APART != 0)
+        };
+        if operands.clone().any(is_written) {
             return false;
         }
         let mut there = operands.filter(|it| it.how & FIXED != 0 && it.fixed == register);

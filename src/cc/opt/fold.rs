@@ -139,6 +139,17 @@ impl Func {
         }
         v
     }
+    /// For what goes on with the operands.
+    #[inline(always)]
+    fn unless_too_deep(&mut self, fold: impl FnOnce(&mut Func) -> Option<V>) -> Option<V> {
+        if self.folds_under_way == 64 {
+            return None;
+        }
+        self.folds_under_way += 1;
+        let simpler = fold(self);
+        self.folds_under_way -= 1;
+        simpler
+    }
     /// What is known about an operand does not count, for a value about which less is known may take its place.
     pub(super) fn may_trap(&self, op: u8, ty: u8, b: V) -> bool {
         let is_harmless = |c: i64| c != 0 && (c != -1 || matches!(op, UDIV | UMOD));
@@ -362,7 +373,10 @@ impl Func {
                 (ADD, Some(k)) if d.fl & FINAL == 0 => {
                     let sum = k.wrapping_add(c);
                     let is_exact = k.checked_add(c) == Some(wrap(ty, sum));
-                    let fl = (fl & d.fl & (EXACT * is_exact as u8)) | ((fl | d.fl) & POINTS);
+                    let points = ty == I64 && k.max(c) < LOWEST_ADDRESS;
+                    let fl = (fl & d.fl & (EXACT * is_exact as u8))
+                        | ((fl | d.fl) & POINTS)
+                        | (points as u8 * POINTS);
                     let sum = self.int(ty, sum);
                     self.bin_with(ADD, ty, fl, d.a, sum)
                 }
@@ -1099,7 +1113,7 @@ impl Func {
         let simpler = match self.constant(a) {
             _ if op == BITCAST && ty == self.ty(a) => return a,
             Some(c) => self.un_of_constant(op, ty, x, self.ty(a), c),
-            None => self.un_of_value(op, ty, x, a),
+            None => self.unless_too_deep(|f| f.un_of_value(op, ty, x, a)),
         };
         simpler.unwrap_or_else(|| self.made(Inst::new(op, ty, x, a, 0, 0)))
     }
@@ -1361,9 +1375,9 @@ impl Func {
             return self.int(I32, holds as i64);
         }
         let simpler = match self.constant(b) {
-            Some(c) => self.cmp_with_constant(cc, ty, a, c),
+            Some(c) => self.unless_too_deep(|f| f.cmp_with_constant(cc, ty, a, c)),
             None if self.at(a).op == CONST => return self.cmp(swapped(cc), b, a),
-            None => self.cmp_of_values(cc, ty, a, b),
+            None => self.unless_too_deep(|f| f.cmp_of_values(cc, ty, a, b)),
         };
         simpler.unwrap_or_else(|| self.intern(Inst::new(CMP, I32, cc, a, b, 0)))
     }
@@ -1514,7 +1528,8 @@ impl Func {
         }
         let ((p, m), (q, n)) = (self.base_and_offset(a), self.base_and_offset(b));
         let is_object = |f: &Func, v: V| matches!(f.at(v).op, SLOT | GADDR);
-        if p == q && (cc <= C_NE || is_object(self, p)) {
+        let stays_address = |by: i64| (-LOWEST_ADDRESS..1 << 48).contains(&by);
+        if p == q && (cc <= C_NE || (is_object(self, p) && stays_address(m) && stays_address(n))) {
             let less = is_unsigned(cc) as u8 * TO_UNSIGNED;
             return Some(self.int(I32, fold_cmp(cc - less, ty, m, n) as i64));
         } else if cc > C_NE {
@@ -1654,6 +1669,7 @@ impl Func {
         let are_constant = x.op == CONST && y.op == CONST;
         let exact = x.fl & (EXACT * (x.op == ADD && x.a == no) as u8);
         match step.map(|it| wrap(ty, it)) {
+            _ if !self.known[c].is_truth() => {}
             Some(1) => {
                 let c = wide(self, c);
                 return self.bin_with(ADD, ty, exact, no, c);
@@ -1673,7 +1689,7 @@ impl Func {
             }
             _ => {}
         }
-        if ty == I32 && self.known[yes].is_truth() && self.known[no].is_truth() {
+        if ty == I32 && [c, yes, no].iter().all(|&it| self.known[it].is_truth()) {
             match (self.constant(yes), self.constant(no)) {
                 (Some(1), _) => return self.bin(OR, I32, c, no),
                 (_, Some(0)) => return self.bin(AND, I32, c, yes),

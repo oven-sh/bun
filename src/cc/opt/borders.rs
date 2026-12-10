@@ -110,6 +110,7 @@ impl Code {
         let is_last = |d: &MInst, next: &MInst| {
             next.op == ops.end
                 && d.m.at != AT_FRAME
+                && self.bytes_of_arguments == 0
                 && self.operands_of(d).iter().all(|it| it.how & FIXED != 0)
         };
         let calls = |(d, next): (&MInst, &MInst)| d.op == ops.call && !is_last(d, next);

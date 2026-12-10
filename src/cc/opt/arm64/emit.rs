@@ -1049,7 +1049,7 @@ pub(in crate::opt) fn emit(
     };
     let size_of_code = words.len() as u32 * 4;
     let label = |number: u32| match layout.block_of_label[number as usize] {
-        NONE => size_of_code + number,
+        NONE => size_of_code + number * 4,
         b => place_of(b),
     };
     let mut tables = Vec::new();

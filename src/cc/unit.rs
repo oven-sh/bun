@@ -2,7 +2,7 @@ use crate::ir::*;
 use crate::lex::*;
 use crate::pp::*;
 use crate::program::{Global, Res};
-use crate::target::Convention;
+use crate::target::{Convention, System};
 use crate::types::*;
 use crate::util::*;
 use crate::{asm, builtin, decl, features, init, sroa, stmt, vector};
@@ -110,8 +110,12 @@ pub(crate) struct Tu {
     /// The names of functions that are not static.
     pub(crate) declared_inline: Vec<u32>,
     /// All that have ever been pushed, each with the number of the one below it.
-    pub(crate) packs: UVec<(u8, u32)>,
+    pub(crate) packs: UVec<(u8, u32, u32)>,
     pub(crate) pack_pushed: u32,
+    /// Where a token starts whose space has been read.
+    pub(crate) spaced_at: usize,
+    /// Of the body that is being read late.
+    pub(crate) was_expanded: bool,
     pub(crate) once: UVec<u32>,
     pub(crate) once_hidden: [u32; 2],
     pub(crate) unbalanced: UVec<u32>,
@@ -148,7 +152,10 @@ pub(crate) struct Tu {
     pub(crate) as_large_as_next: u8,
     pub(crate) convention: Convention,
     pub(crate) depth: u16,
+    pub(crate) labels_behind_cleanups: Vec<u32>,
     pub(crate) tentative: UVec<u32>,
+    /// Tags and constants, by the first parameter.
+    pub(crate) declared_among_parameters: BTreeMap<u32, Vec<Sym>>,
     /// That declarations ask for, by the symbol and the first body that knows.
     pub(crate) alignments: BTreeMap<[u32; 2], u32>,
 
@@ -181,7 +188,11 @@ pub(crate) struct Tu {
     pub(crate) copies_for_packs: BTreeMap<(u32, Vec<Ty>), (u32, Ty)>,
     /// Of the linker, among those that no other unit has named yet.
     pub(crate) first_symbol: u32,
+    pub(crate) is_skipping_body: bool,
     pub(crate) meant_by_labels: BTreeSet<u32>,
+    pub(crate) statics_by_label: BTreeMap<u32, u32>,
+    /// By name: what has been there ahead of the declaration.
+    pub(crate) declared_builtins: BTreeMap<u32, u32>,
     /// By the symbol of the external one.
     pub(crate) inline_definitions: BTreeMap<u32, u32>,
     /// What `cp` is at those of which one begins the arguments of a call with `musttail`.
@@ -193,7 +204,7 @@ pub(crate) struct Tu {
     pub(crate) weak_names: Vec<u32>,
     pub(crate) weak_aliases: Vec<[u32; 2]>,
     pub(crate) external_names: Vec<[u32; 2]>,
-    pub(crate) atomic_but_incomplete: Vec<Ty>,
+    pub(crate) variants_of_incomplete: Vec<(Ty, u32)>,
     pub(crate) features: features::State,
     /// The variables that lie somewhat behind their place in the frame.
     pub(crate) realigned: Vec<u32>,
@@ -215,7 +226,10 @@ impl Tu {
             pack: g.options.pack,
             features: features::State::new(g.options.features),
             first_symbol: g.link.syms.n(),
+            is_skipping_body: false,
             meant_by_labels: BTreeSet::new(),
+            statics_by_label: BTreeMap::new(),
+            declared_builtins: BTreeMap::new(),
             g,
             p: 0,
             cp: 0,
@@ -256,6 +270,8 @@ impl Tu {
             conds: UVec::new(32),
             packs: UVec::new(4),
             pack_pushed: 0,
+            spaced_at: 0,
+            was_expanded: false,
             once: UVec::new(4),
             once_hidden: [0; 2],
             unbalanced: UVec::new(4),
@@ -288,7 +304,9 @@ impl Tu {
             as_large_as_next: 0,
             depth: 0,
             alignments: BTreeMap::new(),
+            labels_behind_cleanups: Vec::new(),
             tentative: UVec::new(16),
+            declared_among_parameters: BTreeMap::new(),
             ir,
             f: stmt::FnState::default(),
             held: UVec::new(64),
@@ -323,7 +341,7 @@ impl Tu {
             weak_names: Vec::new(),
             weak_aliases: Vec::new(),
             external_names: Vec::new(),
-            atomic_but_incomplete: Vec::new(),
+            variants_of_incomplete: Vec::new(),
             realigned: Vec::new(),
         });
         tu.g.tus.push(None);
@@ -394,7 +412,7 @@ impl Tu {
         for a in SPECIALS {
             let id = next(&mut tu);
             tu.idents[id].special = a.1;
-            if a.1 >= B_FILE {
+            if a.1 >= B_FILE && (a.1 != B_BLOCKS || tu.g.options.target.system == System::MacOs) {
                 tu.add_macro(id, M_BUILTIN, 0);
             }
             if a.1 == S_VA_ARGS {
@@ -425,8 +443,10 @@ impl Tu {
         }
         for a in SOFT_KEYWORDS {
             let id = next(&mut tu);
-            tu.idents[id].special = SOFT;
-            tu.declare(id, SY_TYPEDEF, T_VOID, a.1 as u32);
+            if !tu.g.options.is_older_than_c23 {
+                tu.idents[id].special = SOFT;
+                tu.declare(id, SY_TYPEDEF, T_VOID, a.1 as u32);
+            }
         }
         for (word, is_name) in tu.g.options.words_that_may_be_names() {
             if is_name {

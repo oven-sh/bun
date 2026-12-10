@@ -33,6 +33,9 @@ impl Tu {
     fn suits_the_optimizer(&self, text: &[u8], tells_of_registers: bool) -> bool {
         self.f.flags & FN_NAKED == 0
             && self.asm.reads_as_it_is(text)
+            && ![&b".align"[..], b".balign", b".p2align"]
+                .iter()
+                .any(|it| bun_highway::memmem(text, it).is_some())
             && !takes_liberties(text, tells_of_registers, self.g.options.target.arch)
     }
 

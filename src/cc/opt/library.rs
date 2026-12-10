@@ -70,7 +70,7 @@ const ALL: &[&str] = &[
     "* (p.)i printf (pp.)i fprintf sprintf (psp.)i snprintf (p)i puts fflush getc fgetc fclose (i)i putchar",
     "* (ip)i putc fputc (pp)i fputs (pssp)s fwrite fread (pp)p fopen (p)p getenv (p)q time ()l clock",
     "*f (pip)p fgets",
-    "*x ()v abort __stack_chk_fail (i)v exit _exit _Exit quick_exit (ppip)v __assert_fail __assert_rtn (ppi)v _assert _wassert",
+    "*x ()v abort __stack_chk_fail (i)v exit _exit _Exit quick_exit (ppip)v __assert_fail __assert_rtn",
     "*x (pi)v longjmp _longjmp siglongjmp __longjmp_chk",
     "*k0x (p)v pthread_exit",
     "s feclearexcept fegetenv fegetexceptflag fegetround feholdexcept feraiseexcept fesetenv fesetexceptflag fesetround",

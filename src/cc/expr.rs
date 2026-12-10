@@ -1,13 +1,13 @@
 use crate::abi::*;
 use crate::decl::Spec;
-use crate::features::WRAPS;
+use crate::features::{TRAPS, WRAPS};
 use crate::float::{Format, Literal, LongDouble};
 use crate::ir::{self, *};
 use crate::lex::{self, *};
-use crate::link::{G_CONSTANT, G_HOLDS_ADDRESSES, G_WEAK, area_near};
+use crate::link::{G_CONSTANT, G_DEFINED, G_HOLDS_ADDRESSES, G_WEAK, area_near};
 use crate::pp::{At, names_no_character};
-use crate::stmt::LastCall;
-use crate::target::{Arch, Convention};
+use crate::stmt::{LastCall, Mark};
+use crate::target::{Arch, Convention, System};
 use crate::types::*;
 use crate::util::*;
 use crate::*;
@@ -37,6 +37,8 @@ pub(crate) const X_STRING: u8 = 32;
 pub(crate) const X_BUILT_IN: u8 = 32;
 pub(crate) const X_BITFIELD: u8 = 64;
 const X_FOLDED: u8 = 128;
+/// In `bfw` of a condition.
+pub(crate) const IS_LONG: u8 = 1;
 
 #[derive(Copy, Clone)]
 #[repr(C, align(8))]
@@ -98,8 +100,9 @@ pub(crate) fn pair(n: u32, aux: u32, ty: Ty) -> Ex {
         ..rvx(n, ty & !3)
     }
 }
-/// What the value of a `const` variable adds to `folds`. All else adds one.
+/// What the value of a `const` variable and the like add to `folds`, and what a comma adds. All else adds one.
 const READS_CONSTANT: u32 = 1 << 16;
+const IS_BEHIND_COMMA: u32 = 1 << 24;
 pub(crate) fn has_only_read_constants(folds: u32, before: u32) -> bool {
     folds % READS_CONSTANT == before % READS_CONSTANT
 }
@@ -281,7 +284,7 @@ impl Tu {
         let d = self.nd(addr);
         let is_there = match d.op {
             LADDR => d.b < self.ir.vars[d.a].size,
-            GADDR => (d.imm() as u64) < 4096 && !self.g.link.may_be_null(d.a),
+            GADDR => (self.g.link).is_there(d.a, d.imm() as u64, MT_SIZE[mt as usize] as u64),
             _ => false,
         };
         let trap = if is_there { 0 } else { F_TRAP };
@@ -326,7 +329,13 @@ impl Tu {
     extern "C" fn store_large_atomic(&mut self, l: Ex, r: Ex) -> Res<Ex> {
         let l = memx(self.stash(l.n), l.ty);
         let r = self.cast(r, self.without_atomic(l.ty))?;
-        let r = self.kept_value(r)?;
+        let mut r = self.kept_value(r)?;
+        if r.k == E_MEM && r.fl & X_TEMP == 0 {
+            let copy = memx(self.address_of_temp(r.ty), r.ty & !3);
+            let s = self.assign(copy, r)?;
+            self.discard(s)?;
+            r = copy;
+        }
         let s = self.access_atomic(b"__atomic_store_n", l, Some(r))?;
         self.discard(s)?;
         Ok(Ex { fl: X_TEMP, ..r })
@@ -441,10 +450,16 @@ impl Tu {
             _ => x / y,
         };
         if v.is_nan() && !x.is_nan() && !y.is_nan() {
-            let sign = self.g.options.target.default_nan_is_negative() as u64;
-            v = f64::from_bits(sign << 63 | 0x7ff8 << 48);
+            let is_negative =
+                self.g.options.target.default_nan_is_negative() && !self.is_outside_of_code();
+            v = f64::from_bits((is_negative as u64) << 63 | 0x7ff8 << 48);
         }
+        self.note_fold();
         self.fconst(ty, v)
+    }
+    /// The value is known, but C does not call it an integer constant expression.
+    fn note_fold(&mut self) {
+        self.f.folds = self.f.folds.wrapping_add(READS_CONSTANT);
     }
     /// The rounding mode is not known, and the program may look at the exceptions.
     #[inline(always)]
@@ -536,6 +551,9 @@ impl Tu {
                 self.nd(a).b as i32 as i64 - self.nd(b).b as i32 as i64
             };
             return self.iconst(ty, d);
+        } else if (op, oa, ob) == (SUB, TRUNC, TRUNC) && self.is_outside_of_code() {
+            let whole = self.bin(SUB, I64, self.nd(a).a, self.nd(b).a);
+            return self.trunc(whole);
         }
         if self.is_const(b) {
             let c = self.nd(b).imm();
@@ -672,11 +690,15 @@ impl Tu {
             if y.op == CONST {
                 return self.iconst(I32, fold_cmp(cc, x.ty, x.imm(), y.imm()) as i64);
             }
+            if matches!(y.op, GADDR | LADDR) {
+                return self.cmp(SWAPPED[cc as usize], b, a);
+            }
             std::mem::swap(&mut a, &mut b);
             cc = SWAPPED[cc as usize];
         } else if x.op == FCONST && y.op == FCONST {
             let order = self.fval(a).partial_cmp(&self.fval(b));
             if order.is_some() || !self.is_strict() {
+                self.note_fold();
                 return self.fold_order(cc, order);
             }
         } else if x.ty == F80 {
@@ -685,13 +707,17 @@ impl Tu {
             {
                 return self.fold_order(cc, p.compare(q));
             }
-        } else if x.op == GADDR && y.op == GADDR && x.a == y.a {
-            return self.iconst(I32, fold_cmp(cc, I64, x.imm(), y.imm()) as i64);
+        } else if x.op == GADDR && y.op == GADDR {
+            if let Some(holds) = self.compare_addresses(cc, &x, &y) {
+                self.note_fold();
+                return self.iconst(I32, holds as i64);
+            }
         } else if cc <= C_NE && y.op == CONST && y.imm() == 0 {
             if x.op == CMP {
                 return if cc == C_NE { a } else { self.negate(a) };
             }
             if x.op == LADDR || (x.op == GADDR && !self.g.link.may_be_null(x.a)) {
+                self.note_fold();
                 // It may yet be declared weak.
                 let is_open = x.op == GADDR && x.a != 0 && !self.g.link.defines(x.a);
                 self.f.folds = self.f.folds.wrapping_add(is_open as u32);
@@ -703,6 +729,26 @@ impl Tu {
         }
         let fl = self.fl2(a, b) | self.effects_of_computing(x.ty);
         self.mk(CMP, I32, fl, cc, a, b, 0)
+    }
+    fn compare_addresses(&self, cc: u8, x: &Node, y: &Node) -> Option<bool> {
+        let l = &self.g.link;
+        if x.a != y.a {
+            let is_inside = |d: &Node| {
+                let object = &l.syms[d.a];
+                object.fl & (G_DEFINED | G_WEAK) == G_DEFINED
+                    && object.alias == 0
+                    && (d.imm() as u64) < object.size as u64
+            };
+            let differ = cc <= C_NE && self.is_outside_of_code() && is_inside(x) && is_inside(y);
+            return differ.then_some(cc == C_NE);
+        }
+        // No object is so close to either end of the address space, or to its middle.
+        let is_near = |d: &Node| match l.may_be_null(d.a) {
+            true => d.imm() >= 0,
+            false => d.imm() > -4096,
+        } && d.imm() < 1 << 40;
+        let signed = if cc >= C_B { cc - C_B + C_LT } else { cc };
+        (cc <= C_NE || (is_near(x) && is_near(y))).then(|| fold_cmp(signed, I64, x.imm(), y.imm()))
     }
     /// Not zero exactly where `n` is zero.
     pub(crate) fn negate(&mut self, n: u32) -> u32 {
@@ -776,8 +822,8 @@ impl Tu {
         let d = self.nd(n);
         match d.op {
             CONST | LADDR | GADDR => true,
-            VAR => d.fl == 0,
-            ADD => self.is_const(d.b) && self.nd(d.a).op == VAR && d.fl & INHERITED == 0,
+            VAR => d.fl == 0 && self.ir.vars[d.a].fl & V_ADDR == 0,
+            ADD => self.is_const(d.b) && self.nd(d.a).op == VAR && self.is_simple(d.a),
             _ => false,
         }
     }
@@ -842,22 +888,14 @@ impl Tu {
                 }
                 return Ok(rvx(self.load_atomic(mt, e.n), self.without_atomic(e.ty)));
             }
-            if mt < AGG {
+            if e.fl & X_BITFIELD != 0 {
+                return self.load_bits(e);
+            } else if mt < AGG {
                 let vol = e.ty & Q_VOL != 0;
-                if e.fl & X_BITFIELD != 0 {
-                    let known = match e.ty & 3 {
-                        Q_CONST => self.constant_at(e.aux as u8, e.n),
-                        _ => None,
-                    };
-                    let n = known.unwrap_or_else(|| self.load_unit(e.aux as u8, e.n, vol));
-                    return Ok(self.extract_bits(n, e, e.bfo));
-                }
                 if (e.ty & 3 == Q_CONST || (!vol && self.may_be_literal(e.n)))
                     && let Some(n) = self.constant_at(mt, e.n)
                 {
-                    let is_in_literal = self.in_static == 0 && self.nd(e.n).a == 0;
-                    let more = (kind == KPTR || is_in_literal) as u32 * READS_CONSTANT;
-                    self.f.folds = self.f.folds.wrapping_add(more);
+                    self.note_fold();
                     return Ok(rvx(n, e.ty & !3));
                 }
                 let t = self.t(e.ty);
@@ -911,13 +949,18 @@ impl Tu {
                 }
                 self.place(l);
             }
-            return Ok(rvx(self.var_node(t), T_INT));
+            let value = rvx(self.var_node(t), T_INT);
+            return if e.bfw == IS_LONG {
+                self.cast(value, T_LONG)
+            } else {
+                Ok(value)
+            };
         } else if e.k == E_VAR {
             let value = *self.nd(e.aux);
             if value.op == FCONST && self.in_static == 0 {
                 return Ok(rvx(self.var_node(e.n), e.ty & !3));
             }
-            self.f.folds = self.f.folds.wrapping_add(READS_CONSTANT);
+            self.note_fold();
             return Ok(rvx(self.ir.nodes.add(value), e.ty & !3));
         }
         Ok(e)
@@ -970,9 +1013,25 @@ impl Tu {
             I16 => return Some(self.iconst(I32, bits as i16 as i64)),
             _ => return Some(self.iconst(vt_of(mt), bits)),
         };
-        (!number.is_nan()).then(|| self.fconst(mt, number))
+        if number.is_nan() {
+            let bits = (self.in_static != 0).then(|| self.iconst(mt - 2, bits))?;
+            return Some(self.from_bits(bits, mt));
+        }
+        Some(self.fconst(mt, number))
     }
-    extern "C" fn extract_bits(&mut self, n: u32, e: Ex, off: u8) -> Ex {
+    fn load_bits(&mut self, e: Ex) -> Res<Ex> {
+        if self.are_wide_bits(e) {
+            return self.load_wide_bits(e);
+        }
+        let unit = e.aux as u8 & !HAS_NEIGHBOURS;
+        let known = match e.ty & 3 {
+            Q_CONST => self.constant_at(unit, e.n),
+            _ => None,
+        };
+        let n = known.unwrap_or_else(|| self.load_unit(unit, e.n, e.ty & Q_VOL != 0));
+        Ok(self.extract_bits(n, e, e.bfo))
+    }
+    pub(crate) extern "C" fn extract_bits(&mut self, n: u32, e: Ex, off: u8) -> Ex {
         let vt = self.nd(n).ty;
         let bits = if vt == I64 { 64 } else { 32 };
         let unsigned = self.is_unsigned(e.ty);
@@ -1005,13 +1064,31 @@ impl Tu {
             );
         }
         Ex {
-            fl: X_BITFIELD,
+            fl: (self.g.options.target.is_linux() && e.bfw < 64) as u8 * X_BITFIELD,
             bfw: e.bfw,
             ..rvx(n, e.ty & !3)
         }
     }
+    /// For GCC a bit-field that is wider than `int` has a type of its own.
+    #[cold]
+    fn common_bits(&self, l: Ex, r: Ex) -> Option<(Ty, u8)> {
+        let [a, b] = [l, r].map(|e| match e.fl & X_BITFIELD {
+            0 => (self.t(e.ty).size * 8, self.is_unsigned(e.ty), e.ty),
+            _ => (e.bfw as i64, self.is_unsigned(e.ty), e.ty),
+        });
+        let are_words = [l, r].iter().all(|it| it.k == E_RV && self.is_int(it.ty));
+        let wider = if (a.0, a.1) >= (b.0, b.1) { a } else { b };
+        are_words.then_some((wider.2 & !3, wider.0 as u8))
+    }
+    fn in_width(&mut self, e: Ex, width: u8) -> Ex {
+        if width < 64 {
+            self.wrap_bits(e, width)
+        } else {
+            e
+        }
+    }
     /// A unit of 3, 5, 6 or 7 bytes is read in two halves that may overlap.
-    fn load_unit(&mut self, unit: u8, a: u32, vol: bool) -> u32 {
+    pub(crate) fn load_unit(&mut self, unit: u8, a: u32, vol: bool) -> u32 {
         if unit < 16 {
             return self.load(unit, a, vol);
         }
@@ -1031,7 +1108,7 @@ impl Tu {
         let hi = self.bin(ir::SHL, I64, hi, s);
         self.bin(OR, I64, lo, hi)
     }
-    fn store_unit(&mut self, unit: u8, a: u32, v: u32, vol: bool) -> u32 {
+    pub(crate) fn store_unit(&mut self, unit: u8, a: u32, v: u32, vol: bool) -> u32 {
         if unit < 16 {
             return self.store(unit, a, v, vol);
         }
@@ -1048,7 +1125,7 @@ impl Tu {
         self.comma(x, y)
     }
     /// An integer in the width of another one, whatever the upper bits become.
-    fn resize(&mut self, n: u32, vt: u8) -> u32 {
+    pub(crate) fn resize(&mut self, n: u32, vt: u8) -> u32 {
         if self.nd(n).ty == vt {
             n
         } else if vt == I32 {
@@ -1069,9 +1146,23 @@ impl Tu {
                 let n = self.unused(e.n);
                 self.eval(n)
             }
+            _ if self.t(e.ty).fl & TF_ATOMIC != 0 && e.fl & X_TEMP == 0 => {
+                let v = self.rv(e)?;
+                return self.discard(v);
+            }
             _ if e.ty & Q_VOL != 0 && self.t(e.ty).mt < AGG => {
                 let v = self.rv(e)?;
                 self.eval(v.n)
+            }
+            E_MEM
+                if e.ty & Q_VOL != 0
+                    && e.fl & X_TEMP == 0
+                    && self.depth != 0
+                    && self.t(e.ty).size > 0
+                    && (self.is_pair(e.ty) || self.is_record(e.ty)) =>
+            {
+                let v = self.rv(e)?;
+                return self.discard(Ex { ty: v.ty & !3, ..v });
             }
             E_MEM => {
                 let n = self.unused(e.n);
@@ -1122,11 +1213,16 @@ impl Tu {
             let z = self.fconst(ty, 0.0);
             return Ok(self.cmp(C_NE, e.n, z));
         }
-        if matches!(self.nd(e.n).op, GADDR | LADDR) {
+        let d = self.nd(e.n);
+        if matches!(d.op, GADDR | LADDR) {
             let z = self.iconst(I64, 0);
             return Ok(self.cmp(C_NE, e.n, z));
         }
-        Ok(e.n)
+        Ok(if d.op == ZEXT && self.nd(d.a).op == CMP {
+            d.a
+        } else {
+            e.n
+        })
     }
     pub(crate) extern "C" fn jump_if(&mut self, e: Ex, want: bool, to: u32) -> Res {
         let (n, lt, lf) = if e.k == E_COND {
@@ -1366,9 +1462,12 @@ impl Tu {
             if self.hold_the_same(m.ty, e.ty)
                 || (is_transparent && (self.kind(e.ty) == KPTR || self.is_const(e.n)))
             {
+                if self.is_outside_of_code() {
+                    return self.static_union(to, m.ty, e);
+                }
                 let v = self.temp_agg(to);
                 let a = self.laddr(v, 0);
-                let s = self.assign(memx(a, m.ty & !3), e)?;
+                let s = self.assign(member_at(a, m.ty & !3, m), e)?;
                 self.discard(s)?;
                 return Ok(Ex {
                     fl: X_TEMP,
@@ -1450,6 +1549,40 @@ impl Tu {
     #[cold]
     extern "C" fn wrap_bits(&mut self, r: Ex, w: u8) -> Ex {
         self.extract_bits(r.n, Ex { bfw: w, ..r }, 0)
+    }
+    /// For `-ftrapv`.
+    #[cold]
+    fn unless_it_overflows(&mut self, op: u8, vt: u8, a: u32, b: u32) -> u32 {
+        if self.is_outside_of_code() || (self.is_const(a) && self.is_const(b)) {
+            return self.bin(op, vt, a, b);
+        }
+        let [a, b] = [a, b].map(|it| if vt == I32 { self.widen(it, false) } else { it });
+        let slot = self.hold(a);
+        let b = self.stash(b);
+        let a = self.release(slot, a);
+        let a = self.stash(a);
+        let r = self.bin(op, I64, a, b);
+        let r = self.stash(r);
+        let overflows = if vt == I32 {
+            let low = self.trunc(r);
+            let back = self.widen(low, false);
+            self.cmp(C_NE, back, r)
+        } else if op == MUL {
+            let (high, by) = (self.bin(MULHI, I64, a, b), self.iconst(I32, 63));
+            let sign = self.bin(SAR, I64, r, by);
+            self.cmp(C_NE, high, sign)
+        } else {
+            let other = if op == ADD { r } else { a };
+            let (first, second) = (self.bin(XOR, I64, a, r), self.bin(XOR, I64, b, other));
+            let (both, zero) = (self.bin(AND, I64, first, second), self.iconst(I64, 0));
+            self.cmp(C_LT, both, zero)
+        };
+        let fits = self.label();
+        self.stmt(S_BRF, 0, overflows, fits);
+        let n = self.call_runtime("abort", VOID, &[]);
+        self.eval(n);
+        self.place(fits);
+        if vt == I32 { self.trunc(r) } else { r }
     }
     pub(crate) extern "C" fn binop(&mut self, k: u8, l: Ex, r: Ex) -> Res<Ex> {
         let (lk, rk) = (self.kind(l.ty), self.kind(r.ty));
@@ -1545,11 +1678,17 @@ impl Tu {
                 res
             });
         }
-        let ty = self.common_type(l.ty, r.ty)?;
+        let (mut ty, mut width) = (self.common_type(l.ty, r.ty)?, 64);
         if ty == T_I128 || ty == T_U128 {
             return self.wide_binop(k, l, r, ty);
         }
-        let (a, b) = (self.conv(l, ty)?, self.conv(r, ty)?);
+        let (mut a, mut b) = (self.conv(l, ty)?, self.conv(r, ty)?);
+        if (l.fl | r.fl) & X_BITFIELD != 0
+            && let Some(common) = self.common_bits(l, r)
+        {
+            (ty, width) = common;
+            [a, b] = [a, b].map(|it| self.in_width(rvx(it, ty), width).n);
+        }
         let t = self.t(ty);
         let (vt, u) = (t.mt, t.fl & TF_UNSIGNED != 0);
         if vt >= AGG {
@@ -1593,23 +1732,11 @@ impl Tu {
             return self.invalid_operands(SPELL[k as usize], l.ty, r.ty);
         }
         let x = (!u && self.f.features & WRAPS == 0) as u8 * EXACT;
-        let res = rvx(self.bin_with(op, vt, x, a, b), ty);
-        if (l.fl | r.fl) & X_BITFIELD != 0 && vt == I64 {
-            let w = |e: Ex, s: &Self| {
-                if e.fl & X_BITFIELD != 0 {
-                    e.bfw
-                } else if s.t(e.ty).mt == I64 {
-                    64
-                } else {
-                    0
-                }
-            };
-            let w = w(l, self).max(w(r, self));
-            if w < 64 {
-                return Ok(self.wrap_bits(res, w));
-            }
+        if x != 0 && self.f.features & TRAPS != 0 && op <= MUL && vt <= I64 {
+            return Ok(rvx(self.unless_it_overflows(op, vt, a, b), ty));
         }
-        Ok(res)
+        let res = rvx(self.bin_with(op, vt, x, a, b), ty);
+        Ok(self.in_width(res, width))
     }
     /// What has effects is evaluated ahead of the statements that the rest of the expression may need.
     #[inline(always)]
@@ -1670,6 +1797,8 @@ impl Tu {
         self.var_node(t)
     }
     extern "C" fn binary(&mut self, mut l: Ex, min: u8) -> Res<Ex> {
+        const MOST_IN_ONE_TREE: u32 = 1024;
+        let mut operands = 0;
         loop {
             let k = self.tok.k();
             let p = prec(k);
@@ -1690,6 +1819,10 @@ impl Tu {
             r = self.rv(r)?;
             l.n = self.release(slot, l.n);
             l = self.binop(k, l, r)?;
+            operands += 1;
+            if operands % MOST_IN_ONE_TREE == 0 && l.k == E_RV && !self.is_outside_of_code() {
+                l.n = self.stash(l.n);
+            }
         }
     }
     extern "C" fn logical(&mut self, l: Ex, is_or: bool, p: u8) -> Res<Ex> {
@@ -1707,14 +1840,15 @@ impl Tu {
             let r = self.unary()?;
             let r = self.binary(r, p + 1)?;
             if decided {
-                if r.k != E_COND {
-                    self.truth(r)?;
-                }
-                self.drop_code_since(mark);
+                let is_known = r.k != E_COND && {
+                    let n = self.truth(r)?;
+                    self.is_const(n)
+                };
+                self.drop_operand(mark, is_known);
                 return Ok(rvx(self.iconst(I32, is_or as i64), T_INT));
             }
             return Ok(if r.k == E_COND {
-                r
+                Ex { bfw: 0, ..r }
             } else {
                 rvx(self.conv(r, T_BOOL)?, T_INT)
             });
@@ -1742,6 +1876,14 @@ impl Tu {
             bfo: 0,
             bfw: 0,
         })
+    }
+    /// It is not evaluated, but it counts for whether the expression is constant.
+    fn drop_operand(&mut self, mark: Mark, is_known: bool) {
+        let is_constant = is_known && (mark.folds ^ self.f.folds).is_multiple_of(IS_BEHIND_COMMA);
+        self.drop_code_since(mark);
+        if !is_constant {
+            self.note_fold();
+        }
     }
     extern "C" fn is_null(&self, e: Ex) -> bool {
         (e.k == E_RV
@@ -1775,6 +1917,7 @@ impl Tu {
                     if self.kind(q) == KVOID
                         || self.t(p).size < 0
                         || (self.kind(p) == KVLA && self.t(q).size > 0)
+                        || (are_functions && self.t(p).fl & TF_OLD != 0)
                     {
                         q
                     } else {
@@ -1792,12 +1935,20 @@ impl Tu {
         } else if y == KVECTOR {
             Ok(b.ty)
         } else if x == KPTR || (KSTRUCT..=KVECTOR).contains(&x) {
-            Ok(a.ty)
+            Ok(a.ty & !3)
         } else if y == KPTR {
             Ok(b.ty)
         } else {
             self.common_type(a.ty, b.ty)
         }
+    }
+    fn cond_type_and_width(&mut self, a: Ex, b: Ex) -> Res<(Ty, u8)> {
+        if (a.fl | b.fl) & X_BITFIELD != 0
+            && let Some(it) = self.common_bits(a, b)
+        {
+            return Ok(it);
+        }
+        Ok((self.cond_type(a, b)?, 64))
     }
     #[inline(always)]
     fn arm(&mut self, read: impl FnOnce(&mut Self) -> Res<Ex>) -> Res<Ex> {
@@ -1830,16 +1981,17 @@ impl Tu {
                 let mark = self.mark();
                 let a = first.map_or_else(|| self.arm(|it| it.expr()), Ok)?;
                 if !yes {
-                    self.drop_code_since(mark);
+                    self.drop_operand(mark, self.is_const(a.n));
                 }
                 self.expect(COLON)?;
                 let mark = self.mark();
                 let b = self.arm(Self::conditional)?;
                 if yes {
-                    self.drop_code_since(mark);
+                    self.drop_operand(mark, self.is_const(b.n));
                 }
-                let ty = self.cond_type(a, b)?;
-                return self.cast(if yes { a } else { b }, ty);
+                let (ty, width) = self.cond_type_and_width(a, b)?;
+                let e = self.cast(if yes { a } else { b }, ty)?;
+                return Ok(self.in_width(e, width));
             }
         }
         let (had_scope, had_calls) = (self.f.expr_scope != 0, self.f.expr_calls);
@@ -1861,7 +2013,7 @@ impl Tu {
         self.place(other);
         self.expect(COLON)?;
         let b = self.arm(Self::conditional)?;
-        let ty = self.cond_type(a, b)?;
+        let (ty, width) = self.cond_type_and_width(a, b)?;
         let mt = self.t(ty).mt;
         if mt == AGG && (a.k != E_MEM || b.k != E_MEM) && !self.is_pair(ty) {
             return self.err("the operands do not go together");
@@ -1914,7 +2066,8 @@ impl Tu {
                 if !had_scope {
                     self.f.expr_scope = 0;
                 }
-                return Ok(rvx(self.select(c.n, x, y), ty));
+                let e = rvx(self.select(c.n, x, y), ty);
+                return Ok(self.in_width(e, width));
             }
             let t = self.temp(if mt == AGG { I64 } else { vt_of(mt) });
             first = self.set_var(t, x);
@@ -1925,11 +2078,11 @@ impl Tu {
             self.f.choice = [t, slot, self.ir.stmts.n() + 1];
             result = if mt == AGG {
                 Ex {
-                    fl: X_TEMP,
+                    fl: X_NO_LVALUE,
                     ..memx(n, ty)
                 }
             } else {
-                rvx(n, ty)
+                self.in_width(rvx(n, ty), width)
             };
         }
         self.ir.stmts[slot] = Stmt {
@@ -1983,6 +2136,7 @@ impl Tu {
         let mut e = self.assignment()?;
         while self.tok.k() == lex::COMMA {
             self.discard(e)?;
+            self.f.folds = self.f.folds.wrapping_add(IS_BEHIND_COMMA);
             self.next()?;
             e = self.assignment()?;
             if self.tok.k() != lex::COMMA && e.k != E_COND {
@@ -1992,7 +2146,7 @@ impl Tu {
         Ok(e)
     }
     extern "C" fn store_bits(&mut self, l: Ex, first: u32, again: u32, val: u32) -> Ex {
-        let mt = l.aux as u8;
+        let mt = l.aux as u8 & !HAS_NEIGHBOURS;
         let vt = if mt >= 16 { I64 } else { vt_of(mt) };
         let val = self.resize(val, vt);
         let vol = l.ty & Q_VOL != 0;
@@ -2006,7 +2160,15 @@ impl Tu {
         let keep = self.iconst(vt, !(mask << l.bfo));
         let old = self.bin(AND, vt, old, keep);
         let new = self.bin(OR, vt, old, bits);
-        let st = self.store_unit(mt, again, new, vol);
+        let st = if mt == l.aux as u8 {
+            self.store_unit(mt, again, new, vol)
+        } else {
+            let (skipped, bytes) = (l.bfo as i64 / 8, (l.bfo % 8 + l.bfw).div_ceil(8));
+            let (at, s) = (self.add_off(again, skipped), self.iconst(I32, skipped * 8));
+            let (own, unit) = (self.bin(ir::SHR, vt, new, s), unit_of(bytes as u64));
+            let own = self.resize(own, if unit >= 16 { I64 } else { vt_of(unit) });
+            self.store_unit(unit, at, own, vol)
+        };
         let mut r = self.extract_bits(v2, l, 0);
         r.n = self.comma(st, r.n);
         r.n = self.comma(v1, r.n);
@@ -2025,6 +2187,8 @@ impl Tu {
         let (mt, size, atomic) = (t.mt, t.size, t.fl & TF_ATOMIC != 0);
         if atomic && mt > F64 {
             return self.store_large_atomic(l, r);
+        } else if l.fl & X_BITFIELD != 0 && self.are_wide_bits(l) {
+            return self.store_wide_bits(l, r);
         }
         if mt < AGG {
             let v = self.conv(r, l.ty)?;
@@ -2061,8 +2225,14 @@ impl Tu {
         })
     }
     /// `l op= r`, or with `post` the same that yields the old value.
-    pub(crate) extern "C" fn assign_op(&mut self, l: Ex, k: u8, r: Ex, post: bool) -> Res<Ex> {
+    pub(crate) extern "C" fn assign_op(&mut self, l: Ex, k: u8, mut r: Ex, post: bool) -> Res<Ex> {
         let ty = l.ty & !3;
+        // What `r` does comes first, which an operation of the processor sees to by itself.
+        let is_plain = |it: &Type| it.mt <= F64 && it.kind <= KPTR;
+        let traps = self.f.features & TRAPS != 0;
+        if r.k == E_RV && self.nd(r.n).fl & F_SIDE != 0 && (traps || !is_plain(self.t(ty))) {
+            r.n = self.stash(r.n);
+        }
         if l.k == E_VAR && !(post && self.kind(ty) >= KVECTOR) {
             let old = self.rv(l)?;
             let new = self.binop(k, old, r)?;
@@ -2082,7 +2252,7 @@ impl Tu {
         }
         let vol = l.ty & Q_VOL != 0;
         if l.fl & X_BITFIELD == 0
-            && (!vol || t.fl & TF_ATOMIC != 0)
+            && (!(vol || traps) || t.fl & TF_ATOMIC != 0)
             && t.mt <= I64
             && t.kind != KBOOL
             && matches!(k, PLUS | MINUS | AMP | CARET | BAR)
@@ -2135,15 +2305,27 @@ impl Tu {
         if t.fl & TF_ATOMIC != 0 && l.fl & X_BITFIELD == 0 {
             return self.update_atomic(l, k, r, post);
         }
-        if self.is_pair(ty) || self.is_pair(r.ty) {
+        if self.is_pair(ty)
+            || self.is_pair(r.ty)
+            || self.are_wide_bits(l)
+            || traps
+            || t.kind.max(self.kind(r.ty)) >= KSOFT
+        {
             let a = Ex {
                 n: self.stash(l.n),
                 ..l
             };
-            let old = self.rv(a)?;
+            let mut old = self.rv(a)?;
+            if old.k == E_RV {
+                old.n = self.stash(old.n);
+            }
             let new = self.binop(k, old, r)?;
             let new = self.assign(a, new)?;
-            return Ok(if post { old } else { new });
+            if post {
+                self.discard(new)?;
+                return Ok(old);
+            }
+            return Ok(new);
         }
         let (first, again) = self.twice(l.n);
         let mut old = self.rv(Ex { n: again, ..l })?;
@@ -2191,9 +2373,12 @@ impl Tu {
         }
     }
     pub(crate) extern "C" fn type_of(&mut self, e: Ex) -> Ty {
+        if e.k == E_COND {
+            return if e.bfw == IS_LONG { T_LONG } else { T_INT };
+        }
         match self.t(e.ty) {
-            _ if e.k == E_COND => T_INT,
             t if t.kind == KSOFT && t.mt == F32 => t.base,
+            _ if e.k == E_MEM && self.is_record(e.ty) && e.is_only_value() => e.ty & !3,
             _ => e.ty,
         }
     }
@@ -2227,7 +2412,9 @@ impl Tu {
             E_MEM if e.aux != 0 => {
                 let s = self.syms[self.lookup(e.aux)];
                 match s.kind {
+                    SY_AGG if s.val != 0 => Some(s.val as u32),
                     SY_AGG => Some(self.ir.vars[s.v].align),
+                    SY_VLA => (s.val != 0).then_some(s.val as u32),
                     _ => self.alignment_asked_for(s.v),
                 }
             }
@@ -2296,6 +2483,8 @@ impl Tu {
                         let e = self.unary()?;
                         if self.kind(s.ty) == KUNION {
                             return self.to_record(e, s.ty, true);
+                        } else if e.k == E_RV && self.kind(e.ty) == KPTR {
+                            self.note_fold();
                         }
                         return self.cast(e, s.ty);
                     }
@@ -2339,6 +2528,7 @@ impl Tu {
                         ty: e.aux,
                         aux: e.ty,
                         fl: hint,
+                        bfw: 0,
                         ..e
                     });
                 }
@@ -2475,7 +2665,15 @@ impl Tu {
                 },
             ),
             FCONST => self.fconst(d.ty, -self.fval(e.n)),
+            BITCAST if d.ty == F32 && self.is_const(d.a) => {
+                let bits = self.iconst(I32, self.nd(d.a).imm() ^ i32::MIN as i64);
+                self.un(BITCAST, F32, 0, bits)
+            }
             LOAD if let Some(known) = self.known_long_double(e.n) => self.long_double(known.neg()),
+            _ if k == MINUS && self.f.features & TRAPS != 0 && self.is_int(e.ty) => {
+                let zero = rvx(self.iconst(I32, 0), T_INT);
+                return self.binop(MINUS, zero, e);
+            }
             _ => self.un(if k == MINUS { NEG } else { ir::NOT }, d.ty, 0, e.n),
         };
         Ok(if e.fl & X_BITFIELD != 0 {
@@ -2506,7 +2704,7 @@ impl Tu {
             let is_default = self.eat(K_DEFAULT)?;
             let hit = !is_default && {
                 let t = self.type_name()?;
-                self.compatible(t, ty)
+                self.compatible_to_the_letter(t, ty)
             };
             self.expect(COLON)?;
             let here = self.mark();
@@ -2533,11 +2731,15 @@ impl Tu {
     #[inline(always)]
     fn number_at(&mut self, at: u32) -> Res<Ex> {
         let (v, fl) = self.parse_int(at);
-        if fl & 11 == 0 && v <= i32::MAX as u64 {
+        if fl & !4 == 0 && v <= i32::MAX as u64 {
             return Ok(rvx(self.iconst(I32, v as i64), T_INT));
         }
         if fl & 8 != 0 {
             return self.float_number(at);
+        } else if fl >> 8 != 0 {
+            let types = [[T_CHAR, T_UCHAR], [T_SHORT, T_USHORT], [T_INT, T_UINT]];
+            let ty = types[(fl >> 12) as usize][fl as usize & 1];
+            return Ok(rvx(self.iconst(I32, v as i32 as i64), ty));
         }
         let first = [T_INT, T_LONG, 0, T_LLONG][(fl >> 1 & 1 | fl >> 3 & 2) as usize];
         let may_be = |ty: Ty| match self.is_unsigned(ty) {
@@ -2547,8 +2749,12 @@ impl Tu {
         let stays_signed = fl & 17 == 16 && self.g.options.target.follows_microsoft();
         let ty = (first..=T_ULLONG)
             .step_by(4)
-            .find(|&ty| stays_signed || (may_be(ty) && self.holds(ty, v as i128)))
-            .unwrap_or_else(|| first.max(self.t_ptrdiff) + 4);
+            .find(|&ty| stays_signed || (may_be(ty) && self.holds(ty, v as i128)));
+        if ty.is_none() && self.g.options.target.is_linux() && !self.g.options.is_c90 {
+            let e = rvx(self.iconst(I64, v as i64), T_ULLONG);
+            return self.cast(e, T_I128);
+        }
+        let ty = ty.unwrap_or_else(|| first.max(self.t_ptrdiff) + 4);
         Ok(rvx(self.iconst(self.t(ty).mt, v as i64), ty))
     }
     pub(crate) fn long_double(&mut self, v: LongDouble) -> u32 {
@@ -2578,6 +2784,9 @@ impl Tu {
             return self.number_at(at);
         } else if let Some(mark) = bun_highway::index_of_any_char(text, b"iIjJ") {
             let without = [&text[..mark], &text[mark + 1..]].concat();
+            if bun_highway::index_of_any_char(&without, b"iIjJ").is_some() {
+                return self.err("bad number");
+            }
             let at = self.g.text.add(&[&without]);
             let (real, imaginary) = (rvx(self.iconst(I32, 0), T_INT), self.number_at(at)?);
             let ty = self.complex_of(imaginary.ty)?;
@@ -2591,10 +2800,12 @@ impl Tu {
                 self.err("bad number")
             }
             b'f' if [next, third] == *b"16" && !is_id(fourth) => {
-                Ok(rvx(self.iconst(I32, literal.to_half(false) as i64), T_HALF))
+                let values = (literal.to_half(false), literal.to_f32());
+                Ok(self.literal_half(values, T_HALF))
             }
             b'b' if [next | 32, third, fourth] == *b"f16" && !is_id(fifth) => {
-                Ok(rvx(self.iconst(I32, literal.to_half(true) as i64), T_BRAIN))
+                let values = (literal.to_half(true), literal.to_f32());
+                Ok(self.literal_half(values, T_BRAIN))
             }
             b'f' if matches!(&[next, third], b"32" | b"64") => {
                 let ty = match (next, fourth) {
@@ -2749,7 +2960,18 @@ impl Tu {
                 ..memx(self.mk(LADDR, I64, 0, 0, s.v, 0, 0), s.ty)
             }),
             SY_GLOBAL => {
+                if !self.declared_builtins.is_empty()
+                    && (self.tok.k() == LP || (self.tok.k() == RP && self.peek()?.k() == LP))
+                    && s.body == 0
+                    && let Some(&before) = self.declared_builtins.get(&id)
+                {
+                    return match self.syms[before].kind {
+                        SY_BUILTIN => self.builtin(id, self.syms[before].v),
+                        _ => self.undeclared(name),
+                    };
+                }
                 let g = if s.v != 0 { s.v } else { self.gsym_of(si) };
+                self.g.link.syms[g].may_move &= self.depth == 0;
                 let mut e = memx(self.mk(GADDR, I64, 0, 0, g, 0, 0), s.ty);
                 if s.fl & SF_INLINE_ONLY != 0 {
                     self.offer_inline_definition(e.n, s.body, self.tok.k() == LP);
@@ -2766,7 +2988,10 @@ impl Tu {
                 self.cast(e, s.ty)
             }
             SY_ENUM => Ok(rvx(self.iconst(vt_of(self.t(s.ty).mt), s.val), s.ty)),
-            SY_VLA => Ok(memx(self.var_node(s.v), s.ty)),
+            SY_VLA => Ok(Ex {
+                aux: id,
+                ..memx(self.var_node(s.v), s.ty)
+            }),
             SY_BUILTIN => self.builtin(id, s.v),
             SY_TLS => Ok(Ex {
                 aux: id,
@@ -2809,6 +3034,19 @@ impl Tu {
             b"true" => return Ok(rvx(self.iconst(I32, 1), T_BOOL)),
             b"nullptr" => return Ok(rvx(self.iconst(I64, 0), self.t_nullptr)),
             b"alignof" => return self.size_or_align(K_ALIGNOF),
+            b"__noop" if self.g.options.target.follows_microsoft() => {
+                if is_called {
+                    let mark = self.mark();
+                    self.next()?;
+                    self.drop_args()?;
+                    self.expect(RP)?;
+                    self.rewind(mark);
+                }
+                return Ok(rvx(self.iconst(I32, 0), T_INT));
+            }
+            b"__builtin_available" if self.g.options.target.system == System::MacOs => {
+                return self.whether_system_is_new_enough();
+            }
             b"__builtin_has_attribute" => return self.err("unsupported: __builtin_has_attribute"),
             _ => {}
         }
@@ -2830,6 +3068,20 @@ impl Tu {
             ..memx(self.gaddr(g, 0), ty)
         })
     }
+    /// An array in it is an object, which is not the one from which the value comes.
+    #[cold]
+    fn copy_of_value(&mut self, e: Ex) -> Ex {
+        if self.is_outside_of_code() {
+            return e;
+        }
+        let to = self.address_of_temp(e.ty);
+        let copy = self.copy(to, e.n, self.t(e.ty).size);
+        self.eval(copy);
+        Ex {
+            fl: X_TEMP,
+            ..memx(to, e.ty)
+        }
+    }
     pub(crate) extern "C" fn postfix(&mut self, mut e: Ex) -> Res<Ex> {
         loop {
             match self.tok.k() {
@@ -2842,13 +3094,16 @@ impl Tu {
                     if e.k != E_COND && self.is_vector(e.ty) {
                         e = self.member_of_vector(e)?;
                         continue;
-                    } else if !self.is_record(e.ty) || e.k != E_MEM {
+                    } else if e.k != E_MEM || !self.is_record(e.ty) {
                         let ty = self.type_of(e);
                         return self.err_about("struct or union required, not", ty);
                     }
                     let m = self.identifier()?;
                     let m = self.find_member(e.ty, m)?;
                     self.next()?;
+                    if e.fl & (X_NO_LVALUE | X_TEMP) == X_NO_LVALUE && self.kind(m.ty) == KARRAY {
+                        e = self.copy_of_value(e);
+                    }
                     let mut at = self.add_off(e.n, m.off as i64);
                     if m.off > u16::MAX as u32 {
                         let off = self.iconst(I64, m.off as i64);
@@ -2894,6 +3149,10 @@ impl Tu {
     pub(crate) fn piece(&mut self, addr: u32, (off, mt): (u32, u8), size: i64) -> u32 {
         let a = self.add_off(addr, off as i64);
         let mt = match (mt, size - off as i64) {
+            (F64, 2) => {
+                let bits = self.load(U16, a, false);
+                return self.un(BITCAST, F32, 0, bits);
+            }
             (F64, ..=4) => F32,
             (I64, 1) => U8,
             (I64, 2) => U16,
@@ -2957,11 +3216,16 @@ impl Tu {
                 if a.k == E_PAIR {
                     copy = self.address_of_temp(a.ty);
                     self.store_wide(memx(copy, a.ty), a)?;
-                } else if a.fl & X_TEMP == 0 || self.nd(copy).op != LADDR {
+                } else if a.fl & X_TEMP == 0
+                    || self.nd(copy).op != LADDR
+                    || !self.nd(copy).b.is_multiple_of(16)
+                {
                     copy = self.address_of_temp(a.ty);
                     let c = self.copy(copy, a.n, size);
                     self.eval(c);
                 }
+                let room = &mut self.ir.vars[self.ir.nodes[copy].a];
+                room.align = room.align.max(16);
                 self.escapes(copy);
                 places.lends_copies = true;
                 self.args.extend(&[copy, places.scalar(I64)]);
@@ -3010,7 +3274,10 @@ impl Tu {
         let convention = places.convention;
         places.begin_call(ft.fl);
         let ret = ft.base & !3;
-        let rmt = self.t(ret).mt;
+        let rmt = match self.may_come_back_in_memory(ret) {
+            true => AGG,
+            false => self.t(ret).mt,
+        };
         self.f.flags |= (ft.n == 0 && rmt == I64) as u32 * FN_ASKS;
         let (mut result, mut abi, mut in_memory) = (0, 0, 0);
         if rmt == AGG {
@@ -3044,9 +3311,8 @@ impl Tu {
             let is_dropped = dropped & 1 != 0;
             dropped >>= 1;
             if is_dropped {
-                let mark = self.mark();
-                self.assignment()?;
-                self.rewind(mark);
+                let unused = self.assignment()?;
+                self.discard(unused)?;
                 self.eat(lex::COMMA)?;
                 continue;
             }
@@ -3073,6 +3339,11 @@ impl Tu {
                 n = self.conv(a, pty)?
             } else {
                 a = self.cast(a, pty)?;
+                if self.passed_as(pty) != pty {
+                    pty = self.passed_as(pty);
+                    a = self.rv(Ex { ty: pty, ..a })?;
+                    (n, mt) = (a.n, self.t(pty).mt);
+                }
                 if self.is_complex(pty)
                     && ft.n == 1
                     && self.nd(target).op == GADDR
@@ -3131,8 +3402,9 @@ impl Tu {
             return self.err("the arguments are too large");
         }
         self.expect(RP)?;
-        if self.is_outside_of_code()
+        if (self.is_outside_of_code() || self.f.wants_constant)
             && callee.k == E_MEM
+            && callee.aux != 0
             && let Some(n) = self.value_of_function(callee, base, rmt)
         {
             self.args.truncate(base);
@@ -3147,7 +3419,7 @@ impl Tu {
         {
             if let Some(e) = self.libc_call(callee, base, rmt)? {
                 self.args.truncate(base);
-                return Ok(e);
+                return Ok(if e.ty == T_VOID { e } else { rvx(e.n, ret) });
             }
         }
         let mut x = if ft.fl & (TF_VARIADIC | TF_OLD) != 0 {
@@ -3155,9 +3427,11 @@ impl Tu {
         } else {
             0
         };
-        if f.fl & X_TWICE != 0 {
+        let d = self.nd(target);
+        if f.fl & X_TWICE != 0 || (d.op == GADDR && self.g.link.syms[d.a].returns_twice) {
             x |= CALL_TWICE;
             self.f.flags |= FN_TWICE;
+            self.f.nlabels += 1;
             if self.args.n() == base + 2 && self.g.options.target.follows_microsoft() {
                 self.pass_frame(ESTABLISHER_FRAME);
             }
@@ -3175,7 +3449,7 @@ impl Tu {
             x |= CALL_MULTI;
         }
         let comes_as = match self.kind(ret) {
-            KVECTOR.. => self.following(convention, |it| it.type_in_calls(ret)),
+            KVECTOR.. if rmt != AGG => self.following(convention, |it| it.type_in_calls(ret)),
             _ => rmt,
         };
         let mut stack_pointer = 0;
@@ -3223,8 +3497,8 @@ impl Tu {
                 fl: X_TEMP,
                 ..memx(at, ret)
             };
-            if self.is_wide(ret) {
-                self.load_wide(e)
+            if self.is_wide(ret) || self.t(ret).mt != AGG {
+                self.rv(e)?
             } else {
                 e
             }

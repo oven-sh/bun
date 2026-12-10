@@ -239,6 +239,8 @@ impl Plan<'_> {
                 return no();
             }
             let (turn, start) = (self.last_turn(f), f.un(op, I64, 0, it.start));
+            // The turn that is left to the old loop is taken to go on in the same way.
+            let turn = f.plus(turn, !self.may_finish as i64);
             let last = Affine { start, ..it }.at(f, turn);
             let (from_lowest, most) = (
                 f.plus(last, (op == SEXT) as i64 * (1 << 31)),

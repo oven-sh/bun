@@ -562,6 +562,29 @@ impl Selector<'_> {
         out.push(once);
         cost
     }
+    /// The address of a load may be younger than the value into which that is fused.
+    fn floats_behind_operands(&self) -> Vec<V> {
+        const OPEN: u8 = 1;
+        const DONE: u8 = 2;
+        let f = self.f;
+        let (mut all, mut stack, mut states) = (Vec::new(), Vec::new(), vec![0; f.insts.len()]);
+        for first in (1..f.insts.n()).filter(|&v| f.uses[v] != 0 && f.at(v).floats()) {
+            stack.push(first);
+            while let Some(&v) = stack.last() {
+                let state = core::mem::replace(&mut states[v as usize], OPEN);
+                if state == 0 {
+                    let is_part = |&it: &V| f.at(it).floats() || self.is_fused(it);
+                    let parts = f.operands(v).filter(is_part);
+                    stack.extend(parts.filter(|&it| states[it as usize] == 0));
+                    continue;
+                }
+                stack.pop();
+                states[v as usize] = DONE;
+                all.extend((state == OPEN && f.at(v).floats()).then_some(v));
+            }
+        }
+        all
+    }
     fn plan<T: Select>(&mut self) -> Lists {
         let (f, c) = (self.f, self.c);
         let (mut last, mut needs) = (vec![0u32; f.insts.len()], vec![[0u32; 2]]);
@@ -597,7 +620,7 @@ impl Selector<'_> {
             }
         }
         let (mut blocks, mut chosen, mut plan) = (Vec::new(), Vec::new(), Vec::new());
-        for v in (1..f.insts.n()).rev().filter(|&v| f.uses[v] != 0) {
+        for v in self.floats_behind_operands().into_iter().rev() {
             let mut at = last[v as usize];
             if at == 0 {
                 continue;

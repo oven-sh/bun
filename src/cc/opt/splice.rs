@@ -346,6 +346,7 @@ impl Func {
         let used = self.uses.all().iter().filter(|&&it| it != 0).count();
         let mut to = Func::new(used * 2 + 64);
         (to.flags, to.features, to.symbol) = (self.flags, self.features, self.symbol);
+        to.keeps_off_floats = self.keeps_off_floats;
         to.places_of_labels.clone_from(&self.places_of_labels);
         (to.target, to.is_arm64, to.incoming) = (self.target, self.is_arm64, self.incoming);
         let mut it = Splice::new(&mut to, self, None, self.scopes[0], false);

@@ -62,6 +62,8 @@ pub(crate) struct FnState {
     pub(crate) of_exception: [u32; 3],
     pub(crate) loops: u32,
     pub(crate) nested: u32,
+    /// In the test or the step of a loop.
+    pub(crate) goes_behind_body: bool,
     /// How often what is no constant expression may have come to a constant, as by inlining.
     pub(crate) folds: u32,
 }
@@ -93,7 +95,7 @@ pub(crate) struct Mark {
     scope: u32,
     expr_scope: u32,
     expr_marker: u32,
-    folds: u32,
+    pub(crate) folds: u32,
     vars: u32,
     bytes_of_objects: i64,
 }
@@ -111,6 +113,8 @@ pub(crate) struct Label {
 pub(crate) struct Unwind {
     func: u32,
     what: u32,
+    /// Of both, if there is more to the call than to pass an address.
+    types: Option<[Ty; 2]>,
 }
 #[derive(Copy, Clone)]
 pub(crate) struct Body {
@@ -133,10 +137,15 @@ pub(crate) struct Body {
     pub(crate) pack_of_arguments: Pack,
     /// It never becomes the definition of its name.
     pub(crate) is_only_for_calls: bool,
+    /// Macros have been replaced in all of it.
+    pub(crate) was_expanded: bool,
     pub(crate) bytes: u32,
     /// For the baseline, and for the optimizing code generator.
     pub(crate) templates: [u32; 2],
     pub(crate) statics: u32,
+    /// Of a copy: the one that has the static objects.
+    pub(crate) original: u32,
+    pub(crate) section: Section,
     /// Its number in `heads`, from 1 on.
     pub(crate) head: u32,
     /// Of an inline definition: the copy that its unit calls, for another may define the name differently.
@@ -170,6 +179,7 @@ impl Body {
         macros: 0,
         syms: 0,
         once: 0,
+        was_expanded: true,
         presumed: pp::Presumed {
             lines_more: 0,
             name: 0,
@@ -182,6 +192,8 @@ impl Body {
         bytes: 0,
         templates: [0; 2],
         statics: 0,
+        original: 0,
+        section: Section::Other,
         head: 0,
         for_calls: 0,
         counter: 0,
@@ -215,7 +227,9 @@ pub(crate) struct Reading {
     limits: (u32, u32, u32, [u32; 2]),
     file: (u32, i32, u32, pp::Presumed),
     levels_left: u32,
-    pragmas: (u32, Vec<[u32; 2]>),
+    pragmas: (u32, Vec<[u32; 2]>, Section),
+    is_type_of_member: bool,
+    was_expanded: bool,
     counts: (u32, u32, u32, u32, u32, u32, u16),
     bytes: (u8, u8, u8),
     f: FnState,
@@ -336,6 +350,10 @@ impl Tu {
     pub(crate) fn is_outside_of_code(&self) -> bool {
         self.depth == 0 || self.in_static != 0
     }
+    fn note_loop(&mut self, always_repeats: bool) {
+        let may_not_end = always_repeats || self.g.options.loops_may_not_end();
+        self.f.flags |= FN_LOOPS | (may_not_end as u32 * FN_MAY_NOT_END);
+    }
     pub(crate) fn open_scope(&mut self, calls: bool) -> u32 {
         self.f.scope = self.ir.scopes.add(Scope::new(self.f.scope, calls));
         self.stmt(S_SCOPE, 0, self.f.scope, 0)
@@ -432,12 +450,26 @@ impl Tu {
         self.ir.back[self.labels[e].label] |= HAS_ADDRESS;
         Ok(self.labels[e].label)
     }
-    fn unwind_to(&mut self, depth: u32) {
-        self.unwind_between(depth, self.unwind.n());
+    fn unwind_to(&mut self, depth: u32) -> Res {
+        self.unwind_between(depth, self.unwind.n())
     }
-    fn unwind_between(&mut self, depth: u32, from: u32) {
+    #[cold]
+    fn call_like_any(&mut self, function: Ex, argument: Ex) -> Res {
+        let is_in_expression = self.f.expr_scope != 0;
+        let result = self.evaluate(b"f(a);", &[], &[(b"f", function), (b"a", argument)])?;
+        self.discard(result)?;
+        if !is_in_expression {
+            self.end_expr();
+        }
+        Ok(())
+    }
+    fn unwind_between(&mut self, depth: u32, from: u32) -> Res {
         for i in (depth..from).rev() {
             let u = self.unwind[i];
+            if let Some([function, argument]) = u.types {
+                self.call_like_any(rvx(u.func, function), rvx(u.what, argument))?;
+                continue;
+            }
             let n = if u.func == 0 {
                 self.restore_stack_pointer(u.what)
             } else {
@@ -451,6 +483,7 @@ impl Tu {
             };
             self.eval(n);
         }
+        Ok(())
     }
     /// As the second argument.
     pub(crate) fn pass_frame(&mut self, how: u8) {
@@ -471,7 +504,8 @@ impl Tu {
     pub(crate) fn save_stack(&mut self) {
         self.f.flags |= FN_VLA;
         let what = self.variable_with_stack_pointer();
-        self.unwind.push(Unwind { func: 0, what });
+        let (func, types) = (0, None);
+        self.unwind.push(Unwind { func, what, types });
     }
     /// The variable with the stack pointer ahead of the last array of variable length in scope.
     fn newest_array(&self, from: u32) -> u32 {
@@ -492,23 +526,30 @@ impl Tu {
         address
     }
     pub(crate) extern "C" fn add_cleanup(&mut self, name: u32, l: Ex) -> Res {
-        let s = self.lookup(name);
-        if self.syms[s].kind != SY_GLOBAL || self.kind(self.syms[s].ty) != KFUNC {
+        let (s, address) = (self.lookup(name), self.address_of(l)?);
+        let (d, what, mut types) = (self.syms[s], address.n, None);
+        let func = if d.kind == SY_GLOBAL && self.kind(d.ty) == KFUNC {
+            let (g, t) = (self.gsym_of(s), *self.t(d.ty));
+            if t.fl != 0 || self.t(t.base).mt == F80 || self.may_come_back_in_memory(t.base) {
+                types = Some([self.ptr_to(d.ty), address.ty]);
+            }
+            self.gaddr(g, 0)
+        } else if self.name(name) == b"__builtin_free" {
+            let g = self.g.link.global(b"free", true);
+            self.gaddr(g, 0)
+        } else {
             return self.err("cleanup takes a function");
+        };
+        if d.fl & SF_INLINE_ONLY != 0 {
+            self.offer_inline_definition(func, d.body, true);
         }
-        let g = self.gsym_of(s);
-        let func = self.gaddr(g, 0);
-        if self.syms[s].fl & SF_INLINE_ONLY != 0 {
-            self.offer_inline_definition(func, self.syms[s].body, true);
-        }
-        let what = self.address_of(l)?.n;
-        self.unwind.push(Unwind { func, what });
+        self.unwind.push(Unwind { func, what, types });
         Ok(())
     }
     /// A jump to a label that is yet to come passes through what the blocks that it leaves have to do.
     #[cold]
-    fn leave_block(&mut self, depth: u32) {
-        self.unwind_to(depth);
+    fn leave_block(&mut self, depth: u32) -> Res {
+        self.unwind_to(depth)?;
         let mut skip = 0;
         for i in 0..self.gotos.n() {
             let [entry, from, at] = self.gotos[i];
@@ -525,7 +566,7 @@ impl Tu {
                 self.jmp(skip);
             }
             self.place(from);
-            self.unwind_between(depth, at);
+            self.unwind_between(depth, at)?;
             let to = if depth > self.f.unwind_base {
                 self.label()
             } else {
@@ -540,6 +581,13 @@ impl Tu {
         }
         self.place(skip);
         self.unwind.truncate(depth);
+        for &e in self.labels_behind_cleanups.iter().rev() {
+            if e < self.f.label_base || self.labels[e].depth <= depth {
+                break;
+            }
+            self.labels[e].depth = depth;
+        }
+        Ok(())
     }
 
     /// The items of a block, up to its `}`. With `value` the last expression is kept.
@@ -593,14 +641,23 @@ impl Tu {
                 self.asm_statements(usize::MAX)?;
             } else if value && k == IDENT && self.peek()?.k() == COLON {
                 self.define_label()?;
+                while self.tok.k() == K_ATTRIBUTE {
+                    let at = self.attributes_of_statement()?;
+                    if at.fl & A_MUSTTAIL != 0 {
+                        self.statement_with(&at)?;
+                    }
+                }
             } else if value
                 && (k < K_IF || k > K_RETURN)
                 && k != LC
                 && k != SEMI
                 && k != K_STATIC_ASSERT
+                && !self.is_keyword_of_microsoft(S_TRY)
+                && !self.is_keyword_of_microsoft(S_LEAVE)
             {
                 let e = self.expr()?;
                 self.expect(SEMI)?;
+                while self.eat(SEMI)? {}
                 if self.tok.k() == RC {
                     last = Some(self.keep(e, outer)?);
                 } else {
@@ -612,7 +669,7 @@ impl Tu {
             }
         }
         if self.unwind.n() != unwind {
-            self.leave_block(unwind);
+            self.leave_block(unwind)?;
         }
         while !self.local_labels.is_empty() && *self.local_labels.last() >= local_labels {
             let l = self.labels[self.local_labels.pop()];
@@ -661,7 +718,7 @@ impl Tu {
             self.eval(c);
             return Ok(Ex {
                 fl: X_TEMP | X_MADE_HERE,
-                ..memx(a, e.ty)
+                ..memx(a, e.ty & !3)
             });
         }
         if self.is_const(e.n) {
@@ -686,14 +743,26 @@ impl Tu {
             return self.err("statements outside of a function");
         }
         self.expr_scope();
-        let (scope, marker) = (self.f.expr_scope, self.f.expr_marker);
-        self.f.expr_scope = 0;
+        let (scope, marker, calls) = (self.f.expr_scope, self.f.expr_marker, self.f.expr_calls);
+        (self.f.expr_scope, self.f.short) = (0, 0);
         self.f.expr_calls = false;
         self.f.nested += 1;
+        let vars = self.ir.vars.n();
         let e = self.block(true)?;
+        let mut ty = e.map_or(T_VOID, |it| it.ty);
+        while let t @ Type {
+            kind: KPTR | KARRAY | KVLA | KFUNC,
+            ..
+        } = *self.t(ty)
+        {
+            if t.kind == KVLA && t.first >= vars {
+                self.ir.vars[t.first].scope = self.ir.scopes[scope].parent;
+            }
+            ty = t.base;
+        }
         self.f.nested -= 1;
         self.f.short = 0;
-        (self.f.expr_scope, self.f.expr_marker) = (scope, marker);
+        (self.f.expr_scope, self.f.expr_marker, self.f.expr_calls) = (scope, marker, calls);
         self.next()?;
         self.expect(RP)?;
         Ok(e.unwrap_or_else(|| rvx(0, T_VOID)))
@@ -755,6 +824,7 @@ impl Tu {
         let weight = self.f.weight;
         self.f.weight = (weight * 8).min(60000);
         let (at, mut may_hold) = (self.ir.stmts.n(), true);
+        let outer = core::mem::replace(&mut self.f.goes_behind_body, true);
         if is_for && self.tok.k() == SEMI {
             self.jmp(top);
         } else {
@@ -772,6 +842,7 @@ impl Tu {
             }
         }
         self.expect(RP)?;
+        self.f.goes_behind_body = outer;
         let mut entry = 0;
         let only = if step == test + 1 {
             self.held[test]
@@ -794,7 +865,7 @@ impl Tu {
             self.stmt(S_JMP, 0, 0, entry);
         }
         self.loop_head(top, may_hold as u32 * entry);
-        self.f.flags |= FN_LOOPS | ((only.op == S_JMP) as u32 * FN_MAY_NOT_END);
+        self.note_loop(only.op == S_JMP);
         let nlabels = self.f.nlabels;
         self.loop_body(end, cont)?;
         self.ir.back[top] = (nlabels != self.f.nlabels) as u8;
@@ -924,6 +995,7 @@ impl Tu {
         let (ret, convention) = (self.f.ret, self.convention_of_function());
         let t = *self.t(ret);
         let (mut a, mut more, mut handed_on) = (0, [0; 3], 0);
+        let is_value = t.mt < AGG && self.f.ret_ptr == 0;
         if self.tok.k() != SEMI {
             let e = self.expr()?;
             let last = self.f.last_call;
@@ -934,9 +1006,9 @@ impl Tu {
             }
             if t.mt == VOID {
                 self.discard(e)?;
-            } else if t.mt < AGG && handed_on != 0 && !self.f.template {
+            } else if is_value && handed_on != 0 && !self.f.template {
                 a = handed_on;
-            } else if t.mt < AGG {
+            } else if is_value {
                 a = self.conv(e, ret)?;
                 if t.kind >= KVECTOR && !self.f.template {
                     let mt = self.following(convention, |it| it.type_in_calls(ret));
@@ -1018,7 +1090,7 @@ impl Tu {
                     *value = self.stash(*value);
                 }
             }
-            self.unwind_to(self.f.unwind_base);
+            self.unwind_to(self.f.unwind_base)?;
         }
         let [mut b, c, d] = more;
         if c != 0 {
@@ -1170,6 +1242,7 @@ impl Tu {
         let mut cleanup = Unwind {
             func: self.mk(LABELADDR, I64, 0x10, 0, finally, 0, 0),
             what: self.iconst(I32, 1),
+            types: None,
         };
         self.unwind.push(cleanup);
         (self.f.leave, self.f.leave_depth) = (leave, depth + 1);
@@ -1188,13 +1261,13 @@ impl Tu {
         if is_finally {
             let abnormal = core::mem::replace(&mut cleanup.what, self.iconst(I32, 0));
             self.unwind[depth] = cleanup;
-            self.unwind_to(depth);
+            self.unwind_to(depth)?;
             self.unwind[depth].what = abnormal;
         } else if !self.is_keyword_of_microsoft(S_EXCEPT) {
             return self.err("__except or __finally expected");
         }
         self.jmp(done);
-        self.leave_block(depth);
+        self.leave_block(depth)?;
         self.next()?;
         if is_finally {
             let [is_abnormal, sp] = self.begin_handler(finally, U8, [begin, end, 0]);
@@ -1234,8 +1307,9 @@ impl Tu {
     pub(crate) fn go_to(&mut self, name: u32) -> Res {
         let e = self.label_entry(name)?;
         let l = self.labels[e];
-        self.ir.back[l.label] |= (l.depth != u32::MAX) as u8;
-        self.f.flags |= (l.depth != u32::MAX) as u32 * FN_MAY_NOT_END;
+        let may_go_back = l.depth != u32::MAX || self.f.goes_behind_body;
+        self.ir.back[l.label] |= may_go_back as u8;
+        self.f.flags |= may_go_back as u32 * FN_MAY_NOT_END;
         if l.depth == u32::MAX {
             self.labels[e].array = l.array.min(self.ir.vars.n());
         } else if l.array != 0 {
@@ -1247,7 +1321,7 @@ impl Tu {
         if self.unwind.n() == self.f.unwind_base {
             self.jmp(l.label);
         } else if l.depth != u32::MAX {
-            self.unwind_to(l.depth);
+            self.unwind_to(l.depth)?;
             self.jmp(l.label);
         } else {
             let from = self.label();
@@ -1266,6 +1340,9 @@ impl Tu {
             return self.err(JUMPS_TO_ARRAY);
         }
         (self.labels[e].depth, self.labels[e].array) = (self.unwind.n(), array);
+        if self.unwind.n() != self.f.unwind_base {
+            self.labels_behind_cleanups.push(e);
+        }
         self.stmt(S_LABEL, 2, self.labels[e].label, 0);
         self.f.nlabels += 1;
         self.next()?;
@@ -1273,6 +1350,7 @@ impl Tu {
     }
     fn labelled(&mut self) -> Res {
         let at = self.attributes_of_statement()?;
+        while self.eat(K_EXTENSION)? {}
         if self.tok.k() == RC {
             return Ok(());
         }
@@ -1330,7 +1408,7 @@ impl Tu {
                     self.local_declaration(&Attr::default())?;
                     self.tested_loop(true)?;
                     if self.unwind.n() != unwind {
-                        self.leave_block(unwind);
+                        self.leave_block(unwind)?;
                     }
                     self.close_scope();
                     return Ok(());
@@ -1365,7 +1443,7 @@ impl Tu {
                     _ => {
                         let last = self.ir.last_but_for_scopes();
                         let always_repeats = last.is_some_and(|it| it.op == S_JMP);
-                        self.f.flags |= FN_LOOPS | (always_repeats as u32 * FN_MAY_NOT_END);
+                        self.note_loop(always_repeats);
                     }
                 }
                 self.f.weight = weight;
@@ -1430,7 +1508,7 @@ impl Tu {
                 if to == 0 {
                     return self.err("nothing to break or continue");
                 }
-                self.unwind_to(depth);
+                self.unwind_to(depth)?;
                 self.jmp(to);
                 self.next()?;
                 self.expect(SEMI)?;
@@ -1441,7 +1519,11 @@ impl Tu {
                     let e = self.expr()?;
                     let n = self.conv(e, self.t_voidp)?;
                     self.f.flags |= FN_LABELADDR;
-                    self.stmt(S_IJMP, 0, n, 0);
+                    let s = self.stmt(S_IJMP, 0, n, 0);
+                    self.ir.stmts[s].c = match self.f.nested {
+                        0 => crate::tier::DISPATCH,
+                        _ => crate::tier::NOWHERE,
+                    };
                     self.end_expr();
                 } else {
                     let name = self.identifier()?;
@@ -1469,7 +1551,7 @@ impl Tu {
                 if self.f.leave == 0 {
                     return self.err("nothing to leave");
                 }
-                self.unwind_to(self.f.leave_depth);
+                self.unwind_to(self.f.leave_depth)?;
                 self.jmp(self.f.leave);
                 self.next()?;
                 self.expect(SEMI)?;
@@ -1477,8 +1559,10 @@ impl Tu {
             _ => {
                 // The statement starts with the call, so nothing uses what it returns.
                 self.f.at_statement = k == IDENT
-                    && (self.idents[self.tok.v()].special >= crate::builtin::LIBC0
-                        || self.syms[self.idents[self.tok.v()].sym].kind == 0);
+                    && matches!(
+                        self.name(self.tok.v()),
+                        b"memcpy" | b"memmove" | b"__builtin_memcpy" | b"__builtin_memmove"
+                    );
                 let e = self.expr()?;
                 self.f.at_statement = false;
                 self.discard(e)?;
@@ -1501,6 +1585,17 @@ impl Tu {
         (d.size, d.align) = (align_up(t.size as u64, 8) as u32, t.align.max(8));
         d.fl |= V_ADDR;
         v
+    }
+    /// The parameter that arrives in place of a transparent union.
+    #[cold]
+    fn first_member_for(&mut self, union: Param, to_unite: &mut Vec<[Ex; 2]>) -> Param {
+        let (room, ty) = (self.room_for_parameter(union), self.passed_as(union.ty));
+        self.declare(union.name, SY_AGG, union.ty, room);
+        let t = *self.t(ty);
+        let var = self.named_var(t.mt, t.size as u32, t.align);
+        let (to, first) = (self.laddr(room, 0), self.declare_variable(0, ty, var));
+        to_unite.push([memx(to, ty), first]);
+        Param { ty, name: 0, var }
     }
     /// From the `{` of a body to its `}`.
     pub(crate) fn function_body(&mut self, sym: u32, ty: Ty, body: u32) -> Res<FnIr> {
@@ -1535,6 +1630,9 @@ impl Tu {
         }
         let (syms, gotos) = (self.syms.n(), self.gotos.n());
         self.enter_scope()?;
+        if ft.nall != 0 && !self.declared_among_parameters.is_empty() {
+            self.declare_what_parameters_have(ft.first);
+        }
         let base = self.args.n();
         let mut places = self.places_for(&ft)?;
         let convention = places.convention;
@@ -1543,16 +1641,23 @@ impl Tu {
         if ft.fl & TF_VARIADIC != 0 {
             places.begin_variadic_function();
         }
-        let template = self.f.template;
-        if self.t(ft.base).mt == AGG
-            && (template || self.following(convention, |it| it.classify_result(ft.base)) == ABI_MEM)
-        {
+        let (template, mut to_unite) = (self.f.template, Vec::new());
+        if match template {
+            true => self.t(ft.base).mt == AGG,
+            false => {
+                self.may_come_back_in_memory(ft.base)
+                    && self.following(convention, |it| it.classify_result(ft.base)) == ABI_MEM
+            }
+        } {
             self.f.ret_ptr = self.named_var(I64, 8, 8);
             let place = places.address_of_result();
             self.args.extend(&[self.f.ret_ptr, place, 0, I64 as u32]);
         }
         for i in ft.first..ft.first + ft.nall {
-            let p = self.params[i];
+            let mut p = self.params[i];
+            if !template && self.passed_as(p.ty) != p.ty {
+                p = self.first_member_for(p, &mut to_unite);
+            }
             let t = *self.t(p.ty);
             if t.mt < AGG {
                 let l = if p.var != 0 {
@@ -1605,6 +1710,12 @@ impl Tu {
                     }),
                     _ => places.scalar(if is_promoted { mt.max(I32) } else { mt }),
                 };
+                if place >= A_STACK && t.align as i64 > t.size && (l.k, l.n) == (E_VAR, v) {
+                    v = self.new_var(mt, t.size as u32, t.size as u32);
+                    let value = self.var_node(v);
+                    let s = self.set_var(l.n, value);
+                    self.eval(s);
+                }
                 self.args.extend(&[v, place, 0, mt as u32]);
                 continue;
             }
@@ -1627,7 +1738,8 @@ impl Tu {
                 continue;
             }
             let v = self.room_for_parameter(p);
-            self.declare(p.name, SY_AGG, p.ty, v);
+            let s = self.declare(p.name, SY_AGG, p.ty, v);
+            self.syms[s].val = t.align as i64;
             match passed {
                 None => self.args.extend(&[v, 0, 0, AGG as u32]),
                 Some(Passed::InRegisters(abi)) => {
@@ -1642,12 +1754,25 @@ impl Tu {
                         self.args.extend(&[v, places.scalar(mt), off, mt as u32]);
                     }
                 }
-                Some(Passed::OnStack(at)) => self.args.extend(&[v, A_STACK | at, 0, AGG as u32]),
+                Some(Passed::OnStack(at)) => {
+                    let mut arrives_in = v;
+                    if !at.is_multiple_of(t.align) || t.align > places.align.max(16) {
+                        arrives_in = self.new_var(AGG, self.ir.vars[v].size, 8);
+                        let (to, from) = (self.laddr(v, 0), self.laddr(arrives_in, 0));
+                        let n = self.copy(to, from, t.size);
+                        self.eval(n);
+                    }
+                    (self.args).extend(&[arrives_in, A_STACK | at, 0, AGG as u32]);
+                }
                 Some(Passed::NotAtAll | Passed::ByReference) => {}
             }
         }
         if places.are_too_many() {
             return self.err("the parameters are too large");
+        }
+        for [to, first] in to_unite {
+            let s = self.assign(to, first)?;
+            self.discard(s)?;
         }
         fir.params = self.ir.extra.n();
         fir.nparams = (self.args.n() - base) / 4;
@@ -1719,9 +1844,11 @@ impl Tu {
                 self.f.flags |= FN_NO_TIER;
             }
         }
+        let base = self.f.label_base;
+        self.labels_behind_cleanups.retain(|&it| it < base);
         while self.labels.n() > self.f.label_base {
             let l = self.labels.pop();
-            if l.depth == u32::MAX {
+            if l.depth == u32::MAX && (l.array != u32::MAX || self.ir.back[l.label] != 0) {
                 return self.err(&format!(
                     "label {} is not defined",
                     lossy(self.name(l.ident))
@@ -1736,6 +1863,13 @@ impl Tu {
             self.ir.alias.n(),
             self.ir.nodes.n(),
         );
+        if self.mac_limit != u32::MAX
+            && !self.was_expanded
+            && (!self.ctxs.is_empty()
+                || self.place_of(self.tok) + self.spell(self.tok).len() + 1 != self.end_of_body)
+        {
+            return self.err("unsupported: a macro hides the brace that ends this function");
+        }
         self.g.bodies[body].state |= crate::inline::B_READ;
         if self.g.has_wide_vectors {
             self.note_wide_vectors(&fir);
@@ -1769,7 +1903,7 @@ impl Tu {
         }
         let s = self.syms[sym];
         let inline = at.fl & A_INLINE != 0;
-        let (o, gnu89) = (self.g.tuning, self.g.options.gnu89_inline);
+        let (o, gnu89) = (self.g.tuning, self.g.options.has_inline_of_gnu89());
         // What other translation units cannot see is compiled if it is used.
         let gnu = at.fl & A_GNU_INLINE != 0 || gnu89;
         if inline
@@ -1829,11 +1963,14 @@ impl Tu {
                 && (gnu || !self.g.options.target.follows_microsoft())
             {
                 let copy = self.g.bodies.add(self.g.bodies[b]);
+                self.g.bodies[copy].original = b;
                 let g = (self.g.link).local(self.idents[s.ident].name(&self.long_names), true);
                 self.g.link.set_body(g, copy, false);
                 self.g.bodies[b].for_calls = g;
                 if is_only_for_calls && s.v != 0 {
                     self.keep_inline_definition_in_reserve(sym);
+                } else if is_only_for_calls && self.syms[s.prev].kind == SY_GLOBAL {
+                    self.gsym_of(sym);
                 }
             }
             if at.fl & A_USED != 0 {
@@ -1846,6 +1983,7 @@ impl Tu {
             && is_repeatable
             && self.ctxs.is_empty()
             && self.tok.v() == self.id_brace
+            && !self.g.options.expands_what_is_skipped
         {
             // It is read again by those who inline it, and when it has become hot.
             let mut b = self.body_here(sym, ty);
@@ -1855,6 +1993,9 @@ impl Tu {
             let body = self.g.bodies.add(b);
             let g = self.gsym_of(sym);
             self.compile(g, sym, ty, body)?;
+            if (self.file, self.levels_left + self.frames.n()) != (b.file, b.level) {
+                return self.err("unexpected end");
+            }
             self.g.bodies[body].bytes = self.place_of(self.tok).wrapping_sub(b.p) as u32;
             self.g.link.syms[self.syms[sym].v].body = body;
         } else if o.counts && is_repeatable && at.fl & A_NAKED == 0 {
@@ -1934,6 +2075,7 @@ impl Tu {
             presumed: self.presumed,
             pack: self.pack,
             pack_pushed: self.pack_pushed,
+            section: self.section,
             counter: self.counter,
             ..Body::NONE
         }
@@ -1952,6 +2094,7 @@ impl Tu {
         if self.g.tuning.counts && self.g.lazy && self.g.link.sealed {
             fir.flags |= self.has_address_of_what_is_missing() as u32 * FN_ONE_CODE;
         }
+        fir.flags |= self.lacks_constants(fir.flags) as u32 * FN_ONE_CODE;
         if fir.flags & (FN_ONE_CODE | FN_NO_TIER | FN_TRY) == FN_ONE_CODE && self.g.tuning.counts {
             let state = &mut self.g.bodies[body].state;
             if body != 0 && *state & B_HAS_WAITED == 0 && !self.g.link.sets.gathers_code {
@@ -1973,8 +2116,12 @@ impl Tu {
             let mut is_own = |g| l.defines(g) || (!is_all_read && l.may_yet_define(g));
             self.ir.find_tail_calls(&fir, &mut is_own);
         }
-        let all = fir.flags & FN_INLINED != 0;
-        self.split(&mut fir, all);
+        if self.g.tuning.counts && fir.may_be_continued_with_other_answers() {
+            self.keep_all_variables(&fir);
+        } else {
+            let all = fir.flags & FN_INLINED != 0;
+            self.split(&mut fir, all);
+        }
         self.realign(&mut fir);
         self.check_linking()?;
         self.g.generate(&mut self.ir, &fir);
@@ -1989,7 +2136,7 @@ impl Tu {
         Ok(())
     }
     /// In code that may turn out to be dead.
-    fn has_address_of_what_is_missing(&mut self) -> bool {
+    pub(crate) fn has_address_of_what_is_missing(&mut self) -> bool {
         let (l, mut nodes) = (&mut self.g.link, self.ir.nodes.all().iter());
         nodes.any(|d| d.op == GADDR && d.a != 0 && l.is_missing(d.a) && !l.may_be_null(d.a))
     }
@@ -2003,6 +2150,7 @@ impl Tu {
             self.cp = self.ce;
         }
         let mut b = self.body_here(sym, ty);
+        self.is_skipping_body = true;
         self.captured.truncate(self.tokens_of_bodies);
         let (frames, mut depth, mut end) = (self.frames.n(), 1, 0);
         let (mut has_all_tokens, mut is_in_file) = (true, from_text);
@@ -2033,13 +2181,16 @@ impl Tu {
             self.p = skip_nested(&self.g.text, self.p, b'{', b'}', &mut depth);
             end = self.p;
             if depth == 0 {
+            } else if depth < 0 {
+                return self.err_at(At::Text, "unexpected brace");
             } else if self.g.text[self.p] != 0 {
                 self.directive()?;
             } else if self.frames.n() <= frames || !self.pop_file()? {
                 return self.err_at(At::Text, "unexpected end");
             }
         }
-        b.toks = self.tokens_of_bodies;
+        self.is_skipping_body = false;
+        (b.toks, b.was_expanded) = (self.tokens_of_bodies, has_all_tokens);
         if is_in_file {
             b.bytes = end.wrapping_sub(b.p) as u32;
         } else {
@@ -2097,14 +2248,17 @@ impl Tu {
             pragmas: (
                 replace(&mut self.pack_pushed, b.pack_pushed),
                 take(&mut self.pushed),
+                replace(&mut self.section, b.section),
             ),
+            is_type_of_member: take(&mut self.is_type_of_member),
+            was_expanded: replace(&mut self.was_expanded, b.was_expanded),
             counts: (
                 replace(&mut self.named_base, self.named.n()),
                 replace(&mut self.counter, b.counter),
                 take(&mut self.ends_seen),
                 take(&mut self.expansions),
                 self.init_depth,
-                self.in_static,
+                take(&mut self.in_static),
                 take(&mut self.depth),
             ),
             bytes: (
@@ -2127,7 +2281,9 @@ impl Tu {
         self.drop_ctxs();
         self.conds.clear();
         self.frames.clear();
-        (self.pack_pushed, self.pushed) = outer.pragmas;
+        (self.pack_pushed, self.pushed, self.section) = outer.pragmas;
+        self.is_type_of_member = outer.is_type_of_member;
+        self.was_expanded = outer.was_expanded;
         self.named.truncate(self.named_base);
         self.once.truncate(self.once_hidden[1]);
         self.toks.truncate(self.batch);
@@ -2173,12 +2329,41 @@ impl Tu {
     }
     /// Errors count even where nothing calls the function.
     pub(crate) fn check_what_is_unused(&mut self) -> Res {
+        let l = &self.g.link;
+        let before = [&l.ctors, &l.dtors, &l.callbacks_for_threads].map(Vec::len);
         for body in core::mem::take(&mut self.g.to_check) {
             if self.g.bodies[body].state & crate::inline::B_READ == 0 {
                 self.check_body(body)?;
             }
         }
+        let l = &mut self.g.link;
+        let lists = [&mut l.ctors, &mut l.dtors, &mut l.callbacks_for_threads];
+        (lists.into_iter().zip(before)).for_each(|(it, length)| it.truncate(length));
         Ok(())
+    }
+    /// The labels that it defines may be what is missing.
+    #[cold]
+    pub(crate) fn compile_what_has_asm_from_macros(&mut self) -> Res {
+        for body in core::mem::take(&mut self.g.to_check) {
+            let b = self.g.bodies[body];
+            self.turn_into(b.tu);
+            if self.body_has(&b, |it| it.tok.k() == K_ASM)? {
+                let g = self.gsym_of(b.sym);
+                self.g.bodies[body].state |= B_HAS_WAITED;
+                self.compile_if_skipped(g)?;
+            }
+        }
+        self.finish_linking()
+    }
+    pub(crate) fn body_has(&mut self, b: &Body, is_it: impl Fn(&Tu) -> bool) -> Res<bool> {
+        let (outer, mut depth, mut is_found) = (self.begin_late(b)?, 1, false);
+        while depth != 0 {
+            self.next()?;
+            depth += (self.tok.k() == LC) as i32 - (self.tok.k() == RC) as i32;
+            is_found |= is_it(self);
+        }
+        self.end_late(outer);
+        Ok(is_found)
     }
     /// So that all objects are there.
     pub(crate) fn check_what_has_been_named(&mut self) -> Res {
@@ -2203,14 +2388,26 @@ impl Tu {
         self.turn_into(b.tu);
         let outer = self.begin_late(&b)?;
         self.begin_body(&b);
+        let before = self.asm.begin_trial();
         let f = self.function_body(b.sym, b.ty, body)?;
+        self.asm.end_trial(before);
         self.g.link.labels.clear();
         self.end_late(outer);
         Ok(f.flags)
     }
     pub(crate) fn translation_unit(&mut self) -> Res {
         self.next()?;
+        let mark = self.intern_str(b"__bun_cc_macros_only");
+        let is_at_mark = |it: &Tu| it.tok.k() == IDENT && it.tok.v() == mark;
         while self.tok.k() != EOF {
+            if is_at_mark(self) {
+                self.next()?;
+                while !is_at_mark(self) && self.tok.k() != EOF {
+                    self.next()?;
+                }
+                self.next()?;
+                continue;
+            }
             self.external_declaration()?;
         }
         self.finish_tentative()?;

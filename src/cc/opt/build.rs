@@ -154,6 +154,20 @@ impl Builder<'_> {
     fn is_strict(&self, ty: u8) -> bool {
         ty > I64 && self.f.flags & FN_STRICT != 0
     }
+    /// As with `/volatile:ms`.
+    fn order_of(&self, access: Node, volatile: u8) -> u8 {
+        let is_barrier = volatile != 0 && self.f.target.follows_microsoft() && !self.f.is_arm64;
+        (access.c == ORDERED || is_barrier) as u8 * IN_ORDER
+    }
+    /// One that has an effect comes ahead of one that has none, as in the baseline.
+    fn operands(&mut self, d: Node) -> (V, V) {
+        let has_effect = |n| self.input.ir.nodes[n].fl & F_SIDE != 0;
+        if has_effect(d.b) && !has_effect(d.a) {
+            let b = self.value(d.b);
+            return (self.value(d.a), b);
+        }
+        (self.value(d.a), self.value(d.b))
+    }
     fn arithmetic(&mut self, op: u8, ty: u8, fl: u8, a: V, b: V) -> V {
         if self.is_strict(ty) || self.f.may_trap(op, ty, b) {
             return self.add(Inst::new(op, ty, 0, a, b, 0).with(STAYS));
@@ -173,8 +187,7 @@ impl Builder<'_> {
                 continue;
             } else if place >= A_STACK && !self.is_value(var) {
                 let slot = self.slot_of(var);
-                let it = &mut self.f.slots[slot as usize];
-                (it.home, it.align) = (Home::Incoming(place & A_OFFSET), it.align.min(8));
+                self.f.slots[slot as usize].home = Home::Incoming(place & A_OFFSET);
                 continue;
             }
             let of_var = self.ir.vars[var].mt;
@@ -349,18 +362,13 @@ impl Builder<'_> {
             }
             LOAD => {
                 let address = self.value(d.a);
-                let in_order = (d.c == ORDERED) as u8 * IN_ORDER;
+                let in_order = self.order_of(d, volatile);
                 let aligned = (d.c == ALIGNED) as u8 * IS_ALIGNED;
                 self.load(d.x, address, volatile | in_order | aligned)
             }
             STORE => {
                 let (address, value) = (self.value(d.a), self.value(d.b));
-                self.store(
-                    d.x,
-                    address,
-                    value,
-                    volatile | ((d.c == ORDERED) as u8 * IN_ORDER),
-                );
+                self.store(d.x, address, value, volatile | self.order_of(d, volatile));
                 value
             }
             SETVAR => {
@@ -384,11 +392,11 @@ impl Builder<'_> {
                 }
             }
             ADD..=UMULHI => {
-                let (a, b) = (self.value(d.a), self.value(d.b));
+                let (a, b) = self.operands(d);
                 self.arithmetic(d.op, d.ty, d.x, a, b)
             }
             CMP => {
-                let (a, b) = (self.value(d.a), self.value(d.b));
+                let (a, b) = self.operands(d);
                 match self.is_strict(self.f.ty(a)) {
                     true => self.add(Inst::new(CMP, I32, d.x, a, b, d.c).with(STAYS)),
                     false => self.f.cmp(d.x, a, b),
@@ -675,7 +683,10 @@ pub(super) fn build(input: &Input, world: &World<'_>) -> Option<Func> {
     let may_float = |d: &Node| (F32..=V512).contains(&d.ty) || matches!(d.op, INSN | ASM);
     match ir.nodes.all().iter().any(may_float) {
         true => f.flags |= FN_FLOATS,
-        false => f.flags &= !FN_STRICT,
+        false => {
+            f.keeps_off_floats = f.flags & FN_STRICT != 0;
+            f.flags &= !FN_STRICT;
+        }
     }
     f.flags |= ir.symbols_named().any(|g| world.traits.makes_strict(g)) as u32 * FN_STRICT;
     (f.target, f.is_arm64) = (world.link.target, world.link.target.arch == Arch::Arm64);

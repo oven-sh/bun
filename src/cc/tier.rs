@@ -159,6 +159,13 @@ impl State {
     }
 }
 
+impl FnIr {
+    /// By optimized code, which may read what the baseline has left out.
+    pub(crate) fn may_be_continued_with_other_answers(&self) -> bool {
+        self.flags & FN_ASKS_WHAT_IS_KNOWN != 0 && self.flags & (FN_LOOPS | FN_LABELADDR) != 0
+    }
+}
+
 impl Link {
     fn consider(&mut self, g: u32) {
         let s = &mut self.syms[g];
@@ -369,6 +376,13 @@ impl Tu {
             (all.rotate_left(7) ^ d.size ^ (d.mt as u32) << 24).wrapping_mul(0x9e37_79b1)
         })
     }
+    pub(crate) fn keep_all_variables(&mut self, f: &FnIr) {
+        self.pieces.clear();
+        for i in 0..f.nparams {
+            let d = &mut self.ir.vars[self.ir.extra[f.params + i * 4]];
+            d.weight = d.weight.max(1);
+        }
+    }
     pub(crate) fn note_homes(&mut self, f: &FnIr, body: u32) {
         let (s, b) = (&mut self.g.tier, &mut self.g.bodies[body]);
         b.flags = f.flags | (self.ir.scopes[f.scope0].calls as u32 * FN_CALLS);
@@ -384,7 +398,8 @@ impl Tu {
         {
             let d = self.ir.vars[v];
             if d.mt == AGG && d.fl & V_ADDR == 0 {
-                for p in self.pieces.all().iter().filter(|p| p.of == v) {
+                let first = self.pieces.all().partition_point(|p| p.of < v);
+                for p in self.pieces.all()[first..].iter().take_while(|p| p.of == v) {
                     let d = self.ir.vars[p.var];
                     if d.weight != 0 {
                         s.homes.push(Home {
@@ -744,7 +759,11 @@ impl Tu {
     fn want_what_is_named_in(&mut self, g: u32) -> Res {
         self.check_body(self.g.link.syms[g].body)?;
         let l = &mut self.g.link;
-        (self.ir.symbols_named()).for_each(|it| l.want(l.aliased(it)));
+        for it in self.ir.symbols_named() {
+            let it = l.aliased(it);
+            l.syms[it].fl |= G_POINTED_TO;
+            l.want(it);
+        }
         Ok(())
     }
     /// Those that may be inlined, and of which that is not known yet.
@@ -757,6 +776,7 @@ impl Tu {
                 let b = &self.g.bodies[s.body];
                 if (s.fl & G_DEFINED == 0 && !self.g.tier.is_ahead_of_first_call)
                     || (if b.size != 0 { b.size } else { b.bytes / 4 }) > most
+                    || s.fl & G_OPTIMIZED != 0
                     || self.g.tier.kept.has(g)
                     || jobs.iter().any(|it| it.input.header.func == g)
                 {

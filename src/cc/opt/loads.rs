@@ -246,17 +246,24 @@ impl Loads<'_> {
                 Found::Unknown => return None,
                 Found::Nothing => break,
                 Found::Copied(copy, offset) => {
-                    let from = self.f.plus(self.f.at(copy).b, offset);
+                    let offset = self.f.int(I64, offset);
+                    let from = (self.f).bin_with(ADD, I64, POINTS, self.f.at(copy).b, offset);
                     let there = self.objects.place(self.f, from, size);
                     let insts = &self.f.block(b).insts;
                     end = insts.iter().position(|&it| it == copy).expect("is there");
                     if !self.nothing_writes(&insts[end..at], &there) {
                         return None;
                     }
+                    let may_end = self.objects.may_be_variable_of_block(self.f, there.root)
+                        && !insts[end + 1..at].iter().all(|&it| self.f.is_removable(it));
                     self.f.keep_apart(there.root);
                     (load.a, load.fl, place) = (from, load.fl & !IS_ALIGNED, there);
                     self.f.insts[v] = load;
                     self.has_changed = true;
+                    if may_end {
+                        self.f.block_mut(b).insts[end..=at].rotate_right(1);
+                        return None;
+                    }
                 }
             }
         }
@@ -382,6 +389,7 @@ impl Loads<'_> {
             let address = self.seen[it].1;
             address != 0
                 && self.f.fits_in(load.ty, self.seen[it].0)
+                && self.f.can_be_computed_in(address, [b, self.seen[it].0])
                 && (is_sure
                     || self
                         .objects
@@ -510,7 +518,10 @@ impl Loads<'_> {
                     continue;
                 }
                 let operands: Vec<V> = self.f.operands(v).collect();
-                if operands.iter().any(|&it| c.is_in(self.home(it), l)) {
+                let stays = |&it: &V| {
+                    c.is_in(self.home(it), l) || !self.f.can_be_computed_in(it, [b, ahead])
+                };
+                if operands.iter().any(stays) {
                     continue;
                 }
                 let is_sure = is_on_all_ways
@@ -528,7 +539,11 @@ impl Loads<'_> {
                         (is_sure || traits.fl & IS_HARMLESS != 0)
                             && (traits.reads_nothing() || writes.is_empty())
                     }
-                    _ => is_sure || self.f.can_be_divided(&d),
+                    // What is made of it knows what the guard has told.
+                    _ => {
+                        is_sure
+                            || (self.f.can_be_divided(&d) && self.f.known[v] == self.f.known_of(&d))
+                    }
                 };
                 if can_move && may!(self.f, "hoist {v}") {
                     at -= 1;
@@ -536,10 +551,7 @@ impl Loads<'_> {
                     let end = self.f.block(ahead).insts.len() - 1;
                     self.f.block_mut(ahead).insts.insert(end, v);
                     self.f.block_of[v] = ahead;
-                    if d.op != CALL {
-                        self.f.known[v] = self.f.known_of(&d);
-                        self.f.insts[v].fl &= !((d.op == LOAD && !is_sure) as u8 * IS_ALIGNED);
-                    }
+                    self.f.insts[v].fl &= !((d.op == LOAD && !is_sure) as u8 * IS_ALIGNED);
                     self.moves += 1;
                     has_changed = true;
                 }
@@ -557,11 +569,20 @@ impl Func {
             && d.x & CALL_MULTI == 0
             && self.arguments(call).iter().all(|it| it[1] < A_COPY)
     }
-    /// It is in use for longer than its scope lasts.
+    /// It is in use for longer than its scope lasts. So are those among which it has been chosen.
     pub(super) fn keep_apart(&mut self, root: V) {
-        let d = *self.at(root);
-        if d.op == SLOT {
-            self.slots[d.a as usize].scope = 0;
+        let (mut work, mut steps) = (vec![root], 64);
+        while let Some(v) = work.pop() {
+            let d = *self.at(v);
+            if steps == 0 {
+                return self.slots.iter_mut().for_each(|it| it.scope = 0);
+            } else if d.op == SLOT {
+                self.slots[d.a as usize].scope = 0;
+            } else if d.floats() || d.op == PHI || (d.op == CALL && d.fl & PURE != 0) {
+                let operands = self.operands(v).map(|it| self.find(it));
+                work.extend(operands.filter(|&it| it != v && self.ty(it) == I64));
+                steps -= 1;
+            }
         }
     }
 }

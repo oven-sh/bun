@@ -128,6 +128,7 @@ impl Func {
             if let [load, _] = self.block(it).insts[..]
                 && is_plain(self.at(load))
                 && self.fits_in(self.ty(load), b)
+                && self.can_be_computed_in(self.at(load).a, [it, b])
                 && self.end(b).x == 0
                 && self
                     .merely_leads_to(other)
@@ -168,6 +169,8 @@ impl Func {
             {
                 chosen.push((phi, p.max(q), p.max(q)));
                 continue;
+            } else if self.block(x).has_avx2 != self.block(y).has_avx2 {
+                return false;
             }
             let [p, q] = [p, q].map(|it| if it == 0 { self.zero(self.ty(phi)) } else { it });
             let are_compared =
@@ -220,7 +223,10 @@ impl Func {
             let Some(goal) = self.merely_leads_to(out) else {
                 continue;
             };
-            if !self.merely_tests(next) || self.end(next).op != BR {
+            if !self.merely_tests(next)
+                || self.end(next).op != BR
+                || self.block(next).has_avx2 != self.block(b).has_avx2
+            {
                 continue;
             }
             for second in 0..2 {

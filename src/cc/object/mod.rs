@@ -305,6 +305,21 @@ impl Link {
         }
     }
 
+    pub(crate) fn follow_directives(&mut self, text: &[u8], path: &[u8]) {
+        let mut object = Object::default();
+        coff::read_directives(text, &mut object);
+        self.note_alternates_of(&object);
+        self.note_libraries_of(object, path);
+        self.link_with_what_objects_name();
+    }
+
+    fn note_alternates_of(&mut self, object: &Object<'_>) {
+        for [name, to] in &object.alternates {
+            let pair = [name, to].map(|it| self.global(it, false));
+            self.objects.alternates.push(pair);
+        }
+    }
+
     fn note_libraries_of(&mut self, object: Object<'_>, path: &[u8]) {
         let named = object.libraries.into_iter();
         let with_directory = named.map(|it| [it, directory_of(path).to_vec()]);
@@ -525,7 +540,10 @@ impl Link {
             Place::Undefined if symbol.name == b"__ImageBase" => {
                 return Ok(Resolved::At(self.symbol_at(0), 0));
             }
-            Place::InProgram(g, offset) => return Ok(Resolved::At(g, offset as i64)),
+            Place::InProgram(g, offset) => {
+                self.note_use_from_outside(g);
+                return Ok(Resolved::At(g, offset as i64));
+            }
             Place::SameAs(other, more) => {
                 let what = match ahead[other] {
                     Resolved::At(to, offset) => Resolved::At(to, offset.wrapping_add(more)),
@@ -541,6 +559,7 @@ impl Link {
             place => {
                 let first_unused = self.syms.n();
                 let g = self.global(symbol.name, false);
+                self.note_use_from_outside(g);
                 let or_else = match place {
                     Place::OrElse(other) => Some(object.symbols.get(other).sound()?),
                     _ => None,
@@ -581,6 +600,9 @@ impl Link {
             });
         }
         let g = self.global(symbol.name, is_code);
+        if self.syms[g].called == Called::Differently {
+            self.refuse_convention_of(g);
+        }
         let yields = is_weak || within.group.is_some();
         let fl = self.syms[g].fl;
         let is_ahead = |it: &Provisional| it.of == g && it.tu < self.objects.units_ahead;
@@ -597,6 +619,14 @@ impl Link {
             }
         }
         Ok(Resolved::At(g, 0))
+    }
+
+    fn note_use_from_outside(&mut self, g: u32) {
+        let s = &mut self.syms[g];
+        s.may_move = false;
+        if s.called != Called::AsUsual && s.fl & G_OF_OBJECT == 0 && self.defines(g) {
+            self.refuse_convention_of(g);
+        }
     }
 
     /// Unless something else defines it.
@@ -679,10 +709,7 @@ impl Link {
         if !starts[first_start.saturating_sub(1)..].is_sorted() {
             starts.sort_numbers();
         }
-        for [name, to] in &object.alternates {
-            let pair = [name, to].map(|it| self.global(it, false));
-            self.objects.alternates.push(pair);
-        }
+        self.note_alternates_of(object);
 
         let kept = || {
             let all = object.sections.iter().zip(&places);

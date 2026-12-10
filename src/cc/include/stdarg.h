@@ -7,6 +7,7 @@ typedef __builtin_va_list __gnuc_va_list;
 #elif !defined _STDARG_H && !defined __STDARG_H
 #define _STDARG_H
 #define __STDARG_H
+#define _ANSI_STDARG_H_
 #if !defined _VA_LIST && !defined _VA_LIST_ && !defined _VA_LIST_DEFINED && !defined __va_list__
 #define _VA_LIST
 #define _VA_LIST_

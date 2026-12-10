@@ -96,7 +96,9 @@ const VECTORS: [u8; 15] = [16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 2
 const VECTORS_OF_WINDOWS: [u8; 15] = [16, 17, 18, 19, 20, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31];
 
 fn has_frame_pointer(f: &Func) -> bool {
-    f.flags & (FN_ALLOCA | FN_FRAME | FN_SAVE_ALL) != 0 || f.target.system == System::MacOs
+    f.flags & (FN_ALLOCA | FN_FRAME | FN_SAVE_ALL) != 0
+        || f.features & crate::features::FRAME_POINTER != 0
+        || f.target.system == System::MacOs
 }
 
 pub(super) fn machine(f: &Func) -> Machine {

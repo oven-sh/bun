@@ -1694,6 +1694,7 @@ fn is_zeroed(s: &S<'_>, v: V) -> bool {
     match d.op {
         TRUNC => s.f.known[d.a].zeros >> 32 == 0xffff_ffff,
         PARAM => d.a >= A_STACK,
+        F2I | F2U if s.f.ty(d.a) == F80 => false,
         CONST | LOAD | ADD..=BITCAST | SELECT => true,
         INSN => s.world.patterns_with(d.a).at(d.a).effects & MEANING == MEANS_EXTRACT,
         _ => false,

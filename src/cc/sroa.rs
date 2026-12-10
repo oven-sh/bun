@@ -77,7 +77,7 @@ impl Tu {
     }
     fn survey_cuts(&mut self, n: u32) {
         let d = *self.nd(n);
-        let mut skip = [0; 2];
+        let mut skips = [false; 2];
         match d.op {
             LADDR => {
                 if let Some((c, _)) = self.cut_of(n) {
@@ -89,7 +89,7 @@ impl Tu {
                 if let Some((c, off)) = self.cut_of(d.a) {
                     self.touch(c, off, MT_SIZE[d.x as usize] as u32, d.x);
                     self.cuts[c].bad |= d.op != RMW && d.fl & F_VOL != 0;
-                    skip[0] = d.a;
+                    skips[0] = true;
                 }
             }
             COPY | ZERO => {
@@ -99,13 +99,13 @@ impl Tu {
                 );
                 if let Some((c, off)) = to {
                     self.touch(c, off, d.c, AGG);
-                    skip[0] = d.a;
+                    skips[0] = true;
                 }
                 if let Some((c, off)) = from {
                     self.touch(c, off, d.c, AGG);
                     self.cuts[c].copied = true;
                     self.cuts[c].bad |= to.is_some_and(|t| t.0 == c);
-                    skip[1] = d.b;
+                    skips[1] = true;
                     if let Some((other, at)) = to {
                         let both = [[c, off, other, at, d.c], [other, at, c, off, d.c]];
                         self.copies_between_cuts.extend(both);
@@ -124,7 +124,8 @@ impl Tu {
             }
             _ => {}
         }
-        each_child!(d, self.ir.extra, |c| if c != skip[0] && c != skip[1] {
+        let mut skips = skips.into_iter();
+        each_child!(d, self.ir.extra, |c| if skips.next() != Some(true) {
             self.survey_cuts(c)
         });
     }
@@ -371,13 +372,13 @@ impl Tu {
             let n = self.raw_bits(n);
             return self.from_bits(n, mt);
         }
+        let (mut first, mut val) = (0, val);
+        if self.nd(val).fl & F_SIDE != 0 {
+            let ty = self.nd(val).ty;
+            let t = self.new_var(ty, size.max(8), 8);
+            (first, val) = (self.set_var(t, val), self.var_node(t));
+        }
         if v.mt >= V128 {
-            let (mut first, mut val) = (0, val);
-            if self.nd(val).fl & F_SIDE != 0 {
-                let ty = self.nd(val).ty;
-                let t = self.new_var(ty, size.max(8), 8);
-                (first, val) = (self.set_var(t, val), self.var_node(t));
-            }
             let old = self.var_node(p.var);
             let n = (self.registers()).with_lane(old, mt, (off - p.off) / size, val);
             let (n, back) = (self.set_var(p.var, n), self.read(c, off, mt));
@@ -399,7 +400,8 @@ impl Tu {
         let n = self.from_bits(n, v.mt);
         let n = self.set_var(p.var, n);
         let back = self.read(c, off, mt);
-        self.comma(n, back)
+        let n = self.comma(n, back);
+        self.comma(first, n)
     }
     /// Calls `f` with the place and the type of each part of a range of bytes.
     fn parts(
@@ -437,8 +439,12 @@ impl Tu {
         }
         all
     }
-    fn reusable(&mut self, n: u32) -> (u32, u32) {
-        if self.is_simple(n) {
+    /// While the pieces of a variable are written, or read.
+    fn reusable(&mut self, n: u32, c: u32) -> (u32, u32) {
+        let (d, cut) = (self.nd(n), self.cuts[c]);
+        let base = self.nd(if d.op == ADD { d.a } else { n });
+        let mut pieces = self.pieces.slice(cut.first, cut.first + cut.count).iter();
+        if self.is_simple(n) && !(base.op == VAR && pieces.any(|it| it.var == base.a)) {
             return (0, n);
         }
         let t = self.new_var(I64, 8, 8);
@@ -488,7 +494,7 @@ impl Tu {
                         })
                     }
                     (Some((c, off)), None) => {
-                        let (first, a) = self.reusable(d.b);
+                        let (first, a) = self.reusable(d.b, c);
                         new = self.parts(c, off, d.c, |s, at, mt| {
                             let a = s.add_off(a, (at - off) as i64);
                             let v = s.load(mt, a, false);
@@ -497,7 +503,7 @@ impl Tu {
                         new = self.comma(first, new);
                     }
                     (None, Some((c, off))) => {
-                        let (first, a) = self.reusable(d.a);
+                        let (first, a) = self.reusable(d.a, c);
                         new = self.parts(c, off, d.c, |s, at, mt| {
                             let (a, v) = (s.add_off(a, (at - off) as i64), s.read(c, at, mt));
                             s.store(mt, a, v, false)
@@ -506,6 +512,10 @@ impl Tu {
                     }
                     _ => {}
                 }
+            }
+            ZEXT if self.nd(d.a).op == VAR => {
+                let v = self.nd(d.a).a;
+                self.ir.vars[v].fl |= V_ZEXT;
             }
             CALL if d.x & (CALL_MULTI | CALL_PAIR) == CALL_MULTI => {
                 let c = self.ir.vars[self.ir.extra[d.b + 2]].addrs;
@@ -583,12 +593,12 @@ impl Tu {
         if !self.ir.vars.all().iter().any(wants_more) {
             return;
         }
-        let old = self.ir.stmts.n();
+        let (old, mut on_stack) = (self.ir.stmts.n(), Vec::new());
         (self.f.scope, self.f.weight) = (f.scope0, 16);
         for at in (f.params..).step_by(4).take(f.nparams as usize) {
             let [v, place, off, mt] = [0, 1, 2, 3].map(|k| self.ir.extra[at + k]);
             if place >= A_STACK {
-                self.ir.vars[v].align = self.ir.vars[v].align.min(16);
+                on_stack.push(v);
             } else if wants_more(&self.ir.vars[v]) {
                 let t = self.new_var(mt as u8, MT_SIZE[mt as usize].max(8) as u32, 16);
                 (self.ir.extra[at], self.ir.extra[at + 2]) = (t, 0);
@@ -602,8 +612,9 @@ impl Tu {
             if d.mt == AGG && (wants_more(&d) || wants_more(&self.ir.vars[d.same])) {
                 self.ir.vars[v].same = 0;
             }
-            self.ir.vars[v].addrs = wants_more(&d) as u32;
-            if wants_more(&d) {
+            let moves = wants_more(&d) && !on_stack.contains(&v);
+            self.ir.vars[v].addrs = moves as u32;
+            if moves {
                 self.realigned.push(v);
             }
         }
@@ -734,7 +745,7 @@ impl Tu {
         }
         for v in 1..f.var1 {
             let d = self.ir.vars[v];
-            if d.mt == AGG && d.same != 0 && self.ir.vars[d.same].addrs != 0 {
+            if d.same != 0 && self.ir.vars[d.same].addrs != 0 {
                 self.ir.vars[v].same = 0;
             }
         }

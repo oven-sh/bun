@@ -26,6 +26,8 @@ pub(crate) struct Kept {
     /// By symbol, from 1 on.
     number_of: Vec<u32>,
     callees: Vec<Option<Callee>>,
+    /// Those of which that has turned out late.
+    left_to_baseline: Vec<u32>,
 }
 
 impl Kept {
@@ -168,6 +170,7 @@ pub(crate) fn compile_all(
 ) -> Vec<Outcome> {
     let (count, _at_work) = (inputs.len(), AtWork::on(Name::of(b"")));
     kept.traits.find_wrappers(inputs);
+    let known_so_far = (!link.runs_here()).then(|| kept.traits.clone());
     let mut largest_first: Vec<usize> = (0..count).collect();
     largest_first.sort_by_number(|&i| core::cmp::Reverse(inputs[i].header.node1));
     let world = World {
@@ -178,10 +181,13 @@ pub(crate) fn compile_all(
         trusts_callees: false,
     };
     let mut prepared = in_parallel(inputs, &largest_first, link, &|i, _| {
-        let (f, c) = prepare(inputs[i], &world)?;
+        if kept.left_to_baseline.contains(&inputs[i].header.func) {
+            return None;
+        }
+        let (f, c, written) = prepare(inputs[i], &world)?;
         Some(Prepared {
             can_be_inlined: inputs[i].wish != Wish::Never && f.can_be_inlined(&c),
-            summary: Summary::of(&f, &c, &world),
+            summary: Summary::of(&f, &c, &written, &world),
             callee: Callee {
                 cost: f.cost(&c),
                 f,
@@ -221,9 +227,13 @@ pub(crate) fn compile_all(
             gets_around[g as usize] |= link.syms[g].fl & G_FUNC != 0;
         }
     }
+    library.iter().for_each(|&g| gets_around[g as usize] = true);
     let gets_around =
         |g: u32| !is_whole || gets_around[g as usize] || link.syms[g].fl & G_POINTED_TO != 0;
-    let summaries = inputs.iter().zip(&prepared).filter(|it| it.0.place == 0);
+    let is_as_it_runs =
+        |it: &Input| !link.runs_here() || it.header.flags & FN_ASKS_WHAT_IS_KNOWN == 0;
+    let summaries =
+        (inputs.iter().zip(&prepared)).filter(|it| it.0.place == 0 && is_as_it_runs(it.0));
     let summaries: Vec<_> = summaries
         .filter_map(|it| Some((it.0.header.func, &it.1.as_ref()?.summary)))
         .collect();
@@ -239,10 +249,9 @@ pub(crate) fn compile_all(
         .infer(&summaries, is_whole.then_some(&gets_around));
     let mut has_changed = true;
     while core::mem::take(&mut has_changed) {
-        for it in prepared
-            .iter()
-            .flatten()
-            .filter(|it| it.callee.f.symbol != NONE)
+        for it in (inputs.iter().zip(&prepared))
+            .filter(|it| it.0.place == 0 && is_as_it_runs(it.0))
+            .filter_map(|it| it.1.as_ref())
         {
             let never_returns = |g: u32| kept.traits.flags(g) & NEVER_RETURNS != 0;
             if !never_returns(it.callee.f.symbol)
@@ -384,7 +393,11 @@ pub(crate) fn compile_all(
             it.cost <= MOST_FOR_SEVERAL_CALLS && may_be_inlined(it.f.symbol).is_some()
         };
         if !is_whole && inputs[i].place == 0 {
-            let copy = it.as_ref().filter(|it| is_small(it));
+            let has_code = |g: u32| {
+                link.runs_here() || is_used.get(number_of[g as usize] as usize) != Some(&false)
+            };
+            let copy =
+                (it.as_ref()).filter(|it| is_small(it) && it.f.symbols_named().all(has_code));
             to_keep.push(
                 copy.map(|it| Callee {
                     f: it.f.clone(),
@@ -403,14 +416,22 @@ pub(crate) fn compile_all(
             None => Outcome::Unused,
         }
     });
-    let is_short_of_arguments = |(input, outcome): (&&Input, &Outcome)| {
-        matches!(outcome, Outcome::Refused)
-            && !link.runs_here()
-            && kept.traits.at(input.header.func).ignores != 0
-    };
-    if inputs.iter().zip(&outcomes).any(is_short_of_arguments) {
-        kept.traits.let_all_arguments_matter();
-        return compile_all(inputs, link, kept, library, is_whole);
+    let is_late = |&i: &usize| matches!(outcomes[i], Outcome::Refused) && prepared[i].is_some();
+    // The others have counted on what is left of them after optimization.
+    if let Some(traits) = known_so_far {
+        if (0..count).any(|i| is_late(&i)) {
+            kept.traits = traits;
+            let late = (0..count).filter(is_late);
+            (kept.left_to_baseline).extend(late.map(|i| inputs[i].header.func));
+            drop((prepared, outcomes));
+            return compile_all(inputs, link, kept, library, is_whole);
+        }
+        for g in (0..count)
+            .filter(|&i| !is_used[i])
+            .map(|i| inputs[i].header.func)
+        {
+            *kept.traits.at_mut(g) = traits.at(g);
+        }
     }
     for it in to_keep {
         kept.note(it.as_ref().map_or_else(|&g| g, |it| it.f.symbol), it.ok());
@@ -434,14 +455,16 @@ impl Func {
                 self.insts[v].fl |=
                     (is_pure as u8 * PURE) | ((it.fl & ALLOCATES != 0) as u8 * FRESH);
                 has_changed |= self.uses[v] == 0 && self.is_removable(v);
+                // The baseline looks at all arguments, and leaves what has not been set as it is.
+                let l = world.link;
+                let is_optimized = !l.runs_here() || l.syms[d.a].fl & G_OPTIMIZED != 0;
                 if let Some((known, ty)) = it.result
                     && ty == d.ty
+                    && (is_optimized || !l.defines(d.a))
                 {
                     self.narrow(v, known);
                 }
-                // The baseline looks at all of them.
-                let l = world.link;
-                if it.ignores != 0 && (!l.runs_here() || l.syms[d.a].fl & G_OPTIMIZED != 0) {
+                if it.ignores != 0 && is_optimized {
                     let matters =
                         |a: &[u32; 3]| a[1] >= A_STACK || it.ignores & bit_of_register(a[1]) == 0;
                     let kept: Vec<[u32; 3]> =

@@ -1,12 +1,16 @@
 //! The command line of a C compiler.
-use crate::features::{Features, KEEPS_FRAME, STRICT, WRAPS};
+use crate::features::{
+    FRAME_POINTER, Features, KEEPS_FRAME, NO_RED_ZONE, SHORT_ENUMS, STRICT, TRAPS, WRAPS,
+};
 use crate::float::Format;
-use crate::program::{Diagnostic, Library, Options};
+use crate::library::is_part_of_c_library;
+use crate::program::{Diagnostic, Language, Library, Options};
 use crate::target::{Convention, Target};
 use crate::util::lossy;
 
 /// Of no consequence for a program that runs where it is compiled.
 const IGNORED: &[&[u8]] = &[
+    b"--coverage",
     b"-b",
     b"-c",
     b"-dynamiclib",
@@ -17,14 +21,25 @@ const IGNORED: &[&[u8]] = &[
     b"-MMD",
     b"-MP",
     b"-no-pie",
+    b"-nodefaultlibs",
+    b"-nolibc",
+    b"-nostartfiles",
+    b"-nostdinc++",
     b"-nostdlib",
+    b"-p",
     b"-pedantic",
     b"-pedantic-errors",
+    b"-pg",
     b"-pie",
     b"-pipe",
+    b"-Qunused-arguments",
     b"-rdynamic",
     b"-s",
+    b"-save-temps",
     b"-shared",
+    b"-shared-libgcc",
+    b"-static-libgcc",
+    b"-static-libstdc++",
     b"-traditional",
     b"-v",
     b"-w",
@@ -35,8 +50,10 @@ const IGNORED_WITH_NEXT: &[&[u8]] = &[
     b"-compatibility_version",
     b"-current_version",
     b"-install_name",
+    b"-mllvm",
     b"-soname",
     b"-undefined",
+    b"-Xclang",
     b"-z",
 ];
 
@@ -58,7 +75,9 @@ const UNSUPPORTED: &[&[u8]] = &[
     b"-m16",
     b"-m32",
     b"-mabi=ilp32",
+    b"-masm=intel",
     b"-mbig-endian",
+    b"-mfpmath=387",
     b"-mx32",
 ];
 /// Behind the first hyphen or two.
@@ -77,6 +96,32 @@ const UNSUPPORTED_BY_LINKER: &[&[u8]] = &[
     b"whole-archive",
     b"wrap",
 ];
+
+const NOT_IN_ANY_STANDARD: &str = " _exit alloca bcmp bzero drem execl execle execlp execv execve execvp ffs ffsl ffsll finite fork gamma gettext \
+    htonl htons index isascii j0 j1 jn memalign mempcpy memrchr ntohl ntohs posix_memalign pow10 rawmemchr rindex scalb significand sincos \
+    stpcpy stpncpy strcasecmp strchrnul strncasecmp strnlen toascii valloc y0 y1 yn ";
+const SINCE_C99: &str = " _Exit acosh asinh atanh atoll cbrt cimag conj copysign creal erf erfc exp2 expm1 fdim fma fmax fmin hypot ilogb imaxabs isblank \
+    lgamma llabs llrint llround log1p log2 logb lrint lround nearbyint nextafter remainder remquo rint round scalbln scalbn snprintf \
+    strtof strtoll strtoull tgamma trunc vsnprintf ";
+const SINCE_C23: &str = " exp10 roundeven strdup strndup ";
+
+fn split_at_equals(text: &[u8]) -> Option<[&[u8]; 2]> {
+    let at = bun_highway::index_of_char(text, b'=')?;
+    Some([&text[..at], &text[at + 1..]])
+}
+
+fn list_of(text: &[u8]) -> Vec<Vec<u8>> {
+    let spaced = text.iter().map(|&c| if c == b',' { b' ' } else { c });
+    words(&spaced.collect::<Vec<_>>())
+}
+
+fn add_directive(to: &mut Vec<u8>, parts: &[&[u8]]) {
+    let line = parts.iter().copied().flatten().copied();
+    to.push(b'#');
+    to.extend(line.take_while(|c| !matches!(c, b'\n' | 0)));
+    // A backslash is not to join the next line.
+    to.extend(b"/**/\n");
+}
 
 fn unsupported(flag: &[u8]) -> Diagnostic {
     format!("unsupported: {}", lossy(flag)).into()
@@ -115,15 +160,41 @@ impl Options {
     }
 
     pub fn define(&mut self, name: &[u8], value: &[u8]) {
-        self.directive(&[b"define ", name, b" ", value]);
+        add_directive(&mut self.definitions, &[b"define ", name, b" ", value]);
     }
 
-    fn directive(&mut self, parts: &[&[u8]]) {
-        let line = parts.iter().copied().flatten().copied();
-        self.prelude.push(b'#');
-        self.prelude
-            .extend(line.take_while(|c| !matches!(c, b'\n' | 0)));
-        self.prelude.push(b'\n');
+    /// The last value counts. None is for no definition.
+    fn predefine(&mut self, name: &'static [u8], value: Option<&'static [u8]>) {
+        self.predefined.retain(|it| it.0 != name);
+        self.predefined.push((name, value));
+    }
+
+    fn predefine_if(&mut self, name: &'static [u8], is_on: bool) {
+        self.predefine(name, is_on.then_some(b"1"));
+    }
+
+    /// What is read ahead of every file.
+    pub(crate) fn prelude(&self) -> Vec<u8> {
+        let mut text = Vec::new();
+        for &(name, value) in &self.predefined {
+            match value {
+                Some(value) => add_directive(&mut text, &[b"define ", name, b" ", value]),
+                None => add_directive(&mut text, &[b"undef ", name]),
+            }
+        }
+        if self.short_wchar {
+            text.extend(
+                b"#define __SIZEOF_WCHAR_T__ 2\n#define __WCHAR_MAX__ 65535\n#define __WCHAR_MIN__ 0\n\
+                #define __WCHAR_TYPE__ unsigned short\n#define __WCHAR_UNSIGNED__ 1\n#define __WCHAR_WIDTH__ 16\n",
+            );
+        }
+        text.extend(&self.definitions);
+        if !self.read_for_macros.is_empty() {
+            const MARK: &[u8] = b"#ifndef __ASSEMBLER__\n__bun_cc_macros_only\n#endif\n";
+            text.extend([MARK, &self.read_for_macros, MARK].concat());
+        }
+        text.extend(&self.included);
+        text
     }
 
     fn link_if_found(&mut self, name: Vec<u8>) {
@@ -133,10 +204,13 @@ impl Options {
 
     /// Returns the words that are no flags.
     pub fn take_flags(&mut self, text: &[u8]) -> Result<Vec<Vec<u8>>, Diagnostic> {
-        let (mut files, mut for_linker) = (Vec::new(), Vec::new());
+        let (mut files, mut for_linker, mut for_assembler) = (Vec::new(), Vec::new(), Vec::new());
         let mut rest = words(text);
         rest.reverse();
-        while let Some(word) = rest.pop() {
+        while let Some(mut word) = rest.pop() {
+            if word.starts_with(b"--std=") {
+                word.remove(0);
+            }
             let mut next = || {
                 let missing = || format!("\"{}\" lacks its argument", lossy(&word));
                 rest.pop().ok_or_else(missing)
@@ -153,36 +227,63 @@ impl Options {
                 b"-ansi" => self.take_standard(b"c90"),
                 b"-framework" => self.link_if_found([&value(b"")?[..], b".framework"].concat()),
                 b"-Xlinker" => for_linker.push(value(b"")?),
-                b"-mms-bitfields" => self.ms_bitfields = true,
+                b"-Xassembler" => for_assembler.push(value(b"")?),
+                b"-Xpreprocessor" => {}
+                b"-mno-red-zone" => self.features |= NO_RED_ZONE,
+                b"-mred-zone" => self.features &= !NO_RED_ZONE,
+                b"-mms-bitfields" => self.ms_bitfields = Some(true),
+                b"-mno-ms-bitfields" => self.ms_bitfields = Some(false),
                 b"-nostdinc" => self.no_system_headers = true,
-                b"-pthread" => self.define(b"_REENTRANT", b"1"),
-                b"-static" => self.prefers_archives = true,
+                b"-pthread" | b"-pthreads" => self.predefine_if(b"_REENTRANT", true),
+                b"-static" | b"-static-pie" => self.prefers_archives = true,
                 flag if !self.supports(flag) => return Err(unsupported(flag)),
                 [b'-', b'f', name @ ..] => self.take_feature(name),
                 [b'-', b'W', b'p', b',', list @ ..] => {
-                    let spaced = list.iter().map(|&c| if c == b',' { b' ' } else { c });
-                    files.extend(self.take_flags(&spaced.collect::<Vec<_>>())?);
+                    let mut list = list_of(list);
+                    // Here they name a file.
+                    for it in list
+                        .iter_mut()
+                        .filter(|it| matches!(&it[..], b"-MD" | b"-MMD"))
+                    {
+                        *it = b"-MF".to_vec();
+                    }
+                    rest.extend(list.into_iter().rev());
                 }
-                [b'-', b'W', b'l', b',', list @ ..] => {
-                    let spaced = list.iter().map(|&c| if c == b',' { b' ' } else { c });
-                    for_linker.extend(words(&spaced.collect::<Vec<_>>()));
-                }
+                [b'-', b'W', b'l', b',', list @ ..] => for_linker.extend(list_of(list)),
+                [b'-', b'W', b'a', b',', list @ ..] => for_assembler.extend(list_of(list)),
                 [b'-', b'm', flag @ ..] => self.take_flag_for_machine(flag),
-                [b'-', b'O' | b'W' | b'g', ..] | [b'-', b'b', b't', ..] => {}
+                [b'-', b'O', level @ ..] => {
+                    self.predefine_if(b"__OPTIMIZE__", level != b"0");
+                    self.predefine_if(b"__NO_INLINE__", level == b"0");
+                    self.predefine_if(b"__OPTIMIZE_SIZE__", matches!(level, b"s" | b"z"));
+                    if level == b"fast" {
+                        self.take_feature(b"fast-math");
+                    }
+                }
+                [b'-', b'W' | b'g', ..] | [b'-', b'b', b't', ..] => {}
                 [b'-', b'I', it @ ..] => self.include_dirs.push(value(it)?),
                 [b'-', b'F', it @ ..] => self.framework_dirs.push(value(it)?),
                 [b'-', b'L', it @ ..] => self.library_dirs.push(value(it)?),
-                [b'-', b'l', it @ ..] => self.link_if_found(value(it)?),
-                [b'-', b'U', it @ ..] => self.directive(&[b"undef ", &value(it)?]),
+                [b'-', b'l', it @ ..] => for_linker.push([b"-l", &value(it)?[..]].concat()),
+                [b'-', b'U', it @ ..] => {
+                    add_directive(&mut self.definitions, &[b"undef ", &value(it)?]);
+                }
                 [b'-', b'D', it @ ..] => {
                     let text = value(it)?;
-                    match bun_highway::index_of_char(&text, b'=') {
-                        Some(at) => self.define(&text[..at], &text[at + 1..]),
-                        None => self.define(&text, b"1"),
-                    }
+                    let [name, value] = split_at_equals(&text).unwrap_or([&text, b"1"]);
+                    self.define(name, value);
                 }
-                [b'-', b'M', b'F' | b'T' | b'Q', it @ ..] | [b'-', b'B' | b'o' | b'x', it @ ..] => {
+                [b'-', b'M', b'F' | b'T' | b'Q', it @ ..] | [b'-', b'B' | b'o', it @ ..] => {
                     drop(value(it)?);
+                }
+                [b'-', b'x', it @ ..] => {
+                    self.language = match &value(it)?[..] {
+                        b"none" => None,
+                        b"c" | b"c-header" | b"cpp-output" => Some(Language::C),
+                        b"assembler" => Some(Language::Assembly),
+                        b"assembler-with-cpp" => Some(Language::AssemblyWithMacros),
+                        other => return Err(unsupported(&[b"-x ", other].concat())),
+                    }
                 }
                 [b'-', _, ..] => {
                     if let Some(it) = behind(b"-std=") {
@@ -192,23 +293,30 @@ impl Options {
                     } else if let Some(it) = behind(b"-idirafter") {
                         self.last_include_dirs.push(value(it)?);
                     } else if let Some(it) = behind(b"-iquote") {
-                        self.include_dirs.push(value(it)?);
+                        self.quote_include_dirs.push(value(it)?);
                     } else if let Some(it) = behind(b"-iframework") {
                         self.framework_dirs.push(value(it)?);
                     } else if let Some(it) =
                         behind_any(&[b"-isysroot", b"--sysroot=", b"--sysroot"])
                     {
                         self.sysroot = Some(value(it)?);
-                    } else if let Some(it) = behind_any(&[b"-include", b"-imacros"]) {
-                        self.directive(&[b"include \"", &value(it)?, b"\""]);
-                    } else {
+                    } else if let Some(it) = behind(b"-include") {
+                        add_directive(&mut self.included, &[b"include \"", &value(it)?, b"\""]);
+                    } else if let Some(it) = behind(b"-imacros") {
+                        let parts: [&[u8]; 3] = [b"include \"", &value(it)?, b"\""];
+                        add_directive(&mut self.read_for_macros, &parts);
+                    } else if behind(b"--param=").is_none() {
                         return Err(format!("unknown flag \"{}\"", lossy(&word)).into());
                     }
                 }
-                _ => files.push(word),
+                _ => {
+                    self.languages.push((word.clone(), self.language));
+                    files.push(word);
+                }
             }
         }
-        self.take_flags_of_linker(&for_linker)?;
+        self.take_flags_of_assembler(&for_assembler)?;
+        files.extend(self.take_flags_of_linker(&for_linker)?);
         Ok(files)
     }
 
@@ -230,7 +338,40 @@ impl Options {
         }
     }
 
-    fn take_flags_of_linker(&mut self, words: &[Vec<u8>]) -> Result<(), Diagnostic> {
+    fn take_flags_of_assembler(&mut self, words: &[Vec<u8>]) -> Result<(), Diagnostic> {
+        for (i, word) in words.iter().enumerate() {
+            let next = words.get(i + 1).map_or(&b""[..], |it| it);
+            let name = word.strip_prefix(b"-").unwrap_or_default();
+            let name = name.strip_prefix(b"-").unwrap_or(name);
+            let line = match name {
+                b"32" | b"x32" => return Err(unsupported(word)),
+                b"msyntax=intel" | b"mintel-syntax" => b".intel_syntax".to_vec(),
+                [b'I', directory @ ..] => {
+                    let it = if directory.is_empty() {
+                        next
+                    } else {
+                        directory
+                    };
+                    self.include_dirs.push(it.to_vec());
+                    continue;
+                }
+                _ => {
+                    let Some(rest) = name.strip_prefix(b"defsym") else {
+                        continue;
+                    };
+                    let definition = split_at_equals(rest.strip_prefix(b"=").unwrap_or(next));
+                    let [name, value] = definition.ok_or_else(|| unsupported(word))?;
+                    [b".set ", name, b", ", value].concat()
+                }
+            };
+            self.ahead_of_assembly.push(line);
+        }
+        Ok(())
+    }
+
+    /// Returns the files among them.
+    fn take_flags_of_linker(&mut self, words: &[Vec<u8>]) -> Result<Vec<Vec<u8>>, Diagnostic> {
+        let (mut files, mut takes_archives, mut before) = (Vec::new(), false, &b""[..]);
         for (i, word) in words.iter().enumerate() {
             let next = words.get(i + 1).cloned().unwrap_or_default();
             let name = (word.strip_prefix(b"--")).or_else(|| word.strip_prefix(b"-"));
@@ -240,14 +381,29 @@ impl Options {
                 b"-undefined" => {}
                 _ if UNSUPPORTED_BY_LINKER.contains(&name) => return Err(unsupported(word)),
                 b"-framework" => self.link_if_found([&next[..], b".framework"].concat()),
-                b"-l" => self.link_if_found(next),
+                b"-Bstatic" | b"-dn" | b"-non_shared" | b"-static" => takes_archives = true,
+                b"-Bdynamic" | b"-dy" | b"-call_shared" => takes_archives = false,
                 b"-L" => self.library_dirs.push(next),
-                [b'-', b'l', name @ ..] => self.link_if_found(name.to_vec()),
+                [b'-', b'l', name @ ..] => {
+                    let name = if name.is_empty() { &next } else { name };
+                    let is_plain = !name.starts_with(b":") && !is_part_of_c_library(name);
+                    self.link_if_found(match takes_archives && is_plain {
+                        true => [b":lib", name, b".a"].concat(),
+                        false => name.to_vec(),
+                    });
+                }
                 [b'-', b'L', directory @ ..] => self.library_dirs.push(directory.to_vec()),
+                [b'-', ..] => {}
+                [.., b'.', b'a' | b'o'] | [.., b'.', b's', b'o']
+                    if !matches!(before, b"-h" | b"-o" | b"-soname" | b"--out-implib") =>
+                {
+                    files.push(word.clone());
+                }
                 _ => {}
             }
+            before = word;
         }
-        Ok(())
+        Ok(files)
     }
 
     fn be_strict(&mut self, reasons: u8, is_on: bool) {
@@ -268,13 +424,52 @@ impl Options {
             b"common" => self.common = is_on,
             name @ (b"freestanding" | b"hosted") => {
                 self.no_builtin = is_on == (name == b"freestanding");
-                self.define(b"__STDC_HOSTED__", [b"1", b"0"][self.no_builtin as usize]);
+                self.predefine(
+                    b"__STDC_HOSTED__",
+                    Some([b"1", b"0"][self.no_builtin as usize]),
+                );
             }
             b"gnu89-inline" => self.gnu89_inline = is_on,
+            b"inline" if !is_on => self.predefine_if(b"__NO_INLINE__", true),
+            b"omit-frame-pointer" => {
+                self.features &= !FRAME_POINTER;
+                self.features |= !is_on as Features * FRAME_POINTER;
+            }
+            b"excess-precision=16" => self.rounds_halves = true,
+            b"excess-precision=fast" | b"excess-precision=standard" => self.rounds_halves = false,
+            b"fast-math" => {
+                self.predefine_if(b"__FAST_MATH__", is_on);
+                let others: [&[u8]; 2] = match is_on {
+                    true => [b"finite-math-only", b"no-math-errno"],
+                    false => [b"no-finite-math-only", b"math-errno"],
+                };
+                others.into_iter().for_each(|it| self.take_feature(it));
+            }
+            b"finite-math-only" => {
+                self.predefine(b"__FINITE_MATH_ONLY__", Some([b"0", b"1"][is_on as usize]));
+            }
+            _ if let Some(it) = name.strip_prefix(b"align-functions=") => {
+                let digits = it.iter().take_while(|it| it.is_ascii_digit()).take(5);
+                let bytes = digits.fold(0u32, |all, it| all * 10 + (it - b'0') as u32);
+                self.alignment_of_functions = bytes.next_power_of_two();
+            }
+            _ if let Some(it) = (name.strip_prefix(b"macro-prefix-map="))
+                .or_else(|| name.strip_prefix(b"file-prefix-map=")) =>
+            {
+                let pair = split_at_equals(it).map(|it| it.map(<[u8]>::to_vec));
+                self.prefixes_of_files.extend(pair);
+            }
             name @ (b"wrapv" | b"strict-overflow") => {
                 self.features &= !WRAPS;
                 self.features |= (is_on == (name == b"wrapv")) as Features * WRAPS;
             }
+            b"trapv" if is_on => self.features = self.features & !WRAPS | TRAPS,
+            b"trapv" => self.features &= !TRAPS,
+            b"trivial-auto-var-init=zero" | b"trivial-auto-var-init=pattern" => {
+                self.clears_variables = true;
+            }
+            b"trivial-auto-var-init=uninitialized" => self.clears_variables = false,
+            b"finite-loops" => self.finite_loops = Some(is_on),
             b"optimize-sibling-calls" => {
                 self.features = self.features & !KEEPS_FRAME | (!is_on as Features * KEEPS_FRAME);
             }
@@ -288,26 +483,19 @@ impl Options {
             b"fp-model=strict" => self.be_strict(3, true),
             b"math-errno" => {
                 self.no_math_errno = !is_on;
-                match is_on {
-                    true => self.directive(&[b"undef __NO_MATH_ERRNO__"]),
-                    false => self.define(b"__NO_MATH_ERRNO__", b"1"),
-                }
+                self.predefine_if(b"__NO_MATH_ERRNO__", !is_on);
             }
             b"ms-extensions" => self.ms_extensions = is_on,
+            b"pack-struct" if self.target.is_linux() => self.packs_members = is_on,
             b"pack-struct" => self.pack = is_on as u8,
             b"pack-struct=1" | b"pack-struct=2" | b"pack-struct=4" | b"pack-struct=8" => {
                 self.pack = name[name.len() - 1] - b'0';
             }
-            b"short-enums" => self.short_enums = is_on,
-            b"short-wchar" if is_on => {
-                self.short_wchar = true;
-                self.define(b"__SIZEOF_WCHAR_T__", b"2");
-                self.define(b"__WCHAR_MAX__", b"65535");
-                self.define(b"__WCHAR_MIN__", b"0");
-                self.define(b"__WCHAR_TYPE__", b"unsigned short");
-                self.define(b"__WCHAR_UNSIGNED__", b"1");
-                self.define(b"__WCHAR_WIDTH__", b"16");
+            b"pack-struct=16" => self.pack = 16,
+            b"short-enums" => {
+                self.features = self.features & !SHORT_ENUMS | (is_on as Features * SHORT_ENUMS);
             }
+            b"short-wchar" => self.short_wchar = is_on,
             b"signed-char" => self.make_char_unsigned(!is_on),
             b"unsigned-char" => self.make_char_unsigned(is_on),
             _ => {}
@@ -316,10 +504,7 @@ impl Options {
 
     fn make_char_unsigned(&mut self, is_unsigned: bool) {
         self.char_is_unsigned = Some(is_unsigned);
-        match is_unsigned {
-            true => self.define(b"__CHAR_UNSIGNED__", b"1"),
-            false => self.directive(&[b"undef __CHAR_UNSIGNED__"]),
-        }
+        self.predefine_if(b"__CHAR_UNSIGNED__", is_unsigned);
     }
 
     pub(crate) fn char_is_unsigned(&self) -> bool {
@@ -327,8 +512,33 @@ impl Options {
         self.char_is_unsigned.unwrap_or(as_usual)
     }
 
+    /// Even if the condition is no constant.
+    pub(crate) fn loops_may_not_end(&self) -> bool {
+        !self.finite_loops.unwrap_or(!self.is_older_than_c11)
+    }
+
     pub(crate) fn trusts_name(&self, name: &[u8]) -> bool {
-        !self.no_builtin && !self.not_built_in.iter().any(|it| it == name)
+        !self.no_builtin
+            && !self.not_built_in.iter().any(|it| it == name)
+            && !(self.is_strict && self.leaves_to_program(name))
+    }
+
+    fn leaves_to_program(&self, name: &[u8]) -> bool {
+        let twin = match name {
+            [twin @ .., b'f' | b'l'] => twin,
+            _ => name,
+        };
+        let is_among = |names: &str| {
+            let has = |it: &[u8]| bun_highway::memmem(names.as_bytes(), &[b" ", it, b" "].concat());
+            has(name).or_else(|| has(twin)).is_some()
+        };
+        is_among(NOT_IN_ANY_STANDARD)
+            || (self.is_c90 && is_among(SINCE_C99))
+            || (!self.is_c23 && is_among(SINCE_C23))
+    }
+
+    pub(crate) fn has_inline_of_gnu89(&self) -> bool {
+        self.gnu89_inline || (self.is_c90 && !self.target.follows_microsoft())
     }
 
     /// And whether each is left to the program.
@@ -350,7 +560,7 @@ impl Options {
     fn take_standard(&mut self, name: &[u8]) {
         let prefixes: [&[u8]; 3] = [b"gnu", b"c", b"iso9899:"];
         let year = prefixes.iter().find_map(|it| name.strip_prefix(*it));
-        let version: &[u8] = match year.unwrap_or_default() {
+        let version: &'static [u8] = match year.unwrap_or_default() {
             b"89" | b"90" | b"1990" => b"",
             b"199409" => b"199409L",
             b"99" | b"9x" | b"1999" | b"199x" => b"199901L",
@@ -360,13 +570,14 @@ impl Options {
             _ => return,
         };
         self.is_c23 = version == b"202311L";
+        self.is_older_than_c23 = !self.is_c23;
         self.is_c90 = matches!(version, b"" | b"199409L");
-        self.gnu89_inline |= self.is_c90 && !self.target.follows_microsoft();
+        self.is_older_than_c11 = self.is_c90 || version == b"199901L";
         self.is_strict = !name.starts_with(b"gnu");
         self.lacks_asm = self.is_strict;
-        if version.is_empty() {
-            return self.directive(&[b"undef __STDC_VERSION__"]);
-        }
-        self.define(b"__STDC_VERSION__", version);
+        self.predefine(
+            b"__STDC_VERSION__",
+            (!version.is_empty()).then_some(version),
+        );
     }
 }

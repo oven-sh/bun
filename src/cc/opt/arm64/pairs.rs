@@ -66,7 +66,9 @@ struct Touch {
 
 impl Touch {
     fn of(e: &Emitter<'_>, d: &MInst) -> Touch {
-        let (all, access) = (e.code.operands_of(d), e.access_of(d));
+        // Others use that register without telling.
+        let access = e.access_of(d).filter(|it| it.register != super::X16);
+        let all = e.code.operands_of(d);
         let read = all.iter().filter(|it| it.how & USE != 0 && it.r < IN_SLOT);
         let is_plain = match d.op {
             LABEL | COPIES | NUMBER | WORD | CHANGE | TESTED | READ | WRITE | ADDRESS | PAGE

@@ -307,6 +307,7 @@ impl Plan<'_> {
             if !it.is_written_for_sure && self.may_be_watched(f, it.store) {
                 return no();
             }
+            f.keep_apart(it.address);
             self.accesses.push(Access {
                 v: it.store,
                 at: Affine {
@@ -326,6 +327,10 @@ impl Plan<'_> {
         Some(())
     }
     fn access(&mut self, f: &mut Func, v: V, holds: V) -> Option<()> {
+        const MOST_ACCESSES: usize = 192;
+        if self.accesses.len() + self.kept.len() >= MOST_ACCESSES {
+            return no();
+        }
         let d = *f.at(v);
         let address = self.flat.value(f, d.a);
         if !self.varies(f, address) && self.keep(f, v, address, holds)? {

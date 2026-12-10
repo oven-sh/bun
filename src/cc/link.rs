@@ -33,6 +33,14 @@ pub(crate) const G_POINTED_TO: u16 = 8192;
 pub(crate) const G_CONSIDERED: u16 = 16384;
 pub(crate) const G_HOLDS_ADDRESSES: u16 = 32768;
 
+#[derive(Copy, Clone, Default, PartialEq, Eq)]
+pub(crate) enum Called {
+    #[default]
+    AsUsual,
+    /// Which a caller need not know.
+    KeepingMore,
+    Differently,
+}
 #[derive(Copy, Clone)]
 pub(crate) struct GSym {
     name: u32,
@@ -43,7 +51,12 @@ pub(crate) struct GSym {
     pub(crate) has_neighbours: bool,
     /// In place of an address, which an object file has given it. It is treated as an import that needs no host.
     pub(crate) is_number: bool,
+    /// It has been defined without a value, and no code counts on its place.
+    pub(crate) may_move: bool,
+    pub(crate) returns_twice: bool,
+    pub(crate) called: Called,
     pub(crate) size: u32,
+    pub(crate) declared_size: u32,
     pub(crate) align: u32,
     pub(crate) slot: u32, // holds the address
     pub(crate) stub: u32, // jumps through the slot
@@ -499,15 +512,17 @@ impl Link {
     pub(crate) fn write_addresses_of_labels(&mut self, place_of: impl Fn(u32) -> u32) {
         for i in 0..self.labels.n() {
             let [at, label, other] = self.labels[i];
-            if other == 0 {
-                let address = self.base + place_of(label) as u64;
-                self.write(at, &address.to_le_bytes());
+            let (value, size) = if other == 0 {
                 self.absolute.push(at);
+                (self.base + place_of(label) as u64, 8)
             } else {
                 let distance = place_of(label).wrapping_sub(place_of(other & 0xff_ffff));
-                let bytes = (distance as i32 as i64).to_le_bytes();
-                self.write(at, &bytes[..(other >> 24) as usize]);
-            }
+                (distance as i32 as u64, (other >> 24) as usize)
+            };
+            let mut addend = [0; 8];
+            self.read(at, &mut addend[..size]);
+            let sum = value.wrapping_add(u64::from_le_bytes(addend));
+            self.write(at, &sum.to_le_bytes()[..size]);
         }
         self.labels.clear();
     }
@@ -678,6 +693,10 @@ impl Link {
             fl: G_LOCAL | if is_fn { G_FUNC } else { 0 },
             has_neighbours: false,
             is_number: false,
+            may_move: false,
+            returns_twice: false,
+            declared_size: 0,
+            called: Called::AsUsual,
             size: 0,
             align: 0,
             slot: 0,
@@ -967,6 +986,10 @@ impl Link {
         s.body = body;
         s.fl = s.fl & !G_WEAK | G_FUNC;
     }
+    pub(crate) fn is_there(&self, g: u32, offset: u64, bytes: u64) -> bool {
+        let s = &self.syms[g];
+        offset.saturating_add(bytes) <= s.size.max(s.declared_size) as u64 && s.fl & G_WEAK == 0
+    }
     pub(crate) fn may_be_null(&self, g: u32) -> bool {
         self.syms[g].fl & G_WEAK != 0
     }
@@ -1044,6 +1067,7 @@ impl Link {
         let s = self.syms[g];
         let known = s.addr != 0
             && s.fl & G_IMPORT == 0
+            && !s.may_move
             && match self.runs_here() {
                 true => s.fl & G_FUNC == 0 && area_of((s.addr - self.base) as u32) != ASIDE,
                 false => self.place_beside(g, addend).is_some(),
@@ -1109,6 +1133,11 @@ impl Link {
             *self.place_of_note(note) = UNUSED;
         }
     }
+    pub(crate) fn forget_value_of(&mut self, g: u32) {
+        let (at, size) = ((self.syms[g].addr - self.base) as u32, self.syms[g].size);
+        let mut notes = Notes::new(at..at + size, Noted::default());
+        self.clear(at, size as usize, &mut notes);
+    }
     fn ask_host_for(&self, g: u32) -> u64 {
         // What another platform has shows when the program is loaded.
         match self.target == Target::HOST {
@@ -1169,9 +1198,19 @@ impl Link {
             let (name, missing) = (lossy(self.name(g)), &self.missing_libraries);
             self.fail(format!("undefined symbol \"{name}\"{missing}"));
         }
+        if self.syms[g].called == Called::Differently {
+            self.refuse_convention_of(g);
+        }
         self.syms[g].fl |= G_IMPORT;
         self.syms[g].addr = a;
         a
+    }
+    /// It makes no difference among functions that are compiled here.
+    pub(crate) fn refuse_convention_of(&mut self, g: u32) {
+        let name = lossy(self.name(g));
+        self.fail(format!(
+            "unsupported: the calling convention of \"{name}\", which other code counts on"
+        ));
     }
     /// To find out may add code, which has to wait for the end of the function that is being generated.
     pub(crate) fn has_address_to_come(&self, g: u32) -> bool {
@@ -1367,6 +1406,9 @@ impl Tu {
         let state = &mut self.g.bodies[self.g.link.syms[g].body].state;
         if *state & B_WAITS != 0 {
             *state &= !B_WAITS;
+            if self.g.lazy && self.has_address_of_what_is_missing() {
+                self.compile_what_has_asm_from_macros()?;
+            }
             self.optimize_ahead_of_first_call(g)?;
             self.compile_if_skipped(g)?;
         }
@@ -1376,6 +1418,9 @@ impl Tu {
     pub(crate) fn settle(&mut self, g: u32) -> Res<u64> {
         let to = self.g.link.aliased(g);
         self.compile_for_call(to)?;
+        if self.g.lazy && self.g.link.is_missing(to) {
+            self.compile_what_has_asm_from_macros()?;
+        }
         let l = &mut self.g.link;
         if l.syms[to].addr == 0 {
             l.import(to);
@@ -1422,7 +1467,11 @@ impl Tu {
             if s.body == 0 || s.fl & G_DEFINED != 0 || !is_read.insert(s.body) {
                 continue;
             }
-            let can_be_left = self.check_body(s.body)? & FN_NO_TIER == 0;
+            let flags = self.check_body(s.body)?;
+            let can_be_left = flags & FN_NO_TIER == 0;
+            if can_be_left && self.lacks_constants(flags) {
+                left.push(s.body);
+            }
             all.push(g);
             let l = &mut self.g.link;
             for it in self.ir.symbols_named().filter(|&it| it != 0) {

@@ -3,7 +3,7 @@ use super::select::{bits_of_vector, opcode_of_load};
 use super::*;
 use crate::abi::pieces_to_copy;
 use crate::asm::{Bound, Encoder, Manner};
-use crate::features::{AVX, AVX2, BMI2, GFNI, SHA};
+use crate::features::{AVX, AVX2, BMI2, GFNI, NO_RED_ZONE, SHA};
 use crate::ir::*;
 use crate::opt::alloc::Allocation;
 use crate::opt::frame::Variables;
@@ -674,7 +674,9 @@ impl Emitter<'_> {
         let bits = c as u64 & (u64::MAX >> (64 - 8 * MT_SIZE[of as usize]));
         let byte = bits.trailing_zeros() / 8;
         match it {
-            _ if bits >> (byte * 8) > 255 => {
+            _ if bits >> (byte * 8) > 255
+                || matches!(it, Rm::Memory(.., offset) if offset > i32::MAX - 8) =>
+            {
                 self.rm_number(
                     sized(0xf7, of),
                     0,
@@ -1570,7 +1572,12 @@ fn clear_upper_halves(f: &Func, code: &mut Code) {
             }
             are_used = !are_never_used && behind(code, &d, are_used);
         }
-        if are_used && code.insts[end - 1].op == JUMP && !has_vex(code, it.succs[0]) {
+        if are_used
+            && code.insts[end - 1].op == JUMP
+            && !has_vex(code, it.succs[0])
+            && has_vex(code, b)
+            && f.flags & (FN_256 | FN_512) == 0
+        {
             let start = code.insts.len() as u32;
             code.insts.extend_from_within(first..end - 1);
             code.insts
@@ -1764,7 +1771,11 @@ fn frame_of(f: &Func, code: &Code, allocation: &Allocation, variables: &Variable
     };
     it.pushed
         .extend([15, 14, 13, 12, RSI, RDI, RBX].into_iter().filter(is_saved));
-    let unit = if it.moves_stack_pointer { 64 } else { 16 };
+    // What is aligned takes a multiple of its alignment.
+    let unit = match it.moves_stack_pointer {
+        true => (code.bytes_of_arguments.clamp(64, 1 << 16)).next_power_of_two(),
+        false => 16,
+    };
     it.arguments = code.bytes_of_arguments.next_multiple_of(unit) as i32;
     it.end_of_slots = it.arguments + allocation.bytes_of_slots as i32;
     it.start_of_saves = it.end_of_slots + variables.bytes as i32;
@@ -1777,7 +1788,12 @@ fn frame_of(f: &Func, code: &Code, allocation: &Allocation, variables: &Variable
     } else {
         it.bytes + it.pushed.len() as i32 * 8 - 8
     };
-    if !code.calls && !it.moves_stack_pointer && !is_windows && !code.has_assembly {
+    if !code.calls
+        && !it.moves_stack_pointer
+        && !is_windows
+        && !code.has_assembly
+        && f.features & NO_RED_ZONE == 0
+    {
         it.bytes_below = it.bytes.min(128);
     }
     it
@@ -1822,7 +1838,8 @@ pub(in crate::opt) fn emit(
         popped: [NONE; 2],
         is_supported: true,
     };
-    let occupied = (f.go_between != NONE).then(|| find_what_is_occupied(code, &layout.order));
+    let occupied = (code.registers.iter().any(|it| it.ty == F80))
+        .then(|| find_what_is_occupied(code, &layout.order));
     let (mut placed, mut flags_left) = (
         Vec::new(),
         vec![(Flags::Unknown, [None; 2]); code.blocks.len()],

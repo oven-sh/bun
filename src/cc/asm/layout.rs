@@ -511,7 +511,16 @@ impl Assembler {
         }
         for section in 0..self.sections.len() {
             self.current = section as u32;
+            let are_in_the_way = self.within == Within::Function
+                && section == 0
+                && !self.section().literals.is_empty();
+            if are_in_the_way {
+                self.read(b"b 987654321f\n", &mut |_| None)?;
+            }
             self.place_literals()?;
+            if are_in_the_way {
+                self.read(b".balign 4\n987654321:\n", &mut |_| None)?;
+            }
         }
         let order = self.order();
         self.lay_out(&order)?;

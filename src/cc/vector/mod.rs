@@ -227,23 +227,25 @@ impl Tu {
             return self.err("bad size of a vector");
         }
         let size = (len as u64).next_power_of_two() as u32 * b.size as u32;
+        let (target, asked_for) = (self.g.options.target, self.features_asked_for());
+        let is_sole_float = len == 1 && !self.is_int(base);
         let mt = match size {
+            _ if is_sole_float && target.arch == Arch::X64 && target.is_linux() => AGG,
             ..=4 => UNSIGNED[size.ilog2() as usize],
             _ if b.mt >= F80 => AGG,
             _ if size <= self.widest_register() || (needs_avx && size <= 64) => in_register(size),
             _ => AGG,
         };
+        let fl = (mt == V256 && !needs_avx && asked_for & AVX == 0) as u8 * TF_LACKS_AVX;
         let is_predefined = self.p < self.g.files[0].start as usize;
         self.g.may_need_constants |= !is_predefined;
         let is_same = |it: &&Ty| {
             let t = self.t(**it);
-            t.base == base && t.len == len && t.mt == mt
+            t.base == base && t.len == len && t.mt == mt && t.fl == fl
         };
         if let Some(&known) = self.vectors.types.iter().find(is_same) {
             return Ok(known);
         }
-        let target = self.g.options.target;
-        let asked_for = self.features_asked_for();
         let most = match (target.arch, target.system) {
             (Arch::Arm64, _) => 16,
             (_, System::MacOs) => {
@@ -252,7 +254,7 @@ impl Tu {
             _ => u32::MAX,
         };
         let ty = self.new_type(KVECTOR, mt, size as i64, size.min(most), base);
-        self.tm(ty).len = len;
+        (self.tm(ty).len, self.tm(ty).fl) = (len, fl);
         self.g.has_wide_vectors |= size > 16 && target.arch == Arch::X64;
         self.vectors.types.push(ty);
         Ok(ty)

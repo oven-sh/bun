@@ -6,6 +6,7 @@ use crate::target::System;
 use crate::types::*;
 use crate::util::align_up;
 use crate::{Res, Tu};
+use std::collections::BTreeMap;
 
 // How an aggregate is passed. Up to 16 bytes: two bits for each eightbyte.
 const CL_NONE: u8 = 0;
@@ -56,6 +57,13 @@ pub(crate) fn pieces_to_copy(bytes: core::ops::Range<u32>) -> impl Iterator<Item
         at += 1 << log;
         Some(((at - (1 << log)) as i32, [U8, U16, I32, I64][log as usize]))
     })
+}
+
+type Classes = [u8; 8];
+struct Known {
+    /// By the number of the type and the offset.
+    classes: BTreeMap<(u32, u32), Classes>,
+    steps: Steps,
 }
 
 fn merge(a: u8, b: u8) -> u8 {
@@ -195,12 +203,7 @@ impl Places {
     }
     fn on_stack(&mut self, mt: u8) -> u32 {
         let size = MT_SIZE[mt as usize].max(if self.packs { 1 } else { 8 }) as u32;
-        let align = if self.takes_vectors_for_integers() {
-            8
-        } else {
-            size
-        };
-        A_STACK | self.room(size, align) | if size < 4 { size * A_BYTE } else { 0 }
+        A_STACK | self.room(size, size) | if size < 4 { size * A_BYTE } else { 0 }
     }
     fn room(&mut self, size: u32, align: u32) -> u32 {
         let at = align_up(self.stack as u64, align as u64) as u32;
@@ -242,60 +245,124 @@ impl Tu {
         self.convention = own;
         result
     }
+    /// Whatever `typedef` has made of it.
+    fn canonical_alignment(&self, mut ty: Ty) -> u32 {
+        while self.kind(ty) == KARRAY {
+            ty = self.t(ty).base;
+        }
+        self.types[self.t(ty).origin].align
+    }
     /// The classes of the eightbytes.
-    fn classes_of(&self, ty: Ty, off: u32, steps: &mut Steps) -> [u8; 8] {
-        let t = self.t(ty);
-        let align = if t.mt < AGG { t.size as u32 } else { t.align };
-        if !steps.take() || !off.is_multiple_of(align) {
+    fn classes_of(&self, ty: Ty, off: u32, known: &mut Known) -> Classes {
+        let (t, follows_gcc) = (self.t(ty), self.g.options.target.is_linux());
+        let (mut all, first) = ([CL_NONE; 8], (off / 8) as usize);
+        let is_aggregate = matches!(t.kind, KSTRUCT | KUNION | KARRAY);
+        if !(is_aggregate && follows_gcc || off.is_multiple_of(self.canonical_alignment(ty)))
+            || (t.fl & TF_ATOMIC != 0 && !follows_gcc)
+        {
             return [CL_MEM; 8];
         }
-        let (mut all, first) = ([CL_NONE; 8], (off / 8) as usize);
-        let mut add = |of: [u8; 8]| all = core::array::from_fn(|i| merge(all[i], of[i]));
         match t.kind {
-            KARRAY if t.size <= 0 => {}
-            KSTRUCT | KUNION => {
-                for m in self.members.slice(t.first, t.first + t.n) {
-                    if !m.is_bf {
-                        add(self.classes_of(m.ty, off + m.off, steps));
-                    } else if m.name != 0 {
-                        let bit = (off + m.off) * 8 + m.bfo as u32;
-                        let range = bit / 64..(bit + m.bfw as u32).div_ceil(64);
-                        add(core::array::from_fn(|i| {
-                            range.contains(&(i as u32)) as u8 * CL_INT
-                        }));
-                    }
-                }
-            }
-            KARRAY | KCOMPLEX => {
-                for at in (off..off + t.size as u32).step_by(self.t(t.base).size as usize) {
-                    add(self.classes_of(t.base, at, steps));
-                }
+            KSTRUCT | KUNION | KARRAY => return self.classes_of_aggregate(ty, off, known),
+            KCOMPLEX if t.size > 16 => return [CL_MEM; 8],
+            KCOMPLEX => {
+                let (real, size) = (self.classes_of(t.base, off, known), t.size as u32);
+                let spills = follows_gcc && real[first] == CL_SSE && !off.is_multiple_of(8);
+                let end = ((off + size).div_ceil(8) as usize).max(first + 1 + spills as usize);
+                all[first..end.min(8)].fill(real[first]);
             }
             KLDOUBLE => [all[first], all[first + 1]] = [CL_X87, CL_X87_UP],
             KI128 | KU128 => [all[first], all[first + 1]] = [CL_INT; 2],
             KSOFT if t.mt == V128 => [all[first], all[first + 1]] = [CL_SSE, CL_SSE_UP],
             KFLOAT | KDOUBLE | KSOFT => all[first] = CL_SSE,
-            KVECTOR if t.mt == AGG || self.is_sole_double(ty) => return [CL_MEM; 8],
+            KVECTOR if t.mt == AGG || self.is_value_on_stack(ty) => return [CL_MEM; 8],
             KVECTOR if self.type_in_calls(ty) >= F32 => {
                 all[first..first + (t.size as usize).div_ceil(8)].fill(CL_SSE_UP);
                 all[first] = CL_SSE;
             }
             _ => all[first] = CL_INT,
         }
-        let is_vector = || {
-            let eightbytes = &all[first..first + (t.size as usize).div_ceil(8)];
+        all
+    }
+    fn classes_of_aggregate(&self, ty: Ty, off: u32, known: &mut Known) -> Classes {
+        if let Some(&all) = known.classes.get(&(ty >> 2, off)) {
+            return all;
+        } else if !known.steps.take() {
+            return [CL_MEM; 8];
+        }
+        let (t, follows_gcc) = (self.t(ty), self.g.options.target.is_linux());
+        let eightbytes_of =
+            |size: i64| (off / 8) as usize..(off as usize + size as usize).div_ceil(8);
+        let (mut all, own) = ([CL_NONE; 8], eightbytes_of(t.size.max(0)));
+        let mut add = |of: Classes| all = core::array::from_fn(|i| merge(all[i], of[i]));
+        if t.size < 0 || (own.is_empty() && follows_gcc) {
+            return all;
+        } else if t.kind == KARRAY && follows_gcc {
+            let (one, taken) = (self.classes_of(t.base, off, known), self.t(t.base));
+            let spills = taken.kind == KCOMPLEX && !off.is_multiple_of(8);
+            let count = eightbytes_of(taken.size).len().max(1 + spills as usize);
+            add(core::array::from_fn(|i| match own.contains(&i) {
+                _ if one[0] == CL_MEM => CL_MEM,
+                true => one[own.start + (i - own.start) % count],
+                false => CL_NONE,
+            }));
+        } else if t.kind == KARRAY {
+            let size = self.t(t.base).size as u32;
+            if !off.is_multiple_of(self.t(t.base).align) {
+                add([CL_MEM; 8]);
+            }
+            for i in 0..t.len as u32 * (size != 0) as u32 {
+                add(self.classes_of(t.base, off + i * size, known));
+            }
+        } else if t.fl & TF_FLEXIBLE != 0 && !follows_gcc {
+            add([CL_MEM; 8]);
+        } else {
+            for m in self.members.slice(t.first, t.first + t.n) {
+                if !m.is_bf {
+                    add(self.classes_of(m.ty, off + m.off, known));
+                } else if t.kind == KUNION && follows_gcc {
+                    add(self.classes_of_bits_in_union(m, off));
+                } else if m.bfw != 0 && (m.name != 0 || follows_gcc) {
+                    let bit = (off + m.off) * 8 + m.bfo as u32;
+                    let range = bit / 64..(bit + m.bfw as u32).div_ceil(64);
+                    add(core::array::from_fn(|i| {
+                        range.contains(&(i as u32)) as u8 * CL_INT
+                    }));
+                }
+            }
+        }
+        if !all.contains(&CL_MEM) {
+            all[own.end..].fill(CL_NONE);
+        }
+        for i in own.start + 1..own.end {
+            all[i] = match [all[i - 1], all[i]] {
+                [CL_SSE | CL_SSE_UP, CL_SSE_UP] => CL_SSE_UP,
+                [CL_X87, CL_X87_UP] => CL_X87_UP,
+                [_, CL_X87_UP] if follows_gcc => CL_MEM,
+                [_, CL_SSE_UP] => CL_SSE,
+                [_, it] => it,
+            };
+        }
+        let is_vector = |eightbytes: &[u8]| {
             eightbytes[0] == CL_SSE && eightbytes[1..].iter().all(|&it| it == CL_SSE_UP)
         };
-        if all[1] == CL_MEM
-            || (all[1] == CL_X87_UP && all[0] != CL_X87)
-            || (t.size > 16 && !is_vector())
-        {
-            all[0] = CL_MEM;
+        if all.contains(&CL_MEM) || (own.len() > 2 && !is_vector(&all[own])) {
+            all = [CL_MEM; 8];
         }
-        if all[1] == CL_SSE_UP && all[0] != CL_SSE {
-            all[1] = CL_SSE;
-        }
+        known.classes.insert((ty >> 2, off), all);
         all
+    }
+    /// GCC takes it for an integer of the smallest size that holds it.
+    fn classes_of_bits_in_union(&self, m: &Member, off: u32) -> Classes {
+        let size = match m.bfw {
+            0 => self.t(m.ty).size as u32,
+            width => (width as u32).div_ceil(8).next_power_of_two(),
+        };
+        let range = off / 8..(off + size).div_ceil(8);
+        match off.is_multiple_of(size) {
+            true => core::array::from_fn(|i| range.contains(&(i as u32)) as u8 * CL_INT),
+            false => [CL_MEM; 8],
+        }
     }
     /// Has nothing but padding.
     fn is_empty(&self, ty: Ty, steps: &mut Steps) -> bool {
@@ -314,6 +381,7 @@ impl Tu {
         let (mut mt, mut count) = (VOID, 0);
         match t.kind {
             _ if !steps.take() => return None,
+            _ if t.fl & TF_ATOMIC != 0 && self.convention != Aapcs => return None,
             KFLOAT..=KLDOUBLE | KSOFT => return Some((t.mt, 1)),
             KVECTOR if matches!(t.mt, F64 | V128) => return Some((t.mt | IS_VECTOR, 1)),
             KCOMPLEX => (mt, count) = (self.floats_in(t.base, steps)?.0, 2),
@@ -324,11 +392,16 @@ impl Tu {
             KSTRUCT | KUNION => {
                 for m in self.members.slice(t.first, t.first + t.n) {
                     let has_length = self.kind(m.ty) != KARRAY || self.t(m.ty).len > 0;
-                    if (m.is_bf && m.bfw == 0) || (has_length && self.is_empty(m.ty, steps)) {
+                    if match self.convention {
+                        Aapcs => m.is_bf && m.bfw == 0 && t.kind == KSTRUCT,
+                        _ => (m.is_bf && m.bfw == 0) || (has_length && self.is_empty(m.ty, steps)),
+                    } {
                         continue;
                     }
                     let (of, n) = self.floats_in(m.ty, steps)?;
-                    if mt != VOID && of != mt {
+                    if n == 0 {
+                        continue;
+                    } else if mt != VOID && of != mt {
                         return None;
                     }
                     mt = of;
@@ -363,7 +436,8 @@ impl Tu {
                 Some((mt, count @ 1..)) => {
                     ABI_FLOATS | ((mt & !IS_VECTOR) - F32) << 2 | (count as u8 - 1)
                 }
-                _ if t.size == 0 || self.is_empty(ty, &mut Steps::new()) => CL_NONE,
+                _ if t.size == 0 => CL_NONE,
+                _ if self.convention != Aapcs && self.is_empty(ty, &mut Steps::new()) => CL_NONE,
                 _ if t.size > 16 => ABI_MEM,
                 _ if t.size > 8 => CL_INT | CL_INT << 2,
                 _ => CL_INT,
@@ -371,8 +445,13 @@ impl Tu {
         } else if t.size > 16 && t.size != 32 && t.size != 64 {
             ABI_MEM
         } else {
-            match self.classes_of(ty, 0, &mut Steps::new()) {
+            let mut known = Known {
+                classes: BTreeMap::new(),
+                steps: Steps::new(),
+            };
+            match self.classes_of(self.without_atomic(ty), 0, &mut known) {
                 [CL_X87, CL_X87_UP, ..] => ABI_X87,
+                [low @ ..=CL_SSE, CL_X87_UP, ..] => low | CL_SSE << 2,
                 [CL_SSE, CL_SSE_UP, ..] => ABI_FLOATS | (V128 + (t.size / 32) as u8 - F32) << 2,
                 [low @ ..=CL_SSE, high, ..] => low | high << 2,
                 _ => ABI_MEM,
@@ -432,16 +511,26 @@ impl Tu {
             false => self.type_in_calls(ty),
         }
     }
-    fn is_sole_double(&self, vector: Ty) -> bool {
+    fn is_value_on_stack(&self, vector: Ty) -> bool {
         let t = self.t(vector);
-        self.convention == SystemV && t.mt == F64 && self.kind(t.base) == KDOUBLE
+        self.convention == SystemV
+            && ((t.mt == F64 && self.kind(t.base) == KDOUBLE) || t.fl & TF_LACKS_AVX != 0)
+    }
+    /// Through an address that the caller passes.
+    pub(crate) fn may_come_back_in_memory(&self, ty: Ty) -> bool {
+        let t = self.t(ty);
+        t.mt == AGG || (t.kind == KVECTOR && t.fl & TF_LACKS_AVX != 0)
     }
     /// For a vector or a number of 16 bits, which is passed as a value of type `mt`.
     #[cold]
     pub(crate) fn place_of_rare_argument(&self, ty: Ty, mt: u8, places: &mut Places) -> u32 {
         match self.kind(ty) {
             KSOFT if mt == U16 => places.on_stack(mt),
-            KVECTOR if self.is_sole_double(ty) => places.on_stack(mt),
+            KVECTOR if self.is_value_on_stack(ty) => places.on_stack(mt),
+            KVECTOR if self.convention == Aapcs && mt <= I32 && !self.is_int(self.t(ty).base) => {
+                places.gpr = places.gprs;
+                places.on_stack(mt)
+            }
             _ => places.scalar(mt),
         }
     }
@@ -453,19 +542,34 @@ impl Tu {
                 || self.is_quad(ty)
                 || (t.kind == KVECTOR && t.mt > I64 && t.size > self.t(t.base).size))
     }
+    /// A transparent union is passed like its first member, if it has one that can stand for it.
+    pub(crate) fn passed_as(&self, ty: Ty) -> Ty {
+        let t = self.t(ty);
+        if t.kind != KUNION || t.fl & TF_TRANSPARENT == 0 || t.n == 0 {
+            return ty;
+        }
+        let first = self.members[t.first];
+        let it = self.t(first.ty);
+        let is_fit = matches!(it.kind, KBOOL..=KU128 | KPTR | KSTRUCT) && it.size == t.size;
+        if is_fit && !first.is_bf {
+            first.ty & !3
+        } else {
+            ty
+        }
+    }
     /// On the stack. An aggregate has been classified.
     fn alignment_of_argument(&self, ty: Ty) -> u32 {
         let t = self.t(ty);
-        let counts = if self.convention == Aapcs && t.mt == AGG {
+        let counts = if self.convention == WindowsX64 {
+            8
+        } else if self.convention == Aapcs && self.is_record(ty) {
             t.align_of_members as u32
-        } else if self.convention == Aapcs {
-            t.size as u32
         } else if self.convention != SystemV
             && (ABI_FLOATS..ABI_MEM).contains(&(t.abi & !ABI_KNOWN))
         {
             parts(t.abi & !ABI_KNOWN).fold(8, |_, part| MT_SIZE[part.1 as usize] as u32)
         } else {
-            t.align
+            self.canonical_alignment(ty)
         };
         let most = if self.convention == SystemV {
             u32::MAX
@@ -499,13 +603,14 @@ impl Tu {
         let gprs = parts(abi).filter(|part| part.1 == I64).count() as u32;
         let fprs = parts(abi).count() as u32 - gprs;
         if p.takes_vectors_for_integers() {
-            // It may begin in the last register and end on the stack.
-            if p.gpr < p.gprs {
-                return Passed::InRegisters(abi);
-            }
-            align = 8;
-        } else if matches!(p.convention, Aapcs | WindowsArm64) && gprs != 0 && align == 16 {
+            align = self.canonical_alignment(ty).clamp(8, 16);
+        }
+        if matches!(p.convention, Aapcs | WindowsArm64) && gprs != 0 && align == 16 {
             p.gpr += p.gpr & 1;
+        }
+        // It may begin in the last register and end on the stack.
+        if p.takes_vectors_for_integers() && p.gpr < p.gprs {
+            return Passed::InRegisters(abi);
         }
         if abi < ABI_MEM
             && p.gpr + gprs <= p.gprs
@@ -521,6 +626,8 @@ impl Tu {
         }
         if p.packs && fprs != 0 {
             (size, align) = (t.size as u64, t.size as u32 / fprs);
+        } else if self.g.options.target.system == System::MacOs {
+            size = size.max(8);
         }
         Passed::OnStack(p.room(size.min(A_OFFSET as u64) as u32, align))
     }
@@ -706,10 +813,13 @@ impl Tu {
         let t = *self.t(ty);
         if t.kind == KVLA {
             return self.err_about("no argument is of type", ty);
+        } else if self.passed_as(ty) != ty {
+            let first = self.va_arg(ap, self.passed_as(ty))?;
+            return Ok(Ex { ty, ..first });
         }
         let abi = match (self.type_in_calls(ty), self.convention) {
             _ if self.is_value_by_reference(ty) => ABI_MEM,
-            _ if t.kind == KVECTOR && self.is_sole_double(ty) => ABI_MEM,
+            _ if t.kind == KVECTOR && self.is_value_on_stack(ty) => ABI_MEM,
             (AGG, SystemV) => match self.classify(ty) {
                 ABI_FLOATS..ABI_MEM if t.size == 16 => CL_SSE,
                 ABI_FLOATS..ABI_MEM => ABI_MEM,
@@ -739,7 +849,7 @@ impl Tu {
             });
         }
         let align = match self.convention {
-            WindowsX64 | WindowsArm64 => 8,
+            WindowsArm64 => self.canonical_alignment(ty).clamp(8, 16) as i64,
             _ => self.alignment_of_argument(ty) as i64,
         };
         let at = self.temp(I64);

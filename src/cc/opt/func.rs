@@ -348,6 +348,7 @@ pub(super) struct Func {
     pub(super) has_been_searched: bool,
     /// No more operations are going to be joined.
     pub(super) has_had_vectors: bool,
+    pub(super) folds_under_way: u32,
     table: Vec<V>,
     interned: u32,
     pub(super) flags: u32,
@@ -363,6 +364,8 @@ pub(super) struct Func {
     pub(super) places_of_labels: Vec<u32>,
     pub(super) target: Target,
     pub(super) is_arm64: bool,
+    /// The flags are looked at, and some of the code has no reason to raise them.
+    pub(super) keeps_off_floats: bool,
     /// The slot by way of which values get to the x87 and back.
     pub(super) go_between: u32,
 }
@@ -860,6 +863,7 @@ impl Func {
         let rest = self.new_block();
         let it = self.block_mut(block);
         let (insts, succs) = (it.insts.split_off(at), core::mem::take(&mut it.succs));
+        it.insts.shrink_to(at + 16);
         let (is_cold, has_avx2, context) = (it.is_cold, it.has_avx2, it.context);
         insts.iter().for_each(|&v| self.block_of[v] = rest);
         (succs.iter()).for_each(|&to| self.replace_pred(to, block, rest));
@@ -899,6 +903,22 @@ impl Func {
     /// The processor has the registers for it wherever the block runs.
     pub(super) fn fits_in(&self, ty: u8, block: B) -> bool {
         ty <= V128 || self.features & AVX != 0 || self.block(block).has_avx2
+    }
+    /// It takes nothing from vectors that only the processor of the first block can make.
+    pub(super) fn can_be_computed_in(&self, v: V, [from, to]: [B; 2]) -> bool {
+        if !self.block(from).has_avx2 || self.block(to).has_avx2 {
+            return true;
+        }
+        let (mut work, mut steps) = (vec![v], 32);
+        while let Some(v) = work.pop() {
+            if steps == 0 || self.ty(v) >= V128 {
+                return false;
+            } else if self.at(v).floats() {
+                work.extend(self.operands(v).map(|it| self.find(it)));
+                steps -= 1;
+            }
+        }
+        true
     }
     /// Does nothing but jump.
     pub(super) fn is_empty(&self, block: B) -> bool {

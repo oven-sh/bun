@@ -19,6 +19,7 @@ const ONCE: u8 = 1; // read once, ahead of anything that has an effect
 const READ: u8 = 2;
 const WRITTEN: u8 = 4;
 const WRITTEN_AGAIN: u8 = 8;
+const BESIDE_READ: u8 = 16; // of memory, which may come first
 const MOST_TEMPLATES_BEING_READ: u32 = 64;
 pub(crate) const B_BUSY: u8 = 1;
 pub(crate) const B_REFUSED: u8 = 2;
@@ -96,13 +97,25 @@ impl Ir {
     }
 }
 impl Template {
-    fn survey(&self, uses: &mut [u8], n: u32, early: bool, reads: bool) {
+    fn reads_what_others_write(&self, d: &Node) -> bool {
+        matches!(d.op, LOAD | OPAQUE | INSN) || (d.op == VAR && self.ir.vars[d.a].reg != NOREG)
+    }
+    fn count_reads(&self, n: u32) -> u32 {
+        let d = self.ir.nodes[n];
+        let mut count = self.reads_what_others_write(&d) as u32;
+        each_child!(d, self.ir.extra, |c| count += self.count_reads(c));
+        count
+    }
+    /// With `early` goes the number of reads in the statement, but for those of which the node is an operand.
+    fn survey(&self, uses: &mut [u8], n: u32, early: Option<u32>, reads: bool) {
         let d = self.ir.nodes[n];
         match d.op {
             VAR => {
                 uses[d.a as usize] = uses[d.a as usize] & (WRITTEN | WRITTEN_AGAIN)
-                    | if uses[d.a as usize] & (ONCE | READ) == 0 && early {
-                        ONCE
+                    | if uses[d.a as usize] & (ONCE | READ) == 0
+                        && let Some(others) = early
+                    {
+                        ONCE | ((others != 0) as u8 * BESIDE_READ)
                     } else {
                         READ
                     }
@@ -121,13 +134,14 @@ impl Template {
             _ => {}
         }
         // Next to assembly there may be no registers left for an expression.
-        let early = early && !(d.op == SETVAR && self.ir.vars[d.a].reg != NOREG);
-        let early = early && d.op != IS_KNOWN;
+        let early = early.filter(|_| !(d.op == SETVAR && self.ir.vars[d.a].reg != NOREG));
+        let early = early.filter(|_| d.op != IS_KNOWN);
+        let early = early.map(|it| it - self.reads_what_others_write(&d) as u32);
         let mut is_first = true;
         each_child!(d, self.ir.extra, |c| {
             let is_first = core::mem::take(&mut is_first);
             let reads = d.op == LOAD || d.op == if is_first { OPAQUE } else { COPY };
-            self.survey(uses, c, early && (d.op != SELECT || is_first), reads);
+            self.survey(uses, c, early.filter(|_| d.op != SELECT || is_first), reads);
         });
     }
 }
@@ -152,14 +166,11 @@ impl Tu {
             self.turn_into(me);
             self.g.templates_being_read -= 1;
             self.g.bodies[body].state &= !B_BUSY;
-            const OBSTACLES: u32 = FN_VARARG
-                | FN_TWICE
-                | FN_ALLOCA
-                | FN_LABELADDR
-                | FN_FRAME
-                | FN_TOO_DEEP
-                | FN_MUST_LEAVE;
-            if t.f.flags & OBSTACLES != 0 {
+            const OBSTACLES: u32 =
+                FN_VARARG | FN_TWICE | FN_ALLOCA | FN_LABELADDR | FN_TOO_DEEP | FN_MUST_LEAVE;
+            let means_caller = self.unit(b.tu).syms[b.sym].fl & SF_ALWAYS_INLINE != 0
+                && t.f.flags & FN_NO_TIER == 0;
+            if t.f.flags & OBSTACLES != 0 || (t.f.flags & FN_FRAME != 0 && !means_caller) {
                 self.g.bodies[body].state |= B_REFUSED;
                 return Ok(None);
             }
@@ -217,7 +228,7 @@ impl Tu {
             if s.op != S_LABEL && s.op != S_JMP {
                 let d = &t.ir.nodes[s.a];
                 each_child!(d, t.ir.extra, |c| early &= t.ir.nodes[c].fl & F_SIDE == 0);
-                t.survey(&mut uses, s.a, early, false);
+                t.survey(&mut uses, s.a, early.then(|| t.count_reads(s.a)), false);
             }
             early = false;
         }
@@ -253,6 +264,7 @@ impl Tu {
     fn worth_inlining(&mut self, body: u32) -> Res<Option<Arc<Template>>> {
         /// The caller may be a recursion, at the end of which the call is made.
         const MOST_BYTES: u64 = 256;
+        const MOST_BYTES_OF_WRAPPER: u32 = 256;
         let (b, o) = (self.g.bodies[body], self.g.tuning);
         let unit = self.unit(b.tu);
         let (fl, reserved) = (unit.syms[b.sym].fl, unit.asm.reserved);
@@ -263,7 +275,10 @@ impl Tu {
         } else {
             o.inline
         };
-        let may_have_to = fl & SF_ALWAYS_INLINE != 0 && self.may_need_constants();
+        let is_wrapper = b.state & B_INLINE != 0
+            && b.bytes <= MOST_BYTES_OF_WRAPPER
+            && b.dir < self.g.first_system_dir;
+        let may_have_to = (fl & SF_ALWAYS_INLINE != 0 || is_wrapper) && self.may_need_constants();
         let before = self.f.flags;
         if fl & SF_ALWAYS_INLINE != 0 && o.counts {
             self.f.flags |= FN_PUTS_OFF;
@@ -288,7 +303,7 @@ impl Tu {
         let first = (self.g.templates).get((b.templates[0] as usize).wrapping_sub(1));
         let flags = first.map_or(0, |it| it.f.flags);
         let template = self.template_of(body)?.filter(|t| {
-            (t.f.flags | flags) & FN_NEEDS_CONSTANTS != 0
+            (t.f.flags | flags) & (FN_NEEDS_CONSTANTS | FN_FRAME | FN_SAVE_ALL) != 0
                 || (t.size <= limit
                     && t.f.flags & unwelcome == 0
                     && (t.bytes_of_variables <= MOST_BYTES || fl & SF_ALWAYS_INLINE != 0))
@@ -371,7 +386,9 @@ impl Tu {
                 let fixed = uses & WRITTEN == 0 && self.ir.vars[new].fl & V_VOLATILE == 0;
                 if fixed
                     && (matches!(d.op, CONST | FCONST | LADDR | GADDR)
-                        || (uses == ONCE && i < 16)
+                        || (uses & !BESIDE_READ == ONCE
+                            && (uses == ONCE || d.fl & F_SIDE == 0)
+                            && i < 16)
                         || (d.ty > F80 && self.bytes_of_constant(n).is_some()))
                 {
                     self.subst[map + v] = n;
@@ -381,7 +398,10 @@ impl Tu {
                 } else if uses == 0 {
                     self.eval(n);
                 } else {
-                    if fixed && d.op == VAR && d.x == self.ir.vars[new].mt {
+                    if fixed
+                        && d.op == VAR
+                        && (self.ir.vars[d.a].reg, d.x) == (NOREG, self.ir.vars[new].mt)
+                    {
                         self.ir.vars[new].same = d.a;
                     }
                     let s = self.set_var(new, n);
@@ -461,6 +481,8 @@ impl Tu {
             | FN_PUTS_OFF
             | FN_MAY_NOT_END
             | FN_ADDS_TO_SET
+            | FN_FRAME
+            | FN_SAVE_ALL
             | FN_KEEPS_FRAME;
         self.f.flags |= t.f.flags & PASSED_ON | FN_INLINED;
         self.f.folds = self.f.folds.wrapping_add(1);
@@ -610,7 +632,7 @@ impl Tu {
                 }
             }
             LADDR => self.laddr(d.a + c.var0, d.b as i32),
-            CONST | FCONST | GADDR | FENCE | TRAP => self.ir.nodes.add(d),
+            CONST | FCONST | GADDR | FRAMEADDR | FENCE | TRAP => self.ir.nodes.add(d),
             SETVAR | POSTSET => {
                 let (v, it) = (self.clone_node(c, d.b), c.t.ir.vars[d.a]);
                 if c.t.f.flags & FN_NEEDS_CONSTANTS != 0
@@ -736,7 +758,10 @@ impl Tu {
                         }
                         n
                     }
-                    IS_KNOWN => self.whether_known(a),
+                    IS_KNOWN => {
+                        self.f.flags |= FN_ASKS_WHAT_IS_KNOWN;
+                        self.whether_known(a)
+                    }
                     EXT => self.ext(d.x, a),
                     SEXT | ZEXT => self.widen(a, d.op == ZEXT),
                     TRUNC => self.trunc(a),

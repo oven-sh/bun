@@ -513,7 +513,12 @@ impl Finder<'_, '_> {
             match hir[operand].kind {
                 ExprKind::Binary { op: BinOp::In, .. } => found.push(operand),
                 ExprKind::Cond { .. } if self.kept_alone.contains_key(&operand) => {}
-                ExprKind::Binary { left, right, .. } => operands.extend([left, right]),
+                ExprKind::Binary { left, right, .. } => {
+                    match self.decisions.find_operand_alone_in_bun_run(hir, operand) {
+                        Some(alone) => operands.push(alone),
+                        None => operands.extend([left, right]),
+                    }
+                }
                 ExprKind::Assign { value, .. } => operands.push(value),
                 ExprKind::Cond { test, branches } => {
                     operands.extend([test, hir.branches(branches).no]);
@@ -527,7 +532,7 @@ impl Finder<'_, '_> {
                         operands.push(body);
                     }
                 }
-                _ => {}
+                _ => operands.extend(hir.type_assertion_operand(operand)),
             }
         }
         if !found.is_empty() && !self.stands_open_in_head_of_loop(expression) {
@@ -558,7 +563,10 @@ impl Finder<'_, '_> {
                 | ExprKind::Yield { .. }
                 | ExprKind::Fn(_) => true,
                 ExprKind::Assign { value, .. } => value == expression,
-                ExprKind::Cond { branches, .. } => hir.branches(branches).yes != expression,
+                ExprKind::Cond { branches, .. } => {
+                    hir.branches(branches).yes != expression
+                        || self.kept_alone.contains_key(&parent)
+                }
                 _ => hir.type_assertion_operand(parent) == Some(expression),
             };
             if !is_open {

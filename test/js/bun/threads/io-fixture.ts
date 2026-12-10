@@ -428,6 +428,19 @@ const scenarios: Record<string, () => unknown> = {
     return [await sent, withHandle, connected, process.connected];
   },
 
+  "callback of process.send": () =>
+    onThread(() => {
+      const state = { calledOn: -1 };
+      process.send!("sent", () => (state.calledOn = Thread.current.id));
+      while (state.calledOn < 0);
+      return state.calledOn;
+    }),
+
+  "process.channel.unref"() {
+    process.on("message", () => {});
+    new Thread(() => process.channel!.unref());
+  },
+
   "process.send is the last thing that the process does"() {
     new Thread(() => setImmediate(() => process.send!("last")));
   },

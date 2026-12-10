@@ -109,6 +109,15 @@ describe.concurrent.each(["interpreted", "compiled"])("I/O on threads, %s", mode
     });
   });
 
+  test("the callback of process.send runs on the main thread", async () => {
+    expect(await runWithChannel("callback of process.send")).toEqual({ messages: ["sent"], ...success(0) });
+  });
+
+  test("process.channel.unref lets the process end", async () => {
+    const result = await runWithChannel("process.channel.unref");
+    expect(result).toEqual({ messages: [], stdout: "", stderr: "", exitCode: 0 });
+  });
+
   test("process.send is the last thing that the process does", async () => {
     const result = await runWithChannel("process.send is the last thing that the process does");
     expect(result).toEqual({ messages: ["last"], stdout: "", stderr: "", exitCode: 0 });

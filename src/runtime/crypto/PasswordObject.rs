@@ -548,7 +548,7 @@ pub(crate) fn hash_sync<'a>(
     if password.is_empty() {
         return Err(heap.invalid_arguments(format_args!("{EMPTY_PASSWORD}")));
     }
-    bun_core::js_threads::blocking_on([password], |[password]| {
+    bun_jsc::js_threads::blocking_on([password], |[password]| {
         PasswordObject::hash(password, algorithm)
     })
     .map_err(|err| password_error(heap, &err, HashOp::ERR_VERB))
@@ -599,7 +599,7 @@ pub(crate) fn verify_sync<'a>(
     if hash.is_empty() || password.is_empty() {
         return Ok(false);
     }
-    bun_core::js_threads::blocking_on([password, hash], |[password, hash]| {
+    bun_jsc::js_threads::blocking_on([password, hash], |[password, hash]| {
         PasswordObject::verify(password, hash, algorithm)
     })
     .map_err(|err| password_error(heap, &err, VerifyOp::ERR_VERB))

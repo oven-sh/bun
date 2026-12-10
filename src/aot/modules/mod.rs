@@ -53,7 +53,7 @@ pub use graph::ModuleGraph;
 pub use instances::InstanceLayout;
 pub use interop::{ImportPhase, Interop, ModuleKind, RequireResult, SyntheticExportRule};
 pub(crate) use known_members::{KnownMemberValues, KnownObjects, Validity, is_enum};
-pub(crate) use names_of_import_calls::{calls_promise_all, find_method_of_promise};
+pub(crate) use names_of_import_calls::{find_function_of_promise, find_method_of_promise};
 pub use plan::{Member, ModuleRef, Shape, Site, View};
 pub use reexport_paths::{PathStep, ReexportPath};
 pub use referents::{Library, LinkedProject, find_name_stored_as_module_exports};
@@ -791,6 +791,8 @@ fn bind_scanned_modules(
             owners_behind_import_calls: imports.owners_behind_import_calls,
             holders: imports.holders,
             holders_by_call: OnceLock::new(),
+            names_of_dynamic_stars: OnceLock::new(),
+            requests_by_target: OnceLock::new(),
             answer_members: imports.answer_members,
             names_read_on_answers: imports.names_read_on_answers,
             exports,

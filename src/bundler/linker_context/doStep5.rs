@@ -6,6 +6,7 @@ use bun_alloc::ArenaVecExt as _;
 use bun_ast::Loc;
 use bun_collections::{HashMap, VecExt};
 use bun_core::strings;
+use bun_sort::SharedSort;
 
 use crate::bundled_ast::{Flags as AstFlags, NamedImports};
 use bun_ast::symbol::Use as SymbolUse;
@@ -154,7 +155,7 @@ impl LinkerContext<'_, '_> {
         // were lifted to ES module exports stands in for `module.exports`, so
         // it keeps the assignment order (the order of `resolved_exports`).
         if !is_lifted_commonjs {
-            strings::sort_asc(aliases.as_mut_slice());
+            aliases.shared_sort_by(|a, b| strings::order_utf16(a, b));
         }
         let export_aliases = aliases.into_bump_slice();
         *sorted_aliases = bun_alloc::AstAlloc::vec_from_iter(

@@ -90,7 +90,7 @@ pub struct KeyAttribute {
     pub is_after_spread: bool,
 }
 
-fn is_named_key(attribute: &Prop) -> bool {
+pub fn is_named_key(attribute: &Prop) -> bool {
     attribute.kind == PropKind::Init && attribute.key == PropKey::Name(known::key)
 }
 

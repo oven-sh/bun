@@ -1975,6 +1975,8 @@ pub struct Report {
     /// The files that would have been checked in a program with an error in its syntax, its options or its global
     /// types. As in `tsc`, nothing else is reported for such a program.
     pub files_not_checked: usize,
+    /// The files among `files_checked` whose types aren't checked, because `noCheck` is on.
+    pub files_with_no_check: usize,
     /// The number of tasks that checked them. See `PlanOptions::task_size`.
     pub tasks_run: usize,
     #[cfg(test)]
@@ -2028,6 +2030,7 @@ impl Report {
         self.shared_parses += other.shared_parses;
         self.files_checked += other.files_checked;
         self.files_not_checked += other.files_not_checked;
+        self.files_with_no_check += other.files_with_no_check;
         self.tasks_run += other.tasks_run;
         #[cfg(test)]
         self.rounds.extend(other.rounds);
@@ -3530,6 +3533,8 @@ impl Graph<'_> {
             };
             references.map(name).collect()
         };
+        let is_only_checked =
+            !self.request.build && !self.request.plan_options.rejects_broken_configurations;
         let load = |config: &[u8]| -> Option<config::Project> {
             let over = |_: bool| {
                 let mut options = self.overrides.clone();
@@ -3541,7 +3546,14 @@ impl Graph<'_> {
                 return None;
             }
             // The parse result is freed immediately, because there can be tens of thousands.
-            config::load_overriding(self.host, &Session::new(), config, &over).ok()
+            let mut project =
+                config::load_overriding(self.host, &Session::new(), config, &over).ok()?;
+            project.options.is_only_checked = is_only_checked;
+            if is_only_checked {
+                // "can only be used when one of 'noEmit', [...] is set"
+                project.errors.retain(|error| error.code != 5096);
+            }
+            Some(project)
         };
         // Loads on all threads, by name: what the root references, then what those reference, and so on.
         let mut ahead: FxHashMap<Vec<u8>, Option<config::Project>> = FxHashMap::default();
@@ -4054,7 +4066,8 @@ fn check_with_references(
         (index_of.get(&*to_path(&root_config_path, is_case_sensitive))).and_then(|it| *it);
     let about_references: Vec<Vec<ConfigError>> = (projects.iter())
         .map(|p| {
-            (verify_project_references(&p.project, &resolved).chunk_by(|a, b| a.0 == b.0))
+            (verify_project_references(&p.project, request.build, &resolved))
+                .chunk_by(|a, b| a.0 == b.0)
                 .flat_map(|in_one_file| {
                     let problems = in_one_file.iter().map(|it| &it.1);
                     ConfigError::from_problems(host, &configuration, in_one_file[0].0, problems)
@@ -5516,6 +5529,9 @@ fn check_loaded_files<'s>(loaded: LoadedFiles<'_, 's>) -> Report {
     let first_round = file_work.map_or(0, |work| work.first_round);
     let size = |f: FileId| program.files.modules[f.idx()].facts.source_len;
     report.files_checked = to_check.len();
+    if program.files.options.no_check {
+        report.files_with_no_check = to_check.len();
+    }
     // `SkipTypeChecking`: besides its syntax errors, such a file only has what `Emit` reports, which is called after
     // the semantic and global diagnostics of the whole program are collected. So these files come after the
     // type-checked ones, or before them under `Options::emits_first`. If there are no others, they go through the queue
@@ -6125,7 +6141,8 @@ fn check_loaded_files<'s>(loaded: LoadedFiles<'_, 's>) -> Report {
         // A file that was discarded at a cycle is rechecked every time that cycle has been committed, because then it
         // gets past it. After an invalid commit or a missed cycle, nothing guarantees that the next commit won't
         // discard the file again. So it gets one early recheck, and then waits until it's the first unchecked file or
-        // a worker has no other file (`is_idle`). See also `take_first_unchecked_file`.
+        // a worker has no other file (`is_idle`), each time after twice as many other files became final. See also
+        // `take_first_unchecked_file`.
         //
         // The round terminates, because a file is rechecked early only if another file became final since its last
         // visit began. That count only grows, and is bounded by the number of files. So it's greater at the start of
@@ -6190,7 +6207,9 @@ fn check_loaded_files<'s>(loaded: LoadedFiles<'_, 's>) -> Report {
                 }
                 visit.unresolved_cycle.is_empty()
                     && visit.files_done < done
-                    && (is_idle || visit.was_discarded_at_cycle || !visit.was_retried_without_cycle)
+                    && (visit.was_discarded_at_cycle
+                        || !visit.was_retried_without_cycle
+                        || is_idle && done - visit.files_done >= 1 << visit.rechecks.min(30))
                     || is_next(file) && !visit.was_retried_as_first
                     || is_behind_its_imports(file, visit)
             };
@@ -6348,12 +6367,14 @@ fn check_loaded_files<'s>(loaded: LoadedFiles<'_, 's>) -> Report {
                 let passes_over_depth_limit = file_work.is_some() && is_last_round;
                 checker.leave_depth_limit_unreported(passes_over_depth_limit);
                 checker.allow_refused_instantiations_of_next_file();
+                checker.wait_for_evaluations(workers > 1);
                 let step = file_steps::count(FileStep::Check);
                 let began = step.as_ref().map(|it| it.now());
                 let check_began = times_files.then(Instant::now);
                 let mut checked = checker.check_file(file);
                 note_time(file, check_began);
                 drop(step);
+                checker.wait_for_evaluations(false);
                 if passes_over_depth_limit && questions.is_none() {
                     loop {
                         match checker.compute_refused_instantiations() {

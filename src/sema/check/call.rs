@@ -160,10 +160,14 @@ pub(super) struct FlowLoopCheck {
     pushed_at: usize,
     /// `Checker::inference_contexts.len()` when it began.
     contexts: usize,
+    /// A call that has a context-sensitive argument isn't listed in `calls`.
+    skips_context_sensitive: bool,
     /// The type is computed, and `check_expression` visits the expression.
     pub(super) is_walk: bool,
     /// The last signature of each call, with the index from which computing it tainted frames.
     calls: crate::util::FxHashMap<(FileId, ExprId), (ResolvedCall, usize)>,
+    /// The same for the types of names.
+    types: crate::util::FxHashMap<(FileId, ExprId), (TypeId, usize)>,
 }
 
 /// An entry of `Checker::resolved_meanwhile`.
@@ -591,15 +595,17 @@ impl<'p, 's> Checker<'p, 's> {
 
     /// Call before the type is computed of an expression that `check_expression_in_flow_loop` then checks. Returns false if
     /// no loop is being analyzed. Otherwise pop `flow_loop_checks` after that check.
-    pub(super) fn begin_flow_loop_check(&mut self) -> bool {
+    pub(super) fn begin_flow_loop_check(&mut self, skips_context_sensitive: bool) -> bool {
         let Some(pushed_at) = self.flow_loop_pushed_at() else {
             return false;
         };
         self.flow_loop_checks.push(FlowLoopCheck {
             pushed_at,
             contexts: self.inference_contexts.len(),
+            skips_context_sensitive,
             is_walk: false,
             calls: Default::default(),
+            types: Default::default(),
         });
         true
     }
@@ -609,19 +615,65 @@ impl<'p, 's> Checker<'p, 's> {
     /// then. Otherwise it resolves each call again, and all the calls around it, for the contextual type of an argument.
     #[cold]
     fn signature_of_flow_loop_check(&mut self, file: FileId, call: ExprId) -> Option<ResolvedCall> {
-        let check = self.flow_loop_checks.last()?;
-        if !check.is_walk
-            || !self.is_checking_in_flow_loop
-            || check.contexts != self.inference_contexts.len()
-        {
-            return None;
-        }
-        let (pushed_at, &(resolved, taint)) = (check.pushed_at, check.calls.get(&(file, call))?);
-        if self.flow_loop_pushed_at() != Some(pushed_at) {
-            return None;
-        }
+        let check = self.flow_loop_check_in_walk()?;
+        let &(resolved, taint) = check.calls.get(&(file, call))?;
         self.taint_from(taint);
         Some(resolved)
+    }
+
+    /// `signature_of_flow_loop_check` for the type of `e`, which isn't cached either. Otherwise the visit of each
+    /// expression in `e` computes its type again, along with the types of all the loops that it leads to.
+    #[cold]
+    pub(super) fn type_of_flow_loop_check(&mut self, file: FileId, e: ExprId) -> Option<TypeId> {
+        let check = self.flow_loop_check_in_walk()?;
+        let &(ty, taint) = check.types.get(&(file, e))?;
+        self.taint_from(taint);
+        Some(ty)
+    }
+
+    fn flow_loop_check_in_walk(&self) -> Option<&FlowLoopCheck> {
+        let check = self.flow_loop_checks.last()?;
+        let is_in_walk = check.is_walk
+            && self.is_checking_in_flow_loop
+            && check.contexts == self.inference_contexts.len()
+            && self.flow_loop_pushed_at() == Some(check.pushed_at);
+        is_in_walk.then_some(check)
+    }
+
+    /// Call when `e`'s type was computed, and not cached, while a loop is being analyzed. `serial` is `work` when that
+    /// began, and `interruptions` is what there were then.
+    #[cold]
+    pub(super) fn note_type_in_flow_loop(
+        &mut self,
+        file: FileId,
+        e: ExprId,
+        ty: TypeId,
+        (serial, interruptions): (u64, (u64, u64, u64)),
+    ) {
+        // The outermost visit finds the types again: that completes the types of loops that an error can depend on. Only the
+        // work of a visit inside another one multiplies.
+        if self.flow_loop_checks.len() < 2 {
+            return;
+        }
+        let pushed_at = self.flow_loop_pushed_at();
+        if self.rejected_at >= serial
+            || interruptions != self.interruptions()
+            || ty == TypeId::UNRESOLVED
+        {
+            return;
+        }
+        // Only a name leads to loops by itself. The visit of any other expression reports what finding its type doesn't.
+        if !matches!(self.hir(file).checked_kind(e), ExprKind::Ident(_)) {
+            return;
+        }
+        let taint = self.lowest_taint_since(serial);
+        let contexts = self.inference_contexts.len();
+        if let Some(check) = self.flow_loop_checks.last_mut()
+            && pushed_at == Some(check.pushed_at)
+            && check.contexts == contexts
+        {
+            check.types.insert((file, e), (ty, taint));
+        }
     }
 
     /// Call when `call`'s signature was resolved while a loop is being analyzed. `serial` is `work` when that began.
@@ -632,9 +684,15 @@ impl<'p, 's> Checker<'p, 's> {
         call: ExprId,
         resolved: ResolvedCall,
         serial: u64,
+        is_nested: bool,
     ) {
         let pushed_at = self.flow_loop_pushed_at();
         if self.rejected_at >= serial || resolved.ret == TypeId::UNRESOLVED {
+            return;
+        }
+        let skips_context_sensitive = is_nested
+            || (self.flow_loop_checks.last()).is_some_and(|it| it.skips_context_sensitive);
+        if skips_context_sensitive && self.has_context_sensitive_argument(file, call) {
             return;
         }
         let taint = self.lowest_taint_since(serial);
@@ -758,13 +816,17 @@ impl<'p, 's> Checker<'p, 's> {
             self.store_errors_of_call_in_loop(file, call, reported);
         }
         if is_in_progress {
-            return self.keep_nested_resolution(
+            let resolved = self.keep_nested_resolution(
                 file,
                 call,
                 resolved,
                 (left, assigned_within, serial),
                 reported,
             );
+            if !self.flow_loop_checks.is_empty() {
+                self.note_signature_in_flow_loop(file, call, resolved, serial, true);
+            }
+            return resolved;
         }
         if let Some(stored) = stored
             && !self.is_in_flow_loop()
@@ -790,7 +852,7 @@ impl<'p, 's> Checker<'p, 's> {
             self.reported.extend(reported);
         }
         if !self.flow_loop_checks.is_empty() {
-            self.note_signature_in_flow_loop(file, call, resolved, serial);
+            self.note_signature_in_flow_loop(file, call, resolved, serial, false);
         }
         resolved
     }
@@ -1387,6 +1449,7 @@ impl<'p, 's> Checker<'p, 's> {
         // resolved again, the arguments are already being checked, and they're checked again,
         // uncached (`checkExpression`), with no re-entrancy guard.
         let outer = (self.resolution_start != self.stack.len()).then(|| self.begin_recheck());
+        self.untyped_calls.push(self.stack.len());
         for arg in self.hir(file).ids(args) {
             let ty = self.type_of_expr(file, arg);
             // `checkSpreadExpression`
@@ -1394,6 +1457,7 @@ impl<'p, 's> Checker<'p, 's> {
                 self.check_iterated_type_of_spread_element(file, ty, operand);
             }
         }
+        self.untyped_calls.pop();
         if let Some(outer) = outer {
             self.end_recheck(outer);
         }
@@ -3359,10 +3423,9 @@ impl<'p, 's> Checker<'p, 's> {
     /// `getResolvedSignature` calls it: the callee is checked with `resolvingSignature` in place
     /// and the resolution stack reset. Returns true if the call is deferred.
     pub(super) fn defers_call_of_generic_function(&mut self, file: FileId, e: ExprId) -> bool {
-        let is_in_progress = self.is_in_flight(Query::Call(file, e));
-        if !self.enter(Query::Call(file, e)) {
+        let Some(is_in_progress) = self.enter_call(file, e) else {
             return false;
-        }
+        };
         let resolution_start = self.resolution_start;
         if !is_in_progress {
             self.resolution_start = self.stack.len();
@@ -3933,9 +3996,10 @@ impl<'p, 's> Checker<'p, 's> {
         }
         let resolved = self.resolved_signature(file, call);
         // `resolveUntypedCall`, `resolveErrorCall`: a signature that yields `any` has no
-        // parameters.
+        // parameters. `super(..)` yields `void` whatever its signature yields.
         let Some(sig) = resolved.sig else {
-            return (self.has_any_flag(resolved.ret)).then_some(TypeId::ANY);
+            let is_super_call = matches!(hir[hir[id].callee].kind, ExprKind::Super);
+            return (is_super_call || self.has_any_flag(resolved.ret)).then_some(TypeId::ANY);
         };
         let params = self.sig_params_with_first(sig, 0);
         let param = match params.last() {

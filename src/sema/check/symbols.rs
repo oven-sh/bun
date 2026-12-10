@@ -2,6 +2,7 @@
 //! types of functions.
 
 use super::context::{IncludePatternInType, ReportErrors};
+use super::errors_operators::check_yield_result;
 use super::mapped::AccessNode;
 use super::related::FileSpan;
 use super::shape::{SpreadSymbolOptions, assignment_declaration};
@@ -258,13 +259,23 @@ impl<'p, 's> Checker<'p, 's> {
 
     #[inline(never)]
     fn resolve_type_of_symbol(&mut self, sym: Sym) -> TypeId {
+        let evaluations = self.evaluations.len();
+        if self.awaits_evaluations
+            && self.files().flags(sym).intersects(SymFlags::VARIABLE)
+            && self.waits_for_evaluation(Query::Symbol(sym), sym.file)
+            && let Some(known) = self.p.symbol_types.get(&self.task, &sym)
+        {
+            return known;
+        }
         loop {
             let ty = self.resolve_type_of_symbol_once(sym);
             if self.unwind_to != self.stack.len() || !self.retry_too_deep_query(Query::Symbol(sym))
             {
+                self.evaluated(evaluations);
                 return ty;
             }
             if let Some(known) = self.p.symbol_types.get(&self.task, &sym) {
+                self.evaluated(evaluations);
                 return known;
             }
         }
@@ -3140,7 +3151,7 @@ impl<'p, 's> Checker<'p, 's> {
             true => c.check_expression_ex(file, e, check_mode),
             false => c.type_of_expr(file, e),
         };
-        if !self.begin_flow_loop_check() {
+        if !self.begin_flow_loop_check(false) {
             let ty = check(self);
             self.type_only_node = outside;
             return ty;
@@ -3180,6 +3191,25 @@ impl<'p, 's> Checker<'p, 's> {
             }
             _ => {}
         }
+    }
+
+    /// Computes the type of `e` by `compute`, and then calls `check_expression_in_flow_loop`.
+    pub(super) fn with_check_in_flow_loop<R>(
+        &mut self,
+        file: FileId,
+        e: ExprId,
+        compute: impl FnOnce(&mut Self) -> R,
+    ) -> R {
+        if !self.begin_flow_loop_check(true) {
+            return compute(self);
+        }
+        let computed = compute(self);
+        if let Some(check) = self.flow_loop_checks.last_mut() {
+            check.is_walk = true;
+        }
+        self.check_expression_in_flow_loop(file, e);
+        self.flow_loop_checks.pop();
+        computed
     }
 
     /// Call after `type_of_expr(e)`. tsgo's `checkExpression` is the whole check of `e`, and nothing it reports is
@@ -3253,7 +3283,9 @@ impl<'p, 's> Checker<'p, 's> {
         // type of an object literal in it is newer than the widened one, and `removeSubtypes` removes the newer one.
         let rest = self.filter(default_ty, |c, member| {
             let widened = c.get_widened_type(member);
-            widened == member || !c.parts(present).contains(&widened)
+            widened == member
+                || !(c.parts(present).iter())
+                    .any(|&it| it == widened || c.is_same_literal_but_for_context(it, widened))
         });
         // Another default that reads the name has checked this one before the type of the pattern was widened.
         let default_ty = if rest == default_ty || self.is_read_by_default_in_pattern(file, pat) {
@@ -3265,6 +3297,19 @@ impl<'p, 's> Checker<'p, 's> {
         // existing literals isn't widened.
         let whole = self.union_reduced(&[present, default_ty]);
         self.widen_type_inferred_from_initializer(file, pat, whole)
+    }
+
+    /// True if both are the widened type of one object literal, which has `ObjectFlagsJSLiteral` only where it has no
+    /// contextual type.
+    fn is_same_literal_but_for_context(&self, a: TypeId, b: TypeId) -> bool {
+        let literal = |ty: TypeId| match *self.data(ty) {
+            TypeData::Anon {
+                origin: Origin::WidenedLiteral(file, e, is_js_literal, ..),
+                ..
+            } => Some(((file, e), is_js_literal)),
+            _ => None,
+        };
+        (literal(a).zip(literal(b))).is_some_and(|(a, b)| a.0 == b.0 && a.1 != b.1)
     }
 
     /// True if a default in the same pattern as the name `pat` reads that name, other than in a function.
@@ -3747,8 +3792,9 @@ impl<'p, 's> Checker<'p, 's> {
                     return TypeId::UNRESOLVED;
                 };
                 let name = AccessNode::PropertyName(file, id);
+                let types = (parent_ty, index_type);
                 let ty = self
-                    .indexed_access_of_binding_element(parent_ty, index_type, access_flags, name)
+                    .indexed_access_of_property_in_pattern(types, access_flags, name, (file, key))
                     .unwrap_or(TypeId::ERROR);
                 let ty = self.narrow_destructured(file, pat, ty);
                 self.with_default(file, pat, ty, prop.default)
@@ -4928,14 +4974,24 @@ impl<'p, 's> Checker<'p, 's> {
 
     #[inline(never)]
     fn resolve_return_type_of_fn(&mut self, file: FileId, func: FnId) -> TypeId {
+        let evaluations = self.evaluations.len();
+        if self.awaits_evaluations
+            && self.hir(file)[func].ret.is_none()
+            && self.waits_for_evaluation(Query::Return(file, func), file)
+            && let Some((known, _)) = self.p.fn_return_types.get(&self.task, &(file, func))
+        {
+            return known;
+        }
         loop {
             let ty = self.resolve_return_type_of_fn_once(file, func);
             if self.unwind_to != self.stack.len()
                 || !self.retry_too_deep_query(Query::Return(file, func))
             {
+                self.evaluated(evaluations);
                 return ty;
             }
             if let Some((known, _)) = self.p.fn_return_types.get(&self.task, &(file, func)) {
+                self.evaluated(evaluations);
                 return known;
             }
         }
@@ -6269,13 +6325,14 @@ impl<'p, 's> Checker<'p, 's> {
             return iteration_types.n.unwrap_or(TypeId::ANY);
         }
         // `getContextualIterationType`
-        match self.declared_or_contextual_return_type(file, func, ContextFlags::empty()) {
-            Some(contextual) => {
-                let types = self.generator_return_types(contextual, is_async);
-                types.n.unwrap_or(TypeId::ANY)
-            }
-            None => TypeId::ANY,
+        let contextual = self.declared_or_contextual_return_type(file, func, ContextFlags::empty());
+        let types = contextual.map(|it| self.generator_return_types(it, is_async));
+        if let Some(next) = types.and_then(|it| it.n) {
+            return next;
         }
+        // While the type arguments of a call are inferred, less is known than later.
+        check_yield_result(self, file, e);
+        TypeId::ANY
     }
 
     /// `getYieldedTypeOfYieldExpression`

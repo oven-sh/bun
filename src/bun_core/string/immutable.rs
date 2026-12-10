@@ -518,6 +518,12 @@ pub fn last_index_before_char(in_: &[u8], char: u8, before: u8) -> Option<usize>
     last_index_of_char(&in_[0..before_pos], char)
 }
 
+/// The part of `text` after its last `char`, or all of it.
+#[inline]
+pub fn after_last_char(text: &[u8], char: u8) -> &[u8] {
+    last_index_of_char(text, char).map_or(text, |at| &text[at + 1..])
+}
+
 #[inline]
 pub fn last_index_of_char(self_: &[u8], char: u8) -> Option<usize> {
     highway::last_index_of_char(self_, char)

@@ -2700,6 +2700,8 @@ pub enum JsDocTypeOwner {
     Assign(ExprId),
     /// `export default e`, `export = e`
     Export(StmtId),
+    /// The `arguments` of a function: the type of its last `@param` tag, if no parameter has the tag's name.
+    Arguments(FnId),
 }
 
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
@@ -3174,7 +3176,8 @@ pub struct FileIn<S: Storage> {
     /// type literal is synthesized from (`GetTextOfJSDocComment`). Sorted.
     pub jsdoc_member_comments: S::Owning<(MemberId, Box<[u8]>)>,
     /// `checkUnmatchedJSDocParameters`, the part that only needs syntax: the function and the diagnostic for the name
-    /// in its `@param` tag. 8024 and 8032 apply unless the function references `arguments`. 8029 applies if it does.
+    /// in its `@param` tag. 8024 and 8032 apply unless the function references `arguments`. 8029 applies if it does and
+    /// the tag's type isn't an array (`JsDocTypeOwner::Arguments`).
     pub jsdoc_param_errors: S::Owning<(FnId, Diagnostic)>,
     /// The functions whose JSDoc comment has a `@param` tag with a name. `checkUnmatchedJSDocParameters` calls
     /// `containsArgumentsReference` for each of them. The functions in `jsdoc_param_errors` are among them, in the same
@@ -3241,7 +3244,18 @@ pub type File<'s> = FileIn<InArena<'s>>;
 pub type FileBuilder = FileIn<Growable>;
 
 macro_rules! arenas {
-    ($($field:ident: $node:ident => $id:ident $(, $add:ident, $add_all:ident)?;)*) => {
+    (@node $list:expr, $index:expr) => {
+        match $list[..].get($index) {
+            Some(node) => node,
+            None => out_of_bounds(),
+        }
+    };
+    (@node $list:expr, $index:expr, trimmable) => {
+        &$list[$index]
+    };
+    ($(
+        $field:ident: $node:ident => $id:ident $([$trimmable:ident])? $(, $add:ident, $add_all:ident)?;
+    )*) => {
         impl FileBuilder {
             $($(
                 #[inline]
@@ -3264,10 +3278,7 @@ macro_rules! arenas {
                 type Output = $node;
                 #[inline]
                 fn index(&self, id: $id) -> &$node {
-                    match self.$field[..].get(id.idx()) {
-                        Some(node) => node,
-                        None => out_of_bounds(),
-                    }
+                    arenas!(@node self.$field, id.idx() $(, $trimmable)?)
                 }
             }
             impl<S: Storage> std::ops::IndexMut<$id> for FileIn<S> {
@@ -3281,8 +3292,8 @@ macro_rules! arenas {
 }
 
 arenas! {
-    exprs: Expr => ExprId;
-    stmts: Stmt => StmtId, add_stmt_node, add_stmt_nodes;
+    exprs: Expr => ExprId [trimmable];
+    stmts: Stmt => StmtId [trimmable], add_stmt_node, add_stmt_nodes;
     types: TypeNode => TypeNodeId, add_type_node, add_type_nodes;
     pats: Pat => PatId, add_pat_node, add_pat_nodes;
     pat_props: PatProp => PatPropId, add_pat_prop, add_pat_props;
@@ -3297,9 +3308,9 @@ arenas! {
     enum_members: EnumMember => EnumMemberId, add_enum_member, add_enum_members;
     modules: Module => ModuleId, add_module, add_modules;
     members: Member => MemberId, add_member, add_members;
-    props: Prop => PropId, add_prop, add_props;
+    props: Prop => PropId [trimmable], add_prop, add_props;
     var_decls: VarDecl => VarDeclId, add_var_decl, add_var_decls;
-    calls: Call => CallId, add_call, add_calls;
+    calls: Call => CallId [trimmable], add_call, add_calls;
     cases: Case => CaseId, add_case, add_cases;
     jsx: Jsx => JsxId, add_jsx, add_jsxs;
     imports: Import => ImportId, add_import, add_imports;

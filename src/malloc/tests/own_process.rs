@@ -420,3 +420,66 @@ fn a_thread_can_start_after_buffers_ran_out_of_address_space() {
         assert!(!mi_malloc(200_000).is_null());
     });
 }
+
+#[test]
+fn a_zeroed_block_faults_once_for_each_page_where_an_untouched_one_was() {
+    fn faults() -> usize {
+        let mut usage = core::mem::MaybeUninit::<libc::rusage>::zeroed();
+        // SAFETY: `usage` is writable, and all zeros is an `rusage`.
+        unsafe {
+            assert_eq!(libc::getrusage(libc::RUSAGE_THREAD, usage.as_mut_ptr()), 0);
+            usage.assume_init().ru_minflt as usize
+        }
+    }
+    in_own_process(|| {
+        let size = 16 * MIB;
+        free(&[mi_malloc(size).expose_provenance()]);
+        let before = faults();
+        let p = mi_zalloc(size);
+        assert!(!p.is_null());
+        // SAFETY: the block has that many bytes.
+        unsafe { core::hint::black_box(p).write_bytes(1, size) };
+        let (faults, pages) = (faults() - before, size / page_size());
+        assert!(
+            faults < pages * 3 / 2 + size / (64 * KIB),
+            "{faults} for {pages} pages"
+        );
+    });
+}
+
+#[test]
+fn buffers_do_not_add_to_the_room_for_the_collector() {
+    unsafe extern "C" {
+        safe fn mi_let_exclusive_arenas_fail(on_low_memory: &'static extern "C" fn() -> bool);
+    }
+    extern "C" fn refuse() -> bool {
+        false
+    }
+    static REFUSE: extern "C" fn() -> bool = refuse;
+    in_own_process(|| {
+        let (size, mut arena) = (1024 * MIB, None);
+        let set_limit = |rlim_cur| {
+            let limit = libc::rlimit {
+                rlim_cur,
+                rlim_max: 8 << 30,
+            };
+            // SAFETY: the pointer outlives the call.
+            let result = unsafe { libc::setrlimit(libc::RLIMIT_DATA, &raw const limit) };
+            assert_eq!(result, 0);
+        };
+        // SAFETY: no other thread reads the environment, and the mapping is new and is never unmapped.
+        unsafe {
+            libc::setenv(c"MIMALLOC_ARENA_EAGER_COMMIT".as_ptr(), c"0".as_ptr(), 1);
+            let flags = libc::MAP_PRIVATE | libc::MAP_ANON;
+            let start = libc::mmap(at(0), size, libc::PROT_NONE, flags, -1, 0);
+            mi_manage_os_memory_ex(start, size, false, false, true, -1, true, &mut arena);
+        }
+        set_limit(4096 << 20);
+        mi_let_exclusive_arenas_fail(&REFUSE);
+        let has_buffers = (0..40).all(|_| !mi_malloc(100 * MIB).is_null());
+        let heap = mi_heap_new_in_arena(arena).unwrap();
+        let has_objects = (0..1000).all(|_| !mi_heap_malloc(heap, 16_000).is_null());
+        set_limit(8 << 30);
+        assert!(has_buffers && has_objects, "{has_buffers} {has_objects}");
+    });
+}

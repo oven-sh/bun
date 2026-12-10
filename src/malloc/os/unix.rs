@@ -80,6 +80,7 @@ unsafe extern "C" {
 
 #[cfg(all(target_os = "linux", not(miri)))]
 pub(crate) fn init() {
+    let _errno = keep_errno();
     PAGE_SIZE.set(getauxval(libc::AT_PAGESZ) as usize);
     // SAFETY: that is the value it asks for.
     unsafe { super::vdso::init(getauxval(libc::AT_SYSINFO_EHDR) as usize) };
@@ -328,6 +329,33 @@ pub(crate) fn resident_units(start: usize, count: usize, unit: usize) -> u64 {
     (0..count).filter(is_resident).map(|index| 1 << index).sum()
 }
 
+/// How many of `count` units, from the last on, seem to have no pages. Only a hint.
+/// It times a read of each, to tell a page fault without `mincore`.
+///
+/// # Safety
+/// The range must be whole system pages that are readable and the caller's.
+pub(crate) unsafe fn absent_tail(start: usize, count: usize, unit: usize) -> usize {
+    const FASTEST_FAULT_NS: u64 = 200;
+    if !cfg!(all(target_os = "linux", not(miri))) {
+        return 0;
+    }
+    // SAFETY: caller contract.
+    let is_zero = |index: &usize| unsafe { at::<u64>(start + index * unit).read_volatile() == 0 };
+    let before = nanoseconds();
+    let zeros = (0..count).rev().take_while(is_zero).count();
+    if zeros == 0 {
+        return 0;
+    }
+    // Some clocks take longer to read than a fault does.
+    let (after, again) = (nanoseconds(), nanoseconds());
+    let did_fault = 2 * after > before + again + (zeros as u64 + 2) * FASTEST_FAULT_NS;
+    if did_fault { zeros } else { 0 }
+}
+
+pub(crate) fn may_have_room_to_commit(_size: usize) -> bool {
+    true
+}
+
 /// The range stays accessible.
 pub(crate) unsafe fn discard(start: usize, size: usize) -> Purged {
     debug_assert!((start | size).is_multiple_of(page_size()));
@@ -371,6 +399,10 @@ pub(crate) unsafe fn purge(start: usize, size: usize, at_once: bool) -> Purged {
 
 /// Monotonic milliseconds.
 pub(crate) fn now() -> u64 {
+    nanoseconds() / 1_000_000
+}
+
+fn nanoseconds() -> u64 {
     let mut time = MaybeUninit::<libc::timespec>::zeroed();
     // SAFETY: `time` is writable, and all zeros is a `timespec`.
     let time = unsafe {
@@ -387,7 +419,7 @@ pub(crate) fn now() -> u64 {
         };
         time.assume_init()
     };
-    time.tv_sec as u64 * 1000 + time.tv_nsec as u64 / 1_000_000
+    time.tv_sec as u64 * 1_000_000_000 + time.tv_nsec as u64
 }
 
 /// Other threads run until the process is gone.

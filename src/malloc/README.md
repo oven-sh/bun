@@ -56,7 +56,8 @@ since their last sweep. So a remote free in such a page always moves or posts it
 
 On Linux and Windows, purged memory reads as zeros without being resident, so `calloc` does not touch it. macOS keeps
 the contents until it needs the memory, so there a purge first clears what is resident. A huge zeroed block that is mostly not
-resident gets a mapping of its own there. On Linux only its pages that do not read as zeros are cleared.
+resident gets a mapping of its own there, unless such mappings turned out to be filled. On Linux its untouched end is
+discarded, and of the rest only the pages that do not read as zeros are cleared.
 Mapping over part of an arena is no substitute: the old pages stay in their VM object, and
 `MADV_FREE_REUSABLE` silently does nothing for an object that two map entries share.
 

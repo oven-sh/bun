@@ -563,6 +563,15 @@ impl Arena {
     }
 
     fn did_decommit(&self, group: usize, mask: u64) {
+        if self.is_exclusive {
+            let part = Part {
+                group,
+                mask,
+                offset: 0,
+            };
+            let slices = bits::count(mask & !self.uncommitted(part));
+            EXCLUSIVE_SLICES.update(Relaxed, Relaxed, |it| it.saturating_sub(slices));
+        }
         match self.starts_uncommitted {
             true => clear_bits(&self.groups[group].commit_changed, mask),
             false => set_bits(&self.groups[group].commit_changed, mask),
@@ -591,7 +600,11 @@ impl Arena {
         let is_done = unsafe { os::commit(start, size, may_wait) };
         for part in parts(index, count).filter(|_| is_done) {
             let group = &self.groups[part.group];
-            (group.commit_changed).fetch_xor(self.uncommitted(part), Relaxed);
+            let new = self.uncommitted(part);
+            group.commit_changed.fetch_xor(new, Relaxed);
+            if self.is_exclusive {
+                EXCLUSIVE_SLICES.fetch_add(bits::count(new), Relaxed);
+            }
             group.charge(part.mask);
         }
         is_done
@@ -769,6 +782,9 @@ fn commits_eagerly() -> bool {
 /// `None` without the address space to find out.
 #[expect(unsafe_code)]
 fn would_commit(size: usize, may_wait: bool) -> Option<bool> {
+    if !may_wait && !os::may_have_room_to_commit(size) {
+        return Some(false);
+    }
     // SAFETY: the mapping was just made.
     os::reserve(0, size, false).map(|start| unsafe {
         let is_granted = os::commit(start, size, may_wait);
@@ -776,6 +792,9 @@ fn would_commit(size: usize, may_wait: bool) -> Option<bool> {
         is_granted
     })
 }
+
+/// How many slices the exclusive arenas have committed.
+static EXCLUSIVE_SLICES: AtomicUsize = AtomicUsize::new(0);
 
 /// Whether the system would commit `size` bytes, and then a 32nd of the memory in use for the garbage collector.
 /// Memory is low from a 16th on.
@@ -786,7 +805,9 @@ fn leaves_room_to_collect(size: usize, may_wait: bool) -> bool {
     if commits_eagerly() || CREDIT.try_update(Relaxed, Relaxed, spend).is_ok() {
         return true;
     }
-    let credit = (stats::COMMITTED.current() / 64).next_multiple_of(SLICE);
+    // More than this is mostly buffers, which take no memory to collect.
+    let most = 4 * EXCLUSIVE_SLICES.get() * SLICE + (128 << 20);
+    let credit = (stats::COMMITTED.current().min(most) / 64).next_multiple_of(SLICE);
     let Some(is_plenty) = would_commit(size + 4 * credit, false) else {
         return true;
     };
@@ -992,6 +1013,15 @@ pub(crate) fn recommit(span: Span) -> bool {
         .is_some_and(|it| it.commit_exactly(it.index_of(span.start), span.slices, true))
 }
 
+/// Only a hint. The system takes time for each page that it is asked about.
+fn is_resident(address: usize) -> bool {
+    let page = os::page_size();
+    os::resident_units(address / page * page, 1, page) != 0
+}
+
+/// Slices of mappings that were resident when they were freed. `zeroed` clears as many, since they will be filled too.
+static FILLED_SLICES: AtomicUsize = AtomicUsize::new(0);
+
 /// Where a purge keeps the contents, clears those of `count` units that are resident. Otherwise `calloc` would have to,
 /// and the system could no longer take them. Returns a bit for each.
 ///
@@ -1001,6 +1031,14 @@ pub(crate) fn recommit(span: Span) -> bool {
 pub(crate) unsafe fn clear_before_purge(start: usize, count: usize, unit: usize) -> u64 {
     // ASAN may have poisoned the range.
     if !os::PURGE_KEEPS_CONTENTS || cfg!(bun_asan) {
+        return 0;
+    }
+    let size = count * unit;
+    if size >= 16 * SLICE
+        && ![0, size / 2, size - 1]
+            .iter()
+            .any(|it| is_resident(start + it))
+    {
         return 0;
     }
     let resident = os::resident_units(start, count, unit);
@@ -1028,9 +1066,11 @@ pub(crate) fn zeroed(claim: Claim, size: usize, align: usize) -> Claim {
         })
     };
     // A dirty slice may never have been touched. It may also be swapped out, so this does not show that it holds zeros.
-    let absent = |it: Span| it.slices - bits::count(os::resident_units(it.start, it.slices, SLICE));
+    let absent = |it: Span| it.slices * usize::from(!is_resident(it.start + it.size() / 2));
+    let spend = |filled: usize| filled.checked_sub(slices);
     if os::PURGE_KEEPS_CONTENTS
         && nonzero_spans().map(absent).sum::<usize>() > slices / 2
+        && FILLED_SLICES.try_update(Relaxed, Relaxed, spend).is_err()
         && let Some(mapped) = map(slices, align.max(SLICE))
     {
         let clean = |it: Part| bits::count(!arena.groups[it.group].dirty.get() & it.mask);
@@ -1041,7 +1081,15 @@ pub(crate) fn zeroed(claim: Claim, size: usize, align: usize) -> Claim {
     for span in nonzero_spans() {
         let wanted = (claim.span.start + size).saturating_sub(span.start);
         // SAFETY: the span is in the claim, which holds no block yet.
-        unsafe { os::clear(span.start, span.size().min(wanted)) };
+        unsafe {
+            // A page that `clear` only read faults again when it is written, and that interrupts the other threads.
+            let absent = os::absent_tail(span.start, span.slices, SLICE);
+            let (head, tail) = span.split(span.slices - absent);
+            let is_tail_zero =
+                absent != 0 && Opt::PurgeDelay.get() >= 0 && discard(tail.start, tail.size());
+            let rest = if is_tail_zero { head } else { span };
+            os::clear(rest.start, rest.size().min(wanted));
+        }
     }
     Claim {
         nonzero_slices: 0,
@@ -1108,6 +1156,9 @@ pub(crate) unsafe fn release(span: Span, contents: Contents) {
     if let Some(arena) = containing(span.start) {
         arena.release(span, contents);
         return scavenger::did_release(span.slices);
+    }
+    if os::PURGE_KEEPS_CONTENTS && is_resident(span.start + span.size() / 2) {
+        FILLED_SLICES.update(Relaxed, Relaxed, |it| (it + span.slices).min(1024));
     }
     // No purge comes for its record.
     map::find(span.start).inspect(|record| _ = record.give_back_bitmap());

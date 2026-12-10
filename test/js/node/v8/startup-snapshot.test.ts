@@ -268,6 +268,14 @@ describe.each([undefined, "node"])("startup snapshot (argv0: %p)", argv0 => {
       ["awake", 1, ["TypeError", "a"]],
     ],
     [
+      "takes timer ids on the main thread only",
+      `const timers = [1, 2, 3].map(() => setTimeout(() => {}, 1));`,
+      `const worker = new (require("worker_threads").Worker)(\`require("worker_threads").parentPort.postMessage(+setTimeout(() => {}))\`, { eval: true });
+      const id = await new Promise(resolve => worker.once("message", resolve));
+      return [+setTimeout(() => {}) > +timers[2], id < +timers[2]]`,
+      [true, true],
+    ],
+    [
       "keeps a fired timer of a Bun.ModuleGraph",
       `const timer = new Bun.ModuleGraph().run(() => setTimeout(() => {}, 1));`,
       `return timer._destroyed`,

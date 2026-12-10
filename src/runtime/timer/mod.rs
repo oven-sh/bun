@@ -8,7 +8,6 @@ use bun_jsc::JsCell;
 use bun_jsc::virtual_machine::{CancelHotRunTimers, VirtualMachine};
 use bun_threading::Guarded;
 use core::cell::{Cell, UnsafeCell};
-use core::sync::atomic::{AtomicU64, Ordering};
 use std::rc::Rc;
 
 pub(crate) use bun_event_loop::EventLoopTimer::{
@@ -377,13 +376,14 @@ pub(crate) struct All {
     pub(crate) wtf_timers: Guarded<TimerHeap>,
 }
 
-/// The timers of a startup snapshot keep the ids below.
-pub(crate) static FIRST_ID: AtomicU64 = AtomicU64::new(1);
+/// The timers of a startup snapshot keep the ids below, on the main thread only.
+#[thread_local]
+pub(crate) static FIRST_ID: Cell<u64> = Cell::new(1);
 
 impl All {
     pub(crate) fn init() -> Self {
         Self {
-            last_id: Cell::new(FIRST_ID.load(Ordering::Relaxed)),
+            last_id: Cell::new(FIRST_ID.get()),
             first_id_of_hot_run: Cell::new(0),
             thread_id: std::thread::current().id(),
             timers: TimerHeap::default(),

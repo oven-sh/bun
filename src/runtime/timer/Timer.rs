@@ -601,7 +601,7 @@ pub(crate) mod internal_bindings {
     }
 
     pub(crate) fn first_timer_id() -> u64 {
-        crate::timer::FIRST_ID.load(core::sync::atomic::Ordering::Relaxed)
+        crate::timer::FIRST_ID.get()
     }
 
     pub(crate) fn replace_next_timer_id(id: u64) -> u64 {

@@ -135,7 +135,7 @@ fn read_blob(path: &[u8]) -> (u8, &'static [u8]) {
     if !(1..1 << 53).contains(&first_timer_id) {
         fail(FAILURE, format_args!("The startup snapshot is corrupted."));
     }
-    timer::FIRST_ID.store(first_timer_id, Ordering::Relaxed);
+    timer::FIRST_ID.set(first_timer_id);
     (flags, cursor.0)
 }
 

@@ -2669,7 +2669,7 @@ fn execute(plan: &Plan, quiet: bool) -> usize {
             Err(err) if err.get_errno() == E::ENOENT => {}
             Err(err) => {
                 Output::err_generic(
-                    "failed to remove {}: {} <d>({})<r>",
+                    bun_core::pretty_str!(stderr, "failed to remove {}: {} <d>({})<r>"),
                     (
                         bun_core::fmt::escape_control_chars(&plan.path(removal)),
                         BStr::new(err.name()),

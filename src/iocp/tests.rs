@@ -979,13 +979,13 @@ fn dropped_wait_keeps_slot_until_packet_arrives() {
 
 #[test]
 fn read_falls_back_to_event_when_bind_fails() {
-    for call in [
-        Call::CreateIoCompletionPort,
-        Call::SetFileCompletionNotificationModes,
+    for (call, result) in [
+        (Call::CreateIoCompletionPort, WIN32_FAILURE),
+        (Call::NtSetInformationFile, NO_RESOURCES),
     ] {
         let port = Port::new().unwrap();
         let (file, peer) = create_pipe(&port, OverlappedFile::new_exclusive);
-        let _failure = fail(call, 1, WIN32_FAILURE);
+        let _failure = fail(call, 1, result);
         assert_pending_read_completes(&port, &file, &peer);
         assert_pending_read_completes(&port, &file, &peer);
     }
@@ -1106,6 +1106,24 @@ fn shutdown_times_out_when_cancel_is_ignored() {
 }
 
 #[test]
+fn hookable_notification_modes_function_is_not_called() {
+    let port = Port::new().unwrap();
+    let (_guard, call_count) = count_calls(Call::SetFileCompletionNotificationModes);
+
+    let (file, pipe_peer) = create_pipe(&port, OverlappedFile::new_exclusive);
+    assert_pending_read_completes(&port, &file, &pipe_peer);
+
+    let (socket, mut peer) = create_socket_pair();
+    let (registration, events) = register_socket(&port, &socket);
+    registration.set_interest(Readiness::RECEIVE);
+    peer.write_all(b"x").unwrap();
+    run_until(&port, || !events.borrow().is_empty());
+    assert_eq!(events.borrow()[0], Readiness::RECEIVE);
+
+    assert_eq!(call_count.get(), 0);
+}
+
+#[test]
 fn failed_registration_can_be_retried_until_shutdown() {
     let (socket, mut peer) = create_socket_pair();
     peer.write_all(b"x").unwrap();
@@ -1113,7 +1131,7 @@ fn failed_registration_can_be_retried_until_shutdown() {
         (Call::getsockopt, usize::MAX),
         (Call::WSASocketW, usize::MAX),
         (Call::CreateIoCompletionPort, WIN32_FAILURE),
-        (Call::SetFileCompletionNotificationModes, WIN32_FAILURE),
+        (Call::NtSetInformationFile, NO_RESOURCES),
     ] {
         let port = Port::new().unwrap();
         let _failure = fail(call, 1, result);

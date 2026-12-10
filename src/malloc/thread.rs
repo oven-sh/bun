@@ -70,11 +70,12 @@ static INIT_LOCK: Lock = Lock::new();
 
 pub(crate) fn init_process() {
     static IS_DONE: AtomicBool = AtomicBool::new(false);
+    static CAN_ALLOCATE: AtomicBool = AtomicBool::new(false);
     if IS_DONE.load(Acquire) {
         return;
     }
     let guard = INIT_LOCK.lock();
-    if IS_DONE.get() {
+    if CAN_ALLOCATE.get() {
         return;
     }
     os::init();
@@ -87,6 +88,10 @@ pub(crate) fn init_process() {
     }
     map::init();
     arena::reserve_at_start();
+    CAN_ALLOCATE.set(true);
+    // A preloaded library may allocate for this.
+    #[cfg(unix)]
+    os::create_exit_key();
     IS_DONE.store(true, Release);
     drop(guard);
     // The C library may allocate for this.
@@ -117,6 +122,7 @@ impl Thread {
     fn start() -> Option<&'static Thread> {
         init_process();
         if os::tls::get().is_started() {
+            os::call_at_thread_exit(os::tls::get());
             return Some(os::tls::get());
         }
         let thread = THREADS.take()?;

@@ -1,6 +1,5 @@
-# `path.endsWith((t = "/" + name, m = n === undefined, t))`, where that `name` is a text is a guess: the stretch of the guess goes on to the test that alone takes the join,
-# so what is made between the two is made once in each arm. What of it is read behind the arms meets there. Left bound to the arm walked last, `m` stood in front of no use behind the meeting
-# and the verifier stopped the build: the definition of an operand does not dominate the use.
+# `path.endsWith((t = "/" + name, m = n === undefined, t))`: something is made between the join and the test that alone takes it, so the join is made
+# and the test asks of the whole text, not of its parts.
 # f1 = ends
 # -- source: ends.ts
 # function ends(path: string, name: string, n: unknown) {
@@ -14,4 +13,4 @@
 # RUN(ENDS): walk f1 mechanisms=all
 # ENDS-LABEL: code f1:Body
 # ENDS: = TypeTest
-# ENDS: = GetStringCodeUnit
+# ENDS-NOT: = GetStringCodeUnit

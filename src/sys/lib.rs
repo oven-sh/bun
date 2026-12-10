@@ -61,7 +61,7 @@ impl core::fmt::Display for SystemError {
     /// Emits the colorless variant
     /// (`<r>/<red>/<d>/<b>` markup collapsed to nothing) so
     /// `Display` stays side-effect-free. The colored path is handled by
-    /// `bun_core::Output::pretty*` at the call site that prints the error.
+    /// `bun_core::pretty*!` at the call site that prints the error.
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         self.fmt_with_path(&self.path, f)
     }
@@ -4863,7 +4863,7 @@ pub mod macho {
     pub struct segment_command_64 {
         pub cmd: u32,
         pub cmdsize: u32,
-        pub(crate) segname: [u8; 16],
+        pub segname: [u8; 16],
         pub vmaddr: u64,
         pub vmsize: u64,
         pub fileoff: u64,

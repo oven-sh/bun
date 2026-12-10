@@ -1,6 +1,9 @@
+use std::borrow::Cow;
+
 use bun_core::strings::EncodingNonAscii;
 use bun_core::{String as BunString, StringView, strings};
 use bun_jsc::bindgen::{self, JsHeap, JsLocal};
+use bun_jsc::virtual_machine::VirtualMachine;
 use bun_jsc::{JSValue, bun_string_jsc};
 use bun_sys::UV_E;
 
@@ -57,6 +60,36 @@ pub(crate) fn uv_translate_sys_error(errno: f64) -> i32 {
 /// libuv's -4081. `UV_E` is the one table that is libuv-correct everywhere.
 pub(crate) fn ecanceled_error_code() -> i32 {
     -UV_E::CANCELED
+}
+
+pub(crate) fn module_to_fork_in_executable(path: &[u8]) -> Option<BunString> {
+    // A script that an executable runs as `bun`: what it starts is `bun` too, whatever environment it passes on.
+    if bun_core::env_var::feature_flag::BUN_BE_BUN::get().unwrap_or(false) {
+        return Some(BunString::EMPTY);
+    }
+    let vm = VirtualMachine::get();
+    let graph = vm.standalone_module_graph?;
+    if crate::cli::run_compiled::runs_compiled_code() {
+        return None;
+    }
+    let is_absolute = bun_paths::is_absolute(path);
+    let specifier = match is_absolute || path.starts_with(b"./") || path.starts_with(b"../") {
+        true => Cow::Borrowed(path),
+        false => Cow::Owned([b"./", path].concat()),
+    };
+    let module = bun_jsc::web_worker::find_module_in_executable(vm, &specifier).or_else(|| {
+        let entry = bun_jsc::compiled_program::find_entry_point_by_source_path(path)?;
+        Some(bun_jsc::compiled_program::module_key(entry))
+    });
+    if let Some(module) = module {
+        return Some(BunString::clone_utf8(module));
+    }
+    // `__filename` of a bundle is the path that the file had at the build, and the file may still lie there:
+    // `fork(__filename)` starts the program again.
+    if graph.compiled_program.is_none() && is_absolute {
+        return None;
+    }
+    Some(BunString::EMPTY)
 }
 
 /// `extractedSplitNewLines` for ASCII/Latin1 strings.

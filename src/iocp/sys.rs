@@ -16,8 +16,8 @@ use std::sync::OnceLock;
 use bun_sys::windows::{StatusBlock, find_export};
 use bun_windows_sys::ws2_32::{self, SO_PROTOCOL_INFOW, SOL_SOCKET, WSAPROTOCOL_INFOW};
 use bun_windows_sys::{
-    BOOL, BOOLEAN, DWORD, FILETIME, HANDLE, INFINITE, INVALID_HANDLE_VALUE, IO_STATUS_BLOCK,
-    NT_SUCCESS, NTSTATUS, ULONG, Win32Error,
+    BOOL, BOOLEAN, DWORD, FILE_INFORMATION_CLASS, FILETIME, HANDLE, INFINITE, INVALID_HANDLE_VALUE,
+    IO_STATUS_BLOCK, NT_SUCCESS, NTSTATUS, ULONG, Win32Error, ntdll,
 };
 
 /// `FILE_IO_COMPLETION_INFORMATION`
@@ -99,7 +99,6 @@ unsafe extern "system" {
         CompletionKey: usize,
         NumberOfConcurrentThreads: DWORD,
     ) -> HANDLE;
-    safe fn SetFileCompletionNotificationModes(FileHandle: HANDLE, Flags: u8) -> BOOL;
     safe fn CreateWaitableTimerExW(
         lpTimerAttributes: Option<&Infallible>,
         lpTimerName: Option<&Infallible>,
@@ -228,13 +227,28 @@ pub(crate) fn bind_file(port: &OwnedHandle, file: HANDLE, key: usize) -> Result<
     Ok(())
 }
 
-pub(crate) const FILE_SKIP_COMPLETION_PORT_ON_SUCCESS: u8 = 1;
-pub(crate) const FILE_SKIP_SET_EVENT_ON_HANDLE: u8 = 2;
+pub(crate) const FILE_SKIP_COMPLETION_PORT_ON_SUCCESS: ULONG = 1;
+pub(crate) const FILE_SKIP_SET_EVENT_ON_HANDLE: ULONG = 2;
 
 /// Permanent and per file object, like `bind_file`.
-pub(crate) fn set_notification_modes(file: HANDLE, modes: u8) -> Result<(), Win32Error> {
-    if SetFileCompletionNotificationModes(file, modes) == 0 {
-        return Err(Win32Error::get());
+///
+/// What `SetFileCompletionNotificationModes` does. Some software that hooks that function crashes when Bun calls it.
+pub(crate) fn set_notification_modes(file: HANDLE, mut modes: ULONG) -> Result<(), Win32Error> {
+    const FileIoCompletionNotificationInformation: FILE_INFORMATION_CLASS =
+        FILE_INFORMATION_CLASS(41);
+    let mut io: IO_STATUS_BLOCK = bun_core::ffi::zeroed();
+    // SAFETY: both pointers are valid for the call, which is synchronous. `FILE_IO_COMPLETION_NOTIFICATION_INFORMATION` is one `ULONG`.
+    let status = unsafe {
+        ntdll::NtSetInformationFile(
+            file,
+            &raw mut io,
+            (&raw mut modes).cast(),
+            size_of::<ULONG>() as ULONG,
+            FileIoCompletionNotificationInformation,
+        )
+    };
+    if !NT_SUCCESS(status) {
+        return Err(Win32Error::from_ntstatus(status));
     }
     Ok(())
 }

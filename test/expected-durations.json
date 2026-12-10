@@ -51865,6 +51865,10 @@
     "default": 3400,
     "asan": 13600
   },
+  "aot/iterator-helpers-of-another-realm.test.ts": {
+    "default": 2500,
+    "asan": 10000
+  },
   "aot/joins-with-equal-arms.test.ts": {
     "default": 1800,
     "asan": 7200

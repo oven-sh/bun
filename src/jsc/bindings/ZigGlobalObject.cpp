@@ -49,6 +49,7 @@
 #include "JavaScriptCore/JSModuleNamespaceObject.h"
 #include "JavaScriptCore/JSModuleNamespaceObjectInlines.h"
 #include "JavaScriptCore/JSModuleRecord.h"
+#include "SharedNative.h"
 #include <wtf/BitVector.h>
 #include "JavaScriptCore/JSNativeStdFunction.h"
 #include "JavaScriptCore/JSIteratorPrototype.h"
@@ -1579,12 +1580,34 @@ void GlobalObject::reportUncaughtExceptionAtEventLoop(JSGlobalObject* globalObje
 
 extern "C" void Bun__handleHandledPromise(Zig::GlobalObject* JSGlobalObject, JSC::JSPromise* promise);
 
-// A rejection is reported by the thread that rejected. What has been reported is known to the realm's queue.
+// A rejection waits in the queue of the thread that rejected, then in that of the thread that made the promise, which reports it.
+// What has been reported is known to the realm's queue.
 static ALWAYS_INLINE std::pair<Bun::RejectedPromiseQueue&, JSCell*> rejectedPromisesOfThread(GlobalObject* globalObject, Bun::RejectedPromiseQueue& queueOfRealm)
 {
     if (auto* state = Bun::threadState(globalObject->vm())) [[unlikely]]
         return { state->rejectedPromises, state->ownerOfRejectedPromises };
     return { queueOfRealm, globalObject };
+}
+
+// When another thread rejects a promise, the one that made it can be just about to add a handler.
+static NEVER_INLINE void leaveRejectionToThreadOfPromise(GlobalObject* globalObject, Bun::RejectedPromiseQueue& queueOfRealm, JSPromise* promise, JSObject* rejectionOwner)
+{
+    VM& vm = globalObject->vm();
+    Bun::postToThreadOf(promise, [realm = Strong<GlobalObject>(vm, globalObject), &queueOfRealm, promise = Strong<JSPromise>(vm, promise), rejectionOwner = Strong<JSObject>(vm, rejectionOwner)] {
+        auto [queue, owner] = rejectedPromisesOfThread(realm.get(), queueOfRealm);
+        queue.append(realm->vm(), owner, promise.get(), rejectionOwner.get());
+    });
+}
+
+// On the thread that has reported it, so that the two events come in order.
+static NEVER_INLINE void didHandleReportedRejection(GlobalObject* globalObject, JSPromise* promise)
+{
+    VM& vm = globalObject->vm();
+    if (!Bun::belongsToAnotherThread(promise))
+        return Bun__handleHandledPromise(globalObject, promise);
+    Bun::postToThreadOf(promise, [realm = Strong<GlobalObject>(vm, globalObject), promise = Strong<JSPromise>(vm, promise)] {
+        Bun__handleHandledPromise(realm.get(), promise.get());
+    });
 }
 
 void GlobalObject::promiseRejectionTracker(JSGlobalObject* obj, JSC::JSPromise* promise,
@@ -1606,7 +1629,7 @@ void GlobalObject::promiseRejectionTracker(JSGlobalObject* obj, JSC::JSPromise* 
     case JSPromiseRejectionOperation::Handle:
         // Reported as unhandled before it got this handler: queue the rejectionHandled event.
         if (queue.didHandle(owner, promise) || (&queue != &queueOfRealm && queueOfRealm.wasReported(promise)))
-            Bun__handleHandledPromise(globalObj, promise);
+            didHandleReportedRejection(globalObj, promise);
         break;
     }
 }
@@ -1616,9 +1639,8 @@ JSC_DEFINE_CUSTOM_GETTER(errorConstructorPrepareStackTraceGetter,
         JSC::PropertyName))
 {
     Zig::GlobalObject* thisObject = uncheckedDowncast<Zig::GlobalObject>(lexicalGlobalObject);
-    if (thisObject->m_errorConstructorPrepareStackTraceValue) {
-        return JSValue::encode(thisObject->m_errorConstructorPrepareStackTraceValue.get());
-    }
+    if (JSValue value = thisObject->m_errorConstructorPrepareStackTraceValue.get())
+        return JSValue::encode(value);
 
     return JSValue::encode(thisObject->m_errorConstructorPrepareStackTraceInternalValue.get(thisObject));
 }
@@ -2268,6 +2290,8 @@ JSC_DEFINE_HOST_FUNCTION(jsBunPokePromiseAsHandled, (JSGlobalObject*, CallFrame*
 // isReadableStream()/isWritableStream() first, so the argument is always one of the two.
 JSC_DEFINE_HOST_FUNCTION(jsWebStreamClosedPromise, (JSGlobalObject * globalObject, CallFrame* callFrame))
 {
+    if (Bun::throwIfOfAnotherThread(globalObject, callFrame->argument(0))) [[unlikely]]
+        return {};
     JSValue streamValue = callFrame->argument(0);
     if (auto* readable = dynamicDowncast<WebCore::JSReadableStream>(streamValue))
         return JSValue::encode(Bun::WebStreams::webStreamClosedPromise(globalObject, readable));
@@ -2283,6 +2307,8 @@ JSC_DEFINE_HOST_FUNCTION(jsWebStreamClosedPromise, (JSGlobalObject * globalObjec
 // never sets kControllerErrorFunction on one), so the throw below is reachable, not dead code.
 JSC_DEFINE_HOST_FUNCTION(jsWebStreamControllerError, (JSGlobalObject * globalObject, CallFrame* callFrame))
 {
+    if (Bun::throwIfOfAnotherThread(globalObject, callFrame->argument(0))) [[unlikely]]
+        return {};
     auto scope = DECLARE_THROW_SCOPE(getVM(globalObject));
     JSValue streamValue = callFrame->argument(0);
     JSValue error = callFrame->argument(1);
@@ -3367,6 +3393,7 @@ JSC::JSObject* GlobalObject::processEnvObject()
     JSObject* env = Bun::createEnvironmentVariablesMap(this);
     RETURN_IF_EXCEPTION(scope, nullptr);
     // The Windows builtin can run user code that reads process.env and builds it first.
+    JSC::CellLocker locker { this };
     if (JSObject* existing = m_processEnvObject.get())
         return existing;
     m_processEnvObject.set(vm, this, env);
@@ -3874,6 +3901,10 @@ void GlobalObject::handleRejectedPromises()
             auto* promise = static_cast<JSC::JSPromise*>(promises.at(i).asCell());
             if (promise->isHandled())
                 continue;
+            if (Bun::belongsToAnotherThread(promise)) [[unlikely]] {
+                leaveRejectionToThreadOfPromise(this, m_aboutToBeNotifiedRejectedPromises, promise, rejectionOwners.at(i).getObject());
+                continue;
+            }
             // From here on a handler on this promise is late: promiseRejectionTracker(Handle) owes it 'rejectionHandled'.
             if (!m_aboutToBeNotifiedRejectedPromises.markReported(this, promise))
                 continue;
@@ -5027,6 +5058,8 @@ JSFunction* GlobalObject::thenable(Zig::FFIFunction handler)
         JSFunction* function = slot.get();
         if (!function) {
             function = JSC::JSFunction::create(vm, this, 2, String(), handler, ImplementationVisibility::Public);
+            // Two threads can fill the same slot. The function that loses it is made again.
+            JSC::publicationFence();
             slot.set(vm, this, function);
             return function;
         }
@@ -5180,6 +5213,7 @@ void GlobalObject::addDerivedRealm(JSC::JSGlobalObject* realm)
 {
     if (!isBunTest)
         return;
+    JSC::CellLocker locker { this };
     if (m_derivedRealms.size() == m_derivedRealms.capacity())
         m_derivedRealms.removeAllMatching([](auto& derived) { return !derived; });
     m_derivedRealms.append(JSC::Weak<JSC::JSGlobalObject>(realm));

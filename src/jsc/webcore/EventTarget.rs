@@ -117,6 +117,8 @@ struct Listeners {
     groups: RefCell<SmallVec<[Group; 1]>>,
     next_id: Cell<u64>,
     has_had_capture: Cell<bool>,
+    /// Script sees what is in the first slot, a target of another thread, in its place.
+    is_stand_in: Cell<bool>,
     first_is_taken: Cell<bool>,
     others_taken: Cell<u32>,
     /// An index in `otherKept`. What is there is the index of the next free one, or nothing if none from here on has been used.
@@ -206,9 +208,19 @@ impl EventTarget {
     fn as_seen_by_script<'a>(&self, this: Target<'a>, heap: &JsHeap<'a>) -> JsLocal<'a, JSObject> {
         if self.overrides.is_global_scope {
             this.realm(heap).global_object_value()
+        } else if self.listeners.get().is_some_and(|it| it.is_stand_in.get()) {
+            Self::kept(this, heap, Slot(0)).expect("it is never released")
         } else {
             this.as_value()
         }
+    }
+
+    /// `this` is new.
+    pub(super) fn stand_in_for<'a>(this: Target<'a>, heap: &JsHeap<'a>, original: Target<'a>) {
+        let target = this.payload_guard();
+        target.listeners().first_is_taken.set(true);
+        target.listeners().is_stand_in.set(true);
+        js::set_first_kept(this, heap, original.as_value().as_value());
     }
 
     fn listeners(&self) -> &Listeners {
@@ -529,7 +541,7 @@ impl EventTarget {
     }
 
     pub(crate) fn global_scope_for<'a>(heap: &JsHeap<'a>, this: JsLocal<'a>) -> Option<Target<'a>> {
-        Some(GlobalScope::target(heap.realm_of_global_receiver(this)?))
+        GlobalScope::target(heap.realm_of_global_receiver(this)?)
     }
 
     /// An event answers its target.
@@ -656,10 +668,10 @@ impl EventTarget {
     ) -> Result<'a, JsLocal<'a>> {
         let this = match heap.realm_of_global_object(value) {
             Some(realm) => GlobalScope::target(realm),
-            None => match value.as_wrapper::<Self>() {
-                Some(this) => this,
-                None => return Ok(JsLocal::UNDEFINED),
-            },
+            None => value.as_wrapper::<Self>(),
+        };
+        let Some(this) = this else {
+            return Ok(JsLocal::UNDEFINED);
         };
         let target = this.payload_guard();
         let listeners = target.listeners.get();
@@ -816,6 +828,7 @@ pub(crate) fn get_event_listeners<'a>(
     kind: EventType<'a>,
 ) -> Result<'a, JsLocal<'a, JSArray>> {
     let heap = &cx.heap;
+    let target = JsLocal::new(&cx.heap, target.to_js().or_stand_in());
     let Some(this) = target.as_wrapper::<EventTarget>() else {
         return Err(heap.error_with_code(
             ErrorCode::INVALID_ARG_TYPE,
@@ -840,6 +853,7 @@ pub(crate) fn count_event_listeners<'a>(
     target: JsLocal<'a>,
     kind: JsLocal<'a>,
 ) -> JsResult<Option<u32>> {
+    let target = JsLocal::new(&cx.heap, target.to_js().or_stand_in());
     let Some(this) = target.as_wrapper::<EventTarget>() else {
         return Ok(None);
     };

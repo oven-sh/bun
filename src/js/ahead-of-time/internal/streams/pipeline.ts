@@ -86,7 +86,7 @@ function areControllersAsBuilt(): boolean {
     isAbortedOfSignalsAsBuilt()
   ))
     return false;
-  if (Controller === undefined) {
+  if (Controller === undefined || (USES_THREADS && (!signalOfController || !abortController))) {
     Controller = AbortController;
     signalOfController = ObjectGetOwnPropertyDescriptor(Controller.prototype, "signal")!.get;
     abortController = Controller.prototype.abort;

@@ -31,6 +31,8 @@ pub mod native;
 #[path = "bindgen/reg_exp.rs"]
 mod reg_exp;
 pub use reg_exp::{Captures, JsRegExp, RegExpObject};
+#[path = "bindgen/threads.rs"]
+pub mod threads;
 
 /// Makes `'a` invariant, so two calls' lifetimes never unify.
 type InvariantLifetime<'a> = PhantomData<fn(&'a ()) -> &'a ()>;
@@ -733,10 +735,14 @@ impl<'a, T> JsLocal<'a, T> {
     pub fn as_class_ref<C: JsClass>(self) -> Option<WrapperGuard<'a, C>> {
         // The guard copies the value, which the call holds for 'a.
         let WrapperGuard {
-            native, wrapper, ..
+            native,
+            locker,
+            wrapper,
+            ..
         } = C::from_js(&self.0)?;
         Some(WrapperGuard {
             native,
+            locker,
             wrapper,
             _value: PhantomData,
         })
@@ -1682,6 +1688,15 @@ fn rooted_value(root: &Strong) -> JSValue {
 }
 
 impl<T: JsPayload> StrongWrapper<T> {
+    pub fn in_heap<'a>(wrapper: JsWrapper<'a, T>, heap: &JsHeap<'a>) -> Self {
+        Self::new(wrapper, heap.global_object())
+    }
+
+    pub fn get<'a>(&self, _: &JsHeap<'a>) -> JsWrapper<'a, T> {
+        let cell = NonNull::new(self.to_js().encoded() as *mut c_void).expect("it is a wrapper");
+        JsWrapper(cell, PhantomData, PhantomData)
+    }
+
     pub fn new(wrapper: JsWrapper<'_, T>, global: &JSGlobalObject) -> Self {
         const { assert!(T::SHARED_THIS) };
         Self(Strong::create(wrapper.to_js(), global), PhantomData)

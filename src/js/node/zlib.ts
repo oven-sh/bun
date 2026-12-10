@@ -164,6 +164,9 @@ function zlibBufferOnEnd(this: $Node.ZlibBase) {
 type Init = (handle: any, opts: ZlibOptions | undefined, mode: number, writeState: Uint32Array) => void;
 const idleHandles: Record<number, ZlibHandle | undefined> = { __proto__: null } as {};
 const unusedWriteState = new Uint32Array(2);
+function newIdleHandles(): typeof idleHandles {
+  return { __proto__: null } as {};
+}
 
 // Nothing if it takes a stream.
 function zlibBufferSyncAtOnce(
@@ -185,12 +188,13 @@ function zlibBufferSyncAtOnce(
     if (!isAnyArrayBuffer(buffer)) return;
     buffer = Buffer.from(buffer) as Buffer;
   }
+  const idle = USES_THREADS ? require("internal/threads").ofThread(newIdleHandles) : idleHandles;
   // Taken out, as the getter of an option may get here again, and a handle that `init` fails for is closed.
-  const handle = idleHandles[mode] ?? new Handle(mode);
-  idleHandles[mode] = undefined;
-  init(handle, opts, mode, unusedWriteState);
+  const handle = idle[mode] ?? new Handle(mode);
+  idle[mode] = undefined;
+  init(handle, opts, mode, USES_THREADS ? new Uint32Array(2) : unusedWriteState);
   const output = handle.writeAllSync(buffer, maxOutputLength);
-  idleHandles[mode] = handle;
+  idle[mode] = handle;
   return output;
 }
 
@@ -1019,11 +1023,12 @@ function initBrotli(
 ) {
   $assert(mode === BROTLI_DECODE || mode === BROTLI_ENCODE);
 
-  TypedArrayPrototypeFill.$call(brotliInitParamsArray, -1);
+  const initParamsArray = USES_THREADS ? new Uint32Array(kMaxBrotliParam + 1) : brotliInitParamsArray;
+  TypedArrayPrototypeFill.$call(initParamsArray, -1);
   if (opts?.params) {
     ArrayPrototypeForEach.$call(ObjectKeys(opts.params), origKey => {
       const key = +origKey;
-      if (NumberIsNaN(key) || key < 0 || key > kMaxBrotliParam || (brotliInitParamsArray[key] | 0) !== -1) {
+      if (NumberIsNaN(key) || key < 0 || key > kMaxBrotliParam || (initParamsArray[key] | 0) !== -1) {
         throw $ERR_BROTLI_INVALID_PARAM(origKey);
       }
 
@@ -1031,13 +1036,13 @@ function initBrotli(
       if (typeof value !== "number" && typeof value !== "boolean") {
         throw $ERR_INVALID_ARG_TYPE("options.params[key]", "number", opts.params![origKey]);
       }
-      brotliInitParamsArray[key] = +value;
+      initParamsArray[key] = +value;
     });
   }
 
   const dictionary = validateDictionary(opts?.dictionary);
 
-  if (!handle.init(brotliInitParamsArray, writeState, processCallback, dictionary)) {
+  if (!handle.init(initParamsArray, writeState, processCallback, dictionary)) {
     throw $ERR_ZLIB_INITIALIZATION_FAILED();
   }
 }
@@ -1081,6 +1086,7 @@ function initZstd(handle: $Bindgen.NativeZstd, opts: ZlibOptions | undefined, mo
   if (opts?.params) {
     initParamsArray = mode === ZSTD_COMPRESS ? zstdInitCParamsArray : zstdInitDParamsArray;
     const maxParam = mode === ZSTD_COMPRESS ? kMaxZstdCParam : kMaxZstdDParam;
+    if (USES_THREADS) initParamsArray = new Uint32Array(maxParam + 1);
     initParamsArray.fill(-1);
     ObjectKeys(opts.params).forEach(origKey => {
       const key = +origKey;

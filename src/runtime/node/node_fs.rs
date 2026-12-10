@@ -6442,7 +6442,8 @@ impl NodeFS {
             return match args.encoding {
                 Encoding::Buffer => {
                     if flavor == Flavor::Sync && string_type == ReadFileStringType::Default {
-                        if let Some(vm) = self.vm {
+                        // With threads this runs without access to the heap.
+                        if let Some(vm) = self.vm.filter(|_| !bun_core::js_threads::enabled()) {
                             // Attempt to create the buffer in JSC's heap.
                             // This avoids creating a WastefulTypedArray.
                             let global = vm.global();
@@ -7232,12 +7233,7 @@ impl NodeFS {
             .map_err(|err| err.with_path(args.path.slice()))
     }
 
-    pub(crate) fn watch_file(
-        &mut self,
-        args: args::WatchFile,
-        flavor: Flavor,
-    ) -> Maybe<ret::WatchFile> {
-        debug_assert!(flavor == Flavor::Sync);
+    pub(crate) fn watch_file(args: args::WatchFile) -> Maybe<ret::WatchFile> {
         // `create_stat_watcher` consumes `args` (the `PathLike` is moved into
         // the new `StatWatcher`); capture what the error path needs first.
         // `BackRef` is `Copy` — copy out so the borrow detaches from `args`.
@@ -7291,7 +7287,7 @@ impl NodeFS {
         }
     }
 
-    pub(crate) fn watch(&mut self, args: args::Watch<'_>, _: Flavor) -> Maybe<ret::Watch> {
+    pub(crate) fn watch(args: args::Watch<'_>) -> Maybe<ret::Watch> {
         args.create_fs_watcher()
     }
 

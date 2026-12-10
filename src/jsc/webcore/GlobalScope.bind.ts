@@ -10,6 +10,7 @@ const ofRealm = { static: true, capability: "heap" } as const;
 /** What the global object has as a target of events and as that of a worker. Script never gets it. */
 export const GlobalScope = b.class({
   rustPath: "crate::webcore::GlobalScope",
+  threads: "any",
   internalFields: {
     eventTarget: b.instance(() => EventTarget),
     environmentData: b.any,

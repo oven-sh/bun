@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/node/worker_threads.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 0015c16a1fbec48c43337ae2d85d7da34e1bb5434c40537144342f96a3bc484b.
+// Written against that file with the SHA-256 1478113db04d3e91c81d9e58a6696b9352c00fa246f09c9629587d241bba2fb8.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 declare const self: EventTarget & {
@@ -950,7 +950,9 @@ class Worker extends EventEmitter {
       this.#publicPort = publicChannel.port1;
       const parentPortForWorker = publicChannel.port2;
       const workerDataWrapper: any = {
-        [BUN_WORKER_MESSAGING_KEY]: portToWorker,
+        // The hub's ports are the main thread's: postMessageToThread() does not reach the Worker of a Thread.
+        [BUN_WORKER_MESSAGING_KEY]:
+          USES_THREADS && require("internal/threads").onSpawnedThread() ? undefined : portToWorker,
         [BUN_WORKER_PARENT_PORT_KEY]: parentPortForWorker,
         data: options.workerData,
       };
@@ -1000,8 +1002,10 @@ class Worker extends EventEmitter {
     }
     // threadId is only assigned once the WebWorker exists; register the hub-side
     // control port with the messaging hub now.
-    this.#messagingThreadId = this.#worker.threadId;
-    messaging.registerMainThreadPort(this.#messagingThreadId, portToMain);
+    if (!(USES_THREADS && require("internal/threads").onSpawnedThread())) {
+      this.#messagingThreadId = this.#worker.threadId;
+      messaging.registerMainThreadPort(this.#messagingThreadId, portToMain);
+    }
     // The transfer is committed - release fds that were transferred but are
     // not referenced from workerData (nothing will deserialize them).
     options[kFinalizeJSTransferables]?.();

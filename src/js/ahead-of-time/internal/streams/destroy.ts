@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/internal/streams/destroy.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 f6725044ad4f72ea8329fcc94f5f615eaa3f9be7496a901a42e9ba946e4e91e0.
+// Written against that file with the SHA-256 7e716d85371e8b61d5432a85370828334f5733bde03b9a76e2d755999de77703.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 "use strict";
@@ -86,6 +86,7 @@ function checkError(err: Error | null | undefined, w: WritableState | undefined,
 // Backwards compat. cb() is undocumented and unused in core but
 // unfortunately might be used by modules.
 const destroy = function destroy(this: $Node.StreamWithState, err?: Error | null, cb?: $Node.ErrorCallback) {
+  if (USES_THREADS) require("internal/threads").checkOwner(this, "A stream");
   const r: ReadableState | undefined = this._readableState;
   const w: WritableState | undefined = this._writableState;
   // With duplex streams we use the writable side for state.
@@ -129,6 +130,7 @@ function _destroy(self: $Node.StreamWithState, err: Error | null | undefined, cb
   let called = false;
 
   function onDestroy(err?: Error | null) {
+    if (USES_THREADS) require("internal/threads").checkOwner(self, "A stream");
     if (called) {
       return;
     }
@@ -374,6 +376,7 @@ function constructNT(stream: $Node.StreamWithState) {
   let called = false;
 
   function onConstruct(err?: Error | null) {
+    if (USES_THREADS) require("internal/threads").checkOwner(stream, "A stream");
     if (called) {
       errorOrDestroy(stream, err ?? $ERR_MULTIPLE_CALLBACK());
       return;

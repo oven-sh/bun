@@ -1,12 +1,13 @@
 use bun_jsc::bindgen::{JsScope, JsWrapper};
 use bun_jsc::event_loop::QueuedImmediate;
 use bun_jsc::virtual_machine::VirtualMachine;
-use bun_jsc::{JSValue, JsCell, JsThread, ScriptTimer, WrapperGuard};
+use bun_jsc::{JSGlobalObject, JSValue, JsCell, JsResult, JsThread, ScriptTimer, WrapperGuard};
 use bun_ptr::{RefCount, RefPtr};
 
 use crate::generated_bindgen::timer::js_Immediate as js;
 use crate::jsc_hooks::timer_all_of;
 
+use super::across_threads::{Request, SharedState};
 use super::js_timer::{self, Armed, WaitsIn};
 use super::{Clock, EventLoopTimer, EventLoopTimerTag};
 
@@ -18,6 +19,7 @@ pub(crate) struct ImmediateObject {
     event_loop_timer: ScriptTimer,
     pub(crate) id: u64,
     phase: JsCell<Phase>,
+    shared: SharedState,
 }
 
 enum Phase {
@@ -45,6 +47,7 @@ impl ImmediateObject {
             event_loop_timer: ScriptTimer::new(tag, clock, vm, cx.context()),
             id,
             phase: JsCell::new(Phase::Done),
+            shared: SharedState::new(),
         });
         let queued = (clock == Clock::Real).then(|| immediate.clone());
         let wrapper = js::wrap(immediate, global);
@@ -87,6 +90,15 @@ impl ImmediateObject {
         }
     }
 
+    fn finish(&self) {
+        self.shared.set_destroyed(true);
+        self.phase.set(Phase::Done);
+    }
+
+    fn may_run(&self, vm: &VirtualMachine) -> bool {
+        js_timer::may_run(&self.event_loop_timer, vm) && !self.shared.has(Request::Cancel)
+    }
+
     fn dequeue(&self) -> Option<Armed> {
         match self.phase.replace(Phase::Dequeued) {
             Phase::Live(armed) => Some(armed),
@@ -103,7 +115,7 @@ impl ImmediateObject {
             let arguments = js::arguments_take_cached(this, vm.global());
             js_timer::call(vm, self.id, this, callback, arguments, thrown)
         });
-        self.phase.set(Phase::Done);
+        self.finish();
         threw
     }
 
@@ -112,7 +124,7 @@ impl ImmediateObject {
         let Some(armed) = queued.dequeue() else {
             return false;
         };
-        if !js_timer::may_run(&queued.event_loop_timer, vm)
+        if !queued.may_run(vm)
             || (!armed.holds_loop() && !vm.is_event_loop_alive_excluding_immediates())
         {
             return false;
@@ -148,7 +160,7 @@ impl ImmediateObject {
             };
             WrapperGuard::from_parts(armed.this(), core::ptr::NonNull::new_unchecked(native))
         };
-        if !js_timer::may_run(&immediate.event_loop_timer, vm) {
+        if !immediate.may_run(vm) {
             js_timer::did_cancel(vm, immediate.id);
             return immediate.cancel();
         }
@@ -159,33 +171,66 @@ impl ImmediateObject {
     /// It stays in the loop's queue, which skips it.
     pub(super) fn cancel(&self) {
         self.event_loop_timer.disarm();
-        self.phase.set(Phase::Done);
+        self.finish();
+    }
+
+    /// `clearImmediate(value)`, on any thread.
+    pub(super) fn clear(value: JSValue) {
+        // SAFETY: it is what `[Symbol.dispose]()` does.
+        if let Some(immediate) = unsafe { js::from_js_of_any_thread(&value) } {
+            immediate.cancel_from_any_thread(value);
+        }
+    }
+
+    fn cancel_from_any_thread(&self, this: JSValue) {
+        if !self.shared.ask_owner(this, Request::Cancel, Self::catch_up) {
+            self.cancel();
+        }
+    }
+
+    fn catch_up(_: &JSGlobalObject, this: JSValue) -> JsResult<()> {
+        let immediate = js::from_js(&this).expect("this thread's");
+        immediate.shared.take(Request::CatchUp);
+        if immediate.shared.has(Request::Cancel) {
+            immediate.cancel();
+        }
+        immediate.hold_loop_if(immediate.shared.refd());
+        Ok(())
+    }
+
+    fn hold_loop_if(&self, refd: bool) {
+        self.phase.with_mut(|phase| match phase {
+            Phase::Live(armed) if refd => armed.hold_loop(VirtualMachine::get(), self.waits_in()),
+            Phase::Live(armed) => armed.release_loop(),
+            Phase::Dequeued | Phase::Done => {}
+        });
+    }
+
+    fn set_refd(&self, this: JSValue, refd: bool) -> JSValue {
+        self.shared.set_refd(refd);
+        if !(self.shared).ask_owner(this, Request::CatchUp, Self::catch_up) {
+            self.hold_loop_if(refd);
+        }
+        this
     }
 
     pub(crate) fn do_ref(&self, this_value: JsWrapper<'_, Self>) -> JSValue {
-        self.phase.with_mut(|phase| {
-            if let Phase::Live(armed) = phase {
-                armed.hold_loop(VirtualMachine::get(), self.waits_in());
-            }
-        });
-        this_value.to_js()
+        self.set_refd(this_value.to_js(), true)
     }
 
     pub(crate) fn do_unref(&self, this_value: JsWrapper<'_, Self>) -> JSValue {
-        self.phase.with_mut(|phase| {
-            if let Phase::Live(armed) = phase {
-                armed.release_loop();
-            }
-        });
-        this_value.to_js()
+        self.set_refd(this_value.to_js(), false)
     }
 
-    pub(crate) fn has_ref(&self) -> bool {
-        matches!(self.phase.get(), Phase::Live(armed) if armed.holds_loop())
+    pub(crate) fn has_ref(&self, this_value: JsWrapper<'_, Self>) -> bool {
+        self.shared.refd()
+            && !self.shared.is_destroyed()
+            && (this_value.to_js().belongs_to_another_thread()
+                || matches!(self.phase.get(), Phase::Live(_)))
     }
 
     pub(crate) fn get_destroyed(&self) -> bool {
-        matches!(self.phase.get(), Phase::Done)
+        self.shared.is_destroyed()
     }
 
     /// No `clear*` function takes it.
@@ -193,7 +238,7 @@ impl ImmediateObject {
         self.id
     }
 
-    pub(crate) fn dispose(&self, _cx: &mut JsScope<'_>) {
-        self.cancel();
+    pub(crate) fn dispose(&self, this_value: JsWrapper<'_, Self>, _cx: &mut JsScope<'_>) {
+        self.cancel_from_any_thread(this_value.to_js());
     }
 }

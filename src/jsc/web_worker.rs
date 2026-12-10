@@ -566,6 +566,7 @@ impl WorkerThread {
         log!("[{}] join", self.execution_context_id);
         // A panic on the worker thread has already been reported by the panic
         // hook; the join result carries nothing further.
+        let _blocking = crate::js_threads::Blocking::enter();
         let _ = handle.join();
         true
     }

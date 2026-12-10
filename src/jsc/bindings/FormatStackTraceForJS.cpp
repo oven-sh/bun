@@ -794,7 +794,9 @@ JSC_DEFINE_HOST_FUNCTION(errorConstructorFuncAppendStackTrace, (JSC::JSGlobalObj
 
     if (source->stackTrace()) {
         destination->stackTrace()->appendVector(*source->stackTrace());
-        source->stackTrace()->clear();
+        // Frames that a materialized error still has are being formatted, maybe by another thread.
+        if (!JSC::threadsEnabled() || !source->hasMaterializedErrorInfo())
+            source->stackTrace()->clear();
     }
 
     return JSC::JSValue::encode(jsUndefined());
@@ -927,6 +929,11 @@ JSC_DEFINE_HOST_FUNCTION(errorConstructorFuncCaptureStackTrace, (JSC::JSGlobalOb
 
     if (auto* instance = dynamicDowncast<JSC::ErrorInstance>(errorObject)) {
         JSC::CellLocker locker { instance };
+        if (JSC::threadsEnabled() && instance->hasMaterializedErrorInfo()) [[unlikely]] {
+            // Waits for a thread that is formatting the old frames, which would store its result over the new one.
+            instance->materializeErrorInfoIfNeeded(vm);
+            RETURN_IF_EXCEPTION(scope, {});
+        }
         if (instance->hasMaterializedErrorInfo()) {
             // Error info was already materialized (e.g. .stack was previously accessed).
             // Don't call setStackFrames — it would leave m_errorInfoMaterialized=true with

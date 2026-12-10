@@ -23,18 +23,13 @@ impl<'a, const TS: bool> P<'a, '_, TS> {
     /// - Wraps code with await in async IIFE with variable hoisting
     ///
     /// `directives` is the prologue of the line. The transform puts it back in front of the
-    /// statements. Returns `false` when it left `parts` as they were and did not place it.
+    /// statements.
     pub(crate) fn apply_repl_transforms<'bump>(
         &mut self,
         parts: &mut BumpVec<'bump, js_ast::Part>,
         bump: &'bump Bump,
         directives: &[Stmt],
-    ) -> Result<bool, bun_alloc::AllocError> {
-        // Skip transform if there's a top-level return (indicates module pattern)
-        if self.has_top_level_return {
-            return Ok(false);
-        }
-
+    ) -> Result<(), bun_alloc::AllocError> {
         // Collect all statements
         let mut total_stmts_count: usize = directives.len();
         for part in parts.iter() {
@@ -42,7 +37,7 @@ impl<'a, const TS: bool> P<'a, '_, TS> {
         }
 
         if total_stmts_count == 0 {
-            return Ok(true);
+            return Ok(());
         }
 
         // Collect all statements into a single array
@@ -68,7 +63,7 @@ impl<'a, const TS: bool> P<'a, '_, TS> {
 
         // Apply transform with is_async based on presence of top-level await
         self.repl_transform_with_hoisting(parts, all_stmts, bump, has_top_level_await)?;
-        Ok(true)
+        Ok(())
     }
 
     /// Transform code with hoisting and IIFE wrapper
@@ -250,10 +245,14 @@ impl<'a, const TS: bool> P<'a, '_, TS> {
                     //   import { a, b } from 'mod' -> var {a, b} = await import('mod')
                     //   import * as X from 'mod'   -> var X = await import('mod')
                     //   import 'mod'              -> await import('mod')
-                    let path_str: &'a [u8] = self.import_records.items()
-                        [import_data.import_record_index as usize]
-                        .path
-                        .text;
+                    let record =
+                        &self.import_records.items()[import_data.import_record_index as usize];
+                    let (path_str, phase) = (record.path.text, record.phase);
+                    let options = record.loader.map_or(Expr::EMPTY, |loader| {
+                        use crate::lower::import_meta_glob::object_of;
+                        let name = E::String::init(loader.type_attribute().as_bytes());
+                        object_of(b"with", object_of(b"type", Expr::init(name, stmt.loc)))
+                    });
                     let str_expr = self.new_expr(
                         E::String {
                             data: path_str.into(),
@@ -264,8 +263,8 @@ impl<'a, const TS: bool> P<'a, '_, TS> {
                     let import_expr = self.new_expr(
                         E::Import {
                             expr: str_expr,
-                            options: Expr::EMPTY,
-                            import_record_index: u32::MAX,
+                            options,
+                            import_record_index: E::Import::no_record(phase),
                             namespace_ref: bun_ast::Ref::NONE,
                         },
                         stmt.loc,

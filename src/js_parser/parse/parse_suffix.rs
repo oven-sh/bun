@@ -20,7 +20,7 @@ enum Continuation {
 type CResult = core::result::Result<Continuation, Error>;
 
 impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
-    fn sfx_handle_typescript_as(p: &mut Self, level: Level) -> CResult {
+    fn sfx_handle_typescript_as(p: &mut Self, level: Level, left: &Expr) -> CResult {
         if Self::IS_TYPESCRIPT_ENABLED
             && level.lt(Level::Compare)
             && !p.lexer.has_newline_before
@@ -53,6 +53,12 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             if p.lexer.token.is_assign() {
                 p.forbid_suffix_after_as_loc = p.lexer.loc();
                 return Ok(Continuation::Done);
+            }
+            if let ExprData::EBinary(binary) = left.data
+                && binary.right.loc != p.latest_parenthesized_right_loc
+                && p.warns_about_weird_code()
+            {
+                p.warn_about_operator_after_cast(binary.op);
             }
             return Ok(Continuation::Next);
         }
@@ -128,6 +134,13 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         optional_chain: &mut Option<OptionalChain>,
         left: &mut Expr,
     ) -> CResult {
+        if level == Level::Member {
+            p.log().add_range_error(
+                Some(p.source),
+                p.lexer.range(),
+                b"Cannot use an unparenthesized optional chain inside the target of \"new\"",
+            );
+        }
         p.lexer.next()?;
         let mut optional_start: Option<OptionalChain> = Some(OptionalChain::Start);
 
@@ -1451,6 +1464,25 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         Ok(Continuation::Next)
     }
 
+    /// "1 + 2 as number * 3" is "(1 + 2) * 3": https://github.com/microsoft/TypeScript/issues/63527
+    #[cold]
+    fn warn_about_operator_after_cast(&self, before: OpCode) {
+        let level = match self.lexer.token {
+            T::TLessThanLessThan
+            | T::TGreaterThanGreaterThan
+            | T::TGreaterThanGreaterThanGreaterThan => Level::Shift,
+            T::TPlus | T::TMinus => Level::Add,
+            T::TAsterisk | T::TSlash | T::TPercent => Level::Multiply,
+            // Right-associative
+            T::TAsteriskAsterisk => Level::Prefix,
+            _ => return,
+        };
+        let before = bun_ast::op::TABLE.get_ptr_const(before);
+        if level.gt(before.level) {
+            self.log().add_range_warning_fmt(Some(self.source), self.lexer.range(), format_args!("Operator \"{}\" should not directly follow a TypeScript type cast after the \"{}\" operator", bstr::BStr::new(self.lexer.raw()), bstr::BStr::new(before.text)));
+        }
+    }
+
     pub(crate) fn parse_suffix(
         &mut self,
         left: &mut Expr,
@@ -1604,7 +1636,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                     old_optional_chain,
                     left,
                 ),
-                _ => Self::sfx_handle_typescript_as(p, level),
+                _ => Self::sfx_handle_typescript_as(p, level, left),
             };
 
             match continuation? {

@@ -75,6 +75,24 @@ impl Binding {
         }
     }
 
+    /// Visits the names that this binding declares, in source order.
+    pub fn for_each_identifier(self, mut callback: impl FnMut(crate::LocRef)) {
+        let mut pending = Vec::new();
+        let mut next = Some(self);
+        while let Some(Binding { loc, data }) = next {
+            match data {
+                B::BMissing(_) => {}
+                B::BIdentifier(id) => callback(crate::LocRef {
+                    loc,
+                    ref_: id.r#ref,
+                }),
+                B::BArray(b) => pending.extend(b.items().iter().rev().map(|item| item.binding)),
+                B::BObject(b) => pending.extend(b.properties().iter().rev().map(|p| p.value)),
+            }
+            next = pending.pop();
+        }
+    }
+
     pub fn to_expr<C>(
         binding: &Binding,
         bump: &Arena,

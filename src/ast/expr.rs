@@ -73,6 +73,16 @@ impl Expr {
         self.data.can_be_moved()
     }
 
+    #[inline]
+    pub fn has_no_side_effects_comment(&self) -> bool {
+        use crate::flags::{Arrow, Function};
+        match &self.data {
+            Data::EArrow(e) => e.flags.contains(Arrow::HasNoSideEffectsComment),
+            Data::EFunction(e) => e.func.flags.contains(Function::HasNoSideEffectsComment),
+            _ => false,
+        }
+    }
+
     pub fn unwrap_inlined(self) -> Expr {
         if let Data::EInlinedEnum(inlined) = self.data {
             return inlined.value;
@@ -635,58 +645,28 @@ impl Expr {
     // pass at runtime here. Revisit once `Code` gains `ConstParamTy` — call
     // sites are a handful of literal ops.
     pub fn join_with_left_associative_op(op: Op::Code, a: Expr, b: Expr) -> Expr {
-        Self::join_with_left_associative_op_with_check(op, a, b, bun_core::StackCheck::init())
-    }
+        use crate::simplify::{binary, operands_of};
 
-    fn join_with_left_associative_op_with_check(
-        op: Op::Code,
-        a: Expr,
-        b: Expr,
-        stack_check: bun_core::StackCheck,
-    ) -> Expr {
-        if stack_check.is_safe_to_recurse() {
-            // "(a, b) op c" => "a, b op c"
-            if let Data::EBinary(mut comma) = a.data {
-                if comma.op == crate::OpCode::BinComma {
-                    comma.right = Self::join_with_left_associative_op_with_check(
-                        op,
-                        comma.right,
-                        b,
-                        stack_check,
-                    );
-                    return a;
+        fn join(op: Op::Code, a: Expr, b: Expr, rotations_left: &mut u32) -> Expr {
+            if *rotations_left > 0 {
+                // "(a, b) op c" => "a, b op c"
+                if let Some((before, last)) = operands_of(a, Op::Code::BinComma) {
+                    *rotations_left -= 1;
+                    return before.join_with_comma(join(op, last, b, rotations_left));
+                }
+
+                // "a op (b op c)" => "(a op b) op c"
+                // "a op (b op (c op d))" => "((a op b) op c) op d"
+                if let Some((left, right)) = operands_of(b, op) {
+                    *rotations_left -= 1;
+                    return join(op, join(op, a, left, rotations_left), right, rotations_left);
                 }
             }
-
-            // "a op (b op c)" => "(a op b) op c"
-            // "a op (b op (c op d))" => "((a op b) op c) op d"
-            if let Data::EBinary(binary) = b.data {
-                if binary.op == op {
-                    return Self::join_with_left_associative_op_with_check(
-                        op,
-                        Self::join_with_left_associative_op_with_check(
-                            op,
-                            a,
-                            binary.left,
-                            stack_check,
-                        ),
-                        binary.right,
-                        stack_check,
-                    );
-                }
-            }
+            binary(op, a, b)
         }
 
-        // "a op b" => "a op b"
-        // "(a op b) op c" => "(a op b) op c"
-        Expr::init(
-            E::Binary {
-                op,
-                left: a,
-                right: b,
-            },
-            a.loc,
-        )
+        // Rotating copies "b", so a chain that grows from the right would take quadratic memory.
+        join(op, a, b, &mut 128)
     }
 
     // Uses the thread-local `data::Store`, so no allocator parameter is needed.
@@ -751,24 +731,6 @@ impl Expr {
             right.extract_numeric_value()?,
         ])
     }
-
-    pub fn extract_string_values(
-        left: &Data,
-        right: &Data,
-        bump: &Bump,
-    ) -> Option<[crate::StoreRef<E::String>; 2]> {
-        let mut l_string = Data::extract_string_value(*left)?;
-        let mut r_string = Data::extract_string_value(*right)?;
-        // `extract_string_value` returns the arena `StoreRef`; mutate via DerefMut.
-        l_string.resolve_rope_if_needed(bump);
-        r_string.resolve_rope_if_needed(bump);
-
-        if l_string.is_utf8() != r_string.is_utf8() {
-            return None;
-        }
-
-        Some([l_string, r_string])
-    }
 }
 
 // We don't need to dynamically allocate booleans: `E::Boolean` is inline in
@@ -830,6 +792,7 @@ impl_into_expr_data_boxed! {
     Index => EIndex,
     Arrow => EArrow,
     JSXElement => EJsxElement,
+    JSXText => EJsxText,
     BigInt => EBigInt,
     Object => EObject,
     ObjectJSON => EObjectJSON,
@@ -1043,6 +1006,7 @@ pub enum Tag {
     ESpecial,
     EInlinedEnum,
     ENameOfSymbol,
+    EJsxText,
 }
 
 impl Tag {
@@ -1143,8 +1107,8 @@ impl Expr {
     // will potentially be simplified to avoid generating unnecessary extra "!"
     // operators. For example, calling this with "!!x" will return "!x" instead
     // of returning "!!!x".
-    pub(crate) fn not(&self, bump: &Bump) -> Expr {
-        self.maybe_simplify_not(bump).unwrap_or_else(|| {
+    pub fn not(&self) -> Expr {
+        self.maybe_simplify_not().unwrap_or_else(|| {
             Expr::init(
                 E::Unary {
                     op: crate::OpCode::UnNot,
@@ -1166,7 +1130,7 @@ impl Expr {
     /// whole operator (i.e. the "!x") if it can be simplified, or false if not.
     /// It's separate from "Not()" above to avoid allocation on failure in case
     /// that is undesired.
-    pub fn maybe_simplify_not(&self, bump: &Bump) -> Option<Expr> {
+    pub fn maybe_simplify_not(&self) -> Option<Expr> {
         let expr = self;
         match expr.data {
             Data::ENull(_) | Data::EUndefined(_) => {
@@ -1196,46 +1160,26 @@ impl Expr {
                     return Some(un.value);
                 }
             }
-            Data::EBinary(mut ex) => {
-                // TODO: evaluate whether or not it is safe to do this mutation since it's modifying in-place.
+            Data::EBinary(ex) => {
                 // Make sure that these transformations are all safe for special values.
                 // For example, "!(a < b)" is not the same as "a >= b" if a and/or b are
                 // NaN (or undefined, or null, or possibly other problem cases too).
-                //
-                // `StoreRef` is a `Copy` `NonNull` handle, so copying it out of
-                // the (immutable) `Data` and `DerefMut`-ing reaches the same
-                // arena slot.
-                match ex.op {
-                    crate::OpCode::BinLooseEq => {
-                        // "!(a == b)" => "a != b"
-                        ex.op = crate::OpCode::BinLooseNe;
-                        return Some(*expr);
-                    }
-                    crate::OpCode::BinLooseNe => {
-                        // "!(a != b)" => "a == b"
-                        ex.op = crate::OpCode::BinLooseEq;
-                        return Some(*expr);
-                    }
-                    crate::OpCode::BinStrictEq => {
-                        // "!(a === b)" => "a !== b"
-                        ex.op = crate::OpCode::BinStrictNe;
-                        return Some(*expr);
-                    }
-                    crate::OpCode::BinStrictNe => {
-                        // "!(a !== b)" => "a === b"
-                        ex.op = crate::OpCode::BinStrictEq;
-                        return Some(*expr);
-                    }
+                let op = match ex.op {
+                    // "!(a == b)" => "a != b"
+                    crate::OpCode::BinLooseEq => crate::OpCode::BinLooseNe,
+                    crate::OpCode::BinLooseNe => crate::OpCode::BinLooseEq,
+                    crate::OpCode::BinStrictEq => crate::OpCode::BinStrictNe,
+                    crate::OpCode::BinStrictNe => crate::OpCode::BinStrictEq,
+                    // "!(a, b)" => "a, !b"
                     crate::OpCode::BinComma => {
-                        // "!(a, b)" => "a, !b"
-                        ex.right = ex.right.not(bump);
-                        return Some(*expr);
+                        return Some(ex.left.join_with_comma(ex.right.not()));
                     }
-                    _ => {}
-                }
+                    _ => return None,
+                };
+                return Some(expr.at(E::Binary { op, ..*ex }));
             }
             Data::EInlinedEnum(inlined) => {
-                return inlined.value.maybe_simplify_not(bump);
+                return inlined.value.maybe_simplify_not();
             }
             _ => {}
         }
@@ -1243,7 +1187,7 @@ impl Expr {
         None
     }
 
-    pub(crate) fn to_string_expr_without_side_effects(&self, bump: &Bump) -> Option<Expr> {
+    pub fn to_string_expr_without_side_effects(&self, bump: &Bump) -> Option<Expr> {
         let expr = self;
         let unwrapped = expr.unwrap_inlined();
         let slice: Option<&[u8]> = match unwrapped.data {
@@ -1391,6 +1335,8 @@ pub enum Data {
     EInlinedEnum(StoreRef<E::InlinedEnum>),
 
     ENameOfSymbol(StoreRef<E::NameOfSymbol>),
+
+    EJsxText(StoreRef<E::JSXText>),
 }
 
 // ── Layout guards ─────────────────────────────────────────────────────────
@@ -1863,8 +1809,6 @@ impl Data {
                     properties,
                     has_decorators: el.has_decorators,
                     should_lower_standard_decorators: el.should_lower_standard_decorators,
-                    assigns_fields_in_constructor: el.assigns_fields_in_constructor,
-                    inner_class_ref: el.inner_class_ref,
                 });
                 Ok(Data::EClass(StoreRef::from_bump(item)))
             }
@@ -1935,7 +1879,7 @@ impl Data {
                     is_async: el.is_async,
                     has_rest_arg: el.has_rest_arg,
                     prefer_expr: el.prefer_expr,
-                    has_react_hooks_suppression: el.has_react_hooks_suppression,
+                    flags: el.flags,
                 });
                 Ok(Data::EArrow(StoreRef::from_bump(item)))
             }
@@ -1951,7 +1895,6 @@ impl Data {
                     children: el
                         .children
                         .try_deep_clone_with(|e| e.deep_clone_no_detach(bump, stack_check))?,
-                    key_prop_index: el.key_prop_index,
                     flags: el.flags,
                     close_tag_loc: el.close_tag_loc,
                 });
@@ -1981,7 +1924,7 @@ impl Data {
                     tag: match &el.tag {
                         Some(tag) => Some(E::TemplateTag {
                             expr: tag.expr.deep_clone_no_detach(bump, stack_check)?,
-                            kind: tag.kind,
+                            ..*tag
                         }),
                         None => None,
                     },
@@ -2095,6 +2038,7 @@ impl Data {
         raw(hasher, self.tag() as u8);
         match self {
             Data::ENameOfSymbol(e) => name_of(hasher, symbol_table, e.ref_),
+            Data::EJsxText(e) => hasher.update(e.raw.slice()),
             Data::EArray(e) => {
                 raw(hasher, e.is_single_line);
                 raw(hasher, e.is_parenthesized);
@@ -2411,7 +2355,7 @@ impl Data {
                             break 'brk PrimitiveType::String;
                         }
 
-                        if left == PrimitiveType::Bigint || right == PrimitiveType::Bigint {
+                        if left == PrimitiveType::Bigint && right == PrimitiveType::Bigint {
                             break 'brk PrimitiveType::Bigint;
                         }
 
@@ -2428,6 +2372,13 @@ impl Data {
                         }
 
                         break 'brk PrimitiveType::Mixed; // Can be number or bigint or string (or an exception)
+                    }
+
+                    crate::OpCode::BinAddAssign => {
+                        break 'brk match binary.right.data.known_primitive_with_check(stack_check) {
+                            PrimitiveType::String => PrimitiveType::String,
+                            _ => PrimitiveType::Mixed,
+                        };
                     }
 
                     crate::OpCode::BinSub
@@ -2515,10 +2466,8 @@ impl Data {
             Data::ENull(_) => Some(0.0),
             Data::EUndefined(_) => Some(f64::NAN),
             Data::EString(str) => {
-                if str.next.is_some() {
-                    return None;
-                }
-                if !str.is_utf8() {
+                // White space that is not ASCII is trimmed too
+                if str.next.is_some() || !str.is_utf8() || !bun_core::is_all_ascii(str.slice8()) {
                     return None;
                 }
                 // +'1' => 1
@@ -2526,20 +2475,7 @@ impl Data {
             }
             Data::EBoolean(b) | Data::EBranchBoolean(b) => Some(if b.value { 1.0 } else { 0.0 }),
             Data::ENumber(n) => Some(n.value()),
-            Data::EInlinedEnum(inlined) => match &inlined.value.data {
-                Data::ENumber(num) => Some(num.value()),
-                Data::EString(str) => {
-                    if str.next.is_some() {
-                        return None;
-                    }
-                    if !str.is_utf8() {
-                        return None;
-                    }
-                    // +'1' => 1
-                    Some(string_to_equivalent_number_value(str.slice8()))
-                }
-                _ => None,
-            },
+            Data::EInlinedEnum(inlined) => inlined.value.data.to_number(),
             _ => None,
         }
     }
@@ -2641,9 +2577,7 @@ impl EqlKindT for StrictEql {
 }
 
 /// Minimal parser surface needed by `Data::eql` — only the arena and the
-/// module ref are touched. Kept separate from
-/// `ast::p::ParserLike` so this file does not grow that trait (out of scope);
-/// blanket-impl'd for every `P<...>` instantiation below.
+/// module ref are touched. Blanket-impl'd for every `P<...>` instantiation below.
 pub trait EqlParser {
     fn arena(&self) -> &Bump;
     fn module_ref(&self) -> Ref;
@@ -2825,6 +2759,7 @@ crate::new_store!(
         E::EString,
         E::InlinedEnum,
         E::NameOfSymbol,
+        E::JSXText,
     ],
     512
 );

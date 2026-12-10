@@ -71,7 +71,7 @@ impl<'a, const TS: bool> P<'a, '_, TS> {
 
     // This function is taken from the official TypeScript compiler source code:
     // https://github.com/microsoft/TypeScript/blob/master/src/compiler/parser.ts
-    fn is_binary_operator(&self) -> bool {
+    pub(crate) fn is_binary_operator(&self) -> bool {
         let p = self;
         match p.lexer.token {
             T::TIn => p.allow_in,

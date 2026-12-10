@@ -74,47 +74,6 @@ impl Array {
 }
 
 impl Array {
-    pub fn inline_spread_of_array_literals(
-        &mut self,
-        _bump: &Bump,
-        estimated_count: usize,
-    ) -> Result<ExprNodeList, AllocError> {
-        // This over-allocates a little but it's fine
-        // `Expr.data` is an enum (validity invariant), so an
-        // expand-to-capacity + index-walk pattern would form `&mut [Expr]`
-        // over invalid bit patterns. Push into reserved capacity instead —
-        // same allocation profile (one upfront `with_capacity`), no uninit.
-        let mut out: ExprNodeList =
-            ExprNodeList::init_capacity(estimated_count + self.items.len_u32() as usize);
-        // Reshaped for borrowck — iterate items via index so the &mut
-        // borrow of `out` does not overlap a shared borrow of `self`.
-        let items_len = self.items.len_u32() as usize;
-        for idx in 0..items_len {
-            let item = self.items.slice()[idx];
-            match &item.data {
-                crate::expr::Data::ESpread(val) => {
-                    if let crate::expr::Data::EArray(inner) = &val.value.data {
-                        for inner_item in inner.items.slice() {
-                            if matches!(inner_item.data, crate::expr::Data::EMissing(_)) {
-                                out.push(Expr::init(Undefined {}, inner_item.loc));
-                            } else {
-                                out.push(*inner_item);
-                            }
-                        }
-                        // skip empty arrays
-                        // don't include the inlined spread.
-                        continue;
-                    }
-                    // non-arrays are kept in
-                }
-                _ => {}
-            }
-
-            out.push(item);
-        }
-        Ok(out)
-    }
-
     // `toJS` lives in the `js_parser_jsc` crate's extension trait.
 
     /// Assumes each item in the array is a string
@@ -278,6 +237,14 @@ pub struct Call {
     /// Used when printing to generate the source prop on the fly
     pub was_jsx_element: bool,
 }
+impl Call {
+    pub fn single_non_spread_arg(&self) -> Option<Expr> {
+        match *self.args {
+            [arg] if !matches!(arg.data, crate::ExprData::ESpread(_)) => Some(arg),
+            _ => None,
+        }
+    }
+}
 impl Default for Call {
     fn default() -> Self {
         Self {
@@ -312,6 +279,12 @@ impl CallKind {
         } else {
             Self::Plain
         }
+    }
+
+    /// "(0, a.b)()" after the comma is folded away
+    #[inline]
+    pub fn drops_this_of(self, callee: &ExprNodeIndex) -> bool {
+        self == Self::Plain && callee.has_value_for_this_in_call()
     }
 }
 
@@ -377,8 +350,7 @@ pub struct Arrow {
     pub has_rest_arg: bool,
     /// Use shorthand if true and "Body" is a single return statement
     pub prefer_expr: bool,
-    /// See `flags::Function::HasReactHooksSuppression`.
-    pub has_react_hooks_suppression: bool,
+    pub flags: crate::flags::ArrowSet,
 }
 // The fourth bool fits in existing trailing padding.
 const _: () = assert!(core::mem::size_of::<Arrow>() == 32);
@@ -392,7 +364,7 @@ impl Arrow {
         is_async: false,
         has_rest_arg: false,
         prefer_expr: false,
-        has_react_hooks_suppression: false,
+        flags: crate::flags::ArrowSet::empty(),
     };
 }
 impl Default for Arrow {
@@ -406,7 +378,7 @@ impl Default for Arrow {
             is_async: false,
             has_rest_arg: false,
             prefer_expr: false,
-            has_react_hooks_suppression: false,
+            flags: crate::flags::ArrowSet::empty(),
         }
     }
 }
@@ -523,8 +495,6 @@ impl Identifier {
 /// "{x}" shorthand syntax wasn't aware that the "x" in this case is actually
 /// "{x: importedNamespace.x}". This separate type forces code to opt-in to
 /// doing this instead of opt-out.
-/// 8-byte import-identifier payload — `was_originally_identifier` rides in
-/// `Ref` user bit 0 (see `Identifier` doc for the packing rationale).
 #[derive(Clone, Copy)]
 pub struct ImportIdentifier {
     pub ref_: Ref,
@@ -536,24 +506,22 @@ impl Default for ImportIdentifier {
     }
 }
 impl ImportIdentifier {
+    /// Written as `ns["name"]`.
     #[inline]
-    pub const fn new(ref_: Ref, was_originally_identifier: bool) -> Self {
-        // Strip any incoming user bits (the caller may pass an
-        // `E::Identifier.ref_` carrying its own flags in bits 1/2) before
-        // applying ours, so foreign flags can't leak into this node.
-        Self {
-            ref_: ref_
-                .without_user_bits()
-                .with_user_bit(0, was_originally_identifier),
-        }
+    pub const fn prefer_quoted_key(self) -> bool {
+        self.ref_.user_bit(0)
+    }
+    #[inline]
+    pub fn set_prefer_quoted_key(&mut self, v: bool) {
+        self.ref_.set_user_bit(0, v);
     }
 
-    /// If true, this was originally an identifier expression such as "foo". If
-    /// false, this could potentially have been a member access expression such
-    /// as "ns.foo" off of an imported namespace object.
     #[inline]
-    pub const fn was_originally_identifier(self) -> bool {
-        self.ref_.user_bit(0)
+    pub const fn new(ref_: Ref) -> Self {
+        // The caller may pass an `E::Identifier.ref_`, which carries flags in its user bits.
+        Self {
+            ref_: ref_.without_user_bits(),
+        }
     }
 }
 
@@ -653,9 +621,6 @@ pub struct JSXElement {
     /// JSX element children `<div>{this_is_a_child_element}</div>`
     pub children: ExprNodeList,
 
-    /// needed to make sure parse and visit happen in the same order
-    pub key_prop_index: i32,
-
     pub flags: crate::flags::JSXElementBitset,
 
     pub close_tag_loc: crate::Loc,
@@ -666,37 +631,16 @@ impl Default for JSXElement {
             tag: None,
             properties: bun_alloc::AstAlloc::vec(),
             children: bun_alloc::AstAlloc::vec(),
-            key_prop_index: -1,
             flags: crate::flags::JSXElementBitset::default(),
             close_tag_loc: crate::Loc::EMPTY,
         }
     }
 }
 
-#[repr(u8)]
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub enum JSXSpecialProp {
-    /// old react transform used this as a prop
-    UnderscoreSelf,
-    UnderscoreSource,
-    Key,
-    Ref,
-    Any,
-}
-bun_core::comptime_string_map! {
-    static JSX_SPECIAL_PROP_MAP: JSXSpecialProp = {
-        b"key" => JSXSpecialProp::Key,
-        b"ref" => JSXSpecialProp::Ref,
-        b"__self" => JSXSpecialProp::UnderscoreSelf,
-        b"__source" => JSXSpecialProp::UnderscoreSource,
-    };
-}
-
-impl JSXSpecialProp {
-    #[inline]
-    pub fn from_bytes(s: &[u8]) -> Option<Self> {
-        JSX_SPECIAL_PROP_MAP.get(s).copied()
-    }
+/// Preserved JSX text, or the value of an attribute with its quotes, as it is written.
+#[derive(Clone, Copy)]
+pub struct JSXText {
+    pub raw: Str,
 }
 
 /// `packed(4)` lowers the alignment to 4 so `expr::Data` (and therefore `Expr`)
@@ -2022,6 +1966,8 @@ pub struct TemplatePart {
 pub struct TemplateTag {
     pub expr: ExprNodeIndex,
     pub kind: CallKind,
+    /// Like `Call::can_be_unwrapped_if_unused`, though no comment can say so in the output.
+    pub can_be_unwrapped_if_unused: bool,
 }
 
 impl TemplateTag {
@@ -2030,6 +1976,7 @@ impl TemplateTag {
         Self {
             kind: CallKind::of(&expr),
             expr,
+            can_be_unwrapped_if_unused: false,
         }
     }
 }
@@ -2360,49 +2307,19 @@ pub struct Import {
     /// linker can tree-shake unused exports of the importee. `Ref::NONE` when
     /// not bundling or the specifier is non-constant.
     pub namespace_ref: Ref,
-    // TODO:
-    // Comments inside "import()" expressions have special meaning for Webpack.
-    // Preserving comments inside these expressions makes it possible to use
-    // esbuild as a TypeScript-to-JavaScript frontend for Webpack to improve
-    // performance. We intentionally do not interpret these comments in esbuild
-    // because esbuild is not Webpack. But we do preserve them since doing so is
-    // harmless, easy to maintain, and useful to people. See the Webpack docs for
-    // more info: https://webpack.js.org/api/module-methods/#magic-comments.
-    // leading_interior_comments: []G.Comment = &([_]G.Comment{}),
 }
 impl Import {
-    pub fn is_import_record_null(&self) -> bool {
-        self.import_record_index == u32::MAX
+    /// The `import_record_index` of a call that has no record to keep its phase on.
+    pub const fn no_record(phase: crate::ImportPhase) -> u32 {
+        u32::MAX - phase as u32
     }
 
-    pub fn import_record_loader(&self) -> Option<crate::Loader> {
-        let crate::ExprData::EObject(obj) = &self.options.data else {
-            return None;
-        };
-        let with = Object::get(obj, b"with").or_else(|| Object::get(obj, b"assert"))?;
-        let crate::ExprData::EObject(with_obj) = &with.data else {
-            return None;
-        };
-        let str_ = Object::get(with_obj, b"type")?.data.as_e_string()?;
+    pub fn phase_without_record(&self) -> Option<crate::ImportPhase> {
+        crate::ImportPhase::from_repr((u32::MAX - self.import_record_index) as usize)
+    }
 
-        if !str_.is_utf16 {
-            if let Some(loader) = crate::Loader::from_string(&str_.data) {
-                if loader == crate::Loader::Sqlite {
-                    let Some(embed) = Object::get(with_obj, b"embed") else {
-                        return Some(loader);
-                    };
-                    let Some(embed_str) = embed.data.as_e_string() else {
-                        return Some(loader);
-                    };
-                    if embed_str.eql_comptime(b"true") {
-                        return Some(crate::Loader::SqliteEmbedded);
-                    }
-                }
-                return Some(loader);
-            }
-        }
-
-        None
+    pub fn is_import_record_null(&self) -> bool {
+        self.phase_without_record().is_some()
     }
 }
 

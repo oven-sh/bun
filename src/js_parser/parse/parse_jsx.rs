@@ -1,14 +1,231 @@
 #![warn(unused_must_use)]
-use crate::lexer::T;
+use crate::lexer::{T, range_of_identifier};
 use crate::p::P;
-use crate::parser::{JSXTag, options};
+use bstr::BStr;
+use bun_alloc::{ArenaVecExt as _, AstAlloc};
 use bun_ast::expr::Data as ExprData;
-use bun_ast::flags;
 use bun_ast::op::Level;
-use bun_ast::{E, Expr, ExprNodeIndex, G};
+use bun_ast::{E, Expr, G, Loc, Range, flags};
+use bun_core::strings;
+
+struct JSXTag<'a> {
+    /// `None` is a fragment
+    expr: Option<Expr>,
+    range: Range,
+    name: &'a [u8],
+}
 
 impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
-    pub(crate) fn parse_jsx_element(&mut self, loc: bun_ast::Loc) -> crate::CrateResult<Expr> {
+    fn join_jsx_names(&self, left: &[u8], separator: &[u8], right: &[u8]) -> &'a [u8] {
+        let mut name = bun_alloc::ArenaVec::with_capacity_in(
+            left.len() + separator.len() + right.len(),
+            self.arena,
+        );
+        for part in [left, separator, right] {
+            name.extend_from_slice(part);
+        }
+        name.into_bump_slice()
+    }
+
+    /// A name with a namespace ("a:b") is always a string, never an identifier.
+    fn parse_jsx_namespaced_name(&mut self) -> crate::CrateResult<(Range, &'a [u8])> {
+        let mut range = self.lexer.range();
+        let name = self.lexer.identifier;
+        self.lexer
+            .expect_inside_jsx_element_with_name(T::TIdentifier, b"JSX element name")?;
+        if self.lexer.token != T::TColon {
+            return Ok((range, name));
+        }
+
+        let after_colon = self.lexer.range().end();
+        self.lexer.next_inside_jsx_element()?;
+        if self.lexer.token != T::TIdentifier {
+            self.log().add_error_fmt(
+                Some(self.source),
+                after_colon,
+                format_args!(
+                    "Expected identifier after \"{}:\" in namespaced JSX name",
+                    BStr::new(name)
+                ),
+            );
+            return Err(crate::Error::SyntaxError);
+        }
+        range.len = self.lexer.range().end().start - range.loc.start;
+        let name = self.join_jsx_names(name, b":", self.lexer.identifier);
+        self.lexer.next_inside_jsx_element()?;
+        Ok((range, name))
+    }
+
+    fn parse_jsx_tag(&mut self) -> crate::CrateResult<JSXTag<'a>> {
+        let p = self;
+        let loc = p.lexer.loc();
+
+        // A missing tag is a fragment
+        if p.lexer.token == T::TGreaterThan {
+            return Ok(JSXTag {
+                expr: None,
+                range: Range { loc, len: 0 },
+                name: b"",
+            });
+        }
+
+        let (mut range, mut name) = p.parse_jsx_namespaced_name()?;
+
+        // Certain identifiers are strings
+        if strings::contains_any(name, b"-:")
+            || (p.lexer.token != T::TDot && name.first().is_some_and(u8::is_ascii_lowercase))
+        {
+            let expr = Some(p.new_expr(E::String::init(name), loc));
+            return Ok(JSXTag { expr, range, name });
+        }
+
+        let ref_ = p.store_name_in_ref(name);
+        let mut tag = p.new_expr(E::Identifier::init(ref_), loc);
+
+        // Parse a member expression chain
+        while p.lexer.token == T::TDot {
+            p.lexer.next_inside_jsx_element()?;
+            let member_range = p.lexer.range();
+            let member = p.lexer.identifier;
+            p.lexer.expect_inside_jsx_element(T::TIdentifier)?;
+
+            if let Some(index) = strings::index_of_char(member, b'-') {
+                let start = member_range.loc.start.saturating_add_unsigned(index);
+                p.log()
+                    .add_error(Some(p.source), Loc { start }, b"Unexpected \"-\"");
+                return Err(crate::Error::SyntaxError);
+            }
+
+            name = p.join_jsx_names(name, b".", member);
+            range.len = member_range.end().start - range.loc.start;
+            tag = p.new_expr(
+                E::Dot {
+                    target: tag,
+                    name: member.into(),
+                    name_loc: member_range.loc,
+                    ..Default::default()
+                },
+                loc,
+            );
+        }
+
+        let expr = Some(tag);
+        Ok(JSXTag { expr, range, name })
+    }
+
+    /// The current string literal token
+    fn jsx_text(&mut self, loc: Loc) -> crate::CrateResult<Expr> {
+        if self.options.jsx.preserve {
+            let raw = self.lexer.raw().into();
+            return Ok(self.new_expr(E::JSXText { raw }, self.lexer.loc()));
+        }
+        let string = self.lexer.to_e_string()?;
+        Ok(self.new_expr(string, loc))
+    }
+
+    /// `None` if the attribute is ignored.
+    fn parse_jsx_attribute(
+        &mut self,
+        previous_string_with_backslash_loc: &mut Loc,
+    ) -> crate::CrateResult<Option<G::Property>> {
+        let p = self;
+        let (key_range, name) = p.parse_jsx_namespaced_name()?;
+
+        let mut flags = flags::PROPERTY_NONE;
+        let value = if p.lexer.token != T::TEquals {
+            if p.options.jsx.preserve {
+                flags.insert(flags::Property::WasShorthand);
+            } else if name == b"key" {
+                // Unlike Babel, we're going to just warn here and move on.
+                p.log().add_warning(
+                    Some(p.source),
+                    key_range.loc,
+                    b"\"key\" prop ignored. Must be a string, number or symbol.",
+                );
+                return Ok(None);
+            }
+
+            // Implicitly true value
+            p.new_expr(E::Boolean { value: true }, key_range.end())
+        } else {
+            // Use NextInsideJSXElement() not Next() so we can parse a JSX-style string literal
+            p.lexer.next_inside_jsx_element()?;
+            let loc = p.lexer.loc();
+            match p.lexer.token {
+                T::TStringLiteral => {
+                    if p.lexer.previous_backslash_quote_in_jsx.loc.start > loc.start {
+                        *previous_string_with_backslash_loc = loc;
+                    }
+                    let text = p.jsx_text(loc)?;
+                    p.lexer.next_inside_jsx_element()?;
+                    text
+                }
+                T::TLessThan => {
+                    p.lexer.next_inside_jsx_element()?;
+                    let element = p.parse_jsx_element(loc)?;
+                    // parseJSXElement() doesn't consume the last TGreaterThan
+                    p.lexer.next_inside_jsx_element()?;
+                    element
+                }
+                _ => {
+                    // Use Expect() not ExpectInsideJSXElement() so we can parse expression tokens
+                    p.lexer.expect(T::TOpenBrace)?;
+                    let value = p.parse_expr(Level::Lowest)?;
+                    p.lexer.expect_inside_jsx_element(T::TCloseBrace)?;
+                    value
+                }
+            }
+        };
+
+        Ok(Some(G::Property {
+            key: Some(p.new_expr(E::EString::init(name), key_range.loc)),
+            value: Some(value),
+            flags,
+            ..Default::default()
+        }))
+    }
+
+    fn warn_about_duplicate_jsx_attributes(&self, properties: &[G::Property]) {
+        let mut keys = bun_collections::HashMap::<&[u8], Loc>::default();
+        for key in properties
+            .iter()
+            .filter_map(|property| property.key.as_ref())
+        {
+            if let ExprData::EString(name) = &key.data
+                && name.is_utf8()
+                && let Some(original) = keys.insert(name.slice8(), key.loc)
+                && self.warns_about_weird_code()
+            {
+                let name = BStr::new(name.slice8());
+                self.log().add_range_warning_fmt_with_note(
+                    Some(self.source),
+                    range_of_identifier(self.source, key.loc),
+                    format_args!("Duplicate \"{name}\" attribute in JSX element"),
+                    format_args!("The original \"{name}\" attribute is here:"),
+                    range_of_identifier(self.source, original),
+                );
+            }
+        }
+    }
+
+    /// ">" and "}" technically aren't valid in JSX text, and usually are a typo
+    fn warn_about_invalid_jsx_text(&self) {
+        let text = self.lexer.raw();
+        if let Some(index) = strings::index_of_any(text, b">}")
+            && let Some(c) = text.get(index).copied().map(char::from)
+            && self.warns_about_weird_code()
+        {
+            self.log().add_warning_fmt(
+                Some(self.source),
+                bun_ast::usize2loc(self.lexer.start + index),
+                format_args!(
+                    "The character \"{c}\" is not valid inside a JSX element. Did you mean to escape it as \"{{'{c}'}}\"?"
+                ),
+            );
+        }
+    }
+
+    pub(crate) fn parse_jsx_element(&mut self, loc: Loc) -> crate::CrateResult<Expr> {
         let p = self;
         // Nested child elements (`<a><b><c>...`) recurse back into this function,
         // so guard the stack the same way the other recursive parse entry points do.
@@ -17,7 +234,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         }
         p.needs_jsx_import = true;
 
-        let tag = JSXTag::parse(p)?;
+        let tag = p.parse_jsx_tag()?;
 
         // The tag may have TypeScript type arguments: "<Foo<T>/>"
         if TYPESCRIPT {
@@ -25,93 +242,35 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             let _ = p.skip_type_script_type_arguments::<true, false>()?;
         }
 
-        let mut previous_string_with_backslash_loc = bun_ast::Loc::default();
-        let mut properties = bun_alloc::AstAlloc::vec();
-        let mut key_prop_i: i32 = -1;
+        let mut previous_string_with_backslash_loc = Loc::default();
+        let mut properties = AstAlloc::vec();
         let mut flags = flags::JSXElementBitset::empty();
-        let mut start_tag: Option<ExprNodeIndex> = None;
-        let mut can_be_inlined = false;
+        if p.fn_or_arrow_data_parse.allow_super_call {
+            flags.insert(flags::JSXElement::IsInDerivedClassCtor);
+        }
 
         // Fragments don't have props
         // Fragments of the form "React.Fragment" are not parsed as fragments.
-        if let Some(t) = tag.data.as_expr() {
-            start_tag = Some(t);
-            can_be_inlined = p.options.features.jsx_optimization_inline;
-
-            let mut spread_loc: bun_ast::Loc = bun_ast::Loc::EMPTY;
+        if tag.expr.is_some() {
             let mut props: Vec<G::Property> = Vec::new();
-            let mut first_spread_prop_i: i32 = -1;
-            let mut i: i32 = 0;
             'parse_attributes: loop {
+                if p.lexer.has_newline_before {
+                    flags.insert(flags::JSXElement::IsTagMultiLine);
+                }
+
                 match p.lexer.token {
                     T::TIdentifier => {
-                        // `i` must be incremented whenever this arm pushes a property.
-                        // The early `continue` for an ignored bare `key` prop
-                        // intentionally skips the increment: no property is pushed there, so
-                        // `key_prop_i`/`first_spread_prop_i` stay valid indices into `props`.
-                        // Parse the prop name
-                        let key_range = p.lexer.range();
-                        let prop_name_literal = p.lexer.identifier;
-                        let special_prop = E::JSXSpecialProp::from_bytes(prop_name_literal)
-                            .unwrap_or(E::JSXSpecialProp::Any);
-                        p.lexer.next_inside_jsx_element()?;
-
-                        if special_prop == E::JSXSpecialProp::Key {
-                            // <ListItem key>
-                            if p.lexer.token != T::TEquals {
-                                // Unlike Babel, we're going to just warn here and move on.
-                                p.log().add_warning(
-                                    Some(p.source),
-                                    key_range.loc,
-                                    b"\"key\" prop ignored. Must be a string, number or symbol.",
-                                );
-                                continue;
-                            }
-
-                            key_prop_i = i;
-                        }
-
-                        let prop_name =
-                            p.new_expr(E::EString::init(prop_name_literal), key_range.loc);
-
-                        // Parse the value
-                        let value: Expr = if p.lexer.token != T::TEquals {
-                            // Implicitly true value
-                            // <button selected>
-                            p.new_expr(
-                                E::Boolean { value: true },
-                                bun_ast::Loc {
-                                    start: key_range.loc.start + key_range.len,
-                                },
-                            )
-                        } else {
-                            can_be_inlined = false;
-                            p.parse_jsx_prop_value_identifier(
-                                &mut previous_string_with_backslash_loc,
-                            )?
-                        };
-
-                        props.push(G::Property {
-                            key: Some(prop_name),
-                            value: Some(value),
-                            ..Default::default()
-                        });
-                        i += 1;
+                        props.extend(
+                            p.parse_jsx_attribute(&mut previous_string_with_backslash_loc)?,
+                        );
                     }
                     T::TOpenBrace => {
-                        // This arm must increment `i` once before exiting.
                         // Use Next() not ExpectInsideJSXElement() so we can parse "..."
                         p.lexer.next()?;
 
                         match p.lexer.token {
                             T::TDotDotDot => {
                                 p.lexer.next()?;
-                                can_be_inlined = false;
-
-                                if first_spread_prop_i == -1 {
-                                    first_spread_prop_i = i;
-                                }
-                                spread_loc = p.lexer.loc();
                                 let value = p.parse_expr(Level::Comma)?;
                                 props.push(G::Property {
                                     value: Some(value),
@@ -124,8 +283,6 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                             //  ->
                             //  <div foo={foo} />
                             T::TIdentifier => {
-                                can_be_inlined = false;
-
                                 // we need to figure out what the key they mean is
                                 // to do that, we must determine the key name
                                 let expr = p.parse_expr(Level::Lowest)?;
@@ -203,7 +360,6 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                         }
 
                         p.lexer.next_inside_jsx_element()?;
-                        i += 1;
                     }
                     _ => {
                         break 'parse_attributes;
@@ -211,23 +367,10 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 }
             }
 
-            let is_key_after_spread =
-                key_prop_i > -1 && first_spread_prop_i > -1 && key_prop_i > first_spread_prop_i;
-            if is_key_after_spread {
-                flags.insert(flags::JSXElement::IsKeyAfterSpread);
+            if props.len() > 1 && p.warns_about_weird_code() {
+                p.warn_about_duplicate_jsx_attributes(&props);
             }
-            properties = bun_alloc::AstAlloc::vec_from_iter(props);
-            if is_key_after_spread
-                && p.options.jsx.runtime == options::JSXRuntime::Automatic
-                && !p.has_classic_runtime_warned
-            {
-                p.log().add_warning(
-                    Some(p.source),
-                    spread_loc,
-                    b"\"key\" prop after a {...spread} is deprecated in JSX. Falling back to classic runtime.",
-                );
-                p.has_classic_runtime_warned = true;
-            }
+            properties = AstAlloc::vec_from_iter(props);
         }
 
         // People sometimes try to use the output of "JSON.stringify()" as a JSX
@@ -270,9 +413,8 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
 
             return Ok(p.new_expr(
                 E::JSXElement {
-                    tag: start_tag,
+                    tag: tag.expr,
                     properties,
-                    key_prop_index: key_prop_i,
                     flags,
                     close_tag_loc,
                     ..Default::default()
@@ -284,13 +426,15 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         // Use ExpectJSXElementChild() so we parse child strings
         p.lexer.expect_jsx_element_child(T::TGreaterThan)?;
         let mut children: Vec<Expr> = Vec::new();
-        // var last_element_i: usize = 0;
 
         loop {
             match p.lexer.token {
                 T::TStringLiteral => {
-                    let e_string = p.lexer.to_e_string()?;
-                    children.push(p.new_expr(e_string, loc));
+                    // Skip this token if it turned out to be empty after trimming
+                    if p.options.jsx.preserve || !p.lexer.is_empty_jsx_text() {
+                        p.warn_about_invalid_jsx_text();
+                        children.push(p.jsx_text(loc)?);
+                    }
                     p.lexer.next_jsx_element_child()?;
                 }
                 T::TOpenBrace => {
@@ -303,16 +447,14 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                     }
 
                     // The expression is optional, and may be absent
-                    if p.lexer.token != T::TCloseBrace {
-                        if can_be_inlined {
-                            can_be_inlined = false;
-                        }
-
+                    if is_spread || p.lexer.token != T::TCloseBrace {
                         let mut item = p.parse_expr(Level::Lowest)?;
                         if is_spread {
                             item = p.new_expr(E::Spread { value: item }, loc);
                         }
                         children.push(item);
+                    } else {
+                        children.push(p.new_expr(E::Missing {}, p.lexer.loc()));
                     }
 
                     // Use ExpectJSXElementChild() so we parse child strings
@@ -338,7 +480,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
 
                     // This is the closing element
                     p.lexer.next_inside_jsx_element()?;
-                    let end_tag = JSXTag::parse(p)?;
+                    let end_tag = p.parse_jsx_tag()?;
 
                     if end_tag.name != tag.name {
                         p.log().add_range_error_fmt_with_note(
@@ -346,7 +488,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                             end_tag.range,
                             format_args!(
                                 "Expected closing JSX tag to match opening tag \"<{}>\"",
-                                bstr::BStr::new(tag.name)
+                                BStr::new(tag.name)
                             ),
                             format_args!("Opening tag here:"),
                             tag.range,
@@ -360,13 +502,11 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
 
                     return Ok(p.new_expr(
                         E::JSXElement {
-                            tag: tag.data.as_expr(),
-                            children: bun_alloc::AstAlloc::vec_from_iter(children),
+                            tag: tag.expr,
+                            children: AstAlloc::vec_from_iter(children),
                             properties,
-                            key_prop_index: key_prop_i,
                             flags,
                             close_tag_loc: end_tag.range.loc,
-                            ..Default::default()
                         },
                         loc,
                     ));

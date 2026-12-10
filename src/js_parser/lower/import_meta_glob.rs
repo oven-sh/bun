@@ -123,7 +123,7 @@ fn record(loc: Loc, only_keys: bool, expansion: &Result<Expansion<'_>, Invalid<'
             only_keys,
             eager: expansion.eager,
             import: expansion.import.to_vec(),
-            import_type: expansion.loader.map(|(_, r#type)| r#type),
+            import_type: expansion.import_type,
             entries: (expansion.entries.iter())
                 .map(|&(key, path)| (key.to_vec(), path.to_vec()))
                 .collect(),
@@ -177,7 +177,7 @@ struct Pattern {
 struct Expansion<'a> {
     eager: bool,
     import: &'a [u8],
-    loader: Option<(js_ast::Loader, &'static [u8])>,
+    import_type: Option<&'static [u8]>,
     /// The first pattern's location, where a failed import is reported.
     path_loc: Loc,
     /// (key, import path)
@@ -190,8 +190,7 @@ impl Expansion<'_> {
             loc,
             ..Default::default()
         };
-        if let Some((loader, r#type)) = self.loader {
-            state.import_loader = Some(loader);
+        if let Some(r#type) = self.import_type {
             state.import_options = object_of(
                 b"with",
                 object_of(b"type", Expr::init(E::String::init(r#type), loc)),
@@ -542,13 +541,13 @@ impl<'a> Arguments<'a, '_> {
         host: ImportMetaGlobHost<'_>,
         is_bundling: bool,
     ) -> Result<Expansion<'a>, Invalid<'a>> {
-        // Vite's `?raw` and `?url` map to loaders, and the bundler can't resolve a path with a query.
-        let loader = match options.query {
-            b"?raw" => Some((js_ast::Loader::Text, b"text".as_slice())),
-            b"?url" => Some((js_ast::Loader::File, b"file".as_slice())),
+        // Vite's `?raw` and `?url` map to loaders, and the bundler doesn't resolve a path that has one.
+        let import_type = match options.query {
+            b"?raw" => Some(b"text".as_slice()),
+            b"?url" => Some(b"file".as_slice()),
             _ => None,
         };
-        let query = if loader.is_some() && is_bundling {
+        let query = if import_type.is_some() && is_bundling {
             b""
         } else {
             options.query
@@ -556,7 +555,7 @@ impl<'a> Arguments<'a, '_> {
         let mut expansion = Expansion {
             eager: options.eager,
             import: options.import,
-            loader,
+            import_type,
             path_loc: loc,
             entries: Vec::new(),
         };
@@ -889,7 +888,7 @@ impl<'a> Arguments<'a, '_> {
     }
 }
 
-fn object_of(key: &'static [u8], value: Expr) -> Expr {
+pub(crate) fn object_of(key: &'static [u8], value: Expr) -> Expr {
     Expr::init(
         E::Object {
             properties: G::PropertyList::init_one(G::Property {
@@ -1023,7 +1022,6 @@ impl<'a, const TS: bool> P<'a, '_, TS> {
     pub(crate) fn is_import_meta_glob_call(&self, call: &E::Call) -> bool {
         self.options.import_meta_glob.is_some()
             && self.import_meta_glob_use != ImportMetaGlobUse::Assigned
-            && !self.is_revisit_for_substitution
             && !self.is_control_flow_dead
             && call.optional_chain.is_none()
             && is_import_meta_glob(call.target)
@@ -1237,8 +1235,19 @@ impl<'a, const TS: bool> P<'a, '_, TS> {
         let name = expansion.import;
         let import_record_index =
             self.add_import_record(ImportKind::Stmt, expansion.path_loc, path);
-        self.import_records.items_mut()[import_record_index as usize].loader =
-            expansion.loader.map(|(loader, _)| loader);
+        self.import_records.items_mut()[import_record_index as usize]
+            .flags
+            .insert(js_ast::ImportRecordFlags::IS_FROM_GLOB);
+        if let Some(value) = expansion.import_type {
+            let entries = self.arena.alloc_slice_copy(&[js_ast::ImportAttribute {
+                key: b"type",
+                value,
+                key_loc: loc,
+                value_loc: loc,
+            }]);
+            self.import_records.items_mut()[import_record_index as usize]
+                .set_attributes(js_ast::ImportAttributes { entries });
+        }
         let namespace_name = bun_alloc::arena_format!(
             in self.arena,
             "import_{}",
@@ -1261,7 +1270,6 @@ impl<'a, const TS: bool> P<'a, '_, TS> {
             default_name: None,
             items: js_ast::StoreSlice::EMPTY,
             is_single_line: true,
-            phase_defer: false,
         };
         let value = if name.is_empty() {
             import.star_name_loc = loc;
@@ -1298,7 +1306,7 @@ impl<'a, const TS: bool> P<'a, '_, TS> {
                 },
             ]));
             self.record_usage(ref_);
-            self.new_expr(E::ImportIdentifier::new(ref_, false), loc)
+            self.new_expr(E::ImportIdentifier::new(ref_), loc)
         };
         self.import_meta_glob_imports.push(self.s(import, loc));
         value

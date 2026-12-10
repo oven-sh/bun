@@ -22,6 +22,121 @@ fn raw_str(s: &'static [u8]) -> js_ast::StoreStr {
     js_ast::StoreStr::new(s)
 }
 
+impl<const TYPESCRIPT: bool> P<'_, '_, TYPESCRIPT> {
+    /// Removes unused import-equals statements, since those likely correspond to types instead of values.
+    /// Unlike in esbuild this goes before the imports are scanned, so a name that only they read is not imported.
+    pub(crate) fn scan_for_unused_ts_import_equals(&mut self, parts: &mut [js_ast::Part]) {
+        let as_import_equals = |stmt: &Stmt| match stmt.data {
+            js_ast::StmtData::SLocal(s) if s.origin.is_ts_import_equals() && !s.is_export => {
+                Some(s)
+            }
+            _ => None,
+        };
+        let stmts = parts.iter().flat_map(|part| part.stmts.iter());
+        let mut locals: Vec<_> = stmts.filter_map(as_import_equals).collect();
+        if locals.is_empty() {
+            return;
+        }
+
+        // They can come in any order, and removing one can leave another unused.
+        let mut removed_import_equals = true;
+        while core::mem::take(&mut removed_import_equals) {
+            for local in locals.iter_mut().rev() {
+                local.decls.retain(|decl| {
+                    let is_unused = self.check_for_unused_ts_import_equals(decl);
+                    removed_import_equals |= is_unused;
+                    !is_unused
+                });
+            }
+        }
+
+        for part in parts {
+            let stmts = part.stmts.slice_mut();
+            let mut stmts_end = 0;
+            for i in 0..stmts.len() {
+                if as_import_equals(&stmts[i]).is_none_or(|local| !local.decls.is_empty()) {
+                    stmts.swap(stmts_end, i);
+                    stmts_end += 1;
+                }
+            }
+            part.stmts.truncate(stmts_end);
+        }
+
+        // The linker can merge the rest with other declarations.
+        for mut local in locals {
+            local.origin = S::LocalOrigin::Normal;
+        }
+    }
+
+    fn check_for_unused_ts_import_equals(&mut self, decl: &G::Decl) -> bool {
+        let (js_ast::b::B::BIdentifier(name), Some(mut value)) = (decl.binding.data, decl.value)
+        else {
+            return false;
+        };
+
+        // Skip to the underlying reference
+        while let js_ast::ExprData::EDot(dot) = value.data {
+            value = dot.target;
+        }
+
+        // Is this an identifier reference and not a require() call?
+        let value_ref = match value.data {
+            js_ast::ExprData::EIdentifier(id) => id.ref_,
+            js_ast::ExprData::EImportIdentifier(id) => id.ref_,
+            _ => return false,
+        };
+
+        let is_unused = self.symbols[name.r#ref.inner_index() as usize].use_count_estimate == 0;
+        if is_unused {
+            self.ignore_usage(value_ref);
+        }
+        is_unused
+    }
+
+    /// A name that only `emitDecoratorMetadata` reads may be a type, and importing one does not link:
+    /// `import { A } from "a"; typeof A` => `import * as ns from "a"; typeof ns.A`
+    #[cold]
+    fn read_possible_types_from_namespace(&mut self, import: &mut S::Import) {
+        let (namespace_ref, import_record_index) =
+            (import.namespace_ref, import.import_record_index);
+        let mut star_name_loc = None;
+        let mut move_to_namespace = |name: LocRef, alias| {
+            let index = name.ref_.inner_index() as usize;
+            if self.metadata_use_counts.get(&name.ref_) != Some(&self.ts_use_counts[index]) {
+                return false;
+            }
+            let symbol = &mut self.symbols[index];
+            symbol.import_item_status = js_ast::ImportItemStatus::MaybeType;
+            symbol.namespace_alias = Some(bun_alloc::ast_box(G::NamespaceAlias {
+                namespace_ref,
+                alias,
+                import_record_index,
+                was_originally_property_access: false,
+            }));
+            star_name_loc = Some(name.loc);
+            true
+        };
+
+        (import.default_name).take_if(|name| move_to_namespace(*name, raw_str(b"default")));
+        let items = import.items.slice_mut();
+        let mut items_end = 0;
+        for i in 0..items.len() {
+            if !move_to_namespace(items[i].name, items[i].alias) {
+                items.swap(items_end, i);
+                items_end += 1;
+            }
+        }
+        import.items.truncate(items_end);
+
+        // The record gets no `CONTAINS_IMPORT_STAR`: the linker still binds these by name.
+        if let Some(loc) = star_name_loc {
+            import.star_name_loc = loc;
+            let name = self.temp_var_name(self.load_name_from_ref(namespace_ref));
+            self.symbols[namespace_ref.inner_index() as usize].original_name = name;
+        }
+    }
+}
+
 impl<'a> ImportScanner<'a> {
     // Only the parser P is handled here — the bundler scans imports via its own
     // path and does not go through this function.
@@ -67,64 +182,22 @@ impl<'a> ImportScanner<'a> {
                         continue;
                     }
 
-                    // The official TypeScript compiler always removes unused imported
-                    // symbols. However, we deliberately deviate from the official
-                    // TypeScript compiler's behavior doing this in a specific scenario:
-                    // we are not bundling, symbol renaming is off, and the tsconfig.json
-                    // "importsNotUsedAsValues" setting is present and is not set to
-                    // "remove".
-                    //
-                    // This exists to support the use case of compiling partial modules for
-                    // compile-to-JavaScript languages such as Svelte. These languages try
-                    // to reference imports in ways that are impossible for esbuild to know
-                    // about when esbuild is only given a partial module to compile. Here
-                    // is an example of some Svelte code that might use esbuild to convert
-                    // TypeScript to JavaScript:
-                    //
-                    //   <script lang="ts">
-                    //     import Counter from './Counter.svelte';
-                    //     export let name: string = 'world';
-                    //   </script>
-                    //   <main>
-                    //     <h1>Hello {name}!</h1>
-                    //     <Counter />
-                    //   </main>
-                    //
-                    // Tools that use esbuild to compile TypeScript code inside a Svelte
-                    // file like this only give esbuild the contents of the <script> tag.
-                    // These tools work around this missing import problem when using the
-                    // official TypeScript compiler by hacking the TypeScript AST to
-                    // remove the "unused import" flags. This isn't possible in esbuild
-                    // because esbuild deliberately does not expose an AST manipulation
-                    // API for performance reasons.
-                    //
-                    // We deviate from the TypeScript compiler's behavior in this specific
-                    // case because doing so is useful for these compile-to-JavaScript
-                    // languages and is benign in other cases. The rationale is as follows:
-                    //
-                    //   * If "importsNotUsedAsValues" is absent or set to "remove", then
-                    //     we don't know if these imports are values or types. It's not
-                    //     safe to keep them because if they are types, the missing imports
-                    //     will cause run-time failures because there will be no matching
-                    //     exports. It's only safe keep imports if "importsNotUsedAsValues"
-                    //     is set to "preserve" or "error" because then we can assume that
-                    //     none of the imports are types (since the TypeScript compiler
-                    //     would generate an error in that case).
-                    //
-                    //   * If we're bundling, then we know we aren't being used to compile
-                    //     a partial module. The parser is seeing the entire code for the
-                    //     module so it's safe to remove unused imports. And also we don't
-                    //     want the linker to generate errors about missing imports if the
-                    //     imported file is also in the bundle.
-                    //
-                    //   * If identifier minification is enabled, then using esbuild as a
-                    //     partial-module transform library wouldn't work anyway because
-                    //     the names wouldn't match. And that means we're minifying so the
-                    //     user is expecting the output to be as small as possible. So we
-                    //     should omit unused imports.
-                    //
                     let mut did_remove_star_loc = false;
-                    let keep_unused_imports = !p.options.features.trim_unused_imports;
+                    // Without its binding, `import defer` or `import source` would evaluate the module.
+                    let has_phase = p.import_records.items()[st.import_record_index as usize].phase
+                        != js_ast::ImportPhase::Evaluation;
+                    // Minifying JavaScript drops the unused names and keeps the statement.
+                    let minifies_names = !is_typescript_enabled
+                        && p.options.bundle
+                        && p.should_mangle()
+                        && !p.module_scope().contains_direct_eval;
+                    // "preserveValueImports" is for code that is appended later, such as a Svelte
+                    // template. That can't reach a name that is minified.
+                    let unused_import_flags = p.options.unused_import_flags;
+                    let keep_unused_imports = !(p.options.features.trim_unused_imports
+                        || minifies_names)
+                        || (unused_import_flags.keep_values
+                            && !p.options.features.minify_identifiers);
                     // Without trimming (JavaScript), exports deleted on request
                     // (`replace_exports`) still take the imports that only they used: a binding
                     // goes when its only uses were in them. An import that nothing used stays, for
@@ -144,7 +217,7 @@ impl<'a> ImportScanner<'a> {
                     // system and used for type-only imports).
                     if !keep_unused_imports || only_deleted_exports_uses {
                         let mut found_imports = false;
-                        let mut is_unused_in_typescript = true;
+                        let mut is_unused_in_typescript = !unused_import_flags.keep_values;
 
                         if let Some(default_name) = st.default_name {
                             found_imports = true;
@@ -157,7 +230,7 @@ impl<'a> ImportScanner<'a> {
                             }
 
                             // Remove the symbol if it's never used outside a dead code region
-                            if removable!(default_name.ref_) {
+                            if removable!(default_name.ref_) && !has_phase {
                                 st.default_name = None;
                             }
                         }
@@ -173,16 +246,8 @@ impl<'a> ImportScanner<'a> {
                                 is_unused_in_typescript = false;
                             }
 
-                            // Remove the symbol if it's never used outside a dead code region.
-                            //
-                            // Never strip the namespace binding from an `import defer`
-                            // statement: the grammar requires `* as ns`, so dropping
-                            // it would force the printer to emit a bare side-effect
-                            // import — eagerly evaluating a module the user asked to
-                            // defer. Keeping the binding preserves the intended
-                            // semantics (the module is linked but never evaluated,
-                            // since nothing touches `ns` at runtime).
-                            if removable!(st.namespace_ref) && !st.phase_defer {
+                            // Remove the symbol if it's never used outside a dead code region
+                            if removable!(st.namespace_ref) && !has_phase {
                                 // Make sure we don't remove this if it was used for a property
                                 // access while bundling
                                 let mut has_any = false;
@@ -267,7 +332,7 @@ impl<'a> ImportScanner<'a> {
                                 && is_typescript_enabled
                                 && found_imports
                                 && is_unused_in_typescript
-                                && !p.options.preserve_unused_imports_ts)
+                                && !unused_import_flags.keep_stmt)
                             || (!is_typescript_enabled
                                 && p.options.features.trim_unused_imports
                                 && found_imports
@@ -296,7 +361,7 @@ impl<'a> ImportScanner<'a> {
                     // (see the matching guard above): converting it to a
                     // clause import would lose the defer phase entirely.
                     let convert_star_to_clause = !p.options.bundle
-                        && !st.phase_defer
+                        && !has_phase
                         && (p.symbols[namespace_ref.inner_index() as usize].use_count_estimate
                             == 0);
 
@@ -587,6 +652,17 @@ impl<'a> ImportScanner<'a> {
                                 .insert(import_record::Flags::CONTAINS_ES_MODULE_ALIAS);
                         }
                     }
+
+                    if is_typescript_enabled
+                        && !p.metadata_use_counts.is_empty()
+                        && !keep_unused_imports
+                        && !has_phase
+                        && !is_hot_module_reloading
+                        && st.star_name_loc.is_empty()
+                        && !p.module_scope().contains_direct_eval
+                    {
+                        p.read_possible_types_from_namespace(st);
+                    }
                 }
 
                 js_ast::StmtData::SFunction(st) => {
@@ -629,36 +705,6 @@ impl<'a> ImportScanner<'a> {
                     if st.is_export {
                         for decl in st.decls.slice() {
                             p.record_exported_binding(decl.binding);
-                        }
-                    }
-
-                    // Remove unused import-equals statements, since those likely
-                    // correspond to types instead of values
-                    if st.origin.is_ts_import_equals() && !st.is_export && st.decls.len_u32() > 0 {
-                        let decl = &st.decls.slice()[0];
-
-                        // Skip to the underlying reference
-                        let mut value: Option<Expr> = decl.value;
-                        if decl.value.is_some() {
-                            while let js_ast::ExprData::EDot(dot) = value.unwrap().data {
-                                value = Some(dot.target);
-                            }
-                        }
-
-                        // Is this an identifier reference and not a require() call?
-                        if let Some(val) = value {
-                            if let js_ast::ExprData::EIdentifier(id) = val.data {
-                                // Is this import statement unused?
-                                if let js_ast::b::B::BIdentifier(b_id) = decl.binding.data {
-                                    let b_id_ref = b_id.r#ref;
-                                    if p.symbols[b_id_ref.inner_index() as usize].use_count_estimate
-                                        == 0
-                                    {
-                                        p.ignore_usage(id.ref_);
-                                        continue;
-                                    }
-                                }
-                            }
                         }
                     }
                 }

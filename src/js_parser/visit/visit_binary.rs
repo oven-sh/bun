@@ -1,11 +1,11 @@
 #![warn(unused_must_use)]
 use bun_collections::VecExt;
-use core::cmp::Ordering;
 
 use crate::p::P;
-use crate::parser::{UsedAs, float_to_int32, prefill};
+use crate::parser::UsedAs;
 use crate::scan::scan_side_effects::SideEffects;
 use bun_ast::fold_string_addition::{FoldStringAdditionKind, fold_string_addition};
+use bun_ast::known_value::{fold_binary_operator, fold_logical_operator};
 use bun_ast::{
     self as js_ast, E, Expr, ExprData, Op, StoreRef, Symbol,
     expr::{Equality, LooseEql, StrictEql},
@@ -109,30 +109,10 @@ impl BinaryExpressionVisitor {
         v: &mut Self,
         p: &mut P<'a, '_, TYPESCRIPT>,
     ) -> Expr {
-        // `v.e: StoreRef<E::Binary>` is the safe arena back-reference (Copy).
-        // Snapshot the handle for the identity check / tail re-wrap, then take
-        // the working `&mut` via `StoreRef::DerefMut` — the arena-backref
-        // invariant is encapsulated there. The borrow is on the `v.e` field
-        // only, so `v.loc` reads below split-borrow cleanly.
-        let e_handle: StoreRef<E::Binary> = v.e;
-        let e_ptr: *mut E::Binary = e_handle.as_ptr();
         let e_ = &mut *v.e;
 
-        let is_call_target = p
-            .called_binary
-            .is_some_and(|it| core::ptr::eq(it.as_ptr(), e_ptr));
-        let was_anonymous_named_expr = e_.right.is_anonymous_named();
-        let prev_decorator_class_name = p.decorator_class_name;
-
-        // Propagate name for anonymous decorated class expressions in assignments
-        if e_.op == Op::Code::BinAssign && was_anonymous_named_expr {
-            if let ExprData::EClass(class) = &e_.right.data {
-                if class.should_lower_standard_decorators {
-                    if let ExprData::EIdentifier(ident) = e_.left.data {
-                        p.decorator_class_name = Some(p.load_name_from_ref(ident.ref_));
-                    }
-                }
-            }
+        if e_.op.names_anonymous_function() {
+            p.propagate_name_of_target(&e_.left, &e_.right);
         }
 
         // Mark the control flow as dead if the branch is never taken
@@ -174,7 +154,6 @@ impl BinaryExpressionVisitor {
                 p.visit_expr(&mut e_.right);
             }
         }
-        p.decorator_class_name = prev_decorator_class_name;
 
         // `ns && …` never yields the namespace (it is truthy); `ns == null` /
         // `ns !== undefined` only test it.
@@ -192,6 +171,16 @@ impl BinaryExpressionVisitor {
             }
             _ => {}
         }
+
+        Self::fold_visited_operands(v, p)
+    }
+
+    pub(crate) fn fold_visited_operands<'a, const TYPESCRIPT: bool>(
+        v: &mut Self,
+        p: &mut P<'a, '_, TYPESCRIPT>,
+    ) -> Expr {
+        let e_handle: StoreRef<E::Binary> = v.e;
+        let e_ = &mut *v.e;
 
         // Always put constants on the right for equality comparisons to help
         // reduce the number of cases we have to check during pattern matching. We
@@ -213,13 +202,24 @@ impl BinaryExpressionVisitor {
             _ => {}
         }
 
+        if matches!(
+            e_.left.data,
+            ExprData::ENumber(_) | ExprData::EString(_) | ExprData::EInlinedEnum(_)
+        ) && p.should_fold_typescript_constant_expressions
+            && let Some(folded) = fold_binary_operator(v.loc, e_, p.arena)
+        {
+            return folded;
+        }
+
         match e_.op {
             Op::Code::BinComma => {
                 // "(1, 2)" => "2"
                 // "(sideEffects(), 2)" => "(sideEffects(), 2)"
                 // "(0, this.fn)" => "this.fn"
                 // "(0, this.fn)()" => "(0, this.fn)()"
-                if p.options.features.minify_syntax {
+                if p.options.features.minify_syntax
+                    && (!p.must_stay_for_its_name(&e_.right) || p.may_lose_name_for_text())
+                {
                     // If e_.left is itself a comma, its .left was already simplified
                     // by the previous unwind step; only simplify its .right to avoid
                     // re-walking/reallocating the whole chain (O(n^2) arena blowup).
@@ -241,17 +241,7 @@ impl BinaryExpressionVisitor {
                         }
                         e_.left = simplified_left;
                     } else {
-                        // The left operand has no side effects, but we need to preserve
-                        // the comma operator semantics when used as a call target
-                        if is_call_target && e_.right.has_value_for_this_in_call() {
-                            // Keep the comma expression to strip "this" binding
-                            e_.left = Expr {
-                                data: prefill::data::ZERO,
-                                loc: e_.left.loc,
-                            };
-                        } else {
-                            return e_.right;
-                        }
+                        return e_.right;
                     }
                 }
             }
@@ -354,80 +344,15 @@ impl BinaryExpressionVisitor {
                     }
                 }
             }
-            Op::Code::BinNullishCoalescing => {
-                if let Some(null_or_undefined) = SideEffects::to_null_or_undefined(p, &e_.left.data)
+            Op::Code::BinNullishCoalescing | Op::Code::BinLogicalOr | Op::Code::BinLogicalAnd => {
+                if p.options.features.dead_code_elimination
+                    && let Some(folded) = fold_logical_operator(e_, p.stack_check)
                 {
-                    if !null_or_undefined.value {
-                        return e_.left;
-                    } else if null_or_undefined.side_effects == SideEffects::NoSideEffects {
-                        // "(null ?? fn)()" => "fn()"
-                        // "(null ?? this.fn)" => "this.fn"
-                        // "(null ?? this.fn)()" => "(0, this.fn)()"
-                        if is_call_target && e_.right.has_value_for_this_in_call() {
-                            return Expr::join_with_comma(
-                                Expr {
-                                    data: ExprData::ENumber(E::Number::new(0.0)),
-                                    loc: e_.left.loc,
-                                },
-                                e_.right,
-                            );
-                        }
-
-                        return e_.right;
-                    }
-                }
-            }
-            Op::Code::BinLogicalOr => {
-                if let Some(side_effects) = SideEffects::to_boolean(p, &e_.left.data) {
-                    if side_effects.value {
-                        return e_.left;
-                    } else if side_effects.side_effects == SideEffects::NoSideEffects {
-                        // "(0 || fn)()" => "fn()"
-                        // "(0 || this.fn)" => "this.fn"
-                        // "(0 || this.fn)()" => "(0, this.fn)()"
-                        if is_call_target && e_.right.has_value_for_this_in_call() {
-                            return Expr::join_with_comma(
-                                Expr {
-                                    data: prefill::data::ZERO,
-                                    loc: e_.left.loc,
-                                },
-                                e_.right,
-                            );
-                        }
-
-                        return e_.right;
-                    }
-                }
-            }
-            Op::Code::BinLogicalAnd => {
-                if let Some(side_effects) = SideEffects::to_boolean(p, &e_.left.data) {
-                    if !side_effects.value {
-                        return e_.left;
-                    } else if side_effects.side_effects == SideEffects::NoSideEffects {
-                        // "(1 && fn)()" => "fn()"
-                        // "(1 && this.fn)" => "this.fn"
-                        // "(1 && this.fn)()" => "(0, this.fn)()"
-                        if is_call_target && e_.right.has_value_for_this_in_call() {
-                            return Expr::join_with_comma(
-                                Expr {
-                                    data: prefill::data::ZERO,
-                                    loc: e_.left.loc,
-                                },
-                                e_.right,
-                            );
-                        }
-
-                        return e_.right;
-                    }
+                    return folded;
                 }
             }
             Op::Code::BinAdd => {
                 if p.should_fold_typescript_constant_expressions {
-                    if let Some(vals) = Expr::extract_numeric_values(&e_.left.data, &e_.right.data)
-                    {
-                        return p.new_expr(E::Number::new(vals[0] + vals[1]), v.loc);
-                    }
-
                     // "'abc' + 'xyz'" => "'abcxyz'"
                     if let Some(res) = fold_string_addition(
                         e_.left,
@@ -460,237 +385,8 @@ impl BinaryExpressionVisitor {
                     }
                 }
             }
-            Op::Code::BinSub => {
-                if p.should_fold_typescript_constant_expressions {
-                    if let Some(vals) = Expr::extract_numeric_values(&e_.left.data, &e_.right.data)
-                    {
-                        return p.new_expr(E::Number::new(vals[0] - vals[1]), v.loc);
-                    }
-                }
-            }
-            Op::Code::BinMul => {
-                if p.should_fold_typescript_constant_expressions {
-                    if let Some(vals) = Expr::extract_numeric_values(&e_.left.data, &e_.right.data)
-                    {
-                        return p.new_expr(E::Number::new(vals[0] * vals[1]), v.loc);
-                    }
-                }
-            }
-            Op::Code::BinDiv => {
-                if p.should_fold_typescript_constant_expressions {
-                    if let Some(vals) = Expr::extract_numeric_values(&e_.left.data, &e_.right.data)
-                    {
-                        return p.new_expr(E::Number::new(vals[0] / vals[1]), v.loc);
-                    }
-                }
-            }
-            Op::Code::BinRem => {
-                if p.should_fold_typescript_constant_expressions {
-                    if let Some(vals) = Expr::extract_numeric_values(&e_.left.data, &e_.right.data)
-                    {
-                        return p.new_expr(
-                            // Rust `%` on f64 has libc fmod semantics (LLVM frem),
-                            // which matches what JavaScriptCore does:
-                            // https://github.com/oven-sh/WebKit/blob/7a0b13626e5db69aa5a32d037431d381df5dfb61/Source/JavaScriptCore/runtime/MathCommon.cpp#L574-L597
-                            E::Number::new(vals[0] % vals[1]),
-                            v.loc,
-                        );
-                    }
-                }
-            }
-            Op::Code::BinPow => {
-                if p.should_fold_typescript_constant_expressions {
-                    if let Some(vals) = Expr::extract_numeric_values(&e_.left.data, &e_.right.data)
-                    {
-                        return p
-                            .new_expr(E::Number::new(bun_ast::math::pow(vals[0], vals[1])), v.loc);
-                    }
-                }
-            }
-            Op::Code::BinShl => {
-                if p.should_fold_typescript_constant_expressions {
-                    if let Some(vals) = Expr::extract_numeric_values(&e_.left.data, &e_.right.data)
-                    {
-                        let left = float_to_int32(vals[0]);
-                        let right: u32 = (float_to_int32(vals[1]) as u32) % 32;
-                        let result: i32 = left.wrapping_shl(right);
-                        return p.new_expr(E::Number::new(result as f64), v.loc);
-                    }
-                }
-            }
-            Op::Code::BinShr => {
-                if p.should_fold_typescript_constant_expressions {
-                    if let Some(vals) = Expr::extract_numeric_values(&e_.left.data, &e_.right.data)
-                    {
-                        let left = float_to_int32(vals[0]);
-                        let right: u32 = (float_to_int32(vals[1]) as u32) % 32;
-                        // wrapping_shr on i32 is an arithmetic shift right
-                        let result: i32 = left.wrapping_shr(right);
-                        return p.new_expr(E::Number::new(result as f64), v.loc);
-                    }
-                }
-            }
-            Op::Code::BinUShr => {
-                if p.should_fold_typescript_constant_expressions {
-                    if let Some(vals) = Expr::extract_numeric_values(&e_.left.data, &e_.right.data)
-                    {
-                        let left: u32 = float_to_int32(vals[0]) as u32;
-                        let right: u32 = (float_to_int32(vals[1]) as u32) % 32;
-                        let result: u32 = left.wrapping_shr(right);
-                        return p.new_expr(E::Number::new(result as f64), v.loc);
-                    }
-                }
-            }
-            Op::Code::BinBitwiseAnd => {
-                if p.should_fold_typescript_constant_expressions {
-                    if let Some(vals) = Expr::extract_numeric_values(&e_.left.data, &e_.right.data)
-                    {
-                        return p.new_expr(
-                            E::Number::new(
-                                (float_to_int32(vals[0]) & float_to_int32(vals[1])) as f64,
-                            ),
-                            v.loc,
-                        );
-                    }
-                }
-            }
-            Op::Code::BinBitwiseOr => {
-                if p.should_fold_typescript_constant_expressions {
-                    if let Some(vals) = Expr::extract_numeric_values(&e_.left.data, &e_.right.data)
-                    {
-                        return p.new_expr(
-                            E::Number::new(
-                                (float_to_int32(vals[0]) | float_to_int32(vals[1])) as f64,
-                            ),
-                            v.loc,
-                        );
-                    }
-                }
-            }
-            Op::Code::BinBitwiseXor => {
-                if p.should_fold_typescript_constant_expressions {
-                    if let Some(vals) = Expr::extract_numeric_values(&e_.left.data, &e_.right.data)
-                    {
-                        return p.new_expr(
-                            E::Number::new(
-                                (float_to_int32(vals[0]) ^ float_to_int32(vals[1])) as f64,
-                            ),
-                            v.loc,
-                        );
-                    }
-                }
-            }
-
-            Op::Code::BinLt => {
-                if p.should_fold_typescript_constant_expressions {
-                    if let Some(vals) =
-                        Expr::extract_numeric_values_in_safe_range(&e_.left.data, &e_.right.data)
-                    {
-                        return p.new_expr(
-                            E::Boolean {
-                                value: vals[0] < vals[1],
-                            },
-                            v.loc,
-                        );
-                    }
-                    if let Some(vals) =
-                        Expr::extract_string_values(&e_.left.data, &e_.right.data, p.arena)
-                    {
-                        let ord = vals[0].order(vals[1].get());
-                        return p.new_expr(
-                            E::Boolean {
-                                value: ord == Ordering::Less,
-                            },
-                            v.loc,
-                        );
-                    }
-                }
-            }
-            Op::Code::BinGt => {
-                if p.should_fold_typescript_constant_expressions {
-                    if let Some(vals) =
-                        Expr::extract_numeric_values_in_safe_range(&e_.left.data, &e_.right.data)
-                    {
-                        return p.new_expr(
-                            E::Boolean {
-                                value: vals[0] > vals[1],
-                            },
-                            v.loc,
-                        );
-                    }
-                    if let Some(vals) =
-                        Expr::extract_string_values(&e_.left.data, &e_.right.data, p.arena)
-                    {
-                        let ord = vals[0].order(vals[1].get());
-                        return p.new_expr(
-                            E::Boolean {
-                                value: ord == Ordering::Greater,
-                            },
-                            v.loc,
-                        );
-                    }
-                }
-            }
-            Op::Code::BinLe => {
-                if p.should_fold_typescript_constant_expressions {
-                    if let Some(vals) =
-                        Expr::extract_numeric_values_in_safe_range(&e_.left.data, &e_.right.data)
-                    {
-                        return p.new_expr(
-                            E::Boolean {
-                                value: vals[0] <= vals[1],
-                            },
-                            v.loc,
-                        );
-                    }
-                    if let Some(vals) =
-                        Expr::extract_string_values(&e_.left.data, &e_.right.data, p.arena)
-                    {
-                        let ord = vals[0].order(vals[1].get());
-                        return p.new_expr(
-                            E::Boolean {
-                                value: matches!(ord, Ordering::Equal | Ordering::Less),
-                            },
-                            v.loc,
-                        );
-                    }
-                }
-            }
-            Op::Code::BinGe => {
-                if p.should_fold_typescript_constant_expressions {
-                    if let Some(vals) =
-                        Expr::extract_numeric_values_in_safe_range(&e_.left.data, &e_.right.data)
-                    {
-                        return p.new_expr(
-                            E::Boolean {
-                                value: vals[0] >= vals[1],
-                            },
-                            v.loc,
-                        );
-                    }
-                    if let Some(vals) =
-                        Expr::extract_string_values(&e_.left.data, &e_.right.data, p.arena)
-                    {
-                        let ord = vals[0].order(vals[1].get());
-                        return p.new_expr(
-                            E::Boolean {
-                                value: matches!(ord, Ordering::Equal | Ordering::Greater),
-                            },
-                            v.loc,
-                        );
-                    }
-                }
-            }
 
             // ---------------------------------------------------------------------------------------------------
-            Op::Code::BinAssign => {
-                // Optionally preserve the name
-                if let ExprData::EIdentifier(ident) = e_.left.data {
-                    let name = p.symbols[ident.ref_.inner_index() as usize].original_name;
-                    e_.right =
-                        p.maybe_keep_expr_symbol_name(e_.right, name, was_anonymous_named_expr);
-                }
-            }
             Op::Code::BinNullishCoalescingAssign | Op::Code::BinLogicalOrAssign => {
                 // Special case `{}.field ??= value` to minify to `value`
                 // This optimization is specifically to target this pattern in HMR:
@@ -708,11 +404,15 @@ impl BinaryExpressionVisitor {
             _ => {}
         }
 
-        Expr {
+        let expr = Expr {
             loc: v.loc,
             // Same arena slot — re-wrap the handle.
             data: ExprData::EBinary(e_handle),
+        };
+        if p.should_mangle() {
+            return js_ast::simplify::mangle_binary_expr(expr, e_);
         }
+        expr
     }
 
     pub(crate) fn check_and_prepare<'a, const TYPESCRIPT: bool>(
@@ -763,6 +463,10 @@ impl BinaryExpressionVisitor {
                 }
             }
             _ => {}
+        }
+
+        if p.options.bundle && e_.op == Op::Code::BinAssign {
+            p.warn_about_commonjs_export_in_esm(e_.left);
         }
 
         v.left_used_as = Op::Code::binary_assign_target(e_.op).into();

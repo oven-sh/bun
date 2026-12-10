@@ -103,8 +103,13 @@ export var __toCommonJS = from => {
 /*__PURE__*/
 var __moduleCache;
 
-// When you do know the module is CJS
-export var __commonJS = (cb, mod) => () => (mod || cb((mod = { exports: {} }).exports, mod), mod.exports);
+// Wraps a CommonJS closure and returns a require() function. `--aot` knows the wrappers by their text (src/aot/known_helpers).
+// The "Min" variants take the closure itself, the others a method named after the file, for stack traces.
+export var __commonJS = (cb, mod) =>
+  function __require() {
+    return (mod || (0, cb[__getOwnPropNames(cb)[0]])((mod = { exports: {} }).exports, mod), mod.exports);
+  };
+export var __commonJSMin = (cb, mod) => () => (mod || cb((mod = { exports: {} }).exports, mod), mod.exports);
 
 export var __name = (target, name) => {
   Object.defineProperty(target, "name", {
@@ -326,15 +331,22 @@ export var __decorateElement = (array, flags, name, decorators, target, extra) =
 };
 
 // A module whose evaluation threw throws the same error on every later import.
-export var __esm = (fn, res, err) => () => {
-  if (fn)
+export var __esm = (fn, res, err) =>
+  function __init() {
+    if (err) throw err[0];
     try {
-      res = fn((fn = 0));
+      return (fn && (res = (0, fn[__getOwnPropNames(fn)[0]])((fn = 0))), res);
     } catch (e) {
-      err = [e];
+      throw ((err = [e]), e);
     }
+  };
+export var __esmMin = (fn, res, err) => () => {
   if (err) throw err[0];
-  return res;
+  try {
+    return (fn && (res = fn((fn = 0))), res);
+  } catch (e) {
+    throw ((err = [e]), e);
+  }
 };
 
 // This is used for JSX inlining with React.
@@ -343,6 +355,24 @@ export var $$typeof = /* @__PURE__ */ Symbol.for("react.element");
 export var __jsonParse = /* @__PURE__ */ a => JSON.parse(a);
 
 export var __promiseAll = args => Promise.all(args);
+
+export var __toBinary = base64 => {
+  if (Uint8Array.fromBase64) return Uint8Array.fromBase64(base64);
+  var table = new Uint8Array(128);
+  for (var i = 0; i < 64; i++) table[i < 26 ? i + 65 : i < 52 ? i + 71 : i < 62 ? i - 4 : i * 4 - 205] = i;
+  var n = base64.length,
+    bytes = new Uint8Array((((n - (base64[n - 1] == "=") - (base64[n - 2] == "=")) * 3) / 4) | 0);
+  for (var i = 0, j = 0; i < n;) {
+    var c0 = table[base64.charCodeAt(i++)],
+      c1 = table[base64.charCodeAt(i++)],
+      c2 = table[base64.charCodeAt(i++)],
+      c3 = table[base64.charCodeAt(i++)];
+    bytes[j++] = (c0 << 2) | (c1 >> 4);
+    bytes[j++] = (c1 << 4) | (c2 >> 2);
+    bytes[j++] = (c2 << 6) | c3;
+  }
+  return bytes;
+};
 
 // ASCII-only output escapes the non-ASCII text of a template literal, which is right for `strings` and wrong for
 // `strings.raw`. `strings` is the engine's template object of the escaped text: one for each place in the source.

@@ -36,22 +36,6 @@ impl Stmt {
 }
 
 impl Stmt {
-    pub fn is_super_call(self) -> bool {
-        if let Data::SExpr(s_expr) = self.data {
-            if let expr::Data::ECall(e_call) = s_expr.value.data {
-                return matches!(e_call.target.data, expr::Data::ESuper(_));
-            }
-        }
-        false
-    }
-
-    pub fn is_missing_expr(self) -> bool {
-        if let Data::SExpr(s_expr) = self.data {
-            return matches!(s_expr.value.data, expr::Data::EMissing(_));
-        }
-        false
-    }
-
     pub fn empty() -> Stmt {
         Stmt {
             data: Data::SEmpty(NONE),

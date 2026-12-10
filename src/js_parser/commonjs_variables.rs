@@ -1,0 +1,136 @@
+//! What `exports` and `module` refer to in a file.
+
+use bun_ast::symbol::Kind;
+use bun_ast::{Expr, ExprData, OpCode, Range, Ref};
+
+use crate::p::P;
+
+impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
+    pub(crate) fn declare_exports_and_module(&mut self) -> Result<(), crate::Error> {
+        // You can still use "require" in ESM, just not "module" or "exports". Unlike
+        // esbuild, only syntax counts: Bun runs CommonJS in a "type": "module" package.
+        let kind = match self.why_es_module() {
+            Some(_) => Kind::Unbound,
+            None => Kind::Hoisted,
+        };
+        self.exports_ref = self.declare_common_js_symbol(kind, b"exports")?;
+        self.module_ref = self.declare_common_js_symbol(kind, b"module")?;
+
+        // After "var exports = {}" or "var module = {}", "exports" is not "module.exports"
+        if self.is_redeclared(b"exports", self.exports_ref)
+            || self.is_redeclared(b"module", self.module_ref)
+        {
+            self.deoptimize_common_js_named_exports();
+        }
+        Ok(())
+    }
+
+    /// Whether the file has a top-level "var" for this parameter of its CommonJS wrapper.
+    pub(crate) fn is_redeclared(&self, name: &[u8], ref_: Ref) -> bool {
+        let member = self.module_scope().members.get(name);
+        member.is_some_and(|member| member.ref_.eql(ref_) && !member.loc.is_empty())
+    }
+
+    /// Removing a dead clause must not turn a CommonJS file into an ES module.
+    #[cold]
+    pub(crate) fn count_commonjs_use_in_dead_clause(&mut self, ref_: Ref, change: i32) {
+        if !self.has_es_module_syntax
+            && [self.exports_ref, self.module_ref, self.require_ref].contains(&ref_)
+        {
+            let count = &mut self.symbols[ref_.inner_index() as usize].use_count_estimate;
+            *count = count.saturating_add_signed(change);
+        }
+    }
+
+    /// Unlike in esbuild, what no define has replaced does not stay a global, which would be that
+    /// of the whole bundle. An ES module that uses `exports` without a check gets its namespace object.
+    pub(crate) fn bind_exports_and_module(&mut self) {
+        for ref_ in [self.exports_ref, self.module_ref] {
+            let symbol = &mut self.symbols[ref_.inner_index() as usize];
+            if symbol.kind == Kind::Unbound {
+                symbol.kind = Kind::Hoisted;
+            }
+        }
+    }
+
+    /// "typeof exports" => "typeof undefined" in a bundled ES module, and the same for "module"
+    pub(crate) fn fold_commonjs_check_in_esm(&mut self, operand: &mut Expr) {
+        if self.options.bundle
+            && let ExprData::EIdentifier(id) = operand.data
+            && (id.ref_.eql(self.exports_ref) || id.ref_.eql(self.module_ref))
+            && self.why_es_module().is_some()
+        {
+            self.ignore_usage(id.ref_);
+            operand.data = ExprData::EUndefined(bun_ast::E::Undefined {});
+            self.has_commonjs_check_in_esm = true;
+        }
+    }
+
+    /// What such a check guards must not become an export, which can turn the file into CommonJS.
+    pub(crate) fn may_be_behind_commonjs_check(&self) -> bool {
+        self.has_commonjs_check_in_esm
+            && self.commonjs_named_exports.count() == 0
+            && !(self.is_in_module_scope()
+                && !self.is_inside_single_stmt_body
+                && matches!(self.stmt_expr_value, ExprData::EBinary(e) if e.op == OpCode::BinAssign))
+    }
+
+    pub(crate) fn why_es_module(&self) -> Option<(&'static str, Range)> {
+        [
+            ("\"export\"", self.esm_export_keyword),
+            ("top-level \"await\"", self.top_level_await_keyword),
+        ]
+        .into_iter()
+        .find(|(_, keyword)| !keyword.is_empty())
+    }
+
+    /// The identifier in "exports" or "module.exports", unless the code declares it.
+    fn root_of_exports(&self, expr: Expr) -> Option<(&'static str, Range)> {
+        let (name, root) = match expr.data {
+            ExprData::EDot(dot) if dot.name == b"exports" => ("module", dot.target),
+            _ => ("exports", expr),
+        };
+        let ExprData::EIdentifier(id) = root.data else {
+            return None;
+        };
+        if self.load_name_from_ref(id.ref_) != name.as_bytes() {
+            return None;
+        }
+        let is_declared = self
+            .open_scopes()
+            .find_map(|scope| scope.members.get(name.as_bytes()))
+            .is_some_and(|member| {
+                !member.ref_.eql(self.exports_ref)
+                    && !member.ref_.eql(self.module_ref)
+                    && self.symbols[member.ref_.inner_index() as usize].kind != Kind::Unbound
+            });
+        let len = name.len() as i32;
+        (!is_declared).then_some((name, Range { loc: root.loc, len }))
+    }
+
+    /// "module.exports = ...", "exports.foo = ..." and "module.exports.foo = ..."
+    pub(crate) fn warn_about_commonjs_export_in_esm(&mut self, assign_target: Expr) {
+        if let ExprData::EDot(dot) = assign_target.data
+            && !self.is_control_flow_dead
+            && !self.did_warn_about_commonjs_in_esm
+            && let Some((why, keyword)) = self.why_es_module()
+            && let Some((name, range)) = self
+                .root_of_exports(assign_target)
+                .or_else(|| self.root_of_exports(dot.target))
+            && !self.source.path.is_node_module()
+        {
+            self.did_warn_about_commonjs_in_esm = true;
+            self.log().add_range_warning_fmt_with_note(
+                Some(self.source),
+                range,
+                format_args!(
+                    "The CommonJS \"{name}\" variable does not exist in an ECMAScript module and may not work as expected"
+                ),
+                format_args!(
+                    "This file is considered to be an ECMAScript module because of the {why} keyword here"
+                ),
+                keyword,
+            );
+        }
+    }
+}

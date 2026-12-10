@@ -477,7 +477,6 @@ impl<'a> ConvertESMExportsForHmr<'a> {
                 items,
                 namespace_ref,
                 star_name_loc,
-                phase_defer: false,
             },
             loc,
         ));
@@ -622,7 +621,12 @@ impl<'a> ConvertESMExportsForHmr<'a> {
     ) -> Result<(), AllocError> {
         if !self.export_star_props.is_empty() || !self.export_props.is_empty() {
             let star_props = core::mem::take(&mut self.export_star_props);
-            let props = core::mem::take(&mut self.export_props);
+            let mut props = core::mem::take(&mut self.export_props);
+            for prop in &mut props {
+                if let Some(key) = &prop.key {
+                    prop.flags |= E::own_key_property_flags(key);
+                }
+            }
             let obj = Expr::init(
                 E::Object {
                     properties: AstAlloc::vec_from_iter(star_props.into_iter().chain(props)),

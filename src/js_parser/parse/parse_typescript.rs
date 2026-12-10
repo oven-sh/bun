@@ -370,17 +370,12 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         // expressions. If this is the case, the TypeScript compiler removes
         // them entirely from the output. That can cause the namespace itself
         // to be considered empty and thus be removed.
-        let mut import_equal_count: usize = 0;
-        for stmt in stmts.iter() {
-            match &stmt.data {
-                StmtData::SLocal(local) => {
-                    if local.origin.is_ts_import_equals() && !local.is_export {
-                        import_equal_count += 1;
-                    }
-                }
-                _ => {}
-            }
-        }
+        let has_no_values = stmts.iter().all(|stmt| match &stmt.data {
+            StmtData::SLocal(local) => local.origin.is_ts_import_equals() && !local.is_export,
+            // Whether this is a statement depends on `--legal-comments`.
+            StmtData::SComment(it) => !bun_ast::trivia::is_marked_comment(it.text.slice()),
+            _ => false,
+        });
 
         // TypeScript omits namespaces without values. These namespaces
         // are only allowed to be used in type expressions. They are
@@ -392,7 +387,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         // "export declare" statements as non-empty even though "declare"
         // statements are only type annotations. We cannot omit the namespace
         // in that case. See https://github.com/evanw/esbuild/issues/1158.
-        if (stmts.len() == import_equal_count && !has_non_local_export_declare_inside_namespace)
+        if (has_no_values && !has_non_local_export_declare_inside_namespace)
             || opts.is_typescript_declare
         {
             p.pop_and_discard_scope();

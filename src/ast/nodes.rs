@@ -521,6 +521,8 @@ pub enum ImportItemStatus {
     None,
     /// The linker doesn't report import/export mismatch errors
     Generated,
+    /// Only `emitDecoratorMetadata` reads this import, so a missing export is taken for a type
+    MaybeType,
     /// The printer will replace this import with "undefined"
     Missing,
 }
@@ -1012,6 +1014,9 @@ pub struct Part {
     /// An estimate of the number of uses of all symbols used within this part.
     pub symbol_uses: PartSymbolUseMap,
 
+    /// Those of `symbol_uses` that are calls. The linker subtracts the ones that get inlined.
+    pub symbol_call_uses: crate::StoreSlice<SymbolCallUse>,
+
     /// This tracks property accesses off of imported symbols. We don't know
     /// during parsing if an imported symbol is going to be an inlined enum
     /// value or not. This is only known during linking. So we defer adding
@@ -1063,6 +1068,12 @@ pub type PartSymbolPropertyUseMap = ArrayHashMap<
     bun_alloc::AstAlloc,
 >;
 
+#[derive(Clone, Copy)]
+pub struct SymbolCallUse {
+    pub ref_: Ref,
+    pub is_single_non_spread_arg: bool,
+}
+
 /// The reads of one `X.name` in `Part::import_symbol_property_uses`.
 #[derive(Default, Clone, Copy)]
 pub struct PropertyUse {
@@ -1079,6 +1090,7 @@ impl Default for Part {
             import_record_indices: PartImportRecordIndices::new_in(bun_alloc::AstAlloc),
             declared_symbols: DeclaredSymbolList::default(),
             symbol_uses: PartSymbolUseMap::default(),
+            symbol_call_uses: crate::StoreSlice::EMPTY,
             import_symbol_property_uses: None,
             dependencies: Vec::new_in(bun_alloc::AstAlloc),
             can_be_removed_if_unused: false,

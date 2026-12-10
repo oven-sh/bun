@@ -120,19 +120,6 @@ pub fn evaluates_own_this(hir: &File<'_>, function: FnId, jsx_takes_this: bool) 
     is_found
 }
 
-/// The expressions that take the `this` of `function`.
-pub fn list_own_this(hir: &File<'_>, function: FnId, jsx_takes_this: bool) -> Vec<ExprId> {
-    let mut stack = Vec::new();
-    push_children(hir, TreeNode::Function(function), &mut stack);
-    let mut found = Vec::new();
-    let (decisions, decorators) = (Decisions::default(), ParameterDecorators::Visited);
-    visit_this_below(hir, &decisions, stack, decorators, jsx_takes_this, |this| {
-        found.push(this);
-        ControlFlow::Continue(())
-    });
-    found
-}
-
 #[derive(Default)]
 pub struct ThisPositions {
     positions: Box<[u32]>,

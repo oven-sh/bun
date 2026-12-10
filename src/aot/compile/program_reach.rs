@@ -15,12 +15,11 @@ use bun_sema::bind::{
 use bun_sema::check::aot::FunctionRef;
 use bun_sema::fold::Decision;
 use bun_sema::hir::{
-    self, BinOp, CallId, ClassId, ExprId, ExprKind, Flags, FnBody, FnId, FnKind, IdList, MemberKey,
-    MemberKind, ModifierKind, NodeData, PatId, PatKind, PropKey, StmtId, StmtKind, UnOp, VarDeclId,
-    VarKind,
+    self, ClassId, ExprId, ExprKind, Flags, FnBody, FnId, FnKind, IdList, MemberKey, MemberKind,
+    ModifierKind, NodeData, PatId, PatKind, PropKey, StmtId, StmtKind, UnOp, VarDeclId, VarKind,
 };
 use bun_sema::import_sites::{ImportSite, ImportSiteKind, ImportSpecifier, is_site_of_handed_url};
-use bun_sema::module_format::{ThisPositions, evaluates_own_this, list_own_this};
+use bun_sema::module_format::{ThisPositions, evaluates_own_this};
 use bun_sema::program::{CodeAnswer, FileId, Files, Sym, writes_out_options_without_type};
 use bun_sema::resolve::DeclaredSideEffects;
 use bun_sema::util::{ShardedMap, SharedSort};
@@ -280,17 +279,7 @@ fn find_stable_function(hir: &hir::File<'_>, bound: &Bound<'_>, symbol: SymbolId
     if !bound.is_stable_binding(symbol) {
         return None;
     }
-    let initializer = bound.binding_initializer(hir, symbol);
-    // `export default name`
-    if let [Decl::ExportExpr(_)] = *bound.symbol(symbol).decls
-        && let BindingInitializer::Expression(value) = initializer
-        && let Binding::Symbol(named) = bound.binding(hir.skip_type_assertions(value))
-        && named != symbol
-        && bound.is_stable_binding(named)
-    {
-        return bound.binding_initializer(hir, named).function(hir);
-    }
-    initializer.function(hir)
+    bound.binding_initializer(hir, symbol).function(hir)
 }
 
 fn find_class_in_variable(
@@ -2570,7 +2559,6 @@ struct Walk<'a, 's> {
     names_asked_of_stars: SharedSet<(FileId, Atom)>,
     bound_variables: SharedSet<Sym>,
     reached_bindings: ShardedMap<Sym, bool>,
-    parameters_given_this: ShardedMap<(FileId, FnId), Option<SmallVec<[usize; 2]>>>,
     keeps_every_module_object: AtomicBool,
     required: SharedSet<(ModuleRef, ModuleRef)>,
     objects_handed_on: SharedSet<Sym>,
@@ -2669,7 +2657,6 @@ impl<'a, 's> Walk<'a, 's> {
             names_asked_of_stars: SharedSet::default(),
             bound_variables: SharedSet::default(),
             reached_bindings: ShardedMap::default(),
-            parameters_given_this: ShardedMap::default(),
             keeps_every_module_object: AtomicBool::new(false),
             required: SharedSet::default(),
             objects_handed_on: SharedSet::default(),
@@ -2782,7 +2769,7 @@ impl<'a, 's> Walk<'a, 's> {
                 match hir[hir.skip_type_assertions(initializer)].kind {
                     ExprKind::Fn(function) => self.reads_this(file, function),
                     ExprKind::Class(_) => false,
-                    ExprKind::Call(call) => self.can_result_read_this(file, call),
+                    ExprKind::Call(call) => self.can_result_read_this(file, hir[call].callee),
                     _ => true,
                 }
             }
@@ -2793,10 +2780,10 @@ impl<'a, 's> Walk<'a, 's> {
         }
     }
 
-    /// `export const load = make_load(..)`: whether a function that the call gives back reads its own `this`.
-    fn can_result_read_this(&self, file: FileId, call: CallId) -> bool {
+    /// `export const load = make_load(..)`: whether a function that `callee` returns reads its own `this`.
+    fn can_result_read_this(&self, file: FileId, callee: ExprId) -> bool {
         let (hir, bound) = (self.input.files.hir(file), self.input.files.bound(file));
-        let callee = hir.skip_type_assertions(hir[call].callee);
+        let callee = hir.skip_type_assertions(callee);
         let Binding::Symbol(symbol) = bound.binding(callee) else {
             return true;
         };
@@ -2821,23 +2808,13 @@ impl<'a, 's> Walk<'a, 's> {
         {
             return true;
         }
-        let may_function_read_this = |made: FnId| {
-            self.reads_this(maker.file, made)
-                && self
-                    .find_parameters_given_this(maker.file, function, made)
-                    .is_none_or(|places| {
-                        let mut places = places.iter();
-                        places.any(|&place| self.can_argument_read_this(file, call, place))
-                    })
-        };
         let can_read_this = |returned: ExprId| {
             let returned = hir.skip_type_assertions(returned);
             match hir[returned].kind {
-                ExprKind::Fn(made) => may_function_read_this(made),
+                ExprKind::Fn(function) => self.reads_this(maker.file, function),
                 ExprKind::Ident(_) => match bound.binding(returned) {
-                    Binding::Symbol(symbol) => {
-                        find_stable_function(hir, bound, symbol).is_none_or(may_function_read_this)
-                    }
+                    Binding::Symbol(symbol) => find_stable_function(hir, bound, symbol)
+                        .is_none_or(|function| self.reads_this(maker.file, function)),
                     _ => true,
                 },
                 _ => true,
@@ -2855,138 +2832,6 @@ impl<'a, 's> Walk<'a, 's> {
                     })
             }
         }
-    }
-
-    fn can_argument_read_this(&self, file: FileId, call: CallId, place: usize) -> bool {
-        let hir = self.input.files.hir(file);
-        for (index, argument) in hir.ids::<ExprId>(hir[call].args).enumerate() {
-            match hir[hir.skip_type_assertions(argument)].kind {
-                ExprKind::Spread(_) => return true,
-                ExprKind::Fn(function) if index == place => return self.reads_this(file, function),
-                _ if index == place => return true,
-                _ => {}
-            }
-        }
-        false
-    }
-
-    /// `function wrap(inner) { return function () { return inner.apply(this, arguments); }; }`: the parameters of `maker` that get the
-    /// `this` of `made`, if nothing else does.
-    fn find_parameters_given_this(
-        &self,
-        file: FileId,
-        maker: FnId,
-        made: FnId,
-    ) -> Option<&SmallVec<[usize; 2]>> {
-        let found = &self.parameters_given_this;
-        if let Some(places) = found.get_ref(&(file, made)) {
-            return places.as_ref();
-        }
-        let places = self.search_parameters_given_this(file, maker, made);
-        found.insert_ref((file, made), places).as_ref()
-    }
-
-    fn search_parameters_given_this(
-        &self,
-        file: FileId,
-        maker: FnId,
-        made: FnId,
-    ) -> Option<SmallVec<[usize; 2]>> {
-        let files = self.input.files;
-        let (hir, bound) = (files.hir(file), files.bound(file));
-        let has_eval =
-            |function| (bound.function_flags(function)).contains(FunctionFlags::HAS_DIRECT_EVAL);
-        let uses_arguments = (bound.function_flags(maker)).contains(FunctionFlags::USES_ARGUMENTS);
-        if has_eval(maker) || has_eval(made) || uses_arguments {
-            return None;
-        }
-        let jsx_takes_this = files.analysis(file).jsx_takes_this();
-        let mut places: SmallVec<[usize; 2]> = SmallVec::new();
-        for this in list_own_this(hir, made, jsx_takes_this) {
-            let (this, parent) = find_parent_past_casts(hir, bound, this);
-            let Parent::Expr(user) = parent else {
-                return None;
-            };
-            let ExprKind::Call(call) = hir[user.some()?].kind else {
-                return None;
-            };
-            if hir.ids::<ExprId>(hir[call].args).next() != Some(this) {
-                return None;
-            }
-            let called = self.find_function_behind_apply(file, call)?;
-            let Binding::Symbol(parameter) = bound.static_binding(called)? else {
-                return None;
-            };
-            let place = hir[maker].params.iter().position(|it| {
-                let is_plain = !hir[it].flags.contains(Flags::REST) && hir[it].default.is_none();
-                is_plain && bound.declared_symbol(Decl::Param(hir[it].pat)) == parameter
-            })?;
-            if !places.contains(&place) {
-                if !self.is_only_called(file, parameter) {
-                    return None;
-                }
-                places.push(place);
-            }
-        }
-        (!places.is_empty()).then_some(places)
-    }
-
-    /// `name` of `name.apply(..)` or `name.call(..)`
-    fn find_function_behind_apply(&self, file: FileId, call: CallId) -> Option<ExprId> {
-        let hir = self.input.files.hir(file);
-        let (function, key) = hir.member_key(hir.skip_type_assertions(hir[call].callee))?;
-        let MemberKey::Name(name) = key else {
-            return None;
-        };
-        let function = hir.skip_type_assertions(function);
-        let is_apply = matches!(self.input.files.atoms.bytes(name), b"apply" | b"call");
-        (is_apply && matches!(hir[function].kind, ExprKind::Ident(_))).then_some(function)
-    }
-
-    /// Whether the code does nothing with the function in the variable but call it and test what it is.
-    fn is_only_called(&self, file: FileId, variable: SymbolId) -> bool {
-        let (hir, bound) = (self.input.files.hir(file), self.input.files.bound(file));
-        if !bound.is_stable_binding(variable) || bound.is_visible_to_eval(variable) {
-            return false;
-        }
-        let mut names = (0..hir.exprs.len() as u32).map(ExprId).filter(|&name| {
-            matches!(hir[name].kind, ExprKind::Ident(_))
-                && bound.is_evaluated_ident(name)
-                && bound.binding(name) == Binding::Symbol(variable)
-        });
-        names.all(|name| {
-            let (value, parent) = find_parent_past_casts(hir, bound, name);
-            match parent {
-                Parent::Expr(user) if user.is_some() => match hir[user].kind {
-                    ExprKind::Call(call) => hir[call].callee == value,
-                    ExprKind::Dot { .. } => match bound.parent_of_expr(user) {
-                        Parent::Expr(written) if written.is_some() => match hir[written].kind {
-                            ExprKind::Call(call) => {
-                                hir[call].callee == user
-                                    && self.find_function_behind_apply(file, call) == Some(name)
-                            }
-                            _ => false,
-                        },
-                        _ => false,
-                    },
-                    ExprKind::Unary {
-                        op: UnOp::Not | UnOp::Typeof,
-                        ..
-                    } => true,
-                    ExprKind::Cond { test, .. } => test == value,
-                    ExprKind::Binary { op, left, .. } => match op {
-                        BinOp::And => left == value,
-                        BinOp::EqEq | BinOp::NotEq | BinOp::EqEqEq | BinOp::NotEqEq => true,
-                        _ => false,
-                    },
-                    _ => false,
-                },
-                Parent::Stmt(statement) if statement.is_some() => {
-                    matches!(hir[statement].kind, StmtKind::If { .. } | StmtKind::Expr(_))
-                }
-                _ => false,
-            }
-        })
     }
 
     fn is_body_reached(&self, found: (FileId, usize)) -> bool {

@@ -22,11 +22,6 @@ export const ${form}UsedQ1 = wrap(() => "${form}UsedTextQ2");`,
 export const ${form}UsedQ1 = wrap(function (this: object) {
   return "${form}UsedTextQ2" + Object.keys(this).length;
 });`,
-  arrowWrappedByFunction: (form: string) => `const wrap = (made: Function, other?: Function) => {
-  const wrapped = function (this: any, ...list: any[]) { return other ? other.call(this) : made.apply(this, list); };
-  return wrapped;
-};
-export const ${form}UsedQ1 = wrap(() => "${form}UsedTextQ2");`,
   wrappedByFunctionReadingThis: (form: string) => `const wrap = (made: Function) =>
   function (this: any, ...list: any[]) { return made.apply(this, list); };
 export const ${form}UsedQ1 = wrap(function (this: object) {
@@ -115,15 +110,6 @@ const boundByName: Record<string, Form> = {
 
 const readByName: Record<string, Form> = {
   awaitedVariable: { statements: `var names = await import(MODULE); show(names.USED());` },
-  starArrowInWrapper: {
-    top: `import * as starArrowInWrapperNames from MODULE;`,
-    files: { "starArrowInWrapper.ts": moduleNamed("starArrowInWrapper", "arrowWrappedByFunction") },
-    statements: `show(starArrowInWrapperNames.USED());`,
-  },
-  awaitedArrowInWrapper: {
-    files: { "awaitedArrowInWrapper.ts": moduleNamed("awaitedArrowInWrapper", "arrowWrappedByFunction") },
-    statements: `show((await import(MODULE)).USED());`,
-  },
   promiseInConstant: { statements: `const promise = import(MODULE); const names = await promise; show(names.USED());` },
   promiseCaught: { statements: `const names = await import(MODULE).catch(() => null); show(names!.USED());` },
   promiseAfterAll: { statements: `const names = await import(MODULE).finally(() => {}); show(names.USED());` },

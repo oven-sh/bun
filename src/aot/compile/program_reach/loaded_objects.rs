@@ -3,8 +3,8 @@ use core::cell::OnceCell;
 
 use bun_sema::atom::{Atom, known};
 use bun_sema::bind::{
-    Binding, BindingInitializer, BindingKind, BindingStability, CodeUnit, Decl, FnOwner,
-    FunctionFlags, InitialState, Parent, PatParent, SymbolId, has_mapped_arguments,
+    Binding, BindingInitializer, BindingKind, BindingStability, Decl, FnOwner, FunctionFlags,
+    InitialState, Parent, PatParent, SymbolId,
 };
 use bun_sema::fold::{Constant, FoldedValue};
 use bun_sema::hir::{
@@ -735,7 +735,9 @@ impl<'f, 'a, 's> Search<'f, 'a, 's> {
             | FunctionFlags::MENTIONS_OWN_NAME;
         let is_in_sight = match function.kind {
             FnKind::Arrow => true,
-            FnKind::Decl | FnKind::Expr => !bound.function_flags(id).intersects(ways_to_arguments),
+            FnKind::Decl | FnKind::Expr => {
+                !bound.function_flags(id).intersects(ways_to_arguments) && function.is_strict
+            }
             _ => false,
         };
         if !is_in_sight || matches!(function.body, FnBody::None) {
@@ -1023,6 +1025,10 @@ impl<'f, 'a, 's> Search<'f, 'a, 's> {
         if flags.contains(Flags::GENERATOR) {
             return None;
         }
+        // Whom such a function calls may ask for its caller.
+        if !hir[function].is_strict {
+            return None;
+        }
         let result = match flags.contains(Flags::ASYNC) {
             true => {
                 self.resolve_promise_with(holds);
@@ -1031,13 +1037,7 @@ impl<'f, 'a, 's> Search<'f, 'a, 's> {
             false => holds,
         };
         let name = match bound.fns[function.idx()].owner {
-            FnOwner::Stmt(_) => {
-                let has_callee = has_mapped_arguments(hir, CodeUnit::Function(function));
-                if has_callee && bound.finds_itself(hir, function) {
-                    return None;
-                }
-                bound.declared_symbol(Decl::Fn(function)).some()?
-            }
+            FnOwner::Stmt(_) => bound.declared_symbol(Decl::Fn(function)).some()?,
             FnOwner::Expr(written) => {
                 if bound.finds_itself(hir, function) {
                     return None;

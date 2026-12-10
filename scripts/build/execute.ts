@@ -945,7 +945,7 @@ function killTrees(commands: Iterable<ChildProcess>, signal: NodeJS.Signals, sig
   try {
     // Stopped, they start nothing behind the back of the search. One that is in fork() finishes that before it
     // stops, so the last search begins after all were seen stopped. Each has the processor to wait for first.
-    for (let stopped = false, most = 0, idle = 0; ;) {
+    for (let stopped = false, most = 0, idle = 0, unlisted = 0; ;) {
       const wereStopped = stopped;
       for (const pid of pids) {
         if (onward.has(pid) || loose.has(pid)) continue;
@@ -955,8 +955,15 @@ function killTrees(commands: Iterable<ChildProcess>, signal: NodeJS.Signals, sig
         if (sent === "denied") denied.add(pid);
       }
       const listed = processes();
-      // Without a list there is nothing to wait for.
-      if (listed.length === 0) break;
+      if (listed.length === 0) {
+        // ps did not start, as can happen where there are many processes. It is asked once more. Without a list
+        // there is nothing to wait for.
+        if (++unlisted > 1) break;
+        stopped = false;
+        Atomics.wait(nothing, 0, 0, 1);
+        continue;
+      }
+      unlisted = 0;
       const known = pids.size;
       const standings = new Map<number, ReturnType<typeof standing>>();
       for (const each of listed) {

@@ -8,6 +8,7 @@ export const RustDomains = b.dictionary({
   vecU8: b.i32,
   shrunkVecU8: b.i32,
   blobType: b.i32,
+  shortMessage: b.i32,
   vecU16: b.i32,
   vecU32: b.i32,
   boxUsize: b.i32,

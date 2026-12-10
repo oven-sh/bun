@@ -836,7 +836,6 @@ function emitObjectLuts(ctx: Ctx): void {
     "bindings/ProcessBindingNatives.cpp",
     "bindings/ProcessBindingHTTPParser.cpp",
     "modules/NodeModuleModule.cpp",
-    "bindings/webcore/JSEvent.cpp",
   ]) {
     const input = resolve(cfg.cwd, "src", "jsc", source);
     const output = resolve(cfg.codegenDir, basename(source).replace(/\..*/, ".lut.h"));

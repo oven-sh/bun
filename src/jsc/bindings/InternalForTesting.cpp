@@ -8,14 +8,12 @@
 #include "JavaScriptCore/JSArrayBuffer.h"
 #include "headers-handwritten.h"
 #include "JSBuffer.h"
+#include "MarkedList.h"
 #include "Bindgen/JSStringUTF8View.h"
 #include "webcore/HTTPHeaderMap.h"
-#include "webcore/SerializedScriptValue.h"
 #include "webcore/streams/StreamQueue.h"
 #include "webcore/streams/WebStreamsInternals.h"
 #include <JavaScriptCore/MicrotaskQueue.h>
-#include "webcore/JSWebSocket.h"
-#include "webcore/WebSocket.h"
 #include "node/JSNodeHTTPServerSocket.h"
 #include <bun-usockets/src/internal/internal.h>
 #include <bun-uws/src/AsyncSocketData.h>
@@ -443,11 +441,9 @@ JSC_DEFINE_HOST_FUNCTION(jsFunction_domainsOfAllocators, (JSC::JSGlobalObject * 
     RETURN_IF_EXCEPTION(scope, {});
     if (auto* map = sparse->butterfly()->arrayStorage()->m_sparseMap.get())
         put("tableOfSparseMap"_s, jsNumber(WTF::mallocDomainOf(&*map->begin())));
-    WebCore::VectorOfCloned<WebCore::SimpleCloneableValue> growing;
-    growing.append(WebCore::SimpleCloneableValue(jsNumber(0.5)));
-    put("storageOfClonedValues"_s, jsNumber(WTF::mallocDomainOf(growing.span().data())));
-    WebCore::FixedVectorOfCloned<WebCore::SimpleCloneableValue> fixed(WTF::move(growing));
-    put("fixedStorageOfClonedValues"_s, jsNumber(WTF::mallocDomainOf(fixed.span().data())));
+    MarkedList list(vm);
+    list.pushEmpty(100);
+    put("spilledMarkedList"_s, jsNumber(WTF::mallocDomainOf(list.begin())));
     // Chunks that scripts enqueue, and the queue of microtasks.
     WTF::Deque<WebStreams::ValueWithSize> chunksOfScripts;
     chunksOfScripts.append(WebStreams::ValueWithSize {});
@@ -745,8 +741,6 @@ JSC_DEFINE_HOST_FUNCTION(jsFunction_spawnThreadsForTesting, (JSC::JSGlobalObject
 extern "C" us_socket_t* Bun__usSocketForTesting(JSC::EncodedJSValue encodedValue)
 {
     JSC::JSValue value = JSC::JSValue::decode(encodedValue);
-    if (auto* webSocket = dynamicDowncast<WebCore::JSWebSocket>(value))
-        return webSocket->wrapped().usSocket();
     if (auto* socket = dynamicDowncast<Bun::JSNodeHTTPServerSocket>(value))
         return socket->socket;
     return nullptr;

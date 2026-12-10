@@ -2,6 +2,7 @@
 #include "napi.h"
 
 #include "BunProcess.h"
+#include "GeneratedGlobalScope.h"
 #include "BunCompiledModules.h"
 #include "BunSignalActions.h"
 #include "ObjectBindings.h"
@@ -40,7 +41,7 @@
 #include "JavaScriptCore/MathCommon.h"
 #include "JavaScriptCore/Protect.h"
 #include "JavaScriptCore/PutPropertySlot.h"
-#include "ScriptExecutionContext.h"
+#include "GeneratedDomContext.h"
 #include "headers-handwritten.h"
 #include "ZigGlobalObject.h"
 #include "ModuleGraph.h"
@@ -64,7 +65,6 @@
 #include "JSEventListener.h"
 #include <JavaScriptCore/StructureCache.h>
 
-#include <webcore/SerializedScriptValue.h>
 #include "ProcessBindingTTYWrap.h"
 #include "wtf/Threading.h"
 #include "wtf/text/ASCIILiteral.h"
@@ -1627,7 +1627,7 @@ static int listenerCountForSignal(EventEmitter& eventEmitter, const Identifier& 
         return listenerCount;
     for (const String& signalName : names->value) {
         if (signalName != eventName.string())
-            listenerCount += eventEmitter.listenerCount(Identifier::fromString(eventEmitter.scriptExecutionContext()->vm(), signalName));
+            listenerCount += eventEmitter.listenerCount(Identifier::fromString(eventEmitter.scriptExecutionContext()->globalObject()->vm(), signalName));
     }
     return listenerCount;
 }
@@ -1636,7 +1636,7 @@ static void onDidChangeListeners(EventEmitter& eventEmitter, const Identifier& e
 {
     if (Bun__isMainThreadVM()) {
         if (eventName == "memoryPressure") {
-            auto* global = eventEmitter.scriptExecutionContext()->jsGlobalObject();
+            auto* global = eventEmitter.scriptExecutionContext()->globalObject();
             if (isAdded) {
                 if (eventEmitter.listenerCount(eventName) == 1) {
                     Bun__MemoryPressure__install(global);
@@ -1649,7 +1649,7 @@ static void onDidChangeListeners(EventEmitter& eventEmitter, const Identifier& e
 
         // IPC handlers
         if (eventName == "message" || eventName == "disconnect") {
-            auto* global = uncheckedDowncast<GlobalObject>(eventEmitter.scriptExecutionContext()->jsGlobalObject());
+            auto* global = uncheckedDowncast<GlobalObject>(eventEmitter.scriptExecutionContext()->globalObject());
             auto& vm = JSC::getVM(global);
             auto messageListenerCount = eventEmitter.listenerCount(vm.propertyNames->message);
             auto disconnectListenerCount = eventEmitter.listenerCount(Identifier::fromString(vm, "disconnect"_s));
@@ -1688,7 +1688,7 @@ static void onDidChangeListeners(EventEmitter& eventEmitter, const Identifier& e
 #if OS(LINUX)
             // SIGKILL and SIGSTOP cannot be handled, and JSC needs its own signal handler to
             // suspend and resume the JS thread which we must not override.
-            if (signalNumber != SIGKILL && signalNumber != SIGSTOP && signalNumber != g_wtfConfig.sigThreadSuspendResume && !(eventEmitter.scriptExecutionContext()->vm().hasCompiledCode() && signalNumber == SIGTRAP && Bun__AOT__isRecordingOrder())) {
+            if (signalNumber != SIGKILL && signalNumber != SIGSTOP && signalNumber != g_wtfConfig.sigThreadSuspendResume && !(eventEmitter.scriptExecutionContext()->globalObject()->vm().hasCompiledCode() && signalNumber == SIGTRAP && Bun__AOT__isRecordingOrder())) {
 #elif OS(DARWIN) || OS(FREEBSD)
             // these signals cannot be handled
             if (signalNumber != SIGKILL && signalNumber != SIGSTOP) {
@@ -1870,7 +1870,7 @@ JSC_DEFINE_HOST_FUNCTION(Process_functionWriteWarning, (JSC::JSGlobalObject * le
     unsigned stderrAttributes = 0;
     JSValue stderrProperty = process->getDirect(vm, stderrName, stderrAttributes);
     bool isStderrPlaceholder = stderrProperty && stderrAttributes & PropertyAttribute::CustomValue;
-    bool shouldWriteThroughStream = holdsEveryModule || globalObject->nodeWorkerStdioPorts() || process->staticPropertiesReified() || (stderrProperty && !isStderrPlaceholder);
+    bool shouldWriteThroughStream = holdsEveryModule || Bindgen::Generated::JSGlobalScope::stdioPorts(globalObject).isObject() || process->staticPropertiesReified() || (stderrProperty && !isStderrPlaceholder);
     if (!shouldWriteThroughStream) {
         readMembersThatMakingStandardErrorReads(globalObject);
         RETURN_IF_EXCEPTION(scope, {});
@@ -1971,7 +1971,7 @@ void Process::installDefaultWarningListener(JSC::VM& vm)
         return;
     auto* globalObject = defaultGlobalObject(this->globalObject());
     auto* onWarning = JSFunction::create(vm, globalObject, 1, "onWarning"_s, Process_functionDefaultOnWarning, ImplementationVisibility::Public);
-    wrapped().addListener(builtinNames(vm).warningPublicName(), WebCore::JSEventListener::create(*onWarning, *this, false, globalObject->world()), false, false);
+    wrapped().addListener(builtinNames(vm).warningPublicName(), WebCore::JSEventListener::create(*onWarning, *this, globalObject->world()), false, false);
     // The listener map holds the function weakly and is only marked through this object.
     vm.writeBarrier(this, onWarning);
     wrapped().setThisObject(this);
@@ -4034,7 +4034,7 @@ static JSValue constructLightStdioWriteStream(JSC::JSGlobalObject* globalObject,
 static JSValue constructStdioWriteStream(JSC::JSGlobalObject* globalObject, JSC::JSObject* processObject, int fd)
 {
     auto& vm = JSC::getVM(globalObject);
-    if (auto* ports = defaultGlobalObject(globalObject)->nodeWorkerStdioPorts())
+    if (auto* ports = Bindgen::Generated::JSGlobalScope::stdioPorts(globalObject).getObject())
         return constructNodeWorkerStdioStream(globalObject, processObject, ports, fd);
     auto scope = DECLARE_TOP_EXCEPTION_SCOPE(vm);
 
@@ -4179,7 +4179,7 @@ JSC_DEFINE_HOST_FUNCTION(jsFunctionIsStandardOutputStream, (JSGlobalObject * lex
 static JSValue constructStdin(VM& vm, JSObject* processObject)
 {
     auto* globalObject = processObject->globalObject();
-    if (auto* ports = defaultGlobalObject(globalObject)->nodeWorkerStdioPorts())
+    if (auto* ports = Bindgen::Generated::JSGlobalScope::stdioPorts(globalObject).getObject())
         return constructNodeWorkerStdioStream(globalObject, processObject, ports, 0);
     auto scope = DECLARE_TOP_EXCEPTION_SCOPE(vm);
     JSC::JSFunction* getStdinStream = JSC::JSFunction::create(vm, globalObject, processObjectInternalsGetStdinStreamCodeGenerator(vm), globalObject);
@@ -5649,6 +5649,12 @@ void Process::emitOnNextTick(Zig::GlobalObject* globalObject, ASCIILiteral event
     queueNextTick(globalObject, function, args);
 }
 
+extern "C" void Bun__Process__emitWorkerEvent(JSGlobalObject* lexicalGlobalObject, EncodedJSValue worker)
+{
+    auto* globalObject = defaultGlobalObject(lexicalGlobalObject);
+    globalObject->processObject()->emitOnNextTick(globalObject, "worker"_s, JSValue::decode(worker));
+}
+
 extern "C" void Bun__Process__queueNextTick1(GlobalObject* globalObject, EncodedJSValue func, EncodedJSValue arg1)
 {
     auto process = globalObject->processObject();
@@ -6197,7 +6203,7 @@ void Process::releaseChannelEvents()
     if (!m_holdsChannelEvents) [[likely]]
         return;
     wrapped().scriptExecutionContext()->postTask([](ScriptExecutionContext& context) {
-        auto* global = defaultGlobalObject(context.jsGlobalObject());
+        auto* global = defaultGlobalObject(context.globalObject());
         auto* process = global->processObject();
         if (process->m_heldChannelMessages.isEmpty()) {
             process->m_holdsChannelEvents = false;

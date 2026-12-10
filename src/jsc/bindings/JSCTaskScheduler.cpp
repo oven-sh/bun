@@ -65,7 +65,8 @@ void JSCTaskScheduler::onAddPendingWork(WebCore::JSVMClientData* clientData, Ref
     // Script asked for this work (WebAssembly.compile, Atomics.waitAsync): it is the asking
     // graph's, and is dropped with it. A FinalizationRegistry's cleanup is the collector's doing,
     // for a registry that may be anybody's: it always runs.
-    if (!ticket->target()->inherits<JSC::JSFinalizationRegistry>()) {
+    bool isCleanup = ticket->target()->inherits<JSC::JSFinalizationRegistry>();
+    if (!isCleanup) {
         auto* context = defaultGlobalObject(ticket->target()->globalObject())->currentScriptExecutionContext();
         if (context->isForModuleGraph())
             pending.graphContext = context->identifier();
@@ -74,7 +75,11 @@ void JSCTaskScheduler::onAddPendingWork(WebCore::JSVMClientData* clientData, Ref
     if (scheduler.m_isShuttingDown) [[unlikely]]
         return;
     if (kind == DeferredWorkTimer::WorkType::ImminentlyScheduled) {
-        Bun__eventLoop__refKeepAlive(clientData->bunVM);
+        // With threads, a collection does not wait for a thread that is blocked, and that one can be using its loop.
+        if (JSC::threadsEnabled() && isCleanup)
+            Bun__VmHandle__refKeepAlive(clientData->vmHandle.get(), 1);
+        else
+            Bun__eventLoop__refKeepAlive(clientData->bunVM);
         scheduler.m_pendingTicketsKeepingEventLoopAlive.add(WTF::move(ticket), pending);
     } else {
         scheduler.m_pendingTicketsOther.add(WTF::move(ticket), pending);

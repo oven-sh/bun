@@ -56,7 +56,7 @@ console.log(
   "settings.json": `{ "count": 21, "unused": "x" }\n`,
   "note.txt": "a note\n",
   "lib/twice.ts": `export function twice(n: number): number {\n  return n * 2;\n}\n`,
-  "lib/names.ts": `export const first = "first";\nexport const second = "second";\n`,
+  "lib/names.ts": `export const first = "first";\nexport const second = "second";\nexport const Ａ = 1;\nexport const 𠮷 = 2;\n`,
   "lib/old.cjs": `exports.name = "old";\nexports.separator = require("node:path").sep;\n`,
   "lib/late.ts": `import { twice } from "./twice";\nexport function late(): string {\n  return "late" + twice(1);\n}\n`,
   "node_modules/kit/package.json": `{ "name": "kit", "version": "1.0.0", "type": "module", "main": "./index.js", "sideEffects": false }\n`,
@@ -148,7 +148,8 @@ describe.concurrent("--metafile with --aot", () => {
           inlinedStrings: expect.any(Array),
           entryPoint: "main.ts",
         });
-        expect(output.exports).toEqual(["first", "second"]);
+        // By UTF-16 code units: as UTF-8, "𠮷" is after "Ａ".
+        expect(output.exports).toEqual(["first", "second", "𠮷", "Ａ"]);
         const codeBytes = Object.values(output.inputs).map(it => it.bytesInOutput);
         expect(output.inputs["main.ts"].bytesInOutput).toBeGreaterThan(0);
         expect(output.inputs["lib/late.ts"].bytesInOutput).toBeGreaterThan(0);

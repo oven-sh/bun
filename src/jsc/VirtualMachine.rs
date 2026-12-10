@@ -359,6 +359,7 @@ pub struct VirtualMachine {
     pub(crate) is_js_thread: bool,
     pub(crate) js_thread_group: OnceCell<std::sync::Arc<crate::js_threads::Group>>,
     pub(crate) realm_settings_version: Cell<u32>,
+    pub(crate) loader_settings_version: Cell<u32>,
     /// Workers created on this thread and not yet released by it. Parent-thread
     /// only: the constructor inserts, `WorkerThread::release` removes,
     /// `teardown` takes the rest for `join_child_workers`.
@@ -2977,6 +2978,7 @@ impl VirtualMachine {
             is_js_thread: root.is_some(),
             js_thread_group: group.clone().map_or_else(OnceCell::new, OnceCell::from),
             realm_settings_version: Cell::new(0),
+            loader_settings_version: Cell::new(0),
             child_workers: JsCell::default(),
             jobs: JsCell::default(),
             handle: crate::VmHandle::new(this.as_ptr()),
@@ -4927,6 +4929,7 @@ impl VirtualMachine {
         }
 
         // Swap in a fresh log so resolver errors don't pollute the VM's main log.
+        jsc_vm.take_loader_settings();
         let log = jsc_vm.log.set_for_scope(bun_ast::Log::default());
 
         if mode == ResolveMode::Esm {

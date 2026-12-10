@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/builtins/CommonJS.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 643ce52f6598e6a7708c4c4fc250e007bf615ea9dcd36d131e20351f10496ff3.
+// Written against that file with the SHA-256 bb669bf365854ddecd2910cf6fb2122f9b4e61c49aa88dba17863d882ee073ac.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // This file contains functions used for the CommonJS module loader
@@ -47,7 +47,7 @@ export function overridableRequire(this: JSCommonJSModule, originalId: string, o
 
     return $requireNativeModule(id);
   } else {
-    const existing = requireMap.$get(id);
+    const existing = USES_THREADS ? $requireCommonJS(id, requireMap.$get(id)) : requireMap.$get(id);
     if (existing) {
       // Scenario where this is necessary:
       //
@@ -95,6 +95,16 @@ export function overridableRequire(this: JSCommonJSModule, originalId: string, o
   // To handle import/export cycles, we need to create a module object and put
   // it into the map before we import it.
   const mod = $createCommonJSModule(id, {}, false, this);
+  if (USES_THREADS) {
+    // Other threads wait for this call to end, so it does all of the rest: see requireCommonJSWithThreads().
+    const loaded = $requireCommonJS(id, mod, parentFilename, $argumentCount(), $argument(1));
+    if (loaded === -1) return mod.exports;
+    const c = $evaluateCommonJSModule(loaded, this);
+    if (c && c.indexOf(loaded) === -1) {
+      c.push(loaded);
+    }
+    return loaded.exports;
+  }
   requireMap.$set(id, mod);
 
   var out: JSCommonJSModule | RequiredESMNamespace | -1;

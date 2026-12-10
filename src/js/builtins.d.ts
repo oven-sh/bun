@@ -435,6 +435,8 @@ declare function $requireCommonJS(
   userArgumentCount: number,
   userOptions: unknown,
 ): JSCommonJSModule | -1;
+/** Only with threads: waits for the thread that is loading this entry of the require map. `undefined` if it has yet to be loaded. */
+declare function $requireCommonJS(id: string, entry: JSCommonJSModule | undefined): JSCommonJSModule | undefined;
 declare function $requireESM(path: string, requirer?: JSCommonJSModule): any;
 declare function $requireNativeModule(id: string): any;
 declare const $requireMap: Map<string, JSCommonJSModule> & {

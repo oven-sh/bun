@@ -47,7 +47,7 @@ export function overridableRequire(this: JSCommonJSModule, originalId: string, o
 
     return $requireNativeModule(id);
   } else {
-    const existing = requireMap.$get(id);
+    const existing = USES_THREADS ? $requireCommonJS(id, requireMap.$get(id)) : requireMap.$get(id);
     if (existing) {
       // Scenario where this is necessary:
       //
@@ -93,6 +93,16 @@ export function overridableRequire(this: JSCommonJSModule, originalId: string, o
   // To handle import/export cycles, we need to create a module object and put
   // it into the map before we import it.
   const mod = $createCommonJSModule(id, {}, false, this);
+  if (USES_THREADS) {
+    // Other threads wait for this call to end, so it does all of the rest: see requireCommonJSWithThreads().
+    const loaded = $requireCommonJS(id, mod, parentFilename, $argumentCount(), $argument(1));
+    if (loaded === -1) return mod.exports;
+    const c = $evaluateCommonJSModule(loaded, this);
+    if (c && c.indexOf(loaded) === -1) {
+      c.push(loaded);
+    }
+    return loaded.exports;
+  }
   requireMap.$set(id, mod);
 
   var out: JSCommonJSModule | RequiredESMNamespace | -1;

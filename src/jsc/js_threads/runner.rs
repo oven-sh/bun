@@ -14,6 +14,7 @@ use bun_options_types::schema::api::{DotEnvBehavior, TransformOptions};
 use bun_threading::Guarded;
 
 use super::Blocking;
+use super::loader::SharedLoaderSettings;
 use super::settings::SharedSettings;
 use crate::cpp_task::CppTask;
 use crate::virtual_machine::{ExitHandler, InitOptions, VirtualMachine, isBunTest};
@@ -41,6 +42,7 @@ pub struct Group {
     root_outlives_errors: bool,
     seed: Guarded<Seed>,
     pub(crate) settings: SharedSettings,
+    pub(super) loader: SharedLoaderSettings,
     is_exit_requested: AtomicBool,
     is_root_exiting: AtomicBool,
 }
@@ -71,6 +73,7 @@ impl Group {
                 env_loader: bun_core::handle_oom(root.env_loader().clone_for_worker()),
             }),
             settings: SharedSettings::of(root),
+            loader: SharedLoaderSettings::of(root),
             is_exit_requested: AtomicBool::new(false),
             is_root_exiting: AtomicBool::new(false),
         }
@@ -275,8 +278,6 @@ fn configure(vm: &VirtualMachine) {
                 transpiler, graph,
             );
         }
-        // The root got through the same options.
-        let _ = transpiler.configure_defines();
     });
     vm.load_extra_env();
 }

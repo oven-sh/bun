@@ -916,8 +916,8 @@ pub(crate) static HAS_FAILED: AtomicBool = AtomicBool::new(false);
 #[expect(unsafe_code)]
 fn may_map_buffer(slices: usize) -> bool {
     const ROOM: usize = 16 << 20;
-    // Such a program sets its own room aside.
-    if ON_LOW_MEMORY.get().is_some() {
+    // So large a buffer usually leaves that much when it fails, and such a program sets its own room aside.
+    if slices * SLICE >= ROOM || ON_LOW_MEMORY.get().is_some() {
         return true;
     }
     let size = slices * SLICE + ROOM;
@@ -1142,6 +1142,7 @@ mod tests {
 
     #[test]
     fn a_search_skips_no_run_that_fits() {
+        crate::thread::init_process();
         let traits = Traits {
             is_committed: true,
             is_pinned: true,

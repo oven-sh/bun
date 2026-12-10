@@ -66,7 +66,7 @@ zeros. The records of heaps and threads are only kept for reuse.
 ## Running out of address space
 
 A block of 4 KiB or more that finds no slice goes in a gap between larger ones. An allocation that still fails is tried once
-more after a collection. Once no arena fits, the first block over 64 KiB to fail does so 16 MiB early, for threads' stacks.
+more after a collection. Once no arena fits, the first block of 64 KiB to 16 MiB to fail does so 16 MiB early, for threads' stacks.
 
 4 MiB of the first arena are kept for slabs, and used when nothing else is left. JavaScript can catch the failure of a large
 buffer, and the garbage collector then needs small blocks that it cannot do without. They stay committed, so that a

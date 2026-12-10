@@ -1773,11 +1773,6 @@ fn follow_each_side_once(
             return Some(OwnRequire::OfFile);
         }
         let Some(source) = settled_initializer(hir, bound, e) else {
-            if left.passes_choices
-                && is_require_kept_in_object(text, e, StepsLeft { bindings, ..left }, asked)
-            {
-                return Some(OwnRequire::OfFile);
-            }
             if let Some(made) = find_made_require(text, e, left) {
                 return Some(made);
             }
@@ -1802,50 +1797,6 @@ fn follow_each_side_once(
         e = source;
     }
     None
-}
-
-/// `held.load` of `const held = { load: require }`. The run asks whether the object still holds it.
-fn is_require_kept_in_object(
-    text: Text<'_, '_, '_, '_>,
-    e: ExprId,
-    left: StepsLeft,
-    asked: &mut SidesAsked,
-) -> bool {
-    let values = find_values_written_under(text, e, left.bindings);
-    let mut values = values.into_iter();
-    values.any(|it| follow_each_side_once(text, it, left, asked) == Some(OwnRequire::OfFile))
-}
-
-fn find_values_written_under(
-    text: Text<'_, '_, '_, '_>,
-    member: ExprId,
-    steps_left: usize,
-) -> Vec<ExprId> {
-    let Text { hir, bound, .. } = text;
-    let member = hir.skip_type_assertions(member);
-    let (Some((object, MemberKey::Name(key))), Some(steps_left)) =
-        (hir.member_key(member), steps_left.checked_sub(1))
-    else {
-        return Vec::new();
-    };
-    let object = follow_settled_bindings(hir, bound, object);
-    let object = hir.skip_type_assertions(object);
-    let objects = match expr_kind(hir, object) {
-        Some(ExprKind::Object(_)) => vec![object],
-        _ => find_values_written_under(text, object, steps_left),
-    };
-    let mut values = Vec::new();
-    for object in objects {
-        let object = hir.skip_type_assertions(follow_settled_bindings(hir, bound, object));
-        if let Some(ExprKind::Object(properties)) = expr_kind(hir, object) {
-            let written = properties.iter().filter(|&id| {
-                hir[id].key == PropKey::Name(key)
-                    && matches!(hir[id].kind, PropKind::Init | PropKind::Shorthand)
-            });
-            values.extend(written.map(|id| hir[id].value));
-        }
-    }
-    values
 }
 
 fn find_imported_require_named(

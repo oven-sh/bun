@@ -864,6 +864,17 @@ mod system {
     #[cfg(target_os = "linux")]
     fn nothing_calls_mincore() {
         use libc::{BPF_ABS, BPF_JEQ, BPF_JMP, BPF_LD, BPF_RET};
+        // SAFETY: a null filter is refused, with EFAULT if filters can be installed.
+        unsafe {
+            libc::prctl(
+                libc::PR_SET_SECCOMP,
+                libc::SECCOMP_MODE_FILTER as usize,
+                0usize,
+            )
+        };
+        if std::io::Error::last_os_error().raw_os_error() != Some(libc::EFAULT) {
+            return;
+        }
         let step = |code: u32, jf, k| libc::sock_filter {
             code: code as u16,
             jt: 0,

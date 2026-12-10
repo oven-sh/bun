@@ -23,12 +23,12 @@ typedef unsigned __int128 poly128_t;
     typedef T##_t T##x##n##_t __attribute__((__neon_vector_type__(n))); \
     __bun_cc_several(T##x##n, 2) __bun_cc_several(T##x##n, 3) __bun_cc_several(T##x##n, 4)
 __bun_cc_vector(int8, 8) __bun_cc_vector(int8, 16) __bun_cc_vector(int16, 4) __bun_cc_vector(int16, 8) __bun_cc_vector(int32, 2) __bun_cc_vector(int32, 4) __bun_cc_vector(int64, 1) __bun_cc_vector(int64, 2)
-__bun_cc_vector(uint8, 8) __bun_cc_vector(uint8, 16) __bun_cc_vector(uint16, 4) __bun_cc_vector(uint16, 8) __bun_cc_vector(uint32, 2) __bun_cc_vector(uint32, 4) __bun_cc_vector(uint64, 1) __bun_cc_vector(uint64, 2)
-__bun_cc_vector(poly8, 8) __bun_cc_vector(poly8, 16) __bun_cc_vector(poly16, 4) __bun_cc_vector(poly16, 8) __bun_cc_vector(poly64, 1) __bun_cc_vector(poly64, 2)
-__bun_cc_vector(float16, 4) __bun_cc_vector(float16, 8) __bun_cc_vector(float32, 2) __bun_cc_vector(float32, 4) __bun_cc_vector(float64, 1) __bun_cc_vector(float64, 2) __bun_cc_vector(bfloat16, 4) __bun_cc_vector(bfloat16, 8)
+    __bun_cc_vector(uint8, 8) __bun_cc_vector(uint8, 16) __bun_cc_vector(uint16, 4) __bun_cc_vector(uint16, 8) __bun_cc_vector(uint32, 2) __bun_cc_vector(uint32, 4) __bun_cc_vector(uint64, 1) __bun_cc_vector(uint64, 2)
+        __bun_cc_vector(poly8, 8) __bun_cc_vector(poly8, 16) __bun_cc_vector(poly16, 4) __bun_cc_vector(poly16, 8) __bun_cc_vector(poly64, 1) __bun_cc_vector(poly64, 2)
+            __bun_cc_vector(float16, 4) __bun_cc_vector(float16, 8) __bun_cc_vector(float32, 2) __bun_cc_vector(float32, 4) __bun_cc_vector(float64, 1) __bun_cc_vector(float64, 2) __bun_cc_vector(bfloat16, 4) __bun_cc_vector(bfloat16, 8)
 
 #ifdef _MSC_VER
-typedef uint64x1_t __n64;
+                typedef uint64x1_t __n64;
 typedef uint64x2_t __n128;
 typedef uint64x1x2_t __n64x2;
 typedef uint64x1x3_t __n64x3;

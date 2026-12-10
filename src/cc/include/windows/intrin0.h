@@ -31,32 +31,32 @@
                                                             _InterlockedCompareExchangePointer##order(void* volatile* __p, void* __v, void* __expected) { return __sync_val_compare_and_swap(__p, __expected, __v); }
 __bun_cc_all_interlocked()
 
-#define __bun_cc_bits(n, T, U, clz, ctz)                                                                                          \
-    __forceinline unsigned char _BitScanForward##n(unsigned long* __at, U __v) { return __v ? *__at = ctz(__v), 1 : 0; }                    \
+#define __bun_cc_bits(n, T, U, clz, ctz)                                                                                                      \
+    __forceinline unsigned char _BitScanForward##n(unsigned long* __at, U __v) { return __v ? *__at = ctz(__v), 1 : 0; }                      \
     __forceinline unsigned char _BitScanReverse##n(unsigned long* __at, U __v) { return __v ? *__at = sizeof __v * 8 - 1 - clz(__v), 1 : 0; } \
-    __forceinline unsigned char _bittest##n(T const* __p, T __at) { return ((const unsigned char*)__p)[__at >> 3] >> (__at & 7) & 1; }      \
-    __forceinline unsigned char _bittestandset##n(T* __p, T __at)                                                                     \
-    {                                                                                                                             \
-        unsigned char __was = _bittest##n(__p, __at);                                                                                   \
-        ((unsigned char*)__p)[__at >> 3] |= 1 << (__at & 7);                                                                            \
-        return __was;                                                                                                               \
-    }                                                                                                                             \
-    __forceinline unsigned char _bittestandreset##n(T* __p, T __at)                                                                   \
-    {                                                                                                                             \
-        unsigned char __was = _bittest##n(__p, __at);                                                                                   \
-        ((unsigned char*)__p)[__at >> 3] &= ~(1 << (__at & 7));                                                                         \
-        return __was;                                                                                                               \
-    }                                                                                                                             \
-    __forceinline unsigned char _bittestandcomplement##n(T* __p, T __at)                                                              \
-    {                                                                                                                             \
-        unsigned char __was = _bittest##n(__p, __at);                                                                                   \
-        ((unsigned char*)__p)[__at >> 3] ^= 1 << (__at & 7);                                                                            \
-        return __was;                                                                                                               \
+    __forceinline unsigned char _bittest##n(T const* __p, T __at) { return ((const unsigned char*)__p)[__at >> 3] >> (__at & 7) & 1; }        \
+    __forceinline unsigned char _bittestandset##n(T* __p, T __at)                                                                             \
+    {                                                                                                                                         \
+        unsigned char __was = _bittest##n(__p, __at);                                                                                         \
+        ((unsigned char*)__p)[__at >> 3] |= 1 << (__at & 7);                                                                                  \
+        return __was;                                                                                                                         \
+    }                                                                                                                                         \
+    __forceinline unsigned char _bittestandreset##n(T* __p, T __at)                                                                           \
+    {                                                                                                                                         \
+        unsigned char __was = _bittest##n(__p, __at);                                                                                         \
+        ((unsigned char*)__p)[__at >> 3] &= ~(1 << (__at & 7));                                                                               \
+        return __was;                                                                                                                         \
+    }                                                                                                                                         \
+    __forceinline unsigned char _bittestandcomplement##n(T* __p, T __at)                                                                      \
+    {                                                                                                                                         \
+        unsigned char __was = _bittest##n(__p, __at);                                                                                         \
+        ((unsigned char*)__p)[__at >> 3] ^= 1 << (__at & 7);                                                                                  \
+        return __was;                                                                                                                         \
     }
     __bun_cc_bits(, long, unsigned long, __builtin_clz, __builtin_ctz)
         __bun_cc_bits(64, long long, unsigned long long, __builtin_clzll, __builtin_ctzll)
 
-#define __bun_cc_rotations(left, right, T, By)                                                                    \
+#define __bun_cc_rotations(left, right, T, By)                                                                                    \
     __forceinline T left(T __v, By __by) { return __v << (__by & (sizeof __v * 8 - 1)) | __v >> (-__by & (sizeof __v * 8 - 1)); } \
     __forceinline T right(T __v, By __by) { return __v >> (__by & (sizeof __v * 8 - 1)) | __v << (-__by & (sizeof __v * 8 - 1)); }
             __bun_cc_rotations(_rotl8, _rotr8, unsigned char, unsigned char)
@@ -69,13 +69,12 @@ __bun_cc_all_interlocked()
 }
 __forceinline unsigned long _byteswap_ulong(unsigned long __v) { return __builtin_bswap32(__v); }
 __forceinline unsigned long long _byteswap_uint64(unsigned long long __v) { return __builtin_bswap64(__v); }
-#define __bun_cc_pair(order)                                                                                                                              \
+#define __bun_cc_pair(order)                                                                                                                             \
     __forceinline unsigned char _InterlockedCompareExchange128##order(long long volatile* __p, long long __high, long long __low, long long* __expected) \
-    {                                                                                                                                                     \
-        return __atomic_compare_exchange_n((__int128*)__p, (__int128*)__expected, (unsigned __int128)__high << 64 | (unsigned long long)__low, 0, 5, 5);  \
+    {                                                                                                                                                    \
+        return __atomic_compare_exchange_n((__int128*)__p, (__int128*)__expected, (unsigned __int128)__high << 64 | (unsigned long long)__low, 0, 5, 5); \
     }
-__bun_cc_pair()
-__forceinline unsigned short __popcnt16(unsigned short __v) { return __builtin_popcount(__v); }
+__bun_cc_pair() __forceinline unsigned short __popcnt16(unsigned short __v) { return __builtin_popcount(__v); }
 __forceinline unsigned __popcnt(unsigned __v) { return __builtin_popcount(__v); }
 __forceinline unsigned long long __popcnt64(unsigned long long __v) { return __builtin_popcountll(__v); }
 __forceinline long long __mulh(long long __a, long long __b) { return (__int128)__a * __b >> 64; }
@@ -85,7 +84,7 @@ __forceinline void _ReadBarrier(void) { __asm__ volatile("" ::: "memory"); }
 __forceinline void _WriteBarrier(void) { __asm__ volatile("" ::: "memory"); }
 __forceinline void _ReadWriteBarrier(void) { __asm__ volatile("" ::: "memory"); }
 __forceinline void __nop(void) { __asm__ volatile("nop"); }
-#define __bun_cc_volatile(n)                                                                 \
+#define __bun_cc_volatile(n)                                                                     \
     __forceinline __int##n __iso_volatile_load##n(const volatile __int##n* __p) { return *__p; } \
     __forceinline void __iso_volatile_store##n(volatile __int##n* __p, __int##n __v) { *__p = __v; }
 __bun_cc_volatile(8) __bun_cc_volatile(16) __bun_cc_volatile(32) __bun_cc_volatile(64)
@@ -104,8 +103,8 @@ _Noreturn __forceinline void __fastfail(unsigned __code)
     __builtin_unreachable();
 }
 char* __bun_cc_thread_information(void);
-#define __bun_cc_of_thread(name, T)                                                                                     \
-    __forceinline T __read##name(unsigned long __at) { return *(T volatile*)(__bun_cc_thread_information() + __at); }       \
+#define __bun_cc_of_thread(name, T)                                                                                             \
+    __forceinline T __read##name(unsigned long __at) { return *(T volatile*)(__bun_cc_thread_information() + __at); }           \
     __forceinline void __write##name(unsigned long __at, T __v) { *(T volatile*)(__bun_cc_thread_information() + __at) = __v; } \
     __forceinline void __add##name(unsigned long __at, T __v) { *(T volatile*)(__bun_cc_thread_information() + __at) += __v; }  \
     __forceinline void __inc##name(unsigned long __at) { ++*(T volatile*)(__bun_cc_thread_information() + __at); }
@@ -154,29 +153,29 @@ __forceinline unsigned long long __emulu(unsigned __a, unsigned __b) { return (u
 __forceinline void __cpuidex(int __into[4], int __leaf, int __subleaf) { __asm__("cpuid" : "=a"(__into[0]), "=b"(__into[1]), "=c"(__into[2]), "=d"(__into[3]) : "a"(__leaf), "c"(__subleaf)); }
 __forceinline void __cpuid(int __into[4], int __leaf) { __cpuidex(__into, __leaf, 0); }
 __forceinline void __faststorefence(void) { __sync_synchronize(); }
-#define __bun_cc_strings(n, T)                                                   \
+#define __bun_cc_strings(n, T)                                                         \
     __forceinline void __movs##n(T* __to, T const* __from, unsigned long long __count) \
-    {                                                                            \
-        while (__count--)                                                          \
-            *(T volatile*)__to++ = *__from++;                                        \
-    }                                                                            \
+    {                                                                                  \
+        while (__count--)                                                              \
+            *(T volatile*)__to++ = *__from++;                                          \
+    }                                                                                  \
     __forceinline void __stos##n(T* __to, T __v, unsigned long long __count)           \
-    {                                                                            \
-        while (__count--)                                                          \
-            *(T volatile*)__to++ = __v;                                              \
+    {                                                                                  \
+        while (__count--)                                                              \
+            *(T volatile*)__to++ = __v;                                                \
     }
 __bun_cc_strings(__b, unsigned char) __bun_cc_strings(w, unsigned short) __bun_cc_strings(d, unsigned long) __bun_cc_strings(q, unsigned long long)
 #else
 __bun_cc_all_interlocked(_acq) __bun_cc_all_interlocked(_rel) __bun_cc_all_interlocked(_nf)
-__bun_cc_pair(_acq) __bun_cc_pair(_rel) __bun_cc_pair(_nf)
+    __bun_cc_pair(_acq) __bun_cc_pair(_rel) __bun_cc_pair(_nf)
 #define __bun_cc_sums(order) \
     __bun_cc_update(_InterlockedAdd##order, long, __atomic_add_fetch) __bun_cc_update(_InterlockedAdd64##order, long long, __atomic_add_fetch)
-    __bun_cc_sums() __bun_cc_sums(_acq) __bun_cc_sums(_rel) __bun_cc_sums(_nf)
-        __bun_cc_of_thread(x18byte, unsigned char) __bun_cc_of_thread(x18word, unsigned short) __bun_cc_of_thread(x18dword, unsigned long) __bun_cc_of_thread(x18qword, unsigned long long) __forceinline unsigned long long __getReg(int __r)
+        __bun_cc_sums() __bun_cc_sums(_acq) __bun_cc_sums(_rel) __bun_cc_sums(_nf)
+            __bun_cc_of_thread(x18byte, unsigned char) __bun_cc_of_thread(x18word, unsigned short) __bun_cc_of_thread(x18dword, unsigned long) __bun_cc_of_thread(x18qword, unsigned long long) __forceinline unsigned long long __getReg(int __r)
 {
     return __r == 18 ? (unsigned long long)__bun_cc_thread_information() : (__builtin_trap(), 0);
 }
-#define __bun_cc_ordered(n)                                                                                                           \
+#define __bun_cc_ordered(n)                                                                                                               \
     __forceinline unsigned __int##n __ldar##n(unsigned __int##n volatile* __p) { return __atomic_load_n(__p, __ATOMIC_ACQUIRE); }         \
     __forceinline unsigned __int##n __load_acquire##n(unsigned __int##n volatile* __p) { return __atomic_load_n(__p, __ATOMIC_ACQUIRE); } \
     __forceinline void __stlr##n(unsigned __int##n volatile* __p, unsigned __int##n __v) { __atomic_store_n(__p, __v, __ATOMIC_RELEASE); }

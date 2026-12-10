@@ -1027,6 +1027,7 @@ function call(files: Record<string, string>, options: (dir: string) => object, n
 }
 
 describe("flags", () => {
+  const hasAvx2 = "\n#ifdef __AVX2__\n1 +\n#endif\n0";
   it.each([
     ["-DA", "A", 1],
     ["-D A=2", "A", 2],
@@ -1084,11 +1085,39 @@ describe("flags", () => {
       0,
     ],
     [isArm64 ? "-mcpu=cortex-a77" : "-march=rocketlake", isArm64 ? "__ARM_FEATURE_DOTPROD" : "__AVX2__", 1],
+    ...(isArm64
+      ? ([["-march=armv8.2-a+fp16", "__FLT_EVAL_METHOD__", isLinux ? 16 : 0]] as [string, string, number][])
+      : ([
+          ["-mavx512fp16", "__FLT_EVAL_METHOD__", isLinux ? 16 : 0],
+          ["-mavx512fp16 -std=c17", "__FLT_EVAL_METHOD__", 0],
+          ["-mavx10.2", "__AVX10_2__ + __AVX512FP16__", 2],
+          ["-march=haswell -march=nehalem", hasAvx2, 0],
+          ["-mno-avx2 -march=haswell", hasAvx2, 0],
+          ["-mavx2 -mno-sse4", hasAvx2, 0],
+          ["-mavxvnniint8", hasAvx2, 1],
+          ["-mavx512f", "__BIGGEST_ALIGNMENT__", isLinux ? 64 : 16],
+        ] as [string, string, number][])),
     ["-w", "__has_attribute(ms_struct)", isLinux && isArm64 ? 0 : 1],
     ["-std=c11 -Wl,--export-all-symbols -g -O2 -Wall -fPIC -m64 -arch x -o x -lthere-is-none -lm", "9", 9],
   ])("%s", (flags, expression, expected) => {
     const source = `#include <limits.h>\nstruct a { int x; }; int f(void) { return ${expression}; }`;
     expect(call({ "f.c": source }, () => ({ flags }))).toBe(expected);
+  });
+
+  it.skipIf(isArm64)("-mavx2 counts for calls from one file to another", () => {
+    const type = "typedef int v8 __attribute__((vector_size(32))); v8 twice(v8 a);";
+    using dir = tempDir("bun-ffi-cc-flags", {
+      "a.c": `${type} v8 twice(v8 a) { return a + a; }`,
+      "b.c": `${type} static int with(void) { v8 r = twice((v8){ 1, 2, 3, 4, 5, 6, 7, 8 }); return r[0] * 100 + r[7]; }
+        __attribute__((target("no-avx"))) int f(void) { return __builtin_cpu_supports("avx2") ? with() : 216; }`,
+    });
+    const { symbols, close } = cc({
+      source: ["a.c", "b.c"].map(name => path.join(String(dir), name)),
+      flags: "-mavx2",
+      symbols: { f: { returns: "int" } },
+    });
+    expect(symbols.f()).toBe(216);
+    close();
   });
 
   it.each([
@@ -1175,6 +1204,9 @@ describe("flags", () => {
     [{ flags: "-fexec-charset=latin1" }, "unsupported: -fexec-charset=latin1"],
     [{ flags: "-masm=intel" }, "unsupported: -masm=intel"],
     [{ flags: "-mfpmath=387" }, "unsupported: -mfpmath=387"],
+    ...["-mdaz-ftz", "-mno-80387", "-mno-fp-ret-in-387", "-mpc32", "-mpc64", "-msoft-float"].map(
+      flags => [{ flags }, `unsupported: ${flags}`] as [{ flags: string }, string],
+    ),
     [{ flags: "-finstrument-functions" }, "unsupported: -finstrument-functions"],
     [{ flags: "-x c++" }, "unsupported: -x c++"],
     [{ flags: "-Wa,--32" }, "unsupported: --32"],

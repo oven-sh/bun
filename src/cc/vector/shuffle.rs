@@ -435,7 +435,7 @@ impl Tu {
         (used, relative)
     }
 
-    fn shuffle_elements(&mut self, sources: &[Kept], indices: &[i64], to: Ty) -> Ex {
+    pub(super) fn shuffle_elements(&mut self, sources: &[Kept], indices: &[i64], to: Ty) -> Ex {
         let (size, first) = (self.t(self.t(to).base).size, self.t(sources[0].ty).len);
         let largest = (sources.iter().map(|it| self.t(it.ty).size)).fold(0, i64::max);
         let mut order = vec![-1; self.t(to).size as usize];
@@ -478,8 +478,7 @@ impl Tu {
         }
         let mut to = self.vector_like(t.base, indices.len() as i64, a.ty)?;
         if t.fl & TF_SPREADS != 0 {
-            to = self.clone_type(to);
-            self.tm(to).fl |= TF_SPREADS;
+            to = self.vector_that_spreads(to);
         }
         Ok(self.shuffle_elements(&[a, b], &indices, to))
     }

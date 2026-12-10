@@ -8,10 +8,17 @@ use std::collections::BTreeMap;
 
 static TABLE: &[u8] = include_bytes!("x64.txt");
 
+#[derive(Copy, Clone, Default, PartialEq)]
+pub(super) enum Syntax {
+    #[default]
+    Att,
+    AttWithoutPrefixes,
+    Intel,
+}
+
 #[derive(Default)]
 pub(super) struct State {
-    pub(super) is_intel: bool,
-    pub(super) needs_no_prefix: bool,
+    pub(super) syntax: Syntax,
     /// By `.set`.
     pub(super) aliases: BTreeMap<Vec<u8>, Register>,
     forms: Forms<Form>,
@@ -19,11 +26,15 @@ pub(super) struct State {
 
 impl State {
     pub(super) fn is_unusual(&self) -> bool {
-        self.is_intel || self.needs_no_prefix || !self.aliases.is_empty()
+        self.syntax != Syntax::Att || !self.aliases.is_empty()
+    }
+
+    pub(super) fn is_intel(&self) -> bool {
+        self.syntax == Syntax::Intel
     }
 
     pub(super) fn make_usual(&mut self) {
-        (self.is_intel, self.needs_no_prefix) = (false, false);
+        self.syntax = Syntax::Att;
         self.aliases.clear();
     }
 }
@@ -213,6 +224,17 @@ fn number_of(name: &[u8], among: &[&[&[u8]]]) -> Option<u8> {
         .iter()
         .position(|it| it.contains(&name))
         .map(|it| it as u8)
+}
+
+/// Whether there is a way with VEX, with XOP and with EVEX.
+pub(crate) fn encodings_of(name: &[u8]) -> [bool; 3] {
+    let mut forms = Vec::new();
+    read_forms(name, &mut forms);
+    if let (true, [without_suffix @ .., _]) = (forms.is_empty(), name) {
+        read_forms(without_suffix, &mut forms);
+    }
+    [Encoding::Vex, Encoding::Xop, Encoding::Evex]
+        .map(|it| forms.iter().any(|form| form.encoding == it))
 }
 
 fn read_entry([head, entry]: [&[u8]; 2], is_for_vex: bool, into: &mut Vec<Form>) {
@@ -777,7 +799,7 @@ impl Assembler {
             *t = behind;
             return Ok(Some(it));
         }
-        let is_meant = has_prefix || state.is_intel || state.needs_no_prefix;
+        let is_meant = has_prefix || state.syntax != Syntax::Att;
         let Some(mut it) = register(&Lower::new(name)).filter(|_| is_meant) else {
             return match has_prefix {
                 true => Err(format!("bad register \"{}\"", lossy(name))),
@@ -1053,7 +1075,7 @@ impl Assembler {
         } else if matches!(*name, [b'l', b'o', b'o', b'p', .., b'l']) {
             it.prefixes.push(0x67);
         }
-        let is_intel = self.shared.x64.is_intel;
+        let is_intel = self.shared.x64.is_intel();
         while !t.is_over() {
             if t.at(0) != b'{' {
                 let operand = if is_intel {

@@ -17,6 +17,33 @@
 #define signature_VIA_ebx 0x20414956
 #define signature_VIA_edx 0x20414956
 #define signature_VIA_ecx 0x20414956
+#define signature_CYRIX_ebx 0x69727943
+#define signature_CYRIX_edx 0x736e4978
+#define signature_CYRIX_ecx 0x64616574
+#define signature_NEXGEN_ebx 0x4778654e
+#define signature_NEXGEN_edx 0x72446e65
+#define signature_NEXGEN_ecx 0x6e657669
+#define signature_NSC_ebx 0x646f6547
+#define signature_NSC_edx 0x79622065
+#define signature_NSC_ecx 0x43534e20
+#define signature_RISE_ebx 0x65736952
+#define signature_RISE_edx 0x65736952
+#define signature_RISE_ecx 0x65736952
+#define signature_SIS_ebx 0x20536953
+#define signature_SIS_edx 0x20536953
+#define signature_SIS_ecx 0x20536953
+#define signature_TM1_ebx 0x6e617254
+#define signature_TM1_edx 0x74656d73
+#define signature_TM1_ecx 0x55504361
+#define signature_TM2_ebx 0x756e6547
+#define signature_TM2_edx 0x54656e69
+#define signature_TM2_ecx 0x3638784d
+#define signature_UMC_ebx 0x20434d55
+#define signature_UMC_edx 0x20434d55
+#define signature_UMC_ecx 0x20434d55
+#define signature_VORTEX_ebx 0x74726f56
+#define signature_VORTEX_edx 0x36387865
+#define signature_VORTEX_ecx 0x436f5320
 
 #define bit_SSE3 (1 << 0)
 #define bit_PCLMUL (1 << 1)
@@ -39,8 +66,39 @@
 #define bit_AVX (1 << 28)
 #define bit_F16C (1 << 29)
 #define bit_RDRND (1 << 30)
+#define bit_DTES64 (1 << 2)
+#define bit_DSCPL (1 << 4)
+#define bit_SMX (1 << 6)
+#define bit_EIST (1 << 7)
+#define bit_TM2 (1 << 8)
+#define bit_CNXTID (1 << 10)
+#define bit_xTPR (1 << 14)
+#define bit_PDCM (1 << 15)
+#define bit_PCID (1 << 17)
+#define bit_DCA (1 << 18)
+#define bit_x2APIC (1 << 21)
+#define bit_TSCDeadline (1 << 24)
 
 #define bit_FPU (1 << 0)
+#define bit_VME (1 << 1)
+#define bit_DE (1 << 2)
+#define bit_PSE (1 << 3)
+#define bit_MSR (1 << 5)
+#define bit_PAE (1 << 6)
+#define bit_MCE (1 << 7)
+#define bit_APIC (1 << 9)
+#define bit_SEP (1 << 11)
+#define bit_MTRR (1 << 12)
+#define bit_PGE (1 << 13)
+#define bit_MCA (1 << 14)
+#define bit_PAT (1 << 16)
+#define bit_PSE36 (1 << 17)
+#define bit_PSN (1 << 18)
+#define bit_DS (1 << 21)
+#define bit_ACPI (1 << 22)
+#define bit_SS (1 << 27)
+#define bit_TM (1 << 29)
+#define bit_PBE (1u << 31)
 #define bit_TSC (1 << 4)
 #define bit_CMPXCHG8B (1 << 8)
 #define bit_CX8 (1 << 8)
@@ -70,6 +128,7 @@
 #define bit_AVX512IFMA (1 << 21)
 #define bit_CLFLUSHOPT (1 << 23)
 #define bit_CLWB (1 << 24)
+#define bit_SMEP (1 << 7)
 #define bit_AVX512PF (1 << 26)
 #define bit_AVX512ER (1 << 27)
 #define bit_AVX512CD (1 << 28)
@@ -78,6 +137,8 @@
 #define bit_AVX512VL (1u << 31)
 
 #define bit_AVX512VBMI (1 << 1)
+#define bit_PREFETCHWT1 (1 << 0)
+#define bit_PREFTCHWT1 (1 << 0)
 #define bit_PKU (1 << 3)
 #define bit_OSPKE (1 << 4)
 #define bit_WAITPKG (1 << 5)

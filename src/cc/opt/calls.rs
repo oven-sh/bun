@@ -142,7 +142,7 @@ impl Calls<'_> {
                 .iter()
                 .rev()
                 .take(8)
-                .skip_while(|&&it| it != n && self.f.is_removable(it));
+                .skip_while(|&&it| it != n && self.f.leaves_no_trace(it));
             d.op == CALL
                 && self.world.traits_of(d).is == STRLEN
                 && self.f.uses[n] == 1

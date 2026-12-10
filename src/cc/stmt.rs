@@ -23,6 +23,9 @@ pub(crate) struct FnState {
     pub(crate) expr_calls: bool,
     pub(crate) template: bool,
     pub(crate) is_always_inlined: bool,
+    /// Those of the caller that an inlined function takes over.
+    pub(crate) features_of_caller: features::Features,
+    pub(crate) passes_vectors_its_own_way: bool,
     pub(crate) is_in_body: bool,
     pub(crate) at_statement: bool,
     pub(crate) wants_constant: bool,
@@ -1619,7 +1622,7 @@ impl Tu {
             ..FnIr::default()
         };
         if sym != 0 {
-            self.f.features = self.features_for(sym);
+            self.f.features = self.features_for(sym) | self.f.features_of_caller;
             self.f.flags |= ((self.f.features & features::UNOPTIMIZED != 0) as u32 * FN_NO_TIER)
                 | ((self.f.features & features::STRICT != 0) as u32 * FN_STRICT)
                 | ((self.f.features & features::KEEPS_FRAME != 0) as u32 * FN_KEEPS_FRAME);
@@ -1885,9 +1888,8 @@ impl Tu {
         if self.g.has_wide_vectors {
             self.note_wide_vectors(&fir);
         }
-        if (self.f.features | self.g.features_of_machine) & features::AVX != 0 {
-            self.f.flags |= FN_VEX;
-        }
+        self.f.flags |= self.has_registers_for(V256) as u32 * FN_VEX;
+        fir.has_512_bits = self.has_registers_for(V512);
         fir.flags = self.f.flags;
         fir.out = self.f.out;
         fir.incoming = self.room_for_tail_calls();

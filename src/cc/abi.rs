@@ -286,8 +286,9 @@ impl Tu {
             KSOFT if t.mt == V128 => [all[first], all[first + 1]] = [CL_SSE, CL_SSE_UP],
             KFLOAT | KDOUBLE | KSOFT => all[first] = CL_SSE,
             KVECTOR if t.mt == AGG && t.size == 16 => {
-                [all[first], all[first + 1]] = match self.g.options.target.is_linux() {
-                    true => [CL_SSE, CL_SSE_UP],
+                [all[first], all[first + 1]] = match follows_gcc {
+                    true if self.is_int(t.base) => [CL_SSE, CL_SSE_UP],
+                    true => return [CL_MEM; 8],
                     false => [CL_INT; 2],
                 }
             }
@@ -314,6 +315,8 @@ impl Tu {
         let mut add = |of: Classes| all = core::array::from_fn(|i| merge(all[i], of[i]));
         if t.size < 0 || (own.is_empty() && follows_gcc) {
             return all;
+        } else if own.end > 8 {
+            return [CL_MEM; 8];
         } else if t.kind == KARRAY && follows_gcc {
             let (one, taken) = (self.classes_of(t.base, off, known), self.t(t.base));
             let spills = taken.kind == KCOMPLEX && !off.is_multiple_of(8);

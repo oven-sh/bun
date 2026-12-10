@@ -494,8 +494,8 @@ impl Generator {
             avoids_sse: (f.flags & FN_VEX != 0) as u32 * (f.flags & (FN_256 | FN_512)),
             widest: match f.flags & (FN_256 | FN_512) {
                 0 => 0,
-                FN_256 => V256,
-                _ => V512,
+                FN_512.. if f.has_512_bits => V512,
+                _ => V256,
             },
             flags_pc: usize::MAX,
             flags_reg: 0,

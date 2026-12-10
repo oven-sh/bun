@@ -72,10 +72,41 @@ impl Tu {
         let wide = T_I128 + self.is_unsigned(e.ty) as u32 * 4;
         let bits = self.wide_shift(lex::SHL, pair(bits.n, bits.aux, wide), up);
         let value = self.wide_shift(lex::SHR, bits, down);
-        match e.bfw <= 32 || !self.is_wide(e.ty) {
-            true => self.extract_bits(value.n, e, 0),
-            false => value,
+        let has_own_type = self.g.options.target.is_linux() && e.bfw < 128;
+        if e.bfw <= 32 || !self.is_wide(e.ty) {
+            self.extract_bits(value.n, e, 0)
+        } else if has_own_type && e.bfw <= 64 {
+            let ty = T_LONG + self.is_unsigned(e.ty) as u32 * 4;
+            self.extract_bits(value.n, Ex { ty, ..e }, 0)
+        } else {
+            Ex {
+                fl: has_own_type as u8 * X_BITFIELD,
+                bfw: e.bfw,
+                ..value
+            }
         }
+    }
+    #[cold]
+    pub(crate) fn wrap_wide_bits(&mut self, e: Ex, width: u8) -> Ex {
+        self.extract_wide_bits(e, Ex { bfw: width, ..e }, 0)
+    }
+    pub(crate) fn as_wide_as(&mut self, e: Ex, other: Ex) -> Ex {
+        match other.fl & X_BITFIELD {
+            0 => e,
+            _ => self.wrap_wide_bits(e, other.bfw),
+        }
+    }
+    #[cold]
+    pub(crate) fn binop_of_wide_bits(
+        &mut self,
+        k: u8,
+        [l, r]: [Ex; 2],
+        (ty, width): (Ty, u8),
+    ) -> Res<Ex> {
+        let (l, r) = (self.to_wide(l, ty)?, self.to_wide(r, ty)?);
+        let (l, r) = (self.in_width(l, width), self.in_width(r, width));
+        let e = self.wide_binop(k, l, r, ty)?;
+        Ok(if k < LT { self.in_width(e, width) } else { e })
     }
     #[cold]
     pub(crate) fn load_wide_bits(&mut self, e: Ex) -> Res<Ex> {

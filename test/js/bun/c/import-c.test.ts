@@ -1038,6 +1038,12 @@ describe.skipIf(!isSupported).concurrent("errors", () => {
                 "__attribute__((ms_abi)) int f(void) { [[clang::musttail]] return f(); }",
                 "unsupported: musttail in a function with ms_abi",
               ],
+              [
+                `typedef float f8 __attribute__((vector_size(32))); f8 (*call)(f8, void *);
+                static inline __attribute__((always_inline)) f8 g(f8 a, int n) { char room[n]; return call(a, room); }
+                __attribute__((target("avx2"))) void f(f8 *a) { *a = g(*a, 3); }`,
+                "unsupported: a function that hands on wide vectors for its caller cannot be inlined",
+              ],
             ]),
       ...(isArm64
         ? [
@@ -3030,11 +3036,19 @@ describe.skipIf(!isSupported).concurrent("bun build", () => {
     "recursion.c": `
       struct pair { long long a, b; };
       __attribute__((noinline)) long long sum(long long n) { return n ? n + sum(n - 1) : 0; }
+      #ifdef __x86_64__
+      #include <immintrin.h>
+      __attribute__((noinline)) unsigned bits(unsigned n) { return n ? bits(n - 1) + _pext_u32(n, 1) : 0; }
+      #define BITS(n) (__builtin_cpu_supports("bmi2") ? bits(n) : (n) / 2)
+      #else
+      #define BITS(n) ((n) / 2)
+      #endif
       __attribute__((noinline)) struct pair odd(long long n);
       __attribute__((noinline)) struct pair even(long long n) { if (n) return odd(n - 1); return (struct pair){ 1, 2 }; }
       __attribute__((noinline)) struct pair odd(long long n) { if (n) return even(n - 1); return (struct pair){ 3, 4 }; }
       int main(void) {
         volatile long long n = 10000000;
+        if (BITS(n) != n / 2) return 9;
       #ifdef _WIN32
         return (sum(n) == n * (n + 1) / 2) + 2;
       #else

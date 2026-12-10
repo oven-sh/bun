@@ -17,7 +17,7 @@ macro_rules! builtins { ($($($n:ident)? $s:literal),* $(,)?) => {
 builtins! {
     EXPECT "__builtin_expect", EXPECT_WITH "__builtin_expect_with_probability", ADDRESS_OF "__builtin_addressof", BIT_CAST "__builtin_bit_cast", COMPLEX "__builtin_complex", TGMATH "__builtin_tgmath", CLEAR_PADDING "__builtin_clear_padding", UNWIND_INIT "__builtin_unwind_init",
     CONSTANT_P "__builtin_constant_p", OFFSETOF "__builtin_offsetof", VA_START "__builtin_va_start", C23_VA_START "__builtin_c23_va_start", VA_ARG "__builtin_va_arg", VA_END "__builtin_va_end", VA_COPY "__builtin_va_copy", VA_ARG_PACK "__builtin_va_arg_pack", VA_ARG_PACK_LEN "__builtin_va_arg_pack_len",
-    COMPATIBLE "__builtin_types_compatible_p", CHOOSE "__builtin_choose_expr", UNREACHABLE "__builtin_unreachable", TRAP_ "__builtin_trap", ALLOCA_ "__builtin_alloca", ALLOCA_UNINITIALIZED "__builtin_alloca_uninitialized",
+    COMPATIBLE "__builtin_types_compatible_p", LANES "__builtin_vectorelements", CHOOSE "__builtin_choose_expr", UNREACHABLE "__builtin_unreachable", TRAP_ "__builtin_trap", ALLOCA_ "__builtin_alloca", ALLOCA_UNINITIALIZED "__builtin_alloca_uninitialized",
     STACK_SAVE "__builtin_stack_save", STACK_RESTORE "__builtin_stack_restore",
     FRAME "__builtin_frame_address", RETURN "__builtin_return_address", PREFETCH_ "__builtin_prefetch", ASSUME_ALIGNED "__builtin_assume_aligned", OBJECT_SIZE "__builtin_object_size", DYNAMIC_OBJECT_SIZE "__builtin_dynamic_object_size",
     CLZ_ "__builtin_clz", "__builtin_clzl", "__builtin_clzll", "__builtin_ctz", "__builtin_ctzl", "__builtin_ctzll",
@@ -526,6 +526,18 @@ impl Tu {
             _ if self.is_like_any_function(f) => return Ok(None),
             k @ (L_CREAL | L_CIMAG) => self.part_of_number(a, k == L_CIMAG)?,
             L_CONJ => self.unop_of_complex(TILDE, a)?,
+            _ if a.k == E_PAIR
+                && self.is_outside_of_code()
+                && [a.n, a.aux].iter().all(|&it| self.nd(it).op == FCONST) =>
+            {
+                let (x, y, real) = (self.fval(a.n), self.fval(a.aux), self.real_type(a.ty));
+                let value = match self.name(f.aux) {
+                    b"cabs" | b"cabsf" => x.hypot(y),
+                    b"carg" | b"cargf" => y.atan2(x),
+                    _ => return Ok(None),
+                };
+                rvx(self.fconst(self.t(real).mt, value), real)
+            }
             _ => return Ok(None),
         };
         Ok(self.compatible(e.ty, result).then_some(e))
@@ -747,16 +759,36 @@ impl Tu {
         })
     }
     #[cold]
-    fn value_of_function_of_long_double(&mut self, name: &[u8], base: u32) -> Option<u32> {
-        let x = self.known_long_double(*self.args.slice(base, self.args.n()).first()?)?;
+    fn value_of_function_of_long_double(&mut self, name: &[u8], base: u32, mt: u8) -> Option<u32> {
+        let name = (name.strip_suffix(b"f128")).or_else(|| name.strip_suffix(b"l"))?;
+        let args = self.args.slice(base, self.args.n()).as_chunks().0;
+        let (&[first, _], &[last, _]) = (args.first()?, args.last()?);
+        let known = |me: &mut Self, n: u32| me.known_long_double(n).or_else(|| me.known_quad(n));
+        let (x, y) = (known(self, first)?, known(self, last));
+        let order = y.and_then(|y| x.compare(y));
         let value = match name {
-            b"sqrtl" => x.square_root()?,
-            b"truncl" => x.without_fraction(),
-            b"floorl" => x.floor(),
-            b"ceill" => x.neg().floor().neg(),
+            b"sqrt" => x.square_root()?,
+            b"trunc" => x.without_fraction(),
+            b"floor" => x.floor(),
+            b"ceil" => x.neg().floor().neg(),
+            b"round" | b"lround" | b"llround" => x.nearest_integer(false),
+            b"rint" | b"nearbyint" | b"roundeven" | b"lrint" | b"llrint" => x.nearest_integer(true),
+            b"copysign" => x.with_sign_of(y?),
+            b"fmax" if order?.is_ge() => x,
+            b"fmin" if order?.is_le() => x,
+            b"fmax" | b"fmin" => y?,
+            b"fdim" if order?.is_gt() => x.sub(y?),
+            b"fdim" => LongDouble::from_integer(x.format(), false, 0),
+            b"ldexp" | b"scalbn" | b"scalbln" if self.is_const(last) => {
+                x.scaled(self.nd(last).imm().clamp(-100_000, 100_000) as i32)
+            }
             _ => return None,
         };
-        Some(self.long_double(value))
+        Some(match mt {
+            F80 => self.long_double(value),
+            V128 => self.quad(value),
+            _ => self.iconst(mt, i64::try_from(value.to_integer(127)).ok()?),
+        })
     }
     fn magnitude(&mut self, n: u32) -> u32 {
         let d = *self.nd(n);
@@ -812,10 +844,8 @@ impl Tu {
             return None;
         } else if !matches!(mt, F32 | F64) {
             let name = self.name(callee.aux).to_vec();
-            return match mt {
-                F80 => self.value_of_function_of_long_double(&name, base),
-                _ => self.value_of_function_of_text(&name, base),
-            };
+            return (self.value_of_function_of_long_double(&name, base, mt))
+                .or_else(|| self.value_of_function_of_text(&name, base));
         }
         let number = |&[n, _]: &[u32; 2]| match self.nd(n).op {
             FCONST => Some(self.fval(n)),
@@ -988,7 +1018,7 @@ impl Tu {
                     }
                 }
             }
-            KARRAY | KCOMPLEX if !used.is_empty() => {
+            KARRAY | KCOMPLEX | KVECTOR if !used.is_empty() => {
                 let mut one = vec![0; self.t(t.base).size as usize];
                 if !self.mark_bits_in_use(t.base, &mut one, steps) {
                     return false;
@@ -1192,6 +1222,27 @@ impl Tu {
         let e = self.binop(lex::SHL, e, unused)?;
         self.binop(lex::SHR, e, unused)
     }
+    fn known_to_overflow(&self, k: u8, operands: [Ex; 2], ty: Ty, width: u8) -> Option<bool> {
+        let [a, b] = operands.map(|it| self.known_sign_and_magnitude(it));
+        let ((is_negative, a), (other, b)) = (a?, b?);
+        let (is_negative, magnitude) = match (k, is_negative == (other != (k == MINUS))) {
+            (STAR, _) => (is_negative != other, a.checked_mul(b)),
+            (_, true) => (is_negative, a.checked_add(b)),
+            (_, false) => (is_negative != (a < b), Some(a.abs_diff(b))),
+        };
+        let bits = if width != 0 {
+            width as i64
+        } else {
+            self.t(ty).size * 8
+        };
+        let all = u128::MAX >> (128 - bits);
+        let most = match (self.is_unsigned(ty), is_negative) {
+            (true, true) => 0,
+            (true, false) => all,
+            (false, _) => all / 2 + is_negative as u128,
+        };
+        Some(magnitude.is_none_or(|it| it > most))
+    }
     extern "C" fn overflow(&mut self, k: u8, store: bool) -> Res<Ex> {
         let (a, b) = (self.kept_arg()?, self.kept_arg()?);
         let r = self.assignment()?;
@@ -1211,6 +1262,10 @@ impl Tu {
         if !self.is_int(ty) || !self.is_int(a.ty) || !self.is_int(b.ty) {
             return self.err("integer required");
         } else if self.is_wide(ty) || a.k == E_PAIR || b.k == E_PAIR {
+            if !store && let Some(overflows) = self.known_to_overflow(k, [a, b], ty, width) {
+                self.discard(r)?;
+                return Ok(rvx(self.iconst(I32, overflows as i64), T_BOOL));
+            }
             let to = match store {
                 true => self.stash(r.n),
                 false => {
@@ -1227,10 +1282,11 @@ impl Tu {
             let mut e = self.apply_generic(name, None, args)?;
             if width != 0 {
                 e = self.kept_value(e)?;
-                let whole = self.rv(memx(to, ty))?;
-                let (whole, long) = (self.kept_value(whole)?, self.long_like(ty));
-                let (part, whole) = (self.lowest_bits(whole, width)?, self.cast(whole, long)?);
-                let differs = self.binop(NE, part, whole)?;
+                let wide = T_I128 + self.is_unsigned(ty) as u32 * 4;
+                let whole = self.to_wide(memx(to, ty), wide)?;
+                let part = self.wrap_wide_bits(whole, width);
+                let part = self.cast(part, if width > 32 { wide } else { ty })?;
+                let differs = self.wide_binop(NE, part, whole, wide)?;
                 e = self.binop(BAR, e, differs)?;
             }
             return self.cast(e, T_BOOL);
@@ -1579,6 +1635,13 @@ impl Tu {
                 let [a, c] = [a, c].map(|it| self.without_atomic(it) | 3);
                 let yes = self.compatible_to_the_letter(a, c);
                 Ok(int(self, yes as i64))
+            }
+            LANES => {
+                let ty = self.type_name()?;
+                if !self.is_vector(ty) {
+                    return self.err_about("vector required, not", ty);
+                }
+                Ok(rvx(self.iconst(I64, self.t(ty).len), self.t_size))
             }
             CHOOSE => {
                 let yes = self.const_int()? != 0;

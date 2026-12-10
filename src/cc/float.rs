@@ -266,7 +266,7 @@ impl LongDouble {
     }
     pub(crate) fn without_fraction(self) -> LongDouble {
         let Exact { mantissa, exponent } = self.exact();
-        if exponent >= 0 {
+        if exponent >= 0 || !self.is_finite() {
             return self;
         }
         let mantissa = mantissa.unbounded_shr(exponent.unsigned_abs());
@@ -277,6 +277,22 @@ impl LongDouble {
         match whole.compare(self) {
             Some(Ordering::Greater) => whole.sub(LongDouble::from_integer(self.format, false, 1)),
             _ => whole,
+        }
+    }
+    /// Halfway it is the even one, or else the one that is further from zero.
+    pub(crate) fn nearest_integer(self, prefers_even: bool) -> LongDouble {
+        let one = LongDouble::from_integer(self.format, false, 1);
+        let below = self.abs().without_fraction();
+        let goes_up = match self.abs().sub(below).compare(one.scaled(-1)) {
+            Some(Ordering::Equal) => !prefers_even || below.to_integer(128) & 1 != 0,
+            order => order == Some(Ordering::Greater),
+        };
+        if goes_up { below.add(one) } else { below }.with_sign_of(self)
+    }
+    pub(crate) fn with_sign_of(self, other: LongDouble) -> LongDouble {
+        LongDouble {
+            top: self.top & 0x7fff | other.top & 0x8000,
+            ..self
         }
     }
     /// Of a number that has one.
@@ -303,7 +319,7 @@ impl LongDouble {
         };
         Some(LongDouble::new(self.format, false, value))
     }
-    fn scaled(self, by: i32) -> LongDouble {
+    pub(crate) fn scaled(self, by: i32) -> LongDouble {
         let Exact { mantissa, exponent } = self.exact();
         let exponent = exponent + by;
         match self.is_finite() {

@@ -507,9 +507,11 @@ impl Tu {
         while self.nd(n).ty <= I64 && computes(n) {
             let d = self.nd(n);
             let has_two = matches!(d.op, ADD..=UMULHI | CMP);
-            n = if has_two && computes(d.b) { d.b } else { d.a };
+            let goes_on =
+                computes(d.b * has_two as u32) || self.nd(d.b * has_two as u32).op == INSN;
+            n = if goes_on { d.b } else { d.a };
         }
-        self.nd(n).ty > I64
+        self.nd(n).ty > I64 || self.nd(n).op == INSN
     }
     fn may_fold_to_integer(&self, ty: u8, v: f64) -> bool {
         !self.is_strict() || v.abs() < (1u64 << (MT_SIZE[ty as usize] * 8 - 1)) as f64
@@ -798,6 +800,7 @@ impl Tu {
         }
         let (room, from) = (self.temp_agg(e.ty), self.disguised(e.n));
         let (to, again) = (self.laddr(room, 0), self.laddr(room, 0));
+        let to = self.disguised(to);
         let copy = self.copy_here_and_now(to, from, size);
         Ex {
             fl: X_TEMP,
@@ -936,8 +939,9 @@ impl Tu {
                 _ if e.fl & X_TEMP == 0 && self.depth != 0 && self.has_volatile_parts(e.ty) => {
                     self.load_volatile_aggregate(e)
                 }
-                _ => Ex {
+                kind => Ex {
                     fl: e.fl | X_NO_LVALUE,
+                    ty: e.ty & !((kind == KVECTOR) as u32 * Q_CONST),
                     ..e
                 },
             });
@@ -1082,15 +1086,15 @@ impl Tu {
             0 => (self.t(e.ty).size * 8, self.is_unsigned(e.ty), e.ty),
             _ => (e.bfw as i64, self.is_unsigned(e.ty), e.ty),
         });
-        let are_words = [l, r].iter().all(|it| it.k == E_RV && self.is_int(it.ty));
+        let is_integer = |it: &Ex| matches!(it.k, E_RV | E_PAIR) && self.is_int(it.ty);
         let wider = if (a.0, a.1) >= (b.0, b.1) { a } else { b };
-        are_words.then_some((wider.2 & !3, wider.0 as u8))
+        ([l, r].iter().all(is_integer)).then_some((wider.2 & !3, wider.0 as u8))
     }
-    fn in_width(&mut self, e: Ex, width: u8) -> Ex {
-        if width < 64 {
-            self.wrap_bits(e, width)
-        } else {
-            e
+    pub(crate) fn in_width(&mut self, e: Ex, width: u8) -> Ex {
+        match width {
+            64 | 128.. => e,
+            ..64 => self.wrap_bits(e, width),
+            _ => self.wrap_wide_bits(e, width),
         }
     }
     /// A unit of 3, 5, 6 or 7 bytes is read in two halves that may overlap.
@@ -1165,7 +1169,7 @@ impl Tu {
                     && e.fl & X_TEMP == 0
                     && self.depth != 0
                     && self.t(e.ty).size > 0
-                    && (self.is_pair(e.ty) || self.is_record(e.ty)) =>
+                    && (self.is_pair(e.ty) || self.is_record(e.ty) || self.is_vector(e.ty)) =>
             {
                 let v = self.rv(e)?;
                 return self.discard(Ex { ty: v.ty & !3, ..v });
@@ -1206,7 +1210,10 @@ impl Tu {
             return Ok(self.bin(OR, I64, e.n, e.aux));
         }
         let ty = self.nd(e.n).ty;
-        if ty == I32 && self.is_half(e.ty) {
+        if ty == I32 && self.kind(e.ty) >= KVECTOR {
+            if self.is_vector(e.ty) {
+                return self.err_about("scalar required, not", e.ty);
+            }
             let all_but_sign = self.iconst(I32, 0x7fff);
             return Ok(self.bin(AND, I32, e.n, all_but_sign));
         }
@@ -1667,7 +1674,8 @@ impl Tu {
             let l = self.promote(l)?;
             let s = self.conv(r, T_INT)?;
             if l.k == E_PAIR {
-                return Ok(self.wide_shift(k, l, s));
+                let e = self.wide_shift(k, l, s);
+                return Ok(self.as_wide_as(e, l));
             }
             let op = if k == lex::SHL {
                 ir::SHL
@@ -1686,6 +1694,11 @@ impl Tu {
         }
         let (mut ty, mut width) = (self.common_type(l.ty, r.ty)?, 64);
         if ty == T_I128 || ty == T_U128 {
+            if (l.fl | r.fl) & X_BITFIELD != 0
+                && let Some(common) = self.common_bits(l, r)
+            {
+                return self.binop_of_wide_bits(k, [l, r], common);
+            }
             return self.wide_binop(k, l, r, ty);
         }
         let (mut a, mut b) = (self.conv(l, ty)?, self.conv(r, ty)?);
@@ -1771,7 +1784,7 @@ impl Tu {
         self.release_slow(slot, n)
     }
     #[cold]
-    fn release_slow(&mut self, slot: u32, n: u32) -> u32 {
+    pub(crate) fn release_slow(&mut self, slot: u32, n: u32) -> u32 {
         let t = self.temp(self.nd(n).ty);
         let s = self.set_var(t, n);
         // The scope of the expression has to start ahead of the slot.
@@ -1831,9 +1844,17 @@ impl Tu {
             }
         }
     }
+    /// With the operators that bind more tightly.
+    #[inline(always)]
+    pub(crate) fn operand_above(&mut self, p: u8) -> Res<Ex> {
+        let r = self.unary()?;
+        self.binary(r, p + 1)
+    }
     extern "C" fn logical(&mut self, l: Ex, is_or: bool, p: u8) -> Res<Ex> {
-        let l = if l.k == E_COND {
+        let l = if l.k == E_COND && !self.vectors.may_be_operands_of_tests {
             l
+        } else if l.k != E_COND && self.is_vector(l.ty) {
+            return self.logical_of_vectors(l, is_or, p);
         } else {
             Ex {
                 fl: l.fl,
@@ -1843,9 +1864,10 @@ impl Tu {
         if l.k == E_RV && self.is_const(l.n) {
             let decided = (self.nd(l.n).imm() != 0) == is_or;
             let mark = self.mark();
-            let r = self.unary()?;
-            let r = self.binary(r, p + 1)?;
-            if decided {
+            let r = self.operand_above(p)?;
+            if r.k != E_COND && self.is_vector(r.ty) {
+                return self.logical_with_vector(l, 0, is_or, r);
+            } else if decided {
                 let is_known = r.k != E_COND && {
                     let n = self.truth(r)?;
                     self.is_const(n)
@@ -1859,12 +1881,13 @@ impl Tu {
                 rvx(self.conv(r, T_BOOL)?, T_INT)
             });
         }
-        let out = self.label();
+        let (out, skip) = (self.label(), self.ir.stmts.n());
         self.jump_if(l, is_or, out)?;
-        let r = self.unary()?;
-        let r = self.binary(r, p + 1)?;
+        let r = self.operand_above(p)?;
         let (n, mut lt, mut lf) = if r.k == E_COND {
             (r.n, r.aux, r.ty)
+        } else if self.is_vector(r.ty) {
+            return self.logical_with_vector(l, skip, is_or, r);
         } else {
             (self.truth(r)?, 0, 0)
         };
@@ -1939,7 +1962,7 @@ impl Tu {
         } {
             self.invalid_operands("?:", a.ty, b.ty)
         } else if y == KVECTOR {
-            Ok(b.ty)
+            Ok(b.ty & !3)
         } else if x == KPTR || (KSTRUCT..=KVECTOR).contains(&x) {
             Ok(a.ty & !3)
         } else if y == KPTR {
@@ -1966,11 +1989,38 @@ impl Tu {
         }
         Ok(e)
     }
+    /// Returns the statement that is going to hand the value over.
+    fn end_of_first_arm(&mut self, end: u32) -> u32 {
+        let slot = self.ir.stmts.add(Stmt {
+            op: S_NOP,
+            x: 0,
+            pad: 0,
+            a: 0,
+            b: 0,
+            c: 0,
+        });
+        self.jmp(end);
+        slot
+    }
+    /// It may take statements, for which there is no room where the first arm has ended.
+    #[cold]
+    fn cast_by_detour(&mut self, a: Ex, ty: Ty, slot: u32, end: u32) -> Res<(Ex, u32)> {
+        let (detour, back) = (self.label(), self.label());
+        self.ir.stmts[slot + 1].b = detour;
+        self.jmp(back);
+        self.place(detour);
+        let a = self.cast(a, ty)?;
+        let slot = self.end_of_first_arm(end);
+        self.place(back);
+        Ok((a, slot))
+    }
     #[inline(never)]
     extern "C" fn ternary(&mut self, c: Ex) -> Res<Ex> {
         let mut c = c;
         let mut first = None;
-        if self.tok.k() == COLON {
+        if c.k != E_COND && self.is_vector(c.ty) {
+            return self.choice_by_lanes(c);
+        } else if self.tok.k() == COLON {
             c = self.rv(c)?;
             if c.k == E_RV {
                 c.n = self.stash(c.n);
@@ -2006,21 +2056,17 @@ impl Tu {
         let start = self.ir.stmts.n();
         let (other, end) = (self.label(), self.label());
         self.jump_if(c, false, other)?;
-        let a = first.map_or_else(|| self.arm(|it| it.expr()), Ok)?;
-        let slot = self.ir.stmts.add(Stmt {
-            op: S_NOP,
-            x: 0,
-            pad: 0,
-            a: 0,
-            b: 0,
-            c: 0,
-        });
-        self.jmp(end);
+        let mut a = first.map_or_else(|| self.arm(|it| it.expr()), Ok)?;
+        let mut slot = self.end_of_first_arm(end);
         self.place(other);
         self.expect(COLON)?;
-        let b = self.arm(Self::conditional)?;
+        let mut b = self.arm(Self::conditional)?;
         let (ty, width) = self.cond_type_and_width(a, b)?;
         let mt = self.t(ty).mt;
+        if (a.ty ^ b.ty) & !3 != 0 && matches!(self.kind(self.real_type(ty)), KSOFT | KVECTOR) {
+            b = self.cast(b, ty)?;
+            (a, slot) = self.cast_by_detour(a, ty, slot, end)?;
+        }
         if mt == AGG && (a.k != E_MEM || b.k != E_MEM) && !self.is_pair(ty) {
             return self.err("the operands do not go together");
         }
@@ -2100,7 +2146,10 @@ impl Tu {
             c: 0,
         };
         self.place(end);
-        Ok(result)
+        Ok(match result.k {
+            E_PAIR => self.in_width(result, width),
+            _ => result,
+        })
     }
     #[inline(always)]
     pub(crate) fn conditional(&mut self) -> Res<Ex> {
@@ -2114,16 +2163,21 @@ impl Tu {
         }
         Ok(e)
     }
+    #[inline(always)]
+    fn to_be_modified(&mut self, l: Ex) -> Res<Ex> {
+        self.require_modifiable(l)?;
+        Ok(match l.k == E_RV && l.fl & X_TEMP != 0 {
+            true => self.object_for_literal(l),
+            false => l,
+        })
+    }
     pub(crate) extern "C" fn assignment(&mut self) -> Res<Ex> {
-        let mut l = self.conditional()?;
+        let l = self.conditional()?;
         let k = self.tok.k();
         if k < ASSIGN || k > OREQ {
             return Ok(l);
         }
-        self.require_modifiable(l)?;
-        if l.k == E_RV && l.fl & X_TEMP != 0 {
-            l = self.object_for_literal(l);
-        }
+        let mut l = self.to_be_modified(l)?;
         self.next()?;
         let slot = if l.k == E_MEM {
             self.hold(l.n)
@@ -2389,6 +2443,7 @@ impl Tu {
         }
         match self.t(e.ty) {
             t if t.kind == KSOFT && t.mt == F32 => t.base,
+            t if t.kind == KCOMPLEX => self.complex_as_it_is_kept(e.ty),
             _ if e.k == E_MEM && self.is_record(e.ty) && e.is_only_value() => e.ty & !3,
             _ => e.ty,
         }
@@ -2505,7 +2560,10 @@ impl Tu {
                 } else {
                     let e = self.expr()?;
                     self.expect(RP)?;
-                    e
+                    match self.vectors.ahead_of_parenthesis {
+                        Some(_) => self.lanes_in_parentheses(e)?,
+                        None => e,
+                    }
                 }
             }
             STAR => {
@@ -2542,6 +2600,8 @@ impl Tu {
                         bfw: 0,
                         ..e
                     });
+                } else if self.is_vector(e.ty) {
+                    return self.compared_with_zero(EQ, e);
                 }
                 let n = self.truth(e)?;
                 return Ok(Ex {
@@ -2584,7 +2644,7 @@ impl Tu {
             INC | DEC => {
                 self.next()?;
                 let e = self.unary()?;
-                self.require_modifiable(e)?;
+                let e = self.to_be_modified(e)?;
                 let one = rvx(self.iconst(I32, 1), T_INT);
                 self.assign_op(e, if k == INC { PLUS } else { MINUS }, one, false)
             }
@@ -2663,7 +2723,8 @@ impl Tu {
         }
         if e.k == E_PAIR {
             let c = rvx(self.iconst(I32, if k == MINUS { 0 } else { -1 }), T_INT);
-            return self.wide_binop(if k == MINUS { MINUS } else { CARET }, c, e, e.ty);
+            let whole = self.wide_binop(if k == MINUS { MINUS } else { CARET }, c, e, e.ty)?;
+            return Ok(self.as_wide_as(whole, e));
         }
         let d = *self.nd(e.n);
         let n = match d.op {
@@ -3178,7 +3239,7 @@ impl Tu {
                     }
                 }
                 k @ (INC | DEC) => {
-                    self.require_modifiable(e)?;
+                    e = self.to_be_modified(e)?;
                     self.next()?;
                     let one = rvx(self.iconst(I32, 1), T_INT);
                     e = self.assign_op(e, if k == INC { PLUS } else { MINUS }, one, true)?;
@@ -3603,33 +3664,43 @@ impl Tu {
     /// Other compilers go by the caller, and are saved by inlining where that is wrong.
     #[inline(always)]
     fn features_for_call(&mut self, callee: Ex, target: u32) -> Features {
+        match self.g.has_wide_vectors {
+            true => self.features_for_call_that_may_pass_vectors(callee, target),
+            false => self.f.features,
+        }
+    }
+    #[cold]
+    fn features_for_call_that_may_pass_vectors(&mut self, callee: Ex, target: u32) -> Features {
         let d = *self.nd(target);
-        if !self.g.has_wide_vectors || d.op != GADDR || d.a == 0 {
-            return self.f.features;
-        } else if let Some(features) = self.features_of_body(d.a) {
+        let g = if d.op == GADDR { d.a } else { 0 };
+        if let Some(features) = self.features_of_body(g) {
             return features;
         }
-        let s = self.lookup(if callee.k == E_MEM { callee.aux } else { 0 });
-        let mut features = self.f.features;
-        if self.syms[s].kind == SY_GLOBAL && self.syms[s].v == d.a {
-            let is_here = self.syms[s].fl & SF_STATIC != 0 && self.g.link.defines(d.a);
-            features = (features * !is_here as Features) | self.features_for(s);
+        let s = self.lookup(callee.aux * (g != 0 && callee.k == E_MEM) as u32);
+        let (mut features, mut is_here) = (self.f.features, false);
+        if g != 0 && self.syms[s].kind == SY_GLOBAL && self.syms[s].v == g {
+            is_here = self.syms[s].fl & SF_STATIC != 0 && self.g.link.defines(g);
+            features = match is_here {
+                true => self.features_for(s),
+                false => features | self.features_noted_for(s).unwrap_or(0),
+            };
         }
-        let function = if callee.k == E_MEM {
-            callee.ty
-        } else {
-            self.t(callee.ty).base
+        let function = match self.kind(callee.ty) {
+            KFUNC => callee.ty,
+            _ => self.t(callee.ty).base,
         };
         if (self.types_in_function(function)).any(|it| matches!(self.t(it).size, 32 | 64)) {
-            self.assume(d.a, Assumed::Features(features));
+            self.f.passes_vectors_its_own_way |= !is_here;
+            if g != 0 {
+                self.assume(g, Assumed::Features(features));
+            }
         }
         features
     }
     pub(crate) fn features_of_body(&self, g: u32) -> Option<Features> {
         let l = &self.g.link;
         let body = Some(l.syms[l.aliased(g)].body).filter(|&it| it != 0)?;
-        let b = &self.g.bodies[body];
-        Some(self.unit(b.tu).features_for(b.sym))
+        Some(self.features_of(&self.g.bodies[body]))
     }
     #[cold]
     fn is_left_to_builtin(&mut self, id: u32) -> bool {

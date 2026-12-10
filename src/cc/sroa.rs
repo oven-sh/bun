@@ -19,6 +19,7 @@ pub(crate) struct Cut {
     is_askew: bool,     // an access starts at no multiple of its size
     bad: bool,
     copied: bool,
+    is_moved: bool, // as bytes, to here or from here
     first: u32,
     count: u32,
 }
@@ -51,6 +52,7 @@ impl Tu {
             return;
         }
         cut.is_askew |= mt != AGG && !off.is_multiple_of(size);
+        cut.is_moved |= mt == AGG;
         if (off | size).trailing_zeros() < cut.shift {
             cut.bad = true;
             return;
@@ -161,7 +163,7 @@ impl Tu {
         self.cuts[c].first = self.pieces.n();
         if v.mt != AGG {
             self.cuts[c].bad |= match v.mt {
-                V128.. => cut.is_askew,
+                V128.. => cut.is_askew || (cut.is_moved && !self.has_registers_for(v.mt)),
                 _ => cut.edges & bits(1, v.size) != 0,
             };
             self.pieces.push(Piece {
@@ -172,7 +174,10 @@ impl Tu {
         }
         let mut at = if v.mt == AGG { 0 } else { v.size };
         let widest = cut.vectors.iter().rposition(|&it| it != 0);
-        if widest.is_some_and(|it| cut.is_askew || cut.brought < V128 + it as u8) {
+        let is_unfit = |mt: u8| {
+            cut.is_askew || cut.brought < mt || (cut.is_moved && !self.has_registers_for(mt))
+        };
+        if widest.is_some_and(|it| is_unfit(V128 + it as u8)) {
             (self.cuts[c].bad, at) = (true, v.size);
         }
         while at < v.size {
@@ -678,6 +683,7 @@ impl Tu {
                     is_askew: false,
                     bad: false,
                     copied: false,
+                    is_moved: false,
                     first: 0,
                     count: 0,
                 }) + 1;

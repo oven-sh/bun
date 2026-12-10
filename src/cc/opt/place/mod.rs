@@ -5,6 +5,8 @@ use super::World;
 use super::cfg::{Cfg, Estimate, Lists};
 use super::func::*;
 use super::mir::{self, AT_ARGUMENTS, Address, Code, MBlock, MInst, Operand, R};
+use super::proofs::needed_for_type;
+use crate::features::AVX2;
 use crate::ir::*;
 use bun_sort::SortByNumber;
 use lives::Lives;
@@ -76,8 +78,6 @@ pub(super) const IS_COMPUTED: u8 = 4;
 const EARLY: u8 = 8;
 /// In the innermost loop in which it changes.
 const USED_IN_OWN_LOOP: u8 = 16;
-/// It has to stay among the blocks that have it.
-const NEEDS_AVX2: u8 = 128;
 
 pub(super) struct Selector<'a> {
     pub(super) f: &'a Func,
@@ -86,6 +86,8 @@ pub(super) struct Selector<'a> {
     pub(super) code: Code,
     pub(super) often: Vec<f32>,
     pub(super) marks: Vec<u8>,
+    /// The features without which a value cannot be computed, if not all blocks have the same.
+    needed: Vec<u64>,
     /// The first block in which all operands are there.
     pub(super) earliest: Vec<B>,
     /// The innermost loop that has all uses, or else the number of loops.
@@ -401,7 +403,9 @@ impl Selector<'_> {
             }
             (f.block(b).phis.iter()).for_each(|&v| self.earliest[v as usize] = b);
         }
-        let has_avx2_in_places = c.order.iter().any(|&b| f.block(b).has_avx2);
+        if f.has_proofs || c.order.iter().any(|&b| f.block(b).has_avx2) {
+            self.needed = vec![0; f.insts.len()];
+        }
         for v in (1..f.insts.n()).filter(|&v| f.uses[v] != 0 && f.at(v).floats()) {
             let place = |it: V| (self.earliest[it as usize], self.position[it as usize]);
             let last = f
@@ -409,12 +413,20 @@ impl Selector<'_> {
                 .map(place)
                 .max_by_key(|&(b, i)| (c.height(b), i));
             (self.earliest[v as usize], self.position[v as usize]) = last.unwrap_or((0, 0));
-            if has_avx2_in_places {
+            if !self.needed.is_empty() {
                 let d = f.at(v);
-                let own = d.ty > V128 || (d.op == INSN && d.fl & TAKES_AVX2 != 0);
-                let of_operands = f.operands(v).map(|it| self.marks[it as usize]);
-                self.marks[v as usize] |=
-                    of_operands.fold(own as u8 * NEEDS_AVX2, |all, it| all | it & NEEDS_AVX2);
+                let own = match d.op {
+                    INSN if f.has_proofs => {
+                        let types = f.operands(v).map(|it| f.ty(it)).chain([d.ty]);
+                        self.world.patterns_with(d.a).needed_by(d.a, types)
+                            | ((d.fl & TAKES_AVX2 != 0) as u64 * AVX2 as u64)
+                    }
+                    INSN => (d.fl & TAKES_AVX2 != 0) as u64 * AVX2 as u64,
+                    _ => 0,
+                };
+                let of_operands = f.operands(v).map(|it| self.needed[it as usize]);
+                self.needed[v as usize] =
+                    of_operands.fold(own | needed_for_type(d.ty), |all, it| all | it);
             }
         }
         let outside = c.loops.len() as u32;
@@ -503,7 +515,8 @@ impl Selector<'_> {
         }
     }
     pub(super) fn may_be_computed_in(&self, v: V, b: B) -> bool {
-        (self.marks[v as usize] & NEEDS_AVX2 == 0 || self.f.block(b).has_avx2)
+        let needed = self.needed.get(v as usize);
+        needed.is_none_or(|it| it & !self.f.features_in(b) == 0)
             && !self.f.ways_past_heads.iter().any(|it| it[1] == b)
     }
     /// As late as possible, or ahead of a loop if it runs less often there.
@@ -842,6 +855,7 @@ impl<'a> Selector<'a> {
             planned_in: vec![NONE; count],
             needed_in: Vec::new(),
             lives: Lives::new(count),
+            needed: Vec::new(),
             carried: Vec::new(),
             place_in_carried: Vec::new(),
             reached: 0,

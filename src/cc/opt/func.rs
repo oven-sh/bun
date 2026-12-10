@@ -1,5 +1,6 @@
 //! A function in SSA form. What has an effect or may trap stands in a block. All else floats, exists once, and gets its place when code is selected.
-use crate::features::{AVX, Features};
+use super::proofs::needed_for_type;
+use crate::features::Features;
 use crate::ir::*;
 use crate::target::Target;
 use crate::util::UVec;
@@ -13,9 +14,10 @@ pub(super) const NONE: u32 = u32::MAX;
 // `SLOT`: the address of `a`. `OUT`: of the arguments on the stack. `TABLE`: of that of the switch `a`. `PARAM`: what has come at the place `a` in the type `x`. `PART`: the result `b` of `a`.
 // `LANE`: the part of 16 bytes that has the number `b`, which is not zero, among those of the type `x`, which has no sign.
 // `GET`, `SET`: of the variable `a`. `ORDER`: what the function `x` of the library makes of two numbers. `PHI`: operands at `a`, room for `b`.
+// `PROOF`: here the processor has the features in `b` and `c`, unless `x` says that what needs them may yet turn out to be idle.
 // `BR`: to the first successor unless `a` is zero. `SWITCH`: `c` ranges at `b`, or else to the first successor. `RET`: `c` values at `b`.
 numbered! { NAMES_OF_MORE_OPS from OPAQUE + 1; pub(super)
-    SLOT, OUT, TABLE, HIGHEST_BIT, LANE, ROUND, FMIN, FMAX, ORDER, VCONST, PHI, PARAM, PART, GET, SET, ASSUME,
+    SLOT, OUT, TABLE, HIGHEST_BIT, LANE, ROUND, FMIN, FMAX, ORDER, VCONST, PHI, PARAM, PART, GET, SET, PROOF, ASSUME,
     JMP, BR, SWITCH, RET, IJMP, STOP,
 }
 
@@ -32,7 +34,7 @@ pub(super) const FINAL: u8 = 128;
 // Of an access, in the end: it is not to be joined to that of a neighbour.
 pub(super) const NOT_WITH_LOWER: u8 = 1;
 pub(super) const NOT_WITH_HIGHER: u8 = 2;
-/// Of `INSN`.
+// Of `INSN`.
 pub(super) const TAKES_AVX2: u8 = 1;
 // In `x` of `ROUND`, and in the bits `ROUNDING` of that of `F2I`, where zero stands for `TO_ZERO`.
 // From 1 on: down, up, to zero, as set, the same without an exception, to even, away from zero.
@@ -284,6 +286,7 @@ pub(super) struct Block {
     pub(super) is_cold: bool,
     /// It only runs on processors that do, which may not hold for the rest.
     pub(super) has_avx2: bool,
+    pub(super) proven: u64,
     /// What has been done to the loop that it heads.
     pub(super) done: u8,
     /// In which it begins, if that is known.
@@ -340,6 +343,8 @@ pub(super) struct Func {
     pub(super) vars: Vec<u8>,
     /// In their order.
     pub(super) known_of_vars: Vec<(u32, Known)>,
+    pub(super) has_proofs: bool,
+    pub(super) proven_on_entry: u64,
     /// Since the last epoch.
     pub(super) has_had_news: bool,
     /// Phis have all their operands and know whether they head loops.
@@ -902,16 +907,16 @@ impl Func {
     }
     /// The processor has the registers for it wherever the block runs.
     pub(super) fn fits_in(&self, ty: u8, block: B) -> bool {
-        ty <= V128 || self.features & AVX != 0 || self.block(block).has_avx2
+        needed_for_type(ty) & !self.features_in(block) == 0
     }
     /// It takes nothing from vectors that only the processor of the first block can make.
     pub(super) fn can_be_computed_in(&self, v: V, [from, to]: [B; 2]) -> bool {
-        if !self.block(from).has_avx2 || self.block(to).has_avx2 {
+        if !self.has_proofs && (!self.block(from).has_avx2 || self.block(to).has_avx2) {
             return true;
         }
         let (mut work, mut steps) = (vec![v], 32);
         while let Some(v) = work.pop() {
-            if steps == 0 || self.ty(v) >= V128 {
+            if steps == 0 || self.ty(v) >= V128 || (self.at(v).op == INSN && self.at(v).floats()) {
                 return false;
             } else if self.at(v).floats() {
                 work.extend(self.operands(v).map(|it| self.find(it)));

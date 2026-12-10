@@ -29,6 +29,7 @@ pub(crate) use pattern::{
 };
 pub(crate) use statement::Statement;
 pub(crate) use unit::{State, is_assembly};
+pub(crate) use x64::encodings_of;
 
 type Res<T = ()> = Result<T, String>;
 /// For `.include` and `.incbin`.
@@ -179,7 +180,7 @@ enum Former {
 }
 
 /// The number of expansions, and the syntax.
-type Manners = (u32, [bool; 3]);
+type Manners = (u32, bool, x64::Syntax);
 
 /// Returns the former value.
 fn put<T>(all: &mut BTreeMap<Vec<u8>, T>, name: &[u8], value: Option<T>) -> Option<T> {
@@ -217,7 +218,7 @@ impl Shared {
     /// Whether a statement has changed more than what does no harm to change again, or not to.
     fn has_changed_much(&self, from: usize) -> bool {
         self.alternate_macros
-            || self.x64.is_intel
+            || self.x64.is_intel()
             || self.formers[from..].iter().any(|it| match it {
                 Former::Macro(name, it) => it.is_some() || self.macros.contains_key(name),
                 Former::Name(name, _) => {
@@ -230,11 +231,7 @@ impl Shared {
     }
 
     fn manners(&self) -> Manners {
-        let (alternate, x64) = (self.alternate_macros, &self.x64);
-        (
-            self.expansions,
-            [alternate, x64.is_intel, x64.needs_no_prefix],
-        )
+        (self.expansions, self.alternate_macros, self.x64.syntax)
     }
 
     fn take_back(&mut self, from: usize) {
@@ -246,9 +243,8 @@ impl Shared {
                 Former::Name(name, it) => drop(put(&mut self.names, &name, it)),
                 Former::RegisterOfX64(name, it) => _ = put(&mut self.x64.aliases, &name, it),
                 Former::RegisterOfArm64(name, it) => drop(put(&mut self.arm64.aliases, &name, it)),
-                Former::Manners((expansions, [alternate, is_intel, needs_no_prefix])) => {
-                    (self.expansions, self.alternate_macros) = (expansions, alternate);
-                    (self.x64.is_intel, self.x64.needs_no_prefix) = (is_intel, needs_no_prefix);
+                Former::Manners(it) => {
+                    (self.expansions, self.alternate_macros, self.x64.syntax) = it;
                 }
             }
         }
@@ -687,7 +683,7 @@ impl Assembler {
         };
         self.target.is_linux()
             && self.target.arch == Arch::X64
-            && !self.shared.x64.is_intel
+            && !self.shared.x64.is_intel()
             && is_complete
             && (next.is_ascii_alphabetic() || matches!(next, b'.' | b'_'))
     }

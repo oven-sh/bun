@@ -224,7 +224,7 @@ impl Func {
 
     /// The offset and the type of each of the pieces, which may overlap.
     pub(super) fn pieces_of(&self, size: u32) -> impl Iterator<Item = (u32, u8)> + use<> {
-        let widest: u32 = if self.flags & FN_256 != 0 && size >= 32 {
+        let widest: u32 = if self.flags & FN_256 != 0 && size >= 32 && self.fits_in(V256, 0) {
             32
         } else {
             16

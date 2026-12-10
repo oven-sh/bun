@@ -45,7 +45,11 @@
 #else
 #define FLT_ROUNDS __builtin_flt_rounds()
 #endif
-#define FLT_EVAL_METHOD 0
+#ifdef __STDC_WANT_IEC_60559_TYPES_EXT__
+#define FLT_EVAL_METHOD __FLT_EVAL_METHOD_TS_18661_3__
+#else
+#define FLT_EVAL_METHOD __FLT_EVAL_METHOD__
+#endif
 #define DECIMAL_DIG __DECIMAL_DIG__
 #endif
 #if __STDC_VERSION__ > 201710L

@@ -319,13 +319,16 @@ impl Func {
     pub(super) fn inner_loops_end(&self, c: &Cfg, l: u32) -> bool {
         let blocks = c.loops[l as usize].blocks.iter();
         let mut inner = blocks.filter(|&&b| c.loop_of[b as usize] != l).peekable();
-        let may_wait = |d: &Inst| match d.op {
-            LOAD => d.fl & (VOLATILE | IN_ORDER) != 0,
-            _ => matches!(d.op, ATOMIC | CMPXCHG),
-        };
         inner.peek().is_none()
             || (self.flags & (FN_MAY_NOT_END | FN_LABELADDR) == 0
-                && !inner.any(|&b| self.block(b).insts.iter().any(|&v| may_wait(self.at(v)))))
+                && !inner.any(|&b| self.block(b).insts.iter().any(|&v| self.may_wait(v))))
+    }
+    /// A loop may do so until another thread has acted.
+    pub(super) fn may_wait(&self, v: V) -> bool {
+        match self.at(v) {
+            d if d.op == LOAD => d.fl & (VOLATILE | IN_ORDER) != 0,
+            d => matches!(d.op, ATOMIC | CMPXCHG | FENCE | ASM),
+        }
     }
     /// It has the same value in all turns of the loop.
     pub(super) fn is_invariant(&self, v: V, c: &Cfg, l: u32, depth: u32) -> bool {

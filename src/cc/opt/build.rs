@@ -1,5 +1,6 @@
 //! From trees to blocks, in which variables are read and written.
 use super::func::*;
+use super::proofs::needed_for_type;
 use super::{Input, World};
 use crate::abi::parts_of_result;
 use crate::asm::{MEANING, MEANS_FUNCTION, SHIFT_OF_SIZE};
@@ -115,7 +116,15 @@ impl Builder<'_> {
         let base = self.f.slot(slot);
         self.f.plus(base, offset)
     }
+    fn note_use_of(&mut self, features: u64, may_be_idle: bool) {
+        let missing = features & !(self.f.features as u64);
+        if missing != 0 {
+            self.f.has_proofs = true;
+            self.add(Func::proof_of(missing, may_be_idle));
+        }
+    }
     fn load(&mut self, mt: u8, address: V, fl: u8) -> V {
+        self.note_use_of(needed_for_type(mt), true);
         self.add(Inst::new(LOAD, vt_of(mt), mt, address, 0, 0).with(STAYS | fl))
     }
     fn store(&mut self, mt: u8, address: V, value: V, fl: u8) {
@@ -300,6 +309,8 @@ impl Builder<'_> {
                 _ => {}
             }
         }
+        let types = words.iter().map(|&it| self.f.ty(it)).chain([d.ty]);
+        self.note_use_of(self.world.link.patterns.needed_by(d.a, types), false);
         let more = pattern.results.saturating_sub(1);
         let variables = self.ir.extra.slice(d.b + d.c, d.b + d.c + more);
         words.push(d.ty as u32 | more << 8);
@@ -346,7 +357,10 @@ impl Builder<'_> {
                 let bits = (f64::from_bits(d.imm() as u64) as f32).to_bits();
                 self.f.float(F32, bits as u64)
             }
-            FCONST => self.f.float(d.ty, d.imm() as u64),
+            FCONST => {
+                self.note_use_of(needed_for_type(d.ty), true);
+                self.f.float(d.ty, d.imm() as u64)
+            }
             VAR => self.read(d.a),
             LADDR => self.address_of(d.a, d.b as i32 as i64),
             GADDR if d.a == 0 => self.f.intern(Inst::new(GADDR, I64, 0, 0, d.b, d.c)),
@@ -368,6 +382,7 @@ impl Builder<'_> {
             }
             STORE => {
                 let (address, value) = (self.value(d.a), self.value(d.b));
+                self.note_use_of(needed_for_type(d.x), self.ir.nodes[d.a].op == LADDR);
                 self.store(d.x, address, value, volatile | self.order_of(d, volatile));
                 value
             }
@@ -688,6 +703,9 @@ pub(super) fn build(input: &Input, world: &World<'_>) -> Option<Func> {
             f.flags &= !FN_STRICT;
         }
     }
+    let of_256_bits = (f.flags & FN_256 != 0) as u64 * needed_for_type(V256);
+    let of_512_bits = (f.flags & FN_512 != 0) as u64 * needed_for_type(V512);
+    f.has_proofs = (of_256_bits | of_512_bits) & !(f.features as u64) != 0;
     f.flags |= ir.symbols_named().any(|g| world.traits.makes_strict(g)) as u32 * FN_STRICT;
     (f.target, f.is_arm64) = (world.link.target, world.link.target.arch == Arch::Arm64);
     (f.places_of_labels, f.incoming) = (places_of_labels(input), header.incoming);

@@ -243,7 +243,7 @@ impl Assembler {
     ) -> Res<Value> {
         loop {
             t.peek();
-            let in_words = || operator_of_intel_at(*t).filter(|_| self.shared.x64.is_intel);
+            let in_words = || operator_of_intel_at(*t).filter(|_| self.shared.x64.is_intel());
             match operator_at(*t).or_else(in_words) {
                 Some((mut operator, len)) if self.rank(operator) >= least => {
                     if operator == ShiftRight && self.target.system == System::Windows {
@@ -349,7 +349,7 @@ impl Assembler {
 
     fn unary(&mut self, t: &mut Text<'_>) -> Res<Value> {
         let mut c = t.peek();
-        if c | 32 == b'n' && self.shared.x64.is_intel && t.clone().eat_word(b"not") {
+        if c | 32 == b'n' && self.shared.x64.is_intel() && t.clone().eat_word(b"not") {
             t.take(2);
             c = b'~';
         } else if !matches!(c, b'-' | b'+' | b'~' | b'!' | b'(' | b'[') {

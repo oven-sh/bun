@@ -204,6 +204,7 @@ impl Func {
             self.replace(result, value);
         }
         self.keeps_off_floats |= callee.keeps_off_floats;
+        self.has_proofs |= callee.has_proofs;
         self.flags |= callee.flags
             & (FN_256 | FN_512 | FN_STRICT | FN_FLOATS | FN_ASKS_WHAT_IS_KNOWN)
             | callee.flags & (FN_LOOPS | FN_ASM | FN_MAY_NOT_END | FN_FRAME | FN_KEEPS_FRAME);

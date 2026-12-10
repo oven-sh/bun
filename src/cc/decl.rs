@@ -736,8 +736,7 @@ impl Tu {
         }
         let mut vector = self.vector_of(scalar, len, at.fl & A_NEEDS_AVX != 0)?;
         if at.fl & A_SPREADS != 0 {
-            vector = self.clone_type(vector);
-            self.tm(vector).fl |= TF_SPREADS;
+            vector = self.vector_that_spreads(vector);
         }
         Ok(vector | ty & 3)
     }

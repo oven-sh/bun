@@ -58,8 +58,10 @@ impl Tu {
             (Arch::Arm64, F64) => Some("=r fcvt %h0,%d1"),
             _ => None,
         };
-        if d.op == FCONST && (description.is_none() || !self.is_strict()) {
-            let bits = half_from_double(self.fval(n), is_brain);
+        if let Some(value) = self.known_float(n)
+            && (description.is_none() || !self.is_strict())
+        {
+            let bits = half_from_double(value, is_brain);
             return Ok(self.iconst(I32, bits as i64));
         } else if let Some(description) = description {
             let n = self.insn(F32, description, &[n]);
@@ -102,7 +104,7 @@ impl Tu {
             return self.conv(e, T_FLOAT);
         }
         let is_brain = t.base == T_BRAIN;
-        if is_brain && e.k == E_RV && from.mt == I64 {
+        if is_brain && (from.mt == I64 || e.k == E_PAIR) {
             e = self.kept_value(e)?;
             e = self.apply_generic(b"__bun_cc_with_53_bits", None, vec![e])?;
         }
@@ -165,7 +167,7 @@ impl Tu {
     }
 
     /// That shows in the values, so the machine has no say.
-    fn rounds_at_once(&self, base: Ty) -> bool {
+    pub(crate) fn rounds_at_once(&self, base: Ty) -> bool {
         let target = self.g.options.target;
         let computes_halves = match target.arch {
             Arch::X64 => AVX512FP16,
@@ -205,6 +207,9 @@ impl Tu {
     pub(crate) fn rounded(&mut self, e: Ex) -> Res<Ex> {
         match *self.t(e.ty) {
             t if t.kind == KSOFT && t.mt == F32 => self.cast(e, t.base),
+            t if t.kind == KCOMPLEX && e.k == E_PAIR => {
+                self.to_complex(e, self.complex_as_it_is_kept(e.ty))
+            }
             _ => Ok(e),
         }
     }

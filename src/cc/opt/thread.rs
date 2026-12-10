@@ -12,7 +12,7 @@ impl Func {
     fn is_worth_copying(&self, b: B, most: u32) -> bool {
         let cost = |&v: &V| match self.at(v).op {
             CALL | INSN | ALLOCA | ATOMIC | CMPXCHG => 3,
-            ASSUME | PART => 0,
+            PROOF | ASSUME | PART => 0,
             _ => 1,
         };
         self.block(b).label == 0 && self.block(b).insts.iter().map(cost).sum::<u32>() <= most + 1

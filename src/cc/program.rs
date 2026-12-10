@@ -438,6 +438,9 @@ pub(crate) struct Global {
     pub(crate) bodies: UVec<stmt::Body>,
     pub(crate) heads: Vec<stmt::Head>,
     pub(crate) templates: Vec<Arc<inline::Template>>,
+    /// By the function, the tier and how the caller passes vectors.
+    pub(crate) templates_for_callers:
+        BTreeMap<(u32, bool, Features), Option<Arc<inline::Template>>>,
     pub(crate) templates_being_read: u32,
     /// Of all variables or of a set, which the linker defines.
     pub(crate) declares_bound: bool,
@@ -660,7 +663,7 @@ impl Compiler {
         let version = format!("#define __BUNC__ {version}\n").into_bytes();
         let mut prelude = o.prelude();
         g.prelude = (g.text).add(&[
-            first, arch, system, rest, inline, &version, &features, &prelude,
+            first, arch, system, &features, rest, inline, &version, &prelude,
         ]);
         let mut own = vec![OWN_HEADERS.to_vec()];
         if o.target.follows_microsoft() {

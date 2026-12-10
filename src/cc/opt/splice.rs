@@ -38,7 +38,7 @@ pub(super) fn cost_of_value(f: &Func, v: V) -> i32 {
 
 pub(super) fn cost_of_inst(f: &Func, d: &Inst) -> i32 {
     match d.op {
-        PARAM | PART | ASSUME | JMP | RET | STOP | FENCE | ASM => 0,
+        PARAM | PART | PROOF | ASSUME | JMP | RET | STOP | FENCE | ASM => 0,
         LOAD | STORE if f.at(f.parts_of_address(d.a).0).op == SLOT => 0,
         CALL => COST_OF_CALL + COST_OF_INST * (d.c as i32 + 1),
         COPY | ZERO => COST_OF_INST * (d.c as i32 / 8).clamp(1, 8),
@@ -347,6 +347,7 @@ impl Func {
         let mut to = Func::new(used * 2 + 64);
         (to.flags, to.features, to.symbol) = (self.flags, self.features, self.symbol);
         to.keeps_off_floats = self.keeps_off_floats;
+        (to.has_proofs, to.proven_on_entry) = (self.has_proofs, self.proven_on_entry);
         to.places_of_labels.clone_from(&self.places_of_labels);
         (to.target, to.is_arm64, to.incoming) = (self.target, self.is_arm64, self.incoming);
         let mut it = Splice::new(&mut to, self, None, self.scopes[0], false);

@@ -1576,7 +1576,7 @@ fn clear_upper_halves(f: &Func, code: &mut Code) {
             && code.insts[end - 1].op == JUMP
             && !has_vex(code, it.succs[0])
             && has_vex(code, b)
-            && f.flags & (FN_256 | FN_512) == 0
+            && !(has_assembly || code.hands_on_wide_vectors)
         {
             let start = code.insts.len() as u32;
             code.insts.extend_from_within(first..end - 1);

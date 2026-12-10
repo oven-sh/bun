@@ -1,6 +1,7 @@
 //! Instructions whose registers the code generators choose.
 use super::constraint::{VECTOR0, name_of_register};
 use super::{Assembler, GIVEN, HOLE, Shared, Within};
+use crate::features;
 use crate::ir::*;
 use crate::link::{Link, hash};
 use crate::object::{Kind, Pending, Place};
@@ -111,6 +112,17 @@ impl Patterns {
         self.words[it.at + 4] as u64 | (self.words[it.at + 5] as u64) << 32
     }
 
+    /// The features, with operands and a result of these types.
+    pub(crate) fn needed_by(&self, number: u32, types: impl Iterator<Item = u8>) -> u64 {
+        let widest = types.filter(|&it| it <= V512).fold(V128, u8::max);
+        let at = (number & !OF_OPTIMIZER) + 6 + (widest > V128) as u32 * 2;
+        let known = self.words[at] as u64 | (self.words[at + 1] as u64) << 32;
+        match widest {
+            V512 => known | features::WITH_AVX512F as u64,
+            _ => known,
+        }
+    }
+
     /// In which `HOLE`, a number and a modifier stand for a result or an operand.
     pub(crate) fn text(&self, it: Pattern) -> &[u8] {
         &self.texts[self.words[it.at] as usize..self.words[it.at + 1] as usize]
@@ -133,6 +145,7 @@ impl Patterns {
             clobbered as u32,
             (clobbered >> 32) as u32,
         ]);
+        self.words.extend(&[0; 4]);
         self.words.extend(results);
         self.words.extend(operands);
         at
@@ -159,6 +172,8 @@ impl Patterns {
         }
         let (letters, mut rest) =
             description.split_at(bun_highway::index_of_char(description, b' ')?);
+        let takes_number = bun_highway::index_of_char(letters, b'i').is_some();
+        let needed = features::needed_for_instructions(rest, takes_number, arch);
         let (mut effects, mut how) = (0, Vec::new());
         let mut results = !matches!(letters.first()?, b'_' | b'F') as usize;
         let mut letters = letters.iter();
@@ -250,6 +265,9 @@ impl Patterns {
         }
         let (results, operands) = how.split_at_checked(results)?;
         let at = self.add(&text, effects, 0, [results, operands]);
+        for (word, it) in (at + 6..).step_by(2).zip(needed) {
+            (self.words[word], self.words[word + 1]) = (it as u32, (it >> 32) as u32);
+        }
         let start = self.texts.len() as u32;
         self.texts.extend(description);
         (self.known).insert(first, [key, start, self.texts.len() as u32, at]);

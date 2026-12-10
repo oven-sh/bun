@@ -126,7 +126,7 @@ impl Objects<'_> {
     fn holds_up_loads(&self, f: &Func, v: V, loads: &mut dyn Iterator<Item = V>) -> bool {
         let d = f.at(v);
         match d.op {
-            NOP | PART | ASSUME | PREFETCH => false,
+            NOP | PART | PROOF | ASSUME | PREFETCH => false,
             LOAD if d.fl & (VOLATILE | IN_ORDER) == 0 => false,
             INSN if d.x as u32 & P_STAYS != 0 => true,
             STORE | COPY | ZERO | INSN => {
@@ -138,7 +138,7 @@ impl Objects<'_> {
     fn holds_up_stores(&self, f: &Func, v: V, stores: &mut dyn Iterator<Item = V>) -> bool {
         let (d, mut places) = (f.at(v), stores.map(|it| self.place_of(f, f.at(it))));
         match d.op {
-            NOP | PART | ASSUME | PREFETCH => false,
+            NOP | PART | PROOF | ASSUME | PREFETCH => false,
             LOAD | STORE if d.fl & (VOLATILE | IN_ORDER) != 0 => true,
             CALL if d.fl & PURE == 0 => true,
             INSN if d.x as u32 & P_STAYS != 0 => true,

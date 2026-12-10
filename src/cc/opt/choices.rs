@@ -88,7 +88,10 @@ impl Func {
     fn is_accessed_around(&self, [b, join]: [B; 2], load: &Inst) -> bool {
         let goes_on = |&&v: &&V| match self.at(v).op {
             LOAD | STORE => self.at(v).fl & (VOLATILE | IN_ORDER) == 0,
-            op => matches!(op, NOP | ASSUME | PREFETCH | COPY | ZERO | DIV..=UMOD | BR),
+            op => matches!(
+                op,
+                NOP | PROOF | ASSUME | PREFETCH | COPY | ZERO | DIV..=UMOD | BR
+            ),
         };
         let (ahead, behind) = (&self.block(b).insts, &self.block(join).insts);
         let mut near = (ahead.iter().rev().take_while(goes_on).take(8))

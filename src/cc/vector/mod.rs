@@ -1,5 +1,6 @@
 //! `__attribute__((vector_size))` and the like.
 mod arm64;
+mod ext;
 mod lanes;
 mod shuffle;
 mod x64;
@@ -21,6 +22,9 @@ const MOST_BYTES: i64 = 1 << 15;
 #[derive(Default)]
 pub(crate) struct State {
     types: Vec<Ty>,
+    pub(crate) may_be_operands_of_tests: bool,
+    /// The value, the vector and the lanes that have last been named ahead of a parenthesis.
+    pub(crate) ahead_of_parenthesis: Option<(u32, Ex, Vec<i64>)>,
 }
 
 /// What a vector consists of.
@@ -204,6 +208,16 @@ impl Tu {
                 V512 => AVX | AVX2 | AVX512F,
                 _ => 0,
             }
+    }
+
+    /// Wherever this function runs.
+    pub(crate) fn has_registers_for(&self, ty: u8) -> bool {
+        let known = self.f.features | self.g.features_of_machine;
+        match ty {
+            V256 => known & AVX != 0,
+            V512 => known & AVX512F != 0,
+            _ => true,
+        }
     }
 
     /// The processor may lack registers this wide.
@@ -519,10 +533,11 @@ impl Tu {
             return self.cast_vector(e, ty);
         }
         let t = *self.t(ty);
-        let lanes = match self.g.options.target.follows_microsoft() {
-            true => t.size + 1,
-            false => t.len,
-        };
+        // The first member of `__m128i` is an array of them.
+        let may_list_bytes = self.g.options.target.follows_microsoft()
+            && self.arch() == Arch::X64
+            && t.base == T_LLONG;
+        let lanes = if may_list_bytes { t.size + 1 } else { t.len };
         let elements = self.list_of_elements(RC, lanes)?;
         if let [e] = elements[..]
             && self.is_vector(e.ty)
@@ -541,13 +556,17 @@ impl Tu {
             }
         }
         let count = flat.len() as i64;
-        if count <= t.len || count > t.size || !self.g.options.target.follows_microsoft() {
+        if count <= t.len || count > t.size || !may_list_bytes {
             flat.truncate(t.len as usize);
             return self.vector_from(ty & !3, &flat);
         }
         let bytes = self.vector_like(T_SCHAR, t.size, ty)?;
         let e = self.vector_from(bytes, &flat)?;
         self.cast_vector(e, ty)
+    }
+
+    fn names_array_in_vector(&self) -> bool {
+        matches!(self.spell(self.tok), [b'm' | b'n', ..])
     }
 
     /// Microsoft's vectors are unions of arrays like `m128i_u8`.
@@ -576,6 +595,9 @@ impl Tu {
 
     #[cold]
     pub(crate) extern "C" fn member_of_vector(&mut self, e: Ex) -> Res<Ex> {
+        if self.t(e.ty).fl & TF_SPREADS != 0 && !self.names_array_in_vector() {
+            return self.lanes_by_name(e);
+        }
         let base = self.type_in_name_of_member()? | e.ty & 3;
         let (t, size) = (*self.t(e.ty), self.t(base).size);
         let address = match e.k {
@@ -682,9 +704,17 @@ impl Tu {
                 self.address_of_vector(v)
             }
         };
+        let is_only_value = match e.k {
+            E_VAR => false,
+            E_MEM => e.is_only_value(),
+            _ => e.fl & X_TEMP == 0,
+        };
         let base = t.base | e.ty & 3;
         let first = rvx(address, self.ptr_to(base));
-        Ok(memx(self.ptr_add(first, i, ADD)?.n, base))
+        Ok(Ex {
+            fl: is_only_value as u8 * X_NO_LVALUE,
+            ..memx(self.ptr_add(first, i, ADD)?.n, base)
+        })
     }
 
     pub(crate) extern "C" fn update_vector(&mut self, l: Ex, k: u8, r: Ex, post: bool) -> Res<Ex> {
@@ -786,10 +816,13 @@ impl Tu {
         } else if self.t(r.ty).mt != t.mt {
             r = self.cast_vector(r, ty)?;
         }
-        let result = match k {
-            LT..=NE => self.vector_like(self.integer_of_size(self.t(t.base).size), t.len, ty)?,
-            _ => ty,
-        };
+        let mut result = ty;
+        if matches!(k, LT..=NE) {
+            result = self.vector_like(self.integer_of_size(self.t(t.base).size), t.len, ty)?;
+            if t.fl & TF_SPREADS != 0 {
+                result = self.vector_that_spreads(result);
+            }
+        }
         let Some(element) = element else {
             let (a, b) = (self.keep_vector(l), self.keep_vector(r));
             let mut elements = Vec::new();
@@ -855,7 +888,7 @@ impl Tu {
             let count = self.rereadable(count);
             return self.shift_all(k, e, size, a, count);
         }
-        if !are_known && lanes > 1 {
+        if !are_known && lanes > 1 && !(e.is_float() && self.minds_spare_lanes(lanes, e)) {
             if let Some(n) = self.registers().compute(k, e, a, b) {
                 return Ok(n);
             }
@@ -879,6 +912,12 @@ impl Tu {
         }
         let n = self.register_from(size, to.mt, &values);
         Ok(self.same_bits(n, ty))
+    }
+
+    /// What lies in them may raise exceptions.
+    fn minds_spare_lanes(&self, lanes: u32, e: Element) -> bool {
+        let least = if self.arch() == Arch::X64 { 16 } else { 8 };
+        self.is_strict() && (lanes.count_ones() != 1 || lanes * e.size < least)
     }
 
     /// `count` may be read any number of times.
@@ -927,6 +966,7 @@ impl Tu {
         if let (Some(a), Some(b)) = (self.element_to_compute(e.ty), self.element_to_compute(to))
             && len > 1
             && (v.is_address || self.bytes_of_constant(v.n).is_none())
+            && !((a.is_float() || b.is_float()) && self.minds_spare_lanes(len as u32, a))
         {
             if !a.is_float() && !b.is_float() && a.size >= b.size {
                 let bytes = (0..self.t(to).size as u32).map(|i| i / b.size * a.size + i % b.size);

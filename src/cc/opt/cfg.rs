@@ -435,7 +435,8 @@ impl Func {
                 let has_it = |&other: &B| self.block(other).has_avx2;
                 let follows = has_it(&c.idom(b))
                     || it.preds.iter().all(|p| has_it(p) || c.dominates(b, *p))
-                    || matches!(&it.succs[..], [only] if has_it(only));
+                    || (matches!(&it.succs[..], [only] if has_it(only))
+                        && (!self.has_proofs || it.insts.iter().all(|&v| self.is_passed(v))));
                 has_changed |=
                     follows && !core::mem::replace(&mut self.block_mut(b).has_avx2, true);
             }

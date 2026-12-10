@@ -256,6 +256,11 @@ impl dyn Registers + '_ {
             AMP => return Some(self.bitwise("and", a, b)),
             BAR => return Some(self.bitwise("or", a, b)),
             CARET => return Some(self.bitwise("xor", a, b)),
+            // What lies in the other lanes is not to raise exceptions.
+            SLASH if e.mt == F32 && self.type_of(a) == F64 => {
+                let text = "=0r ~movddup %2,%S;~movddup %1,%0;~divps %S,[%0,]%0";
+                return Some(self.insn(F64, text, &[a, b]));
+            }
             _ if e.is_float() && k < LT => {
                 let name = ["mul", "div", "", "add", "sub"][(k - STAR) as usize];
                 let commutes = matches!(k, STAR | PLUS);

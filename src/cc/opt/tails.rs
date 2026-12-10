@@ -58,8 +58,8 @@ impl Func {
             (same, rest) => (same == op).then(|| (op, self.bin(op, d.ty, rest, other))),
         }
     }
-    /// If that is all that happens behind the block.
-    fn returned_behind(&mut self, mut b: B, copier: &mut Copier) -> Option<Vec<V>> {
+    /// If that is all that happens behind the block, but for what is `idle`.
+    fn returned_behind(&mut self, mut b: B, idle: &[u8], copier: &mut Copier) -> Option<Vec<V>> {
         copier.begin();
         for _ in 0..4 {
             let end = self.last(b);
@@ -71,7 +71,7 @@ impl Func {
             let [to] = self.block(b).succs[..] else {
                 return None;
             };
-            let acts = |&&it: &&V| self.at(it).op != ASSUME;
+            let acts = |&&it: &&V| !idle.contains(&self.at(it).op);
             if self.block(to).insts.iter().filter(acts).count() != 1 || self.at(end).op != JMP {
                 return None;
             }
@@ -160,7 +160,7 @@ impl Func {
         let may_come_first = |&v: &V| {
             matches!(self.at(v).op, ASSUME | PART)
                 || (d.fl & PURE != 0
-                    && self.is_removable(v)
+                    && self.leaves_no_trace(v)
                     && !self.operands(v).any(|it| self.comes_of(it, call)))
         };
         (d.x & !(CALL_MULTI | CALL_TAIL) == CALL_DIRECT
@@ -256,7 +256,7 @@ pub(super) fn leave_by_calls(f: &mut Func, c: &Cfg, world: &World<'_>) {
     let (mut slots, mut copier) = (None, Copier::default());
     for &b in &c.order {
         let (insts, acts) = (&f.block(b).insts, |&it: &V| {
-            !matches!(f.at(it).op, ASSUME | PART)
+            !matches!(f.at(it).op, PROOF | ASSUME | PART)
         });
         let Some(at) = insts[..insts.len() - 1].iter().rposition(acts) else {
             continue;
@@ -265,7 +265,7 @@ pub(super) fn leave_by_calls(f: &mut Func, c: &Cfg, world: &World<'_>) {
         if d.op != CALL || d.x & CALL_TWICE != 0 || f.extra[d.b] > room {
             continue;
         }
-        let returned = f.returned_behind(b, &mut copier);
+        let returned = f.returned_behind(b, &[PROOF, ASSUME], &mut copier);
         let leaves = if d.x & CALL_TAIL != 0 {
             returned.is_some() || f.end(b).op == STOP
         } else {
@@ -312,7 +312,7 @@ pub(super) fn save_recursion(f: &mut Func, c: &Cfg, world: &World<'_>) -> bool {
         {
             continue;
         }
-        let Some(returned) = f.returned_behind(block, &mut copier) else {
+        let Some(returned) = f.returned_behind(block, &[ASSUME], &mut copier) else {
             continue;
         };
         let is_always =

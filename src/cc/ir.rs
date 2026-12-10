@@ -55,8 +55,8 @@ pub(crate) const EXACT: u8 = 1;
 pub(crate) const POINTS: u8 = 2;
 
 // `INSN` has its pattern in `a`. In `extra` at `b`: `c` operands, and the variables for all results but the first.
-/// Where the text starts and ends, the effects, the number of results (and in the upper half that of operands) and the registers that are lost. What follows says how each result and each operand is passed.
-pub(crate) const WORDS_OF_PATTERN: u32 = 6;
+/// Where the text starts and ends, the effects, the number of results (and in the upper half that of operands) the registers that are lost and the features that it takes with narrow vectors and with wide ones. What follows says how each result and each operand is passed.
+pub(crate) const WORDS_OF_PATTERN: u32 = 10;
 pub(crate) const P_READS: u32 = 1;
 pub(crate) const P_WRITES: u32 = 2;
 pub(crate) const P_STAYS: u32 = 4;
@@ -274,6 +274,7 @@ pub(crate) struct FnIr {
     pub(crate) out: u32, // bytes of arguments on the stack that its calls need
     pub(crate) incoming: u32, // bytes of its own, which others may replace
     pub(crate) func: u32,
+    pub(crate) has_512_bits: bool, // the processor has such registers
 }
 
 consts! { Rk: R_NEAR32, R_BRANCH26, R_PAGE21, R_OFFSET_IN_PAGE }

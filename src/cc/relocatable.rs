@@ -5,7 +5,7 @@ use crate::target::Target;
 use bun_sort::SortByNumber;
 
 const MAGIC: &[u8] = b"\0bun cc\0";
-pub(crate) const VERSION: u32 = 10;
+pub(crate) const VERSION: u32 = 11;
 /// In place of the index among the programs of an executable.
 const FOLLOWS: u32 = u32::MAX;
 

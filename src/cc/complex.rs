@@ -48,12 +48,26 @@ impl Tu {
         if !matches!(t.kind, KCHAR..=KULLONG | KFLOAT..=KLDOUBLE | KSOFT) {
             return self.err("unsupported: complex numbers of this type");
         }
-        if self.complex_types[real as usize] == 0 {
-            let t = *self.t(real << 2);
-            self.complex_types[real as usize] =
-                self.new_type(KCOMPLEX, AGG, t.size * 2, t.align, real << 2);
+        Ok(self.complex_with_parts(real << 2))
+    }
+
+    fn complex_with_parts(&mut self, real: Ty) -> Ty {
+        let at = real as usize >> 2;
+        if self.complex_types[at] == 0 {
+            let t = *self.t(real);
+            self.complex_types[at] = self.new_type(KCOMPLEX, AGG, t.size * 2, t.align, real);
         }
-        Ok(self.complex_types[real as usize])
+        self.complex_types[at]
+    }
+
+    /// The parts may be waiting to be rounded.
+    pub(crate) fn complex_as_it_is_kept(&self, ty: Ty) -> Ty {
+        match self.t(self.t(ty).base) {
+            real if (real.kind, real.mt) == (KSOFT, F32) => {
+                self.complex_types[real.base as usize >> 2]
+            }
+            _ => ty,
+        }
     }
 
     pub(crate) fn real_type(&self, ty: Ty) -> Ty {
@@ -73,7 +87,11 @@ impl Tu {
             }
             _ => self.common_type(x, y)?,
         };
-        self.complex_of(real)
+        let kept = self.complex_of(real)?;
+        Ok(match (self.kind(real), self.t(real).mt) {
+            (KSOFT, F32) => self.complex_with_parts(real),
+            _ => kept,
+        })
     }
 
     pub(crate) fn is_known(&mut self, n: u32) -> bool {
@@ -143,7 +161,8 @@ impl Tu {
     }
 
     pub(crate) fn complex_in_memory(&mut self, e: Ex) -> Res<Ex> {
-        let room = memx(self.address_of_temp(e.ty), e.ty);
+        let ty = self.type_of(e);
+        let room = memx(self.address_of_temp(ty), ty);
         self.store_complex(room, e)?;
         Ok(Ex { fl: X_TEMP, ..room })
     }
@@ -247,9 +266,12 @@ impl Tu {
 
     #[cold]
     pub(crate) extern "C" fn binop_of_complex(&mut self, k: u8, l: Ex, r: Ex) -> Res<Ex> {
-        let ty = self.common_complex_type(l.ty, r.ty)?;
+        let mut ty = self.common_complex_type(l.ty, r.ty)?;
         let base = self.t(ty).base;
         let wider = if self.is_half(base) { T_FLOAT } else { base };
+        if wider != base && base != T_FP16 && !self.rounds_at_once(self.t(base).base) {
+            ty = self.complex_with_parts(self.t(base).base + 4);
+        }
         let (l, r) = (self.parts_in(l, wider)?, self.parts_in(r, wider)?);
         let (a, c, zero) = (l.real, r.real, self.zero_of(wider)?);
         let [real, imaginary] = match (k, l.imaginary, r.imaginary) {

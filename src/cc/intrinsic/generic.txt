@@ -4,8 +4,12 @@ v. a
  annotation arithmetic_fence assoc_barrier launder preserve_access_index
 v. ({__asm__ volatile("@":::"memory");a;})
  speculation_safe_value:lfence Aspeculation_safe_value:isb\ndsb`sy
+v __bun_cc_odd_above(a,((U)1<<((U)a+((U)1<<106)>>107?75:(U)a+((U)1<<64)>>65?53:(U)a+((U)1<<53)>>54?11:0))-1)
+ Q__bun_cc_with_53_bits
 v (U)a+(1ULL<<53)>>54?a&-2048|(a&2047)+2047&2048:a
  __bun_cc_with_53_bits
+vc a&~b|(a&b)+b&b+1
+ __bun_cc_odd_above
 vvv (_Float16)((double)(_Float16)a*(_Float16)b+(_Float16)c)
  fmaf16
 vv ({_Float16 x=a,y=b;short s=__builtin_bit_cast(short,x);x!=x||y!=y?x+y:x==y?y:__builtin_bit_cast(_Float16,(short)(x?s+((x<y)==(x>0)?1:-1):y>0?1:-32767));})
@@ -22,8 +26,6 @@ u (void)0
  assume
 u (T){0}
  nondeterministic_value
-t sizeof(T)/sizeof((T){0}[0])
- vectorelements
 . __builtin_trap()
  verbose_trap
 . ({__asm__ volatile("@");})
@@ -203,6 +205,8 @@ v (T)__builtin_@$(a)
  elementwise_tanh:tanh elementwise_trunc:trunc
 vc (T)__builtin_@$(a,b)
  elementwise_atan2:atan2 elementwise_copysign:copysign elementwise_fmod:fmod elementwise_pow:pow Felementwise_max:fmax Felementwise_min:fmin elementwise_maxnum:fmax elementwise_minnum:fmin
+vcc (T)__builtin_fma@(a,b,c)
+ Jelementwise_fma:f FHelementwise_fma:f16
 vcc (T)__builtin_fma$(a,b,c)
  elementwise_fma
 v (T)(a<0?-(U)a:a)
@@ -227,7 +231,7 @@ vcc (T)((U)a<<(U)c%(8*sizeof a)|(U)b>>1>>(U)~c%(8*sizeof a))
  elementwise_fshl
 vcc (T)((U)b>>(U)c%(8*sizeof a)|(U)a<<1<<(U)~c%(8*sizeof a))
  elementwise_fshr
-v ({T x=a;__typeof__(x[0]) r=x[0];for(int i=1;i<sizeof x/sizeof r;i++)r@x[i]);r;})
+v ({T x=a;__typeof__(x[0]) r=x[0];for(int i=1;i<__builtin_vectorelements(T);i++)r@x[i]);r;})
  reduce_add:+=( reduce_mul:*=( reduce_and:&=( reduce_or:|=( reduce_xor:^=( reduce_max:=__builtin_elementwise_max(r, reduce_min:=__builtin_elementwise_min(r,
  reduce_maximum:=__builtin_elementwise_maximum(r, reduce_minimum:=__builtin_elementwise_minimum(r,
 

@@ -343,6 +343,15 @@ impl<'a> Objects<'a> {
             _ => None,
         }
     }
+    /// By an aligned vector, which programs load to look at the bytes of a text.
+    fn may_be_covered(&self, f: &Func, root: V, size: u32) -> bool {
+        let d = f.at(root);
+        size >= 16
+            && match d.op {
+                SLOT => f.slots[d.a as usize].align >= size,
+                _ => self.world.is_aligned(d.a, 0, size as u64),
+            }
+    }
     pub(super) fn are_apart(&self, f: &Func, a: V, b: V) -> bool {
         if a == b {
             return false;
@@ -383,7 +392,9 @@ impl<'a> Objects<'a> {
             }
         }
         let is_too_large = |x: &Place, y: &Place| {
-            x.size != ANY_SIZE && self.size_of_object(f, y.root).is_some_and(|it| it < x.size)
+            x.size != ANY_SIZE
+                && self.size_of_object(f, y.root).is_some_and(|it| it < x.size)
+                && !self.may_be_covered(f, y.root, x.size)
         };
         if x.root != y.root && (is_too_large(x, y) || is_too_large(y, x)) {
             return Overlap::None;

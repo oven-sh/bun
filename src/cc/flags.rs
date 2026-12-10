@@ -77,7 +77,13 @@ const UNSUPPORTED: &[&[u8]] = &[
     b"-mabi=ilp32",
     b"-masm=intel",
     b"-mbig-endian",
+    b"-mdaz-ftz",
     b"-mfpmath=387",
+    b"-mno-80387",
+    b"-mno-fp-ret-in-387",
+    b"-mpc32",
+    b"-mpc64",
+    b"-msoft-float",
     b"-mx32",
 ];
 /// Behind the first hyphen or two.
@@ -211,7 +217,7 @@ impl Options {
     /// Returns the words that are no flags.
     pub fn take_flags(&mut self, text: &[u8]) -> Result<Vec<Vec<u8>>, Diagnostic> {
         let (mut for_linker, mut for_assembler) = (Vec::new(), Vec::new());
-        let mut rest = words(text);
+        let (mut rest, mut for_machine) = (words(text), Vec::new());
         rest.reverse();
         while let Some(mut word) = rest.pop() {
             if word.starts_with(b"--std=") {
@@ -261,7 +267,7 @@ impl Options {
                 }
                 [b'-', b'W', b'l', b',', list @ ..] => for_linker.extend(list_of(list)),
                 [b'-', b'W', b'a', b',', list @ ..] => for_assembler.extend(list_of(list)),
-                [b'-', b'm', flag @ ..] => self.take_flag_for_machine(flag),
+                [b'-', b'm', flag @ ..] => for_machine.push(flag.to_vec()),
                 [b'-', b'O', level @ ..] => {
                     self.predefine_if(b"__OPTIMIZE__", level != b"0");
                     self.predefine_if(b"__NO_INLINE__", level == b"0");
@@ -325,6 +331,7 @@ impl Options {
                 }
             }
         }
+        self.take_flags_for_machine(&for_machine);
         self.take_flags_of_assembler(&for_assembler)?;
         self.take_flags_of_linker(for_linker)
     }

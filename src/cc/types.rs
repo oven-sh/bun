@@ -496,7 +496,8 @@ impl Tu {
                 (x.fl ^ y.fl) & (TF_BLOCK | TF_NULLPTR) == 0 && self.alike(x.base, y.base, steps)
             }
             KVECTOR => x.len == y.len && self.alike(x.base, y.base, steps),
-            KFLOAT..=KLDOUBLE | KSOFT | KCOMPLEX => x.base == y.base,
+            KFLOAT..=KLDOUBLE | KSOFT => x.base == y.base,
+            KCOMPLEX => self.alike(x.base, y.base, steps),
             KSTRUCT | KUNION => x.origin == y.origin || self.are_defined_alike(x, y, steps),
             KFUNC if steps.compared.contains(&[a >> 2, b >> 2]) => true,
             KFUNC => {

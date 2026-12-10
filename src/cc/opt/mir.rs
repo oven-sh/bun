@@ -206,6 +206,8 @@ pub(super) struct Code {
     pub(super) slots_of_patterns: Vec<u32>,
     /// It may push and call.
     pub(super) has_assembly: bool,
+    /// From a block to one that lacks AVX2.
+    pub(super) hands_on_wide_vectors: bool,
     pub(super) bytes_of_arguments: u32,
     pub(super) calls: bool,
     pub(super) calls_that_return_twice: Vec<u32>,

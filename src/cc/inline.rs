@@ -14,6 +14,8 @@ pub(crate) struct Template {
     bytes_of_variables: u64,
     pub(crate) uses: Vec<u8>, // by variable
     shape: Vec<(u8, bool, i64)>,
+    /// In how it passes vectors on.
+    goes_by_caller: bool,
 }
 const ONCE: u8 = 1; // read once, ahead of anything that has an effect
 const READ: u8 = 2;
@@ -21,6 +23,8 @@ const WRITTEN: u8 = 4;
 const WRITTEN_AGAIN: u8 = 8;
 const BESIDE_READ: u8 = 16; // of memory, which may come first
 const MOST_TEMPLATES_BEING_READ: u32 = 64;
+const OBSTACLES: u32 =
+    FN_VARARG | FN_TWICE | FN_ALLOCA | FN_LABELADDR | FN_TOO_DEEP | FN_MUST_LEAVE;
 pub(crate) const B_BUSY: u8 = 1;
 pub(crate) const B_REFUSED: u8 = 2;
 pub(crate) const B_READ: u8 = 4;
@@ -159,15 +163,7 @@ impl Tu {
             if self.g.templates_being_read == MOST_TEMPLATES_BEING_READ {
                 return Ok(None);
             }
-            self.g.bodies[body].state |= B_BUSY;
-            self.g.templates_being_read += 1;
-            let me = self.turn_into(b.tu);
-            let t = self.read_template(body)?;
-            self.turn_into(me);
-            self.g.templates_being_read -= 1;
-            self.g.bodies[body].state &= !B_BUSY;
-            const OBSTACLES: u32 =
-                FN_VARARG | FN_TWICE | FN_ALLOCA | FN_LABELADDR | FN_TOO_DEEP | FN_MUST_LEAVE;
+            let t = self.read_template(body, 0)?;
             let (is_always, mut flags) = (
                 self.unit(b.tu).syms[b.sym].fl & SF_ALWAYS_INLINE != 0,
                 t.f.flags,
@@ -191,6 +187,31 @@ impl Tu {
             &self.g.templates[self.g.bodies[body].templates[tier] as usize - 1],
         )))
     }
+    #[cold]
+    fn template_for_this_caller(
+        &mut self,
+        body: u32,
+        plain: Option<Arc<Template>>,
+    ) -> Res<Option<Arc<Template>>> {
+        let b = self.g.bodies[body];
+        let more = self.f.features & !self.features_of(&b) & (features::AVX | features::AVX512F);
+        let key = (body, self.g.tier.is_optimizing, more);
+        if more == 0
+            || b.state & B_BUSY != 0
+            || self.g.templates_being_read == MOST_TEMPLATES_BEING_READ
+        {
+            return Ok(plain);
+        } else if !self.g.templates_for_callers.contains_key(&key) {
+            let t = self.read_template(body, more)?;
+            let is_fit = t.f.flags & OBSTACLES == 0 && !t.f.flags & (FN_FRAME | FN_NO_TIER) != 0;
+            if !is_fit && t.goes_by_caller {
+                return self.err("unsupported: a function that hands on wide vectors for its caller cannot be inlined");
+            }
+            let t = is_fit.then(|| Arc::new(t));
+            self.g.templates_for_callers.insert(key, t);
+        }
+        Ok(self.g.templates_for_callers[&key].clone().or(plain))
+    }
     /// Of the result and the parameters.
     pub(crate) fn types_in_function(&self, function: Ty) -> impl Iterator<Item = Ty> {
         let f = self.t(function);
@@ -205,8 +226,18 @@ impl Tu {
     pub(crate) fn fits(&self, t: &Template, function: Ty) -> bool {
         self.shape_of(function).eq(t.shape.iter().copied())
     }
+    fn read_template(&mut self, body: u32, of_caller: features::Features) -> Res<Template> {
+        self.g.bodies[body].state |= B_BUSY;
+        self.g.templates_being_read += 1;
+        let me = self.turn_into(self.g.bodies[body].tu);
+        let t = self.read_own_template(body, of_caller)?;
+        self.turn_into(me);
+        self.g.templates_being_read -= 1;
+        self.g.bodies[body].state &= !B_BUSY;
+        Ok(t)
+    }
     #[inline(never)]
-    fn read_template(&mut self, body: u32) -> Res<Template> {
+    fn read_own_template(&mut self, body: u32, of_caller: features::Features) -> Res<Template> {
         let b = self.g.bodies[body];
         let outer = std::mem::replace(
             &mut self.ir,
@@ -216,9 +247,11 @@ impl Tu {
         let (features, state) = (self.f.features, self.begin_late(&b)?);
         self.begin_body(&b);
         (self.f.template, self.f.features) = (true, features);
+        self.f.features_of_caller = of_caller;
         self.f.is_always_inlined = self.syms[b.sym].fl & SF_ALWAYS_INLINE != 0;
         let changes = self.asm.changes();
         let f = self.function_body(b.sym, b.ty, body)?;
+        let goes_by_caller = self.f.is_always_inlined && self.f.passes_vectors_its_own_way;
         self.asm.take_back(changes);
         self.end_late(state);
         self.g.link.labels.truncate(labels);
@@ -230,6 +263,7 @@ impl Tu {
             bytes_of_variables: ir.vars.all().iter().map(|it| it.size as u64).sum(),
             uses: Vec::new(),
             shape: self.shape_of(b.ty).collect(),
+            goes_by_caller,
         };
         self.g.spare.push(ir);
         let mut uses = vec![0; t.ir.vars.len()];
@@ -268,6 +302,7 @@ impl Tu {
             && !self.g.tier.is_ahead_of_first_call
             && s.fl & G_DEFINED == 0
             && self.g.bodies[s.body].templates == [0; 2]
+            && self.g.bodies[s.body].state & B_REFUSED == 0
         {
             return Ok(None);
         }
@@ -281,7 +316,7 @@ impl Tu {
         let (b, o) = (self.g.bodies[body], self.g.tuning);
         let unit = self.unit(b.tu);
         let (fl, reserved) = (unit.syms[b.sym].fl, unit.asm.reserved);
-        let of_callee = unit.features_for(b.sym);
+        let of_callee = self.features_of(&b);
         let missing = of_callee & !(self.f.features | self.g.features_of_machine);
         let limit = if fl & SF_ALWAYS_INLINE != 0 {
             o.inline_always
@@ -316,7 +351,14 @@ impl Tu {
             } else {
                 0
             };
-        let template = self.template_of(body)?;
+        let mut template = self.template_of(body)?;
+        if fl & SF_ALWAYS_INLINE != 0
+            && self.g.has_wide_vectors
+            && template.as_ref().is_none_or(|it| it.goes_by_caller)
+        {
+            self.f.passes_vectors_its_own_way = true;
+            template = self.template_for_this_caller(body, template)?;
+        }
         let first = self.g.bodies[body].templates[0] as usize;
         let flags = (self.g.templates.get(first.wrapping_sub(1))).map_or(0, |it| it.f.flags);
         const HAS_TO: u32 = FN_NEEDS_CONSTANTS | FN_FRAME | FN_SAVE_ALL;
@@ -326,6 +368,7 @@ impl Tu {
                 && ((t.f.flags | flags) & HAS_TO != 0
                     || ((t.f.flags | flags) & FN_ADDS_TO_SET != 0 && fl & SF_ALWAYS_INLINE != 0)
                     || (t.f.flags & FN_HIDES_VALUES != 0 && fl & SF_ALWAYS_INLINE != 0)
+                    || t.goes_by_caller
                     || (t.size <= limit
                         && t.f.flags & unwelcome == 0
                         && (t.bytes_of_variables <= MOST_BYTES || fl & SF_ALWAYS_INLINE != 0)))

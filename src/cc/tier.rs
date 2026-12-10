@@ -481,6 +481,10 @@ impl Tu {
             let h = self.g.tier.homes[i as usize];
             let v = self.named[self.named_base + h.named];
             let d = self.ir.vars[v];
+            let has_registers = self.has_registers_for(h.mt);
+            if !has_registers && h.reg != NOREG {
+                continue;
+            }
             let from = if h.is_realigned {
                 let end = self.add_off(frame, (h.at + d.align as i32 - 1) as i64);
                 let mask = self.iconst(I64, -(d.align as i64));
@@ -498,6 +502,9 @@ impl Tu {
             let n = if h.mt == AGG {
                 let to = self.laddr(v, 0);
                 self.copy(to, from, d.size as i64)
+            } else if !has_registers {
+                let to = self.laddr(v, h.off as i32);
+                self.copy(to, from, MT_SIZE[h.mt as usize] as i64)
             } else {
                 let value = self.load(h.mt, from, false);
                 if d.mt == AGG {

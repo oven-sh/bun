@@ -203,8 +203,17 @@
 #define __UINTMAX_WIDTH__ 64
 #define __UINTPTR_WIDTH__ 64
 #define __VERSION__ "12.2.0 compatible"
-#define __FLT_EVAL_METHOD__ 0
+#if defined __linux__ && (defined __AVX512FP16__ || defined __ARM_FEATURE_FP16_SCALAR_ARITHMETIC)
+#define __FLT_EVAL_METHOD_TS_18661_3__ 16
+#ifndef __STRICT_ANSI__
+#define __FLT_EVAL_METHOD__ 16
+#endif
+#else
 #define __FLT_EVAL_METHOD_TS_18661_3__ 0
+#endif
+#ifndef __FLT_EVAL_METHOD__
+#define __FLT_EVAL_METHOD__ 0
+#endif
 #define __DATE__ "Jan  1 2000"
 #define __TIME__ "00:00:00"
 #define __TIMESTAMP__ "Sat Jan  1 00:00:00 2000"
@@ -633,6 +642,10 @@
 #define __arm64__ 1
 #define __ARM64_ARCH_8__ 1
 #define __REGISTER_PREFIX__
+#elif defined __linux__ && defined __AVX512F__
+#define __BIGGEST_ALIGNMENT__ 64
+#elif defined __linux__ && defined __AVX__
+#define __BIGGEST_ALIGNMENT__ 32
 #else
 #define __BIGGEST_ALIGNMENT__ 16
 #endif

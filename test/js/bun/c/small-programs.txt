@@ -3950,3 +3950,405 @@ extern int __start_set[], __stop_set[];
 __attribute__((section("set"))) int f1(void) { return 1; }
 static inline __attribute__((always_inline)) int in(void *p) { return (int *)p >= __start_set && (int *)p < __stop_set; }
 int main(void) { printf("%d\n", in(f1)); }
+//// linux x64: what is always inlined passes vectors on like its caller
+//// 90 40
+int printf(const char *, ...);
+typedef int v8 __attribute__((vector_size(32)));
+#define ALWAYS static inline __attribute__((always_inline))
+ALWAYS v8 apply(v8 (*f)(v8), v8 x) { return f(x); }
+ALWAYS v8 again(v8 (*f)(v8), v8 x) { for (int i = 0; i < 2; i++) x = apply(f, x); return x; }
+__attribute__((target("avx2"), noinline)) v8 twice(v8 x) { return x + x; }
+__attribute__((noinline)) v8 thrice(v8 x) { return x + x + x; }
+v8 (*volatile two)(v8) = twice, (*volatile three)(v8) = thrice;
+__attribute__((target("avx2"))) int with(int k) { v8 x = {k, 2, 3, 4, 5, 6, 7, k}, r = again(two, x); return r[0] + r[7]; }
+int without(int k) { v8 x = {k, 2, 3, 4, 5, 6, 7, k}, r = again(three, x); return r[0] + r[7]; }
+int main(void) { printf("%d %d\n", without(5), __builtin_cpu_supports("avx2") ? with(5) : 40); }
+//// x64: instructions stay behind the test for their feature
+//// 6 5 6 3 0 12 5 6 3 0 18 5 6 3 0 7
+#include <immintrin.h>
+#include <setjmp.h>
+int printf(const char *, ...);
+volatile int never; static int out[4];
+static void rare(int k) { _mm_storeu_si128((__m128i *)out, _mm_add_epi32(_mm_rot_epi32(_mm_set1_epi32(k), _mm_set1_epi32(k)), _mm_loadu_si128((__m128i *)out))); }
+__attribute__((noinline)) void calls(int n, int k) { int h = never; for (int i = 0; i < n; i++) if (h) rare(k); else out[0] += k; }
+__attribute__((noinline)) unsigned picks(int h, unsigned a) { return h ? __blcfill_u32(a) : a; }
+__attribute__((noinline)) unsigned sums(int h, int n, unsigned a) { unsigned s = 0; for (int i = 0; i < n; i++) if (h) s += __blcmsk_u32(a); else s += i; return s; }
+__attribute__((noinline)) int looks_up(int h, int n, unsigned a) { int s = 0; for (int i = 0; i < n; i++) s += h ? out[__tzmsk_u32(a) & 3] : 1; return s; }
+__attribute__((noinline)) unsigned both(int h, int k, unsigned a) { unsigned s = 0; if (k) { if (h) s = __blcs_u32(a) + 1; } else if (h) s = __blcs_u32(a) + 2; return s; }
+static int left;
+static jmp_buf to;
+__attribute__((noinline)) void require(void) { if (!never) longjmp(to, 1); }
+__attribute__((noinline)) unsigned checked(unsigned a) { left = a; require(); return __blcic_u32(a); }
+int main(void) {
+  for (int i = 0; i < 3; i++) calls(3, 2), printf("%d %u %u %d %u ", out[0], picks(never, 5), sums(never, 4, 3), looks_up(never, 3, 9), both(never, i, 1));
+  if (!setjmp(to)) never = checked(7);
+  printf("%d\n", left);
+}
+//// arm64: instructions for ARM64 stay behind the test for their feature
+//// 6 6 6
+#include <arm_neon.h>
+int printf(const char *, ...);
+volatile int never;
+__attribute__((noinline)) unsigned sums(int h, int n, unsigned a) {
+  unsigned s = 0;
+  for (int i = 0; i < n; i++) if (h) s += vgetq_lane_u32(vsm4ekeyq_u32(vdupq_n_u32(a), vdupq_n_u32(a)), 0); else s += i;
+  return s;
+}
+int main(void) { for (int i = 0; i < 3; i++) printf("%u ", sums(never, 4, 3)); printf("\n"); }
+//// all: a long or a __bf16
+//// 3 3
+int printf(const char *, ...);
+int main(int argc, char **argv) {
+  volatile long l = 3; volatile __bf16 b = 2; volatile int c = argc;
+  __bf16 r = c ? l : b, s = !c ? b : l;
+  printf("%g %g\n", (double)r, (double)s);
+}
+//// all: logical operators on vectors of four bytes
+//// -1 0 -1 0|0 0 0 -1|7 0 7 1|
+int printf(const char *, ...);
+typedef signed char v __attribute__((ext_vector_type(4)));
+#define P(x) printf("%d %d %d %d|", x[0], x[1], x[2], x[3])
+int main(void) { volatile int z = 0; v a = {z, 2, z, 4}, b = {1, z, z, 1};
+  v n = !a, d = a && b, e = (a > 1) ? b : (v){7, 7, 7, 7}; P(n); P(d); P(e); printf("\n"); }
+//// all: lanes by name, and choices lane by lane
+//// 2 4 8|9 3 2 8|2 4 8 8|1 4 8 9|4 6 6|4 8|21 7 13 4|2|1 3 5 7|8 6 4 2|1 1 3 40|8 6 7 7|6 9 12 15|9 5 5 4|5 6 7 6||20 4 22 9|2 1 2 1|0.5 4 0.5 9|9 -1 9 -7|-1 0 0 0|-1 -1 -1 -1|-1 0 0 0|0 -1 -1 -1|0 -1 -1 -1|15 10 15|0 0 7 4|9 8 16 4 32
+int printf(const char *, ...);
+typedef float f2 __attribute__((ext_vector_type(2))); typedef float f3 __attribute__((ext_vector_type(3))); typedef float f4 __attribute__((ext_vector_type(4)));
+typedef int i2 __attribute__((ext_vector_type(2))); typedef int i4 __attribute__((ext_vector_type(4))); typedef short s8 __attribute__((ext_vector_type(8)));
+typedef short s4 __attribute__((ext_vector_type(4))); typedef double d8 __attribute__((ext_vector_type(8))); typedef double d4 __attribute__((ext_vector_type(4)));
+typedef unsigned u4 __attribute__((ext_vector_type(4))); typedef signed char c16 __attribute__((ext_vector_type(16))); typedef long long l2 __attribute__((ext_vector_type(2)));
+#define P4(f, x) printf(f " " f " " f " " f "|", x[0], x[1], x[2], x[3])
+struct h { int pad; f4 v; } g = {0, {1, 2, 3, 4}};
+int calls; struct h *next(void) { calls++; return &g; }
+f4 make(int k) { return (f4){k, k + 1, k + 2, k + 3}; }
+int main(void) { volatile int z = 0;
+  f4 a = make(z + 1); f3 t = a.xyz; t.z += 5; t.xy *= 2; printf("%g %g %g|", t.x, t.y, t.z);
+  a.xw = (f2){9, 8}; a.yz = a.zy; P4("%g", a); a.xyz = t; P4("%g", a); a.w++; --a.x; P4("%g", a);
+  printf("%g %g %g|", make(3).y, make(3).wz.x, make(3).hi.y);
+  f2 o = t.odd, hi = t.hi; printf("%g %g|", o.x, hi.x);
+  next()->v.zx += (f2){10, 20}; next()->v.g = 7; P4("%g", g.v); printf("%d\n", calls);
+  s8 s = {1, 2, 3, 4, 5, 6, 7, 8}; s4 e = s.even, d = s.s7531; P4("%d", e); P4("%d", d); s.odd = e; s.hi.lo = d.xy; s.lo.w = 40; P4("%d", s.lo); P4("%d", s.hi);
+  d8 w = {1, 2, 3, 4, 5, 6, 7, 8}; d4 x = w.s0246 + w.hi; w.s70 = x.xy; w.lo.yz = 5; P4("%g", x); P4("%g", w.lo); P4("%g", w.hi); printf("\n");
+  i4 c = {z, -1, 5, -7}; f4 r = c ? a : make(20); P4("%g", r); i4 q = c ? 1 : 2; P4("%d", q); r = c ? a : 0.5f; P4("%g", r);
+  u4 u = {z, 0x80000000, 5, -1}; q = u ? c : 9; P4("%d", q); q = !u; P4("%d", q); q = a || make(z); P4("%d", q); q = !make(z); P4("%d", q); q = c && 1; P4("%d", q); q = c || z; P4("%d", q);
+  c16 b = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15}; printf("%d %d %d|", b.sF, b.Sa, b.s0123456789abcdef.hi.hi.hi.y);
+  l2 l = {z, 4}; l2 m = (l2)(l && l.yx); l = l > 1 ? l : 7; printf("%lld %lld %lld %lld|", m.x, m.y, l.x, l.y);
+  f2 v = (a.xy = make(6).wz); printf("%g %g %d %d %d\n", v.x, v.y, (int)sizeof(a.xyz), (int)sizeof(a.x), (int)sizeof(a.xxyyzzww));
+}
+//// posix: reductions of three lanes
+//// 5 210 4 5 3|0x1.b8cp+10
+int printf(const char *, ...);
+typedef int i3 __attribute__((ext_vector_type(3)));
+typedef float f3 __attribute__((ext_vector_type(3)));
+int main(void) { volatile int k = 5; i3 a = {k, 6, 7}; f3 f = {k, 6, 7};
+  printf("%d %d %d %g %d|", __builtin_reduce_min(a), __builtin_reduce_mul(a), __builtin_reduce_and(a), __builtin_reduce_min(f), (int)__builtin_vectorelements(i3));
+  volatile _Float16 x = 0x1.2cp+7, y = 0x1.78p+3, z = 0x1.208p-15;
+  printf("%a\n", (double)__builtin_elementwise_fma(x, y, z)); }
+//// linux: bit-fields of __int128 have the type of their width
+//// 1 1 0 8 0 1 1|1 0 1
+#include <stdio.h>
+struct s { __int128 f : 75; unsigned __int128 g : 61; unsigned __int128 h : 100; __int128 k : 40; };
+int main(int argc, char **argv) { struct s s = {-128, 5, -1, -1};
+  printf("%d %d %d %d ", s.f < s.g, s.h + 1 == 0, s.g - 6 > 0xffffffffffffffffULL, (int)sizeof(s.g + 0));
+  printf("%d %d %d\n", (int)((s.h << 4) >> 100), ~s.h == 0, s.k < 1u);
+  volatile __int128 a = 2, b = ~((unsigned __int128)1 << 127); volatile long c = 5;
+  printf("%d %d %d\n", __builtin_add_overflow_p(a, b, s.h), __builtin_add_overflow_p(c, c, s.h), __builtin_sub_overflow_p(0, b, s.k));
+}
+//// linux: results are as wide as bit-fields of __int128
+//// 1 1 3 8 15 1 1 0
+int printf(const char *, ...);
+struct s { unsigned __int128 h : 100; __int128 f : 75; unsigned __int128 g : 64; };
+int main(int argc, char **argv) { struct s s = {0, -1, -1};
+  printf("%d %d %d %d ", (int)((argc ? -1 : s.h) >> 99), -s.f == 1, (int)((s.h - 1) >> 98), (int)sizeof(s.g + 1));
+  s.h -= 1; s.f <<= 74; printf("%d %d %d %d\n", (int)(s.h >> 96), s.f < 0, s.h * s.h == 1, s.h == s.f); }
+//// linux: complex halves are rounded late
+//// 2050 2050 0 0
+int printf(const char *, ...);
+int main(void) { volatile _Float16 x = 2048, y = 1, k = 257;
+  _Complex _Float16 a = x, b = y, s = a + b + b; _Float16 t = x + y + y;
+  _Complex _Float16 m = __builtin_complex((_Float16)255, (_Float16)3), n = __builtin_complex((_Float16)k, (_Float16)5); m = m * n - m * n;
+  printf("%g %g %g %g\n", (double)__real__ s, (double)t, (double)__real__ m, (double)__imag__ m); }
+//// linux: the type of complex halves that have not been rounded
+//// 4 4 4 2048 2050 2 1 -2050
+int printf(const char *, ...);
+typedef _Complex _Float16 c; static int size(c x) { return sizeof x; }
+__attribute__((noinline)) double sum(int n, ...) { __builtin_va_list l; __builtin_va_start(l, n); c x = __builtin_va_arg(l, c); __builtin_va_end(l); return __real__ x + __imag__ x; }
+int main(int argc, char **argv) { volatile _Float16 x = 2048, y = 1; c a = x, b = y; __auto_type s = a + b; __typeof__(a + b) t = (argc ? a + b : a) + b;
+  printf("%d %d %d %g %g %g %d %g\n", (int)sizeof(a + b), (int)sizeof s, size(a * b), (double)__real__ s, (double)__real__ t, sum(1, b + b), _Generic(a + b, c: 1, default: 0), (double)__real__(-(a + b) - b)); }
+//// linux: __int128 to __bf16 rounds once
+//// 0x1.02p+100 0x1.02p+100
+int printf(const char *, ...);
+#define W (((__int128)1 << 100) + ((__int128)1 << 92) + 1)
+static __bf16 s = W;
+int main(void) { volatile __int128 w = W; __bf16 t = w; printf("%a %a\n", (double)t, (double)s); }
+//// linux x64: a division of two floats raises nothing for other lanes
+//// 2 2 0
+#include <stdio.h>
+#include <fenv.h>
+typedef float v2 __attribute__((vector_size(8)));
+__attribute__((noinline)) v2 dv(v2 a, v2 b) { return a / b; }
+int main(void) { v2 a = {4, 8}, b = {2, 4}; feclearexcept(FE_ALL_EXCEPT); v2 c = dv(a, b); printf("%g %g %x\n", c[0], c[1], fetestexcept(FE_ALL_EXCEPT)); }
+//// linux: volatile structures and wide vectors are read
+//// 1 1
+#include <stdio.h>
+#include <signal.h>
+#include <setjmp.h>
+#include <sys/mman.h>
+typedef int v8 __attribute__((vector_size(32))); struct t { int a, b; };
+static sigjmp_buf jb; static void h(int s) { siglongjmp(jb, 1); }
+__attribute__((noinline)) void f(volatile struct t *p) { *p; }
+__attribute__((noinline)) void g(volatile v8 *p) { v8 x = *p; }
+#define R(n) if (sigsetjmp(jb, 1)) printf("1 "); else n(p), printf("0 ");
+int main(void) { void *p = mmap(0, 4096, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0); signal(SIGSEGV, h); R(f) R(g) puts(""); signal(SIGSEGV, SIG_DFL); }
+//// x64: an aligned vector covers a smaller object
+//// 53
+#include <emmintrin.h>
+int printf(const char *, ...);
+static _Alignas(16) char g[8] = "abcde";
+static inline int len(const char *s) { return __builtin_ctz(_mm_movemask_epi8(_mm_cmpeq_epi8(_mm_load_si128((const __m128i *)((__UINTPTR_TYPE__)s & -16)), _mm_setzero_si128()))); }
+__attribute__((noinline)) int h(int k) { int a = len(g); g[k] = 0; return a * 10 + len(g); }
+int main(void) { printf("%d\n", h(3)); }
+//// all: an array without elements that are large
+//// 3
+int printf(const char *, ...);
+struct entry { char name[64]; int id; };
+struct list { int n; struct entry e[0]; };
+__attribute__((noinline)) int count(struct list l) { return l.n; }
+int main(void) { struct list l = {3}; printf("%d\n", count(l)); }
+//// x64: vectors of a file and of a function with features in a conditional
+//// -2 -2
+int printf(const char *, ...);
+typedef int v8 __attribute__((vector_size(32))); typedef int v16 __attribute__((vector_size(64)));
+static v8 a, b = {1}; static v16 c, d = {1};
+__attribute__((target("avx2"))) int f(int k) { v8 r = k ? a < b : a, s = !k ? a : a < b; return r[0] + s[0]; }
+__attribute__((target("avx512f"))) int g(int k) { v16 r = k ? c < d : c, s = !k ? c : c < d; return r[0] + s[0]; }
+int main(void) { printf("%d %d\n", __builtin_cpu_supports("avx2") ? f(1) : -2, __builtin_cpu_supports("avx512f") ? g(1) : -2); }
+//// all: the value of a constant vector in memory
+//// 2
+int printf(const char *, ...);
+typedef char v64 __attribute__((vector_size(64))); typedef int v4 __attribute__((vector_size(16)));
+static const v64 k = {1};
+int main(void) {
+  __typeof__(+k) a = k; a++;
+  printf("%d\n", a[0]); }
+//// all: the value of a constant vector behind a comma
+//// 2
+int printf(const char *, ...);
+typedef char v64 __attribute__((vector_size(64))); typedef int v4 __attribute__((vector_size(16)));
+static const v64 k = {1};
+int main(void) {
+  __typeof__((0, k)) a = k; a++;
+  printf("%d\n", a[0]); }
+//// all: a literal vector is incremented
+//// 2
+int printf(const char *, ...);
+typedef char v64 __attribute__((vector_size(64))); typedef int v4 __attribute__((vector_size(16)));
+static const v64 k = {1};
+int main(void) {
+  v4 a = ++(v4){1};
+  printf("%d\n", a[0]); }
+//// all: a literal vector is incremented afterwards
+//// 2 3 1
+int printf(const char *, ...);
+typedef int v32 __attribute__((vector_size(128))); typedef int v4 __attribute__((vector_size(16)));
+static const v32 a = {1, 2, 3};
+static v32 b = a;
+int main(void) { static v32 c = a; v4 d = (v4){1}++; printf("%d %d %d\n", b[1], c[2], d[0]); }
+//// all: a half that is no number in an initializer
+//// 1
+int printf(const char *, ...);
+static __bf16 a = (_Float16)__builtin_nan("");
+int main(void) { printf("%g\n", (double)(a != a)); }
+//// linux: a half that is no number for a quad
+//// 1
+int printf(const char *, ...);
+static _Float128 a = __builtin_nanf16("");
+int main(void) { printf("%g\n", (double)(a != a)); }
+//// linux: the root of a quad in an initializer
+//// 2
+int printf(const char *, ...);
+static _Float128 a = __builtin_sqrtf128(4);
+int main(void) { printf("%g\n", (double)a); }
+//// posix: cabs in an initializer
+//// 5
+int printf(const char *, ...);
+static double a = __builtin_cabs(3 + 4i);
+int main(void) { printf("%g\n", (double)a); }
+//// linux: functions of long double and tests for overflow in initializers
+//// 2 1 3 -3 2 4 1.5 1 3 0 110100
+int printf(const char *, ...);
+static long double a[] = { __builtin_fmaxl(1, 2), __builtin_fminl(1, 2), __builtin_fdiml(5, 2), __builtin_roundl(-2.5L), __builtin_roundevenl(2.5L), __builtin_roundevenl(3.5L), __builtin_scalbnl(3, -1), __builtin_roundevenl(0.75L) };
+static long b = __builtin_lroundl(2.5L); static double c = __builtin_carg(__builtin_complex(1., 0.));
+static int d[] = { __builtin_add_overflow_p((unsigned __int128)-1, 1, (unsigned __int128)0), __builtin_sub_overflow_p(0, 1, (unsigned __int128)0), __builtin_mul_overflow_p((__int128)1 << 64, -((__int128)1 << 63), (__int128)0),
+  __builtin_mul_overflow_p((__int128)1 << 64, (__int128)1 << 63, (__int128)0), __builtin_sub_overflow_p((__int128)-5, -5, (unsigned char)0), __builtin_add_overflow_p((__int128)-200, 72, (signed char)0) };
+int main(void) { for (int i = 0; i < 8; i++) printf("%g ", (double)a[i]); printf("%ld %g ", b, c); for (int i = 0; i < 6; i++) printf("%d", d[i]); printf("\n"); }
+//// windows arm64: barriers and registers of Microsoft
+//// 31 15 63 1
+#include <intrin.h>
+int printf(const char *, ...);
+int main(int argc, char **argv) {
+  __dsb(_ARM64_BARRIER_ISH); __dmb(_ARM64_BARRIER_SY); __isb(_ARM64_BARRIER_SY);
+  if (argc > 9) __break(0xf001), __hlt(1);
+  long long was = _ReadStatusReg(ARM64_FPCR); _WriteStatusReg(ARM64_FPCR, was);
+  printf("%u %u %u %d\n", __lzcnt(argc), (unsigned)__lzcnt16(argc), (unsigned)__lzcnt64(argc), __getReg(31) % 16 == 0);
+}
+//// linux x64: the padding of a vector of long double
+//// 0|1 74726f56
+#include <cpuid.h>
+#include <stdio.h>
+#include <string.h>
+typedef long double l2 __attribute__((vector_size(32)));
+int main(void) { l2 x; memset(&x, 0xff, sizeof x); __builtin_clear_padding(&x); printf("%d\n", ((unsigned char *)&x)[15]);
+#if 1
+  printf("%x %x\n", bit_PREFETCHWT1, signature_VORTEX_ebx);
+#endif
+}
+//// linux x64: vectors of one long double or quad go through memory
+//// 7 4000000000000000
+int printf(const char *, ...);
+typedef long double l1 __attribute__((vector_size(16))); typedef _Float128 q1 __attribute__((vector_size(16)));
+l1 make(long low); long take(q1 a);
+__asm__(".text\nmake: movq %rsi, (%rdi)\nmovq $0x4001, 8(%rdi)\nmovq %rdi, %rax\nret\ntake: movq 16(%rsp), %rax\nret");
+int main(void) { printf("%d %lx\n", (int)make(7ul << 61)[0], take((q1){2})); }
+//// x64: a feature is taken for granted where it is sure to be used, and nowhere else
+//// 000000000000111 0
+#include <immintrin.h>
+int printf(const char *, ...);
+volatile int never, go; int in[16], out[16];
+struct state { __m256i sum; int n; } state, other;
+#define F(name, ...) __attribute__((noinline)) void name(float *p) { p[0] = p[1] * p[2]; __VA_ARGS__ }
+#define WIDE _mm256_storeu_si256((__m256i *)out, _mm256_add_epi32(_mm256_loadu_si256((__m256i *)in), _mm256_set1_epi32(1)));
+F(plain)
+F(pauses, _mm_pause();)
+F(orders, _mm_sfence(); _mm_lfence(); _mm_mfence();)
+F(fetches, _mm_prefetch((char *)in, _MM_HINT_T0); _mm_clflush(in);)
+F(streams, _mm_stream_si128((__m128i *)p + 1, _mm_setzero_si128()); _mm_stream_si32(out, 1);)
+F(tests, if (never) WIDE)
+F(waits, while (!go); WIDE)
+F(waits_for_atomic, while (!__atomic_load_n(out, __ATOMIC_ACQUIRE)); WIDE)
+F(waits_at_barrier, while (!out[0]) __asm__("" ::: "memory"); WIDE)
+F(may_not_end, for (;;) if (out[0]) break; WIDE)
+F(does_not_use, __m256i unused = state.sum;)
+F(copies, struct state copy = state; copy.n++; if (never) copy.sum = _mm256_add_epi32(copy.sum, copy.sum); other = copy;)
+F(keeps, __m256i sum = {0}; for (int i = 0; i < in[0]; i++) if (never) sum = _mm256_add_epi32(sum, state.sum); if (never) other.sum = sum;)
+F(uses, WIDE)
+F(uses_behind_loop, for (int i = 0; i < in[0]; i++) out[i] ^= out[i + 1]; WIDE)
+F(uses_either_way, if (never) WIDE else other.sum = _mm256_sub_epi32(state.sum, other.sum);)
+/* How the multiplication is encoded. */
+static int has_vex(void (*f)(float *)) {
+  for (const unsigned char *p = (const void *)f;; p++) {
+    int more = (p[1] & 0xf0) == 0x40;
+    if (p[0] == 0xf3 && p[1 + more] == 0x0f && p[2 + more] == 0x59) return 0;
+    more = p[0] == 0xc4;
+    if (((p[0] | 1) == 0xc5 && (p[1 + more] & 7) == 2 && p[2 + more] == 0x59) || (p[0] == 0xff && p[1] == 0x25)) return 1;
+  }
+}
+static int clears_256_bits_first(void (*f)(float *)) {
+  const unsigned char *p = (const void *)f;
+  while (p[0] != 0xc5 || !(p[1] & 4)) p++;
+  return p[2] == 0x57 || p[2] == 0xef;
+}
+int main(void) {
+  static void (*const all[])(float *) = { pauses, orders, fetches, streams, tests, waits, waits_for_atomic, waits_at_barrier, may_not_end, does_not_use, copies, keeps, uses, uses_behind_loop, uses_either_way };
+  int is_for_any_machine = !has_vex(plain) && __builtin_cpu_supports("avx2");
+  for (int i = 0; i < 15; i++) printf("%d", is_for_any_machine ? has_vex(all[i]) : i >= 12);
+  printf(" %d\n", is_for_any_machine && clears_256_bits_first(keeps));
+}
+//// x64: more instructions stay behind the test for their feature
+//// 18
+#include <x86intrin.h>
+int printf(const char *, ...);
+volatile int never; _Alignas(16) char in[64], out[32]; int sum;
+#define F(name, T, ...) __attribute__((noinline)) void name(int n, int has) { __m128i i = *(__m128i *)in; __m128 s = *(__m128 *)in; __m128bh b = (__m128bh)i; \
+  for (int k = 0; k < n; k++) { if (has) { T r = __VA_ARGS__; ((T *)out)[k & 1] = r; } sum += k; } }
+F(extracts, unsigned, __bextri_u32(n, 0x402))
+F(permutes, __m128, _mm_permute2_ps(s, s, i, 0))
+F(compares, __m128i, _mm_comlt_epu8(i, i))
+F(adds, __m128bh, _mm_add_pbh(b, b))
+F(chooses, __m128, _mm_minmax_ps(s, s, 1))
+F(saturates, __m128i, _mm_cvtts_ps_epi32(s))
+int main(void) { extracts(3, never), permutes(3, never), compares(3, never), adds(3, never), chooses(3, never), saturates(3, never); printf("%d\n", sum); }
+//// arm64: more instructions for ARM64 stay behind the test for their feature
+//// 9
+#include <arm_neon.h>
+int printf(const char *, ...);
+volatile int never; float16x8_t in, out[2]; int sum;
+#define F(name, ...) __attribute__((noinline)) void name(int n, int has) { float16x8_t h = in; for (int k = 0; k < n; k++) { if (has) out[k & 1] = __VA_ARGS__; sum += k; } }
+F(largest, vamaxq_f16(h, h))
+F(least, vaminq_f16(h, h))
+F(scaled, vscaleq_f16(h, (int16x8_t)h))
+int main(void) { largest(3, never), least(3, never), scaled(3, never); printf("%d\n", sum); }
+//// all: lanes by name with subscripts and in parentheses
+//// 0 0 0 9|1 7 3 5|5 1 6 9|1 7 6 7|2|0 -1 -1 -1|0 -1 -1 -1|0 -1 -1 -1|0 0 0 0|3 3 -1 3|2 1 2 1|3
+int printf(const char *, ...);
+typedef float f2 __attribute__((ext_vector_type(2))); typedef float f4 __attribute__((ext_vector_type(4))); typedef double d4 __attribute__((ext_vector_type(4)));
+typedef int i4 __attribute__((ext_vector_type(4))); typedef signed char c4 __attribute__((ext_vector_type(4)));
+#define P(f, x) printf(f " " f " " f " " f "|", x[0], x[1], x[2], x[3])
+int calls; f4 g = {1, 2, 3, 4}; f4 *next(void) { calls++; return &g; }
+int main(int argc, char **argv) {
+  volatile int zero = 0;
+  f4 b = {1, 2, 3, 4}; for (int i = 0; i < 3; i++) b.xyz[i] = 0; b.wz[argc - 1] = 9; P("%g", b);
+  d4 v = {1, 2, 3, 4}; v.xyz[1] = 7; v.wzyx[0]++; P("%g", v);
+  (b.xz) = (f2){5, 6}; ((b.wzyx)).x = 8; (b.wzyx).xz += 1; P("%g", b);
+  (next()->wzyx).xz = 7; next()->yzw[argc] = 6; P("%g", g); printf("%d|", calls);
+  i4 a = {zero, 1, -1, 5}, r = 1 && a; P("%d", r); r = zero || a; P("%d", r); r = (zero && argc) || a; P("%d", r); r = zero && (calls++, a); P("%d", r);
+  r = a ?: 3; P("%d", r);
+  c4 m = {0, -1, 0, -1}, c = m ? (signed char)1 : (signed char)2; P("%d", c);
+  printf("%d\n", calls);
+}
+//// posix: lanes that are not used raise nothing
+//// 0000000 0.5 4 2
+#include <fenv.h>
+#include <stdio.h>
+typedef float f2 __attribute__((vector_size(8))); typedef float f4 __attribute__((vector_size(16))); typedef int i2 __attribute__((vector_size(8)));
+typedef float f3 __attribute__((ext_vector_type(3))); typedef double d3 __attribute__((ext_vector_type(3)));
+#pragma STDC FENV_ACCESS ON
+volatile f4 big = {1, 2, 3e38f, __builtin_nansf("")};
+volatile f2 r2; volatile f3 r3; volatile d3 rd; volatile i2 ri;
+#define T(...) { feclearexcept(FE_ALL_EXCEPT); f4 all = big; f2 x = __builtin_shufflevector(all, all, 0, 1); __VA_ARGS__; printf("%d", fetestexcept(FE_ALL_EXCEPT & ~FE_INEXACT) != 0); }
+int main(void) {
+  volatile f3 b = {1, 2, 3}; volatile d3 c = {1, 2, 3};
+  T(r3 = b / b) T(rd = c / c) T(r3 = 1.0f / b) T(r2 = x + x) T(r2 = x * x) T(ri = x < x) T(ri = __builtin_convertvector(x, i2))
+  feclearexcept(FE_ALL_EXCEPT);
+  printf(" %g %g %d\n", r3[1], r2[1], ri[1]);
+}
+//// linux x64: what is always inlined and looks at the frame passes vectors on like its caller
+//// 4 32
+int printf(const char *, ...);
+typedef float f8 __attribute__((vector_size(32)));
+__attribute__((noinline, target("avx2"))) f8 twice(f8 a) { return a + a; }
+f8 (*volatile call)(f8) = twice; void *volatile kept;
+static inline __attribute__((always_inline)) f8 with_frame(f8 a) { kept = __builtin_frame_address(0); return call(a); }
+static inline __attribute__((always_inline)) f8 with_return_address(f8 a) { kept = __builtin_return_address(0); return call(a); }
+__attribute__((noinline, target("avx2"))) void run(float *to) { f8 a = {1, 2, 3, 4, 5, 6, 7, 8}; a = with_return_address(with_frame(a)); to[0] = a[0], to[1] = a[7]; }
+int main(void) { float to[2] = {4, 32}; for (int i = 0; i < 30 && __builtin_cpu_supports("avx2"); i++) run(to); printf("%g %g\n", to[0], to[1]); }
+//// x64: vectors of 512 bits that wait behind a test
+//// 141 141 141 141 141 141 27000
+#include <immintrin.h>
+int printf(const char *, ...);
+int in[64] = {1, 2}; volatile int n = 3000, never;
+long in_block(int n, int has) { long s = 0; for (int i = 0; i < n; i++) if (has) { __m512i v = _mm512_loadu_si512(in); s += _mm512_reduce_add_epi32(_mm512_add_epi32(v, v)); } else s += in[i & 63]; return s; }
+long ahead_of_loop(int n, int has) { __m512i v; long s = 0; if (has) v = _mm512_setzero_si512(); for (int i = 0; i < n; i++) if (has) v = _mm512_add_epi32(v, _mm512_loadu_si512(in)); else s += in[i & 63]; return has ? _mm512_reduce_add_epi32(v) : s; }
+int main(void) {
+  for (int i = 0; i < 3; i++) printf("%ld %ld ", in_block(n, never), ahead_of_loop(n, never));
+  printf("%ld\n", __builtin_cpu_supports("avx512f") ? in_block(n, 1) + ahead_of_loop(n, 1) : 27000);
+}
+//// windows arm64: registers are set by number
+//// 7 2.5
+#include <intrin.h>
+int printf(const char *, ...);
+int main(void) { __setReg(15, 7); unsigned long long a = __getReg(15); __setRegFp(31, 2.5); double b = __getRegFp(31); printf("%llu %g\n", a, b); }
+//// linux arm64: +nothing takes all features back
+//// 1 2
+int printf(const char *, ...);
+#pragma GCC push_options
+#pragma GCC target("arch=armv8.2-a+dotprod")
+#ifdef __ARM_FEATURE_DOTPROD
+int with = 1;
+#endif
+#pragma GCC target("+nothing+simd")
+#ifndef __ARM_FEATURE_DOTPROD
+int without = 2;
+#endif
+#pragma GCC pop_options
+int main(void) { printf("%d %d\n", with, without); }

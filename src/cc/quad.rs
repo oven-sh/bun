@@ -37,23 +37,42 @@ impl Tu {
     }
 
     pub(crate) fn known_as_quad(&mut self, e: Ex) -> Option<LongDouble> {
-        let (d, is_unsigned) = (*self.nd(e.n), self.is_unsigned(e.ty));
+        if let Some(value) = self.known_float(e.n) {
+            return Some(LongDouble::from_f64(Format::QUADRUPLE, value));
+        } else if !self.is_const(e.n) {
+            return Some(self.known_long_double(e.n)?.in_format(Format::QUADRUPLE));
+        }
+        let (is_negative, magnitude) = self.known_sign_and_magnitude(e)?;
+        let known = LongDouble::from_integer(Format::QUADRUPLE, is_negative, magnitude);
+        Some(known)
+    }
+
+    /// Of an integer.
+    pub(crate) fn known_sign_and_magnitude(&self, e: Ex) -> Option<(bool, u128)> {
+        let (d, is_unsigned) = (self.nd(e.n), self.is_unsigned(e.ty));
         let exact = match d.op {
-            FCONST => return Some(LongDouble::from_f64(Format::QUADRUPLE, self.fval(e.n))),
             CONST if e.k == E_PAIR && !self.is_const(e.aux) => return None,
             CONST if e.k == E_PAIR => (self.nd(e.aux).imm() as i128) << 64 | d.imm() as u64 as i128,
             CONST if is_unsigned && d.ty == I32 => d.imm() as u32 as i128,
             CONST if is_unsigned => d.imm() as u64 as i128,
             CONST => d.imm() as i128,
-            _ => return Some(self.known_long_double(e.n)?.in_format(Format::QUADRUPLE)),
+            _ => return None,
         };
-        let is_negative = exact < 0 && !is_unsigned;
-        let magnitude = match is_negative {
-            true => exact.unsigned_abs(),
-            false => exact as u128,
-        };
-        let known = LongDouble::from_integer(Format::QUADRUPLE, is_negative, magnitude);
-        Some(known)
+        Some(match exact < 0 && !is_unsigned {
+            true => (true, exact.unsigned_abs()),
+            false => (false, exact as u128),
+        })
+    }
+
+    /// A `float` that is no number keeps its bits in an integer.
+    pub(crate) fn known_float(&self, n: u32) -> Option<f64> {
+        match *self.nd(n) {
+            d if d.op == FCONST => Some(self.fval(n)),
+            d if (d.op, d.ty) == (BITCAST, F32) && self.is_const(d.a) => {
+                Some(f32::from_bits(self.nd(d.a).imm() as u32) as f64)
+            }
+            _ => None,
+        }
     }
 
     fn quad_from(&mut self, mut e: Ex) -> Res<u32> {

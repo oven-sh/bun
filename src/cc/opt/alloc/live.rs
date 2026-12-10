@@ -140,8 +140,15 @@ impl Allocator<'_> {
         Lists::of(blocks, &all)
     }
     /// By register.
-    fn find_segments(&self) -> Vec<Vec<Segment>> {
-        let (code, lives_on) = (&*self.code, self.find_what_lives_on());
+    fn find_segments(&mut self) -> Vec<Vec<Segment>> {
+        let lives_on = self.find_what_lives_on();
+        let code = &*self.code;
+        self.code.hands_on_wide_vectors = code.blocks.iter().zip(0..).any(|(it, b)| {
+            it.has_avx2
+                && (it.succs.iter()).any(|&to| !code.blocks[to as usize].has_avx2)
+                && (lives_on.at(b).iter()).any(|&r| code.registers[r as usize].ty > V128)
+        });
+        let code = &*self.code;
         let mut all: Vec<Vec<Segment>> = vec![Vec::new(); code.registers.len()];
         let (mut until, mut open) = (vec![0; code.registers.len()], Vec::new());
         let mut add = |r: R, start: u32, end: u32| match all[r as usize].last_mut() {

@@ -210,15 +210,7 @@ impl Loads<'_> {
     }
     /// It gets there, once it has entered the block.
     fn is_reached(&self, b: B, at: usize) -> bool {
-        let goes_on = |&v: &V| {
-            let d = self.f.at(v);
-            match d.op {
-                CALL => d.fl & PURE != 0,
-                INSN => d.x as u32 & P_STAYS == 0,
-                _ => true,
-            }
-        };
-        self.f.block(b).insts[..at].iter().all(goes_on)
+        (self.f.block(b).insts[..at].iter()).all(|&v| self.f.is_passed(v))
     }
     /// Returns the value, and what has to stand in the place of the load.
     fn look_for(&mut self, b: B, at: usize, v: V) -> Option<V> {
@@ -255,7 +247,9 @@ impl Loads<'_> {
                         return None;
                     }
                     let may_end = self.objects.may_be_variable_of_block(self.f, there.root)
-                        && !insts[end + 1..at].iter().all(|&it| self.f.is_removable(it));
+                        && !insts[end + 1..at]
+                            .iter()
+                            .all(|&it| self.f.leaves_no_trace(it));
                     self.f.keep_apart(there.root);
                     (load.a, load.fl, place) = (from, load.fl & !IS_ALIGNED, there);
                     self.f.insts[v] = load;
@@ -434,7 +428,7 @@ impl Loads<'_> {
                         .all(|(x, y)| is_same(x, y))
                 {
                     return Some(other);
-                } else if steps == 0 || (reads && !f.is_removable(other) && !o.ends_block()) {
+                } else if steps == 0 || (reads && !f.leaves_no_trace(other) && !o.ends_block()) {
                     return None;
                 }
                 steps -= 1;
@@ -484,7 +478,7 @@ impl Loads<'_> {
             .iter()
             .flat_map(|&b| &self.f.block(b).insts)
             .copied();
-        let may_write = |&v: &V| !self.f.is_removable(v) && !self.f.at(v).ends_block();
+        let may_write = |&v: &V| !self.f.leaves_no_trace(v) && !self.f.at(v).ends_block();
         let writes: Vec<V> = insts.filter(may_write).take(MOST_WRITES + 1).collect();
         let leaves = |&b: &B| {
             self.f
@@ -590,6 +584,7 @@ impl Func {
 /// Uses have been counted, and loops are in shape. A sweep has to follow.
 pub(super) fn save_loads(f: &mut Func, c: &Cfg, world: &World<'_>) -> bool {
     f.find_blocks_with_avx2(c, world.library[IF_AVX2 as usize]);
+    f.move_proofs(c);
     let mut it = Loads {
         objects: Objects::of(f, c, world),
         often: frequencies(f, c),
@@ -610,6 +605,7 @@ pub(super) fn save_loads(f: &mut Func, c: &Cfg, world: &World<'_>) -> bool {
     for &b in &c.walk {
         has_changed |= it.block(b);
     }
+    it.f.forget_what_is_proven();
     if it.replaced.is_empty() {
         return has_changed || it.has_changed;
     }

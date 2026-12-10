@@ -38,7 +38,7 @@ impl State {
     pub(super) fn reads_as_it_is(&self, text: &[u8]) -> bool {
         let (it, text) = (&self.shared, text.to_ascii_lowercase());
         let has = |word: &[u8]| bun_highway::memmem(&text, word).is_some();
-        !(it.alternate_macros || it.x64.is_intel)
+        !(it.alternate_macros || it.x64.is_intel())
             && ![&b".ifdef"[..], b".ifndef", b".ifnotdef"]
                 .into_iter()
                 .any(has)
@@ -253,7 +253,7 @@ impl Tu {
         let (first, before) = (self.asm.changes(), &self.asm.shared);
         let (manners, dealings, labels) = (before.manners(), before.dealings, before.labels);
         let was_usual = before.has_usual_syntax();
-        let had_other_syntax = before.alternate_macros || before.x64.is_intel;
+        let had_other_syntax = before.alternate_macros || before.x64.is_intel();
         let mut it = Assembler::new(self.g.options.target, Within::Function);
         it.shared = core::mem::take(&mut self.asm.shared);
         let mut result = self.feed(&mut it, text).and_then(|()| it.finish());

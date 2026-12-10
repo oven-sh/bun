@@ -174,8 +174,11 @@ __bun_cc_all_interlocked(_acq) __bun_cc_all_interlocked(_rel) __bun_cc_all_inter
         __bun_cc_sums() __bun_cc_sums(_acq) __bun_cc_sums(_rel) __bun_cc_sums(_nf)
             __bun_cc_of_thread(x18byte, unsigned char) __bun_cc_of_thread(x18word, unsigned short) __bun_cc_of_thread(x18dword, unsigned long) __bun_cc_of_thread(x18qword, unsigned long long) __forceinline unsigned long long __getReg(int __r)
 {
-    return __r == 18 ? (unsigned long long)__bun_cc_thread_information() : (__builtin_trap(), 0);
+    unsigned long long __v;
+    __asm__ volatile(".if %c1 == 31\nmov %0, sp\n.else\nmov %0, x%c1\n.endif" : "=r"(__v) : "in"(__r));
+    return __v;
 }
+__forceinline void __setReg(int __r, unsigned long long __v) { __asm__ volatile(".if %c1 == 31\nmov sp, %0\n.else\nmov x%c1, %0\n.endif" ::"r"(__v), "in"(__r)); }
 #define __bun_cc_ordered(n)                                                                                                               \
     __forceinline unsigned __int##n __ldar##n(unsigned __int##n volatile* __p) { return __atomic_load_n(__p, __ATOMIC_ACQUIRE); }         \
     __forceinline unsigned __int##n __load_acquire##n(unsigned __int##n volatile* __p) { return __atomic_load_n(__p, __ATOMIC_ACQUIRE); } \
@@ -192,13 +195,19 @@ __bun_cc_ordered(8) __bun_cc_ordered(16) __bun_cc_ordered(32) __bun_cc_ordered(6
     _ARM64_BARRIER_OSH = 0x3,
     _ARM64_BARRIER_OSHST = 0x2,
     _ARM64_BARRIER_OSHLD = 0x1 } _ARM64INTR_BARRIER_TYPE;
-__forceinline void __dmb(unsigned __type) { __sync_synchronize(); }
-__forceinline void __dsb(unsigned __type) { __sync_synchronize(); }
-__forceinline void __isb(unsigned __type) { __asm__ volatile("isb"); }
+__forceinline void __dmb(unsigned __type) { __builtin_arm_dmb(__type); }
+__forceinline void __dsb(unsigned __type) { __builtin_arm_dsb(__type); }
+__forceinline void __isb(unsigned __type) { __builtin_arm_isb(__type); }
 __forceinline void __yield(void) { __asm__ volatile("yield"); }
 __forceinline void __prefetch(const void* __p) { __builtin_prefetch(__p); }
 __forceinline void __prefetch2(const void* __p, unsigned char __how) { __builtin_prefetch(__p); }
-__forceinline void __break(int __code) { __builtin_trap(); }
+__forceinline void __break(int __code) { __asm__ volatile("brk #%c0" ::"in"(__code)); }
+__forceinline unsigned __hlt(unsigned __code, ...)
+{
+    register unsigned __v __asm__("x0");
+    __asm__ volatile("hlt #%c1" : "=r"(__v) : "in"(__code + 0 * __builtin_va_arg_pack_len()) : "memory");
+    return __v;
+}
 __forceinline unsigned _CountLeadingZeros(unsigned long __v) { return __v ? __builtin_clz(__v) : 32; }
 __forceinline unsigned _CountLeadingZeros64(unsigned long long __v) { return __v ? __builtin_clzll(__v) : 64; }
 __forceinline unsigned _CountLeadingOnes(unsigned long __v) { return _CountLeadingZeros(~__v); }
@@ -209,6 +218,16 @@ __forceinline double _CopyDoubleFromInt64(long long __v) { return __builtin_bit_
 __forceinline float _CopyFloatFromInt32(int __v) { return __builtin_bit_cast(float, __v); }
 __forceinline int _CopyInt32FromFloat(float __v) { return __builtin_bit_cast(int, __v); }
 __forceinline long long _CopyInt64FromDouble(double __v) { return __builtin_bit_cast(long long, __v); }
+__forceinline unsigned short __lzcnt16(unsigned short __v) { return _CountLeadingZeros(__v) - 16; }
+__forceinline unsigned __lzcnt(unsigned __v) { return _CountLeadingZeros(__v); }
+__forceinline unsigned long long __lzcnt64(unsigned long long __v) { return _CountLeadingZeros64(__v); }
+__forceinline double __getRegFp(int __r)
+{
+    double __v;
+    __asm__ volatile("fmov %d0, d%c1" : "=w"(__v) : "in"(__r));
+    return __v;
+}
+__forceinline void __setRegFp(int __r, double __v) { __asm__ volatile("fmov d%c1, %d0" ::"w"(__v), "in"(__r)); }
 #define __bun_cc_parts_of_register(r) "in"(2 | (r) >> 14 & 1), "in"((r) >> 11 & 7), "in"((r) >> 7 & 15), "in"((r) >> 3 & 15), "in"((r) & 7)
 __forceinline long long _ReadStatusReg(int __r)
 {

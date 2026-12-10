@@ -39,6 +39,10 @@ pub(super) fn keep_in_memory_what_is_needed_twice(f: &mut Func, c: &Cfg) {
             }
         }
     }
+    keep_in_memory(f, c, &stays);
+}
+
+pub(super) fn keep_in_memory(f: &mut Func, c: &Cfg, stays: &[bool]) {
     let slot = |(var, &stays): (usize, &bool)| {
         stays.then(|| {
             let size = MT_SIZE[f.vars[var] as usize] as u32;
@@ -55,6 +59,9 @@ pub(super) fn keep_in_memory_what_is_needed_twice(f: &mut Func, c: &Cfg) {
                 let ty = f.vars[d.a as usize];
                 f.insts[v] = match d.op {
                     GET => Inst::new(LOAD, ty, ty, address, 0, 0).with(STAYS | VOLATILE),
+                    _ if ty > V128 && d.b == f.zero(ty) => {
+                        Inst::new(ZERO, VOID, 0, address, 0, MT_SIZE[ty as usize] as u32)
+                    }
                     _ => Inst::new(STORE, VOID, ty, address, d.b, 0).with(VOLATILE),
                 };
             }

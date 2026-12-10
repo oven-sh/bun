@@ -39,6 +39,7 @@ mod neighbours;
 mod order;
 mod place;
 mod program;
+mod proofs;
 mod rename;
 mod repair;
 mod scalars;
@@ -379,6 +380,7 @@ fn prepare(input: &Input, world: &World<'_>) -> Option<(Func, Cfg, AsWritten)> {
     if f.flags & FN_TWICE != 0 {
         rename::keep_in_memory_what_is_needed_twice(f, &c);
     }
+    f.keep_in_memory_what_may_not_fit(&c);
     pass!(f, world, "built", ());
     pass!(f, world, "rename", rename::rename(f, &c));
     let written = match world.link.runs_here() {
@@ -396,6 +398,8 @@ fn prepare(input: &Input, world: &World<'_>) -> Option<(Func, Cfg, AsWritten)> {
         c = Cfg::of(f);
     }
     pass!(f, world, "describe", f.describe_calls(&c, world));
+    f.move_proofs(&c);
+    f.forget_what_is_proven();
     let c = simplify(f, c, world, Phase::Early);
     let c = save_calls(f, c, world, Phase::Early);
     let c = split_slots(f, c, world, Phase::Early);
@@ -565,6 +569,9 @@ struct Tools {
 fn finish(mut f: Func, world: &World<'_>, tools: &mut Tools) -> Option<Output> {
     let (f, Tools { encoder, patterns }) = (&mut f, tools);
     let mut c = Cfg::of(f);
+    if !world.link.runs_here() {
+        f.take_over_what_is_proven_on_entry(&c);
+    }
     if pass!(f, world, "unknown", f.say_what_is_unknown(false)) {
         c = simplify(f, c, world, Phase::Straightens);
         c = split_slots(f, c, world, Phase::Straightens);
@@ -674,6 +681,7 @@ fn finish(mut f: Func, world: &World<'_>, tools: &mut Tools) -> Option<Output> {
     pass!(f, world, "lower", lower::lower(f, &c, world));
     let c = settle(f, c, world, true);
     lower::forget_assumptions(f, &c);
+    let c = f.drop_proofs(c);
     entries::find_ways_past_heads(f, &c);
     let c = c.renewed(f);
     f.find_blocks_with_avx2(&c, world.library[library::IF_AVX2 as usize]);

@@ -44,7 +44,7 @@ impl Repair {
         let mut it = Localizer {
             c: &c,
             former,
-            has_avx2_in_places: c.order.iter().any(|&b| f.block(b).has_avx2),
+            has_avx2_in_places: f.has_proofs || c.order.iter().any(|&b| f.block(b).has_avx2),
             places: self.places_of_blocks(f, &c),
             var_of: self.var_of,
             origins: vec![None; count],

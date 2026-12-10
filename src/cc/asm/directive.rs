@@ -1,6 +1,7 @@
 use super::expr::{Operator, Part, Value, parse_number};
 use super::macros::Block;
 use super::text::Text;
+use super::x64::Syntax;
 use super::*;
 use crate::decl::usual_name_on_macos;
 use crate::object::Version;
@@ -687,8 +688,11 @@ impl Assembler {
             }
 
             b".intel_syntax" | b".att_syntax" if is_x64 => {
-                self.shared.x64.is_intel = name == b".intel_syntax";
-                self.shared.x64.needs_no_prefix = t.word() == b"noprefix";
+                self.shared.x64.syntax = match (name == b".intel_syntax", t.word()) {
+                    (true, _) => Syntax::Intel,
+                    (false, b"noprefix") => Syntax::AttWithoutPrefixes,
+                    (false, _) => Syntax::Att,
+                };
             }
             b".unreq" if !is_x64 => self.name_arm64_register(&t.word().to_ascii_lowercase(), None),
             b".reloc" if bun_highway::memmem(t.0, b"_NONE").is_some() => {

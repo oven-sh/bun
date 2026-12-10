@@ -22,6 +22,7 @@ pub(crate) const F16C: Features = 64;
 pub(crate) const AVX512FP16: Features = 128;
 pub(crate) const FMA: Features = 256;
 pub(crate) const SSE4_1: Features = 512;
+pub(crate) const WITH_AVX512F: Features = AVX512F | AVX2 | AVX | F16C | FMA;
 pub(crate) const BMI: Features = bit_of(OF_X64, "bmi");
 pub(crate) const BMI2: Features = bit_of(OF_X64, "bmi2");
 pub(crate) const LZCNT: Features = bit_of(OF_X64, "lzcnt");
@@ -47,6 +48,7 @@ pub(crate) const FRAME_POINTER: Features = 1 << 118;
 pub(crate) const NO_RED_ZONE: Features = 1 << 117;
 const OF_PROCESSOR: Features = NO_RED_ZONE - 1;
 const _: () = assert!(1 << OF_X64.len() <= NO_RED_ZONE && 1 << OF_ARM64.len() <= NO_RED_ZONE);
+const _: () = assert!(bit_of(OF_X64, "xop") >> 64 == 0);
 pub(crate) const DOTPROD: Features = bit_of(OF_ARM64, "dotprod");
 pub(crate) const LSE: Features = bit_of(OF_ARM64, "lse");
 
@@ -72,23 +74,29 @@ const OF_X64: &[&str] = &[
     "avx512dq avx512f",
     "avx512vl avx512f",
     "f16c avx",
-    "avx512fp16 avx512bw",
+    "avx512fp16 avx512bw avx512dq avx512vl",
     "fma avx",
     "sse4.1 ssse3",
     "abm lzcnt popcnt",
     "adx",
     "aes",
+    "avx10.2 avx10.1",
     "avx512bf16 avx512bw",
     "avx512bitalg avx512bw",
     "avx512cd avx512f",
+    "avx512er avx512f",
     "avx512ifma avx512f",
+    "avx512pf avx512f",
     "avx512vbmi avx512bw",
     "avx512vbmi2 avx512bw",
     "avx512vnni avx512f",
     "avx512vp2intersect avx512f",
     "avx512vpopcntdq avx512f",
     "avxifma avx2",
+    "avxneconvert avx2",
     "avxvnni avx2",
+    "avxvnniint16 avx2",
+    "avxvnniint8 avx2",
     "bmi",
     "bmi2",
     "clflushopt",
@@ -110,6 +118,9 @@ const OF_X64: &[&str] = &[
     "rtm",
     "sahf",
     "sha",
+    "sha512 avx2",
+    "sm3 avx",
+    "sm4 avx2",
     "sse3",
     "sse4.2 sse4.1 crc32 popcnt",
     "sse4a sse3",
@@ -128,6 +139,7 @@ const PROCESSORS_OF_X64: &[&str] = &[
     "cmpxchg16b cx16",
     "lahf_lm sahf",
     "osxsave xsave",
+    "avx10.1 avx512bf16 avx512bitalg avx512cd avx512fp16 avx512ifma avx512vbmi avx512vbmi2 avx512vnni avx512vpopcntdq",
     "core2 ssse3 cx16 sahf",
     "x86-64-v2 sse4.2 cx16 sahf",
     "x86-64-v3 x86-64-v2 avx2 bmi bmi2 f16c fma lzcnt movbe",
@@ -166,24 +178,24 @@ const PROCESSORS_OF_X64: &[&str] = &[
     "goldmont silvermont aes clflushopt fsgsbase rdseed sha xsavec xsaveopt xsaves",
     "goldmont-plus goldmont rdpid",
     "tremont goldmont-plus clwb gfni",
-    "knl broadwell avx512cd",
+    "knl broadwell avx512cd avx512er avx512pf",
     "knm knl avx512vpopcntdq",
     "cooperlake cascadelake avx512bf16",
     "rocketlake icelake-client",
     "raptorlake alderlake",
     "meteorlake alderlake",
     "gracemont alderlake",
-    "arrowlake alderlake avxifma",
-    "arrowlake-s arrowlake",
-    "lunarlake arrowlake",
-    "pantherlake arrowlake",
+    "arrowlake alderlake avxifma avxneconvert avxvnniint8",
+    "arrowlake-s arrowlake avxvnniint16 sha512 sm3 sm4",
+    "lunarlake arrowlake-s",
+    "pantherlake arrowlake-s",
     "sierraforest arrowlake",
     "grandridge arrowlake",
-    "clearwaterforest arrowlake",
+    "clearwaterforest arrowlake-s",
     "emeraldrapids sapphirerapids",
     "graniterapids sapphirerapids",
     "graniterapids-d sapphirerapids",
-    "diamondrapids sapphirerapids avxifma",
+    "diamondrapids sapphirerapids arrowlake-s avx10.2",
     "amdfam10 abm cx16 prfchw sahf sse4a",
     "barcelona amdfam10",
     "btver1 amdfam10 ssse3 xsave",
@@ -201,8 +213,10 @@ const OF_ARM64: &[&str] = &[
     "bf16 BF16 BF16_SCALAR_ARITHMETIC BF16_VECTOR_ARITHMETIC",
     "crypto aes sha2 CRYPTO",
     "dotprod DOTPROD",
+    "faminmax FAMINMAX",
     "fcma COMPLEX",
     "fp16fml fp16 FP16_FML",
+    "fp8",
     "frintts FRINT",
     "i8mm MATMUL_INT8",
     "jscvt JCVT",
@@ -276,6 +290,131 @@ const PROCESSORS_OF_ARM64: &[&str] = &[
     "apple-a18 apple-m2",
 ];
 
+/// A feature, and how the names of its instructions begin, without the `v` of VEX. A dot ends the name. The first that fits counts.
+const INSTRUCTIONS_OF_X64: &[&str] = &[
+    "f16c cvtph2ps. cvtps2ph.",
+    "avxneconvert bcstne cvtnee cvtneo",
+    "avx512bf16 cvtne2ps2bf16 cvtneps2bf16 dpbf16ps",
+    "avx512vbmi permb permi2b permt2b pmultishiftqb",
+    "avx512vbmi2 pcompressb pcompressw pexpandb pexpandw pshld pshrd",
+    "avx512bitalg popcntb popcntw pshufbitqmb",
+    "avx512vpopcntdq popcntd popcntq",
+    "avx512vnni pdpbusd pdpwssd",
+    "avxvnniint8 pdpb",
+    "avxvnniint16 pdpw",
+    "avx512ifma pmadd52",
+    "avx512vp2intersect p2intersect",
+    "avx512er exp2 rcp28 rsqrt28",
+    "fma fmadd1 fmadd2 fmsub1 fmsub2 fnmadd1 fnmadd2 fnmsub1 fnmsub2 fmaddsub1 fmaddsub2 fmsubadd1 fmsubadd2",
+    "fma4 fmadd fmsub fnmadd fnmsub",
+    "aes aes",
+    "pclmul pclmul",
+    "gfni gf2p8",
+    "sha512 sha512",
+    "sha sha",
+    "sm3 sm3",
+    "sm4 sm4",
+    "avx2 psllv psrlv psrav pblendd pbroadcast pmaskmov pgather gather perm2i permd permq permps permpd inserti extracti broadcasti",
+    "sse4.1 ptest",
+    "xop permil2",
+    "avx perm",
+    "bmi andn. bextr blsi. blsmsk blsr",
+    "bmi2 bzhi mulx pdep pext. rorx sarx shlx shrx",
+    "tbm blc blsfill blsic t1mskc tzmsk",
+    "adx adcx adox",
+    "movbe movbe",
+    "sse4a extrq insertq movntss movntsd",
+];
+const INSTRUCTIONS_OF_ARM64: &[&str] = &[
+    "dotprod sdot udot",
+    "i8mm usdot sudot smmla ummla usmmla",
+    "bf16 bfdot bfmmla bfmlal bfcvt",
+    "aes aes",
+    "sha2 sha1 sha256",
+    "sha3 sha512 eor3 bcax rax1 xar",
+    "sm4 sm3 sm4",
+    "rdm sqrdmlah sqrdmlsh",
+    "fcma fcmla fcadd",
+    "jscvt fjcvtzs",
+    "frintts frint32 frint64",
+    "fp16fml fmlal fmlsl",
+    "faminmax famax famin",
+    "fp8 fscale",
+];
+
+/// With vectors of up to 16 bytes, and with wider ones. `avx512f` stands for all that `x86-64-v4` has beyond `x86-64-v3`.
+pub(crate) fn needed_for_instructions(text: &[u8], takes_number: bool, arch: Arch) -> [u64; 2] {
+    const IN_NAMES_OF_AVX10_2: &str =
+        "bf16 bf8 hf8 ibs iubs dqs qqs sis minmax comx dpphps 2ps2phx";
+    let (mut narrow, mut wide) = (0, (arch == Arch::X64) as Features * AVX);
+    let own = |name: &[u8]| {
+        let is_own = |line: &&str| words(line.as_bytes()).next() == Some(name);
+        (tables(arch)[0].iter().position(is_own)).map_or(0, |it| 1 << it)
+    };
+    let has = |text: &[u8], part: &[u8]| bun_highway::memmem(text, part).is_some();
+    for line in text.chunk_by(|_, &b| !matches!(b, b';' | b'|' | b'\n')) {
+        let asks_for_vex = has(line, b"{vex}");
+        let name = words(line).nth(asks_for_vex as usize).unwrap_or_default();
+        let has_vex = arch == Arch::X64 && name.starts_with(b"v");
+        let key = [&name[has_vex as usize..], b"."].concat();
+        let fits = |line: &&&str| words(line.as_bytes()).skip(1).any(|it| key.starts_with(it));
+        let table = match arch {
+            Arch::X64 => INSTRUCTIONS_OF_X64,
+            Arch::Arm64 => INSTRUCTIONS_OF_ARM64,
+        };
+        let listed = (table.iter().find(fits)).and_then(|it| words(it.as_bytes()).next());
+        let takes_number = takes_number || has(line, b"$");
+        let listed: &[u8] = match (listed.unwrap_or_default(), asks_for_vex) {
+            (b"bmi", _) if takes_number => b"tbm",
+            (b"avx512vnni", true) => b"avxvnni",
+            (b"avx512ifma", true) => b"avxifma",
+            (b"avx512bf16", true) => b"avxneconvert",
+            (it, _) => it,
+        };
+        if arch == Arch::Arm64 {
+            let converts = matches!(name, b"fcvt" | b"fcvtl" | b"fcvtl2" | b"fcvtn" | b"fcvtn2");
+            let has_halves = [&b".4h"[..], b".8h", b"%h"].iter().any(|it| has(line, it));
+            let computes = name.starts_with(b"f") || name.ends_with(b"cvtf");
+            narrow |= own(listed)
+                | ((computes && has_halves && !converts) as Features * FP16)
+                | (has(line, b".1q") as Features * own(b"aes"));
+            continue;
+        }
+        let [with_vex, with_xop, with_evex] = match has_vex {
+            true => crate::asm::encodings_of(name),
+            false => [false; 3],
+        };
+        let has_halves = has_vex
+            && listed != b"f16c"
+            && listed != b"avxneconvert"
+            && ([&b"ph."[..], b"sh.", b"phx.", b"ph2", b"sh2", b"2sh"].iter())
+                .any(|it| has(&key, it));
+        let is_of_avx10_2 = has_vex
+            && !matches!(listed, b"avx512bf16" | b"avxneconvert")
+            && words(IN_NAMES_OF_AVX10_2.as_bytes()).any(|it| has(name, it));
+        let needed = match () {
+            () if with_xop => own(b"xop"),
+            () if is_of_avx10_2 => own(b"avx10.2"),
+            () if has_halves => AVX512FP16,
+            () => own(listed),
+        };
+        let has_evex = name.starts_with(b"k")
+            || has(line, b"%%k")
+            || has(line, b" %r")
+            || (matches!(name, b"vpermq" | b"vpermpd") && !takes_number)
+            || (with_evex && !with_vex);
+        narrow |= needed | (has_vex as Features * AVX) | (has_evex as Features * WITH_AVX512F);
+        wide |= match listed {
+            b"aes" => own(b"vaes"),
+            b"pclmul" => own(b"vpclmulqdq"),
+            b"" if matches!(name, b"vmpsadbw" | b"vmovntdqa") => AVX2,
+            b"" if key.starts_with(b"p") && !with_xop => AVX2,
+            _ => 0,
+        };
+    }
+    [narrow as u64, (narrow | wide) as u64]
+}
+
 fn words(text: &[u8]) -> impl Iterator<Item = &[u8]> {
     let is_in_word = |c: &u8| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'-' | b'_');
     (text.chunk_by(move |a, b| is_in_word(a) == is_in_word(b))).filter(move |it| is_in_word(&it[0]))
@@ -324,12 +463,14 @@ fn changed_by(list: &[u8], mut features: Features, arch: Arch, is_in_text: bool)
             b"short-enums" => features |= SHORT_ENUMS,
             b"no-short-enums" => features &= !SHORT_ENUMS,
             b"arch" | b"cpu" if is_in_text => features &= !OF_PROCESSOR,
+            b"nothing" => features &= !OF_PROCESSOR,
             _ => {}
         }
         let Some(name) = without else {
             features |= named(word, arch);
             continue;
         };
+        let name = if name == b"sse4" { b"sse4.1" } else { name };
         let is_own = |line: &&str| words(line.as_bytes()).next() == Some(name);
         let own = tables(arch)[0].iter().position(is_own);
         for (i, line) in tables(arch)[0].iter().enumerate() {
@@ -382,7 +523,8 @@ pub(crate) fn of_this_machine() -> Features {
     } }
     #[cfg(target_arch = "x86_64")]
     let all = detected!(is_x86_feature_detected:
-        "adx", "aes", "avx", "avx2", "avx512bf16", "avx512bitalg", "avx512bw", "avx512cd", "avx512dq", "avx512f", "avx512fp16", "avx512ifma",
+        "adx", "aes", "avx", "avx2", "avx512bf16", "avx512bitalg", "avx512bw", "avx512cd", "avx512dq", "avx512er", "avx512f", "avx512fp16",
+        "avx512ifma", "avx512pf", "avxneconvert", "avxvnniint16", "avxvnniint8", "sha512", "sm3", "sm4",
         "avx512vbmi", "avx512vbmi2", "avx512vl", "avx512vnni", "avx512vp2intersect", "avx512vpopcntdq", "avxifma", "avxvnni", "bmi1" "bmi", "bmi2",
         "f16c", "fma", "gfni", "lzcnt", "movbe", "pclmulqdq" "pclmul", "rdrand" "rdrnd", "rdseed", "rtm", "sha", "sse4a", "tbm", "vaes",
         "vpclmulqdq", "xsave", "xsavec", "xsaveopt", "xsaves");
@@ -493,12 +635,25 @@ pub fn this_machine_has_avx2() -> bool {
 
 impl Options {
     /// What follows `-m`.
-    pub(crate) fn take_flag_for_machine(&mut self, flag: &[u8]) {
+    fn take_flag_for_machine(&mut self, flag: &[u8]) {
         if !matches!(flag, b"arch=native" | b"cpu=native") {
             let features = changed_by(flag, self.features, self.target.arch, false);
             self.features = features & !LEAVES_VECTORS_ALONE;
         } else if self.target == Target::HOST {
             self.features |= of_this_machine();
+        }
+    }
+
+    /// The last processor that is named counts, and what is said about single features goes on from there.
+    pub(crate) fn take_flags_for_machine(&mut self, flags: &[Vec<u8>]) {
+        let last = |start: &[u8]| flags.iter().rfind(|it| it.starts_with(start));
+        let processor = last(b"arch=").or_else(|| last(b"cpu="));
+        let names_one = |it: &&Vec<u8>| it.starts_with(b"arch=") || it.starts_with(b"cpu=");
+        for flag in processor
+            .into_iter()
+            .chain(flags.iter().filter(|it| !names_one(it)))
+        {
+            self.take_flag_for_machine(flag);
         }
     }
 
@@ -628,8 +783,17 @@ impl Tu {
         Ok(rvx(n, T_INT))
     }
 
+    pub(crate) fn features_noted_for(&self, sym: u32) -> Option<Features> {
+        self.features.of_functions.get(&sym).copied()
+    }
+
     pub(crate) fn features_for(&self, sym: u32) -> Features {
-        let known = self.features.of_functions.get(&sym).copied();
+        (self.features_noted_for(sym)).unwrap_or(self.g.options.features)
+    }
+
+    /// In whichever unit it lies.
+    pub(crate) fn features_of(&self, b: &crate::stmt::Body) -> Features {
+        let known = self.unit(b.tu).features_noted_for(b.sym);
         known.unwrap_or(self.g.options.features)
     }
 

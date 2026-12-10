@@ -54,6 +54,9 @@ impl Func {
             _ => false,
         }
     }
+    pub(super) fn leaves_no_trace(&self, v: V) -> bool {
+        self.is_removable(v) || self.at(v).op == PROOF
+    }
     /// The hash of the conditions that hold in the block, from that at the end of the one that dominates it.
     fn context_of(&self, b: B, above: u32) -> u32 {
         let [p] = self.block(b).preds[..] else {
@@ -223,7 +226,7 @@ impl Func {
         let d = self.at(*end);
         (d.op, d.x) == (STOP, NEVER_RUNS)
             && rest.iter().all(|&v| {
-                self.is_removable(v) || (self.at(v).op == STORE && self.at(v).fl & VOLATILE == 0)
+                self.leaves_no_trace(v) || (self.at(v).op == STORE && self.at(v).fl & VOLATILE == 0)
             })
     }
 }

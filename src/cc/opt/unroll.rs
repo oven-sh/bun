@@ -292,7 +292,7 @@ impl Unroller<'_> {
                 let v = self.f.block(b).insts[i];
                 let d = *self.f.at(v);
                 cost += match d.op {
-                    PART | ASSUME | JMP | STOP | ASM => 0,
+                    PART | PROOF | ASSUME | JMP | STOP | ASM => 0,
                     LOAD | STORE
                         if frees_slots && self.becomes(d.a, MOST_LEVELS) != Becomes::Other =>
                     {

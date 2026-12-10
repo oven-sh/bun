@@ -1,7 +1,7 @@
 //! What the letters in `generic.txt` mean.
 //!
 //! The text is an expression, in which `a`, `b` and so on stand for the arguments. `T` is the type of the first one, and `U` has unsigned integers of the same size instead.
-//! Arguments: `v` a value, `c` converted to `T`, `u` not evaluated, `t` a type, `p` a pointer to `T`, and a dot for any number that do not matter.
+//! Arguments: `v` a value, `c` converted to `T`, `u` not evaluated, `p` a pointer to `T`, and a dot for any number that do not matter.
 //! A name lacks `__builtin_` unless it begins with underscores. `@` is the word, with backticks for blanks, and `$` the suffix of the functions of <math.h> for `T`.
 //!
 //! Marks: `B`, `H`, `W`, `X` and `O` a scalar of 8 to 128 bits, `Q` `__int128`, `F` floating point, `J` `__bf16`, `K` `__float128`, `U` unsigned, `P` a pointer, `V` a vector, `I` of integers,
@@ -45,7 +45,6 @@ impl Tu {
         let first = any.map_or(b'v', |it| it.signature[0]);
         while self.tok.k() != RP {
             let e = match first {
-                b't' if args.is_empty() => rvx(0, self.type_name()?),
                 b'u' => {
                     let mark = self.mark();
                     let e = self.assignment()?;

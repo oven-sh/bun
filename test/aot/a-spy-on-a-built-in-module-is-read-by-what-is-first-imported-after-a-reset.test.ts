@@ -14,7 +14,11 @@ for (const [how, store] of [
     ["imports", `import { existsSync } from "node:fs";\nexport const read = () => existsSync("./nothing");\n`],
     ["re-exports", `export { read } from "./names.ts";\n`],
   ]) {
-    for (const others of ["no other test file", "a test file that imports it too", "a test file that mocks the module"]) {
+    for (const others of [
+      "no other test file",
+      "a test file that imports it too",
+      "a test file that mocks the module",
+    ]) {
       test(`${how} and a module that ${name} the name, beside ${others}`, async () => {
         using dir = tempDir("aot-spy-then-reset", {
           "package.json": "{}\n",
@@ -44,7 +48,9 @@ test("b", () => console.log("HEARD", read()));
           run([bunExe(), ...args], String(dir), bunEnv),
           run([bunExe(), ...args, "--aot"], String(dir), bunEnv),
         ]);
-        const last = { "no other test file": [], "a test file that imports it too": ["HEARD false"] }[others] ?? ["HEARD mock"];
+        const last = { "no other test file": [], "a test file that imports it too": ["HEARD false"] }[others] ?? [
+          "HEARD mock",
+        ];
         expect(heardIn(plain.stdout)).toEqual(["HEARD spy false", "HEARD false", ...last]);
         expect(heardIn(compiled.stdout)).toEqual(["HEARD spy false", "HEARD false", ...last]);
         expect(compiled.exitCode).toBe(0);

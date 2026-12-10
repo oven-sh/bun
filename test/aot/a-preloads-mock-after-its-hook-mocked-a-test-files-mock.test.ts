@@ -11,7 +11,10 @@ const loads = {
   "require()": ["", `const { atLoad, now } = require("./service.ts"); `],
 } as const;
 
-const calls = { mocks: `vi.mock("./api.ts", () => ({ word: () => "test file" }));\n`, unmocks: `vi.unmock("./api.ts");\n` };
+const calls = {
+  mocks: `vi.mock("./api.ts", () => ({ word: () => "test file" }));\n`,
+  unmocks: `vi.unmock("./api.ts");\n`,
+};
 
 for (const hook of ["beforeEach", "beforeAll"]) {
   for (const [load, [above, inside]] of Object.entries(loads)) {

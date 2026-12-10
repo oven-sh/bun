@@ -4684,7 +4684,7 @@
         },
         {
           "name": "explain",
-          "description": "With --aot: list the code that compiled to a slow path and how to fix it, worst first. Other reports: json, guards, guards-json, trim, allocations",
+          "description": "With --aot: list the code that compiled to a slow path and how to fix it, worst first. Other reports: json, guards, guards-json, trim, allocations, sharing",
           "hasValue": true,
           "valueType": "val",
           "required": false,

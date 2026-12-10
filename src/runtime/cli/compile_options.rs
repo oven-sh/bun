@@ -33,7 +33,7 @@ pub(crate) const COMPILE_AOT_KEYS: &[&str] = &[
     "aotTesting",
 ];
 const EXPLAIN_ALLOWED: &str =
-    "one of text, json, guards, guards-json, trim, allocations, forms, statistics";
+    "one of text, json, guards, guards-json, trim, allocations, sharing, forms, statistics";
 const LOCALES_ALLOWED: &str = "a list of locale tags, like en,de-AT";
 const HARDENING_ALLOWED: &str = "a list of these names: proof-checks, ignore-told-ranges";
 
@@ -70,6 +70,7 @@ const EXPLAIN_NAMES: &[(&[u8], ExplainSet)] = &[
     (b"guards-json", ExplainSet::CHECKS_JSON),
     (b"trim", ExplainSet::RUNTIME_USE),
     (b"allocations", ExplainSet::ALLOCATIONS),
+    (b"sharing", ExplainSet::SHARING),
     (b"forms", ExplainSet::FORMS),
     (b"statistics", ExplainSet::STATISTICS),
 ];

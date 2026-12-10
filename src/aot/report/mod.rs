@@ -19,6 +19,7 @@ mod names;
 mod outline;
 mod positions;
 mod runtime_use;
+mod sharing;
 mod source_texts;
 mod statistics;
 mod summary;
@@ -59,13 +60,14 @@ pub struct ReportInput<'a> {
 #[optimize(size)]
 pub fn collect_entries(input: &ReportInput<'_>, kinds: ExplainSet) -> Vec<ReportEntry> {
     let mut entries = Vec::new();
-    let collectors: [(ExplainSet, fn(&ReportInput<'_>, &mut Vec<ReportEntry>)); 8] = [
+    let collectors: [(ExplainSet, fn(&ReportInput<'_>, &mut Vec<ReportEntry>)); 9] = [
         (ExplainSet::TEXT, causes::collect_text),
         (ExplainSet::JSON, causes::collect_json),
         (ExplainSet::CHECKS, guards::collect_text),
         (ExplainSet::CHECKS_JSON, guards::collect_json),
         (ExplainSet::RUNTIME_USE, runtime_use::collect),
         (ExplainSet::ALLOCATIONS, allocations::collect),
+        (ExplainSet::SHARING, sharing::collect),
         (ExplainSet::FORMS, code_forms::collect),
         (ExplainSet::STATISTICS, statistics::collect),
     ];
@@ -93,6 +95,9 @@ pub(crate) fn engine_reports_for(explain: ExplainSet) -> ReportSet {
     }
     if explain.contains(ExplainSet::ALLOCATIONS) {
         reports |= ReportSet::ALLOCATIONS;
+    }
+    if explain.contains(ExplainSet::SHARING) {
+        reports |= ReportSet::SHARING;
     }
     reports
 }
@@ -156,6 +161,7 @@ mod tests {
                 ExplainSet::CHECKS_JSON,
                 ExplainSet::RUNTIME_USE,
                 ExplainSet::ALLOCATIONS,
+                ExplainSet::SHARING,
                 ExplainSet::FORMS,
                 ExplainSet::STATISTICS,
             ]

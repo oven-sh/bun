@@ -637,10 +637,10 @@ describe("destroy()", () => {
 
     const link = join(String(dir), argv0);
     if (kind === "shell pipe") symlinkSync(exe, link);
-    // The shell waits for cat, and cat waits for the parent to close its end.
+    // The shell waits for dd, and dd waits for the parent to close its end. BusyBox's cat blocks the reader of the pipe while it waits.
     const cmd =
       kind === "shell pipe"
-        ? ["sh", "-c", `cat | { "$0" -e "$1"; echo "EXIT $?"; }`, link, script]
+        ? ["sh", "-c", `dd bs=4096 2>/dev/null | { "$0" -e "$1"; echo "EXIT $?"; }`, link, script]
         : [exe, "-e", script];
     await using proc = Bun.spawn({
       cmd,

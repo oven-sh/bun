@@ -765,6 +765,31 @@ impl Printer<'_, '_, '_, '_, '_> {
         Some((constant, prints_right))
     }
 
+    /// `true ? a : b` and `true && a` are printed as `a`.
+    fn skip_to_printed_operand(&self, mut expression: ExprId) -> ExprId {
+        let hir = self.file.hir;
+        let is_empty = |text: Atom| self.file.queries.atom_bytes(text).is_empty();
+        loop {
+            expression = self.file.skip_type_syntax(expression);
+            expression = match hir[expression].kind {
+                ExprKind::Cond { test, branches } => {
+                    let test = self.constant_of(self.file.skip_type_syntax(test));
+                    match test.and_then(|test| is_truthy(test, is_empty)) {
+                        Some(true) => hir.branches(branches).yes,
+                        Some(false) => hir.branches(branches).no,
+                        None => return expression,
+                    }
+                }
+                ExprKind::Binary { op, left, right } => match self.find_left_constant(op, left) {
+                    Some((_, true)) => right,
+                    Some((_, false)) => left,
+                    None => return expression,
+                },
+                _ => return expression,
+            };
+        }
+    }
+
     fn operators(&mut self, mut expression: ExprId, mut level: Level, mut around: Around) {
         let hir = self.file.hir;
         let mut open: SmallVec<[OpenOperator; 2]> = SmallVec::new();
@@ -849,7 +874,7 @@ impl Printer<'_, '_, '_, '_, '_> {
             }
             let is_and_or_or = |operand: ExprId| {
                 matches!(
-                    hir[self.file.skip_type_syntax(operand)].kind,
+                    hir[self.skip_to_printed_operand(operand)].kind,
                     ExprKind::Binary {
                         op: BinOp::And | BinOp::Or,
                         ..
@@ -865,7 +890,7 @@ impl Printer<'_, '_, '_, '_, '_> {
                 }
             }
             if op == BinOp::Pow {
-                let base = self.file.skip_type_syntax(left);
+                let base = self.skip_to_printed_operand(left);
                 let is_prefixed = matches!(
                     hir[base].kind,
                     ExprKind::Await(_)

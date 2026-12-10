@@ -5102,6 +5102,13 @@
       "multiple": false
     },
     {
+      "name": "useJSThreads",
+      "description": "(Experimental) Enable shared-memory threads: Thread, Lock, Condition and ThreadLocal. Disables the JIT",
+      "hasValue": false,
+      "required": false,
+      "multiple": false
+    },
+    {
       "name": "no-addons",
       "description": "Throw an error if process.dlopen or bun:ffi cc() is called, and disable export condition \"node-addons\"",
       "hasValue": false,

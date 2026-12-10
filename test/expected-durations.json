@@ -2296,6 +2296,13 @@
     "default": 7300,
     "asan": 300
   },
+  "aot/fault-outside-the-executable.test.ts": {
+    "default": 100,
+    "asan": 400,
+    "musl": 100,
+    "windows": 5000,
+    "windows-aarch64": 100
+  },
   "aot/fake-clock.test.ts": {
     "default": 3700,
     "asan": 7600

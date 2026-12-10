@@ -1,9 +1,8 @@
 #include "config.h"
 #include "WebStreamsInternals.h"
 
-#include "AbortController.h"
 #include "ErrorCode.h"
-#include "JSAbortController.h"
+#include "GeneratedEventTarget.h"
 #include "JSDOMGlobalObject.h"
 #include "JSDOMWrapperCache.h"
 #include "JSStreamsRuntime.h"
@@ -49,10 +48,7 @@ static void setUpWritableStreamDefaultControllerBeforeStart(JSC::VM& vm, JSGloba
         controller->m_queue.resetQueue(locker);
     }
 
-    auto* domGlobalObject = defaultGlobalObject(globalObject);
-    JSValue abortController = WebCore::toJSNewlyCreated(globalObject, domGlobalObject, WebCore::AbortController::create(*domGlobalObject->currentScriptExecutionContext()));
-    RETURN_IF_EXCEPTION(scope, );
-    controller->m_abortController.set(vm, controller, asObject(abortController));
+    controller->m_abortController.set(vm, controller, asObject(Bindgen::Generated::JSAbortController::createForStream(globalObject)));
 
     controller->m_started = false;
     controller->m_strategyHWM = highWaterMark;
@@ -184,7 +180,7 @@ JSPromise* writableStreamAbort(JSGlobalObject* globalObject, JSWritableStream* s
     // Signaling abort runs the user's `abort` listeners synchronously.
     auto* controller = stream->m_controller.get();
     ASSERT(controller && controller->m_abortController);
-    uncheckedDowncast<WebCore::JSAbortController>(controller->m_abortController.get())->wrapped().abort(*defaultGlobalObject(globalObject), reason);
+    uncheckedDowncast<Bindgen::Generated::JSAbortController>(controller->m_abortController.get())->abortForStream(globalObject, reason);
     RETURN_IF_EXCEPTION(scope, nullptr);
 
     WritableStreamState state = stream->m_state;

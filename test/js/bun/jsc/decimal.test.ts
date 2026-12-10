@@ -49,11 +49,20 @@ const clones = {
   "structuredClone": `const clone = async x => structuredClone(x);`,
   "bun:jsc": `const jsc = require("bun:jsc"); const clone = async x => jsc.deserialize(jsc.serialize(x));`,
   "node:v8": `const v8 = require("node:v8"); const clone = async x => v8.deserialize(v8.serialize(x));`,
-  "MessageChannel": `const clone = x => new Promise(resolve => {
-    const { port1, port2 } = new MessageChannel();
-    port1.postMessage(x);
-    port2.onmessage = event => { resolve(event.data); port1.close(); port2.close(); };
-  });`,
+  "MessageChannel": `const clone = async x => {
+    const { port1, port2 } = new MessageChannel(), { promise, resolve, reject } = Promise.withResolvers();
+    port2.onmessage = event => resolve(event.data);
+    port2.onmessageerror = () => reject(new Error("messageerror"));
+    try { port1.postMessage(x); return await promise; } finally { port1.close(); port2.close(); }
+  };`,
+  "BroadcastChannel": `let channels = 0; const clone = async x => {
+    const name = "decimal" + channels++, from = new BroadcastChannel(name), to = new BroadcastChannel(name);
+    const { promise, resolve, reject } = Promise.withResolvers();
+    to.onmessage = event => resolve(event.data);
+    to.onmessageerror = () => reject(new Error("messageerror"));
+    try { from.postMessage(x); return await promise; } finally { from.close(); to.close(); }
+  };`,
+  "performance.mark": `const clone = async x => performance.mark("a", { detail: x }).detail;`,
 };
 
 const formats = [
@@ -253,7 +262,11 @@ describe("Decimal", () => {
       "{ a: x }",
       "[{ a: x }, { a: x }]",
       "new Map([[1, x]])",
+      "new Set([x])",
+      "{ get a() { return x; } }",
       "new (class extends Decimal {})(1)",
+      "Object.setPrototypeOf(x, Object.prototype)",
+      "Object.setPrototypeOf(x, null)",
     ];
     expect(
       await evaluate(

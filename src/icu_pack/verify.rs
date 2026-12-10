@@ -97,7 +97,7 @@ pub(crate) fn verify(package: &[u8], expected: &[&Bundle]) {
             }
             assert!(
                 !image.is_empty(),
-                "{path}: part {part} is broken or too long"
+                "{path}: part {part} is broken or too long for MAX_CELLS"
             );
             images.insert(part, image);
         }

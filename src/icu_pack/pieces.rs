@@ -1,10 +1,11 @@
 //! Chooses the pieces of text of a unit, and how each string is put together.
 
 use crate::codes::{BIT, BitWriter, Code, Cost, log2, push_number, to_bytes};
+use crate::text::Levels;
 use bun_icu_format::model::{Map, entry};
 use bun_icu_format::schema::Leaf;
+use bun_icu_format::text::MIN_COPY;
 use bun_icu_format::text::operation::{self, *};
-use bun_icu_format::text::{Levels, MIN_COPY};
 use std::cmp::Reverse;
 use std::collections::BTreeMap;
 

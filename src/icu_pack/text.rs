@@ -5,7 +5,7 @@ use crate::keys::Pools;
 use crate::pieces::{self, Level, NUMBERS, NumberCodes, NumberCounts, Texts};
 use crate::reach::language_of;
 use crate::resb::{Bundle, Res};
-use crate::schema::Schema;
+use crate::schema::{MAX_SQUEEZED_LEAVES, Schema};
 use crate::squeezed::squeeze;
 use crate::{maps, parallel};
 use bun_icu_format::code::code_of;
@@ -14,9 +14,12 @@ use bun_icu_format::model::{Map, Model};
 use bun_icu_format::package::{PADDING, TREES, keys_of};
 use bun_icu_format::record::Record;
 use bun_icu_format::schema::{self, Leaf};
-use bun_icu_format::text::{self, Levels, operation};
+use bun_icu_format::text::{self, operation};
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet};
+
+/// With room for the chunks that get squeezed.
+pub(crate) type Levels<'a> = text::Levels<'a, MAX_SQUEEZED_LEAVES, 4368>;
 
 /// The tree and the chunk in it.
 type ChunkId = (usize, usize);
@@ -46,23 +49,22 @@ const POPULAR: [&str; 32] = [
     "fa", "ms",
 ];
 
-/// Locales, each with those that copy text from it. Its text is read before theirs, which takes too long for locales with
-/// little text, or if it copies in turn, and does not pay where little can be copied.
+/// Locales, each with those that copy text from it. Its text is read before theirs, which takes too long for locales that are
+/// popular or have little text, or if it copies in turn, and does not pay where little can be copied.
 const REFERENCES: [(&str, &str); 18] = [
     ("bn", "as brx ccp or"),
     ("cs", "sk"),
     ("de", "gsw lb"),
     (
         "en",
-        "af ak blo ceb cy ee el et fa ff_Adlm fi fil fy ga gd ha he hi_Latn id ig jv kea kok_Latn ksh kxv mi ms mt nl om pcm \
-         scn so vi wo xh zu",
+        "af ak blo ceb cy ee et ff_Adlm fil fy ga gd ha hi_Latn ig jv kea kok_Latn ksh kxv mi mt om pcm scn so wo xh zu",
     ),
-    ("es", "ast ca eu fr gl ia ku pt qu syr yrl"),
+    ("es", "ast ca eu gl ia ku qu syr yrl"),
     ("hi", "gu kok kxv_Deva kxv_Orya mai mr ne pa xnr"),
     ("hsb", "dsb"),
-    ("it", "ar br pl rm ro sc sq sw vec"),
-    ("no", "da fo hu is nn sv"),
-    ("ru", "ba be bg ce cv hy ka kk kk_Arab ky mn tg tt uk"),
+    ("it", "br rm sc sq sw vec"),
+    ("no", "fo is nn"),
+    ("ru", "ba be bg ce cv hy ka kk kk_Arab ky mn tg tt"),
     ("sr", "bs bs_Cyrl eo hr lt lv mk sl sr_Latn"),
     ("te", "kn kxv_Telu ml si ta"),
     ("th", "lo"),

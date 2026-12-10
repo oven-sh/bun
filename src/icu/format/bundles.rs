@@ -95,7 +95,7 @@ impl<'a> Bundles<'a> {
     ) -> Option<()> {
         let numbers = self.0.item(NUMBER_CODES).as_chunks().0.as_chunks().0;
         let numbers = numbers.as_chunks().0.first_chunk()?;
-        let mut levels = Levels::new(self.schema(tree).chunk(part));
+        let mut levels = <Levels>::new(self.schema(tree).chunk(part));
         levels.read_keys(self.keys(tree));
         for (level, source) in sources.iter().rev().enumerate() {
             let (model, record) = (&source.model, &source.record);

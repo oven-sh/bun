@@ -500,7 +500,7 @@ fn write<'w>(
     [fields.collect(), parts.concat(), vec![0; 8]].concat()
 }
 
-/// Compares the results for each word, and for each word with another unit in each place.
+/// Compares the results for the starts of each word, and for its starts and ends before another word.
 fn verify(bytes: &[u8], words: &[Entry]) {
     let dictionary = Dictionary::new(bytes).expect("a header");
     let with_byte = |it: &Entry| u8::try_from(it.1).expect("8 bits");

@@ -78,6 +78,12 @@ impl<'a> Record<'a> {
         self.chunks
     }
 
+    /// The last part that the bundle has.
+    pub fn last(&self) -> Option<usize> {
+        let mut parts = self.parts.iter().enumerate().rev();
+        parts.find_map(|(index, bits)| Some(64 * index + bits.checked_ilog2()? as usize))
+    }
+
     /// The number of chunks before `part` that the bundle has.
     #[inline]
     pub fn rank(&self, part: usize) -> usize {
@@ -91,14 +97,15 @@ impl<'a> Record<'a> {
 
     /// A chunk that the bundle has, and what follows it.
     pub(crate) fn coded(&self, part: usize) -> Option<&'a [u8]> {
-        let (mut before, mut start) = (self.rank(part), 0);
-        for &byte in self.lengths {
-            if before == 0 {
-                break;
+        let (mut before, mut lengths, mut start) = (self.rank(part), self.lengths, 0);
+        // As `take_length`. Each 255 takes one more byte.
+        while before != 0 {
+            let (mut sum, mut unfinished) = (0u16, 0u16);
+            for &byte in take_bytes(&mut lengths, before) {
+                sum = sum.wrapping_add(byte.into());
+                unfinished += u16::from(byte == 255);
             }
-            // As `take_length`, without a loop for each length.
-            before -= usize::from(byte != 255);
-            start += usize::from(byte);
+            (before, start) = (unfinished.into(), start + usize::from(sum));
         }
         self.coded.get(start..)
     }

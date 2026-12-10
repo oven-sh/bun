@@ -25,6 +25,7 @@ declare! {
     ucol_setAttribute(Handle, i32, i32, *mut Status);
     ucol_strcoll(Handle, *const u16, i32, *const u16, i32) -> i32;
     ucol_strcollUTF8(Handle, *const u8, i32, *const u8, i32, *mut Status) -> i32;
+    ucurr_getName(*const u16, *const c_char, i32, *mut i8, *mut i32, *mut Status) -> *const u16;
     udat_close(Handle);
     udat_format(Handle, f64, *mut u16, i32, Handle, *mut Status) -> i32;
     udat_open(i32, i32, *const c_char, *const u16, i32, *const u16, i32, *mut Status) -> Handle;
@@ -179,6 +180,28 @@ fn names() {
         let locale = c"sr_Latn_ME".as_ptr();
         text(|to, room, status| uldn_localeDisplayName(names.0, locale, to, room, status))
     });
+}
+
+#[test]
+fn the_first_name_of_an_open_list_allocates_only_its_chunk() {
+    const LONG_NAME: i32 = 1;
+    set_up();
+    let allocates_more_than = |grants, currency: &str, name: &str| {
+        let currency = utf16(currency).0;
+        // SAFETY: as above.
+        refuses(grants, 1, &utf16(name).1, &|| unsafe {
+            let (currency, locale, mut length) = (currency.as_ptr(), c"sk".as_ptr(), 0);
+            call(|status| ucurr_getName(currency, locale, LONG_NAME, &mut 0, &mut length, status))?;
+            Ok(length)
+        })
+    };
+    allocates_more_than(usize::MAX, "USD\0", "americký dolár");
+    let usual = (0..).find(|&it| !allocates_more_than(it, "USD\0", "americký dolár"));
+    assert!(!allocates_more_than(
+        usual.unwrap() + 1,
+        "PEN\0",
+        "peruánsky sol"
+    ));
 }
 
 #[test]

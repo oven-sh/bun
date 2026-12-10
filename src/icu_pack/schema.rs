@@ -292,16 +292,20 @@ struct Writer<'k> {
     leaves: Vec<(u8, String)>,
 }
 
+pub(crate) const MAX_SQUEEZED_LEAVES: usize = 256;
+
 /// About so many bundles of a tree have most of what there is.
 const LARGE_BUNDLES: usize = 125;
 
 /// The number of characters of such a bundle after which a chunk ends, and the most that any bundle has in a chunk, which
 /// decides for what few bundles have.
-fn chunk_characters(tree: &str, section: &str) -> [usize; 2] {
+fn chunk_characters(tree: &str, section: &str, is_squeezed: bool) -> [usize; 2] {
     match (tree, section) {
+        // A name takes about a microsecond, once. With smaller chunks it takes longer to read all names.
+        ("zone", _) => [50, 250],
+        _ if !is_squeezed => [100, 300],
         // Most calls read one currency.
         ("curr", "major/Currencies" | "major/CurrencyPlurals") => [40, 900],
-        ("curr", "names") => [300, 900],
         ("curr", _) => [200, 900],
         // It is read as a whole.
         ("", "relative") => [800, 3400],
@@ -397,7 +401,15 @@ fn cut_chunks<'s, 'a>(tree: &str, slots: Found<'s, 'a>) -> Vec<Found<'s, 'a>> {
     }
     let mut chunks = Vec::new();
     for (section, rows) in sections {
-        let (is_sorted, [usual, most]) = (tree.is_empty(), chunk_characters(tree, &section));
+        let is_squeezed = rows.values().flatten().all(|it| is_squeezed(tree, &it.0));
+        let (is_sorted, [usual, most]) = (
+            tree.is_empty(),
+            chunk_characters(tree, &section, is_squeezed),
+        );
+        let max_leaves = match is_squeezed {
+            true => MAX_SQUEEZED_LEAVES,
+            false => MAX_LEAVES,
+        };
         let rows = rows.into_values().map(|row| {
             let mut pieces = BTreeSet::new();
             row.iter().for_each(|it| it.1.all_pieces(&mut pieces));
@@ -424,7 +436,7 @@ fn cut_chunks<'s, 'a>(tree: &str, slots: Found<'s, 'a>) -> Vec<Found<'s, 'a>> {
             };
             let is_full = characters >= usual * LARGE_BUNDLES
                 || chunk.len() + row.len() > Target::MAX_SLOTS
-                || with_row(|it| it.leaves()) > MAX_LEAVES
+                || with_row(|it| it.leaves()) > max_leaves
                 || with_row(|it| it.most_characters) > most;
             if is_full && !chunk.is_empty() {
                 chunks.push(std::mem::take(&mut chunk));
@@ -481,7 +493,7 @@ impl<'s, 'a> Schema<'s, 'a> {
         hosts.sort_by_key(|host| Reverse(host.1.bundles));
         let chunks = cut_chunks(tree, slots);
         let parts = hosts.len() + chunks.len();
-        assert!(parts <= MAX_PARTS);
+        assert!(parts <= MAX_PARTS, "{tree}: raise chunk_characters");
 
         let mut writer = Writer {
             tree,
@@ -511,12 +523,14 @@ impl<'s, 'a> Schema<'s, 'a> {
                 }
             }
             let (mut flags, names): (Vec<_>, Vec<_>) = writer.leaves.drain(..).unzip();
-            assert!(names.len() <= MAX_LEAVES);
+            assert!(names.len() <= MAX_SQUEEZED_LEAVES);
             let mut counts = [names.len(), slots.len(), texts_of_keys.len()].map(|it| it as u16);
             let squeezed = chunk.iter().filter(|it| is_squeezed(tree, &it.0)).count();
             if squeezed != 0 {
                 assert!(squeezed == chunk.len());
                 counts[0] |= Chunk::IS_SQUEEZED;
+            } else {
+                assert!(names.len().max(slots.len()) <= MAX_LEAVES);
             }
             flags.resize(names.len().next_multiple_of(2), 0);
             let flags = flags.as_chunks().0.iter().map(|&it| u16::from_le_bytes(it));

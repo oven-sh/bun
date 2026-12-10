@@ -3,7 +3,7 @@
 use crate::common::bytes::U16s;
 use crate::common::cstring::find_last_byte;
 use crate::common::memory::{
-    check_oom, defer_oom, get_or_try_init, try_box, try_with_capacity, try_zeroed,
+    best_effort, check_oom, defer_oom, get_or_try_init, try_box, try_with_capacity, try_zeroed,
 };
 use crate::common::slice_ext::SliceExt;
 use crate::common::udata::Data;
@@ -19,6 +19,7 @@ use bun_icu_format::record::Record;
 use bun_icu_format::schema::{Host, MAX_PARTS, Schema, Target};
 use bun_icu_format::squeezed::{MAX_ITEMS, Squeezed};
 use bun_icu_format::text::item;
+use std::hint::black_box;
 use std::sync::OnceLock;
 
 fn exists(package: Package, item: usize) -> bool {
@@ -161,14 +162,10 @@ impl Text {
     fn new(bundles: Bundles<'static>, index: usize, tree: usize) -> Result<Box<Self>, UErrorCode> {
         let locale = bundles.locales().get(index);
         let record = bundles.record(locale, tree);
-        // Perf: ICU4C's package is slow to open such a bundle and quick to read from it, so this is the time for page faults.
-        if tree > 0 && record.chunks() > 4 {
-            (SPARE.lock().iter_mut().step_by(2048).take(3)).for_each(|unit| *unit = 0);
-        }
         let mut images = try_with_capacity(record.chunks())?;
         images.resize_with(record.chunks(), OnceUnits::default);
         let schema = bundles.schema(tree);
-        try_box(Self {
+        let text = try_box(Self {
             schema,
             record,
             images,
@@ -179,7 +176,29 @@ impl Text {
             hosts: schema.hosts() as u8,
             link: locale.link,
             names_of_locales: U16s::of(bundles.locales().words().as_bytes()),
-        })
+        })?;
+        // Perf: ICU4C's package is slow to open such a bundle and quick to read from it, so this is the time for page faults.
+        if tree > 0 && record.chunks() > 4 {
+            (SPARE.lock().iter_mut().step_by(2048).take(3)).for_each(|unit| *unit = 0);
+            // Squeezed chunks come first. The image would leak if another thread is first to open the bundle.
+            if let Some(last) = record.last()
+                && !schema.chunk(last).is_squeezed()
+                && let Some(sources) = best_effort(|| text.sources())
+            {
+                bundles.read_chunk(sources, tree, last, &mut |image| _ = black_box(image));
+            }
+        }
+        Ok(text)
+    }
+
+    fn sources(&self) -> Result<&[Source<'static>], UErrorCode> {
+        let (bundles, locale) = (Bundles(linked()), self.locale.into());
+        let sources = get_or_try_init(&self.sources, || {
+            let mut sources = try_with_capacity(bundles.levels(locale).count())?;
+            sources.extend(bundles.sources(locale, self.tree.into()));
+            Ok(sources)
+        });
+        sources.map(Vec::as_slice)
     }
 
     pub(crate) fn keys(&self) -> &'static [u8] {
@@ -220,15 +239,10 @@ impl Text {
             let fill = |out: &mut _| squeezed.expand(slice_as_bytes_mut(out));
             return self.keep(cached, squeezed.length / 2, Squeezed::SLACK / 2, fill);
         }
-        let sources = get_or_try_init(&self.sources, || {
-            let mut sources = try_with_capacity(bundles.levels(self.locale.into()).count())?;
-            sources.extend(bundles.sources(self.locale.into(), tree));
-            Ok(sources)
-        });
         let copy = &mut |image: &[_]| {
             self.keep(cached, image.len(), 0, |out| out.copy_at(0, image));
         };
-        bundles.read_chunk(defer_oom(sources)?, tree, chunk, copy);
+        bundles.read_chunk(defer_oom(self.sources())?, tree, chunk, copy);
         cached.get()
     }
 

@@ -46,11 +46,11 @@ output depends on nothing else, which CI checks, and the packer reads back what 
 
 No call may take longer than with ICU4C's package, neither the first one nor those that follow
 (`bench/snippets/intl-hot-paths.mjs`, with and without `FIRST=1`). So little is expanded that the call does not read,
-and nothing twice.
+and what has been expanded stays.
 
 | What                                | Form                                                              | Expanded                |
 | ----------------------------------- | ----------------------------------------------------------------- | ----------------------- |
-| Long lists of names                 | Pieces from a table of the language, copies from a similar one    | In chunks of about 1 KB |
+| Long lists of names                 | Pieces from a table of the language, copies from a similar one    | A few names             |
 | Other text of locales               | Literal bytes and copies                                          | In chunks of about 1 KB |
 | The root order and the Korean one   | A trie, as in ICU4C                                               | No, but for rare Han    |
 | Other collation data                | Runs of weights, and for each tailoring what it changes           | 32 code points          |
@@ -61,16 +61,15 @@ and nothing twice.
 | Other bundles                       | As in `.res` files, with shared keys and strings                  | No                      |
 | Normalization, emoji                | As in ICU4C                                                       | No                      |
 
-`is_squeezed` in `src/icu_pack/schema.rs` chooses between the first two forms. A chunk takes about 5 µs in the first and
-1 µs in the second, which is four times as large. Most collators expand their indexes when they are opened. What has been
-expanded stays.
+`is_squeezed` in `src/icu_pack/schema.rs` chooses between the first two forms. A chunk takes about 1 µs in both, and the
+second form is almost four times as large. Most collators expand their indexes when they are opened.
 
-One kind of call does take longer: the name of a time zone, a currency, a language, a script or a region from a chunk that
-has not been read, after another call has read from the same list. ICU4C has paid for the whole list by then. To put these
-lists in the second form takes about 4 MB.
+One kind of call can take 1 or 2 µs longer: the name of a time zone, a currency, a language, a script or a region
+from a chunk that has not been read, after another call has read from the same list. ICU4C has paid for the whole list by
+then. To put these lists in the second form takes about 4 MB.
 
 `--trim` removes items (`src/trim/icu_data.rs`, `scripts/build/trim/icu-data.ts`), so files share an item only if they are
-removed together. It keeps the long lists of each language from which a kept one copies, up to 21 KB each.
+removed together. It keeps the long lists of each language from which a kept one copies, up to 23 KB each.
 
 ## Data from files
 

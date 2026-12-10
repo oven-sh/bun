@@ -2,15 +2,16 @@
 
 use crate::code::{Bits, Code};
 use crate::model::{Map, Model, entry};
-use crate::schema::{Chunk, Leaf, Node, Schema, Target};
+use crate::schema::{Chunk, Leaf, Node, Schema};
 use crate::words::Slots;
 use core::hint::select_unpredictable;
 use core::ops::Range;
 use operation::*;
 
-pub const MAX_LEAVES: usize = 256;
+/// Also for the slots.
+pub const MAX_LEAVES: usize = 32;
 /// For the text of all levels and the image.
-pub const MAX_CELLS: usize = 4352;
+const MAX_CELLS: usize = 1024;
 
 /// What an entry can do. The reference is the string of an earlier level at the same leaf.
 pub mod operation {
@@ -53,8 +54,6 @@ const LENGTH_LEAD: u16 = 0xdc00;
 /// The number of cells that are copied at once.
 const STEP: usize = 16;
 
-type Cells = [u16; MAX_CELLS + STEP];
-
 /// A string: its first cell, its length, and the last level that has it or 0.
 #[derive(Clone, Copy, Default)]
 struct Value(u32);
@@ -87,20 +86,21 @@ impl Value {
 }
 
 /// Reads a chunk of each locale on the way to the one that is asked for. Each is a level.
+/// Perf: it takes as long to clear room for a chunk that the packer squeezes as to read one of the others.
 #[derive(Clone)]
-pub struct Levels<'a> {
+pub struct Levels<'a, const LEAVES: usize = MAX_LEAVES, const ROOM: usize = { MAX_CELLS + STEP }> {
     chunk: Chunk<'a>,
     level: u8,
-    values: [Value; MAX_LEAVES],
+    values: [Value; LEAVES],
     /// The strings of the last level, in the order in which they have been read.
-    history: [Value; MAX_LEAVES],
+    history: [Value; LEAVES],
     /// A level is a free cell, then its strings, each between its length and a NUL.
-    cells: Cells,
+    cells: [u16; ROOM],
     start_of_level: usize,
     used: usize,
 }
 
-impl<'a> Levels<'a> {
+impl<'a, const LEAVES: usize, const ROOM: usize> Levels<'a, LEAVES, ROOM> {
     #[inline(always)]
     pub fn new(chunk: Chunk<'a>) -> Self {
         Self {
@@ -159,9 +159,9 @@ impl<'a> Levels<'a> {
         };
         reader.bits.refill()?;
         let first_level = self.level * reader.bits.take(1) as u8;
-        let (mut possible, mut count) = ([[0; 2]; MAX_LEAVES], 0);
+        let (mut possible, mut count) = ([[0; 2]; LEAVES], 0);
         for (index, (&leaf, value)) in self.chunk.leaves().iter().zip(&self.values).enumerate() {
-            possible.put(count % MAX_LEAVES, [index as u8, leaf]);
+            possible.put(count % LEAVES, [index as u8, leaf]);
             let is_lacking = model.lacks >> Leaf::class(leaf) & 1 != 0;
             count += usize::from(!is_lacking & (value.level() >= first_level));
         }
@@ -284,7 +284,7 @@ impl<'a> Levels<'a> {
 
 /// The cells end before `to`. Overwrites some after the copy.
 #[inline(always)]
-fn copy_cells(cells: &mut Cells, from: usize, to: usize, length: usize) -> Option<()> {
+fn copy_cells(cells: &mut [u16], from: usize, to: usize, length: usize) -> Option<()> {
     let mut done = 0;
     loop {
         let source: [_; STEP] = *cells.get(from.wrapping_add(done)..)?.first_chunk()?;
@@ -351,24 +351,22 @@ pub mod item {
     }
 }
 
-/// For the slots and the containers that are being written.
-type Children = [u16; MAX_LEAVES + Target::MAX_SLOTS + STEP];
-
-struct Image<'l> {
+struct Image<'l, const LEAVES: usize, const ROOM: usize> {
     schema: Schema<'l>,
     /// By leaf: the item of the string.
-    strings: [u16; MAX_LEAVES],
+    strings: [u16; LEAVES],
     next_leaf: u8,
-    cells: &'l mut Cells,
+    cells: &'l mut [u16; ROOM],
     start: usize,
     end: usize,
-    keys: Children,
-    items: Children,
+    /// For the slots, the containers that are being written, and `STEP` more.
+    keys: [[u16; LEAVES]; 3],
+    items: [[u16; LEAVES]; 3],
 }
 
 /// Overwrites some cells after the copy.
 #[inline(always)]
-fn copy_children(children: &Children, from: Range<usize>, cells: &mut Cells, to: usize) {
+fn copy_children(children: &[u16], from: Range<usize>, cells: &mut [u16], to: usize) {
     let (mut from, end, mut to) = (from.start, from.end, to);
     while let Some(source) = children.get(from..from + STEP)
         && let Some(target) = cells.get_mut(to..to + STEP)
@@ -381,7 +379,13 @@ fn copy_children(children: &Children, from: Range<usize>, cells: &mut Cells, to:
     }
 }
 
-impl Image<'_> {
+impl<const LEAVES: usize, const ROOM: usize> Image<'_, LEAVES, ROOM> {
+    #[inline(always)]
+    fn put_child(&mut self, at: usize, key: u16, item: u16) {
+        self.keys.as_flattened_mut().put(at, key);
+        self.items.as_flattened_mut().put(at, item);
+    }
+
     #[inline]
     fn push(&mut self, unit: u16) {
         self.cells.put(self.end, unit);
@@ -411,16 +415,14 @@ impl Image<'_> {
             for (key, _) in children {
                 let item = self.strings.at(leaf.into());
                 leaf = leaf.wrapping_add(1);
-                self.keys.put(free, key);
-                self.items.put(free, item);
+                self.put_child(free, key, item);
                 free += usize::from(item != 0);
             }
             self.next_leaf = leaf;
         } else {
             for (key, child) in children {
                 let item = self.write(child, free);
-                self.keys.put(free, key);
-                self.items.put(free, item);
+                self.put_child(free, key, item);
                 free += usize::from(item != 0);
             }
         }
@@ -429,12 +431,12 @@ impl Image<'_> {
             return 0;
         }
         if kind == Node::EITHER {
-            return self.items.at(first);
+            return self.items.as_flattened().at(first);
         }
         self.push(count as u16);
-        copy_children(&self.keys, first..free, self.cells, self.end);
+        copy_children(self.keys.as_flattened(), first..free, self.cells, self.end);
         self.end += if kind == item::ARRAY { 0 } else { count };
-        copy_children(&self.items, first..free, self.cells, self.end);
+        copy_children(self.items.as_flattened(), first..free, self.cells, self.end);
         self.end += count;
         item::new(kind, offset)
     }
@@ -453,7 +455,7 @@ impl Image<'_> {
     }
 }
 
-impl Levels<'_> {
+impl<const LEAVES: usize, const ROOM: usize> Levels<'_, LEAVES, ROOM> {
     /// Writes the last level again.
     #[cold]
     fn insert_leads(&mut self, lead: u16) {
@@ -480,16 +482,17 @@ impl Levels<'_> {
         if model.lead != 0 {
             self.insert_leads(model.lead);
         }
+        const { assert!(STEP <= LEAVES) };
         let start = self.start_of_level;
-        let mut image = Image {
+        let mut image = Image::<LEAVES, ROOM> {
             schema: self.chunk.schema,
             strings: [0; _],
             next_leaf: 0,
             cells: &mut self.cells,
             start,
             end: self.used,
-            keys: [0; _],
-            items: [0; _],
+            keys: [[0; _]; _],
+            items: [[0; _]; _],
         };
         let values = self.values.iter().take(self.chunk.leaves().len());
         for (string, value) in image.strings.iter_mut().zip(values) {
@@ -503,9 +506,9 @@ impl Levels<'_> {
         let slots = self.chunk.slots().len();
         for (index, slot) in self.chunk.slots().enumerate() {
             let item = image.write(slot, slots);
-            image.items.put(slots - 1 - index, item);
+            image.put_child(slots - 1 - index, 0, item);
         }
-        copy_children(&image.items, 0..slots, image.cells, image.end);
+        copy_children(image.items.as_flattened(), 0..slots, image.cells, image.end);
         let end = image.end + slots;
         self.cells.put(start, (end - start) as u16);
         self.cells.get(start..end).unwrap_or_default()

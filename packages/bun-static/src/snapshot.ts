@@ -7,6 +7,7 @@ import { isBuiltin } from "node:module";
 import { join } from "node:path";
 import { types } from "node:util";
 import vm from "node:vm";
+import type { Unit } from "./engine";
 import { EARLY_CLOCK, rulesOf, Signatures } from "./signatures";
 import { children, functions, HIDDEN, isClass, isFunction, resolve, type Fn, type Node, type Var } from "./scope";
 
@@ -16,7 +17,12 @@ export interface Closure {
   fn: Fn;
   env: Env;
   home?: object;
+  /** For a method of a run-time class, the build-time closure that makes the class. */
+  within?: Closure;
   receiver?: string | Function;
+  /** The built-in that it replaces, and the arguments that make the engine run that instead if they are the engine's. */
+  native?: unknown;
+  inspects?: number[];
 }
 export interface Global {
   id: number;
@@ -136,6 +142,13 @@ export class Snapshot {
   /** The members of built-in objects before the program ran. The prelude relies on them. */
   library!: Map<unknown, any>;
   missingGlobals!: Set<string>;
+  /** How the engine finds its own version of a built-in: a global or a module, then steps. */
+  paths!: Map<unknown, unknown[]>;
+  /** Functions of stand-ins that only the engine can run. */
+  stubs = new Set<unknown>();
+  /** What inference has spent, over all of its runs. */
+  work = 0;
+  units = new Map<Node, Unit>();
   standIns = new Set<unknown>();
   prototypes = new Set<unknown>();
   #globals = new Map<Var, Global[]>();
@@ -152,8 +165,10 @@ export class Snapshot {
     public source: string,
     public assumeEnv = false,
     signatures = "",
+    /** Whether there is an engine to fall back to. */
+    public mixed = false,
   ) {
-    const text = ["prelude.js", "library.js", "regexp.js"].map(f =>
+    const text = ["prelude.js", "library.js", "regexp.js", "protocol.js", "host.js"].map(f =>
       readFileSync(join(import.meta.dir, "../runtime", f), "utf8"),
     );
     const preludeSource = text.join("\n").replace(/\$\$(?=[a-z])/g, HIDDEN);
@@ -193,6 +208,22 @@ export class Snapshot {
     const privateFields: Function[] = (this.#privateFields = []);
     this.natives = new Map();
     this.hosts = new Set();
+    const paths = (this.paths = new Map());
+    const step = (how: string, key: Key) => [how, typeof key === "symbol" ? { symbol: key.description } : key];
+    const inherits = (path: any[]) => path.some(step => step[0] === "prototype");
+    const locate = (...roots: [unknown, unknown[]][]) => {
+      for (const [o, path] of roots) {
+        // What a host object inherits from depends on the modules that are loaded.
+        const isBetter = paths.has(o) && this.standIns.has(o as object) && inherits(paths.get(o)) && !inherits(path);
+        if (Object(o) !== o || (paths.has(o) && !isBetter)) continue;
+        paths.set(o, path);
+        for (const key of o === realm ? [] : Reflect.ownKeys(o as object))
+          for (const [how, member] of Object.entries(isHidden(key) ? {} : Object.getOwnPropertyDescriptor(o, key)!))
+            if (Object(member) === member) roots.push([member, [...path, step(how, key)]]);
+        roots.push([Object.getPrototypeOf(o), [...path, ["prototype"]]]);
+      }
+      return roots[0][0];
+    };
     this.builtins = new Set();
     const counterparts = new Map<object, object>();
     for (const name of Object.getOwnPropertyNames(realm)) {
@@ -229,7 +260,20 @@ export class Snapshot {
       const ours = Object.getOwnPropertyDescriptors(overrides[path] ?? {});
       delete overrides[path];
       if (standIns.has(real)) return Object.defineProperties(standIns.get(real)!, ours);
-      const unsupported = (name: string) => this.prelude("unsupportedFunction")(`the host API ${name}`);
+      const unsupported = (name: string) => {
+        // Making one of these has no effect, so the engine can do it when the object is first used.
+        const defer = (args: unknown[]) => {
+          const o = realm.__host(Object.create(stub.prototype));
+          paths.set(o, [name, ["new", args, paths.size]]);
+          this.standIns.add(o);
+          return o;
+        };
+        const stub = this.prelude("unsupportedFunction")(
+          `the host API ${name}`,
+          this.mixed && /^Text(De|En)coder$/.test(name) && defer,
+        );
+        return (this.stubs.add(stub), stub);
+      };
       const callable = typeof real === "function";
       const out = into ?? (callable ? unsupported(path) : new realm.Object());
       standIns.set(real, out);
@@ -245,7 +289,11 @@ export class Snapshot {
         );
       for (
         let o = real;
-        o && o !== Object.prototype && o !== realm.Object.prototype && o !== Function.prototype;
+        o &&
+        o !== Uint8Array.prototype &&
+        o !== Object.prototype &&
+        o !== realm.Object.prototype &&
+        o !== Function.prototype;
         o = Object.getPrototypeOf(o)
       ) {
         for (const key of Reflect.ownKeys(o)) {
@@ -280,6 +328,11 @@ export class Snapshot {
     this.#properties.set(environment, new Map());
     for (const name of intrinsics) realm[name] = outside;
     Object.assign(realm, {
+      __mixed: this.mixed,
+      __catchesUncaught: /uncaughtException/i.test(this.source),
+      __groupsOutput: this.mixed && /\bconsole\.group/.test(this.source),
+      __inspects: (native: unknown, ...positions: number[]) => (this.closure(native)!.inspects = positions),
+      __alias: (o: unknown, original: unknown) => paths.set(o, paths.get(original)),
       __mirror: mirror,
       __isBuiltin: isBuiltin,
       __types: types,
@@ -288,7 +341,12 @@ export class Snapshot {
       __versions: process.versions,
       __environment: () => (this.assumeEnv ? environment : outside()),
       __module: (name: string) =>
-        isBuiltin(name) ? mirror(require(name), name.replace(/^(node:)?/, "node:")) : outside(),
+        isBuiltin(name)
+          ? locate([
+              mirror(require(name), name.replace(/^(node:)?/, "node:")),
+              [name === "bun" ? "Bun" : name.includes(":") ? name : `node:${name}`],
+            ])
+          : outside(),
       __outside: outside,
       __never: () => ((stopped = true), new Promise(() => {})),
       __methods: methods,
@@ -309,7 +367,7 @@ export class Snapshot {
       },
       __native: (native: unknown, replacement: unknown, receiver?: Closure["receiver"]) => {
         this.natives.set(native, replacement);
-        if (receiver) closures.get(replacement).receiver = receiver;
+        Object.assign(closures.get(replacement), { native, receiver });
       },
       __host: (members: object) => {
         const get = (o: any, key: Key) => (Object.hasOwn(o, key) ? o[key] : outside());
@@ -327,7 +385,6 @@ export class Snapshot {
 
     const absent = Object.getOwnPropertyNames(globalThis).filter(name => !(name in realm));
     const impure = [
-      "Date",
       "console",
       "Intl",
       "Temporal",
@@ -337,14 +394,17 @@ export class Snapshot {
       "Atomics",
       "Proxy",
     ];
+    const own = Object.getOwnPropertyNames(realm).filter(name => name in globalThis && !impure.includes(name));
+    locate(...own.map((name): [unknown, string[]] => [realm[name], [name]]));
     this.missingGlobals = new Set(["require", "module", "exports", "__dirname", "__filename"]);
     for (const name of [...absent, ...impure, ...this.missingGlobals]) {
       const get = (real = (globalThis as any)[name]) =>
-        this.missingGlobals.has(name) ? outside() : real && mirror(real, name);
+        this.missingGlobals.has(name) ? outside() : real && locate([mirror(real, name), [name]]);
       Object.defineProperty(realm, name, { get, set: outside, configurable: true });
     }
     // The modules of the same names lead to these objects too, and would not find their overrides.
     for (const name of ["process", "console", "Buffer"]) Object.defineProperty(realm, name, { value: realm[name] });
+    this.builtins.add(realm.Buffer.prototype);
     const iterators = vm.runInContext(
       `[[], "", new Map(), new Set()].map(o => o[Symbol.iterator]().__proto__)`,
       context,
@@ -353,6 +413,8 @@ export class Snapshot {
     const library = [
       realm,
       realm.Math,
+      realm.Date,
+      realm.Date.prototype,
       realm.Promise,
       realm.Promise.prototype,
       realm.Number,
@@ -364,6 +426,7 @@ export class Snapshot {
     ];
     this.library = new Map(library.map(o => [o, Object.getOwnPropertyDescriptors(o)]));
     delete this.library.get(realm.Math).random;
+    delete this.library.get(realm.Date).now;
     reached = 0;
     try {
       vm.runInContext(program, context, { timeout });
@@ -420,9 +483,11 @@ export class Snapshot {
     if (indexed && (o as any).length > 2 ** 24) throw new Error("unsupported: a build-time array this long");
     const hidden = [
       this.prelude("internalSlots")(o, types.isMap(o), types.isSet(o), types.isRegExp(o)),
+      this.paths.has(o) && { [HIDDEN + "path"]: JSON.stringify(this.paths.get(o)) },
       ...this.#privateFields.map(read => read(Object(o))),
     ];
     if (types.isBoxedPrimitive(o) && !this.builtins.has(o)) throw new Error("unsupported: wrapper objects");
+    if (types.isArrayBuffer(o) && o.resizable) throw new Error("unsupported: resizable buffers");
     if (types.isGeneratorObject(o)) throw new Error("unsupported: a generator object made during the build");
     for (const source of [...hidden.filter(Boolean), Object(o)]) {
       for (const key of Reflect.ownKeys(source)) {

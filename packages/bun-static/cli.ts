@@ -47,6 +47,8 @@ try {
     process.exit(0);
   }
   const { emitter, source } = result;
+  for (const { name, reason } of emitter.plan.inference.snapshot.units.values())
+    console.log(`${name} runs in AOT: ${reason}`);
   if (values.explain) console.log(explain(emitter, source));
   const counts = [...Map.groupBy(strategies(emitter).values(), s => s)].map(([name, list]) => `${list.length} ${name}`);
   const { instances, cyclic } = emitter.plan;

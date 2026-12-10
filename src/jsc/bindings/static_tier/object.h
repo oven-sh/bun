@@ -197,6 +197,8 @@ typedef struct Description {
   u32 table, attributes;
   // The keys that an error does not list, and those of own properties that have no member. Either may be 0.
   R error, implicit;
+  // Leads from some of the keys of `builtins` to what stands for their values.
+  R inherited;
   u32 unordered, delegates, weakly_held;
   R name;
 } Description;
@@ -248,7 +250,7 @@ INLINE P prototype_of(P o) {
   if (UNLIKELY(DESCRIPTION(o)->delegates)) die("unsupported: a computed access through a prototype made at run time");
   return R_P(DESCRIPTION(o)->proto);
 }
-INLINE V lookup(P o, Key key, B own, B presence) {
+INLINE V lookup(P o, Key key, B own, B presence, B skips_builtins = false) {
   for (;; o = R_P(DESCRIPTION(o)->proto)) {
     const Member* m = find_member(o, key);
     Entry* e = m ? 0 : table_find(table_of(o), key);
@@ -256,13 +258,16 @@ INLINE V lookup(P o, Key key, B own, B presence) {
     if (value != HOLE || own) return value;
     if (prototype_of(o)) continue;
     if (!image_lookup(DESCRIPTION(o)->builtins, key)) return HOLE;
-    if (!presence) die("unsupported: a computed read of a member of a built-in prototype");
-    return 0;
+    if (presence || skips_builtins) return 0;
+    if (R member = image_lookup(DESCRIPTION(o)->inherited, key)) return member;
+    die("unsupported: a computed read of a member of a built-in prototype");
   }
 }
-OUTLINE V reflect_get(P o, V name, B known_own) {
+enum { ANYWHERE, KNOWN_OWN, WITHOUT_BUILTINS };
+OUTLINE V reflect_get(P o, V name, u32 mode) {
   Key key = key_of(name);
-  V value = lookup(o, key, known_own, false);
+  B known_own = mode == KNOWN_OWN;
+  V value = lookup(o, key, known_own, false, mode == WITHOUT_BUILTINS);
   key_release(key);
   if (known_own && value == HOLE) die("unsupported: a property was deleted while a built-in was walking the object");
   return value == HOLE ? 0 : value;
@@ -293,11 +298,12 @@ INLINE u32 flags_of(P o, Key key, const Member* m) {
   return flags | (DESCRIPTION(o)->error && image_lookup(DESCRIPTION(o)->error, key) && !table_find(t, key) ? UNLISTED : 0);
 }
 [[noreturn]] RARE void read_only(void) { die("unsupported: changing a read-only property, or an object that is not extensible"); }
-OUTLINE void check_change(TableRef* attributes, V name, B exists, B deletes) {
+OUTLINE B refuses_change(TableRef* attributes, V name, B exists, B deletes) {
   Key key = key_of(name);
-  if (listed_flags(TABLE(attributes), key) & (deletes ? exists * PERMANENT : exists ? READ_ONLY : READ_ONLY | CLOSED)) read_only();
-  if (deletes) table_delete(attributes, key);
+  B refuses = listed_flags(TABLE(attributes), key) & (deletes ? exists * PERMANENT : exists ? READ_ONLY : READ_ONLY | CLOSED);
+  if (deletes && !refuses) table_delete(attributes, key);
   key_release(key);
+  return refuses;
 }
 static i64 get_attributes(P o, V name) {
   Key key = name ? key_of(name) : WHOLE;

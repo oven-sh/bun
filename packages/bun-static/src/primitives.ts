@@ -226,6 +226,11 @@ export const isWide = (s: Node) => bitAnd(low(load(EXTRA(s))), 1);
 export const byteAt = (table: number, index: Node) => load(place("B", index, table, "constant"));
 export const register = (n: number) => state("re_registers", "i32", 4 * n);
 
+const registerAt = (n: Node) => ({
+  ...register(0),
+  base: add(shl(bitAnd(n, RUNTIME.RE_REGISTERS - 1), 2), RUNTIME.STATE),
+});
+
 /** As `new_cell`. */
 export function newCell(o: Node, size: number, cyclic: boolean): Code {
   const shift = 29 - Math.clz32(size - 1);
@@ -301,7 +306,8 @@ export const IN_LINE: Record<string, (...args: Node[]) => Node> = {
     ),
   str_hash: s => once(shr(load(EXTRA(s)), 3), hash => choose(ne(hash, 0), hash, native("str_rehash", s))),
   text_add: (at, s) => choose(eq(s, EMPTY), at, native("text_copy", at, s)),
-  re_capture: n => load({ ...register(0), base: add(shl(bitAnd(n, RUNTIME.RE_REGISTERS - 1), 2), RUNTIME.STATE) }),
+  re_capture: n => load(registerAt(n)),
+  re_set: (n, value) => store(registerAt(n), value),
 };
 export const primitive = (name: string, ...args: Node[]) =>
   IN_LINE[name]?.(...args) ?? native(FUNCTIONS.has(name) ? name : `math_${name}`, ...args);

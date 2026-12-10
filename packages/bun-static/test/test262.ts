@@ -40,15 +40,9 @@ async function verdict(file: string, exe: string): Promise<[string, string?]> {
   );
   const passes = (result: { code: number; stdout: string }) => !result.code && result.stdout === "start\ndone\n";
   if (!passes(await run(process.execPath, `${exe}.mjs`))) return ["skipped"];
-  const build = await run(
-    process.execPath,
-    join(import.meta.dir, "../cli.ts"),
-    `${exe}.mjs`,
-    "-o",
-    exe,
-    "--check",
-    "--allow-traps",
-  );
+  const build = await run(process.execPath, join(import.meta.dir, "../cli.ts"), `${exe}.mjs`, "-o", exe, "--check");
+  if (build.stderr.startsWith("note:"))
+    return ["whole program in AOT", build.stderr.split("\n").slice(1, 3).join("\n")];
   const actual = build.code ? build : await run(exe);
   const detail = (actual.stdout.replace("start\n", "") + actual.stderr).slice(0, 1200);
   if (actual.timedOut) return ["timed out"];

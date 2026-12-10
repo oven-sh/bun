@@ -30,7 +30,7 @@ await Promise.all(
     .map(async w => {
       const exe = resolve(directory, w.name);
       await Bun.write(`${exe}.js`, w.source());
-      await $`${process.execPath} ${root}/cli.ts ${exe}.js -o ${exe} --check --allow-traps --assume-env --signatures ${root}/bench/signatures/${w.name}.sig`.quiet();
+      await $`${process.execPath} ${root}/cli.ts ${exe}.js -o ${exe} --image --check --allow-traps --assume-env --signatures ${root}/bench/signatures/${w.name}.sig`.quiet();
       // By content, so that copies of a file are in the same half and count once.
       const files = new Map<number, string>();
       for (const path of new Bun.Glob(`**/*.${EXTENSIONS[w.name]}`).scanSync({ cwd, dot: true, absolute: true }))

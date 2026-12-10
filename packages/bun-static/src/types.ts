@@ -197,8 +197,20 @@ export function constantOf(t: Type): { value: any } | undefined {
 
 export function truthy(t: Type, holds: boolean): Type {
   t = withAtoms(t, atom => !!atom === holds);
-  if (holds) return ranged(filter(t, ~(NULLISH | FALSE | NAN | NEGZERO), true), t.lo || 1, t.hi || -1);
-  return make(t.bits & ~TRUE, Math.max(t.lo, 0), Math.min(t.hi, 0), NONE, undefined, [""]);
+  if (holds)
+    return ranged(
+      filter(t, ~(NULLISH | FALSE | NAN | NEGZERO), !hasBigInt(t) || (c => !c.falsy)),
+      t.lo || 1,
+      t.hi || -1,
+    );
+  return make(
+    t.bits & ~TRUE,
+    Math.max(t.lo, 0),
+    Math.min(t.hi, 0),
+    hasBigInt(t) ? t.cls.filter(c => c.falsy) : NONE,
+    undefined,
+    [""],
+  );
 }
 
 export function toNumber(t: Type): Type {
@@ -273,6 +285,7 @@ export function arithmetic(op: string, left: Type, right: Type): Type {
 
 /** The values of `a` that can be `===` to a value of `b`. */
 export function equalPart(a: Type, b: Type): Type {
+  if (mayAlias(a, b) || mayAlias(b, a)) return a;
   const distinct = a.only !== undefined && b.only !== undefined && a.only !== b.only;
   const strings = b.bits & STRING && !distinct ? STRING : 0;
   const [{ atoms }, classes] = [b, new Set(distinct || !a.cls.length ? NONE : b.cls)];
@@ -314,6 +327,7 @@ const KINDS: Record<string, [number, string[]]> = {
   number: [NUMBER, []],
   string: [STRING, []],
   symbol: [0, ["symbol"]],
+  bigint: [0, ["bigint"]],
   function: [0, ["function"]],
   object: [NULL, ["object", "array", "typed"]],
   "%nullish": [NULLISH, []],
@@ -322,6 +336,27 @@ const KINDS: Record<string, [number, string[]]> = {
   "%indexed": [0, ["array", "typed"]],
   "%object": [0, ["object", "array", "typed", "function"]],
 };
+const CLASS_TESTS: Record<string, (c: Class) => unknown> = {
+  // Objects whose own properties the runtime can copy without running code.
+  "%plain": c => c.kind === "object" && !c.accessors.size && !c.host && !c.standIn,
+  "%host": c => c.host,
+  "%remote": c => c.host || c.standIn,
+  "%shared": c => c.shared,
+  "%closure": c => c.code && !c.singleton,
+  "%ordinary": c => c.singleton?.prototype,
+  "%constructor": c =>
+    (c.singleton
+      ? c.singleton.prototype
+      : c.code &&
+        !c.code.fn.prelude &&
+        c.code.fn.node.type !== "ArrowFunctionExpression" &&
+        !c.code.fn.node.async &&
+        !c.code.fn.node.parent?.method) && !c.code?.fn.node.generator,
+};
+/** Whether objects of different classes in these types may be one built-in. */
+export const mayAlias = (a: Type, b: Type) =>
+  a.cls.some(c => c.host || c.inherited) && b.cls.some(c => c.shared && !c.inherited);
+export const hasBigInt = (t: Type) => t.cls.some(c => c.kind === "bigint");
 export const TYPEOF = Object.keys(KINDS).filter(k => k[0] !== "%");
 
 /** A type of a signature. */
@@ -332,8 +367,7 @@ export interface Kind {
 
 export function kindPart(t: Type, kind: string | Kind, holds: boolean): Type {
   if (typeof kind !== "string") return filter(t, holds ? kind.bits : ~kind.bits, c => kind.has(c) === holds);
-  // Objects whose own properties the runtime can copy without running code.
-  if (kind === "%plain") return filter(t, holds ? 0 : ~0, c => (c.kind === "object" && !c.accessors.size) === holds);
+  if (kind in CLASS_TESTS) return filter(t, holds ? 0 : ~0, c => !!CLASS_TESTS[kind](c) === holds);
   const [bits, kinds] = KINDS[kind];
   return filter(
     t,

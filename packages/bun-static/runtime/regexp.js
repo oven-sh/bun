@@ -300,6 +300,25 @@ class PatternCompiler {
       extend(pair(fork, n * (round.length + 2) + (max === UNBOUNDED ? 2 : 0), out), round);
     return max === UNBOUNDED ? pair(JUMP, -(round.length + 2), out) : out;
   }
+  /** For a pattern that the engine will match, where parsing has stopped halfway. */
+  findGroups() {
+    "use shared";
+    this.groups = 1;
+    this.at = this.names.length = 0;
+    for (let classes = 0; this.at < this.source.length;) {
+      const c = this.source.charAt(this.at++);
+      if (c === "\\") this.at++;
+      else if (c === "[" && (!classes || this.flags.includes("v"))) classes++;
+      else if (classes) classes -= +(c === "]");
+      else if (c !== "(") continue;
+      else if (!this.eat("?")) this.groups++;
+      else if (this.eat("<") && !this.eat("=") && !this.eat("!")) {
+        const name = this.until(">");
+        if (this.names.includes(name) || name.includes("\\")) this.error = "this group name";
+        this.names[this.groups++] = name;
+      }
+    }
+  }
   alternatives() {
     "use shared";
     let first = newList();
@@ -324,6 +343,7 @@ class Pattern {
     const body = pair(MATCH, 0, extend(compiler.unicode ? pair(BOUNDARY, 2) : newList(), compiler.alternatives()));
     if (compiler.at < source.length) compiler.invalid();
     if (2 * compiler.groups > compiler.scratch) compiler.error = "a pattern this large";
+    if (compiler.error) compiler.findGroups();
     const ranges = newList();
     const needsOne = firstCharacters(body, 0, ranges, new Uint8Array(body.length));
     const first = runOf(ranges);
@@ -357,6 +377,7 @@ function recentPattern(source, flags) {
   if (recent) return recent;
   if (recentPatterns.size === 64) recentPatterns.clear();
   const pattern = new Pattern(source, flags);
+  if (__mixed && pattern.error) ask("checking a pattern", source, flags);
   recentPatterns.set(key, pattern);
   return pattern;
 }
@@ -383,8 +404,17 @@ Object.defineProperty(RegExp.prototype, "lastIndex", {
   },
 });
 
+function searchInEngine({ source, flags, error, groups }, s, from, sticky) {
+  "use shared";
+  if (!__mixed || groups > 128 || flags.includes("d") || error.includes("group name")) $c_sys_trap(error);
+  const kept = [...flags].filter(flag => flag !== "g" && flag !== "y").join("");
+  const found = ask("this pattern", source, kept + (sticky ? "dy" : "dg"), s, from);
+  if (!found) return -1;
+  found.split(",").forEach((position, n) => $c_re_set(n, position | 0));
+  return $c_re_capture(0);
+}
 function search(pattern, s, from, sticky) {
-  if (pattern.error) $c_sys_trap(pattern.error);
+  if (pattern.error) return searchInEngine(pattern, s, from, sticky);
   return $c_re_search(pattern.code, s, from, +sticky);
 }
 function advance(re, s) {

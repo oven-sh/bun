@@ -1,4 +1,5 @@
 // SSA with types and ownership to the low-level IR.
+import { hasDirective } from "./lower";
 import {
   NO,
   NOTHING,
@@ -124,6 +125,8 @@ interface Value {
 }
 
 const NUMBER_TAG = 5;
+/** For the frames between two checks, and for the runtime. */
+const STACK_RESERVE = 8 << 20;
 const DEAD = IMMORTAL | 9;
 const MAX_DESTRUCTOR_DEPTH = 256;
 const OPERATORS: Record<string, (a: Node, b: Node) => Node> = {
@@ -312,7 +315,15 @@ export class Emitter {
       let code =
         arm.how === "trap"
           ? this.#trap(arm.error ?? `${i.op} on this kind of value`)
-          : seq(this.#checkChange(arm, narrowed), body(arm, narrowed));
+          : arm.how === "host"
+            ? seq(
+                this.#call(
+                  arm.target!,
+                  [undefined, narrowed, i.args[2] && this.#value(i.args[2]), this.#value(i.args[1])],
+                  i.op === "set" ? this.#discard : undefined,
+                ),
+              )
+            : seq(this.#checkChange(arm, narrowed), body(arm, narrowed));
       if (arm.key !== undefined) {
         keyed.push([this.#equals(this.#value(i.args[1]), this.#literal(arm.key)), code]);
         continue;
@@ -334,7 +345,7 @@ export class Emitter {
     const attributes = this.#attributes(object, c);
     const key = i.op === "set" || i.op === "delete" ? as(this.#value(i.args[1]), "V") : 0;
     let exists = arm.how === "computed" ? native("reflect_has", object.code, key, 1) : NO;
-    if (arm.how === "element" && key)
+    if ((arm.how === "element" && key) || i.op === "put")
       exists = seq(
         set(INDEX, this.#index(this.#value(i.args[1]))),
         choose(
@@ -347,9 +358,18 @@ export class Emitter {
     const implicit = c.code || c.proto === this.plan.inference.snapshot.realm.RegExp.prototype;
     if (i.op === "delete" && implicit) exists = YES;
     else if (arm.field) exists = c.has(arm.field.key) ? YES : this.#isPresent(this.#loadField(object, arm.field));
-    return when(
+    const removes =
+      arm.how === "length" && i.op === "set"
+        ? seq(set(INDEX, this.#index(this.#value(i.args[2]))), inBounds(object))
+        : +/^(delete|pop|shift|truncate)$/.test(i.op);
+    if (!key ? i.op !== "push" && i.op !== "put" : arm.how === "length") exists = YES;
+    const refuses = and(
       unlikely(ne(load(attributes), 0)),
-      native("check_change", addressOf(attributes), key, exists, +(i.op === "delete")),
+      native("refuses_change", addressOf(attributes), key, exists, removes),
+    );
+    return this.#typeError(
+      refuses,
+      i.op === "delete" ? "Unable to delete property." : "Attempted to assign to readonly property.",
     );
   }
   #trap(what: string) {
@@ -368,7 +388,11 @@ export class Emitter {
     if (rep === "N") return choose(isInteger(code), ne(code, 0), isTrue);
     const reference =
       type.bits & T.STRING ? or(type.cls.length ? ne(this.#tagAt(code), STRING_TAG) : NO, ne(lengthOf(code), 0)) : YES;
-    const other = choose(type.bits & ~(T.NUMBER | T.STRING) ? isReference(code, "P") : YES, reference, isTrue);
+    const other = choose(
+      type.bits & ~(T.NUMBER | T.STRING) ? isReference(code, "P") : YES,
+      and(...type.cls.filter(c => c.falsy).map(c => ne(this.#tagAt(code), this.plan.tags.get(c) ?? 0)), reference),
+      isTrue,
+    );
     return rep === "V" ? choose(isNumber(code), isNonzero(unbox(code)), other) : other;
   }
   #double(v: Value) {
@@ -489,10 +513,18 @@ export class Emitter {
     if (!block.guarded && !this.ownership.guarded.has(this.#instance)) return [call("uncaught", []), OOPS];
     return block.handler ? this.#edge(block, block.handler) : this.#return();
   }
+  /** Before the instruction has done anything with the operands that it consumes. */
+  #throw(raise: Code): Code {
+    const { ownership } = this;
+    const i = this.#instr;
+    return [
+      raise,
+      i.args.map((v, n) => ownership.tracked(v) && ownership.consumes(i, n) && this.#release(this.#value(v))),
+      this.#unwind(),
+    ];
+  }
   #typeError(failed: Node, message: string) {
-    return (
-      failed !== NO && when(unlikely(failed), [call("type_error", [int(this.image.address(message))]), this.#unwind()])
-    );
+    return failed !== NO && when(unlikely(failed), this.#throw(call("type_error", [int(this.image.address(message))])));
   }
 
   // Storage
@@ -790,7 +822,7 @@ export class Emitter {
       once(as(b, "V"), y => {
         let same = eq(x, y);
         if (common.bits & T.STRING && either & T.STR) {
-          const text = constantOf(b.type)?.value as string | undefined;
+          const text: string | undefined = b.type.cls.length ? undefined : constantOf(b.type)?.value;
           const matches =
             text === ""
               ? YES
@@ -830,7 +862,7 @@ export class Emitter {
   #steps(arm: Arm, object: Value, [step, ...rest]: Step[]): Code {
     if (!step || ("accessor" in step && !arm.target)) return this.#result(this.#literal(undefined));
     if ("value" in step) return this.#result(this.#literal(step.value));
-    if ("accessor" in step) return this.#call(arm.target!, [undefined, object]);
+    if ("accessor" in step) return this.#call(arm.target!, [this.#literal(arm.accessor), object]);
     const holder = this.#holder(object, step);
     if (!step.optional && isNever(step.field.type)) return this.#unreachable();
     const found = this.#loadField(holder, step.field);
@@ -962,6 +994,7 @@ export class Emitter {
         const checks = doubtful.map(v =>
           when(unlikely(not(isReference(as(v, "V")))), this.#trap("this operand of a built-in")),
         );
+        if (i.x === "host_bytes") for (const held of a.type.cls) this.shared.add(held);
         const code = primitive(i.x, ...operands);
         return [checks, this.#hasVariable(i) ? this.#made(code, plan.rep(result)) : code];
       }
@@ -999,7 +1032,22 @@ export class Emitter {
           if (arm.how === "length") return this.#made(lengthOf(o.code), "i64");
           if (arm.how === "computed")
             return [
-              set(OTHER, native("reflect_get", o.code, as(b, "V"), +(i.op === "ownValue"))),
+              set(
+                OTHER,
+                native("reflect_get", o.code, as(b, "V"), i.node?.access === "peek" ? 2 : +(i.op === "ownValue")),
+              ),
+              // The runtime finds these for any read of the class.
+              plan.tags.has(plan.inference.classes.get("inherited")!) &&
+                !i.type.cls.some(c => c.inherited) &&
+                when(
+                  unlikely(
+                    and(
+                      isReference(OTHER),
+                      eq(this.#tagAt(OTHER), plan.tags.get(plan.inference.classes.get("inherited")!)!),
+                    ),
+                  ),
+                  this.#trap("a computed read of a member of a built-in prototype"),
+                ),
               this.#result({ code: OTHER, rep: "V", type: i.type }),
             ];
           if (this.#integers?.hits.has(i)) {
@@ -1028,7 +1076,7 @@ export class Emitter {
       case "set":
         return this.#dispatch(a, i.arms, (arm, o) => {
           const cls = arm.type.cls[0];
-          if (arm.target) return this.#call(arm.target, [undefined, o, c], this.#discard);
+          if (arm.target) return this.#call(arm.target, [this.#literal(arm.accessor), o, c], this.#discard);
           if (arm.field) return !(i.x === "declare" && cls.has(keyOf(i.args[1])!)) && this.#storeField(o, arm.field, c);
           if (arm.how === "computed") return native("reflect_set", o.code, as(b, "V"), as(c, "V"), +!!i.x);
           if (arm.how === "length")
@@ -1161,6 +1209,7 @@ export class Emitter {
           ]),
         );
       case "object":
+      case "box":
       case "closure":
       case "cell": {
         const keys: Key[] = i.x?.keys ?? [];
@@ -1300,6 +1349,19 @@ export class Emitter {
         const moved = !live.has(base(v)) && !borrowed.has(base(v)) && held.delete(base(v));
         if (!moved) code.push(this.#retain(this.#value(v)));
       });
+      if (this.plan.recursions.has(i))
+        code.push(
+          when(
+            unlikely(
+              below(
+                slot("top", 4),
+                RUNTIME.STACK_BOTTOM +
+                  (hasDirective(this.plan.owner.get(i)!.fn, "use reserve") ? STACK_RESERVE / 2 : STACK_RESERVE),
+              ),
+            ),
+            this.#throw(call("stack_overflow", [])),
+          ),
+        );
       if (this.#integers) code.push(guessed.has(i) ? this.#guess(i) : this.#operation(i));
       else if (guessed.has(i) || hits.has(i))
         code.push(label(`before${i.id}`), this.#operation(i), label(`after${i.id}`));
@@ -1383,6 +1445,9 @@ export class Emitter {
       attributes,
       isError ? image.keySet(unlisted) : 0,
       implicit,
+      image.keySet(c.findsInherited ? [...plan.inference.inherited.keys()] : [], n =>
+        image.address([...plan.inference.inherited.values()][n]),
+      ),
       +unordered,
       +!!c.delegate,
     ];
@@ -1453,6 +1518,8 @@ export class Emitter {
 
     const [makeError, error] = this.#invoke(roots.newTypeError, [undefined, undefined, this.#typed(p, T.make(T.ATOM))]);
     define("type_error", [p], [makeError, store(this.#thrown, as(error, "V")), store(this.#throwing, YES)]);
+    const [makeOverflow, overflow] = this.#invoke(roots.newStackOverflow, []);
+    define("stack_overflow", [], [makeOverflow, store(this.#thrown, as(overflow, "V")), store(this.#throwing, YES)]);
     const [report] = this.#invoke(roots.uncaught, [
       undefined,
       undefined,
@@ -1474,12 +1541,12 @@ export class Emitter {
       stored.map(({ type, at }) => this.#release(this.#typed(load(at), type), true)));
     procedures.push(...compilePatterns(image));
 
-    const descriptions = new Uint32Array(12 * (plan.tags.size + 16));
+    const descriptions = new Uint32Array(13 * (plan.tags.size + 16));
     for (const c of classes) {
-      if (c.reflected) descriptions.set(this.#description(c), 12 * plan.tags.get(c)!);
+      if (c.reflected) descriptions.set(this.#description(c), 13 * plan.tags.get(c)!);
       descriptions.set(
         [+plan.weaklyHeld.has(c), image.address(acyclic && plan.cyclic.has(c) ? c.name : "")],
-        12 * plan.tags.get(c)! + 10,
+        13 * plan.tags.get(c)! + 11,
       );
     }
     const unique = heap.filter(c => !this.shared.has(c) && !c.statics.length && !plan.cyclic.has(c));

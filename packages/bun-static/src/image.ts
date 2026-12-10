@@ -137,7 +137,8 @@ export class Image {
     const flags = (c.singleton ? entries : [...properties]).flatMap(([key, d]) =>
       flagsOf(d) ? [this.key(key), flagsOf(d), 0] : [],
     );
-    if (!Object.isExtensible(object)) flags.push(2, Object.isFrozen(object) ? 6 : Object.isSealed(object) ? 4 : 0, 0);
+    if (Object(object) === object && !Object.isExtensible(object))
+      flags.push(2, Object.isFrozen(object) ? 6 : Object.isSealed(object) ? 4 : 0, 0);
     if (attributes && flags.length)
       this.#words(at + attributes, this.array([flags.length / 3, flags.length / 3, 0, ...flags]));
     if (!entries.length) return;

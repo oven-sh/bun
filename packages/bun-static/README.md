@@ -15,19 +15,38 @@ bun cli.ts app.ts -o app --explain
 **The build runs the program's top-level code**, up to the first statement that touches the outside world.
 As with a build script, only compile code that you would run.
 With `--assume-env`, reading `process.env` does not count as touching it: the variables read are taken to be unset,
-and the static program does not start if one is set. An alias of `process.env` made during the build cannot be read at run time.
+and the executable refuses to start if one is set. An alias of `process.env` made during the build cannot be read at run time.
 
 ## Tiers
 
-| What cannot be static                                   | By default                                          | With `--strict` |
-| ------------------------------------------------------- | --------------------------------------------------- | --------------- |
-| Found by the build                                      | The whole program is compiled with AOT              | A build error   |
-| Reached at run time, before any output                  | The program starts over in AOT, in the same process | Exit code 70    |
-| Reached after output, or after reading a pipe or device | **Exit code 70**                                    | Exit code 70    |
+Static code runs on a stack of its own. The engine starts the first time that it is needed, and the two then take turns.
 
-`--allow-traps` moves most of the first row into the other two, so that a rare path does not cost the whole program its tier.
-Static code cannot call into the engine yet: there is no fallback for one function or one object.
-Neither tier loads `.env` or `bunfig.toml`. `BUN_STATIC_STATS=1` prints the reason for starting over.
+| What cannot be static                                                                                                                           | Where it runs                                                        |
+| ----------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------- |
+| An operation: a host API, a built-in that `runtime/` lacks, BigInt arithmetic, the calendar                                                     | That call, in the engine                                             |
+| Syntax, or something done to an object that the program makes at run time                                                                       | That function or top-level statement, in AOT. The build prints which |
+| What the two tiers cannot share, such as a changed built-in, direct `eval`, a worker, `AsyncLocalStorage`, `WeakRef` or examining `error.stack` | The whole program, in AOT. The build prints why                      |
+| One of the aborts under [Limits](#limits)                                                                                                       | **Nowhere: exit code 70**                                            |
+
+`--strict` leaves the engine out, so the first three are build errors, or aborts where they depend on the input.
+`--allow-traps` turns most of the third row into aborts. `BUN_STATIC_STATS=1` prints when the engine starts.
+Neither tier loads `.env` or `bunfig.toml`.
+
+An object of the engine is a handle in static code (`runtime/host.js`). A static object is a `Proxy` in the engine
+(`runtime/engine.js`), and a typed array shares its bytes. Whatever may reach the engine is inferred to be changed in any way,
+**which slows it down even on runs that never start the engine**, and can exhaust inference. Printing only counts as reading.
+
+Where the tiers meet:
+
+- A wrapper cannot be sealed, extended as a class, or given another prototype or an accessor by the engine. That aborts.
+- The engine gets a copy of a date or a pattern, so its changes to the time or to `lastIndex` are lost. Each tier has its own `process.env` and `process.argv`.
+- So are properties that the engine adds to those, to a promise or to a buffer, and its detaching of a static buffer.
+- A static getter or setter aborts on a receiver that would not find it, such as a `Proxy`.
+- Native code may not take a wrapper for the array, map or async generator that it stands for, and may print it as `{}`.
+- A built-in object other than a function is another key of a `Map` once it has come back from the engine.
+- The build finds changes to built-ins in moved code by their spelling, and can miss one. Static code then does not see it.
+- A promise takes more ticks to settle across the border, and static frames are in no stack trace.
+- A cycle through both heaps is never freed, and neither is a static key of a `WeakMap` that moved code makes. A wrapper is freed only after the current turn of the event loop.
 
 ## Design
 
@@ -97,17 +116,19 @@ those keys, or `@function` for the arrays, closures and empty objects made in it
 
 ## Results
 
-Against `bun compile` of the same build (release, LTO), with `--allow-traps --assume-env` and the signatures of `bench/signatures`.
+Against `bun compile` of the same build (release, LTO), with `--assume-env` and the signatures of `bench/signatures`.
 Geometric means of medians of 7 runs. The compiler was tuned on all of these programs. The ARM64 host was shared and busy.
 
-| Programs                              | x64 CPU | x64 peak MB | ARM64 CPU | ARM64 peak MB |
-| ------------------------------------- | ------- | ----------- | --------- | ------------- |
-| 28 npm packages that stay static      | 0.66x   | 65 → 7.3    | 0.64x     | 87 → 9.5      |
-| 4 npm packages that start over in AOT | 0.99x   | 62 → 59     | 1.01x     | 82 → 83       |
-| 10 from JetStream and acorn           | 1.03x   | 63 → 7.6    | 1.04x     | 80 → 9.3      |
-| 8 of `bench/programs`                 | 0.50x   | 191 → 17.5  | 0.59x     | 206 → 19.1    |
+| Programs                                     | x64 CPU | x64 peak MB | ARM64 CPU | ARM64 peak MB |
+| -------------------------------------------- | ------- | ----------- | --------- | ------------- |
+| 32 npm packages, of which 2 start the engine | 0.70x   | 60 → 8.8    | 0.68x     | 86 → 10.6     |
+| 10 from JetStream and acorn                  | 1.05x   | 57 → 7.5    | 0.99x     | 78 → 8.4      |
+| 8 of `bench/programs`                        | 0.50x   | 178 → 19.7  | 0.53x     | 208 → 19.6    |
 
-On x64, six of the 28 are slower than AOT, lodash by 1.9x. crypto, navier-stokes and json are 2.5x to 2.9x slower.
+On x64, seven of the 32 are slower than AOT, lodash by 2x. crypto, navier-stokes and json are 2.5x to 2.9x slower.
+
+Of 660 programs of `test/aot/parallel` that need more than `--strict` had, and that the bridge was not developed on, 274 match Bun,
+309 go to AOT whole, **51 abort and 25 give another result**. One does not build.
 
 ## Results with signatures
 
@@ -216,15 +237,14 @@ CPU seconds over all threads / peak RSS in MB, median of 7 interleaved runs on 1
 
 ## Limits
 
-- **Refused by the build:** Bun, Node and Web APIs other than those in `HOST` of `runtime/library.js`. `eval`, `Proxy`, `BigInt`,
-  `Date` objects, async generators, `error.stack`, extending `Array`, replacing a built-in, and classes, symbols
-  and accessor descriptors made at run time. A run-time prototype other than one plain object. `--allow-traps` turns most of these into aborts.
+- **Refused by `--strict`:** Bun, Node and Web APIs other than those in `HOST` of `runtime/library.js`. `eval`, `Proxy`, `BigInt`,
+  `Date` objects, async generators, `error.stack`, extending `Array`, replacing a built-in, and classes and accessor descriptors made at run time. A run-time prototype other than one plain object. `--allow-traps` turns most of these into aborts.
 - A module that calls the host while it initializes, `Math.random()` included, moves all later initialization to run time,
-  where its classes are then refused.
-- **Aborts when reached, which input can cause:** a computed key that finds a member of a built-in prototype
-  (`words["constructor"]`), stack overflow, a store to something read-only, wrapper objects, `console.log` of an object,
-  `for...in` or a computed key through a prototype made at run time,
-  a store at a negative index into an array of a value class, some case folding outside of ASCII, and the other `unsupported` messages of the runtime.
+  where most classes then go to the engine.
+- **Aborts when reached, which input can cause:** the computed key `"__proto__"`, calling a member of `Object.prototype` that a computed key found,
+  a computed name on an array, an index that is no integer or is above 2^29, `Object(primitive)`,
+  `for...in` or a computed key through a prototype made at run time, and the other `sys_trap` and `unsupported` messages of the runtime.
+- A tail call uses stack, so a few million of them in a row throw a `RangeError`.
 - **Differs silently:** the text of errors that the engine throws, some TDZ and `super()` errors, patched iteration
   protocols, and other corners. `test/corpus.ts` lists the programs that differ.
 - A weak collection keeps a key that is in a cycle, in a second weak collection or held by its value, until the collection is freed.
@@ -237,11 +257,10 @@ Known bugs:
 
 - `test/test262.ts` lists the tests that give a wrong answer.
 - Needless aborts: most array methods on an object that is only like an array.
-- Needless aborts: `sort` and `fill` on a sealed array.
 - The static tier resolves the `development` export condition, and AOT does not.
 - The static tier ignores `tsconfig.json` for an entry that imports no file, and AOT does not.
 - `o[key] += await x` converts an object `key` twice.
-- The image is read from `/proc/self/exe`, so an executable that cannot read itself, or that `ld.so` starts, has no static tier.
+- The image is read from `/proc/self/exe`, so an executable that cannot read itself, or that `ld.so` starts, does not run.
 - Needless refusals: copying into `process.env`.
 
 ## Test and measure

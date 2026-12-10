@@ -103,6 +103,61 @@ INLINE i64 hash_value(V v) {
 
 #include "object.h"
 
+// The engine
+
+static void host_number(f64 number) { mailbox().outgoing.append({ number }); }
+static void host_text(P s) {
+  Mailbox& box = mailbox();
+  auto copy = [&] { return IS_WIDE(s) ? String(std::span((const char16_t*)DATA(s), LEN(s))) : String(std::span((const Latin1Character*)DATA(s), LEN(s))); };
+  if ((u64)s < HEAP) return box.outgoing.append({ 0, box.constants.ensure(P_R(s), copy).iterator->value });
+  if (LEN(s) < 1024) return box.outgoing.append({ 0, copy() });
+  if (s != box.longString) {
+    retain(s);
+    if (P old = std::exchange(box.longString, s)) str_release(old);
+    box.longText = copy();
+  }
+  box.outgoing.append({ 0, box.longText });
+}
+// The engine may destroy the buffer on any thread.
+static RefPtr<JSC::ArrayBuffer> share_bytes(P bytes) {
+  return JSC::ArrayBuffer::createFromBytes({ (const u8*)DATA(bytes), LEN(bytes) }, createSharedTask<void(void*)>([bytes](void*) {
+    Locker locker(mailbox().lock);
+    mailbox().releasedBytes.append(bytes);
+  }));
+}
+static void host_bytes(P bytes) {
+  retain(bytes);
+  mailbox().outgoing.append({ .wrap = share_bytes, .bytes = bytes });
+}
+static void host_switch(void) {
+  enterStack(&programStack, (u64)engineStack & -16, continueEngine);
+  Locker locker(mailbox().lock);
+  for (P bytes : std::exchange(mailbox().releasedBytes, {})) V_release(P_V(bytes), 0);
+}
+static f64 host_take_number(void) { return purify(mailbox().incoming[mailbox().taken++].number); }
+static P host_take_text(void) {
+  const String& text = mailbox().incoming[mailbox().taken++].text;
+  if (text.isEmpty()) return EMPTY;
+  P s = str_new(text.length(), !text.is8Bit());
+  copy_bytes(DATA(s), text.is8Bit() ? (P)text.span8().data() : (P)text.span16().data(), text.sizeInBytes());
+  return s;
+}
+
+// A key at or above HEAP is a string, so a new symbol goes behind the image, and is never freed.
+static u64 symbol_bytes;
+static P symbol_new(P example) {
+  P symbol = (P)IMAGE + program.data_size + symbol_bytes;
+  if (!(symbol_bytes % SEGMENT) && (symbol >= (P)CODE || mprotect(symbol, SEGMENT, PROT_READ | PROT_WRITE))) die("out of memory: too many symbols");
+  symbol_bytes += 16;
+  HEADER(symbol) = HEADER(example);
+  return symbol;
+}
+// Null if that object of the image is no symbol, and undefined behind the last one.
+static P symbol_at(P example, u64 n) {
+  P o = R_P(((R*)R_P(program.objects))[n]);
+  return !o || TAG(o) == TAG(example) ? o : (P)1;
+}
+
 // The process
 
 static i64 sys_argc(void) { return argumentCount; }
@@ -116,7 +171,6 @@ static void assume_unset(P name) {
 static void sys_write(int fd, P s) {
   u64 length;
   char* bytes = str_encode(s, &length);
-  hasEffects = true;
   for (u64 at = 0; at < length;) {
     i64 written = write(fd, bytes + at, length - at);
     pollfd writable { fd, POLLOUT, 0 };
@@ -136,8 +190,6 @@ static P sys_read(P path) {
   read_error = errno;
   dealloc(name);
   if (!file) return 0;
-  struct stat status;
-  hasEffects |= syscall(SYS_fstat, fileno(file), &status) || !(S_ISREG(status.st_mode) || S_ISDIR(status.st_mode));
   Vector bytes = {};
   for (length = 0; length == bytes.capacity * 4; length += fread((u8*)bytes.items + length, 1, bytes.capacity * 4 - length, file)) vector_grow(&bytes);
   read_error = errno;
@@ -201,6 +253,8 @@ static void start(void) {
   generated(program.run);
   if (CHECKING) {
     generated(program.release_globals);
+    V_release(P_V(mailbox().longString), 0);
+    for (u64 at = 0; at < symbol_bytes; at += 16) clear_any((P)IMAGE + program.data_size + at);
     for (R* o = (R*)R_P(program.objects); *o; o++) clear_any(R_P(*o));
     for (u64 before = -1; program.has_cycles && before != live_allocations(); collect_cycles()) before = live_allocations();
     if (live_allocations()) die("memory leak");

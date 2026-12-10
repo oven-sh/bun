@@ -232,7 +232,7 @@ export function resolve(program: Node, prelude: boolean): Fn {
       if (!isDefault || v?.kind === "param") node.v = v;
     }
   }
-  for (const id of written) if (id.v) id.v.reassigned = true;
+  for (const id of written) if (id.v) id.written = id.v.reassigned = true;
   for (const { node, scope } of uses) {
     let v: Var | undefined = node.v;
     if (!v) continue;

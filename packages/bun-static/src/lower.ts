@@ -12,6 +12,9 @@ export interface Code {
   root: Closure;
   /** The entry that continues a suspended generator or async function. */
   resume?: RegBlock;
+  /** Of a class made at run time. All of its evaluations share one, and an instance points at the closure that has the variables. */
+  prototype?: object;
+  sharesCaptures?: boolean;
 }
 
 /** As an argument count: the arguments come as one array. */
@@ -34,6 +37,8 @@ const READY = HIDDEN + "ready";
 const STATE = HIDDEN + "state";
 const captureKey = (v: Var) => `${HIDDEN}${v.name}_${v.id}`;
 export const capturedName = (key: Key) => String(key).match(`^${HIDDEN}(\\D.*)_\\d+$`)?.[1];
+const classKey = (n: Node) => `${HIDDEN}class ${n.start}`;
+export const isClassKey = (key: Key) => typeof key === "string" && key.startsWith(`${HIDDEN}class `);
 const implicitVar = (fn: Fn, name: string) => fn.scope.parent!.vars.get(name);
 
 export const isVariadic = (fn: Fn) =>
@@ -42,13 +47,15 @@ export const usesThis = (fn: Fn) => !!implicitVar(fn, "this")?.refs.length;
 /** Whether a method looks like a part of a constructor. */
 export const initializesThis = ({ prelude, node }: Fn) =>
   !prelude &&
+  isFunction(node) &&
   !node.async &&
   !node.generator &&
   node.type !== "ArrowFunctionExpression" &&
   node.body.body.filter((s: Node) => s.expression?.left?.object?.type === "ThisExpression").length > 2;
 export const takesKey = (fn: Fn) =>
   fn.node.params?.some((p: Node) => p.v?.refs.some(({ node }: Var["refs"][0]) => node.parent.property === node));
-export const hasDirective = (fn: Fn, text: string) => fn.prelude && fn.node.body.body?.[0]?.directive === text;
+export const hasDirective = (fn: Fn, text: string) =>
+  fn.prelude && !!fn.node.body.body?.some?.((s: Node) => s.directive === text);
 
 let nextSite = 1;
 
@@ -87,6 +94,21 @@ export class Lowering {
     this.self = this.emit("param", [], 0);
     this.receiver = this.emit("param", [], 1);
     const args = Array.from({ length: argc === SPREAD ? 1 : argc }, (_, i) => this.emit("param", [], i + 2));
+    if (code.sharesCaptures && [...fn.free].some(v => !this.global(v))) {
+      this.self = this.get(this.receiver, this.const(classKey(n.parent.parent.parent)));
+      this.if(this.self, undefined, () =>
+        this.end("throw", [
+          this.emit("native", [this.const("a method of a run-time class on another object")], "sys_trap"),
+        ]),
+      );
+    }
+    if (code.prototype) this.emit("set", [this.receiver, this.const(classKey(fn.classNode)), this.self], "define");
+    const given = { regs: args, spread: argc === SPREAD };
+    if (fn.parent && snapshot.units.has(n)) {
+      this.end("ret", [this.runInEngine(n, given)]);
+      return;
+    }
+    if (snapshot.mixed && code.root.fn === fn && snapshot.paths.has(code.root.native)) this.forwardIfRemote(given);
     if (n.async && n.generator) this.unsupported("async generators");
     const expected = code.root.fn === fn && code.root.receiver;
     if (expected) {
@@ -107,7 +129,7 @@ export class Lowering {
       else {
         this.enter(fn.scope);
         if (fn.classNode && !fn.classNode.superClass) this.classFields();
-        this.parameters({ regs: args, spread: argc === SPREAD });
+        this.parameters(given);
         if (expected && n.params[0]?.name === "f") this.emit("callable", [this.holder(n.params[0].v)]);
         if (n.generator) this.afterYield(this.suspend());
         if (n.expression) return this.return(this.expr(n.body));
@@ -118,7 +140,7 @@ export class Lowering {
     if (n.async) {
       this.promise = this.helper("newPromise");
       this.suspend();
-      this.try(true, body, error => this.helper("rejectPromise", this.promise, error));
+      this.try(true, body, error => this.helper(fn.parent ? "rejectPromise" : "rejectModule", this.promise, error));
     } else body();
     this.end("ret", [this.const(undefined)]);
     if (this.suspensions.length) this.splitCoroutine();
@@ -153,10 +175,13 @@ export class Lowering {
     if (this.handling.handler) this.fallInto();
   }
   const(value: unknown) {
-    return typeof value === "bigint" ? this.unsupported("BigInt") : this.emit("const", [], value);
+    return typeof value === "bigint" && !this.snapshot.mixed
+      ? this.unsupported("BigInt")
+      : this.emit("const", [], value);
   }
-  unsupported(what: string) {
-    return this.emit("unsupported", [], what);
+  /** `subjects` are the objects that it would not be unsupported for if they were the engine's. */
+  unsupported(what: string, ...subjects: Reg[]) {
+    return this.emit("unsupported", subjects, what);
   }
   helper(name: string, ...args: Reg[]) {
     return this.emit("call", [this.const(this.snapshot.prelude(name)), this.const(undefined), ...args], {});
@@ -356,6 +381,7 @@ export class Lowering {
   }
   write(id: Node, value: Reg): unknown {
     const v: Var | undefined = id.v;
+    if (!v && !(id.name in this.snapshot.realm)) return this.read(id);
     if (!v) return this.unsupported(`assignment to the global ${id.name}`);
     this.checkReady(id);
     if (v.kind === "const" || v.kind === "self")
@@ -443,6 +469,60 @@ export class Lowering {
 
   // Functions
 
+  helperWith(name: string, first: Reg[], { regs, spread }: Args) {
+    const all = spread ? [this.helper("append", this.emit("array", first), regs[0])] : [...first, ...regs];
+    return this.emit("call", [this.const(this.snapshot.prelude(name)), this.const(undefined), ...all], { spread });
+  }
+  /** A built-in that needs to look into an object of the engine leaves the whole call to the engine. */
+  forwardIfRemote(args: Args) {
+    const { native, inspects = [] } = this.code.root as Closure & { native: Function };
+    const operands = inspects.map(n =>
+      args.spread ? this.get(args.regs[0], this.const(n)) : (args.regs[n] ?? this.const(undefined)),
+    );
+    const isMethod = usesThis(this.fn) && !native.prototype && !/^(call|apply|bind)$/.test(this.fn.name);
+    const first = () =>
+      native.prototype
+        ? [this.const("new"), this.const(native)]
+        : [this.const("call"), this.const(native), isMethod ? this.receiver : this.const(undefined)];
+    for (const operand of isMethod ? [this.receiver, ...operands] : operands)
+      this.if(this.is(operand, /^(define|assign|freeze|set)/.test(native.name) ? "%host" : "%remote"), () =>
+        this.end("ret", [this.helperWith("engine", first(), args)]),
+      );
+  }
+  runInEngine(n: Node, args: Args = { regs: [], spread: false }): Reg {
+    const unit = this.snapshot.units.get(n)!;
+    const captures = unit.variables.filter(v => !this.global(v));
+    if (!captures.every(v => this.fn.free.has(v)))
+      return this.unsupported("this variable in code that runs in the engine");
+    const { block, self } = this;
+    const resume = (this.block = { instrs: [], succs: [], handler: null, guarded: false });
+    const { handling, scopes } = this;
+    Object.assign(this, { handling: { handler: null, guarded: false }, scopes: [], self: this.emit("param", [], 0) });
+    const [index, writes, value] = [2, 3, 4].map(position => this.emit("param", [], position));
+    unit.variables.forEach((v, position) =>
+      this.if(this.emit("seq", [index, this.const(position)]), () => {
+        if (unit.written.has(v)) this.if(writes, () => void this.write({ v }, value));
+        this.end("ret", [this.read({ v })]);
+      }),
+    );
+    this.end("ret", [this.const(undefined)]);
+    Object.assign(this, { block, self, handling, scopes });
+    const variables = this.emit(
+      "closure",
+      captures.map(v => this.holder(v)),
+      { code: { ...this.code, resume }, keys: captures.map(captureKey) },
+    );
+    const [callee, receiver] = [
+      n.fn?.self?.refs.length ? self : this.const(undefined),
+      n.fn && usesThis(n.fn) ? this.receiver : this.const(undefined),
+    ];
+    const isUnique = this.code.root.fn === this.fn || (!captures.length && callee !== self);
+    return this.helperWith(
+      "runInEngine",
+      [this.const(unit.id), variables, this.const(isUnique ? nextSite : 0), callee, receiver],
+      args,
+    );
+  }
   topLevel() {
     for (const v of this.fn.scope.vars.values()) {
       if (v.captured || !v.refs.some(r => r.node.start >= this.snapshot.rest[0]?.start)) continue;
@@ -508,6 +588,48 @@ export class Lowering {
       { code, keys: captures.map(captureKey) },
     );
   }
+  class(n: Node): Reg {
+    const { snapshot } = this;
+    const { root } = this.code;
+    const members: Node[] = n.body.body;
+    if (
+      !snapshot.mixed ||
+      n.superClass ||
+      (n.id && n.type === "ClassExpression") ||
+      members.some(m => m.static || m.computed || !m.key || m.key.slot)
+    )
+      return this.unsupported("a class created at run time");
+    const methods = members.filter(m => m.type === "MethodDefinition" && m.kind !== "constructor");
+    if (!(n.prototypes ??= new Map()).has(root)) {
+      const prototype = Object.create(snapshot.realm.Object.prototype, {
+        constructor: { get: snapshot.prelude("slotGetter")(classKey(n)) },
+      });
+      for (const {
+        kind,
+        value: { fn, params },
+      } of methods) {
+        const f = snapshot.prelude("placeholder")(
+          fn.name,
+          params.slice(0, params.findIndex((p: Node) => /^(Assignment|Rest)/.test(p.type)) >>> 0).length,
+        );
+        snapshot.closures.set(f, { fn, env: root.env, within: root });
+        Object.defineProperty(prototype, fn.name, {
+          configurable: true,
+          ...(kind === "method" ? { value: f, writable: true } : { [kind]: f }),
+        });
+      }
+      snapshot.prototypes.add(prototype);
+      n.prototypes.set(root, prototype);
+    }
+    const free = new Set<Var>([n.ctor, ...methods.map(m => m.value.fn)].flatMap(fn => [...fn.free]));
+    const captures = [...free].filter(v => !this.global(v));
+    return this.emit(
+      "closure",
+      captures.map(v => this.holder(v)),
+      { code: { fn: n.ctor, root, prototype: n.prototypes.get(root) }, keys: captures.map(captureKey) },
+    );
+  }
+
   suspend(): Reg {
     this.fallInto();
     this.suspensions.push(this.block);
@@ -621,6 +743,9 @@ export class Lowering {
   }
   #statement(n: Node, labels: string[]): void {
     this.node = n;
+    if (n.type === "ClassDeclaration")
+      return this.initialize(n.id.v, this.snapshot.units.has(n) ? this.runInEngine(n) : this.class(n));
+    if (!isFunction(n) && this.snapshot.units.has(n)) return void this.runInEngine(n);
     switch (n.type) {
       case "EmptyStatement":
       case "DebuggerStatement":
@@ -739,7 +864,7 @@ export class Lowering {
         return cleanup();
       }
     }
-    this.unsupported(n.type === "ClassDeclaration" ? "a class created at run time" : n.type);
+    this.unsupported(n.type);
   }
 
   // Expressions
@@ -770,7 +895,23 @@ export class Lowering {
   }
   intrinsic(name: string, nodes: Node[]): Reg {
     if (name === "is") return this.is(this.expr(nodes[0]), "%" + nodes[1].value);
-    if (name === "unsupported") return this.unsupported(nodes[0].value ?? this.global(nodes[0].v)!.value);
+    if (name === "unsupported")
+      return this.unsupported(nodes[0].value ?? this.global(nodes[0].v)!.value, ...this.args(nodes.slice(1)).regs);
+    if (name === "raw") {
+      const { regs } = this.args(nodes.slice(1));
+      this.node = { ...this.node, access: nodes[0].value };
+      return this.emit(nodes[0].value === "peek" ? "get" : nodes[0].value, regs);
+    }
+    if (name === "box") return this.emit("box", [this.expr(nodes[1])], { name: nodes[0].value, keys: [VALUE] });
+    if (name === "operator") {
+      const op = nodes[2].value ?? this.global(nodes[2].v)!.value;
+      const { regs } = this.args(nodes.slice(0, 2));
+      return op === "identical"
+        ? this.emit("seq", regs, op)
+        : /^[lg][te]$/.test(op)
+          ? this.emit(op, regs)
+          : this.emit("binary", regs, op);
+    }
     if (name === "call") return this.call(this.expr(nodes[0]), this.expr(nodes[1]), this.args(nodes.slice(2)));
     if (name === "load") return this.emit("load", [this.expr(nodes[0])], HIDDEN + nodes[1].value);
     if (name === "store")
@@ -791,6 +932,7 @@ export class Lowering {
     const { realm } = this.snapshot;
     if (this.fn.prelude && !callee.v && callee.name?.[0] === "$")
       return this.intrinsic(callee.name.slice(1), n.arguments);
+    if (callee.name === "eval" && !callee.v) return this.unsupported("direct eval");
     if (callee.type === "Super") {
       if (!this.fn.classNode) return this.unsupported("super() in an arrow function");
       const parent = this.emit("prototypeOf", [this.self]);
@@ -910,7 +1052,7 @@ export class Lowering {
     const expected = this.snapshot.signatures.expected.get(n) ?? [];
     const broken = (rule: string) => this.end("throw", [this.emit("native", [this.const(rule)], "sys_broken")]);
     for (const { kind, rule } of expected) if (kind === UNREACHED && !this.chainExit) broken(rule);
-    const value = isFunction(n) ? this.closure(n) : this.#expr(n);
+    const value = isFunction(n) ? this.closure(n) : this.snapshot.units.has(n) ? this.runInEngine(n) : this.#expr(n);
     for (const { kind, rule } of expected) this.if(this.emit("is", [value], kind), undefined, () => broken(rule));
     this.node = outer;
     return value;
@@ -920,6 +1062,11 @@ export class Lowering {
       case "Literal": {
         if (!n.regex) return this.const(n.value);
         const pattern = this.snapshot.prelude("knownPattern")(n.regex.pattern, n.regex.flags);
+        if (this.snapshot.mixed && (!pattern || pattern.error))
+          return this.helper(
+            "engine",
+            ...["new", this.snapshot.realm.RegExp, n.regex.pattern, n.regex.flags].map(x => this.const(x)),
+          );
         return !pattern || pattern.error
           ? this.unsupported(pattern?.error ?? "this pattern")
           : this.helper("regExpLiteral", this.const(pattern));
@@ -948,6 +1095,7 @@ export class Lowering {
       }
       case "MetaProperty":
         if (n.meta.name !== "new" || !this.fn.classNode) break;
+        if (this.code.prototype) return this.self;
         return this.get(this.emit("prototypeOf", [this.receiver]), this.const("constructor"));
       case "ArrayExpression": {
         const { regs, spread } = this.args(n.elements);
@@ -969,7 +1117,7 @@ export class Lowering {
         return this.binaryExpression(n);
       case "UnaryExpression": {
         if (n.operator === "typeof") return this.emit("typeof", [this.typeofOperand(n.argument)]);
-        if (n.operator === "-" && typeof n.argument.value === "number") return this.const(-n.argument.value);
+        if (n.operator === "-" && /number|bigint/.test(typeof n.argument.value)) return this.const(-n.argument.value);
         if (n.operator === "delete") {
           if (n.argument.type !== "MemberExpression") return this.unsupported("this use of delete");
           const operands = [this.expr(n.argument.object), this.key(n.argument)];
@@ -1044,6 +1192,6 @@ export class Lowering {
         return this.helper("settledValue", promise);
       }
     }
-    return this.unsupported(n.type === "ClassExpression" ? "a class created at run time" : n.type);
+    return n.type === "ClassExpression" ? this.class(n) : this.unsupported(n.type);
   }
 }

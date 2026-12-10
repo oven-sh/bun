@@ -5,13 +5,15 @@
 
 #include <JavaScriptCore/AOTRemovableFeature.h>
 #include <JavaScriptCore/AOTStaticCode.h>
+#include <JavaScriptCore/JSArrayBuffer.h>
+#include <JavaScriptCore/JSCInlines.h>
+#include <wtf/StackPointer.h>
 #include <fcntl.h>
 #include <fenv.h>
 #include <math.h>
 #include <poll.h>
 #include <signal.h>
 #include <sys/mman.h>
-#include <sys/stat.h>
 #include <sys/syscall.h>
 #include <unistd.h>
 #if CPU(X86_64)
@@ -31,11 +33,33 @@ namespace Bun::StaticTier {
 
 #include "static_tier/layout.h"
 
-static void* outerStack;
+static void *engineStack, *programStack;
 static int argumentCount;
 static char** arguments;
-// Whether running the program again from its start could be noticed.
-static bool hasEffects;
+static thread_local bool awaitsEngine;
+
+// One message at a time goes either way. runtime/host.js of packages/bun-static has the format.
+struct Mailbox {
+    struct Item {
+        f64 number { 0 };
+        String text {};
+        RefPtr<JSC::ArrayBuffer> (*wrap)(P) { nullptr };
+        P bytes { nullptr };
+    };
+    WTF::Vector<Item> outgoing, incoming;
+    size_t taken { 0 };
+    HashMap<u32, String> constants;
+    // Parsers pass the same long string over and over.
+    P longString { nullptr };
+    String longText;
+    Lock lock;
+    WTF::Vector<P> releasedBytes;
+};
+static Mailbox& mailbox()
+{
+    static Mailbox* mailbox = new Mailbox;
+    return *mailbox;
+}
 
 // These continue at `resume` with the stack pointer at `stack`. The caller's registers stay on its stack for leaveStack.
 // clang-format off
@@ -62,13 +86,12 @@ static bool hasEffects;
 #endif
 // clang-format on
 
+static void continueEngine() { leaveStack(engineStack); }
+static void continueProgram() { leaveStack(programStack); }
+
 [[noreturn]] RARE void die(const char* message)
 {
-    bool fallsBack = program.has_fallback && !hasEffects;
-    if (!fallsBack || getenv("BUN_STATIC_STATS"))
-        fprintf(stderr, "%s: %s\n", fallsBack ? "falling back" : "fatal", message);
-    if (fallsBack)
-        leaveStack(outerStack);
+    fprintf(stderr, "fatal: %s\n", message);
     _exit(70);
 }
 
@@ -81,21 +104,7 @@ constexpr bool CHECKING = true;
 #include "static_tier/runtime.h"
 }
 
-// An overflow may be inside of malloc. That call gets room to finish, and the next generated instruction faults.
-static void onFault(int, siginfo_t* info, void*)
-{
-    static bool overflowed;
-    u64 address = (u64)info->si_addr;
-    if (overflowed && address - CODE < program.code_size)
-        die("unsupported: stack overflow");
-    overflowed = STACK_BOTTOM - address <= STACK_GUARD
-        && !mprotect((P)(STACK_BOTTOM - STACK_GUARD), STACK_GUARD, PROT_READ | PROT_WRITE)
-        && !mprotect((P)CODE, program.code_size, PROT_NONE);
-    if (!overflowed)
-        signal(SIGSEGV, SIG_DFL);
-}
-
-// Returns why the image cannot be mapped, or null if the program has to start over in the next tier.
+// Returns why the image cannot be mapped, or null once the program needs the engine.
 static const char* runImage(const char* path, u64 offset, int argc, char** argv)
 {
     int fd = open(path, O_RDONLY | O_CLOEXEC);
@@ -115,26 +124,60 @@ static const char* runImage(const char* path, u64 offset, int argc, char** argv)
         && !mprotect((P)STACK_BOTTOM, HEAP_END + PAGE - STACK_BOTTOM, PROT_READ | PROT_WRITE);
     const char* failure = isMapped ? nullptr : strerror(errno);
     close(fd);
-    if (isMapped) {
-        program = header;
-        argumentCount = argc;
-        arguments = argv;
-        stack_t stack { .ss_sp = state.signal_stack, .ss_flags = 0, .ss_size = sizeof state.signal_stack }, oldStack;
-        struct sigaction action {}, oldAction;
-        action.sa_sigaction = onFault;
-        action.sa_flags = SA_SIGINFO | SA_ONSTACK | SA_NODEFER;
-        sigaltstack(&stack, &oldStack);
-        sigaction(SIGSEGV, &action, &oldAction);
-        signal(SIGPIPE, SIG_IGN);
-        signal(SIGXFSZ, SIG_IGN);
-        // Objects on the stack need 32-bit addresses too.
-        enterStack(&outerStack, HEAP, header.checking ? Checked::start : Fast::start);
-        sigaction(SIGSEGV, &oldAction, nullptr);
-        sigaltstack(&oldStack, nullptr);
+    if (failure)
+        return failure;
+    program = header;
+    argumentCount = argc;
+    arguments = argv;
+    signal(SIGPIPE, SIG_IGN);
+    signal(SIGXFSZ, SIG_IGN);
+    // Objects on the stack need 32-bit addresses too.
+    enterStack(&engineStack, HEAP, header.checking ? Checked::start : Fast::start);
+    if (getenv("BUN_STATIC_STATS"))
+        fputs("starting the engine\n", stderr);
+    awaitsEngine = true;
+    return nullptr;
+}
+
+// Takes a message, or none the first time, and whether it is a request. Returns the program's next message.
+static JSC_DECLARE_HOST_FUNCTION(exchange);
+JSC_DEFINE_HOST_FUNCTION(exchange, (JSC::JSGlobalObject * globalObject, JSC::CallFrame* callFrame))
+{
+    auto& vm = JSC::getVM(globalObject);
+    auto scope = DECLARE_THROW_SCOPE(vm);
+    Mailbox& box = mailbox();
+    if (auto* message = dynamicDowncast<JSC::JSArray>(callFrame->argument(0))) {
+        // An overflow between a request and its reply would leave the program waiting in the wrong call.
+        if (callFrame->argument(1).isTrue() && (P)currentStackPointer() < (P)vm.softStackLimit() + 256 * KB)
+            return JSC::JSValue::encode(JSC::throwStackOverflowError(globalObject, scope));
+        box.incoming.shrink(box.taken = 0);
+        for (unsigned index = 0; index < message->length(); index++) {
+            JSC::JSValue item = message->getIndex(globalObject, index);
+            RETURN_IF_EXCEPTION(scope, {});
+            box.incoming.append({ item.isNumber() ? item.asNumber() : 0, item.getString(globalObject) });
+            RETURN_IF_EXCEPTION(scope, {});
+        }
+        enterStack(&engineStack, (u64)programStack & -16, continueProgram);
     }
-    if (base != MAP_FAILED)
-        munmap(base, reserved);
-    return failure;
+    JSC::MarkedArgumentBuffer items;
+    for (auto& item : box.outgoing) {
+        if (item.bytes)
+            items.append(JSC::JSArrayBuffer::create(vm, globalObject->arrayBufferStructure(JSC::ArrayBufferSharingMode::Default), item.wrap(item.bytes)));
+        else
+            items.append(item.text.isNull() ? JSC::jsNumber(JSC::purifyNaN(item.number)) : JSC::jsString(vm, item.text));
+    }
+    box.outgoing.shrink(0);
+    if (items.hasOverflowed())
+        die("out of memory");
+    RELEASE_AND_RETURN(scope, JSC::JSValue::encode(JSC::constructArray(globalObject, static_cast<JSC::ArrayAllocationProfile*>(nullptr), items)));
+}
+
+// Only the first caller gets it, which is the generated entry point.
+extern "C" JSC::JSObject* Bun__StaticTier__takeExchange(JSC::JSGlobalObject* globalObject)
+{
+    if (!std::exchange(awaitsEngine, false))
+        return nullptr;
+    return JSC::JSFunction::create(globalObject->vm(), globalObject, 2, "exchange"_s, exchange, JSC::ImplementationVisibility::Private);
 }
 
 template<typename T> constexpr char letterOf = std::is_void_v<T> ? 'v' : std::is_same_v<T, f64> ? 'd'
@@ -177,20 +220,20 @@ static void assemble()
 // The build finds this in the executable by its name and fills it in.
 [[gnu::used]] static volatile struct {
     char name[24];
-    u64 offset;
-} embedded = { "bun static tier image:", 0 };
+    u64 offset, hasPayload;
+} embedded = { "bun static tier image:", 0, 0 };
 
 extern "C" bool Bun__StaticTier__isEmbedded() { return embedded.offset; }
 
 extern "C" void Bun__StaticTier__runEmbedded(int argc, char** argv)
 {
-    const char* failure = runImage("/proc/self/exe", embedded.offset, argc, argv);
-    // What a --strict executable compiles has the offset too, but its payload has moved the image away.
-    bool fallsBack = *Bun__getStandaloneModuleGraphELFVaddr();
-    if (failure && (!fallsBack || getenv("BUN_STATIC_STATS")))
-        fprintf(stderr, "%s: cannot map the static program: %s\n", fallsBack ? "falling back" : "fatal", failure);
-    if (!fallsBack)
+    // What an executable without a payload compiles has the offset too, but is another program.
+    if (embedded.hasPayload != !!*Bun__getStandaloneModuleGraphELFVaddr())
+        return;
+    if (const char* failure = runImage("/proc/self/exe", embedded.offset, argc, argv)) {
+        fprintf(stderr, "fatal: cannot map the static program: %s\n", failure);
         _exit(70);
+    }
 }
 
 extern "C" void Bun__StaticTier__runCommand(int argc, char** argv, void (*initializeEngine)())
@@ -214,6 +257,7 @@ extern "C" void Bun__StaticTier__runCommand(int argc, char** argv, void (*initia
 #else
 
 extern "C" bool Bun__StaticTier__isEmbedded() { return false; }
+extern "C" JSC::JSObject* Bun__StaticTier__takeExchange(JSC::JSGlobalObject*) { return nullptr; }
 extern "C" void Bun__StaticTier__runEmbedded(int, char**) {}
 extern "C" void Bun__StaticTier__runCommand(int, char**, void (*)()) {}
 

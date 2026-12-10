@@ -105,7 +105,11 @@ for (const w of selected) {
         process.exitCode = 1;
         continue;
       }
-      if (!/^(jit|aot|rust)/.test(cell.variant) && !stderr.includes("cycle collections")) fellBack.add(cell);
+      if (
+        !/^(jit|aot|rust)/.test(cell.variant) &&
+        (stderr.includes("starting the engine") || !stderr.includes("cycle collections"))
+      )
+        fellBack.add(cell);
       const collections = /cycle collections: (\d+)/.exec(stderr.toString())?.[1] ?? 0;
       cell.samples.push([...stderr.toString().split("\n").at(-1)!.split(" "), collections].map(Number));
     }
@@ -134,5 +138,5 @@ for (const w of selected) {
   }
   console.log(line);
 }
-console.log("* fell back to AOT");
+console.log("* used the engine");
 await Bun.write(`${out}/results.json`, JSON.stringify(results));

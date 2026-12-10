@@ -12,7 +12,7 @@ interface Loan {
 }
 
 const LOADS = ["get", "load", "at", "gget", "ownValue"];
-const CONSTRUCTS = ["object", "array", "closure", "cell"];
+const CONSTRUCTS = ["object", "array", "closure", "cell", "box"];
 const STORED_OPERAND: Record<string, number> = { set: 2, put: 2, push: 1, store: 1, gset: 0, throw: 0 };
 const INSPECTS = ["pi", "keep", "nonnull", "callable", "is", "typeof", "not", "br", "seq", "leq", "instanceof", "has"];
 const ACCESSES = [
@@ -32,7 +32,7 @@ const ACCESSES = [
 
 /** Which parameter of its targets an operand becomes. */
 export function parameterOf(i: Instr, operand: number): number {
-  return i.op === "get" || i.op === "ownValue" || i.op === "set" ? [1, -1, 2][operand] : operand;
+  return i.op === "call" || i.op === "new" ? operand : [1, 3, 2][operand];
 }
 
 export class Ownership {
@@ -127,6 +127,7 @@ export class Ownership {
   mayThrow(i: Instr): boolean {
     if (i.op === "nonnull") return !!(i.args[0].type.bits & T.NULLISH);
     if (i.op === "callable") return !T.isNever(T.kindPart(i.args[0].type, "function", false));
+    if (this.plan.recursions.has(i) || written(i).some(([c]) => c.attributed)) return true;
     return i.op === "throw" || targets(i).some(t => this.throws.has(t));
   }
   /** `this` of a value class in its constructor, which is a pointer to the struct being filled. */
@@ -162,7 +163,7 @@ export class Ownership {
     for (const arm of i.arms) {
       const c = arm.type.cls[0];
       if (arm.how === "trap") continue;
-      if (arm.how === "computed" || (arm.how === "element" && !c)) return;
+      if (arm.how === "computed" || arm.how === "host" || (arm.how === "element" && !c)) return;
       if (arm.field?.weak || arm.steps?.some(s => "field" in s && s.field.weak)) return;
       if (arm.how === "element" || arm.field) path |= this.#bit(arm.field ?? c.elements);
       for (const s of arm.steps ?? []) if ("field" in s) path |= this.#bit(s.field);

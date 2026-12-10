@@ -12,7 +12,7 @@ unsafe extern "C" {
     );
 }
 
-/// Returns if there is no static program, or if it falls back to the compiled one.
+/// Returns if there is no static program, or once it needs the engine.
 ///
 /// # Safety
 /// The arguments are those of `main`.

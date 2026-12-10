@@ -73,7 +73,7 @@ await Promise.all(
       );
       const expected = await $`${process.execPath} ${exe}.js`.env({}).text();
       const build =
-        await $`timeout 300 ${process.execPath} ${import.meta.dir}/../cli.ts ${exe}.js -o ${exe} --check --allow-traps --assume-env`
+        await $`timeout 300 ${process.execPath} ${import.meta.dir}/../cli.ts ${exe}.js -o ${exe} --image --check --allow-traps --assume-env`
           .nothrow()
           .quiet();
       const actual = build.exitCode ? build : await $`${exe}`.env({}).nothrow().quiet();

@@ -41,7 +41,7 @@ constexpr u64 STACK_GUARD = 8 << 20, MAX_SMALL = 8192, BINS = 48, RE_REGISTERS =
 constexpr u64 SEGMENT = 1 << 16, HEADER_OFFSET = 4096;
 
 #define PROGRAM_FIELDS(X) \
-  X(interface) X(data_size) X(code_size) X(checking) X(has_fallback) X(tag_mask) X(one) X(has_cycles) X(claims_acyclic) X(atoms) \
+  X(interface) X(data_size) X(code_size) X(checking) X(tag_mask) X(one) X(has_cycles) X(claims_acyclic) X(atoms) \
   X(atom_mask) X(sequence_keys) X(weak_rule) X(descriptions) X(objects) X(run) X(release_globals) X(free_any) X(clear_any) \
   X(visit_children) X(match)
 
@@ -63,12 +63,14 @@ constexpr u64 SEGMENT = 1 << 16, HEADER_OFFSET = 4096;
   X(add_slow, writes) X(loose_equals, writes) X(hash_value, writes) X(key_slice, writes) X(name_index, writes) X(table_get_slow, writes) \
   X(table_set, writes) X(table_delete, writes) X(table_destroy, writes) X(table_visit, writes) X(reflect_get, writes) \
   X(reflect_has, writes) X(reflect_set, writes) X(reflect_delete, writes) X(reflect_copy, writes) X(reflect_keys, writes) \
-  X(check_change, writes) X(get_attributes, writes) X(set_attributes, writes) X(assume_unset, writes) X(sys_argc, writes) \
+  X(refuses_change, writes) X(get_attributes, writes) X(set_attributes, writes) X(assume_unset, writes) X(sys_argc, writes) \
   X(sys_arg, writes) X(sys_environment, writes) X(sys_write, writes) X(sys_read, writes) X(sys_read_error, writes) X(sys_clock, writes) \
-  X(sys_random, writes) X(dead_code, exits) X(out_of_bounds, exits) X(sys_exit, exits) X(sys_trap, exits) X(sys_broken, exits)
+  X(sys_random, writes) \
+  X(host_number, writes) X(host_text, writes) X(host_bytes, writes) X(host_switch, writes) X(host_take_number, writes) \
+  X(host_take_text, writes) X(symbol_new, writes) X(symbol_at, reads) X(dead_code, exits) X(out_of_bounds, exits) X(sys_exit, exits) X(sys_trap, exits) X(sys_broken, exits)
 
 #define SHARED_CONSTANTS(X) \
-  X(INTERFACE) X(IMAGE) X(CODE) X(STATE) X(HEAP) X(PAGE_BITS) X(MAX_SMALL) X(BINS) X(RE_REGISTERS) X(SEGMENT) X(HEADER_OFFSET) \
+  X(INTERFACE) X(STACK_BOTTOM) X(IMAGE) X(CODE) X(STATE) X(HEAP) X(PAGE_BITS) X(MAX_SMALL) X(BINS) X(RE_REGISTERS) X(SEGMENT) X(HEADER_OFFSET) \
   X(sizeof(Page)) X(&state.functions) X(&state.current) X(&state.used_pages) X(&state.next_collection) X(&state.arena.next) \
   X(&state.arena.end) X(&state.deferred.length) X(&state.re_stack) X(&state.re_stack.capacity) X(&state.re_registers) \
   X(&state.table_hints) X(&state.pages)
@@ -104,7 +106,6 @@ struct State {
   i32 re_registers[RE_REGISTERS];
   // Where each field was last found.
   u32 table_hints[4096];
-  char signal_stack[1 << 16];
   alignas(64) Page pages[PAGE_LIMIT];
 };
 static_assert(STATE + sizeof(State) + STACK_GUARD < STACK_BOTTOM);

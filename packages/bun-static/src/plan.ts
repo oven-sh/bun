@@ -49,7 +49,7 @@ const ELEMENT_WRITES = ["push", "put", "pop", "shift", "truncate", "clear", "swa
 
 /** As in object.h. */
 export const flagsOf = (d: PropertyDescriptor) =>
-  +!d.enumerable | (d.configurable ? 0 : 4) | (!("value" in d) ? 8 : d.writable ? 0 : 2);
+  +!d.enumerable | (d.configurable ? 0 : 4) | (!("value" in d) ? (d.set ? 8 : 10) : d.writable ? 0 : 2);
 export const isVisible = (slot: Slot) =>
   !(slot instanceof Field) || !isHidden(slot.key) || slot.key === HIDDEN + "lastIndex";
 export const targets = (i: Instr) => i.arms.flatMap(a => a.target ?? []);
@@ -112,6 +112,8 @@ export class Plan {
   recursive = new Set<Class>();
   /** Classes that a weak field points at. */
   weaklyHeld = new Set<Class>();
+  /** A call on every cycle of calls, where the stack is checked. */
+  recursions = new Set<Instr>();
   tags = new Map<Class, number>();
   errors: [Instr, string][] = [];
   owner = new Map<Instr, Instance>();
@@ -123,11 +125,14 @@ export class Plan {
     public options: Options,
   ) {
     const seen = new Set<Instance>();
+    const active = new Set<Instance>();
     const visit = (instance: Instance) => {
       if (seen.has(instance)) return;
       seen.add(instance);
+      active.add(instance);
       for (const i of instance.instrs()) {
         this.owner.set(i, instance);
+        if (targets(i).some(f => active.has(f))) this.recursions.add(i);
         targets(i).forEach(visit);
         if (i.error) this.errors.push([i, i.error]);
         for (const c of created(i)) this.allocated.set(c, i);
@@ -138,6 +143,7 @@ export class Plan {
       }
       convertPhisEarly(instance);
       forgetNegativeZero(instance);
+      active.delete(instance);
       this.instances.push(instance);
     };
     Object.values(inference.roots).forEach(visit);
@@ -259,7 +265,8 @@ export class Plan {
   #findValues() {
     const { values, inference } = this;
     for (const c of this.allocated.keys()) {
-      if (c.indexed || c.reflected || c.leaksFromConstructor || c.kind === "cell") continue;
+      if (c.indexed || c.host || c.kind === "bigint" || c.reflected || c.leaksFromConstructor || c.kind === "cell")
+        continue;
       if (this.weaklyHeld.has(c) || this.slots(c).some(s => s.weak)) continue;
       if ([...c.fields.values()].every(f => c.has(f.key) && !this.#lateStores.has(f))) values.add(c);
     }

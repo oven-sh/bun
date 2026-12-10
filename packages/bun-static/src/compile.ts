@@ -4,6 +4,7 @@ import { isBuiltin } from "node:module";
 import { basename, dirname, join, resolve } from "node:path";
 import { ENTRIES, Emitter } from "./emit";
 import { PROGRAM_FIELDS, RUNTIME } from "./runtime";
+import { engineSource, moveToEngine } from "./engine";
 import { Inference } from "./infer";
 import { Ownership } from "./ownership";
 import { Plan } from "./plan";
@@ -19,7 +20,7 @@ export interface CompileOptions {
   strict?: boolean;
   /** Write only the static program, as a script that this Bun runs. Implies `strict`. */
   image?: boolean;
-  /** Never reuse memory, check every use for use-after-free, and check for leaks at exit. Implies `image`. */
+  /** Never reuse memory, check every use for use-after-free, and check for leaks at exit. */
   check?: boolean;
   /** Fail unless the program is proven to need no cycle collector. Implies `strict`. */
   noCollector?: boolean;
@@ -74,15 +75,23 @@ async function flatten(entry: string): Promise<string> {
 
 async function compileImage(entry: string, signatures: string, options: CompileOptions) {
   const source = await flatten(resolve(entry));
-  const plan = new Plan(new Inference(new Snapshot(source, options.assumeEnv, signatures)), {
-    without: options.without ?? [],
-    doubtsAcyclic: options.check || options.noCollector,
-  });
+  const snapshot = new Snapshot(source, options.assumeEnv, signatures, !options.strict);
+  let plan: Plan;
+  let unsupported: [Instr, string][];
+  // Code behind an error is not reached until that error is gone.
+  for (let moved = 0; ; moved = snapshot.units.size) {
+    plan = new Plan(new Inference(snapshot), {
+      without: options.without ?? [],
+      doubtsAcyclic: options.check || options.noCollector,
+    });
+    unsupported = options.strict ? plan.errors : moveToEngine(plan);
+    if (moved === snapshot.units.size) break;
+  }
   const ownership = new Ownership(plan);
 
   const errors: [Instr, string][] = brokenNoHeapContracts(ownership);
   const Failure = errors.length ? BrokenRule : Error;
-  if (!options.allowTraps) for (const [i, what] of plan.errors) errors.push([i, `unsupported: ${what}`]);
+  if (!options.allowTraps) for (const [i, what] of unsupported) errors.push([i, `unsupported: ${what}`]);
   if (options.noCollector)
     for (const [c, store] of plan.cyclic) errors.push([store, `${c.name} may be part of a cycle`]);
   if (errors.length)
@@ -109,11 +118,10 @@ async function compileImage(entry: string, signatures: string, options: CompileO
     interface: RUNTIME.INTERFACE,
     data_size: data.length,
     code_size: code.length,
-    has_fallback: +!options.strict,
   };
   const image = Buffer.concat([Buffer.alloc(RUNTIME.SEGMENT), data, code]);
   PROGRAM_FIELDS.forEach((name, n) => image.writeUInt32LE(header[name], RUNTIME.HEADER_OFFSET + 4 * n));
-  return { emitter, source, image };
+  return { emitter, source, image, engine: engineSource(plan) };
 }
 
 async function runBun(args: string[], input = "") {
@@ -128,12 +136,13 @@ async function runBun(args: string[], input = "") {
 }
 
 /** Appends the image to an executable of this Bun, and fills in `embedded` of BunStaticTier.cpp. */
-function embed(executable: Buffer, image: Buffer) {
+function embed(executable: Buffer, image: Buffer, hasPayload: boolean) {
   const name = "bun static tier image:\0\0";
   const at = executable.indexOf(name);
   if (at < 0) throw new Error("the executable has no static tier");
   const padding = Buffer.alloc(-executable.length & (RUNTIME.SEGMENT - 1));
   executable.writeBigUInt64LE(BigInt(executable.length + padding.length), at + name.length);
+  executable[at + name.length + 8] = +hasPayload;
   return Buffer.concat([executable, padding, image]);
 }
 
@@ -143,7 +152,7 @@ export async function compile(entry: string, given: CompileOptions) {
   if (resolve(entry) === outfile) throw new Error(`the output would overwrite "${entry}"`);
   if (statSync(outfile, { throwIfNoEntry: false })?.isFile() === false)
     throw new Error(`"${outfile}" is not a regular file`);
-  const imageOnly = given.image || given.check;
+  const imageOnly = given.image;
   const strict = !!(given.strict || imageOnly || given.noCollector);
   const signatures = given.signatures === undefined ? "" : await Bun.file(given.signatures).text();
   const result = await compileImage(entry, signatures, { ...given, strict }).catch(error => {
@@ -162,13 +171,16 @@ export async function compile(entry: string, given: CompileOptions) {
       "--env=disable",
       ...Object.keys(define).map(name => `--define=${name}=${name}`),
     ];
-    if (!strict) await runBun(["compile", "--no-script", ...environment, resolve(entry), "--outfile", file]);
+    const program =
+      typeof result === "string" ? resolve(entry) : result.engine && join(given.keep ?? directory, "static-engine.mjs");
+    if (program && typeof result !== "string") await Bun.write(program, result.engine!);
+    if (program) await runBun(["compile", "--no-script", ...environment, program, "--outfile", file]);
     if (typeof result !== "string") {
       if (imageOnly)
         result.image.write(`#!/bin/sh\nexec '${process.execPath.replaceAll("'", "'\\''")}' --static-tier "$0" "$@"\n`);
       writeFileSync(
         file,
-        imageOnly ? result.image : embed(readFileSync(strict ? process.execPath : file), result.image),
+        imageOnly ? result.image : embed(readFileSync(program ? file : process.execPath), result.image, !!program),
         { mode: 0o777 },
       );
     }

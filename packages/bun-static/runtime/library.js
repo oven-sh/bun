@@ -100,7 +100,7 @@ implement(TypedArray, {
 });
 implement(TypedArray.prototype, {
   get [Symbol.toStringTag]() {
-    if ($is(this, "typed")) return this.constructor.name;
+    if ($is(this, "typed")) return this instanceof Buffer ? "Uint8Array" : this.constructor.name;
   },
   get buffer() {
     return bufferOf(this);
@@ -118,12 +118,13 @@ implement(TypedArray.prototype, {
     return attach(new this.constructor(0), this.buffer, this.byteOffset + from * this.$$size, count);
   },
   map(f, self) {
-    const out = new this.constructor(this.length);
+    const out = this instanceof Buffer ? $typed("Buffer", this.length) : new this.constructor(this.length);
     for (let i = 0; i < this.length; i++) out[i] = +$call(f, self, $at(this, i), i, this);
     return out;
   },
   filter(f, self) {
-    return new this.constructor(Array.prototype.filter.call(this, f, self));
+    const items = Array.prototype.filter.call(this, f, self);
+    return this instanceof Buffer ? Buffer.from(items) : new this.constructor(items);
   },
 });
 __native(DataView, function (buffer, start, length) {
@@ -190,19 +191,68 @@ function flagsOf(o, key) {
   if (key === "length" && $is(o, "array")) return UNLISTED | PERMANENT | $attributes(o, undefined);
   return $is(o, "object") ? $attributes(o, typeof key === "symbol" ? key : `${key}`) : $c_sys_trap("wrapper objects");
 }
+const slotGetter = slot =>
+  function () {
+    return this[slot];
+  };
+const placeholder = (name, length) =>
+  Object.defineProperties(() => {}, { name: { value: name }, length: { value: length } });
+/** An accessor defined at run time is stored as the property's value. infer.ts sends the accesses that may find one here. */
+class Accessor {
+  constructor(get, set) {
+    this.$$get = get;
+    this.$$set = set;
+  }
+}
+const through = (o, found) => (found instanceof Accessor ? found.$$get && $call(found.$$get, o) : found);
+const THROUGH = {
+  copy: (to, from) => assignSlowly(to, from),
+  get: (o, key) => through(o, $raw("get", o, key)),
+  ownValue: (o, key) => through(o, $raw("ownValue", o, key)),
+  set(o, key, value) {
+    const found = $raw("peek", o, key);
+    found instanceof Accessor
+      ? found.$$set
+        ? $call(found.$$set, o, value)
+        : throwReadOnly()
+      : $raw("set", o, key, value);
+  },
+};
 function defineProperty(o, name, d) {
   if (!$is(o, "object")) return throwTypeError("Properties can only be defined on Objects.");
   const key = typeof name === "symbol" ? name : `${name}`;
-  if ("get" in d || "set" in d) $unsupported("defining an accessor at run time");
+  const isAccessor = "get" in d || "set" in d;
+  if (isAccessor && (!__mixed || $is(o, "indexed"))) $unsupported("defining an accessor at run time", o);
+  const { get, set } = d;
+  if (
+    isAccessor &&
+    ("value" in d || "writable" in d || [get, set].some(f => f !== undefined && typeof f !== "function"))
+  )
+    throwTypeError("Invalid property descriptor");
   if ($is(o, "indexed") && (key === "length" || (typeof key === "string" && key >= 0)))
     $c_sys_trap("an array element with attributes");
   const existed = $hasOwn(o, key);
   const old = existed ? $attributes(o, key) : UNLISTED | READ_ONLY | PERMANENT;
-  if (existed && old & PERMANENT) $c_sys_trap("redefining a property that is not configurable");
+  const found = existed ? $raw("peek", o, key) : undefined;
+  const was = found instanceof Accessor ? found : undefined;
+  const isData = "value" in d || "writable" in d;
+  if (existed && old & PERMANENT) {
+    if (old & ACCESSOR) $c_sys_trap("redefining an accessor that is not configurable");
+    const changes = was
+      ? isData || ("get" in d && get !== was.$$get) || ("set" in d && set !== was.$$set)
+      : isAccessor || (old & READ_ONLY && (d.writable || ("value" in d && !Object.is(d.value, found))));
+    if (changes || d.configurable || ("enumerable" in d && !d.enumerable === !(old & UNLISTED)))
+      throwTypeError("Attempting to change an unconfigurable property.");
+    if (was || old & READ_ONLY) return o;
+  }
   if (existed) $attributes(o, key, 0);
-  if ("value" in d || !existed) $define(o, key, d.value);
+  if (isAccessor) $define(o, key, new Accessor("get" in d ? get : was?.$$get, "set" in d ? set : was?.$$set));
+  else if ("value" in d || !existed || (was && isData)) $define(o, key, d.value);
   const flag = (name, bit) => (name in d ? (d[name] ? 0 : bit) : old & bit);
-  const flags = flag("enumerable", UNLISTED) | flag("writable", READ_ONLY) | flag("configurable", PERMANENT);
+  const flags =
+    flag("enumerable", UNLISTED) |
+    (isAccessor ? READ_ONLY : flag("writable", READ_ONLY)) |
+    flag("configurable", PERMANENT);
   if (flags || o instanceof Error) $attributes(o, key, flags);
   return o;
 }
@@ -210,6 +260,9 @@ function describe(o, key) {
   if (!hasOwn(o, key)) return;
   const flags = flagsOf(o, key);
   if (flags & ACCESSOR) $c_sys_trap("the descriptor of an accessor");
+  const found = $raw("peek", o, key);
+  if (found instanceof Accessor)
+    return { get: found.$$get, set: found.$$set, enumerable: !(flags & UNLISTED), configurable: !(flags & PERMANENT) };
   return {
     value: ownValue(o, key),
     writable: !(flags & READ_ONLY),
@@ -229,6 +282,7 @@ function ownNames(o) {
 }
 function ownSymbols(o) {
   const names = [];
+  if ($is(o, "host")) return arrayFrom(forward(Object.getOwnPropertySymbols, undefined, o));
   if ($is(o, "object")) $keys(names, o, 6);
   return append([], names);
 }
@@ -239,7 +293,10 @@ function assignSlowly(to, from, ...except) {
     if (!except.includes(key))
       to[key] = $is(from, "indexed") || !$is(from, "object") ? from[key] : $ownValue(from, key);
   const symbols = [];
-  if ($is(from, "object")) $keys(symbols, from, 4);
+  if ($is(from, "remote")) {
+    for (const key of Object.getOwnPropertySymbols(from))
+      if (Object.prototype.propertyIsEnumerable.call(from, key)) to[key] = from[key];
+  } else if ($is(from, "object")) $keys(symbols, from, 4);
   for (const key of symbols) to[key] = from[key];
 }
 /** The accessors of an object literal are closures in its internal slots. */
@@ -273,14 +330,16 @@ implement(Object, {
   getOwnPropertySymbols: ownSymbols,
   isFrozen: o => !$is(o, "object") || !!($attributes(o, undefined) & READ_ONLY),
   isExtensible: o => $is(o, "object") && !($attributes(o, undefined) & 16),
-  setPrototypeOf: (o, proto) => ($prototypeOf(o) === proto ? o : $unsupported("changing a prototype at run time")),
+  setPrototypeOf: (o, proto) => ($prototypeOf(o) === proto ? o : $unsupported("changing a prototype at run time", o)),
+  seal: o => ($is(o, "object") ? $unsupported("sealing at run time", o) : o),
+  preventExtensions: o => ($is(o, "object") ? $unsupported("sealing at run time", o) : o),
 });
 implement(Object.prototype, {
   propertyIsEnumerable(key) {
     return hasOwn(this, key) && !(flagsOf(this, key) & UNLISTED);
   },
   isPrototypeOf(o) {
-    while ($is(o, "object")) if ((o = $prototypeOf(o)) === this) return true;
+    while ($is(o, "object")) if ((o = prototypeOf(o)) === this) return true;
     return false;
   },
 });
@@ -288,13 +347,20 @@ implement(Reflect, {
   apply: (f, self, args) => $call(f, self, ...arrayFrom(args)),
   construct: (F, args, target = F) =>
     target === F ? new F(...arrayFrom(args)) : $unsupported("Reflect.construct with a new target"),
-  get: (o, key, self = o) => (self === o && $is(o, "object") ? o[key] : $c_sys_trap("this use of Reflect.get")),
+  get: (o, key, ...self) =>
+    !self.length || self[0] === o
+      ? objectOnly(o)[key]
+      : __mixed
+        ? forward(Reflect.get, undefined, o, key, ...self)
+        : $c_sys_trap("this use of Reflect.get"),
   has: (o, key) => key in o,
-  getPrototypeOf: o => $prototypeOf(objectOnly(o)),
+  getPrototypeOf: o => prototypeOf(objectOnly(o)),
+  setPrototypeOf: (o, proto) => $unsupported("changing a prototype at run time", objectOnly(o)),
+  preventExtensions: o => $unsupported("sealing at run time", objectOnly(o)),
   getOwnPropertyDescriptor: (o, key) => describe(objectOnly(o), key),
   ownKeys: o => ownKeys(objectOnly(o)),
 });
-implement(Symbol, { for: name => $fold(Symbol.for, `${name}`) ?? $c_sys_trap("Symbol.for with a computed name") });
+implement(Symbol, { for: name => $fold(Symbol.for, `${name}`) ?? symbolFor(`@${name}`, `${name}`) });
 implement(Error, { captureStackTrace: o => (o instanceof Error ? undefined : $unsupported("error.stack")) });
 
 // A weak collection is a Map that drops the keys which nothing else counts, each time it has doubled.
@@ -377,7 +443,7 @@ function caseTable(upper) {
 function changeCaseSlowly(s, upper) {
   "use shared";
   const table = upper ? $fold(caseTable, 1) : $fold(caseTable, 0);
-  if (!upper && s.includes("\u03a3")) $c_sys_trap("the lower case of sigma");
+  if (!upper && s.includes("\u03a3")) return ask("this method of a primitive", s, "toLowerCase");
   let out = "";
   for (let i = 0; i < s.length;) {
     const code = s.codePointAt(i) | 0;
@@ -448,8 +514,10 @@ implement(String, {
     arrayFrom(raw, (part, i) => (i && i <= values.length ? `${values[i - 1]}${part}` : `${part}`)).join(""),
 });
 implement(String.prototype, {
-  normalize() {
-    return /[^\0-\x7f]/.test(this) ? $c_sys_trap("normalizing non-ASCII text") : textOf(this);
+  normalize(form = "NFC") {
+    return /[^\0-\x7f]/.test(this)
+      ? ask("this method of a primitive", textOf(this), "normalize", `${form}`)
+      : textOf(this);
   },
 });
 function exponential(x, digits) {
@@ -489,6 +557,8 @@ function revive(holder, key, reviver) {
 
 const now = () => __now();
 __native(now, () => Math.floor($c_sys_clock(0)));
+const isBuffer = () => false;
+__native(isBuffer, x => ($is(x, "host") ? !!forward(isBuffer, undefined, x) : x instanceof Buffer));
 const isMap = x => __types.isMap(x);
 const isSet = x => __types.isSet(x);
 const isTypedArray = x => __types.isTypedArray(x);
@@ -501,6 +571,28 @@ for (const key of ["resolve", "cache", "main", "extensions"])
   Object.defineProperty(__module, key, { get: unsupportedFunction(`require.${key}`) });
 const builtinModule = name => (__isBuiltin(name) ? __module(name) : undefined);
 __native(__module, name => $fold(builtinModule, name) ?? $unsupported("this require"));
+// Strings have these methods too. Their results stay typed, so that "a string or a buffer" does not come to mean anything.
+const bufferSearch = convert =>
+  function search(...args) {
+    if (!__mixed) $unsupported("searching a Buffer");
+    try {
+      const found = showTo(search, this, ...args);
+      return convert(typeof found === "number" ? found : found === true);
+    } catch {
+      return throwTypeError("Invalid arguments for searching a Buffer");
+    }
+  };
+const bufferView = () =>
+  function view(start, end) {
+    if ($is(this, "host")) return forward(view, this, start, end);
+    const from = relative(start, this.length, 0);
+    return attach(
+      $typed("Buffer", 0),
+      bufferOf(this),
+      this.byteOffset + from,
+      $max(relative(end, this.length, this.length) - from, 0),
+    );
+  };
 let argv;
 let environment;
 const ENVIRONMENT = {};
@@ -527,8 +619,44 @@ Object.assign(globalThis, {
 globalThis.__annotations = { region: body => $region(body), noHeap: body => $noHeap(body) };
 /** What works of the host's globals and modules. Their other members exist, but are unsupported. */
 const HOST = {
-  Date: { now },
-  Buffer: { isBuffer: () => false },
+  Buffer: {
+    isBuffer,
+    from(source, ...rest) {
+      $runtimeOnly();
+      if (!__mixed) return $unsupported("the host API Buffer.from");
+      if (source instanceof ArrayBuffer) return viewOfBuffer($typed("Buffer", 0), source, rest[0], rest[1]);
+      if ($is(source, "host")) return forward(Buffer.from, Buffer, source, ...rest);
+      const items =
+        typeof source === "string"
+          ? ask("encoding text", source, textOnly(rest[0]) || "utf8", "latin1")
+          : objectOnly(source).type === "Buffer"
+            ? source.data
+            : source;
+      if (items.length === undefined) return $c_sys_trap("Buffer.from of this object");
+      const out = $typed("Buffer", $max(indexOf(items.length), 0));
+      for (let i = 0; i < out.length; i++) out[i] = typeof items === "string" ? items.charCodeAt(i) : +items[i];
+      return out;
+    },
+  },
+  "Buffer.prototype": {
+    toString: function toString(encoding, start, end) {
+      if (!$is(this, "typed"))
+        return $is(this, "host") ? textOnly(forward(toString, this, encoding, start, end)) : badReceiver(undefined);
+      let text = "";
+      for (let i = clamp(start, this.length), n = clamp(end ?? this.length, this.length); i < n; i++)
+        text += $c_str_unit(this[i] & 255);
+      return ask("encoding text", text, "latin1", `${encoding ?? "utf8"}`);
+    },
+    [Symbol.toStringTag]: "Uint8Array",
+    indexOf: bufferSearch(found => +found),
+    lastIndexOf: bufferSearch(found => +found),
+    includes: bufferSearch(found => !!found),
+    slice: bufferView(),
+    subarray: bufferView(),
+    toJSON() {
+      return { type: "Buffer", data: [...this] };
+    },
+  },
   performance: { now: () => $c_sys_clock(1) },
   console: {
     log: (...items) => print(1, items),
@@ -553,10 +681,22 @@ const HOST = {
       return (argv = list);
     },
     stdout: __host({
-      write: text => ($c_sys_write(1, typeof text === "string" ? text : $c_sys_trap("writing bytes")), true),
+      write(text, ...rest) {
+        if (typeof text === "string" && !rest.length && !engineLeads) return ($c_sys_write(1, text), true);
+        return __mixed ? !!forward(process.stdout.write, process.stdout, text, ...rest) : $c_sys_trap("writing bytes");
+      },
     }),
     binding,
-    exit: code => $c_sys_exit(code | 0),
+    emitWarning(warning, ...rest) {
+      if (!__mixed) $unsupported("the host API process.emitWarning");
+      try {
+        showTo(process.emitWarning, process, $is(warning, "object") ? copyOfError(warning) : warning, ...rest);
+      } catch {
+        // An error of the engine would reach every handler of the program.
+        throwTypeError("Invalid arguments of process.emitWarning()");
+      }
+    },
+    exit: code => (engineLeads && forward(process.exit, process, code), $c_sys_exit(code | 0)),
   },
   "node:path": { sep: "/", delimiter: ":" },
   "node:os": { EOL: "\n" },
@@ -569,9 +709,12 @@ const HOST = {
   "node:util.types": { isMap, isSet, isTypedArray },
   "node:util.inspect": { custom: Symbol.for("nodejs.util.inspect.custom") },
   "node:fs": {
-    readFileSync(path, encoding) {
+    readFileSync: function readFileSync(path, encoding) {
+      if (path == null) return throwTypeError("path must be a string or a file descriptor");
       if (typeof path !== "string" || (encoding !== "utf8" && encoding !== "utf-8"))
-        return $c_sys_trap("readFileSync without a path and utf8");
+        return __mixed
+          ? forward(readFileSync, undefined, path, encoding)
+          : $c_sys_trap("readFileSync without a path and utf8");
       const text = $c_sys_read(path);
       if (text !== undefined) return text;
       const error = new Error(`${$c_sys_read_error()}: cannot read '${path}'`);

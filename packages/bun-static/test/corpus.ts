@@ -24,15 +24,18 @@ async function verdict(file: string, exe: string): Promise<[string, string?]> {
   const path = join(root, file);
   if (/^import |\brequire\(|\bimport\(/m.test(await Bun.file(path).text())) return ["imports"];
   const build = await run(process.execPath, join(import.meta.dir, "../cli.ts"), path, "-o", exe, "--check");
+  if (build.stderr.startsWith("note:"))
+    return ["whole program in AOT", build.stderr.split("\n").slice(1, 3).join("\n")];
   if (build.timedOut) return ["build timed out"];
   if (build.code)
     return [build.stderr.startsWith("error: unsupported") ? "refused" : "compiler failed", build.stderr.slice(0, 1500)];
-  const [actual, expected] = await Promise.all([run(exe), run(process.execPath, path)]);
+  const [actual, expected] = await Promise.all([run("env", "BUN_STATIC_STATS=1", exe), run(process.execPath, path)]);
   if (actual.timedOut) return ["run timed out"];
   const fatal = /^fatal: .*/m.exec(actual.stderr)?.[0];
   if (fatal || actual.code > 128)
     return [/unsupported|out of memory/.test(fatal ?? "") ? "aborted" : "memory error", fatal ?? `${actual.code}`];
-  if (actual.stdout === expected.stdout && actual.code === expected.code) return ["same"];
+  if (actual.stdout === expected.stdout && actual.code === expected.code)
+    return [actual.stderr.includes("starting the engine") ? "same, with the engine" : "same"];
   let at = 0;
   while (at < expected.stdout.length && actual.stdout[at] === expected.stdout[at]) at++;
   const around = (text: string) => text.slice(Math.max(at - 30, 0), at + 60);

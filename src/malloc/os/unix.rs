@@ -73,14 +73,40 @@ unsafe extern "C" {
     pub(crate) safe fn _IO_list_resetlock();
 }
 
+/// It does where the executable exports `malloc`.
+#[cfg(target_env = "gnu")]
+pub(crate) fn does_c_library_allocate_here() -> bool {
+    // Inside glibc, these only call `malloc` and `free`.
+    unsafe extern "C" {
+        safe fn __sched_cpualloc(count: usize) -> *mut c_void;
+        fn __sched_cpufree(set: *mut c_void);
+    }
+    let set = __sched_cpualloc(1);
+    let is_here = crate::mi_is_in_heap_region(set);
+    // SAFETY: it was just allocated.
+    unsafe { __sched_cpufree(set) };
+    is_here
+}
+
+#[cfg(all(target_os = "linux", not(miri)))]
+unsafe extern "C" {
+    /// Preloaded libraries wrap the name without the underscores.
+    #[cfg_attr(target_env = "gnu", link_name = "__getauxval")]
+    safe fn getauxval(kind: libc::c_ulong) -> libc::c_ulong;
+}
+
+#[cfg(all(target_os = "linux", not(miri)))]
+pub(crate) fn init() {
+    let _errno = keep_errno();
+    PAGE_SIZE.set(getauxval(libc::AT_PAGESZ) as usize);
+    // SAFETY: that is the value it asks for.
+    unsafe { super::vdso::init(getauxval(libc::AT_SYSINFO_EHDR) as usize) };
+}
+
+#[cfg(any(not(target_os = "linux"), miri))]
 pub(crate) fn init() {
     // SAFETY: no preconditions.
-    PAGE_SIZE.set(unsafe {
-        cfg_select! {
-            all(target_os = "linux", not(miri)) => libc::getauxval(libc::AT_PAGESZ) as usize,
-            _ => libc::sysconf(libc::_SC_PAGESIZE) as usize,
-        }
-    });
+    PAGE_SIZE.set(unsafe { libc::sysconf(libc::_SC_PAGESIZE) as usize });
 }
 
 pub(crate) fn create_exit_key() {
@@ -405,7 +431,15 @@ pub(crate) unsafe fn release(start: usize, size: usize) {
 unsafe fn set_access(start: usize, size: usize, protection: c_int) -> bool {
     let _errno = keep_errno();
     // SAFETY: the range is the caller's.
-    cfg!(miri) || unsafe { libc::mprotect(at(start), size, protection) } == 0
+    let call = || unsafe {
+        cfg_select! {
+            all(target_os = "linux", not(miri)) => {
+                system_call(libc::SYS_mprotect, [start, size, protection as usize, 0])
+            }
+            _ => libc::mprotect(at(start), size, protection),
+        }
+    };
+    cfg!(miri) || call() == 0
 }
 
 pub(crate) unsafe fn commit(start: usize, size: usize, _may_wait: bool) -> bool {
@@ -421,7 +455,15 @@ pub(crate) unsafe fn protect(start: usize, size: usize) -> bool {
 unsafe fn advise(start: usize, size: usize, advice: c_int) -> bool {
     let _errno = keep_errno();
     // SAFETY: the caller can do without the contents, unless the advice keeps them.
-    !cfg!(miri) && unsafe { libc::madvise(at(start), size, advice) } == 0
+    let call = || unsafe {
+        cfg_select! {
+            all(target_os = "linux", not(miri)) => {
+                system_call(libc::SYS_madvise, [start, size, advice as usize, 0])
+            }
+            _ => libc::madvise(at(start), size, advice),
+        }
+    };
+    !cfg!(miri) && call() == 0
 }
 
 pub(crate) fn prefer_huge_pages(_start: usize, _size: usize) {
@@ -458,8 +500,36 @@ pub(crate) fn resident_units(start: usize, count: usize, unit: usize) -> u64 {
     (0..count).filter(is_resident).map(|index| 1 << index).sum()
 }
 
+/// How many of `count` units, from the last on, seem to have no pages. Only a hint.
+/// It times a read of each, to tell a page fault without `mincore`.
+///
+/// # Safety
+/// The range must be whole system pages that are readable and the caller's.
+pub(crate) unsafe fn absent_tail(start: usize, count: usize, unit: usize) -> usize {
+    const FASTEST_FAULT_NS: u64 = 200;
+    if !cfg!(all(target_os = "linux", not(miri))) {
+        return 0;
+    }
+    // SAFETY: caller contract.
+    let is_zero = |index: &usize| unsafe { at::<u64>(start + index * unit).read_volatile() == 0 };
+    let before = nanoseconds();
+    let zeros = (0..count).rev().take_while(is_zero).count();
+    if zeros == 0 {
+        return 0;
+    }
+    // Some clocks take longer to read than a fault does.
+    let (after, again) = (nanoseconds(), nanoseconds());
+    let did_fault = 2 * after > before + again + (zeros as u64 + 2) * FASTEST_FAULT_NS;
+    if did_fault { zeros } else { 0 }
+}
+
+pub(crate) fn may_have_room_to_commit(_size: usize) -> bool {
+    true
+}
+
 /// The range stays accessible.
 pub(crate) unsafe fn discard(start: usize, size: usize) -> Purged {
+    debug_assert!((start | size).is_multiple_of(page_size()));
     // SAFETY: the caller can do without the contents.
     let is_zeroed = unsafe {
         cfg_select! {
@@ -500,20 +570,27 @@ pub(crate) unsafe fn purge(start: usize, size: usize, at_once: bool) -> Purged {
 
 /// Monotonic milliseconds.
 pub(crate) fn now() -> u64 {
+    nanoseconds() / 1_000_000
+}
+
+fn nanoseconds() -> u64 {
     let mut time = MaybeUninit::<libc::timespec>::zeroed();
     // SAFETY: `time` is writable, and all zeros is a `timespec`.
     let time = unsafe {
         let (clock, out) = (libc::CLOCK_MONOTONIC, time.as_mut_ptr());
         cfg_select! {
-            all(target_os = "linux", not(miri)) => system_call(
-                libc::SYS_clock_gettime,
-                [clock as usize, out.expose_provenance(), 0, 0],
-            ),
+            all(target_os = "linux", not(miri)) => match super::vdso::clock_gettime() {
+                Some(call) => call(clock, &mut *out) as isize,
+                None => system_call(
+                    libc::SYS_clock_gettime,
+                    [clock as usize, out.expose_provenance(), 0, 0],
+                ),
+            },
             _ => libc::clock_gettime(clock, out),
         };
         time.assume_init()
     };
-    time.tv_sec as u64 * 1000 + time.tv_nsec as u64 / 1_000_000
+    time.tv_sec as u64 * 1_000_000_000 + time.tv_nsec as u64
 }
 
 /// Other threads run until the process is gone.
@@ -685,13 +762,15 @@ pub(crate) fn random() -> u64 {
 
 /// Whether the process has more rights than whoever made its environment.
 pub(crate) fn is_elevated() -> bool {
-    // SAFETY: no preconditions.
-    unsafe {
-        cfg_select! {
-            any(target_os = "linux", target_os = "android") => {
-                libc::getauxval(libc::AT_SECURE) != 0
-            }
-            _ => libc::issetugid() != 0,
+    cfg_select! {
+        all(target_os = "linux", not(miri)) => getauxval(libc::AT_SECURE) != 0,
+        any(target_os = "linux", target_os = "android") => {
+            // SAFETY: no preconditions.
+            unsafe { libc::getauxval(libc::AT_SECURE) != 0 }
+        }
+        _ => {
+            // SAFETY: no preconditions.
+            unsafe { libc::issetugid() != 0 }
         }
     }
 }

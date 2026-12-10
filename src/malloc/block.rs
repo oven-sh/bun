@@ -198,6 +198,7 @@ fn collect_and_retry(size: usize, zero: bool, heap: Target, align: usize) -> *mu
 
 #[cold]
 pub(crate) fn out_of_memory(size: usize) -> *mut c_void {
+    arena::HAS_FAILED.set(true);
     report::warn(format_args!("cannot allocate {size} bytes"));
     fail(ENOMEM)
 }

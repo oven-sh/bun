@@ -77,7 +77,7 @@ pub(crate) fn allocate(
     let is_ordinary = matches!(source, Source::Shared | Source::Domain(_));
     // The block begins less than a unit into the claim.
     let claim = match zero && is_ordinary && slices > 1 && !cfg!(bun_asan) {
-        true => arena::zeroed(claim, size + UNIT, align),
+        true => arena::zeroed(claim, size + UNIT, align)?,
         false => claim,
     };
     // Buffers that all start on a system page compete for the same cache sets.

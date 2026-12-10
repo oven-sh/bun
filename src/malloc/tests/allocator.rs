@@ -840,6 +840,15 @@ mod system {
             fn flockfile(stream: *mut libc::FILE);
             fn funlockfile(stream: *mut libc::FILE);
         }
+        /// As in an executable that exports `malloc`.
+        #[unsafe(no_mangle)]
+        extern "C" fn __sched_cpualloc(count: usize) -> *mut c_void {
+            mi_malloc(count.next_multiple_of(8))
+        }
+        #[unsafe(no_mangle)]
+        extern "C" fn __sched_cpufree(set: *mut c_void) {
+            free(set);
+        }
         // Too short a pause only makes this pass for no reason.
         let pause = || thread::sleep(core::time::Duration::from_millis(100));
         free(mi_malloc(8));
@@ -1130,4 +1139,25 @@ fn the_gaps_between_large_blocks_are_decommitted_and_reused() {
     (0..256).for_each(|it| _ = filled(it));
     // SAFETY: its blocks are not used again.
     unsafe { mi_heap_destroy(heap) };
+}
+
+#[test]
+#[cfg(all(windows, not(miri)))]
+fn a_zeroed_block_is_not_resident_where_an_untouched_one_was() {
+    unsafe extern "system" {
+        safe fn K32QueryWorkingSetEx(process: isize, page: &mut [usize; 2], size: u32) -> i32;
+    }
+    const SIZE: usize = 256 * MIB;
+    for _ in 0..4 {
+        let p = mi_zalloc(SIZE);
+        let is_resident = |offset: &usize| {
+            let mut page = [p.addr() + offset, 0];
+            assert_ne!(K32QueryWorkingSetEx(-1, &mut page, 16), 0);
+            page[1] & 1 != 0
+        };
+        assert!((0..SIZE).step_by(MIB).filter(is_resident).count() < 250);
+        // SAFETY: the byte is in the block.
+        assert_eq!(unsafe { p.cast::<u8>().add(SIZE / 3).replace(1) }, 0);
+        free(p);
+    }
 }

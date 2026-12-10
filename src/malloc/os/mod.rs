@@ -3,6 +3,8 @@
 #[cfg(any(windows, all(test, not(miri))))]
 mod patience;
 pub(crate) mod tls;
+#[cfg(all(target_os = "linux", not(miri)))]
+mod vdso;
 
 #[cfg(unix)]
 mod unix;

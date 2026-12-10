@@ -792,6 +792,15 @@ impl Arena {
     }
 
     fn did_decommit(&self, group: usize, mask: u64) {
+        if self.is_exclusive {
+            let part = Part {
+                group,
+                mask,
+                offset: 0,
+            };
+            let slices = bits::count(mask & !self.uncommitted(part));
+            EXCLUSIVE_SLICES.update(Relaxed, Relaxed, |it| it.saturating_sub(slices));
+        }
         match self.starts_uncommitted {
             true => clear_bits(&self.groups[group].commit_changed, mask),
             false => set_bits(&self.groups[group].commit_changed, mask),
@@ -801,6 +810,9 @@ impl Arena {
     /// Commits slices that the caller took, and a few after them to save the next calls.
     #[cold]
     fn commit(&self, index: usize, count: usize) -> bool {
+        if count > 1 && !self.is_exclusive {
+            BUFFERS_GREW.set(true);
+        }
         let ahead = self.free_from(index + count, COMMIT_AHEAD);
         let ahead = ahead * usize::from(self.try_take(index + count, ahead));
         let is_done = (ahead != 0 && self.commit_exactly(index, count + ahead, false))
@@ -820,7 +832,11 @@ impl Arena {
         let is_done = unsafe { os::commit(start, size, may_wait) };
         for part in parts(index, count).filter(|_| is_done) {
             let group = &self.groups[part.group];
-            (group.commit_changed).fetch_xor(self.uncommitted(part), Relaxed);
+            let new = self.uncommitted(part);
+            group.commit_changed.fetch_xor(new, Relaxed);
+            if self.is_exclusive {
+                EXCLUSIVE_SLICES.fetch_add(bits::count(new), Relaxed);
+            }
             group.charge(part.mask);
         }
         is_done
@@ -1022,6 +1038,9 @@ fn would_commit(size: usize, may_wait: bool) -> Option<bool> {
     if domain::ENABLED && size > os::address_space_left(Some(0)) {
         return Some(false);
     }
+    if !may_wait && !os::may_have_room_to_commit(size) {
+        return Some(false);
+    }
     // SAFETY: the mapping was just made.
     os::reserve(0, size, false).map(|start| unsafe {
         let is_granted = os::commit(start, size, may_wait);
@@ -1029,6 +1048,11 @@ fn would_commit(size: usize, may_wait: bool) -> Option<bool> {
         is_granted
     })
 }
+
+/// Since `leaves_room_to_collect` last gave credit.
+static BUFFERS_GREW: AtomicBool = AtomicBool::new(false);
+/// How many slices the exclusive arenas have committed.
+static EXCLUSIVE_SLICES: AtomicUsize = AtomicUsize::new(0);
 
 /// Whether the system would commit `size` bytes, and then a 32nd of the memory in use for the garbage collector.
 /// Memory is low from a 16th on.
@@ -1039,20 +1063,26 @@ fn leaves_room_to_collect(size: usize, may_wait: bool) -> bool {
     if commits_eagerly() || CREDIT.try_update(Relaxed, Relaxed, spend).is_ok() {
         return true;
     }
-    let credit = (stats::COMMITTED.current() / 64).next_multiple_of(SLICE);
+    // More than this is mostly buffers, which take no memory to collect.
+    let most = 4 * EXCLUSIVE_SLICES.get() * SLICE + (128 << 20);
+    let credit = (stats::COMMITTED.current().min(most) / 64).next_multiple_of(SLICE);
     let Some(is_plenty) = would_commit(size + 4 * credit, false) else {
         return true;
     };
     if is_plenty {
         CREDIT.set(credit);
         OVERDRAWN.set(0);
+        BUFFERS_GREW.set(false);
         return true;
     }
     // This credit also spaces out the collections.
     let (reserve, credit) = (2 * credit, credit / 2);
-    let is_granted = would_commit(size + reserve + credit, may_wait) != Some(false)
+    // Buffers take the reserve anyway, and a program can catch their failure but rarely that of an object.
+    let is_granted = (BUFFERS_GREW.get()
+        || would_commit(size + reserve + credit, may_wait) != Some(false))
         && ON_LOW_MEMORY.get().is_some_and(|call| call());
     CREDIT.set(if is_granted { credit } else { 0 });
+    BUFFERS_GREW.fetch_and(!is_granted, Relaxed);
     // Elsewhere a purge gives no commit back.
     if cfg!(windows) && is_granted {
         OVERDRAWN.fetch_add((size + credit) / SLICE, Relaxed);
@@ -1182,7 +1212,7 @@ pub(crate) fn claim(
     let taken = at_home.flatten().or_else(|| search(source, least, most));
     let taken = taken.or_else(|| search_again_or_grow(source, least));
     let Some((arena, (index, slices))) = taken else {
-        return may_map.then(|| map(least, SLICE))?;
+        return (may_map && (least == 1 || may_map_buffer(least))).then(|| map(least, SLICE))?;
     };
     match arena.prepare(index, slices) {
         Ok(claim) => Some(claim),
@@ -1232,6 +1262,28 @@ fn search_mapped(source: Source, slices: usize) -> Option<Taken> {
 
 fn in_domain(domain: usize) -> impl Iterator<Item = &'static Arena> {
     all().filter(move |it| it.sparse_in.is_some_and(|it| it as usize == domain))
+}
+
+/// An allocation has failed since there last was plenty of address space.
+pub(crate) static HAS_FAILED: AtomicBool = AtomicBool::new(false);
+
+/// Where no arena fits any more, the first buffer to fail leaves room for the stacks of the threads that start next.
+#[cold]
+#[expect(unsafe_code)]
+fn may_map_buffer(slices: usize) -> bool {
+    const ROOM: usize = 16 << 20;
+    // So large a buffer usually leaves that much when it fails, and such a program sets its own room aside.
+    if slices * SLICE >= ROOM || ON_LOW_MEMORY.get().is_some() {
+        return true;
+    }
+    let size = slices * SLICE + ROOM;
+    let Some(start) = os::reserve(0, size, false) else {
+        return HAS_FAILED.get();
+    };
+    // SAFETY: the mapping was just made.
+    unsafe { os::release(start, size) };
+    HAS_FAILED.set(false);
+    true
 }
 
 /// Dirty slices and the lowest ones may be committed already.
@@ -1309,6 +1361,15 @@ pub(crate) fn recommit(span: Span) -> bool {
         .is_some_and(|it| it.commit_exactly(it.index_of(span.start), span.slices, true))
 }
 
+/// Only a hint. The system takes time for each page that it is asked about.
+fn is_resident(address: usize) -> bool {
+    let page = os::page_size();
+    os::resident_units(address / page * page, 1, page) != 0
+}
+
+/// Slices of mappings that were resident when they were freed. `zeroed` clears as many, since they will be filled too.
+static FILLED_SLICES: AtomicUsize = AtomicUsize::new(0);
+
 /// Where a purge keeps the contents, clears those of `count` units that are resident. Otherwise `calloc` would have to,
 /// and the system could no longer take them. Returns a bit for each.
 ///
@@ -1318,6 +1379,14 @@ pub(crate) fn recommit(span: Span) -> bool {
 pub(crate) unsafe fn clear_before_purge(start: usize, count: usize, unit: usize) -> u64 {
     // ASAN may have poisoned the range.
     if !os::PURGE_KEEPS_CONTENTS || cfg!(bun_asan) {
+        return 0;
+    }
+    let size = count * unit;
+    if size >= 16 * SLICE
+        && ![0, size / 2, size - 1]
+            .iter()
+            .any(|it| is_resident(start + it))
+    {
         return 0;
     }
     let resident = os::resident_units(start, count, unit);
@@ -1330,9 +1399,9 @@ pub(crate) unsafe fn clear_before_purge(start: usize, count: usize, unit: usize)
 
 /// Zeroes the first `size` bytes of a new claim without making most of it resident. May return a new mapping instead.
 #[expect(unsafe_code)]
-pub(crate) fn zeroed(claim: Claim, size: usize, align: usize) -> Claim {
+pub(crate) fn zeroed(claim: Claim, size: usize, align: usize) -> Option<Claim> {
     let Some(arena) = containing(claim.span.start) else {
-        return claim;
+        return Some(claim);
     };
     let (index, slices) = (arena.index_of(claim.span.start), claim.span.slices);
     let nonzero_spans = || {
@@ -1345,25 +1414,45 @@ pub(crate) fn zeroed(claim: Claim, size: usize, align: usize) -> Claim {
         })
     };
     // A dirty slice may never have been touched. It may also be swapped out, so this does not show that it holds zeros.
-    let absent = |it: Span| it.slices - bits::count(os::resident_units(it.start, it.slices, SLICE));
-    if os::PURGE_KEEPS_CONTENTS
-        && nonzero_spans().map(absent).sum::<usize>() > slices / 2
-        && let Some(mapped) = map(slices, align.max(SLICE))
-    {
+    let absent = |it: Span| it.slices * usize::from(!is_resident(it.start + it.size() / 2));
+    let spend = |filled: usize| filled.checked_sub(slices);
+    let is_mostly_absent = || nonzero_spans().map(absent).sum::<usize>() > slices / 2;
+    let undo_prepare = || {
         let clean = |it: Part| bits::count(!arena.groups[it.group].dirty.get() & it.mask);
         stats::COMMITTED.sub(parts(index, slices).map(clean).sum::<usize>() * SLICE);
+    };
+    let may_purge = !arena.is_pinned && Opt::PurgeDelay.get() >= 0;
+    let may_decommit = cfg!(windows) && may_purge && Opt::PurgeDecommits.is_on();
+    if may_decommit && size >= 16 << 20 && is_mostly_absent() {
+        undo_prepare();
+        parts(index, slices).for_each(|it| arena.purge_taken(it.group, it.mask));
+        return arena.prepare(index, slices).ok();
+    }
+    if os::PURGE_KEEPS_CONTENTS
+        && is_mostly_absent()
+        && FILLED_SLICES.try_update(Relaxed, Relaxed, spend).is_err()
+        && let Some(mapped) = map(slices, align.max(SLICE))
+    {
+        undo_prepare();
         arena.put_back(index, slices);
-        return mapped;
+        return Some(mapped);
     }
     for span in nonzero_spans() {
         let wanted = (claim.span.start + size).saturating_sub(span.start);
         // SAFETY: the span is in the claim, which holds no block yet.
-        unsafe { os::clear(span.start, span.size().min(wanted)) };
+        unsafe {
+            // A page that `clear` only read faults again when it is written, and that interrupts the other threads.
+            let absent = os::absent_tail(span.start, span.slices, SLICE);
+            let (head, tail) = span.split(span.slices - absent);
+            let is_tail_zero = absent != 0 && may_purge && discard(tail.start, tail.size());
+            let rest = if is_tail_zero { head } else { span };
+            os::clear(rest.start, rest.size().min(wanted));
+        }
     }
-    Claim {
+    Some(Claim {
         nonzero_slices: 0,
         ..claim
-    }
+    })
 }
 
 /// A span that is in no arena.
@@ -1426,6 +1515,9 @@ pub(crate) unsafe fn release(span: Span, contents: Contents) {
         arena.release(span, contents);
         return scavenger::did_release(span.slices);
     }
+    if os::PURGE_KEEPS_CONTENTS && is_resident(span.start + span.size() / 2) {
+        FILLED_SLICES.update(Relaxed, Relaxed, |it| (it + span.slices).min(1024));
+    }
     // No purge comes for its record.
     map::find(span.start).inspect(|record| _ = record.give_back_bitmap());
     os::asan::unpoison(span.start, span.size());
@@ -1459,6 +1551,7 @@ mod tests {
 
     #[test]
     fn a_search_skips_no_run_that_fits() {
+        crate::thread::init_process();
         let traits = Traits {
             is_committed: true,
             is_pinned: true,

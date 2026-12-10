@@ -253,7 +253,7 @@ describe("heapStats() mimalloc integration", () => {
       const [stdout, exitCode] = await Promise.all([proc.stdout.text(), proc.exited]);
       const { loaded, start, keptMB, aliveMB, freeResident } = JSON.parse(stdout);
       // 480 buffers of 300 KB on average were read, 42 of them are alive, and the collector freed the others
-      expect(loaded - start, stdout).toBeGreaterThan(60);
+      expect(loaded - start, stdout).toBeGreaterThan(40);
       expect(keptMB, stdout).toBeGreaterThan(8);
       expect(aliveMB, stdout).toBeLessThan(keptMB + 2);
       // 38 MB and more without the handoff

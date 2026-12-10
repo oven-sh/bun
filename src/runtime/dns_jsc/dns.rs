@@ -2611,7 +2611,10 @@ impl Resolver {
 
     pub(crate) fn set_connect_result_order(order: &[u8]) {
         // The order and the DNS cache are process-wide, so a Worker must not change them for the other threads.
-        if !VirtualMachine::get().is_main_thread.get() {
+        let vm = VirtualMachine::get();
+        let is_of_main_thread =
+            (vm.js_thread_group()).is_some_and(|group| group.root_is_main_thread());
+        if !vm.is_main_thread.get() && !is_of_main_thread {
             return;
         }
         if let Some(order) = Order::from_string(order) {

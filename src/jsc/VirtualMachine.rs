@@ -3847,6 +3847,7 @@ impl VirtualMachine {
         given: bun_http::ssl_config::Builder,
         is_server: bool,
     ) -> bun_http::ssl_config::SSLConfig {
+        self.take_realm_settings();
         let reject_unauthorized = given
             .reject_unauthorized
             .unwrap_or_else(|| is_server || self.get_tls_reject_unauthorized());
@@ -3866,6 +3867,7 @@ impl VirtualMachine {
 
     /// Returns true if `tls.DEFAULT_CIPHERS` or `tls.setDefaultCACertificates()` overrides what a client with no TLS options uses.
     pub fn tls_client_defaults_set(&self) -> bool {
+        self.take_realm_settings();
         self.tls_default_ciphers().is_some() || self.tls_default_ca().is_some()
     }
 
@@ -3936,11 +3938,14 @@ impl VirtualMachine {
                     .ok()
                     .filter(|&n| n >= 0)
                 {
-                    Some(fd) => self.pending_ipc.set(Some(PendingIpc {
-                        fd: bun_sys::Fd::from_crt(fd),
-                        advanced,
-                        of_cluster_worker: map.get(b"NODE_UNIQUE_ID").is_some(),
-                    })),
+                    Some(fd) => {
+                        let _ = self.realm_state().ipc_is_advanced.set(advanced);
+                        self.pending_ipc.set(Some(PendingIpc {
+                            fd: bun_sys::Fd::from_crt(fd),
+                            advanced,
+                            of_cluster_worker: map.get(b"NODE_UNIQUE_ID").is_some(),
+                        }));
+                    }
                     None => bun_core::warn!(
                         "Failed to parse IPC channel number '{}'",
                         bstr::BStr::new(fd_s)

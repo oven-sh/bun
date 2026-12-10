@@ -1,6 +1,7 @@
 //! Native state that script sees as one per realm, so the `Thread`s of a realm share it although each has a `VirtualMachine`.
 
 use core::net::IpAddr;
+use core::sync::atomic::AtomicBool;
 use std::sync::{Arc, OnceLock};
 
 use bun_threading::Guarded;
@@ -16,6 +17,10 @@ pub struct RealmState {
     default_csrf_secret: OnceLock<[u8; 16]>,
     /// The last `dns.setServers()`, for the default resolvers of the other threads.
     pub dns_servers: Guarded<Option<DnsServers>>,
+    /// Set if the realm has a channel to the parent process.
+    pub ipc_is_advanced: OnceLock<bool>,
+    /// Kept only with threads.
+    pub ipc_is_disconnected: AtomicBool,
 }
 
 const _: () = {

@@ -460,6 +460,7 @@ public:
     // `pairs` is a flat [name, value, ...] array, so that a repeated name (Set-Cookie) gets one line per value. Returns false if it holds anything but resolved Latin-1 strings.
     ALWAYS_INLINE bool tryAddInPlace(JSC::JSArray* pairs)
     {
+        SharedCellLocker locker { pairs };
         unsigned length = pairs->length() & ~1u;
         for (unsigned i = 0; i < length; ++i) {
             JSValue value = pairs->tryGetIndexQuickly(i);

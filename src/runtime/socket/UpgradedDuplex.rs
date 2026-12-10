@@ -18,7 +18,7 @@ use core::sync::atomic::{AtomicUsize, Ordering};
 
 use bun_jsc::bindgen::{JsLocal, JsScope};
 use bun_jsc::virtual_machine::VirtualMachine;
-use bun_jsc::{GlobalRef, JSGlobalObject, JSValue, JsCell, JsResult, host_fn};
+use bun_jsc::{GlobalRef, JSGlobalObject, JSValue, JsCell, JsResult, host_fn, js_threads};
 use bun_ptr::{AliasableBox, RefPtr};
 use bun_uws::ssl_wrapper::{self, SSLWrapper};
 use bun_uws::{
@@ -721,14 +721,25 @@ impl bun_event_loop::Taskable for UpgradedDuplexFree {
 // installed by `get_js_handlers`; `teardown` clears it before the storage is
 // freed, so a non-null data pointer is live for the call.
 
+/// Any thread can emit an event on the duplex.
+fn data_of_listener(cx: &JsScope<'_>, listener: JsLocal<'_>) -> JsResult<Option<*mut c_void>> {
+    if !js_threads::is_in_heap_of_this_thread(listener.to_js()) {
+        return Err(js_threads::throw_concurrent_access_error(
+            cx.global(),
+            "This TLSSocket belongs to another thread",
+        ));
+    }
+    Ok(host_fn::get_function_data(listener.to_js()))
+}
+
 pub(crate) fn on_received_data<'a>(
     cx: &mut JsScope<'a>,
     callee: JsLocal<'a>,
     data: DuplexChunk<'a>,
-) {
+) -> JsResult<()> {
     bun_output::scoped_log!(UpgradedDuplex, "onReceivedData");
 
-    if let Some(self_ptr) = host_fn::get_function_data(callee.to_js()) {
+    if let Some(self_ptr) = data_of_listener(cx, callee)? {
         // SAFETY: see the note above.
         let this = unsafe { &*self_ptr.cast::<UpgradedDuplex>() };
         let _keep_alive = this.keep_alive();
@@ -754,12 +765,13 @@ pub(crate) fn on_received_data<'a>(
             }
         }
     }
+    Ok(())
 }
 
-pub(crate) fn on_end(_: &mut JsScope<'_>, callee: JsLocal<'_>) {
+pub(crate) fn on_end(cx: &mut JsScope<'_>, callee: JsLocal<'_>) -> JsResult<()> {
     bun_output::scoped_log!(UpgradedDuplex, "onEnd");
 
-    if let Some(self_ptr) = host_fn::get_function_data(callee.to_js()) {
+    if let Some(self_ptr) = data_of_listener(cx, callee)? {
         // SAFETY: see the note above.
         let this = unsafe { &*self_ptr.cast::<UpgradedDuplex>() };
         let _keep_alive = this.keep_alive();
@@ -769,15 +781,17 @@ pub(crate) fn on_end(_: &mut JsScope<'_>, callee: JsLocal<'_>) {
             fold(tls.on_end());
         }
     }
+    Ok(())
 }
 
-pub(crate) fn on_close_js(_: &mut JsScope<'_>, callee: JsLocal<'_>) {
+pub(crate) fn on_close_js(cx: &mut JsScope<'_>, callee: JsLocal<'_>) -> JsResult<()> {
     bun_output::scoped_log!(UpgradedDuplex, "onCloseJS");
 
-    if let Some(self_ptr) = host_fn::get_function_data(callee.to_js()) {
+    if let Some(self_ptr) = data_of_listener(cx, callee)? {
         // SAFETY: see the note above.
         let this = unsafe { &*self_ptr.cast::<UpgradedDuplex>() };
         // flush pending data
         this.close();
     }
+    Ok(())
 }

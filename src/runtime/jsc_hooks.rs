@@ -230,6 +230,7 @@ pub(crate) unsafe fn runtime_state_ptr_of(vm: *mut VirtualMachine) -> *mut Runti
 /// `RuntimeState.ssl_ctx_cache` (this crate). The cached `SSL_CTX*` is held
 /// until `tls.DEFAULT_CIPHERS` is assigned so the weak-cache entry never tombstones.
 pub(crate) fn default_client_ssl_ctx(vm: &VirtualMachine) -> bun_boringssl::c::OwnedSslCtx {
+    vm.take_realm_settings();
     let slot = &vm.rare_data().default_client_ssl_ctx;
     if slot.get().is_none() {
         let mut err = bun_uws::create_bun_socket_error_t::none;
@@ -1340,7 +1341,7 @@ fn stop_watches_for_vm_teardown() {
 
 pub(crate) fn hot_reload_generation() -> f64 {
     let vm = VirtualMachine::get();
-    if vm.hot_reload.get() == bun_jsc::virtual_machine::HotReload::Hot {
+    if vm.hot_reload.get() == bun_jsc::virtual_machine::HotReload::Hot && !vm.is_js_thread() {
         f64::from(vm.hot_reload_counter.get())
     } else {
         -1.0

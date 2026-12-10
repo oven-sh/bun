@@ -96,7 +96,7 @@ pub(super) mod tag {
     pub(in super::super) const IMMEDIATE_ARRAY: u8 = 104;
     /// `length:u32 (Value | ABSENT)*`, and what ends an `ARRAY`.
     pub(in super::super) const DENSE_ARRAY: u8 = 105;
-    /// `count:u8 byte_length:u16 hash:u32 String* (Value | ABSENT)*`. The names are not pooled.
+    /// `count:u8 String* (Value | ABSENT)*`. The names are not pooled.
     pub(in super::super) const NEW_SHAPE: u8 = 106;
     /// `index:u32 (Value | ABSENT)*`, with the names of that `NEW_SHAPE`.
     pub(in super::super) const OLD_SHAPE: u8 = 107;
@@ -274,21 +274,11 @@ const MASKS: [u128; 17] = {
 
 /// As [`pack`] for the first `length` of `bytes`, and quicker if more follows.
 #[inline]
-pub(super) fn pack_prefix(bytes: RacyBytes<'_>, length: usize) -> u128 {
+fn pack_prefix(bytes: RacyBytes<'_>, length: usize) -> u128 {
     match bytes.first::<u128>() {
         Some(first) => first & MASKS[length],
         None => pack(bytes.split_at(length).unwrap().0),
     }
-}
-
-/// Whether both start with the same `length` bytes, which `a` has.
-#[inline]
-pub(super) fn have_same_prefix(a: &[u8], b: &[u8], length: usize) -> bool {
-    if let (Some(&a), Some(&b), Some(mask)) = (a.first_chunk(), b.first_chunk(), MASKS.get(length))
-    {
-        return (u128::from_le_bytes(a) ^ u128::from_le_bytes(b)) & mask == 0;
-    }
-    b.get(..length) == Some(&a[..length])
 }
 
 #[inline]
@@ -297,9 +287,6 @@ pub(super) fn fold(packed: u128, seeds: [u64; 2]) -> u64 {
     let product = u128::from(first) * u128::from(second);
     product as u64 ^ (product >> 64) as u64
 }
-
-/// For a cache that loses nothing but time to a collision.
-pub(super) const FIXED_SEEDS: [u64; 2] = [0x9E37_79B9_7F4A_7C15, 0xC2B2_AE3D_27D4_EB4F];
 
 /// How many bytes an index takes.
 #[inline]

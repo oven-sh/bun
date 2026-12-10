@@ -231,14 +231,6 @@ impl<T: Default> Kept<T> {
     fn put(&self, it: Box<T>) {
         self.0.set(Some(it));
     }
-
-    #[inline]
-    fn if_there<R>(&self, f: impl FnOnce(&mut T) -> Option<R>) -> Option<R> {
-        let mut it = self.0.take()?;
-        let result = f(&mut it);
-        self.put(it);
-        result
-    }
 }
 
 pub(crate) fn to_bytes<'a>(

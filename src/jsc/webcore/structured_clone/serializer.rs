@@ -15,12 +15,11 @@ use super::{
     poll,
 };
 use crate::bindgen::{
-    BufferSource, Collection, DirectValue, JsHeap, JsHidden, JsLocal, JsScope, JsWeak,
-    OrdinaryElements,
+    BufferSource, Collection, DirectValue, JsHeap, JsHidden, JsLocal, JsScope, OrdinaryElements,
 };
 use crate::crypto_key::KeyType;
 use crate::js_array::Elements;
-use crate::js_final_object::{InlineSlots, Listing, Structure};
+use crate::js_final_object::{InlineSlots, Listing, OwnProperty, Structure};
 use crate::js_map::JSMapOrSetIterator;
 use crate::js_object::SparseIndices;
 use crate::webcore::DOMException;
@@ -94,44 +93,25 @@ struct Sparse {
 }
 
 /// For `known`.
-const CACHED: usize = 0;
+const OF_KNOWN: usize = 0;
 /// A stack.
 const TEMPORARY: usize = 1;
 
-/// What has been read from structures.
+/// What this call has read from structures.
 #[derive(Default)]
 struct KnownStructures {
     by_id: IndexTable,
     /// Some ids, and their indices in `list`.
     recent: [(u32, u32); 16],
     list: Vec<Known>,
-    new_shapes: Vec<u8>,
-    /// How many calls there have been.
-    call: u64,
 }
 
 struct Known {
-    /// Once it is dead, another can have its id.
-    structure: JsWeak<Structure>,
     id: u32,
-    /// In `names[CACHED]`.
+    /// In `names[OF_KNOWN]`.
     names: Range<u32>,
-    /// What comes before the values. Empty if there are too many.
-    new_shape: Range<u32>,
-    /// The call that the notes on the names are from.
-    noted_in: u64,
-    /// The last call that has written `new_shape`, and its number there.
-    written_in: u64,
-    shape: u32,
-    /// `write_flat_object` has not failed for it.
-    may_be_flat: bool,
-}
-
-impl Known {
-    #[inline]
-    fn has_id(&self, heap: &JsHeap<'_>, id: u32) -> bool {
-        self.id == id && self.structure.get(heap).is_some()
-    }
+    /// The number of its `NEW_SHAPE`.
+    shape: Option<u32>,
 }
 
 impl KnownStructures {
@@ -141,13 +121,13 @@ impl KnownStructures {
     }
 
     #[inline]
-    fn find_among_recent(&mut self, heap: &JsHeap<'_>, id: u32) -> Option<u32> {
+    fn find_among_recent(&mut self, id: u32) -> Option<u32> {
         let (recent, index) = *self.recent(id);
-        (recent == id && self.list[index as usize].structure.get(heap).is_some()).then_some(index)
+        (recent == id).then_some(index)
     }
 
-    fn find(&self, heap: &JsHeap<'_>, id: u32) -> Option<u32> {
-        let is_it = |index| self.list[index as usize].has_id(heap, id);
+    fn find(&self, id: u32) -> Option<u32> {
+        let is_it = |index| self.list[index as usize].id == id;
         self.by_id.find(Hash::of_number(id.into()), is_it)
     }
 
@@ -161,41 +141,30 @@ impl KnownStructures {
         self.list.push(known);
         index
     }
+
+    fn clear(&mut self) {
+        self.by_id.clear();
+        self.recent = Default::default();
+        self.list.clear();
+    }
 }
 
 impl Lists {
-    const MAX_KNOWN_AT_START: usize = 1 << 12;
     const MAX_KNOWN: usize = 1 << 14;
 
     /// A structure counts as four names.
     #[inline]
     fn known_count(&self) -> usize {
-        self.names[CACHED].entries.len() + 4 * self.known.list.len()
-    }
-
-    #[inline]
-    fn start(&mut self) {
-        self.known.call += 1;
-        if self.known_count() > Self::MAX_KNOWN_AT_START {
-            self.forget();
-        }
-    }
-
-    #[cold]
-    fn forget(&mut self) {
-        self.names[CACHED] = Names::default();
-        self.known = KnownStructures {
-            call: self.known.call,
-            ..KnownStructures::default()
-        };
+        self.names[OF_KNOWN].entries.len() + 4 * self.known.list.len()
     }
 }
 
 impl Scratch {
     #[inline]
     fn finish(&mut self, object_count: usize, has_failed: bool) {
-        let (strings, temporary) = (&mut self.strings, &mut self.lists.names[TEMPORARY]);
+        let (strings, [of_known, temporary]) = (&mut self.strings, &mut self.lists.names);
         let lengths = object_count
+            | of_known.entries.capacity()
             | strings.pool.strings.len()
             | strings.long_places.len()
             | strings.copied.len()
@@ -215,6 +184,10 @@ impl Scratch {
         }
         self.graph.identities.clear();
         self.graph.absent_buffers.clear();
+        if !self.lists.known.list.is_empty() {
+            self.lists.known.clear();
+        }
+        of_known.clear();
         if has_failed {
             self.lists.frames.clear();
             self.lists.sparse.clear();
@@ -488,7 +461,7 @@ impl Source {
     #[inline]
     fn list(self) -> usize {
         match self {
-            Self::SlotsOfStructure(_) => CACHED,
+            Self::SlotsOfStructure(_) => OF_KNOWN,
             Self::SlotsOfObject | Self::Held => TEMPORARY,
             Self::Lookup { list } => list.into(),
         }
@@ -571,6 +544,8 @@ struct Serializer<'s, 'a> {
     transferred: Option<&'s Transferred>,
     held: MarkedList<'s, DirectValue<'a>>,
     entries: MarkedList<'s, JsLocal<'a, JSMapOrSetIterator>>,
+    /// What keeps the ids in `lists.known` from being reused.
+    structures: MarkedList<'s, JsHidden<'a, Structure>>,
     lists: &'s mut Lists,
 }
 
@@ -599,7 +574,6 @@ pub(super) fn serialize<'a>(
     } = request;
     let kept = &super::Scratch::get().serializer;
     let mut scratch = kept.take()?;
-    scratch.lists.start();
     let mut writer = Writer::new(&mut scratch.allocation);
     if has_version {
         writer.u32(format::VERSION);
@@ -626,6 +600,7 @@ pub(super) fn serialize<'a>(
             transferred,
             held: rooted.held,
             entries: rooted.entries,
+            structures: rooted.structures,
             lists: &mut scratch.lists,
         };
         let result = serializer.run(value);
@@ -643,6 +618,7 @@ struct Rooted<'s, 'a> {
     held: MarkedList<'s, DirectValue<'a>>,
     entries: MarkedList<'s, JsLocal<'a, JSMapOrSetIterator>>,
     recent: MarkedList<'s, JsLocal<'a, JSString>>,
+    structures: MarkedList<'s, JsHidden<'a, Structure>>,
 }
 
 impl<'a> Rooted<'_, 'a> {
@@ -652,11 +628,14 @@ impl<'a> Rooted<'_, 'a> {
             MarkedList::scope(|held| {
                 MarkedList::scope(|entries| {
                     MarkedList::scope(|recent| {
-                        f(Rooted {
-                            objects,
-                            held,
-                            entries,
-                            recent,
+                        MarkedList::scope(|structures| {
+                            f(Rooted {
+                                objects,
+                                held,
+                                entries,
+                                recent,
+                                structures,
+                            })
                         })
                     })
                 })
@@ -695,7 +674,7 @@ pub(super) fn write_simple_value<'a>(
     }
 }
 
-/// All of a message. False unless its structure is known, and all of its values are simple.
+/// All of a message. False unless all of its values are simple.
 #[inline(never)]
 pub(super) fn write_flat_object<'a, const N: usize>(
     heap: &JsHeap<'a>,
@@ -703,28 +682,50 @@ pub(super) fn write_flat_object<'a, const N: usize>(
     to: &mut [u8; N],
 ) -> bool {
     const { assert!(N < LONG_STRING) };
-    let write = |scratch: &mut Scratch| {
-        let Lists { names, known, .. } = &mut scratch.lists;
-        let index = known.find_among_recent(heap, object.structure_id())?;
-        let it = Some(&mut known.list[index as usize]).filter(|it| it.may_be_flat)?;
-        it.may_be_flat = false;
-        let header = &known.new_shapes[it.new_shape.start as usize..it.new_shape.end as usize];
-        if header.is_empty() || object.upcast::<OrdinaryElements>().has_elements() {
-            return None;
-        }
-        to.get_mut(..header.len())?.copy_from_slice(header);
-        if to[0] == tag::NEW_SHAPE {
-            to[0] = tag::FLAT_OBJECT;
-        }
-        let (mut length, slots) = (header.len(), InlineSlots::of(object));
-        for name in &names[CACHED].entries[it.names.start as usize..it.names.end as usize] {
-            let value = Kind::of(slots.get(name.slot));
-            length += write_simple_value(heap, value, &mut to[length..])?;
-        }
-        it.may_be_flat = true;
-        Some(())
+    const MAX_PROPERTIES: usize = 16;
+    let slots = InlineSlots::of(object);
+    let is_simple = |slot| {
+        matches!(
+            Kind::of(slots.get(slot)),
+            Kind::Immediate(_) | Kind::String(_)
+        )
     };
-    (super::Scratch::get().serializer.if_there(write)).is_some()
+    if slots.range().len() > MAX_PROPERTIES
+        || !slots.are_all()
+        || !slots.range().all(is_simple)
+        || object.listing() != Listing::OfStructure
+        || object.upcast::<OrdinaryElements>().has_elements()
+        || object.upcast::<JSObject>().is_marked_as_uncloneable(heap)
+    {
+        return false;
+    }
+    let mut listed = [0; MAX_PROPERTIES];
+    let write_names = |all: &[OwnProperty<'_>]| {
+        let mut length = 2;
+        for (&OwnProperty { name, slot }, place) in all.iter().zip(&mut listed) {
+            let text = Text::of(name);
+            let (header, rest) = to[length..].split_first_chunk_mut()?;
+            *header = format::text_header(text).to_le_bytes();
+            rest.get_mut(..text.bytes.len())?
+                .copy_from_slice(text.bytes);
+            length += 4 + text.bytes.len();
+            *place = slot;
+        }
+        Some((all.len(), length))
+    };
+    let Ok(Some((count, mut length))) = object.with_enumerable_slots(heap, write_names) else {
+        return false;
+    };
+    if count == 0 {
+        to[0] = tag::OBJECT;
+        to[1..5].copy_from_slice(&TERMINATOR.to_le_bytes());
+        return true;
+    }
+    to[..2].copy_from_slice(&[tag::FLAT_OBJECT, count as u8]);
+    listed[..count].iter().all(|&slot| {
+        let written = write_simple_value(heap, Kind::of(slots.get(slot)), &mut to[length..]);
+        written.inspect(|it| length += it).is_some()
+    })
 }
 
 /// With their indices, up to the first cell. Returns the index of what is next.
@@ -1291,7 +1292,7 @@ impl<'a> Serializer<'_, 'a> {
     #[inline(never)]
     fn final_object(&mut self, object: JsLocal<'a, JSFinalObject>) -> Result<()> {
         let id = object.structure_id();
-        let index = match self.lists.known.find_among_recent(self.world.heap(), id) {
+        let index = match self.lists.known.find_among_recent(id) {
             Some(index) => index,
             None => match self.look_up_structure(object, id)? {
                 Some(index) => index,
@@ -1301,38 +1302,39 @@ impl<'a> Serializer<'_, 'a> {
         if !self.enter(object.upcast())? {
             return Ok(());
         }
-        let (call, writer) = (self.lists.known.call, &mut self.out.writer);
-        let known = &mut self.lists.known.list[index as usize];
-        let (names, has_elements) = (
-            known.names.clone(),
-            object.upcast::<OrdinaryElements>().has_elements(),
-        );
-        if names.is_empty() && !has_elements {
+        let known = &self.lists.known.list[index as usize];
+        let (names, shape) = (known.names.clone(), known.shape);
+        if object.upcast::<OrdinaryElements>().has_elements() {
+            return self.object_with_elements(object, names, Source::SlotsOfStructure(index));
+        }
+        if names.is_empty() {
             self.out.empty_object();
             return Ok(());
         }
-        if self.out.dialect == Dialect::Message && !known.new_shape.is_empty() && !has_elements {
-            if known.written_in == call {
-                writer.tagged_u32(tag::OLD_SHAPE, known.shape);
-            } else {
-                (known.written_in, known.shape) = (call, self.shape_count);
-                self.shape_count += 1;
-                let Range { start, end } = known.new_shape;
-                writer.slice(&self.lists.known.new_shapes[start as usize..end as usize]);
+        if self.out.dialect == Dialect::Message && names.len() <= format::MAX_NAMES_OF_SHAPE {
+            match shape {
+                Some(shape) => self.out.writer.tagged_u32(tag::OLD_SHAPE, shape),
+                None => self.new_shape(index),
             }
-            return self.slots::<true, CACHED>(object, index, names, &Lengths::UNCHANGED);
+            return self.slots::<true, OF_KNOWN>(object, index, names, &Lengths::UNCHANGED);
         }
-        if core::mem::replace(&mut known.noted_in, call) != call {
-            let cached = &mut self.lists.names[CACHED].entries;
-            for name in &mut cached[names.start as usize..names.end as usize] {
-                name.note = u32::MAX;
-            }
+        self.out.writer.u8(tag::OBJECT);
+        self.slots::<false, OF_KNOWN>(object, index, names, &Lengths::UNCHANGED)
+    }
+
+    #[inline(never)]
+    fn new_shape(&mut self, known: u32) {
+        let (known, writer) = (
+            &mut self.lists.known.list[known as usize],
+            &mut self.out.writer,
+        );
+        known.shape = Some(self.shape_count);
+        self.shape_count += 1;
+        writer.slice(&[tag::NEW_SHAPE, known.names.len() as u8]);
+        let list = &self.lists.names[OF_KNOWN];
+        for name in &list.entries[known.names.start as usize..known.names.end as usize] {
+            writer.text(list.text(name));
         }
-        if has_elements {
-            return self.object_with_elements(object, names, Source::SlotsOfStructure(index));
-        }
-        writer.u8(tag::OBJECT);
-        self.slots::<false, CACHED>(object, index, names, &Lengths::UNCHANGED)
     }
 
     /// `None` if what it says is not true of all its objects, or if they cannot be cloned.
@@ -1342,7 +1344,7 @@ impl<'a> Serializer<'_, 'a> {
         object: JsLocal<'a, JSFinalObject>,
         id: u32,
     ) -> Result<Option<u32>> {
-        let index = match self.lists.known.find(self.world.heap(), id) {
+        let index = match self.lists.known.find(id) {
             None => self.learn_structure(object, id)?,
             found => found,
         };
@@ -1360,44 +1362,19 @@ impl<'a> Serializer<'_, 'a> {
         {
             return Ok(None);
         }
-        let (cached, known) = (&mut self.lists.names[CACHED], &mut self.lists.known);
-        let before = cached.mark();
-        let names = cached.add_slots_of(self.world.heap(), object)?;
-        let listed = &cached.entries[names.start as usize..];
-        if listed.iter().any(|it| it.is_long()) {
-            cached.rewind(before);
+        let list = &mut self.lists.names[OF_KNOWN];
+        let before = list.mark();
+        let names = list.add_slots_of(self.world.heap(), object)?;
+        if list.entries[names.start as usize..]
+            .iter()
+            .any(Name::is_long)
+        {
+            list.rewind(before);
             return Ok(None);
         }
-        let start = known.new_shapes.len();
-        if listed.is_empty() {
-            known.new_shapes.push(tag::OBJECT);
-            known.new_shapes.extend(TERMINATOR.to_le_bytes());
-        } else if listed.len() <= format::MAX_NAMES_OF_SHAPE {
-            let (bytes, mut hash) = (&mut known.new_shapes, 0);
-            bytes.extend([0; 8]);
-            for name in listed {
-                let text = cached.text(name);
-                bytes.extend(format::text_header(text).to_le_bytes());
-                bytes.extend(text.bytes);
-                hash = name.hash ^ u32::rotate_left(hash, 5);
-            }
-            let ([a, b], [c, d, e, f]) = (
-                ((bytes.len() - start - 8) as u16).to_le_bytes(),
-                hash.to_le_bytes(),
-            );
-            let header = [tag::NEW_SHAPE, listed.len() as u8, a, b, c, d, e, f];
-            bytes[start..start + 8].copy_from_slice(&header);
-        }
-        Ok(Some(known.push(Known {
-            structure: object.structure().downgrade(),
-            id,
-            names,
-            new_shape: start as u32..known.new_shapes.len() as u32,
-            noted_in: known.call,
-            written_in: 0,
-            shape: 0,
-            may_be_flat: true,
-        })))
+        self.structures.push(object.structure());
+        let shape = None;
+        Ok(Some(self.lists.known.push(Known { id, names, shape })))
     }
 
     /// As [`properties`](Self::properties), up to the first that is no plain value.
@@ -1451,7 +1428,7 @@ impl<'a> Serializer<'_, 'a> {
             indices: 0..0,
             names,
             source: match LIST {
-                CACHED => Source::SlotsOfStructure(known),
+                OF_KNOWN => Source::SlotsOfStructure(known),
                 _ => Source::SlotsOfObject,
             },
             is_shaped: IS_SHAPED,
@@ -1532,8 +1509,7 @@ impl<'a> Serializer<'_, 'a> {
         properties.epoch = self.world.epoch;
         if let Source::SlotsOfStructure(known) = properties.source
             && let Kind::FinalObject(object) = Kind::of(object)
-            && self.lists.known.list[known as usize]
-                .has_id(self.world.heap(), object.structure_id())
+            && self.lists.known.list[known as usize].id == object.structure_id()
         {
             return;
         }

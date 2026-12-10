@@ -86,6 +86,8 @@ pub trait Transport {
     fn pause_stream(&self) -> bool;
     fn resume_stream(&self) -> bool;
     fn shutdown_read(&self) {}
+    /// A close that is no `CloseCode::Normal` comes next: what is still read has no owner.
+    fn abandon_reads(&self) {}
     fn flush(&self) {}
     fn set_timeout(&self, _seconds: c_uint) {}
     fn ssl(&self) -> Option<*mut bun_boringssl_sys::SSL> {
@@ -354,7 +356,12 @@ impl<'a, const IS_SSL: bool> NewSocketHandler<'a, IS_SSL> {
             connected s => s.close(code),
             connecting c => c.close(),
             detached => {},
-            transport t => t.close(),
+            transport t => {
+                if code != CloseCode::Normal {
+                    t.abandon_reads();
+                }
+                t.close()
+            },
         )
     }
 

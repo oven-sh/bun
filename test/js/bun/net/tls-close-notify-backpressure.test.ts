@@ -1,10 +1,12 @@
 import type { Socket } from "bun";
 import { socketFaultInjection as fault } from "bun:internal-for-testing";
 import { afterEach, describe, expect, test } from "bun:test";
-import { tls as certs, isWindows } from "harness";
+import { tls as certs, isWindows, tempDir } from "harness";
+import { randomUUID } from "node:crypto";
 import { once } from "node:events";
 import https from "node:https";
 import net, { type AddressInfo } from "node:net";
+import { join } from "node:path";
 import tls from "node:tls";
 
 // A close_notify that the kernel refuses waits for the writable event, and the close or the FIN behind it waits too.
@@ -385,6 +387,7 @@ describe.skipIf(!fault.available() || isWindows)("TLS sockets whose sends the ke
 });
 
 // What TLS already sealed still goes out behind a close. Nothing is read meanwhile.
+// Not on Windows, where this has not been tried: a close waits only if the kernel refuses part of a 16 MB write.
 describe.skipIf(isWindows)("a TLS socket closed behind a write that the peer does not read", () => {
   const big = Buffer.alloc(16 * 1024 * 1024, "x");
   const versions = ["TLSv1.2", "TLSv1.3"] as const;
@@ -453,4 +456,28 @@ describe.skipIf(isWindows)("a TLS socket closed behind a write that the peer doe
     await closed.promise;
     expect(received).toEqual([]);
   });
+});
+
+// On Windows the path is a named pipe, which has its own TLS engine.
+test.each(["close", "terminate"] as const)("%s() in the handshake callback ends reads on a pipe path", async how => {
+  using dir = tempDir("tls-pipe-close", {});
+  const path = isWindows ? `\\\\.\\pipe\\test\\${randomUUID()}` : join(String(dir), "close.sock");
+  const received: string[] = [];
+  const closed = Promise.withResolvers<void>();
+  using server = Bun.listen({
+    unix: path,
+    tls: { key: certs.key, cert: certs.cert } as any,
+    socket: {
+      handshake: socket => void socket[how](),
+      data: (_socket, chunk) => void received.push(String(chunk)),
+      close: () => closed.resolve(),
+    },
+  });
+  const client = tls.connect({ path, ca: certs.cert, checkServerIdentity: () => undefined });
+  client.on("error", () => {});
+  const clientClosed = new Promise<void>(resolve => client.on("close", () => resolve()));
+  // Waits for the handshake, so it leaves with the client's last flight.
+  client.write("late");
+  await Promise.all([closed.promise, clientClosed]);
+  expect(received).toEqual([]);
 });

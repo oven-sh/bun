@@ -496,8 +496,6 @@ impl WindowsNamedPipe {
 
     fn close_pipe(&self) {
         if let Some(w) = self.wrapper_ref() {
-            // The owner let go: what this pass already decrypted is not for it.
-            w.shutdown_read();
             let _ = w.shutdown(&mut &*self, false);
         }
         self.writer.end(self);
@@ -644,6 +642,12 @@ impl Transport for WindowsNamedPipe {
             wrapper.shutdown_read();
         } else {
             self.reader.pause();
+        }
+    }
+
+    fn abandon_reads(&self) {
+        if let Some(wrapper) = self.wrapper_ref() {
+            wrapper.shutdown_read();
         }
     }
 

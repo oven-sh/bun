@@ -119,6 +119,7 @@ const kGCProfilerStartTime = Symbol("kGCProfilerStartTime");
 // leave its native session open for the life of the VM; the registry releases
 // it when the wrapper is collected, matching node's BaseObject finalizer.
 let gcProfilerRegistry: FinalizationRegistry<number> | undefined;
+if (USES_THREADS) gcProfilerRegistry = new FinalizationRegistry(discardGCProfiler);
 
 class GCProfiler {
   constructor() {

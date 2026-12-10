@@ -9,7 +9,7 @@ use super::intrinsic_call::{
     find_linked_function, lower_if_abrupt_close_iterator, lower_iterator_generic_close,
     lower_iterator_generic_next, lower_throw,
 };
-use super::{Arguments, CallOptions, Callee};
+use super::{Arguments, CallOptions, Callee, emit_call};
 use crate::builtins::Intrinsic;
 use crate::builtins::id::BuiltinId;
 use crate::builtins::table;
@@ -19,6 +19,9 @@ use crate::ir::{BlockId, Opcode, PropertyKey, PropertyKeyId, TypeId, TypeTable, 
 use crate::lower::expression::{Evaluation, ShortCircuit};
 use crate::lower::member::{self, PropertyName};
 use crate::lower::{FileLowering, FunctionLowering, parameters};
+
+const ASYNC_CONTEXT_OF_THIS_THREAD: BuiltinId =
+    BuiltinId::NativeNewCppFunctionInternalThreadsCppJsFunctionAsyncContextOfThisThread;
 
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
 pub(super) enum Misuse {
@@ -148,6 +151,13 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
                 let names = self.file.inputs.builtin_names;
                 let name = names.get_private(atom).or_else(|| names.get(atom));
                 let name = name.expect("the resolver found the name of an intrinsic in the table");
+                if self.file.inputs.options.uses_threads
+                    && table::own_member(BuiltinId::PrivateGlobals, name)
+                        == Some(BuiltinId::PrivateGlobalsAsyncContext)
+                {
+                    let getter = self.builder.native_binding(ASYNC_CONTEXT_OF_THIS_THREAD);
+                    return Ok(emit_call(self, getter, None, &[]));
+                }
                 let is_kept = matches!(intrinsic, Intrinsic::PrivateGlobal);
                 Ok(self.emit_private_global_get_as(table::text_of_name(name), is_kept))
             }

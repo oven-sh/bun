@@ -217,15 +217,16 @@ function createBrotliHandle(mode: number, options, processCallback: () => void, 
   const handle = new NativeBrotli(mode);
   const writeState = new Uint32Array(2);
 
-  brotliInitParamsArray.fill(-1);
+  const initParamsArray = USES_THREADS ? new Uint32Array(kMaxBrotliParam + 1) : brotliInitParamsArray;
+  initParamsArray.fill(-1);
   // Streaming-appropriate defaults: quality 6 (not 11) and lgwin 20 (1MB,
   // not 4MB). Quality 11 is intended for offline/build-time compression
   // and allocates ~400MB of internal state. Quality 6 is ~10x faster with
   // only ~10-15% worse compression ratio - the standard for dynamic HTTP
   // content-encoding (nginx, Caddy, Cloudflare all use 4-6).
   if (mode === BROTLI_ENCODE) {
-    brotliInitParamsArray[constants.BROTLI_PARAM_QUALITY] = 6;
-    brotliInitParamsArray[constants.BROTLI_PARAM_LGWIN] = 20;
+    initParamsArray[constants.BROTLI_PARAM_QUALITY] = 6;
+    initParamsArray[constants.BROTLI_PARAM_LGWIN] = 20;
   }
   const params = options.params;
   if (params) {
@@ -233,12 +234,12 @@ function createBrotliHandle(mode: number, options, processCallback: () => void, 
     const keys = Object.keys(params);
     for (let i = 0; i < keys.length; i++) {
       const key = +keys[i];
-      brotliInitParamsArray[key] = params[keys[i]];
+      initParamsArray[key] = params[keys[i]];
     }
   }
 
   handle.onerror = onError;
-  if (!handle.init(brotliInitParamsArray, writeState, processCallback, dictionary)) {
+  if (!handle.init(initParamsArray, writeState, processCallback, dictionary)) {
     throw $ERR_ZLIB_INITIALIZATION_FAILED();
   }
 
@@ -263,7 +264,8 @@ function createZstdHandle(mode: number, options, processCallback: () => void, on
   const handle = new NativeZstd(mode);
   const writeState = new Uint32Array(2);
 
-  const initArray = isCompress ? zstdInitCParamsArray : zstdInitDParamsArray;
+  let initArray = isCompress ? zstdInitCParamsArray : zstdInitDParamsArray;
+  if (USES_THREADS) initArray = new Uint32Array(initArray.length);
   initArray.fill(-1);
   const params = options.params;
   if (params) {

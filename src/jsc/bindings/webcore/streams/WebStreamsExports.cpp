@@ -34,7 +34,7 @@ static JSReadableStream* toReadableStream(Zig::GlobalObject* globalObject, Throw
 {
     JSValue streamValue = JSValue::decode(encodedStream);
     auto* stream = dynamicDowncast<JSReadableStream>(streamValue);
-    if (Bun::throwIfOfOtherThread(globalObject, stream, "A stream"_s)) [[unlikely]]
+    if (Bun::throwIfStreamOfOtherThread(globalObject, stream)) [[unlikely]]
         return {};
     if (!stream) [[unlikely]]
         Bun::ERR::INVALID_ARG_TYPE(scope, globalObject, "stream"_s, "ReadableStream"_s, streamValue);
@@ -111,7 +111,7 @@ extern "C" int32_t ReadableStreamTag__tagged(Zig::GlobalObject* globalObject, JS
     auto& vm = JSC::getVM(globalObject);
 
     if (auto* stream = dynamicDowncast<JSReadableStream>(object))
-        return Bun::throwIfOfOtherThread(globalObject, stream, "A stream"_s) ? -1 : tagOfStream(stream, ptr);
+        return Bun::throwIfStreamOfOtherThread(globalObject, stream) ? -1 : tagOfStream(stream, ptr);
 
     auto scope = DECLARE_THROW_SCOPE(vm);
     if (!isNonHostAsyncGeneratorFunction(object)) {
@@ -130,7 +130,7 @@ extern "C" int32_t ReadableStreamTag__tagged(Zig::GlobalObject* globalObject, JS
 extern "C" bool ReadableStream__tee(JSC::EncodedJSValue possibleReadableStream, Zig::GlobalObject* globalObject, JSC::EncodedJSValue* possibleReadableStream1, JSC::EncodedJSValue* possibleReadableStream2)
 {
     auto* stream = dynamicDowncast<JSReadableStream>(JSValue::decode(possibleReadableStream));
-    if (Bun::throwIfOfOtherThread(globalObject, stream, "A stream"_s)) [[unlikely]]
+    if (Bun::throwIfStreamOfOtherThread(globalObject, stream)) [[unlikely]]
         return false;
     if (!stream) [[unlikely]]
         return false;
@@ -381,7 +381,7 @@ extern "C" JSC::EncodedJSValue ReadableStream__textDecodeFrom(Zig::GlobalObject*
     auto& vm = JSC::getVM(globalObject);
     auto scope = DECLARE_THROW_SCOPE(vm);
     auto* source = dynamicDowncast<JSReadableStream>(JSValue::decode(sourceValue));
-    if (Bun::throwIfOfOtherThread(globalObject, source, "A stream"_s)) [[unlikely]]
+    if (Bun::throwIfStreamOfOtherThread(globalObject, source)) [[unlikely]]
         return {};
     if (!source) [[unlikely]]
         return throwVMTypeError(globalObject, scope, "Expected a ReadableStream"_s);

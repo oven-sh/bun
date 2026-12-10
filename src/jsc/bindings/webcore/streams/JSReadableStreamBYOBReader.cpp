@@ -179,7 +179,7 @@ template<> JSC::EncodedJSValue JSC_HOST_CALL_ATTRIBUTES JSReadableStreamBYOBRead
     auto* constructor = uncheckedDowncast<JSReadableStreamBYOBReaderConstructor>(callFrame->jsCallee());
 
     auto* stream = dynamicDowncast<JSReadableStream>(callFrame->argument(0));
-    if (Bun::throwIfOfOtherThread(lexicalGlobalObject, stream, "A stream"_s)) [[unlikely]]
+    if (Bun::throwIfStreamOfOtherThread(lexicalGlobalObject, stream)) [[unlikely]]
         return {};
     if (!stream)
         return throwVMTypeError(lexicalGlobalObject, scope, "ReadableStreamBYOBReader constructor requires a ReadableStream as its first argument"_s);
@@ -324,7 +324,7 @@ void JSReadableStreamBYOBReader::analyzeHeap(JSCell* cell, HeapAnalyzer& analyze
 
 JSC_DEFINE_CUSTOM_GETTER(jsReadableStreamBYOBReaderPrototypeGetter_closed, (JSGlobalObject * lexicalGlobalObject, JSC::EncodedJSValue thisValue, PropertyName))
 {
-    if (Bun::throwIfOfOtherThread(lexicalGlobalObject, JSC::objectToLock(JSC::JSValue::decode(thisValue)), "A stream"_s)) [[unlikely]]
+    if (Bun::throwIfStreamOfOtherThread(lexicalGlobalObject, JSValue::decode(thisValue))) [[unlikely]]
         return {};
     const auto* reader = dynamicDowncast<JSReadableStreamBYOBReader>(JSValue::decode(thisValue));
     if (!reader) [[unlikely]]
@@ -334,7 +334,7 @@ JSC_DEFINE_CUSTOM_GETTER(jsReadableStreamBYOBReaderPrototypeGetter_closed, (JSGl
 
 JSC_DEFINE_HOST_FUNCTION(jsReadableStreamBYOBReaderPrototypeFunction_cancel, (JSGlobalObject * lexicalGlobalObject, CallFrame* callFrame))
 {
-    if (Bun::throwIfOfOtherThread(lexicalGlobalObject, JSC::objectToLock(callFrame->thisValue()), "A stream"_s)) [[unlikely]]
+    if (Bun::throwIfStreamOfOtherThread(lexicalGlobalObject, callFrame->thisValue())) [[unlikely]]
         return {};
     auto& vm = JSC::getVM(lexicalGlobalObject);
     auto scope = DECLARE_THROW_SCOPE(vm);
@@ -350,7 +350,7 @@ JSC_DEFINE_HOST_FUNCTION(jsReadableStreamBYOBReaderPrototypeFunction_cancel, (JS
 
 JSC_DEFINE_HOST_FUNCTION(jsReadableStreamBYOBReaderPrototypeFunction_read, (JSGlobalObject * lexicalGlobalObject, CallFrame* callFrame))
 {
-    if (Bun::throwIfOfOtherThread(lexicalGlobalObject, JSC::objectToLock(callFrame->thisValue()), "A stream"_s)) [[unlikely]]
+    if (Bun::throwIfStreamOfOtherThread(lexicalGlobalObject, callFrame->thisValue())) [[unlikely]]
         return {};
     auto& vm = JSC::getVM(lexicalGlobalObject);
     auto scope = DECLARE_THROW_SCOPE(vm);
@@ -394,7 +394,7 @@ JSC_DEFINE_HOST_FUNCTION(jsReadableStreamBYOBReaderPrototypeFunction_read, (JSGl
 
 JSC_DEFINE_HOST_FUNCTION(jsReadableStreamBYOBReaderPrototypeFunction_releaseLock, (JSGlobalObject * lexicalGlobalObject, CallFrame* callFrame))
 {
-    if (Bun::throwIfOfOtherThread(lexicalGlobalObject, JSC::objectToLock(callFrame->thisValue()), "A stream"_s)) [[unlikely]]
+    if (Bun::throwIfStreamOfOtherThread(lexicalGlobalObject, callFrame->thisValue())) [[unlikely]]
         return {};
     auto& vm = JSC::getVM(lexicalGlobalObject);
     auto scope = DECLARE_THROW_SCOPE(vm);

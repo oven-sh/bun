@@ -2569,7 +2569,6 @@ JSC_DEFINE_HOST_FUNCTION_WITH_ATTRIBUTES(jsMockFunctionWithImplementation, __att
 
 JSC_DEFINE_HOST_FUNCTION(jsAutomockedAccessor, (JSC::JSGlobalObject*, JSC::CallFrame*))
 {
-    JSC::SharedStateLocker mocksLocker { lockOfMocks };
     return JSValue::encode(jsUndefined());
 }
 
@@ -2900,21 +2899,18 @@ using namespace JSC;
 // Helper function for native code to set the overriden Date.now() time
 extern "C" [[ZIG_EXPORT(nothrow)]] void JSMock__setOverridenDateNow(JSC::JSGlobalObject* globalObject, double time_ms)
 {
-    JSC::SharedStateLocker mocksLocker { lockOfMocks };
     globalObject->overridenDateNow = time_ms;
 }
 
 // Helper function for native code to get the current Unix epoch time in milliseconds
 extern "C" [[ZIG_EXPORT(nothrow)]] double JSMock__getCurrentUnixTimeMs()
 {
-    JSC::SharedStateLocker mocksLocker { lockOfMocks };
     return WTF::WallTime::now().secondsSinceEpoch().milliseconds();
 }
 
 // Calling a host function through a bare identifier passes the scope it was found in as `this`, which must never reach script.
 extern "C" [[ZIG_EXPORT(nothrow)]] JSC::EncodedJSValue JSMock__strictThis(JSC::JSGlobalObject* globalObject, JSC::EncodedJSValue thisValue)
 {
-    JSC::SharedStateLocker mocksLocker { lockOfMocks };
     return JSValue::encode(JSValue::decode(thisValue).toThis(globalObject, ECMAMode::strict()));
 }
 

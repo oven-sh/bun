@@ -230,7 +230,7 @@ JSC_DEFINE_HOST_FUNCTION(jsWebStreamsHandler_onTSPerformTransformRejected, (JSGl
 
 JSC_DEFINE_CUSTOM_GETTER(jsTransformStreamDefaultControllerPrototypeGetter_desiredSize, (JSGlobalObject * globalObject, EncodedJSValue thisValue, PropertyName))
 {
-    if (Bun::throwIfOfOtherThread(globalObject, JSC::objectToLock(JSC::JSValue::decode(thisValue)), "A stream"_s)) [[unlikely]]
+    if (Bun::throwIfStreamOfOtherThread(globalObject, JSValue::decode(thisValue))) [[unlikely]]
         return {};
     auto& vm = getVM(globalObject);
     auto scope = DECLARE_THROW_SCOPE(vm);
@@ -248,7 +248,7 @@ JSC_DEFINE_CUSTOM_GETTER(jsTransformStreamDefaultControllerPrototypeGetter_desir
 
 JSC_DEFINE_HOST_FUNCTION(jsTransformStreamDefaultControllerPrototypeFunction_enqueue, (JSGlobalObject * globalObject, CallFrame* callFrame))
 {
-    if (Bun::throwIfOfOtherThread(globalObject, JSC::objectToLock(callFrame->thisValue()), "A stream"_s)) [[unlikely]]
+    if (Bun::throwIfStreamOfOtherThread(globalObject, callFrame->thisValue())) [[unlikely]]
         return {};
     auto& vm = getVM(globalObject);
     auto scope = DECLARE_THROW_SCOPE(vm);
@@ -262,7 +262,7 @@ JSC_DEFINE_HOST_FUNCTION(jsTransformStreamDefaultControllerPrototypeFunction_enq
 
 JSC_DEFINE_HOST_FUNCTION(jsTransformStreamDefaultControllerPrototypeFunction_error, (JSGlobalObject * globalObject, CallFrame* callFrame))
 {
-    if (Bun::throwIfOfOtherThread(globalObject, JSC::objectToLock(callFrame->thisValue()), "A stream"_s)) [[unlikely]]
+    if (Bun::throwIfStreamOfOtherThread(globalObject, callFrame->thisValue())) [[unlikely]]
         return {};
     auto& vm = getVM(globalObject);
     auto scope = DECLARE_THROW_SCOPE(vm);
@@ -276,7 +276,7 @@ JSC_DEFINE_HOST_FUNCTION(jsTransformStreamDefaultControllerPrototypeFunction_err
 
 JSC_DEFINE_HOST_FUNCTION(jsTransformStreamDefaultControllerPrototypeFunction_terminate, (JSGlobalObject * globalObject, CallFrame* callFrame))
 {
-    if (Bun::throwIfOfOtherThread(globalObject, JSC::objectToLock(callFrame->thisValue()), "A stream"_s)) [[unlikely]]
+    if (Bun::throwIfStreamOfOtherThread(globalObject, callFrame->thisValue())) [[unlikely]]
         return {};
     auto& vm = getVM(globalObject);
     auto scope = DECLARE_THROW_SCOPE(vm);

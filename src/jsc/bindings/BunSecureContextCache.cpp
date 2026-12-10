@@ -2,6 +2,7 @@
 #include "BunSecureContextCache.h"
 #include "ZigGlobalObject.h"
 #include "SharedNative.h"
+#include "BindingsOfThread.h"
 #include <JavaScriptCore/WeakGCMapInlines.h>
 
 using namespace JSC;

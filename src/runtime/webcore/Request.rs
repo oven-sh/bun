@@ -287,7 +287,7 @@ impl Request {
         // The header list has what the handler changed, so the request it was made from comes second.
         if let Some(headers) = self.headers.get() {
             if let Some(value) = headers.fast_get(HTTPHeaderName::ContentType) {
-                return Some(value.to_utf8());
+                return Some(value.into_utf8());
             }
         } else if let Some(req) = AnyRequestContext::get_request(&self.request_context) {
             if let Some(value) = req.header(b"content-type") {
@@ -616,7 +616,7 @@ impl Request {
         let global_object = cx.global();
         if let Some(headers_ref) = self.headers.get() {
             if let Some(referrer) = headers_ref.get(b"referrer", global_object) {
-                return referrer.to_js(global_object);
+                return referrer.to_encoded_slice().to_js(global_object);
             }
         }
 

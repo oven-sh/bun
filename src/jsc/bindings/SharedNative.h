@@ -1,10 +1,7 @@
 #pragma once
 
 #include "root.h"
-#include <JavaScriptCore/SideDataRepository.h>
-#include <JavaScriptCore/Strong.h>
 #include <JavaScriptCore/ThreadLocks.h>
-#include <wtf/Deque.h>
 
 namespace Bun {
 
@@ -90,13 +87,18 @@ ALWAYS_INLINE bool hasRacyBytes(Buffer* buffer)
     return buffer->isShared() || (JSC::threadsEnabled() && hasSpawnedThreadsSlow());
 }
 
-bool throwIfOfOtherThreadSlow(JSC::JSGlobalObject*, const JSC::JSCell*, ASCIILiteral what);
+bool throwIfOfOtherThreadSlow(JSC::JSGlobalObject*, JSC::JSValue, ASCIILiteral what);
 bool throwIfSpawnedThreadSlow(JSC::JSGlobalObject*, ASCIILiteral what);
 
-// Both return true if they have thrown a ConcurrentAccessError. The cell may be null.
-[[nodiscard]] ALWAYS_INLINE bool throwIfOfOtherThread(JSC::JSGlobalObject* globalObject, const JSC::JSCell* cell, ASCIILiteral what)
+// These return true if they have thrown a ConcurrentAccessError. What is no object, or empty, belongs to every thread.
+[[nodiscard]] ALWAYS_INLINE bool throwIfOfOtherThread(JSC::JSGlobalObject* globalObject, JSC::JSValue value, ASCIILiteral what)
 {
-    return JSC::threadsEnabled() && throwIfOfOtherThreadSlow(globalObject, cell, what);
+    return JSC::threadsEnabled() && throwIfOfOtherThreadSlow(globalObject, value, what);
+}
+
+[[nodiscard]] ALWAYS_INLINE bool throwIfStreamOfOtherThread(JSC::JSGlobalObject* globalObject, JSC::JSValue value)
+{
+    return throwIfOfOtherThread(globalObject, value, "A stream"_s);
 }
 
 [[nodiscard]] ALWAYS_INLINE bool throwIfSpawnedThread(JSC::JSGlobalObject* globalObject, ASCIILiteral what)
@@ -121,31 +123,6 @@ ALWAYS_INLINE JSC::JSCell* standInOnThisThread(JSC::JSGlobalObject* globalObject
 ALWAYS_INLINE JSC::JSCell* cellOfStandIn(JSC::JSCell* cell)
 {
     return JSC::threadsEnabled() ? cellOfStandInSlow(cell) : cell;
-}
-
-class SecureContextCache;
-
-// With threads, what a thread uses in place of a member of Zig::GlobalObject.
-struct BindingsOfThread : JSC::SideDataRepository::SideData {
-    WTF_DEPRECATED_MAKE_STRUCT_FAST_ALLOCATED(BindingsOfThread);
-    BindingsOfThread();
-    ~BindingsOfThread();
-    static BindingsOfThread& of(JSC::VM&);
-
-    JSC::Strong<JSC::JSObject> subtleCrypto;
-    JSC::Strong<JSC::JSObject> standIns;
-    std::unique_ptr<SecureContextCache> secureContextCache;
-    bool isInsideErrorPrepareStackTraceCallback { false };
-    WTF::Deque<WTF::String> lentStrings;
-};
-
-// For characters that are handed to a caller without a reference, from an object that another thread can change as soon as it
-// is unlocked. They stay valid until this thread has lent many more.
-void keepLentStringSlow(const WTF::String&);
-ALWAYS_INLINE void keepLentString(const WTF::String& string)
-{
-    if (JSC::threadsEnabled()) [[unlikely]]
-        keepLentStringSlow(string);
 }
 
 } // namespace Bun

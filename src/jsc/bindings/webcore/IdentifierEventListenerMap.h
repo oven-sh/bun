@@ -23,6 +23,8 @@ public:
     bool wasRemoved() const { return m_wasRemoved; }
 
     void markAsRemoved() { m_wasRemoved = true; }
+    // False the first time only.
+    bool testAndSetDidFire() { return std::exchange(m_didFire, true); }
 
 private:
     SimpleRegisteredEventListener(Ref<EventListener>&& listener, bool once)
@@ -34,6 +36,7 @@ private:
 
     bool m_isOnce : 1;
     bool m_wasRemoved : 1;
+    bool m_didFire { false };
     Ref<EventListener> m_callback;
 };
 

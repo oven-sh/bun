@@ -27,6 +27,7 @@
 #include "ObjectBindings.h"
 #include "headers-handwritten.h"
 #include "SharedNative.h"
+#include "BindingsOfThread.h"
 
 #include <wtf/Scope.h>
 #include <wtf/SetForScope.h>

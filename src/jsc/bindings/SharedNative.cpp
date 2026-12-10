@@ -1,7 +1,6 @@
 #include "SharedNative.h"
 
-#include "BunClientData.h"
-#include "BunSecureContextCache.h"
+#include "BindingsOfThread.h"
 #include "EventLoopTask.h"
 #include <JavaScriptCore/InternalFieldTuple.h>
 #include <JavaScriptCore/JSPromise.h>
@@ -34,9 +33,9 @@ bool hasSpawnedThreadsSlow()
     return !vm || (vm->group() && vm->group()->hasThreads());
 }
 
-bool throwIfOfOtherThreadSlow(JSC::JSGlobalObject* globalObject, const JSC::JSCell* cell, ASCIILiteral what)
+bool throwIfOfOtherThreadSlow(JSC::JSGlobalObject* globalObject, JSC::JSValue value, ASCIILiteral what)
 {
-    return cell && isOfOtherThread(globalObject->vm(), cell) && throwConcurrentAccess(globalObject, what, "by the thread that created it"_s);
+    return value && value.isObject() && isOfOtherThread(globalObject->vm(), value.asCell()) && throwConcurrentAccess(globalObject, what, "by the thread that created it"_s);
 }
 
 bool throwIfSpawnedThreadSlow(JSC::JSGlobalObject* globalObject, ASCIILiteral what)
@@ -84,33 +83,6 @@ JSC::JSCell* cellOfStandInSlow(JSC::JSCell* cell)
 {
     auto* standIn = dynamicDowncast<JSC::InternalFieldTuple>(cell);
     return standIn ? standIn->getInternalField(0).asCell() : cell;
-}
-
-BindingsOfThread::BindingsOfThread() = default;
-BindingsOfThread::~BindingsOfThread() = default;
-
-BindingsOfThread& BindingsOfThread::of(JSC::VM& vm)
-{
-    // Side data is behind a lock of the process.
-    static thread_local uint64_t identifierOfCachedVM;
-    static thread_local BindingsOfThread* cached;
-    if (identifierOfCachedVM != vm.identifier().toUInt64()) {
-        static char key;
-        cached = &vm.ensureSideData<BindingsOfThread>(&key, [] { return makeUnique<BindingsOfThread>(); });
-        identifierOfCachedVM = vm.identifier().toUInt64();
-    }
-    return *cached;
-}
-
-void keepLentStringSlow(const WTF::String& string)
-{
-    JSC::VM* vm = JSC::VMGroup::currentVM();
-    if (!vm || !vm->isInService())
-        return;
-    auto& strings = BindingsOfThread::of(*vm).lentStrings;
-    if (strings.size() == 63)
-        strings.removeFirst();
-    strings.append(string);
 }
 
 } // namespace Bun

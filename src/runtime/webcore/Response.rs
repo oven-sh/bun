@@ -472,7 +472,7 @@ impl Response {
     pub(crate) fn get_content_type(&self) -> Option<Utf8Bytes<'_>> {
         if let Some(headers) = self.get_init_headers() {
             if let Some(value) = headers.fast_get(HTTPHeaderName::ContentType) {
-                return Some(value.to_utf8());
+                return Some(value.into_utf8());
             }
         }
 

@@ -452,7 +452,7 @@ JSC_DEFINE_HOST_FUNCTION(jsWebStreamsHandler_onRSByteControllerPullRejected, (JS
 
 JSC_DEFINE_CUSTOM_GETTER(jsReadableByteStreamControllerPrototypeGetter_byobRequest, (JSGlobalObject * globalObject, EncodedJSValue thisValue, PropertyName))
 {
-    if (Bun::throwIfOfOtherThread(globalObject, JSC::objectToLock(JSC::JSValue::decode(thisValue)), "A stream"_s)) [[unlikely]]
+    if (Bun::throwIfStreamOfOtherThread(globalObject, JSValue::decode(thisValue))) [[unlikely]]
         return {};
     auto& vm = getVM(globalObject);
     auto scope = DECLARE_THROW_SCOPE(vm);
@@ -468,7 +468,7 @@ JSC_DEFINE_CUSTOM_GETTER(jsReadableByteStreamControllerPrototypeGetter_byobReque
 
 JSC_DEFINE_CUSTOM_GETTER(jsReadableByteStreamControllerPrototypeGetter_desiredSize, (JSGlobalObject * globalObject, EncodedJSValue thisValue, PropertyName))
 {
-    if (Bun::throwIfOfOtherThread(globalObject, JSC::objectToLock(JSC::JSValue::decode(thisValue)), "A stream"_s)) [[unlikely]]
+    if (Bun::throwIfStreamOfOtherThread(globalObject, JSValue::decode(thisValue))) [[unlikely]]
         return {};
     auto& vm = getVM(globalObject);
     auto scope = DECLARE_THROW_SCOPE(vm);
@@ -483,7 +483,7 @@ JSC_DEFINE_CUSTOM_GETTER(jsReadableByteStreamControllerPrototypeGetter_desiredSi
 
 JSC_DEFINE_HOST_FUNCTION(jsReadableByteStreamControllerPrototypeFunction_close, (JSGlobalObject * globalObject, CallFrame* callFrame))
 {
-    if (Bun::throwIfOfOtherThread(globalObject, JSC::objectToLock(callFrame->thisValue()), "A stream"_s)) [[unlikely]]
+    if (Bun::throwIfStreamOfOtherThread(globalObject, callFrame->thisValue())) [[unlikely]]
         return {};
     auto& vm = getVM(globalObject);
     auto scope = DECLARE_THROW_SCOPE(vm);
@@ -502,7 +502,7 @@ JSC_DEFINE_HOST_FUNCTION(jsReadableByteStreamControllerPrototypeFunction_close, 
 
 JSC_DEFINE_HOST_FUNCTION(jsReadableByteStreamControllerPrototypeFunction_enqueue, (JSGlobalObject * globalObject, CallFrame* callFrame))
 {
-    if (Bun::throwIfOfOtherThread(globalObject, JSC::objectToLock(callFrame->thisValue()), "A stream"_s)) [[unlikely]]
+    if (Bun::throwIfStreamOfOtherThread(globalObject, callFrame->thisValue())) [[unlikely]]
         return {};
     auto& vm = getVM(globalObject);
     auto scope = DECLARE_THROW_SCOPE(vm);
@@ -533,7 +533,7 @@ JSC_DEFINE_HOST_FUNCTION(jsReadableByteStreamControllerPrototypeFunction_enqueue
 
 JSC_DEFINE_HOST_FUNCTION(jsReadableByteStreamControllerPrototypeFunction_error, (JSGlobalObject * globalObject, CallFrame* callFrame))
 {
-    if (Bun::throwIfOfOtherThread(globalObject, JSC::objectToLock(callFrame->thisValue()), "A stream"_s)) [[unlikely]]
+    if (Bun::throwIfStreamOfOtherThread(globalObject, callFrame->thisValue())) [[unlikely]]
         return {};
     auto& vm = getVM(globalObject);
     auto scope = DECLARE_THROW_SCOPE(vm);

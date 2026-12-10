@@ -517,6 +517,7 @@ static void putIntoObject(JSC::VM& vm, JSC::JSGlobalObject* lexicalGlobalObject,
 
 JSC::JSValue getInternalProperties(JSC::VM& vm, JSC::JSGlobalObject* lexicalGlobalObject, JSURLSearchParams* castedThis)
 {
+    Bun::NativeLocker locker { castedThis->wrapped() };
     auto& impl = castedThis->wrapped();
     auto iter = impl.createIterator();
     auto throwScope = DECLARE_THROW_SCOPE(vm);

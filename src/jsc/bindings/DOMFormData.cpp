@@ -59,9 +59,33 @@ ExceptionOr<Ref<DOMFormData>> DOMFormData::create(StringView urlEncodedString)
     return newFormData;
 }
 
+Ref<DOMFormData> DOMFormData::copy() const
+{
+    Bun::NativeLocker locker { *this };
+    Ref copy = create();
+    copy->m_items = m_items;
+    for (auto& item : copy->m_items) {
+        if (auto* blob = std::get_if<RefPtr<Blob>>(&item.data)) {
+            String fileName = (*blob)->fileName();
+            *blob = Blob::create(static_cast<void*>((*blob)->impl()));
+            (*blob)->setFileName(WTF::move(fileName));
+        }
+    }
+    return copy;
+}
+
+extern "C" DOMFormData* WebCore__DOMFormData__copy(const DOMFormData* form)
+{
+    return &form->copy().leakRef();
+}
+
+extern "C" void WebCore__DOMFormData__deref(DOMFormData* form)
+{
+    form->deref();
+}
+
 extern "C" void DOMFormData__forEach(DOMFormData* form, void* context, void (*callback)(void* context, EncodedSlice*, void*, EncodedSlice*, uint8_t))
 {
-    Bun::NativeLocker locker { *form };
     for (auto& item : form->items()) {
         auto name = toEncodedSlice(item.name);
         if (auto value = std::get_if<String>(&item.data)) {

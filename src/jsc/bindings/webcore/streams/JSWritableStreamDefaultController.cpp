@@ -381,7 +381,7 @@ JSC_DEFINE_CUSTOM_GETTER(jsWritableStreamDefaultControllerPrototypeGetter_signal
 
 JSC_DEFINE_HOST_FUNCTION(jsWritableStreamDefaultControllerPrototypeFunction_error, (JSGlobalObject * globalObject, CallFrame* callFrame))
 {
-    if (Bun::throwIfOfOtherThread(globalObject, JSC::objectToLock(callFrame->thisValue()), "A stream"_s)) [[unlikely]]
+    if (Bun::throwIfStreamOfOtherThread(globalObject, callFrame->thisValue())) [[unlikely]]
         return {};
     auto& vm = getVM(globalObject);
     auto scope = DECLARE_THROW_SCOPE(vm);

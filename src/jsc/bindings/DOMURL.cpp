@@ -157,6 +157,23 @@ bool DOMURL::canParse(const String& url, const String& base, BaseURLCache* cache
     return parseInternal(url, base, cache).isValid();
 }
 
+String DOMURL::lockedHref() const
+{
+    Bun::NativeLocker locker { *this };
+    return href().string();
+}
+
+void DOMURL::setFullURL(const URL& fullURL)
+{
+    // Parsing the same query again would undo what another thread has done to searchParams since fullURL().
+    RefPtr<URLSearchParams> untouched;
+    if (JSC::threadsEnabled() && fullURL.query() == m_url.query()) [[unlikely]]
+        untouched = std::exchange(m_searchParams, nullptr);
+    setHref(fullURL.string());
+    if (untouched) [[unlikely]]
+        m_searchParams = WTF::move(untouched);
+}
+
 ExceptionOr<void> DOMURL::setHref(const String& url)
 {
     URL completeURL { URL {}, url };

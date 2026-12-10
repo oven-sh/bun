@@ -57,6 +57,7 @@ public:
     };
 
     static Ref<DOMFormData> create();
+    Ref<DOMFormData> copy() const;
     static ExceptionOr<Ref<DOMFormData>> create(StringView urlEncodedString);
 
     const Vector<Item>& items() const { return m_items; }

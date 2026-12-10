@@ -2137,9 +2137,7 @@ static std::optional<bool> specialObjectsDequalSlow(const DeepEqualsMode& mode, 
                 // But you could have added additional properties onto the
                 // url object itself, so we must check those as well
                 // But it's definitely not equal if the href() is not the same
-                Bun::NativeLocker locker1 { url1->wrapped() };
-                Bun::NativeLocker locker2 { url2->wrapped() };
-                if (url1->wrapped().href() != url2->wrapped().href()) {
+                if (url1->wrapped().lockedHref() != url2->wrapped().lockedHref()) {
                     return false;
                 }
 
@@ -2919,6 +2917,7 @@ extern "C" WebCore::FetchHeaders::Init* WebCore__HeadersInit__fromJS(JSC::JSGlob
 
 extern "C" WebCore::FetchHeaders::Init* WebCore__HeadersInit__copyOf(WebCore::FetchHeaders* headers)
 {
+    Bun::NativeLocker locker { *headers };
     Vector<KeyValuePair<String, String>> pairs;
     auto iterator = headers->createIterator(false);
     while (auto pair = iterator.next())
@@ -3141,17 +3140,16 @@ void WebCore__FetchHeaders__deref(WebCore::FetchHeaders* arg0)
     arg0->deref();
 }
 
-void WebCore__FetchHeaders__get_(WebCore::FetchHeaders* headers, const EncodedSlice* arg1, EncodedSlice* arg2, JSC::JSGlobalObject* global)
+BunString WebCore__FetchHeaders__get_(WebCore::FetchHeaders* headers, const EncodedSlice* arg1, JSC::JSGlobalObject* global)
 {
     Bun::NativeLocker locker { *headers };
     auto throwScope = DECLARE_THROW_SCOPE(global->vm());
     auto result = headers->get(Zig::toString(*arg1));
-    if (result.hasException())
+    if (result.hasException()) {
         WebCore::propagateException(*global, throwScope, result.releaseException());
-    else {
-        Bun::keepLentString(result.returnValue());
-        *arg2 = Zig::toEncodedSlice(result.releaseReturnValue());
+        return BunStringEmpty;
     }
+    return Bun::toStringRef(result.releaseReturnValue()).leak();
 }
 extern "C" void WebCore__FetchHeaders__put(WebCore::FetchHeaders* headers, HTTPHeaderName name, const BunString* arg2, JSC::JSGlobalObject* global)
 {
@@ -3182,16 +3180,15 @@ void WebCore__FetchHeaders__setBodyFacts(WebCore::FetchHeaders* headers, uint8_t
     headers->setBodyFacts(facts);
 }
 
-void WebCore__FetchHeaders__fastGet_(WebCore::FetchHeaders* headers, unsigned char headerName, EncodedSlice* arg2)
+BunString WebCore__FetchHeaders__fastGet_(WebCore::FetchHeaders* headers, unsigned char headerName)
 {
     Bun::NativeLocker locker { *headers };
-    auto str = headers->fastGet(static_cast<WebCore::HTTPHeaderName>(headerName));
-    if (!str) {
-        return;
-    }
+    return Bun::toStringRef(headers->fastGet(static_cast<WebCore::HTTPHeaderName>(headerName))).leak();
+}
 
-    Bun::keepLentString(str);
-    *arg2 = Zig::toEncodedSlice(str);
+extern "C" const JSC::SharedStateLock* WebCore__FetchHeaders__threadLock(WebCore::FetchHeaders* headers)
+{
+    return &headers->threadLock();
 }
 
 WebCore::DOMURL* WebCore__DOMURL__cast_(JSC::EncodedJSValue JSValue0, JSC::VM* vm)
@@ -6824,7 +6821,6 @@ extern "C" int JSC__JSValue__toISOString(EncodedJSValue dateValue, JSC::JSGlobal
 // Both append functions throw and return false on failure.
 CPP_DECL bool WebCore__DOMFormData__append(WebCore::DOMFormData* arg0, JSC::JSGlobalObject* globalObject, const EncodedSlice* arg1, const EncodedSlice* arg2)
 {
-    Bun::NativeLocker locker { *arg0 };
     auto throwScope = DECLARE_THROW_SCOPE(globalObject->vm());
     auto result = arg0->append(toStringCopy(*arg1), toStringCopy(*arg2));
     if (result.hasException()) [[unlikely]] {
@@ -6836,7 +6832,6 @@ CPP_DECL bool WebCore__DOMFormData__append(WebCore::DOMFormData* arg0, JSC::JSGl
 
 CPP_DECL bool WebCore__DOMFormData__appendBlob(WebCore::DOMFormData* arg0, JSC::JSGlobalObject* arg1, const EncodedSlice* arg2, void* blobValueInner, const EncodedSlice* fileName)
 {
-    Bun::NativeLocker locker { *arg0 };
     auto throwScope = DECLARE_THROW_SCOPE(arg1->vm());
     RefPtr<Blob> blob = WebCore::Blob::create(blobValueInner);
     auto result = arg0->append(toStringCopy(*arg2), blob, toStringCopy(*fileName));

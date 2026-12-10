@@ -255,8 +255,11 @@ bool EventEmitter::innerInvokeEventListeners(const Identifier& eventType, Simple
         JSC::EnsureStillAliveScope jsFunctionProtector(jsFunction);
 
         // Do this before invocation to avoid reentrancy issues.
-        if (registeredListener->isOnce())
+        if (registeredListener->isOnce()) {
+            if (JSC::threadsEnabled() && registeredListener->testAndSetDidFire()) [[unlikely]]
+                continue;
             removeListener(eventType, *registeredListener);
+        }
 
         if (!jsFunction) [[unlikely]]
             continue;

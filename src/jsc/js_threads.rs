@@ -90,6 +90,7 @@ impl Drop for Locker<'_> {
 
 /// `JSC::SharedStateLock`: the lock of a cell, for state that is not one.
 #[derive(Default)]
+#[repr(transparent)]
 pub struct SharedStateLock(AtomicU8);
 
 impl SharedStateLock {

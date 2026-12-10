@@ -430,9 +430,6 @@ bool hasStringTooLongForBytecodeCache(JSC::VM& vm, const JSC::SourceCode& source
     if (provider.sourceURLDirective().length() >= limit || provider.sourceMappingURLDirective().length() >= limit)
         return true;
     // Every other string in the unlinked code is a parser identifier, so it's in the atom table.
-    // A table that threads share cannot be walked.
-    if (JSC::threadsEnabled())
-        return true;
     for (auto& atom : vm.atomStringTable()->table()) {
         if (atom->length() >= limit)
             return true;

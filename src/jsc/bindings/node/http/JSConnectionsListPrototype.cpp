@@ -32,7 +32,7 @@ void JSConnectionsListPrototype::finishCreation(VM& vm)
 
 JSC_DEFINE_HOST_FUNCTION(jsConnectionsList_all, (JSGlobalObject * globalObject, CallFrame* callFrame))
 {
-    if (Bun::throwIfOfOtherThread(globalObject, JSC::objectToLock(callFrame->thisValue()), "A ConnectionsList"_s)) [[unlikely]]
+    if (Bun::throwIfOfOtherThread(globalObject, callFrame->thisValue(), "A ConnectionsList"_s)) [[unlikely]]
         return {};
     VM& vm = globalObject->vm();
     auto scope = DECLARE_THROW_SCOPE(vm);
@@ -50,7 +50,7 @@ JSC_DEFINE_HOST_FUNCTION(jsConnectionsList_all, (JSGlobalObject * globalObject, 
 
 JSC_DEFINE_HOST_FUNCTION(jsConnectionsList_idle, (JSGlobalObject * globalObject, CallFrame* callFrame))
 {
-    if (Bun::throwIfOfOtherThread(globalObject, JSC::objectToLock(callFrame->thisValue()), "A ConnectionsList"_s)) [[unlikely]]
+    if (Bun::throwIfOfOtherThread(globalObject, callFrame->thisValue(), "A ConnectionsList"_s)) [[unlikely]]
         return {};
     VM& vm = globalObject->vm();
     auto scope = DECLARE_THROW_SCOPE(vm);
@@ -68,7 +68,7 @@ JSC_DEFINE_HOST_FUNCTION(jsConnectionsList_idle, (JSGlobalObject * globalObject,
 
 JSC_DEFINE_HOST_FUNCTION(jsConnectionsList_active, (JSGlobalObject * globalObject, CallFrame* callFrame))
 {
-    if (Bun::throwIfOfOtherThread(globalObject, JSC::objectToLock(callFrame->thisValue()), "A ConnectionsList"_s)) [[unlikely]]
+    if (Bun::throwIfOfOtherThread(globalObject, callFrame->thisValue(), "A ConnectionsList"_s)) [[unlikely]]
         return {};
     VM& vm = globalObject->vm();
     auto scope = DECLARE_THROW_SCOPE(vm);
@@ -86,7 +86,7 @@ JSC_DEFINE_HOST_FUNCTION(jsConnectionsList_active, (JSGlobalObject * globalObjec
 
 JSC_DEFINE_HOST_FUNCTION(jsConnectionsList_expired, (JSGlobalObject * globalObject, CallFrame* callFrame))
 {
-    if (Bun::throwIfOfOtherThread(globalObject, JSC::objectToLock(callFrame->thisValue()), "A ConnectionsList"_s)) [[unlikely]]
+    if (Bun::throwIfOfOtherThread(globalObject, callFrame->thisValue(), "A ConnectionsList"_s)) [[unlikely]]
         return {};
     VM& vm = globalObject->vm();
     auto scope = DECLARE_THROW_SCOPE(vm);

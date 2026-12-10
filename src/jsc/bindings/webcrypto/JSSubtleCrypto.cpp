@@ -21,6 +21,7 @@
 #include "config.h"
 #include "wtf/Forward.h"
 #include "SharedNative.h"
+#include "BindingsOfThread.h"
 
 #if ENABLE(WEB_CRYPTO)
 
@@ -157,11 +158,11 @@ static SubtleCrypto& subtleCryptoOfThisThread(JSSubtleCrypto& shared)
 {
     if (!threadsEnabled()) [[likely]]
         return shared.wrapped();
-    auto* globalObject = shared.globalObject();
-    VM& vm = globalObject->vm();
-    auto* context = globalObject->scriptExecutionContext();
-    if (!Bun::isOfOtherThread(vm, &shared) && shared.wrapped().scriptExecutionContext() == context)
+    VM& vm = shared.vm();
+    if (!Bun::isOfOtherThread(vm, &shared))
         return shared.wrapped();
+    auto* globalObject = defaultGlobalObject(vm);
+    auto* context = globalObject->scriptExecutionContext();
     auto& own = Bun::BindingsOfThread::of(vm).subtleCrypto;
     if (!own || uncheckedDowncast<JSSubtleCrypto>(own.get())->wrapped().scriptExecutionContext() != context)
         own.set(vm, asObject(toJSNewlyCreated(globalObject, globalObject, SubtleCrypto::create(context))));

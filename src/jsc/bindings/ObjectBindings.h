@@ -71,10 +71,8 @@ enum class IteratorDoneValue : uint8_t {
 // `{ done, value }` of an iterator result: the inline slots when `result` has the realm's iteratorResultObjectStructure, else `get(done)` then `get(value)` (both empty if either throws).
 ALWAYS_INLINE std::pair<JSC::JSValue, JSC::JSValue> getIteratorResult(JSC::JSGlobalObject* globalObject, JSC::JSObject* result, IteratorDoneValue doneValue = IteratorDoneValue::Read)
 {
-    JSC::SharedCellLocker locker { result };
-    if (result->structureID() == globalObject->iteratorResultObjectStructure()->id()) [[likely]]
+    if (result->structureID() == globalObject->iteratorResultObjectStructure()->id() && !JSC::threadsEnabled()) [[likely]]
         return { result->getDirect(JSC::iteratorResultObjectDonePropertyOffset), result->getDirect(JSC::iteratorResultObjectValuePropertyOffset) };
-    locker.unlockEarly();
 
     auto& vm = JSC::getVM(globalObject);
     auto scope = DECLARE_THROW_SCOPE(vm);

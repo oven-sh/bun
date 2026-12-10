@@ -1381,7 +1381,7 @@ JSC_DEFINE_HOST_FUNCTION(jsFunctionReadableStreamToText, (JSGlobalObject * globa
     auto scope = DECLARE_THROW_SCOPE(vm);
     JSValue streamValue = callFrame->argument(0);
     auto* stream = dynamicDowncast<JSReadableStream>(streamValue);
-    if (Bun::throwIfOfOtherThread(globalObject, stream, "A stream"_s)) [[unlikely]]
+    if (Bun::throwIfStreamOfOtherThread(globalObject, stream)) [[unlikely]]
         return {};
     if (!stream) [[unlikely]]
         return Bun::ERR::INVALID_ARG_TYPE(scope, globalObject, "stream"_s, "ReadableStream"_s, streamValue);
@@ -1394,7 +1394,7 @@ JSC_DEFINE_HOST_FUNCTION(jsFunctionReadableStreamToArray, (JSGlobalObject * glob
     auto scope = DECLARE_THROW_SCOPE(vm);
     JSValue streamValue = callFrame->argument(0);
     auto* stream = dynamicDowncast<JSReadableStream>(streamValue);
-    if (Bun::throwIfOfOtherThread(globalObject, stream, "A stream"_s)) [[unlikely]]
+    if (Bun::throwIfStreamOfOtherThread(globalObject, stream)) [[unlikely]]
         return {};
     if (!stream) [[unlikely]]
         return Bun::ERR::INVALID_ARG_TYPE(scope, globalObject, "stream"_s, "ReadableStream"_s, streamValue);
@@ -1407,7 +1407,7 @@ JSC_DEFINE_HOST_FUNCTION(jsFunctionReadableStreamToArrayBuffer, (JSGlobalObject 
     auto scope = DECLARE_THROW_SCOPE(vm);
     JSValue streamValue = callFrame->argument(0);
     auto* stream = dynamicDowncast<JSReadableStream>(streamValue);
-    if (Bun::throwIfOfOtherThread(globalObject, stream, "A stream"_s)) [[unlikely]]
+    if (Bun::throwIfStreamOfOtherThread(globalObject, stream)) [[unlikely]]
         return {};
     if (!stream) [[unlikely]]
         return Bun::ERR::INVALID_ARG_TYPE(scope, globalObject, "stream"_s, "ReadableStream"_s, streamValue);
@@ -1420,7 +1420,7 @@ JSC_DEFINE_HOST_FUNCTION(jsFunctionReadableStreamToBytes, (JSGlobalObject * glob
     auto scope = DECLARE_THROW_SCOPE(vm);
     JSValue streamValue = callFrame->argument(0);
     auto* stream = dynamicDowncast<JSReadableStream>(streamValue);
-    if (Bun::throwIfOfOtherThread(globalObject, stream, "A stream"_s)) [[unlikely]]
+    if (Bun::throwIfStreamOfOtherThread(globalObject, stream)) [[unlikely]]
         return {};
     if (!stream) [[unlikely]]
         return Bun::ERR::INVALID_ARG_TYPE(scope, globalObject, "stream"_s, "ReadableStream"_s, streamValue);
@@ -1433,7 +1433,7 @@ JSC_DEFINE_HOST_FUNCTION(jsFunctionReadableStreamToJSON, (JSGlobalObject * globa
     auto scope = DECLARE_THROW_SCOPE(vm);
     JSValue streamValue = callFrame->argument(0);
     auto* stream = dynamicDowncast<JSReadableStream>(streamValue);
-    if (Bun::throwIfOfOtherThread(globalObject, stream, "A stream"_s)) [[unlikely]]
+    if (Bun::throwIfStreamOfOtherThread(globalObject, stream)) [[unlikely]]
         return {};
     if (!stream) [[unlikely]]
         return Bun::ERR::INVALID_ARG_TYPE(scope, globalObject, "stream"_s, "ReadableStream"_s, streamValue);
@@ -1446,7 +1446,7 @@ JSC_DEFINE_HOST_FUNCTION(jsFunctionReadableStreamToBlob, (JSGlobalObject * globa
     auto scope = DECLARE_THROW_SCOPE(vm);
     JSValue streamValue = callFrame->argument(0);
     auto* stream = dynamicDowncast<JSReadableStream>(streamValue);
-    if (Bun::throwIfOfOtherThread(globalObject, stream, "A stream"_s)) [[unlikely]]
+    if (Bun::throwIfStreamOfOtherThread(globalObject, stream)) [[unlikely]]
         return {};
     if (!stream) [[unlikely]]
         return Bun::ERR::INVALID_ARG_TYPE(scope, globalObject, "stream"_s, "ReadableStream"_s, streamValue);
@@ -1459,7 +1459,7 @@ JSC_DEFINE_HOST_FUNCTION(jsFunctionReadableStreamToFormData, (JSGlobalObject * g
     auto scope = DECLARE_THROW_SCOPE(vm);
     JSValue streamValue = callFrame->argument(0);
     auto* stream = dynamicDowncast<JSReadableStream>(streamValue);
-    if (Bun::throwIfOfOtherThread(globalObject, stream, "A stream"_s)) [[unlikely]]
+    if (Bun::throwIfStreamOfOtherThread(globalObject, stream)) [[unlikely]]
         return {};
     if (!stream) [[unlikely]]
         return Bun::ERR::INVALID_ARG_TYPE(scope, globalObject, "stream"_s, "ReadableStream"_s, streamValue);
@@ -1469,7 +1469,7 @@ JSC_DEFINE_HOST_FUNCTION(jsFunctionReadableStreamToFormData, (JSGlobalObject * g
 JSC_DEFINE_HOST_FUNCTION(jsFunctionTransferToNativeReadableStream, (JSGlobalObject * globalObject, CallFrame* callFrame))
 {
     auto* stream = dynamicDowncast<JSReadableStream>(callFrame->argument(0));
-    if (Bun::throwIfOfOtherThread(globalObject, stream, "A stream"_s)) [[unlikely]]
+    if (Bun::throwIfStreamOfOtherThread(globalObject, stream)) [[unlikely]]
         return {};
     if (!stream || !stream->hasPendingNativeSource())
         return JSValue::encode(jsUndefined());

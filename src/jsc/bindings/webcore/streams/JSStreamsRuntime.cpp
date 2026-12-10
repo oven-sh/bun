@@ -74,7 +74,7 @@ static EncodedJSValue callHandlerOnThreadOfStream(size_t index, JSGlobalObject* 
     bool contextIsState = context.isCell() && index < reactionHandlerCount + boundHandlerCount && handler != Handler::onReadableStreamToFormDataFulfilled;
     if (!contextIsState || !Bun::isOfOtherThread(globalObject->vm(), context.asCell()))
         return handlerTable[index].function(globalObject, callFrame);
-    if (!isReaction && handler != Handler::boundPipeAbortAlgorithm && Bun::throwIfOfOtherThread(globalObject, context.asCell(), "A stream"_s))
+    if (!isReaction && handler != Handler::boundPipeAbortAlgorithm && Bun::throwIfStreamOfOtherThread(globalObject, context.asCell()))
         return {};
     return JSValue::encode(Bun::callOnThreadOf(context.asCell(), globalObject, callFrame->jsCallee(), callFrame->argument(0), callFrame->argument(1)));
 }

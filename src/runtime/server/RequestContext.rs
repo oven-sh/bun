@@ -2303,7 +2303,6 @@ impl<const SSL_ENABLED: bool, const MUX: bool> RequestContext<SSL_ENABLED, MUX> 
                     return;
                 }
                 if let Some(content_length) = headers.fast_get(jsc::HTTPHeaderName::ContentLength) {
-                    // Parse before renderMetadata(), which derefs the FetchHeaders and frees the borrowed StringImpl.
                     let content_length_str = content_length.to_utf8();
                     let len = HTTP::parse_content_length_strict(content_length_str.slice());
                     drop(content_length_str);
@@ -3179,7 +3178,7 @@ impl<const SSL_ENABLED: bool, const MUX: bool> RequestContext<SSL_ENABLED, MUX> 
                     let s = response
                         .get_init_headers()?
                         .fast_get(jsc::HTTPHeaderName::ContentLength)?
-                        .to_utf8();
+                        .into_utf8();
                     HTTP::parse_content_length_strict(s.slice())
                 })
                 .flatten();

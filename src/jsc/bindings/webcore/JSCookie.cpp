@@ -242,6 +242,7 @@ using JSCookiePrototype = JSDOMPrototype<JSCookie>;
 
 JSValue getInternalProperties(JSC::VM& vm, JSC::JSGlobalObject* lexicalGlobalObject, JSCookie* castedThis)
 {
+    Bun::NativeLocker locker { castedThis->wrapped() };
     return castedThis->wrapped().toJSON(vm, lexicalGlobalObject);
 }
 

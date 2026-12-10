@@ -450,6 +450,7 @@ static inline JSC::EncodedJSValue jsCookieMapPrototypeFunction_toJSONBody(JSC::J
 
 JSC::JSValue getInternalProperties(JSC::VM& vm, JSC::JSGlobalObject* lexicalGlobalObject, JSCookieMap* castedThis)
 {
+    Bun::NativeLocker locker { castedThis->wrapped() };
     return castedThis->wrapped().toJSON(lexicalGlobalObject);
 }
 

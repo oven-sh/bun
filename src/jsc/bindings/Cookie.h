@@ -1,5 +1,6 @@
 #pragma once
 #include "root.h"
+#include "SharedNative.h"
 
 #include "ExceptionOr.h"
 #include <wtf/RefCounted.h>
@@ -33,7 +34,7 @@ struct CookieInit {
     static std::optional<CookieInit> fromJS(JSC::VM& vm, JSC::JSGlobalObject* lexicalGlobalObject, JSC::JSValue input, String name, String cookieValue);
 };
 
-class Cookie : public RefCounted<Cookie> {
+class Cookie : public Bun::SharedNative<Cookie> {
 public:
     ~Cookie();
     static constexpr int64_t emptyExpiresAtValue = std::numeric_limits<int64_t>::min();

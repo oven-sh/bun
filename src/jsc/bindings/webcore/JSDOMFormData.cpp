@@ -587,6 +587,7 @@ JSC::JSValue getInternalProperties(JSC::VM& vm, JSGlobalObject* lexicalGlobalObj
 size_t JSDOMFormData::estimatedSize(JSCell* cell, JSC::VM& vm)
 {
     auto& wrapped = uncheckedDowncast<JSDOMFormData>(cell)->wrapped();
+    Bun::NativeLocker locker { wrapped };
     return Base::estimatedSize(cell, vm) + wrapped.memoryCost();
 }
 

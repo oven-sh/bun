@@ -1,5 +1,6 @@
 #include "root.h"
 #include "napi.h"
+#include "SharedNative.h"
 #include <wtf/TZoneMallocInlines.h>
 
 namespace Zig {
@@ -17,6 +18,8 @@ DEFINE_VISIT_CHILDREN(NapiClass);
 template<bool ConstructCall>
 JSC_HOST_CALL_ATTRIBUTES JSC::EncodedJSValue NapiClass_ConstructorFunction(JSC::JSGlobalObject* globalObject, JSC::CallFrame* callFrame)
 {
+    if (Bun::throwIfSpawnedThread(globalObject, "A native addon"_s)) [[unlikely]]
+        return {};
     JSC::VM& vm = JSC::getVM(globalObject);
     auto scope = DECLARE_THROW_SCOPE(vm);
     JSObject* constructorTarget = asObject(callFrame->jsCallee());

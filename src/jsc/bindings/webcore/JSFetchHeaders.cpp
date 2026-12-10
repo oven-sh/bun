@@ -73,6 +73,7 @@ size_t JSFetchHeaders::estimatedSize(JSC::JSCell* cell, JSC::VM& vm)
 {
     auto* thisObject = uncheckedDowncast<JSFetchHeaders>(cell);
     auto& wrapped = thisObject->wrapped();
+    Bun::NativeLocker locker { wrapped };
     return Base::estimatedSize(cell, vm) + wrapped.memoryCost();
 }
 
@@ -273,6 +274,7 @@ const ClassInfo JSFetchHeaders::s_info = { "Headers"_s, &Base::s_info, nullptr, 
 
 void JSFetchHeaders::computeMemoryCost()
 {
+    Bun::NativeLocker locker { wrapped() };
     size_t previousCost = m_memoryCost;
     m_memoryCost = wrapped().memoryCost();
     int64_t diff = static_cast<int64_t>(m_memoryCost) - static_cast<int64_t>(previousCost);

@@ -21,6 +21,7 @@
 #include "WebStreamsInspectCustom.h"
 #include "WebStreamsInternals.h"
 #include "ZigGlobalObject.h"
+#include "SharedNative.h"
 #include <JavaScriptCore/Error.h>
 #include <JavaScriptCore/JSArrayBufferView.h>
 #include <JavaScriptCore/JSCInlines.h>
@@ -178,6 +179,8 @@ template<> JSC::EncodedJSValue JSC_HOST_CALL_ATTRIBUTES JSReadableStreamBYOBRead
     auto* constructor = uncheckedDowncast<JSReadableStreamBYOBReaderConstructor>(callFrame->jsCallee());
 
     auto* stream = dynamicDowncast<JSReadableStream>(callFrame->argument(0));
+    if (Bun::throwIfOfOtherThread(lexicalGlobalObject, stream, "A stream"_s)) [[unlikely]]
+        return {};
     if (!stream)
         return throwVMTypeError(lexicalGlobalObject, scope, "ReadableStreamBYOBReader constructor requires a ReadableStream as its first argument"_s);
 
@@ -321,6 +324,8 @@ void JSReadableStreamBYOBReader::analyzeHeap(JSCell* cell, HeapAnalyzer& analyze
 
 JSC_DEFINE_CUSTOM_GETTER(jsReadableStreamBYOBReaderPrototypeGetter_closed, (JSGlobalObject * lexicalGlobalObject, JSC::EncodedJSValue thisValue, PropertyName))
 {
+    if (Bun::throwIfOfOtherThread(lexicalGlobalObject, JSC::objectToLock(JSC::JSValue::decode(thisValue)), "A stream"_s)) [[unlikely]]
+        return {};
     const auto* reader = dynamicDowncast<JSReadableStreamBYOBReader>(JSValue::decode(thisValue));
     if (!reader) [[unlikely]]
         return JSValue::encode(promiseRejectedWith(lexicalGlobalObject, createTypeError(lexicalGlobalObject, "The 'closed' getter can only be used on a ReadableStreamBYOBReader"_s)));
@@ -329,6 +334,8 @@ JSC_DEFINE_CUSTOM_GETTER(jsReadableStreamBYOBReaderPrototypeGetter_closed, (JSGl
 
 JSC_DEFINE_HOST_FUNCTION(jsReadableStreamBYOBReaderPrototypeFunction_cancel, (JSGlobalObject * lexicalGlobalObject, CallFrame* callFrame))
 {
+    if (Bun::throwIfOfOtherThread(lexicalGlobalObject, JSC::objectToLock(callFrame->thisValue()), "A stream"_s)) [[unlikely]]
+        return {};
     auto& vm = JSC::getVM(lexicalGlobalObject);
     auto scope = DECLARE_THROW_SCOPE(vm);
     auto* reader = dynamicDowncast<JSReadableStreamBYOBReader>(callFrame->thisValue());
@@ -343,6 +350,8 @@ JSC_DEFINE_HOST_FUNCTION(jsReadableStreamBYOBReaderPrototypeFunction_cancel, (JS
 
 JSC_DEFINE_HOST_FUNCTION(jsReadableStreamBYOBReaderPrototypeFunction_read, (JSGlobalObject * lexicalGlobalObject, CallFrame* callFrame))
 {
+    if (Bun::throwIfOfOtherThread(lexicalGlobalObject, JSC::objectToLock(callFrame->thisValue()), "A stream"_s)) [[unlikely]]
+        return {};
     auto& vm = JSC::getVM(lexicalGlobalObject);
     auto scope = DECLARE_THROW_SCOPE(vm);
     auto* reader = dynamicDowncast<JSReadableStreamBYOBReader>(callFrame->thisValue());
@@ -385,6 +394,8 @@ JSC_DEFINE_HOST_FUNCTION(jsReadableStreamBYOBReaderPrototypeFunction_read, (JSGl
 
 JSC_DEFINE_HOST_FUNCTION(jsReadableStreamBYOBReaderPrototypeFunction_releaseLock, (JSGlobalObject * lexicalGlobalObject, CallFrame* callFrame))
 {
+    if (Bun::throwIfOfOtherThread(lexicalGlobalObject, JSC::objectToLock(callFrame->thisValue()), "A stream"_s)) [[unlikely]]
+        return {};
     auto& vm = JSC::getVM(lexicalGlobalObject);
     auto scope = DECLARE_THROW_SCOPE(vm);
     auto* reader = dynamicDowncast<JSReadableStreamBYOBReader>(callFrame->thisValue());

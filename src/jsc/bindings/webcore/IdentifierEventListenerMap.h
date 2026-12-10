@@ -7,10 +7,11 @@
 #include <wtf/Ref.h>
 #include <JavaScriptCore/Identifier.h>
 #include "EventListener.h"
+#include "SharedNative.h"
 
 namespace WebCore {
 
-class SimpleRegisteredEventListener : public RefCounted<SimpleRegisteredEventListener> {
+class SimpleRegisteredEventListener : public Bun::SharedRefCounted<SimpleRegisteredEventListener> {
 public:
     static Ref<SimpleRegisteredEventListener> create(Ref<EventListener>&& listener, bool once)
     {

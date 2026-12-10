@@ -235,6 +235,7 @@ JSC_DEFINE_CUSTOM_GETTER(jsJSBunRequestGetCookies, (JSC::JSGlobalObject * global
         if (!headers) return JSValue::encode(jsUndefined());
 
         auto& fetchHeaders = headers->wrapped();
+        Bun::NativeLocker locker { fetchHeaders };
 
         auto cookieHeader = fetchHeaders.internalHeaders().get(HTTPHeaderName::Cookie);
 

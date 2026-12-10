@@ -18,6 +18,7 @@
 #include "WebStreamsInspectCustom.h"
 #include "WebStreamsInternals.h"
 #include "ZigGlobalObject.h"
+#include "SharedNative.h"
 #include <JavaScriptCore/BuiltinNames.h>
 #include <JavaScriptCore/Error.h>
 #include <JavaScriptCore/JSArrayBufferView.h>
@@ -146,6 +147,8 @@ void JSReadableStreamBYOBRequest::analyzeHeap(JSCell* cell, HeapAnalyzer& analyz
 
 JSC_DEFINE_CUSTOM_GETTER(jsReadableStreamBYOBRequestPrototypeGetter_view, (JSGlobalObject * lexicalGlobalObject, JSC::EncodedJSValue thisValue, PropertyName))
 {
+    if (Bun::throwIfOfOtherThread(lexicalGlobalObject, JSC::objectToLock(JSC::JSValue::decode(thisValue)), "A stream"_s)) [[unlikely]]
+        return {};
     auto& vm = JSC::getVM(lexicalGlobalObject);
     auto scope = DECLARE_THROW_SCOPE(vm);
     auto* request = dynamicDowncast<JSReadableStreamBYOBRequest>(JSValue::decode(thisValue));
@@ -157,6 +160,8 @@ JSC_DEFINE_CUSTOM_GETTER(jsReadableStreamBYOBRequestPrototypeGetter_view, (JSGlo
 
 JSC_DEFINE_HOST_FUNCTION(jsReadableStreamBYOBRequestPrototypeFunction_respond, (JSGlobalObject * lexicalGlobalObject, CallFrame* callFrame))
 {
+    if (Bun::throwIfOfOtherThread(lexicalGlobalObject, JSC::objectToLock(callFrame->thisValue()), "A stream"_s)) [[unlikely]]
+        return {};
     auto& vm = JSC::getVM(lexicalGlobalObject);
     auto scope = DECLARE_THROW_SCOPE(vm);
     auto* request = dynamicDowncast<JSReadableStreamBYOBRequest>(callFrame->thisValue());
@@ -180,6 +185,8 @@ JSC_DEFINE_HOST_FUNCTION(jsReadableStreamBYOBRequestPrototypeFunction_respond, (
 
 JSC_DEFINE_HOST_FUNCTION(jsReadableStreamBYOBRequestPrototypeFunction_respondWithNewView, (JSGlobalObject * lexicalGlobalObject, CallFrame* callFrame))
 {
+    if (Bun::throwIfOfOtherThread(lexicalGlobalObject, JSC::objectToLock(callFrame->thisValue()), "A stream"_s)) [[unlikely]]
+        return {};
     auto& vm = JSC::getVM(lexicalGlobalObject);
     auto scope = DECLARE_THROW_SCOPE(vm);
     auto* request = dynamicDowncast<JSReadableStreamBYOBRequest>(callFrame->thisValue());

@@ -163,24 +163,23 @@ ExceptionOr<void> DOMURL::setHref(const String& url)
     if (!completeURL.isValid() || !hasValidParsedHost(completeURL, url))
         return Exception { InvalidURLError, url };
     m_url = WTF::move(completeURL);
-    m_searchParamsDirty = false;
     if (m_searchParams)
-        return m_searchParams->updateFromAssociatedURL();
+        return m_searchParams->updateFromAssociatedURL(m_url.queryWithLeadingQuestionMark().toString());
     return {};
 }
 
 // The update steps invoked on URLSearchParams::{append,set,delete,sort} set
-// m_searchParamsDirty instead of eagerly re-serializing m_url on every call so
+// a flag instead of eagerly re-serializing m_url on every call so
 // that N appends through url.searchParams stay O(N) instead of O(N^2). All
 // reads of m_url (href/fullURL) call this first to reconcile.
 void DOMURL::flushPendingSearchParamsUpdate() const
 {
-    if (!m_searchParamsDirty) [[likely]]
+    if (!m_searchParams) [[likely]]
         return;
-    m_searchParamsDirty = false;
+    Bun::NativeLocker locker { *m_searchParams };
+    if (!m_searchParams->takeDidChange())
+        return;
     auto* self = const_cast<DOMURL*>(this);
-    if (!self->m_searchParams)
-        return;
     auto serialized = self->m_searchParams->toString();
     if (serialized.isEmpty())
         self->m_url.setQuery({});
@@ -191,7 +190,7 @@ void DOMURL::flushPendingSearchParamsUpdate() const
 ExceptionOr<URLSearchParams&> DOMURL::searchParams()
 {
     if (!m_searchParams) {
-        auto searchParams = URLSearchParams::create(search(), this);
+        auto searchParams = URLSearchParams::createFromSearch(search());
         if (searchParams.hasException())
             return searchParams.releaseException();
         m_searchParams = searchParams.releaseReturnValue();

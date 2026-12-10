@@ -14,6 +14,7 @@
 #include "WebStreamsHeapAnalyzer.h"
 #include "WebStreamsInspectCustom.h"
 #include "WebStreamsInternals.h"
+#include "SharedNative.h"
 
 #include <JavaScriptCore/Error.h>
 #include <JavaScriptCore/ExceptionHelpers.h>
@@ -380,6 +381,8 @@ JSC_DEFINE_CUSTOM_GETTER(jsWritableStreamDefaultControllerPrototypeGetter_signal
 
 JSC_DEFINE_HOST_FUNCTION(jsWritableStreamDefaultControllerPrototypeFunction_error, (JSGlobalObject * globalObject, CallFrame* callFrame))
 {
+    if (Bun::throwIfOfOtherThread(globalObject, JSC::objectToLock(callFrame->thisValue()), "A stream"_s)) [[unlikely]]
+        return {};
     auto& vm = getVM(globalObject);
     auto scope = DECLARE_THROW_SCOPE(vm);
     auto* thisObject = dynamicDowncast<JSWritableStreamDefaultController>(callFrame->thisValue());

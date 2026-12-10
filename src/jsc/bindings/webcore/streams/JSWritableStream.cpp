@@ -18,6 +18,7 @@
 #include "WebStreamsInspectCustom.h"
 #include "WebStreamsInternals.h"
 #include "ZigGlobalObject.h"
+#include "SharedNative.h"
 #include <JavaScriptCore/BuiltinNames.h>
 #include <JavaScriptCore/Error.h>
 #include <JavaScriptCore/JSCInlines.h>
@@ -263,6 +264,8 @@ JSC_DEFINE_CUSTOM_GETTER(jsWritableStreamPrototypeGetter_locked, (JSGlobalObject
 
 JSC_DEFINE_HOST_FUNCTION(jsWritableStreamPrototypeFunction_abort, (JSGlobalObject * lexicalGlobalObject, CallFrame* callFrame))
 {
+    if (Bun::throwIfOfOtherThread(lexicalGlobalObject, JSC::objectToLock(callFrame->thisValue()), "A stream"_s)) [[unlikely]]
+        return {};
     auto& vm = JSC::getVM(lexicalGlobalObject);
     auto scope = DECLARE_THROW_SCOPE(vm);
     auto* stream = dynamicDowncast<JSWritableStream>(callFrame->thisValue());
@@ -277,6 +280,8 @@ JSC_DEFINE_HOST_FUNCTION(jsWritableStreamPrototypeFunction_abort, (JSGlobalObjec
 
 JSC_DEFINE_HOST_FUNCTION(jsWritableStreamPrototypeFunction_close, (JSGlobalObject * lexicalGlobalObject, CallFrame* callFrame))
 {
+    if (Bun::throwIfOfOtherThread(lexicalGlobalObject, JSC::objectToLock(callFrame->thisValue()), "A stream"_s)) [[unlikely]]
+        return {};
     auto& vm = JSC::getVM(lexicalGlobalObject);
     auto scope = DECLARE_THROW_SCOPE(vm);
     auto* stream = dynamicDowncast<JSWritableStream>(callFrame->thisValue());
@@ -293,6 +298,8 @@ JSC_DEFINE_HOST_FUNCTION(jsWritableStreamPrototypeFunction_close, (JSGlobalObjec
 
 JSC_DEFINE_HOST_FUNCTION(jsWritableStreamPrototypeFunction_getWriter, (JSGlobalObject * lexicalGlobalObject, CallFrame* callFrame))
 {
+    if (Bun::throwIfOfOtherThread(lexicalGlobalObject, JSC::objectToLock(callFrame->thisValue()), "A stream"_s)) [[unlikely]]
+        return {};
     auto& vm = JSC::getVM(lexicalGlobalObject);
     auto scope = DECLARE_THROW_SCOPE(vm);
     auto* stream = dynamicDowncast<JSWritableStream>(callFrame->thisValue());

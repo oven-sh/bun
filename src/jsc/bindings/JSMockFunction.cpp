@@ -51,6 +51,9 @@ BUN_DECLARE_HOST_FUNCTION(JSMock__jsSpyOn);
 BUN_DECLARE_HOST_FUNCTION(JSMock__jsMockFn);
 extern "C" bool JSMock__isInPreload(Zig::GlobalObject*);
 
+// Mocks share their registries and the order of their calls. It is not held while an implementation runs.
+static constinit JSC::SharedStateLock lockOfMocks;
+
 #define CHECK_IS_MOCK_FUNCTION(thisValue)                                \
     if (!thisObject) [[unlikely]] {                                      \
         throwInvalidThisError(globalObject, scope, thisValue, "Mock"_s); \
@@ -570,6 +573,7 @@ public:
         if (!isOrdinaryFunction(function))
             return false;
         bool hasNone = true;
+        JSC::SharedCellLocker locker { function };
         function->structure()->forEachProperty(vm, [&](const auto& entry) {
             hasNone = isOwnPropertyOfEveryFunction(vm, entry.key());
             return hasNone;
@@ -596,6 +600,7 @@ public:
         while (holder != globalObject->functionPrototype() && holder != globalObject->objectPrototype()) {
             size_t firstKey = keys.size();
             if (isOrdinaryFunction(holder)) {
+                JSC::SharedCellLocker locker { holder };
                 holder->structure()->forEachProperty(vm, [&](const auto& entry) {
                     keys.add(entry.key());
                     return true;
@@ -1269,21 +1274,25 @@ __attribute__((minsize)) void JSMockFunction::didFinishTestFile(Zig::GlobalObjec
 
 extern "C" void JSMock__restoreAllMocks(Zig::GlobalObject* globalObject)
 {
+    JSC::SharedStateLocker mocksLocker { lockOfMocks };
     JSMockFunction::restoreAll(globalObject);
 }
 
 extern "C" void JSMock__clearAllMocks(Zig::GlobalObject* globalObject)
 {
+    JSC::SharedStateLocker mocksLocker { lockOfMocks };
     JSMockFunction::clearAll(globalObject);
 }
 
 extern "C" void JSMock__resetAllMocks(Zig::GlobalObject* globalObject)
 {
+    JSC::SharedStateLocker mocksLocker { lockOfMocks };
     JSMockFunction::resetAll(globalObject);
 }
 
 extern "C" void JSMock__didFinishTestFile(Zig::GlobalObject* globalObject)
 {
+    JSC::SharedStateLocker mocksLocker { lockOfMocks };
     JSMockFunction::didFinishTestFile(globalObject);
 }
 
@@ -1502,6 +1511,7 @@ static JSMockFunction* createMockFunction(JSC::VM& vm, Zig::GlobalObject* global
 
 extern "C" void JSMock__willRunTest(Zig::GlobalObject* globalObject)
 {
+    JSC::SharedStateLocker mocksLocker { lockOfMocks };
     globalObject->mockModule.preloadMayBeRunning = false;
 }
 
@@ -1579,6 +1589,7 @@ static ALWAYS_INLINE void recordInvocation(Zig::GlobalObject* globalObject, JSMo
     JSC::StructureID plainArray = globalObject->originalArrayStructureForIndexingType(JSC::ArrayWithContiguous)->id();
     auto append = [&](JSC::WriteBarrier<JSC::JSArray>& state, JSC::JSValue value) ALWAYS_INLINE_LAMBDA -> JSC::JSArray* {
         JSC::JSArray* array = state.get();
+        JSC::CellLocker locker { array };
         if (array && array->structureID() == plainArray) [[likely]] {
             JSC::Butterfly* butterfly = array->butterfly();
             unsigned length = butterfly->publicLength();
@@ -1724,6 +1735,7 @@ static void mockInstanceMethods(Zig::GlobalObject* globalObject, JSMockFunction*
 
 JSC_DEFINE_HOST_FUNCTION(jsMockFunctionCall, (JSGlobalObject * lexicalGlobalObject, CallFrame* callframe))
 {
+    JSC::SharedStateLocker mocksLocker { lockOfMocks };
     Zig::GlobalObject* globalObject = uncheckedDowncast<Zig::GlobalObject>(lexicalGlobalObject);
     auto& vm = JSC::getVM(globalObject);
     JSMockFunction* fn = dynamicDowncast<JSMockFunction>(callframe->jsCallee());
@@ -1775,6 +1787,7 @@ JSC_DEFINE_HOST_FUNCTION(jsMockFunctionCall, (JSGlobalObject * lexicalGlobalObje
 
 JSC_DEFINE_HOST_FUNCTION_WITH_ATTRIBUTES(jsMockFunctionConstruct, __attribute__((minsize)), (JSGlobalObject * lexicalGlobalObject, CallFrame* callframe))
 {
+    JSC::SharedStateLocker mocksLocker { lockOfMocks };
     Zig::GlobalObject* globalObject = uncheckedDowncast<Zig::GlobalObject>(lexicalGlobalObject);
     auto& vm = JSC::getVM(globalObject);
     JSMockFunction* fn = dynamicDowncast<JSMockFunction>(callframe->jsCallee());
@@ -1880,6 +1893,7 @@ void JSMockFunctionPrototype::finishCreation(JSC::VM& vm, JSC::JSGlobalObject* g
 
 JSC_DEFINE_HOST_FUNCTION_WITH_ATTRIBUTES(jsMockFunctionGetMockImplementation, __attribute__((minsize)), (JSC::JSGlobalObject * globalObject, JSC::CallFrame* callframe))
 {
+    JSC::SharedStateLocker mocksLocker { lockOfMocks };
     JSValue thisValue = callframe->thisValue();
     JSMockFunction* thisObject = dynamicDowncast<JSMockFunction>(thisValue);
 
@@ -1943,6 +1957,7 @@ JSC_DEFINE_HOST_FUNCTION(jsMockFunctionThrowThis, (JSC::JSGlobalObject * globalO
 
 JSC_DEFINE_CUSTOM_GETTER(jsMockFunctionGetter_mock, (JSC::JSGlobalObject * globalObject, JSC::EncodedJSValue thisValue, JSC::PropertyName))
 {
+    JSC::SharedStateLocker mocksLocker { lockOfMocks };
     Bun::JSMockFunction* thisObject = dynamicDowncast<Bun::JSMockFunction>(JSValue::decode(thisValue));
     auto scope = DECLARE_THROW_SCOPE(globalObject->vm());
     CHECK_IS_MOCK_FUNCTION(JSValue::decode(thisValue))
@@ -1952,6 +1967,7 @@ JSC_DEFINE_CUSTOM_GETTER(jsMockFunctionGetter_mock, (JSC::JSGlobalObject * globa
 
 JSC_DEFINE_CUSTOM_GETTER(jsMockFunctionGetter_prototype, (JSC::JSGlobalObject * globalObject, JSC::EncodedJSValue thisValue, JSC::PropertyName))
 {
+    JSC::SharedStateLocker mocksLocker { lockOfMocks };
     // For a CustomValue, `thisValue` is the object that holds the property, not the receiver.
     auto* mock = dynamicDowncast<JSMockFunction>(JSValue::decode(thisValue));
     return JSValue::encode(mock ? mock->prototypeProperty(globalObject) : jsUndefined());
@@ -1959,6 +1975,7 @@ JSC_DEFINE_CUSTOM_GETTER(jsMockFunctionGetter_prototype, (JSC::JSGlobalObject * 
 
 JSC_DEFINE_CUSTOM_SETTER(jsMockFunctionSetter_prototype, (JSC::JSGlobalObject * globalObject, JSC::EncodedJSValue thisValue, JSC::EncodedJSValue value, JSC::PropertyName))
 {
+    JSC::SharedStateLocker mocksLocker { lockOfMocks };
     auto* mock = dynamicDowncast<JSMockFunction>(JSValue::decode(thisValue));
     if (mock)
         mock->setPrototypeProperty(JSC::getVM(globalObject), JSValue::decode(value));
@@ -1967,6 +1984,7 @@ JSC_DEFINE_CUSTOM_SETTER(jsMockFunctionSetter_prototype, (JSC::JSGlobalObject * 
 
 JSC_DEFINE_CUSTOM_GETTER(jsMockFunctionGetter_protoImpl, (JSC::JSGlobalObject * globalObject, JSC::EncodedJSValue thisValue, JSC::PropertyName))
 {
+    JSC::SharedStateLocker mocksLocker { lockOfMocks };
     Bun::JSMockFunction* thisObject = dynamicDowncast<Bun::JSMockFunction>(JSValue::decode(thisValue));
     auto scope = DECLARE_THROW_SCOPE(globalObject->vm());
     CHECK_IS_MOCK_FUNCTION(JSValue::decode(thisValue))
@@ -1984,6 +2002,7 @@ JSC_DEFINE_CUSTOM_GETTER(jsMockFunctionGetter_protoImpl, (JSC::JSGlobalObject * 
 
 extern "C" [[ZIG_EXPORT(zero_is_throw)]] JSC::EncodedJSValue JSMockFunction__getCalls(JSC::JSGlobalObject* globalThis, EncodedJSValue encodedValue)
 {
+    JSC::SharedStateLocker mocksLocker { lockOfMocks };
     auto scope = DECLARE_THROW_SCOPE(globalThis->vm());
     JSValue value = JSValue::decode(encodedValue);
     if (auto* mock = tryJSDynamicCast<JSMockFunction*>(value)) {
@@ -1995,6 +2014,7 @@ extern "C" [[ZIG_EXPORT(zero_is_throw)]] JSC::EncodedJSValue JSMockFunction__get
 }
 extern "C" [[ZIG_EXPORT(zero_is_throw)]] JSC::EncodedJSValue JSMockFunction__getReturns(JSC::JSGlobalObject* globalThis, EncodedJSValue encodedValue)
 {
+    JSC::SharedStateLocker mocksLocker { lockOfMocks };
     auto scope = DECLARE_THROW_SCOPE(globalThis->vm());
     JSValue value = JSValue::decode(encodedValue);
     if (auto* mock = tryJSDynamicCast<JSMockFunction*>(value)) {
@@ -2007,6 +2027,7 @@ extern "C" [[ZIG_EXPORT(zero_is_throw)]] JSC::EncodedJSValue JSMockFunction__get
 
 JSC_DEFINE_HOST_FUNCTION(jsMockFunctionGetMockName, (JSC::JSGlobalObject * globalObject, JSC::CallFrame* callframe))
 {
+    JSC::SharedStateLocker mocksLocker { lockOfMocks };
     JSValue thisValue = callframe->thisValue();
     JSMockFunction* thisObject = dynamicDowncast<JSMockFunction>(thisValue);
 
@@ -2031,6 +2052,7 @@ JSC_DEFINE_HOST_FUNCTION(jsMockFunctionGetMockName, (JSC::JSGlobalObject * globa
 }
 JSC_DEFINE_HOST_FUNCTION(jsMockFunctionMockClear, (JSC::JSGlobalObject * globalObject, JSC::CallFrame* callframe))
 {
+    JSC::SharedStateLocker mocksLocker { lockOfMocks };
     JSValue thisValue = callframe->thisValue();
     JSMockFunction* thisObject = dynamicDowncast<JSMockFunction>(thisValue);
 
@@ -2045,6 +2067,7 @@ JSC_DEFINE_HOST_FUNCTION(jsMockFunctionMockClear, (JSC::JSGlobalObject * globalO
 }
 JSC_DEFINE_HOST_FUNCTION(jsMockFunctionMockReset, (JSC::JSGlobalObject * globalObject, JSC::CallFrame* callframe))
 {
+    JSC::SharedStateLocker mocksLocker { lockOfMocks };
     JSValue thisValue = callframe->thisValue();
     JSMockFunction* thisObject = dynamicDowncast<JSMockFunction>(thisValue);
 
@@ -2059,6 +2082,7 @@ JSC_DEFINE_HOST_FUNCTION(jsMockFunctionMockReset, (JSC::JSGlobalObject * globalO
 }
 JSC_DEFINE_HOST_FUNCTION(jsMockFunctionMockRestore, (JSC::JSGlobalObject * globalObject, JSC::CallFrame* callframe))
 {
+    JSC::SharedStateLocker mocksLocker { lockOfMocks };
     JSValue thisValue = callframe->thisValue();
     JSMockFunction* thisObject = dynamicDowncast<JSMockFunction>(thisValue);
 
@@ -2072,6 +2096,7 @@ JSC_DEFINE_HOST_FUNCTION(jsMockFunctionMockRestore, (JSC::JSGlobalObject * globa
 }
 JSC_DEFINE_HOST_FUNCTION(jsMockFunctionMockImplementation, (JSC::JSGlobalObject * lexicalGlobalObject, JSC::CallFrame* callframe))
 {
+    JSC::SharedStateLocker mocksLocker { lockOfMocks };
     auto& vm = JSC::getVM(lexicalGlobalObject);
     auto* globalObject = uncheckedDowncast<Zig::GlobalObject>(lexicalGlobalObject);
 
@@ -2095,6 +2120,7 @@ JSC_DEFINE_HOST_FUNCTION(jsMockFunctionMockImplementation, (JSC::JSGlobalObject 
 }
 JSC_DEFINE_HOST_FUNCTION(jsMockFunctionMockImplementationOnce, (JSC::JSGlobalObject * lexicalGlobalObject, JSC::CallFrame* callframe))
 {
+    JSC::SharedStateLocker mocksLocker { lockOfMocks };
     auto& vm = JSC::getVM(lexicalGlobalObject);
     auto* globalObject = uncheckedDowncast<Zig::GlobalObject>(lexicalGlobalObject);
 
@@ -2118,6 +2144,7 @@ JSC_DEFINE_HOST_FUNCTION(jsMockFunctionMockImplementationOnce, (JSC::JSGlobalObj
 }
 JSC_DEFINE_HOST_FUNCTION(jsMockFunctionMockName, (JSC::JSGlobalObject * globalObject, JSC::CallFrame* callframe))
 {
+    JSC::SharedStateLocker mocksLocker { lockOfMocks };
     JSValue thisValue = callframe->thisValue();
     JSMockFunction* thisObject = dynamicDowncast<JSMockFunction>(thisValue);
 
@@ -2148,6 +2175,7 @@ JSC_DEFINE_HOST_FUNCTION(jsMockFunctionMockName, (JSC::JSGlobalObject * globalOb
 }
 JSC_DEFINE_HOST_FUNCTION(jsMockFunctionMockReturnThis, (JSC::JSGlobalObject * globalObject, JSC::CallFrame* callframe))
 {
+    JSC::SharedStateLocker mocksLocker { lockOfMocks };
     JSValue thisValue = callframe->thisValue();
     JSMockFunction* thisObject = dynamicDowncast<JSMockFunction>(thisValue);
 
@@ -2162,6 +2190,7 @@ JSC_DEFINE_HOST_FUNCTION(jsMockFunctionMockReturnThis, (JSC::JSGlobalObject * gl
 }
 JSC_DEFINE_HOST_FUNCTION(jsMockFunctionMockReturnValue, (JSC::JSGlobalObject * globalObject, JSC::CallFrame* callframe))
 {
+    JSC::SharedStateLocker mocksLocker { lockOfMocks };
     JSValue thisValue = callframe->thisValue();
     JSMockFunction* thisObject = dynamicDowncast<JSMockFunction>(thisValue);
 
@@ -2176,6 +2205,7 @@ JSC_DEFINE_HOST_FUNCTION(jsMockFunctionMockReturnValue, (JSC::JSGlobalObject * g
 }
 JSC_DEFINE_HOST_FUNCTION(jsMockFunctionMockReturnValueOnce, (JSC::JSGlobalObject * globalObject, JSC::CallFrame* callframe))
 {
+    JSC::SharedStateLocker mocksLocker { lockOfMocks };
     JSValue thisValue = callframe->thisValue();
     JSMockFunction* thisObject = dynamicDowncast<JSMockFunction>(thisValue);
 
@@ -2190,6 +2220,7 @@ JSC_DEFINE_HOST_FUNCTION(jsMockFunctionMockReturnValueOnce, (JSC::JSGlobalObject
 }
 JSC_DEFINE_HOST_FUNCTION(jsMockFunctionMockResolvedValue, (JSC::JSGlobalObject * globalObject, JSC::CallFrame* callframe))
 {
+    JSC::SharedStateLocker mocksLocker { lockOfMocks };
     JSValue thisValue = callframe->thisValue();
     JSMockFunction* thisObject = dynamicDowncast<JSMockFunction>(thisValue);
 
@@ -2206,6 +2237,7 @@ JSC_DEFINE_HOST_FUNCTION(jsMockFunctionMockResolvedValue, (JSC::JSGlobalObject *
 }
 JSC_DEFINE_HOST_FUNCTION(jsMockFunctionMockResolvedValueOnce, (JSC::JSGlobalObject * globalObject, JSC::CallFrame* callframe))
 {
+    JSC::SharedStateLocker mocksLocker { lockOfMocks };
     JSValue thisValue = callframe->thisValue();
     JSMockFunction* thisObject = dynamicDowncast<JSMockFunction>(thisValue);
 
@@ -2222,6 +2254,7 @@ JSC_DEFINE_HOST_FUNCTION(jsMockFunctionMockResolvedValueOnce, (JSC::JSGlobalObje
 }
 JSC_DEFINE_HOST_FUNCTION(jsMockFunctionMockRejectedValue, (JSC::JSGlobalObject * globalObject, JSC::CallFrame* callframe))
 {
+    JSC::SharedStateLocker mocksLocker { lockOfMocks };
     JSValue thisValue = callframe->thisValue();
     JSMockFunction* thisObject = dynamicDowncast<JSMockFunction>(thisValue);
 
@@ -2236,6 +2269,7 @@ JSC_DEFINE_HOST_FUNCTION(jsMockFunctionMockRejectedValue, (JSC::JSGlobalObject *
 }
 JSC_DEFINE_HOST_FUNCTION(jsMockFunctionMockRejectedValueOnce, (JSC::JSGlobalObject * globalObject, JSC::CallFrame* callframe))
 {
+    JSC::SharedStateLocker mocksLocker { lockOfMocks };
     JSValue thisValue = callframe->thisValue();
     JSMockFunction* thisObject = dynamicDowncast<JSMockFunction>(thisValue);
 
@@ -2250,6 +2284,7 @@ JSC_DEFINE_HOST_FUNCTION(jsMockFunctionMockRejectedValueOnce, (JSC::JSGlobalObje
 }
 JSC_DEFINE_HOST_FUNCTION(jsMockFunctionMockThrow, (JSC::JSGlobalObject * globalObject, JSC::CallFrame* callframe))
 {
+    JSC::SharedStateLocker mocksLocker { lockOfMocks };
     JSValue thisValue = callframe->thisValue();
     JSMockFunction* thisObject = dynamicDowncast<JSMockFunction>(thisValue);
 
@@ -2264,6 +2299,7 @@ JSC_DEFINE_HOST_FUNCTION(jsMockFunctionMockThrow, (JSC::JSGlobalObject * globalO
 }
 JSC_DEFINE_HOST_FUNCTION(jsMockFunctionMockThrowOnce, (JSC::JSGlobalObject * globalObject, JSC::CallFrame* callframe))
 {
+    JSC::SharedStateLocker mocksLocker { lockOfMocks };
     JSValue thisValue = callframe->thisValue();
     JSMockFunction* thisObject = dynamicDowncast<JSMockFunction>(thisValue);
 
@@ -2278,6 +2314,7 @@ JSC_DEFINE_HOST_FUNCTION(jsMockFunctionMockThrowOnce, (JSC::JSGlobalObject * glo
 }
 JSC_DEFINE_HOST_FUNCTION(jsMockFunctionGetter_mockGetLastCall, (JSC::JSGlobalObject * globalObject, JSC::CallFrame* callframe))
 {
+    JSC::SharedStateLocker mocksLocker { lockOfMocks };
     auto& vm = JSC::getVM(globalObject);
     auto throwScope = DECLARE_THROW_SCOPE(vm);
     JSValue thisObject = callframe->thisValue().toThis(globalObject, ECMAMode::strict());
@@ -2325,6 +2362,7 @@ static void forEachElement(JSGlobalObject* globalObject, JSObject* array, unsign
 
 JSC_DEFINE_HOST_FUNCTION_WITH_ATTRIBUTES(jsMockFunctionGetter_mockGetSettledResults, __attribute__((minsize)), (JSC::JSGlobalObject * lexicalGlobalObject, JSC::CallFrame* callframe))
 {
+    JSC::SharedStateLocker mocksLocker { lockOfMocks };
     auto* globalObject = uncheckedDowncast<Zig::GlobalObject>(lexicalGlobalObject);
     auto& vm = JSC::getVM(globalObject);
     auto scope = DECLARE_THROW_SCOPE(vm);
@@ -2446,6 +2484,7 @@ MockWithImplementationCleanupData* MockWithImplementationCleanupData::create(JSC
 
 JSC_DEFINE_HOST_FUNCTION(jsMockFunctionWithImplementationCleanup, (JSC::JSGlobalObject * jsGlobalObject, JSC::CallFrame* callframe))
 {
+    JSC::SharedStateLocker mocksLocker { lockOfMocks };
     auto& vm = jsGlobalObject->vm();
     auto scope = DECLARE_THROW_SCOPE(vm);
     auto ctx = dynamicDowncast<MockWithImplementationCleanupData>(callframe->argument(1));
@@ -2461,6 +2500,7 @@ JSC_DEFINE_HOST_FUNCTION(jsMockFunctionWithImplementationCleanup, (JSC::JSGlobal
 }
 JSC_DEFINE_HOST_FUNCTION_WITH_ATTRIBUTES(jsMockFunctionWithImplementation, __attribute__((minsize)), (JSC::JSGlobalObject * jsGlobalObject, JSC::CallFrame* callframe))
 {
+    JSC::SharedStateLocker mocksLocker { lockOfMocks };
     Zig::GlobalObject* globalObject = uncheckedDowncast<Zig::GlobalObject>(jsGlobalObject);
 
     JSValue thisValue = callframe->thisValue();
@@ -2529,6 +2569,7 @@ JSC_DEFINE_HOST_FUNCTION_WITH_ATTRIBUTES(jsMockFunctionWithImplementation, __att
 
 JSC_DEFINE_HOST_FUNCTION(jsAutomockedAccessor, (JSC::JSGlobalObject*, JSC::CallFrame*))
 {
+    JSC::SharedStateLocker mocksLocker { lockOfMocks };
     return JSValue::encode(jsUndefined());
 }
 
@@ -2825,6 +2866,7 @@ JSC::JSValue mockObject(Zig::GlobalObject* globalObject, JSC::JSValue value, boo
 
 JSC_DEFINE_HOST_FUNCTION(jsMockFunctionMockObject, (JSC::JSGlobalObject * lexicalGlobalObject, JSC::CallFrame* callframe))
 {
+    JSC::SharedStateLocker mocksLocker { lockOfMocks };
     auto* globalObject = uncheckedDowncast<Zig::GlobalObject>(lexicalGlobalObject);
     auto& vm = JSC::getVM(globalObject);
     auto scope = DECLARE_THROW_SCOPE(vm);
@@ -2858,18 +2900,21 @@ using namespace JSC;
 // Helper function for native code to set the overriden Date.now() time
 extern "C" [[ZIG_EXPORT(nothrow)]] void JSMock__setOverridenDateNow(JSC::JSGlobalObject* globalObject, double time_ms)
 {
+    JSC::SharedStateLocker mocksLocker { lockOfMocks };
     globalObject->overridenDateNow = time_ms;
 }
 
 // Helper function for native code to get the current Unix epoch time in milliseconds
 extern "C" [[ZIG_EXPORT(nothrow)]] double JSMock__getCurrentUnixTimeMs()
 {
+    JSC::SharedStateLocker mocksLocker { lockOfMocks };
     return WTF::WallTime::now().secondsSinceEpoch().milliseconds();
 }
 
 // Calling a host function through a bare identifier passes the scope it was found in as `this`, which must never reach script.
 extern "C" [[ZIG_EXPORT(nothrow)]] JSC::EncodedJSValue JSMock__strictThis(JSC::JSGlobalObject* globalObject, JSC::EncodedJSValue thisValue)
 {
+    JSC::SharedStateLocker mocksLocker { lockOfMocks };
     return JSValue::encode(JSValue::decode(thisValue).toThis(globalObject, ECMAMode::strict()));
 }
 
@@ -2882,6 +2927,7 @@ extern "C" void Bun__FakeTimers__setSystemTime(JSC::JSGlobalObject* globalObject
 
 extern "C" bool JSMock__isRestoredSpy(JSC::EncodedJSValue value)
 {
+    JSC::SharedStateLocker mocksLocker { lockOfMocks };
     auto* mock = dynamicDowncast<JSMockFunction>(JSValue::decode(value));
     return mock && mock->isRestoredSpy();
 }
@@ -3325,6 +3371,7 @@ BUN_DEFINE_HOST_FUNCTION(JSMock__jsSpyOn, (JSC::JSGlobalObject * globalObject, J
 
 JSC_DEFINE_HOST_FUNCTION(jsVitestSpyOn, (JSC::JSGlobalObject * globalObject, JSC::CallFrame* callframe))
 {
+    JSC::SharedStateLocker mocksLocker { lockOfMocks };
     return spyOn(globalObject, callframe, true);
 }
 
@@ -3364,6 +3411,7 @@ BUN_DEFINE_HOST_FUNCTION(JSMock__jsMockFn, (JSC::JSGlobalObject * globalObject, 
 
 JSC_DEFINE_HOST_FUNCTION(jsVitestFn, (JSC::JSGlobalObject * globalObject, JSC::CallFrame* callframe))
 {
+    JSC::SharedStateLocker mocksLocker { lockOfMocks };
     return mockFn(globalObject, callframe, true);
 }
 
@@ -3379,16 +3427,19 @@ static JSC::EncodedJSValue madeThroughJest(JSC::JSGlobalObject* globalObject, JS
 
 JSC_DEFINE_HOST_FUNCTION(jsJestFn, (JSC::JSGlobalObject * globalObject, JSC::CallFrame* callframe))
 {
+    JSC::SharedStateLocker mocksLocker { lockOfMocks };
     return madeThroughJest(globalObject, mockFn, callframe);
 }
 
 JSC_DEFINE_HOST_FUNCTION(jsJestSpyOn, (JSC::JSGlobalObject * globalObject, JSC::CallFrame* callframe))
 {
+    JSC::SharedStateLocker mocksLocker { lockOfMocks };
     return madeThroughJest(globalObject, spyOn, callframe);
 }
 
 extern "C" __attribute__((minsize)) void JSMock__putMockFunctionUtilities(Zig::GlobalObject* globalObject, JSC::EncodedJSValue encodedMockFn, JSC::EncodedJSValue encodedJest, JSC::EncodedJSValue encodedVi)
 {
+    JSC::SharedStateLocker mocksLocker { lockOfMocks };
     auto& vm = JSC::getVM(globalObject);
     UNUSED_PARAM(encodedMockFn);
     JSObject* jest = JSValue::decode(encodedJest).getObject();

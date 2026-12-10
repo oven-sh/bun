@@ -16,6 +16,7 @@ namespace WebCore {
 template<typename Res>
 static void CookieMap__writeFetchHeadersToUWSResponse(CookieMap* cookie_map, JSC::JSGlobalObject* global_this, Res* res)
 {
+    Bun::NativeLocker locker { *cookie_map };
     auto& vm = global_this->vm();
     auto scope = DECLARE_THROW_SCOPE(vm);
 
@@ -148,6 +149,7 @@ std::optional<String> CookieMap::get(const String& name) const
     });
     if (modifiedCookieIndex != notFound) {
         // a set cookie with an empty value is treated as not existing, because that is what delete() sets
+        Bun::NativeLocker locker { m_modifiedCookies[modifiedCookieIndex].get() };
         if (m_modifiedCookies[modifiedCookieIndex]->value().isEmpty()) {
             return std::nullopt;
         }
@@ -206,6 +208,7 @@ ExceptionOr<void> CookieMap::remove(const CookieStoreDeleteOptions& options)
 
 Ref<CookieMap> CookieMap::clone()
 {
+    Bun::NativeLocker locker { *this };
     auto clone = adoptRef(*new CookieMap());
     clone->m_originalCookies = m_originalCookies;
     clone->m_modifiedCookies = m_modifiedCookies;
@@ -217,6 +220,7 @@ CookieMap::size() const
 {
     size_t size = 0;
     for (const auto& cookie : m_modifiedCookies) {
+        Bun::NativeLocker locker { cookie.get() };
         if (cookie->value().isEmpty()) continue;
         size += 1;
     }
@@ -237,6 +241,7 @@ JSC::JSValue CookieMap::toJSON(JSC::JSGlobalObject* globalObject) const
 
     // Add modified cookies to the object
     for (const auto& cookie : m_modifiedCookies) {
+        Bun::NativeLocker locker { cookie.get() };
         if (!cookie->value().isEmpty()) {
             seenKeys.add(cookie->name());
             object->putDirectMayBeIndex(globalObject, JSC::Identifier::fromString(vm, cookie->name()), JSC::jsString(vm, cookie->value()));
@@ -264,6 +269,7 @@ size_t CookieMap::memoryCost() const
         cost += cookie.value.sizeInBytes();
     }
     for (auto& cookie : m_modifiedCookies) {
+        Bun::NativeLocker locker { cookie.get() };
         cost += cookie->name().sizeInBytes();
         cost += cookie->value().sizeInBytes();
     }
@@ -278,6 +284,7 @@ std::optional<KeyValuePair<String, String>> CookieMap::Iterator::next()
         }
 
         auto result = m_target->m_modifiedCookies[m_index++];
+        Bun::NativeLocker locker { result.get() };
         if (result->value().isEmpty()) {
             continue; // deleted; skip
         }

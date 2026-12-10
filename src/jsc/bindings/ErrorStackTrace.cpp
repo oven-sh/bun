@@ -644,6 +644,7 @@ String functionName(JSC::VM& vm, JSC::JSObject* object)
     // end of a collection, where nothing may be allocated in the heap and no script may run, and a
     // stack must read the same whenever it is formatted, so nothing here or below does either.
     {
+        JSC::SharedCellLocker locker { JSC::threadsEnabled() && !vm.isCollectorBusyOnCurrentThread() ? object : nullptr };
         unsigned attributes;
         PropertyOffset offset = object->structure()->getConcurrently(vm.propertyNames->name.impl(), attributes);
         if (offset != invalidOffset && !(attributes & (PropertyAttribute::Accessor | PropertyAttribute::CustomAccessorOrValue))) {

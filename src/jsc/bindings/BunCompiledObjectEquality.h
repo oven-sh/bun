@@ -40,6 +40,7 @@ inline bool collectOwnEnumerableProperties(JSC::VM& vm, JSC::JSObject* object, O
         };
         return PropertyWalk::forEachOwnPropertyAsCreated(vm, object, visit) == PropertyWalk::Result::Completed;
     }
+    JSC::SharedCellLocker locker { object };
     JSC::Structure* structure = object->structure();
     if (!listsOwnProperties(structure))
         return false;

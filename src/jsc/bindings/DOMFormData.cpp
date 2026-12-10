@@ -61,6 +61,7 @@ ExceptionOr<Ref<DOMFormData>> DOMFormData::create(StringView urlEncodedString)
 
 extern "C" void DOMFormData__forEach(DOMFormData* form, void* context, void (*callback)(void* context, EncodedSlice*, void*, EncodedSlice*, uint8_t))
 {
+    Bun::NativeLocker locker { *form };
     for (auto& item : form->items()) {
         auto name = toEncodedSlice(item.name);
         if (auto value = std::get_if<String>(&item.data)) {

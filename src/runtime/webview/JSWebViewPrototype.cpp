@@ -138,7 +138,7 @@ static JSWebView* unwrapThis(JSGlobalObject* globalObject, ThrowScope& scope, Ca
         return nullptr;
     }
     if (thisObject->m_closed) {
-        Bun::ERR::INVALID_STATE(scope, globalObject, makeString("WebView."_s, method, ": view is closed"_s));
+        Bun::ERR::INVALID_STATE(scope, globalObject, makeString("WebView."_s, method, thisObject->m_crashed ? ": view is closed (its renderer process crashed)"_s : ": view is closed"_s));
         return nullptr;
     }
     return thisObject;

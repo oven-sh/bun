@@ -135,6 +135,10 @@ async function handle(command: { id: number; method: string; params?: any; sessi
     }
     case "Page.captureScreenshot":
       return reply({ data: screenshotBase64 });
+    case "Page.crash":
+      // The renderer that would answer is gone. Real Chrome reports that on
+      // the session, keeps the session attached, and never replies.
+      return event("Inspector.targetCrashed", {});
     case "Input.dispatchMouseEvent":
       mouseEvents.push({ type: params.type, x: params.x, y: params.y });
       return reply({});

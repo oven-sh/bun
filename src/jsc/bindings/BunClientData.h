@@ -239,9 +239,7 @@ public:
 
     ExtendedDOMClientIsoSubspaces& clientSubspaces() { return *m_clientSubspaces.get(); }
 
-    // Constructed eagerly so the concurrent GC marker
-    // (Zig::GlobalObject::visitChildrenImpl) never races the mutator on a
-    // lazy std::optional::emplace(). The ctor only calls
+    // Marked with the common strings. Constructed eagerly: the ctor only calls
     // LazyProperty::initLater ~90 times (stores a tagged function pointer),
     // so there is no startup cost worth deferring.
     WebCore::HTTPHeaderIdentifiers& httpHeaderIdentifiers() { return m_httpHeaderIdentifiers; }

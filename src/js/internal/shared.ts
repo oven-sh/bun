@@ -140,6 +140,9 @@ function once<This, Arguments extends any[], Result>(
 
 const kEmptyObject = ObjectFreeze({ __proto__: null } as any);
 
+/** Set in every descriptor of node:vfs. Those of the system are small numbers. */
+const VFS_FD_MASK = 0x40000000;
+
 const ObjectPrototype = Object.prototype;
 const ObjectHasOwn = Object.hasOwn;
 /** `options[name]` as native code reads it. */
@@ -589,6 +592,7 @@ export default {
   kShapeMode,
   kCustomPromisifyArgsSymbol,
   kEmptyObject,
+  VFS_FD_MASK,
   optionOf,
   kInternalSendOptions,
 

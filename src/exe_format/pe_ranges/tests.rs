@@ -308,7 +308,7 @@ fn remove_and_verify(original: &[u8], cuts: &[AddressRange]) -> Vec<u8> {
     let mut file = PEFile::init(&trimmed).unwrap();
     file.recompute_pe_checksum().unwrap();
     assert!(file.data == trimmed);
-    file.add_bun_section(b"x", false).unwrap();
+    file.add_bun_section(b"x", None).unwrap();
     trimmed
 }
 
@@ -601,7 +601,7 @@ fn payload_moves_data_where_the_file_has_no_room_for_its_header() {
     assert_eq!(headers(&original).sections.len(), slots_in_file);
 
     let mut file = PEFile::init(&original).unwrap();
-    file.add_bun_section(b"payload", false).unwrap();
+    file.add_bun_section(b"payload", None).unwrap();
     let with_payload = file.data;
     let new = headers(&with_payload);
     assert!(check(&with_payload, &new).is_ok());
@@ -627,9 +627,166 @@ fn payload_moves_data_where_the_file_has_no_room_for_its_header() {
     let full = toy_with_sections(94, PAGE);
     let mut file = PEFile::init(&full).unwrap();
     assert_eq!(
-        file.add_bun_section(b"payload", false).err(),
+        file.add_bun_section(b"payload", None).err(),
         Some(pe::Error::InsufficientHeaderSpace)
     );
+}
+
+fn write_program(template: &[u8], payload: &[u8], code: Option<Range<u64>>) -> Vec<u8> {
+    let mut file = PEFile::init(template).unwrap();
+    file.add_bun_section(payload, code).unwrap();
+    file.data
+}
+
+fn create_program(page_count: u32) -> Vec<u8> {
+    (0..page_count * PAGE - 100)
+        .map(|index| (index / 64) as u8)
+        .collect()
+}
+
+fn pages_of_payload(start: u32, end: u32) -> Range<u64> {
+    u64::from(start * PAGE - 8)..u64::from(end * PAGE - 8)
+}
+
+/// The payload as it is at run time, behind its length, and its sections.
+fn read_payload(bytes: &[u8]) -> (Vec<u8>, Vec<SectionHeader>) {
+    let headers = headers(bytes);
+    let mut sections = headers.sections;
+    sections.retain(pe::is_payload_section);
+    let mut contents = Vec::new();
+    let mut end = sections[0].virtual_address;
+    for section in &sections {
+        assert_eq!({ section.virtual_address }, end);
+        end += section.virtual_size;
+        let start = section.pointer_to_raw_data as usize;
+        contents.extend_from_slice(&bytes[start..start + section.virtual_size as usize]);
+    }
+    assert_eq!(
+        { headers.optional.size_of_image },
+        end.next_multiple_of(PAGE)
+    );
+    let length = u64::from_le_bytes(*contents.first_chunk().unwrap()) as usize;
+    assert_eq!(contents.len(), length + 8);
+    (contents[8..].to_vec(), sections)
+}
+
+const READ_AND_EXECUTE: u32 = 0x6000_0000;
+
+/// The pages of the payload that are executable.
+fn find_executable_pages(sections: &[SectionHeader]) -> Vec<Range<u32>> {
+    let start = sections[0].virtual_address;
+    let is_executable = |section: &&SectionHeader| {
+        let access = section.characteristics & IMAGE_SCN_MEM_MASK;
+        access & READ_AND_EXECUTE == READ_AND_EXECUTE
+    };
+    let range = |section: &SectionHeader| {
+        let first = section.virtual_address - start;
+        first / PAGE..(first + section.virtual_size).div_ceil(PAGE)
+    };
+    sections.iter().filter(is_executable).map(range).collect()
+}
+
+#[test]
+fn only_the_pages_that_hold_code_are_executable() {
+    let program = create_program(7);
+    for architecture in ARCHITECTURES {
+        let template = toy_pe(architecture);
+        let written = write_program(&template, &program, Some(pages_of_payload(2, 5)));
+        assert!(check(&written, &headers(&written)).is_ok());
+        let (payload, sections) = read_payload(&written);
+        assert!(payload == program);
+        let described: Vec<([u8; 8], u32)> = sections
+            .iter()
+            .map(|section| (section.name, section.characteristics))
+            .collect();
+        assert_eq!(
+            described,
+            [
+                (*b".bundata", READ_ONLY),
+                (*b".buncode", CODE),
+                (*b".bundata", READ_ONLY),
+            ]
+        );
+        assert_eq!(find_executable_pages(&sections), [2..5]);
+
+        let without_code = write_program(&template, &program, None);
+        let (payload, sections) = read_payload(&without_code);
+        assert!(payload == program);
+        assert_eq!(sections.len(), 1);
+        assert_eq!(sections[0].name, *b".bun\0\0\0\0");
+        assert_eq!({ sections[0].characteristics }, READ_ONLY);
+        assert_eq!(written.len(), without_code.len());
+    }
+}
+
+#[test]
+fn pages_that_hold_code_and_data_are_executable() {
+    let program = create_program(6);
+    let write = |code: Range<u64>| {
+        let (payload, sections) = read_payload(&write_program(&toy(), &program, Some(code)));
+        assert!(payload == program);
+        find_executable_pages(&sections)
+    };
+    let page = u64::from(PAGE);
+    assert_eq!(write(page + 100..3 * page + 100), [1..4]);
+    assert_eq!(write(4 * page - 8..program.len() as u64), [4..6]);
+    assert_eq!(write(100..200), [0..6]);
+}
+
+#[test]
+fn file_without_room_for_sections_has_one_executable_section() {
+    let program = create_program(6);
+    for (section_count, payload_sections) in [(91, 3), (92, 1), (93, 1)] {
+        let template = toy_with_sections(section_count, PAGE);
+        let written = write_program(&template, &program, Some(pages_of_payload(2, 3)));
+        let (payload, sections) = read_payload(&written);
+        assert!(payload == program);
+        assert_eq!(sections.len(), payload_sections);
+        let executable = if payload_sections == 1 { 0..6 } else { 2..3 };
+        assert_eq!(find_executable_pages(&sections), [executable]);
+    }
+}
+
+#[test]
+fn cuts_leave_room_for_the_sections_of_code() {
+    let mut template = toy();
+    let mut editor = ImageEditor::open(&mut template).unwrap();
+    let max_cuts = editor.cut_model().max_cuts();
+    editor.keep_room_for_code();
+    assert_eq!(
+        editor.cut_model().max_cuts(),
+        max_cuts - 2 / SLOTS_FOR_A_CUT
+    );
+}
+
+#[test]
+fn executable_with_code_is_a_template() {
+    let (large, small) = (create_program(9), create_program(4));
+    let template = toy();
+    let write_large =
+        |template: &[u8]| write_program(template, &large, Some(pages_of_payload(3, 8)));
+    let write_small = |template: &[u8], code| write_program(template, &small, code);
+    let first = write_large(&template);
+    let code = Some(pages_of_payload(1, 2));
+    assert!(write_small(&first, code.clone()) == write_small(&template, code));
+    assert!(write_small(&first, None) == write_small(&template, None));
+    assert!(write_large(&write_small(&first, None)) == first);
+
+    // The sections of its payload are replaced.
+    let section_count = headers(&template).sections.len();
+    let mut executable = template;
+    for _ in 0..4 {
+        executable = write_large(&executable);
+        assert_eq!(headers(&executable).sections.len(), section_count + 3);
+        executable = write_small(&executable, None);
+        assert_eq!(headers(&executable).sections.len(), section_count + 1);
+        executable = write_small(&executable, Some(pages_of_payload(1, 2)));
+        assert_eq!(headers(&executable).sections.len(), section_count + 3);
+    }
+
+    // It can be cut too.
+    let trimmed = remove_and_verify(&first, &[cut(0x3000, 0x5000)]);
+    assert!(read_payload(&trimmed).0 == large);
 }
 
 #[test]
@@ -691,7 +848,7 @@ fn executable_whose_table_is_full_is_cut_and_given_a_program_again() {
     let second_pages = |count: u32| (0..count).map(|index| page_cut((5 * index + 2) * PAGE));
     let with_program = |bytes: &[u8]| {
         let mut file = PEFile::init(bytes).unwrap();
-        file.add_bun_section(b"payload", false).unwrap();
+        file.add_bun_section(b"payload", None).unwrap();
         file.data
     };
 
@@ -817,7 +974,7 @@ fn executable_on_a_full_template_is_cut_where_the_whole_file_is_cut() {
     };
     let with_program = |bytes: &[u8]| {
         let mut file = PEFile::init(bytes).unwrap();
-        file.add_bun_section(b"payload", false).unwrap();
+        file.add_bun_section(b"payload", None).unwrap();
         file.data
     };
     let cut_as_chosen = |bytes: &mut Vec<u8>, wanted: &[RemovableBytes]| {
@@ -1042,7 +1199,7 @@ fn entries_go_with_their_functions_and_with_their_records() {
         let mut file = PEFile::init(&trimmed).unwrap();
         file.recompute_pe_checksum().unwrap();
         assert!(file.data == trimmed);
-        file.add_bun_section(b"x", false).unwrap();
+        file.add_bun_section(b"x", None).unwrap();
         assert!(check(&file.data, &headers(&file.data)).is_ok());
     }
 }
@@ -1193,7 +1350,7 @@ fn slot_is_kept_for_the_pages_that_the_table_gives_up() {
         remove_ranges(&mut trimmed, &plan.cuts, &plan.fills).unwrap();
         assert_eq!({ table_section(&trimmed).virtual_size }, 40 * 8);
         let mut file = PEFile::init(&trimmed).unwrap();
-        file.add_bun_section(b"payload", false).unwrap();
+        file.add_bun_section(b"payload", None).unwrap();
         assert!(check(&file.data, &headers(&file.data)).is_ok());
     }
 

@@ -1,3 +1,6 @@
+mod functions;
+mod jsx;
+
 use bun_core::fmt::pow10_exp_1e4_to_1e9;
 use bun_core::identifier::is_identifier;
 use bun_core::printer::write_pre_quoted_string;
@@ -16,6 +19,8 @@ use rustc_hash::FxHashMap;
 use smallvec::{SmallVec, smallvec};
 use std::cell::Cell;
 
+pub(in crate::lower) use self::functions::PrintedFunctions;
+use self::functions::WholeFunctions;
 use super::expression::is_link_in_brackets;
 use super::{FileLowering, FunctionLowering};
 use crate::ir::generated::QuotedSource;
@@ -190,6 +195,8 @@ struct Printer<'f, 'a, 'c, 'p, 's> {
     start: usize,
     start_of_statement: usize,
     start_of_arrow_body: usize,
+    prints_functions: bool,
+    whole: WholeFunctions<'f>,
 }
 
 struct PrintedSource {
@@ -209,6 +216,10 @@ struct OpenOperator {
     start: usize,
     wraps: bool,
     gaps: u32,
+}
+
+fn is_part_of_name(byte: u8) -> bool {
+    byte == b'_' || byte == b'$' || byte >= 0x80 || byte.is_ascii_alphanumeric()
 }
 
 fn is_truthy(constant: Constant, is_empty: impl FnOnce(Atom) -> bool) -> Option<bool> {
@@ -237,6 +248,26 @@ impl<'f, 'a, 'c, 'p, 's> Printer<'f, 'a, 'c, 'p, 's> {
             start,
             start_of_statement: usize::MAX,
             start_of_arrow_body: usize::MAX,
+            prints_functions: false,
+            whole: WholeFunctions::default(),
+        }
+    }
+
+    fn of_functions(file: &'f FileLowering<'a, 'c, 'p, 's>) -> Printer<'f, 'a, 'c, 'p, 's> {
+        Printer {
+            file,
+            text: Vec::new(),
+            places: FxHashMap::default(),
+            places_of_patterns: PlacesOfPatterns::default(),
+            is_assigned_pattern: false,
+            minifies_syntax: false,
+            gaps: 0,
+            end_of_number: usize::MAX,
+            start: 0,
+            start_of_statement: usize::MAX,
+            start_of_arrow_body: usize::MAX,
+            prints_functions: true,
+            whole: WholeFunctions::default(),
         }
     }
 
@@ -262,8 +293,6 @@ impl Printer<'_, '_, '_, '_, '_> {
 
     #[optimize(speed)]
     fn space_before_name(&mut self) {
-        let is_part_of_name =
-            |last: u8| last == b'_' || last == b'$' || last >= 0x80 || last.is_ascii_alphanumeric();
         if self.text[self.start..]
             .last()
             .is_some_and(|&last| is_part_of_name(last))
@@ -284,10 +313,42 @@ impl Printer<'_, '_, '_, '_, '_> {
         }
     }
 
+    /// The text of a function is minified: a space stands only between two names.
+    fn print(&mut self, text: &[u8]) {
+        if !self.prints_functions {
+            return self.text.extend_from_slice(text);
+        }
+        for word in text.split(u8::is_ascii_whitespace) {
+            if word.first().is_some_and(|&first| is_part_of_name(first)) {
+                self.space_before_name();
+            }
+            self.text.extend_from_slice(word);
+        }
+    }
+
+    fn space_before_operator(&mut self, op: BinOp) {
+        match op {
+            BinOp::In | BinOp::Instanceof if self.text.last() == Some(&b'/') => {
+                self.text.push(b' ');
+            }
+            BinOp::In | BinOp::Instanceof => self.space_before_name(),
+            // `-->` can end a comment.
+            BinOp::Gt if self.text.ends_with(b"--") => self.text.push(b' '),
+            _ => {}
+        }
+    }
+
+    fn word_before_operand(&mut self, word: &[u8]) {
+        self.word(word);
+        self.print(b" ");
+    }
+
     fn operator(&mut self, operator: &[u8]) {
-        if matches!(operator[0], b'+' | b'-')
-            && self.text[self.start..].last() == Some(&operator[0])
-        {
+        let is_joined = matches!(operator[0], b'+' | b'-')
+            && self.text[self.start..].last() == Some(&operator[0]);
+        // `<!--` starts a comment.
+        let starts_comment = operator == b"--" && self.text.ends_with(b"<!");
+        if is_joined || starts_comment {
             self.text.push(b' ');
         }
         self.few_characters(operator);
@@ -374,7 +435,7 @@ impl Printer<'_, '_, '_, '_, '_> {
     fn list(&mut self, list: impl Iterator<Item = ExprId>) {
         for (index, item) in list.enumerate() {
             if index > 0 {
-                self.few_characters(b", ");
+                self.print(b", ");
             }
             self.expression(item, Level::Comma, Around::default());
         }
@@ -393,6 +454,9 @@ impl Printer<'_, '_, '_, '_, '_> {
     }
 
     fn pattern(&mut self, pattern: PatId) {
+        if self.prints_functions {
+            return self.pattern_of_function(pattern);
+        }
         let hir = self.file.hir;
         let written = hir[pattern];
         let (start, gaps) = (self.text.len(), self.gaps);
@@ -472,7 +536,7 @@ impl Printer<'_, '_, '_, '_, '_> {
 
     fn default_of_pattern(&mut self, default: ExprId) {
         if default.is_some() {
-            self.text.extend_from_slice(b" = ");
+            self.print(b" = ");
             self.expression(default, Level::Comma, Around::default());
         }
     }
@@ -484,7 +548,7 @@ impl Printer<'_, '_, '_, '_, '_> {
         for (index, parameter) in written.params.iter().enumerate() {
             let parameter = hir[parameter];
             if index > 0 {
-                self.text.extend_from_slice(b", ");
+                self.print(b", ");
             }
             if parameter.flags.contains(Flags::REST) {
                 self.text.extend_from_slice(b"...");
@@ -634,18 +698,24 @@ impl Printer<'_, '_, '_, '_, '_> {
                             && self.constant_of(value).is_none()
                     }
                 };
+                if self.prints_functions
+                    && property.kind == PropKind::Shorthand
+                    && matches!(hir[value].kind, ExprKind::Assign { .. })
+                {
+                    return self.expression(value, Level::Comma, Around::default());
+                }
                 let is_name = self.key(text, property.name_kind);
                 let sets_prototype = key == known::__proto__ && property.kind == PropKind::Init;
                 if is_name && is_named_like_key && !sets_prototype {
                     return;
                 }
-                self.text.extend_from_slice(b": ");
+                self.print(b": ");
                 self.expression(property.value, Level::Comma, Around::default());
             }
             (PropKind::Init, PropKey::Computed(key)) => {
                 self.text.push(b'[');
                 self.expression(key, Level::Comma, Around::default());
-                self.text.extend_from_slice(b"]: ");
+                self.print(b"]: ");
                 self.expression(property.value, Level::Comma, Around::default());
             }
             _ => self.gaps += 1,
@@ -673,45 +743,68 @@ impl Printer<'_, '_, '_, '_, '_> {
         (start, wraps)
     }
 
+    /// Finds the constant on the left of `&&`, `||` or `??`, and whether the operand on the right is all that is printed.
+    fn find_left_constant(&self, op: BinOp, left: ExprId) -> Option<(Constant, bool)> {
+        if !matches!(op, BinOp::And | BinOp::Or | BinOp::Nullish) {
+            return None;
+        }
+        let constant = self.constant_of(self.file.skip_type_syntax(left))?;
+        let is_empty = |text: Atom| self.file.queries.atom_bytes(text).is_empty();
+        let prints_right = match op {
+            BinOp::And => is_truthy(constant, is_empty)?,
+            BinOp::Or => !is_truthy(constant, is_empty)?,
+            _ => matches!(constant, Constant::Undefined | Constant::Null),
+        };
+        Some((constant, prints_right))
+    }
+
     fn operators(&mut self, mut expression: ExprId, mut level: Level, mut around: Around) {
         let hir = self.file.hir;
         let mut open: SmallVec<[OpenOperator; 2]> = SmallVec::new();
         loop {
             expression = self.file.skip_type_syntax(expression);
-            let ExprKind::Binary { op, left, right } = hir[expression].kind else {
+            let ExprKind::Binary {
+                op,
+                mut left,
+                mut right,
+            } = hir[expression].kind
+            else {
                 self.expression(expression, level, around);
                 break;
             };
+            let is_constant =
+                |operand| (self.constant_of(self.file.skip_type_syntax(operand))).is_some();
+            if self.prints_functions
+                && matches!(
+                    op,
+                    BinOp::EqEq | BinOp::NotEq | BinOp::EqEqEq | BinOp::NotEqEq
+                )
+                && is_constant(left)
+                && !is_constant(right)
+            {
+                core::mem::swap(&mut left, &mut right);
+            }
             if hir.copied_factory_of(expression).is_some() {
                 expression = right;
                 continue;
             }
             if let Some(constant) = self.constant_of(expression) {
+                self.skip_replaced_texts_of(expression);
                 self.constant(constant, level);
                 break;
             }
-            let known = match op {
-                BinOp::And | BinOp::Or | BinOp::Nullish => {
-                    self.constant_of(self.file.skip_type_syntax(left))
-                }
-                _ => None,
-            };
-            let is_empty = |text: Atom| self.file.queries.atom_bytes(text).is_empty();
-            let keeps_right = known.and_then(|known| match op {
-                BinOp::And => is_truthy(known, is_empty),
-                BinOp::Or => is_truthy(known, is_empty).map(|is_truthy| !is_truthy),
-                _ => Some(matches!(known, Constant::Undefined | Constant::Null)),
-            });
-            match (known, keeps_right) {
-                (_, Some(true)) => {
+            match self.find_left_constant(op, left) {
+                Some((_, true)) => {
+                    self.skip_replaced_texts_beside(right, expression);
                     expression = right;
                     continue;
                 }
-                (Some(known), Some(false)) => {
-                    self.constant(known, level);
+                Some((constant, false)) => {
+                    self.skip_replaced_texts_of(expression);
+                    self.constant(constant, level);
                     break;
                 }
-                _ => {}
+                None => {}
             }
             let names_callee = || {
                 matches!(
@@ -777,7 +870,10 @@ impl Printer<'_, '_, '_, '_, '_> {
                             ..
                         }
                 );
-                if is_prefixed || self.constant_of(base).is_some() {
+                if is_prefixed
+                    || self.constant_of(base).is_some()
+                    || self.whole.enum_member_values.contains_key(&base)
+                {
                     left_level = Level::Call;
                 }
             }
@@ -800,22 +896,32 @@ impl Printer<'_, '_, '_, '_, '_> {
             {
                 let shown = self.file.name_shown_at(left, name);
                 append_printed_name(&shown, &mut self.text);
+                self.find_replaced_text(hir[left].pos, hir[left].end);
                 break;
             }
             (expression, level, around) = (left, left_level, beside);
         }
         while let Some(operator) = open.pop() {
             if operator.op != BinOp::Comma {
-                self.text.push(b' ');
+                self.print(b" ");
+            }
+            if self.prints_functions {
+                self.space_before_operator(operator.op);
             }
             self.few_characters(level_and_text_of(operator.op).1);
-            self.text.push(b' ');
-            self.expression(operator.right, operator.right_level, operator.beside);
+            self.print(b" ");
+            match operator.op == BinOp::NotEq && self.is_undefined(operator.right) {
+                true if self.prints_functions => self.word(b"null"),
+                _ => self.expression(operator.right, operator.right_level, operator.beside),
+            }
             let end = self.text.len();
             if operator.wraps {
                 self.text.push(b')');
             }
-            if matches!(operator.op, BinOp::In | BinOp::Instanceof) && self.gaps == operator.gaps {
+            if matches!(operator.op, BinOp::In | BinOp::Instanceof)
+                && self.gaps == operator.gaps
+                && !self.prints_functions
+            {
                 self.places
                     .insert(operator.expression, (operator.start as u32, end as u32));
             }
@@ -841,9 +947,9 @@ impl Printer<'_, '_, '_, '_, '_> {
                     .extend_from_slice(if op == UnOp::PostInc { b"++" } else { b"--" });
                 return (start, wraps);
             }
-            UnOp::Typeof => self.word(b"typeof "),
-            UnOp::Void => self.word(b"void "),
-            UnOp::Delete => self.word(b"delete "),
+            UnOp::Typeof => self.word_before_operand(b"typeof"),
+            UnOp::Void => self.word_before_operand(b"void"),
+            UnOp::Delete => self.word_before_operand(b"delete"),
             UnOp::Plus => self.operator(b"+"),
             UnOp::Minus => self.operator(b"-"),
             UnOp::BitNot => self.operator(b"~"),
@@ -859,10 +965,14 @@ impl Printer<'_, '_, '_, '_, '_> {
     fn expression(&mut self, expression: ExprId, level: Level, mut around: Around) {
         let hir = self.file.hir;
         let expression = self.file.skip_to_written_expression(expression);
+        if self.prints_functions && self.expression_of_function(expression, level) {
+            return;
+        }
         let imported_name = self.file.written_name_of_hoisted_import(expression);
         if imported_name.is_none()
             && let Some(constant) = self.constant_of(expression)
         {
+            self.skip_replaced_texts_of(expression);
             return self.constant(constant, level);
         }
         let gaps = self.gaps;
@@ -883,8 +993,13 @@ impl Printer<'_, '_, '_, '_, '_> {
                 } else {
                     self.space_before_name();
                     let start = whole(self);
-                    self.file
-                        .append_written_identifier(expression, written, &mut self.text);
+                    match self.prints_functions {
+                        true => append_printed_name(written, &mut self.text),
+                        false => {
+                            let file = &self.file;
+                            file.append_written_identifier(expression, written, &mut self.text);
+                        }
+                    }
                     start
                 }
             }
@@ -905,7 +1020,12 @@ impl Printer<'_, '_, '_, '_, '_> {
                 whole(self)
             }
             ExprKind::Regex { .. } => {
-                self.space_before_name();
+                if !self.prints_functions {
+                    self.space_before_name();
+                }
+                if self.text.last() == Some(&b'/') {
+                    self.text.push(b' ');
+                }
                 let start = whole(self);
                 let characters = CodepointIterator::init(
                     &hir.text[hir[expression].pos as usize..hir[expression].end as usize],
@@ -953,6 +1073,10 @@ impl Printer<'_, '_, '_, '_, '_> {
                     }
                 });
                 self.member_name(name, chain == Chain::Start, quote);
+                if self.prints_functions {
+                    let name = hir.name_pos(expression);
+                    self.find_replaced_text(name, hir[expression].end);
+                }
                 (start, wraps)
             }
             ExprKind::Index { obj, index, chain } => {
@@ -1000,10 +1124,11 @@ impl Printer<'_, '_, '_, '_, '_> {
                     .start_of_new
                     .filter(|_| !wraps)
                     .unwrap_or(self.text.len());
-                self.text.extend_from_slice(b"new ");
+                self.word_before_operand(b"new");
                 let callee = Around {
                     forbids_call: true,
                     start_of_new: Some(start),
+                    has_parent_outside_chain: self.prints_functions,
                     ..Around::default()
                 };
                 self.expression(site.callee, Level::New, callee);
@@ -1017,7 +1142,10 @@ impl Printer<'_, '_, '_, '_, '_> {
             ExprKind::Unary { op, operand } => self.unary(op, operand, level),
             ExprKind::Binary { .. } => return self.operators(expression, level, around),
             ExprKind::Assign { op, target, value } => {
-                let wraps = level >= Level::Assign;
+                let target = self.file.skip_type_syntax(target);
+                let begins_with_brace = self.brace_would_open_block()
+                    && matches!(hir[target].kind, ExprKind::Object(_));
+                let wraps = level >= Level::Assign || begins_with_brace;
                 if wraps {
                     self.text.push(b'(');
                 }
@@ -1027,11 +1155,11 @@ impl Printer<'_, '_, '_, '_, '_> {
                     ..Around::default()
                 };
                 self.expression(target, Level::Assign, beside);
-                self.text.push(b' ');
+                self.print(b" ");
                 if let Some(op) = op {
                     self.text.extend_from_slice(level_and_text_of(op).1);
                 }
-                self.few_characters(b"= ");
+                self.print(b"= ");
                 self.expression(value, Level::Assign.below(), beside);
                 (start, wraps)
             }
@@ -1043,11 +1171,9 @@ impl Printer<'_, '_, '_, '_, '_> {
                     }) =>
             {
                 let branches = hir.branches(branches);
-                return self.expression(
-                    if is_truthy { branches.yes } else { branches.no },
-                    level,
-                    around,
-                );
+                let kept = if is_truthy { branches.yes } else { branches.no };
+                self.skip_replaced_texts_beside(kept, expression);
+                return self.expression(kept, level, around);
             }
             ExprKind::Cond { test, branches } => {
                 let branches = hir.branches(branches);
@@ -1061,10 +1187,14 @@ impl Printer<'_, '_, '_, '_, '_> {
                     forbids_in: around.forbids_in && !wraps,
                     ..around
                 };
+                let test = match self.prints_functions {
+                    true => self.simplify_test(test),
+                    false => test,
+                };
                 self.expression(test, Level::Conditional, beside);
-                self.text.extend_from_slice(b" ? ");
+                self.print(b" ? ");
                 self.expression(branches.yes, Level::Yield, Around::default());
-                self.text.extend_from_slice(b" : ");
+                self.print(b" : ");
                 let last = Around {
                     forbids_in: true,
                     ..beside
@@ -1079,7 +1209,7 @@ impl Printer<'_, '_, '_, '_, '_> {
                 }
                 self.space_before_name();
                 let start = self.text.len();
-                self.text.extend_from_slice(b"await ");
+                self.word_before_operand(b"await");
                 self.expression(operand, Level::Prefix.below(), Around::default());
                 (start, wraps)
             }
@@ -1113,6 +1243,7 @@ impl Printer<'_, '_, '_, '_, '_> {
                 let start = around.start_of_new.unwrap_or(self.text.len());
                 let tag = Around {
                     start_of_new: around.start_of_new,
+                    has_parent_outside_chain: self.prints_functions,
                     ..Around::default()
                 };
                 self.expression(hir[site].callee, Level::Postfix, tag);
@@ -1145,7 +1276,7 @@ impl Printer<'_, '_, '_, '_, '_> {
                 self.text
                     .extend_from_slice(if star { b"yield*" } else { b"yield" });
                 if let Some(value) = value.some() {
-                    self.text.push(b' ');
+                    self.print(b" ");
                     self.expression(value, Level::Yield, Around::default());
                 }
                 (start, wraps)
@@ -1231,7 +1362,7 @@ impl Printer<'_, '_, '_, '_, '_> {
                     ..
                 }
         );
-        if is_quoted && self.gaps == gaps {
+        if is_quoted && self.gaps == gaps && !self.prints_functions {
             self.places.insert(expression, (start as u32, end as u32));
         }
         let may_be_pattern = self.is_assigned_pattern && !wraps;

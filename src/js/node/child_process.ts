@@ -623,6 +623,16 @@ function bunToBindingStdio(item, index: number): { type: string; fd?: number; in
   return { __proto__: null, type: item ?? "ignore" } as any;
 }
 
+function asksForPermissions(flags: readonly string[]) {
+  for (let i = 0; i < flags.length; i++) if (`${flags[i]}`.startsWith("--permission")) return true;
+  return false;
+}
+
+const moduleToForkInExecutable: (path: string) => string | undefined = $bindgen(
+  "node_util_binding.bind.ts",
+  "moduleToForkInExecutable",
+);
+
 /**
  * Spawns a file as a shell synchronously.
  * @param {string} file
@@ -774,7 +784,22 @@ function fork(modulePath, args: string[] | Record<string, unknown> | null = [], 
     }
   }
 
-  args = [...execArgv, modulePath, ...(args as string[])];
+  const env = options.env || process.env;
+  // With BUN_BE_BUN=1 an executable is `bun`, which takes the path of a file.
+  const ownModule =
+    typeof modulePath === "string" && options.execPath === process.execPath && !env.BUN_BE_BUN
+      ? moduleToForkInExecutable(modulePath)
+      : undefined;
+  if (ownModule) {
+    // An executable reads no options from its command line, so the child would run without the restrictions.
+    if (asksForPermissions(execArgv) && !asksForPermissions(process.execArgv)) {
+      throw $ERR_INVALID_ARG_VALUE("options.execArgv", execArgv, "cannot restrict a module of this executable");
+    }
+    args = ["--bun-fork=" + ownModule, ...(args as string[])];
+  } else {
+    if (ownModule === "") options.env = { ...env, BUN_BE_BUN: "1" };
+    args = [...execArgv, modulePath, ...(args as string[])];
+  }
 
   if (typeof options.stdio === "string") {
     options.stdio = stdioStringToArray(options.stdio, "ipc");

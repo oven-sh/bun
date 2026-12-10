@@ -523,6 +523,11 @@ fn is_source_path_in_executable(path: &[u8]) -> bool {
     })
 }
 
+/// The executable holds `path`, which is absolute, as a file or a folder.
+pub(crate) fn is_held_by_executable(path: &[u8]) -> bool {
+    is_in_executable(path) || is_source_path_in_executable(path)
+}
+
 /// What the executable holds lies on the file system that holds the executable.
 fn path_for_statfs<'a>(args: &'a args::StatFS<'_>, buf: &'a mut Path) -> &'a ZStr {
     let path = &args.path;

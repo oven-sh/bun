@@ -65,14 +65,14 @@ function trackUnmanagedFds() {
 
 function trackUnmanagedFdsOf(fs: $BunModules["node:fs"]) {
   const { open, openSync, close, closeSync } = fs;
-  const kVirtual = 0x40000000;
+  const { VFS_FD_MASK } = require("internal/shared");
   function add(fd: number) {
-    if (fd & kVirtual) return;
+    if (fd & VFS_FD_MASK) return;
     if (!binding.addUnmanagedFd(fd)) process.emitWarning(`File descriptor ${fd} opened in unmanaged mode twice`);
   }
   function remove(fd: number) {
     validateInt32(fd, "fd", 0);
-    if (fd & kVirtual) return;
+    if (fd & VFS_FD_MASK) return;
     if (!binding.removeUnmanagedFd(fd)) {
       process.emitWarning(`File descriptor ${fd} closed but not opened in unmanaged mode`);
     }

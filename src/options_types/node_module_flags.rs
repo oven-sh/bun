@@ -27,11 +27,6 @@ impl RequireModule {
     }
 }
 
-/// Whether `"module-sync"` is a condition of `"exports"`. Never in a bundle, whose `require()` knows no `"module.exports"` export.
-pub fn matches_module_sync() -> bool {
-    RequireModule::LikeNode.is_set() || (pretends_to_be_node() && !RequireModule::Disabled.is_set())
-}
-
 /// `--trace-require-module`: 1 is `all`, 2 is `no-node-modules`.
 #[unsafe(no_mangle)]
 pub static Bun__Node__TraceRequireModule: AtomicU8 = AtomicU8::new(0);

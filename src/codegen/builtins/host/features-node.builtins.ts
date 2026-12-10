@@ -286,6 +286,7 @@ export default b.declarations(
       "internalErrorEntries",
       "internalErrorName",
       "mimeTypeOfDataURL",
+      "moduleToForkInExecutable",
       "normalizeEncoding",
       "parseEnv",
       "sizeOfBlobToShow",

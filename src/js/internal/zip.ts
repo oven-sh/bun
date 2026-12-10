@@ -12,6 +12,7 @@ const { TypedArrayPrototypeGetBuffer, TypedArrayPrototypeGetByteOffset } = requi
 const { kMaxLength } = require("node:buffer");
 const { Readable } = require("node:stream");
 const binding = require("internal/fs/binding");
+const { VFS_FD_MASK } = require("internal/shared");
 
 const readIndex = $bindgen("node_zip_binding.bind.ts", "readIndex");
 const openIndex = $bindgen("node_zip_binding.bind.ts", "openIndex") as (fd: number) => Promise<$Bindgen.ZipIndex>;
@@ -159,7 +160,7 @@ function closeWhenCollected(owner: object, fd: number) {
 
 /** One of node:vfs, which native code cannot read. */
 function isVirtual(fd: number) {
-  return (fd & 0x40000000) !== 0;
+  return (fd & VFS_FD_MASK) !== 0;
 }
 
 function descriptorOf(handle: Handle) {

@@ -41,6 +41,7 @@
 #include "JSEventListener.h"
 #include "JSEventListenerOptions.h"
 #include "ScriptExecutionContext.h"
+#include <JavaScriptCore/ErrorInstanceInlines.h>
 #include <JavaScriptCore/JSCInlines.h>
 #include <variant>
 #include "BunProcess.h"

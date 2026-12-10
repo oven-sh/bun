@@ -3601,8 +3601,8 @@ export interface ClassOptions extends ClassTableColumns {
   protoCaller?: string;
   /** Defaults to `"owner"`. */
   threads?: Threads;
-  /** With `threads: "locked"`: the struct's `fn(&self) -> bool` that says when an instance is for its owner only. */
-  ownedWhile?: string;
+  /** With `threads: "locked"`: a `Cell<bool>` of the struct. While it is false, an instance is for its owner only. */
+  sharedWhile?: string;
   /** Traits to bring into scope, for members that are trait methods. */
   rustTraits?: readonly string[];
   /** The `Deref` target of the struct, whose methods implement the members. */
@@ -3990,7 +3990,7 @@ export class ClassType extends NamedType {
   readonly forBind: boolean;
   readonly protoCaller: string | undefined;
   readonly threads: Threads;
-  readonly ownedWhile: string | undefined;
+  readonly sharedWhile: string | undefined;
   readonly illegalConstructor: boolean;
   /** The native functions of the prototype. The signatures of each are `Method`s. */
   readonly functions: readonly FunctionDefinition[];
@@ -4038,7 +4038,7 @@ export class ClassType extends NamedType {
       "forBind",
       "protoCaller",
       "threads",
-      "ownedWhile",
+      "sharedWhile",
       "rustTraits",
       "rustTarget",
       "prototypeBase",
@@ -4064,8 +4064,8 @@ export class ClassType extends NamedType {
     this.hasOwnStruct = options.rustPath !== undefined;
     assert(!this.base || options.threads === undefined, "threads: a class with extends has what its base has");
     this.threads = this.base?.threads ?? checkedThreads(options.threads) ?? "owner";
-    this.ownedWhile = options.ownedWhile === undefined ? undefined : memberRustName(options.ownedWhile);
-    assert(this.ownedWhile === undefined || options.threads === "locked", 'ownedWhile is for threads: "locked"');
+    this.sharedWhile = options.sharedWhile === undefined ? undefined : memberRustName(options.sharedWhile);
+    assert(this.sharedWhile === undefined || options.threads === "locked", 'sharedWhile is for threads: "locked"');
     if (this.base) {
       assert(!this.base.final, "extends: the base has final: false");
       assert(!this.base.refCounted && !this.base.forBind, "extends: the base is not refCounted or forBind");

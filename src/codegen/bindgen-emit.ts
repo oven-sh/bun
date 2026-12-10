@@ -1210,7 +1210,7 @@ ${keepWithInstances}${refCounted ? `    static_assert(OBJECT_OFFSETOF(${cpp}, m_
 }
 `;
   if (!type.hasOwnStruct) return create;
-  return `${create}${type.ownedWhile === undefined ? "" : `\nextern "C" bool ${symbolName(type, "isOwned")}(void*);\n`}${
+  return `${create}${type.sharedWhile === undefined ? "" : `\nextern "C" bool* ${symbolName(type, "isShared")}(void*);\n`}${
     type.structForCppSubclass
       ? `
 extern "C" void ${symbolName(type, "initializePayload")}(JSC::JSGlobalObject*, void* payload);
@@ -1308,11 +1308,12 @@ function cppEnterReceiver(
   if (threads === "any") return "";
   const unless = (condition: string) => `    if (${condition}) [[unlikely]]\n        ${refuse}\n`;
   const lock = type.threads === "locked" || threads === "locked" ? "    JSC::CellLocker threadLocker { thisObject };\n" : "";
-  if (threads === "owner") return unless("!Bun::Bindgen::useOnThisThread(thisObject)") + lock;
+  const isShared = `*${symbolName(type, "isShared")}(thisObject->${type.refCounted ? "wrapped" : "payload"}())`;
+  const claim = type.sharedWhile === undefined ? "" : `    if (JSC::threadsEnabled()) [[unlikely]]\n        ${isShared} = false;\n`;
+  if (threads === "owner") return unless("!Bun::Bindgen::useOnThisThread(thisObject)") + lock + claim;
   assert(type.threads !== "owner", `${type.name}: its owner takes no lock, so no member is "locked"`);
-  if (type.ownedWhile === undefined) return lock;
-  const isOwned = `${symbolName(type, "isOwned")}(thisObject->${type.refCounted ? "wrapped" : "payload"}())`;
-  return lock + unless(`Bun::Bindgen::belongsToAnotherThread(thisObject) && ${isOwned}`);
+  if (type.sharedWhile === undefined) return lock;
+  return lock + unless(`Bun::Bindgen::belongsToAnotherThread(thisObject) && !${isShared}`);
 }
 
 function cppMethod(type: ClassType, declared: FunctionDefinition): string {
@@ -2700,21 +2701,22 @@ unsafe impl bindgen::JsStructureOnDemand for ${rustPath} {
 }
 
 function rustForThreads(type: ClassType): string {
-  const { rustPath, threads, ownedWhile } = type;
+  const { rustPath, threads, sharedWhile } = type;
   if (threads === "owner" || !type.hasOwnStruct) return "";
-  if (ownedWhile === undefined)
+  if (sharedWhile === undefined)
     return `const _: () = bindgen::threads::assert_usable_${threads === "any" ? "by_any_thread" : "under_a_lock"}::<${rustPath}>();\n`;
   return `#[unsafe(no_mangle)]
-pub extern "C" fn ${symbolName(type, "isOwned")}(this: &${rustPath}) -> bool {
-    <${type.rustTarget}>::${ownedWhile}(this)
+pub extern "C" fn ${symbolName(type, "isShared")}(this: &${rustPath}) -> &core::cell::Cell<bool> {
+    &this.${sharedWhile}
 }
 `;
 }
 
-/** What `from_js` does to an `Option<WrapperGuard>`. Its callers keep refs, so with `ownedWhile` it is for the owner only. */
+/** What `from_js` does to an `Option<WrapperGuard>`. Its callers keep refs, so it ends `sharedWhile`. */
 const rustEnterGuard = (type: ClassType) =>
-  (type.threads === "owner" || type.ownedWhile !== undefined ? ".filter(|_| !value.belongs_to_another_thread())" : "") +
-  (type.threads === "locked" ? ".map(bun_jsc::WrapperGuard::locked)" : "");
+  (type.threads === "owner" || type.sharedWhile !== undefined ? ".filter(|_| !value.belongs_to_another_thread())" : "") +
+  (type.threads === "locked" ? ".map(bun_jsc::WrapperGuard::locked)" : "") +
+  (type.sharedWhile === undefined ? "" : `.inspect(|it| it.${type.sharedWhile}.set(false))`);
 
 const rustDeclareCreateCell = (type: ClassType) => `
 unsafe extern "C" {
@@ -2897,19 +2899,21 @@ ${
       ? `    #[inline]
     pub fn from_js(value: &JSValue) -> Option<bun_jsc::WrapperGuard<'_, ${rustPath}>> {
         // SAFETY: the object ${type.refCounted ? "holds a ref on the struct" : "owns the struct"}, and no member takes \`&mut self\`.
-        unsafe { bun_jsc::WrapperGuard::new(value, ${fromJS}(*value).cast()) }${rustEnterGuard(type)}
+        unsafe { bun_jsc::WrapperGuard::new(value, ${fromJS}(*value).cast::<${rustPath}>()) }${rustEnterGuard(type)}
     }${
-      type.ownedWhile === undefined
+      type.sharedWhile === undefined
         ? ""
         : `
-    /// Whichever thread it belongs to, and whether or not it is owned.
+    /// Also another thread's, while that is shared. It stays so.
     ///
     /// # Safety
-    /// The caller asks \`${type.ownedWhile}\` before it uses the struct, and takes no ref.
+    /// The caller does only what a "locked" member does, and takes no ref.
     #[inline]
     pub unsafe fn from_js_of_any_thread(value: &JSValue) -> Option<bun_jsc::WrapperGuard<'_, ${rustPath}>> {
         // SAFETY: as above.
-        unsafe { bun_jsc::WrapperGuard::new(value, ${fromJS}(*value).cast()) }.map(bun_jsc::WrapperGuard::locked)
+        unsafe { bun_jsc::WrapperGuard::new(value, ${fromJS}(*value).cast::<${rustPath}>()) }
+            .map(bun_jsc::WrapperGuard::locked)
+            .filter(|it| !value.belongs_to_another_thread() || it.${type.sharedWhile}.get())
     }`
     }
     /// Whichever thread it belongs to.
@@ -2924,7 +2928,7 @@ ${
             return None;
         }
         // SAFETY: \`value\` is a cell. The rest is as in \`from_js\`.
-        unsafe { bun_jsc::WrapperGuard::new(value, ${fromJS}Direct(*value).cast()) }${rustEnterGuard(type)}
+        unsafe { bun_jsc::WrapperGuard::new(value, ${fromJS}Direct(*value).cast::<${rustPath}>()) }${rustEnterGuard(type)}
     }
 `
       : ""

@@ -1,6 +1,7 @@
 #include "root.h"
 #include "OwningThread.h"
 
+#include "BunClientData.h"
 #include "GeneratedEventTarget.h"
 #include "GeneratedPerformance.h"
 #include <JavaScriptCore/DeferGCInlines.h>
@@ -26,8 +27,8 @@ JSC::JSCell* forThisThreadSlow(JSC::JSCell* cell)
     if (&cell->owningVM() == &vm) [[likely]]
         return cell;
 
-    bool isSignal = cell->inherits<Generated::JSAbortSignal>();
-    if (!isSignal && !cell->inherits<Generated::JSPerformance>())
+    auto* signal = dynamicDowncast<Generated::JSAbortSignal>(cell);
+    if (!signal && !cell->inherits<Generated::JSPerformance>())
         return nullptr;
 
     // To its callers this is a cast.
@@ -36,7 +37,7 @@ JSC::JSCell* forThisThreadSlow(JSC::JSCell* cell)
     JSC::JSWeakMap* standIns = standInsOfThisThread(realm);
     JSC::JSValue standIn = standIns->get(cell);
     if (standIn.isUndefined()) {
-        standIn = isSignal ? Generated::JSAbortSignal::createStandIn(realm, cell) : Generated::JSPerformance::createForRealm(realm);
+        standIn = signal ? signal->createStandIn(realm) : Generated::JSPerformance::createForRealm(realm);
         standIns->set(vm, cell, standIn);
     }
     return standIn.asCell();
@@ -52,6 +53,11 @@ JSC::EncodedJSValue throwBelongsToAnotherThread(JSC::JSGlobalObject* globalObjec
 extern "C" JSC::JSCell* Bun__Bindgen__forThisThread(JSC::JSCell* cell)
 {
     return forThisThreadSlow(cell);
+}
+
+extern "C" const BunVmHandleRef* Bun__Bindgen__retainOwningThread(JSC::JSCell* cell)
+{
+    return RefPtr { WebCore::clientData(cell->owningVM())->vmHandle }.leakRef();
 }
 
 extern "C" unsigned Bun__Bindgen__suspendLocks()

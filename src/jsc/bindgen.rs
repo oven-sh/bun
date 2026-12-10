@@ -30,8 +30,9 @@ pub mod extern_types;
 pub mod native;
 #[path = "bindgen/reg_exp.rs"]
 mod reg_exp;
-pub mod threads;
 pub use reg_exp::{Captures, JsRegExp, RegExpObject};
+#[path = "bindgen/threads.rs"]
+pub mod threads;
 
 /// Makes `'a` invariant, so two calls' lifetimes never unify.
 type InvariantLifetime<'a> = PhantomData<fn(&'a ()) -> &'a ()>;
@@ -1687,6 +1688,15 @@ fn rooted_value(root: &Strong) -> JSValue {
 }
 
 impl<T: JsPayload> StrongWrapper<T> {
+    pub fn in_heap<'a>(wrapper: JsWrapper<'a, T>, heap: &JsHeap<'a>) -> Self {
+        Self::new(wrapper, heap.global_object())
+    }
+
+    pub fn get<'a>(&self, _: &JsHeap<'a>) -> JsWrapper<'a, T> {
+        let cell = NonNull::new(self.to_js().encoded() as *mut c_void).expect("it is a wrapper");
+        JsWrapper(cell, PhantomData, PhantomData)
+    }
+
     pub fn new(wrapper: JsWrapper<'_, T>, global: &JSGlobalObject) -> Self {
         const { assert!(T::SHARED_THIS) };
         Self(Strong::create(wrapper.to_js(), global), PhantomData)

@@ -1,9 +1,14 @@
 //! "Threads" in `docs/project/bindgen.mdx`.
 
-use crate::{JSValue, js_threads};
+use core::ffi::c_void;
+
+
+use super::{Error, JsHeap, JsInstance, JsLocal, JsWrapper};
+use crate::{JSValue,  VmHandle, WrapperGuard, js_threads};
 
 unsafe extern "C" {
     fn Bun__Bindgen__forThisThread(cell: JSValue) -> JSValue;
+    fn Bun__Bindgen__retainOwningThread(cell: JSValue) -> *const c_void;
     safe fn Bun__Bindgen__suspendLocks() -> u32;
     fn Bun__Bindgen__resumeLocks(token: u32);
 }
@@ -25,6 +30,27 @@ impl JSValue {
         // SAFETY: only a cell belongs to a thread.
         let stand_in = unsafe { Bun__Bindgen__forThisThread(self) };
         if stand_in.is_empty() { self } else { stand_in }
+    }
+
+    #[inline]
+    pub fn payload_or_stand_in<T: JsInstance>(&self) -> Option<WrapperGuard<'_, T>> {
+        let usable: JsLocal<'_> = JsLocal::from_raw(self.or_stand_in());
+        usable.as_wrapper().map(JsWrapper::payload_guard)
+    }
+}
+
+impl<T> JsWrapper<'_, T> {
+    pub fn owning_thread(self) -> VmHandle {
+        // SAFETY: a wrapper is a cell, and C++ has counted the reference.
+        unsafe { VmHandle::from_ref(Bun__Bindgen__retainOwningThread(self.to_js()).cast()) }
+    }
+}
+
+impl<'a> JsHeap<'a> {
+    #[cold]
+    pub fn concurrent_access_error(&self, message: &str) -> Error<'a> {
+        let error = js_threads::create_concurrent_access_error(self.global_object(), message);
+        Error::from_value(JsLocal::new(self, error))
     }
 }
 

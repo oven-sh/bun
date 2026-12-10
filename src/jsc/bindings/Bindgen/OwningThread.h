@@ -37,4 +37,17 @@ ALWAYS_INLINE bool useOnThisThread(T*& object)
 
 JSC::EncodedJSValue throwBelongsToAnotherThread(JSC::JSGlobalObject*, const JSC::JSCell*);
 
+// Null if it is no instance. If it is another thread's, this also throws.
+template<typename JSClass>
+ALWAYS_INLINE JSClass* instanceArgument(JSC::JSGlobalObject& globalObject, JSC::JSValue value)
+{
+    static_assert(JSClass::threads != Threads::Locked, "No lock is held for an argument: take b.any and cast it");
+    auto* object = dynamicDowncast<JSClass>(value);
+    if (JSClass::threads == Threads::Owner && object && !useOnThisThread(object)) [[unlikely]] {
+        throwBelongsToAnotherThread(&globalObject, object);
+        return nullptr;
+    }
+    return object;
+}
+
 }

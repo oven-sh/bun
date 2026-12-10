@@ -1575,12 +1575,15 @@ fn console_print_runtime_object_inner<const C: bool>(
     }
     let global = formatter.global_this;
 
-    if let Some(response) = value.as_class_ref::<Response>() {
+    use crate::generated_bindgen::response::{js_Request, js_Response};
+    // SAFETY: it is only read.
+    if let Some(response) = unsafe { js_Response::from_js_of_any_thread(&value) } {
         let mut w = AsFmt::new(writer_);
         let result = response.write_format::<_, _, C>(formatter, &mut w);
         return rethrow_pending(global, result.is_err());
     }
-    if let Some(request) = value.as_class_ref::<Request>() {
+    // SAFETY: it is only read.
+    if let Some(request) = unsafe { js_Request::from_js_of_any_thread(&value) } {
         let mut w = AsFmt::new(writer_);
         let result = request.write_format::<_, _, C>(value, formatter, &mut w);
         return rethrow_pending(global, result.is_err());

@@ -28,6 +28,22 @@
     "default": 5400,
     "asan": 21600
   },
+  "aot/console-log-of-objects-that-lost-many-keys.test.ts": {
+    "default": 2500,
+    "asan": 10000
+  },
+  "aot/equality-of-objects-that-lost-many-keys.test.ts": {
+    "default": 2500,
+    "asan": 10000
+  },
+  "aot/names-of-classes-in-called-factories.test.ts": {
+    "default": 2500,
+    "asan": 10000
+  },
+  "aot/sort-of-frozen-lists.test.ts": {
+    "default": 2500,
+    "asan": 10000
+  },
   "aot/transpiler-parity-5.test.ts": {
     "default": 17000,
     "asan": 68000
@@ -4829,6 +4845,10 @@
     "musl": 67700,
     "windows": 100,
     "windows-aarch64": 100
+  },
+  "aot/build-scaling/machine-code-check.test.ts": {
+    "default": 5000,
+    "asan": 700
   },
   "aot/build-scaling/build-scaling-6.test.ts": {
     "default": 72000,
@@ -51791,6 +51811,14 @@
     "default": 3000,
     "asan": 12000
   },
+  "aot/a-data-file-that-a-preload-read-is-left-alone-by-a-later-mock.test.ts": {
+    "default": 5000,
+    "asan": 14000
+  },
+  "aot/a-default-and-a-choice-behind-it.test.ts": {
+    "default": 1700,
+    "asan": 6800
+  },
   "aot/a-program-that-a-signal-ends-is-judged-at-once.test.ts": {
     "default": 5800,
     "asan": 37700,
@@ -51806,6 +51834,14 @@
     "default": 660,
     "asan": 1700
   },
+  "aot/a-require-after-a-reset-reads-nothing-of-the-earlier-run.test.ts": {
+    "default": 5000,
+    "asan": 14000
+  },
+  "aot/absent-globals-with-a-proxy-above-the-global-object.test.ts": {
+    "default": 2800,
+    "asan": 11200
+  },
   "aot/absolute-path-missing-at-build.test.ts": {
     "default": 4300,
     "asan": 8100,
@@ -51817,33 +51853,173 @@
     "default": 7600,
     "asan": 11300
   },
+  "aot/async-context-of-callers-after-a-caught-throw.test.ts": {
+    "default": 2500,
+    "asan": 10000
+  },
+  "aot/callbacks-with-captures-beside-waits.test.ts": {
+    "default": 2000,
+    "asan": 8000
+  },
   "aot/code-for-foreign-calls-is-in-an-executable-that-can-use-it.test.ts": {
     "default": 6200,
     "asan": 18700
+  },
+  "aot/copies-over-getters-with-two-returns.test.ts": {
+    "default": 2500,
+    "asan": 10000
+  },
+  "aot/counting-loops.test.ts": {
+    "default": 2000,
+    "asan": 8000
+  },
+  "aot/deep-nesting-of-async-generators.test.ts": {
+    "default": 2500,
+    "asan": 10000
+  },
+  "aot/definitions-under-names-in-variables.test.ts": {
+    "default": 2500,
+    "asan": 10000
   },
   "aot/early-error-under-nested-tsconfig.test.ts": {
     "default": 420,
     "asan": 450
   },
+  "aot/elements-moved-beside-operators.test.ts": {
+    "default": 1700,
+    "asan": 6800
+  },
   "aot/exports-read-by-name-in-executables.test.ts": {
     "default": 2500,
     "asan": 11000
+  },
+  "aot/fields-that-a-timeout-leaves.test.ts": {
+    "default": 2500,
+    "asan": 10000
   },
   "aot/fields-under-names-past-the-front-table.test.ts": {
     "default": 26600,
     "asan": 43000
   },
+  "aot/function-source-in-minified-executables.test.ts": {
+    "default": 6000,
+    "asan": 12000
+  },
+  "aot/functions-called-through-an-alias-and-by-name.test.ts": {
+    "default": 3400,
+    "asan": 13600
+  },
+  "aot/instanceof-with-objects-of-another-realm.test.ts": {
+    "default": 2500,
+    "asan": 10000
+  },
+  "aot/iterator-helpers-of-another-realm.test.ts": {
+    "default": 2500,
+    "asan": 10000
+  },
+  "aot/joins-with-equal-arms.test.ts": {
+    "default": 1800,
+    "asan": 7200
+  },
   "aot/keys-that-are-symbols-of-declaration-files.test.ts": {
     "default": 6000,
     "asan": 24000
+  },
+  "aot/lists-and-helpers-changed-by-other-files.test.ts": {
+    "default": 24200,
+    "asan": 96800
   },
   "aot/loops-inside-a-try-that-fill-the-memory.test.ts": {
     "default": 1700,
     "asan": 21800
   },
+  "aot/loops-that-share-an-async-generator.test.ts": {
+    "default": 3500,
+    "asan": 14000
+  },
   "aot/methods-of-objects-that-never-arrive-with-proof-checks.test.ts": {
     "default": 12000,
     "asan": 48000
+  },
+  "aot/names-between-comparisons.test.ts": {
+    "default": 2000,
+    "asan": 8000
+  },
+  "aot/numbers-or-undefined-in-loops.test.ts": {
+    "default": 1000,
+    "asan": 4000
+  },
+  "aot/object-assign-copies-a-property-that-a-setter-makes-enumerable.test.ts": {
+    "default": 1400,
+    "asan": 5600
+  },
+  "aot/objects-of-a-turn.test.ts": {
+    "default": 2400,
+    "asan": 9600
+  },
+  "aot/objects-read-by-functions.test.ts": {
+    "default": 1300,
+    "asan": 5200
+  },
+  "aot/pairs-of-entries-and-callbacks.test.ts": {
+    "default": 2000,
+    "asan": 8000
+  },
+  "aot/pairs-of-entries-on-the-way-out-of-a-loop.test.ts": {
+    "default": 2500,
+    "asan": 10000
+  },
+  "aot/pairs-of-sums-beside-other-work.test.ts": {
+    "default": 3000,
+    "asan": 12000
+  },
+  "aot/predicates-called-before-their-helper-is-set.test.ts": {
+    "default": 2500,
+    "asan": 10000
+  },
+  "aot/proof-checks-of-copied-loops.test.ts": {
+    "default": 2000,
+    "asan": 8000
+  },
+  "aot/recursion-through-frames-of-many-sizes.test.ts": {
+    "default": 3500,
+    "asan": 14000
+  },
+  "aot/remainders-of-bigints-beside-waits.test.ts": {
+    "default": 2500,
+    "asan": 10000
+  },
+  "aot/run-time-checks-accept-programs-that-are-right.test.ts": {
+    "default": 14500,
+    "asan": 58000
+  },
+  "aot/shifts-added-to-themselves.test.ts": {
+    "default": 1700,
+    "asan": 6800
+  },
+  "aot/sorts-that-a-timeout-ends.test.ts": {
+    "default": 6000,
+    "asan": 24000
+  },
+  "aot/stacks-of-promises-that-wait-in-a-ring.test.ts": {
+    "default": 2500,
+    "asan": 10000
+  },
+  "aot/steps-of-array-patterns-are-taken-once.test.ts": {
+    "default": 2500,
+    "asan": 10000
+  },
+  "aot/subclasses-whose-arguments-construct-other-builtins.test.ts": {
+    "default": 3200,
+    "asan": 12800
+  },
+  "aot/sums-of-numbers.test.ts": {
+    "default": 1900,
+    "asan": 7600
+  },
+  "aot/sums-with-either-side-text.test.ts": {
+    "default": 2500,
+    "asan": 10000
   },
   "aot/the-driver-of-generated-programs-judges-what-waits.test.ts": {
     "default": 30500,
@@ -51874,6 +52050,10 @@
   },
   "cli/check/arrays-that-a-loop-searches-and-fills.test.ts": {
     "default": 600,
+    "asan": 3000
+  },
+  "cli/check/assignments-in-nested-loops.test.ts": {
+    "default": 300,
     "asan": 3000
   },
   "cli/check/awaited-imports-of-commonjs-packages.test.ts": {
@@ -52617,6 +52797,10 @@
     "default": 3100,
     "asan": 13600
   },
+  "aot/the-values-of-steps-and-lists-are-those-of-plain-bun.test.ts": {
+    "default": 4000,
+    "asan": 16000
+  },
   "aot/three-layers-agree.test.ts": {
     "default": 10100,
     "asan": 74800
@@ -52628,6 +52812,10 @@
   "aot/values-of-other-types-in-fields-for-numbers.test.ts": {
     "default": 1000,
     "asan": 4000
+  },
+  "aot/what-a-delegate-returns-before-it-ends.test.ts": {
+    "default": 2500,
+    "asan": 10000
   },
   "aot/what-a-preload-stores-on-built-in-objects.test.ts": {
     "default": 1500,
@@ -52648,6 +52836,10 @@
   "aot/what-lives-in-the-realm-used-alone-in-a-test-file.test.ts": {
     "default": 1200,
     "asan": 4800
+  },
+  "aot/work-between-a-generator-call-and-its-delegation.test.ts": {
+    "default": 3100,
+    "asan": 12400
   },
   "aot/what-was-imported-from-a-file-stays-when-the-file-loads-again.test.ts": {
     "default": 390,
@@ -52678,6 +52870,10 @@
     "windows": 900,
     "windows-aarch64": 2100
   },
+  "bundler/bundler_export_star_top_level_await.test.ts": {
+    "default": 900,
+    "asan": 3600
+  },
   "bundler/bundler_import_meta_glob.test.ts": {
     "default": 590,
     "asan": 4500,
@@ -52698,6 +52894,10 @@
     "musl": 4100,
     "windows": 80,
     "windows-aarch64": 100
+  },
+  "bundler/compile-fork.test.ts": {
+    "default": 4000,
+    "asan": 16000
   },
   "bundler/compile-trim-operations-without-aot.test.ts": {
     "default": 8000,
@@ -53243,6 +53443,10 @@
     "default": 1300,
     "asan": 5500
   },
+  "cli/check/projects-that-share-an-output-directory.test.ts": {
+    "default": 1500,
+    "asan": 6000
+  },
   "cli/check/properties-declared-by-static-constructors.test.ts": {
     "default": 50,
     "asan": 410,
@@ -53420,6 +53624,10 @@
     "musl": 50,
     "windows": 80,
     "windows-aarch64": 100
+  },
+  "cli/check/types-that-are-not-checked.test.ts": {
+    "default": 1500,
+    "asan": 6000
   },
   "cli/check/unannotated-this.test.ts": {
     "default": 80,

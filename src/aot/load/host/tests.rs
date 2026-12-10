@@ -338,6 +338,7 @@ fn with_host_under<R>(
         removable: RemovableOptions::default(),
         lists_modules: false,
         minifies_identifiers: false,
+        minifies_whitespace: false,
     };
     let provider = ScriptedProvider::default();
     let disk = create_disk(&options, NonZeroUsize::MIN);

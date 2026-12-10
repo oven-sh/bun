@@ -366,7 +366,7 @@ Errors nearly always have the same class and line numbers as under `bun run`. Wh
 - Uncaught errors print without the source excerpt.
 - Loading a file with a syntax error throws a `SyntaxError` instead of a `BuildMessage`.
 - Messages that quote your code can be worded differently, so check `error.name` or use `instanceof` instead of matching `error.message`.
-- `fn.toString()` returns the function as you wrote it, without types. `bun run` returns the transpiled code.
+- `fn.toString()` returns the function as you wrote it, without types. With `--minify`, it also has no comments or extra whitespace. `bun run` returns the transpiled code.
 
 With [`--no-compile-function-source`](/compiler/size#make-it-smaller), the executable has no source text to quote, so messages say less:
 

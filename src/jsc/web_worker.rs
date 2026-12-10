@@ -1451,6 +1451,30 @@ enum Unresolved {
     Logged,
 }
 
+/// The module of this executable that a Worker or `fork()` starts with `specifier`.
+pub fn find_module_in_executable(vm: &VirtualMachine, specifier: &[u8]) -> Option<&'static [u8]> {
+    // A program compiled ahead of time whose build ran below the embedded root: a relative specifier names what lay in
+    // that folder, as under `bun run`, before it names what the root holds.
+    let resolver = &vm.transpiler.get().resolver;
+    if let Some(module) = resolver.resolve_embedded_entry_point_from_working_directory(specifier)
+        && let Some(entry) = crate::compiled_program::find_entry_point_by_module_path(module)
+    {
+        return Some(crate::compiled_program::module_key(entry));
+    }
+    // In a `bun build --compile` executable, a relative specifier names an embedded entry point (relative to the
+    // embedded root) before it names a file on disk, and an absolute one may be an embedded path in either syntax
+    // (`new URL("./w.ts", import.meta.url)`).
+    if let Some(graph) = vm.standalone_module_graph
+        && let Some(name) = graph.resolve(graph.base_public_path_with_default_suffix(), specifier)
+    {
+        return Some(name);
+    }
+    // The file of the first entry point has the name of the executable, and its module the name of its source.
+    let module = resolver.resolve_embedded_entry_point(specifier)?;
+    let entry = crate::compiled_program::find_entry_point_by_module_path(module)?;
+    Some(crate::compiled_program::module_key(entry))
+}
+
 /// Resolve a worker entry-point specifier to a path the module loader can
 /// consume. The returned slice is BORROWED — it aliases `str`, `dot_slash`, the
 /// standalone module graph, or the resolver's arena; the caller must NOT
@@ -1472,28 +1496,10 @@ fn resolve_entry_point_specifier<'s>(
         });
     }
 
-    // A program compiled ahead of time whose build ran below the embedded root: a relative specifier names what lay in
-    // that folder, as under `bun run`, before it names what the root holds.
+    if let Some(module) = find_module_in_executable(parent, str) {
+        return Ok(module);
+    }
     let resolver = &parent.transpiler.get().resolver;
-    if let Some(module) = resolver.resolve_embedded_entry_point_from_working_directory(str)
-        && let Some(entry) = crate::compiled_program::find_entry_point_by_module_path(module)
-    {
-        return Ok(crate::compiled_program::module_key(entry));
-    }
-    // In a `bun build --compile` executable, a relative specifier names an embedded entry point (relative to the
-    // embedded root) before it names a file on disk, and an absolute one may be an embedded path in either syntax
-    // (`new URL("./w.ts", import.meta.url)`).
-    if let Some(graph) = parent.standalone_module_graph
-        && let Some(name) = graph.resolve(graph.base_public_path_with_default_suffix(), str)
-    {
-        return Ok(name);
-    }
-    // The file of the first entry point has the name of the executable, and its module the name of its source.
-    if let Some(module) = resolver.resolve_embedded_entry_point(str)
-        && let Some(entry) = crate::compiled_program::find_entry_point_by_module_path(module)
-    {
-        return Ok(crate::compiled_program::module_key(entry));
-    }
 
     // The disk does not answer to `a\b` for what the executable holds as `a/b`. A compiled program does as `bun run`.
     if let Some(graph) = parent.standalone_module_graph

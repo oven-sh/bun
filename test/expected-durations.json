@@ -16,6 +16,10 @@
       "windows-aarch64": "windows-aarch64-11-test-bun"
     }
   },
+  "aot/a-mock-of-a-built-in-module-that-an-earlier-test-file-spied-on.test.ts": {
+    "default": 5000,
+    "asan": 14000
+  },
   "aot/a-spy-on-a-built-in-module-is-read-by-what-is-imported-after-a-reset.test.ts": {
     "default": 5000,
     "asan": 14000

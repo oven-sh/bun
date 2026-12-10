@@ -120,8 +120,7 @@ JSObject* createJSWebViewPrototype(VM& vm, JSGlobalObject* globalObject)
     // dispatchEvent live there and unwrap `this` via dynamicDowncast<JSEventTarget>,
     // which succeeds for JSWebView : JSEventTarget. WebView.prototype.__proto__
     // === EventTarget.prototype; `view instanceof EventTarget` is true.
-    auto* domGlobal = uncheckedDowncast<WebCore::JSDOMGlobalObject>(globalObject);
-    auto* etProto = WebCore::JSEventTarget::prototype(vm, *domGlobal);
+    auto* etProto = JSWebView::Base::prototype(vm, *globalObject);
     auto* structure = JSWebViewPrototype::createStructure(vm, globalObject, etProto);
     return JSWebViewPrototype::create(vm, globalObject, structure);
 }

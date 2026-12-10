@@ -575,6 +575,8 @@ pub mod store {
         File = 0,
         Bytes = 1,
         Empty = 2,
+        /// Nobody can read it: the credentials are not in the record.
+        S3 = 3,
     }
 
     impl SerializeTag {
@@ -584,6 +586,7 @@ pub mod store {
                 0 => Some(Self::File),
                 1 => Some(Self::Bytes),
                 2 => Some(Self::Empty),
+                3 => Some(Self::S3),
                 _ => None,
             }
         }
@@ -932,3 +935,58 @@ pub mod store {
     unsafe impl Sync for Store {}
 }
 pub use store::Store;
+
+/// The classes of `bun_runtime` that a structured clone takes.
+pub mod serializable {
+    use bun_alloc::AllocError;
+    use bun_core::RacyBytes;
+
+    use crate::JSValue;
+    use crate::bindgen::{JsHeap, JsLocal};
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    pub enum Class {
+        Blob,
+        BlockList,
+        Histogram,
+    }
+
+    /// What an object and its clones have in common.
+    pub trait Shared: Send + Sync {
+        fn to_js<'a>(&self, heap: &JsHeap<'a>) -> JsLocal<'a>;
+    }
+
+    bun_core::declare_linked! {
+        fn __bun_serializable_class(value: JSValue) -> Option<Class>;
+        fn __bun_share_with_clones(value: JSValue) -> Option<Box<dyn Shared>>;
+        fn __bun_write_blob(value: JSValue, to: &mut dyn bun_io::Write) -> bool;
+        fn __bun_read_blob(
+            heap: &JsHeap<'_>,
+            from: &mut RacyBytes<'_>,
+        ) -> Result<Option<JSValue>, AllocError>;
+    }
+
+    impl Class {
+        pub(crate) fn of(value: JSValue) -> Option<Self> {
+            __bun_serializable_class(value)
+        }
+    }
+
+    /// `None` unless it is a `BlockList` or a `Histogram`.
+    pub(crate) fn share(value: JSValue) -> Option<Box<dyn Shared>> {
+        __bun_share_with_clones(value)
+    }
+
+    /// False if it is no `Blob`.
+    pub(crate) fn write_blob(value: JSValue, to: &mut dyn bun_io::Write) -> bool {
+        __bun_write_blob(value, to)
+    }
+
+    /// `None` if the record is not valid.
+    pub(crate) fn read_blob<'a>(
+        heap: &JsHeap<'a>,
+        from: &mut RacyBytes<'_>,
+    ) -> Result<Option<JsLocal<'a>>, AllocError> {
+        Ok(__bun_read_blob(heap.default_realm(), from)?.map(|it| JsLocal::new(heap, it)))
+    }
+}

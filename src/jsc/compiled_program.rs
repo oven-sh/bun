@@ -1,3 +1,4 @@
+use core::ffi::c_void;
 use core::sync::atomic::Ordering;
 use std::collections::BTreeSet;
 
@@ -993,9 +994,66 @@ pub extern "C" fn Bun__AOT__allowsCodeFromDisk() -> bool {
     program_of_executable().is_some_and(|program| program.allows_code_from_disk)
 }
 
+unsafe extern "C" {
+    /// False: there is no room. `pages` may stay null.
+    safe fn Bun__AOT__tryReservePagesForNewThread(
+        pages: &mut *mut c_void,
+        threads_are_ending: bool,
+    ) -> bool;
+    fn Bun__AOT__releasePagesForNewThread(pages: *mut c_void);
+    fn Bun__AOT__adoptPagesForNewThread(pages: *mut c_void);
+    safe fn Bun__AOT__releaseUnusedPagesOfThread();
+    safe fn Bun__AOT__didStartThread();
+}
+
+/// The address space for the tables of a thread that has not started. Null if it needs none.
+pub(crate) struct ReservedPages(*mut c_void);
+
+// SAFETY: it is address space that nothing uses before a thread adopts it.
+unsafe impl Send for ReservedPages {}
+
+impl ReservedPages {
+    pub(crate) fn try_new(threads_are_ending: bool) -> Option<Self> {
+        let mut pages = core::ptr::null_mut();
+        Bun__AOT__tryReservePagesForNewThread(&mut pages, threads_are_ending).then(|| Self(pages))
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.0.is_null()
+    }
+
+    pub(crate) fn adopt(self) -> PagesOfThread {
+        // SAFETY: what was reserved, which `self` gives up.
+        unsafe { Bun__AOT__adoptPagesForNewThread(core::mem::ManuallyDrop::new(self).0) };
+        PagesOfThread(core::marker::PhantomData)
+    }
+}
+
+impl Drop for ReservedPages {
+    fn drop(&mut self) {
+        // SAFETY: as in `adopt`.
+        unsafe { Bun__AOT__releasePagesForNewThread(self.0) };
+    }
+}
+
+/// What the current thread has not used of the pages that it adopted.
+#[must_use]
+pub(crate) struct PagesOfThread(core::marker::PhantomData<*const ()>);
+
+impl Drop for PagesOfThread {
+    fn drop(&mut self) {
+        Bun__AOT__releaseUnusedPagesOfThread();
+        did_start_thread();
+    }
+}
+
+pub(crate) fn did_start_thread() {
+    Bun__AOT__didStartThread();
+}
+
 /// On the thread of a Worker that starts from text, before its VM is created. Nothing where this Bun runs nothing but compiled code.
 pub(crate) fn use_no_image_on_this_thread(specifier: &[u8]) {
-    // SAFETY: the only caller, `WebWorker::start_vm`, calls this before the thread has a VM.
+    // SAFETY: the only caller, `WebWorker::run`, calls this before the thread has a VM.
     if unsafe { Bun__AOT__useNoImageOnThisThread(FfiSlice::new(specifier)) } {
         bun_core::run_no_compiled_program_on_this_thread();
     }

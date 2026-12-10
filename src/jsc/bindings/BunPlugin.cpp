@@ -23,6 +23,7 @@
 #include <JavaScriptCore/JSMapIterator.h>
 #include <JavaScriptCore/JSModuleEnvironment.h>
 #include <JavaScriptCore/JSModuleLoader.h>
+#include <JavaScriptCore/JSThread.h>
 #include <JavaScriptCore/ThreadAPI.h>
 #include <wtf/Scope.h>
 #include <JavaScriptCore/ModuleRegistryEntry.h>
@@ -77,6 +78,11 @@ static void evictModulesAndTheirImporters(Zig::GlobalObject*, Vector<String>&& m
 #if ENABLE(AOT)
 static void clearCompiledProgramFailures(Zig::GlobalObject*, std::optional<JSC::AOT::ModuleID> patched = std::nullopt);
 #endif
+
+static uint32_t currentThreadID(JSC::VM& vm)
+{
+    return JSC::threadsEnabled() ? JSC::JSThread::currentID(vm) : 0;
+}
 
 static JSC::EncodedJSValue throwModuleMocksAreForMainThread(JSC::JSGlobalObject* globalObject)
 {
@@ -564,6 +570,8 @@ public:
     // Patches are undone newest first: two modules can export one variable (`export *`), and each patch saved what it found there.
     unsigned patchOrder { 0 };
     State state { State::NotCalled };
+    // The id of the thread that has called the factory.
+    uint32_t factoryThread { 0 };
     // Moments (OnLoad::moduleMockSequenceNumber) of the factory call and of the import() that led to it. Kept after the factory has settled.
     uint32_t calledAt { 0 };
     uint32_t requestedAt { 0 };
@@ -2656,6 +2664,7 @@ __attribute__((minsize)) JSC::JSPromise* JSModuleMock::run(Zig::GlobalObject* gl
     }
 
     state = State::Running;
+    factoryThread = currentThreadID(vm);
 #if ENABLE(AOT)
     // Nothing has fetched the failure of the previous call. This call replaces it.
     lateFactoryError.clear();
@@ -9993,6 +10002,8 @@ __attribute__((minsize)) String keyOfImportWhileModuleMocksRun(Zig::GlobalObject
     String requested;
     while (std::exchange(requested, given) != given) {
         for (auto& running : globalObject->onLoadPlugins.runningModuleMocks) {
+            if (uncheckedDowncast<Zig::JSModuleMock>(running.mock.get())->factoryThread != Zig::currentThreadID(globalObject->vm()) && !callers.contains(running.mock.get()))
+                continue;
             bool isInChain = running.importChain.contains(importer);
             String mocked = uncheckedDowncast<Zig::JSModuleMock>(running.mock.get())->specifier->tryGetValue().data;
             // Once another mock has replaced it, imports from its file are no longer attributed to the factory.

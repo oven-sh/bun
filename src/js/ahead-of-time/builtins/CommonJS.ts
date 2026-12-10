@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/builtins/CommonJS.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 bb669bf365854ddecd2910cf6fb2122f9b4e61c49aa88dba17863d882ee073ac.
+// Written against that file with the SHA-256 2e45bc6688340df94936d37c933ba31366b796fab77410bf3d04797aa42ae7b9.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // This file contains functions used for the CommonJS module loader
@@ -295,6 +295,8 @@ export function createRequireCache(requireMap: RequireMap, owner?: JSCommonJSMod
       if (!isBuiltinKey(key)) {
         const namespace = $esmNamespaceForCjs(key, owner);
         if (namespace !== undefined) {
+          // Another thread has just imported it, and it is a CommonJS module.
+          if (USES_THREADS && requireMap.$has(key)) return requireMap.$get(key);
           const mod = $createCommonJSModule(key, namespace, true, owner);
           requireMap.$set(key, mod);
           return mod;
@@ -313,8 +315,12 @@ export function createRequireCache(requireMap: RequireMap, owner?: JSCommonJSMod
     },
 
     deleteProperty(_target, key: string) {
-      requireMap.$delete(key);
-      $esmRegistryDelete(key, owner);
+      if (USES_THREADS) {
+        $esmRegistryDelete(key, owner, requireMap);
+      } else {
+        requireMap.$delete(key);
+        $esmRegistryDelete(key, owner);
+      }
       $evictIsolationSourceProviderCache(key);
       return true;
     },
@@ -326,6 +332,8 @@ export function createRequireCache(requireMap: RequireMap, owner?: JSCommonJSMod
           $arrayPush(array, key);
         }
       }
+      // Another thread can have deleted a key and added it again.
+      if (USES_THREADS) array = [...new Set(array)];
       return array;
     },
 

@@ -288,6 +288,8 @@ export function createRequireCache(requireMap: RequireMap, owner?: JSCommonJSMod
       if (!isBuiltinKey(key)) {
         const namespace = $esmNamespaceForCjs(key, owner);
         if (namespace !== undefined) {
+          // Another thread has just imported it, and it is a CommonJS module.
+          if (USES_THREADS && requireMap.$has(key)) return requireMap.$get(key);
           const mod = $createCommonJSModule(key, namespace, true, owner);
           requireMap.$set(key, mod);
           return mod;
@@ -306,8 +308,12 @@ export function createRequireCache(requireMap: RequireMap, owner?: JSCommonJSMod
     },
 
     deleteProperty(_target, key: string) {
-      requireMap.$delete(key);
-      $esmRegistryDelete(key, owner);
+      if (USES_THREADS) {
+        $esmRegistryDelete(key, owner, requireMap);
+      } else {
+        requireMap.$delete(key);
+        $esmRegistryDelete(key, owner);
+      }
       $evictIsolationSourceProviderCache(key);
       return true;
     },
@@ -319,6 +325,8 @@ export function createRequireCache(requireMap: RequireMap, owner?: JSCommonJSMod
           $arrayPush(array, key);
         }
       }
+      // Another thread can have deleted a key and added it again.
+      if (USES_THREADS) array = [...new Set(array)];
       return array;
     },
 

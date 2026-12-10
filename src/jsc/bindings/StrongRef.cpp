@@ -52,8 +52,6 @@ static ALWAYS_INLINE StrongRootBlock* decodeStrongRefBlock(StrongRefImpl* ref)
 extern "C" StrongRefImpl* Bun__StrongRef__new(JSC::JSGlobalObject* globalObject, JSC::EncodedJSValue encodedValue)
 {
     auto& vm = JSC::getVM(globalObject);
-    // Each thread has its own blocks, whose structure is their lock: any thread can delete a ref.
-    JSC::CellLocker threadLocker { clientDataFast(vm)->m_strongRootBlockStructure };
     unsigned index;
     auto* block = StrongRootBlock::acquire(clientDataFast(vm), vm, index);
     block->set(vm, index, JSC::JSValue::decode(encodedValue));
@@ -73,12 +71,11 @@ extern "C" void Bun__StrongRef__set(StrongRefImpl* _Nonnull ref, JSC::JSGlobalOb
 extern "C" void Bun__StrongRef__delete(StrongRefImpl* _Nonnull ref)
 {
     auto* block = decodeStrongRefBlock(ref);
+    if (Bun::Bindgen::belongsToAnotherThread(block)) [[unlikely]]
+        return block->abandon(decodeStrongRefIndex(ref));
     auto& vm = block->owningVM();
     auto* clientData = clientDataFast(vm);
-    JSC::CellLocker threadLocker { clientData->m_strongRootBlockStructure };
     bool empty = block->clear(decodeStrongRefIndex(ref));
-    if (Bun::Bindgen::belongsToAnotherThread(block)) [[unlikely]]
-        return;
     // Mid-sweep (a JSCell destructor) only the slot may change; acquire() reclaims empties later.
     if (vm.heap.mutatorState() == JSC::MutatorState::Sweeping) [[unlikely]]
         return;

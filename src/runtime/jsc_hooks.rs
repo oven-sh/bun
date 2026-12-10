@@ -1549,7 +1549,8 @@ fn console_print_runtime_object_inner<const C: bool>(
 ) -> JsResult<bool> {
     use crate::api::BuildArtifact;
     use crate::api::archive::Archive;
-    use crate::webcore::{Blob, Request, Response, S3Client};
+    use crate::generated_bindgen::response::{js_Request, js_Response};
+    use crate::webcore::{Blob, S3Client};
     use core::fmt::Write as _;
 
     macro_rules! pf {
@@ -1575,7 +1576,6 @@ fn console_print_runtime_object_inner<const C: bool>(
     }
     let global = formatter.global_this;
 
-    use crate::generated_bindgen::response::{js_Request, js_Response};
     // SAFETY: it is only read.
     if let Some(response) = unsafe { js_Response::from_js_of_any_thread(&value) } {
         let mut w = AsFmt::new(writer_);

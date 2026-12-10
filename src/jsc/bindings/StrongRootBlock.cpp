@@ -44,6 +44,23 @@ void StrongRootBlock::visitChildrenImpl(JSCell* cell, Visitor& visitor)
 
 DEFINE_VISIT_CHILDREN(StrongRootBlock);
 
+void StrongRootBlock::abandon(unsigned index)
+{
+    WTF::atomicStore(std::bit_cast<JSC::JSCell**>(slotAt(index)), static_cast<JSC::JSCell*>(this));
+    m_hasAbandonedSlots.store(true);
+}
+
+void StrongRootBlock::clearAbandonedSlots()
+{
+    if (!m_hasAbandonedSlots.load(std::memory_order_relaxed)) [[likely]]
+        return;
+    m_hasAbandonedSlots.store(false);
+    for (unsigned index = 0; index < capacity; ++index) {
+        if (WTF::atomicLoad(std::bit_cast<JSC::JSCell**>(slotAt(index))) == this)
+            clear(index);
+    }
+}
+
 // Returns a block with at least one free slot. Tries the allocation cursor
 // first, walks the active list only when that block is full, reuses the parked
 // spare if nothing has room, and allocates only as a last resort. JSC does not
@@ -67,6 +84,7 @@ StrongRootBlock* StrongRootBlock::acquire(WebCore::JSVMClientData* clientData, J
     StrongRootBlock* found = nullptr;
     for (auto* b = clientData->m_strongRootBlockHead; b;) {
         auto* next = b->next();
+        b->clearAbandonedSlots();
         if (b->isEmpty() && found)
             release(clientData, vm, b);
         else if (!b->isFull() && !found)

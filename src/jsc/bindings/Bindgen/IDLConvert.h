@@ -3,9 +3,9 @@
 #include "Bindgen/IDLConvertNumbers.h"
 #include "Bindgen/BindgenIDLTypes.h"
 #include "Bindgen/JSBytesView.h"
+#include "Bindgen/OwningThread.h"
 #include "JSDOMConvert.h"
 #include <JavaScriptCore/ArgList.h>
-#include <JavaScriptCore/Bindgen/OwningThread.h>
 #include <JavaScriptCore/CallFrameInlines.h>
 #include <JavaScriptCore/JSArray.h>
 #include <JavaScriptCore/JSArrayBuffer.h>

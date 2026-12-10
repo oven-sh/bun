@@ -12,7 +12,6 @@
 #include <JavaScriptCore/JSBoundFunction.h>
 #include <JavaScriptCore/JSDestructibleObject.h>
 #include <JavaScriptCore/Lookup.h>
-#include <JavaScriptCore/OwningThread.h>
 
 namespace Bun::Bindgen {
 

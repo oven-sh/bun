@@ -688,6 +688,9 @@ impl EventLoop {
     }
 
     pub fn tick_concurrent_with_count(&self) -> usize {
+        if crate::js_threads::enabled() {
+            crate::js_threads::runner::will_run_tasks(self.vm_ref());
+        }
         self.apply_concurrent_ref_delta();
 
         if let Some(signal_handler) = self.signal_handler.get() {

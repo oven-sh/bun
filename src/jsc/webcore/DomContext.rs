@@ -131,6 +131,10 @@ impl DomContext {
     }
 
     pub(crate) fn is_main_thread(&self) -> bool {
+        let vm = VirtualMachine::get();
+        if vm.is_js_thread() {
+            return (vm.js_thread_group()).is_some_and(|group| group.root_is_main_thread());
+        }
         self.graph().map_or(self, |it| &it.realm).identifier() == MAIN_THREAD
     }
 
@@ -242,7 +246,9 @@ impl DomContext {
     /// Before the VM is torn down, and when a VM that goes on retires the realm.
     pub(crate) fn prepare_for_destruction(&self, heap: &JsHeap<'_>) {
         self.stop_active_objects();
-        if let Some(realm) = self.realm(heap) {
+        if !VirtualMachine::get().is_js_thread()
+            && let Some(realm) = self.realm(heap)
+        {
             GlobalScope::remove_all_event_listeners(realm);
         }
     }

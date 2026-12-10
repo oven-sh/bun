@@ -1058,7 +1058,7 @@ fn entry_settled(vm: &VirtualMachine) {
     let _ = JsScope::of(vm.global(), GlobalScope::entry_settled);
 }
 
-fn on_unhandled_rejection(
+pub(crate) fn on_unhandled_rejection(
     vm: &VirtualMachine,
     _: &JSGlobalObject,
     error_instance_or_exception: JSValue,

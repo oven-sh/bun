@@ -32,6 +32,7 @@
 #include "headers.h"
 
 #include "BunClientData.h"
+#include "BunJSThreads.h"
 #include "StructureProperties.h"
 #include "GCDefferalContext.h"
 #include "WebCoreJSBuiltins.h"
@@ -4011,7 +4012,8 @@ extern "C" uint32_t JSC__JSString__firstCharacters(const JSC::JSString* string, 
 // How many pieces the rope has. 0 for no rope or a substring (resolving it copies nothing), more than `capacity` pieces, or a surrogate pair that may be split.
 extern "C" uint32_t JSC__JSString__leavesOfRope(const JSC::JSString* string, BunString* leaves, uint32_t capacity)
 {
-    if (!string->isRope() || string->isSubstring())
+    // Another thread could resolve the rope, after which nothing keeps the pieces alive.
+    if (!string->isRope() || string->isSubstring() || JSC::threadsEnabled())
         return 0;
     static_assert(JSC::JSRopeString::CompactFibers::offsetOfLength() == 0 && JSC::JSRopeString::s_maxInternalRopeLength == 3);
     // Not a LeafIterator over the whole rope, which goes all the way down a deep one for its first piece.
@@ -7171,12 +7173,14 @@ bool Bun::takeTerminationOutsideScript(JSC::VM& vm, JSC::TopExceptionScope& scop
         return false;
     // Every termination that unwinds past the outermost script frame is the VM's stop (node:vm withdraws its own
     // beneath script), and the stop closed the gate before firing the trap.
-    ASSERT(!WebCore::clientData(vm)->scriptAllowed());
+    ASSERT(!WebCore::clientData(vm)->scriptAllowed() || vm.isThreadVM());
     scope.clearException();
     // Thrown by a trap check out here, no VM entry exit will reset this for JSC (VM::executeEntryScopeServicesOnExit).
     if (vm.hasTerminationRequest() && !vm.traps().needHandling(JSC::VMTraps::NeedTermination))
         vm.clearHasTerminationRequest();
     vm.setExecutionForbidden();
+    if (JSC::threadsEnabled())
+        Bun__JSThreads__didStopRunningScript(WebCore::clientData(vm)->bunVM);
     return true;
 }
 

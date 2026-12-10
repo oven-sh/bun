@@ -340,7 +340,7 @@ fn init_runtime_state(vm: &VirtualMachine, opts: &InitOptions) -> OpaqueRuntimeS
     // Worker init routes through this same hook but must not configure a
     // debugger, so gate on `worker_kind` to keep `vm.debugger == None` for
     // workers.
-    if opts.worker_kind.is_none() {
+    if opts.worker_kind.is_none() && opts.js_thread_of.is_none() {
         configure_debugger(vm, &opts.debugger);
     }
 

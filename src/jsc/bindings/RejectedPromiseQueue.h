@@ -27,6 +27,7 @@ public:
     void release(JSC::JSCell* owner, size_t mark);
     // Right before a drained promise is reported as unhandled.
     void markReported(JSC::JSGlobalObject* owner, JSC::JSPromise*);
+    bool wasReported(JSC::JSPromise*);
     template<typename Visitor> void visit(JSC::JSCell* owner, Visitor&);
     bool isEmpty() const { return m_entries.isEmpty(); }
 
@@ -36,7 +37,6 @@ private:
         JSC::WriteBarrier<JSC::Unknown> rejectionOwner; // JSModuleGraph or null
     };
     static bool isHandled(const Entry& entry) { return static_cast<JSC::JSPromise*>(entry.promise.get().asCell())->isHandled(); }
-    bool wasReported(JSC::JSPromise*);
     void makeRoom();
 
     // In rejection order. A handled promise stays until it is at the end, makeRoom() runs, or the drain.

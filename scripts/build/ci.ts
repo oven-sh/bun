@@ -526,10 +526,9 @@ export async function* candidateBuilds(
   const seen = new Set<string>();
 
   // Probe downwards from this build: the nearest file matches this link best.
-  // Rust symbol names embed a per-crate hash that changes with the crate's
-  // dependencies or the toolchain, so an older file can lose half its names to
-  // one commit. A build can fail its tests, or be cancelled, and still have
-  // linked and published.
+  // Rust symbol names embed a per-crate hash (`symbolHash` in rust/units.ts), so
+  // an older file can lose all of those to a new toolchain or cargo profile. A
+  // build can fail its tests, or be cancelled, and still have linked and published.
   let number = ctx.buildNumber;
   for (let probes = 0; number !== undefined && number > 1 && probes < NUMBER_PROBE_BUDGET; probes++) {
     if (seen.size >= PREVIOUS_BUILDS_TO_TRY) break;

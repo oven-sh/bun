@@ -1,7 +1,7 @@
 // What the hooks of a plugin of `Bun.build` are told, and when, with `compile: { aot: true }` and without `aot`: build-both-ways.ts.
+import { expect } from "bun:test";
 import { bunEnv, bunExe, isWindows, tempDir } from "harness";
 import { join } from "path";
-import { expect } from "bun:test";
 import { buildBothWays } from "./build-both-ways";
 import { spawned } from "./harness/commands";
 import { test } from "./supported";

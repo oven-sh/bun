@@ -51861,6 +51861,10 @@
     "default": 12000,
     "asan": 48000
   },
+  "aot/names-between-comparisons.test.ts": {
+    "default": 2000,
+    "asan": 8000
+  },
   "aot/numbers-or-undefined-in-loops.test.ts": {
     "default": 1000,
     "asan": 4000

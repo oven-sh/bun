@@ -6028,8 +6028,9 @@ mod tests {
 
     #[test]
     fn trees_with_the_same_few_names_do_not_string_their_orders_together() {
+        const TREES: u32 = if cfg!(miri) { 30 } else { 100 };
         let mut next: Option<Rc<Usage>> = None;
-        for index in 0..100 {
+        for index in 0..TREES {
             let mut usage = Usage::default();
             usage.member_mut(Atom(index % 12)).facts |= Facts::NUMBER;
             if let Some(next) = &next {
@@ -6039,15 +6040,16 @@ mod tests {
             assert!(count_orders(&usage) <= 4 * 12 + 16, "{index}");
             next = Some(Rc::new(usage));
         }
-        let expected: Vec<Atom> = (0..12).map(|back| Atom((99 - back) % 12)).collect();
+        let expected: Vec<Atom> = (0..12).map(|back| Atom((TREES - 1 - back) % 12)).collect();
         assert_eq!(names(&next.unwrap()), expected);
     }
 
     #[test]
     fn a_name_behind_the_names_of_the_next_copies_no_order() {
+        const NAMES: u32 = if cfg!(miri) { 25 } else { 100 };
         let mut next: Option<Rc<Usage>> = None;
         let mut pieces = 0;
-        for index in 0..100 {
+        for index in 0..NAMES {
             let mut usage = Usage::default();
             if let Some(next) = &next {
                 usage.merge(&mut Walk::new(4096), next);
@@ -6059,8 +6061,8 @@ mod tests {
             assert_orders_are_light(&usage);
             next = Some(Rc::new(usage));
         }
-        assert!(pieces <= 3 * 100, "{pieces}");
-        let expected: Vec<Atom> = (0..100).map(Atom).collect();
+        assert!(pieces <= 3 * NAMES as usize, "{pieces}");
+        let expected: Vec<Atom> = (0..NAMES).map(Atom).collect();
         assert_eq!(names(&next.unwrap()), expected);
     }
 

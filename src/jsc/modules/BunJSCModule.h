@@ -51,9 +51,7 @@
 #include "ZigSourceProvider.h"
 #include "StrongRootBlock.h"
 #include "BunClientData.h"
-#include "mimalloc.h"
-extern "C" char* mi_stats_get_json(size_t, char*);
-extern "C" char* mi_heap_dump_json(bool include_blocks, bool hash_addresses);
+#include "bun_malloc.h"
 
 #if OS(DARWIN)
 #if ASSERT_ENABLED
@@ -384,7 +382,7 @@ JSC_DEFINE_HOST_FUNCTION(functionMemoryUsageStatistics,
     using MimallocString = std::unique_ptr<char, decltype([](char* string) { mi_free(string); })>;
     auto scope = DECLARE_THROW_SCOPE(vm);
     mi_collect(false);
-    if (MimallocString json { mi_stats_get_json(0, nullptr) }) {
+    if (MimallocString json { mi_stats_json() }) {
         JSValue parsed = JSONParse(globalObject, String::fromUTF8(json.get()));
         RETURN_IF_EXCEPTION(scope, {});
         object->putDirect(vm, Identifier::fromString(vm, "mimalloc"_s),

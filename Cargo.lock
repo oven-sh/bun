@@ -138,7 +138,7 @@ name = "bun_alloc"
 version = "0.0.0"
 dependencies = [
  "bun_dispatch",
- "bun_mimalloc_sys",
+ "bun_malloc",
  "bun_wyhash",
  "libc",
 ]
@@ -756,7 +756,7 @@ dependencies = [
 name = "bun_global_allocator"
 version = "0.0.0"
 dependencies = [
- "bun_alloc",
+ "bun_malloc",
 ]
 
 [[package]]
@@ -1418,6 +1418,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "bun_malloc"
+version = "0.0.0"
+dependencies = [
+ "libc",
+]
+
+[[package]]
 name = "bun_md"
 version = "0.0.0"
 dependencies = [
@@ -1428,13 +1435,6 @@ dependencies = [
  "bun_sys",
  "bun_url",
  "strum",
-]
-
-[[package]]
-name = "bun_mimalloc_sys"
-version = "0.0.0"
-dependencies = [
- "bun_opaque",
 ]
 
 [[package]]

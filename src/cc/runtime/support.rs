@@ -122,12 +122,15 @@ unsafe extern "C" fn store(size: usize, object: *mut u8, from: *const u8) {
 }
 
 unsafe extern "C" fn exchange(size: usize, object: *mut u8, from: *const u8, to: *mut u8) {
-    with_lock(object, || {
-        for i in 0..size {
-            // SAFETY: all have that size. The last two may be the same.
-            unsafe { to.add(i).write(object.add(i).replace(from.add(i).read())) };
-        }
+    // SAFETY: all have that size.
+    with_lock(object, || unsafe {
+        object.copy_to(to, size);
+        from.copy_to(object, size);
     });
+}
+
+unsafe extern "C" {
+    fn memcmp(a: *const c_void, b: *const c_void, size: usize) -> i32;
 }
 
 unsafe extern "C" fn compare_exchange(
@@ -138,7 +141,7 @@ unsafe extern "C" fn compare_exchange(
 ) -> bool {
     // SAFETY: all have that size.
     with_lock(object, || unsafe {
-        let is_same = libc::memcmp(object.cast(), expected.cast(), size) == 0;
+        let is_same = memcmp(object.cast(), expected.cast(), size) == 0;
         match is_same {
             true => desired.copy_to(object, size),
             false => object.copy_to(expected, size),

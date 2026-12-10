@@ -313,7 +313,7 @@ pvv __bun_cc_load(sizeof(T),(void*)a,(void*)b,c)
  S__atomic_load __bun_cc_locked_load
 pvv __bun_cc_store(sizeof(T),(void*)a,(void*)b,c)
  S__atomic_store __bun_cc_locked_store
-pvvv __bun_cc_exchange(sizeof(T),(void*)a,(void*)b,(void*)c,d)
+pvvv ({char v[sizeof(T)];__builtin_memcpy(v,(void*)b,sizeof(T));__bun_cc_exchange(sizeof(T),(void*)a,v,(void*)c,d);})
  S__atomic_exchange __bun_cc_locked_exchange
 pvvvvv __bun_cc_compare_exchange(sizeof(T),(void*)a,(void*)b,(void*)c,e,f)
  S__atomic_compare_exchange __bun_cc_locked_compare_exchange

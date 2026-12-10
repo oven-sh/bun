@@ -362,6 +362,15 @@ impl Assembler {
             }
         };
         let prefix = self.target.prefix_of_labels();
+        // Portable code has both, of which C means the other one.
+        let is_defined =
+            |symbol: u32| !matches!(self.symbols[symbol as usize].meaning, Meaning::Unknown);
+        if !name.starts_with(prefix) && binding != Binding::Local && is_defined(symbol) {
+            let other = self.table[self.entry_for(&[prefix, name].concat())];
+            if other != 0 && is_defined(other) {
+                binding = Binding::Local;
+            }
+        }
         let name = match name {
             [GIVEN, ..] => Vec::new(),
             _ => name.strip_prefix(prefix).unwrap_or(name).to_vec(),

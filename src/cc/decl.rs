@@ -220,6 +220,7 @@ impl Tu {
         let (name, target) = (self.name(id), self.g.options.target);
         let bare = (name.strip_prefix(b"__")).and_then(|it| it.strip_suffix(b"__"));
         match self.idents[id].special {
+            AT_MS_STRUCT => target.convention() != Convention::Aapcs,
             ATTR0..=AT_SECTION => true,
             AT_IFUNC | AT_SYMVER => target.is_linux(),
             AT_MS_ABI => target.arch == Arch::X64,

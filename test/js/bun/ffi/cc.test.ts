@@ -1057,7 +1057,11 @@ describe("flags", () => {
     ["-fshort-wchar", 'sizeof L"ab" + sizeof(__WCHAR_TYPE__)', 8],
     ["-fpack-struct=2", "sizeof(struct { char x; int y; })", 6],
     ["-mms-bitfields", "sizeof(struct { char x : 1; int y : 1; })", 8],
-    ["-bt10 -Xlinker -x -z now", "sizeof(struct __attribute__((ms_struct)) { char x : 1; int y : 1; })", 8],
+    [
+      "-bt10 -Xlinker -x -z now",
+      "sizeof(struct __attribute__((ms_struct)) { char x : 1; int y : 1; })",
+      isLinux && isArm64 ? 4 : 8,
+    ],
     ["-g", "__BUNC__ > 1000000", 1],
     ["-U__BUNC__ -D__BUNC__=2", "__BUNC__", 2],
     ["--std=c99", "__STDC_VERSION__", 199901],
@@ -1079,6 +1083,7 @@ describe("flags", () => {
       '({ volatile char *a = __builtin_alloca(1); int b[64]; __asm__ volatile("" :: "r"(b) : "memory"); int c = 0; for (int i = 0; i < 64; i++) c |= b[i]; c; })',
       0,
     ],
+    ["-w", "__has_attribute(ms_struct)", isLinux && isArm64 ? 0 : 1],
     ["-std=c11 -Wl,--export-all-symbols -g -O2 -Wall -fPIC -m64 -arch x -o x -lthere-is-none -lm", "9", 9],
   ])("%s", (flags, expression, expected) => {
     const source = `#include <limits.h>\nstruct a { int x; }; int f(void) { return ${expression}; }`;

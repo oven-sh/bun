@@ -1,4 +1,5 @@
 use super::*;
+use std::collections::BTreeSet;
 
 const LC_SYMTAB: u32 = 2;
 const LC_SEGMENT_64: u32 = 0x19;
@@ -213,10 +214,22 @@ pub(super) fn read(bytes: &[u8], arch: Arch) -> Result<Object<'_>, Unreadable> {
     if let Some(table) = symbols {
         let word = |at| table.u32(at).map(u64::from).sound();
         let names = Bytes(file.part(word(16)?, word(20)?).sound()?);
+        let (mut of_c, mut others) = (BTreeSet::new(), Vec::new());
         for it in file.records(word(8)?, word(12)?, 16).sound()? {
-            object
-                .symbols
-                .push(read_symbol(it, names, &loaded).sound()?);
+            let symbol = read_symbol(it, names, &loaded).sound()?;
+            if symbol.binding != Binding::Local && matches!(symbol.place, Place::In { .. }) {
+                match names.u8(it.u32(0).sound()? as u64) {
+                    Some(b'_') => drop(of_c.insert(symbol.name)),
+                    _ => others.push(object.symbols.len()),
+                }
+            }
+            object.symbols.push(symbol);
+        }
+        // Portable code has both, of which C means the other one.
+        for i in others {
+            if of_c.contains(object.symbols[i].name) {
+                object.symbols[i].binding = Binding::Local;
+            }
         }
     }
     let first_for_sections = object.symbols.len();

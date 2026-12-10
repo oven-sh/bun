@@ -1916,3 +1916,22 @@ void out(void) { longjmp(jb, 1); }
 __attribute__((noinline)) int f(void) { if (yes) die(-1, -1, -1, -1); return 0; }
 __attribute__((noinline)) void g(void) { volatile long a[2] = {1, 2}; if (!setjmp(jb)) f(); printf("%ld %ld|", a[0], a[1]); }
 int main(void) { g(); g(); g(); puts(""); return 0; }
+//// macos: what Clang has there and Bun has not
+//// 1 1 0
+#if defined TARGET_OS_MAC || defined TARGET_OS_LINUX
+#error zlib up to 1.3 takes the one for Mac OS 9
+#endif
+#include <TargetConditionals.h>
+int printf(const char *, ...);
+int main(void) { printf("%d %d %d\n", TARGET_OS_MAC, TARGET_OS_OSX, TARGET_OS_IPHONE); }
+//// all: an exchange with itself
+//// 6 3
+#include <stdio.h>
+struct T { long long a, b, c; } x = { 1, 2, 3 }, v = { 4, 5, 6 };
+int main(void) { __atomic_exchange(&x, &v, &v, 5); printf("%lld %lld\n", x.c, v.c); }
+//// all: a name in assembly with and without underscore
+//// 7
+#include <stdio.h>
+__asm__(".data\n.balign 4\n.globl both, _both\nboth: _both: .long 7\n.text\n");
+extern int both;
+int main(void) { printf("%d\n", both); }

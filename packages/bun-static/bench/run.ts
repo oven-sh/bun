@@ -60,7 +60,7 @@ async function buildCommand(w: Workload, variant: string, exe: string): Promise<
   }
   if (variant === "check") flags.push("--check");
   if (variant === "naive") flags.push("--without=values,stack,borrow");
-  return [process.execPath, join(root, "cli.ts"), entry, "-o", exe, "--keep", `${exe}.src`, ...flags];
+  return [values.bun, join(root, "cli.ts"), entry, "-o", exe, "--keep", `${exe}.src`, ...flags];
 }
 
 const cells = selected.flatMap(w =>
@@ -89,6 +89,7 @@ for (const w of selected) {
   const runnable = new Set(row.filter(cell => existsSync(cell.exe)));
   const args = w.input ? [...w.args, `${out}/${w.name}.input`] : w.args;
   if (w.input) await Bun.write(args.at(-1)!, w.input());
+  const fellBack = new Set<(typeof row)[number]>();
   let expected: string | undefined;
   for (let run = 0; run < +values.runs; run++) {
     for (const cell of run % 2 ? [...runnable].reverse() : runnable) {
@@ -104,6 +105,7 @@ for (const w of selected) {
         process.exitCode = 1;
         continue;
       }
+      if (!/^(jit|aot|rust)/.test(cell.variant) && !stderr.includes("cycle collections")) fellBack.add(cell);
       const collections = /cycle collections: (\d+)/.exec(stderr.toString())?.[1] ?? 0;
       cell.samples.push([...stderr.toString().split("\n").at(-1)!.split(" "), collections].map(Number));
     }
@@ -111,7 +113,9 @@ for (const w of selected) {
   let line = w.name.padEnd(16);
   for (const cell of row) {
     const [cpu, wall, kb, collections] = [0, 1, 2, 3].map(n => median(cell.samples.map(s => s[n])));
-    line += (runnable.has(cell) ? `${cpu.toFixed(3)} / ${(kb / 1024).toFixed(1)}` : "-").padEnd(16);
+    line += (
+      runnable.has(cell) ? `${cpu.toFixed(3)} / ${(kb / 1024).toFixed(1)}${fellBack.has(cell) ? "*" : ""}` : "-"
+    ).padEnd(16);
     const { variant, note, samples } = cell;
     if (runnable.has(cell))
       results.push({
@@ -122,6 +126,7 @@ for (const w of selected) {
         wall,
         mb: kb / 1024,
         collections,
+        fellBack: fellBack.has(cell),
         bytes: statSync(cell.exe).size,
         note,
         samples,
@@ -129,4 +134,5 @@ for (const w of selected) {
   }
   console.log(line);
 }
+console.log("* fell back to AOT");
 await Bun.write(`${out}/results.json`, JSON.stringify(results));

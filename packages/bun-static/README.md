@@ -1,17 +1,33 @@
 # bun-static
 
-An experiment: compile JavaScript and TypeScript to native code in which types, layouts and lifetimes are decided at
-compile time. The output contains no JavaScriptCore. It is not part of `bun compile`, and it accepts a subset of the language.
+An experimental tier above AOT, in which types, layouts and lifetimes are decided at compile time.
+It accepts a subset of the language, and runs before JavaScriptCore starts. `bun compile` does not call it yet.
+
+It needs Linux with glibc, and a Bun built from this checkout against a WebKit that has `aot/image/AOTStaticCode.h`
+(the branch of the same name in oven-sh/WebKit). `bun` below is that build.
 
 ```sh
+BUN_WEBKIT_PATH=<WebKit> bun run build:release:local   # in the repository's root
 bun install
-bun cli.ts app.ts -o app --explain   # Linux x64, needs clang (or $CC)
+bun cli.ts app.ts -o app --explain
 ```
 
 **The build runs the program's top-level code**, up to the first statement that touches the outside world.
 As with a build script, only compile code that you would run.
 With `--assume-env`, reading `process.env` does not count as touching it: the variables read are taken to be unset,
-and the executable refuses to start if one is set. An alias of `process.env` made during the build cannot be read at run time.
+and the static program does not start if one is set. An alias of `process.env` made during the build cannot be read at run time.
+
+## Tiers
+
+| What cannot be static                                   | By default                                          | With `--strict` |
+| ------------------------------------------------------- | --------------------------------------------------- | --------------- |
+| Found by the build                                      | The whole program is compiled with AOT              | A build error   |
+| Reached at run time, before any output                  | The program starts over in AOT, in the same process | Exit code 70    |
+| Reached after output, or after reading a pipe or device | **Exit code 70**                                    | Exit code 70    |
+
+`--allow-traps` moves most of the first row into the other two, so that a rare path does not cost the whole program its tier.
+Static code cannot call into the engine yet: there is no fallback for one function or one object.
+Neither tier loads `.env` or `bunfig.toml`. `BUN_STATIC_STATS=1` prints the reason for starting over.
 
 ## Design
 
@@ -21,7 +37,10 @@ and the executable refuses to start if one is set. An alias of `process.env` mad
 | Inference | `src/infer.ts`     | Every value's type, integer range and callee. TypeScript types are ignored |
 | Plan      | `src/plan.ts`      | Layouts, value classes, regions, which classes can form cycles             |
 | Ownership | `src/ownership.ts` | Borrows, moves and stack allocation                                        |
-| Emit      | `src/emit.ts`      | C, compiled together with `runtime/`                                       |
+| Emit      | `src/emit.ts`      | The low-level IR of `src/lir.ts`                                           |
+| Linearize | `src/linearize.ts` | Inlining and stack slots. B3 makes the machine code                        |
+
+The standard library is `runtime/`. The allocator, strings and tables are part of Bun, in `src/jsc/bindings/static_tier`.
 
 Each class gets the cheapest strategy that the compiler can prove correct:
 
@@ -40,7 +59,7 @@ a reference is borrowed if nothing that runs during its lifetime can overwrite a
 Four more things are moved out of run time:
 
 - **Property keys are types** (`src/keys.ts`). A computed key is a set of names where possible, and `to[k] = from[k]` is typed key by key.
-- **Patterns that the build knows become C** (`src/patterns.ts`). The others are interpreted.
+- **Patterns that the build knows become machine code** (`src/patterns.ts`). The others are interpreted.
 - **`s += x` appends in place** when the string has one owner, like Rust's `String`.
 - **Loops get an integer copy** (`src/integers.ts`), which jumps to the general copy when a guess fails.
 
@@ -76,7 +95,23 @@ those keys, or `@function` for the arrays, closures and empty objects made in it
 
 `--explain`, and the error when inference gives up, list where types first mix.
 
+## Results
+
+Against `bun compile` of the same build (release, LTO), with `--allow-traps --assume-env` and the signatures of `bench/signatures`.
+Geometric means of medians of 7 runs. The compiler was tuned on all of these programs. The ARM64 host was shared and busy.
+
+| Programs                              | x64 CPU | x64 peak MB | ARM64 CPU | ARM64 peak MB |
+| ------------------------------------- | ------- | ----------- | --------- | ------------- |
+| 28 npm packages that stay static      | 0.66x   | 65 → 7.3    | 0.64x     | 87 → 9.5      |
+| 4 npm packages that start over in AOT | 0.99x   | 62 → 59     | 1.01x     | 82 → 83       |
+| 10 from JetStream and acorn           | 1.03x   | 63 → 7.6    | 1.04x     | 80 → 9.3      |
+| 8 of `bench/programs`                 | 0.50x   | 191 → 17.5  | 0.59x     | 206 → 19.1    |
+
+On x64, six of the 28 are slower than AOT, lodash by 1.9x. crypto, navier-stokes and json are 2.5x to 2.9x slower.
+
 ## Results with signatures
+
+This section and the next measured an earlier back end, which generated C and linked no Bun.
 
 Measured at `4c4fb36eb`, in the same way as below. The signatures were written for these programs, so none is held out.
 28 of the 32 packages run, 22 of them without a collector (26 and 13 without signatures). Over the 28, CPU is 0.59 of Bun AOT's
@@ -189,23 +224,25 @@ CPU seconds over all threads / peak RSS in MB, median of 7 interleaved runs on 1
 - **Aborts when reached, which input can cause:** a computed key that finds a member of a built-in prototype
   (`words["constructor"]`), stack overflow, a store to something read-only, wrapper objects, `console.log` of an object,
   `for...in` or a computed key through a prototype made at run time,
-  a store at a negative index into an array of a value class, some case folding outside of ASCII, and the other `unsupported` messages in `runtime/`.
+  a store at a negative index into an array of a value class, some case folding outside of ASCII, and the other `unsupported` messages of the runtime.
 - **Differs silently:** the text of errors that the engine throws, some TDZ and `super()` errors, patched iteration
   protocols, and other corners. `test/corpus.ts` lists the programs that differ.
 - A weak collection keeps a key that is in a cycle, in a second weak collection or held by its value, until the collection is freed.
 - Every file is compiled as a strict module. There are no ropes, so prepending to a string in a loop is quadratic.
 - Generic code that mixes the types of unrelated objects can keep inference running for a very long time.
-- One thread. The heap is at a fixed address in the low 4 GB, so it has no ASLR. `Map` hashing is not seeded.
+- One thread. The code and the heap of at most 2.5 GB are at fixed addresses, so they have no ASLR. `Map` hashing is not seeded.
   An object with more references than its header can count is never freed.
 
 Known bugs:
 
-- Wrong answers: `instanceof` on host objects is false. An enumerable `stack` of an error is not listed. A computed store or
-  `Object.assign` passes by built-in accessors such as `lastIndex`, and by an inherited read-only property in a side table.
-  Some invalid run-time patterns throw no `SyntaxError`. A store to a typed array under the key `undefined` is dropped.
-- Needless aborts: a store to a sealed array, copying or overwriting an own `__proto__`, defining a computed key over an inherited
-  accessor or read-only property.
-- Needless refusals: a named import of a host accessor such as `argv`, `require` at run time, copying into `process.env`.
+- `test/test262.ts` lists the tests that give a wrong answer.
+- Needless aborts: most array methods on an object that is only like an array.
+- Needless aborts: `sort` and `fill` on a sealed array.
+- The static tier resolves the `development` export condition, and AOT does not.
+- The static tier ignores `tsconfig.json` for an entry that imports no file, and AOT does not.
+- `o[key] += await x` converts an object `key` twice.
+- The image is read from `/proc/self/exe`, so an executable that cannot read itself, or that `ld.so` starts, has no static tier.
+- Needless refusals: copying into `process.env`.
 
 ## Test and measure
 
@@ -215,7 +252,9 @@ bun test/fuzz.ts 0 500 graph   # or weak, keys, strings, numbers, patterns
 bun test/packages.ts <directory>
 bun test/inputs.ts <directory> odd
 bun test/corpus.ts results.json odd
+TEST262=<WebKit>/JSTests/test262 bun test/test262.ts results.json 0
 JETSTREAM=<WebKit>/PerformanceTests/JetStream2 bun bench/run.ts --bun <release bun>
 ```
 
+An AddressSanitizer build maps the tier reliably only under `setarch -R`.
 A Bun that links the system's shared ICU starts with 60 MB more resident memory, which makes it an unfair baseline.

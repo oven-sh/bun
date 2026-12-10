@@ -1,14 +1,17 @@
 import { afterAll, describe, expect, test } from "bun:test";
 import { join } from "node:path";
-import { bunEnv, bunExe, isLinux, tempDir } from "../../../test/harness";
+import { bunEnv, bunExe, isASAN, tempDir } from "../../../test/harness";
 
 const root = join(import.meta.dir, "..");
-const suite = describe.concurrent.skipIf(!isLinux || process.arch !== "x64" || !Bun.which(process.env.CC ?? "clang"));
+const hasTier = Bun.spawnSync([bunExe(), "--static-tier", "--describe"], { env: bunEnv }).stdout.includes("INTERFACE");
+const suite = describe.concurrent.skipIf(!hasTier);
 const directory = tempDir("bun-static", {});
 afterAll(() => directory[Symbol.dispose]());
 let count = 0;
 
 async function run(...cmd: string[]) {
+  // Such a build has a brk heap, which the kernel may place among the fixed addresses of the tier.
+  if (isASAN) cmd.unshift("setarch", "-R");
   await using proc = Bun.spawn({ cmd, stderr: "pipe", env: bunEnv });
   const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
   return { stdout, stderr, exitCode };
@@ -39,7 +42,10 @@ async function agrees(declarations: string, body: string, ...flags: string[]) {
 /** For programs that allocate more than there are addresses, which --check never reuses. */
 async function unchecked(body: string) {
   const { exe } = await build("", body);
-  expect(await run(bunExe(), join(root, "cli.ts"), `${exe}.ts`, "-o", exe)).toMatchObject({ stderr: "", exitCode: 0 });
+  expect(await run(bunExe(), join(root, "cli.ts"), `${exe}.ts`, "-o", exe, "--image")).toMatchObject({
+    stderr: "",
+    exitCode: 0,
+  });
   return exe;
 }
 
@@ -407,7 +413,8 @@ suite("signatures", () => {
 
   test("acyclic leaves the collector out", async () => {
     const { exe } = await build(TREE, "console.log(!leaf());");
-    const compile = (...flags: string[]) => run(bunExe(), join(root, "cli.ts"), `${exe}.ts`, "-o", exe, ...flags);
+    const compile = (...flags: string[]) =>
+      run(bunExe(), join(root, "cli.ts"), `${exe}.ts`, "-o", exe, "--image", ...flags);
     expect((await compile()).stdout).toEndWith("cycle collector linked\n");
     expect((await compile(await signed("weak Tree.parent\nacyclic"))).stdout).toEndWith("no collector\n");
     expect(await run(exe)).toEqual({ stdout: "false\n", stderr: "", exitCode: 0 });
@@ -457,6 +464,138 @@ suite("signatures", () => {
       "const start = Date.now(), A = (() => class {})();",
       "console.log(!new A(), Date.now() >= start);",
       await signed("build Date.now"),
+    );
+  });
+});
+
+suite("conformance", () => {
+  const SHOW = "function show(f) { try { console.log(JSON.stringify(f())); } catch (e) { console.log(e.name); } }";
+  // prettier-ignore
+  test.each([
+    ["parameters before their initialization", "", ["((a = a) => a)()", "((a = b, b = n) => a)()", "((a, b = a) => b)(n)", "{ const { a = b, b = n } = {}; return a; }"]],
+    ["a default does not see the body's variables", "let x = 1; function f(g = () => x) { var x = 2; x++; return [g(), x]; }", ["f()"]],
+    ["derived constructors", "class A {} class B extends A { constructor(k) { if (k === 0) this.x = 1; if (k !== 1) super(); if (k === 2) super(); if (k === 3) return 1; } }", [0, 1, 2, 3, 4].map(k => `new B(${k})`)],
+    ["a key is converted once", "", ["{ let calls = 0; const o = { a: n }, k = { toString: () => (calls++, 'a') }; o[k] += 1; o[k]++; o[k] &&= 9; return [o, calls]; }"]],
+    ["callbacks are checked first", "", ["[].map(n)", "new Map().forEach(n)", "[].sort(null)", "new Promise(n)", "show.bind.call(n)", "[].keys.call(null)"]],
+    ["entries are objects", "", ["new Map([n])", "Object.fromEntries(['a' + n])"]],
+    ["invalid patterns", "", ["(?i)a", "(?ii:a)", "(?-:a)", "{1}", "a{1}{2}", "(?", "a{", "\\u{41zz}", "\\x1", "[\\d-a]", "\\01"].flatMap(p => ["", "u"].map(f => `!new RegExp(${JSON.stringify(p)}.slice(n - 2), '${f}')`))],
+    ["an own __proto__", "const parse = n => JSON.parse(`{\"__proto__\":${n}}`);", ["({ ...parse(n) })", "Object.fromEntries(Object.entries(parse(n)))", "{ const o = parse(n); for (const k in o) o[k] = 5; return o; }"]],
+    ["sealed objects", "const a = Object.seal([0]), o = Object.seal({ a: 1 });", ["(a[0] = n, a)", "delete o['k' + n]"]],
+    ["defining over what is inherited", "const base = Object.freeze({ k2: 1 });", ["Object.defineProperty(Object.create(base), 'k' + n, { value: 5, enumerable: true })"]],
+    ["errors", "function E(m) { this.message = this.stack = m; } E.prototype = Object.create(Error.prototype); class P extends Error { stack = []; }", ["new E(n)", "new P('m')", "Error.prototype.toString.call({})"]],
+    ["host prototypes", "import { EventEmitter } from 'node:events'; import { Readable } from 'node:stream';", ["Buffer.prototype instanceof Uint8Array", "Readable.prototype instanceof EventEmitter", "DOMException.prototype instanceof Error"]],
+    ["modules at run time", "import { argv } from 'node:process';", ["argv.length", "require('node:path').sep"]],
+    ["names", "class A { #m() {} static get name() { throw 1; } f() { return this.#m.name; } }", ["new A().f()"]],
+    ["the host", "import { readFileSync } from 'node:fs';", ["process.arch", "{ try { readFileSync('/proc/self/mem', 'utf8'); } catch (e) { return e.code; } }"]],
+    ["an offset is converted once", "", ["{ let calls = 0; new DataView(new ArrayBuffer(n)).setInt8({ valueOf: () => calls++ }, n); return calls; }"]],
+    ["a key in a generator", "function* g(o, k) { o[k] += 1; yield o; }", ["{ let calls = 0; return [...g({ a: n, b: 9 }, { toString: () => 'ab'[calls++] })]; }"]],
+    ["in on a closure", "", ["'name,length'.slice(n - 2).split(',').map(k => k in (() => n))"]],
+    ["buffers", "class B extends ArrayBuffer {}", ["new B(n).byteLength", "new Float64Array(1).fill({ valueOf: () => n })[0]"]],
+  ])("%s", async (_, declarations, expressions) => {
+    await agrees(declarations + SHOW, expressions.map(e => `show(() => ${e});`).join("\n"));
+  });
+
+  // prettier-ignore
+  test.each([
+    ["a computed name on a typed array", "new Int32Array(1)[[0, undefined][n - 1]] = 1;"],
+    ["storing an object in a typed array", "new Float64Array(1)[0] = { n };"],
+    ["a computed store to an accessor", "Object.assign(/a/g, { lastIndex: n });"],
+    ["an array method on something else", "[].pop.call({ length: NaN });"],
+    ["changing a read-only property", "delete Object.freeze(() => n).name;"],
+    ["require.cache", "console.log(typeof require.cache, require('node:path').sep);"],
+    ["changing a read-only property", "const a = [1]; a[-n] = 5; Object.freeze(a); delete a[-n];"],
+    ["wrapper objects", "Number.prototype.toString();"],
+    ["extending Promise", "Promise.resolve.call(main, n);"],
+    ["changing a built-in object", "Promise.resolve().then = n;"],
+    ["reflecting on a built-in property", "Object.getOwnPropertyDescriptor(() => n, 'name');"],
+  ])("unsupported: %s", async (message, body) => {
+    const { exe } = await build("", body, "--allow-traps");
+    expect(await run(exe)).toEqual({ stdout: "", stderr: expect.stringContaining(message), exitCode: 70 });
+  });
+});
+
+suite("tiers", () => {
+  async function executable(source: string, ...flags: string[]) {
+    const exe = join(String(directory), `${count++}`);
+    await Bun.write(`${exe}.js`, `const n = process.argv.length;\n${source}`);
+    return { exe, ...(await run(bunExe(), join(root, "cli.ts"), `${exe}.js`, "-o", exe, ...flags)) };
+  }
+  const traced = (...cmd: string[]) => run("env", "BUN_STATIC_STATS=1", ...cmd);
+  const STATIC = "cycle collections: 0\n";
+  const RARE = `import { readFileSync } from "node:fs";
+    const mode = process.argv[2];
+    if (mode === "late") console.log("once");
+    if (mode === "device") readFileSync("/dev/null", "utf8");
+    if (mode === "deep") try { if (n > 2) (function down(k) { return k < 0 ? 0 : down(k + 1) + 1; })(0); } catch (e) { console.log(e.name); }
+    console.log(mode ? new Function("return 6 * 7")() : n);`;
+
+  test("a rare path starts over in AOT, unless that could be noticed", async () => {
+    const { exe, stderr } = await executable(RARE, "--allow-traps");
+    expect(stderr).toBe("");
+    expect(await traced(exe)).toEqual({ stdout: "2\n", stderr: STATIC, exitCode: 0 });
+    expect(await run(exe, "early")).toEqual({ stdout: "42\n", stderr: "", exitCode: 0 });
+    expect(await traced(exe, "deep")).toEqual({
+      stdout: "RangeError\n42\n",
+      stderr: "falling back: unsupported: stack overflow\n",
+      exitCode: 0,
+    });
+    expect(await run(exe, "late")).toMatchObject({ stdout: "once\n", exitCode: 70 });
+    expect(await run(exe, "device")).toMatchObject({ stdout: "", exitCode: 70 });
+    expect((await run("env", "BUN_BE_BUN=1", exe, "-p", "1 + 4")).stdout).toBe("5\n");
+  });
+
+  test("a program that cannot be static is compiled with AOT", async () => {
+    const { exe, stderr } = await executable("console.log(String(2n ** BigInt(32 * n)));");
+    expect(stderr).toStartWith("note: compiled with AOT");
+    expect(await traced(exe)).toEqual({ stdout: "18446744073709551616\n", stderr: "", exitCode: 0 });
+  });
+
+  test("--strict makes that an error", async () => {
+    const { exe, stderr, exitCode } = await executable(RARE, "--strict");
+    expect(stderr).toStartWith("error: unsupported:");
+    expect(await Bun.file(exe).exists()).toBe(false);
+    expect(exitCode).toBe(1);
+  });
+
+  test("--strict has nothing to fall back to at run time", async () => {
+    const { exe } = await executable(RARE, "--strict", "--allow-traps");
+    expect(await traced(exe)).toEqual({ stdout: "2\n", stderr: STATIC, exitCode: 0 });
+    expect(await run(exe, "early")).toMatchObject({ stdout: "", exitCode: 70 });
+  });
+
+  test("both tiers see the environment of the run", async () => {
+    const { exe } = await executable(
+      `console.log(process.env.NODE_ENV, n > 2 ? new Function("return 1")() : 0);`,
+      "--allow-traps",
+    );
+    expect((await run("env", "NODE_ENV=staging", exe)).stdout).toBe("staging 0\n");
+    expect((await run("env", "NODE_ENV=staging", exe, "rare")).stdout).toBe("staging 1\n");
+  });
+
+  test("a bad signature file is no reason to fall back", async () => {
+    await Bun.write(`${directory}/bad.sig`, "garbage here");
+    expect(await executable("", "--signatures", `${directory}/bad.sig`)).toMatchObject({
+      stderr: expect.stringContaining("it is not a rule"),
+      exitCode: 1,
+    });
+  });
+
+  test.each(["--strict", "--allow-traps"])(
+    "what an executable built with %s compiles is its own program",
+    async flag => {
+      const { exe } = await executable("console.log(6, n);", flag);
+      await Bun.write(`${exe}.js`, "const n = process.argv.length;\nconsole.log(7, n);");
+      await run("env", "BUN_BE_BUN=1", exe, "compile", `${exe}.js`, "--outfile", `${exe}.next`);
+      expect(await run(`${exe}.next`)).toEqual({ stdout: "7 2\n", stderr: "", exitCode: 0 });
+    },
+  );
+
+  test("arguments on the stack", async () => {
+    const names = Array.from({ length: 24 }, (_, n) => `a${n}`);
+    const values = names.map((_, n) => [`n + ${n}`, `n / ${n + 2}`, `n > ${n}`, `n * 1.${n}`][n % 4]);
+    await agrees(
+      `function f(k, ${names}) { return k ? f(k - 1, ${names}) + k : [${names}].join(); }`,
+      `console.log(f(n, ${values}));`,
     );
   });
 });

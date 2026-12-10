@@ -48,6 +48,8 @@ import { slash } from "./shell.ts";
  * Paths are repo-root-relative; matched against `relative(cwd, abs)`.
  */
 const noUnify: readonly string[] = [
+  // Its macros have short names, and its pragmas hold to the end of the file.
+  "src/jsc/bindings/BunStaticTier.cpp",
   // Heavy single-file TUs that already saturate a core. Bundling them with
   // siblings would serialize work that should run in parallel.
   "src/jsc/bindings/ZigGlobalObject.cpp",

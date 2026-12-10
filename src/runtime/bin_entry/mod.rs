@@ -138,6 +138,9 @@ pub(crate) extern "C" fn __lsan_default_suppressions() -> *const core::ffi::c_ch
 /// the entire process — guaranteed by the C runtime that calls this symbol.
 #[unsafe(no_mangle)]
 pub(crate) unsafe extern "C" fn main(argc: c_int, argv: *const CStrRef<'static>) -> c_int {
+    // SAFETY: these are the arguments of `main`.
+    unsafe { crate::cli::static_tier::run_embedded(argc, argv.cast()) };
+
     // Before the first allocation. With glibc that one comes before `main`, and so does this call.
     #[cfg(any(
         target_os = "android",

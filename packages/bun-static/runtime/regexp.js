@@ -139,16 +139,17 @@ class PatternCompiler {
       if (this.unicode && "pPu".includes(letter) && this.eat("{")) {
         if (letter === "u") c = this.number(16, 99);
         else this.needsTables = true;
-        this.until("}");
+        if (!this.until("}") !== (letter === "u")) this.invalid();
       } else if (letter === "x" || letter === "u") {
         const digits = letter === "x" ? 2 : 4;
         const value = this.number(16, digits);
-        this.at === start + digits ? (c = value) : (this.at = start);
+        this.at === start + digits ? (c = value) : this.unicode ? this.invalid() : (this.at = start);
         if (this.unicode && c >> 10 === 0x36 && this.eat("\\u")) {
           const low = this.number(16, 4);
           low >> 10 === 0x37 ? (c = ((c - 0xd7c0) << 10) | (low & 1023)) : (this.at = start + digits);
         }
       } else if ("btnvfr".includes(letter)) c = 8 + "btnvfr".indexOf(letter);
+      else if (this.unicode && digitValue(letter === "0" ? this.source.charCodeAt(this.at) : c) < 10) this.invalid();
       else if (letter === "0") c = Math.max(this.number(8, 2), 0);
       else if (letter === "c" || digitValue(c) < 10) this.error = "control and octal escapes in a pattern";
       else if (this.unicode && !"^$\\.*+?()[]{}|/-".includes(letter)) this.invalid();
@@ -182,7 +183,8 @@ class PatternCompiler {
       if (this.source.charAt(this.at + 1) === "]" || !this.eat("-")) extend(ranges, from);
       else {
         const to = this.character();
-        if (from[0] !== from[1] || to[0] !== to[1]) pair(45, 45, extend(extend(ranges, from), to));
+        if (from[0] !== from[1] || to[0] !== to[1])
+          this.unicode ? this.invalid() : pair(45, 45, extend(extend(ranges, from), to));
         else from[0] > to[0] ? this.invalid() : pair(from[0], to[0], ranges);
       }
     }
@@ -199,7 +201,12 @@ class PatternCompiler {
       if ([...name].some(c => digitValue(c.charCodeAt(0)) > 35 && !"_$".includes(c))) this.error = "this group name";
       if (this.names.includes(name)) this.error = "duplicate group names";
       this.names[group] = name;
-    } else if (this.eat("?")) this.error = "modifiers in a pattern";
+    } else if (group && this.eat("?")) {
+      const modifiers = this.until(":");
+      if (modifiers === "-" || [...modifiers].some((c, n) => !"ims-".includes(c) || modifiers.indexOf(c) < n))
+        this.invalid();
+      this.error = "modifiers in a pattern";
+    }
     const before = this.groups;
     const backward = this.backward;
     if (look >= 0) this.backward = behind >= 0;
@@ -222,6 +229,12 @@ class PatternCompiler {
     if (this.eat("(")) return this.group();
     if ((this.unicode ? "*+?{}]" : "*+?").includes(this.source.charAt(this.at)) || (this.unicode && this.eat("\\-")))
       this.invalid();
+    const before = this.at;
+    if (this.eat("{") && this.number(10, 99) >= 0) {
+      if (this.eat(",")) this.number(10, 99);
+      if (this.eat("}")) this.invalid();
+    }
+    this.at = before;
     const digit = digitValue(this.source.charCodeAt(this.at + 1));
     const named = (this.unicode || this.source.includes("(?<")) && this.eat("\\k<");
     if (named || (digit > 0 && digit < 10 && this.eat("\\"))) {
@@ -306,7 +319,7 @@ class Pattern {
     "use shared";
     const flags = [..."dgimsuvy"].filter(flag => given.includes(flag)).join("");
     const compiler = new PatternCompiler(source, flags);
-    if (flags.length !== given.length) compiler.invalid();
+    if (flags.length !== given.length || flags.includes("uv")) compiler.invalid();
     if (flags.includes("v") || flags.includes("d")) compiler.error = "the pattern flags d and v";
     const body = pair(MATCH, 0, extend(compiler.unicode ? pair(BOUNDARY, 2) : newList(), compiler.alternatives()));
     if (compiler.at < source.length) compiler.invalid();
@@ -350,6 +363,8 @@ function recentPattern(source, flags) {
 const patternFor = (source, flags) => $fold(knownPattern, source, flags) ?? recentPattern(source, flags);
 
 __native(RegExp, function (source, flags) {
+  if ($is(source, "object") && !(source instanceof RegExp) && source[Symbol.match])
+    $c_sys_trap("an object in place of a pattern");
   if (!(this instanceof RegExp))
     return source instanceof RegExp && flags === undefined ? source : new RegExp(source, flags);
   if (source === INTERNAL) this.$$pattern = flags;

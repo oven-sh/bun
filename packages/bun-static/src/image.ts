@@ -3,9 +3,10 @@
 import type { Class } from "./infer";
 import { flagsOf, type Plan, type Rep } from "./plan";
 import type { Key } from "./snapshot";
+import { RUNTIME } from "./runtime";
 
-const IMAGE = 0x10000000;
-const IMAGE_LIMIT = 0x08000000;
+const { IMAGE, SEGMENT } = RUNTIME;
+const IMAGE_LIMIT = RUNTIME.CODE - IMAGE;
 const IMMORTAL = 0x80000000;
 export const STRING_TAG = 8;
 const HOLE = Symbol("hole");
@@ -49,6 +50,9 @@ export class Image {
     const at = this.reserve(4 * words.length);
     new Uint32Array(this.#view.buffer, at - IMAGE).set(words);
     return at;
+  }
+  bytes(bytes: ArrayLike<number>): number {
+    return this.#bytes(Uint8Array.from(bytes).buffer);
   }
   /** As `key_of`. */
   key(key: Key): number {
@@ -154,7 +158,7 @@ export class Image {
   }
 
   /** `atoms` is the table that `interned` searches. */
-  finish(): { bytes: Uint8Array; atoms: number; mask: number } {
+  finish() {
     const { plan } = this;
     for (const object of this.#pending as any[]) {
       const at = this.address(object);
@@ -180,6 +184,12 @@ export class Image {
       words[at & mask] = this.address(text);
     }
     const atoms = this.array(words);
-    return { bytes: new Uint8Array(this.#view.buffer, 0, (this.#size + 4095) & ~4095), atoms, mask };
+    const objects = this.array([...this.objects.map(([, at]) => at), 0]);
+    return {
+      data: new Uint8Array(this.#view.buffer, 0, (this.#size + SEGMENT) & -SEGMENT),
+      atoms,
+      atom_mask: mask,
+      objects,
+    };
   }
 }

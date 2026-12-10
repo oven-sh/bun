@@ -27,6 +27,11 @@ export interface Global {
   constant: boolean;
 }
 export type Key = string | symbol;
+/** Runs no getter. */
+export function functionName(f: unknown): string | undefined {
+  const name = Object.getOwnPropertyDescriptor(Object(f), "name")?.value;
+  return typeof name === "string" ? name : undefined;
+}
 export const isHidden = (key: Key) => typeof key === "string" && key.startsWith(HIDDEN);
 
 const ENV = "(__code,__value)=>eval(__code)";
@@ -167,7 +172,7 @@ export class Snapshot {
     if (run(this.done) !== this.done.length) {
       this.done = program.statements.slice(0, count);
       this.rest = program.statements.slice(count);
-      if (run(this.done) !== count) throw new Error("module initialization is not deterministic");
+      if (run(this.done) !== count) throw new Error("unsupported: module initialization that is not deterministic");
     }
     for (const [o, members] of this.library) {
       for (const key of Reflect.ownKeys(members)) {
@@ -189,7 +194,9 @@ export class Snapshot {
     this.natives = new Map();
     this.hosts = new Set();
     this.builtins = new Set();
+    const counterparts = new Map<object, object>();
     for (const name of Object.getOwnPropertyNames(realm)) {
+      counterparts.set((globalThis as any)[name]?.prototype, realm[name]?.prototype);
       for (let o = realm[name]?.prototype; o; o = Object.getPrototypeOf(o)) this.builtins.add(o);
     }
     let reached = 0;
@@ -205,7 +212,10 @@ export class Snapshot {
         for (const f of [value, get, set]) {
           if (typeof f !== "function" || closures.has(f)) continue;
           const id = /\/\*@(\d+)\*\/\}$/.exec(Function.prototype.toString.call(f));
-          if (id) closures.set(f, { fn: functions[+id[1]], env, home });
+          if (!id) continue;
+          const fn = functions[+id[1]];
+          closures.set(f, { fn, env, home });
+          if (fn.node.parent.key?.isMethod) Object.defineProperty(f, "name", { value: `#${fn.name}` });
         }
       }
       return home;
@@ -225,8 +235,14 @@ export class Snapshot {
       standIns.set(real, out);
       this.standIns.add(out);
       if (callable) Object.defineProperties(out, { name: { value: real.name }, length: { value: real.length } });
-      if (callable && real.prototype) mirror(real.prototype, `${path}.prototype`, out.prototype);
+      if (callable && real.prototype) out.prototype = mirror(real.prototype, `${path}.prototype`, out.prototype);
       Object.defineProperties(out, ours);
+      const parent = !callable && Object.getPrototypeOf(real);
+      if (parent)
+        Object.setPrototypeOf(
+          out,
+          counterparts.get(parent) ?? (this.builtins.has(parent) ? parent : mirror(parent, `${path}.__proto__`)),
+        );
       for (
         let o = real;
         o && o !== Object.prototype && o !== realm.Object.prototype && o !== Function.prototype;
@@ -265,8 +281,10 @@ export class Snapshot {
     for (const name of intrinsics) realm[name] = outside;
     Object.assign(realm, {
       __mirror: mirror,
+      __isBuiltin: isBuiltin,
       __types: types,
       __now: () => this.#buildTime ?? outside(),
+      __arch: process.arch,
       __versions: process.versions,
       __environment: () => (this.assumeEnv ? environment : outside()),
       __module: (name: string) =>
@@ -335,6 +353,8 @@ export class Snapshot {
     const library = [
       realm,
       realm.Math,
+      realm.Promise,
+      realm.Promise.prototype,
       realm.Number,
       realm.Object,
       realm.String,

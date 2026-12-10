@@ -6,6 +6,8 @@ const { values, positionals } = parseArgs({
   allowPositionals: true,
   options: {
     "outfile": { type: "string", short: "o" },
+    "strict": { type: "boolean" },
+    "image": { type: "boolean" },
     "explain": { type: "boolean" },
     "check": { type: "boolean" },
     "no-collector": { type: "boolean" },
@@ -22,14 +24,16 @@ if (
   !values.outfile ||
   without.some(name => !/^(values|stack|borrow|regions|integers|patterns)$/.test(name))
 ) {
-  console.error(`usage: bun cli.ts <entry> -o <outfile> [--explain] [--check] [--no-collector] [--allow-traps]
+  console.error(`usage: bun cli.ts <entry> -o <outfile> [--strict] [--image] [--explain] [--check] [--no-collector] [--allow-traps]
   [--signatures <file>] [--assume-env] [--without values,stack,borrow,regions,integers,patterns] [--keep <directory>]`);
   process.exit(2);
 }
 
 try {
-  const { emitter, source } = await compile(positionals[0], {
+  const result = await compile(positionals[0], {
     outfile: values.outfile,
+    strict: values.strict,
+    image: values.image,
     check: values.check,
     noCollector: values["no-collector"],
     allowTraps: values["allow-traps"],
@@ -38,6 +42,11 @@ try {
     without,
     keep: values.keep,
   });
+  if (typeof result === "string") {
+    console.error(`note: compiled with AOT instead of statically, which --strict makes an error:\n${result}`);
+    process.exit(0);
+  }
+  const { emitter, source } = result;
   if (values.explain) console.log(explain(emitter, source));
   const counts = [...Map.groupBy(strategies(emitter).values(), s => s)].map(([name, list]) => `${list.length} ${name}`);
   const { instances, cyclic } = emitter.plan;

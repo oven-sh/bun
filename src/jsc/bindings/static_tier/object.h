@@ -1,3 +1,4 @@
+// clang-format off
 // Properties that are found by key at run time.
 
 // A key is an integer n as 2n + 1, a string or symbol of the image, or a heap string that equals none of those.
@@ -25,7 +26,7 @@ PURE i64 spelled_integer(P s) {
 INLINE P interned(P s) {
   if ((u64)s < HEAP) return s;
   for (u32 hash = str_hash(s), at = hash;; at++) {
-    P atom = R_P(((R*)ATOMS)[at & ATOM_MASK]);
+    P atom = R_P(((R*)R_P(program.atoms))[at & program.atom_mask]);
     if (!atom) return s;
     if (EXTRA(atom) >> 3 == hash && LEN(atom) == LEN(s) && str_matches(atom, s, 0)) return atom;
   }
@@ -67,18 +68,15 @@ INLINE u32 image_lookup(R set, Key key) {
   }
 }
 
-// As an index. What is not an integer is out of bounds, and is no key either.
+// What is not an integer is out of bounds as an index.
 #define NO_INDEX ((u64)INT64_MIN)
-INLINE u64 f64_index(f64 x) { return LIKELY(f64_i64(x) == x) ? f64_i64(x) : NO_INDEX; }
-INLINE u64 N_index(N x) { return x == INT64_MIN + 6 ? 0 : x; }
 OUTLINE u64 name_index(V name) {
   Key key = key_of(name);
   if (key & 1) return (i32)key >> 1;
-  if (image_lookup(SEQUENCE_KEYS, key)) die("unsupported: a computed name on an array or a primitive");
+  if (image_lookup(program.sequence_keys, key)) die("unsupported: a computed name on an array or a primitive");
   key_release(key);
   return NO_INDEX;
 }
-INLINE u64 V_index(V v) { return LIKELY(V_is_number(v)) ? f64_index(V_f64(v)) : v < 16 ? NO_INDEX : name_index(v); }
 
 // Side tables hold the properties that have no fixed offset, in insertion order. A deleted entry has no key.
 
@@ -109,7 +107,7 @@ OUTLINE Entry* table_search(Table* t, Key key) {
   }
   if (!t->index) {
     u64 bytes = 4 * (index_mask(t) + 1ul);
-    t->index = P_R(memset(alloc(bytes), 0, bytes));
+    t->index = P_R((P)memset(alloc(bytes), 0, bytes));
     EACH_ENTRY(e, t) index_insert(t, e);
   }
   for (u32 at = entry_hash(key);; at++) {
@@ -124,18 +122,10 @@ INLINE Entry* table_find(Table* t, Key key) {
     if (e->key == key) return e;
   return 0;
 }
-// Where each field was last found.
-static u32 table_hints[4096];
 OUTLINE V table_get_slow(Table* t, Key key, u32 hint) {
   Entry* e = table_find(t, key);
-  if (e) table_hints[hint] = e - t->entries;
+  if (e) state.table_hints[hint] = e - t->entries;
   return e ? e->value : HOLE;
-}
-static inline V table_get(TableRef* ref, Key key, u32 hint) {
-  Table* t = TABLE(ref);
-  if (!t) return HOLE;
-  u32 n = table_hints[hint];
-  return LIKELY(n < t->length && t->entries[n].key == key) ? t->entries[n].value : table_get_slow(t, key, hint);
 }
 INLINE void table_dealloc(Table* t) {
   if (t && t->index) dealloc(R_P(t->index));
@@ -145,7 +135,7 @@ OUTLINE Table* table_grow(Table* t) {
   u64 capacity = 2;
   EACH_ENTRY(e, t) capacity += 2;
   Table* grown = (Table*)alloc(sizeof(Table) + capacity * sizeof(Entry));
-  *grown = (Table) { 0, capacity };
+  *grown = Table { 0, capacity };
   EACH_ENTRY(e, t) grown->entries[grown->length++] = *e;
   table_dealloc(t);
   return grown;
@@ -154,9 +144,9 @@ OUTLINE void table_set(TableRef* ref, Key key, u32 hint, V value) {
   Table* t = TABLE(ref);
   if (!t) {
     ref->table = P_R((P)(t = (Table*)alloc(sizeof(Table) + 4 * sizeof(Entry))));
-    *t = (Table) { 0, 4 };
+    *t = Table { 0, 4 };
   } else {
-    u32 n = table_hints[hint];
+    u32 n = state.table_hints[hint];
     Entry* found = n < t->length && t->entries[n].key == key ? &t->entries[n] : table_find(t, key);
     if (found) {
       V old = found->value;
@@ -166,7 +156,7 @@ OUTLINE void table_set(TableRef* ref, Key key, u32 hint, V value) {
     if (t->length == t->capacity) ref->table = P_R((P)(t = table_grow(t)));
   }
   if (key_on_heap(key)) retain(R_P(key));
-  t->entries[table_hints[hint] = t->length++] = (Entry) { key, value };
+  t->entries[state.table_hints[hint] = t->length++] = Entry { key, value };
   if (t->index) index_insert(t, &t->entries[t->length - 1]);
 }
 static void table_delete(TableRef* ref, Key key) {
@@ -182,9 +172,6 @@ OUTLINE void table_destroy(Table* t, int depth) {
     V_release(e->value, depth);
   }
   table_dealloc(t);
-}
-INLINE void table_free(TableRef* ref, int depth) {
-  if (ref->table) table_destroy(TABLE(ref), depth);
 }
 INLINE void table_visit(TableRef* ref, void visit(P)) {
   EACH_ENTRY(e, TABLE(ref)) if (V_is_ref(e->value)) visit(V_P(e->value));
@@ -208,12 +195,16 @@ typedef struct Description {
   // `index` leads from a key to its member. `builtins` has the keys of built-in prototypes, whose values are not compiled in.
   R members, index, builtins, proto;
   u32 table, attributes;
-  B error, unordered, delegates;
+  // The keys that an error does not list, and those of own properties that have no member. Either may be 0.
+  R error, implicit;
+  u32 unordered, delegates, weakly_held;
+  R name;
 } Description;
-static const Description descriptions[TAG_COUNT];
+#define DESCRIPTIONS ((const Description*)R_P(program.descriptions))
+static B is_weakly_held(P o) { return DESCRIPTIONS[TAG(o)].weakly_held; }
 INLINE const Description* DESCRIPTION(P o) {
-  if (UNLIKELY(!descriptions[TAG(o)].index)) die("unsupported: a computed member of a host API");
-  return &descriptions[TAG(o)];
+  if (UNLIKELY(!DESCRIPTIONS[TAG(o)].index)) die("unsupported: a computed member of a host API");
+  return &DESCRIPTIONS[TAG(o)];
 }
 #define EACH_MEMBER(m, o) for (const Member* m = (Member*)R_P(DESCRIPTION(o)->members); m->key; m++)
 
@@ -226,7 +217,7 @@ INLINE V member_get(P o, const Member* m) {
   case REP_i32: return i64_V(UNTYPED(i32, o));
   case REP_N32: return N_V(N32_N(UNTYPED(N32, o)));
   case REP_f64: return f64_V(UNTYPED(f64, o));
-  case REP_WEAK: return weak_load(UNTYPED(R, o), WEAK_RULE);
+  case REP_WEAK: return weak_load(UNTYPED(R, o), program.weak_rule);
   case REP_V: return UNTYPED(V, o);
   }
   return N_V(UNTYPED(N, o));
@@ -276,9 +267,13 @@ OUTLINE V reflect_get(P o, V name, B known_own) {
   if (known_own && value == HOLE) die("unsupported: a property was deleted while a built-in was walking the object");
   return value == HOLE ? 0 : value;
 }
+INLINE void check_explicit(P o, Key key) {
+  if (UNLIKELY(DESCRIPTION(o)->implicit) && image_lookup(DESCRIPTION(o)->implicit, key)) die("unsupported: reflecting on a built-in property");
+}
 OUTLINE B reflect_has(P o, V name, B own) {
   Key key = key_of(name);
   V value = lookup(o, key, own, true);
+  if (value == HOLE) check_explicit(o, key);
   key_release(key);
   return value != HOLE;
 }
@@ -295,17 +290,18 @@ INLINE u32 flags_of(P o, Key key, const Member* m) {
   u32 flags = m ? m->flags : 0;
   Table* t = DESCRIPTION(o)->attributes ? TABLE(attributes_ref(o)) : 0;
   if (UNLIKELY(t)) flags |= listed_flags(t, key);
-  return flags | (DESCRIPTION(o)->error && image_lookup(ERROR_KEYS, key) && !table_find(t, key) ? UNLISTED : 0);
+  return flags | (DESCRIPTION(o)->error && image_lookup(DESCRIPTION(o)->error, key) && !table_find(t, key) ? UNLISTED : 0);
 }
-COLD _Noreturn void read_only(void) { die("unsupported: changing a read-only property, or an object that is not extensible"); }
+[[noreturn]] RARE void read_only(void) { die("unsupported: changing a read-only property, or an object that is not extensible"); }
 OUTLINE void check_change(TableRef* attributes, V name, B exists, B deletes) {
   Key key = key_of(name);
-  if (listed_flags(TABLE(attributes), key) & (deletes ? PERMANENT : exists ? READ_ONLY : READ_ONLY | CLOSED)) read_only();
+  if (listed_flags(TABLE(attributes), key) & (deletes ? exists * PERMANENT : exists ? READ_ONLY : READ_ONLY | CLOSED)) read_only();
   if (deletes) table_delete(attributes, key);
   key_release(key);
 }
 static i64 get_attributes(P o, V name) {
   Key key = name ? key_of(name) : WHOLE;
+  check_explicit(o, key);
   u32 flags = flags_of(o, key, find_member(o, key));
   key_release(key);
   return flags;
@@ -319,15 +315,22 @@ static void set_attributes(P o, V name, u32 flags) {
   key_release(key);
 }
 
+// The attributes of the property that a store would change or hide.
+INLINE u32 flags_for_store(P o, Key key, const Member* m, B defines) {
+  for (;; m = find_member(o = R_P(DESCRIPTION(o)->proto), key)) {
+    if (m ? m->flags || member_exists(o, m) : (DESCRIPTION(o)->attributes || DESCRIPTION(o)->proto) && table_find(table_of(o), key)) return flags_of(o, key, m);
+    if (defines) return 0;
+    if (DESCRIPTION(o)->proto) continue;
+    u32 flags = image_lookup(DESCRIPTION(o)->builtins, key);
+    return flags && !table_find(table_of(o), key) ? flags : 0;
+  }
+}
 INLINE void store_key(P o, Key key, V value, B defines) {
-  const Member *own = find_member(o, key), *m = own && (own->flags || member_exists(o, own)) ? own : 0;
-  P holder = o;
-  while (!m && DESCRIPTION(holder)->proto) m = find_member(holder = R_P(DESCRIPTION(holder)->proto), key);
-  if (m ? m->flags & (READ_ONLY | ACCESSOR) : key == PROTO_KEY && !defines && image_lookup(DESCRIPTION(holder)->builtins, key))
-    die("unsupported: a computed store to an accessor or read-only property");
+  const Member* own = find_member(o, key);
+  if (flags_for_store(o, key, own, defines) & (READ_ONLY | ACCESSOR)) die("unsupported: a computed store to an accessor or read-only property");
   if (own) member_set(o, own, value);
   else if (DESCRIPTION(o)->table) table_set(table_ref(o), key, 0, value);
-  else UNREACHABLE();
+  else dead_code();
 }
 OUTLINE void reflect_set(P o, V name, V value, B defines) {
   Key key = key_of(name);
@@ -342,15 +345,15 @@ OUTLINE void reflect_delete(P o, V name) {
   else if (DESCRIPTION(o)->table) table_delete(table_ref(o), key);
   key_release(key);
 }
-static void copy_property(P to, Key key, V value) {
+static void copy_property(P to, Key key, V value, B defines) {
   if (UNLIKELY(DESCRIPTION(to)->attributes) && flags_of(to, key, 0) & (lookup(to, key, true, true) == HOLE ? CLOSED : READ_ONLY)) read_only();
   if (V_is_ref(value)) retain(V_P(value));
-  store_key(to, key, value, false);
+  store_key(to, key, value, defines);
 }
-OUTLINE void reflect_copy(P to, P from) {
-  EACH_MEMBER(m, from) if (!(flags_of(from, m->key, m) & UNLISTED)) copy_property(to, m->key, member_get(from, m));
+OUTLINE void reflect_copy(P to, P from, B defines) {
+  EACH_MEMBER(m, from) if (!(flags_of(from, m->key, m) & UNLISTED)) copy_property(to, m->key, member_get(from, m), defines);
   Table* t = table_of(from);
-  EACH_ENTRY(e, t) if (!(flags_of(from, e->key, 0) & UNLISTED)) copy_property(to, e->key, e->value);
+  EACH_ENTRY(e, t) if (!(flags_of(from, e->key, 0) & UNLISTED)) copy_property(to, e->key, e->value, defines);
 }
 
 enum { INHERITED = 1, ALSO_UNLISTED = 2, SYMBOLS = 4 };

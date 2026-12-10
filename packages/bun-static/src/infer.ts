@@ -5,7 +5,7 @@ import { hasDirective, initializesThis, isVariadic, takesKey, Lowering, SPREAD, 
 import { admits, ANY_KEY, isFinite, isNumeric, keysOf, type Keys } from "./keys";
 import { NATIVES } from "./natives";
 import { HIDDEN, type Fn, type Node } from "./scope";
-import { isHidden, type Global, type Key, type Snapshot } from "./snapshot";
+import { functionName, isHidden, type Global, type Key, type Snapshot } from "./snapshot";
 import { base, Instr, toSSA, type Block, type RegBlock } from "./ssa";
 import * as T from "./types";
 import { constantOf, filter, instanceOf, isNever, join, make, NEVER, type Type } from "./types";
@@ -403,7 +403,7 @@ export class Inference {
     const plain = proto === snapshot.realm.Object.prototype || !proto;
     const name = plain
       ? `{${keys.slice(0, 4).map(String)}}`
-      : (Object.getOwnPropertyDescriptor(proto, "constructor")?.value?.name ?? "object");
+      : (functionName(Object.getOwnPropertyDescriptor(proto, "constructor")?.value) ?? "object");
     const special = (d: PropertyDescriptor) => !d.writable || !d.enumerable || (plain && typeof d.value === "function");
     if (typeof o === "symbol") c = this.#class("symbol", "symbol", "symbol", proto);
     else if (ArrayBuffer.isView(o) && !types.isDataView(o)) {
@@ -423,7 +423,7 @@ export class Inference {
       const callable = typeof o === "function";
       c = this.#class(
         `=${this.#id(o)}`,
-        callable ? `function ${o.name}` : name,
+        callable ? `function ${functionName(o) ?? ""}` : name,
         callable ? "function" : "object",
         proto,
       );
@@ -460,6 +460,8 @@ export class Inference {
     const steps: Step[] = [];
     let object = part.cls.length ? part.only : this.protoOf(part);
     let c = part.cls[0] ?? this.classOf(object);
+    if (c.isArguments && ownOnly && (key === "callee" || key === Symbol.iterator))
+      return this.#unknown("reflecting on a built-in property", arm);
     if (c.code && !c.singleton) {
       const { name, node } = c.code.fn;
       const optional = node.params?.findIndex((p: any) => /^(AssignmentPattern|RestElement)$/.test(p.type));
@@ -683,6 +685,14 @@ export class Inference {
     if (shrinks) this.#learn(c, "shrinks", true);
     this.#write(c.elements, t);
   }
+  #isProtocol(c: Class, key?: Key) {
+    const { Promise, RegExp, ArrayBuffer } = this.snapshot.realm;
+    if (c.isArguments) return key === "length";
+    return (
+      (key === "constructor" || key === "then" || key === "exec") &&
+      [Promise, RegExp, ArrayBuffer].some(C => c.proto === C.prototype)
+    );
+  }
   /** The prelude takes built-in objects to behave as specified. */
   #isChangeable(arm: Arm, key?: Key) {
     const c = arm.type.cls[0];
@@ -702,6 +712,7 @@ export class Inference {
       !T.within(this.#instr.args.at(-1)!.type, T.STRING)
     )
       this.#fail("storing something other than a string in process.env", arm);
+    else if (this.#isProtocol(c, key)) this.#fail("changing a built-in object at run time", arm);
     else if (c.indexed && arm.how === "named" && changesProtocol(key!))
       this.#fail("an array with a prototype or protocol of its own", arm);
     return arm.how !== "trap";
@@ -924,14 +935,14 @@ export class Inference {
       }
       const prototype = f ? f.prototype : this.snapshot.prototypeFor(code.fn);
       if (!prototype || code.fn.node.generator || hasDirective(code.fn, "use call")) {
-        this.#fail(`new ${f?.name ?? code.fn.name}`, arm);
+        this.#fail(`new ${functionName(f) ?? code.fn.name}`, arm);
         continue;
       }
       const generic = code.fn.prelude
         ? !hasDirective(code.fn, "use shared")
         : this.snapshot.signatures.generic.has(code.fn);
       const key = `new ${this.#id(prototype)}${generic ? this.#site() : ""}`;
-      const c = (arm.creates = this.#allocated(key, f?.name ?? code.fn.name, "object", prototype));
+      const c = (arm.creates = this.#allocated(key, functionName(f) ?? code.fn.name, "object", prototype));
       const returned = this.#call(arm, type, instanceOf(c), args, c, c);
       if (returned.cls.length) c.leaksFromConstructor = true;
       result = join(result, T.kindPart(returned, "%object", true));
@@ -1089,7 +1100,12 @@ export class Inference {
     i.args = i.args.map((a, n) => {
       if ((keyed && n !== 1) || !a.type.cls.some(c => !keyed || c.kind !== "symbol")) return a;
       const hint = keyed || i.op === "tostring" ? "string" : i.x === "+" ? "default" : "number";
-      return insert("call", [...helper(keyed ? "toKey" : "toPrimitive"), a, insert("const", [], hint)], {});
+      const converted = insert("call", [...helper(keyed ? "toKey" : "toPrimitive"), a, insert("const", [], hint)], {});
+      // The store of `o[key] += 1` uses the key of its read.
+      const stores =
+        i.op === "get" && i.x ? this.#current.blocks.flatMap(b => b.instrs).filter(s => s.site === i.x.store) : [];
+      for (const store of stores) store.args[1] = converted;
+      return converted;
     });
     return first;
   }

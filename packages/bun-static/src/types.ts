@@ -166,8 +166,8 @@ export function widenInto(holder: { type: Type; growth: number }, t: Type): bool
   t = join(old, t);
   if (t === old) return false;
   if (t.bits & INT && (t.lo !== old.lo || t.hi !== old.hi) && ++holder.growth > 2) {
-    const lo = t.lo < old.lo ? LOWER.find(n => n <= t.lo) : t.lo;
-    const hi = t.hi > old.hi ? UPPER.find(n => n >= t.hi) : t.hi;
+    const lo = t.lo < old.lo ? LOWER.find(n => n <= t.lo)! : t.lo;
+    const hi = t.hi > old.hi ? UPPER.find(n => n >= t.hi)! : t.hi;
     t = ranged(t, lo, hi);
   }
   holder.type = t;

@@ -72,6 +72,10 @@ export class Lowering {
   sentMode = this.nextReg++;
   sentValue = this.nextReg++;
   promise = 0;
+  /** In a derived constructor, whether `super()` has returned. */
+  superDone?: Reg;
+  /** The variables whose initialization has been lowered. */
+  initialized = new Set<Var>();
 
   constructor(
     public snapshot: Snapshot,
@@ -90,8 +94,11 @@ export class Lowering {
         typeof expected === "string"
           ? this.is(this.receiver, expected)
           : this.emit("instanceof", [this.receiver, this.const(expected)]);
-      this.if(fits, undefined, () => this.helper("throwTypeError", this.const("Incompatible receiver")));
+      this.if(fits, undefined, () =>
+        this.helper(expected === "%indexed" ? "notAnArray" : "badReceiver", this.receiver),
+      );
     }
+    if (fn.classNode?.superClass) this.superDone = this.const(false);
     if (fn.self) this.initialize(fn.self, this.self);
     if (usesThis(fn)) this.initialize(implicitVar(fn, "this")!, this.receiver);
     const body = () => this.scoped(fn.scope.parent!, () => this.scoped(fn.scope, run));
@@ -101,6 +108,7 @@ export class Lowering {
         this.enter(fn.scope);
         if (fn.classNode && !fn.classNode.superClass) this.classFields();
         this.parameters({ regs: args, spread: argc === SPREAD });
+        if (expected && n.params[0]?.name === "f") this.emit("callable", [this.holder(n.params[0].v)]);
         if (n.generator) this.afterYield(this.suspend());
         if (n.expression) return this.return(this.expr(n.body));
         this.statements(n.body.body, fn.scope);
@@ -156,14 +164,14 @@ export class Lowering {
   is(value: Reg, kind: string) {
     return this.emit("is", [value], kind);
   }
-  get(object: Reg, key: Reg) {
+  get(object: Reg, key: Reg, pair?: { store: number }) {
     this.emit("nonnull", [object]);
-    return this.emit("get", [object, key]);
+    return this.emit("get", [object, key], pair);
   }
   copy(to: Reg, from: Reg, except: Reg[] = []) {
     this.if(
       this.is(from, "%plain"),
-      () => this.emit("copy", [to, from]),
+      () => this.emit("copy", [to, from], "define"),
       () => this.helper("assignSlowly", to, from, ...except),
     );
   }
@@ -239,6 +247,19 @@ export class Lowering {
   }
   return(value: Reg) {
     this.leave(-1, () => {
+      if (this.superDone !== undefined) {
+        this.setHandling({ handler: null, guarded: false });
+        const fail = () =>
+          this.helper(
+            "throwTypeError",
+            this.const("Cannot return a non-object type in the constructor of a derived class."),
+          );
+        this.if(
+          this.is(value, "undefined"),
+          () => this.checkSuper(true),
+          () => this.if(this.is(value, "%object"), undefined, fail),
+        );
+      }
       if (this.fn.node.async) this.helper("resolvePromise", this.promise, value);
       else if (this.fn.node.generator) this.emit("store", [this.frame, value], HIDDEN + "result");
       else return this.end("ret", [value]);
@@ -281,6 +302,7 @@ export class Lowering {
   }
   enter(scope: Scope) {
     for (const v of scope.vars.values()) {
+      this.initialized.delete(v);
       if (!v.early || this.global(v)) continue;
       if (!needsCell(v)) this.move(this.reg(v), this.const(undefined));
       else if (v.kind === "var") this.newCell(v, VALUE, this.const(undefined));
@@ -288,6 +310,7 @@ export class Lowering {
     }
   }
   initialize(v: Var, value: Reg) {
+    this.initialized.add(v);
     if (v.kind === "var" && v.reassigned) this.keep();
     const global = this.global(v);
     if (global) this.emit("gset", [value], global);
@@ -304,13 +327,18 @@ export class Lowering {
       this.helper("throwReferenceError", this.const(`Cannot access '${v.name}' before initialization.`));
     const global = this.global(v);
     if (global) global.initialized || this.if(this.emit("gready", [], global), undefined, fail);
+    else if (v.kind === "param" && v.fn === this.fn && !this.initialized.has(v)) fail();
     else if (!v.early || v.kind === "var") return;
     else if (needsCell(v)) this.if(this.emit("load", [this.holder(v)], READY), undefined, fail);
-    else if (v.kind !== "function" && id.start < v.ready) {
-      let inPattern = id;
-      while (inPattern && inPattern.type !== "AssignmentPattern") inPattern = inPattern.parent;
-      if (!inPattern) fail();
-    }
+    else if (v.kind !== "function" && id.start < v.ready && !this.initialized.has(v)) fail();
+  }
+  checkSuper(done: boolean) {
+    if (this.superDone === undefined) return;
+    const message = done
+      ? "'super()' must be called in derived constructor before accessing |this| or returning non-object."
+      : "'super()' can't be called more than once in a constructor.";
+    const fail = () => this.helper("throwReferenceError", this.const(message));
+    done ? this.if(this.superDone, undefined, fail) : this.if(this.superDone, fail);
   }
   read(id: Node): Reg {
     const v: Var | undefined = id.v;
@@ -319,6 +347,7 @@ export class Lowering {
       if (id.name in this.snapshot.realm) return this.const(this.snapshot.realm[id.name]);
       return this.helper("throwReferenceError", this.const(`${id.name} is not defined`));
     }
+    if (v.kind === "this") this.checkSuper(true);
     if (this.lists.has(v)) return this.emit("array", this.lists.get(v));
     this.checkReady(id);
     const global = this.global(v);
@@ -358,10 +387,14 @@ export class Lowering {
     const object = this.expr(n.object);
     const key = this.key(n);
     this.branded(n, object);
+    const pair = { store: -1 };
+    const suspensions = this.suspensions.length;
     return {
-      read: () => this.get(object, key),
+      read: () => this.get(object, key, pair),
       write: value => {
         this.emit("nonnull", [object]);
+        // Across a suspension, the converted key would not be saved.
+        if (this.suspensions.length === suspensions) pair.store = nextSite;
         this.emit("set", [object, key, value]);
       },
     };
@@ -763,6 +796,8 @@ export class Lowering {
       const parent = this.emit("prototypeOf", [this.self]);
       const { regs, spread } = this.args(n.arguments);
       this.emit("call", [parent, this.receiver, ...regs], { spread, explicitThis: true, super: true });
+      this.checkSuper(false);
+      this.move(this.superDone!, this.const(true));
       this.classFields();
       return this.receiver;
     }
@@ -964,6 +999,8 @@ export class Lowering {
         return assign(this.emit("binary", [place!.read(), this.expr(n.right)], op));
       }
       case "MemberExpression": {
+        if (n.object.meta?.name === "import" && n.property.name === "require")
+          return this.const(this.snapshot.realm.__module);
         if (n.object.type === "Super") return this.superMember(n);
         const list = this.lists.get(n.object.v);
         if (list && !n.computed && n.property.name === "length") return this.const(list.length);

@@ -1,0 +1,13 @@
+{
+  "compilerOptions": {
+    "noEmit": true,
+    "strict": true,
+    "skipLibCheck": true,
+    "target": "esnext",
+    "lib": ["esnext"],
+    "module": "preserve",
+    "types": ["../bun-types"]
+  },
+  "include": ["*.ts", "src", "bench/*.ts", "test"],
+  "exclude": ["test/static.test.ts"]
+}

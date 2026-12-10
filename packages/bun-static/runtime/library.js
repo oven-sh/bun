@@ -161,9 +161,12 @@ for (const type of ["Int8", "Uint8", "Int16", "Uint16", "Int32", "Uint32", "Floa
       const bits = $c_bytes_get(view, at, size, +!little) << unused;
       return kind === "I" ? bits >> unused : bits >>> unused;
     },
-    [`set${type}`](position, value, little) {
+    [`set${type}`](position, given, little) {
       const view = this.$$view;
-      const at = positionIn(view, position, size);
+      const offset = +position;
+      const index = indexOf(offset);
+      const value = index < 0 || offset > Number.MAX_SAFE_INTEGER ? 0 : +given;
+      const at = positionIn(view, index, size);
       kind === "F"
         ? $c_bytes_set_float(view, at, size, +!little, +value)
         : $c_bytes_set(view, at, size, +!little, value | 0);
@@ -252,6 +255,7 @@ function accessorFor(getter, setter) {
   return { get: getter && get, set: setter && set, enumerable: true, configurable: true };
 }
 function defineProperties(o, descriptors) {
+  objectOnly(o);
   for (const key of keysOf(descriptors, false)) defineProperty(o, key, ownValue(descriptors, key));
   for (const key of ownSymbols(descriptors)) defineProperty(o, key, ownValue(descriptors, key));
   return o;
@@ -286,9 +290,9 @@ implement(Reflect, {
     target === F ? new F(...arrayFrom(args)) : $unsupported("Reflect.construct with a new target"),
   get: (o, key, self = o) => (self === o && $is(o, "object") ? o[key] : $c_sys_trap("this use of Reflect.get")),
   has: (o, key) => key in o,
-  getPrototypeOf: o => $prototypeOf(o),
-  getOwnPropertyDescriptor: describe,
-  ownKeys,
+  getPrototypeOf: o => $prototypeOf(objectOnly(o)),
+  getOwnPropertyDescriptor: (o, key) => describe(objectOnly(o), key),
+  ownKeys: o => ownKeys(objectOnly(o)),
 });
 implement(Symbol, { for: name => $fold(Symbol.for, `${name}`) ?? $c_sys_trap("Symbol.for with a computed name") });
 implement(Error, { captureStackTrace: o => (o instanceof Error ? undefined : $unsupported("error.stack")) });
@@ -493,6 +497,10 @@ __native(isSet, x => $is(x, "object") && $hasOwn(x, "$$keys") && !isMap(x));
 __native(isTypedArray, x => $is(x, "typed"));
 const binding = name => (name === "util" ? __module("node:util").types : __outside());
 __native(binding, unsupportedFunction("the host API process.binding"));
+for (const key of ["resolve", "cache", "main", "extensions"])
+  Object.defineProperty(__module, key, { get: unsupportedFunction(`require.${key}`) });
+const builtinModule = name => (__isBuiltin(name) ? __module(name) : undefined);
+__native(__module, name => $fold(builtinModule, name) ?? $unsupported("this require"));
 let argv;
 let environment;
 const ENVIRONMENT = {};
@@ -530,7 +538,7 @@ const HOST = {
   process: {
     [Symbol.toStringTag]: "process",
     platform: "linux",
-    arch: "x64",
+    arch: __arch,
     browser: false,
     version: `v${__versions.node}`,
     versions: { node: __versions.node, bun: __versions.bun },

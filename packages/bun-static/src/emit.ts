@@ -1,5 +1,107 @@
-// SSA with types and ownership to C.
-
+// SSA with types and ownership to the low-level IR.
+import {
+  NO,
+  NOTHING,
+  OOPS,
+  YES,
+  add,
+  and,
+  below,
+  bitAnd,
+  bitOr,
+  bitXor,
+  bits,
+  call,
+  choose,
+  constant,
+  div,
+  eq,
+  flag,
+  ge,
+  goto,
+  gt,
+  int,
+  label,
+  le,
+  likely,
+  loop,
+  low,
+  lt,
+  mod,
+  mul,
+  mulHigh,
+  ne,
+  node,
+  not,
+  once,
+  or,
+  parameter,
+  ret,
+  sar,
+  select,
+  seq,
+  set,
+  shl,
+  shr,
+  signed,
+  slot,
+  sub,
+  toDouble,
+  toInteger,
+  umod,
+  unlikely,
+  unsigned,
+  variable,
+  when,
+  wordsOf,
+  type Code,
+  type Node,
+  type Operand,
+  type Procedure,
+} from "./lir";
+import { linearize } from "./linearize";
+import {
+  DATA,
+  EXTRA,
+  HEADER,
+  IMMORTAL,
+  INDICES,
+  LENGTH,
+  NO_INDEX,
+  STRUCTS,
+  byteAt,
+  convert,
+  freeCell,
+  increase,
+  isInteger,
+  isNonzero,
+  isNumber,
+  isReference,
+  isSafe,
+  lengthOf,
+  load,
+  local,
+  max,
+  min,
+  native,
+  newCell,
+  newInArena,
+  place,
+  primitive,
+  purify,
+  shaped,
+  state,
+  store,
+  tableGet,
+  toInt32,
+  toNumber,
+  unbox,
+  zero,
+  type Place,
+} from "./primitives";
+import { RUNTIME } from "./runtime";
+import { types } from "node:util";
+import { HIDDEN } from "./scope";
 import { Image, STRING_TAG } from "./image";
 import { keyOf, type Arm, type Class, type Field, type Instance, type Step } from "./infer";
 import { Integers } from "./integers";
@@ -12,67 +114,56 @@ import { base, type Block, type Instr } from "./ssa";
 import * as T from "./types";
 import { constantOf, isNever, type Type } from "./types";
 
-/** A C expression without side effects. */
+/** An expression without side effects. */
 interface Value {
-  code: string;
+  code: Node;
   rep: Rep;
   type: Type;
   /** The same value as an i64, where it has been guessed to be one. */
-  integer?: string;
+  integer?: Node;
 }
 
 const NUMBER_TAG = 5;
-const UNPACKED: Record<Rep, Rep> = {
-  R: "P",
-  N32: "N",
-  f32: "f64",
-  i8: "i64",
-  u8: "i64",
-  i16: "i64",
-  u16: "i64",
-  i32: "i64",
-  u32: "i64",
+const DEAD = IMMORTAL | 9;
+const MAX_DESTRUCTOR_DEPTH = 256;
+const OPERATORS: Record<string, (a: Node, b: Node) => Node> = {
+  lt,
+  le,
+  gt,
+  ge,
+  min,
+  max,
+  "+": add,
+  "-": sub,
+  "*": mul,
+  "/": div,
+  "%": mod,
+  "&": bitAnd,
+  "|": bitOr,
+  "^": bitXor,
+  "<<": shl,
+  ">>": sar,
+  ">>>": shr,
 };
-const OPERATORS: Record<string, string> = { lt: "<", le: "<=", gt: ">", ge: ">=" };
-const HOLE: Value = { code: "(P)4", rep: "P", type: T.make(T.HOLE) };
+const HOLE: Value = { code: int(4), rep: "P", type: T.make(T.HOLE) };
+/** The procedures that the runtime calls. */
+export const ENTRIES = ["run", "release_globals", "free_any", "clear_any", "visit_children", "match"];
+const [INDEX, OTHER] = [variable("index"), variable("other")];
 const MEMBER_REPS = ["B", "R", "i32", "N32", "i64", "N", "f64", "V", "weak"];
 const allKeys = (o: object | null): Key[] => (o ? [...Reflect.ownKeys(o), ...allKeys(Object.getPrototypeOf(o))] : []);
 const identifier = (name: string) => name.replace(/\W/g, "_").slice(0, 40);
 const nameOf = (f: Instance) =>
-  `${identifier(f.fn.name || (f.fn.node.parent?.left?.property?.name ?? "")).replace(/^(?=\d|$)/, "fn")}_f${f.id}`;
-const isStruct = (rep: Rep) => /^[SO]\d/.test(rep);
-
-function convert(code: string, from: Rep, to: Rep): string {
-  if (from === to) return code;
-  if (from in UNPACKED)
-    return convert(
-      from === "R" || from === "N32" ? `${from}_${UNPACKED[from]}(${code})` : `(${UNPACKED[from]})${code}`,
-      UNPACKED[from],
-      to,
-    );
-  if (to in UNPACKED) {
-    code = convert(code, from, UNPACKED[to]);
-    return to === "R" || to === "N32" ? `${UNPACKED[to]}_${to}(${code})` : `(${to})${code}`;
-  }
-  if (isStruct(from) && from.slice(1) === to.slice(1)) return to[0] === "O" ? `((${to}){${code},8})` : `${code}.v`;
-  if (from[0] === "O") return convert(`${code}.t`, "R", to);
-  if (from[0] === "S" || to[0] === "S") return `((${to}){0})`;
-  if (to[0] === "O") return `((${to}){.t=${convert(code, from, "R")}})`;
-  if (from === "B" && to !== "P") return convert(`B_P(${code})`, "P", to);
-  if (to === "B" && from !== "P") return `P_B(${convert(code, from, "P")})`;
-  const numeric = (rep: Rep) => rep === "i64" || rep === "f64";
-  return (from === "P" && numeric(to)) || (to === "P" && numeric(from)) ? `((${to})0)` : `${from}_${to}(${code})`;
-}
+  `${identifier(f.fn.name || (f.fn.node.parent?.left?.property?.name ?? "")).replace(/^(?=\d|$)/, "fn")}_js${f.id}`;
 const as = (v: Value, rep: Rep) => (v.integer ? convert(v.integer, "i64", rep) : convert(v.code, v.rep, rep));
 const unguessed = (v: Value): Value => (v.integer ? { ...v, code: v.integer, rep: "i64" } : v);
-const GUESSES: Record<string, string> = {
-  "+": "add",
-  "-": "subtract",
-  "*": "multiply",
-  "%": "mod",
-  min: "min",
-  max: "max",
-};
+const argument = (n: number, rep: Rep) => shaped(rep, (kind, word) => parameter(`a${n}.${word}`, kind));
+const pointerTo = (c: Class, code: Node): Value => ({ code, rep: "P", type: T.instanceOf(c) });
+const addressOf = (p: Place) => add(p.base, p.offset);
+const inBounds = (array: Value, index = INDEX) => below(index, lengthOf(array.code));
+const fails = (b: Block) => !["jmp", "br", "ret"].includes(b.instrs[b.length - 1]?.op);
+const isSmall = (x: Node) => (x.op === "SExt32" ? YES : eq(shr(sub(x, -(2 ** 31)), 32), 0));
+const IS_NEGATIVE_KEY = not(below(INDEX, -(2 ** 30)));
+const INDEX_AS_KEY = add(shl(INDEX, 1), 1);
 
 export class Emitter {
   plan: Plan;
@@ -80,7 +171,9 @@ export class Emitter {
   /** Classes that some code takes a second reference to. The others are uniquely owned and never counted. */
   shared = new Set<Class>();
   retains: Instr[] = [];
-  #accessTypes = new Map<string, [number, Rep]>();
+  #globals = new Map<string, number>();
+  /** A count of one in a header. */
+  #one: number;
   #tagSets = new Map<string, number>();
   #keys = new Map<Key, number>();
   /** Typed arrays of different types may share storage. */
@@ -99,6 +192,19 @@ export class Emitter {
     const buffers = typed.flatMap(c => [...new Set(c.statics.map(o => o.buffer))]);
     const reinterprets = this.plan.instances.some(f => f.fn.prelude && f.fn.name === "viewOfBuffer");
     this.#aliased = reinterprets || new Set(buffers).size < buffers.length;
+    const { plan } = this;
+    this.#one = 2 << Math.max(8, Math.ceil(Math.log2(plan.tags.size + 16)));
+    const scalars = (rep: Rep, offset: number): { rep: Rep; offset: number }[] => {
+      const c = plan.classOfRep(rep);
+      if (!c) return [{ rep, offset }];
+      const tag = { rep: "R", offset: offset + plan.layout(c).size };
+      return [
+        ...plan.inlineFields(c).flatMap(f => scalars(plan.fieldRep(f), offset + f.offset)),
+        ...(rep[0] === "O" ? [tag] : []),
+      ];
+    };
+    STRUCTS.clear();
+    for (const { id } of plan.values) for (const rep of [`S${id}`, `O${id}`]) STRUCTS.set(rep, scalars(rep, 0));
   }
 
   // Values
@@ -106,24 +212,33 @@ export class Emitter {
   #literal(value: unknown): Value {
     const type = this.plan.inference.typeOf(value);
     const rep = this.plan.rep(type);
-    if (rep === "i64" || rep === "B") return { code: `(${+(value as number)}LL)`, rep, type };
-    if (typeof value === "number") {
-      const bits = new BigUint64Array(new Float64Array([value]).buffer)[0];
-      return { code: convert(`from_bits(${bits}ULL)`, "f64", rep), rep, type };
-    }
-    const address = `0x${this.image.address(value).toString(16)}`;
-    return { code: isStruct(rep) ? `(*(${rep}*)${address})` : `((P)${address})`, rep, type };
+    if (rep === "i64" || rep === "B")
+      return { code: shaped(rep, kind => constant(kind, +(value as number))), rep, type };
+    if (typeof value === "number") return { code: convert(constant("d", value), "f64", rep), rep, type };
+    const address = int(this.image.address(value));
+    return { code: STRUCTS.has(rep) ? load(place(rep, address, 0, "constant")) : address, rep, type };
   }
-  #typed(code: string, type: Type, rep = this.plan.rep(type)): Value {
+  #typed(code: Node, type: Type, rep = this.plan.rep(type)): Value {
     const constant = constantOf(type);
     if (constant) return this.#literal(constant.value);
     return { code: convert(code, rep, this.plan.rep(type)), rep: this.plan.rep(type), type };
   }
+  #variable(v: Instr) {
+    return local(`v${v.id}`, this.plan.rep(v.type));
+  }
+  #guessed(v: Instr) {
+    return variable(`w${v.id}`, this.#integers!.small.has(v) ? "w" : "i");
+  }
+  #setGuessed(v: Instr, value: Node) {
+    return set(this.#guessed(v), this.#integers!.small.has(v) ? low(value) : value);
+  }
   #value(v: Instr): Value {
-    if (this.ownership.isRaw(v)) return { code: "a1", rep: "P", type: v.type };
-    if (this.#integers?.guessed.has(v))
-      return { ...this.#typed(`(i64)w${v.id}`, v.type, "i64"), integer: `(i64)w${v.id}` };
-    return v.op === "const" ? this.#literal(v.x) : this.#typed(`v${v.id}`, v.type);
+    if (this.ownership.isRaw(v)) return { code: argument(1, "P"), rep: "P", type: v.type };
+    if (this.#integers?.guessed.has(v)) {
+      const integer = this.#integers.small.has(v) ? signed(this.#guessed(v)) : this.#guessed(v);
+      return { ...this.#typed(integer, v.type, "i64"), integer };
+    }
+    return v.op === "const" ? this.#literal(v.x) : this.#typed(this.#variable(v), v.type);
   }
   #hasVariable(v: Instr) {
     return !isNever(v.type) && !constantOf(v.type) && v.op !== "const" && !this.ownership.isRaw(v);
@@ -132,8 +247,11 @@ export class Emitter {
     return v.rep === "P" && this.plan.valueClass(type) ? v : this.#typed(v.code, type, v.rep);
   }
   #isSpecial(v: Value, code: number) {
-    if (v.rep === "B") return code === 3 ? v.code : `!${v.code}`;
-    return `(${v.rep[0] === "O" ? `${v.code}.t==${code}` : `${v.code}==${convert(`(P)${code}`, "P", v.rep)}`})`;
+    if (v.rep === "B") return code === 3 ? v.code : not(v.code);
+    return STRUCTS.has(v.rep) ? eq(as(v, "P"), code) : eq(v.code, convert(int(code), "P", v.rep));
+  }
+  #isPresent(v: Value) {
+    return v.type.bits & T.HOLE ? not(this.#isSpecial(v, 4)) : YES;
   }
   #tagsOf(t: Type): number[] {
     const primitives = [0, 1, 2, 3, 4].filter(n => t.bits & (1 << n));
@@ -141,36 +259,52 @@ export class Emitter {
     if (t.bits & T.STRING) primitives.push(STRING_TAG);
     return [...primitives, ...t.cls.flatMap(c => this.plan.tags.get(c) ?? [])];
   }
+  #tagAt(p: Node) {
+    return bitAnd(low(load(HEADER(p))), this.#one / 2 - 1);
+  }
   #tag(v: Value, absent = 0) {
-    if (v.rep[0] === "O") return `(${v.code}.t==8?${this.plan.tags.get(v.type.cls[0])}:${v.code}.t)`;
-    return v.type.bits & ~T.STRING & ~absent ? `tag_of(${as(v, "V")})` : `TAG(${as(v, "P")})`;
+    if (v.rep[0] === "O")
+      return choose(eq(as(v, "P"), 8), constant("w", this.plan.tags.get(v.type.cls[0])!), low(as(v, "P")));
+    return once(as(v, "V"), x => {
+      const isSpecial = v.type.bits & ~(T.STRING | T.NUMBER | absent) ? below(x, 16) : NO;
+      return choose(
+        v.type.bits & T.NUMBER ? isNumber(x) : NO,
+        constant("w", NUMBER_TAG),
+        choose(isSpecial, low(x), this.#tagAt(x)),
+      );
+    });
   }
   /** A test that tells two disjoint parts of the value's type apart. */
-  #test(v: Value, yes: Type, no: Type): string {
-    if (isNever(yes) || isNever(no)) return isNever(yes) ? "0" : "1";
+  #test(v: Value, yes: Type, no: Type): Node {
+    if (isNever(yes) || isNever(no)) return isNever(yes) ? NO : YES;
     const cost = (t: Type) => this.#tagsOf(t).length + (T.hasRef(t) ? 100 : 0);
-    if (cost(no) < cost(yes)) return `!${this.#test(v, no, yes)}`;
-    const one = (tag: number) =>
-      tag < NUMBER_TAG
-        ? this.#isSpecial(v, tag)
-        : tag === NUMBER_TAG
-          ? `${v.rep}_is_number(${v.code})`
-          : `${this.#tag(v)}==${tag}`;
+    if (cost(no) < cost(yes)) return not(this.#test(v, no, yes));
     const tags = this.#tagsOf(yes);
-    if (tags.length <= 6) return `(${tags.map(one).join("||") || 0})`;
-    if (!T.hasRef(no) && !(yes.bits & ~T.STRING)) return `${v.rep}_is_ref(${v.code})`;
-    const members = tags.map(tag => `[${tag}]=1`).join();
-    if (!this.#tagSets.has(members)) this.#tagSets.set(members, this.#tagSets.size);
-    return `tags${this.#tagSets.get(members)}[${this.#tag(v)}]`;
+    const immediate = tags
+      .filter(tag => tag <= NUMBER_TAG)
+      .map(tag => (tag < NUMBER_TAG ? this.#isSpecial(v, tag) : isNumber(v.code, v.rep)));
+    const rest = tags.filter(tag => tag > NUMBER_TAG);
+    if (!rest.length) return or(...immediate);
+    if (v.rep[0] === "O") return or(...immediate, this.#isSpecial(v, 8));
+    const matches = once(this.#tagAt(as(v, "P")), tag => {
+      if (rest.length <= 3) return or(...rest.map(n => eq(tag, n)));
+      if (!this.#tagSets.has(`${rest}`)) {
+        const table = new Uint8Array(this.plan.tags.size + 16);
+        for (const n of rest) table[n] = 1;
+        this.#tagSets.set(`${rest}`, this.image.bytes(table));
+      }
+      return byteAt(this.#tagSets.get(`${rest}`)!, unsigned(tag));
+    });
+    return or(...immediate, and(v.type.bits & ~T.STRING ? isReference(v.code, v.rep) : YES, matches));
   }
   #isKind(v: Value, kind: string) {
     return this.#test(v, T.kindPart(v.type, kind, true), T.kindPart(v.type, kind, false));
   }
   /** Runs the code for the arm that the value belongs to. Arms with the same code share it. */
-  #dispatch(v: Value, arms: Arm[], body: (arm: Arm, narrowed: Value) => string): string {
+  #dispatch(v: Value, arms: Arm[], body: (arm: Arm, narrowed: Value) => Code): Code {
     const i = this.#instr;
-    const groups = new Map<string, number[]>();
-    let keyed = "";
+    const groups = new Map<Node, number[]>();
+    const keyed: [Node, Node][] = [];
     for (const arm of arms) {
       const tags = this.#tagsOf(arm.type);
       if (!tags.length) continue;
@@ -178,12 +312,12 @@ export class Emitter {
       let code =
         arm.how === "trap"
           ? this.#trap(arm.error ?? `${i.op} on this kind of value`)
-          : this.#checkChange(arm, narrowed) + body(arm, narrowed);
+          : seq(this.#checkChange(arm, narrowed), body(arm, narrowed));
       if (arm.key !== undefined) {
-        keyed += `if(${this.#equals(this.#value(i.args[1]), this.#literal(arm.key))}){${code}}else `;
+        keyed.push([this.#equals(this.#value(i.args[1]), this.#literal(arm.key)), code]);
         continue;
       }
-      if (keyed) [code, keyed] = [`${keyed}{${code}}`, ""];
+      code = keyed.splice(0).reduceRight((rest, [test, then]) => when(test, then, rest), code);
       groups.get(code)?.push(...tags) ?? groups.set(code, tags);
     }
     const covered = [...groups.values()].flat().length;
@@ -191,259 +325,347 @@ export class Emitter {
     const cases = [...groups].sort((a, b) => a[1].length - b[1].length);
     const partial = !covered || (!checked && covered < this.#tagsOf(v.type).length);
     const last = partial ? this.#trap(`this receiver of a built-in`) : cases.pop()![0];
-    if (!cases.length) return `{${last}}`;
-    const labeled = cases.map(([code, tags]) => `${tags.map(t => `case ${t}:`).join("")}{${code}}break;\n`);
-    return `switch(${this.#tag(v, checked ? T.NULLISH : 0)}){\n${labeled.join("")}default:{${last}}}`;
+    return cases.length ? select(this.#tag(v, checked ? T.NULLISH : 0), cases, last) : last;
   }
-  #checkChange(arm: Arm, object: Value): string {
+  #checkChange(arm: Arm, object: Value): Code {
     const i = this.#instr;
     const c = arm.type.cls[0];
-    if (!c?.attributed || i.op === "copy" || !written(i, [arm]).some(([, slot]) => isVisible(slot))) return "";
+    if (!c?.attributed || i.op === "copy" || !written(i, [arm]).some(([, slot]) => isVisible(slot))) return;
     const attributes = this.#attributes(object, c);
-    const key = i.op === "set" || i.op === "delete" ? as(this.#value(i.args[1]), "V") : "0";
-    let exists = arm.how === "computed" ? `reflect_has(${object.code},${key},1)` : "0";
-    if (arm.field) exists = c.has(arm.field.key) ? "1" : `!${this.#isSpecial(this.#loadField(object, arm.field), 4)}`;
-    return `if(UNLIKELY(${attributes}->table))check_change(${attributes},${key},${exists},${+(i.op === "delete")});`;
+    const key = i.op === "set" || i.op === "delete" ? as(this.#value(i.args[1]), "V") : 0;
+    let exists = arm.how === "computed" ? native("reflect_has", object.code, key, 1) : NO;
+    if (arm.how === "element" && key)
+      exists = seq(
+        set(INDEX, this.#index(this.#value(i.args[1]))),
+        choose(
+          inBounds(object),
+          this.#isPresent(this.#loadElement(object, c)),
+          this.#isPresent(this.#spilled(object, c)),
+        ),
+      );
+    // These have own properties that are no fields.
+    const implicit = c.code || c.proto === this.plan.inference.snapshot.realm.RegExp.prototype;
+    if (i.op === "delete" && implicit) exists = YES;
+    else if (arm.field) exists = c.has(arm.field.key) ? YES : this.#isPresent(this.#loadField(object, arm.field));
+    return when(
+      unlikely(ne(load(attributes), 0)),
+      native("check_change", addressOf(attributes), key, exists, +(i.op === "delete")),
+    );
   }
   #trap(what: string) {
-    return `sys_trap((P)${this.image.address(what)});`;
+    return native("sys_trap", this.image.address(what));
   }
-  #truthy(v: Value): string {
-    v = unguessed(v);
-    if (v.rep === "B" || v.rep === "i64") return `(${v.code}!=0)`;
-    if (!(v.type.bits & (T.NUMBER | T.STRING))) return this.#test(v, T.truthy(v.type, true), T.truthy(v.type, false));
-    return `${v.rep}_truthy(${v.code})`;
+  #unreachable() {
+    return this.checking ? native("dead_code") : OOPS;
+  }
+  #truthy(given: Value): Node {
+    const v = unguessed(given);
+    const { code, rep, type } = v;
+    if (rep === "B" || rep === "i64") return ne(code, 0);
+    if (!(type.bits & (T.NUMBER | T.STRING))) return this.#test(v, T.truthy(type, true), T.truthy(type, false));
+    if (rep === "f64") return isNonzero(code);
+    const isTrue = type.bits & T.BOOL ? this.#isSpecial(v, 3) : NO;
+    if (rep === "N") return choose(isInteger(code), ne(code, 0), isTrue);
+    const reference =
+      type.bits & T.STRING ? or(type.cls.length ? ne(this.#tagAt(code), STRING_TAG) : NO, ne(lengthOf(code), 0)) : YES;
+    const other = choose(type.bits & ~(T.NUMBER | T.STRING) ? isReference(code, "P") : YES, reference, isTrue);
+    return rep === "V" ? choose(isNumber(code), isNonzero(unbox(code)), other) : other;
   }
   #double(v: Value) {
     v = unguessed(v);
-    if (T.hasRef(v.type)) return `to_number(${as(v, "V")})`;
-    if (v.rep === "V" && T.within(v.type, T.NUMBER | T.UNDEF)) return `number_or_nan(${v.code})`;
-    return v.rep === "V"
-      ? `to_number(${v.code})`
-      : convert(
-          v.rep === "P" || v.rep === "B" ? as(v, "N") : v.code,
-          v.rep === "P" || v.rep === "B" ? "N" : v.rep,
-          "f64",
-        );
+    if (v.rep === "V" && T.within(v.type, T.NUMBER | T.UNDEF)) return choose(likely(ne(v.code, 0)), unbox(v.code), NaN);
+    if (v.rep === "V" || T.hasRef(v.type)) return toNumber(as(v, "V"));
+    return v.rep === "B" ? toDouble(v.code) : v.rep === "P" ? convert(as(v, "N"), "N", "f64") : as(v, "f64");
   }
   #int32(v: Value) {
     v = unguessed(v);
-    if (v.rep === "i64" || v.rep === "B") return `(i32)${v.code}`;
-    return v.rep === "N" ? `N_int32(${v.code})` : `to_int32(${this.#double(v)})`;
+    if (v.rep === "i64" || v.rep === "B") return low(v.code);
+    if (v.rep !== "N") return toInt32(this.#double(v));
+    // The low half of undefined is 0.
+    return T.within(v.type, T.INT | T.UNDEF)
+      ? low(v.code)
+      : choose(likely(isInteger(v.code)), low(v.code), this.#isSpecial(v, 3));
   }
   /** As an unsigned index, which is out of bounds for anything that is no index. */
   #index(v: Value) {
     v = unguessed(v);
-    if (v.rep === "i64" || (v.rep === "N" && !(v.type.bits & T.NEGZERO))) return `(u64)${v.code}`;
-    return v.rep === "N" || v.rep === "f64" ? `${v.rep}_index(${v.code})` : `V_index(${as(v, "V")})`;
+    if (v.rep === "i64" || (v.rep === "N" && !(v.type.bits & T.NEGZERO))) return v.code;
+    return INDICES[v.rep]?.(v.code) ?? INDICES.V(as(v, "V"));
   }
 
   // Ownership
 
-  #eachReference(v: Value, stored: boolean, action: (pointer: string, classes: Class[], type: Type) => string): string {
+  #eachReference(v: Value, stored: boolean, action: (pointer: Node, classes: Class[], type: Type) => Code): Node {
     const { plan } = this;
-    if (!plan.counted(v.type)) return "";
+    if (!plan.counted(v.type)) return NOTHING;
     const c = plan.valueClass(v.type);
     if (c) {
       const struct = { ...v, code: as(v, `S${c.id}`), rep: `S${c.id}` };
-      return plan
-        .inlineFields(c)
-        .map(f => this.#eachReference(this.#loadField(struct, f), stored || v.rep[0] === "O", action))
-        .join("");
+      return seq(
+        plan
+          .inlineFields(c)
+          .map(f => this.#eachReference(this.#loadField(struct, f), stored || v.rep[0] === "O", action)),
+      );
     }
-    const code = action(
-      as(v, "P"),
-      v.type.cls.filter(c => plan.onHeap(c)),
-      v.type,
-    );
-    return code && (stored || v.type.bits & ~T.STRING) ? `if(${v.rep}_is_ref(${v.code})){${code}}` : code;
+    return once(v.code, p => {
+      const code = action(
+        p,
+        v.type.cls.filter(c => plan.onHeap(c)),
+        v.type,
+      );
+      return (
+        code &&
+        when(stored || v.type.bits & ~T.STRING ? isReference(p, v.rep) : YES, [
+          this.checking && native("check_alive", p),
+          code,
+        ])
+      );
+    });
   }
   #retain(v: Value) {
     return this.#eachReference(v, false, (p, classes) => {
       for (const c of classes) this.shared.add(c);
       this.retains.push(this.#instr);
-      return `retain(${p});`;
+      return once(low(load(HEADER(p))), header => when(ge(header, 0), store(HEADER(p), add(header, this.#one))));
     });
   }
   /** `stored` values may also be zeroed storage. `depth` is given inside destructors. */
-  #release(v: Value, stored = false, depth = "0") {
+  #release(v: Value, stored = false, depth = NO) {
     return this.#eachReference(v, stored, (p, classes, type) => {
-      if (!classes.length) return `str_release(${p});`;
-      if (classes.length > 1 || type.bits & T.STR) return `if(unref(${p}))free_any(${p},${depth});`;
-      const { id } = classes[0];
-      return `if(${type.cls.length > 1 || type.bits & T.ATOM ? "" : `UNIQUE${id}||`}unref(${p}))free${id}(${p},${depth});`;
+      const name = classes.length === 1 && !(type.bits & T.STR) ? `free${classes[0].id}` : "free_any";
+      const free = classes.length ? call(name, [p, depth]) : native("str_free", p);
+      const counted = once(low(load(HEADER(p))), header =>
+        when(ge(header, 2 * this.#one), store(HEADER(p), sub(header, this.#one)), when(ge(header, 0), free)),
+      );
+      return name === "free_any" || type.cls.length > 1 || type.bits & T.ATOM
+        ? counted
+        : when(flag(`unique${classes[0].id}`), free, counted);
     });
   }
   #drop(v: Instr) {
-    return this.ownership.onStack.has(v) ? `clear${created(v)[0].id}(v${v.id},0);` : this.#release(this.#value(v));
+    return this.ownership.onStack.has(v)
+      ? call(`clear${created(v)[0].id}`, [this.#variable(v), NO])
+      : this.#release(this.#value(v));
   }
   /** Sets the current instruction's result. */
-  #result(v: Value, owned = false): string {
+  #result(v: Value, owned = false): Code {
     const i = this.#instr;
-    if (!this.#hasVariable(i)) return "";
-    const retain = !owned && this.ownership.isOwned(i) && this.plan.counted(v.type) ? this.#retain(this.#value(i)) : "";
-    return `v${i.id}=${as(v, this.plan.rep(i.type))};${retain}`;
+    if (!this.#hasVariable(i)) return;
+    const retains = !owned && this.ownership.isOwned(i) && this.plan.counted(v.type);
+    return [set(this.#variable(i), as(v, this.plan.rep(i.type))), retains && this.#retain(this.#value(i))];
   }
-  #made(code: string, rep: Rep) {
+  #made(code: Node, rep: Rep) {
     return this.#result({ code, rep, type: this.#instr.type }, true);
   }
-  #edge(from: Block, to: Block): string {
+  #edge(from: Block, to: Block): Code {
     const { ownership } = this;
     const live = ownership.liveIn.get(to)!;
     const dying = new Set([...this.#held].filter(v => !live.has(v) || (v.op === "phi" && v.block === to)));
-    let copies = "";
-    let assignments = "";
+    const copies: Code[] = [];
+    const assignments: Code[] = [];
     for (const phi of to.phis) {
       if (!this.#hasVariable(phi)) continue;
       const input = phi.args[to.preds.indexOf(from)];
       const guessed = this.#integers?.guessed.has(phi);
       const rep = guessed ? "i64" : this.plan.rep(phi.type);
-      copies += `${rep} t${phi.id}=${rep === "f64" ? this.#double(this.#value(input)) : as(this.#value(input), rep)};`;
-      assignments += `${guessed ? "w" : "v"}${phi.id}=t${phi.id};`;
+      const copy = local(`copy${assignments.length}`, rep);
+      copies.push(set(copy, rep === "f64" ? this.#double(this.#value(input)) : as(this.#value(input), rep)));
+      assignments.push(guessed ? this.#setGuessed(phi, copy) : set(this.#variable(phi), copy));
       if (live.has(phi) && ownership.isOwned(phi) && ownership.tracked(input) && !dying.delete(base(input)))
-        copies += this.#retain(this.#value(input));
+        copies.push(this.#retain(this.#value(input)));
     }
     this.#jumpedTo.add(to);
-    return `{${copies}${[...dying].map(v => this.#drop(v)).join("")}${assignments}goto ${this.#label(to)};}`;
+    return [copies, [...dying].map(v => this.#drop(v)), assignments, goto(this.#label(to))];
   }
   #label(b: Block) {
     return `${this.#integers ? "q" : "b"}${b.id}`;
   }
-  #unwind(): string {
-    const { block } = this.#instr;
-    if (!this.#mayBeCaught()) return "uncaught();";
-    if (block.handler) return this.#edge(block, block.handler);
+  #return(value?: Value): Code {
     const rep = this.#resultRep(this.#instance);
-    return `${[...this.#held].map(v => this.#drop(v)).join("")}return${rep === "void" ? "" : `(${rep}){0}`};`;
+    return [[...this.#held].map(v => this.#drop(v)), rep === "void" ? ret() : ret(value ? as(value, rep) : zero(rep))];
   }
-  #mayBeCaught() {
-    return this.#instr.block.guarded || this.ownership.guarded.has(this.#instance);
+  #unwind(): Code {
+    const { block } = this.#instr;
+    if (!block.guarded && !this.ownership.guarded.has(this.#instance)) return [call("uncaught", []), OOPS];
+    return block.handler ? this.#edge(block, block.handler) : this.#return();
   }
-  #typeError(failed: string, message: string) {
-    return failed === "0"
-      ? ""
-      : `if(UNLIKELY(${failed})){type_error((P)${this.image.address(message)});${this.#unwind()}}`;
+  #typeError(failed: Node, message: string) {
+    return (
+      failed !== NO && when(unlikely(failed), [call("type_error", [int(this.image.address(message))]), this.#unwind()])
+    );
   }
 
   // Storage
 
-  /** Each key has a C type of its own, which tells the C compiler that different fields never alias. */
-  #access(key: Key, rep: Rep) {
-    const name = `${this.#keyNumber(key)} ${rep}`;
-    if (!this.#accessTypes.has(name)) this.#accessTypes.set(name, [this.#accessTypes.size, rep]);
-    return `F${this.#accessTypes.get(name)![0]}`;
+  #global(name: string, rep: Rep) {
+    if (!this.#globals.has(name)) this.#globals.set(name, this.image.reserve(this.plan.sizeOf(rep)));
+    return place(rep, this.#globals.get(name)!, 0, name);
+  }
+  get #throwing() {
+    return this.#global("throwing", "B");
+  }
+  get #thrown() {
+    return this.#global("thrown", "V");
   }
   #fieldPlace(object: Value, f: Field) {
     this.plan.layout(f.cls);
-    if (this.plan.values.has(f.cls))
-      return `${object.rep === "P" ? `(*(S${f.cls.id}*)${object.code})` : object.code}.f${f.id}`;
-    return `((${this.#access(f.key, this.plan.fieldRep(f))}*)(${object.code}+${f.offset}))->v`;
+    return place(
+      this.plan.fieldRep(f),
+      object.code,
+      f.offset,
+      this.plan.values.has(f.cls) ? "value" : `field${this.#keyNumber(f.key)}`,
+    );
   }
   #table(object: Value, c: Class) {
-    return `(TableRef*)(${object.code}+${this.plan.layout(c).table})`;
+    return place("R", object.code, this.plan.layout(c).table, "side table");
   }
-  #tableArguments(object: Value, f: Field) {
-    return `${this.#table(object, f.cls)},${this.image.key(f.key)},${this.#keyNumber(f.key) & 4095}`;
+  #keyAndHint(f: Field): [number, number] {
+    return [this.image.key(f.key), this.#keyNumber(f.key) & 4095];
   }
   #attributes(object: Value, c: Class) {
-    return `((TableRef*)(${object.code}+${this.plan.layout(c).attributes}))`;
+    return place("R", object.code, this.plan.layout(c).attributes, "attributes");
   }
   #keyNumber(key: Key) {
     if (!this.#keys.has(key)) this.#keys.set(key, this.#keys.size + 1);
     return this.#keys.get(key)!;
   }
-  /** The element at `n`, which is out of bounds. */
+  /** The element at INDEX, which is out of bounds. */
   #spilled(array: Value, c?: Class): Value {
     if (!c || !this.plan.spills(c)) return HOLE;
-    return this.#typed(`negative_get(TABLE(${this.#table(array, c)}),n)`, T.join(c.elements.type, HOLE.type), "V");
+    return this.#typed(
+      native("negative_get", load(this.#table(array, c)), INDEX),
+      T.join(c.elements.type, HOLE.type),
+      "V",
+    );
   }
   #loadField(object: Value, f: Field): Value {
     const type = this.plan.fieldType(f);
-    if (f.external) return this.#typed(`table_get(${this.#tableArguments(object, f)})`, type, "V");
-    return isNever(f.type) ? HOLE : this.#typed(this.#fieldPlace(object, f), type, this.plan.fieldRep(f));
-  }
-  #replace(place: string, rep: Rep, type: Type, code: string) {
-    const release = this.#release(this.#typed("old", type, rep), true);
-    return release ? `{${rep} old=${place};${place}=${code};${release}}` : `${place}=${code};`;
-  }
-  #storeField(object: Value, f: Field, v: Value, fresh = false) {
     const rep = this.plan.fieldRep(f);
-    if (f.external) return `table_set(${this.#tableArguments(object, f)},${as(v, "V")});`;
-    if (rep === "none") return "";
-    if (f.weak)
-      return `${this.#fieldPlace(object, f)}=weak_replace(${this.#fieldPlace(object, f)},${as(v, "P")});${this.#release(v)}`;
-    return this.#replace(this.#fieldPlace(object, f), rep, fresh ? T.NEVER : this.plan.fieldType(f), as(v, rep));
+    if (f.external) return this.#typed(tableGet(load(this.#table(object, f.cls)), ...this.#keyAndHint(f)), type, "V");
+    if (isNever(f.type)) return HOLE;
+    if (!STRUCTS.has(object.rep)) return this.#typed(load(this.#fieldPlace(object, f)), type, rep);
+    const first = STRUCTS.get(object.rep)!.findIndex(word => word.offset >= f.offset);
+    return this.#typed(
+      shaped(rep, (_, n) => object.code.args[first + n]),
+      type,
+      rep,
+    );
   }
-  #element(array: Value, c: Class, index: string) {
-    if (c.kind === "typed")
-      return `((${this.#aliased ? "Aliased" : "Element"}_${this.plan.elementRep(c)}*)DATA(${array.code}))[${index}].v`;
-    return `((${this.#access("0", this.plan.elementRep(c))}*)DATA(${array.code}))[${index}].v`;
+  #replace(at: Place, type: Type, code: Node): Code {
+    const old = local("old", at.rep);
+    const release = this.#release(this.#typed(old, type, at.rep), true);
+    return [release !== NOTHING && set(old, load(at)), store(at, code), release];
   }
-  #loadElement(array: Value, c: Class, index: string) {
+  #storeField(object: Value, f: Field, v: Value, fresh = false): Code {
+    if (f.external)
+      return native("table_set", addressOf(this.#table(object, f.cls)), ...this.#keyAndHint(f), as(v, "V"));
+    if (this.plan.fieldRep(f) === "none") return;
+    const at = this.#fieldPlace(object, f);
+    if (f.weak) return [store(at, native("weak_replace", fresh ? 0 : load(at), as(v, "P"))), this.#release(v)];
+    return this.#replace(at, fresh ? T.NEVER : this.plan.fieldType(f), as(v, at.rep));
+  }
+  #elementSize(c: Class) {
+    return this.plan.sizeOf(this.plan.elementRep(c));
+  }
+  #element(array: Value, c: Class, index = INDEX) {
+    const heap = c.kind !== "typed" ? "element" : this.#aliased ? "bytes" : "typed";
+    return place(this.plan.elementRep(c), add(load(DATA(array.code)), mul(index, this.#elementSize(c))), 0, heap);
+  }
+  #loadElement(array: Value, c: Class, index = INDEX) {
+    const at = this.#element(array, c, index);
     if (c.kind === "typed" && c.elements.type.bits & T.DOUBLE)
-      return this.#typed(`purify(${this.#element(array, c, index)})`, c.elements.type);
-    return this.#typed(this.#element(array, c, index), c.elements.type, this.plan.elementRep(c));
+      return this.#typed(purify(convert(load(at), at.rep, "f64")), c.elements.type);
+    return this.#typed(load(at), c.elements.type, at.rep);
   }
   #asElement(c: Class, v: Value) {
     const rep = this.plan.elementRep(c);
     if (c.kind === "array") return as(v, rep);
-    if (c.name === "Uint8ClampedArray") return `clamp_byte(${this.#double(v)})`;
-    return `(${rep})${rep[0] === "f" ? this.#double(v) : this.#int32(v)}`;
+    if (c.name === "Uint8ClampedArray") return native("clamp_byte", this.#double(v));
+    return rep[0] === "f" ? convert(this.#double(v), "f64", rep) : this.#int32(v);
   }
-  #storeElement(array: Value, c: Class, v: Value) {
-    const store = this.#replace(
-      this.#element(array, c, "n"),
-      this.plan.elementRep(c),
-      c.elements.type,
-      this.#asElement(c, v),
+  #storeElement(array: Value, c: Class, v: Value): Code {
+    return [
+      this.#replace(this.#element(array, c), c.elements.type, this.#asElement(c, v)),
+      c.kind === "typed" && this.#release(v),
+    ];
+  }
+  #reserve(array: Value, c: Class, count: Node) {
+    return when(
+      unlikely(below(shr(load(EXTRA(array.code)), 2), count)),
+      native("array_grow", array.code, count, this.#elementSize(c)),
     );
-    return c.kind === "typed" ? store + this.#release(v) : store;
-  }
-  #reserve(array: Value, c: Class, count: string) {
-    return `array_reserve(${array.code},${count},${this.plan.sizeOf(this.plan.elementRep(c))});`;
   }
   #push(array: Value, c: Class, v: Value) {
-    return `{u64 m=LEN(${array.code});${this.#reserve(array, c, "m+1")}${this.#element(array, c, "m")}=${this.#asElement(c, v)};LEN(${array.code})=m+1;}`;
+    return once(lengthOf(array.code), end => [
+      this.#reserve(array, c, add(end, 1)),
+      store(this.#element(array, c, end), this.#asElement(c, v)),
+      store(LENGTH(array.code), add(end, 1)),
+    ]);
   }
-  #padWithHoles(array: Value, c: Class) {
-    if (!(c.elements.type.bits & T.HOLE)) return "";
-    return `if(n>LEN(${array.code})){${this.#reserve(array, c, "n")}for(u64 m=LEN(${array.code});m<n;m++)${this.#element(array, c, "m")}=${this.#asElement(c, HOLE)};LEN(${array.code})=n;}`;
+  #padWithHoles(array: Value, c: Class): Code {
+    if (!(c.elements.type.bits & T.HOLE)) return;
+    const pad = loop(
+      below(OTHER, INDEX),
+      store(this.#element(array, c, OTHER), this.#asElement(c, HOLE)),
+      set(OTHER, add(OTHER, 1)),
+    );
+    return [
+      set(OTHER, lengthOf(array.code)),
+      when(below(OTHER, INDEX), [this.#reserve(array, c, INDEX), pad, store(LENGTH(array.code), INDEX)]),
+    ];
   }
   #truncate(array: Value, c: Class) {
-    return `if(n<LEN(${array.code})){u64 m=LEN(${array.code});LEN(${array.code})=n;while(m-->n){${this.#release(this.#loadElement(array, c, "m"), true)}}}`;
+    const release = this.#release(this.#loadElement(array, c, OTHER), true);
+    return when(inBounds(array), [
+      set(OTHER, lengthOf(array.code)),
+      store(LENGTH(array.code), INDEX),
+      release !== NOTHING && loop(below(INDEX, OTHER), set(OTHER, sub(OTHER, 1)), release),
+    ]);
   }
   /** Yields a value from storage, or runs `otherwise` if it is a hole. */
-  #unlessHole(v: Value, otherwise: string, owned = false) {
+  #unlessHole(v: Value, otherwise: Code, owned = false): Code {
     if (!(v.type.bits & T.HOLE)) return this.#result(v, owned);
-    const found = { ...v, code: "found" };
+    const found = { ...v, code: local("found", v.rep) };
     const present = T.filter(v.type, ~T.HOLE, true);
     if (isNever(present)) return otherwise;
-    return `${v.rep} found=${v.code};if(!${this.#isSpecial(found, 4)}){${this.#result(this.#narrow(found, present), owned)}}else{${otherwise}}`;
+    return [
+      set(found.code, v.code),
+      when(this.#isPresent(found), this.#result(this.#narrow(found, present), owned), otherwise),
+    ];
   }
-  /** Declares `o`, an instance whose fields are zeroed or absent. */
-  #allocate(c: Class, extra = 0): string {
+  /** Gives `body` an instance whose fields are zeroed or absent, but for those that it will fill. */
+  #allocate(c: Class, body: (o: Value) => Code, extra = 0, filled: Key[] = []): Code {
     const { plan } = this;
-    const i = this.#instr;
-    if (plan.values.has(c)) return `S${c.id} s={0};P o=(P)&s;`;
-    const { size } = plan.layout(c);
-    const tag = plan.tags.get(c);
-    let code = `P o=new_cell(${size + extra},${+plan.cyclic.has(c)});HEADER(o)=ONE|${tag};`;
-    if (plan.arena.has(c))
-      code = `P o=arena_alloc(${size + extra},${+this.#needsClearing(c)});HEADER(o)=IMMORTAL|${tag};`;
-    if (this.ownership.onStack.has(i)) {
-      this.#locals.push(`u32 stack${i.id}[${(size + extra + 3) >> 2}];`);
-      code = `P o=(P)stack${i.id};HEADER(o)=IMMORTAL|${tag};`;
-    }
-    code += `memset(o+4,0,${size - 4});`;
-    for (const f of plan.inlineFields(c)) if (!c.has(f.key)) code += this.#storeField(this.#self(c), f, HOLE, true);
-    return code;
+    const layout = plan.layout(c);
+    const size = layout.size + extra;
+    const inFrame = plan.values.has(c) || this.ownership.onStack.has(this.#instr);
+    if (!inFrame && size > RUNTIME.MAX_SMALL) return this.#trap("an object of more than 8 KB");
+    const p = inFrame ? slot(`${this.#instr.id} ${c.id}`, size) : variable("new");
+    const o = pointerTo(c, p);
+    return [
+      !inFrame &&
+        (plan.arena.has(c)
+          ? [newInArena(p, size), this.#needsClearing(c) && native("arena_own", p)]
+          : newCell(p, size, plan.cyclic.has(c))),
+      !plan.values.has(c) &&
+        store(HEADER(p), (inFrame || plan.arena.has(c) ? IMMORTAL : this.#one) | plan.tags.get(c)!),
+      c.indexed && [LENGTH, DATA, EXTRA].map(word => store(word(p), 0)),
+      plan.weaklyHeld.has(c) && store(place("u32", p, 4, "weak count"), 0),
+      c.attributed && store(this.#attributes(o, c), 0),
+      layout.table > 0 && store(this.#table(o, c), 0),
+      plan
+        .inlineFields(c)
+        .filter(f => !filled.includes(f.key))
+        .map(f => store(this.#fieldPlace(o, f), c.has(f.key) ? zero(plan.fieldRep(f)) : as(HOLE, plan.fieldRep(f)))),
+      body(o),
+    ];
   }
-  #locals: string[] = [];
-  #self(c: Class): Value {
-    return { code: "o", rep: "P", type: T.instanceOf(c) };
+  #finished(o: Value): Value {
+    const rep = this.plan.rep(o.type);
+    return STRUCTS.has(rep) ? { ...o, rep, code: load(place(rep, o.code, 0, "value")) } : o;
   }
-  #finish(c: Class) {
-    return this.plan.values.has(c) ? this.#made("s", `S${c.id}`) : this.#made("o", "P");
+  #finish(o: Value) {
+    return this.#result(this.#finished(o), true);
   }
   #needsClearing(c: Class) {
     return (
@@ -464,179 +686,203 @@ export class Emitter {
       constantOf(slot!.type) ? [] : [[n, n === 1 && f.constructs ? "P" : this.plan.rep(slot!.type)]],
     );
   }
-  #signature(f: Instance) {
-    return `static ${this.#resultRep(f)} ${nameOf(f)}(${
-      this.#params(f)
-        .map(([n, rep]) => `${rep} a${n}`)
-        .join(",") || "void"
-    })`;
-  }
-  #invoke(f: Instance, args: (Value | undefined)[]) {
-    return `${nameOf(f)}(${this.#params(f).map(([n, rep]) => as(args[n] ?? this.#literal(undefined), rep))})`;
+  #invoke(f: Instance, args: (Value | undefined)[]): [Node, Value] {
+    const result = local(`result${f.id}`, this.plan.rep(f.result.type));
+    const operands = this.#params(f).map(([n, rep]) => as(args[n] ?? this.#literal(undefined), rep));
+    return [
+      call(nameOf(f), operands, this.#resultRep(f) === "void" ? undefined : result),
+      this.#typed(result, f.result.type),
+    ];
   }
   #call(
     f: Instance,
     args: (Value | undefined)[],
-    useResult: boolean | ((result: Value, owned: boolean) => string) = true,
-    onThrow = "",
-  ): string {
+    use = (result: Value, owned: boolean) => this.#result(result, owned),
+    onThrow?: Code,
+  ): Code {
     const { ownership } = this;
     const i = this.#instr;
-    let before = "";
-    let after = "";
+    const before: Code[] = [];
+    const after: Code[] = [];
     i.args.forEach((operand, index) => {
       const n = parameterOf(i, index);
       if (!args[n] || !ownership.tracked(operand)) return;
       const wanted = ownership.ownedParams.has(f.params[n]!);
-      if (wanted && !ownership.consumes(i, index)) before += this.#retain(args[n]);
-      if (!wanted && ownership.consumes(i, index)) after += this.#release(args[n]);
+      if (wanted && !ownership.consumes(i, index)) before.push(this.#retain(args[n]));
+      if (!wanted && ownership.consumes(i, index)) after.push(this.#release(args[n]));
     });
     if (f.region !== this.#instance.region) {
-      before += "Arena outer=arena_enter();";
-      after += "arena_leave(outer);";
+      before.push(native("arena_enter"));
+      after.push(native("arena_leave"));
     }
-    const rep = this.#resultRep(f);
-    const result = this.#typed("r", f.result.type);
-    const owned = !ownership.lends.has(f);
-    const check = ownership.throws.has(f) ? `if(UNLIKELY(throwing)){${after}${onThrow}${this.#unwind()}}` : "";
-    const use = isNever(f.result.type)
-      ? "UNREACHABLE();"
-      : typeof useResult === "function"
-        ? useResult(result, owned)
-        : useResult
-          ? this.#result(result, owned)
-          : owned
-            ? this.#release(result)
-            : "";
-    return `${before}${rep === "void" ? "" : `${rep} r=`}${this.#invoke(f, args)};${check}${use}${after}`;
+    const [invoke, result] = this.#invoke(f, args);
+    const check = ownership.throws.has(f) && when(unlikely(load(this.#throwing)), [after, onThrow, this.#unwind()]);
+    return [
+      before,
+      invoke,
+      check,
+      isNever(f.result.type) ? this.#unreachable() : use(result, !ownership.lends.has(f)),
+      after,
+    ];
   }
+  #discard = (result: Value, owned: boolean): Code => owned && this.#release(result);
 
   // Operators
 
-  #binary(op: string, a: Value, b: Value): string {
+  #binary(op: string, a: Value, b: Value): Code {
     const { type } = this.#instr;
-    if (T.BITWISE.has(op)) {
-      const [x, y] = [this.#int32(a), this.#int32(b)];
-      const shifts: Record<string, string> = {
-        "<<": `(i32)((u32)${x}<<(${y}&31))`,
-        ">>": `${x}>>(${y}&31)`,
-        ">>>": `(u32)${x}>>(${y}&31)`,
-      };
-      return this.#made(`(i64)(${shifts[op] ?? x + op + y})`, "i64");
-    }
+    const apply = OPERATORS[op];
+    if (T.BITWISE.has(op))
+      return this.#made((op === ">>>" ? unsigned : signed)(apply(this.#int32(a), this.#int32(b))), "i64");
     if (type.bits & T.STRING) {
-      if (T.within(a.type, T.STRING)) {
-        const add = this.#append(this.#instr);
-        if (T.within(b.type, T.STRING)) return this.#made(add(a.code, b.code), "P");
-        return `{P t=to_string(${as(b, "V")});${this.#made(add(a.code, "t"), "P")}str_release(t);}`;
+      const [x, y] = [as(a, "V"), as(b, "V")];
+      if (!T.within(a.type, T.STRING)) {
+        const sum = convert(add(unbox(x), unbox(y)), "f64", "V");
+        return this.#made(
+          choose(and(this.#isKind(a, "number"), this.#isKind(b, "number")), sum, native("add_slow", x, y)),
+          "V",
+        );
       }
-      return this.#made(`add_values(${as(a, "V")},${as(b, "V")})`, "V");
+      const append = this.#append(this.#instr);
+      if (T.within(b.type, T.STRING)) return this.#made(append(x, y), "P");
+      return once(native("to_string", y), text => [
+        this.#made(append(x, text), "P"),
+        this.#release(this.#typed(text, T.make(T.STR))),
+      ]);
     }
     const named = ({ "%": "mod", "**": "pow", min: "min", max: "max" } as Record<string, string>)[op];
     const slow = this.#made(
-      named ? `f64_${named}(${this.#double(a)},${this.#double(b)})` : `(${this.#double(a)}${op}${this.#double(b)})`,
+      named ? native(`f64_${named}`, this.#double(a), this.#double(b)) : apply(this.#double(a), this.#double(b)),
       "f64",
     );
     if (type.bits & T.DOUBLE) return slow;
-    const guards: string[] = [];
-    let code = named ? `i64_${named}(${a.code},${b.code})` : `(${a.code}${op}${b.code})`;
-    if (op === "%") {
-      if (type.bits & T.NEGZERO) guards.push(`${a.code}>=0`);
-      if (type.bits & T.NAN) guards.push(`${b.code}!=0`);
-      if (Math.max(a.type.hi, b.type.hi) < 2 ** 32 && b.type.lo >= 0) code = `(i64)((u32)${a.code}%(u32)${b.code})`;
-    } else if (op === "*" && type.bits & T.NEGZERO) guards.push(`(${code}!=0||(${a.code}|${b.code})>=0)`);
-    else if (!named && (type.hi > T.SAFE || type.lo < -T.SAFE)) code = `round_counter(${code})`;
-    return this.#ifIntegers(a, b, guards, this.#made(code, "i64"), slow);
+    return this.#ifIntegers(a, b, slow, (x, y, guards) => {
+      let code = apply(x, y);
+      if (op === "%") {
+        if (type.bits & T.NEGZERO) guards.push(ge(x, 0));
+        if (type.bits & T.NAN) guards.push(ne(y, 0));
+        if (Math.max(a.type.hi, b.type.hi) < 2 ** 32 && b.type.lo >= 0) code = unsigned(umod(low(x), low(y)));
+      } else if (op === "*" && type.bits & T.NEGZERO) guards.push(or(ne(code, 0), ge(bitOr(x, y), 0)));
+      else if (!named && (type.hi > T.SAFE || type.lo < -T.SAFE))
+        code = choose(likely(isSafe(code)), code, native("round_counter", code));
+      return this.#made(code, "i64");
+    });
   }
-  #ifIntegers(a: Value, b: Value, guards: string[], fast: string, slow: string) {
+  #ifIntegers(a: Value, b: Value, slow: Code, fast: (a: Node, b: Node, guards: Node[]) => Code) {
+    [a, b] = [a, b].map(v => (v.rep === "N" ? unguessed(v) : v));
     if (![a, b].every(v => v.rep === "i64" || v.rep === "N")) return slow;
-    guards.unshift(...[a, b].filter(v => v.rep === "N").map(v => `N_is_int(${v.code})`));
-    return guards.length ? `if(LIKELY(${guards.join("&&")})){${fast}}else{${slow}}` : fast;
+    const guards = [a, b].filter(v => v.rep === "N").map(v => isInteger(v.code));
+    const code = fast(a.code, b.code, guards);
+    return when(likely(and(...guards)), code, slow);
   }
-  #equals(a: Value, b: Value): string {
-    if ([a, b].every(v => unguessed(v).rep === "i64")) return `(${as(a, "i64")}==${as(b, "i64")})`;
+  #equals(a: Value, b: Value): Node {
+    if ([a, b].every(v => unguessed(v).rep === "i64")) return eq(as(a, "i64"), as(b, "i64"));
     const common = T.equalPart(a.type, b.type);
     const either = a.type.bits | b.type.bits;
     if (T.within(common, T.SPECIAL))
-      return `(${
-        this.#tagsOf(common)
-          .map(n => `${this.#isSpecial(a, n)}&&${this.#isSpecial(b, n)}`)
-          .join("||") || 0
-      })`;
+      return or(...this.#tagsOf(common).map(n => and(this.#isSpecial(a, n), this.#isSpecial(b, n))));
     const integers = [a, b].every(v => v.rep === "i64" || v.rep === "N");
-    if (integers && !(either & T.NEGZERO) && !(a.type.bits & b.type.bits & T.NAN)) return `(${a.code}==${b.code})`;
+    if (integers && !(either & T.NEGZERO) && !(a.type.bits & b.type.bits & T.NAN)) return eq(a.code, b.code);
     if (T.within(common, T.NUMBER) && [a, b].every(v => T.within(v.type, T.NUMBER | T.UNDEF)))
-      return `(${this.#double(a)}==${this.#double(b)})`;
-    if (!(a.type.bits & T.NUMBER && b.type.bits & T.NUMBER) && !(common.bits & T.STRING && either & T.STR))
-      return `(${as(a, "V")}==${as(b, "V")})`;
-    if (T.within(a.type, T.STRING) && T.within(b.type, T.STRING)) return `str_equals(${a.code},${b.code})`;
-    return `strict_equals(${as(a, "V")},${as(b, "V")})`;
+      return eq(this.#double(a), this.#double(b));
+    if (constantOf(a.type)) [a, b] = [b, a];
+    return once(as(a, "V"), x =>
+      once(as(b, "V"), y => {
+        let same = eq(x, y);
+        if (common.bits & T.STRING && either & T.STR) {
+          const text = constantOf(b.type)?.value as string | undefined;
+          const matches =
+            text === ""
+              ? YES
+              : text?.length === 1
+                ? eq(primitive("str_code", x, int(0)), text.charCodeAt(0))
+                : native("str_matches", x, y, 0);
+          // Two strings of the image are equal only if they are the same.
+          const onHeap = ge(text === undefined ? bitOr(x, y) : x, RUNTIME.HEAP);
+          same = or(
+            same,
+            and(
+              onHeap,
+              this.#isKind(a, "string"),
+              this.#isKind(b, "string"),
+              eq(lengthOf(x), text?.length ?? lengthOf(y)),
+              matches,
+            ),
+          );
+        }
+        return a.type.bits & T.NUMBER && b.type.bits & T.NUMBER
+          ? choose(this.#isKind(b, "number"), eq(unbox(x), unbox(y)), same)
+          : same;
+      }),
+    );
   }
   #holder(receiver: Value, { object, via }: { object?: unknown; via?: Field }): Value {
     return object !== undefined ? this.#literal(object) : via ? this.#loadField(receiver, via) : receiver;
   }
-  #checkAlive(holder: Value, f: Field) {
-    return f.weak ? `weak_load(${this.#fieldPlace(holder, f)},${this.image.address(f.weak)});` : "";
+  #checkAlive(holder: Value, f: Field): Code {
+    if (!f.weak) return;
+    const p = load(this.#fieldPlace(holder, f));
+    return when(
+      unlikely(and(isReference(p, "P"), eq(load(HEADER(p)), DEAD))),
+      native("sys_broken", this.image.address(f.weak)),
+    );
   }
-  #steps(arm: Arm, object: Value, [step, ...rest]: Step[]): string {
+  #steps(arm: Arm, object: Value, [step, ...rest]: Step[]): Code {
     if (!step || ("accessor" in step && !arm.target)) return this.#result(this.#literal(undefined));
     if ("value" in step) return this.#result(this.#literal(step.value));
     if ("accessor" in step) return this.#call(arm.target!, [undefined, object]);
     const holder = this.#holder(object, step);
-    if (!step.optional && isNever(step.field.type)) return "UNREACHABLE();";
+    if (!step.optional && isNever(step.field.type)) return this.#unreachable();
     const found = this.#loadField(holder, step.field);
-    return (
-      this.#checkAlive(holder, step.field) +
-      this.#unlessHole(found, step.optional ? this.#steps(arm, object, rest) : "")
-    );
+    return [
+      this.#checkAlive(holder, step.field),
+      this.#unlessHole(found, !!step.optional && this.#steps(arm, object, rest)),
+    ];
   }
 
-  #operation(i: Instr): string {
+  #operation(i: Instr): Code {
     const { plan } = this;
     const args = i.args.map(v => this.#value(v));
     const [a, b, c] = args;
     const absent = () => this.#result(this.#literal(undefined));
     const mayBeNegative = b && (b.type.lo < 0 || b.type.bits & (T.DOUBLE | T.STRING));
-    const elements = (body: (array: Value, cls: Class) => string) =>
+    const elements = (body: (array: Value, cls: Class) => Code) =>
       this.#dispatch(a, i.arms, (arm, array) => body(array, arm.type.cls[0]));
-    const checkedIndex = (array: Value, index = b, name = "n") =>
-      `u64 ${name}=${this.#index(index)};if(UNLIKELY(${name}>=LEN(${array.code})))out_of_bounds();`;
-    const global = () => {
-      const { type } = plan.inference.globals.get(i.x)!;
-      return this.#typed(`g${i.x.id}`, type);
-    };
+    const index = (v = b) => set(INDEX, this.#index(v));
+    const checkBounds = (array: Value, n = INDEX) => when(unlikely(not(inBounds(array, n))), native("out_of_bounds"));
+    const checkedIndex = (array: Value) => [index(), checkBounds(array)];
     if (i.error && !i.arms.some(arm => arm.error === i.error)) return this.#trap(i.error);
-
     switch (i.op) {
       case "const":
       case "keep":
       case "runtimeOnly":
-        return "";
+        return;
       case "fold":
         return this.#result(this.#literal(i.x));
       case "freeze":
-        return elements((o, cls) =>
-          cls.attributed ? `table_set(${this.#attributes(o, cls)},WHOLE,0,READ_ONLY|PERMANENT);` : "",
+        // WHOLE is READ_ONLY and PERMANENT.
+        return elements(
+          (o, cls) => cls.attributed && native("table_set", addressOf(this.#attributes(o, cls)), 2, 0, 6),
         );
       case "attributes":
-        if (c) return elements(o => `set_attributes(${o.code},${as(b, "V")},${as(c, "i64")});`);
-        return this.#made(`get_attributes(${as(a, "P")},${as(b, "V")})`, "i64");
+        if (c) return elements(o => native("set_attributes", o.code, as(b, "V"), as(c, "i64")));
+        return this.#made(native("get_attributes", as(a, "P"), as(b, "V")), "i64");
       case "param":
-        return this.#made(`a${i.x}`, plan.rep(i.type));
+        return this.#made(argument(i.x, plan.rep(i.type)), plan.rep(i.type));
       case "pi":
         return this.#result(a, true);
       case "catch":
-        return `throwing=0;${this.#made("thrown", "V")}`;
+        return [store(this.#throwing, NO), this.#made(load(this.#thrown), "V")];
       case "throw":
-        return `thrown=${as(a, "V")};throwing=1;${this.#unwind()}`;
-      case "ret": {
-        const rep = this.#resultRep(this.#instance);
-        return `${[...this.#held].map(v => this.#drop(v)).join("")}return ${rep === "void" ? "" : as(a, rep)};`;
-      }
+        return [store(this.#thrown, as(a, "V")), store(this.#throwing, YES), this.#unwind()];
+      case "ret":
+        return this.#return(a);
       case "jmp":
       case "br": {
         const edges = i.block.succs.filter(s => i.block.taken.has(s)).map(s => this.#edge(i.block, s));
-        return edges.length === 2 ? `if(${this.#truthy(a)})${edges[0]}else${edges[1]}` : edges[0];
+        if (edges.length < 2) return edges[0];
+        const [yes, no] = i.block.succs.map(fails);
+        return when(yes === no ? this.#truthy(a) : (yes ? unlikely : likely)(this.#truthy(a)), edges[0], edges[1]);
       }
       case "nonnull":
         return this.#typeError(this.#isKind(a, "%nullish"), "undefined or null is not an object");
@@ -649,40 +895,50 @@ export class Emitter {
       case "binary":
         return this.#binary(i.x, a, b);
       case "tonumber":
-        return this.#ifIntegers(a, a, [], this.#made(a.code, "i64"), this.#made(this.#double(a), "f64"));
+        return this.#ifIntegers(a, a, this.#made(this.#double(a), "f64"), x => this.#made(x, "i64"));
       case "round":
-        return a.rep === "f64" ? this.#made(`${b.type.only}(${a.code})`, "f64") : this.#result(a);
+        return a.rep === "f64" ? this.#made(primitive(`${b.type.only}`, a.code), "f64") : this.#result(a);
       case "tostring":
         if (T.within(a.type, T.STRING)) return this.#result(a);
-        return this.#made(a.rep === "i64" ? `str_integer(${a.code})` : `to_string(${as(a, "V")})`, "P");
-      case "concat":
-        return this.#made(`str_concat(${args.length},(P[]){${args.map(v => v.code)}})`, "P");
+        return this.#made(a.rep === "i64" ? native("str_integer", a.code) : native("to_string", as(a, "V")), "P");
+      case "concat": {
+        const parts = slot("parts", 8 * args.length);
+        return [
+          args.map((v, n) => store(place("P", parts, 8 * n, "parts"), v.code)),
+          this.#made(native("str_concat", args.length, parts), "P"),
+        ];
+      }
       case "not":
-        return this.#made(`(!${this.#truthy(a)})`, "B");
+        return this.#made(not(this.#truthy(a)), "B");
       case "is":
         return this.#made(this.#isKind(a, i.x), "B");
       case "typeof":
-        return T.TYPEOF.map(kind => `if(${this.#isKind(a, kind)}){${this.#result(this.#literal(kind))}}`).join("");
+        return T.TYPEOF.map(kind => when(this.#isKind(a, kind), this.#result(this.#literal(kind))));
       case "seq":
         return this.#made(this.#equals(a, b), "B");
       case "leq": {
         const both = T.filter(T.join(a.type, b.type), ~T.NULLISH, true);
         const sameKind = !both.bits || [T.NUMBER, T.STRING, T.BOOL].some(bits => T.within(both, bits));
-        if (!sameKind && !both.cls.length) return this.#made(`loose_equals(${as(a, "V")},${as(b, "V")})`, "B");
-        return this.#made(
-          `(${this.#equals(a, b)}||${this.#isKind(a, "%nullish")}&&${this.#isKind(b, "%nullish")})`,
-          "B",
-        );
+        if (!sameKind && !both.cls.length) return this.#made(native("loose_equals", as(a, "V"), as(b, "V")), "B");
+        return this.#made(or(this.#equals(a, b), and(this.#isKind(a, "%nullish"), this.#isKind(b, "%nullish"))), "B");
       }
       case "lt":
       case "le":
       case "gt":
       case "ge": {
-        const compare = (x: string, y: string) => this.#made(`(${x}${OPERATORS[i.op]}${y})`, "B");
-        const [x, y] = args.map(unguessed);
-        const numeric = this.#ifIntegers(x, y, [], compare(x.code, y.code), compare(this.#double(a), this.#double(b)));
+        const compare = (x: Node, y: Node) => this.#made(OPERATORS[i.op](x, y), "B");
+        const numeric = this.#ifIntegers(
+          unguessed(a),
+          unguessed(b),
+          compare(this.#double(a), this.#double(b)),
+          compare,
+        );
         if (!(a.type.bits & T.STRING && b.type.bits & T.STRING)) return numeric;
-        return `if(${this.#isKind(a, "string")}&&${this.#isKind(b, "string")}){${compare(`str_compare(${as(a, "P")},${as(b, "P")})`, "0")}}else{${numeric}}`;
+        return when(
+          and(this.#isKind(a, "string"), this.#isKind(b, "string")),
+          compare(native("str_compare", as(a, "P"), as(b, "P")), int(0)),
+          numeric,
+        );
       }
       case "instanceof":
         return this.#dispatch(b, i.arms, ({ type }) =>
@@ -696,46 +952,41 @@ export class Emitter {
           ),
         );
       case "hash":
-        return this.#made(T.within(a.type, T.STRING) ? `str_hash(${a.code})` : `hash_value(${as(a, "V")})`, "i64");
+        return this.#made(primitive(T.within(a.type, T.STRING) ? "str_hash" : "hash_value", as(a, "V")), "i64");
       case "native": {
         const { params, result } = NATIVES[i.x];
         const operands = args.map((v, n) =>
           params[n] === "d" ? this.#double(v) : as(v, params[n] === "i" ? "i64" : "P"),
         );
         const doubtful = args.filter((v, n) => params[n] === "p" && v.type.bits & ~T.STRING);
-        const checks = doubtful
-          .map(v => `if(!V_is_ref(${as(v, "V")}))${this.#trap("this operand of a built-in")}`)
-          .join("");
-        return (
-          checks +
-          (this.#hasVariable(i)
-            ? `{${plan.rep(result)} r=${i.x}(${operands});${this.#made("r", plan.rep(result))}}`
-            : `${i.x}(${operands});`)
+        const checks = doubtful.map(v =>
+          when(unlikely(not(isReference(as(v, "V")))), this.#trap("this operand of a built-in")),
         );
+        const code = primitive(i.x, ...operands);
+        return [checks, this.#hasVariable(i) ? this.#made(code, plan.rep(result)) : code];
       }
-
       case "gready":
-        return this.#made(plan.inference.globals.has(i.x) ? `ready${i.x.id}` : "0", "B");
+        return this.#made(load(this.#global(`ready${i.x.id}`, "B")), "B");
       case "gget":
-        return this.#result(global());
       case "gset": {
-        const g = global();
-        return (
-          (i.x.initialized ? "" : `ready${i.x.id}=1;`) +
-          (constantOf(g.type) ? "" : this.#replace(g.code, g.rep, g.type, as(a, g.rep)))
-        );
+        const { type } = plan.inference.globals.get(i.x)!;
+        const at = this.#global(`g${i.x.id}`, plan.rep(type));
+        if (i.op === "gget") return this.#result(this.#typed(load(at), type));
+        return [
+          !i.x.initialized && store(this.#global(`ready${i.x.id}`, "B"), YES),
+          !constantOf(type) && this.#replace(at, type, as(a, at.rep)),
+        ];
       }
       case "load":
-        return this.#dispatch(
-          a,
-          i.arms,
-          (arm, o) => this.#checkAlive(o, arm.field!) + this.#result(this.#loadField(o, arm.field!)),
-        );
+        return this.#dispatch(a, i.arms, (arm, o) => [
+          this.#checkAlive(o, arm.field!),
+          this.#result(this.#loadField(o, arm.field!)),
+        ]);
       case "take":
-        return this.#dispatch(a, i.arms, ({ field }, o) => {
-          const zero = plan.counted(field!.type) ? `${this.#fieldPlace(o, field!)}=(${plan.fieldRep(field!)}){0};` : "";
-          return this.#result(this.#loadField(o, field!), true) + zero;
-        });
+        return this.#dispatch(a, i.arms, ({ field }, o) => [
+          this.#result(this.#loadField(o, field!), true),
+          plan.counted(field!.type) && store(this.#fieldPlace(o, field!), zero(plan.fieldRep(field!))),
+        ]);
       case "store":
         return this.#dispatch(a, i.arms, (arm, o) => this.#storeField(o, arm.field!, b));
       case "prototypeOf":
@@ -744,84 +995,140 @@ export class Emitter {
         return this.#dispatch(a, i.arms, (arm, o) => {
           const cls = arm.type.cls[0];
           if (arm.how === "named") return this.#steps(arm, o, arm.steps!);
-          if (arm.how === "absent") return `${this.#index(b)};${absent()}`;
-          if (arm.how === "length") return this.#made(`length_of(${o.code})`, "i64");
+          if (arm.how === "absent") return [index(), absent()];
+          if (arm.how === "length") return this.#made(lengthOf(o.code), "i64");
           if (arm.how === "computed")
-            return `V r=reflect_get(${o.code},${as(b, "V")},${+(i.op === "ownValue")});${this.#result({ code: "r", rep: "V", type: i.type })}`;
+            return [
+              set(OTHER, native("reflect_get", o.code, as(b, "V"), +(i.op === "ownValue"))),
+              this.#result({ code: OTHER, rep: "V", type: i.type }),
+            ];
           if (this.#integers?.hits.has(i)) {
-            const found = this.#loadElement(o, cls, "n");
-            return `u64 n=${this.#index(b)};if(UNLIKELY(n>=LEN(${o.code})||!${this.#isKind(found, "number")}))${this.#leave("before")}${this.#result(found)}`;
+            const found = this.#loadElement(o, cls);
+            if (this.#integers.guessed.has(i))
+              return [index(), when(likely(inBounds(o)), this.#checkGuess(found, "before"), this.#leave("before"))];
+            return [
+              index(),
+              when(likely(and(inBounds(o), this.#isKind(found, "number"))), this.#result(found), this.#leave("before")),
+            ];
           }
-          const load = cls
-            ? this.#unlessHole(this.#loadElement(o, cls, "n"), absent())
-            : this.#made(`str_unit(str_code(${o.code},n))`, "P");
-          return `u64 n=${this.#index(b)};${arm.safe ? load : `if(LIKELY(n<LEN(${o.code}))){${load}}else{${this.#unlessHole(mayBeNegative ? this.#spilled(o, cls) : HOLE, absent())}}`}`;
+          const inside = cls
+            ? this.#unlessHole(this.#loadElement(o, cls), absent())
+            : this.#made(primitive("str_unit", primitive("str_code", o.code, INDEX)), "P");
+          return [
+            index(),
+            arm.safe
+              ? inside
+              : when(
+                  likely(inBounds(o)),
+                  inside,
+                  this.#unlessHole(mayBeNegative ? this.#spilled(o, cls) : HOLE, absent()),
+                ),
+          ];
         });
       case "set":
         return this.#dispatch(a, i.arms, (arm, o) => {
           const cls = arm.type.cls[0];
-          if (arm.target) return this.#call(arm.target, [undefined, o, c], false);
-          if (arm.field)
-            return i.x === "declare" && cls.has(keyOf(i.args[1])!) ? "" : this.#storeField(o, arm.field, c);
-          if (arm.how === "computed") return `reflect_set(${o.code},${as(b, "V")},${as(c, "V")},${+!!i.x});`;
+          if (arm.target) return this.#call(arm.target, [undefined, o, c], this.#discard);
+          if (arm.field) return !(i.x === "declare" && cls.has(keyOf(i.args[1])!)) && this.#storeField(o, arm.field, c);
+          if (arm.how === "computed") return native("reflect_set", o.code, as(b, "V"), as(c, "V"), +!!i.x);
           if (arm.how === "length")
-            return `u64 n=${this.#index(c)};${this.#truncate(o, cls)}${this.#padWithHoles(o, cls)}${this.#release(c)}`;
-          let outside = cls.kind === "typed" ? this.#release(c) : this.#padWithHoles(o, cls) + this.#push(o, cls, c);
-          if (cls.kind === "typed" && T.hasRef(b.type))
-            outside += `if(n==NO_INDEX&&V_is_ref(${as(b, "V")}))${this.#trap("a computed name on a typed array")}`;
+            return [index(c), this.#truncate(o, cls), this.#padWithHoles(o, cls), this.#release(c)];
+          const typed = cls.kind === "typed";
+          const isName = and(not(this.#isKind(b, "number")), T.hasRef(b.type) ? eq(INDEX, NO_INDEX) : YES);
+          let outside: Code = typed
+            ? [this.#release(c), when(isName, this.#trap("a computed name on a typed array"))]
+            : [this.#padWithHoles(o, cls), this.#push(o, cls, c)];
           if (mayBeNegative && plan.spills(cls))
-            outside = `if(UNLIKELY(is_negative_key(n)))table_set(${this.#table(o, cls)},2*n+1,0,${as(c, "V")});else{${outside}}`;
+            outside = when(
+              unlikely(IS_NEGATIVE_KEY),
+              native("table_set", addressOf(this.#table(o, cls)), INDEX_AS_KEY, 0, as(c, "V")),
+              outside,
+            );
           if (this.#integers?.hits.has(i)) outside = this.#leave("before");
-          return `u64 n=${this.#index(b)};if(${arm.safe ? 1 : `LIKELY(n<LEN(${o.code}))`}){${this.#storeElement(o, cls, c)}}else{${outside}}`;
+          return [
+            typed &&
+              when(
+                unlikely(this.#test(c, T.filter(c.type, 0, true), T.filter(c.type, ~0, false))),
+                this.#trap("storing an object in a typed array"),
+              ),
+            index(),
+            when(arm.safe ? YES : likely(inBounds(o)), this.#storeElement(o, cls, c), outside),
+          ];
         });
       case "present":
       case "has":
         return this.#dispatch(a, i.arms, (arm, o) => {
-          const present = (v: Value) => (v.type.bits & T.HOLE ? `!${this.#isSpecial(v, 4)}` : "1");
-          if (arm.how === "length") return this.#made("1", "B");
+          const cls = arm.type.cls[0];
+          if (arm.how === "length") return this.#made(YES, "B");
           if (arm.how === "computed")
-            return this.#made(`reflect_has(${o.code},${as(b, "V")},${+(i.x === "own")})`, "B");
+            return this.#made(native("reflect_has", o.code, as(b, "V"), +(i.x === "own")), "B");
           if (arm.how === "element")
-            return `u64 n=${this.#index(b)};${this.#made(`(n<LEN(${o.code})?${present(this.#loadElement(o, arm.type.cls[0], "n"))}:${present(mayBeNegative ? this.#spilled(o, arm.type.cls[0]) : HOLE)})`, "B")}`;
-          const tests = arm.steps!.map(s =>
-            "field" in s ? present(this.#loadField(this.#holder(o, s), s.field)) : "1",
+            return [
+              index(),
+              this.#made(
+                choose(
+                  inBounds(o),
+                  this.#isPresent(this.#loadElement(o, cls)),
+                  mayBeNegative ? this.#isPresent(this.#spilled(o, cls)) : NO,
+                ),
+                "B",
+              ),
+            ];
+          return this.#made(
+            or(
+              ...arm.steps!.map(s =>
+                "field" in s ? this.#isPresent(this.#loadField(this.#holder(o, s), s.field)) : YES,
+              ),
+            ),
+            "B",
           );
-          return this.#made(`(${tests.join("||") || 0})`, "B");
         });
       case "delete":
         return this.#dispatch(a, i.arms, (arm, o) => {
           const cls = arm.type.cls[0];
+          const remove = (key: Operand) => native("table_delete", addressOf(this.#table(o, cls)), key);
           if (arm.how === "element")
-            return `u64 n=${this.#index(b)};if(n<LEN(${o.code})){${this.#storeElement(o, cls, HOLE)}}${plan.spills(cls) ? `else if(is_negative_key(n))table_delete(${this.#table(o, cls)},2*n+1);` : ""}`;
-          if (!arm.field) return `reflect_delete(${o.code},${as(b, "V")});`;
-          return arm.field.external
-            ? `table_delete(${this.#table(o, cls)},${this.image.key(arm.field.key)});`
-            : this.#storeField(o, arm.field, HOLE);
+            return [
+              index(),
+              when(
+                inBounds(o),
+                this.#storeElement(o, cls, HOLE),
+                plan.spills(cls) && when(IS_NEGATIVE_KEY, remove(INDEX_AS_KEY)),
+              ),
+            ];
+          if (!arm.field) return native("reflect_delete", o.code, as(b, "V"));
+          return arm.field.external ? remove(this.image.key(arm.field.key)) : this.#storeField(o, arm.field, HOLE);
         });
       case "keys":
-        return `reflect_keys(${a.code},${as(b, "P")},${i.x});`;
+        return native("reflect_keys", a.code, as(b, "P"), +i.x);
       case "copy":
         for (const from of b.type.cls)
           for (const slot of plan.slots(from)) for (const held of plan.pointees(slot.type)) this.shared.add(held);
-        return elements(o => `reflect_copy(${o.code},${as(b, "P")});`);
-
+        return elements(o => native("reflect_copy", o.code, as(b, "P"), +!!i.x));
       case "at":
-        return elements(
-          (array, cls) => checkedIndex(array) + this.#unlessHole(this.#loadElement(array, cls, "n"), absent()),
-        );
+        return elements((array, cls) => [
+          checkedIndex(array),
+          this.#unlessHole(this.#loadElement(array, cls), absent()),
+        ]);
       case "put":
-        return elements((array, cls) => checkedIndex(array) + this.#storeElement(array, cls, c));
+        return elements((array, cls) => [checkedIndex(array), this.#storeElement(array, cls, c)]);
       case "clear":
-        return elements((array, cls) => {
-          const rep = plan.elementRep(cls);
-          return (
-            checkedIndex(array) + this.#replace(this.#element(array, cls, "n"), rep, cls.elements.type, `(${rep}){0}`)
-          );
-        });
+        return elements((array, cls) => [
+          checkedIndex(array),
+          this.#replace(this.#element(array, cls), cls.elements.type, zero(plan.elementRep(cls))),
+        ]);
       case "swap":
         return elements((array, cls) => {
-          const [x, y] = ["n", "m"].map(index => this.#element(array, cls, index));
-          return `${checkedIndex(array)}${checkedIndex(array, c, "m")}${plan.elementRep(cls)} t=${x};${x}=${y};${y}=t;`;
+          const [x, y] = [INDEX, OTHER].map(n => this.#element(array, cls, n));
+          const old = local("old", x.rep);
+          return [
+            checkedIndex(array),
+            set(OTHER, this.#index(c)),
+            checkBounds(array, OTHER),
+            set(old, load(x)),
+            store(x, load(y)),
+            store(y, old),
+          ];
         });
       case "push":
       case "pop":
@@ -832,82 +1139,121 @@ export class Emitter {
           if (cls.kind === "typed") return this.#trap("resizing a typed array");
           if (i.op === "push") return this.#push(array, cls, b);
           if (i.op === "reserve") return this.#reserve(array, cls, this.#index(b));
-          if (i.op === "truncate") return `u64 n=${this.#index(b)};${this.#truncate(array, cls)}`;
-          const advance = i.op === "shift" ? `array_advance(${array.code},${plan.sizeOf(plan.elementRep(cls))});` : "";
-          const take = this.#unlessHole(this.#loadElement(array, cls, advance ? "0" : "n"), absent(), true);
-          return `if(!LEN(${array.code}))out_of_bounds();u64 n=--LEN(${array.code});${take}${advance}`;
+          if (i.op === "truncate") return [index(), this.#truncate(array, cls)];
+          const p = array.code;
+          return [
+            checkBounds(array, int(0)),
+            set(INDEX, sub(lengthOf(p), 1)),
+            store(LENGTH(p), INDEX),
+            this.#unlessHole(this.#loadElement(array, cls, i.op === "shift" ? int(0) : INDEX), absent(), true),
+            // One less of capacity, and SHIFTED.
+            i.op === "shift" && [
+              increase(DATA(p), this.#elementSize(cls)),
+              store(EXTRA(p), bitOr(sub(load(EXTRA(p)), 4), 2)),
+            ],
+          ];
         });
-
       case "create":
-        return this.#dispatch(a, i.arms, ({ creates }, proto) => {
-          const link = creates!.delegate
-            ? this.#retain(proto) + this.#storeField(this.#self(creates!), creates!.delegate, proto, true)
-            : "";
-          return this.#allocate(creates!) + link + this.#finish(creates!);
-        });
+        return this.#dispatch(a, i.arms, ({ creates }, proto) =>
+          this.#allocate(creates!, o => [
+            creates!.delegate && [this.#retain(proto), this.#storeField(o, creates!.delegate, proto, true)],
+            this.#finish(o),
+          ]),
+        );
       case "object":
       case "closure":
       case "cell": {
-        const cls = i.cls!;
-        const stores = (i.x?.keys ?? []).map((key: Key, n: number) =>
-          this.#storeField(this.#self(cls), cls.fields.get(key)!, args[n], true),
-        );
-        return `{${this.#allocate(cls)}${stores.join("")}${this.#finish(cls)}}`;
+        const keys: Key[] = i.x?.keys ?? [];
+        const fill = (o: Value) => keys.map((key, n) => this.#storeField(o, i.cls!.fields.get(key)!, args[n], true));
+        return this.#allocate(i.cls!, o => [fill(o), this.#finish(o)], 0, keys);
       }
       case "array": {
         const cls = i.cls!;
-        const o = this.#self(cls);
-        const bytes = args.length * plan.sizeOf(plan.elementRep(cls));
-        const storage =
-          bytes > 256
-            ? this.#allocate(cls) + this.#reserve(o, cls, `${args.length}`)
-            : `${this.#allocate(cls, (bytes + 3) & ~3)}array_inline(o,${plan.layout(cls).size},${args.length});`;
-        const stores = args.map((v, n) => `${this.#element(o, cls, `${n}`)}=${this.#asElement(cls, v)};`);
-        return `{${storage}LEN(o)=${args.length};${stores.join("")}${this.#finish(cls)}}`;
+        const bytes = args.length * this.#elementSize(cls);
+        const inline = bytes <= 256;
+        const fill = (o: Value) => [
+          inline
+            ? [store(DATA(o.code), add(o.code, plan.layout(cls).size)), store(EXTRA(o.code), args.length << 2)]
+            : this.#reserve(o, cls, int(args.length)),
+          store(LENGTH(o.code), args.length),
+          args.map((v, n) => store(this.#element(o, cls, int(n)), this.#asElement(cls, v))),
+          this.#finish(o),
+        ];
+        return this.#allocate(cls, fill, inline ? (bytes + 3) & ~3 : 0);
       }
       case "typed":
-        return `{${this.#allocate(i.cls!)}array_zeroed(o,${this.#index(b)},${plan.sizeOf(plan.elementRep(i.cls!))});${this.#finish(i.cls!)}}`;
+        return this.#allocate(i.cls!, o => [
+          native("array_zeroed", o.code, this.#index(b), this.#elementSize(i.cls!)),
+          this.#finish(o),
+        ]);
       case "call":
       case "new":
         return this.#dispatch(args[i.on], i.arms, ({ target, creates }, narrowed) => {
           const values = args.with(i.on, narrowed);
           if (!creates) return this.#call(target!, values);
-          values[1] = this.#self(creates);
-          const partial = plan.values.has(creates) ? this.#typed("s", values[1].type) : values[1];
-          const discard = this.ownership.onStack.has(i) ? `clear${creates.id}(o,0);` : this.#release(partial, true);
-          if (!target!.result.type.cls.length)
-            return this.#allocate(creates) + this.#call(target!, values, false, discard) + this.#finish(creates);
-          const choose = (r: Value, owned: boolean) =>
-            `if(${this.#isKind(r, "%object")}){${this.#result(r, owned)}${discard}}else{${owned ? this.#release(r) : ""}${this.#finish(creates)}}`;
-          return this.#allocate(creates) + this.#call(target!, values, choose, discard);
+          return this.#allocate(creates, o => {
+            const discard = this.ownership.onStack.has(i)
+              ? call(`clear${creates.id}`, [o.code, NO])
+              : this.#release(this.#finished(o), true);
+            const use = (r: Value, owned: boolean) =>
+              when(this.#isKind(r, "%object"), r.type.cls.length > 0 && [this.#result(r, owned), discard], [
+                this.#discard(r, owned),
+                this.#finish(o),
+              ]);
+            return this.#call(target!, values.with(1, o), use, discard);
+          });
         });
     }
     throw new Error(`cannot emit ${i.op}`);
   }
 
   /** Goes on in the copy of the function that does not guess. */
-  #leave(where: "before" | "after"): string {
+  #leave(where: "before" | "after"): Code {
     const i = this.#instr;
     const { guessed, liveAfter } = this.#integers!;
     const live = new Set([...liveAfter.get(i)!, ...(where === "before" ? i.args.filter(v => guessed.has(v)) : [])]);
-    return `{${[...live].map(v => `v${v.id}=${this.#value(v).code};`).join("")}goto ${where}${i.id};}`;
+    return [[...live].map(v => set(this.#variable(v), this.#value(v).code)), goto(`${where}${i.id}`)];
   }
-  #guess(i: Instr): string {
+  #checkGuess(v: Value, leave: "before" | "after") {
+    return once(["i64", "N", "f64"].includes(v.rep) ? v.code : unbox(as(v, "V")), found =>
+      once(found.kind === "d" ? toInteger(found) : found, x =>
+        when(
+          likely(found.kind === "d" ? eq(bits(toDouble(low(x))), bits(found)) : isSmall(x)),
+          this.#setGuessed(this.#instr, x),
+          this.#leave(leave),
+        ),
+      ),
+    );
+  }
+  #guess(i: Instr): Code {
     const integers = this.#integers!;
+    if (integers.hits.has(i)) return this.#operation(i);
     if (!integers.follows(i))
-      return `${this.#operation(i)}if(UNLIKELY(!guess_${this.plan.rep(i.type)}(v${i.id},&w${i.id})))${this.#leave("after")}`;
-    const operands = i.args.map(v => as(this.#value(v), "i64"));
-    if (i.op !== "binary") return `w${i.id}=${operands[0]};`;
-    const fits = integers.small.has(i) ? "t==(i32)t" : "is_safe(t)";
-    return `{i64 t;if(UNLIKELY(!(guess_${GUESSES[i.x]}(${operands},&t)&&${fits})))${this.#leave("before")}w${i.id}=t;}`;
+      return [this.#operation(i), this.#checkGuess(this.#typed(this.#variable(i), i.type), "after")];
+    const [x, y] = i.args.map(v => as(this.#value(v), "i64"));
+    if (i.op !== "binary") return this.#setGuessed(i, x);
+    const result = OPERATORS[i.x](x, y);
+    const guards: Node[] = [];
+    if (i.x === "%") guards.push(gt(y, 0), or(ge(x, 0), ne(result, 0)));
+    if (i.x === "*") {
+      const narrow = i.args.every(v =>
+        integers.guessed.has(v) ? integers.small.has(v) : Math.max(-v.type.lo, v.type.hi) <= 2 ** 31,
+      );
+      guards.push(narrow ? YES : eq(mulHigh(x, y), sar(result, 63)), or(likely(ne(result, 0)), ge(bitOr(x, y), 0)));
+    }
+    return when(
+      likely(and(...guards, (integers.small.has(i) ? isSmall : isSafe)(result))),
+      this.#setGuessed(i, result),
+      this.#leave("before"),
+    );
   }
   /** `a + b` writes into `a` when nothing else can see it, as Rust's String does. */
-  #append(i: Instr): (a: string, b: string) => string {
+  #append(i: Instr): (a: Node, b: Node) => Node {
     const { ownership } = this;
     const left = base(i.args[0]);
     const dies = !ownership.liveAfter.get(i)!.has(left) && !ownership.needs(i.args[1]).includes(left);
     if (dies && ownership.tracked(i.args[0]) && this.#held.delete(left))
-      return (a, b) => `str_append(${a},${b},${+(left.op === "phi")})`;
+      return (a, b) => native("str_append", a, b, +(left.op === "phi"));
     const store = i.block.instrs
       .slice(i.block.instrs.indexOf(i) + 1)
       .find(next =>
@@ -935,64 +1281,63 @@ export class Emitter {
             store.arms.every(own) &&
             !store.x;
     const name = overwrites && store.args.at(-1) === i && dies && ownership.loans.has(left) ? "str_replace" : "str_add";
-    return (a, b) => `${name}(${a},${b})`;
+    return (a, b) => native(name, a, b);
   }
 
-  #block(b: Block, { guessed, hits }: Integers): string {
+  #block(b: Block, { guessed, hits }: Integers): Code {
     const { ownership } = this;
     const held = (this.#held = new Set([...ownership.liveIn.get(b)!].filter(v => ownership.isOwned(v))));
-    let out = `${this.#label(b)}:;\n`;
+    const code: Code[] = [label(this.#label(b))];
     for (const i of b.instrs.slice(0, b.length)) {
       this.#instr = i;
       const live = ownership.liveAfter.get(i)!;
       const borrowed = new Set(i.args.flatMap((v, n) => (ownership.consumes(i, n) ? [] : ownership.needs(v))));
-      let code = "";
       i.args.forEach((v, n) => {
         if (i.op === "pi") return;
-        if (this.checking && !isStruct(this.plan.rep(v.type)) && T.hasRef(v.type))
-          code += `check_alive(${as(this.#value(v), "V")});`;
+        if (this.checking && !STRUCTS.has(this.plan.rep(v.type)) && T.hasRef(v.type) && !constantOf(v.type))
+          code.push(native("check_alive", as(this.#value(v), "V")));
         if (!ownership.tracked(v) || !ownership.consumes(i, n)) return;
         const moved = !live.has(base(v)) && !borrowed.has(base(v)) && held.delete(base(v));
-        if (!moved) code += this.#retain(this.#value(v));
+        if (!moved) code.push(this.#retain(this.#value(v)));
       });
-      if (this.#integers) code += guessed.has(i) ? this.#guess(i) : this.#operation(i);
-      else
-        code +=
-          guessed.has(i) || hits.has(i) ? `before${i.id}:;${this.#operation(i)}after${i.id}:;` : this.#operation(i);
+      if (this.#integers) code.push(guessed.has(i) ? this.#guess(i) : this.#operation(i));
+      else if (guessed.has(i) || hits.has(i))
+        code.push(label(`before${i.id}`), this.#operation(i), label(`after${i.id}`));
+      else code.push(this.#operation(i));
       if (ownership.isOwned(i)) held.add(i);
-      if (!isNever(i.type)) for (const v of held) if (!live.has(v) && held.delete(v)) code += this.#drop(v);
-      if (code) out += code + "\n";
+      if (!isNever(i.type)) for (const v of held) if (!live.has(v) && held.delete(v)) code.push(this.#drop(v));
     }
-    return out + "UNREACHABLE();\n";
+    return [code, this.#unreachable()];
   }
   checking = false;
-
-  #function(f: Instance): string {
+  #function(f: Instance): Procedure {
     this.#instance = f;
-    this.#locals = [...f.instrs()].filter(v => this.#hasVariable(v)).map(v => `${this.plan.rep(v.type)} v${v.id};`);
     const integers = new Integers(f, !this.plan.options.without.includes("integers"));
-    for (const v of integers.guessed) this.#locals.push(`${integers.small.has(v) ? "i32" : "i64"} w${v.id};`);
-    let body = "";
+    const body: Code[] = [];
     for (this.#integers of integers.any ? [integers, undefined] : [undefined]) {
       this.#jumpedTo = new Set([f.blocks[0]]);
-      const blocks: string[] = [];
+      const blocks: Code[] = [];
       for (const b of this.#jumpedTo) blocks[b.id] = this.#block(b, integers);
-      body += blocks.join("");
+      body.push(blocks);
     }
-    return `${this.#signature(f)}{\n${[...new Set(this.#locals)].join("")}\n${body}}\n`;
+    return {
+      name: nameOf(f),
+      params: this.#params(f).flatMap(([n, rep]) => wordsOf(argument(n, rep))),
+      body: seq(body),
+      inline: isNever(f.result.type) ? false : undefined,
+    };
   }
 
-  #children(c: Class, each: (v: Value) => string) {
-    const o = this.#self(c);
-    const element = c.indexed && each(this.#loadElement(o, c, "n"));
-    return (
-      this.plan
-        .inlineFields(c)
-        .map(f => (f.weak ? "" : each(this.#loadField(o, f))))
-        .join("") + (element ? `for(u64 n=0,m=LEN(o);n<m;n++){${element}}` : "")
-    );
+  #children(o: Value, each: (v: Value) => Node): Code {
+    const [c] = o.type.cls;
+    const element = c.indexed ? each(this.#loadElement(o, c)) : NOTHING;
+    return [
+      this.plan.inlineFields(c).map(f => !f.weak && each(this.#loadField(o, f))),
+      element !== NOTHING && [set(INDEX, 0), loop(inBounds(o), element, set(INDEX, add(INDEX, 1)))],
+    ];
   }
-  #description(c: Class): string {
+  /** The start of a `Description`. */
+  #description(c: Class): number[] {
     const { plan, image } = this;
     const { snapshot } = plan.inference;
     const { table, attributes } = plan.layout(c);
@@ -1019,122 +1364,137 @@ export class Emitter {
     const builtin = snapshot.builtins.has(c.proto);
     const proto = !builtin && plan.inference.objects.get(c.proto)?.reflected ? image.address(c.proto) : 0;
     const unordered = [...c.accessors].some(([key, d]) => d.enumerable && (c.deletesComputed || !order.has(key)));
-    const isError = !c.singleton && plan.inference.inherits(c, snapshot.realm.Error.prototype);
-    return `[${plan.tags.get(c)}]={${[members, index, image.keySet(builtin ? allKeys(c.proto) : []), proto, table, attributes, +isError, +unordered, +!!c.delegate]}},\n`;
+    const isError = !c.singleton && (c.fields.has(HIDDEN + "error") || c.statics.some(types.isNativeError));
+    const unlisted = ["message", "cause", "stack"].filter(
+      key => c.attributed || !c.has(key) || !c.fields.get(key)!.defined,
+    );
+    const implicit = c.code && !c.singleton ? image.keySet(["name", "length", "prototype"]) : 0;
+    const inherited = new Map<Key, number>();
+    for (let o = builtin && c.proto; o; o = Object.getPrototypeOf(o))
+      for (const [key, d] of snapshot.properties(o))
+        if (!inherited.has(key)) inherited.set(key, key === "stack" ? 1 : flagsOf(d) | 1);
+    const flags = [...inherited.values()];
+    return [
+      members,
+      index,
+      image.keySet([...inherited.keys()], n => flags[n]),
+      proto,
+      table,
+      attributes,
+      isError ? image.keySet(unlisted) : 0,
+      implicit,
+      +unordered,
+      +!!c.delegate,
+    ];
   }
-  #keyDefinitions(): string {
+  #sequenceKeys(): number {
     const { plan, image } = this;
     const { realm } = plan.inference.snapshot;
     const indexed = [...plan.tags.keys()].filter(c => c.indexed);
     const prototypes = new Set([realm.String.prototype, realm.Number.prototype, ...indexed.map(c => c.proto)]);
     const keys = new Set([...[...prototypes].flatMap(allKeys), ...indexed.flatMap(c => [...c.fields.keys()])]);
-    return `#define SEQUENCE_KEYS ${image.keySet([...keys])}\n#define ERROR_KEYS ${image.keySet(["message", "cause", "stack"])}\n#define PROTO_KEY ${image.key("__proto__")}\n`;
+    return image.keySet([...keys]);
   }
 
-  program(): { source: string; image: Uint8Array } {
+  program() {
     const { plan, image } = this;
-    const { roots, globals, thrown } = plan.inference;
-    const { acyclic } = plan.inference.snapshot.signatures;
-    const weakRule = image.address("the signature of a weak field that is read by computed key");
-    const functions = plan.instances.map(f => this.#function(f));
+    const { roots, globals, thrown, snapshot } = plan.inference;
+    const { acyclic } = snapshot.signatures;
+    const procedures = plan.instances.map(f => this.#function(f));
+    const define = (name: string, params: Node[], body: Code, inline = false) =>
+      procedures.push({ name, params, body: seq(body, ret()), inline });
     const classes = [...plan.tags.keys()].filter(c => !plan.values.has(c));
     const heap = classes.filter(c => plan.onHeap(c));
-    const cases = (list: Class[], body: (c: Class) => string) =>
-      `switch(TAG(o)){${list.map(c => `case ${plan.tags.get(c)}:${body(c)}return;\n`).join("")}}`;
-    const withTable = (c: Class, call: string, extra: string) =>
-      plan.layout(c).table ? `${call}(${this.#table(this.#self(c), c)},${extra});` : "";
-
-    const destructors = classes.map(c => {
-      const clear =
-        this.#children(c, v => this.#release(v, true, "d")) +
-        plan
-          .inlineFields(c)
-          .map(f => (f.weak ? `weak_release(${this.#fieldPlace(this.#self(c), f)});` : ""))
-          .join("") +
-        withTable(c, "table_free", "d") +
-        (c.attributed ? `table_free(${this.#attributes(this.#self(c), c)},d);` : "") +
-        (c.indexed ? "array_free(o);" : "");
-      const discard = plan.weaklyHeld.has(c) ? "retire(o);" : "free_cell(o);";
-      const free = plan.recursive.has(c)
-        ? `if(UNLIKELY(d>MAX_DEPTH))return defer_free(o);clear${c.id}(o,d+1);${discard}if(!d&&UNLIKELY(deferred.length))free_deferred();`
-        : `clear${c.id}(o,d);${discard}`;
-      return `INLINE void clear${c.id}(P o,int d){${clear}}\n${plan.onHeap(c) ? `OUTLINE void free${c.id}(P o,int d){${free}}\n` : ""}`;
-    });
-    const visit = (c: Class) =>
-      this.#children(c, v =>
-        this.#eachReference(v, true, (p, held) => (held.some(h => plan.cyclic.has(h)) ? `visit(${p});` : "")),
-      ) + withTable(c, "table_visit", "visit");
-
-    const variables = [...globals].map(([g, { type }]) => {
-      const v = this.#typed(`g${g.id}`, type);
-      const stored = !constantOf(type) && !isNever(type);
-      return {
-        declaration: `static B ready${g.id};${stored ? `static ${v.rep} g${g.id};` : ""}\n`,
-        start: stored && g.initialized ? `g${g.id}=${as(this.#literal(g.value), v.rep)};` : "",
-        end: this.#release(v, true),
-      };
-    });
-    const message = this.#typed("message", T.make(T.ATOM));
-    const mainResult = this.#typed("r", roots.main.result.type);
-    const tail = `
-      static void free_any(P o,int d){${cases(heap, c => `free${c.id}(o,d);`)}str_free(o);}
-      static void clear_any(P o){${cases(
-        classes.filter(c => this.checking || plan.cyclic.has(c) || plan.arena.has(c)),
-        c => `clear${c.id}(o,0);`,
-      )}}
-      INLINE void visit_children(P o,void visit(P)){${cases([...plan.cyclic.keys()], visit)}}
-      static const Description descriptions[TAG_COUNT]={${classes
-        .filter(c => c.reflected)
-        .map(c => this.#description(c))
-        .join("")}};
-      static const B weakly_held[TAG_COUNT]={${heap.flatMap(c => (plan.weaklyHeld.has(c) ? `[${plan.tags.get(c)}]=1` : []))}};
-      static P class_name(P o){switch(TAG(o)){${[...(acyclic ? plan.cyclic.keys() : [])].map(c => `case ${plan.tags.get(c)}:return(P)${image.address(c.name)};`).join("")}}return EMPTY;}
-      COLD void type_error(P message){thrown=P_V(${this.#invoke(roots.newTypeError, [undefined, undefined, message])});throwing=1;}
-      COLD void uncaught(void){throwing=0;${this.#invoke(roots.uncaught, [undefined, undefined, this.#typed("thrown", thrown.type, "V")])};sys_exit(1);}
-      static void run(void){${[...plan.inference.snapshot.unset].map(name => `assume_unset((P)${image.address(name)});`).join("")}${variables.map(v => v.start).join("")}
-        ${this.#resultRep(roots.main) === "void" ? "" : `${mainResult.rep} r=`}${this.#invoke(roots.main, [])};${this.#release(mainResult)}${this.#invoke(roots.drainJobs, [])};}\n`;
-    const patterns = compilePatterns(image);
-    const keys = this.#keyDefinitions();
-    const { bytes, atoms, mask } = image.finish();
-    const teardown = `static void release_roots(void){${variables.map(v => v.end).join("")}
-      static const R objects[]={${[...image.objects.map(([, at]) => at), 0]}};for(const R*o=objects;*o;o++)clear_any(R_P(*o));}\n`;
-
-    const structs = new Map<Class, string>();
-    const declare = (c?: Class) => {
-      if (!c || structs.has(c)) return;
-      const fields = plan.inlineFields(c);
-      for (const f of fields) declare(plan.classOfRep(plan.fieldRep(f)));
-      const members = fields.map(f => `${plan.fieldRep(f)} f${f.id};`).join("") || "u32 empty;";
-      structs.set(
-        c,
-        `typedef struct{${members}}__attribute__((aligned(4)))S${c.id};typedef struct{S${c.id} v;R t;}O${c.id};\n`,
+    const [p, depth, visit] = [parameter("p"), parameter("depth", "w"), parameter("visit")];
+    const byClass = (list: Class[], body: (c: Class) => Code, otherwise?: Code) =>
+      select(
+        this.#tagAt(p),
+        list.map(c => [body(c), [plan.tags.get(c)!]]),
+        otherwise,
       );
+
+    for (const c of classes) {
+      const o = pointerTo(c, p);
+      const tables = [this.#table(o, c), this.#attributes(o, c)].filter(at => at.offset).map(load);
+      const clear = [
+        this.#children(o, v => this.#release(v, true, depth)),
+        plan.inlineFields(c).map(f => !!f.weak && native("weak_release", load(this.#fieldPlace(o, f)))),
+        tables.map(table => when(ne(table, 0), native("table_destroy", table, depth))),
+        c.indexed && when(ne(bitAnd(load(EXTRA(p)), 1), 0), native("array_free", p)),
+      ];
+      define(`clear${c.id}`, [p, depth], clear, true);
+      if (!plan.onHeap(c)) continue;
+      const recursive = plan.recursive.has(c);
+      define(
+        `free${c.id}`,
+        [p, depth],
+        [
+          recursive && when(unlikely(gt(depth, MAX_DESTRUCTOR_DEPTH)), [native("defer_free", p), ret()]),
+          call(`clear${c.id}`, [p, add(depth, +recursive)]),
+          plan.weaklyHeld.has(c) ? native("retire", p) : this.checking ? native("free_cell", p) : freeCell(p),
+          recursive &&
+            when(and(unlikely(ne(load(state("deferred.length")), 0)), eq(depth, 0)), native("free_deferred")),
+        ],
+      );
+    }
+    define("free_any", [p, depth], byClass(heap, c => call(`free${c.id}`, [p, depth]), native("str_free", p)));
+    const cleared = classes.filter(c => this.checking || plan.cyclic.has(c) || plan.arena.has(c));
+    define("clear_any", [p], byClass(cleared, c => call(`clear${c.id}`, [p, NO])));
+    const visitChild = (v: Value) =>
+      this.#eachReference(
+        v,
+        true,
+        (child, held) => held.some(h => plan.cyclic.has(h)) && node("CCall", "v", [visit, child], "writes"),
+      );
+    define("visit_children", [p, visit], byClass([...plan.cyclic.keys()], c => [
+      this.#children(pointerTo(c, p), visitChild),
+      plan.layout(c).table > 0 && native("table_visit", add(p, plan.layout(c).table), visit),
+    ]));
+
+    const [makeError, error] = this.#invoke(roots.newTypeError, [undefined, undefined, this.#typed(p, T.make(T.ATOM))]);
+    define("type_error", [p], [makeError, store(this.#thrown, as(error, "V")), store(this.#throwing, YES)]);
+    const [report] = this.#invoke(roots.uncaught, [
+      undefined,
+      undefined,
+      this.#typed(load(this.#thrown), thrown.type, "V"),
+    ]);
+    define("uncaught", [], [store(this.#throwing, NO), report, native("sys_exit", 1)]);
+    const stored = [...globals]
+      .filter(([, { type }]) => !constantOf(type) && !isNever(type))
+      .map(([g, { type }]) => ({ g, type, at: this.#global(`g${g.id}`, plan.rep(type)) }));
+    const [main, result] = this.#invoke(roots.main, []);
+    define("run", [], [
+      [...snapshot.unset].map(name => native("assume_unset", image.address(name))),
+      stored.map(({ g, at }) => g.initialized && store(at, as(this.#literal(g.value), at.rep))),
+      main,
+      this.#release(result),
+      this.#invoke(roots.drainJobs, [])[0],
+    ]);
+    define("release_globals", [], this.checking &&
+      stored.map(({ type, at }) => this.#release(this.#typed(load(at), type), true)));
+    procedures.push(...compilePatterns(image));
+
+    const descriptions = new Uint32Array(12 * (plan.tags.size + 16));
+    for (const c of classes) {
+      if (c.reflected) descriptions.set(this.#description(c), 12 * plan.tags.get(c)!);
+      descriptions.set(
+        [+plan.weaklyHeld.has(c), image.address(acyclic && plan.cyclic.has(c) ? c.name : "")],
+        12 * plan.tags.get(c)! + 10,
+      );
+    }
+    const unique = heap.filter(c => !this.shared.has(c) && !c.statics.length && !plan.cyclic.has(c));
+    const scratch = image.reserve(8 * Math.max(0, ...[...STRUCTS.values()].map(words => words.length)));
+    return {
+      ...linearize(procedures, ENTRIES, new Set(unique.map(c => `unique${c.id}`)), scratch),
+      checking: +this.checking,
+      tag_mask: this.#one / 2 - 1,
+      one: this.#one,
+      has_cycles: +(plan.cyclic.size > 0),
+      claims_acyclic: +acyclic,
+      sequence_keys: this.#sequenceKeys(),
+      weak_rule: image.address("the signature of a weak field that is read by computed key"),
+      descriptions: image.array(descriptions),
+      ...image.finish(),
     };
-    plan.values.forEach(declare);
-    const tagCount = plan.tags.size + 16;
-    const source = [
-      `#define TAG_COUNT ${tagCount}\n#define TAG_BITS ${Math.max(8, Math.ceil(Math.log2(tagCount)))}\n`,
-      `#define HAS_CYCLES ${+(plan.cyclic.size > 0)}\n#define CHECKING ${+this.checking}\n#define IMAGE_SIZE ${bytes.length}\n`,
-      `${keys}#define ATOMS ${atoms}\n#define ATOM_MASK ${mask}\n`,
-      `#define CLAIMS_ACYCLIC ${+acyclic}\n#define WEAK_RULE ${weakRule}\n`,
-      `#include "runtime.h"\n#pragma pack(4)\n`,
-      ...structs.values(),
-      ...[...this.#accessTypes.values()].map(([n, rep]) =>
-        rep === "none" ? "" : `typedef struct F${n}{${rep} v;}F${n};\n`,
-      ),
-      ...heap.map(
-        c =>
-          `enum{UNIQUE${c.id}=${+(!this.shared.has(c) && !c.statics.length && !plan.cyclic.has(c))}};OUTLINE void free${c.id}(P,int);\n`,
-      ),
-      ...[...this.#tagSets].map(([members, n]) => `static const B tags${n}[TAG_COUNT]={${members}};\n`),
-      ...variables.map(v => v.declaration),
-      ...plan.instances.map(f => `${this.#signature(f)};\n`),
-      ...destructors,
-      ...functions,
-      patterns,
-      tail,
-      this.checking ? teardown : "",
-    ];
-    return { source: source.join(""), image: bytes };
   }
 }

@@ -1,0 +1,209 @@
+// clang-format off
+// BunStaticTier.cpp includes this once for each value of CHECKING. primitives.ts has the paths that are generated in line.
+
+INLINE f64 from_bits(u64 bits) { return __builtin_bit_cast(f64, bits); }
+#if CPU(X86_64)
+INLINE i64 f64_i64(f64 x) { return _mm_cvttsd_si64(_mm_set_sd(x)); }
+#else
+INLINE i64 f64_i64(f64 x) { return fabs(x) < 0x1p63 ? (i64)x : INT64_MIN; }
+#endif
+INLINE P R_P(R x) { return (P)(u64)x; }
+INLINE R P_R(P x) { return (u64)x; }
+INLINE V P_V(P x) { return (V)x; }
+INLINE P V_P(V x) { return (P)x; }
+INLINE B P_is_ref(P x) { return (u64)x >= 16; }
+INLINE B V_is_ref(V x) { return x - 16 < (1ul << 32) - 16; }
+INLINE B V_is_number(V x) { return x >> 32; }
+INLINE V f64_V(f64 x) {
+  V v = __builtin_bit_cast(u64, x) + (1ul << 32);
+  __builtin_assume(v >> 32);
+  return v;
+}
+INLINE f64 V_f64(V x) { return from_bits(x - (1ul << 32)); }
+INLINE V i64_V(i64 x) { return f64_V(x); }
+INLINE i64 V_i64(V x) { return f64_i64(V_f64(x)); }
+INLINE B N_is_int(N x) { return x >= INT64_MIN + 8; }
+INLINE B N_is_number(N x) { return x >= INT64_MIN + 5; }
+INLINE N P_N(P x) { return INT64_MIN + (u64)x; }
+INLINE N N32_N(N32 x) { return LIKELY(x >= INT32_MIN + 8) ? x : INT64_MIN + (x & 7); }
+INLINE N32 N_N32(N x) { return LIKELY(N_is_int(x)) ? x : INT32_MIN + (x & 7); }
+static const f64 special_numbers[8] = { NAN, 0, 0, 1, NAN, NAN, -0.0 };
+INLINE f64 N_f64(N x) { return LIKELY(N_is_int(x)) ? x : special_numbers[x & 7]; }
+INLINE N f64_N(f64 x) { return x != x ? INT64_MIN + 5 : !x && signbit(x) ? INT64_MIN + 6 : f64_i64(x); }
+INLINE V N_V(N x) { return N_is_number(x) ? f64_V(N_f64(x)) : x & 7; }
+INLINE N V_N(V x) { return V_is_number(x) ? f64_N(V_f64(x)) : P_N(V_P(x)); }
+
+INLINE i64 i64_min(i64 a, i64 b) { return a < b ? a : b; }
+INLINE i64 i64_max(i64 a, i64 b) { return a > b ? a : b; }
+INLINE f64 f64_min(f64 a, f64 b) { return a < b ? a : b < a ? b : a != b ? NAN : signbit(a) ? a : b; }
+INLINE f64 f64_max(f64 a, f64 b) { return a > b ? a : b > a ? b : a != b ? NAN : signbit(a) ? b : a; }
+INLINE f64 f64_mod(f64 a, f64 b) {
+  i64 x = f64_i64(a), y = f64_i64(b);
+  return LIKELY(x > 0 && y > 0 && x == a && y == b) ? x % y : fmod(a, b);
+}
+// Small integer exponents go by squaring, to round as JavaScriptCore does.
+static f64 f64_pow(f64 a, f64 b) {
+  if (b != b || (fabs(a) == 1 && isinf(b))) return NAN;
+  if (fabs(b) == 0.5 && a > 0) return b > 0 ? sqrt(a) : 1 / sqrt(a);
+  if (b < 0 || b > 1000 || b != (int)b) return pow(a, b);
+  f64 result = 1;
+  for (int n = b; n; n >>= 1, a *= a)
+    if (n & 1) result *= a;
+  return result;
+}
+INLINE f64 round_half_up(f64 x) { return copysign(ceil(x) - (ceil(x) - 0.5 > x), x); }
+INLINE i64 round_counter(i64 x) {
+  if (LIKELY((u64)x + SAFE <= 2 * SAFE)) return x;
+  if (llabs(x) >= 1l << 62) die("unsupported: an integer counter passed 2^62");
+  return f64_i64(x);
+}
+RARE __attribute__((const)) i32 wrap_int32(f64 x) { return isfinite(x) ? (i64)fmod(x, 4294967296.0) : 0; }
+#define X(name) static f64 math_##name(f64 x) { return name(x); }
+X(cbrt) X(sin) X(cos) X(tan) X(asin) X(acos) X(atan) X(sinh) X(cosh) X(tanh) X(exp) X(expm1) X(log) X(log2) X(log10) X(log1p)
+#undef X
+static f64 math_atan2(f64 y, f64 x) { return atan2(y, x); }
+static f64 math_hypot(f64 x, f64 y) { return hypot(x, y); }
+[[noreturn]] RARE void dead_code(void) { die("reached code that was inferred to be dead"); }
+
+#include "heap.h"
+#include "text.h"
+
+// Values whose type is not known at compile time
+
+INLINE i64 num_clamp(f64 x) { return fabs(x) < MAX_LENGTH ? (i64)x : x > 0 ? MAX_LENGTH : x < 0 ? -MAX_LENGTH : 0; }
+INLINE B f64_truthy(f64 x) { return x < 0 || x > 0; }
+OUTLINE f64 other_to_number(V v) {
+  if (v < 16) return special_numbers[v];
+  if (!is_string(v)) die("unsupported: this conversion of an object to a number");
+  return parse_number(V_P(v), true);
+}
+INLINE f64 to_number(V v) { return LIKELY(V_is_number(v)) ? V_f64(v) : other_to_number(v); }
+// Also makes property keys: a symbol passes through.
+static P to_string(V v) {
+  if (V_is_number(v)) return str_number(V_f64(v));
+  if (v < 16) return str_ascii(std::array { "undefined", "null", "false", "true" }[v]);
+  retain(V_P(v));
+  return V_P(v);
+}
+OUTLINE V add_slow(V a, V b) {
+  if (!is_string(a) && !is_string(b)) return f64_V(to_number(a) + to_number(b));
+  P x = to_string(a), y = to_string(b), sum = str_add(x, y);
+  str_release(x);
+  str_release(y);
+  return P_V(sum);
+}
+static B loose_equals(V a, V b) {
+  if (a < 2 || b < 2) return a < 2 && b < 2;
+  return is_string(a) && is_string(b) ? str_equals(V_P(a), V_P(b)) : to_number(a) == to_number(b);
+}
+INLINE i64 hash_value(V v) {
+  if (V_is_number(v)) return f64_truthy(V_f64(v)) ? mix(v) : 0;
+  return is_string(v) ? str_hash(V_P(v)) : mix(v);
+}
+
+#include "object.h"
+
+// The process
+
+static i64 sys_argc(void) { return argumentCount; }
+static P sys_arg(i64 n) { return str_decode((u8*)arguments[n], strlen(arguments[n])); }
+static P sys_environment(i64 n) { return environ[n] ? str_decode((u8*)environ[n], strlen(environ[n])) : 0; }
+static void assume_unset(P name) {
+  char* bytes = str_encode(name);
+  if (getenv(bytes)) die(str_encode(str_add(str_ascii("this program was built for an environment without "), name)));
+  dealloc(bytes);
+}
+static void sys_write(int fd, P s) {
+  u64 length;
+  char* bytes = str_encode(s, &length);
+  hasEffects = true;
+  for (u64 at = 0; at < length;) {
+    i64 written = write(fd, bytes + at, length - at);
+    pollfd writable { fd, POLLOUT, 0 };
+    if (written >= 0) at += written;
+    else if (errno == EAGAIN) poll(&writable, 1, -1);
+    else if (errno != EINTR) break;
+  }
+  dealloc(bytes);
+}
+static int read_error;
+static P sys_read_error(void) { return str_ascii(Bun__errnoName(read_error) ?: "UNKNOWN"); }
+static P sys_read(P path) {
+  u64 length;
+  char* name = str_encode(path, &length);
+  errno = EINVAL;
+  FILE* file = strlen(name) == length ? fopen(name, "rb") : 0;
+  read_error = errno;
+  dealloc(name);
+  if (!file) return 0;
+  struct stat status;
+  hasEffects |= syscall(SYS_fstat, fileno(file), &status) || !(S_ISREG(status.st_mode) || S_ISDIR(status.st_mode));
+  Vector bytes = {};
+  for (length = 0; length == bytes.capacity * 4; length += fread((u8*)bytes.items + length, 1, bytes.capacity * 4 - length, file)) vector_grow(&bytes);
+  read_error = errno;
+  P s = ferror(file) ? 0 : str_decode((u8*)bytes.items, length);
+  fclose(file);
+  free(bytes.items);
+  return s;
+}
+static f64 started;
+static f64 sys_clock(B monotonic) {
+  struct timespec now;
+  clock_gettime(monotonic ? CLOCK_MONOTONIC : CLOCK_REALTIME, &now);
+  return now.tv_sec * 1e3 + now.tv_nsec / 1e6 - monotonic * started;
+}
+static f64 sys_random(void) {
+  static u64 seed;
+  while (!seed)
+    if (syscall(SYS_getrandom, &seed, 8, 0) < 0 && errno != EINTR) die("unsupported: a kernel without getrandom");
+  seed ^= seed >> 12, seed ^= seed << 25, seed ^= seed >> 27;
+  return (seed * 0x2545f4914f6cdd1d >> 11) * 0x1p-53;
+}
+[[noreturn]] static void sys_exit(int code) {
+  if (program.claims_acyclic && program.has_cycles) collect_cycles();
+  if (getenv("BUN_STATIC_STATS")) fprintf(stderr, "cycle collections: %lu\n", collections);
+  _exit(code);
+}
+[[noreturn]] RARE void sys_trap(P what) { die(str_encode(str_add(str_ascii("unsupported: "), what))); }
+
+[[noreturn]] RARE void sys_broken(P rule) { die(str_encode(str_add(rule, str_ascii(" does not hold")))); }
+
+// Every object in `gray` is garbage, so another one points at it. Following those pointers backward ends in a cycle.
+static R *holders, holder;
+static int by_address(const void* a, const void* b) { return (*(R*)a > *(R*)b) - (*(R*)a < *(R*)b); }
+static void note_holder(P p) {
+  R key = P_R(p), *found = (R*)bsearch(&key, gray.items, gray.length, 4, by_address);
+  if (found) holders[found - gray.items] = holder;
+}
+static P class_name(P o) { return R_P(DESCRIPTIONS[TAG(o)].name); }
+RARE void report_cycle(void) {
+  if (!(holders = (R*)calloc(gray.length, 4))) die("out of memory");
+  for (holder = 0; holder < gray.length; holder++) visit_children(R_P(gray.items[holder]), note_holder);
+  u32 start = 0, shown = 0;
+  for (u64 n = 0; n < gray.length; n++) start = holders[start];
+  P path = class_name(R_P(gray.items[start]));
+  for (u32 at = start; shown++ < 12;) {
+    P parts[] = { class_name(R_P(gray.items[at = holders[at]])), str_ascii(" -> "), path };
+    path = str_concat(3, parts);
+    if (at == start) break;
+  }
+  die(str_encode(str_add(str_ascii("`acyclic` does not hold: "), path)));
+}
+
+static void start(void) {
+  started = sys_clock(true);
+  void** function = state.functions;
+#define X(name, effects) *function++ = (void*)name;
+  RUNTIME_FUNCTIONS(X)
+#undef X
+  std::ranges::fill(state.current, &no_page);
+  state.next_collection = MIN_COLLECTION_PAGES;
+  generated(program.run);
+  if (CHECKING) {
+    generated(program.release_globals);
+    for (R* o = (R*)R_P(program.objects); *o; o++) clear_any(R_P(*o));
+    for (u64 before = -1; program.has_cycles && before != live_allocations(); collect_cycles()) before = live_allocations();
+    if (live_allocations()) die("memory leak");
+  }
+  sys_exit(0);
+}

@@ -134,6 +134,7 @@ pub(crate) mod repl_command;
 #[path = "run_compiled.rs"]
 pub(crate) mod run_compiled;
 pub(crate) mod startup_options;
+pub(crate) mod static_tier;
 #[path = "upgrade_command.rs"]
 pub(crate) mod upgrade_command;
 // MOVE_UP: `--analyze` branch of
@@ -1086,6 +1087,7 @@ pub(crate) mod command {
             }
         }
 
+        call_removable!(Tools, Abort, super::static_tier::run_command);
         let tag = call_removable!(Tools, Abort, which);
 
         // NOTE: an earlier shim used to scan all of `argv` here for

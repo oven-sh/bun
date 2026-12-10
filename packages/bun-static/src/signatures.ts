@@ -65,7 +65,7 @@ export class Signatures {
     rulesOf(text).forEach((line, n) => {
       const rule = `signature ${n + 1}, \`${line}\``;
       const found = <E>(list: E[]) => {
-        if (!list.length) throw new Error("it matches nothing");
+        if (!list.length) throw new BrokenRule("it matches nothing");
         return list;
       };
       let m;
@@ -86,15 +86,15 @@ export class Signatures {
               this.generic.add(fn);
         } else if ((m = /^(.+): ([^:]+)$/.exec(line))) {
           const pattern = parseExpressionAt(m[1], 0, { ecmaVersion: "latest" });
-          if (pattern.end < m[1].length) throw new Error("it is not one expression");
+          if (pattern.end < m[1].length) throw new BrokenRule("it is not one expression");
           const kind = this.#kind(m[2]);
           for (const { node } of found(
             scope.filter(({ node }) => isRead(node) && matches((pattern as Node).expression ?? pattern, node)),
           ))
             this.expected.set(node, [...(this.expected.get(node) ?? []), { kind, rule }]);
-        } else if (line && line !== EARLY_CLOCK) throw new Error("it is not a rule");
+        } else if (line && line !== EARLY_CLOCK) throw new BrokenRule("it is not a rule");
       } catch (error) {
-        throw new Error(`${rule}: ${(error as Error).message}`);
+        throw new BrokenRule(`${rule}: ${(error as Error).message}`);
       }
     });
   }
@@ -130,7 +130,7 @@ export class Signatures {
     }
     const name = text.replace(/^@/, "");
     if (!name || !(Object.hasOwn(this.realm, text) || this.#names.values().some(known => sameName(name, known))))
-      throw new Error(`there is no type or function "${name}"`);
+      throw new BrokenRule(`there is no type or function "${name}"`);
     if (text[0] === "@") return classes(c => isInside(c.origin, name));
     const inherits = (proto: object | null): boolean =>
       !!proto &&
@@ -164,3 +164,6 @@ function isRead(n: Node): boolean {
     !(p.callee === n && p.type === "CallExpression" && n.type === "MemberExpression")
   );
 }
+
+/** The build was asked for something that does not hold, which is no reason to fall back. */
+export class BrokenRule extends Error {}

@@ -82,7 +82,7 @@ await Promise.all(
       // Only the ordinary build reuses memory.
       for (const flags of [["--check"], []]) {
         const actual =
-          await $`${process.execPath} ${import.meta.dir}/../cli.ts ${file} -o ${exe} ${flags} ${signatures} > /dev/null && timeout 60 ${exe}`
+          await $`${process.execPath} ${import.meta.dir}/../cli.ts ${file} -o ${exe} --image ${flags} ${signatures} > /dev/null && timeout 60 ${exe}`
             .nothrow()
             .quiet();
         if (!actual.exitCode && actual.text() === expected) continue;

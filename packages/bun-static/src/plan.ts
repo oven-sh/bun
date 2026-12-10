@@ -12,7 +12,7 @@ import {
   type Slot,
 } from "./infer";
 import { capturedName } from "./lower";
-import { sameName } from "./signatures";
+import { BrokenRule, sameName } from "./signatures";
 import { HIDDEN } from "./scope";
 import { isHidden } from "./snapshot";
 import type { Instr } from "./ssa";
@@ -169,21 +169,21 @@ export class Plan {
 
   #markWeakFields() {
     for (const { kind, key, rule } of this.inference.snapshot.signatures.weak) {
-      if (isHidden(key)) throw new Error(`${rule}: it names an internal slot`);
+      if (isHidden(key)) throw new BrokenRule(`${rule}: it names an internal slot`);
       const fields = [...this.tags.keys()]
         .filter(c => kind.has(c) && !c.code?.fn.prelude)
         .flatMap(c => [...c.fields.values()])
         .filter(f => f.key === key || sameName(key, capturedName(f.key)));
       if (!fields.length)
-        throw new Error(
+        throw new BrokenRule(
           [`${rule}: it matches nothing`, ...new Set(this.errors.map(([, what]) => `unsupported: ${what}`))].join("\n"),
         );
       for (const f of fields.filter(f => this.pointees(f.type).length)) {
         if (f.type.cls.some(c => c.kind === "cell"))
-          throw new Error(`${rule}: the variable is shared, because it is assigned after its capture`);
-        if (f.external) throw new Error(`${rule}: ${f.cls.name} keeps it in a side table`);
+          throw new BrokenRule(`${rule}: the variable is shared, because it is assigned after its capture`);
+        if (f.external) throw new BrokenRule(`${rule}: ${f.cls.name} keeps it in a side table`);
         if (f.type.bits & ~T.SPECIAL || f.type.cls.some(c => c.indexed))
-          throw new Error(`${rule}: it can hold ${T.show(f.type)}`);
+          throw new BrokenRule(`${rule}: it can hold ${T.show(f.type)}`);
         f.weak = rule;
         for (const c of f.type.cls) this.weaklyHeld.add(c);
       }

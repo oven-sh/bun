@@ -1,4 +1,4 @@
-// Functions of runtime.h that the prelude calls as `$c_name(...)`.
+// Functions of static_tier/layout.h or primitives.ts that the prelude calls as `$c_name(...)`.
 
 import * as T from "./types";
 

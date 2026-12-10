@@ -2,6 +2,7 @@
 //
 // `$name(...)` is an operation of the compiler, `$c_name(...)` a function of runtime.h, and `.$$name` an internal slot.
 // "use shared": one specialization per class of receiver. "use factory": `new` is a plain call. "use call": no `new`.
+// A method of a collection whose first parameter is named `f` checks that it is callable.
 
 /** What `this` of a built-in has to be: a constructor's instance, or a kind of types.ts. */
 function receiverOf(proto, key) {
@@ -9,8 +10,21 @@ function receiverOf(proto, key) {
   if ([Map, Set, RegExp, ArrayBuffer, DataView].includes(C)) return C;
   if ([Number, Boolean, Symbol].includes(C) || (C === String && (key === "valueOf" || key === "toString")))
     return C.name.toLowerCase();
+  if (C === Array && key !== "toString" && key !== "join") return "%indexed";
   if (C.name === "TypedArray" && key !== "toString" && key !== Symbol.toStringTag) return "%typed";
 }
+function badReceiver(x) {
+  "use shared";
+  const wraps = x instanceof Number || x instanceof String || x instanceof Boolean;
+  if (wraps || x === Number.prototype || x === String.prototype || x === Boolean.prototype)
+    $c_sys_trap("wrapper objects");
+  throwTypeError("Incompatible receiver");
+}
+function notAnArray(x) {
+  "use shared";
+  x == null ? throwTypeError("Incompatible receiver") : $c_sys_trap("an array method on something else");
+}
+const objectOnly = x => ($is(x, "object") ? x : throwTypeError("Type error"));
 function implement(target, members) {
   for (const key of Reflect.ownKeys(members)) {
     const ours = Object.getOwnPropertyDescriptor(members, key);
@@ -38,6 +52,7 @@ for (const E of [Error, TypeError, RangeError, SyntaxError, ReferenceError, Eval
   __native(E, function (message, options) {
     "use shared";
     if (!(this instanceof E)) return new E(message, options);
+    this.$$error = true;
     if (message !== undefined) this.message = `${message}`;
     if ($is(options, "object") && "cause" in options) this.cause = options.cause;
   });
@@ -54,7 +69,10 @@ Object.defineProperty(Error.prototype, "stack", {
 implement(Error.prototype, {
   toString() {
     "use shared";
-    return this.name && this.message ? `${this.name}: ${this.message}` : `${this.name}${this.message}`;
+    const { name = "Error", message = "" } = objectOnly(this);
+    const first = `${name}`;
+    const second = `${message}`;
+    return first && second ? `${first}: ${second}` : first + second;
   },
 });
 function newTypeError(message) {
@@ -313,8 +331,9 @@ function concatItem(out, item) {
   $is(item, "array") ? copyRange(out, item, 0, item.length) : $push(out, item);
 }
 function arrayFrom(source, f) {
+  if (f !== undefined) $callable(f);
   const out = [];
-  if (source[Symbol.iterator] !== undefined)
+  if (source[Symbol.iterator] != null)
     for (const item of source) $push(out, f === undefined ? item : f(item, out.length));
   else
     for (let i = 0, n = indexOf(source.length); i < n; i++) $push(out, f === undefined ? source[i] : f(source[i], i));
@@ -397,7 +416,7 @@ for (const proto of [Array.prototype, TypedArray.prototype]) {
       const start = $c_text_begin();
       let at = start;
       try {
-        for (let i = 0, n = this.length; i < n; i++) {
+        for (let i = 0, n = indexOf(this.length); i < n; i++) {
           if (i) at = $c_text_add(at, between);
           const item = this[i];
           if (item != null) at = $c_text_add(at, `${item}`);
@@ -411,7 +430,8 @@ for (const proto of [Array.prototype, TypedArray.prototype]) {
       "use shared";
       return this.join();
     },
-    fill(value, from, to) {
+    fill(given, from, to) {
+      const value = $is(this, "typed") ? +given : given;
       for (let i = relative(from, this.length, 0), n = relative(to, this.length, this.length); i < n; i++)
         $put(this, i, value);
       return this;
@@ -420,6 +440,7 @@ for (const proto of [Array.prototype, TypedArray.prototype]) {
       return reverseRange(this, 0, this.length);
     },
     sort(compare) {
+      if (compare !== undefined) $callable(compare);
       return mergeSort(this, compare ?? ($is(this, "typed") ? byNumber : byText));
     },
     keys() {
@@ -494,6 +515,7 @@ implement(Array.prototype, {
     return out;
   },
   toSorted(compare) {
+    if (compare !== undefined) $callable(compare);
     return mergeSort(tail(this, 0), compare ?? byText);
   },
   toReversed() {
@@ -634,7 +656,7 @@ class EntrySteps extends Steps {
 __native(Map, function (entries) {
   initializeTable.call(this);
   this.$$values = [];
-  if (entries != null) for (const entry of entries) this.set(entry[0], entry[1]);
+  if (entries != null) for (const entry of entries) this.set(objectOnly(entry)[0], entry[1]);
 });
 __native(Set, function (items) {
   initializeTable.call(this);
@@ -711,7 +733,7 @@ function internalSlots(o, isMap, isSet, isRegExp) {
   if (ArrayBuffer.isView(o) && o instanceof DataView)
     return { $$view: new Uint8Array(o.buffer, o.byteOffset, o.byteLength) };
   if (ArrayBuffer.isView(o) && !(o instanceof Bytes)) return { $$buffer: o.buffer };
-  if (o instanceof ArrayBuffer) return { $$bytes: new Bytes(o) };
+  if (__types.isArrayBuffer(o)) return { $$bytes: new Bytes(o) };
   if (isRegExp) return { $$pattern: knownPattern(o.source, o.flags), $$lastIndex: o.lastIndex };
   if (!isMap && !isSet) return;
   const { keys, values } = isMap ? Map.prototype : Set.prototype;
@@ -749,7 +771,7 @@ implement(Object, {
   entries: o => keysOf(o, false).map(key => [key, ownValue(o, key)]),
   fromEntries(entries) {
     const out = {};
-    for (const entry of entries) out[entry[0]] = entry[1];
+    for (const entry of entries) $define(out, objectOnly(entry)[0], entry[1]);
     return out;
   },
   assign(target, ...sources) {
@@ -757,7 +779,8 @@ implement(Object, {
       $is(target, "plain") && $is(source, "plain") ? $copy(target, source) : assignSlowly(target, source);
     return target;
   },
-  create: (proto, descriptors) => (descriptors ? defineProperties($create(proto), descriptors) : $create(proto)),
+  create: (proto, descriptors) =>
+    descriptors !== undefined ? defineProperties($create(proto), descriptors) : $create(proto),
   freeze: o => ($is(o, "object") && $freeze(o), o),
   getPrototypeOf: o => $prototypeOf(o),
   hasOwn: (o, key) => hasOwn(o, key),
@@ -778,6 +801,10 @@ function builtinTag(x) {
         : "Function";
 }
 implement(Object.prototype, {
+  valueOf() {
+    "use shared";
+    return this == null || $is(this, "object") ? objectOnly(this) : $c_sys_trap("wrapper objects");
+  },
   hasOwnProperty(key) {
     return hasOwn(this, key);
   },
@@ -789,7 +816,7 @@ implement(Object.prototype, {
     return $prototypeOf(this);
   },
 });
-for (const { prototype } of [Object, String, Number, Boolean, Symbol]) {
+for (const { prototype } of [String, Number, Boolean, Symbol]) {
   implement(prototype, {
     valueOf() {
       "use shared";
@@ -808,6 +835,7 @@ implement(Function.prototype, {
 });
 function bind(self, ...bound) {
   const target = this;
+  if (typeof target !== "function") throwTypeError("|this| is not a function inside Function.prototype.bind");
   if (arguments.length <= 1) return (...args) => target.call(self, ...args);
   return (...args) => target.call(self, ...bound, ...args);
 }
@@ -1280,6 +1308,7 @@ function settledValue(promise) {
   return $load(promise, "value");
 }
 function execute(promise, executor) {
+  $callable(executor);
   let done = false;
   const once = () => !done && (done = true);
   const reject = reason => void (once() && rejectPromise(promise, reason));
@@ -1299,6 +1328,7 @@ class Promise {
     if (executor !== INTERNAL) execute(this, executor);
   }
   then(onValue, onError) {
+    if (!(this instanceof Promise)) return badReceiver(this);
     const next = newPromise();
     subscribe(this, () => {
       try {
@@ -1322,16 +1352,24 @@ class Promise {
     return typeof f === "function" ? this.then(after, after) : this.then();
   }
   static resolve(value) {
+    if (objectOnly(this) !== Promise) $c_sys_trap("extending Promise");
     return toPromise(value);
   }
   static reject(reason) {
+    if (objectOnly(this) !== Promise) $c_sys_trap("extending Promise");
     const promise = newPromise();
     rejectPromise(promise, reason);
     return promise;
   }
   static all(items) {
+    if (objectOnly(this) !== Promise) $c_sys_trap("extending Promise");
     const all = newPromise();
-    const promises = arrayFrom(items, toPromise);
+    const promises = [];
+    try {
+      for (const item of items) $push(promises, toPromise(item));
+    } catch (error) {
+      rejectPromise(all, error);
+    }
     let waiting = promises.length;
     for (const promise of promises) {
       subscribe(promise, () => {
@@ -1344,7 +1382,7 @@ class Promise {
           );
       });
     }
-    if (!waiting) fulfill(all, []);
+    if (!waiting && all.$$state === PENDING) fulfill(all, []);
     return all;
   }
 }

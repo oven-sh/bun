@@ -226,7 +226,11 @@ export function resolve(program: Node, prelude: boolean): Fn {
   visitAll(program.body, (program.scope = main.scope));
 
   for (const { node, name, scope } of uses) {
-    for (let s: Scope | null = scope; s && !node.v; s = s.parent) node.v = s.vars.get(name);
+    for (let s: Scope | null = scope; s && !node.v; s = s.parent) {
+      const v = s.vars.get(name);
+      const isDefault = s === s.fn.scope && isFunction(s.node) && node.start < s.node.body.start;
+      if (!isDefault || v?.kind === "param") node.v = v;
+    }
   }
   for (const id of written) if (id.v) id.v.reassigned = true;
   for (const { node, scope } of uses) {

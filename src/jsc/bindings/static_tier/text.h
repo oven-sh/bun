@@ -1,3 +1,4 @@
+// clang-format off
 // Strings (Latin-1 or UTF-16), number formatting and the regular expression matcher.
 
 // A string's `extra` is hash << 3 with these. A view keeps the string that has its characters alive.
@@ -21,7 +22,7 @@ INLINE void str_release(P s) {
 INLINE P str_new(u64 length, u32 wide) {
   if (length >= MAX_LENGTH) die("out of memory: string too long");
   P s = alloc(16 + (length << wide));
-  *(Sequence*)s = (Sequence) { { ONE | STRING_TAG }, length, P_R(s + 16), wide };
+  *(Sequence*)s = Sequence { { ONE | STRING_TAG }, length, P_R(s + 16), wide };
   return s;
 }
 INLINE i64 str_code(P s, u64 n) { return UNLIKELY(IS_WIDE(s)) ? ((u16*)DATA(s))[n] : ((u8*)DATA(s))[n]; }
@@ -29,7 +30,7 @@ INLINE void str_put(P s, u64 n, u32 code) {
   if (IS_WIDE(s)) ((u16*)DATA(s))[n] = code;
   else DATA(s)[n] = code;
 }
-OUTLINE P str_wide_unit(u16 code) {
+OUTLINE P str_wide_unit(u32 code) {
   P s = str_new(1, WIDE);
   str_put(s, 0, code);
   return s;
@@ -43,7 +44,7 @@ static P str_latin1(const char* text, u64 length) {
 static P str_ascii(const char* text) { return str_latin1(text, strlen(text)); }
 INLINE P str_view(P owner, P data, u64 length) {
   P s = new_cell(20, false);
-  *(Sequence*)s = (Sequence) { { ONE | STRING_TAG }, length, P_R(data), IS_WIDE(owner) | VIEW };
+  *(Sequence*)s = Sequence { { ONE | STRING_TAG }, length, P_R(data), IS_WIDE(owner) | VIEW };
   OWNER(s) = P_R(owner);
   return s;
 }
@@ -94,7 +95,8 @@ INLINE P concat(u64 count, P* parts) {
 }
 OUTLINE P str_concat(u64 count, P* parts) { return concat(count, parts); }
 OUTLINE P str_add(P a, P b) {
-  if (LEN(a) && LEN(b)) return concat(2, (P[]) { a, b });
+  P parts[] = { a, b };
+  if (LEN(a) && LEN(b)) return concat(2, parts);
   retain(a = LEN(a) ? a : b);
   return a;
 }
@@ -148,7 +150,7 @@ PURE i64 str_find(P s, P part, i64 from) {
   from = i64_min(i64_max(from, 0), LEN(s));
   if (!LEN(part)) return from;
   if (!IS_WIDE(s) && !IS_WIDE(part)) {
-    P found = LEN(part) == 1 ? memchr(DATA(s) + from, *DATA(part), LEN(s) - from) : memmem(DATA(s) + from, LEN(s) - from, DATA(part), LEN(part));
+    P found = LEN(part) == 1 ? (P)memchr(DATA(s) + from, *DATA(part), LEN(s) - from) : (P)memmem(DATA(s) + from, LEN(s) - from, DATA(part), LEN(part));
     return found ? found - DATA(s) : -1;
   }
   for (i64 first = str_code(part, 0); from < LEN(s); from++)
@@ -188,8 +190,8 @@ static P str_case(P s, B upper) {
 static char* text;
 static u64 text_top, text_capacity;
 static B text_wide;
-COLD void text_grow(u64 length) {
-  if (length >= MAX_LENGTH || !(text = realloc(text, 2 * (text_capacity = i64_min(2 * length, MAX_LENGTH - 1))))) die("out of memory");
+RARE void text_grow(u64 length) {
+  if (length >= MAX_LENGTH || !(text = (P)realloc(text, 2 * (text_capacity = i64_min(2 * length, MAX_LENGTH - 1))))) die("out of memory");
 }
 OUTLINE void text_widen(u64 length) {
   while (length--) ((u16*)text)[length] = (u8)text[length];
@@ -215,7 +217,6 @@ OUTLINE i64 text_copy(u64 at, P s) {
   else for (u64 n = 0; n < length; n++) ((u16*)text)[at + n] = ((u8*)DATA(s))[n];
   return text_top = at + length;
 }
-INLINE i64 text_add(u64 at, P s) { return s == EMPTY ? at : text_copy(at, s); }
 OUTLINE P text_end(u64 from, u64 to) {
   text_top = from;
   if (!text_wide) return str_latin1(text + from, to - from);
@@ -266,7 +267,7 @@ static P str_decode(const u8* bytes, u64 length) {
   return s;
 }
 // Returns NUL-terminated UTF-8 for `dealloc`.
-static char* str_encode(P s, u64* length) {
+static char* str_encode(P s, u64* length = nullptr) {
   char *bytes = alloc(3ul * LEN(s) + 1), *out = bytes;
   for (u64 n = 0; n < LEN(s); n++) {
     u32 c = str_code(s, n);
@@ -276,7 +277,7 @@ static char* str_encode(P s, u64* length) {
     while (more--) *out++ = 0x80 | (c >> 6 * more & 63);
   }
   *out = 0;
-  *length = out - bytes;
+  if (length) *length = out - bytes;
   return bytes;
 }
 
@@ -376,7 +377,7 @@ static f64 parse_number(P s, B whole) {
     if (!scale || integer <= SAFE) return (sign ? -1.0 : 1.0) * integer / (scale ?: 1);
     // Rounding twice only goes wrong if the first result is halfway between two doubles.
     long double quotient = (long double)integer / scale;
-    if ((UNTYPED(u64, &quotient) & 0x7ff) != 0x400) return sign ? -quotient : quotient;
+    if (LDBL_MANT_DIG == 64 && (UNTYPED(u64, &quotient) & 0x7ff) != 0x400) return sign ? -quotient : quotient;
   }
   while (from < to && is_space(str_code(s, from))) from++;
   while (from < to && is_space(str_code(s, to - 1))) to--;
@@ -390,7 +391,7 @@ static f64 parse_number(P s, B whole) {
   char* digits = ascii + (*ascii == '-' || *ascii == '+');
   if (radix) {
     long double sum = 0;
-    for (at += 2; isxdigit(*at) && (*at & 15) + (*at > '9') * 9 < radix; at++) sum = sum * radix + (*at & 15) + (*at > '9') * 9;
+    for (at += 2; isASCIIHexDigit(*at) && (*at & 15) + (*at > '9') * 9 < radix; at++) sum = sum * radix + (*at & 15) + (*at > '9') * 9;
     value = sum;
   } else if (!strncmp(digits, "Infinity", 8)) value = *ascii == '-' ? -INFINITY : INFINITY, at = digits + 8;
   else {
@@ -406,11 +407,6 @@ static f64 str_float(P s) { return parse_number(s, false); }
 // Regular expressions. regexp.js has the instruction formats.
 
 enum { RE_MATCH, RE_CHAR, RE_RUN, RE_FORK, RE_FORK_LAZY, RE_JUMP, RE_SAVE, RE_UNSET, RE_PROGRESS, RE_START, RE_END, RE_BOUNDARY, RE_BACKREF, RE_LOOK, RE_PEEK, RE_STEP, RE_POINT };
-#define RE_REGISTERS 256
-static i32 re_registers[RE_REGISTERS];
-// Triples: where to go on (or ~register), position (or old value), and the lowest position to retry with.
-static Vector re_stack;
-
 OUTLINE __attribute__((pure)) B in_wide_set(const i32* run, u32 c) {
   for (u32 lo = 0, hi = (run[1] - 12) / 2; lo < hi;) {
     u32 middle = (lo + hi) / 2;
@@ -438,7 +434,7 @@ static i64 match_point(const i32* run, P s, i64 at) {
 }
 // The low bit of `group` ignores case.
 static i64 match_again(P s, i64 at, u32 group) {
-  for (i64 n = re_registers[group & ~1]; n >= 0 && n < re_registers[group | 1]; n++, at++) {
+  for (i64 n = state.re_registers[group & ~1]; n >= 0 && n < state.re_registers[group | 1]; n++, at++) {
     if (at >= LEN(s)) return -1;
     u32 a = str_code(s, at), b = str_code(s, n);
     if (a == b) continue;
@@ -448,34 +444,17 @@ static i64 match_again(P s, i64 at, u32 group) {
   return at;
 }
 
-// For the matchers that patterns.ts generates. UNIT reads one byte past a Latin-1 string, which is always mapped.
-typedef i64 Matcher(P s, i64 from, i64 last);
-static Matcher* compiled_pattern(u32 n);
-#define MATCHER_LOCALS P data = DATA(s); i64 length = LEN(s), width = 1 + IS_WIDE(s); u64 top = 0; u32 c, mask = IS_WIDE(s) ? 0xffff : 0xff
-#define UNIT(n) (UNTYPED(u16, data + (n) * width) & mask)
-#define PUSH(where, position, lowest) do { \
-    if (UNLIKELY(top + 3 > re_stack.capacity)) vector_grow(&re_stack); \
-    u32* entry = re_stack.items + (top += 3) - 3; \
-    entry[0] = where, entry[1] = position, entry[2] = lowest; \
-  } while (0)
-#define BACKTRACK(cases) while (top) { \
-    i32* entry = (i32*)re_stack.items + top - 3; \
-    if (entry[0] < 0) { re_registers[~entry[0]] = entry[1]; top -= 3; continue; } \
-    if ((at = entry[1]--) == entry[2]) top -= 3; \
-    switch (entry[0]) { cases } \
-  }
-
 INLINE void re_push(i32 where, i32 at, i32 lowest) {
-  if (UNLIKELY(re_stack.length + 3 > re_stack.capacity)) vector_grow(&re_stack);
-  u32* top = re_stack.items + (re_stack.length += 3);
+  if (UNLIKELY(state.re_stack.length + 3 > state.re_stack.capacity)) vector_grow(&state.re_stack);
+  u32* top = state.re_stack.items + (state.re_stack.length += 3);
   top[-3] = where, top[-2] = at, top[-1] = lowest;
 }
 static i64 re_run(const i32* code, const i32* pc, P s, i64 at) {
-  u64 bottom = re_stack.length;
+  u64 bottom = state.re_stack.length;
   for (i64 length = LEN(s);;) {
     B ok = true;
     switch (*pc) {
-    case RE_MATCH: re_stack.length = bottom; return at;
+    case RE_MATCH: state.re_stack.length = bottom; return at;
     case RE_CHAR: ok = at < length && str_code(s, at++) == pc[1]; break;
     case RE_RUN: {
       i64 lowest = at + pc[2], limit = i64_min(length, at + pc[3]);
@@ -489,16 +468,17 @@ static i64 re_run(const i32* code, const i32* pc, P s, i64 at) {
       i32 c = at < length ? str_code(s, at) : -1;
       while (*pc == RE_PEEK && pc[3] != c) pc += pc[1];
       if (*pc != RE_PEEK) continue;
+      [[fallthrough]];
     }
     case RE_FORK: re_push(pc + pc[1] - code, at, at); break;
-    case RE_FORK_LAZY: re_push(pc + 2 - code, at, at);
+    case RE_FORK_LAZY: re_push(pc + 2 - code, at, at); [[fallthrough]];
     case RE_JUMP: pc += pc[1]; continue;
     case RE_SAVE:
     case RE_UNSET:
-      re_push(~pc[1], re_registers[pc[1]], 0);
-      re_registers[pc[1]] = *pc == RE_SAVE ? at : -1;
+      re_push(~pc[1], state.re_registers[pc[1]], 0);
+      state.re_registers[pc[1]] = *pc == RE_SAVE ? at : -1;
       break;
-    case RE_PROGRESS: ok = re_registers[pc[1]] != at; break;
+    case RE_PROGRESS: ok = state.re_registers[pc[1]] != at; break;
     case RE_START: ok = !at || (pc[1] && is_newline(str_code(s, at - 1))); break;
     case RE_END: ok = at == length || (pc[1] && is_newline(str_code(s, at))); break;
     case RE_BOUNDARY: ok = at_boundary(s, at, pc[1]); break;
@@ -515,26 +495,25 @@ static i64 re_run(const i32* code, const i32* pc, P s, i64 at) {
     }
     pc += 2;
     while (!ok) {
-      if (re_stack.length == bottom) return -1;
-      i32* top = (i32*)re_stack.items + re_stack.length - 3;
+      if (state.re_stack.length == bottom) return -1;
+      i32* top = (i32*)state.re_stack.items + state.re_stack.length - 3;
       if ((ok = top[0] >= 0)) pc = code + top[0], at = top[1];
-      else re_registers[~top[0]] = top[1];
-      if (!ok || top[1]-- == top[2]) re_stack.length -= 3;
+      else state.re_registers[~top[0]] = top[1];
+      if (!ok || top[1]-- == top[2]) state.re_stack.length -= 3;
     }
   }
 }
 // A program is its number of groups, a set with the characters a match can start with, the instructions,
 // and the number of its compiled form or 0.
-OUTLINE i64 re_search(P program, P s, i64 from, B sticky) {
-  const i32 *code = (i32*)DATA(program), *first = code + 1, *start = first + first[1];
-  for (int n = 2; n < 2 * code[0]; n++) re_registers[n] = -1;
+OUTLINE i64 re_search(P pattern, P s, i64 from, B sticky) {
+  const i32 *code = (i32*)DATA(pattern), *first = code + 1, *start = first + first[1];
+  for (int n = 2; n < 2 * code[0]; n++) state.re_registers[n] = -1;
   i64 last = LEN(s) - (i64)first[2];
   if (sticky || (*start == RE_START && !start[1])) last = i64_min(last, from);
-  if (code[LEN(program) - 1]) return compiled_pattern(code[LEN(program) - 1])(s, i64_max(from, 0), last);
+  if (code[LEN(pattern) - 1]) return generated<i64>(program.match, s, i64_max(from, 0), last, code[LEN(pattern) - 1]);
   for (from = i64_max(from, 0); from <= last; from++) {
     if (first[2] && !in_set(first, str_code(s, from))) continue;
-    if ((re_registers[1] = re_run(code, start, s, from)) >= 0) return re_registers[0] = from;
+    if ((state.re_registers[1] = re_run(code, start, s, from)) >= 0) return state.re_registers[0] = from;
   }
   return -1;
 }
-INLINE i64 re_capture(u64 n) { return re_registers[n % RE_REGISTERS]; }

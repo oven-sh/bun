@@ -691,7 +691,23 @@ impl<D: core::ops::DerefMut<Target = [u8]>> ElfFile<D> {
         }
     }
 
+    /// Clears `embedded` of BunStaticTier.cpp, which would run the program of the replaced payload.
+    fn forget_static_image(&mut self, plan: &PayloadPlan) {
+        // In two parts, so that the name is in Bun only once.
+        let name = core::hint::black_box([&b" tier image:\0\0"[..], b"bun static"]);
+        let name = [name[1], name[0]].concat();
+        let end = usize::try_from(plan.pointer_file_offset).expect("int cast");
+        if let Some(at) = bun_core::strings::index_of(&self.data[..end], &name)
+            && let Some(offset) = self.data[at + name.len()..end].get_mut(..8)
+        {
+            offset.fill(0);
+        }
+    }
+
     fn write_payload_headers(&mut self, plan: &PayloadPlan) {
+        if plan.replaces_payload {
+            self.forget_static_image(plan);
+        }
         // Write the vaddr of the appended data at the ORIGINAL .bun section location (where BUN_COMPILED symbol points).
         if !plan.replaces_payload {
             write_u64_le(

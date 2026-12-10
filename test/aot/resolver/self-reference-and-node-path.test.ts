@@ -247,7 +247,7 @@ test('a computed specifier names what "exports" of a package in NODE_PATH has', 
     stderr: "pipe",
   });
   const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
-  expect({ exitCode, stderr: exitCode === 0 ? "" : stderr }).toEqual({ exitCode: 0, stderr: "" });
+  expect({ exitCode, stderr }).toEqual({ exitCode: 0, stderr: "" });
   const inPackage = [
     "first/pkg/dist/icons/x.js",
     "first/pkg/dist/icons/y.js",

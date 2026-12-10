@@ -151,16 +151,37 @@ const cases = {
     }
   },
 
-  deleteField() {
+  deleteOutOfSight() {
     const link = new Link();
+    const remove = Reflect[ordinary('"deleteProperty"')];
     whileWriting(
       100,
-      () => (delete link.next, delete link.weight, (link.weight = 1.5), (link.next = link)),
+      () => (remove(link, "next"), remove(link, "weight"), (link.weight = 1.5), (link.next = link)),
       () => oneOf(link.next?.name, "link", undefined),
       () => oneOf(link.weight * 2, 3, NaN),
       () => ((link.next = link), oneOf({ ...link }.weight, 1.5, undefined)),
     );
     same(sortedKeys(link), "name,next,weight");
+  },
+
+  deleteInSight() {
+    class Job {
+      id = 0;
+      owner?: Job = this;
+      cost?: number = 1.5;
+    }
+    const job = new Job();
+    whileWriting(
+      5000,
+      i => (delete job.owner, delete job.cost, (job.cost = 1.5), (job.owner = job)),
+      () => (oneOf(job.owner?.id, 0, undefined), oneOf(job.cost * 2, 3, NaN)),
+      () => {
+        const { owner, cost } = job;
+        oneOf(owner, job, undefined), oneOf(cost, 1.5, undefined), oneOf({ ...job }.cost, 1.5, undefined);
+      },
+      () => ((job.owner = job), (job.cost = 1.5)),
+    );
+    same(sortedKeys(job), "cost,id,owner");
   },
 
   nullishInTypedField() {
@@ -345,7 +366,7 @@ const cases = {
 
   restrict() {
     const read = (o: Link) => o.weight;
-    for (const o of [new Link(), { weight: 1.5, name: "literal" }] as Link[]) {
+    for (const o of [new Link(), { weight: 1.5, name: "literal" }, structuredClone({ weight: 1.5, name: "" })] as Link[]) {
       const keys = Object.keys(o).join();
       same(Thread.restrict(o), o);
       for (let i = 0; i < 50; i++) (o.weight = read(o) + 1), (o.added = i), (o[0] = i);
@@ -381,6 +402,8 @@ const cases = {
             () => Object.defineProperty(o, "fresh", { get() {} }),
             () => Object.setPrototypeOf(o, null),
             () => Object.freeze(o),
+            () => Object.isFrozen(o),
+            () => Object.isExtensible(o),
             () => Object.create(o).weight,
             () => Atomics.add(o, "weight", 1),
             () => Thread.restrict(o),

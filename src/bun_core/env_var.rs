@@ -196,11 +196,7 @@ platform_specific_new!(pub HOME: string, posix = "HOME", windows = "USERPROFILE"
 new!(pub HOSTALIASES: string, "HOSTALIASES", {});
 new!(pub HYPERFINE_RANDOMIZED_ENVIRONMENT_OFFSET: string, "HYPERFINE_RANDOMIZED_ENVIRONMENT_OFFSET", {});
 new!(pub IS_BUN_AUTO_UPDATE: boolean, "IS_BUN_AUTO_UPDATE", { default: false });
-new!(pub JENKINS_URL: string, "JENKINS_URL", {});
 new!(pub LOCALDOMAIN: string, "LOCALDOMAIN", {});
-// Dump mimalloc statistics at the end of the process. Note that this is not the same as
-// `MIMALLOC_VERBOSE`, documented here: https://microsoft.github.io/mimalloc/environment.html
-new!(pub MI_VERBOSE: boolean, "MI_VERBOSE", { default: false });
 new!(pub NO_COLOR: boolean, "NO_COLOR", { default: false });
 new!(pub NODE_CHANNEL_FD: string, "NODE_CHANNEL_FD", {});
 new!(pub NODE_CHANNEL_SERIALIZATION_MODE: string, "NODE_CHANNEL_SERIALIZATION_MODE", {});

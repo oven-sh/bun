@@ -112,8 +112,6 @@ impl ReplCommand {
         bun_http::async_http::load_env(vm.log, vm.transpiler.get().env());
         vm.load_extra_env();
 
-        bun_jsc::virtual_machine::IS_MAIN_THREAD_VM.set(true);
-
         // Store VM reference in REPL (safe - no JS allocation)
         repl.vm = Some(vm);
         let global = vm.global();

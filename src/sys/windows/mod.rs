@@ -237,7 +237,6 @@ pub use bun_windows_sys::WCHAR;
 pub use bun_windows_sys::externs::STARTF_USESTDHANDLES;
 /// `ENABLE_VIRTUAL_TERMINAL_PROCESSING` (consoleapi.h).
 pub const ENABLE_VIRTUAL_TERMINAL_PROCESSING: DWORD = 0x0004;
-pub const MOVEFILE_COPY_ALLOWED: DWORD = 0x2;
 pub const MOVEFILE_REPLACE_EXISTING: DWORD = 0x1;
 pub const MOVEFILE_WRITE_THROUGH: DWORD = 0x8;
 /// `FSCTL_SET_SPARSE` (winioctl.h).

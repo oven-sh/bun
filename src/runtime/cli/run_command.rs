@@ -1075,7 +1075,6 @@ Full documentation is available at <magenta>https://bun.com/docs/cli/run<r>
         bun_http::async_http::load_env(vm.log, vm.env_loader());
 
         vm.load_extra_env();
-        bun_jsc::virtual_machine::IS_MAIN_THREAD_VM.set(true);
 
         bun_http::EXPERIMENTAL_HTTP2_CLIENT_FROM_CLI.store(
             ctx.runtime_options.experimental_http2_fetch,
@@ -1219,7 +1218,6 @@ Full documentation is available at <magenta>https://bun.com/docs/cli/run<r>
         bun_http::async_http::load_env(vm.log, vm.env_loader());
 
         vm.load_extra_env();
-        bun_jsc::virtual_machine::IS_MAIN_THREAD_VM.set(true);
 
         bun_http::EXPERIMENTAL_HTTP2_CLIENT_FROM_CLI.store(
             ctx.runtime_options.experimental_http2_fetch,

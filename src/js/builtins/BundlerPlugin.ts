@@ -344,7 +344,7 @@ export function runSetupFunction(
     self.dispose = (running = self.promises ?? []) => {
       disposeEarlier?.(running);
       // Each one has its own call stack, so one that throws does not stop the others.
-      Promise.allSettled(running).then(() => setTimeout(() => callback(), 0));
+      Promise.allSettled(running).$then(() => setTimeout(() => callback(), 0));
     };
     return this;
   }
@@ -355,10 +355,12 @@ export function runSetupFunction(
     let callbacks = self.onResolve?.$get("file") ?? [];
     const { namespace } = args;
     if (namespace !== "file") {
-      callbacks = [
-        ...(self.onResolve?.$get(namespace) ?? []),
-        ...callbacks.filter(([, , hasNamespace]) => !hasNamespace),
-      ];
+      const forFiles = callbacks;
+      callbacks = [...(self.onResolve?.$get(namespace) ?? [])];
+      for (let i = 0; i < forFiles.length; i++) {
+        const hasNamespace = forFiles[i][2];
+        if (!hasNamespace) $arrayPush(callbacks, forFiles[i]);
+      }
     }
 
     for (const [filter, callback] of callbacks) {
@@ -505,9 +507,12 @@ export function runSetupFunction(
       detail: undefined,
       ...(typeof message === "string" ? { text: message } : message),
     });
+    const { errors, warnings } = messages;
+    for (let i = 0; i < errors.length; i++) errors[i] = complete(errors[i]);
+    for (let i = 0; i < warnings.length; i++) warnings[i] = complete(warnings[i]);
     return {
-      errors: messages.errors.map(complete),
-      warnings: messages.warnings.map(complete),
+      errors,
+      warnings,
       path: "",
       external: false,
       sideEffects: false,

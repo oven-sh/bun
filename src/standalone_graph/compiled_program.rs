@@ -1566,8 +1566,11 @@ impl StandaloneModuleGraph {
             .map(|(key, file)| (&key[..], file.contents.as_bytes()))
     }
 
-    /// A file that `--asset` or an import put into the executable of a compiled program as it is.
+    /// A file that `--asset` or an import put into the executable of a compiled program as it is, or the "copy" loader into any executable.
     pub fn is_asset_of_compiled_program(&self, name: &[u8], file: &File) -> bool {
+        if file.loader == bun_ast::Loader::Copy {
+            return true;
+        }
         let Some(program) = self.compiled_program.as_ref() else {
             return false;
         };

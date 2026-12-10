@@ -279,33 +279,34 @@ extern "C" fn Bun__getDefaultLoader(
     use bun_ast::Loader;
     use bun_options_types::schema::api;
     let filename = str.to_utf8();
-    let loader =
-        match type_attribute.and_then(|attribute| Loader::from_string(&attribute.to_utf8())) {
-            Some(
-                Loader::File
-                | Loader::Wasm
-                | Loader::Napi
-                | Loader::Base64
-                | Loader::Dataurl
-                | Loader::Bunsh
-                | Loader::Sqlite
-                | Loader::SqliteEmbedded
-                | Loader::Html,
-            ) => return api::Loader::_none,
-            Some(loader) => loader,
-            None => {
-                match global
-                    .bun_vm()
-                    .transpiler
-                    .get()
-                    .options
-                    .loader(bun_resolver::fs::PathName::init(filename.slice()).ext)
-                {
-                    Loader::File | Loader::Bunsh => Loader::Js,
-                    loader => loader,
-                }
+    let loader = match type_attribute
+        .and_then(|attribute| Loader::from_type_attribute(&attribute.to_utf8()))
+    {
+        Some(
+            Loader::File
+            | Loader::Wasm
+            | Loader::Napi
+            | Loader::Base64
+            | Loader::Dataurl
+            | Loader::Bunsh
+            | Loader::Sqlite
+            | Loader::SqliteEmbedded
+            | Loader::Html,
+        ) => return api::Loader::_none,
+        Some(loader) => loader,
+        None => {
+            match global
+                .bun_vm()
+                .transpiler
+                .get()
+                .options
+                .loader(bun_resolver::fs::PathName::init(filename.slice()).ext)
+            {
+                Loader::File | Loader::Bunsh => Loader::Js,
+                loader => loader,
             }
-        };
+        }
+    };
     match loader {
         // `to_api` would turn it into `json`.
         Loader::Jsonc => api::Loader::jsonc,

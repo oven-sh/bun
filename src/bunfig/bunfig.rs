@@ -1270,7 +1270,7 @@ impl Parser<'_, '_> {
                 }
                 let value = item.value.as_ref().expect("infallible: prop has value");
                 self.expect_string(value)?;
-                let Some(loader) = bun_ast::Loader::from_string(
+                let Some(loader) = bun_ast::Loader::from_option(
                     value
                         .as_string(self.bump)
                         .expect("infallible: type checked"),

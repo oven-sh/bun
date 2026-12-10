@@ -513,10 +513,6 @@ impl Loader {
         self.get(&key[1..]).unwrap_or(key)
     }
 
-    // `copyForDefine` moved up into `bun_bundler::defines::copy_env_for_define`
-    // — it constructs `E::String` + `DefineData`, both higher-tier types, and
-    // only reads `self.map.map.{keys,values}()` from this crate.
-
     pub fn init() -> Loader {
         Self::init_with_map(Map::init())
     }

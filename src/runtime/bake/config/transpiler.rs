@@ -82,6 +82,10 @@ impl Framework {
         out.options.minify_syntax = minify(bundler_options.minify_syntax);
         out.options.minify_identifiers = minify(bundler_options.minify_identifiers);
         out.options.minify_whitespace = minify(bundler_options.minify_whitespace);
+        let roots: Vec<Box<[u8]>> = (self.file_system_router_types.iter())
+            .map(|router| Box::from(&*router.root))
+            .collect();
+        out.options.keep_function_text = bun_bundler::options::may_read_function_text(&roots);
         out.options.css_chunking = true;
         out.options.framework = Some(Arc::clone(bundler_view));
         out.options.inline_entrypoint_import_meta_main = true;
@@ -114,23 +118,26 @@ impl Framework {
                 Graph::Client => Side::Client,
                 Graph::Server | Graph::Ssr => Side::Server,
             },
-        )?;
+        );
 
         if !bundler_options.define.keys.is_empty() {
             debug_assert_eq!(
                 bundler_options.define.keys.len(),
                 bundler_options.define.values.len()
             );
-            use bun_bundler::DefineDataExt;
+            use bun_bundler::defines::{insert_define, parse_define_expr};
             for (k, v) in bundler_options
                 .define
                 .keys
                 .iter()
                 .zip(bundler_options.define.values.iter())
             {
-                let parsed =
-                    bun_bundler::defines::DefineData::parse(k, v, false, false, log, arena)?;
-                out.options.define.insert(k, parsed)?;
+                insert_define(
+                    &mut out.options.define,
+                    k,
+                    parse_define_expr(v, log, arena)?,
+                    log,
+                );
             }
         }
 
@@ -152,7 +159,7 @@ pub(crate) fn add_import_meta_defines(
     define: &mut bun_bundler::options::Define,
     mode: Mode,
     side: Side,
-) -> crate::Result<()> {
+) {
     use bun_ast::E::EString;
 
     use bun_bundler::defines::DefineData;
@@ -167,30 +174,28 @@ pub(crate) fn add_import_meta_defines(
     // NOTE: `HTMLBundle::on_plugins_resolved` (the `Bun.serve` path without the
     // HMR dev server) mirrors this key list; add new keys in both places.
     define.insert(
-        b"import.meta.env.DEV",
+        &[b"import", b"meta", b"env", b"DEV"],
         DefineData::init_boolean(mode == Mode::Development),
-    )?;
+    );
     define.insert(
-        b"import.meta.env.PROD",
+        &[b"import", b"meta", b"env", b"PROD"],
         DefineData::init_boolean(mode != Mode::Development),
-    )?;
+    );
     define.insert(
-        b"import.meta.env.MODE",
+        &[b"import", b"meta", b"env", b"MODE"],
         DefineData::init_static_string(match mode {
             Mode::Development => &MODE_DEVELOPMENT,
             Mode::ProductionStatic => &MODE_PRODUCTION,
         }),
-    )?;
+    );
     define.insert(
-        b"import.meta.env.SSR",
+        &[b"import", b"meta", b"env", b"SSR"],
         DefineData::init_boolean(side == Side::Server),
-    )?;
+    );
 
     // To indicate a static build, `STATIC` is set to true then.
     define.insert(
-        b"import.meta.env.STATIC",
+        &[b"import", b"meta", b"env", b"STATIC"],
         DefineData::init_boolean(mode == Mode::ProductionStatic),
-    )?;
-
-    Ok(())
+    );
 }

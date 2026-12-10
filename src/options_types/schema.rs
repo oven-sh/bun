@@ -59,8 +59,12 @@ pub mod api {
     pub struct TransformOptions {
         /// jsx
         pub jsx: Option<Jsx>,
+        /// `--jsx-side-effects`, which must not set `jsx`: that takes the place of the root tsconfig.json.
+        pub jsx_side_effects: bool,
         /// tsconfig_override
         pub tsconfig_override: Option<Box<[u8]>>,
+        /// The text of a tsconfig.json, in place of `tsconfig_override`.
+        pub tsconfig_raw: Option<Box<[u8]>>,
         /// origin
         pub origin: Option<Box<[u8]>>,
         /// absolute_working_dir
@@ -396,6 +400,11 @@ pub mod api {
         json5 = 20,
         md = 21,
         xml = 22,
+        binary = 23,
+        empty = 24,
+        copy = 25,
+        local_css = 26,
+        global_css = 27,
     }
 
     impl Loader {
@@ -427,6 +436,11 @@ pub mod api {
                 20 => Loader::json5,
                 21 => Loader::md,
                 22 => Loader::xml,
+                23 => Loader::binary,
+                24 => Loader::empty,
+                25 => Loader::copy,
+                26 => Loader::local_css,
+                27 => Loader::global_css,
                 _ => Loader::_none,
             }
         }

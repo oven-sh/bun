@@ -1064,6 +1064,35 @@ pub fn has_prefix_case_insensitive(str: &[u8], prefix: &[u8]) -> bool {
     has_prefix_case_insensitive_t(str, prefix)
 }
 
+/// The index of the slash in the first `</script`, in any case, for a `slash_tag` of `/script`.
+pub fn index_of_closing_tag(text: &[u8], slash_tag: &[u8]) -> Option<usize> {
+    let mut rest = text;
+    while rest.len() > slash_tag.len() {
+        rest = rest.get(index_of_char_usize(rest, b'<')? + 1..)?;
+        if has_prefix_case_insensitive(rest, slash_tag) {
+            return Some(text.len() - rest.len());
+        }
+    }
+    None
+}
+
+/// `</script` as `<\/script`, which does not end the element when the text is put in an HTML file.
+pub fn escape_closing_tag<'a>(mut text: &'a [u8], slash_tag: &[u8]) -> std::borrow::Cow<'a, [u8]> {
+    let mut escaped = Vec::new();
+    while let Some((before, after)) =
+        index_of_closing_tag(text, slash_tag).and_then(|slash| text.split_at_checked(slash))
+    {
+        escaped.extend_from_slice(before);
+        escaped.push(b'\\');
+        text = after;
+    }
+    if escaped.is_empty() {
+        return text.into();
+    }
+    escaped.extend_from_slice(text);
+    escaped.into()
+}
+
 /// [`eql`], expanded at the call site.
 #[inline]
 pub fn eql_long(a: &[u8], b: &[u8]) -> bool {

@@ -766,9 +766,30 @@ declare namespace $Node {
   // src/jsc/bindings/JSBundlerPlugin.cpp. The functions of src/js/builtins/BundlerPlugin.ts run with it as `this`.
   interface BundlerPlugin {
     onLoad: Map<string, [RegExp, BundlerPlugin.OnLoadCallback][]> | undefined;
-    onResolve: Map<string, [RegExp, BundlerPlugin.OnResolveCallback][]> | undefined;
+    onResolve: Map<string, [RegExp, BundlerPlugin.OnResolveCallback, hasNamespace: boolean][]> | undefined;
     promises: Promise<unknown>[] | undefined;
     $onEndCallbacks: BundlerPlugin.OnEndCallback[] | undefined;
+    /** Runs the `onDispose` callbacks once `running` have settled: by default, the `onStart` callbacks. */
+    dispose: ((running?: PromiseLike<unknown>[]) => void) | undefined;
+    /** By module. The dev server loads a changed file again without an import. */
+    lastAttributes: Map<string, Record<string, string>> | undefined;
+    /** The importer or the loaded file of each request without an answer. */
+    pendingRequests: Map<number, string>;
+    /** The request that a callback runs for. The server and the browser can both have one for the same file. */
+    currentRequest: {
+      getStore(): number | undefined;
+      run<Args extends unknown[], R>(id: number, callback: (...args: Args) => R, ...args: Args): R;
+    };
+    /** `pluginData`, by module. */
+    dataForOnLoad: Map<string, unknown> | undefined;
+    dataForOnResolve: Map<string, unknown> | undefined;
+    /** Stops at the first callback that resolves the path or adds an error to `messages`. */
+    runOnResolveCallbacks(
+      args: BundlerPlugin.OnResolveArgs,
+      messages: Required<BundlerPlugin.Messages>,
+    ): Promise<BundlerPlugin.Resolved | undefined>;
+    /** What the `onStart` callbacks returned. The build starts with them in its log. */
+    startMessages: Required<BundlerPlugin.Messages> | undefined;
     /** `internalID`: the request's `BundlerPlugin::RequestID`. */
     onLoadAsync(
       internalID: number,
@@ -780,6 +801,8 @@ declare namespace $Node {
       path: string | null,
       namespace: string | null,
       external: boolean | null | undefined,
+      isSideEffectFree?: boolean,
+      suffix?: string,
     ): void;
     addError(internalID: number, error: unknown): void;
     /** `kind`: 0 for onResolve, 1 for onLoad. */
@@ -788,18 +811,27 @@ declare namespace $Node {
     generateDeferPromise(internalID: number): Promise<void>;
   }
   namespace BundlerPlugin {
+    /** `PluginMessages` in bundler_plugin.bind.ts */
+    interface Messages {
+      errors?: any[];
+      warnings?: any[];
+    }
     interface OnLoadArgs {
       path: string;
       namespace: string;
       loader: string;
       defer: () => Promise<void>;
       side: "server" | "client";
+      suffix: string;
+      with: Record<string, string>;
+      pluginData: unknown;
     }
-    interface OnLoadResult {
+    interface OnLoadResult extends Messages {
       contents?: string | ArrayBufferView | ArrayBuffer | SharedArrayBuffer;
       loader?: string;
       /** With `loader: "object"`. */
       exports?: Record<string, unknown>;
+      pluginData?: unknown;
     }
     type OnLoadCallback = (
       args: OnLoadArgs,
@@ -810,17 +842,31 @@ declare namespace $Node {
       namespace: string;
       resolveDir: string | undefined;
       kind: string;
+      with: Record<string, string>;
+      pluginData: unknown;
     }
-    interface OnResolveResult {
+    interface OnResolveResult extends Messages {
       path?: string;
       namespace?: string;
       external?: boolean | null;
+      sideEffects?: boolean;
+      suffix?: string;
+      pluginData?: unknown;
+    }
+    interface Resolved {
+      path: string;
+      namespace: string;
+      external: boolean;
+      suffix: string;
+      sideEffects: boolean;
+      pluginData?: unknown;
     }
     type OnResolveCallback = (
       args: OnResolveArgs,
     ) => OnResolveResult | undefined | null | void | Promise<OnResolveResult | undefined | null | void>;
     /** `build`: the `Bun.BuildOutput` that native code made. */
-    type OnEndCallback = (build: object) => void | Promise<void>;
+    type OnEndCallback = (build: object) => Messages | undefined | Promise<Messages | undefined>;
+    type OnStartCallback = () => Messages | undefined | Promise<Messages | undefined>;
 
     // What native code hands on from the caller of `Bun.build` and `Bun.serve`, as it got it.
 

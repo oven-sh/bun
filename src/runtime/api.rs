@@ -25,6 +25,8 @@ pub(crate) use bun_jsc::ResolveMessage;
 pub(crate) mod archive;
 #[path = "api/BunObject.rs"]
 pub(crate) mod bun_object;
+#[path = "api/bundler_plugin.rs"]
+pub(crate) mod bundler_plugin;
 #[path = "api/crash_handler_jsc.rs"]
 pub(crate) mod crash_handler_jsc;
 #[path = "api/cron.rs"]

@@ -696,7 +696,9 @@ fn holes_do_not_use_up_the_mappings_that_the_system_allows() {
                 )
             };
             assert!(other != libc::MAP_FAILED);
-            assert!(is_usable && count < 40_000, "{count} mappings");
+            let limit = std::fs::read_to_string("/proc/sys/vm/max_map_count").unwrap();
+            let limit: usize = limit.trim().parse().unwrap();
+            assert!(is_usable && count < limit / 2, "{count} of {limit}");
         },
     );
 }

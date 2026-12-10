@@ -51941,6 +51941,10 @@
     "default": 1700,
     "asan": 6800
   },
+  "aot/steps-of-array-patterns-are-taken-once.test.ts": {
+    "default": 2500,
+    "asan": 10000
+  },
   "aot/subclasses-whose-arguments-construct-other-builtins.test.ts": {
     "default": 3200,
     "asan": 12800

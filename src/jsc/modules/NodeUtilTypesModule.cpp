@@ -14,7 +14,7 @@
 #include <JavaScriptCore/JSSetIterator.h>
 #include <JavaScriptCore/ObjectPrototypeInlines.h>
 #include <cmath>
-#include "JSEventTarget.h"
+#include "GeneratedEventTarget.h"
 #include "JavaScriptCore/TopExceptionScope.h"
 #include "_NativeModule.h"
 
@@ -1264,7 +1264,7 @@ JSC_DEFINE_HOST_FUNCTION(jsFunctionIsEventTarget,
         JSC::CallFrame* callframe))
 {
     GET_FIRST_CELL
-    return JSValue::encode(jsBoolean(cell->inherits<WebCore::JSEventTarget>()));
+    return JSValue::encode(jsBoolean(cell->inherits<Bun::Bindgen::Generated::JSEventTarget>()));
 }
 
 namespace Zig {

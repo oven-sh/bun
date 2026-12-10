@@ -37,7 +37,7 @@ pub mod identifier;
 
 use core::marker::PhantomData;
 use core::sync::atomic::{AtomicUsize, Ordering};
-pub use wtf::{WTFStringImpl, WTFStringImplExt, WTFStringImplStruct};
+pub use wtf::{SharedString, WTFStringImpl, WTFStringImplExt, WTFStringImplStruct};
 
 // ──────────────────────────────────────────────────────────────────────────
 // `String` — 6-variant tagged WTFString-or-EncodedSlice, 24 bytes on 64-bit.
@@ -529,6 +529,12 @@ impl String {
             core::ptr::null_mut()
         }
     }
+    pub fn from_wtf(wtf: crate::WTFString) -> Self {
+        if wtf.length() == 0 {
+            return Self::EMPTY;
+        }
+        Self::adopt_wtf_impl(wtf.into_raw())
+    }
     /// The `WTF::StringImpl` of a WTF-backed string, with this string's ref on it.
     pub fn into_wtf(self) -> Option<crate::WTFString> {
         let wtf = self.leak_wtf_impl();
@@ -549,12 +555,17 @@ impl String {
     }
     /// Make a WTF-backed impl safe to hand to any number of threads/VMs:
     /// isolated if it was an atom/symbol/substring, pre-hashed, and never
-    /// atomized in place; hand it out with `clone()`.
+    /// atomized in place; hand it out with `clone()`. An addon's external string has to be copied first.
     pub fn make_thread_shareable(&mut self) {
         if self.tag == Tag::WTFStringImpl {
             BunString__makeThreadShareable(self)
         }
         debug_assert!(self.is_thread_shareable());
+    }
+    /// An external string, whose owner gets the characters back.
+    #[inline]
+    pub fn borrows_characters(&self) -> bool {
+        self.tag == Tag::WTFStringImpl && self.as_wtf().borrows_characters()
     }
     /// What [`thread_isolated_copy`] yields: no thread-affine state (not an
     /// atom, symbol or substring), so the value may be handed to one other

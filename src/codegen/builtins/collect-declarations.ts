@@ -73,6 +73,11 @@ async function collectHost(options: HostOptions, problems: Problems): Promise<So
   const writtenMembers = new Set(
     written.flatMap(({ declaration }) => (declaration.declares === "Member" ? [declaration.path] : [])),
   );
+  const writtenClasses = new Map(
+    written.flatMap(({ declaration }) =>
+      declaration.declares === "Class" ? [[declaration.path, declaration.columns] as const] : [],
+    ),
+  );
   const schemas = await collectBindgen(
     bunRoot,
     sources,
@@ -80,6 +85,7 @@ async function collectHost(options: HostOptions, problems: Problems): Promise<So
     writtenMembers,
     findFeatureUses([...written, ...usesOfBindingsForTests]),
     problems,
+    writtenClasses,
   );
   return [
     ...written,

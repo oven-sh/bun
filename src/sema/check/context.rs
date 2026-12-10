@@ -94,6 +94,18 @@ impl PushedContextualTypes {
         nodes
     }
 
+    /// True if a type that may contain type variables is pushed for `node`, among the lowest `examined` entries.
+    fn has_type_variables(&self, file: FileId, node: ExprId) -> bool {
+        let lower = (self.with_type_variables)
+            .partition_point(|&at| (at as usize) < Self::SEARCHED_ONE_BY_ONE);
+        let is_lower = self.with_type_variables[..lower].iter().any(|&at| {
+            let info = &self.infos[at as usize];
+            info.file == file && info.node == node
+        });
+        let mut places = self.higher.get(&(file, node)).into_iter().flatten();
+        is_lower || places.any(|at| self.with_type_variables.binary_search(at).is_ok())
+    }
+
     #[inline]
     fn has_node_with_type_variables(&self, file: FileId) -> bool {
         let mut infos = (self.with_type_variables.iter()).map(|&at| &self.infos[at as usize]);
@@ -664,7 +676,7 @@ impl<'p, 's> Checker<'p, 's> {
                 let atoms = &self.atoms();
                 shape
                     .props
-                    .shared_sort_by(|a, b| atoms.bytes(a.name).cmp(atoms.bytes(b.name)));
+                    .shared_sort_by_as_go(|a, b| atoms.bytes(a.name).cmp(atoms.bytes(b.name)));
                 // `patternForType`
                 if for_context == IncludePatternInType::Yes {
                     shape.literal = if has_computed_names {
@@ -793,8 +805,10 @@ impl<'p, 's> Checker<'p, 's> {
         let t = self.contextual_type(file, node, ContextFlags::empty());
         // `isConstContext` also requests the contextual type of the parentheses around `node`. No type is cached for those, so
         // what it depends on is checked again, even if `node` is already being checked further down the stack.
+        // But `checkExpressionWithContextualType` pushes a type for the parentheses.
         if is_parenthesized(self.hir(file), node)
             && self.find_contextual_node(file, node, true).is_some()
+            && self.find_contextual_node(file, node, false).is_none()
         {
             cold_path();
             self.contextual_type_from_parent(file, node, ContextFlags::empty());
@@ -818,6 +832,11 @@ impl<'p, 's> Checker<'p, 's> {
             is_cache,
             are_literals_around_pushed: None,
         });
+    }
+
+    /// True if `node` is one of `pushed_with_type_variables`, after `has_pushed_with_type_variables`.
+    pub(super) fn is_pushed_with_type_variables(&self, file: FileId, node: ExprId) -> bool {
+        self.contextual.has_type_variables(file, node)
     }
 
     /// The nodes of `file` with a pushed type that may contain type variables.
@@ -2339,8 +2358,8 @@ impl<'p, 's> Checker<'p, 's> {
                 ExprKind::Ident(name) => {
                     // The values exported by `module.exports = value` and `exports.a = value` have
                     // no contextual type.
-                    if self
-                        .symbol_of_identifier(file, obj, name)
+                    let symbol = self.symbol_of_identifier(file, obj, name);
+                    if symbol
                         .is_some_and(|s| self.files().flags(s).contains(SymFlags::MODULE_EXPORTS))
                     {
                         return None;
@@ -2356,18 +2375,14 @@ impl<'p, 's> Checker<'p, 's> {
                                     | crate::bind::JsDeclarationKind::ExportsProperty(_)
                             )
                     {
-                        // An annotated variable provides the contextual types of its properties.
-                        let symbol = bound.symbol_of_expr(obj);
-                        if symbol.is_some()
-                            && let Some(pat) =
-                                bound.symbol(symbol).decls.iter().find_map(|&d| match d {
-                                    crate::bind::Decl::Var(pat) => Some(pat),
-                                    _ => None,
-                                })
-                            && let PatParent::Var(d) = bound.pat_parent[pat.idx()]
-                            && hir[d].ty.is_some()
+                        // An annotated variable provides the contextual types of its properties. It's
+                        // in another file if a script declares a function with its name (2300).
+                        let declaration = symbol.and_then(|s| self.files().value_declaration(s));
+                        if let Some((of, Decl::Var(pat))) = declaration
+                            && let PatParent::Var(d) = self.bound(of).pat_parent[pat.idx()]
+                            && self.hir(of)[d].ty.is_some()
                         {
-                            let declared = self.type_from_node(file, hir[d].ty);
+                            let declared = self.type_from_node(of, self.hir(of)[d].ty);
                             return match hir.checked_kind(target) {
                                 ExprKind::Dot { name, .. } => {
                                     self.contextual_property(declared, name)
@@ -2544,8 +2559,8 @@ impl<'p, 's> Checker<'p, 's> {
 
     #[inline]
     pub(super) fn takes_context(&self, file: FileId, func: FnId) -> Option<ExprId> {
-        let f = &self.hir(file)[func];
-        match (f.kind, self.bound(file).fns[func.idx()].owner) {
+        let trees = self.trees_of_any_file(file);
+        match (trees.hir[func].kind, trees.bound.fns[func.idx()].owner) {
             (FnKind::Expr | FnKind::Arrow | FnKind::Method, FnOwner::Expr(owner)) => Some(owner),
             _ => None,
         }
@@ -2652,6 +2667,16 @@ impl<'p, 's> Checker<'p, 's> {
             }
             found.push(sig);
         }
+        // One of the members can be what the enclosing call inferred from `func` itself. TypeScript knows what `func` returns
+        // once that call is resolved. Here another task may have resolved the call, and then the answer isn't known yet.
+        if found.len() > 1
+            && let Some(own) = found
+                .iter()
+                .position(|&sig| self.is_signature_of_declaration(sig, file, func))
+            && (self.p.fn_return_types.get(&self.task, &(file, func))).is_none()
+        {
+            found.remove(own);
+        }
         match found[..] {
             [] => None,
             [only] => Some(only),
@@ -2755,8 +2780,22 @@ impl<'p, 's> Checker<'p, 's> {
     /// `getInferenceContext`: the index in `inference_contexts` of the context `e` is checked
     /// under.
     pub(super) fn get_inference_context(&self, file: FileId, e: ExprId) -> Option<usize> {
-        self.inference_contexts
-            .iter()
+        let mut contexts = self.inference_contexts.iter();
+        if self.inference_contexts.are_many() {
+            let hir = self.hir(file);
+            let mut highest = None;
+            hir.find_ancestor(hir.node(e), |node| {
+                if let NodeData::Expr(e) = hir.data(node) {
+                    highest = highest.max(self.inference_contexts.highest_place_of(file, e));
+                }
+                false
+            });
+            if highest.is_some() {
+                return highest;
+            }
+            contexts = self.inference_contexts[..InferenceContexts::SEARCHED_ONE_BY_ONE].iter();
+        }
+        contexts
             .rposition(|info| info.file == file && self.is_node_descendant_of(file, e, info.node))
     }
 

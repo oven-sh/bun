@@ -11,7 +11,7 @@ use crate::resolve::{
     CodeFailure, CodeFile, CodeImportForm, CodeImportKind, CodeRequest, CodeResolution,
     ComputedCandidate, ComputedCodeRequest, ComputedResolution, ComputedUnknown, ExternalKind,
     FinishedFile, HostPayload, HostResolution, LoaderRequest, SiteOfComputedLoad, SiteResolution,
-    join,
+    join, may_load_computed,
 };
 
 pub(super) fn resolve_code_imports<'s, 'r>(
@@ -112,7 +112,7 @@ pub(super) fn resolve_code_imports<'s, 'r>(
         let written_count = files_of(resolution).count();
         let followed = analyzed.analysis.known_load_names_at(site.specifier_node);
         let followed: SmallVec<[Atom; 2]> = followed.collect();
-        let resolution = add_written_arms(context, key, site, &followed, resolution);
+        let resolution = add_followed_names(context, key, site, &followed, resolution);
         let resolution = match may_require_files_noted(site.kind) {
             true => {
                 let attributes = LoaderAttributes::of_site(hir, site);
@@ -243,12 +243,11 @@ impl<'s, 'r> LoadedCode<'s, 'r> {
         let asked_under_unread_types: Vec<CodeFile<'r>> = sites
             .zip(&self.resolutions)
             .filter(|(site, _)| {
-                may_have_unread_type(hir, site) && !writes_out_options_without_type(hir, site)
+                may_have_unread_type(hir, site)
+                    && !writes_out_options_without_type(hir, site)
+                    && !matches!(site.specifier, ImportSpecifier::Pattern { .. })
             })
-            .filter_map(|(_, &resolution)| match resolution {
-                SiteResolution::Constant(resolution) => file_of(resolution),
-                SiteResolution::Computed(_) => None,
-            })
+            .flat_map(|(_, &resolution)| files_of(resolution))
             .collect();
         for file in asked_under_unread_types {
             for &type_attribute in host.types_asked_where_options_are_unread(file.path) {
@@ -282,6 +281,29 @@ fn add_written_arms<'r>(
                 CodeResolution::File(file) => Some(file),
                 _ => None,
             }
+        })
+    })
+}
+
+/// Code of an installed package gets no file of another package by a path that it makes.
+fn add_followed_names<'r>(
+    context: &CodeLoadContext<'_, '_, 'r>,
+    key: LoadKey<'r>,
+    site: &ImportSite,
+    names: &[Atom],
+    resolution: SiteResolution<'r>,
+) -> SiteResolution<'r> {
+    let kind = (
+        CodeImportKind::from_site(site.kind),
+        CodeImportForm::from_site(site.kind),
+    );
+    add_files_to_unknown(context, resolution, || {
+        names.iter().filter_map(move |&name| {
+            let name = context.atoms.bytes(name);
+            let CodeResolution::File(file) = resolve_specifier(context, key, name, kind) else {
+                return None;
+            };
+            may_load_computed(key.path, name, file.path).then_some(file)
         })
     })
 }
@@ -756,7 +778,7 @@ fn written_member(hir: &hir::File<'_>, object: ExprId, name: Atom) -> WrittenMem
     found
 }
 
-fn writes_out_options_without_type(hir: &hir::File<'_>, site: &ImportSite) -> bool {
+pub fn writes_out_options_without_type(hir: &hir::File<'_>, site: &ImportSite) -> bool {
     let ImportSiteKind::ImportCall(call) = site.kind else {
         return false;
     };

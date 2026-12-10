@@ -106,6 +106,7 @@ describe.concurrent("compile --asset and /$bunfs/ directory semantics", () => {
           code: errcode(() => fs.readdirSync(missing)),
           path: (() => { try { fs.readdirSync(missing); } catch (e: any) { return e.path; } })(),
           exists: fs.existsSync(missing),
+          watchCode: errcode(() => fs.watch(missing).close()),
         };
 
         // --asset single file
@@ -114,6 +115,8 @@ describe.concurrent("compile --asset and /$bunfs/ directory semantics", () => {
           exists: fs.existsSync(cfg),
           content: fs.readFileSync(cfg, "utf8"),
           readdirCode: errcode(() => fs.readdirSync(cfg)),
+          watchCode: errcode(() => fs.watch(cfg).close()),
+          watchDirCode: errcode(() => fs.watch(root).close()),
         };
 
         // Bun.Glob over the embedded tree (issue #40932)
@@ -209,9 +212,9 @@ describe.concurrent("compile --asset and /$bunfs/ directory semantics", () => {
           emptyFileBuffer: 0,
           embeddedFileCount: expect.any(Number),
         },
-        enoent: { code: "ENOENT", path: r.missing, exists: false },
+        enoent: { code: "ENOENT", path: r.missing, exists: false, watchCode: "ENOENT" },
         missing: expect.stringMatching(/[/\\]root[/\\]does-not-exist$/),
-        singleFile: { exists: true, content: `{"ok":true}`, readdirCode: "ENOTDIR" },
+        singleFile: { exists: true, content: `{"ok":true}`, readdirCode: "ENOTDIR", watchCode: "", watchDirCode: "" },
         glob: {
           scanSync: ["empty.txt", "favicon.svg", "index.html"],
           scanAsync: ["empty.txt", "favicon.svg", "index.html"],

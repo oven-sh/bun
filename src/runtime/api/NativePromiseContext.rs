@@ -31,16 +31,12 @@ use crate::api::server;
 use crate::webcore::s3::multipart::NetworkSink;
 
 // Request contexts are a single generic
-// `NewRequestContext<SSL, DEBUG, MUX>`; alias the eight
+// `NewRequestContext<SSL, MUX>`; alias the four
 // concrete monomorphizations here so the tag↔type mapping stays readable.
-type HTTPServerRequestContext = server::NewRequestContext<false, false, false>;
-type HTTPSServerRequestContext = server::NewRequestContext<true, false, false>;
-type DebugHTTPServerRequestContext = server::NewRequestContext<false, true, false>;
-type DebugHTTPSServerRequestContext = server::NewRequestContext<true, true, false>;
-type HTTPServerMuxRequestContext = server::NewRequestContext<false, false, true>;
-type HTTPSServerMuxRequestContext = server::NewRequestContext<true, false, true>;
-type DebugHTTPServerMuxRequestContext = server::NewRequestContext<false, true, true>;
-type DebugHTTPSServerMuxRequestContext = server::NewRequestContext<true, true, true>;
+type HTTPServerRequestContext = server::NewRequestContext<false, false>;
+type HTTPSServerRequestContext = server::NewRequestContext<true, false>;
+type HTTPServerMuxRequestContext = server::NewRequestContext<false, true>;
+type HTTPSServerMuxRequestContext = server::NewRequestContext<true, true>;
 
 /// Must match Bun::NativePromiseContext::Tag in NativePromiseContext.h.
 /// One entry per concrete native type — the tag is packed into the pointer's
@@ -51,12 +47,8 @@ type DebugHTTPSServerMuxRequestContext = server::NewRequestContext<true, true, t
 pub(crate) enum Tag {
     HTTPServerRequestContext,
     HTTPSServerRequestContext,
-    DebugHTTPServerRequestContext,
-    DebugHTTPSServerRequestContext,
     HTTPServerMuxRequestContext,
     HTTPSServerMuxRequestContext,
-    DebugHTTPServerMuxRequestContext,
-    DebugHTTPSServerMuxRequestContext,
     HTMLRewriterSuspension,
     /// Task-only tag (never a context cell): drops the last ref of a
     /// `RewriterPipe` on behalf of a `PipePin`.
@@ -68,23 +60,19 @@ pub(crate) enum Tag {
 }
 
 impl Tag {
-    pub(crate) const COUNT: usize = 12;
+    pub(crate) const COUNT: usize = 8;
 
     #[inline]
     const fn from_raw(n: u8) -> Tag {
         match n {
             0 => Tag::HTTPServerRequestContext,
             1 => Tag::HTTPSServerRequestContext,
-            2 => Tag::DebugHTTPServerRequestContext,
-            3 => Tag::DebugHTTPSServerRequestContext,
-            4 => Tag::HTTPServerMuxRequestContext,
-            5 => Tag::HTTPSServerMuxRequestContext,
-            6 => Tag::DebugHTTPServerMuxRequestContext,
-            7 => Tag::DebugHTTPSServerMuxRequestContext,
-            8 => Tag::HTMLRewriterSuspension,
-            9 => Tag::HTMLRewriterPipeFree,
-            10 => Tag::S3UploadStream,
-            11 => Tag::ParkedBuild,
+            2 => Tag::HTTPServerMuxRequestContext,
+            3 => Tag::HTTPSServerMuxRequestContext,
+            4 => Tag::HTMLRewriterSuspension,
+            5 => Tag::HTMLRewriterPipeFree,
+            6 => Tag::S3UploadStream,
+            7 => Tag::ParkedBuild,
             _ => unreachable!(),
         }
     }
@@ -96,22 +84,18 @@ pub(crate) trait NativePromiseContextType: AnyRefCounted {
     const TAG: Tag;
 }
 
-const fn npc_tag_for(ssl: bool, dbg: bool, mux: bool) -> Tag {
-    match (ssl, dbg, mux) {
-        (false, false, false) => Tag::HTTPServerRequestContext,
-        (true, false, false) => Tag::HTTPSServerRequestContext,
-        (false, true, false) => Tag::DebugHTTPServerRequestContext,
-        (true, true, false) => Tag::DebugHTTPSServerRequestContext,
-        (false, false, true) => Tag::HTTPServerMuxRequestContext,
-        (true, false, true) => Tag::HTTPSServerMuxRequestContext,
-        (false, true, true) => Tag::DebugHTTPServerMuxRequestContext,
-        (true, true, true) => Tag::DebugHTTPSServerMuxRequestContext,
+const fn npc_tag_for(ssl: bool, mux: bool) -> Tag {
+    match (ssl, mux) {
+        (false, false) => Tag::HTTPServerRequestContext,
+        (true, false) => Tag::HTTPSServerRequestContext,
+        (false, true) => Tag::HTTPServerMuxRequestContext,
+        (true, true) => Tag::HTTPSServerMuxRequestContext,
     }
 }
-impl<const SSL: bool, const DBG: bool, const MUX: bool> NativePromiseContextType
-    for server::NewRequestContext<SSL, DBG, MUX>
+impl<const SSL: bool, const MUX: bool> NativePromiseContextType
+    for server::NewRequestContext<SSL, MUX>
 {
-    const TAG: Tag = npc_tag_for(SSL, DBG, MUX);
+    const TAG: Tag = npc_tag_for(SSL, MUX);
 }
 impl NativePromiseContextType for html_rewriter::RewriterPipe {
     const TAG: Tag = Tag::HTMLRewriterSuspension;
@@ -238,12 +222,8 @@ macro_rules! claims {
 claims! {
     HTTPServerRequestContext,
     HTTPSServerRequestContext,
-    DebugHTTPServerRequestContext,
-    DebugHTTPSServerRequestContext,
     HTTPServerMuxRequestContext,
-    HTTPSServerMuxRequestContext,
-    DebugHTTPServerMuxRequestContext,
-    DebugHTTPSServerMuxRequestContext;
+    HTTPSServerMuxRequestContext;
     HTMLRewriterSuspension(html_rewriter::RewriterPipe),
     HTMLRewriterPipeFree(html_rewriter::RewriterPipe),
     S3UploadStream(NetworkSink),

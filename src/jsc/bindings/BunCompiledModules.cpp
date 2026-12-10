@@ -17,7 +17,7 @@
 #include "ModuleGraph.h"
 #include "ModuleLoader.h"
 #include "PathInlines.h"
-#include "ScriptExecutionContext.h"
+#include "GeneratedDomContext.h"
 #include "WebCoreJSBuiltins.h"
 #include "ZigGlobalObject.h"
 #if ENABLE(AOT)
@@ -1493,6 +1493,9 @@ void willSetRequireCacheEntry(Zig::GlobalObject* globalObject, const String& key
     // `require.cache[path] = { exports: fake }`, as tests replace a CommonJS module.
     if (reloadsFilesFromDisk())
         RELEASE_AND_RETURN(scope, AOT::willReplaceRequireCacheEntry(globalObject, *module));
+    // With --obfuscate, this path is what require.resolve() and __filename give.
+    if (!AOT::mayHaveProgramCacheEntry(*module) && AOT::Image::current()->isObfuscated())
+        return;
     RELEASE_AND_RETURN(scope, AOT::willSetRequireCacheEntry(globalObject, *module, entry));
 }
 
@@ -2291,15 +2294,15 @@ static void fulfillFetchesInLaterTick(WebCore::ScriptExecutionContext& context, 
         if (isBunTest && !wasPostponed && (Bun__AOT__isBetweenLoadOfTestFileAndItsCallbacks(context.globalObject()) || Bun__AOT__hasImmediatesYetToRun(context.globalObject()))) [[unlikely]]
             return fulfillFetchesInLaterTick(context, true);
         // As in `bun test`, an earlier read finishes first.
-        std::optional<uint32_t> batch = AOT::firstDeferredBatchNumber(context.vm());
-        if (!AOT::fulfillDeferredFetches(context.vm(), Bun__AOT__transpilerJobsCompleted(context.globalObject()))) [[unlikely]]
+        std::optional<uint32_t> batch = AOT::firstDeferredBatchNumber(context.globalObject()->vm());
+        if (!AOT::fulfillDeferredFetches(context.globalObject()->vm(), Bun__AOT__transpilerJobsCompleted(context.globalObject()))) [[unlikely]]
             return fulfillFetchesInLaterTick(context, wasPostponed);
         // Jobs and ticks that the delivery queued run here, so that the runtime sees where it ends: what a later turn requests is deferred again.
         defaultGlobalObject(context.globalObject())->drainMicrotasks();
         // `bun test` drains the microtasks between two sources that arrive in one turn.
-        while (isBunTest && batch && AOT::firstDeferredBatchNumber(context.vm()) == batch && AOT::fulfillDeferredFetches(context.vm(), Bun__AOT__transpilerJobsCompleted(context.globalObject())))
+        while (isBunTest && batch && AOT::firstDeferredBatchNumber(context.globalObject()->vm()) == batch && AOT::fulfillDeferredFetches(context.globalObject()->vm(), Bun__AOT__transpilerJobsCompleted(context.globalObject())))
             defaultGlobalObject(context.globalObject())->drainMicrotasks();
-        AOT::didDrainDeferredFetchJobs(context.vm());
+        AOT::didDrainDeferredFetchJobs(context.globalObject()->vm());
     });
 }
 
@@ -2309,7 +2312,7 @@ static uint64_t scheduleFetchFulfillment(JSGlobalObject* globalObject)
     // An executable has every source, so a waiting graph continues after the jobs, before timers and immediates, as in `bun run` and Node.js.
     if (!isBunTest) {
         context.postTask([](WebCore::ScriptExecutionContext& context) {
-            AOT::fulfillDeferredFetches(context.vm());
+            AOT::fulfillDeferredFetches(context.globalObject()->vm());
         });
         return 0;
     }

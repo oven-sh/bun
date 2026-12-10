@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { bunEnv, bunExe, expectRssDeltaBelow, isASAN, isDebug } from "harness";
+import { bunEnv, bunExe, expectRssDeltaBelow, isASAN, isDebug, withoutAsanQuarantine } from "harness";
 import path from "node:path";
 
 // bun_jsc::Strong handles now live in StrongRootBlock cells (rooted by a
@@ -155,7 +155,7 @@ describe.concurrent("AbortSignal.timeout is released when its wrapper is collect
       console.log(JSON.stringify({ deltaMB: (after - before) / (1024 * 1024) }));
       process.exit(0);
     `;
-    const env = { ...bunEnv, WebKitMallocForceEnabled: "1" };
+    const env = withoutAsanQuarantine({ ...bunEnv, WebKitMallocForceEnabled: "1" });
     await using proc = Bun.spawn({ cmd: [bunExe(), "-e", src], env, stderr: "pipe" });
     const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
     expect(stderr).toBe("");

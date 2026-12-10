@@ -6664,6 +6664,11 @@ __attribute__((minsize)) static JSC::EncodedJSValue mockModule(JSC::JSGlobalObje
             RETURN_IF_EXCEPTION(scope, {});
         }
         didEvictPreloadMock = isPreviousMockKeyEmpty && importsOriginal;
+        // A CommonJS package stays under its key, and what imports it is loaded again.
+        if (importsOriginal && !didEvictPreloadMock && !JSC::AOT::isESModule(*loaded.compiledModule) && !JSC::AOT::isDataFile(*loaded.compiledModule)) {
+            JSC::AOT::releaseImporters(globalObject, *loaded.compiledModule);
+            RETURN_IF_EXCEPTION(scope, {});
+        }
         if (didEvictPreloadMock)
             previous->firstLoadTestFile = 0;
     }

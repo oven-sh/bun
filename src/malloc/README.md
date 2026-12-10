@@ -62,11 +62,11 @@ zeros. The records of heaps and threads are only kept for reuse.
 
 ## Running out of address space
 
-An allocation that fails is tried once more after a forced collection.
+An allocation that fails is tried once more after a collection.
 
 4 MiB of the first arena are kept for slabs, and used when nothing else is left. JavaScript can catch the failure of a large
-buffer, and the garbage collector then needs small blocks that it cannot do without. Another 4 MiB are kept for records,
-which are never put in an arena.
+buffer, and the garbage collector then needs small blocks that it cannot do without. They stay committed, so that a
+commit limit cannot refuse them. Another 4 MiB are kept for records, which are never put in an arena.
 
 ## Locks
 

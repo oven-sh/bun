@@ -247,6 +247,8 @@ static FIRST: Link<Arena> = Link::none();
 static LAST_RESORT: Link<Arena> = Link::none();
 pub(crate) static GROW_LOCK: Lock = Lock::new();
 pub(crate) static PURGE_LOCK: Lock = Lock::new();
+/// See `mi_let_exclusive_arenas_fail`.
+pub(crate) static EXCLUSIVE_ONES_MAY_FAIL: AtomicBool = AtomicBool::new(false);
 
 pub(crate) fn all() -> impl Iterator<Item = &'static Arena> {
     core::iter::successors(FIRST.get(), |arena| arena.next.get())
@@ -394,11 +396,17 @@ impl Arena {
             return None;
         };
         if set_aside != 0 {
+            let start = start + size - set_aside;
+            // SAFETY: the range is the end of the mapping that was just made.
+            let is_committed = is_committed || unsafe { os::commit(start, set_aside, false) };
             let traits = Traits {
+                is_committed,
+                // There a purge would decommit it.
+                is_pinned: traits.is_pinned || (cfg!(windows) && is_committed),
                 is_exclusive: true,
                 ..traits
             };
-            LAST_RESORT.set(Arena::add(start + size - set_aside, set_aside, traits));
+            LAST_RESORT.set(Arena::add(start, set_aside, traits));
         }
         if Opt::AllowThp.is_on() {
             os::prefer_huge_pages(start, size);
@@ -411,6 +419,10 @@ impl Arena {
     #[inline]
     fn index_of(&self, address: usize) -> usize {
         address.wrapping_sub(self.start) / SLICE
+    }
+
+    pub(crate) fn may_fail(&self) -> bool {
+        self.is_exclusive && EXCLUSIVE_ONES_MAY_FAIL.get()
     }
 
     pub(crate) fn is_in_use(&self, address: usize) -> bool {
@@ -551,8 +563,9 @@ impl Arena {
         let ahead = self.free_from(index + count, COMMIT_AHEAD);
         let ahead = ahead * usize::from(self.try_take(index + count, ahead));
         stats::COMMIT_CALLS.fetch_add(1, Relaxed);
+        let (start, size) = (self.start + index * SLICE, (count + ahead) * SLICE);
         // SAFETY: the slices are in the arena.
-        let is_done = unsafe { os::commit(self.start + index * SLICE, (count + ahead) * SLICE) };
+        let is_done = unsafe { os::commit(start, size, !self.may_fail()) };
         for part in parts(index, count + ahead).filter(|_| is_done) {
             let group = &self.groups[part.group];
             (group.commit_changed).fetch_xor(self.uncommitted(part), Relaxed);
@@ -701,6 +714,11 @@ impl Arena {
             }
         }
     }
+}
+
+pub(crate) fn purgeable_bytes() -> usize {
+    let groups = all().filter(|it| !it.is_pinned).flat_map(|it| it.groups);
+    groups.map(|it| bits::count(it.purgeable()) * SLICE).sum()
 }
 
 /// Gives the system the slices that were already free at the last call, or all free ones.
@@ -980,6 +998,17 @@ mod tests {
         };
         assert_eq!(misses.find(8, Want::Any, overtaken_by_a_release), None);
         assert_eq!(misses.find(9, Want::Any, || Some(1)), Some(1));
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn the_last_resort_stays_committed() {
+        assert!(!crate::mi_malloc(8).is_null());
+        // SAFETY: the slice is not used.
+        unsafe { release(claim_as_last_resort().unwrap().span, Contents::WRITTEN) };
+        purge(true);
+        let arena = LAST_RESORT.get().unwrap();
+        assert!(parts(0, arena.slices).all(|part| arena.uncommitted(part) == 0));
     }
 
     #[test]

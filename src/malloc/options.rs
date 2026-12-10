@@ -54,7 +54,7 @@ options! {
     ArenaReserve = 23, "arena_reserve", KiB, if cfg!(miri) { 8 << 10 } else { 1 << 20 };
     ArenaPurgeMult = 24, "arena_purge_mult", Number, 1;
     DisallowArenaAlloc = 26, "disallow_arena_alloc", Number, 0;
-    RetryOnOom = 27, "retry_on_oom", Number, 800;
+    RetryOnOom = 27, "retry_on_oom", Number, 1600;
     GuardedMin = 29, "guarded_min", Bytes, 0;
     GuardedMax = 30, "guarded_max", Bytes, 1 << 30;
     GuardedSampleRate = 32, "guarded_sample_rate", Bytes, 0;

@@ -243,7 +243,7 @@ unsafe fn set_access(start: usize, size: usize, protection: c_int) -> bool {
     cfg!(miri) || unsafe { libc::mprotect(at(start), size, protection) } == 0
 }
 
-pub(crate) unsafe fn commit(start: usize, size: usize) -> bool {
+pub(crate) unsafe fn commit(start: usize, size: usize, _may_wait: bool) -> bool {
     // SAFETY: the range is the caller's.
     unsafe { set_access(start, size, libc::PROT_READ | libc::PROT_WRITE) }
 }

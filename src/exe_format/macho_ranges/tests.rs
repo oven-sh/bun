@@ -3,8 +3,8 @@ use bun_core::slice_to_nul;
 use super::*;
 use crate::cut_model::RemovableBytes;
 use crate::image::{ImageEditor, KnownSection, SectionLocation};
-use crate::macho::MachoFile;
-use crate::macho_types::dyld_chained_fixups_header;
+use crate::macho::{MachoError, MachoFile};
+use crate::macho_types::{dyld_chained_fixups_header, load_command};
 
 mod toy;
 
@@ -270,11 +270,76 @@ fn assert_ad_hoc_signature(signed: &[u8]) {
 }
 
 fn write_payload(template: &[u8], payload: &[u8], has_code: bool) -> Vec<u8> {
+    write_program(
+        template,
+        payload,
+        has_code.then_some(0..payload.len() as u64),
+    )
+}
+
+fn write_program(template: &[u8], payload: &[u8], code: Option<Range<u64>>) -> Vec<u8> {
     let mut written = Vec::new();
     let mut file = MachoFile::init(template, payload.len()).unwrap();
-    file.write_section(payload, has_code).unwrap();
+    file.write_section(payload, code).unwrap();
     file.build_and_sign(&mut written).unwrap();
     written
+}
+
+fn read_payload_segments(bytes: &[u8]) -> Vec<Segment> {
+    let segments = parse(bytes).unwrap().segments;
+    let is_payload = |segment: &Segment| segment.command.seg_name().starts_with(b"__BUN");
+    segments.into_iter().filter(is_payload).collect()
+}
+
+/// The payload as it is at run time, behind its length, and the pages of it that are executable.
+fn read_payload(bytes: &[u8]) -> (Vec<u8>, Vec<Range<u64>>) {
+    let segments = read_payload_segments(bytes);
+    let start = segments[0].command.vmaddr;
+    let mut contents = Vec::new();
+    let mut executable = Vec::new();
+    for Segment {
+        command, sections, ..
+    } in &segments
+    {
+        assert_eq!(command.vmaddr - start, contents.len() as u64);
+        assert_eq!(command.filesize, command.vmsize);
+        assert_eq!({ command.initprot }, command.maxprot);
+        let [section] = &sections[..] else {
+            panic!("a part of a payload is one section");
+        };
+        assert_eq!(section.addr, command.vmaddr);
+        assert_eq!(u64::from(section.offset), command.fileoff);
+        let range = command.fileoff as usize..(command.fileoff + command.filesize) as usize;
+        contents.extend_from_slice(&bytes[range]);
+        if command.initprot & PROT::EXECUTE != 0 {
+            assert_eq!(command.initprot & PROT::WRITE, 0);
+            executable.push(command.vmaddr - start..command.vmaddr - start + command.vmsize);
+        }
+    }
+    let length = u64::from_le_bytes(*contents.first_chunk().unwrap()) as usize;
+    (contents[8..8 + length].to_vec(), executable)
+}
+
+/// An x86-64 executable needs no signature, so it keeps that of its template.
+fn assert_signed_where_needed(written: &[u8], template: &[u8]) {
+    match architecture(template).unwrap() {
+        Architecture::X86_64 => assert!(
+            find_blob(written, LC::CODE_SIGNATURE) == find_blob(template, LC::CODE_SIGNATURE)
+        ),
+        Architecture::Aarch64 => assert_ad_hoc_signature(written),
+    }
+}
+
+fn create_program(page_count: usize) -> Vec<u8> {
+    let mut program: Vec<u8> = (0..page_count * PAGE as usize)
+        .map(|index| (index / 64) as u8)
+        .collect();
+    program.truncate(program.len() - 100);
+    program
+}
+
+fn pages_of_payload(start: u64, end: u64) -> Range<u64> {
+    start * PAGE - 8..end * PAGE - 8
 }
 
 fn assert_removal_can_be_planned(bytes: &[u8]) {
@@ -294,7 +359,7 @@ fn assert_no_cuts(bytes: &[u8], reason: NoCutReason) {
 fn assert_payload_writer_accepts(trimmed: &[u8]) {
     let mut signed = Vec::new();
     let mut file = MachoFile::init(trimmed, 0).unwrap();
-    file.write_section(&PAYLOAD, false).unwrap();
+    file.write_section(&PAYLOAD, None).unwrap();
     file.build_and_sign(&mut signed).unwrap();
     assert_removal_can_be_planned(&signed);
 }
@@ -707,6 +772,169 @@ fn cut_files_are_signed_on_both_architectures() {
 }
 
 #[test]
+fn only_the_pages_that_hold_code_are_executable() {
+    let program = create_program(7);
+    for architecture in [Architecture::X86_64, Architecture::Aarch64] {
+        let template = toy_macho(architecture);
+        let written = write_program(&template, &program, Some(pages_of_payload(2, 5)));
+        assert!(read_payload(&written) == (program.clone(), vec![2 * PAGE..5 * PAGE]));
+        assert_signed_where_needed(&written, &template);
+        assert_removal_can_be_planned(&written);
+
+        let names = read_segment_names(&written);
+        let expected: [&[u8]; 4] = [b"__BUN", b"__BUN_CODE", b"__BUN_DATA", b"__LINKEDIT"];
+        assert_eq!(names[names.len() - 4..], expected);
+        let sections = read_sections(&written);
+        let names: Vec<&[u8]> = sections.iter().map(section_64::sect_name).collect();
+        let expected: [&[u8]; 3] = [b"__bun_data", b"__bun_code", b"__bun_data"];
+        assert_eq!(names[names.len() - 3..], expected);
+
+        let without_code = write_program(&template, &program, None);
+        assert!(read_payload(&without_code) == (program.clone(), Vec::new()));
+        assert_eq!(read_payload_segments(&without_code).len(), 1);
+    }
+}
+
+#[test]
+fn pages_that_hold_code_and_data_are_executable() {
+    let program = create_program(6);
+    let write = |code: Range<u64>| {
+        let (payload, executable) = read_payload(&write_program(&toy(), &program, Some(code)));
+        assert!(payload == program);
+        executable
+    };
+    assert_eq!(write(PAGE + 100..3 * PAGE + 100), [PAGE..4 * PAGE]);
+    let end = program.len() as u64;
+    assert_eq!(
+        write(pages_of_payload(4, 5).start..end),
+        [4 * PAGE..6 * PAGE]
+    );
+    assert_eq!(write(100..200), [0..6 * PAGE]);
+}
+
+#[test]
+fn file_without_room_for_segments_has_one_executable_segment() {
+    let program = create_program(6);
+    for (header_pad, segment_count) in [(2 * BYTES_PER_CUT - 1, 1), (2 * BYTES_PER_CUT, 3)] {
+        let template = create_toy(ToyOptions {
+            header_pad,
+            ..LINKED_TOY
+        });
+        let written = write_program(&template, &program, Some(pages_of_payload(2, 3)));
+        assert!(read_payload(&written).0 == program);
+        assert_eq!(read_payload_segments(&written).len(), segment_count);
+        assert_ad_hoc_signature(&written);
+    }
+}
+
+#[test]
+fn file_that_is_not_signed_is_split() {
+    let program = create_program(6);
+    for has_signature in [false, true] {
+        let template = create_toy(ToyOptions {
+            architecture: Architecture::X86_64,
+            has_signature,
+            ..LINKED_TOY
+        });
+        let with_bytes_behind = [&template[..], &[9; 100]].concat();
+        for template in [&template, &with_bytes_behind] {
+            let written = write_program(template, &program, Some(pages_of_payload(2, 3)));
+            assert!(read_payload(&written) == (program.clone(), vec![2 * PAGE..3 * PAGE]));
+            assert_removal_can_be_planned(&written);
+            let signature = find_blob(template, LC::CODE_SIGNATURE);
+            assert!(find_blob(&written, LC::CODE_SIGNATURE) == signature);
+            let again = write_program(&written, &program, Some(pages_of_payload(1, 4)));
+            assert!(read_payload(&again) == (program.clone(), vec![PAGE..4 * PAGE]));
+            assert!(find_blob(&again, LC::CODE_SIGNATURE) == signature);
+        }
+    }
+}
+
+#[test]
+fn file_that_cannot_be_split_is_refused() {
+    let program = create_program(6);
+    let mut template = toy();
+    edit_section(&mut template, TEXT_INDEX, TEXT_SECTION_INDEX, |section| {
+        section.nreloc = 1;
+    });
+    let mut file = MachoFile::init(&template, program.len()).unwrap();
+    assert_eq!(
+        file.write_section(&program, Some(pages_of_payload(2, 3))),
+        Err(MachoError::Image(ImageError::MalformedHeaders))
+    );
+    let mut file = MachoFile::init(&template, program.len()).unwrap();
+    assert_eq!(file.write_section(&program, None), Ok(()));
+}
+
+#[test]
+fn cuts_leave_room_for_the_segments_of_code() {
+    let mut template = toy();
+    let mut editor = ImageEditor::open(&mut template).unwrap();
+    let max_cuts = editor.cut_model().max_cuts();
+    editor.keep_room_for_code();
+    assert_eq!(editor.cut_model().max_cuts(), max_cuts - 2);
+}
+
+#[test]
+fn executable_with_code_is_a_template() {
+    let (large, small) = (create_program(9), create_program(4));
+    for architecture in [Architecture::X86_64, Architecture::Aarch64] {
+        let template = toy_macho(architecture);
+        let first = write_program(&template, &large, Some(pages_of_payload(3, 8)));
+        let again = write_program(&first, &small, Some(pages_of_payload(1, 2)));
+        assert!(read_payload(&again) == (small.clone(), vec![PAGE..2 * PAGE]));
+        assert_signed_where_needed(&again, &template);
+        let third = write_program(&again, &large, Some(pages_of_payload(3, 8)));
+        assert!(read_payload(&third) == read_payload(&first));
+        assert_eq!(read_segment_names(&third), read_segment_names(&first));
+        assert_signed_where_needed(&third, &template);
+
+        assert_eq!(
+            read_segment_names(&third).len(),
+            read_segment_names(&template).len() + 2
+        );
+
+        let without_code = write_program(&first, &small, None);
+        assert!(read_payload(&without_code) == (small.clone(), Vec::new()));
+        assert_eq!(
+            read_segment_names(&without_code),
+            read_segment_names(&template)
+        );
+        assert_eq!(
+            read_sections(&without_code).len(),
+            read_sections(&template).len()
+        );
+        assert_signed_where_needed(&without_code, &template);
+    }
+}
+
+#[test]
+fn symbols_of_code_are_in_its_section() {
+    let program = create_program(6);
+    let template = toy();
+    let ordinal = read_sections(&template).len() as u8;
+    let address = read_payload_segments(&template)[0].command.vmaddr + 2 * PAGE;
+    let mut with_symbol = template.clone();
+    let table: symtab_command = read_command_of(&with_symbol, LC::SYMTAB).unwrap();
+    edit_struct(
+        &mut with_symbol,
+        table.symoff as usize,
+        |symbol: &mut nlist_64| {
+            symbol.n_sect = ordinal;
+            symbol.n_value = address;
+        },
+    );
+    let written = write_program(&with_symbol, &program, Some(pages_of_payload(2, 3)));
+    let symbols = read_symbols(&written);
+    assert_eq!(symbols[0].n_sect, ordinal + 1);
+    let others = read_symbols(&template);
+    let ordinals = |symbols: &[nlist_64]| -> Vec<u8> {
+        symbols[1..].iter().map(|symbol| symbol.n_sect).collect()
+    };
+    assert_eq!(ordinals(&symbols), ordinals(&others));
+}
+
+#[test]
 fn cut_file_signature_covers_large_payload() {
     for architecture in [Architecture::X86_64, Architecture::Aarch64] {
         let mut template = toy_macho(architecture);
@@ -759,7 +987,7 @@ mod files {
         let mut signed = Vec::new();
         remove_ranges(&mut template, cuts).unwrap();
         let mut file = MachoFile::init(&template, PAYLOAD.len()).unwrap();
-        file.write_section(&PAYLOAD, false).unwrap();
+        file.write_section(&PAYLOAD, None).unwrap();
         file.build_and_sign(&mut signed).unwrap();
         signed
     }
@@ -777,7 +1005,7 @@ mod files {
         let mut bytes = FileBytes::Mapping(mapped);
         remove_ranges(&mut bytes, cuts).unwrap();
         let mut file = MachoFile::over(bytes).unwrap();
-        file.write_section(&PAYLOAD, false).unwrap();
+        file.write_section(&PAYLOAD, None).unwrap();
         let flags = bun_sys::O::RDWR | bun_sys::O::CLOEXEC;
         let output_file = bun_sys::File::open(&output.0, flags, 0).unwrap();
         let written = file
@@ -832,5 +1060,5 @@ fn payload_writer_rejects_unknown_command() {
     assert_payload_writer_accepts(&template);
     retype_uuid_command(&mut template, UNKNOWN_COMMAND);
     let mut file = MachoFile::init(&template, PAYLOAD.len()).unwrap();
-    assert!(file.write_section(&PAYLOAD, false).is_err());
+    assert!(file.write_section(&PAYLOAD, None).is_err());
 }

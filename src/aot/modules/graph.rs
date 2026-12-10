@@ -124,8 +124,16 @@ pub(super) struct FileRow {
     pub named_by_stars: Vec<FileId>,
     pub names_from_stars: Vec<Atom>,
     pub names_of_unlisted_stars: Vec<(Atom, FileId)>,
+    pub names_of_dynamic_stars: OnceLock<Vec<(Atom, FileId)>>,
+    pub requests_by_target: OnceLock<Vec<(FileId, u32)>>,
     pub name_stars: Vec<(Atom, FileId)>,
     pub reaches_mock: bool,
+}
+
+fn find_all(entries: &[(Atom, FileId)], name: Atom) -> &[(Atom, FileId)] {
+    let start = entries.partition_point(|it| it.0.0 < name.0);
+    let end = entries.partition_point(|it| it.0.0 <= name.0);
+    &entries[start..end]
 }
 
 pub(super) fn find<K: Copy + Ord, V: Copy>(entries: &[(K, V)], key: K) -> Option<V> {
@@ -242,6 +250,27 @@ impl ModuleGraph {
 
     pub fn requests(&self, file: FileId) -> &[ModuleRequest] {
         &self.row(file).requests
+    }
+
+    /// The places in `requests` of those whose target is the file `target` or its facade.
+    pub fn request_places(&self, importer: FileId, target: FileId) -> impl Iterator<Item = u32> {
+        let row = self.row(importer);
+        let by_target = row.requests_by_target.get_or_init(|| {
+            let requests = (0..).zip(&row.requests);
+            let mut by_target: Vec<(FileId, u32)> = requests
+                .filter_map(|(index, request)| match request.target {
+                    ModuleRef::File(target) | ModuleRef::Facade(target) => Some((target, index)),
+                    _ => None,
+                })
+                .collect();
+            by_target.shared_sort_unstable_by_key(|&entry| entry);
+            by_target
+        });
+        let start = by_target.partition_point(|entry| entry.0 < target);
+        let found = by_target[start..]
+            .iter()
+            .take_while(move |entry| entry.0 == target);
+        found.map(|entry| entry.1)
     }
 
     /// The loader binds some statements of test files at run time: those are no requests.
@@ -766,10 +795,29 @@ impl ModuleGraph {
     }
 
     pub fn unlisted_stars_that_bring(&self, file: FileId, name: Atom) -> &[(Atom, FileId)] {
-        let names = &self.row(file).names_of_unlisted_stars;
-        let start = names.partition_point(|it| it.0.0 < name.0);
-        let end = names.partition_point(|it| it.0.0 <= name.0);
-        &names[start..end]
+        find_all(&self.row(file).names_of_unlisted_stars, name)
+    }
+
+    /// The files that a run searches for `name` because `file` has `export *` of them, and that list it. Which names such a
+    /// file has is only known at run time.
+    pub fn dynamic_stars_that_list(&self, file: FileId, name: Atom) -> &[(Atom, FileId)] {
+        let row = self.row(file);
+        let names = (row.names_of_dynamic_stars).get_or_init(|| {
+            let mut names = Vec::new();
+            for request in &row.requests {
+                if let ModuleRef::File(star) = request.target
+                    && request.is_dynamic_star_export
+                    && self.has_dynamic_names(star)
+                    && self.row(star).interop.has_export_table()
+                {
+                    let exports = self.row(star).exports.iter();
+                    names.extend(exports.map(|export| (export.name, star)));
+                }
+            }
+            names.shared_sort_unstable_by_key(|&(name, star): &(Atom, FileId)| (name.0, star));
+            names
+        });
+        find_all(names, name)
     }
 
     pub fn names_from_stars(&self, file: FileId) -> &[Atom] {

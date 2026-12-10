@@ -259,6 +259,7 @@ pub extern "C" fn mi_heap_new_in_arena(arena: Option<&'static Arena>) -> Option<
 }
 
 /// Only a build with domains exports these, so that what sorts its allocations links with no other.
+#[cfg_attr(mordant, allow(unused_pub))] // Only that build calls them.
 mod domains {
     use super::*;
     use crate::domain;

@@ -33,6 +33,9 @@ JSC_DECLARE_HOST_FUNCTION(jsFunctionRequireNativeModule);
 JSC_DECLARE_HOST_FUNCTION(functionJSCommonJSModule_compile);
 JSC_DECLARE_HOST_FUNCTION(jsFunctionRequireTestModule);
 
+// Returns the namespace object. In ZigGlobalObject.cpp.
+JSC::EncodedJSValue loadESModuleSync(Zig::GlobalObject*, JSC::JSValue key, JSC::JSValue requirer);
+
 void populateESMExports(
     JSC::JSGlobalObject* globalObject,
     JSC::JSValue result,

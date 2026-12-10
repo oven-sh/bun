@@ -15,9 +15,11 @@ use bun_options_types::schema::api::{DotEnvBehavior, TransformOptions};
 use bun_threading::Guarded;
 
 use super::Blocking;
+use super::loader::SharedLoaderSettings;
 use super::settings::SharedSettings;
 use crate::cpp_task::CppTask;
 use crate::virtual_machine::{ExitHandler, InitOptions, VirtualMachine, isBunTest};
+use crate::webcore::DomContext;
 use crate::{JSGlobalObject, JSPromise, JSValue, JsResult, VM, VmHandle};
 
 unsafe extern "C" {
@@ -46,6 +48,7 @@ pub struct Group {
     root_runs_no_compiled_program: bool,
     seed: Guarded<Seed>,
     pub(crate) settings: SharedSettings,
+    pub(super) loader: SharedLoaderSettings,
     /// The thread whose turn it is to run the `exit` listeners and to choose the exit code.
     exiting: AtomicPtr<VirtualMachine>,
     is_exit_requested: AtomicBool,
@@ -79,6 +82,7 @@ impl Group {
                 env_loader: bun_core::handle_oom(root.env_loader().clone_for_worker()),
             }),
             settings: SharedSettings::of(root),
+            loader: SharedLoaderSettings::of(root),
             exiting: AtomicPtr::default(),
             is_exit_requested: AtomicBool::new(false),
             is_root_exiting: AtomicBool::new(false),
@@ -301,6 +305,7 @@ unsafe extern "C" fn Bun__JSThreads__runNativeThread(group: *const c_void, body:
         cli_args: Some(Arc::clone(&seed.cli_args)),
         env_loader: Some(NonNull::from(&mut env_loader)),
         graph: crate::virtual_machine::standalone_module_graph(),
+        context_id: Some(DomContext::generate_identifier().cast_signed()),
         js_thread_of: Some(Arc::clone(group)),
         ..Default::default()
     };
@@ -353,10 +358,14 @@ fn configure(vm: &VirtualMachine) {
                 transpiler, graph,
             );
         }
-        // The root got through the same options.
-        let _ = transpiler.configure_defines();
     });
     vm.load_extra_env();
+}
+
+// HOST_EXPORT(Bun__JSThreads__contextIdentifier, c)
+pub fn context_identifier(vm: &VirtualMachine) -> u32 {
+    vm.initial_script_execution_context_identifier
+        .cast_unsigned()
 }
 
 // HOST_EXPORT(Bun__JSThreads__attachGlobal, c)
@@ -504,6 +513,18 @@ pub fn post(to: &VmHandle, global: &JSGlobalObject, value: JSValue, function: Po
     }
     let task = Bun__JSThreads__createTask(global, value, run, function as *const ());
     drop(to.post::<CppTask>(task));
+}
+
+/// Wakes the event loop of `vm`, unless it is the caller's.
+///
+/// # Safety
+/// `vm` is alive. Any thread.
+#[cold]
+pub unsafe fn wake_if_elsewhere(vm: NonNull<VirtualMachine>) {
+    if VirtualMachine::get_or_null().map(NonNull::from) != Some(vm) {
+        // SAFETY: fn contract. The handle is for other threads.
+        unsafe { vm.as_ref() }.handle_ref().wake();
+    }
 }
 
 /// The native thread that allocated `cell`.

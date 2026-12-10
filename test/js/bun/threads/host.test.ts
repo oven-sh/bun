@@ -145,6 +145,41 @@ describe("the event loop of a thread", () => {
   );
 
   prints(
+    "frees what it has allocated while it sleeps",
+    `${gate}
+     const { existsSync } = require("node:fs");
+     const opened = gate();
+     let databases, alive;
+     new Thread(() => {
+       databases = Array.from({ length: 20 }, (_, i) => new (require("bun:sqlite").Database)(i + ".db"));
+       for (const database of databases) database.run("PRAGMA journal_mode = WAL; PRAGMA synchronous = OFF; CREATE TABLE t (x)");
+       alive = setInterval(() => {}, 1e6);
+       setImmediate(opened.open);
+     });
+     opened.wait();
+     console.log(existsSync("10.db-wal"));
+     databases = null;
+     while (existsSync("10.db-wal")) { Bun.gc(true); await Bun.sleep(20); }
+     clearInterval(alive);`,
+    ["true"],
+  );
+
+  prints(
+    "drops the timeout of a wait that has been notified",
+    `console.log(await new Thread(async () => {
+       const array = new Int32Array(new SharedArrayBuffer(4)), results = new Set();
+       for (let i = 0; i < 200; i++) {
+         const { value } = Atomics.waitAsync(array, 0, 0, 1 + (i % 5));
+         Atomics.notify(array, 0);
+         results.add(await value);
+       }
+       await Bun.sleep(10);
+       return [...results].join();
+     }).asyncJoin());`,
+    ["ok"],
+  );
+
+  prints(
     "finishes work that comes back after the thread has ended",
     `const { promise, resolve } = Promise.withResolvers();
      const [text] = new Thread(() => {

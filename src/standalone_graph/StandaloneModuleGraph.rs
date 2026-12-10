@@ -3264,9 +3264,16 @@ pub fn to_executable(
             || windows_options.copyright.is_some()
         {
             // The file has been moved to dest_path
-            let unwind_row = bun_sys::File::read_from(Fd::cwd(), output_path.as_bytes())
-                .ok()
-                .and_then(|bytes| PayloadRow::find(&bytes));
+            let unwind_row = match bun_sys::File::read_from(Fd::cwd(), output_path.as_bytes()) {
+                Ok(bytes) => PayloadRow::find(&bytes),
+                Err(err) => {
+                    return Ok(CompileResult::fail_fmt(format_args!(
+                        "failed to read {}: {}",
+                        bstr::BStr::new(output_path.as_bytes()),
+                        bstr::BStr::new(err.name())
+                    )));
+                }
+            };
             if let Err(e) = windows::rescle::set_windows_metadata(
                 &dest_w,
                 windows_options.icon.as_deref(),

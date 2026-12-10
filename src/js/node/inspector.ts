@@ -39,6 +39,7 @@ const closeNodeInspector = $newCppFunction("BunDebugger.cpp", "jsFunction_closeN
 let activeInspectorUrl: string | undefined;
 
 function open(port?: number, host?: string, wait?: boolean) {
+  if (USES_THREADS) require("internal/threads").checkNotSpawned("node:inspector");
   if (activeInspectorUrl !== undefined) {
     throw $ERR_INSPECTOR_ALREADY_ACTIVATED();
   }
@@ -114,6 +115,7 @@ function open(port?: number, host?: string, wait?: boolean) {
 }
 
 function close() {
+  if (USES_THREADS) require("internal/threads").checkNotSpawned("node:inspector");
   if (activeInspectorUrl === undefined) {
     return;
   }
@@ -129,6 +131,7 @@ function url() {
 }
 
 function waitForDebugger() {
+  if (USES_THREADS) require("internal/threads").checkNotSpawned("node:inspector");
   if (activeInspectorUrl === undefined) {
     throw $ERR_INSPECTOR_NOT_ACTIVE();
   }
@@ -476,6 +479,7 @@ class Session extends EventEmitter {
   }
 
   disconnect() {
+    if (USES_THREADS) require("internal/threads").checkNotSpawned("node:inspector");
     if (!this.#connected) return;
     if (isCPUProfilerRunning()) stopCPUProfiler();
     if (this.#preciseCoverageEnabled) {
@@ -501,6 +505,7 @@ class Session extends EventEmitter {
     params?: Record<string, unknown> | ((err: Error | null, result?: any) => void),
     callback?: (err: Error | null, result?: any) => void,
   ) {
+    if (USES_THREADS) require("internal/threads").checkNotSpawned("node:inspector");
     validateString(method, "method");
     // Handle overloaded signature: post(method, callback)
     if (callback === undefined && typeof params === "function") {

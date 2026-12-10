@@ -17,31 +17,33 @@ extern "C" void Bun__VmHandle__postTask(const BunVmHandleRef*, WebCore::EventLoo
 
 namespace Bun {
 
-static bool throwConcurrentAccess(JSC::JSGlobalObject* globalObject, ASCIILiteral what, ASCIILiteral where)
-{
-    // A top scope, because the callers test the result and not the exception.
-    auto outerScope = DECLARE_TOP_EXCEPTION_SCOPE(globalObject->vm());
-    {
-        auto scope = DECLARE_THROW_SCOPE(globalObject->vm());
-        JSC::throwConcurrentAccessError(globalObject, scope, makeString(what, " can only be used "_s, where));
-    }
-    return outerScope.exception();
-}
-
 bool hasSpawnedThreadsSlow()
 {
     JSC::VM* vm = JSC::VMGroup::currentVM();
     return !vm || (vm->group() && vm->group()->hasThreads());
 }
 
-bool throwIfOfOtherThreadSlow(JSC::JSGlobalObject* globalObject, JSC::JSValue value, ASCIILiteral what)
+// Top scopes, because the callers test the result and not the exception.
+bool throwIfOfAnotherThreadSlow(JSC::JSGlobalObject* globalObject, JSC::JSValue value)
 {
-    return value && value.isCell() && !value.isString() && !value.isSymbol() && !value.isHeapBigInt() && isOfOtherThread(globalObject->vm(), value.asCell()) && throwConcurrentAccess(globalObject, what, "by the thread that created it"_s);
+    if (!value || !value.isCell() || value.isString() || value.isSymbol() || value.isHeapBigInt() || !belongsToAnotherThread(value.asCell()))
+        return false;
+    auto scope = DECLARE_TOP_EXCEPTION_SCOPE(globalObject->vm());
+    Bindgen::throwBelongsToAnotherThread(globalObject, value.asCell());
+    return scope.exception();
 }
 
 bool throwIfSpawnedThreadSlow(JSC::JSGlobalObject* globalObject, ASCIILiteral what)
 {
-    return globalObject->vm().isThreadVM() && throwConcurrentAccess(globalObject, what, "on the main thread"_s);
+    JSC::VM& vm = globalObject->vm();
+    if (!vm.isThreadVM())
+        return false;
+    auto scope = DECLARE_TOP_EXCEPTION_SCOPE(vm);
+    {
+        auto throwScope = DECLARE_THROW_SCOPE(vm);
+        JSC::throwConcurrentAccessError(globalObject, throwScope, makeString(what, " can only be used on the main thread"_s));
+    }
+    return scope.exception();
 }
 
 void postToThreadOf(JSC::JSCell* cell, WTF::Function<void()>&& task)
@@ -70,7 +72,7 @@ JSC::EncodedJSValue repeatCallOnThreadOf(JSC::JSCell* cell, JSC::JSGlobalObject*
 JSC::JSCell* standInOnThisThreadSlow(JSC::JSGlobalObject* globalObject, JSC::JSCell* cell)
 {
     JSC::VM& vm = globalObject->vm();
-    if (!isOfOtherThread(vm, cell) || !JSC::canBeHeldWeakly(cell))
+    if (!belongsToAnotherThread(cell) || !JSC::canBeHeldWeakly(cell))
         return cell;
     auto& standIns = BindingsOfThread::of(vm).standIns;
     if (!standIns)

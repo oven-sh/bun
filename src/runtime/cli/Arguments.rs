@@ -578,7 +578,10 @@ pub(crate) const AUTO_REQUIREMENT_ROWS: &[RequirementRow] = {
             Long(b"sql-preconnect"),
             RuntimeRequirement::Feature(Feature::Sql),
         ),
-        (Long(b"useJSThreads"), Nothing),
+        (
+            Long(b"useJSThreads"),
+            RuntimeRequirement::Feature(Feature::Threads),
+        ),
         (Long(b"no-addons"), Nothing),
         (Long(b"no-ffi-cc"), Nothing),
         (Long(b"disallow-code-generation-from-strings"), Nothing),

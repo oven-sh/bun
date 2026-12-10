@@ -130,7 +130,7 @@ fn default_export_is_the_own_default_of_the_module_object() {
 
 #[test]
 fn own_default_that_holds_the_module_object_is_the_module_object() {
-    for module in [RuntimeModule::Undici, RuntimeModule::AbortController] {
+    for module in [RuntimeModule::BunUndici, RuntimeModule::AbortController] {
         let found = default_export_of(module);
         assert_eq!(found, module_object_of(module), "{}", module.name());
     }

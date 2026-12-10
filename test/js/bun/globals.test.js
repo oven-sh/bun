@@ -303,8 +303,9 @@ describe.concurrent("builtin modules read the native classes and objects, not th
       const ofTheirOwn = ["cluster.Worker", "worker_threads.Worker", "perf_hooks.PerformanceObserver", "ws.WebSocket"];
       const exported = [];
       const replaced = [];
-      for (const id of require("node:module").builtinModules) {
-        if (/^bun|^_|^(wasi|repl|inspector|trace_events)/.test(id)) continue;
+      // "bun:undici" stands in for the package "undici" where that is not installed. It is not one of builtinModules.
+      for (const id of [...require("node:module").builtinModules, "bun:undici"]) {
+        if (id !== "bun:undici" && /^bun|^_|^(wasi|repl|inspector|trace_events)/.test(id)) continue;
         const exports = require(id);
         for (const name of names) {
           if (!Object.hasOwn(exports, name) || ofTheirOwn.includes(id + "." + name)) continue;
@@ -323,7 +324,7 @@ describe.concurrent("builtin modules read the native classes and objects, not th
     expect(result.exported).toContain("http.WebSocket");
     expect(result.exported).toContain("perf_hooks.Performance");
     expect(result.exported).toContain("stream/web.TextDecoderStream");
-    expect(result.exported).toContain("undici.WebSocket");
+    expect(result.exported).toContain("bun:undici.WebSocket");
     expect(result.exported).toContain("url.URL");
     expect(result.exported).toContain("util.TextDecoder");
     expect(result.exported).toContain("worker_threads.MessageChannel");

@@ -1614,10 +1614,43 @@ impl<'a> Resolver<'a> {
                 ResultUnion::Failure(e)
             }
             ResultUnion::NotFound => {
+                if let Some(fallback) = this.fallback_builtin(import_path, kind) {
+                    let _ = this.flush_debug_logs(FlushMode::Success);
+                    return ResultUnion::Success(Result {
+                        import_kind: kind,
+                        path_pair: PathPair {
+                            primary: Path::init(fallback.path.as_bytes()),
+                            secondary: None,
+                        },
+                        module_type: options::ModuleType::Cjs,
+                        primary_side_effects_data: SideEffects::NoSideEffectsPureData,
+                        flags: ResultFlags::IS_EXTERNAL | ResultFlags::REWRITE_IMPORT_PATH,
+                        ..Default::default()
+                    });
+                }
                 let _ = this.flush_debug_logs(FlushMode::Fail);
                 ResultUnion::NotFound
             }
         }
+    }
+
+    /// The built-in that stands in for the npm package `name`, for a caller that has just failed to find
+    /// that package on disk. See `HardcodedAlias::fallback`.
+    fn fallback_builtin(&self, name: &[u8], kind: ast::ImportKind) -> Option<HardcodedAlias> {
+        if !matches!(
+            kind,
+            ast::ImportKind::Stmt
+                | ast::ImportKind::Require
+                | ast::ImportKind::Dynamic
+                | ast::ImportKind::RequireResolve
+        ) {
+            return None;
+        }
+        // The VM asks again with this flag cleared, to look in the executable. That answer comes first.
+        if self.resolves_for_code_from_disk {
+            return None;
+        }
+        HardcodedAlias::fallback(name, self.opts.target)
     }
 
     pub fn resolve<'r>(
@@ -3165,6 +3198,14 @@ impl<'a> Resolver<'a> {
                     let resolution: Resolution = 'brk: {
                         if resolved_package_id == Install::INVALID_PACKAGE_ID {
                             if dependency_version.tag() == Dependency::version::Tag::Uninitialized {
+                                // No package.json, no lockfile and no version in the specifier asks for this package. A built-in
+                                // stands in for it, so the registry is not asked for its latest version.
+                                if esm_ref.version.is_empty()
+                                    && HardcodedAlias::fallback(import_path, this.opts.target)
+                                        .is_some()
+                                {
+                                    break 'load_module_from_cache;
+                                }
                                 let sliced_string =
                                     Semver::SlicedString::init(esm.version, esm.version);
                                 string_buf = esm.version;
@@ -4848,7 +4889,7 @@ impl<'a> Resolver<'a> {
                 }
             }
 
-            return this.load_node_modules(
+            let status = this.load_node_modules(
                 &esm_resolution.path,
                 kind,
                 dir_info,
@@ -4856,6 +4897,20 @@ impl<'a> Resolver<'a> {
                 WrittenIn::ImportsField,
                 out,
             );
+            if matches!(status, MatchStatus::NotFound)
+                && let Some(fallback) = this.fallback_builtin(&esm_resolution.path, kind)
+            {
+                *out = MatchResult {
+                    path_pair: PathPair {
+                        primary: Fs::Path::init(fallback.path.as_bytes()),
+                        secondary: None,
+                    },
+                    is_external: true,
+                    ..Default::default()
+                };
+                return MatchStatus::Success;
+            }
+            return status;
         }
 
         this.handle_esm_resolution(

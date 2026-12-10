@@ -952,6 +952,16 @@ impl<'a> LoadHost<'a> {
         loader_by_name(path)
     }
 
+    /// The module of the library that a file imports under `specifier`, or under a name that the file search took for `specifier`.
+    fn runtime_module_imported(&self, specifier: &[u8]) -> Option<HostResolution> {
+        let resolution = self.runtime_resolution(specifier)?;
+        if builtin_uses::is_module_with_source(&resolution) {
+            self.has_file_that_asks_for_what_unseen_code_finds
+                .store(true, Ordering::Relaxed);
+        }
+        Some(resolution)
+    }
+
     fn runtime_resolution(&self, specifier: &[u8]) -> Option<HostResolution> {
         match self.input.runtime_modules.resolve_module(specifier, b"")? {
             RuntimeResolution::Module(id) => Some(HostResolution::Module(id)),
@@ -1263,11 +1273,7 @@ impl CodeHost for LoadHost<'_> {
         if !is_import && let Some(text) = entry_texts.find(|it| it.name == request.specifier) {
             return HostResolution::Path(self.plugins.add_entry_text(text, None));
         }
-        if is_import && let Some(resolution) = self.runtime_resolution(request.specifier) {
-            if builtin_uses::is_module_with_source(&resolution) {
-                self.has_file_that_asks_for_what_unseen_code_finds
-                    .store(true, Ordering::Relaxed);
-            }
+        if is_import && let Some(resolution) = self.runtime_module_imported(request.specifier) {
             return resolution;
         }
         let resolution = match request.form {
@@ -1377,7 +1383,7 @@ impl CodeHost for LoadHost<'_> {
     }
 
     fn resolve_runtime_module(&self, specifier: &[u8]) -> HostResolution {
-        let resolution = self.runtime_resolution(specifier);
+        let resolution = self.runtime_module_imported(specifier);
         resolution.unwrap_or(HostResolution::Unclaimed)
     }
 

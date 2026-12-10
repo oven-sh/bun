@@ -431,6 +431,35 @@ devTest("function that is assigned to should become a live binding", {
   },
 });
 
+// A bare "undici" is the package in node_modules. Where there is none, the built-in module "bun:undici" stands in for it.
+const importsUndici = `
+  import * as statically from "undici";
+  const say = (m: any) => m.marker ?? (typeof m.request === "function" ? "built-in" : "unknown");
+  export default async function (req, meta) {
+    return new Response([say(statically), say(require("undici")), say(await import("undici"))].join(" "));
+  }
+`;
+devTest('a server file imports the built-in module for "undici" where the package is not installed', {
+  framework: minimalFramework,
+  files: {
+    "node_modules/other/package.json": `{ "name": "other", "version": "1.0.0" }`,
+    "routes/index.ts": importsUndici,
+  },
+  async test(dev) {
+    await dev.fetch("/").equals("built-in built-in built-in");
+  },
+});
+devTest('a server file imports the package "undici" where it is installed', {
+  framework: minimalFramework,
+  files: {
+    "node_modules/undici/package.json": `{ "name": "undici", "version": "99.0.0", "main": "index.js" }`,
+    "node_modules/undici/index.js": `module.exports = { marker: "installed" };`,
+    "routes/index.ts": importsUndici,
+  },
+  async test(dev) {
+    await dev.fetch("/").equals("installed installed installed");
+  },
+});
 devTest("browser field is used", {
   files: {
     // Ensure the package.json gets parsed before the HTML is bundled.

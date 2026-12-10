@@ -32,7 +32,7 @@ use crate::modules::{
     ModuleKind, ModuleRef, Shape, Spelling, SyntheticExportRule, compare_code_units,
 };
 use bun_ast::Loader;
-use bun_resolve_builtins::HardcodedModule::BUN_ALIASES;
+use bun_resolve_builtins::HardcodedModule::{BUN_ALIASES, BUN_FALLBACKS};
 use bun_sema::atom::{Atom, Interner, known};
 use bun_sema::import_sites::{ImportSiteKind, ImportSpecifier};
 use bun_sema::program::{FileId, Sym};
@@ -1365,7 +1365,8 @@ impl RecordBuilder<'_, '_, '_> {
             return Vec::new();
         };
         let path = table::specifier_of(module);
-        let aliases = BUN_ALIASES.iter().copied().flatten();
+        // The name of a package that the module stands in for loads it where no such package is found.
+        let aliases = BUN_ALIASES.iter().copied().flatten().chain(BUN_FALLBACKS);
         let names = aliases.filter(|(name, alias)| {
             *name != path
                 && Some(*name) != table::name_without_node_prefix(module)

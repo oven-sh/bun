@@ -2209,6 +2209,30 @@ export const os = { os: 1 }.os;"#;
 }
 
 #[test]
+fn unknown_name_load_keeps_the_module_that_stands_in_for_a_package_written_as_a_value() {
+    for &(name, alias) in bun_resolve_builtins::HardcodedModule::BUN_FALLBACKS {
+        let name = std::str::from_utf8(name).unwrap();
+        let module = crate::builtins::table::module_by_specifier(alias.path.as_bytes()).unwrap();
+        let writes = [
+            format!("console.log(\"{name}\");"),
+            format!("console.log(JSON.parse('[\"{name}\"]'));"),
+        ];
+        for written in writes {
+            let main = format!("{written}\nrequire(process.argv[2]);\n");
+            load(&executable(&[("main.ts", &main)]), |loaded| {
+                let files = files_of(loaded);
+                let names = &contents_of(files, "main.ts").names;
+                assert_eq!(names.written_as_values, [module], "{written}");
+                let held =
+                    find_library_modules_that_unknown_names_may_stand_for(files, &run_serially);
+                assert!(held.contains(&module), "{written}");
+                assert!(holds_library_module(loaded, module), "{written}");
+            });
+        }
+    }
+}
+
+#[test]
 fn unknown_name_load_keeps_library_modules_written_as_keys_of_more_than_one_word() {
     let writes = r#"export const wanted = { "node:zlib": 1, ["node:dgram"]: 2, ["node:" + "vm"]: 3, async_hooks: 4, "os": 5 };
 wanted["node:tty"] = 6;

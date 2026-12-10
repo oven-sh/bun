@@ -4,7 +4,7 @@ use std::borrow::Cow;
 use bun_ast::Target;
 use bun_builtin_sources::{Archive, Manifest, PartSeenByEveryFile, VIRTUAL_ROOT};
 use bun_core::strings;
-use bun_resolve_builtins::HardcodedModule::BUN_ALIASES;
+use bun_resolve_builtins::HardcodedModule::{BUN_ALIASES, BUN_FALLBACKS};
 use bun_resolve_builtins::{Alias, Cfg, Module};
 use bun_sema::program::HostModuleId;
 use bun_sema::resolve::{HostResolution, ancestors, parent_directory};
@@ -239,6 +239,15 @@ impl RuntimeModules {
         })
     }
 
+    /// The module that a text of the program may load. No file search has run for such a text, so the name of a package
+    /// that a built-in stands in for is taken for that built-in.
+    pub(crate) fn resolve_module_that_text_may_load(
+        &self,
+        text: &[u8],
+    ) -> Option<RuntimeResolution> {
+        self.resolve_module(stand_in_or_name(text), b"")
+    }
+
     fn refuses(&self, specifier: &[u8], importer: &[u8]) -> bool {
         !self.answers_modules_of_own_tests
             && !self.files.contains_key(importer)
@@ -253,13 +262,22 @@ impl RuntimeModules {
     }
 
     pub(crate) fn find_modules(&self, prefix: &[u8], suffix: &[u8]) -> Vec<HostModuleId> {
-        let matches = self.public_specifiers.iter().filter(|(_, specifier)| {
+        let fits = |specifier: &[u8]| {
             specifier.len() >= prefix.len() + suffix.len()
                 && specifier.starts_with(prefix)
                 && specifier.ends_with(suffix)
-        });
+        };
+        let matches = (self.public_specifiers.iter()).filter(|(_, specifier)| fits(specifier));
         let mut modules: Vec<HostModuleId> = matches.map(|&(module, _)| module).collect();
         modules.dedup();
+        // The name of a package that a built-in stands in for is no public specifier, and may load the built-in.
+        for (_, alias) in BUN_FALLBACKS.iter().filter(|(name, _)| fits(name)) {
+            let mut specifiers = self.public_specifiers.iter();
+            let stand_in = specifiers.find(|(_, specifier)| *specifier == alias.path.as_bytes());
+            if let Some(&(module, _)) = stand_in.filter(|entry| !modules.contains(&entry.0)) {
+                modules.push(module);
+            }
+        }
         modules
     }
 
@@ -365,6 +383,15 @@ fn is_module_of_own_tests(specifier: &[u8], aliases: Cfg) -> bool {
                 | Module::InternalTestBinding
         )
     )
+}
+
+fn stand_in_or_name(name: &[u8]) -> &[u8] {
+    Alias::fallback(name, Target::Bun).map_or(name, |alias| alias.path.as_bytes())
+}
+
+/// `find_module_named` for a text of the program, as `RuntimeModules::resolve_module_that_text_may_load` is.
+pub(crate) fn find_module_that_text_may_load(text: &[u8]) -> Option<RuntimeModule> {
+    find_module_named(stand_in_or_name(text))
 }
 
 pub(crate) fn find_module_named(specifier: &[u8]) -> Option<RuntimeModule> {

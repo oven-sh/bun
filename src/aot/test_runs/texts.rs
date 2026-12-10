@@ -25,7 +25,7 @@ use crate::builtins::{
     SourceDialect, resolve_file, table,
 };
 use crate::load::host_platform;
-use crate::load::runtime_modules::find_module_named;
+use crate::load::runtime_modules::find_module_that_text_may_load;
 use crate::load::test_runner_names::{FileOfTestRun, import_used_names};
 
 const MAX_FOLDED_STRING_BYTES: usize = 256;
@@ -582,7 +582,7 @@ impl<'t> Look<'t> {
         let module_of = |specifier: ImportSpecifier| match specifier {
             ImportSpecifier::Constant(text) => match atoms.bytes(text) {
                 b"@jest/globals" | b"vitest" => table::test_runner(),
-                text => find_module_named(text),
+                text => find_module_that_text_may_load(text),
             },
             ImportSpecifier::Pattern { .. }
             | ImportSpecifier::OneOf(_)

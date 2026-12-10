@@ -6161,6 +6161,18 @@ pub mod bv2_impl {
                         )
                     {
                         import_record.path = resolve_result.path_pair.primary;
+                        // The resolver has answered with the name of a built-in module (package.json "imports", or the
+                        // built-in that stands in for a package). The record is then the same as one that names it.
+                        if ctx.target.is_bun()
+                            && let Some(builtin) = bun_resolve_builtins::HardcodedModule::Alias::get(
+                                import_record.path.text,
+                                Target::Bun,
+                                Default::default(),
+                            )
+                        {
+                            import_record.tag = builtin.tag;
+                            import_record.source_index = Index::INVALID;
+                        }
                     }
                     import_record.flags.set(
                         bun_ast::ImportRecordFlags::IS_EXTERNAL_WITHOUT_SIDE_EFFECTS,

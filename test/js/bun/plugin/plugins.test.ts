@@ -2451,7 +2451,7 @@ describe.concurrent("onResolve is called for a specifier with no extension and n
         import { sleep } from "bun";
         console.log("loaded");
         require("os"); await import("path");
-        console.log(["fs", "fs/promises", "ws", "undici", "bun", "node:fs", "bun:jsc"].map(name => require.resolve(name)).join());
+        console.log(["fs", "fs/promises", "ws", "bun:undici", "bun", "node:fs", "bun:jsc"].map(name => require.resolve(name)).join());
         await import("node:os"); require("bun:jsc");
         console.log(import.meta.resolve("path"), Bun.resolveSync("zlib", import.meta.dir));
         console.log(require("dep-pkg"));
@@ -2462,13 +2462,66 @@ describe.concurrent("onResolve is called for a specifier with no extension and n
       // slice(1) skips the onResolve call for the entry point.
       stdout: [
         "loaded",
-        "fs,fs/promises,ws,undici,bun,node:fs,bun:jsc",
+        "fs,fs/promises,ws,bun:undici,bun,node:fs,bun:jsc",
         "node:path node:zlib",
         "onResolve dep-pkg",
         "dep-pkg",
       ],
       stderr: "",
       exitCode: 0,
+    });
+  });
+
+  // "undici" is the name of a package. The built-in module "bun:undici" stands in for it only where it is not installed.
+  it.each([
+    [
+      "installed",
+      {
+        "node_modules/undici/package.json": `{ "name": "undici", "main": "main.js" }`,
+        "node_modules/undici/main.js": `module.exports = { marker: "installed" };`,
+      },
+      "installed",
+    ],
+    ["not installed", {}, "built-in"],
+  ])('and for "undici", which is %s', async (_, installed, unchanged) => {
+    const files = {
+      ...packages,
+      ...installed,
+      "redirected.js": `module.exports = { marker: "redirected" };`,
+      "plugin.ts": `
+        Bun.plugin({ name: "undici", setup(build) {
+          build.onResolve({ filter: /^undici$/ }, ({ path }) => {
+            console.log("onResolve", path);
+            if (process.env.REDIRECT) return { path: import.meta.dir + "/redirected.js" };
+          });
+          if (process.env.VIRTUAL) build.module("undici", () => ({ exports: { marker: "virtual" }, loader: "object" }));
+          if (process.env.VIRTUAL_STAND_IN) build.module("bun:undici", () => ({ exports: {}, loader: "object" }));
+        } });
+      `,
+      "entry.mjs": `
+        const say = m => m.marker ?? (typeof m.request === "function" ? "built-in" : "unknown");
+        console.log(say(require("undici")), say(await import("undici")));
+      `,
+    };
+    using dir = tempDir("plugin-onresolve-undici", files);
+    const results: Record<string, unknown> = {};
+    for (const variable of ["NOTHING", "REDIRECT", "VIRTUAL", "VIRTUAL_STAND_IN"]) {
+      await using proc = Bun.spawn({
+        cmd: [bunExe(), "--preload", "./plugin.ts", "entry.mjs"],
+        cwd: String(dir),
+        env: { ...bunEnv, [variable]: "1" },
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+      results[variable] =
+        exitCode === 0 ? stdout.trim().split("\n") : stderr.split("\n").find(line => line.includes("error"));
+    }
+    expect(results).toEqual({
+      NOTHING: ["onResolve undici", "onResolve undici", `${unchanged} ${unchanged}`],
+      REDIRECT: ["onResolve undici", "onResolve undici", "redirected redirected"],
+      VIRTUAL: ["virtual virtual"],
+      VIRTUAL_STAND_IN: expect.stringContaining(`module() cannot be used to override builtin module "bun:undici"`),
     });
   });
 

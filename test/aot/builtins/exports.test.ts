@@ -22,7 +22,6 @@ const named = [
   "bun:ffi",
   "bun:jsc",
   "bun:sqlite",
-  "undici",
   "ws",
 ];
 const modules = [...new Set(named)].filter(name => !leftOut.has(name)).sort();

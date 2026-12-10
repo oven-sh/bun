@@ -1793,8 +1793,9 @@ describe.concurrent("bun test --isolate=modules", () => {
           );
         const before = objects.map(functionsOf);
         const patched = [];
-        for (const id of require("node:module").builtinModules) {
-          if (/^bun|^_|^(wasi|repl|inspector|trace_events)/.test(id)) continue;
+        // "bun:undici" stands in for the package "undici" where that is not installed. It is not one of builtinModules.
+        for (const id of [...require("node:module").builtinModules, "bun:undici"]) {
+          if (id !== "bun:undici" && /^bun|^_|^(wasi|repl|inspector|trace_events)/.test(id)) continue;
           require(id);
           objects.forEach((object, i) => {
             for (const [key, functions] of functionsOf(object)) {

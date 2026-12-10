@@ -83,7 +83,8 @@ test("an encoded table is empty for a module without lazy functions", () => {
 
 test("internal modules load the same with and without the source provider cache", async () => {
   const script = `
-    const names = require("node:module").builtinModules.filter(name => !name.startsWith("bun:") && name !== "wasi" && name !== "test");
+    // "bun:undici" stands in for the package "undici" where that is not installed. It is not one of builtinModules.
+    const names = require("node:module").builtinModules.filter(name => !name.startsWith("bun:") && name !== "wasi" && name !== "test").concat("bun:undici");
     console.log(names.map(name => name + ":" + Object.keys(require(name)).length).join(" "));
     const { Readable } = require("node:stream");
     console.log(Readable.from.toString(), Readable.prototype.read.name, Readable.prototype.read.length);

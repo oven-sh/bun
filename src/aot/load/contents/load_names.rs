@@ -2,7 +2,7 @@ use std::cell::OnceCell;
 use std::sync::OnceLock;
 
 use bun_ast::Target;
-use bun_resolve_builtins::HardcodedModule::BUN_ALIASES;
+use bun_resolve_builtins::HardcodedModule::{BUN_ALIASES, BUN_FALLBACKS};
 use bun_resolve_builtins::{Alias, Cfg};
 use bun_sema::atom::{Atom, Interner, known};
 use bun_sema::bind::{
@@ -136,8 +136,8 @@ pub(crate) enum PathAlone {
 const NAMES_OF_TEST_RUNNERS: [&[u8]; 2] = [b"@jest/globals", b"vitest"];
 
 fn may_library_module_begin_with(start: &[u8]) -> bool {
-    let names = BUN_ALIASES.iter().copied().flatten().map(|entry| entry.0);
-    let mut names = names.chain(NAMES_OF_TEST_RUNNERS);
+    let names = BUN_ALIASES.iter().copied().flatten().chain(BUN_FALLBACKS);
+    let mut names = names.map(|entry| entry.0).chain(NAMES_OF_TEST_RUNNERS);
     names.any(|name| name.starts_with(start))
 }
 
@@ -302,10 +302,11 @@ pub(crate) fn find_library_modules_that_unknown_names_may_stand_for(
 }
 
 pub(crate) fn find_entry_that_require_looks_for(name: &[u8]) -> Option<(&[u8], RuntimeModule)> {
-    let path = Alias::get(name, Target::Bun, Cfg::default())?
-        .path
-        .as_bytes();
-    let key = match path.starts_with(b"node:") {
+    let alias = Alias::get(name, Target::Bun, Cfg::default());
+    let path = alias.or_else(|| Alias::fallback(name, Target::Bun))?.path;
+    let path = path.as_bytes();
+    // The name of a package that a built-in stands in for is the text of the key that `require.resolve()` of it gives.
+    let key = match path.starts_with(b"node:") || alias.is_none() {
         true => name,
         false => path,
     };
@@ -443,7 +444,8 @@ fn load_argument_of(kind: ImportSiteKind) -> Option<LoadArgument> {
 }
 
 fn find_module(input: &ScanInput<'_>, atoms: &Interner<'_>, name: Atom) -> Option<RuntimeModule> {
-    match input.runtime_modules.resolve_module(atoms.bytes(name), b"") {
+    let modules = input.runtime_modules;
+    match modules.resolve_module_that_text_may_load(atoms.bytes(name)) {
         Some(RuntimeResolution::Module(module)) => RuntimeModule::from_registry_id(module.0),
         Some(RuntimeResolution::HostValue) | None => None,
     }
@@ -1315,7 +1317,7 @@ impl ContentsScan<'_, '_> {
             if is_key && is_one_word(name) {
                 continue;
             }
-            let found = self.input.runtime_modules.resolve_module(name, b"");
+            let found = (self.input.runtime_modules).resolve_module_that_text_may_load(name);
             let Some(RuntimeResolution::Module(module)) = found else {
                 continue;
             };

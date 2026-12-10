@@ -37,10 +37,10 @@ const { createRequire } = nodeModule;
 const nodePath = require("node:path");
 const { realpathSync } = require("node:fs");
 
-// Rules ask which modules are built in, to tell them from packages. They mean Node.js, where `undici` and `ws` are packages. The
-// same is in `evaluate-start.js`.
+// Rules ask which modules are built in, to tell them from packages. They mean Node.js, where `ws` is a package. The same is in
+// `evaluate-start.js`.
 {
-  const isOfBun = name => /^bun(?::|$)/.test(name) || name === "undici" || name === "ws";
+  const isOfBun = name => /^bun(?::|$)/.test(name) || name === "ws";
   const { isBuiltin } = nodeModule;
   nodeModule.builtinModules = nodeModule.builtinModules.filter(name => !isOfBun(name));
   nodeModule.isBuiltin = name => !isOfBun(name) && isBuiltin(name);

@@ -108,6 +108,13 @@ fn call_macro(
         }) {
             Ok(r) => r,
             Err(bun_resolver::Error::ModuleNotFound) => {
+                // A macro runs in Bun whatever the build's target is, so the resolver of another target has not answered this.
+                if let Some(stand_in) = ModuleLoader::HardcodedModule::Alias::fallback(
+                    import_record_path_without_macro_prefix,
+                    bun_ast::Target::Bun,
+                ) {
+                    break 'brk stand_in.path.as_bytes();
+                }
                 log.add_resolve_error(
                     Some(source),
                     import_range,

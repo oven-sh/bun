@@ -2,6 +2,7 @@
 
 #include "root.h"
 #include <JavaScriptCore/JSCell.h>
+#include <JavaScriptCore/NativeFunction.h>
 
 // "Threads" in docs/project/bindgen.mdx.
 namespace Bun::Bindgen {
@@ -51,8 +52,8 @@ ALWAYS_INLINE bool useClaimable(T*& object, bool claims)
 
 JSC::EncodedJSValue throwBelongsToAnotherThread(JSC::JSGlobalObject*, const JSC::JSCell*);
 
-// The thread of the cell makes the call. This thread stays alive for the promise, and settles it.
-JSC::EncodedJSValue forwardToOwningThread(JSC::JSGlobalObject*, JSC::JSCell*, JSC::CallFrame*);
+// The thread of the cell calls the method on it. This thread stays alive for the promise, and settles it.
+JSC::EncodedJSValue forwardToOwningThread(JSC::JSGlobalObject*, JSC::JSCell*, JSC::NativeFunction method);
 
 // Null if it is no instance. If it is another thread's, this also throws.
 template<typename JSClass>

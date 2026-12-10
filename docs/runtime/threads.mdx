@@ -126,6 +126,26 @@ A callback passed to `.then()`, or the code after an `await`, runs on the thread
 
 The promises from `asyncJoin()`, `asyncHold()`, `asyncWait()` and `Atomics.waitAsync()` always settle on the thread that asked for them.
 
+## Requests, blobs and signals
+
+Any thread can use a `Blob`, `File`, `Bun.file()`, `TextDecoder`, `URLPattern`, `Bun.Glob`, `Bun.CryptoHasher`, `Bun.Archive` or `Bun.S3Client`, and can read an `Event`. An `EventTarget`, `WebSocket`, `MessagePort`, `Worker`, `HTMLRewriter` or `Bun.Transpiler` is kept to the thread that created it. Each thread has its own `performance` marks and measures.
+
+A thread can read a server's `Request` and return the `Response`:
+
+```ts
+Bun.serve({
+  fetch: request =>
+    new Thread(async () => {
+      const text = await request.text();
+      return new Response(render(request.url, text));
+    }).asyncJoin(),
+});
+```
+
+A body that comes from the network or from a stream is read by the event loop of the thread that has it. That thread must wait with `asyncJoin()`: `join()` would never return. Other threads can call `text()`, `json()`, `bytes()`, `arrayBuffer()`, `blob()` and `formData()` on such a body, but can't stream, clone or send it. Any other body is shared until one thread reads `.body` or passes the object to an API such as `fetch()`.
+
+Any thread can call `controller.abort()`, and all threads see `signal.aborted` at once. A listener runs on the thread that added it, and only that thread can remove it. `AbortSignal.timeout()` and `AbortSignal.any()` depend on the event loop of the thread that called them.
+
 ## Node.js APIs
 
 Every thread can use the `node:` modules, and they all get the same module object. What a module creates is one of three kinds.

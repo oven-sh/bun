@@ -1076,6 +1076,7 @@ static HashMap<int, Vector<String, 2>>* signalNumberToNamesMap = nullptr;
 static HashMap<String, int>* signalNameToNumberMap = nullptr;
 
 static HashSet<int>* signalsWithListeners = nullptr;
+static constinit JSC::SharedStateLock signalsWithListenersLock;
 
 static const NeverDestroyed<String>* getSignalNames()
 {
@@ -1638,6 +1639,66 @@ static int listenerCountForSignal(EventEmitter& eventEmitter, const Identifier& 
     return listenerCount;
 }
 
+static bool hasListenerForSignal(int signalNumber)
+{
+    JSC::SharedStateLocker locker { signalsWithListenersLock };
+    return signalsWithListeners && signalsWithListeners->contains(signalNumber);
+}
+
+static void updateSignalHandler(EventEmitter& eventEmitter, const Identifier& eventName, bool isAdded)
+{
+    loadSignalNumberMap();
+    loadSignalNumberToNamesMap();
+
+    JSC::SharedStateLocker locker { signalsWithListenersLock };
+    if (!signalsWithListeners) {
+        signalsWithListeners = new HashSet<int>();
+    }
+
+    if (auto signalNumber = signalNameToNumberMap->get(eventName.string())) {
+        int listenerCount = listenerCountForSignal(eventEmitter, eventName, signalNumber);
+        // Mirror the count for the watcher thread's --watch-kill-signal check.
+        Bun__onSignalListenerCountChanged(signalNumber, listenerCount);
+#if OS(LINUX)
+        // SIGKILL and SIGSTOP cannot be handled, and JSC needs its own signal handler to
+        // suspend and resume the JS thread which we must not override.
+        if (signalNumber != SIGKILL && signalNumber != SIGSTOP && signalNumber != g_wtfConfig.sigThreadSuspendResume && !(defaultGlobalObject()->vm().hasCompiledCode() && signalNumber == SIGTRAP && Bun__AOT__isRecordingOrder())) {
+#elif OS(DARWIN) || OS(FREEBSD)
+        // these signals cannot be handled
+        if (signalNumber != SIGKILL && signalNumber != SIGSTOP) {
+#elif OS(WINDOWS)
+        // windows has no SIGSTOP
+        if (signalNumber != SIGKILL) {
+#else
+#error unknown OS
+#endif
+
+            if (isAdded) {
+                if (signalsWithListeners->add(signalNumber).isNewEntry) {
+                    Bun__ensureSignalHandler();
+#if !OS(WINDOWS)
+                    installForwardSignalHandler(signalNumber);
+#else
+                    Bun__watchConsoleSignal(signalNumber, true);
+#endif
+                }
+            } else {
+                if (listenerCount == 0 && signalsWithListeners->remove(signalNumber)) {
+                    // The watch-mode sticky signal keeps its OS handler installed; only the
+                    // handler teardown is skipped. The set entry is still removed — it is the
+                    // "has JS listeners" source of truth that e.g. self-kill flush consults.
+#if !OS(WINDOWS)
+                    if (signalNumber != watchModeStickySignal)
+                        uninstallForwardSignalHandler(signalNumber);
+#else
+                    Bun__watchConsoleSignal(signalNumber, false);
+#endif
+                }
+            }
+        }
+    }
+}
+
 // `isLate`: another thread made the change, and there can have been more since.
 static void updateSourcesOfEvents(EventEmitter& eventEmitter, const Identifier& eventName, bool isAdded, bool isLate)
 {
@@ -1680,56 +1741,7 @@ static void updateSourcesOfEvents(EventEmitter& eventEmitter, const Identifier& 
             return;
         }
 
-        // Signal Handlers
-        loadSignalNumberMap();
-        loadSignalNumberToNamesMap();
-
-        if (!signalsWithListeners) {
-            signalsWithListeners = new HashSet<int>();
-        }
-
-        if (auto signalNumber = signalNameToNumberMap->get(eventName.string())) {
-            int listenerCount = listenerCountForSignal(eventEmitter, eventName, signalNumber);
-            // Mirror the count for the watcher thread's --watch-kill-signal check.
-            Bun__onSignalListenerCountChanged(signalNumber, listenerCount);
-#if OS(LINUX)
-            // SIGKILL and SIGSTOP cannot be handled, and JSC needs its own signal handler to
-            // suspend and resume the JS thread which we must not override.
-            if (signalNumber != SIGKILL && signalNumber != SIGSTOP && signalNumber != g_wtfConfig.sigThreadSuspendResume && !(eventEmitter.scriptExecutionContext()->globalObject()->vm().hasCompiledCode() && signalNumber == SIGTRAP && Bun__AOT__isRecordingOrder())) {
-#elif OS(DARWIN) || OS(FREEBSD)
-            // these signals cannot be handled
-            if (signalNumber != SIGKILL && signalNumber != SIGSTOP) {
-#elif OS(WINDOWS)
-            // windows has no SIGSTOP
-            if (signalNumber != SIGKILL) {
-#else
-#error unknown OS
-#endif
-
-                if (isAdded) {
-                    if (signalsWithListeners->add(signalNumber).isNewEntry) {
-                        Bun__ensureSignalHandler();
-#if !OS(WINDOWS)
-                        installForwardSignalHandler(signalNumber);
-#else
-                        Bun__watchConsoleSignal(signalNumber, true);
-#endif
-                    }
-                } else {
-                    if (listenerCount == 0 && signalsWithListeners->remove(signalNumber)) {
-                        // The watch-mode sticky signal keeps its OS handler installed; only the
-                        // handler teardown is skipped. The set entry is still removed — it is the
-                        // "has JS listeners" source of truth that e.g. self-kill flush consults.
-#if !OS(WINDOWS)
-                        if (signalNumber != watchModeStickySignal)
-                            uninstallForwardSignalHandler(signalNumber);
-#else
-                        Bun__watchConsoleSignal(signalNumber, false);
-#endif
-                    }
-                }
-            }
-        }
+        updateSignalHandler(eventEmitter, eventName, isAdded);
     }
 }
 
@@ -1738,9 +1750,11 @@ static void onDidChangeListeners(EventEmitter& eventEmitter, const Identifier& e
     if (!Bun::isSpawnedThread(defaultGlobalObject()->vm())) [[likely]]
         return updateSourcesOfEvents(eventEmitter, eventName, isAdded, false);
 
-    const String& name = eventName.string();
-    if (eventName.isSymbol() || !(name.startsWith("SIG"_s) || name == "message"_s || name == "disconnect"_s || name == "memoryPressure"_s))
+    if (eventName.isSymbol() || !defaultGlobalObject()->scriptExecutionContext()->isMainThread())
         return;
+    const String& name = eventName.string();
+    if (name != "message"_s && name != "disconnect"_s && name != "memoryPressure"_s)
+        return updateSignalHandler(eventEmitter, eventName, isAdded);
     Bun::postToThreadOf(defaultGlobalObject(), [name = name.isolatedCopy()] {
         auto* globalObject = defaultGlobalObject();
         EventEmitter& eventEmitter = globalObject->processObject()->wrapped();
@@ -6028,7 +6042,7 @@ JSC_DEFINE_HOST_FUNCTION(Process_functionReallyKill, (JSC::JSGlobalObject * glob
     // first. `signalsWithListeners` is mutated only on the main thread; workers never set
     // profiler configs, so skipping the flush there avoids a rehash race.
     if (signal > 0 && (pid == 0 || pid == -1 || pid == ownPid || pid == -ownPid)
-        && !(Bun__isMainThreadVM() && signalsWithListeners && signalsWithListeners->contains(signal))) {
+        && !(Bun__isMainThreadVM() && hasListenerForSignal(signal))) {
         Bun__writeProfilesBeforeSelfKill(selfSentSignalEndsProcess(pid, ownPid, signal));
     }
 

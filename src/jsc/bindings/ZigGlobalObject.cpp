@@ -2268,7 +2268,7 @@ JSC_DEFINE_HOST_FUNCTION(jsBunPokePromiseAsHandled, (JSGlobalObject*, CallFrame*
 // isReadableStream()/isWritableStream() first, so the argument is always one of the two.
 JSC_DEFINE_HOST_FUNCTION(jsWebStreamClosedPromise, (JSGlobalObject * globalObject, CallFrame* callFrame))
 {
-    if (Bun::throwIfStreamOfOtherThread(globalObject, callFrame->argument(0))) [[unlikely]]
+    if (Bun::throwIfOfAnotherThread(globalObject, callFrame->argument(0))) [[unlikely]]
         return {};
     JSValue streamValue = callFrame->argument(0);
     if (auto* readable = dynamicDowncast<WebCore::JSReadableStream>(streamValue))
@@ -2285,7 +2285,7 @@ JSC_DEFINE_HOST_FUNCTION(jsWebStreamClosedPromise, (JSGlobalObject * globalObjec
 // never sets kControllerErrorFunction on one), so the throw below is reachable, not dead code.
 JSC_DEFINE_HOST_FUNCTION(jsWebStreamControllerError, (JSGlobalObject * globalObject, CallFrame* callFrame))
 {
-    if (Bun::throwIfStreamOfOtherThread(globalObject, callFrame->argument(0))) [[unlikely]]
+    if (Bun::throwIfOfAnotherThread(globalObject, callFrame->argument(0))) [[unlikely]]
         return {};
     auto scope = DECLARE_THROW_SCOPE(getVM(globalObject));
     JSValue streamValue = callFrame->argument(0);

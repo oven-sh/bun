@@ -71,9 +71,9 @@ static NEVER_INLINE EncodedJSValue callHandlerOnThreadOfStream(size_t index, JSG
     JSValue context = callFrame->argument(isReaction ? 1 : 0);
     auto handler = static_cast<Handler>(index);
     bool contextIsState = context.isCell() && !context.isString();
-    if (!contextIsState || !Bun::isOfOtherThread(globalObject->vm(), context.asCell()))
+    if (!contextIsState || !Bun::belongsToAnotherThread(context.asCell()))
         return handlerTable[index].function(globalObject, callFrame);
-    if (!isReaction && handler != Handler::boundPipeAbortAlgorithm && Bun::throwIfStreamOfOtherThread(globalObject, context))
+    if (!isReaction && handler != Handler::boundPipeAbortAlgorithm && Bun::throwIfOfAnotherThread(globalObject, context))
         return {};
     return Bun::repeatCallOnThreadOf(context.asCell(), globalObject, callFrame);
 }

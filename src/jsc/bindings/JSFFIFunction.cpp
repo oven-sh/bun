@@ -25,6 +25,7 @@
 
 #include "root.h"
 #include "JSFFIFunction.h"
+#include "SharedNative.h"
 
 #include <JavaScriptCore/JSArray.h>
 #include <JavaScriptCore/JSCJSValueInlines.h>
@@ -158,6 +159,9 @@ JSFFIFunction* JSFFIFunction::create(VM& vm, Zig::GlobalObject* globalObject, un
 JSC_DEFINE_HOST_FUNCTION(JSFFIFunction::trampoline, (JSC::JSGlobalObject * globalObject, JSC::CallFrame* callFrame))
 {
     const auto* function = uncheckedDowncast<JSFFIFunction>(callFrame->jsCallee());
+    // The data of a function from cc() is its library's napi_env, if that has one.
+    if (function->dataPtr && Bun::throwIfSpawnedThread(globalObject, "Node-API"_s)) [[unlikely]]
+        return {};
     return function->function()(globalObject, callFrame);
 }
 

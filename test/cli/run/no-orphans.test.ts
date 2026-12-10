@@ -1,7 +1,18 @@
 import { dlopen, FFIType } from "bun:ffi";
 import { describe, expect, setDefaultTimeout, test } from "bun:test";
-import { bunEnv, bunExe, isLinux, isMusl, isRoot, isWindows, reservePids, tempDir, type DirectoryTree } from "harness";
-import { chmodSync, readFileSync } from "node:fs";
+import {
+  bunEnv,
+  bunExe,
+  isLinux,
+  isMacOS,
+  isMusl,
+  isRoot,
+  isWindows,
+  reservePids,
+  tempDir,
+  type DirectoryTree,
+} from "harness";
+import { chmodSync, existsSync, readFileSync, writeFileSync } from "node:fs";
 import { setTimeout as sleep } from "node:timers/promises";
 
 // Every test here owns its own process tree (its own tempDir / sh supervisor /
@@ -380,13 +391,14 @@ describe.concurrent.each([
 
 // The package.json script *itself* is a perl one-liner that setsid +
 // double-forks — no Bun anywhere in the chain after `bun run`. The daemon
-// writes "<pid> <ppid> <pgid>" to a file; the outer perl blocks until that
-// file exists so `bun run` can't reap before the test has the daemon's pid.
+// writes its pid and pgids to a file; the outer perl blocks until the test
+// lets it go, so `bun run` can't reap before the test has the daemon's pid.
 // We then assert (a) the daemon really escaped (pgid != bun run's child pgid)
 // and (b) it died anyway when `bun run` exited.
 //
 // Linux: PR_SET_CHILD_SUBREAPER claims the orphan, procfs walk finds it.
-// macOS: NoOrphansTracker's p_puniqueid spawn-graph finds it.
+// macOS: NoOrphansTracker's p_puniqueid spawn-graph finds it. `bun run` is
+// stopped meanwhile, so the session leader has exited by the time it looks.
 const hasPerl = Bun.which("perl") != null;
 test.concurrent.skipIf(!isPosix || !hasPerl)(
   "bun run --no-orphans: perl setsid+double-fork daemon (no Bun in chain) is reaped",
@@ -397,21 +409,21 @@ test.concurrent.skipIf(!isPosix || !hasPerl)(
         scripts: {
           dev:
             `perl -MPOSIX -e '` +
-            `$f="$ENV{OUT}/pid"; ` +
-            // outer: spin until daemon recorded its pid, then exit — this is
-            // bun run's direct child, so bun run can't finish (and reap the
-            // daemon) before the test can read the pid.
+            `sub nap { exit unless -e "package.json"; select undef,undef,undef,0.01 } ` + // none outlives the test
+            `open F,">","ready"; nap until -e "fork"; ` +
+            // outer: bun run's direct child. It doesn't wait for its own.
+            `if(fork){ nap until -e "exit"; exit } ` +
             // record getpgrp() before/after setsid so the test can prove the
             // daemon actually left the script's pgroup.
-            `if(fork){ select undef,undef,undef,0.01 until -s $f; exit } ` +
-            `$old=getpgrp(); setsid; ` + // new session+pgroup
+            `$old=getpgrp(); setsid; $leader=$$; ` + // new session+pgroup
             `exit if fork; ` + // session leader exits → daemon fully detached
-            `open F,">",$f; print F "$$ $old ".getpgrp(); close F; ` +
-            `sleep 1 while 1'`,
+            `nap while getppid() == $leader; ` +
+            `open F,">","pid.tmp"; print F "$$ $old ".getpgrp(); close F; rename "pid.tmp","pid"; ` +
+            `nap while 1'`,
         },
       }),
     });
-    const env: Record<string, string> = { ...bunEnv, OUT: String(dir) };
+    const env: Record<string, string> = { ...bunEnv };
     delete env.BUN_FEATURE_FLAG_NO_ORPHANS;
 
     await using proc = Bun.spawn({
@@ -421,8 +433,29 @@ test.concurrent.skipIf(!isPosix || !hasPerl)(
       stdout: "ignore",
       stderr: "pipe",
     });
+    const until = async (isSo: () => boolean) => {
+      for (const deadline = Date.now() + 10000; !isSo(); await sleep(5)) {
+        const ended = proc.exitCode ?? proc.signalCode;
+        if (ended !== null || Date.now() > deadline) throw new Error(`never ${isSo} (bun run: ${ended ?? "alive"})`);
+      }
+    };
+    const state = () => Bun.spawnSync({ cmd: ["/bin/ps", "-o", "stat=", "-p", `${proc.pid}`] }).stdout.toString()[0];
+
+    await until(() => existsSync(`${dir}/ready`));
+    try {
+      if (isMacOS) {
+        proc.kill("SIGSTOP");
+        await until(() => state() === "T");
+      }
+      writeFileSync(`${dir}/fork`, "");
+      await until(() => existsSync(`${dir}/pid`));
+    } finally {
+      if (isMacOS) proc.kill("SIGCONT");
+    }
+    // Asleep again: it has looked. The link to the daemon goes with the outer perl.
+    if (isMacOS) await until(() => state() === "S");
+    writeFileSync(`${dir}/exit`, "");
     await proc.exited;
-    const stderr = await proc.stderr.text();
 
     const txt = await Bun.file(`${dir}/pid`).text();
     const [daemonPid, pgidBefore, pgidAfter] = txt.trim().split(" ").map(Number);
@@ -437,16 +470,15 @@ test.concurrent.skipIf(!isPosix || !hasPerl)(
     reap(daemonPid);
     // ASAN/debug warnings can land on stderr even on success; only surface
     // stderr as a diagnostic when the test is already failing.
-    if (proc.exitCode !== 0) console.error(stderr);
+    if (proc.exitCode !== 0) console.error(await proc.stderr.text());
     expect(died).toBe(true);
     expect(proc.exitCode).toBe(0);
   },
 );
 
 // Same daemon shape but the outer and the intermediate exit *immediately* —
-// no spinning on the pidfile (that spin is what made the proc_listallpids
-// scan() pass: it gave the wait loop's NOTE_FORK time to fire and observe
-// each link). Linux: subreaper is armed pre-spawn, and
+// no waiting for the wait loop's NOTE_FORK to fire and observe each link.
+// Linux: subreaper is armed pre-spawn, and
 // `killSubreaperAdoptees()` in the disarm defer kills any ppid==bun adoptee
 // that wasn't a pre-arm sibling before subreaper drops, so the daemon can't
 // escape in the disarm → `onProcessExit` window.
@@ -454,7 +486,7 @@ test.concurrent.skipIf(!isPosix || !hasPerl)(
 // macOS: NOTE_TRACK (which attached atomically inside fork1()) has been
 // ENOTSUP since 10.5; the replacement NOTE_FORK + p_puniqueid scan (#30100)
 // has a documented unfixable-from-userspace race where a fast-exit
-// intermediate dies before the scan records its uniqueid, leaving the
+// intermediate is reaped before the scan records its uniqueid, leaving the
 // daemon's p_puniqueid unlinkable. setsid() also moves it out of the script
 // pgroup, so kill(-pgid) misses it. That race loses under CI load on the x64
 // macs in particular, so this test is Linux-only.
@@ -933,7 +965,8 @@ test.concurrent.skipIf(!isPosix || !hasPerl)(
         // the script touching `$OUT/ready` proves it's past `give()`, so
         // perl's `tcgetpgrp` probe is sequenced after the point a regressing
         // build would have stolen the foreground.
-        scripts: { dev: `perl -e 'open F,">","$ENV{OUT}/ready"; close F; sleep 1 while 1'` },
+        // `bun run` is SIGKILLed, and on macOS nothing ends the script then. The directory goes with the test.
+        scripts: { dev: `perl -e 'open F,">","$ENV{OUT}/ready"; close F; sleep 1 while -e "$ENV{OUT}/ready"'` },
       }),
     });
     const env: Record<string, string> = { ...bunEnv, BUN_EXE: bunExe(), OUT: String(dir) };

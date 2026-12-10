@@ -1795,7 +1795,7 @@ mod spawn_process_body {
             // descendants. `p_puniqueid` is the *spawning* parent's per-boot
             // uniqueid — immutable across reparenting — so the scan finds
             // setsid+double-fork escapees as long as each intermediate's uniqueid
-            // was recorded before it died. The `begin()` call below seeds the
+            // was recorded before it was reaped. The `begin()` call below seeds the
             // scan root after spawn.
             // LIFO: `no_orphans_kq` drops (closes) LAST — after killSyncScriptTree()
             // (which scans via m_kq) and the releaseKq() defer below.
@@ -2261,7 +2261,7 @@ mod spawn_process_body {
                 // `p_puniqueid` (immutable spawning-parent uniqueid) is in our
                 // seen set, adds it to m_tracked, and EV_ADDs NOTE_FORK|NOTE_EXIT
                 // on it (udata 0) so its own forks wake this loop. Race: a
-                // fast-exit intermediate (fork+setsid+fork+exit) can die before
+                // fast-exit intermediate (fork+setsid+fork+exit) can be reaped before
                 // this scan records its uniqueid, leaving its child's
                 // `p_puniqueid` unlinkable. NOTE_TRACK closed that atomically;
                 // without it the freeze-then-rescan loop in `killTracked()` is

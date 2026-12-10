@@ -85,7 +85,7 @@ pub(crate) fn verify(package: &[u8], expected: &[&Bundle]) {
         let (record, mut images) = (bundles.record(locale, tree), BTreeMap::new());
         let path = format!("{}/{}", bundle.tree, bundle.name);
         let schema = bundles.schema(tree);
-        let sources: Vec<_> = bundles.sources(index, tree).collect();
+        let model = bundles.model(locale.unit);
         for part in (schema.hosts()..MAX_PARTS).filter(|&part| record.has(part)) {
             let mut image = Vec::new();
             if let Some(squeezed) = bundles.squeezed(&record, tree, part) {
@@ -93,7 +93,7 @@ pub(crate) fn verify(package: &[u8], expected: &[&Bundle]) {
                 squeezed.expand(&mut bytes);
                 image.extend(Words::of(&bytes[..squeezed.length]).iter());
             } else {
-                bundles.read_chunk(&sources, tree, part, &mut |it| image = it.to_vec());
+                bundles.read_chunk(&model, &record, tree, part, &mut |it| image = it.to_vec());
             }
             assert!(
                 !image.is_empty(),

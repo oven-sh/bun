@@ -1,26 +1,17 @@
 //! Reads the bundles of locales from a package.
 
 use crate::locales::{Locale, Locales};
-use crate::model::{Map, Model};
+use crate::model::Model;
 use crate::package::{
     FIRST_SCHEMA, FIRST_TREE_COLUMN, KEYS, LOCALES, MODEL_COLUMN, NUMBER_CODES, Package, keys_of,
 };
 use crate::record::{Record, record_in};
 use crate::schema::Schema;
 use crate::squeezed::Squeezed;
-use crate::text::Levels;
-
-/// The number of locales that are read for a chunk: the locale, the one that it refers to, and so on.
-pub const MAX_LEVELS: usize = 3;
+use crate::text::Strings;
 
 #[derive(Clone, Copy)]
 pub struct Bundles<'a>(pub Package<'a>);
-
-/// What a level is read from.
-pub struct Source<'a> {
-    model: Model<'a>,
-    record: Record<'a>,
-}
 
 impl<'a> Bundles<'a> {
     /// The pool of keys and what follows it.
@@ -58,25 +49,8 @@ impl<'a> Bundles<'a> {
         Record::new(record.unwrap_or_default(), self.schema(tree).hosts())
     }
 
-    /// Returns the locale at `index` and those that are read with it.
-    pub fn levels(self, index: usize) -> impl Iterator<Item = Locale> {
-        let (locales, mut next) = (self.locales(), Some(index));
-        let step = move || {
-            let locale = locales.get(next?);
-            next = next
-                .filter(|&it| it != locale.reference)
-                .map(|_| locale.reference);
-            Some(locale)
-        };
-        core::iter::from_fn(step).take(MAX_LEVELS)
-    }
-
-    /// Returns what the chunks of a bundle are read from. `locale` is an index.
-    pub fn sources(self, locale: usize, tree: usize) -> impl Iterator<Item = Source<'a>> {
-        self.levels(locale).map(move |locale| Source {
-            model: Model::new(self.0.from_item(self.0.cell(locale.unit, MODEL_COLUMN))),
-            record: self.record(locale, tree),
-        })
+    pub fn model(self, unit: usize) -> Model<'a> {
+        Model::new(self.0.from_item(self.0.cell(unit, MODEL_COLUMN)))
     }
 
     /// Returns the image of the chunk `part`, which `record` has, unless it takes `read_chunk`.
@@ -85,26 +59,21 @@ impl<'a> Bundles<'a> {
         Some(Squeezed::new(record.coded(part).unwrap_or_default()))
     }
 
-    /// Passes the image of the chunk `part` of a bundle to `take`.
+    /// Passes the image of the chunk `part`, which `record` has, to `take`.
     pub fn read_chunk(
         self,
-        sources: &[Source],
+        model: &Model,
+        record: &Record,
         tree: usize,
         part: usize,
         take: &mut dyn FnMut(&[u16]),
     ) -> Option<()> {
         let numbers = self.0.item(NUMBER_CODES).as_chunks().0.as_chunks().0;
         let numbers = numbers.as_chunks().0.first_chunk()?;
-        let mut levels = <Levels>::new(self.schema(tree).chunk(part));
-        levels.read_keys(self.keys(tree));
-        for (level, source) in sources.iter().rev().enumerate() {
-            let (model, record) = (&source.model, &source.record);
-            if record.has(part) {
-                let map = if level > 0 { model.map } else { Map::default() };
-                levels.read_level(model, map, numbers, record.coded(part)?)?;
-            }
-        }
-        take(levels.image(&sources.first()?.model));
+        let mut strings = <Strings>::new(self.schema(tree).chunk(part));
+        strings.read_keys(self.keys(tree));
+        strings.read(model, numbers, record.coded(part)?)?;
+        take(strings.image(model));
         Some(())
     }
 }

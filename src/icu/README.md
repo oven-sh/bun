@@ -50,7 +50,7 @@ and what has been expanded stays.
 
 | What                                | Form                                                              | Expanded                |
 | ----------------------------------- | ----------------------------------------------------------------- | ----------------------- |
-| Long lists of names                 | Pieces from a table of the language, copies from a similar one    | A few names             |
+| Long lists of names                 | Pieces from a table of the language, in a prefix code             | A few names             |
 | Other text of locales               | Literal bytes and copies                                          | In chunks of about 1 KB |
 | The root order and the Korean one   | A trie, as in ICU4C                                               | No, but for rare Han    |
 | Other collation data                | Runs of weights, and for each tailoring what it changes           | 32 code points          |
@@ -62,14 +62,12 @@ and what has been expanded stays.
 | Normalization, emoji                | As in ICU4C                                                       | No                      |
 
 `is_squeezed` in `src/icu_pack/schema.rs` chooses between the first two forms. A chunk takes about 1 µs in both, and the
-second form is almost four times as large. Most collators expand their indexes when they are opened.
-
-One kind of call can take 1 or 2 µs longer: the name of a time zone, a currency, a language, a script or a region
-from a chunk that has not been read, after another call has read from the same list. ICU4C has paid for the whole list by
-then. To put these lists in the second form takes about 4 MB.
+second form is about three times as large. The first has small chunks because ICU4C pays for a whole list with the first
+name, so that a second name has no time to spare. It can still take up to 1 µs longer for a rare currency, and 2 µs in a
+regional locale with lists of its own, such as `zh_Hant_HK`. Most collators expand their indexes when they are opened.
 
 `--trim` removes items (`src/trim/icu_data.rs`, `scripts/build/trim/icu-data.ts`), so files share an item only if they are
-removed together. It keeps the long lists of each language from which a kept one copies, up to 23 KB each.
+removed together.
 
 ## Data from files
 

@@ -44,8 +44,7 @@ console.log(when.toLocaleDateString("de", { timeZone: "UTC" }));
 console.log(when.toLocaleString("de", { timeZone: "UTC", dateStyle: "full", timeStyle: "long" }));
 console.log(new Intl.DateTimeFormat("de", { timeZone: "Europe/Berlin", weekday: "long", month: "long", timeZoneName: "long" }).format(when));
 console.log(new Intl.NumberFormat("de").format(1234.5), new Intl.PluralRules("de").select(1), ["z", "ä"].sort(new Intl.Collator("de").compare).join());
-console.log(new Intl.RelativeTimeFormat("de").format(-1, "day"), new Intl.ListFormat("de").format(["a", "b"]));
-console.log(when.toLocaleString("sk", { timeZone: "Europe/Berlin", dateStyle: "full", timeStyle: "full" }), new Intl.DisplayNames("sk", { type: "region" }).of("DE"));`,
+console.log(new Intl.RelativeTimeFormat("de").format(-1, "day"), new Intl.ListFormat("de").format(["a", "b"]));`,
   // The locale comes with the command line: of a locale that the build can read, --aot makes the pattern itself, and the program asks for no data.
   "removed.ts": `console.log(new Date(0).toLocaleDateString(process.argv[2], { timeZone: "UTC" }));`,
 };
@@ -68,8 +67,7 @@ console.log(when.toLocaleString("sk", { timeZone: "Europe/Berlin", dateStyle: "f
               ...flags,
               ...withoutDebugInformation,
               "--trim",
-              // Slovak names are stored as their differences from Czech, which is removed.
-              "--trim-locales=de,sk",
+              "--trim-locales=de",
               "kept.ts",
               "--outfile",
               "kept",

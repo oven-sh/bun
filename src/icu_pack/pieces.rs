@@ -1,8 +1,8 @@
 //! Chooses the pieces of text of a unit, and how each string is put together.
 
 use crate::codes::{BIT, BitWriter, Code, Cost, log2, push_number, to_bytes};
-use crate::text::Levels;
-use bun_icu_format::model::{Map, entry};
+use crate::text::Strings;
+use bun_icu_format::model::entry;
 use bun_icu_format::schema::Leaf;
 use bun_icu_format::text::MIN_COPY;
 use bun_icu_format::text::operation::{self, *};
@@ -53,7 +53,8 @@ impl Step {
 /// What a new string has in common with those that are known.
 struct NewString<'a> {
     text: &'a [u16],
-    reference: Vec<u16>,
+    /// The length of the common start.
+    with_key: usize,
     /// The lengths of the common start and end, from the previous string back.
     in_common: Vec<[usize; 2]>,
     /// By position: the cell where the longest match starts, and its length.
@@ -66,11 +67,7 @@ enum Task<'a> {
     String(NewString<'a>),
 }
 
-/// What it takes to write a level of a chunk.
-pub(crate) struct Level<'a> {
-    has_only_leaves_of_last: bool,
-    tasks: Vec<Task<'a>>,
-}
+pub(crate) struct Tasks<'a>(Vec<Task<'a>>);
 
 fn common_start(a: &[u16], b: &[u16]) -> usize {
     a.iter().zip(b).take_while(|(a, b)| a == b).count()
@@ -84,26 +81,14 @@ fn common_end(a: &[u16], b: &[u16]) -> usize {
     .count()
 }
 
-impl<'a> Level<'a> {
-    /// `levels` has the levels before.
-    pub(crate) fn new(
-        levels: &Levels,
-        map: Map,
-        leaves: &[u8],
-        lacks: u64,
-        texts: &'a Texts,
-    ) -> Self {
-        let is_expected = |(i, text): (usize, &Option<_>)| text.is_none() || levels.reference(i).1;
-        let has_only_leaves_of_last = texts.iter().enumerate().all(is_expected);
-        let (verbatim, mut mapped) = (levels.cells(), levels.cells().to_vec());
-        map.apply(&mut mapped);
+impl<'a> Tasks<'a> {
+    pub(crate) fn new(keys: &Strings, leaves: &[u8], lacks: u64, texts: &'a Texts) -> Self {
         let (mut own, mut history) = (vec![0], Vec::<&[u16]>::new());
         let (mut tasks, mut skipped) = (Vec::new(), 0);
         let one_of =
             |steps: &[Option<Step>]| Task::OneOf(steps.iter().copied().flatten().collect());
         for (i, (&leaf, text)) in leaves.iter().zip(texts).enumerate() {
-            let (reference, is_of_last) = levels.reference(i);
-            if lacks >> Leaf::class(leaf) & 1 != 0 || (has_only_leaves_of_last && !is_of_last) {
+            if lacks >> Leaf::class(leaf) & 1 != 0 {
                 continue;
             }
             let Some(text) = text else {
@@ -115,11 +100,7 @@ impl<'a> Level<'a> {
                 skipped = 0;
             }
             assert!(text.len() < NUMBERS && !text.contains(&0u16));
-            let before = match leaf & Leaf::IS_VERBATIM {
-                0 => &mapped[..],
-                _ => verbatim,
-            };
-            let reference = &before[reference];
+            let key = &keys.cells()[keys.key(i)];
             let earlier = history.iter().rev().skip(1).enumerate();
             let earlier = earlier
                 .filter(|it| it.1 == text)
@@ -127,11 +108,11 @@ impl<'a> Level<'a> {
             let previous = history.last().filter(|it| *it == text);
             let previous = previous.map(|_| Step::new(PREVIOUS, &[]));
             let known: Vec<_> = previous.into_iter().chain(earlier).collect();
-            let is_reference = reference == text && !text.is_empty();
-            if is_reference {
-                tasks.push(one_of(&[Step::new(REFERENCE, &[])]));
+            let is_key = key == text && !text.is_empty();
+            if is_key {
+                tasks.push(one_of(&[Step::new(KEY, &[])]));
             } else if known.is_empty() {
-                let cells = [before, &own].concat();
+                let cells = [keys.cells(), &own].concat();
                 let longest = |at: usize| {
                     let found = (0..cells.len()).filter(|&cell| cells[cell] == text[at]);
                     let found = found.map(|cell| (cell, common_start(&cells[cell..], &text[at..])));
@@ -140,7 +121,7 @@ impl<'a> Level<'a> {
                 let in_common = |it: &&_| [common_start(it, text), common_end(it, text)];
                 tasks.push(Task::String(NewString {
                     text,
-                    reference: reference.to_vec(),
+                    with_key: common_start(key, text),
                     in_common: history.iter().rev().map(in_common).collect(),
                     in_cells: (0..text.len()).map(longest).collect(),
                     start: cells.len() + 1,
@@ -148,7 +129,7 @@ impl<'a> Level<'a> {
             } else {
                 tasks.push(one_of(&known));
             }
-            if is_reference || known.is_empty() {
+            if is_key || known.is_empty() {
                 own.extend([&[0], &text[..], &[0]].concat());
             }
             history.push(text);
@@ -156,10 +137,7 @@ impl<'a> Level<'a> {
         if skipped > 0 {
             tasks.push(one_of(&[Step::new(DONE, &[])]));
         }
-        Self {
-            has_only_leaves_of_last,
-            tasks,
-        }
+        Self(tasks)
     }
 }
 
@@ -195,8 +173,6 @@ struct Vocabulary<'a> {
 #[derive(Clone, Copy)]
 struct Way {
     cost: Cost,
-    /// From the position to the one that corresponds to it in the reference.
-    to_reference: isize,
     /// The index in `in_common` of what counts as the previous string.
     previous: usize,
     step: Step,
@@ -238,8 +214,7 @@ impl Vocabulary<'_> {
         way: Way,
         go: &mut impl FnMut(Option<Step>, usize, Way),
     ) {
-        let (rest, reference) = (&string.text[at..], &string.reference[..]);
-        let end = string.text.len() + 1;
+        let (rest, end) = (&string.text[at..], string.text.len() + 1);
         let lengths = |longest: usize| MIN_COPY..=longest;
         let Some(&next) = rest.first() else {
             return go(Step::new(END, &[]), end, way);
@@ -259,24 +234,8 @@ impl Vocabulary<'_> {
             go(goes_on, at + length, way);
             go(ends.filter(|_| length == rest.len()), end, way);
         }
-        for from in (0..reference.len()).filter(|&from| reference[from] == next) {
-            let to_reference = from as isize - at as isize;
-            let distance = to_reference - way.to_reference;
-            let distance = (distance << 1 ^ distance >> (isize::BITS - 1)) as usize;
-            let way = Way {
-                to_reference,
-                ..way
-            };
-            for length in lengths(common_start(&reference[from..], rest)) {
-                let step = match (at, from) {
-                    (0, 0) => Step::new(START_OF_REFERENCE, &[length - MIN_COPY]),
-                    _ => Step::new(PART_OF_REFERENCE, &[distance, length - MIN_COPY]),
-                };
-                go(step, at + length, way);
-            }
-            if reference[from..] == *rest {
-                go(Step::new(REST_OF_REFERENCE, &[distance]), end, way);
-            }
+        for length in lengths(string.with_key).filter(|_| at == 0) {
+            go(Step::new(START_OF_KEY, &[length - MIN_COPY]), length, way);
         }
         let (cell, longest) = string.in_cells[at];
         for length in lengths(longest).skip(2) {
@@ -310,7 +269,6 @@ impl Vocabulary<'_> {
         let mut ways = vec![Vec::new(); end + 1];
         ways[0].push(Way {
             cost: 0,
-            to_reference: 0,
             previous: 0,
             step: Step::default(),
             before: (0, 0),
@@ -329,8 +287,8 @@ impl Vocabulary<'_> {
                         before: (at, index),
                         ..way
                     };
-                    let state = |it: &Way| (it.to_reference, it.previous);
-                    match (ways[to].iter_mut()).find(|it| to == end || state(it) == state(&new)) {
+                    match (ways[to].iter_mut()).find(|it| to == end || it.previous == new.previous)
+                    {
                         Some(known) if known.cost <= new.cost => {}
                         Some(known) => *known = new,
                         None if new.cost < NEVER => ways[to].push(new),
@@ -348,9 +306,9 @@ impl Vocabulary<'_> {
         out[first..].reverse();
     }
 
-    fn parse_level(&self, level: &Level) -> Vec<(usize, Step)> {
+    fn parse_chunk(&self, tasks: &Tasks) -> Vec<(usize, Step)> {
         let mut steps = Vec::new();
-        for task in &level.tasks {
+        for task in &tasks.0 {
             match task {
                 Task::String(string) => self.parse(string, &mut steps),
                 Task::OneOf(all) => {
@@ -450,9 +408,9 @@ fn find(whole: &[u16], part: &[u16]) -> Option<usize> {
 }
 
 pub(crate) struct Written {
-    /// What the model has after the map.
+    /// What the model has after the lead.
     pub(crate) model: Vec<u8>,
-    pub(crate) levels: Vec<Vec<u8>>,
+    pub(crate) chunks: Vec<Vec<u8>>,
     pub(crate) counts: NumberCounts,
 }
 
@@ -464,7 +422,7 @@ fn code_for(counts: &[u32]) -> (Vec<usize>, Code) {
     (symbols, code)
 }
 
-pub(crate) fn write(levels: &[Level], numbers: &NumberCodes) -> Written {
+pub(crate) fn write(chunks: &[Tasks], numbers: &NumberCodes) -> Written {
     const ROUNDS: usize = 12;
     let mut vocabulary = Vocabulary {
         numbers,
@@ -472,7 +430,7 @@ pub(crate) fn write(levels: &[Level], numbers: &NumberCodes) -> Written {
         trie: vec![TrieNode::default()],
         costs: [0, 1].map(|_| vec![5 * BIT; operation::COUNT]),
     };
-    for task in levels.iter().flat_map(|level| &level.tasks) {
+    for task in chunks.iter().flat_map(|it| &it.0) {
         if let Task::String(string) = task {
             for &unit in string.text {
                 let (text, ends) = (vec![unit], false);
@@ -483,7 +441,7 @@ pub(crate) fn write(levels: &[Level], numbers: &NumberCodes) -> Written {
     }
     let basic_symbols = operation::COUNT + vocabulary.pieces.len();
     for rounds_left in (0..ROUNDS).rev() {
-        let parsed: Vec<_> = levels.iter().map(|it| vocabulary.parse_level(it)).collect();
+        let parsed: Vec<_> = chunks.iter().map(|it| vocabulary.parse_chunk(it)).collect();
         let counts = count_symbols(&parsed, &vocabulary);
         let sums = counts.each_ref().map(|it| it.iter().sum::<u32>().max(1));
         for (code, counts) in counts.iter().enumerate() {
@@ -510,7 +468,7 @@ pub(crate) fn write(levels: &[Level], numbers: &NumberCodes) -> Written {
             }
         }
     }
-    let parsed: Vec<_> = levels.iter().map(|it| vocabulary.parse_level(it)).collect();
+    let parsed: Vec<_> = chunks.iter().map(|it| vocabulary.parse_chunk(it)).collect();
     let codes = count_symbols(&parsed, &vocabulary).map(|counts| code_for(&counts));
 
     let symbols = || codes.iter().flat_map(|it| &it.0);
@@ -543,9 +501,8 @@ pub(crate) fn write(levels: &[Level], numbers: &NumberCodes) -> Written {
         values.collect::<BTreeMap<_, _>>()
     });
     let mut counts = vec![[vec![0; NUMBERS], vec![0; NUMBERS]]; operation::COUNT];
-    let levels = levels.iter().zip(parsed).map(|(level, steps)| {
+    let chunks = parsed.into_iter().map(|steps| {
         let mut bits = BitWriter::default();
-        bits.put(level.has_only_leaves_of_last.into(), 1);
         for (code, step) in steps {
             bits.put_value(&codes[code].1, values[code][&step.symbol]);
             for (i, number) in step.numbers.into_iter().flatten().enumerate() {
@@ -557,7 +514,7 @@ pub(crate) fn write(levels: &[Level], numbers: &NumberCodes) -> Written {
         bits.bytes
     });
     Written {
-        levels: levels.collect(),
+        chunks: chunks.collect(),
         model,
         counts,
     }

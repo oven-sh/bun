@@ -90,7 +90,7 @@ export interface IcuItem {
 const [keysItem, localesItem, filesItem] = [0, 1, 2];
 const treeOfColumn = ["", "", "zone/", "curr/", "unit/", "lang/", "region/"];
 
-/** The model of a language has the names of its main bundles. `--trim` keeps its bytes while another tree needs them. */
+/** The model of a language has the names of its main bundles. */
 export function itemsOf(dataPackage: Buffer): IcuItem[] {
   const malformed = (): never => {
     throw new BuildError("ICU's data package is malformed");
@@ -120,7 +120,7 @@ export function itemsOf(dataPackage: Buffer): IcuItem[] {
   for (const entry of entriesOf(bytesOf(localesItem))) {
     const [name, packed] = [nameAt(bytesOf(keysItem), entry.readUInt16LE(0)), entry.readUInt32LE(4)];
     treeOfColumn.forEach((tree, column) => {
-      const cell = items[firstCell + (packed >>> 23) * treeOfColumn.length + column] ?? malformed();
+      const cell = items[firstCell + (packed >>> 16) * treeOfColumn.length + column] ?? malformed();
       if ((packed >> Math.max(column - 1, 0)) & 1) cell.names.push(`${tree}${name}.res`);
     });
   }

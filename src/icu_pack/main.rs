@@ -9,7 +9,6 @@ mod files;
 mod image;
 mod keys;
 mod likely;
-mod maps;
 mod package;
 mod parallel;
 mod pieces;

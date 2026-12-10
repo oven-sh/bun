@@ -19,7 +19,7 @@ export function packageOf(
   const [entries, keys] = directoryOf(
     locales.map(([name]) => name),
     0,
-    index => [0, locales[index]![2] | (index << 13), (index >> 3) | (locales[index]![1] << 7)],
+    index => [0, locales[index]![2], locales[index]![1]],
   );
   const aligned = [keys, entries, Buffer.concat(directory), ...files.map(([, size]) => Buffer.alloc(size, 0xaa))];
   const units = Math.max(0, ...locales.map(([, unit]) => unit + 1));

@@ -1,16 +1,14 @@
 use core::ops::Range;
 
-use bun_icu_format::bundles::Bundles;
 use bun_icu_format::package::{
-    ALIGNMENT, COLUMNS, FIRST_TREE_COLUMN, HEADER_SIZE, MAGIC, MODEL_COLUMN, Package, REMOVED,
-    TOMBSTONED, TREES,
+    ALIGNMENT, COLUMNS, HEADER_SIZE, MAGIC, Package, REMOVED, TOMBSTONED,
 };
 
 use crate::error::TrimInternalError;
 
 struct PlannedItem {
     flags: u32,
-    /// Empty if nothing reads the item any more.
+    /// Empty if the item has flags.
     from: Range<usize>,
     to: usize,
 }
@@ -31,7 +29,7 @@ pub(crate) fn find_dead_range(
     Ok(removal.end as u32..package.len() as u32)
 }
 
-/// Moves the items that are still read to the front, and returns the range of `package` after them.
+/// Moves the other items to the front, and returns the range of `package` after them.
 pub(crate) fn remove_items(
     package: &mut [u8],
     removed_items: &[Range<u32>],
@@ -62,16 +60,10 @@ fn plan_removal(
     let mut flags = vec![0; package.count()];
     set_flags(&mut flags, removed_items, REMOVED)?;
     set_flags(&mut flags, tombstoned_items, TOMBSTONED)?;
-    let is_read = find_read_items(package, &flags)?;
     let cells = package.first_cell()..package.cell(package.units(), 0);
     let mut end = package.offset(0);
-    let items = (flags.into_iter().zip(is_read).enumerate()).map(|(item, (flags, is_read))| {
-        let start = package.offset(item);
-        let from = start..if is_read {
-            package.offset(item + 1)
-        } else {
-            start
-        };
+    let items = flags.into_iter().enumerate().map(|(item, flags)| {
+        let from = package.offset(item)..package.offset(item + usize::from(flags == 0));
         let to = end.next_multiple_of(if cells.contains(&item) { 1 } else { ALIGNMENT });
         end = to + from.len();
         PlannedItem { flags, from, to }
@@ -117,37 +109,9 @@ fn set_flags(flags: &mut [u32], runs: &[Range<u32>], flag: u32) -> Option<()> {
     Some(())
 }
 
-/// The text of a locale is read with the model of its language, and with the text and the models of those that it refers to.
-fn find_read_items(package: Package, flags: &[u32]) -> Option<Vec<bool>> {
-    let mut is_read: Vec<bool> = flags.iter().map(|&it| it == 0).collect();
-    if package.units() == 0 {
-        return Some(is_read);
-    }
-    let bundles = Bundles(package);
-    for tree in (0..TREES.len()).filter(|&tree| !bundles.schema(tree).is_all_squeezed()) {
-        let column = FIRST_TREE_COLUMN + tree;
-        for index in 0..bundles.locales().count() {
-            let own = package.cell(bundles.locales().get(index).unit, column);
-            if *flags.get(own)? != 0 || package.item(own).is_empty() {
-                continue;
-            }
-            for locale in bundles.levels(index) {
-                *is_read.get_mut(package.cell(locale.unit, column))? = true;
-                *is_read.get_mut(package.cell(locale.unit, MODEL_COLUMN))? = true;
-            }
-        }
-    }
-    Some(is_read)
-}
-
 #[cfg(test)]
 #[allow(clippy::single_range_in_vec_init)]
 pub(crate) mod tests {
-    use bun_icu_format::bundles::MAX_LEVELS;
-    use bun_icu_format::locales::{Link, Locale};
-    use bun_icu_format::package::{FIRST_SCHEMA, LOCALES};
-    use bun_icu_format::schema::Chunk;
-
     use super::*;
 
     const FIVE_ITEMS: [usize; 5] = [40, 24, 36, 16, 52];
@@ -183,37 +147,10 @@ pub(crate) mod tests {
         assemble(&filled(0, sizes).collect::<Vec<_>>(), 0..0)
     }
 
-    const FIRST_CELL: usize = FIRST_SCHEMA + TREES.len();
-    const SQUEEZED_TREE: usize = 3;
-
-    /// Has a unit for each locale, whose cells have three bytes each, and then one more item. Each tree has two chunks.
-    fn package_of_locales(references: &[usize]) -> Vec<u8> {
-        let mut locales = (references.len() as u16).to_le_bytes().to_vec();
-        for (unit, &reference) in references.iter().enumerate() {
-            let locale = Locale {
-                unit,
-                reference,
-                record: 0,
-                trees: 0x3f,
-                link: Link::default(),
-            };
-            locales.extend([0; 4].into_iter().chain(locale.pack().to_le_bytes()));
-        }
-        let cells = FIRST_CELL..FIRST_CELL + references.len() * COLUMNS;
-        let mut items = vec![Vec::new(), locales];
-        items.resize(FIRST_SCHEMA, Vec::new());
-        items.extend((0..TREES.len()).map(|tree| {
-            let second = if tree == SQUEEZED_TREE { 4 } else { 5 };
-            let words = [0, 2, 4, second, Chunk::IS_SQUEEZED, 1];
-            words.into_iter().flat_map(u16::to_le_bytes).collect()
-        }));
-        items.extend(filled(cells.start, &vec![3; cells.len()]));
-        items.extend(filled(cells.end, &[16]));
-        assemble(&items, cells)
-    }
-
-    fn cell(unit: usize, column: usize) -> u32 {
-        (FIRST_CELL + unit * COLUMNS + column) as u32
+    /// The cells of three units have three bytes each, and are between two other items.
+    fn package_with_cells() -> Vec<u8> {
+        let sizes = [&[16][..], &[3; 3 * COLUMNS], &[16]].concat();
+        assemble(&filled(0, &sizes).collect::<Vec<_>>(), 1..1 + 3 * COLUMNS)
     }
 
     fn without_zeros(item: &[u8]) -> &[u8] {
@@ -267,20 +204,9 @@ pub(crate) mod tests {
     /// Other versions of Bun read the package by these numbers. Raise `TABLE_VERSION` and `trimTableVersion` when one changes.
     #[test]
     fn the_layout_is_that_of_this_table_version() {
-        let locale = Locale {
-            unit: 1,
-            reference: 1,
-            record: 1,
-            trees: 1,
-            link: Link::default(),
-        };
-        let items = [HEADER_SIZE, ALIGNMENT, LOCALES, Locale::WORDS, MAX_LEVELS];
-        let columns = [MODEL_COLUMN, FIRST_TREE_COLUMN, COLUMNS];
-        assert_eq!((FIRST_SCHEMA, Chunk::IS_SQUEEZED), (4, 1 << 15));
-        let bits = [locale.pack(), REMOVED, TOMBSTONED];
-        assert_eq!((&MAGIC, items), (b"BICU", [12, 4, 1, 4, 3]));
-        assert_eq!(columns, [0, 1, 7]);
-        assert_eq!(bits, [0x80_2041, 1 << 30, 1 << 31]);
+        assert_eq!(&MAGIC, b"BICU");
+        assert_eq!([HEADER_SIZE, ALIGNMENT, COLUMNS], [12, 4, 7]);
+        assert_eq!([REMOVED, TOMBSTONED], [1 << 30, 1 << 31]);
     }
 
     #[test]
@@ -316,7 +242,7 @@ pub(crate) mod tests {
 
     #[test]
     fn empty_run_list_changes_nothing() {
-        for before in [package_of(&FIVE_ITEMS), package_of_locales(&[0, 0, 1])] {
+        for before in [package_of(&FIVE_ITEMS), package_with_cells()] {
             let mut package = before.clone();
             assert!(remove_items(&mut package, &[], &[]).unwrap().is_empty());
             assert_eq!(package, before);
@@ -324,40 +250,11 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn language_that_nothing_refers_to_is_emptied() {
-        let package = package_of_locales(&[0, 0, 1]);
-        let last = cell(2, 0)..cell(3, 0);
-        let expected: Vec<_> = last.clone().collect();
-        assert_eq!(emptied(&package, &[], &[last]), expected);
-    }
-
-    #[test]
-    fn languages_that_a_retained_one_refers_to_keep_what_it_copies_from() {
-        let package = package_of_locales(&[0, 0, 1, 0]);
-        let tombstoned = [cell(0, 0)..cell(2, 0), cell(3, 0)..cell(4, 0)];
-        let squeezed = [0, 1].map(|unit| cell(unit, FIRST_TREE_COLUMN + SQUEEZED_TREE));
-        let expected: Vec<_> = squeezed.into_iter().chain(tombstoned[1].clone()).collect();
-        assert_eq!(emptied(&package, &[], &tombstoned), expected);
-    }
-
-    #[test]
-    fn one_retained_tree_keeps_that_tree_and_the_models() {
-        let package = package_of_locales(&[0, 0, 0]);
-        let removed = [cell(0, 0)..cell(1, 3), cell(1, 4)..cell(3, 0)];
-        let kept = [cell(0, 0), cell(0, 3), cell(1, 0), cell(1, 3)];
-        let expected = (cell(0, 0)..cell(3, 0)).filter(|item| !kept.contains(item));
-        assert_eq!(
-            emptied(&package, &removed, &[]),
-            expected.collect::<Vec<_>>()
-        );
-    }
-
-    #[test]
-    fn rejects_unit_that_has_no_cells() {
-        let mut package = package_of_locales(&[0]);
-        let last_word = Package::new(&package).offset(LOCALES) + 2 * Locale::WORDS;
-        package[last_word + 1] = 0xff;
-        check_malformed(&package, &[], &[]);
+    fn cells_are_not_aligned() {
+        let package = package_with_cells();
+        assert_eq!(emptied(&package, &[2..3], &[8..11]), [2, 8, 9, 10]);
+        let dead = find_dead_range(&package, &[2..3], &[8..11]).unwrap();
+        assert_eq!(dead.len(), 4 * 3);
     }
 
     #[test]

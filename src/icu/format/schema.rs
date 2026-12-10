@@ -47,8 +47,6 @@ pub struct Leaf;
 
 impl Leaf {
     pub const CLASSES: usize = 64;
-    /// What it copies from another language is not mapped.
-    pub const IS_VERBATIM: u8 = 1 << 6;
     /// The next key of the chunk predicts its text.
     pub const HAS_KEY: u8 = 1 << 7;
 
@@ -88,12 +86,6 @@ impl<'a> Schema<'a> {
             schema: self,
             words: self.part(part),
         }
-    }
-
-    /// Otherwise records are read with models, and with the records of other locales.
-    pub fn is_all_squeezed(self) -> bool {
-        let mut chunks = self.hosts()..self.hosts() + self.0.index_at(1);
-        chunks.all(|part| self.chunk(part).is_squeezed())
     }
 
     #[inline]

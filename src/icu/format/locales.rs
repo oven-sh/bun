@@ -32,8 +32,6 @@ pub struct Locales<'a>(Words<'a>);
 #[derive(Clone, Copy)]
 pub struct Locale {
     pub unit: usize,
-    /// The index of the locale whose text predicts the text of this one, or its own.
-    pub reference: usize,
     /// The index of its record in a cell.
     pub record: usize,
     /// A bit for each tree that has the bundle.
@@ -42,7 +40,7 @@ pub struct Locale {
 }
 
 /// `%%ALIAS` or `%%Parent`, which is the same in all trees: the offset of the string in `Locales::words`, and the kind.
-#[derive(Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Clone, Copy)]
 pub struct Link(pub u16);
 
 impl Link {
@@ -66,7 +64,7 @@ impl Locale {
     pub const WORDS: usize = 4;
 
     pub fn pack(self) -> u32 {
-        (self.unit << 23 | self.reference << 13 | self.record << 6) as u32 | u32::from(self.trees)
+        (self.unit << 16 | self.record << 6) as u32 | u32::from(self.trees)
     }
 }
 
@@ -90,12 +88,10 @@ impl<'a> Locales<'a> {
 
     pub fn get(self, index: usize) -> Locale {
         let words = self.0.from(1 + Locale::WORDS * index);
-        let packed = words.index_at(2) | words.index_at(3) << 16;
         Locale {
-            unit: packed >> 23,
-            reference: packed >> 13 & 0x3ff,
-            record: packed >> 6 & 0x7f,
-            trees: (packed & 0x3f) as u8,
+            unit: words.index_at(3),
+            record: words.index_at(2) >> 6,
+            trees: (words.at(2) & 0x3f) as u8,
             link: Link(words.at(1)),
         }
     }

@@ -1,47 +1,43 @@
-//! The text of a chunk: pieces from the model, and copies of other strings of the chunk, in this locale or in another one.
+//! The text of a chunk: pieces from the model, and copies of keys and of other strings of the chunk.
 
 use crate::code::{Bits, Code};
-use crate::model::{Map, Model, entry};
+use crate::model::{Model, entry};
 use crate::schema::{Chunk, Leaf, Node, Schema};
 use crate::words::Slots;
-use core::hint::select_unpredictable;
 use core::ops::Range;
 use operation::*;
 
 /// Also for the slots.
 pub const MAX_LEAVES: usize = 32;
-/// For the text of all levels and the image.
-const MAX_CELLS: usize = 1024;
+/// For the keys, the strings and the image.
+const MAX_CELLS: usize = 768;
 
-/// What an entry can do. The reference is the string of an earlier level at the same leaf.
+/// What an entry can do.
 pub mod operation {
     /// The next 16 bits.
     pub const UNIT: u16 = 0;
-    pub const START_OF_REFERENCE: u16 = 1;
-    /// From about the place that corresponds to the end of the text so far: the distance, the length.
-    pub const PART_OF_REFERENCE: u16 = 2;
-    pub const START_OF_PREVIOUS: u16 = 3;
+    pub const START_OF_KEY: u16 = 1;
+    pub const START_OF_PREVIOUS: u16 = 2;
     /// Which one, the length. It then counts as the previous one.
-    pub const START_OF_EARLIER: u16 = 4;
+    pub const START_OF_EARLIER: u16 = 3;
     /// The length, then the cell in as many bits as the one to which it is copied has.
-    pub const CELLS: u16 = 5;
+    pub const CELLS: u16 = 4;
 
     /// This leaf is absent, and so many more.
-    pub const SKIP: u16 = 6;
+    pub const SKIP: u16 = 5;
     /// This leaf and all others are absent.
-    pub const DONE: u16 = 7;
-    pub const PREVIOUS: u16 = 8;
+    pub const DONE: u16 = 6;
+    pub const PREVIOUS: u16 = 7;
     /// The string so many before the previous but one.
-    pub const EARLIER: u16 = 9;
+    pub const EARLIER: u16 = 8;
 
     // These have the bit `entry::ENDS`.
-    pub const END: u16 = 10;
-    pub const REFERENCE: u16 = 11;
-    pub const REST_OF_REFERENCE: u16 = 12;
-    pub const END_OF_PREVIOUS: u16 = 13;
+    pub const END: u16 = 9;
+    pub const KEY: u16 = 10;
+    pub const END_OF_PREVIOUS: u16 = 11;
     /// Which one, counted from the previous one, the length.
-    pub const END_OF_EARLIER: u16 = 14;
-    pub const COUNT: usize = 15;
+    pub const END_OF_EARLIER: u16 = 12;
+    pub const COUNT: usize = 13;
 }
 
 /// The codes of the numbers that follow operations: the first and the second of each.
@@ -54,14 +50,14 @@ const LENGTH_LEAD: u16 = 0xdc00;
 /// The number of cells that are copied at once.
 const STEP: usize = 16;
 
-/// A string: its first cell, its length, and the last level that has it or 0.
+/// A string: its first cell and its length.
 #[derive(Clone, Copy, Default)]
 struct Value(u32);
 
 impl Value {
     #[inline]
-    fn new(start: usize, end: usize, level: u8) -> Self {
-        Self(start as u32 | ((end - start) as u32) << 16 | u32::from(level) << 24)
+    fn new(start: usize, end: usize) -> Self {
+        Self(start as u32 | ((end - start) as u32) << 16)
     }
 
     #[inline]
@@ -71,50 +67,42 @@ impl Value {
 
     #[inline]
     fn length(self) -> usize {
-        ((self.0 >> 16) as u8).into()
+        (self.0 >> 16) as usize
     }
 
     #[inline]
     fn end(self) -> usize {
         self.start() + self.length()
     }
-
-    #[inline]
-    fn level(self) -> u8 {
-        (self.0 >> 24) as u8
-    }
 }
 
-/// Reads a chunk of each locale on the way to the one that is asked for. Each is a level.
 /// Perf: it takes as long to clear room for a chunk that the packer squeezes as to read one of the others.
-#[derive(Clone)]
-pub struct Levels<'a, const LEAVES: usize = MAX_LEAVES, const ROOM: usize = { MAX_CELLS + STEP }> {
+pub struct Strings<'a, const LEAVES: usize = MAX_LEAVES, const ROOM: usize = { MAX_CELLS + STEP }> {
     chunk: Chunk<'a>,
-    level: u8,
+    /// By leaf: the string if it has been read, or else the key that predicts it.
     values: [Value; LEAVES],
-    /// The strings of the last level, in the order in which they have been read.
+    /// In the order in which they have been read.
     history: [Value; LEAVES],
-    /// A level is a free cell, then its strings, each between its length and a NUL.
+    /// The keys, a free cell at `start`, then the strings, each between its length and a NUL.
     cells: [u16; ROOM],
-    start_of_level: usize,
+    start: usize,
     used: usize,
 }
 
-impl<'a, const LEAVES: usize, const ROOM: usize> Levels<'a, LEAVES, ROOM> {
+impl<'a, const LEAVES: usize, const ROOM: usize> Strings<'a, LEAVES, ROOM> {
     #[inline(always)]
     pub fn new(chunk: Chunk<'a>) -> Self {
         Self {
             chunk,
-            level: 0,
             values: [Value::default(); _],
             history: [Value::default(); _],
             cells: [0; _],
-            start_of_level: 0,
+            start: 0,
             used: 0,
         }
     }
 
-    /// Keys are the first references: a code, or the city of a time zone.
+    /// A key is a code, or the city of a time zone.
     pub fn read_keys(&mut self, keys: &[u8]) {
         let mut used = 0;
         for (leaf, key) in self.chunk.keys() {
@@ -125,64 +113,45 @@ impl<'a, const LEAVES: usize, const ROOM: usize> Levels<'a, LEAVES, ROOM> {
                 self.cells.put(used, byte.into());
                 used += 1;
             }
-            self.values.put(leaf, Value::new(start, used, 0));
+            self.values.put(leaf, Value::new(start, used));
             used += 1;
         }
         self.used = used;
     }
 
-    /// The text of the levels so far, in which the next one finds what it copies.
     pub fn cells(&self) -> &[u16] {
         self.cells.get(..self.used).unwrap_or_default()
     }
 
-    /// Where the reference for a leaf is in `cells`, and whether it is of the last level.
-    pub fn reference(&self, leaf: usize) -> (Range<usize>, bool) {
+    /// Where the key for a leaf is in `cells`, until `read`.
+    pub fn key(&self, leaf: usize) -> Range<usize> {
         let value = self.values.at(leaf);
-        let is_of_last = value.level() == self.level && self.level != 0;
-        (value.start()..value.end(), is_of_last)
+        value.start()..value.end()
     }
 
-    /// The first bit tells whether only the leaves of the last level can be present. Eight bytes follow what is read.
-    /// `map` is for what is copied from earlier levels.
-    pub fn read_level(
-        &mut self,
-        model: &Model,
-        map: Map,
-        numbers: &NumberCodes,
-        coded: &[u8],
-    ) -> Option<()> {
+    /// Eight bytes follow what is read.
+    pub fn read(&mut self, model: &Model, numbers: &NumberCodes, coded: &[u8]) -> Option<()> {
         let mut reader = Reader {
             bits: Bits::new(coded),
             model,
             numbers,
         };
         reader.bits.refill()?;
-        let first_level = self.level * reader.bits.take(1) as u8;
-        let (mut possible, mut count) = ([[0; 2]; LEAVES], 0);
-        for (index, (&leaf, value)) in self.chunk.leaves().iter().zip(&self.values).enumerate() {
-            possible.put(count % LEAVES, [index as u8, leaf]);
-            let is_lacking = model.lacks >> Leaf::class(leaf) & 1 != 0;
-            count += usize::from(!is_lacking & (value.level() >= first_level));
+        let (mut possible, mut count) = ([0; LEAVES], 0);
+        for (index, &leaf) in self.chunk.leaves().iter().enumerate() {
+            possible.put(count % LEAVES, index as u8);
+            count += usize::from(model.lacks >> Leaf::class(leaf) & 1 == 0);
         }
-        self.level += 1;
-        self.start_of_level = self.used;
+        self.start = self.used;
         self.used += 1;
-        let end_of_mapped = if map.pairs.is_empty() {
-            0
-        } else {
-            self.start_of_level
-        };
         let (mut next, mut read) = (0, 0u8);
-        while let Some(&[index, leaf]) = possible.get(..count)?.get(next) {
+        while let Some(&index) = possible.get(..count)?.get(next) {
             let [at_start, _] = &model.codes;
             let (index, first) = (usize::from(index), reader.entry(at_start)?);
             next += 1;
             let value = match first.wrapping_sub(entry::FIRST_OPERATION) {
                 ..SKIP | END.. => {
-                    let is_mapped = leaf & Leaf::IS_VERBATIM == 0;
-                    let mapped = (&map, select_unpredictable(is_mapped, end_of_mapped, 0));
-                    self.read_string(&mut reader, first, self.values.at(index), read, mapped)?
+                    self.read_string(&mut reader, first, self.values.at(index), read)?
                 }
                 SKIP => {
                     next += reader.number(SKIP, 0);
@@ -209,15 +178,12 @@ impl<'a, const LEAVES: usize, const ROOM: usize> Levels<'a, LEAVES, ROOM> {
         &mut self,
         reader: &mut Reader,
         first: u16,
-        reference: Value,
+        key: Value,
         read: u8,
-        (map, end_of_mapped): (&Map, usize),
     ) -> Option<Value> {
         let start = self.used + 1;
         let (mut used, mut next) = (start, first);
         let mut previous = self.earlier(read, 1);
-        // What leads from a cell of this string to the one that corresponds to it in the reference.
-        let mut to_reference = reference.start().wrapping_sub(start);
         loop {
             if next < entry::FIRST_OPERATION {
                 let offset = next >> entry::OFFSET_SHIFT;
@@ -231,12 +197,7 @@ impl<'a, const LEAVES: usize, const ROOM: usize> Levels<'a, LEAVES, ROOM> {
                         used += 1;
                         (used, 0)
                     }
-                    START_OF_REFERENCE => (reference.start(), reader.length(START_OF_REFERENCE, 0)),
-                    PART_OF_REFERENCE => {
-                        to_reference = to_reference.wrapping_add(reader.signed(PART_OF_REFERENCE));
-                        let length = reader.length(PART_OF_REFERENCE, 1);
-                        (used.wrapping_add(to_reference), length)
-                    }
+                    START_OF_KEY => (key.start(), reader.length(START_OF_KEY, 0)),
                     START_OF_PREVIOUS => (previous.start(), reader.length(START_OF_PREVIOUS, 0)),
                     START_OF_EARLIER => {
                         previous = self.earlier(read, 2 + reader.number(START_OF_EARLIER, 0));
@@ -246,12 +207,7 @@ impl<'a, const LEAVES: usize, const ROOM: usize> Levels<'a, LEAVES, ROOM> {
                         let length = reader.length(CELLS, 0);
                         (reader.bits.take((used | 1).ilog2() + 1), length)
                     }
-                    REFERENCE => (reference.start(), reference.length()),
-                    REST_OF_REFERENCE => {
-                        let distance = reader.signed(REST_OF_REFERENCE);
-                        let from = used.wrapping_add(to_reference).wrapping_add(distance);
-                        (from, reference.end().checked_sub(from)?)
-                    }
+                    KEY => (key.start(), key.length()),
                     END_OF_PREVIOUS => {
                         let length = reader.length(END_OF_PREVIOUS, 0);
                         (previous.end().wrapping_sub(length), length)
@@ -264,9 +220,6 @@ impl<'a, const LEAVES: usize, const ROOM: usize> Levels<'a, LEAVES, ROOM> {
                     _ => (used, 0),
                 };
                 copy_cells(&mut self.cells, from, used, length)?;
-                if from < end_of_mapped {
-                    map.apply(self.cells.get_mut(used..used + length)?);
-                }
                 used += length;
             }
             if next & entry::ENDS != 0 {
@@ -278,7 +231,7 @@ impl<'a, const LEAVES: usize, const ROOM: usize> Levels<'a, LEAVES, ROOM> {
         (self.cells).put(start - 1, LENGTH_LEAD | (used - start) as u16);
         self.cells.put(used, 0);
         self.used = used + 1;
-        Some(Value::new(start, used, self.level))
+        Some(Value::new(start, used))
     }
 }
 
@@ -321,12 +274,6 @@ impl Reader<'_> {
     #[inline(always)]
     fn length(&mut self, operation: u16, index: usize) -> usize {
         MIN_COPY + self.number(operation, index)
-    }
-
-    #[inline(always)]
-    fn signed(&mut self, operation: u16) -> usize {
-        let number = self.number(operation, 0);
-        number >> 1 ^ (number & 1).wrapping_neg()
     }
 }
 
@@ -455,13 +402,13 @@ impl<const LEAVES: usize, const ROOM: usize> Image<'_, LEAVES, ROOM> {
     }
 }
 
-impl<const LEAVES: usize, const ROOM: usize> Levels<'_, LEAVES, ROOM> {
-    /// Writes the last level again.
+impl<const LEAVES: usize, const ROOM: usize> Strings<'_, LEAVES, ROOM> {
+    /// Writes the strings again.
     #[cold]
     fn insert_leads(&mut self, lead: u16) {
-        self.start_of_level = self.used;
+        let end_of_keys = core::mem::replace(&mut self.start, self.used);
         self.used += 1;
-        for value in self.values.iter_mut().filter(|it| it.level() == self.level) {
+        for value in self.values.iter_mut().filter(|it| it.start() > end_of_keys) {
             let start = self.used + 1;
             let mut used = start;
             for at in value.start()..value.end() {
@@ -473,17 +420,17 @@ impl<const LEAVES: usize, const ROOM: usize> Levels<'_, LEAVES, ROOM> {
             }
             (self.cells).put(start - 1, LENGTH_LEAD | (used - start) as u16);
             self.cells.put(used, 0);
-            (*value, self.used) = (Value::new(start, start, self.level), used + 1);
+            (*value, self.used) = (Value::new(start, start), used + 1);
         }
     }
 
-    /// Returns the last level in the form in which it is read: tables, arrays and strings as `.res` files have them in 16-bit units.
+    /// Returns the chunk in the form in which it is read: tables, arrays and strings as `.res` files have them in 16-bit units.
     pub fn image(&mut self, model: &Model) -> &[u16] {
         if model.lead != 0 {
             self.insert_leads(model.lead);
         }
         const { assert!(STEP <= LEAVES) };
-        let start = self.start_of_level;
+        let start = self.start;
         let mut image = Image::<LEAVES, ROOM> {
             schema: self.chunk.schema,
             strings: [0; _],
@@ -496,12 +443,7 @@ impl<const LEAVES: usize, const ROOM: usize> Levels<'_, LEAVES, ROOM> {
         };
         let values = self.values.iter().take(self.chunk.leaves().len());
         for (string, value) in image.strings.iter_mut().zip(values) {
-            let offset = value.start().wrapping_sub(1 + start) as u16;
-            *string = if value.level() == self.level {
-                offset
-            } else {
-                0
-            };
+            *string = value.start().saturating_sub(1 + start) as u16;
         }
         let slots = self.chunk.slots().len();
         for (index, slot) in self.chunk.slots().enumerate() {

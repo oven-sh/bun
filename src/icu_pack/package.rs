@@ -2,7 +2,7 @@
 
 use crate::codes::to_bytes;
 use bun_icu_format::locales::File;
-use bun_icu_format::package::{ALIGNMENT, COLUMNS, MAGIC, MAX_UNITS, Package};
+use bun_icu_format::package::{ALIGNMENT, COLUMNS, MAGIC, Package};
 use std::collections::BTreeMap;
 
 /// An item that is found by a path.
@@ -48,7 +48,6 @@ pub(crate) fn assemble(before: &[&[u8]], cells: &[Vec<u8>], after: &[&[u8]]) -> 
         cells.len() / COLUMNS,
         before.len() + cells.len() + after.len(),
     );
-    assert!(units <= MAX_UNITS);
     let mut package = MAGIC.to_vec();
     package.extend(to_bytes(&[before.len() as u16, units as u16]));
     package.extend((count as u32).to_le_bytes());

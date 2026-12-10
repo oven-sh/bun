@@ -34,7 +34,6 @@ pub(crate) struct Shape<'a> {
     characters: usize,
     /// Of the bundle that has the most.
     most_characters: usize,
-    not_ascii: usize,
     /// Hashes of the pieces of the text in some languages.
     pieces: BTreeSet<u32>,
     is_string: bool,
@@ -63,7 +62,6 @@ impl<'a> Shape<'a> {
         let characters = match res {
             Res::String(text) => {
                 self.is_string = true;
-                self.not_ascii += text.iter().filter(|&&unit| unit >= 0x80).count();
                 if let Some(sample) = sample {
                     let hash = |piece: &[u16; 4]| {
                         let add = |hash: u32, &it| (hash ^ u32::from(it)).wrapping_mul(0x0100_0193);
@@ -178,7 +176,7 @@ fn without_width(key: &str) -> &str {
     split_once(key, b'-').map_or(key, |it| it.0)
 }
 
-/// To squeeze the names of all currencies takes 1.3 MB more.
+/// To squeeze the names of all currencies takes 1.2 MB more.
 const MAJOR: [&str; 8] = ["AUD", "CAD", "CHF", "CNY", "EUR", "GBP", "JPY", "USD"];
 
 /// The code that reads these does little else, so it has no time to win back.
@@ -330,13 +328,7 @@ impl Writer<'_> {
     fn node<'a>(&mut self, path: &mut Path<'a>, shape: &Shape<'a>) -> u16 {
         if shape.is_leaf() {
             let share = (shape.bundles * 4 / LARGE_BUNDLES).min(3);
-            // Patterns and codes are ASCII in nearly all languages.
-            let flags = if shape.not_ascii * 6 < shape.characters {
-                Leaf::IS_VERBATIM
-            } else {
-                0
-            };
-            self.leaves.push((flags, class_of(self.tree, path, share)));
+            self.leaves.push((0, class_of(self.tree, path, share)));
         }
         let mut children = Vec::new();
         for (key, child) in shape.children() {

@@ -49,7 +49,6 @@ pub const fn keys_of(tree: usize) -> usize {
 pub const MODEL_COLUMN: usize = 0;
 pub const FIRST_TREE_COLUMN: usize = 1;
 pub const COLUMNS: usize = FIRST_TREE_COLUMN + TREES.len();
-pub const MAX_UNITS: usize = 512;
 
 #[derive(Clone, Copy)]
 pub struct Package<'a>(&'a [u8]);
@@ -101,7 +100,7 @@ impl<'a> Package<'a> {
         self.u32_at(Self::offset_field(item)) & FLAGS
     }
 
-    /// An item with flags is empty unless another one needs it.
+    /// An item with flags is empty.
     #[inline]
     pub fn item(self, item: usize) -> &'a [u8] {
         (self.0.get(self.offset(item)..self.offset(item + 1))).unwrap_or_default()

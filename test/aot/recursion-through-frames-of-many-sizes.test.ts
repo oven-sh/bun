@@ -17,16 +17,17 @@ const kinds: Record<string, (body: string) => string> = {
 const programs: Record<string, string> = {};
 for (const [kind, make] of Object.entries(kinds))
   for (const size of [40, 560, 900]) {
+    // 2 ** 40 calls: only the time limit ends them.
     const names = Array.from({ length: size }, (_, i) => `v${i}`);
-    const body = `{ ${names.map((name, i) => `let ${name} = x * ${i + 2}.25;`).join(" ")} if (d >= 19) return x; const r = AGAIN; return r + ${names.join(" + ")}; }`;
+    const body = `{ ${names.map((name, i) => `let ${name} = x * ${i + 2}.25;`).join(" ")} if (d >= 40) return x; const r = AGAIN; return r + ${names.join(" + ")}; }`;
     programs[`${kind}, ${size} values`] =
-      `import vm from "node:vm";\n${make(body)}\nlet told;\ntry { vm.runInContext("run()", vm.createContext({ run() { start(); told = "ran on"; } }), { timeout: 20 }); } catch (e) { told ??= e.code; }\nconsole.log(told);\n`;
+      `import vm from "node:vm";\n${make(body)}\nlet told;\ntry { vm.runInContext("run()", vm.createContext({ run() { start(); } }), { timeout: 20 }); } catch (e) { told = e.code; }\nconsole.log(told);\n`;
     programs[`${kind}, ${size} values, too deep`] =
-      `${make(body.replace("d >= 19", "d < 0"))}\nlet told;\ntry { start(); } catch (e) { told = e.name; }\nconsole.log(told);\n`;
+      `${make(body.replace("d >= 40", "d < 0"))}\nlet told;\ntry { start(); } catch (e) { told = e.name; }\nconsole.log(told);\n`;
   }
 const files = Object.entries(programs).map(([name, text]) => [name, "program.js", text]);
 
-test.concurrent.each(files)("recursion through frames of many sizes: %s", async (_, file, program) => {
+test.concurrent.each(files)("recursion through frames of many sizes: %s", async (name, file, program) => {
   using dir = tempDir("aot-recursion-through-frames-of-many-sizes", { [file]: program });
   const directory = String(dir);
   const env = { ...bunEnv, NO_COLOR: "1" };
@@ -40,6 +41,7 @@ test.concurrent.each(files)("recursion through frames of many sizes: %s", async 
     run([bunExe(), file], directory, env),
     run([join(directory, isWindows ? "program.exe" : "program")], directory, env),
   ]);
-  expect(plain).toMatchObject({ exitCode: 0 });
+  const told = name.endsWith("too deep") ? "RangeError" : "ERR_SCRIPT_EXECUTION_TIMEOUT";
+  expect(plain).toMatchObject({ stdout: told + "\n", exitCode: 0 });
   expect(compiled).toEqual({ stdout: plain.stdout, stderr: plain.stderr, exitCode: 0 });
 });

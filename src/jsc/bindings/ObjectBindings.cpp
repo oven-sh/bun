@@ -294,6 +294,7 @@ extern "C" EncodedJSValue JSC__GetterSetter__callGetter(GetterSetter* accessor, 
 // For an array, a Map or a Set.
 extern "C" bool JSC__JSObject__mayHaveEnumerableNames(JSObject* collection)
 {
+    SharedCellLocker locker { collection };
     Structure* structure = collection->structure();
     if (structure->maxOffset() != invalidOffset || structure->hasNonReifiedStaticProperties())
         return true;
@@ -317,12 +318,17 @@ static NEVER_INLINE EncodedJSValue elementInAnyStorage(JSObject* object, uint32_
 
 extern "C" EncodedJSValue JSC__JSObject__directElement(JSObject* object, uint32_t index)
 {
+    SharedCellLocker locker { object };
     if (hasContiguous(object->indexingType()) && index < object->butterfly()->publicLength()) [[likely]]
         return JSValue::encode(object->butterfly()->contiguous().atUnsafe(index).get());
     return elementInAnyStorage(object, index);
 }
 
-extern "C" bool JSC__JSObject__hasElements(JSObject* object) { return hasIndexedProperties(object->indexingType()) && object->canHaveExistingOwnIndexedProperties(); }
+extern "C" bool JSC__JSObject__hasElements(JSObject* object)
+{
+    SharedCellLocker locker { object };
+    return hasIndexedProperties(object->indexingType()) && object->canHaveExistingOwnIndexedProperties();
+}
 
 extern "C" uint32_t JSC__JSObject__endOfDenseElements(JSObject* object) { return std::min(object->getArrayLength(), object->getVectorLength()); }
 
@@ -330,6 +336,7 @@ static SparseArrayValueMap* sparseMapOf(JSObject* object) { return hasAnyArraySt
 
 extern "C" uint32_t JSC__JSObject__sparseElementCount(JSObject* object)
 {
+    SharedCellLocker locker { object };
     SparseArrayValueMap* map = sparseMapOf(object);
     return map ? map->size() : 0;
 }
@@ -349,6 +356,7 @@ extern "C" uint32_t JSC__JSObject__copySparseIndices(JSObject* object, bool only
 // No index from `index` up to the result has an element.
 extern "C" uint32_t JSC__JSArray__skipHoles(JSArray* array, uint32_t index, uint32_t end)
 {
+    SharedCellLocker locker { array };
     for (unsigned endOfVector = std::min(end, array->getVectorLength()); index < endOfVector; ++index) {
         if (array->tryGetIndexQuickly(index))
             return index;

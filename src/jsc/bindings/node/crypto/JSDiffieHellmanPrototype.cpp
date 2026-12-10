@@ -43,41 +43,49 @@ void JSDiffieHellmanPrototype::finishCreation(JSC::VM& vm)
 // Implementation of prototype methods
 JSC_DEFINE_HOST_FUNCTION(jsDiffieHellmanProtoFuncGenerateKeys, (JSC::JSGlobalObject * globalObject, JSC::CallFrame* callFrame))
 {
+    JSC::CellLocker locker { JSC::objectToLock(callFrame->thisValue()) };
     return jsDiffieHellmanProtoFuncGenerateKeysTemplate<JSDiffieHellman>(globalObject, callFrame);
 }
 
 JSC_DEFINE_HOST_FUNCTION(jsDiffieHellmanProtoFuncComputeSecret, (JSC::JSGlobalObject * globalObject, JSC::CallFrame* callFrame))
 {
+    JSC::CellLocker locker { JSC::objectToLock(callFrame->thisValue()) };
     return jsDiffieHellmanProtoFuncComputeSecretTemplate<JSDiffieHellman>(globalObject, callFrame);
 }
 
 JSC_DEFINE_HOST_FUNCTION(jsDiffieHellmanProtoFuncGetPrime, (JSC::JSGlobalObject * globalObject, JSC::CallFrame* callFrame))
 {
+    JSC::CellLocker locker { JSC::objectToLock(callFrame->thisValue()) };
     return jsDiffieHellmanProtoFuncGetPrimeTemplate<JSDiffieHellman>(globalObject, callFrame);
 }
 
 JSC_DEFINE_HOST_FUNCTION(jsDiffieHellmanProtoFuncGetGenerator, (JSC::JSGlobalObject * globalObject, JSC::CallFrame* callFrame))
 {
+    JSC::CellLocker locker { JSC::objectToLock(callFrame->thisValue()) };
     return jsDiffieHellmanProtoFuncGetGeneratorTemplate<JSDiffieHellman>(globalObject, callFrame);
 }
 
 JSC_DEFINE_HOST_FUNCTION(jsDiffieHellmanProtoFuncGetPublicKey, (JSC::JSGlobalObject * globalObject, JSC::CallFrame* callFrame))
 {
+    JSC::CellLocker locker { JSC::objectToLock(callFrame->thisValue()) };
     return jsDiffieHellmanProtoFuncGetPublicKeyTemplate<JSDiffieHellman>(globalObject, callFrame);
 }
 
 JSC_DEFINE_HOST_FUNCTION(jsDiffieHellmanProtoFuncGetPrivateKey, (JSC::JSGlobalObject * globalObject, JSC::CallFrame* callFrame))
 {
+    JSC::CellLocker locker { JSC::objectToLock(callFrame->thisValue()) };
     return jsDiffieHellmanProtoFuncGetPrivateKeyTemplate<JSDiffieHellman>(globalObject, callFrame);
 }
 
 JSC_DEFINE_HOST_FUNCTION(jsDiffieHellmanProtoFuncSetPublicKey, (JSC::JSGlobalObject * globalObject, JSC::CallFrame* callFrame))
 {
+    JSC::CellLocker locker { JSC::objectToLock(callFrame->thisValue()) };
     return jsDiffieHellmanProtoFuncSetPublicKeyTemplate<JSDiffieHellman>(globalObject, callFrame);
 }
 
 JSC_DEFINE_HOST_FUNCTION(jsDiffieHellmanProtoFuncSetPrivateKey, (JSC::JSGlobalObject * globalObject, JSC::CallFrame* callFrame))
 {
+    JSC::CellLocker locker { JSC::objectToLock(callFrame->thisValue()) };
     return jsDiffieHellmanProtoFuncSetPrivateKeyTemplate<JSDiffieHellman>(globalObject, callFrame);
 }
 

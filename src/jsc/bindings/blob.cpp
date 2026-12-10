@@ -9,6 +9,7 @@ using Bun::Bindgen::Generated::JSBlob;
 
 JSC::JSValue toJS(JSC::JSGlobalObject* lexicalGlobalObject, JSDOMGlobalObject* globalObject, WebCore::Blob& impl)
 {
+    Bun::NativeLocker locker { impl };
     if (auto* wrapper = impl.wrapper())
         return wrapper;
 

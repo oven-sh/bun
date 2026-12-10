@@ -354,6 +354,7 @@ static bool isReservedWebSocketUpgradeHeader(WebCore::HTTPHeaderName name)
 template<bool forWebSocketUpgrade = false, typename Response>
 static void writeFetchHeadersToUWSResponse(WebCore::FetchHeaders& headers, Response* res)
 {
+    Bun::NativeLocker locker { headers };
     auto& internalHeaders = headers.internalHeaders();
 
     for (auto& value : internalHeaders.getSetCookieHeaders()) {

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "root.h"
+#include "SharedNative.h"
 #include <JavaScriptCore/DeferGC.h>
 #include <JavaScriptCore/JSFunction.h>
 #include <JavaScriptCore/VM.h>
@@ -172,7 +173,7 @@ struct napi_async_cleanup_hook_handle__ {
     } while (0)
 
 // Named this way so we can manipulate napi_env values directly (since napi_env is defined as a pointer to struct napi_env__)
-struct NapiEnv : public WTF::RefCounted<NapiEnv> {
+struct NapiEnv : public Bun::SharedRefCounted<NapiEnv> {
     WTF_MAKE_STRUCT_TZONE_ALLOCATED(NapiEnv);
 
 public:
@@ -429,6 +430,9 @@ public:
         delete handle;
     }
 
+    // Any thread can drop the last reference to a string or a buffer.
+    bool isOnOtherThread() const { return JSC::threadsEnabled() && !m_vm.apiLock().currentThreadIsHoldingLock(); }
+
     bool inGC() const
     {
         return this->vm().isCollectorBusyOnCurrentThread();
@@ -457,7 +461,7 @@ public:
         }
 
         // A collection's end phase can run on the collector thread; an addon's finalizer only ever runs on the JS thread.
-        if (inGC() && (mustDeferFinalizers() || WTF::Thread::mayBeGCThread())) {
+        if (isOnOtherThread() || (inGC() && (mustDeferFinalizers() || WTF::Thread::mayBeGCThread()))) {
             Bun__napi_enqueue_finalizer(this, finalize_cb, data, finalize_hint);
         } else {
             finalize_cb(this, data, finalize_hint);
@@ -797,7 +801,7 @@ public:
     JSC::JSValue value() const
     {
         if (refCount == 0 && !m_isEternal) {
-            return weakValueRef.get();
+            return Bun::cellOfStandIn(weakValueRef.get());
         }
 
         return strongRef.get();
@@ -811,7 +815,7 @@ public:
 
         // Like Node's Reference::SetWeak(), a value that cannot be held weakly is released once the count reaches zero.
         if (can_be_weak) {
-            weakValueRef = JSC::Weak<JSCell>(value.asCell(), &Napi::NapiRefWeakHandleOwner::weakValueHandleOwner(), this);
+            weakValueRef = JSC::Weak<JSCell>(Bun::standInOnThisThread(env->globalObject(), value.asCell()), &Napi::NapiRefWeakHandleOwner::weakValueHandleOwner(), this);
         }
 
         if (value.isSymbol()) {

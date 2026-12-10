@@ -219,8 +219,8 @@ JSC_DEFINE_HOST_FUNCTION(jsFunctionNodeHTTPServerSocketCopyAccessors, (JSC::JSGl
     };
     std::array<Accessor, 3> accessors;
     size_t count = 0;
-    CellLocker toLocker { to };
-    SharedCellLocker fromLocker { from };
+    JSC::CellLocker toLocker { to };
+    JSC::SharedCellLocker fromLocker { from };
     from->structure()->forEachProperty(vm, [&](const JSC::PropertyTableEntry& entry) {
         if (entry.attributes() & JSC::PropertyAttribute::Accessor) {
             accessors[count++] = { JSC::Identifier::fromUid(vm, entry.key()), uncheckedDowncast<JSC::GetterSetter>(from->getDirect(entry.offset())), entry.attributes() };

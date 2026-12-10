@@ -799,6 +799,12 @@ pub extern "C" fn Bun__VmHandle__wake(r: &Shared) {
     r.wake()
 }
 
+/// Any thread. The task is dropped if the VM is closed.
+#[unsafe(no_mangle)]
+extern "C" fn Bun__VmHandle__postTask(r: &Shared, task: crate::cpp_task::CppTask) {
+    drop(r.post::<crate::cpp_task::CppTask>(task));
+}
+
 /// Any thread: Node's `can_call_into_js()`.
 #[unsafe(no_mangle)]
 pub extern "C" fn Bun__VmHandle__scriptAllowed(r: &Shared) -> bool {

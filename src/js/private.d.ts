@@ -1389,6 +1389,7 @@ interface $BunModules {
   "bun:ffi": $ModuleValue<typeof import("./bun/ffi")>;
   "bun:sql": $ModuleValue<typeof import("./bun/sql")>;
   "bun:sqlite": $ModuleValue<typeof import("./bun/sqlite")>;
+  "bun:undici": $ModuleValue<typeof import("./bun/undici")>;
   "internal/abort_listener": $ModuleValue<typeof import("./internal/abort_listener")>;
   "internal/assert/assertion_error": $ModuleValue<typeof import("./internal/assert/assertion_error")>;
   "internal/assert/calltracker": $ModuleValue<typeof import("./internal/assert/calltracker")>;
@@ -1590,7 +1591,6 @@ interface $BunModules {
   "node:worker_threads": $ModuleValue<typeof import("./node/worker_threads")>;
   "node:zlib": $ModuleValue<typeof import("./node/zlib")>;
   "node:zlib/iter": $ModuleValue<typeof import("./node/zlib.iter")>;
-  "undici": $ModuleValue<typeof import("./thirdparty/undici")>;
   "ws": $ModuleValue<typeof import("./thirdparty/ws")>;
 }
 // The default matters: without one TypeScript takes the pattern of `const { a } = require("x")` as the call's return type while it infers T, which resolves `$BunModules[keyof $BunModules]`: every module then depends on every other.

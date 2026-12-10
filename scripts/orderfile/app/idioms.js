@@ -118,7 +118,7 @@ export const features = {
     sink += secure ? 1 : 0;
   },
   async idm_undici() {
-    const undici = await import("undici");
+    const undici = await import("bun:undici");
     sink += Object.keys(undici).length;
     sink += typeof undici.fetch === "function";
   },

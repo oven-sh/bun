@@ -1,4 +1,4 @@
-use bun_resolve_builtins::HardcodedModule::BUN_ALIASES;
+use bun_resolve_builtins::HardcodedModule::{BUN_ALIASES, BUN_FALLBACKS};
 use bun_sema::atom::{Atom, Interner};
 use bun_sema::bind::{Binding, BindingInitializer, Bound, Parent, SymbolId};
 use bun_sema::fold::{Constant, FoldedValue, find_export_of_path_module};
@@ -322,8 +322,9 @@ pub(super) fn find_library_modules_that_entries_may_answer(
                 }
             })
     };
-    let names = BUN_ALIASES.iter().copied().flatten().map(|entry| entry.0);
+    let names = BUN_ALIASES.iter().copied().flatten().chain(BUN_FALLBACKS);
     let mut modules: Vec<RuntimeModule> = names
+        .map(|entry| entry.0)
         .filter(|name| may_be(name))
         .filter_map(find_module_stored_under)
         .collect();

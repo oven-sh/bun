@@ -24,7 +24,7 @@ test("an entry under one of Bun's own names", async () => {
   console.log("| CASE by a name:", require(name).fake, import.meta.require("bun:sqlite").fake);
   delete require.cache["bun:sqlite"];
   delete require.cache.ws;
-  delete require.cache.undici;
+  delete require.cache[require.resolve("undici")];
   console.log("| CASE deleted:", typeof require("bun:sqlite").Database, required.seen());
   require.cache.bun = { exports: { fake: "bun" } };
   console.log("| CASE bun:", require("bun").fake, typeof require("bun").file);

@@ -58,8 +58,8 @@ describe.concurrent("a native module whose name is written out for a require tha
   });
 
   test("a key of one word is a field of the program's own and keeps none", async () => {
-    expect(await saysOf("undici", asks(`"undici"`))).toEqual(["kept"]);
-    expect(await saysOf("undici", asksForKeyOf(`{ undici: 1 }`))).toEqual(["removed"]);
+    expect(await saysOf("bun:undici", asks(`"undici"`))).toEqual(["kept"]);
+    expect(await saysOf("bun:undici", asksForKeyOf(`{ undici: 1 }`))).toEqual(["removed"]);
   });
 
   test("a name that comes at run time keeps none", async () => {

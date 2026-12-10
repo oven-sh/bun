@@ -21,6 +21,8 @@ pub enum HardcodedModule {
     BunTest,
     #[strum(serialize = "bun:test/vitest")]
     BunTestVitest,
+    #[strum(serialize = "bun:undici")]
+    Undici,
     #[strum(serialize = "bun:wrap")]
     BunWrap,
     #[strum(serialize = "bun:sqlite")]
@@ -121,8 +123,6 @@ pub enum HardcodedModule {
     NodeWorkerThreads,
     #[strum(serialize = "node:punycode")]
     NodePunycode,
-    #[strum(serialize = "undici")]
-    Undici,
     #[strum(serialize = "ws")]
     Ws,
     #[strum(serialize = "isomorphic-fetch")]
@@ -215,6 +215,7 @@ bun_core::comptime_string_map! {
         b"bun:main" => HardcodedModule::BunMain,
         b"bun:test" => HardcodedModule::BunTest,
         b"bun:test/vitest" => HardcodedModule::BunTestVitest,
+        b"bun:undici" => HardcodedModule::Undici,
         b"bun:sqlite" => HardcodedModule::BunSqlite,
         b"bun:wrap" => HardcodedModule::BunWrap,
         b"bun:internal-for-testing" => HardcodedModule::BunInternalForTesting,
@@ -300,7 +301,6 @@ bun_core::comptime_string_map! {
 
         b"node-fetch" => HardcodedModule::NodeFetch,
         b"isomorphic-fetch" => HardcodedModule::IsomorphicFetch,
-        b"undici" => HardcodedModule::Undici,
         b"ws" => HardcodedModule::Ws,
         b"@vercel/fetch" => HardcodedModule::VercelFetch,
         b"utf-8-validate" => HardcodedModule::Utf8Validate,
@@ -718,6 +718,7 @@ const BUN_EXTRA_ALIAS_KVS: &[AliasKv] = &[
     entry!("bun:jsc"),
     entry!("bun:main"),
     entry!("bun:sqlite"),
+    entry!("bun:undici"),
     entry!("bun:wrap"),
     entry!("bun:internal-for-testing"),
     (
@@ -750,7 +751,6 @@ const BUN_EXTRA_ALIAS_KVS: &[AliasKv] = &[
     entry!("@vercel/fetch"),
     entry!("isomorphic-fetch"),
     entry!("node-fetch"),
-    entry!("undici"),
     entry!("utf-8-validate"),
     entry!("ws"),
     (
@@ -797,7 +797,7 @@ const BUN_EXTRA_ALIAS_KVS: &[AliasKv] = &[
     (
         b"next/dist/compiled/undici",
         Alias {
-            path: zstr!("undici"),
+            path: zstr!("bun:undici"),
             tag: import_record::Tag::Builtin,
             node_builtin: false,
             node_only_prefix: false,
@@ -832,6 +832,38 @@ const _: () = {
     while i < BUN_TEST_EXTRA_ALIAS_KVS.len() {
         assert!(import_record::is_test_module(BUN_TEST_EXTRA_ALIAS_KVS[i].0));
         i += 1;
+    }
+};
+
+/// npm package names that the resolver looks for in node_modules first. The built-in stands in
+/// only when no such package is installed (`Alias::fallback`).
+pub const BUN_FALLBACKS: &[AliasKv] = &[(
+    b"undici",
+    Alias {
+        path: zstr!("bun:undici"),
+        tag: import_record::Tag::Builtin,
+        node_builtin: false,
+        node_only_prefix: false,
+    },
+)];
+
+// `Alias::get` answers before the resolver looks on disk, so a name in both tables would never reach node_modules.
+const _: () = {
+    let mut fallback = 0;
+    while fallback < BUN_FALLBACKS.len() {
+        let mut table = 0;
+        while table < BUN_TEST_ALIASES.len() {
+            let mut row = 0;
+            while row < BUN_TEST_ALIASES[table].len() {
+                assert!(!bun_core::const_bytes_eq(
+                    BUN_FALLBACKS[fallback].0,
+                    BUN_TEST_ALIASES[table][row].0
+                ));
+                row += 1;
+            }
+            table += 1;
+        }
+        fallback += 1;
     }
 };
 
@@ -959,6 +991,24 @@ impl Alias {
             return lookup(&NODE_ALIAS_MAP, name);
         }
         None
+    }
+
+    /// The built-in that stands in for the npm package `name` when the resolver finds no such
+    /// package. The resolver asks this after the node_modules walk misses.
+    pub fn fallback(name: &[u8], target: Target) -> Option<Alias> {
+        if !target.is_bun() {
+            return None;
+        }
+        BUN_FALLBACKS
+            .iter()
+            .find(|(fallback_name, _)| *fallback_name == name)
+            .map(|(_, alias)| *alias)
+    }
+
+    /// For a `name` that is known to have resolved to a built-in, or that may: what `get` answers, or
+    /// else the built-in that stands in for the package of that name.
+    pub fn get_or_fallback(name: &[u8], target: Target, cfg: Cfg) -> Option<Alias> {
+        Self::get(name, target, cfg).or_else(|| Self::fallback(name, target))
     }
 
     /// Programs import `bun:fs` (#16883), so `bun:` + a bare Node builtin name means that builtin.

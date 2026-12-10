@@ -22,7 +22,7 @@ it("undici", () => {
     globalThis.URLSearchParams =
       42 as any;
 
-  const undici = require("undici");
+  const undici = require("bun:undici");
   expect(undici).toBeDefined();
   expect(undici.Response).toBe(Response);
   expect(undici.Request).toBe(Request);

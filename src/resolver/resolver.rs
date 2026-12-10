@@ -1422,6 +1422,12 @@ impl<'a> Resolver<'a> {
                         file_name, kind,
                     ));
                 }
+                // With folders given, the executable has not been asked yet: resolve_without_symlinks() asks it from each.
+                if !looks_from_given_folders
+                    && let Some(fallback) = this.fallback_before_disk(source_dir, import_path, kind)
+                {
+                    return ResultUnion::Success(Self::result_of_builtin(fallback, kind));
+                }
                 if specifier_is_embedded_path
                     || ::bun_options_types::standalone_path::is_bun_standalone_file_path(source_dir)
                 {
@@ -1614,10 +1620,64 @@ impl<'a> Resolver<'a> {
                 ResultUnion::Failure(e)
             }
             ResultUnion::NotFound => {
+                if let Some(fallback) = this.fallback_builtin(import_path, kind) {
+                    let _ = this.flush_debug_logs(FlushMode::Success);
+                    return ResultUnion::Success(Self::result_of_builtin(fallback, kind));
+                }
                 let _ = this.flush_debug_logs(FlushMode::Fail);
                 ResultUnion::NotFound
             }
         }
+    }
+
+    /// `fallback_builtin` for a compiled program that runs no code from disk, once the executable has been asked:
+    /// a package that such a program finds on disk is one that it cannot load, so the disk is not searched.
+    /// A name that the build left outside (`--external`) is loaded from disk, so the disk is searched for it.
+    fn fallback_before_disk(
+        &self,
+        source_dir: &[u8],
+        name: &[u8],
+        kind: ast::ImportKind,
+    ) -> Option<HardcodedAlias> {
+        let program = self.standalone_module_graph?.compiled_program()?;
+        if program.allows_code_from_disk || program.leaves_outside(source_dir, name) {
+            return None;
+        }
+        self.fallback_builtin(name, kind)
+    }
+
+    /// The import is rewritten to the name of the built-in module.
+    fn result_of_builtin(builtin: HardcodedAlias, kind: ast::ImportKind) -> Result<'static> {
+        Result {
+            import_kind: kind,
+            path_pair: PathPair {
+                primary: Path::init(builtin.path.as_bytes()),
+                secondary: None,
+            },
+            module_type: options::ModuleType::Cjs,
+            primary_side_effects_data: SideEffects::NoSideEffectsPureData,
+            flags: ResultFlags::IS_EXTERNAL | ResultFlags::REWRITE_IMPORT_PATH,
+            ..Default::default()
+        }
+    }
+
+    /// The built-in that stands in for the npm package `name`, for a caller that has just failed to find
+    /// that package on disk. See `HardcodedAlias::fallback`.
+    fn fallback_builtin(&self, name: &[u8], kind: ast::ImportKind) -> Option<HardcodedAlias> {
+        if !matches!(
+            kind,
+            ast::ImportKind::Stmt
+                | ast::ImportKind::Require
+                | ast::ImportKind::Dynamic
+                | ast::ImportKind::RequireResolve
+        ) {
+            return None;
+        }
+        // The VM asks again with this flag cleared, to look in the executable. That answer comes first.
+        if self.resolves_for_code_from_disk {
+            return None;
+        }
+        HardcodedAlias::fallback(name, self.opts.target)
     }
 
     pub fn resolve<'r>(
@@ -2119,6 +2179,7 @@ impl<'a> Resolver<'a> {
 
             if let Some(custom_paths) = self.custom_dir_paths {
                 bun_core::hint::cold();
+                let stands_in = self.fallback_before_disk(source_dir, import_path, kind);
                 for custom_path in custom_paths {
                     let custom_utf8 = custom_path.to_utf8();
                     // From each folder in its turn. From a folder on disk: the disk, as in an executable built without --aot, then what the executable
@@ -2126,11 +2187,15 @@ impl<'a> Resolver<'a> {
                     let given = custom_utf8.slice();
                     let is_of_executable =
                         ::bun_options_types::standalone_path::is_bun_standalone_file_path(given);
-                    if is_of_executable
+                    if (is_of_executable || stands_in.is_some())
                         && let Some(answer) =
                             self.look_in_executable_from_given_folder(given, import_path, kind)
                     {
                         return answer;
+                    }
+                    // The caller makes the built-in of a miss.
+                    if stands_in.is_some() {
+                        continue;
                     }
                     let on_disk = self.folder_on_disk_of_given_folder(given);
                     match self.check_package_path(&on_disk, import_path, kind, global_cache) {
@@ -2973,6 +3038,10 @@ impl<'a> Resolver<'a> {
                 let manager = this.get_package_manager_for(source_dir_info.abs_path);
                 let manager_ptr: *mut dyn AutoInstaller = match manager {
                     Ok(pm) => pm,
+                    // Auto-install is off. A built-in stands in for this package, so that is not an error.
+                    Err(_) if HardcodedAlias::fallback(import_path, this.opts.target).is_some() => {
+                        break 'load_module_from_cache;
+                    }
                     Err(err) => {
                         // One-time init reads the top-level directory, which
                         // can fail at runtime (cwd deleted, EACCES, a dropped
@@ -3165,6 +3234,14 @@ impl<'a> Resolver<'a> {
                     let resolution: Resolution = 'brk: {
                         if resolved_package_id == Install::INVALID_PACKAGE_ID {
                             if dependency_version.tag() == Dependency::version::Tag::Uninitialized {
+                                // No package.json, no lockfile and no version in the specifier asks for this package. A built-in
+                                // stands in for it, so the registry is not asked for its latest version.
+                                if esm_ref.version.is_empty()
+                                    && HardcodedAlias::fallback(import_path, this.opts.target)
+                                        .is_some()
+                                {
+                                    break 'load_module_from_cache;
+                                }
                                 let sliced_string =
                                     Semver::SlicedString::init(esm.version, esm.version);
                                 string_buf = esm.version;
@@ -4848,7 +4925,7 @@ impl<'a> Resolver<'a> {
                 }
             }
 
-            return this.load_node_modules(
+            let status = this.load_node_modules(
                 &esm_resolution.path,
                 kind,
                 dir_info,
@@ -4856,6 +4933,20 @@ impl<'a> Resolver<'a> {
                 WrittenIn::ImportsField,
                 out,
             );
+            if matches!(status, MatchStatus::NotFound)
+                && let Some(fallback) = this.fallback_builtin(&esm_resolution.path, kind)
+            {
+                *out = MatchResult {
+                    path_pair: PathPair {
+                        primary: Fs::Path::init(fallback.path.as_bytes()),
+                        secondary: None,
+                    },
+                    is_external: true,
+                    ..Default::default()
+                };
+                return MatchStatus::Success;
+            }
+            return status;
         }
 
         this.handle_esm_resolution(

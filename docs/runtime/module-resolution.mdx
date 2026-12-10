@@ -297,22 +297,48 @@ await Bun.build({
 
 Bun includes its own implementation of a few npm packages. When you import one of the following specifiers, Bun loads the built-in module. Bun does this even when the package is installed in `node_modules`.
 
-| Specifier                                                                             | Built-in module                                                                                                                |
-| ------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------ |
-| `undici`                                                                              | `fetch`, `Request`, `Response`, `Headers`, `FormData`, `File`, and `WebSocket` are Bun's own. `request()` calls Bun's `fetch`. |
-| `node-fetch`                                                                          | A wrapper around Bun's `fetch`. `response.body` is a Node.js `Readable` stream, as in `node-fetch`.                            |
-| `isomorphic-fetch`                                                                    | Bun's `fetch`.                                                                                                                 |
-| `@vercel/fetch`                                                                       | A wrapper around Bun's `fetch`.                                                                                                |
-| `ws`, `ws/lib/websocket`                                                              | `WebSocket` and `WebSocketServer`, built on Bun's native WebSocket client and server.                                          |
-| `utf-8-validate`                                                                      | The same native function as `isUtf8()` in `node:buffer`.                                                                       |
-| `abort-controller`, `abort-controller/polyfill`                                       | The global `AbortController` and `AbortSignal`.                                                                                |
-| `next/dist/compiled/undici`, `next/dist/compiled/node-fetch`, `next/dist/compiled/ws` | The same built-in modules as `undici`, `node-fetch`, and `ws`.                                                                 |
+| Specifier                                                                             | Built-in module                                                                                     |
+| ------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------- |
+| `node-fetch`                                                                          | A wrapper around Bun's `fetch`. `response.body` is a Node.js `Readable` stream, as in `node-fetch`. |
+| `isomorphic-fetch`                                                                    | Bun's `fetch`.                                                                                      |
+| `@vercel/fetch`                                                                       | A wrapper around Bun's `fetch`.                                                                     |
+| `ws`, `ws/lib/websocket`                                                              | `WebSocket` and `WebSocketServer`, built on Bun's native WebSocket client and server.               |
+| `utf-8-validate`                                                                      | The same native function as `isUtf8()` in `node:buffer`.                                            |
+| `abort-controller`, `abort-controller/polyfill`                                       | The global `AbortController` and `AbortSignal`.                                                     |
+| `next/dist/compiled/undici`, `next/dist/compiled/node-fetch`, `next/dist/compiled/ws` | The built-in modules `bun:undici`, `node-fetch`, and `ws`.                                          |
 
-A built-in module does not implement every API of the package it replaces. For example, the built-in `undici` exports `Agent`, `Pool`, `Client`, `ProxyAgent`, and `MockAgent` so that imports succeed. These classes do not manage connections, and `fetch` ignores the `dispatcher` option. `stream()`, `pipeline()`, `connect()`, and `upgrade()` throw an error. If your code needs an API that is missing, [open an issue](https://bun.com/issues).
+A built-in module does not implement every API of the package it replaces. If your code needs an API that is missing, [open an issue](https://bun.com/issues).
 
-Bun matches the whole specifier. Any other subpath, such as `undici/package.json`, resolves to the installed package. For a replaced specifier, `require.resolve()` and `import.meta.resolve()` return the name of the built-in module instead of a file path. For example, both `"undici"` and `"next/dist/compiled/undici"` resolve to `"undici"`.
+Bun matches the whole specifier. Any other subpath, such as `ws/package.json`, resolves to the installed package. For a replaced specifier, `require.resolve()` and `import.meta.resolve()` return the name of the built-in module instead of a file path. For example, both `"ws"` and `"next/dist/compiled/ws"` resolve to `"ws"`.
 
 [`bun build`](/bundler) applies the same replacement when the target is `bun`, and leaves the import in the bundle. With `--target=node` or `--target=browser`, `bun build` bundles the copy in `node_modules`.
+
+#### `undici`
+
+Bun resolves `undici` like any other package. When `undici` is installed in `node_modules`, `import "undici"` loads the installed package, as in Node.js. `fetch` and `request` of the installed package use its own dispatchers, so the `dispatcher` option, `Agent`, `Pool`, `MockAgent`, and `setGlobalDispatcher()` work.
+
+When `undici` is not installed, Bun loads a built-in module in its place, and does not download the package. The name of this module is `bun:undici`:
+
+```ts
+// with undici in node_modules
+require.resolve("undici"); // => "/path/to/project/node_modules/undici/index.js"
+
+// without
+require.resolve("undici"); // => "bun:undici"
+```
+
+In `bun:undici`, `fetch`, `Request`, `Response`, `Headers`, `FormData`, `File`, and `WebSocket` are Bun's own, and `request()` calls Bun's `fetch`. It exports `Agent`, `Pool`, `Client`, `ProxyAgent`, and `MockAgent` so that imports succeed. These classes do not manage connections, and `fetch` ignores the `dispatcher` option. `stream()`, `pipeline()`, `connect()`, and `upgrade()` throw an error.
+
+The installed package is a separate HTTP client, as it is in Node.js. Its classes are not Bun's own:
+
+- Its `Response` is not an instance of the global `Response`. `Bun.serve` does not send one that a `fetch` handler returns. Convert it first: `new Response(res.body, res)`.
+- Its `fetch` does not accept a global `Request` or a global `FormData`. Pass a URL, and use the `Request` and `FormData` of the package.
+- Its `fetch` and `request` do not read `HTTP_PROXY`, `HTTPS_PROXY`, or `NO_PROXY`, and do not read options that only Bun's `fetch` has, such as `proxy` and `tls`. For a proxy from the environment, call `setGlobalDispatcher(new EnvHttpProxyAgent())`.
+- A package that assigns the classes of `undici` to `globalThis` replaces Bun's `fetch`, `Request`, `Response`, `Headers`, and `FormData` for the whole process.
+
+To use Bun's implementation when the package is installed, import `bun:undici`.
+
+`bun build --target=bun` follows the same rule at build time. It bundles an installed `undici`. Without the package, it leaves an import of `bun:undici` in the bundle. A bundle or a compiled executable looks for a name that it computes, as in `require(name)`, when it runs. Then `bun:undici` stands in if the folder it runs in has no `undici`. An executable built with `--aot` loads no code from disk, so there `bun:undici` stands in for an `undici` that was not compiled in.
 
 ---
 

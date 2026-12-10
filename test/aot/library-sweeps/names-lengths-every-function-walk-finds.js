@@ -111,7 +111,7 @@ visit(require("node:v8"), "node:v8");
 visit(require("node:vm"), "node:vm");
 visit(require("node:worker_threads"), "node:worker_threads");
 visit(require("node:zlib"), "node:zlib");
-visit(require("undici"), "undici");
+visit(require("bun:undici"), "bun:undici");
 visit(require("utf-8-validate"), "utf-8-validate");
 visit(require("ws"), "ws");
 

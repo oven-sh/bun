@@ -195,7 +195,8 @@ fn load_of(tree: &Tree<'_, '_>, expression: ExprId) -> Option<Load> {
         ExprKind::String(_) | ExprKind::Template { .. }
     );
     let specifier = tree.text(tree.between_quotes(path));
-    if is_quoted && Alias::has(specifier, Target::Bun, Cfg::default()) {
+    // No resolution is at hand here. The name of a package that a built-in stands in for reads as that built-in.
+    if is_quoted && Alias::get_or_fallback(specifier, Target::Bun, Cfg::default()).is_some() {
         return Some(Load::BuiltinModule);
     }
     match Loader::from_string(bun_paths::extension(specifier)) {

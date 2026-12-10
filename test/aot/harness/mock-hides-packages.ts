@@ -135,7 +135,7 @@ test("t", () => {
     "lib.mjs": `import "ws";\nimport "undici";\nimport "./hidden.mjs";\nexport let v = "real v";\n`,
     "hidden.mjs": `console.log("SEEN hidden runs");\n`,
     "a.test.cjs": inCommonJSTest(
-      `console.log("SEEN listed", Object.keys(require.cache).map(key => require("node:path").basename(key)).filter(key => /^(hidden|lib|main|ws|undici)/.test(key)).sort().join());`,
+      `console.log("SEEN listed", Object.keys(require.cache).map(key => require("node:path").basename(key)).filter(key => /^(hidden|lib|main|ws|undici|bun:undici)/.test(key)).sort().join());`,
     ),
   },
   "a data file comes in the form that is asked for": {

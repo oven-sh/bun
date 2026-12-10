@@ -1,8 +1,13 @@
 import { afterAll, beforeAll, describe, expect, it } from "bun:test";
+import { autoInstallTempDir, bunEnv, bunExe, tempDir } from "harness";
 import diagnosticsChannel from "node:diagnostics_channel";
+import { once as onceEvent } from "node:events";
+import http from "node:http";
+import { join } from "node:path";
 import { Readable } from "node:stream";
-// @ts-ignore undici 5's types don't declare ping()
-import { ping, request, errors as undiciErrors, fetch as undiciFetch, WebSocket as UndiciWebSocket } from "undici";
+// These tests are for the built-in module. A bare "undici" here is the package in test/node_modules.
+// @ts-ignore bun-types declares no "bun:undici"
+import { ping, request, errors as undiciErrors, fetch as undiciFetch, WebSocket as UndiciWebSocket } from "bun:undici";
 
 import { createServer } from "../../../http-test-server";
 
@@ -752,5 +757,268 @@ describe.concurrent("WebSocket ping", () => {
     } finally {
       ws.close();
     }
+  });
+});
+
+// A bare "undici" is the package that is installed for the importer. The built-in module stands in
+// under the key "bun:undici" when there is no such package.
+describe.concurrent('a bare "undici"', () => {
+  const installed = {
+    "node_modules/undici/package.json": `{ "name": "undici", "version": "99.0.0", "main": "index.js" }`,
+    "node_modules/undici/index.js": `module.exports = { marker: "installed" };`,
+    "node_modules/dep/package.json": `{ "name": "dep", "version": "1.0.0", "main": "index.js" }`,
+    "node_modules/dep/index.js": `module.exports = require("undici").marker;`,
+    "node_modules/dep/node_modules/undici/package.json": `{ "name": "undici", "version": "98.0.0", "main": "index.js" }`,
+    "node_modules/dep/node_modules/undici/index.js": `module.exports = { marker: "nested" };`,
+  };
+  // A "node_modules" folder turns auto-install off, so these tests ask no registry.
+  const notInstalled = {
+    "node_modules/dep/package.json": `{ "name": "dep", "version": "1.0.0", "main": "index.js" }`,
+    "node_modules/dep/index.js": `module.exports = typeof require("undici").request === "function" ? "built-in" : "unknown";`,
+  };
+  const say = `const say = m => m.marker ?? (typeof m.request === "function" ? "built-in" : "unknown");`;
+
+  async function run(cwd: string, ...cmd: string[]) {
+    await using proc = Bun.spawn({ cmd, cwd, env: bunEnv, stdout: "pipe", stderr: "pipe" });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    return { stdout, stderr, exitCode };
+  }
+
+  // https://github.com/oven-sh/bun/issues/50395
+  it("fetch() of the installed package calls dispatch() of its dispatcher", async () => {
+    // test/node_modules has the package.
+    const { Agent, Dispatcher, fetch } = require("undici");
+    const server = http.createServer((req, res) => res.end("reached the server")).listen(0, "127.0.0.1");
+    await onceEvent(server, "listening");
+    // A port that nothing listens on.
+    const closed = http.createServer().listen(0, "127.0.0.1");
+    await onceEvent(closed, "listening");
+    const unreachable = `http://127.0.0.1:${(closed.address() as any).port}`;
+    closed.close();
+    await onceEvent(closed, "close");
+
+    const dispatched: string[] = [];
+    class RewriteOrigin extends Dispatcher {
+      agent = new Agent();
+      dispatch(options: any, handler: any) {
+        dispatched.push(String(options.origin));
+        return this.agent.dispatch(
+          { ...options, origin: `http://127.0.0.1:${(server.address() as any).port}` },
+          handler,
+        );
+      }
+    }
+    const dispatcher = new RewriteOrigin();
+    try {
+      const response = await fetch(unreachable + "/", { dispatcher });
+      expect({ status: response.status, body: await response.text(), dispatched }).toEqual({
+        status: 200,
+        body: "reached the server",
+        dispatched: [unreachable],
+      });
+    } finally {
+      await dispatcher.agent.close();
+      server.close();
+    }
+  });
+
+  const entry = `
+    import { createRequire, isBuiltin, builtinModules } from "node:module";
+    import * as statically from "undici";
+    import * as throughImports from "#undici";
+    import * as ofNext from "next/dist/compiled/undici";
+    import * as standIn from "bun:undici";
+    ${say}
+    const require = createRequire(import.meta.url);
+    const where = path => (path.includes("node_modules") ? "node_modules" : path);
+    console.log(JSON.stringify({
+      import: say(statically),
+      dynamicImport: say(await import("undici")),
+      require: say(require("undici")),
+      packageImports: say(throughImports),
+      nested: require("dep"),
+      "next/dist/compiled/undici": say(ofNext),
+      "bun:undici": say(standIn),
+      "require.resolve": where(require.resolve("undici")),
+      "import.meta.resolve": where(import.meta.resolve("undici")),
+      "Bun.resolveSync": where(Bun.resolveSync("undici", import.meta.dir)),
+      isBuiltin: isBuiltin("undici"),
+      builtinModules: builtinModules.includes("undici"),
+      'isBuiltin("bun:undici")': isBuiltin("bun:undici"),
+      'builtinModules has "bun:undici"': builtinModules.includes("bun:undici"),
+      getBuiltinModule: typeof process.getBuiltinModule("undici"),
+      "require.resolve.paths": Array.isArray(require.resolve.paths("undici")),
+    }));
+  `;
+  const packageJson = `{ "name": "app", "imports": { "#undici": "undici" } }`;
+
+  it("is the installed package", async () => {
+    using dir = tempDir("undici-installed", { ...installed, "package.json": packageJson, "entry.mjs": entry });
+    const { stdout, stderr, exitCode } = await run(String(dir), bunExe(), "entry.mjs");
+    expect({ stdout: stdout && JSON.parse(stdout), stderr, exitCode }).toEqual({
+      stdout: {
+        import: "installed",
+        dynamicImport: "installed",
+        require: "installed",
+        packageImports: "installed",
+        nested: "nested",
+        "next/dist/compiled/undici": "built-in",
+        "bun:undici": "built-in",
+        "require.resolve": "node_modules",
+        "import.meta.resolve": "node_modules",
+        "Bun.resolveSync": "node_modules",
+        isBuiltin: false,
+        builtinModules: false,
+        'isBuiltin("bun:undici")': true,
+        'builtinModules has "bun:undici"': false,
+        getBuiltinModule: "undefined",
+        "require.resolve.paths": true,
+      },
+      stderr: "",
+      exitCode: 0,
+    });
+  });
+
+  it("is the built-in module when the package is not installed", async () => {
+    using dir = tempDir("undici-not-installed", { ...notInstalled, "package.json": packageJson, "entry.mjs": entry });
+    const { stdout, stderr, exitCode } = await run(String(dir), bunExe(), "entry.mjs");
+    expect({ stdout: stdout && JSON.parse(stdout), stderr, exitCode }).toEqual({
+      stdout: {
+        import: "built-in",
+        dynamicImport: "built-in",
+        require: "built-in",
+        packageImports: "built-in",
+        nested: "built-in",
+        "next/dist/compiled/undici": "built-in",
+        "bun:undici": "built-in",
+        "require.resolve": "bun:undici",
+        "import.meta.resolve": "bun:undici",
+        "Bun.resolveSync": "bun:undici",
+        isBuiltin: false,
+        builtinModules: false,
+        'isBuiltin("bun:undici")': true,
+        'builtinModules has "bun:undici"': false,
+        getBuiltinModule: "undefined",
+        "require.resolve.paths": true,
+      },
+      stderr: "",
+      exitCode: 0,
+    });
+  });
+
+  const program = `
+    import * as statically from "undici";
+    ${say}
+    const computed = ["und", "ici"].join("");
+    console.log(say(statically), say(await import("undici")), say(require("undici")), say(require(computed)));
+  `;
+  for (const [name, files, expected] of [
+    ["the installed package", installed, "installed installed installed"],
+    ["the built-in module when the package is not installed", notInstalled, "built-in built-in built-in"],
+  ] as const) {
+    // The last word is of a name that the program computes. Bun looks for that name when the program runs, as for
+    // each other package. Where the program runs has no such package, so the built-in module stands in.
+    const inProject = `${expected} ${files === installed ? "installed" : "built-in"}\n`;
+    const elsewhereOutput = `${expected} built-in\n`;
+
+    it(`bun build --target=bun gives ${name}`, async () => {
+      using dir = tempDir("undici-build", { ...files, "entry.mjs": program });
+      const cwd = String(dir);
+      // Somewhere without a "node_modules" folder that has the package.
+      using elsewhere = tempDir("undici-build-run", { "node_modules/dep/index.js": "" });
+
+      expect(await run(cwd, bunExe(), "entry.mjs")).toEqual({ stdout: inProject, stderr: "", exitCode: 0 });
+
+      const bundled = await run(cwd, bunExe(), "build", "--target=bun", "entry.mjs", "--outfile=out.mjs");
+      expect({ stderr: bundled.stderr, exitCode: bundled.exitCode }).toEqual({ stderr: "", exitCode: 0 });
+      const bundle = await Bun.file(join(cwd, "out.mjs")).text();
+      expect(bundle.includes('"bun:undici"')).toBe(files === notInstalled);
+      expect(bundle).not.toContain('"undici"');
+      const moved = join(String(elsewhere), "out.mjs");
+      await Bun.write(moved, bundle);
+      expect(await run(String(elsewhere), bunExe(), moved)).toEqual({
+        stdout: elsewhereOutput,
+        stderr: "",
+        exitCode: 0,
+      });
+    });
+
+    it(`bun build --compile gives ${name}`, async () => {
+      using dir = tempDir("undici-compile", { ...files, "entry.mjs": program });
+      const cwd = String(dir);
+      using elsewhere = tempDir("undici-compile-run", { "node_modules/dep/index.js": "" });
+
+      const compiled = await run(cwd, bunExe(), "build", "--compile", "entry.mjs", "--outfile=exe");
+      expect({ stderr: compiled.stderr, exitCode: compiled.exitCode }).toEqual({ stderr: "", exitCode: 0 });
+      expect(await run(String(elsewhere), join(cwd, "exe"))).toEqual({
+        stdout: elsewhereOutput,
+        stderr: "",
+        exitCode: 0,
+      });
+    });
+  }
+
+  it("mock.module() replaces the module that the name resolves to", async () => {
+    const test = `
+      import { mock, test } from "bun:test";
+      ${say}
+      test("mock", async () => {
+        mock.module("undici", () => ({ marker: "mocked" }));
+        console.log(say(require("undici")), say(await import("undici")), say(require("bun:undici")));
+      });
+    `;
+    using withPackage = tempDir("undici-mock-installed", { ...installed, "mock.test.ts": test });
+    using withoutPackage = tempDir("undici-mock-not-installed", { ...notInstalled, "mock.test.ts": test });
+    const results = await Promise.all(
+      [withPackage, withoutPackage].map(dir => run(String(dir), bunExe(), "test", "mock.test.ts")),
+    );
+    expect(results.map(({ stdout, exitCode }) => ({ stdout: stdout.replace(/^bun test .*\n/, ""), exitCode }))).toEqual(
+      [
+        { stdout: "mocked mocked built-in\n", exitCode: 0 },
+        { stdout: "mocked mocked mocked\n", exitCode: 0 },
+      ],
+    );
+  });
+
+  it("is not fetched from the registry by auto-install", async () => {
+    const requests: string[] = [];
+    using registry = Bun.serve({
+      port: 0,
+      fetch(request) {
+        requests.push(new URL(request.url).pathname);
+        return new Response("not found", { status: 404 });
+      },
+    });
+    using dir = autoInstallTempDir("undici-auto-install", {
+      "bare.js": `console.log(require.resolve("undici"), typeof require("undici").request);`,
+      // A project that asks for the package gets the package.
+      "declared/package.json": `{ "name": "app", "dependencies": { "undici": "file:./vendor/undici" } }`,
+      "declared/vendor/undici/package.json": `{ "name": "undici", "version": "99.0.0", "main": "index.js" }`,
+      "declared/vendor/undici/index.js": `module.exports = { marker: "declared" };`,
+      "declared/index.js": `console.log(require("undici").marker);`,
+      "subpath.js": `try { require("undici/package.json"); } catch (error) { console.log(error.code); }`,
+      "scanned/bunfig.toml": `[install.security]\nscanner = "a-scanner"\n`,
+      "scanned/index.js": `console.log(require.resolve("undici"), typeof require("undici").request);`,
+      "bunfig.toml": `[install]\nregistry = "http://127.0.0.1:${registry.port}/"\n`,
+    });
+    const env = { ...bunEnv, BUN_INSTALL_CACHE_DIR: join(String(dir), ".bun-cache") };
+    const spawn = async (file: string, cwd = String(dir)) => {
+      await using proc = Bun.spawn({ cmd: [bunExe(), file], cwd, env, stdout: "pipe", stderr: "pipe" });
+      const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+      return { stdout, stderr, exitCode };
+    };
+
+    expect(await spawn("bare.js")).toEqual({ stdout: "bun:undici function\n", stderr: "", exitCode: 0 });
+    expect(await spawn("declared/index.js")).toEqual({ stdout: "declared\n", stderr: "", exitCode: 0 });
+    // A security scanner turns auto-install off. That is no error for a name that the built-in module stands in for.
+    expect(await spawn("index.js", join(String(dir), "scanned"))).toEqual({
+      stdout: "bun:undici function\n",
+      stderr: "",
+      exitCode: 0,
+    });
+    expect(requests).toEqual([]);
+    // A path inside the package is not what the built-in module stands in for.
+    expect(await spawn("subpath.js")).toEqual({ stdout: "MODULE_NOT_FOUND\n", stderr: "", exitCode: 0 });
+    expect(requests).toContain("/undici");
   });
 });

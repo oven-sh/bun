@@ -14,7 +14,7 @@ use crate::builtins::{
     RuntimeModule, RuntimeUses, SourceDialect, resolve_file,
 };
 use crate::load::react_compiler;
-use crate::load::runtime_modules::{RuntimeModules, find_module_named};
+use crate::load::runtime_modules::{RuntimeModules, find_module_that_text_may_load};
 use crate::load::sources::ParsedSource;
 
 pub(crate) struct BuiltinUseInput<'a> {
@@ -44,7 +44,7 @@ pub(crate) fn finish_application_file(
         for part in text.texts.iter().map(|&part| request.atoms.bytes(part)) {
             let quoted = bun_core::strings::split_any(part, b"\"'`");
             (source.library_modules_named_in_text_left_to_run_time)
-                .extend(quoted.filter_map(find_module_named));
+                .extend(quoted.filter_map(find_module_that_text_may_load));
         }
     }
     if needs_react_declarations {

@@ -51,10 +51,10 @@ if (!hasSQLite) {
 publicBuiltins.delete('node:ffi');
 
 // Bun extends module.builtinModules with its own modules ("bun", "bun:*")
-// and bundled third-party packages ("undici", "ws"); they are not
+// and a bundled third-party package ("ws"); they are not
 // importable through the node: scheme this loop exercises.
 for (const id of [...publicBuiltins]) {
-  if (id === 'bun' || id.startsWith('bun:') || id === 'undici' || id === 'ws') {
+  if (id === 'bun' || id.startsWith('bun:') || id === 'ws') {
     publicBuiltins.delete(id);
   }
 }

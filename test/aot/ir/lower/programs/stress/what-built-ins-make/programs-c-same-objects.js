@@ -11,7 +11,7 @@ import * as workerThreads from "node:worker_threads";
 import * as streamWeb from "node:stream/web";
 import * as events from "node:events";
 import * as http from "node:http";
-import * as undici from "undici";
+import * as undici from "bun:undici";
 import * as ws from "ws";
 import * as nodeConsole from "node:console";
 import * as path from "node:path";

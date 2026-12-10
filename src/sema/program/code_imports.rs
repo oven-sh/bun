@@ -8,7 +8,7 @@ use crate::import_sites::{
     is_name_written_out, is_site_of_handed_url,
 };
 use crate::resolve::{
-    CodeFailure, CodeFile, CodeImportForm, CodeImportKind, CodeRequest, CodeResolution,
+    CodeFailure, CodeFile, CodeHost, CodeImportForm, CodeImportKind, CodeRequest, CodeResolution,
     ComputedCandidate, ComputedCodeRequest, ComputedResolution, ComputedUnknown, ExternalKind,
     FinishedFile, HostPayload, HostResolution, LoaderRequest, SiteOfComputedLoad, SiteResolution,
     join, may_load_computed,
@@ -422,9 +422,23 @@ fn resolve_site<'r>(
     let resolution =
         resolve_at_run_time(context, site, specifier, resolution).unwrap_or(resolution);
     SiteResolution::Constant(match is_get_builtin_module(site.kind) {
+        true if stands_in_for_package(context.host, specifier, resolution) => {
+            CodeResolution::Erased
+        }
         true => builtin_module_or_erased(resolution),
         false => resolution,
     })
+}
+
+/// Whether `resolution` is a built-in that the file search gave for the name of a package it did not find.
+/// `process.getBuiltinModule()` searches for no file, so it returns no such built-in.
+fn stands_in_for_package(
+    host: &dyn CodeHost,
+    specifier: &[u8],
+    resolution: CodeResolution<'_>,
+) -> bool {
+    matches!(resolution, CodeResolution::HostModule(_))
+        && host.resolve_runtime_module(specifier) == HostResolution::Unclaimed
 }
 
 fn leave_outside_with_package<'r>(

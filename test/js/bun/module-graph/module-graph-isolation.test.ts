@@ -4164,7 +4164,8 @@ test("ModuleGraph isolation: every node: builtin module is classified", () => {
     // Watchers are owned; everything else of fs is a job.
     fs: owned("watch", "watchFile"),
     "fs/promises": job("fs.promises."),
-    undici: owned("fetchInFlight"),
+    // Stands in for the package "undici" where that is not installed. It is not one of builtinModules.
+    "bun:undici": owned("fetchInFlight"),
     ws: owned("webSocket"),
     // dns.lookup is a job; a Resolver's queries have a test of their own.
     dns: job("dns.lookup"),
@@ -4224,7 +4225,7 @@ test("ModuleGraph isolation: every node: builtin module is classified", () => {
       ].map(name => [name, "pure"] as const),
     ),
   };
-  const modules = builtinModules.filter(name => !name.startsWith("bun:"));
+  const modules = builtinModules.filter(name => !name.startsWith("bun:")).concat("bun:undici");
   expect(modules.filter(name => !(name in classified))).toEqual([]);
 
   const missing: string[] = [];

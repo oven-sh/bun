@@ -329,6 +329,10 @@ impl Collector<'_, '_> {
 
     fn builtin_path(&self, specifier: &[u8]) -> Vec<u8> {
         let alias = Alias::get(specifier, Target::Bun, self.aliases);
+        // The bundler prints the built-in that stands in for a package under the built-in's own name.
+        if let (None, Some(stand_in)) = (alias, Alias::fallback(specifier, Target::Bun)) {
+            return stand_in.path.as_bytes().to_vec();
+        }
         match specifier.strip_prefix(b"node:") {
             Some(bare) if !alias.is_some_and(|alias| alias.node_only_prefix) => bare.to_vec(),
             _ => specifier.to_vec(),

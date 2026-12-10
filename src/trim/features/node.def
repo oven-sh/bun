@@ -58,7 +58,7 @@ feature NodeBufferModule "node:buffer"
 
 feature NodeFetch "node-fetch"
 
-feature Undici "undici"
+feature Undici "bun:undici"
 
 feature NodeEvents "node:events"
 

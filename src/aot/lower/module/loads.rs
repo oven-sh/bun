@@ -316,7 +316,12 @@ impl FileLowering<'_, '_, '_, '_> {
         }
         let written = self.queries.atom_bytes(name);
         let name = Alias::bun_prefixed_builtin(written).unwrap_or(written);
-        Some((name, Alias::get(name, Target::Bun, Cfg::default())?))
+        let alias = match module {
+            // Under the name of a package, it is the built-in that stands in for that package.
+            ModuleRef::Runtime(_) => Alias::get_or_fallback(name, Target::Bun, Cfg::default()),
+            _ => Alias::get(name, Target::Bun, Cfg::default()),
+        };
+        Some((name, alias?))
     }
 }
 

@@ -136,15 +136,17 @@ fn a_slab_that_two_threads_emptied_is_reused_for_another_size() {
 }
 
 #[test]
-fn a_thread_does_not_take_the_pages_of_the_last_thread_with_its_record() {
+fn a_thread_does_not_take_the_pages_of_an_earlier_thread_with_its_record() {
     in_own_process(|| {
-        let mut blocks = on_another_thread(|| allocate(8 * KIB, KIB));
-        on_another_thread(|| {
-            free(&allocate(1, 16));
-            let before = statistic("pages_abandoned");
-            free(&one_of_each_slab(&mut blocks, 0));
-            assert_eq!(statistic("pages_abandoned"), before);
-        });
+        let mut blocks = on_another_thread(|| allocate(20 * KIB, KIB));
+        for (later, &block) in one_of_each_slab(&mut blocks, 0)[..300].iter().enumerate() {
+            on_another_thread(|| {
+                free(&allocate(1, 16));
+                let before = statistic("pages_abandoned");
+                free(&[block]);
+                assert_eq!(statistic("pages_abandoned"), before, "thread {later}");
+            });
+        }
     });
 }
 
@@ -218,6 +220,22 @@ fn a_minimal_purge_size_does_not_keep_free_memory() {
             mi_collect(is_forced);
             assert!(is_given_back_soon(&blocks));
         }
+    });
+}
+
+#[test]
+fn a_lazy_purge_does_not_make_calloc_touch_memory_that_was_never_used() {
+    in_own_process(|| {
+        Opt::MinimalPurgeSize.set(4096);
+        Opt::PurgeDecommits.set(0);
+        let used = allocate(1, MIB);
+        free(&used);
+        mi_collect(true);
+        let zeroed = mi_zalloc(3 * MIB).expose_provenance();
+        assert_eq!(zeroed / SLICE, used[0] / SLICE);
+        assert_eq!(count_resident(&[zeroed + 2 * MIB]), 0);
+        // SAFETY: the block is longer than that, and initialized.
+        assert!(unsafe { *at::<[u8; MIB]>(zeroed) == [0; MIB] });
     });
 }
 

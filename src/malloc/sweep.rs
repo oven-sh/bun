@@ -1,7 +1,7 @@
 //! Gives the system the free parts of an idle thread's pages.
 
 use core::sync::atomic::AtomicUsize;
-use core::sync::atomic::Ordering::Relaxed;
+use core::sync::atomic::Ordering::{Relaxed, SeqCst};
 
 use crate::arena::Home;
 use crate::cell::Plain;
@@ -88,13 +88,14 @@ fn count_epoch(thread: &Thread) {
 }
 
 fn has_changed(page: &Page) -> bool {
-    !page.is_swept.get() || page.has_remote.get()
+    !page.is_swept.get() || page.has_remote.load(SeqCst)
 }
 
 /// For a page that the caller holds, or that is in a shard of the thread being swept.
 #[expect(unsafe_code)]
 fn punch_holes(page: &'static Page) {
-    page.is_swept.set(true);
+    // A remote free either sees this, or is seen by whoever reads `has_remote` after it.
+    page.is_swept.store(true, SeqCst);
     if Opt::PurgeHoles.is_on() && Opt::PurgeDelay.get() >= 0 {
         // SAFETY: only its thread or its holder allocates in a page or releases it.
         unsafe { page.punch_holes() };
@@ -113,7 +114,7 @@ impl Sweep {
         punch_holes(page);
         // The next local free files the page, which clears `is_swept`.
         page.countdown().set(1);
-        if page.has_remote.get() {
+        if page.has_remote.load(SeqCst) {
             // This clears it too, and a remote free in a slab only asks for another sweep while it is set.
             shard.file(page);
             self.left_something = true;

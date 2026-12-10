@@ -132,10 +132,11 @@ fn free_elsewhere(address: usize, page: &'static Page, index: u16) {
     if !page.has_remote.load(SeqCst) {
         page.has_remote.swap(true, SeqCst);
     }
-    let list = page.published_list();
+    // In this order: a sweep lists the page with a plain store before it sets the flag.
+    let (is_swept, list) = (page.is_swept.load(SeqCst), page.published_list());
     let may_move = match kind {
         _ if matches!(list, List::NONE | List::HELD | List::CURRENT) => false,
-        _ if page.is_swept.get() && (list.is_of_orphans() || thread_had_its_sweep(page)) => true,
+        _ if is_swept && (list.is_of_orphans() || thread_had_its_sweep(page)) => true,
         Kind::Slab(slab) => {
             slab_may_move(page, slab, list, word, bitmap[word].get() & !(freed | bit))
         }

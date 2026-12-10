@@ -667,11 +667,12 @@ impl Arena {
                 map::records(start, run.len()).for_each(|it| _ = it.give_back_bitmap());
             }
             stats::COMMITTED.sub(bits::count(group.dirty.get() & mask) * SLICE);
+            let unpurged = group.unpurged() & mask;
             clear_bits(&group.dirty, mask);
             clear_bits(&group.charged, mask);
             clear_bits(&group.aged, mask);
             match purged {
-                os::Purged::Undefined => set_bits(&group.stale, mask),
+                os::Purged::Undefined => set_bits(&group.stale, unpurged),
                 _ => clear_bits(&group.stale, mask),
             }
             #[cfg(windows)]

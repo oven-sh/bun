@@ -8,9 +8,8 @@ const LOCKED: u32 = 1;
 const AWAITED: u32 = 2;
 /// The number is the system's, because the thread had no record.
 const HAS_SYSTEM_ID: u32 = 1 << 31;
-pub(crate) const NUMBER_LIMIT: u32 = HAS_SYSTEM_ID >> 2;
 
-/// Holds the number of the thread that has it, above the two flags.
+/// Holds the `record_number` of the thread that has it, above the two flags.
 pub(crate) struct Lock(AtomicU32);
 
 #[must_use]
@@ -18,7 +17,7 @@ pub(crate) struct Guard<'a>(Option<&'a Lock>);
 
 #[inline]
 fn token() -> u32 {
-    match os::tls::get().number.get() {
+    match os::tls::get().record_number.get() {
         0 => token_without_record(),
         number => (number << 2) | LOCKED,
     }
@@ -29,7 +28,7 @@ fn token() -> u32 {
 #[inline(never)]
 fn token_without_record() -> u32 {
     match os::thread_id() {
-        id @ 1.. if id < NUMBER_LIMIT => HAS_SYSTEM_ID | (id << 2) | LOCKED,
+        id @ 1.. if id < HAS_SYSTEM_ID >> 2 => HAS_SYSTEM_ID | (id << 2) | LOCKED,
         _ => LOCKED,
     }
 }

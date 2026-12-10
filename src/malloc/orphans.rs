@@ -1,7 +1,7 @@
 //! The pages of a heap that belong to no thread. Whoever frees the last block of one releases it.
 
-use core::sync::atomic::AtomicBool;
 use core::sync::atomic::Ordering::SeqCst;
+use core::sync::atomic::{AtomicBool, AtomicU32};
 
 use crate::cell::Plain;
 use crate::class::SLABS;
@@ -70,6 +70,12 @@ pub(crate) fn abandon(page: &'static Page) {
 
 /// In place of a thread's number.
 const FOR_GOOD: u32 = u32::MAX;
+
+/// Neither 0 nor `FOR_GOOD`.
+pub(crate) fn new_thread_number() -> u32 {
+    static COUNT: AtomicU32 = AtomicU32::new(0);
+    COUNT.fetch_add(1, SeqCst) % (FOR_GOOD - 1) + 1
+}
 
 /// For a page of a thread that ends, or one that was only borrowed.
 pub(crate) fn abandon_for_good(page: &'static Page) {

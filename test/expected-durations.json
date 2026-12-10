@@ -24,6 +24,10 @@
     "default": 5000,
     "asan": 14000
   },
+  "aot/a-preloads-mock-after-its-hook-mocked-a-test-files-mock.test.ts": {
+    "default": 5000,
+    "asan": 14000
+  },
   "aot/a-spy-on-a-built-in-module-is-read-by-what-is-first-imported-after-a-reset.test.ts": {
     "default": 5000,
     "asan": 14000

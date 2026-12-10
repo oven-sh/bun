@@ -631,7 +631,7 @@ impl<const SSL_ENABLED: bool, const MUX: bool> RequestContext<SSL_ENABLED, MUX> 
 
     fn render_missing_invalid_response(&self, value: JSValue) {
         if let Some(server) = self.try_server()
-&& let global = server.global_this()
+            && let global = server.global_this()
             && let Err(error) = crate::webcore::body::refuse_if_of_another_thread(global, value)
         {
             return self.run_error_handler(global.take_exception(error));

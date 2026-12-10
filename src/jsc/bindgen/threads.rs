@@ -44,9 +44,13 @@ impl JSValue {
         if stand_in.is_empty() { self } else { stand_in }
     }
 
+    /// As `as_class_ref`, of what `replace` makes of the value.
     #[inline]
-    pub fn payload_or_stand_in<T: JsInstance>(&self) -> Option<WrapperGuard<'_, T>> {
-        let usable: JsLocal<'_> = JsLocal::from_raw(self.or_stand_in());
+    pub fn payload_of_replacement<T: JsInstance>(
+        &self,
+        replace: fn(JSValue) -> JSValue,
+    ) -> Option<WrapperGuard<'_, T>> {
+        let usable: JsLocal<'_> = JsLocal::from_raw(replace(*self));
         usable.as_wrapper().map(JsWrapper::payload_guard)
     }
 }

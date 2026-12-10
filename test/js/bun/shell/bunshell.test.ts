@@ -1770,6 +1770,14 @@ describe("deno_task", () => {
       .stdout("SPLIT=[hello]\n")
       .runAsTest("export splits a non-assignment word");
 
+    test("export -p prints the exported variables", async () => {
+      const listed = await $`export`.env({ A: "one", B: "two" }).quiet();
+      const { stdout, exitCode } = await $`export -p`.env({ A: "one", B: "two" }).nothrow().quiet();
+      expect(stdout.toString()).toContain("A=one\nB=two\n");
+      expect(stdout.toString()).toBe(listed.stdout.toString());
+      expect(exitCode).toBe(0);
+    });
+
     describe("export refuses a name that is not an identifier", () => {
       const notValid = (name: string) => `export: \`${name}\`: not a valid identifier\n`;
       const invalidOption = (word: string) => `export: ${word}: invalid option\n`;
@@ -1809,7 +1817,7 @@ describe("deno_task", () => {
         // Before a refused word it is stored, as it is without one.
         ["export A a-b", notValid("a-b"), 1, { A: "" }],
 
-        // `export` has no options. A leading option refuses the whole command.
+        // `export` has no option but `-p`. Any other refuses the whole command.
         ["export -x", invalidOption("-x"), 1, { A: "one" }],
         ["export -n A", invalidOption("-n"), 1, { A: "one" }],
         ["export -x B=1", invalidOption("-x"), 1, { A: "one" }],

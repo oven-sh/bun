@@ -4097,6 +4097,31 @@ it.each(["reportError(new Error('boom'))", "target.dispatchEvent(new Event('x'))
   },
 );
 
+it("a listener's error ends a process that keeps on arming immediates", async () => {
+  await using proc = Bun.spawn({
+    cmd: [
+      bunExe(),
+      "-e",
+      `const target = new EventTarget();
+       target.addEventListener("x", () => { throw new Error("boom"); });
+       let turns = 0;
+       function again() {
+         if (++turns === 1000) { console.log("ran on"); process.exit(3); }
+         setImmediate(again);
+       }
+       again();
+       setImmediate(() => target.dispatchEvent(new Event("x")));`,
+    ],
+    env: bunEnv,
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  expect(stdout).toBe("");
+  expect(stderr).toContain("error: boom");
+  expect(exitCode).toBe(1);
+});
+
 it("an error that an 'exit' listener throws after the report gives code 1", async () => {
   await using proc = Bun.spawn({
     cmd: [

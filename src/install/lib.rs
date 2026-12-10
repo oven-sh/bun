@@ -487,7 +487,6 @@ impl RunCommand {
 
     /// Undoes what an outer `bun run` did to the environment for `node` to be Bun.
     pub fn forget_node_shim(env: &mut bun_dotenv::Loader) {
-        // That dir is the only one that has this `node`.
         if PRETEND_TO_BE_NODE.load(core::sync::atomic::Ordering::Relaxed) {
             return;
         }
@@ -506,7 +505,12 @@ impl RunCommand {
         #[cfg(windows)]
         let dir: &[u8] = &dir;
 
-        let is_shim = |path: &[u8]| bun_paths::without_trailing_sep(path) == dir;
+        // The outer one can be another build of Bun, whose dir is beside this one's.
+        let parent = bun_paths::dirname(dir);
+        let is_shim = |path: &[u8]| {
+            let path = bun_paths::without_trailing_sep(path);
+            bun_paths::dirname(path) == parent && bun_paths::basename(path).starts_with(b"bun-node")
+        };
         for name in [&b"NODE"[..], b"npm_node_execpath"] {
             if env
                 .get(name)
@@ -519,9 +523,9 @@ impl RunCommand {
         let Some(path) = env.get(b"PATH") else {
             return;
         };
-        let dirs = || path.split(|&c| c == bun_paths::DELIMITER);
+        let delimiter = [bun_paths::DELIMITER];
+        let dirs = || bun_core::strings::split(path, &delimiter);
         if dirs().any(is_shim) {
-            let delimiter = [bun_paths::DELIMITER];
             let path = dirs()
                 .filter(|it| !is_shim(it))
                 .collect::<Vec<_>>()

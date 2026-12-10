@@ -11,8 +11,9 @@ pub(crate) fn start(interp: &mut Interpreter, cmd: NodeId, args: &[Arg]) -> Yiel
         && first.len() > 1
         && first[0] == b'-'
     {
-        if &first[..] != b"--" {
-            // No option is supported. `export -n NAME` must not reach NAME.
+        // `-p` without names prints what is exported, as no argument does.
+        if !matches!(&first[..], b"--" | b"-p") {
+            // No other option is supported. `export -n NAME` must not reach NAME.
             let end = bun_core::strings::index_of_char_usize(first, b'=').unwrap_or(first.len());
             let msg = [b"export: ", &first[..end], b": invalid option\n"].concat();
             return Builtin::finish(interp, cmd, IoKind::Stderr, &msg, 1);

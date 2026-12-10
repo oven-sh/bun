@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { existsSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from "fs";
+import { existsSync, mkdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "fs";
 import { bunEnv, bunExe, isWindows, nodeExe, tempDir, toTOMLString } from "harness";
 import { join as pathJoin } from "node:path";
 
@@ -266,9 +266,11 @@ describe.skipIf(!nodeExe()).concurrent("`node` in scripts and packages", () => {
         "in-package": `cd packages/a && ${bun} run --silent node`,
         "run-install": `${bun} install --silent`,
         prepack: "node print.js",
+        shim: "node shim.js",
       },
     }),
     "print.js": `console.log(process.versions.bun ? "bun" : "node");`,
+    "shim.js": `console.log(process.env.PATH.split(":").find(dir => /bun-node/.test(dir)));`,
     // Writes to a file, because `bun install` shows the output of a script only if it fails.
     "write.js": `require("fs").writeFileSync(__dirname + "/out.txt", process.versions.bun ? "bun" : "node");`,
     "packages/a/package.json": JSON.stringify({
@@ -356,6 +358,20 @@ describe.skipIf(!nodeExe()).concurrent("`node` in scripts and packages", () => {
   ])("the lifecycle scripts of bun %j run in %s", async (cmd, runtime, ...[options]) => {
     const { postinstall, exitCode } = await run(cmd, options);
     expect({ postinstall, exitCode }).toEqual({ postinstall: runtime, exitCode: 0 });
+  });
+
+  // Another build of Bun, started by a script of `bun run`.
+  test.skipIf(isWindows)("the lifecycle scripts of bun install run in node behind the shim of another build", async () => {
+    const { last: shim } = await run(["run", "--silent", "--bun", "shim"]);
+    const other = `${shim}-other-${process.pid}`;
+    mkdirSync(other, { recursive: true });
+    try {
+      symlinkSync(bunExe(), pathJoin(other, "node"));
+      const { postinstall, exitCode } = await run(["install"], { env: { PATH: `${other}:${process.env.PATH}` } });
+      expect({ postinstall, exitCode }).toEqual({ postinstall: "node", exitCode: 0 });
+    } finally {
+      rmSync(other, { recursive: true, force: true });
+    }
   });
 
   test("the lifecycle scripts of bun pm pack run in node", async () => {

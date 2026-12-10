@@ -85,7 +85,11 @@ impl Suspended {
             return;
         };
         let _ = writeln!(out, ":{}", self.line);
-        let shown = line.len().min(MAX_LINE_LENGTH);
+        let mut shown = line.len().min(MAX_LINE_LENGTH);
+        // Not inside of a character.
+        while line.get(shown).is_some_and(|byte| byte & 0xC0 == 0x80) {
+            shown -= 1;
+        }
         out.extend_from_slice(&line[..shown]);
         if caret >= shown {
             return;

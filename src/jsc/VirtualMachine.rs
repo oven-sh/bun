@@ -1506,7 +1506,8 @@ impl VirtualMachine {
     }
 
     pub fn is_event_loop_alive(&self) -> bool {
-        self.is_event_loop_alive_excluding_immediates() || self.has_immediates()
+        self.is_event_loop_alive_excluding_immediates()
+            || (self.has_immediates() && !self.ends_with_turn.get())
     }
 
     /// `is_event_loop_alive` for `bun test`, which keeps running after an unhandled error.

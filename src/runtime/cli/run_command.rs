@@ -1962,9 +1962,11 @@ impl RunCommand {
                 &mut optional_bun_self_path,
             );
             let map = &mut env_loader.map;
-            map.put(b"NODE", bun_node_exe.as_bytes()).unwrap_or_oom();
-            map.put(b"npm_node_execpath", bun_node_exe.as_bytes())
-                .unwrap_or_oom();
+            if !new_path.is_empty() || bun_install::PRETEND_TO_BE_NODE.load(Ordering::Relaxed) {
+                map.put(b"NODE", bun_node_exe.as_bytes()).unwrap_or_oom();
+                map.put(b"npm_node_execpath", bun_node_exe.as_bytes())
+                    .unwrap_or_oom();
+            }
             map.put(b"npm_execpath", optional_bun_self_path)
                 .unwrap_or_oom();
         }

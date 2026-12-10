@@ -1791,7 +1791,25 @@ impl<const SSL: bool> NewServer<SSL> {
         }
     }
 
+    /// Lets every thread read `url`, `hostname` and `port`.
+    pub(crate) fn share_location(&self) {
+        let _ = self.shared_location.set(Box::new(Location {
+            url: self.get_url_as_string().to_owned_slice(),
+            hostname: self.hostname(),
+            port: self.get_port(),
+        }));
+    }
+
+    fn location_if_of_another_thread(&self) -> Option<&Location> {
+        let location = self.shared_location.get()?;
+        (!core::ptr::eq(self.vm(), bun_jsc::virtual_machine::VirtualMachine::get()))
+            .then_some(location)
+    }
+
     pub(crate) fn get_port(&self) -> Option<u16> {
+        if let Some(location) = self.location_if_of_another_thread() {
+            return location.port;
+        }
         let config_port = match &self.config.get().address {
             server_config::Address::Unix(_) => return None,
             server_config::Address::Tcp { port, .. } => *port,
@@ -1869,29 +1887,40 @@ impl<const SSL: bool> NewServer<SSL> {
     }
 
     pub(crate) fn get_url(&self, cx: &mut JsScope<'_>) -> JsResult<JSValue> {
-        let global = cx.global();
-        bun_string_jsc::to_jsdomurl(&self.get_url_as_string(), global)
+        let url = match self.location_if_of_another_thread() {
+            Some(location) => BunString::clone_utf8(&location.url),
+            None => self.get_url_as_string(),
+        };
+        bun_string_jsc::to_jsdomurl(&url, cx.global())
     }
 
     pub(crate) fn get_hostname(&self, cx: &mut JsScope<'_>) -> JsResult<JSValue> {
-        let global = cx.global();
+        let hostname = match self.location_if_of_another_thread() {
+            Some(location) => location.hostname.clone(),
+            None => self.hostname(),
+        };
+        hostname.map_or(Ok(JSValue::UNDEFINED), |hostname| {
+            bun_string_jsc::create_utf8_for_js(cx.global(), &hostname)
+        })
+    }
+
+    fn hostname(&self) -> Option<Vec<u8>> {
         let hostname = match &self.config.get().address {
-            server_config::Address::Unix(_) => return Ok(JSValue::UNDEFINED),
+            server_config::Address::Unix(_) => return None,
             server_config::Address::Tcp { hostname, .. } => hostname,
         };
         if let Some(listener) = self.listener() {
             let mut buf = [0u8; 1024];
             if let Some(addr) = listener.remote_address(&mut buf[..1024]) {
                 if !addr.is_empty() {
-                    return bun_string_jsc::create_utf8_for_js(global, addr);
+                    return Some(addr.to_vec());
                 }
             }
         }
-        if let Some(hostname) = hostname {
-            bun_string_jsc::create_utf8_for_js(global, hostname.as_bytes())
-        } else {
-            BunString::static_("localhost").to_js(global)
-        }
+        Some(match hostname {
+            Some(hostname) => hostname.as_bytes().to_vec(),
+            None => b"localhost".to_vec(),
+        })
     }
 
     pub(crate) fn get_protocol(&self) -> ServerProtocol {
@@ -2431,4 +2460,11 @@ unsafe extern "C" {
         paths: *mut EncodedSlice,
         paths_length: usize,
     ) -> JSValue;
+}
+
+/// Where a server began to listen.
+pub(super) struct Location {
+    url: Vec<u8>,
+    hostname: Option<Vec<u8>>,
+    port: Option<u16>,
 }

@@ -1,17 +1,14 @@
 // process.stdout and process.stderr where any thread may write to them. A FileSink belongs to one event loop.
 
-type Write = (data: unknown) => number | Promise<never>;
+type Write = (data: unknown) => number | Promise<number>;
 const writeOutput: Write = $newCppFunction("BunProcess.cpp", "Process_functionWriteToStandardOutputWithoutSink", 1);
 const writeError: Write = $newCppFunction("BunProcess.cpp", "Process_functionWriteToStandardErrorWithoutSink", 1);
 
-/** What internal/fs/streams asks of a FileSink. A write has ended when it returns, and no other lands inside it. */
+/** What internal/fs/streams asks of a FileSink. No other write lands inside one. */
 function createSink(fd: number): any {
-  return {
-    write: (data: unknown) => (fd === 1 ? writeOutput(data) : writeError(data)),
-    flush: () => 0,
-    end: () => 0,
-    _getFd: () => fd,
-  };
+  const write = (data: unknown) => (fd === 1 ? writeOutput(data) : writeError(data));
+  const flush = () => write("");
+  return { write, flush, end: flush, _getFd: () => fd };
 }
 
 /** The stream of a node:worker_threads Worker writes to a MessagePort, so its threads hand it their chunks. */

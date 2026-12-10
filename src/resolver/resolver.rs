@@ -1422,12 +1422,9 @@ impl<'a> Resolver<'a> {
                         file_name, kind,
                     ));
                 }
-                // The program runs no code from disk, so a package that it finds there is one that it cannot load.
-                // The built-in stands in for a package that was not compiled into the executable.
-                let runs_no_code_from_disk = (graph.compiled_program())
-                    .is_some_and(|program| !program.allows_code_from_disk);
-                if runs_no_code_from_disk
-                    && let Some(fallback) = this.fallback_builtin(import_path, kind)
+                // With folders given, the executable has not been asked yet: resolve_without_symlinks() asks it from each.
+                if !looks_from_given_folders
+                    && let Some(fallback) = this.fallback_before_disk(import_path, kind)
                 {
                     return ResultUnion::Success(Self::result_of_builtin(fallback, kind));
                 }
@@ -1631,6 +1628,16 @@ impl<'a> Resolver<'a> {
                 ResultUnion::NotFound
             }
         }
+    }
+
+    /// `fallback_builtin` for a compiled program that runs no code from disk, once the executable has been asked:
+    /// a package that such a program finds on disk is one that it cannot load, so the disk is not searched.
+    fn fallback_before_disk(&self, name: &[u8], kind: ast::ImportKind) -> Option<HardcodedAlias> {
+        let program = self.standalone_module_graph?.compiled_program()?;
+        if program.allows_code_from_disk {
+            return None;
+        }
+        self.fallback_builtin(name, kind)
     }
 
     /// The import is rewritten to the name of the built-in module.
@@ -2166,6 +2173,7 @@ impl<'a> Resolver<'a> {
 
             if let Some(custom_paths) = self.custom_dir_paths {
                 bun_core::hint::cold();
+                let stands_in = self.fallback_before_disk(import_path, kind);
                 for custom_path in custom_paths {
                     let custom_utf8 = custom_path.to_utf8();
                     // From each folder in its turn. From a folder on disk: the disk, as in an executable built without --aot, then what the executable
@@ -2173,11 +2181,15 @@ impl<'a> Resolver<'a> {
                     let given = custom_utf8.slice();
                     let is_of_executable =
                         ::bun_options_types::standalone_path::is_bun_standalone_file_path(given);
-                    if is_of_executable
+                    if (is_of_executable || stands_in.is_some())
                         && let Some(answer) =
                             self.look_in_executable_from_given_folder(given, import_path, kind)
                     {
                         return answer;
+                    }
+                    // The caller makes the built-in of a miss.
+                    if stands_in.is_some() {
+                        continue;
                     }
                     let on_disk = self.folder_on_disk_of_given_folder(given);
                     match self.check_package_path(&on_disk, import_path, kind, global_cache) {

@@ -24,6 +24,8 @@ test.concurrent.each([
       const loaded = [statically, await import("undici"), require("undici")];
       // Names that the program computes: one that the compiler folds, and one that comes when the program runs.
       loaded.push(require(["und", "ici"].join("")));
+      // From a folder that the program gives, which is one of the executable.
+      loaded.push(require(require.resolve("undici", { paths: [import.meta.dir] })));
       const name = process.argv[2];
       if (name) loaded.push(require(name), await import(name));
       console.log(loaded.map(say).join(" "));
@@ -36,7 +38,7 @@ test.concurrent.each([
     exitCode: 0,
   });
 
-  const count = 4 + 2 * nameAtRunTime.length;
+  const count = 5 + 2 * nameAtRunTime.length;
   const everywhere = { stdout: Array(count).fill(expected).join(" ") + "\n", stderr: "", exitCode: 0 };
   using withoutPackage = tempDir("aot-bare-undici-runs", {});
   using withOtherPackage = tempDir("aot-bare-undici-runs", undici("on disk"));

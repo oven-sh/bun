@@ -9,10 +9,11 @@
 // CHECK-NOT: Define
 // CHECK: PropSet {{*}}key="b"
 // CHECK-NOT: Define
-// CHECK: function {{*}}kind=Initializer
-// CHECK: ElemDefine
-// CHECK: PropDefine {{*}}key="c"
-// CHECK: PropDefine {{*}}key="unset"
+// CHECK: function {{*}}name="Variable" {{*}}kind=BaseConstructor
+// CHECK-NOT: Define
+// CHECK: ElemSet
+// CHECK: PropSet {{*}}key="c"
+// CHECK-NOT: Define
 
 const first = "first";
 declare function f(): void;

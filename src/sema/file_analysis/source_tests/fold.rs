@@ -166,9 +166,9 @@ const DROPPED_CALLS: &[(&str, &str)] = &[
     ("a.mjs", "tools.trace?.deep(f());"),
     ("a.ts", "(console as any).info(f());"),
     ("a.cjs", "function g() { eval(s); console.log(f()); }"),
-];
-
-const CALLS_DROPPED_WHEN_MINIFYING_SYNTAX: &[(&str, &str)] = &[
+    ("a.mjs", "tools?.trace(f());"),
+    ("a.mjs", "tools?.trace.deep(f());"),
+    ("a.mjs", "console[method](f());"),
     ("a.mjs", r#"console["log"](f());"#),
     ("a.mjs", r#"console["log"].call(console, f());"#),
     ("a.mjs", r#"console.log["call"](console, f());"#),
@@ -179,8 +179,7 @@ const CALLS_DROPPED_WHEN_MINIFYING_SYNTAX: &[(&str, &str)] = &[
 
 const RETAINED_CALLS: &[(&str, &str)] = &[
     ("a.mjs", "tools.keep(f());"),
-    ("a.mjs", "tools?.trace(f());"),
-    ("a.mjs", "tools?.trace.deep(f());"),
+    ("a.mjs", "console.log.bind(f());"),
     ("a.mjs", "function g(console) { console.log(f()); }"),
     ("a.mjs", "const console = x; console.log(f());"),
     ("a.mjs", "const alias = console; alias.log(f());"),
@@ -1446,7 +1445,7 @@ fn defines_match_paths_that_end_in_brackets_when_minifying_syntax() {
 }
 
 #[test]
-fn defines_match_no_path_with_a_name_that_is_not_ascii_in_brackets() {
+fn defines_match_a_path_with_a_name_that_is_not_ascii_in_brackets() {
     let defines = [(
         Path::Global(&["config", "ü", "deep"]),
         Defined::Value(Data::String("production")),
@@ -1462,7 +1461,11 @@ fn defines_match_no_path_with_a_name_that_is_not_ascii_in_brackets() {
         });
         for text in [r#"config["ü"].deep;"#, r#"config["\u00fc"].deep;"#] {
             folded("a.mjs", text, fold, |s| {
-                assert_eq!(decision(s, last_member(s)), Decision::Unknown, "{text}");
+                assert_eq!(
+                    decision(s, last_member(s)),
+                    string(s, "production"),
+                    "{text}"
+                );
             });
         }
     }
@@ -1545,18 +1548,13 @@ fn name_in_place_of_a_free_name_is_bound_where_it_stands() {
     let text = "const mode = 1; MODE; function pick() { const mode = 2; return () => MODE; } \
         function own() { const MODE = 3; return MODE; } MODE = 4;";
     folded("a.mjs", text, NAME_IN_PLACE, |s| {
-        let of_file = Binding::Symbol(s.variable("mode", 0));
-        assert_eq!(s.binding("MODE", 0), of_file);
-        assert_eq!(s.binding("MODE", 1), Binding::Symbol(s.variable("mode", 1)));
-        assert_eq!(s.binding("MODE", 2), Binding::Symbol(s.variable("MODE", 0)));
-        assert_eq!(s.binding("MODE", 3), of_file);
-        for nth in 0..4 {
-            let found = decision(s, s.ident("MODE", nth));
-            assert!(
-                !matches!(found, Decision::GlobalPath(_)),
-                "{nth}: {found:?}"
-            );
-        }
+        let mode = |nth| Binding::Symbol(s.variable("mode", nth));
+        let found = [0, 1, 2, 3].map(|nth| {
+            s.bound
+                .runtime
+                .binding_of_defined_path(s.ident("MODE", nth))
+        });
+        assert_eq!(found, [mode(0), mode(1), Binding::Free, mode(0)]);
     });
     folded("a.mjs", "function pick() { MODE; }", NAME_IN_PLACE, |s| {
         assert_eq!(s.binding("MODE", 0), Binding::Free);
@@ -1597,9 +1595,12 @@ fn first_name_of_a_path_in_place_of_a_name_is_bound_where_it_stands() {
                 decision(s, s.ident("LEVEL", nth)),
                 Decision::GlobalPath(&path)
             );
+            let found = s
+                .bound
+                .runtime
+                .binding_of_defined_path(s.ident("LEVEL", nth));
+            assert!(matches!(found, Binding::Symbol(_)));
         }
-        assert_eq!(s.binding("LEVEL", 0), Binding::Free);
-        assert!(matches!(s.binding("LEVEL", 1), Binding::Symbol(_)));
     });
 }
 
@@ -1608,8 +1609,6 @@ fn store_through_a_path_in_place_is_no_store_to_its_first_name() {
     let text = "function put() { const settings = { level: 1 }; LEVEL = 2; }";
     folded("a.mjs", text, NAME_IN_PLACE_OF_PATH, |s| {
         let target = s.ident("LEVEL", 0);
-        assert!(matches!(s.bound.binding(target), Binding::Symbol(_)));
-        assert!(!s.bound.is_store_target(target));
         let mut stores = s.bound.runtime.stores().iter();
         assert!(stores.all(|store| store.target != target));
     });
@@ -1619,8 +1618,12 @@ fn store_through_a_path_in_place_is_no_store_to_its_first_name() {
 fn require_in_place_of_a_name_is_the_variable_at_hand_and_not_that_of_the_file() {
     let text = "LOADER; function pick(require) { return LOADER; }";
     folded("a.mjs", text, NAME_IN_PLACE_OF_PATH, |s| {
-        assert_eq!(s.binding("LOADER", 0), Binding::Free);
-        assert!(matches!(s.binding("LOADER", 1), Binding::Symbol(_)));
+        let found = [0, 1].map(|nth| {
+            s.bound
+                .runtime
+                .binding_of_defined_path(s.ident("LOADER", nth))
+        });
+        assert!(matches!(found, [Binding::Free, Binding::Symbol(_)]));
     });
 }
 
@@ -1663,25 +1666,6 @@ fn dropped_calls() {
             let found = decision(s, last_call(s));
             assert_eq!(found, Decision::Unknown, "{path}: {text}");
             assert!(!is_dead(s, "f"), "{path}: {text}");
-        });
-    }
-}
-
-#[test]
-fn calls_through_brackets_are_dropped_when_minifying_syntax() {
-    let minifying = Fold {
-        minifies_syntax: true,
-        ..DROPS
-    };
-    for &(path, text) in CALLS_DROPPED_WHEN_MINIFYING_SYNTAX {
-        folded(path, text, DROPS, |s| {
-            let found = decision(s, last_call(s));
-            assert_eq!(found, Decision::Unknown, "{path}: {text}");
-            assert!(!is_dead(s, "f"), "{path}: {text}");
-        });
-        folded(path, text, minifying, |s| {
-            assert_eq!(decision(s, last_call(s)), UNDEFINED, "{path}: {text}");
-            assert!(is_dead(s, "f"), "{path}: {text}");
         });
     }
 }

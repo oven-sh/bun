@@ -1,9 +1,5 @@
-use crate::bind::decorator_metadata::is_field_moved_by_legacy_decorators;
-use crate::fold::{Decisions, TreeNode, push_children};
-use crate::hir::{
-    Expr, ExprId, ExprKind, File, Flags, FnBody, FnId, FnKind, MemberId, ModifierKind, StmtId,
-    StmtKind,
-};
+use crate::fold::{Decisions, TreeNode, push_children, push_parameter_decorators};
+use crate::hir::{Expr, ExprId, ExprKind, File, FnBody, FnId, FnKind, StmtId, StmtKind};
 use crate::util::PositionSet;
 use bun_sort::SortByNumber;
 use std::ops::ControlFlow;
@@ -14,8 +10,7 @@ fn visit_this_of_file(
     visit: impl FnMut(ExprId) -> ControlFlow<()>,
 ) {
     let stack = hir.ids(hir.body).map(TreeNode::Stmt).collect();
-    let decorators = ParameterDecorators::PassedBy;
-    visit_this_below(hir, decisions, stack, decorators, false, visit);
+    visit_this_below(hir, decisions, stack, false, visit);
 }
 
 fn takes_this(expr: &Expr, jsx_takes_this: bool) -> bool {
@@ -26,17 +21,10 @@ fn takes_this(expr: &Expr, jsx_takes_this: bool) -> bool {
     }
 }
 
-#[derive(Copy, Clone, PartialEq, Eq)]
-enum ParameterDecorators {
-    PassedBy,
-    Visited,
-}
-
 fn visit_this_below(
     hir: &File<'_>,
     decisions: &Decisions<'_>,
     mut stack: Vec<TreeNode>,
-    parameter_decorators: ParameterDecorators,
     jsx_takes_this: bool,
     mut visit: impl FnMut(ExprId) -> ControlFlow<()>,
 ) {
@@ -48,9 +36,7 @@ fn visit_this_below(
     while let Some(node) = stack.pop() {
         match node {
             TreeNode::Function(function) if hir[function].kind != FnKind::Arrow => {
-                if parameter_decorators == ParameterDecorators::Visited {
-                    push_parameter_decorators(hir, function, &mut stack);
-                }
+                push_parameter_decorators(hir, function, &mut stack);
                 continue;
             }
             TreeNode::Expr(expr) if decisions.is_dead_expr(expr) => continue,
@@ -64,14 +50,7 @@ fn visit_this_below(
                 skipped_exprs.insert(expr.idx());
             }
             TreeNode::Class(class) => {
-                let runs_around = |member: &MemberId| {
-                    parameter_decorators == ParameterDecorators::Visited
-                        && is_value_assigned_behind_class(hir, *member)
-                };
-                let members = hir[class]
-                    .members
-                    .iter()
-                    .filter(|member| !runs_around(member));
+                let members = hir[class].members.iter();
                 let initializers = members.map(|member| hir[member].init);
                 for initializer in initializers.filter(|initializer| initializer.is_some()) {
                     skipped_exprs.insert(initializer.idx());
@@ -80,22 +59,6 @@ fn visit_this_below(
             TreeNode::Function(_) | TreeNode::Stmt(_) | TreeNode::Pattern(_) => {}
         }
         push_children(hir, node, &mut stack);
-    }
-}
-
-fn is_value_assigned_behind_class(hir: &File<'_>, member: MemberId) -> bool {
-    hir.has_typescript_semantics()
-        && hir.legacy_decorators
-        && hir[member].flags.contains(Flags::STATIC)
-        && is_field_moved_by_legacy_decorators(hir, member)
-}
-
-fn push_parameter_decorators(hir: &File<'_>, function: FnId, stack: &mut Vec<TreeNode>) {
-    let parameters = hir[function].params.iter();
-    for modifier in parameters.flat_map(|parameter| hir.param_modifiers(parameter).iter()) {
-        if let ModifierKind::Decorator(decorator) = hir[modifier].kind {
-            stack.push(TreeNode::Expr(decorator));
-        }
     }
 }
 
@@ -112,8 +75,8 @@ pub fn evaluates_own_this(hir: &File<'_>, function: FnId, jsx_takes_this: bool) 
     let mut stack = Vec::new();
     push_children(hir, TreeNode::Function(function), &mut stack);
     let mut is_found = false;
-    let (decisions, decorators) = (Decisions::default(), ParameterDecorators::Visited);
-    visit_this_below(hir, &decisions, stack, decorators, jsx_takes_this, |_| {
+    let decisions = Decisions::default();
+    visit_this_below(hir, &decisions, stack, jsx_takes_this, |_| {
         is_found = true;
         ControlFlow::Break(())
     });

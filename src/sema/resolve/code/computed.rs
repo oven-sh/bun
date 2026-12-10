@@ -315,11 +315,14 @@ impl<'a, 'h> CandidateSearch<'a, 'h> {
             self.add_exported_candidates(manifest, exports, name)?;
         }
         for ancestor in ancestors(start) {
-            if let Some(node_modules) = resolver.find_node_modules(ancestor) {
-                self.add_installed_candidates(&node_modules, name)?;
+            if let Some(node_modules) = resolver.find_node_modules(ancestor)
+                && !self.add_installed_exports(&node_modules, name)?
+            {
+                self.walk_below(&node_modules, b"", SpecifierForm::Path)?;
             }
         }
         for node_path in &resolver.code_options().node_paths {
+            self.add_installed_exports(node_path, name)?;
             self.walk_below(node_path, b"", SpecifierForm::Path)?;
         }
         Ok(())
@@ -397,19 +400,22 @@ impl<'a, 'h> CandidateSearch<'a, 'h> {
         names
     }
 
-    fn add_installed_candidates(
+    /// Whether the package has "exports".
+    fn add_installed_exports(
         &mut self,
         node_modules: &[u8],
         name: &[u8],
-    ) -> Result<(), ComputedUnknown> {
+    ) -> Result<bool, ComputedUnknown> {
         let resolver = self.resolver;
         let manifest = installed_name(name)
             .map(|installed| join_unrooted(node_modules, installed))
             .filter(|package_directory| resolver.is_dir(package_directory))
             .and_then(|package_directory| resolver.code_manifest(&package_directory));
         match manifest.and_then(|manifest| Some((manifest, manifest.exports.as_ref()?))) {
-            Some((manifest, exports)) => self.add_exported_candidates(manifest, exports, name),
-            None => self.walk_below(node_modules, b"", SpecifierForm::Path),
+            Some((manifest, exports)) => self
+                .add_exported_candidates(manifest, exports, name)
+                .map(|()| true),
+            None => Ok(false),
         }
     }
 
@@ -661,6 +667,7 @@ impl<'a, 'h> CandidateSearch<'a, 'h> {
             directory: request.directory,
             kind: request.kind,
             form: request.form,
+            attributes: &[],
         };
         let is_written_out = self.request.suffix.is_empty() && text == self.request.prefix;
         let candidate = match self.resolver.resolve_code(&request) {

@@ -31,6 +31,9 @@ pub trait CodeHost: Host {
         HostResolution::Unclaimed
     }
 
+    /// An import that has attributes led to `path`.
+    fn note_import_attributes(&self, _path: &[u8], _attributes: Vec<(Vec<u8>, Vec<u8>)>) {}
+
     fn find_code_file(&self, search: &FileSearch<'_>) -> FoundCode {
         find_file_plainly(self, search)
     }
@@ -168,6 +171,10 @@ pub trait CodeHost: Host {
         true
     }
 
+    fn is_implied_by_extension(&self, _path: &[u8], _loader: HostLoader) -> bool {
+        false
+    }
+
     fn read_code(&self, path: &[u8]) -> CodeRead {
         CodeRead::Text(self.read_source(path))
     }
@@ -295,6 +302,17 @@ pub trait CodeHost: Host {
         _atoms: &Interner<'s>,
     ) -> Vec<CallId> {
         Vec::new()
+    }
+
+    /// Writes the values of `--define` that do not start at a global into a tree. Asked until nothing changes.
+    fn write_defined_paths<'s>(
+        &self,
+        _arena: &'s Arena,
+        _atoms: &Interner<'s>,
+        _request: &mut TransformRequest<'_, 's>,
+        _defined_this: &[ExprId],
+    ) -> TreeChange {
+        TreeChange::Unchanged
     }
 
     /// Writes the copies of factories into a tree. See `hir::CopiedFactory`.

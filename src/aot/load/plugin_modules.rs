@@ -1,5 +1,4 @@
 use crate::diagnostics::LoadMessages;
-use crate::load::loaders::reads_raw_bytes;
 use crate::load::source_provider::{
     Failed, LoadRequest, Loaded, ModuleName, Resolution, ResolveRequest, SourceProvider,
 };
@@ -85,7 +84,8 @@ impl DeferredModule {
     }
 }
 
-type ResolutionKey = (Vec<u8>, Vec<u8>, CodeImportKind, CodeImportForm);
+type Attributes = Vec<(Vec<u8>, Vec<u8>)>;
+type ResolutionKey = (Vec<u8>, Vec<u8>, CodeImportKind, CodeImportForm, Attributes);
 
 pub(crate) struct PluginModules<'a> {
     provider: &'a dyn SourceProvider,
@@ -96,6 +96,8 @@ pub(crate) struct PluginModules<'a> {
     modules: ShardedMap<Vec<u8>, OnceLock<ModuleLoad>>,
     virtual_modules: ShardedMap<Vec<u8>, (Vec<u8>, Vec<u8>)>,
     paths_asked_for_load_plugin: ShardedMap<Vec<u8>, bool>,
+    /// The plugins load a path once, with the first attributes that it was imported with.
+    pub(crate) import_attributes: ShardedMap<Vec<u8>, Attributes>,
     deferred: Guarded<Vec<DeferredModule>>,
     holds_failures: AtomicBool,
     failed_loads: Guarded<Vec<(Vec<u8>, Log)>>,
@@ -131,6 +133,7 @@ impl<'a> PluginModules<'a> {
             modules: ShardedMap::default(),
             virtual_modules: ShardedMap::default(),
             paths_asked_for_load_plugin: ShardedMap::default(),
+            import_attributes: ShardedMap::default(),
             deferred: Guarded::new(Vec::new()),
             holds_failures: AtomicBool::new(false),
             failed_loads: Guarded::new(Vec::new()),
@@ -157,6 +160,7 @@ impl<'a> PluginModules<'a> {
             request.importer.to_vec(),
             request.kind,
             request.form,
+            request.attributes.to_vec(),
         );
         let cell = match self.resolutions.get_ref(&key) {
             Some(cell) => cell,
@@ -167,6 +171,7 @@ impl<'a> PluginModules<'a> {
                 specifier: request.specifier,
                 importer: self.module_name(request.importer),
                 kind: import_kind(request.kind, request.form),
+                attributes: request.attributes,
             };
             let provider = self.provider;
             let is_guess = request.form == CodeImportForm::Guess;
@@ -290,6 +295,10 @@ impl<'a> PluginModules<'a> {
                 module,
                 default_loader,
                 read_file: &read_file,
+                attributes: self
+                    .import_attributes
+                    .get_ref(path)
+                    .map_or(&[], Vec::as_slice),
             };
             let mut log = Log::init();
             let loaded = self.provider.load(&request, &mut log);
@@ -477,7 +486,7 @@ impl<'a> PluginModules<'a> {
             None => read_file_bytes(path)?,
         };
         Some(Cow::Owned(match BOM::detect(&bytes) {
-            Some(mark) if !reads_raw_bytes(loader) => {
+            Some(mark) if !loader.reads_raw_bytes() => {
                 mark.remove_and_convert_to_utf8_and_free(bytes)
             }
             _ => bytes,

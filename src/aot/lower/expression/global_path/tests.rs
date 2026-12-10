@@ -810,10 +810,7 @@ fn delete_defined_path() {
     assert_eq!(path.count(Opcode::Boolean), 0, "{path}");
 
     let name = lower_body(&defines, "return delete process.env.RENAMED;");
-    let deleted = decode_delete(name.definition(name.returned()));
-    assert_eq!(name.key_text(deleted.key), "probeTarget", "{name}");
-    name.expect_builtin(deleted.object, BuiltinId::GlobalThis);
-    assert!(deleted.is_free_name, "{name}");
+    assert_eq!(name.count(Opcode::PropDelete), 0, "{name}");
     assert_eq!(name.count(Opcode::PropGet), 0, "{name}");
 
     let sloppy = lower_sloppy_body(&defines, "return delete process.env.ALIAS;");

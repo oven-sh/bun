@@ -81,7 +81,6 @@ fn default_settings() -> TranspileSettings {
         experimental_decorators: false,
         emits_decorator_metadata: false,
         use_define_for_class_fields: None,
-        bun_run_assigns_class_fields: false,
     }
 }
 
@@ -94,6 +93,7 @@ fn default_host_claims_no_specifier() {
             directory: b"/project",
             kind,
             form: CodeImportForm::Static,
+            attributes: &[],
         };
         assert_eq!(Bare.resolve_code(&request), HostResolution::Unclaimed);
     }

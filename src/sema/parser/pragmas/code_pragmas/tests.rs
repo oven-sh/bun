@@ -303,13 +303,13 @@ fn last_compiled_jsx_runtime_decides_alone() {
 }
 
 #[test]
-fn line_break_is_part_of_compiled_block_comment_argument() {
+fn line_break_ends_compiled_block_comment_argument() {
     let cases = [
-        ("/**\n * @jsxRuntime classic\n */ a;", (None, ["", "", ""])),
         (
-            "/**\n * @jsxImportSource b\n */ a;",
-            (None, ["", "", "b\n"]),
+            "/**\n * @jsxRuntime classic\n */ a;",
+            (Some(true), ["", "", ""]),
         ),
+        ("/**\n * @jsxImportSource b\n */ a;", (None, ["", "", "b"])),
     ];
     assert_jsx_pragmas(&[javascript(true, false), tsx(true)], &cases);
 }

@@ -197,7 +197,9 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
             return this;
         }
         self.emit_this_binding_steps(class, &plan, this);
-        if plan.injection_point == InjectionPoint::AfterSuperCall(call) {
+        if plan.injection_point == InjectionPoint::AfterSuperCall(call)
+            || plan.injection_point == InjectionPoint::AfterEachSuperCall
+        {
             self.emit_injected_steps(class, &plan, this);
         }
         this

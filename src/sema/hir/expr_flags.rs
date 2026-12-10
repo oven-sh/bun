@@ -10,6 +10,10 @@ bitflags::bitflags! {
         const PRIVATE_NAME = 1 << 3;
         const TEMPLATE_LITERAL = 1 << 4;
         const RESOLVED_AT_RUNTIME = 1 << 5;
+        /// From the React Compiler, which runs after the parser has applied `--define`.
+        const REPLACED_BY_PARSER = 1 << 6;
+        /// Part of the value of a `--define`. Its id can be higher than its parent's.
+        const WRITTEN_FOR_DEFINE = 1 << 7;
     }
 }
 
@@ -123,11 +127,27 @@ impl<S: Storage> FileIn<S> {
         }
     }
 
-    fn is_literal_of_copied_factory(&self, key: ExprId) -> bool {
+    pub(crate) fn is_literal_of_copied_factory(&self, key: ExprId) -> bool {
         let first = self.text.get(self.exprs[key.idx()].pos as usize);
         !self.copied_factories.is_empty()
             && matches!(self.exprs[key.idx()].kind, ExprKind::String(_))
             && !first.is_some_and(|first| matches!(first, b'"' | b'\'' | b'`'))
+    }
+
+    /// No `--define` applies to it, because none applies twice.
+    pub fn is_replaced_by_parser(&self, e: ExprId) -> bool {
+        self.expr_flags(e)
+            .intersects(ExprFlags::REPLACED_BY_PARSER | ExprFlags::WRITTEN_FOR_DEFINE)
+    }
+
+    /// Whether all of `value` stands in front of `name`.
+    #[inline]
+    pub fn ends_before(&self, value: ExprId, name: ExprId) -> bool {
+        value < name
+            && (!self
+                .expr_flags(name)
+                .contains(ExprFlags::WRITTEN_FOR_DEFINE)
+                || self.exprs[value.idx()].end <= self.exprs[name.idx()].pos)
     }
 
     pub fn is_name_resolved_by_transpiler(&self, access: ExprId, name: &[u8]) -> bool {

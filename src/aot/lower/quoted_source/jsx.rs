@@ -5,8 +5,8 @@ use bun_sema::hir::{
     jsx_expression_around,
 };
 use bun_sema::import_sites::{
-    JsxCallee, JsxImport, JsxMode, has_static_children, is_ignored_key, is_named_key, jsx_callee,
-    jsx_children,
+    JsxCallee, JsxImport, JsxMode, find_key_attribute, has_static_children, is_ignored_key,
+    is_named_key, jsx_callee, jsx_children,
 };
 use smallvec::SmallVec;
 
@@ -174,8 +174,7 @@ impl Printer<'_, '_, '_, '_, '_> {
                 self.jsx_child(child);
             }
         } else {
-            let mut keys = hir[jsx].attrs.iter().filter(|&it| is_key(it));
-            let key = keys.next().filter(|&it| !is_ignored_key(hir, it));
+            let key = find_key_attribute(hir, jsx).key;
             let is_development = callee == JsxCallee::Import(JsxImport::JsxDev);
             match key {
                 Some(key) => {

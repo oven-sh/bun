@@ -1,6 +1,4 @@
 // @ts-nocheck
-// Where fields are assigned ("useDefineForClassFields": false), a key in brackets that is a member of an enum is computed for `bun run`, and so is a constant that holds one: the class defines its fields.
-// That goes for a constant whose member stands behind what `bun run` leaves out: a list in front of a comma, a list that picks. And for one whose member is picked by what `bun run` alone works out: a sum, a length.
 // The constants stand at the head of the file, where `bun run` writes them in place.
 enum Kind {
   User = "kind",

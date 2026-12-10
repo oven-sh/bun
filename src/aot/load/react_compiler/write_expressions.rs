@@ -86,7 +86,7 @@ impl TreeWriter<'_, '_> {
                 return Ok(self.write_member_of_global(known::globalThis, b"Object", range));
             }
             ExprData::ECall(call) => {
-                let base = self.write_chain_base(&call.target, call.optional_chain)?;
+                let base = self.write_callee(&call.target, call.kind, call.optional_chain)?;
                 let close = (call.close_paren_loc, call.can_be_unwrapped_if_unused);
                 let shape = match call.was_jsx_element {
                     true => NodeShape::Other,
@@ -348,7 +348,7 @@ impl TreeWriter<'_, '_> {
 
     fn write_template(&mut self, template: &E::Template, loc: Loc) -> Written<ExprId> {
         let tag = match &template.tag {
-            Some(tag) => Some(self.write_chain_base(&tag.expr, None)?.0),
+            Some(tag) => Some(self.write_callee(&tag.expr, tag.kind, None)?.0),
             None => None,
         };
         let is_raw = matches!(&template.tag, Some(tag) if self.is_call_of_raw_template(&tag.expr));
@@ -570,6 +570,24 @@ impl TreeWriter<'_, '_> {
             }
         };
         Ok((written, chain))
+    }
+
+    fn write_callee(
+        &mut self,
+        callee: &Expr,
+        kind: E::CallKind,
+        link: Option<OptionalChain>,
+    ) -> Written<(ExprId, Chain)> {
+        let (right, chain) = self.write_chain_base(callee, link)?;
+        if !kind.drops_this_of(callee) {
+            return Ok((right, chain));
+        }
+        let range = (self.file[right].pos, self.file[right].end);
+        let left = self.write_number_literal(0.0, (range.0, range.0));
+        let op = BinOp::Comma;
+        let value = self.add_expression_at(ExprKind::Binary { op, left, right }, range);
+        self.parenthesize(value);
+        Ok((value, chain))
     }
 
     fn write_dot(&mut self, dot: &E::Dot, loc: Loc) -> Written<ExprId> {

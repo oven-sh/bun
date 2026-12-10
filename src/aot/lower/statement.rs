@@ -327,6 +327,9 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
     }
 
     fn lower_labeled(&mut self, statement: StmtId, body: StmtId) {
+        if self.file.decisions().is_dead_stmt(body) {
+            return;
+        }
         let after = self.create_block();
         self.push_break_target(statement, BreakTargetKind::Label, after);
         self.lower_statement(body);

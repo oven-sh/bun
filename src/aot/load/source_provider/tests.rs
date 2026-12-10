@@ -11,6 +11,7 @@ const PROGRAM_FILE: ModuleName<'static> = ModuleName {
 
 fn load(read_file: &dyn Fn() -> Option<Cow<'static, [u8]>>) -> Loaded {
     let request = LoadRequest {
+        attributes: &[],
         module: PROGRAM_FILE,
         default_loader: Loader::Ts,
         read_file,
@@ -62,6 +63,7 @@ fn has_no_plugins_or_defines() {
     assert!(!options.preserves_unused_imports);
 
     let request = ResolveRequest {
+        attributes: &[],
         specifier: b"./b",
         importer: PROGRAM_FILE,
         kind: ImportKind::Stmt,

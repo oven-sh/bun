@@ -341,11 +341,7 @@ impl Folder<'_, '_> {
         let mut e = e;
         loop {
             match hir[e].kind {
-                ExprKind::Dot {
-                    obj,
-                    chain: Chain::No,
-                    ..
-                } => {
+                ExprKind::Dot { obj, .. } => {
                     let Some((_, MemberKey::Name(name))) = hir.member_key(e) else {
                         return false;
                     };
@@ -439,8 +435,10 @@ pub fn is_removed_where_never_run(hir: &File<'_>, statement: StmtId) -> bool {
             let declaration = hir[declaration];
             declaration.kind != VarKind::Var || !binds_a_name(hir, declaration.pat)
         }),
+        // In sloppy mode it also declares a `var`.
         StmtKind::Fn(function) => {
-            !(hir[function].flags).intersects(Flags::ASYNC | Flags::GENERATOR)
+            hir[function].is_strict_by_syntax
+                && !(hir[function].flags).intersects(Flags::ASYNC | Flags::GENERATOR)
         }
         StmtKind::Block(list) => hir.ids(list).all(is_removed),
         StmtKind::If { yes, no, .. } => is_removed(yes) && is_removed(no),

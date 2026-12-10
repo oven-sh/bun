@@ -220,6 +220,17 @@ fn push_stmt_children<S: Storage>(hir: &FileIn<S>, stmt: StmtId, stack: &mut Vec
     }
 }
 
+/// They are code of the class, not of `function`.
+pub(crate) fn push_parameter_decorators<S: Storage>(
+    hir: &FileIn<S>,
+    function: FnId,
+    stack: &mut Vec<TreeNode>,
+) {
+    for param in hir[function].params.iter() {
+        push_decorators(hir, hir.param_modifiers(param), stack);
+    }
+}
+
 fn push_function_children<S: Storage>(hir: &FileIn<S>, function: FnId, stack: &mut Vec<TreeNode>) {
     let function = &hir[function];
     for param in function.params.iter() {

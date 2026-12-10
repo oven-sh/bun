@@ -19,7 +19,7 @@ mod walk;
 
 use bun_sema::atom::Atom;
 use bun_sema::bind::{Binding, Bound, CommonJsVariable, ScopeId, SymbolId};
-use bun_sema::hir::{self, MemberId};
+use bun_sema::hir;
 use bun_sema::program::{CompiledModule, FileId};
 
 use super::FunctionLowering;
@@ -55,7 +55,6 @@ pub(crate) struct ScopeInput<'x, 's> {
     pub(crate) compiled: &'x CompiledModule<'s>,
     pub(crate) modules: &'x ModuleGraph,
     pub(crate) builtins: &'x ResolvedBuiltins,
-    pub(crate) fields_under_signed_members: &'x [MemberId],
     /// Which of some variables hold registries; `None` if nothing makes any.
     pub(crate) find_registries: Option<&'x dyn Fn(&[SymbolId]) -> Vec<bool>>,
     pub(crate) max_captures: usize,

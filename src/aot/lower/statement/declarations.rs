@@ -3,8 +3,8 @@ use bun_sema::bind::{Binding, BindingStability, Decl, SymbolId};
 use bun_sema::check::aot::ObjectMemberKind;
 use bun_sema::fold::{TreeNode, push_children};
 use bun_sema::hir::{
-    ClassId, ExprId, ExprKind, Flags, FnBody, FnId, IdList, NodeData, PatId, PatKind, StmtId,
-    StmtKind, VarDeclId, VarKind,
+    ClassId, ExprId, ExprKind, Flags, FnBody, FnId, FnKind, IdList, NodeData, PatId, PatKind,
+    StmtId, StmtKind, VarDeclId, VarKind,
 };
 use bun_sema::program::Sym;
 use smallvec::SmallVec;
@@ -108,11 +108,10 @@ impl FileLowering<'_, '_, '_, '_> {
         Some((behind, row))
     }
 
-    /// `bun run` prints `const made = () => {}; return made;` as `return () => {};`, where the function gets no name.
+    /// `bun run` prints `const made = function () {}; return made;` as `return function () {};`, where the function gets no name.
     fn is_only_returned(&mut self, first: VarDeclId, behind: IdList<StmtId>) -> bool {
         let initializer = self.skip_type_syntax(self.hir[first].init);
-        !matches!(self.hir[initializer].kind, ExprKind::Ident(_))
-            && !self.is_class_named_by_its_declaration(initializer)
+        matches!(self.hir[initializer].kind, ExprKind::Fn(it) if self.hir[it].kind != FnKind::Arrow)
             && !self.stands_as_written(self.hir[initializer].pos)
             && self
                 .find_row_up_to_return(first, behind)

@@ -6,9 +6,7 @@ use crate::link::ProgramModule;
 use crate::load::module_paths::compute_display_path;
 use crate::load::sources::parsed_source;
 use crate::load::{EntryPointKind, ProgramFile, ProjectId, SourceKind, Sources, is_host_path};
-use crate::module_list::{
-    DataType, ImportTarget, ModuleFormat, ModuleImport, ModuleInput, ModuleList,
-};
+use crate::module_list::{ImportTarget, ModuleFormat, ModuleImport, ModuleInput, ModuleList};
 use crate::modules::{Candidates, ModuleGraph, ModuleKind, ModuleRef, SiteAnswer};
 use bun_ast::{ImportKind, Loader, Target};
 use bun_core::strings;
@@ -258,7 +256,7 @@ impl Collector<'_, '_> {
                 }
             }
             Loader::Json => Some(ModuleFormat::Json),
-            Loader::Css => Some(ModuleFormat::Css),
+            Loader::Css | Loader::LocalCss | Loader::GlobalCss => Some(ModuleFormat::Css),
             _ => None,
         }
     }
@@ -375,12 +373,8 @@ impl Collector<'_, '_> {
                 _ => kind,
             },
             original: original.to_vec(),
-            data_type: match loader {
-                Loader::Json => Some(DataType::Json),
-                Loader::Toml => Some(DataType::Toml),
-                Loader::Text => Some(DataType::Text),
-                _ => None,
-            },
+            attributes: Vec::new(),
+            loader: Some(loader),
         })
     }
 }
@@ -390,7 +384,8 @@ fn external_import(kind: ImportKind, path: Vec<u8>, original: &[u8]) -> ModuleIm
         target: ImportTarget::External(path),
         kind,
         original: original.to_vec(),
-        data_type: None,
+        attributes: Vec::new(),
+        loader: None,
     }
 }
 

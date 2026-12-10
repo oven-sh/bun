@@ -831,7 +831,7 @@ fn walk_to_module(
             ExprKind::Ident(_) => {
                 if passes.variables_assigned_once
                     && let Some(value) = find_only_assigned_value(hir, bound, e)
-                    && value < e
+                    && hir.ends_before(value, e)
                 {
                     e = value;
                     continue;
@@ -845,7 +845,7 @@ fn walk_to_module(
                 let goes_on = matches!(
                     initializer,
                     BindingInitializer::Expression(source)
-                    | BindingInitializer::PatternProperty { source, .. } if source < e
+                    | BindingInitializer::PatternProperty { source, .. } if hir.ends_before(source, e)
                 );
                 if goes_on && let Some(known) = known {
                     match known.0.borrow().get(&symbol) {
@@ -858,8 +858,12 @@ fn walk_to_module(
                     }
                 }
                 match initializer {
-                    BindingInitializer::Expression(source) if source < e => e = source,
-                    BindingInitializer::PatternProperty { source, path } if source < e => {
+                    BindingInitializer::Expression(source) if hir.ends_before(source, e) => {
+                        e = source
+                    }
+                    BindingInitializer::PatternProperty { source, path }
+                        if hir.ends_before(source, e) =>
+                    {
                         pending_members.extend(path.iter().rev().copied());
                         e = source;
                     }

@@ -4,7 +4,7 @@ use bun_sema::module_format::evaluates_own_this;
 
 use crate::ir::generated::{HomeObjectKind, ModuleKind, RuntimeErrorKind};
 use crate::ir::{TypeTable, ValueId};
-use crate::lower::class::ClassElement;
+use crate::lower::class::{ClassElement, FieldValue};
 use crate::lower::scope::{BindingRef, ScopeSlot};
 use crate::lower::{FileLowering, FunctionLowering};
 
@@ -24,7 +24,8 @@ impl FileLowering<'_, '_, '_, '_> {
         let Some(class) = self.bound.member_class(member) else {
             return false;
         };
-        let field = ClassElement::AssignedField { member };
+        let value = FieldValue::Initializer;
+        let field = ClassElement::AssignedField { member, value };
         self.class_plan(class).injected_elements.contains(&field)
     }
 
@@ -81,7 +82,7 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
                     && !self.is_in_value_of_field()
                     && find_transpiled_mark(&self.file.hir.text).is_none() =>
             {
-                self.builder.null()
+                self.builder.undefined()
             }
             _ => self.get_this(),
         }
@@ -130,6 +131,11 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
 
     pub(in crate::lower) fn is_this_of_module(&self) -> bool {
         matches!(self.find_lexical_owner(), LexicalOwner::File(_))
+    }
+
+    pub(in crate::lower) fn is_this_of_derived_constructor(&self) -> bool {
+        matches!(self.find_lexical_owner(), LexicalOwner::Function(_, function)
+            if self.file.is_derived_constructor(function))
     }
 
     fn get_derived_constructor_this(&mut self, owner: ScopeId) -> ValueId {

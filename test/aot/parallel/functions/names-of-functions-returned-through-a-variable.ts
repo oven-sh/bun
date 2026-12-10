@@ -1,4 +1,4 @@
-// A function that only passes through variables on its way to a `return` has no name where Bun's transpiler prints it in the `return`.
+// A function that only passes through variables on its way to a `return` has the name of the first one, unless it is written with `function`.
 function between() {}
 function namedOnce() {
   const made = () => {};

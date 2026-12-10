@@ -164,7 +164,8 @@ fn extends_inherits_unset_options() {
         /list.json {"extends": ["./base.json"]}
         /cycle.json {"extends": "./cycle-back.json"}
         /cycle-back.json {"extends": "./cycle.json"}
-        /node_modules/pkg/inherits.json {"extends": "../../base.json"}
+        /package.config.json {"extends": "pkg"}
+        /node_modules/pkg/tsconfig.json {"extends": "../../base.json"}
         "#,
     );
     let cases = [
@@ -173,14 +174,16 @@ fn extends_inherits_unset_options() {
         ["/ignores.json", "@/*"],
         ["/rebases.json", "@/*"],
         ["/missing.json", "b"],
-        ["/no-ending.json", ""],
-        ["/list.json", ""],
-        ["/cycle.json", NO_CONFIG],
-        ["/node_modules/pkg/inherits.json", ""],
+        ["/no-ending.json", "@/*"],
+        ["/list.json", "@/*"],
+        ["/cycle.json", ""],
+        ["/package.config.json", "@/*"],
+        ["/node_modules/pkg/tsconfig.json", "@/*"],
     ];
     for [config, expected] in cases {
         assert_keys_of_paths(&host, &with_override(config), &[["/app", expected]]);
     }
+    assert_keys_of_paths(&host, &bun_run(), &[["/node_modules/pkg", ""]]);
 }
 
 #[test]
@@ -213,14 +216,17 @@ fn extends_chain_has_limit() {
     let create_chain = |length: usize| {
         let files: Vec<String> = (0..length)
             .map(|index| format!(r#"/{index}.json {{"extends": "./{}.json"}}"#, index + 1))
+            .chain([format!(
+                r#"/{length}.json {{"compilerOptions": {{"paths": {{"a": ["./a"]}}}}}}"#
+            )])
             .collect();
         create_host(&files.join("\n"))
     };
     let options = with_override("/0.json");
-    let longest = create_chain(MAX_EXTENDED_CONFIGS);
-    assert_keys_of_paths(&longest, &options, &[["/app", ""]]);
-    let over_limit = create_chain(MAX_EXTENDED_CONFIGS + 1);
-    assert_keys_of_paths(&over_limit, &options, &[["/app", NO_CONFIG]]);
+    let longest = create_chain(MAX_BASE_CONFIGS);
+    assert_keys_of_paths(&longest, &options, &[["/app", "a"]]);
+    let over_limit = create_chain(MAX_BASE_CONFIGS + 1);
+    assert_keys_of_paths(&over_limit, &options, &[["/app", ""]]);
 }
 
 #[test]
@@ -243,23 +249,23 @@ fn extends_merges_settings_by_option() {
     let host = MemoryHost::new(&[("/lib/tsconfig.json", child), ("/lib/base.json", base)]);
     let merged = settings(&host, "/lib/a.tsx");
     assert!(merged.emits_decorator_metadata);
-    assert!(!merged.experimental_decorators);
+    assert!(merged.experimental_decorators);
     assert_eq!(merged.use_define_for_class_fields, Some(false));
     assert_eq!(render_jsx(&merged.jsx), "Classic dev h Fragment preact");
 }
 
 #[test]
 #[cfg_attr(miri, ignore)]
-fn last_extended_file_decides_experimental_decorators() {
+fn nearest_extended_file_decides_experimental_decorators() {
     let cases: [(&[Option<bool>], bool); 9] = [
         (&[Some(true)], true),
         (&[None], false),
-        (&[Some(true), None], false),
-        (&[Some(true), Some(false)], false),
+        (&[Some(true), None], true),
+        (&[Some(true), Some(false)], true),
         (&[None, Some(true)], true),
-        (&[Some(false), Some(true)], true),
-        (&[Some(true), Some(true), None], false),
-        (&[None, Some(true), Some(false)], false),
+        (&[Some(false), Some(true)], false),
+        (&[Some(true), Some(true), None], true),
+        (&[None, Some(true), Some(false)], true),
         (&[None, None, Some(true)], true),
     ];
     for (written, expected) in cases {
@@ -271,13 +277,13 @@ fn last_extended_file_decides_experimental_decorators() {
 
 #[test]
 #[cfg_attr(miri, ignore)]
-fn any_extended_file_sets_decorator_metadata() {
+fn nearest_extended_file_decides_decorator_metadata() {
     let cases: [(&[Option<bool>], bool); 8] = [
         (&[Some(true)], true),
         (&[None], false),
         (&[Some(true), None], true),
         (&[Some(true), Some(false)], true),
-        (&[Some(false), Some(true)], true),
+        (&[Some(false), Some(true)], false),
         (&[None, Some(true), None], true),
         (&[None, None, Some(true)], true),
         (&[Some(false), None, Some(false)], false),
@@ -326,7 +332,7 @@ fn bare_substitution_needs_base_url() {
     let cases = [
         ("", "", "relative/*"),
         (r#""baseUrl": 5, "#, "", "relative/*"),
-        (r#""baseUrl": "", "#, "", "bare/* relative/*"),
+        (r#""baseUrl": "", "#, "/app", "bare/* relative/*"),
         (r#""baseUrl": "./x/..", "#, "/app", "bare/* relative/*"),
     ];
     for (written, base_url, expected) in cases {
@@ -344,13 +350,14 @@ fn bare_substitution_needs_base_url() {
 #[test]
 fn relative_and_rooted_text_needs_no_base_url() {
     let accepted = [
-        ".", "..", "./", ".\\", "./a", ".\\a", "../a", "..\\a", "c:/", "C:\\a", "/ab", "\\ab",
+        ".", "..", "./", ".\\", "./a", ".\\a", "../a", "..\\a", "c:/", "C:\\a", "/ab", "\\ab", "/",
+        "/a", "\\a",
     ];
     for text in accepted {
         assert!(is_relative_or_rooted(text.as_bytes()), "{text}");
     }
     let rejected = [
-        "", "a", "/", "/a", "\\a", "a/", "src/*", ".a", "..a", "...", "1:/a", "c:a", "*",
+        "", "a", "a/", "src/*", ".a", "..a", "...", "1:/a", "c:a", "*",
     ];
     for text in rejected {
         assert!(!is_relative_or_rooted(text.as_bytes()), "{text}");
@@ -463,7 +470,6 @@ fn settings_start_from_command_line() {
         experimental_decorators: false,
         emits_decorator_metadata: false,
         use_define_for_class_fields: None,
-        bun_run_assigns_class_fields: false,
     };
     assert_eq!(settings(&create_host(""), "/app/a.tsx"), expected);
     assert_eq!(lib_settings("{}"), expected);
@@ -721,6 +727,8 @@ fn bundler_transpiles_file_given_in_memory_under_no_config() {
         ("/app/sub/disk.tsx", "B"),
     ] {
         assert_eq!(configuration_of(&settings(&host, path)), expected, "{path}");
+        let overridden = settings_with(&host, &with_override("/app/sub"), path);
+        assert_eq!(configuration_of(&overridden), "B", "{path}");
     }
 }
 

@@ -54,7 +54,7 @@
 -	+	+	missed	-	ts	const MARK = later ?? 1; const later = 1;
 -	+	+	missed	-	ts	const MARK = later === 1; const later = 1;
 -	+	+	missed	-	ts	const MARK = (later, 1); const later = 1;
--	-	+	-	-	ts	const MARK = [...[later]]; const later = 1;
+-	+	+	missed	-	ts	const MARK = [...[later]]; const later = 1;
 -	-	+	-	-	ts	const MARK = new Set([later]); const later = 1;
 -	-	+	-	-	ts	const MARK = new Map([[later, 1]]); const later = 1;
 -	+	+	missed	-	ts	const MARK = { a: [{ b: [later] }] }; const later = 1;
@@ -72,12 +72,12 @@
 -	+	+	missed	-	ts	const MARK = class extends Later {}; class Later extends Object {}
 -	+	+	missed	-	ts	class MARK extends Later {} class Later extends Object {}
 -	+	+	missed	-	ts	class MARK extends (MARK as any) {}
--	+	+	missed	-	ts	class MARK { [MARK as any]() {} }
--	+	+	missed	-	ts	class MARK { static [MARK as any] = 1; }
+-	-	-	-	-	ts	class MARK { [MARK as any]() {} }
+-	-	-	-	-	ts	class MARK { static [MARK as any] = 1; }
 -	+	+	missed	-	ts	class MARK { static a = [later]; } const later = 1;
 -	+	+	missed	-	ts	class MARK { static { [later]; } } const later = 1;
 -	+	+	missed	-	ts	const MARK = class Inner extends (Inner as any) {};
--	+	+	missed	-	ts	const MARK = class Inner { [Inner as any]() {} };
+-	-	-	-	-	ts	const MARK = class Inner { [Inner as any]() {} };
 -	+	+	missed	-	ts	const MARK = class { static a = class { [later]() {} }; }; const later = 1;
 +	+	+	-	-	ts	let earlier = 1; const MARK = [earlier];
 +	+	+	-	-	ts	class Earlier extends Object {} const MARK = [Earlier];
@@ -220,7 +220,7 @@
 -	-	-	-	-	ts	const MARK = Bun.env;
 -	-	-	-	-	ts	const MARK = Error.stackTraceLimit;
 -	-	-	-	-	ts	const MARK = Object.notThere;
--	-	-	-	-	ts	const MARK = Object?.keys;
+-	+	+	read	-	ts	const MARK = Object?.keys;
 -	-	-	-	-	ts	const MARK = Object.keys.name;
 -	-	-	-	-	ts	const MARK = unknownGlobal.a;
 -	-	-	-	-	ts	const MARK = process.platform;
@@ -257,7 +257,7 @@
 +	+	+	-	-	ts	function f(...a: any[]): any {} const MARK = /* @__PURE__ */ f?.();
 +	+	+	-	-	ts	const MARK = /* @__PURE__ */ (() => { sideEffect(); })();
 +	+	+	-	-	ts	const MARK = /* @__PURE__ */ unknownGlobal();
--	-	-	-	-	ts	const MARK = (() => {})();
+-	+	+	missed	-	ts	const MARK = (() => {})();
 -	-	-	-	-	ts	function f(...a: any[]): any {} const MARK = /* a comment */ f();
 -	-	-	-	-	ts	function f(...a: any[]): any {} const MARK = /* @__PURE__ */ f() + f();
 +	+	+	-	-	ts	function f(...a: any[]): any {} /* @__PURE__ */ f("MARK");
@@ -273,9 +273,9 @@
 -	-	-	-	-	ts	const MARK = new Array(1);
 -	-	+	-	-	ts	const MARK = new Object();
 -	-	+	-	-	ts	const MARK = Symbol.for("x");
--	-	-	-	-	ts	const MARK = Symbol("x");
+-	+	+	missed	-	ts	const MARK = Symbol("x");
 -	-	-	-	-	ts	const MARK = Object.freeze({});
--	-	-	-	-	ts	const MARK = Object.create(null);
+-	+	+	missed	-	ts	const MARK = Object.create(null);
 +	+	+	-	-	ts	const MARK = "abc".charCodeAt(1);
 -	-	-	-	-	ts	const MARK = Math.max(1, 2);
 -	-	-	-	-	ts	const MARK = String(1);
@@ -312,7 +312,7 @@
 +	+	+	-	-	ts	const MARK = +"a";
 +	+	+	-	-	ts	const MARK = -Infinity;
 +	-	+	folded	-	ts	const MARK = ~1;
--	-	-	-	-	ts	const MARK = -1n;
+-	+	+	missed	-	ts	const MARK = -1n;
 +	-	+	folded	-	ts	const a = 1; const MARK = -a;
 -	-	-	-	-	ts	let a: any = 1, b: any = 2; const MARK = -a;
 -	-	-	-	-	ts	let a: any = 1, b: any = 2; const MARK = +a;
@@ -344,7 +344,7 @@
 -	-	-	-	-	ts	let a: any = 1, b: any = 2; function f(...a: any[]): any {} const MARK = f() && a;
 -	-	-	-	-	ts	let a: any = 1, b: any = 2; const MARK = a == b;
 -	-	-	-	-	ts	let a: any = 1, b: any = 2; const MARK = a != b;
--	-	-	-	-	ts	let a: any = 1, b: any = 2; const MARK = a == null;
+-	-	+	-	-	ts	let a: any = 1, b: any = 2; const MARK = a == null;
 -	-	-	-	-	ts	let a: any = 1, b: any = 2; const MARK = a == 1;
 +	+	+	-	-	ts	const MARK = 1 == 1;
 +	+	+	-	-	ts	const MARK = "a" != "b";
@@ -433,10 +433,10 @@
 +	+	+	-	-	ts	function f(...a: any[]): any {} const MARK = (() => {}) || f();
 +	+	+	-	-	ts	function f(...a: any[]): any {} const MARK = [] || f();
 +	+	+	-	-	ts	function f(...a: any[]): any {} const MARK = ({}) && 1;
-+	-	-	folded	-	ts	function f(...a: any[]): any {} const MARK = null?.a;
-+	-	-	folded	-	ts	function f(...a: any[]): any {} const MARK = null?.a.b;
-+	-	-	folded	-	ts	function f(...a: any[]): any {} const MARK = undefined?.[f()];
-+	-	-	folded	-	ts	function f(...a: any[]): any {} const MARK = null?.(f());
++	-	+	folded	-	ts	function f(...a: any[]): any {} const MARK = null?.a;
++	-	+	folded	-	ts	function f(...a: any[]): any {} const MARK = null?.a.b;
++	-	+	folded	-	ts	function f(...a: any[]): any {} const MARK = undefined?.[f()];
++	-	+	folded	-	ts	function f(...a: any[]): any {} const MARK = null?.(f());
 -	-	-	-	-	ts	function f(...a: any[]): any {} const MARK = false || f();
 -	-	-	-	-	ts	function f(...a: any[]): any {} const MARK = true && f();
 -	-	-	-	-	ts	function f(...a: any[]): any {} const MARK = null ?? f();
@@ -474,7 +474,7 @@
 -	-	-	-	-	ts	function f(...a: any[]): any {} const MARK = [f()];
 -	-	-	-	-	ts	function f(...a: any[]): any {} const MARK = [1, [f()]];
 -	-	-	-	-	ts	const xs: any[] = []; const MARK = [...xs];
-+	-	+	minified	-	ts	const MARK = [...[1]];
++	+	+	-	-	ts	const MARK = [...[1]];
 -	-	-	-	-	ts	const MARK = [unknownGlobal];
 # objects
 +	+	+	-	-	ts	let a: any = 1, b: any = 2; const MARK = {} as any;
@@ -505,10 +505,10 @@
 +	+	+	-	-	ts	enum Color { Red, Name = "n" } const MARK = { [Color.Red]: 1, [Color.Name]: 2 };
 -	-	-	-	-	ts	let a: any = 1, b: any = 2; function f(...a: any[]): any {} const o: any = { a: 1 }; const MARK = { a: f() } as any;
 -	-	-	-	-	ts	let a: any = 1, b: any = 2; function f(...a: any[]): any {} const o: any = { a: 1 }; const MARK = { ...o } as any;
--	-	-	-	-	ts	let a: any = 1, b: any = 2; function f(...a: any[]): any {} const o: any = { a: 1 }; const MARK = { ...{} } as any;
+-	-	+	-	-	ts	let a: any = 1, b: any = 2; function f(...a: any[]): any {} const o: any = { a: 1 }; const MARK = { ...{} } as any;
 -	-	-	-	-	ts	let a: any = 1, b: any = 2; function f(...a: any[]): any {} const o: any = { a: 1 }; const MARK = { [a]: 1 } as any;
 -	-	-	-	-	ts	let a: any = 1, b: any = 2; function f(...a: any[]): any {} const o: any = { a: 1 }; const MARK = { [f()]: 1 } as any;
--	-	-	-	-	ts	let a: any = 1, b: any = 2; function f(...a: any[]): any {} const o: any = { a: 1 }; const MARK = { [Symbol.iterator]: 1 } as any;
+-	+	+	missed	-	ts	let a: any = 1, b: any = 2; function f(...a: any[]): any {} const o: any = { a: 1 }; const MARK = { [Symbol.iterator]: 1 } as any;
 -	-	-	-	-	ts	let a: any = 1, b: any = 2; function f(...a: any[]): any {} const o: any = { a: 1 }; const MARK = { [a]() {} } as any;
 -	-	-	-	-	ts	let a: any = 1, b: any = 2; function f(...a: any[]): any {} const o: any = { a: 1 }; const MARK = { a: { b: f() } } as any;
 -	-	-	-	-	ts	let a: any = 1, b: any = 2; function f(...a: any[]): any {} const o: any = { a: 1 }; const MARK = { [{}]: 1 } as any;
@@ -639,8 +639,8 @@
 +	+	+	-	-	ts	const k = "other"; class MARK { static [k]() {} }
 +	+	+	-	-	ts	function f(...a: any[]): any {} class MARK { #a = f(); static #b = 1; #m() {} static #s() {} get #g() { return 1; } }
 -	-	-	-	-	ts	function f(...a: any[]): any {} class MARK { static #b = f(); }
--	-	-	-	-	ts	class MARK { accessor a = 1; }
--	-	-	-	-	ts	class MARK { static accessor a = 1; }
++	+	+	-	-	ts	class MARK { accessor a = 1; }
++	+	+	-	-	ts	class MARK { static accessor a = 1; }
 -	-	-	-	-	ts	function f(...a: any[]): any {} @f class MARK {}
 -	-	-	-	-	ts	function f(...a: any[]): any {} @f() class MARK {}
 -	-	-	-	-	ts	function f(...a: any[]): any {} class MARK { @f m() {} }
@@ -675,7 +675,7 @@
 -	-	-	-	legacy	ts	function f(...a: any[]): any {} class MARK { @f declare a: number; }
 -	-	-	-	legacy	ts	function f(...a: any[]): any {} class MARK { m(@f a: number) {} }
 -	-	-	-	legacy	ts	function f(...a: any[]): any {} class MARK { constructor(@f a: number) {} }
--	.	.	-	legacy	ts	class MARK { accessor a = 1; }
++	+	+	-	legacy	ts	class MARK { accessor a = 1; }
 +	+	+	-	legacy	ts	class MARK { a = 1; static b = 2; }
 # functions
 +	+	+	-	-	ts	function MARK() { sideEffect(); }
@@ -733,7 +733,7 @@
 -	-	-	-	-	ts	function f(...a: any[]): any {} const o: any = { a: 1 }; const k = "a"; const { MARK } = { set MARK(v: any) {} } as any;
 -	-	-	-	-	ts	function f(...a: any[]): any {} const o: any = { a: 1 }; const k = "a"; const { MARK } = { __proto__: null, MARK: 1 } as any;
 -	-	-	-	-	ts	function f(...a: any[]): any {} const o: any = { a: 1 }; const k = "a"; const { MARK } = { ...o, MARK: 1 };
--	-	-	-	-	ts	function f(...a: any[]): any {} const o: any = { a: 1 }; const k = "a"; const { MARK } = { ["MARK"]: 1 };
+-	-	+	-	-	ts	function f(...a: any[]): any {} const o: any = { a: 1 }; const k = "a"; const { MARK } = { ["MARK"]: 1 };
 -	-	-	-	-	ts	function f(...a: any[]): any {} const o: any = { a: 1 }; const k = "a"; const { 0: MARK } = { 0: 1 };
 -	-	-	-	-	ts	function f(...a: any[]): any {} const o: any = { a: 1 }; const k = "a"; const { MARK } = { 0: 1, MARK: 1 };
 -	-	-	-	-	ts	function f(...a: any[]): any {} const o: any = { a: 1 }; const k = "a"; const { MARK } = { MARK: f() };
@@ -937,7 +937,7 @@
 -	-	-	-	-	ts	let a: any = 1, b: any = 2; function f(...a: any[]): any {} switch (a) { case 1: f("MARK"); }
 -	-	-	-	-	ts	throw "MARK";
 -	-	-	-	-	ts	MARK: for (;;) break MARK;
--	-	-	-	-	ts	MARK: { }
+-	-	+	-	-	ts	MARK: { }
 -	-	-	-	-	ts	let a: any = 1, b: any = 2; a = "MARK";
 -	-	-	-	-	ts	let a: any = 1, b: any = 2; a += "MARK";
 -	-	-	-	-	ts	let a: any = 1, b: any = 2; a ||= "MARK";

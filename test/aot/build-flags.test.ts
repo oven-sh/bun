@@ -94,7 +94,7 @@ function put() { const settings = { depth: "local" }; DEPTH = "stored"; return s
 console.log(config.mode, import.meta.env.MODE, pick("parameter"), later("captured")(), own({ mode: "own" }), typeof config.mode);
 console.log(DEPTH, depth({ depth: "parameter" }), loader("parameter"), put());`,
     },
-    prints: "module module parameter captured own string\nglobal parameter parameter stored\n",
+    prints: "module module parameter captured own string\nmodule parameter parameter stored\n",
   },
   "--define of a name in place of a path, under typeof": {
     flags: ["--define=config.flag=absent", "--define=FLAG=absent", "--define=config.there=present"],
@@ -109,7 +109,7 @@ console.log(kind(() => typeof config.flag), kind(() => typeof (config.flag)), ki
   "--define and --drop of a path that the program ends in brackets": {
     ...pathsThatEndInBrackets,
     prints:
-      "built run run run\nbuilt built run run\nbuilt built undefined built undefined\n[ 1 ] undefined other undefined\ncalled: b,d,e\n",
+      "built built built built\nbuilt built built built\nbuilt built built built built\n[ 1 ] [ 1 ] other other\ncalled: \n",
   },
   "--define and --drop of a path that the program ends in brackets, with --minify-syntax": {
     ...pathsThatEndInBrackets,

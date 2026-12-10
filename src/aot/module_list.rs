@@ -31,18 +31,14 @@ pub struct ModuleImport {
     pub target: ImportTarget,
     pub kind: ImportKind,
     pub original: Vec<u8>,
-    pub data_type: Option<DataType>,
+    /// Only of the imports of a page: the trees of the program are freed before the list is made.
+    pub attributes: Vec<(Vec<u8>, Vec<u8>)>,
+    /// Of the imported file.
+    pub loader: Option<bun_ast::Loader>,
 }
 
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub enum ImportTarget {
     Input(u32),
     External(Vec<u8>),
-}
-
-#[derive(Copy, Clone, PartialEq, Eq, Debug)]
-pub enum DataType {
-    Json,
-    Toml,
-    Text,
 }

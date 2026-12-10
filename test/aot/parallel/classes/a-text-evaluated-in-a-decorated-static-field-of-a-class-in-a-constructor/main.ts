@@ -1,4 +1,3 @@
-// Under legacy decorators a decorated static field is assigned behind its class, in the function around it: inside a constructor its `this` is the object that is being made, and a text evaluated there sees it.
 function mark(target: unknown, key: string): void {}
 function show(object: unknown): string { return JSON.stringify(Object.entries(object as object)); }
 class Page { title: string; count: number; constructor(title: string) { class Inner { @mark static held: unknown = eval("this"); } console.log(show(Inner.held)); this.title = title; this.count = 1; } }

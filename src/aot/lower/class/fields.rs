@@ -5,7 +5,9 @@ use bun_sema::program::FileId;
 use rustc_hash::FxHashMap;
 use smallvec::SmallVec;
 
-use super::{ClassElement, FieldValue, is_auto_accessor, is_derived_class};
+use super::{
+    ClassElement, FieldValue, is_auto_accessor, is_derived_class, is_printed_as_getter_and_setter,
+};
 use crate::ir::generated::{Field, FieldFlags, FunctionFlags, FunctionKind, OperandKind};
 use crate::ir::{ClassSlot, DeclaredType, FunctionId, FunctionKey, LayoutId, TypeTable, ValueId};
 use crate::known_helpers::StateOwner;
@@ -225,18 +227,23 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
             ClassElement::Field { member, value } => {
                 self.lower_field(class, member, value, true, this);
             }
-            ClassElement::AssignedField { member } => {
-                self.lower_field(class, member, FieldValue::Initializer, false, this);
+            ClassElement::AssignedField { member, value }
+                if !is_printed_as_getter_and_setter(self.file.hir, member) =>
+            {
+                self.lower_field(class, member, value, false, this);
             }
-            ClassElement::AccessorStorage { member, value } => {
-                let function_name = match self.file.bound.private_name_of_member(member) {
-                    Some(name) => Some(self.name_under_private_name(class, name)),
-                    None => self.find_name_of_decorated_value(member),
-                };
+            ClassElement::AssignedField { member, value }
+            | ClassElement::AccessorStorage { member, value } => {
+                let function_name = self.find_name_under_field(class, member);
                 let value = self.lower_field_value(class, member, value, function_name, this);
                 self.set_position(self.file.hir[member].name_pos);
                 let stored = self.file.resolve_accessor_storage(member);
-                self.emit_stored_definition(stored, this, value);
+                if let ClassElement::AssignedField { .. } = element {
+                    let source = self.file.hir[member].init.some();
+                    self.emit_stored_write(stored, this, value, source);
+                } else {
+                    self.emit_stored_definition(stored, this, value);
+                }
             }
             ClassElement::RunInitializers { initializers } => {
                 self.emit_listed_initializer_run(class, initializers, this);
@@ -300,7 +307,10 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
         this: ValueId,
     ) {
         let target = self.find_field_target(class, member);
-        let function_name = match (is_defined, target) {
+        let names_function = is_defined
+            || self.file.hir[member].flags.contains(Flags::STATIC)
+            || matches!(value, FieldValue::Decorated { .. });
+        let function_name = match (names_function, target) {
             (true, FieldTarget::Property(name)) => Some(self.name_under_member(member, name)),
             (true, FieldTarget::Private(name)) => Some(self.name_under_private_name(class, name)),
             (false, _) => self.find_name_of_decorated_value(member),
@@ -316,6 +326,14 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
                 self.emit_name_set(this, name, value, source);
             }
         }
+    }
+
+    fn find_name_under_field(&mut self, class: ClassId, member: MemberId) -> Option<GivenName> {
+        self.file.hir[member].init.some()?;
+        Some(match self.find_field_target(class, member) {
+            FieldTarget::Property(name) => self.name_under_member(member, name),
+            FieldTarget::Private(name) => self.name_under_private_name(class, name),
+        })
     }
 
     fn find_name_of_decorated_value(&mut self, member: MemberId) -> Option<GivenName> {
@@ -384,10 +402,7 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
             }
             FieldValue::Decorated { initializers } => {
                 let undecorated = match source {
-                    Some(_) => {
-                        let name = self.find_name_of_decorated_value(member);
-                        self.lower_field_initializer_expression(member, name)
-                    }
+                    Some(_) => self.lower_field_initializer_expression(member, function_name),
                     None => self.builder.undefined(),
                 };
                 self.emit_listed_value_initializer_run(class, initializers, this, undecorated)

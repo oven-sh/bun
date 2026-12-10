@@ -7,7 +7,7 @@ use bun_sema::hir::MemberId;
 
 use crate::ir::ValueId;
 
-pub(in crate::lower) use self::legacy::{has_legacy_decorators, move_decorated_fields};
+pub(in crate::lower) use self::legacy::has_legacy_decorators;
 pub(in crate::lower) use self::plan::{InitializerLists, plan_decorations};
 
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]

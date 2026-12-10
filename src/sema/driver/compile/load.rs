@@ -382,6 +382,7 @@ impl<'a> FileFinder<'a> {
             directory: &self.code.working_directory,
             kind: CodeImportKind::EntryPoint,
             form,
+            attributes: &[],
         });
         match resolution {
             CodeResolution::File(file) if file.host_module.is_none() => Some(file.path.to_vec()),
@@ -409,6 +410,7 @@ impl<'a> FileFinder<'a> {
             directory: &self.host.directory_of(importer),
             kind,
             form: CodeImportForm::Macro,
+            attributes: &[],
         });
         match resolution {
             CodeResolution::File(file) if file.host_module.is_none() => Some(file.path.to_vec()),
@@ -468,6 +470,7 @@ fn resolve_entry_points(
             directory: &code.working_directory,
             kind: CodeImportKind::EntryPoint,
             form: CodeImportForm::Static,
+            attributes: &[],
         });
         let failure = match resolution {
             CodeResolution::File(file) if file.host_module.is_none() => {

@@ -6,6 +6,7 @@ pub(crate) mod compiler_declarations;
 pub(crate) mod contents;
 mod copied_factories;
 pub(crate) mod data_modules;
+mod defined_paths;
 pub(crate) mod disk_delegation;
 pub(crate) mod externals;
 pub(crate) mod fold_inputs;

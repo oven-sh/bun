@@ -314,6 +314,7 @@ known_atoms! {
     constructor = "constructor",
     prototype = "prototype",
     length = "length",
+    name = "name",
     then = "then",
     next = "next",
     value = "value",

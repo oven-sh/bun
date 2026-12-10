@@ -313,8 +313,8 @@ fn body_of_class_with_class_decorators_reads_and_stores_two_bindings() {
     };
     analyzed_source(&legacy, |s| {
         let inner = s.bound.inner_class_symbol(s.class("C"));
-        assert_eq!(s.bound.own_binding_of_decorated_class(inner), None);
-        assert_eq!(s.bound.initial_state(inner), InitialState::Uninitialized);
+        assert!(s.bound.is_replaced_by_legacy_decorators(&s.hir, inner));
+        assert_eq!(s.bound.initial_state(inner), InitialState::Undefined);
     });
 }
 

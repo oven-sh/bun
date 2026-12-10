@@ -603,7 +603,6 @@ impl<'a, 'c, 'p, 's> FileLowering<'a, 'c, 'p, 's> {
         SharedOfFile {
             scopes: ScopesOfFile {
                 analysis: Arc::clone(&self.scopes),
-                fields_under_signed_members: self.classes.fields_under_signed_members.clone(),
             },
             simplified_expressions: Arc::clone(&self.simplified_expressions),
             invalid_regexp_literals_left_out: Arc::clone(&self.invalid_regexp_literals_left_out),

@@ -1,6 +1,4 @@
-// A static field with a legacy decorator is assigned behind its class, in the function around the class. Text that its value evaluates is text of that function:
-// it reads the function's `this`, `arguments`, `new.target` and `super`. The control: a field without a decorator keeps its own `this`.
-// This file has no import and no export and names `this` at its top, so it is a CommonJS file and sloppy: `this` of a call is an object, and at the top it is module.exports.
+// The value of a static field with a legacy decorator does not see the `this`, `arguments`, `new.target` and `super` of the function around the class.
 function mark(_target: unknown, _key: string) {}
 function attempt(work: () => unknown): string {
   try {
@@ -86,7 +84,7 @@ function writtenIn(this: unknown) {
     @mark static value: unknown = this;
     @mark static inAnArrow: unknown = (() => this)();
   }
-  return Registry.value + ":" + Registry.inAnArrow;
+  return (Registry.value === Registry) + ":" + (Registry.inAnArrow === Registry);
 }
 const rounds = JSON.parse("[2]") as number[];
 const round = rounds[0]!;
@@ -108,4 +106,6 @@ console.log(
   attempt(() => unmoved.call("text", round)),
   AtTheTop.value,
 );
-console.log(String(AtTheTop.written), String(AtTheTop.inAnArrow), String(this), writtenIn.call("text"));
+console.log(AtTheTop.written === AtTheTop, AtTheTop.inAnArrow === AtTheTop, String(this), writtenIn.call("text"));
+
+export {};

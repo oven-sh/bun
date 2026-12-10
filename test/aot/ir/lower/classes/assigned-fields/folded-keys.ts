@@ -30,37 +30,37 @@
 // CHECK: PropSet {{*}}key="e"
 // CHECK-NOT: CallDirect
 // CHECK-LABEL: function {{*}}name="LateConstant" {{*}}kind=BaseConstructor
-// CHECK-NOT: Set
-// CHECK: CallDirect
-// CHECK-NOT: Set
+// CHECK-NOT: CallDirect
+// CHECK: PropSet
+// CHECK-NOT: CallDirect
 // CHECK-LABEL: function {{*}}name="Null" {{*}}kind=BaseConstructor
-// CHECK-NOT: Set
-// CHECK: CallDirect
-// CHECK-NOT: Set
+// CHECK-NOT: CallDirect
+// CHECK: PropSet
+// CHECK-NOT: CallDirect
 // CHECK-LABEL: function {{*}}name="Member" {{*}}kind=BaseConstructor
-// CHECK-NOT: Set
-// CHECK: CallDirect
-// CHECK-NOT: Set
+// CHECK-NOT: CallDirect
+// CHECK: PropSet
+// CHECK-NOT: CallDirect
 // CHECK-LABEL: function {{*}}name="ConstantOfMember" {{*}}kind=BaseConstructor
-// CHECK-NOT: Set
-// CHECK: CallDirect
-// CHECK-NOT: Set
+// CHECK-NOT: CallDirect
+// CHECK: PropSet
+// CHECK-NOT: CallDirect
 // CHECK-LABEL: function {{*}}name="ChosenMember" {{*}}kind=BaseConstructor
-// CHECK-NOT: Set
-// CHECK: CallDirect
-// CHECK-NOT: Set
+// CHECK-NOT: CallDirect
+// CHECK: PropSet
+// CHECK-NOT: CallDirect
 // CHECK-LABEL: function {{*}}name="MemberBehindOr" {{*}}kind=BaseConstructor
-// CHECK-NOT: Set
-// CHECK: CallDirect
-// CHECK-NOT: Set
+// CHECK-NOT: CallDirect
+// CHECK: PropSet
+// CHECK-NOT: CallDirect
 // CHECK-LABEL: function {{*}}name="BehindWhatTheBuildAloneKnows" {{*}}kind=BaseConstructor
-// CHECK-NOT: Set
-// CHECK: CallDirect
-// CHECK-NOT: Set
+// CHECK-NOT: CallDirect
+// CHECK: PropSet
+// CHECK-NOT: CallDirect
 // CHECK-LABEL: function {{*}}name="BesideVariable" {{*}}kind=BaseConstructor
-// CHECK-NOT: Set
-// CHECK: CallDirect
-// CHECK-NOT: Set
+// CHECK-NOT: CallDirect
+// CHECK: PropSet
+// CHECK-NOT: CallDirect
 
 const first = "first";
 enum Numbers {

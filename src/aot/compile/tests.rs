@@ -411,7 +411,9 @@ fn a_store_to_a_name_of_the_runner_costs_no_test_file() {
         assert!(!is_lost(name, stores), "{name}");
     }
     let own = "const own = 1;\nfunction never() { own = 2; }\ntest('a', () => {});\n";
-    assert!(is_lost("a.test.cjs", own));
+    assert!(!is_lost("a.test.cjs", own));
+    let property = "// @ts-nocheck\nnamespace N { export const a = 1; a = 2; }\n";
+    assert!(is_lost("a.test.ts", property));
 }
 
 #[test]

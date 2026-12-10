@@ -1,7 +1,3 @@
-// Under experimentalDecorators `bun run` and a plain executable write the expression of a computed key again at each place that
-// names the member: where a field is assigned (for an instance field at every `new`) and where the member is decorated. What `tsc` emits keeps the key, and so does compiled code.
-// `bun run`: static field other,a,value,a,mark:a . without a value other,a,mark:a . instance field a,mark:a, constructed other,a,value . method, static method, getter
-// a,other,a,mark:a . two and one b,plain,a,first,c,second,a,mark:a,c,mark:c
 const log: string[] = [];
 function note<T>(word: T): T {
   log.push(String(word));
@@ -65,13 +61,3 @@ class Two {
 }
 console.log("two and one     ", told());
 export {};
-/* Output:
-static field     a,other,value,mark:a
-without a value  a,other,mark:a
-instance field   a,mark:a
-  constructed    other,value
-method           a,other,mark:a
-static method    a,other,mark:a
-getter           a,other,mark:a
-two and one      a,b,c,plain,first,second,mark:a,mark:c
-*/

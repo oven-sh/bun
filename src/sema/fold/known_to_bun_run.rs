@@ -5,7 +5,7 @@ use super::inputs::DefineValue;
 use super::known_sets::is_prototype_of_patterns_locked;
 use crate::atom::{Atom, known};
 use crate::bind::{CommonJsVariable, Parent};
-use crate::hir::{BinOp, ExprId, ExprKind, MemberKey, UnOp};
+use crate::hir::{BinOp, ExprId, ExprKind, MemberKey, StmtKind, UnOp};
 use crate::import_sites::is_free_common_js;
 use crate::util::PositionSet;
 
@@ -313,6 +313,18 @@ impl<'s> Folder<'_, 's> {
         let statement = self.bound.var_stmt[declaration.idx()];
         let mut prefixes = self.constant_prefixes.borrow_mut();
         prefixes.contains(self.hir, self.bound, statement)
+    }
+
+    pub(super) fn is_in_later_case(&self, ident: ExprId, init: ExprId) -> bool {
+        let (hir, bound) = (self.hir, self.bound);
+        if let Parent::VarInit(declaration) = bound.parent_of_expr(init)
+            && let Parent::Stmt(parent) = bound.parent_of_stmt(bound.var_stmt[declaration.idx()])
+            && let Some(StmtKind::Switch { cases, .. }) = parent.some().map(|it| hir[it].kind)
+            && let Some(case) = cases.iter().find(|&case| hir[case].end >= hir[init].end)
+        {
+            return hir[ident].end > hir[case].end;
+        }
+        false
     }
 
     pub(super) fn is_in_enum_beside(&self, ident: ExprId, init: ExprId) -> bool {

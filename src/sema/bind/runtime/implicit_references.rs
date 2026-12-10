@@ -52,7 +52,7 @@ impl ReferencePass<'_, '_> {
         }
     }
 
-    pub(super) fn find_name_in_place(
+    fn find_name_in_place(
         &self,
         scope: ScopeId,
         in_place: &PathInPlace<'_>,
@@ -62,9 +62,7 @@ impl ReferencePass<'_, '_> {
         let is_seen = match found.binding {
             Binding::Free => false,
             Binding::CommonJs(CommonJsVariable::Require) => !in_place.is_in_bundle,
-            Binding::Symbol(_) | Binding::Arguments(_) | Binding::CommonJs(_) => {
-                !in_place.is_in_bundle || in_place.is_one_name || found.scope != ScopeId(0)
-            }
+            Binding::Symbol(_) | Binding::Arguments(_) | Binding::CommonJs(_) => true,
         };
         is_seen.then_some(found)
     }
@@ -72,19 +70,21 @@ impl ReferencePass<'_, '_> {
     pub(super) fn resolve_defined_paths(&mut self) {
         let (hir, bound) = (self.lookup.hir, self.lookup.bound);
         let names_in_place = self.names_in_place;
-        if names_in_place.iter().all(|it| it.path.members.is_empty()) {
+        if names_in_place.is_empty() {
             return;
         }
         let scopes_of_names: FxHashMap<ExprId, ScopeId> = self.idents.iter().copied().collect();
         for index in 0..hir.exprs.len() {
             let e = ExprId(index as u32);
-            let Some((_, MemberKey::Name(last))) = hir.member_key(e) else {
-                continue;
+            let last = match (hir[e].kind, hir.member_key(e)) {
+                (ExprKind::Ident(_) | ExprKind::ImportMeta, _) => None,
+                (_, Some((_, MemberKey::Name(last)))) => Some(last),
+                _ => continue,
             };
             if hir.is_in_known_evaluation(hir[e].pos) {
                 continue;
             }
-            let ends_alike = |it: &&PathInPlace<'_>| it.path.members.last() == Some(&last);
+            let ends_alike = |it: &&PathInPlace<'_>| it.path.members.last() == last.as_ref();
             for in_place in names_in_place.iter().filter(ends_alike) {
                 let Some(root) = find_root_of_written_path(hir, e, in_place.path.members) else {
                     continue;
@@ -100,10 +100,19 @@ impl ReferencePass<'_, '_> {
                     continue;
                 };
                 let is_free = match hir[root].kind {
-                    ExprKind::Ident(name) => self.lookup.find_binding(scope, name) == Binding::Free,
+                    ExprKind::Ident(name) => matches!(
+                        self.lookup.find_binding(scope, name),
+                        Binding::Free
+                            | Binding::CommonJs(
+                                CommonJsVariable::Require
+                                    | CommonJsVariable::Filename
+                                    | CommonJsVariable::Dirname
+                            )
+                    ),
                     _ => true,
                 };
                 if is_free
+                    && !hir.is_replaced_by_parser(root)
                     && bound.parent_of_expr(e) != Parent::None
                     && self
                         .find_name_in_place(scope, in_place, hir[e].pos)

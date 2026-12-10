@@ -1089,26 +1089,48 @@ describe.concurrent("how commands run", () => {
     });
   });
 
-  // libc blocks every signal around its fork(). A process that is stopped there forks once it goes on.
+  /** A perl that blocks every signal, says "started", and then waits, asleep or not, until `signal` is pending. */
+  const blocksSignals = (signal: string, asleep: boolean, then: string) =>
+    `exec perl -e '${`
+      use POSIX;
+      my ($all, $old, $pending) = map { POSIX::SigSet->new } 1 .. 3;
+      $all->fillset;
+      sigprocmask(SIG_BLOCK, $all, $old);
+      syswrite STDOUT, "started\\n";
+      do { ${asleep ? "select(undef, undef, undef, 0.01);" : ""} sigpending($pending) }
+        until $pending->ismember(${signal}) || !-f "ran";
+      ${then}
+      sigprocmask(SIG_SETMASK, $old);
+      sleep 1 while -f "ran"`.replaceAll("$", () => "$$")}'`;
+
+  // libc blocks every signal around its fork(). A process that is stopped there forks once it goes on: here, once
+  // what continued it has left SIGCONT pending. Like libc, it does not sleep in there.
   test.skipIf(!isLinux || !Bun.which("perl"))(
     "a signal reaches the child of a fork() that was stopped with the signal blocked",
     async () => {
-      const blocked = `
-        use POSIX;
-        my ($all, $old, $pending) = map { POSIX::SigSet->new } 1 .. 3;
-        $all->fillset;
-        sigprocmask(SIG_BLOCK, $all, $old);
-        syswrite STDOUT, "started\\n";
-        # It has been stopped: only what continues it leaves SIGCONT pending.
-        do { select(undef, undef, undef, 0.01); sigpending($pending) } until $pending->ismember(SIGCONT) || !-f "ran";
-        fork;
-        sigprocmask(SIG_SETMASK, $old);
-        sleep 1 while -f "ran"`.replaceAll("$", () => "$$");
-      expect(await signalled(`exec perl -e '${blocked}'`, `if (text.includes("started")) signal("SIGTERM");`)).toEqual({
+      const heard = `if (text.includes("started")) signal("SIGTERM");`;
+      expect(await signalled(blocksSignals("SIGCONT", false, "fork;"), heard)).toEqual({
         said: "[ar] started\nbuild stopped: interrupted by SIGTERM.\nlistening: 0\n",
         exitCode: 143,
       });
     },
+  );
+
+  // Neither is in fork(). The one that sleeps is taken as it is at once, and the other after the time it is given
+  // to stop. Each takes the signal when it is pending.
+  test.skipIf(!isLinux || !Bun.which("perl")).each([
+    ["sleeps", true],
+    ["runs", false],
+  ])(
+    "a process that %s with the signal blocked gets it in the end",
+    async (_, asleep) => {
+      const heard = `if (text.includes("started")) signal("SIGTERM");`;
+      expect(await signalled(blocksSignals("SIGTERM", asleep, "POSIX::nice(19);"), heard)).toEqual({
+        said: "[ar] started\nbuild stopped: interrupted by SIGTERM.\nlistening: 0\n",
+        exitCode: 143,
+      });
+    },
+    30_000,
   );
 
   test.skipIf(isWindows)("SIGINT to the build alone stops a command that ignores it", async () => {

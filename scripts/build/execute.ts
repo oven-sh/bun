@@ -824,7 +824,17 @@ function spawnCommand(command: string, nice: number, onePipe: boolean, options: 
   return child;
 }
 
-type Listed = { pid: number; parent: number; group: number; state: string; threads: number; blocked: number };
+type Listed = {
+  pid: number;
+  parent: number;
+  group: number;
+  state: string;
+  threads: number;
+  /** The signals that its first thread blocks, as bits. */
+  blocked: number;
+  /** It has not called exec since the fork that made it. */
+  forked: boolean;
+};
 
 function processes(): Listed[] {
   if (process.platform !== "linux") {
@@ -838,14 +848,15 @@ function processes(): Listed[] {
       state: state!,
       threads: 1,
       blocked: 0,
+      forked: false,
     }));
   }
   // A slim container has no ps.
   return readdirSync("/proc").flatMap(pid => {
     if (!/^\d+$/.test(pid)) return [];
     try {
-      // pid (name) state parent group …, where the name can be anything. The count of threads is field 20, and the
-      // signals that its first thread blocks are field 32.
+      // pid (name) state parent group …, where the name can be anything. Its flags are field 9 (PF_FORKNOEXEC is
+      // 0x40), the count of its threads is field 20, and the signals that its first thread blocks are field 32.
       const [state, parent, group, ...rest] = afterName(readFileSync(`/proc/${pid}/stat`, "utf8"));
       return {
         pid: Number(pid),
@@ -854,6 +865,7 @@ function processes(): Listed[] {
         state: state!,
         threads: Number(rest[14]),
         blocked: Number(rest[26]),
+        forked: (Number(rest[3]) & 0x40) !== 0,
       };
     } catch {
       // It has exited.
@@ -891,8 +903,8 @@ function standing({ pid, state, threads }: Listed): "stopped" | "held" | "runnin
 const STOP_MS = 2000;
 /** The same, for the signal of someone who insists. */
 const STOP_MS_TO_KILL = 100;
-/** A program can block a signal for as long as it runs, and read it from a descriptor. */
-const MAX_CONTINUES = 8;
+/** A program can block a signal for as long as it runs, and read it from a descriptor it sleeps on. */
+const MAX_ASLEEP = 8;
 
 /**
  * Signal the commands and what they started: a shell's compiler, ccache's clang, run.ts's rustc. `signalled` has the
@@ -916,18 +928,17 @@ function killTrees(commands: Iterable<ChildProcess>, signal: NodeJS.Signals, sig
   };
   // One that runs as another user cannot be stopped or signalled. What it starts can.
   const denied = new Set<number>();
-  // The child of a parent that is held: it goes on to its exec, which lets the parent go.
+  // The vfork() child of a parent that is held: it goes on to its exec, which lets the parent go.
   let onward = new Set<number>();
   // libc blocks every signal around its fork(). One that stopped there would take the signal after it has forked,
-  // so it is continued without the signal, and stopped again where it can take one.
-  const continued = new Map<number, number>();
+  // so it goes on without the signal until it blocks it no more, and is stopped again there. It has the processor
+  // to wait for, like the others. These are the ones that go on, with how often each was seen asleep since.
+  const loose = new Map<number, number>();
+  // Asleep with the signal blocked, it is not in fork(): it is taken as it is.
+  const blockers = new Set<number>();
   const bit = 1 << (constants.signals[signal] - 1);
   const wouldFork = ({ pid, state, threads, blocked }: Listed) =>
-    signal !== "SIGKILL" &&
-    state !== "Z" &&
-    threads <= 1 &&
-    (blocked & bit) !== 0 &&
-    !(continued.get(pid)! >= MAX_CONTINUES);
+    signal !== "SIGKILL" && state !== "Z" && threads <= 1 && (blocked & bit) !== 0 && !blockers.has(pid);
   // The build's own clock is the log's, which a test moves by hand.
   const deadline = process.hrtime.bigint() + BigInt(signal === "SIGKILL" ? STOP_MS_TO_KILL : STOP_MS) * 1_000_000n;
   const nothing = new Int32Array(new SharedArrayBuffer(4));
@@ -937,7 +948,7 @@ function killTrees(commands: Iterable<ChildProcess>, signal: NodeJS.Signals, sig
     for (let stopped = false, most = 0, idle = 0; ;) {
       const wereStopped = stopped;
       for (const pid of pids) {
-        if (onward.has(pid)) continue;
+        if (onward.has(pid) || loose.has(pid)) continue;
         const sent = send(pid, "SIGSTOP");
         if (sent === "sent") continue;
         pids.delete(pid);
@@ -959,21 +970,32 @@ function killTrees(commands: Iterable<ChildProcess>, signal: NodeJS.Signals, sig
       }
       stopped = pids.size === known;
       onward = new Set();
+      // It has exited.
+      for (const pid of loose.keys()) if (!standings.has(pid)) loose.delete(pid);
       let count = 0;
-      let goOn = false;
       for (const each of listed) {
-        const { pid, parent } = each;
+        const { pid, parent, state, blocked, forked } = each;
         const is = standings.get(pid);
         if (is === undefined) continue;
-        if (standings.get(parent) === "held") {
+        const asleep = loose.get(pid);
+        if (forked && standings.get(parent) === "held") {
           onward.add(pid);
           if (is === "stopped") send(pid, "SIGCONT");
           stopped = false;
+        } else if (asleep !== undefined) {
+          stopped = false;
+          if (state === "Z" || (blocked & bit) === 0) loose.delete(pid);
+          else if (is === "stopped") send(pid, "SIGCONT");
+          else if (state !== "S") continue;
+          else if (asleep + 1 < MAX_ASLEEP) loose.set(pid, asleep + 1);
+          else {
+            loose.delete(pid);
+            blockers.add(pid);
+          }
         } else if (is !== "stopped") stopped = false;
         else if (wouldFork(each)) {
-          continued.set(pid, (continued.get(pid) ?? 0) + 1);
           send(pid, "SIGCONT");
-          goOn = true;
+          loose.set(pid, 0);
           stopped = false;
         } else count++;
       }
@@ -982,7 +1004,7 @@ function killTrees(commands: Iterable<ChildProcess>, signal: NodeJS.Signals, sig
       // They need the processor to come to their stop.
       idle = pids.size > known || count > most ? 0 : idle + 1;
       most = Math.max(most, count);
-      if (idle > 0 || onward.size > 0 || goOn) Atomics.wait(nothing, 0, 0, Math.min(Math.max(idle, 1), 10));
+      if (idle > 0 || onward.size > 0 || loose.size > 0) Atomics.wait(nothing, 0, 0, Math.min(Math.max(idle, 1), 10));
     }
   } finally {
     for (const pid of pids) send(pid, signal);

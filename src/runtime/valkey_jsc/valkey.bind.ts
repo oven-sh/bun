@@ -236,6 +236,7 @@ export const RedisClient = b.class({
     "connectionPromise",
     "hello",
     "subscriptionCallbackMap",
+    "patternCallbackMap",
     "checkServerIdentity",
   ],
   /** Every member needs a declaration in packages/bun-types/redis.d.ts: redis-client-types.test.ts compares the two. */

@@ -39,6 +39,28 @@ await copy.unsubscribe("hello");
 
 expectType(copy.unsubscribe("hello", () => {})).is<Promise<void>>();
 
+const patternListener: Bun.RedisClient.StringPatternPubSubListener = (message, channel, pattern) => {
+  expectType(message).is<string>();
+  expectType(channel).is<string>();
+  expectType(pattern).is<string>();
+};
+expectType(copy.psubscribe("news.*", patternListener)).is<Promise<void>>();
+expectType(
+  copy.psubscribe(["news.*", "sport.*"], (message, channel, pattern) => {
+    expectType(pattern).is<string>();
+  }),
+).is<Promise<void>>();
+// A listener of `subscribe` takes fewer arguments, so it is a listener of `psubscribe` too.
+copy.psubscribe("news.*", listener);
+await copy.punsubscribe();
+await copy.punsubscribe("news.*");
+await copy.punsubscribe(["news.*", "sport.*"]);
+expectType(copy.punsubscribe("news.*", patternListener)).is<Promise<void>>();
+// @ts-expect-error - without a listener the messages reach nobody
+copy.psubscribe("news.*");
+// @ts-expect-error - one listener is removed from one pattern
+copy.punsubscribe(["news.*"], patternListener);
+
 const redis = Bun.redis;
 const buf = Buffer.from("key");
 

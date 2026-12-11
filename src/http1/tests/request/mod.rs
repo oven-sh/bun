@@ -790,6 +790,8 @@ fn chunks() {
         (b"1;a=\"b\r\n", "!InvalidChunkedEncoding"),
         (b"1;a=\"b\\\r\n", "!InvalidChunkedEncoding"),
         (b"1;a=\"b\" \r\n", "!InvalidChunkedEncoding"),
+        (b"1;a=\"b\"c\r\n", "!InvalidChunkedEncoding"),
+        (b"1;a=\"b\"\"c d\"\r\n", "!InvalidChunkedEncoding"),
         (b"1\r", "..body"),
         (b"2\r\na", " {a}..body"),
         (b"1\r\na\r", " {a}..body"),

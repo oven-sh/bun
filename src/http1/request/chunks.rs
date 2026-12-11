@@ -24,6 +24,7 @@ impl RequestParser {
                 | Body::ChunkExtension
                 | Body::QuotedExtension
                 | Body::EscapedExtension
+                | Body::EndOfQuotedExtension
                 | Body::ChunkSizeLf => {
                     *input = self.read_size_line(input);
                     if self.body != Body::ChunkData || self.remaining != 2 {
@@ -94,9 +95,10 @@ impl RequestParser {
         if self.body != Body::ChunkSizeLf {
             (self.body, input) = match (self.body, input) {
                 (_, []) => return input,
-                (Body::ChunkSize | Body::ChunkExtension, [b'\r', rest @ ..]) => {
-                    (Body::ChunkSizeLf, rest)
-                }
+                (
+                    Body::ChunkSize | Body::ChunkExtension | Body::EndOfQuotedExtension,
+                    [b'\r', rest @ ..],
+                ) => (Body::ChunkSizeLf, rest),
                 _ => (INVALID, input),
             };
         }
@@ -120,7 +122,7 @@ impl RequestParser {
             let (text, rest) = match self.body {
                 Body::ChunkExtension => split_run(input, &UNQUOTED),
                 Body::QuotedExtension => split_run(input, &QUOTED_TEXT),
-                Body::EscapedExtension => (&[][..], input),
+                Body::EscapedExtension | Body::EndOfQuotedExtension => (&[][..], input),
                 _ => return input,
             };
             self.extension_len += text.len();
@@ -129,7 +131,8 @@ impl RequestParser {
             };
             self.body = match (self.body, byte) {
                 (Body::ChunkExtension, b'"') => Body::QuotedExtension,
-                (Body::QuotedExtension, b'"') => Body::ChunkExtension,
+                (Body::QuotedExtension, b'"') => Body::EndOfQuotedExtension,
+                (Body::EndOfQuotedExtension, b';') => Body::ChunkExtension,
                 (Body::QuotedExtension, b'\\') => Body::EscapedExtension,
                 (Body::EscapedExtension, byte) if CONTENT.contains(*byte) => Body::QuotedExtension,
                 _ => return rest,

@@ -12568,7 +12568,7 @@ impl<'p, 's> Checker<'p, 's> {
     /// Runs the syntax checks at the start of `getTypePredicateFromBody`. Returns the only
     /// expression that `func` returns and the flow node at that point, which is `NONE` for the
     /// start of the function. Returns `None` if the syntax rules out a type predicate.
-    fn returned_expression_of_type_guard(
+    pub(super) fn returned_expression_of_type_guard(
         &self,
         file: FileId,
         func: FnId,

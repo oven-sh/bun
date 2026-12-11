@@ -1430,20 +1430,22 @@ for (const transport of transports) {
 describe("a stream that errors after both halves have closed", () => {
   // write() after end() errors the stream, so it never emits 'end'.
   for (const [waitName, wait] of Object.entries(waits)) {
-    test(`server: respond(), end() after ${waitName}, then write()`, async () => {
-      const events = await serverStreamEvents(
-        "TCP",
-        requestThatEndsOn["HEADERS"],
-        async stream => {
-          await wait();
-          stream.respond({ ":status": 200 });
-          stream.end();
-          stream.write("late");
-        },
-        withoutEnd,
-      );
-      assert.deepStrictEqual(events, ["finish", "error:ERR_STREAM_WRITE_AFTER_END", "close"]);
-    });
+    for (const late of ["write", "end"] as const) {
+      test(`server: respond(), end() after ${waitName}, then ${late}() with a chunk`, async () => {
+        const events = await serverStreamEvents(
+          "TCP",
+          requestThatEndsOn["HEADERS"],
+          async stream => {
+            await wait();
+            stream.respond({ ":status": 200 });
+            stream.end();
+            stream[late]("late");
+          },
+          withoutEnd,
+        );
+        assert.deepStrictEqual(events, ["finish", "error:ERR_STREAM_WRITE_AFTER_END", "close"]);
+      });
+    }
   }
 
   test("client: end(), then write(), after a response that ended on HEADERS", async () => {
@@ -1468,25 +1470,27 @@ describe("a stream that errors after both halves have closed", () => {
   });
 
   // request() ends a GET itself. The errored writable side never emits 'finish', so 'close' can't wait for it.
-  test("client: write() on a GET that was made before 'connect'", async () => {
-    const server = rawH2Server(sid => [frame(F.HEADERS, END_HEADERS | END_STREAM, sid, hp([[":status", "204"]]))]);
-    const client = http2.connect(`http://127.0.0.1:${await listen(server)}`);
-    try {
-      const req = client.request({ ":path": "/" });
-      const events: string[] = [];
-      const closed = Promise.withResolvers<void>();
-      record(req, events, withoutEnd);
-      req.on("close", closed.resolve);
-      req.resume();
-      req.write("late");
-      await closed.promise;
-      assert.deepStrictEqual(events, ["error:ERR_STREAM_WRITE_AFTER_END", "close"]);
-      assert.strictEqual(req.rstCode, NGHTTP2_NO_ERROR);
-    } finally {
-      client.destroy();
-      server.close();
-    }
-  });
+  for (const late of ["write", "end"] as const) {
+    test(`client: ${late}() on a GET that was made before 'connect'`, async () => {
+      const server = rawH2Server(sid => [frame(F.HEADERS, END_HEADERS | END_STREAM, sid, hp([[":status", "204"]]))]);
+      const client = http2.connect(`http://127.0.0.1:${await listen(server)}`);
+      try {
+        const req = client.request({ ":path": "/" });
+        const events: string[] = [];
+        const closed = Promise.withResolvers<void>();
+        record(req, events, withoutEnd);
+        req.on("close", closed.resolve);
+        req.resume();
+        req[late]("late");
+        await closed.promise;
+        assert.deepStrictEqual(events, ["error:ERR_STREAM_WRITE_AFTER_END", "close"]);
+        assert.strictEqual(req.rstCode, NGHTTP2_NO_ERROR);
+      } finally {
+        client.destroy();
+        server.close();
+      }
+    });
+  }
 });
 
 // respond() ends these responses itself, so the handler's write() comes after the end. Node emits 'error' for it.

@@ -2935,7 +2935,10 @@ class Http2Stream extends (Duplex as Http2StreamBase) {
     }
 
     if ((status & StreamState.EndedCalled) !== 0) {
-      // The writable is already ending, so this only queues the callback and never reaches _final.
+      // The writable is already ending, so this queues the callback and never reaches _final. A chunk fails as it does in write().
+      if (chunk != null && ((status & StreamState.EndedForUser) === 0 || this.listenerCount("error") !== 0)) {
+        return super.end(chunk, encoding, callback);
+      }
       return super.end(undefined, undefined as unknown as BufferEncoding, callback);
     }
     this[bunHTTP2StreamStatus] = status | StreamState.EndedCalled;

@@ -1079,6 +1079,15 @@ describe.concurrent("the library on a thread", () => {
       `const url = new URL("http://a/");`,
       `note(url.searchParams.append("a", "b")); // shared`,
     ],
+    "an import from a module without marks": [
+      `import { create } from "node:domain"; const box = { run() {} }; create().bind(it => (it.run = note))(box);`,
+      `box.run();`,
+    ],
+    "an import from a module that reaches other threads": [
+      `import { MessageChannel } from "node:worker_threads"; const box = { run() {} };
+      Object.assign(new MessageChannel(), { box }).box.run = note;`,
+      `box.run();`,
+    ],
     "a class that a module exports": [
       `import fs from "node:fs"; fs.Stats.prototype.isFile = note;`,
       `fs.statSync(".").isFile();`,

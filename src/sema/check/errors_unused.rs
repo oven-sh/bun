@@ -8,8 +8,7 @@ use super::errors_enums_names::Location;
 use super::jsdoc::closing_bracket_after;
 use super::*;
 use crate::bind::{
-    Bound, ClassOwner, Decl, Flow, FlowId, FnOwner, MemberOwner, Parent, PatParent, ScopeId,
-    ScopeKind, SymbolId,
+    Bound, ClassOwner, Decl, FnOwner, MemberOwner, Parent, PatParent, ScopeId, ScopeKind, SymbolId,
 };
 use crate::program::SymbolTable;
 use crate::util::{FxHashSet, SharedSort};
@@ -28,28 +27,6 @@ fn reference_kinds(meaning: SymFlags) -> u8 {
     let as_type_parameter =
         u8::from(meaning.contains(SymFlags::TYPE_PARAMETER)) * AS_TYPE_PARAMETER;
     REFERENCED | as_variable | as_type_parameter
-}
-
-/// True if `getTypeAtFlowNode`, for a property or element access at `flow`, reaches a node where it calls
-/// `isMatchingReference` or `getFlowReferenceKey`. For such a reference it doesn't go past the start of the function.
-fn compares_references(bound: &Bound, mut flow: FlowId, depth: u32) -> bool {
-    loop {
-        flow = match bound.flow[flow.idx()] {
-            Flow::Unreachable | Flow::Start { .. } => return false,
-            Flow::Assign { .. } | Flow::Cond { .. } | Flow::Switch { .. } | Flow::Loop { .. } => {
-                return true;
-            }
-            Flow::Label { start, len } => {
-                let edges = &bound.flow_edges[start as usize..(start + len) as usize];
-                return depth < 64
-                    && (edges.iter()).any(|&edge| compares_references(bound, edge, depth + 1));
-            }
-            Flow::StartInvoked { outer: before, .. }
-            | Flow::Call { before, .. }
-            | Flow::Reduce { before, .. }
-            | Flow::ArrayMutation { before, .. } => before,
-        };
-    }
 }
 
 /// `lastSelfReferenceLocation`: true if `pos` is inside a function, class, interface, alias, enum or namespace
@@ -602,7 +579,8 @@ impl Checker<'_, '_> {
             }
         }
         // `getAccessedPropertyName(e)` resolves the key of `x[a.b]`. `getFlowTypeOfReference` calls it where it
-        // compares `e` with another reference.
+        // compares `e` with another access. Few keys begin with a name that has something to reference, so that
+        // walk comes last.
         for &e in index.of(ExprTag::Index) {
             let ExprKind::Index { index: key, .. } = hir.checked_kind(e) else {
                 continue;
@@ -611,9 +589,12 @@ impl Checker<'_, '_> {
                 && is_property_access_entity_name_expression(hir, key)
                 && is_checked(u, e)
                 && !self.is_definite_assignment_target(file, e)
-                && compares_references(bound, bound.flow_of_expr(e), 0)
+                && let Some((scope, name)) = self.first_name_of_qualified_name(file, key)
+                && let Some((found, meaning)) = u.use_of_namespace(scope, name)
+                && !u.is_noted(found, meaning)
+                && self.resolves_key_of_access(file, e)
             {
-                self.note_qualified_name(file, u, key);
+                u.note_use(found, meaning);
             }
         }
         let mut evaluated = FxHashSet::default();
@@ -665,13 +646,21 @@ impl Checker<'_, '_> {
 
     /// `resolveEntityName(e, SymbolFlagsValue)` for `e` of the form `a.b`.
     fn note_qualified_name(&self, file: FileId, u: &mut Unused, e: ExprId) {
+        if let Some((scope, name)) = self.first_name_of_qualified_name(file, e) {
+            u.note_namespace(scope, name);
+        }
+    }
+
+    /// The `a` of `e`, which is of the form `a.b`, and the scope it is looked up from.
+    fn first_name_of_qualified_name(&self, file: FileId, e: ExprId) -> Option<(ScopeId, Atom)> {
         let hir = self.hir(file);
         let mut first = e;
         while let ExprKind::Dot { obj, .. } = hir.checked_kind(first) {
             first = obj;
         }
-        if let ExprKind::Ident(name) = hir[first].kind {
-            u.note_namespace(self.enclosing_scope_of_expr(file, first), name);
+        match hir[first].kind {
+            ExprKind::Ident(name) => Some((self.enclosing_scope_of_expr(file, first), name)),
+            _ => None,
         }
     }
 
@@ -1552,12 +1541,28 @@ impl Unused<'_, '_> {
     /// as an alias, with `isUse`. That lookup skips a variable with that name, so it marks an import that the variable
     /// shadows.
     fn note_namespace(&mut self, scope: ScopeId, name: Atom) {
+        if let Some((found, meaning)) = self.use_of_namespace(scope, name) {
+            self.note_use(found, meaning);
+        }
+    }
+
+    /// What `note_namespace` references, and the meaning that it is found with.
+    fn use_of_namespace(&self, scope: ScopeId, name: Atom) -> Option<(Use, SymFlags)> {
         let meaning = SymFlags::NAMESPACE;
         if let Some(found) = self.resolve_use(scope, name, meaning) {
-            self.note_use(found, meaning);
-        } else if (self.files.resolve_name(self.file, scope, name, meaning)).is_none() {
-            self.note_name(scope, name, SymFlags::ALIAS);
+            return Some((found, meaning));
         }
+        if (self.files.resolve_name(self.file, scope, name, meaning)).is_some() {
+            return None;
+        }
+        let found = self.resolve_use(scope, name, SymFlags::ALIAS)?;
+        Some((found, SymFlags::ALIAS))
+    }
+
+    /// True if `note_use(found, meaning)` would change nothing.
+    fn is_noted(&self, found: Use, meaning: SymFlags) -> bool {
+        let kinds = reference_kinds(meaning);
+        found.is_self_reference || self.referenced[found.symbol.idx()] & kinds == kinds
     }
 
     /// `Resolve` with `isUse`. A name that doesn't resolve to a symbol declared in the file doesn't reference anything

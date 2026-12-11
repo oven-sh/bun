@@ -80,7 +80,7 @@ impl NarrowingSubjects for TestRoots {
         }
     }
 
-    fn bails_on_computed_key(&mut self, _: ResolvesKey) -> bool {
+    fn bails_on_computed_key(&mut self) -> bool {
         self.concerns_anything = true;
         true
     }

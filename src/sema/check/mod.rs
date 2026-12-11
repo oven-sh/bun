@@ -3255,9 +3255,9 @@ pub struct Checker<'p, 's> {
     circular_type_arguments: Vec<TypeId>,
     /// The mapped types whose constraint types, which contain an object type, `isGenericMappedType` is testing.
     mapped_types_with_object_keys: Vec<TypeId>,
-    /// The `stack` of `getResolvedBaseConstraint`: the recursion identities of the nested
-    /// constraint computations in progress.
-    constraint_stack: Vec<relate::RecursionId>,
+    /// The `stack` of `getResolvedBaseConstraint`: the type of each nested constraint computation
+    /// in progress, with its recursion identity (`baseConstraintFrame`).
+    constraint_stack: Vec<(relate::RecursionId, TypeId)>,
     /// The instantiation expressions whose error is being printed.
     instantiation_expressions_in_error: Vec<call::InstantiationExpressionInError>,
     /// The types whose `Query::Constraint` is in flight and was marked at a rejected `enter`.

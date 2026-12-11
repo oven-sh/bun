@@ -1547,18 +1547,19 @@ export const text = String(1);
     }
   });
 
-  // TypeScript stops resolving a base constraint ten levels down, so `a.v` is an error if nothing has resolved the inner
-  // levels before. The check of `t.ts` comes first and resolves them from the inside out, and the checks of `f1.ts` and
-  // `f2.ts` must find that, whether or not they share a task with `t.ts`. That depends on the size of `t.ts`.
+  // TypeScript stops resolving a base constraint fifty levels down, so `a.v` is an error if nothing has resolved the
+  // inner levels before. The check of `t.ts` comes first and resolves them from the inside out, and the checks of
+  // `f1.ts` and `f2.ts` must find that, whether or not they share a task with `t.ts`. That depends on the size of
+  // `t.ts`.
   test.each([0, 1500])(
-    "finds a property twelve indexed accesses deep if the declaring file is checked first (%d more statements)",
+    "finds a property 52 indexed accesses deep if the declaring file is checked first (%d more statements)",
     async statements => {
       const access = (levels: number) => "T" + `["a"]`.repeat(levels);
       using dir = project({
         "tsconfig.json": JSON.stringify({ ...JSON.parse(tsconfig), files: ["f1.ts", "f2.ts"] }),
         "t.ts":
           `export interface R {\n  v: 1;\n  a: R;\n}\n` +
-          `export declare function fa<T extends R>(a: ${access(12)}, b: ${access(5)}): void;\n` +
+          `export declare function fa<T extends R>(a: ${access(52)}, b: ${access(5)}): void;\n` +
           Array.from(
             { length: statements },
             (_, i) => `const b${i} = [${i}, "${i}"].map(it => typeof it).join("");\n`,
@@ -1572,12 +1573,12 @@ export const text = String(1);
     },
   );
 
-  // Nothing resolves the inner levels here, so `deep.v` in `a.ts` leaves `T["a"]` without a constraint. A TypeScript
-  // checker keeps that, and everything it derives from it, for as long as it lives. So `b.ts` gets all of these errors
-  // in the same checker and none of them in another one, but never some of them. One task checks both files, because
-  // they're small next to the rest of the program.
+  // Nothing resolves the inner levels here, so `deep.v` in `a.ts` gets to `T["a"]` fifty levels down, where TypeScript
+  // stops, and leaves it without a constraint. A TypeScript checker keeps that, and everything it derives from it, for
+  // as long as it lives. So `b.ts` gets all of these errors in the same checker and none of them in another one, but
+  // never some of them. One task checks both files, because they're small next to the rest of the program.
   test("a file finds a base constraint that an earlier file cut short, and everything derived from it", async () => {
-    const deep = "T" + `["a"]`.repeat(11);
+    const deep = "T" + `["a"]`.repeat(51);
     const body = (first: string) =>
       `import { fa, C, Z } from "./t";\nconst h: typeof fa = (deep, x) => {\n  ${first};\n` +
       `  if (!x) { const n: never = x; }\n` +
@@ -1613,6 +1614,25 @@ export const text = String(1);
     expect(stdout).toBe(
       `a.ts(3,8): error TS2339: Property 'v' does not exist on type '${deep}'.\n${derived("a.ts")}\n` +
         `b.ts(3,5): error TS2339: Property 'v' does not exist on type 'T["a"]'.\n${derived("b.ts")}`,
+    );
+    expect(exitCode).toBe(1);
+  });
+
+  // The call comes before the check of `m`, so the constraint of the parameter's type is resolved from the outermost
+  // level. Ten levels down it gets to `this` and then to the class, which have the recursion identity of the levels
+  // above them. TypeScript goes on, because both are older than those levels.
+  test("finds a property eleven indexed accesses of `this` deep before the method is checked", async () => {
+    const deep = "this" + `["a"]`.repeat(11);
+    const members = (a: string, argument: string) =>
+      `  a!: ${a};\n  b!: string;\n  constructor() {\n    this.m(${argument});\n  }\n` +
+      `  m(y: ${deep}): number {\n    return y.b;\n  }\n}\n`;
+    using dir = project({
+      "a.ts": `class Generic<X> {\n${members("Generic<X>", "this.a")}class Plain {\n${members("this", "this")}`,
+    });
+    const { stdout, exitCode } = await check(dir);
+    expect(stdout).toBe(
+      `a.ts(8,5): error TS2322: Type 'string' is not assignable to type 'number'.\n` +
+        `a.ts(18,5): error TS2322: Type 'string' is not assignable to type 'number'.`,
     );
     expect(exitCode).toBe(1);
   });

@@ -8,16 +8,16 @@ use bun_bundler::options::BundleOptions;
 use bun_resolver::tsconfig_json::TSConfigJSON;
 use bun_threading::Guarded;
 
-use super::SharedStateLock;
+use super::{SharedCell, SharedStateLock};
+use crate::Strong;
 use crate::node_module_module::{self, CustomLoader};
 use crate::virtual_machine::VirtualMachine;
-use crate::{JSValue, Strong};
 
 pub(crate) struct SharedLoaderSettings {
     options: Guarded<Options>,
     /// A thread has version 0 until it loads something.
     version: AtomicU32,
-    /// `require.extensions`. The table of the VM that changed it last keeps the functions alive.
+    /// `require.extensions`
     extensions: Guarded<Arc<[Extension]>>,
     extensions_lock: SharedStateLock,
 }
@@ -31,6 +31,10 @@ struct Options {
     watcher: Option<Arc<bun_watcher::Watcher>>,
 }
 
+// SAFETY: it holds nothing of a VM. `transpiler` has two raw pointers: `install` is only read and
+// lives as long as the process, and `dev_server` is null in the transpiler of a VM.
+unsafe impl Send for Options {}
+
 struct Extension {
     name: Box<[u8]>,
     handler: Handler,
@@ -38,7 +42,7 @@ struct Extension {
 
 enum Handler {
     Loader(Loader),
-    Function(JSValue),
+    Function(SharedCell),
 }
 
 impl SharedLoaderSettings {
@@ -69,9 +73,11 @@ impl SharedLoaderSettings {
         let _locker = self.extensions_lock.lock();
         let extensions = Arc::clone(&self.extensions.lock());
         let loaders = extensions.iter().map(|extension| {
-            let loader = match extension.handler {
-                Handler::Loader(loader) => CustomLoader::Loader(loader),
-                Handler::Function(it) => CustomLoader::Custom(Strong::create(it, vm.global())),
+            let loader = match &extension.handler {
+                Handler::Loader(loader) => CustomLoader::Loader(*loader),
+                Handler::Function(it) => {
+                    CustomLoader::Custom(Strong::create(it.get(vm), vm.global()))
+                }
             };
             (&*extension.name, loader)
         });
@@ -108,7 +114,7 @@ fn extensions_of(vm: &VirtualMachine) -> Arc<[Extension]> {
             name: name.clone(),
             handler: match loader {
                 CustomLoader::Loader(loader) => Handler::Loader(*loader),
-                CustomLoader::Custom(function) => Handler::Function(function.get()),
+                CustomLoader::Custom(it) => Handler::Function(SharedCell::new(vm, it.get())),
             },
         })
         .collect()
@@ -132,7 +138,9 @@ impl VirtualMachine {
         let _locker = shared.extensions_lock.lock();
         self.take_loader_settings();
         let result = change();
-        *shared.extensions.lock() = extensions_of(self);
+        let extensions = extensions_of(self);
+        // Dropped outside the mutex: releasing a cell takes a lock of the heap.
+        let _previous = core::mem::replace(&mut *shared.extensions.lock(), extensions);
         let version = self.loader_settings_version.get().wrapping_add(1).max(1);
         shared.version.store(version, Ordering::Release);
         self.loader_settings_version.set(version);

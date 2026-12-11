@@ -8,7 +8,7 @@ const helpers = /* js */ `
   exports.ran = name => lock.hold(() => { runs[name] = (runs[name] ?? 0) + 1; });
 
   const counters = new Map();
-  const counter = name => lock.hold(() => counters.getOrInsert(name, new Int32Array(new SharedArrayBuffer(4))));
+  const counter = name => lock.hold(() => counters.getOrInsert(name, [0]));
   const signal = (exports.signal = name => {
     Atomics.add(counter(name), 0, 1);
     Atomics.notify(counter(name), 0);
@@ -118,6 +118,99 @@ const cases: [name: string, files: Record<string, string>, expected: unknown][] 
     },
     [1, ...four("ReferenceError")],
   ]),
+  [
+    "a module joins an older thread that already awaits it",
+    {
+      "main.mjs": `
+        const thread = new Thread(async () => {
+          until("begun");
+          setImmediate(signal, "importing");
+          return (await import("./lib.mjs")).early;
+        });
+        globalThis.older = thread;
+        export default (await import("./lib.mjs")).joined;`,
+      "lib.mjs": `
+        export const early = 1;
+        await new Promise(resolve => setImmediate(() => resolve((signal("begun"), until("importing")))));
+        export const joined = await older.join();`,
+    },
+    1,
+  ],
+  [
+    "a module is blocked on an older thread that loads it",
+    {
+      "main.mjs": `
+        const thread = new Thread(() => {
+          until("begun");
+          const keys = Object.keys(require("./lib.cjs"));
+          signal("loaded");
+          return keys;
+        });
+        require("./lib.cjs");
+        export default thread.join();`,
+      "lib.cjs": `exports.early = 1; signal("begun"); until("loaded"); exports.late = 2;`,
+    },
+    ["early"],
+  ],
+  [
+    "an import is rejected if its top-level await needs the thread that is joining",
+    {
+      "main.mjs": `
+        const begun = (globalThis.begun = Promise.withResolvers());
+        const pending = import("./lib.mjs");
+        await begun.promise;
+        const load = () => import("./above.mjs").then(module => module.seen, error => error.message.split(":")[0]);
+        const early = [new Thread(load), new Thread(load)].map(thread => thread.join());
+        await pending;
+        export default await Promise.all([...early, new Thread(load).asyncJoin()]);`,
+      "above.mjs": `import { value } from "./lib.mjs"; export const seen = value;`,
+      "lib.mjs": `begun.resolve(); await new Promise(setImmediate); export const value = 1;`,
+    },
+    ["Deadlock", "Deadlock", 1],
+  ],
+  [
+    "an import is not rejected while some thread can end its top-level await",
+    {
+      "main.mjs": `
+        const begun = (globalThis.begun = Promise.withResolvers());
+        const steps = (globalThis.steps = [0, 1, 2].map(() => Promise.withResolvers()));
+        import("./lib.mjs");
+        await begun.promise;
+        // Each takes longer than the period of the check.
+        const thread = new Thread(async () => {
+          setTimeout(() => (steps[0].resolve(), signal("timer")), 120);
+          return (await import("./lib.mjs")).value;
+        });
+        new Thread(() => {
+          until("timer");
+          Atomics.wait({ key: 0 }, "key", 0, 120);
+          steps[1].resolve();
+          setTimeout(steps[2].resolve, 120);
+        });
+        export default await thread.join();`,
+      "lib.mjs": `begun.resolve(); for (const step of steps) await step.promise; export const value = 1;`,
+    },
+    1,
+  ],
+  [
+    "a CommonJS module that a thread imported while it ran has all its names afterwards",
+    {
+      "main.mjs": `
+        const during = [await require("./required.cjs").keys, await (await import("./imported.cjs")).keys];
+        const after = [await import("./required.cjs"), await import("./imported.cjs")];
+        export default [during, after.map(module => Object.keys(module)), (await import("./above.mjs")).sum];`,
+      "above.mjs": `import { late as a } from "./required.cjs"; import { late as b } from "./imported.cjs"; export const sum = a + b;`,
+      "required.cjs": `
+        exports.early = 1;
+        exports.keys = new Thread(async () => Object.keys(await import("./required.cjs"))).join();
+        exports.late = 2;`,
+      "imported.cjs": `
+        exports.early = 1;
+        exports.keys = new Thread(async () => Object.keys(await import("./imported.cjs"))).join();
+        exports.late = 2;`,
+    },
+    [Array(2).fill(["default", "early"]), Array(2).fill(["default", "early", "keys", "late"]), 4],
+  ],
 ];
 
 let dir: ReturnType<typeof tempDir>;
@@ -175,6 +268,22 @@ test.concurrent(
       stderr: expect.stringContaining(" 2 pass"),
       exitCode: 0,
     });
+  },
+  120_000,
+);
+
+test.concurrent(
+  "a thread imports the entry point that awaits it",
+  async () => {
+    using own = tempDir("threads-compiled-entry", {
+      "main.mjs": `export const early = 1; await new Thread(() => import("./lib.mjs")).asyncJoin();`,
+      "lib.mjs": `import([Bun.main].join("")).then(main => console.log(main.early));`,
+    });
+    const outfile = join(String(own), isWindows ? "program.exe" : "program");
+    expect(await run(bunExe(), "compile", join(String(own), "main.mjs"), "--outfile", outfile)).toMatchObject({
+      exitCode: 0,
+    });
+    expect(await run(outfile)).toEqual({ stdout: "1", stderr: "", exitCode: 0 });
   },
   120_000,
 );

@@ -143,6 +143,9 @@ const cases = {
       shared[0].copy().digest();
       histograms[2].record(1 + step);
       histograms[thread & 1].add(histograms[~thread & 1]);
+      const copy = createHistogram();
+      copy.add(histograms[2]);
+      assert(copy.count > step);
       list.addAddress(`10.${thread}.${step >> 8}.${step & 255}`);
     });
     const all = Buffer.alloc(3 * THREADS * STEPS, "abc");

@@ -2,13 +2,12 @@
 
 use core::cell::{Cell, RefCell};
 use core::sync::atomic::{AtomicUsize, Ordering};
-use std::rc::Rc;
 use std::sync::Arc;
 
 use bun_core::fmt::{NodeNumber, OutOfRangeOptions, double, out_of_range};
 use bun_core::{Timespec, TimespecMockMode};
 use bun_jsc::bindgen::{self, JsHeap, JsLocal, JsPayload as _, JsScope, JsWrapper, to_js};
-use bun_jsc::js_threads::SharedStateLock;
+use bun_jsc::js_threads::Locker;
 use bun_jsc::{ErrorCode, JSBigInt, JSGlobalObject, JSMap, JSValue, JsResult, MAX_SAFE_INTEGER};
 use bun_threading::Guarded;
 
@@ -21,15 +20,10 @@ use crate::node::util::validators;
 /// bindgen does that, from `estimated_size`. Growth counts in the thread that grew it (`ArrayBuffer::grow`).
 pub(crate) struct Histogram {
     counts: RefCell<Counts>,
-    /// Held around each borrow of `counts`.
-    lock: SharedStateLock,
     size: Arc<Size>,
     /// Of an `ELDHistogram`, with whether it is enabled.
-    interval: Option<(Rc<Interval>, Cell<bool>)>,
+    interval: Option<(Arc<Interval>, Cell<bool>)>,
 }
-
-// SAFETY: `counts` has its lock, and only `"owner"` members use `interval`. It holds nothing of a VM.
-unsafe impl Sync for Histogram {}
 
 /// The bytes of the counts. An atomic because a marking thread reads it. It is only a hint to the GC, and nothing is
 /// read in the light of it, so every access is relaxed.
@@ -108,7 +102,6 @@ impl Histogram {
     /// Returns what `f` does, and the bytes that the counts have grown by. `f` does not reach another histogram.
     fn with<T>(&self, f: impl FnOnce(&mut State) -> T) -> (T, usize) {
         let with = |state: &mut State| (f(state), self.size.update(state));
-        let _locker = self.lock.lock();
         match &mut *self.counts.borrow_mut() {
             Counts::Own(state) => with(state),
             Counts::Shared(state) => with(&mut state.lock()),
@@ -123,7 +116,6 @@ impl Histogram {
     }
 
     fn read<T>(&self, read: impl FnOnce(&bun_histogram::Histogram) -> T) -> T {
-        let _locker = self.lock.lock();
         match &*self.counts.borrow() {
             Counts::Own(state) => read(&state.histogram),
             Counts::Shared(state) => read(&state.lock().histogram),
@@ -131,7 +123,6 @@ impl Histogram {
     }
 
     fn share(&self) -> Arc<Guarded<State>> {
-        let _locker = self.lock.lock();
         let mut counts = self.counts.borrow_mut();
         let shared = match &mut *counts {
             Counts::Own(state) => Arc::new(Guarded::new(State {
@@ -163,7 +154,6 @@ pub(crate) fn create_recordable<'a>(
     let (state, size) = new_state(bun_histogram::Histogram::new(lowest, highest, figures)?);
     let histogram = Histogram {
         counts: RefCell::new(Counts::Own(state)),
-        lock: SharedStateLock::new(),
         size,
         interval: None,
     };
@@ -175,7 +165,7 @@ pub(crate) fn create_interval<'a>(heap: &JsHeap<'a>, resolution: f64) -> JsWrapp
     let histogram = bun_histogram::Histogram::new(1000, i64::MAX as u64, 3);
     let (state, size) = new_state(histogram.expect("a valid range"));
     let state = Arc::new(Guarded::new(state));
-    let interval = Rc::new(Interval {
+    let interval = Arc::new(Interval {
         state: Arc::clone(&state),
         size: Arc::clone(&size),
         // `as` saturates.
@@ -183,7 +173,6 @@ pub(crate) fn create_interval<'a>(heap: &JsHeap<'a>, resolution: f64) -> JsWrapp
     });
     let histogram = Histogram {
         counts: RefCell::new(Counts::Shared(state)),
-        lock: SharedStateLock::new(),
         size,
         interval: Some((interval, Cell::new(false))),
     };
@@ -345,7 +334,7 @@ impl Histogram {
         &self,
         this_value: JsWrapper<'a, Self>,
         heap: &JsHeap<'a>,
-        other: &Histogram,
+        (other, other_value): (&Histogram, JsLocal<'a>),
     ) {
         let add = |into: &mut State, other: &State| {
             into.add(other);
@@ -354,7 +343,7 @@ impl Histogram {
         let grown = if core::ptr::eq(self, other) {
             self.with(State::add_to_itself).1
         } else {
-            let _lockers = (self.lock.lock(), other.lock.lock());
+            let _locker = Locker::cell(other_value.to_js());
             match (&mut *self.counts.borrow_mut(), &*other.counts.borrow()) {
                 (Counts::Own(this), Counts::Own(other)) => add(this, other),
                 (Counts::Own(this), Counts::Shared(other)) => add(this, &other.lock()),
@@ -431,7 +420,6 @@ impl bun_jsc::webcore_types::serializable::Shared for Shared {
     fn to_js<'a>(&self, heap: &JsHeap<'a>) -> JsLocal<'a> {
         let histogram = Histogram {
             counts: RefCell::new(Counts::Shared(Arc::clone(&self.state))),
-            lock: SharedStateLock::new(),
             size: Arc::clone(&self.size),
             interval: None,
         };

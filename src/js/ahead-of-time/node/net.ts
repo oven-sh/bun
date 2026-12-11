@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/node/net.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 db847ef9834eb2ff3cd721646e3cf489fbd408aa72981d14389302ba2341d28c.
+// Written against that file with the SHA-256 b0f8645f256755600dc505e03dce48cc45f8f62e975fcc981b15a05b279fafe6.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // Hardcoded module "node:net"
@@ -3949,6 +3949,7 @@ Server.prototype.listen = function listen(this: $Node.NetServer, port, hostname,
   }
   return this;
 };
+if (USES_THREADS) require("internal/threads").guardListen(Server.prototype);
 
 function listenWithOptions(server: $Node.NetServer, options, backlog, onListen) {
   addServerAbortSignalOption(server, options);

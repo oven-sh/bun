@@ -807,6 +807,11 @@ fn after_canonical_subtags(id: &[u8]) -> Option<&[u8]> {
     })
 }
 
+/// Returns whether nothing follows such a start.
+pub(crate) fn is_plain_locale_id(id: &[u8]) -> bool {
+    after_canonical_subtags(id).is_some_and(<[u8]>::is_empty)
+}
+
 // ICU4C: uloc.cpp, _canonicalize
 fn canonicalize(locale_id: &[u8], form: Form, sink: &mut ByteSink) -> Result<(), UErrorCode> {
     let is_dropped = |rest: &[u8]| match rest {

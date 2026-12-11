@@ -4,9 +4,9 @@
 use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 
 use bun_collections::ArrayHashMap;
-use bun_jsc::js_threads::{self, PostedFunction};
+use bun_jsc::JSValue;
+use bun_jsc::js_threads::{self, Owner, PostedFunction};
 use bun_jsc::virtual_machine::VirtualMachine;
-use bun_jsc::{JSValue, VmHandle};
 use bun_threading::Guarded;
 
 use super::TimeoutObject;
@@ -113,7 +113,7 @@ pub(super) struct TimerIds {
 pub(super) struct NamedTimer {
     pub(super) timer: *const TimeoutObject,
     /// `None` without threads.
-    pub(super) owner: Option<VmHandle>,
+    pub(super) owner: Option<Owner>,
 }
 
 impl TimerIds {

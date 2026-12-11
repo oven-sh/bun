@@ -129,6 +129,9 @@ impl<T: HeapNode> Intrusive<T> {
             self.unlink_root(v);
             return;
         }
+        if !(*v).heap().child.get().is_null() {
+            return self.replace_with_least_child(&*v);
+        }
 
         // Detach "v" from the tree and clean up any links so it
         // is as if this node never nexisted. The previous value
@@ -145,17 +148,23 @@ impl<T: HeapNode> Intrusive<T> {
         }
         (*v).heap().prev.set(ptr::null_mut());
         (*v).heap().next.set(ptr::null_mut());
+    }
 
-        // If we have children, then we need to merge them back in.
-        let child = (*v).heap().child.get();
-        if child.is_null() {
-            return;
+    #[inline(never)]
+    unsafe fn replace_with_least_child(&self, v: &T) {
+        let least = self.combine_siblings(v.heap().child.get());
+        let (prev, next) = (v.heap().prev.get(), v.heap().next.get());
+        v.heap().clear();
+        (*least).heap().prev.set(prev);
+        (*least).heap().next.set(next);
+        if !next.is_null() {
+            (*next).heap().prev.set(least);
         }
-        (*v).heap().child.set(ptr::null_mut());
-        let x = self.combine_siblings(child);
-        // SAFETY: `self.root` is non-null here — `v` had a `prev`, so it was not the
-        // root, hence the heap is non-empty.
-        self.root.set(self.meld(x, self.root.get()));
+        if ptr::eq((*prev).heap().child.get(), v) {
+            (*prev).heap().child.set(least);
+        } else {
+            (*prev).heap().next.set(least);
+        }
     }
 
     /// Meld (union) two heaps together. This isn't a generalized
@@ -269,6 +278,23 @@ impl<T> Default for IntrusiveField<T> {
             child: Cell::new(ptr::null_mut()),
             prev: Cell::new(ptr::null_mut()),
             next: Cell::new(ptr::null_mut()),
+        }
+    }
+}
+
+impl<T: HeapNode> Intrusive<T> {
+    /// Exchanges the nodes for those that an earlier call has left with `parent`. Since none of those is
+    /// a root, [`remove`](Self::remove) of any heap takes one out.
+    ///
+    /// # Safety
+    /// `parent` is in no heap, and stays where it is while it has nodes.
+    pub unsafe fn swap_with_child_of(&self, parent: &T) {
+        self.root.swap(&parent.heap().child);
+        if let Some(root) = self.root.get().as_ref() {
+            root.heap().prev.set(ptr::null_mut());
+        }
+        if let Some(child) = parent.heap().child.get().as_ref() {
+            child.heap().prev.set(ptr::from_ref(parent).cast_mut());
         }
     }
 }

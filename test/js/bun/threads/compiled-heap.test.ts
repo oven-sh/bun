@@ -84,6 +84,21 @@ test.concurrent.each([
   expect(exitCode).toBe(0);
 });
 
+test.concurrent("threads may allocate less during marking if most of their first cycle has survived", async () => {
+  async function headroomAfter(name: string) {
+    const env = { BUN_JSC_logGC: "1", WTF_numberOfProcessorCores: "8" };
+    const { stdout, stderr, exitCode } = await run([executable, name], env);
+    const [, beforeEden, afterEden] = stderr.split(/threads start|second collection/);
+    // Nothing but the first of the two collects while the threads allocate.
+    const collections = beforeEden?.match(/START/g)?.length;
+    const headroom = Number(afterEden?.match(/ h=(\d+)/)?.[1]);
+    expect({ stdout, collections, exitCode }).toEqual({ stdout: "[64,64,64,64]", collections: 1, exitCode: 0 });
+    return headroom;
+  }
+  const [survives, dies] = await Promise.all(["first cycle survives", "first cycle dies"].map(headroomAfter));
+  expect(survives).toBeLessThan(dies / 2);
+});
+
 describe.concurrent("out of memory", () => {
   // 60% of what the cage holds. A thread finds no room in a page of the allocator in which another has a live block, and the blocks
   // of Linux for ARM64 lie in pages of 4 MB. That takes some 14 MB from a cage of any size.

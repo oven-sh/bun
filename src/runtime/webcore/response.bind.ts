@@ -29,6 +29,7 @@ const clone = (name: "Request" | "Response") =>
 export const Request = b.class({
   rustPath: "crate::webcore::Request",
   threads: "claimed",
+  ownerTakesTasks: true,
   refCounted: true,
   thisValue: "js_ref",
   final: false,
@@ -71,6 +72,7 @@ const factory = { args: { args: b.any.variadic }, returns: b.any.returning("Resp
 export const Response = b.class({
   rustPath: "crate::webcore::Response",
   threads: "claimed",
+  ownerTakesTasks: true,
   refCounted: true,
   thisValue: "js_ref",
   overridesToJS: true,

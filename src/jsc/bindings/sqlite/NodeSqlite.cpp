@@ -46,6 +46,7 @@ static constexpr bool lazy_sqlite3_has_session = true;
 #include "SqliteUserFunction.h"
 
 #include "ZigGlobalObject.h"
+#include "BunJSThreads.h"
 #include "ErrorCode.h"
 #include "BunString.h"
 #include "JSDOMBinding.h"
@@ -537,6 +538,7 @@ struct OpenDatabaseOwner {
     JSC::VM* vm;
     // The Bun.ModuleGraph context whose script opened it (0: none): closed when that graph is disposed.
     WebCore::ScriptExecutionContextIdentifier graphContext;
+    uint32_t seat { Bun__JSThreads__currentSeat() };
 };
 static WTF::HashMap<JSDatabaseSync*, OpenDatabaseOwner>& openDatabases()
 {
@@ -549,6 +551,20 @@ static void registerOpenDatabase(JSDatabaseSync* db, JSC::JSGlobalObject* global
     // The destructor is what removes the raw pointer again (via
     // closeInternal), so it must run before the cell's memory is reused.
     static_assert(JSDatabaseSync::needsDestruction == JSC::NeedsDestruction);
+    if (Bun::isSpawnedThread(globalObject->vm())) [[unlikely]] {
+        Bun__JSThreads__willUseEventLoop();
+        db->m_mayOrphanStatements = true;
+        auto* state = Bun::threadState(globalObject->vm());
+        state->mayHaveSharedCacheOfSQLite |= LAZY_LOAD_SQLITE;
+        state->isInTransactionOfNodeSQLite = [](JSC::VM& vm) {
+            WTF::Locker locker { openDatabasesLock };
+            for (auto& [each, owner] : openDatabases()) {
+                if (owner.vm == &vm && owner.seat == Bun__JSThreads__currentSeat() && each->connection() && !sqlite3_get_autocommit(each->connection()))
+                    return true;
+            }
+            return false;
+        };
+    }
     WTF::Locker locker { openDatabasesLock };
     openDatabases().set(db, OpenDatabaseOwner { &globalObject->vm(), WebCore::ScriptExecutionContext::ownerOfSQLiteDatabase(globalObject) });
 }
@@ -727,7 +743,7 @@ extern "C" NEVER_INLINE void Bun__closeAllNodeSqliteDatabasesForTermination(JSC:
     {
         WTF::Locker locker { openDatabasesLock };
         for (auto& entry : openDatabases()) {
-            if (entry.value.vm == exitingVM)
+            if (entry.value.vm == exitingVM && Bun__JSThreads__isClosingSeat(entry.value.seat))
                 toClose.append(entry.key);
         }
     }
@@ -855,7 +871,7 @@ bool JSDatabaseSync::open(JSGlobalObject* globalObject, ThrowScope& scope)
         if (initial >= 0) sqlite3_limit(db.get(), info.id, initial);
     }
 
-    Bun::letOtherThreadsCollectDuringQueries(db.get());
+    Bun::letOtherThreadsRunDuringQueries(db.get());
 
     if (int r = sqlite3_busy_timeout(db.get(), m_config.timeout); r != SQLITE_OK) {
         throwSqliteReturnCodeError(globalObject, scope, db.get(), r);
@@ -1643,6 +1659,7 @@ JSC_DEFINE_HOST_FUNCTION(jsDatabaseSyncSetAuthorizer, (JSGlobalObject * globalOb
         return throwNodeArgType(globalObject, scope, "callback"_s, "a function or null"_s);
     }
     self->m_authorizer.set(vm, self, arg0.getObject());
+    self->m_mayOrphanStatements = true;
     int r = sqlite3_set_authorizer(self->connection(), nodeSqliteAuthorizerCallback, self);
     if (r != SQLITE_OK) {
         throwSqliteReturnCodeError(globalObject, scope, self->connection(), r);
@@ -2137,7 +2154,7 @@ JSStatementSync::~JSStatementSync()
     // Do NOT dereference m_database unless this is on the list. Otherwise GC
     // may have already destroyed the JSDatabaseSync, leaving the WriteBarrier
     // pointing at freed memory.
-    if (auto* database = m_database.unvalidatedGet(); isOnList() && database->m_authorizer && sqliteCommitsWhenFinalized(m_stmt.get())) {
+    if (auto* database = m_database.unvalidatedGet(); isOnList() && database->m_mayOrphanStatements && (numberOfThreadsParkedInSqlite || (database->m_authorizer && sqliteCommitsWhenFinalized(m_stmt.get())))) {
         remove();
         database->orphanStatement(WTF::move(m_stmt));
         return;

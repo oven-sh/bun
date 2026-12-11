@@ -363,6 +363,8 @@ pub struct VirtualMachine {
     pub is_ending_js_thread: Cell<bool>,
     /// Between two `Thread`s. Whoever posts a task clears it and has the event loop run.
     pub(crate) is_idle_js_thread: core::sync::atomic::AtomicBool,
+    pub(crate) inbox: Cell<Option<&'static crate::js_threads::seats::Inbox>>,
+    pub(crate) owners: crate::js_threads::owners::Owners,
     pub(crate) js_thread_group: OnceCell<std::sync::Arc<crate::js_threads::Group>>,
     pub(crate) realm_settings_version: Cell<u32>,
     pub(crate) loader_settings_version: Cell<u32>,
@@ -977,7 +979,7 @@ impl VirtualMachine {
     /// on this VM's behalf takes a [`ticket`](Self::ticket) instead.
     #[inline]
     pub fn handle(&self) -> crate::VmHandle {
-        self.handle.clone()
+        crate::VmHandle::of_current_thread(self)
     }
 
     #[inline]
@@ -1208,6 +1210,11 @@ impl VirtualMachine {
     ) -> &'a crate::rare_data::SocketGroups {
         let id = context.id();
         if id == self.root_context.id() {
+            if self.is_js_thread
+                && let Some((groups, _)) = crate::js_threads::seats::socket_groups()
+            {
+                return groups;
+            }
             return &self.rare_data().socket_groups;
         }
         // Script of a stopped context (the dead one is stopped from the start) is still opening
@@ -1508,6 +1515,7 @@ impl VirtualMachine {
     pub fn on_after_event_loop(&self) {
         #[cfg(not(windows))]
         if self.has_file_polls_to_free.get()
+            && !(self.is_js_thread && crate::js_threads::seats::is_dispatch_suspended())
             && let Some(polls) = self.rare_data.get().and_then(|rare| rare.file_polls.get())
         {
             self.has_file_polls_to_free.set(false);
@@ -2333,7 +2341,11 @@ impl VirtualMachine {
             let _scope = self.event_loop().enter_scope();
             DomContext::of_realm(JsHeap::from_global(self.global()))
                 .stop_active_objects_of_thread();
-            let _ = self.stop_context_handles(crate::StopReason::Disposed);
+            if crate::js_threads::seats::are_several() {
+                self.root_context.stop_handles_of_thread();
+            } else {
+                let _ = self.stop_context_handles(crate::StopReason::Disposed);
+            }
             self.close_test_file_sockets();
         }
         crate::web_worker::join_child_workers(&self.child_workers.take());
@@ -2359,7 +2371,9 @@ impl VirtualMachine {
     pub(crate) unsafe fn free_js_thread(this: *mut Self) {
         // SAFETY: fn contract.
         unsafe {
+            debug_assert!((*this).handle.closed());
             (*this).finish_teardown(Teardown::JsThread);
+            crate::js_threads::seats::drop_runtime_states();
             bun_core::heap::destroy(this);
         }
         VM.set(None);
@@ -2407,6 +2421,17 @@ impl VirtualMachine {
         if kind != Teardown::MainThreadExit {
             self.uws_loop().port().stop_exit_handlers();
         }
+        #[cfg(any(windows, target_os = "macos"))]
+        crate::js_threads::seats::visit_others_that_poll(&mut || {
+            #[cfg(windows)]
+            {
+                self.uws_loop().port().set_thread_exiting();
+                self.uws_loop().port().stop_exit_handlers();
+            }
+            if let Some(hooks) = hooks {
+                result = result.and((hooks.stop_dns_for_vm_teardown)());
+            }
+        });
         let _ = kind;
         if self.rare_data.get().is_some() {
             result = result.and(RareData::close_all_socket_groups(self));
@@ -2648,6 +2673,10 @@ pub struct RuntimeHooks {
     pub abort_signal_timeout_clock: fn() -> bun_event_loop::EventLoopTimer::Clock,
     /// Reads the calling thread's `Timer::All`; see `timer_insert`.
     pub timers_left: fn() -> TimersLeft,
+    /// Changes when a timer is set. 0 if the program has none.
+    pub epoch_of_program_timers: fn() -> u32,
+    /// Exchanges what a Thread has started with what an earlier call has taken out.
+    pub swap_seat: fn(&mut Option<Box<dyn core::any::Any>>),
     /// `RareData.sslCtxCache().getOrCreateOpts(opts, &err)` — per-VM
     /// digest-keyed weak `SSL_CTX*` cache. Returns a +1 ref or `None` on
     /// BoringSSL rejection (`err` populated). `SSLContextCache` lives in
@@ -3008,6 +3037,8 @@ impl VirtualMachine {
             is_js_thread: root.is_some(),
             is_ending_js_thread: Cell::new(false),
             is_idle_js_thread: Default::default(),
+            inbox: Cell::new(None),
+            owners: Default::default(),
             js_thread_group: group.clone().map_or_else(OnceCell::new, OnceCell::from),
             realm_settings_version: Cell::new(0),
             loader_settings_version: Cell::new(0),

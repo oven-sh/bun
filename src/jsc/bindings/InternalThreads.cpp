@@ -22,7 +22,21 @@ JSC_DEFINE_HOST_FUNCTION(jsFunctionIsOnSpawnedThread, (JSGlobalObject * globalOb
 JSC_DEFINE_HOST_FUNCTION(jsFunctionIsOfAnotherThread, (JSGlobalObject * globalObject, CallFrame* callFrame))
 {
     JSValue value = callFrame->argument(0);
-    return JSValue::encode(jsBoolean(value.isObject() && belongsToAnotherThread(value.asCell())));
+    return JSValue::encode(jsBoolean(threadsEnabled() && value.isObject() && !Bindgen::isCurrentThread(globalObject->vm(), Bindgen::ownerOf(value.asCell()))));
+}
+
+JSC_DEFINE_HOST_FUNCTION(jsFunctionTakeOwnership, (JSGlobalObject * globalObject, CallFrame* callFrame))
+{
+    if (JSObject* object = callFrame->argument(0).getObject())
+        Bindgen::takeOwnership(globalObject, object);
+    return encodedJSUndefined();
+}
+
+JSC_DEFINE_HOST_FUNCTION(jsFunctionMarkAsOfThisThread, (JSGlobalObject * globalObject, CallFrame* callFrame))
+{
+    if (JSObject* object = callFrame->argument(0).getObject())
+        markAsOfThisThread(globalObject, object);
+    return encodedJSUndefined();
 }
 
 JSC_DEFINE_HOST_FUNCTION(jsFunctionCallOnThreadOf, (JSGlobalObject * globalObject, CallFrame* callFrame))

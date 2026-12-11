@@ -5276,6 +5276,8 @@ JSC_DEFINE_HOST_FUNCTION(Process_functionThreadCpuUsage, (JSC::JSGlobalObject * 
 #elif OS(LINUX) || OS(FREEBSD)
     // FreeBSD has supported RUSAGE_THREAD since 8.1.
     struct rusage threadUsage;
+    if (JSC::threadsEnabled()) [[unlikely]]
+        Bun__JSThreads__keepCurrentThreadOnVM();
     if (getrusage(RUSAGE_THREAD, &threadUsage) != 0) {
         throwSystemError(throwScope, globalObject, "Failed to get thread CPU usage"_s, "getrusage"_s, errno);
         return {};

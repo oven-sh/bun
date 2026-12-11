@@ -33,6 +33,7 @@ const legacyCodes = Object.fromEntries(
 export const DOMException = b.class({
   rustPath: "crate::webcore::DOMException",
   threads: "any",
+  ownerMayMove: true,
   webIDL: true,
   prototypeBase: "Error",
   construct: {

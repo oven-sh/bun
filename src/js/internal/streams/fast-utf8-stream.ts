@@ -109,6 +109,7 @@ class Utf8Stream extends EventEmitter {
     } = options as any;
 
     super();
+    if (USES_THREADS) require("internal/threads").takeOwnership(this);
 
     fd ??= dest;
 

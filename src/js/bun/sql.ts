@@ -77,6 +77,7 @@ class Client implements Target {
   json = json.bind(this);
 
   constructor(pool: Pool, options: DefinedOptions & { bigint?: boolean }) {
+    if (USES_THREADS) require("internal/threads").takeOwnership(pool);
     this.pool = pool;
     this.options = options;
     this.flags = options.bigint ? SQLQueryFlags.bigint : SQLQueryFlags.none;
@@ -127,6 +128,7 @@ class Scope implements Target {
     this.kind = kind;
     this.parent = parent;
     this.connection = connection;
+    if (USES_THREADS) require("internal/threads").markAsOfThisThread(this);
   }
 }
 

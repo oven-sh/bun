@@ -25,6 +25,7 @@
 
 #include "JSDOMWrapper.h"
 #include <JavaScriptCore/DeferredWorkTimer.h>
+#include "Bindgen/OwningThread.h"
 #include "ConsoleObject.h"
 #include "StrongRootBlock.h"
 #include "IsolatedModuleCache.h"
@@ -213,13 +214,19 @@ JSC::GCClient::IsoSubspace* subspaceForImplSlow(JSC::VM& vm, const SubspaceForIn
             break;
         }
         // What `ISO_SUBSPACE_INIT(heap, ..., T)` stringified to inside the old template: the token `T`.
-        space = serverSlot = makeUnique<JSC::IsoSubspace>("T"_s, heap, *cellType, init.cellSize, init.numberOfLowerTierPreciseCells).release();
+        space = serverSlot = makeUnique<JSC::IsoSubspace>("T"_s, heap, *cellType, init.cellSize + (vm.isThreadVM() ? JSC::IsoSubspace::roomForStamp : 0), init.numberOfLowerTierPreciseCells).release();
 
         if (init.hasOutputConstraints)
             heapData.outputConstraintSpaces().append(space);
     }
 
     clientSlot = makeUnique<JSC::GCClient::IsoSubspace>(*space).release();
+    if (vm.isThreadVM()) {
+        if (init.owner == SubspaceForInit::Owner::MayMove)
+            clientSlot->stampCells(Bun::Bindgen::becomeOwnerThatMayMove);
+        else
+            clientSlot->stampCells(init.owner == SubspaceForInit::Owner::TakesTasks ? Bun::Bindgen::becomeOwnerThatTakesTasks : Bun::Bindgen::becomeOwner);
+    }
     return clientSlot;
 }
 

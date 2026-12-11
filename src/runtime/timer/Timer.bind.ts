@@ -43,6 +43,7 @@ const toPrimitive = { returns: b.u64, invalidThis: "undefined", name: "", uses: 
 export const Timeout = b.class({
   rustPath: "crate::timer::TimeoutObject",
   refCounted: true,
+  ownerTakesTasks: true,
   types: [table.exactType("$Node.Timeout"), table.exactType("$Bindgen.Timeout")],
   construct: "illegal",
   internalFields: ["arguments", "callback", "idleTimeout", "repeat", "idleStart"],
@@ -65,6 +66,7 @@ export const Timeout = b.class({
 export const Immediate = b.class({
   rustPath: "crate::timer::ImmediateObject",
   refCounted: true,
+  ownerTakesTasks: true,
   construct: "illegal",
   internalFields: ["arguments", "callback"],
   proto: {

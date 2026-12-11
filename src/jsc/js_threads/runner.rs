@@ -1,12 +1,12 @@
 //! The native threads that run the functions given to `new Thread`.
 //!
 //! Each has a `VirtualMachine` and an event loop, like a Worker, and the global object of the root:
-//! the main thread or the Worker that started the first of them. JavaScriptCore keeps a native
-//! thread for the next `new Thread` until the root is destroyed.
+//! the main thread or the Worker that started the first of them. JavaScriptCore runs many Threads
+//! on each, and runs the event loop only for one that has started something on it.
 
 use core::ffi::c_void;
 use core::ptr::NonNull;
-use core::sync::atomic::{AtomicBool, AtomicPtr, Ordering, fence};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering, fence};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -15,9 +15,10 @@ use bun_core::scoped::ScopedFlag as _;
 use bun_options_types::schema::api::{DotEnvBehavior, TransformOptions};
 use bun_threading::Guarded;
 
-use super::Blocking;
 use super::loader::SharedLoaderSettings;
+use super::seats;
 use super::settings::SharedSettings;
+use super::{Blocking, Owner};
 use crate::cpp_task::CppTask;
 use crate::virtual_machine::{ExitHandler, InitOptions, VirtualMachine, isBunTest, runtime_hooks};
 use crate::webcore::DomContext;
@@ -29,12 +30,15 @@ unsafe extern "C" {
     safe fn Bun__JSThreads__waitUntilNoneRuns(vm: &VM);
     safe fn Bun__JSThreads__shutDown(vm: &VM);
     safe fn Bun__JSThreads__resume(vm: &VM);
+    safe fn Bun__JSThreads__willUseEventLoop();
+    safe fn Bun__JSThreads__hasRejectedPromises() -> bool;
+    safe fn Bun__JSThreads__currentID(vm: &VM) -> u64;
+    safe fn Bun__JSThreads__sleep(vm: &VM, milliseconds: f64);
     safe fn Bun__JSThreads__countAwaitedImports(vm: &VM) -> u32;
     safe fn Bun__JSThreads__findDeadlockOfImports(vm: &VM, count: u32) -> bool;
     safe fn Bun__JSThreads__giveUpLatestImport(vm: &VM);
     fn Bun__JSThreads__releasePages(start: *mut c_void, length: usize);
     safe fn Bun__JSThreads__wakeWhenSettled(global: &JSGlobalObject, promise: JSValue);
-    safe fn Bun__JSThreads__ownerOf(cell: JSValue) -> NonNull<c_void>;
     safe fn Bun__JSThreads__createTask(
         global: &JSGlobalObject,
         value: JSValue,
@@ -55,7 +59,7 @@ pub struct Group {
     pub(crate) settings: SharedSettings,
     pub(super) loader: SharedLoaderSettings,
     /// The thread whose turn it is to run the `exit` listeners and to choose the exit code.
-    exiting: AtomicPtr<VirtualMachine>,
+    exiting: AtomicU64,
     is_exit_requested: AtomicBool,
     is_root_exiting: AtomicBool,
 }
@@ -100,7 +104,7 @@ impl Group {
             }),
             settings: SharedSettings::of(root),
             loader: SharedLoaderSettings::of(root),
-            exiting: AtomicPtr::default(),
+            exiting: AtomicU64::new(NO_THREAD),
             is_exit_requested: AtomicBool::new(false),
             is_root_exiting: AtomicBool::new(false),
         }
@@ -223,14 +227,20 @@ impl VirtualMachine {
     }
 }
 
+const NO_THREAD: u64 = u64::MAX;
+
 fn wait_until(patience: Duration, is_done: &dyn Fn() -> bool) -> bool {
-    let _blocking = Blocking::enter();
+    let vm = VirtualMachine::get();
+    let blocking = (!super::shares_vm() || !vm.script_allowed()).then(Blocking::enter);
     let start = Instant::now();
     while !is_done() {
         if start.elapsed() > patience {
             return false;
         }
-        std::thread::sleep(Duration::from_millis(1));
+        match blocking {
+            Some(_) => std::thread::sleep(Duration::from_millis(1)),
+            None => seats::let_others_run(vm),
+        }
     }
     true
 }
@@ -244,13 +254,13 @@ pub fn take_turn_to_exit(vm: &VirtualMachine) -> bool {
     let Some(Group { exiting, .. }) = vm.js_thread_group().map(Arc::as_ref) else {
         return false;
     };
-    let (nobody, this) = (core::ptr::null_mut(), core::ptr::from_ref(vm).cast_mut());
+    let this = Bun__JSThreads__currentID(vm.jsc_vm());
     if exiting.load(Ordering::Relaxed) == this {
         return false;
     }
     let may_go_on = || {
         !vm.script_allowed()
-            || (exiting.compare_exchange(nobody, this, Ordering::Acquire, Ordering::Relaxed))
+            || (exiting.compare_exchange(NO_THREAD, this, Ordering::Acquire, Ordering::Relaxed))
                 .is_ok()
     };
     if !may_go_on() && !wait_until(PATIENCE, &may_go_on) {
@@ -265,7 +275,7 @@ pub fn did_not_exit(vm: &VirtualMachine) {
     if let Some(group) = vm.js_thread_group()
         && vm.script_allowed()
     {
-        (group.exiting).store(core::ptr::null_mut(), Ordering::Release);
+        (group.exiting).store(NO_THREAD, Ordering::Release);
     }
 }
 
@@ -292,6 +302,10 @@ fn exit_if_requested(vm: &VirtualMachine) {
 
 #[cold]
 pub(crate) fn will_run_tasks(vm: &VirtualMachine) {
+    if vm.is_js_thread() && !vm.is_shutting_down.get() {
+        vm.is_idle_js_thread.store(true, Ordering::SeqCst);
+        seats::take_news(vm);
+    }
     exit_if_requested(vm);
     if !vm.jsc_vm().is_entered() {
         vm.take_realm_settings();
@@ -325,6 +339,10 @@ unsafe extern "C" fn Bun__JSThreads__runNativeThread(group: *const c_void, body:
     // SAFETY: fn contract.
     let group = unsafe { &*group.cast::<Arc<Group>>() };
     bun_core::output::Source::configure_named_thread(bun_core::zstr!("JS Thread"));
+    // Threads that fault in neighboring small pages wait for one lock of the kernel.
+    // A smaller heap reuses its blocks, and the pages in front of it would be much of its memory.
+    const HUGE_PAGES_FROM_KIB: isize = 64 << 10;
+    bun_alloc::mimalloc::Opt::HugePagesFrom.set_default(HUGE_PAGES_FROM_KIB);
     if group.root_runs_no_compiled_program {
         bun_core::run_no_compiled_program_on_this_thread();
     }
@@ -353,11 +371,13 @@ unsafe extern "C" fn Bun__JSThreads__runNativeThread(group: *const c_void, body:
         return unsafe { bun_uws::free_thread_loop() };
     };
     configure(vm);
+    seats::create(vm);
 
     // SAFETY: fn contract. `body` has been through `will_destroy_vm` when it returns.
     unsafe {
         Bun__JSThreads__call(body);
         VirtualMachine::free_js_thread(VirtualMachine::get_mut_ptr());
+        seats::destroy();
     }
 }
 
@@ -412,22 +432,109 @@ pub fn attach_global(vm: &VirtualMachine, global: &JSGlobalObject) {
     vm.attach_global(core::ptr::from_ref(global).cast_mut());
 }
 
-/// # Safety
-/// `call_function` is a `ScopedLambda<void()>`.
-#[unsafe(no_mangle)]
-unsafe extern "C" fn Bun__JSThreads__runThread(call_function: *const c_void) {
-    let vm = VirtualMachine::get();
-    vm.is_idle_js_thread.store(false, Ordering::Relaxed);
-    vm.take_realm_settings();
-    {
-        let _scope = vm.event_loop().enter_scope();
-        // SAFETY: fn contract.
-        let call = || unsafe { Bun__JSThreads__call(call_function) };
-        if let Err(termination) = crate::call_check_slow(vm.global(), call) {
-            let _ = crate::task::report_error_or_terminate(vm.global(), termination);
-        }
-    }
+// HOST_EXPORT(Bun__JSThreads__didCreateVM, c)
+pub fn did_create_vm(vm: &VirtualMachine) {
+    // Outside of its event loop the VM counts as entered, so that a Thread's function needs no scope.
+    vm.event_loop().enter();
+    vm.is_idle_js_thread.store(true, Ordering::Release);
+}
 
+// HOST_EXPORT(Bun__JSThreads__willRunThread, c)
+pub fn will_run_thread(vm: &VirtualMachine) {
+    vm.take_realm_settings();
+}
+
+/// The Thread has opened something that is closed when it ends, and that `state_of_event_loop` does not show.
+#[inline]
+pub fn will_use_event_loop() {
+    if super::enabled() {
+        Bun__JSThreads__willUseEventLoop();
+    }
+}
+
+/// Lets the other Threads of this VM run meanwhile.
+pub fn sleep(vm: &VirtualMachine, milliseconds: f64) -> JsResult<()> {
+    crate::call_check_slow(vm.global(), || {
+        Bun__JSThreads__sleep(vm.jsc_vm(), milliseconds)
+    })
+}
+
+/// Changes when script starts something. Each count has its own bits to start from, so that two changes do not cancel out.
+// HOST_EXPORT(Bun__JSThreads__stateOfEventLoop, c)
+pub fn state_of_event_loop(vm: &VirtualMachine) -> u64 {
+    let event_loop = vm.event_loop();
+    let (polls, refs) =
+        (vm.event_loop_handle.get()).map_or((0, 0), |it| (it.poll_count(), it.active_count()));
+    let tasks = event_loop.queued_task_count()
+        + event_loop.immediate_task_count()
+        + usize::from(event_loop.has_yield_tasks())
+        + event_loop
+            .concurrent_ref
+            .load(Ordering::Relaxed)
+            .cast_unsigned() as usize
+        + seats::count_news()
+        + seats::count_idle_polls()
+        + usize::from(event_loop.deferred_tasks.may_have_unrun_tasks())
+        + vm.active_tasks.get();
+    let owners = usize::from(!vm.child_workers.get().is_empty()) + vm.graph_contexts.get().len();
+    let timers = runtime_hooks().map_or(0, |hooks| (hooks.epoch_of_program_timers)());
+    (polls as u64)
+        ^ (u64::from(refs) << 12)
+        ^ ((tasks as u64) << 24)
+        ^ ((owners as u64) << 36)
+        ^ (u64::from(timers) << 44)
+        ^ vm.root_context.address_of_newest_handle() as u64
+}
+
+// HOST_EXPORT(Bun__JSThreads__performCheckpoint, c)
+pub fn perform_checkpoint(vm: &VirtualMachine) {
+    let global = vm.global();
+    if let Err(termination) = crate::call_check_slow(global, || ()) {
+        let _ = crate::task::report_error_or_terminate(global, termination);
+    }
+    while vm.event_loop().drain_microtasks().is_ok()
+        && Bun__JSThreads__hasRejectedPromises()
+        && global.handle_rejected_promises().is_ok()
+    {}
+}
+
+/// # Safety
+/// `function` is a `ScopedLambda<void()>`.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn Bun__JSThreads__setThreadAside(function: *const c_void) {
+    // SAFETY: fn contract.
+    with_thread_set_aside(VirtualMachine::get(), || unsafe {
+        Bun__JSThreads__call(function)
+    });
+}
+
+pub(super) fn with_thread_set_aside<R>(vm: &VirtualMachine, f: impl FnOnce() -> R) -> R {
+    let flags = [
+        &vm.is_inside_deferred_task_queue,
+        &vm.suppress_microtask_drain,
+        &vm.is_handling_uncaught_exception,
+        &vm.is_in_on_resolve,
+        &vm.is_ending_js_thread,
+    ];
+    let values = flags.map(|flag| flag.take());
+    let context = vm.entered_context.take();
+    let count = vm.event_loop().entered_event_loop_count.replace(1);
+    let shell_depth = cfg!(debug_assertions).then(|| super::DEBUG_SHELL_DEPTH.take());
+    let result = f();
+    if let Some(depth) = shell_depth {
+        super::DEBUG_SHELL_DEPTH.set(depth);
+    }
+    vm.event_loop().entered_event_loop_count.set(count);
+    vm.entered_context.set(context);
+    for (flag, value) in flags.into_iter().zip(values) {
+        flag.set(value);
+    }
+    result
+}
+
+// HOST_EXPORT(Bun__JSThreads__runEventLoop, c)
+pub fn run_until_thread_ends(vm: &VirtualMachine) {
+    vm.event_loop().entered_event_loop_count.set(0);
     let group = vm.js_thread_group().expect("a thread has a group");
     loop {
         run_event_loop(vm);
@@ -435,15 +542,39 @@ unsafe extern "C" fn Bun__JSThreads__runThread(call_function: *const c_void) {
         if group.is_exit_requested.load(Ordering::Acquire)
             || (group.root_is_main_thread && group.is_root_exiting.load(Ordering::Acquire))
         {
+            // Each counts in this seat, and the teardown of the VM only has the first.
+            if let Some(hooks) = runtime_hooks() {
+                (hooks.cancel_timers)(vm, None);
+            }
             break;
         }
         close_what_is_left(vm);
-        if !vm.script_allowed() || try_become_idle(vm) {
+        if vm.script_allowed() && seats::may_have_file_polls() {
+            vm.auto_tick_active();
+            run_event_loop(vm);
+            close_what_is_left(vm);
+        }
+        if !vm.script_allowed() {
+            break;
+        }
+        #[cfg(windows)]
+        if seats::has_delayed_requests() {
+            seats::let_others_run(vm);
+            continue;
+        }
+        let owner = seats::owner();
+        if try_become_idle(vm) && seats::try_release(false) {
+            seats::leave_file_polls_to_heir(vm, owner);
             break;
         }
     }
+    if !vm.script_allowed() {
+        vm.event_loop().release_pending_immediates();
+    }
+    seats::try_release(true);
     vm.close_sqlite_databases_for_exit();
     bun_core::Output::flush();
+    vm.event_loop().entered_event_loop_count.set(1);
 }
 
 /// It was unref'd, and must not go on as part of the next thread. Nor must what its `close`
@@ -458,6 +589,7 @@ fn close_what_is_left(vm: &VirtualMachine) {
         if !vm.script_allowed()
             || !vm.is_event_loop_alive_despite_errors()
             || vm.event_loop().has_concurrent_tasks()
+            || seats::has_news()
         {
             return;
         }
@@ -493,7 +625,7 @@ pub(crate) unsafe fn did_post_task(vm: *const VirtualMachine) {
 fn run_event_loop(vm: &VirtualMachine) {
     while vm.script_allowed() {
         vm.tick();
-        if !vm.script_allowed() || !vm.is_event_loop_alive_despite_errors() {
+        if !vm.script_allowed() || !(vm.is_event_loop_alive_despite_errors() || seats::has_news()) {
             break;
         }
         match vm.imports_that_alone_keep_js_thread() {
@@ -541,6 +673,8 @@ pub unsafe fn release_pages_if_empty<T, const CAPACITY: usize>(
 
 // HOST_EXPORT(Bun__JSThreads__willDestroyVM, c)
 pub fn will_destroy_vm(vm: &VirtualMachine) {
+    vm.event_loop().entered_event_loop_count.set(0);
+    seats::will_destroy_vm(vm);
     vm.stop_js_thread();
 }
 
@@ -574,7 +708,7 @@ fn on_unhandled_error(vm: &VirtualMachine, global: &JSGlobalObject, error: JSVal
 pub type PostedFunction = fn(&JSGlobalObject, JSValue) -> JsResult<()>;
 
 /// Calls `function` with `value` in a task of `to`, which is a thread of the same realm.
-pub fn post(to: &VmHandle, global: &JSGlobalObject, value: JSValue, function: PostedFunction) {
+pub fn post(to: &Owner, global: &JSGlobalObject, value: JSValue, function: PostedFunction) {
     unsafe extern "C" fn run(global: &JSGlobalObject, value: JSValue, function: *const ()) {
         // SAFETY: it is the argument of `post`.
         let function = unsafe { core::mem::transmute::<*const (), PostedFunction>(function) };
@@ -584,7 +718,7 @@ pub fn post(to: &VmHandle, global: &JSGlobalObject, value: JSValue, function: Po
         });
     }
     let task = Bun__JSThreads__createTask(global, value, run, function as *const ());
-    drop(to.post::<CppTask>(task));
+    to.post::<CppTask>(task);
 }
 
 /// Wakes the event loop of `vm`, unless it is the caller's.
@@ -599,20 +733,13 @@ pub unsafe fn wake_if_elsewhere(vm: NonNull<VirtualMachine>) {
     }
 }
 
-/// The native thread that allocated `cell`.
-pub fn owner_of(cell: JSValue) -> VmHandle {
-    let owner = Bun__JSThreads__ownerOf(cell).cast::<VirtualMachine>();
-    // SAFETY: a VM outlives its cells. The handle is for other threads.
-    unsafe { owner.as_ref() }.handle_ref().clone()
-}
-
-/// Calls `function` with `cell` in a task of the native thread that allocated it. If the `Thread`
-/// that did has ended, the task is part of a later one.
+/// Calls `function` with `cell` in a task of the Thread that it belongs to.
 pub fn post_to_owner(global: &JSGlobalObject, cell: JSValue, function: PostedFunction) {
-    post(&owner_of(cell), global, cell, function);
+    post(&Owner::of(cell), global, cell, function);
 }
 
 /// Calls `function` with `value` in a task of the thread that made the realm.
 pub fn post_to_root(global: &JSGlobalObject, value: JSValue, function: PostedFunction) {
-    post(global.bun_vm().root_handle(), global, value, function);
+    let vm = global.bun_vm().root_handle().clone();
+    post(&Owner { vm, id: 0 }, global, value, function);
 }

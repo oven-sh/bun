@@ -673,6 +673,7 @@ export function storedPrograms(
         text: extension === "js" && !/^(import|export)\b/m.test(text) ? scriptMarker + text : text,
         extension,
         notes: relative(root, path),
+        ...(/^\/\/ Env: BUN_JSC_useJSThreads=1$/m.test(stored) && { ...withThreads, needsOwnBuild: true as const }),
       };
     }
   };
@@ -765,6 +766,7 @@ const generated =
 // constructors make an object, which functions can be reached), other programs in the same build hide it: of the faults that the last two
 // once found alone, fifty programs to a build showed a sixth and two thirds.
 const standAlone = new Set([
+  "names-that-are-numbers-and-objects",
   "workers-terminated-midway",
   "unseen-code-mutates-arguments",
   "number-arrays-through-map-filter",
@@ -810,6 +812,13 @@ const productSource =
           ...(standAlone.has(source) ? { needsOwnBuild: true as const } : {}),
         }
       : undefined;
+  };
+const withThreads = { plainEnvironment: { BUN_JSC_useJSThreads: "1" } };
+const builtAlone =
+  (source: Source, settings: Pick<Program, "plainEnvironment">): Source =>
+  (seed, runner) => {
+    const program = source(seed, runner);
+    return program && { ...program, ...settings, needsOwnBuild: true };
   };
 const always = () => true;
 const never = () => false;
@@ -902,6 +911,12 @@ async function singleFileSources(programsRoot: string, rejected: Set<string>): P
     "texts-of-both-widths",
     "one-of-a-few-written-texts",
     "characters-read-by-index-in-loops",
+    "scans-over-classes-of-code-units",
+    "ranges-of-one-integer",
+    "slices-read-while-they-change",
+    "slices-as-keys-of-tables",
+    "slices-ordered-and-merged",
+    "slices-needed-in-some-turns",
     "writes-behind-yields-read-by-the-caller",
     "sources-changed-by-getters-while-copied",
     "tests-repeated-across-yields",
@@ -938,8 +953,13 @@ async function singleFileSources(programsRoot: string, rejected: Set<string>): P
     "a-store-through-a-second-name-between-two-reads",
     "locals-that-change-their-kind-compared-in-loops",
     "numbers-in-either-box",
+    "integers-carried-along-a-text",
   ])
     sources[name] = productSource(name, generateOf(name), oddSeeds);
+  sources["results-of-threads"] = builtAlone(
+    productSource("results-of-threads", generateOf("results-of-threads"), never),
+    withThreads,
+  );
   sources["computed-key-stores-with-mutations"] = productSource(
     "computed-key-stores-with-mutations",
     generateOf("computed-key-stores-with-mutations"),
@@ -1018,6 +1038,7 @@ async function singleFileSources(programsRoot: string, rejected: Set<string>): P
   ])
     sources[name] = generated(name, generateOf(name));
   for (const name of [
+    "names-that-are-numbers-and-objects",
     "out-of-memory-recovery",
     "single-reference-objects",
     "uncaught-errors",

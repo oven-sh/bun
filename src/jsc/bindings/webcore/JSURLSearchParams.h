@@ -29,6 +29,7 @@ namespace WebCore {
 class JSURLSearchParams final : public JSDOMInterface<JSURLSearchParams, URLSearchParams> {
 public:
     using JSDOMInterface::JSDOMInterface;
+    static constexpr bool ownerMayMove = true;
 
     DECLARE_INFO;
     static constexpr auto subspaceSlots = BUN_SUBSPACE_SLOTS(m_clientSubspaceForURLSearchParams, m_subspaceForURLSearchParams);

@@ -137,13 +137,26 @@ const scratch = new ThreadLocal<Uint8Array>();
 const buffer = (scratch.value ??= new Uint8Array(1024));
 ```
 
-After `Thread.restrict(object)`, any other thread that uses the object gets a `ConcurrentAccessError`.
+After `Thread.restrict(object)`, any other thread that uses the object gets a `ConcurrentAccessError`. That covers what a `Proxy` would see: properties, the prototype, and so calls of its methods. It doesn't cover the objects that it refers to, or code that reaches its private fields or internal state directly, such as `Map.prototype.get.call(map)`. The restriction is permanent, and makes the object slower to use.
+
+You can restrict plain objects, class instances, arrays, errors, promises, proxies, `Map`, `Set`, `WeakMap`, `WeakSet`, `Date`, `RegExp`, `ArrayBuffer` and `DataView`. Anything else throws a `TypeError`, including functions, typed arrays and native objects such as a `URL`. Keep those in a restricted object, or wrap a function in a proxy.
+
+```ts
+const state = Thread.restrict({ bytes: new Uint8Array(1024) });
+const render = Thread.restrict(new Proxy(renderOnMainThread, {}));
+```
 
 ## Promises
 
 A callback passed to `.then()`, or the code after an `await`, runs on the thread that settles the promise. If you `await` a promise that another thread resolves, your function continues on that thread. `AsyncLocalStorage` follows it there.
 
 The promises from `asyncJoin()`, `asyncHold()`, `asyncWait()` and `Atomics.waitAsync()` always settle on the thread that asked for them.
+
+## Modules
+
+Any thread can `import()` and `require()`. A module is evaluated once, and other threads wait for it. A thread that the module started, or that the module is blocked on, doesn't wait: it sees the exports so far, as a circular import does.
+
+A top-level `await` usually needs the event loop of the thread that began it. If that thread calls `join()` on a thread that imports the module, neither can continue. Once every thread is blocked, the `import()` rejects with an error that starts with `Deadlock`. Use `asyncJoin()` there.
 
 ## Files, network and processes
 

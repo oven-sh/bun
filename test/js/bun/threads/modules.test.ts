@@ -306,6 +306,86 @@ describe("top-level await", () => {
   );
 });
 
+describe("deadlocks", () => {
+  prints(
+    "a module joins an older thread that already awaits it",
+    {
+      "main.mjs": `
+        const thread = new Thread(async () => {
+          until("begun");
+          setImmediate(signal, "importing");
+          return (await import("./lib.mjs")).early;
+        });
+        globalThis.older = thread;
+        print((await import("./lib.mjs")).joined);`,
+      "lib.mjs": `
+        export const early = 1;
+        await new Promise(resolve => setImmediate(() => resolve((signal("begun"), until("importing")))));
+        export const joined = await older.join();`,
+    },
+    1,
+  );
+
+  prints(
+    "a module is blocked on an older thread that loads it",
+    {
+      "main.mjs": `
+        const thread = new Thread(() => {
+          until("begun");
+          const keys = Object.keys(require("./lib.cjs"));
+          signal("loaded");
+          return keys;
+        });
+        require("./lib.cjs");
+        print(thread.join());`,
+      "lib.cjs": `exports.early = 1; signal("begun"); until("loaded"); exports.late = 2;`,
+    },
+    ["early"],
+  );
+
+  prints(
+    "an import is rejected if its top-level await needs the thread that is joining",
+    {
+      "main.mjs": `
+        const begun = (globalThis.begun = Promise.withResolvers());
+        const pending = import("./lib.mjs");
+        await begun.promise;
+        const load = () => import("./above.mjs").then(module => module.seen, error => error.message.split(":")[0]);
+        const early = [new Thread(load), new Thread(load)].map(thread => thread.join());
+        await pending;
+        print(await Promise.all([...early, new Thread(load).asyncJoin()]));`,
+      "above.mjs": `import { value } from "./lib.mjs"; export const seen = value;`,
+      "lib.mjs": `begun.resolve(); await new Promise(setImmediate); export const value = 1;`,
+    },
+    ["Deadlock", "Deadlock", 1],
+  );
+
+  prints(
+    "an import is not rejected while some thread can end its top-level await",
+    {
+      "main.mjs": `
+        const begun = (globalThis.begun = Promise.withResolvers());
+        const steps = (globalThis.steps = [0, 1, 2].map(() => Promise.withResolvers()));
+        import("./lib.mjs");
+        await begun.promise;
+        // Each takes longer than the period of the check.
+        const thread = new Thread(async () => {
+          setTimeout(() => (steps[0].resolve(), signal("timer")), 120);
+          return (await import("./lib.mjs")).value;
+        });
+        new Thread(() => {
+          until("timer");
+          Atomics.wait({ key: 0 }, "key", 0, 120);
+          steps[1].resolve();
+          setTimeout(steps[2].resolve, 120);
+        });
+        print(await thread.join());`,
+      "lib.mjs": `begun.resolve(); for (const step of steps) await step.promise; export const value = 1;`,
+    },
+    1,
+  );
+});
+
 describe("failures", () => {
   prints(
     "every thread gets the error of an ES module",

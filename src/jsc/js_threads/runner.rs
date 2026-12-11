@@ -29,6 +29,9 @@ unsafe extern "C" {
     safe fn Bun__JSThreads__waitUntilNoneRuns(vm: &VM);
     safe fn Bun__JSThreads__shutDown(vm: &VM);
     safe fn Bun__JSThreads__resume(vm: &VM);
+    safe fn Bun__JSThreads__countAwaitedImports(vm: &VM) -> u32;
+    safe fn Bun__JSThreads__findDeadlockOfImports(vm: &VM, count: u32) -> bool;
+    safe fn Bun__JSThreads__giveUpLatestImport(vm: &VM);
     fn Bun__JSThreads__releasePages(start: *mut c_void, length: usize);
     safe fn Bun__JSThreads__wakeWhenSettled(global: &JSGlobalObject, promise: JSValue);
     safe fn Bun__JSThreads__ownerOf(cell: JSValue) -> NonNull<c_void>;
@@ -175,6 +178,14 @@ impl VirtualMachine {
     pub fn wake_when_settled(&self, promise: &JSPromise) {
         if super::enabled() && promise.status() == crate::js_promise::Status::Pending {
             Bun__JSThreads__wakeWhenSettled(self.global(), promise.to_js());
+        }
+    }
+
+    /// 0 if it has anything else to wait for. Otherwise it must not sleep in the poll, which may be for good.
+    pub fn imports_that_alone_keep_js_thread(&self) -> u32 {
+        match Bun__JSThreads__countAwaitedImports(self.jsc_vm()) {
+            count if count > 0 && !self.has_work_left_besides(count) => count,
+            _ => 0,
         }
     }
 
@@ -485,7 +496,24 @@ fn run_event_loop(vm: &VirtualMachine) {
         if !vm.script_allowed() || !vm.is_event_loop_alive_despite_errors() {
             break;
         }
-        vm.auto_tick_active();
+        match vm.imports_that_alone_keep_js_thread() {
+            0 => vm.auto_tick_active(),
+            count => wait_for_imports(vm, count),
+        }
+    }
+}
+
+/// See `JSC::AwaitedImports`.
+fn wait_for_imports(vm: &VirtualMachine, count: u32) {
+    let find_deadlock = || Bun__JSThreads__findDeadlockOfImports(vm.jsc_vm(), count);
+    match crate::call_check_slow(vm.global(), find_deadlock) {
+        Ok(true) if !vm.has_work_left_besides(count) => {
+            Bun__JSThreads__giveUpLatestImport(vm.jsc_vm());
+        }
+        Ok(_) => {}
+        Err(termination) => {
+            let _ = crate::task::report_error_or_terminate(vm.global(), termination);
+        }
     }
 }
 

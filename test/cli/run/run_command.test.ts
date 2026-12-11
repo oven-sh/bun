@@ -45,6 +45,22 @@ describe("bun", () => {
     expect(exitCode).toBe(0);
   });
 
+  test("a tab separates the words of a package.json script under --shell=bun", async () => {
+    using dir = tempDir("run-script-tab", {
+      "package.json": JSON.stringify({ scripts: { tab: "echo a\tb\t&&\techo c" } }),
+    });
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), "run", "--silent", "--shell=bun", "tab"],
+      cwd: String(dir),
+      env: bunEnv,
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+
+    expect({ stdout, stderr, exitCode }).toEqual({ stdout: "a b\nc\n", stderr: "", exitCode: 0 });
+  });
+
   test("an empty-string script value is not a runnable script", () => {
     using dir = tempDir("empty-script", {
       "package.json": JSON.stringify({ scripts: { build: "" } }),

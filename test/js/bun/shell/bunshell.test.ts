@@ -936,6 +936,55 @@ bar\n`,
       .runAsTest("Double Quote Dollar Paren Single Quote");
   });
 
+  // A tab outside quotes separates words, as a space does.
+  describe("tab", () => {
+    const script = (source: string) => TestBuilder.command`${{ raw: source }}`;
+
+    script("echo a\tb\t\tc").stdout("a b c\n").runAsTest("separates arguments");
+
+    script("\techo a\t\n\t\n\techo b").stdout("a\nb\n").runAsTest("indents a line and ends a line");
+
+    script("if true; then\n\techo tabbed\nfi").stdout("tabbed\n").runAsTest("indents the body of an if clause");
+
+    script("\n\t\techo a \\\n\t\t\tb \\\n\t\t\tc\n\t").stdout("a b c\n").runAsTest("indents a continued command");
+
+    script("echo a\t|\tcat\t&&\techo b\t;\techo c").stdout("a\nb\nc\n").runAsTest("surrounds operators");
+
+    script("FOO=bar\tBAZ=qux\necho $FOO\t$BAZ").stdout("bar qux\n").runAsTest("separates assignments and variables");
+
+    script("echo hi\t>\tout.txt")
+      .ensureTempDir()
+      .fileEquals("out.txt", "hi\n")
+      .runAsTest("separates a redirect from its target");
+
+    script("mkdir\tsub\ncd\tsub\necho hi > out.txt")
+      .ensureTempDir()
+      .fileEquals("sub/out.txt", "hi\n")
+      .runAsTest("separates a builtin from its argument");
+
+    script("if [[\t-n a\t]]; then echo yes; fi").stdout("yes\n").runAsTest("separates the operands of [[ ]]");
+
+    script("[[ -n a ]]\t&& echo yes").stdout("yes\n").runAsTest("separates ]] from an operator");
+
+    script("echo $(echo\ta\tb) `echo\tc`").stdout("a b c\n").runAsTest("separates words in a command substitution");
+
+    script('echo "$(echo a\tb)"').stdout("a b\n").runAsTest("separates words in a quoted command substitution");
+
+    script("echo a\tb é").stdout("a b é\n").runAsTest("separates words in a script with a non-ascii character");
+
+    script("echo a\t# comment").stdout("a\n").runAsTest("comes before a comment");
+
+    script(`echo "a\tb" 'c\td' e\\\tf`)
+      .stdout("a\tb c\td e\tf\n")
+      .runAsTest("is a literal character in quotes and after a backslash");
+
+    TestBuilder.command`${BUN} script.sh`
+      .ensureTempDir()
+      .file("script.sh", "if true; then\n\techo tabbed\nfi\n")
+      .stdout("tabbed\n")
+      .runAsTest("indents a .sh file");
+  });
+
   describe("escaped_newline", () => {
     const printArgs = /* ts */ `console.log(JSON.stringify(process.argv))`;
 

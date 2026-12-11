@@ -93,6 +93,18 @@ unsafe extern "C" fn us_create_loop(
     loop_
 }
 
+/// A port counts against no limit but memory, so this one is open too.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn us_create_unopened_loop(
+    pre_cb: Option<LoopCb>,
+    post_cb: Option<LoopCb>,
+    ext_size: c_uint,
+) -> NonNull<Loop> {
+    // SAFETY: the two have one contract.
+    NonNull::new(unsafe { us_create_loop(pre_cb, post_cb, ext_size) })
+        .unwrap_or_else(|| bun_core::out_of_memory())
+}
+
 #[unsafe(no_mangle)]
 unsafe extern "C" fn us_loop_free(loop_: *mut Loop) {
     // SAFETY: `loop_` came from `us_create_loop` and is not used again.

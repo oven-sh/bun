@@ -1,5 +1,5 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { bunEnv, bunExe, isASAN, libcPathForDlopen, tempDir } from "harness";
+import { bunEnv, bunExe, isASAN, isWindows, libcPathForDlopen, tempDir } from "harness";
 import { join } from "node:path";
 import { locksEnvironment } from "../../../aot/hardened";
 
@@ -14,7 +14,7 @@ const eightCarriers = { BUN_JSC_jsThreadCarriers: "8" };
 const lending = { BUN_JSC_useJSThreadLending: "1" };
 
 async function run(cmd: string[], env = {}) {
-  await using proc = Bun.spawn({ cmd, env: { ...bunEnv, ...env }, stderr: "pipe" });
+  await using proc = Bun.spawn({ cmd, env: { ...bunEnv, BUN_UNDER_TEST: bunExe(), ...env }, stderr: "pipe" });
   const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
   return { stdout, stderr, exitCode };
 }
@@ -35,8 +35,7 @@ const cases = [
   "readFileSync() waits for another Thread",
   "spawnSync() waits for another Thread",
   "WebAssembly spins until another Thread has run",
-  "process.setgid() returns",
-  "process.setgid() returns on a Thread",
+  ...(isWindows ? [] : ["process.setgid() returns", "process.setgid() returns on a Thread"]),
   "process.threadCpuUsage() counts what the main thread has used",
   "os.setPriority() changes that of the main thread",
   "the timeout of node:vm ends only its own Thread's script",
@@ -73,22 +72,44 @@ function testCases(command: () => string[], takesAnyOption = true) {
     expect(await run(cmd, oneCarrier)).toEqual({ stdout: "ok\n", stderr: "", exitCode: 0 });
   });
   // Each Thread takes three, so they run out at each step in turn.
-  test.concurrent.each([128, 129, 130])("Threads listen until none of %d descriptors is left", async limit => {
-    const cmd = ["sh", "-c", `ulimit -n ${limit} && exec "$@"`, "sh", ...command()];
-    expect(await run([...cmd, "Threads listen until there is no descriptor left"], oneCarrier)).toEqual({
-      stdout: "ok\n",
-      stderr: "",
-      exitCode: 0,
-    });
-  });
+  test.concurrent.skipIf(isWindows).each([128, 129, 130])(
+    "Threads listen until none of %d descriptors is left",
+    async limit => {
+      const cmd = ["sh", "-c", `ulimit -n ${limit} && exec "$@"`, "sh", ...command()];
+      expect(await run([...cmd, "Threads listen until there is no descriptor left"], oneCarrier)).toEqual({
+        stdout: "ok\n",
+        stderr: "",
+        exitCode: 0,
+      });
+    },
+  );
   test.concurrent.each(["the main thread stays where it is"])("%s", passesWith(eightCarriers));
+
+  describe.if(takesAnyOption)("injected failures", () => {
+    test.concurrent.each([
+      ["a getter takes a Lock", "1300"],
+      ["waits below native code for Threads whose frames have been copied", "2600"],
+      ["a getter takes a Lock until there is no room for another stack", "110"],
+    ])("with a limit on stacks: %s", (name, limit) =>
+      passesWith({ ...oneCarrier, BUN_JSC_jsThreadStacksUnderLimit: limit })(name),
+    );
+    // A child would need a stack of its own if its parent were preempted in front of join().
+    test.concurrent.each([
+      "a new Thread fails, and the others go on",
+      "the next turn of a Thread waits for one",
+      "a child runs its event loop on its joiner's",
+    ])(
+      "no memory for a stack: %s",
+      passesWith({ ...oneCarrier, BUN_JSC_jsThreadTimeSlice: "60000000", BUN_JSC_jsThreadStacksBeforeFailure: "6" }),
+    );
+  });
 
   describe.if(takesAnyOption)("lending", () => {
     test.concurrent.each(cases)("eight carriers: %s", passesWith({ ...eightCarriers, ...lending }));
     test.concurrent.each(cases)("one carrier: %s", passesWith({ ...oneCarrier, ...lending }));
-    test.concurrent.each(["the main thread stays where it is"])(
+    test.concurrent.skipIf(isWindows).each(["the main thread stays where it is"])(
       "with a preloaded library: %s",
-      passesWith({ ...eightCarriers, ...lending, LD_PRELOAD: libcPathForDlopen() }),
+      name => passesWith({ ...eightCarriers, ...lending, LD_PRELOAD: libcPathForDlopen() })(name),
     );
   });
 }
@@ -97,7 +118,7 @@ describe("bun --useJSThreads", () => testCases(() => [bunExe(), "--useJSThreads"
 
 describe("bun compile", () => {
   let dir: ReturnType<typeof tempDir>;
-  const executable = () => join(String(dir), "scheduler");
+  const executable = () => join(String(dir), isWindows ? "scheduler.exe" : "scheduler");
 
   beforeAll(async () => {
     dir = tempDir("threads-scheduler", {});

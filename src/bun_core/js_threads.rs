@@ -97,6 +97,7 @@ pub struct SeatId(pub u32);
 
 #[thread_local]
 static SEAT: Cell<SeatId> = Cell::new(SeatId::FIRST);
+#[cfg(not(windows))]
 #[thread_local]
 pub static DID_MAKE_FILE_POLL: Cell<bool> = Cell::new(false);
 

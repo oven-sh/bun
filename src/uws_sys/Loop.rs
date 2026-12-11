@@ -125,10 +125,12 @@ impl Loop {
     }
 
     /// The loop of a Thread has no descriptors until it needs them.
+    #[cfg(not(windows))]
     pub fn try_open(&self) -> bool {
         c::us_loop_try_open(self) != 0
     }
 
+    #[cfg(not(windows))]
     pub fn is_dispatching(&self) -> bool {
         self.current_ready_poll.get() < self.num_ready_polls.get()
     }
@@ -391,6 +393,7 @@ mod c {
     // whose callbacks reach the same loop via `Loop::get()`, because every field is a `Cell`.
     // `safe fn` only where a live loop on its own thread is all that C asks for.
     unsafe extern "C" {
+        #[cfg(not(windows))]
         pub(super) safe fn us_loop_try_open(loop_: &Loop) -> core::ffi::c_int;
         pub(super) fn us_create_loop(
             pre_cb: Option<LoopCb>,

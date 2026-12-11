@@ -7,7 +7,20 @@
 #include <JavaScriptCore/Heap.h>
 #include <JavaScriptCore/VMGroup.h>
 
-extern "C" bool Bun__JSThreads__tryWaitForLoop(void* _Nonnull loop, const timespec* _Nullable timeout);
+// bun_core::Timespec. On Windows tv_nsec has 32 bits.
+struct TimeoutOfLoop {
+    int64_t sec;
+    int64_t nsec;
+};
+extern "C" bool Bun__JSThreads__tryWaitForLoop(void* _Nonnull loop, const TimeoutOfLoop* _Nullable timeout);
+
+static NEVER_INLINE bool tryWaitForLoopOfThread(void* _Nonnull loop, const timespec* _Nullable timeout)
+{
+    if (!timeout)
+        return Bun__JSThreads__tryWaitForLoop(loop, nullptr);
+    TimeoutOfLoop wide { timeout->tv_sec, timeout->tv_nsec };
+    return Bun__JSThreads__tryWaitForLoop(loop, &wide);
+}
 
 // Rust-side `AtomicI32` static (src/jsc/VirtualMachine.rs). Same layout as a plain
 // int32_t, but Rust writes it (env parsing) while this thread reads it, so read
@@ -30,7 +43,7 @@ extern "C" int Bun__JSC_onBeforeWait(JSC::VM* _Nonnull vm, int* _Nonnull release
     ASSERT(vm);
     // Any other thread can need a collection while this one sleeps.
     if (JSC::threadsEnabled()) [[unlikely]] {
-        if (Bun__JSThreads__tryWaitForLoop(loop, timeout))
+        if (tryWaitForLoopOfThread(loop, timeout))
             return true;
         *releasedHeapAccess = JSC::BlockingScope::enter() != nullptr;
         return false;

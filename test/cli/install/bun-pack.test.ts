@@ -4140,6 +4140,99 @@ describe.concurrent("files", () => {
     expect(exitCode).toBe(0);
   });
 
+  // Every list is what `npm pack` 11.19.0 packs, unless it says otherwise.
+  test.each([
+    ["main", { main: "index.js", files: ["dist"] }, {}, ["dist/a.js", "index.js"]],
+    ["main that is ignored", { main: "lib/index.js" }, { ".npmignore": "*" }, ["lib/index.js"]],
+    ["browser", { browser: "lib/web.js", files: ["dist"] }, {}, ["dist/a.js", "lib/web.js"]],
+    ["main that does not exist", { main: "missing.js", files: ["dist"] }, {}, ["dist/a.js"]],
+    ["main that is a directory", { main: "lib", files: ["dist"] }, {}, ["dist/a.js"]],
+    [
+      "names in lower case",
+      { files: ["dist"] },
+      { "readme.md": "", "license": "", "Licence.txt": "" },
+      ["Licence.txt", "dist/a.js", "license", "readme.md"],
+    ],
+    [
+      "names in lower case that are ignored",
+      {},
+      { ".npmignore": "*", "readme.md": "", "license.txt": "" },
+      ["license.txt", "readme.md"],
+    ],
+    ["COPYING", { files: ["dist"] }, { "COPYING": "", "copying.md": "" }, ["COPYING", "copying.md", "dist/a.js"]],
+    ["no files", { main: "index.js", files: [] }, { "README.md": "" }, ["README.md", "index.js"]],
+    [
+      "node_modules in a folder",
+      { files: ["dist"] },
+      { "dist/node_modules/x/index.js": "", "node_modules/y/index.js": "" },
+      ["dist/a.js", "dist/node_modules/x/index.js"],
+    ],
+    [
+      "an excluded name at any depth",
+      { files: ["**/*.js", "!*.test.js"] },
+      { "a.test.js": "", "lib/a.test.js": "", "lib/b/a.test.js": "", "lib/b/a.js": "" },
+      ["dist/a.js", "index.js", "lib/b/a.js", "lib/index.js", "lib/web.js"],
+    ],
+    [
+      "an excluded name at the root",
+      { files: ["**/*.js", "!/*.test.js"] },
+      { "a.test.js": "", "lib/a.test.js": "" },
+      ["dist/a.js", "index.js", "lib/a.test.js", "lib/index.js", "lib/web.js"],
+    ],
+    [
+      "a file that is listed by its path and excluded",
+      { files: ["dist", "!dist/b", "dist/b/c.js", "lib/a.test.js", "!*.test.js", "yarn.lock"] },
+      { "dist/b/c.js": "", "dist/b/d.js": "", "lib/a.test.js": "", "yarn.lock": "" },
+      ["dist/a.js", "dist/b/c.js", "lib/a.test.js"],
+    ],
+    [
+      "an excluded folder",
+      { files: ["**/*.js", "!lib"] },
+      { "lib/b/a.js": "", "dist/lib/a.js": "" },
+      ["dist/a.js", "index.js"],
+    ],
+    [
+      "excluded names in front of what is included",
+      { files: ["!*.js", "!lib", "lib/*.js"] },
+      {},
+      ["lib/index.js", "lib/web.js"],
+    ],
+    [
+      "backups of editors",
+      { files: ["dist"] },
+      { "readme.md~": "", "README.md~": "", "LICENSE.txt$": "" },
+      ["dist/a.js"],
+    ],
+    ["null", { files: null }, {}, ["dist/a.js", "index.js", "lib/index.js", "lib/web.js"]],
+    ["./", { files: ["./"] }, {}, ["dist/a.js", "index.js", "lib/index.js", "lib/web.js"]],
+    ["/", { files: ["/"] }, {}, ["dist/a.js", "index.js", "lib/index.js", "lib/web.js"]],
+    // npm packs main in these two
+    ["main that is never packed", { main: ".npmrc", files: ["dist"] }, { ".npmrc": "" }, ["dist/a.js"]],
+    [
+      "main in node_modules",
+      { main: "node_modules/x/index.js", files: ["dist"] },
+      { "node_modules/x/index.js": "" },
+      ["dist/a.js"],
+    ],
+  ])("like npm: %s", async (_, fields, files, expected) => {
+    using dir = tempDir("pack-files-like-npm", {
+      "package.json": JSON.stringify({ name: "like-npm", version: "1.0.0", ...fields }),
+      "dist/a.js": "",
+      "index.js": "",
+      "lib/index.js": "",
+      "lib/web.js": "",
+      ...files,
+    });
+
+    const { err, exitCode } = await runPack(dir);
+    expect(err).toBe("");
+    expect(tarballEntries(join(dir, "like-npm-1.0.0.tgz"))).toEqual([
+      "package/package.json",
+      ...expected.map(name => `package/${name}`),
+    ]);
+    expect(exitCode).toBe(0);
+  });
+
   test("an entry longer than the path buffer is still matched", async () => {
     // A brace group of 1000 names that do not exist, then "dist". ~100KB, longer
     // than the path buffer on every platform (98302 bytes on Windows).

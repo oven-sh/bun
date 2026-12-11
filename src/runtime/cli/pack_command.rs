@@ -331,6 +331,8 @@ fn iterate_included_project_tree(
     bins: &[BinInfo],
     includes: &[Pattern<'_>],
     excludes: &[Pattern<'_>],
+    // The index of the first one behind the last include
+    trailing_excludes: usize,
     root_dir: &Dir,
     root_path: &[u8],
     log_level: LogLevel,
@@ -390,19 +392,27 @@ fn iterate_included_project_tree(
 
             // There may be a "narrowing" exclusion that excludes a subset
             // of files within an included directory/pattern.
-            if included && !is_unconditionally_included && !excludes.is_empty() {
-                for exclude in excludes {
-                    if exclude.flags.contains(PatternFlags::DIRS_ONLY)
-                        && entry.kind != bun_sys::FileKind::Directory
-                    {
-                        continue;
-                    }
-
-                    let result = exclude.glob.r#match(entry_subpath.as_bytes());
-                    if result.is_negated() && !result.matches() {
-                        included = false;
-                    }
+            let is_excluded = |exclude| exclude_matches(exclude, &entry, &entry_subpath, false);
+            if included && !is_unconditionally_included && excludes.iter().any(is_excluded) {
+                included = false;
+            }
+            // With no include behind them, they apply at any depth, and to all of a directory.
+            let is_dropped = |exclude| exclude_matches(exclude, &entry, &entry_subpath, true);
+            if !is_unconditionally_included && excludes[trailing_excludes..].iter().any(is_dropped)
+            {
+                let is_named_below = |include: &Pattern<'_>| {
+                    (include
+                        .glob
+                        .pattern()
+                        .strip_prefix(entry_subpath.as_bytes()))
+                    .is_some_and(|rest| rest.starts_with(b"/"))
+                };
+                if entry.kind == bun_sys::FileKind::Directory
+                    && !includes.iter().any(is_named_below)
+                {
+                    continue;
                 }
+                included = false;
             }
 
             if entry.kind == bun_sys::FileKind::File {
@@ -440,6 +450,24 @@ fn iterate_included_project_tree(
     }
 
     Ok(())
+}
+
+/// For a negated pattern. At any depth, `!*.js` is for names, and `!/*.js` still for the root.
+fn exclude_matches(
+    exclude: &Pattern<'_>,
+    entry: &DirIterator::IteratorResult<'_>,
+    entry_subpath: &ZStr,
+    at_any_depth: bool,
+) -> bool {
+    if exclude.flags.contains(PatternFlags::DIRS_ONLY) && entry.kind != bun_sys::FileKind::Directory
+    {
+        return false;
+    }
+    let path = match at_any_depth && !exclude.flags.contains(PatternFlags::REL_PATH) {
+        true => entry.name.slice_u8(),
+        false => entry_subpath.as_bytes(),
+    };
+    !exclude.glob.r#match(path).matches()
 }
 
 fn print_ignored(
@@ -1065,7 +1093,7 @@ fn iterate_project_tree(
                 {
                     continue;
                 }
-            } else if files_excludes.is_some()
+            } else if package_subpath_len != 0
                 && dir_depth == root_depth
                 && entry.kind == bun_sys::FileKind::Directory
                 && entry_name == b"node_modules"
@@ -1316,7 +1344,7 @@ fn is_excluded<'a>(
 ) -> Exclusion<'a> {
     let entry_name = entry.name.slice_u8();
 
-    if dir_depth == 1 {
+    if dir_depth == 1 && entry.kind == bun_sys::FileKind::File {
         // first, check files that can never be ignored. project root
         // directory only
         if is_unconditionally_included_file(entry_name)
@@ -1425,6 +1453,49 @@ fn negation_reaches_below(pattern: &Pattern<'_>, dir_rel: &[u8]) -> bool {
     glob_segments.next().is_some()
 }
 
+/// Adds the file at `path`, as written in package.json, if there is one that can be packed.
+fn add_named_file(
+    pack_queue: &mut PackQueue,
+    root_path: &[u8],
+    path: &[u8],
+) -> Result<(), AllocError> {
+    let Some(path) = bin_subpath(path, BinType::File) else {
+        return Ok(());
+    };
+    let first_name = strings::split(path.as_bytes(), b"/").next();
+    // The bundled dependencies are packed separately.
+    let is_packable = first_name
+        .is_some_and(|it| it != b"node_modules" && is_unconditionally_excluded(it, 1).is_none());
+    if is_packable
+        && bin_kind_without_following_symlinks(root_path, path.as_bytes())
+            == bun_sys::FileKind::File
+    {
+        pack_queue.add(PackQueueItem { path })?;
+    }
+    Ok(())
+}
+
+/// Like in npm, `null` is the same as no `files`.
+pub(crate) fn files_field(package_json: &Expr) -> Option<Expr> {
+    (package_json.get(b"files")).filter(|files| !matches!(files.data, ExprData::ENull(_)))
+}
+
+/// `None` unless `files` is an array of strings.
+pub(crate) fn files_entries<'a>(files: &Expr, bump: &'a bun_alloc::Arena) -> Option<Vec<&'a [u8]>> {
+    if !matches!(files.data, ExprData::EArray(_) | ExprData::EArrayJSON(_)) {
+        return None;
+    }
+    let mut entries = Vec::new();
+    // `as_array` has nothing to iterate for an empty array.
+    let Some(mut array) = files.as_array() else {
+        return Some(entries);
+    };
+    while let Some(entry) = array.next() {
+        entries.push(entry.as_string(bump)?);
+    }
+    Some(entries)
+}
+
 /// Everything `bun pm pack` would put in the tarball besides package.json: bins, then either the `files` list or
 /// the whole tree minus ignores. Shared with `bun pm diff`, whose local side is "what would be published".
 /// `root_path` is the path `root_dir` was opened from.
@@ -1462,7 +1533,14 @@ pub(crate) fn published_files(
         }
     }
 
-    let Some(files) = json_root.get(b"files") else {
+    // Like npm, pack the entry points whatever `files` and the ignore files say.
+    for field in [b"main".as_slice(), b"browser"] {
+        if let Some(value) = json_root.get(field).and_then(|it| it.as_string(bump)) {
+            add_named_file(&mut pack_queue, root_path, value)?;
+        }
+    }
+
+    let Some(files) = files_field(json_root) else {
         iterate_project_tree(
             &mut pack_queue,
             &bins,
@@ -1474,23 +1552,26 @@ pub(crate) fn published_files(
         return Ok((pack_queue, bins));
     };
 
-    #[cold]
-    fn fail_files() -> ! {
+    let Some(files) = files_entries(&files, bump) else {
         Output::err_generic("expected `files` to be an array of string values", ());
         Global::crash();
-    }
-    let Some(mut files_array) = files.as_array() else {
-        fail_files();
     };
     let mut includes: Vec<Pattern<'_>> = Vec::new();
     let mut excludes: Vec<Pattern<'_>> = Vec::new();
-    while let Some(files_entry) = files_array.next() {
-        let Some(file_entry_str) = files_entry.as_string(bump) else {
-            fail_files();
+    let mut trailing_excludes = 0;
+    for entry in files {
+        let path = match entry {
+            b"/" | b"./" => ZBox::from_bytes(b"*"),
+            entry => path_in_package(entry),
         };
-        match Pattern::from_utf8(&path_in_package(file_entry_str)) {
+        match Pattern::from_utf8(&path) {
             Some(parsed) if parsed.flags.contains(PatternFlags::NEGATED) => excludes.push(parsed),
-            Some(parsed) => includes.push(parsed),
+            Some(parsed) => {
+                // Like in npm, nothing excludes a file that is listed by its path.
+                add_named_file(&mut pack_queue, root_path, entry)?;
+                includes.push(parsed);
+                trailing_excludes = excludes.len();
+            }
             None => {}
         }
     }
@@ -1500,6 +1581,7 @@ pub(crate) fn published_files(
         &bins,
         &includes,
         &excludes,
+        trailing_excludes,
         root_dir,
         root_path,
         log_level,
@@ -2907,9 +2989,17 @@ fn print_archived_files_and_packages(
 fn is_unconditionally_included_file(filename: &[u8]) -> bool {
     filename.len() > 5
         && (strings_eql(filename, b"package.json")
-            || is_special_file_or_variant(filename, b"LICENSE")
-            || is_special_file_or_variant(filename, b"LICENCE") // THIS IS SPELLED DIFFERENTLY
-            || is_special_file_or_variant(filename, b"README"))
+            || [b"LICENSE".as_slice(), b"LICENCE", b"README", b"COPYING"]
+                .into_iter()
+                .any(|name| {
+                    is_name_or_variant(
+                        filename,
+                        name,
+                        strings::eql_case_insensitive_ascii_check_length,
+                    )
+                })
+                // Backups that editors make
+                && !matches!(filename.last(), Some(b'~' | b'$')))
 }
 
 // TODO: should this be case insensitive on all platforms?
@@ -2922,14 +3012,22 @@ fn strings_eql(a: &[u8], b: &'static [u8]) -> bool {
     }
 }
 
-/// `name` itself, or `name` with an extension.
 #[inline]
 fn is_special_file_or_variant(filename: &[u8], name: &'static [u8]) -> bool {
+    is_name_or_variant(filename, name, strings_eql)
+}
+
+/// `name` itself, or `name` with an extension.
+#[inline]
+fn is_name_or_variant(
+    filename: &[u8],
+    name: &'static [u8],
+    eql: fn(&[u8], &'static [u8]) -> bool,
+) -> bool {
     let Some((stem, extension)) = filename.split_at_checked(name.len()) else {
         return false;
     };
-    strings_eql(stem, name)
-        && (extension.is_empty() || (extension.len() > 1 && extension[0] == b'.'))
+    eql(stem, name) && (extension.is_empty() || (extension.len() > 1 && extension[0] == b'.'))
 }
 
 pub(crate) mod bindings {

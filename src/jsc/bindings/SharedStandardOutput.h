@@ -34,6 +34,8 @@ enum class StandardOutputKind : uint8_t {
 
 // Answers as write() of a FileSink does: a number, or a promise, which settles on this thread.
 JSC::JSValue writeToSharedStandardOutput(JSC::JSGlobalObject*, int fd, StandardOutputKind, std::span<const char>);
+// Waits until it is written, as console.error() does. JavaScript must not own the bytes: other threads collect and detach meanwhile.
+void writeAllToSharedStandardError(std::span<const char>);
 
 // BunProcess.cpp
 int writeToStandardDescriptor(int descriptor, std::span<const char>);

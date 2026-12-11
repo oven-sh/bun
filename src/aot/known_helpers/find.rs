@@ -696,6 +696,25 @@ impl<'a, 's> Finder<'a, 's> {
         (start..end).contains(&hir[expression].pos)
     }
 
+    /// The first operand of a chain that nests to the left, and the others in order.
+    fn split_chain(
+        &self,
+        mut first: ExprId,
+        is_link: impl Fn(BinOp, ExprId, ExprId) -> bool,
+    ) -> (ExprId, SmallVec<[ExprId; 4]>) {
+        let hir = self.file.hir;
+        let mut others = SmallVec::new();
+        while !self.file.decisions.is_dead_expr(first)
+            && let ExprKind::Binary { op, left, right } = hir[hir.skip_type_assertions(first)].kind
+            && is_link(op, left, right)
+        {
+            others.push(right);
+            first = left;
+        }
+        others.reverse();
+        (first, others)
+    }
+
     fn collect_alternatives(
         &self,
         expression: ExprId,
@@ -711,6 +730,10 @@ impl<'a, 's> Finder<'a, 's> {
             return true;
         }
         let expression = hir.skip_type_assertions(expression);
+        let gives_undefined = |left, right| {
+            self.is_undefined_this(hir.skip_type_assertions(left))
+                || self.reads_untouched_exports(left, right)
+        };
         let held = match hir[expression].kind {
             ExprKind::Fn(function) => Alternative::Function(HeldFunction {
                 definition: function,
@@ -720,9 +743,7 @@ impl<'a, 's> Finder<'a, 's> {
                 op: BinOp::And,
                 left,
                 right,
-            } if self.is_undefined_this(hir.skip_type_assertions(left))
-                || self.reads_untouched_exports(left, right) =>
-            {
+            } if gives_undefined(left, right) => {
                 if !drops_undefined {
                     alternatives.push(Alternative::Undefined);
                 }
@@ -733,8 +754,16 @@ impl<'a, 's> Finder<'a, 's> {
                 left,
                 right,
             } => {
+                let (first, between) = self.split_chain(left, |op, left, right| {
+                    op == BinOp::And && !gives_undefined(left, right)
+                });
                 let mut of_left = SmallVec::<[Alternative; 4]>::new();
-                let reaches_right = self.collect_alternatives(left, drops_undefined, &mut of_left);
+                let reaches_right = self.collect_alternatives(first, drops_undefined, &mut of_left);
+                if reaches_right {
+                    for operand in between {
+                        self.collect_alternatives(operand, drops_undefined, &mut of_left);
+                    }
+                }
                 let may_be_falsy = |held: &Alternative| !matches!(held, Alternative::Function(_));
                 alternatives.extend(of_left.into_iter().filter(may_be_falsy));
                 if reaches_right {
@@ -747,7 +776,12 @@ impl<'a, 's> Finder<'a, 's> {
                 left,
                 right,
             } => {
-                let left = self.collect_alternatives(left, true, alternatives);
+                let (first, between) =
+                    self.split_chain(left, |op, _, _| matches!(op, BinOp::Or | BinOp::Nullish));
+                let mut left = self.collect_alternatives(first, true, alternatives);
+                for operand in between {
+                    left |= self.collect_alternatives(operand, true, alternatives);
+                }
                 return self.collect_alternatives(right, drops_undefined, alternatives) || left;
             }
             ExprKind::Binary {

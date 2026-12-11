@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/node/http2.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 21e4675d47c09070ace2220458b427de6f67c42ad5b502580dd19b2dae137cb0.
+// Written against that file with the SHA-256 adb6c4e924ec5d67bd59919ec0492fc55aee2d406e0f89f38faa9869496049cb.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // Hardcoded module "node:http2"
@@ -4743,6 +4743,8 @@ class ServerHttp2Session extends Http2Session {
       throw err;
     }
     socket[kBoundSession] = this;
+    // https://github.com/nodejs/node/blob/v26.3.0/lib/internal/http2/core.js#L1329-L1331
+    if (typeof socket.setNoDelay === "function") socket.setNoDelay();
     this[kServer] = server;
     if (options?.strictFieldWhitespaceValidation === false) {
       this.#strictFieldWhitespaceValidation = false;
@@ -5993,6 +5995,8 @@ class ClientHttp2Session extends Http2Session {
       );
       this[bunHTTP2Socket] = socket;
     }
+    // https://github.com/nodejs/node/blob/v26.3.0/lib/internal/http2/core.js#L1329-L1331
+    if (typeof socket.setNoDelay === "function") socket.setNoDelay();
     this.#encrypted = socket instanceof TLSSocket;
     const nativeSocket = socket._handle;
     this[kDeferWriteCallback] = deferWriteCallbackForSocket(nativeSocket);

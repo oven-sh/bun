@@ -24,7 +24,7 @@ use crate::generated_bindgen::listener::{TLSListener, js_Listener as js};
 use crate::socket::SSLConfig;
 use crate::socket::uws_jsc::{ListenApi, ListenTarget, throw_listen_error};
 use crate::socket::{
-    Handlers, NewSocket, SocketConfig, SocketFlags, SocketMode, TCPSocket, TLSSocket,
+    Handlers, NewSocket, NoDelay, SocketConfig, SocketFlags, SocketMode, TCPSocket, TLSSocket,
 };
 
 #[cfg(windows)]
@@ -702,7 +702,13 @@ impl Listener {
     }
 
     pub(crate) fn connect(cx: &mut JsScope<'_>, options: JsLocal<'_>) -> JsResult<JSValue> {
-        Self::connect_inner(&cx.js_thread(), None, None, options.to_js())
+        Self::connect_inner(
+            &cx.js_thread(),
+            None,
+            None,
+            options.to_js(),
+            NoDelay::OnOpen,
+        )
     }
 
     /// `Bun.connect`, and node:net's dial (which hands in the socket it already made).
@@ -711,6 +717,7 @@ impl Listener {
         prev_maybe_tcp: Option<&RefPtr<TCPSocket>>,
         prev_maybe_tls: Option<&RefPtr<TLSSocket>>,
         opts: JSValue,
+        no_delay: NoDelay,
     ) -> JsResult<JSValue> {
         // What script of a disposed `Bun.ModuleGraph` opens is closed at once and reports nothing.
         // Dialing would report: a port that refuses (a listener the same script just made is one,
@@ -791,6 +798,7 @@ impl Listener {
                 allow_half_open,
                 pause_on_connect,
                 fd_is_write_only,
+                no_delay,
                 port,
                 promise_value,
             )
@@ -807,6 +815,7 @@ impl Listener {
                 allow_half_open,
                 pause_on_connect,
                 fd_is_write_only,
+                no_delay,
                 port,
                 promise_value,
             )
@@ -880,6 +889,7 @@ fn connect_finish<const IS_SSL: bool>(
     allow_half_open: bool,
     pause_on_connect: bool,
     fd_is_write_only: bool,
+    no_delay: NoDelay,
     port: Option<u16>,
     promise_value: JSValue,
 ) -> JsResult<JSValue> {
@@ -927,7 +937,7 @@ fn connect_finish<const IS_SSL: bool>(
     });
     // Held for the connect attempt regardless of `ref_pollref_on_connect`; `on_open` applies that.
     socket_ref.poll_ref.ref_(bun_io::js_vm_ctx());
-    let opened = match socket_ref.do_connect(cx, ssl_ctx) {
+    let opened = match socket_ref.do_connect(cx, ssl_ctx, no_delay) {
         Ok(opened) => opened,
         Err(errno) => {
             let is_unix = port.is_none();
@@ -999,8 +1009,8 @@ pub(crate) fn set_secure_context(listener: TLSListener<'_>, context: &SecureCont
 /// The address's key in `VirtualMachine::hot_map()`. `None` without `--hot`, for a `net.Server`, or if two listeners can hold the address at once.
 fn hot_reload_key(config: &SocketConfig) -> Option<Box<[u8]>> {
     VirtualMachine::get().hot_map()?;
-    let is_net_server = !config.default_timeout;
-    if is_net_server || config.reuse_port || config.fd.is_some() || config.port == Some(0) {
+    if config.is_net_server() || config.reuse_port || config.fd.is_some() || config.port == Some(0)
+    {
         return None;
     }
     let mut key = b"[listen]-".to_vec();

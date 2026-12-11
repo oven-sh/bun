@@ -166,6 +166,10 @@ enum {
      * for connects, and ignored for TLS sockets: the handshake needs the reads, the owner pauses
      * those sockets itself. */
     LIBUS_SOCKET_OPEN_PAUSED = 256,
+    /* The socket, or every socket a listener created with this option accepts, keeps TCP_NODELAY as the
+     * kernel or the adopted descriptor has it, until us_socket_nodelay. Every other socket gets TCP_NODELAY
+     * as it opens. For node:net, where a socket has Nagle's algorithm until setNoDelay(). */
+    LIBUS_SOCKET_LEAVE_NODELAY = 512,
 };
 
 /* Library types publicly available */

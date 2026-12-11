@@ -4620,6 +4620,8 @@ class ServerHttp2Session extends Http2Session {
       throw err;
     }
     socket[kBoundSession] = this;
+    // https://github.com/nodejs/node/blob/v26.3.0/lib/internal/http2/core.js#L1329-L1331
+    if (typeof socket.setNoDelay === "function") socket.setNoDelay();
     this[kServer] = server;
     if (options?.strictFieldWhitespaceValidation === false) {
       this.#strictFieldWhitespaceValidation = false;
@@ -5869,6 +5871,8 @@ class ClientHttp2Session extends Http2Session {
       );
       this[bunHTTP2Socket] = socket;
     }
+    // https://github.com/nodejs/node/blob/v26.3.0/lib/internal/http2/core.js#L1329-L1331
+    if (typeof socket.setNoDelay === "function") socket.setNoDelay();
     this.#encrypted = socket instanceof TLSSocket;
     const nativeSocket = socket._handle;
     this[kDeferWriteCallback] = deferWriteCallbackForSocket(nativeSocket);

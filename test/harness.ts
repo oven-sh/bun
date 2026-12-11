@@ -2314,6 +2314,26 @@ export function libcPathForDlopen() {
   }
 }
 
+let getsockopt: ((fd: number, level: number, name: number, value: unknown, length: unknown) => number) | undefined;
+
+/**
+ * Whether TCP_NODELAY is on for `fd`, the `fd` of a TCP socket of Bun, as the kernel has it.
+ * On Windows that `fd` is the SOCKET, which Winsock's getsockopt takes.
+ */
+export function tcpNoDelay(fd: number): boolean {
+  const { dlopen, ptr } = require("bun:ffi");
+  getsockopt ??= dlopen(isWindows ? "ws2_32.dll" : libcPathForDlopen(), {
+    getsockopt: { args: [isWindows ? "u64" : "int", "int", "int", "ptr", "ptr"], returns: "int" },
+  }).symbols.getsockopt;
+  const value = new Int32Array(1);
+  const length = new Uint32Array([value.byteLength]);
+  if (getsockopt!(fd, 6 /* IPPROTO_TCP */, 1 /* TCP_NODELAY */, ptr(value), ptr(length)) !== 0) {
+    throw new Error(`getsockopt(${fd}, IPPROTO_TCP, TCP_NODELAY) failed`);
+  }
+  // macOS answers with the flag's bit among the connection's flags, which is not 1.
+  return value[0] !== 0;
+}
+
 export function cwdScope(cwd: string) {
   const original = process.cwd();
   process.chdir(cwd);

@@ -2467,6 +2467,11 @@ function keepAliveDelayOf(server) {
 }
 
 Socket.prototype.setKeepAlive = function setKeepAlive(enable = false, initialDelayMsecs = 0) {
+  // A TLSSocket over a net.Socket: https://github.com/nodejs/node/blob/v26.3.0/lib/internal/tls/wrap.js#L635-L654
+  if (this._parent) {
+    this._parent.setKeepAlive(enable, initialDelayMsecs);
+    return this;
+  }
   enable = Boolean(enable);
   // Bun's native _handle.setKeepAlive takes milliseconds; the ms→seconds
   // conversion for TCP_KEEPIDLE lives in the native binding. Clamp to 0 so
@@ -2490,6 +2495,11 @@ Socket.prototype.setKeepAlive = function setKeepAlive(enable = false, initialDel
 };
 
 Socket.prototype.setNoDelay = function setNoDelay(enable = true) {
+  // A TLSSocket over a net.Socket: https://github.com/nodejs/node/blob/v26.3.0/lib/internal/tls/wrap.js#L635-L654
+  if (this._parent) {
+    this._parent.setNoDelay(enable);
+    return this;
+  }
   // Backwards compatibility: assume true when `enable` is omitted
   enable = Boolean(enable === undefined ? true : enable);
 

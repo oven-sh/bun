@@ -33,6 +33,7 @@ pub const LIBUS_LISTEN_REUSE_ADDR: core::ffi::c_int = 16;
 pub const LIBUS_LISTEN_DISALLOW_REUSE_PORT_FAILURE: core::ffi::c_int = 32;
 pub const LIBUS_UDP_LINUX_RECVERR: core::ffi::c_int = 128;
 pub const LIBUS_SOCKET_OPEN_PAUSED: core::ffi::c_int = 256;
+pub const LIBUS_SOCKET_LEAVE_NODELAY: core::ffi::c_int = 512;
 
 /// BoringSSL `SSL_CTX` (alias so callers don't need a direct boringssl dep).
 pub type SslCtx = bun_boringssl_sys::SSL_CTX;

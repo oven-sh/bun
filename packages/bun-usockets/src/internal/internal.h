@@ -482,6 +482,9 @@ struct us_socket_t {
   unsigned char owner_holds_tail : 1;
   /* A lingering close shut the write side down behind its close_notify, not the owner. */
   unsigned char ssl_close_sent_fin : 1;
+  /* TCP_NODELAY is on, or it is due once the connect completes. us_socket_nodelay keeps it in step with the kernel.
+   * On a listen socket: what an accepted socket starts with. Clear from birth under LIBUS_SOCKET_LEAVE_NODELAY. */
+  unsigned char nodelay : 1;
   union {
     /* Consecutive send() failures with an errno that is neither
      * would-block/transient nor a known peer-gone error (see
@@ -512,10 +515,11 @@ struct us_socket_t {
 
 #if defined(LIBUS_USE_EPOLL) || defined(LIBUS_USE_KQUEUE)
 _Static_assert(sizeof(struct us_socket_flags) == 1, "us_socket_flags grew");
+_Static_assert(offsetof(struct us_socket_t, group) == sizeof(struct us_poll_t) + 16, "the fields before us_socket_t.group outgrew its padding");
 #endif
 
-/* The state every socket starts in. `s->p` belongs to us_poll_init. */
-void us_internal_socket_init(struct us_socket_t *s, struct us_socket_group_t *group, unsigned char kind, int allow_half_open);
+/* The state every socket starts in, under the LIBUS_SOCKET_* bits of `options`. `s->p` belongs to us_poll_init. */
+void us_internal_socket_init(struct us_socket_t *s, struct us_socket_group_t *group, unsigned char kind, int options);
 
 /* Call once a connect without a connect_state succeeds, fails or is closed. `failed` evicts the cache entry. */
 static inline void us_internal_socket_release_addrinfo(struct us_socket_t *s, int failed) {

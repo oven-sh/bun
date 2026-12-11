@@ -176,6 +176,8 @@ export class RawSocket {
     const closed = Promise.withResolvers<void>();
     this.ended = ended.promise;
     this.closed = closed.promise;
+    // Each write is a segment of its own: Nagle's algorithm would hold one back until the peer acknowledges the one before.
+    socket.setNoDelay?.(true);
     socket.on("error", (error: NodeJS.ErrnoException) => this.socketEvents.push("error " + error.code));
     socket.on("end", () => {
       this.socketEvents.push("end");

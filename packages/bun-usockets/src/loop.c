@@ -804,11 +804,14 @@ void us_internal_dispatch_ready_poll(struct us_poll_t *p, int error, int eof, in
 
                         struct us_socket_t *s = (struct us_socket_t *) accepted_p;
 
-                        us_internal_socket_init(s, accept_group, listen_socket->accept_kind, listen_socket->s.flags.allow_half_open);
+                        us_internal_socket_init(s, accept_group, listen_socket->accept_kind, 0);
+                        s->flags.allow_half_open = listen_socket->s.flags.allow_half_open;
                         s->flags.is_paused = listen_socket->accept_paused;
+                        s->nodelay = listen_socket->s.nodelay;
 
-                        /* We always use nodelay */
-                        bsd_socket_nodelay(client_fd, 1);
+                        if (s->nodelay) {
+                            bsd_socket_nodelay(client_fd, 1);
+                        }
 
                         us_internal_socket_group_link_socket(accept_group, s);
 

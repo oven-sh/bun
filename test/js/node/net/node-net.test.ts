@@ -1,4 +1,5 @@
 import { Socket as _BunSocket, TCPSocketListener } from "bun";
+import { dlopen } from "bun:ffi";
 import { heapStats } from "bun:jsc";
 import { describe, expect, it, jest } from "bun:test";
 import {
@@ -6,6 +7,7 @@ import {
   bunEnv,
   bunExe,
   bunRun,
+  compileFixture,
   expectMaxObjectTypeCount,
   gc,
   isASAN,
@@ -13,6 +15,8 @@ import {
   isLinux,
   isMusl,
   isWindows,
+  libcPathForDlopen,
+  tcpNoDelay,
   tempDir,
   tls as tlsCert,
   tmpdirSync,
@@ -23,7 +27,8 @@ import { randomUUID } from "node:crypto";
 import { subscribe, unsubscribe } from "node:diagnostics_channel";
 import { getEventListeners, once } from "node:events";
 import fs from "node:fs";
-import { request } from "node:http";
+import { createServer as createHTTPServer, request } from "node:http";
+import http2 from "node:http2";
 import {
   type AddressInfo,
   BlockList,
@@ -2941,6 +2946,382 @@ describe.concurrent("pauseOnConnect", () => {
       expect(errors.map(e => e.code).filter(code => code !== "ECONNRESET")).toEqual([]);
     } finally {
       server.close();
+    }
+  });
+});
+
+// https://github.com/oven-sh/bun/issues/50399
+describe.concurrent("TCP_NODELAY", () => {
+  const noDelay = (socket: Socket) => tcpNoDelay((socket as any)._handle.fd);
+
+  // The socket `dial` connects to `server`, and the socket `server` accepts for it.
+  async function pair(dial: (port: number) => Socket, server: Server = createServer(), isTLS = false) {
+    const accepted = Promise.withResolvers<Socket>();
+    server.once(isTLS ? "secureConnection" : "connection", accepted.resolve);
+    await once(server.listen(0, "127.0.0.1"), "listening");
+    const client = dial((server.address() as AddressInfo).port);
+    const [peer] = await Promise.all([accepted.promise, once(client, isTLS ? "secureConnect" : "connect")]);
+    return {
+      client,
+      accepted: peer,
+      [Symbol.dispose]() {
+        client.destroy();
+        peer.destroy();
+        server.close();
+      },
+    };
+  }
+
+  it("is off for a dialed and for an accepted socket, and follows setNoDelay()", async () => {
+    using sockets = await pair(port => connect(port, "127.0.0.1"));
+    const { client, accepted } = sockets;
+    const seen = [noDelay(client), noDelay(accepted)];
+    for (const enable of [false, true, false, undefined]) {
+      client.setNoDelay(enable);
+      seen.push(noDelay(client));
+    }
+    accepted.setNoDelay();
+    seen.push(noDelay(accepted));
+    expect(seen).toEqual([false, false, false, true, false, true, true]);
+  });
+
+  it.each([false, true])("follows `noDelay: %p` of connect() and of createServer()", async enable => {
+    using sockets = await pair(
+      port => connect({ port, host: "127.0.0.1", noDelay: enable }),
+      createServer({ noDelay: enable }),
+    );
+    expect([noDelay(sockets.client), noDelay(sockets.accepted)]).toEqual([enable, enable]);
+  });
+
+  it("follows server.noDelay as it is when the connection arrives", async () => {
+    const server = createServer();
+    using sockets = await pair(port => {
+      (server as any).noDelay = true;
+      return connect(port, "127.0.0.1");
+    }, server);
+    expect([noDelay(sockets.client), noDelay(sockets.accepted)]).toEqual([false, true]);
+  });
+
+  it.each([
+    { calls: [true], host: "127.0.0.1", during: false, expected: true },
+    { calls: [true, false], host: "127.0.0.1", during: false, expected: false },
+    { calls: [true], host: "127.0.0.1", during: true, expected: true },
+    { calls: [true, false], host: "127.0.0.1", during: true, expected: false },
+    // A name is dialed one address at a time, and the socket gets the descriptor of the address that answered.
+    { calls: [], host: "localhost", during: true, expected: false },
+    { calls: [true], host: "localhost", during: true, expected: true },
+  ])("setNoDelay($calls) for a dial to $host, during the dial: $during", async ({ calls, host, during, expected }) => {
+    using sockets = await pair(port => {
+      const client = new Socket();
+      if (during) client.connect(port, host);
+      for (const enable of calls) client.setNoDelay(enable);
+      return during ? client : client.connect(port, host);
+    });
+    expect(noDelay(sockets.client)).toBe(expected);
+  });
+
+  it.each([true, false])("a socket that connects again has what setNoDelay(%p) left", async enable => {
+    const server = createServer();
+    using sockets = await pair(port => connect({ port, host: "127.0.0.1", noDelay: !enable }), server);
+    const { client } = sockets;
+    client.setNoDelay(enable);
+    client.destroy();
+    await once(client, "close");
+    client.connect((server.address() as AddressInfo).port, "127.0.0.1");
+    await once(client, "connect");
+    expect(noDelay(client)).toBe(enable);
+  });
+
+  it("is off for a dialed and for an accepted TLS socket, and follows setNoDelay()", async () => {
+    using sockets = await pair(
+      port => tlsConnect({ port, host: "127.0.0.1", rejectUnauthorized: false }),
+      createTLSServer(tlsCert),
+      true,
+    );
+    const { client, accepted } = sockets;
+    const seen = [noDelay(client), noDelay(accepted)];
+    client.setNoDelay();
+    accepted.setNoDelay();
+    seen.push(noDelay(client), noDelay(accepted));
+    expect(seen).toEqual([false, false, true, true]);
+  });
+
+  // https://github.com/nodejs/node/blob/v26.3.0/lib/internal/tls/wrap.js#L635-L654
+  describe("setNoDelay() of a TLSSocket over a net.Socket sets TCP_NODELAY of that socket", () => {
+    it("tls.connect({ socket }), before the socket connects", async () => {
+      let raw!: Socket;
+      using sockets = await pair(
+        port => tlsConnect({ socket: (raw = connect(port, "127.0.0.1")), rejectUnauthorized: false }).setNoDelay(),
+        createTLSServer(tlsCert),
+        true,
+      );
+      expect([noDelay(raw), noDelay(sockets.accepted)]).toEqual([true, false]);
+    });
+
+    it("tls.connect({ socket }), after the handshake", async () => {
+      let raw!: Socket;
+      using sockets = await pair(
+        // Node applies the `noDelay` option to a socket that it dials, and this one was dialed before.
+        port => tlsConnect({ socket: (raw = connect(port, "127.0.0.1")), rejectUnauthorized: false, noDelay: true }),
+        createTLSServer(tlsCert),
+        true,
+      );
+      const seen = [noDelay(raw)];
+      for (const enable of [true, false]) {
+        sockets.client.setNoDelay(enable);
+        seen.push(noDelay(raw));
+      }
+      expect(seen).toEqual([false, true, false]);
+    });
+
+    it("TLS in TLS, and new TLSSocket(socket, { isServer: true })", async () => {
+      const inner = Promise.withResolvers<TLSSocket>();
+      using sockets = await pair(
+        port => connect(port, "127.0.0.1"),
+        createServer(raw => inner.resolve(new TLSSocket(raw, { isServer: true, ...tlsCert }))),
+      );
+      const client = tlsConnect({
+        socket: tlsConnect({ socket: sockets.client, rejectUnauthorized: false }),
+        rejectUnauthorized: false,
+      });
+      try {
+        client.setNoDelay();
+        new TLSSocket(await inner.promise, { isServer: true, ...tlsCert }).on("error", () => {}).setNoDelay();
+        expect([noDelay(sockets.client), noDelay(sockets.accepted)]).toEqual([true, true]);
+      } finally {
+        client.destroy();
+      }
+    });
+  });
+
+  it("is on for the sockets of Bun.connect() and Bun.listen(), and both sockets of upgradeTLS() agree on it", async () => {
+    const accepted = Promise.withResolvers<_BunSocket>();
+    using listener = Bun.listen({ hostname: "127.0.0.1", port: 0, socket: { open: accepted.resolve, data() {} } });
+    const client = await Bun.connect({ hostname: "127.0.0.1", port: listener.port, socket: { data() {} } });
+    const peer = await accepted.promise;
+    const seen = [tcpNoDelay(client.fd), tcpNoDelay(peer.fd)];
+    const [raw, secure] = client.upgradeTLS({ tls: { rejectUnauthorized: false }, socket: { data() {}, error() {} } });
+    try {
+      for (const [socket, enable] of [
+        [secure, true],
+        [raw, false],
+        [secure, true],
+      ] as const) {
+        socket.setNoDelay(enable);
+        seen.push(tcpNoDelay(raw.fd));
+      }
+      expect(seen).toEqual([true, true, true, false, true]);
+    } finally {
+      raw.end();
+      peer.end();
+    }
+  });
+
+  it("is on for the sockets of node:http", async () => {
+    const seen = Promise.withResolvers<boolean[]>();
+    await using server = createHTTPServer((req, res) => {
+      res.end(String(noDelay(req.socket)));
+    });
+    await once(server.listen(0, "127.0.0.1"), "listening");
+    request({ port: (server.address() as AddressInfo).port, host: "127.0.0.1" }, async res => {
+      const client = noDelay(res.socket);
+      seen.resolve([client, (await res.toArray()).join("") === "true"]);
+    })
+      .on("error", seen.reject)
+      .end();
+    expect(await seen.promise).toEqual([true, true]);
+  });
+
+  // https://github.com/nodejs/node/blob/v26.3.0/lib/internal/http2/core.js#L1329-L1331
+  it.each(["http2.connect()", "createConnection"])("a node:http2 session turns it on: %s", async how => {
+    const accepted = Promise.withResolvers<Socket>();
+    const server = http2.createServer().on("connection", accepted.resolve);
+    await once(server.listen(0, "127.0.0.1"), "listening");
+    const { port } = server.address() as AddressInfo;
+    const createConnection = how === "createConnection" ? () => connect(port, "127.0.0.1") : undefined;
+    const session = http2.connect(`http://127.0.0.1:${port}`, { createConnection });
+    try {
+      const [[, client], peer] = await Promise.all([once(session, "connect"), accepted.promise]);
+      expect([noDelay(client), noDelay(peer)]).toEqual([true, true]);
+    } finally {
+      session.destroy();
+      server.close();
+    }
+  });
+
+  // A flag that is as the kernel made it costs no call. The shim stands in front of libc's setsockopt and counts.
+  it.skipIf(!isLinux || !Bun.which("cc"))("costs one setsockopt where it is on and none where it is off", async () => {
+    using dir = tempDir("net-nodelay-count", {
+      "shim.c": /* c */ `
+        #define _GNU_SOURCE
+        #include <netinet/in.h>
+        #include <netinet/tcp.h>
+        #include <sys/socket.h>
+        #include <sys/syscall.h>
+        #include <unistd.h>
+
+        static int calls;
+        int tcp_nodelay_calls(void) { return calls; }
+        int setsockopt(int fd, int level, int name, const void *value, socklen_t length) {
+          if (level == IPPROTO_TCP && name == TCP_NODELAY) calls++;
+          return syscall(SYS_setsockopt, fd, level, name, value, length);
+        }
+      `,
+      "count.js": /* js */ `
+        const { once } = require("node:events");
+        const net = require("node:net");
+        const calls = require("bun:ffi").dlopen(process.env.LD_PRELOAD, { tcp_nodelay_calls: { returns: "int" } })
+          .symbols.tcp_nodelay_calls;
+        const host = "127.0.0.1";
+        const listening = async server => (await once(server.listen(0, host), "listening"), server.address().port);
+        async function netPair(options) {
+          const accepted = Promise.withResolvers();
+          const server = net.createServer(options, accepted.resolve);
+          const client = net.connect({ port: await listening(server), host, ...options });
+          await Promise.all([once(client, "connect"), accepted.promise]);
+          client.destroy();
+          (await accepted.promise).destroy();
+          server.close();
+        }
+        const pairs = {
+          "net": () => netPair({}),
+          "net, noDelay: true": () => netPair({ noDelay: true }),
+          "http": async () => {
+            const http = require("node:http");
+            const server = http.createServer((req, res) => res.end());
+            const [res] = await once(http.get({ port: await listening(server), host, agent: false }), "response");
+            res.resume();
+            await once(res, "end");
+            server.close();
+          },
+          "http2": async () => {
+            const http2 = require("node:http2");
+            const server = http2.createServer();
+            const session = http2.connect("http://127.0.0.1:" + (await listening(server)));
+            await Promise.all([once(session, "connect"), once(server, "session")]);
+            session.destroy();
+            server.close();
+          },
+          "Bun.listen and Bun.connect": async () => {
+            const opened = Promise.withResolvers();
+            const listener = Bun.listen({ hostname: host, port: 0, socket: { open: opened.resolve, data() {} } });
+            const client = await Bun.connect({ hostname: host, port: listener.port, socket: { data() {} } });
+            (await opened.promise).end();
+            client.end();
+            listener.stop();
+          },
+        };
+        (async () => {
+          const counts = {};
+          for (const name in pairs) {
+            const before = calls();
+            await pairs[name]();
+            counts[name] = calls() - before;
+          }
+          console.log(JSON.stringify(counts));
+        })();
+      `,
+    });
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), "count.js"],
+      env: { ...bunEnv, LD_PRELOAD: compileFixture(join(String(dir), "shim.c")) },
+      cwd: String(dir),
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    // Both ends of each connection are in the count.
+    expect({ stdout: stdout && JSON.parse(stdout), stderr, exitCode }).toEqual({
+      stdout: { "net": 0, "net, noDelay: true": 2, "http": 2, "http2": 2, "Bun.listen and Bun.connect": 2 },
+      stderr: "",
+      exitCode: 0,
+    });
+  });
+
+  // A worker adopts the descriptor of each connection that the primary accepted for it or sent to it.
+  it.skipIf(isWindows)("is as the server of a cluster worker asks, and as a socket sent over IPC had it", async () => {
+    using dir = tempDir("net-nodelay-cluster", {
+      "cluster.js": /* js */ `
+        const cluster = require("node:cluster");
+        const net = require("node:net");
+        const host = "127.0.0.1";
+        if (cluster.isPrimary) {
+          cluster.schedulingPolicy = cluster.SCHED_RR;
+          const worker = cluster.fork();
+          const out = {};
+          worker.on("message", message => {
+            Object.assign(out, message.seen);
+            if (out.sent) {
+              console.log(JSON.stringify(out));
+              process.exit(0);
+            }
+            if (!message.ports) return;
+            for (const port of message.ports) net.connect(port, host).on("error", () => {});
+            let accepted = 0;
+            const server = net.createServer(socket => {
+              if (accepted++) socket.setNoDelay();
+              worker.send("socket", socket);
+            });
+            server.listen(0, host, () => {
+              net.connect(server.address().port, host).on("error", () => {});
+              net.connect(server.address().port, host).on("error", () => {});
+            });
+          });
+        } else {
+          const { dlopen, ptr } = require("bun:ffi");
+          const { getsockopt } = dlopen(process.env.LIBC, {
+            getsockopt: { args: ["int", "int", "int", "ptr", "ptr"], returns: "int" },
+          }).symbols;
+          const noDelay = socket => {
+            const value = new Int32Array(1);
+            if (getsockopt(socket._handle.fd, 6, 1, ptr(value), ptr(new Uint32Array([4]))) !== 0) throw new Error("getsockopt");
+            return value[0] !== 0;
+          };
+          const report = (name, seen) => seen.length === 2 && process.send({ seen: { [name]: seen } });
+          const accepted = [];
+          const servers = [net.createServer(), net.createServer({ noDelay: true })];
+          let listening = 0;
+          servers.forEach((server, i) => {
+            server.on("connection", socket => {
+              accepted[i] = noDelay(socket);
+              report("accepted", accepted.filter(seen => seen !== undefined));
+            });
+            server.listen(0, host, () => {
+              if (++listening === 2) process.send({ ports: servers.map(server => server.address().port) });
+            });
+          });
+          const sent = [];
+          process.on("message", (message, socket) => {
+            sent.push(noDelay(socket));
+            report("sent", sent);
+          });
+        }
+      `,
+    });
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), "cluster.js"],
+      env: { ...bunEnv, LIBC: libcPathForDlopen() },
+      cwd: String(dir),
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    expect({ stdout: stdout && JSON.parse(stdout), stderr, exitCode }).toEqual({
+      stdout: { accepted: [false, true], sent: [false, true] },
+      stderr: "",
+      exitCode: 0,
+    });
+  });
+
+  // Not on Windows: dup() is for a descriptor of libc.
+  it.skipIf(isWindows).each([false, true])("an adopted descriptor keeps its TCP_NODELAY (%p)", async enable => {
+    const { dup } = dlopen(libcPathForDlopen(), { dup: { args: ["int"], returns: "int" } }).symbols;
+    using sockets = await pair(port => connect({ port, host: "127.0.0.1", noDelay: enable }));
+    const adopted = new Socket({ fd: dup((sockets.client as any)._handle.fd) });
+    try {
+      expect(noDelay(adopted)).toBe(enable);
+    } finally {
+      adopted.destroy();
     }
   });
 });

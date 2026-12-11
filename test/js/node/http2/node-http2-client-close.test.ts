@@ -1470,21 +1470,25 @@ describe("a stream that errors after both halves have closed", () => {
   });
 
   for (const late of ["write", "end"] as const) {
-    test(`client: end(), ${late}() with a chunk, then close()`, async () => {
+    // The stream never closes in Node.js v24.
+    test(`client: end(), ${late}() with a chunk, then close()`, { skip: !process.versions.bun }, async () => {
       const server = http2.createServer();
       const reset = Promise.withResolvers<number>();
       server.on("stream", stream => {
         stream.on("close", () => reset.resolve(stream.rstCode!));
         stream.respond();
+        stream.resume();
       });
       const client = http2.connect(`http://127.0.0.1:${await listen(server)}`);
       try {
-        const req = client.request({ ":method": "DELETE", ":path": "/" });
+        const req = client.request({ ":method": "POST", ":path": "/" });
         const events: string[] = [];
         const closed = Promise.withResolvers<void>();
         req.on("error", (error: any) => events.push(error.code));
         req.on("close", closed.resolve);
-        await EventEmitter.once(client, "connect");
+        await EventEmitter.once(req, "response");
+        req.write(Buffer.alloc(200_000));
+        req.end();
         req[late]("late");
         req.close();
         await closed.promise;

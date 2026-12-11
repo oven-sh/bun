@@ -707,6 +707,56 @@ function f() {}
 `,
     ],
     [
+      "a comment in an arrow function that's indented is as wide as that leaves",
+      `const a = ({ b }) => (c) => (d) => {
+  /** One two three four five six seven eight nine ten eleven twelve thirteen x. */
+  e();
+};
+`,
+      `const a =
+  ({ b }) =>
+  (c) =>
+  (d) => {
+    /**
+     * One two three four five six seven eight nine ten eleven twelve thirteen
+     * x.
+     */
+    e();
+  };
+`,
+    ],
+    [
+      "a comment that gets several lines goes below the `=`",
+      `const a = /** @type {Aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa | Bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb | Ccccccccc} */ (b);
+`,
+      `const a =
+  /**
+   * @type {Aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+   *   | Bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
+   *   | Ccccccccc}
+   */ (b);
+`,
+    ],
+    [
+      "code that's indented by four columns stays",
+      `/**
+ * @returns {string} First:
+ *
+ *     a();
+ *     b();
+ */
+function f() {}
+`,
+      `/**
+ * @returns {string} First:
+ *
+ *       a();
+ *       b();
+ */
+function f() {}
+`,
+    ],
+    [
       "a backtick in another language isn't the start of a template literal",
       `/**
  * @example

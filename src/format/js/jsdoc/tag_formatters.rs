@@ -122,10 +122,16 @@ pub(super) fn dedent_description(raw: &[u8], continuation: usize) -> Vec<u8> {
         .filter(|line| !strings::is_all_unicode_whitespace(line))
         .map(indentation)
         .min();
-    // If all the lines are indented by this much, they're a block of code. Otherwise they line up with the first.
-    let indent = match shared == Some(continuation + 4) {
-        true => continuation,
-        false => usize::MAX,
+    // Four more columns make a block of code, which is in another paragraph unless it was already formatted. Otherwise
+    // the lines line up with the first.
+    let is_next_paragraph = lines(rest)
+        .next()
+        .is_some_and(strings::is_all_unicode_whitespace);
+    let indent = match shared {
+        Some(shared) if shared == continuation + 4 || (shared >= 4 && is_next_paragraph) => {
+            shared - 4
+        }
+        _ => usize::MAX,
     };
     [first, b"\n", &dedent_lines(rest, indent)].concat()
 }

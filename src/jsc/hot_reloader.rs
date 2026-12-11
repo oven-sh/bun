@@ -1,5 +1,5 @@
 use core::sync::atomic::{AtomicU32, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use bun_bundler::Transpiler;
 #[cfg(not(windows))]
@@ -23,6 +23,22 @@ use bun_event_loop::task_tag;
 bun_core::declare_scope!(hot_reloader, visible);
 
 use bun_core::env::IS_KQUEUE;
+
+static WATCHER_OF_MACROS: OnceLock<Arc<Watcher>> = OnceLock::new();
+
+/// Makes an edit of a macro that the program's own modules call restart the program. Call it after
+/// `enable_hot_module_reloading`.
+pub fn watch_macros(vm: &VirtualMachine) {
+    if let Some(watcher) = vm.bun_watcher.get() {
+        let _ = WATCHER_OF_MACROS.set(Arc::clone(watcher));
+    }
+}
+
+pub fn watches_macros(watcher: &Arc<Watcher>) -> bool {
+    WATCHER_OF_MACROS
+        .get()
+        .is_some_and(|program| Arc::ptr_eq(program, watcher))
+}
 
 /// `bun run` and `bun test` with `--hot` or `--watch`.
 pub fn enable_hot_module_reloading(

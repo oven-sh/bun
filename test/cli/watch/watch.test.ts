@@ -23,8 +23,8 @@ function stdoutWaiter(proc: Subprocess<"ignore", "pipe", any>) {
   const decoder = new TextDecoder();
   let output = "";
   return {
-    waitFor: async (needle: string) => {
-      while (!output.includes(needle)) {
+    waitFor: async (needle: string | RegExp) => {
+      while (typeof needle === "string" ? !output.includes(needle) : !needle.test(output)) {
         const { value, done } = await reader.read();
         if (done) throw new Error(`stream closed, output so far: ${JSON.stringify(output)}`);
         output += decoder.decode(value, { stream: true });
@@ -81,6 +81,103 @@ afterEach(async () => {
     watchee = undefined!;
   }
 });
+
+for (const [edited, name, args] of [
+  ["macro.ts", "the entry point", ["--watch", "entry.ts"]],
+  ["imported.ts", "the entry point", ["--watch", "entry.ts"]],
+  ["required.cjs", "the entry point", ["--watch", "entry.ts"]],
+  ["macro.ts", "an import", ["--watch", "index.ts"]],
+  ["macro.ts", "a require()", ["--watch", "index.cjs"]],
+  ["macro.ts", "a module that Bun.build() has built", ["--watch", "build.ts"]],
+  ["macro.ts", "a test file", ["test", "--watch", "./entry.test.ts"]],
+] as const) {
+  it.concurrent(`restarts when ${edited} of a macro in ${name} changes`, async () => {
+    const entry = `
+      import { value } from "./macro.ts" with { type: "macro" };
+      console.log("value: " + value());
+      setInterval(() => {}, 1e6);`;
+    const files = {
+      "macro.ts": `import { imported } from "./imported.ts"; export const value = () => "macro-1 " + imported();`,
+      "imported.ts": `export const imported = () => "imported-1 " + import.meta.require("./required.cjs");`,
+      "required.cjs": `module.exports = "required-1";`,
+    };
+    using dir = tempDir("watch-macro", {
+      ...files,
+      "entry.ts": entry,
+      "entry.test.ts": entry,
+      "index.ts": `import "./entry.ts";`,
+      "index.cjs": `require("./entry.ts");`,
+      "build.ts": `await Bun.build({ entrypoints: ["./entry.ts"] }); await import("./entry.ts");`,
+    });
+    await using proc = spawn({
+      cwd: String(dir),
+      cmd: [bunExe(), ...args],
+      env: bunEnv,
+      stdout: "pipe",
+      stderr: "inherit",
+      stdin: "ignore",
+      killSignal: "SIGKILL",
+    });
+    const stdout = stdoutWaiter(proc);
+    await stdout.waitFor("value: macro-1 imported-1 required-1");
+    save(join(String(dir), edited), files[edited].replace("-1", "-2"));
+    await stdout.waitFor(edited.split(".")[0] + "-2");
+  });
+}
+
+for (const [name, whileItBuilds] of [
+  ["", ""],
+  [", while a module of the program calls another one", `await import("./page.ts");`],
+]) {
+  it.concurrent(`does not restart for a file of a macro that only Bun.build() calls${name}`, async () => {
+    const entry = (i: number) => `
+      import { existsSync, rmSync } from "node:fs";
+      rmSync("macro-waits", { force: true });
+      rmSync("macro-may-go-on", { force: true });
+      console.log("start-${i}");
+      const build = Bun.build({ entrypoints: ["./app.ts"] });
+      while (!existsSync("macro-waits")) await Bun.sleep(1);
+      ${whileItBuilds}
+      await Bun.write("macro-may-go-on", "");
+      await build;
+      console.log("built-${i}");
+      await Bun.write("imported.ts", "export const imported = " + Date.now());
+      // A restart would end this process first.
+      await Bun.sleep(1000);
+      console.log("idle-${i}");
+      setInterval(() => {}, 1e6);`;
+    using dir = tempDir("watch-macro-build", {
+      "entry.ts": entry(1),
+      "app.ts": `import { value } from "./macro.ts" with { type: "macro" }; console.log(value());`,
+      "macro.ts": `
+        import { existsSync, writeFileSync } from "node:fs";
+        export async function value() {
+          writeFileSync("macro-waits", "");
+          while (!existsSync("macro-may-go-on")) await Bun.sleep(1);
+          return (await import("./imported.ts")).imported;
+        }`,
+      "imported.ts": `export const imported = 1;`,
+      "page.ts": `import { other } from "./other.ts" with { type: "macro" }; console.log(other());`,
+      "other.ts": `export const other = () => "other";`,
+    });
+    await using proc = spawn({
+      cwd: String(dir),
+      cmd: [bunExe(), "--watch", "entry.ts"],
+      env: bunEnv,
+      stdout: "pipe",
+      stderr: "inherit",
+      stdin: "ignore",
+      killSignal: "SIGKILL",
+    });
+    const stdout = stdoutWaiter(proc);
+    const steps = () => stdout.output().match(/(start|built|idle)-\d/g);
+    await stdout.waitFor(/idle-1|start-1[^]*start-1/);
+    expect(steps()).toEqual(["start-1", "built-1", "idle-1"]);
+    save(join(String(dir), "entry.ts"), entry(2));
+    await stdout.waitFor(/idle-2|start-2[^]*start-2/);
+    expect(steps()).toEqual(["start-1", "built-1", "idle-1", "start-2", "built-2", "idle-2"]);
+  });
+}
 
 it.skipIf(isWindows)(
   "process.exit() in a watch kill-signal handler never returns to JS",

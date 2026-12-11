@@ -3087,6 +3087,10 @@ impl TestCommand {
                     let trigger_file = (ctx.test_options.changed.as_ref())
                         .and_then(|_| ChangedFilesFilter::init_watch_trigger());
                     jsc::hot_reloader::enable_hot_module_reloading(vm, None, trigger_file);
+                    // `--changed` would restart and find no test that the macro affects.
+                    if ctx.test_options.changed.is_none() {
+                        jsc::hot_reloader::watch_macros(vm);
+                    }
                     run_compiled::watch_files_of_check(vm);
                 }
                 _ => {}

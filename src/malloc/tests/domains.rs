@@ -815,3 +815,23 @@ fn alignment_does_not_multiply_the_size_in_a_typed_heap() {
         }
     }
 }
+
+#[test]
+fn a_growing_block_leaves_room_for_small_ones() {
+    alone("a_growing_block_leaves_room_for_small_ones", || {
+        let left = in_child(|| {
+            limit_address_space(mapped_bytes() + GIB);
+            let heap = mi_heap_new_in_domain(1).unwrap();
+            let mut size = 600 * MIB;
+            let mut block = mi_heap_malloc(heap, size);
+            while !block.is_null() {
+                size += 64 * KIB;
+                // SAFETY: the block is live, and its old address is not used again.
+                block = unsafe { mi_realloc(block, size) };
+            }
+            assert!(size > 700 * MIB);
+            (0..10_000).all(|_| !mi_heap_malloc(heap, 100).is_null())
+        });
+        assert_eq!(left, 0);
+    });
+}

@@ -718,13 +718,13 @@ impl Arena {
 
     /// For slices of a sparse arena that the caller took, and the rest of their granules.
     #[cold]
-    fn map(&self, index: usize, count: usize) -> Result<(), Refusal> {
+    fn map(&self, index: usize, count: usize, page_slices: usize) -> Result<(), Refusal> {
         // Its first call opens a file. From the thread that purges, that could take a descriptor the program just closed.
         os::max_stretches();
         let _guard = MAP_LOCK.lock();
         let end = (index + count).next_multiple_of(GRANULE).min(self.slices);
         let mut at = index / GRANULE * GRANULE;
-        let purpose = match count {
+        let purpose = match page_slices {
             1 if index % 64 < GRANULE && self.binding_of(index / 64).is_first_of_owner() => {
                 os::MapFor::FirstOfSize
             }
@@ -847,10 +847,21 @@ impl Arena {
     /// Makes slices that the caller took ready for use, or puts them back.
     #[inline]
     fn prepare(&self, index: usize, slices: usize) -> Result<Claim, Refusal> {
+        self.prepare_part(index, slices, slices)
+    }
+
+    /// `prepare`, for slices that make a page `page_slices` long.
+    #[inline]
+    fn prepare_part(
+        &self,
+        index: usize,
+        slices: usize,
+        page_slices: usize,
+    ) -> Result<Claim, Refusal> {
         let is_committed = parts(index, slices).all(|part| self.uncommitted(part) == 0);
         if !is_committed {
             let done = match self.sparse_in {
-                Some(_) => self.map(index, slices),
+                Some(_) => self.map(index, slices, page_slices),
                 None if self.commit(index, slices) => Ok(()),
                 None => Err(Refusal::NoMemory),
             };
@@ -1337,7 +1348,7 @@ pub(crate) fn extend(span: Span, more: usize) -> bool {
         !arena.binding_of(arena.index_of(span.start) / 64).is_bound()
             && arena.free_from(index, more) == more
             && arena.try_take(index, more)
-            && arena.prepare(index, more).is_ok()
+            && arena.prepare_part(index, more, span.slices + more).is_ok()
     })
 }
 

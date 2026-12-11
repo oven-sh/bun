@@ -839,6 +839,7 @@ impl VMHolder {
         // one a program sends itself along the way (SIGTSTP on Ctrl-Z, SIGWINCH, one that is being ignored, ...).
         if signal_ends_process && vm.is_main_thread() {
             crate::bytecode_order_recorder::write_at_exit(vm, standalone_module_graph());
+            bun_core::Output::flush();
         }
     }
 }

@@ -1294,6 +1294,36 @@ describe.concurrent("bun --watch <file> runs the file in a child process", () =>
     expect(exitCodes).toContain(exited);
   });
 
+  it.skipIf(!isWindows)("a file change after a handled Ctrl+C restarts the program in place", async () => {
+    // A CI agent starts tests with Ctrl+C ignored, which children inherit.
+    const { symbols } = dlopen("kernel32.dll", { SetConsoleCtrlHandler: { args: ["ptr", "i32"], returns: "i32" } });
+    expect(symbols.SetConsoleCtrlHandler(null, 0)).not.toBe(0);
+    using dir = tempDir("watch-change-after-control-c", {
+      "main.js": `
+        const fs = require("node:fs");
+        if (fs.existsSync("handled.txt")) process.exit(42);
+        const signature = { GenerateConsoleCtrlEvent: { args: ["u32", "u32"], returns: "i32" } };
+        const { symbols } = require("bun:ffi").dlopen("kernel32.dll", signature);
+        process.on("SIGINT", () => {
+          fs.writeFileSync("handled.txt", "");
+          // Nothing shows when the manager has seen Ctrl+C, so the change comes a while later, and until it is seen.
+          setInterval(() => fs.appendFileSync(__filename, ";"), 500);
+        });
+        setInterval(() => {}, 1e6);
+        symbols.GenerateConsoleCtrlEvent(0, 0);
+      `,
+    });
+    await using proc = spawn({
+      cmd: [bunExe(), "--watch", ...inPlace("main.js")],
+      cwd: String(dir),
+      env: bunEnv,
+      terminal: { data() {} },
+    });
+    const exited = await proc.exited;
+    proc.terminal?.close();
+    expect(exited).toBe(42);
+  });
+
   it.skipIf(!isLinux)("the program does not outlive a killed watcher", async () => {
     using dir = tempDir("watch-killed", { "main.js": `setInterval(() => {}, 1e6); console.log("ready");` });
     await using bun = watch(String(dir), ["--watch", "main.js"]);

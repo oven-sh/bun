@@ -1717,9 +1717,7 @@ pub fn become_watcher_manager() -> ! {
 
         // magic exit code to indicate that the child process should be re-spawned
         if exit_code == WATCHER_RELOAD_EXIT {
-            if !LEAVES_CTRL_C.swap(false, Ordering::Relaxed) {
-                bun_core::Global::exit(STATUS_CONTROL_C_EXIT);
-            }
+            LEAVES_CTRL_C.store(false, Ordering::Relaxed);
             continue;
         } else {
             bun_core::Global::exit(exit_code);

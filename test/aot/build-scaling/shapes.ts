@@ -8515,6 +8515,18 @@ export {};
   })),
 ];
 
+// These programs name nothing of threads, so with threads everything in them counts as shared.
+for (const start of [
+  "sums in a nest of the length of a view of two kinds",
+  "lists with names, each read once, that leave in object literals",
+  "functions that each store a name of their own on their parameter, beside",
+  "files that each link two constructor functions of their own through one row",
+  "operands of one && that are members",
+]) {
+  const shape = shapes.find(({ name }) => name.startsWith(start))!;
+  shapes.push({ ...shape, name: `${shape.name}, with threads`, flags: [...(shape.flags ?? []), "--aot-testing=Threads"] });
+}
+
 if (import.meta.main) {
   const [wanted, size, folder] = process.argv.slice(2);
   const shape = shapes.find(shape => shape.name.includes(wanted));

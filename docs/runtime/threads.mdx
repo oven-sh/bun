@@ -309,3 +309,8 @@ createServer(async (req, res) => {
 ```
 
 `process.stdin` belongs to the first thread that reads it. Only the main thread can use `node:cluster`, `node:inspector` and `postMessageToThread()`.
+
+## Limits
+
+- **Sandboxes on Linux.** An executable with threads calls `mremap()` when it starts. A seccomp filter that kills the process on that call ends the program. Allow `mremap`, or make it fail with an error and allow `memfd_create`, `ftruncate` and `fstat`.
+- **Nested `require()`.** With threads, each `require()` of an ES module uses more stack. A chain of modules that each `require()` the next can throw a `RangeError` after several hundred modules, where the same program without threads goes deeper.

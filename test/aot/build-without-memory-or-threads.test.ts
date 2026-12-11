@@ -11,7 +11,8 @@ import { describe, testOneByOne as test } from "./supported";
 // REFUSE=<call>:<n> makes the n-th such call fail, REFUSE=<call>:<n>+ that one and every later one. Mappings count on the threads that the process starts: those do the compiling.
 // Starting a thread is the call pthread_create/<start routine>/<stack size>, so threads that do the same work count together.
 // THREADS=<file> lists that call for each thread that starts, and again with the name that the thread gives itself.
-// STACK=<bytes>: a thread that is to start with a larger stack gets this much.
+// STACK=<bytes>: a thread that is to start with a larger stack can use this much of it. The rest is guard pages: no system starts a thread with less than it asked for, and a build with assertions checks that.
+// KNOWS_STACK=<call>: those threads do start with no more than STACK, so that StackCheck sees where it ends.
 const shim = /* c */ `
 #define _GNU_SOURCE
 #include <dlfcn.h>
@@ -94,6 +95,18 @@ static void *run_listed_thread(void *listed) {
   return result;
 }
 
+static void *run_on_less_stack(void *copy) {
+  struct thread thread = *(struct thread *) copy;
+  free(copy);
+  pthread_attr_t own;
+  void *lowest;
+  size_t size;
+  if (pthread_getattr_np(pthread_self(), &own) || pthread_attr_getstack(&own, &lowest, &size)) abort();
+  pthread_attr_destroy(&own);
+  if (mprotect(lowest, size - (size_t) atol(getenv("STACK")), PROT_NONE)) abort();
+  return thread.start(thread.argument);
+}
+
 int pthread_create(pthread_t *handle, const pthread_attr_t *attributes, void *(*start)(void *), void *argument) {
   int (*create)(pthread_t *, const pthread_attr_t *, void *(*)(void *), void *) = dlsym(RTLD_NEXT, "pthread_create");
   struct thread thread = { start, argument };
@@ -103,13 +116,14 @@ int pthread_create(pthread_t *handle, const pthread_attr_t *attributes, void *(*
   if (attributes) pthread_attr_getstacksize(attributes, &stack_size);
   snprintf(thread.call, sizeof thread.call, "pthread_create/%zx/%zu", (size_t) ((char *) start - (char *) code.dli_fbase), stack_size);
   if (is_refused(thread.call)) return EAGAIN;
-  pthread_attr_t smaller;
   const char *stack = getenv("STACK");
-  if (stack && attributes && stack_size > (size_t) atol(stack)) {
-    smaller = *attributes;
+  if (stack && getenv("KNOWS_STACK") && !strcmp(getenv("KNOWS_STACK"), thread.call)) {
+    pthread_attr_t smaller = *attributes;
     pthread_attr_setstacksize(&smaller, (size_t) atol(stack));
-    attributes = &smaller;
+    return create(handle, &smaller, start, argument);
   }
+  if (stack && stack_size > (size_t) atol(stack))
+    return create(handle, attributes, run_on_less_stack, memcpy(malloc(sizeof thread), &thread, sizeof thread));
   if (!getenv("THREADS")) return create(handle, attributes, start, argument);
   struct thread *listed = malloc(sizeof thread);
   *listed = thread;
@@ -329,6 +343,7 @@ describe.skipIf(!isGlibc || isASAN || !cc)("a build that the system refuses memo
     ["??", `a${" ?? a".repeat(operands)}`, "number"],
     ["a sum in a test", `(a${" + a".repeat(operands)}) == a ? 1 : "s"`, "string"],
     ["a function before ||", `(v => v)${" || a".repeat(operands)}`, "function"],
+    ["a function before &&", `(v => v)${Buffer.alloc(5 * operands, " && a")}`, "number"],
   ])("operator chains take no stack: %s", async (_, expression, type) => {
     await Bun.write(join(cwd, "chain.js"), `let a = Number("1");\nconst x = ${expression};\nconsole.log(typeof x);\n`);
     const executable = join(cwd, "chain");
@@ -340,6 +355,22 @@ describe.skipIf(!isGlibc || isASAN || !cc)("a build that the system refuses memo
     });
     expect((await run([executable], bunEnv)).stdout).toBe(`${type}\n`);
   });
+
+  // Which walk comes to the end first depends on the depth and on the build. With more threads, the engine would borrow these.
+  test("the walks of the front end stop before the end of a small stack", async () => {
+    const threads = await listThreadsOfBuild("program.ts", "--aot-threads=1");
+    const { call } = threads.find(({ name }) => name === "Bun Compile")!;
+    const ends: string[] = [];
+    for (const pairs of [500, 5_000, 7_000, 10_000, 50_000]) {
+      const nest = `${Buffer.alloc(2 * pairs, "(")}(v => v)${Buffer.alloc(12 * pairs, " || a) && a)")}`;
+      await Bun.write(join(cwd, "deep.js"), `let a = Number("1");\nconst x = ${nest};\nconsole.log(typeof x);\n`);
+      const env = { ...shimEnv, STACK: String(4 << 20), KNOWS_STACK: call };
+      const { errors, exitCode } = await run([...buildOf("deep.js"), join(cwd, "deep"), "--aot-threads=1"], env);
+      const end = exitCode === 0 ? (await run([join(cwd, "deep")], bunEnv)).stdout : errors.join();
+      ends.push(end.includes("is nested too deeply to be compiled") ? "refused" : end);
+    }
+    expect(distinct(ends)).toEqual(["number\n", "refused"]);
+  }, 120_000);
 
   // These threads and no others.
   async function expectEndsOfBuildsRefusedThread(program: string) {

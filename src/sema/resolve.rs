@@ -2071,6 +2071,9 @@ struct Look<'a> {
     js: bool,
     /// `extensionsJson`
     json: bool,
+    /// `resolutionState.extensions` has `extensionsTypeScript`, whichever kinds of file this part of the search asks
+    /// for. False for the name in a `/// <reference types>` and for a configuration file.
+    resolves_typescript: bool,
     /// `isConfigLookup`
     is_config_lookup: bool,
     /// `candidateEndingIsFromConfig`: the candidate's extension comes from `paths`, `typesVersions`
@@ -3233,6 +3236,7 @@ impl<'h> Resolver<'h> {
             declarations: true,
             js: is_module,
             json: is_module && self.options.resolve_json_module,
+            resolves_typescript: is_module,
             is_config_lookup: false,
             ending_from_config: false,
             outcome,
@@ -4093,10 +4097,12 @@ impl<'h> Resolver<'h> {
                 b".json" => (&[], b".d.json.ts", &[]),
                 // `./a.css` is declared by `a.d.css.ts`.
                 _ => {
-                    // A specifier with a content mapper's extension resolves to exactly that file.
+                    // A specifier with a content mapper's extension resolves to exactly that file. A type reference
+                    // doesn't: it only resolves to a declaration file.
                     let mut extra =
                         crate::content_mapper::extensions_of(&self.options.content_mappers);
-                    if extra.any(|e| e == original_extension)
+                    if look.resolves_typescript
+                        && extra.any(|e| e == original_extension)
                         && let Some(found) = self.try_file(
                             &[stem, original_extension].concat(),
                             original_extension,
@@ -4978,6 +4984,7 @@ pub fn resolve_config(
         declarations: false,
         js: false,
         json: true,
+        resolves_typescript: false,
         is_config_lookup: true,
         ..resolver.look(ResolutionMode::Require, true, &outcome)
     };

@@ -544,6 +544,7 @@ Bun accepts the [command-line options of Node.js](https://nodejs.org/api/cli.htm
 - `--max-old-space-size`, `--max-old-space-size-percentage` and `--max-heap-size` limit JavaScriptCore's heap. Without them, the heap has no limit.
 - Most other V8 options are accepted and have no effect. So are `--build-snapshot`, `--snapshot-blob`, `--experimental-sea-config`, `--secure-heap`, `--openssl-config`, `--icu-data-dir` and `--use-strict`.
 - Where Bun has an option of the same name, such as `--check`, `-c` or `-i`, `bun` keeps its own meaning.
+- `bun` ignores `--watch` and `--watch-path` in `NODE_OPTIONS`. So does the `node` that `--bun` or a Docker image of Bun puts on the `PATH`. Pass them on the command line.
 
 ## Permission model
 

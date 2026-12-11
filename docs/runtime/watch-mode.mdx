@@ -34,7 +34,7 @@ bun --watch --check index.tsx
 
 In `--watch` mode, Bun keeps track of all imported files and watches them for changes. When a file changes, Bun restarts the process with the same CLI arguments and environment variables as the initial run. If Bun crashes, `--watch` attempts to restart the process.
 
-With Node's `--watch-path=<path>` flag, with `--watch` in `NODE_OPTIONS`, or when Bun runs as `node`, Bun uses Node's watch mode instead. That mode runs your code in a child process and prints Node's status lines.
+With Node's `--watch-path=<path>` flag, with `watch` in Node's config file, or when Bun runs as `node`, Bun uses Node's watch mode instead. That mode runs your code in a child process and prints Node's status lines.
 
 <Note>
 

@@ -1,4 +1,4 @@
-//! `node --watch`, `--watch-path` and `NODE_OPTIONS=--watch`: this process runs no script. It starts the program, and starts it again when a file changes.
+//! `node --watch`, `--watch-path` and `watch` in Node's config file: this process runs no script. It starts the program, and starts it again when a file changes.
 //! https://github.com/nodejs/node/blob/v26.12.1/lib/internal/main/watch_mode.js
 
 use core::cell::RefCell;

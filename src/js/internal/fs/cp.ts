@@ -435,7 +435,8 @@ async function onLink(destStat: DestinationStats, src: string, dest: string, opt
   // Do not copy if src is a subdir of dest since unlinking
   // dest in this case would result in removing src contents
   // and therefore a broken symlink would be created.
-  if (srcIsDir && isSrcSubdir(resolvedDest, resolvedSrc)) {
+  // stat() throws for a broken link, which must not take the place of dest either.
+  if ((await stat(src)).isDirectory() && isSrcSubdir(resolvedDest, resolvedSrc)) {
     throw fsCpSymlinkToSubdirectoryError({
       message: `cannot overwrite ${resolvedDest} with ${resolvedSrc}`,
       path: dest,

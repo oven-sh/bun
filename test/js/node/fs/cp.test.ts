@@ -862,3 +862,15 @@ test("copies a file within a mounted virtual file system", async () => {
     "sync text\npromise text\ncallback text",
   );
 });
+
+test.skipIf(isWindows).each([
+  ["missing", "ENOENT"],
+  ["src", "ELOOP"],
+])("fs.promises.cp does not replace a link with a broken one (to %s)", async (target, code) => {
+  using dir = tempDir("cp-broken-link", { real: "" });
+  const [src, dest, real] = ["src", "dest", "real"].map(name => join(String(dir), name));
+  fs.symlinkSync(join(String(dir), target), src);
+  fs.symlinkSync(real, dest);
+  await expect(fs.promises.cp(src, dest, { force: true })).rejects.toMatchObject({ code });
+  expect(fs.readlinkSync(dest)).toBe(real);
+});

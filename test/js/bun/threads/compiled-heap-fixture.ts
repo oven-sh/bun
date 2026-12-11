@@ -156,6 +156,23 @@ function countDamaged(box: Box, value: number) {
 
 let variable0: Box, variable1: Box, variable2: Box, variable3: Box;
 
+// Nothing asks for a collection, so the threads conduct them and visit their own roots.
+function passTreesAround() {
+  const mailboxes = Array.from({ length: numberOfThreads }, () => ({ tree: makeTree(8) }));
+  return onThreads(index => {
+    // The first has more to mark than fits in a pause.
+    const height = index === 0 ? 16 : 4;
+    const held = makeTree(height);
+    let damaged = 0;
+    for (let round = 0; round < 1500; round++) {
+      const received = mailboxes[index].tree;
+      mailboxes[(index + 1) % numberOfThreads].tree = makeTree(8);
+      if (sizeOf(received) !== 511) damaged++;
+    }
+    return damaged + sizeOf(held) - (2 ** (height + 1) - 1);
+  });
+}
+
 function storeYoungCells() {
   const holders = Array.from({ length: numberOfThreads }, () => {
     let captured = new Box(0);
@@ -213,10 +230,10 @@ class Link {
   constructor(public next: Link | null) {}
 }
 
-// A cage of 64 MB holds about 530,000.
-const linksInMostOfCage = 320_000;
+const linksInMostOfCage = Number(process.argv[3]);
 
-// A chain's links lie together. A block with one live link is no room for another thread, and is 64 KB on Linux for ARM64.
+// The last argument of `new Link()` stays in a register or slot of the frame that catches the error, and keeps its chain alive.
+// So a chain's links lie together: a block with one live link is no room for another thread.
 const chainOf = (i: number) => (i >> 8) % 1000;
 
 function fillAndLetGo(count: number) {
@@ -308,6 +325,8 @@ function run() {
       return storeYoungCells();
     case "cells of other threads in frames":
       return holdCellsInFrames();
+    case "trees that are passed around":
+      return passTreesAround();
     case "all fill the cage":
       return fillCageTogether();
     case "garbage of a blocked thread":

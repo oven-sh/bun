@@ -10,6 +10,7 @@ const cases = [
   "a thread that waits in its event loop frees its dead objects",
   "threads collect while the main thread waits in its event loop",
   "an error keeps its stack when its function has been collected",
+  "the callbacks for one thread's heap run in collections that another conducts",
   "the sampling profiler sees a function that another thread has made",
   "precise coverage has a script that only another thread has run",
   "Workers end while their threads collect",

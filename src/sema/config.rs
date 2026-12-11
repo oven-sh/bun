@@ -605,17 +605,22 @@ fn parse_config(
         {
             // A file with errors isn't cached, so its errors are reported for every file that extends it. The result
             // for a file in an `extends` cycle depends on where the cycle was entered, so it's only cached for this
-            // call.
+            // call, with its errors.
             if extends_cycles.hits != cycles_hit {
-                extends_cycles.cached.push((path.clone(), extended.clone()));
+                let its_errors = errors[reported..].to_vec();
+                let in_cycle = (path.clone(), extended.clone(), its_errors);
+                extends_cycles.cached.push(in_cycle);
             } else if errors.len() == reported {
                 host.cache_extended_config(&path, &|| std::sync::Arc::new(extended.clone()));
             }
             innermost.inherit(&path, extended, host.is_case_sensitive());
         }
         while let Some(path) = innermost.extended.as_mut().and_then(Iterator::next) {
-            if let Some((_, cached_config)) = extends_cycles.cached.iter().find(|it| it.0 == path) {
+            let in_cycle = extends_cycles.cached.iter().find(|it| it.0 == path);
+            if let Some((_, cached_config, its_errors)) = in_cycle {
                 extends_cycles.hits += 1;
+                // `getExtendedConfig` adds the errors of a cached entry each time a file extends it.
+                errors.extend_from_slice(its_errors);
                 innermost.inherit(&path, cached_config.clone(), host.is_case_sensitive());
                 continue;
             }
@@ -668,9 +673,9 @@ struct PendingConfig {
 struct ExtendsCycles {
     /// How many times a cycle was hit or an entry of `cached` was used.
     hits: usize,
-    /// The files that hit a cycle, with their results for this `parse_config` call. A result depends on where the cycle
-    /// was entered.
-    cached: Vec<(Vec<u8>, Raw)>,
+    /// The files that hit a cycle, with their results and their errors for this `parse_config` call. A result depends
+    /// on where the cycle was entered.
+    cached: Vec<(Vec<u8>, Raw, Vec<ConfigError>)>,
 }
 
 /// The part of [`parse_config`] that handles the file itself. `stack`: `resolutionStack`.

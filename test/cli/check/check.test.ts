@@ -2779,6 +2779,25 @@ ${[...notRelative, ...twoStars].join(",\n")} } }, "files": ["a.ts"] }`,
         ]),
       ],
       [
+        // The solution extends `b.json` through `a.json`, and then directly. It has no files, so `tsc -b` prints its
+        // errors as they come, and doesn't merge the equal ones.
+        "report the errors of a file in an `extends` cycle each time they extend it",
+        {
+          "base.json": `{ "compilerOptions": { ${common} } }`,
+          ...projects([own(`"../base.json"`)], bad),
+          "tsconfig.json": `{ "extends": ["./a.json", "./b.json"], "files": [], "references": [{ "path": "./p0" }] }`,
+          "a.json": `{ "extends": "./b.json" }`,
+          "b.json": `{ "extends": "./a.json", "compilerOptions": {\n"nope": 1 } }`,
+        },
+        [
+          badAssignment(0),
+          ...[0, 1].flatMap(() => [
+            `b.json(2,1): error TS5023: Unknown compiler option 'nope'.`,
+            `error TS18000: Circularity detected while resolving configuration: <dir>/a.json -> <dir>/b.json -> <dir>/a.json`,
+          ]),
+        ],
+      ],
+      [
         "can unset an inherited option with `null`, and each report TS5083 if the file is missing",
         {
           "base.json": `{ "compilerOptions": { ${common}, "noUnusedLocals": true } }`,

@@ -560,6 +560,8 @@ fn finalize_bundle_inner(
             .set_entry_point_id(route_bundle_index.get());
     }
 
+    dev.leave_out_pages_that_changed_on_server_only();
+
     // Sized AFTER
     // Pass 1 so server/client bitsets cover files just inserted.
     *ctx.gts = dev.graphs.init_graph_trace_state(if n_css > 0 {

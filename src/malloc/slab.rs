@@ -70,7 +70,7 @@ pub(crate) fn destination(page: &Page, slab: Slab) -> Option<(List, usize)> {
     }
 }
 
-/// The resident units without a live block.
+/// The units of resident system pages that have no live block.
 pub(crate) fn idle_units(page: &Page, slab: Slab) -> u64 {
     let is_idle = |&unit: &usize| {
         let blocks = blocks_touching(slab, unit, unit + 1);
@@ -82,7 +82,8 @@ pub(crate) fn idle_units(page: &Page, slab: Slab) -> u64 {
             page.used(word) & own == 0
         })
     };
-    let resident = bits::ones(page.resident().get());
+    let per_page = os::page_size() / UNIT;
+    let resident = bits::ones(bits::touched_groups(page.resident().get(), per_page));
     resident.filter(is_idle).map(|unit| 1 << unit).sum()
 }
 

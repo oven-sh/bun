@@ -230,12 +230,12 @@ function stepOverText(steps: StepsOverText): unknown {
   const position = at | 0;
   const length = text.length;
   if (position >= length) return $collectionIteratorClosedMark();
-  const first = text.charCodeAt(position);
+  const first = (text as any).$charCodeAt(position);
   if (first >= 0xd800 && first <= 0xdbff && position + 1 < length) {
-    const second = text.charCodeAt(position + 1);
+    const second = (text as any).$charCodeAt(position + 1);
     if (second >= 0xdc00 && second <= 0xdfff) {
       steps.$nextPosition = position + 2;
-      return text.substring(position, position + 2);
+      return (text as any).$substr(position, 2);
     }
   }
   steps.$nextPosition = position + 1;

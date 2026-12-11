@@ -51,7 +51,7 @@ pub(crate) fn allocate(
     };
     shard.sample_due.set(shard.sample_due.get() & !bit);
     if unsampled == 0
-        && let Some(block) = allocate_sampled(shard, size, align)
+        && let Some(block) = allocate_sampled(shard, size, align, zero)
     {
         return Some(block);
     }
@@ -63,9 +63,9 @@ pub(crate) fn allocate(
     Some(block)
 }
 
-fn allocate_sampled(shard: &'static Shard, size: usize, align: usize) -> Option<Block> {
+fn allocate_sampled(shard: &'static Shard, size: usize, align: usize, zero: bool) -> Option<Block> {
     if profile::is_on() {
-        return huge::allocate(shard, size, align, true);
+        return huge::allocate(shard, size, align, zero, true);
     }
     let sizes = Opt::GuardedMin.amount()..=Opt::GuardedMax.amount();
     if !sizes.contains(&size) || align > os::page_size() || shard.heap().arena.get().is_some() {

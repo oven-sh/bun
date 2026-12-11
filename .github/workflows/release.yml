@@ -51,6 +51,10 @@ on:
         description: "Should types be PR'd to DefinitelyTyped?"
         type: boolean
         default: false
+      use-sentry:
+        description: Should Sentry be notified? (not for canary)
+        type: boolean
+        default: false
 
 jobs:
   sign:
@@ -353,3 +357,42 @@ jobs:
           AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY}}
           AWS_ENDPOINT: ${{ secrets.AWS_ENDPOINT }}
           AWS_BUCKET: bun
+
+  # Buildkite notifies Sentry of each canary.
+  notify-sentry:
+    name: Notify Sentry
+    runs-on: ubuntu-latest
+    environment: release
+    needs: s3
+    if: ${{ !cancelled() && ((github.event_name == 'release' && needs.s3.result == 'success') || (github.event.inputs.use-sentry == 'true' && (needs.s3.result == 'success' || github.event.inputs.use-s3 != 'true'))) }}
+    steps:
+      - name: Find Commits
+        id: find
+        run: |
+          tags=$(git ls-remote --tags --sort=v:refname "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" "bun-v*")
+          awk -v version="${BUN_VERSION#bun-v}" '
+            $2 == "refs/tags/bun-v" version {
+              print "release=bun@" version "+" substr($1, 1, 9)
+              print "commit=" $1
+              print "previous=" previous
+              found = 1
+            }
+            { previous = $1 }
+            END { if (!found) { print "There is no tag bun-v" version > "/dev/stderr"; exit 1 } }
+          ' <<< "$tags" >> "$GITHUB_OUTPUT"
+      - name: Notify Sentry
+        uses: getsentry/action-release@ff07929a6537bac57790c3451cf4d364aca38528 # v3.7.0
+        env:
+          SENTRY_AUTH_TOKEN: ${{ secrets.SENTRY_AUTH_TOKEN }}
+          SENTRY_ORG: ${{ secrets.SENTRY_ORG }}
+          SENTRY_PROJECT: ${{ secrets.SENTRY_PROJECT }}
+        with:
+          # As bun.report names the release of a crash.
+          release: ${{ steps.find.outputs.release }}
+          set_commits: manual
+          repo: ${{ github.repository }}
+          commit: ${{ steps.find.outputs.commit }}
+          previous_commit: ${{ steps.find.outputs.previous }}
+          environment: production
+          # It dates the release today, and alerts follow the release with the newest date.
+          finalize: ${{ env.BUN_LATEST }}

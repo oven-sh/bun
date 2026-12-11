@@ -127,3 +127,30 @@ test.concurrent(
   },
   120_000,
 );
+
+test.concurrent.each([
+  "deleteByNameAndStore",
+  "deleteByNameAndRead",
+  "deleteByKeyAndStore",
+  "deleteByKeyAndRead",
+  "freezeLiteral",
+  "freezeSubclass",
+  "preventExtensions",
+])(
+  "%s is one step for threads that it does not stop",
+  async name => {
+    using dir = tempDir("threads-compiled-libraries", {});
+    const executable = join(String(dir), isWindows ? "program.exe" : "program");
+    const fixture = join(import.meta.dir, "compiled-reshaping-fixture.js");
+    expect(await run([bunExe(), "compile", `--define=CASE="${name}"`, fixture, "--outfile", executable])).toMatchObject(
+      { exitCode: 0 },
+    );
+    expect(await runAndCountStops(executable)).toEqual({
+      stdout: "broken: 0\n",
+      error: undefined,
+      stops: 0,
+      exitCode: 0,
+    });
+  },
+  120_000,
+);

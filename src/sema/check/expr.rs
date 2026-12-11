@@ -815,10 +815,9 @@ impl<'p, 's> Checker<'p, 's> {
             || !self.check_mode().is_empty()
             || self.is_under_eager_request_without_result()
             || !match self.stack[self.stack.len() - 2] {
-                Query::Return(..) => true,
+                Query::Return(..) | Query::Pat(..) => true,
                 // `getTypeOfAccessors` calls `getReturnTypeFromBody` itself.
                 Query::LiteralProp(of, p) => self.hir(of)[p].kind == PropKind::Getter,
-                Query::Pat(..) => ty == TypeId::ANY,
                 _ => false,
             }
             || !self.is_checked_by_check_expression_cached(file, e)
@@ -860,6 +859,7 @@ impl<'p, 's> Checker<'p, 's> {
                             .map(|it| it.2),
                         return_types,
                         reported,
+                        ty,
                     });
             }
             return;

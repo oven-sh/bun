@@ -58,13 +58,6 @@ pub(crate) struct BuildResult<'bump, Impl: ValidSelectorImpl<'bump>> {
     pub(crate) components: Vec<GenericComponent<'bump, Impl>, ArenaPtr<'bump>>,
 }
 
-impl<'bump, Impl: ValidSelectorImpl<'bump>> Default for SelectorBuilder<'bump, Impl> {
-    #[inline]
-    fn default() -> Self {
-        Self::init_in(ArenaPtr::global())
-    }
-}
-
 impl<'bump, Impl: ValidSelectorImpl<'bump>> SelectorBuilder<'bump, Impl> {
     #[inline]
     pub(crate) fn init_in(alloc: ArenaPtr<'bump>) -> Self {

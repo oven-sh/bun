@@ -1618,8 +1618,9 @@ pub struct BoundIn<S: Storage> {
     pub has_signature_that_names_a_local: bool,
     pub symbols: S::Symbols,
     pub scopes: S::List<Scope>,
-    /// Each table is a contiguous range of `entries`, in symbol creation order. This is where it ends. It starts where
-    /// the table before it ends. See `range_of_table`.
+    /// Each table is a contiguous range of `entries`, in insertion order like `ast.SymbolTable`: a name that gets
+    /// another symbol keeps its place. This is where it ends. It starts where the table before it ends. See
+    /// `range_of_table`.
     pub tables: S::List<u32>,
     pub entries: S::List<(Atom, SymbolId)>,
     /// A hash table of the names in the tables with more than `SCANNED` names. A slot has 1 + the index of the name in
@@ -2377,7 +2378,7 @@ impl<S: Storage> BoundIn<S> {
         self.symbol(symbol).export_symbol.some().unwrap_or(symbol)
     }
 
-    /// The table's entries, in symbol creation order.
+    /// The table's entries, in insertion order.
     pub fn table(&self, table: TableId) -> &[(Atom, SymbolId)] {
         if table.is_none() {
             return &[];

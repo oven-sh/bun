@@ -5,6 +5,7 @@
 #include "helpers.h"
 
 #include "JavaScriptCore/ArgList.h"
+#include "BunJSThreads.h"
 #include "JavaScriptCore/CallData.h"
 #include "JavaScriptCore/DeferTermination.h"
 #include "JavaScriptCore/FrameTracers.h"
@@ -201,7 +202,7 @@ static JSValue formatStackTraceToJSValueWithoutPrepareStackTrace(JSC::VM& vm, Zi
 {
     JSValue prepareStackTrace = {};
     if (lexicalGlobalObject->inherits<Zig::GlobalObject>()) {
-        if (auto prepare = globalObject->m_errorConstructorPrepareStackTraceValue.get()) {
+        if (auto prepare = globalObject->m_errorConstructorPrepareStackTraceValue.get(); prepare && !(prepare.isCell() && Bun::skipsHook(vm, Bun::Hook::StackTrace))) {
             prepareStackTrace = prepare;
         }
     } else {
@@ -639,7 +640,7 @@ static JSValue computeErrorInfoToJSValueWithoutSkipping(JSC::VM& vm, Vector<Stac
     } else if (!isInsideCallback()) {
         if (JSValue prepareStackTrace = globalObject->m_errorConstructorPrepareStackTraceValue.get()) {
             if (prepareStackTrace) {
-                if (prepareStackTrace.isCallable()) {
+                if (prepareStackTrace.isCallable() && !Bun::skipsHook(vm, Bun::Hook::StackTrace)) {
                     SetForScope insideCallback(isInsideCallback(), true);
                     RELEASE_AND_RETURN(scope, computeErrorInfoWithPrepareStackTrace(vm, globalObject, lexicalGlobalObject, stackTrace, line, column, sourceURL, errorInstance, prepareStackTrace.getObject()));
                 }

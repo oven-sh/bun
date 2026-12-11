@@ -151,6 +151,24 @@ export default b.declarations(
     members("node:http", "ClientRequest get request"),
     members("node:https", "get request"),
   ),
+  marked(
+    "LaysHook",
+    "Bun.ModuleGraph",
+    modules("async_hooks.createHook diagnostics_channel domain"),
+    members("process", "finalization setUncaughtExceptionCaptureCallback"),
+  ),
+  // Each hook behind these asks Bun::skipsHook().
+  marked(
+    "RunsOnlyHooks",
+    words("AbortController fetch process.nextTick setImmediate setInterval setTimeout %Timeout%.prototype.refresh"),
+    members("AbortController.prototype", "abort signal"),
+    members("Response.prototype", "arrayBuffer bytes headers json text"),
+    "URL.prototype.searchParams",
+    words("%Immediate% %Timeout% AbortController AbortSignal Headers Response URL URLSearchParams").map(
+      it => `${it}.prototype`,
+    ),
+  ),
+  marked("IsThrownByHost", "DOMException.prototype"),
   marked("NamesCommonObject", members(rows, namesOfCommonObjects)),
   marked("WritesToOperands", members("node:util", "_extend inherits")),
   marked("CopiesWhatIsWritten", members("process", "stderr stdout")),

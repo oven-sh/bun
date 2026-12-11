@@ -4,6 +4,7 @@
 #include "ModuleGraph.h"
 #include "WebCoreJSBuiltins.h"
 #include <JavaScriptCore/JSPromise.h>
+#include "BunJSThreads.h"
 #include <JavaScriptCore/JSPromisePrototype.h>
 #include <JavaScriptCore/JSWeakMapInlines.h>
 #include <JavaScriptCore/ScriptArguments.h>
@@ -182,7 +183,8 @@ extern "C" [[ZIG_EXPORT(nothrow)]] JSC::EncodedJSValue Bun__consoleLogDiagnostic
 
 extern "C" [[ZIG_EXPORT(nothrow)]] JSC::EncodedJSValue Bun__requestDiagnosticsHook(JSC::JSGlobalObject* globalObject)
 {
-    return JSValue::encode(defaultGlobalObject(globalObject)->diagnosticsHook(DiagnosticsHook::Request));
+    JSValue hook = defaultGlobalObject(globalObject)->diagnosticsHook(DiagnosticsHook::Request);
+    return JSValue::encode(hook && Bun::skipsHook(globalObject->vm(), Bun::Hook::FetchChannel) ? JSValue() : hook);
 }
 
 extern "C" [[ZIG_EXPORT(nothrow)]] JSC::EncodedJSValue Bun__webSocketDiagnosticsHook(JSC::JSGlobalObject* globalObject)

@@ -644,7 +644,7 @@ const nativeCalls = [
     otherMentions: [
       { file: "src/jsc/JSGlobalObject.rs", times: 3 },
       { file: "src/jsc/VirtualMachine.rs" },
-      { file: inBindings("BunProcess.cpp"), times: 6 },
+      { file: inBindings("BunProcess.cpp"), times: 7 },
       { file: inBindings("BunProcess.h"), times: 2 },
     ],
     callers: [
@@ -652,7 +652,7 @@ const nativeCalls = [
       {
         file: inBindings("BunProcess.cpp"),
         caller: "Bun__promises__emitUnhandledRejectionWarning",
-        times: 2,
+        times: 3,
         onBehalfOf: promises,
       },
       { file: inBindings("BunProcess.cpp"), caller: "Bun__emitHandledPromiseEvent", onBehalfOf: promises },

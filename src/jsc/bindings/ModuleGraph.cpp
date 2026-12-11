@@ -1,6 +1,7 @@
 #include "root.h"
 
 #include "ModuleGraph.h"
+#include "BunJSThreads.h"
 #include "ZigGlobalObject.h"
 #include "BunClientData.h"
 #include "BunProcess.h"
@@ -203,7 +204,7 @@ JSModuleGraph* moduleGraphRejecting(Zig::GlobalObject* globalObject)
 static bool deliverToOnError(Zig::GlobalObject* globalObject, JSModuleGraph* graph, JSValue error, ASCIILiteral kind)
 {
     graph = graphGivenErrorsOf(graph);
-    if (!graph)
+    if (!graph || skipsHook(globalObject->vm(), Hook::ModuleGraph))
         return false;
     VM& vm = globalObject->vm();
     auto scope = DECLARE_TOP_EXCEPTION_SCOPE(vm);

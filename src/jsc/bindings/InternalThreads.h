@@ -6,6 +6,7 @@
 namespace Bun {
 
 JSC_DECLARE_HOST_FUNCTION(jsFunctionIsOnSpawnedThread);
+JSC_DECLARE_HOST_FUNCTION(jsFunctionSkipsAsyncHooks);
 JSC_DECLARE_HOST_FUNCTION(jsFunctionIsOfAnotherThread);
 JSC_DECLARE_HOST_FUNCTION(jsFunctionCallOnThreadOf);
 JSC_DECLARE_HOST_FUNCTION(jsFunctionThrowConcurrentAccessError);

@@ -40,7 +40,9 @@ In such an executable, storing an object, a string or a symbol in a typed array 
 
 The compiler works out which objects threads share. Data that stays on one thread, or that nothing writes once it's shared, compiles to the same code as without threads. To list the reads and writes that can race, which are slower, run `bun compile --explain=sharing ./app.ts`. Timers, `fetch` and most `node:` modules share nothing by themselves, unless the program may patch them. The compiler doesn't track values through `globalThis`, `eval`, `node:vm` and some Bun APIs. Once a thread uses one of those, everything that any thread passes to a built-in module counts as shared.
 
-The functions of `console`, `node:fs`, `node:path` and `node:crypto` that threads call can become read-only in the executable, unless the compiler sees code that patches them.
+The functions of `console`, `node:fs`, `node:path` and `node:crypto` that threads call can become read-only in the executable, unless the compiler sees code that patches them. So can the globals, and the names on built-in prototypes, that threads use.
+
+If the compiler sees no hook in your program, threads may not run the ones that `eval` or code loaded at run time installs. That goes for `Error.prepareStackTrace`, `node:async_hooks` and `node:diagnostics_channel`. Listeners on `process` then run on the main thread, with a copy of the thread's error. Bun also prints that error, because the main thread can be blocked. Bun warns the first time a thread leaves out a hook. To keep them all, write `process.on("uncaughtExceptionMonitor", () => {})` in code that is compiled.
 
 For types, add this line to one file of your project:
 

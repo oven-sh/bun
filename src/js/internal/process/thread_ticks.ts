@@ -1,6 +1,7 @@
 // process.nextTick on a thread of `new Thread()`. The ring of internal/process/tick_ring is the main thread's alone.
 const { spawnedThread } = require("internal/threads");
 const asyncHooksTick = require("internal/async_hooks_tick");
+const skipsAsyncHooks: () => boolean = $newCppFunction("InternalThreads.cpp", "jsFunctionSkipsAsyncHooks", 0);
 
 type TickCallback = import("./tick_ring").TickCallback;
 
@@ -50,7 +51,7 @@ const whileHooked: { run: typeof runInitHooks | undefined } = { run: undefined }
 function queueTick(callback: TickCallback, args: unknown[] | undefined): void {
   const thread = spawnedThread()!;
   const shown = { callback, args, frame: $getInternalField(thread.asyncContext, 0) };
-  if (asyncHooksTick.tickInitHooks.length !== 0) whileHooked.run?.(shown);
+  if (asyncHooksTick.tickInitHooks.length !== 0 && !skipsAsyncHooks()) whileHooked.run?.(shown);
   const tick: QueuedTick = { shown, next: undefined };
   const { lastTick } = thread;
   thread.lastTick = tick;

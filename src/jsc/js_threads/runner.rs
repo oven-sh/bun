@@ -34,6 +34,19 @@ unsafe extern "C" {
     safe fn Bun__JSThreads__giveUpLatestImport(vm: &VM);
     fn Bun__JSThreads__releasePages(start: *mut c_void, length: usize);
     safe fn Bun__JSThreads__wakeWhenSettled(global: &JSGlobalObject, promise: JSValue);
+    safe fn Bun__JSThreads__runsNoHooks(vm: &VM) -> bool;
+    safe fn Bun__JSThreads__copyOfFailure(
+        global: &JSGlobalObject,
+        failure: JSValue,
+        has_prototype: bool,
+    ) -> JSValue;
+    safe fn Bun__JSThreads__reportToRoot(
+        vm: &VM,
+        value: JSValue,
+        function: extern "C" fn(&JSGlobalObject, JSValue),
+    );
+    safe fn Bun__JSThreads__hasReportsForRoot(vm: &VM) -> bool;
+    safe fn Process__hasHooksForFatalError(global: &JSGlobalObject) -> bool;
     safe fn Bun__JSThreads__ownerOf(cell: JSValue) -> NonNull<c_void>;
     safe fn Bun__JSThreads__createTask(
         global: &JSGlobalObject,
@@ -550,6 +563,9 @@ fn on_unhandled_error(vm: &VirtualMachine, global: &JSGlobalObject, error: JSVal
     let group = vm.js_thread_group().expect("a thread has a group");
     // Where it is not fatal, it does not stop this event loop either.
     vm.unhandled_error_counter.set(0);
+    if Bun__JSThreads__runsNoHooks(vm.jsc_vm()) {
+        return fail_without_hooks(vm, global, error);
+    }
     if let Some(worker) = vm.worker_ref() {
         crate::web_worker::on_unhandled_rejection(vm, global, error);
         return worker.exit();
@@ -564,6 +580,70 @@ fn on_unhandled_error(vm: &VirtualMachine, global: &JSGlobalObject, error: JSVal
     if group.root_outlives_errors {
         return;
     }
+    exit_with_failure(vm);
+}
+
+fn fail_without_hooks(vm: &VirtualMachine, global: &JSGlobalObject, error: JSValue) {
+    extern "C" fn report(global: &JSGlobalObject, error: JSValue) {
+        let _ = global.bun_vm().uncaught_exception(global, error, false);
+    }
+
+    let thrown = error.to_error().unwrap_or(error);
+    let copy = |has_prototype| {
+        if thrown.is_object() {
+            Bun__JSThreads__copyOfFailure(global, thrown, has_prototype)
+        } else {
+            error
+        }
+    };
+    let is_test = isBunTest.load(Ordering::Relaxed);
+    let is_in_worker = vm.worker_ref().is_some();
+    if is_test || is_in_worker {
+        Bun__JSThreads__reportToRoot(vm.jsc_vm(), copy(true), report);
+        if !is_in_worker || wait_until_root_has_reports(vm) {
+            return;
+        }
+    }
+    // Printing would ask its prototypes.
+    vm.run_error_handler(copy(false), None);
+    if !is_in_worker && Process__hasHooksForFatalError(global) {
+        Bun__JSThreads__reportToRoot(vm.jsc_vm(), JSValue::UNDEFINED, exit_root_with_failure);
+        wait_until(PATIENCE_WITH_ROOT, &|| !vm.script_allowed());
+    }
+    exit_with_failure(vm);
+}
+
+/// The root can be waiting for the thread that has something for it.
+const PATIENCE_WITH_ROOT: Duration = Duration::from_secs(1);
+
+/// False if it has not taken them in time.
+fn wait_until_root_has_reports(vm: &VirtualMachine) -> bool {
+    wait_until(PATIENCE_WITH_ROOT, &|| {
+        !vm.script_allowed() || !Bun__JSThreads__hasReportsForRoot(vm.jsc_vm())
+    })
+}
+
+/// On the root, for an error that its thread has printed and left to a listener.
+// HOST_EXPORT(Bun__JSThreads__reportUncaught, c)
+pub fn report_uncaught(global: &JSGlobalObject, error: JSValue, is_rejection: bool) {
+    let vm = global.bun_vm();
+    // The listener has called `process.exit()` for an earlier one.
+    if vm.is_handling_uncaught_exception.get() {
+        return;
+    }
+    let is_handled = vm.uncaught_exception(global, error, is_rejection);
+    if !is_handled && vm.worker_ref().is_none() && !isBunTest.load(Ordering::Relaxed) {
+        exit_root_with_failure(global, error);
+    }
+}
+
+extern "C" fn exit_root_with_failure(global: &JSGlobalObject, _: JSValue) {
+    let hooks = runtime_hooks().expect("RuntimeHooks not installed");
+    take_turn_to_exit(global.bun_vm());
+    (hooks.process_exit)(global, 1);
+}
+
+fn exit_with_failure(vm: &VirtualMachine) {
     take_turn_to_exit(vm);
     if vm.script_allowed() {
         vm.exit_handler.exit_code.set(1);

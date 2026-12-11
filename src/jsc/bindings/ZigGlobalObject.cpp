@@ -3955,7 +3955,8 @@ void GlobalObject::handleRejectedPromises()
             auto* promise = static_cast<JSC::JSPromise*>(promises.at(i).asCell());
             if (promise->isHandled())
                 continue;
-            if (Bun::belongsToAnotherThread(promise)) [[unlikely]] {
+            // Where threads run no hooks, the root only has such a promise from join(), and has taken over its reason.
+            if (Bun::belongsToAnotherThread(promise) && (vm().isThreadVM() || !JSC::threadsRunNoHooks())) [[unlikely]] {
                 leaveRejectionToThreadOfPromise(this, m_aboutToBeNotifiedRejectedPromises, promise, rejectionOwners.at(i).getObject());
                 continue;
             }

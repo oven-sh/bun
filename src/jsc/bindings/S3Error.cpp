@@ -1,5 +1,6 @@
 
 #include "root.h"
+#include "BunJSThreads.h"
 
 #include <JavaScriptCore/ObjectConstructor.h>
 #include <JavaScriptCore/ErrorInstanceInlines.h>
@@ -16,7 +17,9 @@ typedef struct S3Error {
 
 Structure* createS3ErrorStructure(JSC::VM& vm, JSC::JSGlobalObject* globalObject)
 {
-    return JSC::ErrorInstance::createStructure(vm, globalObject, JSC::constructEmptyObject(globalObject, globalObject->errorPrototype()));
+    JSC::JSObject* prototype = JSC::constructEmptyObject(globalObject, globalObject->errorPrototype());
+    lockPrototypeOfErrorsForThreads(vm, prototype);
+    return JSC::ErrorInstance::createStructure(vm, globalObject, prototype);
 }
 
 extern "C" {

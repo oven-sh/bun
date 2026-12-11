@@ -1509,3 +1509,273 @@ describe.concurrent("the library on a thread", () => {
     expect(await analyze(withLog(wide[name]))).toMatchObject({ missed: [], run: passed });
   });
 });
+
+describe.concurrent("threads beside text that can lay hooks", () => {
+  // The text gets a list that the main thread keeps changing, and note(), which adds to it.
+  const besideHooks = (text: string, body: string, head = "") => `
+    ${text.includes("diagnostics_channel") ? `import "node:diagnostics_channel";` : ""}
+    ${head}
+    const list = [];
+    const note = (...values) => void list.push(values.join(":"));
+    const server = Bun.serve({ port: 0, fetch: async request => Response.json({ items: [{ text: await request.text() }] }) });
+    const url = "http://localhost:" + server.port;
+    new Function("list", "note", "get", decodeURI(${JSON.stringify(text)}))(list, note, process.getBuiltinModule);
+    const threads = [0, 1].map(() => new Thread(async () => {
+      const own = [];
+      ${body}
+    }).asyncJoin());
+    list.push("main"); ${head && "// shared"}
+    const results = await Promise.all(threads);
+    await new Promise(done => setImmediate(done));
+    server.stop(true);
+    console.log(results.join(), [...new Set(list)].sort().join());`;
+  const unshared = (run: object) => ({ missed: [], needless: [], untracked: [], run: { ...passed, ...run } });
+  const warning = (what: string) =>
+    `warn: ${what}, because the build did not see it being installed. To run hooks on threads, ` +
+    `write process.on("uncaughtExceptionMonitor", () => {}) in code that is compiled.\n`;
+
+  const uses = {
+    timers: `
+      await new Promise(done => setTimeout(list => done(list.push({})), 1, own).refresh());
+      await new Promise(done => { const timer = setInterval(() => own.push({}) > 2 && done(clearInterval(timer)), 1); });
+      await new Promise(done => setImmediate(done));
+      clearTimeout(setTimeout(() => {}, 1e6).unref());
+      return own.length === 3;`,
+    ticks: `return (await new Promise(done => process.nextTick((list, item) => done(list.push(item)), own, {}))) === 1;`,
+    fetch: `
+      const response = await fetch(url, { method: "POST", headers: { a: "b" }, body: JSON.stringify([1]) });
+      if (!response.ok) throw new Error("HTTP " + response.status);
+      own.push(...(await response.json()).items.map(item => item.text));
+      return own[0] === "[1]" && response.headers.has("content-type");`,
+    "what is made of a response": `
+      const address = new URL(url);
+      address.searchParams.set("a", "b");
+      const { items } = await (await fetch(address, { method: "POST", body: url })).json();
+      await new Promise(done => setTimeout(done, items.length));
+      if (items.length > 1) console.log(items);
+      return (await fetch(items[0].text)).ok;`,
+    "a fetch that fails": `
+      const controller = new AbortController();
+      controller.abort();
+      try { await fetch(new URL(url), { signal: controller.signal, headers: new Headers() }); }
+      catch (error) { return error.name === "AbortError"; }`,
+  };
+  test.each(Object.entries(uses))("share nothing for %s", async (_, body) => {
+    expect(await analyze(besideHooks("", body))).toEqual(unshared({ stdout: "true,true main\n" }));
+  });
+
+  const copied = "A listener for uncaught errors gets a copy of a thread's error, on the main thread";
+  const noteError = `error => note(error instanceof RangeError, error.message, error.code, error.cause.message)`;
+  const error = `Object.assign(new RangeError("a", { cause: new Error("c") }), { code: "b" })`;
+  const hooks: Record<string, [text: string, body: string, warns: string, notes: string, notesIfSeen: string]> = {
+    "an asynchronous hook": [
+      `get("async_hooks").createHook({ init: (id, type, trigger, tick) => tick.args?.[0] === 7 && note("tick") }).enable()`,
+      `process.nextTick(() => {}, 7);`,
+      "A hook of node:async_hooks does not run on threads",
+      "main",
+      "main,tick",
+    ],
+    "a subscriber": [
+      `get("diagnostics_channel").subscribe("undici:request:create", () => note("request"))`,
+      `await (await fetch(url)).text();`,
+      "A subscriber of node:diagnostics_channel does not see fetch() on threads",
+      "main",
+      "main,request",
+    ],
+    "a hook for stacks": [
+      `Error.prepareStackTrace = () => note("stack")`,
+      `own.push(new Error().stack);`,
+      "Error.prepareStackTrace does not run on threads",
+      "main",
+      "main,stack",
+    ],
+    "a listener for exceptions": [
+      `process.on("uncaughtException", ${noteError})`,
+      `setTimeout(() => { throw ${error}; });`,
+      copied,
+      "main,true:a:b:c",
+      "main,true:a:b:c",
+    ],
+    "a listener for rejections": [
+      `process.on("unhandledRejection", ${noteError})`,
+      `Promise.reject(${error});`,
+      copied,
+      "main,true:a:b:c",
+      "main,true:a:b:c",
+    ],
+  };
+  test.each(Object.entries(hooks))("warn once of %s", async (_, [text, body, warns, notes]) => {
+    const stderr = warns === copied ? expect.stringContaining("RangeError: a") : warning(warns);
+    const result = await analyze(besideHooks(text, body));
+    expect(result.run.stderr.match(/^warn: .*\n/gm)).toEqual([warning(warns)]);
+    expect(result).toEqual(unshared({ stdout: `, ${notes}\n`, stderr }));
+  });
+  test.each(Object.entries(hooks))("run %s if the build sees any", async (_, [text, body, , , notes]) => {
+    const program = besideHooks(text, body, `process.on("uncaughtExceptionMonitor", () => {});`);
+    expect(await analyze(program)).toMatchObject({ missed: [], run: { ...passed, stdout: `, ${notes}\n` } });
+  });
+
+  test("leave a warning to the main thread", async () => {
+    const text = `process.removeAllListeners("warning"); process.on("warning", it => note(it.name))`;
+    const run = { stdout: ", TimeoutOverflowWarning,main\n" };
+    expect(await analyze(besideHooks(text, `setTimeout(() => {}, 2 ** 32);`))).toEqual(unshared(run));
+  });
+
+  test("have what they look for locked", async () => {
+    const text = `"use strict";
+      let withCode;
+      try { process.nextTick(); } catch (error) { withCode = Object.getPrototypeOf(error); }
+      for (const [object, name] of [[Array.prototype, "items"], [Error.prototype, "code"], [DOMException.prototype, "code"],
+        [withCode, "code"], [Array.prototype, "other"]]) {
+        try { Object.defineProperty(object, name, { value: note, configurable: true }); note(name); } catch {}
+      }
+      try { Object.setPrototypeOf(Error.prototype, {}); note("link"); } catch {}
+      note(Object.assign(new Error(), { code: "shadowed" }).code);`;
+    const body = `
+      return fetch(url).then(it => it.json()).then(it => it.items.length, error => error.code);`;
+    expect(await analyze(besideHooks(text, body))).toEqual(unshared({ stdout: "1,1 main,other,shadowed\n" }));
+  });
+
+  test.each([
+    ["is free", "await thread.asyncJoin()", "exit 1\n"],
+    ["is blocked", "thread.join()", ""],
+  ])("end the process with an error when the main thread %s", async (_, wait, stdout) => {
+    const program = `
+      new Function(decodeURI("process.on('exit', code => console.log('exit ' + code))"))();
+      const thread = new Thread(() => void setTimeout(() => { throw "of a timer"; }));
+      ${wait};
+      console.log("not reached");`;
+    const stderr = expect.stringMatching(/of a timer[^]*warn: An "exit" listener/);
+    expect(await analyze(program)).toEqual(unshared({ stdout, stderr, exitCode: 1 }));
+  });
+
+  const evaluating = (text: string, ...names: string[]) =>
+    `new Function("${names}", decodeURI(${JSON.stringify(text)}))(${names})`;
+  const failingTimer = `new Thread(() => void setTimeout(() => { throw new Error("of a timer"); }))`;
+
+  test.each([
+    [
+      "a method that it prints",
+      `Function.prototype[Symbol.for("nodejs.util.inspect.custom")] = () => note("ran")`,
+      `const controller = new AbortController();
+      controller.abort();
+      await fetch(url, { signal: controller.signal }).catch(error => console.error(error));`,
+    ],
+    [
+      "the name of a class that it describes",
+      `Object.defineProperty(AbortController, "name", { get: () => note("ran") })`,
+      `await 0;
+      try { Response.prototype.text.call(new AbortController()).catch(() => {}); } catch {}`,
+    ],
+  ])("do not run what is put on %s", async (_, text, body) => {
+    const run = { stdout: ", main\n", stderr: expect.any(String) };
+    expect(await analyze(besideHooks(text, body))).toEqual(unshared(run));
+  });
+
+  test.each([
+    ["prints an object of the host", `await 0; if (Date.now() < 0) console.log(new AbortController());`, ""],
+    ["hands out its timer", `box.timer = setTimeout(() => {});`, `const { timer } = box; ${evaluating("", "timer")}`],
+  ])("may run it if one %s", async (_, body, meanwhile) => {
+    const program = `
+      const list = [], box = { timer: null };
+      ${evaluating("", "list")};
+      const thread = new Thread(async () => { ${body} });
+      ${meanwhile};
+      list.push(1); // shared
+      await thread.asyncJoin();
+      console.log(true);`;
+    expect(await analyze(program)).toMatchObject({ missed: [], run: passed });
+  });
+
+  test("do not look into the reason of a promise that it has made", async () => {
+    const program = `
+      const list = [];
+      const promise = ${evaluating("return Promise.resolve(true)", "list")};
+      const thread = new Thread(() => (setTimeout(() => {}), promise));
+      list.push(1); // shared
+      console.log(await thread.asyncJoin());`;
+    expect(await analyze(program)).toMatchObject({ missed: [], run: passed });
+  });
+
+  test.each([
+    `root.BigInt.prototype.toJSON = () => true`,
+    `Object.defineProperty(root.BigInt.prototype, "toJSON", { value: () => true })`,
+  ])("leave open what compiled code patches: %s", async patch => {
+    const program = `
+      const root = ${evaluating("return globalThis")};
+      ${patch};
+      console.log(await new Thread(async () => JSON.stringify(await 1n)).asyncJoin());`;
+    expect((await analyze(program)).run).toEqual(passed);
+  });
+
+  test.each([
+    ["compiled code", `new Bun.ModuleGraph({ onError }).run(() => void ${failingTimer})`],
+    ["the text", evaluating("new Bun.ModuleGraph({ onError }).run(start)", "onError", "start")],
+  ])("give an error to the module graph of %s", async (_, run) => {
+    const program = `
+      ${evaluating("")};
+      const start = () => void new Thread(async () => { throw new Error(await "of a timer"); });
+      const onError = error => console.log(error.message === "of a timer");
+      ${run};`;
+    expect((await analyze(program)).run).toEqual(passed);
+  });
+
+  test("warn that a listener gets a copy of what nobody joins", async () => {
+    const program = `
+      ${evaluating(`process.on("uncaughtException", error => console.log(error.body.list[0]))`)};
+      new Thread(async () => { throw Object.assign(new Error(), { body: { list: [await true] } }); });`;
+    expect(await analyze(program)).toEqual(unshared({ stderr: warning(copied) }));
+  });
+
+  test.each([
+    [`on("uncaughtException", () => process.exit(3))`, 3],
+    [`once("uncaughtException", () => {})`, 1],
+  ])("give their errors to %s before the process exits", async (listener, exitCode) => {
+    const program = `
+      ${evaluating(`process.${listener}`)};
+      for (const _ of [0, 1]) ${failingTimer}.join();
+      process.exit(0);`;
+    const stderr = expect.stringMatching(/error: of a timer[^]*error: of a timer/);
+    expect(await analyze(program)).toEqual(unshared({ stdout: "", stderr, exitCode }));
+  });
+
+  test("are not woken for a rejection that has been joined", async () => {
+    const text = `process.on("unhandledRejection", (_, rejected) => console.log(rejected === promise))`;
+    const program = `
+      const promise = new Thread(async () => { throw new Error(await "a"); }).join();
+      ${evaluating(text, "promise")};`;
+    expect(await analyze(program)).toEqual(unshared({}));
+  });
+
+  test.each([
+    ["errors", `new AggregateError([new Error("in" + "side")])`],
+    ["a getter", `new (class extends Error { get message() { return "in" + "side"; } })()`],
+    ["data", `{ list: [{ text: "in" + "side" }] }`],
+  ])("print a failure with %s", async (_, failure) => {
+    const program = `${evaluating("")}; new Thread(() => void setTimeout(() => { throw ${failure}; })).join();`;
+    const stderr = expect.stringContaining("inside");
+    expect(await analyze(program)).toEqual(unshared({ stdout: "", stderr, exitCode: 1 }));
+  });
+
+  test("report a rejection once to each listener", async () => {
+    const text = `process.on("uncaughtException", (_, origin) => console.log(origin)).on("unhandledRejection", it => console.log(it))`;
+    const program = `${evaluating(text)}; await new Thread(() => void Promise.reject("reason")).asyncJoin();`;
+    expect(await analyze(program, "--compile-exec-argv=--unhandled-rejections=strict")).toEqual(
+      unshared({ stdout: "unhandledRejection\nreason\n", stderr: expect.stringContaining("reason") }),
+    );
+  });
+
+  test.each([
+    ["is free", "asyncJoin", { stdout: "error\nclosed 1\n" }],
+    ["is blocked", "join", { stdout: "closed 1\n", stderr: expect.stringContaining("error: of a timer") }],
+  ])("end a Worker that %s", async (_, wait, run) => {
+    const program = {
+      "main.mjs": `
+        const worker = new Worker("./worker.mjs");
+        worker.onerror = () => console.log("error");
+        worker.addEventListener("close", event => console.log("closed " + event.code));`,
+      "worker.mjs": `${evaluating("")}; ${failingTimer}.${wait}();`,
+    };
+    expect(await analyze(program, "worker.mjs")).toEqual(unshared(run));
+  });
+});

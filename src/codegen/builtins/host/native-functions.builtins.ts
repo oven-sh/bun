@@ -378,6 +378,13 @@ export default b.declarations(
     reads: externalState,
     implementation: b.hostCall,
   }),
+  b.static(cpp("InternalThreads.cpp", "jsFunctionSkipsAsyncHooks"), {
+    returns: b.bool,
+    capability: "none",
+    reads: externalState,
+    writes: externalState,
+    implementation: b.hostCall,
+  }),
   b.static(cpp("InternalThreads.cpp", "jsFunctionIsOfAnotherThread"), { ...testsKindOfCell, reads: externalState }),
   b.static(cpp("InternalThreads.cpp", "jsFunctionCallOnThreadOf"), {
     args: { object: b.any, callback: b.any },

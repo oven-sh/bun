@@ -5980,6 +5980,13 @@ static bool endsPrototypeWalk(JSC::JSGlobalObject* globalObject, JSC::JSObject* 
         || (prototype->inherits<JSGlobalProxy>() && uncheckedDowncast<JSGlobalProxy>(prototype)->target() != globalObject);
 }
 
+// Printing a built-in method would run whatever has been put on it.
+static bool isMethodThatThreadSkips(JSC::VM& vm, JSValue inherited)
+{
+    auto* function = dynamicDowncast<JSC::JSFunction>(inherited);
+    return function && function->isHostOrBuiltinFunction() && JSC::isThreadWithoutHooks(vm);
+}
+
 template<bool nonIndexedOnly>
 static void JSC__JSValue__forEachPropertyImpl(JSC::EncodedJSValue JSValue0, JSC::JSGlobalObject* globalObject, void* arg2, void (*iter)(JSC::JSGlobalObject* arg0, void* ctx, EncodedSlice* arg2, JSC::EncodedJSValue JSValue3, bool isSymbol, bool isPrivateSymbol), bool callOwnGetters)
 {
@@ -6169,6 +6176,8 @@ restart:
             if (isPrivate && (!JSC::Options::showPrivateScriptsInStackTraces() || vm.hasCompiledCode()))
                 continue;
 
+            if (JSC::threadsEnabled() && objectToUse != object && isMethodThatThreadSkips(vm, propertyValue)) [[unlikely]]
+                continue;
             iter(globalObject, arg2, &key, JSC::JSValue::encode(propertyValue), prop->isSymbol(), isPrivate);
             // Propagate exceptions from callbacks.
             RETURN_IF_EXCEPTION(scope, );
@@ -6294,6 +6303,8 @@ restart:
                 if (isPrivate && (!JSC::Options::showPrivateScriptsInStackTraces() || vm.hasCompiledCode()))
                     continue;
 
+                if (JSC::threadsEnabled() && iterating != object && isMethodThatThreadSkips(vm, propertyValue)) [[unlikely]]
+                    continue;
                 iter(globalObject, arg2, &key, JSC::JSValue::encode(propertyValue), property.isSymbol(), isPrivate);
 
                 // Propagate exceptions from callbacks.

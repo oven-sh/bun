@@ -230,6 +230,8 @@ class ThreadHost final : public ThreadScheduler::Client {
 
     void reportUncaughtException(JSGlobalObject* realm, JSC::Exception* exception) final
     {
+        if (threadsRunNoHooks() && exception->value().isObject() && hasListenerForUncaughtErrors(realm))
+            warnOfSkippedHook(Hook::ErrorListener);
         Zig::GlobalObject::reportUncaughtExceptionAtEventLoop(defaultGlobalObject(realm->vm()), exception);
     }
 
@@ -303,6 +305,139 @@ extern "C" void Bun__JSThreads__shutDown(VM* vm)
 extern "C" void* Bun__JSThreads__ownerOf(EncodedJSValue cell)
 {
     return WebCore::clientData(JSValue::decode(cell).asCell()->owningVM())->bunVM;
+}
+
+static ASCIILiteral whatIsSkipped(Hook hook)
+{
+    switch (hook) {
+    case Hook::AsyncHook:
+        return "A hook of node:async_hooks does not run on threads"_s;
+    case Hook::ErrorListener:
+        return "A listener for uncaught errors gets a copy of a thread's error, on the main thread"_s;
+    case Hook::ExitListener:
+        return "An \"exit\" listener runs after a thread's error only if the main thread is not busy"_s;
+    case Hook::FetchChannel:
+        return "A subscriber of node:diagnostics_channel does not see fetch() on threads"_s;
+    case Hook::ModuleGraph:
+        return "The onError of a Bun.ModuleGraph does not run on threads"_s;
+    case Hook::RejectionHandled:
+        return "A \"rejectionHandled\" listener does not run on threads"_s;
+    case Hook::StackTrace:
+        return "Error.prepareStackTrace does not run on threads"_s;
+    }
+    RELEASE_ASSERT_NOT_REACHED();
+}
+
+// Not an event of the process, which would have to wait for the main thread.
+void warnOfSkippedHook(Hook hook)
+{
+    static constinit std::atomic<unsigned> warned;
+    unsigned bit = 1 << static_cast<unsigned>(hook);
+    if ((warned.load(std::memory_order_relaxed) & bit) || (warned.fetch_or(bit) & bit))
+        return;
+    fprintf(stderr, "warn: %s, because the build did not see it being installed. To run hooks on threads, write process.on(\"uncaughtExceptionMonitor\", () => {}) in code that is compiled.\n", whatIsSkipped(hook).characters());
+}
+
+namespace {
+
+// Its task owns it. It is on the list until it has been delivered.
+struct Report {
+    WTF_DEPRECATED_MAKE_STRUCT_FAST_ALLOCATED(Report);
+
+    static inline Lock lock;
+    static Vector<Report*>& list() WTF_REQUIRES_LOCK(lock)
+    {
+        static NeverDestroyed<Vector<Report*>> reports;
+        return reports;
+    }
+    static size_t firstFor(VM& root) WTF_REQUIRES_LOCK(lock)
+    {
+        return list().findIf([&](Report* report) { return &report->root == &root; });
+    }
+
+    Report(VM& vm, JSValue value, ReportFunction function)
+        : root(vm.rootVM())
+        , value(vm, value)
+        , function(function)
+    {
+        Locker locker { lock };
+        list().append(this);
+    }
+
+    ~Report()
+    {
+        Locker locker { lock };
+        list().removeFirst(this);
+    }
+
+    VM& root;
+    Strong<Unknown> value;
+    ReportFunction function;
+};
+
+} // namespace
+
+static bool deliverFirstReport(VM& vm)
+{
+    Locker locker { Report::lock };
+    size_t index = Report::firstFor(vm);
+    if (index == notFound)
+        return false;
+    JSValue value = Report::list()[index]->value.get();
+    ReportFunction function = Report::list()[index]->function;
+    Report::list().removeAt(index);
+    locker.unlockEarly();
+    function(defaultGlobalObject(vm), JSValue::encode(value));
+    return true;
+}
+
+static void deliverReports(VM& vm)
+{
+    auto scope = DECLARE_TOP_EXCEPTION_SCOPE(vm);
+    while (!scope.exception() && deliverFirstReport(vm)) { }
+}
+
+bool TurnToExit::take(VM& vm)
+{
+    if (threadsRunNoHooks())
+        deliverReports(vm);
+    return Bun__JSThreads__takeTurnToExit(WebCore::clientData(vm)->bunVM);
+}
+
+void reportToRootThread(VM& vm, JSValue value, ReportFunction function)
+{
+    Bun__VmHandle__postTask(WebCore::clientData(vm.rootVM())->vmHandle.get(), new WebCore::EventLoopTask([report = makeUnique<Report>(vm, value, function)](WebCore::ScriptExecutionContext&) {
+        deliverReports(report->root);
+    }));
+}
+
+extern "C" void Bun__logUnhandledException(EncodedJSValue);
+
+void leaveFailureToRootThread(JSGlobalObject* globalObject, JSValue failure, ReportFunction function)
+{
+    Bun__logUnhandledException(JSValue::encode(copyOfFailure(globalObject, failure, false)));
+    reportToRootThread(globalObject->vm(), copyOfFailure(globalObject, failure), function);
+}
+
+extern "C" void Bun__JSThreads__reportToRoot(VM& vm, EncodedJSValue value, ReportFunction function)
+{
+    reportToRootThread(vm, JSValue::decode(value), function);
+}
+
+extern "C" bool Bun__JSThreads__hasReportsForRoot(VM& vm)
+{
+    Locker locker { Report::lock };
+    return Report::firstFor(vm.rootVM()) != notFound;
+}
+
+extern "C" bool Bun__JSThreads__runsNoHooks(VM& vm)
+{
+    return isThreadWithoutHooks(vm);
+}
+
+extern "C" EncodedJSValue Bun__JSThreads__copyOfFailure(JSGlobalObject* globalObject, EncodedJSValue failure, bool hasPrototype)
+{
+    return JSValue::encode(copyOfFailure(globalObject, JSValue::decode(failure), hasPrototype));
 }
 
 extern "C" WebCore::EventLoopTask* Bun__JSThreads__createTask(JSGlobalObject* globalObject, EncodedJSValue value, void (*run)(JSGlobalObject*, EncodedJSValue, const void*), const void* function)

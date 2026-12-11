@@ -5,6 +5,7 @@
 //
 //   a-*   a workload beside `new Thread(() => 1)`
 //   a2-*  a workload beside a thread that uses node:fs and node:crypto
+//   a3-*  a workload beside a thread that uses timers, process.nextTick and fetch
 //   b-*   a workload inside a thread
 //   c-*   threads that share their input
 //   d-*   pools and servers
@@ -48,6 +49,7 @@ for (const file of [
   const head = `import work from ${JSON.stringify(path.resolve(file))};`;
   sources.set(`a-${name}.mjs`, `import "./lib/small.mjs"; ${head} work();`);
   sources.set(`a2-${name}.mjs`, `import "./lib/chores.mjs"; ${head} work();`);
+  sources.set(`a3-${name}.mjs`, `import "./lib/events.mjs"; ${head} work();`);
   sources.set(`b-${name}.mjs`, `${head} new Thread(work).join();`);
 }
 

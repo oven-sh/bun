@@ -20,6 +20,7 @@
 #include <node/zlib.h>
 #include <wtf/Scope.h>
 #include <JavaScriptCore/AOTBuiltinModules.h>
+#include <JavaScriptCore/ThreadAPI.h>
 #include <JavaScriptCore/ExceptionHelpers.h>
 #include <JavaScriptCore/JSBoundFunction.h>
 #include <JavaScriptCore/JSPromise.h>
@@ -378,7 +379,7 @@ static bool runWhatRunsWhenProcessExits(JSC::JSGlobalObject* globalObject, Proce
 
 static void dispatchExitInternal(JSC::JSGlobalObject* globalObject, Process* process, int exitCode)
 {
-    if (process->m_isExiting)
+    if (process->m_isExiting || JSC::isThreadWithoutHooks(JSC::getVM(globalObject)))
         return;
     process->m_isExiting = true;
     auto& emitter = process->wrapped();
@@ -904,6 +905,15 @@ extern "C" void Process__dispatchOnBeforeExit(Zig::GlobalObject* globalObject, u
     }
 }
 
+extern "C" bool Process__hasHooksForFatalError(Zig::GlobalObject* globalObject)
+{
+    auto* process = globalObject->processObject();
+    auto isHeard = [&](ASCIILiteral event) { return process->wrapped().listenerCount(Identifier::fromString(JSC::getVM(globalObject), event)) > 0; };
+    if (isHeard("exit"_s))
+        return skipsHook(JSC::getVM(globalObject), Hook::ExitListener);
+    return process->runsWhenProcessExits() || isHeard("uncaughtExceptionMonitor"_s);
+}
+
 extern "C" void Process__dispatchOnExit(Zig::GlobalObject* globalObject, uint8_t exitCode)
 {
     if (!globalObject->hasProcessObject()) {
@@ -1344,6 +1354,38 @@ extern "C" bool Bun__onSignalForJS(int signalNumber, Zig::GlobalObject* globalOb
 
 extern "C" void Bun__logUnhandledException(JSC::EncodedJSValue exception);
 
+extern "C" int Bun__handleUncaughtException(JSC::JSGlobalObject*, JSC::JSValue exception, int isRejection);
+extern "C" void Bun__JSThreads__reportUncaught(JSC::JSGlobalObject*, JSC::EncodedJSValue, bool isRejection);
+
+static bool takesUncaughtErrors(JSC::VM& vm, Process* process)
+{
+    JSValue capture = process->getUncaughtExceptionCaptureCallback();
+    return (capture && !capture.isUndefinedOrNull()) || process->wrapped().listenerCount(Identifier::fromString(vm, "uncaughtException"_s));
+}
+
+bool hasListenerForUncaughtErrors(JSC::JSGlobalObject* globalObject)
+{
+    auto& vm = JSC::getVM(globalObject);
+    auto* process = defaultGlobalObject(globalObject)->processObject();
+    return takesUncaughtErrors(vm, process) || process->wrapped().listenerCount(Identifier::fromString(vm, "uncaughtExceptionMonitor"_s));
+}
+
+// Returns whether a listener is going to take it.
+template<bool isRejection>
+static NEVER_INLINE bool leaveUncaughtErrorToRootThread(Zig::GlobalObject* globalObject, JSValue error)
+{
+    auto& vm = JSC::getVM(globalObject);
+    if (!hasListenerForUncaughtErrors(globalObject))
+        return false;
+    warnOfSkippedHook(Hook::ErrorListener);
+    if (takesUncaughtErrors(vm, globalObject->processObject())) {
+        leaveFailureToRootThread(globalObject, error, [](JSGlobalObject* globalObject, EncodedJSValue copy) { Bun__JSThreads__reportUncaught(globalObject, copy, isRejection); });
+        return true;
+    }
+    reportToRootThread(vm, JSC::copyOfFailure(globalObject, error), [](JSGlobalObject* globalObject, EncodedJSValue copy) { Bun__handleUncaughtException(globalObject, JSValue::decode(copy), isRejection); });
+    return false;
+}
+
 extern "C" int Bun__handleUncaughtException(JSC::JSGlobalObject* lexicalGlobalObject, JSC::JSValue exception, int isRejection)
 {
     // The exception can come from a node:vm context, which doesn't have its own process object.
@@ -1353,6 +1395,9 @@ extern "C" int Bun__handleUncaughtException(JSC::JSGlobalObject* lexicalGlobalOb
     auto& vm = JSC::getVM(globalObject);
     if (vm.hasPendingTerminationException()) [[unlikely]]
         return true;
+    if (JSC::isThreadWithoutHooks(vm)) [[unlikely]]
+        return isRejection ? leaveUncaughtErrorToRootThread<true>(globalObject, exception) : leaveUncaughtErrorToRootThread<false>(globalObject, exception);
+
     // The process's handlers are the realm's: they run as it, whichever Bun.ModuleGraph's error this is.
     Bun::ErrorHandlerContextScope inRealmsContext(globalObject, nullptr);
 
@@ -1465,6 +1510,8 @@ extern "C" void Bun__promises__emitUnhandledRejectionWarning(JSC::JSGlobalObject
     auto scope = DECLARE_TOP_EXCEPTION_SCOPE(vm);
     if (vm.hasPendingTerminationException()) [[unlikely]]
         return;
+    if (JSC::isThreadWithoutHooks(vm)) [[unlikely]]
+        return leaveFailureToRootThread(globalObject, JSValue::decode(reason), [](JSGlobalObject* globalObject, EncodedJSValue copy) { Bun__promises__emitUnhandledRejectionWarning(globalObject, copy, JSValue::encode(jsUndefined())); });
     auto warning = JSC::createError(globalObject, "Unhandled promise rejection. This error originated either by "
                                                   "throwing inside of an async function without a catch block, "
                                                   "or by rejecting a promise which was not handled with .catch(). "
@@ -1516,6 +1563,15 @@ extern "C" int Bun__handleUnhandledRejection(JSC::JSGlobalObject* lexicalGlobalO
     auto eventType = Identifier::fromString(vm, "unhandledRejection"_s);
     auto& wrapped = process->wrapped();
     if (wrapped.listenerCount(eventType) > 0) {
+        if (skipsHook(vm, Hook::ErrorListener)) [[unlikely]] {
+            leaveFailureToRootThread(globalObject, reason, [](JSGlobalObject* globalObject, EncodedJSValue copy) {
+                auto* promise = JSC::JSPromise::create(globalObject->vm(), globalObject->promiseStructure());
+                promise->rejectAsHandled(globalObject->vm(), JSValue::decode(copy));
+                if (!Bun__handleUnhandledRejection(globalObject, JSValue::decode(copy), promise))
+                    Bun__JSThreads__reportUncaught(globalObject, copy, true);
+            });
+            return true;
+        }
         MarkedArgumentBuffer args;
         args.append(reason);
         args.append(promise);
@@ -1548,7 +1604,7 @@ extern "C" bool Bun__emitHandledPromiseEvent(JSC::JSGlobalObject* lexicalGlobalO
             return true;
     }
     auto& wrapped = process->wrapped();
-    if (wrapped.listenerCount(eventType) > 0) {
+    if (wrapped.listenerCount(eventType) > 0 && !skipsHook(vm, Hook::RejectionHandled)) {
         MarkedArgumentBuffer args;
         args.append(promise);
         wrapped.emit(eventType, args);
@@ -2541,6 +2597,20 @@ __attribute__((minsize)) JSValue Process::emitWarning(JSC::JSGlobalObject* lexic
     VM& vm = getVM(globalObject);
     auto scope = DECLARE_THROW_SCOPE(vm);
     JSValue detail = jsUndefined();
+
+    // Only native code warns there, with strings.
+    if (JSC::isThreadWithoutHooks(vm)) [[unlikely]] {
+        MarkedArgumentBuffer parts;
+        for (JSValue part : { warning, type, code })
+            parts.append(part);
+        JSArray* list = constructArray(globalObject, static_cast<ArrayAllocationProfile*>(nullptr), parts);
+        RETURN_IF_EXCEPTION(scope, {});
+        reportToRootThread(vm, list, [](JSGlobalObject* globalObject, EncodedJSValue value) {
+            JSArray* list = asArray(JSValue::decode(value));
+            emitWarning(globalObject, list->getIndexQuickly(0), list->getIndexQuickly(1), list->getIndexQuickly(2), jsUndefined());
+        });
+        return jsUndefined();
+    }
 
     bool isDeprecationWarning = isJSValueEqualToASCIILiteral(globalObject, type, "DeprecationWarning"_s);
     RETURN_IF_EXCEPTION(scope, {});

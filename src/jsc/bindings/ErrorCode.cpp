@@ -3,6 +3,7 @@
 
 #include "ZigGlobalObject.h"
 #include "JavaScriptCore/Error.h"
+#include "BunJSThreads.h"
 #include "JavaScriptCore/ErrorType.h"
 #include "JavaScriptCore/ObjectConstructor.h"
 #include "JavaScriptCore/WriteBarrier.h"
@@ -141,6 +142,7 @@ static JSC::JSObject* createErrorPrototype(JSC::VM& vm, JSC::JSGlobalObject* glo
     prototype->putDirect(vm, vm.propertyNames->name, jsString(vm, String(name)), 0);
     prototype->putDirect(vm, WebCore::builtinNames(vm).codePublicName(), jsString(vm, String(code)), 0);
     prototype->putDirect(vm, vm.propertyNames->toString, JSC::JSFunction::create(vm, globalObject, 0, "toString"_s, NodeError_proto_toString, JSC::ImplementationVisibility::Private), 0);
+    Bun::lockPrototypeOfErrorsForThreads(vm, prototype);
 
     return prototype;
 }
@@ -548,7 +550,7 @@ void JSValueToStringSafe(JSC::JSGlobalObject* globalObject, MessageBuilder& buil
     }
     }
 
-    if (auto* object = cell->getObject(); object && describesWithoutScript()) {
+    if (auto* object = cell->getObject(); object && (describesWithoutScript() || JSC::isThreadWithoutHooks(JSC::getVM(globalObject)))) {
         appendInspectedObject(globalObject, builder, object, 0);
         return;
     }
@@ -763,7 +765,7 @@ void determineSpecificType(JSC::VM& vm, JSC::JSGlobalObject* globalObject, Messa
         builder.append(')');
         return;
     }
-    if (auto* object = cell->getObject(); object && describesWithoutScript()) {
+    if (auto* object = cell->getObject(); object && (describesWithoutScript() || JSC::isThreadWithoutHooks(vm))) {
         describeObjectWithoutScript(vm, globalObject, builder, object);
         RETURN_IF_EXCEPTION(scope, );
         return;

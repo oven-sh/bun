@@ -4,6 +4,7 @@
 #include "JSNextTickQueue.h"
 #include "SharedNative.h"
 #include <JavaScriptCore/InternalFieldTuple.h>
+#include "BunJSThreads.h"
 #include <JavaScriptCore/JSPromise.h>
 #include <JavaScriptCore/StrongInlines.h>
 #include <JavaScriptCore/VMGroup.h>
@@ -17,6 +18,11 @@ using namespace JSC;
 JSC_DEFINE_HOST_FUNCTION(jsFunctionIsOnSpawnedThread, (JSGlobalObject * globalObject, CallFrame*))
 {
     return JSValue::encode(jsBoolean(globalObject->vm().isThreadVM()));
+}
+
+JSC_DEFINE_HOST_FUNCTION(jsFunctionSkipsAsyncHooks, (JSGlobalObject * globalObject, CallFrame*))
+{
+    return JSValue::encode(jsBoolean(skipsHook(globalObject->vm(), Hook::AsyncHook)));
 }
 
 JSC_DEFINE_HOST_FUNCTION(jsFunctionIsOfAnotherThread, (JSGlobalObject * globalObject, CallFrame* callFrame))

@@ -174,7 +174,7 @@ fn image_of(keys: &Keys, bundles: &[&Bundle]) -> Named {
     }
 }
 
-/// What most programs read comes first.
+/// What most programs read comes first, and what a call reads together shares pages.
 fn assemble(keys: &Pools, text: &text::Packed, named: &[Named]) -> Vec<u8> {
     let is_late = |it: &&Named| {
         matches!(
@@ -182,7 +182,11 @@ fn assemble(keys: &Pools, text: &text::Packed, named: &[Named]) -> Vec<u8> {
             Some(("brkitr" | "coll" | "rbnf", _))
         )
     };
-    let (after, before): (Vec<_>, Vec<_>) = named.iter().partition(is_late);
+    let (after, mut before): (Vec<_>, Vec<_>) = named.iter().partition(is_late);
+    // The calendar of `Date` reads the list of zones, which ends the first item, and English, the first unit.
+    before.rotate_left(1);
+    let last = before.last().and_then(|it| it.files.last());
+    assert!(last.is_some_and(|it| it.path == "zoneinfo64.res"));
     let after_cells = FIXED_ITEMS + before.len() + text.cells.len();
     let indexed = (FIXED_ITEMS..)
         .zip(&before)

@@ -16222,6 +16222,31 @@ interface Thing { propertyB: number }
       expect(exitCode).toBe(1);
     });
 
+    // TypeScript 7.1.0-beta had a keyword `immediate` that no syntax used.
+    test("`immediate` is a name, and a misspelled keyword isn't corrected to it", async () => {
+      using dir = project({
+        "a.ts": `immediat a;
+immediateFooBar b;
+implemen c;
+implementsFooBar d;
+class C {
+  immediate e
+}
+global immediate
+`,
+      });
+      const { stdout, exitCode } = await check(dir);
+      expect(stdout).toMatchInlineSnapshot(`
+        "a.ts(1,1): error TS1434: Unexpected keyword or identifier.
+        a.ts(2,1): error TS1434: Unexpected keyword or identifier.
+        a.ts(3,1): error TS1435: Unknown keyword or identifier. Did you mean 'implements'?
+        a.ts(4,1): error TS1435: Unknown keyword or identifier. Did you mean 'implements FooBar'?
+        a.ts(6,3): error TS1434: Unexpected keyword or identifier.
+        a.ts(8,8): error TS1005: ';' expected."
+      `);
+      expect(exitCode).toBe(1);
+    });
+
     test("reports TS2536 for an invalid indexed access into a mapped type with a remapped key", async () => {
       using dir = project({
         "a.ts": `type M<T extends string> = { [K in "a" | "b" as \`\${K}\${T}\`]: K };

@@ -42,7 +42,6 @@ const KEYWORD_SUGGESTIONS: &[&[u8]] = &[
     b"from",
     b"function",
     b"get",
-    b"immediate",
     b"implements",
     b"import",
     b"infer",

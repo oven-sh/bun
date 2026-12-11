@@ -8,7 +8,7 @@ bun_core::comptime_string_set! {
     static KEYWORDS = {
         b"abstract", b"accessor", b"any", b"as", b"asserts", b"assert", b"bigint", b"boolean", b"break", b"case", b"catch", b"class",
         b"continue", b"const", b"constructor", b"debugger", b"declare", b"default", b"defer", b"delete", b"do", b"else", b"enum",
-        b"export", b"extends", b"false", b"finally", b"for", b"from", b"function", b"get", b"if", b"immediate", b"implements",
+        b"export", b"extends", b"false", b"finally", b"for", b"from", b"function", b"get", b"if", b"implements",
         b"import", b"in", b"infer", b"instanceof", b"interface", b"intrinsic", b"is", b"keyof", b"let", b"module", b"namespace",
         b"never", b"new", b"null", b"number", b"object", b"package", b"private", b"protected", b"public", b"override", b"out",
         b"readonly", b"require", b"global", b"return", b"satisfies", b"set", b"source", b"static", b"string", b"super", b"switch", b"symbol",

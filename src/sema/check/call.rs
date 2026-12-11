@@ -430,6 +430,8 @@ impl<'p, 's> Checker<'p, 's> {
     fn signature_of_flow_loop_check(&mut self, file: FileId, call: ExprId) -> Option<ResolvedCall> {
         let check = self.flow_loop_check_in_walk()?;
         let &(resolved, taint) = check.calls.get(&(file, call))?;
+        // The signature isn't stored, so nothing that this visit computes from it is stored either.
+        let taint = taint.min(check.pushed_at);
         self.taint_from(taint);
         Some(resolved)
     }

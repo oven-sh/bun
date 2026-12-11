@@ -5071,7 +5071,8 @@ impl<'p, 's> Types<'p, 's> {
     }
 
     /// `getMappedType`. A declared type has a mapper here that maps each of its outer type parameters to itself, where
-    /// tsgo has none and `instantiateType` returns the type unchanged.
+    /// tsgo has none and `instantiateType` returns the type unchanged. A mapper that isn't nil in tsgo and still maps
+    /// each of them to itself has a pair for a distributed type parameter: `Checker::identity_instantiation_mapper`.
     pub fn mapped_type(&self, id: MapperId, param: TypeId) -> TypeId {
         let TypeData::Marker(Marker::Distributed(of)) = *self.get(param) else {
             return self.map(id, param).unwrap_or(param);

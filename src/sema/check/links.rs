@@ -1,7 +1,7 @@
 //! Caches the parts of a type that tsgo stores in fields of the type and assigns on first use:
 //! `ConditionalType.checkType`, `extendsType`, `resolvedTrueType` and `resolvedFalseType`, `MappedType.constraintType`
-//! and `resolvedApparentType`, and `Type.alias`. Also caches the restrictive and permissive instantiations, which tsgo
-//! stores per type in `cachedTypes`.
+//! and `resolvedApparentType`, and `Type.alias`. Also caches the restrictive and permissive instantiations and the
+//! non-distributed form of a conditional type, which tsgo stores per type in `cachedTypes`.
 //!
 //! In this checker a conditional or mapped type is a type node plus a mapper. Deriving a part means looking up the type
 //! of a node and instantiating it. `TypeLinks` caches the derived part per type, so the next read is a single load.
@@ -47,7 +47,11 @@ pub(super) enum Kind {
 }
 
 /// Number of cells in a row. A conditional type uses all of them.
-const PARTS: usize = 4;
+const PARTS: usize = 5;
+
+/// The cell of `cachedTypes[CachedTypeKindNonDistributedConditionalType]` in the row of a conditional type, after
+/// those of `cond_piece`.
+pub(super) const NON_DISTRIBUTED_CONDITIONAL_TYPE: usize = 4;
 
 /// `restrictiveMapper`, `permissiveMapper` and `uniqueLiteralMapper`, which are the same for every type.
 #[derive(Copy, Clone, Debug)]
@@ -144,7 +148,8 @@ pub(super) struct TypeLinks {
     /// 0 if nothing is cached for the type. Otherwise (1 + the index of its row in `parts`) * 2 + its `Kind`.
     rows: ByType,
     /// Each cell is a `Packed` value, or 0 if it's empty. A conditional type's cells are indexed by the `which`
-    /// argument of `cond_piece`, a mapped type's by `MappedPart`.
+    /// argument of `cond_piece`, and `NON_DISTRIBUTED_CONDITIONAL_TYPE` follows. A mapped type's are indexed by
+    /// `MappedPart`.
     parts: Vec<[u32; PARTS]>,
     /// 0 if nothing is cached for the type. Otherwise 1 + the index of its row in `with_fixed_mappers`.
     fixed_mapper_rows: ByType,
@@ -484,10 +489,10 @@ mod tests {
         let last = MappedPart::ApparentType as usize;
         links.set_cell(mapped, Kind::Mapped, last, 50, Stored::new());
         links.set_cell(conditional, Kind::Conditional, 0, 60, Stored::new());
-        let row = |ty, kind| [0, 1, 2, 3].map(|at| links.cell(ty, kind, at));
-        assert_eq!(row(conditional, Kind::Conditional), [60, 0, 40, 0]);
+        let row = |ty, kind| [0, 1, 2, 3, 4].map(|at| links.cell(ty, kind, at));
+        assert_eq!(row(conditional, Kind::Conditional), [60, 0, 40, 0, 0]);
         assert_eq!(row(conditional, Kind::Mapped), [0; PARTS]);
-        assert_eq!(row(mapped, Kind::Mapped), [0, 50, 0, 0]);
+        assert_eq!(row(mapped, Kind::Mapped), [0, 50, 0, 0, 0]);
         assert_eq!(row(mapped, Kind::Conditional), [0; PARTS]);
         assert_eq!(row(TypeId(8), Kind::Mapped), [0; PARTS]);
     }

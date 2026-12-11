@@ -2516,20 +2516,39 @@ impl<'p, 's> Checker<'p, 's> {
     }
 
     fn derive_cond_piece(&mut self, t: TypeId, which: usize) -> TypeId {
-        let (file, _, mut mapper, nodes) = self.cond_origin(t);
+        let (file, _, mapper, nodes) = self.cond_origin(t);
         let declared = self.type_from_node(file, nodes[which]);
-        // `getConstraintOfDistributiveConditionalType` of a declared type maps the check type to its constraint, the
-        // type parameter itself. Unlike the declared type, the result has a mapper in tsgo. See `Types::mapped_type`.
-        if matches!(*self.data(t), TypeData::Cond { for_constraint, .. } if for_constraint != MapperId::IDENTITY)
-            && (self.types().mapping(mapper).iter()).all(|pair| pair.0 == pair.1)
-        {
-            let check = self.type_from_node(file, nodes[0]);
-            let mut pairs: SmallVec<[(TypeId, TypeId); 8]> =
-                SmallVec::from_slice(self.types().mapping(mapper));
-            pairs.push((check, self.non_distributed(check)));
-            mapper = self.types().mapper_of(&pairs);
-        }
         self.instantiate(declared, mapper)
+    }
+
+    /// `getNonDistributedConditionalType`: the conditional type `t` with the distributed form of its check type
+    /// mapped back to the type parameter. `cachedTypes` has the result, so only the first call instantiates.
+    pub(super) fn non_distributed_conditional_type(&mut self, t: TypeId) -> TypeId {
+        let check = self.cond_check(t);
+        let type_parameter = self.non_distributed(check);
+        if type_parameter == check {
+            return t;
+        }
+        let part = links::NON_DISTRIBUTED_CONDITIONAL_TYPE;
+        if let Some(cached_value) = self.cached_part(t, links::Kind::Conditional, part) {
+            return cached_value;
+        }
+        // `newSimpleTypeMapper(typeParameter, typeParameter)`: a mapper that changes no type argument. A mapper of
+        // identity pairs is no mapper here, so this one has the pair of an identity instantiation instead: see
+        // `identity_instantiation_mapper`.
+        let mapper = self.types().mapper_of(&[(check, type_parameter)]);
+        self.derive_part(
+            (t, links::Kind::Conditional, part),
+            |c| {
+                let instantiated = c.instantiate(t, mapper);
+                // The identity instantiation of a conditional type stays deferred, unless a limit ends it.
+                match c.data(instantiated) {
+                    TypeData::Cond { .. } => instantiated,
+                    _ => t,
+                }
+            },
+            |c| c.is_mapper_idle(mapper),
+        )
     }
 
     pub(super) fn cond_check(&mut self, t: TypeId) -> TypeId {
@@ -2649,6 +2668,10 @@ impl<'p, 's> Checker<'p, 's> {
             return None;
         }
         let with_constraint = self.prepend_type_mapping(param, constraint, mapper);
+        // `prependTypeMapping` returns a mapper even where `t` has none and the constraint is the type parameter: see
+        // `identity_instantiation_mapper`.
+        let conditional = self.hir(file).node(node);
+        let with_constraint = self.identity_instantiation_mapper(file, conditional, with_constraint);
         let instantiated = self.conditional_type_uncached(file, node, with_constraint, true, None);
         (!instantiated.is_never()).then_some(instantiated)
     }
@@ -6432,6 +6455,10 @@ impl<'p, 's> Checker<'p, 's> {
                 if self.cond_distributes_over(source).is_some()
                     == self.cond_distributes_over(target).is_some()
                 {
+                    let (source, target) = (
+                        self.non_distributed_conditional_type(source),
+                        self.non_distributed_conditional_type(target),
+                    );
                     let mut result = Ternary::TRUE;
                     for which in 0..4 {
                         let (s, t) = (
@@ -6962,6 +6989,13 @@ impl<'p, 's> Checker<'p, 's> {
                     return Ternary::MAYBE;
                 }
                 if matches!(self.data(target), TypeData::Cond { .. }) {
+                    // The pieces of a distributive conditional type that isn't instantiated reference the
+                    // distributed form of the check type. Both sides are compared in the other form, so that
+                    // the result doesn't depend on whether a side is instantiated.
+                    let (source, target) = (
+                        self.non_distributed_conditional_type(source),
+                        self.non_distributed_conditional_type(target),
+                    );
                     // `T1 extends U1 ? X1 : Y1` is related to `T2 extends U2 ? X2 : Y2` if one of
                     // `T1` and `T2` is related to the other, `U1` and `U2` are identical, `X1` is
                     // related to `X2` and `Y1` is related to `Y2`.

@@ -2927,11 +2927,12 @@ impl<'p, 's> Checker<'p, 's> {
     }
 
     /// `compareTypeLists` of the types that two mappers map to, in the declaration order of the
-    /// type parameters.
+    /// type parameters. A pair for which `is_distributed_pair` is no type argument.
     fn compare_targets_of_type_mappers(&self, x: MapperId, y: MapperId) -> std::cmp::Ordering {
         let targets = |mapper: MapperId| -> Vec<TypeId> {
             let pairs = self.mapping_in_declaration_order(mapper);
-            pairs.iter().map(|pair| pair.1).collect()
+            let type_arguments = pairs.iter().filter(|pair| !self.is_distributed_pair(**pair));
+            type_arguments.map(|pair| pair.1).collect()
         };
         self.compare_type_lists(&targets(x), &targets(y))
     }

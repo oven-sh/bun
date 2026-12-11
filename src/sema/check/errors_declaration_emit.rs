@@ -865,10 +865,14 @@ impl<'p, 's> Checker<'p, 's> {
         // The `declarationLinks` of a new `EmitResolver`: aliases that an earlier run of the transformer made visible
         // (`addVisibleAlias`) aren't visible when this one starts.
         self.emit_resolver_links.visibility.clear();
-        // All these queries run after everything is checked, so a cycle through here isn't reported as an error.
+        // All these queries run after everything is checked, so a cycle through here isn't reported as an error. With
+        // `noCheck` nothing is checked: they are the first to ask, as in TypeScript, and a cycle is one there too.
         let saved = self.relation_too_complex;
         let reported = self.reported.len();
-        self.eager.push(self.stack.len());
+        let asks_first = files.options.no_check;
+        if !asks_first {
+            self.eager.push(self.stack.len());
+        }
         let (text, found, isolated_declarations) = {
             let mut emit = DeclarationEmit::new(self, file);
             if writes {
@@ -883,7 +887,9 @@ impl<'p, 's> Checker<'p, 's> {
                 emit.tracker.isolated_declarations,
             )
         };
-        self.eager.pop();
+        if !asks_first {
+            self.eager.pop();
+        }
         self.relation_too_complex = saved;
         // `getDeclarationDiagnostics` returns the transformer's diagnostics. The checker's are read by
         // `checkSourceFile`, which has already run.

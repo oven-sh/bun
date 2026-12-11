@@ -232,9 +232,10 @@ impl Checker<'_, '_> {
     }
 
     /// True if `transform_before_check` asks anything about `file`: `Emit` comes before the check, and `file` is
-    /// checked.
+    /// checked. `emitJSFile` asks the same of a program with `noCheck`, which checks no file.
     pub fn is_transformed_before_check(&self, file: FileId) -> bool {
-        self.emits_first() && self.reports_semantic_errors(file) && self.elides_imports(file)
+        let is_checked = self.reports_semantic_errors(file) || self.files().options.no_check;
+        self.emits_first() && is_checked && self.elides_imports(file)
     }
 
     /// `Program.Emit` where it comes before the check (`Options::emits_first`): `emitter.transform` runs for every file

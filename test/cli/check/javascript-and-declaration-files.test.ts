@@ -1,5 +1,5 @@
 // JavaScript files and declaration files: signatures and casts made from JSDoc tags, properties assigned in constructors,
-// CommonJS files that require themselves, globals of modules, and names in augmentations.
+// CommonJS files that require themselves, globals of modules, and names in augmentations and in merged namespaces.
 import { expect, test } from "bun:test";
 import { bunEnv, bunExe, tempDir } from "harness";
 import { run } from "../../aot/harness/run";
@@ -201,6 +201,27 @@ export const t: string = N.kind;
       "lib.ts(1,14) TS2451",
       "lib.ts(3,14) TS2451",
     ],
+  ],
+  // An expression reads the constant of its own block, also from a namespace inside. The initializer of an enum member
+  // reads the constant that the merged namespace exports, which is the other file's.
+  [
+    "names of a namespace that can't merge with another script's",
+    {},
+    {
+      "a.ts": `namespace Outer { export const other = 2; }
+`,
+      "b.ts": `namespace Outer {
+  export const other = 1;
+  export const own: 1 = other;
+  export enum E { A = other }
+  export namespace N { export const own: 1 = other; export enum F { A = other } }
+}
+const a: 2 = Outer.E.A;
+const b: 2 = Outer.N.F.A;
+const c: 1 = Outer.E.A;
+`,
+    },
+    ["a.ts(1,32) TS2451", "b.ts(2,16) TS2451", "b.ts(9,7) TS2322"],
   ],
   [
     "names that an augmentation finds in the module",

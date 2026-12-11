@@ -3235,7 +3235,16 @@ impl<'p, 's> Checker<'p, 's> {
             // `resolveName(e, name, meaning)`. The binder has already resolved the value meaning of
             // an identifier.
             ExprKind::Ident(name) if meaning == SymFlags::VALUE => {
-                self.resolve_identifier(file, e, name, false).ok()??
+                let found = self.resolve_identifier(file, e, name, false).ok()??;
+                // Without `SymbolFlagsExportValue` the local symbol of an export isn't found, and the name is what the
+                // merged module or namespace exports: another declaration's, where the two couldn't merge.
+                match self.files().is_rejected_export(found) {
+                    true => {
+                        let scope = self.enclosing_scope_of_expr(file, e);
+                        self.files().resolve_name(file, scope, name, meaning)?
+                    }
+                    false => found,
+                }
             }
             ExprKind::Ident(name) => {
                 let scope = self.enclosing_scope_of_expr(file, e);

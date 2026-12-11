@@ -646,7 +646,9 @@ for (let [gcTick, label] of [
           }
           expect(proc.exitCode).toBeNull();
 
-          expect((await stdout.text()).length).toBe(SIZE);
+          const output = await stdout.text();
+          expect(output.length).toBe(SIZE);
+          expect(output).toBe(Buffer.alloc(SIZE, 97).toString());
           expect(await proc.exited).toBe(0);
         });
 

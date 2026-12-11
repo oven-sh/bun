@@ -26,9 +26,9 @@ use bun_aot::report::SourceTexts;
 use bun_aot::statistics::{Stage, Statistics};
 use bun_ast::Log;
 use bun_options_types::aot_options::AotOptions;
-use bun_resolver::compiled_program::public_path_with_slashes;
 use bun_resolver::package_names::{
-    BuildPaths, FurtherPackageName, PackageName, PathAlias, add_hidden_names, add_written_names,
+    BuildPaths, BuildPathsWithSlashes, FurtherPackageName, PackageName, PathAlias,
+    add_hidden_names, add_written_names,
 };
 use bun_sema_driver::Libs;
 use bun_sort::SharedSort;
@@ -41,7 +41,6 @@ pub use paths::FileIdentity;
 pub use services::FileFinder;
 pub use services::FilesForFileSystem;
 use services::{BundlerServices, NamesWanted, is_at_or_below};
-use std::borrow::Cow;
 
 pub struct PluginSetup<'a> {
     pub plugins: NonNull<JSBundlerPlugin>,
@@ -234,15 +233,11 @@ pub fn build(request: AotBuildRequest<'_, '_>) -> Result<AotBuild, AotBuildFailu
             let entry_points: Vec<BuildPaths<'_>> = entry_points
                 .map(|it| paths(&it.source_path, &it.public_path))
                 .collect();
-            let written = &compilation.names_of_worker_files;
-            let public_paths: Vec<Cow<'_, [u8]>> = (written.iter())
-                .map(|it| public_path_with_slashes(module_prefix, &it.public_path))
-                .collect();
-            let written: Vec<BuildPaths<'_>> = (written.iter().zip(&public_paths))
-                .map(|(it, public_path)| paths(&it.source_path, public_path))
-                .collect();
+            let written = compilation.names_of_worker_files.iter();
+            let written = written.map(|it| paths(&it.source_path, &it.public_path));
+            let written = BuildPathsWithSlashes::new(module_prefix, written);
             let names = found_beside_engine.of_entry_points_and_folders;
-            let names = add_written_names(names, &written, &entry_points);
+            let names = add_written_names(names, &written.to_vec(), &entry_points);
             (names, found_beside_engine.path_aliases)
         }
         Ok(_) | Err(_) => (Vec::new(), Vec::new()),

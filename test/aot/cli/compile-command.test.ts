@@ -3,6 +3,7 @@ import { existsSync, readFileSync, rmSync } from "fs";
 import { bunEnv, bunExe, isWindows, tempDirWithBunTypes as tempDir } from "harness";
 import { join } from "path";
 import { canTrim } from "../../bundler/compile-trim-features";
+import { isHardened } from "../hardened";
 import { built, slot, spawned } from "../harness/commands";
 import "../harness/real-executables";
 import { describe, test } from "../supported";
@@ -107,7 +108,9 @@ const rejected: [string[], string][] = [
   ],
   [
     ["compile", "--compile-in-place", `--target=${otherPaths}`],
-    "--compile-in-place keeps the paths of this machine, so it can't build for Windows on another operating system, or the other way around",
+    isHardened
+      ? "bun compile can't cross-compile in this build of Bun. It only builds for the platform it runs on"
+      : "--compile-in-place keeps the paths of this machine, so it can't build for Windows on another operating system, or the other way around",
   ],
   [
     ["compile", "--aot-type-errors=warn"],

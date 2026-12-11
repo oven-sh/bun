@@ -16,11 +16,11 @@ use bun_core::scoped::SetForScope;
 use bun_js_parser::{Define, ExpandedImportMetaGlob};
 use bun_paths::{Path, to_native_in_place};
 use bun_react_compiler::Observer;
-use bun_resolver::compiled_program::{RefusedData, encode_refused_data, public_path_with_slashes};
+use bun_resolver::compiled_program::{RefusedData, encode_refused_data};
 use bun_resolver::options::{ExternalModules, Packages};
 use bun_resolver::package_json::Status;
 use bun_resolver::package_names::{
-    BuildPaths, FurtherPackageName, PackageName, PathAlias, RefusedName,
+    BuildPaths, BuildPathsWithSlashes, FurtherPackageName, PackageName, PathAlias, RefusedName,
 };
 use bun_resolver::{DataURL, GlobalCache, Resolver, ResultUnion};
 use bun_sema::atom::Interner;
@@ -644,20 +644,18 @@ impl SourceProvider for BundlerServices {
             public_path,
         };
         // The resolver goes by the separators of this machine, among which is the slash.
-        let with_slashes = |path| public_path_with_slashes(&self.context.module_prefix, path);
-        let entry_points: Vec<_> = (paths.entry_points.iter())
-            .map(|it| (&it.source_path, with_slashes(&it.public_path)))
-            .collect();
-        let entry_points: Vec<BuildPaths<'_>> =
-            entry_points.iter().map(|it| pair(it.0, &it.1)).collect();
-        let folders: Vec<_> = (paths.folders.iter())
-            .map(|it| (&it.source_path, with_slashes(&it.public_path)))
-            .collect();
-        let folders: Vec<BuildPaths<'_>> = folders.iter().map(|it| pair(it.0, &it.1)).collect();
-        let files: Vec<_> = (paths.program_files.iter())
-            .map(|it| (&it.source_path, with_slashes(&it.public_path)))
-            .collect();
-        let files: Vec<BuildPaths<'_>> = files.iter().map(|it| pair(it.0, &it.1)).collect();
+        let prefix = &self.context.module_prefix;
+        let entry_points = paths.entry_points.iter();
+        let entry_points = entry_points.map(|it| pair(&it.source_path, &it.public_path));
+        let entry_points = BuildPathsWithSlashes::new(prefix, entry_points);
+        let folders = paths.folders.iter();
+        let folders = folders.map(|it| pair(&it.source_path, &it.public_path));
+        let folders = BuildPathsWithSlashes::new(prefix, folders);
+        let files = paths.program_files.iter();
+        let files = files.map(|it| pair(&it.source_path, &it.public_path));
+        let files = BuildPathsWithSlashes::new(prefix, files);
+        let (entry_points, folders, files) =
+            (entry_points.to_vec(), folders.to_vec(), files.to_vec());
         // SAFETY: the front end has ended, so no thread resolves or loads; `build`, which owns the carrier, waits in `bun_aot::compile`.
         // The compiler has its own log, so no other thread uses `resolver.log`.
         let resolver = unsafe {

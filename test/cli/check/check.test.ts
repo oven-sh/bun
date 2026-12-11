@@ -2693,6 +2693,22 @@ ${[...notRelative, ...twoStars].join(",\n")} } }, "files": ["a.ts"] }`,
     }
   });
 
+  // Only the first object of an array is the configuration. The file that closes the cycle is converted once more,
+  // whole, so the `?` in the second object is an error too.
+  test("converts the whole tsconfig file that closes an `extends` cycle", async () => {
+    using dir = tempDir("bun-check", {
+      "a.ts": `const sentinel: number = "";\n`,
+      "tsconfig.json": `[{ "compilerOptions": { "noEmit": true, "types": [], "lib": ["es5"] }, "extends": "./tsconfig.json", "files"?: ["a.ts"] },\n{ "later"?: {} }]`,
+    });
+    const { stdout } = await check(dir);
+    expect(stdout.replaceAll(inPathKey(dir), "<dir>").split("\n")).toEqual([
+      `error TS18000: Circularity detected while resolving configuration: <dir>/tsconfig.json -> <dir>/tsconfig.json`,
+      `a.ts(1,7): error TS2322: Type 'string' is not assignable to type 'number'.`,
+      `tsconfig.json(1,109): error TS8009: The '?' modifier can only be used in TypeScript files.`,
+      `tsconfig.json(2,10): error TS8009: The '?' modifier can only be used in TypeScript files.`,
+    ]);
+  });
+
   // The shared file is parsed once for all of them. The expected output is `tsc -b`'s.
   describe("projects of a build that extend the same tsconfig file", () => {
     const common = `"strict": true, "composite": true, "emitDeclarationOnly": true, "types": [], "lib": ["es5"]`;
@@ -2795,6 +2811,21 @@ ${[...notRelative, ...twoStars].join(",\n")} } }, "files": ["a.ts"] }`,
             `b.json(2,1): error TS5023: Unknown compiler option 'nope'.`,
             `error TS18000: Circularity detected while resolving configuration: <dir>/a.json -> <dir>/b.json -> <dir>/a.json`,
           ]),
+        ],
+      ],
+      [
+        // The solution extends itself. The file that closes the cycle is converted once more, after TS18000.
+        "report a `?` in the file that closes an `extends` cycle again",
+        {
+          "base.json": `{ "compilerOptions": { ${common} } }`,
+          ...projects([own(`"../base.json"`)], bad),
+          "tsconfig.json": `{ "extends": "./tsconfig.json", "files"?: [], "references": [{ "path": "./p0" }] }`,
+        },
+        [
+          badAssignment(0),
+          `tsconfig.json(1,40): error TS8009: The '?' modifier can only be used in TypeScript files.`,
+          `error TS18000: Circularity detected while resolving configuration: <dir>/tsconfig.json -> <dir>/tsconfig.json`,
+          `tsconfig.json(1,40): error TS8009: The '?' modifier can only be used in TypeScript files.`,
         ],
       ],
       [

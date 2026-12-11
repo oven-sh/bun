@@ -38,6 +38,12 @@ pub enum ParseError {
     Clear,
 }
 
+fn unquote(value: &[u8]) -> &[u8] {
+    (value.strip_prefix(b"\""))
+        .and_then(|value| value.strip_suffix(b"\""))
+        .unwrap_or(value)
+}
+
 /// Parse the first usable `h3` alternative out of an `Alt-Svc` field-value, or
 /// `None` if none / `clear`. Tolerant of extra whitespace and unknown params.
 ///
@@ -80,10 +86,7 @@ pub(crate) fn parse(field_value: &[u8]) -> Result<Option<Entry>, ParseError> {
         }
 
         // alt-authority is a quoted-string: `":443"` or `"host:443"`.
-        let mut auth = strings::trim(&alternative[eq + 1..], b" \t");
-        if auth.len() >= 2 && auth[0] == b'"' && auth[auth.len() - 1] == b'"' {
-            auth = &auth[1..auth.len() - 1];
-        }
+        let auth = unquote(strings::trim(&alternative[eq + 1..], b" \t"));
         let Some(colon) = strings::last_index_of_char(auth, b':') else {
             continue;
         };
@@ -109,7 +112,8 @@ pub(crate) fn parse(field_value: &[u8]) -> Result<Option<Entry>, ParseError> {
             };
             let peq = peq as usize;
             if strings::eql_case_insensitive_ascii(&param[..peq], b"ma", true) {
-                result.ma = strings::parse_int::<u32>(&param[peq + 1..], 10).unwrap_or(result.ma);
+                let seconds = unquote(strings::trim(&param[peq + 1..], b" \t"));
+                result.ma = strings::parse_int::<u32>(seconds, 10).unwrap_or(result.ma);
             }
             // `persist` and unknown parameters are ignored (§3.1).
         }
@@ -174,12 +178,12 @@ fn sweep_expired(now: i64) {
 
 /// Remember (or refresh / clear) the h3 alternative for `origin_host:origin_port`
 /// from a received `Alt-Svc` field-value. Runs on the HTTP thread inside
-/// `handleResponseMetadata`.
+/// `handleResponseMetadata`. Returns whether the field names one.
 #[inline(never)]
-pub(crate) fn record(origin_host: &[u8], origin_port: u16, field_value: &[u8]) {
+pub(crate) fn record(origin_host: &[u8], origin_port: u16, field_value: &[u8]) -> bool {
     let mut buf = [0u8; 256 + 8];
     if origin_host.len() > 256 {
-        return;
+        return false;
     }
     let k = key(&mut buf, origin_host, origin_port);
 
@@ -190,9 +194,9 @@ pub(crate) fn record(origin_host: &[u8], origin_port: u16, field_value: &[u8]) {
             // `clear`
             cache().remove(k);
             bun_core::scoped_log!(h3_client, "alt-svc clear {}", bstr::BStr::new(k));
-            return;
+            return false;
         }
-        Ok(None) => return,
+        Ok(None) => return false,
         Ok(Some(e)) => e,
     };
 
@@ -200,7 +204,7 @@ pub(crate) fn record(origin_host: &[u8], origin_port: u16, field_value: &[u8]) {
     if cache().len() >= MAX_ENTRIES && !cache().contains_key(k) {
         sweep_expired(now);
         if cache().len() >= MAX_ENTRIES {
-            return;
+            return true;
         }
     }
     // The origin repeats the header on every response, which says nothing new about the alternative.
@@ -224,6 +228,15 @@ pub(crate) fn record(origin_host: &[u8], origin_port: u16, field_value: &[u8]) {
         entry.port,
         entry.ma
     );
+    true
+}
+
+/// Forgets the alternative of an origin whose response advertises others (RFC 7838 §3.1).
+pub(crate) fn forget(origin_host: &[u8], origin_port: u16) {
+    let mut buf = [0u8; 256 + 8];
+    if origin_host.len() <= 256 {
+        cache().remove(key(&mut buf, origin_host, origin_port));
+    }
 }
 
 /// Look up a previously-advertised h3 alternative for `origin_host:origin_port`.

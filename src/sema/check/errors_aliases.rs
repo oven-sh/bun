@@ -17,7 +17,7 @@ use super::errors_operators::language_version;
 use super::explain::NOWHERE;
 use super::sink::{NO_DIRECTIVE, held};
 use super::*;
-use crate::bind::{ClassOwner, Decl, Parent, PatParent, SymbolId};
+use crate::bind::{AssignmentKind, ClassOwner, Decl, Parent, PatParent, SymbolId};
 use crate::content_mapper::{
     extension_rewrite, filter_extension_rewrites, rewrite_extension, should_rewrite_extension,
 };
@@ -213,24 +213,28 @@ impl Checker<'_, '_> {
         options.emits_first && !options.no_emit_on_error
     }
 
-    /// `emitJSFile`, `sourceFileMayBeEmitted`, `GetIsolatedModules`: true if `ConstEnumInliningTransformer` runs on
-    /// `file`. A JavaScript file is left out, because whether one is emitted depends on `outDir`.
-    fn inlines_const_enums(&self, file: FileId) -> bool {
+    /// `emitJSFile`, `sourceFileMayBeEmitted`: true if `ImportElisionTransformer` runs on `file`. A JavaScript file is
+    /// left out, because whether one is emitted depends on `outDir`.
+    fn elides_imports(&self, file: FileId) -> bool {
         let (files, hir) = (self.files(), self.hir(file));
         let (options, module) = (self.module_options(file), files.module(file));
         !options.no_emit
             && !options.emit_declaration_only
-            && !options.isolated_modules
             && !options.verbatim_module_syntax
             && matches!(hir.kind, FileKind::Ts | FileKind::Tsx)
             && !hir.is_js
             && !module.is_from_external_library
     }
 
+    /// `GetIsolatedModules`: true if `ConstEnumInliningTransformer` runs on `file` too.
+    fn inlines_const_enums(&self, file: FileId) -> bool {
+        self.elides_imports(file) && !self.module_options(file).isolated_modules
+    }
+
     /// True if `transform_before_check` asks anything about `file`: `Emit` comes before the check, and `file` is
     /// checked.
     pub fn is_transformed_before_check(&self, file: FileId) -> bool {
-        self.emits_first() && self.reports_semantic_errors(file) && self.inlines_const_enums(file)
+        self.emits_first() && self.reports_semantic_errors(file) && self.elides_imports(file)
     }
 
     /// `Program.Emit` where it comes before the check (`Options::emits_first`): `emitter.transform` runs for every file
@@ -239,8 +243,8 @@ impl Checker<'_, '_> {
     /// is in the checker's caches when an earlier file is checked.
     ///
     /// `files`: those for which `is_transformed_before_check`, in program order. Call it in a task of its own, which
-    /// commits before the first file is checked. It asks what `emitJSFile` asks (`inline_const_enums`). What
-    /// `emitDeclarationFile` asks still follows each file's check.
+    /// commits before the first file is checked. It asks what `emitJSFile` asks (`mark_linked_references`,
+    /// `inline_const_enums`). What `emitDeclarationFile` asks still follows each file's check.
     pub fn transform_before_check(&mut self, files: &[FileId]) {
         self.save_deferred_diagnostics = true;
         let logged = self.task.diagnostics.len();
@@ -251,6 +255,7 @@ impl Checker<'_, '_> {
                 let trees = self.module_trees(file);
                 self.task.own.add_private_bodies(file, trees);
             }
+            self.mark_linked_references(file);
             self.inline_const_enums(file);
         }
         self.call_deferred_diagnostics(logged);
@@ -259,6 +264,125 @@ impl Checker<'_, '_> {
         let origins = self.circular_constraint_origins.iter();
         let origins = origins.filter(|it| !it.0.is_local()).copied();
         (self.p.circular_constraint_origins_of_transforms.lock()).extend(origins);
+    }
+
+    /// `ImportElisionTransformer`, which `emitJSFile` runs before the transformer of `inline_const_enums`:
+    /// `MarkLinkedReferencesRecursively` calls `markLinkedReferences` on every node of the file, a node before its
+    /// children. This is what that asks about the expressions. The lookup of an identifier resolves the alias that it
+    /// finds under the name (`markIdentifierAliasReferenced`). The identifier on the left of a property access is
+    /// checked, and the property is looked up in its type (`markPropertyAliasReferenced`). So the imports of a file
+    /// are resolved in the order in which the file refers to them, before an access is checked as a whole. What it
+    /// asks about an export specifier, an `export import`, the JSX factory and the types that decorators record is
+    /// left to the check of the file.
+    pub(super) fn mark_linked_references(&mut self, file: FileId) {
+        if !self.elides_imports(file) {
+            return;
+        }
+        let (hir, bound) = (self.hir(file), self.bound(file));
+        let index = self.exprs_by_kind(file);
+        let identifiers = bound.alias_idents.iter().chain(bound.free_idents.iter());
+        let accesses = index.of(ExprTag::Dot).iter().copied();
+        let mut nodes: Vec<ExprId> = (identifiers.map(|identifier| identifier.0))
+            .chain(accesses)
+            .filter(|&e| {
+                !bound.is_unchecked(e.idx())
+                    && !hir.is_in_with(hir[e].pos)
+                    && !hir.is_ambient(hir.node(e))
+            })
+            .collect();
+        // If two start at the same position, the outer one was created last.
+        nodes.shared_sort_by_key(|&e| (self.start_of(file, e), std::cmp::Reverse(e)));
+        // An access in a type query is part of a type node. `shouldMarkIdentifierAliasReferenced`: the identifier on
+        // the left of any other is asked about with the access.
+        let is_marked_access = |access: ExprId, left: ExprId| {
+            matches!(hir[left].kind, ExprKind::Ident(_))
+                && !is_parenthesized(hir, left)
+                && !bound.is_in_type_query(access)
+        };
+        for e in nodes {
+            match hir.checked_kind(e) {
+                ExprKind::Dot { obj, name, .. } if is_marked_access(e, obj) => {
+                    self.mark_property_alias_referenced(file, e, obj, name);
+                }
+                ExprKind::Ident(name) => {
+                    let is_left_of_access = matches!(bound.parent_of_expr(e), Parent::Expr(parent)
+                        if matches!(hir.checked_kind(parent), ExprKind::Dot { obj, .. }
+                            if obj == e && is_marked_access(parent, e)));
+                    if !is_left_of_access {
+                        self.mark_identifier_alias_referenced(file, e, name);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// `markIdentifierAliasReferenced` for the identifier `e`: `getResolvedSymbol`, in which `getSymbol` asks for the
+    /// flags of an alias that it finds under the name. That resolves the alias.
+    fn mark_identifier_alias_referenced(&mut self, file: FileId, e: ExprId, name: Atom) {
+        let (files, local) = (self.files(), self.bound(file).symbol_of_expr(e));
+        let found = match local.is_some() {
+            true => Some(files.sym(file, local)),
+            false => self.resolve_identifier(file, e, name, true).ok().flatten(),
+        };
+        if let Some(symbol) = found
+            && files.flags(symbol).contains(SymFlags::ALIAS)
+            && !(files.flags(symbol)).intersects(SymFlags::VALUE | SymFlags::EXPORT_VALUE)
+        {
+            self.resolve_alias(symbol);
+        }
+    }
+
+    /// `markPropertyAliasReferenced` for the property access `e`, which is `obj.name` with an identifier `obj`.
+    fn mark_property_alias_referenced(&mut self, file: FileId, e: ExprId, obj: ExprId, name: Atom) {
+        let (hir, options) = (self.hir(file), self.module_options(file));
+        let ExprKind::Ident(left) = hir[obj].kind else {
+            return;
+        };
+        // `getResolvedSymbol(left)`
+        if self.symbol_of_identifier(file, obj, left).is_none() {
+            return;
+        }
+        // The value of a `const enum` member isn't inlined then, and no type is asked for.
+        if options.isolated_modules
+            || options.preserve_const_enums && self.is_export_or_export_expression(file, e)
+        {
+            self.mark_identifier_alias_referenced(file, obj, left);
+            return;
+        }
+        let left_type = self.type_of_expr(file, obj);
+        if self.is_any(left_type) || left_type == TypeId::SILENT_NEVER {
+            return;
+        }
+        let is_assigned =
+            self.bound(file).get_assignment_target_kind(hir, e) != AssignmentKind::None;
+        let left_type = match is_assigned || self.is_called(file, e) {
+            true => self.get_widened_type(left_type),
+            false => left_type,
+        };
+        let apparent_type = self.apparent_type(left_type);
+        let _ = self.get_property_of_type(apparent_type, name);
+    }
+
+    /// `isExportOrExportExpression` for the property access `e`: it is the expression of an `export =` or of an
+    /// `export default`, or the left side of an access that is.
+    fn is_export_or_export_expression(&self, file: FileId, e: ExprId) -> bool {
+        let (hir, bound) = (self.hir(file), self.bound(file));
+        let mut top = e;
+        while !is_parenthesized(hir, top) {
+            match bound.parent_of_expr(top) {
+                Parent::Expr(parent) if matches!(hir.checked_kind(parent), ExprKind::Dot { obj, .. } if obj == top) =>
+                {
+                    top = parent;
+                }
+                Parent::Stmt(s) => {
+                    return s.is_some()
+                        && matches!(hir[s].kind, StmtKind::ExportAssign(x) | StmtKind::ExportDefault(x) if x == top);
+                }
+                _ => return false,
+            }
+        }
+        false
     }
 
     /// `ConstEnumInliningTransformer`, the last transformer of `emitJSFile`: `GetConstantValue` calls

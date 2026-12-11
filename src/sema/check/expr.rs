@@ -3312,7 +3312,7 @@ impl<'p, 's> Checker<'p, 's> {
 
     /// `isMethodAccessForCall`. A call doesn't see through `x!`.
     #[inline(always)]
-    fn is_called(&self, file: FileId, e: ExprId) -> bool {
+    pub(super) fn is_called(&self, file: FileId, e: ExprId) -> bool {
         let hir = self.hir(file);
         matches!(self.bound(file).parent_of_expr(e), Parent::Expr(parent)
             if matches!(hir[parent].kind, ExprKind::Call(c) | ExprKind::New(c) if hir[c].callee == e))

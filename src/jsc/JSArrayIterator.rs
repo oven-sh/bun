@@ -11,10 +11,14 @@ pub struct JSArrayIterator<'a> {
 }
 
 impl<'a> JSArrayIterator<'a> {
-    /// Iterating straight out of the butterfly (see `fast`), so `next()`
-    /// cannot run user JS.
-    pub fn is_fast(&self) -> bool {
-        self.fast.is_some()
+    /// An array of the same elements whose iteration runs no user JS and gives the same values every
+    /// time, until user JS runs. With threads it is a copy.
+    pub fn stable_array(&self) -> Option<JSValue> {
+        if crate::js_threads::enabled() {
+            let copy = Bun__JSArray__tryCopyWithoutHoles(self.array, self.global);
+            return (!copy.is_empty()).then_some(copy);
+        }
+        self.fast.map(|_| self.array)
     }
 
     pub fn init(value: JSValue, global: &'a JSGlobalObject) -> JsResult<JSArrayIterator<'a>> {
@@ -73,6 +77,7 @@ impl<'a> JSArrayIterator<'a> {
 }
 
 unsafe extern "C" {
+    safe fn Bun__JSArray__tryCopyWithoutHoles(value: JSValue, global: &JSGlobalObject) -> JSValue;
     safe fn Bun__JSArray__getContiguousVector(value: JSValue, out_len: &mut u32) -> *const JSValue;
     // safe: by-value `JSValue`/`u32`; `elements` is only pointer-compared against
     // the array's current butterfly storage (bindings.cpp `== expected`), never

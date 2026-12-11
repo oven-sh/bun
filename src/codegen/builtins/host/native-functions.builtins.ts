@@ -35,15 +35,6 @@ const writesToStandardDescriptor = {
   implementation: b.hostCall,
 } satisfies b.FunctionField;
 
-// Which thread runs the code is external state: an `await` can change it.
-const answersAsyncContext = {
-  returns: b.object,
-  capability: "none",
-  uses: { this: [b.returnedFrom(asyncContextCell)] },
-  reads: externalState,
-  implementation: b.hostCall,
-} satisfies b.FunctionField;
-
 const locksOrUnlocks = {
   args: { object: b.any },
   returns: b.undefined,
@@ -375,8 +366,12 @@ export default b.declarations(
     reads: externalState,
     implementation: b.hostCall,
   }),
-  b.static(cpp("InternalThreads.cpp", "jsFunctionAsyncContextOfMainThread"), answersAsyncContext),
-  b.static(cpp("InternalThreads.cpp", "jsFunctionAsyncContextOfThisThread"), answersAsyncContext),
+  b.static(cpp("InternalThreads.cpp", "jsFunctionAsyncContextOfMainThread"), {
+    returns: b.object,
+    capability: "none",
+    uses: { this: [b.returnedFrom(asyncContextCell)] },
+    implementation: b.hostCall,
+  }),
   b.static(cpp("InternalThreads.cpp", "jsFunctionIsOnSpawnedThread"), {
     returns: b.bool,
     capability: "none",

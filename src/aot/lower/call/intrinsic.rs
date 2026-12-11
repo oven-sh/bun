@@ -20,9 +20,6 @@ use crate::lower::expression::{Evaluation, ShortCircuit};
 use crate::lower::member::{self, PropertyName};
 use crate::lower::{FileLowering, FunctionLowering, parameters};
 
-const ASYNC_CONTEXT_OF_THIS_THREAD: BuiltinId =
-    BuiltinId::NativeNewCppFunctionInternalThreadsCppJsFunctionAsyncContextOfThisThread;
-
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
 pub(super) enum Misuse {
     Position,
@@ -158,7 +155,7 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
                     && table::own_member(BuiltinId::PrivateGlobals, name)
                         == Some(BuiltinId::PrivateGlobalsAsyncContext)
                 {
-                    let getter = self.builder.native_binding(ASYNC_CONTEXT_OF_THIS_THREAD);
+                    let getter = self.emit_private_global_get(b"asyncContextOfThisThread");
                     return Ok(emit_call(self, getter, None, &[]));
                 }
                 let is_kept = matches!(intrinsic, Intrinsic::PrivateGlobal);

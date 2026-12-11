@@ -213,6 +213,13 @@ const cases = {
     same([await request.text(), await response.text()], ["request", "response"]);
   },
 
+  async "the clone of a string body is UTF-8"() {
+    const body = '"\ud800"';
+    for (const original of [new Request("http://a/", { method: "PUT", body }), new Response(body)]) {
+      same(await onThread(() => original.clone().json()), "\ufffd");
+    }
+  },
+
   async "a Request or Response goes to the thread that claims it"() {
     using server = Bun.serve({ port: 0, fetch: async it => new Response(it.headers.get("a") + (await it.text())) });
     const request = new Request(server.url, { method: "POST", body: "body" });

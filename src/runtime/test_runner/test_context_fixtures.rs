@@ -102,13 +102,14 @@ const BUILTIN: [&[u8]; 8] =
     [b"task", b"expect", b"signal", b"skip", b"annotate", b"onTestFinished", b"onTestFailed", b"bench"];
 
 fn bound(global: &JSGlobalObject, this_value: JSValue, name: &'static str, function: JSHostFn) -> JsResult<JSValue> {
-    JSFunction::create(global, name, function, 1, Default::default()).bind(
+    let bound = JSFunction::create(global, name, function, 1, Default::default()).bind(
         global,
         this_value,
         &BunString::static_(name),
         1.0,
         &[],
-    )
+    )?;
+    bun_jsc::js_threads::keep_to_this_thread(global, bound)
 }
 
 fn settle(global: &JSGlobalObject, promise: Option<JSValue>, value: Result<JSValue, JSValue>) -> JsResult<()> {

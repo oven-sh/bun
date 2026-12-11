@@ -3417,7 +3417,9 @@ impl<'p, 's> Checker<'p, 's> {
                     | Origin::EnumObject(symbol)
                     | Origin::Module(symbol)
                     | Origin::Namespace { module: symbol, .. } => {
-                        self.files().flags(symbol).intersects(generic_kinds)
+                        let files = self.files();
+                        files.flags(symbol).intersects(generic_kinds)
+                            && !files.is_module_wrapper_symbol(symbol)
                     }
                     Origin::GlobalThis => false,
                 };

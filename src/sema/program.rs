@@ -12743,6 +12743,15 @@ impl<'s> Files<'s> {
             Some(&(file, Decl::Module(id))) if !self.hir(file)[id].has_body
         )
     }
+
+    /// `isModuleWrapperSymbol`: true if the first declaration of `symbol` is a file or a module declaration. A class
+    /// or a function is one if a namespace that it merges with is declared before it.
+    pub fn is_module_wrapper_symbol(&self, symbol: Sym) -> bool {
+        matches!(
+            self.decls_of(symbol).first(),
+            Some((_, Decl::File | Decl::Module(_)))
+        )
+    }
 }
 
 impl<'a, 's> AliasResolver<'a, 's> {

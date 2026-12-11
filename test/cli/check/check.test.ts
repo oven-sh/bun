@@ -11585,6 +11585,70 @@ export const r5 = same("s", NumBox);
       expect(exitCode).toBe(1);
     });
 
+    // `Provider<any>` never ends, so a call reports TS5115 if the inference of `U` looks into the type of `stub`. It
+    // doesn't for a type whose symbol a namespace declares first: TypeScript takes no type parameter to be in scope of
+    // a module (`isModuleWrapperSymbol`), so it never instantiates such a type either.
+    test("the type of a class or a function that follows a namespace it merges with has no type variables", async () => {
+      using dir = project({
+        "types.d.ts": `type Stubable = (...args: any[]) => any;
+type Result<R> = R extends Stubable ? Provider<R> : Promise<R>;
+type MethodOrProperty<V> = V extends (...args: infer P) => infer R ? (...args: P) => Result<R> : Result<V>;
+type Provider<T> = T extends Stubable ? MethodOrProperty<T> : unknown;
+declare namespace Before { const x: number; }
+declare class Before { static stub<T extends Stubable>(value: T): Provider<T>; }
+declare class After { static stub<T extends Stubable>(value: T): Provider<T>; }
+declare namespace After { const x: number; }
+declare namespace N { namespace before { const x: number; } }
+declare namespace N { function before<T extends Stubable>(value: T): Provider<T>; }
+`,
+        "before.d.ts": `declare namespace C { const x: number; }
+declare class C { static stub<T extends Stubable>(value: T): Provider<T>; }
+export = C;
+`,
+        "a.ts": `import * as before from "./before";
+declare function classBefore<U>(a: typeof Before, b: U): U;
+declare function functionBefore<U>(a: typeof N.before, b: U): U;
+declare function moduleBefore<U>(a: typeof before, b: U): U;
+declare function classAfter<U>(a: typeof After, b: U): U;
+export const a = classBefore(Before, 1);
+export const b = functionBefore(N.before, 1);
+export const c = moduleBefore(before, 1);
+export const d = classAfter(After, 1);
+`,
+        "b.ts": `export function before<T>(x: T) {
+  namespace C { export interface I { a: number } }
+  class C { static v: T; }
+  return C;
+}
+export function after<T>(x: T) {
+  class C { static v: T; }
+  namespace C { export interface I { a: number } }
+  return C;
+}
+export function twoBlocks<T>(x: T) {
+  namespace N { export namespace f { export interface I { a: number } } }
+  namespace N { export function f(a: T): T { return a; } }
+  return N.f;
+}
+export const a: number = before("a").v;
+export const b: number = after("a").v;
+export const c: number = twoBlocks("a");
+`,
+      });
+      const { stdout, exitCode } = await check(dir);
+      expect(stdout).toMatchInlineSnapshot(`
+        "a.ts(9,18): error TS5115: Instantiations of the following types appear infinitely circular: 'MethodOrProperty', 'Provider'.
+        b.ts(2,3): error TS1235: A namespace declaration is only allowed at the top level of a namespace or module.
+        b.ts(8,3): error TS1235: A namespace declaration is only allowed at the top level of a namespace or module.
+        b.ts(12,3): error TS1235: A namespace declaration is only allowed at the top level of a namespace or module.
+        b.ts(13,3): error TS1235: A namespace declaration is only allowed at the top level of a namespace or module.
+        b.ts(16,14): error TS2322: Type 'T' is not assignable to type 'number'.
+        b.ts(17,14): error TS2322: Type 'string' is not assignable to type 'number'.
+        b.ts(18,14): error TS2322: Type '(a: T) => T' is not assignable to type 'number'."
+      `);
+      expect(exitCode).toBe(1);
+    });
+
     test("treats a mapped type over `T` as an array in the true branch of `T extends X[]`", async () => {
       using dir = project({
         "a.ts": `interface Z { z: 1 }

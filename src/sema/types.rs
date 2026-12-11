@@ -918,7 +918,8 @@ pub struct Shape<'s> {
     pub created_from: Option<(TypeId, TypeId)>,
     /// The number of types `getSpreadType` had created for the same object literal before this
     /// one. `mapType` iterates over a union of named unions by its origin, which isn't the order
-    /// of `CompareTypes`.
+    /// of `CompareTypes`. The count begins at `Checker::rank_of_literal_check`, which is also the
+    /// rank of the type of a literal without a spread.
     pub spread_rank: u32,
     /// The intersection whose properties this has. It has nothing else of the intersection. The
     /// signatures and index signatures are elsewhere (see `structured_members`).

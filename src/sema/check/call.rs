@@ -1845,12 +1845,14 @@ impl<'p, 's> Checker<'p, 's> {
         s.is_recursive_resolution =
             (self.call_resolution_stack).contains(&(file, call, is_decorator));
         self.call_resolution_stack.push((file, call, is_decorator));
+        self.recursive_call_resolutions += u32::from(s.is_recursive_resolution);
         if s.candidates.len() > 1 {
             result = self.choose_overload(&mut s, Relation::Subtype);
         }
         if result.is_none() {
             result = self.choose_overload(&mut s, Relation::Assignable);
         }
+        self.recursive_call_resolutions -= u32::from(s.is_recursive_resolution);
         self.call_resolution_stack.pop();
         let is_chosen = result.is_some();
         let sig = match result {

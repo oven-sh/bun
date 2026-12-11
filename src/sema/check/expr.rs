@@ -4273,7 +4273,7 @@ impl<'p, 's> Checker<'p, 's> {
     }
 
     /// `checkObjectLiteral` creates a new type for the literal's symbol every time. `lazy_type` has the
-    /// first check's members, so it's reused if the members are the same.
+    /// first check's members, so it's reused if the members are the same and the rank is 0 (`rank_of_literal_check`).
     fn recheck_object_literal(
         &mut self,
         file: FileId,
@@ -4281,17 +4281,33 @@ impl<'p, 's> Checker<'p, 's> {
         in_const_context: bool,
         lazy_type: TypeId,
     ) -> TypeId {
-        let shape = self.build_object_literal_shape(file, e, in_const_context, false);
+        let mut shape = self.build_object_literal_shape(file, e, in_const_context, false);
         let is_empty_resolved_type = shape.props.is_empty() && shape.index.is_empty();
+        let rank = self.rank_of_literal_check();
         if is_empty_resolved_type
-            || self.inference_contexts.is_empty()
+            || rank == 0
+                && self.inference_contexts.is_empty()
                 && self
                     .members(lazy_type)
                     .is_some_and(|members| members.shape().was_built_from(&shape))
         {
             return lazy_type;
         }
+        shape.spread_rank = rank;
         self.object_literal_with_shape(lazy_type, shape)
+    }
+
+    /// `Shape::spread_rank` of the first type that the check in progress of an object literal creates.
+    ///
+    /// A call that's resolved inside its own resolution checks its arguments again. `checkObjectLiteral` creates a type
+    /// on every call, so that resolution infers from another type than the resolution around it, even if the two have
+    /// the same members. A reverse mapped type that's inferred from one has its own properties, and those are read
+    /// while the properties of the other one are being inferred.
+    fn rank_of_literal_check(&self) -> u32 {
+        match self.is_rechecking() {
+            true => self.recursive_call_resolutions,
+            false => 0,
+        }
     }
 
     /// `checkObjectLiteral` when a member has read a loop's incomplete type
@@ -4826,7 +4842,7 @@ impl<'p, 's> Checker<'p, 's> {
             object_flags,
         };
         let mut result = TypeId::EMPTY_OBJECT;
-        let mut rank = 0;
+        let mut rank = self.rank_of_literal_check();
         let mut pending = Shape::new_in(self.arena);
         let mut replaced = ReplacedMembers::default();
         // Start of the members that follow the last spread.

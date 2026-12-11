@@ -66,6 +66,10 @@ function testCases(command: () => string[], takesAnyOption = true) {
     "each Thread ends its own holds",
     "a bound function with many arguments blocks",
   ])("frames are copied at every switch: %s", passesWith({ ...oneCarrier, BUN_JSC_jsThreadStacksPerCarrier: "1" }));
+  test.concurrent.each([
+    "process.exit() while each Thread has something open",
+    "process.exit() while each Thread has a subprocess with a timeout",
+  ])("the VM is destroyed: %s", passesWith({ ...oneCarrier, BUN_DESTRUCT_VM_ON_EXIT: "1" }));
   test.concurrent.skipIf(isASAN).each([
     ["a getter takes a Lock", 8_000_000],
     ["waits below native code for Threads whose frames have been copied", 16_000_000],

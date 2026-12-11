@@ -429,6 +429,17 @@ const cases = {
   },
 
   "readFileSync() waits for another Thread": () => withPipe(path => fs.readFileSync(path, "utf8")),
+  "process.exit() while each Thread has a subprocess with a timeout"() {
+    const meet = barrier(4);
+    many(3, () => {
+      Bun.spawn([process.env.BUN_UNDER_TEST, "-e", "await Bun.stdin.text()"], { timeout: 60_000, stdin: "pipe" });
+      meet();
+    });
+    meet();
+    console.log("ok");
+    process.exit();
+  },
+
   "spawnSync() waits for another Thread": () => withPipe(path => Bun.spawnSync(cat(path)).stdout.toString()),
 
   async "WebAssembly spins until another Thread has run"() {
@@ -453,6 +464,20 @@ const cases = {
     tryToMoveMainThread();
     new Thread(() => process.setgid(process.getgid())).join();
     assert.ok(!tryToMoveMainThread());
+  },
+
+  "process.exit() while each Thread has something open"() {
+    const meet = barrier(5);
+    many(4, async () => {
+      const { port } = Bun.listen({ hostname: "127.0.0.1", port: 0, socket: { data() {} } });
+      await Bun.connect({ hostname: "127.0.0.1", port, socket: { data() {} } });
+      setInterval(() => {}, 1000);
+      new WebSocket(`ws://127.0.0.1:${port}`);
+      meet();
+    });
+    meet();
+    console.log("ok");
+    process.exit();
   },
 
   "process.threadCpuUsage() counts what the main thread has used"() {

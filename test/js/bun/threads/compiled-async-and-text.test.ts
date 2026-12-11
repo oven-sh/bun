@@ -21,6 +21,10 @@ const fixtures = Object.entries({
     "threads add to one growing text",
     "threads match with one RegExp",
     "lastIndex and the pattern change under a match",
+    "the thread that made a RegExp compiles it while others match",
+    "fields leave their slots while JSON is written",
+    "a replacer changes the fields that come later",
+    "JSON of nested lists and records",
     "threads parse and write JSON",
   ],
 });

@@ -199,6 +199,7 @@ const HARNESS_OPTIONS: &[&str] = &[
     "reportdiagnostics",
     "capturesuggestions",
     "typescriptversion",
+    "checkorder",
     // A compiler option that only a command line can set. Here it gives the file system its content mappers.
     "runexternalcode",
 ];
@@ -610,28 +611,70 @@ fn settings_of(code: &[u8]) -> BTreeMap<String, String> {
     settings
 }
 
-/// `splitOptionValues` for the case where a single value remains. Returns that value.
-fn single_option_value(option: &str, value: &str) -> String {
-    let Some(all) = bun_sema::config_options::choices(option.as_bytes()) else {
-        return value.to_owned();
+/// `compilerTestVaryBy`: the compiler options that are boolean or enum-valued (`compilerVaryBy`), and `checkOrder`.
+fn varies(option: &str) -> bool {
+    option == "checkorder" || bun_sema::config_options::choices(option.as_bytes()).is_some()
+}
+
+/// `tryGetValueOfOptionString` for an option that `varies`: what `value` stands for. `None` if the option has no such
+/// value. Two keys of an `EnumMap` can stand for the same value.
+fn value_of_option_string(option: &str, value: &str) -> Option<String> {
+    let Some(allowed) = bun_sema::config_options::choices(option.as_bytes()) else {
+        return Some(value.to_owned());
     };
+    let key = value.to_lowercase();
+    let former = bun_sema::config_options::former_choices(option.as_bytes());
+    let mut keys = allowed.iter().chain(former);
+    keys.any(|it| *it == key.as_bytes()).then(|| {
+        match (option, key.as_str()) {
+            ("target" | "module", "es6") => "es2015",
+            ("moduleresolution", "node") => "node10",
+            (_, key) => key,
+        }
+        .to_owned()
+    })
+}
+
+/// `splitOptionValues` for an option that `varies`: the values that `value` lists for it. Of the spellings of one
+/// value, the first stays.
+fn split_option_values(option: &str, value: &str) -> Vec<String> {
     let (mut includes, mut excludes, mut star) = (Vec::new(), Vec::new(), false);
     for item in split(value, ",").map(str::trim).filter(|s| !s.is_empty()) {
         if item == "*" {
             star = true;
         } else if let Some(excluded) = item.strip_prefix(['-', '!']) {
-            excludes.push(excluded.to_lowercase());
+            excludes.push(excluded);
         } else {
             includes.push(item.to_owned());
         }
     }
-    if star {
-        includes.extend(all.iter().map(|&s| text(s)));
+    // `getAllValuesForOption`
+    if star && let Some(allowed) = bun_sema::config_options::choices(option.as_bytes()) {
+        let former = bun_sema::config_options::former_choices(option.as_bytes());
+        includes.extend(allowed.iter().chain(former).map(|&it| text(it)));
     }
-    includes
-        .into_iter()
-        .find(|item| !excludes.contains(&item.to_lowercase()))
-        .unwrap_or_else(|| value.to_owned())
+    // What each value stands for, and how it's written. typescript-go fails a test that lists a value its option
+    // doesn't have. Here it counts as a value of its own.
+    let mut variations: Vec<(String, String)> = Vec::new();
+    for include in includes {
+        let value = value_of_option_string(option, &include).unwrap_or_else(|| include.clone());
+        if !variations.iter().any(|it| it.0 == value) {
+            variations.push((value, include));
+        }
+    }
+    for exclude in excludes {
+        if let Some(value) = value_of_option_string(option, exclude) {
+            variations.retain(|it| it.0 != value);
+        }
+    }
+    variations.into_iter().map(|it| it.1).collect()
+}
+
+/// The value of an option that the name of a configuration doesn't have: the first that `splitOptionValues` returns.
+fn single_option_value(option: &str, value: &str) -> String {
+    let values = varies(option).then(|| split_option_values(option, value));
+    let first = values.and_then(|values| values.into_iter().next());
+    first.unwrap_or_else(|| value.to_owned())
 }
 
 /// `removeTestPathPrefixes`

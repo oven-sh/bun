@@ -40,5 +40,3 @@
 #include "JSDOMConvertSequences.h"
 #include "JSDOMConvertStrings.h"
 #include "JSDOMConvertUnion.h"
-
-#include "JSDOMConvertBufferSource+JSBuffer.h"

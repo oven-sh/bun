@@ -1098,7 +1098,7 @@ mod _async_tasks {
     // ──────────────────────────────────────────────────────────────────────────
 
     /// One `fs.*` operation's parsed arguments.
-    pub(crate) trait FsArgument: Sized + ThreadIsolatedArg {
+    pub(crate) trait FsArgument: Sized + ThreadIsolatedArg + 'static {
         const HAVE_ABORT_SIGNAL: bool = false;
         /// `Arguments.fromJS(ctx, &slice)` — parse this argument set from a JS
         /// call frame. Every `args::*` struct already exposes an inherent

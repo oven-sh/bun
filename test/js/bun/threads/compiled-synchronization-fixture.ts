@@ -295,6 +295,27 @@ const cases: Record<string, () => unknown> = {
     greedy.join();
   },
 
+  // On one carrier a sleeper that is merely woken cannot win the lock, because it does not run until the holder blocks.
+  sleeperIsHandedTheLock() {
+    onThreads(1, () => {
+      let fairRounds = 0;
+      for (let round = 0; round < 20; round++) {
+        const lock = new Lock();
+        const state = { hasStarted: false, hadTurn: false };
+        const sleeper = lock.hold(() => {
+          const thread = new Thread(() => ((state.hasStarted = true), lock.hold(() => (state.hadTurn = true))));
+          while (!state.hasStarted) Atomics.wait(state, "hasStarted", false, 1);
+          // The lock is fair to a waiter after a millisecond.
+          Atomics.wait(state, "hadTurn", false, 3);
+          return thread;
+        });
+        fairRounds += Number(lock.hold(() => state.hadTurn));
+        sleeper.join();
+      }
+      same(fairRounds > 10, true);
+    });
+  },
+
   queueDeliversEachItemOnce() {
     const queue = new Queue();
     const count = 3000 * scale;

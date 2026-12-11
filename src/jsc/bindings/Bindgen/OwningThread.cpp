@@ -22,10 +22,15 @@ namespace Bun::Bindgen {
 
 extern "C" uint64_t Bun__JSThreads__ownerOfSeat();
 
+uint64_t becomeOwnerThatMayMove(JSC::VM& vm)
+{
+    return Bun__JSThreads__ownerOfSeat() ?: JSC::JSThread::currentID(vm);
+}
+
 uint64_t becomeOwner(JSC::VM& vm)
 {
     JSC::ThreadScheduler::keepCurrentThreadOnVM(vm);
-    return Bun__JSThreads__ownerOfSeat() ?: JSC::JSThread::currentID(vm);
+    return becomeOwnerThatMayMove(vm);
 }
 
 uint64_t becomeOwnerThatTakesTasks(JSC::VM& vm)
@@ -157,6 +162,8 @@ static JSC::JSCell* standInForInstance(JSC::JSCell* cell)
     JSC::JSWeakMap* standIns = standInsOfThisThread(vm, realm);
     JSC::JSValue standIn = standIns->get(cell);
     if (standIn.isUndefined()) {
+        // Performance has ownerMayMove for the sake of the realm's instance.
+        becomeOwner(vm);
         if (isRedisClient)
             standIn = createDefaultRedisClient.load()(realm);
         else

@@ -1,6 +1,8 @@
 import { CString, JSCallback, dlopen, read } from "bun:ffi";
 import { Database, constants } from "bun:sqlite";
 import assert from "node:assert";
+import fs from "node:fs";
+import { release } from "node:os";
 import { DatabaseSync } from "node:sqlite";
 
 function barrier(count) {
@@ -42,6 +44,35 @@ const library = () =>
 const callback = run => new JSCallback(run, { args: ["ptr"], returns: "i32" });
 
 const cases = {
+  async "fs: short calls on local files keep the carrier"() {
+    const isExpected = process.platform === "linux" && process.env.BUN_JSC_jsThreadCarriers === "1";
+    const path = `${isExpected ? "/dev/shm/" : ""}${crypto.randomUUID()}`;
+    const [fd, bytes, state] = [fs.openSync(path, "w+"), Buffer.alloc(4), { turns: 0, isDone: false }];
+    const calls = [
+      () => assert.strictEqual(fs.writeSync(fd, "text", 0), 4),
+      () => assert.strictEqual(fs.readSync(fd, bytes, 0, 4, 0) && String(bytes), "text"),
+    ];
+    // For RESOLVE_CACHED.
+    if (release().localeCompare("5.12", "en", { numeric: true }) >= 0)
+      calls.push(() => assert.strictEqual(fs.readFileSync(path, "utf8"), "text"));
+    const keepsCarrier = call => {
+      const { turns } = state;
+      for (let i = 0; i < 20; i++) call();
+      return state.turns === turns || !isExpected;
+    };
+    const turn = async () => {
+      for (; !state.isDone; state.turns++) await new Promise(setImmediate);
+    };
+    const use = () => {
+      // It can be preempted.
+      for (const call of calls) assert.ok(Array(20).fill(call).some(keepsCarrier));
+      assert.throws(() => fs.readFileSync(`${path}.no`), { code: "ENOENT" });
+      assert.throws(() => fs.readFileSync("."), { code: "EISDIR" });
+      state.isDone = true;
+    };
+    await together(turn, use).finally(() => (fs.closeSync(fd), fs.unlinkSync(path)));
+  },
+
   async "SQLite: the busy handler waits for the transaction of another Thread"() {
     for (const open of waysToOpen) {
       const path = createDatabase();
@@ -80,6 +111,31 @@ const cases = {
     const path = createDatabase();
     const query = () => openWith(SQLITE_OPEN_SHAREDCACHE)(path).prepare(countTo(1e5, ", t")).get().count;
     assert.deepStrictEqual(await together(...Array(10).fill(query)), Array(10).fill(1e5));
+  },
+
+  async "SQLite: a busy handler that cannot give way waits for a Thread that computes"() {
+    const spin = () => {
+      for (const end = Date.now() + 50; Date.now() < end;);
+    };
+    const query = database => database.prepare(countTo(2e5)).get();
+    for (const compute of [spin, query]) {
+      for (const open of waysToOpen) {
+        const [path, state] = [createDatabase(), { hasBegun: 0 }];
+        const hold = () => {
+          const database = open(path);
+          database.exec("pragma busy_timeout = 20000; pragma synchronous = off; begin immediate");
+          Atomics.store(state, "hasBegun", 1);
+          Atomics.notify(state, "hasBegun");
+          compute(database);
+          database.exec("commit");
+        };
+        const wait = () => {
+          Atomics.wait(state, "hasBegun", 0);
+          openWith(SQLITE_OPEN_SHAREDCACHE)(path).exec("pragma busy_timeout = 4000; begin immediate; commit");
+        };
+        await together(hold, wait);
+      }
+    }
   },
 
   async "FFI: a call waits for another Thread"() {
@@ -142,6 +198,39 @@ const cases = {
         return 0;
       });
       for (let round = 0; round < 10; round++) call_back(`thread ${i}`, 1, check.ptr);
+    };
+    await together(...Array(20).fill(call));
+  },
+
+  async "FFI: a task wakes a Thread that has made a call"() {
+    const { call_back, address_of_errno } = library();
+    const [isReady, state] = [barrier(2), { wasCalled: 0 }];
+    const thread = new Thread(() => {
+      address_of_errno();
+      const wake = () => void Atomics.notify(state, "wasCalled");
+      state.callback = new JSCallback(wake, { args: ["ptr"], threadsafe: true });
+      const { value } = Atomics.waitAsync(state, "wasCalled", 0);
+      isReady();
+      return value;
+    });
+    isReady();
+    await Bun.sleep(20);
+    call_back("", 1, state.callback.ptr);
+    assert.strictEqual(await thread.asyncJoin(), "ok");
+  },
+
+  async "FFI: a call that is given the memory of WebAssembly is made from the same native thread"() {
+    const { address_of_errno, set_errno, call_back } = library();
+    const haveCalled = barrier(20);
+    const call = i => {
+      const [self, errno] = [Thread.current, address_of_errno()];
+      const words = new Int32Array(new WebAssembly.Memory({ initial: 1 }).buffer);
+      words[0] = 1000 + i;
+      set_errno(words);
+      assert.strictEqual(read.i32(errno), 1000 + i);
+      const check = callback(() => (Bun.sleepSync(1), +(Thread.current === self && address_of_errno() === errno)));
+      assert.strictEqual(call_back(words, 3, check.ptr), 3);
+      haveCalled();
     };
     await together(...Array(20).fill(call));
   },

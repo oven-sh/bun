@@ -24,10 +24,11 @@ use core::marker::PhantomData;
 use core::mem::ManuallyDrop;
 use core::ptr::NonNull;
 
+use bun_core::js_threads::SeatId;
 use bun_core::{from_field_ptr, heap};
 use bun_event_loop::ConcurrentTask::ConcurrentTask;
 use bun_event_loop::{Task, Taskable};
-use bun_io::{JsKeepAlive, KeepAlive};
+use bun_io::KeepAlive;
 #[cfg(windows)]
 use bun_iocp::blocking::CancelToken;
 use bun_threading::ThreadPool;
@@ -405,9 +406,26 @@ pub struct Job<C: OwnedJob> {
     pooled: Pooled<C::Shared, C::Resume>,
     /// What [`Running::finish`] queues on the JS thread.
     concurrent_task: ConcurrentTask,
-    _keep_alive: JsKeepAlive,
+    _keep_alive: LoopRef,
     off: C::OffThread,
     js: C::Js,
+}
+
+/// Keeps the event loop of the current Thread alive.
+struct LoopRef(SeatId);
+
+impl LoopRef {
+    #[inline]
+    fn new(vm: &VirtualMachine) -> Self {
+        vm.uws_loop().ref_();
+        Self(SeatId::current())
+    }
+}
+
+impl Drop for LoopRef {
+    fn drop(&mut self) {
+        self.0.visit(|| VirtualMachine::get().uws_loop().unref());
+    }
 }
 
 /// The part of a job that a [`Suspended`] reaches. `shared` follows the header.
@@ -469,7 +487,7 @@ impl<C: OwnedJob> Job<C> {
                 },
             },
             concurrent_task: ConcurrentTask::default(),
-            _keep_alive: JsKeepAlive::active(),
+            _keep_alive: LoopRef::new(cx.vm()),
             off,
             js,
         }));

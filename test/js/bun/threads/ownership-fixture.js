@@ -10,6 +10,7 @@ import http from "node:http";
 import http2 from "node:http2";
 import net from "node:net";
 import { devNull } from "node:os";
+import { monitorEventLoopDelay } from "node:perf_hooks";
 import { DatabaseSync } from "node:sqlite";
 import { Duplex, PassThrough, Readable, Writable } from "node:stream";
 import zlib from "node:zlib";
@@ -87,6 +88,16 @@ async function exchange() {
   return { request, response };
 }
 
+// (func (export "answer") (result i32) i32.const 42)
+const wasmBytes = Uint8Array.fromHex("0061736d010000000105016000017f03020100070a0106616e7377657200000a06010400412a0b");
+const instantiate = () => new WebAssembly.Instance(new WebAssembly.Module(wasmBytes)).exports;
+
+function warm(exported) {
+  const call = () => exported() | 0;
+  for (let i = 0; i < 1000; i++) call();
+  return call;
+}
+
 // How to make one, how to use it, and how to let its Thread end.
 const keptToOneThread = {
   "Database": [() => new Database(":memory:"), it => it.run("select 1")],
@@ -117,6 +128,9 @@ const keptToOneThread = {
   "Http2Session": [() => quiet(http2.connect("http://127.0.0.1:1")), it => quiet(it.request()), it => it.destroy()],
   "ws": [() => quiet(new WS("ws://127.0.0.1:1")), it => it.terminate()],
   "SQL": [() => new SQL("sqlite://:memory:"), it => it.close()],
+  "WebAssembly.Instance": [() => warm(instantiate().answer), it => it()],
+  "WebAssembly.Memory": [() => new WebAssembly.Memory({ initial: 0 }), it => it.grow(1)],
+  "WebAssembly.Table": [() => new WebAssembly.Table({ element: "anyfunc", initial: 0 }), it => it.grow(1)],
 };
 
 async function isRefused(use, object) {
@@ -210,6 +224,24 @@ const cases = {
       });
       assert.strictEqual(await response.text(), "text");
     }),
+
+  async "the listener of a Thread that has ended can call its WebAssembly"() {
+    const controller = new AbortController();
+    const { promise, resolve } = Promise.withResolvers();
+    await onThread(async () => {
+      const { answer } = (await WebAssembly.instantiate(wasmBytes)).instance.exports;
+      controller.signal.addEventListener("abort", () => resolve(warm(answer)()));
+    });
+    controller.abort();
+    assert.strictEqual(await promise, 42);
+  },
+
+  async "Threads instantiate WebAssembly asynchronously"() {
+    const call = async () => (await WebAssembly.instantiate(wasmBytes)).instance.exports.answer();
+    await besideAnyThreads(async () =>
+      assert.deepStrictEqual(await Promise.all(Array(20).fill(call).map(onThread)), Array(20).fill(42)),
+    );
+  },
 
   async "a body is read while later Threads serve or compute"() {
     for (const isServing of [true, false]) {
@@ -309,6 +341,62 @@ const cases = {
       while (state.left) await Bun.sleep(1);
     }),
 
+  async "a body that a Thread has claimed is not read behind its back"() {
+    const claim = response => (new Response("", response), response);
+    const [isMade, hasAsked, state] = [barrier(2), barrier(2), {}];
+    const wasUsedWhileBlocked = onThread(() => {
+      state.response = claim(new Response("text"));
+      isMade();
+      hasAsked();
+      Bun.sleepSync(50);
+      return state.response.bodyUsed;
+    });
+    isMade();
+    const text = state.response.text();
+    hasAsked();
+    assert.deepStrictEqual([await wasUsedWhileBlocked, await text], [false, "text"]);
+  },
+
+  async "each Thread samples the delay of its own event loop"() {
+    const [haveEnabled, isDone] = [barrier(3), barrier(2)];
+    const enable = () => {
+      const histogram = monitorEventLoopDelay({ resolution: 1 });
+      histogram.enable();
+      return histogram;
+    };
+    const turning = onThread(async () => {
+      const histogram = enable();
+      haveEnabled();
+      await onThread(() => (enable(), Bun.sleep(1)));
+      for (const { count } = histogram; histogram.count < count + 5;) await Bun.sleep(1);
+      isDone();
+    });
+    const blocked = onThread(() => {
+      const histogram = enable();
+      haveEnabled();
+      isDone();
+      return histogram.count;
+    });
+    haveEnabled();
+    assert.deepStrictEqual(await Promise.all([turning, blocked]), [undefined, 0]);
+  },
+
+  async "the Date header advances while the Thread of another server is blocked"() {
+    const [hasServed, isDone] = [barrier(2), barrier(2)];
+    const withServer = run =>
+      onThread(async () => {
+        using server = Bun.serve({ port: 0, fetch: () => new Response() });
+        await run(async () => (await fetch(server.url)).headers.get("date"));
+      });
+    const blocked = withServer(async date => (await date(), hasServed(), isDone()));
+    hasServed();
+    await withServer(async date => {
+      for (const first = await date(); (await date()) === first;) await Bun.sleep(20);
+    });
+    isDone();
+    await blocked;
+  },
+
   async "a download is aborted when its Thread ends"() {
     const start = controller => controller.enqueue(new Uint8Array(4e6));
     using server = Bun.serve({ port: 0, fetch: () => new Response(new ReadableStream({ start })) });
@@ -320,12 +408,35 @@ const cases = {
     });
   },
 
+  async "the listener of a Thread that has ended waits for a stack"() {
+    const [controller, state] = [new AbortController(), { started: 0, failed: 0, isDone: 0, wasCalled: false }];
+    await onThread(() => controller.signal.addEventListener("abort", () => (state.wasCalled = true)));
+    const block = () => (state.started++, Atomics.wait(state, "isDone", 0));
+    for (let count = 1; count < 12 && !state.failed; count++) {
+      onThread(block).catch(() => state.failed++);
+      while (state.started + state.failed < count) await Bun.sleep(1);
+    }
+    controller.abort();
+    await Bun.sleep(30);
+    Atomics.store(state, "isDone", 1);
+    Atomics.notify(state, "isDone");
+    while (!state.wasCalled) await Bun.sleep(1);
+  },
+
   async "Threads that have used a signal leave nothing behind"() {
     const { signal } = new AbortController();
     const use = () => (signal.addEventListener("abort", ignore), signal.removeEventListener("abort", ignore));
     for (let i = 0; i < 500; i++) await onThread(use);
     Bun.gc(true);
     assert.ok(heapStats().objectTypeCounts.AbortSignal < 100 && !signal.aborted);
+  },
+
+  async "VMs are destroyed while their Threads have timers"() {
+    const haveStarted = barrier(4);
+    const turn = () => void setImmediate(turn);
+    for (let i = 0; i < 3; i++) new Thread(() => (setInterval(ignore, 1e6), turn(), haveStarted()));
+    haveStarted();
+    setImmediate(process.exit);
   },
 };
 

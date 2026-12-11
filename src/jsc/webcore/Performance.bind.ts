@@ -220,6 +220,8 @@ export const Performance = b.class({
   memoryCost: true,
   internalFields: { timing: b.instance(() => PerformanceTiming) },
   ownClocks: ["now"],
+  // A Thread uses a stand-in, whichever has made the instance of the realm.
+  ownerMayMove: true,
   proto: {
     timeOrigin: { getter: b.f64, threads: "any" },
     timing: { getter: b.instance(() => PerformanceTiming), capability: "heap", passThis: true },

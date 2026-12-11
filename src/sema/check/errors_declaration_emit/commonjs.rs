@@ -372,19 +372,22 @@ impl<'p> DeclarationEmit<'_, 'p, '_> {
                 let imports_all_bindings = can_transform_cjs_require_to_import(hir, d);
                 let mut specifiers: Vec<Vec<u8>> = Vec::new();
                 for p in props.iter() {
-                    let PatKind::Ident(name) = hir[hir[p].value].kind else {
+                    let value = &hir[hir[p].value];
+                    let PatKind::Ident(name) = value.kind else {
                         continue;
                     };
                     // `transform_variable_statement` declares it as a variable.
                     if !imports_all_bindings && !is_cjs_require_importable_binding(hir, p) {
                         continue;
                     }
+                    let range = (value.pos, value.end);
+                    let local = self.with_comments_of_reused(range, self.name(name));
                     let property_name = hir.property_name(hir.node(p));
                     specifiers.push(if property_name.is_none() {
-                        self.name(name).to_vec()
+                        local
                     } else {
                         let property = self.import_specifier_property_name(p, property_name);
-                        [&property[..], b" as ", self.name(name)].concat()
+                        [&property[..], b" as ", &local[..]].concat()
                     });
                 }
                 if !imports_all_bindings && specifiers.is_empty() {
@@ -401,13 +404,22 @@ impl<'p> DeclarationEmit<'_, 'p, '_> {
         }
     }
 
+    /// `text` with the comments of a node of the file that a new node contains. The node starts at `start` and ends at
+    /// `end`.
+    fn with_comments_of_reused(&self, (start, end): (u32, u32), text: &[u8]) -> Vec<u8> {
+        let pos = self.c.end_of_token_before(self.file(), start);
+        self.with_comments((Some(pos), end), text)
+    }
+
     /// The property name of the import specifier that `transformCjsRequireVariableDeclaration` makes from the binding
     /// element `p`, whose `PropertyName()` is `name`.
     fn import_specifier_property_name(&mut self, p: PatPropId, name: hir::Node) -> Vec<u8> {
         let file = self.file();
         let hir = self.c.hir(file);
         if matches!(hir.kind(name), Kind::Identifier | Kind::StringLiteral) {
-            return self.text_of(ReusedNode::PropertyName(name));
+            let text = self.text_of(ReusedNode::PropertyName(name));
+            let range = (hir.start(name), self.c.end_of_node(file, name));
+            return self.with_comments_of_reused(range, &text);
         }
         // A number or a literal in brackets isn't a valid import name: it becomes an identifier or a string.
         let PatProp { key, key_pos, .. } = hir[p];

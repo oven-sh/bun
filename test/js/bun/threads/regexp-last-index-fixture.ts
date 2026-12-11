@@ -119,13 +119,13 @@ const cases: Record<string, () => unknown> = {
     startOtherThread();
     return repeat(() => {
       const regExps = Array.from({ length: 200 }, () => new RegExp(pattern, "y"));
-      const areNew = regExps.every(regExp => regExp.lastIndex === 0);
       regExps.forEach((regExp, i) => ((regExp.lastIndex = 3 * (i % 3)), regExp.test(text)));
       meanwhile(() => regExps.forEach(regExp => (regExp.lastIndex = 1)));
       const areKept = regExps.every((regExp, i) => regExp.lastIndex === 3 * (i % 3) + 3);
-      regExps.length = 1;
+      regExps.fill(word);
       Bun.gc(true);
-      return [areNew, areKept];
+      for (let i = 0; i < 2000; i++) regExps[i] = new RegExp(pattern, "y");
+      return [regExps.every(regExp => regExp.lastIndex === 0), areKept];
     });
   },
 

@@ -623,11 +623,12 @@ const cases = {
   },
   namedPropertiesOfArrayAreOverwritten() {
     const arrays = lockstep(
-      () => Object.assign([0], { arrived: 0, "-1": 0 }),
+      () => Object.assign([0], hidden({ arrived: 0, "-1": 0 })),
       array => {
         meet(array);
-        for (let k = 1; k <= 30; k++) {
-          array[-1] = k;
+        for (let k = 1; k <= 200; k++) {
+          if (k & 1) array[-1] = k;
+          else Reflect.set(array, -1, k);
           same(array[-1], k);
         }
       },
@@ -636,7 +637,7 @@ const cases = {
         for (let k = 2; k < 40; k++) array.push((array[-k] = k));
       },
     );
-    for (const array of arrays) same(array[-1] + array[-39] + array.length, 108);
+    for (const array of arrays) same(array[-1] + array[-39] + array.length, 278);
   },
   sourcesOfCopiesInLineChange() {
     const box = { whole: { u: 0, v: "v", w: "w" }, losing: { p: 0, q: "q", r: "r" }, isDone: 0 };

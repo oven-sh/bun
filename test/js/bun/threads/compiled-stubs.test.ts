@@ -47,6 +47,9 @@ describe.each([
     "loopGoesOnAfterStepsOfAnotherThread",
     "tablesChangeUnderSteps",
     "tablesGrow",
+    "closuresGetPropertiesWhileCalled",
+    "closuresGetPropertiesOnTwoThreads",
+    "inheritedGetterIsReplaced",
   ])("%s", async name => {
     expect(await run(executable, name)).toEqual({ stdout: name + "\n", stderr: "", exitCode: 0 });
   });

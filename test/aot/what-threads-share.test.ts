@@ -551,6 +551,18 @@ describe.concurrent("it is found to be shared", () => {
         list.push(1); // shared`,
       "main.mjs": `import "./starts.mjs"; import "./writes.mjs"; console.log(true);`,
     },
+    "a file that throws and that a thread requires again": {
+      "list.cjs": `exports.list = [];`,
+      "throws.cjs": `
+        const { list } = require("./list.cjs");
+        if (list.push(1) === 1) // shared
+          throw new Error("first");`,
+      "run.cjs": `
+        try { require("./throws.cjs"); } catch {}
+        new Thread(() => void require("./throws.cjs")).join();
+        console.log(require("./list.cjs").list.length === 2); // shared`,
+      "main.mjs": `import "./run.cjs";`,
+    },
     "a module that a thread loads": {
       "list.mjs": `export const list = [];`,
       "late.mjs": `

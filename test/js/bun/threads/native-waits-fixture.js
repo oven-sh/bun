@@ -30,19 +30,16 @@ function createDatabase() {
   return path;
 }
 
-const libc = () =>
-  dlopen(process.env.LIBC, {
-    sem_init: { args: ["ptr", "i32", "u32"], returns: "i32" },
-    sem_wait: { args: ["ptr"], returns: "i32" },
-    sem_post: { args: ["ptr"], returns: "i32" },
-    pthread_self: { returns: "u64" },
-    close: { args: ["i32"], returns: "i32" },
-    __errno_location: { returns: "ptr" },
-    qsort: { args: ["ptr", "usize", "usize", "function"] },
-    bsearch: { args: ["cstring", "ptr", "usize", "usize", "function"], returns: "ptr" },
+const library = () =>
+  dlopen(process.env.LIBRARY, {
+    address_of_errno: { returns: "ptr" },
+    set_errno: { args: ["ptr"] },
+    wait_until: { args: ["ptr", "i32"] },
+    call_back: { args: ["cstring", "i32", "function"], returns: "i32" },
+    use_stack: { args: ["i32"], returns: "i32" },
   }).symbols;
 
-const comparator = compare => new JSCallback(compare, { args: ["ptr", "ptr"], returns: "i32" });
+const callback = run => new JSCallback(run, { args: ["ptr"], returns: "i32" });
 
 const cases = {
   async "SQLite: the busy handler waits for the transaction of another Thread"() {
@@ -86,70 +83,72 @@ const cases = {
   },
 
   async "FFI: a call waits for another Thread"() {
-    const { sem_init, sem_wait, sem_post } = libc();
-    const semaphores = Array.from({ length: 20 }, () => new BigUint64Array(4));
-    semaphores.forEach((each, i) => sem_init(each, 0, +!i));
+    const [{ wait_until }, turn] = [library(), new Int32Array(1)];
     const passOn = i => {
       for (let round = 0; round < 5; round++) {
-        while (sem_wait(semaphores[i]));
+        wait_until(turn, round * 20 + i);
         if (i === round) Bun.gc(true);
-        sem_post(semaphores[(i + 1) % 20]);
+        Atomics.add(turn, 0, 1);
       }
     };
     await together(...Array(20).fill(passOn));
   },
 
   async "FFI: each Thread calls from one native thread of its own"() {
-    const { pthread_self, close, __errno_location } = libc();
+    const { address_of_errno, set_errno } = library();
     const haveCalled = barrier(20);
-    const identify = () => {
-      const first = pthread_self();
-      close(-1);
-      assert.strictEqual(read.i32(__errno_location()), 9);
+    const identify = i => {
+      const first = address_of_errno();
+      set_errno(Int32Array.of(1000 + i));
+      assert.strictEqual(read.i32(first), 1000 + i);
       haveCalled();
-      assert.strictEqual(pthread_self(), first);
+      assert.strictEqual(address_of_errno(), first);
       return first;
     };
     assert.strictEqual(new Set(await together(...Array(20).fill(identify))).size, 20);
   },
 
   async "FFI: a Thread keeps its native thread when more Threads start"() {
-    const { pthread_self } = libc();
+    const { address_of_errno } = library();
     const [hasCalled, haveStarted, isDone] = [barrier(2), barrier(21), barrier(21)];
-    const caller = new Thread(() => [pthread_self(), hasCalled(), haveStarted(), pthread_self(), isDone()]);
+    const caller = new Thread(() => [address_of_errno(), hasCalled(), haveStarted(), address_of_errno(), isDone()]);
     hasCalled();
     await together(...Array(20).fill(() => (haveStarted(), isDone())));
     assert.strictEqual(caller.join()[3], caller.join()[0]);
   },
 
   async "FFI: a callback runs on the calling Thread, and can block, call and throw"() {
-    const { qsort, pthread_self } = libc();
-    const sort = i => {
-      const [self, nativeThread, numbers] = [Thread.current, pthread_self(), new Int32Array([3, 1, 4, 2])];
-      const compare = comparator((a, b) => {
+    const { call_back, address_of_errno } = library();
+    const call = i => {
+      const [self, nativeThread] = [Thread.current, address_of_errno()];
+      const check = callback(() => {
         Bun.sleepSync(1);
-        assert.ok(Thread.current === self && pthread_self() === nativeThread);
-        return read.i32(a) - read.i32(b);
+        assert.ok(Thread.current === self && address_of_errno() === nativeThread);
+        return i;
       });
-      qsort(numbers, 4, 4, compare.ptr);
-      assert.deepStrictEqual([...numbers], [1, 2, 3, 4]);
-      const fail = comparator(() => assert.fail(`thread ${i}`));
-      assert.throws(() => qsort(new Int32Array(200), 200, 4, fail.ptr), { message: `thread ${i}` });
+      assert.strictEqual(call_back("", 4, check.ptr), 4 * i);
+      const fail = callback(() => assert.fail(`thread ${i}`));
+      assert.throws(() => call_back("", 500, fail.ptr), { message: `thread ${i}` });
     };
-    await together(...Array(20).fill(sort));
+    await together(...Array(20).fill(call));
   },
 
   async "FFI: a string argument outlasts the calls of other Threads"() {
-    const { bsearch } = libc();
-    const search = i => {
-      const check = comparator(key => {
+    const { call_back } = library();
+    const call = i => {
+      const check = callback(key => {
         Bun.sleepSync(1 + (i % 3));
         assert.strictEqual(String(new CString(key)), `thread ${i}`);
         return 0;
       });
-      for (let round = 0; round < 10; round++) bsearch(`thread ${i}`, new Uint8Array(1), 1, 1, check.ptr);
+      for (let round = 0; round < 10; round++) call_back(`thread ${i}`, 1, check.ptr);
     };
-    await together(...Array(20).fill(search));
+    await together(...Array(20).fill(call));
+  },
+
+  async "FFI: a call has megabytes of stack"() {
+    const { use_stack } = library();
+    assert.deepStrictEqual(await together(...Array(20).fill(() => use_stack(3000))), Array(20).fill(3000));
   },
 };
 

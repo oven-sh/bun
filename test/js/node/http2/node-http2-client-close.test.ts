@@ -1470,6 +1470,33 @@ describe("a stream that errors after both halves have closed", () => {
   });
 
   for (const late of ["write", "end"] as const) {
+    test(`client: end(), ${late}() with a chunk, then close()`, async () => {
+      const server = http2.createServer();
+      const reset = Promise.withResolvers<number>();
+      server.on("stream", stream => {
+        stream.on("close", () => reset.resolve(stream.rstCode!));
+        stream.respond();
+      });
+      const client = http2.connect(`http://127.0.0.1:${await listen(server)}`);
+      try {
+        const req = client.request({ ":method": "DELETE", ":path": "/" });
+        const events: string[] = [];
+        const closed = Promise.withResolvers<void>();
+        req.on("error", (error: any) => events.push(error.code));
+        req.on("close", closed.resolve);
+        await EventEmitter.once(client, "connect");
+        req[late]("late");
+        req.close();
+        await closed.promise;
+        assert.deepStrictEqual([...events, req.rstCode, await reset.promise], ["ERR_STREAM_WRITE_AFTER_END", 0, 0]);
+      } finally {
+        client.destroy();
+        server.close();
+      }
+    });
+  }
+
+  for (const late of ["write", "end"] as const) {
     test(`client: ${late}() after close(), while the body is still going out`, async () => {
       const server = http2.createServer();
       const reset = Promise.withResolvers<number>();

@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/node/http2.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 2d73313fca48abc588506a761c605f5b91a774d3c1076b47af02a7e6abe450fd.
+// Written against that file with the SHA-256 f4a3b0f7b1baece5b282757c4aae8455e34cba2a3bd00f4afc249d0af1207520.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // Hardcoded module "node:http2"
@@ -2757,6 +2757,8 @@ class Http2Stream extends (Duplex as $Node.DuplexConstructor) {
       }
       this.rstCode = code;
       markStreamClosed(this);
+      // An errored writable never emits 'finish'.
+      const isWritableOver = this.writableFinished || !!this._writableState.errored;
       if (this.pending) {
         // Like node, only close() after end(body) still sends the request. Its reset waits for 'finish'.
         const resetsNow = endWritable || code !== NGHTTP2_NO_ERROR || this.writableLength === 0;
@@ -2765,7 +2767,7 @@ class Http2Stream extends (Duplex as $Node.DuplexConstructor) {
         // No id yet (the HEADERS frame is still queued behind connect/concurrency limits): the
         // RST_STREAM has to be sent after the HEADERS frame, once the id is assigned.
         this.once("ready", sendRstOnReady.bind(this, session, code));
-      } else if (this.writableFinished || code) {
+      } else if (isWritableOver || code) {
         this[bunHTTP2StreamStatus] |= StreamState.RstPending;
         setImmediate(rstNextTick, session, this.#id, code);
       } else {
@@ -2773,7 +2775,7 @@ class Http2Stream extends (Duplex as $Node.DuplexConstructor) {
       }
       // node destroys the stream once both halves have finished; without this a stream closed
       // while idle never emits 'close'.
-      if (this.writableFinished) {
+      if (isWritableOver) {
         scheduleDestroyIfNotDestroyed(this);
       } else {
         this.once("finish", scheduleDestroyIfNotDestroyed.bind(null, this));

@@ -2754,7 +2754,39 @@ impl Tu {
             rvx(n, e.ty)
         })
     }
+    /// One to choose from. `Err` is the name of a builtin, for which the call is yet to come.
+    pub(crate) fn alternative(&mut self) -> Res<Result<Ex, Tok>> {
+        let t = self.tok;
+        if t.k() == IDENT
+            && matches!(self.syms[self.lookup(t.v())].kind, 0 | SY_BUILTIN)
+            && matches!(self.peek()?.k(), lex::COMMA | RP)
+            && self.is_builtin(t.v())
+        {
+            self.next()?;
+            return Ok(Err(t));
+        }
+        let outer = core::mem::replace(&mut self.start_of_alternative, t);
+        let e = self.assignment()?;
+        self.start_of_alternative = outer;
+        Ok(self.chosen_builtin.take().map_or(Ok(e), Err))
+    }
+    /// Ahead of the closing parenthesis of the choice that has begun there.
+    pub(crate) fn chosen(&mut self, it: Result<Ex, Tok>, start: Tok) -> Res<Ex> {
+        let name = match it {
+            Ok(e) => return Ok(e),
+            Err(name) => name,
+        };
+        if start == self.start_of_alternative && matches!(self.peek()?.k(), lex::COMMA | RP) {
+            self.chosen_builtin = Some(name);
+            return Ok(rvx(self.iconst(I32, 0), T_INT));
+        }
+        self.call_within_parentheses(|it| match it.syms[it.lookup(name.v())] {
+            s if s.kind == SY_BUILTIN => it.builtin(name.v(), s.v),
+            _ => it.undeclared(name),
+        })
+    }
     extern "C" fn generic(&mut self) -> Res<Ex> {
+        let start = self.tok;
         self.next()?;
         self.expect(LP)?;
         let mark = self.mark();
@@ -2783,7 +2815,7 @@ impl Tu {
             if hit && !exact {
                 self.rewind(mark);
             }
-            let e = self.assignment()?;
+            let e = self.alternative()?;
             if !exact && (hit || is_default) {
                 found = Some(e);
                 exact = hit;
@@ -2791,8 +2823,13 @@ impl Tu {
                 self.rewind(here);
             }
         }
+        let Some(found) = found else {
+            self.expect(RP)?;
+            return self.err_about("no association of _Generic for", ty);
+        };
+        let e = self.chosen(found, start)?;
         self.expect(RP)?;
-        found.map_or_else(|| self.err_about("no association of _Generic for", ty), Ok)
+        Ok(e)
     }
     #[inline(always)]
     fn number(&mut self) -> Res<Ex> {
@@ -3514,7 +3551,7 @@ impl Tu {
             return self.err("the arguments are too large");
         }
         self.expect(RP)?;
-        if (self.is_outside_of_code() || self.f.wants_constant)
+        if (self.is_outside_of_code() || self.f.wants_constant || self.takes_quad(&ft))
             && callee.k == E_MEM
             && callee.aux != 0
             && let Some(n) = self.value_of_function(callee, base, rmt)

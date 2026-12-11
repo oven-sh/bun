@@ -109,6 +109,9 @@ pub(crate) struct Tu {
     pub(crate) builtins_being_read: u32,
     /// The names of functions that are not static.
     pub(crate) declared_inline: Vec<u32>,
+    pub(crate) start_of_alternative: Tok,
+    /// By a choice that is itself one of the alternatives of another one.
+    pub(crate) chosen_builtin: Option<Tok>,
     /// All that have ever been pushed, each with the number of the one below it.
     pub(crate) packs: UVec<(u8, u32, u32)>,
     pub(crate) pack_pushed: u32,
@@ -348,6 +351,8 @@ impl Tu {
             conditions_decided: 0,
             builtins_being_read: 0,
             declared_inline: Vec::new(),
+            start_of_alternative: Tok::new(K_GENERIC, 0, 0),
+            chosen_builtin: None,
             weak_names: Vec::new(),
             weak_aliases: Vec::new(),
             aliases: Vec::new(),

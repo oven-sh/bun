@@ -4352,3 +4352,53 @@ int without = 2;
 #endif
 #pragma GCC pop_options
 int main(void) { printf("%d %d\n", with, without); }
+//// linux: functions of quads with and without a library that has them
+//// 2 1 1 3|3 0 2 2|2.5 -2.5
+int printf(const char *, ...);
+_Float128 floorf128(_Float128);
+long lroundf128(_Float128);
+static _Float128 declared = floorf128(2.5f128), zero = __builtin_sqrtf128(-0.f128);
+static long double other = __builtin_sqrtl(-0.L);
+static long three = lroundf128(2.5f128);
+volatile _Float128 given = 2.5f128;
+static _Float128 rounded_up(_Float128 x) {
+#if __has_builtin(__builtin_ceilf128)
+  return __builtin_ceilf128(x);
+#else
+  return __builtin_ceill(x);
+#endif
+}
+static int is_no_number(_Float128 x) {
+#if __has_builtin(__builtin_isnanf128) && defined __x86_64__
+  return 2;
+#else
+  return __builtin_isnan(x);
+#endif
+}
+static _Float128 truncf128(_Float128 x) { return (long)x; }
+int main(void) {
+  _Float128 root = __builtin_sqrtf128(4);
+  printf("%g %d %d %d|", (double)declared, !!__builtin_signbit(zero), !!__builtin_signbit(other), (int)three);
+  printf("%g %d %g %g|", (double)rounded_up(given), is_no_number(given), (double)root, (double)__builtin_truncf128(given));
+  printf("%g %g\n", (double)__builtin_fabsf128(-given), (double)(__builtin_copysignf128)(given, -1));
+}
+//// linux: a function of quads is chosen and then called
+//// 2.5 3.5
+int printf(const char *, ...);
+#define ABS(x) _Generic((x), double: __builtin_fabs, _Float128: __builtin_fabsf128)(x)
+volatile double d = -2.5; volatile _Float128 q = -3.5f128;
+int main(void) { printf("%g %g\n", ABS(d), (double)ABS(q)); }
+//// all: builtins are chosen and then called
+//// 23 63 3412 10000 1 23 8 1 30 62 16
+int printf(const char *, ...);
+#define CLZ(x) _Generic((x), unsigned: __builtin_clz, unsigned long long: __builtin_clzll)(x)
+#define SWAP(x) (_Generic((x), unsigned short: __builtin_bswap16, unsigned: __builtin_bswap32, default: __builtin_bswap64))(x)
+#define INF(x) _Generic((x), float: __builtin_inff, double: __builtin_inf)()
+#define ENDS(c, x) __builtin_choose_expr(c, __builtin_clz, __builtin_ctz)(x)
+#define BITS(x) _Generic((x), unsigned: __builtin_parity, default: _Generic((x), int: __builtin_clrsb, default: __builtin_clrsbll))(x)
+volatile unsigned a = 256; volatile unsigned short s = 0x1234; volatile double d = -16;
+int main(void) {
+  double (*magnitude)(double) = _Generic(d, float: __builtin_fabsf, double: __builtin_fabs);
+  printf("%d %d %x %x %d ", CLZ(a), CLZ(1ULL), SWAP(s), SWAP(a), INF(1.f) > 1e38);
+  printf("%d %d %d %d %d %g\n", ENDS(1, a), ENDS(0, a), BITS(a), BITS(1), BITS(1LL), magnitude(d));
+}

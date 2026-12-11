@@ -3,7 +3,7 @@ use super::func::*;
 use super::proofs::needed_for_type;
 use super::{Input, World};
 use crate::abi::parts_of_result;
-use crate::asm::{MEANING, MEANS_FUNCTION, SHIFT_OF_SIZE};
+use crate::asm::{MEANING, MEANS_FUNCTION, SHIFT_OF_SIZE, widest_of};
 use crate::inline::each_child;
 use crate::ir::*;
 use crate::target::{Arch, Convention};
@@ -309,8 +309,8 @@ impl Builder<'_> {
                 _ => {}
             }
         }
-        let types = words.iter().map(|&it| self.f.ty(it)).chain([d.ty]);
-        self.note_use_of(self.world.link.patterns.needed_by(d.a, types), false);
+        let widest = widest_of(words.iter().map(|&it| self.f.ty(it)).chain([d.ty]));
+        self.note_use_of(self.world.link.patterns.needed_by(d.a, widest), false);
         let more = pattern.results.saturating_sub(1);
         let variables = self.ir.extra.slice(d.b + d.c, d.b + d.c + more);
         words.push(d.ty as u32 | more << 8);

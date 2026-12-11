@@ -92,6 +92,10 @@ pub(crate) struct Pattern {
     at: u32,
 }
 
+pub(crate) fn widest_of(types: impl Iterator<Item = u8>) -> u8 {
+    types.filter(|&it| it <= V512).fold(V128, u8::max)
+}
+
 impl Patterns {
     pub(crate) fn at(&self, number: u32) -> Pattern {
         let at = number & !OF_OPTIMIZER;
@@ -112,9 +116,8 @@ impl Patterns {
         self.words[it.at + 4] as u64 | (self.words[it.at + 5] as u64) << 32
     }
 
-    /// The features, with operands and a result of these types.
-    pub(crate) fn needed_by(&self, number: u32, types: impl Iterator<Item = u8>) -> u64 {
-        let widest = types.filter(|&it| it <= V512).fold(V128, u8::max);
+    /// The features, by the widest of the operands and the result.
+    pub(crate) fn needed_by(&self, number: u32, widest: u8) -> u64 {
         let at = (number & !OF_OPTIMIZER) + 6 + (widest > V128) as u32 * 2;
         let known = self.words[at] as u64 | (self.words[at + 1] as u64) << 32;
         match widest {

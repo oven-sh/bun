@@ -417,8 +417,9 @@ impl Selector<'_> {
                 let d = f.at(v);
                 let own = match d.op {
                     INSN if f.has_proofs => {
-                        let types = f.operands(v).map(|it| f.ty(it)).chain([d.ty]);
-                        self.world.patterns_with(d.a).needed_by(d.a, types)
+                        let widest =
+                            crate::asm::widest_of(f.operands(v).map(|it| f.ty(it)).chain([d.ty]));
+                        self.world.patterns_with(d.a).needed_by(d.a, widest)
                             | ((d.fl & TAKES_AVX2 != 0) as u64 * AVX2 as u64)
                     }
                     INSN => (d.fl & TAKES_AVX2 != 0) as u64 * AVX2 as u64,

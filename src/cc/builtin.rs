@@ -179,7 +179,8 @@ impl Tu {
             _ => false,
         };
         self.syms[self.idents[id].sym].kind == SY_BUILTIN
-            || name.is_some_and(|it| self.signature(Self::without_checks(it).0).is_some())
+            || (name.and_then(|it| self.signature(Self::without_checks(it).0)))
+                .is_some_and(|it| self.library_computes_with(it.1))
             || (name.is_some() && self.is_defined(id))
             || (self.is_generic(id) && !lacks_type)
             || self.is_intrinsic(id)
@@ -379,14 +380,16 @@ impl Tu {
         match name {
             [stem @ .., b'f'] => Some((find(FAMILIES, stem)?, T_FLOAT)),
             [stem @ .., b'l'] => Some((find(FAMILIES, stem)?, T_LDOUBLE)),
-            b"fabsf128" | b"copysignf128" => None,
-            [stem @ .., b'f', b'1', b'2', b'8']
-                if self.is_quad(T_FLOAT128) && self.g.options.target.system == System::LinuxGnu =>
-            {
-                Some((find(FAMILIES, stem)?, T_FLOAT128))
-            }
+            [stem @ .., b'f', b'1', b'2', b'8'] if self.is_quad(T_FLOAT128) => match stem {
+                b"drem" | b"finite" | b"gamma" | b"isinf" | b"isnan" | b"nexttoward" | b"pow10"
+                | b"scalb" | b"significand" => None,
+                _ => Some((find(FAMILIES, stem)?, T_FLOAT128)),
+            },
             _ => None,
         }
+    }
+    fn library_computes_with(&self, real: Ty) -> bool {
+        real != T_FLOAT128 || self.g.options.target.system == System::LinuxGnu
     }
     #[cold]
     pub(crate) fn library_function(&mut self, id: u32) -> Option<Ex> {
@@ -398,7 +401,20 @@ impl Tu {
         if classifies && name.len() != full.len() {
             return None;
         }
-        let (sig, real) = self.signature(name)?;
+        let Some((sig, real)) = self.signature(name) else {
+            let (other, ty) = self.for_other_type(id)?;
+            let is_only_named = self.tok.k() != LP && self.is_float(ty);
+            return is_only_named.then(|| self.library_function(other))?;
+        };
+        let is_at_hand = self.library_computes_with(real);
+        if match name.len() == full.len() {
+            true => !is_at_hand,
+            false => {
+                self.is_generic(id) && (self.tok.k() == LP || !is_at_hand) && real == T_FLOAT128
+            }
+        } {
+            return None;
+        }
         // Microsoft's headers define these.
         if self.g.options.target.follows_microsoft() {
             if matches!(name, b"frexpf" | b"ldexpf" | b"hypotf") {
@@ -457,7 +473,11 @@ impl Tu {
             n,
             if sig.ends_with(b".") { TF_VARIADIC } else { 0 },
         );
-        let g = labelled.unwrap_or_else(|| self.g.link.global(name, true));
+        let own = self.syms[declared];
+        let g = match own.kind == SY_GLOBAL && own.fl & SF_STATIC != 0 && !is_at_hand {
+            true => self.gsym_of(declared),
+            false => labelled.unwrap_or_else(|| self.g.link.global(name, true)),
+        };
         let fl = if matches!(name, b"abort" | b"exit" | b"_exit" | b"_Exit" | b"longjmp") {
             X_NORETURN
         } else if name == b"setjmp" {
@@ -508,7 +528,7 @@ impl Tu {
                 b'D' => T_LDOUBLE,
                 _ => return true,
             };
-            self.kind(ty) < KPTR && self.t(ty).mt == self.t(wanted).mt
+            (self.kind(ty) < KPTR || self.is_quad(ty)) && self.t(ty).mt == self.t(wanted).mt
         };
         let (t, letters) = (self.t(callee.ty), &signature[1..]);
         let mut parameters = letters
@@ -836,6 +856,10 @@ impl Tu {
                 || d.ty.max(self.nd(c).ty) <= I64)
             && self.may_become_known(c, depth - 1));
         may
+    }
+    /// The library may have no such function.
+    pub(crate) fn takes_quad(&self, function: &Type) -> bool {
+        function.n != 0 && self.is_quad(self.params[function.first].ty) && !self.is_strict()
     }
     /// For where nothing can be called.
     #[cold]
@@ -1647,17 +1671,17 @@ impl Tu {
                 let yes = self.const_int()? != 0;
                 self.expect(lex::COMMA)?;
                 let mark = self.mark();
-                let x = self.assignment()?;
+                let x = self.alternative()?;
                 if !yes {
                     self.rewind(mark);
                 }
                 self.expect(lex::COMMA)?;
                 let mark = self.mark();
-                let y = self.assignment()?;
+                let y = self.alternative()?;
                 if yes {
                     self.rewind(mark);
                 }
-                Ok(if yes { x } else { y })
+                self.chosen(if yes { x } else { y }, Tok::END)
             }
             UNREACHABLE | TRAP_ => Ok(void(self.mk(
                 TRAP,

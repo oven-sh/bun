@@ -298,7 +298,9 @@ impl LongDouble {
     /// Of a number that has one.
     pub(crate) fn square_root(self) -> Option<LongDouble> {
         const BITS: i32 = 120;
-        if self.is_negative() || !self.is_finite() {
+        if self.mantissa == 0 && self.is_finite() {
+            return Some(self);
+        } else if self.is_negative() || !self.is_finite() {
             return None;
         }
         let Exact { mantissa, exponent } = self.exact();

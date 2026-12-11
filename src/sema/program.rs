@@ -11478,8 +11478,10 @@ impl<'s> Files<'s> {
                     && self.module(target).facts.source_len == 0
             });
         // `tryResolvePatternAmbientModule`: "If a resolved symbol from regular module resolution exists and we have an
-        // empty import attributes type, we prefer the resolved symbol."
-        if resolved.is_some() && is_empty && !is_made_by_loader {
+        // empty import attributes type, we prefer the resolved symbol." Nor does `resolveExternalModule` try a pattern
+        // for a file that isn't a module (2306) unless the import has attributes.
+        let is_answered = ambient.is_some() || imported.is_some();
+        if is_answered && is_empty && !is_made_by_loader {
             return resolved;
         }
         cold_path();

@@ -18523,6 +18523,39 @@ declare module "*.tbl" with { type: "text" } { const it: "*.tbl as text"; export
       expect(exitCode).toBe(1);
     });
 
+    // The attributes of `import()` are the type of `with`. `{}` is an empty object type, `ImportAttributes` is not.
+    test("reports TS2306 for `import()` of a script that an ambient module pattern matches, unless it has attributes", async () => {
+      using dir = project({
+        "index.ts": `declare const attributes: ImportAttributes;
+export const all: never[] = [
+  (await import("./script.tbl")).default,
+  (await import("./script.tbl", {})).default,
+  (await import("./script.tbl", { with: {} })).default,
+  (await import("./script.tbl", { with: { type: "text" } })).default,
+  (await import("./script.tbl", { with: attributes })).default,
+  (await import("./missing.tbl")).default,
+];
+`,
+        "patterns.d.ts": `declare module "*.tbl" { const it: "*.tbl"; export default it; }
+`,
+        "script.tbl.d.ts": `declare const script: "a script";
+`,
+      });
+      const { stdout, exitCode } = await check(dir);
+      expect(stdout).toMatchInlineSnapshot(`
+        "index.ts(3,3): error TS2322: Type 'any' is not assignable to type 'never'.
+        index.ts(3,17): error TS2306: File '<dir>/script.tbl.d.ts' is not a module.
+        index.ts(4,3): error TS2322: Type 'any' is not assignable to type 'never'.
+        index.ts(4,17): error TS2306: File '<dir>/script.tbl.d.ts' is not a module.
+        index.ts(5,3): error TS2322: Type 'any' is not assignable to type 'never'.
+        index.ts(5,17): error TS2306: File '<dir>/script.tbl.d.ts' is not a module.
+        index.ts(6,3): error TS2322: Type '"*.tbl"' is not assignable to type 'never'.
+        index.ts(7,3): error TS2322: Type '"*.tbl"' is not assignable to type 'never'.
+        index.ts(8,3): error TS2322: Type '"*.tbl"' is not assignable to type 'never'."
+      `);
+      expect(exitCode).toBe(1);
+    });
+
     // `cloneTypeAsModuleType` and `combineValueAndTypeSymbols` create a symbol for an alias. Which aliases get one is
     // decided before the first file is checked, from the symbol tables or, where `export =` is an alias, by resolving
     // that.

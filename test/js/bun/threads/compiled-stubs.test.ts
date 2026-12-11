@@ -39,6 +39,8 @@ describe.each([
     "atomicsOnMoreFieldsThanAreRemembered",
     "atomicsSeeChangedObjects",
     "atomicsSynchronize",
+    "atomicsHaveOneOrder",
+    "newObjectsAreSeenWhole",
     "assignedObjectIsPublished",
     "tablesChangeUnderSteps",
     "tablesGrow",

@@ -37,6 +37,12 @@ function lockstep(make, ...fns) {
   return objects;
 }
 
+// Lets two threads go on at the same moment, if both are running.
+function meet(o) {
+  Atomics.add(o, "arrived", 1);
+  for (let spins = 0; spins < 2000 && Atomics.load(o, "arrived") < 2; spins++);
+}
+
 class Point {
   x = 1;
   method() {
@@ -375,6 +381,59 @@ const cases = {
       while (Atomics.load(turn, "n") & 1) Atomics.wait(turn, "n", 2 * i + 1);
     }
     same(reader.join(), "");
+  },
+
+  // Each thread stores to one place and loads the other. At least one of them has to see the other's store.
+  atomicsHaveOneOrder() {
+    // These are reached without a lock, under a lock and as memory.
+    const places = [
+      () => [{ n: 0 }, "n"],
+      () => [hidden(JSON.parse(hidden('{"parsed":0}'))), "parsed"],
+      () => [[0], 0],
+      () => [new Int32Array(1), 0],
+    ];
+    const visit = side => pair => {
+      const [mine, myKey] = pair.places[side];
+      const [theirs, theirKey] = pair.places[1 - side];
+      meet(pair);
+      Atomics.store(mine, myKey, 1);
+      pair.seen[side] = Atomics.load(theirs, theirKey);
+    };
+    const make = i => ({ arrived: 0, places: [places[i & 3](), places[(i >> 2) & 3]()], seen: [0, 0] });
+    for (const { seen } of lockstep(make, visit(0), visit(1))) oneOf(seen[0] + seen[1], 1, 2);
+  },
+
+  newObjectsAreSeenWhole() {
+    const ways = [
+      [(o, value) => (o.field = value), o => o.field],
+      [(o, value) => (o[hidden("extra")] = value), o => o.extra],
+      [(o, value) => (o.list[0] = value), o => o.list[0]],
+      [(o, value) => o.list.push(value), o => o.list[1]],
+      [(o, value) => o.map.set(1, value), o => o.map.get(1)],
+      [(o, value) => o.set(value), o => o.get()],
+      [(o, value) => Atomics.store(o, "field", value), o => Atomics.load(o, "field")],
+    ];
+    lockstep(
+      () => {
+        let variable;
+        return { arrived: 0, field: null, list: [0], map: new Map(), set: v => (variable = v), get: () => variable };
+      },
+      (o, i) => {
+        meet(o);
+        ways[i % ways.length][0](o, { number: i + 0.5, list: [i, { i }], text: "n" + i, closure: () => i });
+      },
+      (o, i) => {
+        const read = ways[i % ways.length][1];
+        meet(o);
+        let value;
+        for (let spins = 0; spins < 500 && !value; spins++) value = read(o);
+        if (!value) return;
+        same(value.closure(), i);
+        same(value.list[1].i, i);
+        same(value.number, i + 0.5);
+        same(value.text, "n" + i);
+      },
+    );
   },
 
   assignedObjectIsPublished() {

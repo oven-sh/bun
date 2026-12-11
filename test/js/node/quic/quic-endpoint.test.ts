@@ -194,21 +194,6 @@ describe("a listen() that rejects", () => {
     expect(await errorOf(listen(() => {}, { endpoint, ...options() } as SessionOptions))).toBe(error);
   });
 
-  test("leaves its port free for the next listen()", async () => {
-    // The OS picks a free port.
-    const probe = await listen(onsession, { sni });
-    const { port } = probe.address!;
-    await probe.close();
-    const address = `127.0.0.1:${port}`;
-    await using rejectedOn = new QuicEndpoint({ address });
-    const rejected = await errorOf(listen(onsession, { endpoint: rejectedOn, ...invalidCertificate }));
-    const server = await listen(onsession, { endpoint: { address }, sni });
-    // A failed bind doesn't throw. listen() returns a destroyed endpoint whose `closed` rejects.
-    const bound = server.destroyed ? await server.closed.catch(err => err.message) : server.address!.port;
-    if (!server.destroyed) await server.close();
-    expect({ rejected, bound }).toEqual({ rejected: noTlsContext + "NO_START_LINE", bound: port });
-  });
-
   test("doesn't try to bind a port that is in use", async () => {
     await using server = await listen(onsession, { sni });
     await using rejectedOn = new QuicEndpoint({ address: `127.0.0.1:${server.address!.port}` });

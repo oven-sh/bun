@@ -2,6 +2,7 @@
 
 use super::*;
 use crate::bind::{JsDeclarationKind, assignment_declaration_kind, define_property_call};
+use crate::verify::is_identifier_text;
 
 bun_core::comptime_string_set! {
     /// `textToKeyword`
@@ -22,6 +23,9 @@ struct ExportName {
     /// `name.Text()`
     text: Vec<u8>,
     is_identifier: bool,
+    /// True for a string literal that the transformer makes from a number or a template: the printer escapes its
+    /// characters that aren't ASCII.
+    is_new_literal: bool,
 }
 
 impl ExportName {
@@ -30,7 +34,7 @@ impl ExportName {
         if self.is_identifier {
             self.text.clone()
         } else {
-            super::super::print::quoted(&self.text, b'"', false)
+            super::super::print::quoted(&self.text, b'"', self.is_new_literal)
         }
     }
 
@@ -88,6 +92,7 @@ impl<'p> DeclarationEmit<'_, 'p, '_> {
                         ExprKind::Dot { name, .. } => ExportName {
                             text: self.name(name).to_vec(),
                             is_identifier: true,
+                            is_new_literal: false,
                         },
                         ExprKind::Index { index, .. } => {
                             self.name_expression_preferring_identifier(index)
@@ -126,13 +131,15 @@ impl<'p> DeclarationEmit<'_, 'p, '_> {
             Some(key) => self.name(key).to_vec(),
             None => Vec::new(),
         };
-        let is_numeric = matches!(self.c.hir(file)[e].kind, ExprKind::Number(_));
+        let hir = self.c.hir(file);
+        let is_numeric = matches!(hir[e].kind, ExprKind::Number(_));
         let is_identifier = !is_numeric
             && bun_core::lexer::is_identifier(&text)
             && (!KEYWORDS.contains(&text) || text == b"default");
         ExportName {
             text,
             is_identifier,
+            is_new_literal: hir.kind(hir.node(e)) != Kind::StringLiteral,
         }
     }
 
@@ -358,18 +365,26 @@ impl<'p> DeclarationEmit<'_, 'p, '_> {
             }
             // `const {x, y: z} = require("something")` -> `import {x, y as z} from "something"`
             PatKind::Object(props) => {
+                let imports_all_bindings = can_transform_cjs_require_to_import(hir, d);
                 let mut specifiers: Vec<Vec<u8>> = Vec::new();
                 for p in props.iter() {
                     let PatKind::Ident(name) = hir[hir[p].value].kind else {
                         continue;
                     };
-                    specifiers.push(if hir[hir[p].value].pos == hir[p].pos {
+                    // `transform_variable_statement` declares it as a variable.
+                    if !imports_all_bindings && !is_cjs_require_importable_binding(hir, p) {
+                        continue;
+                    }
+                    let property_name = hir.property_name(hir.node(p));
+                    specifiers.push(if property_name.is_none() {
                         self.name(name).to_vec()
                     } else {
-                        let property =
-                            self.text_of(ReusedNode::PropertyName(hir.property_name(hir.node(p))));
+                        let property = self.import_specifier_property_name(p, property_name);
                         [&property[..], b" as ", self.name(name)].concat()
                     });
+                }
+                if !imports_all_bindings && specifiers.is_empty() {
+                    return None;
                 }
                 let list = match specifiers.is_empty() {
                     true => b"{}".to_vec(),
@@ -379,6 +394,29 @@ impl<'p> DeclarationEmit<'_, 'p, '_> {
                 Some(Statement::new(StatementKind::Import, text))
             }
             _ => None,
+        }
+    }
+
+    /// The property name of the import specifier that `transformCjsRequireVariableDeclaration` makes from the binding
+    /// element `p`, whose `PropertyName()` is `name`.
+    fn import_specifier_property_name(&mut self, p: PatPropId, name: hir::Node) -> Vec<u8> {
+        let file = self.file();
+        let hir = self.c.hir(file);
+        if matches!(hir.kind(name), Kind::Identifier | Kind::StringLiteral) {
+            return self.text_of(ReusedNode::PropertyName(name));
+        }
+        // A number or a literal in brackets isn't a valid import name: it becomes an identifier or a string.
+        let PatProp { key, key_pos, .. } = hir[p];
+        let text = (self.c).get_property_name_for_property_name_node(file, key, key_pos);
+        let mut text = text.map_or_else(Vec::new, |text| self.name(text).to_vec());
+        if matches!(key, PropKey::Computed(e) if is_signed_numeric_literal(hir, e)) {
+            // The property key is the string form of the number, so `[-0]` names the property "0".
+            text = crate::atom::number_to_string(super::super::relate::number_from_string(&text));
+        }
+        if is_identifier_text(&text) {
+            text
+        } else {
+            super::super::print::quoted(&text, b'"', true)
         }
     }
 
@@ -546,4 +584,24 @@ impl<'p> DeclarationEmit<'_, 'p, '_> {
         let symbol = files.export(files.file_symbol(file), name)?;
         Some(self.c.type_of_symbol(symbol))
     }
+}
+
+/// `canTransformCjsRequireToImport`
+pub(super) fn can_transform_cjs_require_to_import(hir: &hir::File, d: VarDeclId) -> bool {
+    match hir[hir[d].pat].kind {
+        PatKind::Object(props) => !props.iter().any(|p| has_dynamic_property_name(hir, p)),
+        _ => true,
+    }
+}
+
+/// `isCjsRequireImportableBinding`
+pub(super) fn is_cjs_require_importable_binding(hir: &hir::File, p: PatPropId) -> bool {
+    matches!(hir[hir[p].value].kind, PatKind::Ident(_))
+        && !hir[p].is_rest
+        && !has_dynamic_property_name(hir, p)
+}
+
+/// `IsDynamicName(elem.PropertyName())` for the binding element `p`.
+fn has_dynamic_property_name(hir: &hir::File, p: PatPropId) -> bool {
+    matches!(hir[p].key, PropKey::Computed(name) if is_dynamic_name(hir, name))
 }

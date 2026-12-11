@@ -567,7 +567,7 @@ describe("bundler", () => {
         run: { stdout: "a" },
         onAfterBundle(api) {
           const out = api.readFile("/out.js");
-          expect(out).toContain("__export(exports_parts");
+          expect(out).toContain("__exportSetters(exports_parts");
           if (place === "Effect") {
             expect(out).toContain(printed);
           }

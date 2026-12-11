@@ -148,6 +148,7 @@ const accessesByName = [
   object => object.missing,
   object => object.length,
   object => object.size,
+  object => object.name,
   object => (object.y ? "truthy" : "falsy"),
   object => "length" in object,
   object => ((object.x = 1.5), object.x),
@@ -185,6 +186,21 @@ const kinds = [
   () => new Point(true),
 ];
 const anyKind = round => kinds[round % kinds.length]();
+const withK11 = fill(parsed(), ["k11"]);
+
+class Published {
+  static newest = null;
+  constructor(delay) {
+    Published.newest = this;
+    for (let i = 0; i < delay; i++) hide(i);
+    this.first = delay;
+    this.second = null;
+    this.third = true;
+    this.fourth = null;
+    this.fifth = delay;
+    this.sixth = false;
+  }
+}
 
 // The reader learns of the change by a plain read, with no poll in between.
 function seesChangeOfPrototype(makeHeir, change, use) {
@@ -244,7 +260,7 @@ const cases = {
       const restricted = receivers[name]();
       Thread[hide("restrict")](restricted);
       new Thread(() => {
-        for (const key of ["x", "missing", 1, 2, "1"]) {
+        for (const key of ["x", "missing", 1, 2, "1", text.slice(1, 30)]) {
           for (const access of accesses) {
             outcomes(40, () => access(receivers[name](), key));
             check(
@@ -276,6 +292,101 @@ const cases = {
       round => fill(anyKind(round & 1), ["only" + round, ...some]),
       (object, turns) => check(get(object, some[turns % 24]), some[turns % 24]),
       object => some.forEach(key => Object.defineProperty(object, key, { get: () => key })),
+    );
+  },
+
+  accessorBecomesValue() {
+    const getter = { get: () => "k11", configurable: true };
+    const other = { get: () => "other" };
+    meet(
+      round => Object.defineProperty(Object.setPrototypeOf(anyKind(round & 2), withK11), "k11", getter),
+      (object, turns) => check(turns & 7 ? object.k11 : get(object, "k11"), "k11"),
+      (object, round) => {
+        if (round & 4) return Object.defineProperty(object, "k11", { value: "k11" });
+        remove(object, "k11");
+        Object.defineProperty(object, "other", other);
+      },
+    );
+  },
+
+  fieldIsDeletedWhileRead() {
+    const record = { comes: "text", stays: 1 };
+    race(
+      () => {
+        delete record.comes;
+        record.comes = "text";
+      },
+      () => {
+        for (let i = 0; i < 100; i++) check(hide(record.comes) ?? "text", "text");
+      },
+    );
+  },
+
+  fieldIsFrozenWhileStored() {
+    const table = { counter: null, last: 0 };
+    race(
+      (round, box) => {
+        const counter = { count: hide(0) };
+        table.counter = counter;
+        try {
+          for (let i = 1; !box.isDone; i++) counter.count = i;
+        } catch {}
+        while (table.counter && !box.isDone);
+        if (!table.counter) check(counter.count, table.last);
+      },
+      () => {
+        const { counter } = table;
+        if (!counter) return;
+        table.last = Object.freeze(counter).count;
+        table.counter = null;
+      },
+    );
+  },
+
+  publishedObjectGetsFieldsInOrder() {
+    race(
+      round => new Published(round & 63),
+      () => {
+        const object = Published.newest;
+        if (!object) return;
+        for (let i = 0; i < 8; i++) {
+          const hasThird = object.third !== undefined;
+          let count = 0;
+          for (const key in object) count++;
+          if (hasThird) check(count >= 2, true);
+        }
+      },
+    );
+  },
+
+  publishedObjectGetsFieldFromOtherThread() {
+    const table = hide({ changed: null });
+    race(
+      (round, box) => {
+        const object = new Published(round & 1023);
+        while (table.changed !== object && !box.isDone);
+        if (table.changed === object) check(Object.keys(object).length, 7);
+      },
+      () => {
+        const object = Published.newest;
+        if (!object || table.changed === object) return;
+        object.late = 1;
+        table.changed = object;
+      },
+    );
+  },
+
+  bothAddToClosure() {
+    let delay;
+    meet(
+      round => ((delay = 1 + (round % 61)), hide(() => round)),
+      (closure, turns) => void (turns === delay && (closure.own = "own")),
+      closure => (closure.foreign = "foreign"),
+      (closure, turns) => {
+        check(typeof closure(), "number");
+        check(closure.foreign, "foreign");
+        check(closure.own, turns < delay ? undefined : "own");
+      },
     );
   },
 

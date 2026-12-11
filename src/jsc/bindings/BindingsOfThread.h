@@ -4,6 +4,7 @@
 
 #include "BunClientData.h"
 #include "BunSecureContextCache.h"
+#include "SharedStandardOutput.h"
 #include <JavaScriptCore/Strong.h>
 
 namespace Bun {
@@ -25,6 +26,7 @@ struct BindingsOfThread {
     JSC::Strong<JSC::JSObject> standIns;
     JSC::Strong<JSC::JSObject> standInsOfClasses; // Bindgen/OwningThread.cpp
     std::unique_ptr<SecureContextCache> secureContextCache;
+    std::array<Deque<UnsettledOutput>, 2> unsettledOutput; // Of stdout and of stderr.
     bool isInsideErrorPrepareStackTraceCallback { false };
 };
 

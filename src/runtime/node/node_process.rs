@@ -61,6 +61,47 @@ pub(crate) fn set_stdio_blocking(fd: i32, blocking: bool) -> i32 {
     }
 }
 
+#[cfg(unix)]
+fn write_to_pipe_without_waiting(fd: bun_sys::Fd, bytes: &[u8]) -> bun_sys::Result<usize> {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    if let Some(written) = bun_sys::write_nowait(fd, bytes)? {
+        return Ok(written);
+    }
+    match bun_core::is_writable(fd) {
+        // A pipe that is writable has room for this much.
+        bun_core::Pollable::Ready | bun_core::Pollable::Hup => {
+            bun_sys::write(fd, &bytes[..bytes.len().min(libc::PIPE_BUF)])
+        }
+        bun_core::Pollable::NotReady => Ok(0),
+    }
+}
+
+/// How many bytes the pipe or the socket took, whatever its `O_NONBLOCK`, or a negative errno.
+///
+/// SAFETY: `bytes` is valid for reads of `len` bytes and is not mutated during the call.
+#[cfg(unix)]
+#[unsafe(no_mangle)]
+unsafe extern "C" fn Bun__Process__writeToStdioWithoutWaiting(
+    fd: i32,
+    is_socket: bool,
+    bytes: *const u8,
+    len: usize,
+) -> isize {
+    // SAFETY: fn contract.
+    let bytes = unsafe { bun_core::ffi::slice(bytes, len) };
+    let fd = bun_sys::Fd::from_crt(fd);
+    let result = match is_socket {
+        true => bun_sys::send_non_block(fd, bytes),
+        false => write_to_pipe_without_waiting(fd, bytes),
+    };
+    match result {
+        Ok(written) => written.cast_signed(),
+        // What XNU's send() says where write() says EPIPE.
+        Err(err) if err.get_errno() == bun_sys::E::ENOTCONN => -(bun_sys::E::EPIPE as isize),
+        Err(err) => -(err.errno as isize),
+    }
+}
+
 pub(crate) fn get_argv(global: &JSGlobalObject) -> JsResult<JSValue> {
     bun_jsc::call_zero_is_throw(global, || Bun__Process__getArgv(global))
 }

@@ -4467,10 +4467,15 @@ fn reference_problem(options: &Options, code: u32, path: &[u8]) -> Problem {
     if matches!(code, 6504 | 6053 | 5116 | 18140) {
         return Problem::new(code, &[&file_name], ConfigLocation::Nowhere);
     }
+    let extensions = quoted_supported_extensions(options);
+    Problem::new(code, &[&file_name, &extensions], ConfigLocation::Nowhere)
+}
+
+/// `supportedExtensions` as 6054 and 6231 list them: TypeScript's own, then those of the content mappers.
+pub(crate) fn quoted_supported_extensions(options: &Options) -> Vec<u8> {
     let mut extensions = supported_extensions(options).concat();
     extensions.extend(content_mapper::extensions_of(&options.content_mappers));
-    let quoted = [b"'", &extensions.join(&b"', '"[..])[..], b"'"].concat();
-    Problem::new(code, &[&file_name, &quoted], ConfigLocation::Nowhere)
+    [b"'", &extensions.join(&b"', '"[..])[..], b"'"].concat()
 }
 
 /// `resolveTripleslashPathReference`: the path that the `/// <reference path>` with the value

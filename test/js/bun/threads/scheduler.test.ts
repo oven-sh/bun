@@ -35,8 +35,7 @@ const cases = [
   "readFileSync() waits for another Thread",
   "spawnSync() waits for another Thread",
   "WebAssembly spins until another Thread has run",
-  "process.setgid() returns",
-  "process.setgid() returns on a Thread",
+  ...(isWindows ? [] : ["process.setgid() returns", "process.setgid() returns on a Thread"]),
   "process.threadCpuUsage() counts what the main thread has used",
   "os.setPriority() changes that of the main thread",
   "the timeout of node:vm ends only its own Thread's script",
@@ -73,21 +72,25 @@ function testCases(command: () => string[], takesAnyOption = true) {
     expect(await run(cmd, oneCarrier)).toEqual({ stdout: "ok\n", stderr: "", exitCode: 0 });
   });
   // Each Thread takes three, so they run out at each step in turn.
-  test.concurrent.each([128, 129, 130])("Threads listen until none of %d descriptors is left", async limit => {
-    const cmd = ["sh", "-c", `ulimit -n ${limit} && exec "$@"`, "sh", ...command()];
-    expect(await run([...cmd, "Threads listen until there is no descriptor left"], oneCarrier)).toEqual({
-      stdout: "ok\n",
-      stderr: "",
-      exitCode: 0,
-    });
-  });
+  test.concurrent.skipIf(isWindows).each([128, 129, 130])(
+    "Threads listen until none of %d descriptors is left",
+    async limit => {
+      const cmd = ["sh", "-c", `ulimit -n ${limit} && exec "$@"`, "sh", ...command()];
+      expect(await run([...cmd, "Threads listen until there is no descriptor left"], oneCarrier)).toEqual({
+        stdout: "ok\n",
+        stderr: "",
+        exitCode: 0,
+      });
+    },
+  );
   test.concurrent.each(["the main thread stays where it is"])("%s", passesWith(eightCarriers));
 
   describe.if(takesAnyOption)("lending", () => {
     test.concurrent.each(cases)("eight carriers: %s", passesWith({ ...eightCarriers, ...lending }));
     test.concurrent.each(cases)("one carrier: %s", passesWith({ ...oneCarrier, ...lending }));
-    test.concurrent.each(["the main thread stays where it is"])("with a preloaded library: %s", name =>
-      passesWith({ ...eightCarriers, ...lending, LD_PRELOAD: libcPathForDlopen() })(name),
+    test.concurrent.skipIf(isWindows).each(["the main thread stays where it is"])(
+      "with a preloaded library: %s",
+      name => passesWith({ ...eightCarriers, ...lending, LD_PRELOAD: libcPathForDlopen() })(name),
     );
   });
 }

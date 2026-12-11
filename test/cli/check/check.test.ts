@@ -6743,6 +6743,50 @@ const widened: never[] = [l1, l2, l3, l4, l5, c1, c2, c3, c4, c5, m1, m2, m3, m4
       expect(exitCode).toBe(1);
     });
 
+    // `lateBindMember` stores the type of the name in every call, also for a `this[k] = v` that it doesn't add to the
+    // declarations of the name.
+    test("the key type of a late-bound name is that of the name's last declaration", async () => {
+      using dir = project({
+        "tsconfig.json": JSON.stringify({
+          compilerOptions: { ...JSON.parse(tsconfig).compilerOptions, allowJs: true, checkJs: true },
+        }),
+        "a.ts": `import { Listed, Unlisted } from "./b.js";
+enum E { A = "a", B = "b" }
+const k: "a" = "a";
+interface First { [E.A](): void; [k](): void }
+interface Last { [k](): void; [E.A](): void }
+function first() {}
+first[E.A] = 1;
+first[k] = 2;
+function last() {}
+last[k] = 1;
+last[E.A] = 2;
+const accessors = { get [k]() { return 1; }, set [E.A](value: number) {} };
+declare const k1: keyof First, k2: keyof Last, k3: keyof typeof first, k4: keyof typeof last, k5: keyof typeof accessors;
+declare const k6: keyof typeof Listed, k7: keyof typeof Unlisted;
+const keys: never[] = [k1, k2, k3, k4, k5, k6, k7];
+`,
+        "b.js": `const fresh = "a";
+/** @type {"a"} */
+const regular = "a";
+export class Listed { static [regular] = 1; }
+Listed[fresh] = 2;
+export class Unlisted { static [regular] = 1; static method() { this[fresh] = 2; } }
+`,
+      });
+      const { stdout, exitCode } = await check(dir);
+      expect(stdout).toMatchInlineSnapshot(`
+        "a.ts(15,24): error TS2322: Type '"a"' is not assignable to type 'never'.
+        a.ts(15,28): error TS2322: Type 'E.A' is not assignable to type 'never'.
+        a.ts(15,32): error TS2322: Type '"a"' is not assignable to type 'never'.
+        a.ts(15,36): error TS2322: Type 'E.A' is not assignable to type 'never'.
+        a.ts(15,40): error TS2322: Type 'E.A' is not assignable to type 'never'.
+        a.ts(15,44): error TS2322: Type 'string' is not assignable to type 'never'.
+        a.ts(15,48): error TS2322: Type 'string' is not assignable to type 'never'."
+      `);
+      expect(exitCode).toBe(1);
+    });
+
     test("resolves a property access on every kind of type, and reports TS2339 where it's missing", async () => {
       using dir = project({
         "types.ts": `export interface OnlyType { a: 1 }

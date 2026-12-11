@@ -32,6 +32,9 @@ struct LateBoundSymbol {
     value_declaration: Option<(FileId, Decl)>,
     /// `getMergedSymbol(symbol).CheckFlags&CheckFlagsLate != 0`. `cloneSymbol` doesn't copy the flag.
     is_late: bool,
+    /// The declaration whose name is `links.nameType`: `lateBindMember` stores it in every call, so it is the one of
+    /// the last call, even if that one isn't in `symbol.Declarations`.
+    named_by: (FileId, Decl),
     flags_of_declarations: std::cell::Cell<Option<SymFlags>>,
 }
 
@@ -321,6 +324,19 @@ impl<'p, 's> Checker<'p, 's> {
         }
     }
 
+    /// The declaration whose name is `links.nameType` of `getSymbolOfDeclaration(declaration)`. `None` if that symbol
+    /// isn't late-bound, or if `combineSymbolTables` merged it into an early-bound symbol, whose clone has no
+    /// `nameType`.
+    pub(super) fn declaration_naming_late_bound_symbol(
+        &mut self,
+        file: FileId,
+        declaration: Decl,
+    ) -> Option<(FileId, Decl)> {
+        let (late, symbol) = self.late_bound_symbol(file, declaration)?;
+        let symbol = &late.symbols[symbol];
+        symbol.is_late.then_some(symbol.named_by)
+    }
+
     /// `symbol.Flags`, `symbol.ValueDeclaration` and `symbol.Declarations` of a property's symbol.
     pub(super) fn merged_symbol_of_property(
         &mut self,
@@ -591,11 +607,14 @@ impl<'p, 's> Checker<'p, 's> {
                     declarations: Arc::default(),
                     value_declaration: None,
                     is_late: true,
+                    named_by: (file, declaration),
                     flags_of_declarations: Default::default(),
                 });
             }
-            // `addDeclarationToLateBoundSymbol`
             let symbol = &mut late[index];
+            // `setNameType`
+            symbol.named_by = (file, declaration);
+            // `addDeclarationToLateBoundSymbol`
             if symbol.declarations.is_empty() || !flags.contains(SymFlags::REPLACEABLE_BY_METHOD) {
                 symbol.flags |= flags;
                 Arc::make_mut(&mut symbol.declarations).push((file, declaration));

@@ -642,6 +642,7 @@ impl<'p, 's> Checker<'p, 's> {
             return Some(self.string_literal(prop.name, false));
         }
         let text = self.atoms().bytes(prop.name);
+        let mut is_named_by_assignment = false;
         let (file, (key, name_kind)) = match &prop.source {
             PropSource::Symbol(sym) => match self.declaration_naming_property(*sym, prop.name) {
                 Some((file, Decl::Member(member))) => {
@@ -652,6 +653,7 @@ impl<'p, 's> Checker<'p, 's> {
                     file,
                     Decl::Expando(e) | Decl::ThisProperty(e) | Decl::ExportsProperty(e),
                 )) => {
+                    is_named_by_assignment = true;
                     let key = self.key_of_assignment_declaration(file, e);
                     (file, (key, Default::default()))
                 }
@@ -705,17 +707,11 @@ impl<'p, 's> Checker<'p, 's> {
             && let Some(ty) = self.literal_type_from_property_name(file, key, name_kind, 0)
             && (!is_late_bound || self.property_name_of_type(ty) == Some(prop.name))
         {
-            // `lateBindMember` and `checkObjectLiteral` store the type of the expression in brackets as it is, which
-            // is a fresh type for a literal, an enum member or an unannotated constant.
-            let is_in_object_literal = matches!(prop.source, PropSource::Literal(..));
-            return Some(match (key, name_kind) {
-                (PropKey::Computed(e), _) if is_late_bound || is_in_object_literal => {
-                    self.check_computed_property_name(file, e)
-                }
-                (_, NameKind::ComputedString | NameKind::ComputedNumber)
-                    if is_in_object_literal =>
-                {
-                    self.fresh(ty)
+            // `lateBindMember` stores the type of `k` in `f[k] = v` as it is, which is a fresh type for an enum member
+            // or an unannotated constant. The type of a `[k]` name is regular (`checkComputedPropertyName`).
+            return Some(match key {
+                PropKey::Computed(e) if is_late_bound && is_named_by_assignment => {
+                    self.type_of_name_expression(file, e)
                 }
                 _ => ty,
             });

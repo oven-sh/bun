@@ -1268,10 +1268,16 @@ impl<'s> Checker<'_, 's> {
                 if !matches!(hir[m].kind, MemberKind::Getter | MemberKind::Setter))
     }
 
-    /// `checkComputedPropertyName` of the name `[e]`. `check_computed_names` reports 2464.
-    /// `checkExpression(e)` has no such test: `checkIndexConstraints` and `getTypeOfNode` check
-    /// `a in b`.
+    /// `checkComputedPropertyName` of the name `[e]`: the regular type of `e`. `check_computed_names` reports 2464.
     pub(super) fn check_computed_property_name(&mut self, file: FileId, e: ExprId) -> TypeId {
+        let ty = self.type_of_name_expression(file, e);
+        self.regular(ty)
+    }
+
+    /// The type of `e` as it is, for the name `[e]` or for the key of `f[e] = v`, which `lateBindMember` reads with
+    /// `checkExpressionCached`. `checkExpression(e)` has no test for `a in b`: `checkIndexConstraints` and
+    /// `getTypeOfNode` check it.
+    pub(super) fn type_of_name_expression(&mut self, file: FileId, e: ExprId) -> TypeId {
         if self.is_computed_name_never_checked(file, e) {
             return TypeId::ERROR;
         }

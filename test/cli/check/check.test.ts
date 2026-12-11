@@ -6699,7 +6699,8 @@ export {};
       `);
     });
 
-    test("the key type of a computed property name is as fresh as the type of the name's expression", async () => {
+    // `[k]` has the regular type of `k` (`checkComputedPropertyName`). `f[k] = v` has the type of `k` as it is.
+    test("the key type of a computed property name doesn't widen, and that of `f[k] = v` is as fresh as the type of `k`", async () => {
       using dir = project({
         "a.ts": `enum E { A = "x", B = "y" }
 const fresh = "a";
@@ -6716,29 +6717,35 @@ let s1 = key({ ...literal }, "a");
 declare const only: keyof { [E.A]: 1 }, onlyOfLiteral: keyof typeof single;
 const single = { [E.A]: 1 };
 let e1 = only, e2 = onlyOfLiteral;
-const widened: never[] = [l1, l2, l3, l4, l5, c1, c2, c3, c4, c5, m1, m2, m3, m4, m5, s1, e1, e2];
+function assigned() {}
+assigned[fresh] = 1;
+assigned[regular] = 1;
+let a1 = key(assigned, "a"), a2 = key(assigned, "b");
+const widened: never[] = [l1, l2, l3, l4, l5, c1, c2, c3, c4, c5, m1, m2, m3, m4, m5, s1, e1, e2, a1, a2];
 `,
       });
       const { stdout, exitCode } = await check(dir);
       expect(stdout).toMatchInlineSnapshot(`
-        "a.ts(16,27): error TS2322: Type 'string' is not assignable to type 'never'.
-        a.ts(16,31): error TS2322: Type '"b"' is not assignable to type 'never'.
-        a.ts(16,35): error TS2322: Type 'string' is not assignable to type 'never'.
-        a.ts(16,39): error TS2322: Type 'number' is not assignable to type 'never'.
-        a.ts(16,43): error TS2322: Type 'E.A' is not assignable to type 'never'.
-        a.ts(16,47): error TS2322: Type 'string' is not assignable to type 'never'.
-        a.ts(16,51): error TS2322: Type '"b"' is not assignable to type 'never'.
-        a.ts(16,55): error TS2322: Type '"c"' is not assignable to type 'never'.
-        a.ts(16,59): error TS2322: Type '0' is not assignable to type 'never'.
-        a.ts(16,63): error TS2322: Type 'E.A' is not assignable to type 'never'.
-        a.ts(16,67): error TS2322: Type 'string' is not assignable to type 'never'.
-        a.ts(16,71): error TS2322: Type '"b"' is not assignable to type 'never'.
-        a.ts(16,75): error TS2322: Type 'string' is not assignable to type 'never'.
-        a.ts(16,79): error TS2322: Type 'number' is not assignable to type 'never'.
-        a.ts(16,83): error TS2322: Type 'E.A' is not assignable to type 'never'.
-        a.ts(16,87): error TS2322: Type 'string' is not assignable to type 'never'.
-        a.ts(16,91): error TS2322: Type 'E.A' is not assignable to type 'never'.
-        a.ts(16,95): error TS2322: Type 'E.A' is not assignable to type 'never'."
+        "a.ts(20,27): error TS2322: Type '"a"' is not assignable to type 'never'.
+        a.ts(20,31): error TS2322: Type '"b"' is not assignable to type 'never'.
+        a.ts(20,35): error TS2322: Type '"c"' is not assignable to type 'never'.
+        a.ts(20,39): error TS2322: Type '0' is not assignable to type 'never'.
+        a.ts(20,43): error TS2322: Type 'E.A' is not assignable to type 'never'.
+        a.ts(20,47): error TS2322: Type '"a"' is not assignable to type 'never'.
+        a.ts(20,51): error TS2322: Type '"b"' is not assignable to type 'never'.
+        a.ts(20,55): error TS2322: Type '"c"' is not assignable to type 'never'.
+        a.ts(20,59): error TS2322: Type '0' is not assignable to type 'never'.
+        a.ts(20,63): error TS2322: Type 'E.A' is not assignable to type 'never'.
+        a.ts(20,67): error TS2322: Type '"a"' is not assignable to type 'never'.
+        a.ts(20,71): error TS2322: Type '"b"' is not assignable to type 'never'.
+        a.ts(20,75): error TS2322: Type '"c"' is not assignable to type 'never'.
+        a.ts(20,79): error TS2322: Type '0' is not assignable to type 'never'.
+        a.ts(20,83): error TS2322: Type 'E.A' is not assignable to type 'never'.
+        a.ts(20,87): error TS2322: Type '"a"' is not assignable to type 'never'.
+        a.ts(20,91): error TS2322: Type 'E.A' is not assignable to type 'never'.
+        a.ts(20,95): error TS2322: Type 'E.A' is not assignable to type 'never'.
+        a.ts(20,99): error TS2322: Type 'string' is not assignable to type 'never'.
+        a.ts(20,103): error TS2322: Type '"b"' is not assignable to type 'never'."
       `);
       expect(exitCode).toBe(1);
     });

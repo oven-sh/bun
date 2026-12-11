@@ -1480,7 +1480,6 @@ impl<'s> Program<'s> {
             pinned_restrictive_instantiations: Default::default(),
             left_a_renamed_param_unchanged: Default::default(),
             expression_without_query: None,
-            node_in_progress: None,
             prepared: Default::default(),
             last_prepared: (FileId(u32::MAX), FnId::NONE),
             prepared_exprs: (FileId(u32::MAX), Vec::new()),
@@ -1921,8 +1920,6 @@ enum EnterOutcome {
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
 pub(super) enum CurrentNode {
     Expr(FileId, ExprId),
-    /// The `JsxAttributes` of an element that has some.
-    JsxAttributes(FileId, ExprId),
     TypeNode(FileId, TypeNodeId),
     Node(FileId, Node),
 }
@@ -3442,9 +3439,6 @@ pub struct Checker<'p, 's> {
     frames_with_result: std::cell::RefCell<std::collections::BinaryHeap<(u32, u64)>>,
     /// What becomes an entry of `diagnostics_of_re_resolved_calls` when the outermost resolution returns.
     errors_of_nested_resolutions: Vec<(FileId, ExprId, Vec<Reported>)>,
-    /// `currentNode` where no query in progress says so, and the depth of `stack` when it was set: the argument whose generic
-    /// signature `instantiateTypeWithSingleGenericCallSignature` is instantiating, or the attributes being checked.
-    node_in_progress: Option<(CurrentNode, usize)>,
     /// During declaration emit: the indentation depth of the current line.
     declaration_indent: Option<usize>,
     /// `varianceTypeParameter`: its name.
@@ -6538,12 +6532,6 @@ impl<'p, 's> Checker<'p, 's> {
         {
             return Some(node);
         }
-        if let Some((current, depth)) = self.node_in_progress
-            && !(self.stack.iter().zip(&self.frames).skip(depth))
-                .any(|(&q, frame)| !frame.is_quick_type && self.is_check_expression(q))
-        {
-            return Some(current);
-        }
         let innermost_expr = (self.stack.iter().zip(&self.frames))
             .rposition(|(&q, frame)| !frame.is_quick_type && self.is_check_expression(q));
         // `checkSourceElement` has set it since the innermost `checkExpression` began.
@@ -6596,9 +6584,7 @@ impl<'p, 's> Checker<'p, 's> {
 
     fn node_of_current_node(&self, current: CurrentNode) -> (FileId, Node) {
         match current {
-            CurrentNode::Expr(file, e) | CurrentNode::JsxAttributes(file, e) => {
-                (file, self.hir(file).node(e))
-            }
+            CurrentNode::Expr(file, e) => (file, self.hir(file).node(e)),
             CurrentNode::TypeNode(file, node) => (file, self.hir(file).node(node)),
             CurrentNode::Node(file, node) => (file, node),
         }
@@ -6612,16 +6598,6 @@ impl<'p, 's> Checker<'p, 's> {
                 self.error_start_inside_parentheses(file, e),
                 self.error_end_inside_parentheses(file, e),
             ),
-            CurrentNode::JsxAttributes(file, e) => {
-                let hir = self.hir(file);
-                let attributes = match hir[e].kind {
-                    ExprKind::Jsx(j) => hir[j].attrs,
-                    _ => Span::EMPTY,
-                };
-                let (first, last) = (attributes.iter().next(), attributes.iter().next_back());
-                let start = first.map_or(hir[e].pos, |p| hir[p].start);
-                (file, start, last.map_or(start, |p| hir[p].end))
-            }
             CurrentNode::TypeNode(file, node) => (
                 file,
                 self.hir(file)

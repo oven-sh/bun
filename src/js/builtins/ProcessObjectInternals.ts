@@ -445,8 +445,6 @@ export function initializeNextTickQueue(process: NodeJS.Process, marker: NextTic
   // process.nextTick of a program that is not compiled ahead of time.
   function nextTick(cb: TickCallback, ...args: unknown[]) {
     if (typeof cb !== "function") require("internal/validators").validateFunction(cb, "callback");
-    if (USES_THREADS && require("internal/threads").onSpawnedThread())
-      return require("internal/process/thread_ticks").queueTick(cb, args.length !== 0 ? args : undefined);
     if (ring.write === undefined) setUp();
     if (process._exiting) return;
     const hooked = tickInitHooks.length !== 0;
@@ -497,6 +495,16 @@ export function initializeNextTickQueue(process: NodeJS.Process, marker: NextTic
   const { freeze: _ObjectFreeze, create: _ObjectCreate, defineProperty: _ObjectDefineProperty } = Object;
   const asyncHooksTick = require("internal/async_hooks_tick");
   const tickInitHooks = asyncHooksTick.tickInitHooks;
+  if (USES_THREADS) {
+    const { onSpawnedThread } = require("internal/threads");
+    const ofEveryThread = {
+      nextTick(cb: TickCallback, ...args: unknown[]) {
+        if (typeof cb !== "function" || !onSpawnedThread()) return nextTick.$apply(undefined, arguments);
+        require("internal/process/thread_ticks").queueTick(cb, args.length !== 0 ? args : undefined);
+      },
+    };
+    return install(process, marker, startRing, ofEveryThread.nextTick);
+  }
   return install(process, marker, startRing, nextTick);
 }
 

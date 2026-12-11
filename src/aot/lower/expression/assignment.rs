@@ -174,7 +174,9 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
         else {
             return false;
         };
-        matches!(hir[hir.skip_type_assertions(value)].kind, ExprKind::Call(_))
+        // Another thread can store to the variable before it is read back.
+        !self.file.inputs.options.uses_threads
+            && matches!(hir[hir.skip_type_assertions(value)].kind, ExprKind::Call(_))
             && self.file.scopes.form(symbol) == BindingForm::Stored
             && matches!(
                 self.file.bound.binding_kind(symbol),

@@ -43,11 +43,14 @@ function runInitHooks(shown: QueuedTick["shown"]): void {
   }
 }
 
+// node:async_hooks fills it. A compiled program without that module is spared all that console.error() needs.
+const whileHooked: { run: typeof runInitHooks | undefined } = { run: undefined };
+
 // `process._exiting` stops no tick here: an "exit" listener may join the thread.
 function queueTick(callback: TickCallback, args: unknown[] | undefined): void {
   const thread = spawnedThread()!;
   const shown = { callback, args, frame: $getInternalField(thread.asyncContext, 0) };
-  if (asyncHooksTick.tickInitHooks.length !== 0) runInitHooks(shown);
+  if (asyncHooksTick.tickInitHooks.length !== 0) whileHooked.run?.(shown);
   const tick: QueuedTick = { shown, next: undefined };
   const { lastTick } = thread;
   thread.lastTick = tick;
@@ -62,4 +65,4 @@ function queueTick(callback: TickCallback, args: unknown[] | undefined): void {
 
 export type { QueuedTick };
 
-export default { queueTick, runInitHooks };
+export default { queueTick, runInitHooks, whileHooked };

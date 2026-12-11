@@ -151,6 +151,8 @@ pub(crate) struct ReachInput<'a, 's> {
     pub used_at_start: &'a [BuiltinId],
     pub holds_what_unseen_code_finds: bool,
     pub can_load_code_at_run_time: bool,
+    /// What such a file loads runs from the library's text, most of which calls `internal/threads`.
+    pub rereads_files_with_threads: bool,
     pub uses_of_kept_code: Option<&'a UsesOfKeptCode>,
 }
 
@@ -1512,7 +1514,9 @@ impl<'a, 's> Walk<'a, 's> {
         if region == TOP_LEVEL && !self.reads_imports_by_name && self.is_public_module(file) {
             self.reach_every_export(ModuleRef::File(file));
         }
-        if is_first_of_file && self.input.can_load_code_at_run_time {
+        if is_first_of_file
+            && (self.input.can_load_code_at_run_time || self.input.rereads_files_with_threads)
+        {
             self.reach_units(file, |_| true);
         }
         is_first_of_file

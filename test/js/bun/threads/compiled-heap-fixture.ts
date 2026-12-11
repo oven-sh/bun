@@ -391,6 +391,22 @@ function startThreadsInFullCage() {
   }
 }
 
+/** Object.keys() allocates under a lock, and exec() with collections deferred. */
+function fillCageAgainAndAgain() {
+  const source = Object.fromEntries(Array.from({ length: 24 }, (_, i) => ["name" + i, i]));
+  const record = (i: number) => ({ a: i, b: i });
+  return [record, () => Object.keys(source), record, () => /a(b)c/.exec("abc")].map(make => {
+    const kept: unknown[] = [];
+    try {
+      for (let i = 0; ; i++) kept.push(make(i));
+    } catch (error) {
+      const count = kept.length;
+      kept.length = 0;
+      return count > 100_000 ? nameOf(error) : count;
+    }
+  });
+}
+
 function run() {
   switch (process.argv[2]) {
     case "stop":
@@ -417,6 +433,8 @@ function run() {
       });
     case "all fill the cage":
       return fillCageTogether();
+    case "fills in a row":
+      return fillCageAgainAndAgain();
     case "garbage of a blocked thread":
       return fillCageInTurns();
     case "threads in a full cage":

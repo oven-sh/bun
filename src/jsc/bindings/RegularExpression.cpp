@@ -150,7 +150,7 @@ extern "C" size_t JSC__RegExpObject__flags(JSC::RegExpObject* object, std::array
 
 extern "C" JSC::RegExpObject* JSC__RegExpObject__copy(JSC::RegExpObject* object, JSC::JSGlobalObject* globalObject)
 {
-    return JSC::RegExpObject::create(JSC::getVM(globalObject), globalObject->regExpStructure(), object->regExp());
+    return JSC::RegExpObject::create(JSC::getVM(globalObject), globalObject->regExpStructure(), object->regExp())->markAsSharedByThreads();
 }
 
 extern "C" JSC::RegExpObject* JSC__RegExpObject__tryCreate(JSC::JSGlobalObject* globalObject, JSC::JSString* pattern, JSC::JSString* flags)
@@ -160,5 +160,5 @@ extern "C" JSC::RegExpObject* JSC__RegExpObject__tryCreate(JSC::JSGlobalObject* 
     if (!parsedFlags)
         return nullptr;
     auto* regExp = JSC::RegExp::create(vm, pattern->tryGetValue().data, *parsedFlags);
-    return regExp->isValid() ? JSC::RegExpObject::create(vm, globalObject->regExpStructure(), regExp) : nullptr;
+    return regExp->isValid() ? JSC::RegExpObject::create(vm, globalObject->regExpStructure(), regExp)->markAsSharedByThreads() : nullptr;
 }

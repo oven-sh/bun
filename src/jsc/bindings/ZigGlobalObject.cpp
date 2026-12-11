@@ -2309,6 +2309,8 @@ JSC_DEFINE_HOST_FUNCTION(jsBunPeekPromiseStatus, (JSGlobalObject*, CallFrame* ca
     auto* promise = peekPromiseArgument(callFrame);
     if (!promise) [[unlikely]]
         return JSValue::encode(jsNumber(0));
+    if (JSC::threadsEnabled()) [[unlikely]]
+        promise->vm().didReachSynchronizationPoint();
     return JSValue::encode(jsNumber(static_cast<unsigned>(promise->status())));
 }
 

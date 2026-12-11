@@ -16,8 +16,11 @@ const describe = unsupported ? describeAnywhere.skip : describeAnywhere.concurre
 
 const smallHeap = { BUN_JSC_markedBlockCageSizeInMB: "64" };
 const saysWhatHoldsLongLists = { BUN_JSC_logHoldersOfListsThisLongWhenCageIsFull: "500000" };
-const limitOf64MB =
-  "Each thread of a compiled executable can use 64 MB for JavaScript objects. Build with --aot-huge-heap to remove the limit. The executable then uses more memory and runs slower.";
+const whoIsLimited =
+  process.env.BUN_DEBUG_TEST_AOT_THREADS === "1"
+    ? "The threads of a compiled executable together"
+    : "Each thread of a compiled executable";
+const limitOf64MB = `${whoIsLimited} can use 64 MB for JavaScript objects. Build with --aot-huge-heap to remove the limit. The executable then uses more memory and runs slower.`;
 
 const keepsEverything = `type Entry = { id: number; next: Entry | null };
 let head: Entry | null = null;
@@ -395,7 +398,7 @@ for (let round = 0; round < 3; round++) console.log(fill(index => BigInt(index) 
         using folder = tempDir("aot-heap-limit", { "program.ts": isToldAndGoesOnFilling("console.log") });
         const program = await build(String(folder));
         const { stdout, stderr, exitCode } = await run(withoutCoreDump([program]), String(folder), smallHeap);
-        expect(stderr).toContain("FATAL: out of memory. Each thread of a compiled executable can use 64 MB");
+        expect(stderr).toContain(`FATAL: out of memory. ${whoIsLimited} can use 64 MB`);
         expect(stderr).toMatch(/Bun (has run|ran) out of memory/);
         expect(stderr).not.toContain("This indicates a bug in Bun");
         expect(stdout).toMatch(/^(told RangeError true\n)+$/);
@@ -1143,7 +1146,9 @@ console.log(where, turns > 0);
         expect(built.exitCode).toBe(0);
         const { stdout, stderr, exitCode } = await run([join(String(folder), "program")], String(folder), smallHeap);
         expect({ stdout, stderr, exitCode }).toEqual({
-          stdout: expect.stringMatching(/^inside \d+ RangeError Out of memory: Each thread of  true\n$/),
+          stdout: expect.stringMatching(
+            new RegExp(`^inside \\d+ RangeError Out of memory: ${whoIsLimited.slice(0, 15)} true\\n$`),
+          ),
           stderr: "",
           exitCode: 0,
         });
@@ -2125,9 +2130,7 @@ ${keepsAFullRangeAndGoesOnInATry("parentPort!.postMessage")}`,
           BUN_JSC_markedBlockCageSizeInMB: "128",
         });
         expect(stderr).not.toContain("FATAL");
-        expect(stderr).toContain(
-          "RangeError: Out of memory: Each thread of a compiled executable can use 128 MB for JavaScript objects.",
-        );
+        expect(stderr).toContain(`RangeError: Out of memory: ${whoIsLimited} can use 128 MB for JavaScript objects.`);
         expect({ stdout, exitCode }).toEqual({ stdout: "", exitCode: 1 });
       },
       120_000,

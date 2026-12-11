@@ -144,6 +144,24 @@ lock.hold(() => {
 
 `wait()` releases the lock, blocks until `notify()` or `notifyAll()`, and takes the lock again. It can also return early, so call it in a loop. `asyncWait()` does the same without blocking. Both throw unless the calling thread is the one that took the lock.
 
+### Regular expressions
+
+Threads can share a `/g` or `/y` regular expression if each sets `lastIndex` before it matches. A thread reads back the `lastIndex` that it stored, or that its own `exec()` or `test()` stored, whatever other threads do.
+
+```ts
+const spaces = /\s*/y;
+
+// Safe to call from any number of threads.
+function skipSpaces(text: string, position: number) {
+  spaces.lastIndex = position;
+  return spaces.test(text) ? spaces.lastIndex : position;
+}
+```
+
+That lasts until the thread synchronizes: it awaits, returns to the event loop, starts or joins a thread, or uses a `Lock`, a `Condition` or `Atomics`. Then it sees the last value that any thread stored. Use one of those to pass a position between threads.
+
+A `while (regex.exec(text))` loop that assumes `lastIndex` starts at 0 can start at another thread's position. Set `lastIndex = 0` before the loop.
+
 ## Keep something to one thread
 
 The `value` of a `ThreadLocal` is separate for each thread, and starts as `undefined`.

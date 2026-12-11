@@ -174,10 +174,11 @@ ${exportedAtEnd}`;
  * Each group contains a cycle. The property `span` has no annotation. The call in its initializer needs `K`'s
  * constraint, which needs the members of `Tags`. One of them has a name of type `string`, so they get an index
  * signature, whose type is a union. Reducing that union compares the classes, which needs the type of `span`.
- * TypeScript reports a circular reference if it reaches the property, the constraint or the return type first, and none
- * if it reaches the interface first, because a request for members that are being resolved gets the ones already in
- * place. A group has three files, which declare the interface, declare the property, and only call the function, in one
- * of the six orders.
+ * TypeScript reports a circular reference if it reaches the property first. It reports none if it reaches the interface
+ * first, because a request for members that are being resolved gets the ones already in place. Since 7.1.1 it reports
+ * none if it reaches the constraint or the return type first either: `Tags[K]` reads the declared property `span` by
+ * its name while the members of `Tags` are being resolved. A group has three files, which declare the interface,
+ * declare the property, and only call the function, in one of the six orders.
  */
 function cyclesEnteredFromThreeSides(groups: number) {
   const files: Record<string, string> = {};
@@ -215,7 +216,7 @@ test.concurrent.skipIf(!tsc)("enters a cycle where `tsc --singleThreaded` does o
     linesOf([tsc!, "-p", ".", "--pretty", "false", "--singleThreaded"], root, root),
     ...[1, 2, 3, 8, 8].map(threads => linesOf([bunExe(), "check", "--threads", String(threads)], root, root)),
   ]);
-  for (const code of ["TS2313", "TS2345", "TS2577", "TS7022"]) expect(theirs.join("\n")).toContain(code);
+  for (const code of ["TS2313", "TS2345", "TS7022"]) expect(theirs.join("\n")).toContain(code);
   for (const lines of ours) expect(lines).toEqual(theirs);
 });
 

@@ -1,5 +1,5 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { bunEnv, bunExe, isASAN, isWindows, tempDir } from "harness";
+import { bunEnv, bunExe, isASAN, isLinux, isWindows, tempDir } from "harness";
 import { availableParallelism } from "node:os";
 import { join } from "node:path";
 import { locksEnvironment } from "../../../aot/hardened";
@@ -71,7 +71,8 @@ function testCases(command: () => string[], takesAnyOption = true) {
     "process.exit() while each Thread has something open",
     "process.exit() while each Thread has a subprocess with a timeout",
   ])("the VM is destroyed: %s", passesWith({ ...oneCarrier, BUN_DESTRUCT_VM_ON_EXIT: "1" }));
-  test.concurrent.skipIf(isASAN).each([
+  // This is about RLIMIT_DATA of Linux. The same cases run on every system under "injected failures".
+  test.concurrent.skipIf(isASAN || !isLinux).each([
     ["a getter takes a Lock", 8_000_000],
     ["waits below native code for Threads whose frames have been copied", 16_000_000],
     ["a getter takes a Lock until there is no room for another stack", 800_000],

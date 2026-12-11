@@ -88,7 +88,6 @@ const ALLOWED_IN_LOCKED_ENVIRONMENT: &[&str] = &[
     "mimalloc_arena_eager_commit",
     "mimalloc_arena_purge_mult",
     "mimalloc_arena_reserve",
-    "mimalloc_huge_pages_from",
     "mimalloc_minimal_purge_size",
     "mimalloc_purge_decommits",
     "mimalloc_purge_delay",

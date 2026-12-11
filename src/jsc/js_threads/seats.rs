@@ -351,6 +351,13 @@ pub(super) fn will_destroy_vm(vm: &VirtualMachine) {
     enter(all[0]);
 }
 
+/// With that of the current seat, while there still is a `VirtualMachine`.
+pub(crate) fn drop_runtime_states() {
+    for seat in seats().all.borrow().iter() {
+        drop(seat.of_runtime.take());
+    }
+}
+
 /// # Safety
 /// The VM has been freed, and with it the current loop.
 pub(super) unsafe fn destroy() {
@@ -361,13 +368,12 @@ pub(super) unsafe fn destroy() {
         for poller in seats.pollers.take() {
             if !ptr::eq(poller, seats.poller.get()) {
                 uws_set_loop(poller.loop_);
+                bun_uws::us_internal_free_closed_sockets(poller.loop_);
                 bun_uws::free_thread_loop();
             }
             drop(Box::from_raw(ptr::from_ref(poller).cast_mut()));
         }
         for seat in seats.all.take() {
-            // It would need the VM.
-            let _ = core::mem::ManuallyDrop::new(seat.of_runtime.take());
             drop(Box::from_raw(ptr::from_ref(seat).cast_mut()));
         }
     }
@@ -548,13 +554,21 @@ pub fn visit(id: SeatId, f: &mut dyn FnMut()) {
     seat.inbox.add_keep_alive(0);
 }
 
+fn others() -> impl Iterator<Item = &'static Seat> {
+    let all = (0..).map_while(|index| seat_with(SeatId::from_index(index)));
+    all.filter(|seat| seat.id != SeatId::current())
+}
+
+/// Calls `f` with each other seat in the VM.
+pub fn visit_others(f: &mut dyn FnMut()) {
+    others().for_each(|seat| visit(seat.id, f));
+}
+
 /// Calls `f` with each other seat that has a uSockets loop in the VM.
 #[cfg(any(windows, target_os = "macos"))]
 pub(crate) fn visit_others_that_poll(f: &mut dyn FnMut()) {
-    for seat in (0..).map_while(|index| seat_with(SeatId::from_index(index))) {
-        if seat.id != SeatId::current() && seat.poller.get().is_some() {
-            visit(seat.id, f);
-        }
+    for seat in others().filter(|seat| seat.poller.get().is_some()) {
+        visit(seat.id, f);
     }
 }
 

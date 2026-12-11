@@ -76,6 +76,178 @@ test.concurrent(
   120_000,
 );
 
+// Each is a program of its own, so that nothing else makes the list shared.
+describe.concurrent("a list under a 64-bit id loses no push", () => {
+  const cases: Record<string, [fill: string, read: string]> = {
+    "spelled, read by BigInt": [`const byId = { "9007199254740993": [] };`, `byId[id]`],
+    "spelled and negative": [`const byId = { "-9007199254740993": [] };`, `byId[-id]`],
+    "spelled as a BigInt": [`const byId = { 9007199254740993n: [] };`, `byId[id]`],
+    "spelled where a Number has an exponent": [`const byId = { "1000000000000000000000": [] };`, `byId[10n ** 21n]`],
+    "a field of a class": [`const byId = new (class { "9007199254740993" = []; })();`, `byId[id]`],
+    "stored by BigInt, read as spelled": [`const byId = {}; byId[id] = [];`, `byId["9007199254740993"]`],
+    // The program does not spell these, so they depend on any text standing for elements too.
+    "stored by BigInt, read by String()": [`const byId = {}; byId[id] = [];`, `byId[String(id)]`],
+    "stored by a negative BigInt, read by String()": [`const byId = {}; byId[-id] = [];`, `byId[String(-id)]`],
+    "stored by BigInt, read by a parsed key": [
+      `const byId = { [id]: [] }, key = JSON.parse('"' + id + '"');`,
+      `byId[key]`,
+    ],
+    "stored by String(), read by BigInt": [`const byId = {}; byId[String(id)] = [];`, `byId[id]`],
+    "stored by String(), read by a negative BigInt": [`const byId = {}; byId[String(-id)] = [];`, `byId[-id]`],
+    "parsed, read by BigInt": [`const byId = JSON.parse('{"' + id + '":[]}');`, `byId[id]`],
+    "parsed, read by a negative BigInt": [`const byId = JSON.parse('{"-' + id + '":[]}');`, `byId[-id]`],
+    // Spelled again.
+    "parsed from a constant": [`const byId = JSON.parse('{"9007199254740993":[]}');`, `byId[id]`],
+    "on an array": [`const byId = []; byId["9007199254740993"] = [];`, `byId[id]`],
+  };
+  test.each(Object.keys(cases))(
+    "%s",
+    async name => {
+      const [fill, read] = cases[name];
+      const result = await compileAndRun(
+        `${onFourThreads}
+      const id = 2n ** 53n + BigInt(process.argv[2]);
+      ${fill}
+      onFourThreads(() => { const list = ${read}; for (let i = 0; i < 1000; i++) list.push({ i }); });
+      console.log(${read}.length);
+    `,
+        ["1"],
+        ["--aot-testing=CheckSharingAtRunTime"],
+      );
+      expect(result).toEqual({ stdout: "4000\n", stderr: "", exitCode: 0 });
+    },
+    120_000,
+  );
+});
+
+test.concurrent.each([
+  ["with", "new Thread(() => {}).join();", "TypeError TypeError TypeError stored"],
+  ["without", "", "stored stored stored stored"],
+])(
+  "typed arrays and built-in prototypes under a 64-bit id, %s threads",
+  async (_, start, expected) => {
+    const result = await compileAndRun(`${start}
+    const attempt = store => { try { store(); return "stored"; } catch (error) { return error.name; } };
+    for (const key of [9007199254740993n, "-9007199254740993", 10n ** 21n, "09007199254740993", "9007199254740993x"]) {
+      console.log(
+        attempt(() => { new Int32Array(1)[key] = []; }),
+        attempt(() => Object.defineProperty(new Int32Array(1), key, { get() {} })),
+        attempt(() => Object.defineProperty(Array.prototype, key, { value: [] })),
+        attempt(() => { new Int32Array(1)[key] = 1; }),
+      );
+    }
+  `);
+    const stdout = `${expected}\n`.repeat(3) + "stored stored stored stored\n".repeat(2);
+    expect(result).toEqual({ stdout, stderr: "", exitCode: 0 });
+  },
+  120_000,
+);
+
+test.concurrent.each([
+  `const list = []; list.constructor = undefined;`,
+  `const list = Object.setPrototypeOf([], null);`,
+  `class List extends Array {} List.prototype.constructor = undefined; const list = new List();`,
+  `const list = []; list[JSON.parse('"constructor"') + ""] = 0;`,
+  `const list = []; list.__proto__ = null;`,
+  `function Bare() {} Bare.prototype = Object.create(null); const list = Reflect.construct(Array, [], Bare);`,
+  `class A extends Array {} A.prototype.constructor = 0; class B extends A {} delete B.prototype.constructor; const list = new B();`,
+  `const list = Object(1n); list.constructor = undefined;`,
+])(
+  "a refused argument without a constructor is printed on the thread: %s",
+  async make => {
+    const result = await compileAndRun(
+      `${onFourThreads}
+    const calls = [];
+    onFourThreads(() => {
+      ${make}
+      list[0] = { [Symbol.for("nodejs.util.inspect.custom")]() { calls.push({}); return "held"; } };
+      try { Buffer.alloc(1).equals(list); } catch {}
+    });
+    console.log(calls.length);
+  `,
+      [],
+      ["--aot-testing=CheckSharingAtRunTime"],
+    );
+    expect(result).toEqual({ stdout: "4\n", stderr: "", exitCode: 0 });
+  },
+  120_000,
+);
+
+test.concurrent(
+  "an argument that keeps its constructor runs no untracked code",
+  async () => {
+    using dir = tempDir("threads-compiled-races", {
+      "races.js": `${onFourThreads}
+    class Chunks extends Array {}
+    onFourThreads(() => {
+      for (const chunks of [[], new Chunks()]) {
+        chunks.push(new Uint8Array(1));
+        chunks.label = "bytes";
+        Bun.concatArrayBuffers(chunks);
+      }
+    });
+  `,
+    });
+    const { stdout, stderr, exitCode } = await run(
+      bunExe(),
+      "compile",
+      "--explain=sharing",
+      join(String(dir), "races.js"),
+      "--outfile",
+      join(String(dir), "races"),
+    );
+    expect(stdout + stderr).toContain("aot: sharing: ");
+    expect(stdout + stderr).not.toContain("a thread may run untracked code");
+    expect(exitCode).toBe(0);
+  },
+  120_000,
+);
+
+test.concurrent(
+  "threads store numbers in typed arrays under names that are taken for elements",
+  async () => {
+    const result = await compileAndRun(
+      `${onFourThreads}
+    const first = new Int32Array(1), second = new Int32Array(1);
+    onFourThreads(() => { first.undefined = 1; second["9007199254740993"] = 2; });
+    console.log(first.undefined, second[9007199254740993n]);
+  `,
+      [],
+      ["--aot-testing=CheckSharingAtRunTime"],
+    );
+    expect(result).toEqual({ stdout: "1 2\n", stderr: "", exitCode: 0 });
+  },
+  120_000,
+);
+
+// Not concurrent: the threads have to be in the first evaluation of a class at the same time.
+test("threads evaluate a class while its first evaluation gets its members", async () => {
+  const members = [0, 1, 2, 3, 4, 5].map(i => `get m${i}() { return this.#x + id; } set m${i}(x) { this.#x = x; }`);
+  const makers = Array.from(
+    { length: 150 },
+    (_, i) => `function make${i}(id) {
+    meet(${i});
+    class Base { #x = 1; constructor(v) { this.v = v; } ${members.join(" ")} static has(o) { return #x in o; } }
+    return new Base().m0 === 1 + id;
+  }`,
+  );
+  using dir = tempDir("threads-compiled-races", {
+    "races.js": `${onFourThreads}
+    const arrived = new Int32Array(${makers.length});
+    function meet(i) { Atomics.add(arrived, i, 1); for (let n = 0; n < 1e6 && Atomics.load(arrived, i) < 4; n++); }
+    ${makers.join("\n")}
+    console.log(onFourThreads(id => [${makers.map((_, i) => `make${i}(id)`)}].indexOf(false)).join());
+  `,
+  });
+  const executable = join(String(dir), isWindows ? "races.exe" : "races");
+  expect(await run(bunExe(), "compile", join(String(dir), "races.js"), "--outfile", executable)).toMatchObject({
+    exitCode: 0,
+  });
+  // A class has only one first evaluation in a process.
+  for (let i = 0; i < (isASAN || isDebug ? 10 : 50); i++)
+    expect(await run(executable)).toEqual({ stdout: "-1,-1,-1,-1\n", stderr: "", exitCode: 0 });
+}, 120_000);
+
 test.concurrent(
   "an assignment gives the value that it has stored",
   async () => {

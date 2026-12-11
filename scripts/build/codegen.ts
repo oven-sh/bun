@@ -456,6 +456,7 @@ function emitCompressedEmbeds(ctx: Ctx): void {
       "src/aot/prelude/iterator-consumers.ts",
       "src/aot/prelude/rejected-imports.ts",
       "src/aot/prelude/test-files.ts",
+      "src/aot/prelude/threads.ts",
       "src/aot/prelude/written-lists.ts",
     ].map(rel => ({ inputs: [resolve(cfg.cwd, rel)], name: rel })),
     // Codegen outputs (browser bundles, lint rule docs), named `codegen/<path in codegenDir>`.

@@ -309,6 +309,22 @@ const cases = {
       while (state.left) await Bun.sleep(1);
     }),
 
+  async "a body that a Thread has claimed is not read behind its back"() {
+    const claim = response => (new Response("", response), response);
+    const [isMade, hasAsked, state] = [barrier(2), barrier(2), {}];
+    const wasUsedWhileBlocked = onThread(() => {
+      state.response = claim(new Response("text"));
+      isMade();
+      hasAsked();
+      Bun.sleepSync(50);
+      return state.response.bodyUsed;
+    });
+    isMade();
+    const text = state.response.text();
+    hasAsked();
+    assert.deepStrictEqual([await wasUsedWhileBlocked, await text], [false, "text"]);
+  },
+
   async "a download is aborted when its Thread ends"() {
     const start = controller => controller.enqueue(new Uint8Array(4e6));
     using server = Bun.serve({ port: 0, fetch: () => new Response(new ReadableStream({ start })) });

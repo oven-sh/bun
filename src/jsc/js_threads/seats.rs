@@ -444,7 +444,8 @@ pub fn owner() -> u64 {
 
 /// False if something has come, unless that is to be ignored.
 pub(super) fn try_release(despite_news: bool) -> bool {
-    (VirtualMachine::get().owners).remove_if(owner(), || try_release_inbox(despite_news))
+    let inbox = &seats().current.get().inbox;
+    (VirtualMachine::get().owners).remove_if(owner(), inbox, || try_release_inbox(despite_news))
 }
 
 fn try_release_inbox(despite_news: bool) -> bool {

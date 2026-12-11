@@ -1703,15 +1703,6 @@ impl<'p, 's> Printer<'_, 'p, 's> {
         self.elision()
     }
 
-    /// `createCyclicStructurePlaceholder`
-    fn cyclic_structure_placeholder(&mut self) -> Node {
-        if self.flags & ALLOW_ANONYMOUS_IDENTIFIER == 0 {
-            self.encountered_error = true;
-            self.report(Report::CyclicStructure);
-        }
-        self.elided_information_placeholder()
-    }
-
     // ───────────────────────────── types ─────────────────────────────
 
     /// `typeToTypeNode`
@@ -2063,7 +2054,7 @@ impl<'p, 's> Printer<'_, 'p, 's> {
             ty
         };
         if self.visited_types.contains(&ty) {
-            return ControlFlow::Break(self.cyclic_structure_placeholder());
+            return ControlFlow::Break(self.elided_information_placeholder());
         }
         let key = self
             .enclosing_declaration
@@ -2097,7 +2088,10 @@ impl<'p, 's> Printer<'_, 'p, 's> {
             let origin = Identity::Node(file, node);
             match self.enter_symbol(origin, 99) {
                 Some(depth) => reverse_mapped_origin = Some((origin, depth)),
-                None => return ControlFlow::Break(self.elided_information_placeholder()),
+                None => {
+                    self.truncating = true;
+                    return ControlFlow::Break(self.elided_information_placeholder());
+                }
             }
         }
         let mut depth = 0;
@@ -2124,18 +2118,15 @@ impl<'p, 's> Printer<'_, 'p, 's> {
         })
     }
 
-    /// Adds one to `symbolDepth[identity]` and returns the previous value. If that's over `maximum`, the printer starts
-    /// to truncate and `None` is returned.
+    /// Adds one to `symbolDepth[identity]` and returns the previous value. If that's over `maximum`, nothing is added
+    /// and `None` is returned.
     fn enter_symbol(&mut self, identity: Identity, maximum: u32) -> Option<u32> {
         match self
             .symbol_depth
             .iter_mut()
             .find(|entry| entry.0 == identity)
         {
-            Some(entry) if entry.1 > maximum => {
-                self.truncating = true;
-                None
-            }
+            Some(entry) if entry.1 > maximum => None,
             Some(entry) => {
                 entry.1 += 1;
                 Some(entry.1 - 1)
@@ -3975,7 +3966,7 @@ impl<'p, 's> Printer<'_, 'p, 's> {
                 return self.object_type_to_node(ty);
             }
             if self.visited_types.contains(&ty) {
-                return self.cyclic_structure_placeholder();
+                return self.elided_information_placeholder();
             }
             return self.visit_and_transform_type(ty, None, Self::object_type_to_node);
         }
@@ -3989,7 +3980,7 @@ impl<'p, 's> Printer<'_, 'p, 's> {
             if self.c.instantiate(declared, self.mapper) == ty {
                 // A query whose name can't be used here is printed from its type, which re-enters here.
                 if self.visited_types.contains(&ty) {
-                    return self.cyclic_structure_placeholder();
+                    return self.elided_information_placeholder();
                 }
                 self.visited_types.push(ty);
                 // `tryReuseExistingNonParameterTypeNode`: `getTypeFromTypeNode(existing, true)` is
@@ -4079,7 +4070,7 @@ impl<'p, 's> Printer<'_, 'p, 's> {
             {
                 return self.symbol_to_type_node(alias, false, Vec::new());
             }
-            return self.cyclic_structure_placeholder();
+            return self.elided_information_placeholder();
         }
         self.visit_and_transform_type(ty, Some(identity), Self::object_type_to_node)
     }
@@ -6196,7 +6187,11 @@ impl<'p, 's> Printer<'_, 'p, 's> {
             return self.type_to_node(ty);
         }
         if self.visited_types.contains(&ty) {
-            return self.cyclic_structure_placeholder();
+            if self.flags & ALLOW_ANONYMOUS_IDENTIFIER == 0 {
+                self.encountered_error = true;
+                self.report(Report::CyclicStructure);
+            }
+            return self.elided_information_placeholder();
         }
         self.visit_and_transform_type(ty, None, Self::type_to_node)
     }

@@ -11,6 +11,8 @@ import { join } from "path";
 const { describe, expect, it, createCallCheckCtx } = createTest(import.meta.path);
 
 const socket_domain = join(realpathSync(tmpdir()), "node-net-server.sock");
+const pipeOrSocketPath = (dir: string) =>
+  isWindows ? `\\\\.\\pipe\\bun-test-${process.pid}-${Math.random().toString(36).slice(2)}` : join(dir, "server.sock");
 
 describe("net.createServer listen", () => {
   it("should throw when no port or path when using options", done => {
@@ -1138,6 +1140,75 @@ it("closes a peer on options.blockList without an event, like Node", async () =>
     const client = connect((server.address() as AddressInfo).port, "127.0.0.1").resume();
     await once(client, "close");
     expect(events).toEqual([]);
+  } finally {
+    server.close();
+  }
+});
+
+// A peer that resets before the server asks for its address has none to check. Node.js closes it since v26.14.0:
+// https://github.com/nodejs/node/blob/v26.14.0/lib/net.js#L2793-L2804
+it("a blockList closes a peer whose address the server cannot read", async () => {
+  await using proc = Bun.spawn({
+    cmd: [
+      bunExe(),
+      "-e",
+      `
+      const net = require("node:net");
+      const { spawnSync } = require("node:child_process");
+      const blockList = new net.BlockList();
+      blockList.addAddress("127.0.0.1");
+      const events = [];
+      const server = net.createServer({ blockList }, socket => {
+        events.push("connection");
+        socket.on("data", data => events.push("data " + data));
+        socket.on("error", () => {});
+      });
+      server.listen(0, "127.0.0.1", () => {
+        const { port } = server.address();
+        // The loop of this process does not turn while the peer connects, writes and resets.
+        const peer = \`
+          const socket = require("node:net").connect(\${port}, "127.0.0.1", () => {
+            socket.write("from a blocked peer", () => socket.resetAndDestroy());
+          });
+        \`;
+        const { status } = spawnSync(process.execPath, ["-e", peer], { stdio: "inherit" });
+        // A second peer comes behind the first. close() waits for every connection that the server let in.
+        const second = net.connect(port, "127.0.0.1").resume();
+        second.on("error", () => {});
+        second.on("close", () => server.close(() => console.log(JSON.stringify({ status, events }))));
+      });
+      `,
+    ],
+    env: bunEnv,
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  expect({ stdout: stdout.trim(), stderr, exitCode }).toEqual({
+    stdout: JSON.stringify({ status: 0, events: [] }),
+    stderr: "",
+    exitCode: 0,
+  });
+});
+
+// A unix socket and a named pipe have no IP address, so no rule names their peers. Node.js does not ask them.
+it.each([
+  ["TCP", () => ({ port: 0, host: "127.0.0.1" })],
+  [isWindows ? "a named pipe" : "a unix socket", (dir: string) => ({ path: pipeOrSocketPath(dir) })],
+] as const)("a blockList lets in a peer that it does not name, over %s", async (_name, listenOptions) => {
+  using dir = tempDir("blocklist-allowed", {});
+  const blockList = new BlockList();
+  blockList.addAddress("127.0.0.2");
+  blockList.addSubnet("fc00::", 7, "ipv6");
+  const server = createServer({ blockList }, socket => socket.end("let in"));
+  try {
+    await once(server.listen(listenOptions(String(dir))), "listening");
+    const address = server.address();
+    const client = typeof address === "string" ? connect(address) : connect(address!.port, "127.0.0.1");
+    let received = "";
+    client.on("data", chunk => (received += chunk));
+    await once(client, "close");
+    expect(received).toBe("let in");
   } finally {
     server.close();
   }

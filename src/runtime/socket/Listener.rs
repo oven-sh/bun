@@ -813,7 +813,12 @@ impl Listener {
         }
     }
 
-    pub(crate) fn getsockname(&self, cx: &mut JsScope<'_>, out: JsLocal<'_>) -> JsResult<()> {
+    pub(crate) fn getsockname(
+        &self,
+        cx: &mut JsScope<'_>,
+        out: JsLocal<'_>,
+        zone: bool,
+    ) -> JsResult<()> {
         let global = cx.global();
         let ListenerType::Uws(socket_ref) = self.listener.get() else {
             return Ok(());
@@ -824,6 +829,16 @@ impl Listener {
             return Err(global.throw_invalid_arguments(format_args!(
                 "getsockname() expects an object to fill in"
             )));
+        }
+
+        if zone {
+            let fd = socket_ref.fd();
+            return match bun_sys::net::local_endpoint(fd) {
+                Some(addr) => {
+                    crate::socket::SocketAddress::assign_node_dto(global, out, addr, Some(fd))
+                }
+                None => Ok(()),
+            };
         }
 
         let mut buf = [0u8; 64];

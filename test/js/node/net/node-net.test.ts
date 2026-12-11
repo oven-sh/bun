@@ -4973,6 +4973,152 @@ describe("connect() replaced on the handle", () => {
   });
 });
 
+// What @mswjs/interceptors does with the connection that it took over: https://github.com/oven-sh/bun/issues/44551
+describe("getpeername() and getsockname() on the handle", () => {
+  const addressesOf = (socket: Socket) => ({
+    remoteAddress: socket.remoteAddress,
+    remoteFamily: socket.remoteFamily,
+    remotePort: socket.remotePort,
+    localAddress: socket.localAddress,
+    localPort: socket.localPort,
+    address: socket.address(),
+  });
+
+  it("answer for the socket", async () => {
+    const socket = new Socket();
+    try {
+      const thisValues: unknown[] = [];
+      let peer: object | undefined;
+      socket.once("connectionAttempt", () => {
+        const handle = (socket as any)._handle;
+        handle.connect = (req: any) => {
+          queueMicrotask(() => req.oncomplete(0, handle, req, true, true));
+          return 0;
+        };
+        handle.getpeername = function (out: object) {
+          thisValues.push(this);
+          // libuv's UV_ENOTCONN. An answer that is an error is not kept.
+          if (!peer) return -107;
+          Object.assign(out, peer);
+          return 0;
+        };
+        handle.getsockname = function (out: object) {
+          thisValues.push(this);
+          Object.assign(out, { address: "192.0.2.2", family: "IPv4", port: 2 });
+          return 0;
+        };
+      });
+      socket.connect({ host: "127.0.0.1", port: 1 });
+      await once(socket, "connect");
+
+      const local = {
+        localAddress: "192.0.2.2",
+        localPort: 2,
+        address: { address: "192.0.2.2", family: "IPv4", port: 2 },
+      };
+      expect(addressesOf(socket)).toEqual({
+        remoteAddress: undefined,
+        remoteFamily: undefined,
+        remotePort: undefined,
+        ...local,
+      });
+      peer = { address: "192.0.2.1", family: "IPv4", port: 1 };
+      expect(addressesOf(socket)).toEqual({
+        remoteAddress: "192.0.2.1",
+        remoteFamily: "IPv4",
+        remotePort: 1,
+        ...local,
+      });
+      // Three reads of the peer that failed, one that is kept, and one of the local address.
+      expect(thisValues).toEqual(Array(5).fill((socket as any)._handle));
+    } finally {
+      socket.destroy();
+    }
+  });
+
+  it("a handle without them answers with its address properties", () => {
+    const handle = {
+      readStart: () => 0,
+      readStop: () => 0,
+      close: (callback?: () => void) => callback?.(),
+      ref() {},
+      unref() {},
+      remoteAddress: "192.0.2.1",
+      remoteFamily: "IPv4",
+      remotePort: 1,
+      localAddress: "192.0.2.2",
+      localFamily: "IPv4",
+      localPort: 2,
+    };
+    const socket = new Socket({ handle } as any);
+    try {
+      expect(addressesOf(socket)).toEqual({
+        remoteAddress: "192.0.2.1",
+        remoteFamily: "IPv4",
+        remotePort: 1,
+        localAddress: "192.0.2.2",
+        localPort: 2,
+        address: { address: "192.0.2.2", family: "IPv4", port: 2 },
+      });
+    } finally {
+      socket.destroy();
+    }
+  });
+
+  // It asks the socket for its peer, and then gives the socket the handle of a real connection.
+  it("a socket with no peer asks again after its handle changed", async () => {
+    await using proc = Bun.spawn({
+      cmd: [
+        bunExe(),
+        "-e",
+        `
+        const net = require("node:net");
+        const server = net.createServer(socket => socket.resume()).listen(0, "127.0.0.1", () => {
+          const { port } = server.address();
+          const real = net.connect(port, "127.0.0.1", () => {
+            const handles = {
+              // A socket that dials, which the library reports as connected.
+              dialing() {
+                const socket = new net.Socket();
+                socket.on("error", () => {});
+                socket.connect(port, "127.0.0.1");
+                socket.connecting = false;
+                return socket;
+              },
+              // A handle of the program, with no address to report.
+              given() {
+                return new net.Socket({
+                  handle: { readStart: () => 0, readStop: () => 0, close: cb => cb?.(), ref() {}, unref() {} },
+                });
+              },
+            };
+            const results = {};
+            for (const [name, make] of Object.entries(handles)) {
+              const socket = make();
+              const before = socket.remoteAddress ?? null;
+              socket._handle = real._handle;
+              results[name] = { before, after: [socket.remoteAddress, socket.remotePort === port] };
+            }
+            console.log(JSON.stringify(results));
+            process.exit(0);
+          });
+        });
+        `,
+      ],
+      env: bunEnv,
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    const swapped = { before: null, after: ["127.0.0.1", true] };
+    expect({ stdout: stdout.trim(), stderr, exitCode }).toEqual({
+      stdout: JSON.stringify({ dialing: swapped, given: swapped }),
+      stderr: "",
+      exitCode: 0,
+    });
+  });
+});
+
 describe("bytesWritten", () => {
   it("counts bytes an http2 session writes through the socket", async () => {
     const http2 = require("node:http2");

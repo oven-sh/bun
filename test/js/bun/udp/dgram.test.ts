@@ -3,7 +3,8 @@ import { createSocket, type Socket, type SocketOptions } from "dgram";
 import { once } from "node:events";
 import { Worker } from "node:worker_threads";
 
-import { bunEnv, bunExe, bunRun, disableAggressiveGCScope, isLinux, isWindows } from "harness";
+import { bunEnv, bunExe, bunRun, disableAggressiveGCScope, isLinux, isWindows, linkLocalIPv6 } from "harness";
+import { getSystemErrorMap } from "node:util";
 import path from "path";
 import { nodeDataCases } from "./testdata";
 
@@ -795,6 +796,63 @@ test("addMembership() with a non-IP address carries .errno", () => {
     expect(typeof err.errno).toBe("number");
   }
   socket.close();
+});
+
+// Another holder of the descriptor, as a cluster worker is, can disconnect it. Node.js asks the kernel, and throws
+// what it answers: https://github.com/nodejs/node/blob/v26.3.0/lib/dgram.js#L828-L840
+test("remoteAddress() throws the error of getpeername()", async () => {
+  const { kStateSymbol } = require("bun:internal-for-testing").exposedInternals["internal/dgram"];
+  const socket = createSocket("udp4");
+  try {
+    await new Promise<void>(resolve => socket.bind(0, "127.0.0.1", resolve));
+    await new Promise<void>(resolve => socket.connect(socket.address().port, "127.0.0.1", resolve));
+    const state = socket[kStateSymbol];
+    const connected = state.connectState;
+    socket.disconnect();
+    state.connectState = connected;
+
+    // libuv's UV_ENOTCONN is not the same number on every platform.
+    const [errno] = [...getSystemErrorMap()].find(([, [name]]) => name === "ENOTCONN")!;
+    let error: any;
+    try {
+      socket.remoteAddress();
+    } catch (thrown) {
+      error = thrown;
+    }
+    expect({ ...error, message: error?.message }).toEqual({
+      code: "ENOTCONN",
+      errno,
+      syscall: "getpeername",
+      message: "getpeername ENOTCONN",
+    });
+  } finally {
+    socket.close();
+  }
+});
+
+// UDP#getsockname() prints an address as address() of a socket does: a link-local address has its zone.
+test.skipIf(isWindows || !linkLocalIPv6())("UDP#getsockname() has the zone of a link-local address", async () => {
+  const { UDP } = require("bun:internal-for-testing").exposedInternals["internal/dgram"];
+  const { scoped } = linkLocalIPv6()!;
+  const wrap = new UDP();
+  expect(wrap.bind6("::", 0, 0)).toBe(0);
+  const socket = createSocket("udp6");
+  try {
+    const { promise: listening, resolve: onListening, reject } = Promise.withResolvers<void>();
+    socket.on("error", reject);
+    socket.on("listening", onListening);
+    socket.bind({ fd: wrap.fd });
+    await listening;
+    // The kernel takes the source address for that peer, and with it the interface.
+    await new Promise<void>(resolve => socket.connect(9, scoped, () => resolve()));
+
+    const out = {};
+    expect(wrap.getsockname(out)).toBe(0);
+    expect(out).toEqual({ address: scoped, family: "IPv6", port: socket.address().port });
+  } finally {
+    socket.close();
+    wrap.close();
+  }
 });
 
 // Adopting a bound fd sets SO_REUSEADDR (like libuv's uv_udp_open), so a

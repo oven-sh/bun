@@ -116,6 +116,8 @@ function closeHandle(handle) {
 }
 const kHttpAllowHalfOpen = Symbol("http.server.httpAllowHalfOpen");
 const kMaxHeadersCount = Symbol("http.server.maxHeadersCount");
+// On the native server: what `address()` answers for that listen().
+const kNodeAddress = Symbol("http.server.nodeAddress");
 
 // node.http trace events ('http.server.request' b/e). The agent module is
 // created when a server listens, and emission is gated per-request on the
@@ -145,6 +147,7 @@ const addServerName = $bindgen("Listener.bind.ts", "addServerName");
 const setServerAppFlags = $bindgen("node_http_binding.bind.ts", "setServerAppFlags");
 const setServerCustomOptions = $bindgen("node_http_binding.bind.ts", "setServerCustomOptions");
 const setServerMaxHeadersCount = $bindgen("node_http_binding.bind.ts", "setServerMaxHeadersCount");
+const getServerAddress = $bindgen("node_http_binding.bind.ts", "getServerAddress");
 const setBunServerSocketHandlers = $bindgen("node_http_binding.bind.ts", "setBunServerSocketHandlers");
 const httpConnectionOf = $bindgen("node_http_binding.bind.ts", "httpConnectionOf");
 
@@ -829,8 +832,9 @@ Server.prototype[Symbol.asyncDispose] = function () {
 };
 
 Server.prototype.address = function () {
-  if (!this[serverSymbol]) return null;
-  return this[serverSymbol].address;
+  const server = this[serverSymbol];
+  if (!server) return null;
+  return (server[kNodeAddress] ??= getServerAddress(server));
 };
 
 Server.prototype.listen = function () {

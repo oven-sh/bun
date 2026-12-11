@@ -34,6 +34,10 @@ pub(crate) fn set_server_max_headers_count(server: BunServer<'_>, max_headers_co
         .set_max_headers_count(max_headers_count))
 }
 
+pub(crate) fn get_server_address(cx: &mut JsScope<'_>, server: BunServer<'_>) -> JsResult<JSValue> {
+    with_server!(server, |server| server.node_address(cx))
+}
+
 pub(crate) fn set_server_custom_options<'a>(
     cx: &mut JsScope<'a>,
     server: BunServer<'a>,

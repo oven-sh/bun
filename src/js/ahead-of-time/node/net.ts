@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/node/net.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 7c389cbcd55dcc602ed1b6e500151a220a5767f2893156419fa62f22c272bbe1.
+// Written against that file with the SHA-256 06d82ae008ac804d5a73c4e4bbf7aa1a058417e6b4b46560338fa8f63d9a104d.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // Hardcoded module "node:net"
@@ -642,6 +642,14 @@ const isNamedPipeSocket: (socket: SocketHandle | null) => boolean = $bindgen(
   "isNamedPipeSocket",
 );
 const getBytesRead = $bindgen("socket_body.bind.ts", "getBytesRead");
+const getSockName: (socket: SocketHandle | null) => $Node.SocketName | null | undefined = $bindgen(
+  "socket_body.bind.ts",
+  "getSockName",
+);
+const getPeerName: (socket: SocketHandle | null) => $Node.SocketName | null | undefined = $bindgen(
+  "socket_body.bind.ts",
+  "getPeerName",
+);
 
 const bunTlsSymbol: typeof netSymbols.bunTlsSymbol = CAN_REPLACE_BUILT_IN_FUNCTIONS
   ? (Symbol.for("::buntls::") as typeof netSymbols.bunTlsSymbol)
@@ -1751,6 +1759,14 @@ function initAcceptedTLSSocket(server: $Node.NetServer, socket: $Node.TLSSocket)
   timer.unref?.();
   socket[khandshakeTimer] = timer;
 }
+// The family is the kernel's, as the address is: isIP() rejects a zone such as `%docker_gwbridge`.
+function isPeerBlocked(blockList: $Node.BlockList, handle: SocketHandle | null) {
+  const peer = getPeerName(handle);
+  // A peer that cannot be read is closed: https://github.com/nodejs/node/blob/v26.14.0/lib/net.js#L2793-L2804
+  if (peer === undefined) return !isNamedPipeSocket(handle);
+  return peer !== null && blockList.check(peer.address!, peer.family === "IPv6" ? "ipv6" : "ipv4");
+}
+
 // Node.js-compatible onconnection: assigned to server._handle.onconnection in
 // kRealListen and invoked from SocketHandlers.open with `this` bound to the
 // listener handle. Kept as a standalone function so tests/cluster can wrap it.
@@ -1791,13 +1807,10 @@ function onconnection(this: ListenerHandle, err: number, clientHandle: $Node.Soc
 
   try {
     const blockList = self.blockList;
-    if (blockList) {
-      const addressType = isIP(clientHandle.remoteAddress);
-      // No 'drop': https://github.com/nodejs/node/blob/v26.5.0/lib/net.js#L2512-L2520
-      if (addressType && blockList.check(clientHandle.remoteAddress!, `ipv${addressType}`)) {
-        clientHandle.end();
-        return;
-      }
+    // No 'drop': https://github.com/nodejs/node/blob/v26.5.0/lib/net.js#L2512-L2520
+    if (blockList && isPeerBlocked(blockList, clientHandle)) {
+      clientHandle.end();
+      return;
     }
     if (self.maxConnections != null && self._connections >= self.maxConnections) {
       const data = {
@@ -2784,31 +2797,41 @@ Socket.prototype._reset = function _reset(this: $Node.Socket) {
 };
 
 Socket.prototype._getpeername = function (this: $Node.Socket) {
-  if (!this._handle || this.connecting) {
+  const handle = this._handle;
+  if (!handle || this.connecting) {
     return this._peername || {};
   } else if (!this._peername) {
-    const family = this._handle.remoteFamily;
+    // As in kConnectTcp: a handle that has Node's method answers for itself.
+    if (typeof handle.getpeername === "function") {
+      const out: $Node.SocketName = {};
+      if (handle.getpeername(out)) return out;
+      return (this._peername = out);
+    }
+    const name = getPeerName(handle);
+    if (name !== undefined) return (this._peername = name ?? {});
+    // No socket of Bun, or no peer to read now. A handle of the program answers with its properties.
+    const family = handle.remoteFamily;
     if (!family) return {};
-    this._peername = {
-      family,
-      address: this._handle.remoteAddress,
-      port: this._handle.remotePort,
-    };
+    this._peername = { family, address: handle.remoteAddress, port: handle.remotePort };
   }
   return this._peername;
 };
 
 Socket.prototype._getsockname = function (this: $Node.Socket) {
-  if (!this._handle || this.connecting) {
+  const handle = this._handle;
+  if (!handle || this.connecting) {
     return this._sockname || {};
   } else if (!this._sockname) {
-    const family = this._handle.localFamily;
+    if (typeof handle.getsockname === "function") {
+      const out: $Node.SocketName = {};
+      if (handle.getsockname(out)) return out;
+      return (this._sockname = out);
+    }
+    const name = getSockName(handle);
+    if (name !== undefined) return (this._sockname = name ?? {});
+    const family = handle.localFamily;
     if (!family) return {};
-    this._sockname = {
-      family,
-      address: this._handle.localAddress,
-      port: this._handle.localPort,
-    };
+    this._sockname = { family, address: handle.localAddress, port: handle.localPort };
   }
   return this._sockname;
 };
@@ -3886,7 +3909,7 @@ Server.prototype.address = function address(this: $Node.NetServer) {
     }
 
     const out: $Node.SocketName = {};
-    const err = this._handle!.getsockname!(out);
+    const err = this._handle!.getsockname!(out, true);
     if (err) throw new ErrnoException(err, "address");
     return out;
   }
@@ -4448,14 +4471,10 @@ function onClusterConnection(this: ClusterFauxHandle, err: number, clientHandle:
     return;
   }
   const blockList = self.blockList;
-  if (blockList) {
-    const remote = socket.remoteAddress;
-    const t = isIP(remote);
-    if (t && blockList.check(remote!, `ipv${t}`)) {
-      // node's onconnection closes a blocked peer silently; 'drop' is for maxConnections only.
-      socket.destroy();
-      return;
-    }
+  // node's onconnection closes a blocked peer silently; 'drop' is for maxConnections only.
+  if (blockList && isPeerBlocked(blockList, socket._handle)) {
+    socket.destroy();
+    return;
   }
   socket.server = self;
   socket._server = self;

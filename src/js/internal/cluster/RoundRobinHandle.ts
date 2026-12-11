@@ -97,7 +97,7 @@ export default class RoundRobinHandle {
     const done = () => {
       if (this.handle!.getsockname && typeof this.server!.address() === "object") {
         const out = {};
-        this.handle!.getsockname!(out);
+        this.handle!.getsockname!(out, true);
         // TODO(bnoordhuis) Check err.
         send(null, { sockname: out }, null);
       } else {

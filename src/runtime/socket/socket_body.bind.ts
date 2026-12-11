@@ -179,6 +179,14 @@ export const isNamedPipeSocket = b.fn({ args: { socket: SocketHandle }, returns:
 /** Node's `handle.hasPendingRead()`: data, a FIN or an error that the loop has not polled for yet. */
 export const hasPendingRead = b.fn({ args: { socket: SocketHandle }, returns: b.bool });
 export const getBytesRead = b.fn({ args: { socket: SocketHandle }, returns: b.f64 });
+/** Node's `handle.getsockname(out)` and `handle.getpeername(out)`: a new `{ address, family, port }`. `null` for a connection with no IP address, `undefined` when there is no address to read now. */
+const readsAddress = {
+  ...js,
+  args: { socket: SocketHandle },
+  returns: b.any.returning("object", "null", "undefined"),
+} as const;
+export const getSockName = b.fn(readsAddress);
+export const getPeerName = b.fn(readsAddress);
 
 // `bun:internal-for-testing`
 export const createSocketPair = b.fn({ ...js, returns: b.array(b.i32) });

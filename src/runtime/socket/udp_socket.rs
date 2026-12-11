@@ -137,11 +137,11 @@ extern "C" fn on_drain(socket: &uws::udp::WithUser<UDPSocket>) {
 }
 
 /// `address%scope`. The scope is the interface's name where the platform has one for the index.
-fn scoped_address(address: &[u8], scope_id: u32) -> BunString {
+fn scoped_address(address: &[u8], scope_id: u32, socket: Option<bun_sys::Fd>) -> BunString {
     #[cfg(not(windows))]
     {
         let mut buffer = [0u8; libc::IF_NAMESIZE];
-        if let Some(name) = bun_sys::net::if_indextoname(scope_id, &mut buffer) {
+        if let Some(name) = bun_sys::net::interface_name(scope_id, socket, &mut buffer) {
             return BunString::create_format(format_args!(
                 "{}%{}",
                 bstr::BStr::new(address),
@@ -149,6 +149,8 @@ fn scoped_address(address: &[u8], scope_id: u32) -> BunString {
             ));
         }
     }
+    #[cfg(windows)]
+    let _ = socket;
     BunString::create_format(format_args!("{}%{}", bstr::BStr::new(address), scope_id))
 }
 
@@ -193,7 +195,7 @@ fn on_data(socket: &uws::udp::WithUser<UDPSocket>, packets: uws::udp::Packets<'_
         let slice = packet.payload();
 
         let hostname_string = match scope_id {
-            Some(id) => scoped_address(&ip, id),
+            Some(id) => scoped_address(&ip, id, udp_socket.native_fd()),
             None => BunString::clone_latin1(&ip),
         };
 
@@ -1543,6 +1545,36 @@ pub(crate) fn disconnect<'a>(heap: &JsHeap<'a>, this: &UDPSocket) -> bindgen::Re
     Ok(())
 }
 
+/// Node's `handle.getsockname(out)`: one `getsockname()` and a new object per call.
+pub(crate) fn get_sock_name<'a>(
+    cx: &mut JsScope<'a>,
+    this: &UDPSocket,
+) -> bindgen::Result<'a, JSValue> {
+    node_name(cx, this, bun_sys::net::getsockname)
+}
+
+/// Node's `handle.getpeername(out)`, as [`get_sock_name`].
+pub(crate) fn get_peer_name<'a>(
+    cx: &mut JsScope<'a>,
+    this: &UDPSocket,
+) -> bindgen::Result<'a, JSValue> {
+    node_name(cx, this, bun_sys::net::getpeername)
+}
+
+fn node_name<'a>(
+    cx: &mut JsScope<'a>,
+    this: &UDPSocket,
+    read: fn(bun_sys::Fd) -> bun_sys::Result<Address>,
+) -> bindgen::Result<'a, JSValue> {
+    let fd = this.native_fd();
+    let address = fd
+        .ok_or_else(bad_fd)
+        .and_then(read)
+        .and_then(|address| address.to_socket_addr().ok_or_else(invalid_argument))
+        .map_err(|err| err.into_error(&cx.heap))?;
+    Ok(SocketAddress::node_dto(cx.global(), address, fd)?)
+}
+
 /// The resulting SO_RCVBUF/SO_SNDBUF value. `size == 0`
 /// reads the current value, non-zero sets it. Backs node:dgram's
 /// get/setRecvBufferSize and get/setSendBufferSize.
@@ -1562,6 +1594,10 @@ pub(crate) fn buffer_size(this: &UDPSocket, size: i32, is_recv: bool) -> bun_sys
 
 fn bad_fd() -> bun_sys::Error {
     bun_sys::Error::from_code_int(SystemErrno::EBADF as c_int, bun_sys::Tag::setsockopt)
+}
+
+fn invalid_argument() -> bun_sys::Error {
+    bun_sys::Error::from_code_int(SystemErrno::EINVAL as c_int, bun_sys::Tag::setsockopt)
 }
 
 // ─── Raw-descriptor helpers for node:dgram's internal UDP handle shim ────────
@@ -1847,21 +1883,18 @@ pub(crate) fn dgram_get_sock_name_fd<'a>(
     #[cfg(not(windows))]
     {
         let fd = dgram_known_fd(fd).map_err(|err| err.into_error(&cx.heap))?;
-        let addr = bun_sys::net::getsockname(bun_sys::Fd::from_native(fd)).map_err(|err| {
+        let fd = bun_sys::Fd::from_native(fd);
+        let addr = bun_sys::net::getsockname(fd).map_err(|err| {
             bun_sys::Error::from_code_int(err.errno.into(), bun_sys::Tag::open).into_error(&cx.heap)
         })?;
-        let (bytes, port): (&[u8], u16) = if let Some(addr4) = addr.as_in4() {
-            (bun_core::bytes_of(&addr4.addr), u16::from_be(addr4.port))
-        } else if let Some(addr6) = addr.as_in6() {
-            (&addr6.addr, u16::from_be(addr6.port))
-        } else {
+        let Some(addr) = addr.to_socket_addr() else {
             return Err(bun_sys::Error::from_code_int(
                 SystemErrno::EINVAL as c_int,
                 bun_sys::Tag::open,
             )
             .into_error(&cx.heap));
         };
-        Ok(UDPSocket::create_sock_addr(cx.global(), bytes, port)?)
+        Ok(SocketAddress::node_dto(cx.global(), addr, Some(fd))?)
     }
     #[cfg(windows)]
     {

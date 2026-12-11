@@ -1867,6 +1867,15 @@ impl<const SSL: bool> NewServer<SSL> {
         Ok(JSValue::NULL)
     }
 
+    /// For `http.Server#address()`: one `getsockname()` and a new object, as Node.js prints it.
+    pub(crate) fn node_address(&self, cx: &mut JsScope<'_>) -> JsResult<JSValue> {
+        let fd = self.listener().map(|listener| listener.fd());
+        match fd.and_then(bun_sys::net::local_endpoint) {
+            Some(addr) => SocketAddress::node_dto(cx.global(), addr, fd),
+            None => self.get_address(cx),
+        }
+    }
+
     pub(crate) fn get_url(&self, cx: &mut JsScope<'_>) -> JsResult<JSValue> {
         let global = cx.global();
         bun_string_jsc::to_jsdomurl(&self.get_url_as_string(), global)

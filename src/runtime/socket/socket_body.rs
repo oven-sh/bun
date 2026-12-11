@@ -3744,6 +3744,43 @@ pub(crate) fn has_pending_read(socket: SocketHandle<'_>) -> bool {
     }
 }
 
+/// Node's `handle.getsockname(out)` for a socket of `node:net`: the answers are those of `readsAddress` in socket_body.bind.ts.
+pub(crate) fn get_sock_name(cx: &mut JsScope<'_>, socket: SocketHandle<'_>) -> JsResult<JSValue> {
+    node_name(cx, socket, sys::net::getsockname)
+}
+
+/// Node's `handle.getpeername(out)`, as [`get_sock_name`].
+pub(crate) fn get_peer_name(cx: &mut JsScope<'_>, socket: SocketHandle<'_>) -> JsResult<JSValue> {
+    node_name(cx, socket, sys::net::getpeername)
+}
+
+fn node_name(
+    cx: &mut JsScope<'_>,
+    socket: SocketHandle<'_>,
+    read: fn(sys::Fd) -> sys::Maybe<sys::net::Address>,
+) -> JsResult<JSValue> {
+    let fd = match socket {
+        SocketHandle::Tcp(this) => socket_descriptor(this.socket.get()),
+        SocketHandle::Tls(this) => socket_descriptor(this.socket.get()),
+        SocketHandle::Ignored(_) => None,
+    };
+    let Some(Ok(address)) = fd.map(read) else {
+        return Ok(JSValue::UNDEFINED);
+    };
+    match address.to_socket_addr() {
+        Some(address) => crate::socket::SocketAddress::node_dto(cx.global(), address, fd),
+        None => Ok(JSValue::NULL),
+    }
+}
+
+/// `None` for a transport, as the getters of `Bun.connect` answer: one over the descriptor of a TCP socket has an address, which Node.js prints.
+fn socket_descriptor<const SSL: bool>(socket: uws::NewSocketHandler<'_, SSL>) -> Option<sys::Fd> {
+    if socket.is_transport() {
+        return None;
+    }
+    socket.fd().unwrap_valid()
+}
+
 pub(crate) fn create_socket_pair(cx: &mut JsScope<'_>) -> JsResult<[c_int; 2]> {
     jsc::mark_binding!();
     let global = cx.global();

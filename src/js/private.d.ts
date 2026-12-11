@@ -1165,8 +1165,9 @@ declare namespace $Node {
     setMaxSendFragment(size: number): boolean;
     exportKeyingMaterial(length: number, label: string, context?: string | ArrayBufferView): Buffer | undefined;
 
-    /** On a libuv-style object that was given as `handle`. The native socket has none. */
+    /** On a libuv-style object that was given as `handle`, and on a handle that a program patched. The native socket has none. */
     getsockname?(out: SocketName): number | undefined;
+    getpeername?(out: SocketName): number | undefined;
 
     // What `node:net` and `node:tls` store on the handle.
     onread?: () => void;
@@ -1185,7 +1186,8 @@ declare namespace $Node {
     ref(): void;
     unref(): void;
     reload(options: { socket: object }): void;
-    getsockname(out: SocketName): undefined;
+    /** `zone`: the address has the zone of a link-local address, as Node.js prints it. */
+    getsockname(out: SocketName, zone?: boolean): undefined;
     /** `node:net` stores it on the handle, where `node:cluster` and tests wrap it. */
     onconnection?: (err: number, clientHandle: SocketHandle<Socket>) => void;
   }

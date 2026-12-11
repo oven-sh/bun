@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/node/_http_server.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 bea980338f82c46913cd1df0a047fed24d2bc89714e4e6e3a2428280bbc8f752.
+// Written against that file with the SHA-256 4c553240c418508b335b9ca6b359d24892f6f0a2c2cefd3b0a84499079ac100a.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // Hardcoded module "node:_http_server"
@@ -232,6 +232,8 @@ function closeHandle(handle: $Node.NodeHTTPServerSocket) {
 }
 const kHttpAllowHalfOpen = Symbol("http.server.httpAllowHalfOpen");
 const kMaxHeadersCount = Symbol("http.server.maxHeadersCount");
+// On the native server: what `address()` answers for that listen().
+const kNodeAddress = Symbol("http.server.nodeAddress");
 
 // node.http trace events ('http.server.request' b/e). The agent module is
 // created when a server listens, and emission is gated per-request on the
@@ -278,6 +280,9 @@ const setServerMaxHeadersCount = $bindgen("node_http_binding.bind.ts", "setServe
   server: $Node.NativeHTTPServer,
   maxHeadersCount: number,
 ) => void;
+const getServerAddress = $bindgen("node_http_binding.bind.ts", "getServerAddress") as (
+  server: $Node.NativeHTTPServer,
+) => $Node.NativeHTTPServer["address"];
 const setBunServerSocketHandlers = $bindgen("node_http_binding.bind.ts", "setBunServerSocketHandlers");
 const httpConnectionOf = $bindgen("node_http_binding.bind.ts", "httpConnectionOf") as (
   socket: unknown,
@@ -755,6 +760,7 @@ declare global {
     interface NativeHTTPServer {
       /** Only `bun --hot` sets one. */
       readonly id: string;
+      [kNodeAddress]?: NativeHTTPServer["address"];
     }
 
     /** What the server keeps on every connection, its own sockets and the streams that were given to it. */
@@ -1277,8 +1283,9 @@ Server.prototype[Symbol.asyncDispose] = function (this: $Node.HttpServer) {
 };
 
 Server.prototype.address = function (this: $Node.HttpServer) {
-  if (!this[serverSymbol]) return null;
-  return this[serverSymbol].address;
+  const server = this[serverSymbol];
+  if (!server) return null;
+  return (server[kNodeAddress] ??= getServerAddress(server));
 };
 
 Server.prototype.listen = function (this: $Node.HttpServer) {

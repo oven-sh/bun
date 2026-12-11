@@ -15,7 +15,8 @@ export const Listener = b.class({
   proto: {
     data: { getter: b.any, setter: { capability: "js" }, capability: "heap" },
     fd: { getter: b.any.returning("number"), capability: "heap" },
-    getsockname: { args: { out: b.any }, capability: "js", throws: true },
+    /** `zone` is for node:net: the address has the zone of a link-local address, as Node.js prints it. */
+    getsockname: { args: { out: b.any, zone: b.bool.loose }, capability: "js", throws: true },
     hostname: { getter: b.string.utf8.optional, cache: true },
     port: { getter: b.u16.optional, pure: true },
     ref: { capability: "js", passThis: true },

@@ -1216,6 +1216,7 @@ impl Tag {
     #[cfg(not(windows))]
     pub(crate) const getifaddrs: Tag = Tag(116);
     pub(crate) const socket: Tag = Tag(117);
+    pub(crate) const getpeername: Tag = Tag(118);
     // `inotify_init1`/`inotify_add_watch` fold under the generic `.watch`
     // tag; `INotifyWatcher.rs` spells it `.inotify`. Alias to `.watch`
     // so the JS-facing `err.syscall == "watch"` string stays node-compatible.
@@ -1223,7 +1224,7 @@ impl Tag {
     /// The tag name — spelling is frozen (JS-facing
     /// `err.syscall` string; node-compat code matches on it).
     pub fn name(self) -> &'static str {
-        const NAMES: [&str; 118] = [
+        const NAMES: [&str; 119] = [
             "TODO",
             "dup",
             "access",
@@ -1343,6 +1344,7 @@ impl Tag {
             "getsockname",
             "getifaddrs",
             "socket",
+            "getpeername",
         ];
         NAMES.get(self.0 as usize).copied().unwrap_or("unknown")
     }
@@ -6904,6 +6906,7 @@ pub mod posix {
 // ──────────────────────────────────────────────────────────────────────────
 pub mod net {
     use crate::{Fd, Maybe, Tag};
+    use bun_core::ip_address::IpText;
     use bun_core::vec::BorrowedCursor;
     use core::ffi::c_int;
     use core::fmt;
@@ -6915,8 +6918,8 @@ pub mod net {
     mod sock {
         pub(super) use crate::err_with;
         pub(super) use libc::{
-            AF_INET, AF_INET6, bind, connect, getsockname, recvfrom, setsockopt, sockaddr_storage,
-            socklen_t,
+            AF_INET, AF_INET6, bind, connect, getpeername, getsockname, recvfrom, setsockopt,
+            sockaddr_storage, socklen_t,
         };
     }
     #[cfg(windows)]
@@ -6924,8 +6927,8 @@ pub mod net {
         use crate::windows::Win32Error;
         use crate::{Error, Tag};
         pub(super) use bun_windows_sys::ws2_32::{
-            AF_INET, AF_INET6, bind, connect, getsockname, recvfrom, setsockopt, sockaddr_storage,
-            socklen_t,
+            AF_INET, AF_INET6, bind, connect, getpeername, getsockname, recvfrom, setsockopt,
+            sockaddr_storage, socklen_t,
         };
 
         pub(super) fn err_with(tag: Tag) -> Error {
@@ -7244,6 +7247,22 @@ pub mod net {
         Ok(Address { any })
     }
 
+    pub fn getpeername(fd: Fd) -> Maybe<Address> {
+        let mut any: sockaddr_storage = bun_core::ffi::zeroed();
+        let mut len = size_of::<sockaddr_storage>() as socklen_t;
+        // SAFETY: getpeername(2) writes at most `len` bytes into `any`.
+        if unsafe { sock::getpeername(fd.native() as _, (&raw mut any).cast(), &raw mut len) } != 0
+        {
+            return Err(err_with(Tag::getpeername));
+        }
+        Ok(Address { any })
+    }
+
+    /// One `getsockname()`, with the scope id of an IPv6 address. `None` when it fails or the address is no IP address.
+    pub fn local_endpoint(fd: Fd) -> Option<SocketAddr> {
+        getsockname(fd.unwrap_valid()?).ok()?.to_socket_addr()
+    }
+
     pub fn setsockopt_int(fd: Fd, level: c_int, name: c_int, value: c_int) -> Maybe<()> {
         let (value, len) = (&raw const value, size_of::<c_int>() as socklen_t);
         // SAFETY: setsockopt(2) reads at most `len` bytes, too few for an option that holds a pointer.
@@ -7274,11 +7293,81 @@ pub mod net {
         Ok(Address { any })
     }
 
+    /// The scope id that Node.js prints as a zone: that of a link-local IPv6 address that has one.
+    pub fn zone_scope_id(addr: SocketAddr) -> Option<u32> {
+        match addr {
+            SocketAddr::V6(v6) if v6.ip().is_unicast_link_local() => {
+                Some(v6.scope_id()).filter(|scope_id| *scope_id != 0)
+            }
+            _ => None,
+        }
+    }
+
+    /// Node's `AddressToJS`: https://github.com/nodejs/node/blob/v26.3.0/src/tcp_wrap.cc#L520-L596
+    #[derive(Clone, Copy)]
+    pub struct ZonedIpText {
+        bytes: [u8; Self::MAX_LEN],
+        len: u8,
+    }
+
+    impl ZonedIpText {
+        /// The name of an interface, or a `u32`.
+        const MAX_ZONE_LEN: usize = 15;
+        pub const MAX_LEN: usize = IpText::MAX_LEN + "%".len() + Self::MAX_ZONE_LEN;
+
+        /// `socket` has `addr` as its address or its peer: Linux asks it for the name of the interface.
+        pub fn new(addr: SocketAddr, socket: Option<Fd>) -> Self {
+            let mut text = Self {
+                bytes: [0; Self::MAX_LEN],
+                len: 0,
+            };
+            text.push(&IpText::new(addr.ip()));
+            if let Some(scope_id) = zone_scope_id(addr) {
+                text.push(b"%");
+                text.push_zone(scope_id, socket);
+            }
+            text
+        }
+
+        fn push_zone(&mut self, scope_id: u32, socket: Option<Fd>) {
+            #[cfg(unix)]
+            {
+                const { assert!(libc::IF_NAMESIZE - 1 <= ZonedIpText::MAX_ZONE_LEN) };
+                let mut name = [0u8; libc::IF_NAMESIZE];
+                if let Some(name) = interface_name(scope_id, socket, &mut name) {
+                    return self.push(name);
+                }
+            }
+            #[cfg(not(unix))]
+            let _ = socket;
+            // No interface has this index. Node.js throws here. A getter must not: `net.Server` reads the address of a peer on its own.
+            use std::io::Write as _;
+            let mut unwritten = &mut self.bytes[usize::from(self.len)..];
+            let capacity = unwritten.len();
+            let _ = write!(unwritten, "{scope_id}");
+            self.len += (capacity - unwritten.len()) as u8;
+        }
+
+        fn push(&mut self, bytes: &[u8]) {
+            let len = usize::from(self.len);
+            self.bytes[len..len + bytes.len()].copy_from_slice(bytes);
+            self.len += bytes.len() as u8;
+        }
+    }
+
+    impl core::ops::Deref for ZonedIpText {
+        type Target = [u8];
+
+        fn deref(&self) -> &[u8] {
+            &self.bytes[..usize::from(self.len)]
+        }
+    }
+
     #[cfg(unix)]
     pub use posix_impl::*;
     #[cfg(unix)]
     mod posix_impl {
-        use super::{Address, sockaddr_storage};
+        use super::Address;
         use crate::{Fd, Maybe, Tag, err_with, safe_libc};
         use bun_core::ZStr;
         use core::ffi::{c_int, c_uint};
@@ -7319,10 +7408,7 @@ pub mod net {
         }
 
         pub fn is_connected(fd: Fd) -> bool {
-            let mut peer: sockaddr_storage = bun_core::ffi::zeroed();
-            let mut len = size_of::<sockaddr_storage>() as socklen_t;
-            // SAFETY: getpeername(2) writes at most `len` bytes into `peer`.
-            unsafe { libc::getpeername(fd.native(), (&raw mut peer).cast(), &raw mut len) == 0 }
+            super::getpeername(fd).is_ok()
         }
 
         /// 0 if no interface has that name.
@@ -7330,9 +7416,39 @@ pub mod net {
             safe_libc::if_nametoindex(name.into())
         }
 
-        pub fn if_indextoname(index: c_uint, buf: &mut [u8; libc::IF_NAMESIZE]) -> Option<&[u8]> {
+        fn if_indextoname(index: c_uint, buf: &mut [u8; libc::IF_NAMESIZE]) -> Option<&[u8]> {
             let name = safe_libc::if_indextoname(index, buf);
             (!name.is_null()).then(|| bun_core::slice_to_nul(buf))
+        }
+
+        /// The name of interface `index`. `if_indextoname()` opens a descriptor on Linux, so there `socket` answers with one `ioctl`.
+        pub fn interface_name(
+            index: c_uint,
+            socket: Option<Fd>,
+            buf: &mut [u8; libc::IF_NAMESIZE],
+        ) -> Option<&[u8]> {
+            #[cfg(any(target_os = "linux", target_os = "android"))]
+            if let Some(socket) = socket {
+                let mut request = libc::ifreq {
+                    ifr_name: [0; libc::IFNAMSIZ],
+                    ifr_ifru: libc::__c_anonymous_ifr_ifru {
+                        ifru_ifindex: index as c_int,
+                    },
+                };
+                // SAFETY: SIOCGIFNAME reads `ifru_ifindex` and writes a NUL-terminated name to `ifr_name`.
+                let rc = unsafe {
+                    libc::ioctl(socket.native(), libc::SIOCGIFNAME as _, &raw mut request)
+                };
+                if rc != 0 {
+                    return None;
+                }
+                let name = bun_core::ffi::c_field_bytes(&request.ifr_name);
+                buf[..name.len()].copy_from_slice(name);
+                return Some(&buf[..name.len()]);
+            }
+            #[cfg(not(any(target_os = "linux", target_os = "android")))]
+            let _ = socket;
+            if_indextoname(index, buf)
         }
 
         pub fn getifaddrs() -> Maybe<IfAddrList> {

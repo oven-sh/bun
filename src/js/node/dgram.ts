@@ -156,13 +156,15 @@ const UV_ECANCELED: number = $bindgen("node_util_binding.bind.ts", "ecanceledErr
 const kNoTrySend = Array.prototype.indexOf.$call(process.execArgv, "--test-udp-no-try-send") !== -1;
 
 const getFdFn = $bindgen("udp_socket.bind.ts", "getFd") as (socket: $Node.UDPSocketHandle) => number;
-// Fresh getsockname on a live socket's descriptor: the cached `.address`
-// getter can be stale for an adopted-but-unbound fd once the kernel
-// auto-binds on first sendto(); Node calls getsockname on every address().
-const getSockNameFn: (fd: number) => { address: string; port: number; family: string } = $bindgen(
-  "udp_socket.bind.ts",
-  "dgramGetSockNameFd",
-);
+type AddressInfo = { address: string; port: number; family: string };
+const getSockNameFn = $bindgen("udp_socket.bind.ts", "getSockName") as (socket: $Node.UDPSocketHandle) => AddressInfo;
+const getPeerNameFn = $bindgen("udp_socket.bind.ts", "getPeerName") as (socket: $Node.UDPSocketHandle) => AddressInfo;
+
+/** What a native threw, as Node's `new ErrnoException(err, syscall)`: its `errno` is libuv's on every platform. */
+function errnoExceptionOf(err: any, syscall: string) {
+  const errno = err?.errno;
+  return typeof errno === "number" && errno < 0 ? new ErrnoException(errno, syscall) : err;
+}
 
 let BlockList: $Node.BlockListConstructor | undefined;
 function isBlockList(value: unknown): value is $Node.BlockList {
@@ -224,6 +226,10 @@ interface DgramState {
   sendBlockList: $Node.BlockList | undefined;
   unrefOnBind: boolean;
   sharedHandle: SharedHandle | undefined;
+  /** What `remoteAddress()` read for this `connect()`. */
+  peerName: AddressInfo | undefined;
+  /** On Windows, what `address()` read since the last `connect()` or `disconnect()`. */
+  sockName: AddressInfo | undefined;
 }
 
 interface DgramOptions {
@@ -598,6 +604,8 @@ function Socket(this: $Node.DgramSocket, type: string | DgramOptions, listener?:
     sendBlockList,
     unrefOnBind: false,
     sharedHandle: undefined,
+    peerName: undefined,
+    sockName: undefined,
   };
 
   if (options?.signal !== undefined) {
@@ -1032,6 +1040,7 @@ function doConnect(
   }
 
   state.connectState = CONNECT_STATE_CONNECTED;
+  state.peerName = state.sockName = undefined;
   process.nextTick(() => self.emit("connect"));
 }
 
@@ -1043,6 +1052,7 @@ Socket.prototype.disconnect = function (this: $Node.DgramSocket) {
 
   disconnectFn(state.handle!.socket!);
   state.connectState = CONNECT_STATE_DISCONNECTED;
+  state.peerName = state.sockName = undefined;
 };
 
 // Thin wrapper around `send`, here for compatibility with dgram_legacy.js
@@ -1372,18 +1382,20 @@ function socketCloseNT(self: $Node.DgramSocket) {
 Socket.prototype.address = function (this: $Node.DgramSocket) {
   healthCheck(this);
 
-  const socket = this[kStateSymbol].handle!.socket;
+  const state = this[kStateSymbol];
+  const socket = state.handle!.socket;
   // Node calls getsockname() on the (lazily created, still fd-less) handle,
   // which reports EBADF until the socket is bound.
   if (!socket) throw new ErrnoException(UV_EBADF, "getsockname");
-  if (process.platform === "win32") {
-    // No fd registry on Windows (fd adoption isn't supported there anyway),
-    // so the cached value is never stale.
-    return socket.address;
+  // Windows reads once, as before. Elsewhere an adopted descriptor binds at its first send, so each call reads.
+  if (process.platform === "win32" && state.sockName) return state.sockName;
+  try {
+    const name = getSockNameFn(socket);
+    if (process.platform === "win32") state.sockName = name;
+    return name;
+  } catch (err) {
+    throw errnoExceptionOf(err, "getsockname");
   }
-  // Fresh getsockname each call, like Node — the cached `.address` can be
-  // stale if an adopted-but-unbound fd auto-bound on the first sendto().
-  return getSockNameFn(getFdFn(socket));
 };
 
 Socket.prototype.remoteAddress = function (this: $Node.DgramSocket) {
@@ -1396,9 +1408,12 @@ Socket.prototype.remoteAddress = function (this: $Node.DgramSocket) {
 
   if (state.connectState !== CONNECT_STATE_CONNECTED) throw $ERR_SOCKET_DGRAM_NOT_CONNECTED();
 
-  if (!socket.remoteAddress) throw $ERR_SOCKET_DGRAM_NOT_CONNECTED();
-
-  return socket.remoteAddress;
+  if (state.peerName) return state.peerName;
+  try {
+    return (state.peerName = getPeerNameFn(socket));
+  } catch (err) {
+    throw errnoExceptionOf(err, "getpeername");
+  }
 };
 
 Socket.prototype.setBroadcast = function (this: $Node.DgramSocket, arg: boolean) {

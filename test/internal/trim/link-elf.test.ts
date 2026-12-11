@@ -9,6 +9,7 @@ import type { FeatureName } from "../../../scripts/build/trim/features.ts";
 import { classOfIcuItem, itemsOf } from "../../../scripts/build/trim/icu-data.ts";
 import { elfImage } from "../../../scripts/build/trim/linked-image.ts";
 import { unnamedSectionPrefix } from "../../../scripts/build/trim/linker-elf.ts";
+import { maxOrderedDataBytes } from "../../../scripts/build/trim/order-blocks.ts";
 import { foldedEntryPointsHeading } from "../../../scripts/build/trim/report.ts";
 import { findHolders, parseRetained } from "../../../scripts/build/trim/why.ts";
 import { packageOf } from "../icu-data-package.ts";
@@ -444,13 +445,49 @@ describeLink("a trimmable link", () => {
     const folder = String(dir);
     const result = await linked(folder, { linkFlags: ["-Wl,--symbol-ordering-file=mine.txt"] });
     const orderedNames = readFileSync(join(folder, "work/order.txt"), "latin1").split("\n");
-    expect(orderedNames.slice(0, 4)).toEqual(["entered", "retained", "entered", "main"]);
+    expect(orderedNames.slice(0, 3)).toEqual(["entered", "retained", "main"]);
     expect(orderedNames).toContain("feature_code");
     const addresses = ["entered", "retained", "main", "feature_code"].map(result.addressOf);
     expect(addresses).toEqual(addresses.toSorted((a, b) => a - b));
     expect(new Set(addresses).size).toBe(4);
     expect(["entered", "feature_code"].map(result.featuresOf)).toEqual([[Extra], [Extra]]);
     expectRetained(result, ["retained", "main"]);
+    expectCleanRuns(result);
+  });
+
+  test("does not regroup the command's order file across a comment", async () => {
+    using dir = tempDir("trim-elf", { ...sources, "mine.txt": "# header\nretained\n# next\nmain\nentered\n" });
+    const result = await linked(String(dir), { linkFlags: ["-Wl,--symbol-ordering-file=mine.txt"] });
+    const names = ["retained", "entered", "main", "feature_code"];
+    expect(names.toSorted((a, b) => result.addressOf(a) - result.addressOf(b))).toEqual(names);
+    expect(["entered", "feature_code"].map(result.featuresOf)).toEqual([[Extra], [Extra]]);
+    expectCleanRuns(result);
+  });
+
+  test("orders small read-only data by the first listed function that reaches it", async () => {
+    using dir = tempDir("trim-elf", {
+      ...sources,
+      "mine.txt": "first\n# next\nsecond\nmore\n",
+      "entry.c": entryCalling("more"),
+      "more.c": `
+        __attribute__((noinline)) int rare(int x) { return "<feature, unlisted>"[x & 7]; }
+        int more(int x) { return rare(x) + "<feature, listed>"[x & 7]; }
+      `,
+      "main.c": `${start}
+        __attribute__((noinline)) int unlisted(int x) { return "<unlisted>"[x]; }
+        __attribute__((noinline)) int second(int x) { return "<second>"[x]; }
+        const char large[${maxOrderedDataBytes + 1}] = "<large>";
+        const char *const texts[] = { "", "<behind a table>", "" };
+        __attribute__((noinline)) int first(int x) { return "<first>"[x] + texts[x][0] + large[x]; }
+        ${mainReturning("unlisted(argc) + second(argc) + first(argc) == 0")}`,
+    });
+    const folder = String(dir);
+    const linkFlags = ["-Wl,--symbol-ordering-file=mine.txt"];
+    const result = await linked(folder, { objects: objectsWithMore, linkFlags });
+    const found = readFileSync(join(folder, "program"), "latin1").match(/<[a-z, ]{5,}>/g)!;
+    const ordered = ["<first>", "<behind a table>", "<feature, listed>", "<feature, unlisted>", "<second>"];
+    expect([...found.slice(0, 5), ...found.slice(5).sort()]).toEqual([...ordered, "<large>", "<unlisted>"]);
+    expect(countInTrimmed(folder, ordered)).toEqual([1, 1, 0, 0, 1]);
     expectCleanRuns(result);
   });
 

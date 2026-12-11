@@ -37,7 +37,7 @@ bun compile ./app.ts && ./app
 
 An executable has threads only if code that's compiled into it uses `Thread`, `Lock`, `Condition` or `ThreadLocal`. A `typeof Thread` check doesn't count. If your program only reaches them through `eval` or a computed name, or only uses `Atomics` on properties, build it with `--compile-exec-argv=--useJSThreads`. If compiled code starts threads too, pass it `Thread` as a value instead: `new Thread` throws a `TypeError` where the build didn't see it.
 
-In such an executable, storing an object, a string or a symbol in a typed array under the key `undefined`, `null`, `true` or `false` throws a `TypeError`. So does adding one of those keys to a built-in prototype.
+In such an executable, storing an object, a string or a symbol in a typed array under the key `undefined`, `null`, `true` or `false` throws a `TypeError`. So does adding one of those keys to a built-in prototype. The same goes for an integer key that only a `BigInt` can spell, such as `9007199254740993n` or `"9007199254740993"`. Plain objects, arrays and maps accept all of these keys.
 
 The compiler works out which objects threads share. Data that stays on one thread, or that nothing writes once it's shared, compiles to the same code as without threads. To list the reads and writes that can race, which are slower, run `bun compile --explain=sharing ./app.ts`.
 
@@ -63,7 +63,7 @@ For types, add this line to one file of your project:
 
 Each thread has its own event loop. It finishes when `fn` has returned and it has no timers, I/O or other work left to wait for. The process keeps running until every thread has finished.
 
-`new Thread()` throws a `RangeError` when the process has no room for another thread. If that only turns out when the thread is about to run, the thread fails with a `RangeError` and its function is not called.
+`new Thread()` throws a `RangeError` when the process has no room for another thread. If that only turns out when the thread is about to run, the thread fails with a `RangeError` and its function is not called. A thread that has already started and finds no memory for its stack waits until there is some, with no timeout.
 
 ### Errors
 

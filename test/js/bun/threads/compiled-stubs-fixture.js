@@ -373,6 +373,52 @@ const cases = {
     askOften("true,false,false,false,true,false,true,false");
   },
 
+  sourceOfSpreadRunsCode() {
+    const withDefault = source => ({ first: 0, ...hidden(source) });
+    const writeOnOtherThread = source => {
+      const done = new Int32Array(1);
+      const thread = new Thread(() => {
+        source.added = source.later = 2;
+        Atomics.store(done, 0, 1);
+      });
+      // It spins, since whoever blocks lets go of its locks.
+      while (!Atomics.load(done, 0));
+      thread.join();
+    };
+    const makers = [
+      act => ({
+        get value() {
+          return (act(this), 1);
+        },
+        later: 0,
+      }),
+      act => new Proxy({ value: 1, later: 0 }, { get: (target, key, proxy) => (key === "value" && act(proxy), target[key]) }),
+    ];
+    for (let i = 0; i < 20; i++) {
+      for (const make of makers) {
+        same(withDefault({ value: i, later: 0 }).value, i);
+        for (const act of [source => (source.later = 2), source => new Thread(() => (source.later = 2)).join(), writeOnOtherThread])
+          same(JSON.stringify(withDefault(make(act))), '{"first":0,"value":1,"later":2}');
+        const source = make(() => hidden(null).x);
+        let thrown;
+        try {
+          withDefault(source);
+        } catch (error) {
+          thrown = error.name;
+        }
+        same(thrown, "TypeError");
+        writeOnOtherThread(source);
+      }
+    }
+  },
+
+  runsOfHolesAreJoined() {
+    const list = hidden([, "", , "", null, "a", , "a", 1.5]);
+    list.length = 70_010;
+    for (const separator of ["", ",", "ab"])
+      same(list.join(separator), `-----a--a-1.5${"-".repeat(70_001)}`.replaceAll("-", separator));
+  },
+
   atomicsOnIntegers() {
     const start = 2 ** 31 - 30;
     const count = o => {

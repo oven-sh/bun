@@ -1427,6 +1427,11 @@ fn end_hot_run_timers(vm: &VirtualMachine, cancel: CancelHotRunTimers) {
 /// `RuntimeHooks::disarm_all_timers_for_vm_teardown`.
 fn disarm_all_timers_for_vm_teardown() {
     if let Some(all) = try_timer_all() {
+        seats::visit_others(&mut || {
+            StatWatcherScheduler::shutdown_for_exit(VirtualMachine::get());
+            let _ = stop_dns_for_vm_teardown();
+            all.disarm_all_for_vm_teardown();
+        });
         all.disarm_all_for_vm_teardown();
     }
 }

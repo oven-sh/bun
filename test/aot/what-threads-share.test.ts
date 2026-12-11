@@ -380,6 +380,66 @@ test.concurrent("a result that gets to untracked code is not shared while its th
   expect(await analyze(program)).toMatchObject({ missed: [], needless: [], run: passed });
 });
 
+describe.concurrent("native code on a thread", () => {
+  // With an object stored in a module, the library is not told apart from untracked code.
+  const patchesModule = `import path from "node:path"; path.kept = {};`;
+  const onThread = (expression: string, before = "") =>
+    analyze(`${before} new Thread(() => console.log(${expression})).join();`);
+
+  test.each([
+    `{ [Symbol.for("nodejs.util.inspect.custom")]: () => "true" }`,
+    `Object.prototype.hasOwnProperty.call(process, "nextTick")`,
+    `Object.getOwnPropertyDescriptor(process, "nextTick").enumerable`,
+    `Object.defineProperty(process, "nextTick", { enumerable: false }) === process`,
+    `delete process.finalization`,
+    `typeof Atomics.load(process, "nextTick") === "function"`,
+    `Object.values(console).length > 0`,
+    `Reflect.set({}, "Console", 1, console)`,
+  ])("is known to run the library for %s", async expression => {
+    // The check at run time aborts if the library is compiled for the main thread.
+    expect(await onThread(expression)).toMatchObject({ run: passed });
+  });
+
+  test("runs untracked code if it runs the library of a program that patches it", async () => {
+    const { untracked } = await onThread(`Object.values(console).length > 0`, patchesModule);
+    expect(untracked).toContainEqual(expect.stringContaining("a thread may run untracked code"));
+  });
+
+  test.each([`({ ...console }).log`, `Object.values(console).find(f => f === console.log)`])(
+    "is followed through %s",
+    async log => {
+      const { run } = await analyze(`
+        const custom = { [Symbol.for("nodejs.util.inspect.custom")]: () => "true" };
+        new Thread(() => ${log}(custom)).join();`);
+      expect(run).toEqual(passed);
+    },
+  );
+
+  test.each([
+    `Bun.inspect({ [Symbol("data")]: [1] }).length > 0`,
+    `Bun.inspect({ toJSON: () => 1 }).length > 0`,
+    `process.cwd().length > 0`,
+    `Object.getOwnPropertyDescriptor({ a: console.log }, "a").enumerable`,
+    `Object.keys(Math).length === 0`,
+  ])("runs no untracked code for %s", async expression => {
+    expect(await onThread(expression, patchesModule)).toMatchObject({ untracked: [], run: passed });
+  });
+});
+
+test.concurrent("a function whose first operation is in a handler can be checked at run time", async () => {
+  const { run } = await analyze(`
+    globalThis.first = function (list) {
+      try {
+        throw list;
+      } catch ([value]) {
+        return value;
+      }
+    };
+    new Thread(() => {}).join();
+    console.log(globalThis.first([true]));`);
+  expect(run).toEqual(passed);
+});
+
 describe.concurrent("it is found to be shared", () => {
   // Each answers with `x`.
   const tracked = `

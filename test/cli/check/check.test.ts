@@ -9605,6 +9605,20 @@ export const n: number = f;
       expect(exitCode).toBe(1);
     });
 
+    test("a printed parameter keeps the property name of a rest element in its pattern", async () => {
+      using dir = project({
+        "a.ts": `export function f({ a, ...k: renamed }: { a: string; k: number }) {}
+export const n: number = f;
+`,
+      });
+      const { stdout, exitCode } = await check(dir);
+      expect(stdout).toMatchInlineSnapshot(`
+        "a.ts(1,30): error TS2566: A rest element cannot have a property name.
+        a.ts(2,14): error TS2322: Type '({ a, ...k: renamed }: { a: string; k: number; }) => void' is not assignable to type 'number'."
+      `);
+      expect(exitCode).toBe(1);
+    });
+
     test("qualifies two types that share a name with `import(...)` in the message", async () => {
       using dir = project({
         "a.ts": `import { use } from "one";

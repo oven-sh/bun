@@ -8429,7 +8429,7 @@ impl<'p, 's> Checker<'p, 's> {
             .position(|&t| t == ty);
         if self.left_a_cycle || marked.is_some() {
             if matches!(self.data(ty), TypeData::TypeParam(..))
-                && !(self.circular_constraint_origins.iter()).any(|it| it.0 == ty)
+                && self.circular_constraint_origin(ty).is_none()
             {
                 let current = if self.eager.is_empty() {
                     self.current_node().or(self.current_source_element)

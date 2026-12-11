@@ -213,26 +213,66 @@ impl Checker<'_, '_> {
         options.emits_first && !options.no_emit_on_error
     }
 
+    /// `emitJSFile`, `sourceFileMayBeEmitted`, `GetIsolatedModules`: true if `ConstEnumInliningTransformer` runs on
+    /// `file`. A JavaScript file is left out, because whether one is emitted depends on `outDir`.
+    fn inlines_const_enums(&self, file: FileId) -> bool {
+        let (files, hir) = (self.files(), self.hir(file));
+        let (options, module) = (self.module_options(file), files.module(file));
+        !options.no_emit
+            && !options.emit_declaration_only
+            && !options.isolated_modules
+            && !options.verbatim_module_syntax
+            && matches!(hir.kind, FileKind::Ts | FileKind::Tsx)
+            && !hir.is_js
+            && !module.is_from_external_library
+    }
+
+    /// True if `transform_before_check` asks anything about `file`: `Emit` comes before the check, and `file` is
+    /// checked.
+    pub fn is_transformed_before_check(&self, file: FileId) -> bool {
+        self.emits_first() && self.reports_semantic_errors(file) && self.inlines_const_enums(file)
+    }
+
+    /// `Program.Emit` where it comes before the check (`Options::emits_first`): `emitter.transform` runs for every file
+    /// before any is checked, and for the last file first. That is the order in which a single-threaded work group runs
+    /// its tasks, and in which tsgo transforms the files of each checker on several threads. So what a later file asks
+    /// is in the checker's caches when an earlier file is checked.
+    ///
+    /// `files`: those for which `is_transformed_before_check`, in program order. Call it in a task of its own, which
+    /// commits before the first file is checked. It asks what `emitJSFile` asks (`inline_const_enums`). What
+    /// `emitDeclarationFile` asks still follows each file's check.
+    pub fn transform_before_check(&mut self, files: &[FileId]) {
+        self.save_deferred_diagnostics = true;
+        let logged = self.task.diagnostics.len();
+        for &file in files.iter().rev() {
+            // Nothing that mentions a leaf may be published. Such a program has none (`Files::load_in_scope`).
+            debug_assert!(!self.files().module(file).is_leaf);
+            if self.keeps_bodies_private {
+                let trees = self.module_trees(file);
+                self.task.own.add_private_bodies(file, trees);
+            }
+            self.inline_const_enums(file);
+        }
+        self.call_deferred_diagnostics(logged);
+        self.log_reported_from(0);
+        // A file's check reports the circular constraints of its type parameters, and finds these resolved.
+        let origins = self.circular_constraint_origins.iter();
+        let origins = origins.filter(|it| !it.0.is_local()).copied();
+        (self.p.circular_constraint_origins_of_transforms.lock()).extend(origins);
+    }
+
     /// `ConstEnumInliningTransformer`, the last transformer of `emitJSFile`: `GetConstantValue` calls
     /// `checkExpressionCached` on every property and element access that's emitted, a node before its children. tsgo's
     /// test harness writes `.types` and `.symbols` from a program that has emitted before it's checked
     /// (`compileFilesWithHost`, `Options::emits_first`). There each access is checked first, outside its enclosing
-    /// function, so a cycle is entered at a different point. JavaScript files are skipped, because whether one is
-    /// emitted depends on `outDir`. tsgo emits all the files and then checks them. Here it's done file by file.
+    /// function, so a cycle is entered at a different point. tsgo emits all the files, the last one first, and then
+    /// checks them: see `transform_before_check`. A file's check asks again, because nothing has asked before about a
+    /// lone first file, and a task keeps some results to itself.
     pub(super) fn inline_const_enums(&mut self, file: FileId) {
-        let (files, hir, bound) = (self.files(), self.hir(file), self.bound(file));
-        let (options, module) = (self.module_options(file), files.module(file));
-        // `emitJSFile`, `sourceFileMayBeEmitted`, `GetIsolatedModules`
-        if options.no_emit
-            || options.emit_declaration_only
-            || options.isolated_modules
-            || options.verbatim_module_syntax
-            || !matches!(hir.kind, FileKind::Ts | FileKind::Tsx)
-            || hir.is_js
-            || module.is_from_external_library
-        {
+        if !self.inlines_const_enums(file) {
             return;
         }
+        let (hir, bound) = (self.hir(file), self.bound(file));
         let index = self.exprs_by_kind(file);
         // `shouldTransformPrivateElementsOrClassStaticBlocks`
         let transforms_private_elements = language_version(self) < ScriptTarget::ES2022;

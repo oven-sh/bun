@@ -83,7 +83,7 @@ impl Checker<'_, '_> {
         let end = self.end_of_type_node_from(file, constraint, start);
         let mut err = self.new_diagnostic((file, start, end), 2313, &[Arg::Atom(param.name)]);
         let key = self.type_param(file, hir[m].param);
-        if !(self.circular_constraint_origins.iter()).any(|it| it.0 == key) {
+        if self.circular_constraint_origin(key).is_none() {
             let current = self.current_node().or(self.current_source_element);
             let current = current.filter(|_| self.eager.is_empty());
             self.circular_constraint_origins.push((key, current));
@@ -422,6 +422,16 @@ impl Checker<'_, '_> {
         }
     }
 
+    /// What `c.currentNode` was when `param`'s constraint was found to be circular, by this task or by the one that ran
+    /// `transform_before_check`. `None` if neither has found that.
+    pub(super) fn circular_constraint_origin(&self, param: TypeId) -> Option<Option<CurrentNode>> {
+        let found = |origins: &[(TypeId, Option<CurrentNode>)]| {
+            origins.iter().find(|it| it.0 == param).map(|it| it.1)
+        };
+        found(&self.circular_constraint_origins)
+            .or_else(|| found(&self.p.circular_constraint_origins_of_transforms.lock()))
+    }
+
     /// `getResolvedBaseConstraint`: 2751 at what `c.currentNode` was when `param`'s constraint was found to be
     /// circular, unless that node is inside `error_node` (the constraint) or encloses it.
     fn origin_of_circular_constraint(
@@ -430,8 +440,7 @@ impl Checker<'_, '_> {
         file: FileId,
         error_node: TypeNodeId,
     ) -> Option<Reported> {
-        let mut origins = self.circular_constraint_origins.iter();
-        let current = origins.find(|it| it.0 == param)?.1?;
+        let current = self.circular_constraint_origin(param)??;
         let (of, current_node) = self.node_of_current_node(current);
         let hir = self.hir(file);
         let error_node = hir.node(error_node);

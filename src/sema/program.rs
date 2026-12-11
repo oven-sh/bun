@@ -287,7 +287,7 @@ pub struct Module<'s> {
     pub is_from_external_library: bool,
     /// No file refers to it, and it adds no globally visible declarations. So only the task that
     /// checks it reads its HIR, which is freed at the end of that task (`Files::free_tree`), and
-    /// nothing that mentions one of its nodes is published.
+    /// nothing that mentions one of its nodes is published. Not with `Options::emits_first`.
     pub is_leaf: bool,
     /// Only in a build. No file refers to it either, but lowering any file can read its declarations
     /// (`BuiltinTypeSymbols`). So it's no leaf, and its HIR is freed once every file is lowered.
@@ -7734,9 +7734,12 @@ impl<'s> Files<'s> {
             }
         }
         // `Files::new_symbol` adds symbols that no file declares to the first file's symbols, so
-        // the first file is never a leaf.
+        // the first file is never a leaf. No file is one if a task reads them all before they are checked
+        // (`Checker::transform_before_check`).
+        let may_have_leaves = !options.emits_first;
         for (i, summary) in summaries.iter().enumerate().skip(1) {
-            if summary.may_be_leaf && !is_referred_to[i].load(Ordering::Relaxed) {
+            if summary.may_be_leaf && may_have_leaves && !is_referred_to[i].load(Ordering::Relaxed)
+            {
                 let module = &mut modules[i];
                 let imports_from_one = module.imports_from_unresolved_reexports;
                 module.is_leaf = !imports_from_one && !summary.lists_declarations_for_every_task;

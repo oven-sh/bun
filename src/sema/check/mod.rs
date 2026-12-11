@@ -392,6 +392,9 @@ pub struct Program<'s> {
     /// The nodes that the checks of later files than theirs have deferred, with the number of the first commit that did. See
     /// `Checker::nodes_of_later_visits_found_earlier`.
     nodes_deferred_by_later_files: Guarded<FxHashMap<FileId, FxHashMap<ExprId, u32>>>,
+    /// `Checker::circular_constraint_origins` of the task that ran `Checker::transform_before_check`, for the type
+    /// parameters that every task knows.
+    circular_constraint_origins_of_transforms: Guarded<Vec<(TypeId, Option<CurrentNode>)>>,
     /// The imports that the check of an earlier file than theirs marked as referenced when it printed a type
     /// (`Checker::imports_referenced_in_later_files`). `finish_file` retracts what the check of their file reported.
     imports_referenced_before: Guarded<crate::util::FxHashSet<Sym>>,
@@ -843,6 +846,7 @@ impl<'s> Program<'s> {
             instantiated_below_import_type_arguments: Default::default(),
             imports_referenced_before: Default::default(),
             nodes_deferred_by_later_files: Default::default(),
+            circular_constraint_origins_of_transforms: Default::default(),
             errors_met_by_earlier_files: Default::default(),
             declarations_left: Default::default(),
             unions_awaited: Default::default(),
@@ -970,6 +974,7 @@ impl<'s> Program<'s> {
         self.declarations_left.get_mut().clear();
         *self.unions_awaited.get_mut() = FxHashMap::default();
         *self.nodes_deferred_by_later_files.get_mut() = FxHashMap::default();
+        *self.circular_constraint_origins_of_transforms.get_mut() = Vec::new();
         *self.late_bound_tables.get_mut() = Vec::new();
         *self.global_errors.get_mut() = Default::default();
         self.exporting_modules = Default::default();

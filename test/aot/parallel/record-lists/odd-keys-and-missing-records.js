@@ -18,7 +18,8 @@ assert.deepStrictEqual(storeUnder(-0), [2, 2, 3, undefined, true, 1, 1, 1, undef
 
 function readAt(key) {
   const list = [];
-  list.push(null, undefined, { a: null, b: undefined }, { a: 0, b: "" });
+  list.push(null, undefined, { a: null, b: undefined }, { a: 0, b: "" }, null);
+  list.pop();
   const found = list[key];
   try {
     return [found.a, found.b, !found];
@@ -44,7 +45,8 @@ assert.strictEqual(paths, ",l,r,ll,lr,");
 
 function readInEveryTurn(count, key) {
   const list = [];
-  for (let i = 0; i < count; i++) list.push({ a: i, b: { x: i } });
+  for (let i = 0; i <= count; i++) list.push({ a: i, b: { x: i } });
+  list.pop();
   list[0] = list[0];
   let sum = 0;
   for (let i = 0; i < 100; i++) {

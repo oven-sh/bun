@@ -33,6 +33,7 @@ function sortBySwaps(values) {
   }
   const keys = [];
   for (const { place } of list) keys.push(values[place]);
+  list.length = 0;
   return keys;
 }
 

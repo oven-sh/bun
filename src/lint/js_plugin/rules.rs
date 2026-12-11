@@ -38,10 +38,6 @@ pub struct Rule {
 pub struct About {
     /// `meta.type`
     pub kind: Option<Kind>,
-    /// `meta.fixable` is set.
-    pub is_fixable: bool,
-    /// `meta.hasSuggestions`
-    pub has_suggestions: bool,
     pub schema: Schema,
     /// `meta.defaultOptions`
     pub default_options: Vec<Json>,
@@ -73,8 +69,6 @@ impl Rule {
     pub fn about(&self) -> &About {
         static UNKNOWN: About = About {
             kind: None,
-            is_fixable: false,
-            has_suggestions: false,
             schema: Schema::Any,
             default_options: Vec::new(),
             deprecated: None,

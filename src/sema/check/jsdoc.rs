@@ -2274,8 +2274,6 @@ pub mod syntax {
         let mut reader = super::Reader::new(source, start, end, flavor, false, is_stack_low);
         reader.syntax = Some(syntax);
         JsDoc {
-            start: start as u32,
-            end: end as u32,
             tags: reader.parse_jsdoc_comment_worker(start),
         }
     }
@@ -2425,8 +2423,6 @@ pub mod syntax {
         pub has_clause: bool,
         /// The scanner's state after the tag's name.
         pub entry: JSDocScannerState,
-        /// Where the token after the attributes starts.
-        pub end: u32,
     }
 
     pub enum TagKind<'a> {
@@ -2463,10 +2459,6 @@ pub mod syntax {
     }
 
     pub struct JsDoc<'a> {
-        /// Start of its `/**`.
-        pub start: u32,
-        /// End of its `*/`.
-        pub end: u32,
         pub tags: Vec<Tag<'a>>,
     }
 }

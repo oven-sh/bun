@@ -340,8 +340,6 @@ async function loadPlugin([location, position, firstRule]) {
         name: ruleName,
         at: exported.get(rule),
         type: meta?.type,
-        fixable: Boolean(meta?.fixable),
-        hasSuggestions: meta?.hasSuggestions === true,
         schema: asJson(meta?.schema),
         defaultOptions: asJson(meta?.defaultOptions),
         deprecated: asJson(meta?.deprecated) || undefined,

@@ -161,7 +161,6 @@ pub enum Lookup<'e> {
 pub struct Listed {
     /// Absolute.
     pub path: Vec<u8>,
-    pub is_ignored: bool,
 }
 
 /// [`Modules::list_files`]

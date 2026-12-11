@@ -8,7 +8,8 @@ use bun_sema::bind::{
 use bun_sema::check::aot::ObjectMemberKind;
 use bun_sema::fold::Constant;
 use bun_sema::hir::{
-    BinOp, Chain, ExprId, ExprKind, Flags, FnBody, FnId, FnKind, PatKind, StmtKind, UnOp, VarDeclId,
+    BinOp, Chain, ExprFlags, ExprId, ExprKind, Flags, FnBody, FnId, FnKind, PatKind, StmtKind,
+    UnOp, VarDeclId,
 };
 use bun_sema::program::Sym;
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -65,7 +66,11 @@ impl FileLowering<'_, '_, '_, '_> {
             ..
         } = self.hir[target].kind
         {
-            return (self.symbol_named_by(obj) == Some(object)).then_some(name);
+            let is_private = self
+                .hir
+                .expr_flags(target)
+                .contains(ExprFlags::PRIVATE_NAME);
+            return (!is_private && self.symbol_named_by(obj) == Some(object)).then_some(name);
         }
         match self.hir[self.key_stored_under(target, object)?].kind {
             ExprKind::String(name) => Some(name),
@@ -270,7 +275,9 @@ impl FileLowering<'_, '_, '_, '_> {
                 StmtKind::Expr(expression) => {
                     members.push(self.find_member_of_emitted_enum(expression, object)?);
                 }
-                StmtKind::Return(returned) if self.symbol_named_by(returned) == Some(object) => {
+                StmtKind::Return(returned)
+                    if returned.is_some() && self.symbol_named_by(returned) == Some(object) =>
+                {
                     returns_object = true;
                 }
                 _ => return None,

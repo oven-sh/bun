@@ -9,15 +9,16 @@ use bun_core::strings::{
     BOM, contains, contains_char, is_valid_utf8, last_index_of_char, rsplit_once_char,
     split_once_char, without_trailing_slash,
 };
-use bun_paths::{Path, path_buffer_pool};
+use bun_paths::{Path, path_buffer_pool, without_leading_dot_slash, without_leading_sep};
 use bun_sema::atom::Interner;
 use bun_sema::hir;
 use bun_sema::json::Json;
+use bun_sema::program::BuildFiles;
 use bun_sema::resolve::{
     CachedConfig, FileStamp, Host, ModuleDetection, ParseOptions, Paths, ScriptKind, ancestors,
-    basename, case_insensitive_hash, inside, is_declaration_file_name, is_plainly_normalized,
-    is_same_path, join, parent_directory, root_length, to_file_name_lower_case, to_path,
-    typescript_path,
+    basename, case_insensitive_hash, inside, is_declaration_file_name, is_javascript,
+    is_plainly_normalized, is_same_path, join, output_declaration_file_name, parent_directory,
+    remove_file_extension, root_length, to_file_name_lower_case, to_path, typescript_path,
 };
 use bun_sema::session::{Arena, Session};
 use bun_sema::util::SharedSort;
@@ -144,6 +145,137 @@ pub fn check_entry_point_dirs(cwd: &[u8], entry_points: &[Vec<u8>], log: &bun_as
         }
     }
     true
+}
+
+/// `package_around` for a native path. The directory is native too.
+pub fn package_around(path: &[u8]) -> Option<(Vec<u8>, Vec<u8>)> {
+    let path = from_native(path);
+    let (directory, name) = bun_sema::program::package_around(&UncachedDisk::new(&path), &path)?;
+    Some((to_native(directory).to_vec(), name))
+}
+
+/// What `require()` adds to `main` to find the file.
+pub const ENDS_OF_MAIN: [&[u8]; 3] = [b"", b".js", b"/index.js"];
+
+/// `"./a"` for `a.js` and for `a/index.js`.
+pub fn subpath_named_after(portable_path: &[u8]) -> Vec<u8> {
+    let extension = bun_paths::extension(portable_path);
+    let stem = &portable_path[..portable_path.len() - extension.len()];
+    match stem.strip_suffix(b"index") {
+        Some([]) => b".".to_vec(),
+        Some([folder @ .., b'/']) => [&b"./"[..], folder].concat(),
+        _ => [&b"./"[..], stem].concat(),
+    }
+}
+
+/// The specifiers that can import the entry point at `path` from its package, and the declaration file that
+/// `package.json` names for it, or for what is built from it. Both paths are native. `built`: `outdir`, and `path`
+/// from `root`. `published`: its subpath, if the build writes a `package.json`. `inputs`: of `BuildFiles`.
+pub fn types_named_for(
+    path: &[u8],
+    built: Option<(&[u8], &[u8])>,
+    published: Option<Vec<u8>>,
+    inputs: &[Vec<u8>],
+) -> Option<(Vec<Vec<u8>>, Option<Vec<u8>>)> {
+    /// Adds each subpath with a file and its types, if any. `types`: of the conditions around `exports`.
+    fn add<'j>(
+        exports: &'j Json,
+        (subpath, types): (&'j [u8], Option<&'j [u8]>),
+        named: &mut Vec<[&'j [u8]; 3]>,
+    ) {
+        match exports {
+            Json::String(file) => named.push([subpath, file, types.unwrap_or_default()]),
+            Json::Array(items) => (items.iter()).for_each(|it| add(it, (subpath, types), named)),
+            Json::Object(members) => {
+                let types = exports.get(b"types").and_then(Json::as_str).or(types);
+                let is_types = |name: &[u8]| name == b"types" || name.starts_with(b"types@");
+                for (name, value) in members.iter().filter(|it| !is_types(&it.0)) {
+                    match name.starts_with(b".") && name != b"." {
+                        true => add(value, (name, None), named),
+                        false => add(value, (subpath, types), named),
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    let path = from_native(path);
+    let (session, disk) = (Session::new(), UncachedDisk::new(&path));
+    let (directory, name) = bun_sema::program::package_around(&disk, &path)?;
+    let text = disk.read(&inside(directory, b"package.json"))?;
+    let json = parse_json_object(session.arena(), &text)?;
+    let types = (json.get(b"types").or_else(|| json.get(b"typings"))).and_then(Json::as_str);
+    let is_implied = types.is_none() && json.get(b"exports").is_none();
+    let types = types.or_else(|| is_implied.then_some(b"index.d.ts"));
+    let (mut named, mut executables) = (Vec::new(), Vec::new());
+    let fields = [&b"exports"[..], b"module", b"main"].into_iter();
+    (fields.filter_map(|it| json.get(it))).for_each(|it| add(it, (b".", types), &mut named));
+    if json.get(b"exports").or_else(|| json.get(b"main")).is_none() {
+        named.extend(types.map(|types| [&b"."[..], b"index.js", types]));
+    }
+    (json.get(b"bin").into_iter()).for_each(|it| add(it, (b"", None), &mut executables));
+
+    let files =
+        |it: &[&[u8]; 3]| ENDS_OF_MAIN.map(|end| join(directory, &[b"./", it[1], end].concat()));
+    let is_source = |it: &&[&[u8]; 3]| files(it).contains(&path);
+    let bundle = built.map(|(outdir, in_root)| inside(outdir, in_root));
+    let bundle = bundle.as_deref().map(remove_file_extension);
+    let is_bundle =
+        |it: &&[&[u8]; 3]| (files(it).iter()).any(|it| bundle == Some(remove_file_extension(it)));
+    let in_package = without_leading_sep(&path[directory.len()..]);
+    let by_name = subpath_named_after(in_package.strip_prefix(b"src/").unwrap_or(in_package));
+    // `dist` stands for the package, and `dist/react` doesn't.
+    let has_main = |&(outdir, _): &(&[u8], &[u8])| {
+        let mains = named.iter().filter(|it| it[0] == b".");
+        mains
+            .flat_map(files)
+            .any(|it| parent_directory(&it) == outdir)
+    };
+    // `src/index.js` is the better guess than `src/a.js` and `src/a/index.js`.
+    let folders = ancestors(parent_directory(&path)).enumerate();
+    let is_other = (folders.take_while(|it| it.0 == 0 || it.1.len() > directory.len()))
+        .map(|it| [it.1, b"/index", bun_paths::extension(&path)].concat())
+        .any(|index| index != path && disk.is_file(&index))
+        || (executables.iter()).any(|it| is_source(&it) || is_bundle(&it));
+    let published = published
+        .or_else(|| built.filter(has_main).map(|it| subpath_named_after(it.1)))
+        .filter(|it| it != b"." || !is_other);
+    let subpaths = |is_meant: &dyn Fn(&&[&[u8]; 3]) -> bool| -> Vec<&[u8]> {
+        named.iter().filter(is_meant).map(|it| it[0]).collect()
+    };
+    let like = |subpath: &[u8]| subpaths(&|it| remove_file_extension(it[0]) == subpath);
+    let declared = [subpaths(&is_source), subpaths(&is_bundle), like(&by_name)];
+    let own = declared.into_iter().find(|it| !it.is_empty());
+    let own = own.unwrap_or_else(|| match &published {
+        Some(published) => [vec![&by_name[..], published], like(published)].concat(),
+        None => vec![&by_name[..]],
+    });
+    let is_built_by_another_tool = |[subpath, file, _]: &&[&[u8]; 3]| {
+        let file = join(directory, file);
+        own.contains(subpath)
+            && parent_directory(&file) != parent_directory(&path)
+            && !inputs.contains(&file)
+    };
+    // The tool that wrote `lib/cjs/index.js` wrote `lib/types/index.d.ts` too.
+    let folder = |it| bun_core::strings::split(without_leading_dot_slash(it), b"/").next();
+    let typed = || named.iter().filter(|it| !it[2].is_empty());
+    let hand_written = || typed().filter(|it| !is_implied && folder(it[1]) != folder(it[2]));
+    let found = (typed().find(is_source))
+        .or_else(|| hand_written().find(is_bundle))
+        .or_else(|| hand_written().find(is_built_by_another_tool));
+    let types = found.map(|it| join(directory, it[2])).and_then(|types| {
+        let spellings = [
+            Some(types.clone()).filter(|it| !is_javascript(it)),
+            output_declaration_file_name(&types, None),
+            Some([&types[..], b".d.ts"].concat()),
+            Some(inside(&types, b"index.d.ts")),
+        ];
+        spellings.into_iter().flatten().find(|it| disk.is_file(it))
+    });
+    Some((
+        own.iter().map(|it| [&name, &it[1..]].concat()).collect(),
+        types.map(|it| to_native(&it).to_vec()),
+    ))
 }
 
 /// Converts a command-line path, which is relative to `cwd`. Where `/` is the file system root, a path that begins with
@@ -340,6 +472,8 @@ pub struct Disk {
     pub(crate) keeps_byte_order_marks: bool,
     /// `Provided::ends_the_process`
     pub(crate) ends_the_process: bool,
+    /// `Provided::build_files`
+    pub(crate) build_files: BuildFiles,
     /// `Host::drop_before_the_process_ends`
     pub(crate) to_drop_before_the_process_ends: bun_threading::Guarded<Vec<Session>>,
     /// The contents of `BUNDLED_LIBS`.
@@ -381,6 +515,8 @@ pub struct Provided {
     /// that continues, like one that calls `Bun.build`, watches files, or runs a program or tests after the check. See
     /// `Session::drop_before_the_process_ends`.
     pub ends_the_process: bool,
+    /// `Options::build_files`
+    pub build_files: BuildFiles,
 }
 
 /// For one directory, the names of the `AlreadyRead` files in it and of its subdirectories that lead to such files.
@@ -621,6 +757,7 @@ impl Disk {
             },
             keeps_byte_order_marks: false,
             ends_the_process: false,
+            build_files: BuildFiles::default(),
             to_drop_before_the_process_ends: Default::default(),
             extended_configs: Default::default(),
             paths: Default::default(),

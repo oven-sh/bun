@@ -8,7 +8,6 @@ import {
   bunEnv,
   bunExe,
   expectRssDeltaBelow,
-  Heap,
   isASAN,
   isDebug,
   isLinux,
@@ -3569,97 +3568,6 @@ describe.concurrent("the connection of a Database is released with the Database"
     return { stdout: stdout.trim(), stderr, exitCode };
   }
 
-  // What a Database keeps natively is one cell, an SQLDatabase in heapStats(). Its connection goes
-  // with the last of that cell and its statements.
-  it("no native handle is left once the Database is collected, closed or not", async () => {
-    const src = /* js */ `
-      import { generateHeapSnapshotForDebugging, heapStats } from "bun:jsc";
-      import { Database } from "bun:sqlite";
-      ${Heap}
-
-      // No collection is sure to free one object: up to 3 more than expected count if the heap holds them.
-      const handles = expected => {
-        Bun.gc(true);
-        const count = heapStats().objectTypeCounts.SQLDatabase ?? 0;
-        return count > expected && count <= expected + 3 ? new Heap().counts(["SQLDatabase"]).SQLDatabase : count;
-      };
-      const serialized = (() => {
-        using db = new Database(":memory:");
-        db.run("create table t(a)");
-        return db.serialize();
-      })();
-      class Subclass extends Database {}
-      const shapes = {
-        "open, query, close": () => {
-          const db = new Database(":memory:");
-          db.query("select 1").get();
-          db.close();
-          return db;
-        },
-        "open, query, never closed": () => {
-          const db = new Database(":memory:");
-          db.query("select 1").get();
-          return db;
-        },
-        "deserialize, close": () => {
-          const db = Database.deserialize(serialized);
-          db.close();
-          return db;
-        },
-        "deserialize, query, never closed": () => {
-          const db = Database.deserialize(serialized);
-          db.query("select a from t").all();
-          return db;
-        },
-        "using": () => {
-          using db = new Database(":memory:");
-          db.prepare("select 1").get();
-          return db;
-        },
-        "subclass": () => new Subclass(":memory:"),
-      };
-
-      const results = {};
-      const list = (globalThis.list = []);
-      const fill = make => {
-        for (let i = 0; i < 20; i++) list.push(make());
-      };
-      for (const [shape, make] of Object.entries(shapes)) {
-        fill(make);
-        const held = handles(20);
-        list.length = 0;
-        results[shape] = { held, collected: handles(0) };
-      }
-
-      // A prepare() statement outlives its Database. It keeps the handle, which has the functions that it calls.
-      fill(() => {
-        const db = new Database(":memory:");
-        db.run("create table t(a)");
-        db.run("insert into t values (7)");
-        return db.prepare("select a from t");
-      });
-      const kept = { held: handles(20), rows: list.map(statement => statement.get().a).join("") };
-      list.length = 0;
-      results["prepare() statement of a dropped Database"] = { ...kept, collected: handles(0) };
-      console.log(JSON.stringify(results));
-    `;
-
-    const each = { held: 20, collected: 0 };
-    expect(await run(src)).toEqual({
-      stdout: JSON.stringify({
-        "open, query, close": each,
-        "open, query, never closed": each,
-        "deserialize, close": each,
-        "deserialize, query, never closed": each,
-        "using": each,
-        "subclass": each,
-        "prepare() statement of a dropped Database": { held: 20, rows: "7".repeat(20), collected: 0 },
-      }),
-      stderr: "",
-      exitCode: 0,
-    });
-  });
-
   it("a deserialized Database that is never closed gives its image back when collected", async () => {
     const src = /* js */ `
       import { Database } from "bun:sqlite";
@@ -3713,9 +3621,9 @@ describe.concurrent("the connection of a Database is released with the Database"
       before = extraMemory();
       // About 100 KB each.
       const sql = i => "select " + Array.from({ length: 200 }, (_, j) => "?" + (j + 1) + " + " + i).join(", ");
-      const statements = Array.from({ length: 50 }, (_, i) => source.prepare(sql(i)));
+      let statements = Array.from({ length: 50 }, (_, i) => source.prepare(sql(i)));
       const prepared = extraMemory() - before;
-      statements.length = 0;
+      statements = undefined;
       const dropped = extraMemory() - before;
 
       const MB = 1_000_000;

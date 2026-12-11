@@ -156,6 +156,82 @@ function countDamaged(box: Box, value: number) {
 
 let variable0: Box, variable1: Box, variable2: Box, variable3: Box;
 
+const boxesByKey = new WeakMap<object, { next: object; box: Box }>();
+
+// The threads take turns, so the others are running.
+function collectNowAndThen(index: number, round: number, period: number) {
+  const turn = round / period;
+  if (turn % numberOfThreads !== index) return;
+  if (turn % 3 === 0) fullGC();
+  else edenGC();
+}
+
+function fillWeakMap() {
+  return onThreads(index => {
+    const kept: object[] = [];
+    for (let i = 0; i < 20_000; i++) {
+      const key = {};
+      const next = {};
+      boxesByKey.set(key, { next, box: new Box(-1) });
+      boxesByKey.set(next, { next: key, box: new Box(i) });
+      if (i % 20 === 0) kept.push(key);
+      collectNowAndThen(index, i, 2000);
+    }
+    return kept.reduce((sum, key, i) => sum + countDamaged(boxesByKey.get(boxesByKey.get(key)!.next)!.box, 20 * i), 0);
+  });
+}
+
+// Each round's structures die, and those of later rounds take their places. A cache that kept one would give an old answer.
+function readThroughDeadStructures() {
+  return onThreads(index => {
+    let damaged = 0;
+    for (let round = 0; round < 1500; round++) {
+      collectNowAndThen(index, round, 100);
+      const name = `name${index}_${round}`;
+      const heir = Object.create({ [name]: 0, box: new Box(round) });
+      const record: Record<string, Box | Tree> = { tree: makeTree(7) };
+      record[name] = new Box(round);
+      for (let i = 0; i < 4; i++) {
+        damaged += countDamaged(heir.box, round) + countDamaged(Object.assign({}, record)[name] as Box, round);
+        if (Object.keys(record).join() !== `tree,${name}`) damaged++;
+      }
+    }
+    return damaged;
+  });
+}
+
+// Each box has one owner at a time, and moves between owners that the collector may or may not have visited yet.
+function moveCellsBetweenOwners() {
+  type Owner = (box: Box) => Box;
+  const inProperty = (object: any, key: string | number) => (box: Box) => [object[key], (object[key] = box)][0];
+  const kinds: ((i: number) => Owner)[] = [
+    () => inProperty(new Tree(null, null), "left"),
+    i => inProperty(Object.fromEntries(Array.from({ length: 12 }, (_, key) => ["k" + key, `${i}`])), "k11"),
+    i => inProperty(Array(i % 100 ? 3 : 3000).fill(new Leaf()), 2),
+    () => inProperty([], 1e6),
+    () => inProperty(new Error(), "cause"),
+    i => {
+      const map = new Map<string, Box>();
+      return box => [map.get("key " + i)!, map.set("key " + i, box)][0] as Box;
+    },
+    () => {
+      let captured: Box;
+      return box => [captured, (captured = box)][0];
+    },
+  ];
+  return onThreads(index => {
+    const owners = Array.from({ length: 2000 }, (_, i) => kinds[i % kinds.length](i));
+    owners.forEach((swap, i) => swap(new Box(i)));
+    let damaged = 0;
+    for (let round = 0; round < 24; round++) {
+      let box = new Box(owners.length + round);
+      for (let i = owners.length; i--;) damaged += countDamaged((box = owners[i](box)), i + round);
+      if (round % (2 * numberOfThreads) === 2 * index) (index & 1 ? edenGC : fullGC)();
+    }
+    return damaged;
+  });
+}
+
 // Nothing asks for a collection, so the threads conduct them and visit their own roots.
 function passTreesAround() {
   const mailboxes = Array.from({ length: numberOfThreads }, () => ({ tree: makeTree(8) }));
@@ -343,6 +419,18 @@ function run() {
       return holdCellsInFrames();
     case "trees that are passed around":
       return passTreesAround();
+    case "cells that change owners":
+      return moveCellsBetweenOwners();
+    case "values in a large WeakMap":
+      return fillWeakMap();
+    case "cells behind cached properties":
+      return readThroughDeadStructures();
+    case "garbage":
+      return onThreads(() => {
+        let damaged = 0;
+        for (let i = 0; i < 1000; i++) damaged += sizeOf(makeTree(12)) - 8191;
+        return damaged;
+      });
     case "all fill the cage":
       return fillCageTogether();
     case "fills in a row":

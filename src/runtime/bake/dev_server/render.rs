@@ -283,8 +283,11 @@ impl DevServer {
             paths::basename(&html.html_bundle.bundle.path),
             b".html",
         );
-        // TODO: function for URL safe chars
-        if !strings::is_all_ascii(display_name) || strings::contains_char(display_name, b'"') {
+        // The name is only for people to read, and goes into a URL in an attribute.
+        if !display_name
+            .iter()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_' | b'.'))
+        {
             display_name = b"page";
         }
 

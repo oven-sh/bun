@@ -123,6 +123,7 @@ function maybeAddCssLink(link: HTMLLinkElement) {
         if (linkSheet) linkSheet.disabled = true;
       }
       existing.link = link;
+      existing.active = true;
     } else {
       cssStore.set(id, {
         sheet: null,
@@ -143,7 +144,11 @@ headObserver.observe(document.head, {
 });
 document.querySelectorAll<HTMLLinkElement>("head>link[rel=stylesheet]").forEach(maybeAddCssLink);
 
+/** The stylesheets of this page in order, as of the last update that changed them. */
+let routeCss: string[] = [];
+
 export function editCssArray(array: string[]) {
+  routeCss = array;
   const removedCssKeys = new Set(cssStore.keys());
   for (const css of array) {
     if (IS_BUN_DEVELOPMENT) validateCssId(css);
@@ -152,7 +157,7 @@ export function editCssArray(array: string[]) {
     if (existing) {
       activateCss(existing);
     } else {
-      // This will be populated shortly by a call to `editCssContent`
+      // Populated by `editCssContent`, or by `loadMissingCss` if this update does not bundle it.
       cssStore.set(css, {
         sheet: null,
         link: null,
@@ -168,12 +173,33 @@ export function editCssArray(array: string[]) {
   }
 }
 
+/** Loads the stylesheets which are new on this page, but which the server already had bundled for another page. */
+export function loadMissingCss() {
+  let next: HTMLLinkElement | null = null;
+  for (const id of routeCss.toReversed()) {
+    const css = cssStore.get(id);
+    if (!css) continue;
+    if (css.active && !css.sheet && !css.link?.isConnected) {
+      const link = (css.link = document.createElement("link"));
+      link.rel = "stylesheet";
+      link.href = `/_bun/asset/${id}.css`;
+      // An update can come before the response.
+      link.onload = () => {
+        if (link.sheet && (css.sheet || !css.active)) link.sheet.disabled = true;
+      };
+      document.head.insertBefore(link, next);
+    }
+    if (css.link?.parentNode === document.head) next = css.link;
+  }
+}
+
 export function editCssContent(id: string, newContent: string) {
   let entry = cssStore.get(id);
   if (!entry) return;
   let sheet = entry.sheet;
   if (!entry.sheet) {
     sheet = entry.sheet = new CSSStyleSheet();
+    sheet.disabled = !entry.active;
     sheet.replace(newContent);
     document.adoptedStyleSheets.push(sheet);
 

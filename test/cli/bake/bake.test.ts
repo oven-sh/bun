@@ -1503,6 +1503,37 @@ test.concurrent("bun bake leaves the server-only imports of a .jsx page out of i
   expect(bundle).not.toContain("server-only-secret");
 });
 
+test.concurrent("bun bake reloads an .html page next to a page with a parameter", async () => {
+  using dir = tempDir("bake-command-html-next-to-param", {
+    "app/pages/[slug].tsx": `export default ({ params }) => <h1>{params.slug}</h1>;`,
+    "app/pages/about.html": `<!doctype html><html><head></head><body><h1>About</h1></body></html>`,
+  });
+  linkReact(String(dir));
+
+  await using proc = spawnBake(String(dir), ["bake", "--port=0"]);
+  const url = await getServerUrl(proc);
+
+  const html = await (await fetch(new URL("/about", url))).text();
+  expect(html).toContain("<h1>About</h1>");
+  const route = html.match(/\/_bun\/client\/about-([0-9a-f]{8})/)![1];
+
+  const ws = new WebSocket(new URL("/_bun/hmr", url.replace("http", "ws")));
+  ws.binaryType = "arraybuffer";
+  const { promise, resolve, reject } = Promise.withResolvers<string>();
+  ws.onerror = ws.onclose = () => reject(new Error("the socket closed"));
+  ws.onopen = () => ws.send("n/about");
+  ws.onmessage = ({ data }) => {
+    const bytes = Buffer.from(data);
+    // SetUrlResponse
+    if (bytes[0] === 0x6e) resolve(bytes.toString("hex", 1));
+  };
+  try {
+    expect(await promise).toBe(route);
+  } finally {
+    ws.close();
+  }
+});
+
 test.concurrent("bun bake reports a page that a route of app/server.ts hides", async () => {
   using dir = tempDir("bake-command-hidden-page", {
     "app/pages/index.ts": `export default () => "page-index";`,

@@ -811,6 +811,84 @@ devTest("css import before create project relative", {
   },
 });
 
+devTest("importing a css file that another page already uses", {
+  files: {
+    "a.html": emptyHtmlFile({ scripts: ["a.ts"], body: "a" }),
+    "b.html": emptyHtmlFile({ scripts: ["b.ts"], body: "b" }),
+    "a.ts": `
+      import.meta.hot.accept();
+    `,
+    "b.ts": `
+      import "./shared.css";
+      import.meta.hot.accept();
+    `,
+    "shared.css": `
+      body {
+        color: red;
+      }
+    `,
+  },
+  async test(dev) {
+    await using b = await dev.client("/b");
+    await b.style("body").color.expect.toBe("red");
+    await using a = await dev.client("/a");
+    await a.style("body").notFound();
+
+    await dev.write("a.ts", `import "./shared.css"; import.meta.hot.accept();`);
+    // The page loads the file in a <link>.
+    await a.js`
+      const deadline = Date.now() + 10_000;
+      while (![...document.styleSheets].some(sheet => sheet.cssRules.length > 0) && Date.now() < deadline) {
+        await new Promise(resolve => setTimeout(resolve, 10));
+      }
+    `;
+    await a.style("body").color.expect.toBe("red");
+    await dev.write("shared.css", `body { color: blue; }`);
+    await a.style("body").color.expect.toBe("#00f");
+    await b.style("body").color.expect.toBe("#00f");
+
+    // The other page still uses the file, so this one hears of its updates.
+    await dev.write("a.ts", `import.meta.hot.accept();`);
+    await a.style("body").notFound();
+    await dev.write("shared.css", `body { color: green; }`);
+    await a.style("body").notFound();
+    await b.style("body").color.expect.toBe("green");
+  },
+});
+devTest("a css file that a page no longer imports stays off when it changes", {
+  files: {
+    "a.html": emptyHtmlFile({ scripts: ["a.ts"], body: "a" }),
+    "b.html": emptyHtmlFile({ scripts: ["b.ts"], body: "b" }),
+    "a.ts": `
+      import "./shared.css";
+      import.meta.hot.accept();
+    `,
+    "b.ts": `
+      import "./shared.css";
+      import.meta.hot.accept();
+    `,
+    "shared.css": `
+      body {
+        color: red;
+      }
+    `,
+  },
+  async test(dev) {
+    await using a = await dev.client("/a");
+    await using b = await dev.client("/b");
+    await a.style("body").color.expect.toBe("red");
+
+    await dev.write("a.ts", `import.meta.hot.accept();`);
+    await a.style("body").notFound();
+    await dev.write("shared.css", `body { color: green; }`);
+    await a.style("body").notFound();
+    await b.style("body").color.expect.toBe("green");
+
+    await dev.write("a.ts", `import "./shared.css"; import.meta.hot.accept();`);
+    await a.style("body").color.expect.toBe("green");
+  },
+});
+
 function extractCssUrl(backgroundImage: string): string {
   const url = backgroundImage.match(/url\((['"])(.*?)\1\)/);
   if (!url) {

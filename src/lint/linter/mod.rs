@@ -80,6 +80,7 @@ pub use syntax::{
 
 use crate::ast::File;
 use crate::context::{Diagnostic, Severity};
+use crate::fix::SuggestionKind;
 use crate::js_plugin;
 use crate::options::{Json, Options};
 use crate::oxlint_order::Ran as InOxlint;
@@ -1028,9 +1029,9 @@ impl<S: RuleSet> Linter<S> {
             if changes_something && file.language().eslint_8.is_some() {
                 let (fixes, suggests) = config::eslint8::changes_of(rule.reported_as());
                 message.fix = message.fix.take().filter(|_| fixes);
-                if !suggests {
-                    message.suggestions.clear();
-                }
+                // A dangerous fix is one that ESLint 8 applies with `--fix`.
+                let is_fix = |it: &Suggestion| fixes && it.kind == SuggestionKind::DangerousFix;
+                message.suggestions.retain(|it| suggests || is_fix(it));
             }
         }
         drop(diagnostics);

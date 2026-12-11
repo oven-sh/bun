@@ -417,6 +417,9 @@ impl<'a> std::ops::DerefMut for Report<'a> {
     }
 }
 
+/// A dangerous fix's message. The report's own message is copied in when it's submitted.
+const SAME_MESSAGE: &Message = &Message::new("", "");
+
 impl<'a> Report<'a> {
     /// Sets the value for `{{name}}` in the message.
     #[inline]
@@ -674,13 +677,44 @@ impl<'a> Report<'a> {
     /// which must not overlap and are applied together.
     ///
     /// It's only called if the fix will be applied or shown, or if oxlint derives its help from it.
+    ///
+    /// A fix that drops a comment becomes a [dangerous fix](Report::fix_dangerously), except with an oxlint config.
     pub fn fix<F: IntoFix>(mut self, fix: impl FnOnce(Fixer<'a>) -> F) -> Self {
+        if self.reads_fixes() {
+            let fix = fix(Fixer::new(self.file));
+            let fix = self.merged(fix);
+            self.set_fix_that_keeps_comments(fix);
+        }
+        self
+    }
+
+    /// [`Report::fix`] for a formatter, which reports each change it makes to the file. A comment that one of them drops
+    /// is in another one.
+    pub fn fix_formatting<F: IntoFix>(mut self, fix: impl FnOnce(Fixer<'a>) -> F) -> Self {
         if self.reads_fixes() {
             let fix = fix(Fixer::new(self.file));
             let fix = self.merged(fix);
             self.set_fix(fix);
         }
         self
+    }
+
+    #[inline(never)]
+    fn set_fix_that_keeps_comments(&mut self, fix: Option<Fix>) {
+        // With an oxlint config, a fix that drops a comment is as safe as oxlint says.
+        let is_oxlint = self.file.language().is_oxlint;
+        let drops_comments = |fix: &Fix| {
+            // A rule about comments can change the one it reports.
+            let reported = self.diagnostic.as_ref().map(|it| it.span.start);
+            !Fixer::new(self.file).keeps_comments_except_at(fix, reported)
+        };
+        match fix
+            .as_ref()
+            .is_some_and(|it| !is_oxlint && drops_comments(it))
+        {
+            true => self.push_suggestion(SuggestionKind::DangerousFix, SAME_MESSAGE, &[], fix),
+            false => self.set_fix(fix),
+        }
     }
 
     #[inline(never)]
@@ -797,13 +831,7 @@ impl<'a> Report<'a> {
 
     /// oxlint's `diagnostic_with_dangerous_fix`. It's a suggestion with the same message as the report.
     pub fn fix_dangerously<F: IntoFix>(self, fix: impl FnOnce(Fixer<'a>) -> F) -> Self {
-        // The message is copied in when the report is submitted.
-        self.suggest_as(
-            SuggestionKind::DangerousFix,
-            const { &Message::new("", "") },
-            &[],
-            fix,
-        )
+        self.suggest_as(SuggestionKind::DangerousFix, SAME_MESSAGE, &[], fix)
     }
 
     /// Attaches a fix that's only correct for some code: [`Report::fix`] if `is_safe` returns true, otherwise

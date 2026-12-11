@@ -2402,6 +2402,95 @@ describe.concurrent("--fix preserves behavior and comments", () => {
         'const a = require("a-package")\n;\nconst b = require("./b");\n[a, b].forEach(console.log)\n',
       ],
     },
+    {
+      rule: "@typescript-eslint/array-type",
+      // A fix that would drop a comment needs --fix-dangerously, whatever the rule is.
+      kept: "export type A = Array</* one */ number>;\n",
+
+      dangerous: "export type A = number[];\n",
+      fixed: [
+        "// the type\nexport type A = Array<number>; // beside it\n",
+        "// the type\nexport type A = number[]; // beside it\n",
+      ],
+      extension: "ts",
+    },
+    {
+      rule: "@typescript-eslint/consistent-type-definitions",
+      kept: "export type A = /* one */ {\n  b: number;\n};\n",
+
+      dangerous: "export interface A {\n  b: number;\n}\n",
+      fixed: [
+        "export type A = {\n  /** one */\n  b: number;\n};\n",
+        "export interface A {\n  /** one */\n  b: number;\n}\n",
+      ],
+      extension: "ts",
+    },
+    {
+      rule: "@typescript-eslint/no-inferrable-types",
+      kept: "export function f(a: /* one */ number = 1) {\n  return a;\n}\n",
+
+      dangerous: "export function f(a = 1) {\n  return a;\n}\n",
+      fixed: [
+        "export function f(a: number /* one */ = 1) {\n  return a;\n}\n",
+        "export function f(a /* one */ = 1) {\n  return a;\n}\n",
+      ],
+      extension: "ts",
+    },
+    {
+      rule: "no-else-return",
+      kept: "export function f(a) {\n  if (a) {\n    return 1;\n  } else /* two */ {\n    return 2;\n  }\n}\n",
+
+      dangerous: "export function f(a) {\n  if (a) {\n    return 1;\n  } \n    return 2;\n  \n}\n",
+      fixed: [
+        "export function f(a) {\n  if (a) {\n    return 1;\n  } else {\n    // two\n    return 2;\n  }\n}\n",
+        "export function f(a) {\n  if (a) {\n    return 1;\n  } \n    // two\n    return 2;\n  \n}\n",
+      ],
+    },
+    {
+      rule: "no-unneeded-ternary",
+      kept: "export const f = a =>\n  a === 1\n    ? true // one\n    : false;\n",
+
+      dangerous: "export const f = a =>\n  a === 1;\n",
+      fixed: ["export const f = a => (a === 1 ? true : false); // one\n", "export const f = a => (a === 1); // one\n"],
+    },
+    {
+      rule: "import/consistent-type-specifier-style",
+      kept: 'import { type A, /* two */ type B } from "./a";\nexport const c = (d: A): B => d;\n',
+
+      dangerous: 'import type {A, B} from "./a";\nexport const c = (d: A): B => d;\n',
+      fixed: [
+        '// a and b\nimport { type A, type B } from "./a"; // beside it\nexport const c = (d: A): B => d;\n',
+        '// a and b\nimport type {A, B} from "./a"; // beside it\nexport const c = (d: A): B => d;\n',
+      ],
+      extension: "ts",
+    },
+    {
+      rule: "import/no-namespace",
+      kept: 'import * as /* one */ a from "./a";\nexport const c = a.b(1);\n',
+
+      dangerous: 'import { b } from "./a";\nexport const c = b(1);\n',
+      fixed: [
+        'import * as a from "./a"; // one\nexport const c = a.b(/* one */ 1);\n',
+        'import { b } from "./a"; // one\nexport const c = b(/* one */ 1);\n',
+      ],
+    },
+    {
+      rule: "prefer-object-spread",
+      kept: "export const f = a => Object.assign /* one */({}, a);\n",
+
+      dangerous: "export const f = a => ({ ...a});\n",
+      fixed: [
+        "export const f = a => Object.assign({}, /* one */ a);\n",
+        "export const f = a => ({ /* one */ ...a});\n",
+      ],
+    },
+    {
+      rule: "no-else-return",
+      // Each comment has to be there, even if another one has the same text.
+      kept: "export function f(a) {\n  if (a) {\n    return 1;\n  } else // two\n  {\n    // two or three\n    return 2;\n  }\n}\n",
+      dangerous:
+        "export function f(a) {\n  if (a) {\n    return 1;\n  } \n    // two or three\n    return 2;\n  \n}\n",
+    },
   ];
 
   test.each(cases)("$rule", async ({ rule, kept, dangerous = kept, fixed, extension = "js" }) => {
@@ -2419,6 +2508,28 @@ describe.concurrent("--fix preserves behavior and comments", () => {
     expect(filesWithReports(safe)).toEqual([keptName]);
     expect(all.texts).toEqual({ [keptName]: dangerous, ...after });
     expect(filesWithReports(all)).toEqual(dangerous === kept ? [keptName] : []);
+  });
+
+  // Each change is a report of its own, so the one that deletes an import doesn't have the comment that another one
+  // inserts.
+  test("bun/format moves an import with a comment", async () => {
+    const files = {
+      "bunfig.toml": `[fmt]\nsortImports = true\n\n[lint.rules]\n"bun/format" = "error"\n`,
+      "a.js": 'import { b } from "./b"; // b\nimport { a } from "./a"; // a  \n\nconsole.log(a, b);\n',
+    };
+    const { texts, problems } = await lint(files, ["--fix", "a.js"]);
+    expect(texts["a.js"]).toBe('import { a } from "./a"; // a\nimport { b } from "./b"; // b\n\nconsole.log(a, b);\n');
+    expect(problems).toEqual([]);
+  });
+
+  test("with an .eslintrc.json, --fix-dangerously applies a fix that drops a comment", async () => {
+    const files = {
+      ".eslintrc.json": JSON.stringify({ root: true, rules: { "no-else-return": "error" } }),
+      "a.js": "function f(a) {\n  if (a) return 1;\n  else /* two */ return 2;\n}\nf();\n",
+    };
+    const [safe, all] = await Promise.all([lint(files, ["--fix", "a.js"]), lint(files, ["--fix-dangerously", "a.js"])]);
+    expect(safe.texts["a.js"]).toBe(files["a.js"]);
+    expect(all.texts["a.js"]).toBe("function f(a) {\n  if (a) return 1;\n  return 2;\n}\nf();\n");
   });
 
   describe("@typescript-eslint/prefer-function-type", () => {

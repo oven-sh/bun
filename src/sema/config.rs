@@ -694,6 +694,17 @@ fn open_config(
         return None;
     };
     let at = |(from, to): (u32, u32)| (path.to_vec(), from, to);
+    // The errors of `convertPropertyValueToJson` for `e`, which is converted for `option`.
+    let conversion_errors = |e, option| -> Vec<ConfigError> {
+        let mut not_json = Vec::new();
+        file.conversion_errors(e, option, &mut not_json);
+        let found = not_json.into_iter().map(|(code, args, span)| ConfigError {
+            args,
+            at: Some(at(span)),
+            ..ConfigError::new(code, &[])
+        });
+        found.collect()
+    };
     let reported = errors.len();
     let args_of = |d: &crate::hir::Diagnostic| -> Vec<Vec<u8>> {
         d.args.iter().map(|arg| arg.to_vec()).collect()
@@ -726,6 +737,10 @@ fn open_config(
         let cycle = cycle.chain([&resolved_path[..]]);
         let files: Vec<_> = cycle.map(displayed_path).collect();
         errors.push(ConfigError::unreadable(18000, &[&files.join(&b" -> "[..])]));
+        // `convertToObject`: converts the first statement's expression, whatever it is, without option declarations.
+        if let Some(root) = file.root_expression() {
+            errors.extend(conversion_errors(root, None));
+        }
         return None;
     }
     // `convertConfigFileToObject`
@@ -745,13 +760,7 @@ fn open_config(
         }
     };
     if let Some(root) = file.root {
-        let mut not_json = Vec::new();
-        file.conversion_errors(root, Some(Declaration::Root), &mut not_json);
-        errors.extend(not_json.into_iter().map(|(code, args, span)| ConfigError {
-            args,
-            at: Some(at(span)),
-            ..ConfigError::new(code, &[])
-        }));
+        errors.extend(conversion_errors(root, Some(Declaration::Root)));
     }
     // `onPropertySet` is called for every property, so this returns the nodes of all the values of `name`.
     let values_of = |name: &[u8]| -> Vec<_> {

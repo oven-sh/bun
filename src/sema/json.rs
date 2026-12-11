@@ -568,6 +568,11 @@ impl<'s> TsConfigSourceFile<'s> {
             .filter(|&root| root_expression(&self.hir) == Some(root))
     }
 
+    /// The first statement's expression, which is what `convertToObject` converts.
+    pub(crate) fn root_expression(&self) -> Option<ExprId> {
+        root_expression(&self.hir)
+    }
+
     /// The span of the first statement's expression.
     pub(crate) fn root_expression_span(&self) -> Option<(u32, u32)> {
         root_expression(&self.hir).map(|root| self.span(root))

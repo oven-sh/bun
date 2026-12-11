@@ -47,6 +47,15 @@ function testCases(command: () => string[]) {
 
 describe("bun --useJSThreads", () => testCases(() => [bunExe(), "--useJSThreads", fixture]));
 
+// A compiled program cannot use cc().
+test.concurrent.skipIf(!hasCompiler).each(["1", "8"])("cc() calls as dlopen() does, on %s carriers", async count => {
+  const result = await run([bunExe(), "--useJSThreads", join(import.meta.dir, "native-waits-cc-fixture.js")], {
+    BUN_JSC_jsThreadCarriers: count,
+    BUN_JSC_jsThreadSpareCarriers: String(+count - 1),
+  });
+  expect(result).toEqual({ stdout: "ok\n", stderr: "", exitCode: 0 });
+});
+
 describe("bun compile", () => {
   let dir: ReturnType<typeof tempDir>;
   const executable = () => join(String(dir), isWindows ? "native-waits.exe" : "native-waits");

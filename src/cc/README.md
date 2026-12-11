@@ -112,9 +112,9 @@ Functions that ask for it (`optnone`, `optimize("O0")` and the like), have `__tr
 - The compiler has threads, so the C library takes locks that it would leave alone in a program without any, as in a `fork` in the handler of a signal.
 - The loaders of musl and macOS call `malloc` if they do not find a symbol, so a handler of a signal that has interrupted `malloc` cannot be the first to need a weak symbol that is missing, or one of a second library.
 - Threads that a shared library starts are not counted, and `_Fork` in a handler waits for a `fork` on another thread.
-- The child of a system call that forks, if it is made in assembly, cannot compile if the thread that optimizes has been in the compiler.
+- The child of a system call that forks, if it is made in assembly, cannot compile if the thread that optimizes has been in the compiler. A filter for system calls that is set in assembly has to let those of the compiler pass.
 - On Apple's processors a thread cannot run such code while it writes some, and a signal may find a thread of JavaScriptCore doing that.
-- A program that is compiled while it runs reserves 1.5 GB of address space, and its code is writable.
+- A program that is compiled while it runs reserves 1.5 GB of address space, and its code is writable. So are its constants, but for literals with `%n`, which `printf` refuses otherwise on macOS and with `_FORTIFY_SOURCE`.
 - Shared libraries see neither the symbols of a program nor, with `dl_iterate_phdr`, its memory. A collector of garbage has to be compiled or linked statically.
 - Frames change their size when a function is optimized, which a program can tell in other ways than the one that is looked for.
 - The way into the compiler takes up to 4 KB of the stack of the program.

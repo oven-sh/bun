@@ -23,6 +23,10 @@ struct Entry {
     base: AtomicUsize,
     #[cfg(unix)]
     needs_compiler: AtomicBool,
+    #[cfg(unix)]
+    writes_to_constants: AtomicBool,
+    #[cfg(unix)]
+    sealed: [AtomicUsize; 2],
     /// Of the code first, then of variables.
     #[cfg(target_os = "linux")]
     in_use: [[AtomicUsize; 2]; MOST_PARTS],
@@ -42,6 +46,10 @@ impl Entry {
             base: AtomicUsize::new(0),
             #[cfg(unix)]
             needs_compiler: AtomicBool::new(false),
+            #[cfg(unix)]
+            writes_to_constants: AtomicBool::new(false),
+            #[cfg(unix)]
+            sealed: [const { AtomicUsize::new(0) }; 2],
             #[cfg(target_os = "linux")]
             in_use: [const { [const { AtomicUsize::new(0) }; 2] }; MOST_PARTS],
             next: OnceLock::new(),
@@ -65,8 +73,25 @@ impl Known {
         it.base.store(_base, SeqCst);
         #[cfg(unix)]
         (it.needs_compiler).store(code.end - _base == bun_cc::BYTES_OF_PROGRAM, SeqCst);
+        #[cfg(unix)]
+        it.writes_to_constants.store(false, SeqCst);
         it.end.store(code.end, SeqCst);
         Known(it)
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn writes_to_constants(&self) -> bool {
+        self.0.writes_to_constants.load(SeqCst)
+    }
+
+    /// Behind those so far.
+    #[cfg(unix)]
+    pub(crate) fn note_seal(&self, addresses: Range<usize>) {
+        let [start, end] = &self.0.sealed;
+        if end.load(SeqCst) == 0 {
+            start.store(addresses.start, SeqCst);
+        }
+        end.store(addresses.end, SeqCst);
     }
 
     /// For memory of which the loader knows nothing. A part only grows.
@@ -93,9 +118,29 @@ pub(crate) fn parts_in_use() -> impl Iterator<Item = [Range<usize>; MOST_PARTS]>
     })
 }
 
+/// All those of the programs that have some there. False if the system refuses. Takes no lock.
+#[cfg(unix)]
+pub(crate) fn let_constants_be_written(addresses: &Range<usize>) -> bool {
+    entries().all(|it| {
+        let base = it.base.load(SeqCst);
+        if base + bun_cc::UNCHANGING.end <= addresses.start
+            || addresses.end <= base
+            || it.writes_to_constants.swap(true, SeqCst)
+        {
+            return true;
+        }
+        let (end, start) = (it.sealed[1].load(SeqCst), it.sealed[0].load(SeqCst));
+        let protection = libc::PROT_READ | libc::PROT_WRITE;
+        // SAFETY: as it has been ahead of the seal.
+        end == 0 || unsafe { libc::mprotect(start as _, end - start, protection) == 0 }
+    })
+}
+
 impl Drop for Known {
     fn drop(&mut self) {
         self.0.end.store(0, SeqCst);
+        #[cfg(unix)]
+        self.0.sealed[1].store(0, SeqCst);
         #[cfg(target_os = "linux")]
         {
             (self.0.in_use.iter()).for_each(|[_, end]| end.store(0, SeqCst));

@@ -800,7 +800,8 @@ impl Tu {
         let (d, l) = (self.nd(address), &self.g.link);
         let object = &l.syms[if d.op == GADDR { d.a } else { return None }];
         if d.a == 0 {
-            return Some([self.literal_at(address, 1)?, l.top[crate::link::LITERALS]]);
+            let at = self.literal_at(address, 1)?;
+            return Some([at, l.end_of_literals_at(at)]);
         }
         let start = (object.addr.wrapping_sub(l.base)) as u32;
         let is_known = object.is_known(self.in_static != 0)

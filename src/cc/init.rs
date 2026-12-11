@@ -208,8 +208,7 @@ impl Tu {
     /// The place that an address of a literal stands for, unless arithmetic has led it astray.
     pub(crate) fn literal_at(&self, address: u32, size: u32) -> Option<u32> {
         let at = u32::try_from(self.nd(address).imm()).ok()?;
-        let literals = AREAS[LITERALS]..=self.g.link.top[LITERALS].checked_sub(size)?;
-        literals.contains(&at).then_some(at)
+        self.g.link.holds_literals(at, size).then_some(at)
     }
     extern "C" fn is_char_array(&self, ty: Ty, e: Ex) -> bool {
         e.fl & X_STRING != 0

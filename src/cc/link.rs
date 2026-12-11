@@ -158,6 +158,8 @@ pub(crate) const LITERALS: usize = 0;
 pub(crate) const CONSTANTS: usize = 1;
 /// Constants with addresses in them.
 pub(crate) const FIXED: usize = 2;
+/// In their place while a program runs: literals with `%n`, which `printf` may refuse where they can be written to.
+const SEALED: usize = FIXED;
 pub(crate) const DATA: usize = 3;
 /// What is defined within the initializer of an object whose size is yet to be found out.
 pub(crate) const NESTED: usize = 4;
@@ -230,6 +232,25 @@ impl Piece {
         let n = room.len().min(bytes.len());
         room[..n].copy_from_slice(&bytes[..n]);
     }
+}
+
+fn may_store_count(mut text: &[u8]) -> bool {
+    while let Some(at) = bun_highway::index_of_char(text, b'%') {
+        text = &text[at + 1..];
+        let step = if text.starts_with(&[0; 3]) { 4 } else { 1 };
+        let says_how = |c: u8| matches!(c, b'#' | b'$' | b'\'' | b'*'..=b'.' | b'0'..=b'9' | b'I');
+        let says_size = |c: u8| {
+            matches!(
+                c | 32,
+                b'f' | b'h' | b'j' | b'l' | b'q' | b't' | b'w' | b'z'
+            )
+        };
+        let mut letters = text.iter().skip(step - 1).step_by(step);
+        if letters.find(|&&c| !says_how(c) && !says_size(c)) == Some(&b'n') {
+            return true;
+        }
+    }
+    false
 }
 
 struct NoHost;
@@ -560,11 +581,16 @@ impl Link {
         let Some(memory) = &mut self.memory else {
             return;
         };
+        let to_seal = self.pieces[SEALED].at..self.top[SEALED];
         for (piece, top) in self.pieces.iter_mut().zip(self.top) {
             if !piece.flush(top, &mut **memory) {
                 return self.fail(NO_MEMORY.into());
             }
             piece.bytes.shrink_to(BYTES_OF_CODE_HELD_BACK);
+        }
+        if !to_seal.is_empty() {
+            self.top[SEALED] = memory.seal(to_seal);
+            self.pieces[SEALED].at = self.top[SEALED];
         }
         for (piece, end) in self.large.drain(..) {
             let size = piece.bytes.len().min((end - piece.at) as usize);
@@ -920,7 +946,10 @@ impl Link {
         at
     }
     pub(crate) fn holds_literals(&self, at: u32, size: u32) -> bool {
-        at >= AREAS[LITERALS] && at.saturating_add(size) <= self.top[LITERALS]
+        at >= AREAS[LITERALS] && at.saturating_add(size) <= self.end_of_literals_at(at)
+    }
+    pub(crate) fn end_of_literals_at(&self, at: u32) -> u32 {
+        self.top[[LITERALS, SEALED][(at >= AREAS[SEALED] && self.runs_here()) as usize]]
     }
     /// Stays where it is, however often a body is read.
     pub(crate) fn string(&mut self, bytes: &[u8], align: u64) -> u32 {
@@ -949,9 +978,15 @@ impl Link {
             }
             i = (i + 1) & mask;
         }
-        let at = self.literal(bytes, align);
-        self.table_of_strings[i] = self.strings.add([h, at, bytes.len() as u32]);
-        self.new_string = Some(i);
+        let size = bytes.len() as u64;
+        let is_sealed = self.runs_here()
+            && may_store_count(bytes)
+            && self.top[SEALED] as u64 + size + align <= self.end_of(SEALED)
+            && (self.memory.as_ref()).is_some_and(|it| it.can_be_sealed());
+        let at = self.bump([LITERALS, SEALED][is_sealed as usize], size, align);
+        self.write(at, bytes);
+        self.table_of_strings[i] = self.strings.add([h, at, size as u32]);
+        self.new_string = (!is_sealed).then_some(i);
         at
     }
     fn holds(&mut self, at: u32, bytes: &[u8]) -> bool {

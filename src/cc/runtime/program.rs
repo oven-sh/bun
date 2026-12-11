@@ -53,7 +53,7 @@ impl<S: core::ops::Deref<Target: System> + Send + Sync> Host for HostOf<S> {
 }
 
 struct Occupied {
-    #[cfg_attr(not(target_os = "linux"), expect(dead_code))]
+    #[cfg_attr(windows, expect(dead_code))]
     known: Known,
     region: Guarded<Region>,
 }
@@ -89,6 +89,22 @@ impl Memory for Shared {
     }
     fn write(&mut self, at: u32, bytes: &[u8]) {
         self.0.region.lock().write(at, bytes);
+    }
+    #[cfg(unix)]
+    fn can_be_sealed(&self) -> bool {
+        !self.0.known.writes_to_constants()
+    }
+    #[cfg(unix)]
+    fn seal(&mut self, part: Range<u32>) -> u32 {
+        let end = part.end.next_multiple_of(crate::os::bytes_of_page());
+        let (region, pages) = (self.0.region.lock(), part.start as usize..end as usize);
+        let base = region.base() as usize;
+        region.protect(pages.clone(), libc::PROT_READ);
+        (self.0.known).note_seal(base + pages.start..base + pages.end);
+        if self.0.known.writes_to_constants() {
+            region.protect(pages, libc::PROT_READ | libc::PROT_WRITE);
+        }
+        end
     }
     fn store(&mut self, at: u32, word: u64) {
         self.0.region.lock().store(at, word);
@@ -312,6 +328,10 @@ pub(crate) mod ahead {
 
     /// False if the memory is to stay as it is.
     pub(crate) fn of_protection(addresses: &Range<usize>, protection: c_int) -> bool {
+        let writes = protection & libc::PROT_WRITE != 0;
+        if writes && !crate::known::let_constants_be_written(addresses) {
+            return true;
+        }
         let Some(base) = crate::known::growing_program_in(addresses) else {
             return true;
         };

@@ -100,7 +100,7 @@ impl Region {
         self.ptr.wrapping_add(at)
     }
 
-    fn protect(&self, part: Range<usize>, protection: c_int) -> bool {
+    pub(crate) fn protect(&self, part: Range<usize>, protection: c_int) -> bool {
         let start = self.part(part.start, part.len());
         // SAFETY: the range lies in this region, into which there are no references.
         unsafe { libc::mprotect(start.cast(), part.len(), protection) == 0 }

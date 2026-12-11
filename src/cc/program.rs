@@ -98,6 +98,13 @@ pub trait Memory: Send + Sync {
     fn let_gaps_be_read(&mut self, _part: core::ops::Range<u32>) {}
     fn read(&self, at: u32, into: &mut [u8]);
     fn write(&mut self, at: u32, bytes: &[u8]);
+    fn can_be_sealed(&self) -> bool {
+        false
+    }
+    /// It begins a page, and can only be read from now on. Returns where the next page begins.
+    fn seal(&mut self, part: core::ops::Range<u32>) -> u32 {
+        part.end
+    }
     /// All at once, and after all that has been written.
     fn store(&mut self, at: u32, word: u64);
     /// The words of `RUNTIME_FUNCTION`s, for code that lies behind all so far. False if there is not enough memory.

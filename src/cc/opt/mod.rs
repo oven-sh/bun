@@ -245,7 +245,7 @@ impl<'a> World<'a> {
                 let at = u32::try_from(d.imm().wrapping_add(offset))
                     .ok()
                     .filter(|&it| l.holds_literals(it, 0))?;
-                Some((at, l.top[LITERALS] - at))
+                Some((at, l.end_of_literals_at(at) - at))
             }
             g if self.is_unchanging(g) && l.syms[g].fl & G_HOLDS_ADDRESSES == 0 => {
                 let offset = u32::try_from(offset).ok()?;

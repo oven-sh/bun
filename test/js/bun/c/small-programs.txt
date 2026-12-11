@@ -7148,3 +7148,30 @@ int main(void) {
   for (int i = 0; i < 2; i++) (next = all[i])(300, 0), printf("%d", (uintptr_t)all - last < 3000);
   puts("");
 }
+//// posix: `%n` in a literal
+//// abcd%e 11121 4 5 x%n f%n %
+#define _FORTIFY_SOURCE 2
+#include <stdio.h>
+#include <wchar.h>
+static const char *const table[] = { "b%1$n", "c%hhn" };
+static int wide(void) { int m, n; wchar_t room[9]; swprintf(room, 9, L"wide%n", &n); swprintf(room, 9, L"春%n" + 1, &m); return m + n; }
+static int length = __builtin_strlen("abc%n");
+static const char *kept = "e%n"; static char made[] = "f%n", element = "g%n"[1];
+int main(void) {
+  char copy[] = _Generic(0, int: "e%n", default: "other"); int a, b, d, e; signed char c; copy[0] = 'x';
+  printf("a%n", &a); printf(table[0], &b); printf(table[1], &c); printf("d%%%-n", &d); printf(kept, &e);
+  printf(" %d%d%d%d%d %d %d %s %s %c\n", a, b, c, d, e, wide(), length, copy, made, element);
+}
+//// posix: literals that the program has asked to write to
+//// 0 b 10000
+#include <stdint.h>
+#include <stdio.h>
+#include <sys/mman.h>
+#include <unistd.h>
+static char later(void) { volatile char *volatile it = "c%n"; return *it = 'd'; }
+int main(void) {
+  uintptr_t page = sysconf(_SC_PAGESIZE); volatile char *volatile plain = "plain", *volatile format = "a%n";
+  int result = mprotect((void *)((uintptr_t)plain & -page), page, PROT_READ | PROT_WRITE), sum = 0;
+  for (int i = 0; i < 100; i++) sum += later();
+  printf("%d %c %d\n", result, ++*format, sum);
+}

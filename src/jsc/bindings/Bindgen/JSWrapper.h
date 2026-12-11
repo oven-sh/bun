@@ -53,7 +53,8 @@ inline T* boundThisAs(JSC::JSValue value)
 }
 
 // For a `forBind` member whose receiver is not the bound function. The member runs again on the function bound to an instance
-// of the class that the receiver is a Proxy of, or inherits from. Without one it throws the member's own error. No script runs to find it.
+// of the class that the receiver is a Proxy of, or inherits from. No script runs to find it. Without one, a getter throws a TypeError
+// and a function throws ERR_INVALID_THIS, whose message names the receiver's constructor: reading that can run script.
 JSC::EncodedJSValue getOnBoundFunctionBehind(JSC::JSGlobalObject*, JSC::EncodedJSValue receiver, JSC::PropertyName, const JSC::ClassInfo*, JSC::GetValueFunc getter);
 JSC::EncodedJSValue callOnBoundFunctionBehind(JSC::JSGlobalObject*, JSC::CallFrame*, const JSC::ClassInfo*, JSC::NativeFunction host);
 

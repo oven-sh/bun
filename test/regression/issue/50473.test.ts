@@ -85,10 +85,6 @@ describe("a receiver with no test function behind it", () => {
     expect(() => each([1])).toThrow(callError);
   });
 
-  test("test.bind()", () => {
-    expect(() => (test.bind({}) as any).skip).toThrow(getterError);
-  });
-
   test("a revoked Proxy", () => {
     const { proxy, revoke } = Proxy.revocable(test, {});
     revoke();
@@ -103,7 +99,8 @@ describe("a receiver with no test function behind it", () => {
     Object.setPrototypeOf(cycle, new Proxy(last, {}));
     expect(() => members.skip.get!.call(cycle)).toThrow(getterError);
     // ERR_INVALID_THIS names the constructor of the receiver, and reading that one overflows the stack.
-    expect(() => members.each.value.call(cycle, [1])).toThrow();
+    expect(() => members.each.value.call(cycle, [1])).toThrow(RangeError);
+    expect(() => members.skip.get!.call(Object.create(cycle))).toThrow(getterError);
   });
 
   test("a Proxy of another function", () => {

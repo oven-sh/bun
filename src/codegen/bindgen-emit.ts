@@ -1280,7 +1280,7 @@ ${type.internalFields.map(field => `    Bun::Bindgen::analyzeInternalField(thisO
 `;
 }
 
-/** `value` cast to the class (for `forBind`, its bound `this`), or null. A `forBind` member that gets null goes on to `getOnBoundFunctionBehind` or `callOnBoundFunctionBehind`. */
+/** `value` cast to the class (for `forBind`, its bound `this`), or null. */
 const cppCastThisValue = (type: ClassType, value: string) =>
   `${type.forBind ? "Bun::Bindgen::boundThisAs" : "dynamicDowncast"}<${type.cpp}>(${value})`;
 

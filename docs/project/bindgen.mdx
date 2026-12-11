@@ -1132,7 +1132,8 @@ that function as `this`, and `&self` is its `boundThis`. The prototype inherits 
 
 `this` can also be a `Proxy` of that function, or an object that inherits from it.
 The member then runs on the first such function behind `this`, through the targets of proxies and through prototypes.
-No trap runs to find it, and a revoked proxy has nothing behind it. `passThis` passes that function.
+No trap runs to find it, and a revoked proxy has nothing behind it. `passThis` passes the instance, as it does for
+the function itself. A member with `invalidThis: "accept"` gets `this` as it is.
 
 ### `protoCaller`
 

@@ -128,6 +128,10 @@ struct Walk<'a> {
     block: Option<&'a mut HeaderFields>,
 }
 
+pub(super) fn takes_one_value(lowercase_name: &[u8]) -> bool {
+    SINGLE_VALUE_HEADERS.get(lowercase_name).is_some()
+}
+
 impl Walk<'_> {
     fn field(&mut self, pass: Pass, name: &[u8], js_value: JSValue) -> JsResult<()> {
         let global = self.global;

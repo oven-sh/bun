@@ -1592,6 +1592,37 @@ describe("request facts", () => {
     expect([seenTs, seenBaggage]).toEqual(["a=1, b=2", "x=1,y=2"]);
   });
 
+  test("HTTP/2: repeated tracestate / baggage fields are one list, and two traceparents are none", async () => {
+    using server = Bun.serve({
+      port: 0,
+      http2: true,
+      fetch(req) {
+        const { traceId, traceState } = Bun.otel.activeSpan()!.spanContext();
+        const baggage = apiPropagation.getActiveBaggage()?.getAllEntries();
+        return Response.json({
+          fields: req.headers.get("traceparent")!.split(",").length,
+          continued: traceId === "1".repeat(32),
+          traceState: traceState?.serialize(),
+          baggage: baggage?.map(([key, { value }]) => `${key}=${value}`),
+        });
+      },
+    });
+    const session = http2.connect(`http://127.0.0.1:${server.port}`);
+    try {
+      const parent = `00-${"1".repeat(32)}-${"2".repeat(16)}-01`;
+      const lists = { tracestate: ["a=1", "b=2"], baggage: ["x=1", "y=2"] };
+      const ask = async (traceparent: string[]) =>
+        JSON.parse(Buffer.concat(await session.request({ ":path": "/", traceparent, ...lists }).toArray()).toString());
+      expect([await ask([parent]), await ask([parent, parent])]).toEqual([
+        { fields: 1, continued: true, traceState: "a=1, b=2", baggage: ["x=1", "y=2"] },
+        { fields: 2, continued: false, baggage: ["x=1", "y=2"] },
+      ]);
+      await collect(2);
+    } finally {
+      session.destroy();
+    }
+  });
+
   test("a repeated request header captured via OTEL_INSTRUMENTATION_HTTP_CAPTURE_HEADERS_SERVER_REQUEST is joined", async () => {
     await using proc = Bun.spawn({
       cmd: [

@@ -224,22 +224,19 @@ extern "C" void Bun__Telemetry__exit(JSGlobalObject* lexicalGlobalObject, Encode
     setCurrentFrame(globalObject, frames.withBinding(head, frames.binding(prior)));
 }
 
-JSValue callbackUnderActiveSpan(Zig::GlobalObject* globalObject, JSValue callback)
+// An AsyncContextFrame runs its callback in the async context it captured. The answer runs it there too, under the span that is active now.
+extern "C" EncodedJSValue Bun__Telemetry__callbackUnderActiveSpan(JSGlobalObject* lexicalGlobalObject, EncodedJSValue callback)
 {
-    BUN_REMOVABLE_DEFINITION(Telemetry, callbackUnderActiveSpan);
-    auto* wrapper = dynamicDowncast<AsyncContextFrame>(callback);
+    BUN_REMOVABLE_DEFINITION(Telemetry, Bun__Telemetry__callbackUnderActiveSpan);
+    auto* wrapper = dynamicDowncast<AsyncContextFrame>(JSValue::decode(callback));
     if (!wrapper)
         return callback;
+    auto* globalObject = defaultGlobalObject(lexicalGlobalObject);
     Frames frames(globalObject);
     JSValue active = frames.binding(currentFrame(globalObject));
     if (!active)
         return callback;
-    return AsyncContextFrame::create(globalObject, wrapper->callback.get(), frames.withBinding(wrapper->context.get(), active));
-}
-
-extern "C" EncodedJSValue Bun__Telemetry__callbackUnderActiveSpan(JSGlobalObject* globalObject, EncodedJSValue callback)
-{
-    return JSValue::encode(callbackUnderActiveSpan(defaultGlobalObject(globalObject), JSValue::decode(callback)));
+    return JSValue::encode(AsyncContextFrame::create(globalObject, wrapper->callback.get(), frames.withBinding(wrapper->context.get(), active)));
 }
 
 // ─── Values ──────────────────────────────────────────────────────────────────────────

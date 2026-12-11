@@ -15,6 +15,7 @@ bun_boringssl_sys.workspace = true
 bun_core.workspace = true
 bun_event_loop.workspace = true
 bun_http.workspace = true
+bun_http_jsc.workspace = true
 bun_http_types.workspace = true
 bun_io.workspace = true
 bun_jsc.workspace = true

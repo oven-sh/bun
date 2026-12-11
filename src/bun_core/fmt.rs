@@ -2890,10 +2890,11 @@ pub const fn hex_digit_value_u32(c: u32) -> Option<u8> {
 /// `Result`, `.unwrap()` when pre-validated, `?` in `Option` context.
 #[inline]
 pub const fn hex_pair_value(hi: u8, lo: u8) -> Option<u8> {
-    match (hex_digit_value(hi), hex_digit_value(lo)) {
-        (Some(h), Some(l)) => Some((h << 4) | l),
-        _ => None,
+    let (h, l) = (HEX_DECODE_TABLE[hi as usize], HEX_DECODE_TABLE[lo as usize]);
+    if (h | l) == HEX_INVALID {
+        return None;
     }
+    Some((h << 4) | l)
 }
 
 /// Parse exactly 4 ASCII hex digits from `input[..4]` into a `u16`.

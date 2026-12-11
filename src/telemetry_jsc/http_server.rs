@@ -266,6 +266,3 @@ impl Drop for AnsweredRequest {
         }
     }
 }
-
-#[unsafe(no_mangle)]
-static Bun__Telemetry__httpServerBit: u32 = Instrument::HttpServer.bit();

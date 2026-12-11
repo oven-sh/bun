@@ -210,17 +210,23 @@ void uws_h3_req_get_header(uws_h3_req_t* req, const us_iovec_t* lower, us_iovec_
     ffi_sv(((Http3Request*)req)->getHeader(sv(lower)), dest);
 }
 
-/* Every value of `lower` (repeatable headers), in order. */
-void uws_h3_req_for_each_header_value(uws_h3_req_t* req, const us_iovec_t* lower, void (*handler)(const char*, size_t, void*), void* user_data)
+#pragma clang attribute pop
+
+struct uws_h3_header_list_t {
+    const us_quic_header_t* ptr;
+    size_t len;
+};
+
+uws_h3_header_list_t uws_h3_req_get_headers(uws_h3_req_t* req)
 {
-    auto name = sv(lower);
-    ((Http3Request*)req)->forEachHeader([&](std::string_view k, std::string_view v) {
-        if (k.size() == name.size() && std::equal(k.begin(), k.end(), name.begin(), [](char a, char b) { return (a | 0x20) == (b | 0x20); }))
-            handler(v.data(), v.size(), user_data);
-    });
+    auto headers = ((Http3Request*)req)->getHeaders();
+    return { headers.data(), headers.size() };
 }
 
-#pragma clang attribute pop
+void uws_h3_req_get_parameter(uws_h3_req_t* req, unsigned short index, us_iovec_t* dest)
+{
+    ffi_sv(((Http3Request*)req)->getParameter(index), dest);
+}
 
 /* Not always_inline, so that the switch in uws_add_route is not duplicated in every caller. */
 void uws_h3_app_route(uws_h3_app_t* app, uws_route_kind_t kind, const us_iovec_t* pattern, uws_h3_method_handler handler, void* user_data)

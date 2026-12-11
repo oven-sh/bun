@@ -147,6 +147,12 @@ export default b.declarations(
     ),
   ),
   extendAll(["InternalForTesting", "Archive"], ...nativeBindings("Bindgen", "pack_command.bind.ts", "readTarball")),
+  extendAll(
+    ["InternalForTesting"],
+    ...nativeBindings("Bindgen", "node_url_binding.bind.ts", "icuToASCII", "icuToUnicode"),
+  ),
+  extendAll(["InternalForTesting"], ...nativeBindings("Bindgen", "Cookie.bind.ts", "decodeURIComponentSIMD")),
+  extendAll(["InternalForTesting"], ...nativeBindings("Bindgen", "FetchHeaders.bind.ts", "lowercaseHeaderNameSIMD")),
   extendAll(["InternalForTesting", "Udp"], ...nativeBindings("Bindgen", "udp_socket.bind.ts", "dgramListenFd")),
   extendAll(["InternalForTesting", "FsStats"], ...nativeBindings("Bindgen", "Stat.bind.ts", "createStatsForIno")),
   extendAll(["InternalForTesting", "Test"], ...nativeBindings("Bindgen", "FakeTimers.bind.ts", "fakeLibraryTimers")),
@@ -543,7 +549,7 @@ export default b.declarations(
     ],
     "Bun.serve",
   ),
-  extendAll(["Serve"], "%HTTPServer%", "%ServerWebSocket%"),
+  extendAll(["Serve"], "%HTTPServer%", "%ServerRouteList%", "%ServerWebSocket%"),
 
   b.fn("Bun.file", [
     {

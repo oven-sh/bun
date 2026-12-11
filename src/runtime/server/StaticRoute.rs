@@ -211,7 +211,7 @@ impl StaticRoute {
             if was_string {
                 let text_mime = bun_http_types::MimeType::TEXT;
                 response.ensure_headers(global_this)?;
-                let mut headers = response.swap_init_headers().unwrap();
+                let headers = response.swap_init_headers().unwrap();
                 let result = headers.put_default(
                     HTTPHeaderName::ContentType,
                     &bun_core::StringView::ascii(text_mime.value.as_ref()),

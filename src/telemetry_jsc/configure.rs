@@ -4,7 +4,8 @@ use core::cell::Cell;
 use core::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
-use bun_core::{String as BunString, StringPointer};
+use bun_core::String as BunString;
+use bun_http_jsc::headers_jsc::from_fetch_headers;
 use bun_jsc::bindgen::{JsLocal, JsScope};
 use bun_jsc::virtual_machine::VirtualMachine;
 use bun_jsc::{HeadersRef, JSArrayIterator, JSGlobalObject, JSObject, JSValue, JsResult};
@@ -374,18 +375,10 @@ fn read_exporters(
 /// In the forms that `fetch()` takes.
 #[optimize(size)]
 fn read_headers(global: &JSGlobalObject, init: JSValue) -> JsResult<Vec<(String, String)>> {
-    let Some(headers) = HeadersRef::create_from_js(global, init)? else {
-        return Ok(Vec::new());
-    };
-    let (count, len) = headers.count().unwrap_or_default();
-    let mut names = vec![StringPointer::default(); count as usize];
-    let mut values = names.clone();
-    let mut text = vec![0u8; len as usize];
-    headers.copy_to(&mut names, &mut values, &mut text);
-    let text = |p: StringPointer| lossy(&text[p.offset as usize..][..p.length as usize]);
-    let pairs = names.into_iter().zip(values);
-    Ok(pairs
-        .map(|(name, value)| (text(name), text(value)))
+    let headers = HeadersRef::create_from_js(global, init)?;
+    let headers = from_fetch_headers(global, headers.as_deref(), None)?;
+    Ok((headers.iter())
+        .map(|header| (lossy(header.name()), lossy(header.value())))
         .collect())
 }
 

@@ -14,7 +14,7 @@ use bun_uws::{self as uws, WebSocketUpgradeContext};
 use crate::server::jsc::{self, JSGlobalObject, JSValue, JsResult};
 use crate::server::{NewServer, PendingRequest, RangeRequest};
 use crate::webcore::{
-    self as WebCore, AnyBlob, CookieMap, CookieMapRef, FetchHeaders, Request, Response,
+    self as WebCore, AnyBlob, CookieMapRef, FetchHeaders, Request, Response,
     blob::SizeType as BlobSizeType, body, readable_stream, request, response,
 };
 
@@ -104,8 +104,7 @@ pub(crate) struct RequestContext<const SSL_ENABLED: bool, const MUX: bool> {
     pub(crate) request_weakref: JsCell<request::WeakRef>,
     pub(crate) signal: JsCell<Option<jsc::PendingAbortSignal>>,
     pub method: Method,
-    /// Owned `+1` ref on a C++ `CookieMap` (taken in `set_cookies`, released
-    /// when the field is dropped/replaced — `CookieMapRef` handles the unref).
+    /// `request.cookies`, once the handler has read it.
     pub(crate) cookies: JsCell<Option<CookieMapRef>>,
 
     pub(crate) flags: Flags,
@@ -523,10 +522,8 @@ impl<const SSL_ENABLED: bool, const MUX: bool> RequestContext<SSL_ENABLED, MUX> 
         resp.on_aborted(Self::on_close, self.as_ctx_ptr());
     }
 
-    pub(crate) fn set_cookies(&self, cookie_map: Option<&CookieMap>) {
-        // `new_ref` takes a ref for storage. Replacing drops (and so unrefs)
-        // the old one.
-        drop(self.cookies.replace(cookie_map.map(CookieMapRef::new_ref)));
+    pub(crate) fn set_cookies(&self, cookie_map: CookieMapRef) {
+        drop(self.cookies.replace(Some(cookie_map)));
     }
 
     pub(crate) fn on_resolve(
@@ -1505,7 +1502,6 @@ impl<const SSL_ENABLED: bool, const MUX: bool> RequestContext<SSL_ENABLED, MUX> 
         // The stream ref itself is errored and released by `end_request_streaming()` below.
         self.detach_request_body_producer();
 
-        // Releases the ref taken in `set_cookies` (via `CookieMapRef::drop`).
         drop(self.cookies.replace(None));
 
         if let Some(request) = self.request() {
@@ -1648,12 +1644,10 @@ impl<const SSL_ENABLED: bool, const MUX: bool> RequestContext<SSL_ENABLED, MUX> 
         let Some(headers) = self.response().and_then(|r| r.get_init_headers()) else {
             return false;
         };
-        let etag = headers
-            .fast_get(jsc::HTTPHeaderName::ETag)
-            .map(|v| v.to_utf8().into_owned());
+        let etag = headers.fast_get(jsc::HTTPHeaderName::ETag);
         let last_modified_ms = headers
             .fast_get(jsc::HTTPHeaderName::LastModified)
-            .and_then(|v| crate::jsc_hooks::parse_http_date(v.to_utf8().slice()));
+            .and_then(|v| crate::jsc_hooks::parse_http_date(v.slice()));
         RangeRequest::if_range_matches(if_range, etag.as_deref(), last_modified_ms)
     }
 
@@ -1683,11 +1677,11 @@ impl<const SSL_ENABLED: bool, const MUX: bool> RequestContext<SSL_ENABLED, MUX> 
     fn render_range_not_satisfiable(&self, total: BlobSizeType) {
         let resp = self.resp.get().expect("infallible: resp bound");
         self.do_write_status(416);
-        if let Some(mut headers) = self
+        if let Some(headers) = self
             .response()
             .and_then(|response| response.swap_init_headers())
         {
-            self.do_write_headers(&mut headers);
+            self.do_write_headers(&headers);
         }
         let mut buffer = [0u8; RangeRequest::CONTENT_RANGE_BUF];
         resp.write_header(
@@ -2325,7 +2319,7 @@ impl<const SSL_ENABLED: bool, const MUX: bool> RequestContext<SSL_ENABLED, MUX> 
                 // first respect the headers
                 if !MUX
                     && headers
-                        .fast_get(jsc::HTTPHeaderName::TransferEncoding)
+                        .fast_get_string(jsc::HTTPHeaderName::TransferEncoding)
                         .is_some()
                 {
                     this.render_metadata();
@@ -2334,13 +2328,8 @@ impl<const SSL_ENABLED: bool, const MUX: bool> RequestContext<SSL_ENABLED, MUX> 
                     return;
                 }
                 if let Some(content_length) = headers.fast_get(jsc::HTTPHeaderName::ContentLength) {
-                    // Parse before renderMetadata(), which derefs the FetchHeaders and frees the borrowed StringImpl.
-                    let content_length_str = content_length.to_utf8();
-                    let len = HTTP::parse_content_length_strict(content_length_str.slice());
-                    drop(content_length_str);
-
                     // A value that is not a length is not forwarded.
-                    if let Some(len) = len {
+                    if let Some(len) = HTTP::parse_content_length_strict(content_length.slice()) {
                         this.render_metadata();
                         resp.write_header_int(b"content-length", len);
                         this.end_without_body(this.should_close_connection());
@@ -3210,8 +3199,7 @@ impl<const SSL_ENABLED: bool, const MUX: bool> RequestContext<SSL_ENABLED, MUX> 
                 .then(|| {
                     let s = response
                         .get_init_headers()?
-                        .fast_get(jsc::HTTPHeaderName::ContentLength)?
-                        .to_utf8();
+                        .fast_get(jsc::HTTPHeaderName::ContentLength)?;
                     HTTP::parse_content_length_strict(s.slice())
                 })
                 .flatten();
@@ -3509,7 +3497,7 @@ impl<const SSL_ENABLED: bool, const MUX: bool> RequestContext<SSL_ENABLED, MUX> 
             get_content_type(response.get_init_headers(), blob);
         let mut has_content_disposition = false;
         let mut has_content_range = false;
-        if let Some(mut headers_) = response.swap_init_headers() {
+        if let Some(headers_) = response.swap_init_headers() {
             has_content_disposition = headers_.fast_has(jsc::HTTPHeaderName::ContentDisposition);
             has_content_range = headers_.fast_has(jsc::HTTPHeaderName::ContentRange);
             // For .slice()-driven ranges, only promote to 206 if the user
@@ -3521,7 +3509,7 @@ impl<const SSL_ENABLED: bool, const MUX: bool> RequestContext<SSL_ENABLED, MUX> 
             }
 
             self.do_write_status(status);
-            self.do_write_headers(&mut headers_);
+            self.do_write_headers(&headers_);
         } else if needs_content_range {
             status = 206;
             self.do_write_status(status);
@@ -3540,7 +3528,6 @@ impl<const SSL_ENABLED: bool, const MUX: bool> RequestContext<SSL_ENABLED, MUX> 
                     .vm()
                     .run_error_handler(global_this.take_exception(err), None);
             }
-            // `cookies` drops here, releasing the ref taken in `set_cookies`.
         }
         let blob = self.blob.get();
 
@@ -3630,7 +3617,7 @@ impl<const SSL_ENABLED: bool, const MUX: bool> RequestContext<SSL_ENABLED, MUX> 
         crate::server::write_status(resp, status);
     }
 
-    fn do_write_headers(&self, headers: &mut FetchHeaders) {
+    fn do_write_headers(&self, headers: &FetchHeaders) {
         ctx_log!("writeHeaders");
         if let Some(resp) = self.resp.get() {
             headers.to_uws_response(resp);
@@ -4365,7 +4352,7 @@ fn get_content_type(headers: Option<&FetchHeaders>, blob: &AnyBlob) -> (MimeType
             if let Some(content) = headers_.fast_get(jsc::HTTPHeaderName::ContentType) {
                 needs_content_type = false;
 
-                break 'brk MimeType::init(content.to_utf8().slice());
+                break 'brk MimeType::init(content.slice());
             }
         }
 

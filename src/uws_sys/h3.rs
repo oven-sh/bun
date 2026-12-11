@@ -8,6 +8,7 @@ use core::net::{IpAddr, SocketAddr};
 use core::ptr::{self, NonNull};
 use std::borrow::Cow;
 
+use crate::quic::Header;
 use crate::response::{
     CorkCallback, CorkContext, OnDataCallback, State, WriteResult, on_aborted_or_timeout_thunk,
     on_data_thunk, on_writable_thunk,
@@ -17,6 +18,8 @@ use crate::router::{RouteKind, Router, Routes};
 use crate::socket_context::BunSocketContextOptions;
 use crate::{AnyResponse, SocketAddress, UsIoVec, thunk};
 use bun_core::CStrRef;
+use bun_core::ffi::FfiSlice;
+use bun_core::strings;
 use bun_http_types::Method::Method;
 
 // ──────────────────────────────────────────────────────────────────────────
@@ -67,22 +70,12 @@ impl Request {
     }
 
     pub(crate) fn header_joined(&self, name: &[u8]) -> Option<Cow<'_, [u8]>> {
-        unsafe extern "C" fn join(value: *const u8, len: usize, joined: *mut c_void) {
-            // SAFETY: `joined` is the local below, and the request owns `value` like the result of `header()`.
-            let (joined, value) =
-                unsafe { (&mut *joined.cast(), bun_core::ffi::slice(value, len)) };
-            crate::request::join_header_value(joined, value);
+        let mut joined = None;
+        for (field, value) in self.fields() {
+            if strings::eql_case_insensitive_ascii_check_length(field, name) {
+                crate::request::join_header_value(&mut joined, value);
+            }
         }
-        let mut joined: Option<Cow<'_, [u8]>> = None;
-        // SAFETY: self is a live FFI handle, and `join` only runs during the call.
-        unsafe {
-            c::uws_h3_req_for_each_header_value(
-                self,
-                &UsIoVec::new(name),
-                join,
-                (&raw mut joined).cast(),
-            )
-        };
         joined
     }
 
@@ -90,6 +83,18 @@ impl Request {
         let mut value = UsIoVec::new(b"");
         c::uws_h3_req_get_header(self, &UsIoVec::new(name), &mut value);
         Some(value.as_slice()).filter(|value| !value.is_empty())
+    }
+    /// `:authority`, or the `Host` field that stands in for it, comes last as `host`.
+    pub fn fields(&self) -> impl Iterator<Item = (&[u8], &[u8])> + Clone {
+        let list = c::uws_h3_req_get_headers(self).as_slice().iter();
+        list.map(|header| (header.name_bytes(), header.value_bytes()))
+            .filter(|(name, _)| !name.starts_with(b":") && name != b"host")
+            .chain([(&b"host"[..], self.header(b"host").unwrap_or_default())])
+    }
+    pub fn parameter(&self, index: u16) -> &[u8] {
+        let mut value = UsIoVec::new(b"");
+        c::uws_h3_req_get_parameter(self, index, &mut value);
+        value.as_slice()
     }
 }
 
@@ -521,11 +526,11 @@ mod c {
             name: &UsIoVec<'_>,
             out: &mut UsIoVec<'a>,
         );
-        pub(super) fn uws_h3_req_for_each_header_value(
-            req: &Request,
-            name: &UsIoVec<'_>,
-            handler: unsafe extern "C" fn(*const u8, usize, *mut c_void),
-            user_data: *mut c_void,
+        pub(super) safe fn uws_h3_req_get_headers(req: &Request) -> FfiSlice<'_, Header>;
+        pub(super) safe fn uws_h3_req_get_parameter<'a>(
+            req: &'a Request,
+            index: u16,
+            out: &mut UsIoVec<'a>,
         );
     }
 }

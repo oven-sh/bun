@@ -2183,6 +2183,7 @@ dependencies = [
  "bun_core",
  "bun_event_loop",
  "bun_http",
+ "bun_http_jsc",
  "bun_http_types",
  "bun_io",
  "bun_jsc",

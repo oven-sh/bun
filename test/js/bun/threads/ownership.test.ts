@@ -17,15 +17,27 @@ const cases = [
   "a stream calls back on its own Thread",
   "a body is read by its own Thread",
   "a body is read after its Thread has ended",
+  "the listener of a Thread that has ended can call its WebAssembly",
+  "Threads instantiate WebAssembly asynchronously",
   "a body is read while later Threads serve or compute",
   "a transaction goes on on its own Thread",
   "the listeners of a Thread's signal run where they were added",
   "the listeners of Threads that have ended can use their objects",
   "what a Thread has written is flushed by that Thread",
   "a child process exits after its Thread has ended",
+  "a body that a Thread has claimed is not read behind its back",
+  "each Thread samples the delay of its own event loop",
+  "the Date header advances while the Thread of another server is blocked",
   "a download is aborted when its Thread ends",
+  "the listener of a Thread that has ended waits for a stack",
   "Threads that have used a signal leave nothing behind",
+  "VMs are destroyed while their Threads have timers",
 ];
+
+const envOfCase: Record<string, object> = {
+  "the listener of a Thread that has ended waits for a stack": { BUN_JSC_jsThreadStacksBeforeFailure: "4" },
+  "VMs are destroyed while their Threads have timers": { BUN_DESTRUCT_VM_ON_EXIT: "1" },
+};
 
 function testCases(command: () => string[]) {
   describe.each([
@@ -33,7 +45,8 @@ function testCases(command: () => string[]) {
     ["eight carriers", { BUN_JSC_jsThreadCarriers: "8" }],
   ])("%s", (_, env) => {
     test.concurrent.each(cases)("%s", async name => {
-      expect(await run([...command(), name], env)).toEqual({ stdout: "ok\n", stderr: "", exitCode: 0 });
+      const result = await run([...command(), name], { ...env, ...envOfCase[name] });
+      expect(result).toEqual({ stdout: "ok\n", stderr: "", exitCode: 0 });
     });
   });
 }

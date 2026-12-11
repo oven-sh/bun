@@ -29,6 +29,7 @@ namespace WebCore {
 class JSFetchHeaders final : public JSDOMInterface<JSFetchHeaders, FetchHeaders> {
 public:
     using JSDOMInterface::JSDOMInterface;
+    static constexpr bool ownerMayMove = true;
 
     // toWrapped() for a HeadersInit. Returns null if Symbol.iterator isn't Headers.prototype.entries, so Web IDL converts through it.
     static FetchHeaders* toWrappedAsInit(JSC::JSValue);

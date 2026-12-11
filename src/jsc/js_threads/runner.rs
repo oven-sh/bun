@@ -541,6 +541,10 @@ pub fn run_until_thread_ends(vm: &VirtualMachine) {
         if group.is_exit_requested.load(Ordering::Acquire)
             || (group.root_is_main_thread && group.is_root_exiting.load(Ordering::Acquire))
         {
+            // Each counts in this seat, and the teardown of the VM only has the first.
+            if let Some(hooks) = runtime_hooks() {
+                (hooks.cancel_timers)(vm, None);
+            }
             break;
         }
         close_what_is_left(vm);
@@ -562,6 +566,9 @@ pub fn run_until_thread_ends(vm: &VirtualMachine) {
             seats::leave_file_polls_to_heir(vm, owner);
             break;
         }
+    }
+    if !vm.script_allowed() {
+        vm.event_loop().release_pending_immediates();
     }
     seats::try_release(true);
     vm.close_sqlite_databases_for_exit();

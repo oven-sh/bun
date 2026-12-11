@@ -554,6 +554,16 @@ static void registerOpenDatabase(JSDatabaseSync* db, JSC::JSGlobalObject* global
     if (Bun::isSpawnedThread(globalObject->vm())) [[unlikely]] {
         Bun__JSThreads__willUseEventLoop();
         db->m_mayOrphanStatements = true;
+        auto* state = Bun::threadState(globalObject->vm());
+        state->mayHaveSharedCacheOfSQLite |= LAZY_LOAD_SQLITE;
+        state->isInTransactionOfNodeSQLite = [](JSC::VM& vm) {
+            WTF::Locker locker { openDatabasesLock };
+            for (auto& [each, owner] : openDatabases()) {
+                if (owner.vm == &vm && owner.seat == Bun__JSThreads__currentSeat() && each->connection() && !sqlite3_get_autocommit(each->connection()))
+                    return true;
+            }
+            return false;
+        };
     }
     WTF::Locker locker { openDatabasesLock };
     openDatabases().set(db, OpenDatabaseOwner { &globalObject->vm(), WebCore::ScriptExecutionContext::ownerOfSQLiteDatabase(globalObject) });

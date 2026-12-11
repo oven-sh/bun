@@ -91,6 +91,7 @@ using IterationKind = JSC::IterationKind;
 template<typename JSWrapper, typename IteratorTraits> class JSDOMIteratorBase : public JSDOMObject {
 public:
     using Base = JSDOMObject;
+    static constexpr bool ownerMayMove = true;
 
     using Wrapper = JSWrapper;
     using Traits = IteratorTraits;

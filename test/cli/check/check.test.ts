@@ -7784,6 +7784,51 @@ export let t2: Mid<"b", string> = s2;
         expect(stdout).toBe("");
       });
 
+      // Measuring A asks whether the two conditional types have the same `extends` type. That compares `M2<sub>` with
+      // `M2<super>`, two mapped types, which marks A "unreliable". Measuring B asks the same and finds the answer in the cache.
+      // Since TypeScript 7.1.1 the mark is read from there too (microsoft/TypeScript#65030). Before, B allowed no structural
+      // comparison, so whichever of the two assignments came second was an error.
+      describe("a comparison inside a measurement that an earlier measurement has made", () => {
+        const mapped = `
+type M1<T> = { [K in keyof T]: 1 };
+type M2<T> = { [K in keyof T]: 1 };
+type D1<T> = M1<T> extends M2<T> ? "a" : "b";
+type D2<T> = M1<T> extends M2<T> ? "c" : "d";
+interface A<T> { p: D1<T> }
+interface B<T> { p: D2<T> }`;
+        const a = `
+declare const a1: A<{ k: string }>;
+export const a2: A<{ k: "x" }> = a1;`;
+        const b = `
+declare const b1: B<{ k: string }>;
+export const b2: B<{ k: "x" }> = b1;`;
+        test.each([
+          ["A", a + b],
+          ["B", b + a],
+        ])("%s is measured first", async (_, assignments) => {
+          using dir = project({ "a.ts": mapped + assignments });
+          const { stdout } = await check(dir);
+          expect(stdout).toBe("");
+        });
+        test.each([1, 8])("each assignment is in its own file, on %d threads", async threads => {
+          using dir = project({ "d.d.ts": mapped, "a.ts": a, "b.ts": b });
+          const { stdout } = await check(dir, ["--threads", String(threads)]);
+          expect(stdout).toBe("");
+        });
+        test("a conditional type compares the two instantiations", async () => {
+          using dir = project({
+            "a.ts": `${mapped}
+type RA = A<{ k: string }> extends A<{ k: "x" }> ? 1 : 2;
+type RB = B<{ k: string }> extends B<{ k: "x" }> ? 1 : 2;
+export const ra: 1 = null! as RA;
+export const rb: 1 = null! as RB;
+`,
+          });
+          const { stdout } = await check(dir);
+          expect(stdout).toBe("");
+        });
+      });
+
       test("a type parameter that isn't used", async () => {
         using dir = project({
           "a.ts": `

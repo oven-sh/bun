@@ -1246,7 +1246,6 @@ impl<'s> Program<'s> {
             spare_inferences: Vec::new(),
             reliability: 0,
             in_variance_computation: false,
-            is_marker_comparison: false,
             is_trial_comparison: false,
             variances_in_progress: Vec::new(),
             variances_marked_empty: Vec::new(),
@@ -3525,8 +3524,6 @@ pub struct Checker<'p, 's> {
     /// A comparison that answers such a question is in progress, with whatever it evaluates on the way.
     is_comparing_for_query: bool,
     in_variance_computation: bool,
-    /// True if the next `related` call compares two marker types for `variances_of`. Consumed on entry.
-    is_marker_comparison: bool,
     /// True if the next `related` call is the speculative comparison of `check_type_related_to_ex`.
     /// See `Relater::stores_failures_locally`.
     pub(super) is_trial_comparison: bool,

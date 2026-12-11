@@ -1423,7 +1423,6 @@ impl<'p, 's> Checker<'p, 's> {
 
     /// `isTypeRelatedTo`
     pub(super) fn related(&mut self, source: TypeId, target: TypeId, relation: Relation) -> bool {
-        let is_marker_comparison = std::mem::take(&mut self.is_marker_comparison);
         let is_trial = std::mem::take(&mut self.is_trial_comparison);
         let entries_for_query = self.relation_entries_for_query.take();
         if source == target {
@@ -1492,12 +1491,9 @@ impl<'p, 's> Checker<'p, 's> {
             if entries_for_query.is_none()
                 && let Some(entry) = self.known_relation(&key.0)
             {
-                // The cache is shared between threads, so another thread measuring the same symbol may have stored this
-                // comparison already. Without its flags the variances would lack `UNMEASURABLE` or `UNRELIABLE`.
-                if is_marker_comparison {
-                    cold_path();
-                    self.reliability |= entry & (REPORTS_UNMEASURABLE | REPORTS_UNRELIABLE);
-                }
+                // A hit raises what the comparison raised when it ran. So a variance has the same `UNMEASURABLE` and
+                // `UNRELIABLE` whichever measurement, on whichever thread, compared the two types first.
+                self.reliability |= entry & (REPORTS_UNMEASURABLE | REPORTS_UNRELIABLE);
                 // The comparison of these two types was aborted when it ran.
                 if entry & COMPLEXITY_OVERFLOW != 0 {
                     cold_path();
@@ -3330,18 +3326,18 @@ impl<'p, 's> Checker<'p, 's> {
                 let saved = std::mem::replace(&mut self.reliability, 0);
                 let with_super = self.create_marker_type(sym, &params, i, TypeId::MARKER_SUPER);
                 let with_sub = self.create_marker_type(sym, &params, i, TypeId::MARKER_SUB);
-                let mut variance = if self.is_marker_assignable(with_sub, with_super) {
+                let mut variance = if self.is_assignable(with_sub, with_super) {
                     COVARIANT
                 } else {
                     0
                 };
-                if self.is_marker_assignable(with_super, with_sub) {
+                if self.is_assignable(with_super, with_sub) {
                     variance |= CONTRAVARIANT;
                 }
                 // Related both ways, possibly because the type parameter isn't used at all.
                 if variance == BIVARIANT {
                     let with_other = self.create_marker_type(sym, &params, i, TypeId::MARKER_OTHER);
-                    if self.is_marker_assignable(with_other, with_super) {
+                    if self.is_assignable(with_other, with_super) {
                         variance = INDEPENDENT;
                     }
                 }
@@ -3805,13 +3801,6 @@ impl<'p, 's> Checker<'p, 's> {
             let all = u32::MAX.checked_shr(32 - count.min(32) as u32).unwrap_or(0);
             self.task.order_dependent_variances[at as usize].inferred |= all;
         }
-    }
-
-    fn is_marker_assignable(&mut self, source: TypeId, target: TypeId) -> bool {
-        self.is_marker_comparison = true;
-        let result = self.is_assignable(source, target);
-        self.is_marker_comparison = false;
-        result
     }
 
     /// `hasCovariantVoidArgument`

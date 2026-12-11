@@ -1130,6 +1130,7 @@ impl<'s> Program<'s> {
             references_in_resolution: Vec::new(),
             enum_values_in_progress: Vec::new(),
             inheriting: Vec::new(),
+            resolving_object_types: Vec::new(),
             base_types_so_far: Vec::new(),
             members_resolved_before_base_types: Vec::new(),
             first_base_types_start: 0,
@@ -3162,6 +3163,9 @@ pub struct Checker<'p, 's> {
     enum_values_in_progress: Vec<((FileId, EnumId), Vec<decl::Evaluated>)>,
     /// The `resolveObjectTypeMembers` calls that are resolving the members of the base types.
     inheriting: Vec<shape::Inheriting<'p>>,
+    /// `resolvingObjectTypeStack`: the `resolveObjectTypeMembers` calls that are past `getBaseTypes(source)`. A lookup by
+    /// name in the type of one of them is answered from what the type declares and from its instantiated base types.
+    resolving_object_types: Vec<shape::ResolvingObjectType<'p>>,
     /// `resolvedBaseTypes` of each class or interface whose base types are being resolved.
     base_types_so_far: Vec<(Sym, Vec<TypeId>)>,
     /// The classes and interfaces whose members were resolved while their `getBaseTypes` was in

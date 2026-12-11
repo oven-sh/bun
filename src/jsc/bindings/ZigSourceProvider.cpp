@@ -36,6 +36,11 @@ RefPtr<JSC::CachedBytecode> ResolvedSourceBytecode::take()
     return bytecode;
 }
 
+// BunAOTRuntime.cpp
+namespace Bun {
+void willCreateVM();
+}
+
 namespace Zig {
 
 using SourceOrigin = JSC::SourceOrigin;
@@ -149,6 +154,7 @@ JSC::VM& vmForBytecodeCache()
 {
     if (!s_vmForBytecodeCache) {
         const auto heapSize = JSC::HeapType::Small;
+        Bun::willCreateVM();
         auto vmPtr = JSC::VM::tryCreate(heapSize);
         vmPtr->refSuppressingSaferCPPChecking();
         s_vmForBytecodeCache = vmPtr.get();

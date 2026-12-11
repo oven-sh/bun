@@ -1281,6 +1281,8 @@ pub struct Options<'a> {
     pub module_preload_ref: Ref,
     pub require_ref: Option<Ref>,
     pub import_meta_ref: Ref,
+    /// It's a syntax error in CommonJS.
+    pub import_meta_is_empty: bool,
     pub hmr_ref: Ref,
     pub indent: Indentation,
     // allocator dropped — global mimalloc (this is an AST crate but Options.allocator is the global default)
@@ -1364,6 +1366,7 @@ impl<'a> Default for Options<'a> {
             module_preload_ref: Ref::NONE,
             require_ref: None,
             import_meta_ref: Ref::NONE,
+            import_meta_is_empty: false,
             hmr_ref: Ref::NONE,
             indent: Indentation::default(),
             source_map_handler: None,
@@ -3253,6 +3256,8 @@ pub(crate) mod __gated_printer {
                         debug_assert!(self.options.hmr_ref.is_valid());
                         self.print_symbol(self.options.hmr_ref);
                         self.print(b".importMeta");
+                    } else if self.options.import_meta_is_empty {
+                        self.print(b"({})");
                     } else if !self.options.import_meta_ref.is_valid() {
                         // Most of the time, leave it in there
                         if let Some(mi) = self.module_info() {

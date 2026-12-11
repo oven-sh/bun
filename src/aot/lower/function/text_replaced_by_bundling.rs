@@ -497,8 +497,8 @@ impl Finder<'_, '_> {
                 }
                 ExprKind::Unary { operand, .. }
                 | ExprKind::Await(operand)
-                | ExprKind::Spread(operand)
-                | ExprKind::Yield { value: operand, .. } => operands.push(operand),
+                | ExprKind::Spread(operand) => operands.push(operand),
+                ExprKind::Yield { value, .. } => operands.extend(value.some()),
                 ExprKind::Fn(function) => {
                     if let FnBody::Expr(body) = hir[function].body {
                         operands.push(body);

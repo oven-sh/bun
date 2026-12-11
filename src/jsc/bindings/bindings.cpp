@@ -4075,7 +4075,7 @@ extern "C" uint32_t JSC__JSString__leavesOfRope(const JSC::JSString* string, Bun
 // Another one after each collection. Until then, no string is made at the address of another.
 extern "C" uint32_t JSC__JSString__addressVersion(const JSC::JSString* string)
 {
-    return string->vm().heap.objectSpace().newlyAllocatedVersion();
+    return string->vm().heap.addressVersion();
 }
 
 extern "C" JSC::EncodedJSValue JSC__JSString__singleLatin1Character(JSC::JSGlobalObject* globalObject, uint8_t character)
@@ -6484,6 +6484,11 @@ bool JSC__JSValue__isInstanceOf(JSC::EncodedJSValue JSValue0, JSC::JSGlobalObjec
     RETURN_IF_EXCEPTION(scope, {});
 
     return result;
+}
+
+extern "C" uint32_t JSC__VM__numberOfLocalCollections(JSC::VM* vm)
+{
+    return vm->heap.numberOfLocalCollectionsInGroup();
 }
 
 extern "C" size_t JSC__VM__blockBytesAllocated(JSC::VM* vm)

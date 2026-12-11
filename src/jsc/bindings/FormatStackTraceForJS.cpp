@@ -794,6 +794,8 @@ JSC_DEFINE_HOST_FUNCTION(errorConstructorFuncAppendStackTrace, (JSC::JSGlobalObj
 
     if (source->stackTrace()) {
         destination->stackTrace()->appendVector(*source->stackTrace());
+        if (JSC::threadsEnabled()) [[unlikely]]
+            vm.writeBarrier(destination);
         // Frames that a materialized error still has are being formatted, maybe by another thread.
         if (!JSC::threadsEnabled() || !source->hasMaterializedErrorInfo())
             source->stackTrace()->clear();

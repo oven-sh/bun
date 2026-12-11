@@ -31,6 +31,7 @@ unsafe extern "C" {
     safe fn JSC__VM__releaseWeakRefs(vm: &VM);
     safe fn JSC__VM__drainMicrotasks(vm: &VM);
     safe fn JSC__VM__blockBytesAllocated(vm: &VM) -> usize;
+    safe fn JSC__VM__numberOfLocalCollections(vm: &VM) -> u32;
 }
 
 bun_opaque::opaque_handle! {
@@ -161,6 +162,11 @@ impl VM {
     /// This is faster than checking the heap size
     pub(crate) fn block_bytes_allocated(&self) -> usize {
         JSC__VM__blockBytesAllocated(self)
+    }
+
+    /// How often any `Thread` has collected its own garbage, without stopping the others.
+    pub(crate) fn number_of_local_collections(&self) -> u32 {
+        JSC__VM__numberOfLocalCollections(self)
     }
 }
 

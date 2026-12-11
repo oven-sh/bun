@@ -23,6 +23,8 @@ pub struct GarbageCollectionController {
     /// nominal time (from tick intervals) since the JS heap last grew.
     idle_gc_at_ms: Cell<[u32; 3]>,
     idle_quiet_ms: Cell<u32>,
+    local_collections_at_last_tick: Cell<u32>,
+    skipped_ticks: Cell<u8>,
 }
 
 bun_event_loop::impl_timer_owner!(
@@ -41,6 +43,8 @@ impl Default for GarbageCollectionController {
             disabled: Cell::new(false),
             idle_gc_at_ms: Cell::new([0; 3]),
             idle_quiet_ms: Cell::new(0),
+            local_collections_at_last_tick: Cell::new(0),
+            skipped_ticks: Cell::new(0),
         }
     }
 }
@@ -174,9 +178,22 @@ impl GarbageCollectionController {
         let idle_growth_slack =
             IDLE_GROWTH_SLACK_MIN.max(interval.max(0) as usize * IDLE_GROWTH_SLACK_PER_MS);
         let prev_heap_size = self.gc_last_heap_size.get();
-        let grew = vm.jsc_vm().block_bytes_allocated() > prev_heap_size + idle_growth_slack;
+        // Threads that collect their own garbage are busy without growing the heap. A collection from here stops them all.
+        let local_collections = vm.jsc_vm().number_of_local_collections();
+        let before = self
+            .local_collections_at_last_tick
+            .replace(local_collections);
+        // A parked app can fill one nursery in a slow tick.
+        let threads_are_busy = local_collections.wrapping_sub(before) > 1;
+        let grew = threads_are_busy
+            || vm.jsc_vm().block_bytes_allocated() > prev_heap_size + idle_growth_slack;
         let (full, idle_gc_due_in) = self.idle_tick(vm, grew, interval);
-        self.perform_gc(full);
+        let skipped = self.skipped_ticks.take();
+        if threads_are_busy && skipped < 30 {
+            self.skipped_ticks.set(skipped + 1);
+        } else {
+            self.perform_gc(full);
+        }
         // Growth is activity; a shrinking heap is a collection (possibly the one requested above) doing its job.
         if !grew {
             let ticks = self

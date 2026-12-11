@@ -33,6 +33,9 @@ const calledForEachIndex = (element: b.PlaceLike, ...others: readonly b.PlaceLik
     resultTo: b.resultSlot("element"),
   }),
 ];
+const collectionOrItsIterator = b.union(
+  ...["Set", "Map", "ArrayIterator", "SetIterator", "MapIterator"].map(name => b.instance(name).pristine("Names")),
+);
 const arrayMaker = (name: string, returns: b.TableType, uses: UsesByParameter) =>
   ({
     args: Object.fromEntries(Object.keys(uses).map(parameter => [parameter, b.any])),
@@ -433,10 +436,23 @@ export default b.declarations(
       mapper: calledForEachIndex(b.undefined),
     }),
     // What is no list after all goes to Array.from, so the row says of both operands what that of Array.from says.
-    arrayFromList: arrayMaker("arrayFromList", newArrayOf(b.callbackResult("mapper")), {
-      list: [b.runs("Iterate", "OwnValues", "PrototypeChain", "ToPrimitive", b.named("length"))],
-      mapper: [...calledForEachIndex(b.iterated("list")), ...calledForEachIndex(b.ownValues("list"))],
-    }),
+    arrayFromList: [
+      // Only Link meets this row: it does not narrow by the test for a list in front of the call, and the next row would let the values escape.
+      {
+        args: { list: collectionOrItsIterator, mapper: b.any },
+        returns: newArrayOf(b.callbackResult("mapper")),
+        capability: "js",
+        throws: true,
+        runsOnlyOperandCode: true,
+        uses: { list: [b.runs("Iterate")], mapper: calledForEachIndex(b.iterated("list")) },
+        isSpecialCase: true,
+        implementation: b.compiled("prelude/written-lists", "arrayFromList"),
+      },
+      arrayMaker("arrayFromList", newArrayOf(b.callbackResult("mapper")), {
+        list: [b.runs("Iterate", "OwnValues", "PrototypeChain", "ToPrimitive", b.named("length"))],
+        mapper: [...calledForEachIndex(b.iterated("list")), ...calledForEachIndex(b.ownValues("list"))],
+      }),
+    ],
     arrayOfUndefined: arrayMaker("arrayOfUndefined", newArrayOf(b.undefined), { length: lengthOfNewArray }),
     filledArray: arrayMaker("filledArray", newArrayOf(b.operand("value")), {
       length: b.inspected,

@@ -2923,11 +2923,14 @@ impl SymbolTrackerImpl {
                 };
                 (code, name, node)
             }
-            Kind::ExpressionWithTypeArguments => {
+            // A type reference has a context only as an element of a heritage clause (`visit_heritage_type`).
+            Kind::ExpressionWithTypeArguments | Kind::TypeReference => {
                 let holder = hir.parent(parent);
+                let is_named = hir.name(holder).is_some();
                 let code = match (hir.kind(holder), parent.part()) {
-                    (Kind::ClassDeclaration, Some(Part::Implements)) => 4019,
-                    (Kind::ClassDeclaration, _) if hir.name(holder).is_some() => 4020,
+                    (Kind::ClassDeclaration, Some(Part::Implements)) if is_named => 4019,
+                    (Kind::ClassDeclaration, Some(Part::Implements)) => 4082,
+                    (Kind::ClassDeclaration, _) if is_named => 4020,
                     (Kind::ClassDeclaration, _) => 4021,
                     _ => 4022,
                 };
@@ -4328,7 +4331,7 @@ impl<'p> DeclarationEmit<'_, 'p, '_> {
                 let type_parameters = self.visit_type_parameters(hir[i].type_params);
                 let mut extends = Vec::new();
                 for node in hir.ids(hir[i].extends) {
-                    self.visit_heritage_type(node);
+                    self.visit_heritage_type(node, hir.node(s));
                     // `transformHeritageClause`
                     if matches!(hir[node].kind, TypeNodeKind::Ref { .. }) {
                         extends.push(self.text_of(ReusedNode::Type(node)));
@@ -5146,7 +5149,7 @@ impl<'p> DeclarationEmit<'_, 'p, '_> {
         }
         let mut implements = Vec::new();
         for node in hir.ids(class.implements) {
-            self.visit_heritage_type(node);
+            self.visit_heritage_type(node, hir.node(c));
             // `transformHeritageClause`
             if matches!(hir[node].kind, TypeNodeKind::Ref { .. }) {
                 implements.push(self.text_of(ReusedNode::Type(node)));
@@ -5159,12 +5162,18 @@ impl<'p> DeclarationEmit<'_, 'p, '_> {
         (variable, heritage)
     }
 
-    /// `transformExpressionWithTypeArguments` for a type that a class implements or an interface extends.
-    fn visit_heritage_type(&mut self, node: TypeNodeId) {
+    /// `visitDeclarationSubtree` for a type that the class `holder` implements or the interface `holder` extends:
+    /// `transformTypeReference`, `transformExpressionWithTypeArguments`.
+    fn visit_heritage_type(&mut self, node: TypeNodeId, holder: Node) {
         let saved = self.tracker.get_symbol_accessibility_diagnostic;
-        if !self.suppresses_new_contexts {
-            let node = self.c.hir(self.file()).node(node);
-            self.tracker.get_symbol_accessibility_diagnostic = Context::ForNode(node);
+        let hir = self.c.hir(self.file());
+        let element = hir.node(node);
+        // `canProduceDiagnostics`: a type reference in a heritage clause of a class expression can't. The context of
+        // the declaration that the class is emitted for stays.
+        let can_produce = hir.kind(holder) != Kind::ClassExpression
+            || hir.kind(element) == Kind::ExpressionWithTypeArguments;
+        if !self.suppresses_new_contexts && can_produce {
+            self.tracker.get_symbol_accessibility_diagnostic = Context::ForNode(element);
         }
         self.visit_type(node, false);
         self.tracker.get_symbol_accessibility_diagnostic = saved;
@@ -7657,7 +7666,7 @@ fn has_any_binding_initializers(hir: &hir::File, pat: PatId) -> bool {
     }
 }
 
-/// `canProduceDiagnostics`
+/// `canProduceDiagnostics`, for any node but a type reference in a heritage clause: `visit_heritage_type` decides that.
 fn can_produce_diagnostics(kind: Kind) -> bool {
     matches!(
         kind,

@@ -1,5 +1,5 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { bunEnv, bunExe, isASAN, isWindows, libcPathForDlopen, tempDir } from "harness";
+import { bunEnv, bunExe, isASAN, isWindows, tempDir } from "harness";
 import { join } from "node:path";
 import { locksEnvironment } from "../../../aot/hardened";
 
@@ -11,7 +11,7 @@ const oneCarrier = {
   BUN_JSC_jsThreadTimeSlice: "50",
 };
 const eightCarriers = { BUN_JSC_jsThreadCarriers: "8" };
-const lending = { BUN_JSC_useJSThreadLending: "1" };
+const moving = { BUN_JSC_useJSThreadMigration: "1", BUN_JSC_jsThreadsMoveAtEveryWait: "1" };
 
 async function run(cmd: string[], env = {}) {
   await using proc = Bun.spawn({ cmd, env: { ...bunEnv, BUN_UNDER_TEST: bunExe(), ...env }, stderr: "pipe" });
@@ -109,13 +109,9 @@ function testCases(command: () => string[], takesAnyOption = true) {
     );
   });
 
-  describe.if(takesAnyOption)("lending", () => {
-    test.concurrent.each(cases)("eight carriers: %s", passesWith({ ...eightCarriers, ...lending }));
-    test.concurrent.each(cases)("one carrier: %s", passesWith({ ...oneCarrier, ...lending }));
-    test.concurrent.skipIf(isWindows).each(["the main thread stays where it is"])(
-      "with a preloaded library: %s",
-      name => passesWith({ ...eightCarriers, ...lending, LD_PRELOAD: libcPathForDlopen() })(name),
-    );
+  describe.if(takesAnyOption)("moving at every wait", () => {
+    test.concurrent.each(cases)("eight carriers: %s", passesWith({ ...eightCarriers, ...moving }));
+    test.concurrent.each(cases)("one carrier: %s", passesWith({ ...oneCarrier, ...moving }));
   });
 }
 

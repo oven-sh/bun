@@ -403,10 +403,10 @@ extern "C" void Bun__JSThreads__runElsewhere(void* function, void (*call)(void*)
         Bun__JSThreads__runBlocking(function, call);
 }
 
-extern "C" void Bun__JSThreads__keepVMsOnTheirThreads()
+extern "C" void Bun__JSThreads__keepCurrentThreadOnVM()
 {
     if (VM* vm = VMGroup::currentVM())
-        ThreadScheduler::keepVMsOnTheirThreads(*vm);
+        ThreadScheduler::keepCurrentThreadOnVM(*vm);
 }
 
 extern "C" bool Bun__JSThreads__hasRejectedPromises()

@@ -71,10 +71,22 @@ describe.skipIf(locksEnvironment)("compiled Threads move between VMs", () => {
     test.concurrent.each(cases)("small heap: %s", passesWith(smallHeap, 0));
     test.concurrent.each(cases)("at every wait: %s", passesWith(everyWait, 50));
     test.concurrent.each(cases)("at every wait, small heap: %s", passesWith({ ...everyWait, ...smallHeap }, 50));
-    test.concurrent.each(cases)("with lending: %s", passesWith({ ...everyWait, BUN_JSC_useJSThreadLending: "1" }, 50));
     test.concurrent.each(["frames keep their values", "state of a Thread", "Threads join their siblings"])(
       "with shared stacks: %s",
       passesWith({ ...everyWait, BUN_JSC_jsThreadStacksPerCarrier: "1" }, 0),
+    );
+    test.concurrent.each(["two Threads take turns on the last stack"])(
+      "%s",
+      passesWith(
+        {
+          ...everyWait,
+          BUN_JSC_jsThreadCarriers: "1",
+          BUN_JSC_jsThreadSpareCarriers: "0",
+          BUN_JSC_jsThreadTimeSlice: "1000000000",
+          BUN_JSC_jsThreadStacksBeforeFailure: "2",
+        },
+        0,
+      ),
     );
     test.concurrent.each(["frames keep their values"])(
       "turned off: %s",

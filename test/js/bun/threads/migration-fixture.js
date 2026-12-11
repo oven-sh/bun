@@ -350,6 +350,20 @@ const cases = {
     joinAll(many(3, run));
   },
 
+  // There are two stacks, and the third Thread keeps one.
+  "two Threads take turns on the last stack"() {
+    const [started, go, meet, end] = [3, 3, 2, 2].map(barrierOfAtomics);
+    const pair = many(2, () => {
+      (started(), go());
+      for (let round = 0; round < 100; round++) meet();
+    });
+    started();
+    const third = new Thread(() => JSON.parse("0", () => (go(), end())));
+    joinAll(pair);
+    end();
+    third.join();
+  },
+
   async "Threads are terminated while they move"() {
     for (let i = 0; i < 10; i++) {
       const worker = new Worker(import.meta.url);

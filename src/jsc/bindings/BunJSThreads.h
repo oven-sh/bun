@@ -16,7 +16,7 @@ extern "C" void Bun__JSThreads__willUseEventLoop();
 extern "C" uint32_t Bun__JSThreads__currentSeat();
 extern "C" bool Bun__JSThreads__isClosingSeat(uint32_t);
 // In front of whatever depends on which thread the kernel takes this one to be.
-extern "C" void Bun__JSThreads__keepVMsOnTheirThreads();
+extern "C" void Bun__JSThreads__keepCurrentThreadOnVM();
 // Names the current Thread among those of its VM. Null if the VM has no others.
 extern "C" const void* Bun__VmHandle__addressee(void* bunVM);
 extern "C" void Bun__VmHandle__refKeepAliveOf(const BunVmHandleRef*, const void* addressee, int32_t delta);

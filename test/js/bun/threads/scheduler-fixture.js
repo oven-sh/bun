@@ -113,12 +113,11 @@ const sourcesOfEvents = {
 
 const kernelThread = () => Number(fs.readlinkSync("/proc/thread-self").split("/").pop());
 
-// With lending, the main thread's VM ends up on another kernel thread. Says whether it has.
+// Says whether the main thread's VM has ended up on another kernel thread.
 function tryToMoveMainThread() {
   const spin = time => {
     for (const end = performance.now() + time / 5; performance.now() < end;);
   };
-  // Only Linux has lending.
   const hasMoved = () => isLinux && kernelThread() !== process.pid;
   for (let i = 0; i < 100 && !hasMoved(); i++) joinAll(many(3, spin));
   return hasMoved();
@@ -378,7 +377,6 @@ const cases = {
 
   "process.threadCpuUsage() counts what the main thread has used"() {
     const ticks = () => fs.readFileSync("/proc/thread-self/stat", "utf8").split(") ")[1].split(" ").slice(11, 13);
-    // On Linux the first call of threadCpuUsage() would end lending too soon.
     const sum = parts => parts.reduce((total, each) => total + Number(each), 0);
     while (isLinux ? sum(ticks()) < 20 : sum(Object.values(process.threadCpuUsage())) < 200_000);
     tryToMoveMainThread();

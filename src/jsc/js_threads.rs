@@ -29,7 +29,7 @@ unsafe extern "C" {
     safe fn Bun__JSThreads__areEnabled() -> bool;
     safe fn Bun__JSThreads__enterBlocking() -> u64;
     safe fn Bun__JSThreads__sharesVM() -> bool;
-    safe fn Bun__JSThreads__keepVMsOnTheirThreads();
+    safe fn Bun__JSThreads__keepCurrentThreadOnVM();
     fn Bun__JSThreads__runElsewhere(function: *mut c_void, call: unsafe extern "C" fn(*mut c_void));
     safe fn Bun__JSThreads__leaveBlocking(token: u64);
     fn Bun__JSThreads__runBlocking(function: *mut c_void, call: unsafe extern "C" fn(*mut c_void));
@@ -112,9 +112,9 @@ pub unsafe fn blocking_elsewhere<R>(f: impl FnOnce() -> R) -> R {
 
 /// In front of whatever depends on which thread the kernel takes this one to be.
 #[inline]
-pub fn keep_vms_on_their_threads() {
+pub fn keep_current_thread_on_vm() {
     if enabled() {
-        Bun__JSThreads__keepVMsOnTheirThreads();
+        Bun__JSThreads__keepCurrentThreadOnVM();
     }
 }
 

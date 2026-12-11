@@ -57,8 +57,8 @@
   ErrorEvent                      Bun::Bindgen::Generated::Event::getErrorEventConstructor DontEnum|PropertyCallback
   Event                           Bun::Bindgen::Generated::Event::getEventConstructor DontEnum|PropertyCallback
   EventTarget                     Bun::Bindgen::Generated::EventTarget::getEventTargetConstructor DontEnum|PropertyCallback
-  FormData                        DOMFormDataConstructorCallback                       DontEnum|PropertyCallback
-  Headers                         FetchHeadersConstructorCallback                      DontEnum|PropertyCallback
+  FormData                        Bun::Bindgen::Generated::FormData::getFormDataConstructor DontEnum|PropertyCallback
+  Headers                         Bun::Bindgen::Generated::FetchHeaders::getHeadersConstructor DontEnum|PropertyCallback
   MessageChannel                  Bun::Bindgen::Generated::MessagePort::getMessageChannelConstructor DontEnum|PropertyCallback
   MessageEvent                    Bun::Bindgen::Generated::MessagePort::getMessageEventConstructor DontEnum|PropertyCallback
   MessagePort                     Bun::Bindgen::Generated::MessagePort::getMessagePortConstructor DontEnum|PropertyCallback
@@ -79,13 +79,13 @@
   ReadableStreamDefaultReader     ReadableStreamDefaultReaderConstructorCallback       DontEnum|PropertyCallback
   SubtleCrypto                    SubtleCryptoConstructorCallback                      DontEnum|PropertyCallback
   TextDecoderStream               TextDecoderStreamConstructorCallback                 DontEnum|PropertyCallback
-  TextEncoder                     TextEncoderConstructorCallback                       DontEnum|PropertyCallback
+  TextEncoder                     Bun::Bindgen::Generated::TextEncoder::getTextEncoderConstructor DontEnum|PropertyCallback
   TextEncoderStream               TextEncoderStreamConstructorCallback                 DontEnum|PropertyCallback
   TransformStream                 TransformStreamConstructorCallback                   DontEnum|PropertyCallback
   TransformStreamDefaultController TransformStreamDefaultControllerConstructorCallback DontEnum|PropertyCallback
-  URL                             DOMURLConstructorCallback                            DontEnum|PropertyCallback
+  URL                             Bun::Bindgen::Generated::DOMURL::getURLConstructor   DontEnum|PropertyCallback
   URLPattern                      Bun::Bindgen::Generated::URLPattern::getURLPatternConstructor DontEnum|PropertyCallback
-  URLSearchParams                 URLSearchParamsConstructorCallback                   DontEnum|PropertyCallback
+  URLSearchParams                 Bun::Bindgen::Generated::DOMURL::getURLSearchParamsConstructor DontEnum|PropertyCallback
   WebSocket                       Bun::Bindgen::Generated::WebSocket::getWebSocketConstructor DontEnum|PropertyCallback
   Worker                          Bun::Bindgen::Generated::Worker::getWorkerConstructor DontEnum|PropertyCallback
   WritableStream                  WritableStreamConstructorCallback                    DontEnum|PropertyCallback

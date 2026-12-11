@@ -941,7 +941,7 @@ impl<'a, T> ArenaVecExt<'a, T> for Vec<T, &'a MimallocArena> {
     }
 }
 
-impl<'a, T> ArenaVecExt<'a, T> for crate::BabyVec<'a, T> {
+impl<'a, T> ArenaVecExt<'a, T> for crate::ArenaVec<'a, T> {
     #[inline]
     fn into_bump_slice(self) -> &'a [T] {
         &*self.leak()

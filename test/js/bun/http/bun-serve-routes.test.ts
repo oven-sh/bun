@@ -773,6 +773,46 @@ describe("many route params", () => {
   });
 });
 
+it("names the parameters of a route that comes after 65,535 other parameters", async () => {
+  const parameters = Array.from({ length: 256 }, (_, i) => "/:p" + i).join("");
+  const routes = {};
+  for (let i = 0; i < 256; i++) routes["/" + i + parameters] = () => new Response();
+  routes["/last/:name"] = (req: BunRequest) => Response.json(req.params);
+  await using server = Bun.serve({ port: 0, routes });
+  expect(await fetch(new URL("/last/value", server.url)).then(res => res.json())).toEqual({ name: "value" });
+});
+
+describe("a segment that starts with ':' is named by what follows its last ':'", () => {
+  it.each(["/:/:b", "/:a:/:b"])("%s: a segment without a name keeps its place", async path => {
+    await using server = Bun.serve({ port: 0, routes: { [path]: req => Response.json(req.params) } });
+    expect(await fetch(new URL("/1/2", server.url)).then(res => res.json())).toEqual({ b: "2" });
+  });
+
+  it("the name can be an array index", async () => {
+    await using server = Bun.serve({
+      port: 0,
+      routes: { "/:a:0": req => Response.json([0 in req.params, (req.params as any)[0]]) },
+    });
+    expect(await fetch(new URL("/1", server.url)).then(res => res.json())).toEqual([true, "1"]);
+  });
+
+  it("the last of two segments with the same name counts", async () => {
+    await using proc = Bun.spawn({
+      cmd: [
+        bunExe(),
+        "-e",
+        `using server = Bun.serve({ port: 0, routes: { "/:a:b/:b": req => Response.json(req.params) } });
+         console.log(await (await fetch(new URL("/1/2", server.url))).text());`,
+      ],
+      env: bunEnv,
+      stderr: "inherit",
+    });
+    const [stdout, exitCode] = await Promise.all([proc.stdout.text(), proc.exited]);
+    expect(stdout).toBe('{"b":"2"}\n');
+    expect(exitCode).toBe(0);
+  });
+});
+
 describe("a ':' that doesn't start a path segment", () => {
   it("is not a parameter in req.params", async () => {
     await using server = Bun.serve({

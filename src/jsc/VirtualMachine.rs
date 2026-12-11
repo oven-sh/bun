@@ -735,6 +735,21 @@ impl VMHolder {
 #[thread_local]
 pub static IS_MAIN_THREAD_VM: Cell<bool> = Cell::new(false);
 
+impl VirtualMachine {
+    /// Makes this look like a thread that has no VM, until the next call.
+    pub fn swap_thread_locals() {
+        #[thread_local]
+        static OTHER_VM: Cell<Option<*mut VirtualMachine>> = Cell::new(None);
+        #[thread_local]
+        static OTHER_GLOBAL_OBJECT: Cell<Option<*mut JSGlobalObject>> = Cell::new(None);
+        #[thread_local]
+        static OTHER_IS_MAIN_THREAD_VM: Cell<bool> = Cell::new(false);
+        VM.swap(&OTHER_VM);
+        CACHED_GLOBAL_OBJECT.swap(&OTHER_GLOBAL_OBJECT);
+        IS_MAIN_THREAD_VM.swap(&OTHER_IS_MAIN_THREAD_VM);
+    }
+}
+
 static IS_SMOL_MODE: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
 #[inline]

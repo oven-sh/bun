@@ -574,6 +574,15 @@ fn threads_that_share_slabs_share_system_pages_and_no_cache_line() {
 }
 
 #[test]
+fn a_thread_stops_sharing_slabs_when_it_says_so() {
+    in_own_process(|| {
+        mi_thread_share_slabs();
+        mi_thread_stop_sharing_slabs();
+        assert!(allocate(16, 16).iter().any(|it| it % 64 != 0));
+    });
+}
+
+#[test]
 fn a_thread_that_allocates_much_stops_sharing_slabs() {
     in_own_process(|| {
         mi_thread_share_slabs();

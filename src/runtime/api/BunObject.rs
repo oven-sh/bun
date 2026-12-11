@@ -973,6 +973,9 @@ pub(crate) fn index_of_line(buffer: &[u8], offset: f64) -> f64 {
 
 pub(crate) fn serve(cx: &mut JsScope<'_>, options: JsLocal<'_>) -> JsResult<JSValue> {
     let global_object = cx.global();
+    if global_object.bun_vm().is_js_thread() {
+        bun_alloc::mimalloc::mi_thread_stop_sharing_slabs();
+    }
     // The server is the calling script's.
     let context = global_object.bun_vm().context_of_caller();
     let mut config = crate::server::ServerConfig::from_js(

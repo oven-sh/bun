@@ -12,7 +12,7 @@ use core::sync::atomic::{AtomicPtr, AtomicUsize};
 pub use bun_malloc::mi_is_read_from_environment;
 pub use bun_malloc::{
     MI_MAX_ALIGN_SIZE, Opt, mi_collect, mi_on_thread_idle, mi_on_thread_idle_end,
-    mi_on_thread_idle_start, mi_process_info, mi_stats,
+    mi_on_thread_idle_start, mi_process_info, mi_stats, mi_thread_stop_sharing_slabs,
 };
 
 /// A heap's record of a block. Null and 0 once the block is freed.

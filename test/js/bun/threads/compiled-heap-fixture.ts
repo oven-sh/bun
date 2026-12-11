@@ -279,6 +279,22 @@ function startAsManyThreadsAsFit() {
   }
 }
 
+function startThreadsInFullCage() {
+  const chains = new Array<Link | null>(1000).fill(null);
+  const steps = new Steps();
+  const body = () => steps.waitFor(1);
+  try {
+    for (let i = 0; ; i++) chains[i % 1000] = new Link(chains[i % 1000]);
+  } catch {}
+  try {
+    for (;;) new Thread(body);
+  } catch (error) {
+    const wasFull = chains.every(chain => chain);
+    chains.fill(null);
+    return [wasFull, nameOf(error), new Thread(fillAndLetGo, linksInMostOfCage).join()];
+  }
+}
+
 function run() {
   switch (process.argv[2]) {
     case "stop":
@@ -293,6 +309,8 @@ function run() {
       return fillCageTogether();
     case "garbage of a blocked thread":
       return fillCageInTurns();
+    case "threads in a full cage":
+      return startThreadsInFullCage();
     case "as many threads as fit":
       return startAsManyThreadsAsFit();
   }

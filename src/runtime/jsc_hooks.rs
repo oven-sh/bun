@@ -1397,6 +1397,9 @@ fn cancel_timers(vm: &VirtualMachine, only: Option<&bun_jsc::ScriptExecutionCont
         // The realm is going (the VM's end, or the end of a test file under `--isolate`), and its
         // connections are closed.
         sql_rare(vm).forget_callbacks();
+        if vm.is_js_thread() {
+            all.event_loop_delay.disable_all();
+        }
     }
     if let Some(context) = only {
         // A graph's context keeps the set of its own live timers.

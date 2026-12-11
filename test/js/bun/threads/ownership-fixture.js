@@ -10,6 +10,7 @@ import http from "node:http";
 import http2 from "node:http2";
 import net from "node:net";
 import { devNull } from "node:os";
+import { monitorEventLoopDelay } from "node:perf_hooks";
 import { DatabaseSync } from "node:sqlite";
 import { Duplex, PassThrough, Readable, Writable } from "node:stream";
 import zlib from "node:zlib";
@@ -323,6 +324,46 @@ const cases = {
     const text = state.response.text();
     hasAsked();
     assert.deepStrictEqual([await wasUsedWhileBlocked, await text], [false, "text"]);
+  },
+
+  async "each Thread samples the delay of its own event loop"() {
+    const [haveEnabled, isDone] = [barrier(3), barrier(2)];
+    const enable = () => {
+      const histogram = monitorEventLoopDelay({ resolution: 1 });
+      histogram.enable();
+      return histogram;
+    };
+    const turning = onThread(async () => {
+      const histogram = enable();
+      haveEnabled();
+      await onThread(() => (enable(), Bun.sleep(1)));
+      for (const { count } = histogram; histogram.count < count + 5;) await Bun.sleep(1);
+      isDone();
+    });
+    const blocked = onThread(() => {
+      const histogram = enable();
+      haveEnabled();
+      isDone();
+      return histogram.count;
+    });
+    haveEnabled();
+    assert.deepStrictEqual(await Promise.all([turning, blocked]), [undefined, 0]);
+  },
+
+  async "the Date header advances while the Thread of another server is blocked"() {
+    const [hasServed, isDone] = [barrier(2), barrier(2)];
+    const withServer = run =>
+      onThread(async () => {
+        using server = Bun.serve({ port: 0, fetch: () => new Response() });
+        await run(async () => (await fetch(server.url)).headers.get("date"));
+      });
+    const blocked = withServer(async date => (await date(), hasServed(), isDone()));
+    hasServed();
+    await withServer(async date => {
+      for (const first = await date(); (await date()) === first;) await Bun.sleep(20);
+    });
+    isDone();
+    await blocked;
   },
 
   async "a download is aborted when its Thread ends"() {

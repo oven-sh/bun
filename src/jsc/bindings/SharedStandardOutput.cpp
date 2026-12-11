@@ -160,6 +160,15 @@ extern "C" void Bun__SharedStandardOutput__waitForBacklog(bool isStderr)
     OutputBacklog::of(isStderr ? 2 : 1).waitUntilEmpty();
 }
 
+void writeAllToSharedStandardError(std::span<const char> bytes)
+{
+    JSC::BlockingScope blocking;
+    Bun__ConsoleObject__lockStream(true);
+    auto unlock = makeScopeExit([] { Bun__ConsoleObject__unlockStream(true); });
+    OutputBacklog::of(2).waitUntilEmpty();
+    writeToStandardDescriptor(2, bytes);
+}
+
 JSC::JSValue writeToSharedStandardOutput(JSC::JSGlobalObject* globalObject, int fd, StandardOutputKind kind, std::span<const char> data)
 {
     JSC::VM& vm = globalObject->vm();

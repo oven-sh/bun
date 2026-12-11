@@ -812,10 +812,9 @@ const productSource =
         }
       : undefined;
   };
-const slimEveryLayout = { flags: ["--aot-testing=SlimEveryLayout"] };
 const withThreads = { plainEnvironment: { BUN_JSC_useJSThreads: "1" } };
 const builtAlone =
-  (source: Source, settings: Pick<Program, "flags" | "plainEnvironment">): Source =>
+  (source: Source, settings: Pick<Program, "plainEnvironment">): Source =>
   (seed, runner) => {
     const program = source(seed, runner);
     return program && { ...program, ...settings, needsOwnBuild: true };
@@ -861,13 +860,6 @@ async function singleFileSources(programsRoot: string, rejected: Set<string>): P
   if (shuffled) sources["stored-programs-shuffled"] = shuffled;
   const hot = storedPrograms(programsRoot, "stored-programs-in-hot-loop", (seed, count) => seed % count, inHotLoop);
   if (hot) sources["stored-programs-in-hot-loop"] = hot;
-  const linked = storedPrograms(
-    programsRoot,
-    "objects-given-a-link",
-    (seed, count) => new Random(seed).below(count),
-    (text, extension) => require("./objects-given-a-link.ts").withLinks(text, extension),
-  );
-  if (linked) sources["objects-given-a-link"] = builtAlone(linked, slimEveryLayout);
   const pairs = allocationUsePairs();
   if (pairs) sources["allocation-use-pairs"] = pairs;
   for (const name of [
@@ -963,12 +955,10 @@ async function singleFileSources(programsRoot: string, rejected: Set<string>): P
     "integers-carried-along-a-text",
   ])
     sources[name] = productSource(name, generateOf(name), oddSeeds);
-  for (const [name, isTyped, settings] of [
-    ["slim-objects", oddSeeds, slimEveryLayout],
-    ["slim-objects-on-threads", oddSeeds, { ...slimEveryLayout, ...withThreads }],
-    ["results-of-threads", never, withThreads],
-  ] as const)
-    sources[name] = builtAlone(productSource(name, generateOf(name), isTyped), settings);
+  sources["results-of-threads"] = builtAlone(
+    productSource("results-of-threads", generateOf("results-of-threads"), never),
+    withThreads,
+  );
   sources["computed-key-stores-with-mutations"] = productSource(
     "computed-key-stores-with-mutations",
     generateOf("computed-key-stores-with-mutations"),

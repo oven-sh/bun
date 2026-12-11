@@ -38,6 +38,8 @@ describe.each([
     "methodsOfRestrictedReceivers",
     "setsFindSubstringsOfWideText",
     "lastIndexOfRegExpThatIsRestrictedLater",
+    "wordsOfViews",
+    "ownPropertyTestAsValue",
     "atomicsOnIntegers",
     "atomicsOnMoreFieldsThanAreRemembered",
     "atomicsSeeChangedObjects",

@@ -17,6 +17,7 @@ import {
   isLinux,
   isMusl,
   isPosix,
+  isRoot,
   isWindows,
   libcPathForDlopen,
   MAX_PATH_BYTES,
@@ -3083,11 +3084,41 @@ it("request body and signal life cycle", async () => {
 }, 30_000);
 
 describe("content-type of a response without a body", () => {
+  // A tee() branch is the program's stream: nothing says that its zero bytes were a string.
+  const closedBranch = async () => {
+    const [branch, other] = new Response("").body!.tee();
+    await other.getReader().closed;
+    return branch;
+  };
+
   it.each([
     ["new Response()", () => new Response()],
     ["Response.redirect()", () => Response.redirect("http://example.com/", 302)],
     ["a 204", () => new Response(null, { status: 204 })],
     ["a 304", () => new Response(null, { status: 304 })],
+    ["new Response(null)", () => new Response(null)],
+    ["an empty Uint8Array", () => new Response(new Uint8Array(0))],
+    ["the stream of an empty Uint8Array", () => new Response(new Response(new Uint8Array(0)).body)],
+    ["an empty Blob", () => new Response(new Blob([]))],
+    ["the stream of an empty Blob", () => new Response(new Blob([]).stream())],
+    ["an empty string with a 204", () => new Response("", { status: 204 })],
+    ["a tee() branch of a string", () => new Response(new Response("hello").body!.tee()[0])],
+    ["a tee() branch of an empty string", () => new Response(new Response("").body!.tee()[0])],
+    ["a tee() branch of an empty string that has closed", async () => new Response(await closedBranch())],
+    [
+      "the Blob of a tee() branch of an empty string",
+      async () => new Response(await new Response(new Response("").body!.tee()[0]).blob()),
+    ],
+    [
+      "the Blob of a tee() branch of an empty string that has closed",
+      async () => new Response(await new Response(await closedBranch()).blob()),
+    ],
+    [
+      // An empty stream does not carry the type of its Blob, and that Blob is not text/plain.
+      "the stream of the Blob of an empty string with another type",
+      async () =>
+        new Response((await new Response("", { headers: { "content-type": "application/json" } }).blob()).stream()),
+    ],
     [
       "an untyped ReadableStream",
       () =>
@@ -3115,6 +3146,92 @@ describe("content-type of a response without a body", () => {
     const res = await globalThis.fetch(`http://127.0.0.1:${server.port}/`);
     await res.arrayBuffer();
     expect(res.headers.get("content-type")).toBe("multipart/form-data");
+  });
+});
+
+// An empty string is a string: https://fetch.spec.whatwg.org/#concept-bodyinit-extract
+describe("content-type of an empty string body", () => {
+  const text = "text/plain;charset=utf-8";
+
+  it.each(["GET", "HEAD"])("is text/plain for %s", async method => {
+    const reused = new Response("");
+    const responses: Record<string, () => Response | Promise<Response>> = {
+      'new Response("")': () => new Response(""),
+      'new Response(new String(""))': () => new Response(new String("") as unknown as string),
+      "a status and headers": () => new Response("", { status: 404, headers: { "x-a": "1" } }),
+      "a promise": async () => new Response(""),
+      "the same Response, first": () => reused,
+      "the same Response, second": () => reused,
+    };
+    using server = Bun.serve({
+      port: 0,
+      routes: { "/static": new Response("") },
+      fetch: req => responses[decodeURIComponent(new URL(req.url).pathname.slice(1))](),
+    });
+
+    const actual: Record<string, unknown> = {};
+    const expected: Record<string, unknown> = {};
+    for (const name of [...Object.keys(responses), "static"]) {
+      const res = await fetch(new URL(encodeURIComponent(name), server.url), { method });
+      actual[name] = { type: res.headers.get("content-type"), length: res.headers.get("content-length") };
+      expected[name] = { type: text, length: "0" };
+      await res.arrayBuffer();
+    }
+    expect(actual).toEqual(expected);
+    expect(reused.bodyUsed).toBe(false);
+  });
+
+  it("HEAD sends it with the framing that the handler's headers give", async () => {
+    using server = Bun.serve({
+      port: 0,
+      fetch: req => new Response("", { headers: Object.fromEntries(new URL(req.url).searchParams) }),
+    });
+    const head = async (query: string) => {
+      const res = await fetch(new URL(query, server.url), { method: "HEAD" });
+      return {
+        type: res.headers.get("content-type"),
+        length: res.headers.get("content-length"),
+        encoding: res.headers.get("transfer-encoding"),
+      };
+    };
+    expect({
+      "Content-Length": await head("?content-length=5"),
+      "Transfer-Encoding": await head("?transfer-encoding=chunked"),
+    }).toEqual({
+      "Content-Length": { type: text, length: "5", encoding: null },
+      "Transfer-Encoding": { type: text, length: null, encoding: "chunked" },
+    });
+  });
+
+  it.each(["", "hello"])("a static route with a null-body status sends none for the string body %j", async body => {
+    const responses = Object.fromEntries([204, 205, 304].map(status => [status, new Response(body, { status })]));
+    using server = Bun.serve({
+      port: 0,
+      routes: Object.fromEntries(Object.entries(responses).map(([status, response]) => ["/" + status, response])),
+      fetch: () => new Response(),
+    });
+    const actual: Record<string, unknown> = {};
+    const expected: Record<string, unknown> = {};
+    for (const [status, response] of Object.entries(responses)) {
+      for (const method of ["GET", "HEAD"]) {
+        const res = await fetch(new URL(status, server.url), { method });
+        actual[`${method} ${status}`] = { status: res.status, type: res.headers.get("content-type") };
+        expected[`${method} ${status}`] = { status: Number(status), type: null };
+      }
+      actual[`headers of ${status}`] = response.headers.get("content-type");
+      expected[`headers of ${status}`] = null;
+    }
+    expect(actual).toEqual(expected);
+  });
+
+  it.each(["GET", "HEAD"])("is the handler's Content-Type for %s when it set one", async method => {
+    using server = Bun.serve({
+      port: 0,
+      fetch: () => new Response("", { headers: { "content-type": "text/html" } }),
+    });
+    const res = await fetch(server.url, { method });
+    await res.arrayBuffer();
+    expect(res.headers.get("content-type")).toBe("text/html");
   });
 });
 
@@ -3253,19 +3370,24 @@ describe("a reader gives the same result whether or not the request body has arr
   });
 });
 
-it.each(["hello", "héllo"])("sends text/plain for the string body %j after .body was read", async body => {
-  const shapes: Record<string, (res: Response) => Response> = {
+it.each(["hello", "héllo", ""])("sends text/plain for the string body %j after .body was read", async body => {
+  const checked = (res: Response) => (res.body, res);
+  const shapes: Record<string, (res: Response) => Response | Promise<Response>> = {
     direct: res => res,
-    checked: res => (res.body, res),
+    checked,
     rewrapped: res => new Response(res.body, res),
     cloned: res => res.clone(),
     "the original of a clone": res => (res.clone(), res),
     "checked, then cloned": res => (res.body, res.clone()),
     "a clone, rewrapped": res => new Response(res.clone().body, res),
+    "checked, then a clone that is checked": res => checked(checked(res).clone()),
+    "checked, cloned, then checked again": res => (checked(res).clone(), checked(res)),
+    "checked, then a clone rewrapped": res => new Response(checked(res).clone().body, res),
+    "the stream of its blob": async res => new Response((await res.blob()).stream()),
   };
   using server = Bun.serve({
     port: 0,
-    routes: { "/static": shapes.checked(new Response(body)) },
+    routes: { "/static": checked(new Response(body)) },
     fetch: req => shapes[decodeURIComponent(new URL(req.url).pathname.slice(1))](new Response(body)),
   });
 
@@ -3277,8 +3399,8 @@ it.each(["hello", "héllo"])("sends text/plain for the string body %j after .bod
     expected[shape] = { type: "text/plain;charset=utf-8", text: body };
   }
   expect(actual).toEqual(expected);
-  expect(shapes.checked(new Response(body)).headers.get("content-type")).toBeNull();
-  expect(shapes.rewrapped(new Response(body)).headers.get("content-type")).toBeNull();
+  expect(checked(new Response(body)).headers.get("content-type")).toBeNull();
+  expect(new Response(new Response(body).body, new Response(body)).headers.get("content-type")).toBeNull();
 });
 
 it("unix socket connection in Bun.serve", async () => {
@@ -3595,7 +3717,8 @@ describe.each([false, true])("error() without a Response (development: %p)", dev
   });
 });
 
-if (process.platform === "linux")
+// Root can bind a port below 1024.
+if (isLinux && !isRoot)
   it("should use correct error when using a root range port(#7187)", () => {
     expect(() => {
       using server = Bun.serve({

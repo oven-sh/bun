@@ -33,13 +33,13 @@ bun_core::declare_scope!(BodyValue, visible);
 // host call cannot stack two `&mut` to the same field.
 #[repr(C)]
 pub(crate) struct Body {
-    pub value: JsCell<Value>, // = Value::Empty,
+    pub value: JsCell<Value>,
 }
 
 impl Default for Body {
     fn default() -> Self {
         Self {
-            value: JsCell::new(Value::Empty),
+            value: JsCell::new(Value::Empty(BodyFacts::empty())),
         }
     }
 }
@@ -175,6 +175,8 @@ pub struct PendingValue {
 
 // `Value` is pooled, and `ValueError` is its largest arm in a release build.
 const _: () = assert!(size_of::<PendingValue>() < size_of::<ValueError>());
+// No arm adds to it: the tag and the facts of `Value::Empty` fit in what `ValueError` leaves free.
+const _: () = assert!(size_of::<Value>() == size_of::<ValueError>());
 
 impl PendingValue {
     pub(crate) fn new(global: &JSGlobalObject) -> Self {
@@ -352,7 +354,10 @@ fn set_type_of_body_blob(blob: &Blob, content_type: blob::BlobContentType, or_el
     if !blob.content_type().is_empty() {
         return;
     }
-    let content_type = if content_type.is_empty() && or_else_text && blob.store.get().is_some() {
+    // An empty string has no store.
+    let has_bytes_or_was_string =
+        blob.store.get().is_some() || blob.body_facts.get().contains(BodyFacts::STRING);
+    let content_type = if content_type.is_empty() && or_else_text && has_bytes_or_was_string {
         bun_http_types::MimeType::TEXT.into()
     } else {
         content_type
@@ -377,7 +382,11 @@ pub(crate) extern "C" fn Body__finishBlobOfStream(
         return;
     };
     let facts = BodyFacts::from_bits_truncate(facts);
-    blob.body_facts.set(facts);
+    blob.body_facts.set(if blob.store.get().is_some() {
+        facts
+    } else {
+        facts.of_empty_stream()
+    });
     // What comes out of the program's own stream has no type unless the program gave it one.
     set_type_of_body_blob(
         &blob,
@@ -449,7 +458,8 @@ pub enum Value {
     InternalBlob(InternalBlob),
     Locked(PendingValue),
     Used,
-    Empty,
+    /// A body of zero bytes. An empty string is still a string ([`BodyFacts::STRING`]).
+    Empty(BodyFacts),
     Error(ValueError),
     Null,
 }
@@ -593,7 +603,8 @@ impl Value {
             Value::InternalBlob(blob) => blob.facts,
             Value::WTFStringImpl(_) => BodyFacts::STRING,
             Value::Locked(locked) => locked.facts,
-            _ => BodyFacts::empty(),
+            Value::Empty(facts) => *facts,
+            Value::Used | Value::Null | Value::Error(_) => BodyFacts::empty(),
         }
     }
 
@@ -724,8 +735,6 @@ impl Value {
         }
     }
 
-    // pub const empty = Value::Empty;
-
     pub(crate) fn to_readable_stream(&mut self, cx: &bun_jsc::JsThread<'_>) -> JsResult<JSValue> {
         jsc::mark_binding();
 
@@ -740,8 +749,7 @@ impl Value {
                 }
                 return self.locked_to_native_stream(cx, false);
             }
-            Value::Empty => ReadableStream::empty(cx.global())?,
-            Value::InternalBlob(_) | Value::Blob(_) | Value::WTFStringImpl(_) => {
+            Value::Empty(_) | Value::InternalBlob(_) | Value::Blob(_) | Value::WTFStringImpl(_) => {
                 let blob = self.use_();
                 blob.resolve_size();
                 let blob_size = blob.size.get();
@@ -772,7 +780,7 @@ impl Value {
         match self {
             Value::Used => ReadableStream::used(cx.global()),
             Value::Null => Ok(JSValue::NULL),
-            Value::Empty => {
+            Value::Empty(_) => {
                 *self = Value::Used;
                 ReadableStream::empty(cx.global())
             }
@@ -870,7 +878,7 @@ impl Value {
             // WTF-backed unless it is empty.
             return Ok(match value.to_bun_string(global_this)?.into_wtf() {
                 Some(str) => Value::WTFStringImpl(str),
-                None => Value::Empty,
+                None => Value::Empty(BodyFacts::STRING),
             });
         }
 
@@ -879,7 +887,7 @@ impl Value {
                 let bytes = buffer.byte_slice();
 
                 if bytes.is_empty() {
-                    return Ok(Value::Empty);
+                    return Ok(Value::Empty(BodyFacts::empty()));
                 }
 
                 // The global allocator aborts on OOM, so a "Failed to clone
@@ -1028,9 +1036,11 @@ impl Value {
             // A zero-length body is spent by a read like any other (`use_as_any_blob` agrees).
             // `Blob::default()` leaves `global_this` `None` which matches the
             // don't-care contract here.
-            Value::Empty => {
+            Value::Empty(facts) => {
+                let blob = Blob::default();
+                blob.body_facts.set(*facts);
                 *self = Value::Used;
-                Blob::default()
+                blob
             }
             _ => Blob::default(),
         }
@@ -1194,7 +1204,8 @@ impl Value {
             // So that the clone's readers reject instead of resolving with an empty body.
             Value::Error(err) => Value::Error(err.dupe(global)),
             Value::Locked(_) => Value::Used,
-            Value::InternalBlob(_) | Value::Used | Value::Empty => Value::Empty,
+            Value::Empty(facts) => Value::Empty(*facts),
+            Value::InternalBlob(_) | Value::Used => Value::Empty(BodyFacts::empty()),
         }
     }
 }

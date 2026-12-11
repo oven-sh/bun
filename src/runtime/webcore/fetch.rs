@@ -1569,7 +1569,7 @@ impl S3StreamWrapper {
                         status_code: 200,
                         ..Default::default()
                     },
-                    Body::new(BodyValue::Empty),
+                    Body::default(),
                     self.url,
                     false,
                 ));

@@ -721,6 +721,30 @@ describe("Content-Encoding of a fetch() Response returned from the handler", () 
     ]);
   });
 
+  test("is dropped from an empty decoded body in every form the body takes", async () => {
+    using upstream = Bun.serve({
+      port: 0,
+      fetch: () => new Response(Bun.gzipSync(""), { headers: { "content-encoding": "gzip" } }),
+    });
+    const shapes: Record<string, (res: Response) => Response | Promise<Response>> = {
+      "direct": res => res,
+      "after .body": res => (res.body, res),
+      "new Response(res.body, res)": res => new Response(res.body, res),
+      "a clone after .body": res => (res.body, res.clone()),
+      "blob().stream()": async res => new Response((await res.blob()).stream(), res),
+    };
+    using proxy = Bun.serve({
+      port: 0,
+      fetch: async req => shapes[decodeURIComponent(new URL(req.url).pathname.slice(1))](await fetch(upstream.url)),
+    });
+    const seen: Record<string, unknown> = {};
+    for (const name of Object.keys(shapes)) {
+      const res = await fetch(new URL(encodeURIComponent(name), proxy.url), { decompress: false });
+      seen[name] = { encoding: res.headers.get("content-encoding"), length: (await res.bytes()).length };
+    }
+    expect(seen).toEqual(Object.fromEntries(Object.keys(shapes).map(name => [name, { encoding: null, length: 0 }])));
+  });
+
   // With `late`, the upstream holds most of the body back until fetch() has resolved.
   let fetched = Promise.withResolvers<void>();
   function serveGzip(late: boolean) {

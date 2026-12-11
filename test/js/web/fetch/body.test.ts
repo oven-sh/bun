@@ -99,6 +99,51 @@ for (const { body, fn } of bodyTypes) {
             expect(await fn(string).text()).toBe(string);
           });
         }
+        // An empty string is a string: https://fetch.spec.whatwg.org/#concept-bodyinit-extract
+        test("blob() of an empty string is text/plain", async () => {
+          const afterBody = <T extends Request | Response>(owner: T) => (owner.body, owner);
+          const closedBranch = async () => {
+            const [branch, other] = fn("").body!.tee();
+            await other.getReader().closed;
+            return branch;
+          };
+          const type = "text/plain;charset=utf-8";
+          expect({
+            "a string": (await fn("hello").blob()).type,
+            "an empty string": (await fn("").blob()).type,
+            "an empty String object": (await fn(new String("") as unknown as string).blob()).type,
+            "a clone": (await fn("").clone().blob()).type,
+            "after .body": (await afterBody(fn("")).blob()).type,
+            "after .body, a clone after .body": (await afterBody(afterBody(fn("")).clone()).blob()).type,
+            "the stream of its blob": (await fn((await fn("").blob()).stream()).blob()).type,
+            "with a Content-Type": (await fn("", { "content-type": "text/x-custom" }).blob()).type,
+            // An empty stream does not carry the type of its Blob, and that Blob is not text/plain.
+            "with a Content-Type, the stream of its blob": (
+              await fn((await fn("", { "content-type": "text/x-custom" }).blob()).stream()).blob()
+            ).type,
+            // A stream that the program made has no type.
+            "a tee() branch": (await fn(fn("").body!.tee()[0]).blob()).type,
+            "a tee() branch that has closed": (await fn(await closedBranch()).blob()).type,
+            "an empty Uint8Array": (await fn(new Uint8Array(0)).blob()).type,
+            "an empty Uint8Array, after .body": (await afterBody(fn(new Uint8Array(0))).blob()).type,
+            "an empty Blob": (await fn(new Blob([])).blob()).type,
+          }).toEqual({
+            "a string": type,
+            "an empty string": type,
+            "an empty String object": type,
+            "a clone": type,
+            "after .body": type,
+            "after .body, a clone after .body": type,
+            "the stream of its blob": type,
+            "with a Content-Type": "text/x-custom",
+            "with a Content-Type, the stream of its blob": "",
+            "a tee() branch": "",
+            "a tee() branch that has closed": "",
+            "an empty Uint8Array": "",
+            "an empty Uint8Array, after .body": "",
+            "an empty Blob": "",
+          });
+        });
       });
       for (const bufferType of bufferTypes) {
         const buffers = [

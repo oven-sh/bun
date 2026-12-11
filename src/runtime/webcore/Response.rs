@@ -48,7 +48,7 @@ impl BodyAbortListener {
         let _context = global.bun_vm().enter_context(self.context);
         if !matches!(
             response.get_body_value(),
-            BodyValue::Used | BodyValue::Error(_) | BodyValue::Null | BodyValue::Empty
+            BodyValue::Used | BodyValue::Error(_) | BodyValue::Null | BodyValue::Empty(_)
         ) {
             // `Locked.readable` is a real `JSC::Weak`: `None` exactly when the stream's source is gone.
             if let BodyValue::Locked(locked) = response.get_body_value() {
@@ -254,7 +254,7 @@ impl Response {
         };
         let decoded = BodyFacts::DECODED
             & match self.get_body_value() {
-                BodyValue::Null | BodyValue::Empty | BodyValue::Used => headers.body_facts(),
+                BodyValue::Null | BodyValue::Empty(_) | BodyValue::Used => headers.body_facts(),
                 body => body.facts(),
             };
         if decoded.is_empty() {
@@ -623,7 +623,7 @@ impl Response {
         // https://github.com/remix-run/remix/blob/db2c31f64affb2095e4286b91306b96435967969/packages/remix-server-runtime/responses.ts#L4
 
         let mut response = Response {
-            body: Body::new(BodyValue::Empty),
+            body: Body::default(),
             init: JsCell::new(Init {
                 status_code: 200,
                 ..Default::default()
@@ -673,7 +673,7 @@ impl Response {
         parts: &InitParts,
     ) -> JsResult<JSValue> {
         let mut response = Response {
-            body: Body::new(BodyValue::Empty),
+            body: Body::default(),
             ..Default::default()
         };
         let str = Self::json_text_of(global_this, json_value)?;

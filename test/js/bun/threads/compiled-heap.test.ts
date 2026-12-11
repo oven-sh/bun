@@ -45,19 +45,19 @@ describe.concurrent.each(["useGC", "collectContinuously", "verifyGC"])("with %s"
 });
 
 describe.concurrent("out of memory", () => {
-    // 60% of what the cage holds. A thread finds no room in a page of the allocator in which another has a live block, and the blocks
+  // 60% of what the cage holds. A thread finds no room in a page of the allocator in which another has a live block, and the blocks
   // of Linux for ARM64 lie in pages of 4 MB. That takes some 14 MB from a cage of any size.
   const [cageInMB, links] = isLinux && isArm64 ? [128, 800_000] : [64, 320_000];
-  const inSmallCage = (name: string) =>
-    run([executable, name, `${links}`], { BUN_JSC_markedBlockCageSizeInMB: `${cageInMB}` });
-
+  // With ASAN every other cell is a red zone.
+  const smallCage = { BUN_JSC_markedBlockCageSizeInMB: `${isASAN ? 2 * cageInMB : cageInMB}` };
+  const inSmallCage = (name: string) => run([executable, name, `${links}`], smallCage);
 
   test("each thread that fills the cage gets an error, and the room comes back", async () => {
-        expect(await inSmallCage("all fill the cage")).toEqual(printing(...Array(4).fill("RangeError"), links));
+    expect(await inSmallCage("all fill the cage")).toEqual(printing(...Array(4).fill("RangeError"), links));
   });
 
   test("the garbage of a blocked thread is room for the others", async () => {
-        expect(await inSmallCage("garbage of a blocked thread")).toEqual(printing(links, links, links));
+    expect(await inSmallCage("garbage of a blocked thread")).toEqual(printing(links, links, links));
   });
 
   test("new Thread() throws while the cage is full", async () => {

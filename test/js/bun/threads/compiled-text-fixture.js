@@ -118,7 +118,7 @@ const cases = {
           for (let r = 0; r < readers.length; r++) {
             for (let m = 0; m < makers.length; m++) {
               const text = (slot.text = makers[m](words));
-              for (let i = round % 16; i--; ) Atomics.add(delay, "count", 1);
+              for (let i = round % 16; i--;) Atomics.add(delay, "count", 1);
               same(readers[r](text, keys[m]), expected[r][m], `reader ${r} of maker ${m}`);
             }
           }
@@ -151,7 +151,13 @@ const cases = {
 
   "threads match with one RegExp"() {
     const literal = /(\d+):(\w+)/;
-    const patterns = [literal, new RegExp(literal.source + "$"), /(?<n>\d+):(\w+)/, /(\d+):(\p{L}+)/u, /(?<=^|\s)(\d+):(\w+)\b/d];
+    const patterns = [
+      literal,
+      new RegExp(literal.source + "$"),
+      /(?<n>\d+):(\w+)/,
+      /(\d+):(\p{L}+)/u,
+      /(?<=^|\s)(\d+):(\w+)\b/d,
+    ];
     const atom = new RegExp([":", "t"].join(""));
     const digits = /\d/g;
     const escapes = { ":": "&colon;", " ": "&nbsp;" };
@@ -173,7 +179,11 @@ const cases = {
         same(atom.exec(text).index, text.indexOf(":"), "atom");
         same(text.match(digits).join(""), String(i), "match");
         same(text.replace(digits, ""), `${text[0]} :${name}`, "remove");
-        same(text.slice(1).replace(/[: ]/g, c => escapes[c]), `&nbsp;${i}&colon;${name}`, "lookup");
+        same(
+          text.slice(1).replace(/[: ]/g, c => escapes[c]),
+          `&nbsp;${i}&colon;${name}`,
+          "lookup",
+        );
         same([...text.matchAll(digits)].length, String(i).length, "matchAll");
       }
     });

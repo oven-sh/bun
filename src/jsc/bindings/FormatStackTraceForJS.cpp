@@ -958,6 +958,10 @@ JSC_DEFINE_HOST_FUNCTION(errorConstructorFuncCaptureStackTrace, (JSC::JSGlobalOb
             }
             RETURN_IF_EXCEPTION(scope, {});
 
+            // Deleting from a prototype can let go of the lock. Then the stack that another thread has stored is the later one.
+            if (JSC::threadsEnabled() && instance->getDirect(vm, vm.propertyNames->stack)) [[unlikely]]
+                return JSC::JSValue::encode(JSC::jsUndefined());
+
             instance->putDirectCustomAccessor(vm, vm.propertyNames->stack, globalObject->m_lazyStackCustomGetterSetter.get(globalObject), JSC::PropertyAttribute::DontEnum | JSC::PropertyAttribute::CustomAccessor | 0);
         }
     } else {

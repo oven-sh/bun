@@ -1910,6 +1910,21 @@ mod tests {
             .unwrap_or(text_len)
     }
 
+    #[unsafe(no_mangle)]
+    unsafe extern "C" fn highway_byte_set_prefix_length(
+        text: *const u8,
+        len: usize,
+        [rows, columns]: &[[u8; 16]; 2],
+    ) -> usize {
+        // SAFETY: the caller passes the pointer and the length of a slice.
+        let text = unsafe { core::slice::from_raw_parts(text, len) };
+        text.iter()
+            .take_while(|&&byte| {
+                rows[usize::from(byte >> 4)] & columns[usize::from(byte & 15)] != 0
+            })
+            .count()
+    }
+
     /// Returns the next JSON string in `text` and advances `text` past it.
     fn json_string(text: &mut &'static str) -> Option<String> {
         let start = strings::index_of_char_usize(text.as_bytes(), b'"')?;

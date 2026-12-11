@@ -39,9 +39,36 @@ describe.concurrent("a recursion that neither loops nor allocates", () => {
 });
 
 describe.concurrent.each(["useGC", "collectContinuously", "verifyGC"])("with %s", option => {
-  const names = ["young cells in old ones", "cells of other threads in frames", "trees that are passed around"];
+  const names = [
+    "young cells in old ones",
+    "cells of other threads in frames",
+    "trees that are passed around",
+    "cells that change owners",
+    "values in a large WeakMap",
+    "cells behind cached properties",
+  ];
   test.each(names)("%s stay alive", async name => {
     expect(await run([executable, name], { ["BUN_JSC_" + option]: "1" })).toEqual(printing(0, 0, 0, 0));
+  });
+  test.each(names)("%s stay alive when they are marked in batches", async name => {
+    const env = { ["BUN_JSC_" + option]: "1", BUN_JSC_minBytesToMarkInBatches: "0" };
+    expect(await run([executable, name], env)).toEqual(printing(0, 0, 0, 0));
+  });
+});
+
+test.concurrent.each([
+  [false, {}],
+  [true, { BUN_JSC_minBytesToMarkInBatches: "0" }],
+  [true, { BUN_JSC_minBytesToMarkInBatches: "0", BUN_JSC_numberOfGCMarkers: "1" }],
+])("a small heap is marked in batches: %p with %j", async (inBatches, env) => {
+  const { stdout, stderr, exitCode } = await run([executable, "cells that change owners"], {
+    ...env,
+    BUN_JSC_logGC: "1",
+  });
+  expect({ stdout, inBatches: stderr.includes("in batches"), exitCode }).toEqual({
+    stdout: "[0,0,0,0]",
+    inBatches,
+    exitCode: 0,
   });
 });
 

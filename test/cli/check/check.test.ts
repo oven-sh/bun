@@ -9589,6 +9589,22 @@ export const n: number = f;
       expect(exitCode).toBe(1);
     });
 
+    // Two elements that read the same property add one member to the default. It has the type of the last one.
+    test("two elements with the same name add one member to the default of a destructured parameter", async () => {
+      using dir = project({
+        "a.ts": `export function f({ a = 1, a: b = "s" } = {}) { return [a, b]; }
+f({ a: 1 });
+export const n: number = f;
+`,
+      });
+      const { stdout, exitCode } = await check(dir);
+      expect(stdout).toMatchInlineSnapshot(`
+        "a.ts(2,5): error TS2322: Type 'number' is not assignable to type 'string'.
+        a.ts(3,14): error TS2322: Type '({ a, a: b }?: { a?: string | undefined; }) => (string | number)[]' is not assignable to type 'number'."
+      `);
+      expect(exitCode).toBe(1);
+    });
+
     test("qualifies two types that share a name with `import(...)` in the message", async () => {
       using dir = project({
         "a.ts": `import { use } from "one";

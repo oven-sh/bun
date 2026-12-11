@@ -5168,6 +5168,8 @@ impl<'p, 's> Checker<'p, 's> {
                     self.compose_mapper_of_prop(&mut prop, mapper);
                     shape.props.push(prop);
                 }
+                // `members.Set`: of two elements with the same name, the last one is the member.
+                let mut padded_indexes: FxHashMap<Atom, usize> = FxHashMap::default();
                 for (name, value, default) in missing_elements {
                     let ty = self.type_from_binding_element(
                         file,
@@ -5176,13 +5178,18 @@ impl<'p, 's> Checker<'p, 's> {
                         IncludePatternInType::No,
                         ReportErrors::No,
                     );
-                    shape.props.push(Prop {
+                    let padded = Prop {
                         name,
                         flags: PropFlags::OPTIONAL,
                         source: PropSource::Type(ty),
                         mapper: MapperId::IDENTITY,
                         name_type: TypeId::UNRESOLVED,
-                    });
+                    };
+                    let index = *padded_indexes.entry(name).or_insert(shape.props.len());
+                    match shape.props.get_mut(index) {
+                        Some(earlier) => *earlier = padded,
+                        None => shape.props.push(padded),
+                    }
                 }
                 for info in self.structured(members).index_infos() {
                     let value = self.instantiate(info.value, members.mapper);

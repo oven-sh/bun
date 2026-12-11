@@ -9177,6 +9177,26 @@ export const T = type({ top: "number", deep: { first: "string", second: "number"
       expect(exitCode).toBe(1);
     });
 
+    // `getExpandedParameters` puts the elements of the tuple in place of the rest parameter. The scope of the printed
+    // signature then has the parameter's own name, if the tuple has an element, and no name that a pattern binds.
+    test("isolatedDeclarations: a type can't name what a rest parameter of tuple type binds", async () => {
+      using dir = project({
+        "rest.ts": `export const first = (...[a, b]: [number, string]): typeof a => a;
+export const empty = (...args: []): typeof args => args;
+export const method = { m(...[a, b]: [number, string]): typeof a { return a; } };
+export const array = (...[a, b]: string[]): typeof a => a;
+export const named = (...args: [number, string]): typeof args => args;
+`,
+      });
+      const { stdout, exitCode } = await check(dir, isolatedDeclarations);
+      expect(stdout).toMatchInlineSnapshot(`
+        "rest.ts(1,60): error TS9039: Type containing private name 'a' can't be used with --isolatedDeclarations.
+        rest.ts(2,44): error TS9039: Type containing private name 'args' can't be used with --isolatedDeclarations.
+        rest.ts(3,64): error TS9039: Type containing private name 'a' can't be used with --isolatedDeclarations."
+      `);
+      expect(exitCode).toBe(1);
+    });
+
     test("reports TS7022 because printing `[Symbol.iterator]` resolves the type of every variable in scope", async () => {
       using dir = project({
         "tsconfig.json": `{"compilerOptions":{"strict":true,"noEmit":true,"target":"esnext","module":"esnext","moduleResolution":"bundler","lib":["esnext"],"types":[],"skipLibCheck":true}}`,

@@ -501,7 +501,7 @@ impl<'p> Printer<'_, 'p, '_> {
                 params,
                 returns,
             } => {
-                let outer_scope = self.enter_scope_of_function(file, *func);
+                let outer_scope = self.enter_scope_of_function(file, *func, true);
                 let head = self.pseudo_signature_head(file, *func, params);
                 let returns = self.pseudo_type_to_node(file, returns);
                 self.leave_scope(&outer_scope);
@@ -802,7 +802,7 @@ impl<'p> Printer<'_, 'p, '_> {
                     returns,
                 } => {
                     let name = self.pseudo_property_name(file, element.prop, !is_const);
-                    let outer_scope = self.enter_scope_of_function(file, *func);
+                    let outer_scope = self.enter_scope_of_function(file, *func, true);
                     let head = self.pseudo_signature_head(file, *func, params);
                     let returns = self.pseudo_type_to_node(file, returns);
                     self.leave_scope(&outer_scope);
@@ -1412,7 +1412,7 @@ impl<'p> Printer<'_, 'p, '_> {
                 Node::new(join_nodes(nodes, b" & ", TYPE_OPERATOR), INTERSECTION)
             }
             TypeNodeKind::Fn(f) => {
-                let outer_scope = self.enter_scope_of_function(file, f);
+                let outer_scope = self.enter_scope_of_function(file, f, false);
                 let head = self.visit_signature_head(file, f);
                 let returned = self.visit_existing_type_node(file, hir[f].ret, 0);
                 self.leave_scope(&outer_scope);
@@ -1463,7 +1463,7 @@ impl<'p> Printer<'_, 'p, '_> {
                     let outer_scope = hir[m]
                         .func
                         .some()
-                        .map(|f| self.enter_scope_of_function(file, f));
+                        .map(|f| self.enter_scope_of_function(file, f, false));
                     let element = self.visit_type_element(file, m, scope);
                     if let Some(outer_scope) = outer_scope {
                         self.leave_scope(&outer_scope);
@@ -1653,17 +1653,37 @@ impl<'p> Printer<'_, 'p, '_> {
         visited
     }
 
-    /// `enterNewScope` for the function-like `f`. Pass the result to `leave_scope`.
-    fn enter_scope_of_function(&mut self, file: FileId, f: FnId) -> OuterScope {
+    /// `enterNewScope` for the function-like `f`. Pass the result to `leave_scope`. `expands_rest`:
+    /// the caller is `pseudoTypeToNode`, which passes the `getExpandedParameters` of the signature.
+    /// There the elements of a rest parameter of tuple type stand for it, and they have no
+    /// declaration.
+    fn enter_scope_of_function(&mut self, file: FileId, f: FnId, expands_rest: bool) -> OuterScope {
         let function = self.c.hir(file)[f];
-        let parameters: Vec<Option<(FileId, ParamId)>> =
+        let declared: Vec<Option<(FileId, ParamId)>> =
             function.params.iter().map(|p| Some((file, p))).collect();
         let type_parameters: Vec<TypeId> = function
             .type_params
             .iter()
             .map(|tp| self.c.declared_type_of_type_parameter(file, tp))
             .collect();
-        self.enter_new_scope(&parameters, &type_parameters, None, MapperId::IDENTITY)
+        let mut expanded = declared.clone();
+        if expands_rest
+            && let Some(&Some((_, rest))) = declared.last()
+            && self.c.hir(file)[rest].flags.contains(Flags::REST)
+        {
+            let rest_type = self.c.type_of_param(file, rest);
+            if let TypeData::Tuple { flags, .. } = self.c.data(rest_type) {
+                let elements = flags.len();
+                expanded.pop();
+                expanded.resize(expanded.len() + elements, None);
+            }
+        }
+        self.enter_new_scope(
+            &expanded,
+            &type_parameters,
+            Some(&declared),
+            MapperId::IDENTITY,
+        )
     }
 
     /// `trackExistingEntityName(node.Name())` for the `TypeParameterDeclaration` `tp`. A missing

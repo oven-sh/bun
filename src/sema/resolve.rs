@@ -2052,6 +2052,9 @@ struct Outcome<'a> {
     /// Targets of `imports` refer to each other deeper than the stack allows. typescript-go crashes
     /// on that. Here the search ends without a result.
     is_out_of_stack: Cell<bool>,
+    /// `unclaimedCandidate`: the first file that the search skipped because it has a content mapper's extension and no
+    /// mapper reads it, under the name it would be loaded with.
+    unclaimed_candidate: RefCell<Option<Vec<u8>>>,
 }
 
 /// `resolutionState`: the parameters of a lookup.
@@ -2088,6 +2091,9 @@ struct Look<'a> {
     all_features: bool,
     /// `resolvePackageDirectoryOnly`
     resolve_package_directory_only: bool,
+    /// `shouldResolveSymlink`, as far as the name that's being resolved decides it: symlinks are followed, and the name
+    /// isn't a path. A file that such a name resolves to in a `node_modules` is loaded under its real path.
+    resolves_symlinks: bool,
     /// Follows the rules of the `resolve` 2.0 package under eslint-import-resolver-node instead of
     /// TypeScript's: see [`Resolver::resolve_as_require`].
     as_require: bool,
@@ -2316,8 +2322,9 @@ struct Caches<'h> {
     dirs: Memo<&'h [u8], bool>,
     files: Memo<&'h [u8], bool>,
     /// The results of `resolve_module_name`. The key is `Resolver::redirect`, the directory, `//`, the mode as a digit, and
-    /// the specifier. No directory contains `//`.
-    resolved: Memo<&'h [u8], Option<ResolvedModule<'h>>>,
+    /// the specifier. No directory contains `//`. `Err`: the name isn't resolved, and this is its
+    /// `UnclaimedContentMapperFile`.
+    resolved: Memo<&'h [u8], Result<ResolvedModule<'h>, Option<&'h [u8]>>>,
     /// `knownSymlinks.Directories`: the symlink target of a package directory in `node_modules`.
     /// `None`: it isn't a symlink.
     linked_packages: Memo<&'h [u8], Option<&'h [u8]>>,
@@ -3067,7 +3074,7 @@ impl<'h> Resolver<'h> {
         if tracer.is_none()
             && let Some(&known) = self.caches.resolved.get_ref(key.as_slice())
         {
-            return known;
+            return known.ok();
         }
         let outcome = Outcome::default();
         let look = self.look(mode, true, &outcome);
@@ -3113,7 +3120,28 @@ impl<'h> Resolver<'h> {
             }
             return found;
         }
-        *self.caches.resolved.insert_ref(self.keep(&key), found)
+        let found = found.ok_or_else(|| {
+            let unclaimed = outcome.unclaimed_candidate.take();
+            unclaimed.map(|path| self.keep(&path))
+        });
+        self.caches.resolved.insert_ref(self.keep(&key), found).ok()
+    }
+
+    /// `ResolvedModule.UnclaimedContentMapperFile` of a name that `resolve_module_name` has found to resolve to
+    /// nothing: the first file that the search skipped because it has a content mapper's extension and no mapper reads
+    /// it.
+    pub fn unclaimed_content_mapper_file_of(
+        &self,
+        spec: &[u8],
+        from: &[u8],
+        mode: ResolutionMode,
+    ) -> Option<&'h [u8]> {
+        if self.options.content_mappers.is_empty() {
+            return None;
+        }
+        let key = resolution_key(self.redirect, spec, from, mode);
+        let known = self.caches.resolved.get_ref(key.as_slice())?;
+        known.as_ref().err().copied().flatten()
     }
 
     /// `resolve_module_name`, plus `PackageId.String()`, which is `None` if `PackageId.Name` is empty.
@@ -3243,6 +3271,7 @@ impl<'h> Resolver<'h> {
             ignores_exports: false,
             all_features: self.options.forbids_self_name_references && mode != ResolutionMode::None,
             resolve_package_directory_only: false,
+            resolves_symlinks: false,
             as_require: false,
             as_import: false,
         }
@@ -3336,6 +3365,10 @@ impl<'h> Resolver<'h> {
         // `createResolvedModuleHandlingSymlink`: a file that a non-relative name resolves to in a
         // package is replaced by its real path.
         let follows_links = !self.options.preserve_symlinks && !is_relative(spec);
+        let look = Look {
+            resolves_symlinks: follows_links,
+            ..look
+        };
         let real = |found: Vec<u8>| {
             let is_in_package = strings::contains(&found, b"/node_modules/");
             look.outcome.is_external.set(is_in_package);
@@ -3591,7 +3624,11 @@ impl<'h> Resolver<'h> {
         // `ResolvedTypeReferenceDirective` has no `ResolvedUsingTsExtension`.
         let outcome = Outcome::default();
         let look = self.look(mode, false, &outcome);
-        let look = Look { tracer, ..look };
+        let look = Look {
+            tracer,
+            resolves_symlinks: !self.options.preserve_symlinks && !is_relative(name),
+            ..look
+        };
         // `GetEffectiveTypeRoots`
         let from_config = self.options.type_roots.is_some();
         let roots = match &self.options.type_roots {
@@ -3903,10 +3940,16 @@ impl<'h> Resolver<'h> {
         if path.ends_with(b"/") {
             return None;
         }
-        // `tryFileLookup`
+        // `tryFileLookup`. A file that no content mapper reads is skipped, and the search goes on.
         let lookup = |path: &[u8]| {
             let exists =
                 self.is_file(path) || self.source_of_project_reference_redirect(path).is_some();
+            if exists && let Some(unclaimed) = self.unclaimed_content_mapper_file(path, look) {
+                look.trace(18140, &[Arg::Path(&unclaimed)]);
+                let mut first = look.outcome.unclaimed_candidate.borrow_mut();
+                first.get_or_insert(unclaimed);
+                return false;
+            }
             look.trace(if exists { 6097 } else { 6096 }, &[Arg::Path(path)]);
             exists
         };
@@ -3929,6 +3972,21 @@ impl<'h> Resolver<'h> {
         look.outcome.package_id.replace(None);
         look.outcome.has_original_path.set(false);
         Some(found)
+    }
+
+    /// `unclaimedContentMapperFile`: returns the name that the existing file at `path` would be loaded with, if it has
+    /// a content mapper's extension and no mapper reads it. An `include` matches the name a file is loaded with, which
+    /// is the real path of a file that a package name resolves to.
+    fn unclaimed_content_mapper_file(&self, path: &[u8], look: Look) -> Option<Vec<u8>> {
+        let mapper_files = &self.options.content_mapper_file_matcher;
+        if !mapper_files.has_registered_extension(path) {
+            return None;
+        }
+        let loaded = match look.resolves_symlinks && strings::contains(path, b"/node_modules/") {
+            true => self.real_path(path, look),
+            false => path.to_vec(),
+        };
+        mapper_files.is_unclaimed(&loaded).then_some(loaded)
     }
 
     /// `projectReferenceDtsFakingVfs.FileExists`: the source file from which a referenced project

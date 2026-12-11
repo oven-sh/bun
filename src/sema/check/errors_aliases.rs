@@ -1235,6 +1235,12 @@ impl Checker<'_, '_> {
             self.error_at(at, code, &[Arg::Atom(spec), Arg::Path(path)]);
             return false;
         }
+        // `UnclaimedContentMapperFile`: the file is there, but no content mapper reads it.
+        if let Some(path) = resolved_file_name_in(&importing.unclaimed_imports) {
+            let path = self.atoms().bytes(path);
+            self.error_at(at, 18140, &[Arg::Path(path)]);
+            return false;
+        }
         let mut extensionless = importing.extensionless_imports.iter();
         if !options.resolve_json_module && file_extension_is(text, b".json") {
             self.error_at(at, 2732, &[Arg::Atom(spec)]);

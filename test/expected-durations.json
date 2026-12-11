@@ -16,6 +16,42 @@
       "windows-aarch64": "windows-aarch64-11-test-bun"
     }
   },
+  "aot/a-mock-of-a-built-in-module-that-an-earlier-test-file-spied-on.test.ts": {
+    "default": 5000,
+    "asan": 14000
+  },
+  "aot/a-mock-over-what-a-helper-mocked-during-the-load.test.ts": {
+    "default": 5000,
+    "asan": 14000
+  },
+  "aot/a-mocked-file-and-a-mocked-file-that-it-imports.test.ts": {
+    "default": 5000,
+    "asan": 14000
+  },
+  "aot/a-preloads-mock-after-its-hook-mocked-a-test-files-mock.test.ts": {
+    "default": 5000,
+    "asan": 14000
+  },
+  "aot/a-preloads-mock-of-a-data-file-after-a-test-file-that-imported-it-as-text.test.ts": {
+    "default": 5000,
+    "asan": 14000
+  },
+  "aot/a-spy-on-a-built-in-module-is-read-by-what-is-first-imported-after-a-reset.test.ts": {
+    "default": 5000,
+    "asan": 14000
+  },
+  "aot/a-spy-on-a-built-in-module-is-read-by-what-is-imported-after-a-reset.test.ts": {
+    "default": 5000,
+    "asan": 14000
+  },
+  "aot/a-test-mocks-what-a-hook-of-a-preload-mocked-through-its-original.test.ts": {
+    "default": 5000,
+    "asan": 14000
+  },
+  "aot/an-import-of-a-data-file-that-had-begun-before-its-mock.test.ts": {
+    "default": 5000,
+    "asan": 14000
+  },
   "aot/console-log-of-objects-that-lost-many-keys.test.ts": {
     "default": 2500,
     "asan": 10000
@@ -35,6 +71,10 @@
   "aot/cells-lie-apart-by-kind.test.ts": {
     "default": 2000,
     "asan": 8000
+  },
+  "aot/the-end-of-a-mock-over-a-preloads-mock-that-throws.test.ts": {
+    "default": 5000,
+    "asan": 14000
   },
   "aot/transpiler-parity-5.test.ts": {
     "default": 17000,
@@ -51817,6 +51857,38 @@
   "aot/a-default-and-a-choice-behind-it.test.ts": {
     "default": 1700,
     "asan": 6800
+  },
+  "aot/a-field-that-comes-back-to-its-slot-is-read-as-plain-bun-reads-it.test.ts": {
+    "default": 5000,
+    "asan": 14000
+  },
+  "aot/a-key-joined-in-front-of-a-call-is-found-as-plain-bun-finds-it.test.ts": {
+    "default": 5000,
+    "asan": 14000
+  },
+  "aot/a-field-that-comes-back-as-undefined-or-null-is-read-as-plain-bun-reads-it.test.ts": {
+    "default": 5000,
+    "asan": 14000
+  },
+  "aot/a-helper-mocks-what-is-loaded-beside-it.test.ts": {
+    "default": 5000,
+    "asan": 14000
+  },
+  "aot/a-mock-of-a-data-file-that-was-imported-as-text.test.ts": {
+    "default": 5000,
+    "asan": 14000
+  },
+  "aot/a-mock-over-a-preloads-mock-of-a-package.test.ts": {
+    "default": 5000,
+    "asan": 14000
+  },
+  "aot/a-mock-over-what-a-hook-of-a-preload-gave.test.ts": {
+    "default": 5000,
+    "asan": 14000
+  },
+  "aot/a-preloads-mock-of-a-built-in-module-after-a-reset.test.ts": {
+    "default": 5000,
+    "asan": 14000
   },
   "aot/a-program-that-a-signal-ends-is-judged-at-once.test.ts": {
     "default": 5800,

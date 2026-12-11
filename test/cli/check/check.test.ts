@@ -12372,6 +12372,39 @@ export const c5 = N.E.A ? 1 : 2;
       expect(exitCode).toBe(1);
     });
 
+    // `evaluateEntity` evaluates `E["x"]` only if `x` is an enum member. What a namespace merged with `E` exports has no
+    // constant value, and neither TS2565 nor TS2651 is reported for it. The expected output is tsc's.
+    test("an element access on an enum is a constant only if it names a member, not an export of a merged namespace", async () => {
+      using dir = project({
+        "a.ts": `enum Later { A = Later["C"], B = Later["f"], V = Later["v"], Next }
+namespace Later { export class C {} export function f() {} export var v = 1; }
+namespace Types { export interface I {} }
+enum Types { A = Types["I"] }
+enum Own { A }
+namespace Own { export const x = Own["x"]; }
+export const own = \`\${Own.x}\`;
+export const early: never = \`\${Merged["C"]}\`;
+enum Merged { A = 1, B = Merged["A"] }
+namespace Merged { export class C {} }
+export const member: never = \`\${Merged["B"]}\`;
+`,
+      });
+      const { stdout, exitCode } = await check(dir);
+      expect(stdout).toMatchInlineSnapshot(`
+        "a.ts(1,18): error TS18033: Type 'typeof C' is not assignable to type 'number' as required for computed enum member values.
+        a.ts(1,34): error TS18033: Type '() => void' is not assignable to type 'number' as required for computed enum member values.
+        a.ts(1,62): error TS1061: Enum member must have initializer.
+        a.ts(4,18): error TS7053: Element implicitly has an 'any' type because expression of type '"I"' can't be used to index type 'typeof Types'.
+          Property 'I' does not exist on type 'typeof Types'.
+        a.ts(4,24): error TS7015: Element implicitly has an 'any' type because index expression is not of type 'number'.
+        a.ts(6,30): error TS7022: 'x' implicitly has type 'any' because it does not have a type annotation and is referenced directly or indirectly in its own initializer.
+        a.ts(8,14): error TS2322: Type 'string' is not assignable to type 'never'.
+        a.ts(8,32): error TS2450: Enum 'Merged' used before its declaration.
+        a.ts(11,14): error TS2322: Type '"1"' is not assignable to type 'never'."
+      `);
+      expect(exitCode).toBe(1);
+    });
+
     test("narrows a property in a union that has a member with a template literal index signature", async () => {
       using dir = project({
         "a.ts": `type A = { k: "a"; v: string } | { k: "b"; v: number };

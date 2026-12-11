@@ -729,9 +729,11 @@ impl<'p, 's> Checker<'p, 's> {
             if is_parenthesized(hir, index) || !is_entity_name_expression(hir, obj) {
                 return no_value;
             }
+            // A namespace that merges with the enum exports what isn't a member.
             if let Some(root) = self.resolve_entity_name_expression(file, obj, SymFlags::VALUE)
                 && files.flags(root).intersects(SymFlags::ENUM)
                 && let Some(member) = files.export(root, name)
+                && files.flags(member).contains(SymFlags::ENUM_MEMBER)
             {
                 return Entity::Result(self.evaluate_enum_member(file, e, member, location));
             }
@@ -794,8 +796,8 @@ impl<'p, 's> Checker<'p, 's> {
                 ..Evaluated::number(0.0)
             };
         }
-        // `E["x"]` is any export of `E`. `getEnumMemberValue` of what a merged namespace exports
-        // panics.
+        // What merges with an enum member (an alias, a namespace without values) has no value
+        // declaration.
         let Decl::EnumMember(member) = declaration else {
             return Evaluated::default();
         };

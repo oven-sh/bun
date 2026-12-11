@@ -1592,10 +1592,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                     );
                     self.import_records.items_mut()[import_record_index as usize]
                         .flags
-                        .set(
-                            bun_ast::ImportRecordFlags::HANDLES_IMPORT_ERRORS,
-                            handles_import_errors,
-                        );
+                        .insert(bun_ast::ImportRecordFlags::WAS_ORIGINALLY_REQUIRE);
 
                     // Note that this symbol may be completely removed later.
                     let path_name = fs::PathName::init(pathname);

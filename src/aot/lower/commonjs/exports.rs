@@ -10,7 +10,8 @@ use crate::builtins::Resolved;
 use crate::builtins::id::BuiltinId;
 use crate::ir::generated::NullishAccess;
 use crate::ir::{
-    BlockId, FunctionKey, ModuleId, TypeId, TypeTable, ValueId, VariableId, VariableKey,
+    BlockId, FunctionKey, LocalVariable, ModuleId, TypeId, TypeTable, ValueId, VariableId,
+    VariableKey,
 };
 use crate::lower::captures::Capture;
 use crate::lower::member::{Holder, PropertyName, Reference};
@@ -483,8 +484,10 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
             return Some((emit_member_read(self, found.member)?, base));
         }
         let as_written = self.create_unlikely_block();
+        let uses_threads = self.file.inputs.options.uses_threads;
+        let found_unset = uses_threads.then(|| self.builder.create_variable(None));
         if may_be_undefined {
-            self.leave_if_unset(base, TypeTable::UNDEFINED, as_written);
+            self.leave_if_unset(base, TypeTable::UNDEFINED, as_written, found_unset);
         }
         for &holder in &found.holders {
             let variable = self.file.ensure_variable(VariableKey::Symbol(holder));
@@ -493,21 +496,38 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
                 InitialState::Undefined => TypeTable::UNDEFINED,
                 InitialState::Uninitialized | InitialState::Initialized => TypeTable::ABSENT,
             };
-            self.leave_if_unset(held, unset, as_written);
+            self.leave_if_unset(held, unset, as_written, found_unset);
         }
         let value = emit_member_read(self, found.member)?;
         let done = self.create_block();
         self.jump(done);
         self.continue_in(as_written);
         let thrown = member::emit_member_read(self, access, base, property);
+        if let (Some(found_unset), Some(holder)) = (found_unset, found.holders.first()) {
+            // Another thread has set the variable since the test. The read counts as made before that.
+            let unset = self.builder.read_variable(found_unset);
+            let name = self.file.bound.symbol(holder.id).name;
+            let value = self.emit_initialization_check(unset, holder.id, name);
+            let member = None;
+            self.test_holder(Some(Holder { value, member }), NullishAccess::Read);
+        }
         self.builder.throw(thrown);
         self.continue_in(done);
         Some((value, base))
     }
 
-    fn leave_if_unset(&mut self, value: ValueId, unset: TypeId, exit: BlockId) {
+    fn leave_if_unset(
+        &mut self,
+        value: ValueId,
+        unset: TypeId,
+        exit: BlockId,
+        found_unset: Option<LocalVariable>,
+    ) {
         let split = self.split_on_type(value, unset);
         self.builder.switch_to(split.taken);
+        if let Some(found_unset) = found_unset {
+            self.builder.write_variable(found_unset, split.taken_value);
+        }
         self.jump(exit);
         self.builder.switch_to(split.not_taken);
     }

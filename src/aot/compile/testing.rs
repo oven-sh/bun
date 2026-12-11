@@ -492,6 +492,7 @@ fn with_loaded_bind_input<R>(
         let known_helpers = KnownHelpers::compute_below_added_names(
             application.files(),
             &contents.names_added_to_builtins,
+            build.uses_js_threads(),
             &in_parallel,
         );
         let run_of_library = crate::test_runs::RunContents::default();

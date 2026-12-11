@@ -24,6 +24,7 @@ const helpers = /* js */ `
 `;
 
 const four = <T>(value: T) => [value, value, value, value];
+const many = Array.from({ length: 200 }, (_, index) => `lib${index}.cjs`);
 
 /** The default export of main.mjs is compared. Every file has the helpers. */
 const cases: [name: string, files: Record<string, string>, expected: unknown][] = [
@@ -36,6 +37,18 @@ const cases: [name: string, files: Record<string, string>, expected: unknown][] 
       "lib.cjs": `ran("lib"); until("all", 4); exports.value = 1;`,
     },
     [four(1), { lib: 1 }],
+  ],
+  [
+    "threads require many CommonJS modules at once",
+    {
+      "main.mjs": `
+        import loads from "./loads.cjs";
+        const sums = inParallel(i => (until("all", 4), (i & 1 ? loads.toReversed() : loads).reduce((sum, load) => sum + load(), 0)));
+        export default [sums, Object.keys(runs).length, [...new Set(Object.values(runs))]];`,
+      "loads.cjs": `module.exports = [${many.map(name => `() => require("./${name}").value`)}];`,
+      ...Object.fromEntries(many.map(name => [name, `ran("${name}"); exports.value = 1;`])),
+    },
+    [four(many.length), many.length, [1]],
   ],
   [
     "an ES module is evaluated once",

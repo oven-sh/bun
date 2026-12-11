@@ -2111,6 +2111,7 @@ impl<'p, 's> Checker<'p, 's> {
         context: &mut Box<Inference>,
     ) -> MapperId {
         let (file, call, args) = (s.file, s.call, s.args);
+        context.is_of_call = true;
         if let CallLike::Jsx(j) = s.node
             && self.hir(file)[j].tag.is_some()
         {
@@ -2220,6 +2221,7 @@ impl<'p, 's> Checker<'p, 's> {
                 // `returnMapper`, which instantiates the contextual types of the arguments. At this priority its
                 // candidates are alternatives: several make a union, and the constraint removes those it rejects.
                 let mut return_context = Inference::for_params(&context.params, Some(signature));
+                return_context.is_of_call = true;
                 return_context.any_default = context.any_default;
                 return_context.no_constraint_checks = context.no_constraint_checks;
                 let return_source_type = match outer_context {

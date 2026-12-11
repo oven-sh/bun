@@ -1902,12 +1902,28 @@ impl<'p, 's> Checker<'p, 's> {
             self.error_at(right, 2540, &[Arg::Bytes(&text)]);
             return (TypeId::ERROR, may_short_circuit);
         }
+        self.note_property_type_asked(prop, declared);
         // The access ends with its name.
         let right = (file, name_pos, hir[e].end);
         (
             self.get_flow_type_of_access_expression(file, e, prop, declared, right, target),
             may_short_circuit,
         )
+    }
+
+    /// `note_member_type_asked`, for `getTypeOfSymbol(prop)` in the check of `a.b` or `a[b]`. An optional method is in a
+    /// union with `undefined`.
+    #[inline]
+    fn note_property_type_asked(&mut self, prop: Option<&Prop>, declared: TypeId) {
+        match prop {
+            Some(prop) if prop.flags.contains(PropFlags::OPTIONAL) => {
+                for &member in self.parts(declared) {
+                    self.note_member_type_asked(member);
+                }
+            }
+            Some(_) => self.note_member_type_asked(declared),
+            None => {}
+        }
     }
 
     /// `isUncheckedJSSuggestion(node, suggestion, true)`, where `suggestion` is `ty.symbol`.
@@ -2303,6 +2319,7 @@ impl<'p, 's> Checker<'p, 's> {
             }
             None => None,
         };
+        self.note_property_type_asked(prop, declared);
         let index_expression = (
             file,
             self.start_of(file, index),

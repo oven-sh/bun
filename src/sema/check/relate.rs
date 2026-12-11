@@ -5628,7 +5628,7 @@ impl<'p, 's> Checker<'p, 's> {
     /// `isDeeplyNestedType`. True if `stack` contains `max_depth` instantiations of the declaration
     /// that `t` is an instantiation of, each created later than the previous one. A homomorphic
     /// mapped type is as deeply nested as the type it's applied to. `stacks` are the source stack
-    /// and the target stack, and `stack` is the source stack if `is_source`.
+    /// and the target stack, and `stack` is the source stack if `is_source`. `by_request`: see `is_at_least_as_new`.
     #[inline]
     pub(super) fn is_deeply_nested_type(
         &mut self,
@@ -5636,9 +5636,10 @@ impl<'p, 's> Checker<'p, 's> {
         stacks: [&[(TypeId, u32)]; 2],
         is_source: bool,
         max_depth: usize,
+        by_request: bool,
     ) -> bool {
         stacks[usize::from(!is_source)].len() >= max_depth
-            && self.is_deeply_nested_among(t, stacks, is_source, &[], max_depth)
+            && self.is_deeply_nested_among(t, stacks, is_source, &[], max_depth, by_request)
     }
 
     /// `isDeeplyNestedType(source, sourceStack, sourceDepth, 10)` for a conditional type. On the way into
@@ -5675,6 +5676,7 @@ impl<'p, 's> Checker<'p, 's> {
         is_source: bool,
         known: &[OnStack],
         max_depth: usize,
+        by_request: bool,
     ) -> bool {
         let stack = stacks[usize::from(!is_source)];
         if stack.len() < max_depth {
@@ -5683,9 +5685,9 @@ impl<'p, 's> Checker<'p, 's> {
         let (t, data) = self.recursion_identity_target(t);
         if let TypeData::Intersection(parts) = data {
             cold_path();
-            return parts
-                .iter()
-                .any(|&p| self.is_deeply_nested_among(p, stacks, is_source, known, max_depth));
+            return parts.iter().any(|&p| {
+                self.is_deeply_nested_among(p, stacks, is_source, known, max_depth, by_request)
+            });
         }
         let identity = self.recursion_identity_from_target(t, data);
         let bit = identity_bit(identity);
@@ -5696,7 +5698,9 @@ impl<'p, 's> Checker<'p, 's> {
                 continue;
             }
             if self.has_matching_recursion_identity(on_stack, identity) {
-                if last.is_none_or(|last| self.is_at_least_as_new(on_stack, last, stacks)) {
+                if last
+                    .is_none_or(|last| self.is_at_least_as_new(on_stack, last, stacks, by_request))
+                {
                     count += 1;
                     if count >= max_depth {
                         return true;
@@ -5718,28 +5722,94 @@ impl<'p, 's> Checker<'p, 's> {
     /// is a conditional type that was pushed later and that `last`, a conditional type too, isn't built from. No
     /// declaration names it. The comparison made it after `last`, as `Exclude<A, 3>` for the constraint of
     /// `Exclude<Exclude<A, 2>, 3>`.
+    ///
+    /// `by_request`: the stacks are those of the inference of a call's type arguments, where `is_asked_no_earlier`
+    /// orders the instantiations of a function type.
     fn is_at_least_as_new(
         &mut self,
         t: TypeId,
         last: TypeId,
         stacks: [&[(TypeId, u32)]; 2],
+        by_request: bool,
     ) -> bool {
         let pushed = |t: TypeId| {
             let first = |stack: &[(TypeId, u32)]| Some(stack.iter().find(|it| it.0 == t)?.1);
             stacks.into_iter().filter_map(first).min()
         };
-        t == last
-            || !self.is_reached_through_checked_type_node(t, last, stacks)
-                && match self.types().nesting_order(t, last) {
-                    std::cmp::Ordering::Greater => true,
-                    std::cmp::Ordering::Equal => pushed(t) >= pushed(last),
-                    std::cmp::Ordering::Less => {
-                        matches!(self.data(t), TypeData::Cond { .. })
-                            && matches!(self.data(last), TypeData::Cond { .. })
-                            && pushed(t) > pushed(last)
-                            && !self.is_conditional_type_built_from(last, t)
-                    }
+        if t == last || self.is_reached_through_checked_type_node(t, last, stacks) {
+            return t == last;
+        }
+        if by_request && let Some(is_no_earlier) = self.is_asked_no_earlier(t, last, stacks) {
+            return is_no_earlier;
+        }
+        match self.types().nesting_order(t, last) {
+            std::cmp::Ordering::Greater => true,
+            std::cmp::Ordering::Equal => pushed(t) >= pushed(last),
+            std::cmp::Ordering::Less => {
+                matches!(self.data(t), TypeData::Cond { .. })
+                    && matches!(self.data(last), TypeData::Cond { .. })
+                    && pushed(t) > pushed(last)
+                    && !self.is_conditional_type_built_from(last, t)
+            }
+        }
+    }
+
+    /// Notes that the check of the visited file asks for `t`, if `t` is an instantiation of a function type, as the type
+    /// of a method of `Array<string>` is. tsgo creates such a type at the first request (`getTypeOfInstantiatedSymbol`),
+    /// so its id says when that was. Only the requests that every check of the file makes are noted: those of the
+    /// inference of a call's type arguments, of `a.b` and `a[b]`, and of an iteration (`note_iteration_asked`). A
+    /// comparison may find its result in the store of another task and ask for nothing.
+    #[inline]
+    pub(super) fn note_member_type_asked(&mut self, t: TypeId) {
+        if let TypeData::Fns { mapper, .. } = self.data(t)
+            && *mapper != MapperId::IDENTITY
+        {
+            let asked_before = self.member_types_asked.len() + self.iterations_asked.len();
+            (self.member_types_asked.entry(t)).or_insert(asked_before as u32);
+        }
+    }
+
+    /// True if `t.id >= last.id` in tsgo, for two types that `note_member_type_asked` has noted: the visit asked for
+    /// `last` first. `None` for any other type. A lower one of them isn't older: nothing asks for the type of a method of
+    /// `string[]` before something reads it, whatever has asked for the same method of `string[][]`.
+    fn is_asked_no_earlier(
+        &mut self,
+        t: TypeId,
+        last: TypeId,
+        stacks: [&[(TypeId, u32)]; 2],
+    ) -> Option<bool> {
+        let of_t = self.first_request_for(t, stacks)?;
+        let of_last = self.first_request_for(last, stacks)?;
+        // What the visit has asked for depends on which nodes of the file the checks of other files have evaluated.
+        if !std::mem::replace(&mut self.has_ordered_member_types, true)
+            && let Some(file) = self.task.file
+        {
+            self.discard_task_unless_it_sees_earlier_visits(file);
+        }
+        Some(of_t >= of_last)
+    }
+
+    /// The number of the visit's first request for `t`, if `note_member_type_asked` has noted one: that one, or the
+    /// iteration of a type below `t` on its stack that asked for it before (`is_asked_by_iteration`).
+    fn first_request_for(&mut self, t: TypeId, stacks: [&[(TypeId, u32)]; 2]) -> Option<u32> {
+        let mut first = *self.member_types_asked.get(&t)?;
+        if self.iterations_asked.is_empty() {
+            return Some(first);
+        }
+        for stack in stacks {
+            let Some(at) = stack.iter().position(|it| it.0 == t) else {
+                continue;
+            };
+            for &(iterated, _) in &stack[..at] {
+                if let Some(&asked) = self.iterations_asked.get(&iterated)
+                    && asked < first
+                    && self.is_asked_by_iteration(t, iterated)
+                {
+                    first = asked;
                 }
+            }
+        }
+        Some(first)
     }
 
     /// True if a type argument of `last` is on a stack between `last` and `t`, and it's a function type or a type literal
@@ -5883,7 +5953,7 @@ impl<'p, 's> Checker<'p, 's> {
             return false;
         };
         if cached_value == NOT_PLAIN {
-            return self.is_deeply_nested_among(t, stacks, is_source, identities, max_depth);
+            return self.is_deeply_nested_among(t, stacks, is_source, identities, max_depth, false);
         }
         let identity = self.current_recursion_identity(t, cached_value);
         let bit = identity_bit(identity);
@@ -5901,7 +5971,7 @@ impl<'p, 's> Checker<'p, 's> {
                     && self.current_recursion_identity(on_stack, cached_value) == identity
             };
             if matches {
-                if last.is_none_or(|last| self.is_at_least_as_new(on_stack, last, stacks)) {
+                if last.is_none_or(|last| self.is_at_least_as_new(on_stack, last, stacks, false)) {
                     count += 1;
                     if count >= max_depth {
                         return true;
@@ -6766,8 +6836,8 @@ impl<'p, 's> Checker<'p, 's> {
                 }
             }
             TypeData::Cond { file, node, .. } => {
-                if self.is_deeply_nested_type(target, [&r.source_stack, &r.target_stack], false, 10)
-                {
+                let stacks: [&[_]; 2] = [&r.source_stack, &r.target_stack];
+                if self.is_deeply_nested_type(target, stacks, false, 10, false) {
                     return Ternary::MAYBE;
                 }
                 // Only without `infer`, when the result doesn't depend on distribution, and when

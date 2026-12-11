@@ -35078,6 +35078,55 @@ export function f<P>(two: Two<"x", P>) {
       expect(exitCode).toBe(1);
     });
 
+    // To infer `T` from `A[][]`, TypeScript goes through `[Symbol.iterator]` of `A[][]` and then of `A[]`. It stops there if
+    // the type of the second is the newer one, and it creates the type of a method when something first asks for it.
+    test("an inference through the same method of two instantiations goes on if the file asked for the inner one first", async () => {
+      using dir = project({
+        "a.ts": `declare function flatten<T>(lists: Iterable<Iterable<T>>): T[];
+interface Wrapped<T> { get(): T }
+interface Wrapper<T> { get(): T }
+declare function unwrap<T>(twice: Wrapper<Wrapper<T>>): T[];
+interface A { a: 1 }
+interface B { b: 1 }
+interface C { c: 1 }
+interface D { d: 1 }
+interface E { e: 1 }
+declare const untouched: A[][];
+export const first: null = flatten(untouched);
+declare const iterated: B[], listsOfIterated: B[][];
+for (const item of iterated) item;
+export const afterForOf: null = flatten(listsOfIterated);
+declare const destructured: C[], listsOfDestructured: C[][];
+const [head] = destructured;
+export const afterPattern: null = flatten(listsOfDestructured);
+declare const copied: D[], listsOfCopied: D[][];
+Array.from(copied);
+export const afterCall: null = flatten(listsOfCopied);
+declare const rows: E[][];
+for (const row of rows) for (const item of row) item;
+export const afterOuterArray: null = flatten(rows);
+declare const inner: Wrapped<A>, outer: Wrapped<Wrapped<A>>;
+inner.get;
+export const afterAccess: null = unwrap(outer);
+declare const unread: Wrapped<Wrapped<B>>;
+export const withoutAccess: null = unwrap(unread);
+export const afterFirst: null = flatten(untouched);
+`,
+      });
+      const { stdout, exitCode } = await check(dir);
+      expect(stdout).toMatchInlineSnapshot(`
+        "a.ts(11,14): error TS2322: Type 'unknown[]' is not assignable to type 'null'.
+        a.ts(14,14): error TS2322: Type 'B[]' is not assignable to type 'null'.
+        a.ts(17,14): error TS2322: Type 'C[]' is not assignable to type 'null'.
+        a.ts(20,14): error TS2322: Type 'D[]' is not assignable to type 'null'.
+        a.ts(23,14): error TS2322: Type 'unknown[]' is not assignable to type 'null'.
+        a.ts(26,14): error TS2322: Type 'A[]' is not assignable to type 'null'.
+        a.ts(28,14): error TS2322: Type 'unknown[]' is not assignable to type 'null'.
+        a.ts(29,14): error TS2322: Type 'unknown[]' is not assignable to type 'null'."
+      `);
+      expect(exitCode).toBe(1);
+    });
+
     // Declarations are emitted even after syntax errors. `app` parses the .d.ts files that `lib` emits.
     test("emits an export declaration whose module specifier is missing or parenthesized", async () => {
       const globals =

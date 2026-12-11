@@ -410,6 +410,9 @@ impl Checker<'_, '_> {
 
     fn begin_visit(&mut self, file: FileId) {
         self.references_of_declared_aliases.clear();
+        self.member_types_asked.clear();
+        self.iterations_asked.clear();
+        self.has_ordered_member_types = false;
         if let Some(previous) = self.task.file
             && previous != file
             && self.files().module(previous).is_leaf

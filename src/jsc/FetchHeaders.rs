@@ -42,6 +42,7 @@ unsafe extern "C" {
         arg2: &mut u32,
     ) -> bool;
     safe fn WebCore__FetchHeaders__createEmpty() -> HeadersRef;
+    safe fn WebCore__FetchHeaders__createForJSON() -> HeadersRef;
     // safe: C++ asserts that `names` and `values` pair up and lie within `buf`.
     safe fn WebCore__FetchHeaders__createFromHeaders(
         names: FfiSlice<'_, StringPointer>,
@@ -164,6 +165,11 @@ impl HeadersRef {
 
     pub fn create_empty() -> Self {
         WebCore__FetchHeaders__createEmpty()
+    }
+
+    /// Only `Content-Type`, with the value of `MimeType::JSON`.
+    pub fn create_for_json() -> Self {
+        WebCore__FetchHeaders__createForJSON()
     }
 
     pub fn create_from_headers(headers: &Headers) -> Self {

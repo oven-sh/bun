@@ -11,6 +11,7 @@ const settlingWith = (value: table.TableType, throws = false) => ({
 export const Archive = b.class({
   rustPath: "crate::api::archive::Archive",
   threads: "locked",
+  ownerMayMove: true,
   estimatedSize: true,
   construct: { args: { data: b.any, options: b.any }, capability: "js", throws: true, length: 0 },
   proto: {

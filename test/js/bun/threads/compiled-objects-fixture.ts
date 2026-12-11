@@ -210,6 +210,34 @@ const cases = {
     same(sortedKeys(job), "cost,id,owner");
   },
 
+  runOfStoresEndsAtFreeze() {
+    class Parts {
+      id = 0;
+      declare a?: number;
+      declare b?: number;
+      declare c?: number;
+    }
+    const snapshots: string[] = [];
+    const freeze = Reflect.get(Object, ordinary('"freeze"'));
+    function fill(o: Parts, n: number) {
+      o.a = n;
+      o.b = n;
+      o.c = n;
+    }
+    const objects = lockstep(
+      () => new Parts(),
+      o => {
+        try {
+          for (let n = 0; n < 200; n++) fill(o, n);
+        } catch (error) {
+          same(error.name, "TypeError");
+        }
+      },
+      (o, i) => (snapshots[i] = i % 10 ? '{"id":0,"a":199,"b":199,"c":199}' : JSON.stringify(freeze(o))),
+    );
+    objects.forEach((o, i) => same(JSON.stringify(o), snapshots[i]));
+  },
+
   nullishInTypedField() {
     const link = new Link();
     const values = [undefined, null];

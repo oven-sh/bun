@@ -70,6 +70,7 @@ ALWAYS_INLINE auto lockWrapped(Wrapper& wrapper)
 }
 
 using Bindgen::belongsToAnotherThread;
+using Bindgen::isInHeapOfAnotherVM;
 
 ALWAYS_INLINE bool isSpawnedThread(JSC::VM& vm)
 {
@@ -99,6 +100,8 @@ bool throwIfSpawnedThreadSlow(JSC::JSGlobalObject*, ASCIILiteral what);
     return JSC::threadsEnabled() && throwIfSpawnedThreadSlow(globalObject, what);
 }
 
+// Bindgen::takeOwnership(), of a cell that postToThreadOf() may be given.
+void markAsOfThisThread(JSC::JSGlobalObject*, JSC::JSCell*);
 void postToThreadOf(JSC::JSCell*, WTF::Function<void()>&&);
 
 // Makes the same call again, from a task of the thread that made the cell. Gives a promise for the result.

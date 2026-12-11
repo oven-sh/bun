@@ -71,7 +71,7 @@ extern "C" void Bun__StrongRef__set(StrongRefImpl* _Nonnull ref, JSC::JSGlobalOb
 extern "C" NEVER_INLINE void Bun__StrongRef__delete(StrongRefImpl* _Nonnull ref)
 {
     auto* block = decodeStrongRefBlock(ref);
-    if (Bun::Bindgen::belongsToAnotherThread(block)) [[unlikely]]
+    if (Bun::Bindgen::isInHeapOfAnotherVM(block)) [[unlikely]]
         return block->abandon(decodeStrongRefIndex(ref));
     auto& vm = block->owningVM();
     auto* clientData = clientDataFast(vm);

@@ -31,6 +31,7 @@ namespace WebCore {
 class JSTextEncoder final : public JSDOMInterface<JSTextEncoder, TextEncoder> {
 public:
     using JSDOMInterface::JSDOMInterface;
+    static constexpr bool ownerMayMove = true;
 
     DECLARE_INFO;
     static constexpr auto subspaceSlots = BUN_SUBSPACE_SLOTS(m_clientSubspaceForTextEncoder, m_subspaceForTextEncoder);

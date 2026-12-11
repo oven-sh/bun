@@ -1,15 +1,16 @@
 //! "Threads" in `docs/project/bindgen.mdx`.
 
 use core::cell::Cell;
-use core::ffi::c_void;
 use core::ptr::NonNull;
 
 use super::{Error, JsHeap, JsInstance, JsLocal, JsWrapper};
-use crate::{JSGlobalObject, JSValue, JsResult, VmHandle, WrapperGuard, js_threads};
+use crate::virtual_machine::VirtualMachine;
+use crate::{JSGlobalObject, JSValue, JsResult, WrapperGuard, js_threads};
 
 unsafe extern "C" {
     fn Bun__Bindgen__forThisThread(cell: JSValue) -> JSValue;
-    fn Bun__Bindgen__retainOwningThread(cell: JSValue) -> *const c_void;
+    safe fn Bun__Bindgen__belongsToAnotherThread(value: JSValue) -> bool;
+    fn Bun__Bindgen__takeOwnership(global: &JSGlobalObject, cell: JSValue);
     fn Bun__Bindgen__throwBelongsToAnotherThread(global: &JSGlobalObject, cell: JSValue);
     safe fn Bun__Bindgen__suspendLocks() -> u32;
     fn Bun__Bindgen__resumeLocks(token: u32);
@@ -19,7 +20,16 @@ impl JSValue {
     /// Whether it is a cell that another thread has allocated.
     #[inline]
     pub fn belongs_to_another_thread(self) -> bool {
-        js_threads::enabled() && !js_threads::is_in_heap_of_this_thread(self)
+        js_threads::enabled() && Bun__Bindgen__belongsToAnotherThread(self)
+    }
+
+    /// For a new cell of the engine, which otherwise is of every Thread that shares the VM.
+    #[inline]
+    pub fn take_ownership(self, global: &JSGlobalObject) {
+        if js_threads::enabled() && self.is_cell() {
+            // SAFETY: it is a cell.
+            unsafe { Bun__Bindgen__takeOwnership(global, self) };
+        }
     }
 
     /// Throws the `ConcurrentAccessError` of a cell that this thread may not use.
@@ -57,6 +67,16 @@ impl JSValue {
         if stand_in.is_empty() { self } else { stand_in }
     }
 
+    /// The struct of an instance that any Thread of this VM has made.
+    pub(crate) fn payload_in_this_vm<T>(
+        &self,
+        from_js_of_any_thread: unsafe fn(&JSValue) -> Option<WrapperGuard<'_, T>>,
+    ) -> Option<WrapperGuard<'_, T>> {
+        assert!(js_threads::Owner::of(*self).vm == *VirtualMachine::get().handle_ref());
+        // SAFETY: the Threads of a VM take turns on one native thread.
+        unsafe { from_js_of_any_thread(self) }
+    }
+
     /// As `as_class_ref`, of what `replace` makes of the value.
     #[inline]
     pub fn payload_of_replacement<T: JsInstance>(
@@ -65,13 +85,6 @@ impl JSValue {
     ) -> Option<WrapperGuard<'_, T>> {
         let usable: JsLocal<'_> = JsLocal::from_raw(replace(*self));
         usable.as_wrapper().map(JsWrapper::payload_guard)
-    }
-}
-
-impl<T> JsWrapper<'_, T> {
-    pub fn owning_thread(self) -> VmHandle {
-        // SAFETY: a wrapper is a cell, and C++ has counted the reference.
-        unsafe { VmHandle::from_ref(Bun__Bindgen__retainOwningThread(self.to_js()).cast()) }
     }
 }
 

@@ -21,6 +21,8 @@ const FALLBACK_SIZE: usize = 128 << 20;
 const SMALLEST_STEP: usize = if cfg!(miri) { GROUP } else { 8 * GROUP };
 const LARGEST_STEP: usize = 16 << 30;
 const COMMIT_AHEAD: usize = 7;
+/// Where system pages are 4 KiB.
+const SLICES_IN_HUGE_PAGE: usize = (2 << 20) / SLICE;
 pub(crate) const LIGHT_UNITS: u64 = 0b1111;
 
 /// A bit for each of 64 slices. Only the thread that set a bit of `used` changes that bit of the next five.
@@ -102,7 +104,28 @@ pub struct Arena {
     starts_uncommitted: bool,
     is_pinned: bool,
     is_exclusive: bool,
+    growth: Growth,
     next: Link<Arena>,
+}
+
+/// While an arena grows, the scavenger keeps huge pages ready in front of it.
+#[derive(Default)]
+struct Growth {
+    /// About the highest slice that was taken. 0 once it has stood still for `PATIENCE`.
+    front: AtomicUsize,
+    has_moved: AtomicBool,
+    ends_at: AtomicU64,
+}
+
+impl Growth {
+    /// In milliseconds. A heap stops growing for a while after each collection.
+    const PATIENCE: u64 = 1000;
+
+    fn slices_ahead(&self) -> core::ops::Range<usize> {
+        let front = self.front.get();
+        let lead = (front / 32).clamp(2 * SLICES_IN_HUGE_PAGE, 16 * SLICES_IN_HUGE_PAGE);
+        front..if front == 0 { 0 } else { front + lead }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -370,6 +393,7 @@ impl Arena {
             starts_uncommitted: !traits.is_committed,
             is_pinned: traits.is_pinned,
             is_exclusive: traits.is_exclusive,
+            growth: Growth::default(),
             next: Link::none(),
         })?;
         all().last().map_or(&FIRST, |it| &it.next).set(Some(arena));
@@ -415,7 +439,7 @@ impl Arena {
             LAST_RESORT.set(Arena::add(start, set_aside, traits));
         }
         if Opt::AllowThp.is_on() {
-            os::prefer_huge_pages(start, size);
+            os::prefer_huge_pages(start, size, true);
         }
         NEXT_ADDRESS.set(hint + size + GROUP);
         stats::did_map(size);
@@ -639,7 +663,72 @@ impl Arena {
             claim.contents.nonzero |= nonzero.unbounded_shl(part.offset as u32);
         }
         stats::COMMITTED.add(clean * SLICE);
+        if self.is_exclusive && Opt::HugePagesFrom.is_on() {
+            self.note_growth(index + slices, clean != 0);
+        }
         Some(claim)
+    }
+
+    #[inline(never)]
+    fn note_growth(&self, end: usize, was_clean: bool) {
+        let front = self.growth.front.get();
+        if cfg!(target_os = "linux")
+            && end >= front + SLICES_IN_HUGE_PAGE / 2
+            && (was_clean || front != 0)
+            && end * SLICE >= Opt::HugePagesFrom.amount()
+            && !self.is_pinned
+            && os::page_size() == 4096
+        {
+            self.growth.front.set(end);
+            self.growth.has_moved.store(true, SeqCst);
+            scavenger::wake();
+        }
+    }
+
+    fn fault_in_ahead(&self) {
+        let ahead = self.growth.slices_ahead();
+        // Dirty slices are taken first, so these would keep the purged ones below from ever being used again.
+        let below = &self.groups[..ahead.start / 64];
+        let purged = below
+            .iter()
+            .map(|it| bits::count(it.available(Want::Sparse)));
+        if purged.sum::<usize>() > ahead.start / 4 {
+            return;
+        }
+        self.growth.ends_at.set(os::now() + Growth::PATIENCE);
+        let first =
+            (self.start + ahead.start * SLICE).next_multiple_of(SLICES_IN_HUGE_PAGE * SLICE);
+        let end = (ahead.end).min(self.slices.saturating_sub(SLICES_IN_HUGE_PAGE));
+        for index in (self.index_of(first)..end).step_by(SLICES_IN_HUGE_PAGE) {
+            self.fault_in_huge_page(index);
+        }
+    }
+
+    #[expect(unsafe_code)]
+    fn fault_in_huge_page(&self, index: usize) {
+        let (start, slices) = (self.start + index * SLICE, SLICES_IN_HUGE_PAGE);
+        let is_unused = || {
+            parts(index, slices)
+                .all(|it| (self.groups[it.group].dirty.get() & it.mask) | self.uncommitted(it) == 0)
+        };
+        drop(GROW_LOCK.lock());
+        let _guard = PURGE_LOCK.lock();
+        if !is_unused() || !self.try_take(index, slices) {
+            return;
+        }
+        if !is_unused() {
+            return self.put_back(index, slices);
+        }
+        let span = Span { start, slices };
+        os::prefer_huge_pages(start, span.size(), true);
+        // A fault does not hold up `mprotect` on other threads, as `populate` would.
+        for page in (start..start + span.size()).step_by(4096) {
+            // SAFETY: the slices are committed, and this thread took them.
+            unsafe { at::<u8>(page).write_volatile(0) };
+        }
+        os::prefer_huge_pages(start, span.size(), false);
+        stats::COMMITTED.add(span.size());
+        self.release(span, Contents::WRITTEN);
     }
 
     /// The first slice and the number of slices taken.
@@ -742,8 +831,16 @@ impl Arena {
     }
 
     fn purge(&self, everything: bool, granule: usize) {
+        if self.growth.front.get() != 0 && (everything || self.growth.ends_at.get() <= os::now()) {
+            self.growth.front.set(0);
+        }
+        let ahead = self.growth.slices_ahead();
         let summaries = 0..self.summaries.len();
         for index in summaries.flat_map(|it| self.candidates(it, Want::Dirty)) {
+            if !ahead.is_empty() && (ahead.start / 64..=ahead.end / 64 + 1).contains(&index) {
+                scavenger::schedule_purge();
+                continue;
+            }
             // An allocation that waits for `PURGE_LOCK` has this one, and goes first.
             drop(GROW_LOCK.lock());
             let _guard = PURGE_LOCK.lock();
@@ -852,6 +949,13 @@ pub(crate) fn purge(everything: bool) {
     }
     let _guard = PURGE_LOCK.lock();
     bitmap::purge();
+}
+
+pub(crate) fn fault_in_ahead_of_growth() {
+    for arena in all().filter(|it| it.growth.has_moved.load(SeqCst)) {
+        arena.growth.has_moved.store(false, SeqCst);
+        arena.fault_in_ahead();
+    }
 }
 
 pub(crate) fn reserve_at_start() {

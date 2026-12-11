@@ -1100,6 +1100,7 @@ class WebSocket extends EventEmitter {
   constructor(address: string | URL, protocols?: string | string[] | ClientOptions, options?: ClientOptions);
   constructor(address: string | URL | null, protocols?: string | string[] | ClientOptions, options?: ClientOptions) {
     super();
+    if (USES_THREADS) require("internal/threads").takeOwnership(this);
 
     this._binaryType = BINARY_TYPES[0];
     this._bufferedAmount = 0;

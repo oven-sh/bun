@@ -5,6 +5,7 @@ import * as table from "../../codegen/builtins/lib.ts";
 export const SocketAddress = b.class({
   rustPath: "crate::socket::SocketAddress",
   threads: "any",
+  ownerMayMove: true,
   configurable: true,
   enumerable: false,
   types: [table.exactType("$Node.SocketAddress"), table.exactType("$Bindgen.SocketAddress")],

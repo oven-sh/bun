@@ -3605,6 +3605,10 @@ export interface ClassOptions extends ClassTableColumns {
   protoCaller?: string;
   /** Defaults to `"owner"`. */
   threads?: ClassThreads;
+  /** Other threads post tasks to the owner of an instance, so a Thread that makes one gets an event loop. */
+  ownerTakesTasks?: boolean;
+  /** The maker of an instance can do nothing with it that other threads cannot, so it need not stay on its VM. */
+  ownerMayMove?: boolean;
   /** Traits to bring into scope, for members that are trait methods. */
   rustTraits?: readonly string[];
   /** The `Deref` target of the struct, whose methods implement the members. */
@@ -3993,6 +3997,8 @@ export class ClassType extends NamedType {
   readonly forBind: boolean;
   readonly protoCaller: string | undefined;
   readonly threads: ClassThreads;
+  readonly ownerTakesTasks: boolean;
+  readonly ownerMayMove: boolean;
   readonly illegalConstructor: boolean;
   /** The native functions of the prototype. The signatures of each are `Method`s. */
   readonly functions: readonly FunctionDefinition[];
@@ -4040,6 +4046,8 @@ export class ClassType extends NamedType {
       "forBind",
       "protoCaller",
       "threads",
+      "ownerTakesTasks",
+      "ownerMayMove",
       "rustTraits",
       "rustTarget",
       "prototypeBase",
@@ -4065,6 +4073,8 @@ export class ClassType extends NamedType {
     this.hasOwnStruct = options.rustPath !== undefined;
     assert(!this.base || options.threads === undefined, "threads: a class with extends has what its base has");
     this.threads = this.base?.threads ?? checkedThreads(options.threads, "claimed") ?? "owner";
+    this.ownerTakesTasks = options.ownerTakesTasks ?? false;
+    this.ownerMayMove = options.ownerMayMove ?? false;
     assert(options.threads !== "claimed" || options.refCounted, 'threads: a "claimed" class is refCounted');
     if (this.base) {
       assert(!this.base.final, "extends: the base has final: false");

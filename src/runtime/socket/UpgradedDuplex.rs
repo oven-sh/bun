@@ -122,6 +122,7 @@ fn lazy_js_handler(
     let callback = host_fn::new_function_with_data(global, None, 0, func, this_ptr);
     callback.ensure_still_alive();
     host_fn::set_function_data(callback, Some(this_ptr));
+    callback.take_ownership(global);
     set_slot(js_wrapper, global, callback);
     shadow.set(callback);
     callback
@@ -723,7 +724,7 @@ impl bun_event_loop::Taskable for UpgradedDuplexFree {
 
 /// Any thread can emit an event on the duplex.
 fn data_of_listener(cx: &mut JsScope<'_>, listener: JsLocal<'_>) -> JsResult<Option<*mut c_void>> {
-    if !js_threads::is_in_heap_of_this_thread(listener.to_js()) {
+    if listener.to_js().belongs_to_another_thread() {
         return Err(js_threads::throw_concurrent_access_error(
             cx.global(),
             "This TLSSocket belongs to another thread",

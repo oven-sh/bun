@@ -86,6 +86,7 @@ export const ListenerForInspector = b.dictionary(
 export const AbortSignal = b.class({
   rustPath: "crate::webcore::AbortSignalRef",
   extends: EventTarget,
+  ownerTakesTasks: true,
   webIDL: true,
   outlivesFeature: true,
   construct: "illegal",
@@ -109,6 +110,7 @@ export const AbortSignal = b.class({
     any: { args: { signals: b.any }, returns: b.instance(() => AbortSignal), ...js },
   },
   calledFromCpp: {
+    findStandIn: { returns: b.any, capability: "heap", passThis: true, threads: "any" },
     createStandIn: { returns: b.any, capability: "heap", passThis: true, threads: "any" },
     isAborted: { returns: b.bool, rustName: "get_aborted" },
     abortReason: { returns: b.any, capability: "heap", passThis: true, rustName: "get_reason", threads: "any" },

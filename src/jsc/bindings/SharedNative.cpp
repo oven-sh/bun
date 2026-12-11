@@ -9,12 +9,13 @@
 #include <JavaScriptCore/JSWeakMapInlines.h>
 #include <JavaScriptCore/StrongInlines.h>
 #include <JavaScriptCore/ThreadAPI.h>
+#include <JavaScriptCore/ThreadScheduler.h>
 #include <JavaScriptCore/TopExceptionScope.h>
 #include <JavaScriptCore/VMGroup.h>
 #include <JavaScriptCore/VMInlines.h>
 #include <JavaScriptCore/WeakMapImplInlines.h>
 
-extern "C" void Bun__VmHandle__postTask(const BunVmHandleRef*, WebCore::EventLoopTask*);
+extern "C" void Bun__JSThreads__postToOwner(const BunVmHandleRef* adopted, uint64_t owner, WebCore::EventLoopTask*);
 
 namespace Bun {
 
@@ -47,9 +48,28 @@ NEVER_INLINE bool throwIfSpawnedThreadSlow(JSC::JSGlobalObject* globalObject, AS
     return scope.exception();
 }
 
+void markAsOfThisThread(JSC::JSGlobalObject* globalObject, JSC::JSCell* cell)
+{
+    Bun__JSThreads__willUseEventLoop();
+    Bindgen::takeOwnership(globalObject, cell);
+}
+
 void postToThreadOf(JSC::JSCell* cell, WTF::Function<void()>&& task)
 {
-    Bun__VmHandle__postTask(WebCore::clientData(cell->owningVM())->vmHandle.get(), new WebCore::EventLoopTask(WTF::move(task)));
+    auto owner = Bindgen::ownerOf(cell);
+    Bun__JSThreads__postToOwner(RefPtr { WebCore::clientData(owner.vm)->vmHandle }.leakRef(), owner.id, new WebCore::EventLoopTask(WTF::move(task)));
+}
+
+extern "C" WebCore::EventLoopTask* Bun__JSThreads__createEmptyTask()
+{
+    return new WebCore::EventLoopTask([](WebCore::ScriptExecutionContext&) {});
+}
+
+extern "C" void Bun__JSThreads__wakeOwnerWhenReadable(JSC::VM* vm, uint64_t owner, int descriptor)
+{
+    JSC::ThreadScheduler::callWhenReadable(descriptor, [handle = RefPtr { WebCore::clientData(*vm)->vmHandle }, owner]() mutable {
+        Bun__JSThreads__postToOwner(handle.leakRef(), owner, Bun__JSThreads__createEmptyTask());
+    });
 }
 
 void callOnThreadOf(JSC::JSCell* cell, JSC::JSGlobalObject* globalObject, JSC::JSObject* callee, JSC::JSValue thisValue, const JSC::ArgList& arguments, JSC::JSPromise* result)
@@ -93,7 +113,7 @@ extern "C" JSC::EncodedJSValue Bun__JSThreads__keepToThisThread(JSC::JSGlobalObj
         return encodedFunction;
     JSC::VM& vm = globalObject->vm();
     auto* function = downcast<JSC::JSFunction>(JSC::JSValue::decode(encodedFunction).asCell());
-    ASSERT(!belongsToAnotherThread(function));
+    markAsOfThisThread(globalObject, function);
     auto* forward = JSC::JSFunction::create(vm, globalObject, 0, emptyString(), jsCallOnThreadOfThis, JSC::ImplementationVisibility::Private);
     return JSC::JSValue::encode(JSC::JSBoundFunction::create(vm, globalObject, forward, function, JSC::ArgList(), function->originalLength(vm), JSC::jsString(vm, function->name(vm)), JSC::makeSource(emptyString(), JSC::SourceOrigin(), JSC::SourceTaintedOrigin::Untainted)));
 }
@@ -101,7 +121,7 @@ extern "C" JSC::EncodedJSValue Bun__JSThreads__keepToThisThread(JSC::JSGlobalObj
 JSC::JSCell* standInOnThisThreadSlow(JSC::JSGlobalObject* globalObject, JSC::JSCell* cell)
 {
     JSC::VM& vm = globalObject->vm();
-    if (!belongsToAnotherThread(cell) || !JSC::canBeHeldWeakly(cell))
+    if (!isInHeapOfAnotherVM(cell) || !JSC::canBeHeldWeakly(cell))
         return cell;
     auto& standIns = BindingsOfThread::of(vm).standIns;
     if (!standIns)

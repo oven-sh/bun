@@ -29,6 +29,7 @@ namespace WebCore {
 class JSDOMFormData final : public JSDOMInterface<JSDOMFormData, DOMFormData> {
 public:
     using JSDOMInterface::JSDOMInterface;
+    static constexpr bool ownerMayMove = true;
 
     DECLARE_INFO;
     static constexpr auto subspaceSlots = BUN_SUBSPACE_SLOTS(m_clientSubspaceForDOMFormData, m_subspaceForDOMFormData);

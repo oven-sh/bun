@@ -385,6 +385,12 @@ pub extern "C" fn mi_thread_share_slabs() {
     thread::Thread::current().inspect(|it| it.main.share_slabs());
 }
 
+/// For a thread that will keep writing to its next blocks. A core prefetches the lines next to those that it uses, which
+/// takes them from the thread whose they are.
+pub fn mi_thread_stop_sharing_slabs() {
+    thread::Thread::current().inspect(|it| it.main.stop_sharing_slabs());
+}
+
 /// Gives the system the free memory in the calling thread's pages.
 #[unsafe(no_mangle)]
 pub extern "C" fn mi_on_thread_idle() {

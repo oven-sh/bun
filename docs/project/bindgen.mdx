@@ -1122,7 +1122,7 @@ When the size grows, the member that grew it calls `heap.report_extra_memory(thi
 ### Threads
 
 With [`new Thread`](/runtime/threads), any thread can get hold of an instance. An instance belongs to the thread that
-allocated its object, which is also the one that finalizes it. `threads` says who else may use the struct. Without
+allocated its object. Any thread that shares that thread's VM can finalize it. `threads` says who else may use the struct. Without
 `--useJSThreads` it has no effect.
 
 | `threads`           | Who may use the struct                                                                             | What a cast such as `as_class_ref` gives            |
@@ -1142,6 +1142,8 @@ method that arms a timer. Any thread can read an `internalField` property, and a
   `threads::without_locks` lets go of it for long work that no longer needs the struct.
 - An argument is not locked. Take it `.withValue` and use `js_threads::Locker::cell`.
 - Where `None` from a cast would make the value pass for something else, call `value.refuse_if_of_another_thread(..)` first.
+- A class whose instances are given to `js_threads::Owner::of` has `ownerTakesTasks: true`.
+- A Thread that makes an instance stays on its VM, unless the class has `ownerMayMove: true`. That is for a class with no `"owner"` member, where no code asks who made an instance.
 - Hand-written C++ that uses `wrapped()` takes a `JSC::CellLocker` or asks `belongsToAnotherThread()` itself.
 
 An `"owner"` member of a `"claimed"` class claims the instance. A `"forwarded"` method takes no arguments and returns a promise: if another thread has

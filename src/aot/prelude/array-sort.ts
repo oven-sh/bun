@@ -446,6 +446,11 @@ function sortListOfAnyKind<T>(array: T[], length: number, comparator: unknown): 
   putSortedValues<T>(array, length, from, count, undefinedCount);
 }
 
+// A list that threads share never tells its kind. $tryCopyFilledElements() and $tryPutElements() find it out under the lock.
+function mayBeSharedVector(array: unknown[], length: number): boolean {
+  return $hasContiguousIndex(array, length - 1);
+}
+
 // The values of a list that holds neither a hole nor undefined, in an array that the comparator never sees. A number is boxed once here, not for every call.
 // Any other list is sorted here, and the answer is undefined.
 function takeValuesOrSort<T>(array: T[], comparator: unknown): T[] | undefined {
@@ -458,7 +463,7 @@ function takeValuesOrSort<T>(array: T[], comparator: unknown): T[] | undefined {
   }
   const length = array.length;
   if (length < 2) return undefined;
-  if (isContiguousArray(array) || isDoubleArray(array)) {
+  if (isContiguousArray(array) || isDoubleArray(array) || (USES_THREADS && mayBeSharedVector(array, length))) {
     const from: T[] = $newContiguousArray<T>(length);
     const isCopied: boolean = $tryCopyFilledElements(from, array, length);
     if (isCopied) return from;
@@ -735,23 +740,35 @@ function trySortNumbersInPlace<T>(array: T[], isDescending: boolean): boolean {
   return true;
 }
 
+function trySortCopyOfNumbers<T>(array: T[], direction: number): boolean {
+  const sorted = copySortedNumbers<T>(array, direction);
+  if (sorted === undefined) return false;
+  const count = sorted.length | 0;
+  putSortedValues<T>(array, count, sorted, count, 0);
+  return true;
+}
+
 // The compiler calls these two in the place of sort() where it sees that the comparator is `(a, b) => a - b` or `(a, b) => b - a`.
 $visibility = "Private";
 export function sortByDifference<T>(array: T[], comparator: unknown): T[] {
   if (array.length < 2 || trySortNumbersInPlace<T>(array, false)) return array;
+  if (USES_THREADS && trySortCopyOfNumbers<T>(array, 1)) return array;
   return $call<T[]>(sort, array, comparator);
 }
 
 $visibility = "Private";
 export function sortByReversedDifference<T>(array: T[], comparator: unknown): T[] {
   if (array.length < 2 || trySortNumbersInPlace<T>(array, true)) return array;
+  if (USES_THREADS && trySortCopyOfNumbers<T>(array, -1)) return array;
   return $call<T[]>(sort, array, comparator);
 }
 
 // A sorted copy of a list of numbers, downward where `direction` is negative. Undefined where the list holds anything else, NaN or -0.
 function copySortedNumbers<T>(array: T[], direction: number): T[] | undefined {
   const length = array.length;
-  if (length < 2 || (!isContiguousArray(array) && !isDoubleArray(array))) return undefined;
+  if (length < 2) return undefined;
+  if (!isContiguousArray(array) && !isDoubleArray(array) && !(USES_THREADS && mayBeSharedVector(array, length)))
+    return undefined;
   const from: T[] = $newContiguousArray<T>(length);
   const isCopied: boolean = $tryCopyFilledElements(from, array, length);
   if (!isCopied) return undefined;

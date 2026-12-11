@@ -1114,7 +1114,7 @@ ${cppExtraMemorySize(type, "heapSnapshot") ? "    static size_t estimatedSize(JS
     {
 ${type.final ? "" : `        STATIC_ASSERT_ISO_SUBSPACE_SHARABLE(CellType, JS${name});\n`}        if constexpr (mode == JSC::SubspaceAccess::Concurrently)
             return nullptr;
-        return Bun::Bindgen::subspaceForClass(vm, ${type.classIndex}, allocationSize());
+        return Bun::Bindgen::subspaceForClass(vm, ${type.classIndex}, allocationSize(), WebCore::SubspaceForInit::Owner::${type.ownerTakesTasks ? "TakesTasks" : type.ownerMayMove ? "MayMove" : "StaysOnVM"});
     }
 `
 }

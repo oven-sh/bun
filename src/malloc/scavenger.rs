@@ -51,7 +51,7 @@ pub(crate) fn did_fork() {
     IS_POLLING.set(false);
 }
 
-fn wake() {
+pub(crate) fn wake() {
     if STATE.get() == STARTED && WAKE.swap(1, SeqCst) == 0 {
         os::wake(&WAKE);
     }
@@ -200,6 +200,7 @@ pub(crate) fn run() -> ! {
     let mut poll_at = 0;
     loop {
         WAKE.swap(0, SeqCst);
+        arena::fault_in_ahead_of_growth();
         let now = os::now();
         let mut went_idle = false;
         if A_THREAD_PARKED.swap(false, SeqCst) {

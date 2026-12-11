@@ -38,6 +38,7 @@ use std::sync::Arc;
 use bun_threading::{Condvar, Guarded};
 
 use crate::event_loop::EventLoop;
+use crate::js_threads::seats::Inbox;
 use crate::virtual_machine::VirtualMachine;
 use bun_event_loop::AnyTaskWithExtraContext::MiniTask;
 use bun_event_loop::ConcurrentTask::{ConcurrentTask as ConcurrentTaskItem, OwnedConcurrentTask};
@@ -172,6 +173,26 @@ impl Shared {
         }
     }
 
+    fn deliver_to(&self, inbox: Addressee, task: OwnedConcurrentTask) {
+        // SAFETY: as for `deliver`, the caller keeps the VM alive, which owns the inbox.
+        let task = match unsafe { inbox.0.as_ref() } {
+            None => Some(task),
+            // SAFETY: as above.
+            Some(inbox) => unsafe { inbox.deliver(self.hot.vm, task) },
+        };
+        if let Some(task) = task {
+            self.deliver(task);
+        }
+    }
+
+    fn add_keep_alive_of(&self, inbox: Addressee, delta: i32) {
+        // SAFETY: the caller keeps the VM alive, which owns the inbox.
+        match unsafe { inbox.0.as_ref() } {
+            None => self.add_keep_alive(delta),
+            Some(inbox) => inbox.add_keep_alive(delta),
+        }
+    }
+
     fn add_keep_alive(&self, delta: i32) {
         let el = self.event_loop();
         let _ = el.concurrent_ref.fetch_add(delta, Ordering::SeqCst);
@@ -203,8 +224,16 @@ impl Shared {
     }
 
     pub(crate) fn post<T: Taskable>(&self, task: T::Payload) -> Posted<T::Payload> {
+        self.post_to::<T>(Addressee::ANY, task)
+    }
+
+    pub(crate) fn post_to<T: Taskable>(
+        &self,
+        to: Addressee,
+        task: T::Payload,
+    ) -> Posted<T::Payload> {
         self.post_with(T::TAG, task, |task| {
-            self.deliver(ConcurrentTaskItem::create::<T>(task));
+            self.deliver_to(to, ConcurrentTaskItem::create::<T>(task));
         })
     }
 }
@@ -219,13 +248,14 @@ impl Shared {
 /// (normally: right after posting the completion).
 pub struct Ticket {
     shared: Arc<Shared>,
+    inbox: Addressee,
     #[cfg(debug_assertions)]
     id: u64,
 }
 
 impl Ticket {
     #[track_caller]
-    fn issue(shared: &Arc<Shared>) -> Ticket {
+    fn issue(shared: &Arc<Shared>, inbox: Addressee) -> Ticket {
         shared.tickets.fetch_add(1, Ordering::SeqCst);
         #[cfg(debug_assertions)]
         let id = {
@@ -237,6 +267,7 @@ impl Ticket {
         };
         Ticket {
             shared: Arc::clone(shared),
+            inbox,
             #[cfg(debug_assertions)]
             id,
         }
@@ -254,7 +285,7 @@ impl Ticket {
             self.shared.state() != State::Closed,
             "ticket post after its VM closed (a ticket was created after the wait)"
         );
-        self.shared.deliver(task);
+        self.shared.deliver_to(self.inbox, task);
     }
 
     /// Whether the VM is still running script (not stopping). What an
@@ -285,7 +316,7 @@ impl Clone for Ticket {
     /// One more ticket for the same VM (any thread).
     #[track_caller]
     fn clone(&self) -> Ticket {
-        Ticket::issue(&self.shared)
+        Ticket::issue(&self.shared, self.inbox)
     }
 }
 
@@ -306,7 +337,7 @@ pub(crate) struct KeepAliveTicket(Ticket);
 
 impl Drop for KeepAliveTicket {
     fn drop(&mut self) {
-        self.0.shared.add_keep_alive(-1);
+        self.0.shared.add_keep_alive_of(self.0.inbox, -1);
     }
 }
 
@@ -315,8 +346,51 @@ impl Drop for KeepAliveTicket {
 /// See the module documentation. `repr(transparent)` over the `Arc` so a
 /// `*const Shared` can cross FFI (C++ / napi hold references).
 #[derive(Clone)]
+pub struct VmHandle(Arc<Shared>, Addressee);
+
+/// One of the Threads that share a VM, or else any.
+#[derive(Copy, Clone, PartialEq, Eq)]
 #[repr(transparent)]
-pub struct VmHandle(Arc<Shared>);
+pub struct Addressee(*const Inbox);
+
+// SAFETY: an inbox is for other threads, and is only used while its VM is kept alive.
+unsafe impl Send for Addressee {}
+// SAFETY: as above.
+unsafe impl Sync for Addressee {}
+
+impl Addressee {
+    const ANY: Self = Self(core::ptr::null());
+}
+
+impl VirtualMachine {
+    #[inline]
+    fn addressee(&self) -> Addressee {
+        (self.inbox.get()).map_or(Addressee::ANY, |inbox| Addressee(inbox))
+    }
+}
+
+impl VmHandle {
+    #[inline]
+    pub(crate) fn of_current_thread(vm: &VirtualMachine) -> Self {
+        Self(Arc::clone(&vm.handle_ref().0), vm.addressee())
+    }
+
+    pub(crate) fn is_of_current_thread(&self, vm: &VirtualMachine) -> bool {
+        vm.handle_ref() == self && self.1 == vm.addressee()
+    }
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn Bun__VmHandle__addressee(vm: &VirtualMachine) -> Addressee {
+    vm.addressee()
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn Bun__VmHandle__refKeepAliveOf(shared: &Shared, addressee: Addressee, delta: i32) {
+    if let Some(_a) = shared.enter() {
+        shared.add_keep_alive_of(addressee, delta);
+    }
+}
 
 /// RAII: one unit of `active`. While held, `close_and_wait` cannot return.
 struct Access<'a>(&'a Shared);
@@ -337,21 +411,24 @@ impl PartialEq for VmHandle {
 impl VmHandle {
     /// JS thread, at VM creation.
     pub(crate) fn new(vm: *mut VirtualMachine) -> Self {
-        VmHandle(Arc::new(Shared {
-            hot: ReadMostly {
-                state: AtomicU8::new(State::Open as u8),
-                vm,
-            },
-            tickets: AtomicU32::new(0),
-            active: AtomicU32::new(0),
-            drained: (Guarded::new(()), Condvar::new()),
-            #[cfg(debug_assertions)]
-            debug: DebugState {
-                js_thread: std::thread::current().id(),
-                live: Default::default(),
-                gate: core::sync::atomic::AtomicBool::new(false),
-            },
-        }))
+        VmHandle(
+            Arc::new(Shared {
+                hot: ReadMostly {
+                    state: AtomicU8::new(State::Open as u8),
+                    vm,
+                },
+                tickets: AtomicU32::new(0),
+                active: AtomicU32::new(0),
+                drained: (Guarded::new(()), Condvar::new()),
+                #[cfg(debug_assertions)]
+                debug: DebugState {
+                    js_thread: std::thread::current().id(),
+                    live: Default::default(),
+                    gate: core::sync::atomic::AtomicBool::new(false),
+                },
+            }),
+            Addressee::ANY,
+        )
     }
 
     // ── any-thread API ─────────────────────────────────────────────────────
@@ -359,14 +436,27 @@ impl VmHandle {
     /// Queue `task` on the VM's loop and wake it, or hand it back if
     /// the VM is closed. For posters that hold no ticket.
     pub fn post<T: Taskable>(&self, task: T::Payload) -> Posted<T::Payload> {
-        self.0.post::<T>(task)
+        self.0.post_to::<T>(self.1, task)
+    }
+
+    /// As [`post`](Self::post), with `queue` to put it somewhere. The VM stays alive meanwhile.
+    pub(crate) fn post_by<T: Taskable>(
+        &self,
+        task: T::Payload,
+        queue: impl FnOnce(*const VirtualMachine, T::Payload),
+    ) -> Posted<T::Payload> {
+        self.0
+            .post_with(T::TAG, task, |task| queue(self.0.hot.vm, task))
     }
 
     /// As [`post`](Self::post), but a loop that is asleep stays asleep until something else wakes it.
     pub fn post_without_waking<T: Taskable>(&self, task: T::Payload) -> Posted<T::Payload> {
         self.0.post_with(T::TAG, task, |task| {
             let node = ConcurrentTaskItem::create::<T>(task);
-            self.0.event_loop().post(node);
+            match self.1 == Addressee::ANY {
+                true => self.0.event_loop().post(node),
+                false => self.0.deliver_to(self.1, node),
+            }
         })
     }
 
@@ -377,7 +467,8 @@ impl VmHandle {
         node: fn(&mut T) -> &mut ConcurrentTaskItem,
     ) -> Posted<Box<T>> {
         self.0.post_with(T::TAG, task, |task| {
-            self.0.deliver(ConcurrentTaskItem::in_box(task, node));
+            self.0
+                .deliver_to(self.1, ConcurrentTaskItem::in_box(task, node));
         })
     }
 
@@ -385,14 +476,14 @@ impl VmHandle {
     #[track_caller]
     pub fn try_ticket(&self) -> Option<Ticket> {
         // Counted first: `close_and_wait` stores the state before it reads the count.
-        let ticket = Ticket::issue(&self.0);
+        let ticket = Ticket::issue(&self.0, self.1);
         (!ticket.cancelled()).then_some(ticket)
     }
 
     /// Adjust the VM's keep-alive from another thread (no-op once closed).
     pub fn add_keep_alive(&self, delta: i32) {
         if let Some(_a) = self.0.enter() {
-            self.0.add_keep_alive(delta);
+            self.0.add_keep_alive_of(self.1, delta);
         }
     }
 
@@ -426,7 +517,10 @@ impl VmHandle {
 
     /// Wake the VM's loop (no-op once closed). Any thread.
     pub fn wake(&self) {
-        self.0.wake();
+        match self.1 == Addressee::ANY {
+            true => self.0.wake(),
+            false => self.add_keep_alive(0),
+        }
     }
 
     /// May native code call into user JS / settle its promises right now?
@@ -544,7 +638,7 @@ impl VirtualMachine {
             !h.closed(),
             "off-thread work started after the VM finished draining"
         );
-        Ticket::issue(&h.0)
+        Ticket::issue(&h.0, self.addressee())
     }
 
     #[track_caller]
@@ -741,7 +835,7 @@ impl VmHandle {
     /// `r` came from [`VmHandle::into_ref`] and its holder gives the count up here.
     pub unsafe fn from_ref(r: *const Shared) -> VmHandle {
         // SAFETY: fn contract.
-        VmHandle(unsafe { Arc::from_raw(r) })
+        VmHandle(unsafe { Arc::from_raw(r) }, Addressee::ANY)
     }
 }
 
@@ -807,6 +901,11 @@ pub extern "C" fn Bun__VmHandle__wake(r: &Shared) {
 #[unsafe(no_mangle)]
 extern "C" fn Bun__VmHandle__postTask(r: &Shared, task: crate::cpp_task::CppTask) {
     drop(r.post::<crate::cpp_task::CppTask>(task));
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn Bun__VmHandle__postTaskTo(r: &Shared, to: Addressee, task: crate::cpp_task::CppTask) {
+    drop(r.post_to::<crate::cpp_task::CppTask>(to, task));
 }
 
 /// Any thread: Node's `can_call_into_js()`.
@@ -899,7 +998,7 @@ impl ConcurrentPoster {
 impl bun_event_loop::PostToJs for VmHandle {
     fn post(&self, task: OwnedConcurrentTask) -> Posted {
         self.0.post_with(task.tag(), task, |task| {
-            self.0.deliver(task);
+            self.0.deliver_to(self.1, task);
         })
     }
 }

@@ -1,0 +1,168 @@
+//! Tasks for the Thread that an object belongs to.
+//!
+//! An owner is named by the ID of a Thread. If a task comes when that has ended, a new Thread starts
+//! on the same VM, its *heir*, which counts as the same owner. No other Thread ever does.
+
+use core::ffi::c_void;
+use core::ptr::NonNull;
+use std::collections::VecDeque;
+
+use bun_collections::HashMap;
+use bun_event_loop::ConcurrentTask::{ConcurrentTask, OwnedConcurrentTask};
+use bun_event_loop::{PostToJs, Taskable};
+use bun_threading::Guarded;
+
+use super::seats::{self, Inbox};
+use crate::cpp_task::CppTask;
+use crate::virtual_machine::VirtualMachine;
+use crate::{JSValue, VM, VmHandle};
+
+unsafe extern "C" {
+    fn Bun__Bindgen__ownerOf(cell: JSValue, id: &mut u64) -> NonNull<c_void>;
+    safe fn Bun__JSThreads__requestThread(vm: &VM);
+}
+
+#[derive(Clone)]
+pub struct Owner {
+    pub(crate) vm: VmHandle,
+    /// 0 stands for every Thread of the VM.
+    pub(crate) id: u64,
+}
+
+impl Owner {
+    pub fn of(cell: JSValue) -> Self {
+        assert!(cell.is_cell());
+        let mut id = 0;
+        // SAFETY: it is a cell, and no VM of a group is freed before its cells. The handle is for other threads.
+        let vm = unsafe {
+            Bun__Bindgen__ownerOf(cell, &mut id)
+                .cast::<VirtualMachine>()
+                .as_ref()
+        };
+        Self {
+            vm: vm.handle_ref().clone(),
+            id,
+        }
+    }
+
+    /// For the owner of something that takes tasks, which has an event loop.
+    pub fn is_current_thread(&self, vm: &VirtualMachine) -> bool {
+        self.vm == *vm.handle_ref() && (self.id == 0 || self.id == seats::owner())
+    }
+
+    pub fn post<T: Taskable>(&self, task: T::Payload) {
+        if self.id == 0 {
+            return drop(self.vm.post::<T>(task));
+        }
+        drop(self.vm.post_by::<T>(task, |vm, task| {
+            // SAFETY: the VM is alive. These are `Sync`, or do not change once it has had a Thread.
+            unsafe {
+                if (*vm)
+                    .owners
+                    .deliver(vm, self.id, ConcurrentTask::create::<T>(task))
+                {
+                    (*vm).root_handle().add_keep_alive(1);
+                    Bun__JSThreads__requestThread(&*(*vm).jsc_vm.get());
+                    self.vm.wake();
+                }
+            }
+        }));
+    }
+}
+
+/// # Safety
+/// The caller gives up a reference to `vm`.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn Bun__JSThreads__postToOwner(vm: *const c_void, id: u64, task: CppTask) {
+    // SAFETY: fn contract.
+    let vm = unsafe { VmHandle::from_ref(vm.cast()) };
+    Owner { vm, id }.post::<CppTask>(task);
+}
+
+/// Those of one VM.
+#[derive(Default)]
+pub(crate) struct Owners(Guarded<State>);
+
+#[derive(Default)]
+struct State {
+    /// A Thread that has ended its event loop can start another, when it has an heir already.
+    inboxes: HashMap<u64, Vec<&'static Inbox>>,
+    tasks_for_heirs: HashMap<u64, Vec<OwnedConcurrentTask>>,
+    /// One for each Thread that has been requested.
+    in_need_of_heir: VecDeque<u64>,
+    is_closed: bool,
+}
+
+impl Owners {
+    /// True if a Thread has to be started for it.
+    ///
+    /// # Safety
+    /// `vm` is the VM of `self`.
+    unsafe fn deliver(
+        &self,
+        vm: *const VirtualMachine,
+        id: u64,
+        task: OwnedConcurrentTask,
+    ) -> bool {
+        let mut state = self.0.lock();
+        if state.is_closed {
+            // SAFETY: fn contract. The handle is for other threads.
+            drop(unsafe { PostToJs::post((*vm).handle_ref(), task) });
+            return false;
+        }
+        if let Some(inbox) = state.inboxes.get(&id).and_then(|inboxes| inboxes.last()) {
+            // SAFETY: fn contract.
+            assert!(unsafe { inbox.deliver(vm, task) }.is_none());
+            return false;
+        }
+        if let Some(tasks) = state.tasks_for_heirs.get_mut(&id) {
+            tasks.push(task);
+            return false;
+        }
+        state.tasks_for_heirs.insert(id, vec![task]);
+        state.in_need_of_heir.push_back(id);
+        true
+    }
+
+    pub(super) fn take_one_in_need_of_heir(&self) -> Option<u64> {
+        let mut state = self.0.lock();
+        (state.in_need_of_heir.pop_front()).filter(|id| state.tasks_for_heirs.contains_key(id))
+    }
+
+    pub(crate) fn has_event_loop(&self, id: u64) -> bool {
+        self.0.lock().inboxes.contains_key(&id)
+    }
+
+    pub(super) fn add(&self, vm: &VirtualMachine, id: u64, inbox: &'static Inbox) {
+        let mut state = self.0.lock();
+        state.inboxes.entry(id).or_default().push(inbox);
+        for task in state.tasks_for_heirs.remove(&id).into_iter().flatten() {
+            // SAFETY: it is this thread's VM.
+            assert!(unsafe { inbox.deliver(vm, task) }.is_none());
+        }
+    }
+
+    /// Leaves all tasks to the teardown of the VM.
+    pub(super) fn close(&self, vm: &VirtualMachine) {
+        let mut state = self.0.lock();
+        state.is_closed = true;
+        while let Some(id) = state.in_need_of_heir.pop_front() {
+            for task in state.tasks_for_heirs.remove(&id).into_iter().flatten() {
+                vm.event_loop().post(task);
+            }
+        }
+    }
+
+    /// No task comes between the test and the removal.
+    pub(super) fn remove_if(&self, id: u64, inbox: &Inbox, test: impl FnOnce() -> bool) -> bool {
+        let mut state = self.0.lock();
+        let should_remove = test();
+        if should_remove && let Some(inboxes) = state.inboxes.get_mut(&id) {
+            inboxes.retain(|each| !core::ptr::eq(*each, inbox));
+            if inboxes.is_empty() {
+                state.inboxes.remove(&id);
+            }
+        }
+        should_remove
+    }
+}

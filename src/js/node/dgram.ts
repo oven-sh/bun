@@ -546,6 +546,7 @@ const udpSocketChannel = builtinChannel("udp.socket");
 
 function Socket(this: $Node.DgramSocket, type: string | DgramOptions, listener?: MessageListener) {
   EventEmitter.$call(this);
+  if (USES_THREADS) require("internal/threads").takeOwnership(this);
   let lookup;
   let recvBufferSize;
   let sendBufferSize;

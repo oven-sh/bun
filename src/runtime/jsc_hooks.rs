@@ -19,6 +19,7 @@ use core::ptr;
 
 use bun_jsc::bindgen::{JsLocal, JsScope};
 use bun_jsc::bun_string_jsc;
+use bun_jsc::js_threads::seats;
 use bun_jsc::module_loader::{ArenaResetGuard, FetchFlags};
 use bun_jsc::resolved_source::Bytecode;
 use bun_jsc::runtime_transpiler_cache::RuntimeTranspilerCache;
@@ -75,7 +76,8 @@ pub(crate) struct RuntimeState {
     /// Per-VM resolver.
     /// Lazy-init by [`crate::dns_jsc::global_resolver`]; released when this box
     /// drops in [`deinit_runtime_state`].
-    pub(crate) dns_resolver: core::cell::OnceCell<bun_ptr::RefPtr<crate::dns_jsc::Resolver>>,
+    pub(crate) dns_resolver:
+        JsCell<core::cell::OnceCell<bun_ptr::RefPtr<crate::dns_jsc::Resolver>>>,
     /// `vm.body_value_pool` — pooled storage for `Body.Value`
     /// (`Request.body` payloads).
     /// Boxed because `HiveAllocator` is `Fallback<HiveRef<Body::Value, 256>, 256>`
@@ -174,7 +176,7 @@ fn try_timer_all() -> Option<&'static timer::All> {
 #[inline]
 pub(crate) fn dns_resolver()
 -> &'static core::cell::OnceCell<bun_ptr::RefPtr<crate::dns_jsc::Resolver>> {
-    &runtime_state().dns_resolver
+    runtime_state().dns_resolver.get()
 }
 
 /// [`RuntimeState::stat_watcher_scheduler`] of `vm`.
@@ -299,7 +301,7 @@ fn init_runtime_state(vm: &VirtualMachine, opts: &InitOptions) -> OpaqueRuntimeS
         timer: timer::All::init(vm),
         sql_rare: Default::default(),
         ssl_ctx_cache: Default::default(),
-        dns_resolver: core::cell::OnceCell::new(),
+        dns_resolver: JsCell::default(),
         body_value_pool: {
             // `Box::new(ManuallyDrop::new(HiveAllocator::init()))` still builds the
             // ~100 KB pool in a stack temporary before moving it into the box (see
@@ -923,8 +925,11 @@ fn auto_tick_active(vm: &VirtualMachine) {
             let have_timeout =
                 (state.timer).get_timeout(&mut timespec, has_pending_immediate, vm, &mut now);
             let now_ns = now.map_or(bun_uws::NOW_NS_UNKNOWN, |t| t.ns());
-            loop_.tick_with_timeout(if have_timeout { Some(&timespec) } else { None }, now_ns);
-        } else {
+            let timeout = have_timeout.then_some(&timespec);
+            if !(vm.is_js_thread() && seats::try_wait_without_polling(vm, timeout)) {
+                loop_.tick_with_timeout(timeout, now_ns);
+            }
+        } else if !(vm.is_js_thread() && seats::try_wait_without_polling(vm, Some(&timespec))) {
             loop_.tick_without_idle();
         }
     }
@@ -1289,6 +1294,8 @@ static __BUN_RUNTIME_HOOKS: RuntimeHooks = RuntimeHooks {
     timer_min_delay_ms,
     abort_signal_timeout_clock,
     timers_left,
+    swap_seat,
+    epoch_of_program_timers: || try_timer_all().map_or(0, timer::All::epoch_of_program_timers),
     ssl_ctx_cache_get_or_create,
     has_blob_url,
     name_text_of_blob_url,
@@ -1390,6 +1397,9 @@ fn cancel_timers(vm: &VirtualMachine, only: Option<&bun_jsc::ScriptExecutionCont
         // The realm is going (the VM's end, or the end of a test file under `--isolate`), and its
         // connections are closed.
         sql_rare(vm).forget_callbacks();
+        if vm.is_js_thread() {
+            all.event_loop_delay.disable_all();
+        }
     }
     if let Some(context) = only {
         // A graph's context keeps the set of its own live timers.
@@ -1417,6 +1427,11 @@ fn end_hot_run_timers(vm: &VirtualMachine, cancel: CancelHotRunTimers) {
 /// `RuntimeHooks::disarm_all_timers_for_vm_teardown`.
 fn disarm_all_timers_for_vm_teardown() {
     if let Some(all) = try_timer_all() {
+        seats::visit_others(&mut || {
+            StatWatcherScheduler::shutdown_for_exit(VirtualMachine::get());
+            let _ = stop_dns_for_vm_teardown();
+            all.disarm_all_for_vm_teardown();
+        });
         all.disarm_all_for_vm_teardown();
     }
 }
@@ -1427,7 +1442,7 @@ fn stop_dns_for_vm_teardown() -> SweepResult {
         return SweepResult::Idle;
     };
     let mut result = SweepResult::Idle;
-    if let Some(resolver) = state.dns_resolver.get() {
+    if let Some(resolver) = state.dns_resolver.get().get() {
         result = result.and(resolver.close_client_for_terminate());
     }
     #[cfg(target_os = "macos")]
@@ -4435,4 +4450,34 @@ pub(crate) fn parse_http_date(value: &[u8]) -> Option<u64> {
     } else {
         None
     }
+}
+
+fn swap_seat(other: &mut Option<Box<dyn core::any::Any>>) {
+    #[derive(Default)]
+    struct OfThread {
+        timers: timer::TimersOfThread,
+        dns_resolver: core::cell::OnceCell<bun_ptr::RefPtr<crate::dns_jsc::Resolver>>,
+        #[cfg(target_os = "macos")]
+        dns_sd: Cell<Option<bun_ptr::AliasableBox<crate::dns_jsc::dns_sd::SharedConnection>>>,
+        stat_watcher_scheduler: Cell<Option<bun_ptr::RefPtr<StatWatcherScheduler>>>,
+        mysql: bun_sql_jsc::mysql::MySQLContext,
+        postgres: bun_sql_jsc::postgres::PostgresSQLContext,
+        h2_cork: crate::api::h2_frame_parser_body::CorkOfThread,
+    }
+
+    fn swap<T: Default>(cell: &JsCell<T>, value: &mut T) {
+        *value = cell.replace(core::mem::take(value));
+    }
+
+    let other = other.get_or_insert_with(|| Box::<OfThread>::default());
+    let other: &mut OfThread = other.downcast_mut().expect("it was made here");
+    let state = runtime_state();
+    state.timer.swap(&other.timers);
+    (state.stat_watcher_scheduler).swap(&other.stat_watcher_scheduler);
+    swap(&state.dns_resolver, &mut other.dns_resolver);
+    #[cfg(target_os = "macos")]
+    crate::dns_jsc::dns_sd::SharedConnection::swap(&other.dns_sd);
+    swap(&state.sql_rare.mysql_context, &mut other.mysql);
+    swap(&state.sql_rare.postgresql_context, &mut other.postgres);
+    other.h2_cork.swap();
 }

@@ -2,7 +2,14 @@
 
 /** False on the thread that made the realm, which may be a Worker's. */
 const onSpawnedThread: () => boolean = $newCppFunction("InternalThreads.cpp", "jsFunctionIsOnSpawnedThread", 0);
-/** An object is of the thread that allocated it. */
+/** Without this, an object that is not native is of all Threads that share the VM that allocated it. */
+const takeOwnership: (object: object) => void = $newCppFunction("InternalThreads.cpp", "jsFunctionTakeOwnership", 1);
+/** `takeOwnership` of an object that `callOnThreadOf` may be given. */
+const markAsOfThisThread: (object: object) => void = $newCppFunction(
+  "InternalThreads.cpp",
+  "jsFunctionMarkAsOfThisThread",
+  1,
+);
 const isOfAnotherThread: (value: unknown) => boolean = $newCppFunction(
   "InternalThreads.cpp",
   "jsFunctionIsOfAnotherThread",
@@ -98,7 +105,7 @@ function exclusively<T>(fn: () => T): T {
   }
 }
 
-/** Whether another thread made `fn`, which then calls it. An event of process.stdout reaches the pipes of every thread. */
+/** Whether another thread made and marked `fn`, which then calls it. An event of process.stdout reaches the pipes of every thread. */
 function leavesCallToItsThread(fn: (argument?: any) => void, argument?: unknown): boolean {
   if (!isOfAnotherThread(fn)) return false;
   callOnThreadOf(fn, () => fn(argument));
@@ -143,6 +150,8 @@ function checkNotSpawned(what: string): void {
 
 export default {
   onSpawnedThread,
+  takeOwnership,
+  markAsOfThisThread,
   isOfAnotherThread,
   callOnThreadOf,
   leavesCallToItsThread,

@@ -9,13 +9,17 @@ description: Run a function on another core, with the same globals, modules and 
 
 <Warning>
   **Threads share the module-level state of your dependencies.** Most packages assume that only one function runs at a
-  time. Called from several threads at once, they can throw, or return a wrong result with no error.
+  time. Called from several threads at once, they can return a wrong result with no error, throw, or never return. Of 69
+  packages that we called from several threads at once, at least 19 failed.
 
+- **@noble/hashes** and **crypto-js** compute in module-level buffers, so they return wrong hashes with no error.
 - **React** keeps the current component and context values in module-level state. When threads render at the same time, hooks throw, and one render gets the context values of another. In a server, that shows one user's data to another.
 - **Zod** reuses one module-level object while it creates schemas and errors, so a failed validation can throw a `TypeError`.
 - **Immer** keeps the current `produce()` call in a module-level variable, so calls that overlap can return incomplete state or revoked proxies.
+- **three**, **highlight.js**, **magic-string**, **source-map-js** and **fast-xml-parser** return wrong results. **Handlebars** throws, and **decimal.js** can loop forever.
+- **markdown-it**, **commonmark** and **KaTeX** can return wrong results when their first calls overlap, which a test that warms them up can miss.
 
-Unless a package says that it's thread-safe, make every call to it while you hold the same [`Lock`](#lock), which runs the calls one at a time. To run them in parallel, use [Workers](/runtime/workers): each has its own copy of every module.
+Unless a package says that it's thread-safe, make every call to it while you hold the same [`Lock`](#lock), which runs the calls one at a time. The lock doesn't cover the package's own timers or callbacks that run after the call returns. To run the calls in parallel, use [Workers](/runtime/workers), which have their own copy of every module, or [give each thread a copy of the package](#give-each-thread-a-copy-of-a-package).
 
 </Warning>
 
@@ -63,7 +67,7 @@ For types, add this line to one file of your project:
 
 Each thread has its own event loop. It finishes when `fn` has returned and it has no timers, I/O or other work left to wait for. The process keeps running until every thread has finished.
 
-`new Thread()` throws a `RangeError` when the process has no room for another thread.
+`new Thread()` throws a `RangeError` when the process has no room for another thread. If that only turns out when the thread is about to run, the thread fails with a `RangeError` and its function is not called. A thread that has already started and finds no memory for its stack waits until there is some, with no timeout.
 
 ### Errors
 
@@ -182,7 +186,6 @@ A few operations pause all other threads while they run. That's harmless now and
 In a compiled executable these can pause too, even on an object that only one thread uses, if the compiler can't rule out that objects like it are shared:
 
 - `Object.defineProperty()` that changes the attributes of an existing property, or makes it an accessor
-- Storing a value that doesn't match a field's TypeScript type, other than `undefined` or `null`. That includes a fraction in a `number` field that's otherwise used as an integer.
 - `Object.freeze()`, `Object.seal()`, `Object.preventExtensions()` or `delete object[key]` on a class instance, in code that takes any object, such as a deep-freeze helper. Object literals usually don't pause.
 - Replacing a function that a TypeScript `namespace` exports
 - Deleting a property of a prototype or of `globalThis`, or turning one into an accessor
@@ -212,6 +215,8 @@ const render = Thread.restrict(new Proxy(renderOnMainThread, {}));
 
 A callback passed to `.then()`, or the code after an `await`, runs on the thread that settles the promise. If you `await` a promise that another thread resolves, your function continues on that thread. `AsyncLocalStorage` follows it there.
 
+In a program with threads, `for await` behaves like `await iterator.next()`. If an async generator calls `enterWith()` after an `await`, the loop keeps its own store, as it does in Node.js. Without threads, the loop continues with the generator's store. For the same reason, `require()` can load some modules with a top-level `for await` that it refuses without threads.
+
 The promises from `asyncJoin()`, `asyncHold()`, `asyncWait()` and `Atomics.waitAsync()` always settle on the thread that asked for them.
 
 ## Modules
@@ -219,6 +224,27 @@ The promises from `asyncJoin()`, `asyncHold()`, `asyncWait()` and `Atomics.waitA
 Any thread can `import()` and `require()`. A module is evaluated once, and other threads wait for it. A thread that the module started, or that the module is blocked on, doesn't wait: it sees the exports so far, as a circular import does.
 
 A top-level `await` usually needs the event loop of the thread that began it. If that thread calls `join()` on a thread that imports the module, neither can continue. Once every thread is blocked, the `import()` rejects with an error that starts with `Deadlock`. Use `asyncJoin()` there.
+
+### Give each thread a copy of a package
+
+Bundle the package into a function, and call the function once on each thread. Each call evaluates the package again, which costs time and memory.
+
+```bash terminal icon="terminal"
+bun build ./node_modules/crypto-js/index.js --target=node --format=cjs --outfile=crypto-js.cjs \
+  --banner='module.exports = function () { var module = { exports: {} }, exports = module.exports;' \
+  --footer='return module.exports; };'
+```
+
+```ts app.ts icon="/icons/typescript.svg"
+import loadCryptoJS from "./crypto-js.cjs";
+
+const thread = new Thread(() => {
+  const CryptoJS = loadCryptoJS();
+  return CryptoJS.SHA256("hello").toString();
+});
+```
+
+The copies still share anything that the package stores on `globalThis` or a built-in prototype.
 
 ## Files, network and processes
 
@@ -238,7 +264,11 @@ for (let i = 0; i < 4; i++) {
 }
 ```
 
+`Bun.serve()` servers take turns at new TCP connections, so even a few long-lived ones are spread over all the threads.
+
 A server, socket, `Subprocess`, `FileSink`, shell command or `new RedisClient()` is kept to the thread that created it. Other threads can read a server's `url`, `hostname` and `port`. `Bun.redis` opens one connection for each thread that uses it.
+
+That still holds after the thread has ended. If one of its callbacks is needed then, such as the `pull()` of a body that another thread reads, Bun runs it on a new thread that can use what the ended one has created.
 
 `console` messages from different threads don't interleave. All threads share the counters, timers and groups of `console`.
 
@@ -284,6 +314,8 @@ const users = new Thread(() => {
 
 Only the main thread can load or call a native addon, call `process.chdir()`, or use `Bun.WebView`. Any thread can add a listener for a signal to `process`. The listener runs on the main thread.
 
+A thread makes its `bun:ffi` calls from one native thread, and a call that blocks doesn't hold up other threads. The calls get slower when there are more threads than cores.
+
 Once a thread has been started, `close()` of a `bun:ffi` library leaves its code loaded, because another thread may be running it. Plugins of `bun lint` and `bun fmt` have no threads.
 
 ## Node.js APIs
@@ -308,9 +340,12 @@ createServer(async (req, res) => {
 });
 ```
 
-`process.stdin` belongs to the first thread that reads it. Only the main thread can use `node:cluster`, `node:inspector` and `postMessageToThread()`.
+A `WebAssembly.Instance`, a `WebAssembly.Table` and a `WebAssembly.Memory` that isn't shared also belong to the thread that created them. Any thread can instantiate a `WebAssembly.Module`.
+
+`process.stdin` belongs to the first thread that reads it. Only the main thread can use `node:cluster`, `node:inspector`, `postMessageToThread()` and the fake timers of `bun:test`.
 
 ## Limits
 
 - **Sandboxes on Linux.** An executable with threads calls `mremap()` when it starts. A seccomp filter that kills the process on that call ends the program. Allow `mremap`, or make it fail with an error and allow `memfd_create`, `ftruncate` and `fstat`.
+- **WebAssembly instances.** Use an instance only on the thread that created it. Another thread that calls it can get a `ConcurrentAccessError`, even while it holds a `Lock`. That includes an instance that a package creates when you import it, as `long` does. Share the `WebAssembly.Module`, and instantiate it on each thread.
 - **Nested `require()`.** With threads, each `require()` of an ES module uses more stack. A chain of modules that each `require()` the next can throw a `RangeError` after several hundred modules, where the same program without threads goes deeper.

@@ -207,6 +207,84 @@ const cases = {
     });
   },
 
+  "the thread that made a RegExp compiles it while others match"() {
+    const sources = ["(?:beta)", "[b]eta", "beta", "be+ta", "b(e)ta"];
+    const box = { patterns: [/beta/, /be+ta/, /beta/g, /be+ta/g], rounds: 0 };
+    const replaced = narrow.replace("beta", "+");
+    inThreads(4, id => {
+      while (box.rounds < 100 * scale) {
+        for (const pattern of box.patterns) {
+          same(narrow.replace(pattern, "+"), replaced, pattern.source);
+          same(narrow.match(pattern)[0], "beta", pattern.source);
+          same("gamma".match(pattern), null, pattern.source);
+        }
+        if (id) continue;
+        const padding = "(?:)".repeat(box.rounds++ >> 1);
+        box.patterns = sources.map(source => new RegExp(source + padding, box.rounds & 1 ? "g" : ""));
+      }
+    });
+  },
+
+  "fields leave their slots while JSON is written"() {
+    const make = id => ({ id, padding: "x".repeat(2000), moved: id ? "here" : null });
+    // A field that may be deleted is redefined without stopping the other threads.
+    const drop = record => delete record.moved;
+    const makeAll = () => Array.from({ length: 4 }, (_, id) => make(id));
+    const expected = JSON.stringify(makeAll());
+    const box = { records: makeAll(), written: 0 };
+    inThreads(3, id => {
+      while (box.written < 2000 * scale) {
+        if (id) {
+          same(JSON.stringify(box.records, id === 1 ? null : (_, value) => value) === expected, true, "all fields");
+          if (id === 1) box.written++;
+          continue;
+        }
+        const records = (box.records = [...makeAll()]);
+        drop((box.dropped = make(1)));
+        for (let i = 3; i; i--) Object.defineProperty(records[i], "moved", { writable: false });
+      }
+    });
+  },
+
+  "a replacer changes the fields that come later"() {
+    const box = {};
+    const changes = [
+      [record => (record.second = 5), '{"first":1,"second":5}'],
+      [record => delete record.second, '{"first":1}'],
+      [record => Object.defineProperty(record, "second", { get: () => 7 }), '{"first":1,"second":7}'],
+      [record => Object.defineProperty(record, "second", { value: 8, writable: false }), '{"first":1,"second":8}'],
+      [record => (record[words[0]] = 9), '{"first":1,"second":"b"}'],
+    ];
+    for (const [change, expected] of changes) {
+      box.record = { first: 1, second: words[6] };
+      const replacer = (key, value) => (key === "first" && new Thread(change, box.record).join(), value);
+      same(JSON.stringify(box.record, replacer), expected, "changed record");
+    }
+  },
+
+  "JSON of nested lists and records"() {
+    const box = {};
+    inThreads(2, id => {
+      const point = (x, y) => ({ x, y });
+      const withExtra = Object.assign(point(1, 2), { [words[0]]: [point(3, [])] });
+      const lists = [[], [1, "a"], [0.5], ['"', point(1, 2)], ["世"], [1, , 2], [withExtra, withExtra, point(1, 2)]];
+      for (const list of lists) {
+        const value = (box.value = [point(id, 0), point(1, "s"), "s", point(list, withExtra), point(2, list), list]);
+        const general = JSON.stringify(value, (_, member) => member);
+        same(JSON.stringify(value), general, "nested");
+      }
+      const cycle = (box.value = point(0, []));
+      cycle.y.push(cycle);
+      let error;
+      try {
+        JSON.stringify(cycle);
+      } catch (thrown) {
+        error = thrown;
+      }
+      same(error?.name, "TypeError", "cycle");
+    });
+  },
+
   "threads parse and write JSON"() {
     const shared = { last: { id: 0, name: "n0", tags: [] } };
     inThreads(4, id => {

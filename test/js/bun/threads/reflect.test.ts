@@ -8,6 +8,7 @@ const names = [
   "copies of an object that changes",
   "copies through a proxy",
   "for-in",
+  "an inherited property turns into an accessor and back",
   "JSON.stringify of objects",
   "JSON.stringify of arrays",
   "the keys are a snapshot",

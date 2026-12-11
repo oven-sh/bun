@@ -140,6 +140,21 @@ const cases = {
     race(steps / 5, write, () => names(heir));
   },
 
+  "an inherited property turns into an accessor and back"() {
+    const [key] = keys;
+    const prototype = makers[0]();
+    prototype[key] = 1;
+    const heir = Object.create(prototype);
+    const readOften = () => {
+      for (let i = 0; i < 1000; i++) same(typeof heir[key], "number");
+    };
+    const write = round => {
+      Object.defineProperty(prototype, key, round & 1 ? { value: 1 } : { get: () => 2 });
+      readOften();
+    };
+    race(steps / 10, write, readOften);
+  },
+
   "JSON.stringify of objects"() {
     copyWhileReshaping(
       o => JSON.parse(JSON.stringify(o)),

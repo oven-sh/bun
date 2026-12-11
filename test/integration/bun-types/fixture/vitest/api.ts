@@ -259,6 +259,10 @@ test("expect", async () => {
   const mock = vi.fn(add);
   expect(mock).toHaveBeenCalled();
   expect(mock).toHaveBeenCalledOnce();
+  expectTypeOf(expect(mock).toHaveBeenCalledOnce()).toBeVoid();
+  expectTypeOf(expect(Promise.resolve(mock)).resolves.toHaveBeenCalledOnce()).toEqualTypeOf<Promise<void>>();
+  expectTypeOf(expect(Promise.reject(mock)).rejects.not.toHaveBeenCalledOnce()).toEqualTypeOf<Promise<void>>();
+  expectTypeOf(expect.poll(() => mock).toHaveBeenCalledOnce()).toEqualTypeOf<Promise<void>>();
   expect(mock).toHaveBeenCalledTimes(1);
   expect(mock).toHaveBeenCalledWith(1, expect.any(Number));
   expect(mock).toHaveBeenCalledExactlyOnceWith(1, 2);

@@ -332,6 +332,22 @@ class EnvHttpProxyAgent extends DispatcherBase {
   constructor() {
     super();
   }
+
+  // Only this class has `compose()`: packages take `typeof agent.compose` on an `Agent` or a
+  // `RetryAgent` as the sign of an undici that runs interceptors, and this one runs none.
+  // It accepts `interceptors.decompress()` because Bun's `fetch` decodes the body.
+  compose(...args: unknown[]) {
+    const interceptors = ($isArray(args[0]) ? args[0] : args) as unknown[];
+    for (let i = 0; i < interceptors.length; i++) {
+      const interceptor = interceptors[i];
+      if (interceptor == null) continue;
+      if (typeof interceptor !== "function") {
+        throw new TypeError(`invalid interceptor, expected function received ${typeof interceptor}`);
+      }
+      if (interceptor !== decompressInterceptor) notImplemented();
+    }
+    return this;
+  }
 }
 
 class RetryAgent extends Dispatcher {
@@ -356,10 +372,20 @@ function createRedirectInterceptor() {
   return new RedirectHandler();
 }
 
+function notImplementedInterceptor(_dispatch: unknown): never {
+  notImplemented();
+}
+
+function decompressInterceptor(_dispatch: unknown): never {
+  notImplemented();
+}
+
+// No built-in dispatcher has a `dispatch` for an interceptor to wrap, so each one throws when it is applied.
 const interceptors = {
-  redirect: () => {},
-  retry: () => {},
-  dump: () => {},
+  redirect: () => notImplementedInterceptor,
+  retry: () => notImplementedInterceptor,
+  dump: () => notImplementedInterceptor,
+  decompress: () => decompressInterceptor,
 };
 
 // https://github.com/nodejs/undici/blob/v6.21.3/lib/core/errors.js

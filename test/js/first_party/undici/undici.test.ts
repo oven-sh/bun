@@ -1,6 +1,7 @@
 import { afterAll, beforeAll, describe, expect, it } from "bun:test";
 import diagnosticsChannel from "node:diagnostics_channel";
 import { Readable } from "node:stream";
+import * as undici from "undici";
 // @ts-ignore undici 5's types don't declare ping()
 import { ping, request, errors as undiciErrors, fetch as undiciFetch, WebSocket as UndiciWebSocket } from "undici";
 
@@ -538,6 +539,112 @@ describe("undici.errors", () => {
       message: "Secure Proxy Connection failed",
       cause,
     });
+  });
+});
+
+// Each test is a reduction of setup code in a published package that imports a bare "undici".
+describe("undici.interceptors and compose()", () => {
+  // undici 5's types declare neither `interceptors` as factories nor `compose()`.
+  const { interceptors, Agent, Dispatcher, EnvHttpProxyAgent, RetryAgent, getGlobalDispatcher, fetch } = undici as any;
+  const notImplemented = "This function is not yet implemented in Bun";
+  const passThrough = (dispatch: Function) => (opts: object, handler: object) => dispatch(opts, handler);
+
+  // jsdom 31.2.0 lib/api.js:279 and lib/jsdom/browser/resources/jsdom-dispatcher.js:40-52
+  it("jsdom: new JSDOM() stores interceptors.decompress({ preserveHeaders: true })", () => {
+    class JSDOMDispatcher extends Dispatcher {
+      userInterceptors: Function[];
+      constructor(
+        public baseDispatcher: unknown,
+        userInterceptors: Function[],
+      ) {
+        super();
+        this.userInterceptors = userInterceptors;
+      }
+    }
+    const dispatcher = new JSDOMDispatcher(getGlobalDispatcher(), [interceptors.decompress({ preserveHeaders: true })]);
+    expect(dispatcher.userInterceptors.map(interceptor => [typeof interceptor, interceptor.length])).toEqual([
+      ["function", 1],
+    ]);
+  });
+
+  // @todoist/sdk 24.3.0 dist/esm/transport/http-dispatcher.js:93-118. The same code is in
+  // @todoist/comms-sdk 7.2.0 and @todoist/twist-sdk 4.0.0.
+  it("@todoist/sdk: a callable interceptors.decompress means that agent.compose(decompress) works", async () => {
+    const agent = new EnvHttpProxyAgent({ keepAliveTimeout: 1, keepAliveMaxTimeout: 1 });
+    const transport =
+      typeof interceptors.decompress !== "function"
+        ? { dispatcher: agent, fetch: undefined }
+        : { dispatcher: agent.compose(interceptors.decompress()), fetch };
+    expect(transport.dispatcher).toBe(agent);
+
+    await using server = Bun.serve({
+      port: 0,
+      hostname: "127.0.0.1",
+      fetch: () =>
+        new Response(Bun.gzipSync(JSON.stringify({ ok: true })), {
+          headers: { "content-encoding": "gzip", "content-type": "application/json" },
+        }),
+    });
+    const response = await (transport.fetch ?? globalThis.fetch)(`http://127.0.0.1:${server.port}/`, {
+      dispatcher: transport.dispatcher,
+    });
+    expect(await response.json()).toEqual({ ok: true });
+  });
+
+  // @workflow/world-vercel 5.10.1 dist/http-client.js:899-901 and :959-963, @undefineds.co/xpod 0.4.37
+  // dist/runtime/compat/ensureBunUndiciCompat.js:36, @todoist/sdk-core 0.1.2 dist/transport.js:63-72.
+  // Each one keeps its own path for Bun while these are not functions.
+  it("probes for an undici that runs interceptors stay false", () => {
+    expect({
+      "new Agent().compose": typeof new Agent().compose,
+      "new RetryAgent(new Agent()).compose": typeof new RetryAgent(new Agent()).compose,
+      "Agent.prototype.compose": typeof Agent.prototype.compose,
+      "Dispatcher.prototype.compose": typeof Dispatcher.prototype.compose,
+      "new EnvHttpProxyAgent().dispatch": typeof new EnvHttpProxyAgent().dispatch,
+    }).toEqual({
+      "new Agent().compose": "undefined",
+      "new RetryAgent(new Agent()).compose": "undefined",
+      "Agent.prototype.compose": "undefined",
+      "Dispatcher.prototype.compose": "undefined",
+      "new EnvHttpProxyAgent().dispatch": "undefined",
+    });
+  });
+
+  // guarded-fetch 0.3.0 dist/index.mjs:862 and http-cookie-agent 8.0.0 compose an interceptor that must
+  // run on every request. The built-in runs none, so the setup has to throw.
+  it.each([
+    ["a custom interceptor", () => passThrough],
+    ["interceptors.redirect()", () => interceptors.redirect({ maxRedirections: 5 })],
+    ["interceptors.retry()", () => interceptors.retry({ maxRetries: 2 })],
+    ["interceptors.dump()", () => interceptors.dump()],
+  ])("compose() throws for %s", (_name, make) => {
+    const agent = new EnvHttpProxyAgent();
+    expect(() => agent.compose(make())).toThrow(notImplemented);
+    expect(() => agent.compose(interceptors.decompress(), make())).toThrow(notImplemented);
+    expect(() => agent.compose([interceptors.decompress(), make()])).toThrow(notImplemented);
+  });
+
+  it("compose() takes the argument forms of undici", () => {
+    const agent = new EnvHttpProxyAgent();
+    const decompress = interceptors.decompress();
+    expect(agent.compose()).toBe(agent);
+    expect(agent.compose(null, decompress, undefined)).toBe(agent);
+    expect(agent.compose([decompress, null])).toBe(agent);
+    expect(agent.compose(decompress).compose(decompress)).toBe(agent);
+    expect(() => agent.compose(123)).toThrow(new TypeError("invalid interceptor, expected function received number"));
+  });
+
+  // jsdom applies its interceptors for each request: interceptor(nextDispatch)(opts, handler).
+  it.each(["redirect", "retry", "dump", "decompress"])("interceptors.%s() throws when it is applied", name => {
+    const interceptor = interceptors[name]();
+    expect(typeof interceptor).toBe("function");
+    expect(() => interceptor(() => true)).toThrow(notImplemented);
+  });
+
+  // @undefineds.co/xpod 0.4.37 installs the cache interceptor of the undici package with
+  // `builtin.interceptors.cache ??= ...`. A key that exists here takes the place of that one.
+  it("interceptors has no key for an interceptor that the built-in lacks", () => {
+    expect(Object.keys(interceptors)).toEqual(["redirect", "retry", "dump", "decompress"]);
   });
 });
 

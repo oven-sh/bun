@@ -156,6 +156,56 @@ declare var ReadableStream: Bun.__internal.UseLibDomIfAvailable<
       underlyingSource: import("node:stream/web").UnderlyingByteSource,
       strategy?: { highWaterMark?: number },
     ): ReadableStream<R>;
+    /**
+     * Create a stream from an async iterable, such as an async generator or
+     * another stream. The stream enqueues each value as the iterator gives it.
+     *
+     * [MDN Reference](https://developer.mozilla.org/docs/Web/API/ReadableStream/from_static)
+     *
+     * @param iterable The async iterable to read from
+     *
+     * @example
+     * ```ts
+     * async function* chunks() {
+     *   yield "a";
+     *   yield "b";
+     * }
+     * const stream = ReadableStream.from(chunks());
+     * for await (const chunk of stream) console.log(chunk); // "a", then "b"
+     * ```
+     */
+    from<R = any>(iterable: AsyncIterable<R>): ReadableStream<R>;
+    /**
+     * Create a stream from a sync iterable, such as an array, a string or a
+     * generator. If the iterable gives a promise, the stream waits for it and
+     * enqueues its value.
+     *
+     * [MDN Reference](https://developer.mozilla.org/docs/Web/API/ReadableStream/from_static)
+     *
+     * @param iterable The iterable to read from
+     *
+     * @example
+     * ```ts
+     * const stream = ReadableStream.from(["a", Promise.resolve("b")]);
+     * for await (const chunk of stream) console.log(chunk); // "a", then "b"
+     * ```
+     */
+    from<R = any>(iterable: Iterable<R>): ReadableStream<Awaited<R>>;
+    /**
+     * Create a stream from an iterable or an async iterable, with the chunk
+     * type given as `R`. If a sync iterable gives a promise, the stream waits
+     * for it and enqueues its value.
+     *
+     * [MDN Reference](https://developer.mozilla.org/docs/Web/API/ReadableStream/from_static)
+     *
+     * @param iterable The iterable or async iterable to read from
+     *
+     * @example
+     * ```ts
+     * const stream = ReadableStream.from<string>([Promise.resolve("a")]);
+     * ```
+     */
+    from<R = any>(iterable: AsyncIterable<R> | Iterable<R | PromiseLike<R>>): ReadableStream<R>;
   }
 >;
 

@@ -936,6 +936,7 @@
 2880	E	Import assertions have been replaced by import attributes. Use 'with' instead of 'assert'.
 2882	E	Cannot find module or type declarations for side-effect import of '{0}'.
 2883	E	The inferred type of '{0}' cannot be named without a reference to '{2}' from '{1}'. This is likely not portable. A type annotation is necessary.
+2884	E	Interface '{0}' cannot extend type parameter '{1}'.
 4000	E	Import declaration '{0}' is using private name '{1}'.
 4002	E	Type parameter '{0}' of exported class has or is using private name '{1}'.
 4004	E	Type parameter '{0}' of exported interface has or is using private name '{1}'.
@@ -1209,6 +1210,7 @@
 6506	M	Consider adding a 'declare' modifier to this class.
 6658	M	Specify how TypeScript looks up a file from a given module specifier.
 6807	E	This operation can be simplified. This shift is identical to `{0} {1} {2}`.
+6810	M	Disable runtime rewriting of file extensions in non-literal 'import()' and 'require()' calls when 'rewriteRelativeImportExtensions' is enabled.
 6933	M	Do not print diagnostics.
 6934	M	Run in single threaded mode.
 6935	M	Generate pprof CPU/memory profiles to the given directory.
@@ -1262,6 +1264,7 @@
 7059	E	This syntax is reserved in files with the .mts or .cts extension. Use an `as` expression instead.
 7060	E	This syntax is reserved in files with the .mts or .cts extension. Add a trailing comma or explicit constraint.
 7061	E	A mapped type may not declare properties or methods.
+7062	E	Index signature, which lacks type annotation, implicitly has an 'any' type.
 7080	E	Declaration emit elides private members, but '{0}' refers to a private member. Write an explicit type here.
 8002	E	'import ... =' can only be used in TypeScript files.
 8003	E	'export =' can only be used in TypeScript files.
@@ -1452,3 +1455,19 @@
 18121	E	The 'typescript.contentMapper.outputExtensions' of the content mapper package '{0}' contains an invalid mapping from '{1}' to '{2}'. Extensions must be non-empty and begin with a '.'.
 18122	E	The 'typescript.contentMapper.outputExtensions' of the content mapper package '{0}' must be an object with string values.
 18123	E	Content mapper extension '{0}' must not contain path separators.
+18124	E	The content mapper package '{0}' is outside the open workspace and will not be loaded.
+18125	E	The content mapper '{0}' returned virtual extension '{1}', whose module format does not match declaration output '{2}'.
+18127	E	Content mapper '{0}' is also registered for the extension '{1}', but has a conflicting 'outputExtensions' mapping. Each registration for this extension must produce the same output file name.
+18128	E	Content mapper '{0}' is also registered for the extension '{1}', but has no 'outputExtensions' mapping. Each registration for this extension must produce the same output file name.
+18130	M	The conflicting mapper registration is declared here.
+18131	M	The conflicting mapper registration is declared here. Its 'outputExtensions' setting is inherited from the mapper's package.json.
+18132	E	This relative import path is unsafe to rewrite because the content mapper's 'outputExtensions' mapping depends on module resolution.
+18133	E	Non-literal import paths cannot be rewritten when a content mapper uses both 'include' and an 'outputExtensions' mapping. Set 'disableDynamicImportExtensionRewriting' to disable rewriting of non-literal import paths.
+18134	E	This relative import path is unsafe to rewrite because it appears to match the content mapper's 'include', but does not after resolution with 'rootDirs'.
+18135	E	This relative import path is unsafe to rewrite because it appears not to match the content mapper's 'include', but does after resolution with 'rootDirs'.
+18136	E	This relative import path is unsafe to rewrite because it appears to match the content mapper's 'include', but does not after resolution with 'moduleSuffixes'.
+18137	E	This relative import path is unsafe to rewrite because it appears not to match the content mapper's 'include', but does after resolution with 'moduleSuffixes'.
+18138	E	This relative import path is unsafe to rewrite because it appears to match the content mapper's 'include', but does not after resolution with 'rootDirs' and 'moduleSuffixes'.
+18139	E	This relative import path is unsafe to rewrite because it appears not to match the content mapper's 'include', but does after resolution with 'rootDirs' and 'moduleSuffixes'.
+18140	E	File '{0}' has a registered content mapper extension but does not match any content mapper's 'include'.
+18141	E	Content mapper '{0}' must specify 'extensions' in tsconfig or its package manifest.

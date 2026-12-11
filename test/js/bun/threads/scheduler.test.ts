@@ -146,6 +146,136 @@ test.concurrent("a stray QUIC packet does not make a Thread handle the events of
   expect(await run(cmd, oneCarrier)).toEqual({ stdout: "closed while blocked: false\n", stderr: "", exitCode: 0 });
 });
 
+describe.concurrent("what the host keeps for a Thread stays its own on a shared carrier", () => {
+  const prelude = `
+    import { expect } from "bun:test";
+    const state = { step: 0 };
+    const go = step => (Atomics.store(state, "step", step), Atomics.notify(state, "step"));
+    function until(step) {
+      for (let now; (now = Atomics.load(state, "step")) < step; ) Atomics.wait(state, "step", now);
+    }
+    const all = (...functions) => Promise.all(functions.map(run => new Thread(run).asyncJoin()));
+    // Each gets a function to call below native code. The first to call it is also the first to return from it.
+    const overlap = (first, second = first) => all(
+      () => { try { return first(() => (go(1), until(2))); } finally { go(3); } },
+      () => (until(1), second(() => (go(2), until(3)))),
+    );
+    function serveOnThread(options) {
+      const server = { url: "" };
+      all(() => (Atomics.store(server, "url", Bun.serve({ port: 0, ...options }).url.href), Atomics.notify(server, "url")));
+      Atomics.wait(server, "url", "");
+      return server.url;
+    }
+    const callsWhenPrinted = (message, call) =>
+      Object.assign(new Error(message), { map: new (class extends Map { get size() { const once = call; call = null; once?.(); return 0; } })() });
+  `;
+
+  async function runScript(script: string) {
+    using dir = tempDir("threads-shared-carrier", { "main.mjs": prelude + script });
+    const cmd = [bunExe(), "--no-warnings", "--useJSThreads", join(String(dir), "main.mjs")];
+    return await run(cmd, oneCarrier);
+  }
+  const prints = (stdout: string) => ({ stdout, stderr: "", exitCode: 0 });
+
+  test("the event loop, after a wait in setImmediate()", async () => {
+    const result = await runScript(`
+      const urls = [];
+      function serve() {
+        const owner = Thread.current;
+        urls.push(Bun.serve({ port: 0, fetch: () => new Response(String(Thread.current === owner)) }).url.href);
+      }
+      all(
+        () => void setImmediate(() => (go(1), until(2), serve(), go(3))),
+        () => (until(1), serve(), go(2), until(4)),
+      );
+      until(3);
+      // The first server cannot answer yet, because its Thread is blocked.
+      const answers = urls.map(url => fetch(url).then(response => response.text()));
+      await Promise.race(answers);
+      go(4);
+      console.log(await answers[0], await answers[1]);
+      process.exit();`);
+    expect(result).toEqual(prints("true true\n"));
+  });
+
+  test("the event loop of a QUIC endpoint that has no socket", async () => {
+    const result = await runScript(`
+      import { QuicEndpoint } from "node:quic";
+      const close = () => new QuicEndpoint().close().then(() => "closed");
+      console.log(...(await all(close)), ...(await all(close, close)));`);
+    expect(result).toEqual(prints("closed closed closed\n"));
+  });
+
+  test.each([
+    ["during", `all(() => expect(() => (go(1), until(2))).not.toThrow()); until(1);`],
+    ["after", `await overlap(wait => expect(wait).not.toThrow());`],
+  ])("an uncaught exception %s the toThrow() of others", async (_, others) => {
+    const result = await runScript(`
+      ${others}
+      await all(() => void setTimeout(() => { throw new Error("not " + "caught"); }));
+      console.log("still running");
+      process.exit(0);`);
+    expect(result).toEqual({ stdout: "", stderr: expect.stringContaining("error: not caught"), exitCode: 1 });
+  });
+
+  test("the rejections that toThrow() holds back", async () => {
+    const result = await runScript(`
+      const reported = [];
+      process.on("unhandledRejection", reason => reported.push(reason));
+      const [first, second] = ["first", "second"].map((name, index) => all(() => {
+        until(index);
+        Promise.reject(name);
+        const late = Promise.reject("handled");
+        expect(() => (go(index + 1), until(index + 2))).not.toThrow();
+        late.catch(() => {});
+      }));
+      await first;
+      await all(() => Bun.gc(true));
+      go(3);
+      await second;
+      Bun.gc(true);
+      process.on("exit", () => console.log(reported.sort().join()));`);
+    expect(result).toEqual(prints("first,second\n"));
+  });
+
+  test("the matcher that is running", async () => {
+    const result = await runScript(`
+      expect.extend({ toBeLater: () => Bun.sleep(1).then(() => ({ pass: true })) });
+      await overlap(
+        wait => expect({ get x() { return wait(); } }).toEqual({ x: undefined }),
+        wait => expect({ get x() { wait?.(); wait = null; return 1; }, y: 1 }).toEqual({ x: 1, y: expect.toBeLater() }),
+      );
+      console.log("passed");`);
+    expect(result).toEqual(prints("passed\n"));
+  });
+
+  test("the errors on the page of a development server", async () => {
+    const { stdout, exitCode } = await runScript(`
+      const serve = (development, error) => serveOnThread({ development, fetch() { throw error; } });
+      const names = [1, 2].map(n => "failure-" + n);
+      const development = serve(true, callsWhenPrinted(names[0], () => (go(1), until(2))));
+      const production = serve(false, new Error(names[1]));
+      const response = fetch(development);
+      await all(() => until(1));
+      await fetch(production);
+      go(2);
+      const page = await (await response).text();
+      console.log(names.filter(name => page.includes(name)).join());
+      process.exit();`);
+    expect({ stdout, exitCode }).toEqual({ stdout: "failure-1\n", exitCode: 0 });
+  });
+
+  test("whether an error is being printed", async () => {
+    const result = await runScript(`
+      const error = Object.assign(new Error("outer"), { inner: new Error("inner") });
+      const [before] = await all(() => Bun.inspect(error));
+      await overlap(wait => Bun.inspect(callsWhenPrinted("other", wait)));
+      const [after] = await all(() => Bun.inspect(error));
+      console.log(before === after);`);
+    expect(result).toEqual(prints("true\n"));
+  });
+});
+
 describe("bun compile", () => {
   let dir: ReturnType<typeof tempDir>;
   const executable = () => join(String(dir), isWindows ? "scheduler.exe" : "scheduler");

@@ -135,11 +135,11 @@ const meet = `
   };
 `;
 
-async function expectCompiledRunToPass(files: Record<string, string>) {
+async function expectCompiledRunToPass(files: Record<string, string>, env = {}) {
   using dir = tempDir("threads-test-runner", files);
   await using proc = Bun.spawn({
     cmd: [bunExe(), "test", "--aot"],
-    env: bunEnv,
+    env: { ...bunEnv, ...env },
     cwd: String(dir),
     stdout: "ignore",
     stderr: "pipe",
@@ -223,6 +223,47 @@ test.concurrent(
       "a.test.js": testFile,
       "b.test.js": testFile,
     });
+  },
+  120_000,
+);
+
+test.concurrent(
+  "in a compiled run, a plugin is asked once for each import while Threads take turns in it",
+  () => {
+    const files = {
+      "a.mjs": `export { value } from "./a.stand-in.mjs";`,
+      "b.mjs": `export { value } from "./b.stand-in.mjs"; export { value as other } from "./c.stand-in.mjs";`,
+      "a.stand-in.mjs": `export const value = 0;`,
+      "b.stand-in.mjs": `export const value = 0;`,
+      "c.stand-in.mjs": `export const value = 0;`,
+      "real.mjs": `export const value = 1;`,
+      "one.test.js": `
+      import { expect, test } from "bun:test";
+      import { join } from "node:path";
+      const state = { step: 0 }, asked = [];
+      const go = step => (Atomics.store(state, "step", Math.max(step, state.step)), Atomics.notify(state, "step"));
+      function until(step) {
+        for (let now; (now = Atomics.load(state, "step")) < step; ) Atomics.wait(state, "step", now);
+      }
+      test("plugin", async () => {
+        Bun.plugin({
+          name: "stand-ins",
+          setup: build => void build.onResolve({ filter: /stand-in/ }, ({ path }) => {
+            const turn = asked.push(path);
+            if (turn === 1) go(1), until(2);
+            if (turn === 3) go(2), until(3);
+            return { path: join(import.meta.dir, "real.mjs") };
+          }),
+        });
+        const threads = [
+          new Thread(() => import("./a.mjs").finally(() => go(3))),
+          new Thread(() => (until(1), import("./b.mjs"))),
+        ];
+        expect((await Promise.all(threads.map(thread => thread.asyncJoin()))).map(it => it.value)).toEqual([1, 1]);
+        expect(asked).toEqual(["./a.stand-in.mjs", "./b.stand-in.mjs", "./c.stand-in.mjs"]);
+      });`,
+    };
+    return expectCompiledRunToPass(files, { BUN_JSC_jsThreadCarriers: "1", BUN_JSC_jsThreadSpareCarriers: "0" });
   },
   120_000,
 );

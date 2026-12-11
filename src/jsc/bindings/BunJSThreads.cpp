@@ -265,10 +265,16 @@ class ThreadHost final : public ThreadScheduler::Client {
 
     void setThreadAside(VM& vm, const ScopedLambda<void(JSValue)>& keep, const ScopedLambda<void()>& function) final
     {
-        if (stateOfThisThread->rejectedPromises.isEmpty())
+        if (stateOfThisThread->rejectedPromises.isEmpty() && !stateOfThisThread->rejectedPromises.hasHeld())
             return setCallsAside(vm, function);
         auto rejections = takeRejections(keep);
+        auto held = stateOfThisThread->rejectedPromises.exchangeHeld(vm, stateOfThisThread->ownerOfRejectedPromises, {});
+        for (auto& entry : held) {
+            keep(entry.promise.get());
+            keep(entry.rejectionOwner.get());
+        }
         setCallsAside(vm, function);
+        stateOfThisThread->rejectedPromises.exchangeHeld(vm, stateOfThisThread->ownerOfRejectedPromises, WTF::move(held));
         for (auto [promise, owner] : rejections)
             stateOfThisThread->rejectedPromises.append(vm, stateOfThisThread->ownerOfRejectedPromises, promise, owner);
     }

@@ -2677,6 +2677,8 @@ pub struct RuntimeHooks {
     pub epoch_of_program_timers: fn() -> u32,
     /// Exchanges what a Thread has started with what an earlier call has taken out.
     pub swap_seat: fn(&mut Option<Box<dyn core::any::Any>>),
+    /// The innermost `expect()` matcher that is running, which is on the stack of its Thread.
+    pub replace_matcher_pass: fn(*const ()) -> *const (),
     /// `RareData.sslCtxCache().getOrCreateOpts(opts, &err)` — per-VM
     /// digest-keyed weak `SSL_CTX*` cache. Returns a +1 ref or `None` on
     /// BoringSSL rejection (`err` populated). `SSLContextCache` lives in

@@ -15,6 +15,8 @@ namespace Bun {
 
 // Zig::GlobalObject::m_aboutToBeNotifiedRejectedPromises. Only the JS thread writes, under owner->cellLock(); the GC thread visits.
 class RejectedPromiseQueue {
+    struct Entry;
+
 public:
     void append(JSC::VM&, JSC::JSCell* owner, JSC::JSPromise*, JSC::JSObject* rejectionOwner);
     // The promise got its first handler. True if markReported() saw it: it is owed 'rejectionHandled'.
@@ -25,6 +27,9 @@ public:
     size_t hold(JSC::JSCell* owner);
     // Puts back, as the oldest entries, what the hold() that returned `mark` set aside and still has no handler.
     void release(JSC::JSCell* owner, size_t mark);
+    // The holds of Threads that share a VM do not nest, so each takes its own along. The caller keeps the result alive.
+    WTF::Vector<Entry> exchangeHeld(JSC::VM&, JSC::JSCell* owner, WTF::Vector<Entry>&&);
+    bool hasHeld() const { return !m_held.isEmpty(); }
     // Right before a drained promise is reported as unhandled. False if another thread has given it a handler first.
     bool markReported(JSC::JSGlobalObject* owner, JSC::JSPromise*);
     bool wasReported(JSC::JSPromise*);

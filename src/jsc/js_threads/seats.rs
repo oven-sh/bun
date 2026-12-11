@@ -4,6 +4,7 @@
 //! running Thread is in the VM, where it is without threads, and is swapped out when another Thread
 //! needs the VM. Threads that have started nothing use one seat, until one of them claims it.
 //! A seat has a uSockets loop of its own, and so descriptors, only if it polls something.
+//! Until then it can have another one after any script or wait, so none may be kept across those.
 
 use core::any::Any;
 use core::cell::{Cell, RefCell};
@@ -147,6 +148,7 @@ impl Poller {
         self.has_idle_polls()
             || self.loop_.poll_count() != self.loop_.active_count().cast_signed()
             || !self.loop_.internal_loop_data.head().is_null()
+            || self.loop_.has_quic()
     }
 }
 
@@ -707,6 +709,10 @@ extern "C" fn Bun__JSThreads__tryWaitForLoop(loop_: &Loop, timeout: Option<&Time
         }
         return has_news() || wait_for_loop(vm, loop_, timeout);
     }
+    debug_assert!(
+        !(seats.pollers.borrow().iter()).any(|it| ptr::eq(loop_, &raw const **it.loop_)),
+        "this is the loop of another Thread"
+    );
     let of_spawn_sync = &vm.rare_data().spawn_sync_event_loop_;
     let own = of_spawn_sync.take();
     let did_wait = wait_for_loop(vm, loop_, timeout);

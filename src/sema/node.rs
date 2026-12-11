@@ -19,7 +19,7 @@
 use crate::atom::{Atom, known};
 use crate::bind::{Decl, Parent};
 use crate::check::spans::{
-    jsx_identifier_end, skip_trivia, skip_trivia_back, start_of_token_before,
+    jsx_identifier_name_end, skip_trivia, skip_trivia_back, start_of_token_before,
 };
 use crate::hir::*;
 use crate::util::SharedSort;
@@ -1226,8 +1226,7 @@ impl<const FOR_PARENTS: bool, V: FnMut(Node) -> bool + ?Sized> Children<'_, '_, 
                     self.one(row.with(Part::NameLiteral))
                 }
                 (_, NameKind::Jsx) => {
-                    file.colon_of_jsx_name(file.start_of_part(part, row))
-                        .is_some()
+                    file.kind_of_name(part, row) == Kind::JsxNamespacedName
                         && (self.one(row.with(Part::Namespace))
                             || self.one(row.with(Part::LocalName)))
                 }
@@ -1741,17 +1740,37 @@ impl<'s> File<'s> {
     }
 
     /// Returns the position of the `:` of the `JsxNamespacedName` that starts at `pos`, or `None` if the name there is
-    /// a plain identifier.
+    /// a plain identifier. The name before the `:` can be missing, with or without a `#name` in its place.
     fn colon_of_jsx_name(&self, pos: u32) -> Option<u32> {
-        let colon = skip_trivia(&self.text, jsx_identifier_end(&self.text, pos as usize));
+        let end = jsx_identifier_name_end(&self.text, pos as usize);
+        let colon = skip_trivia(&self.text, end);
         (self.text.get(colon) == Some(&b':')).then_some(colon as u32)
+    }
+
+    /// Returns where the half `part` of the `JsxNamespacedName` of `row` is, and true if it's a missing identifier. A
+    /// missing one follows the `#name` that `parseJsxIdentifierName` consumed for it, or else is at a token that isn't
+    /// a name.
+    fn half_of_jsx_name(&self, part: Part, row: Node) -> (u32, bool) {
+        let name = self.start(self.parent_of_part(row.with(part)));
+        let token = match part {
+            Part::Namespace => name,
+            _ => match self.colon_of_jsx_name(name) {
+                Some(colon) => self.token_after(colon + 1),
+                None => return (0, false),
+            },
+        };
+        let end = jsx_identifier_name_end(&self.text, token as usize) as u32;
+        match self.text.get(token as usize) {
+            Some(b'#') if end > token => (end, true),
+            _ => (token, end == token),
+        }
     }
 
     /// True if `e` is a JSX tag name of the form `a:b`. Other strings are ruled out by position. A string literal
     /// starts with its quote, and `JsxText` starts after a `>` or a `}`.
     fn is_namespaced_tag_name(&self, e: ExprId) -> bool {
         let pos = self[e].pos as usize;
-        !matches!(self.text.get(pos), None | Some(b'"' | b'\'' | b'`' | b'#'))
+        !matches!(self.text.get(pos), None | Some(b'"' | b'\'' | b'`'))
             && matches!(
                 self.text[..skip_trivia_back(&self.text, pos)].last(),
                 Some(b'<' | b'/')
@@ -2305,12 +2324,6 @@ impl<'s> File<'s> {
                 } => Kind::ThisType,
                 _ => Kind::Identifier,
             },
-            NodeData::Prop(p)
-                if self[p].name_kind == NameKind::Jsx
-                    && self.colon_of_jsx_name(self[p].pos).is_some() =>
-            {
-                Kind::JsxNamespacedName
-            }
             // `ModuleExportName`
             NodeData::ImportSpec(_) | NodeData::ExportSpec(_) => {
                 match self.text.get(self.start_of_part(part, row) as usize) {
@@ -2328,8 +2341,19 @@ impl<'s> File<'s> {
                 // `1n` as the name of a class member.
                 (PropKey::None, NameKind::NumericLiteral) => Kind::BigIntLiteral,
                 (_, NameKind::NumericLiteral) => Kind::NumericLiteral,
+                // The name of a JSX attribute. One that is a missing identifier isn't a `JsxNamespacedName`, whatever
+                // follows it.
+                (key, NameKind::Jsx) => {
+                    let start = self.start_of_part(part, row);
+                    match key != PropKey::Name(known::empty)
+                        && self.colon_of_jsx_name(start).is_some()
+                    {
+                        true => Kind::JsxNamespacedName,
+                        false => Kind::Identifier,
+                    }
+                }
                 // A name that doesn't declare anything (`getDeclarationName`) is stored as no name.
-                (_, NameKind::Identifier | NameKind::Jsx) => {
+                (_, NameKind::Identifier) => {
                     match self.text.get(self.start_of_part(part, row) as usize) {
                         Some(b'#') => Kind::PrivateIdentifier,
                         Some(b'0'..=b'9') => Kind::BigIntLiteral,
@@ -2647,11 +2671,7 @@ impl<'s> File<'s> {
                 jsx_expression_around(self, e).map_or(0, |braces| braces.0)
             }
             (Part::Keyword, NodeData::Type(t)) => self[t].pos,
-            (Part::Namespace, _) => self.start(self.parent_of_part(row.with(part))),
-            (Part::LocalName, _) => {
-                let colon = self.colon_of_jsx_name(self.start(row.with(Part::Namespace)));
-                colon.map_or(0, |colon| self.token_after(colon + 1))
-            }
+            (Part::Namespace | Part::LocalName, _) => self.half_of_jsx_name(part, row).0,
             (Part::Qualified, NodeData::Name(mut first)) => {
                 while self[first].is_qualified() {
                     first = NameId(first.0 - 1);
@@ -3159,9 +3179,8 @@ impl File<'_> {
                         ExprKind::Missing | ExprKind::Ident(known::empty)
                     )
                 }
-                NodeData::Part(Part::LocalName, _) => {
-                    let start = self.start(node) as usize;
-                    jsx_identifier_end(&self.text, start) == start
+                NodeData::Part(part @ (Part::Namespace | Part::LocalName), row) => {
+                    self.half_of_jsx_name(part, row).1
                 }
                 _ => self.text(node) == known::empty,
             }

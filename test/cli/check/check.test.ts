@@ -21099,6 +21099,50 @@ export type T10 = typeof [x];
       expect(exitCode).toBe(1);
     });
 
+    // The name is a missing identifier where the `#name` ends. It has no text, so two of them are the same tag name.
+    // A `-` doesn't continue a `#name`, and an escape in it is no error of its own.
+    test("reports TS1003 for a `#name` in place of a JSX name, which is then missing", async () => {
+      using dir = project({
+        "tsconfig.json": JSON.stringify({
+          compilerOptions: { ...JSON.parse(tsconfig).compilerOptions, jsx: "preserve" },
+        }),
+        "a.tsx": `export const a = <div></#b>;
+`,
+        "b.tsx": `export const b = <div><#a></div>;
+`,
+        "c.tsx": `export const c = <#a></div>;
+`,
+        "d.tsx": `export const d = <#a></#b>;
+`,
+        "e.tsx": String.raw`export const e = <div #\u0061 a:#b />;
+`,
+        "f.tsx": `export const f = <#a-b />;
+`,
+        "g.tsx": `export const g = <#a>`,
+      });
+      const { stdout, exitCode } = await check(dir);
+      expect(stdout).toMatchInlineSnapshot(`
+        "a.tsx(1,25): error TS1003: Identifier expected.
+        a.tsx(1,27): error TS17002: Expected corresponding JSX closing tag for 'div'.
+        b.tsx(1,24): error TS1003: Identifier expected.
+        b.tsx(1,26): error TS17008: JSX element '' has no corresponding closing tag.
+        c.tsx(1,19): error TS1003: Identifier expected.
+        c.tsx(1,24): error TS17002: Expected corresponding JSX closing tag for ''.
+        d.tsx(1,19): error TS1003: Identifier expected.
+        d.tsx(1,24): error TS1003: Identifier expected.
+        e.tsx(1,23): error TS1003: Identifier expected.
+        e.tsx(1,33): error TS1003: Identifier expected.
+        f.tsx(1,19): error TS1003: Identifier expected.
+        f.tsx(1,21): error TS1003: Identifier expected.
+        f.tsx(1,25): error TS1109: Expression expected.
+        f.tsx(1,26): error TS1109: Expression expected.
+        g.tsx(1,19): error TS1003: Identifier expected.
+        g.tsx(1,21): error TS17008: JSX element '' has no corresponding closing tag.
+        g.tsx(1,22): error TS1005: '</' expected."
+      `);
+      expect(exitCode).toBe(1);
+    });
+
     test("reports TS2417 for the static side of a class whose base is an interface with a construct signature", async () => {
       using dir = project({
         "a.ts": `interface BCtor { new (): { x: number }; s: number; }

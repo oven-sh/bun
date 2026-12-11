@@ -153,8 +153,8 @@ pub struct Options {
     /// Records what a formatter needs to attach comments to nodes: `enclosing_node`, `preceding_node` and
     /// `following_node` of `hir::Comment`, and the HTML-like comments of a script.
     pub attach_comments: bool,
-    /// Accepts `a ** b as T ** c` and `-a as T ** b`, which TypeScript rejects since 7.1, as `Dialect::typescript_5`
-    /// does.
+    /// Accepts `a ** b as T ** c`, `-a as T ** b` and a `#name` as a JSX name, which TypeScript rejects since 7.1, as
+    /// `Dialect::typescript_5` does.
     pub is_before_typescript_7_1: bool,
     /// Parsing for `bun compile`.
     pub compiles: bool,

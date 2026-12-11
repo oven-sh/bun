@@ -24,6 +24,7 @@ struct HeapSizes {
     size_t capacity;
     size_t extraMemory;
 };
+static_assert(sizeof(HeapSizes) == 24);
 HeapSizes heapSizes(JSC::VM&);
 
 // One record per garbage collection observed while at least one GCProfiler is

@@ -44,6 +44,7 @@ pub(crate) struct HeapSizes {
     pub(crate) capacity: usize,
     pub(crate) extra_memory: usize,
 }
+bun_core::assert_ffi_layout!(HeapSizes, 24, 8);
 
 impl VM {
     // Note: `JSC__VM__create` was removed from bindings.cpp (Bun creates

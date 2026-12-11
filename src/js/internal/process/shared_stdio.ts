@@ -11,6 +11,15 @@ function createSink(fd: number): any {
   return { write, flush, end: flush, _getFd: () => fd };
 }
 
+/** console.write() answers a number of bytes, also for those that are queued. */
+function createSinkOfConsole(): any {
+  function write(data: any) {
+    const written = writeOutput(data);
+    return typeof written === "number" ? written : Buffer.byteLength(data);
+  }
+  return { write, flush() {} };
+}
+
 /** The stream of a node:worker_threads Worker writes to a MessagePort, so its threads hand it their chunks. */
 function forwardWrites(stream: $Node.Writable): void {
   const { isOfAnotherThread, callOnThreadOf, lock, unlock } = require("internal/threads");
@@ -53,4 +62,4 @@ function forwardWrites(stream: $Node.Writable): void {
   };
 }
 
-export default { createSink, forwardWrites };
+export default { createSink, createSinkOfConsole, forwardWrites };

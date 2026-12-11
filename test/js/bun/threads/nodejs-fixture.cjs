@@ -257,6 +257,7 @@ const cases = {
         false,
       );
       for (let i = 1; i < 100; i++) process.stdout.write(id + "\n", () => order.push(i));
+      assert.strictEqual(console.write("\n", "\n"), 2);
       if (Atomics.add(queued, "count", 1) === 2) require("node:fs").writeSync(2, "queued");
       await new Promise(resolve => process.stdout.write("", resolve));
       assert.deepStrictEqual(

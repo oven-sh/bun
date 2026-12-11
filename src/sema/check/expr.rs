@@ -5689,15 +5689,14 @@ impl<'p, 's> Checker<'p, 's> {
         self.is_assignable(ty, any_key)
     }
 
-    /// Whether the member `p` of an object literal has a name of a type that no name can have. It's no part of the literal's
-    /// type.
+    /// Whether the member `p` of an object literal has a name that no property can have. It's no part of the literal's type.
     pub(super) fn has_invalid_name(&mut self, file: FileId, p: PropId) -> bool {
-        let PropKey::Computed(k) = self.hir(file)[p].key else {
-            return false;
-        };
         if self.name_of_literal_member(file, p).is_some() {
             return false;
         }
+        let PropKey::Computed(k) = self.hir(file)[p].key else {
+            return true;
+        };
         let key = self.type_of_expr(file, k);
         !self.is_assignable_to_key(key)
     }

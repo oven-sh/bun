@@ -129,25 +129,43 @@ test("literals nested 300 deep are what they are nested 2 deep", async () => {
   expect(deep).toEqual(shallow);
 });
 
-test.each([
-  ["{ [key]: all }", 52],
-  ["{ a: { [key]: all } }", 57],
-  ["{ a: [{ [key]: all }] }", 58],
-  ["{ ...{ a: { [key]: all } } }", 62],
-])("a loop can put a literal into itself under a key of an invalid type: %s", async (literal, column) => {
+const invalidType = "error TS2464: A computed property name must be of type 'string', 'number', 'symbol', or 'any'.";
+const bigint = "error TS1539: A 'bigint' literal cannot be used as a property name.";
+const privateName = "error TS18016: Private identifiers are not allowed outside class bodies.";
+const repeatedName = "error TS1117: An object literal cannot have multiple properties with the same name.";
+const inLoop = (literal: string) => `declare const keys: unknown[]; let all;
+for (const key of keys) { all?.toString(); all = ${literal}; }
+export {};
+`;
+// To read the last member would be a cycle.
+const besideRepeatedNames = (name: string) => `declare const key: unknown; let y: { a?: number } | { z: string };
+const x = (y = { a: 1, a: 2, ${name}: { get b() { return x; } } });
+export {};
+`;
+
+test.concurrent.each([
+  [inLoop("{ [key]: all }"), [`52): ${invalidType}`]],
+  [inLoop("{ a: { [key]: all } }"), [`57): ${invalidType}`]],
+  [inLoop("{ a: [{ [key]: all }] }"), [`58): ${invalidType}`]],
+  [inLoop("{ ...{ a: { [key]: all } } }"), [`62): ${invalidType}`]],
+  [inLoop("{ 1n: all }"), [`52): ${bigint}`]],
+  [inLoop("{ a: [{ 1n: all }] }"), [`58): ${bigint}`]],
+  [inLoop("{ #x: all }"), [`52): ${privateName}`]],
+  [besideRepeatedNames("[key]"), [`24): ${repeatedName}`, `30): ${invalidType}`]],
+  [besideRepeatedNames("1n"), [`24): ${repeatedName}`, `30): ${bigint}`]],
+])("a member whose name no property can have is no part of a literal (%#)", async (source, errors) => {
   using dir = tempDir("check-literals-nested-in-one-another", {
     "tsconfig.json": JSON.stringify({
       compilerOptions: { ...JSON.parse(tsconfig).compilerOptions, noImplicitAny: true },
     }),
-    "a.ts": `declare const keys: unknown[]; let all;
-for (const key of keys) { all?.toString(); all = ${literal}; }
-export {};
-`,
+    "a.ts": source,
   });
   const command = [bunExe(), "check", "--no-pretty"];
-  const { stdout, exitCode } = await run(command, String(dir), { ...bunEnv, NO_COLOR: "1" });
-  expect(stdout.split("\n").filter(line => line.includes("error TS"))).toEqual([
-    `a.ts(2,${column}): error TS2464: A computed property name must be of type 'string', 'number', 'symbol', or 'any'.`,
-  ]);
-  expect(exitCode).toBe(1);
+  const { stdout, stderr, exitCode } = await run(command, String(dir), { ...bunEnv, NO_COLOR: "1" });
+  const actual = stdout.split("\n").filter(line => line.includes("error TS"));
+  expect({ errors: actual, stderr: exitCode === 1 ? "" : stderr, exitCode }).toEqual({
+    errors: errors.map(error => `a.ts(2,${error}`),
+    stderr: "",
+    exitCode: 1,
+  });
 });

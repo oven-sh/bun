@@ -1143,6 +1143,7 @@ impl<'s> Program<'s> {
             checked_for_predicates: Default::default(),
             provisional_aliases: Default::default(),
             unpopped_resolutions: Default::default(),
+            hides_from_earlier_files: false,
             popped_for_symbol: None,
             circular_before_parameter_symbol: Default::default(),
             parameter_symbol_taken_as_unresolved: None,
@@ -2579,6 +2580,10 @@ pub struct Checker<'p, 's> {
     serialized_types: print::SerializedTypes,
     /// The `module` and `exports` symbols whose entry was left there.
     unpopped_resolutions: crate::util::FxHashSet<Sym>,
+    /// The task has resolved `module` or `exports` where the check of an earlier file may be the first to. That check has to
+    /// get there itself (`leave_without_pop`), so each commit of the task counts as one that found an error in the files
+    /// that it stores under. See `View::hides`.
+    hides_from_earlier_files: bool,
     /// The binding elements that got their type from `reportCircularityError` while
     /// `links.resolvedType` of their parameter's symbol, which `is_resolved_on_request`, was still
     /// nil. A default in the pattern reads them while that symbol is being resolved.
@@ -2716,7 +2721,8 @@ pub struct Checker<'p, 's> {
     /// The aliases in the file being checked that were resolved by the lookup of a name that isn't a
     /// reference. `true` if `addDiagnostic` discarded the errors.
     aliases_looked_up: FxHashMap<Sym, bool>,
-    /// The files in which this task has found an error since its last commit. See `View::hides`.
+    /// The files in which this task has found an error since its last commit, and those that a commit stores under while
+    /// the task `hides_from_earlier_files`. See `View::hides`.
     files_with_errors: crate::util::FxHashSet<FileId>,
     /// What the task adds to `Program::nodes_deferred_by_later_files` when it commits.
     nodes_deferred_in_earlier_files: crate::util::FxHashSet<(FileId, ExprId)>,
@@ -7028,6 +7034,11 @@ impl<'p, 's> Checker<'p, 's> {
             if let Some(outermost) = around.position(|&q| self.is_popped_resolution(q)) {
                 self.close_cycle(outermost);
             }
+        }
+        // The check of an earlier file that gets here first leaves the entry among its own resolutions. It doesn't get here if
+        // it finds a type that this task has stored.
+        if !self.is_task_first_at(self.stack.len().saturating_sub(1)) {
+            self.hides_from_earlier_files = true;
         }
         self.leave(Query::Symbol(symbol))
     }

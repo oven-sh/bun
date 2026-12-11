@@ -109,6 +109,25 @@ const programs: Record<string, { files: Record<string, string>; noImplicitAny?: 
     files: usedInAnotherModule("{ x: 1, ...make() }"),
     noImplicitAny: true,
   },
+  // main.js reads `module.exports` of admin.js too, outside of a cycle. TypeScript still reads it first in orders.js.
+  "a later module that calls the function": {
+    files: { ...usedInAnotherModule("make()"), "main.js": "require('./admin').load();\n" },
+    noImplicitAny: true,
+  },
+  // admin.js calls `take`, which calls `load`. TypeScript resolves `take` in orders.js, where it reads `module.exports`.
+  "a function that the other module calls": {
+    files: {
+      "admin.js": `const orders = require('./orders');
+exports.load = load; function load() { return module.exports; }
+orders.take();
+`,
+      "orders.js": `function make() { return { v: make(), w: take() }; }
+function take() { return require('./admin').load(); }
+module.exports = { make, take };
+`,
+    },
+    noImplicitAny: true,
+  },
 };
 
 test.concurrent.each(Object.keys(programs))("%s", async name => {

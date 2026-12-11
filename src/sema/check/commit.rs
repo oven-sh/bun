@@ -70,7 +70,10 @@
 //!   found by a commit in the task's snapshot of the file counts, so the file doesn't change under a statement or
 //!   during a visit because of this either. A control flow walk that ended with an incomplete type counts as an error:
 //!   the next check of the expression may report one, and what it finds depends on `flowLoopCache`, which belongs to
-//!   the task that made the walk (`Checker::check_expression_again`).
+//!   the task that made the walk (`Checker::check_expression_again`). So does, for every file that it stores under, a
+//!   commit of a task that resolved `module` or `exports` of a CommonJS file where the check of an earlier file may be
+//!   the first to: that check leaves an entry on `typeResolutions` there, and it doesn't get there if it finds a type
+//!   that follows from the symbol's (`Checker::leave_without_pop`).
 //! - **A comparison during which a type was inferred from the body of a function expression or of a method or an
 //!   accessor of an object literal never leaves the task** (`relations_of_this_task`). It's stored under two types, so
 //!   a task would find it that doesn't see the inferred type, which is stored under a node: its snapshot of that file
@@ -1636,6 +1639,14 @@ impl<'s> Checker<'_, 's> {
             }
         });
         self.withhold_until_the_file_ends(&mut log, is_between_files);
+        if self.hides_from_earlier_files {
+            // A library file refers to no module.
+            let modules = &p.files.modules;
+            let is_lib = |file: u32| modules.get(file as usize).is_some_and(|it| it.is_lib);
+            let files = log.node_keys.iter().map(|key| key[1]);
+            let files = files.filter(|&file| !is_lib(file)).map(FileId);
+            self.files_with_errors.extend(files);
+        }
         let prepared = Commits::prepare(&tables, &self.task, &log);
         let asked = Instant::now();
         let mut committing = p.commits.committing.lock();

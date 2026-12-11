@@ -576,7 +576,7 @@ impl<'s> Task<'s> {
 
     /// True if no check of an earlier file can still get to where the task is. For `is_reachable_only_by_importers`, see
     /// `close_cycle`.
-    fn is_first(&self, is_reachable_only_by_importers: impl FnOnce() -> bool) -> bool {
+    pub(super) fn is_first(&self, is_reachable_only_by_importers: impl FnOnce() -> bool) -> bool {
         self.is_first_in_order.get()
             || self.is_trusted
             || self.is_first_in_component.get() && is_reachable_only_by_importers()

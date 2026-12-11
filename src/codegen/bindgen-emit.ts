@@ -1280,7 +1280,7 @@ ${type.internalFields.map(field => `    Bun::Bindgen::analyzeInternalField(thisO
 `;
 }
 
-/** `value` cast to the class (for `forBind`, its bound `this`), or null. */
+/** `value` cast to the class (for `forBind`, its bound `this`), or null. A `forBind` member that gets null goes on to `getOnBoundFunctionBehind` or `callOnBoundFunctionBehind`. */
 const cppCastThisValue = (type: ClassType, value: string) =>
   `${type.forBind ? "Bun::Bindgen::boundThisAs" : "dynamicDowncast"}<${type.cpp}>(${value})`;
 
@@ -1335,13 +1335,15 @@ ${cppHostFunction(
         : `    auto* thisObject = ${cppCastThisValue(type, "callFrame->thisValue()")};
 ${standIn ? `    if (!thisObject) [[unlikely]]\n        thisObject = ${standIn}(globalObject, JSC::JSValue::encode(callFrame->thisValue()));\n    JSC::EnsureStillAliveScope ensureThisStillAlive { thisObject };\n` : ""}    if (!thisObject) [[unlikely]]
         ${
-          (fn.signatures[0] as Method).invalidThis === "undefined"
-            ? "return JSC::JSValue::encode(JSC::jsUndefined());"
-            : (fn.signatures[0] as Method).invalidThis === "throwAsNode"
-              ? `return Bun::ERR::INVALID_THIS(scope, globalObject, ${asciiLiteral(type.name)});`
-              : type.webIDL
-                ? `return WebCore::throwThisTypeError(*globalObject, scope, ${asciiLiteral(type.name)}, ${asciiLiteral(fn.name)});`
-                : `RELEASE_AND_RETURN(scope, Bun::throwInvalidThisCallError(globalObject, callFrame, ${asciiLiteral(type.name)}));`
+          type.forBind
+            ? `RELEASE_AND_RETURN(scope, Bun::Bindgen::callOnBoundFunctionBehind(globalObject, callFrame, ${type.cpp}::info(), ${host}));`
+            : (fn.signatures[0] as Method).invalidThis === "undefined"
+              ? "return JSC::JSValue::encode(JSC::jsUndefined());"
+              : (fn.signatures[0] as Method).invalidThis === "throwAsNode"
+                ? `return Bun::ERR::INVALID_THIS(scope, globalObject, ${asciiLiteral(type.name)});`
+                : type.webIDL
+                  ? `return WebCore::throwThisTypeError(*globalObject, scope, ${asciiLiteral(type.name)}, ${asciiLiteral(fn.name)});`
+                  : `RELEASE_AND_RETURN(scope, Bun::throwInvalidThisCallError(globalObject, callFrame, ${asciiLiteral(type.name)}));`
         }
 ${throughCaller ? "    auto allArguments = Bun::Bindgen::variadicArguments(callFrame, 0);\n" : ""}`,
   "",
@@ -1557,7 +1559,7 @@ ${
   type.forBind
     ? `    auto* thisObject = ${cppCastThisValue(type, "JSC::JSValue::decode(thisValue)")};
     if (!thisObject) [[unlikely]]
-        return JSC::throwVMDOMAttributeGetterTypeError(globalObject, scope, ${type.cpp}::info(), attributeName);`
+        RELEASE_AND_RETURN(scope, Bun::Bindgen::getOnBoundFunctionBehind(globalObject, thisValue, attributeName, ${type.cpp}::info(), ${get}));`
     : `    // DOMAttribute: JSC has checked the receiver's ClassInfo.
     auto* thisObject = uncheckedDowncast<${type.cpp}>(JSC::JSValue::decode(thisValue));`
 }
@@ -1612,7 +1614,7 @@ function cppSourceForClass(type: ClassType, guards: Guards): string {
       `JSC::PropertyAttribute::Function${type.writable ? "" : " | JSC::PropertyAttribute::ReadOnly"}${attributes(undefined, (fn.signatures[0] as Method).enumerable)}`,
       `JSC::HashTableValue::NativeFunctionType, ${pointer(isStaticFunction(fn), fn.name, methodHostFunctionName(type, fn))}, ${fn.length}`,
     );
-  // DOMAttribute has JSC check that the receiver is an instance. A static getter ignores it, and a forBind getter's is a bound function.
+  // DOMAttribute has JSC check that the receiver is an instance. A static getter ignores it, and a forBind getter's is a bound function, or has one behind it.
   const getterRow = (getter: Getter | InternalFieldAccessor) => {
     const assignable = getter.hasSetter || (getter instanceof Getter && getter.writable);
     const isStatic = getter instanceof Getter && getter.isStatic;

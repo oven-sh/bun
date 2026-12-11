@@ -3581,7 +3581,7 @@ export interface ClassOptions extends ClassTableColumns {
   final?: boolean;
   /** `impl bun_jsc::JsClass` is not generated: write it by hand, calling `js_Name::to_js` and `js_Name::from_js`. With `refCounted`. */
   overridesToJS?: boolean;
-  /** JavaScript only sees a function bound to the instance. Members are called with that function as `this` and get its `boundThis`. */
+  /** JavaScript only sees a function bound to the instance. Members are called with that function, a Proxy of it or an object that inherits from it as `this`, and get its `boundThis`. */
   forBind?: boolean;
   /** The struct's method that calls every native function of `proto`. It receives a pointer to the function. */
   protoCaller?: string;
@@ -4320,6 +4320,11 @@ export class ClassType extends NamedType {
       !this.forBind ||
         (this.internalFieldAccessors.length === 0 && getters.every(getter => !getter.hasSetter && !getter.writable)),
       "forBind: a member is a function or a getter without a setter",
+    );
+    assert(
+      !this.forBind ||
+        this.nativeFunctions.every(fn => ["throw", "accept"].includes((fn.signatures[0] as Method).invalidThis)),
+      'forBind: invalidThis is "throw" or "accept"',
     );
     this.configurable = options.configurable ?? this.webIDL;
     this.enumerable = options.enumerable ?? true;

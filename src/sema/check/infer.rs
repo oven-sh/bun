@@ -812,9 +812,9 @@ impl<'p, 's> Checker<'p, 's> {
         let push = 2 * n.source_stack.len() as u32;
         n.source_stack.push((source, push + 1));
         n.target_stack.push((target, push));
-        let by_request = n.is_of_call;
+        let by_request = n.sig.filter(|_| n.is_of_call);
         // The target first, as with the push numbers.
-        if by_request {
+        if by_request.is_some() {
             self.note_member_type_asked(target);
             self.note_member_type_asked(source);
         }
@@ -2615,10 +2615,10 @@ impl<'p, 's> Checker<'p, 's> {
             std::mem::take(&mut self.reverse_mapped_source_stack),
             std::mem::take(&mut self.reverse_mapped_target_stack),
         );
-        if self.is_deeply_nested_type(source, [&sources, &targets], true, 2, false) {
+        if self.is_deeply_nested_type(source, [&sources, &targets], true, 2, None) {
             self.reverse_expanding |= 1;
         }
-        if self.is_deeply_nested_type(target, [&sources, &targets], false, 2, false) {
+        if self.is_deeply_nested_type(target, [&sources, &targets], false, 2, None) {
             self.reverse_expanding |= 2;
         }
         (

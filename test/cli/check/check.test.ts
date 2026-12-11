@@ -35168,6 +35168,45 @@ export const applied: 0 = apply(flat, lists);
       expect(exitCode).toBe(1);
     });
 
+    // The check of a generator compares its type with its return type annotation, and that asks for the types of the
+    // annotation's methods. An inference that gets to them later goes on. TypeScript stores the comparison of two
+    // references with their type parameters by position, so only the first `function*<T>(): Iterable<T>` of a program
+    // asks. `b.ts` is checked by the checker of `a.ts`, as with `tsc --singleThreaded`.
+    test("an inference through a method of a generator's return type goes on if the generator was checked first", async () => {
+      using dir = project({
+        "a.ts": `declare const rows: ReadonlyArray<ReadonlyArray<string>>;
+interface Chunks<T> extends Iterable<T> {}
+export const beforeHoisted: null = hoisted(rows.values());
+export function* first<T>(all: Iterable<Iterable<T>>): Iterable<T> {
+  for (const some of all) yield* some;
+}
+export function* second<T>(all: Iterable<Iterable<T>>): Iterable<T> {
+  for (const some of all) yield* some;
+}
+export function* hoisted<T>(all: Iterable<Iterable<T>>): Chunks<T> {
+  for (const some of all) yield* some;
+}
+export const ofFirst: null = first(rows.values());
+export const ofSecond: null = second(rows.values());
+export const afterHoisted: null = hoisted(rows.values());
+`,
+        "b.ts": `import { first, second } from "./a";
+declare const rows: Map<string, number[]>;
+export const ofFirst: null = first(rows.values());
+export const ofSecond: null = second(rows.values());
+`,
+      });
+      for (const { stdout, exitCode } of await Promise.all([1, 8].map(n => check(dir, ["--threads", String(n)])))) {
+        expect(stdout).toBe(`a.ts(3,14): error TS2322: Type 'Chunks<unknown>' is not assignable to type 'null'.
+a.ts(13,14): error TS2322: Type 'Iterable<string>' is not assignable to type 'null'.
+a.ts(14,14): error TS2322: Type 'Iterable<unknown>' is not assignable to type 'null'.
+a.ts(15,14): error TS2322: Type 'Chunks<unknown>' is not assignable to type 'null'.
+b.ts(3,14): error TS2322: Type 'Iterable<number>' is not assignable to type 'null'.
+b.ts(4,14): error TS2322: Type 'Iterable<unknown>' is not assignable to type 'null'.`);
+        expect(exitCode).toBe(1);
+      }
+    });
+
     // Declarations are emitted even after syntax errors. `app` parses the .d.ts files that `lib` emits.
     test("emits an export declaration whose module specifier is missing or parenthesized", async () => {
       const globals =

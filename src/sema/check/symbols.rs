@@ -6771,15 +6771,25 @@ impl<'p, 's> Checker<'p, 's> {
         is_async: bool,
         error_node: Option<FileSpan>,
     ) -> bool {
+        let generator = self.generator_instantiation_of_return_type(return_type, is_async);
+        self.check_type_assignable_to(generator, return_type, error_node, None)
+    }
+
+    /// `generatorInstantiation` of `checkGeneratorInstantiationAssignabilityToReturnType`: the generator type built from
+    /// the iteration types of `return_type`.
+    pub(super) fn generator_instantiation_of_return_type(
+        &mut self,
+        return_type: TypeId,
+        is_async: bool,
+    ) -> TypeId {
         let types = self.iteration_type_of_generator_function_return_type(return_type, is_async);
         let yielded = types.y.unwrap_or(TypeId::ANY);
-        let generator = self.generator_of(
+        self.generator_of(
             yielded,
             types.r.unwrap_or(yielded),
             types.n.unwrap_or(TypeId::UNKNOWN),
             is_async,
-        );
-        self.check_type_assignable_to(generator, return_type, error_node, None)
+        )
     }
 
     /// `getIterationTypesOfGeneratorFunctionReturnType`: the yield, return and next types of a
@@ -6871,8 +6881,8 @@ impl<'p, 's> Checker<'p, 's> {
     fn note_iteration_asked(&mut self, ty: TypeId) {
         for &part in self.parts(ty) {
             if self.is_object_type(part) {
-                let asked_before = self.member_types_asked.len() + self.iterations_asked.len();
-                (self.iterations_asked.entry(part)).or_insert(asked_before as u32);
+                let asked_before = self.requests_noted();
+                (self.iterations_asked.entry(part)).or_insert(asked_before);
             }
         }
     }

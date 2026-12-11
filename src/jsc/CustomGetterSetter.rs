@@ -1,4 +1,4 @@
-bun_opaque::opaque_ffi! {
+bun_opaque::opaque_handle! {
     /// Opaque FFI handle for `JSC::CustomGetterSetter`.
     pub struct CustomGetterSetter;
 }

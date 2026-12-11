@@ -9,6 +9,10 @@
 
 import { describe, expect, test } from "bun:test";
 import { bunEnv, bunExe, isWindows } from "harness";
+import { release } from "node:os";
+
+// Windows build number ("10.0.17763" is Server 2019, "10.0.26100" is 11 24H2).
+const windowsBuild = isWindows ? Number(release().split(".")[2]) : 0;
 
 /** Spawn a child attached to a fresh terminal, collect all PTY output until
  *  `done()` returns true or the child exits, then close the terminal. */
@@ -239,6 +243,27 @@ describe("Bun.Terminal platform behaviour", () => {
     }
   });
 
+  // The inbox conhost on Windows 10 and Server 2019 predates
+  // microsoft/terminal#4856 and drops mouse-tracking DECSET sequences written
+  // by the child, so the outer terminal never starts reporting mouse events to
+  // it (#43450). Server 2022 (build 20348) and Windows 11 relay them, but only
+  // once the child has switched stdin to VT input mode (setRawMode).
+  test.todoIf(isWindows && windowsBuild < 20348)(
+    "SAME: mouse-tracking enable sequences reach the data callback",
+    async () => {
+      const { output } = await runInTerminal(
+        `process.stdin.setRawMode(true);
+       process.stdin.resume();
+       process.stdout.write('\\x1b[?1000h\\x1b[?1006h');
+       process.stdout.write('READY');
+       setInterval(() => {}, 1000);`,
+        { done: o => o.includes("READY") },
+      );
+      expect(output).toContain("\x1b[?1000h");
+      expect(output).toContain("\x1b[?1006h");
+    },
+  );
+
   test("SAME: UTF-8 multibyte characters reach the data callback", async () => {
     // ConPTY may alter spacing around wide-cell characters when re-rendering,
     // so assert the codepoints individually rather than the exact run.
@@ -254,7 +279,7 @@ describe("Bun.Terminal platform behaviour", () => {
   // resize
   // ──────────────────────────────────────────────────────────────────────────
 
-  // libuv's SIGWINCH detection on Windows requires a conhost window; ConPTY has none.
+  // ConPTY has no window to watch and reports a resize only to a process that reads console input.
   test.todoIf(isWindows)("SAME: resize while child is running fires SIGWINCH in child", async () => {
     const { output } = await runInTerminal(
       `process.on('SIGWINCH', () => setImmediate(() => {

@@ -1,11 +1,7 @@
 #include "EventEmitter.h"
 #include "BunClientData.h"
 
-#include "Event.h"
-
 #include "DOMWrapperWorld.h"
-#include "EventNames.h"
-#include "JSErrorHandler.h"
 #include "JSEventListener.h"
 #include <wtf/MainThread.h>
 #include <wtf/NeverDestroyed.h>
@@ -24,21 +20,16 @@ Ref<EventEmitter> EventEmitter::create(ScriptExecutionContext& context)
     return adoptRef(*new EventEmitter(context));
 }
 
-bool EventEmitter::addListener(const Identifier& eventType, Ref<EventListener>&& listener, bool once, bool prepend)
+void EventEmitter::addListener(const Identifier& eventType, Ref<EventListener>&& listener, bool once, bool prepend)
 {
-
-    if (prepend) {
-        if (!ensureEventEmitterData().eventListenerMap.prepend(eventType, listener.copyRef(), once))
-            return false;
-    } else {
-        if (!ensureEventEmitterData().eventListenerMap.add(eventType, listener.copyRef(), once))
-            return false;
-    }
+    if (prepend)
+        ensureEventEmitterData().eventListenerMap.prepend(eventType, WTF::move(listener), once);
+    else
+        ensureEventEmitterData().eventListenerMap.add(eventType, WTF::move(listener), once);
 
     eventListenersDidChange();
     if (this->onDidChangeListener)
         this->onDidChangeListener(*this, eventType, true);
-    return true;
 }
 
 void EventEmitter::addListenerForBindings(const Identifier& eventType, RefPtr<EventListener>&& listener, bool once, bool prepend)
@@ -64,6 +55,22 @@ bool EventEmitter::removeListener(const Identifier& eventType, EventListener& li
         return false;
 
     if (data->eventListenerMap.remove(eventType, listener)) {
+        eventListenersDidChange();
+
+        if (this->onDidChangeListener)
+            this->onDidChangeListener(*this, eventType, false);
+        return true;
+    }
+    return false;
+}
+
+bool EventEmitter::removeListener(const Identifier& eventType, SimpleRegisteredEventListener& registration)
+{
+    auto* data = eventTargetData();
+    if (!data)
+        return false;
+
+    if (data->eventListenerMap.remove(eventType, registration)) {
         eventListenersDidChange();
 
         if (this->onDidChangeListener)
@@ -191,7 +198,7 @@ bool EventEmitter::fireEventListeners(const Identifier& eventType, const MarkedA
 
     auto* listenersVector = data->eventListenerMap.find(eventType);
     if (!listenersVector) [[unlikely]] {
-        if (eventType == scriptExecutionContext()->vm().propertyNames->error && arguments.size() > 0) {
+        if (eventType == defaultGlobalObject()->vm().propertyNames->error && arguments.size() > 0) {
             Ref<EventEmitter> protectedThis(*this);
             auto* thisObject = protectedThis->m_thisObject.get();
             if (!thisObject)
@@ -203,15 +210,12 @@ bool EventEmitter::fireEventListeners(const Identifier& eventType, const MarkedA
         return false;
     }
 
-    bool prevFiringEventListeners = data->isFiringEventListeners;
-    data->isFiringEventListeners = true;
-    auto fired = innerInvokeEventListeners(eventType, *listenersVector, arguments);
-    data->isFiringEventListeners = prevFiringEventListeners;
-    return fired;
+    SetForScope firingEventListenersScope(data->isFiringEventListeners, true);
+    return innerInvokeEventListeners(eventType, *listenersVector, arguments);
 }
 
 // Intentionally creates a copy of the listeners vector to avoid event listeners added after this point from being run.
-// Note that removal still has an effect due to the removed field in RegisteredEventListener.
+// Note that removal still has an effect due to the removed field in SimpleRegisteredEventListener.
 // https://dom.spec.whatwg.org/#concept-event-listener-inner-invoke
 bool EventEmitter::innerInvokeEventListeners(const Identifier& eventType, SimpleEventListenerVector listeners, const MarkedArgumentBuffer& arguments)
 {
@@ -219,8 +223,7 @@ bool EventEmitter::innerInvokeEventListeners(const Identifier& eventType, Simple
     ASSERT(!listeners.isEmpty());
     ASSERT(scriptExecutionContext());
 
-    auto& context = *scriptExecutionContext();
-    VM& vm = context.vm();
+    VM& vm = defaultGlobalObject()->vm();
 
     auto* thisObject = protectedThis->m_thisObject.get();
     JSC::JSValue thisValue = thisObject ? thisObject : JSC::jsUndefined();
@@ -243,7 +246,7 @@ bool EventEmitter::innerInvokeEventListeners(const Identifier& eventType, Simple
 
         // Do this before invocation to avoid reentrancy issues.
         if (registeredListener->isOnce())
-            removeListener(eventType, callback);
+            removeListener(eventType, *registeredListener);
 
         if (!jsFunction) [[unlikely]]
             continue;
@@ -265,7 +268,7 @@ bool EventEmitter::innerInvokeEventListeners(const Identifier& eventType, Simple
             auto hasErrorListener = this->hasActiveEventListeners(errorIdentifier);
             if (!hasErrorListener || eventType == errorIdentifier) {
                 // If the event type is error, report the exception to the console.
-                Bun__reportUnhandledError(lexicalGlobalObject, JSValue::encode(JSValue(exception)));
+                Bun__reportUnhandledError(lexicalGlobalObject, JSValue::encode(exception));
             } else if (hasErrorListener) {
                 MarkedArgumentBuffer expcep;
                 JSValue errorValue = exception->value();

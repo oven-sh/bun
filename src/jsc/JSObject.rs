@@ -1,8 +1,15 @@
-use core::ffi::{c_uint, c_void};
-use core::mem::ManuallyDrop;
+use core::ffi::c_uint;
 
-use crate::{JSCell, JSGlobalObject, JSValue, JsError, JsResult};
-use bun_core::{EncodedSlice, String as BunString};
+use crate::bindgen::{
+    Collection, DirectValue, Fillable, Fresh, JsHeap, JsHidden, JsLocal, JsScope, Maybe,
+    OrdinaryElements,
+};
+use crate::{
+    BuiltinName, GetterSetter, JSAtomString, JSCell, JSGlobalObject, JSString, JSValue, JsResult,
+};
+use bun_alloc::{AllocError, WTFStringImplStruct};
+use bun_core::ffi::FfiSlice;
+use bun_core::{EncodedSlice, String as BunString, WTFString};
 
 unsafe extern "C" {
     // safe: read-only `const unsigned` exported by C++ (link-time constant).
@@ -20,19 +27,10 @@ unsafe extern "C" {
         length: u32,
         names: *mut ExternColumnIdentifier,
     ) -> JSValue;
-    // safe: `JSGlobalObject` is an opaque `UnsafeCell`-backed ZST handle (`&` is
-    // ABI-identical to non-null `*const`); `ctx` is an opaque round-trip pointer
-    // C++ only forwards to `initializer` (never dereferenced as Rust data).
-    safe fn JSC__JSObject__create(
-        global_object: &JSGlobalObject,
-        length: usize,
-        ctx: *mut c_void,
-        initializer: InitializeCallback,
-    ) -> JSValue;
 }
 
-bun_opaque::opaque_ffi! {
-    /// Opaque JSC `JSObject` cell handle. Always borrowed (`&JSObject` / `&mut JSObject`).
+bun_opaque::opaque_handle! {
+    /// `JSC::JSObject`. A reference keeps the cell alive only from the stack, whatever its lifetime.
     pub struct JSObject;
 }
 
@@ -53,10 +51,7 @@ impl JSObject {
     ///
     /// This method is equivalent to `Object.create(...)` + setting properties,
     /// and is only intended for creating POJOs.
-    pub fn create<T: PojoFields>(
-        pojo: &T,
-        global: &JSGlobalObject,
-    ) -> JsResult<&'static mut JSObject> {
+    pub fn create<T: PojoFields>(pojo: &T, global: &JSGlobalObject) -> JsResult<JSValue> {
         Self::create_from_struct_with_prototype::<T, false>(pojo, global)
     }
 
@@ -71,7 +66,7 @@ impl JSObject {
     pub fn create_null_proto<T: PojoFields>(
         pojo: &T,
         global: &JSGlobalObject,
-    ) -> JsResult<&'static mut JSObject> {
+    ) -> JsResult<JSValue> {
         Self::create_from_struct_with_prototype::<T, true>(pojo, global)
     }
 
@@ -90,25 +85,18 @@ impl JSObject {
     fn create_from_struct_with_prototype<T: PojoFields, const NULL_PROTOTYPE: bool>(
         pojo: &T,
         global: &JSGlobalObject,
-    ) -> JsResult<&'static mut JSObject> {
+    ) -> JsResult<JSValue> {
         // Rust has no field reflection; `PojoFields` impls are hand-written
         // (see trait docs) and emit an inline
         // `put(b"name", JSValue::from_any(global, &self.name)?)?;` per field.
 
-        let val = if NULL_PROTOTYPE {
+        let cell = if NULL_PROTOTYPE {
             JSValue::create_empty_object_with_null_prototype(global)
         } else {
             JSValue::create_empty_object(global, T::FIELD_COUNT)
         };
-        debug_assert!(val.is_object());
-        // `val.is_object()` asserted above in debug; JSC guarantees these
-        // constructors return a JSObject cell. A cell-tagged JSValue's payload
-        // IS the cell pointer (NotCellMask bits are zero). `JSObject` is an
-        // `opaque_ffi!` ZST handle; `opaque_mut` is the centralised
-        // non-null-ZST deref proof (zero-byte `&mut` cannot alias).
-        let obj = JSObject::opaque_mut(val.0 as *mut JSObject);
+        debug_assert!(cell.is_object());
 
-        let cell = obj.to_js();
         // Each `fromAny` result is `put()` immediately before the next field
         // is encoded. The callback shape preserves that ordering and keeps
         // every intermediate JSValue on the stack (never collected into a Vec).
@@ -117,15 +105,7 @@ impl JSObject {
             Ok(())
         })?;
 
-        Ok(obj)
-    }
-
-    pub fn get(
-        &self,
-        global: &JSGlobalObject,
-        prop: impl AsRef<[u8]>,
-    ) -> JsResult<Option<JSValue>> {
-        self.to_js().get(global, prop.as_ref())
+        Ok(cell)
     }
 
     /// # Safety
@@ -152,25 +132,6 @@ impl JSObject {
         unsafe { JSC__createStructure(global.as_ptr(), owner_cell, length, names) }
     }
 
-    /// The C++ side returns the object even when `creator` threw inside
-    /// `initializer_call`, so the exception state is checked explicitly.
-    pub fn create_with_initializer<Ctx: ObjectInitializer>(
-        creator: &mut Ctx,
-        global: &JSGlobalObject,
-        length: usize,
-    ) -> JsResult<JSValue> {
-        // `ctx` is the `&mut Ctx` round-tripped through `*mut c_void`;
-        // `initializer_call::<Ctx>` casts it back. C++ only forwards it.
-        crate::call_check_slow(global, || {
-            JSC__JSObject__create(
-                global,
-                length,
-                std::ptr::from_mut::<Ctx>(creator).cast::<c_void>(),
-                initializer_call::<Ctx>,
-            )
-        })
-    }
-
     #[track_caller]
     pub fn get_index(this: JSValue, global_this: &JSGlobalObject, i: u32) -> JsResult<JSValue> {
         // we don't use `call_zero_is_throw`, because it would assert that if there is an
@@ -184,31 +145,8 @@ impl JSObject {
         Ok(value)
     }
 
-    #[track_caller]
-    pub fn put_record(
-        &mut self,
-        global: &JSGlobalObject,
-        key: &mut EncodedSlice,
-        values: &mut [EncodedSlice],
-    ) -> JsResult<()> {
-        // SAFETY: pointers are valid for the duration of the call; C++ does not
-        // retain them.
-        unsafe {
-            crate::cpp::JSC__JSObject__putRecord(
-                self,
-                global,
-                key,
-                values.as_mut_ptr(),
-                values.len(),
-            )
-        }
-    }
-
     /// This will not call getters or be observable from JavaScript.
-    pub(crate) fn get_code_property_vm_inquiry(
-        &mut self,
-        global: &JSGlobalObject,
-    ) -> Option<JSValue> {
+    pub(crate) fn get_code_property_vm_inquiry(&self, global: &JSGlobalObject) -> Option<JSValue> {
         let v = Bun__JSObject__getCodePropertyVMInquiry(global, self);
         if v.is_empty() {
             return None;
@@ -217,70 +155,527 @@ impl JSObject {
     }
 }
 
-#[repr(C)]
-pub struct ExternColumnIdentifier {
-    pub tag: u8,
-    pub value: ExternColumnIdentifierValue,
+bun_opaque::opaque_handle! {
+    pub struct RawPropertyNameArray;
 }
 
-#[repr(C)]
-pub union ExternColumnIdentifierValue {
-    pub index: u32,
-    pub name: ManuallyDrop<BunString>,
+bun_opaque::owned_handle! {
+    pub PropertyNameArray(RawPropertyNameArray) => JSC__PropertyNameArray__deref;
 }
 
-impl Default for ExternColumnIdentifier {
-    fn default() -> Self {
-        Self {
-            tag: 0,
-            value: ExternColumnIdentifierValue { index: 0 },
+impl PropertyNameArray {
+    pub fn names(&self) -> &[&WTFStringImplStruct] {
+        JSC__PropertyNameArray__names(self).as_slice()
+    }
+}
+
+/// `JSC::Identifier`
+#[repr(transparent)]
+pub struct Identifier(WTFString);
+
+impl Identifier {
+    pub fn new(heap: &JsHeap<'_>, name: EncodedSlice<'_>) -> Self {
+        JSC__Identifier__create(heap, &name)
+    }
+}
+
+#[repr(u8)]
+#[derive(Clone, Copy)]
+pub enum Enumerable {
+    No,
+    Yes,
+}
+
+#[repr(u8)]
+#[derive(Clone, Copy)]
+pub enum Inherited {
+    Exclude,
+    Include,
+}
+
+unsafe extern "C" {
+    fn JSC__PropertyNameArray__deref(names: *mut RawPropertyNameArray);
+    safe fn JSC__PropertyNameArray__names(
+        names: &RawPropertyNameArray,
+    ) -> FfiSlice<'_, &WTFStringImplStruct>;
+    safe fn JSC__JSObject__ownEnumerableNames(
+        object: JsLocal<'_, JSObject>,
+        global: &JSGlobalObject,
+        skips_elements_of_array: bool,
+    ) -> Option<PropertyNameArray>;
+    safe fn JSC__JSObject__getByBuiltinName<'a>(
+        object: JsLocal<'a, JSObject>,
+        global: &JSGlobalObject,
+        key: BuiltinName,
+    ) -> Maybe<'a>;
+    safe fn JSC__JSObject__getIfExistsByBuiltinName<'a>(
+        object: JsLocal<'a, JSObject>,
+        global: &JSGlobalObject,
+        key: BuiltinName,
+    ) -> Maybe<'a>;
+    safe fn JSC__JSObject__putDirectByBuiltinName(
+        object: JsLocal<'_, JSObject>,
+        heap: &JsHeap<'_>,
+        key: BuiltinName,
+        value: JsLocal<'_>,
+        enumerable: Enumerable,
+    );
+    safe fn JSC__JSObject__addErrorInfo(object: JsLocal<'_, JSObject>, heap: &JsHeap<'_>);
+    safe fn JSC__JSObject__getOwnDataByBuiltinName<'a>(
+        object: JsLocal<'a, JSObject>,
+        global: &JSGlobalObject,
+        key: BuiltinName,
+    ) -> Maybe<'a>;
+    safe fn JSC__JSObject__getOwnProperty<'a>(
+        object: JsLocal<'a, JSObject>,
+        global: &JSGlobalObject,
+        name: &EncodedSlice<'_>,
+    ) -> Maybe<'a>;
+    safe fn JSC__JSObject__getOwnPropertyByImpl<'a>(
+        object: JsLocal<'a, JSObject>,
+        global: &JSGlobalObject,
+        name: &WTFStringImplStruct,
+    ) -> Maybe<'a>;
+    safe fn JSC__JSObject__getProperty<'a>(
+        object: JsLocal<'a, JSObject>,
+        global: &JSGlobalObject,
+        name: &EncodedSlice<'_>,
+    ) -> Maybe<'a>;
+    safe fn JSC__JSObject__getPropertyByImpl<'a>(
+        object: JsLocal<'a, JSObject>,
+        global: &JSGlobalObject,
+        name: &WTFStringImplStruct,
+    ) -> Maybe<'a>;
+    safe fn JSC__JSObject__getPropertyIfExists<'a>(
+        object: JsLocal<'a, JSObject>,
+        global: &JSGlobalObject,
+        name: &EncodedSlice<'_>,
+    ) -> Maybe<'a>;
+    safe fn JSC__JSObject__getOption<'a>(
+        object: JsLocal<'a, JSObject>,
+        global: &JSGlobalObject,
+        name: &EncodedSlice<'_>,
+    ) -> Maybe<'a>;
+    safe fn JSC__JSObject__getDirectData<'a>(
+        object: JsLocal<'a, JSObject>,
+        heap: &JsHeap<'a>,
+        name: JsLocal<'a, JSAtomString>,
+    ) -> Maybe<'a>;
+    safe fn JSC__JSObject__setProperty(
+        object: JsLocal<'_, JSObject>,
+        global: &JSGlobalObject,
+        name: &EncodedSlice<'_>,
+        value: JsLocal<'_>,
+    ) -> bool;
+    safe fn JSC__JSObject__copyEnumerableProperties<'a>(
+        object: JsLocal<'a, JSObject>,
+        global: &JSGlobalObject,
+        inherited: Inherited,
+    ) -> Maybe<'a, JSObject>;
+    safe fn JSC__JSObject__valueOfIteratorResult<'a>(
+        result: JsLocal<'a, JSObject>,
+        global: &JSGlobalObject,
+    ) -> Maybe<'a>;
+    safe fn JSC__GetterSetter__callGetter<'a>(
+        accessor: JsHidden<'a, GetterSetter>,
+        global: &JSGlobalObject,
+        this: JsLocal<'a, JSObject>,
+    ) -> Maybe<'a>;
+    safe fn JSC__JSObject__isOrdinaryData(
+        object: JsLocal<'_, JSObject>,
+        global: &JSGlobalObject,
+    ) -> bool;
+    safe fn JSC__JSObject__markAsUncloneable(object: JsLocal<'_, JSObject>, heap: &JsHeap<'_>);
+    safe fn JSC__JSObject__markAsUntransferable(object: JsLocal<'_, JSObject>, heap: &JsHeap<'_>);
+    safe fn JSC__JSObject__isMarkedAsUncloneable(
+        object: JsLocal<'_, JSObject>,
+        heap: &JsHeap<'_>,
+    ) -> bool;
+    safe fn JSC__JSObject__isMarkedAsUntransferable(
+        object: JsLocal<'_, JSObject>,
+        heap: &JsHeap<'_>,
+    ) -> bool;
+    safe fn JSC__JSObject__mayHaveEnumerableNames(collection: JsLocal<'_, Collection>) -> bool;
+    safe fn JSC__JSObject__directElement<'a>(
+        object: JsLocal<'a, OrdinaryElements>,
+        index: u32,
+    ) -> DirectValue<'a>;
+    safe fn JSC__JSObject__hasElements(object: JsLocal<'_, OrdinaryElements>) -> bool;
+    safe fn JSC__JSObject__endOfDenseElements(object: JsLocal<'_, OrdinaryElements>) -> u32;
+    safe fn JSC__JSObject__sparseElementCount(object: JsLocal<'_, OrdinaryElements>) -> u32;
+    fn JSC__JSObject__copySparseIndices(
+        object: JsLocal<'_, OrdinaryElements>,
+        only_enumerable: bool,
+        indices: *mut u32,
+    ) -> u32;
+    safe fn JSC__JSObject__putDirectMayBeIndex(
+        object: JsLocal<'_, Fresh<'_, Fillable>>,
+        heap: &JsHeap<'_>,
+        name: &EncodedSlice<'_>,
+        value: JsLocal<'_>,
+    ) -> bool;
+    safe fn JSC__Identifier__create(heap: &JsHeap<'_>, name: &EncodedSlice<'_>) -> Identifier;
+    safe fn JSC__JSObject__putDirectByIdentifier(
+        object: JsLocal<'_, Fresh<'_, Fillable>>,
+        heap: &JsHeap<'_>,
+        name: &Identifier,
+        value: JsLocal<'_>,
+    ) -> bool;
+    safe fn JSC__JSObject__putDirectNamedBy(
+        object: JsLocal<'_, Fresh<'_, Fillable>>,
+        heap: &JsHeap<'_>,
+        name: JsLocal<'_, JSString>,
+        value: JsLocal<'_>,
+    ) -> bool;
+}
+
+impl<'a> JsLocal<'a, JSObject> {
+    /// `object[key]`
+    pub fn get(self, cx: &mut JsScope<'a>, key: BuiltinName) -> JsResult<JsLocal<'a>> {
+        let global = cx.global();
+        crate::call_null_is_throw(global, || {
+            JSC__JSObject__getByBuiltinName(self, global, key).get()
+        })
+    }
+
+    /// `object[key]`, if `key in object`.
+    pub fn get_if_exists(
+        self,
+        cx: &mut JsScope<'a>,
+        key: BuiltinName,
+    ) -> JsResult<Option<JsLocal<'a>>> {
+        let global = cx.global();
+        crate::call_check_slow(global, || {
+            JSC__JSObject__getIfExistsByBuiltinName(self, global, key).get()
+        })
+    }
+
+    /// As [`get`](Self::get), for an ASCII name.
+    pub fn get_named(self, cx: &mut JsScope<'a>, name: &'static str) -> JsResult<JsLocal<'a>> {
+        let (global, name) = (cx.global(), EncodedSlice::latin1(name.as_bytes()));
+        crate::call_null_is_throw(global, || {
+            JSC__JSObject__getProperty(self, global, &name).get()
+        })
+    }
+
+    /// As [`get_if_exists`](Self::get_if_exists), for an ASCII name.
+    pub fn get_named_if_exists(
+        self,
+        cx: &mut JsScope<'a>,
+        name: &'static str,
+    ) -> JsResult<Option<JsLocal<'a>>> {
+        let (global, name) = (cx.global(), EncodedSlice::latin1(name.as_bytes()));
+        crate::call_check_slow(global, || {
+            JSC__JSObject__getPropertyIfExists(self, global, &name).get()
+        })
+    }
+
+    /// As [`get_named_if_exists`](Self::get_named_if_exists), but not from `Object.prototype`.
+    pub fn get_option(
+        self,
+        cx: &mut JsScope<'a>,
+        name: &'static str,
+    ) -> JsResult<Option<JsLocal<'a>>> {
+        let (global, name) = (cx.global(), EncodedSlice::latin1(name.as_bytes()));
+        crate::call_check_slow(global, || {
+            JSC__JSObject__getOption(self, global, &name).get()
+        })
+    }
+
+    /// The value of an own data property that its structure lists.
+    #[inline]
+    pub fn get_direct(
+        self,
+        heap: &JsHeap<'a>,
+        name: JsLocal<'a, JSAtomString>,
+    ) -> Option<JsLocal<'a>> {
+        JSC__JSObject__getDirectData(self, heap, name).get()
+    }
+
+    /// As [`get`](Self::get). The characters of an atom are not read.
+    pub fn get_by_impl(
+        self,
+        cx: &mut JsScope<'a>,
+        name: &WTFStringImplStruct,
+    ) -> JsResult<JsLocal<'a>> {
+        let global = cx.global();
+        crate::call_null_is_throw(global, || {
+            JSC__JSObject__getPropertyByImpl(self, global, name).get()
+        })
+    }
+
+    /// `object[name] = value` in sloppy mode, for an ASCII name.
+    pub fn set_named(
+        self,
+        cx: &mut JsScope<'a>,
+        name: &'static str,
+        value: JsLocal<'a>,
+    ) -> JsResult<()> {
+        let (global, name) = (cx.global(), EncodedSlice::latin1(name.as_bytes()));
+        crate::call_false_is_throw(global, || {
+            JSC__JSObject__setProperty(self, global, &name, value)
+        })
+    }
+
+    /// `{ ...object }`
+    pub fn copy_enumerable_properties(
+        self,
+        cx: &mut JsScope<'a>,
+        inherited: Inherited,
+    ) -> JsResult<Self> {
+        let global = cx.global();
+        crate::call_null_is_throw(global, || {
+            JSC__JSObject__copyEnumerableProperties(self, global, inherited).get()
+        })
+    }
+
+    /// `value`, unless `done`.
+    pub fn value_of_iterator_result(self, cx: &mut JsScope<'a>) -> JsResult<Option<JsLocal<'a>>> {
+        let global = cx.global();
+        crate::call_check_slow(global, || {
+            JSC__JSObject__valueOfIteratorResult(self, global).get()
+        })
+    }
+
+    /// An own data property, whatever was there. Aborts if it is a WebAssembly GC object.
+    pub fn define<T>(
+        self,
+        heap: &JsHeap<'a>,
+        key: BuiltinName,
+        value: JsLocal<'a, T>,
+        enumerable: Enumerable,
+    ) {
+        JSC__JSObject__putDirectByBuiltinName(self, heap, key, value.as_value(), enumerable);
+    }
+
+    /// `line`, `column`, `sourceURL` and `stack`, from the frames that are running. Aborts as `define` does.
+    pub fn add_error_info(self, heap: &JsHeap<'a>) {
+        JSC__JSObject__addErrorInfo(self, heap);
+    }
+
+    /// The value of an own data property.
+    pub fn get_own_data(
+        self,
+        cx: &mut JsScope<'a>,
+        key: BuiltinName,
+    ) -> JsResult<Option<JsLocal<'a>>> {
+        let global = cx.global();
+        crate::call_check_slow(global, || {
+            JSC__JSObject__getOwnDataByBuiltinName(self, global, key).get()
+        })
+    }
+
+    /// `object[name]`, if it is an own property.
+    pub fn get_own(
+        self,
+        cx: &mut JsScope<'a>,
+        name: EncodedSlice<'_>,
+    ) -> JsResult<Option<JsLocal<'a>>> {
+        let global = cx.global();
+        crate::call_check_slow(global, || {
+            JSC__JSObject__getOwnProperty(self, global, &name).get()
+        })
+    }
+
+    /// As [`get_own`](Self::get_own). The characters of an atom are not read.
+    pub fn get_own_by_impl(
+        self,
+        cx: &mut JsScope<'a>,
+        name: &WTFStringImplStruct,
+    ) -> JsResult<Option<JsLocal<'a>>> {
+        let global = cx.global();
+        crate::call_check_slow(global, || {
+            JSC__JSObject__getOwnPropertyByImpl(self, global, name).get()
+        })
+    }
+
+    /// `Object.keys()`, but for the elements of an array.
+    pub fn own_enumerable_names(self, cx: &mut JsScope<'a>) -> JsResult<PropertyNameArray> {
+        let global = cx.global();
+        crate::call_null_is_throw(global, || {
+            JSC__JSObject__ownEnumerableNames(self, global, true)
+        })
+    }
+
+    /// `Object.keys()`
+    pub fn keys(self, cx: &mut JsScope<'a>) -> JsResult<PropertyNameArray> {
+        let global = cx.global();
+        crate::call_null_is_throw(global, || {
+            JSC__JSObject__ownEnumerableNames(self, global, false)
+        })
+    }
+
+    /// Whether its properties are all there is to it. To find out can give it another class.
+    pub fn is_ordinary_data(self, cx: &mut JsScope<'a>) -> bool {
+        JSC__JSObject__isOrdinaryData(self, cx.global())
+    }
+
+    /// `markAsUncloneable()` of `node:worker_threads`.
+    pub fn mark_as_uncloneable(self, heap: &JsHeap<'a>) {
+        JSC__JSObject__markAsUncloneable(self, heap);
+    }
+
+    #[inline]
+    pub fn is_marked_as_uncloneable(self, heap: &JsHeap<'a>) -> bool {
+        JSC__JSObject__isMarkedAsUncloneable(self, heap)
+    }
+
+    /// `markAsUntransferable()` of `node:worker_threads`.
+    pub fn mark_as_untransferable(self, heap: &JsHeap<'a>) {
+        JSC__JSObject__markAsUntransferable(self, heap);
+    }
+
+    pub fn is_marked_as_untransferable(self, heap: &JsHeap<'a>) -> bool {
+        JSC__JSObject__isMarkedAsUntransferable(self, heap)
+    }
+}
+
+impl<'a> JsHidden<'a, GetterSetter> {
+    pub fn call_getter(
+        self,
+        cx: &mut JsScope<'a>,
+        this: JsLocal<'a, JSObject>,
+    ) -> JsResult<JsLocal<'a>> {
+        let global = cx.global();
+        crate::call_null_is_throw(global, || {
+            JSC__GetterSetter__callGetter(self, global, this).get()
+        })
+    }
+}
+
+impl JsLocal<'_, Collection> {
+    /// False if [`own_enumerable_names`](JsLocal::own_enumerable_names) finds nothing.
+    #[inline]
+    pub fn may_have_enumerable_names(self) -> bool {
+        JSC__JSObject__mayHaveEnumerableNames(self)
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum SparseIndices {
+    All,
+    Enumerable,
+}
+
+impl<'a> JsLocal<'a, OrdinaryElements> {
+    #[inline]
+    pub fn direct_element(self, index: u32) -> DirectValue<'a> {
+        JSC__JSObject__directElement(self, index)
+    }
+
+    #[inline]
+    pub fn has_elements(self) -> bool {
+        JSC__JSObject__hasElements(self)
+    }
+
+    /// An element from there on is in a hash table.
+    pub fn end_of_dense_elements(self) -> u32 {
+        JSC__JSObject__endOfDenseElements(self)
+    }
+
+    /// How many are in the hash table.
+    pub fn sparse_element_count(self) -> u32 {
+        JSC__JSObject__sparseElementCount(self)
+    }
+
+    /// Of those in the hash table, in no order.
+    pub fn append_sparse_indices(
+        self,
+        which: SparseIndices,
+        indices: &mut Vec<u32>,
+    ) -> Result<(), AllocError> {
+        let count = self.sparse_element_count();
+        indices
+            .try_reserve(count as usize)
+            .map_err(|_| AllocError)?;
+        // SAFETY: C++ writes `count` at most, and returns how many.
+        unsafe {
+            let room = indices.spare_capacity_mut().as_mut_ptr().cast();
+            let only_enumerable = which == SparseIndices::Enumerable;
+            let written = JSC__JSObject__copySparseIndices(self, only_enumerable, room);
+            indices.set_len(indices.len() + written as usize);
+        }
+        Ok(())
+    }
+}
+
+impl<'a> JsLocal<'a, Fresh<'_, Fillable>> {
+    #[inline]
+    pub fn put(
+        self,
+        heap: &JsHeap<'a>,
+        name: EncodedSlice<'_>,
+        value: JsLocal<'a>,
+    ) -> JsResult<()> {
+        heap.false_is_throw(|| JSC__JSObject__putDirectMayBeIndex(self, heap, &name, value))
+    }
+
+    #[inline]
+    pub fn put_by_identifier(
+        self,
+        heap: &JsHeap<'a>,
+        name: &Identifier,
+        value: JsLocal<'a>,
+    ) -> JsResult<()> {
+        heap.false_is_throw(|| JSC__JSObject__putDirectByIdentifier(self, heap, name, value))
+    }
+
+    /// As [`put`](Self::put). `name` is made an atom once, however many objects have it.
+    pub fn put_named_by(
+        self,
+        heap: &JsHeap<'a>,
+        name: JsLocal<'a, JSString>,
+        value: JsLocal<'a>,
+    ) -> JsResult<()> {
+        heap.false_is_throw(|| JSC__JSObject__putDirectNamedBy(self, heap, name, value))
+    }
+}
+
+bun_opaque::opaque_handle! {
+    /// `JSC::JSWrapperObject`: a `Boolean`, `Number`, `String`, `BigInt` or `Symbol` object.
+    pub struct JSWrapperObject;
+}
+
+unsafe extern "C" {
+    safe fn JSC__JSWrapperObject__isInstance(value: JSValue) -> bool;
+    safe fn JSC__JSWrapperObject__internalValue<'a>(
+        object: JsLocal<'a, JSWrapperObject>,
+    ) -> JsLocal<'a>;
+}
+
+// SAFETY: C++ asks the class of the cell.
+unsafe impl crate::bindgen::JsCellClass for JSWrapperObject {
+    #[inline]
+    fn is_instance(value: JSValue) -> bool {
+        JSC__JSWrapperObject__isInstance(value)
+    }
+}
+
+impl<'a> JsLocal<'a, JSWrapperObject> {
+    #[inline]
+    pub fn internal_value(self) -> JsLocal<'a> {
+        JSC__JSWrapperObject__internalValue(self)
+    }
+}
+
+impl<'a> JsLocal<'a> {
+    /// `Object(value)`, but it throws for `null` and `undefined`.
+    pub fn to_object(self, heap: &JsHeap<'a>) -> JsResult<JsLocal<'a, JSObject>> {
+        // SAFETY: it allocates a wrapper or throws.
+        unsafe {
+            let object = self.to_js().to_object(heap.global())?;
+            Ok(JsLocal::from_extern(object.to_js(), heap))
         }
     }
 }
 
-impl Drop for ExternColumnIdentifier {
-    fn drop(&mut self) {
-        if self.tag == 2 {
-            // SAFETY: tag == 2 means `value.name` is the active union field.
-            unsafe { core::mem::ManuallyDrop::drop(&mut self.value.name) };
-        }
-    }
+/// `ExternColumnIdentifier` in SQLClient.cpp.
+#[repr(C, u8)]
+pub enum ExternColumnIdentifier {
+    Index(u32) = 1,
+    Name(BunString) = 2,
 }
-
-type InitializeCallback =
-    extern "C" fn(ctx: *mut c_void, obj: *mut JSObject, global: &JSGlobalObject);
-
-/// Object-initializer contract: implement `create` on your context type and
-/// pass it to `JSObject::create_with_initializer`.
-pub trait ObjectInitializer {
-    fn create(&mut self, obj: &mut JSObject, global: &JSGlobalObject) -> JsResult<()>;
-}
-
-extern "C" fn initializer_call<Ctx: ObjectInitializer>(
-    this: *mut c_void,
-    obj: *mut JSObject,
-    global: &JSGlobalObject,
-) {
-    // SAFETY: `this` was produced from `&mut Ctx` in `create_with_initializer`;
-    // `obj` is a live JSC pointer for the duration of the callback. `global` is
-    // taken by reference at the C ABI (`&T` ≡ non-null `*const T`).
-    let result = unsafe { Ctx::create(&mut *this.cast::<Ctx>(), &mut *obj, global) };
-    if let Err(err) = result {
-        // Mirrors `host_fn::void_from_js_error` — OOM throws,
-        // anything else asserts an exception is already pending.
-        match err {
-            JsError::OutOfMemory => {
-                global.throw_out_of_memory_value();
-            }
-            _ => {
-                debug_assert!(
-                    global.has_exception(),
-                    "ObjectInitializer: JsError without pending exception"
-                );
-            }
-        }
-    }
-}
+bun_opaque::assert_ffi_layout!(ExternColumnIdentifier, 32, 8);
 
 /// Compile-time field enumeration for POJO marshalling.
 ///

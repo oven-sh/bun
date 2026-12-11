@@ -1,6 +1,7 @@
 use crate::LinkerContext;
 use crate::analyze_transpiled_module::ModuleInfo;
 use crate::bundle_v2::bake_types::{HmrRuntimeSide, get_hmr_runtime};
+use crate::bundled_ast::Flags as AstFlags;
 use crate::linker_context_mod::{GenerateChunkCtx, LinkerOptionsMode};
 use crate::mal_prelude::*;
 use crate::options;
@@ -21,6 +22,7 @@ use bun_core::{
     strings,
 };
 use bun_js_printer::{self as js_printer, PrintResult};
+use bun_sort::SharedSort;
 use bun_sourcemap as SourceMap;
 
 use crate::IndexInt;
@@ -39,8 +41,8 @@ fn print_result_take_code(r: &mut PrintResult) -> Box<[u8]> {
 /// `__chunks(import.meta.url, ids, nodes, 0)` for a browser entry chunk of a
 /// split bundle: the chunk graph `__preload` walks (see runtime.js).
 fn module_preload_registration(
-    c: &mut LinkerContext,
-    chunk: &mut Chunk,
+    c: &LinkerContext,
+    chunk: &Chunk,
     chunk_index: usize,
     chunks: &[Chunk],
 ) -> Result<Vec<u8>, crate::Error> {
@@ -67,11 +69,10 @@ fn module_preload_registration(
         local[chunk_index as usize] = i as u32;
     }
 
-    let mut renamer = chunk.renamer.as_renamer();
     write!(
         &mut code,
         "{}(import.meta.url,[",
-        bstr::BStr::new(renamer.name_for_symbol(chunks_ref))
+        bstr::BStr::new(c.renamer_for_chunk(chunk).name_for_symbol(chunks_ref))
     )
     .unwrap();
     for (i, &chunk_index) in reached.iter().enumerate() {
@@ -99,6 +100,152 @@ fn module_preload_registration(
     Ok(code)
 }
 
+/// Only Bun can load a chunk that has the `@bun-cjs` wrapper.
+fn has_bun_pragma(c: &LinkerContext, entry_point: IndexInt) -> bool {
+    c.graph.ast.items_target()[entry_point as usize].is_bun()
+        && (c.options.output_format != options::OutputFormat::Cjs
+            || c.options.generate_bytecode_cache
+            || !c.options.is_library)
+}
+
+pub(crate) fn exports_of_bundle(
+    c: &LinkerContext,
+    entry_point: IndexInt,
+) -> options::BundleExports {
+    let index = entry_point as usize;
+    let (flags, ast) = (c.graph.meta.items_flags()[index], c.graph.ast.get(index));
+    let aliases = &c.graph.meta.items_sorted_and_filtered_export_aliases()[index];
+    let mut names: Vec<Box<[u8]>> = aliases.iter().map(|it| it[..].into()).collect();
+    let is_commonjs = ast.exports_kind == js_ast::ExportsKind::Cjs;
+    if is_commonjs || flags.needs_synthetic_default_export {
+        names.push(b"default"[..].into());
+    }
+    options::BundleExports {
+        names,
+        is_commonjs: is_commonjs || ast.flags.contains(AstFlags::HAS_LAZY_EXPORT),
+        has_more_names: match c.options.output_format {
+            options::OutputFormat::Cjs => ast.exports_kind.is_dynamic(),
+            _ => !is_commonjs && !external_export_stars(c, entry_point, true).is_empty(),
+        },
+    }
+}
+
+/// `ext` for each `export * from "ext"` in the entry point and in what it re-exports. `with_kept`: also for those that
+/// are printed as they are written.
+fn external_export_stars<'c>(
+    c: &'c LinkerContext,
+    entry_point: IndexInt,
+    with_kept: bool,
+) -> Vec<&'c [u8]> {
+    let stars = c.graph.ast.items_export_star_import_records();
+    let (mut visited, mut external) = (vec![entry_point], Vec::new());
+    let mut next = 0;
+    while let Some(&file) = visited.get(next) {
+        next += 1;
+        for &index in stars[file as usize].iter() {
+            let record =
+                &c.graph.ast.items_import_records()[file as usize].as_slice()[index as usize];
+            if record.source_index.is_valid() {
+                if !visited.contains(&record.source_index.get()) {
+                    visited.push(record.source_index.get());
+                }
+            } else if (with_kept
+                || file != entry_point
+                || (record.flags).contains(ImportRecordFlags::CALLS_RUNTIME_RE_EXPORT_FN))
+                // It prints as a stub.
+                && !record.path.is_disabled
+                && !external.contains(&record.path.text)
+            {
+                external.push(record.path.text);
+            }
+        }
+    }
+    external
+}
+
+fn quote(text: &[u8], ascii_only: bool) -> Vec<u8> {
+    let mut quoted = MutableString::default();
+    bun_core::handle_oom(js_printer::quote_for_json(text, &mut quoted, ascii_only));
+    quoted.list
+}
+
+/// A statement that never runs, which Node scans for the names that `import` gets from a CommonJS file
+/// (https://github.com/nodejs/cjs-module-lexer): `0 && (module.exports = { a: null, ...require("ext") });`
+fn cjs_export_names_annotation(
+    c: &LinkerContext,
+    source_index: IndexInt,
+    ast: &crate::BundledAst,
+) -> Vec<u8> {
+    let aliases = &c.graph.meta.items_sorted_and_filtered_export_aliases()[source_index as usize];
+    let mut names: Vec<&[u8]> = aliases.iter().map(|alias| &**alias).collect();
+    if c.options.is_library && names.contains(&&b"default"[..]) {
+        names.push(b"__esModule");
+    }
+    let path = c.get_source(source_index).path.text;
+    let is_wrapped = c.graph.meta.items_flags()[source_index as usize].wrap == crate::WrapKind::Cjs;
+    // Node skips these, and TypeScript takes them for the assignments that it can't find in the bundle.
+    let mut default: &[u8] = b"";
+    for it in (c.parse_graph().declared_exports.iter()).filter(|it| *it.entry_point == *path) {
+        if it.has_default_member && ast.exports_kind == js_ast::ExportsKind::Cjs && !is_wrapped {
+            default = b"0 && (module[\"exports\"] = { default: null });\n";
+        } else if it.has_default_member && !names.contains(&&b"default"[..]) {
+            default = b"0 && (exports.default = null);\n";
+        }
+        let dynamic = it.names.iter().filter(|_| ast.exports_kind.is_dynamic());
+        names.extend(dynamic.chain(&it.const_enums).map(|name| &**name));
+    }
+    names.shared_sort_unstable();
+    names.dedup();
+    // Node adds these two itself. A scanned `module.exports` aborts Node 23.0 to 23.9.
+    names.retain(|name| *name != b"default" && *name != b"module.exports");
+
+    let pick = |minified: &'static [u8], spaced: &'static [u8]| match c.options.minify_whitespace {
+        true => minified,
+        false => spaced,
+    };
+    // cjs-module-lexer stops at an identifier that is newer than its Unicode tables.
+    let is_bare =
+        |name: &[u8]| strings::is_all_ascii(name) && js_ast::lexer_tables::is_identifier(name);
+
+    let (open, members, close): (_, Vec<Vec<u8>>, _) =
+        if ast.exports_kind == js_ast::ExportsKind::Cjs {
+            // At `module.exports =`, Node forgets the `require()` calls that it has found to follow.
+            let value = pick(b"=null", b" = null");
+            let assignments = names.iter().map(|&name| match is_bare(name) {
+                true => [b"exports.", name, value].concat(),
+                false => [b"exports[", &quote(name, false)[..], b"]", value].concat(),
+            });
+            (pick(b"0&&(", b"0 && ("), assignments.collect(), &b")"[..])
+        } else {
+            // Not esbuild's shorthand: Node 24.14 stops at `get`, and Bun rejects `await`.
+            let value = pick(b":null", b": null");
+            let properties = names.iter().map(|&name| match is_bare(name) {
+                true => [name, value].concat(),
+                false => [&quote(name, false)[..], value].concat(),
+            });
+            let external_stars = (external_export_stars(c, source_index, true).into_iter())
+                .map(|path| [b"...require(", &quote(path, false)[..], b")"].concat());
+            (
+                pick(b"0&&(module.exports={", b"0 && (module.exports = { "),
+                properties.chain(external_stars).collect(),
+                pick(b"})", b" })"),
+            )
+        };
+    if members.is_empty() {
+        return default.to_vec();
+    }
+    let comment = b"// Annotate the CommonJS export names for ESM import in node:\n";
+    [
+        pick(b"", comment),
+        open,
+        &members.join(pick(b",", b", ")),
+        close,
+        pick(b";", b";\n"),
+        default,
+    ]
+    .concat()
+}
+
 /// This runs after we've already populated the compile results
 pub(crate) fn post_process_js_chunk(
     ctx: GenerateChunkCtx,
@@ -108,7 +255,7 @@ pub(crate) fn post_process_js_chunk(
 ) -> Result<(), crate::Error> {
     let _trace = perf::trace("Bundler.postProcessJSChunk");
 
-    let c: &mut LinkerContext = ctx.c();
+    let c = ctx.c;
     debug_assert!(matches!(
         chunk.content,
         crate::chunk::Content::Javascript(_)
@@ -121,22 +268,14 @@ pub(crate) fn post_process_js_chunk(
     // embedded `Vec<Property>`/`Vec<Expr>` buffers leak from the global heap.
     let _ast_alloc_heap = js_ast::StoreAstAllocHeap::new();
 
-    // The renamer is
-    // not used after this function, so it is reset to `None` before returning
-    // (success path below). `ChunkRenamer`'s variants free their owned storage
-    // via Drop; the `symbols` view inside is `ManuallyDrop` (non-owning), so
-    // graph storage is never freed.
-
     let arena = Arena::new();
 
     // Also generate the cross-chunk binding code
     let mut cross_chunk_prefix: PrintResult;
     let mut cross_chunk_suffix: PrintResult;
 
-    let runtime_input_file =
-        c.graph.files.items_input_file()[Index::RUNTIME.value() as usize].get() as usize;
-    let runtime_scope: &mut Scope = &mut c.graph.ast.items_module_scope_mut()[runtime_input_file];
-    let runtime_members = &mut runtime_scope.members;
+    let runtime_scope: &Scope = &c.graph.ast.items_module_scope()[Index::RUNTIME.get() as usize];
+    let runtime_members = &runtime_scope.members;
     let to_common_js_ref = c
         .graph
         .symbols
@@ -166,7 +305,6 @@ pub(crate) fn post_process_js_chunk(
         ModuleInfo::create(loader.is_type_script())
     });
 
-    // SAFETY: worker.arena is set in Worker::init() before any task runs.
     let worker_arena: &Arena = worker.arena();
 
     // An ESM entry point already ends in an `export { }` clause
@@ -233,22 +371,11 @@ pub(crate) fn post_process_js_chunk(
             });
         }
 
-        // `MultiArrayList::get` returns `ManuallyDrop<BundledAst>` —
-        // the storage retains ownership of every Drop field (`named_imports`,
-        // `parts`, `top_level_symbols_to_parts`, …), so the gathered struct
-        // must NOT run Drop. `to_ast` consumes by value, so unwrap, convert,
-        // and re-wrap the result (which carries the same heap pointers).
-        let ast_view = core::mem::ManuallyDrop::new(
-            core::mem::ManuallyDrop::into_inner(
-                c.graph.ast.get(chunk.entry_point.source_index() as usize),
-            )
-            .to_ast(),
-        );
+        let ast = c.graph.ast.get(chunk.entry_point.source_index() as usize);
+        let ast_view = ast.as_printer_view();
         let source = c.get_source(chunk.entry_point.source_index());
-        let target = c.resolver().opts.target;
+        let target = c.resolver.opts.target;
 
-        // Hoist the StoreSlice extraction so the two `&mut chunk` borrows below
-        // (content vs renamer) don't overlap inside a single expression.
         let prefix_stmts = bun_ast::StoreSlice::new_mut(
             chunk
                 .content
@@ -266,7 +393,7 @@ pub(crate) fn post_process_js_chunk(
                 .slice_mut()
         });
 
-        cross_chunk_prefix = js_printer::print::<false>(
+        cross_chunk_prefix = js_printer::print(
             worker_arena,
             target,
             &ast_view,
@@ -280,7 +407,7 @@ pub(crate) fn post_process_js_chunk(
                 stmts: prefix_stmts,
                 ..Default::default()
             }],
-            chunk.renamer.as_renamer(),
+            c.renamer_for_chunk(chunk),
         );
         if let Some(mi) = module_info.as_deref_mut() {
             // One result per entry of `parts_in_chunk_in_order`, in that order.
@@ -294,7 +421,7 @@ pub(crate) fn post_process_js_chunk(
                 }
             }
         }
-        cross_chunk_suffix = js_printer::print::<false>(
+        cross_chunk_suffix = js_printer::print(
             worker_arena,
             target,
             &ast_view,
@@ -308,7 +435,7 @@ pub(crate) fn post_process_js_chunk(
                 stmts: suffix_stmts,
                 ..Default::default()
             }],
-            chunk.renamer.as_renamer(),
+            c.renamer_for_chunk(chunk),
         );
     }
 
@@ -353,7 +480,7 @@ pub(crate) fn post_process_js_chunk(
                 chunk.entry_point.source_index(),
                 worker_arena,
                 &arena,
-                chunk.renamer.as_renamer(),
+                c.renamer_for_chunk(chunk),
                 module_info.as_deref_mut(),
                 cross_chunk_exports,
             );
@@ -441,7 +568,8 @@ pub(crate) fn post_process_js_chunk(
 
     // Add @bun comments and CJS wrapper start for each chunk when targeting Bun.
     let is_bun = c.graph.ast.items_target()[chunk.entry_point.source_index() as usize].is_bun();
-    if is_bun {
+    let has_bun_pragma = has_bun_pragma(c, chunk.entry_point.source_index());
+    if has_bun_pragma {
         if c.options.generate_bytecode_cache && output_format == options::OutputFormat::Cjs {
             const INPUT: &[u8] =
                 b"// @bun @bytecode @bun-cjs\n(function(exports, require, module, __filename, __dirname) {";
@@ -472,14 +600,31 @@ pub(crate) fn post_process_js_chunk(
         newline_before_comment = true;
     }
 
-    // Add the top-level directive if present (but omit "use strict" in ES
-    // modules because all ES modules are automatically in strict mode)
-    if chunk.is_entry_point() && !output_format.is_always_strict_mode() {
-        let flags = c.graph.ast.items_flags()[chunk.entry_point.source_index() as usize];
+    // Add the top-level directives if present (but omit "use strict" in ES
+    // modules because all ES modules are automatically in strict mode).
+    // The dev server gives every module its own closure, and the prologue goes there.
+    if chunk.is_entry_point() && output_format != options::OutputFormat::InternalBakeDev {
+        let directives = c.graph.ast.items_directives()[chunk.entry_point.source_index() as usize];
 
-        if flags.contains(crate::bundled_ast::Flags::HAS_EXPLICIT_USE_STRICT_DIRECTIVE) {
-            j.push_static(b"\"use strict\";\n");
-            line_offset.advance(b"\"use strict\";\n");
+        for stmt in directives.slice() {
+            let js_ast::StmtData::SDirective(directive) = stmt.data else {
+                continue;
+            };
+            let directive = directive.value.slice();
+            if directive == b"use strict" && output_format.is_always_strict_mode() {
+                continue;
+            }
+            let mut buf = MutableString::init_empty();
+            // The printer escapes string literals ASCII-only for the bun target.
+            bun_core::handle_oom(js_printer::quote_for_json(directive, &mut buf, is_bun));
+            bun_core::handle_oom(buf.append_slice(if c.options.minify_whitespace {
+                b";".as_slice()
+            } else {
+                b";\n".as_slice()
+            }));
+            let quoted = buf.take_slice();
+            line_offset.advance(&quoted);
+            j.push_owned(quoted.into_boxed_slice());
             newline_before_comment = true;
         }
     }
@@ -660,10 +805,7 @@ pub(crate) fn post_process_js_chunk(
                 if c.options.source_maps != options::SourceMapOption::None {
                     bun_core::handle_oom(compile_results_for_source_map.append(
                         CompileResultForSourceMap {
-                            // SAFETY: bitwise alias of `chunk.compile_results_for_chunk`
-                            // (read-only and outlives this fn); slab-only MAL drop means
-                            // the alias is never freed — original keeps the single owner.
-                            source_map_chunk: unsafe { source_map_chunk.alias() },
+                            source_map_chunk,
                             generated_offset: match line_offset {
                                 SourceMap::LineColumnOffsetOptional::Value(v) => v,
                                 SourceMap::LineColumnOffsetOptional::Null => Default::default(),
@@ -749,7 +891,7 @@ pub(crate) fn post_process_js_chunk(
             }
         }
         options::OutputFormat::Cjs => {
-            if is_bun {
+            if has_bun_pragma {
                 j.push_static(b"})\n");
                 line_offset.advance(b"})\n");
             }
@@ -774,9 +916,9 @@ pub(crate) fn post_process_js_chunk(
     // SAFETY: every borrowed node in `j` points into `chunk.compile_results_for_chunk`
     // (slots pre-sized in generateChunksInParallel, filled in place by the print
     // workers before post-processing, never reassigned afterwards), `c.options`
-    // banner/footer (`&'static`), graph/parse-graph data (hashbangs, source paths,
+    // banner/footer (the bundle's options), graph/parse-graph data (hashbangs, source paths,
     // HMR runtime), or `'static` literals; `watcher.input` is `chunk.unique_key`
-    // (`&'static`). All of these outlive the joiner stored in
+    // (bundle arena). All of these outlive the joiner stored in
     // `chunk.intermediate_output`, which is only read while the chunk and the
     // linker graph are alive.
     let mut j = unsafe { j.detach_lifetime() };
@@ -786,7 +928,7 @@ pub(crate) fn post_process_js_chunk(
 
     // TODO: meta contents
 
-    chunk.isolated_hash = c.generate_isolated_hash(chunk, worker_arena);
+    chunk.isolated_hash = c.generate_isolated_hash(chunk);
     chunk
         .flags
         .set(crate::chunk::Flags::IS_EXECUTABLE, is_executable);
@@ -796,15 +938,11 @@ pub(crate) fn post_process_js_chunk(
             chunk.intermediate_output,
             crate::chunk::IntermediateOutput::Pieces(_)
         );
-        // Copy the `ParentRef` out (not `c.resolver()`) so the arg borrows the
-        // local, not `c`, avoiding the split-borrow with
-        // `c.generate_source_map_for_chunk(&mut self, …)`.
-        let resolver = c.resolver.expect("resolver set in load()");
         chunk.output_source_map = c.generate_source_map_for_chunk(
             chunk.isolated_hash,
             worker,
             &compile_results_for_source_map,
-            &resolver.opts.output_dir,
+            &c.resolver.opts.output_dir,
             can_have_shifts,
         )?;
     }
@@ -816,26 +954,20 @@ pub(crate) fn post_process_js_chunk(
     Ok(())
 }
 
-// `js_printer::print` ties bump/Options/import_records/renamer to a
-// single `'a`, and `Renamer<'r, 'src>` is invariant in `'src` — so the caller's
-// renamer lifetime fixes `'a`. All by-ref params that flow into `print` must
-// share that lifetime.
-pub(crate) fn generate_entry_point_tail_js<'a>(
-    c: &'a mut LinkerContext,
+pub(crate) fn generate_entry_point_tail_js(
+    c: &LinkerContext,
     to_common_js_ref: Ref,
     to_esm_ref: Ref,
     source_index: IndexInt,
-    arena: &'a Arena,
+    arena: &Arena,
     temp_arena: &Arena,
-    r: js_printer::renamer::Renamer<'a, 'a>,
-    module_info: Option<&'a mut ModuleInfo>,
+    r: js_printer::renamer::Renamer,
+    module_info: Option<&mut ModuleInfo>,
     cross_chunk_exports: &[bun_ast::ClauseItem],
 ) -> CompileResult {
     let flags: crate::js_meta::Flags = c.graph.meta.items_flags()[source_index as usize];
     let mut stmts: Vec<Stmt> = Vec::new();
-    // `MultiArrayList::get` returns `ManuallyDrop<BundledAst>`; the
-    // storage retains ownership of every Drop field, so neither this
-    // `BundledAst` nor the `ast_view: Ast` derived from it below may run Drop.
+    let mut appended: Vec<u8> = Vec::new();
     let ast = c.graph.ast.get(source_index as usize);
 
     match c.options.output_format {
@@ -961,15 +1093,11 @@ pub(crate) fn generate_entry_point_tail_js<'a>(
 
                             // Exports of imports need EImportIdentifier in case they need to be re-
                             // written to a property access later on
-                            // SAFETY: symbol::Map::get returns a non-null `*mut Symbol` for a valid ref.
-                            if unsafe {
-                                (*c.graph
-                                    .symbols
-                                    .get(resolved_export_data.import_ref)
-                                    .unwrap())
+                            if c.graph
+                                .symbol(resolved_export_data.import_ref)
                                 .namespace_alias
                                 .is_some()
-                            } {
+                            {
                                 let temp_ref = cjs_export_copies[i];
 
                                 // Create both a local variable and an export clause for that variable.
@@ -1074,12 +1202,7 @@ pub(crate) fn generate_entry_point_tail_js<'a>(
                         }
 
                         let own_len = items.len();
-                        items.extend(cross_chunk_exports.iter().map(|item| bun_ast::ClauseItem {
-                            alias: item.alias,
-                            alias_loc: item.alias_loc,
-                            name: item.name,
-                            original_name: item.original_name,
-                        }));
+                        items.extend_from_slice(cross_chunk_exports);
                         // arena-owned `*mut [ClauseItem]` — move the
                         // collected Vec into the linker arena. The arena slice is also iterated
                         // below for the synthetic-default-export path.
@@ -1170,6 +1293,20 @@ pub(crate) fn generate_entry_point_tail_js<'a>(
                         }
                     }
 
+                    if c.options.is_library {
+                        // They only add to the namespace object, or are in a chunk that others share.
+                        for path in external_export_stars(c, source_index, c.graph.code_splitting) {
+                            appended.extend(
+                                [b"export * from ", &quote(path, true)[..], b";\n"].concat(),
+                            );
+                        }
+                        // It could look like CommonJS.
+                        let exports = exports_of_bundle(c, source_index);
+                        if exports.names.is_empty() && !exports.has_more_names {
+                            appended.extend(b"export {};\n");
+                        }
+                    }
+
                     if default_is_namespace {
                         // "export default exports_foo;"
                         stmts.push(Stmt::alloc(
@@ -1248,12 +1385,11 @@ pub(crate) fn generate_entry_point_tail_js<'a>(
                 _ => {}
             }
 
-            // TODO:
-            // If we are generating CommonJS for node, encode the known export names in
-            // a form that node can understand them. This relies on the specific behavior
-            // of this parser, which the node project uses to detect named exports in
-            // CommonJS files: https://github.com/guybedford/cjs-module-lexer. Think of
-            // this code as an annotation for that parser.
+            if (c.options.target.is_node() || c.options.is_library)
+                && !has_bun_pragma(c, source_index)
+            {
+                appended = cjs_export_names_annotation(c, source_index, &ast);
+            }
         }
     }
 
@@ -1261,7 +1397,7 @@ pub(crate) fn generate_entry_point_tail_js<'a>(
         return CompileResult::Javascript {
             source_index,
             result: PrintResult::Result(js_printer::PrintResultSuccess {
-                code: Box::default(),
+                code: appended.into_boxed_slice(),
                 source_map: None,
             }),
             module_info: None,
@@ -1275,9 +1411,7 @@ pub(crate) fn generate_entry_point_tail_js<'a>(
 
         to_esm_ref,
         to_commonjs_ref: to_common_js_ref,
-        require_or_import_meta_for_source_callback: js_printer::RequireOrImportMetaCallback::init::<
-            LinkerContext,
-        >(c),
+        require_or_import_meta_source: Some(c),
 
         minify_whitespace: c.options.minify_whitespace,
         print_dce_annotations: c.options.emit_dce_annotations,
@@ -1288,27 +1422,27 @@ pub(crate) fn generate_entry_point_tail_js<'a>(
         ..Default::default()
     };
 
-    let ast_view = core::mem::ManuallyDrop::new(core::mem::ManuallyDrop::into_inner(ast).to_ast());
-    // SAFETY: `import_records` is a `Vec` pointing into the bundler arena,
-    // which outlives `'a` (the chunk-processing scope). Detach the borrow from
-    // the local `ast_view` so it can satisfy `print`'s `&'a [ImportRecord]`.
-    let import_records: &'a [ImportRecord] =
-        unsafe { bun_ptr::detach_lifetime(ast_view.import_records.as_slice()) };
+    let mut result = js_printer::print(
+        arena,
+        c.resolver.opts.target,
+        &ast.as_printer_view(),
+        c.get_source(source_index),
+        print_options,
+        ast.import_records.as_slice(),
+        &[Part {
+            stmts: bun_ast::StoreSlice::new_mut(stmts.as_mut_slice()),
+            ..Default::default()
+        }],
+        r,
+    );
+    if !appended.is_empty()
+        && let PrintResult::Result(printed) = &mut result
+    {
+        printed.code = [&*printed.code, &*appended].concat().into_boxed_slice();
+    }
 
     CompileResult::Javascript {
-        result: js_printer::print::<false>(
-            arena,
-            c.resolver().opts.target,
-            &ast_view,
-            c.get_source(source_index),
-            print_options,
-            import_records,
-            &[Part {
-                stmts: bun_ast::StoreSlice::new_mut(stmts.as_mut_slice()),
-                ..Default::default()
-            }],
-            r,
-        ),
+        result,
         source_index,
         // The exports were recorded straight into the chunk's ModuleInfo above.
         module_info: None,

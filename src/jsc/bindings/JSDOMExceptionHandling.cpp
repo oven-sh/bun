@@ -23,8 +23,7 @@
 
 #include "ErrorCode.h"
 
-#include "DOMException.h"
-#include "JSDOMException.h"
+#include "GeneratedDOMException.h"
 #include "JSDOMExceptionHandling.h"
 #include "JSDOMPromiseDeferred.h"
 
@@ -58,17 +57,12 @@ void reportException(JSGlobalObject* lexicalGlobalObject, JSC::Exception* except
     (void)scope.tryClearException();
     vm.clearLastException();
 
-    auto* globalObject = uncheckedDowncast<JSDOMGlobalObject>(lexicalGlobalObject);
-    // if (auto* window = dynamicDowncast<JSDOMWindow>( globalObject)) {
-    //     if (!window->wrapped().isCurrentlyDisplayedInFrame())
-    //         return;
-    // }
-
     int lineNumber = 0;
     int columnNumber = 0;
     String exceptionSourceURL;
 
-    Zig::GlobalObject::reportUncaughtExceptionAtEventLoop(globalObject, exception);
+    // The listener's realm can be a node:vm context, which isn't a Zig::GlobalObject.
+    Zig::GlobalObject::reportUncaughtExceptionAtEventLoop(lexicalGlobalObject, exception);
     RETURN_IF_EXCEPTION(scope, );
 
     if (exceptionDetails) {
@@ -80,18 +74,39 @@ void reportException(JSGlobalObject* lexicalGlobalObject, JSC::Exception* except
     }
 }
 
-void reportException(JSGlobalObject* lexicalGlobalObject, JSValue exceptionValue, CachedScript* cachedScript, bool fromModule)
+// False if it took a termination: `exception`, or one that ended a handler.
+static bool reportAndTakeTermination(JSGlobalObject* globalObject, JSC::Exception* exception)
 {
-    auto& vm = JSC::getVM(lexicalGlobalObject);
-    RELEASE_ASSERT(vm.currentThreadIsHoldingAPILock());
-    auto* exception = dynamicDowncast<JSC::Exception>(exceptionValue);
-    if (!exception) {
-        exception = vm.lastException();
-        if (!exception)
-            exception = JSC::Exception::create(lexicalGlobalObject->vm(), exceptionValue, JSC::Exception::StackCaptureAction::DoNotCaptureStack);
+    auto& vm = JSC::getVM(globalObject);
+    auto scope = DECLARE_TOP_EXCEPTION_SCOPE(vm);
+    ASSERT(exception);
+    if (!exception) [[unlikely]]
+        return true;
+    reportException(globalObject, exception);
+    if (auto* pending = scope.exception()) [[unlikely]] {
+        ASSERT(vm.isTerminationException(pending));
+        exception = pending;
+        scope.clearException();
     }
+    // The emitter of `process` drops the one that ends a handler of 'uncaughtException', and the request stays.
+    bool wasDropped = vm.hasTerminationRequest() && !vm.traps().isDeferringTermination();
+    return !vm.isTerminationException(exception) && !wasDropped;
+}
 
-    reportException(lexicalGlobalObject, exception, cachedScript, fromModule);
+extern "C" bool WebCore__reportException(JSGlobalObject* globalObject, EncodedJSValue unthrown)
+{
+    auto& vm = JSC::getVM(globalObject);
+    return reportAndTakeTermination(globalObject, unthrown ? JSC::Exception::create(vm, JSValue::decode(unthrown), JSC::Exception::StackCaptureAction::DoNotCaptureStack) : vm.exceptionForInspection());
+}
+
+extern "C" EncodedJSValue JSC__JSObject__callOrReport(JSObject* function, JSGlobalObject* globalObject, EncodedJSValue thisValue, const FfiSlice<EncodedJSValue>& arguments, bool& isStopped)
+{
+    NakedPtr<JSC::Exception> exception;
+    JSValue result = profiledCall(globalObject, ProfilingReason::Other, function, getCallData(function), JSValue::decode(thisValue), ArgList(const_cast<EncodedJSValue*>(arguments.ptr), arguments.len), exception);
+    if (!exception) [[likely]]
+        return JSValue::encode(result);
+    isStopped = !reportAndTakeTermination(globalObject, exception);
+    return {};
 }
 
 String retrieveErrorMessage(JSGlobalObject& lexicalGlobalObject, VM& vm, JSValue exception, TopExceptionScope& topExceptionScope)
@@ -109,6 +124,11 @@ String retrieveErrorMessage(JSGlobalObject& lexicalGlobalObject, VM& vm, JSValue
     (void)topExceptionScope.tryClearException();
     vm.clearLastException();
     return errorMessage;
+}
+
+JSValue createDOMExceptionObject(JSGlobalObject* lexicalGlobalObject, ExceptionCode ec, const String& message)
+{
+    return Bun::Bindgen::Generated::JSDOMException::createWithCode(lexicalGlobalObject, ec, jsString(getVM(lexicalGlobalObject), message));
 }
 
 JSValue createDOMException(JSGlobalObject* lexicalGlobalObject, ExceptionCode ec, const String& message, const String& extra)
@@ -158,31 +178,18 @@ JSValue createDOMException(JSGlobalObject* lexicalGlobalObject, ExceptionCode ec
         // null String means the one-arg constructor was used.
         auto& vm = JSC::getVM(lexicalGlobalObject);
         auto* error = JSC::createTypeError(lexicalGlobalObject, "Invalid URL"_s);
-        error->putDirect(vm, JSC::Identifier::fromString(vm, "code"_s), JSC::jsString(vm, WTF::String("ERR_INVALID_URL"_s)), 0);
+        Bun::putDirectNamed(vm, error, "code"_s, JSC::jsString(vm, WTF::String("ERR_INVALID_URL"_s)));
         error->putDirect(vm, vm.propertyNames->input, JSC::jsString(vm, message));
         if (!extra.isNull())
-            error->putDirect(vm, JSC::Identifier::fromString(vm, "base"_s), JSC::jsString(vm, extra));
+            Bun::putDirectNamed(vm, error, "base"_s, JSC::jsString(vm, extra));
         return error;
     }
 
     case ExceptionCode::CryptoOperationFailedError:
         return Bun::createError(lexicalGlobalObject, Bun::ErrorCode::ERR_CRYPTO_OPERATION_FAILED, message.isEmpty() ? "Crypto operation failed"_s : message);
 
-    case ExceptionCode::EVENT_RECURSION:
-        return Bun::createError(lexicalGlobalObject, Bun::ErrorCode::ERR_EVENT_RECURSION, message);
-
-    default: {
-        // FIXME: All callers to createDOMException need to pass in the correct global object.
-        // For now, we're going to assume the lexicalGlobalObject. Which is wrong in cases like this:
-        // frames[0].document.createElement(null, null); // throws an exception which should have the subframe's prototypes.
-        // https://bugs.webkit.org/show_bug.cgi?id=222229
-        JSDOMGlobalObject* globalObject = deprecatedGlobalObjectForPrototype(lexicalGlobalObject);
-        JSValue errorObject = toJS(lexicalGlobalObject, globalObject, DOMException::create(ec, message));
-
-        ASSERT(errorObject);
-        addErrorInfo(lexicalGlobalObject, asObject(errorObject), true);
-        return errorObject;
-    }
+    default:
+        return createDOMExceptionObject(lexicalGlobalObject, ec, message);
     }
     return {};
 }
@@ -211,11 +218,6 @@ template<typename... StringTypes> static String makeArgumentTypeErrorMessage(uns
 JSC::EncodedJSValue throwArgumentMustBeEnumError(JSC::JSGlobalObject& lexicalGlobalObject, JSC::ThrowScope& scope, unsigned argumentIndex, ASCIILiteral argumentName, ASCIILiteral functionInterfaceName, ASCIILiteral functionName, ASCIILiteral expectedValues)
 {
     return Bun::throwError(&lexicalGlobalObject, scope, Bun::ErrorCode::ERR_INVALID_ARG_TYPE, makeArgumentTypeErrorMessage(argumentIndex, argumentName, functionInterfaceName, functionName, "one of: "_s, expectedValues));
-}
-
-JSC::EncodedJSValue throwArgumentMustBeFunctionError(JSC::JSGlobalObject& lexicalGlobalObject, JSC::ThrowScope& scope, unsigned argumentIndex, ASCIILiteral argumentName, ASCIILiteral interfaceName, ASCIILiteral functionName)
-{
-    return Bun::throwError(&lexicalGlobalObject, scope, Bun::ErrorCode::ERR_INVALID_ARG_TYPE, makeArgumentTypeErrorMessage(argumentIndex, argumentName, interfaceName, functionName, "a function"_s));
 }
 
 JSC::EncodedJSValue throwArgumentMustBeObjectError(JSC::JSGlobalObject& lexicalGlobalObject, JSC::ThrowScope& scope, unsigned argumentIndex, ASCIILiteral argumentName, ASCIILiteral interfaceName, ASCIILiteral functionName)
@@ -285,12 +287,6 @@ JSC::EncodedJSValue rejectPromiseWithThisTypeError(DeferredPromise& promise, ASC
 JSC::EncodedJSValue rejectPromiseWithThisTypeError(JSC::JSGlobalObject& lexicalGlobalObject, ASCIILiteral interfaceName, ASCIILiteral methodName)
 {
     return createRejectedPromiseWithTypeError(lexicalGlobalObject, makeThisTypeErrorMessage(interfaceName, methodName), RejectedPromiseWithTypeErrorCause::InvalidThis);
-}
-
-void throwDataCloneError(JSC::JSGlobalObject& lexicalGlobalObject, JSC::ThrowScope& scope)
-{
-    scope.assertNoExceptionExceptTermination();
-    throwException(&lexicalGlobalObject, scope, createDOMException(&lexicalGlobalObject, ExceptionCode::DataCloneError));
 }
 
 } // namespace WebCore

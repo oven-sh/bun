@@ -1,0 +1,184 @@
+---
+title: "Ahead-of-time compilation"
+description: "Compile TypeScript and JavaScript to machine code at build time, with bun compile"
+---
+
+import Compile from "/snippets/cli/compile.mdx";
+
+<Warning>Ahead-of-time compilation is experimental.</Warning>
+
+`bun compile` compiles your program to machine code at build time and writes one executable. It runs on machines that don't have Bun installed.
+
+```bash terminal icon="terminal"
+bun compile ./server.ts
+./server
+```
+
+There's no new syntax and nothing to annotate. TypeScript, JavaScript and npm packages all compile. Where your code has types, the compiler [uses them](/compiler/types) to generate faster code.
+
+## What to expect
+
+With `bun run` or [`bun build --compile`](/compiler/executables), your code starts in an interpreter, and a JIT compiles the hot functions while the program runs. `bun compile` does that work at build time:
+
+1. It follows the imports from your entry point and type checks your TypeScript.
+2. It works out which objects reach each variable and which function each call reaches.
+3. It generates machine code for every function your program can reach, npm packages included, and adds it to a copy of the Bun runtime.
+
+The executable runs without a JIT.
+
+What you get:
+
+- Your program starts faster. There's no source to parse and nothing to warm up.
+- A large application uses less memory, because the process has no bytecode, JIT-compiled code or profiling data. A tiny program uses about the same as before.
+- Typed code runs faster. A property access is one load from a fixed offset, like a struct field in Go or Rust.
+- A small program gets a smaller file, because the executable leaves out the `bun` CLI and the JIT. In a large program, the machine code can outweigh that. [`--trim`](/compiler/size) removes the Bun APIs you don't use.
+
+What it costs:
+
+- The build takes longer, and nothing is cached between builds.
+- Untyped code can run slower than under the JIT. A JIT learns the shape of your objects by watching the program run, but the compiler has to prove it at build time. Where it can't, the code looks properties up at runtime. [`bun compile --explain`](/compiler/explain) lists those lines, worst first, with a fix for each.
+- [A few things differ from `bun run`](/compiler/compatibility).
+
+## When to stay with the JIT
+
+- Your hot code is untyped JavaScript from npm.
+- You build on one platform and deploy to another. `bun compile` only builds for the platform it runs on, so run it in CI or in a container.
+- A library generates its hot code with `new Function`, as some validators and serializers do. [That code is interpreted](/compiler/compatibility#code-from-strings).
+- A dependency replaces methods of [built-in objects](/compiler/compatibility#built-in-objects-are-read-only). Assigning to `Array.prototype.push` throws a `TypeError`.
+- Your program spends its time in [WebAssembly](/compiler/compatibility#webassembly) that it downloads or generates at runtime.
+- You need [breakpoints](/compiler/debugging) in the executable.
+
+If you aren't sure, build both ways and put both under the same load. With `--no-aot`, the executable contains your JavaScript and runs it with the JIT.
+
+```bash terminal icon="terminal"
+bun compile --no-aot ./server.ts --outfile server-jit
+bun compile ./server.ts --outfile server-aot
+```
+
+## Build an executable
+
+<Tabs>
+  <Tab title="CLI">
+    ```bash terminal icon="terminal"
+    bun compile ./server.ts --outfile server
+    ```
+  </Tab>
+  <Tab title="JavaScript">
+    ```ts build.ts icon="/icons/typescript.svg"
+    await Bun.build({
+      entrypoints: ["./server.ts"],
+      compile: { outfile: "./server", aot: true },
+    });
+    ```
+  </Tab>
+</Tabs>
+
+`bun compile` is short for `bun build --compile --aot` and takes the same flags. Without an entry point, it uses the first of `"bin"`, `"module"` and `"main"` that `package.json` sets, or `index.ts` if there are none.
+
+### Compile a CLI from npm
+
+Pass the name of a command-line tool that an installed package provides:
+
+```bash terminal icon="terminal"
+bun compile rollup
+```
+
+Bun compiles the `"bin"` entry named `rollup` in `node_modules/rollup/package.json`, or else the file that `node_modules/.bin/rollup` points to. The build prints which file it picked. If the working directory has a source file with that name, like `rollup.ts`, Bun compiles that file instead.
+
+If the package has no such tool, Bun prints a note and compiles the library that `import "rollup"` loads. `bun build --compile rollup` always compiles the library.
+
+### Type errors stop the build
+
+```ts wrong.ts icon="/icons/typescript.svg"
+const port: number = "3000";
+console.log(port);
+```
+
+```bash terminal icon="terminal"
+bun compile ./wrong.ts
+```
+
+```txt
+1 | const port: number = "3000";
+          ^
+error: TS2322: Type 'string' is not assignable to type 'number'.
+    at /path/to/wrong.ts:1:7
+```
+
+`bun run` removes your types and never checks them. `bun compile` relies on them, so it type checks the program first. If there's a type error, it writes no executable and exits with code `1`.
+
+[`bun check --aot`](/runtime/check) reports the same errors and builds nothing. If you can't fix an error yet, you can [suppress it](/compiler/troubleshooting#the-build-stops-at-a-type-error).
+
+The build only stops where `tsc` reports an error under your own `tsconfig.json`. Without a `tsconfig.json`, it uses [the options of `bun check`](/runtime/check#without-a-tsconfigjson).
+
+| Code                                                                                               | Is it type checked?                                                             |
+| -------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------- |
+| A function that nothing calls                                                                      | No, it isn't compiled. `bun compile --check` and `bun check --aot` check it too |
+| JavaScript files                                                                                   | No, even with `checkJs` or `// @ts-check`. A syntax error still stops the build |
+| An entry point that `exclude` in `tsconfig.json` rules out, and what only it imports               | No                                                                              |
+| A folder whose `tsconfig.json` sets `strictNullChecks` or `lib` differently from the entry point's | No. The `check` line of the build counts its files as compiled without types    |
+
+During development, [`bun run --aot`](/compiler/debugging) runs the same checks and then runs your program from its source. [`bun test --aot`](/compiler/debugging#run-your-tests-compiled) compiles your tests and runs the compiled code.
+
+### Harden the compiled code
+
+The compiler removes every check that it can prove isn't needed. A bug in such a proof could make your program read or write the wrong memory. As a safeguard, every build checks a value's type when it enters a parameter, field or variable whose type the compiler has proven.
+
+For programs that handle untrusted input, `--aot-harden` adds more checks:
+
+```bash terminal icon="terminal"
+bun compile ./server.ts --aot-harden=proof-checks,ignore-told-ranges
+```
+
+| Name                 | What it does                                                                                                            | A tight loop over typed objects |
+| -------------------- | ----------------------------------------------------------------------------------------------------------------------- | ------------------------------- |
+| `proof-checks`       | Checks types again at every read, re-checks facts from earlier code, and keeps objects on the heap instead of the stack | Runs about 5 times slower       |
+| `ignore-told-ranges` | Checks every index against the length where it's used                                                                   | Runs about 1.7 times slower     |
+
+Both are off by default, and neither changes what a correct program does. They don't catch every compiler bug.
+
+When a check fails, the process prints `internal AOT error` with the location in your code and a crash report, then aborts. Your program can't catch it.
+
+In `Bun.build`, pass `compile: { aot: true, aotHarden: ["proof-checks"] }`.
+
+### Order the executable by a recorded start
+
+`--aot-order` is profile-guided optimization (PGO) for the layout of the executable. Record which functions run at startup, then build again with that profile. Bun places their machine code and data next to each other, so a cold start reads less of the file from disk.
+
+In one large CLI application, cold start went from 1.67s to 0.69s and memory at startup dropped by 66 MB.
+
+```sh
+# 1. Build an executable that records
+bun compile ./cli.ts --aot-record-order --outfile myapp-recording
+
+# 2. Run it the way your users do
+BUN_AOT_ORDER_OUT=myapp.order ./myapp-recording --help
+
+# 3. Build again with the profile
+bun compile ./cli.ts --aot-order=myapp.order --outfile myapp
+```
+
+With `Bun.build`:
+
+```ts build.ts icon="/icons/typescript.svg"
+await Bun.build({
+  entrypoints: ["./cli.ts"],
+  compile: { aot: true, outfile: "./myapp", aotOrder: "./myapp.order" },
+});
+```
+
+- **Record the startup you want to speed up.** Other ways of starting the program gain less.
+- **Several profiles** cover several ways of starting the app: `--aot-order=interactive.order,oneshot.order`. List the most important one first.
+- **Profiles keep working as your code changes.** Bun skips functions that you removed or renamed, and puts new code after the recorded code. Moving or renaming files is fine.
+- **Only the layout changes.** The program behaves the same, and builds stay reproducible. The profile contains module paths and function names, not source code.
+- Recording works on Linux, in executables built with `--aot-record-order`. A recording run is several times slower.
+- `%p` in `BUN_AOT_ORDER_OUT` becomes the process id. `Worker` threads are recorded too.
+
+## Read next
+
+- [Types](/compiler/types): how your types change the compiled program.
+- [Compatibility](/compiler/compatibility): what differs from `bun run`.
+- [Testing and debugging](/compiler/debugging): stack traces, source maps and profilers.
+- [Troubleshooting](/compiler/troubleshooting): the errors you're most likely to hit first.
+
+<Compile />

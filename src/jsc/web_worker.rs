@@ -1,33 +1,31 @@
 //! The thread that runs a Worker's global scope.
 //!
-//! One `WebWorker` per worker thread. It is atomically refcounted and does not
-//! belong to either side alone:
+//! One `WebWorker` per worker thread, which the thread shares with its parent.
+//! Everything either wants to tell the other goes through its `mailbox`. What only
+//! the parent touches is in the `WorkerThread`, which the `Worker` object owns.
 //!
-//!   - the C++ `WorkerMessagingProxy` (the parent<->worker relationship object,
-//!     see WorkerMessagingProxy.h) holds one ref from `create()` until it has
-//!     joined the thread (`releaseWorkerThread()`), and
-//!   - the running thread holds one for the whole of `thread_main`.
-//!
-//! `proxy` points back at the messaging proxy, which the thread also holds a
-//! ref on, so it is valid for the thread's whole life. Everything the thread
-//! wants to tell the parent goes through it by context id; nothing here ever
-//! touches the parent's `Worker` object or a thread-affine ref.
-//!
-//! Thread lifecycle (`thread_main`):
-//!   1. `start_vm()`  — arena, env snapshot, `VirtualMachine`, publish its handle (`vm_handle`).
-//!   2. `spin()`      — 'online', load the entry point, `workerGlobalScopeStarted`, run the
+//! Thread lifecycle (`thread_main` → `run`):
+//!   1. `start_vm()`  — env snapshot, `VirtualMachine`, publish its handle (`vm_handle`).
+//!   2. `spin()`      — 'online', load the entry point, `global_scope_started`, run the
 //!                      event loop until it drains or termination is requested,
 //!                      `beforeExit` on a natural drain.
 //!   3. `shutdown()`  — 'exit' handlers, stop phase, join own children, JSC VM
-//!                      teardown, free per-thread state, `workerGlobalScopeDestroyed`.
-//!   Then the thread drops its self-ref and returns; the parent joins it.
+//!                      teardown, free per-thread state; `thread_main` then posts `global_scope_destroyed`.
+//!   Then the thread returns; the parent joins it.
 //!
 //! Children: every worker created on a thread is registered on that thread's
 //! `VirtualMachine.child_workers` (parent thread only). When a thread exits —
 //! the main thread in `global_exit`, a worker in `shutdown()` — its stop phase
 //! has already asked each child to terminate; it then joins each child and
-//! performs the parent-side release itself (`parentContextWillDestroy`). This
+//! performs the parent-side release itself (`parent_will_be_destroyed`). This
 //! is Node's `stop_sub_worker_contexts()`; there is no process-global list.
+//!
+//! Room: a compiled program within a limit on its address space may have none
+//! for a new thread while a sibling that is ending still holds some. `create()`
+//! never waits for that sibling: the worker is registered without a thread, and
+//! the parent starts it when it releases the sibling (`start_waiting_children`).
+//! A sibling whose thread waits for nothing more on its way out is joined on the spot.
+//! No more workers wait than siblings are ending: each gives back the room of one.
 //!
 //! Threads: everything the worker thread needs from its parent VM (transform
 //! options, an env snapshot, the standalone graph) is copied on the parent
@@ -37,31 +35,87 @@
 //! worker VM's uncounted handle, published once the VM exists — never through
 //! a pointer to it.
 
-use crate::JsCell;
-use core::cell::Cell;
-use core::ffi::c_void;
+#![forbid(unsafe_code)]
+
+use core::cell::{Cell, OnceCell};
 use core::ptr::NonNull;
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::rc::Rc;
+use std::sync::Arc;
 use std::thread::JoinHandle;
 
-use bun_core::{EncodedSlice, String as BunString, WTFStringImpl};
+use bun_collections::ArrayHashMap;
+use bun_core::{EncodedSlice, SharedString, String as BunString, WTFStringImplExt as _};
 use bun_io::KeepAlive;
+use bun_options_types::schema::api::TransformOptions;
+use bun_ptr::CellExt as _;
+use bun_resolver::StandaloneModuleGraph as _;
+use bun_threading::Guarded;
 
+use crate::bindgen::{JsLocal, JsScope};
+use crate::compiled_program::ReservedPages;
+use crate::process_env::SharedEnvStore;
 use crate::virtual_machine::{self, VirtualMachine, runtime_hooks};
+use crate::webcore::{ErrorReport, GlobalScope, Mailbox, Worker};
+use crate::worker_room_timer::ArmedRoomTimer;
 use crate::{self as jsc, EncodedSliceJsc as _, JSGlobalObject, JSValue, JsError, LogJsc};
 
 bun_core::define_scoped_log!(log, Worker, hidden);
 
-#[derive(bun_ptr::ThreadSafeRefCounted)]
+/// Which constructor made it.
+#[repr(u8)]
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+pub enum WorkerKind {
+    #[default]
+    Web = 1,
+    /// It loads `node:worker_threads` before preloads and the entry point.
+    Node,
+}
+
+#[derive(Default)]
+pub(crate) struct Options {
+    pub(crate) kind: WorkerKind,
+    /// Not empty.
+    pub(crate) name: Option<SharedString>,
+    pub(crate) mini: bool,
+    pub(crate) eval_mode: bool,
+    pub(crate) argv: Vec<SharedString>,
+    /// `None`: that of the parent.
+    pub(crate) exec_argv: Option<Vec<SharedString>>,
+}
+
+pub(crate) enum ProcessEnv {
+    /// As its `env_loader` has it.
+    OfParent,
+    Given(Vec<[SharedString; 2]>),
+    Shared(SharedEnvStore),
+}
+
+pub(crate) struct Plan<'a> {
+    pub(crate) id: u32,
+    pub(crate) specifier: &'a BunString,
+    pub(crate) preloads: &'a [BunString],
+    pub(crate) options: Options,
+    pub(crate) env: ProcessEnv,
+    pub(crate) mailbox: Mailbox,
+    pub(crate) is_unrefed: bool,
+}
+
+pub(crate) enum StartError {
+    InvalidExecArgv(bun_core::ZBox),
+    Other(BunString),
+}
+
+/// By the identifier of their execution context.
+pub(crate) type Children = ArrayHashMap<u32, Rc<Worker>>;
+
+/// That of the main thread is 0.
+pub(crate) fn thread_id_for(execution_context_id: u32) -> u32 {
+    execution_context_id - 1
+}
+
 pub struct WebWorker {
     // ---- Immutable after `create()` (any thread) ----------------------------
-    /// The C++ `WorkerMessagingProxy`; the thread holds a ref on it, so it is
-    /// valid for as long as this thread runs. Opaque here.
-    messaging_proxy: *mut c_void,
-    /// The `VirtualMachine` of the thread that created this worker.
-    /// **Parent thread only** (`child_workers`, `parent_poll_ref`); the worker
-    /// thread never dereferences it — what it needs was copied below.
-    parent: *mut VirtualMachine,
     /// The parent's `--hot` / `--watch` mode, inherited by the worker VM.
     hot_reload: crate::virtual_machine::HotReload,
     /// Whether the worker VM arms `bun_jsc::vm_handle`'s test gate (debug
@@ -70,52 +124,29 @@ pub struct WebWorker {
     /// parent from ever reaching its own wait).
     arm_test_gate: bool,
     execution_context_id: u32,
-    mini: bool,
-    eval_mode: bool,
-    /// Created by `node:worker_threads`' `Worker` (as opposed to the Web `Worker`
-    /// constructor): loads `node:worker_threads` before preloads and the entry point.
-    is_node_worker: bool,
-    store_fd: bool,
-    /// Borrowed from the proxy's `WorkerOptions` (alive as long as the proxy).
-    argv_ptr: *const WTFStringImpl,
-    argv_len: usize,
-    exec_argv_ptr: *const WTFStringImpl,
-    exec_argv_len: usize,
-    inherit_exec_argv: bool,
+    pub(crate) options: Options,
     unresolved_specifier: Box<[u8]>,
+    /// The specifier is a `data:` or `blob:` URL, or a file on disk, that the build has not seen: the Worker runs it and nothing of the compiled program.
+    runs_apart_from_compiled_program: bool,
     preloads: Vec<Box<[u8]>>,
-    name: bun_core::ZBox,
 
     // ---- Cross-thread ----------------------------------------------------------
-    ref_count: bun_ptr::ThreadSafeRefCount<WebWorker>,
-    /// Set by the parent (`requestTermination`), by an exiting ancestor, or by
+    pub(crate) mailbox: Mailbox,
+    /// What the thread takes when it starts.
+    thread_start: Guarded<Option<ThreadStart>>,
+    /// Set by the parent (`request_termination`), by an exiting ancestor, or by
     /// the worker itself (`process.exit()`); polled by the worker loop between
     /// ticks and turned into a JSC TerminationException for running script.
     requested_terminate: AtomicBool,
+    /// `shutdown()` has begun.
+    is_shutting_down: AtomicBool,
+    /// The thread runs no more script and waits for nothing more: it frees what it holds,
+    /// reports to the parent and returns.
+    is_returning: AtomicBool,
     /// The worker VM's uncounted handle: how the parent (or an exiting
     /// ancestor) asks it to terminate. `None` before `start_vm()` publishes it
     /// and after `shutdown()` unpublishes it.
-    vm_handle: bun_threading::Guarded<Option<crate::VmHandle>>,
-
-    // ---- Parent-thread only ---------------------------------------------------
-    /// Keep-alive on the parent's event loop: taken in `create()`, toggled by
-    /// `.ref()`/`.unref()`, released when the parent releases the thread.
-    parent_poll_ref: JsCell<KeepAlive>,
-    /// Taken by the parent to join the OS thread.
-    join_handle: JsCell<Option<JoinHandle<()>>>,
-
-    // ---- Worker-thread only -----------------------------------------------------
-    // Mutated only on the worker thread, but through `&self` because other
-    // threads hold `&WebWorker` concurrently; hence the cells.
-    /// The worker's `VirtualMachine`; null before `start_vm()` and after
-    /// `shutdown()`.
-    vm: Cell<*mut VirtualMachine>,
-    status: Cell<Status>,
-    // The VM's allocator IS this arena.
-    arena: JsCell<Option<bun_alloc::Arena>>,
-    /// Cloned env for the worker VM; boxed on the global heap because the arena
-    /// does not run `Drop`. Reclaimed in `shutdown()`.
-    worker_env_loader: Cell<*mut bun_dotenv::Loader>,
+    vm_handle: Guarded<Option<crate::VmHandle>>,
     /// `process.exit(code)` ran; later error paths must not overwrite its code.
     exit_called: AtomicBool,
     /// The parent asked this thread to stop (`worker.terminate()` or an exiting
@@ -124,96 +155,101 @@ pub struct WebWorker {
     terminated_by_parent: AtomicBool,
 }
 
+/// The parent's side of a [`WebWorker`].
+pub(crate) struct WorkerThread {
+    worker: Arc<WebWorker>,
+    /// Keep-alive on the parent's event loop: taken in `create()`, toggled by
+    /// `.ref()`/`.unref()`, released when the parent releases the thread.
+    parent_poll_ref: KeepAlive,
+    join_handle: Cell<Option<JoinHandle<()>>>,
+    waits_for_room: Cell<bool>,
+    room_timer: Cell<Option<ArmedRoomTimer>>,
+    /// How many times `room_timer` has found the thread of a sibling returning and no room yet.
+    room_timer_rounds: Cell<u8>,
+}
+
+impl core::ops::Deref for WorkerThread {
+    type Target = WebWorker;
+    #[inline]
+    fn deref(&self) -> &WebWorker {
+        &self.worker
+    }
+}
+
 /// Copied from the parent VM on its thread at `new Worker()`; consumed by
-/// `start_vm()` on the worker thread.
+/// `run()` on the worker thread.
 struct WorkerVmInit {
-    transform_options: bun_options_types::schema::api::TransformOptions,
+    transform_options: TransformOptions,
+    cli_args: Arc<TransformOptions>,
     env_loader: bun_dotenv::Loader,
     proxy_env_slots: jsc::rare_data::ProxyEnvSlots,
+    process_env: ProcessEnv,
 }
+
+/// What the worker thread is handed: the parent's snapshot, and a ticket on the parent VM.
+struct ThreadStart {
+    init: WorkerVmInit,
+    _parent_ticket: crate::Ticket,
+}
+
+enum StartOutcome {
+    Started,
+    /// The address space of a compiled program is limited, and too little is left.
+    NoRoom,
+    Failed,
+}
+
+/// Workers of all threads that are registered without a thread.
+static WORKERS_WAITING_FOR_ROOM: AtomicU32 = AtomicU32::new(0);
+/// A sibling that was asked to end may be blocked in a native call for ever, so a worker
+/// that waits for room is also tried again this long after it began to wait.
+const ROOM_TIMER_MS: i64 = 1000;
+/// How many more times it waits that long while the thread of a sibling is returning.
+const ROOM_TIMER_MAX_ROUNDS: u8 = 10;
 
 enum EntryOutcome {
     Continue,
-    /// The entry module rejected and no handler took it: the worker exits.
+    /// The entry module rejected, and either no handler caught it or the handler stopped the worker.
     Stop,
-}
-
-#[repr(u8)]
-#[derive(Copy, Clone, Eq, PartialEq, strum::IntoStaticStr)]
-pub enum Status {
-    /// Thread not yet started / startVM in progress.
-    Start,
-    /// `spin()` has begun; entry point is loading.
-    Starting,
-    /// `workerGlobalScopeStarted` has fired; event loop is running.
-    Running,
-    /// `shutdown()` has begun; no further JS will run.
-    Terminated,
-}
-
-// `JSGlobalObject` is an opaque FFI handle (ZST); it crosses FFI as `&`/`*const`
-// even when C++ mutates through it. `proxy` is the opaque C++ `WorkerMessagingProxy*`
-// round-tripped from `create()`; it is only ever handed back to C++.
-unsafe extern "C" {
-    safe fn WebWorker__workerThreadStarted(proxy: *mut c_void);
-    safe fn WebWorker__workerGlobalScopeStarted(proxy: *mut c_void, global: &JSGlobalObject);
-    safe fn WebWorker__workerGlobalScopeDestroyed(
-        proxy: *mut c_void,
-        exit_code: i32,
-        stopped_by_parent: bool,
-    );
-    safe fn WebWorker__parentContextWillDestroy(proxy: *mut c_void);
-    safe fn WebWorker__entrySettled(global: &JSGlobalObject);
-    /// Loads `node:worker_threads` in this VM (it rebinds process stdio and
-    /// registers parentPort). May leave an exception pending.
-    safe fn Bun__Worker__loadNodeWorkerThreadsModule(global: &JSGlobalObject);
-    safe fn WebWorker__dispatchError(
-        global: &JSGlobalObject,
-        proxy: *mut c_void,
-        message: BunString,
-        err: JSValue,
-    );
-    safe fn Bun__freeSharedHeaderBufferForThreadExit();
-    // Raw FFI (no RAII guard) so `thread_main` can take the API lock and abandon
-    // it with the VM — see the note there.
-    safe fn JSC__VM__getAPILock(vm: &jsc::VM);
 }
 
 /// Node's `stop_sub_worker_contexts()`: the calling thread is exiting and its
 /// stop phase has already asked every child to terminate. Join each one and do
-/// the parent-side release the child's `workerGlobalScopeDestroyed` task would
+/// the parent-side release the child's `global_scope_destroyed` task would
 /// have done (that task can no longer run: this context refuses new tasks).
 /// Children created by a child are handled by that child's own `shutdown()`
 /// before it can be joined, so this is transitively complete.
-pub fn join_child_workers(parent: &mut VirtualMachine) {
-    // `child_workers` is only touched on this (the parent) thread: `create()`
-    // pushes, `release_parent_poll_ref()` removes, and this takes the rest.
-    let children = core::mem::take(&mut parent.child_workers);
-    for child in children {
-        // SAFETY: registered children are live until the parent releases them
-        // (the proxy's ref); this is that release.
-        let messaging_proxy = unsafe { (*child).messaging_proxy };
-        WebWorker__parentContextWillDestroy(messaging_proxy);
+/// `children` is what was left in the VM's `child_workers`: each release re-enters and reads that field.
+pub(crate) fn join_child_workers(children: &Children) {
+    for child in children.values() {
+        child.parent_will_be_destroyed();
     }
 }
 
-/// The messaging proxy of the worker running on `vm`'s thread, or null on the
-/// main thread. Used by the worker-side script bindings (parentPort.postMessage,
-/// workerData, ...).
-#[unsafe(no_mangle)]
-extern "C" fn WebWorker__getMessagingProxy(vm: &VirtualMachine) -> *mut c_void {
-    vm.worker_ref()
-        .map(|w| w.messaging_proxy)
-        .unwrap_or(core::ptr::null_mut())
+/// The heap of the thread that `vm` runs on is full, and the RangeError has found
+/// no place where compiled code can be handed it. A worker ends alone, as by an
+/// uncaught error: 'error' on the parent, exit code 1. The main thread goes on.
+/// Called inside an allocation: nothing here touches the JS heap or runs script.
+pub(crate) fn end_for_exhausted_heap(vm: &VirtualMachine) {
+    let Some(worker) = vm.worker_ref() else {
+        return;
+    };
+    if worker.has_requested_terminate() {
+        return;
+    }
+    vm.exit_handler.exit_code.set(1);
+    worker.mailbox.report(ErrorReport::OutOfMemory);
+    worker.exit();
 }
 
-impl Drop for WebWorker {
+impl Drop for WorkerThread {
     fn drop(&mut self) {
         log!("[{}] destroy", self.execution_context_id);
         debug_assert!(
-            self.join_handle.with_mut(|h| h.is_none()),
+            self.join_handle.get_mut().is_none(),
             "worker thread was never joined"
         );
+        debug_assert!(!self.waits_for_room.get());
     }
 }
 
@@ -222,49 +258,31 @@ impl WebWorker {
         self.requested_terminate.load(Ordering::Acquire)
     }
 
-    /// Worker thread only.
-    #[inline]
-    fn vm_ptr(&self) -> *mut VirtualMachine {
-        self.vm.get()
-    }
-
-    /// Closure-scoped `&mut KeepAlive` accessor for `parent_poll_ref`. The cell
-    /// is touched only on the parent thread (`set_ref`,
-    /// `release_parent_poll_ref`, `create`) so no lock is required; `JsCell`
-    /// provides the interior mutability because `WebWorker` is shared `&self`
-    /// across threads.
-    #[inline]
-    fn with_parent_poll_ref<R>(&self, f: impl FnOnce(&mut KeepAlive) -> R) -> R {
-        self.parent_poll_ref.with_mut(f)
-    }
-
     /// Whether this worker was started in eval mode (entry source is a
     /// string, not a file).
     #[inline]
     pub fn eval_mode(&self) -> bool {
-        self.eval_mode
+        self.options.eval_mode
     }
 
-    /// Borrowed from the C++ `WorkerOptions` (kept alive by the owning
-    /// `WebCore::Worker`).
     #[inline]
-    pub fn argv(&self) -> &[WTFStringImpl] {
-        // SAFETY: `argv_ptr[..argv_len]` is borrowed from C++ WorkerOptions
-        // (BACKREF — kept alive by the owning Worker for `self`'s lifetime).
-        // `(null, 0)` is tolerated by `ffi::slice`.
-        unsafe { bun_core::ffi::slice(self.argv_ptr, self.argv_len) }
+    pub fn argv(&self) -> &[SharedString] {
+        &self.options.argv
     }
 
-    /// `None` when
-    /// `inherit_exec_argv` (the worker inherits the parent's execArgv),
-    /// otherwise `Some(slice)` (possibly empty) borrowed from C++ WorkerOptions.
+    /// `None` when the worker inherits the parent's execArgv.
     #[inline]
-    pub fn exec_argv(&self) -> Option<&[WTFStringImpl]> {
-        if self.inherit_exec_argv {
-            return None;
-        }
-        // SAFETY: see `argv()`.
-        Some(unsafe { bun_core::ffi::slice(self.exec_argv_ptr, self.exec_argv_len) })
+    pub fn exec_argv(&self) -> Option<&[SharedString]> {
+        self.options.exec_argv.as_deref()
+    }
+
+    pub(crate) fn thread_id(&self) -> u32 {
+        thread_id_for(self.execution_context_id)
+    }
+
+    /// Worker thread: its teardown has joined its own children, and what it had on other threads is back.
+    pub(crate) fn will_wait_for_nothing_more(&self) {
+        self.is_returning.store(true, Ordering::Release);
     }
 
     fn set_requested_terminate(&self) -> bool {
@@ -275,57 +293,20 @@ impl WebWorker {
     // Construction (parent thread)
     // =========================================================================
 
-    /// Allocate the thread object (one ref, owned by the calling proxy), take a
-    /// keep-alive on the parent event loop, register as a child of the parent VM,
-    /// and spawn the thread. On any failure returns null with `error_message`
-    /// set and nothing to clean up.
-    #[unsafe(export_name = "WebWorker__create")]
-    pub(crate) unsafe extern "C" fn create(
-        proxy: *mut c_void,
-        parent: *mut VirtualMachine,
-        name_str: &BunString,
-        specifier_str: &BunString,
-        error_message: &mut BunString,
-        _parent_context_id: u32,
-        this_context_id: u32,
-        mini: bool,
-        default_unref: bool,
-        eval_mode: bool,
-        is_node_worker: bool,
-        argv_ptr: *const WTFStringImpl,
-        argv_len: usize,
-        inherit_exec_argv: bool,
-        exec_argv_ptr: *const WTFStringImpl,
-        exec_argv_len: usize,
-        preload_modules_ptr: *const BunString,
-        preload_modules_len: usize,
-    ) -> *mut WebWorker {
+    /// Take a keep-alive on the parent event loop and spawn the thread, now or once a
+    /// sibling has ended (see "Room" above). The caller registers it as a child of `parent`.
+    pub(crate) fn create(
+        parent: &VirtualMachine,
+        plan: Plan<'_>,
+    ) -> Result<WorkerThread, StartError> {
         jsc::mark_binding();
-        log!("[{}] create", this_context_id);
+        log!("[{}] create", plan.id);
 
-        let spec_slice = specifier_str.to_utf8();
-        let mut temp_log = bun_ast::Log::default();
-        // SAFETY: `parent` is the calling thread's live VM (BACKREF); borrows
-        // are scoped to each statement.
-        let prev_log = unsafe {
-            let prev = (*parent).transpiler.log;
-            (*parent).transpiler.set_log(&raw mut temp_log);
-            prev
-        };
-        // RAII: log pointer restored and temp log dropped on every return path.
-        let mut restore = scopeguard::guard(temp_log, move |log| {
-            // SAFETY: `parent` outlives the guard (this call's frame).
-            unsafe { (*parent).transpiler.set_log(prev_log) };
-            drop(log);
-        });
-        let temp_log = &mut *restore;
+        let spec_slice = plan.specifier.to_utf8();
+        let temp_log = parent.log.set_for_scope(bun_ast::Log::default());
 
-        // SAFETY: caller passed valid (ptr,len) (or `(null,0)`); slice borrowed from C++.
-        let preload_modules: &[BunString] =
-            unsafe { bun_core::ffi::slice(preload_modules_ptr, preload_modules_len) };
-
-        let mut preloads: Vec<Box<[u8]>> = Vec::with_capacity(preload_modules_len);
-        for module in preload_modules {
+        let mut preloads: Vec<Box<[u8]>> = Vec::with_capacity(plan.preloads.len());
+        for module in plan.preloads {
             let utf8_slice = module.to_utf8();
             // node: builtin specifiers skip the file resolver — the worker-side
             // module loader resolves them.
@@ -333,37 +314,63 @@ impl WebWorker {
                 preloads.push(utf8_slice.slice().to_vec().into_boxed_slice());
                 continue;
             }
-            // SAFETY: `parent` is the live VM on the calling (parent) thread;
-            // `resolve_entry_point_specifier` takes the raw pointer.
-            if let Some(preload) = unsafe {
-                resolve_entry_point_specifier(parent, utf8_slice.slice(), error_message, temp_log)
-            } {
-                preloads.push(preload.to_vec().into_boxed_slice());
-            }
-
-            if !error_message.is_empty() {
-                // preloads dropped by RAII.
-                return core::ptr::null_mut();
-            }
+            let dot_slash = OnceCell::new();
+            let unresolved =
+                match resolve_entry_point_specifier(parent, utf8_slice.slice(), &dot_slash) {
+                    Ok(preload) => {
+                        preloads.push(preload.to_vec().into_boxed_slice());
+                        continue;
+                    }
+                    Err(unresolved) => unresolved,
+                };
+            return Err(StartError::Other(match unresolved {
+                Unresolved::Because(text) => BunString::static_(text),
+                Unresolved::Logged => {
+                    let (global, log) = (parent.global(), temp_log.end());
+                    let out: jsc::JsResult<BunString> = (|| {
+                        let out =
+                            log.to_js(global, format_args!("Error resolving Worker entry point"))?;
+                        out.to_bun_string(global)
+                    })();
+                    match out {
+                        Ok(out) => out,
+                        Err(JsError::OutOfMemory) => bun_core::out_of_memory(),
+                        Err(JsError::Thrown | JsError::Terminated) => {
+                            BunString::static_("unexpected exception")
+                        }
+                    }
+                }
+            }));
         }
+        drop(temp_log);
+
+        // The VM of the Worker is created for a program. The Worker resolves the specifier again and reports what is wrong with it.
+        let specifier = spec_slice.slice();
+        let is_text = specifier.starts_with(b"data:") || specifier.starts_with(b"blob:");
+        let runs_apart = match is_text {
+            true => crate::compiled_program::runs_worker_of_text_apart(),
+            false => crate::compiled_program::runs_worker_from_disk_apart(),
+        };
+        let runs_apart_from_compiled_program = runs_apart && {
+            let dot_slash = OnceCell::new();
+            let path = resolve_entry_point_specifier_quietly(parent, specifier, &dot_slash);
+            // A text that the build knew is compiled, and so is a file of the executable.
+            path.is_none_or(|path| {
+                crate::compiled_program::find_entry_point_by_source_path(path).is_none()
+                    && !bun_options_types::standalone_path::is_bun_standalone_file_path(path)
+                    && !crate::compiled_program::is_compiled_module(path)
+            })
+        };
 
         // Everything the worker thread needs from this VM is copied here, on
         // its own thread; the worker never dereferences `parent`.
-        // SAFETY: `parent` is the calling thread's live VM.
-        let parent_ref = unsafe { &*parent };
-        let store_fd = parent_ref.transpiler.resolver.store_fd;
-        let mut transform_options = (*parent_ref.transpiler.options.transform_options).clone();
-        if !inherit_exec_argv {
+        let mut transform_options = (*parent.transpiler.get().options.transform_options).clone();
+        if let Some(exec_argv) = &plan.options.exec_argv {
             let hooks = runtime_hooks().expect("RuntimeHooks not installed");
-            // SAFETY: caller passed valid (ptr,len) borrowed from C++ WorkerOptions;
-            // the hook only reads the slice.
-            let parsed = unsafe {
-                (hooks.parse_worker_exec_argv_flags)(bun_core::ffi::slice(
-                    exec_argv_ptr,
-                    exec_argv_len,
-                ))
-            };
-            if let Some(flags) = parsed {
+            if let Some(flags) = (hooks.parse_worker_exec_argv_flags)(exec_argv) {
+                if let Some(arg) = flags.invalid {
+                    return Err(StartError::InvalidExecArgv(arg));
+                }
                 let parent_allows_addons = transform_options.allow_addons.unwrap_or(true);
                 transform_options.allow_addons = Some(parent_allows_addons && flags.allow_addons);
                 let parent_allows_ffi_cc = transform_options.allow_ffi_cc.unwrap_or(true);
@@ -376,203 +383,289 @@ impl WebWorker {
         // every slice copied is backed by a ref the snapshot holds.
         let mut proxy_env_slots = jsc::rare_data::ProxyEnvSlots::default();
         let mut env_loader = {
-            let parent_slots = parent_ref.proxy_env_storage.lock();
+            let parent_slots = parent.proxy_env_storage.lock();
             proxy_env_slots.clone_from(&parent_slots);
-            match parent_ref.env_loader().clone_for_worker() {
+            match parent.env_loader().clone_for_worker() {
                 Ok(loader) => loader,
-                Err(_) => {
-                    *error_message = BunString::static_("Out of memory");
-                    return core::ptr::null_mut();
-                }
+                Err(_) => return Err(StartError::Other(BunString::static_("Out of memory"))),
             }
         };
         proxy_env_slots.sync_into(&mut env_loader.map);
         let init = WorkerVmInit {
             transform_options,
+            cli_args: Arc::clone(parent.transpiler.get().options.cli_args()),
             env_loader,
             proxy_env_slots,
+            process_env: plan.env,
         };
 
-        // The construction ref: handed to C++ on success, dropped on failure.
-        let worker = bun_ptr::RefPtr::new(WebWorker {
-            messaging_proxy: proxy,
-            parent,
-            hot_reload: parent_ref.hot_reload,
+        let worker = Arc::new(WebWorker {
+            hot_reload: parent.hot_reload.get(),
             arm_test_gate: cfg!(debug_assertions)
-                && parent_ref.is_main_thread()
+                && parent.is_main_thread()
                 && bun_core::env_var::feature_flag::BUN_DEBUG_TEST_WORKER_TEARDOWN_GATE::get()
                     .unwrap_or(false),
-            execution_context_id: this_context_id,
-            mini,
-            eval_mode,
-            is_node_worker,
-            store_fd,
-            argv_ptr,
-            argv_len,
-            exec_argv_ptr,
-            exec_argv_len,
-            inherit_exec_argv,
+            execution_context_id: plan.id,
+            options: plan.options,
             unresolved_specifier: spec_slice.slice().to_vec().into_boxed_slice(),
+            runs_apart_from_compiled_program,
             preloads,
-            name: if name_str.is_empty() {
-                bun_core::ZBox::default()
-            } else {
-                name_str.to_owned_slice_z()
-            },
-            ref_count: bun_ptr::ThreadSafeRefCount::init(),
+            mailbox: plan.mailbox,
+            // The thread is something of this VM's on another thread for as long as
+            // it runs: the parent joins it before its own teardown's wait, which
+            // this ticket would otherwise hold.
+            thread_start: Guarded::new(Some(ThreadStart {
+                init,
+                _parent_ticket: parent.ticket(),
+            })),
             requested_terminate: AtomicBool::new(false),
-            vm_handle: bun_threading::Guarded::new(None),
-            vm: Cell::new(core::ptr::null_mut()),
-            parent_poll_ref: JsCell::new(KeepAlive::init()),
-            join_handle: JsCell::new(None),
-            status: Cell::new(Status::Start),
-            arena: JsCell::new(None),
-            worker_env_loader: Cell::new(core::ptr::null_mut()),
+            is_shutting_down: AtomicBool::new(false),
+            is_returning: AtomicBool::new(false),
+            vm_handle: Guarded::new(None),
             exit_called: AtomicBool::new(false),
             terminated_by_parent: AtomicBool::new(false),
         });
-        let worker_ref = bun_ptr::ParentRef::from(worker.as_non_null());
+        let thread = WorkerThread {
+            worker,
+            parent_poll_ref: KeepAlive::init(),
+            join_handle: Cell::new(None),
+            waits_for_room: Cell::new(false),
+            room_timer: Cell::new(None),
+            room_timer_rounds: Cell::new(0),
+        };
 
+        let mut outcome = thread.try_start(has_room_to_wait_for(parent));
+        if matches!(outcome, StartOutcome::NoRoom) && join_returning_children(parent) {
+            outcome = thread.try_start(has_room_to_wait_for(parent));
+        }
+        match outcome {
+            StartOutcome::Started => {}
+            StartOutcome::NoRoom if has_room_to_wait_for(parent) => {
+                log!("[{}] waits for room", plan.id);
+                WORKERS_WAITING_FOR_ROOM.fetch_add(1, Ordering::Relaxed);
+                thread.waits_for_room.set(true);
+                thread.arm_room_timer(parent);
+            }
+            StartOutcome::NoRoom | StartOutcome::Failed => {
+                let message = BunString::static_("Failed to spawn worker thread");
+                return Err(StartError::Other(message));
+            }
+        }
         // Keep the parent's event loop alive until the parent releases this
         // thread, unless the user opted out with `{ ref: false }`.
-        if !default_unref {
-            // `bun_io::js_vm_ctx()` is this (the parent) thread's loop.
-            worker_ref.with_parent_poll_ref(|p| p.ref_(bun_io::js_vm_ctx()));
-        }
+        thread.set_ref(!plan.is_unrefed);
+        Ok(thread)
+    }
+}
 
-        // The thread's own ref, taken before it exists so it can never observe zero.
-        let thread_ref = worker.clone();
-        // The thread is something of this VM's on another thread for as long as
-        // it runs: the parent joins it before its own teardown's wait, which
-        // this ticket would otherwise hold.
-        let parent_ticket = parent_ref.ticket();
-        /// What the worker thread is handed: its refcounted `WebWorker` (the ref
-        /// taken above is the thread's), the parent's snapshot, and a ticket on
-        /// the parent VM.
-        struct ThreadStart {
-            worker: bun_ptr::RefPtr<WebWorker>,
-            init: WorkerVmInit,
-            _parent_ticket: crate::Ticket,
-        }
-        // SAFETY: `WebWorker` is shared across threads by design (atomics,
-        // `Guarded`, thread-confined cells — see the struct doc) and holds no
-        // parent-VM state; `init` is an owned copy — byte buffers, scalars and
-        // `Arc<RefCountedEnvValue>`s, no JSC or atom strings; the parent VM
-        // itself is kept by `_parent_ticket`.
-        unsafe impl Send for ThreadStart {}
-        let start = ThreadStart {
-            worker: thread_ref,
-            init,
-            _parent_ticket: parent_ticket,
+impl WorkerThread {
+    pub(crate) fn worker(&self) -> &Arc<WebWorker> {
+        &self.worker
+    }
+
+    /// Spawn the thread, which takes `thread_start`.
+    /// A worker that `can_wait` for the room of workers that are ending does not take the last of the room.
+    fn try_start(&self, can_wait: bool) -> StartOutcome {
+        let Some(table_pages) = ReservedPages::try_new(can_wait) else {
+            return StartOutcome::NoRoom;
         };
+        let needs_room = !table_pages.is_empty();
+        let worker = Arc::clone(&self.worker);
         let spawn = std::thread::Builder::new()
             .stack_size(bun_threading::thread_pool::DEFAULT_THREAD_STACK_SIZE as usize)
             .spawn(move || {
-                let start = start;
-                start.worker.thread_main(start.init);
-                // The thread's ref (and the parent ticket) drop here.
+                let start = worker.thread_start.lock().take().expect("not started");
+                let _pages = table_pages.adopt();
+                worker.thread_main(start.init);
+                // The parent ticket drops here.
             });
         match spawn {
             Ok(handle) => {
-                worker_ref.join_handle.set(Some(handle));
-                let worker = worker.into_raw();
-                // SAFETY: `parent` is the calling thread's VM; parent-thread-only list.
-                unsafe { (*parent).child_workers.push(worker) };
-                worker
+                self.join_handle.set(Some(handle));
+                StartOutcome::Started
             }
-            Err(_) => {
-                // The thread's ref went down with the closure; ours drops on return.
-                worker_ref.with_parent_poll_ref(|p| p.unref(bun_io::js_vm_ctx()));
-                *error_message = BunString::static_("Failed to spawn worker thread");
-                core::ptr::null_mut()
-            }
+            Err(_) if needs_room => StartOutcome::NoRoom,
+            Err(_) => StartOutcome::Failed,
         }
     }
 
-    /// Drop one ref; the last one frees the allocation (`Drop` below). Any thread.
-    ///
-    /// # Safety
-    /// `this` came from `create()` and the caller owns one ref on it.
-    #[unsafe(export_name = "WebWorker__deref")]
-    pub(crate) unsafe extern "C" fn deref(this: *mut WebWorker) {
-        // SAFETY: fn contract.
-        unsafe { bun_ptr::ThreadSafeRefCount::<Self>::deref(this) };
+    fn has_thread(&self) -> bool {
+        self.join_handle.with_taken(|handle| handle.is_some())
     }
 
-    /// Block until the OS thread has returned. Parent thread; the worker has
-    /// either reported `workerGlobalScopeDestroyed` or been asked to terminate
-    /// by an exiting parent. Termination interrupts script, not a native call
-    /// the worker is blocked in, so this waits as long as that call does (as
-    /// Node's JoinThread does).
-    #[unsafe(export_name = "WebWorker__join")]
-    pub(crate) extern "C" fn join(this: *mut WebWorker) {
-        let this = bun_ptr::ParentRef::from(NonNull::new(this).expect("WebWorker FFI ptr"));
-        if let Some(handle) = this.join_handle.with_mut(Option::take) {
-            log!("[{}] join", this.execution_context_id);
-            // A panic on the worker thread has already been reported by the panic
-            // hook; the join result carries nothing further.
-            let _ = handle.join();
+    /// Whether the thread was asked to terminate, or is shutting down on its own: the
+    /// parent will release it and what it holds.
+    fn is_ending(&self) -> bool {
+        (self.has_requested_terminate() || self.is_shutting_down.load(Ordering::Acquire))
+            && self.has_thread()
+    }
+
+    fn is_returning(&self) -> bool {
+        self.is_returning.load(Ordering::Acquire) && self.has_thread()
+    }
+
+    fn arm_room_timer(&self, parent: &VirtualMachine) {
+        let timer = ArmedRoomTimer::new(parent, self.execution_context_id, ROOM_TIMER_MS);
+        self.room_timer.set(Some(timer));
+    }
+
+    fn stop_waiting_for_room(&self) {
+        WORKERS_WAITING_FOR_ROOM.fetch_sub(1, Ordering::Relaxed);
+        self.waits_for_room.set(false);
+        self.room_timer.set(None);
+    }
+
+    /// The worker takes what room there is, or gets 'error'.
+    /// Only the thread of a sibling that is returning is waited for any longer.
+    fn on_room_timer(&self, parent: &VirtualMachine) {
+        let can_wait = self.room_timer_rounds.get() < ROOM_TIMER_MAX_ROUNDS
+            && any_child(parent, Self::is_returning);
+        match self.try_start(can_wait) {
+            StartOutcome::Started => self.stop_waiting_for_room(),
+            StartOutcome::NoRoom if can_wait => {
+                self.room_timer_rounds.set(self.room_timer_rounds.get() + 1);
+                self.arm_room_timer(parent);
+            }
+            StartOutcome::NoRoom | StartOutcome::Failed => self.fail_to_start(),
         }
     }
 
-    // =========================================================================
-    // Parent-thread API (called from C++ via JS)
-    // =========================================================================
+    fn fail_to_start(&self) {
+        self.mailbox.report(ErrorReport::FailedToStart);
+        self.end_without_thread(1);
+    }
 
-    /// worker.ref()/.unref(). Parent thread; the proxy holds a ref on `this`
-    /// and gates out calls once the keep-alive has been released.
-    #[unsafe(export_name = "WebWorker__setRef")]
-    pub(crate) extern "C" fn set_ref(this: *mut WebWorker, value: bool) {
-        let this = bun_ptr::ParentRef::from(NonNull::new(this).expect("WebWorker FFI ptr"));
-        this.with_parent_poll_ref(|poll| {
-            if value {
-                poll.ref_(bun_io::js_vm_ctx());
-            } else {
-                poll.unref(bun_io::js_vm_ctx());
-            }
+    /// Reports the end of a worker that waits for room, as its thread would have.
+    fn end_without_thread(&self, exit_code: i32) {
+        log!("[{}] ends without a thread", self.execution_context_id);
+        self.stop_waiting_for_room();
+        drop(self.thread_start.lock().take());
+        self.mailbox.global_scope_destroyed(exit_code, false);
+    }
+
+    /// Drop the keep-alive on the parent's loop, forget the child, and block until the OS
+    /// thread has returned. The worker has either reported `global_scope_destroyed` or been
+    /// asked to terminate by an exiting parent. Termination interrupts script, not a native
+    /// call the worker is blocked in, so this waits as long as that call does (as Node's
+    /// JoinThread does).
+    pub(crate) fn release(self, parent: &VirtualMachine) {
+        self.set_ref(false);
+        let id = self.execution_context_id;
+        drop((parent.child_workers).with_mut(|children| children.fetch_swap_remove(&id)));
+        self.join_thread();
+        bun_removable_features::removable_body!(WorkerConstructor, ReturnDefault, {
+            start_waiting_children(parent)
         });
+    }
+
+    /// Returns whether there was a thread to join.
+    fn join_thread(&self) -> bool {
+        let Some(handle) = self.join_handle.take() else {
+            return false;
+        };
+        log!("[{}] join", self.execution_context_id);
+        // A panic on the worker thread has already been reported by the panic
+        // hook; the join result carries nothing further.
+        let _ = handle.join();
+        true
+    }
+
+    /// worker.ref()/.unref().
+    pub(crate) fn set_ref(&self, value: bool) {
+        if value {
+            self.parent_poll_ref.ref_(bun_io::js_vm_ctx());
+        } else {
+            self.parent_poll_ref.unref(bun_io::js_vm_ctx());
+        }
     }
 
     /// Ask the thread to stop: set `requested_terminate`, raise a
     /// TerminationException in its VM at the next safepoint, wake its loop.
-    /// Any thread that holds a ref (the proxy) may call this.
-    #[unsafe(export_name = "WebWorker__requestTermination")]
-    pub(crate) extern "C" fn request_termination(this: *mut WebWorker) {
-        let this = bun_ptr::ParentRef::from(NonNull::new(this).expect("WebWorker FFI ptr"));
+    pub(crate) fn request_termination(&self) {
         // The handle's lock is taken *before* the flag is published: a worker
         // that breaks out of its loop because it saw the flag then blocks in
         // shutdown() (unpublish) until `terminated_by_parent` and the stop are
         // set here, instead of racing past with neither.
-        let handle = this.vm_handle.lock();
-        if this.set_requested_terminate() {
+        let handle = self.vm_handle.lock();
+        if self.set_requested_terminate() {
             return;
         }
-        log!("[{}] requestTermination", this.execution_context_id);
+        log!("[{}] requestTermination", self.execution_context_id);
         if let Some(handle) = &*handle {
             // Node: being stopped only counts (exit code 1) once the environment
             // exists and before the thread starts tearing it down on its own.
-            this.terminated_by_parent.store(true, Ordering::Relaxed);
+            self.terminated_by_parent.store(true, Ordering::Relaxed);
             // From now on the worker's native code enters no script and settles
             // no promises (Node's `ExitEnv` → `is_stopping`), even before its
             // thread notices; a TerminationException is raised at its next
             // safepoint and its loop woken.
             handle.request_termination();
         }
-    }
-
-    /// The parent is releasing this thread: drop the keep-alive on the parent's
-    /// loop and forget it as a child. Parent thread.
-    #[unsafe(export_name = "WebWorker__releaseParentPollRef")]
-    pub(crate) extern "C" fn release_parent_poll_ref(this: *mut WebWorker) {
-        let this_ref = bun_ptr::ParentRef::from(NonNull::new(this).expect("WebWorker FFI ptr"));
-        this_ref.with_parent_poll_ref(|p| p.unref(bun_io::js_vm_ctx()));
-        // SAFETY: parent thread; `parent` outlives its children (it joins them).
-        let children = unsafe { &mut (*this_ref.parent).child_workers };
-        if let Some(i) = children.iter().position(|&c| core::ptr::eq(c, this)) {
-            children.swap_remove(i);
+        drop(handle);
+        if self.waits_for_room.get() {
+            self.end_without_thread(0);
         }
     }
+}
 
+fn count_children(parent: &VirtualMachine, test: fn(&WorkerThread) -> bool) -> usize {
+    let children = parent.child_workers.get().values().iter();
+    (children.filter(|child| child.with_thread(test) == Some(true))).count()
+}
+
+fn any_child(parent: &VirtualMachine, test: fn(&WorkerThread) -> bool) -> bool {
+    count_children(parent, test) > 0
+}
+
+/// Whether more of `parent`'s children are ending than wait for room.
+fn has_room_to_wait_for(parent: &VirtualMachine) -> bool {
+    count_children(parent, |child| child.waits_for_room.get())
+        < count_children(parent, WorkerThread::is_ending)
+}
+
+/// Join the threads of `parent`'s children that wait for nothing more on their way out.
+/// Returns whether there were any.
+fn join_returning_children(parent: &VirtualMachine) -> bool {
+    any_child(parent, |child| child.is_returning() && child.join_thread())
+}
+
+/// `parent` has released a child. Its children that wait for room start, oldest
+/// first. Once no child is left that is ending, those that find none get 'error'.
+/// A parent that is ending starts none: its stop phase ends them.
+fn start_waiting_children(parent: &VirtualMachine) {
+    while WORKERS_WAITING_FOR_ROOM.load(Ordering::Relaxed) != 0 {
+        if parent.is_shutting_down() || !parent.script_allowed() {
+            return;
+        }
+        // Nothing below changes the list.
+        let oldest = (parent.child_workers.get().iter())
+            .filter(|(_, child)| child.with_thread(|it| it.waits_for_room.get()) == Some(true))
+            .min_by_key(|(id, _)| **id);
+        let Some((_, child)) = oldest else { return };
+        let goes_on_waiting = child.with_thread(|thread| {
+            match thread.try_start(any_child(parent, WorkerThread::is_ending)) {
+                StartOutcome::Started => thread.stop_waiting_for_room(),
+                StartOutcome::NoRoom if any_child(parent, WorkerThread::is_ending) => return true,
+                StartOutcome::NoRoom | StartOutcome::Failed => thread.fail_to_start(),
+            }
+            false
+        });
+        if goes_on_waiting == Some(true) {
+            return;
+        }
+    }
+}
+
+pub(crate) fn on_room_timer(parent: &VirtualMachine, id: u32) {
+    if parent.is_shutting_down() || !parent.script_allowed() {
+        return;
+    }
+    if let Some(child) = parent.child_workers.get().get(&id) {
+        child.with_thread(|thread| thread.on_room_timer(parent));
+    }
+}
+
+impl WebWorker {
     #[inline]
     pub(crate) fn hot_reload(&self) -> crate::virtual_machine::HotReload {
         self.hot_reload
@@ -588,295 +681,210 @@ impl WebWorker {
         self.execution_context_id
     }
 
-    /// The C++ `WorkerMessagingProxy`, handed to `Zig__GlobalObject__create` so
-    /// the worker's global is born knowing its options (env, argv, workerData).
-    #[inline]
-    pub(crate) fn messaging_proxy(&self) -> *mut c_void {
-        self.messaging_proxy
-    }
-
-    #[inline]
-    pub(crate) fn mini(&self) -> bool {
-        self.mini
-    }
-
     // =========================================================================
     // Worker thread
     // =========================================================================
 
-    // Worker-thread call chain takes `&self` (NOT `&mut self`): the parent /
-    // main thread may concurrently hold `&WebWorker` (`request_termination`,
-    // an exiting ancestor), so materialising `&mut WebWorker` here would
-    // be aliased-&mut UB. Worker-thread-only mutable fields are wrapped in
-    // `Cell` / `UnsafeCell` instead.
-    fn thread_main(&self, init: WorkerVmInit) {
+    fn thread_main(self: &Arc<Self>, init: WorkerVmInit) {
         bun_analytics::features::workers_spawned.fetch_add(1, Ordering::Relaxed);
 
-        if !self.name.is_empty() {
-            bun_core::output::Source::configure_named_thread(self.name.as_zstr());
-        } else {
-            bun_core::output::Source::configure_named_thread(bun_core::ZStr::from_static(
-                b"Worker\0",
-            ));
-        }
+        let name = (self.options.name.as_ref()).map(|name| name.to_owned_slice_z());
+        bun_core::output::Source::configure_named_thread(match &name {
+            Some(name) => name.as_zstr(),
+            None => bun_core::zstr!("Worker"),
+        });
 
-        // Terminated before we even started — straight to shutdown so the
-        // parent still gets its close event.
-        if self.has_requested_terminate() {
-            self.shutdown();
-            return;
-        }
+        let exit_code = self.run(init);
 
-        let vm_ptr = match self.start_vm(init) {
-            Ok(vm) => vm,
-            Err(err) => {
-                bun_core::output::panic(format_args!(
-                    "An unhandled error occurred while starting a worker: {}\n",
-                    err.name()
-                ));
-            }
-        };
-
-        // `start_vm()` observed `requested_terminate` and already ran `shutdown()`.
-        if vm_ptr.is_null() {
-            return;
-        }
-
-        // `start_vm()` installed `vm_ptr` as this thread's per-thread VM
-        // (`VirtualMachine::init` → `VMHolder`), so the safe thread-local
-        // accessor returns the same allocation.
-        debug_assert!(core::ptr::eq(vm_ptr, VirtualMachine::get_mut_ptr()));
-        let global = VirtualMachine::get().global();
-        // Take the API lock for the thread's whole life and abandon it with the
-        // VM (`shutdown()` destroys the `JSC::VM`; there is nothing to unlock).
-        // Raw FFI rather than the RAII guard, whose `&VM` would dangle.
-        JSC__VM__getAPILock(global.vm());
-        self.spin();
+        // Last: the parent joins this thread from the task that this posts.
+        self.will_wait_for_nothing_more();
+        (self.mailbox).global_scope_destroyed(exit_code, self.stopped_by_parent());
     }
 
-    /// Phase 1: build the worker's arena + VirtualMachine and publish `vm`.
-    ///
-    /// Returns the published VM pointer; `Ok(null)` means the early-terminate
-    /// checkpoint already ran `shutdown()`.
-    fn start_vm(&self, init: WorkerVmInit) -> Result<*mut VirtualMachine, crate::CrateError> {
-        debug_assert!(self.status.get() == Status::Start);
-        debug_assert!(self.vm_ptr().is_null());
-
-        let hooks = runtime_hooks().expect("RuntimeHooks not installed");
-        let WorkerVmInit {
-            transform_options,
-            env_loader,
-            proxy_env_slots,
-        } = init;
-
-        // worker-thread only field; no other thread reads `arena`.
-        self.arena.set(Some(bun_alloc::Arena::new()));
-
-        // `heap::alloc`'d and stashed on `self` so `shutdown()` step 5 reclaims
-        // it on every path — including the early-terminate checkpoint below,
-        // which calls `shutdown()` before the VM exists.
-        let loader_ptr: *mut bun_dotenv::Loader = bun_core::heap::into_raw(Box::new(env_loader));
-        self.worker_env_loader.set(loader_ptr);
-
-        // Checkpoint before the expensive part: initWorker builds a full JSC
-        // VM. If a parent's request_termination() fired while we were cloning the env
-        // above, bail now rather than spending ~50–100ms (release) creating a
-        // VM that will immediately tear down.
+    /// Returns the exit code.
+    fn run(self: &Arc<Self>, init: WorkerVmInit) -> i32 {
         if self.has_requested_terminate() {
             self.shutdown();
-            return Ok(core::ptr::null_mut());
+            return 0;
         }
-
-        let vm = VirtualMachine::init_worker(
-            self,
-            virtual_machine::Options {
-                args: transform_options,
-                env_loader: NonNull::new(loader_ptr),
-                store_fd: self.store_fd,
-                graph: crate::virtual_machine::standalone_module_graph(),
-                ..Default::default()
-            },
-        )?;
-        // Scoped `&mut VirtualMachine` for the worker-specific fields; ends
-        // before anything else on this thread re-derives access to the VM.
-        {
-            // SAFETY: init_worker returns a valid heap-allocated VM ptr;
-            // not yet published, so this `&mut` is exclusive.
-            let vm_ref = unsafe { &mut *vm };
-            // arena initialised above; worker-thread only field. `with_mut`
-            // scopes a `&mut Option<Arena>` to the closure; we extract the raw
-            // address (escaping as `*mut`, no borrow) for the VM backref.
-            vm_ref.arena = self
-                .arena
-                .with_mut(|a| NonNull::new(std::ptr::from_mut(a.as_mut().unwrap())));
-
-            *vm_ref.proxy_env_storage.lock() = proxy_env_slots;
-
-            vm_ref.is_main_thread = false;
-            VirtualMachine::set_is_main_thread_vm(false);
-            vm_ref.on_unhandled_rejection = on_unhandled_rejection;
+        if let Err(err) = bun_uws::Loop::try_get() {
+            self.mailbox.report(ErrorReport::InitFailed(err.into()));
+            self.shutdown();
+            // Node reports 0 for a worker that never had an environment.
+            return i32::from(self.options.kind != WorkerKind::Node);
         }
+        if self.runs_apart_from_compiled_program {
+            crate::compiled_program::use_no_image_on_this_thread(&self.unresolved_specifier);
+        }
+        let options = virtual_machine::Options {
+            args: init.transform_options,
+            cli_args: Some(init.cli_args),
+            graph: crate::virtual_machine::standalone_module_graph(),
+            ..Default::default()
+        };
+        let dot_slash = OnceCell::new();
+        let exit_code = VirtualMachine::run_worker(self, init.env_loader, options, |vm| {
+            self.start_vm(vm, init.proxy_env_slots, init.process_env);
+            self.spin(vm, &dot_slash);
+            self.shutdown();
+        });
+        log!(
+            "[{}] shutdown: VirtualMachine destroyed",
+            self.execution_context_id
+        );
+        match exit_code {
+            Ok(exit_code) => exit_code.into(),
+            Err(err) => bun_core::output::panic(format_args!(
+                "An unhandled error occurred while starting a worker: {}\n",
+                err.name()
+            )),
+        }
+    }
 
-        // Publish now (rather than at the end of startVM) so that:
-        //   - a concurrent request_termination() (parent, or an exiting ancestor) can
-        //     wake us once JS starts running, and
-        //   - early returns below reach spin()/shutdown() with this.vm set,
-        //     so teardownJSCVM/vm.deinit() run and the just-built JSC::VM
-        //     heap is not leaked.
-        // We do NOT call shutdown() directly from here: shutdown() with a
-        // non-null vm runs vm.onExit() (JS), which requires holdAPILock.
-        // Instead we return; threadMain enters holdAPILock(spin) and spin()'s
-        // first check observes requested_terminate.
-        self.vm.set(vm);
-        // SAFETY: `vm` is the live VM just built on this thread.
-        *self.vm_handle.lock() = Some(unsafe { (*vm).handle() });
+    /// Phase 1: set the worker's VirtualMachine up and publish its handle.
+    fn start_vm(
+        &self,
+        vm: &VirtualMachine,
+        proxy_env_slots: jsc::rare_data::ProxyEnvSlots,
+        process_env: ProcessEnv,
+    ) {
+        JsScope::of(vm.global(), |cx| match process_env {
+            ProcessEnv::OfParent => {}
+            ProcessEnv::Given(variables) => cx.create_process_env_from(&variables),
+            ProcessEnv::Shared(store) => store.join(&cx.heap),
+        });
+        *vm.proxy_env_storage.lock() = proxy_env_slots;
+        VirtualMachine::set_is_main_thread_vm(false);
+        vm.on_unhandled_rejection.set(on_unhandled_rejection);
 
-        // SAFETY: `vm` is a valid heap-allocated VM ptr (checked above).
-        unsafe {
-            let b = &mut (*vm).transpiler;
+        // From now on a concurrent request_termination() (parent, or an exiting ancestor)
+        // can wake us once JS starts running.
+        *self.vm_handle.lock() = Some(vm.handle());
+
+        vm.transpiler.with_mut(|b| {
             b.resolver.env_loader = NonNull::new(b.env);
             b.options.env.behavior =
                 bun_options_types::schema::api::DotEnvBehavior::LoadAllWithoutInlining;
 
             if let Some(graph) = crate::virtual_machine::standalone_module_graph() {
-                (hooks.apply_standalone_runtime_flags)(b, graph);
+                bun_standalone_graph::StandaloneModuleGraph::apply_standalone_runtime_flags(
+                    b, graph,
+                );
             }
-        }
+        });
 
-        // Second checkpoint: initWorker just spent the bulk of startup time;
+        // Making the VM took the bulk of startup time;
         // if terminate arrived during it, skip configureDefines() (which
         // walks the resolver's global dir_cache) and entry-point loading.
-        // spin() will observe the flag and shutdown() under the API lock.
+        // spin() will observe the flag.
         if self.has_requested_terminate() {
-            return Ok(vm);
+            return;
         }
 
-        // SAFETY: this thread's live VM; per-expression derefs, no long-lived `&mut`.
-        unsafe {
-            if (*vm).transpiler.configure_defines().is_err() {
-                // Fall through to spin() → shutdown() for full teardown under
-                // the API lock (flushLogs runs JS). Set terminate so spin()
-                // bails immediately; vm.log carries the error for flushLogs.
-                (*vm).exit_handler.exit_code = 1;
-                let _ = self.set_requested_terminate();
-                return Ok(vm);
-            }
-
-            (*vm).load_extra_env_and_source_code_printer();
+        if vm.transpiler.with_mut(|t| t.configure_defines()).is_err() {
+            // `spin()` sees this at once; `vm.log` has the error.
+            vm.exit_handler.exit_code.set(1);
+            let _ = self.set_requested_terminate();
+            return;
         }
-        Ok(vm)
+
+        vm.load_extra_env();
     }
 
     /// Phase 2: post 'online', load the entry point, run the event loop.
-    /// Runs inside `holdAPILock`. Always ends by calling `shutdown()`.
-    ///
-    /// Returns `()` so the thread can unwind-free fall out of the
-    /// `extern "C"` trampoline — see `shutdown`.
-    fn spin(&self) {
+    /// `dot_slash` outlives the VM, whose `main` may point into it.
+    fn spin(&self, vm: &VirtualMachine, dot_slash: &OnceCell<Vec<u8>>) {
         log!("[{}] spin start", self.execution_context_id);
 
-        // vm set in start_vm; non-null past this point. Mutation goes through
-        // `vm.as_mut()` which forms a fresh short-lived `&mut` per call (the
-        // `JsCell` escape hatch — provenance from the thread-local `*mut`).
-        let vm_ptr: *mut VirtualMachine = self.vm_ptr();
-        // This IS the worker thread's per-thread VM (set by
-        // `VirtualMachine::init` → `VMHolder`), so the safe thread-local
-        // accessor returns the same allocation.
-        debug_assert!(core::ptr::eq(vm_ptr, VirtualMachine::get_mut_ptr()));
-        let vm: &VirtualMachine = VirtualMachine::get();
-        debug_assert!(self.status.get() == Status::Start);
-        self.set_status(Status::Starting);
-
-        // Terminated during startVM() (or startVM() short-circuited here on
-        // configureDefines failure) — shut down under the API lock so the
-        // JSC::VM built by initWorker is torn down rather than leaked.
+        // Terminated during `start_vm()`, or it failed to configure the defines.
         if self.has_requested_terminate() {
             self.flush_logs(vm);
-            return self.shutdown();
+            return;
         }
 
         // 'online' before the entry runs, as in node: it precedes anything the entry posts.
-        WebWorker__workerThreadStarted(self.messaging_proxy);
+        self.mailbox.thread_started();
 
-        // `preloads` is owned by `self` (heap `WebWorker` outlives the VM).
-        // `preload: Vec<Box<[u8]>>` — clone the boxes (cheap, ≤handful).
-        vm.as_mut().preload.clone_from(&self.preloads);
+        vm.preload
+            .with_mut(|preload| preload.clone_from(&self.preloads));
 
-        // Resolve the entry point on the worker thread (the parent only stored
-        // the raw specifier). The returned slice is BORROWED — every exit from
-        // spin() goes through shutdown() which is noreturn, so a `defer free`
-        // here would never run anyway.
-        let mut resolve_error = BunString::EMPTY;
-        let vm_log = vm.log_mut().unwrap();
-        // SAFETY: `vm_ptr` is the live worker-thread VM.
-        let path = match unsafe {
-            resolve_entry_point_specifier(
-                vm_ptr,
-                &self.unresolved_specifier,
-                &mut resolve_error,
-                vm_log,
-            )
-        } {
-            Some(p) => p,
-            None => {
-                vm.as_mut().exit_handler.exit_code = 1;
-                if vm_log.errors == 0 && !resolve_error.is_empty() {
-                    let err = resolve_error.to_utf8();
-                    // `Log::add_error` takes `impl IntoText`; pass an owned
-                    // `Vec<u8>` so the `Msg` owns its bytes (no lifetime tie
-                    // to `err`, which is dropped immediately after).
-                    vm_log.add_error(None, bun_ast::Loc::EMPTY, err.slice().to_vec());
+        // The parent only stored the raw specifier.
+        let path = match resolve_entry_point_specifier(vm, &self.unresolved_specifier, dot_slash) {
+            Ok(p) => p,
+            Err(unresolved) => {
+                vm.exit_handler.exit_code.set(1);
+                if !vm.log.has_errors()
+                    && let Unresolved::Because(text) = unresolved
+                {
+                    vm.log.add_error(None, bun_ast::Loc::EMPTY, text);
                 }
                 self.flush_logs(vm);
-                return self.shutdown();
+                return;
             }
         };
+
+        if crate::compiled_program::refuses_start_of_worker_at(path) {
+            vm.exit_handler.exit_code.set(1);
+            let message = [
+                &b"Cannot start a Worker at '"[..],
+                path,
+                b"': this executable loads code from disk, so a Worker starts only at the files that the build saw a Worker start at. Pass the file to bun compile as another entry point.",
+            ]
+            .concat();
+            vm.log.add_error(None, bun_ast::Loc::EMPTY, message);
+            self.flush_logs(vm);
+            return;
+        }
 
         // Terminated while resolving — exit code 0, no error.
         if self.has_requested_terminate() {
             self.flush_logs(vm);
-            return self.shutdown();
+            return;
         }
 
         // Node runs its worker bootstrap (parentPort, stdio, process overrides)
         // ahead of user code; ours is node:worker_threads' module body.
-        if self.is_node_worker {
+        if self.options.kind == WorkerKind::Node {
             let global = vm.global();
-            if let Err(err) = jsc::host_fn::from_js_host_call_generic(global, || {
-                Bun__Worker__loadNodeWorkerThreadsModule(global)
-            }) {
+            if let Err(err) = JsScope::of(global, |cx| cx.load_node_worker_threads()) {
                 let exception = global.take_exception(err);
-                let _ = vm.as_mut().uncaught_exception(global, exception, false);
+                let _ = vm.uncaught_exception(global, exception, false);
                 if !self.exit_called.load(Ordering::Relaxed) {
-                    vm.as_mut().exit_handler.exit_code = 1;
+                    vm.exit_handler.exit_code.set(1);
                 }
                 self.flush_logs(vm);
-                WebWorker__entrySettled(global);
-                return self.shutdown();
+                entry_settled(vm);
+                return;
             }
         }
 
         // `path` borrows the resolver's process-lifetime string store, the
-        // standalone module graph, or `self.unresolved_specifier` — all of
+        // standalone module graph, `self.unresolved_specifier` or `dot_slash` — all of
         // which outlive the worker VM. `vm.main` stores it as a raw BACKREF
         // (see `VirtualMachine::set_main`); no lifetime extension needed.
-        let promise = match vm.as_mut().load_entry_point_for_web_worker(path) {
+        let promise = match vm.load_entry_point_for_web_worker(path) {
             Ok(p) => p,
             Err(_) => {
                 // process.exit() may have run during load; don't clobber its code.
                 if !self.exit_called.load(Ordering::Relaxed) {
-                    vm.as_mut().exit_handler.exit_code = 1;
+                    vm.exit_handler.exit_code.set(1);
                 }
                 self.flush_logs(vm);
-                WebWorker__entrySettled(vm.global());
-                return self.shutdown();
+                entry_settled(vm);
+                return;
             }
         };
 
         // Fire (and clear) the entryEvaluated hook on EVERY post-evaluation path
         // so buffered postMessageToThread deliveries drain and the sender's
-        // Atomics.waitAsync settles. WebWorker__entrySettled re-calls it as a no-op.
-        WebWorker__entrySettled(vm.global());
+        // Atomics.waitAsync settles.
+        entry_settled(vm);
+        crate::compiled_program::did_start_thread();
+        // The hook runs JS, which can request termination. If it did, stop before the start sequence's GC.
+        if self.has_requested_terminate() {
+            self.flush_logs(vm);
+            return;
+        }
 
         // The entry's evaluation outcome is checked once now and then after every
         // loop turn: a rejection (immediate, or a top-level await rejecting
@@ -885,66 +893,50 @@ impl WebWorker {
         // marks this promise handled, so nothing else would report it.
         let mut entry_rejection_seen = false;
         let mut observe_entry = |vm: &VirtualMachine| -> EntryOutcome {
-            // SAFETY: `promise` is a live JSC heap cell, rooted below for the loop's duration.
-            unsafe {
-                if entry_rejection_seen || (*promise).status() != jsc::js_promise::Status::Rejected
-                {
-                    return EntryOutcome::Continue;
-                }
-                entry_rejection_seen = true;
-                // Same rule as the main thread (run_command): a CJS worker
-                // entry's top-level throw is an uncaughtException; only an
-                // ESM entry rejection reports origin "unhandledRejection".
-                let is_rejection = !vm.as_mut().entry_point_result.evaluated_as_cjs;
-                let handled = vm.as_mut().uncaught_exception(
-                    vm.global(),
-                    (*promise).result(vm.jsc_vm()),
-                    is_rejection,
-                );
-                if handled {
-                    EntryOutcome::Continue
-                } else {
-                    EntryOutcome::Stop
-                }
+            if entry_rejection_seen || promise.status() != jsc::js_promise::Status::Rejected {
+                return EntryOutcome::Continue;
+            }
+            entry_rejection_seen = true;
+            // As in run_command: only an ESM entry reports the origin "unhandledRejection".
+            let is_rejection = !vm.entry_point_is_commonjs();
+            let handled =
+                vm.uncaught_exception(vm.global(), promise.result(vm.jsc_vm()), is_rejection);
+            if handled && !self.has_requested_terminate() {
+                EntryOutcome::Continue
+            } else {
+                EntryOutcome::Stop
             }
         };
         if let EntryOutcome::Stop = observe_entry(vm) {
-            // exit_code is already 1 from uncaught_exception; re-setting it here
-            // would clobber a process.on('exit') change to process.exitCode.
-            return self.shutdown();
+            // exit_code is already set (1, or the handler's process.exit() code). Setting it again
+            // here would clobber a process.on('exit') change to process.exitCode.
+            return;
         }
         // A still-pending entry promise is an unsettled top-level await: as in
         // Node the worker counts as started once its module graph is executing,
         // and the await continues in the normal event loop below — messages,
         // timers and I/O keep flowing meanwhile. Rooted for the loop's duration.
-        let entry_promise = crate::Strong::create(
-            JSValue::from_cell(promise.cast::<crate::JSCell>()),
-            vm.global(),
-        );
+        let entry_promise = crate::Strong::create(promise.to_js(), vm.global());
 
         self.flush_logs(vm);
         log!("[{}] event loop start", self.execution_context_id);
-        // Pending -> Running: messages and tasks queued while the entry loaded are delivered.
-        WebWorker__workerGlobalScopeStarted(self.messaging_proxy, vm.global());
-        self.set_status(Status::Running);
+        // Messages and requests queued while the entry loaded are delivered. The loop below sees a stop.
+        let _ = self.mailbox.global_scope_started(vm);
 
         // don't run the GC if we don't actually need to
         if vm.standalone_module_graph.is_none()
-            && (vm.is_event_loop_alive() || vm.event_loop_mut().tick_concurrent_with_count() > 0)
+            && (vm.is_event_loop_alive() || vm.event_loop().tick_concurrent_with_count() > 0)
         {
             vm.global().vm().release_weak_refs();
-            // `Arena = bumpalo::Bump` has no collect; global mimalloc
-            // handles reclamation.
             let _ = vm.global().vm().run_gc(false);
         }
 
-        // Always do a first tick so we call CppTask without delay after
-        // workerGlobalScopeStarted.
-        vm.as_mut().tick();
+        // Always do a first tick so that what `global_scope_started` queued runs without delay.
+        vm.tick();
         let mut stopped_by_entry = matches!(observe_entry(vm), EntryOutcome::Stop);
 
         while !stopped_by_entry && vm.is_event_loop_alive() {
-            vm.as_mut().tick();
+            vm.tick();
             if self.has_requested_terminate() {
                 break;
             }
@@ -952,7 +944,7 @@ impl WebWorker {
                 stopped_by_entry = true;
                 break;
             }
-            vm.as_mut().auto_tick_active();
+            vm.auto_tick_active();
             if self.has_requested_terminate() {
                 break;
             }
@@ -976,113 +968,28 @@ impl WebWorker {
         if !self.has_requested_terminate() && !stopped_by_entry {
             // Only emit 'beforeExit' on a natural drain, not on terminate().
             // TODO: is this able to allow the event loop to continue?
-            vm.as_mut().on_before_exit();
+            vm.on_before_exit();
             // Drained with the entry still pending: an unsettled top-level await,
             // Node's exit 13 (unless the user chose a nonzero exit code).
-            // SAFETY: rooted by `entry_promise`.
-            if unsafe { (*promise).status() } == jsc::js_promise::Status::Pending
-                && vm.exit_handler.exit_code == 0
+            if promise.status() == jsc::js_promise::Status::Pending
+                && vm.exit_handler.exit_code.get() == 0
             {
-                vm.as_mut().exit_handler.exit_code = 13;
+                vm.exit_handler.exit_code.set(13);
             }
         }
         drop(entry_promise);
 
         self.flush_logs(vm);
-        self.shutdown();
     }
 
-    /// Phase 3: unpublish the VM's handle (a racing `requestTermination` now
-    /// finds none), run the user 'exit' handlers, then the shared
-    /// [`VirtualMachine::teardown`] (stop → forbid script → ~VM → loops →
-    /// destroy), free the thread's remaining state, and last of all report
-    /// `workerGlobalScopeDestroyed` — the parent joins this thread from that
-    /// task, so nothing after it may touch the parent.
+    /// Phase 3: unpublish the VM's handle (a racing `request_termination` now finds
+    /// none). [`VirtualMachine::run_worker`] does the rest.
     fn shutdown(&self) {
         jsc::mark_binding();
-        self.set_status(Status::Terminated);
+        self.is_shutting_down.store(true, Ordering::Release);
         bun_analytics::features::workers_terminated.fetch_add(1, Ordering::Relaxed);
         log!("[{}] shutdown", self.execution_context_id);
-
-        // worker-thread only field; no other thread reads `arena`.
-        let mut arena = self.arena.replace(None);
-        let env_loader = self.worker_env_loader.replace(core::ptr::null_mut());
-
-        // ---- 1. Unpublish vm ------------------------------------------------
         drop(self.vm_handle.lock().take());
-        let vm_ptr = self.vm.replace(core::ptr::null_mut());
-
-        // ---- 2. User exit handlers -----------------------------------------
-        let mut exit_code: i32 = 0;
-        if !vm_ptr.is_null() {
-            // SAFETY: vm_ptr valid; no other thread holds a pointer to it (they
-            // only ever held its handle) — `&mut` is exclusive.
-            let vm = unsafe { &mut *vm_ptr };
-            vm.is_shutting_down = true;
-            vm.on_exit();
-            exit_code = i32::from(vm.exit_handler.exit_code);
-            log!(
-                "[{}] shutdown: exit handlers done",
-                self.execution_context_id
-            );
-
-            // ---- 3–5. Stop, forbid script, wait, ~VM, loops, destroy ----------
-            // SAFETY: this thread's VM; sole owner.
-            unsafe { VirtualMachine::teardown(vm_ptr, crate::virtual_machine::Teardown::Worker) };
-
-            // `destroy()` deinits the fields; reclaim the storage `init` put on
-            // the global heap (worker `init_worker` always passes `log: None`,
-            // so the log box is VM-owned here).
-            // SAFETY: sole owner; nothing past this point dereferences the VM.
-            unsafe {
-                let console = core::mem::replace(&mut (*vm_ptr).console, core::ptr::null_mut());
-                if !console.is_null() {
-                    bun_core::heap::destroy(console);
-                }
-                if let Some(log) = (*vm_ptr).log.take() {
-                    bun_core::heap::destroy(log.as_ptr());
-                }
-                virtual_machine::VMHolder::set_vm(None);
-                // The VM was `alloc_zeroed(Layout::<VirtualMachine>())` in
-                // `init`, NOT `Box::new` — dealloc the raw storage directly so
-                // field `Drop`s do not re-run on already-`deinit`'d state.
-                std::alloc::dealloc(
-                    vm_ptr.cast::<u8>(),
-                    core::alloc::Layout::new::<VirtualMachine>(),
-                );
-            }
-        }
-        log!(
-            "[{}] shutdown: VirtualMachine destroyed",
-            self.execution_context_id
-        );
-        // Reclaim the cloned env (`heap::alloc`'d in `start_vm()`; see field doc).
-        if !env_loader.is_null() {
-            // SAFETY: `heap::alloc`'d in `start_vm`; sole owner; the VM is
-            // gone so its raw `transpiler.env` borrow is dead.
-            drop(unsafe { bun_core::heap::take(env_loader) });
-        }
-        // This thread's C++ thread_local destructors are not guaranteed to run
-        // before the process exits, so free the HPACK scratch buffer that any
-        // http2 session on this thread allocated.
-        Bun__freeSharedHeaderBufferForThreadExit();
-        drop(arena.take());
-        log!(
-            "[{}] shutdown: thread state freed",
-            self.execution_context_id
-        );
-
-        // ---- 6. Report to the parent ------------------------------------------
-        // The parent joins this thread from that task, so it must be the last
-        // thing here; the thread then returns normally (never `pthread_exit`:
-        // its forced unwind would cross `extern "C"` frames and abort).
-        // A worker stopped by its parent that never called process.exit() did
-        // not choose `exit_code`; the proxy decides what that reads as per kind.
-        WebWorker__workerGlobalScopeDestroyed(
-            self.messaging_proxy,
-            exit_code,
-            self.stopped_by_parent(),
-        );
     }
 
     /// worker.terminate() from the parent, and the worker did not also exit on
@@ -1094,21 +1001,14 @@ impl WebWorker {
     }
 
     /// process.exit() inside the worker. Worker-thread only.
-    ///
-    /// Takes `&self` (not `&mut self`) because `request_termination` /
-    /// other threads may concurrently hold `&WebWorker` on another
-    /// thread; producing `&mut` here would be aliased-&mut UB.
     pub fn exit(&self) {
         self.exit_called.store(true, Ordering::Relaxed);
         let _ = self.set_requested_terminate();
-        // Stop subsequent JS at the next safepoint. `this.vm` is null during
-        // `vm.onExit()` (shutdown nulls it first), so a re-entrant
-        // process.exit() from an exit handler does not re-arm the trap.
-        let vm_ptr = self.vm_ptr();
-        if !vm_ptr.is_null() {
+        // Stop subsequent JS at the next safepoint. `shutdown()` has taken the handle before
+        // `vm.on_exit()`, so process.exit() from an exit handler does not re-arm the trap.
+        if let Some(handle) = &*self.vm_handle.lock() {
             // From an immediate this runs before the turn's poll; the wake is what ends it.
-            // SAFETY: this thread's live VM.
-            unsafe { (*vm_ptr).handle_ref().request_termination() };
+            handle.request_termination();
         }
     }
 
@@ -1116,13 +1016,12 @@ impl WebWorker {
     // Helpers (worker thread)
     // =========================================================================
 
-    fn set_status(&self, status: Status) {
-        log!(
-            "[{}] status: {}",
-            self.execution_context_id,
-            <&'static str>::from(status)
-        );
-        self.status.set(status);
+    /// Leaves no exception pending. Both callers see a stop by themselves.
+    fn dispatch_error(&self, global: &JSGlobalObject, message: BunString, error: JSValue) {
+        let _ = JsScope::of(global, |cx| {
+            let error = JsLocal::new(&cx.heap, error);
+            (self.mailbox).report_uncaught(cx, self.options.kind, message, error)
+        });
     }
 
     /// Report the VM log (entry resolution / load errors) to the parent as the
@@ -1131,14 +1030,13 @@ impl WebWorker {
     /// object would run into the pending termination.
     fn flush_logs(&self, vm: &VirtualMachine) {
         jsc::mark_binding();
-        let vm_log = vm.log_ref().unwrap();
-        if vm_log.msgs.is_empty() || !vm.script_allowed() {
+        if vm.log.msgs.is_empty() || !vm.script_allowed() {
             return;
         }
         let global = vm.global();
         let result: jsc::JsResult<(JSValue, BunString)> = (|| {
-            let err = vm_log.to_js(global, format_args!("Error in worker"))?;
-            let str = err.to_bun_string(global)?;
+            let err = vm.log.to_js(global, format_args!("Error in worker"))?;
+            let str = err.to_bun_string(global)?.thread_isolated_copy();
             Ok((err, str))
         })();
         let (err, str) = match result {
@@ -1151,22 +1049,23 @@ impl WebWorker {
                 return;
             }
         };
-        let dispatch = jsc::host_fn::from_js_host_call_generic(global, || {
-            WebWorker__dispatchError(global, self.messaging_proxy, str, err)
-        });
-        if let Err(e) = dispatch {
-            let _ = crate::task::report_error_or_terminate(global, e);
-        }
+        self.dispatch_error(global, str, err);
     }
 }
 
+/// `spin()` sees a stop by itself.
+fn entry_settled(vm: &VirtualMachine) {
+    let _ = JsScope::of(vm.global(), GlobalScope::entry_settled);
+}
+
 fn on_unhandled_rejection(
-    vm: &mut VirtualMachine,
-    global_object: &JSGlobalObject,
+    vm: &VirtualMachine,
+    _: &JSGlobalObject,
     error_instance_or_exception: JSValue,
 ) {
     // Prevent recursion
-    vm.on_unhandled_rejection = VirtualMachine::on_quiet_unhandled_rejection_handler_capture_value;
+    vm.on_unhandled_rejection
+        .set(VirtualMachine::on_quiet_unhandled_rejection_handler);
 
     // The stop was already requested (terminate(), or the worker's own exit):
     // whatever rejects or throws from here on is a consequence of stopping —
@@ -1176,6 +1075,9 @@ fn on_unhandled_rejection(
         return;
     }
 
+    // The realm that raised the error may be a node:vm context.
+    let global_object = vm.global();
+
     let mut error_instance = error_instance_or_exception
         .to_error()
         .unwrap_or(error_instance_or_exception);
@@ -1183,18 +1085,15 @@ fn on_unhandled_rejection(
     // A parse failure rejects with a BuildMessage, which doesn't survive structured
     // clone. Node reports a SyntaxError; build a real one from the formatted parse
     // error so the subtype reaches the parent intact.
-    if let Some(bm) = error_instance.as_::<crate::BuildMessage>() {
-        // SAFETY: as_ returned a live BuildMessage cell, read-only on the
-        // worker (JS) thread that owns it.
-        let text: &[u8] = unsafe { &(*bm).msg.data.text };
-        error_instance = EncodedSlice::utf8(text).to_syntax_error_instance(global_object);
+    if let Some(syntax_error) = error_instance
+        .as_class_ref::<crate::BuildMessage>()
+        .map(|bm| EncodedSlice::utf8(&bm.msg.data.text).to_syntax_error_instance(global_object))
+    {
+        error_instance = syntax_error;
     }
 
     let mut array: Vec<u8> = Vec::new();
 
-    // `worker_ref()` is the safe BACKREF accessor — `vm.worker` points at the
-    // heap `WebWorker` owned by C++ that outlives `vm`. `&WebWorker` (not
-    // `&mut`) — see worker-thread `&self` note.
     let worker = vm.worker_ref().expect("Assertion failure: no worker");
 
     let format_result = jsc::console_object::format2(
@@ -1211,88 +1110,110 @@ fn on_unhandled_rejection(
         },
     );
     if let Err(err) = format_result {
-        error_instance = global_object.take_exception(err);
+        error_instance = global_object.take_error(err);
     }
     // Formatting ran script; if this worker was terminated meanwhile there is no error to dispatch.
     if error_instance.is_termination_exception() {
         return;
     }
     jsc::mark_binding();
-    // We RETURN through
-    // the live C++ frames after dispatching (see the note below), so the
-    // simulated throw of the C++ `DECLARE_THROW_SCOPE` inside
-    // `SerializedScriptValue::create` (reached via `dispatchErrorWithValue`) must
-    // be checked before unwinding, or the next `TopExceptionScope` ctor on the
-    // stack — `performMicrotaskCheckpoint` / NodeTimerObject `call()` — trips
-    // `verifyExceptionCheckNeedIsSatisfied`. Wrap in `from_js_host_call_generic`
-    // (declares + checks a TopExceptionScope around the FFI call, same as
-    // `flush_logs` above) and discard any actual exception: we are already the
-    // last-resort error handler and about to arm termination.
-    let error_message = BunString::clone_utf8(&array);
-    if jsc::host_fn::from_js_host_call_generic(global_object, || {
-        WebWorker__dispatchError(
-            global_object,
-            worker.messaging_proxy,
-            error_message,
-            error_instance,
-        );
-    })
-    .is_err()
-    {
-        let _ = global_object.try_take_exception();
-    }
+    worker.dispatch_error(global_object, BunString::clone_utf8(&array), error_instance);
     // node runs the worker's process 'exit' handlers on an uncaught exception (code 1;
     // they may change process.exitCode). Run them before arming termination — a pending
     // termination exception makes dispatchExitInternal skip 'exit' (as terminate() should),
     // and its processIsExiting guard stops shutdown() from running them twice.
     virtual_machine::ExitHandler::dispatch_on_exit(vm);
     let _ = worker.set_requested_terminate();
-    // Do NOT call `worker.shutdown()` here —
-    // `shutdown()` RETURNS, so calling it here would destroy
-    // the `JSC::VM`, free the Bun `VirtualMachine` + arena, and report
-    // `workerGlobalScopeDestroyed`, then return through
-    // `VirtualMachine::uncaught_exception` (which writes
-    // `is_handling_uncaught_exception = false` on the freed VM), through live
-    // JSC C++ frames operating on a destroyed `JSC::VM`, and back into
-    // `spin()` which dereferences the freed `*vm` and calls `shutdown()` a
-    // second time (a second `workerGlobalScopeDestroyed` → double deref of
-    // the proxy's thread-held reference).
-    //
-    // Instead, request the stop as `exit()` does and unwind to `spin()`'s `shutdown()`.
+    // Request the stop as `exit()` does, and unwind to `run()`.
     vm.handle_ref().request_termination();
 }
 
-/// Resolve a worker entry-point specifier to a path the module loader can
-/// consume. The returned slice is BORROWED — it aliases `str`, the
-/// standalone module graph, or the resolver's arena; the caller must NOT
-/// free it.
-///
-/// # Safety
-/// `parent` must point at this thread's live `VirtualMachine`. Passed as a raw
-/// pointer (not `&mut`) because callers hold other borrows into the VM (its
-/// log) across the call; per-use `(*parent)` derefs keep any autoref scoped to
-/// the single expression.
-unsafe fn resolve_entry_point_specifier<'s>(
-    parent: *mut VirtualMachine,
+/// What a program compiled ahead of time asks where a Worker is created, ahead of the Worker's own resolve, which reports what is wrong
+/// with the name. What the resolver says to this question is nobody's: it goes into a log that ends with the question.
+fn resolve_entry_point_specifier_quietly<'s>(
+    parent: &VirtualMachine,
     str: &'s [u8],
-    error_message: &mut BunString,
-    log: &mut bun_ast::Log,
+    dot_slash: &'s OnceCell<Vec<u8>>,
 ) -> Option<&'s [u8]> {
+    let _unread_log = parent.log.set_for_scope(bun_ast::Log::default());
+    resolve_entry_point_specifier(parent, str, dot_slash).ok()
+}
+
+/// Why [`resolve_entry_point_specifier`] has no path.
+enum Unresolved {
+    Because(&'static str),
+    /// The transpiler's log has the resolver's error.
+    Logged,
+}
+
+/// The module of this executable that a Worker or `fork()` starts with `specifier`.
+pub fn find_module_in_executable(vm: &VirtualMachine, specifier: &[u8]) -> Option<&'static [u8]> {
+    // A program compiled ahead of time whose build ran below the embedded root: a relative specifier names what lay in
+    // that folder, as under `bun run`, before it names what the root holds.
+    let resolver = &vm.transpiler.get().resolver;
+    if let Some(module) = resolver.resolve_embedded_entry_point_from_working_directory(specifier)
+        && let Some(entry) = crate::compiled_program::find_entry_point_by_module_path(module)
+    {
+        return Some(crate::compiled_program::module_key(entry));
+    }
     // In a `bun build --compile` executable, a relative specifier names an embedded entry point (relative to the
     // embedded root) before it names a file on disk, and an absolute one may be an embedded path in either syntax
     // (`new URL("./w.ts", import.meta.url)`).
-    // SAFETY: per fn contract; `standalone_module_graph` is a read-only field.
-    if let Some(graph) = unsafe { (*parent).standalone_module_graph }
-        && let Some(name) = graph.resolve(graph.base_public_path_with_default_suffix(), str)
+    if let Some(graph) = vm.standalone_module_graph
+        && let Some(name) = graph.resolve(graph.base_public_path_with_default_suffix(), specifier)
     {
         return Some(name);
     }
+    // The file of the first entry point has the name of the executable, and its module the name of its source.
+    let module = resolver.resolve_embedded_entry_point(specifier)?;
+    let entry = crate::compiled_program::find_entry_point_by_module_path(module)?;
+    Some(crate::compiled_program::module_key(entry))
+}
 
+/// Resolve a worker entry-point specifier to a path the module loader can
+/// consume. The returned slice is BORROWED — it aliases `str`, `dot_slash`, the
+/// standalone module graph, or the resolver's arena; the caller must NOT
+/// free it.
+fn resolve_entry_point_specifier<'s>(
+    parent: &VirtualMachine,
+    str: &'s [u8],
+    dot_slash: &'s OnceCell<Vec<u8>>,
+) -> Result<&'s [u8], Unresolved> {
     // A `data:` URL is the module itself (the loader decodes it); it never names
     // a path, so it must not go through path resolution (long ones would fail
     // with ENAMETOOLONG there).
     if str.starts_with(b"data:") {
-        return Some(str);
+        // A URL that the program writes out is an entry point of a program compiled ahead of time.
+        let entry = crate::compiled_program::find_entry_point_by_source_path(str);
+        return Ok(match entry.filter(|entry| entry.source_path == str) {
+            Some(entry) => crate::compiled_program::module_key(entry),
+            None => str,
+        });
+    }
+
+    if let Some(module) = find_module_in_executable(parent, str) {
+        return Ok(module);
+    }
+    let resolver = &parent.transpiler.get().resolver;
+
+    // The disk does not answer to `a\b` for what the executable holds as `a/b`. A compiled program does as `bun run`.
+    if let Some(graph) = parent.standalone_module_graph
+        && let std::borrow::Cow::Owned(converted) = bun_paths::from_portable(str)
+    {
+        let file = graph.resolve(graph.base_public_path_with_default_suffix(), &converted);
+        if graph.compiled_program().is_none()
+            && let Some(file) = file
+        {
+            return Ok(file);
+        }
+        if file.is_some()
+            || resolver.resolve_embedded_entry_point(&converted).is_some()
+            || (resolver.resolve_embedded_entry_point_from_working_directory(&converted)).is_some()
+        {
+            return Err(Unresolved::Because(
+                "A backslash does not separate names on this platform",
+            ));
+        }
     }
 
     // Spec `bun.webcore.ObjectURLRegistry.isBlobURL(str)` — prefix `"blob:"`
@@ -1303,50 +1224,58 @@ unsafe fn resolve_entry_point_specifier<'s>(
     if str.len() >= BLOB_SPECIFIER_LEN && str.starts_with(b"blob:") {
         let hooks = runtime_hooks().expect("RuntimeHooks not installed");
         if (hooks.has_blob_url)(&str[b"blob:".len()..]) {
-            return Some(str);
+            // A text that the program writes out is an entry point of a program compiled ahead of time.
+            let entry = crate::compiled_program::program_of_executable().and_then(|program| {
+                let name = (hooks.name_text_of_blob_url)(&str[b"blob:".len()..], parent)?;
+                program.entry_point_by_source_path(&name)
+            });
+            return Ok(match entry {
+                Some(entry) => crate::compiled_program::module_key(entry),
+                None => str,
+            });
         } else {
-            *error_message = BunString::static_("Blob URL is missing");
-            return None;
+            return Err(Unresolved::Because("Blob URL is missing"));
         }
     }
 
-    // SAFETY: per fn contract; `global` is a read-only field, and the resolver
-    // (`transpiler`) is mutated only on `parent`'s owning thread — both call
-    // sites (`create()` on the parent thread, `spin()` on the worker thread)
-    // satisfy that.
-    let global = unsafe { (*parent).global };
-    // SAFETY: same as above — `parent`'s `transpiler` is mutated only on its
-    // owning thread (the caller's thread per fn contract).
-    let resolved_entry_point = match unsafe { (*parent).transpiler.resolve_entry_point(str) } {
-        Ok(r) => r,
-        Err(_) => {
-            // `global` valid for VM lifetime; safe ZST-handle deref (panics on null).
-            let global = JSGlobalObject::opaque_ref(global);
-            let out: jsc::JsResult<BunString> = (|| {
-                let out = log.to_js(global, format_args!("Error resolving Worker entry point"))?;
-                out.to_bun_string(global)
-            })();
-            match out {
-                Ok(out) => {
-                    *error_message = out;
-                    return None;
-                }
-                Err(JsError::OutOfMemory) => bun_core::out_of_memory(),
-                Err(JsError::Thrown | JsError::Terminated) => {
-                    *error_message = BunString::static_("unexpected exception");
-                    return None;
-                }
+    let log = parent.log;
+    let said_before = (log.msgs.len(), log.errors.get());
+    let resolved = (parent.transpiler).with_mut(|it| it.resolve_entry_point(str, dot_slash));
+    let resolved_entry_point = match resolved {
+        Ok(resolved) => resolved,
+        Err(error) => {
+            let below_root = (parent.standalone_module_graph)
+                .filter(|_| crate::compiled_program::program_of_executable().is_some())
+                .and_then(|graph| str.strip_prefix(graph.base_public_path_with_default_suffix()));
+            if let Some(below_root) = below_root {
+                log.msgs.truncate(said_before.0);
+                log.errors.set(said_before.1);
+                log.add_error_fmt(
+                    None,
+                    bun_ast::Loc::EMPTY,
+                    format_args!(
+                        "{}. It isn't in this executable, which only runs code that was compiled into it. If it is a file of your project, pass ./{} to bun compile as another entry point.",
+                        bun_bundler::transpiler::EntryPointFailure {
+                            err: error,
+                            entry_point: str,
+                        },
+                        bstr::BStr::new(below_root),
+                    ),
+                );
             }
+            return Err(Unresolved::Logged);
         }
     };
 
-    // `Path::text` borrows the resolver's process-lifetime `dirname_store` /
-    // `filename_store` (`Path<'static>`), NOT `resolved_entry_point` itself —
-    // copy the slice out and let `resolved_entry_point` drop on the stack.
-    Some(
-        resolved_entry_point
-            .path_const()
-            .expect("resolve_entry_point rejects disabled results")
-            .text,
-    )
+    if let Some(entry) = resolved_entry_point
+        .path_const()
+        .and_then(|path| crate::compiled_program::find_entry_point_by_source_path(path.text))
+    {
+        return Ok(crate::compiled_program::module_key(entry));
+    }
+
+    Ok(resolved_entry_point
+        .path_const()
+        .expect("resolve_entry_point rejects disabled results")
+        .text)
 }

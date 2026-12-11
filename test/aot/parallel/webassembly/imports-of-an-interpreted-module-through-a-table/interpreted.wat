@@ -1,0 +1,15 @@
+;; Source of the bytes that main.js puts together at run time. Any assembler can rebuild them; the bytes may differ.
+(module
+  (type $unary (func (param i32) (result i32)))
+  (type $six (func (param i32 i32 i32 i32 i32 i32) (result i32)))
+  (type $ten (func (param i32 i32 i32 i32 i32 i32 i32 i32 i32 i32) (result i32)))
+  (import "env" "twice" (func $twice (type $unary)))
+  (import "env" "weigh" (func $weigh (type $six)))
+  (import "env" "weighTen" (func $weighTen (type $ten)))
+  (memory 1)
+  (data (i32.const 0) "\09")
+  (export "twice" (func $twice))
+  (export "weigh" (func $weigh))
+  (export "weighTen" (func $weighTen))
+  (func (export "viaImport") (type $unary) (i32.add (call $twice (local.get 0)) (i32.load8_u (i32.const 0))))
+)

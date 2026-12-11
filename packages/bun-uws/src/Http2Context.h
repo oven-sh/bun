@@ -10,7 +10,7 @@
  * adopted into this context's group in place and its ext block repointed at a
  * heap Http2Connection. Each request stream is an Http2Response, which
  * exposes the same method surface as HttpResponse<SSL> / Http3Response so the
- * layers above stay transport-agnostic. HPACK is ls-hpack.
+ * layers above stay transport-agnostic.
  *
  * Lifetime rule: an Http2Response* handed to a route handler stays valid
  * until its onAborted fires. Streams retire (both directions closed or reset)
@@ -28,10 +28,9 @@
 #include "Utilities.h"
 #include "HttpResponse.h"
 #include "SocketKinds.h"
+#include "Hpack.h"
 #include "Http2ResponseData.h"
 #include "Http3Request.h"
-
-#include <lshpack.h>
 
 #include <algorithm>
 #include <charconv>
@@ -39,8 +38,11 @@
 #include <cstdint>
 #include <cstring>
 #include <limits>
-#include <optional>
+#include <memory>
+#include <ranges>
+#include <span>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace uWS {
@@ -74,7 +76,6 @@ enum SettingId : uint16_t {
 static constexpr uint32_t FRAME_HEADER_SIZE = 9;
 static constexpr int32_t DEFAULT_WINDOW_SIZE = 65535;
 static constexpr int64_t MAX_WINDOW_SIZE = 0x7fffffff;
-static constexpr uint32_t DEFAULT_HEADER_TABLE_SIZE = 4096;
 /* What we accept per frame. Kept at the protocol minimum so a full frame
  * always fits the per-connection reassembly buffer cheaply. */
 static constexpr uint32_t LOCAL_MAX_FRAME_SIZE = 16384;
@@ -136,86 +137,6 @@ static inline void writeU32BE(char *p, uint32_t v) {
     p[0] = (char)(v >> 24); p[1] = (char)(v >> 16); p[2] = (char)(v >> 8); p[3] = (char) v;
 }
 
-static inline unsigned char *hpackEncodeInteger(unsigned char *dst, uint8_t prefixPattern, unsigned prefixBits, uint32_t value) {
-    uint32_t maxPrefix = (1u << prefixBits) - 1;
-    if (value < maxPrefix) {
-        *dst++ = (unsigned char)(prefixPattern | value);
-        return dst;
-    }
-    *dst++ = (unsigned char)(prefixPattern | maxPrefix);
-    value -= maxPrefix;
-    while (value >= 128) {
-        *dst++ = (unsigned char)((value & 0x7f) | 0x80);
-        value >>= 7;
-    }
-    *dst++ = (unsigned char) value;
-    return dst;
-}
-
-/* RFC 9113 §8.2.1 field validity, beyond what HPACK decoding guarantees: a
- * name is an RFC 9110 token with no uppercase letter, optionally behind the
- * single ':' of a pseudo-header. The token set is the one the HTTP/1 parser
- * (isFieldNameByte) and the HTTP/3 header-set interface accept. */
-static inline bool validFieldName(const char *p, unsigned n) {
-    unsigned i = n && p[0] == ':';
-    if (i == n) return false;
-    for (; i < n; i++) {
-        unsigned char c = (unsigned char) p[i];
-        if (!isTokenByte(c) || (c >= 'A' && c <= 'Z')) return false;
-    }
-    return true;
-}
-
-/* The methods Bun.serve can represent: the HTTP/1 parser's strict set, in
- * their RFC 9110 case-sensitive wire form. */
-static inline bool isKnownMethod(std::string_view method) {
-    for (unsigned char c : method) if (!((c >= 'A' && c <= 'Z') || c == '-')) return false;
-    return Bun__HTTPMethod__from(method.data(), method.size()) != -1;
-}
-
-/* The request fields validation cares about. lshpack reports the HPACK
- * static-table index when the peer used one for the name (nearly always);
- * literal names fall back to a compare. */
-enum class Field : uint8_t { Other, Method, Scheme, Path, Authority, Host, ContentLength, Te, Expect, ConnectionSpecific };
-static inline Field classify(int hpackIndex, std::string_view name) {
-    switch (hpackIndex) {
-    case LSHPACK_HDR_AUTHORITY: return Field::Authority;
-    case LSHPACK_HDR_METHOD_GET: case LSHPACK_HDR_METHOD_POST: return Field::Method;
-    case LSHPACK_HDR_PATH: case LSHPACK_HDR_PATH_INDEX_HTML: return Field::Path;
-    case LSHPACK_HDR_SCHEME_HTTP: case LSHPACK_HDR_SCHEME_HTTPS: return Field::Scheme;
-    case LSHPACK_HDR_HOST: return Field::Host;
-    case LSHPACK_HDR_CONTENT_LENGTH: return Field::ContentLength;
-    case LSHPACK_HDR_EXPECT: return Field::Expect;
-    case LSHPACK_HDR_TRANSFER_ENCODING: return Field::ConnectionSpecific;
-    case LSHPACK_HDR_UNKNOWN: break;
-    default: return Field::Other;
-    }
-    switch (name.size()) {
-    case 2: if (name == "te") return Field::Te; break;
-    case 4: if (name == "host") return Field::Host; break;
-    case 5: if (name == ":path") return Field::Path; break;
-    case 6: if (name == "expect") return Field::Expect; break;
-    case 7: if (name == ":method") return Field::Method; if (name == ":scheme") return Field::Scheme; if (name == "upgrade") return Field::ConnectionSpecific; break;
-    case 10: if (name == ":authority") return Field::Authority; if (name == "connection") return Field::ConnectionSpecific; if (name == "keep-alive") return Field::ConnectionSpecific; break;
-    case 14: if (name == "content-length") return Field::ContentLength; break;
-    case 16: if (name == "proxy-connection") return Field::ConnectionSpecific; break;
-    case 17: if (name == "transfer-encoding") return Field::ConnectionSpecific; break;
-    }
-    return Field::Other;
-}
-
-/* RFC 9113 §8.2.1: field-content (RFC 9110 §5.5) with no leading or trailing
- * whitespace. HTAB is the only control byte allowed; DEL and obs-text pass,
- * as they do through the HTTP/1 parser. */
-static inline bool validFieldValue(const char *p, unsigned n) {
-    if (n && (p[0] == ' ' || p[0] == '\t' || p[n - 1] == ' ' || p[n - 1] == '\t')) return false;
-    for (unsigned i = 0; i < n; i++) {
-        unsigned char c = (unsigned char) p[i];
-        if (c < 0x20 && c != '\t') return false;
-    }
-    return true;
-}
-
 }
 
 struct Http2Connection;
@@ -230,7 +151,7 @@ struct Http2Response {
     uint32_t unackedReceive = 0;
     uint32_t receiveWindow = http2::LOCAL_INITIAL_WINDOW_SIZE;
     bool wide = false;
-    int64_t declaredContentLength = -1;
+    uint64_t declaredContentLength = NO_CONTENT_LENGTH;
     uint64_t receivedBodyBytes = 0;
 
     /* END_STREAM received / sent. A reset (either direction) closes both. */
@@ -268,16 +189,24 @@ struct Http2Response {
 
     Http2Response *writeHeader(std::string_view key, std::string_view value) {
         writeStatus("200");
-        /* §8.2.2: connection-specific fields must not appear in an HTTP/2 message. */
-        if (isConnectionSpecificResponseField(key, value)) return this;
+        switch (classifyResponseField(key, value)) {
+        case ResponseField::Other: break;
+        case ResponseField::Date: data.state |= Http2ResponseData::HTTP_WROTE_DATE_HEADER; break;
+        /* The body that is sent decides the length, and §8.2.2 forbids the connection-specific fields. */
+        default: return this;
+        }
         data.appendHeader(key.data(), (unsigned) key.size(), value.data(), (unsigned) value.size());
         return this;
     }
 
+    /* As content-length it declares the length of the body. */
     Http2Response *writeHeader(std::string_view key, uint64_t value) {
+        writeStatus("200");
+        if (key.size() == 14 && asciiIEquals(key, "content-length")) data.state |= Http2ResponseData::HTTP_WROTE_CONTENT_LENGTH_HEADER;
         char buf[utils::U64_MAX_DIGITS];
         auto r = std::to_chars(buf, buf + sizeof(buf), value);
-        return writeHeader(key, std::string_view{buf, (size_t)(r.ptr - buf)});
+        data.appendHeader(key.data(), (unsigned) key.size(), buf, (unsigned) (r.ptr - buf));
+        return this;
     }
 
     inline void writeMark();
@@ -291,12 +220,13 @@ struct Http2Response {
         bool ok = internalEnd(body, total, true, closeConnection);
         return {ok, ok || hasResponded()};
     }
-    inline void endWithoutBody(std::optional<size_t> reportedContentLength = std::nullopt, bool closeConnection = false);
+    inline void endWithoutBody();
+    /* See HttpResponse. A refusal ends this stream and leaves the connection's other streams alone. */
+    inline bool acceptRequestBody();
+    inline void refuseRequestBody();
     inline bool sendTerminatingChunk(bool closeConnection = false);
 
     bool hasResponded() { return !(data.state & Http2ResponseData::HTTP_RESPONSE_PENDING); }
-    uint64_t getWriteOffset() { return data.offset; }
-    void overrideWriteOffset(uint64_t o) { data.offset = o; }
     size_t getBufferedAmount() { return data.backpressure.length(); }
 
     inline Http2Response *pause();
@@ -304,18 +234,12 @@ struct Http2Response {
     /* The handler started consuming the body: widen this stream's window. */
     inline void growReceiveWindow();
     inline Http2Response *cork(MoveOnlyFunction<void()> &&fn);
-    void uncork() {}
-    bool isCorked() { return false; }
     /* RST_STREAM: the transport-level equivalent of dropping an
      * HTTP/1 socket mid-response. */
     /* RST_STREAM (unless already closed both ways) and retire. */
     inline void close(http2::ErrorCode code = http2::ERR_CANCEL);
-    void *getNativeHandle() { return this; }
-    void *getSocketData() { return data.socketData; }
-    bool isConnectRequest() { return false; }
     inline void setTimeout(uint8_t seconds);
     inline void resetTimeout();
-    void prepareForSendfile() {}
 
     Http2Response *onWritable(void *userData, Http2ResponseData::OnWritableCallback h) {
         data.writableUserData = userData; data.onWritable = h; return this;
@@ -350,8 +274,7 @@ private:
 struct Http2Connection {
     us_socket_t *s;
     Http2Context *ctx;
-    struct lshpack_enc enc;
-    struct lshpack_dec dec;
+    Hpack hpack;
 
     /* Inbound: partial frame reassembly, and HEADERS+CONTINUATION block. */
     BackPressure in;
@@ -384,9 +307,6 @@ struct Http2Connection {
     int32_t peerInitialWindowSize = http2::DEFAULT_WINDOW_SIZE;
     int64_t connSendWindow = http2::DEFAULT_WINDOW_SIZE;
     uint32_t connUnackedReceive = 0;
-    uint32_t encoderTableSize = http2::DEFAULT_HEADER_TABLE_SIZE;
-    bool pendingTableSizeUpdate = false;
-    uint32_t minTableSizeSinceBlock = 0;
 
     /* Highest client stream id seen (protocol checks) vs. highest one handed
      * to a handler (what GOAWAY reports as possibly acted upon, §6.8). */
@@ -402,13 +322,28 @@ struct Http2Connection {
     bool filteredOpen = false;
     bool filteredAccept = false;
 
-    /* >0 while this connection is dispatching into user code; deletion of
-     * the connection and its streams waits for the outermost frame. */
+    /* Held by a frame that dispatches into user code, or by the sweep list. The last one frees a closed connection. */
+    struct Pin {
+        explicit Pin(Http2Connection *connection) : conn(connection) { conn->busy++; }
+        Pin(Pin &&other) noexcept : conn(std::exchange(other.conn, nullptr)) {}
+        ~Pin() { if (conn && --conn->busy == 0 && conn->closed) delete conn; }
+
+        Http2Connection *get() const { return conn; }
+        Http2Connection *operator->() const { return conn; }
+        bool isOutermost() const { return conn->busy == 1; }
+
+    private:
+        Http2Connection *conn;
+    };
+
+private:
     int busy = 0;
+
+public:
     bool closed = false;
     bool inSweepList = false;
 
-    std::vector<Http2Response *> streams;
+    WTF::Vector<std::unique_ptr<Http2Response>> streams;
     std::vector<Http2Response *> drainedAgain;
     /* Streams we sent RST_STREAM on; frames for them may still be in flight
      * and are ignored (§5.1 closed). Anything else on a closed id is an error. */
@@ -423,27 +358,24 @@ struct Http2Connection {
     bool wasResetByPeer(uint32_t id) const { for (uint32_t r : resetByPeer) if (r == id) return true; return false; }
     std::vector<Http2Response *> writable;
     std::vector<Http2Response *> draining;
-    std::vector<Http2Response *> pendingFree;
+    WTF::Vector<std::unique_ptr<Http2Response>> pendingFree;
     /* Seconds of silence before onTimeout; recomputed when a stream sets a
      * timeout or retires (see Http2Response::timeoutS). */
     unsigned idleTimeoutS = 0;
-    int drainDepth = 0;
+    /* An open stream has a timeout of its own, so idleTimeoutS depends on which streams are open. */
+    bool customTimeouts = false;
+    IdleTimeout idleTimer;
 
-    Http2Connection(us_socket_t *socket, Http2Context *context) : s(socket), ctx(context) {
-        lshpack_enc_init(&enc);
-        lshpack_enc_use_hist(&enc, 1);
-        lshpack_dec_init(&dec);
-    }
-    ~Http2Connection() {
-        for (Http2Response *stream : pendingFree) delete stream;
-        for (Http2Response *stream : streams) delete stream;
-        lshpack_enc_cleanup(&enc);
-        lshpack_dec_cleanup(&dec);
+    Http2Connection(us_socket_t *socket, Http2Context *context) : s(socket), ctx(context) {}
+
+    Http2Response *openStream(uint32_t id) {
+        streams.append(std::make_unique<Http2Response>(this, id, peerInitialWindowSize));
+        return streams.last().get();
     }
 
     Http2Response *findStream(uint32_t id) {
         /* Newest streams are the busy ones. */
-        for (size_t i = streams.size(); i-- > 0;) if (streams[i]->id == id) return streams[i];
+        for (auto &stream : streams | std::views::reverse) if (stream->id == id) return stream.get();
         return nullptr;
     }
 
@@ -591,7 +523,14 @@ struct Http2Connection {
     inline void scheduleFlush();
 
     bool drainedAfterGoaway() {
-        return !closed && streams.empty() && (goawaySent || goawayReceived) && out->length() == 0;
+        return !closed && !us_socket_is_shut_down(s) && streams.isEmpty() && (goawaySent || goawayReceived) && out->length() == 0;
+    }
+
+    /* The graceful close, once drainedAfterGoaway() holds. The kernel may still hold the end of a response, and
+     * close(2) would drop it as soon as another frame (a WINDOW_UPDATE, say) arrives. No frame is read or written after it. */
+    /* The connection counts as open until the peer has answered: a program that exits once stop() resolves would reset what the kernel hasn't delivered. */
+    void finish() {
+        us_socket_close_lingering(s);
     }
 
     bool takeResetToken() {
@@ -614,6 +553,8 @@ struct Http2Connection {
     /* ── inbound ──────────────────────────────────────────────────────── */
 
     inline void onData(const char *data, size_t length);
+    /* false: the connection reads no more. */
+    inline bool parse(const char *data, size_t length);
     inline bool handleFrame(uint8_t type, uint8_t flags, uint32_t streamId, const unsigned char *payload, uint32_t length);
     inline bool handleHeaderBlock(uint32_t streamId, uint8_t flags, const unsigned char *block, size_t length);
     /* `flowLength` is the whole frame payload (padding counts against the
@@ -624,7 +565,6 @@ struct Http2Connection {
     /* false: the connection was closed (re-entrancy, or the peer ran out of
      * reset tokens — a stream it forced us to reset counts like one it reset). */
     inline bool streamError(uint32_t streamId, Http2Response *stream, http2::ErrorCode code);
-    inline bool dispatchRequest(Http2Response *stream, const us_quic_header_t *headers, unsigned count);
 };
 
 struct Http2Context {
@@ -649,22 +589,22 @@ struct Http2Context {
     void (*detachFromParent)(void *parent, Http2Context *ctx) = nullptr;
     /* Seconds without traffic in either direction before a connection is
      * dropped (streams in flight are aborted); 0 disables. */
-    unsigned idleTimeoutS = 10;
+    unsigned idleTimeoutS = 0;
+    uint64_t maxRequestBodySize = UINT64_MAX;
+    /* A graceful stop ran. A connection adopted after it (its TLS handshake or
+     * cleartext preface was pending) sends GOAWAY with its first stream. */
+    bool stopping = false;
 
     /* Output buffer lent to whichever connection is inside a socket event;
      * see Http2Connection::out. */
     BackPressure sharedOut;
     Http2Connection *sharedOutHolder = nullptr;
 
-    /* Scratch shared by every connection on this context: decoded request
-     * header bytes + list, and the HPACK encode buffer. dispatchDepth guards
-     * the (node:http-only) case of a dispatch nesting another. */
-    std::vector<char> decodeBuffer;
-    std::vector<us_quic_header_t> decodedHeaders;
-    std::vector<unsigned char> encodeBuffer;
-    int dispatchDepth = 0;
+    /* Scratch shared by every connection on this context. */
+    HpackBuffer decodeBuffer;
+    HpackBuffer encodeBuffer;
 
-    std::vector<Http2Connection *> sweepList;
+    std::vector<Http2Connection::Pin> sweepList;
 
     static Http2Connection *connection(us_socket_t *s) {
         return *(Http2Connection **) us_socket_ext(s);
@@ -675,21 +615,14 @@ struct Http2Context {
         return v > 0xffffff ? 0xffffff : (uint32_t) v;
     }
 
-    static Http2Context *create(Loop *loop, unsigned idleTimeoutS) {
-        Http2Context *ctx = new Http2Context;
-        ctx->loop = loop;
-        ctx->idleTimeoutS = idleTimeoutS;
-        us_socket_group_init(&ctx->group, (us_loop_t *) loop, &vtable, ctx);
-        return ctx;
+    Http2Context(Loop *loop, unsigned idleTimeoutS, uint64_t maxRequestBodySize) : loop(loop), idleTimeoutS(idleTimeoutS), maxRequestBodySize(maxRequestBodySize) {
+        us_socket_group_init(&group, (us_loop_t *) loop, &vtable, this);
     }
 
-    void free() {
-        closeAll();
+    ~Http2Context() {
+        closeAll(0);
         if (parent && detachFromParent) detachFromParent(parent, this);
-        for (Http2Connection *conn : sweepList) { conn->inSweepList = false; if (--conn->busy == 0 && conn->closed) delete conn; }
-        sweepList.clear();
         us_socket_group_deinit(&group);
-        delete this;
     }
 
     /* Hook into an HttpContext<SSL>'s data so its connections can migrate here. */
@@ -743,7 +676,8 @@ struct Http2Context {
         *(Http2Connection **) us_socket_ext(s) = conn;
         s->flags.allow_half_open = 0;
         conn->idleTimeoutS = idleTimeoutS;
-        conn->touch();
+        /* The first stream arms the connection's own timeout. */
+        conn->idleTimer.arm(s, stopping ? timeoutAfterStop(idleTimeoutS) : idleTimeoutS);
         conn->writeSettings();
         if (initialLength > 0) {
             conn->onData(initialData, (size_t) initialLength);
@@ -755,8 +689,7 @@ struct Http2Context {
 
     void onHttp(std::string_view method, std::string_view pattern,
                 MoveOnlyFunction<void(Http2Response *, Http2Request *)> &&handler) {
-        std::vector<std::string_view> methods =
-            method == "*" ? std::vector<std::string_view>{"*"} : std::vector<std::string_view>{method};
+        std::span<const std::string_view> methods = method == "*" ? std::span<const std::string_view>(router.ANY_METHOD_TREES) : std::span<const std::string_view>(&method, 1);
         router.add(methods, pattern, [handler = std::move(handler)](auto *r) mutable {
             /* Copy out: the handler may reload routes, replacing `router`
              * (and its user data) while we're inside it. */
@@ -776,41 +709,52 @@ struct Http2Context {
     /* fn may close connections (and run JS that closes others), so snapshot
      * the group's list first and pin each entry across the call. */
     template <typename F> void forEachConnection(F &&fn) {
-        std::vector<Http2Connection *> list;
+        std::vector<Http2Connection::Pin> list;
         for (us_socket_t *s = group.head_sockets; s; s = s->next) {
             Http2Connection *conn = connection(s);
-            if (!conn->closed) { conn->busy++; list.push_back(conn); }
+            if (!conn->closed) list.emplace_back(conn);
         }
-        for (Http2Connection *conn : list) {
-            if (!conn->closed) fn(conn);
-            if (--conn->busy == 0 && conn->closed) delete conn;
+        for (auto &entry : list) {
+            Http2Connection::Pin conn = std::move(entry);
+            if (!conn->closed) fn(conn.get());
         }
     }
 
     /* GOAWAY every connection and close it. Streams still in flight get
      * onAborted, as TemplatedApp::close() does for HTTP/1 sockets. */
-    void closeAll() {
-        forEachConnection([](Http2Connection *conn) {
+    void closeAll(int thread_ends) {
+        forEachConnection([thread_ends](Http2Connection *conn) {
             if (!conn->goawaySent) conn->writeGoaway(http2::ERR_NO_ERROR);
             conn->flush();
-            us_socket_close(conn->s, 0, nullptr);
+            thread_ends ? us_socket_close(conn->s, LIBUS_SOCKET_CLOSE_CODE_FAST_SHUTDOWN, nullptr) : us_socket_close_now(conn->s);
         });
+    }
+
+    void reportGone(Http2Connection *conn) {
+        if (notifyParentClosed) {
+            notifyParentClosed(parent, conn->s, std::exchange(conn->filteredOpen, false), std::exchange(conn->filteredAccept, false));
+        }
     }
 
     /* Close connections with nothing in flight (after a GOAWAY). With
      * `closeWhenIdle`, busy connections also get GOAWAY so no new streams
      * start and they close once their last stream retires (graceful stop);
-     * without it they are left alone. */
+     * without it they are left alone. A connection with unsent bytes closes
+     * from the epilogue of the writable event that drains them. */
     size_t closeIdle(bool closeWhenIdle) {
+        if (closeWhenIdle) stopping = true;
         size_t closedNow = 0;
         forEachConnection([&](Http2Connection *conn) {
-            if (!conn->streams.empty() && !closeWhenIdle) return;
-            if (!conn->goawaySent) conn->writeGoaway(http2::ERR_NO_ERROR);
-            conn->flush();
-            if (conn->streams.empty()) {
-                us_socket_close(conn->s, 0, nullptr);
+            if (!conn->streams.isEmpty() && !closeWhenIdle) return;
+            if (!us_socket_is_shut_down(conn->s)) {
+                if (!conn->goawaySent) conn->writeGoaway(http2::ERR_NO_ERROR);
+                conn->flush();
+                if (!conn->drainedAfterGoaway()) return;
+                conn->finish();
                 closedNow++;
             }
+            /* Only the graceful stop waits for the peer's answer. */
+            if (!closeWhenIdle) reportGone(conn);
         });
         return closedNow;
     }
@@ -823,13 +767,10 @@ struct Http2Context {
 
     bool drainScheduled = false;
 
-    /* Queued connections are pinned (busy) so they can't be deleted before
-     * the pass reaches them. */
     void scheduleSweep(Http2Connection *conn) {
         if (conn->inSweepList || conn->closed) return;
         conn->inSweepList = true;
-        conn->busy++;
-        sweepList.push_back(conn);
+        sweepList.emplace_back(conn);
         if (!drainScheduled && scheduleDrain) {
             drainScheduled = true;
             scheduleDrain(scheduleDrainUser, this);
@@ -852,87 +793,69 @@ struct Http2Context {
      * free retired streams. Runs from the embedder's deferred queue (see
      * scheduleDrain) and after every socket event on that connection. */
     void sweep() {
-        std::vector<Http2Connection *> batch;
+        std::vector<Http2Connection::Pin> batch;
         batch.swap(sweepList);
-        if (batch.empty()) return;
-        for (Http2Connection *conn : batch) {
+        for (auto &entry : batch) {
+            Http2Connection::Pin conn = std::move(entry);
             conn->inSweepList = false;
-            conn->busy--; /* the queue's pin */
-            if (conn->closed) { if (conn->busy == 0) delete conn; continue; }
+            if (conn->closed) continue;
             /* Inside its own socket event (the deferred queue runs after every
              * JS callback): the event's epilogue flushes once for the whole
              * batch and frees retired streams. Flushing here would be one
              * write() per response. */
-            if (conn->busy > 0) continue;
-            conn->busy++;
+            if (!conn.isOutermost()) continue;
             conn->borrowSharedOut();
             conn->pump();
             conn->returnSharedOut();
-            conn->busy--;
             if (!sweepConnection(conn)) continue;
-            if (conn->drainedAfterGoaway()) us_socket_close(conn->s, 0, nullptr);
+            if (conn->drainedAfterGoaway()) conn->finish();
         }
     }
 
-    /* Delete retired streams, telling each holder first. Returns false if
-     * the connection closed meanwhile (and was deleted if nothing else of
-     * ours is on the stack). */
-    static bool sweepConnection(Http2Connection *conn) {
-        if (conn->busy > 0) {
-            /* A frame of ours further up the stack (a nested event-loop tick
-             * got us here) may still hold one of these streams; its epilogue
-             * sweeps when it unwinds. */
+    /* Delete retired streams, telling each holder first. Returns false if the connection closed meanwhile. */
+    static bool sweepConnection(const Http2Connection::Pin &conn) {
+        if (!conn.isOutermost()) {
+            /* The sweep list holds it too, so sweep() gets to it. */
             return !conn->closed;
         }
-        conn->busy++;
-        while (!conn->pendingFree.empty() && !conn->closed) {
-            Http2Response *stream = conn->pendingFree.back();
-            conn->pendingFree.pop_back();
+        while (!conn->pendingFree.isEmpty() && !conn->closed) {
+            std::unique_ptr<Http2Response> stream = conn->pendingFree.takeLast();
             if (stream->data.onAborted) {
                 auto cb = stream->data.onAborted;
                 stream->data.onAborted = nullptr;
-                cb(stream, stream->data.userData);
+                cb(stream.get(), stream->data.userData);
             }
-            delete stream;
         }
-        conn->busy--;
-        if (conn->closed) {
-            if (conn->busy == 0) delete conn;
-            return false;
-        }
-        return true;
+        return !conn->closed;
     }
 
 private:
     /* ── socket vtable ────────────────────────────────────────────────── */
 
     static us_socket_t *onData(us_socket_t *s, char *data, int length) {
-        if (us_socket_is_shut_down(s)) return s;
         Http2Connection *conn = connection(s);
+        if (us_socket_is_shut_down(s)) return s;
         conn->borrowSharedOut();
         conn->onData(data, (size_t) length);
         return s;
     }
 
     static us_socket_t *onWritable(us_socket_t *s) {
-        Http2Connection *conn = connection(s);
-        conn->busy++;
+        Http2Connection::Pin conn(connection(s));
         conn->flush();
         conn->borrowSharedOut();
         if (!conn->closed) conn->drainWritable();
-        conn->busy--;
         return epilogue(conn, s);
     }
 
     static us_socket_t *onClose(us_socket_t *s, int, void *) {
-        Http2Connection *conn = connection(s);
+        Http2Connection::Pin conn(connection(s));
         Http2Context *ctx = conn->ctx;
         conn->closed = true;
-        if (ctx->sharedOutHolder == conn) { ctx->sharedOut.clear(); ctx->sharedOutHolder = nullptr; conn->out = &conn->ownOut; }
-        conn->busy++;
-        for (Http2Response *stream : conn->streams) {
+        if (ctx->sharedOutHolder == conn.get()) { ctx->sharedOut.clear(); ctx->sharedOutHolder = nullptr; conn->out = &conn->ownOut; }
+        for (auto &stream : conn->streams) {
             stream->dead = true;
-            conn->pendingFree.push_back(stream);
+            conn->pendingFree.append(std::move(stream));
         }
         conn->streams.clear();
         conn->writable.clear();
@@ -940,38 +863,32 @@ private:
         /* Every holder learns its Http2Response* is going away. The objects
          * themselves are deleted with the connection once no frame of ours
          * is still running (~Http2Connection). */
-        for (Http2Response *stream : conn->pendingFree) {
+        for (auto &stream : conn->pendingFree) {
             if (stream->data.onAborted) {
                 auto cb = stream->data.onAborted;
                 stream->data.onAborted = nullptr;
-                cb(stream, stream->data.userData);
+                cb(stream.get(), stream->data.userData);
             }
         }
-        if (ctx->notifyParentClosed) {
-            ctx->notifyParentClosed(ctx->parent, s, conn->filteredOpen, conn->filteredAccept);
-        }
-        conn->busy--;
-        if (conn->busy == 0) delete conn;
+        ctx->reportGone(conn.get());
         return s;
     }
 
     /* No traffic either way for idleTimeoutS (or a drained going-away
      * connection): streams in flight are aborted through onClose. */
     static us_socket_t *onTimeout(us_socket_t *s) {
-        Http2Connection *conn = connection(s);
-        conn->busy++;
-        std::vector<Http2Response *> open = conn->streams;
+        Http2Connection::Pin conn(connection(s));
+        if (conn->idleTimer.rearmIfPeerStillReads(s, conn->idleTimeoutS)) return s;
+        auto open = WTF::map(conn->streams, [](auto &stream) { return stream.get(); });
         for (Http2Response *stream : open) {
             if (!stream->dead && stream->data.onTimeout) stream->data.onTimeout(stream, stream->data.userData);
         }
-        conn->busy--;
-        if (conn->closed) {
-            if (conn->busy == 0) delete conn;
-            return s;
-        }
+        if (conn->closed) return s;
         if (!conn->goawaySent) conn->writeGoaway(http2::ERR_NO_ERROR);
         conn->flush();
-        return us_socket_close(s, 0, nullptr);
+        /* With no stream to abort, a TLS close can wait for the peer's close_notify, so a request that crosses the GOAWAY isn't reset. */
+        if (conn->streams.isEmpty()) return us_socket_close(s, 0, nullptr);
+        return us_socket_close_now(s);
     }
 
     static us_socket_t *onEnd(us_socket_t *s) {
@@ -981,19 +898,16 @@ private:
     }
 
     /* After user code ran from a socket event: push bytes out, free what
-     * retired, close a drained going-away connection. */
-    static us_socket_t *epilogue(Http2Connection *conn, us_socket_t *s) {
+     * retired, finish a drained going-away connection. */
+    static us_socket_t *epilogue(const Http2Connection::Pin &conn, us_socket_t *s) {
         if (conn->closed) {
             conn->returnSharedOut();
-            if (conn->busy == 0) delete conn;
             return s;
         }
-        conn->busy++;
         conn->pump();
-        conn->busy--;
         conn->returnSharedOut();
         if (!sweepConnection(conn)) return s;
-        if (conn->drainedAfterGoaway()) return us_socket_close(s, 0, nullptr);
+        if (conn->drainedAfterGoaway()) conn->finish();
         return s;
     }
 
@@ -1004,7 +918,6 @@ private:
         /* on_writable */         &onWritable,
         /* on_close */            &onClose,
         /* on_timeout */          &onTimeout,
-        /* on_long_timeout */     nullptr,
         /* on_end */              &onEnd,
         /* on_connect_error */    nullptr,
         /* on_connecting_error */ nullptr,
@@ -1033,17 +946,20 @@ inline void Http2Connection::writeSettings() {
 }
 
 inline void Http2Connection::touch() {
-    us_socket_timeout(s, idleTimeoutS);
+    if (us_socket_is_shut_down(s)) return;
+    idleTimer.arm(s, idleTimeoutS);
 }
 
 inline void Http2Connection::recomputeIdleTimeout() {
     /* Most permissive among open streams (0 = never); a stream that never
      * asked counts as the context default, as does a connection with none. */
-    unsigned t = streams.empty() ? ctx->idleTimeoutS : 0;
-    bool never = streams.empty() && ctx->idleTimeoutS == 0;
-    for (Http2Response *stream : streams) {
+    unsigned t = streams.isEmpty() ? ctx->idleTimeoutS : 0;
+    bool never = streams.isEmpty() && ctx->idleTimeoutS == 0;
+    customTimeouts = false;
+    for (auto &stream : streams) {
+        customTimeouts |= stream->timeoutS != 255;
         unsigned s = stream->timeoutS == 255 ? ctx->idleTimeoutS : stream->timeoutS;
-        if (s == 0) { never = true; break; }
+        never |= s == 0;
         t = std::max(t, s);
     }
     idleTimeoutS = never ? 0 : t;
@@ -1051,7 +967,7 @@ inline void Http2Connection::recomputeIdleTimeout() {
 }
 
 inline void Http2Connection::borrowSharedOut() {
-    if (out != &ownOut || ownOut.length() != 0 || ctx->sharedOutHolder || closed) return;
+    if (ownOut.length() != 0 || ctx->sharedOutHolder || closed) return;
     ctx->sharedOutHolder = this;
     out = &ctx->sharedOut;
 }
@@ -1079,59 +995,20 @@ inline void Http2Connection::scheduleFlush() {
 inline void Http2Connection::writeHeaderBlock(Http2Response *stream, bool endStream) {
     wroteStreamBytes = true;
     Http2ResponseData *d = &stream->data;
-    std::vector<unsigned char> &buf = ctx->encodeBuffer;
-    size_t need = 16;
-    for (auto &h : d->hdrs) need += h.nameLen + h.valueLen + 32;
-    if (buf.size() < need) buf.resize(need);
-    unsigned char *p = buf.data();
-    unsigned char *end = buf.data() + buf.size();
-    if (pendingTableSizeUpdate) {
-        if (minTableSizeSinceBlock != encoderTableSize) p = http2::hpackEncodeInteger(p, 0x20, 5, minTableSizeSinceBlock);
-        p = http2::hpackEncodeInteger(p, 0x20, 5, encoderTableSize);
-        pendingTableSizeUpdate = false;
-    }
-    const char *base = d->hdrBuf.span().data();
-    for (auto &h : d->hdrs) {
-        if (h.nameLen + h.valueLen + 32 > (size_t)(end - p)) {
-            size_t used = (size_t)(p - buf.data());
-            buf.resize(buf.size() * 2 + h.nameLen + h.valueLen + 32);
-            p = buf.data() + used;
-            end = buf.data() + buf.size();
-        }
-        if (h.nameLen > LSXPACK_MAX_STRLEN / 2 || h.valueLen > LSXPACK_MAX_STRLEN / 2) {
-            /* Beyond ls-hpack's 16-bit lengths: literal without indexing, no Huffman. */
-            *p++ = 0x00;
-            p = http2::hpackEncodeInteger(p, 0x00, 7, h.nameLen);
-            memcpy(p, base + h.nameOff, h.nameLen); p += h.nameLen;
-            p = http2::hpackEncodeInteger(p, 0x00, 7, h.valueLen);
-            memcpy(p, base + h.valueOff, h.valueLen); p += h.valueLen;
-            continue;
-        }
-        lsxpack_header_t x;
-        lsxpack_header_set_offset2(&x, base + h.nameOff, 0, h.nameLen, h.nameLen, h.valueLen);
-        for (;;) {
-            unsigned char *q = lshpack_enc_encode(&enc, p, end, &x);
-            if (q != p) { p = q; break; }
-            size_t used = (size_t)(p - buf.data());
-            buf.resize(buf.size() * 2);
-            p = buf.data() + used;
-            end = buf.data() + buf.size();
-        }
-    }
+    std::span<const char> block = hpack.encode(ctx->encodeBuffer, d->hdrBuf.span(), d->hdrs.span(), Hpack::Indexing::Allowed);
     d->hdrBuf.shrink(0);
     d->hdrs.shrink(0);
 
     /* HEADERS then CONTINUATIONs, each ≤ the peer's frame size. No other
      * frame may interleave, which holds since the block is appended at once. */
-    const char *block = (const char *) buf.data();
-    size_t total = (size_t)(p - buf.data());
+    size_t total = block.size();
     size_t off = 0;
     bool first = true;
     do {
         uint32_t chunk = (uint32_t) std::min<size_t>(total - off, peerMaxFrameSize);
         bool last = off + chunk == total;
         uint8_t flags = (last ? http2::END_HEADERS : 0) | (first && endStream ? http2::END_STREAM : 0);
-        writeFrame(first ? http2::HEADERS : http2::CONTINUATION, flags, stream->id, block + off, chunk);
+        writeFrame(first ? http2::HEADERS : http2::CONTINUATION, flags, stream->id, block.data() + off, chunk);
         off += chunk;
         first = false;
     } while (off < total);
@@ -1139,20 +1016,11 @@ inline void Http2Connection::writeHeaderBlock(Http2Response *stream, bool endStr
 }
 
 inline void Http2Connection::writeInformational(Http2Response *stream, std::string_view status) {
-    unsigned char tmp[32];
     char field[10] = {':', 's', 't', 'a', 't', 'u', 's', '1', '0', '0'};
     memcpy(field + 7, status.data(), std::min<size_t>(status.size(), 3));
-    lsxpack_header_t x;
-    lsxpack_header_set_offset2(&x, field, 0, 7, 7, 3);
-    x.indexed_type = 1;
-    unsigned char *p = tmp;
-    if (pendingTableSizeUpdate) {
-        if (minTableSizeSinceBlock != encoderTableSize) p = http2::hpackEncodeInteger(p, 0x20, 5, minTableSizeSinceBlock);
-        p = http2::hpackEncodeInteger(p, 0x20, 5, encoderTableSize);
-        pendingTableSizeUpdate = false;
-    }
-    unsigned char *q = lshpack_enc_encode(&enc, p, tmp + sizeof(tmp), &x);
-    writeFrame(http2::HEADERS, http2::END_HEADERS, stream->id, (const char *) tmp, (uint32_t)(q - tmp));
+    const HeaderRef ref{0, 7, 7, 3};
+    std::span<const char> block = hpack.encode(ctx->encodeBuffer, field, {&ref, 1}, Hpack::Indexing::Without);
+    writeFrame(http2::HEADERS, http2::END_HEADERS, stream->id, block.data(), (uint32_t) block.size());
 }
 
 inline void Http2Connection::replenishStreamWindow(Http2Response *stream, uint32_t bytes) {
@@ -1170,18 +1038,15 @@ inline void Http2Connection::drainWritable() {
      * Each stream gets at most one slice per pass and the ones that didn't
      * finish re-queue at the back, so a large download can't starve small
      * responses queued behind it. */
-    std::vector<Http2Response *> nested, nestedAgain;
-    std::vector<Http2Response *> &snapshot = drainDepth++ ? nested : draining;
-    snapshot.clear();
-    snapshot.swap(writable);
-    for (Http2Response *stream : snapshot) stream->wantsWrite = false;
+    draining.clear();
+    draining.swap(writable);
+    for (Http2Response *stream : draining) stream->wantsWrite = false;
     size_t i = 0;
-    size_t prevSlice = drainSlice;
-    drainSlice = std::max<size_t>(peerMaxFrameSize, (http2::SOCKET_BACKPRESSURE_HIGH_WATER - std::min<size_t>(out->length(), http2::SOCKET_BACKPRESSURE_HIGH_WATER)) / std::max<size_t>(snapshot.size(), 1));
-    for (; i < snapshot.size(); i++) {
-        if (closed) { drainSlice = prevSlice; drainDepth--; return; }
+    drainSlice = std::max<size_t>(peerMaxFrameSize, (http2::SOCKET_BACKPRESSURE_HIGH_WATER - std::min<size_t>(out->length(), http2::SOCKET_BACKPRESSURE_HIGH_WATER)) / std::max<size_t>(draining.size(), 1));
+    for (; i < draining.size(); i++) {
+        if (closed) { drainSlice = 0; return; }
         if (out->length() >= http2::SOCKET_BACKPRESSURE_HIGH_WATER || connSendWindow <= 0) break;
-        Http2Response *stream = snapshot[i];
+        Http2Response *stream = draining[i];
         if (stream->dead || stream->wantsWrite) continue;
         if (stream->sendWindow <= 0) { markWantsWrite(stream); continue; }
         if (!stream->drain()) markWantsWrite(stream);
@@ -1189,24 +1054,23 @@ inline void Http2Connection::drainWritable() {
     }
     /* Rotate: whatever re-queued itself during this pass (had its slice and
      * wants more) goes behind the streams that didn't get a turn at all. */
-    if (i < snapshot.size()) {
-        std::vector<Http2Response *> &again = drainDepth > 1 ? nestedAgain : drainedAgain;
-        again.clear();
-        again.swap(writable);
-        for (; i < snapshot.size(); i++) markWantsWrite(snapshot[i]);
-        for (Http2Response *stream : again) { stream->wantsWrite = false; if (!stream->dead) markWantsWrite(stream); }
-        again.clear();
+    if (i < draining.size()) {
+        drainedAgain.clear();
+        drainedAgain.swap(writable);
+        for (; i < draining.size(); i++) markWantsWrite(draining[i]);
+        for (Http2Response *stream : drainedAgain) { stream->wantsWrite = false; if (!stream->dead) markWantsWrite(stream); }
+        drainedAgain.clear();
     }
-    snapshot.clear();
-    drainSlice = prevSlice;
-    drainDepth--;
+    draining.clear();
+    drainSlice = 0;
 }
 
 inline void Http2Connection::retireStream(Http2Response *stream, bool abortNow) {
     if (stream->dead) return;
     stream->dead = true;
-    auto it = std::find(streams.begin(), streams.end(), stream);
-    if (it != streams.end()) streams.erase(it);
+    size_t index = streams.findIf([&](auto &open) { return open.get() == stream; });
+    std::unique_ptr<Http2Response> retired = std::move(streams[index]);
+    streams.removeAt(index);
     if (stream->wantsWrite) {
         auto wit = std::find(writable.begin(), writable.end(), stream);
         if (wit != writable.end()) writable.erase(wit);
@@ -1219,13 +1083,14 @@ inline void Http2Connection::retireStream(Http2Response *stream, bool abortNow) 
         stream->data.onAborted = nullptr;
         cb(stream, stream->data.userData);
     }
-    pendingFree.push_back(stream);
+    pendingFree.append(std::move(retired));
     if (closed) return;
     /* Freed (and a drained going-away connection closed) after the current
      * socket event, or from the deferred pass if we're outside one; never
      * under the API call that got us here. */
     if (busy == 0) ctx->scheduleSweep(this);
-    if (stream->timeoutS != 255) recomputeIdleTimeout();
+    if (customTimeouts) recomputeIdleTimeout();
+    else touch();
 }
 
 inline void Http2Connection::streamMaybeClosed(Http2Response *stream) {
@@ -1263,15 +1128,21 @@ inline bool Http2Connection::streamError(uint32_t streamId, Http2Response *strea
 }
 
 inline void Http2Connection::onData(const char *data, size_t length) {
-    busy++;
+    Pin pin(this);
+    if (parse(data, length)) {
+        /* Only frames that move a stream count as activity: a peer holding
+         * streams open at a zero window can't keep the connection alive on PINGs.
+         * After a graceful stop, neither can a peer with no stream. */
+        if (progressed || (streams.isEmpty() && !ctx->stopping)) touch();
+        progressed = false;
+    }
+    Http2Context::epilogue(pin, s);
+}
+
+inline bool Http2Connection::parse(const char *data, size_t length) {
     if (prefaceOffset < http2::CLIENT_PREFACE_LEN) {
         size_t n = std::min<size_t>(http2::CLIENT_PREFACE_LEN - prefaceOffset, length);
-        if (memcmp(data, http2::CLIENT_PREFACE + prefaceOffset, n) != 0) {
-            connectionError(http2::ERR_PROTOCOL_ERROR);
-            busy--;
-            Http2Context::epilogue(this, s);
-            return;
-        }
+        if (memcmp(data, http2::CLIENT_PREFACE + prefaceOffset, n) != 0) return connectionError(http2::ERR_PROTOCOL_ERROR);
         prefaceOffset += (uint8_t) n;
         data += n;
         length -= n;
@@ -1295,18 +1166,9 @@ inline void Http2Connection::onData(const char *data, size_t length) {
         uint32_t flen = ((uint32_t) h[0] << 16) | ((uint32_t) h[1] << 8) | h[2];
         uint8_t type = h[3], flags = h[4];
         uint32_t streamId = http2::readU32BE(h + 5) & 0x7fffffff;
-        if (flen > http2::LOCAL_MAX_FRAME_SIZE) {
-            connectionError(http2::ERR_FRAME_SIZE_ERROR);
-            busy--;
-            Http2Context::epilogue(this, s);
-            return;
-        }
+        if (flen > http2::LOCAL_MAX_FRAME_SIZE) return connectionError(http2::ERR_FRAME_SIZE_ERROR);
         if (avail - consumed < http2::FRAME_HEADER_SIZE + flen) break;
-        if (!handleFrame(type, flags, streamId, h + http2::FRAME_HEADER_SIZE, flen) || closed) {
-            busy--;
-            Http2Context::epilogue(this, s);
-            return;
-        }
+        if (!handleFrame(type, flags, streamId, h + http2::FRAME_HEADER_SIZE, flen) || closed || us_socket_is_shut_down(s)) return false;
         consumed += http2::FRAME_HEADER_SIZE + flen;
     }
 
@@ -1315,12 +1177,7 @@ inline void Http2Connection::onData(const char *data, size_t length) {
     } else if (consumed < avail) {
         in.append((const char *) p + consumed, avail - consumed);
     }
-    /* Only frames that move a stream count as activity: a peer holding
-     * streams open at a zero window can't keep the connection alive on PINGs. */
-    if (progressed || streams.empty()) touch();
-    progressed = false;
-    busy--;
-    Http2Context::epilogue(this, s);
+    return true;
 }
 
 inline bool Http2Connection::handleSettings(uint8_t flags, const unsigned char *payload, uint32_t length) {
@@ -1334,19 +1191,9 @@ inline bool Http2Connection::handleSettings(uint8_t flags, const unsigned char *
         uint16_t id = (uint16_t)((payload[off] << 8) | payload[off + 1]);
         uint32_t value = http2::readU32BE(payload + off + 2);
         switch (id) {
-        case http2::SETTINGS_HEADER_TABLE_SIZE: {
-            uint32_t newSize = std::min(value, http2::DEFAULT_HEADER_TABLE_SIZE);
-            if (newSize != encoderTableSize || pendingTableSizeUpdate) {
-                /* RFC 7541 §4.2: if the limit dipped below the final value
-                 * between blocks, the decoder must see that minimum first. */
-                minTableSizeSinceBlock = pendingTableSizeUpdate ? std::min(minTableSizeSinceBlock, newSize) : std::min(encoderTableSize, newSize);
-                encoderTableSize = newSize;
-                lshpack_enc_set_max_capacity(&enc, minTableSizeSinceBlock);
-                if (newSize != minTableSizeSinceBlock) lshpack_enc_set_max_capacity(&enc, newSize);
-                pendingTableSizeUpdate = true;
-            }
+        case http2::SETTINGS_HEADER_TABLE_SIZE:
+            hpack.setPeerTableSize(value);
             break;
-        }
         case http2::SETTINGS_ENABLE_PUSH:
             if (value > 1) return connectionError(http2::ERR_PROTOCOL_ERROR);
             break;
@@ -1354,11 +1201,11 @@ inline bool Http2Connection::handleSettings(uint8_t flags, const unsigned char *
             if (value > (uint32_t) http2::MAX_WINDOW_SIZE) return connectionError(http2::ERR_FLOW_CONTROL_ERROR);
             int64_t delta = (int64_t) value - peerInitialWindowSize;
             peerInitialWindowSize = (int32_t) value;
-            for (Http2Response *stream : streams) {
+            for (auto &stream : streams) {
                 int64_t w = (int64_t) stream->sendWindow + delta;
                 if (w > http2::MAX_WINDOW_SIZE) return connectionError(http2::ERR_FLOW_CONTROL_ERROR);
                 stream->sendWindow = (int32_t) w;
-                if (delta > 0) markWantsWrite(stream);
+                if (delta > 0) markWantsWrite(stream.get());
             }
             break;
         }
@@ -1536,15 +1383,20 @@ inline bool Http2Connection::handleData(Http2Response *stream, bool fin, uint32_
     /* §6.9.1: the peer may not send beyond what we advertised for this stream. */
     if (length > stream->receiveWindow - stream->unackedReceive) return streamError(stream->id, stream, http2::ERR_FLOW_CONTROL_ERROR);
     stream->receivedBodyBytes += bodyLength;
-    if (stream->declaredContentLength >= 0 &&
-        (stream->receivedBodyBytes > (uint64_t) stream->declaredContentLength ||
-         (fin && stream->receivedBodyBytes != (uint64_t) stream->declaredContentLength))) {
+    if (stream->declaredContentLength != NO_CONTENT_LENGTH &&
+        (stream->receivedBodyBytes > stream->declaredContentLength ||
+         (fin && stream->receivedBodyBytes != stream->declaredContentLength))) {
         return streamError(stream->id, stream, http2::ERR_PROTOCOL_ERROR);
     }
     if (fin) stream->remoteClosed = true;
     else if (length) replenishStreamWindow(stream, length);
 
     if (stream->data.inStream) {
+        if (bodyLength > stream->data.requestBodyBudget) {
+            stream->refuseRequestBody();
+            return !closed;
+        }
+        stream->data.requestBodyBudget -= bodyLength;
         if (fin) stream->finDelivered = true;
         stream->data.inStream(stream, (const char *) body, bodyLength, fin, stream->data.userData);
         if (closed) return false;
@@ -1564,45 +1416,12 @@ inline bool Http2Connection::handleHeaderBlock(uint32_t streamId, uint8_t flags,
     uint32_t limit = maxHeaderListSize();
     size_t hardCap = std::max<size_t>((size_t) limit * http2::HEADER_BLOCK_HARD_CAP_FACTOR, http2::LOCAL_MAX_FRAME_SIZE);
     if (length > hardCap) return connectionError(http2::ERR_ENHANCE_YOUR_CALM);
-    std::vector<char> localBuffer;
-    std::vector<us_quic_header_t> localList;
-    bool nested = ctx->dispatchDepth > 0;
-    std::vector<char> &buf = nested ? localBuffer : ctx->decodeBuffer;
-    std::vector<us_quic_header_t> &list = nested ? localList : ctx->decodedHeaders;
-    if (buf.size() < (size_t) limit + 64) buf.resize((size_t) limit + 64);
-    list.clear();
-    size_t used = 0, decoded = 0, fields = 0;
-    const unsigned char *p = block, *end = block + length;
-    while (p < end) {
-        lsxpack_header_t x;
-        size_t room = buf.size() - used;
-        lsxpack_header_prepare_decode(&x, buf.data() + used, 0, room > LSXPACK_MAX_STRLEN ? LSXPACK_MAX_STRLEN : room);
-        int rc = lshpack_dec_decode(&dec, &p, end, &x);
-        if (rc == LSHPACK_ERR_MORE_BUF) {
-            size_t need = used + x.val_len + 64;
-            if (x.val_len > LSXPACK_MAX_STRLEN || buf.size() >= hardCap || room >= LSXPACK_MAX_STRLEN) {
-                return connectionError(http2::ERR_ENHANCE_YOUR_CALM);
-            }
-            buf.resize(std::min(hardCap, std::max(buf.size() * 2, need)));
-            continue;
-        }
-        if (rc != 0) return connectionError(http2::ERR_COMPRESSION_ERROR);
-        decoded += lsxpack_header_get_dec_size(&x);
-        fields++;
-        /* Past the 431 thresholds we keep decoding only to keep HPACK state in
-         * sync; a block that expands far beyond them is an attack, not a request. */
-        if (decoded > hardCap || fields > http2::MAX_HEADER_FIELDS * 2) return connectionError(http2::ERR_ENHANCE_YOUR_CALM);
-        if (list.size() > http2::MAX_HEADER_FIELDS) continue;
-        /* Offsets for now; buf may still grow. */
-        list.push_back({(const char *) (uintptr_t) (x.buf + x.name_offset - buf.data()), x.name_len,
-                        (const char *) (uintptr_t) (x.buf + x.val_offset - buf.data()), x.val_len, x.hpack_index});
-        used += lsxpack_header_get_dec_size(&x);
-    }
-    for (us_quic_header_t &h : list) {
-        h.name = buf.data() + (uintptr_t) h.name;
-        h.value = buf.data() + (uintptr_t) h.value;
-    }
-    bool tooLarge = used > limit || list.size() > http2::MAX_HEADER_FIELDS;
+    /* Past the 431 thresholds decoding goes on only to keep HPACK state in
+     * sync; a block that expands far beyond them is an attack, not a request. */
+    auto [list, status] = hpack.decode(ctx->decodeBuffer, {block, length}, {limit, http2::MAX_HEADER_FIELDS, hardCap, http2::MAX_HEADER_FIELDS * 2});
+    if (status == Hpack::Status::Malformed) return connectionError(http2::ERR_COMPRESSION_ERROR);
+    if (status == Hpack::Status::OverHardLimit) return connectionError(http2::ERR_ENHANCE_YOUR_CALM);
+    bool tooLarge = status == Hpack::Status::OverLimit;
     bool selfDependent = headerBlockSelfDependent;
     headerBlockSelfDependent = false;
 
@@ -1610,14 +1429,11 @@ inline bool Http2Connection::handleHeaderBlock(uint32_t streamId, uint8_t flags,
         /* A later HEADERS on an open stream is the trailer section: it must
          * end the stream, and trailers aren't surfaced. */
         if (existing->remoteClosed) return streamError(streamId, existing, http2::ERR_STREAM_CLOSED);
-        bool badTrailer = !endStream || tooLarge;
-        for (size_t i = 0; !badTrailer && i < list.size(); i++) {
-            const us_quic_header_t &h = list[i];
-            badTrailer = h.name[0] == ':' || !http2::validFieldName(h.name, h.name_len) || !http2::validFieldValue(h.value, h.value_len);
+        if (!endStream || tooLarge || !Http2Request::validTrailers(list.data(), list.size())) {
+            return streamError(streamId, existing, http2::ERR_PROTOCOL_ERROR);
         }
-        if (badTrailer) return streamError(streamId, existing, http2::ERR_PROTOCOL_ERROR);
         existing->remoteClosed = true;
-        if (existing->declaredContentLength >= 0 && existing->receivedBodyBytes != (uint64_t) existing->declaredContentLength) {
+        if (existing->declaredContentLength != NO_CONTENT_LENGTH && existing->receivedBodyBytes != existing->declaredContentLength) {
             return streamError(streamId, existing, http2::ERR_PROTOCOL_ERROR);
         }
         if (existing->data.inStream && !existing->finDelivered) {
@@ -1650,88 +1466,37 @@ inline bool Http2Connection::handleHeaderBlock(uint32_t streamId, uint8_t flags,
         return streamError(streamId, nullptr, http2::ERR_REFUSED_STREAM);
     }
     lastProcessedStreamId = streamId;
+    if (ctx->stopping) writeGoaway(http2::ERR_NO_ERROR);
     if (tooLarge) {
-        Http2Response *stream = new Http2Response(this, streamId, peerInitialWindowSize);
+        Http2Response *stream = openStream(streamId);
         stream->remoteClosed = endStream;
-        streams.push_back(stream);
         stream->writeStatus("431")->end();
         return !closed;
     }
 
-    /* Request validation (§8.3): pseudo-headers first, exactly the request
-     * set, each once; connection-specific fields are malformed. */
-    bool sawRegular = false, malformed = false, isConnect = false;
-    unsigned seen = 0; /* 1 :method, 2 :scheme, 4 :path, 8 :authority */
-    int64_t contentLength = -1;
-    std::string_view authority, host, path, method;
-    for (const us_quic_header_t &h : list) {
-        std::string_view name{h.name, h.name_len}, value{h.value, h.value_len};
-        http2::Field f = http2::classify(h.qpack_index, name);
-        if (f == http2::Field::Other && !http2::validFieldName(h.name, h.name_len)) { malformed = true; break; }
-        if (!http2::validFieldValue(h.value, h.value_len)) { malformed = true; break; }
-        if (name[0] == ':') {
-            if (sawRegular) { malformed = true; break; }
-            unsigned bit;
-            switch (f) {
-            case http2::Field::Method: bit = 1; method = value; isConnect = value == "CONNECT"; break;
-            case http2::Field::Scheme: bit = 2; break;
-            case http2::Field::Path: bit = 4; path = value; break;
-            case http2::Field::Authority: bit = 8; authority = value; break;
-            default: bit = 0; break;
-            }
-            if (!bit || (seen & bit) || value.empty()) { malformed = true; break; }
-            seen |= bit;
-        } else {
-            sawRegular = true;
-            switch (f) {
-            case http2::Field::ConnectionSpecific: malformed = true; break;
-            case http2::Field::Te: malformed = !(value.size() == 8 && asciiIEquals(value, "trailers")); break;
-            case http2::Field::Host: malformed = !host.empty(); host = value; break;
-            case http2::Field::ContentLength: {
-                uint64_t v = 0;
-                auto r = std::from_chars(value.data(), value.data() + value.size(), v);
-                malformed = r.ec != std::errc() || r.ptr != value.data() + value.size() || contentLength >= 0 || v > (uint64_t) INT64_MAX;
-                contentLength = (int64_t) v;
-                break;
-            }
-            default: break;
-            }
-            if (malformed) break;
-        }
-    }
-    if (!malformed) {
-        malformed = isConnect ? seen != (1 | 8) : (seen & 7) != 7;
-    }
-    if (!malformed && endStream && contentLength > 0) malformed = true;
-    if (selfDependent) malformed = true;
-    if (!malformed && !validPseudoHeaderTarget(method, path, authority, host)) malformed = true;
-    if (malformed) {
+    Http2Request req(list.data(), (unsigned) list.size());
+    const uint64_t contentLength = req.getContentLength();
+    if (req.isMalformed() || selfDependent || (endStream && contentLength != 0 && contentLength != NO_CONTENT_LENGTH)) {
         return streamError(streamId, nullptr, http2::ERR_PROTOCOL_ERROR);
     }
 
-    Http2Response *stream = new Http2Response(this, streamId, peerInitialWindowSize);
+    Http2Response *stream = openStream(streamId);
     stream->declaredContentLength = contentLength;
     stream->remoteClosed = endStream;
-    streams.push_back(stream);
     progressed = true;
-    if (!http2::isKnownMethod(method)) {
+    if (!isKnownMethod(req.getCaseSensitiveMethod())) {
         /* RFC 9110 §15.6.2. The router would dispatch it to the "any" handler,
          * which cannot represent the method and would report GET. */
         stream->writeStatus("501 Not Implemented")->end();
         return !closed;
     }
-    return dispatchRequest(stream, list.data(), (unsigned) list.size());
-}
-
-inline bool Http2Connection::dispatchRequest(Http2Response *stream, const us_quic_header_t *headers, unsigned count) {
-    Http2Request req(headers, count);
-    if (!(ctx->parentFlags && ctx->parentFlags->usingCustomExpectHandler) && req.getHeader("expect") == "100-continue") {
+    if (declaresBodyOverLimit(contentLength, ctx->maxRequestBodySize)) {
+        stream->data.state |= Http2ResponseData::HTTP_REQUEST_BODY_TOO_LARGE;
+    } else if (req.getExpectsContinue() && !(ctx->parentFlags && ctx->parentFlags->usingCustomExpectHandler)) {
         stream->writeContinue();
     }
-    ctx->dispatchDepth++;
     ctx->router.getUserData() = {stream, &req};
     bool routed = ctx->router.route(req.getMethod(), req.getUrl());
-    ctx->dispatchDepth--;
     if (closed) return false;
     if (!routed && !stream->dead) {
         stream->writeStatus("404 Not Found")->end();
@@ -1754,7 +1519,6 @@ inline bool Http2Connection::dispatchRequest(Http2Response *stream, const us_qui
 
 inline void Http2Response::writeMark() {
     if (data.state & Http2ResponseData::HTTP_WROTE_DATE_HEADER) return;
-    data.state |= Http2ResponseData::HTTP_WROTE_DATE_HEADER;
     LoopData *ld = (LoopData *) us_loop_ext(us_socket_group_loop(us_socket_group(conn->s)));
     writeHeader("date", std::string_view{ld->date, 29});
 }
@@ -1798,12 +1562,8 @@ inline bool Http2Response::write(std::string_view chunk, size_t *writtenPtr) {
     return w == chunk.length();
 }
 
-inline void Http2Response::endWithoutBody(std::optional<size_t> reportedContentLength, bool) {
+inline void Http2Response::endWithoutBody() {
     if (dead) return;
-    if (reportedContentLength.has_value() && !(data.state & Http2ResponseData::HTTP_WROTE_CONTENT_LENGTH_HEADER)) {
-        writeHeader("content-length", (uint64_t) *reportedContentLength);
-        data.state |= Http2ResponseData::HTTP_WROTE_CONTENT_LENGTH_HEADER;
-    }
     if (data.state & Http2ResponseData::HTTP_WRITE_CALLED) {
         if (data.backpressure.length() != 0) {
             /* Body bytes still parked behind the window: END_STREAM follows them. */
@@ -1824,6 +1584,29 @@ inline void Http2Response::endWithoutBody(std::optional<size_t> reportedContentL
     c->scheduleFlush();
 }
 
+inline bool Http2Response::acceptRequestBody() {
+    if (data.state & Http2ResponseData::HTTP_REQUEST_BODY_TOO_LARGE) {
+        writeStatus("413");
+        endWithoutBody();
+        return false;
+    }
+    data.requestBodyBudget = conn->ctx->maxRequestBodySize;
+    return true;
+}
+
+inline void Http2Response::refuseRequestBody() {
+    data.state |= Http2ResponseData::HTTP_REQUEST_BODY_TOO_LARGE;
+    data.inStream = nullptr;
+    if (auto onAborted = std::exchange(data.onAborted, nullptr)) onAborted(this, data.userData);
+    if (dead || conn->closed) return;
+    if (data.state & Http2ResponseData::HTTP_STATUS_CALLED) {
+        close(http2::ERR_INTERNAL_ERROR);
+        return;
+    }
+    writeStatus("413");
+    endWithoutBody();
+}
+
 inline bool Http2Response::sendTerminatingChunk(bool) {
     if (dead) return true;
     flushHeaders();
@@ -1842,7 +1625,6 @@ inline bool Http2Response::sendTerminatingChunk(bool) {
 
 inline bool Http2Response::internalEnd(std::string_view body, uint64_t totalSize, bool optional, bool) {
     if (dead || localClosed) return !optional;
-    data.totalSize = totalSize;
     Http2Connection *c = conn;
 
     if (!(data.state & Http2ResponseData::HTTP_WRITE_CALLED)) {
@@ -1850,7 +1632,6 @@ inline bool Http2Response::internalEnd(std::string_view body, uint64_t totalSize
         writeMark();
         if (!(data.state & Http2ResponseData::HTTP_WROTE_CONTENT_LENGTH_HEADER)) {
             writeHeader("content-length", totalSize);
-            data.state |= Http2ResponseData::HTTP_WROTE_CONTENT_LENGTH_HEADER;
         }
         if (body.empty() && data.offset >= totalSize) {
             c->writeHeaderBlock(this, true);
@@ -1936,7 +1717,7 @@ inline bool Http2Response::drain() {
 inline Http2Response *Http2Response::pause() {
     if (paused) return this;
     paused = true;
-    /* Like HTTP/1: a request the app has paused doesn't idle out. */
+    /* A request the app has paused doesn't idle out. */
     pausedTimeoutS = timeoutS;
     timeoutS = 0;
     conn->recomputeIdleTimeout();
@@ -1966,17 +1747,11 @@ inline void Http2Response::growReceiveWindow() {
 }
 
 inline Http2Response *Http2Response::cork(MoveOnlyFunction<void()> &&fn) {
-    Http2Connection *c = conn;
-    c->busy++;
+    Http2Connection::Pin c(conn);
     fn();
-    c->busy--;
-    if (c->closed) {
-        if (c->busy == 0) delete c;
-        return this;
-    }
     /* Outermost holder outside a socket event: whatever fn() queued (bytes
      * in out, retired streams) goes to the deferred pass. */
-    if (c->busy == 0) c->ctx->scheduleSweep(c);
+    if (!c->closed && c.isOutermost()) c->ctx->scheduleSweep(c.get());
     return this;
 }
 

@@ -4,7 +4,7 @@
 // file, worker, or `-e` eval — is evaluated. Must stay cheap: one execArgv
 // scan, bail early when nothing applies.
 
-let writeSync: typeof import("node:fs").writeSync;
+let writeSync: $BunModules["internal/trace_events"]["rawWriteSync"];
 let envTracePrintMessage = false;
 let envTracePrintJsStack = false;
 let inEnvTrace = false;
@@ -44,10 +44,6 @@ function getSourceLine(file: string, line: number): string | null {
   return lines === null ? null : (lines[line - 1] ?? null);
 }
 
-// NOTE: every regex below is built with `new RegExp(<string>)` instead of a
-// regex literal — the builtin-bundler's source slicer (codegen/builtin-parser
-// sliceSourceCode) miscounts brackets inside regex-literal character classes
-// and silently truncates the module.
 const RE_SAFE_KEY = new RegExp("^[A-Za-z0-9_]+$");
 const RE_IN_OP = new RegExp("\\bin\\b");
 const RE_SPREAD_MEMBER = new RegExp("\\.\\.\\.\\s*[\\w$]+(?:\\s*\\.\\s*[\\w$]+)+");
@@ -235,7 +231,7 @@ function installExitTracing(): void {
   // Replaces node's native `Environment::Exit` warning: the wrapper frame
   // below stands in for node's `at process.exit` top frame, so stack counts
   // under --stack-trace-limit match node exactly.
-  function exit(code?: number | string | null): never {
+  function exit(code?: number | string | null) {
     const resolved = code ?? process.exitCode ?? 0;
     let prefix: string;
     if (Bun.isMainThread) {
@@ -254,7 +250,7 @@ function installExitTracing(): void {
 }
 
 {
-  const execArgv = process.execArgv;
+  const execArgv: string[] = process.execArgv;
   let catString: string | null = null;
   let filePattern: string | null = null;
   let stackTraceLimit: string | null = null;

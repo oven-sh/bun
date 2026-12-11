@@ -1,9 +1,8 @@
 // Windows PE sections use standard file alignment (typically 512 bytes)
 // No special 16KB alignment needed like macOS code signing
 
-use core::mem::{offset_of, size_of};
-use core::ptr;
-use core::slice;
+use core::mem::size_of;
+use core::ops::Range;
 
 // New error types for PE manipulation
 #[derive(thiserror::Error, strum::IntoStaticStr, Debug, Copy, Clone, Eq, PartialEq)]
@@ -39,7 +38,13 @@ pub enum Error {
 /// Windows PE Binary manipulation for codesigning standalone executables
 pub struct PEFile {
     pub(crate) data: Vec<u8>,
-    // Store offsets instead of pointers to avoid invalidation after resize
+    pub(crate) pe_header_offset: usize,
+    pub(crate) section_headers_offset: usize,
+    pub(crate) num_sections: u16,
+}
+
+#[derive(Copy, Clone)]
+pub(crate) struct PELayout {
     pub(crate) pe_header_offset: usize,
     pub(crate) optional_header_offset: usize,
     pub(crate) section_headers_offset: usize,
@@ -47,8 +52,7 @@ pub struct PEFile {
 }
 
 // PE/COFF on-disk header structs are byte-packed (no padding) per spec, and may
-// live at arbitrary byte offsets inside a `Vec<u8>` image, so `align_of` must be 1
-// for it to be sound to materialize references/pointers to them from the buffer.
+// live at arbitrary byte offsets inside a `Vec<u8>` image, so `align_of` must be 1.
 #[repr(C, packed)]
 #[derive(Copy, Clone)]
 pub(crate) struct DOSHeader {
@@ -143,12 +147,22 @@ pub(crate) struct SectionHeader {
     pub characteristics: u32,         // Characteristics
 }
 
+bun_core::impl_pod!(
+    DOSHeader,
+    PEHeader,
+    OptionalHeader64,
+    DataDirectory,
+    SectionHeader,
+);
+
 pub(crate) const PE_SIGNATURE: u32 = 0x0000_4550; // "PE\0\0"
 const DOS_SIGNATURE: u16 = 0x5A4D; // "MZ"
 const OPTIONAL_HEADER_MAGIC_64: u16 = 0x020B;
 
 // Section characteristics
+const IMAGE_SCN_CNT_CODE: u32 = 0x0000_0020;
 const IMAGE_SCN_CNT_INITIALIZED_DATA: u32 = 0x0000_0040;
+const IMAGE_SCN_MEM_EXECUTE: u32 = 0x2000_0000;
 const IMAGE_SCN_MEM_READ: u32 = 0x4000_0000;
 
 // Directory indices and DLL characteristics
@@ -158,32 +172,91 @@ const IMAGE_DLLCHARACTERISTICS_FORCE_INTEGRITY: u16 = 0x0080;
 pub const IMAGE_SUBSYSTEM_WINDOWS_GUI: u16 = 2;
 
 // Section name constant for exact comparison
-const BUN_SECTION_NAME: [u8; 8] = [b'.', b'b', b'u', b'n', 0, 0, 0, 0];
+pub(crate) const BUN_SECTION_NAME: [u8; 8] = [b'.', b'b', b'u', b'n', 0, 0, 0, 0];
+// A payload with compiled code: the pages that hold the code, and the data in front of them and behind them, without a gap.
+const BUN_DATA_SECTION_NAME: [u8; 8] = *b".bundata";
+const BUN_CODE_SECTION_NAME: [u8; 8] = *b".buncode";
 
-// Safe access helpers for unaligned views.
-// All header structs are `#[repr(C, packed)]` (align 1), so a bounds-checked byte
-// pointer into the image can be cast and dereferenced directly.
-fn view_at_const<T>(buf: &[u8], off: usize) -> Result<*const T, Error> {
-    if off + size_of::<T>() > buf.len() {
-        return Err(Error::OutOfBounds);
-    }
-    // SAFETY: bounds-checked above; pointer remains within `buf`
-    Ok(unsafe { buf.as_ptr().add(off).cast::<T>() })
+pub(crate) fn is_payload_section(section: &SectionHeader) -> bool {
+    [
+        BUN_SECTION_NAME,
+        BUN_DATA_SECTION_NAME,
+        BUN_CODE_SECTION_NAME,
+    ]
+    .contains(&section.name)
 }
 
-fn view_at_mut<T>(buf: &mut [u8], off: usize) -> Result<*mut T, Error> {
-    if off + size_of::<T>() > buf.len() {
-        return Err(Error::OutOfBounds);
+/// The sections of the payload, among the headers. A `.bun` section is all of one.
+fn find_payload_sections(sections: &[SectionHeader]) -> Option<Range<usize>> {
+    let first = sections.iter().position(is_payload_section)?;
+    if sections[first].name == BUN_SECTION_NAME {
+        return Some(first..first + 1);
     }
-    // SAFETY: bounds-checked above; pointer remains within `buf`
-    Ok(unsafe { buf.as_mut_ptr().add(off).cast::<T>() })
+    let continues = |(previous, next): &(&SectionHeader, &SectionHeader)| {
+        let end = previous.virtual_address.checked_add(previous.virtual_size);
+        is_payload_section(next) && end == Some(next.virtual_address)
+    };
+    let pairs = sections[first..].iter().zip(&sections[first + 1..]);
+    Some(first..first + 1 + pairs.take_while(continues).count())
+}
+
+struct PayloadSection {
+    name: [u8; 8],
+    characteristics: u32,
+    /// Relative to the start of the payload's first section.
+    range: Range<u32>,
+}
+
+impl PayloadSection {
+    fn whole(size: u32, holds_code: bool) -> PayloadSection {
+        PayloadSection {
+            name: BUN_SECTION_NAME,
+            characteristics: IMAGE_SCN_CNT_INITIALIZED_DATA
+                | IMAGE_SCN_MEM_READ
+                | if holds_code { IMAGE_SCN_MEM_EXECUTE } else { 0 },
+            range: 0..size,
+        }
+    }
+
+    fn split_at_code(size: u32, code: Range<u32>) -> Vec<PayloadSection> {
+        let data = |range: Range<u32>| PayloadSection {
+            name: BUN_DATA_SECTION_NAME,
+            characteristics: IMAGE_SCN_CNT_INITIALIZED_DATA | IMAGE_SCN_MEM_READ,
+            range,
+        };
+        let sections = [
+            data(0..code.start),
+            PayloadSection {
+                name: BUN_CODE_SECTION_NAME,
+                characteristics: IMAGE_SCN_CNT_CODE | IMAGE_SCN_MEM_READ | IMAGE_SCN_MEM_EXECUTE,
+                range: code.clone(),
+            },
+            data(code.end..size),
+        ];
+        sections
+            .into_iter()
+            .filter(|section| !section.range.is_empty())
+            .collect()
+    }
+}
+
+fn view_at<T: bun_core::Pod>(buf: &[u8], off: usize) -> Result<&T, Error> {
+    const { assert!(align_of::<T>() == 1) };
+    let bytes = (buf.get(off..off + size_of::<T>())).ok_or(Error::OutOfBounds)?;
+    Ok(&bun_core::cast_slice(bytes)[0])
+}
+
+fn view_at_mut<T: bun_core::Pod>(buf: &mut [u8], off: usize) -> Result<&mut T, Error> {
+    const { assert!(align_of::<T>() == 1) };
+    let bytes = (buf.get_mut(off..off + size_of::<T>())).ok_or(Error::OutOfBounds)?;
+    Ok(&mut bun_core::cast_slice_mut(bytes)[0])
 }
 
 fn is_pow2(x: u32) -> bool {
     x != 0 && (x & (x - 1)) == 0
 }
 
-fn align_up_u32(v: u32, a: u32) -> Result<u32, Error> {
+pub(crate) fn align_up_u32(v: u32, a: u32) -> Result<u32, Error> {
     if a == 0 {
         return Ok(v);
     }
@@ -212,27 +285,23 @@ fn align_up_usize(v: usize, a: usize) -> Result<usize, Error> {
 }
 
 impl PEFile {
-    // Helper methods to safely access headers using unaligned pointers
-    fn get_pe_header_mut(&mut self) -> Result<*mut PEHeader, Error> {
+    fn get_pe_header_mut(&mut self) -> Result<&mut PEHeader, Error> {
         view_at_mut::<PEHeader>(&mut self.data, self.pe_header_offset)
     }
 
-    fn get_optional_header_mut(&mut self) -> Result<*mut OptionalHeader64, Error> {
-        view_at_mut::<OptionalHeader64>(&mut self.data, self.optional_header_offset)
+    fn get_optional_header_mut(&mut self) -> Result<&mut OptionalHeader64, Error> {
+        let offset = self.pe_header_offset + size_of::<PEHeader>();
+        view_at_mut::<OptionalHeader64>(&mut self.data, offset)
     }
 
-    fn get_section_headers(&self) -> Result<&[SectionHeader], Error> {
+    pub(crate) fn get_section_headers(&self) -> Result<&[SectionHeader], Error> {
         let start = self.section_headers_offset;
         let size = size_of::<SectionHeader>() * self.num_sections as usize;
-        if start + size > self.data.len() {
-            return Err(Error::OutOfBounds);
-        }
-        // SAFETY: bounds-checked above; SectionHeader is #[repr(C, packed)] (align 1) POD.
-        let ptr = unsafe { self.data.as_ptr().add(start).cast::<SectionHeader>() };
-        // SAFETY: `[start, start + size)` lies within `self.data` per the check above; the
-        // bytes are initialized from the input PE image and SectionHeader is repr(C) Copy
-        // with no invalid bit patterns.
-        Ok(unsafe { slice::from_raw_parts(ptr, self.num_sections as usize) })
+        let bytes = self
+            .data
+            .get(start..start + size)
+            .ok_or(Error::OutOfBounds)?;
+        Ok(bun_core::cast_slice(bytes))
     }
 
     pub fn init(pe_data: &[u8]) -> Result<Box<PEFile>, Error> {
@@ -240,14 +309,17 @@ impl PEFile {
         let mut data: Vec<u8> = Vec::with_capacity(pe_data.len() + 64 * 1024);
         data.extend_from_slice(pe_data);
 
+        let layout = Self::layout_of(&data)?;
+        Ok(Box::new(Self::from_layout(data, layout)))
+    }
+
+    pub(crate) fn layout_of(data: &[u8]) -> Result<PELayout, Error> {
         // 2. Validate DOS header
         if data.len() < size_of::<DOSHeader>() {
             return Err(Error::InvalidPEFile);
         }
 
-        let dos_header = view_at_const::<DOSHeader>(&data, 0)?;
-        // SAFETY: validated bounds; offset 0 in Vec<u8> backing store
-        let dos_header = unsafe { &*dos_header };
+        let dos_header = view_at::<DOSHeader>(data, 0)?;
         if dos_header.e_magic != DOS_SIGNATURE {
             return Err(Error::InvalidDOSSignature);
         }
@@ -260,11 +332,9 @@ impl PEFile {
             return Err(Error::InvalidPEFile);
         }
 
-        // 3. Read PE header via viewAtMut
+        // 3. Read PE header
         let pe_off = dos_header.e_lfanew as usize;
-        let pe_header = view_at_mut::<PEHeader>(&mut data, pe_off)?;
-        // SAFETY: validated bounds above
-        let pe_header = unsafe { &mut *pe_header };
+        let pe_header = view_at::<PEHeader>(data, pe_off)?;
         if pe_header.signature != PE_SIGNATURE {
             return Err(Error::InvalidPESignature);
         }
@@ -281,9 +351,7 @@ impl PEFile {
         // 5. Read optional header
         let size_of_optional_header = pe_header.size_of_optional_header;
         let number_of_sections = pe_header.number_of_sections;
-        let optional_header = view_at_mut::<OptionalHeader64>(&mut data, optional_header_offset)?;
-        // SAFETY: validated bounds above
-        let optional_header = unsafe { &mut *optional_header };
+        let optional_header = view_at::<OptionalHeader64>(data, optional_header_offset)?;
         if optional_header.magic != OPTIONAL_HEADER_MAGIC_64 {
             return Err(Error::UnsupportedPEFormat);
         }
@@ -315,10 +383,7 @@ impl PEFile {
         let section_alignment = optional_header.section_alignment;
         for i in 0..num_sections as usize {
             let sh_off = section_headers_offset + i * size_of::<SectionHeader>();
-            // SAFETY: `sh_off + size_of::<SectionHeader>()` is within `data` per the
-            // `section_headers_offset + section_headers_size <= data.len()` check above.
-            let section =
-                unsafe { ptr::read_unaligned(data.as_ptr().add(sh_off).cast::<SectionHeader>()) };
+            let section: SectionHeader = crate::read_struct(&data[sh_off..]);
             let vs_effective = section.virtual_size.max(section.size_of_raw_data);
             section
                 .virtual_address
@@ -326,29 +391,33 @@ impl PEFile {
                 .ok_or(Error::Overflow)?;
         }
 
-        Ok(Box::new(PEFile {
-            data,
-            pe_header_offset: pe_off,
+        Ok(PELayout {
+            pe_header_offset: dos_header.e_lfanew as usize,
             optional_header_offset,
             section_headers_offset,
             num_sections,
-        }))
+        })
+    }
+
+    pub(crate) fn from_layout(data: Vec<u8>, layout: PELayout) -> PEFile {
+        PEFile {
+            data,
+            pe_header_offset: layout.pe_header_offset,
+            section_headers_offset: layout.section_headers_offset,
+            num_sections: layout.num_sections,
+        }
     }
 
     // deinit: Drop is automatic — Vec<u8> field freed; Box<PEFile> dropped by caller.
 
     /// Strip Authenticode signatures from the PE file
     pub(crate) fn strip_authenticode(&mut self) -> Result<(), Error> {
-        let opt = view_at_mut::<OptionalHeader64>(&mut self.data, self.optional_header_offset)?;
+        let opt = self.get_optional_header_mut()?;
 
         // Read Security directory (index 4)
-        // SAFETY: opt points into self.data at validated offset
-        let dd_ptr: *mut DataDirectory =
-            unsafe { ptr::addr_of_mut!((*opt).data_directories[IMAGE_DIRECTORY_ENTRY_SECURITY]) };
-        // SAFETY: dd_ptr is within the OptionalHeader64 struct
-        let sec_off_u32 = unsafe { (*dd_ptr).virtual_address }; // file offset (not RVA)
-        // SAFETY: dd_ptr is within the OptionalHeader64 struct (bounds-checked via view_at_mut)
-        let sec_size_u32 = unsafe { (*dd_ptr).size };
+        let security = opt.data_directories[IMAGE_DIRECTORY_ENTRY_SECURITY];
+        let sec_off_u32 = security.virtual_address; // file offset (not RVA)
+        let sec_size_u32 = security.size;
 
         if sec_off_u32 == 0 || sec_size_u32 == 0 {
             return Ok(()); // nothing to strip
@@ -390,27 +459,11 @@ impl PEFile {
             self.data.truncate(sec_off + tail_len);
         }
 
-        // Re-get pointers after resize
         let opt_after = self.get_optional_header_mut()?;
-        // SAFETY: opt_after points into self.data at validated offset
-        let dd_after: *mut DataDirectory = unsafe {
-            ptr::addr_of_mut!((*opt_after).data_directories[IMAGE_DIRECTORY_ENTRY_SECURITY])
-        };
 
         // Zero Security directory entry
-        // SAFETY: dd_after is within the OptionalHeader64 struct
-        unsafe {
-            (*dd_after).virtual_address = 0;
-            (*dd_after).size = 0;
-        }
-
-        // Clear FORCE_INTEGRITY bit if set
-        // SAFETY: opt_after points into self.data at validated offset
-        unsafe {
-            if ((*opt_after).dll_characteristics & IMAGE_DLLCHARACTERISTICS_FORCE_INTEGRITY) != 0 {
-                (*opt_after).dll_characteristics &= !IMAGE_DLLCHARACTERISTICS_FORCE_INTEGRITY;
-            }
-        }
+        opt_after.data_directories[IMAGE_DIRECTORY_ENTRY_SECURITY] = bun_core::ffi::zeroed();
+        opt_after.dll_characteristics &= !IMAGE_DLLCHARACTERISTICS_FORCE_INTEGRITY;
 
         // Recompute checksum (recommended)
         self.recompute_pe_checksum()?;
@@ -424,11 +477,9 @@ impl PEFile {
     }
 
     /// Recompute PE checksum according to Windows spec
-    fn recompute_pe_checksum(&mut self) -> Result<(), Error> {
-        let checksum_off = self.optional_header_offset + offset_of!(OptionalHeader64, checksum);
-
+    pub(crate) fn recompute_pe_checksum(&mut self) -> Result<(), Error> {
         // Zero checksum field before summing
-        self.data[checksum_off..checksum_off + 4].fill(0);
+        self.get_optional_header_mut()?.checksum = 0;
 
         let data = &self.data[..];
         let mut sum: u64 = 0;
@@ -451,63 +502,135 @@ impl PEFile {
         sum = (sum & 0xffff) + (sum >> 16);
         let final_sum: u32 = (sum as u32).wrapping_add(data.len() as u32);
 
-        let opt = self.get_optional_header_mut()?;
-        // SAFETY: opt points into self.data at validated offset
-        unsafe {
-            (*opt).checksum = final_sum;
-        }
+        self.get_optional_header_mut()?.checksum = final_sum;
         Ok(())
     }
 
-    /// Add a new section to the PE file for storing Bun module data
-    pub fn add_bun_section(&mut self, data_to_embed: &[u8]) -> Result<(), Error> {
-        // 1. Strip Authenticode (before any addition)
-        self.strip_authenticode()?;
-
-        // 2. Re-read PE/Optional (pointers may have moved due to resize in strip)
-        let opt = self.get_optional_header_mut()?;
-        // SAFETY: opt points into self.data at validated offset
-        // Capture the needed scalars from opt before re-borrowing self.data below.
-        let file_alignment = unsafe { (*opt).file_alignment };
-        // SAFETY: opt points into self.data at the offset validated by get_optional_header_mut
-        let section_alignment = unsafe { (*opt).section_alignment };
-
-        // 3. Duplicate .bun guard - compare all 8 bytes exactly
-        let section_headers = self.get_section_headers()?;
-        for section in section_headers {
-            if section.name[0..8] == BUN_SECTION_NAME {
-                return Err(Error::SectionExists);
-            }
+    /// `add_bun_section` puts the payload behind every other section in the headers, in the file and in memory. Where
+    /// something has been put behind it since, it stays and the file is refused.
+    fn remove_bun_section(&mut self) -> Result<(), Error> {
+        let sections = self.get_section_headers()?;
+        let Some(payload) = find_payload_sections(sections) else {
+            return Ok(());
+        };
+        let first = &sections[payload.start];
+        let (raw_start, address) = (first.pointer_to_raw_data, first.virtual_address);
+        let is_in_front = |section: &SectionHeader| {
+            let raw_end =
+                u64::from(section.pointer_to_raw_data) + u64::from(section.size_of_raw_data);
+            raw_end <= u64::from(raw_start) && section.virtual_address < address
+        };
+        let is_last =
+            payload.end == sections.len() && sections[..payload.start].iter().all(is_in_front);
+        if !is_last || raw_start as usize > self.data.len() {
+            return Err(Error::SectionExists);
         }
+        let (first_header, count) = (payload.start, payload.len());
+        crate::pe_unwind::remove_row(&mut self.data, address)?;
+        self.data.truncate(raw_start as usize);
+        let header_start = self.section_headers_offset + size_of::<SectionHeader>() * first_header;
+        self.data[header_start..][..size_of::<SectionHeader>() * count].fill(0);
+        self.num_sections -= count as u16;
+        self.get_pe_header_mut()?.number_of_sections = self.num_sections;
+        Ok(())
+    }
 
-        // Check if we can add another section
-        if self.num_sections >= 96 {
+    /// The least PointerToRawData among the sections that have data in the file. Without any: the end of the file.
+    fn first_raw_data(&self) -> Result<u32, Error> {
+        let end_of_file = u32::try_from(self.data.len()).expect("int cast");
+        Ok(self
+            .get_section_headers()?
+            .iter()
+            .filter(|section| section.size_of_raw_data > 0)
+            .map(|section| section.pointer_to_raw_data)
+            .fold(end_of_file, u32::min))
+    }
+
+    /// SizeOfHeaders with that many more sections. Where the data of the first section begins right behind the table, all
+    /// data moves back.
+    fn make_room_for_section_headers(&mut self, count: usize) -> Result<u32, Error> {
+        let section_count = self.num_sections as usize + count;
+        if section_count > 96 {
             // PE limit
             return Err(Error::TooManySections);
         }
-
-        // 4. Compute header slack requirement
-        let new_headers_end = self.section_headers_offset
-            + size_of::<SectionHeader>() * (self.num_sections as usize + 1);
-        let new_size_of_headers = align_up_u32(
-            u32::try_from(new_headers_end).expect("int cast"),
+        let file_alignment = self.get_optional_header_mut()?.file_alignment;
+        let headers_end = self.section_headers_offset + size_of::<SectionHeader>() * section_count;
+        let size_of_headers = align_up_u32(
+            u32::try_from(headers_end).expect("int cast"),
             file_alignment,
         )?;
+        if size_of_headers > self.first_raw_data()? {
+            crate::pe_ranges::make_room_for_section_headers(self, count)
+                .map_err(|_| Error::InsufficientHeaderSpace)?;
+        }
+        match size_of_headers <= self.first_raw_data()? {
+            true => Ok(size_of_headers),
+            false => Err(Error::InsufficientHeaderSpace),
+        }
+    }
 
-        // Determine first_raw (min PointerToRawData among sections with raw data, else data.len)
-        let mut first_raw: u32 = u32::try_from(self.data.len()).expect("int cast");
-        for section in section_headers {
-            if section.size_of_raw_data > 0 {
-                if section.pointer_to_raw_data < first_raw {
-                    first_raw = section.pointer_to_raw_data;
-                }
+    /// Adds the payload, behind its length, as the last section. `code`: where it holds compiled code. The pages that do
+    /// are a section of their own then, and executable; in a file whose table of sections has no room for that, the one
+    /// section is. On x64 the code gets unwind information too.
+    pub fn add_bun_section(
+        &mut self,
+        data_to_embed: &[u8],
+        code: Option<Range<u64>>,
+    ) -> Result<(), Error> {
+        // 1. Strip Authenticode (before any addition)
+        self.strip_authenticode()?;
+
+        // 2. Read the alignments
+        let opt = self.get_optional_header_mut()?;
+        let (file_alignment, section_alignment) = (opt.file_alignment, opt.section_alignment);
+
+        // 3. A template that is itself a compiled executable gives up its payload
+        self.remove_bun_section()?;
+
+        // Check for overflow before adding 8
+        if data_to_embed.len() > (u32::MAX - 8) as usize {
+            return Err(Error::Overflow);
+        }
+        let payload_len = u32::try_from(data_to_embed.len() + 8).expect("int cast"); // 8 for LE length prefix
+
+        // 4. Choose the sections and make room for their headers
+        let mut payload_sections = vec![PayloadSection::whole(payload_len, code.is_some())];
+        if let Some(code) = &code {
+            let pages = crate::pages_of_code(code, payload_len.into(), section_alignment.into());
+            let pages = pages.start as u32..pages.end as u32;
+            // A payload begins with data: its length.
+            if pages.start > 0 && !pages.is_empty() {
+                payload_sections = PayloadSection::split_at_code(payload_len, pages);
             }
         }
-
-        // Require new_size_of_headers <= first_raw
-        if new_size_of_headers > first_raw {
-            return Err(Error::InsufficientHeaderSpace);
+        let new_size_of_headers = match self.make_room_for_section_headers(payload_sections.len()) {
+            Err(Error::InsufficientHeaderSpace | Error::TooManySections)
+                if payload_sections.len() > 1 =>
+            {
+                payload_sections = vec![PayloadSection::whole(payload_len, true)];
+                self.make_room_for_section_headers(1)?
+            }
+            result => result?,
+        };
+        let code = code.filter(|code| !code.is_empty() && code.end <= data_to_embed.len() as u64);
+        if code.is_some() {
+            crate::pe_unwind::make_room_for_row(self, payload_sections.len())?;
         }
+        let row = match code {
+            Some(code) => crate::pe_unwind::NewRow::plan(&self.data)?.zip(Some(code)),
+            None => None,
+        };
+        let record_offset = align_up_u32(payload_len, 4)?;
+        let mut size = payload_len;
+        if let Some((row, _)) = &row {
+            let row_size = u32::try_from(row.size()).map_err(|_| Error::Overflow)?;
+            size = record_offset.checked_add(row_size).ok_or(Error::Overflow)?;
+            if let Some(last) = payload_sections.last_mut() {
+                last.range.end = size;
+            }
+        }
+        let section_headers = self.get_section_headers()?;
 
         // 5. Placement calculations
         // Recompute last_file_end and last_va_end after strip
@@ -526,13 +649,9 @@ impl PEFile {
             }
         }
 
-        // Check for overflow before adding 8
-        if data_to_embed.len() > (u32::MAX - 8) as usize {
-            return Err(Error::Overflow);
-        }
-        let payload_len = u32::try_from(data_to_embed.len() + 8).expect("int cast"); // 8 for LE length prefix
-        let raw_size = align_up_u32(payload_len, file_alignment)?;
+        let raw_size = align_up_u32(size, file_alignment)?;
         let new_va = align_up_u32(last_va_end, section_alignment)?;
+        let section_va_end = new_va.checked_add(size).ok_or(Error::Overflow)?;
         let new_raw = align_up_u32(last_file_end, file_alignment)?;
 
         // 6. Resize & zero only the new section area
@@ -540,31 +659,26 @@ impl PEFile {
         self.data.resize(new_file_size, 0);
         self.data[new_raw as usize..new_file_size].fill(0);
 
-        // 7. Write the new SectionHeader by byte copy
-        let sh = SectionHeader {
-            name: [b'.', b'b', b'u', b'n', 0, 0, 0, 0],
-            virtual_size: payload_len,
-            virtual_address: new_va,
-            size_of_raw_data: raw_size,
-            pointer_to_raw_data: new_raw,
-            pointer_to_relocations: 0,
-            pointer_to_line_numbers: 0,
-            number_of_relocations: 0,
-            number_of_line_numbers: 0,
-            characteristics: IMAGE_SCN_CNT_INITIALIZED_DATA | IMAGE_SCN_MEM_READ,
-        };
-
-        let new_sh_off =
-            self.section_headers_offset + size_of::<SectionHeader>() * self.num_sections as usize;
-        // Bounds check against first_raw (not file length)
-        if new_sh_off + size_of::<SectionHeader>() > first_raw as usize {
-            return Err(Error::InsufficientHeaderSpace);
+        // 7. Write the new SectionHeaders by byte copy
+        for section in &payload_sections {
+            let range = &section.range;
+            let sh = SectionHeader {
+                name: section.name,
+                virtual_size: range.end - range.start,
+                virtual_address: new_va + range.start,
+                size_of_raw_data: align_up_u32(range.end - range.start, file_alignment)?,
+                pointer_to_raw_data: new_raw + range.start,
+                pointer_to_relocations: 0,
+                pointer_to_line_numbers: 0,
+                number_of_relocations: 0,
+                number_of_line_numbers: 0,
+                characteristics: section.characteristics,
+            };
+            let new_sh_off = self.section_headers_offset
+                + size_of::<SectionHeader>() * self.num_sections as usize;
+            crate::write_struct(&mut self.data[new_sh_off..], &sh);
+            self.num_sections += 1;
         }
-        // SAFETY: bounds-checked above; SectionHeader is #[repr(C)] POD
-        let sh_bytes = unsafe {
-            slice::from_raw_parts((&raw const sh).cast::<u8>(), size_of::<SectionHeader>())
-        };
-        self.data[new_sh_off..new_sh_off + size_of::<SectionHeader>()].copy_from_slice(sh_bytes);
 
         // 8. Write payload
         // At data[new_raw ..]: write u64 LE length prefix, then data
@@ -575,34 +689,23 @@ impl PEFile {
             .copy_from_slice(data_to_embed);
 
         // 9. Update headers
-        // Get fresh pointers after resize
-        let pe_after = self.get_pe_header_mut()?;
-        // SAFETY: pe_after points into self.data at validated offset
-        unsafe {
-            (*pe_after).number_of_sections += 1;
+        self.get_pe_header_mut()?.number_of_sections = self.num_sections;
+
+        if let Some((row, code)) = row {
+            let address_of = |offset: u64| new_va + 8 + offset as u32;
+            let code = address_of(code.start)..address_of(code.end);
+            let end = new_va + record_offset;
+            let end_in_file = new_raw_usize + record_offset as usize;
+            row.write(&mut self.data, code, end, end_in_file)?;
         }
-        self.num_sections += 1;
 
         let opt_after = self.get_optional_header_mut()?;
-        // SAFETY: opt_after points into self.data at validated offset
-        unsafe {
-            // If opt.size_of_headers < new_size_of_headers
-            if (*opt_after).size_of_headers < new_size_of_headers {
-                (*opt_after).size_of_headers = new_size_of_headers;
-            }
-            // Calculate size_of_image: aligned end of last section
-            let section_va_end = new_va + sh.virtual_size;
-            (*opt_after).size_of_image =
-                align_up_u32(section_va_end, (*opt_after).section_alignment)?;
+        opt_after.size_of_headers = new_size_of_headers.max(opt_after.size_of_headers);
+        // Calculate size_of_image: aligned end of last section
+        opt_after.size_of_image = align_up_u32(section_va_end, opt_after.section_alignment)?;
 
-            // Security directory must be zero (signature invalidated by change)
-            let dd_ptr: *mut DataDirectory =
-                ptr::addr_of_mut!((*opt_after).data_directories[IMAGE_DIRECTORY_ENTRY_SECURITY]);
-            if (*dd_ptr).virtual_address != 0 || (*dd_ptr).size != 0 {
-                (*dd_ptr).virtual_address = 0;
-                (*dd_ptr).size = 0;
-            }
-        }
+        // Security directory must be zero (signature invalidated by change)
+        opt_after.data_directories[IMAGE_DIRECTORY_ENTRY_SECURITY] = bun_core::ffi::zeroed();
 
         // Do not touch size_of_initialized_data (leave as is)
 
@@ -611,13 +714,18 @@ impl PEFile {
         Ok(())
     }
 
+    /// Returns whether the file has changed.
+    pub fn write_payload_row(&mut self, row: &crate::pe_unwind::PayloadRow) -> Result<bool, Error> {
+        let has_changed = row.write(&mut self.data)?;
+        if has_changed {
+            self.recompute_pe_checksum()?;
+        }
+        Ok(has_changed)
+    }
+
     /// Set the Windows subsystem field in the optional header. Does not recompute the checksum.
     pub fn set_subsystem(&mut self, subsystem: u16) -> Result<(), Error> {
-        let opt = self.get_optional_header_mut()?;
-        // SAFETY: opt points into self.data at validated offset
-        unsafe {
-            (*opt).subsystem = subsystem;
-        }
+        self.get_optional_header_mut()?.subsystem = subsystem;
         Ok(())
     }
 
@@ -637,6 +745,129 @@ impl PEFile {
 // directly access the .bun section from the current process memory without
 // loading the entire executable.
 unsafe extern "C" {
+    // Not `safe fn`: the first call fills two plain statics, a race from two threads.
     pub fn Bun__getStandaloneModuleGraphPELength() -> u64;
     pub fn Bun__getStandaloneModuleGraphPEData() -> *mut u8;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Error::*;
+    use super::*;
+    use crate::image::Architecture;
+    use crate::pe_ranges::tests::{
+        edit_dos_header, edit_optional, edit_pe_header, edit_section, toy_pe,
+    };
+
+    fn assert_init_error(expected: Error, edit: impl FnOnce(&mut Vec<u8>)) {
+        let mut bytes = toy_pe(Architecture::X86_64);
+        edit(&mut bytes);
+        assert_eq!(PEFile::init(&bytes).err(), Some(expected));
+        assert_eq!(PEFile::layout_of(&bytes).err(), Some(expected));
+    }
+
+    #[test]
+    fn init_copies_bytes_and_layout() {
+        let bytes = toy_pe(Architecture::X86_64);
+        let layout = PEFile::layout_of(&bytes).unwrap();
+        assert_eq!(layout.pe_header_offset, size_of::<DOSHeader>());
+        assert_eq!(layout.optional_header_offset, 88);
+        assert_eq!(layout.section_headers_offset, 328);
+        assert_eq!(layout.num_sections, 7);
+
+        let file = PEFile::init(&bytes).unwrap();
+        assert!(file.data == bytes);
+        assert_eq!(file.pe_header_offset, layout.pe_header_offset);
+        assert_eq!(file.section_headers_offset, layout.section_headers_offset);
+        assert_eq!(file.num_sections, layout.num_sections);
+    }
+
+    #[test]
+    fn a_template_with_a_payload_gives_it_up() {
+        let bytes = toy_pe(Architecture::X86_64);
+        let with_payload = |template: &[u8], payload: &[u8]| {
+            let mut file = PEFile::init(template).unwrap();
+            file.add_bun_section(payload, None).unwrap();
+            file.data
+        };
+        let small = with_payload(&bytes, b"small");
+        let large = with_payload(&bytes, &[7; 100_000]);
+        assert!(small.len() < large.len());
+        assert!(with_payload(&large, b"small") == small);
+        assert!(with_payload(&small, &[7; 100_000]) == large);
+        assert_eq!(PEFile::layout_of(&small).unwrap().num_sections, 8);
+    }
+
+    #[test]
+    fn a_payload_with_a_section_behind_it_is_refused() {
+        let mut file = PEFile::init(&toy_pe(Architecture::X86_64)).unwrap();
+        file.add_bun_section(b"first", None).unwrap();
+        let mut bytes = file.data;
+        edit_section(&mut bytes, 7, |section| section.name = *b".other\0\0");
+        let mut file = PEFile::init(&bytes).unwrap();
+        file.add_bun_section(b"second", None).unwrap();
+        let mut bytes = file.data;
+        edit_section(&mut bytes, 7, |section| section.name = BUN_SECTION_NAME);
+        edit_section(&mut bytes, 8, |section| section.name = *b".other\0\0");
+        let mut file = PEFile::init(&bytes).unwrap();
+        assert_eq!(
+            file.add_bun_section(b"third", None).err(),
+            Some(SectionExists)
+        );
+    }
+
+    #[test]
+    fn init_rejects_malformed_dos_and_pe_headers() {
+        assert_init_error(InvalidPEFile, |bytes| bytes.truncate(32));
+        assert_init_error(InvalidDOSSignature, |bytes| {
+            edit_dos_header(bytes, |header| {
+                header.e_magic = 0;
+                header.e_lfanew = 0;
+            });
+        });
+        assert_init_error(InvalidPEFile, |bytes| {
+            edit_dos_header(bytes, |header| header.e_lfanew = 8);
+        });
+        assert_init_error(InvalidPEFile, |bytes| {
+            let file_size = bytes.len() as u32;
+            edit_dos_header(bytes, |header| header.e_lfanew = file_size);
+        });
+        assert_init_error(InvalidPESignature, |bytes| {
+            edit_pe_header(bytes, |header| {
+                header.signature = 0;
+                header.size_of_optional_header = 0;
+            });
+        });
+        assert_init_error(InvalidPEFile, |bytes| {
+            edit_pe_header(bytes, |header| header.size_of_optional_header = 16);
+            edit_optional(bytes, |optional| optional.magic = 0);
+        });
+    }
+
+    #[test]
+    fn init_rejects_malformed_optional_header_and_sections() {
+        assert_init_error(UnsupportedPEFormat, |bytes| {
+            edit_optional(bytes, |optional| {
+                optional.magic = 0x010b;
+                optional.file_alignment = 3;
+            });
+        });
+        assert_init_error(BadAlignment, |bytes| {
+            edit_optional(bytes, |optional| optional.file_alignment = 3);
+            edit_pe_header(bytes, |header| header.number_of_sections = 97);
+        });
+        assert_init_error(InvalidPEFile, |bytes| {
+            edit_optional(bytes, |optional| optional.section_alignment = 1024);
+        });
+        assert_init_error(TooManySections, |bytes| {
+            edit_pe_header(bytes, |header| header.number_of_sections = 97);
+        });
+        assert_init_error(InvalidPEFile, |bytes| {
+            let layout = PEFile::layout_of(bytes).unwrap();
+            bytes.truncate(layout.section_headers_offset + size_of::<SectionHeader>());
+        });
+        assert_init_error(Overflow, |bytes| {
+            edit_section(bytes, 0, |section| section.virtual_address = u32::MAX);
+        });
+    }
 }

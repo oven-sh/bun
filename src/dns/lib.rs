@@ -1,45 +1,317 @@
 #![warn(unused_must_use)]
 
 use core::ffi::c_int;
-use std::io::Write as _;
+use core::net::SocketAddr;
+#[cfg(not(windows))]
+use core::ptr::{self, NonNull};
+use core::sync::atomic::{AtomicU8, Ordering};
 
 use bun_core::String as BunString;
+#[cfg(not(windows))]
+use bun_core::ZStr;
+use bun_core::ip_address::IpText;
+use bun_dns_client::Error;
+use bun_errno::uv;
 // `bun_wyhash` exports `Wyhash11` (iterative init/update/final_ surface).
 // Hash is in-memory dedupe only — algorithm identity is not load-bearing.
 use bun_wyhash::Wyhash11 as Wyhash;
 
 // `libc` does not expose winsock types/constants on Windows; route every
-// `libc::AF_*` / `addrinfo` / `sockaddr_*` reference through this shim so
-// the body of this crate stays cfg-free.
+// `libc::AF_*` / `addrinfo` reference through this shim.
 #[cfg(not(windows))]
 mod sock {
-    // `addrinfo`/`freeaddrinfo` are re-exported from the crate root below;
-    // the rest are crate-internal.
+    pub use libc::addrinfo;
     pub(crate) use libc::{
-        AF_INET, AF_INET6, AF_UNIX, IPPROTO_TCP, IPPROTO_UDP, SOCK_DGRAM, SOCK_STREAM, sockaddr_un,
+        AF_INET, AF_INET6, IPPROTO_TCP, IPPROTO_UDP, SO_RCVBUF, SOCK_DGRAM, SOCK_STREAM,
+        SOL_SOCKET, TCP_NODELAY, freeaddrinfo, getaddrinfo, getnameinfo,
     };
-    pub use libc::{addrinfo, freeaddrinfo};
+    #[cfg(target_os = "freebsd")]
+    pub(crate) use libc::{IPPROTO_IPV6, IPV6_V6ONLY};
 }
 #[cfg(windows)]
 mod sock {
+    pub use bun_windows_sys::ws2_32::addrinfo;
     pub(crate) use bun_windows_sys::ws2_32::{
-        AF_INET, AF_INET6, AF_UNIX, IPPROTO_TCP, IPPROTO_UDP, SOCK_DGRAM, SOCK_STREAM,
+        AF_INET, AF_INET6, IPPROTO_IPV6, IPPROTO_TCP, IPPROTO_UDP, IPV6_V6ONLY, SO_RANDOMIZE_PORT,
+        SO_RCVBUF, SOCK_DGRAM, SOCK_STREAM, SOL_SOCKET, TCP_NODELAY, getnameinfo,
     };
-    pub use bun_windows_sys::ws2_32::{addrinfo, freeaddrinfo};
-    // Windows SDK ships <afunix.h> (SOCKADDR_UN) since win10_rs4 but neither
-    // windows-sys nor bun_windows_sys export it. Mirror the on-the-wire layout
-    // (`{ family: u16, path: [108]u8 }`) here so address_to_string stays
-    // cfg-free below.
-    #[repr(C)]
-    pub(crate) struct sockaddr_un {
-        pub sun_family: u16,
-        pub sun_path: [u8; 108],
+}
+
+pub mod os;
+
+pub use bun_dns_client::Family;
+#[cfg(windows)]
+pub use bun_sys::windows::AddrInfoList;
+pub use sock::addrinfo;
+
+/// What `getaddrinfo` returns.
+#[cfg(not(windows))]
+pub struct AddrInfoList(NonNull<addrinfo>);
+
+#[cfg(not(windows))]
+impl AddrInfoList {
+    /// `Err` is the `EAI_*` status, or 0 for an empty list.
+    pub fn lookup(
+        host: Option<&ZStr>,
+        service: Option<&ZStr>,
+        hints: Option<&addrinfo>,
+    ) -> Result<Self, c_int> {
+        let mut list = ptr::null_mut();
+        // SAFETY: each argument is null or valid for the call.
+        let status = unsafe {
+            sock::getaddrinfo(
+                host.map_or(ptr::null(), ZStr::as_ptr),
+                service.map_or(ptr::null(), ZStr::as_ptr),
+                hints.map_or(ptr::null(), ptr::from_ref),
+                &raw mut list,
+            )
+        };
+        // `list` is unspecified on failure.
+        match NonNull::new(list) {
+            Some(list) if status == 0 => Ok(Self(list)),
+            _ => Err(status),
+        }
+    }
+
+    pub fn addresses(&self) -> Addresses<'_> {
+        // SAFETY: live until `drop`.
+        Addresses(Some(unsafe { self.0.as_ref() }))
     }
 }
 
-// Re-export the cfg-dispatched addrinfo type + matching free so callers don't
-// duplicate the POSIX/Windows split (see dns_jsc::dns).
-pub use sock::{addrinfo, freeaddrinfo};
+#[cfg(not(windows))]
+impl Drop for AddrInfoList {
+    fn drop(&mut self) {
+        // SAFETY: from `getaddrinfo`.
+        unsafe { sock::freeaddrinfo(self.0.as_ptr()) }
+    }
+}
+
+/// Iterator over the bytes of each non-null `ai_addr` of a `getaddrinfo` result.
+#[cfg(not(windows))]
+#[derive(Clone)]
+pub struct Addresses<'a>(Option<&'a addrinfo>);
+
+#[cfg(not(windows))]
+impl<'a> Iterator for Addresses<'a> {
+    type Item = &'a [u8];
+
+    fn next(&mut self) -> Option<&'a [u8]> {
+        loop {
+            let entry = self.0?;
+            // SAFETY: `ai_next` is null or the next entry of the list.
+            self.0 = unsafe { entry.ai_next.as_ref() };
+            if !entry.ai_addr.is_null() {
+                let (addr, len) = (entry.ai_addr.cast::<u8>(), entry.ai_addrlen as usize);
+                // SAFETY: `getaddrinfo` initialized `ai_addrlen` bytes at `ai_addr`.
+                return Some(unsafe { core::slice::from_raw_parts(addr, len) });
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+mod eai {
+    use core::ffi::c_int;
+    pub(crate) use libc::{EAI_AGAIN as AGAIN, EAI_FAIL as FAIL, EAI_NONAME as NONAME};
+
+    // `libc` lacks these.
+    pub(crate) const ADDRFAMILY: c_int = if cfg!(target_os = "linux") { -9 } else { 1 };
+    pub(crate) const NODATA: c_int = if cfg!(target_os = "linux") { -5 } else { 7 };
+    // Linux has neither, and no status above 0.
+    pub(crate) const BADHINTS: c_int = 12;
+    pub(crate) const PROTOCOL: c_int = 13;
+    #[cfg(target_env = "gnu")]
+    pub(crate) const IDN_ENCODE: c_int = -105;
+}
+#[cfg(windows)]
+mod eai {
+    pub(crate) use bun_windows_sys::ws2_32::{
+        EAI_AGAIN as AGAIN, EAI_FAIL as FAIL, EAI_NONAME as NONAME,
+    };
+    pub(crate) const NODATA: core::ffi::c_int = bun_windows_sys::Win32Error::WSANO_DATA.0 as _;
+}
+
+/// `status` is an `EAI_*`, or 0.
+#[cfg(unix)]
+pub fn getaddrinfo_error(status: c_int) -> Option<Error> {
+    Some(match status {
+        0 => return None,
+        // https://github.com/nodejs/node/blob/2eff28fb7a93d3f672f80b582f664a7c701569fb/lib/internal/errors.js#L807-L815
+        eai::NODATA | eai::NONAME => Error::ENOTFOUND,
+        eai::ADDRFAMILY | libc::EAI_FAMILY => Error::EBADFAMILY,
+        eai::AGAIN => Error::EAI_AGAIN,
+        eai::FAIL => Error::EBADRESP,
+        #[cfg(target_env = "gnu")]
+        eai::IDN_ENCODE => Error::EBADSTR,
+        libc::EAI_BADFLAGS => Error::EBADFLAGS,
+        libc::EAI_MEMORY => Error::ENOMEM,
+        libc::EAI_SERVICE => Error::ESERVICE,
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        libc::EAI_SOCKTYPE => Error::ECONNREFUSED,
+        libc::EAI_SYSTEM => Error::ESERVFAIL,
+        _ => Error::ENOTIMP,
+    })
+}
+
+/// `status` is an `EAI_*`, or 0.
+#[cfg(windows)]
+pub fn getaddrinfo_error(status: c_int) -> Option<Error> {
+    use bun_windows_sys::ws2_32;
+    Some(match status {
+        0 => return None,
+        eai::AGAIN => Error::EAI_AGAIN,
+        ws2_32::EAI_BADFLAGS => Error::EBADFLAGS,
+        ws2_32::EAI_FAMILY => Error::EBADFAMILY,
+        ws2_32::EAI_MEMORY => Error::ENOMEM,
+        ws2_32::EAI_SERVICE => Error::ESERVICE,
+        ws2_32::EAI_SOCKTYPE => Error::ECONNREFUSED,
+        ws2_32::WSA_E_CANCELLED => Error::ECANCELLED,
+        _ => Error::ENOTFOUND,
+    })
+}
+
+/// Reads `errno`. https://github.com/nodejs/node/blob/v26.12.1/deps/uv/src/unix/getaddrinfo.c#L39-L92
+#[cfg(unix)]
+fn to_uv_error(status: c_int) -> c_int {
+    match status {
+        eai::ADDRFAMILY => uv::UV_EAI_ADDRFAMILY,
+        eai::AGAIN => uv::UV_EAI_AGAIN,
+        libc::EAI_BADFLAGS => uv::UV_EAI_BADFLAGS,
+        libc::EAI_FAMILY => uv::UV_EAI_FAMILY,
+        libc::EAI_MEMORY => uv::UV_EAI_MEMORY,
+        eai::NODATA => uv::UV_EAI_NODATA,
+        eai::NONAME => uv::UV_EAI_NONAME,
+        libc::EAI_OVERFLOW => uv::UV_EAI_OVERFLOW,
+        libc::EAI_SERVICE => uv::UV_EAI_SERVICE,
+        libc::EAI_SOCKTYPE => uv::UV_EAI_SOCKTYPE,
+        eai::BADHINTS => uv::UV_EAI_BADHINTS,
+        eai::PROTOCOL => uv::UV_EAI_PROTOCOL,
+        libc::EAI_SYSTEM if bun_sys::last_errno() != 0 => -bun_sys::last_errno(),
+        _ => uv::UV_EAI_FAIL,
+    }
+}
+
+/// https://github.com/nodejs/node/blob/v26.12.1/deps/uv/src/win/getaddrinfo.c#L35-L48
+#[cfg(windows)]
+fn to_uv_error(status: c_int) -> c_int {
+    use bun_windows_sys::ws2_32;
+    match status {
+        eai::AGAIN => uv::UV_EAI_AGAIN,
+        ws2_32::EAI_BADFLAGS => uv::UV_EAI_BADFLAGS,
+        eai::FAIL => uv::UV_EAI_FAIL,
+        ws2_32::EAI_FAMILY => uv::UV_EAI_FAMILY,
+        ws2_32::EAI_MEMORY => uv::UV_EAI_MEMORY,
+        // libuv has `UV_ENOENT`.
+        eai::NODATA => uv::UV_EAI_NODATA,
+        eai::NONAME => uv::UV_EAI_NONAME,
+        ws2_32::EAI_SERVICE => uv::UV_EAI_SERVICE,
+        ws2_32::EAI_SOCKTYPE => uv::UV_EAI_SOCKTYPE,
+        ws2_32::WSA_E_CANCELLED => uv::UV_EAI_CANCELED,
+        _ => match bun_errno::uv_translate_sys_error(status) {
+            // As `getaddrinfo_error`.
+            uv::UV_UNKNOWN => uv::UV_EAI_NONAME,
+            error => error,
+        },
+    }
+}
+
+/// Why the system's resolver gave no address.
+#[derive(Clone, Copy)]
+pub struct AddrInfoError {
+    pub error: Error,
+    /// The `UV_E*` that Node.js has for it.
+    pub uv: c_int,
+}
+
+impl AddrInfoError {
+    pub const NOT_FOUND: Self = Self {
+        error: Error::ENOTFOUND,
+        uv: uv::UV_EAI_NONAME,
+    };
+
+    /// As [`getaddrinfo_error`]. Reads `errno`.
+    pub fn new(status: c_int) -> Option<Self> {
+        Some(Self {
+            error: getaddrinfo_error(status)?,
+            uv: to_uv_error(status),
+        })
+    }
+}
+
+/// As the system gives them. UTF-8 on Windows.
+pub struct NameInfo {
+    pub host: Vec<u8>,
+    pub service: Vec<u8>,
+}
+
+impl NameInfo {
+    const NI_MAXHOST: usize = 1025;
+    const NI_MAXSERV: usize = 32;
+
+    /// Blocks. `Err` is a `UV_E*`.
+    #[cfg(unix)]
+    pub fn lookup(address: &Address) -> Result<Self, c_int> {
+        let address = address.as_bytes();
+        let (mut host, mut service) = ([0u8; Self::NI_MAXHOST], [0u8; Self::NI_MAXSERV]);
+        // SAFETY: each buffer is passed with its length.
+        let status = unsafe {
+            sock::getnameinfo(
+                address.as_ptr().cast(),
+                address.len() as _,
+                host.as_mut_ptr().cast(),
+                host.len() as _,
+                service.as_mut_ptr().cast(),
+                service.len() as _,
+                libc::NI_NAMEREQD,
+            )
+        };
+        if status != 0 {
+            return Err(to_uv_error(status));
+        }
+        let [host, service] = [&host[..], &service].map(|it| bun_core::slice_to_nul(it).to_vec());
+        Ok(Self { host, service })
+    }
+
+    /// Blocks. `Err` is a `UV_E*`.
+    #[cfg(windows)]
+    pub fn lookup(address: &Address) -> Result<Self, c_int> {
+        use bun_core::strings::{index_of_scalar, to_utf8_alloc};
+        use bun_windows_sys::ws2_32::{GetNameInfoW, NI_NAMEREQD, ensure_started};
+
+        ensure_started();
+        let address = address.as_bytes();
+        let (mut host, mut service) = ([0u16; Self::NI_MAXHOST], [0u16; Self::NI_MAXSERV]);
+        // SAFETY: each buffer is passed with its length.
+        let status = unsafe {
+            GetNameInfoW(
+                address.as_ptr().cast(),
+                address.len() as _,
+                host.as_mut_ptr(),
+                host.len() as _,
+                service.as_mut_ptr(),
+                service.len() as _,
+                NI_NAMEREQD,
+            )
+        };
+        if status != 0 {
+            return Err(to_uv_error(status));
+        }
+        let [host, service] = [&host[..], &service]
+            .map(|it| to_utf8_alloc(&it[..index_of_scalar(it, 0).unwrap_or(it.len())]));
+        Ok(Self { host, service })
+    }
+}
+
+/// What [`getaddrinfo_error`] takes for the `EAI_*` called `name`.
+pub fn getaddrinfo_status_by_name(name: &[u8]) -> Option<c_int> {
+    match name {
+        b"EAI_AGAIN" => Some(eai::AGAIN),
+        b"EAI_FAIL" => Some(eai::FAIL),
+        b"EAI_NONAME" => Some(eai::NONAME),
+        _ => None,
+    }
+}
 
 #[cfg(windows)]
 pub const AI_V4MAPPED: c_int = 2048;
@@ -64,25 +336,6 @@ pub struct GetAddrInfo {
 }
 
 impl GetAddrInfo {
-    pub fn clone(&self) -> GetAddrInfo {
-        GetAddrInfo {
-            name: Box::<[u8]>::from(&*self.name),
-            port: self.port,
-            options: self.options,
-        }
-    }
-
-    pub fn to_cares(&self) -> bun_cares_sys::c_ares_draft::AddrInfo_hints {
-        let mut hints: bun_cares_sys::c_ares_draft::AddrInfo_hints = bun_core::ffi::zeroed();
-
-        hints.ai_family = self.options.family.to_libc();
-        hints.ai_socktype = self.options.socktype.to_libc();
-        hints.ai_protocol = self.options.protocol.to_libc();
-        hints.ai_flags = self.options.flags;
-
-        hints
-    }
-
     pub fn hash(&self) -> u64 {
         let mut hasher = Wyhash::init(0);
         hasher.update(&self.port.to_ne_bytes());
@@ -135,7 +388,11 @@ impl Options {
 
         let mut hints: sock::addrinfo = bun_core::ffi::zeroed();
 
-        hints.ai_family = self.family.to_libc();
+        hints.ai_family = match self.family {
+            Family::Unspecified => 0,
+            Family::Inet => sock::AF_INET,
+            Family::Inet6 => sock::AF_INET6,
+        };
         hints.ai_socktype = self.socktype.to_libc();
         hints.ai_protocol = self.protocol.to_libc();
         hints.ai_flags = self.flags;
@@ -165,16 +422,6 @@ pub enum OptionsFromJsError {
     InvalidProtocol,
     InvalidBackend,
     InvalidFlags,
-    InvalidOptions,
-    JSError,
-}
-
-#[repr(u8)]
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub enum Family {
-    Unspecified,
-    Inet,
-    Inet6,
 }
 
 bun_core::comptime_string_map! {
@@ -185,16 +432,6 @@ bun_core::comptime_string_map! {
         b"ipv6" => Family::Inet6,
         b"any"  => Family::Unspecified,
     };
-}
-
-impl Family {
-    pub(crate) fn to_libc(self) -> i32 {
-        match self {
-            Family::Unspecified => 0,
-            Family::Inet => sock::AF_INET,
-            Family::Inet6 => sock::AF_INET6,
-        }
-    }
 }
 
 #[repr(u8)]
@@ -275,9 +512,7 @@ impl Backend {
         Backend::System
     }
 
-    // Android: c-ares can't discover nameservers (no /etc/resolv.conf,
-    // no JNI for ares_library_init_android). bionic getaddrinfo proxies
-    // through netd which knows the real resolvers.
+    // Android: the nameservers are known to netd, which bionic's getaddrinfo asks.
     #[cfg(all(not(any(target_os = "macos", windows)), target_os = "android"))]
     pub const fn default() -> Backend {
         Backend::System
@@ -293,129 +528,35 @@ pub type Address = bun_sys::net::Address;
 
 pub struct GetAddrInfoResult {
     pub address: Address,
-    pub ttl: i32,
+    pub ttl: u32,
 }
 
 pub type ResultList = Vec<GetAddrInfoResult>;
 
-pub enum ResultAny {
-    Addrinfo(*mut sock::addrinfo),
-    List(ResultList),
-}
-
-impl Drop for ResultAny {
-    fn drop(&mut self) {
-        match self {
-            ResultAny::Addrinfo(addrinfo) => {
-                if !addrinfo.is_null() {
-                    // SAFETY: addrinfo was allocated by C getaddrinfo (see LIFETIMES.tsv)
-                    unsafe { sock::freeaddrinfo(*addrinfo) };
-                }
-            }
-            ResultAny::List(_list) => {
-                // Vec drops itself
-            }
-        }
-    }
-}
-
-impl GetAddrInfoResult {
-    pub fn to_list(addrinfo: &sock::addrinfo) -> ResultList {
-        let mut list = ResultList::with_capacity(addr_info_count(addrinfo) as usize);
-
-        let mut addr: *const sock::addrinfo = addrinfo;
-        while !addr.is_null() {
-            // SAFETY: addr is non-null, points into the getaddrinfo result chain
-            let a = unsafe { &*addr };
-            if let Some(r) = Self::from_addr_info(a) {
-                list.push(r);
-            }
-            addr = a.ai_next;
-        }
-
-        list
-    }
-
-    pub fn from_addr_info(addrinfo: &sock::addrinfo) -> Option<GetAddrInfoResult> {
-        let sockaddr = addrinfo.ai_addr;
-        if sockaddr.is_null() {
-            return None;
-        }
-        Some(GetAddrInfoResult {
-            // SAFETY: `ai_addr` is non-null and points to a valid sockaddr per
-            // getaddrinfo's contract. `.cast()` erases the nominal-type
-            // mismatch on Windows (ws2_32::sockaddr ↔ the libuv-sys mirror
-            // `bun_sys::posix::sockaddr` routes to) — both are the 16-byte
-            // ws2def.h `SOCKADDR`.
-            address: unsafe { Address::init_posix(sockaddr.cast()) },
-            // no TTL in POSIX getaddrinfo()
-            ttl: 0,
-        })
-    }
+pub fn to_result_list(addr_info: &AddrInfoList) -> ResultList {
+    let addresses = addr_info.addresses();
+    let mut list = ResultList::with_capacity(addresses.clone().count());
+    list.extend(addresses.map(|address| GetAddrInfoResult {
+        address: Address::from_bytes(address),
+        // no TTL in POSIX getaddrinfo()
+        ttl: 0,
+    }));
+    list
 }
 
 pub fn address_to_string(address: &Address) -> BunString {
-    // Reshaped — bun_sys::net::Address exposes family()/as_in4()/
-    // as_in6() rather than .in/.in6/.un union views.
-    match address.family() {
-        sock::AF_INET => {
-            let v4 = address.as_in4().unwrap(); // family() just checked
-            let bytes: [u8; 4] = v4.sin_addr.s_addr.to_ne_bytes();
-            BunString::create_format(format_args!(
-                "{}.{}.{}.{}",
-                bytes[0], bytes[1], bytes[2], bytes[3]
-            ))
-        }
-        sock::AF_INET6 => {
-            let v6 = address.as_in6().unwrap(); // family() just checked
-            // Render the bare address directly via ares_inet_ntop, then
-            // re-append the `%scope_id` suffix for nonzero scope (e.g. fe80::
-            // link-local from getaddrinfo) — ntop only sees the 16 raw addr
-            // bytes and cannot emit it itself.
-            let mut buf = [0u8; 64]; // >= INET6_ADDRSTRLEN (46) + "%4294967295" (11)
-            // SAFETY: sin6_addr is a valid in6_addr; buf len fits INET6_ADDRSTRLEN.
-            let n = match unsafe {
-                bun_cares_sys::ntop(sock::AF_INET6, (&raw const v6.sin6_addr).cast(), &mut buf)
-            } {
-                Some(s) => s.len(),
-                None => return BunString::EMPTY,
-            };
-            let len = if v6.sin6_scope_id != 0 {
-                let mut cursor = &mut buf[n..];
-                let before = cursor.len();
-                // 64 - 46 = 18 > len("%4294967295") = 11, cannot truncate.
-                let _ = write!(cursor, "%{}", v6.sin6_scope_id);
-                n + (before - cursor.len())
-            } else {
-                n
-            };
-            BunString::clone_latin1(&buf[..len])
-        }
-        sock::AF_UNIX => {
-            // Unix sockets exist on every target Bun ships (Windows 10 rs4+
-            // included), so no cfg.
-            // SAFETY: family() == AF_UNIX; sockaddr_storage is >= sizeof(sockaddr_un).
-            let un = unsafe { &*address.as_sockaddr().cast::<sock::sockaddr_un>() };
-            // SAFETY: reinterpreting [c_char; N] as [u8; N] (same size/align).
-            let path: &[u8] = unsafe {
-                core::slice::from_raw_parts(un.sun_path.as_ptr().cast::<u8>(), un.sun_path.len())
-            };
-            BunString::clone_latin1(path)
-        }
-        _ => BunString::EMPTY,
+    #[cfg(unix)]
+    if let Some(un) = address.as_un() {
+        return BunString::clone_latin1(bun_core::slice_as_bytes(&un.sun_path));
     }
-}
-
-pub fn addr_info_count(addrinfo: &sock::addrinfo) -> u32 {
-    let mut count: u32 = 1;
-    let mut current: *mut sock::addrinfo = addrinfo.ai_next;
-    while !current.is_null() {
-        // SAFETY: current is non-null, points into the getaddrinfo result chain
-        let cur = unsafe { &*current };
-        count += (!cur.ai_addr.is_null()) as u32;
-        current = cur.ai_next;
+    match address.to_socket_addr() {
+        Some(SocketAddr::V6(v6)) if v6.scope_id() != 0 => {
+            let ip = IpText::new((*v6.ip()).into());
+            BunString::create_format(format_args!("{ip}%{}", v6.scope_id()))
+        }
+        Some(address) => BunString::clone_latin1(&IpText::new(address.ip())),
+        None => BunString::EMPTY,
     }
-    count
 }
 
 // ──────────────────────────────────────────────────────────────────────────
@@ -458,18 +599,34 @@ impl Order {
 
     pub fn from_string_or_die(order: &[u8]) -> Order {
         Self::from_string(order).unwrap_or_else(|| {
-            bun_core::pretty_errorln!("<r><red>error<r><d>:<r> Invalid DNS result order.");
+            bun_core::pretty_errorln!(
+                "<r><red>error<r><d>:<r> Invalid --dns-result-order: {}. Must be \"verbatim\", \"ipv4first\" or \"ipv6first\"",
+                bun_core::fmt::quote(order)
+            );
             bun_core::Global::exit(1)
         })
     }
+
+    /// The address family `fetch()` and `Bun.connect()` dial first. Process-wide, like the DNS cache they share, and set only by the CLI flag and the main thread.
+    pub fn for_connect() -> Order {
+        match CONNECT_ORDER.load(Ordering::SeqCst) {
+            4 => Order::Ipv4first,
+            6 => Order::Ipv6first,
+            _ => Order::Verbatim,
+        }
+    }
+
+    pub fn set_for_connect(order: Order) {
+        CONNECT_ORDER.store(order as u8, Ordering::SeqCst);
+    }
 }
 
+static CONNECT_ORDER: AtomicU8 = AtomicU8::new(Order::Verbatim as u8);
+
 /// A numeric address, or a host name within the RFC 1035 limits made of the bytes
-/// c-ares allows in one (`ares_is_hostnamech`) or of non-ASCII bytes (UTF-8 mDNS names).
+/// `bun_dns_client` allows in one or of non-ASCII bytes (UTF-8 mDNS names).
 pub fn is_valid_hostname(name: &[u8]) -> bool {
-    fn is_hostname_byte(b: u8) -> bool {
-        b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'/' | b'*') || !b.is_ascii()
-    }
+    let is_hostname_byte = |b: u8| bun_dns_client::is_hostname_byte(b) || !b.is_ascii();
     if name.is_empty() || bun_core::strings::contains_char(name, 0) {
         return false;
     }
@@ -484,57 +641,29 @@ pub fn is_valid_hostname(name: &[u8]) -> bool {
         .all(|label| (1..=63).contains(&label.len()) && label.iter().all(|&b| is_hostname_byte(b)))
 }
 
-/// The process-wide DNS
-/// cache lives in `bun_runtime` (it owns libinfo/libuv worker threads + JSC
-/// stat counters). Lower-tier crates (`bun_http`, `bun_install`) reach it via
-/// the link-time `Bun__addrinfo_*` family — same mechanism usockets C uses —
-/// rather than a `bun_runtime` crate dep, which would cycle.
-pub mod internal {
-    use core::ffi::c_void;
-
+/// UTS #46 ToASCII. `None` if `name` is already ASCII or does not convert to a valid host name.
+#[cfg(windows)]
+pub fn to_ascii(name: &[u8]) -> Option<Vec<u8>> {
     unsafe extern "C" {
-        // Defined in `bun_runtime::dns_jsc::internal` alongside the other
-        // `Bun__addrinfo_*` exports; resolved at link time.
-        fn Bun__addrinfo_registerQuic(request: *mut c_void, pc: *mut c_void);
+        /// Empty when `domain` does not convert.
+        safe fn Bun__idnaToASCII(domain: &BunString) -> BunString;
     }
-
-    unsafe extern "Rust" {
-        /// `bun.dns.internal.prefetch` — kick off an async DNS resolution for
-        /// `(hostname, port)` so the result is cached by the time the connect
-        /// path needs it. The resolver/event-loop machinery lives in
-        /// `bun_runtime::dns_jsc::internal::prefetch`; lower-tier crates
-        /// (`bun_install`) reach it via this link-time extern to avoid a crate
-        /// cycle. Defined `#[no_mangle]` in `bun_runtime::dns_jsc`.
-        fn __bun_dns_prefetch(loop_: *mut c_void, hostname: *const u8, len: usize, port: u16);
+    if name.len() > AddrInfoList::MAX_NAME_LEN || bun_core::strings::is_all_ascii(name) {
+        return None;
     }
+    let ascii = Bun__idnaToASCII(&bun_core::StringView::borrow_utf8(name)).to_owned_slice();
+    let is_dns_name =
+        bun_core::ip_address::to_ip_address(&ascii).is_none() && !has_numeric_last_label(&ascii);
+    (is_dns_name && is_valid_hostname(&ascii)).then_some(ascii)
+}
 
-    #[inline]
-    pub fn prefetch<L>(loop_: *mut L, hostname: &[u8], port: u16) {
-        // SAFETY: link-time extern; `hostname` is NUL-terminated and live for
-        // the call. Prefetch is a perf hint — the body short-circuits if no
-        // resolver is available.
-        unsafe {
-            __bun_dns_prefetch(
-                loop_.cast::<c_void>(),
-                hostname.as_ptr(),
-                hostname.len(),
-                port,
-            )
-        }
-    }
-
-    /// Register `pc` to be notified when the addrinfo `request` resolves.
-    /// Mirrors `us_getaddrinfo_set` for the QUIC client connect path, which
-    /// has no `us_connecting_socket_t` to hang the callback on.
-    ///
-    /// SAFETY: `request` must be the live addrinfo request handle returned by
-    /// `us_quic_pending_connect_addrinfo`; `pc` must be a live
-    /// `bun_http::H3::PendingConnect` that stays valid until its
-    /// `on_dns_resolved[_threadsafe]` fires.
-    #[inline]
-    pub unsafe fn register_quic(request: *mut c_void, pc: *mut c_void) {
-        // SAFETY: forwarded to the runtime export; both pointers are opaque on
-        // this side of the crate boundary and re-typed by the callee.
-        unsafe { Bun__addrinfo_registerQuic(request, pc) }
+/// https://url.spec.whatwg.org/#ends-in-a-number-checker
+#[cfg(windows)]
+fn has_numeric_last_label(name: &[u8]) -> bool {
+    let name = name.strip_suffix(b".").unwrap_or(name);
+    let last_dot = bun_core::strings::last_index_of_char(name, b'.');
+    match &name[last_dot.map_or(0, |dot| dot + 1)..] {
+        [b'0', b'x', digits @ ..] => digits.iter().all(u8::is_ascii_hexdigit),
+        digits => digits.iter().all(u8::is_ascii_digit),
     }
 }

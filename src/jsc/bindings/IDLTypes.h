@@ -71,7 +71,7 @@ struct IDLType {
 struct IDLNull : IDLType<std::nullptr_t> {
 };
 
-// See also: Bun::IDLRawAny, Bun::Bindgen::IDLStrongAny
+// See also: Bun::Bindgen::IDLRawAny
 struct IDLAny : IDLType<JSC::Strong<JSC::Unknown>> {
     // SequenceStorageType must be left as JSC::Strong<JSC::Unknown>; otherwise
     // IDLSequence<IDLAny> would yield a Vector<JSC::JSValue>, whose contents
@@ -199,10 +199,6 @@ template<typename T> struct IDLWrapper : IDLType<RefPtr<T>> {
 };
 
 template<typename T> struct IDLInterface : IDLWrapper<T> {
-};
-template<typename T> struct IDLCallbackInterface : IDLWrapper<T> {
-};
-template<typename T> struct IDLCallbackFunction : IDLWrapper<T> {
 };
 
 template<typename T> struct IDLDictionary : IDLType<T> {

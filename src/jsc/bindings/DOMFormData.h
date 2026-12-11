@@ -30,7 +30,7 @@
 
 #pragma once
 
-#include "ContextDestructionObserver.h"
+#include "ExceptionOr.h"
 #include <variant>
 #include <wtf/RefCounted.h>
 #include <wtf/text/WTFString.h>
@@ -40,19 +40,14 @@ namespace WebCore {
 
 class ScriptExecutionContext;
 
-template<typename> class ExceptionOr;
 class HTMLElement;
 class HTMLFormElement;
 DECLARE_ALLOCATOR_WITH_HEAP_IDENTIFIER(DOMFormData);
 
-class DOMFormData : public RefCounted<DOMFormData>, public ContextDestructionObserver {
+class DOMFormData : public RefCounted<DOMFormData> {
     WTF_DEPRECATED_MAKE_FAST_ALLOCATED_WITH_HEAP_IDENTIFIER(DOMFormData, DOMFormData);
 
 public:
-    // ContextDestructionObserver.
-    void ref() const final { RefCounted::ref(); }
-    void deref() const final { RefCounted::deref(); }
-
     using FormDataEntryValue = std::variant<String, RefPtr<Blob>>;
 
     struct Item {
@@ -60,24 +55,22 @@ public:
         FormDataEntryValue data;
     };
 
-    static Ref<DOMFormData> create(ScriptExecutionContext*);
-    static Ref<DOMFormData> create(ScriptExecutionContext*, const StringView& urlEncodedString);
+    static Ref<DOMFormData> create();
+    static ExceptionOr<Ref<DOMFormData>> create(StringView urlEncodedString);
 
     const Vector<Item>& items() const { return m_items; }
 
-    void append(const String& name, const String& value);
-    void append(const String& name, RefPtr<Blob>, const String& filename = {});
+    ExceptionOr<void> append(const String& name, const String& value);
+    ExceptionOr<void> append(const String& name, RefPtr<Blob>, const String& filename = {});
     void remove(const StringView name);
     std::optional<FormDataEntryValue> get(const StringView name);
     Vector<FormDataEntryValue> getAll(const StringView name);
     bool has(const StringView name);
-    void set(const String& name, const String& value);
-    void set(const String& name, RefPtr<Blob>, const String& filename = {});
+    ExceptionOr<void> set(const String& name, const String& value);
+    ExceptionOr<void> set(const String& name, RefPtr<Blob>, const String& filename = {});
 
     size_t count() const { return m_items.size(); }
     size_t memoryCost() const;
-
-    String toURLEncodedString();
 
     class Iterator {
     public:
@@ -92,9 +85,10 @@ public:
     Iterator createIterator(const ScriptExecutionContext* context) { return Iterator { *this }; }
 
 private:
-    explicit DOMFormData(ScriptExecutionContext*);
+    DOMFormData() = default;
 
-    void set(const String& name, Item&&);
+    ExceptionOr<void> appendItem(Item&&);
+    ExceptionOr<void> set(const String& name, Item&&);
 
     Vector<Item> m_items;
 };

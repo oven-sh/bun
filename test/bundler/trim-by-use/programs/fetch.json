@@ -1,0 +1,1 @@
+{ "features": ["Fetch", "HttpClient", "FetchHttp3", "BundledRootCerts"] }

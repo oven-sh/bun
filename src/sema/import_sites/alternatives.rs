@@ -5806,7 +5806,9 @@ impl Follower<'_, '_, '_> {
                 },
                 Held::Url(name) => match keys? {
                     [key] if key == b"href" => vec![Held::Text(href_of(name))],
-                    [key] if key == b"pathname" => vec![Held::Text(name.clone())],
+                    [key] if key == b"pathname" && !has_escapes_in_url(name) => {
+                        vec![Held::Text(name.clone())]
+                    }
                     _ => return None,
                 },
                 Held::Resolved(name, ResolvedForm::UrlObject) => match keys? {
@@ -8085,6 +8087,16 @@ fn is_changed_by_trim(text: &Text) -> bool {
     !is_kept(text.start.first()) || !(is_kept(last) || text.end.as_ref().is_some_and(Vec::is_empty))
 }
 
+/// Whether the URL parser escapes the byte where it stands in a path.
+pub fn is_escaped_in_url(byte: u8) -> bool {
+    !byte.is_ascii_graphic() || strings::contains_char(b"\"<>^`{}", byte)
+}
+
+fn has_escapes_in_url(path: &Text) -> bool {
+    let mut known = path.start.iter().chain(path.end.iter().flatten());
+    known.any(|&byte| is_escaped_in_url(byte))
+}
+
 /// What a piece of a relative URL is in the path of the file, unless it may be syntax of the URL.
 fn decode_piece_of_url(mut rest: &[u8]) -> Option<Vec<u8>> {
     let mut path = Vec::with_capacity(rest.len());
@@ -8094,7 +8106,7 @@ fn decode_piece_of_url(mut rest: &[u8]) -> Option<Vec<u8>> {
                 // A load compares URLs as texts, so only an escape that the URL parser writes too is followed.
                 let digit = |digit: u8| strings::index_of_char_usize(b"0123456789ABCDEF", digit);
                 let decoded = (digit(*high)? * 16 + digit(*low)?) as u8;
-                if decoded.is_ascii() && !strings::contains_char(b" \"<>^`{}", decoded) {
+                if !is_escaped_in_url(decoded) {
                     return None;
                 }
                 (decoded, following)

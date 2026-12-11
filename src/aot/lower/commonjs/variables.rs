@@ -2,7 +2,7 @@ use bun_sema::atom::known;
 use bun_sema::bind::{Binding, Bound, CodeUnit, CommonJsVariable, Parent, ScopeKind};
 use bun_sema::fold::{Decisions, FoldedValue};
 use bun_sema::hir::{self, BinOp, Chain, ExprId, ExprKind, StmtId, StmtKind, UnOp};
-use bun_sema::import_sites::{ImportSiteKind, WHERE_FILE_LIES};
+use bun_sema::import_sites::{ImportSiteKind, WHERE_FILE_LIES, is_escaped_in_url};
 use bun_sema::program::{CompiledModule, FileId};
 use bun_sema::util::FxHashMap;
 use smallvec::SmallVec;
@@ -525,14 +525,12 @@ impl FileLowering<'_, '_, '_, '_> {
         let mut escaped = Vec::with_capacity(name.len());
         let mut segment_has_escape = false;
         for (index, &byte) in name.iter().enumerate() {
-            if byte.is_ascii_graphic()
-                && !matches!(byte, b'"' | b'<' | b'>' | b'^' | b'`' | b'{' | b'}')
-            {
-                escaped.push(byte);
-            } else {
+            if is_escaped_in_url(byte) {
                 escaped.push(b'%');
                 escaped.extend(bun_core::fmt::hex_byte_upper(byte));
                 segment_has_escape = true;
+            } else {
+                escaped.push(byte);
             }
             let rest = &name[index + 1..];
             let ends_segment = rest.first().is_none_or(|&next| next == b'/');

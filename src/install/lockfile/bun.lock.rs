@@ -2924,10 +2924,24 @@ pub(crate) fn parse_into_binary_lockfile(
         for root_dep in pkg_deps[0].get(dependencies) {
             root_dep_names.insert(root_dep.name_hash, ());
         }
-        for row in pkg_rows {
-            let pkg_path = row.key.slice();
-
-            let Some(&pkg_id) = pkg_map.get(pkg_path) else {
+        // `./<name>` is no key. A key below it can be a link back to the workspace.
+        let mut linked_back: HashMap<PackageID, ()> = HashMap::default();
+        let without_key = pkg_rows.iter().filter_map(|row| {
+            let path = row.key.slice();
+            let below = path.strip_prefix(b"./")?;
+            let id = pkg_map.get(path)?;
+            let below = below.strip_prefix(pkg_names[*id as usize].slice(string_buf))?;
+            (pkg_resolutions[*id as usize].tag == ResolutionTag::Workspace
+                && below.starts_with(b"/")
+                && linked_back.insert(*id, ()).is_none())
+            .then_some((&path[..path.len() - below.len()], Some(id), None))
+        });
+        let with_key = pkg_rows.iter().map(|row| {
+            let path = row.key.slice();
+            (path, pkg_map.get(path), Some(row.key_loc))
+        });
+        for (pkg_path, pkg_id, key_loc) in without_key.chain(with_key) {
+            let Some(&pkg_id) = pkg_id else {
                 return Err(ParseError::InvalidPackagesObject);
             };
 
@@ -2964,13 +2978,20 @@ pub(crate) fn parse_into_binary_lockfile(
                         // Bounded so the loaded lockfile binds optional peers
                         // exactly like the hoister that re-derives them after
                         // `Package::clone` resets them.
-                        match pkg_map.find_resolution(
+                        let found = pkg_map.find_resolution(
                             pkg_path,
                             dep,
                             string_buf,
                             &mut path_buf[..],
                             dep.behavior.is_optional_peer().then_some(&bundled_pkgs),
-                        ) {
+                        );
+                        if let Err(ResolveError::Unresolvable) = found
+                            && dep.behavior.is_optional_peer()
+                        {
+                            bound_by[dep_id as usize] = RowEvidence::Unprovided;
+                            resolutions[dep_id as usize] = invalid_package_id;
+                        }
+                        match found.map_err(|err| key_loc.map(|key_loc| (err, key_loc))) {
                             Ok((&id, mut evidence)) => {
                                 let own_entry = evidence == RowEvidence::OwnEntry;
                                 if evidence == RowEvidence::WalkedToRoot
@@ -2994,14 +3015,11 @@ pub(crate) fn parse_into_binary_lockfile(
                                 bound_by[dep_id as usize] = evidence;
                                 id
                             }
-                            Err(ResolveError::InvalidPackageKey) => {
-                                fail!(InvalidPackageKey, row.key_loc, b"Invalid package path");
+                            Err(None) => continue 'deps,
+                            Err(Some((ResolveError::InvalidPackageKey, key_loc))) => {
+                                fail!(InvalidPackageKey, key_loc, b"Invalid package path");
                             }
-                            Err(ResolveError::Unresolvable) => {
-                                if dep.behavior.is_optional_peer() {
-                                    bound_by[dep_id as usize] = RowEvidence::Unprovided;
-                                    resolutions[dep_id as usize] = invalid_package_id;
-                                }
+                            Err(Some((ResolveError::Unresolvable, key_loc))) => {
                                 if may_stay_unresolved(dep) {
                                     continue 'deps;
                                 }
@@ -3011,7 +3029,7 @@ pub(crate) fn parse_into_binary_lockfile(
                                     string_buf,
                                     source,
                                     log,
-                                    row.key_loc,
+                                    key_loc,
                                 ));
                             }
                         }

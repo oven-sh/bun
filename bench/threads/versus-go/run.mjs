@@ -48,6 +48,11 @@ const rows = [
   { name: "handoff-256", program: "handoff", size: 131_072, option: "256,1200", lacks: ["workers"], mustScale: true },
 ].map(row => ({ program: row.name, option: "", lacks: [], gogc: 400, ...row }));
 
+const schedulerPrograms = ["blocked", "spawn", "fanout", "ping", "handoff"];
+const groups = Map.groupBy(rows, row =>
+  row.isControl ? "controls" : schedulerPrograms.includes(row.program) ? "scheduler" : "applications",
+);
+
 const { values, positionals } = parseArgs({
   allowPositionals: true,
   options: {
@@ -80,7 +85,9 @@ function positive(name, text = values[name]) {
 
 if (values.report) {
   const lines = readFileSync(values.report, "utf8").trim().split("\n");
-  printReport(lines.map(line => JSON.parse(line)));
+  const runs = lines.map(line => JSON.parse(line));
+  for (const run of runs) run.mustScale ??= rows.find(row => row.name === run.name)?.mustScale;
+  printReport(runs, groups);
   process.exit(0);
 }
 
@@ -346,5 +353,5 @@ for (const [program, group] of Map.groupBy(chosen, row => row.program)) {
   if (!values.keep) for (const variant of compiled) rmSync(executable(program, variant), { force: true });
 }
 if (runs.length === 0) fail("None of those rows has one of those variants");
-printReport(runs);
+printReport(runs, groups);
 process.exitCode = runs.some(run => run.error) ? 1 : 0;

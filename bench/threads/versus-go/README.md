@@ -48,10 +48,14 @@ bun run.mjs --corpus=path/to/vscode --bun=path/to/bun --cores=4 parse tasks
 - In `trees`, tuned Go allocates a parent before its children, so its walk reads
   memory in order. The others allocate the children first.
 - `spawn` and `ping` do no work, and are fastest on one core. `fanout` and
-  `handoff` do work that is equally fast in both languages. Winning them takes a
-  speedup of 1.4 on two cores, and of 2 on more.
-- Threads win a row if their slowest run beats the fastest run of either Go,
-  with less memory than both.
+  `handoff` do work that is equally fast in both languages. Winning them on time
+  takes a speedup of 1.4 on two cores, and of 2 on more.
+- Threads win a row on time if their slowest run beats the fastest run of either
+  Go, and on memory if their largest peak RSS is below the smallest of either.
+- The scheduler's rows (`blocked`, `spawn`, `fanout`, `ping` and `handoff`), the
+  control rows and the applications each have their own geometric mean. It
+  never has `prettier`. It leaves out a row that failed, is unsupported or was
+  not run, so check the count beside it.
 
 "Cores available" is the time of a run's CPUs that other processes left alone.
 If that is under 85%, it is what a spinning process gets right afterwards. A run

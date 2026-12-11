@@ -11,7 +11,15 @@ function createSink(fd: number): any {
   return { write, flush, end: flush, _getFd: () => fd };
 }
 
-/** console.write() answers a number of bytes, also for those that are queued. */
+/** console.write() of one argument. Queued writes may have one promise between them, which counts the bytes of the first. */
+function writeForConsole(data: any): number | Promise<number> {
+  const written = writeOutput(data);
+  if (typeof written === "number") return written;
+  const length = Buffer.byteLength(data);
+  return written.$then(() => length);
+}
+
+/** console.write() of several arguments adds up their bytes, also those that are queued. */
 function createSinkOfConsole(): any {
   function write(data: any) {
     const written = writeOutput(data);
@@ -62,4 +70,4 @@ function forwardWrites(stream: $Node.Writable): void {
   };
 }
 
-export default { createSink, createSinkOfConsole, forwardWrites };
+export default { writeForConsole, createSink, createSinkOfConsole, forwardWrites };

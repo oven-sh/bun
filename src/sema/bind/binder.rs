@@ -2664,11 +2664,9 @@ impl<'f, 's> Binder<'f, 's> {
                 self.b.interface_scope[interface.idx()] =
                     self.push_scope(ScopeKind::Interface(interface), SymbolId::NONE);
                 self.type_params(i.type_params, FnId::NONE);
-                for t in self.f.ids(i.extends) {
-                    self.ty(t);
-                }
+                self.heritage_types(i.extends);
                 let was_unchecked = std::mem::replace(&mut self.is_unchecked, true);
-                self.tys(i.other_heritage);
+                self.heritage_types(i.other_heritage);
                 self.is_unchecked = was_unchecked;
                 self.members(i.members, MemberOwner::Interface(interface));
                 self.pop_scope();
@@ -4172,8 +4170,6 @@ impl<'f, 's> Binder<'f, 's> {
         }
         self.type_params(c.type_params, FnId::NONE);
         if c.extends.is_some() {
-            // `requiresScopeChangeWorker` treats the `extends` expression as a type.
-            let scope_change_of = std::mem::replace(&mut self.scope_change_of, FnId::NONE);
             let base_expression = self.push_scope(ScopeKind::BaseExpression, SymbolId::NONE);
             self.b.expr_scope.insert(c.extends, base_expression);
             self.expr(c.extends, Parent::ClassExtends(id));
@@ -4182,19 +4178,16 @@ impl<'f, 's> Binder<'f, 's> {
                 self.unchecked_expr(other, Parent::ClassExtends(id));
             }
             self.pop_scope();
-            self.scope_change_of = scope_change_of;
         }
         for t in self.f.ids(c.extends_args) {
             self.ty(t);
         }
-        for t in self.f.ids(c.implements) {
-            self.ty(t);
-        }
+        self.heritage_types(c.implements);
         for tag in self.f.augments_tags_of(id) {
             self.ty(tag.class_name);
         }
         let was_unchecked = std::mem::replace(&mut self.is_unchecked, true);
-        self.tys(c.other_implements);
+        self.heritage_types(c.other_implements);
         self.is_unchecked = was_unchecked;
         self.enter_private_environment(id);
         self.members(c.members, MemberOwner::Class(id));
@@ -4618,6 +4611,20 @@ impl<'f, 's> Binder<'f, 's> {
         }
     }
 
+    /// Binds the types that a class implements or an interface extends. `A?.B` there is an
+    /// `ExpressionWithTypeArguments`, not a type node: `requiresScopeChangeWorker` finds its `?.`.
+    fn heritage_types(&mut self, list: IdList<TypeNodeId>) {
+        for t in self.f.ids(list) {
+            if self.scope_change_of.is_some()
+                && let TypeNodeKind::Ref { name, .. } = self.f[t].kind
+                && self.f.is_optional_chain(name)
+            {
+                self.note_scope_change(self.options.before_es2020);
+            }
+            self.ty(t);
+        }
+    }
+
     fn note_infer(&mut self, node: TypeNodeId, position: InferPosition) {
         if node.is_some()
             && let TypeNodeKind::Infer(param) = self.f[node].kind
@@ -4748,13 +4755,16 @@ impl<'f, 's> Binder<'f, 's> {
                 }
                 self.tys(args)
             }
-            // The checker reports it (2499, 2500) and doesn't check the expression.
+            // The checker reports it (2499, 2500) and doesn't check the expression. It's an
+            // `ExpressionWithTypeArguments`, which `requiresScopeChangeWorker` descends into.
             TypeNodeKind::Heritage { expr, args } => {
                 let parent = self.parent_of_expression_in_type();
                 let saved = (self.true_target, self.false_target);
                 (self.true_target, self.false_target) = (FlowId::NONE, FlowId::NONE);
                 self.b.expr_scope.insert(expr, self.scope);
+                self.scope_change_of = scope_change_of;
                 self.unchecked_expr(expr, parent);
+                self.scope_change_of = FnId::NONE;
                 (self.true_target, self.false_target) = saved;
                 self.tys(args)
             }
@@ -5145,7 +5155,7 @@ impl<'f, 's> Binder<'f, 's> {
         let outer_in_pattern = std::mem::replace(&mut self.in_assignment_pattern, false);
         let in_pattern = outer_in_pattern && !is_parenthesized(self.f, id);
         // `requiresScopeChangeWorker`: `??` and an optional chain determine the result for
-        // everything inside them, and `f<T>` counts as a type.
+        // everything inside them.
         let scope_change_of = self.scope_change_of;
         if scope_change_of.is_some() {
             cold_path();
@@ -5161,7 +5171,6 @@ impl<'f, 's> Binder<'f, 's> {
                 ExprKind::Call(c) if self.f[c].chain != Chain::No => {
                     Some(self.options.before_es2020)
                 }
-                ExprKind::Instantiation { .. } => Some(false),
                 _ => None,
             };
             if let Some(yes) = answer {

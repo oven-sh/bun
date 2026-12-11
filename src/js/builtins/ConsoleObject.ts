@@ -119,6 +119,8 @@ type ConsoleWriteInput = string | ArrayBufferView | ArrayBuffer | SharedArrayBuf
 
 export function write(this: Console & { $writer: $Node.FileSink | undefined }, input: ConsoleWriteInput) {
   if (!$isObject(this)) throw $ERR_INVALID_THIS("Console");
+  if (USES_THREADS && $argumentCount() === 1)
+    return require("internal/process/shared_stdio").writeForConsole(input) as number;
 
   var writer: $Node.FileSink | undefined = $getByIdDirectPrivate(this, "writer");
   if (!writer) {

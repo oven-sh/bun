@@ -2,7 +2,7 @@ use bun_sort::SortByNumber;
 use core::sync::atomic::{AtomicUsize, Ordering};
 
 use crate::mal_prelude::*;
-use bun_ast::{ImportKind, ImportRecord, StmtData, StmtOrExpr};
+use bun_ast::{ImportKind, ImportRecord, ImportRecordFlags, StmtData, StmtOrExpr};
 use bun_collections::{AutoBitSet, HashMap, StringHashMap, VecExt};
 use bun_sema::components::strongly_connected_components;
 use bun_threading::Guarded;
@@ -366,6 +366,13 @@ fn find_safe_walks<'a>(
     for owned in walks.iter().flat_map(|walk| &walk.owned) {
         let entry_bits = chunks[owned.chunk_index as usize].entry_bits();
         if !owned.has_cycle || entry_bits.count() < 2 {
+            continue;
+        }
+        // Such a chunk loads only with its owner, so no other order ever runs.
+        if c.moved_out_of_entry_chunk.as_ref().is_some_and(|moved| {
+            let mut files = owned.runs.iter().map(|run| run.source_index as usize);
+            files.any(|file| moved.is_set(file))
+        }) {
             continue;
         }
         let (reads, scratch) = reads.get_or_insert_with(|| {
@@ -805,7 +812,7 @@ impl LoadEffect {
 }
 
 #[derive(Clone, Copy)]
-enum Edge {
+pub(crate) enum Edge {
     /// `file` runs here, under the same load.
     Import(IndexInt),
     /// A split `require()` in a part that runs at load: the chunk of `file` runs here.
@@ -845,11 +852,13 @@ impl FileEdges {
                 file as IndexInt,
                 true,
                 |part_index, requires_run, edge| {
-                    edges.push(FileEdge {
-                        part_index,
-                        requires_run,
-                        edge,
-                    });
+                    if let Some(edge) = edge {
+                        edges.push(FileEdge {
+                            part_index,
+                            requires_run,
+                            edge,
+                        });
+                    }
                 },
             );
             all.imports_start.push(all.imports.len() as u32);
@@ -903,11 +912,13 @@ impl FileEdges {
 }
 
 /// A file runs where it is imported, not where its bindings are used: `part.dependencies` does not order what runs.
-fn for_each_edge(
+/// `None`: an `import` statement of a module that is not bundled and can have side effects. No walk of this file
+/// follows it, and `FileEdges` does not keep it.
+pub(crate) fn for_each_edge(
     c: &LinkerContext,
     source_index: IndexInt,
     runs: bool,
-    mut each: impl FnMut(u32, bool, Edge),
+    mut each: impl FnMut(u32, bool, Option<Edge>),
 ) {
     let records = c.graph.ast.items_import_records()[source_index as usize].as_slice();
     let css = &c.parse_graph().css_asts;
@@ -917,7 +928,7 @@ fn for_each_edge(
         // A CSS or HTML file has no parts; every record counts.
         for record in records {
             if record.source_index.is_valid() {
-                each(0, false, Edge::Import(record.source_index.get()));
+                each(0, false, Some(Edge::Import(record.source_index.get())));
             }
         }
         return;
@@ -932,13 +943,26 @@ fn for_each_edge(
         for &record_id in part.import_record_indices.slice() {
             let record: &ImportRecord = &records[record_id as usize];
             let is_statement = record.kind == ImportKind::Stmt;
-            if !record.source_index.is_valid() || !(is_statement || is_live) {
+            if !record.source_index.is_valid() {
+                if is_live
+                    && is_statement
+                    && !record.path.is_disabled
+                    && !record.flags.intersects(
+                        ImportRecordFlags::IS_UNUSED
+                            | ImportRecordFlags::IS_EXTERNAL_WITHOUT_SIDE_EFFECTS,
+                    )
+                {
+                    each(part_index, true, None);
+                }
+                continue;
+            }
+            if !(is_statement || is_live) {
                 continue;
             }
             each(
                 part_index,
                 !is_statement,
-                edge_of_record(c, source_index, part, record),
+                Some(edge_of_record(c, source_index, part, record)),
             );
         }
         // A chunk prints its own copy of the CSS class names that it uses, also when the `import` is in another chunk.
@@ -946,7 +970,7 @@ fn for_each_edge(
             for dependency in part.dependencies.iter() {
                 let other = dependency.source_index.get();
                 if css[other as usize].is_some() {
-                    each(part_index, true, Edge::Import(other));
+                    each(part_index, true, Some(Edge::Import(other)));
                 }
             }
         }
@@ -1366,7 +1390,9 @@ impl EntryWalk {
             match &plan.edges {
                 Some(edges) => edges.for_each(source_index, runs, lead),
                 None => for_each_edge(c, source_index, runs, |part_index, _, edge| {
-                    lead(part_index, edge)
+                    if let Some(edge) = edge {
+                        lead(part_index, edge)
+                    }
                 }),
             }
             if let Some(slot) = slot {

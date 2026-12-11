@@ -538,6 +538,13 @@ fn compute_cross_chunk_dependencies_with_chunk_metas(
                 continue;
             }
 
+            // Node takes a `.js` file without `import` or `export` for CommonJS, which is not strict. A moved file was
+            // in a chunk that has an `import`.
+            let needs_export_clause = !chunk.is_entry_point()
+                && c.moved_out_of_entry_chunk.as_ref().is_some_and(|moved| {
+                    let mut files = chunk.files_with_parts_in_chunk.keys().iter();
+                    files.any(|&file| moved.is_set(file as usize))
+                });
             let repr = chunk.content.javascript_mut();
 
             match c.options.output_format {
@@ -567,7 +574,7 @@ fn compute_cross_chunk_dependencies_with_chunk_metas(
                         let _ = repr.exports_to_other_chunks.put(ref_, ()); // OOM-only Result
                     }
 
-                    if clause_items.len() > 0 {
+                    if clause_items.len() > 0 || needs_export_clause {
                         let mut stmts = Vec::<bun_ast::Stmt>::init_capacity(1);
                         let items_ptr =
                             bun_ast::StoreSlice::new_mut(clause_items.into_bump_slice_mut());

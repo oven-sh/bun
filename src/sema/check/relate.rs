@@ -6240,7 +6240,7 @@ impl<'p, 's> Checker<'p, 's> {
             // created on lookup, along with the types of the properties it combines. If every member has an
             // index signature, the list would contain the names from all of them. One real case has 150 props
             // types with 300 properties each, where the target only has `theme` and `ownerState`.
-            self.object_of_apparent_union(apparent, &members)
+            self.object_of_apparent_union(apparent)
         } else {
             apparent
         };
@@ -6256,16 +6256,16 @@ impl<'p, 's> Checker<'p, 's> {
         )
     }
 
-    /// Returns an object type with the properties of the union `apparent`. `members` are the
-    /// apparent types of its members.
-    fn object_of_apparent_union(&mut self, apparent: TypeId, members: &[TypeId]) -> TypeId {
-        // `getPropertiesOfUnionOrIntersectionType`: "The properties of a union type are those that are present in all
-        // constituent types, so we only need to check the properties of the first type without index signature".
+    /// Returns an object type with the properties of the union `apparent`.
+    fn object_of_apparent_union(&mut self, apparent: TypeId) -> TypeId {
+        // `getPropertiesOfUnionOrIntersectionType`: "This type will be used as the representative for checking
+        // properties of the union, as all properties must be present in all constituent types."
         let mut props: ArenaVec<Prop> = ArenaVec::new_in(self.arena);
         let mut names_of_props = FxHashSet::<Atom>::default();
+        let representatives = self.constituents_naming_properties(apparent);
         let was_listing = self.union_members.set_listing(true);
-        for &current in members {
-            let Some(current_members) = self.members(current) else {
+        for &current in representatives {
+            let Some(current_members) = self.listed_members_of_constituent(current) else {
                 continue;
             };
             for prop in &current_members.shape().props {
@@ -6277,9 +6277,6 @@ impl<'p, 's> Checker<'p, 's> {
                     names_of_props.insert(combined.name);
                     props.push(combined);
                 }
-            }
-            if self.structured(current_members).index_infos().is_empty() {
-                break;
             }
         }
         self.union_members.set_listing(was_listing);

@@ -3060,17 +3060,11 @@ impl<'p, 's> Checker<'p, 's> {
         let parts = self.parts(ty);
         let mut shape = Shape::new_in(self.arena);
         let mut checked = crate::util::FxHashSet::default();
+        let representatives = self.constituents_naming_properties(ty);
         let was_listing = self.union_members.set_listing(true);
-        for &part in parts {
-            // `getPropertiesOfType`. The apparent type of an intersection with a conditional type
-            // is a union if the conditional type's constraint is one.
-            let apparent = self.apparent_type(part);
-            let apparent = match self.is_union(apparent) {
-                true => self.union_as_object(apparent),
-                false => apparent,
-            };
-            let Some(members) = self.members(apparent) else {
-                break;
+        for &part in representatives {
+            let Some(members) = self.listed_members_of_constituent(part) else {
+                continue;
             };
             for prop in &members.shape().props {
                 if checked.insert(prop.name) {
@@ -3079,10 +3073,6 @@ impl<'p, 's> Checker<'p, 's> {
                             .map(|it| it.0.clone_in(self.arena)),
                     );
                 }
-            }
-            // A property common to all members is declared by name in the first member that has no index signature.
-            if self.structured(members).index_infos().is_empty() {
-                break;
             }
         }
         self.union_members.set_listing(was_listing);
@@ -3098,6 +3088,70 @@ impl<'p, 's> Checker<'p, 's> {
             Ok(stored) => (self.p.union_objects).insert(&self.task, ty, object, stored),
             Err(_) => object,
         }
+    }
+
+    /// `getPropertiesOfUnionOrIntersectionType`: the constituents of the union `ty` whose property lists name the
+    /// properties of the union. A property of a union is one of every constituent, so the constituent with the fewest
+    /// properties among those without an index signature stands for all, the first of them if several have as few.
+    /// If every constituent has an index signature, all of them are read. A type that isn't a union is its own.
+    pub(super) fn constituents_naming_properties(&mut self, ty: TypeId) -> &'p [TypeId] {
+        /// Every constituent has an index signature.
+        const ALL: u32 = u32::MAX;
+        let parts = self.parts(ty);
+        if parts.len() < 2 {
+            return parts;
+        }
+        let representative = match self.union_representatives.get(&ty) {
+            Some(&known) => known,
+            None => {
+                let scope = self.begin_scope();
+                let mut smallest: Option<(usize, usize)> = None;
+                for (at, &part) in parts.iter().enumerate() {
+                    // `getIndexInfosOfType` comes first. Only a constituent without an index signature is counted.
+                    let index_infos = self.members_for_index_infos(part);
+                    if index_infos.is_some_and(|members| !members.index_infos().is_empty()) {
+                        continue;
+                    }
+                    let count = self.property_count_of_constituent(part);
+                    if smallest.is_none_or(|(_, fewest)| count < fewest) {
+                        smallest = Some((at, count));
+                        if count == 0 {
+                            break;
+                        }
+                    }
+                }
+                let representative = smallest.map_or(ALL, |(at, _)| at as u32);
+                if self.end_scope_by_counters(scope).is_ok() {
+                    self.union_representatives.insert(ty, representative);
+                }
+                representative
+            }
+        };
+        match representative {
+            ALL => parts,
+            at => &parts[at as usize..=at as usize],
+        }
+    }
+
+    /// The members whose properties `getPropertiesOfType` lists for a constituent of a union: those of its apparent
+    /// type. The apparent type of an intersection with a conditional type is a union if the conditional type's
+    /// constraint is one, and then they're the properties common to its constituents.
+    pub(super) fn listed_members_of_constituent(
+        &mut self,
+        constituent: TypeId,
+    ) -> Option<Members<'p>> {
+        let apparent = self.apparent_type(constituent);
+        let apparent = match self.is_union(apparent) {
+            true => self.union_as_object(apparent),
+            false => apparent,
+        };
+        self.members(apparent)
+    }
+
+    /// `getPropertyCountOfType` for a constituent of a union.
+    fn property_count_of_constituent(&mut self, constituent: TypeId) -> usize {
+        let members = self.listed_members_of_constituent(constituent);
+        members.map_or(0, |members| members.shape().props.len())
     }
 
     /// Returns the key types that `resolveMappedTypeMembers` and `getIndexTypeForMappedType`

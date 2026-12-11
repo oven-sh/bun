@@ -627,13 +627,12 @@ impl<'p> Checker<'p, '_> {
             _ => None,
         });
         let mut candidates: Vec<(((u8, (bool, u32, u32)), &[u8]), Atom)> = Vec::new();
-        // `getPropertiesOfUnionOrIntersectionType`: for a union, the properties that all its members have, which are a
-        // subset of the first member's. A member's index signatures may cover a property that only the next member
-        // declares.
-        for &member in self.parts(object) {
+        // `getPropertiesOfUnionOrIntersectionType`: for a union, the properties that all its members have, which are
+        // among those of the member that stands for them.
+        for &member in self.constituents_naming_properties(object) {
             let member = self.apparent_type(member);
             let Some(members) = self.members(member) else {
-                break;
+                continue;
             };
             for prop in &members.shape().props {
                 let candidate = written_name(self.atoms().bytes(prop.name));
@@ -684,9 +683,6 @@ impl<'p> Checker<'p, '_> {
                 }
                 // `compareSymbols` breaks ties between equally close candidates.
                 candidates.push(((self.order_of_property(prop), candidate), prop.name));
-            }
-            if self.structured(members).index_infos().is_empty() {
-                break;
             }
         }
         get_spelling_suggestion(text, candidates.iter(), |c| c.0.1, |a, b| a.0.cmp(&b.0))

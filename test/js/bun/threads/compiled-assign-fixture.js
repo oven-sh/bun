@@ -1,4 +1,4 @@
-// Object.assign() and spread, whose fast ways give up halfway or store in an order of their own.
+// Object.assign(), whose fast ways give up halfway or store in an order of their own.
 // Prints the name of the case if it has passed. Argument: the case.
 const hidden = value => new WeakRef([value]).deref()[process.argv.length ? 0 : "x"];
 
@@ -55,6 +55,16 @@ const cases = {
   },
   sourceIsAssignedOnceToUnusedObject() {
     copyBeforeString((source, text) => hidden(Object.assign(new Empty(), source, text)));
+  },
+  publishedTargetGetsPropertiesInOrder() {
+    const source = JSON.parse('{"first":1,"second":2}');
+    const second = Object.keys(source)[1];
+    const box = { target: { first: 0 } };
+    const read = () => {
+      const target = box.target;
+      if (second in target && target.first !== 1) throw new Error("the second property came first");
+    };
+    race(() => Object.assign((box.target = { first: 0 }), source), read, read);
   },
 };
 

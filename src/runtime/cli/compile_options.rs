@@ -130,6 +130,8 @@ pub(crate) enum OptionName {
     HugeHeap,
     InPlace,
     FunctionSource,
+    NoRuntime,
+    ExecutablePath,
     Obfuscate,
     ExternalSourceMap,
     Inspector,
@@ -175,6 +177,8 @@ pub(crate) struct CompileFlags<'a> {
     pub has_huge_heap: bool,
     pub is_in_place: bool,
     pub omits_function_source: bool,
+    pub omits_runtime: bool,
+    pub has_executable_path: bool,
     pub obfuscates: bool,
     /// `--sourcemap=external`. With `--aot` it means what `--obfuscate` means, but for the names that the program itself reads.
     pub has_external_source_map: bool,
@@ -197,6 +201,10 @@ pub(crate) enum OptionError<'a> {
     Requires {
         option: OptionName,
         needed: OptionName,
+    },
+    Incompatible {
+        option: OptionName,
+        with: OptionName,
     },
     EmbeddedOptionLoadsCode {
         option: Box<[u8]>,
@@ -260,6 +268,8 @@ fn write_spelling(option: OptionName, origin: RequestOrigin, out: &mut Vec<u8>) 
         (Name::ExternalSourceMap, BuildApi) => "sourcemap: \"external\"",
         (Name::FunctionSource, BuildFlag | CompileCommand) => "--no-compile-function-source",
         (Name::FunctionSource, BuildApi) => "compile.functionSource: false",
+        (Name::NoRuntime, _) => "--no-compile-runtime",
+        (Name::ExecutablePath, _) => "--compile-executable-path",
         (Name::Inspector, BuildFlag | CompileCommand) => "--compile-inspector",
         (Name::Inspector, BuildApi) => "compile.inspector",
         (Name::CodeFromDisk, BuildFlag | CompileCommand) => "--aot-allow-code-from-disk",
@@ -304,6 +314,12 @@ impl OptionError<'_> {
                 if origin == RequestOrigin::BuildApi && *needed == OptionName::Aot {
                     out.extend_from_slice(b": true");
                 }
+            }
+            OptionError::Incompatible { option, with } => {
+                out.extend_from_slice(b"Cannot use ");
+                write_spelling(*option, origin, out);
+                out.extend_from_slice(b" with ");
+                write_spelling(*with, origin, out);
             }
             OptionError::EmbeddedOptionLoadsCode {
                 option,
@@ -451,6 +467,7 @@ pub(crate) fn resolve<'a>(flags: &CompileFlags<'a>) -> Result<CompileSettings, O
             HeapSize::Standard
         },
         embeds_function_source,
+        omits_runtime: flags.omits_runtime,
         explain,
         trim,
         obfuscates,
@@ -513,6 +530,8 @@ fn check_requires_aot<'a>(flags: &CompileFlags<'a>) -> Result<(), OptionError<'a
         OptionName::HugeHeap
     } else if flags.is_in_place {
         OptionName::InPlace
+    } else if flags.omits_runtime {
+        OptionName::NoRuntime
     } else if flags.obfuscates {
         OptionName::Obfuscate
     } else if flags.admits_inspector {
@@ -536,6 +555,31 @@ fn check_aot_combination<'a>(flags: &CompileFlags<'a>) -> Result<(), OptionError
     }
     if flags.allows_code_from_disk && cfg!(bun_hardened) {
         return Err(OptionError::HardenedBunRunsOnlyCompiledCode);
+    }
+    if flags.omits_runtime {
+        let incompatible = if flags.trim.removes_unused
+            || !flags.trim.allow.is_empty()
+            || !flags.trim.remove.is_empty()
+            || flags.trim.logs
+        {
+            Some(OptionName::Trim)
+        } else if flags.trim.locales.is_some() {
+            Some(OptionName::TrimLocales)
+        } else if !flags.trim.remove_internal.is_empty() {
+            Some(OptionName::TrimWithout)
+        } else if flags.trim.is_template {
+            Some(OptionName::TrimTemplate)
+        } else if flags.has_executable_path {
+            Some(OptionName::ExecutablePath)
+        } else {
+            None
+        };
+        if let Some(option) = incompatible {
+            return Err(OptionError::Incompatible {
+                option,
+                with: OptionName::NoRuntime,
+            });
+        }
     }
     Ok(())
 }
@@ -680,6 +724,15 @@ pub(crate) fn apply_developer_word<'a>(
         }
         "erase-types" => options.erases_types = true,
         "refuse-code-from-disk" => options.loads_code_from_disk = false,
+        "symbols" if options.omits_runtime => {
+            return Err(OptionError::DeveloperWord {
+                key,
+                word: key.as_bytes().to_vec(),
+                sentence:
+                    b"cannot be used with --no-compile-runtime, which writes no runtime executable"
+                        .to_vec(),
+            });
+        }
         "symbols" if options.obfuscates => {
             return Err(OptionError::DeveloperWord {
                 key,
@@ -956,6 +1009,8 @@ fn read_build_flags<'c>(
         has_huge_heap: args.flag(b"--aot-huge-heap"),
         is_in_place: args.flag(b"--compile-in-place"),
         omits_function_source: args.flag(b"--no-compile-function-source"),
+        omits_runtime: args.flag(b"--no-compile-runtime"),
+        has_executable_path: options.compile_executable_path.is_some(),
         obfuscates: args.flag(b"--obfuscate"),
         has_external_source_map: args.option(b"--sourcemap") == Some(b"external"),
         admits_inspector: args.flag(b"--compile-inspector"),
@@ -1034,6 +1089,7 @@ pub(crate) fn parse_runtime_flags(cmd: Tag, args: &clap::Args<clap::Help>, ctx: 
         || args.flag(b"--aot-build-id")
         || args.option(b"--aot-graph-fd").is_some()
         || args.option(b"--aot-checked").is_some()
+        || (cmd == Tag::AutoCommand && args.option(b"--aot-program-file").is_some())
         || args.flag(b"--aot")
         || args.flag(b"--debug-aot")
         || args.flag(b"--aot-allow-code-from-disk")
@@ -1052,6 +1108,11 @@ fn apply_runtime_flags(cmd: Tag, args: &clap::Args<clap::Help>, ctx: Context<'_>
     }
     if let Some(report) = args.option(b"--aot-decode-crash-report") {
         run_compiled::set_crash_report(report);
+    }
+    if cmd == Tag::AutoCommand && args.option(b"--aot-program-file").is_some() {
+        exit_with_message(
+            b"--aot-program-file must be the first argument to bun (pass runtime flags via BUN_OPTIONS or --compile-exec-argv)",
+        );
     }
     if let Some(descriptor) = args.option(b"--aot-graph-fd") {
         run_compiled::use_graph_descriptor(descriptor);
@@ -1216,6 +1277,26 @@ pub(crate) fn note_options_without_effect(ctx: &Context<'_>) {
             "--format has no effect with --aot: each file keeps the module format it is written in"
         );
     }
+    if options.aot.as_ref().is_some_and(|aot| aot.omits_runtime) {
+        let windows_flags = [
+            (options.windows.hide_console, "--windows-hide-console"),
+            (options.windows.icon.is_some(), "--windows-icon"),
+            (options.windows.title.is_some(), "--windows-title"),
+            (options.windows.publisher.is_some(), "--windows-publisher"),
+            (options.windows.version.is_some(), "--windows-version"),
+            (
+                options.windows.description.is_some(),
+                "--windows-description",
+            ),
+            (options.windows.copyright.is_some(), "--windows-copyright"),
+        ];
+        for (_, flag) in windows_flags.iter().filter(|(is_written, _)| *is_written) {
+            bun_core::note!(
+                "{} has no effect with --no-compile-runtime: no Windows executable is written",
+                flag
+            );
+        }
+    }
 }
 
 /// `--no-aot` is a flag of `bun compile` alone: the other commands meet it among the flags they don't know.
@@ -1226,19 +1307,24 @@ fn unknown_flag_message(group: &FlagGroup, flag: &clap::UnknownLongFlag<'_>) -> 
         return None;
     }
     let mut message = Vec::new();
-    if group
-        .other_params
-        .iter()
-        .any(|param| param.names.long == Some(flag.name))
+    if flag.name == b"aot-program-file"
+        || group
+            .other_params
+            .iter()
+            .any(|param| param.names.long == Some(flag.name))
     {
         if flag.is_from_bun_options {
             return None;
         }
         message.extend_from_slice(b"--");
         message.extend_from_slice(flag.name);
-        message.extend_from_slice(b" is only valid with ");
-        message.extend_from_slice(group.other_commands.as_bytes());
-        message.push(b'.');
+        if flag.name == b"aot-program-file" {
+            message.extend_from_slice(b" is only valid as the first argument to bun.");
+        } else {
+            message.extend_from_slice(b" is only valid with ");
+            message.extend_from_slice(group.other_commands.as_bytes());
+            message.push(b'.');
+        }
     } else {
         message.extend_from_slice(b"unknown flag --");
         message.extend_from_slice(flag.name);

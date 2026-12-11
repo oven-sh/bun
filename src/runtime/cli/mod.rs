@@ -994,14 +994,18 @@ pub(crate) mod command {
             }
         }
 
-        #[cfg(not(bun_locked_environment))]
-        if let Some(first) = bun::argv().get(1 + bun::bun_options_argc())
-            && first
-                .as_bytes()
-                .starts_with(run_compiled::PROGRAM_FILE_FLAG)
-            && let Some(graph) = run_compiled::load_program_file()?
         {
-            return boot_standalone(graph, uninit);
+            let argv0 = bun::argv()
+                .get(0)
+                .map(bun_core::ZStr::as_bytes)
+                .unwrap_or(b"");
+            if !is_node(argv0)
+                && !is_bun_x(argv0)
+                && run_compiled::has_program_file_flag()
+                && let Some(graph) = run_compiled::load_program_file()
+            {
+                return boot_standalone(graph, uninit);
+            }
         }
 
         // Fast path: `bun -v` / `bun --version` / `bun --revision`, the

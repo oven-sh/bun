@@ -261,6 +261,11 @@ Builds [a package to publish](/compiler/libraries#publish-a-package-with-its-typ
   <code>[native code]</code>
 </ParamField>
 
+<ParamField path="--no-compile-runtime" type="boolean">
+  With <code>--aot</code>: write only the compiled program file without the Bun runtime. Run it with{" "}
+  <code>bun --aot-program-file &lt;file&gt;</code>
+</ParamField>
+
 <ParamField path="--compile-inspector" type="boolean">
   With <code>--aot</code>: let a debugger attach to the executable. Makes it larger and slower
 </ParamField>

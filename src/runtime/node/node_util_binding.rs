@@ -62,10 +62,10 @@ pub(crate) fn ecanceled_error_code() -> i32 {
     -UV_E::CANCELED
 }
 
-pub(crate) fn module_to_fork_in_executable(path: &[u8]) -> Option<BunString> {
+pub(crate) fn module_to_fork_in_executable(path: &[u8]) -> Option<Vec<BunString>> {
     // A script that an executable runs as `bun`: what it starts is `bun` too, whatever environment it passes on.
     if bun_core::env_var::feature_flag::BUN_BE_BUN::get().unwrap_or(false) {
-        return Some(BunString::EMPTY);
+        return Some(Vec::new());
     }
     let vm = VirtualMachine::get();
     let graph = vm.standalone_module_graph?;
@@ -82,14 +82,23 @@ pub(crate) fn module_to_fork_in_executable(path: &[u8]) -> Option<BunString> {
         Some(bun_jsc::compiled_program::module_key(entry))
     });
     if let Some(module) = module {
-        return Some(BunString::clone_utf8(module));
+        let mut args = Vec::with_capacity(2);
+        if let Some(file) = bun_resolver::compiled_program::FILE_IN_PLACE_OF_EXECUTABLE.get()
+            && !file.can_be_started
+        {
+            args.push(BunString::clone_utf8(
+                &[b"--aot-program-file=", &*file.path].concat(),
+            ));
+        }
+        args.push(BunString::clone_utf8(&[b"--bun-fork=", module].concat()));
+        return Some(args);
     }
     // `__filename` of a bundle is the path that the file had at the build, and the file may still lie there:
     // `fork(__filename)` starts the program again.
     if graph.compiled_program.is_none() && is_absolute {
         return None;
     }
-    Some(BunString::EMPTY)
+    Some(Vec::new())
 }
 
 /// `extractedSplitNewLines` for ASCII/Latin1 strings.

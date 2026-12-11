@@ -43,6 +43,11 @@ The entry point is a file, or the name of a command-line tool of an installed pa
   Don't embed function source code. <code>fn.toString()</code> returns <code>[native code]</code>
 </ParamField>
 
+<ParamField path="--no-compile-runtime" type="boolean">
+  Write only the compiled program file without the Bun runtime. Run it with{" "}
+  <code>bun --aot-program-file &lt;file&gt;</code>
+</ParamField>
+
 <ParamField path="--obfuscate" type="boolean">
   Strip function names and source locations from the executable and write them to <code>&lt;outfile&gt;.map</code>. The{" "}
   <code>name</code> of every function and class is empty

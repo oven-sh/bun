@@ -601,6 +601,8 @@ pub(crate) mod js_bundler {
                 has_huge_heap: false,
                 is_in_place: false,
                 omits_function_source: self.omits_function_source,
+                omits_runtime: false,
+                has_executable_path: !compile.executable_path.list.is_empty(),
                 obfuscates: self.obfuscates,
                 has_external_source_map: source_map == options::SourceMapOption::External,
                 admits_inspector: self.admits_inspector,

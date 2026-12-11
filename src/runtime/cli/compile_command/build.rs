@@ -337,6 +337,30 @@ fn write_product(
         return Ok(());
     };
 
+    if options.omits_runtime {
+        let bytes = to_graph_bytes(&graph).map_err(CompileFailure::Graph)?;
+        log_part_outside_stages("behind the engine: the payload");
+        let (directory, path) = executable_location(settings.root_dir, outfile);
+        let build_id = bun_exe_format::build_id::compute(&bytes);
+        crate::cli::run_compiled::write_program_file(directory, path, &bytes, &build_id).map_err(
+            |error| CompileFailure::FileNotWritten {
+                path: path.to_vec(),
+                error,
+            },
+        )?;
+        if options.obfuscates {
+            reports::write_obfuscation_map(build, directory, path, Some(&build_id))?;
+        }
+        outcome.executable = Some(ExecutableDetails {
+            size: (bytes.len() + build_id.len()) as u64,
+            build_id: Some(build_id),
+            ..Default::default()
+        });
+        build.output_files.truncate(1);
+        outcome.output_files = core::mem::take(&mut build.output_files);
+        return Ok(());
+    }
+
     // What is asked of the file itself wants the file.
     let asks_for_this_bun_as_it_is = settings.target.is_this_bun()
         && settings.executable_path.is_none()

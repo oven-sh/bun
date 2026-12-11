@@ -242,6 +242,7 @@ complete -c bun -n "__fish_seen_subcommand_from compile" -l "obfuscate" -d "Stri
 complete -c bun -n "__fish_seen_subcommand_from compile" -l "compile-inspector" -d "Let a debugger attach to the executable"
 complete -c bun -n "__fish_seen_subcommand_from compile" -l "compile-in-place" -d "Keep modules at their paths on disk. The executable only runs on the machine that built it"
 complete -c bun -n "__fish_seen_subcommand_from compile" -l "no-compile-function-source" -d "Don't embed function source code. fn.toString() returns [native code]"
+complete -c bun -n "__fish_seen_subcommand_from compile" -l "no-compile-runtime" -d "Write only the compiled program file without the Bun runtime"
 complete -c bun -n "__fish_seen_subcommand_from compile" -l "no-aot" -d "Bundle the JavaScript into the executable instead of compiling it to machine code"
 complete -c bun -n "__fish_seen_subcommand_from compile" -l "trim" -d "Remove the Bun and Node.js APIs your code never calls from the executable"
 complete -c bun -n "__fish_seen_subcommand_from compile" -l "trim-locales" -r -d "Keep only these locales, such as en,de-AT. Implies --trim"

@@ -975,7 +975,7 @@ impl<'p, 's> Checker<'p, 's> {
         self.provisional_type_arguments(ty, &vec![TypeId::ERROR; count])
     }
 
-    /// `getTypeArguments` in `resolveTypeReferenceMembers`. While the type arguments are being
+    /// `getTypeArguments` in `resolveObjectTypeMembers`. While the type arguments are being
     /// resolved, the first request fails, and the members are installed with the error type for each
     /// of them.
     fn type_arguments_of_members(&mut self, ty: TypeId) -> &'p [TypeId] {
@@ -1711,7 +1711,7 @@ impl<'p, 's> Checker<'p, 's> {
                 // Compared by value, because `args` can be provisional while the final arguments
                 // are stored.
                 let are_provisional = self.resolved_type_arguments(ty) != Some(args);
-                // `resolveTypeReferenceMembers`: the arguments correspond to the outer type
+                // `resolveObjectTypeMembers`: the arguments correspond to the outer type
                 // parameters of the declaration, then its own, then `this`. Without an argument for
                 // `this`, `this` is the type the member is looked up in.
                 let this = args.get(params.len()).copied().unwrap_or(ty);
@@ -3191,7 +3191,7 @@ impl<'p, 's> Checker<'p, 's> {
         true
     }
 
-    /// `resolveTypeReferenceMembers` for a tuple: the shape `createTupleTargetType` builds, cached
+    /// `resolveObjectTypeMembers` for a tuple: the shape `createTupleTargetType` builds, cached
     /// per element flags, and the mapper for its type parameters and for `this`. `None` if `ty`
     /// isn't a tuple.
     fn tuple_members(
@@ -3278,23 +3278,36 @@ impl<'p, 's> Checker<'p, 's> {
         self.members(apparent)
     }
 
-    /// The members `resolveObjectTypeMembers` inherits from one base type.
+    /// The members `resolveObjectTypeMembers` inherits from its only base type.
     fn inherit(&mut self, b: &mut Builder<'s>, base: TypeId, this: Option<TypeId>) {
-        // `anyBaseTypeIndexInfo`
-        if base == TypeId::ANY {
-            if !b.shape.index.iter().any(|i| i.key == TypeId::STRING) {
-                b.shape
-                    .index
-                    .push(IndexInfo::new(TypeId::STRING, TypeId::ANY, false));
+        let base = self.inherited_type_with_this(base, this);
+        let inherited = self.inherit_properties(b, base, this);
+        self.inherit_signatures(b, base, inherited);
+    }
+
+    /// `getTypeWithThisArgument(.., thisArgument, false)` of `instantiatedBaseTypes`: `this` in an inherited member is
+    /// the derived type. This step comes before `getReducedApparentType`, because in an intersection's apparent type
+    /// `this` is the intersection.
+    fn inherited_type_with_this(&mut self, base: TypeId, this: Option<TypeId>) -> TypeId {
+        match this {
+            Some(this_param) if base != TypeId::ANY => {
+                self.type_with_this_argument(base, this_param)
             }
-            return;
+            _ => base,
         }
-        // `instantiatedBaseType`: `this` in an inherited member is the derived type. This step comes first, because in
-        // an intersection's apparent type `this` is the intersection.
-        let base = match this {
-            Some(this_param) => self.type_with_this_argument(base, this_param),
-            None => base,
-        };
+    }
+
+    /// `createMemberLayout`: adds the properties of `base`, one of `instantiatedBaseTypes`, whose names aren't present
+    /// yet, in the order of its list. Returns the type that has them and its members, for `inherit_signatures`.
+    fn inherit_properties(
+        &mut self,
+        b: &mut Builder<'s>,
+        base: TypeId,
+        this: Option<TypeId>,
+    ) -> Option<(TypeId, Members<'p>)> {
+        if base == TypeId::ANY {
+            return None;
+        }
         // `getPropertiesOfType`, `getSignaturesOfType` and `getIndexInfosOfType` work on
         // `getReducedApparentType`. For a union that means the members common to all its
         // constituents.
@@ -3303,11 +3316,10 @@ impl<'p, 's> Checker<'p, 's> {
         let members = match this {
             Some(this_param) => self.members_with_this(base, this_param),
             None => self.members(base),
-        };
-        let Some(members) = members else { return };
+        }?;
         // Nothing that uses them is kept, and in a long chain of base types they'd take gigabytes.
         if self.rejects_every_query() {
-            return;
+            return None;
         }
         let mapper = members.mapper;
         b.reserve(members.shape().props.len());
@@ -3319,6 +3331,30 @@ impl<'p, 's> Checker<'p, 's> {
             let prop = self.copy_for_heir(prop, mapper, &mut composed);
             b.add_new(prop);
         }
+        Some((base, members))
+    }
+
+    /// The signatures and the index signatures that `resolveObjectTypeMembers` inherits from `base`, one of
+    /// `instantiatedBaseTypes`. `inherited` is what `inherit_properties` returned for it.
+    fn inherit_signatures(
+        &mut self,
+        b: &mut Builder<'s>,
+        base: TypeId,
+        inherited: Option<(TypeId, Members<'p>)>,
+    ) {
+        // `anyBaseTypeIndexInfo`
+        if base == TypeId::ANY {
+            if !b.shape.index.iter().any(|i| i.key == TypeId::STRING) {
+                b.shape
+                    .index
+                    .push(IndexInfo::new(TypeId::STRING, TypeId::ANY, false));
+            }
+            return;
+        }
+        let Some((base, members)) = inherited else {
+            return;
+        };
+        let mapper = members.mapper;
         let members = match self.data(base) {
             TypeData::Intersection(_) => match self.structured_members(base) {
                 Some(members) => members,
@@ -3483,9 +3519,12 @@ impl<'p, 's> Checker<'p, 's> {
             resolving: ty,
             set_in_the_meantime: None,
         });
+        let mut instantiated: SmallVec<[TypeId; 4]> = SmallVec::new();
         for &base in self.base_types(target).iter() {
             let base = self.instantiate_with_new_mapper(base, mapper);
-            let base = self.type_with_this_argument(base, this);
+            instantiated.push(self.type_with_this_argument(base, this));
+        }
+        for base in instantiated {
             let base = self.reduced_apparent_type_as_object(base);
             self.members_with_this(base, this);
         }
@@ -3646,12 +3685,12 @@ impl<'p, 's> Checker<'p, 's> {
             self.declared_members_in_progress.pop();
         }
         self.add_index_signatures_of_computed_names(&mut b);
-        // `thisArgument`: `resolveClassOrInterfaceMembers` has none.
+        // `thisArgument`: a class or interface that isn't a reference has none.
         let mut this = self
             .has_this_type(sym)
             .then(|| self.intern(TypeData::ThisParam(sym)));
         if under != MapperId::IDENTITY {
-            // `instantiateSymbolTable`, `instantiateSignatures`, `instantiateIndexInfos`
+            // `instantiateSymbol` (`getPropertyAt`), `instantiateSignatures`, `instantiateIndexInfos`
             for prop in &mut b.shape.props {
                 self.instantiate_prop(prop, under);
             }
@@ -3681,9 +3720,19 @@ impl<'p, 's> Checker<'p, 's> {
                 set_in_the_meantime: None,
             });
         }
+        // `instantiatedBaseTypes`: every base type is instantiated before the members of any of them are read, and
+        // the member layout comes before the inherited signatures.
+        let mut instantiated: SmallVec<[TypeId; 4]> = SmallVec::new();
         for base in bases.iter().copied().filter(|_| inherits) {
             let base = self.instantiate_with_new_mapper(base, under);
-            self.inherit(&mut b, base, this);
+            instantiated.push(self.inherited_type_with_this(base, this));
+        }
+        let mut inherited: SmallVec<[Option<(TypeId, Members<'p>)>; 4]> = SmallVec::new();
+        for &base in &instantiated {
+            inherited.push(self.inherit_properties(&mut b, base, this));
+        }
+        for (&base, inherited) in instantiated.iter().zip(inherited) {
+            self.inherit_signatures(&mut b, base, inherited);
         }
         if in_place.is_some() {
             self.inheriting.pop();
@@ -6731,8 +6780,7 @@ impl<'p, 's> Checker<'p, 's> {
 
     /// `m.MapsThisOnly() && isThisless(symbol)`: true if `instantiateSymbol` returns `sym`, a member of a class or
     /// interface, unchanged. `m` is the mapper of `resolveObjectTypeMembers`, whose sources are the type parameters of
-    /// the class or interface, including the outer ones, and its `this` type. Without a `this` type there's no mapper
-    /// (`resolveClassOrInterfaceMembers`).
+    /// the class or interface, including the outer ones, and its `this` type. Without a `this` type there's no mapper.
     pub(super) fn is_thisless_for_this_mapper(&mut self, sym: Sym) -> bool {
         if let Some(&known_thisless) = self.thisless_members.get(&sym) {
             return known_thisless;
@@ -9070,7 +9118,7 @@ impl<'p, 's> Checker<'p, 's> {
     /// `f(null! as C & { x?: 1 }); class C { x? = { a: f(null! as C & { x?: 1 }) } }`
     ///
     /// `is_apparent` means this is for `getApparentType(ty)`, in whose classes `this` is `ty`. In the classes of `ty`
-    /// itself, `this` is the class (`resolveTypeReferenceMembers`), so `p?: this["z"]` of `C` requests `C["z"]` first
+    /// itself, `this` is the class (`resolveObjectTypeMembers`), so `p?: this["z"]` of `C` requests `C["z"]` first
     /// and `ty["z"]` in the reduction of the apparent type.
     fn may_have_never_reduced_property(&mut self, ty: TypeId, is_apparent: bool) -> NeverReduced {
         let TypeData::Intersection(parts) = self.data(ty) else {

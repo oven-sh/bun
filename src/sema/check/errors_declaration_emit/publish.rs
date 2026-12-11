@@ -170,9 +170,30 @@ impl<'p, 's> Checker<'p, 's> {
             .any(|it| it.get(name).or_else(|| it.get(&types)).is_some())
     }
 
-    /// `specifier` is in `file`, or in text that was printed for `file` since it was checked. `owner`: the file of the
-    /// project that leads to `file`. `is_external`: whether the JavaScript gets it from a package, wherever `paths`
-    /// has its types.
+    /// The specifiers of `file`, and those that the emit made up for it, which its declaration file has in another
+    /// form: that form, and the specifier. The emit writes `./App.js` for `./App.vue` if a content mapper says that the
+    /// one is built to the other. Sorted.
+    pub fn rewritten_specifiers(&self, file: FileId) -> Vec<(Vec<u8>, Vec<u8>)> {
+        let options = &self.files().options;
+        if options.content_mapper_extension_rewrites.is_empty() {
+            return Vec::new();
+        }
+        let written = self.hir(file).specifier_uses.iter();
+        let written = written.map(|it| self.atoms().bytes(it.spec));
+        let generated = self.emit_resolver_links.specifiers.iter();
+        let generated = generated.filter(|(key, _)| key.1 == file);
+        let all = written.chain(generated.map(|(_, (text, _))| &text[..]));
+        let mut rewritten: Vec<(Vec<u8>, Vec<u8>)> = all
+            .filter_map(|it| Some((options.rewritten_module_specifier(it)?, it.to_vec())))
+            .collect();
+        rewritten.shared_sort_unstable();
+        rewritten.dedup();
+        rewritten
+    }
+
+    /// `specifier` is in `file`, or in text that was printed for `file` since it was checked: as it was, if it's one of
+    /// the `rewritten_specifiers`. `owner`: the file of the project that leads to `file`. `is_external`: whether the
+    /// JavaScript gets it from a package, wherever `paths` has its types.
     pub fn resolve_declared_import(
         &self,
         (file, owner): (FileId, FileId),

@@ -1273,6 +1273,27 @@ done({ success, main: fs.readFileSync("out/main.d.ts", "utf8"), app: fs.readFile
       });
     });
 
+    test("a type that the checker writes out imports App.vue by that name too", async () => {
+      const program = `
+const { success } = await build({ runExternalCode: true }, ${dts});
+done({ success, main: fs.readFileSync("out/main.d.ts", "utf8"), app: fs.readFileSync("out/App.d.ts", "utf8") });`;
+      const options = {
+        mapper: `serve();`,
+        manifest: { outputExtensions: { ".vue": ".js" } },
+        compilerOptions: { rewriteRelativeImportExtensions: true },
+        files: {
+          "App.vue": `<script>\nexport interface Props { title: string }\n</script>\n`,
+          "create.ts": `import type { Props } from "./App.vue";\nexport const create = (): Props => ({ title: "" });\n`,
+          "main.ts": `import { create } from "./create.ts";\nexport const made = create();\n`,
+        },
+      };
+      expect(await run(options, program)).toEqual({
+        success: true,
+        main: `export declare const made: import("./App.js").Props;\n`,
+        app: "export interface Props {\n    title: string;\n}\n",
+      });
+    });
+
     test("the errors in App.vue fail the build", async () => {
       const program = `done(await build({ runExternalCode: true }, ${dts}));`;
       expect(await run({ mapper: `${recordsPid} serve();`, files: wrong }, program)).toEqual({

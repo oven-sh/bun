@@ -1277,8 +1277,10 @@ impl<'p, 's> Checker<'p, 's> {
         // base types found so far.
         // Nor for a mapped type. `resolveMappedTypeMembers` starts with empty members, "such that recursive references
         // see an empty object type". Whatever was computed from them stays as it is.
+        // Nor for a union. `resolveUnionTypeMembers` has no guard either, and resolves the signatures and the index
+        // signatures again from what the members of the union have at that point.
         // Nor when the early-bound members are in place.
-        if (self.are_base_types_in_progress(key) || self.is_mapped_type(key))
+        if (self.are_base_types_in_progress(key) || self.is_mapped_type(key) || self.is_union(key))
             && self.stack[self.resolution_start..].contains(&Query::Shape(key))
             || binding == MemberBinding::Late && self.is_late_binding(key)
         {

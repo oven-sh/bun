@@ -108,12 +108,19 @@ impl Runs {
     }
 
     /// For the `list` that `destination` returned: only a block that is here for its alignment could use what is free, and
-    /// a sweep would give back at most a slice and an eighth of the page.
+    /// a sweep has little to give back.
     #[inline]
     pub(crate) fn has_only_scraps(self, list: List) -> bool {
         list == List::of_runs(self.class.into(), bin_of(0)) && {
-            let idle = bits::count(self.idle_units());
-            idle << self.shift() <= SLICE && idle <= bits::count(self.words()[EXISTS].get()) / 8
+            let exists = self.words()[EXISTS].get();
+            let free = exists & !self.occupied();
+            let given_back = match cfg!(windows) {
+                // What is not resident may still be committed.
+                true => free & !self.words()[DECOMMITTED].get(),
+                false => self.idle_units(),
+            };
+            bits::count(free) <= bits::count(exists) / 8
+                && bits::count(given_back) << self.shift() <= SLICE
         }
     }
 

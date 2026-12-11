@@ -735,10 +735,19 @@ impl Checker<'_, '_> {
 
     /// `discard_task_unless_first`, for the queries in `stack[from..]`.
     pub(super) fn discard_task_unless_first_at(&self, from: usize) {
-        self.task.discard_unless_first(|| {
-            (self.task.file).is_some_and(|file| self.files().module(file).is_closed)
-                && self.is_reachable_only_by_importers(from..self.stack.len())
-        });
+        self.task
+            .discard_unless_first(|| self.is_left_to_importers(from));
+    }
+
+    /// True if no check of an earlier file can still get to the queries in `stack[from..]`.
+    pub(super) fn is_task_first_at(&self, from: usize) -> bool {
+        self.task.is_first(|| self.is_left_to_importers(from))
+    }
+
+    /// True if only the visited file and the files that import it can get to the queries in `stack[from..]`.
+    fn is_left_to_importers(&self, from: usize) -> bool {
+        (self.task.file).is_some_and(|file| self.files().module(file).is_closed)
+            && self.is_reachable_only_by_importers(from..self.stack.len())
     }
 
     /// Call when something is reported that belongs to the innermost query.

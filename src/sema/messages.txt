@@ -1397,7 +1397,7 @@
 18063	E	Duplicate named capturing groups are only available when targeting '{0}' or later.
 18064	E	Private identifiers cannot be used in destructuring patterns.
 18065	E	Content mapper file extension '{0}' must begin with a '.'.
-18066	E	Content mapper file extension '{0}' is a built-in extension and cannot be registered by a content mapper.
+18066	E	Content mapper file extension '{0}' cannot be registered because it ends in a built-in extension.
 18067	E	Content mapper file extension '{0}' is registered by more than one content mapper.
 18068	E	Content mappers require the '--runExternalCode' command line flag to be enabled.
 18069	E	The content mapper '{0}' failed to transform this file.

@@ -959,31 +959,43 @@ it("stripVTControlCharacters() takes linear time", () => {
   expect(util.stripVTControlCharacters("\x1b]0;title\x07" + text + "\x1b[0m")).toBe(text);
 });
 
-describe("inspect() names the class of a null-prototype object that has many keys", () => {
+describe("inspect() names the class that made an object whose prototype is now null", () => {
   class A {}
-  function makeDictionary() {
-    const object = Object.setPrototypeOf(new A(), null);
+  class B {}
+  class ReturnsArgument {
+    constructor(object) {
+      return object;
+    }
+  }
+  class AddsPrivateMethod extends ReturnsArgument {
+    #method() {}
+  }
+  function makeDictionary(object) {
     // More than JSC's Structure::s_maxTransitionLength (128).
     for (let i = 0; i < 200; i++) object["k" + i] = i;
     return object;
   }
 
-  it("and an index", () => {
-    const object = makeDictionary();
-    object[0] = 1;
-    expect(util.inspect(object, { depth: -1 })).toBe("[A: null prototype]");
-  });
-
-  it("and a private method", () => {
-    class ReturnsArgument {
-      constructor(object) {
-        return object;
-      }
-    }
-    class AddsPrivateMethod extends ReturnsArgument {
-      #method() {}
-    }
-    const object = new AddsPrivateMethod(makeDictionary());
-    expect(util.inspect(object, { depth: -1 })).toBe("[A: null prototype]");
+  it.each([
+    ["many keys", "A", makeDictionary],
+    ["many keys and an index", "A", object => (makeDictionary(object)[0] = 1)],
+    ["many keys and a private method", "A", object => new AddsPrivateMethod(makeDictionary(object))],
+    ["a deleted key", "A", object => (delete makeDictionary(object).k0, (object.z = 1))],
+    [
+      "a redefined key",
+      "A",
+      object => (Object.defineProperty(makeDictionary(object), "k0", { enumerable: false }).z = 1),
+    ],
+    // V8 forgets the class too.
+    ["becoming a prototype", "Object", object => (Object.create(object), (object.z = 1))],
+  ])("after %s", (_, name, change) => {
+    const labels = [() => new A(), () => ({})].flatMap(make =>
+      [null, B.prototype].map(between => {
+        const object = Object.setPrototypeOf(make(), between);
+        change(object);
+        return util.inspect(Object.setPrototypeOf(object, null), { depth: -1 });
+      }),
+    );
+    expect(labels).toEqual([name, name, "Object", "Object"].map(label => `[${label}: null prototype]`));
   });
 });

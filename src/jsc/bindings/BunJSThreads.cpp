@@ -60,9 +60,9 @@ extern "C" NEVER_INLINE ThreadLocks::Word* Bun__JSThreads__lockCell(EncodedJSVal
         return nullptr;
     auto& word = ThreadLocks::wordOf(value.asCell());
     if (shared)
-        ThreadLocks::lockShared(word, value.asCell());
+        ThreadLocks::lockCellShared(word);
     else
-        ThreadLocks::lock(word, ThreadLocks::Kind::Cell);
+        ThreadLocks::lockCell(word);
     return &word;
 }
 

@@ -23932,6 +23932,46 @@ export function overloaded() {}
       expect(exitCode).toBe(1);
     });
 
+    // `parseChildParameterOrPropertyTag` keeps a tag without a name as a property of the tag before it, so the tags
+    // after it stay nested too. The expected output is tsc's.
+    test("a JSDoc `@param` without a name is a property of the `@param {object}` before it", async () => {
+      using dir = project({
+        "a.js": `import { A, B } from "./c";
+/**
+ * @param {object} options
+ * @param {string} options.name
+ * @param {number} - see {@link A}
+ * @param {boolean} options.done see {@link B}
+ */
+export function f(options) {
+  /** @type {never} */
+  const shown = options;
+  return shown;
+}
+`,
+        // A link in a nested tag only counts in JavaScript, where the tag becomes a property.
+        "b.ts": `import { A, B } from "./c";
+/**
+ * @param {object} options
+ * @param {number} - see {@link A}
+ * @param {boolean} options.done see {@link B}
+ */
+export function f(options: object) {
+  return options;
+}
+`,
+        "c.ts": `export class A {}
+export class B {}
+`,
+      });
+      const { stdout, exitCode } = await check(dir, ["--allowJs", "--checkJs", "--noUnusedLocals"]);
+      expect(stdout.split("\n")).toEqual([
+        `a.js(10,9): error TS2322: Type '{ name: string; "": number; done: boolean; }' is not assignable to type 'never'.`,
+        `b.ts(1,1): error TS6192: All imports in import declaration are unused.`,
+      ]);
+      expect(exitCode).toBe(1);
+    });
+
     test("the checks of an interface are those of its first clone if two re-exports clone the second one", async () => {
       using dir = project({
         "expect.ts": `export interface Base { a(): void }

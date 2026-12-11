@@ -28,6 +28,7 @@ const cases = [
   "FFI: a Thread keeps its native thread when more Threads start",
   "FFI: a callback runs on the calling Thread, and can block, call and throw",
   "FFI: a string argument outlasts the calls of other Threads",
+  "FFI: a task wakes a Thread that has made a call",
   "FFI: a call has megabytes of stack",
 ];
 

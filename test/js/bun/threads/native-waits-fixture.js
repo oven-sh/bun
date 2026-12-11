@@ -171,6 +171,23 @@ const cases = {
     await together(...Array(20).fill(call));
   },
 
+  async "FFI: a task wakes a Thread that has made a call"() {
+    const { call_back, address_of_errno } = library();
+    const [isReady, state] = [barrier(2), { wasCalled: 0 }];
+    const thread = new Thread(() => {
+      address_of_errno();
+      const wake = () => void Atomics.notify(state, "wasCalled");
+      state.callback = new JSCallback(wake, { args: ["ptr"], threadsafe: true });
+      const { value } = Atomics.waitAsync(state, "wasCalled", 0);
+      isReady();
+      return value;
+    });
+    isReady();
+    await Bun.sleep(20);
+    call_back("", 1, state.callback.ptr);
+    assert.strictEqual(await thread.asyncJoin(), "ok");
+  },
+
   async "FFI: a call has megabytes of stack"() {
     const { use_stack } = library();
     assert.deepStrictEqual(await together(...Array(20).fill(() => use_stack(3000))), Array(20).fill(3000));

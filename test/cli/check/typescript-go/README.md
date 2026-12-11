@@ -39,6 +39,21 @@ answers can depend on what it was asked before:
 | `typesfirst`  | first asks for the type, symbol, contextual type and signature of every expression and name  | as `default`    |
 | `editorfirst` | first asks what an editor asks: signature help at every argument, inlay hints, hover         | as `default`    |
 
+A test has one configuration for each combination of the values that its options list, named after them:
+`deleteExpressionMustBeOptional(checkorder=default,strict=true)`. TypeScript's runner neither writes nor reads a
+baseline with another name, so a baseline that no configuration has is not run here either. TypeScript 7.1.1-rc has 25
+of them. They are left from the time before `// @checkOrder: default, typesfirst` was added to their tests:
+`deleteExpressionMustBeOptional(strict=true)` and `(strict=false)`, and the baselines without a configuration in their
+name of `bigintArbirtraryIdentifier`, `checkIndexConstraintOfJavascriptClassExpression`, `circularAccessorAnnotations`,
+`circularInlineMappedGenericTupleTypeNoCrash`, `contextualOuterTypeParameters`, `contextualReturnArrayPatternCallback`,
+`dependentDestructuredVariablesReferenceInDeclaration1`, `dependentDestructuringBindingElementInitializer`,
+`destructuringWithLiteralInitializers`, `exhaustiveSwitchCheckCircularity`, `fallbackToBindingPatternForTypeInference`,
+`fixingTypeParametersRepeatedly2`, `importTag13`, `jsxImportSourceNonPragmaComment`,
+`jsxIntrinsicElementsExtendsRecord`, `limitDeepInstantiations`, `overloadresolutionWithConstraintCheckingDeferred`,
+`privateNameNestedClassFieldShadowing`, `relationComplexityError`, `returnTypeInferenceNotTooBroad`,
+`sharedMemberLayoutThisIntersectionBase`, `typeParameterHasSelfAsConstraint` and
+`unusedLocalsOnFunctionDeclarationWithinFunctionDeclaration1`.
+
 ```sh
 bun bd test test/cli/check/conformance
 # One test, or all whose path contains the text

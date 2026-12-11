@@ -677,6 +677,26 @@ fn single_option_value(option: &str, value: &str) -> String {
     first.unwrap_or_else(|| value.to_owned())
 }
 
+/// `GetFileBasedTestConfigurations` with `compilerTestVaryBy`: the names of the configurations of a test with these
+/// settings. A name has each option that lists more than one value, with one of them.
+fn configuration_names(settings: &BTreeMap<String, String>) -> Vec<String> {
+    let mut names = vec![String::new()];
+    // `getFileBasedTestConfigurationDescription` sorts the options by name, as `settings` does.
+    for (option, value) in settings.iter().filter(|it| varies(it.0)) {
+        let values = split_option_values(option, value);
+        if values.len() < 2 {
+            continue;
+        }
+        let named = |name: &String, value: &String| {
+            let separator = if name.is_empty() { "" } else { "," };
+            format!("{name}{separator}{option}={}", value.to_lowercase())
+        };
+        let with_option = |name| values.iter().map(move |value| named(name, value));
+        names = names.iter().flat_map(with_option).collect();
+    }
+    names
+}
+
 /// `removeTestPathPrefixes`
 fn without_prefixes(text: &str, lib_dir: &str) -> String {
     bun_sema::messages::text(&without_prefixes_in_bytes(text.as_bytes(), lib_dir))
@@ -2363,7 +2383,12 @@ pub fn run(suite: &Suite, setup: &Setup) -> Vec<Outcome> {
                         Some(known) => (known, true),
                         None => (&none, false),
                     };
-                    for configuration in known {
+                    // typescript-go neither writes nor reads a baseline of another name. One is left from before an
+                    // option of the test listed several values.
+                    let made = configuration_names(&settings);
+                    let is_made =
+                        |name: &&&str| !has_baselines || made.iter().any(|it| it == **name);
+                    for configuration in known.iter().filter(is_made) {
                         let mut settings = settings.clone();
                         let varied: Vec<(&str, &str)> = split(configuration, ",")
                             .filter_map(|pair| find(pair, "=").map(|at| (&pair[..at], &pair[at + 1..])))

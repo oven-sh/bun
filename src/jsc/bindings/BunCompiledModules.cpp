@@ -1750,6 +1750,8 @@ static void createRequirer(JSGlobalObject* realm, JSObject* importMeta, AOT::Mod
 
 static void pushObservableChild(JSGlobalObject* realm, JSObject* parent, JSObject* child)
 {
+    if (threadsEnabled() && JSCommonJSModule::tryAddToChildrenArray(realm, uncheckedDowncast<JSCommonJSModule>(parent)->m_childrenValue.get(), child)) [[unlikely]]
+        return;
     auto& vm = getVM(realm);
     JSFunction* function = JSFunction::create(vm, realm, WebCore::compiledCommonJSPushObservableChildCodeGenerator(vm), realm);
     MarkedArgumentBuffer arguments;
@@ -1767,6 +1769,7 @@ bool appendNewChildrenOfCompiledModule(JSGlobalObject* realm, JSCommonJSModule* 
     auto& vm = getVM(realm);
     auto scope = DECLARE_THROW_SCOPE(vm);
     bool areShown = AOT::forEachNewChild(parent->globalObject(), *compiled, [&](JSObject* child) {
+        CellLocker threadLocker { parent };
         if (!parent->m_childrenValue && !child->inherits<JSCommonJSModule>()) {
             parent->createChildrenArray(realm);
             RETURN_IF_EXCEPTION(scope, void());
@@ -1802,7 +1805,7 @@ static void appendModuleChildren(JSGlobalObject* realm, JSObject* module, JSObje
         RETURN_IF_EXCEPTION(scope, void());
     }
     // The array is created when it is first read: from the compiled module or, if the object was detached, from m_children.
-    if (!parent->m_childrenValue) {
+    if (CellLocker threadLocker { parent }; !parent->m_childrenValue) {
         if (childOrNull && hasLeftCompiledModule)
             parent->addChild(vm, uncheckedDowncast<JSCommonJSModule>(childOrNull));
         return;

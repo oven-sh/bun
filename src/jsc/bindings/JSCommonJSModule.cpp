@@ -497,6 +497,12 @@ JSC_DEFINE_HOST_FUNCTION(jsFunctionEvaluateCommonJSModule, (JSGlobalObject * lex
     moduleObject->load(vm, globalObject);
     RETURN_IF_EXCEPTION(throwScope, {});
 
+    if (threadsEnabled()) [[unlikely]] {
+        if (JSCommonJSModule::tryAddToChildrenArray(globalObject, returnValue, moduleObject))
+            returnValue = jsNull();
+        RETURN_IF_EXCEPTION(throwScope, {});
+    }
+
     RELEASE_AND_RETURN(throwScope, JSValue::encode(returnValue));
 }
 
@@ -832,6 +838,8 @@ JSC_DEFINE_CUSTOM_GETTER(getterChildren, (JSC::JSGlobalObject * globalObject, JS
 
     auto throwScope = DECLARE_THROW_SCOPE(globalObject->vm());
     if (mod->areChildrenListedByEngine()) [[unlikely]] {
+        // The caller may hold the lock of a cell, and this locks others under ModuleLocker (lock rule 7).
+        SuspendLocksScope suspendLocks;
         bool areShown = Bun::appendNewChildrenOfCompiledModule(globalObject, mod);
         RETURN_IF_EXCEPTION(throwScope, {});
         if (!areShown)
@@ -1218,6 +1226,23 @@ void JSCommonJSModule::addChild(JSC::VM& vm, JSCommonJSModule* child)
     WTF::Locker locker { cellLock() };
     m_children.append(WriteBarrier<Unknown>());
     m_children.last().set(vm, this, child);
+}
+
+bool JSCommonJSModule::tryAddToChildrenArray(JSC::JSGlobalObject* globalObject, JSValue children, JSObject* child)
+{
+    if (!isJSArray(children))
+        return false;
+    JSArray* list = asArray(children);
+    CellLocker threadLocker { list };
+    if (!globalObject->isOriginalArrayStructure(list->structure()))
+        return false;
+    for (unsigned index = list->length(); index--;) {
+        JSValue listed = list->tryGetIndexQuickly(index);
+        if (!listed || listed == child)
+            return !!listed;
+    }
+    list->push(globalObject, child);
+    return true;
 }
 
 void JSCommonJSModule::createChildrenArray(JSC::JSGlobalObject* globalObject)

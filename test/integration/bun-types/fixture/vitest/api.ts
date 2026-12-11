@@ -443,9 +443,17 @@ test("tasks", ({ task }) => {
   expectTypeOf(collector.suite).toEqualTypeOf<RunnerTestSuite | undefined>();
   expectTypeOf(collector.file).toEqualTypeOf<RunnerTestFile>();
   for (const task of collector.tasks) {
-    if (task.type === "collector") expectTypeOf(task).toEqualTypeOf<SuiteCollector>();
-    else expectTypeOf(task).toEqualTypeOf<RunnerTestCase>();
+    if (task.type === "collector") {
+      expectTypeOf(task).toEqualTypeOf<SuiteCollector>();
+      continue;
+    }
+    expectTypeOf(task.context).toEqualTypeOf<RunnerTestCase["context"]>();
+    void task.result?.state;
+    // @ts-expect-error
+    void task.result.state;
   }
+  // @ts-expect-error
+  collector.tasks.push(collector);
   // @ts-expect-error
   collector.collect;
 }

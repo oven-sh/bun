@@ -794,15 +794,20 @@ declare module "vitest" {
     type: "collector";
     /** The block's name. Empty for the file. */
     readonly name: string;
+    /** The mode the block was declared with. It doesn't change when the file's `.only` tests are known. */
     readonly mode: RunMode;
     /** The block. Not set on the collector of the file. */
     suite?: RunnerTestSuite;
     file: RunnerTestFile;
     /**
-     * The block's tests and the collectors of its `describe()` blocks, in the order they were registered. A test that
-     * hasn't started has an empty `id` and no `result`.
+     * The block's tests and the collectors of its `describe()` blocks, in the order they were registered. It is a view:
+     * a change to the array doesn't change which tests run, or their order.
+     *
+     * As in Vitest, a test has an empty `id` and no `result` while its file registers its tests. `bun test` sets both
+     * when the test starts, so don't use `id` to tell whether a test has started. A test that `-t` filters out has the
+     * mode `"skip"` as soon as it is registered.
      */
-    tasks: (RunnerTestCase | SuiteCollector)[];
+    readonly tasks: readonly ((Omit<RunnerTestCase, "result"> & { result?: RunnerTestCase["result"] }) | SuiteCollector)[];
   }
 
   export const TestRunner: {

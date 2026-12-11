@@ -1186,12 +1186,15 @@ fn step_sequence_one(
         };
         group_log::log(format_args!("runSequence queued callback: {}", callback_data));
 
+        let test = sequence.test(buntest);
+        // A collector lists the `task` of a test of any flavor, and the context that has it is the entry's already.
         let context = if next_item.calling.is_vitest()
             || (Some(next_id) == sequence.first_entry && sequence.has_vitest_entry(buntest))
+            || test.is_some_and(|test| test.context.is_some())
         {
             sequence.context(global_this, buntest, group_index, sequence_index)?
         } else {
-            sequence.bound_context(buntest)
+            None
         };
         if let Some(context) = context {
             TestContext::sync_result(context, global_this, buntest, sequence)?;
@@ -1213,7 +1216,6 @@ fn step_sequence_one(
             _ => &[],
         };
 
-        let test = sequence.test(buntest);
         let (fixtures, fixtures_scope) = match (context, test) {
             (Some(context), Some(test)) => (test_context::js::fixtures_get_cached(context), test.base.parent),
             _ => (next_item.fixtures.as_ref().map(Strong::get), next_item.base.parent),

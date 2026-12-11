@@ -14,12 +14,13 @@ use bun_resolver::fs::FileSystem;
 
 use super::bun_test::js_fns::Signature;
 use super::bun_test::{
-    BaseScope, BunTest, BunTestPtr, BunTestPtrWeak, DescribeScope, EntryData, EntryId, ExecutionEntry, Only, Phase,
-    RefDataValue, ScopeId, ScopeMode, TestScheduleEntry,
+    BaseScope, BunTest, BunTestPtr, BunTestPtrWeak, Collector, DescribeScope, EntryData, EntryId, ExecutionEntry, Only,
+    Phase, RefDataValue, ScopeId, ScopeMode, TestScheduleEntry,
 };
 use super::execution::{ExecutionSequence, Result as ExecutionResult};
 use super::expect::Expect;
 use super::expect::expect_deferred::ExpectDeferred;
+use super::jest::Jest;
 use super::scope_functions::{CallbackMode, FunctionKind, ParseArgumentsCfg, parse_arguments};
 use super::test_context_parameter::{ContextParameter, TEXT_LEFT_OUT};
 use crate::generated_bindgen::scope_functions::{CallbackOrOptions, DescriptionOrCallback};
@@ -262,7 +263,23 @@ impl TestContext {
     }
 
     pub(crate) fn get_task(&self, this_value: JsWrapper<'_, Self>, cx: &mut JsScope<'_>) -> JsResult<JSValue> {
-        let (this_value, global) = (this_value.to_js(), cx.global());
+        self.create_task(this_value.to_js(), cx.global())
+    }
+
+    /// `context.task`, for the runner. A property lookup could run an accessor that a test defined on the context.
+    pub(crate) fn task_of(context: JSValue, global: &JSGlobalObject) -> JsResult<JSValue> {
+        if let Some(task) = js::task_get_cached(context) {
+            return Ok(task);
+        }
+        let Some(this) = TestContext::from_js(&context) else {
+            return Ok(JSValue::UNDEFINED);
+        };
+        let task = this.create_task(context, global)?;
+        js::task_set_cached(context, global, task);
+        Ok(task)
+    }
+
+    fn create_task(&self, this_value: JSValue, global: &JSGlobalObject) -> JsResult<JSValue> {
         let Some(buntest) = self.buntest.upgrade() else {
             return Ok(JSValue::UNDEFINED);
         };
@@ -275,7 +292,7 @@ impl TestContext {
         task.put(global, b"type", ascii(global, "test")?);
         task.put(global, b"name", bun_string_jsc::create_utf8_for_js(global, name)?);
         put_full_names(global, task, buntest, &test.base)?;
-        task.put(global, b"mode", ascii(global, mode(&test.base))?);
+        task.put(global, b"mode", ascii(global, mode(&test.base, test.base.has_callback.get()))?);
         task.put(global, b"file", suite_task(global, buntest, ScopeId::ROOT)?);
         if let Some(parent) = test.base.parent.filter(|&parent| parent != ScopeId::ROOT) {
             task.put(global, b"suite", suite_task(global, buntest, parent)?);
@@ -531,11 +548,8 @@ pub(crate) fn get_current_test(cx: &mut JsScope<'_>) -> JsResult<JSValue> {
     else {
         return Ok(JSValue::UNDEFINED);
     };
-    if sequence.test_entry.is_none() {
-        return Ok(JSValue::UNDEFINED);
-    }
     match sequence.context(global, &buntest, group_index, entry_data.sequence_index)? {
-        Some(context) => Ok(context.get(global, "task")?.unwrap_or(JSValue::UNDEFINED)),
+        Some(context) => TestContext::task_of(context, global),
         None => Ok(JSValue::UNDEFINED),
     }
 }
@@ -576,52 +590,64 @@ pub(crate) fn create_test_runner(global: &JSGlobalObject) -> JSValue {
 #[optimize(size)]
 fn collector(global: &JSGlobalObject, buntest: &BunTestPtr, scope: ScopeId) -> JsResult<JSValue> {
     if let Some(collector) = buntest.scope(scope).collector.get() {
-        return Ok(collector.get());
+        return Ok(collector.object.get());
     }
-    let (collector, tasks) = create_collector(global, buntest, scope)?;
-    // Not recursive, because `describe()` can nest arbitrarily deep. Each `tasks` is kept alive by its scope's collector.
-    let mut unfilled = vec![(scope, tasks)];
-    while let Some((scope, tasks)) = unfilled.pop() {
-        let children = buntest.scope(scope).entries.with_taken(|children| children.clone());
+    let collector = create_collector(global, buntest, scope)?;
+    // Not recursive, because `describe()` can nest arbitrarily deep.
+    let mut unfilled = vec![scope];
+    while let Some(scope) = unfilled.pop() {
+        let scope = buntest.scope(scope);
+        let Some(tasks) = scope.collector.get().map(|collector| &collector.tasks) else {
+            continue;
+        };
+        let children = scope.entries.with_taken(|children| children.clone());
         for child in children {
             let task = match child {
                 TestScheduleEntry::TestCallback(test) => task_of_test(global, buntest, test)?,
                 TestScheduleEntry::Describe(child) => match buntest.scope(child).collector.get() {
-                    Some(collector) => collector.get(),
+                    Some(collector) => collector.object.get(),
                     None => {
-                        let (collector, tasks) = create_collector(global, buntest, child)?;
-                        unfilled.push((child, tasks));
-                        collector
+                        unfilled.push(child);
+                        create_collector(global, buntest, child)?
                     }
                 },
             };
-            tasks.push(global, task)?;
+            append(global, tasks, task)?;
         }
     }
     Ok(collector)
 }
 
-/// Returns the collector and its empty `tasks`.
 #[optimize(size)]
-fn create_collector(global: &JSGlobalObject, buntest: &BunTest, scope: ScopeId) -> JsResult<(JSValue, JSValue)> {
+fn create_collector(global: &JSGlobalObject, buntest: &BunTest, scope: ScopeId) -> JsResult<JSValue> {
     let scope = buntest.scope(scope);
-    let collector = JSValue::create_empty_object(global, 6);
+    let object = JSValue::create_empty_object(global, 6);
     let tasks = JSValue::create_empty_array(global, 0)?;
-    collector.put(global, b"type", ascii(global, "collector")?);
-    collector.put(global, b"name", bun_string_jsc::create_utf8_for_js(global, scope.base.name.as_deref().unwrap_or(b""))?);
-    collector.put(global, b"mode", ascii(global, mode(&scope.base))?);
+    object.put(global, b"type", ascii(global, "collector")?);
+    object.put(global, b"name", bun_string_jsc::create_utf8_for_js(global, scope.base.name.as_deref().unwrap_or(b""))?);
+    object.put(global, b"mode", ascii(global, mode(&scope.base, runs_todo_scopes()))?);
     if scope.id != ScopeId::ROOT {
-        collector.put(global, b"suite", suite_task(global, buntest, scope.id)?);
+        object.put(global, b"suite", suite_task(global, buntest, scope.id)?);
     }
-    collector.put(global, b"file", suite_task(global, buntest, ScopeId::ROOT)?);
-    collector.put(global, b"tasks", tasks);
-    Ok((scope.collector.get_or_init(|| Strong::create(collector, global)).get(), tasks))
+    object.put(global, b"file", suite_task(global, buntest, ScopeId::ROOT)?);
+    object.put(global, b"tasks", tasks);
+    let collector = Collector { object: Strong::create(object, global), tasks: Strong::create(tasks, global) };
+    Ok(scope.collector.get_or_init(|| Box::new(collector)).object.get())
 }
 
 fn task_of_test(global: &JSGlobalObject, buntest: &BunTestPtr, test: EntryId) -> JsResult<JSValue> {
     let entry = buntest.entry(test);
     let context = entry.context.get().unwrap_or_else(|| TestContext::create(global, buntest, test, entry, None));
-    Ok(context.get(global, "task")?.unwrap_or(JSValue::UNDEFINED))
+    TestContext::task_of(context, global)
+}
+
+/// Not `push()`, which calls a setter that a test defined for an index on `Array.prototype`.
+fn append(global: &JSGlobalObject, tasks: &Strong, task: JSValue) -> JsResult<()> {
+    let tasks = tasks.get();
+    match u32::try_from(tasks.get_length(global)?) {
+        Ok(length) if length < u32::MAX => tasks.put_index(global, length, task),
+        _ => Ok(()),
+    }
 }
 
 /// Adds a new `child` of a scope to the `tasks` of the scope's `collector`.
@@ -630,34 +656,40 @@ fn task_of_test(global: &JSGlobalObject, buntest: &BunTestPtr, test: EntryId) ->
 pub(crate) fn collect(
     global: &JSGlobalObject,
     buntest: &BunTestPtr,
-    collector: &Strong,
+    collector: &Collector,
     child: TestScheduleEntry,
 ) -> JsResult<()> {
     let task = match child {
         TestScheduleEntry::TestCallback(test) => task_of_test(global, buntest, test)?,
         TestScheduleEntry::Describe(scope) => self::collector(global, buntest, scope)?,
     };
-    match collector.get().get_own(global, &BunString::static_("tasks"))? {
-        Some(tasks) if tasks.is_cell() && tasks.js_type().is_array() => tasks.push(global, task),
-        _ => Ok(()),
-    }
+    append(global, &collector.tasks, task)
 }
 
-/// `only` of `scope` went from `Yes` to `Contains`, which is another `mode` for the `Suite` and the collector it has cached.
+/// A `Suite` that was created while the file registered its tests has the `mode` of that moment. A scope's `only` can
+/// change after that, so this gives the `Suite` the `mode` that one created now would have.
 #[cold]
-pub(crate) fn suite_mode_changed(scope: &DescribeScope) {
-    for cached in [scope.task.get(), scope.collector.get()].into_iter().flatten() {
+pub(crate) fn refresh_suite_mode(scope: &DescribeScope) {
+    if let Some(task) = scope.task.get() {
         let global = jsc::virtual_machine::VirtualMachine::get().global();
-        cached.get().put(global, b"mode", latin1(global, mode(&scope.base)));
+        task.get().put(global, b"mode", latin1(global, mode(&scope.base, runs_todo_scopes())));
     }
 }
 
-fn mode(base: &BaseScope) -> &'static str {
+/// Whether `--todo` runs the tests of a `describe.todo`.
+fn runs_todo_scopes() -> bool {
+    Jest::runner().is_some_and(|runner| runner.run_todo)
+}
+
+/// Vitest's `mode`. `runs_todo`: the scope or test is `todo`, and `--todo` runs it.
+fn mode(base: &BaseScope, runs_todo: bool) -> &'static str {
     match base.mode {
         ScopeMode::Skip | ScopeMode::FilteredOut => "skip",
-        ScopeMode::Todo => "todo",
-        ScopeMode::Normal | ScopeMode::Failing | ScopeMode::Fails if base.only.get() == Only::Yes => "only",
-        ScopeMode::Normal | ScopeMode::Failing | ScopeMode::Fails => "run",
+        ScopeMode::Todo if !runs_todo => "todo",
+        ScopeMode::Normal | ScopeMode::Failing | ScopeMode::Fails | ScopeMode::Todo => match base.only.get() {
+            Only::Yes => "only",
+            Only::No | Only::Contains => "run",
+        },
     }
 }
 
@@ -700,7 +732,7 @@ pub(crate) fn suite_task(
     let task = scope.task.get_or_init(|| Strong::create(JSValue::create_empty_object(global, 10), global)).get();
     let base = &scope.base;
     task.put(global, b"type", ascii(global, "suite")?);
-    task.put(global, b"mode", ascii(global, mode(base))?);
+    task.put(global, b"mode", ascii(global, mode(base, runs_todo_scopes()))?);
     task.put(global, b"meta", JSValue::create_empty_object_with_null_prototype(global));
     if scope.id == ScopeId::ROOT {
         let name = bun_string_jsc::create_utf8_for_js(global, &file_name(buntest))?;

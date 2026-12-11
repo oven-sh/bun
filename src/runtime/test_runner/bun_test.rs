@@ -755,7 +755,12 @@ impl BunTest {
 
     fn propagate(&self, child: &BaseScope) {
         if child.only.get() != Only::No {
-            self.propagate_only(child.parent);
+            // note that we overwrite '.yes' with '.contains' to support only-inside-only
+            for scope in self.scopes_from(child.parent) {
+                if scope.base.only.replace(Only::Contains) == Only::Contains {
+                    break; // already marked
+                }
+            }
         }
         if child.has_callback.get() {
             for scope in self.scopes_from(child.parent) {
@@ -766,33 +771,20 @@ impl BunTest {
         }
     }
 
-    /// Out of line, so that a registration without `only` pays for nothing in it.
-    #[inline(never)]
-    fn propagate_only(&self, innermost: Option<ScopeId>) {
-        // note that we overwrite '.yes' with '.contains' to support only-inside-only
-        for scope in self.scopes_from(innermost) {
-            match scope.base.only.replace(Only::Contains) {
-                Only::Contains => break, // already marked
-                Only::Yes => test_context::suite_mode_changed(scope),
-                Only::No => {}
-            }
-        }
-    }
-
     /// Adds a child to the active scope. Also returns that scope's collector, for `test_context::collect`.
     pub(crate) fn append_describe(
         &self,
         name_not_owned: Option<&[u8]>,
         base: BaseScopeCfg,
         inherited: ScopeFunctions::InheritedOptions,
-    ) -> (ScopeId, Option<&Strong>) {
+    ) -> (ScopeId, Option<&Collector>) {
         let parent = self.active_scope();
         let id = ScopeId(NonZeroU32::MIN.saturating_add(self.scopes.len()));
         let child = DescribeScope::create(id, BaseScope::init(base, name_not_owned, Some(parent), false), inherited);
         self.propagate(&child.base);
         self.scopes.push(child);
         parent.entries.with_taken(|entries| entries.push(TestScheduleEntry::Describe(id)));
-        (id, parent.collector.get())
+        (id, parent.collector.get().map(Box::as_ref))
     }
 
     /// Adds a test to the active scope. Also returns that scope's collector, for `test_context::collect`.
@@ -803,7 +795,7 @@ impl BunTest {
         cfg: ExecutionEntryCfg,
         parameter: Option<SharedContextParameter>,
         base: BaseScopeCfg,
-    ) -> (EntryId, Option<&Strong>) {
+    ) -> (EntryId, Option<&Collector>) {
         let parent = self.active_scope();
         let entry =
             ExecutionEntry::create(name_not_owned, callback, cfg, parameter, Some(parent), base, AddedInPhase::Collection);
@@ -811,7 +803,7 @@ impl BunTest {
         self.propagate(&entry.base);
         let id = entry.push_to(&self.entries);
         parent.entries.with_taken(|entries| entries.push(TestScheduleEntry::TestCallback(id)));
-        (id, parent.collector.get())
+        (id, parent.collector.get().map(Box::as_ref))
     }
 
     /// Must be called before the order is generated, or `file_end` never runs.
@@ -1158,6 +1150,12 @@ impl BunTest {
             Phase::Collection => {
                 self.phase.set(Phase::Execution);
                 debug::dump_describe(self, self.scope(ScopeId::ROOT))?;
+                // A collector's `file` is the root's `Suite`, so only a file with a collector has one this early.
+                if self.scope(ScopeId::ROOT).task.get().is_some() {
+                    for index in 0..self.scopes.len() {
+                        test_context::refresh_suite_mode(self.scopes.get(index));
+                    }
+                }
 
                 let jest = &self.reporter.jest;
                 // Derive a per-file shuffle seed from (seed, file_path) so a
@@ -1937,9 +1935,16 @@ pub(crate) struct DescribeScope {
     pub(crate) failed: Cell<bool>,
 
     pub(crate) task: OnceCell<Strong>,
-    /// What `TestRunner.getCurrentSuite()` returned for this scope. Every child registered after that joins its `tasks`.
-    pub(crate) collector: OnceCell<Strong>,
+    /// Set once `TestRunner.getCurrentSuite()` has returned this scope's collector.
+    pub(crate) collector: OnceCell<Box<Collector>>,
     pub(crate) inherited: ScopeFunctions::InheritedOptions,
+}
+
+/// Vitest's `SuiteCollector` of a scope.
+pub(crate) struct Collector {
+    pub(crate) object: Strong,
+    /// The array that `object.tasks` started as. Every child that the scope registers is added to it.
+    pub(crate) tasks: Strong,
 }
 
 impl DescribeScope {

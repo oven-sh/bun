@@ -849,7 +849,8 @@ describe.concurrent("TestRunner.getCurrentSuite()", () => {
           show("second", file);
           const [finished, running, later] = file.tasks;
           console.log(running === ctx.task, running === TestRunner.getCurrentTest(), typeof running.result);
-          // The context of a test that finished before there was a collector is gone.
+          // Not as in Vitest, where these are true, an id and an id: the context of a test that finished before there
+          // was a collector is gone, and a test gets its id when it starts.
           console.log(finished === first.task, JSON.stringify(finished.id), "result" in finished);
           console.log(JSON.stringify(later.id), "result" in later);
           globalThis.later = later;
@@ -895,7 +896,7 @@ describe.concurrent("TestRunner.getCurrentSuite()", () => {
           const collector = TestRunner.getCurrentSuite();
           test("not only", () => {});
           console.log(suite.mode, collector.mode);
-          test.only("only", () => { show("file", TestRunner.getCurrentSuite()); });
+          test.only("only", () => { console.log("in the test:", suite.mode, collector.mode); show("file", TestRunner.getCurrentSuite()); });
           console.log(suite.mode, collector.mode);
         });
       `,
@@ -908,8 +909,9 @@ describe.concurrent("TestRunner.getCurrentSuite()", () => {
       log: [
         `only block {"type":"collector","name":"only block","mode":"only","suite":"only block","file":"a.test.js","tasks":[]}`,
         "only only",
-        "run run",
-        `file {"type":"collector","name":"","mode":"run","file":"a.test.js","tasks":["test a run","test b run","test c run","test d run","test e run","test f run","test from bun:test run","collector only block run"]}`,
+        "only only",
+        "in the test: run only",
+        `file {"type":"collector","name":"","mode":"run","file":"a.test.js","tasks":["test a run","test b run","test c run","test d run","test e run","test f run","test from bun:test run","collector only block only"]}`,
       ],
       results: ["(pass) only block > only"],
       exitCode: 0,
@@ -919,10 +921,160 @@ describe.concurrent("TestRunner.getCurrentSuite()", () => {
         `only block {"type":"collector","name":"only block","mode":"run","suite":"only block","file":"a.test.js","tasks":[]}`,
         "run run",
         "run run",
+        "in the test: run run",
         `file {"type":"collector","name":"","mode":"run","file":"a.test.js","tasks":["test a skip","test b run","test c skip","test d skip","test e skip","test f skip","test from bun:test skip","collector only block run"]}`,
       ],
       exitCode: 0,
     });
+  });
+
+  // The one-argument `it.layer()` of @effect/vitest 4.2.1 (dist/internal/internal.js:127-141 and 237-262), with a log
+  // in place of the layer.
+  const layer = `
+    const collectTasks = (tasks, found = []) => {
+      for (const task of tasks) {
+        if (task.type === "test" && task.mode !== "skip" && task.mode !== "todo") found.push(task);
+        else if (task.tasks !== undefined) collectTasks(task.tasks, found);
+      }
+      return found;
+    };
+    const runsMoreThanOnce = (task) => ((typeof task.retry === "number" ? task.retry : task.retry?.count) ?? 0) > 0 || (task.repeats ?? 0) > 0;
+    const layer = (name, register) => {
+      const collector = TestRunner.getCurrentSuite();
+      const before = new Set(collector.tasks);
+      let added = new Set(), releaseAfterLastTest = false, remaining = 0, acquired = false;
+      const release = () => { if (acquired) console.log("release", name); acquired = false; };
+      aroundEach(async (runTest, { task }) => {
+        let inBlock = false;
+        for (let current = task; current !== undefined; current = current.suite) inBlock ||= added.has(current);
+        if (!inBlock) return runTest();
+        if (!acquired) console.log("acquire", name);
+        acquired = true;
+        await runTest();
+        if (releaseAfterLastTest && --remaining === 0) release();
+      });
+      afterAll(release);
+      register();
+      const tasks = collector.tasks.filter(task => !before.has(task));
+      added = new Set(tasks.map(task => (task.type === "collector" ? task.suite : task)));
+      const tests = collectTasks(tasks);
+      releaseAfterLastTest = tasks.every(task => task.type === "test") && !tests.some(runsMoreThanOnce);
+      remaining = tests.length;
+    };
+  `;
+
+  test("lists, while a file registers its tests, the ones that will run", async () => {
+    const files = {
+      "a.test.js": `
+        import { test, describe, aroundEach, afterAll, TestRunner } from "vitest";
+        ${layer}
+        const named = (name) => test(name, () => console.log(name));
+        named("before");
+        layer("A", () => {
+          named("one");
+          test.todo("pending", () => { console.log("pending"); throw new Error("not done yet"); });
+          test.skip("skipped", () => {});
+          named("two");
+        });
+        named("between");
+        layer("B", () => {
+          named("three");
+          describe("nested", () => { named("four"); });
+        });
+        named("after");
+      `,
+    };
+    const [plain, filtered, retried, todo] = await Promise.all([
+      runTests(files),
+      runTests(files, ["-t", "^(one|between|after)$"]),
+      runTests(files, ["--retry", "1"]),
+      runTests(files, ["--todo"]),
+    ]);
+    expect({ plain: plain.log, filtered: filtered.log, retried: retried.log, todo: todo.log }).toEqual({
+      plain: ["before", "acquire A", "one", "two", "release A", "between", "acquire B", "three", "four", "after", "release B"],
+      filtered: ["acquire A", "one", "release A", "between", "after"],
+      retried: ["before", "acquire A", "one", "two", "between", "acquire B", "three", "four", "after", "release B", "release A"],
+      todo: ["before", "acquire A", "one", "pending", "two", "release A", "between", "acquire B", "three", "four", "after", "release B"],
+    });
+    expect([plain.exitCode, filtered.exitCode, retried.exitCode, todo.exitCode]).toEqual([0, 0, 0, 0]);
+  });
+
+  test("lists a test from bun:test, which gets its id and its result when it starts", async () => {
+    const { log, results, exitCode } = await runTests({
+      "a.test.js": `
+        import { TestRunner } from "vitest";
+        import { test, afterAll } from "bun:test";
+        const { tasks } = TestRunner.getCurrentSuite();
+        test("passes", () => { console.log(tasks[0] === TestRunner.getCurrentTest(), tasks[0].id !== "", tasks[0].result.state); });
+        test("fails", () => { throw new Error("boom"); });
+        test.skip("skipped", () => {});
+        afterAll(() => console.log(tasks.map(task => [task.name, task.id !== "", task.result?.state, task.result?.errors?.[0].message].join(" ")).join(", ")));
+      `,
+    });
+    expect({ log, results, exitCode }).toEqual({
+      log: ["true true run", "passes true pass , fails true fail boom, skipped false  "],
+      results: ["(pass) passes", "(fail) fails", "(skip) skipped"],
+      exitCode: 1,
+    });
+  });
+
+  test("adds to the array it created, which doesn't decide what runs", async () => {
+    const { log, results, exitCode } = await runTests(
+      {
+        "a.test.js": `
+          import { test, describe, TestRunner } from "vitest";
+          const collector = TestRunner.getCurrentSuite();
+          const { tasks } = collector;
+          for (const name of ["a", "b", "c"]) test(name, () => {});
+          tasks.reverse();
+          tasks.length = 1;
+          delete collector.tasks;
+          test("d", () => {});
+          collector.tasks = ["mine"];
+          describe("block", () => { test("e", () => {}); });
+          Bun.gc(true);
+          console.log(tasks.map(task => task.name).join(), collector.tasks.join(), tasks[2].tasks.length);
+        `,
+        "b.test.js": `
+          import { test, describe, TestRunner } from "vitest";
+          let calls = 0;
+          describe("block", () => { test("in the block", () => {}); });
+          test("first", (ctx) => {
+            Object.defineProperty(ctx, "task", { get() { calls++; return "mine"; } });
+            const [block, first] = TestRunner.getCurrentSuite().tasks;
+            console.log(calls, block.tasks[0].name, first.name, first.context === ctx, TestRunner.getCurrentTest() === first);
+          });
+        `,
+      },
+      [],
+      { BUN_JSC_useZombieMode: "1" },
+    );
+    expect({ log, results, exitCode }).toEqual({
+      log: ["c,d,block mine 0", "0 in the block first true true"],
+      results: ["(pass) a", "(pass) b", "(pass) c", "(pass) d", "(pass) block > e", "(pass) block > in the block", "(pass) first"],
+      exitCode: 0,
+    });
+  });
+
+  test("keeps the tasks only until the file ends", async () => {
+    const { log, exitCode } = await runTests({
+      "a.test.js": `
+        import { test, describe, TestRunner } from "vitest";
+        const current = () => TestRunner.getCurrentSuite();
+        current();
+        for (let i = 0; i < 200; i++) test("test " + i, ({ task }) => { task.name; });
+        describe("block", () => { test("in a block", () => { console.log(current().tasks.length); }); });
+      `,
+      "b.test.js": `
+        import { test } from "vitest";
+        import { heapStats } from "bun:jsc";
+        test("count", () => {
+          Bun.gc(true);
+          console.log(heapStats().objectTypeCounts.TestContext < 10);
+        });
+      `,
+    });
+    expect({ log, exitCode }).toEqual({ log: ["201", "true"], exitCode: 0 });
   });
 
   test("is of the file that calls it, and throws where there is none", async () => {

@@ -21212,6 +21212,45 @@ export function k<T>() { const d = 1; abstract class C { abstract m({ a = { b: d
       expect(exitCode).toBe(1);
     });
 
+    // The check of a function without a body resolves the type of a renamed name in a pattern, with its property name
+    // and its default. So `b.ts` changes nothing: it requests the parameter of `before` after `a.ts` is checked, and
+    // that of `after` before `c.ts` is checked. The expected output is tsc's.
+    test("a renamed name in the pattern of a function without a body is resolved where it's declared", async () => {
+      using dir = project({
+        "a.ts": `declare function before({ a: x }): void;\n`,
+        "b.ts": `before({ a: 1 });\nafter({ a: 1 });\n`,
+        "c.ts": `declare function after({ a: x }): void;
+declare function missing({ b: x }: { a: number }): void;
+declare function fromDefault({ a: x = nothing }): void;
+declare function fromKey({ [nothing]: x }): void;
+declare function cycle({ a: x = x }): void;
+declare function ofAny({ [nothing]: x = nothing }: any): void;
+type Untyped = ({ a: string }) => void;
+`,
+      });
+      for (const { stdout, exitCode } of await Promise.all([check(dir), check(dir, ["--threads", "1"])])) {
+        expect(stdout.split("\n")).toEqual([
+          `a.ts(1,30): error TS2842: 'x' is an unused renaming of 'a'. Did you intend to use it as a type annotation?`,
+          `a.ts(1,30): error TS7031: Binding element 'x' implicitly has an 'any' type.`,
+          `c.ts(1,29): error TS2842: 'x' is an unused renaming of 'a'. Did you intend to use it as a type annotation?`,
+          `c.ts(1,29): error TS7031: Binding element 'x' implicitly has an 'any' type.`,
+          `c.ts(2,28): error TS2339: Property 'b' does not exist on type '{ a: number; }'.`,
+          `c.ts(2,31): error TS2842: 'x' is an unused renaming of 'b'. Did you intend to use it as a type annotation?`,
+          `c.ts(3,35): error TS2842: 'x' is an unused renaming of 'a'. Did you intend to use it as a type annotation?`,
+          `c.ts(3,39): error TS2304: Cannot find name 'nothing'.`,
+          `c.ts(4,29): error TS2304: Cannot find name 'nothing'.`,
+          `c.ts(4,29): error TS2538: Type 'any' cannot be used as an index type.`,
+          `c.ts(4,39): error TS2842: 'x' is an unused renaming of '[nothing]'. Did you intend to use it as a type annotation?`,
+          `c.ts(5,29): error TS7022: 'x' implicitly has type 'any' because it does not have a type annotation and is referenced directly or indirectly in its own initializer.`,
+          `c.ts(5,33): error TS2372: Parameter 'x' cannot reference itself.`,
+          `c.ts(6,37): error TS2842: 'x' is an unused renaming of '[nothing]'. Did you intend to use it as a type annotation?`,
+          `c.ts(7,22): error TS2842: 'string' is an unused renaming of 'a'. Did you intend to use it as a type annotation?`,
+          `c.ts(7,22): error TS7031: Binding element 'string' implicitly has an 'any' type.`,
+        ]);
+        expect(exitCode).toBe(1);
+      }
+    });
+
     // `evaluate` resolves each name it visits as a use. The expected output is tsc's.
     test("a variable that's only written where a template, an enum member or a shift count is evaluated is used", async () => {
       using dir = project({

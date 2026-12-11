@@ -1,5 +1,5 @@
 //! A class or an interface checked against its base types and implemented types, and members against index signatures:
-//! 2415 2416 2417 2420 2720 2430 2320; 2515 2653 2654 2655 2656 2650, 2610 2611, 2423 2425 2426; 2411 2413.
+//! 2415 2416 2417 2420 2720 2430 2884 2320; 2515 2653 2654 2655 2656 2650, 2610 2611, 2423 2425 2426; 2411 2413.
 //!
 //! Mirrors `checkClassLikeDeclaration`, `issueMemberSpecificError`, `checkKindsOfPropertyMemberOverrides`,
 //! `checkInterfaceDeclaration`, `checkInheritedPropertiesAreIdentical` and `checkIndexConstraints` in TypeScript
@@ -917,11 +917,12 @@ impl Checker<'_, '_> {
                 if let Some([type_with_this, base_with_this]) =
                     self.unrelated_with_this_argument(ty, base, this, true)
                 {
+                    let message = if self.is_type_param(base) { 2884 } else { 2430 };
                     self.check_type_assignable_to(
                         type_with_this,
                         base_with_this,
                         Some(at),
-                        Some(2430),
+                        Some(message),
                     );
                 }
             }

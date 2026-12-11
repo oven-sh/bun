@@ -62,9 +62,7 @@ impl FileLowering<'_, '_, '_, '_> {
 
     fn find_prototype_makers(&self) -> PrototypeMakers {
         let mut makers = PrototypeMakers::default();
-        let modules = self.inputs.modules;
-        let may_run_again =
-            modules.has_instances(self.file) || modules.may_be_reevaluated(self.file);
+        let may_run_again = self.inputs.modules.may_be_reevaluated(self.file);
         if self.part.is_some() || may_run_again || self.is_checked() {
             return makers;
         }

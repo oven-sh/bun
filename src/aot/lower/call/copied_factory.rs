@@ -36,9 +36,8 @@ impl FileLowering<'_, '_, '_, '_> {
 
     /// Such a closure passes the test for the factory, but has captured other variables than the copy would.
     fn may_hold_closure_of_earlier_run(&self, callee: ExprId) -> bool {
-        let modules = self.inputs.modules;
         let variable = self.symbol_named_by(self.hir.skip_type_assertions(callee));
-        (modules.has_instances(self.file) || modules.may_be_reevaluated(self.file))
+        self.inputs.modules.may_be_reevaluated(self.file)
             && !variable.is_some_and(|it| self.bound.is_stable_binding(it))
     }
 

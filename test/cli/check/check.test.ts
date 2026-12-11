@@ -21032,6 +21032,30 @@ export default (OnlyType);
       expect(exitCode).toBe(1);
     });
 
+    test("reports TS1156 on the first token of a class without a name that is the body of a statement", async () => {
+      using dir = project({
+        "a.ts": `declare const cond: boolean;
+declare function dec(...args: any[]): any;
+if (cond) class {}
+while (cond) abstract class {}
+do @dec class {} while (cond);
+for (const key in {}) @dec abstract class {}
+`,
+      });
+      const { stdout, exitCode } = await check(dir);
+      expect(stdout).toMatchInlineSnapshot(`
+        "a.ts(3,11): error TS1156: 'class' declarations can only be declared inside a block.
+        a.ts(3,11): error TS1211: A class declaration without the 'default' modifier must have a name.
+        a.ts(4,14): error TS1156: 'class' declarations can only be declared inside a block.
+        a.ts(4,14): error TS1211: A class declaration without the 'default' modifier must have a name.
+        a.ts(5,4): error TS1156: 'class' declarations can only be declared inside a block.
+        a.ts(5,4): error TS1211: A class declaration without the 'default' modifier must have a name.
+        a.ts(6,23): error TS1156: 'class' declarations can only be declared inside a block.
+        a.ts(6,23): error TS1211: A class declaration without the 'default' modifier must have a name."
+      `);
+      expect(exitCode).toBe(1);
+    });
+
     test("`export default I` uses an imported type, unless the statement is misplaced", async () => {
       using dir = project({
         "types.ts": `export interface I { a: 1 }

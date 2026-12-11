@@ -56,6 +56,13 @@ const cases = {
     },
     () => store(Square.prototype, "listed", 0),
   ],
+  "for-in, element": [
+    () => {
+      for (const key in square) if (key === "7") return 2;
+      return 1;
+    },
+    () => store(Shape.prototype, 7, 0),
+  ],
   global: [() => setting, () => store(globalThis, "setting", 2)],
   "absent global": [() => (typeof arrival === "undefined" ? 1 : 2), () => store(globalThis, "arrival", 0)],
   "built-in": [() => (btoa("a") === "2" ? 2 : 1), () => (globalThis.btoa = () => "2")],

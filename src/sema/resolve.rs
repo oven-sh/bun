@@ -4302,9 +4302,11 @@ impl<'h> Resolver<'h> {
                     false => named(b"module").or_else(|| named(b"main")).or_else(index),
                 };
             }
+            // Only the type of a `main` that isn't a string is known (`Host::parse_package_json`), so a number
+            // counts as truthy.
             let main = json
                 .and_then(|it| it.get(b"main"))
-                .filter(|it| !is_falsy(it));
+                .filter(|it| matches!(it, Json::Number(_)) || !is_falsy(it));
             return (named(b"module").or_else(|| named(b"jsnext:main"))).or_else(|| {
                 let found = match main {
                     Some(main) => main.as_str().and_then(|_| named(b"main").or_else(index)),
@@ -5111,12 +5113,12 @@ pub fn contains_path(parent: &[u8], child: &[u8], is_case_sensitive: bool) -> bo
         && (child.len() == parent.len() || parent.ends_with(b"/") || child[parent.len()] == b'/')
 }
 
-/// `IsFalsy` for a value in a `package.json`. No number is falsy, because `v.Value == 0` compares a
-/// `float64` in an `any` with an `int`.
+/// `IsFalsy` for a value in a `package.json`.
 fn is_falsy(json: &Json) -> bool {
     match json {
         Json::Null | Json::Bool(false) => true,
         Json::String(text) => text.is_empty(),
+        Json::Number(number) => *number == 0.0,
         _ => false,
     }
 }

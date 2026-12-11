@@ -86,6 +86,7 @@ export const ListenerForInspector = b.dictionary(
 export const AbortSignal = b.class({
   rustPath: "crate::webcore::AbortSignalRef",
   extends: EventTarget,
+  ownerTakesTasks: true,
   webIDL: true,
   outlivesFeature: true,
   construct: "illegal",

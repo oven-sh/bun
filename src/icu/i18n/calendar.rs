@@ -658,8 +658,12 @@ impl Calendar {
         checked_add32(year, difference)
     }
 
+    /// Accepts the calendars with the years of another epoch too, unlike ICU4C.
     pub(crate) fn set_gregorian_change(&mut self, date: UDate) -> Result<(), UErrorCode> {
-        if !matches!(self.calendar_type, Gregorian | Iso8601) {
+        if !matches!(
+            self.calendar_type,
+            Gregorian | Buddhist | Roc | Japanese | Iso8601
+        ) {
             return Err(U_UNSUPPORTED_ERROR);
         }
         let mut work = self.clone();

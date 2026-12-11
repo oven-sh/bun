@@ -101,6 +101,8 @@ fn offset_in_korea(millis: UDate) -> Option<i32> {
 }
 
 struct MonthInfo {
+    year: i32,
+    new_year: i32,
     /// 1-based.
     month: i32,
     ordinal_month: i32,
@@ -185,10 +187,11 @@ impl Astronomer {
             &self.setting.caches.winter_solstices,
             gyear,
             |astronomer, gyear| {
-                let day = astronomer.search(
-                    grego::fields_to_day(gyear, UCAL_DECEMBER, 1) as f64,
-                    astro::next_winter_solstice,
-                );
+                // About 1 December. In far years the Gregorian calendar is months off the seasons.
+                let years = f64::from(gyear) - 2000.0;
+                let first = (years * astro::TROPICAL_YEAR).floor();
+                let start = grego::fields_to_day(2000, UCAL_DECEMBER, 1) as f64 + first;
+                let day = astronomer.search(start, astro::next_winter_solstice);
                 astronomer.unwrap_or_fail(grego::checked_day(day).ok())
             },
         )
@@ -269,24 +272,32 @@ impl Astronomer {
         )
     }
 
-    fn last_new_year(&self, gyear: i32, days: i32) -> i32 {
+    /// Returns the year that contains `days`, and the day of its new year.
+    fn year_of(&self, gyear: i32, days: i32) -> (i32, i32) {
+        const SHORTEST_YEAR: i32 = 353;
         let new_year = self.new_year(gyear);
         if days < new_year {
-            self.new_year(gyear - 1)
-        } else {
-            new_year
+            return (gyear - 1, self.new_year(gyear - 1));
         }
+        if days.wrapping_sub(new_year) >= SHORTEST_YEAR {
+            let next = self.new_year(gyear + 1);
+            if days >= next {
+                return (gyear + 1, next);
+            }
+        }
+        (gyear, new_year)
     }
 
     /// `gyear` is the Gregorian year of `days`.
     fn month_info(&self, gyear: i32, days: i32) -> Result<MonthInfo, UErrorCode> {
         // Month 11 contains the winter solstice.
-        let solstice = self.winter_solstice(gyear);
-        let (solstice_before, solstice_after) = if days < solstice {
-            (self.winter_solstice(gyear - 1), solstice)
-        } else {
-            (solstice, self.winter_solstice(gyear + 1))
-        };
+        let mut solstice_after = self.winter_solstice(gyear);
+        let mut solstice_before = self.winter_solstice(gyear - 1);
+        if days >= solstice_after {
+            (solstice_before, solstice_after) = (solstice_after, self.winter_solstice(gyear + 1));
+        } else if days < solstice_before {
+            (solstice_before, solstice_after) = (self.winter_solstice(gyear - 2), solstice_before);
+        }
         if !(solstice_before..solstice_after).contains(&days) {
             return Err(U_ILLEGAL_ARGUMENT_ERROR);
         }
@@ -297,7 +308,7 @@ impl Astronomer {
         let this_moon = self.new_moon_near(days + 1, false);
         let has_leap_month = synodic_months_between(first_moon, last_moon) == 12;
 
-        let new_year = self.last_new_year(gyear, days);
+        let (year, new_year) = self.year_of(gyear, days);
         let mut month = synodic_months_between(first_moon, this_moon);
         if has_leap_month && self.is_leap_month_between(first_moon, this_moon) {
             month -= 1;
@@ -313,6 +324,8 @@ impl Astronomer {
             && self.has_no_major_solar_term(this_moon)
             && !self.is_leap_month_between(first_moon, self.previous_new_moon(this_moon));
         self.ok_unless_failed(MonthInfo {
+            year,
+            new_year,
             month,
             ordinal_month,
             this_moon,
@@ -392,25 +405,14 @@ pub(crate) fn add_months(cal: &mut Calendar, delta: i32) -> Result<(), UErrorCod
 
 pub(crate) fn compute_fields(cal: &mut Calendar, julian_day: i32) -> Result<(), UErrorCode> {
     let days = julian_day - EPOCH_START_AS_JULIAN_DAY;
-    let grego::Fields {
-        year: gyear,
-        month: gmonth,
-        ..
-    } = cal.gregorian_date();
     let astronomer = Astronomer::of(cal);
-    let info = astronomer.month_info(gyear, days)?;
-    let new_year = astronomer.last_new_year(gyear, days);
-
-    let year = if info.month < 11 || i32::from(gmonth) >= UCAL_JULY {
-        gyear
-    } else {
-        gyear - 1
-    };
+    let info = astronomer.month_info(cal.gregorian_date().year, days)?;
+    let year = info.year;
     cal.set_date_fields(
         year.clamp(-LAST_YEAR, LAST_YEAR),
         info.month - 1,
         days.wrapping_sub(info.this_moon).wrapping_add(1),
-        days.wrapping_sub(new_year).wrapping_add(1),
+        days.wrapping_sub(info.new_year).wrapping_add(1),
     );
     cal.internal_set(Field::Era, (year - CYCLE_EPOCH).div_euclid(60) + 1);
     cal.internal_set(Field::Year, (year - CYCLE_EPOCH).rem_euclid(60) + 1);

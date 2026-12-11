@@ -17,7 +17,8 @@ import { bunEnv, bunExe, isLinux, isMacOS, isWindows, libcPathForDlopen } from "
 // diffs there are expected and not a regression. The structural sweep below
 // runs everywhere.
 const SNAPSHOT_ICU_VERSION = "79.1";
-const snapshotIf = !isMacOS && process.versions.icu === SNAPSHOT_ICU_VERSION ? test : test.skip;
+const hasSnapshotICU = !isMacOS && process.versions.icu === SNAPSHOT_ICU_VERSION;
+const snapshotIf = hasSnapshotICU ? test : test.skip;
 
 const LOCALES = ["en", "de", "fr", "ja", "ko", "ru", "zh", "zh-Hant", "ar", "th", "es-419", "pt-PT"] as const;
 
@@ -103,6 +104,61 @@ describe("Intl.DateTimeFormat", () => {
       for (const loc of LOCALES) out[tz][loc] = tzName(loc, tz);
     }
     expect(out).toMatchSnapshot();
+  });
+});
+
+// The system's ICU uses the Julian calendar before 1582, and has no Chinese calendar in far years.
+describe.skipIf(!hasSnapshotICU)("Intl.DateTimeFormat in other calendars", () => {
+  const partsOf = (format: Intl.DateTimeFormat, date: Temporal.PlainDate) => {
+    const parts = format.formatToParts(date.toZonedDateTime("UTC").epochMilliseconds);
+    return Object.fromEntries(parts.map(({ type, value }) => [type as string, value]));
+  };
+  const numeric = { year: "numeric", month: "numeric", day: "numeric", timeZone: "UTC" } as const;
+
+  test.each(["buddhist", "japanese", "roc"])("%s is proleptic", calendar => {
+    const format = new Intl.DateTimeFormat("en", { ...numeric, calendar });
+    for (const iso of ["-000500-02-28", "0001-01-01", "1500-02-28", "1500-03-01", "1582-10-04"]) {
+      const date = Temporal.PlainDate.from(iso).withCalendar(calendar);
+      const { month, day } = partsOf(format, date);
+      expect([iso, Number(month), Number(day)]).toEqual([iso, date.month, date.day]);
+      expect(date.toLocaleString("en", { calendar, month: "numeric", day: "numeric" })).toBe(`${month}/${day}`);
+    }
+    expect(partsOf(format, Temporal.PlainDate.from("1500-01-01"))).toMatchObject({ month: "1", day: "1" });
+  });
+
+  test("a range before 1582", () => {
+    const format = new Intl.DateTimeFormat("en", { ...numeric, calendar: "buddhist" });
+    expect(format.formatRange(Date.UTC(1500, 0, 1), Date.UTC(1500, 0, 5))).toBe("1/1/2043 – 1/5/2043 BE");
+  });
+
+  describe.each(["chinese", "dangi"])("%s", calendar => {
+    const format = new Intl.DateTimeFormat("en", { ...numeric, calendar });
+
+    test.each([-271000, -100000, 2023, 100000, 275000])("the days of the year %d", year => {
+      let date = Temporal.PlainDate.from({ year, month: 1, day: 1 });
+      const read = () => {
+        const { month, day, relatedYear } = partsOf(format, date);
+        return { month, number: parseInt(month), day: Number(day), year: Number(relatedYear) };
+      };
+      let before = read();
+      expect(Math.abs(before.year - year)).toBeLessThanOrEqual(1);
+      let newYears = 0;
+      for (let i = 0; i < 400; i++) {
+        date = date.add({ days: 1 });
+        const now = read();
+        if (now.day !== 1) {
+          expect(now).toEqual({ ...before, day: before.day + 1 });
+        } else {
+          expect([29, 30]).toContain(before.day);
+          const isNewYear = now.number === 1 && before.number === 12;
+          newYears += Number(isNewYear);
+          expect(now.year).toBe(before.year + Number(isNewYear));
+          if (!isNewYear && now.month !== `${before.month}bis`) expect(now.number).toBe(before.number + 1);
+        }
+        before = now;
+      }
+      expect(newYears).toBeGreaterThanOrEqual(1);
+    });
   });
 });
 

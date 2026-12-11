@@ -51,6 +51,7 @@ const starts = [
     "({ __proto__: Thread }).current",
     "(class extends Thread {}).current",
     "(class extends Thread { static own() { return super.current; } }).own()",
+    '(Object.defineProperty(Function.prototype, "own", { get() { return this; }, configurable: true }), Thread.own.current)',
     "Thread.prototype.constructor.current",
     "Object.getPrototypeOf(new Thread(() => {})).constructor.current",
     'new Thread(() => {})[text("constructor")].current',
@@ -95,6 +96,38 @@ const passes = [
   "Object.setPrototypeOf($, Object.create(Thread.prototype))",
   "[[$]].flat()[0]",
   "[].concat($)[0]",
+];
+
+/** From some other thread to its constructor, which has `current`. */
+const waysToConstructor = [
+  "$.constructor",
+  "$?.constructor",
+  '$[text("constructor")]',
+  '$[never ? "id" : "constructor"]',
+  "(({ constructor }) => constructor)($)",
+  "$.__proto__.constructor",
+  "Object.getPrototypeOf($).constructor",
+  "Reflect.getPrototypeOf($).constructor",
+  "[$].map(Object.getPrototypeOf)[0].constructor",
+  '({}).__lookupGetter__("__proto__").call($).constructor',
+  'Reflect.get({}, "__proto__", $).constructor',
+  'Reflect.get($, "constructor")',
+  'Reflect.get($, text("constructor"))',
+  'Reflect.apply(Reflect.get, null, [$, "constructor"])',
+  '["constructor"].map(Reflect.get.bind(null, $))[0]',
+  'Object.getOwnPropertyDescriptor(Object.getPrototypeOf($), "constructor").value',
+  "Object.create($).constructor",
+  "Object.setPrototypeOf({}, $).constructor",
+  "Object.setPrototypeOf([], $).constructor",
+  "({ __proto__: $ }).constructor",
+  "({ __proto__: $, above() { return super.constructor; } }).above()",
+  "({ above() { return super.__proto__; } }).above.call($).constructor",
+  "(above => { function Below() {} Below.prototype = above; return new Below().constructor; })($)",
+  "new Proxy($, {}).constructor",
+  "new Proxy($, { get: Reflect.get }).constructor",
+  "(function () { return this.constructor; }).call($)",
+  "(other => ((other.own = function () { return this.constructor; }), other.own()))($)",
+  'new Thread(Reflect.get, $, "constructor").join()',
 ];
 
 const joins = [
@@ -185,10 +218,19 @@ const racedResults: [string, string, string][] = [
 ];
 
 export function generate(random: Random): string {
-  const unusual = random.weighted([[3, "start"], [2, "pass"], [5, "join"]]); // prettier-ignore
+  const unusual = random.weighted([[3, "start"], [2, "pass"], [5, "join"], [4, "current"]]); // prettier-ignore
   const pick = (part: string, ways: string[]) =>
     random.pick(part === unusual || random.chance(0.15) ? ways : ways.slice(0, 2));
-  const start = pick("start", starts);
+  let start = pick("start", starts);
+  if (unusual === "current") {
+    const made = pick("start", starts).replaceAll("work", "(() => 1)");
+    const other = (
+      random.chance(0.6) ? random.pick(passes.filter(pass => !/freeze|setPrototypeOf/.test(pass))) : "$"
+    ).replace("$", () => `(${made})`);
+    const found = random.pick(waysToConstructor).replace("$", () => `(${other})`);
+    const current = random.pick(["Found.current", "Found.current", 'Found[text("current")]']);
+    start = `((Found, found) => (new Thread(() => ((found = ${current}), work())).join(), found))(${found})`;
+  }
   const thread = pick("pass", passes).replace("$", () => `(${start})`);
   const head = `const never = process.argv.length > 100;
 const text = name => [...name].map(letter => (never ? "" : letter)).reduce((all, letter) => all + letter);

@@ -19,10 +19,11 @@ use bun_lint::formats::Reason;
 use bun_lint::js_plugin::{Engine, HEAVY, Host, Loading, Route, Work, realms_for};
 use bun_lint::language::Parser;
 use bun_lint::linter::{
-    FileConfig, LintMessage, Registry, ResolvedConfig, RuleId, formatting_rule, is_parse_error,
+    FileConfig, JsSlot, LintMessage, Registry, ResolvedConfig, RuleId, formatting_rule,
+    is_parse_error,
 };
 use bun_sema::resolve::ScriptKind;
-use bun_sema::util::FxHashSet;
+use bun_sema::util::{FxHashMap, FxHashSet};
 use bun_sort::SharedSort;
 use bun_threading::Guarded;
 use std::io::Write;
@@ -471,6 +472,8 @@ pub(crate) struct Timing {
     pub(crate) rules: AtomicU64,
     /// Files in which `File::mentions` returns true for every name, so no rule that looks for a name can be skipped.
     pub(crate) without_filter: AtomicU64,
+    /// Wall time of `typed::run_js_rules_first`.
+    pub(crate) js_rules_first: AtomicU64,
 }
 
 impl Timing {
@@ -772,10 +775,16 @@ impl Run<'_> {
                 path: &path,
                 config,
                 text: Some(text.clone()),
+                size: text.len() as u64,
             };
-            if let Some(Some(result)) =
-                typed::lint(context, self.environment, &[file], &on_circular_fixes).pop()
-            {
+            let (linted, _) = typed::lint(
+                context,
+                self.environment,
+                &[file],
+                false,
+                &on_circular_fixes,
+            );
+            if let Some(Some(result)) = linted.into_iter().next() {
                 return Ok(Linted {
                     results: vec![result],
                     files: 1,
@@ -938,6 +947,7 @@ impl Run<'_> {
                             path: &target.path,
                             config,
                             text: None,
+                            size: target.size,
                         },
                     )),
                     false => without_types.push(target),
@@ -989,16 +999,36 @@ impl Run<'_> {
         let count = with_engine.count() + may_need_realm.clone().count();
         (context.js_plugins).expect(count, size, pool.threads());
         (context.js_plugins).may_need_realm(may_need_realm.map(|it| it.size).sum());
+        // What the rules of JavaScript plugins did on a file that turned out to be in no program, by its path.
+        let mut js_done: FxHashMap<&[u8], JsSlot> = FxHashMap::default();
         if !with_types.is_empty() {
             if !is_oxlint {
                 loader.advise_about_typescript();
             }
             let (targets, files): (Vec<&Target>, Vec<Typed>) = with_types.into_iter().unzip();
-            let linted = typed::lint(context, self.environment, &files, &on_circular_fixes);
-            for (target, result) in targets.into_iter().zip(linted) {
+            // The type check only starts when those rules are done, and until then the threads without a realm have
+            // nothing to do. Measured on 12 cores, a run with 9 realms for 12 threads or 6 for 8 got 10 to 16 % shorter,
+            // one with 6 for 12 stayed the same, and one with 3 for 8 or 5 for 12 got 11 to 14 % longer. Only the realms
+            // that are sure to get memory count: the others start late, and realms of 400 MB stayed 5 for 12.
+            let threads = pool.threads();
+            let fit = context.js_plugins.realms_that_would_fit();
+            let realms = realms_for(size, threads).min(fit);
+            let js_rules_first = 3 * realms >= 2 * threads;
+            let (linted, mut done) = typed::lint(
+                context,
+                self.environment,
+                &files,
+                js_rules_first,
+                &on_circular_fixes,
+            );
+            for (index, (target, result)) in targets.into_iter().zip(linted).enumerate() {
                 match result {
                     Some(result) => results.push(result),
-                    None => without_types.push(target),
+                    None => {
+                        without_types.push(target);
+                        let done = done.remove(&index).map(|it| Guarded::new(Some(it)));
+                        js_done.extend(done.map(|it| (&target.path[..], it)));
+                    }
                 }
             }
             results.append(&mut context.invalid_tsconfigs.lock().results);
@@ -1034,11 +1064,14 @@ impl Run<'_> {
         let (heavy, with_engine) = with_engine.split_at(heavy);
         pool.expect_files(without_types.iter().map(|it| it.size).sum());
         let (mut results, mut failure) = (Guarded::new(results), Guarded::new(None));
-        let lint = |target: &Target| match context.lint_file(target, &on_circular_fixes) {
-            Ok(Some(result)) => results.lock().push(result),
-            Ok(None) => {}
-            Err(error) => {
-                failure.lock().get_or_insert(error);
+        let lint = |target: &Target| {
+            let js_done = js_done.get(&target.path[..]);
+            match context.lint_file(target, &on_circular_fixes, js_done) {
+                Ok(Some(result)) => results.lock().push(result),
+                Ok(None) => {}
+                Err(error) => {
+                    failure.lock().get_or_insert(error);
+                }
             }
         };
         let files = Files {
@@ -1992,12 +2025,20 @@ impl Run<'_> {
         );
         let _ = write!(
             self.out.stderr,
-            "  JavaScript: {} engines loaded {} modules, {:.1} MB of source, in {:.1}ms",
+            "  JavaScript: {} engines loaded {} modules, {:.1} MB of source, in {:.1}ms; {} files waited for an engine",
             loading.realms,
             loading.modules,
             loading.bytes as f64 / 1e6,
             loading.milliseconds,
+            loading.waited,
         );
+        if let first @ 1.. = timing.js_rules_first.load(Ordering::Relaxed) {
+            let _ = write!(
+                self.out.stderr,
+                "; {:.1}ms of rules before the type check",
+                first as f64 / 1e6
+            );
+        }
         for (i, plugin) in loading.need_config_file.iter().enumerate() {
             let before = match i {
                 0 => "; loaded the whole config file for ",

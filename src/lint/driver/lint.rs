@@ -18,8 +18,8 @@ use bun_lint::js_plugin::{Host, ParseAgain, Route};
 use bun_lint::language::Parser;
 use bun_lint::languages::{Dialect, LineBreaks, Parsed};
 use bun_lint::linter::{
-    Again, LintMessage, LintOptions, LintResult, ResolvedConfig, RuleId, Suggestion, apply_fixes,
-    is_parse_error, is_redeclaration, may_be_misread, redeclarations,
+    Again, JsRules, JsSlot, LintMessage, LintOptions, LintResult, ResolvedConfig, RuleId,
+    Suggestion, apply_fixes, is_parse_error, is_redeclaration, may_be_misread, redeclarations,
 };
 use bun_lint::rule::{Kind, Plugin};
 use bun_lint_graph::Graph;
@@ -136,6 +136,8 @@ struct How<'h> {
     rules: Which<'h>,
     /// True if the text is the output of a fix pass.
     is_fixed: bool,
+    /// See [`LintOptions::js_rules`].
+    js_rules: JsRules<'h>,
 }
 
 fn only_errors(_: &RuleId, severity: Severity) -> bool {
@@ -320,11 +322,44 @@ impl Context<'_, '_> {
         config: &ResolvedConfig,
         is_fixed: bool,
     ) -> LintResult {
+        self.verify_pass_after_js(path, text, config, is_fixed, None)
+    }
+
+    /// [`Self::verify_pass`]. `js_done` is what [`Self::run_js_rules`] kept for the file.
+    pub(crate) fn verify_pass_after_js(
+        &self,
+        path: &[u8],
+        text: &[u8],
+        config: &ResolvedConfig,
+        is_fixed: bool,
+        js_done: Option<&JsSlot>,
+    ) -> LintResult {
         let how = How {
             is_fixed,
+            js_rules: js_done.map_or(JsRules::Run, JsRules::Done),
             ..How::default()
         };
         self.verify_as(path, text, config, &how)
+    }
+
+    /// Runs only the rules of JavaScript plugins on `text`, the text of the file at `path`, and puts what they did in
+    /// `kept`. Call it on a thread that has a realm. Nothing is kept if no such rule runs on the text.
+    pub(crate) fn run_js_rules(
+        &self,
+        path: &[u8],
+        text: &[u8],
+        config: &ResolvedConfig,
+        kept: &JsSlot,
+    ) {
+        self.parse_again(path, text, config, &mut |file| {
+            let parsed = self.timing.now();
+            let options = LintOptions {
+                js_rules: JsRules::Keep(kept),
+                ..self.lint_options()
+            };
+            self.linter.lint(file, config, &options);
+            self.timing.add(&self.timing.rules, parsed);
+        });
     }
 
     /// Adds `file`'s [`redeclarations`] to [`LintResult::tolerated_errors`], so that fixes that declare a name twice
@@ -690,6 +725,7 @@ impl Context<'_, '_> {
             wants_positions: options.wants_positions || as_what.physical_path_len.is_some(),
             // JavaScript rules have no help, so there's no reason to run them again.
             js_plugins: options.js_plugins.filter(|_| !is_for_help),
+            js_rules: as_what.js_rules,
             parse_again: Some(parse_again),
             physical_path_len: as_what.physical_path_len,
             rule_filter: match (as_what.rules, as_what.script) {
@@ -836,11 +872,13 @@ impl Context<'_, '_> {
         }
     }
 
-    /// ESLint's `lintFile`. `None` if there's nothing to report about the file.
+    /// ESLint's `lintFile`. `None` if there's nothing to report about the file. `js_done` is what
+    /// [`Self::run_js_rules`] kept for the file.
     pub(crate) fn lint_file(
         &self,
         target: &Target,
         on_circular_fixes: &dyn Fn(&[u8]),
+        js_done: Option<&JsSlot>,
     ) -> Result<Option<FileResult>, Fatal> {
         let Status::Matched(config) = &target.status else {
             // oxlint silently skips such a file.
@@ -901,12 +939,15 @@ impl Context<'_, '_> {
                 on_circular_fixes,
             ));
         }
-        Ok(Some(self.verify_text(
+        Ok(Some(self.verify_text_by(
             display_path,
             &target.path,
-            text,
+            (text, false),
             config,
             on_circular_fixes,
+            &mut |text, is_fixed| {
+                self.verify_pass_after_js(&target.path, text, config, is_fixed, js_done)
+            },
         )))
     }
 }

@@ -137,12 +137,10 @@ impl Host for Tester<'_> {
                     path: case.path,
                     config: &config,
                     text: Some(case.code.to_vec()),
+                    size: case.code.len() as u64,
                 };
-                Some(
-                    typed::lint(&context, &environment, &[file], &|_| ())
-                        .pop()??
-                        .messages,
-                )
+                let (linted, _) = typed::lint(&context, &environment, &[file], false, &|_| ());
+                Some(linted.into_iter().next()??.messages)
             }
         }
     }

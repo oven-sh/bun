@@ -124,7 +124,9 @@ pub struct LintOptions<'o> {
     pub rule_filter: Option<&'o (dyn Fn(&RuleId, Severity) -> bool + Sync)>,
     /// Runs JavaScript plugins' rules. They're skipped if it's `None`.
     pub js_plugins: Option<&'o js_plugin::Host<'o>>,
-    /// For [`Host::run_on_block`](js_plugin::Host::run_on_block).
+    /// When their rules run.
+    pub js_rules: JsRules<'o>,
+    /// For [`Host::run_block`](js_plugin::Host::run_block).
     pub parse_again: Option<&'o js_plugin::ParseAgain<'o>>,
     /// The file is being linted a second time, only for the rules that look at several files.
     pub again: Option<Again<'o>>,
@@ -134,6 +136,32 @@ pub struct LintOptions<'o> {
     /// `false` if `options.respectEslintDisableDirectives` in an `.oxlintrc.json` is `false`. Then only comments that
     /// start with `oxlint` count.
     pub respects_eslint_comments: bool,
+}
+
+/// When [`Linter::lint`] runs the rules of JavaScript plugins. They don't get types, so a thread that has a realm can run
+/// them on a text before another thread lints that text with types.
+#[derive(Copy, Clone, Default)]
+pub enum JsRules<'o> {
+    /// With the other rules.
+    #[default]
+    Run,
+    /// Only they run, and what they did is put here. The result is empty.
+    Keep(&'o JsSlot),
+    /// If they ran before on the same text, and would run the same way now, what they did then is taken from here.
+    /// Otherwise they run.
+    Done(&'o JsSlot),
+}
+
+/// See [`JsRules`]. Empty if the rules didn't run, or once what they did is used.
+pub type JsSlot = bun_threading::Guarded<Option<JsDone>>;
+
+/// What the rules of JavaScript plugins did on a text.
+pub struct JsDone {
+    key: js_plugin::BlockKey,
+    /// The rules that didn't run because they ask for types.
+    asked_for_types: Vec<Arc<js_plugin::Rule>>,
+    /// What [`Host::run_block`](js_plugin::Host::run_block) returned for the other rules. `None` if there weren't any.
+    ran: Option<Result<(Vec<js_plugin::Report>, Vec<u32>), js_plugin::Failure>>,
 }
 
 /// See [`LintOptions::again`]. Only the rules with [`Meta::needs_modules`](crate::rule::Meta::needs_modules) run. The
@@ -160,6 +188,7 @@ impl Default for LintOptions<'_> {
             wants_suppressions: true,
             rule_filter: None,
             js_plugins: None,
+            js_rules: JsRules::Run,
             parse_again: None,
             again: None,
             physical_path_len: None,
@@ -757,60 +786,104 @@ impl<S: RuleSet> Linter<S> {
             options.again,
         ) && !running_js.is_empty()
         {
+            let key = || {
+                js_plugin::BlockKey::new(
+                    file.text(),
+                    settings,
+                    running_js.iter().map(|it| &**it.configured),
+                    !options.disables_fixes,
+                    options.physical_path_len,
+                )
+            };
+            let (key, done) = match options.js_rules {
+                JsRules::Run => (None, None),
+                JsRules::Keep(_) => (Some(key()), None),
+                JsRules::Done(slot) => {
+                    let mut slot = slot.lock();
+                    let is_same = slot.as_ref().is_some_and(|it| it.key == key());
+                    (None, slot.take().filter(|_| is_same))
+                }
+            };
+            let ignored_before = rules_to_ignore.len();
             // There's no telling what a rule that doesn't run would have reported.
             running_js.retain(|it| {
-                let has_asked = host.has_asked_for_types(&it.configured.rule);
+                let rule = &it.configured.rule;
+                let has_asked = match &done {
+                    Some(done) => (done.asked_for_types.iter()).any(|it| Arc::ptr_eq(it, rule)),
+                    None => host.has_asked_for_types(rule),
+                };
                 if has_asked {
-                    rules_to_ignore.push(RuleId::Js(Arc::clone(&it.configured.rule)));
+                    rules_to_ignore.push(RuleId::Js(Arc::clone(rule)));
                 }
                 !has_asked
             });
+            let is_done = done.is_some();
+            let mut ran = done.and_then(|it| it.ran);
             // Runs once more for each rule that asks for types.
-            while !running_js.is_empty() {
+            while !is_done && !running_js.is_empty() {
                 let enabled: Vec<&js_plugin::Configured> =
                     running_js.iter().map(|it| &**it.configured).collect();
-                match host.run_on_block(
+                let returned = host.run_block(
                     file,
                     settings,
                     &enabled,
                     !options.disables_fixes,
                     options.physical_path_len,
                     options.parse_again,
-                ) {
-                    Ok(reports) => {
-                        problems.reserve(reports.len());
-                        for report in reports {
-                            if let Some(rule) = running_js.get(report.rule as usize) {
-                                problems.push(js_message(report, rule, wants_fixes));
-                            }
+                );
+                let asking = returned.as_ref().err().and_then(|failure| {
+                    let at = failure.rule? as usize;
+                    let rule = &running_js.get(at)?.configured.rule;
+                    host.asks_for_types(rule, &failure.message).then_some(at)
+                });
+                let Some(at) = asking else {
+                    ran = Some(returned);
+                    break;
+                };
+                let removed = running_js.remove(at);
+                rules_to_ignore.push(RuleId::Js(Arc::clone(&removed.configured.rule)));
+            }
+            if let (JsRules::Keep(kept), Some(key)) = (options.js_rules, key) {
+                let asked = rules_to_ignore.iter().skip(ignored_before);
+                *kept.lock() = Some(JsDone {
+                    key,
+                    asked_for_types: asked
+                        .filter_map(|it| match it {
+                            RuleId::Js(rule) => Some(Arc::clone(rule)),
+                            _ => None,
+                        })
+                        .collect(),
+                    ran,
+                });
+                return LintResult::default();
+            }
+            match ran {
+                Some(Ok((reports, used))) => {
+                    problems.reserve(reports.len());
+                    for report in reports {
+                        if let Some(rule) = running_js.get(report.rule as usize) {
+                            problems.push(js_message(report, rule, wants_fixes));
                         }
                     }
-                    Err(failure) => {
-                        let needs_types = |it: &RunningJs| {
-                            host.asks_for_types(&it.configured.rule, &failure.message)
-                        };
-                        let at = failure.rule.map(|it| it as usize);
-                        if let Some(at) =
-                            at.filter(|it| running_js.get(*it).is_some_and(needs_types))
-                        {
-                            let removed = running_js.remove(at);
-                            rules_to_ignore.push(RuleId::Js(Arc::clone(&removed.configured.rule)));
-                            continue;
-                        }
-                        let rule = at.and_then(|it| running_js.get(it));
-                        match js_failure(&failure, rule, file.path(), config) {
-                            Ok(problem) => problems.push(problem),
-                            Err(thrown) => {
-                                return LintResult {
-                                    thrown: Some(thrown),
-                                    ..LintResult::default()
-                                };
-                            }
+                    js_plugin::Host::mark_used(file, &used);
+                }
+                Some(Err(failure)) => {
+                    let rule = failure.rule.and_then(|it| running_js.get(it as usize));
+                    match js_failure(&failure, rule, file.path(), config) {
+                        Ok(problem) => problems.push(problem),
+                        Err(thrown) => {
+                            return LintResult {
+                                thrown: Some(thrown),
+                                ..LintResult::default()
+                            };
                         }
                     }
                 }
-                break;
+                None => {}
             }
+        }
+        if matches!(options.js_rules, JsRules::Keep(_)) {
+            return LintResult::default();
         }
         if let Some(module) = &config.package_module {
             file.set_package_module(Arc::clone(module));

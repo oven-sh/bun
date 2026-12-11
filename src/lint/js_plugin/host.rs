@@ -81,6 +81,44 @@ impl From<Vec<u8>> for Failure {
     }
 }
 
+/// Everything that decides what [`Host::run_block`] returns for a text, other than how its file is parsed.
+#[derive(PartialEq, Eq, Debug)]
+pub(crate) struct BlockKey {
+    /// Its length and hash.
+    text: (usize, u64),
+    settings: u32,
+    /// How many rules, and the hash of each one's number and options. A comment in the file that configures a rule
+    /// makes a new [`Configured`] every time the file is linted, so their ids don't compare.
+    rules: (usize, u64),
+    wants_fixes: bool,
+    physical_path_len: Option<usize>,
+}
+
+impl BlockKey {
+    /// The arguments are those of [`Host::run_block`]. `text` is the file's.
+    pub(crate) fn new<'c>(
+        text: &[u8],
+        settings: &FileSettings,
+        enabled: impl Iterator<Item = &'c Configured>,
+        wants_fixes: bool,
+        physical_path_len: Option<usize>,
+    ) -> BlockKey {
+        let (mut count, mut rules) = (0, bun_wyhash::Wyhash::init(0));
+        for configured in enabled {
+            count += 1;
+            rules.update(&(configured.json.len() as u64).to_le_bytes());
+            rules.update(&configured.json);
+        }
+        BlockKey {
+            text: (text.len(), bun_wyhash::hash(text)),
+            settings: settings.id,
+            rules: (count, rules.final_()),
+            wants_fixes,
+            physical_path_len,
+        }
+    }
+}
+
 /// Parses a file's text again on the calling thread and passes the result to the callback. The callback isn't called if
 /// the text can't be parsed.
 pub type ParseAgain<'p> = dyn Fn(&mut dyn for<'f> FnMut(&'f File<'f>)) + Sync + 'p;
@@ -99,6 +137,9 @@ pub struct Loading {
     pub need_config_file: Vec<Box<[u8]>>,
     /// How many texts were passed to ESLint's own `Linter`.
     pub linted_by_eslint: u64,
+    /// How many times a thread without a realm handed a file's rules to a thread that has one, which parsed the
+    /// text again, and waited for it.
+    pub waited: u64,
     /// [`Engine::sizes`]
     pub sizes: (usize, usize),
 }
@@ -337,9 +378,19 @@ impl<'e> Host<'e> {
         self.engine.work_off(work, meanwhile)
     }
 
+    /// [`Engine::thread_has_realm`]
+    pub fn thread_has_realm(&self) -> bool {
+        self.engine.thread_has_realm()
+    }
+
     /// [`Engine::realms_that_fit`]
     pub fn realms_that_fit(&self) -> usize {
         self.engine.realms_that_fit()
+    }
+
+    /// [`Engine::realms_that_would_fit`]
+    pub fn realms_that_would_fit(&self) -> usize {
+        self.engine.realms_that_would_fit()
     }
 
     /// [`Engine::busy`]
@@ -634,7 +685,9 @@ impl<'e> Host<'e> {
     /// ESLint's `physicalFilename`, if that isn't the whole path. `wants_fixes: false` is ESLint's `disableFixes`. It
     /// doesn't depend on whether anyone reads the fixes, because being asked for a fix is part of what a rule does.
     /// `parse_again` is used if the calling thread has no realm: the thread that has one then parses the text itself.
-    pub fn run_on_block<'a>(
+    ///
+    /// Returns the reports and the indices of the variables that rules marked as used, for [`Host::mark_used`].
+    pub(crate) fn run_block<'a>(
         &self,
         file: &'a File<'a>,
         settings: &FileSettings,
@@ -642,7 +695,7 @@ impl<'e> Host<'e> {
         wants_fixes: bool,
         physical_path_len: Option<usize>,
         parse_again: Option<&ParseAgain>,
-    ) -> Result<Vec<Report>, Failure> {
+    ) -> Result<(Vec<Report>, Vec<u32>), Failure> {
         let run_options = RunOptions {
             settings,
             enabled,
@@ -656,13 +709,40 @@ impl<'e> Host<'e> {
                 outcome = self.run_in(vm, file, &run_options)
             })?;
         } else if let Some(parse_again) = parse_again {
+            self.state.lock().loading.waited += 1;
             self.engine.with_vm(size, &mut |vm| {
                 parse_again(&mut |file| outcome = self.run_in(vm, file, &run_options));
             })?;
         }
-        let (reports, used) = outcome?;
-        scopes::mark_used(file, used.into_iter());
+        outcome
+    }
+
+    /// [`Host::run_block`], with the variables marked in `file`.
+    pub fn run_on_block<'a>(
+        &self,
+        file: &'a File<'a>,
+        settings: &FileSettings,
+        enabled: &[&Configured],
+        wants_fixes: bool,
+        physical_path_len: Option<usize>,
+        parse_again: Option<&ParseAgain>,
+    ) -> Result<Vec<Report>, Failure> {
+        let (reports, used) = self.run_block(
+            file,
+            settings,
+            enabled,
+            wants_fixes,
+            physical_path_len,
+            parse_again,
+        )?;
+        Host::mark_used(file, &used);
         Ok(reports)
+    }
+
+    /// Sets ESLint's `variable.eslintUsed` for the variables that [`Host::run_block`] returned. `file` has the text
+    /// that the rules ran on.
+    pub(crate) fn mark_used<'a>(file: &'a File<'a>, used: &[u32]) {
+        scopes::mark_used(file, used.iter().copied());
     }
 
     /// Returns the reports and the indices of the variables that rules marked as used.

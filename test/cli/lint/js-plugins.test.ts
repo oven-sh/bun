@@ -1784,23 +1784,33 @@ describe.concurrent("bun lint with JavaScript plugins", () => {
         const args = ["-f", "unix", "--timing", "--threads", threads, "src"];
         const { stdout, stderr, exitCode } = await lint(files, args, [], variables);
         expect(exitCode).toBe(1);
-        return { stdout, engines: Number(/JavaScript: (\d+) engines/.exec(stderr)?.[1]) };
+        return {
+          stdout,
+          engines: Number(/JavaScript: (\d+) engines/.exec(stderr)?.[1]),
+          waited: Number(/; (\d+) files waited for an engine/.exec(stderr)?.[1]),
+        };
       };
       // 24 files of 250 KB, which is just under the large-file limit, add up to 6 MB, which is enough for three
       // engines.
-      const [smallWithTypes, small, oneWithTypes, one, largeWithTypes, large] = await Promise.all([
+      const [smallWithTypes, small, oneWithTypes, one, largeWithTypes, large, mostWithTypes] = await Promise.all([
         run(24, "ts", 0, "8"),
         run(24, "js", 0, "8"),
         run(24, "ts", 250_000, "1"),
         run(24, "js", 250_000, "1"),
         run(24, "ts", 250_000, "8", true),
         run(24, "js", 250_000, "8", true),
+        run(24, "ts", 250_000, "4", true),
       ]);
       expect([smallWithTypes.engines, small.engines, oneWithTypes.engines, one.engines]).toEqual([1, 1, 1, 1]);
-      for (const it of [largeWithTypes, large]) {
+      for (const it of [largeWithTypes, large, mostWithTypes]) {
         expect(it.engines).toBeGreaterThan(1);
         expect(it.engines).toBeLessThanOrEqual(3);
       }
+      // With three engines for four threads, the engines run the rules before the type check, so a thread only waits for
+      // one with a file that's type checked a second time. With eight threads, every file's thread waits.
+      expect(mostWithTypes.stdout).toBe(oneWithTypes.stdout);
+      expect(mostWithTypes.waited).toBeLessThan(12);
+      expect(largeWithTypes.waited).toBeGreaterThanOrEqual(24);
       expect(largeWithTypes.stdout).toBe(oneWithTypes.stdout);
       expect(large.stdout).toBe(one.stdout);
       expect(one.stdout.split("\n").filter(it => it.endsWith(": seen [Error/demo/seen]"))).toHaveLength(24);
@@ -5215,6 +5225,284 @@ describe.concurrent("JavaScript plugins and threads", () => {
     },
     timeout,
   );
+
+  // That's the case if nearly every thread has a VM and the machine has the memory for them: here, with one thread.
+  describe("with types, the threads that have a VM run the JavaScript rules before the files are type checked", () => {
+    const typed = (rules: string, files = `["**/*.ts"]`) => `{
+      files: ${files},
+      plugins: { own, "@typescript-eslint": { meta: { name: "@typescript-eslint/eslint-plugin" } } },
+      languageOptions: { parser: { meta: { name: "typescript-eslint/parser" } }, parserOptions: { projectService: true } },
+      rules: { ${rules}, "@typescript-eslint/await-thenable": "error" },
+    }`;
+    const tsconfig = JSON.stringify({ compilerOptions: { noLib: true, types: [] } });
+    const awaits = "export async function f() { await 1; }\n";
+    // How many times a thread without a VM handed a file to a thread that has one, and waited for it.
+    const waited = (stderr: string) => Number(/; (\d+) files waited for an engine/.exec(stderr)?.[1]);
+    const ranFirst = (stderr: string) => /ms of rules before the type check/.test(stderr);
+    const endingWith = (stdout: string, end: string) => stdout.split("\n").filter(it => it.endsWith(end)).length;
+    const linesOf = (text: string) => text.trim().split("\n").sort();
+    // The number of VMs that are sure to fit depends on the machine's free memory, so set it explicitly.
+    const memory = { BUN_LINT_MEMORY: String(64 * 2 ** 30) };
+
+    // `runs.txt` gets a line each time a rule runs on a file.
+    const seen = `
+      import { appendFileSync } from "node:fs";
+      const log = (context, rule) => {
+        const name = context.filename.replaceAll("\\\\", "/").split("/").pop();
+        appendFileSync(new URL("./runs.txt", import.meta.url), name + " " + rule + " " + JSON.stringify(context.options) + "\\n");
+      };
+      const rule = name => ({ meta: { schema: false }, create: context => ({ Program(node) {
+        log(context, name);
+        context.report({ node, message: name });
+      } }) });
+      export default { rules: { seen: rule("seen"), other: rule("other") } };`;
+
+    test(
+      "no thread without a VM waits for one, and each file's rules run once",
+      async () => {
+        const files: Record<string, string> = {
+          "tsconfig.json": tsconfig,
+          "eslint.config.mjs": `
+            import own from "./plugin.mjs";
+            export default [${typed(`"own/seen": "error"`, `["**/*.ts", "**/*.js"]`)}];`,
+          "plugin.mjs": seen,
+          "runs.txt": "",
+          // The project doesn't include it, so it's linted without types after the type check.
+          "src/plain.js": "export const c = 1;\n",
+        };
+        for (let i = 0; i < 4; i++) files[`src/${i}.ts`] = awaits;
+        const run = async (threads: string, variables = memory) => {
+          const args = ["-f", "unix", "--timing", "--threads", threads, "src"];
+          const { stdout, stderr, exitCode, files: read } = await lint(files, args, ["runs.txt"], variables);
+          return {
+            seen: endingWith(stdout, ": seen [Error/own/seen]"),
+            withTypes: endingWith(stdout, "[Error/@typescript-eslint/await-thenable]"),
+            runs: linesOf(read["runs.txt"]),
+            ranFirst: ranFirst(stderr),
+            waited: waited(stderr),
+            exitCode,
+          };
+        };
+        // A VM is assumed to need 2 GB, and half of the memory is for VMs.
+        const short = { BUN_LINT_MEMORY: String(3 * 2 ** 30) };
+        const [one, four, shortOfMemory] = await Promise.all([run("1"), run("4"), run("1", short)]);
+        const runs = ["0.ts", "1.ts", "2.ts", "3.ts", "plain.js"].map(it => `${it} seen []`);
+        expect(one).toEqual({ seen: 5, withTypes: 4, runs, ranFirst: true, waited: 0, exitCode: 1 });
+        // One VM for four threads: the files are type checked at once, and each thread waits for the VM with its file.
+        expect(four).toEqual({ ...one, ranFirst: false, waited: expect.any(Number) });
+        expect(four.waited).toBeGreaterThanOrEqual(4);
+        // No VM is sure to fit.
+        expect(shortOfMemory).toEqual({ ...one, ranFirst: false, waited: 4 });
+      },
+      timeout,
+    );
+
+    test(
+      "a comment in the file that configures a rule doesn't make the rules run twice",
+      async () => {
+        const files = {
+          "tsconfig.json": tsconfig,
+          "eslint.config.mjs": `
+            import own from "./plugin.mjs";
+            export default [${typed(`"own/seen": "error"`)}];`,
+          "plugin.mjs": seen,
+          "runs.txt": "",
+          "src/options.ts": `/* eslint own/seen: ["error", { "a": 1 }] */\n${awaits}`,
+          "src/another.ts": `/* eslint own/other: "warn" */\n${awaits}`,
+          "src/off.ts": `/* eslint own/seen: "off" */\n${awaits}`,
+        };
+        const args = ["-f", "unix", "--timing", "--threads", "1", "src"];
+        const { stdout, stderr, exitCode, files: read } = await lint(files, args, ["runs.txt"], memory);
+        expect({
+          reports: stdout
+            .split("\n")
+            .filter(it => it.includes("/own/"))
+            .map(it => it.slice(it.lastIndexOf("/src/") + 5)),
+          withTypes: endingWith(stdout, "[Error/@typescript-eslint/await-thenable]"),
+          runs: linesOf(read["runs.txt"]),
+          ranFirst: ranFirst(stderr),
+          waited: waited(stderr),
+          exitCode,
+        }).toEqual({
+          reports: [
+            "another.ts:2:1: seen [Error/own/seen]",
+            "another.ts:2:1: other [Warning/own/other]",
+            "options.ts:2:1: seen [Error/own/seen]",
+          ],
+          withTypes: 3,
+          runs: ["another.ts other []", "another.ts seen []", 'options.ts seen [{"a":1}]'],
+          ranFirst: true,
+          waited: 0,
+          exitCode: 1,
+        });
+      },
+      timeout,
+    );
+
+    test(
+      "standard input without types still waits for a VM",
+      async () => {
+        const files = {
+          "eslint.config.mjs": `
+            import own from "./plugin.mjs";
+            export default [{ plugins: { own }, rules: { "own/seen": "error" } }];`,
+          "plugin.mjs": seen,
+          "runs.txt": "",
+        };
+        using dir = tempDir("bun-lint-js-plugins", files);
+        await using proc = spawn({
+          cmd: [bunExe(), "lint", "-f", "unix", "--timing", "--stdin", "--stdin-filename", "a.js"],
+          env,
+          cwd: String(dir),
+          stdin: Buffer.from("1;\n"),
+          stdout: "pipe",
+          stderr: "pipe",
+        });
+        const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+        expect({ seen: endingWith(stdout, ": seen [Error/own/seen]"), waited: waited(stderr), exitCode }).toEqual({
+          seen: 1,
+          waited: 1,
+          exitCode: 1,
+        });
+      },
+      timeout,
+    );
+
+    test(
+      "each pass of --fix runs them on the text that the pass before it left",
+      async () => {
+        const files = {
+          "tsconfig.json": tsconfig,
+          "eslint.config.mjs": `
+            import own from "./plugin.mjs";
+            export default [${typed(`"own/no-var": "error", "own/no-let": "error"`, `["**/*.ts", "**/*.js"]`)}];`,
+          // The two fixes overlap, so the second one is only applied in the second pass.
+          "plugin.mjs": `
+            const replaces = (from, to) => ({ meta: { fixable: "code" }, create: context => ({ VariableDeclaration(node) {
+              if (node.kind !== from) return;
+              const keyword = context.sourceCode.getFirstToken(node);
+              context.report({ node, message: from, fix: fixer => fixer.replaceText(keyword, to) });
+            } }) });
+            export default { rules: { "no-var": replaces("var", "let"), "no-let": replaces("let", "const") } };`,
+          "src/a.ts": `var a = 1;\nexport async function f() { await a; }\n`,
+          "src/b.ts": `let b = 1;\nexport async function f() { await b; }\n`,
+          // The project doesn't include it.
+          "src/plain.js": "var c = 1;\nexport { c };\n",
+        };
+        const args = ["-f", "unix", "--timing", "--fix", "--threads", "1", "src"];
+        const read = ["src/a.ts", "src/b.ts", "src/plain.js"];
+        const { stdout, stderr, exitCode, files: fixed } = await lint(files, args, read, memory);
+        expect({
+          fixed,
+          withTypes: endingWith(stdout, "[Error/@typescript-eslint/await-thenable]"),
+          ranFirst: ranFirst(stderr),
+          waited: waited(stderr),
+          exitCode,
+        }).toEqual({
+          fixed: {
+            "src/a.ts": `const a = 1;\nexport async function f() { await a; }\n`,
+            "src/b.ts": `const b = 1;\nexport async function f() { await b; }\n`,
+            "src/plain.js": "const c = 1;\nexport { c };\n",
+          },
+          withTypes: 2,
+          ranFirst: true,
+          waited: 0,
+          exitCode: 1,
+        });
+      },
+      timeout,
+    );
+
+    test(
+      "a rule that asks for types is skipped without another parse, and a rule that throws ends the run",
+      async () => {
+        const files: Record<string, string> = {
+          "tsconfig.json": tsconfig,
+          "eslint.config.mjs": `
+            import own from "./plugin.mjs";
+            const rules = { "own/asks-1": "error", "own/asks-2": "error", "own/asks-3": "error", "own/seen": "error", "own/throws": "error" };
+            export default [${typed("...rules")}];`,
+          "plugin.mjs": `
+            const seen = { create: context => ({ Program(node) { context.report({ node, message: "seen" }); } }) };
+            const asks = { create(context) {
+              if (process.env.ASKS && context.sourceCode.parserServices.program == null) {
+                throw new Error("You have used a rule which requires type information, but don't have parserOptions set to generate type information for this file. See https://tseslint.com/typed-linting for enabling linting with type information.\\nParser: (unknown)");
+              }
+              return {};
+            } };
+            const throws = { create: context => ({ Program() {
+              if (process.env.THROWS && context.filename.endsWith("2.ts")) throw new Error("thrown on purpose");
+            } }) };
+            export default { rules: { seen, "asks-1": asks, "asks-2": asks, "asks-3": asks, throws } };`,
+        };
+        for (let i = 0; i < 4; i++) files[`src/${i}.ts`] = awaits;
+        const args = ["-f", "unix", "--timing", "--threads", "1", "src"];
+        const run = async (variables: Record<string, string>) => {
+          const { stdout, stderr, exitCode } = await lint(files, args, [], { ...memory, ...variables });
+          return {
+            seen: endingWith(stdout, ": seen [Error/own/seen]"),
+            withTypes: endingWith(stdout, "[Error/@typescript-eslint/await-thenable]"),
+            note: stderr.split("\n").find(it => it.includes("did not run because")),
+            parsed: Number(/fast parser: (\d+) files/.exec(stderr)?.[1]),
+            waited: waited(stderr),
+            thrown: stderr.split("\n").filter(it => /^error: thrown|^Occurred while linting|^Rule:/.test(it)),
+            exitCode,
+          };
+        };
+        const [plain, asking, throwing] = await Promise.all([run({}), run({ ASKS: "1" }), run({ THROWS: "1" })]);
+        expect(plain).toEqual({
+          seen: 4,
+          withTypes: 4,
+          note: undefined,
+          parsed: expect.any(Number),
+          waited: 0,
+          thrown: [],
+          exitCode: 1,
+        });
+        // Each of the three rules throws in the first file it runs on, and the other rules then run again on that file.
+        expect(asking).toEqual({
+          ...plain,
+          note: "error: 3 rules did not run because rules that run in JavaScript cannot use type information: own/asks-1, own/asks-2, own/asks-3",
+          exitCode: 2,
+        });
+        expect(throwing).toEqual({
+          seen: 0,
+          withTypes: 0,
+          note: undefined,
+          parsed: expect.any(Number),
+          waited: expect.any(Number),
+          thrown: ["error: thrown on purpose", "Occurred while linting <dir>/src/2.ts:1", 'Rule: "own/throws"'],
+          exitCode: 2,
+        });
+      },
+      timeout,
+    );
+
+    test(
+      "no VM starts for rules that --quiet leaves out",
+      async () => {
+        const files: Record<string, string> = {
+          "tsconfig.json": tsconfig,
+          "eslint.config.mjs": `
+            import own from "./plugin.mjs";
+            export default [${typed(`"own/seen": "warn"`)}];`,
+          "plugin.mjs": seen,
+          "runs.txt": "",
+          "src/a.ts": awaits,
+        };
+        const args = ["-f", "unix", "--timing", "--quiet", "--threads", "1", "src"];
+        const { stdout, stderr, exitCode, files: read } = await lint(files, args, ["runs.txt"], memory);
+        expect({
+          withTypes: endingWith(stdout, "[Error/@typescript-eslint/await-thenable]"),
+          runs: read["runs.txt"],
+          engines: /JavaScript: (\d+) engines/.exec(stderr)?.[1],
+          ranFirst: ranFirst(stderr),
+          exitCode,
+        }).toEqual({ withTypes: 1, runs: "", engines: "0", ranFirst: false, exitCode: 1 });
+      },
+      timeout,
+    );
+  });
 
   test(
     "nested .oxlintrc.json files load their own jsPlugins while files are being discovered",

@@ -135,7 +135,7 @@ bun compile ./server.ts --aot-harden=proof-checks,ignore-told-ranges
 | `proof-checks`       | Checks types again at every read, re-checks facts from earlier code, and keeps objects on the heap instead of the stack | Runs about 5 times slower       |
 | `ignore-told-ranges` | Checks every index against the length where it's used                                                                   | Runs about 1.7 times slower     |
 
-Both are off by default, and neither changes what a correct program does. They don't catch every compiler bug.
+Both are off by default, and neither changes what a correct program does. They don't catch every compiler bug. In a program that uses [threads](/runtime/threads), `proof-checks` doesn't re-check shared values or that the members of a class are unchanged.
 
 When a check fails, the process prints `internal AOT error` with the location in your code and a crash report, then aborts. Your program can't catch it.
 

@@ -67,7 +67,6 @@ fn test_scope_input<R>(
             find_registries: None,
             max_captures: max_captures(),
             names_lie_on_object_prototype: inputs.names_lie_on_object_prototype(),
-            uses_threads: inputs.options.uses_threads,
         })
     }
 }
@@ -105,7 +104,6 @@ pub(in crate::lower) fn with_runtime_dialect_input<R>(
             find_registries: None,
             max_captures: max_captures(),
             names_lie_on_object_prototype: false,
-            uses_threads: false,
         })
     })
 }

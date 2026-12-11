@@ -5,6 +5,7 @@
 // Each built-in gets programs of its own, because one call that the analysis gives up on would hide the others. They are compiled
 // with --aot-testing=CheckSharingAtRunTime. Built-ins are called with arbitrary operands, so only harmless ones are listed here.
 import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
+import { builtinModules } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { parseArgs } from "node:util";
@@ -251,8 +252,52 @@ for (const entry of table.entries) {
   seed = Number(Bun.hash.crc32(entry.path));
   await Bun.write("a", "[1]");
   programs.push([entry.path, programOf((await callsOf(entry, plain, 1)).map(onThread))]);
+  if (entry.overloads.some((overload: any) => overload.parameters.length)) {
+    for (const operand of [spy(), callback])
+      programs.push([entry.path, programOf((await callsOf(entry, [operand], 1)).map(withOperandsOfMain))]);
+  }
   const calls = await callsOf(entry, watchful, 3);
   programs.push([entry.path, programOf([...calls.map(withOperandsOfMain), ...calls.map(besideThread)])]);
+}
+
+// Every module, with or without rows or marks. No operand is a string, so none names a file, a host or a command.
+const harmful =
+  /^node:(child_process\.|cluster\.fork|inspector.*\.(open|waitForDebugger)|os\.setPriority|process\.(?!on$|emit|nextTick)|test\.run|v8\..*Snapshot|worker_threads\.Worker)|takeHeapSnapshot/;
+// The timer makes the analysis tell the library apart.
+const besideTimer = (head: string, onMain: string, body: string) => `${head} const seen = [];
+  ${onMain}
+  await Promise.race([Bun.sleep(3000), new Thread(async () => {
+    ${body}
+    await new Promise(done => setTimeout(done, 1));
+    seen.length;
+  }).asyncJoin().catch(() => {})]);
+  seen.push(1); process.exit(0);`;
+const modules = [...builtinModules, "sqlite", "test"].map(name => name.replace(/^(node:)?/, "node:"));
+for (const path of new Set(modules.filter(path => !/^node:(bun|undici$|ws$)/.test(path)))) {
+  const exports = await import(path).catch(() => ({}));
+  const names = Object.keys(exports).filter(name => name !== "default" && Object(exports[name]) === exports[name]);
+  const some = names.find(name => Object.isExtensible(exports[name])) ?? "default";
+  const forms = {
+    default: [`import it from "${path}";`, "it"],
+    named: [`import { ${some} as it } from "${path}";`, "it"],
+    namespace: [`import * as it from "${path}";`, `it.${some}`],
+    later: [`const it = await import("${path}");`, "it.default"],
+    require: ["", `require("${path}")`],
+  };
+  for (const [form, [head, it]] of Object.entries(forms)) {
+    const text = besideTimer(head, `try { ${it}.kept = seen; } catch {}`, `${it}.kept.push(1);`);
+    if (only.test(`import ${path} ${form}`)) programs.push([`import ${path} ${form}`, text]);
+  }
+  for (const name of names.filter(name => typeof exports[name] === "function" && !harmful.test(`${path}.${name}`))) {
+    if (!only.test(`export ${path}.${name}`)) continue;
+    const call = (list: string) =>
+      `try { (async () => { const result = await ${/^[A-Z]/.test(name) ? "new " : ""}it(${list}); result.on?.("error", () => {}); result.unref?.(); result.added = 1; })().catch(() => {}); } catch {}`;
+    const calls = (object: string, callee: string) => ["", object, callee, `${object}, ${callee}`].map(call).join("\n");
+    // Neither thread may get at what the other has handed over.
+    const head = `import { ${name} as it } from "${path}";`;
+    const body = `{ const seen = []; ${calls(spy(), callback)} }`;
+    programs.push([`export ${path}.${name}`, besideTimer(head, calls(spy(), callback), body)]);
+  }
 }
 
 const env = {

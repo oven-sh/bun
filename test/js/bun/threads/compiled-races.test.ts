@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { bunEnv, bunExe, isWindows, tempDir } from "harness";
+import { bunEnv, bunExe, isASAN, isDebug, isWindows, tempDir } from "harness";
 import { join } from "node:path";
 import { generateRaces, kindNames } from "./race-generator.mjs";
 
@@ -158,6 +158,68 @@ test.concurrent(
     }).join());
   `);
     expect(result).toEqual({ stdout: "0,0,0,0\n", stderr: "", exitCode: 0 });
+  },
+  120_000,
+);
+
+test.concurrent.each([
+  [
+    "the prototype of a function",
+    (i: number) => `function F${i}() { this.value = 1; }
+      let last${i};
+      race(
+        () => { for (let i = 0; i < 99; i++) last${i} = new F${i}(); return last${i}.value; },
+        () => { F${i}.prototype = ${i % 2 ? "null" : "{}"}; },
+      );`,
+  ],
+  [
+    "a method of its own instance",
+    (i: number) => `class A${i} { value = 1; read() { return this.value; } }
+      race(
+        () => { const a = new A${i}(); let sum = 0; for (let i = 0; i < 99; i++) sum += a.read(); return sum / 99; },
+        () => { const a = new A${i}(); a["re" + (process.argv[2] ?? "ad")] = () => 1; a.read(); },
+      );`,
+  ],
+  [
+    "what instanceof calls",
+    (i: number) => `function F${i}() { this.value = 1; }
+      function lay${i}(each) { Object.defineProperty(each, Symbol.hasInstance, { value: () => true }); }
+      race(
+        () => { let sum = 0; for (let i = 0; i < 99; i++) sum += new F${i}() instanceof F${i}; return sum / 99; },
+        // One of five, so that the compiler does not see which, and relies on a guard.
+        () => { for (const each of [F${i}, function () {}, function () {}, function () {}, function () {}]) lay${i}(each); },
+      );
+      if (!({} instanceof F${i})) wrong++;`,
+  ],
+  [
+    "a method of a superclass",
+    (i: number) => `class A${i} { value = 1; read() { return this.value; } }
+      class B${i} extends A${i} { read() { return super.read(); } }
+      class C${i} extends B${i} { read() { return super.read(); } }
+      race(() => new C${i}().read(), () => { delete B${i}.prototype.read; });`,
+  ],
+])(
+  "proof checks allow another thread to change %s",
+  async (_, round) => {
+    const program = `${onFourThreads}
+    let wrong = 0;
+    function race(read, change) {
+      const state = { readers: 0, done: false };
+      onFourThreads(id => {
+        if (id) {
+          try { read(); } finally { Atomics.add(state, "readers", 1); }
+          while (!state.done) if (read() !== 1) wrong++;
+          return;
+        }
+        while (state.readers < 3);
+        try { change(); } finally { state.done = true; }
+      });
+    }
+    ${Array.from({ length: 30 }, (_, i) => round(i)).join("\n")}
+    console.log(wrong);
+  `;
+    const result = await compileAndRun(program, [], ["--aot-harden=proof-checks"]);
+    expect(result).toEqual({ stdout: "0\n", stderr: "", exitCode: 0 });
   },
   120_000,
 );
@@ -369,3 +431,29 @@ describe.concurrent("what Link assumes of races", () => {
     expect(several.id).toBe(one.id);
   }, 120_000);
 });
+
+// Not concurrent: the termination has to arrive within microseconds of the end of the module.
+test("a Worker with a thread is terminated as its asynchronous module ends", async () => {
+  const result = await compileAndRun(`
+    if (Bun.isMainThread) {
+      await Promise.all([0, 1, 2, 3].map(async () => {
+        for (let i = 0; i < ${isASAN || isDebug ? 20 : 150}; i++) {
+          const worker = new Worker(import.meta.url);
+          await new Promise((resolve, reject) => {
+            let didPost = false;
+            worker.onerror = reject;
+            worker.onmessage = () => { didPost = true; worker.terminate(); };
+            worker.addEventListener("close", () => didPost ? resolve() : reject(new Error("closed early")));
+          });
+        }
+      }));
+      console.log("done");
+    } else {
+      new Thread(() => {});
+      const delay = Math.random() * 0.25;
+      postMessage(1);
+      for (const end = performance.now() + delay; performance.now() < end;);
+    }
+  `);
+  expect(result).toEqual({ stdout: "done\n", stderr: "", exitCode: 0 });
+}, 120_000);

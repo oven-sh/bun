@@ -2,6 +2,9 @@ import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { bunEnv, bunExe, isWindows, tempDir, tls } from "harness";
 import { join } from "node:path";
 
+// LeakSanitizer takes what a live VM owns for leaked.
+const withoutLeakCheck = { ASAN_OPTIONS: [bunEnv.ASAN_OPTIONS, "detect_leaks=0"].filter(Boolean).join(":") };
+
 const env = {
   ...Object.fromEntries(Object.entries(bunEnv).filter(([name]) => !/_proxy$/i.test(name))),
   NODE_NO_WARNINGS: "1",
@@ -130,7 +133,9 @@ describe.concurrent.each(["interpreted", "compiled"])("I/O on threads, %s", mode
       ["process.send, then the sender exits", ["last"]],
       ["process.send while the main thread exits", expect.arrayContaining(["more"])],
     ])("%s", async (scenario, messages) => {
-      const result = await runWithChannel(scenario, "json", { env: { ...env, BUN_DESTRUCT_VM_ON_EXIT } });
+      const result = await runWithChannel(scenario, "json", {
+        env: { ...env, BUN_DESTRUCT_VM_ON_EXIT, ...(BUN_DESTRUCT_VM_ON_EXIT === "0" && withoutLeakCheck) },
+      });
       expect(result).toEqual({ messages, stdout: "", stderr: "", exitCode: 0 });
     });
   });
@@ -155,7 +160,7 @@ describe.concurrent.each(["interpreted", "compiled"])("I/O on threads, %s", mode
 
   test("collects during calls that do not end", async () => {
     // Destroying the VM would wait for them.
-    const options = { env: { ...env, BUN_DESTRUCT_VM_ON_EXIT: undefined } };
+    const options = { env: { ...env, BUN_DESTRUCT_VM_ON_EXIT: undefined, ...withoutLeakCheck } };
     expect(await run("collects during calls that do not end", options)).toEqual(success(true));
   });
 

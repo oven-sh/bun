@@ -54,6 +54,7 @@ public:
     ExceptionOr<void> set(const String& name, const String& value);
     String toString() const;
     ExceptionOr<void> updateFromAssociatedURL(const String& search);
+    bool didChange() const { return m_didChange; }
     bool takeDidChange() { return std::exchange(m_didChange, false); }
     void sort();
     size_t size() const { return m_pairs.size(); }

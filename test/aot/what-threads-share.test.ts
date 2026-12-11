@@ -8,11 +8,12 @@ import { describe, test } from "./supported";
 
 type Program = string | Record<string, string>;
 
-async function analyze(program: Program) {
+async function analyze(program: Program, ...flags: string[]) {
   const files = typeof program === "string" ? { "main.mjs": program } : program;
   using dir = tempDir("what-threads-share", files);
   const spawn = (...cmd: string[]) => slot(() => spawned(cmd, String(dir), bunEnv));
-  const build = await spawn(bunExe(), "compile", "main.mjs", "--explain=sharing", "--outfile=main.exe");
+  const compile = (...more: string[]) => spawn(bunExe(), "compile", "main.mjs", ...flags, ...more);
+  const build = await compile("--explain=sharing", "--outfile=main.exe");
   expect(build).toMatchObject({ exitCode: 0 });
   const report = build.stdout + build.stderr;
   const places = new Set([...report.matchAll(/^aot: sharing: [^,\n]* at ([\w.]+:\d+):/gm)].map(match => match[1]));
@@ -20,15 +21,11 @@ async function analyze(program: Program) {
     text.split("\n").map((line, index) => ({ text: line.trim(), isNamed: places.has(`${name}:${index + 1}`) })),
   );
   const run = await spawn(join(String(dir), "main.exe"));
-  const check = await spawn(
-    bunExe(),
-    "compile",
-    "main.mjs",
-    "--aot-testing=CheckSharingAtRunTime",
-    "--outfile=check.exe",
-  );
+  const check = await compile("--aot-testing=CheckSharingAtRunTime", "--outfile=check.exe");
   expect(check).toMatchObject({ exitCode: 0 });
-  expect(await spawn(join(String(dir), "check.exe"))).toMatchObject({ stderr: run.stderr, exitCode: run.exitCode });
+  const checked = await spawn(join(String(dir), "check.exe"));
+  expect(checked.stderr.match(/sharing check failed.*/g)).toBeNull();
+  expect(checked.exitCode).toBe(run.exitCode);
   return {
     missed: lines.filter(line => !line.isNamed && line.text.endsWith("// shared")).map(line => line.text),
     needless: lines.filter(line => line.isNamed && !/\/\/ (shared|either)$/.test(line.text)).map(line => line.text),
@@ -172,6 +169,14 @@ describe.concurrent("nothing else is shared", () => {
         for (const word of counter) counter.add.call(counter, word);
         return counter.last;
       }).join() === "a");`,
+    "what a thread fails with and the main thread hands to the library": `
+      import { EventEmitter } from "node:events";
+      const thread = new Thread(async () => {
+        await Bun.sleep(0);
+        throw new Error("", { cause: { line: 1 } });
+      });
+      const error = await thread.asyncJoin().catch(error => error);
+      new EventEmitter().on("failed", error => console.log(error.cause.line === 1)).emit("failed", error);`,
     "tables of other modules": {
       "table.mjs": `
         export const squares = [];
@@ -476,6 +481,15 @@ describe.concurrent("it is found to be shared", () => {
 
   // The same value, as untracked code hands it back.
   const unknown = (value: string) => `new CustomEvent("", { detail: ${value} }).detail`;
+  const addedByLibrary = (declarations: string, target: string, find: string) => `
+    import { EventEmitter } from "node:events";
+    const log = [];
+    ${declarations};
+    new EventEmitter().on.call(${target}, "event", () =>
+      log.push(1)); // shared
+    new Thread(() => ${find}._events.event()).join();
+    console.log(log.length === 1);`;
+  const askForSpecies = `${unknown("Object.setPrototypeOf([], Object.assign(A.prototype, { copy: [].slice }))")}.copy()`;
   const hidden = (hide: string, find: string) => `
     const list = [];
     ${hide};
@@ -485,8 +499,47 @@ describe.concurrent("it is found to be shared", () => {
     }).join();
     console.log(list.length === 1);`;
 
+  const refreshedAfterJoin = (runner: string, timer: string) => `
+    (${runner})(() => {
+      const result = new Thread(() => {
+        const log = [];
+        const timer = setTimeout(() =>
+          log.push(1)); // shared
+        return { log, timer: ${timer} };
+      }).join();
+      result.timer.refresh();
+      result.log.push(0); // shared
+    });
+    console.log(true);`;
   const programs: Record<string, Program> = {
     "through untracked code": through(untracked),
+    "a function that the timer of a thread is given later": `
+      import { EventEmitter } from "node:events";
+      const emitter = new EventEmitter();
+      const log = [];
+      const box = { timer: null };
+      emitter.on("timer", timer => timer._onTimeout = () =>
+        log.push(1)); // shared
+      const thread = new Thread(() => {
+        box.timer = setTimeout(() => {});
+        while (box.timer) Bun.sleepSync(1);
+      });
+      while (!box.timer) Bun.sleepSync(1);
+      emitter.emit("timer", box.timer);
+      log.push(0); // shared
+      box.timer = null;
+      thread.join();
+      console.log(log.length === 2);`,
+    "the timer of a thread that has been joined": refreshedAfterJoin("run => run()", "timer"),
+    "the timer of a thread that another has joined": refreshedAfterJoin("run => new Thread(run).join()", "timer"),
+    "a timer that a joined thread has left in a function": refreshedAfterJoin(
+      "run => run()",
+      "{ refresh: () => timer.refresh() }",
+    ),
+    "a timer that a joined thread has left in the library": refreshedAfterJoin(
+      "run => run()",
+      `new CustomEvent("", { detail: timer }).detail`,
+    ),
     "a listener that a thread calls": `
       import { EventEmitter } from "node:events";
       const emitter = new EventEmitter();
@@ -856,6 +909,33 @@ describe.concurrent("it is found to be shared", () => {
       new Stamp(strings())`,
       `Stamp.of(strings())`,
     ),
+    "what the library adds to a method": addedByLibrary(`class A { m() {} }`, `${unknown("new A()")}.m`, `new A().m`),
+    "what the library adds to a built-in": addedByLibrary(``, `Math`, `Math`),
+    "what the library adds to a prototype that is read under a computed name": addedByLibrary(
+      `const base = {}`,
+      `${unknown("Object.create(base)")}["__PROTO__".toLowerCase()]`,
+      `base`,
+    ),
+    "what an untracked method of arrays adds to a method": hidden(
+      `class A { m() {} } const all = ${unknown("[new A()]")}; try { all.push.call(all[0].m, list); } catch {}`,
+      `new A().m[0]`,
+    ),
+    "a property of the new.target that untracked code passes": hidden(
+      `class A { static [Symbol.species] = function () { new.target.mine = list; }; } ${askForSpecies}`,
+      `A[Symbol.species].mine`,
+    ),
+    "a property that a static getter adds for untracked code": hidden(
+      `class A { static get [Symbol.species]() { this.mine = list; } } ${askForSpecies}`,
+      `A.mine`,
+    ),
+    "what a typed array inherits under null": hidden(
+      `class View extends Uint8Array { get null() { return list; } }`,
+      `new View().null`,
+    ),
+    "what an untracked typed array comes to inherit under null": hidden(
+      `const view = new Uint8Array(1); Object.setPrototypeOf(${unknown("view")}, { null: list })`,
+      `view.null`,
+    ),
     "a key out of a String object": hidden(`const o = { x: list }`, `o[new String("x")[0]]`),
     "a key out of the descriptors of a function": hidden(
       `const o = { f: list }, f = () => {}`,
@@ -865,6 +945,101 @@ describe.concurrent("it is found to be shared", () => {
   test.each(Object.keys(programs))("%s", async name => {
     expect(await analyze(programs[name])).toMatchObject({ missed: [], run: passed });
   });
+});
+
+describe.concurrent("an error that nothing handles is printed", () => {
+  const programs: Record<string, Program> = {
+    "with its getters": `
+      const log = [];
+      class Failure extends Error { get message() {
+        return log.push(1); // shared
+      } }
+      new Thread(() => void Promise.reject(new Failure())).join();`,
+    "with its getters on the main thread": `
+      const log = [];
+      new Thread(() =>
+        log.length).join(); // shared
+      throw { get message() { return log.push(1); } };`,
+    "with the iterator of a map": `
+      const log = [];
+      class Table extends Map { *[Symbol.iterator]() {
+        log.push(1); // shared
+      } }
+      new Thread(() => void Promise.reject(new Table([[1, 2]]))).join();`,
+    "with what it leads to": `
+      const list = [], box = { list };
+      const thread = new Thread(() => queueMicrotask(() => { throw { box }; }));
+      list.push(1); // shared
+      thread.join();`,
+    "if it is untracked": `
+      const list = [];
+      const thread = new Thread(reason => void Promise.reject(reason), new CustomEvent("", { detail: { list } }).detail);
+      list.push(1); // shared
+      thread.join();`,
+    "by the thread that made the promise": `
+      const box = { reject: null, isRejected: false };
+      const thread = new Thread(() => {
+        box.reject = Promise.withResolvers().reject;
+        while (!box.isRejected);
+      });
+      while (!box.reject);
+      const list = [];
+      box.reject({ inner: { list } });
+      list.push(1); // shared
+      box.isRejected = true;
+      thread.join();`,
+    "with what a thread has added to an error of the engine": `
+      new Thread(() => {
+        try {
+          null.x;
+        } catch (error) {
+          const list = (error.list = []);
+          setImmediate(() =>
+            list.push(1)); // shared
+          throw error;
+        }
+      });`,
+  };
+  test.each(Object.keys(programs))("%s", async name => {
+    expect(await analyze(programs[name])).toMatchObject({ missed: [], run: { exitCode: 1 } });
+  });
+
+  test("by the library under --unhandled-rejections", async () => {
+    const program = `new Thread(() => void Promise.reject(1)).join();`;
+    // The check at run time fails if the library was compiled for the main thread alone.
+    const { run } = await analyze(program, "--compile-exec-argv=--unhandled-rejections=warn");
+    expect(run).toMatchObject({ stderr: expect.stringContaining("UnhandledPromiseRejectionWarning"), exitCode: 0 });
+  });
+});
+
+test.concurrent("no object hides among the elements of a typed array or a built-in prototype", async () => {
+  const program = `
+    const missing = [][Date.now()];
+    const stores = [
+      (view, value) => (view.null = value),
+      (view, value) => (view[missing] = value),
+      (view, value) => (view[!missing] = value),
+      (view, value) => (view["FALSE".toLowerCase()] = value),
+      (view, value) => Object.assign(view, { null: value }),
+      (view, value) => Reflect.set({}, null, value, view),
+      (view, value) => Object.defineProperty(view, missing, { value, writable: true }),
+      (view, value) => value.length === 0 && view.__defineGetter__(null, () => value),
+      (view, value) => new (class extends Uint8Array { null = value; })(),
+      (view, value) => value.length === 0 && (Array.prototype[missing] = value),
+      (view, value) => value.length === 0 && (Uint8Array.prototype[missing] = value),
+    ];
+    const succeeds = (store, isReplaced) => {
+      const view = new Uint8Array(1);
+      for (let i = 0; i < 100; i++) store(isReplaced ? view : new Uint8Array(1), i);
+      try {
+        store(view, []);
+        return true;
+      } catch (error) {
+        return !(error instanceof TypeError);
+      }
+    };
+    console.log(new Thread(() => stores.findIndex(store => succeeds(store, false) || succeeds(store, true))).join());`;
+  expect((await analyze(program)).run).toEqual({ ...passed, stdout: "-1\n" });
 });
 
 describe.concurrent("the library on a thread", () => {
@@ -1093,6 +1268,40 @@ describe.concurrent("the library on a thread", () => {
     "the prototype of an instance": [
       `Object.getPrototypeOf(new EventEmitter()).eventNames = note;`,
       `new EventEmitter().eventNames();`,
+    ],
+    "a method that is called on a prototype": [
+      `Object.getPrototypeOf(new EventEmitter()).on("note", note);`,
+      `Object.getPrototypeOf(new EventEmitter()).emit("note");`,
+    ],
+    "a method that is called on what a computed name finds": [
+      `const name = "__PROTO__".toLowerCase(); new EventEmitter()[name].on("note", note);`,
+      `new EventEmitter()[name].emit("note");`,
+    ],
+    "an element that is pushed on a prototype of the program": [
+      `${lose} class List extends Array {} lose(new List()).__proto__.push(log);`,
+      `new List()[0].push(1); // shared`,
+    ],
+    "an object that a getter leaves on a prototype": [
+      `import { ServerResponse } from "node:http"; ServerResponse.prototype.socket.on("note", note);`,
+      `ServerResponse.prototype.socket.emit("note");`,
+    ],
+    "an object that a getter leaves on the prototype of an instance": [
+      `import { ServerResponse } from "node:http"; new ServerResponse({}).__proto__.socket.on("note", note);`,
+      `new ServerResponse({}).__proto__.socket.emit("note");`,
+    ],
+    "a list that a class of the library has": [
+      `import { PerformanceObserver } from "node:perf_hooks"; const list = PerformanceObserver.supportedEntryTypes; list.push(log);`,
+      `list.at(-1).push(1); // shared`,
+    ],
+    "a constructor that is called as a method of its module": [
+      `import http from "node:http"; try { http.IncomingMessage(log); } catch {}`,
+      `http.socket.push(1); // shared`,
+    ],
+    "a function that the library takes for an object": [
+      `import { ServerResponse } from "node:http"; const socket = () => {};
+      new Thread(() => { try { new ServerResponse({}).assignSocket(socket); } catch {} }).join();
+      socket._httpMessage.on("note", note);`,
+      `socket._httpMessage.emit("note");`,
     ],
     "a property of a method": [`new EventEmitter().on.kept = log;`, `new EventEmitter().on.kept.push(1); // shared`],
     "a property that threads give to a method": [

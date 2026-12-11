@@ -941,6 +941,9 @@ fn bind_scanned_modules(
         if input.runs_tests {
             plan.set_runs_tests();
         }
+        if input.may_use_threads {
+            plan.set_may_use_threads();
+        }
         for module in run_again {
             let is_es_module = modules.interop(module).kind == ModuleKind::SourceText;
             plan.set_may_be_reevaluated(module, is_es_module);

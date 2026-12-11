@@ -757,8 +757,8 @@ Server.prototype.closeIdleConnections = function () {
 };
 
 Server.prototype.close = function (optionalCallback?) {
-  if (USES_THREADS) require("internal/threads").checkOwner(this[serverSymbol], "A listening socket");
   const server = this[serverSymbol];
+  if (USES_THREADS) require("internal/threads").checkOwner(server, "A listening socket");
   // Node.js's httpServerPreClose clears the connections-checking interval
   // even when the server was never listening.
   clearInterval(this[kConnectionsCheckingInterval]);

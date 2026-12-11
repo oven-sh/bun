@@ -500,6 +500,14 @@ const cases = {
     });
     assert.strictEqual(new Set(channels.flat()).size, 200);
     assert(!require("node:diagnostics_channel").hasSubscribers("shared"));
+    const { subscribe, unsubscribe, bindStore } = require("node:diagnostics_channel").Channel.prototype;
+    assert.deepStrictEqual([subscribe.length, bindStore.length, unsubscribe.call(undefined)], [1, 2, false]);
+    const heard = [];
+    const proxied = require("node:diagnostics_channel").channel("proxied");
+    proxied.subscribe(() => heard.push(1));
+    new Proxy(proxied, {}).subscribe(() => heard.push(2));
+    proxied.publish();
+    assert.deepStrictEqual(heard, [1, 2]);
   },
 
   async "node:domain"() {

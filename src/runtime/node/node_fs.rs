@@ -1416,7 +1416,8 @@ mod _async_tasks {
                     callback.with_async_context_if_needed(global),
                     global,
                 )),
-                None => Self::Promise(JSPromiseStrong::init(global)),
+                // SAFETY: it goes to the `Js` side of a job.
+            None => Self::Promise(unsafe { JSPromiseStrong::init_for_this_thread(global) }),
             }
         }
 

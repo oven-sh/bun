@@ -33,7 +33,8 @@ impl Armed {
     #[inline]
     pub(super) fn new(this: JSValue, vm: &VirtualMachine) -> Self {
         Self {
-            root: Strong::create(this, vm.global()),
+            // SAFETY: it is read to fire the timer. Other threads only leave requests (across_threads.rs).
+            root: unsafe { Strong::create_for_this_thread(this, vm.global()) },
             hold: None,
         }
     }

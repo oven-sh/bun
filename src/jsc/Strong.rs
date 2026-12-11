@@ -27,6 +27,17 @@ impl Strong {
         }
     }
 
+    /// Unlike [`create`](Self::create), this does not [`publish`](crate::js_threads::publish) the value.
+    ///
+    /// # Safety
+    /// No other `Thread` may read the handle, unless the value has been published.
+    pub unsafe fn create_for_this_thread(value: JSValue, global: &JSGlobalObject) -> Strong {
+        debug_assert!(!value.is_empty());
+        Strong {
+            handle: Impl::init_for_this_thread(global, value),
+        }
+    }
+
     pub fn get(&self) -> JSValue {
         let result = *self.handle.get();
         debug_assert!(!result.is_empty());
@@ -60,6 +71,14 @@ pub struct Optional {
 }
 
 impl Optional {
+    /// # Safety
+    /// See [`Strong::create_for_this_thread`].
+    pub(crate) unsafe fn create_for_this_thread(value: JSValue, global: &JSGlobalObject) -> Self {
+        Optional {
+            handle: Some(Impl::init_for_this_thread(global, value)),
+        }
+    }
+
     pub const fn empty() -> Optional {
         Optional { handle: None }
     }
@@ -186,6 +205,10 @@ impl Impl {
         Bun__StrongRef__new(global, value).expect("Bun__StrongRef__new returned null")
     }
 
+    fn init_for_this_thread(global: &JSGlobalObject, value: JSValue) -> Impl {
+        Bun__StrongRef__newForThisThread(global, value).expect("Bun__StrongRef__new returned null")
+    }
+
     #[inline(always)]
     fn get(&self) -> &JSValue {
         // SAFETY: StrongRef.cpp guarantees the low 48 bits address a live
@@ -252,5 +275,9 @@ impl Impl {
 unsafe extern "C" {
     fn Bun__StrongRef__delete(this: NonNull<c_void>);
     safe fn Bun__StrongRef__new(global: &JSGlobalObject, value: JSValue) -> Option<Impl>;
+    safe fn Bun__StrongRef__newForThisThread(
+        global: &JSGlobalObject,
+        value: JSValue,
+    ) -> Option<Impl>;
     fn Bun__StrongRef__set(this: NonNull<c_void>, global: &JSGlobalObject, value: JSValue);
 }

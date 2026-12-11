@@ -97,6 +97,19 @@ pub enum JsRef {
 // sendable.
 const _: PhantomData<*const ()> = PhantomData;
 
+fn hold(wrapper: JSValue, global: &JSGlobalObject) -> Strong {
+    // SAFETY: it came through `wrapper_for_js_ref`.
+    unsafe { Strong::create_for_this_thread(wrapper, global) }
+}
+
+/// Whoever has the struct gets the wrapper from its `JsRef`.
+fn wrapper_for_js_ref<T: HasJsRef>(wrapper: JSValue) -> JSValue {
+    if !T::STAYS_ON_ITS_THREAD {
+        crate::js_threads::publish(wrapper);
+    }
+    wrapper
+}
+
 impl JsRef {
     pub fn empty() -> Self {
         JsRef::Weak(JSValue::UNDEFINED)
@@ -130,7 +143,7 @@ impl JsRef {
             strong.set(global, value);
             return;
         }
-        *self = JsRef::Strong(Strong::create(value, global));
+        *self = JsRef::Strong(hold(value, global));
     }
 
     pub fn upgrade(&mut self, global: &JSGlobalObject) {
@@ -141,7 +154,7 @@ impl JsRef {
                 if !weak.is_live_cell() {
                     return;
                 }
-                *self = JsRef::Strong(Strong::create(weak, global));
+                *self = JsRef::Strong(hold(weak, global));
             }
             JsRef::Strong(_) => {}
             JsRef::Finalized => {
@@ -193,6 +206,9 @@ impl JsRef {
 
 /// Generated for a class with `thisValue`. SAFETY: the object's finalizer calls `finalize_js_ref`.
 pub unsafe trait HasJsRef: Sized {
+    /// The bindings let no other `Thread` use the struct.
+    const STAYS_ON_ITS_THREAD: bool = false;
+
     fn js_ref(&self) -> &JsCell<JsRef>;
     fn wrapped_by(object: JsWrapper<'_, Self>) -> &Self;
 
@@ -213,21 +229,25 @@ pub unsafe trait HasJsRef: Sized {
 
 impl<T: HasJsRef> WrapperGuard<'_, T> {
     pub fn set_js_ref_weak(&self) {
-        T::js_ref(self).set(JsRef::Weak(self.to_js()));
+        T::js_ref(self).set(JsRef::Weak(wrapper_for_js_ref::<T>(self.to_js())));
     }
 
     pub fn set_js_ref_strong(&self, global: &JSGlobalObject) {
-        T::js_ref(self).with_mut(|js_ref| js_ref.set_strong(self.to_js(), global));
+        T::js_ref(self)
+            .with_mut(|js_ref| js_ref.set_strong(wrapper_for_js_ref::<T>(self.to_js()), global));
     }
 }
 
 impl<'a, T: HasJsRef + 'a> JsWrapper<'a, T> {
     pub fn set_js_ref_weak(self) {
-        T::wrapped_by(self).js_ref().set(JsRef::Weak(self.to_js()));
+        T::wrapped_by(self)
+            .js_ref()
+            .set(JsRef::Weak(wrapper_for_js_ref::<T>(self.to_js())));
     }
 
     pub fn set_js_ref_strong(self, global: &JSGlobalObject) {
-        (T::wrapped_by(self).js_ref()).with_mut(|js_ref| js_ref.set_strong(self.to_js(), global));
+        (T::wrapped_by(self).js_ref())
+            .with_mut(|js_ref| js_ref.set_strong(wrapper_for_js_ref::<T>(self.to_js()), global));
     }
 }
 
@@ -268,7 +288,7 @@ impl JsCellRefExt for crate::JsCell<JsRef> {
             let (JsRef::Weak(_), Some(object)) = (self.get(), self.try_get()) else {
                 return;
             };
-            let strong = Strong::create(object, VirtualMachine::get().global());
+            let strong = hold(object, VirtualMachine::get().global());
             self.set(JsRef::Strong(strong));
             // Finalizers can have run.
             if is_needed() {

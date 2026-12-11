@@ -174,6 +174,23 @@ test.concurrent.each([
 );
 
 test.concurrent(
+  "buffer.write() with an encoding converts an object on the thread",
+  async () => {
+    const result = await compileAndRun(
+      `${onFourThreads}
+    const calls = [];
+    onFourThreads(() => Buffer.alloc(8).write({ toString() { calls.push({}); return "ab"; } }, "latin1"));
+    console.log(calls.length);
+  `,
+      [],
+      ["--aot-testing=CheckSharingAtRunTime"],
+    );
+    expect(result).toEqual({ stdout: "4\n", stderr: "", exitCode: 0 });
+  },
+  120_000,
+);
+
+test.concurrent(
   "an argument that keeps its constructor runs no untracked code",
   async () => {
     using dir = tempDir("threads-compiled-races", {

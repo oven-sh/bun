@@ -41,7 +41,9 @@ test.concurrent.each([
   expect([[...errors].map(([all, name]) => name ?? all).sort(), exitCode]).toEqual([expected, expected.length ? 1 : 0]);
 });
 
-// The results that follow from such a comparison don't outlast it either. Otherwise the argument would be accepted.
+// The results that follow from such a comparison don't outlast it either. Otherwise the argument would be accepted
+// under the rules of TypeScript 7.0.2, which reports the first call only. The errors are those of TypeScript 7.1. It
+// reports every call: it doesn't compare `T` with its constraint where a call is resolved again inside its resolution.
 test.concurrent("an object that is passed to functions by its own methods", async () => {
   using dir = tempDir("check-return-types-in-resolution", {
     "tsconfig.json": JSON.stringify({ compilerOptions: { strict: true, noEmit: true, lib: ["esnext"], types: [] } }),
@@ -65,5 +67,8 @@ export const own = make({
     NO_COLOR: "1",
   });
   const errors = (stdout + stderr).matchAll(/^main\.ts\((\d+,\d+)\): error (TS\d+)/gm);
-  expect([[...errors].map(([, at, code]) => `${at} ${code}`), exitCode]).toEqual([["10,28 TS2345"], 1]);
+  expect([[...errors].map(([, at, code]) => `${at} ${code}`), exitCode]).toEqual([
+    ["10,28 TS2345", "11,42 TS2345", "12,30 TS2345"],
+    1,
+  ]);
 });

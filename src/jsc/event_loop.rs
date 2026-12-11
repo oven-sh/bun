@@ -98,7 +98,7 @@ pub struct EventLoop {
     /// `ensure_waker` / `with_uws_loop`.
     uws_loop: Cell<Option<&'static uws::Loop>>,
 
-    entered_event_loop_count: Cell<isize>,
+    pub(crate) entered_event_loop_count: Cell<isize>,
     /// How many times `tasks` was drained. One uws loop iteration drains it several times, so a
     /// `fetch` can start and finish within one iteration. Atomic because a Worker may read it.
     task_drains: AtomicU64,
@@ -757,7 +757,7 @@ impl EventLoop {
             || self.has_concurrent_tasks()
     }
 
-    fn queued_task_count(&self) -> usize {
+    pub(crate) fn queued_task_count(&self) -> usize {
         // SAFETY: a read of the length.
         unsafe { &*self.tasks.get() }.readable_length()
     }

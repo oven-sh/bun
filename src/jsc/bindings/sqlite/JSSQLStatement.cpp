@@ -49,6 +49,7 @@
 #include "wtf/LazyRef.h"
 #include <JavaScriptCore/InternalFieldTuple.h>
 #include "BunString.h"
+#include "BunJSThreads.h"
 #include "ErrorCode.h"
 static constexpr int32_t kSafeIntegersFlag = 1 << 1;
 static constexpr int32_t kStrictFlag = 1 << 2;
@@ -239,6 +240,8 @@ Ref<VersionSqlite3> VersionSqlite3::create(JSC::JSGlobalObject* globalObject, Sq
 {
     static std::atomic<uint64_t> nextHandleNumber { 0 };
     auto& vm = JSC::getVM(globalObject);
+    if (JSC::threadsEnabled()) [[unlikely]]
+        Bun__JSThreads__willUseEventLoop();
     auto& live = WebCore::clientData(vm)->sqliteDatabases();
     Bun::letOtherThreadsCollectDuringQueries(handle.get());
     Ref record = adoptRef(*new VersionSqlite3(WTF::move(handle), &vm, WebCore::ScriptExecutionContext::ownerOfSQLiteDatabase(globalObject), nextHandleNumber++, deserializedSize, live.size()));

@@ -97,7 +97,13 @@ extern "C" void Bun__JSThreads__didFinishThread(const void* group);
 extern "C" void Bun__JSThreads__runNativeThread(const void* group, const ScopedLambda<void()>*);
 extern "C" uint32_t Bun__JSThreads__contextIdentifier(void* bunVM);
 extern "C" void Bun__JSThreads__attachGlobal(void* bunVM, JSGlobalObject*);
-extern "C" void Bun__JSThreads__runThread(const ScopedLambda<void()>*);
+extern "C" void Bun__JSThreads__didCreateVM(void* bunVM);
+extern "C" void Bun__JSThreads__willRunThread(void* bunVM);
+extern "C" uint64_t Bun__JSThreads__stateOfEventLoop(void* bunVM);
+extern "C" void Bun__JSThreads__performCheckpoint(void* bunVM);
+extern "C" void Bun__JSThreads__runEventLoop(void* bunVM);
+extern "C" void Bun__JSThreads__setThreadAside(const ScopedLambda<void()>*);
+extern "C" WTF::StackBounds* Bun__StackCheck__bounds();
 extern "C" void Bun__JSThreads__didRequestTermination(void* bunVM);
 extern "C" void Bun__JSThreads__willDestroyVM(void* bunVM);
 extern "C" void Bun__VmHandle__postTask(const BunVmHandleRef*, WebCore::EventLoopTask*);
@@ -113,7 +119,7 @@ static thread_local ThreadState* stateOfThisThread;
 
 // src/jsc/js_threads/runner.rs is the other half.
 class ThreadHost final : public ThreadScheduler::Client {
-    void willStartThread(VM& vm, JSGlobalObject*) final
+    void willStartThreads(VM& vm, JSGlobalObject*) final
     {
         // It belongs to the context of the thread that makes it, which has to be the one that lasts.
         defaultGlobalObject(vm)->processObject();
@@ -122,7 +128,7 @@ class ThreadHost final : public ThreadScheduler::Client {
             m_group = group;
     }
 
-    void didFinishThread(VM&) final
+    void didFinishThreads() final
     {
         Bun__JSThreads__didFinishThread(m_group);
     }
@@ -170,6 +176,7 @@ class ThreadHost final : public ThreadScheduler::Client {
             ConstraintVolatility::GreyedByExecution));
 
         takeGlobalObjectOfRoot(vm);
+        Bun__JSThreads__didCreateVM(clientData->bunVM);
         // These 850 KB are rarely used, but the allocator prefers memory that is resident.
         releaseMemoryOfIdleThread(vm);
     }
@@ -178,7 +185,7 @@ class ThreadHost final : public ThreadScheduler::Client {
     {
         Bun__JSThreads__releaseEmptyPools(WebCore::clientData(vm)->bunVM);
         // A Thread can be waiting inside the callback of a socket.
-        if (!vm.groupMember()->thread)
+        if (!stateOfThisThread->isInEventLoop)
             uws_for_each_unused_buffer(Bun__JSThreads__releasePages);
     }
 
@@ -186,13 +193,10 @@ class ThreadHost final : public ThreadScheduler::Client {
     void didActAsCollector() final { Bun__JSThreads__swapStateOfThread(); }
 
     // `bun test --isolate` gives the root a new one for each file.
-    static void takeGlobalObjectOfRoot(VM& vm)
+    static NEVER_INLINE void takeGlobalObjectOfRoot(VM& vm)
     {
         auto* clientData = WebCore::clientData(vm);
         JSGlobalObject* globalObject = WebCore::clientData(vm.rootVM())->defaultGlobalObject;
-        if (globalObject == clientData->defaultGlobalObject)
-            return;
-
         ThreadState& state = *clientData->threadState;
         if (state.context) {
             state.context->prepareForDestruction(clientData->defaultGlobalObject);
@@ -205,11 +209,58 @@ class ThreadHost final : public ThreadScheduler::Client {
         Bun__JSThreads__attachGlobal(clientData->bunVM, globalObject);
     }
 
-    void runThread(VM& vm, JSGlobalObject*, const ScopedLambda<void()>& callFunction) final
+    StackBounds* stackBoundsOfCurrentThread() final { return Bun__StackCheck__bounds(); }
+
+    void willRunThread(VM& vm) final
     {
-        takeGlobalObjectOfRoot(vm);
-        Bun__JSThreads__runThread(&callFunction);
+        auto* clientData = WebCore::clientData(vm);
+        if (clientData->defaultGlobalObject != WebCore::clientData(vm.rootVM())->defaultGlobalObject) [[unlikely]]
+            takeGlobalObjectOfRoot(vm);
+        Bun__JSThreads__willRunThread(clientData->bunVM);
     }
+
+    State state(VM& vm) final
+    {
+        auto* clientData = WebCore::clientData(vm);
+        return { Bun__JSThreads__stateOfEventLoop(clientData->bunVM), !clientData->threadState->rejectedPromises.isEmpty() };
+    }
+
+    void performCheckpoint(VM& vm) final
+    {
+        Bun__JSThreads__performCheckpoint(WebCore::clientData(vm)->bunVM);
+    }
+
+    void runEventLoop(VM& vm) final
+    {
+        SetForScope isInEventLoop { stateOfThisThread->isInEventLoop, true };
+        Bun__JSThreads__runEventLoop(WebCore::clientData(vm)->bunVM);
+    }
+
+    void setThreadAside(VM& vm, const ScopedLambda<void(JSValue)>& keep, const ScopedLambda<void()>& function) final
+    {
+        if (stateOfThisThread->rejectedPromises.isEmpty())
+            return Bun__JSThreads__setThreadAside(&function);
+        auto rejections = takeRejections(keep);
+        Bun__JSThreads__setThreadAside(&function);
+        for (auto [promise, owner] : rejections)
+            stateOfThisThread->rejectedPromises.append(vm, stateOfThisThread->ownerOfRejectedPromises, promise, owner);
+    }
+
+    static NEVER_INLINE Vector<std::pair<JSPromise*, JSObject*>> takeRejections(const ScopedLambda<void(JSValue)>& keep)
+    {
+        MarkedArgumentBuffer promises;
+        MarkedArgumentBuffer owners;
+        stateOfThisThread->rejectedPromises.drainTo(stateOfThisThread->ownerOfRejectedPromises, promises, owners);
+        Vector<std::pair<JSPromise*, JSObject*>> rejections;
+        for (size_t i = 0; i < promises.size(); ++i) {
+            keep(promises.at(i));
+            keep(owners.at(i));
+            rejections.append({ uncheckedDowncast<JSPromise>(promises.at(i)), owners.at(i).getObject() });
+        }
+        return rejections;
+    }
+
+    void didTerminateThread(VM&) final {}
 
     void didRequestTermination(VM& vm) final
     {
@@ -221,10 +272,10 @@ class ThreadHost final : public ThreadScheduler::Client {
         return WebCore::clientData(vm)->defaultGlobalObject;
     }
 
-    void scheduleCheckOfFailedThread(VM& vm) final
+    void postTask(VM& vm, void (*function)(VM&)) final
     {
-        Bun__VmHandle__postTask(WebCore::clientData(vm)->vmHandle.get(), new WebCore::EventLoopTask([&vm](WebCore::ScriptExecutionContext&) {
-            vm.group()->scheduler().checkFailedThread(vm);
+        Bun__VmHandle__postTask(WebCore::clientData(vm)->vmHandle.get(), new WebCore::EventLoopTask([&vm, function](WebCore::ScriptExecutionContext&) {
+            function(vm);
         }));
     }
 
@@ -253,6 +304,22 @@ void hostThreadsOf(VM& vm)
 extern "C" void Bun__JSThreads__call(const ScopedLambda<void()>* function)
 {
     (*function)();
+}
+
+extern "C" void Bun__JSThreads__willUseEventLoop()
+{
+    if (VM* vm = VMGroup::currentVM(); vm && vm->isThreadVM())
+        ThreadScheduler::willUseEventLoop(*vm);
+}
+
+extern "C" bool Bun__JSThreads__hasRejectedPromises()
+{
+    return !stateOfThisThread->rejectedPromises.isEmpty();
+}
+
+extern "C" void Bun__JSThreads__sleep(VM* vm, double milliseconds)
+{
+    ThreadScheduler::sleep(*vm, Seconds::fromMilliseconds(milliseconds));
 }
 
 extern "C" void Bun__JSThreads__terminate(VM* vm)

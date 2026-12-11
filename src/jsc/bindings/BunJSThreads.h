@@ -11,6 +11,8 @@
 extern "C" void Bun__JSThreads__didStopRunningScript(void* bunVM);
 extern "C" bool Bun__JSThreads__takeTurnToExit(void* bunVM);
 extern "C" void Bun__JSThreads__didNotExit(void* bunVM);
+// The Thread has opened something that is closed when it ends, and that its event loop does not show.
+extern "C" void Bun__JSThreads__willUseEventLoop();
 
 namespace Bun {
 
@@ -20,6 +22,7 @@ struct ThreadState {
     RejectedPromiseQueue rejectedPromises;
     // Stands in for the global object, whose lock every thread would be taking.
     JSC::JSCell* ownerOfRejectedPromises { nullptr };
+    bool isInEventLoop { false };
 };
 
 ALWAYS_INLINE ThreadState* threadState(JSC::VM& vm)

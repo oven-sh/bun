@@ -1,0 +1,408 @@
+// Maps and Sets that threads contend for. Prints the name of each case that has passed. Arguments: [case] [scale].
+// All but the first are for BUN_JSC_contendedWritesToStripeMap=1 and BUN_JSC_pauseFactorAfterSettlingMap=0.
+import { edenGC, heapStats, releaseWeakRefs } from "bun:jsc";
+
+const scale = Number(process.argv[3] ?? 1);
+
+function same(actual, expected) {
+  if (!Object.is(actual, expected)) throw new Error(`expected ${String(expected)}, got ${String(actual)}`);
+}
+
+function onThreads(count, body) {
+  const start = { waiting: count };
+  const run = index => {
+    Atomics.sub(start, "waiting", 1);
+    while (Atomics.load(start, "waiting"));
+    try {
+      return body(index);
+    } catch (error) {
+      // The others may be waiting for this one.
+      console.error(error);
+      process.exit(1);
+    }
+  };
+  return Array.from({ length: count }, (_, index) => new Thread(run, index)).map(thread => thread.join());
+}
+
+function numberOfStripedTables() {
+  Bun.gc(true);
+  return heapStats().objectTypeCounts.StripedTable ?? 0;
+}
+
+// With contendedWritesToStripeMap=1, any deletion that reaches the runtime does it.
+function striped(table) {
+  table instanceof Map ? table.set(-1n, 0) : table.add(-1n);
+  table.delete(-1n);
+  return table;
+}
+
+// A table that has a string at that moment keeps the characters of short keys beside them.
+function stripedWithTexts() {
+  const map = striped(new Map([["first", 0]]));
+  map.delete("first");
+  return map;
+}
+
+const objects = Array.from({ length: 8192 }, (_, id) => (id & 8 ? { id } : Symbol(id)));
+// Equal keys that are other cells or other words each time.
+function keyOf(id, form) {
+  switch (id & 7) {
+    case 0:
+      return form & 1 ? id : id ? Math.sqrt(id * id) : -0;
+    case 1:
+      return id === 1 ? NaN : id + 0.5;
+    case 2:
+      return form & 1 ? "a rather long key " + id : `(a rather long key ${id})`.slice(1, -1);
+    case 3:
+      return form & 1 ? "k" + id : `€k${id}`.slice(1);
+    case 4:
+      return "€" + id;
+    case 5:
+      return BigInt(id) << 64n;
+    case 6:
+      return objects[id];
+    default:
+      return id === 7 ? undefined : id === 15 ? null : -id;
+  }
+}
+
+function randomFrom(x) {
+  return () => ((x = Math.imul(x, 1103515245) + 12345), x >>> 8);
+}
+
+// Each thread has keys of its own, and a Map of its own that has to agree.
+function followModels(map, meanwhile) {
+  const models = onThreads(4, index => {
+    const model = new Map();
+    const random = randomFrom(index + 1);
+    for (let i = 0; i < 40000 * scale; i++) {
+      const id = index * 2048 + ((random() >> 4) & 2047);
+      const key = keyOf(id, i);
+      const choice = random() >> 21;
+      if (choice < 3) {
+        map.set(key, { id, i });
+        model.set(id, i);
+      } else if (choice < 5) same(map.delete(key), model.delete(id));
+      else if (choice < 6) same(map.has(key), model.has(id));
+      else same(map.get(key)?.i, model.get(id));
+      if (i % 2000 === index) meanwhile();
+    }
+    return model;
+  });
+  same(
+    map.size,
+    models.reduce((sum, model) => sum + model.size, 0),
+  );
+  for (const [key, { id }] of map) same(key, keyOf(id, 1));
+  models.forEach((model, index) => {
+    const own = [...map.values()].filter(({ id }) => id >> 11 === index);
+    same(own.map(({ id, i }) => [id, i]).join(), [...model].join());
+  });
+}
+
+const cases = {
+  contentionStripes() {
+    const map = new Map();
+    const before = numberOfStripedTables();
+    while (numberOfStripedTables() === before) {
+      onThreads(3, index => {
+        for (let i = 0; i < 20000; i++) map.set(i, index);
+      });
+    }
+    same([...map].length, 20000);
+  },
+
+  // No other thread has these, so their code takes no lock.
+  codeForOneThreadSeesTheEntries() {
+    const map = new Map();
+    const set = new Set();
+    const before = numberOfStripedTables();
+    for (let round = 0; round < 6; round++) {
+      for (let i = 0; i < 100; i++) {
+        map.set(i, (map.get(i) ?? 0) + 1).set("k" + i, round);
+        set.add(i);
+        map.delete(-1n);
+        set.delete(-1n);
+      }
+      same(numberOfStripedTables() > before, true);
+      let sum = 0;
+      for (let i = 0; i < 100; i++) if (set.has(i)) sum += map.get(i) + map.get("k" + i) + map.size + set.size;
+      same(sum, 100 * (2 * round + 301));
+      for (const [, value] of map) sum -= value;
+      same(sum, 30000);
+      if (round & 1) set.clear();
+      same([...set].length, round & 1 ? 0 : 100);
+    }
+  },
+
+  keysOfEveryKind() {
+    followModels(striped(new Map()), () => {});
+    followModels(stripedWithTexts(), () => {});
+  },
+
+  // Every length at every place in a page, in both widths. Many differ only in a last character that is zero.
+  shortStrings() {
+    const random = randomFrom(1);
+    const narrow = String.fromCharCode(...Array.from({ length: 4200 }, () => [0, 0, 0xac, 97][random() >> 22]));
+    const texts = [narrow, narrow + "\u20ac", narrow.replaceAll("\xac", "\u20ac")];
+    const map = stripedWithTexts();
+    const model = Object.create(null);
+    const forEachKey = visit => {
+      for (const text of texts) {
+        for (let start = 0; start < 4150; start++) {
+          for (let length = 0; length < 18; length++) visit(() => text.slice(start, start + length), start);
+        }
+      }
+    };
+    onThreads(1, () => forEachKey((key, start) => same(map.getOrInsert(key(), start), (model[key()] ??= start))));
+    forEachKey(key => same(map.get(key()), model[key()]));
+    same([...map.keys()].join(), Object.keys(model).join());
+    forEachKey(key => same(map.get(key()), model[key()]));
+  },
+
+  settledAgainAndAgain() {
+    const map = striped(new Map());
+    followModels(map, () => map.keys().next());
+  },
+
+  overwritesSurviveSplitsAndSettling() {
+    for (let round = 0; round < 12 * scale; round++) {
+      const map = striped(new Map());
+      const growing = { threads: 2 };
+      onThreads(4, index => {
+        if (index < 2) {
+          for (let i = 0; i < 20000; i++) {
+            map.set(i * 2 + index, i);
+            if (round & 1 && i % 2000 === 0) map.keys().next();
+          }
+          return Atomics.sub(growing, "threads", 1);
+        }
+        for (let turn = 0; Atomics.load(growing, "threads"); turn++) {
+          for (let key = -index; key > -64; key -= 2) {
+            same(map.get(key), turn ? turn - 1 : undefined);
+            map.set(key, turn);
+          }
+        }
+      });
+      for (let key = 0; key < 40000; key++) same(map.get(key), key >> 1);
+    }
+  },
+
+  slotsAreReused() {
+    const map = stripedWithTexts();
+    const keys = Array.from({ length: 64 }, (_, id) => (id & 1 ? id : "k" + id));
+    onThreads(4, index => {
+      const random = randomFrom(index + 1);
+      for (let i = 0; i < 400000 * scale; i++) {
+        const id = random() >> 18;
+        const key = keys[id];
+        if (index < 2) map.set(key, id + 64 * (i & 255)).delete(key);
+        else if (index === 2 && map.has(key)) map.set(key, id);
+        else same((map.get(key) ?? id) & 63, id);
+      }
+    });
+  },
+
+  slotIsReusedDuringComparison() {
+    const map = striped(new Map());
+    const [stored, asked] = [1, 2].map(() => Buffer.alloc(1 << 15, "k").toString());
+    const state = { isDone: false };
+    onThreads(2, reads => {
+      for (let i = 0; !reads && i < 10000 * scale; i++) {
+        map.set(stored, "long").delete(stored);
+        for (let key = 0; key < 64; key++) map.set(key, "short");
+        for (let key = 0; key < 64; key++) map.delete(key);
+      }
+      while (reads && !state.isDone) same(map.get(asked) ?? "long", "long");
+      state.isDone = true;
+    });
+  },
+
+  oneThreadWinsEachKey() {
+    const map = striped(new Map());
+    const count = 20000 * scale;
+    const total = body =>
+      onThreads(4, index => {
+        let wins = 0;
+        for (let key = 0; key < count; key++) if (body(key, index)) wins++;
+        return wins;
+      }).reduce((a, b) => a + b);
+    same(
+      total((key, index) => map.getOrInsert(key, index) === index),
+      count,
+    );
+    same(map.size, count);
+    same(
+      total(key => map.delete(key)),
+      count,
+    );
+    same(map.size, 0);
+  },
+
+  // A key is added only by a thread that has seen the one before it.
+  orderFollowsWhatThreadsHaveSeen() {
+    const set = striped(new Set([0]));
+    const count = 50000 * scale;
+    onThreads(4, () => {
+      for (let key = 1; key < count; key++) if (!set.has(key)) set.add(key);
+    });
+    let expected = 0;
+    for (const key of set) same(key, expected++);
+    same(expected, count);
+  },
+
+  sizeIsOfOneMoment() {
+    for (let round = 0; round < 3 * scale; round++) {
+      const set = striped(new Set(Array.from({ length: 5000 }, (_, i) => i)));
+      const state = { isDone: false, key: 0 };
+      onThreads(2, counts => {
+        for (; !counts && !state.isDone; state.key++) set.add(state.key + 5000).delete(state.key);
+        for (let i = 0; counts && i < 80; i++) {
+          for (const { key } = state; i % 20 === 0 && key === state.key;);
+          same(set.size >> 1, 2500);
+        }
+        state.isDone = true;
+      });
+    }
+  },
+
+  iterationsGoOn() {
+    const change = map => {
+      for (const key of [0, 2, 5, 6]) map.delete(key);
+      map.set(7, "new").set(10, 10).set(2, "back");
+    };
+    const loops = [
+      (map, visit) => map.forEach((value, key) => visit(key, value)),
+      (map, visit) => {
+        for (const [key, value] of map) visit(key, value);
+      },
+      (map, visit) => map.entries().forEach(entry => visit(...entry)),
+    ];
+    for (const loop of loops) {
+      const map = new Map(Array.from({ length: 10 }, (_, i) => [i, i]));
+      const seen = [];
+      map.delete(1);
+      loop(map, (key, value) => {
+        seen.push(value);
+        if (key === 3) change(striped(map));
+        if (key === 8) striped(map).delete(4);
+      });
+      same(seen.join(), "0,2,3,4,new,8,9,10,back");
+    }
+  },
+
+  everyOtherUseSeesTheEntries() {
+    const setLike = set => ({ size: 9, has: key => (key === 1 && striped(set), key !== 2), keys() {} });
+    const uses = [
+      [set => [...set], "1,2,3"],
+      [set => Array.from(set), "1,2,3"],
+      [set => Math.max(...set), "3"],
+      [([a, , c]) => [a, c], "1,3"],
+      [set => [...new Set(set)], "1,2,3"],
+      [set => [...structuredClone(set)], "1,2,3"],
+      [set => [...new Set([4]).union(set)], "4,1,2,3"],
+      [set => [...set.intersection(setLike(set))], "1,3"],
+      [set => set.isSupersetOf(new Set([3])), "true"],
+      [set => Bun.deepEquals(set, new Set([1, 2, 3])), "true"],
+      [set => Bun.inspect(set).replace(/\s/g, ""), "Set(3){1,2,3,}"],
+      [set => (set.clear(), [set.size, set.has(1)]), "0,false"],
+    ];
+    for (const [use, expected] of uses) same(String(use(striped(new Set([1, 2])).add(3))), expected);
+    const map = new Map([["a", 1]]);
+    same(
+      map.getOrInsertComputed("b", () => (striped(map).set("b", 0).set("c", 3), 2)),
+      2,
+    );
+    same(JSON.stringify(Object.fromEntries(map)), '{"a":1,"b":2,"c":3}');
+    same([...new Map(striped(map))].join(), "a,1,b,2,c,3");
+  },
+
+  stripedInsideOfCallback() {
+    const map = new Map([[1, 1]]);
+    const set = new Set([1, 2, 3]);
+    onThreads(1, () => {
+      same(
+        map.getOrInsertComputed(2, () => striped(map).set(3, 3).size),
+        2,
+      );
+      same([...map].join(" "), "1,1 3,3 2,2");
+      for (const size of [1, 9]) {
+        const other = {
+          get size() {
+            return (striped(set), size);
+          },
+          has: key => (striped(set), key === 2 || key === 4),
+          *keys() {
+            for (const key of [2, 4]) yield (striped(set), key);
+          },
+        };
+        const results = [
+          set.union(other),
+          set.intersection(other),
+          set.difference(other),
+          set.symmetricDifference(other),
+        ];
+        same(results.map(result => [...result]).join(" "), "1,2,3,4 2 1,3 1,3,4");
+        same([set.isSubsetOf(other), set.isSupersetOf(other), set.isDisjointFrom(other)].join(), "false,false,false");
+      }
+    });
+  },
+
+  oldSegmentsKeepNewKeys() {
+    const set = striped(new Set());
+    onThreads(1, () => set.size);
+    Bun.gc(true);
+    const references = Array.from({ length: 30 }, () => {
+      const key = {};
+      set.add(key);
+      return new WeakRef(key);
+    });
+    releaseWeakRefs();
+    edenGC();
+    for (const reference of references) same(set.has(reference.deref()), true);
+  },
+
+  oldSegmentsKeepNewEntries() {
+    const map = striped(new Map());
+    // New values, other values, new keys, and then so many keys that segments are split.
+    const rounds = [
+      [100, i => i, i => [i]],
+      [100, i => i, i => [-i]],
+      [100, i => BigInt(i) << 64n, i => i],
+      [3000, i => -i, i => i],
+    ];
+    for (const [count, keyAt, valueAt] of rounds) {
+      Bun.gc(true);
+      onThreads(1, () => {
+        for (let i = 0; i < count; i++) map.set(keyAt(i), valueAt(i));
+        edenGC();
+        const other = striped(new Map());
+        for (let i = 0; i < 20000; i++) other.set(BigInt(-i) << 64n, [0.5]);
+      });
+      for (let i = 0; i < count; i++) same(String(map.get(keyAt(i))), String(valueAt(i)));
+    }
+  },
+
+  deletedEntriesAreCollected() {
+    const map = new Map(Array.from({ length: 2000 }, (_, i) => [i, new WeakSet()]));
+    striped(map);
+    for (let i = 0; i < 2000; i++) i & 1 ? map.delete(i) : map.set(i, 0);
+    Bun.gc(true);
+    same((heapStats().objectTypeCounts.WeakSet ?? 0) < 100, true);
+  },
+
+  // Multiples of a Fibonacci number are neighbors after the multiplication.
+  keysThatDoNotSpread() {
+    const map = striped(new Map());
+    onThreads(3, index => {
+      for (let i = index; i < 1500; i += 3) map.set(i * 1346269, i);
+    });
+    for (let i = 0; i < 1500; i++) same(map.get(i * 1346269), i);
+    same([...map].length, 1500);
+  },
+};
+
+for (const name of process.argv[2] && process.argv[2] !== "all" ? [process.argv[2]] : Object.keys(cases)) {
+  cases[name]();
+  console.log(name);
+}

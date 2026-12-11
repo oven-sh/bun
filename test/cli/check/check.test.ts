@@ -21695,6 +21695,43 @@ export const n: never = [own, shared];
       expect([esnext.exitCode, es2019.exitCode]).toEqual([1, 1]);
     });
 
+    // `requiresScopeChange` looks into what a class extends or implements and into the operand of `f<T>`, but not
+    // into type arguments.
+    test("a `??` or `?.` in what a class extends or implements, or below `f<T>`, initializes the parameters in the body", async () => {
+      using dir = project({
+        "a.ts": `declare class Base {}
+declare namespace N { interface I {} }
+declare function id<T>(value: T): T;
+declare const base: typeof Base | undefined;
+declare const make: typeof id | undefined;
+declare const v: string;
+export function implemented(a = class C implements N?.I {}, b = v) { var v = 1; return [a, b]; }
+export function extended(a = class extends (base ?? Base) {}, b = v) { var v = 1; return [a, b]; }
+export function second(a = class extends Base, (base ?? Base) {}, b = v) { var v = 1; return [a, b]; }
+export function instantiated(a = (make ?? id)<string>, b = v) { var v = 1; return [a, b]; }
+export function typeArguments(a = id<typeof base extends undefined ? 1 : 2>, b = v) { var v = 1; return [a, b]; }
+`,
+      });
+      const [esnext, es2019] = await Promise.all([check(dir), check(dir, ["--target", "es2019"])]);
+      expect(esnext.stdout).toMatchInlineSnapshot(`
+        "a.ts(7,52): error TS2500: A class can only implement an identifier/qualified-name with optional type arguments.
+        a.ts(9,48): error TS1174: Classes can only extend a single class."
+      `);
+      expect(es2019.stdout).toMatchInlineSnapshot(`
+        "a.ts(7,52): error TS2500: A class can only implement an identifier/qualified-name with optional type arguments.
+        a.ts(7,65): error TS2373: Parameter 'b' cannot reference identifier 'v' declared after it.
+        a.ts(7,65): error TS2454: Variable 'v' is used before being assigned.
+        a.ts(8,67): error TS2373: Parameter 'b' cannot reference identifier 'v' declared after it.
+        a.ts(8,67): error TS2454: Variable 'v' is used before being assigned.
+        a.ts(9,48): error TS1174: Classes can only extend a single class.
+        a.ts(9,71): error TS2373: Parameter 'b' cannot reference identifier 'v' declared after it.
+        a.ts(9,71): error TS2454: Variable 'v' is used before being assigned.
+        a.ts(10,60): error TS2373: Parameter 'b' cannot reference identifier 'v' declared after it.
+        a.ts(10,60): error TS2454: Variable 'v' is used before being assigned."
+      `);
+      expect([esnext.exitCode, es2019.exitCode]).toEqual([1, 1]);
+    });
+
     test("a type reference that's never resolved, or that finds no type, is no reference", async () => {
       using dir = project({
         "tsconfig.json": `{"compilerOptions": {"strict": true, "noEmit": true, "target": "esnext", "module": "esnext", "moduleResolution": "bundler", "lib": ["esnext"], "types": [], "skipLibCheck": true, "noUnusedLocals": true}}`,

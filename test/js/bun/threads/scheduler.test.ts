@@ -85,6 +85,25 @@ function testCases(command: () => string[], takesAnyOption = true) {
   );
   test.concurrent.each(["the main thread stays where it is"])("%s", passesWith(eightCarriers));
 
+  describe.if(takesAnyOption)("injected failures", () => {
+    test.concurrent.each([
+      ["a getter takes a Lock", "1300"],
+      ["waits below native code for Threads whose frames have been copied", "2600"],
+      ["a getter takes a Lock until there is no room for another stack", "110"],
+    ])("with a limit on stacks: %s", (name, limit) =>
+      passesWith({ ...oneCarrier, BUN_JSC_jsThreadStacksUnderLimit: limit })(name),
+    );
+    // A child would need a stack of its own if its parent were preempted in front of join().
+    test.concurrent.each([
+      "a new Thread fails, and the others go on",
+      "the next turn of a Thread waits for one",
+      "a child runs its event loop on its joiner's",
+    ])(
+      "no memory for a stack: %s",
+      passesWith({ ...oneCarrier, BUN_JSC_jsThreadTimeSlice: "60000000", BUN_JSC_jsThreadStacksBeforeFailure: "6" }),
+    );
+  });
+
   describe.if(takesAnyOption)("lending", () => {
     test.concurrent.each(cases)("eight carriers: %s", passesWith({ ...eightCarriers, ...lending }));
     test.concurrent.each(cases)("one carrier: %s", passesWith({ ...oneCarrier, ...lending }));

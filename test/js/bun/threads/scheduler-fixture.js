@@ -145,6 +145,30 @@ function takeLockInGetters() {
   return joinAll(threads).length;
 }
 
+function latch() {
+  const gate = { isOpen: false };
+  return {
+    open: () => (Atomics.store(gate, "isOpen", true), Atomics.notify(gate, "isOpen")),
+    wait: () => Atomics.wait(gate, "isOpen", false),
+    waitAsync: () => Atomics.waitAsync(gate, "isOpen", false).value,
+  };
+}
+
+// Starts Threads that block below native code, until one is refused. Returns a function that ends them.
+async function useUpStacks(goOn = () => {}) {
+  const [gate, threads] = [latch(), []];
+  await assert.rejects(async () => {
+    while (threads.length < 1000) {
+      const started = latch();
+      const block = () => (started.open(), gate.wait(), goOn());
+      const joined = new Thread(() => JSON.parse("0", block)).asyncJoin();
+      await Promise.race([started.waitAsync(), joined]).finally(started.open);
+      threads.push(joined);
+    }
+  }, new RangeError("Thread could not be started"));
+  return () => (gate.open(), Promise.all(threads));
+}
+
 const cat = path =>
   isWindows
     ? [process.env.BUN_UNDER_TEST, "-e", "process.stdout.write(require('fs').readFileSync(process.argv[1]))", path]
@@ -468,6 +492,33 @@ const cases = {
   "a getter takes a Lock until there is no room for another stack"() {
     const count = takeLockInGetters();
     assert.ok(count > 10 && count < 600);
+  },
+  async "a new Thread fails, and the others go on"() {
+    const takeTurns = () => (Bun.sleepSync(1), Bun.sleepSync(1), "done");
+    const finishFirst = await useUpStacks(takeTurns);
+    // An idle carrier gives pages back. On Windows there are then more Threads than can have them.
+    Bun.sleepSync(150);
+    const finishSecond = await useUpStacks(takeTurns);
+    const results = (await Promise.all([finishFirst(), finishSecond()])).flat();
+    assert.ok(results.length >= 5 && results.every(result => result === "done"));
+    assert.strictEqual(new Thread(takeTurns).join(), "done");
+  },
+  async "the next turn of a Thread waits for one"() {
+    const [started, mail] = [latch(), latch()];
+    const waiter = new Thread(async () => (started.open(), await mail.waitAsync())).asyncJoin();
+    started.wait();
+    const finish = await useUpStacks(() => Bun.sleepSync(30));
+    mail.open();
+    await finish();
+    assert.strictEqual(await waiter, "ok");
+  },
+  async "a child runs its event loop on its joiner's"() {
+    const finish = await useUpStacks(() => {
+      let didSleep = false;
+      new Thread(() => Bun.sleep(1).then(() => (Bun.gc(true), (didSleep = true)))).join();
+      assert.ok(didSleep);
+    });
+    await finish();
   },
   "mapped kilobytes"() {
     new Thread(() => Bun.gc(true)).join();

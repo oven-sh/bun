@@ -1124,7 +1124,7 @@ impl<'i, Enc: Encoding> ScalarResolverCtx<'i, Enc> {
             NodeTag::Str => {
                 // always becomes string
             }
-            NodeTag::Verbatim(_) | NodeTag::Unknown(_) => {
+            NodeTag::Merge | NodeTag::Verbatim(_) | NodeTag::Unknown(_) => {
                 // also always becomes a string
             }
         }
@@ -1573,6 +1573,8 @@ pub enum NodeTag {
     Null,
     /// '!!str'
     Str,
+    /// '!!merge'
+    Merge,
     /// '!<...>'
     Verbatim(StringRange),
     /// '!!unknown'
@@ -1587,11 +1589,22 @@ impl NodeTag {
             | NodeTag::Int
             | NodeTag::Float
             | NodeTag::Null
+            | NodeTag::Merge
             | NodeTag::Verbatim(_)
             | NodeTag::Unknown(_) => Expr::init(E::Null {}, loc),
 
             // non-specific tags become seq, map, or str
             NodeTag::NonSpecific | NodeTag::Str => Expr::init(E::String::default(), loc),
+        }
+    }
+
+    /// Whether a `<<` scalar with this tag resolves to `!!merge` (yaml.org/type/merge.html).
+    /// A quoted `"<<"` or `!!str <<` does not.
+    pub(crate) fn resolves_merge_key(self, style: ScalarStyle) -> bool {
+        match self {
+            NodeTag::None => matches!(style, ScalarStyle::Plain { .. }),
+            NodeTag::Merge => true,
+            _ => false,
         }
     }
 }
@@ -2175,6 +2188,10 @@ pub struct Parser<'i, Enc: Encoding> {
 
     /// The tokens so far, for [`YAML::parse_as_written`].
     pub(crate) written: Option<Vec<SourceToken>>,
+
+    /// `NodeTag::resolves_merge_key` of the scalar that `parse_node` produced last. Whoever parses a key reads it right
+    /// after that and passes it to `append_entry` with the key.
+    pub(crate) scalar_may_be_merge_key: bool,
 }
 
 impl<'i, Enc: Encoding> Parser<'i, Enc> {
@@ -2220,6 +2237,7 @@ impl<'i, Enc: Encoding> Parser<'i, Enc> {
             merge_props_budget: MappingProps::MAX_MERGED_PROPERTIES,
             alias_expansion_budget: Self::MAX_ALIAS_EXPANSION,
             written: None,
+            scalar_may_be_merge_key: false,
         }
     }
 
@@ -2579,6 +2597,7 @@ impl<'i, Enc: Encoding> Parser<'i, Enc> {
                     // [150] ns-flow-pair ::= '?' s-separate ns-flow-map-explicit-entry
                     let pair_start = this.token.start;
                     let key = this.parse_flow_explicit_key()?;
+                    let key_may_merge = this.scalar_may_be_merge_key;
                     let value = if matches!(this.token.data, TokenData::MappingValue) {
                         this.scan(ScanOptions::default())?;
                         if matches!(
@@ -2601,7 +2620,7 @@ impl<'i, Enc: Encoding> Parser<'i, Enc> {
                         Expr::init(E::Null {}, this.token.start.loc())
                     };
                     let mut props = MappingProps::init();
-                    this.append_entry(&mut props, key, value)?;
+                    this.append_entry(&mut props, key, key_may_merge, value)?;
                     Expr::init(
                         E::Object {
                             properties: props.move_list(),
@@ -2668,6 +2687,7 @@ impl<'i, Enc: Encoding> Parser<'i, Enc> {
                     this.in_context(Context::FlowKey)
                         .parse_node(ParseNodeOptions::default())?
                 };
+                let key_may_merge = this.scalar_may_be_merge_key;
 
                 match this.token.data {
                     TokenData::CollectEntry => {
@@ -2718,7 +2738,7 @@ impl<'i, Enc: Encoding> Parser<'i, Enc> {
                         current_mapping_indent: Some(this.token.indent),
                         ..Default::default()
                     })?;
-                    this.append_entry(&mut props, key, value)?;
+                    this.append_entry(&mut props, key, key_may_merge, value)?;
                 }
 
                 // [140] ns-s-flow-map-entries: after an entry, only `,` or `}`.
@@ -2834,6 +2854,7 @@ impl<'i, Enc: Encoding> Parser<'i, Enc> {
         &mut self,
         anchor: Option<PendingAnchor>,
         first_key: Expr,
+        first_key_may_merge: bool,
         mapping_start: Pos,
         mapping_indent: Indent,
         mapping_line: Line,
@@ -2842,6 +2863,7 @@ impl<'i, Enc: Encoding> Parser<'i, Enc> {
         self.parse_collection::<E::Object>(anchor, mapping_start.loc(), |p| {
             p.parse_block_mapping_entries(
                 first_key,
+                first_key_may_merge,
                 mapping_indent,
                 mapping_line,
                 flow_pair_allowed,
@@ -2853,6 +2875,7 @@ impl<'i, Enc: Encoding> Parser<'i, Enc> {
     fn parse_block_mapping_entries(
         &mut self,
         first_key: Expr,
+        first_key_may_merge: bool,
         mapping_indent: Indent,
         mapping_line: Line,
         flow_pair_allowed: bool,
@@ -2930,7 +2953,7 @@ impl<'i, Enc: Encoding> Parser<'i, Enc> {
                 _ => Expr::init(E::Null {}, mapping_value_start.loc()),
             };
 
-            this.append_entry(&mut props, first_key, value)?;
+            this.append_entry(&mut props, first_key, first_key_may_merge, value)?;
         }
 
         if this.context == Context::FlowIn {
@@ -2963,6 +2986,7 @@ impl<'i, Enc: Encoding> Parser<'i, Enc> {
                 current_mapping_indent: Some(mapping_indent),
                 ..Default::default()
             })?;
+            let key_may_merge = this.scalar_may_be_merge_key;
 
             match this.token.data {
                 TokenData::Eof => {
@@ -3055,7 +3079,7 @@ impl<'i, Enc: Encoding> Parser<'i, Enc> {
                 }
             };
 
-            this.append_entry(&mut props, key, value)?;
+            this.append_entry(&mut props, key, key_may_merge, value)?;
         }
 
         Ok(E::Object {
@@ -3149,12 +3173,14 @@ impl<'i, Enc: Encoding> Parser<'i, Enc> {
         &mut self,
         props: &mut MappingProps,
         key: Expr,
+        key_may_merge: bool,
         value: Expr,
     ) -> Result<(), ParseError> {
-        let is_merge_key = match &key.data {
-            ast::ExprData::EString(key_str) => key_str.eql_comptime(b"<<"),
-            _ => false,
-        };
+        let is_merge_key = key_may_merge
+            && match &key.data {
+                ast::ExprData::EString(key_str) => key_str.eql_comptime(b"<<"),
+                _ => false,
+            };
 
         if is_merge_key {
             self.reject_open_merge_source(&value)?;
@@ -3844,6 +3870,9 @@ impl<'i, Enc: Encoding> Parser<'i, Enc> {
         }
         self.least_stack_left = self.least_stack_left.min(stack_left);
 
+        // Set by the Scalar arm; an alias to a `<<` scalar is not a merge key.
+        self.scalar_may_be_merge_key = false;
+
         // c-ns-properties
         let mut node_props: NodeProperties<Enc> = NodeProperties::default();
 
@@ -3957,6 +3986,7 @@ impl<'i, Enc: Encoding> Parser<'i, Enc> {
                         let map = self.parse_block_mapping(
                             node_props.take_block_mapping_anchor(alias_line)?,
                             copy,
+                            false,
                             alias_start,
                             alias_indent,
                             alias_line,
@@ -4013,6 +4043,7 @@ impl<'i, Enc: Encoding> Parser<'i, Enc> {
                         let map = self.parse_block_mapping(
                             node_props.take_block_mapping_anchor(sequence_line)?,
                             seq,
+                            false,
                             sequence_start,
                             sequence_indent,
                             sequence_line,
@@ -4092,6 +4123,7 @@ impl<'i, Enc: Encoding> Parser<'i, Enc> {
                         let parent_map = self.parse_block_mapping(
                             node_props.take_block_mapping_anchor(mapping_line)?,
                             map,
+                            false,
                             mapping_start,
                             mapping_indent,
                             mapping_line,
@@ -4143,8 +4175,10 @@ impl<'i, Enc: Encoding> Parser<'i, Enc> {
                                 mapping_indent,
                                 mapping_line,
                             )?;
+                            let key_may_merge = p.scalar_may_be_merge_key;
                             p.parse_block_mapping_entries(
                                 key,
+                                key_may_merge,
                                 mapping_indent,
                                 mapping_line,
                                 flow_pair_allowed,
@@ -4186,6 +4220,7 @@ impl<'i, Enc: Encoding> Parser<'i, Enc> {
                     let mapping = self.parse_block_mapping(
                         anchors.mapping_anchor,
                         first_key,
+                        false,
                         self.token.start,
                         self.token.indent,
                         colon_line,
@@ -4212,10 +4247,12 @@ impl<'i, Enc: Encoding> Parser<'i, Enc> {
                         _ => unreachable!("token.data was Scalar at match guard"),
                     };
 
+                    self.scalar_may_be_merge_key =
+                        node_props.tag().resolves_merge_key(scalar.style);
+
                     let can_be_json_key =
                         scalar.style == ScalarStyle::Quoted && opts.flow_pair_allowed;
                     self.maybe_in_json_key(can_be_json_key).scan(ScanOptions {
-                        tag: node_props.tag(),
                         outside_context: true,
                         ..Default::default()
                     })?;
@@ -4281,6 +4318,19 @@ impl<'i, Enc: Encoding> Parser<'i, Enc> {
 
                         let implicit_key = scalar.data.to_expr(scalar_start, self.input, self.bump);
 
+                        // [200] in block context a tag on an earlier line (`foo: !custom` above `<<: *base`) is the
+                        // block mapping's, not the key's. A flow pair [150] takes no properties: the tag is the key's.
+                        let key_tag =
+                            if matches!(self.context, Context::BlockOut | Context::BlockIn)
+                                && node_props
+                                    .tag_line()
+                                    .is_some_and(|line| line != scalar_line)
+                            {
+                                NodeTag::None
+                            } else {
+                                node_props.tag()
+                            };
+
                         let anchors = node_props.take_implicit_key_anchors(scalar_line)?;
                         if let Some(key_anchor) = anchors.key_anchor {
                             self.bind_anchor(key_anchor, implicit_key)?;
@@ -4289,6 +4339,7 @@ impl<'i, Enc: Encoding> Parser<'i, Enc> {
                         let mapping = self.parse_block_mapping(
                             anchors.mapping_anchor,
                             implicit_key,
+                            key_tag.resolves_merge_key(scalar.style),
                             scalar_start,
                             scalar_indent,
                             scalar_line,
@@ -4854,6 +4905,10 @@ impl<'i, Enc: Encoding> Parser<'i, Enc> {
                         self.note_written(SourceTokenKind::Comment, start);
                     }
                     __c = Enc::wide(self.next());
+                    // [162] only a comment may follow the white space: `| text` is not a block scalar.
+                    if !matches!(__c, 0 | 0x0A | 0x0D) {
+                        return Err(ParseError::UnexpectedCharacter);
+                    }
                     continue;
                 }
                 0x0D /* '\r' */ => {
@@ -5518,6 +5573,21 @@ impl<'i, Enc: Encoding> Parser<'i, Enc> {
         Ok(value)
     }
 
+    /// Cursor on the last hex digit of a `\uD8xx` escape. Does not advance.
+    fn peek_trail_surrogate_escape(&self) -> Option<u16> {
+        if Enc::wide(self.peek(1)) != 0x5C /* '\\' */ || Enc::wide(self.peek(2)) != 0x75
+        /* 'u' */
+        {
+            return None;
+        }
+        let mut value: u16 = 0;
+        for i in 0..Escape::LowerU as usize {
+            let digit = bun_core::fmt::hex_digit_value_u32(Enc::wide(self.peek(3 + i)))?;
+            value = value * 16 + u16::from(digit);
+        }
+        bun_core::strings::u16_is_trail(value).then_some(value)
+    }
+
     fn decode_hex_code_point(
         &mut self,
         escape: Escape,
@@ -5532,31 +5602,26 @@ impl<'i, Enc: Encoding> Parser<'i, Enc> {
             return Ok(());
         }
 
-        // JSON encodes supplementary code points as a `\uD8xx\uDCxx` surrogate
-        // pair; YAML 1.2 is a JSON superset. Lone surrogates remain an error.
         if (0xD800..=0xDFFF).contains(&cp) {
-            if !matches!(escape, Escape::LowerU)
-                || !bun_core::strings::u16_is_lead(cp as u16)
-                || Enc::wide(self.peek(1)) != 0x5C /* '\\' */
-                || Enc::wide(self.peek(2)) != 0x75
-            /* 'u' */
-            {
+            // `\U` names a Unicode character; a surrogate code point is not one.
+            if !matches!(escape, Escape::LowerU) {
                 return Err(ParseError::UnexpectedCharacter);
             }
-            self.inc(2);
-            let low = self.read_hex_digits(Escape::LowerU as u8)?;
-            if !bun_core::strings::u16_is_trail(low as u16) {
-                return Err(ParseError::UnexpectedCharacter);
+            // Like `JSON.parse`: combine a lead+trail pair, keep a lone surrogate.
+            if bun_core::strings::u16_is_lead(cp as u16) {
+                if let Some(trail) = self.peek_trail_surrogate_escape() {
+                    self.inc(2 + Escape::LowerU as usize);
+                    cp = bun_core::strings::u16_get_supplementary(cp as u16, trail);
+                }
             }
-            cp = bun_core::strings::u16_get_supplementary(cp as u16, low as u16);
         }
 
         match Enc::KIND {
             EncodingKind::Utf8 => {
-                let ch = char::from_u32(cp).ok_or(ParseError::UnexpectedCharacter)?;
+                // WTF-8; `wtf8_to_utf16_alloc` restores a lone surrogate for JS.
                 let mut buf = [0u8; 4];
-                let s = ch.encode_utf8(&mut buf);
-                for b in s.bytes() {
+                let len = bun_core::strings::encode_wtf8_rune(&mut buf, cp);
+                for &b in &buf[..len] {
                     text.push(Enc::ch(b));
                 }
             }
@@ -5628,7 +5693,11 @@ impl<'i, Enc: Encoding> Parser<'i, Enc> {
                     start,
                     indent: self.line_indent,
                     line: self.line,
-                    tag: NodeTag::Verbatim(prefix),
+                    tag: if eq_ascii::<Enc>(prefix.slice(self.input), b"tag:yaml.org,2002:merge") {
+                        NodeTag::Merge
+                    } else {
+                        NodeTag::Verbatim(prefix)
+                    },
                 }));
             }
             0x21 /* '!' */ => {
@@ -5717,6 +5786,9 @@ impl<'i, Enc: Encoding> Parser<'i, Enc> {
         }
         if eq_ascii::<Enc>(s, b"null") {
             return NodeTag::Null;
+        }
+        if eq_ascii::<Enc>(s, b"merge") {
+            return NodeTag::Merge;
         }
         if eq_ascii::<Enc>(s, b"str") {
             return NodeTag::Str;
@@ -5860,9 +5932,11 @@ impl<'i, Enc: Encoding> Parser<'i, Enc> {
                             self.inc(1);
                             break 'next Token::collect_entry(self.token_init(start));
                         }
-                        Context::BlockIn | Context::BlockOut => {}
+                        // [126] a plain scalar cannot start with an indicator.
+                        Context::BlockIn | Context::BlockOut => {
+                            return Err(ParseError::UnexpectedCharacter);
+                        }
                     }
-                    break 'next self.scan_plain_scalar(opts)?;
                 }
                 0x5B /* '[' */ => {
                     let start = self.pos;

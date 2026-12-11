@@ -79,7 +79,6 @@ struct Stringifier<'a> {
 enum Space {
     Minified,
     Number(u32),
-    Str(bun_core::String),
 }
 
 impl Space {
@@ -97,11 +96,11 @@ impl Space {
         }
 
         if space.is_string() {
-            let str = space.to_bun_string(global)?;
-            if str.length() == 0 {
-                return Ok(Space::Minified);
-            }
-            return Ok(Space::Str(str));
+            // Only spaces can indent YAML, so a string counts as its length (like npm `yaml`).
+            return Ok(match space.to_bun_string(global)?.length().min(10) {
+                0 => Space::Minified,
+                width => Space::Number(width as u32),
+            });
         }
 
         Ok(Space::Minified)
@@ -460,7 +459,7 @@ impl<'a> Stringifier<'a> {
                 Space::Minified => {
                     self.builder.append_lchar(b' ');
                 }
-                Space::Number(_) | Space::Str(_) => {
+                Space::Number(_) => {
                     self.newline();
                 }
             }
@@ -495,7 +494,7 @@ impl<'a> Stringifier<'a> {
                     }
                     self.builder.append_lchar(b']');
                 }
-                Space::Number(_) | Space::Str(_) => {
+                Space::Number(_) => {
                     self.builder
                         .ensure_unused_capacity(iter.len as usize * b"- ".len());
                     let mut first = true;
@@ -569,7 +568,7 @@ impl<'a> Stringifier<'a> {
                 }
                 self.builder.append_lchar(b'}');
             }
-            Space::Number(_) | Space::Str(_) => {
+            Space::Number(_) => {
                 self.builder.ensure_unused_capacity(iter.len * b": ".len());
 
                 let mut first = true;
@@ -617,17 +616,6 @@ impl<'a> Stringifier<'a> {
                     self.builder.append_lchar(b' ');
                 }
             }
-            Space::Str(space_str) => {
-                self.builder.append_lchar(b'\n');
-
-                let clamped = space_str.trunc(10);
-
-                self.builder
-                    .ensure_unused_capacity(indent_count * clamped.length() + self.item_offset);
-                for _ in 0..indent_count {
-                    self.builder.append_string(&clamped);
-                }
-            }
         }
 
         if !matches!(self.space, Space::Minified) {
@@ -640,8 +628,10 @@ impl<'a> Stringifier<'a> {
     fn append_double_quoted_string(&mut self, str: &BunString) {
         self.builder.append_lchar(b'"');
 
-        for i in 0..str.length() {
+        let mut i: usize = 0;
+        while i < str.length() {
             let c = str.char_at(i);
+            i += 1;
 
             match c {
                 0x00 => self.builder.append_latin1(b"\\0"),
@@ -679,18 +669,38 @@ impl<'a> Stringifier<'a> {
                 0x22 => self.builder.append_latin1(b"\\\""), // "
                 0x5c => self.builder.append_latin1(b"\\\\"), // \
                 0x7f => self.builder.append_latin1(b"\\x7f"), // delete
-                0x85 => self.builder.append_latin1(b"\\N"),  // next line
-                0xa0 => self.builder.append_latin1(b"\\_"),  // non-breaking space
+                0x80..=0x84 | 0x86..=0x9f => {
+                    let [hi, lo] = bun_core::fmt::hex_byte_lower(c as u8);
+                    self.builder.append_latin1(&[b'\\', b'x', hi, lo]);
+                }
+                0x85 => self.builder.append_latin1(b"\\N"), // next line
+                0xa0 => self.builder.append_latin1(b"\\_"), // non-breaking space
                 0x2028 => self.builder.append_latin1(b"\\L"), // line separator
                 0x2029 => self.builder.append_latin1(b"\\P"), // paragraph separator
+
+                // a pair as is
+                0xd800..=0xdbff
+                    if i < str.length() && bun_core::strings::u16_is_trail(str.char_at(i)) =>
+                {
+                    self.builder.append_uchar(c);
+                    self.builder.append_uchar(str.char_at(i));
+                    i += 1;
+                }
+                // YAML 1.2 §5.1 allows neither an unpaired surrogate nor U+FFFE and U+FFFF
+                0xd800..=0xdfff | 0xfffe..=0xffff => {
+                    self.builder.append_latin1(b"\\u");
+                    for shift in [12u8, 8, 4, 0] {
+                        self.builder
+                            .append_lchar(bun_core::fmt::hex_char_lower((c >> shift) as u8));
+                    }
+                }
 
                 0x20..=0x21
                 | 0x23..=0x5b
                 | 0x5d..=0x7e
-                | 0x80..=0x84
-                | 0x86..=0x9f
                 | 0xa1..=0x2027
-                | 0x202a..=u16::MAX => self.builder.append_uchar(c),
+                | 0x202a..=0xd7ff
+                | 0xe000..=0xfffd => self.builder.append_uchar(c),
             }
         }
 
@@ -917,11 +927,20 @@ fn string_needs_quotes(str: &BunString) -> bool {
 
             0x00..=0x1f
             | 0x22
-            | 0x7f
-            | 0x85
-            | 0xa0
+            | 0x7f..=0xa0
             | 0x2028
-            | 0x2029 => return true,
+            | 0x2029
+            | 0xfffe..=0xffff => return true,
+
+            // an unpaired surrogate has to be escaped; a pair is printable
+            0xd800..=0xdbff => {
+                if i + 1 < str.length() && bun_core::strings::u16_is_trail(str.char_at(i + 1)) {
+                    i += 2;
+                } else {
+                    return true;
+                }
+            }
+            0xdc00..=0xdfff => return true,
 
             _ => {
                 i += 1;

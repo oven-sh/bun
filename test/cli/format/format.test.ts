@@ -2685,8 +2685,7 @@ describe.concurrent("bun fmt", () => {
     });
   });
 
-  // `Bun.YAML.parse` skips the space and reads `|2`, `>2`, `|-` and `|2-`. Prettier 3.9.9 and oxfmt 0.72 reject these
-  // too.
+  // Prettier 3.9.9 and oxfmt 0.72 reject these too.
   test.each([
     ["a: | 2\n    four\n  abcdefgh\n", 6],
     ["a: >  2\n    four\n  abcdefgh\n", 7],

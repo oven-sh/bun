@@ -200,12 +200,13 @@ JSValue NodeVMSourceTextModule::createModuleRecord(JSGlobalObject* globalObject)
 
     const auto& requests = moduleRecord->requestedModules();
 
-    if (requests.isEmpty()) {
-        RELEASE_AND_RETURN(scope, constructEmptyArray(globalObject, nullptr, 0));
-    }
-
     JSArray* requestsArray = constructEmptyArray(globalObject, nullptr, requests.size());
     RETURN_IF_EXCEPTION(scope, {});
+
+    if (requests.isEmpty()) {
+        m_moduleRequestsArray.set(vm, this, requestsArray);
+        return requestsArray;
+    }
 
     const auto& builtinNames = WebCore::clientData(vm)->builtinNames();
     const Identifier& specifierIdentifier = builtinNames.specifierPublicName();

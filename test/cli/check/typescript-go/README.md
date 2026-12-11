@@ -35,9 +35,15 @@ answers can depend on what it was asked before:
 | ------------- | -------------------------------------------------------------------------------------------- | --------------- |
 | `default`     | checks the files in the order of the program                                                 | the same        |
 | `reverse`     | checks one file at a time, the last one first                                                | as `default`    |
-| `isolated`    | checks each file in a program of its own, which has checked no other file                    | as `default`, but nothing is emitted before the check |
+| `isolated`    | checks each file in a program of its own, which has checked no other file                    | see below       |
 | `typesfirst`  | first asks for the type, symbol, contextual type and signature of every expression and name  | as `default`    |
 | `editorfirst` | first asks what an editor asks: signature help at every argument, inlay hints, hover         | as `default`    |
+
+For `isolated`, each file is checked by a program of its own, which visits no other file and emits nothing, and each
+declaration file is written by a program that emits only that file. The diagnostics of the declaration files, the types
+and the symbols are those of one check of all the files, in the order of the program, with nothing emitted before:
+TypeScript asks a program that has checked nothing for them. `--last-file-first` and `--discard-first-visits` don't
+apply to `isolated`, because its baselines are those of one schedule.
 
 A test has one configuration for each combination of the values that its options list, named after them:
 `deleteExpressionMustBeOptional(checkorder=default,strict=true)`. TypeScript's runner neither writes nor reads a

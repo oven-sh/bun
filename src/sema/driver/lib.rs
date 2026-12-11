@@ -4797,7 +4797,7 @@ fn compare_diagnostics(d1: &Diagnostic, d2: &Diagnostic) -> std::cmp::Ordering {
 }
 
 /// `SortAndDeduplicateDiagnostics`
-fn sort_and_deduplicate(diagnostics: &mut Vec<Diagnostic>) {
+pub fn sort_and_deduplicate(diagnostics: &mut Vec<Diagnostic>) {
     sort_and_deduplicate_with(diagnostics, Vec::new());
 }
 
@@ -5692,6 +5692,10 @@ fn check_named_files(
     // index.
     let rank = |f: FileId| program.files.rank_of_file(f);
     to_check.shared_sort_by_key(|&f| rank(f));
+    #[cfg(feature = "baselines")]
+    if let bun_sema::resolve::Visits::Only(name) = &program.files.options.visits {
+        to_check.retain(|&file| program.files.module(file).file_name() == &name[..]);
+    }
     let report = check_loaded_files(LoadedFiles {
         host,
         request,

@@ -1362,6 +1362,7 @@ impl<'s> Program<'s> {
             union_calls: Default::default(),
             constraint_stack: Vec::new(),
             instantiation_expressions_in_error: Vec::new(),
+            instantiated_by_nested_visits: Vec::new(),
             constraints_marked_circular: Vec::new(),
             circular_constraint_origins: Vec::new(),
             type_arguments_in_instantiation: Vec::new(),
@@ -3355,6 +3356,8 @@ pub struct Checker<'p, 's> {
     constraint_stack: Vec<(relate::RecursionId, TypeId)>,
     /// The instantiation expressions whose error is being printed.
     instantiation_expressions_in_error: Vec<call::InstantiationExpressionInError>,
+    /// See `keep_for_visits_in_progress`.
+    instantiated_by_nested_visits: Vec<call::InstantiatedByNestedVisit>,
     /// The types whose `Query::Constraint` is in flight and was marked at a rejected `enter`.
     /// `pushTypeResolution` marks every entry from the start of the cycle to the top of the stack.
     /// The frame's `leave` removes the type and stores the flag.

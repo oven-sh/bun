@@ -2,10 +2,10 @@ import * as b from "bun-builtins-table";
 
 const terminal = ["ExternalState"];
 
-const formatted = b.printedByFormatter("colors", "depth");
+const formatted = [b.printedByFormatter("colors", "depth"), b.membersOnlyInspected];
 
 // console.table makes a row of each value, of a function too, and a column of each of its keys.
-const printing = (withoutCode: b.TableType, values: readonly b.UseSpec[] = [formatted]) =>
+const printing = (withoutCode: b.TableType, values: readonly b.UseSpec[] = formatted) =>
   [
     {
       args: { values: withoutCode.rest },
@@ -32,7 +32,7 @@ const listing = printing(b.primitiveValue);
 // "%j" calls the toJSON that a bigint inherits.
 const formattedWithoutCode = b.union(b.null, b.bool, b.f64, b.string, b.symbol);
 // print_proxy() in src/jsc/ConsoleObject.rs. console.dir reads its options, and console.table lists its rows, off whatever they are handed.
-const logging = printing(formattedWithoutCode, [formatted]);
+const logging = printing(formattedWithoutCode, formatted);
 
 // Compiled code enters a function that takes the realm and the operands: no frame and no list of arguments is made. One text is printed as it is: nothing is formatted. Anything else goes on as
 // the call does.
@@ -89,7 +89,7 @@ export default b.declarations(
     dir: listing,
     dirxml: logging,
     // Where its first operand is no object it prints them all as console.log does.
-    table: printing(formattedWithoutCode, [formatted]),
+    table: printing(formattedWithoutCode, formatted),
     assert: logging,
     group: logging,
     groupCollapsed: logging,

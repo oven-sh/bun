@@ -440,7 +440,7 @@ const inspect = [
     ...operandCodeOnly,
     args: { value: b.any.optional, options: b.any.optional, colors: b.any.optional },
     uses: {
-      value: [b.printedByFormatter()],
+      value: [b.printedByFormatter(), b.membersOnlyInspected],
       options: membersInspected("depth", "colors", "sorted", "compact"),
       colors: b.inspected,
     },
@@ -1714,8 +1714,8 @@ export default b.declarations(
     ...operandCodeOnly,
     args: { tabularData: b.any.optional, properties: b.any.optional, options: b.any.optional },
     uses: {
-      tabularData: [b.printedByFormatter()],
-      properties: [b.printedByFormatter("depth", "colors", "sorted", "compact")],
+      tabularData: [b.printedByFormatter(), b.membersOnlyInspected],
+      properties: [b.printedByFormatter("depth", "colors", "sorted", "compact"), b.membersOnlyInspected],
       options: membersInspected("depth", "colors", "sorted", "compact"),
     },
   }),

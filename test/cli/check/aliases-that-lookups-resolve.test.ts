@@ -1,5 +1,6 @@
 // An import in a function isn't checked, so its circular definition is only reported where something else resolves the alias.
-// A namespace's `export =` isn't checked either, so a cycle of aliases isn't entered there.
+// What a namespace's `export =` exports is checked since TypeScript 7.1, so a name that isn't found there resolves the
+// aliases around it.
 import { expect, test } from "bun:test";
 import { bunEnv, bunExe, tempDir } from "harness";
 import { run } from "../../aot/harness/run";
@@ -16,7 +17,7 @@ const compilerOptions = {
 };
 
 type Case = { name: string; a: string; errors: string[] };
-// The errors are those of TypeScript 7.0.2.
+// The errors are those of TypeScript 7.0.2, and those of 7.1 for a missing name after `export =` in a namespace.
 const cases: Case[] = [
   {
     name: "a class expression in a message",
@@ -199,7 +200,9 @@ function g() {
     errors: [
       "a.ts(3,3): error TS1235: A namespace declaration is only allowed at the top level of a namespace or module.",
       "a.ts(4,5): error TS1063: An export assignment cannot be used in a namespace.",
+      "a.ts(4,14): error TS2304: Cannot find name 'missing'.",
       "a.ts(6,3): error TS1232: An import declaration can only be used at the top level of a namespace or module.",
+      "a.ts(6,16): error TS2694: Namespace 'N' has no exported member 'b'.",
     ],
   },
   {
@@ -217,7 +220,9 @@ class C {
     errors: [
       "a.ts(4,5): error TS1235: A namespace declaration is only allowed at the top level of a namespace or module.",
       "a.ts(5,7): error TS1063: An export assignment cannot be used in a namespace.",
+      "a.ts(5,16): error TS2304: Cannot find name 'missing'.",
       "a.ts(7,5): error TS1232: An import declaration can only be used at the top level of a namespace or module.",
+      "a.ts(7,18): error TS2694: Namespace 'N' has no exported member 'b'.",
     ],
   },
   {
@@ -236,8 +241,10 @@ function g() {
     errors: [
       "a.ts(3,3): error TS1235: A namespace declaration is only allowed at the top level of a namespace or module.",
       "a.ts(4,5): error TS1063: An export assignment cannot be used in a namespace.",
+      "a.ts(4,14): error TS2304: Cannot find name 'missing'.",
       "a.ts(6,3): error TS1235: A namespace declaration is only allowed at the top level of a namespace or module.",
       "a.ts(9,3): error TS1232: An import declaration can only be used at the top level of a namespace or module.",
+      "a.ts(9,16): error TS2694: Namespace 'N' has no exported member 'b'.",
     ],
   },
   {

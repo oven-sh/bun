@@ -116,7 +116,7 @@ describeWithContainer("Postgres TLS (verify-full)", { image: "postgres_tls" }, c
       activeSockets.add(upstream);
       client.on("error", () => {}).pipe(upstream);
       // Each connection gets further: the first ends in its handshake, the others in the rows of a result.
-      let left = 1000 + (isDebug ? 5000 : 50_000) * cuts;
+      let left = 1000 + (isDebug ? 5000 : 25_000) * cuts;
       upstream
         .on("error", () => {})
         .on("data", chunk => {

@@ -129,6 +129,21 @@ function lazyCpus({ cpus, hostCpuCount }: Binding) {
   };
 }
 
+function eagerCpus({ cpus, hostCpuCount }: Binding) {
+  return (): CpuInfo[] => {
+    try {
+      return cpus();
+    } catch {
+      // As with the lazy list, the length is there even where the details cannot be read.
+      return Array.from({ length: hostCpuCount }, () => ({
+        model: "unknown",
+        speed: 0,
+        times: { user: 0, nice: 0, sys: 0, idle: 0, irq: 0 },
+      }));
+    }
+  };
+}
+
 // all logic based on `process.platform` and `process.arch` is inlined at bundle time
 function bound(binding: Binding) {
   return {
@@ -138,7 +153,8 @@ function bound(binding: Binding) {
     arch: function () {
       return process.arch;
     },
-    cpus: lazyCpus(binding),
+    // A read of a lazy entry writes to the list.
+    cpus: USES_THREADS ? eagerCpus(binding) : lazyCpus(binding),
     endianness: function () {
       return process.arch === "arm64" || process.arch === "x64" //
         ? "LE"

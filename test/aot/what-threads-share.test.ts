@@ -922,7 +922,7 @@ describe.concurrent("the library on a thread", () => {
       import { gzipSync, gunzipSync } from "node:zlib";
       import os from "node:os";
       const cpus = os.cpus(), cores = os.availableParallelism() + cpus.length, id = randomUUID();`,
-      `own.push(createHash("md5").update(gunzipSync(gzipSync(id + os.EOL))).digest("hex"));
+      `own.push(createHash("md5").update(gunzipSync(gzipSync(id + os.EOL + os.tmpdir()))).digest("hex"));
       if (cpus.length && !("value" in Object.getOwnPropertyDescriptor(cpus[0], "model"))) return false;
       return own[0].length === 32 && cores > 0 && crypto.randomUUID() !== id;`,
     ],
@@ -944,6 +944,14 @@ describe.concurrent("the library on a thread", () => {
       for await (const chunk of response) own.push(chunk);
       server.close();
       return own.join("") === "/a";`,
+    ],
+    "the name and the length of a callback": [
+      `function work(a, b) {} work.limit = 1;
+      function renamed(a) {} Object.defineProperty(renamed, "name", { value: "other" }); delete renamed.length;`,
+      `const mine = new EventEmitter().on("job", job => own.push(job.name, job.length));
+      mine.emit("job", work);
+      mine.emit("job", renamed);
+      return own.join() === "work,2,other,0";`,
     ],
     "built-ins that have no model": [
       ``,
@@ -1118,9 +1126,11 @@ describe.concurrent("the library on a thread", () => {
       `note(); new EventEmitter().on("note", it => delete it.size).emit("note", table);
       own.push(table.size); // shared`,
     ],
-    "a function that a listener asks for its name": [
+    "a function that a listener asks for its prototype": [
       `function work() {} work.limit = 1;`,
-      `note(); new EventEmitter().on("note", it => it.name).emit("note", work);
+      `note(); new EventEmitter().on("note", it =>
+        it.prototype // shared
+      ).emit("note", work);
       own.push(work.limit); // shared`,
     ],
     "an error that the library throws back": [
@@ -1129,6 +1139,10 @@ describe.concurrent("the library on a thread", () => {
       setImmediate(() =>
         error.count = 1); // shared
       if (own.length) new EventEmitter().emit("error", error);`,
+    ],
+    "a warning of an export that has a row": [
+      `import { hash } from "node:crypto"; process.removeAllListeners("warning"); process.on("warning", note);`,
+      `hash("shake128", "a"); while (!log.length) await Bun.sleep(1);`,
     ],
     "a flag on a prototype": [
       `setImmediate(() => (EventEmitter.prototype.stop = true));`,

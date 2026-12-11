@@ -56,15 +56,19 @@ export function f5(a: number) { return a ? v5 : [1, "a"]; }
     ["g.ts(5,4): error TS2345"],
   ],
   // `getTypePredicateOfSignature` doesn't search the body of a function whose return type is known and isn't `boolean`.
+  // In the first case it isn't known in TypeScript 7.1, which checks the operand of the `return` in `loop` before it
+  // resolves the return type of `loop`. The operand leads to the statement in `find`, the body of `loop` is searched,
+  // and that asks for the return type of `find` again. TypeScript 7.0.2 resolves the return type first and reports
+  // nothing.
   [
-    "the function never returns, which is known before the statement",
+    "the function never returns, which isn't known before the statement",
     {
       "a.ts": `export function loop(n: any) { return loop(find(n)); }
 export function find(n: any) { loop(n); return [n]; }
 export const list: any[] = find(1);
 `,
     },
-    [],
+    ["a.ts(2,17): error TS7023"],
   ],
   [
     "the function in a condition never returns",

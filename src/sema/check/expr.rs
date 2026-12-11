@@ -6519,54 +6519,67 @@ impl<'p, 's> Checker<'p, 's> {
             // `checkPropertyAssignment`, `checkShorthandPropertyAssignment`, `checkObjectLiteralMethod`
             _ => {
                 let expr = self.checked_expression_of_literal_member(file, p);
-                let ty = self.type_of_expr(file, expr);
-                // `checkExpressionForMutableLocation`. `checkJsxAttribute` passes the initializer,
-                // and a `JsxExpression` is neither a valid argument of a const assertion nor an
-                // assertion.
-                let is_expression = expr.is_some() && jsx_expression_around(hir, expr).is_none();
-                let expression_type = if self.is_same_in_every_location(ty) {
-                    // `checkJsxAttribute` asks for the contextual type all the same. The attributes are `currentNode`
-                    // then, so a limit that the type reaches is reported there.
-                    let owner = self.bound(file).prop_owner[p.idx()];
-                    if owner.is_some() && matches!(hir[owner].kind, ExprKind::Jsx(_)) {
-                        self.instantiated_contextual_type(file, prop.value);
-                    }
-                    ty
-                } else if is_expression && self.is_const_context(file, expr) {
-                    self.regular(ty)
-                } else if is_expression
-                    && matches!(hir[expr].kind, ExprKind::As { .. } | ExprKind::AsConst(_))
-                {
-                    ty
-                } else {
-                    let expected = self.instantiated_contextual_type(file, prop.value);
-                    self.widen_literal_for_context(ty, expected)
-                };
-                // `node.Type()`
-                if hir.jsdoc_types.is_empty() {
-                    return expression_type;
-                }
-                let annotation = hir.jsdoc_type(JsDocTypeOwner::Prop(p));
-                if annotation.is_none() {
-                    return expression_type;
-                }
-                let annotated = self.type_from_node(file, annotation);
-                if !self.is_assignment_target(file, prop.value)
-                    || self.is_target_of_assignment_in_progress(file, prop.value)
-                {
-                    self.check_type_assignable_to_and_optionally_elaborate(
-                        expression_type,
-                        annotated,
-                        Some((file, prop.pos, self.end_of_prop(file, p))),
-                        Some((file, expr)),
-                        false,
-                        None,
-                        None,
-                    );
-                }
-                annotated
+                self.type_of_literal_prop_checking(file, p, expr)
             }
         }
+    }
+
+    /// `checkPropertyAssignment`, `checkShorthandPropertyAssignment` and `checkObjectLiteralMethod` for the member
+    /// `p`, from the check of `expr` on. `expr` is the expression they check.
+    pub(super) fn type_of_literal_prop_checking(
+        &mut self,
+        file: FileId,
+        p: PropId,
+        expr: ExprId,
+    ) -> TypeId {
+        let hir = self.hir(file);
+        let prop = &hir[p];
+        let ty = self.type_of_expr(file, expr);
+        // `checkExpressionForMutableLocation`. `checkJsxAttribute` passes the initializer,
+        // and a `JsxExpression` is neither a valid argument of a const assertion nor an
+        // assertion.
+        let is_expression = expr.is_some() && jsx_expression_around(hir, expr).is_none();
+        let expression_type = if self.is_same_in_every_location(ty) {
+            // `checkJsxAttribute` asks for the contextual type all the same. The attributes are `currentNode`
+            // then, so a limit that the type reaches is reported there.
+            let owner = self.bound(file).prop_owner[p.idx()];
+            if owner.is_some() && matches!(hir[owner].kind, ExprKind::Jsx(_)) {
+                self.instantiated_contextual_type(file, prop.value);
+            }
+            ty
+        } else if is_expression && self.is_const_context(file, expr) {
+            self.regular(ty)
+        } else if is_expression
+            && matches!(hir[expr].kind, ExprKind::As { .. } | ExprKind::AsConst(_))
+        {
+            ty
+        } else {
+            let expected = self.instantiated_contextual_type(file, prop.value);
+            self.widen_literal_for_context(ty, expected)
+        };
+        // `node.Type()`
+        if hir.jsdoc_types.is_empty() {
+            return expression_type;
+        }
+        let annotation = hir.jsdoc_type(JsDocTypeOwner::Prop(p));
+        if annotation.is_none() {
+            return expression_type;
+        }
+        let annotated = self.type_from_node(file, annotation);
+        if !self.is_assignment_target(file, prop.value)
+            || self.is_target_of_assignment_in_progress(file, prop.value)
+        {
+            self.check_type_assignable_to_and_optionally_elaborate(
+                expression_type,
+                annotated,
+                Some((file, prop.pos, self.end_of_prop(file, p))),
+                Some((file, expr)),
+                false,
+                None,
+                None,
+            );
+        }
+        annotated
     }
 
     // ───────────────────────────── operators ─────────────────────────────

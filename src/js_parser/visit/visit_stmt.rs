@@ -1141,6 +1141,10 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         if !mark_as_dead || was_export_inside_namespace {
             // Lower class field syntax for browsers that don't support it
             stmts.extend_from_slice(lowered);
+            if p.options.repl_mode {
+                let class_name = data.class.class_name.expect("infallible: name checked");
+                p.repl_report_class_declaration(stmts, lowered, class_name, stmt.loc);
+            }
         } else {
             let ref_ = data
                 .class

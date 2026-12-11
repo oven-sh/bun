@@ -22903,6 +22903,39 @@ export const { length } = d1(tree, state => {});
       expect(exitCode).toBe(1);
     });
 
+    // In a JavaScript file the error is at the enclosing declaration. For `direct` that's the file. For `h` it's a
+    // namespace that the declaration transformer creates, which is in no file, so the error stays at the assignment.
+    test("reports TS4032 for a property assigned to a function in a JavaScript file at the assignment", async () => {
+      using dir = project({
+        "tsconfig.json": JSON.stringify({
+          compilerOptions: {
+            ...JSON.parse(tsconfig).compilerOptions,
+            allowJs: true,
+            checkJs: true,
+            noEmit: false,
+            declaration: true,
+            outDir: "out",
+          },
+        }),
+        "lib.d.ts": `interface Hidden { x: number }
+export declare function make(): Hidden;
+export {};
+`,
+        "a.cjs": `const lib = require("./lib");
+function f() {}
+f.h = lib.make();
+exports.f = f;
+exports.direct = lib.make();
+`,
+      });
+      const { stdout, exitCode } = await check(dir);
+      expect(stdout).toMatchInlineSnapshot(`
+        "a.cjs(1,1): error TS4032: Property 'direct' of exported interface has or is using name 'Hidden' from private module '"<dir>/lib"'.
+        a.cjs(3,1): error TS4032: Property 'h' of exported interface has or is using name 'Hidden' from private module '"<dir>/lib"'."
+      `);
+      expect(exitCode).toBe(1);
+    });
+
     // Printing a signature with parameters or type parameters creates a scope for them, so the enclosing declaration
     // inside isn't the variable, and the function's type is written as `typeof` the variable.
     test("a function in a variable whose return type contains the function's type needs an annotation only if it has no parameters", async () => {

@@ -1187,7 +1187,7 @@ impl<'p, 's> Checker<'p, 's> {
     /// `enclosingDeclaration`, if it's a node that the source has: the one the caller gave, or else the one of
     /// `isEnclosingDeclaration` that has the scope.
     fn node_of_enclosing_declaration(&self, at: Enclosing) -> Node {
-        if at.fake_scope != 0 || at.scope.is_none() {
+        if at.fake_scope != 0 || at.is_synthesized || at.scope.is_none() {
             return Node::NONE;
         }
         let hir = self.hir(at.file);

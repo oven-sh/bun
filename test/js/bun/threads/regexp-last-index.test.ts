@@ -1,0 +1,50 @@
+import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import { bunEnv, bunExe, isWindows, tempDir } from "harness";
+import { join } from "node:path";
+
+const fixture = join(import.meta.dir, "regexp-last-index-fixture.ts");
+const numbers = Array.from({ length: 20 }, (_, i) => i).join();
+
+const cases = Object.entries({
+  "a thread sees its own stores": ["6,6,9"],
+  "a RegExp that the compiler knows": ["bb 6cc 9dd11", "0,3,3,6,6,9", "3,3,6,9,0"],
+  "other values, collection and freezing": ["cc", 8, true, 8, false],
+  "synchronization points": [Array(9).fill("3,1").join(" ")],
+  "a loop that changes threads at each await": [numbers, true],
+  "an async generator that another thread has resumed": 6,
+  "handoff under a Lock": numbers,
+  "tokenizers that share a RegExp": [3, 6, 9, 11],
+}).map(([name, result]) => [name, JSON.stringify(result)]);
+
+async function run(...cmd: string[]) {
+  await using proc = Bun.spawn({ cmd, env: bunEnv, stderr: "pipe" });
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  return { stdout: stdout.trim(), stderr, exitCode };
+}
+
+// The threads of a case spin, so the cases do not run concurrently.
+describe("bun --useJSThreads", () => {
+  test.each(cases)("%s", async (name, stdout) => {
+    expect(await run(bunExe(), "--useJSThreads", fixture, name)).toEqual({ stdout, stderr: "", exitCode: 0 });
+  });
+});
+
+describe.each([
+  ["as analyzed", []],
+  ["with everything shared", ["--aot-testing=ShareEverything"]],
+])("bun compile, %s", (_, flags) => {
+  let dir: ReturnType<typeof tempDir>;
+  let executable: string;
+
+  beforeAll(async () => {
+    dir = tempDir("threads-regexp-last-index", {});
+    executable = join(String(dir), isWindows ? "last-index.exe" : "last-index");
+    expect(await run(bunExe(), "compile", ...flags, fixture, "--outfile", executable)).toMatchObject({ exitCode: 0 });
+  }, 120_000);
+
+  afterAll(() => dir[Symbol.dispose]());
+
+  test.each(cases)("%s", async (name, stdout) => {
+    expect(await run(executable, name)).toEqual({ stdout, stderr: "", exitCode: 0 });
+  });
+});

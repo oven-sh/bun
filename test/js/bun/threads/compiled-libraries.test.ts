@@ -8,6 +8,16 @@ async function run(cmd: string[], env = {}) {
   return { stdout, stderr, exitCode };
 }
 
+async function runAndCountStops(...cmd: string[]) {
+  const { stdout, stderr, exitCode } = await run(cmd, { BUN_JSC_logGC: "1" });
+  return {
+    stdout,
+    error: stderr.match(/error: .*/i)?.[0],
+    stops: stderr.split("one stopped the others").length - 1,
+    exitCode,
+  };
+}
+
 describe.each([
   ["as analyzed", []],
   ["with everything shared", ["--aot-testing=ShareEverything"]],
@@ -27,14 +37,93 @@ describe.each([
   test.each([
     ["deleteFromUnknownObject", 0],
     ["otherTypeInGuessedField", 0],
+    ["freezeUnknownLiteral", 0],
+    ["freezeInstanceOfSubclass", 0],
+    ["preventExtensions", 0],
+    ["deleteComputedKey", 0],
+    ["lateFieldsByName", 0],
+    ["namesOnArrays", 0],
+    ["shortenAndPush", 0],
+    ["elementsOfLiteral", 0],
+    ["tableThatIsFilledAndRead", 0],
+    ["namespaceObject", 0],
+    ["prototypeOfArrow", 0],
+    ["restrictedElements", 0],
     ["detach", 1],
   ])("%s stops the other threads %d times", async (name, stops) => {
-    const { stdout, stderr, exitCode } = await run([executable, name], { BUN_JSC_logGC: "1" });
-    expect({
-      stdout,
-      error: stderr.match(/error: .*/i)?.[0],
-      stops: stderr.split("one stopped the others").length - 1,
-      exitCode,
-    }).toEqual({ stdout: name + "\n", error: undefined, stops, exitCode: 0 });
+    expect(await runAndCountStops(executable, name)).toEqual({
+      stdout: name + "\n",
+      error: undefined,
+      stops,
+      exitCode: 0,
+    });
   });
 });
+
+test.concurrent.each([
+  [
+    "undefined and null in shared fields of declared types",
+    `class Box { size: number = 1; label: string = "a"; next: Box = this; }
+     const lies: any[] = JSON.parse("[null]");
+     let box = new Box();
+     function work() {
+       for (let i = 0; i < 2000; i++) {
+         const mine = (box = new Box());
+         mine.size = mine.label = mine.next = lies[i & 1];
+         if (mine.label !== lies[i & 1] || ![1, 0, NaN].includes(box.size * 1)) throw new Error("wrong value");
+       }
+     }`,
+  ],
+  [
+    "a change to an own object whose like are only read by other threads",
+    `class Point { x?: number = 1; y: number = 2; }
+     const origin = new Point();
+     function work() {
+       for (let i = 0; i < 2000; i++) {
+         const mine = new Point();
+         delete mine.x;
+         Object.defineProperty(mine, "y", { enumerable: false });
+         if (Object.keys(mine).length || mine.y !== origin.y) throw new Error("wrong value");
+       }
+     }`,
+  ],
+  [
+    "Object.freeze under another name",
+    `var O: any = Object;
+     let state = { count: 0 };
+     function work() {
+       for (let i = 0; i < 2000; i++) {
+         const mine = (state = { count: i });
+         mine.count++;
+         if (!Object.isFrozen(O.freeze(mine)) || state.count < 0) throw new Error("wrong value");
+       }
+     }`,
+  ],
+])(
+  "no thread is stopped for %s",
+  async (_, source) => {
+    using dir = tempDir("threads-compiled-libraries", {
+      "main.ts": `${source}
+      for (const thread of [new Thread(work), new Thread(work)]) thread.join();
+      console.log("done");`,
+    });
+    const executable = join(String(dir), isWindows ? "program.exe" : "program");
+    expect(await run([bunExe(), "compile", join(String(dir), "main.ts"), "--outfile", executable])).toMatchObject({
+      exitCode: 0,
+    });
+    expect(await runAndCountStops(executable)).toEqual({ stdout: "done\n", error: undefined, stops: 0, exitCode: 0 });
+  },
+  120_000,
+);
+
+test.concurrent(
+  "extensions grow while other threads use them",
+  async () => {
+    using dir = tempDir("threads-compiled-libraries", {});
+    const executable = join(String(dir), isWindows ? "program.exe" : "program");
+    const fixture = join(import.meta.dir, "compiled-libraries-extensions-fixture.js");
+    expect(await run([bunExe(), "compile", fixture, "--outfile", executable])).toMatchObject({ exitCode: 0 });
+    expect(await run([executable])).toEqual({ stdout: "done\n", stderr: "", exitCode: 0 });
+  },
+  120_000,
+);

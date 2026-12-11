@@ -1,5 +1,5 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { bunEnv, bunExe, isASAN, isLinux, isWindows, tempDir } from "harness";
+import { bunEnv, bunExe, isArm64, isASAN, isLinux, isWindows, tempDir } from "harness";
 import { statSync } from "node:fs";
 import { join } from "node:path";
 
@@ -45,22 +45,23 @@ describe.concurrent.each(["useGC", "collectContinuously", "verifyGC"])("with %s"
 });
 
 describe.concurrent("out of memory", () => {
-  const smallCage = { BUN_JSC_markedBlockCageSizeInMB: "64" };
+    // 60% of what the cage holds. A thread finds no room in a page of the allocator in which another has a live block, and the blocks
+  // of Linux for ARM64 lie in pages of 4 MB. That takes some 14 MB from a cage of any size.
+  const [cageInMB, links] = isLinux && isArm64 ? [128, 800_000] : [64, 320_000];
+  const inSmallCage = (name: string) =>
+    run([executable, name, `${links}`], { BUN_JSC_markedBlockCageSizeInMB: `${cageInMB}` });
+
 
   test("each thread that fills the cage gets an error, and the room comes back", async () => {
-    expect(await run([executable, "all fill the cage"], smallCage)).toEqual(
-      printing(...Array(4).fill("RangeError"), 320_000),
-    );
+        expect(await inSmallCage("all fill the cage")).toEqual(printing(...Array(4).fill("RangeError"), links));
   });
 
   test("the garbage of a blocked thread is room for the others", async () => {
-    expect(await run([executable, "garbage of a blocked thread"], smallCage)).toEqual(
-      printing(320_000, 320_000, 320_000),
-    );
+        expect(await inSmallCage("garbage of a blocked thread")).toEqual(printing(links, links, links));
   });
 
   test("new Thread() throws while the cage is full", async () => {
-    expect(await run([executable, "threads in a full cage"], smallCage)).toEqual(printing(true, "RangeError", 320_000));
+    expect(await inSmallCage("threads in a full cage")).toEqual(printing(true, "RangeError", links));
   });
 
   // ASAN does not start under such a limit.

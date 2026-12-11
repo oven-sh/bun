@@ -323,11 +323,38 @@ static MPROTECT: AtomicUsize = AtomicUsize::new(0);
 
 unsafe extern "C" fn mprotect(start: usize, len: usize, protection: c_int) -> c_int {
     type Protect = unsafe extern "C" fn(usize, usize, c_int) -> c_int;
-    if !crate::program::ahead::of_protection(&(start..start.saturating_add(len)), protection) {
-        return 0;
+    let addresses = start..start.saturating_add(len);
+    if let Some(result) = crate::program::ahead::of_protection(&addresses, protection) {
+        return result;
     }
     // SAFETY: `replacement_of` has stored the function of this name.
     unsafe { core::mem::transmute::<usize, Protect>(MPROTECT.load(SeqCst))(start, len, protection) }
+}
+
+/// A key may deny all access.
+fn protection_with_key(protection: c_int, key: c_int) -> c_int {
+    if key == -1 {
+        protection
+    } else {
+        libc::PROT_NONE
+    }
+}
+
+static PKEY_MPROTECT: AtomicUsize = AtomicUsize::new(0);
+
+unsafe extern "C" fn pkey_mprotect(start: usize, len: usize, plain: c_int, key: c_int) -> c_int {
+    type Protect = unsafe extern "C" fn(usize, usize, c_int, c_int) -> c_int;
+    let (addresses, protection) = (
+        start..start.saturating_add(len),
+        protection_with_key(plain, key),
+    );
+    if let Some(result) = crate::program::ahead::of_protection(&addresses, protection) {
+        return result;
+    }
+    // SAFETY: as above.
+    unsafe {
+        core::mem::transmute::<usize, Protect>(PKEY_MPROTECT.load(SeqCst))(start, len, plain, key)
+    }
 }
 
 static SIGACTION: AtomicUsize = AtomicUsize::new(0);
@@ -487,7 +514,12 @@ mod unannounced {
                 }
                 call()
             }
-            libc::SYS_mprotect if !ahead::of_protection(&(a..a.saturating_add(b)), c as c_int) => 0,
+            libc::SYS_mprotect | libc::SYS_pkey_mprotect => {
+                let key = [d as c_int, -1][(number == libc::SYS_mprotect as usize) as usize];
+                let protection = protection_with_key(c as c_int, key);
+                let result = ahead::of_protection(&(a..a.saturating_add(b)), protection);
+                result.map_or_else(call, |it| it as usize)
+            }
             libc::SYS_prctl => {
                 prepare_for_option(a, b, c);
                 call()
@@ -560,6 +592,7 @@ pub(crate) fn replacement_of(symbol: crate::support::Lookup<'_>, name: &[u8]) ->
         b"pthread_exit" => (c"pthread_exit", &PTHREAD_EXIT, pthread_exit as *const ()),
         b"thrd_exit" => (c"pthread_exit", &PTHREAD_EXIT, thrd_exit as *const ()),
         b"mprotect" => (c"mprotect", &MPROTECT, mprotect as *const ()),
+        b"pkey_mprotect" => (c"pkey_mprotect", &PKEY_MPROTECT, pkey_mprotect as *const ()),
         b"sigaction" => (c"sigaction", &SIGACTION, sigaction as *const ()),
         b"signal" | b"bsd_signal" => (c"signal", &SIGNAL[BSD], signal::<BSD> as *const ()),
         b"sigset" => (c"sigset", &SIGNAL[SIGSET], signal::<SIGSET> as *const ()),

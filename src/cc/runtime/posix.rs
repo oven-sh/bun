@@ -27,7 +27,7 @@ unsafe impl Sync for Region {}
 const MAY_HOLD_CODE: c_int = libc::MAP_JIT;
 #[cfg(not(target_os = "macos"))]
 const MAY_HOLD_CODE: c_int = 0;
-const READ_WRITE: c_int = libc::PROT_READ | libc::PROT_WRITE;
+pub(crate) const READ_WRITE: c_int = libc::PROT_READ | libc::PROT_WRITE;
 const READ_RUN: c_int = libc::PROT_READ | libc::PROT_EXEC;
 const READ_WRITE_RUN: c_int = READ_WRITE | READ_RUN;
 
@@ -350,7 +350,7 @@ impl Region {
         if is_code {
             let_this_thread_write_code(true);
         }
-        // SAFETY: the range lies in this region, which can be written for as long as the compiler has it.
+        // SAFETY: the range lies in this region, where the compiler can write to all that it has not sealed.
         unsafe { to.copy_from_nonoverlapping(bytes.as_ptr(), bytes.len()) };
         if is_code {
             let_this_thread_write_code(false);

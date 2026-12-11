@@ -334,6 +334,9 @@ impl Tu {
         let of_parameters = (0..f.nparams).map(|i| self.ir.extra[f.params + i * 4 + 3] as u8);
         let types = of_parameters.chain(self.ir.nodes.all().iter().map(|it| it.ty));
         let types = types.chain(self.ir.vars.all().iter().map(|it| it.mt));
+        let calls = self.ir.nodes.all().iter().filter(|it| it.op == CALL);
+        let results = calls.flat_map(|it| crate::abi::parts(self.ir.extra[it.b + 3] as u8));
+        let types = types.chain(results.map(|it| it.1));
         let all = types.fold(0u32, |all, ty| all | 1 << ty);
         self.f.flags |= ((all >> V256 & 1) * FN_256) | ((all >> V512 & 1) * FN_512);
     }

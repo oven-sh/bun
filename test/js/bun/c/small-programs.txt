@@ -7175,3 +7175,117 @@ int main(void) {
   for (int i = 0; i < 100; i++) sum += later();
   printf("%d %c %d\n", result, ++*format, sum);
 }
+//// posix x64: a structure with a wide vector as a result in a function without one
+//// 5
+#include <immintrin.h>
+#include <stdio.h>
+struct S { __m256 v; };
+__attribute__((noinline)) struct S give(float x) { return (struct S){ _mm256_set1_ps(x) }; }
+__attribute__((noinline)) float last(const void *p) { return ((const float *)p)[7]; }
+__attribute__((noinline)) float keep(float x) { struct S s = give(x); return last(&s); }
+int main(void) { printf("%g\n", __builtin_cpu_supports("avx") ? keep(5) : 5); }
+//// linux: asking once more to write to a literal with `%n`
+//// 98
+#include <stdint.h>
+#include <stdio.h>
+#include <sys/mman.h>
+#include <sys/resource.h>
+#include <sys/wait.h>
+#include <unistd.h>
+int main(void) {
+  uintptr_t size = sysconf(_SC_PAGESIZE); volatile char *volatile plain = "plain", *volatile format = "a%n"; void *page = (void *)((uintptr_t)plain & -size);
+  int status, child = fork();
+  if (!child) {
+    struct rlimit before, low; getrlimit(RLIMIT_DATA, &before); low = before, low.rlim_cur = size;
+    void *probe = mmap(0, size, PROT_READ, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0); setrlimit(RLIMIT_DATA, &low);
+    int expected = mprotect(probe, size, PROT_READ | PROT_WRITE), result = mprotect(page, size, PROT_READ | PROT_WRITE); setrlimit(RLIMIT_DATA, &before);
+    _exit(result != expected || mprotect(page, size, PROT_READ | PROT_WRITE) ? 1 : ++*format);
+  }
+  waitpid(child, &status, 0);
+  printf("%d\n", WIFEXITED(status) ? WEXITSTATUS(status) : -1);
+}
+//// linux x64: code in a literal that looks like a format
+//// 0 0 110
+#include <stdint.h>
+#include <stdio.h>
+#include <sys/mman.h>
+#include <unistd.h>
+static const char other[3 * 4096] = "x";
+int main(void) {
+  const char *volatile code = "\x89\xf8\x25\x6e\0\0\0\xc3"; /* mov eax, edi; and eax, 0x6e; ret */
+  int a = mprotect((void *)((uintptr_t)code & -4096), 4096, PROT_READ | PROT_EXEC);
+  int b = mprotect((void *)((uintptr_t)(other + 6000) & -4096), 4096, PROT_READ | PROT_WRITE);
+  printf("%d %d %d\n", a, b, ((int (*)(int))code)(255));
+}
+//// glibc: `pkey_mprotect` without a key
+//// 0 b
+#define _GNU_SOURCE
+#include <stdint.h>
+#include <stdio.h>
+#include <sys/mman.h>
+#include <unistd.h>
+int main(void) {
+  uintptr_t page = sysconf(_SC_PAGESIZE); volatile char *volatile plain = "plain", *volatile format = "a%n";
+  int result = pkey_mprotect((void *)((uintptr_t)plain & -page), page, PROT_READ | PROT_WRITE, -1);
+  printf("%d %c\n", result, ++*format);
+}
+//// all: arrays that are made of literals with `%n`
+//// a%n a%n made%n b%n b%n
+#include <stdio.h>
+static const char *first = "a%n"; static char copy[] = _Generic(0, int: "a%n", default: "new%n"), made[] = "made%n"; static const char *last = "b%n";
+static char other[] = _Generic(0, int: "b%n", default: "new");
+int main(void) { printf("%s %s %s %s %s\n", first, copy, made, last, other); }
+//// all: an index that has no value in code that is never run
+//// 416
+#include <stdio.h>
+volatile int sink;
+static int pick(const char *digits, unsigned long x, int c, int d) {
+  int r = 0;
+  if ((x & ~11UL) == 0) {
+    unsigned long i;
+    if (c) { sink = 1; i = x; } else { sink = 2; sink = 3; i = x + 1; }
+    sink = 4;
+    if (d) r = digits[i];
+  }
+  return r;
+}
+__attribute__((noinline)) int f(unsigned long y, int c, int d) { return pick("0123456789abcdef0123456789abcdef0123456789", (y & 15) + 16, c, d); }
+__attribute__((noinline)) int g(unsigned long y, int c, int d) { return pick("abcdefghijklmnopqrstuvwxyz", y, c, d); }
+int main(int argc, char **argv) {
+  int s = 0;
+  for (int i = 0; i < 100; i++) s += f(i, i & 1, i & 2) + g(i, i & 1, i & 2);
+  printf("%d\n", s);
+}
+//// posix: a format of 64 KB behind a request about a variable
+//// 0 0 65533
+#define _FORTIFY_SOURCE 2
+#include <stdint.h>
+#include <stdio.h>
+#include <sys/mman.h>
+#include <unistd.h>
+#define TIMES_8(x) x x x x x x x x
+static char variable[64] = { 1 };
+int main(void) {
+  uintptr_t page = sysconf(_SC_PAGESIZE); int n; FILE *nowhere = fopen("/dev/null", "w");
+  int result = mprotect((void *)((uintptr_t)variable & -page), page, PROT_READ | PROT_WRITE);
+  int all = fprintf(nowhere, "%n" TIMES_8(TIMES_8(TIMES_8(TIMES_8("0123456789abcde")))) TIMES_8(TIMES_8(TIMES_8("0123456"))) TIMES_8(TIMES_8("0123456")) TIMES_8("0123456") "01234", &n);
+  printf("%d %d %d\n", result, n, all); fclose(nowhere);
+}
+//// linux x64: the system call of `pkey_mprotect`
+//// b
+#define _GNU_SOURCE
+#include <stdint.h>
+#include <stdio.h>
+#include <sys/mman.h>
+#include <sys/syscall.h>
+#include <unistd.h>
+int main(void) {
+  uintptr_t page = sysconf(_SC_PAGESIZE); volatile char *volatile plain = "plain", *volatile format = "a%n";
+  int result = syscall(SYS_pkey_mprotect, (void *)((uintptr_t)plain & -page), page, PROT_READ | PROT_WRITE, -1);
+  printf("%c\n", result ? 'b' : ++*format);
+}
+//// all: a literal with `%n` that has been copied takes no room
+//// made%n 4
+#include <stdio.h>
+static const char *first = "a%n"; static char made[] = "made%n"; static const char *last = "b%n";
+int main(void) { printf("%s %d\n", made, (int)(last > first ? last - first : first - last)); }

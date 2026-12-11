@@ -2212,6 +2212,22 @@ describe.skipIf(!isSupported).concurrent("bun file.c", () => {
     expect(result).toMatchObject({ stderr: "", exitCode: 3 });
   });
 
+  test.skipIf(!isLinux || isASAN)("what lies between literals is not read ahead of time", async () => {
+    const formats = Array.from({ length: 40 }, (_, i) => `"${i}%n${Buffer.alloc(1 << 15, "a")}"`);
+    using dir = tempDir("c-between-literals", {
+      "main.c": `const char *formats[] = { ${formats} };
+        int on[] = { 1, 0 }, sum;
+        __attribute__((noinline)) void add(unsigned at, int from) {
+          for (int i = from; i < 2; i++) if (on[i]) sum += "abcdefgh"[at & 0xfffffff];
+        }
+        int main(void) { for (int i = 0; i < 100; i++) add(i & 7, 0); add(30000000, 1); return 3; }`,
+    });
+    const result = await spawn(["sh", "-c", `ulimit -d 1000000 && exec "$0" main.c`, bunExe()], String(dir), {
+      BUN_DEBUG_C_OPTIMIZE_AFTER: "20",
+    });
+    expect(result).toMatchObject({ stderr: "", exitCode: 3 });
+  });
+
   test.skipIf(isWindows)("an error that comes to light on another thread is reported", async () => {
     const source = `#include <pthread.h>
       void missing(void);
@@ -2405,6 +2421,7 @@ describe.skipIf(!isSupported).concurrent("bun file.c", () => {
 });
 
 describe.skipIf(!isLinux || isMusl).concurrent("a program has its process to itself", () => {
+  const hasProtectionKeys = isLinux && readFileSync("/proc/cpuinfo", "utf8").includes(" ospke");
   const source = `
     #define _GNU_SOURCE
     #include <dlfcn.h>
@@ -2570,6 +2587,12 @@ describe.skipIf(!isLinux || isMusl).concurrent("a program has its process to its
         for (int i = 0; i < 3000000; i++) x += x == 77 ? table[1] : 78;
         say("done");
       }
+      CASE("a key for constants that cannot be read") {
+        int key = pkey_alloc(0, PKEY_DISABLE_ACCESS);
+        printf("%d %d ", key > 0, pkey_mprotect((void *)table, 4096, PROT_READ, key));
+        for (int i = 0; i < 3000000; i++) x += x == 77 ? table[1] : 78;
+        say("done");
+      }
       CASE("constants that cannot be written") { mprotect((void *)numbers, 4096, PROT_READ); later(numbers[x]); }
       struct sock_filter rules[] = {
         BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, nr)),
@@ -2669,6 +2692,7 @@ describe.skipIf(!isLinux || isMusl).concurrent("a program has its process to its
       ["overflows of the stack", "forked"],
       ["CLONE_VM", "1180 1180 0"],
       ["constants that cannot be read", "done"],
+      ...(hasProtectionKeys ? [["a key for constants that cannot be read", "1 0 done"]] : []),
       ["constants that cannot be written", "2.5"],
       ...(isASAN
         ? []

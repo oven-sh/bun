@@ -136,6 +136,7 @@ pub const VARIABLES: [core::ops::Range<usize>; 3] = [
 ];
 /// Those that hold constants.
 pub const UNCHANGING: core::ops::Range<usize> = 0..AREAS[DATA] as usize;
+pub const START_OF_SEALED: usize = AREAS[SEALED] as usize;
 /// In place of a place that is not to be written to after all.
 pub(crate) const UNUSED: u32 = MARGIN + 8;
 pub(crate) const DOES_NOT_FIT: &str =
@@ -160,6 +161,8 @@ pub(crate) const CONSTANTS: usize = 1;
 pub(crate) const FIXED: usize = 2;
 /// In their place while a program runs: literals with `%n`, which `printf` may refuse where they can be written to.
 const SEALED: usize = FIXED;
+/// What is longer is taken for data.
+const MOST_BYTES_OF_FORMAT: u64 = 64 << 10;
 pub(crate) const DATA: usize = 3;
 /// What is defined within the initializer of an object whose size is yet to be found out.
 pub(crate) const NESTED: usize = 4;
@@ -979,14 +982,14 @@ impl Link {
             i = (i + 1) & mask;
         }
         let size = bytes.len() as u64;
-        let is_sealed = self.runs_here()
+        let is_sealed = size <= MOST_BYTES_OF_FORMAT
             && may_store_count(bytes)
             && self.top[SEALED] as u64 + size + align <= self.end_of(SEALED)
             && (self.memory.as_ref()).is_some_and(|it| it.can_be_sealed());
         let at = self.bump([LITERALS, SEALED][is_sealed as usize], size, align);
         self.write(at, bytes);
         self.table_of_strings[i] = self.strings.add([h, at, size as u32]);
-        self.new_string = (!is_sealed).then_some(i);
+        self.new_string = Some(i);
         at
     }
     fn holds(&mut self, at: u32, bytes: &[u8]) -> bool {
@@ -1003,13 +1006,15 @@ impl Link {
         }
     }
     pub(crate) fn drop_string(&mut self, at: u32, size: u32) {
-        if at + size == self.top[LITERALS]
+        let area = area_of(at);
+        if at + size == self.top[area]
+            && self.strings[self.strings.n() - 1][1] == at
             && let Some(entry) = self.new_string.take()
         {
             self.table_of_strings[entry] = 0;
             self.strings.pop();
             self.zero(at, size as usize);
-            self.top[LITERALS] = at;
+            self.top[area] = at;
         }
     }
     pub(crate) fn place(&mut self, g: u32, size: u64, align: u64, depth: u32, holds: Holds) {

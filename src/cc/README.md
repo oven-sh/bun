@@ -114,8 +114,9 @@ Functions that ask for it (`optnone`, `optimize("O0")` and the like), have `__tr
 - Threads that a shared library starts are not counted, and `_Fork` in a handler waits for a `fork` on another thread.
 - The child of a system call that forks, if it is made in assembly, cannot compile if the thread that optimizes has been in the compiler. A filter for system calls that is set in assembly has to let those of the compiler pass.
 - On Apple's processors a thread cannot run such code while it writes some, and a signal may find a thread of JavaScriptCore doing that.
-- A program that is compiled while it runs reserves 1.5 GB of address space, and its code is writable. So are its constants, but for literals with `%n`, which `printf` refuses otherwise on macOS and with `_FORTIFY_SOURCE`.
+- A program that is compiled while it runs reserves 1.5 GB of address space, and its code is writable. So are its constants, but for literals with `%n`, which `printf` refuses otherwise on macOS and with `_FORTIFY_SOURCE`. They stay read-only until the program asks `mprotect` for something else about any of its constants.
 - Shared libraries see neither the symbols of a program nor, with `dl_iterate_phdr`, its memory. A collector of garbage has to be compiled or linked statically.
+- `dl_iterate_phdr` tells of the code and the variables of a program, but not of its constants.
 - Frames change their size when a function is optimized, which a program can tell in other ways than the one that is looked for.
 - The way into the compiler takes up to 4 KB of the stack of the program.
 - A program that is compiled while it runs is optimized no further once it has confined itself with seccomp, protected its code or constants, or shared its memory by `clone`.

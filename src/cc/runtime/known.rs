@@ -25,8 +25,9 @@ struct Entry {
     needs_compiler: AtomicBool,
     #[cfg(unix)]
     writes_to_constants: AtomicBool,
+    /// Zero if there is nothing to unseal.
     #[cfg(unix)]
-    sealed: [AtomicUsize; 2],
+    end_of_sealed: AtomicUsize,
     /// Of the code first, then of variables.
     #[cfg(target_os = "linux")]
     in_use: [[AtomicUsize; 2]; MOST_PARTS],
@@ -49,11 +50,29 @@ impl Entry {
             #[cfg(unix)]
             writes_to_constants: AtomicBool::new(false),
             #[cfg(unix)]
-            sealed: [const { AtomicUsize::new(0) }; 2],
+            end_of_sealed: AtomicUsize::new(0),
             #[cfg(target_os = "linux")]
             in_use: [const { [const { AtomicUsize::new(0) }; 2] }; MOST_PARTS],
             next: OnceLock::new(),
         }
+    }
+}
+
+#[cfg(unix)]
+impl Entry {
+    fn unseal(&self) -> bool {
+        let end = self.end_of_sealed.load(SeqCst);
+        if end == 0 {
+            return true;
+        }
+        let start = self.base.load(SeqCst) + bun_cc::START_OF_SEALED;
+        // SAFETY: memory of this program, whose own requests about it come behind this.
+        let is_done =
+            unsafe { libc::mprotect(start as _, end - start, crate::os::READ_WRITE) == 0 };
+        if is_done {
+            _ = (self.end_of_sealed).compare_exchange(end, 0, SeqCst, SeqCst);
+        }
+        is_done
     }
 }
 
@@ -84,14 +103,13 @@ impl Known {
         self.0.writes_to_constants.load(SeqCst)
     }
 
-    /// Behind those so far.
     #[cfg(unix)]
-    pub(crate) fn note_seal(&self, addresses: Range<usize>) {
-        let [start, end] = &self.0.sealed;
-        if end.load(SeqCst) == 0 {
-            start.store(addresses.start, SeqCst);
+    pub(crate) fn note_seal_up_to(&self, address: usize) {
+        self.0.end_of_sealed.store(address, SeqCst);
+        if self.writes_to_constants() {
+            // Or else the next request does it.
+            _ = self.0.unseal();
         }
-        end.store(addresses.end, SeqCst);
     }
 
     /// For memory of which the loader knows nothing. A part only grows.
@@ -123,16 +141,11 @@ pub(crate) fn parts_in_use() -> impl Iterator<Item = [Range<usize>; MOST_PARTS]>
 pub(crate) fn let_constants_be_written(addresses: &Range<usize>) -> bool {
     entries().all(|it| {
         let base = it.base.load(SeqCst);
-        if base + bun_cc::UNCHANGING.end <= addresses.start
-            || addresses.end <= base
-            || it.writes_to_constants.swap(true, SeqCst)
-        {
+        if base + bun_cc::UNCHANGING.end <= addresses.start || addresses.end <= base {
             return true;
         }
-        let (end, start) = (it.sealed[1].load(SeqCst), it.sealed[0].load(SeqCst));
-        let protection = libc::PROT_READ | libc::PROT_WRITE;
-        // SAFETY: as it has been ahead of the seal.
-        end == 0 || unsafe { libc::mprotect(start as _, end - start, protection) == 0 }
+        it.writes_to_constants.store(true, SeqCst);
+        it.unseal()
     })
 }
 
@@ -140,7 +153,7 @@ impl Drop for Known {
     fn drop(&mut self) {
         self.0.end.store(0, SeqCst);
         #[cfg(unix)]
-        self.0.sealed[1].store(0, SeqCst);
+        self.0.end_of_sealed.store(0, SeqCst);
         #[cfg(target_os = "linux")]
         {
             (self.0.in_use.iter()).for_each(|[_, end]| end.store(0, SeqCst));

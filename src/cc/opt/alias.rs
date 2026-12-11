@@ -488,8 +488,12 @@ impl<'a> Objects<'a> {
             let [first, last] = place
                 .range
                 .map(|it| u32::try_from(d.imm().saturating_add(it)));
-            let holds = |at: u32| self.world.link.holds_literals(at, place.size);
-            return first.is_ok_and(holds) && last.is_ok_and(holds);
+            let (Ok(first), Ok(last)) = (first, last) else {
+                return false;
+            };
+            let holds =
+                |it: u32| (self.world.link).holds_literals(first, it.saturating_add(place.size));
+            return last.checked_sub(first).is_some_and(holds);
         }
         let size = self.size_of_object(f, place.pointer);
         size.is_some_and(|it| {

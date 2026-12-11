@@ -98,11 +98,8 @@ impl Memory for Shared {
     fn seal(&mut self, part: Range<u32>) -> u32 {
         let end = part.end.next_multiple_of(crate::os::bytes_of_page());
         let (region, pages) = (self.0.region.lock(), part.start as usize..end as usize);
-        let base = region.base() as usize;
-        region.protect(pages.clone(), libc::PROT_READ);
-        (self.0.known).note_seal(base + pages.start..base + pages.end);
-        if self.0.known.writes_to_constants() {
-            region.protect(pages, libc::PROT_READ | libc::PROT_WRITE);
+        if region.protect(pages, libc::PROT_READ) {
+            (self.0.known).note_seal_up_to(region.base() as usize + end as usize);
         }
         end
     }
@@ -326,27 +323,24 @@ pub(crate) mod ahead {
         }
     }
 
-    /// False if the memory is to stay as it is.
-    pub(crate) fn of_protection(addresses: &Range<usize>, protection: c_int) -> bool {
-        let writes = protection & libc::PROT_WRITE != 0;
-        if writes && !crate::known::let_constants_be_written(addresses) {
-            return true;
+    /// The result, if the memory is to stay as it is.
+    pub(crate) fn of_protection(addresses: &Range<usize>, protection: c_int) -> Option<c_int> {
+        if protection != libc::PROT_READ && !crate::known::let_constants_be_written(addresses) {
+            return Some(-1);
         }
-        let Some(base) = crate::known::growing_program_in(addresses) else {
-            return true;
-        };
+        let base = crate::known::growing_program_in(addresses)?;
         let holds_all = |it: &Range<usize>| {
             base + it.start <= addresses.start && addresses.end <= base + it.end
         };
         if addresses.is_empty() || VARIABLES.iter().any(holds_all) {
-            return true;
+            return None;
         }
         if holds_all(&UNCHANGING) && protection & !libc::PROT_WRITE == libc::PROT_READ {
-            return false;
+            return Some(0);
         }
         retire(&|it| it == base);
         wait_for_step_aside();
-        true
+        None
     }
 
     pub(crate) fn of_handler(handler: usize) {

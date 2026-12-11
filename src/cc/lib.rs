@@ -55,7 +55,7 @@ pub use entries::Engine;
 pub use features::this_machine_is;
 pub use features::{this_machine_has, this_machine_has_avx2};
 pub use float::{float_from_half, half_from_double, half_from_long_double};
-pub use link::{BYTES_OF_PROGRAM, EXECUTABLE, UNCHANGING, VARIABLES};
+pub use link::{BYTES_OF_PROGRAM, EXECUTABLE, START_OF_SEALED, UNCHANGING, VARIABLES};
 pub use object::{name_and_number_and_library, name_and_version};
 #[cfg(debug_assertions)]
 pub use opt::debug::debug_optimizer;

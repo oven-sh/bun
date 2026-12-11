@@ -39,6 +39,7 @@ public:
     mutable std::optional<BufferSource::VariantType> label;
 
     Class parametersClass() const final { return Class::RsaOaepParams; }
+    bool tryCopyBuffers() final { return tryCopy(label, m_labelVector); }
 
     const Vector<uint8_t>& labelVector() const
     {

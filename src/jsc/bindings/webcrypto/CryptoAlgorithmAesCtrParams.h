@@ -39,6 +39,7 @@ public:
     size_t length;
 
     Class parametersClass() const final { return Class::AesCtrParams; }
+    bool tryCopyBuffers() final { return tryCopy(counter, m_counterVector); }
 
     const Vector<uint8_t>& counterVector() const
     {

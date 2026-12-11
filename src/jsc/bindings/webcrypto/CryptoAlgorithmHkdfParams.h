@@ -61,7 +61,10 @@ public:
         return m_infoVector;
     }
 
+    size_t infoLength() const { return m_infoVector.isEmpty() ? info.length() : m_infoVector.size(); }
+
     Class parametersClass() const final { return Class::HkdfParams; }
+    bool tryCopyBuffers() final { return tryCopy(salt, m_saltVector) && tryCopy(info, m_infoVector); }
 
     CryptoAlgorithmHkdfParams isolatedCopy() const
     {

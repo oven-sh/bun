@@ -41,6 +41,7 @@ public:
     mutable std::optional<uint8_t> tagLength;
 
     Class parametersClass() const final { return Class::AesGcmParams; }
+    bool tryCopyBuffers() final { return tryCopy(iv, m_ivVector) && tryCopy(additionalData, m_additionalDataVector); }
 
     const Vector<uint8_t>& ivVector() const
     {

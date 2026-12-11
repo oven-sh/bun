@@ -25,8 +25,10 @@
 
 #pragma once
 
+#include "BufferSource.h"
 #include "CryptoAlgorithmIdentifier.h"
 #include <wtf/TypeCasts.h>
+#include <wtf/Vector.h>
 #include <wtf/text/WTFString.h>
 
 #if ENABLE(WEB_CRYPTO)
@@ -66,6 +68,21 @@ public:
     virtual ~CryptoAlgorithmParameters() = default;
 
     virtual Class parametersClass() const { return Class::None; }
+
+    // Makes the copies that the *Vector() accessors of Encrypt, Decrypt and DeriveBits parameters make on first use.
+    // Call it once, before them.
+    [[nodiscard]] virtual bool tryCopyBuffers() { return true; }
+
+protected:
+    static bool tryCopy(const BufferSource& from, Vector<uint8_t>& to)
+    {
+        return to.tryAppend(std::span { from.data(), from.length() });
+    }
+
+    static bool tryCopy(const std::optional<BufferSource::VariantType>& from, Vector<uint8_t>& to)
+    {
+        return !from || tryCopy(BufferSource { BufferSource::VariantType { *from } }, to);
+    }
 };
 
 } // namespace WebCore

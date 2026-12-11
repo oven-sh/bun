@@ -653,6 +653,15 @@ static std::optional<Vector<uint8_t>> copyToVector(BufferSource&& data, Ref<Defe
     return Vector<uint8_t> { std::span { data.data(), data.length() } };
 }
 
+// For a method that runs script between normalizing the algorithm and using it.
+static bool copyBuffers(CryptoAlgorithmParameters& params, DeferredPromise& promise)
+{
+    if (params.tryCopyBuffers())
+        return true;
+    promise.reject(OperationError, "Input data is too large"_s);
+    return false;
+}
+
 static bool isSupportedExportKey(CryptoAlgorithmIdentifier identifier)
 {
     switch (identifier) {
@@ -1047,6 +1056,8 @@ void SubtleCrypto::deriveKey(JSC::JSGlobalObject& state, AlgorithmIdentifier&& a
         return;
     }
     auto params = paramsOrException.releaseReturnValue();
+    if (!copyBuffers(*params, promise.get()))
+        return;
 
     auto importParamsOrException = normalizeCryptoAlgorithmParameters(state, derivedKeyType, Operations::ImportKey);
     RETURN_IF_EXCEPTION(scope, void());
@@ -1413,8 +1424,6 @@ void SubtleCrypto::wrapKey(JSC::JSGlobalObject& state, KeyFormat format, CryptoK
             // get() peeks the map's Ref as a raw pointer; the JWK error paths below remove that
             // Ref before rejecting, so hold our own reference like the unwrapKey callback does.
             if (RefPtr promise = weakThis->m_pendingPromises.get(index)) {
-                auto& vm = promise->globalObject()->vm();
-                auto scope = DECLARE_THROW_SCOPE(vm);
                 Vector<uint8_t> bytes;
                 switch (format) {
                 case SubtleCrypto::KeyFormat::Spki:
@@ -1426,19 +1435,7 @@ void SubtleCrypto::wrapKey(JSC::JSGlobalObject& state, KeyFormat format, CryptoK
                     bytes = std::get<Vector<uint8_t>>(key);
                     break;
                 case SubtleCrypto::KeyFormat::Jwk: {
-                    // FIXME: Converting to JS just to JSON-Stringify seems inefficient. We should find a way to go directly from the struct to JSON.
-                    auto jwk = toJS<IDLDictionary<JsonWebKey>>(*(promise->globalObject()), *(promise->globalObject()), WTF::move(std::get<JsonWebKey>(key)));
-                    if (scope.exception()) [[unlikely]] {
-                        weakThis->m_pendingPromises.remove(index);
-                        promise->reject(Exception { ExistingExceptionError });
-                        return;
-                    }
-                    String jwkString = JSONStringify(promise->globalObject(), jwk, 0);
-                    if (scope.exception()) [[unlikely]] {
-                        weakThis->m_pendingPromises.remove(index);
-                        promise->reject(Exception { ExistingExceptionError });
-                        return;
-                    }
+                    String jwkString = convertDictionaryToJSON(std::get<JsonWebKey>(key));
                     // AES-KW (RFC 3394) can only wrap plaintext whose length is a multiple of
                     // 8 bytes. A serialized JWK usually isn't, so pad it with trailing spaces,
                     // which JSON.parse ignores when the key is unwrapped. This matches Node.js.
@@ -1446,7 +1443,7 @@ void SubtleCrypto::wrapKey(JSC::JSGlobalObject& state, KeyFormat format, CryptoK
                     size_t paddedSize = jwkUTF8 ? jwkUTF8->bytes().size() : 0;
                     if (wrappingKey->algorithmIdentifier() == CryptoAlgorithmIdentifier::AES_KW)
                         paddedSize = roundUpToMultipleOf(8, paddedSize);
-                    if (!jwkUTF8 || paddedSize > Bun::maxVectorSize<uint8_t>() || !bytes.tryReserveInitialCapacity(paddedSize)) [[unlikely]] {
+                    if (jwkString.isNull() || !jwkUTF8 || paddedSize > Bun::maxVectorSize<uint8_t>() || !bytes.tryReserveInitialCapacity(paddedSize)) [[unlikely]] {
                         weakThis->m_pendingPromises.remove(index);
                         promise->reject(OperationError, "Input data is too large"_s);
                         return;
@@ -1470,10 +1467,10 @@ void SubtleCrypto::wrapKey(JSC::JSGlobalObject& state, KeyFormat format, CryptoK
                     // The 11 December 2014 version of the specification suggests we should perform the following task asynchronously:
                     // https://www.w3.org/TR/WebCryptoAPI/#SubtleCrypto-method-wrapKey
                     // It is not beneficial for less time consuming operations. Therefore, we perform it synchronously.
-                    RELEASE_AND_RETURN(scope, wrapAlgorithm->wrapKey(wrappingKey.get(), WTF::move(bytes), WTF::move(callback), WTF::move(exceptionCallback)));
+                    return wrapAlgorithm->wrapKey(wrappingKey.get(), WTF::move(bytes), WTF::move(callback), WTF::move(exceptionCallback));
                 }
                 // The following operation should be performed asynchronously.
-                RELEASE_AND_RETURN(scope, wrapAlgorithm->encrypt(*wrapParams, WTF::move(wrappingKey), WTF::move(bytes), WTF::move(callback), WTF::move(exceptionCallback), *context, workQueue));
+                wrapAlgorithm->encrypt(*wrapParams, WTF::move(wrappingKey), WTF::move(bytes), WTF::move(callback), WTF::move(exceptionCallback), *context, workQueue);
             }
         }
     };
@@ -1510,6 +1507,8 @@ void SubtleCrypto::unwrapKey(JSC::JSGlobalObject& state, KeyFormat format, Buffe
         isDecryption = true;
     }
     auto unwrapParams = unwrapParamsOrException.releaseReturnValue();
+    if (!copyBuffers(*unwrapParams, promise.get()))
+        return;
 
     auto unwrappedKeyAlgorithmOrException = normalizeCryptoAlgorithmParameters(state, unwrappedKeyAlgorithmIdentifier, Operations::ImportKey);
     RETURN_IF_EXCEPTION(scope, void());
@@ -1554,6 +1553,10 @@ void SubtleCrypto::unwrapKey(JSC::JSGlobalObject& state, KeyFormat format, Buffe
     auto callback = [index, weakThis, format, importAlgorithm, unwrappedKeyAlgorithm = crossThreadCopyImportParams(*unwrappedKeyAlgorithm), extractable, keyUsagesBitmap](const Vector<uint8_t>& bytes) mutable {
         if (weakThis) {
             if (RefPtr promise = weakThis->m_pendingPromises.get(index)) {
+                if (promise->isSuspended()) {
+                    weakThis->m_pendingPromises.remove(index);
+                    return;
+                }
                 auto& state = *(promise->globalObject());
                 auto& vm = state.vm();
                 JSLockHolder locker(vm);
@@ -1582,6 +1585,9 @@ void SubtleCrypto::unwrapKey(JSC::JSGlobalObject& state, KeyFormat format, Buffe
                         promise->reject(DataError, "WrappedKey cannot be converted to a JSON object"_s);
                         return;
                     }
+                    // It has no member that script has defined on a prototype. Its arrays need their iterator.
+                    if (auto* object = jwkObject.getObject())
+                        object->setPrototypeDirect(vm, jsNull());
                     auto jwk = convert<IDLDictionary<JsonWebKey>>(state, jwkObject);
                     if (scope.exception()) [[unlikely]] {
                         weakThis->m_pendingPromises.remove(index);

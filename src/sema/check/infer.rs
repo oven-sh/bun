@@ -1796,7 +1796,8 @@ impl<'p, 's> Checker<'p, 's> {
             true => source,
             false => self.reduced_apparent_type(source),
         };
-        let sm = match self.is_union(source) {
+        // The members of a mapped type or of a reverse mapped type are also resolved by the first lookup, and not before.
+        let sm = match self.is_union(source) || self.is_mapped_or_reverse_mapped_type(source) {
             true => None,
             false => self.members(source),
         };
@@ -1886,6 +1887,12 @@ impl<'p, 's> Checker<'p, 's> {
         if !self.is_object_type(target) {
             return;
         }
+        // A lookup of a property is all that resolves the members of a mapped source or of a reverse mapped source.
+        if self.is_mapped_or_reverse_mapped_type(source)
+            && (self.members(target)).is_some_and(|tm| tm.shape().props.is_empty())
+        {
+            return;
+        }
         let (Some(sm), Some(tm)) = (self.members(source), self.members(target)) else {
             return;
         };
@@ -1913,8 +1920,9 @@ impl<'p, 's> Checker<'p, 's> {
         construct: bool,
     ) {
         // FOR SPEED: few object types have signatures, and `signatures` stores a list for every
-        // type it's called with.
+        // type it's called with. It doesn't resolve the members of a mapped type or of a reverse mapped type.
         if self.is_object_type(source)
+            && !self.is_mapped_or_reverse_mapped_type(source)
             && self
                 .members(source)
                 .is_some_and(|members| !members.has_signatures_of_kind(construct))
@@ -2144,7 +2152,21 @@ impl<'p, 's> Checker<'p, 's> {
             true => target,
             false => self.reduced_apparent_type_as_object(target),
         };
-        let (Some(sm), Some(tm)) = (self.members(source), self.structured_members(apparent)) else {
+        let (sm, tm) = match self.is_mapped_or_reverse_mapped_type(source) {
+            false => (self.members(source), self.structured_members(apparent)),
+            // `inferFromSignatures` hasn't resolved the members of such a source. `isObjectTypeWithInferableIndex` resolves
+            // those of a mapped type, after the target's. Only an index signature of the target resolves those of a reverse
+            // mapped type.
+            true => {
+                let tm = self.structured_members(apparent);
+                let has_index_infos = tm.is_some_and(|tm| !tm.index_infos().is_empty());
+                if !has_index_infos && !self.is_mapped_type(source) {
+                    return;
+                }
+                (self.members(source), tm)
+            }
+        };
+        let (Some(sm), Some(tm)) = (sm, tm) else {
             return;
         };
         if tm.index_infos().is_empty() {

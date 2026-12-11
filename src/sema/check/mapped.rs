@@ -1541,9 +1541,15 @@ impl<'p, 's> Checker<'p, 's> {
     /// `getUnionIndexInfos`. Returns the first member's index signatures whose keys all the other
     /// members have too. A tuple has the index signature of an array of all its elements.
     pub(super) fn union_index_infos(&mut self, parts: &[TypeId]) -> SmallVec<[IndexInfo; 2]> {
-        let mut all = Vec::with_capacity(parts.len());
+        // `Err`: a mapped type or a reverse mapped type after the first member. `resolveUnionTypeMembers` hasn't resolved
+        // its members for its signatures, and it is asked for a key only if every member before it has that key.
+        let mut all: Vec<Result<Members<'p>, TypeId>> = Vec::with_capacity(parts.len());
         for &part in parts {
             let apparent = self.apparent_type(part);
+            if !all.is_empty() && self.is_mapped_or_reverse_mapped_type(apparent) {
+                all.push(Err(apparent));
+                continue;
+            }
             let Some(members) = self.structured_members(apparent) else {
                 return SmallVec::new();
             };
@@ -1551,20 +1557,34 @@ impl<'p, 's> Checker<'p, 's> {
             if all.is_empty() && members.index_infos().is_empty() {
                 return SmallVec::new();
             }
-            all.push(members);
+            all.push(Ok(members));
         }
         let mut infos = SmallVec::new();
-        let Some(first) = all.first() else {
+        let Some(&Ok(first)) = all.first() else {
             return infos;
         };
         'infos: for info in first.index_infos() {
-            let mut values = Vec::with_capacity(all.len());
-            let mut readonly = false;
-            for members in &all {
+            let mut same_key = Vec::with_capacity(all.len());
+            for i in 0..all.len() {
+                let members = match all[i] {
+                    Ok(members) => members,
+                    Err(apparent) => {
+                        let Some(members) = self.structured_members(apparent) else {
+                            continue 'infos;
+                        };
+                        all[i] = Ok(members);
+                        members
+                    }
+                };
                 let Some(same) = members.index_infos().iter().find(|i| i.key == info.key) else {
                     continue 'infos;
                 };
-                values.push(self.instantiate(same.value, members.mapper));
+                same_key.push((same, members.mapper));
+            }
+            let mut values = Vec::with_capacity(all.len());
+            let mut readonly = false;
+            for (same, mapper) in same_key {
+                values.push(self.instantiate(same.value, mapper));
                 readonly |= same.readonly;
             }
             infos.push(IndexInfo::new(info.key, self.union(&values), readonly));

@@ -807,7 +807,9 @@ declare module "vitest" {
      * when the test starts, so don't use `id` to tell whether a test has started. A test that `-t` filters out has the
      * mode `"skip"` as soon as it is registered.
      */
-    readonly tasks: readonly ((Omit<RunnerTestCase, "result"> & { result?: RunnerTestCase["result"] }) | SuiteCollector)[];
+    readonly tasks: readonly (
+      (Omit<RunnerTestCase, "result"> & { result?: RunnerTestCase["result"] }) | SuiteCollector
+    )[];
   }
 
   export const TestRunner: {

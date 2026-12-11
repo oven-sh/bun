@@ -991,10 +991,47 @@ describe.concurrent("TestRunner.getCurrentSuite()", () => {
       runTests(files, ["--todo"]),
     ]);
     expect({ plain: plain.log, filtered: filtered.log, retried: retried.log, todo: todo.log }).toEqual({
-      plain: ["before", "acquire A", "one", "two", "release A", "between", "acquire B", "three", "four", "after", "release B"],
+      plain: [
+        "before",
+        "acquire A",
+        "one",
+        "two",
+        "release A",
+        "between",
+        "acquire B",
+        "three",
+        "four",
+        "after",
+        "release B",
+      ],
       filtered: ["acquire A", "one", "release A", "between", "after"],
-      retried: ["before", "acquire A", "one", "two", "between", "acquire B", "three", "four", "after", "release B", "release A"],
-      todo: ["before", "acquire A", "one", "pending", "two", "release A", "between", "acquire B", "three", "four", "after", "release B"],
+      retried: [
+        "before",
+        "acquire A",
+        "one",
+        "two",
+        "between",
+        "acquire B",
+        "three",
+        "four",
+        "after",
+        "release B",
+        "release A",
+      ],
+      todo: [
+        "before",
+        "acquire A",
+        "one",
+        "pending",
+        "two",
+        "release A",
+        "between",
+        "acquire B",
+        "three",
+        "four",
+        "after",
+        "release B",
+      ],
     });
     expect([plain.exitCode, filtered.exitCode, retried.exitCode, todo.exitCode]).toEqual([0, 0, 0, 0]);
   });
@@ -1051,7 +1088,15 @@ describe.concurrent("TestRunner.getCurrentSuite()", () => {
     );
     expect({ log, results, exitCode }).toEqual({
       log: ["c,d,block mine 0", "0 in the block first true true"],
-      results: ["(pass) a", "(pass) b", "(pass) c", "(pass) d", "(pass) block > e", "(pass) block > in the block", "(pass) first"],
+      results: [
+        "(pass) a",
+        "(pass) b",
+        "(pass) c",
+        "(pass) d",
+        "(pass) block > e",
+        "(pass) block > in the block",
+        "(pass) first",
+      ],
       exitCode: 0,
     });
   });

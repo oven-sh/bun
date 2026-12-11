@@ -24171,7 +24171,6 @@ export const { length } = d1(tree, state => {});
         a.ts(6,14): error TS4023: Exported variable 'a3' has or is using name 'Literal' from external module "<dir>/m" but cannot be named.
         a.ts(7,14): error TS4023: Exported variable 'a4' has or is using name 'Fn' from external module "<dir>/m" but cannot be named.
         a.ts(8,14): error TS4023: Exported variable 'a5' has or is using name 'New' from external module "<dir>/m" but cannot be named.
-        a.ts(9,14): error TS5088: The inferred type of 'a6' references a type with a cyclic structure which cannot be trivially serialized. A type annotation is necessary.
         a.ts(11,14): error TS4023: Exported variable '{ length }' has or is using name 'Mapped' from external module "<dir>/m" but cannot be named."
       `);
       expect(exitCode).toBe(1);
@@ -24237,8 +24236,9 @@ const t = { k: holder.K };
     });
 
     // Printing a signature with parameters or type parameters creates a scope for them, so the enclosing declaration
-    // inside isn't the variable, and the function's type is written as `typeof` the variable.
-    test("a function in a variable whose return type contains the function's type needs an annotation only if it has no parameters", async () => {
+    // inside isn't the variable, and the function's type is written as `typeof` the variable. Without them the type is
+    // written out, with `any` where it comes to the function's type again. TypeScript 7.1.0-beta reported TS5088 there.
+    test("a function in a variable whose return type contains the function's type needs no annotation", async () => {
       using dir = project({
         "tsconfig.json": JSON.stringify({
           compilerOptions: { ...JSON.parse(tsconfig).compilerOptions, noEmit: false, declaration: true, outDir: "out" },
@@ -24262,12 +24262,8 @@ export const d3 = { v: c3 };
 `,
       });
       const { stdout, exitCode } = await check(dir);
-      expect(stdout).toMatchInlineSnapshot(`
-        "a.ts(11,14): error TS5088: The inferred type of 'c1' references a type with a cyclic structure which cannot be trivially serialized. A type annotation is necessary.
-        a.ts(13,14): error TS5088: The inferred type of 'c2' references a type with a cyclic structure which cannot be trivially serialized. A type annotation is necessary.
-        a.ts(15,14): error TS5088: The inferred type of 'c3' references a type with a cyclic structure which cannot be trivially serialized. A type annotation is necessary."
-      `);
-      expect(exitCode).toBe(1);
+      expect(stdout).toBe("");
+      expect(exitCode).toBe(0);
     });
 
     test("the checks of an interface don't see an augmentation through a re-export that follows a direct augmentation", async () => {

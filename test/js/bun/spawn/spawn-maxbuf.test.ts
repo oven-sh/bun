@@ -184,6 +184,171 @@ describe.each(["stdout", "stderr"] as const)("maxBuffer kills the process after 
   });
 });
 
+// `lazy: true` leaves a pipe unread until JS first reads it, and `maxBuffer`
+// only counts the bytes that are read. A pipe whose `maxBuffer` sets a limit is
+// read from the start, so the limit also holds for output that nothing reads.
+describe.each(["stdout", "stderr"] as const)("maxBuffer kills the process with lazy: true and .%s unread", fd => {
+  const killSignal = isWindows ? "SIGKILL" : "SIGHUP";
+  const killed = { exitCode: null, signalCode: killSignal };
+  // The child writes past `maxBuffer` and then waits. Without the kill it
+  // outlives the test, which times out. It does not wait forever, so that a
+  // failed run leaves no process behind.
+  const spawnLazy = (bytes: number) =>
+    Bun.spawn({
+      cmd: [
+        bunExe(),
+        "-e",
+        `process.${fd}.write(Buffer.alloc(${bytes}, 65).toString()); setTimeout(() => {}, 30_000);`,
+      ],
+      env: bunEnv,
+      stdout: "pipe",
+      stderr: "pipe",
+      lazy: true,
+      maxBuffer: 1000,
+      killSignal,
+    });
+
+  test.concurrent("Bun.spawn (nothing reads)", async () => {
+    await using proc = spawnLazy(300000);
+    await proc.exited;
+    // A late reader still gets what was read up to the limit.
+    const bytes = await proc[fd].bytes();
+    expect(bytes.length).toBeGreaterThan(1000);
+    expect(bytes.length).toBeLessThanOrEqual(1000 + 64 * 1024);
+    expect({ exitCode: proc.exitCode, signalCode: proc.signalCode }).toEqual(killed);
+  });
+
+  test.concurrent("Bun.spawn (getter only)", async () => {
+    await using proc = spawnLazy(300000);
+    expect(proc[fd]).toBeInstanceOf(ReadableStream);
+    await proc.exited;
+    expect({ exitCode: proc.exitCode, signalCode: proc.signalCode }).toEqual(killed);
+  });
+
+  // All of the output fits in the pipe, so the child is not blocked on a write.
+  test.concurrent("Bun.spawn (output smaller than the pipe)", async () => {
+    await using proc = spawnLazy(2000);
+    await proc.exited;
+    expect({ exitCode: proc.exitCode, signalCode: proc.signalCode }).toEqual(killed);
+  });
+});
+
+describe("lazy: true", () => {
+  // More than a pipe holds, so the child ends only if the parent reads.
+  const size = 4 * 1024 * 1024;
+  const spawnLazy = (options: { maxBuffer?: number }) =>
+    Bun.spawn({
+      cmd: [bunExe(), "-e", `process.stdout.write(Buffer.alloc(${size}, 65).toString());`],
+      env: bunEnv,
+      stdout: "pipe",
+      stderr: "inherit",
+      lazy: true,
+      ...options,
+    });
+
+  test.concurrent.each([
+    ["no maxBuffer", {}],
+    ["maxBuffer: Infinity", { maxBuffer: Infinity }],
+  ])("waits for the first read with %s, but not with a maxBuffer that sets a limit", async (_, unlimited) => {
+    await using waiting = spawnLazy(unlimited);
+    await using counted = spawnLazy({ maxBuffer: size * 2 });
+    // `counted` is read from the start, so it ends with no reader.
+    expect(await counted.exited).toBe(0);
+    // `waiting` is blocked on its pipe, so a child that starts only now ends first.
+    await using later = spawnLazy({ maxBuffer: size * 2 });
+    const first = await Promise.race([waiting.exited.then(() => "waiting"), later.exited.then(() => "later")]);
+    expect(first).toBe("later");
+    const [waitingBytes, countedBytes] = await Promise.all([waiting.stdout.bytes(), counted.stdout.bytes()]);
+    expect({ waiting: waitingBytes.length, counted: countedBytes.length }).toEqual({ waiting: size, counted: size });
+    expect(await waiting.exited).toBe(0);
+  });
+});
+
+// With a `maxBuffer` that sets a limit, `lazy: true` is read like `lazy: false`.
+// So the same things keep the process alive, and the pipe is closed at its end.
+describe.each([false, true])("Bun.spawn with a maxBuffer and lazy: %p", lazy => {
+  // The child ends when the stdin that it inherits ends. The parent and the
+  // child share a stderr, so the order of their lines shows which ended first.
+  const spawnParent = (afterSpawn: string) =>
+    Bun.spawn({
+      cmd: [
+        bunExe(),
+        "-e",
+        `const child = Bun.spawn({
+          cmd: [process.execPath, "-e", 'await Bun.stdin.text(); console.error("child ended");'],
+          stdin: "inherit",
+          stdout: "pipe",
+          stderr: "inherit",
+          lazy: ${lazy},
+          maxBuffer: 1000,
+        });
+        ${afterSpawn}
+        process.on("exit", () => console.error("parent ended"));`,
+      ],
+      env: bunEnv,
+      stdin: "pipe",
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+
+  test.concurrent("unref() lets the process end before the child", async () => {
+    await using parent = spawnParent("child.unref();");
+    // The child still waits for the end of stdin, so the parent did not wait for the child.
+    const exitCode = await parent.exited;
+    parent.stdin.end();
+    const [stdout, stderr] = await Promise.all([parent.stdout.text(), parent.stderr.text()]);
+    // On Windows, and with `--no-orphans`, the child ends with the parent and prints nothing.
+    expect(["parent ended\n", "parent ended\nchild ended\n"]).toContain(stderr);
+    expect({ stdout, exitCode }).toEqual({ stdout: "", exitCode: 0 });
+  });
+
+  test.concurrent("a stream that was taken keeps the process alive until its pipe closes", async () => {
+    await using parent = spawnParent("void child.stdout; child.unref();");
+    // The child can end at once. The parent still has to wait for the end of its pipe.
+    parent.stdin.end();
+    const [stdout, stderr, exitCode] = await Promise.all([parent.stdout.text(), parent.stderr.text(), parent.exited]);
+    expect({ stdout, stderr, exitCode }).toEqual({ stdout: "", stderr: "child ended\nparent ended\n", exitCode: 0 });
+  });
+
+  test.concurrent.skipIf(isWindows)("a stream that was taken and never read releases its fd", async () => {
+    const spawns = 20;
+    await using proc = Bun.spawn({
+      cmd: [
+        bunExe(),
+        "-e",
+        `const { readdirSync } = require("fs");
+        const openFds = () => readdirSync(process.platform === "darwin" ? "/dev/fd" : "/proc/self/fd").length;
+        async function once() {
+          const child = Bun.spawn({
+            cmd: ["sh", "-c", "echo hi"],
+            stdin: "ignore",
+            stdout: "pipe",
+            stderr: "ignore",
+            lazy: ${lazy},
+            maxBuffer: 1000,
+          });
+          void child.stdout;
+          await child.exited;
+        }
+        await once();
+        const before = openFds();
+        for (let i = 0; i < ${spawns}; i++) await once();
+        // A pipe can reach its end after the exit of its child.
+        for (let i = 0; i < 100 && openFds() > before; i++) await Bun.sleep(10);
+        console.log(JSON.stringify({ leaked: openFds() - before }));`,
+      ],
+      env: bunEnv,
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    expect(stderr).toBe("");
+    // One fd for each spawn stays open when the end of the pipe is not read.
+    expect(JSON.parse(stdout).leaked).toBeLessThan(spawns / 4);
+    expect(exitCode).toBe(0);
+  });
+});
+
 describe("maxBuffer infinity does not limit the number of bytes", () => {
   const sample = "this is a long example string\n";
   const sample_repeat_count = 10000;

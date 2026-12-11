@@ -510,7 +510,7 @@ impl PosixBufferedReader {
 
     /// Like `start_exclusive_pipe`, but reads nothing until `unpause`.
     pub fn set_exclusive_pipe(&self, ev: EventLoopHandle, pipe: sys::File) {
-        debug_assert!(!self.has_maxbuf(), "only reads charge `maxBuffer`");
+        debug_assert!(!self.has_maxbuf(), "only reads charge a `MaxBuf`");
         self.update_flags(|f| f.insert(ReaderFlags::IS_PAUSED));
         let _ = self.start_exclusive_pipe(ev, pipe);
     }
@@ -1072,7 +1072,7 @@ impl WindowsBufferedReader {
     }
 
     pub fn set_exclusive_pipe(&self, ev: EventLoopHandle, pipe: sys::File) {
-        debug_assert!(!self.has_maxbuf(), "only reads charge `maxBuffer`");
+        debug_assert!(!self.has_maxbuf(), "only reads charge a `MaxBuf`");
         self.set_pipe(Pipe::new_exclusive(ev.loop_().port(), pipe));
     }
 

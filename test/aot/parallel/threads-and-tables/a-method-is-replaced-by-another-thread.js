@@ -65,6 +65,10 @@ const cases = {
   ],
   global: [() => setting, () => store(globalThis, "setting", 2)],
   "absent global": [() => (typeof arrival === "undefined" ? 1 : 2), () => store(globalThis, "arrival", 0)],
+  "own global": [
+    () => ([plain, globalThis].some(object => "mark" in object && Object.hasOwn(object, "mark")) ? 2 : 1),
+    () => store(globalThis, "mark", 0),
+  ],
   "built-in": [() => (btoa("a") === "2" ? 2 : 1), () => (globalThis.btoa = () => "2")],
 };
 

@@ -18,11 +18,15 @@ const { values, positionals } = parseArgs({
   },
 });
 const allocation = ["trees", "temporaries", "survivors", "closures", "exchange"];
-const all = ["compute", ...allocation, "strings", "map", "cache", "locked-cache", "handoff"];
+const all = ["compute", ...allocation, "strings", "map", "cache", "locked-cache", "handoff", "prettier", "react"];
 const directory = mkdtempSync(join(tmpdir(), "bench-threads-"));
 
 function prepare(name, mode, hasThreads) {
-  const source = [`--define=THREADS=${hasThreads}`, join(import.meta.dirname, `${name}.mjs`)];
+  const source = [
+    `--define=THREADS=${hasThreads}`,
+    '--define=process.env.NODE_ENV="production"',
+    join(import.meta.dirname, `${name}.mjs`),
+  ];
   if (mode === "interpreted") {
     const flags = hasThreads ? ["--useJSThreads"] : [];
     const env = hasThreads ? process.env : { ...process.env, BUN_JSC_useBaselineJIT: "0", BUN_JSC_useDFGJIT: "0" };

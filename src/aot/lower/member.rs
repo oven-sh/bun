@@ -252,6 +252,28 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
         Some(self.lower_member_of_answer_below(access, None).0)
     }
 
+    /// `holder` is the receiver of a call. It may have been read before another thread declared it, and `answer` after.
+    fn throw_if_holder_was_unset(
+        &mut self,
+        access: ExprId,
+        key: MemberKey,
+        holder: ValueId,
+        answer: ValueId,
+    ) {
+        let done = self.create_block();
+        let holder = self.split_on_type(holder, TypeTable::UNDEFINED);
+        self.builder
+            .set_frequency(holder.taken, BlockFrequency::Unlikely);
+        self.builder.switch_to(holder.not_taken);
+        self.jump(done);
+        self.builder.switch_to(holder.taken);
+        self.branch_if_nullish(answer, done);
+        let property = self.lower_member_key(key);
+        emit_member_read(self, access, holder.taken_value, property);
+        self.jump(done);
+        self.continue_in(done);
+    }
+
     pub(in crate::lower) fn lower_member_of_answer_below(
         &mut self,
         access: ExprId,
@@ -301,6 +323,9 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
         self.builder.write_variable(result_on_answer, nothing);
         self.jump(join);
         self.builder.switch_to(split.not_taken);
+        if !reads_holder_second && self.file.inputs.options.uses_threads {
+            self.throw_if_holder_was_unset(access, key, base, split.not_taken_value);
+        }
         let read = match member.name {
             Some(_) => {
                 let property = self.lower_member_key(key);

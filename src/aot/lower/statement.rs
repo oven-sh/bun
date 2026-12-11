@@ -74,10 +74,6 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
     pub(crate) fn lower_file_statements(&mut self) {
         let hir = self.file.hir;
         self.count_file_body();
-        if self.file.inputs.options.uses_threads {
-            self.create_sets_of_requires_for_threads();
-            self.create_tickets_of_private_states();
-        }
         for statement in hir.ids(hir.body) {
             if module::is_moved_to_file_start(self.file, statement)
                 && !self.file.decisions().is_dead_stmt(statement)

@@ -14,6 +14,8 @@ const cases = Object.entries({
   "more RegExps than recent entries": ["true,true"],
   "a RegExp that is neither global nor sticky": ["1,1,1,1,5,5,1,1,1,1,5,1"],
   "a literal that is given to a method of a string or of an object": [",0,3,6,9,6/6/9,6/6/9"],
+  "the last store to a contended RegExp": Array(2).fill("2,4,6,6,0,7,1,8,9,5"),
+  "a contended lastIndex never goes back": [0, 0],
   "matches before the first thread": [6, 9, 9],
   "threads that are preempted": [0, 1, 2, 3, 4, 5],
   "other values, collection and freezing": ["cc", 8, true, 8, false],
@@ -27,8 +29,10 @@ const cases = Object.entries({
   "tokenizers that share a RegExp": [3, 6, 9, 11],
 }).map(([name, result]) => [name, JSON.stringify(result)]);
 
-async function run(...cmd: string[]) {
-  const env = cmd.includes("threads that are preempted") ? { ...bunEnv, BUN_JSC_jsThreadCarriers: "1" } : bunEnv;
+const run = (...cmd: string[]) => runWith(bunEnv, ...cmd);
+
+async function runWith(env: typeof bunEnv, ...cmd: string[]) {
+  if (cmd.includes("threads that are preempted")) env = { ...env, BUN_JSC_jsThreadCarriers: "1" };
   await using proc = Bun.spawn({ cmd, env, stderr: "pipe" });
   const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
   return { stdout: stdout.trim(), stderr, exitCode };
@@ -58,5 +62,10 @@ describe.each([
 
   test.each(cases)("%s", async (name, stdout) => {
     expect(await run(executable, name)).toEqual({ stdout, stderr: "", exitCode: 0 });
+  });
+
+  test.each(cases)("striped at the first conflict: %s", async (name, stdout) => {
+    const env = { ...bunEnv, BUN_JSC_contendedWritesToStripeMap: "1" };
+    expect(await runWith(env, executable, name)).toEqual({ stdout, stderr: "", exitCode: 0 });
   });
 });

@@ -1592,10 +1592,7 @@ export default b.declarations(
       deepMatch: deepComparison({ subset: b.object, value: b.object }, { subset: matchedDeeply, value: matchedDeeply }),
       concatArrayBuffers,
       readableStreamToArray: streamConsumer(newArrayOf(b.any)),
-      // A stream whose only chunk is a string settles with a Uint8Array.
-      readableStreamToArrayBuffer: streamConsumer(
-        b.union(b.instance("ArrayBuffer"), b.instance("Uint8Array").exactly).fresh,
-      ),
+      readableStreamToArrayBuffer: streamConsumer(b.instance("ArrayBuffer").fresh),
       readableStreamToBlob: streamConsumer(b.instance("Blob").fresh),
       readableStreamToBytes: streamConsumer(b.instance("Uint8Array").exactly.fresh),
       // The bytes are handed to `FormData.from` when they have arrived, which no program can replace. What the promise finds under `then` above the form may be anything.

@@ -238,12 +238,6 @@ WTF::String withoutUTF8BOM(const WTF::String& string)
     return string;
 }
 
-// Strips twice, like the accumulator's rope path followed by the end() path of the sink pump this replaced.
-static WTF::String stripTextResultBOM(const WTF::String& string)
-{
-    return withoutUTF8BOM(withoutUTF8BOM(string));
-}
-
 size_t utf8ByteLengthWithReplacement(StringView string)
 {
     if (string.isEmpty())
@@ -294,26 +288,24 @@ static JSValue invokeMethod(JSC::VM& vm, JSGlobalObject* globalObject, JSObject*
     RELEASE_AND_RETURN(scope, JSC::call(globalObject, method, callData, object, args));
 }
 
-static JSC::JSUint8Array* encodeStringToUint8Array(JSC::VM& vm, JSGlobalObject* globalObject, JSValue stringValue)
+static RefPtr<JSC::ArrayBuffer> encodeString(JSC::VM& vm, JSGlobalObject* globalObject, JSValue stringValue)
 {
     auto scope = DECLARE_THROW_SCOPE(vm);
     WTF::String string = stringValue.toWTFString(globalObject);
     RETURN_IF_EXCEPTION(scope, nullptr);
     // The same simdutf sizer/writer pair the chunk appender uses: one sizing pass, one
-    // encode straight into the result (no intermediate CString copy). The result is
-    // buffer-backed from birth so a later `.buffer` access never has to change modes.
+    // encode straight into the result (no intermediate CString copy).
     size_t byteLength = utf8ByteLengthWithReplacement(string);
-    RefPtr<JSC::ArrayBuffer> resultBuffer = JSC::ArrayBuffer::tryCreateUninitialized(byteLength, 1);
-    if (!resultBuffer) [[unlikely]] {
+    RefPtr<JSC::ArrayBuffer> buffer = JSC::ArrayBuffer::tryCreateUninitialized(byteLength, 1);
+    if (!buffer) [[unlikely]] {
         throwOutOfMemoryError(globalObject, scope);
         return nullptr;
     }
     if (byteLength) {
-        size_t written = writeUTF8WithReplacement(string, { static_cast<uint8_t*>(resultBuffer->data()), byteLength });
+        size_t written = writeUTF8WithReplacement(string, { static_cast<uint8_t*>(buffer->data()), byteLength });
         ASSERT_UNUSED(written, written == byteLength);
     }
-    auto* structure = globalObject->typedArrayStructureWithTypedArrayType<JSC::TypeUint8>();
-    RELEASE_AND_RETURN(scope, JSC::JSUint8Array::create(globalObject, structure, WTF::move(resultBuffer), 0, byteLength));
+    return buffer;
 }
 
 static bool appendChunkBytes(JSC::VM& vm, JSGlobalObject* globalObject, JSValue chunk, WTF::Vector<uint8_t>& bytes)
@@ -500,8 +492,11 @@ static JSValue convertChunksToArrayBuffer(JSGlobalObject* globalObject, JSValue 
             }
             return JSC::JSArrayBuffer::create(vm, globalObject->arrayBufferStructure(JSC::ArrayBufferSharingMode::Default), WTF::move(copied));
         }
-        if (chunk.isString())
-            RELEASE_AND_RETURN(scope, encodeStringToUint8Array(vm, globalObject, chunk));
+        if (chunk.isString()) {
+            auto encoded = encodeString(vm, globalObject, chunk);
+            RETURN_IF_EXCEPTION(scope, {});
+            return JSC::JSArrayBuffer::create(vm, globalObject->arrayBufferStructure(JSC::ArrayBufferSharingMode::Default), WTF::move(encoded));
+        }
     }
     RELEASE_AND_RETURN(scope, concatenateChunks(vm, globalObject, chunks, /* asUint8Array */ false));
 }
@@ -532,8 +527,13 @@ static JSValue convertChunksToBytes(JSGlobalObject* globalObject, JSValue chunks
             }
             RELEASE_AND_RETURN(scope, JSC::JSUint8Array::create(globalObject, structure, WTF::move(copied), 0, span.size()));
         }
-        if (chunk.isString())
-            RELEASE_AND_RETURN(scope, encodeStringToUint8Array(vm, globalObject, chunk));
+        if (chunk.isString()) {
+            auto encoded = encodeString(vm, globalObject, chunk);
+            RETURN_IF_EXCEPTION(scope, {});
+            // Buffer-backed from birth: a later `.buffer` access never has to change modes.
+            size_t byteLength = encoded->byteLength();
+            RELEASE_AND_RETURN(scope, JSC::JSUint8Array::create(globalObject, structure, WTF::move(encoded), 0, byteLength));
+        }
     }
     RELEASE_AND_RETURN(scope, concatenateChunks(vm, globalObject, chunks, /* asUint8Array */ true));
 }
@@ -579,7 +579,7 @@ static JSValue convertChunksToText(JSGlobalObject* globalObject, JSValue chunksV
         if (chunk.isString()) {
             WTF::String string = asString(chunk)->value(globalObject);
             RETURN_IF_EXCEPTION(scope, {});
-            WTF::String stripped = stripTextResultBOM(string);
+            WTF::String stripped = withoutUTF8BOM(string);
             if (stripped.impl() == string.impl())
                 return chunk;
             RELEASE_AND_RETURN(scope, jsString(vm, stripped));
@@ -632,11 +632,11 @@ static JSValue convertChunksToText(JSGlobalObject* globalObject, JSValue chunksV
             throwOutOfMemoryError(globalObject, scope);
             return {};
         }
-        RELEASE_AND_RETURN(scope, jsString(vm, stripTextResultBOM(joined)));
+        RELEASE_AND_RETURN(scope, jsString(vm, withoutUTF8BOM(joined)));
     }
 
     // Mixed string/binary chunks: drive the shared accumulator so adjacent-string rope
-    // joining, the flush-on-buffer ordering, and both BOM strips stay identical.
+    // joining and the flush-on-buffer ordering stay identical.
     auto* domGlobalObject = defaultGlobalObject(globalObject);
     auto* runtime = JSStreamsRuntime::from(globalObject);
     auto* sink = WebCore::JSBunStandaloneTextSink::create(vm, runtime->standaloneTextSinkStructure(domGlobalObject));
@@ -728,7 +728,7 @@ static JSValue textAccumulatorWrite(JSC::VM& vm, JSGlobalObject* globalObject, J
     return jsNumber(static_cast<double>(byteLength));
 }
 
-// createTextStream.finishInternal (RSI:1463-1501). Only the pure-string rope path strips the leading BOM. See withoutUTF8BOM.
+// createTextStream.finishInternal (RSI:1463-1501). The caller drops the leading BOM.
 static WTF::String finishTextAccumulator(JSC::VM& vm, JSGlobalObject* globalObject, JSC::JSObject* owner, BunTextAccumulator& accumulator)
 {
     auto scope = DECLARE_THROW_SCOPE(vm);
@@ -749,8 +749,6 @@ static WTF::String finishTextAccumulator(JSC::VM& vm, JSGlobalObject* globalObje
             throwOutOfMemoryError(globalObject, scope);
             return WTF::String();
         }
-        if (rope.length() && rope[0] == 0xFEFF)
-            return rope.substring(1);
         return rope;
     }
     // estimatedLength never overcounts the bytes, so an estimate past the limit is final.
@@ -784,8 +782,6 @@ static WTF::String finishTextAccumulator(JSC::VM& vm, JSGlobalObject* globalObje
             throwOutOfMemoryError(globalObject, scope);
             return WTF::String();
         }
-        if (rope[0] == 0xFEFF)
-            rope = rope.substring(1);
         if (!appendUTF8WithinStringLimit(rope, bytes)) [[unlikely]] {
             releaseAccumulated();
             throwOutOfMemoryError(globalObject, scope);
@@ -1212,7 +1208,8 @@ static JSValue convertChunkArrayPromise(JSC::VM& vm, JSGlobalObject* globalObjec
         return arrayResult;
     auto* runtime = JSStreamsRuntime::from(globalObject);
     if (arrayPromise->status() == JSPromise::Status::Fulfilled) {
-        auto convertNow = [&] -> JSPromise* {
+        // These consumers return a promise: a conversion failure is its rejection.
+        RELEASE_AND_RETURN(scope, promiseFromSteps(globalObject, [&] -> JSPromise* {
             auto scope = DECLARE_THROW_SCOPE(vm);
             JSValue converted = convertChunks(globalObject, arrayPromise->result(), kind);
             RETURN_IF_EXCEPTION(scope, nullptr);
@@ -1221,12 +1218,7 @@ static JSValue convertChunkArrayPromise(JSC::VM& vm, JSGlobalObject* globalObjec
             auto* fulfilled = JSPromise::create(vm, globalObject->promiseStructure());
             fulfilled->fulfill(vm, converted);
             return fulfilled;
-        };
-        // Text consumers are promise-returning: a synchronous conversion failure rejects. The buffer
-        // consumers have always thrown it synchronously.
-        if (kind == ChunkArrayConversion::Text)
-            RELEASE_AND_RETURN(scope, promiseFromSteps(globalObject, convertNow));
-        RELEASE_AND_RETURN(scope, convertNow());
+        }));
     }
     JSFunction* onFulfilled = nullptr;
     switch (kind) {

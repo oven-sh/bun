@@ -80,6 +80,7 @@ private:
     }
     void setFullURL(const URL&) final;
     void flushPendingSearchParamsUpdate() const;
+    void takeQueryOfSearchParams() const;
 
     URL m_url;
     RefPtr<URLSearchParams> m_searchParams;

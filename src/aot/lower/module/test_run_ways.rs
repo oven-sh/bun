@@ -6,7 +6,7 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use super::imports::RequestedImport;
 use crate::builtins::RuntimeModule;
 use crate::ir::generated::{ImportPhase, ModuleKind};
-use crate::ir::{BlockId, Edge, TypeTable, ValueId, VariableKey};
+use crate::ir::{BlockId, Edge, ModuleId, TypeTable, ValueId, VariableKey};
 use crate::lower::FunctionLowering;
 use crate::lower::member::PropertyName;
 use crate::modules::{
@@ -1155,15 +1155,7 @@ pub(super) fn emit_behind_stations(
                 lowering.continue_in(split.mocked);
                 split.exports
             }
-            None => {
-                let sees_mock = lowering
-                    .builder
-                    .sees_mock_of(mocked, importer, reader, false);
-                let asks_mock = lowering.create_block();
-                (lowering.builder).branch(sees_mock, Edge::to(asks_mock), Edge::to(next));
-                lowering.continue_in(asks_mock);
-                lowering.builder.mock_seen_by(mocked, importer, reader)
-            }
+            None => lowering.emit_mock_seen_by(mocked, importer, reader, next),
         };
         if asked_by != AskedBy::Statement {
             let key = lowering.file.name_key(name);
@@ -1286,11 +1278,7 @@ pub(super) fn emit_behind_stations(
                 let holder = (lowering.file.fragment).declare_module(ModuleRef::File(holder));
                 let mocked = (lowering.file.fragment).declare_module(ModuleRef::Runtime(module));
                 let reader = reader_through(holder);
-                let sees_mock = lowering.builder.sees_mock_of(mocked, holder, reader, false);
-                let asks_mock = lowering.create_block();
-                (lowering.builder).branch(sees_mock, Edge::to(asks_mock), Edge::to(real));
-                lowering.continue_in(asks_mock);
-                let mock = lowering.builder.mock_seen_by(mocked, holder, reader);
+                let mock = lowering.emit_mock_seen_by(mocked, holder, reader, real);
                 if is_handed_on {
                     let key = lowering.file.name_key(name);
                     let has = lowering.emit_has(mock, PropertyName::Constant(key));
@@ -1327,4 +1315,25 @@ pub(super) fn emit_behind_stations(
         lowering.continue_in(goes_on);
     }
     lowering.builder.read_variable(result)
+}
+
+impl FunctionLowering<'_, '_, '_, '_, '_> {
+    fn emit_mock_seen_by(
+        &mut self,
+        mocked: ModuleId,
+        importer: ModuleId,
+        reader: ModuleId,
+        unmocked: BlockId,
+    ) -> ValueId {
+        if self.file.inputs.options.uses_threads {
+            // The main thread could end the mock between two questions.
+            let mock = self.builder.mock_seen_by(mocked, importer, reader);
+            return self.branch_if_nullish(mock, unmocked);
+        }
+        let sees_mock = self.builder.sees_mock_of(mocked, importer, reader, false);
+        let asks_mock = self.create_block();
+        (self.builder).branch(sees_mock, Edge::to(asks_mock), Edge::to(unmocked));
+        self.continue_in(asks_mock);
+        self.builder.mock_seen_by(mocked, importer, reader)
+    }
 }

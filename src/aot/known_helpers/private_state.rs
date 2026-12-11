@@ -75,10 +75,6 @@ impl FilePrivateStates {
         Some(self.states[*find_by_key(&self.by_creation, creation)? as usize])
     }
 
-    pub fn all(&self) -> &[PrivateState] {
-        &self.states
-    }
-
     pub fn states_of_owner(&self, owner: StateOwner) -> &[PrivateState] {
         let start = self.states.partition_point(|state| state.owner < owner);
         let count = self.states[start..].partition_point(|state| state.owner == owner);

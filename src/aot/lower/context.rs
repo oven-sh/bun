@@ -327,7 +327,6 @@ fn analyze_scopes_of_file(
         find_registries,
         max_captures: inputs.limits.get(LimitId::MaxCaptures) as usize,
         names_lie_on_object_prototype: inputs.names_lie_on_object_prototype(),
-        uses_threads: inputs.options.uses_threads,
     })
 }
 

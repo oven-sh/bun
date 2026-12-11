@@ -115,6 +115,15 @@ pub(crate) struct RuntimeState {
 #[thread_local]
 static RUNTIME_STATE: Cell<*mut RuntimeState> = Cell::new(ptr::null_mut());
 
+/// Before and after a stopped thread works for the collector, whose callbacks can be about the VM of any thread.
+#[unsafe(no_mangle)]
+extern "C" fn Bun__JSThreads__swapStateOfThread() {
+    #[thread_local]
+    static OTHER_STATE: Cell<*mut RuntimeState> = Cell::new(ptr::null_mut());
+    RUNTIME_STATE.swap(&OTHER_STATE);
+    VirtualMachine::swap_thread_locals();
+}
+
 /// This thread's [`RuntimeState`]. Every JS host call runs with one installed.
 #[inline]
 pub(crate) fn runtime_state() -> &'static RuntimeState {

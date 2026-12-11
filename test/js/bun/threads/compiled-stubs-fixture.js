@@ -37,6 +37,12 @@ function lockstep(make, ...fns) {
   return objects;
 }
 
+// Lets two threads go on at the same moment, if both are running.
+function meet(o) {
+  Atomics.add(o, "arrived", 1);
+  for (let spins = 0; spins < 2000 && Atomics.load(o, "arrived") < 2; spins++);
+}
+
 class Point {
   x = 1;
   method() {
@@ -377,6 +383,86 @@ const cases = {
     same(reader.join(), "");
   },
 
+  // Each thread stores to one place and loads the other. At least one of them has to see the other's store.
+  atomicsHaveOneOrder() {
+    // These are reached without a lock, under a lock and as memory.
+    const places = [
+      () => [{ n: 0 }, "n"],
+      () => [hidden(JSON.parse(hidden('{"parsed":0}'))), "parsed"],
+      () => [[0], 0],
+      () => [new Int32Array(1), 0],
+    ];
+    const visit = side => pair => {
+      const [mine, myKey] = pair.places[side];
+      const [theirs, theirKey] = pair.places[1 - side];
+      meet(pair);
+      Atomics.store(mine, myKey, 1);
+      pair.seen[side] = Atomics.load(theirs, theirKey);
+    };
+    const make = i => ({ arrived: 0, places: [places[i & 3](), places[(i >> 2) & 3]()], seen: [0, 0] });
+    for (const { seen } of lockstep(make, visit(0), visit(1))) oneOf(seen[0] + seen[1], 1, 2);
+  },
+
+  newObjectsAreSeenWhole() {
+    const ways = [
+      [(o, value) => (o.field = value), o => o.field],
+      [(o, value) => (o[hidden("extra")] = value), o => o.extra],
+      [(o, value) => (o.list[0] = value), o => o.list[0]],
+      [(o, value) => o.list.push(value), o => o.list[1]],
+      [(o, value) => o.map.set(1, value), o => o.map.get(1)],
+      [(o, value) => o.set(value), o => o.get()],
+      [(o, value) => Atomics.store(o, "field", value), o => Atomics.load(o, "field")],
+    ];
+    lockstep(
+      () => {
+        let variable;
+        return { arrived: 0, field: null, list: [0], map: new Map(), set: v => (variable = v), get: () => variable };
+      },
+      (o, i) => {
+        meet(o);
+        ways[i % ways.length][0](o, { number: i + 0.5, list: [i, { i }], text: "n" + i, closure: () => i });
+      },
+      (o, i) => {
+        const read = ways[i % ways.length][1];
+        meet(o);
+        let value;
+        for (let spins = 0; spins < 500 && !value; spins++) value = read(o);
+        if (!value) return;
+        same(value.closure(), i);
+        same(value.list[1].i, i);
+        same(value.number, i + 0.5);
+        same(value.text, "n" + i);
+      },
+    );
+  },
+
+  // A poll and an access by name would take the posted change themselves, so neither lies between the fill and the conversion.
+  conversionAfterAtomicsSeesNewMethod() {
+    for (let round = 0; round < 8 * scale; round++) {
+      class Base {}
+      class Derived extends Base {
+        x = 1;
+      }
+      const change = { isMade: 0 };
+      const turns = new Int32Array(new SharedArrayBuffer(4));
+      const reader = new Thread(() => {
+        const o = hidden(new Derived());
+        const bytes = new Uint8Array(1 << 22);
+        for (let turn = 0; ; turn++) {
+          Atomics.store(turns, 0, turn);
+          bytes.fill(turn);
+          const isMade = Atomics.load(change, "isMade");
+          const number = o * 1;
+          if (isMade) return number;
+        }
+      });
+      while (Atomics.load(turns, 0) < 30);
+      hidden(Base.prototype).valueOf = () => round;
+      Atomics.add(change, "isMade", 1);
+      same(reader.join(), round);
+    }
+  },
+
   assignedObjectIsPublished() {
     const read = box => {
       for (let k = 0; k < 10; k++) {
@@ -422,6 +508,61 @@ const cases = {
       },
     );
     for (const { copy, added } of boxes) same(Object.keys(copy).sort().join(""), added ? "abcd" : "abc");
+  },
+
+  // A copy in bulk stores the extra properties before the fields. No branch lies between the literal and the assignment.
+  publishedTargetIsAssignedInOrder() {
+    const source = JSON.parse('{"a":1,"b":1,"c":1,"d":1,"e":1,"f":1,"g":1,"h":1,"last":1}');
+    const box = { target: {}, overlaps: 0, isDone: 0 };
+    const publish = hidden(target => void (box.target = target));
+    const reader = new Thread(() => {
+      const fence = new Int32Array(new SharedArrayBuffer(4));
+      while (!Atomics.load(box, "isDone")) {
+        const { target } = box;
+        for (let k = 0; k < 200; k++) {
+          if (!("last" in target)) continue;
+          Atomics.add(fence, 0, 1);
+          same(Atomics.load(target, "h"), 1);
+          if (k) Atomics.add(box, "overlaps", 1);
+          break;
+        }
+      }
+    });
+    for (let i = 0; i < 100_000 * scale && Atomics.load(box, "overlaps") < 4000 * scale; i++) {
+      const target = { a: 0, b: 0, c: 0, d: 0, e: 0, f: 0, g: 0, h: 0 };
+      publish(target);
+      Object.assign(target, source);
+    }
+    Atomics.store(box, "isDone", 1);
+    reader.join();
+  },
+
+  // The loop comes back with a newer table than the one of this thread's last step.
+  loopGoesOnAfterStepsOfAnotherThread() {
+    const keys = Array.from({ length: 40 }, (_, i) => i);
+    const map = new Map(keys.map(key => [key, key]));
+    const set = new Set(keys);
+    function* keysOfMap() {
+      for (const [key] of map) yield key;
+    }
+    function* keysOfSet() {
+      for (const key of set) yield key;
+    }
+    for (const [loop, remove, add] of [
+      [keysOfMap(), key => map.delete(key), key => map.set(key, key)],
+      [keysOfSet(), key => set.delete(key), key => set.add(key)],
+    ]) {
+      const steps = (from, to) => {
+        for (let key = from; key < to; key++) same(loop.next().value, key);
+      };
+      steps(0, 12);
+      new Thread(() => {
+        for (let key = 0; key < 10; key++) remove(key);
+        for (let key = 40; key < 400; key++) add(key);
+        steps(12, 14);
+      }).join();
+      steps(14, 400);
+    }
   },
 
   tablesChangeUnderSteps() {

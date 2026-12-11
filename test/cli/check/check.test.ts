@@ -28507,6 +28507,31 @@ export const v: never = F.x;
       expect(exitCode).toBe(1);
     });
 
+    // TypeScript checks the literal of a literal type the first time that it reads the type, and the check of an expression
+    // starts the count of instantiations over. `F.x["a"]` uses the count up on whether the mapped type is generic, and then
+    // resolves its members, which reads the template. After `1` every key gets its name. After `number` every name is the
+    // error type, which makes a `string` key.
+    test("starts the count of instantiations over at a literal type that it reads for the first time", async () => {
+      using dir = project({
+        "a.ts": `declare class F { static x: { [K in keyof typeof F as (typeof F)[K] & string]: 1 }; }
+export const w = F.x["a"];
+export const v: never = F.x;
+`,
+        "b.ts": `declare class G { static x: { [K in keyof typeof G as (typeof G)[K] & string]: number }; }
+export const w = G.x["a"];
+export const v: never = G.x;
+`,
+      });
+      const { stdout, exitCode } = await check(dir);
+      expect(stdout).toMatchInlineSnapshot(`
+        "a.ts(2,18): error TS2589: Type instantiation is excessively deep and possibly infinite.
+        a.ts(3,14): error TS2322: Type '{ [x: ... & string]: 1; [x: F & string]: 1; }' is not assignable to type 'never'.
+        b.ts(2,18): error TS2589: Type instantiation is excessively deep and possibly infinite.
+        b.ts(3,14): error TS2322: Type '{ [x: string]: number; }' is not assignable to type 'never'."
+      `);
+      expect(exitCode).toBe(1);
+    });
+
     test("reports TS7022 for an assertion's type node in a property initializer that needs the property", async () => {
       using dir = project({
         "a.ts": `declare function one(v: unknown): 1; declare function g0<T>(): 1; declare class G<T> { p: 1 } declare function tag<T>(s: TemplateStringsArray): 1;

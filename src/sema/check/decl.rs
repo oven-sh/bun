@@ -3603,6 +3603,17 @@ impl<'p, 's> Checker<'p, 's> {
     fn type_from_node_uncached(&mut self, file: FileId, node: TypeNodeId) -> TypeId {
         let hir = self.hir(file);
         let scope = self.bound(file).type_scope[node.idx()];
+        // `getTypeFromLiteralTypeNode` checks the literal (`checkExpressionEx`), which begins with
+        // `c.instantiationCount = 0`. `null` isn't checked.
+        if matches!(
+            hir[node].kind,
+            TypeNodeKind::StringLit(_)
+                | TypeNodeKind::NumberLit(_)
+                | TypeNodeKind::BigIntLit { .. }
+                | TypeNodeKind::BoolLit(_)
+        ) {
+            self.reset_instantiation_count();
+        }
         match hir[node].kind {
             TypeNodeKind::Error | TypeNodeKind::Heritage { .. } => TypeId::UNRESOLVED,
             TypeNodeKind::Keyword(k) => match k {

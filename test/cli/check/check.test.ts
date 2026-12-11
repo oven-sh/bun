@@ -30379,6 +30379,39 @@ export const sets = /[\uFFF9-${"\x80"}]/v;
       expect(exitCode).toBe(1);
     });
 
+    // tsc takes seven `<`, `=` or `>` for a conflict marker at the start of a line, and U+2028 and U+2029 end a line.
+    // Anywhere else the seven `>` of `b.ts` close its type arguments, without an error.
+    test("a conflict marker starts a line after U+2028 or U+2029 too", async () => {
+      using dir = project({
+        "a.ts": "class C {\u2028<<<<<<< HEAD\u2028  v = 1;\u2029=======\u2029  v = 2;\u2028>>>>>>> other\u2028}\n",
+        "b.ts": "type B<T> = T;\nexport let y: B<B<B<B<B<B<B<1\u2028>>>>>>> = 1;\n",
+        "c.tsx": "export const x = <div>\u2029<<<<<<< HEAD\n</div>;\n",
+      });
+      const { stdout, exitCode } = await check(dir);
+      expect(stdout).toMatchInlineSnapshot(`
+        "a.ts(2,1): error TS1185: Merge conflict marker encountered.
+        a.ts(4,1): error TS1185: Merge conflict marker encountered.
+        a.ts(6,1): error TS1185: Merge conflict marker encountered.
+        b.ts(3,1): error TS1185: Merge conflict marker encountered.
+        b.ts(4,1): error TS1005: '>' expected.
+        c.tsx(1,23): error TS1005: '</' expected.
+        c.tsx(2,1): error TS1185: Merge conflict marker encountered.
+        c.tsx(3,1): error TS1128: Declaration or statement expected.
+        c.tsx(3,7): error TS1109: Expression expected."
+      `);
+      expect(exitCode).toBe(1);
+    });
+
+    // The `as` with an escape is a name. It makes the parser that recovers from errors read the file.
+    test("seven `>` two spaces into a line close type arguments, and are no conflict marker", async () => {
+      using dir = project({
+        "a.ts": "type A<T> = T;\nexport let \\u0061s: A<A<A<A<A<A<A<1\n  >>>>>>> = 2;\n",
+      });
+      const { stdout, exitCode } = await check(dir);
+      expect(stdout).toMatchInlineSnapshot(`"a.ts(2,12): error TS2322: Type '2' is not assignable to type '1'."`);
+      expect(exitCode).toBe(1);
+    });
+
     test("reads package.json as strict JSON, and uses the last of two duplicate keys", async () => {
       using dir = project({
         "tsconfig.json": `{"compilerOptions": {"strict": true, "noEmit": true, "module": "nodenext", "target": "esnext", "types": [], "skipLibCheck": true}, "files": ["a.ts"]}`,

@@ -52,6 +52,9 @@ struct InboxState {
     refs: i32,
     is_closed: bool,
     mailbox: Option<NonNull<c_void>>,
+    /// The mailbox's `JSThread`. Only a thread with heap access reads it, and the `JSThread` is running until the
+    /// mailbox is taken out.
+    thread: Option<NonNull<c_void>>,
     polled_loop: Option<&'static ThreadLoop>,
 }
 
@@ -61,6 +64,10 @@ struct InboxState {
 unsafe impl Send for InboxState {}
 
 impl Inbox {
+    pub(super) fn thread(&self) -> Option<NonNull<c_void>> {
+        self.state.lock().thread
+    }
+
     /// Gives the task back if the seat is not in use.
     ///
     /// # Safety
@@ -374,13 +381,16 @@ fn close(vm: &VirtualMachine, seat: &Seat) {
 #[unsafe(no_mangle)]
 extern "C" fn Bun__JSThreads__claimEventLoop(
     mailbox: NonNull<c_void>,
-    thread: u64,
+    thread: Option<NonNull<c_void>>,
+    id: u64,
 ) -> *const c_void {
     let seat = seats().current.get();
     seat.is_claimed.set(true);
-    seat.inbox.state.lock().mailbox = Some(mailbox);
+    let mut state = seat.inbox.state.lock();
+    (state.mailbox, state.thread) = (Some(mailbox), thread);
+    drop(state);
     if seat.owner.get() == 0 {
-        seat.owner.set(thread);
+        seat.owner.set(id);
     }
     let vm = VirtualMachine::get();
     vm.owners.add(vm, seat.owner.get(), &seat.inbox);
@@ -455,7 +465,7 @@ fn try_release_inbox(despite_news: bool) -> bool {
     if has_news() && !despite_news {
         return false;
     }
-    state.mailbox = None;
+    (state.mailbox, state.thread) = (None, None);
     seat.is_claimed.set(false);
     seat.owner.set(0);
     if !seats.poller.get().is_in_use() {

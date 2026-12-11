@@ -543,6 +543,25 @@ function staysUnstriped(threads, make, use) {
 }
 
 const casesWithDefaults = {
+  contentionOutlastsEdenCollections() {
+    const map = new Map([[-1, 0]]);
+    const state = { turn: 0 };
+    const before = numberOfStripedTables();
+    onThreads(2, index => {
+      for (let turn = index; turn < 16; turn += 2) {
+        while (Atomics.load(state, "turn") !== turn);
+        for (let key = BigInt(turn * 8); key < turn * 8 + 8; key++) {
+          for (let i = 0n; i < 300n; i++) same(map.get(key + i), undefined);
+          map.set(key, 0);
+        }
+        edenGC();
+        Atomics.add(state, "turn", 1);
+      }
+    });
+    same(numberOfStripedTables() > before, true);
+    same(map.size, 129);
+  },
+
   deadTablesLeaveNoContention() {
     const use = table => {
       for (let key = 0n; key < 40n; key++) {

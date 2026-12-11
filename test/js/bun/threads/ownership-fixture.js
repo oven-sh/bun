@@ -312,7 +312,9 @@ const cases = {
       onThread(async () => {
         const writers = new Set();
         const write = (chunk, encoding, done) => (writers.add(Thread.current.id), done());
-        const session = http2.connect("http://localhost", { createConnection: () => new Duplex({ read: ignore, write }) });
+        const session = http2.connect("http://localhost", {
+          createConnection: () => new Duplex({ read: ignore, write }),
+        });
         await once(session, "connect");
         const stream = quiet(session.request({ ":method": "POST" }));
         for (let i = 0; i < 5; i++) {
@@ -331,7 +333,10 @@ const cases = {
       const state = { left: 4 };
       const start = () => {
         const own = new PassThrough();
-        const child = spawn(...(isWindows ? ["ping", ["-n", "100", "127.0.0.1"]] : ["sleep", ["100"]])).on("close", () => (own.end(), Atomics.sub(state, "left", 1)));
+        const child = spawn(...(isWindows ? ["ping", ["-n", "100", "127.0.0.1"]] : ["sleep", ["100"]])).on(
+          "close",
+          () => (own.end(), Atomics.sub(state, "left", 1)),
+        );
         for (const each of [child, ...child.stdio]) each.unref?.();
         return child.pid;
       };
@@ -395,6 +400,52 @@ const cases = {
     });
     isDone();
     await blocked;
+  },
+
+  async "a read of a body whose owner joins the reader is rejected"() {
+    const deadlock = name =>
+      `Deadlock: the thread that has this ${name} is waiting for this thread to end. Use asyncJoin() instead of join()`;
+    const read = response =>
+      response
+        .text()
+        .catch(error => (error.message === deadlock(response.constructor.name) ? "Deadlock" : error.message));
+    const through = (joins, run) => (joins ? new Thread(through, joins - 1, run).join() : run());
+    let isRequest = false;
+    const streamed = () => {
+      let controller;
+      const body = new ReadableStream({ start: given => void (controller = given) });
+      const made = isRequest ? new Request("http://a/", { method: "POST", body, duplex: "half" }) : new Response(body);
+      return [made, () => (controller.enqueue(new Uint8Array([97])), controller.close())];
+    };
+    const own = async () => {
+      for (const joins of [0, 2]) {
+        for (const order of ["join first", "read first", "owner has begun", "second joiner", "race"]) {
+          for (let round = 0; round < (order === "race" ? 50 : 1); round++) {
+            const [[response, end], hasAsked] = [streamed(), barrier(order === "race" ? 1 : 2)];
+            if (order === "join first") assert.strictEqual(await through(joins + 1, () => read(response)), "Deadlock");
+            else {
+              const reader = new Thread(() => [read(response), hasAsked()][0]);
+              if (order !== "race") hasAsked();
+              // Either joins first.
+              if (order === "second joiner") new Thread(() => void reader.join());
+              while (order === "owner has begun" && !response.bodyUsed) await new Promise(setImmediate);
+              assert.strictEqual(await through(joins, () => reader.join()), "Deadlock");
+            }
+            end();
+            await new Promise(setImmediate);
+            if (order !== "owner has begun") assert.strictEqual(await response.text(), "a");
+          }
+        }
+      }
+
+      // Joins of other Threads, and by other Threads, are no deadlock.
+      const [[response, end], hasAsked] = [streamed(), barrier(2)];
+      const text = onThread(() => through(2, () => [read(response), hasAsked()][0]));
+      through(2, hasAsked);
+      end();
+      assert.strictEqual(await text, "a");
+    };
+    for (isRequest of [false, true]) (await own(), await onThread(own));
   },
 
   async "a download is aborted when its Thread ends"() {

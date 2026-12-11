@@ -1,8 +1,8 @@
 feature Tools "the Bun command line"
   entered-from command-line
   minimum 1000000
-  cxx-function V8 (^|\s)JSC::(rewordAsV8|describeAsV8|createErrorWithV8Message|\w+OfV8)\(
-  cxx-function V8ErrorMessagesInternal (^|\s)JSC::V8ErrorMessagesInternal::\w+\(
+  cxx-function V8 (^|\s)JSC::(rewordAsV8|createErrorWithV8Message|\w+OfV8)\(
+  cxx-function V8ErrorMessagesInternal (^|\s)JSC::V8ErrorMessagesInternal::(?!dataProperty\()\w+\(
   cxx-function ShellCpTask ^core::ptr::drop_glue::<alloc::boxed::Box<bun_runtime::shell::builtins::cp::ShellCpTask>>$
 
 feature Lint "bun lint"

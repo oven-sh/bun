@@ -428,7 +428,6 @@ const witnessed: Record<string, [line: string, witness: string][]> = {
       "every-library-module-runs-under-the-checks.test.ts",
     ],
   ],
-  "internal/repl/history.ts": [["if (IS_COMPILED_AHEAD_OF_TIME) return true;", permitsProcess]],
   "internal/shared.ts": [
     ['if (!IS_COMPILED_AHEAD_OF_TIME && (err as any)?.code === "ERR_ACCESS_DENIED") {', permitsNetwork],
   ],

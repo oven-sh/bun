@@ -69,7 +69,6 @@ const heldByNoExecutable = new Set<string>([
   "internal:bench_runner/cli",
   // an-executable-has-no-permission-model-and-lists-no-active-resources.test.ts
   "internal:process/active_resources",
-  "internal:process/permission",
   // The second text of node:worker_threads evaluates no text, and native code calls no hook of a transferred object in a compiled program.
   "internal:worker/bootstrap",
   "internal:worker/entry",

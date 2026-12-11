@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/node/fs.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 199e9ae6ab42dfcefe71c562a8b2947120127791a382bf915e879f12d1c27fb0.
+// Written against that file with the SHA-256 50115d2e5c8b30cf568d46cd72399e0723d81574a9f65627eafd94172c31c194.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // Hardcoded module "node:fs"

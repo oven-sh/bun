@@ -315,8 +315,6 @@ class ReplHistory {
   }
 
   [kHasWritePermission]() {
-    // The module would bring node:diagnostics_channel into every executable that has node:readline.
-    if (IS_COMPILED_AHEAD_OF_TIME) return true;
     const permission = require("internal/process/permission");
     return !(permission.isEnabled() && permission.has("fs.write", this[kHistoryPath]) === false);
   }

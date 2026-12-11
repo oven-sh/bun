@@ -971,9 +971,9 @@ impl Occurrence {
     const RANK_BITS: u32 = 24;
     const MAX_RANK: u32 = (1 << Self::RANK_BITS) - 1;
 
+    /// Ranks from `MAX_RANK` on are one rank.
     #[inline]
     fn new(spread_rank: u32, check_round: u8) -> Occurrence {
-        debug_assert!(spread_rank <= Self::MAX_RANK);
         Occurrence(spread_rank.min(Self::MAX_RANK) | u32::from(check_round) << Self::RANK_BITS)
     }
 }

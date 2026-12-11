@@ -136,7 +136,11 @@ const ROUND_OF_OVERLOAD_FAILURE: u8 = u8::MAX;
 /// that have its type parameters, which are the other construct signatures of a class. `resolveCall` runs a second
 /// pass if the first one chose nothing, and either pass infers a second time, without
 /// `CheckModeSkipContextSensitive`, for a candidate that is applicable with it.
-fn round_of_inference(earlier_candidates: usize, is_second_pass: bool, is_second_in_pass: bool) -> u8 {
+fn round_of_inference(
+    earlier_candidates: usize,
+    is_second_pass: bool,
+    is_second_in_pass: bool,
+) -> u8 {
     let round =
         earlier_candidates * 4 + usize::from(is_second_pass) * 2 + usize::from(is_second_in_pass);
     round.min(usize::from(ROUND_OF_OVERLOAD_FAILURE) - 1) as u8
@@ -2062,7 +2066,9 @@ impl<'p, 's> Checker<'p, 's> {
                     let mut context =
                         Box::new(Inference::for_params(&type_params, Some(candidate)));
                     context.any_default = self.hir(s.file).is_js;
-                    let earlier = inferred_for.iter().filter(|&&param| param == type_params[0]);
+                    let earlier = inferred_for
+                        .iter()
+                        .filter(|&&param| param == type_params[0]);
                     earlier_candidates = earlier.count();
                     inferred_for.push(type_params[0]);
                     context.round = round_of_inference(earlier_candidates, is_second_pass, false);
@@ -3551,7 +3557,9 @@ impl<'p, 's> Checker<'p, 's> {
         inference_context: Option<&mut Box<Inference>>,
         check_mode: CheckMode,
     ) -> (CheckMode, OutsideInferenceContext) {
-        let round = inference_context.as_ref().map_or(0, |inference| inference.round);
+        let round = inference_context
+            .as_ref()
+            .map_or(0, |inference| inference.round);
         let context =
             inference_context.map(|inference| std::mem::replace(inference, self.spare_inference()));
         let mut check_mode = check_mode | CheckMode::CONTEXTUAL;

@@ -29,9 +29,7 @@ const cases: Record<string, [text: string, errors: string[]]> = {
   ],
   "keyof.ts": [
     `declare function f(x: string): void;\ndeclare function f<S>(o: { [K in keyof S]: { q: S[K]; r: () => keyof S[K] } }): S;\nconst r = f({ x: { q: { a: 1 }, r: () => "a" as const } });\nconst t: { z: 1 } = r;`,
-    [
-      "(4,7): error TS2741: Property 'z' is missing in type '{ x: { a: number; }; }' but required in type '{ z: 1; }'.",
-    ],
+    ["(4,7): error TS2741: Property 'z' is missing in type '{ x: { a: number; }; }' but required in type '{ z: 1; }'."],
   ],
   "new.ts": [
     `declare const C: { new (x: string): void; new <S>(o: ${M}): S };\nnew C({ x: { q: 1, r: () => 1 } });`,
@@ -47,9 +45,7 @@ const cases: Record<string, [text: string, errors: string[]]> = {
   ],
   "nested-mapped.ts": [
     `type Inner<T> = { [J in keyof T]: { q: T[J]; r: () => T[J] extends number ? number : never } };\ndeclare function f(x: string): void;\ndeclare function f<S>(o: { [K in keyof S]: Inner<S[K]> }): S;\nconst r = f({ x: { y: { q: 1, r: () => 1 } } });\nconst t: { z: 1 } = r;`,
-    [
-      "(5,7): error TS2741: Property 'z' is missing in type '{ x: { y: number; }; }' but required in type '{ z: 1; }'.",
-    ],
+    ["(5,7): error TS2741: Property 'z' is missing in type '{ x: { y: number; }; }' but required in type '{ z: 1; }'."],
   ],
   "spread.ts": [
     `${overloads}\ndeclare const e: { z: { q: number; r: () => number } };\ndeclare const e0: {};\nconst r = f({ ...e, x: { ...e0, q: 1, r: () => 1 } });`,

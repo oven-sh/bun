@@ -7,6 +7,7 @@
 #include "headers-handwritten.h"
 #include <JavaScriptCore/ErrorInstanceInlines.h>
 #include <JavaScriptCore/JSNativeStdFunction.h>
+#include <JavaScriptCore/ModuleThreads.h>
 #include <JavaScriptCore/ObjectConstructor.h>
 #include <JavaScriptCore/SimpleMarkingConstraint.h>
 #include <JavaScriptCore/ThreadMemory.h>
@@ -258,6 +259,21 @@ extern "C" void Bun__JSThreads__terminate(VM* vm)
 extern "C" void Bun__JSThreads__waitUntilNoneRuns(VM* vm)
 {
     vm->group()->scheduler().waitUntilNoThreadRuns();
+}
+
+extern "C" uint32_t Bun__JSThreads__countAwaitedImports(VM* vm)
+{
+    return AwaitedImports::count(*vm);
+}
+
+extern "C" bool Bun__JSThreads__findDeadlockOfImports(VM* vm, uint32_t count)
+{
+    return AwaitedImports::sleepAndFindDeadlock(*vm, count);
+}
+
+extern "C" void Bun__JSThreads__giveUpLatestImport(VM* vm)
+{
+    AwaitedImports::giveUpLatest(*vm);
 }
 
 extern "C" void Bun__JSThreads__resume(VM* vm)

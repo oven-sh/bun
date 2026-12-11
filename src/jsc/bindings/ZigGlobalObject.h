@@ -307,6 +307,7 @@ public:
     JSC::JSObject* bunObject() const { return m_bunObject.getInitializedOnMainThread(this); }
 
     uint8_t drainMicrotasks();
+    uint8_t drainMicrotasksImpl();
 
     void handleRejectedPromises();
     size_t holdRejectedPromises();

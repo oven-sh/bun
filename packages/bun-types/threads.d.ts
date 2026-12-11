@@ -48,7 +48,11 @@ declare var Thread: {
   /** The calling thread. */
   readonly current: Thread;
 
-  /** Makes every other thread that uses `object` throw a {@link ConcurrentAccessError}. Returns `object`. */
+  /**
+   * Makes every other thread that uses `object` throw a {@link ConcurrentAccessError}. Returns `object`.
+   *
+   * @throws {TypeError} For a function, a typed array, or a native object such as a `URL`.
+   */
   restrict<T extends object>(object: T): T;
 };
 

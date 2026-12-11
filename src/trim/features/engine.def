@@ -238,3 +238,4 @@ feature OrderRecorder "what --aot-record-order adds: the recorder of an order fi
 
 feature Threads "Thread, Lock, Condition and ThreadLocal"
   entered-from startup
+  cxx-function hasOfSharedObject (^|\s)JSC::AOT::hasOfSharedObject\(

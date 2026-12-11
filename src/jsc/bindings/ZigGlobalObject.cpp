@@ -3664,7 +3664,7 @@ extern "C" [[ZIG_EXPORT(nothrow)]] double JSC__JSGlobalObject__jsDateNow(JSC::JS
 
 // ====================== end conditional builtin globals ======================
 
-uint8_t GlobalObject::drainMicrotasks()
+ALWAYS_INLINE uint8_t GlobalObject::drainMicrotasksImpl()
 {
     auto& vm = this->vm();
     auto scope = DECLARE_TOP_EXCEPTION_SCOPE(vm);
@@ -3738,6 +3738,11 @@ uint8_t GlobalObject::drainMicrotasks()
     }
 
     return 0;
+}
+
+uint8_t GlobalObject::drainMicrotasks()
+{
+    return JSC_CALL_MEMBER_WITH_COPY_FOR_THREADS(drainMicrotasksImpl);
 }
 
 // The Rust event loop's entry to drainMicrotasks() (`EventLoop::exit()` and the

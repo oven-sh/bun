@@ -1578,11 +1578,11 @@ stream._isUint8Array(proxy, callback) [Readable fresh; Readable filled; Readable
 stream._isUint8Array(proxy, proxy, callback) [Readable; Writable; Duplex; Transform]: false
 stream._isUint8Array(signal, proxy) [Readable; Writable; Duplex; Transform]: false
 stream._isUint8Array(stream, proxied options) [Readable; Writable; Duplex; Transform]: false
-stream._uint8ArrayToBuffer(proxy) [Readable fresh; Readable filled; Readable ended; Readable destroyed; Writable fresh; Writable filled; Writable ended; Writable destroyed; Duplex fresh; Duplex filled; Duplex ended; Duplex destroyed; Transform fresh; Transform filled; Transform ended; Transform destroyed]: throws TypeError | buffer, byteOffset, byteLength
-stream._uint8ArrayToBuffer(proxy, callback) [Readable fresh; Readable filled; Readable ended; Readable destroyed; Writable fresh; Writable filled; Writable ended; Writable destroyed; Duplex fresh; Duplex filled; Duplex ended; Duplex destroyed; Transform fresh; Transform filled; Transform ended; Transform destroyed]: throws TypeError | buffer, byteOffset, byteLength
-stream._uint8ArrayToBuffer(proxy, proxy, callback) [Readable; Writable; Duplex; Transform]: throws TypeError | first:buffer, first:byteOffset, first:byteLength
-stream._uint8ArrayToBuffer(signal, proxy) [Readable; Writable; Duplex; Transform]: throws TypeError
-stream._uint8ArrayToBuffer(stream, proxied options) [Readable; Writable; Duplex; Transform]: throws TypeError
+stream._uint8ArrayToBuffer(proxy) [Readable fresh; Readable filled; Readable ended; Readable destroyed; Writable fresh; Writable filled; Writable ended; Writable destroyed; Duplex fresh; Duplex filled; Duplex ended; Duplex destroyed; Transform fresh; Transform filled; Transform ended; Transform destroyed]: throws TypeError ERR_INVALID_ARG_TYPE | buffer, byteOffset, byteLength
+stream._uint8ArrayToBuffer(proxy, callback) [Readable fresh; Readable filled; Readable ended; Readable destroyed; Writable fresh; Writable filled; Writable ended; Writable destroyed; Duplex fresh; Duplex filled; Duplex ended; Duplex destroyed; Transform fresh; Transform filled; Transform ended; Transform destroyed]: throws TypeError ERR_INVALID_ARG_TYPE | buffer, byteOffset, byteLength
+stream._uint8ArrayToBuffer(proxy, proxy, callback) [Readable; Writable; Duplex; Transform]: throws TypeError ERR_INVALID_ARG_TYPE | first:buffer, first:byteOffset, first:byteLength
+stream._uint8ArrayToBuffer(signal, proxy) [Readable; Writable; Duplex; Transform]: throws TypeError ERR_INVALID_ARG_TYPE
+stream._uint8ArrayToBuffer(stream, proxied options) [Readable; Writable; Duplex; Transform]: throws TypeError ERR_INVALID_ARG_TYPE
 stream.isDestroyed(proxy) [Readable fresh; Readable filled; Readable ended]: false | _readableState, _writableState, _readableState, destroyed, _readableState, _readableState, [nodejs.stream.destroyed]
 stream.isDestroyed(proxy) [Readable destroyed]: true | _readableState, _writableState, _readableState, destroyed, _readableState, _readableState
 stream.isDestroyed(proxy) [Writable fresh; Writable filled]: false | _readableState, _writableState, _writableState, _readableState, destroyed, _writableState, _writableState, [nodejs.stream.destroyed]

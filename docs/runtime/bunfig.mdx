@@ -1320,7 +1320,7 @@ By default, Bun prepends `$PATH` with a `node` symlink that points to the `bun` 
 
 A script that runs `node` runs `bun` instead, with no changes to the script. This works recursively, so a script that runs another script that runs `node` also runs `bun`. The alias also applies to shebangs that point to `node`.
 
-The lifecycle scripts of `bun install`, `bun publish` and `bun pm` run with Node.js if `node` is in your `$PATH`, unless you set this to `true` or pass `--bun`.
+The lifecycle scripts of `bun publish` and `bun pm` run with Node.js if `node` is in your `$PATH`, unless you set this to `true` or pass `--bun`. Those of `bun install` do too, but this option does not apply to them.
 
 To run scripts and executables with Node.js, set it to `false`:
 

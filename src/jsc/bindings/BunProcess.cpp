@@ -2020,7 +2020,7 @@ static JSValue callLazyProcessBuilder(VM& vm, JSC::JSGlobalObject* globalObject,
         if (JSC::AOT::isFunctionDisallowed(function))
             return {};
         (void)scope.tryClearException();
-        Zig::GlobalObject::reportUncaughtExceptionAtEventLoop(globalObject, exception);
+        Bun__reportError(globalObject, JSValue::encode(exception));
         RETURN_IF_EXCEPTION(scope, jsUndefined());
         return jsUndefined();
     }
@@ -3123,7 +3123,7 @@ __attribute__((minsize)) static JSValue constructProcessConfigObject(VM& vm, JSO
     JSC::JSArray* shareableBuiltins = JSC::constructEmptyArray(globalObject, nullptr);
     if (auto* exception = scope.exception()) [[unlikely]] {
         (void)scope.tryClearException();
-        Zig::GlobalObject::reportUncaughtExceptionAtEventLoop(globalObject, exception);
+        Bun__reportError(globalObject, JSValue::encode(exception));
         RETURN_IF_EXCEPTION(scope, JSC::jsUndefined());
         return JSC::jsUndefined();
     }
@@ -3264,7 +3264,7 @@ static JSValue constructNodeWorkerStdioStream(JSC::JSGlobalObject* globalObject,
         if (JSC::AOT::isFunctionDisallowed(getStream))
             return {};
         (void)scope.tryClearException();
-        Zig::GlobalObject::reportUncaughtExceptionAtEventLoop(globalObject, exception);
+        Bun__reportError(globalObject, JSValue::encode(exception));
         RETURN_IF_EXCEPTION(scope, jsUndefined());
         return jsUndefined();
     }
@@ -4045,7 +4045,7 @@ static JSValue constructStdioWriteStream(JSC::JSGlobalObject* globalObject, JSC:
         if (!exception)
             return stream;
         (void)scope.tryClearException();
-        Zig::GlobalObject::reportUncaughtExceptionAtEventLoop(globalObject, exception);
+        Bun__reportError(globalObject, JSValue::encode(exception));
         RETURN_IF_EXCEPTION(scope, jsUndefined());
         return jsUndefined();
     }
@@ -4063,7 +4063,7 @@ static JSValue constructStdioWriteStream(JSC::JSGlobalObject* globalObject, JSC:
         if (JSC::AOT::isFunctionDisallowed(getStdioWriteStream))
             return {};
         (void)scope.tryClearException();
-        Zig::GlobalObject::reportUncaughtExceptionAtEventLoop(globalObject, exception);
+        Bun__reportError(globalObject, JSValue::encode(exception));
         RETURN_IF_EXCEPTION(scope, jsUndefined());
         return jsUndefined();
     }
@@ -4206,7 +4206,7 @@ static JSValue constructStdin(VM& vm, JSObject* processObject)
         if (JSC::AOT::isFunctionDisallowed(getStdinStream))
             return {};
         (void)scope.tryClearException();
-        Zig::GlobalObject::reportUncaughtExceptionAtEventLoop(globalObject, exception);
+        Bun__reportError(globalObject, JSValue::encode(exception));
         RETURN_IF_EXCEPTION(scope, jsUndefined());
         return jsUndefined();
     }
@@ -5518,7 +5518,7 @@ static JSValue Process_stubEmptyArray(VM& vm, JSObject* processObject)
     JSC::JSArray* array = JSC::constructEmptyArray(processObject->globalObject(), nullptr);
     if (auto* exception = scope.exception()) [[unlikely]] {
         (void)scope.tryClearException();
-        Zig::GlobalObject::reportUncaughtExceptionAtEventLoop(processObject->globalObject(), exception);
+        Bun__reportError(processObject->globalObject(), JSValue::encode(exception));
         RETURN_IF_EXCEPTION(scope, {});
         return JSC::jsUndefined();
     }
@@ -5691,7 +5691,7 @@ static JSValue constructMainModuleProperty(VM& vm, JSObject* processObject)
         JSValue mainModule = Bun::mainModuleOfExecutable(globalObject);
         if (auto* exception = scope.exception()) [[unlikely]] {
             (void)scope.tryClearException();
-            Zig::GlobalObject::reportUncaughtExceptionAtEventLoop(globalObject, exception);
+            Bun__reportError(globalObject, JSValue::encode(exception));
             RETURN_IF_EXCEPTION(scope, {});
             return JSC::jsUndefined();
         }
@@ -5702,7 +5702,7 @@ static JSValue constructMainModuleProperty(VM& vm, JSObject* processObject)
     JSValue mainValue = bun->get(globalObject, builtinNames.mainPublicName());
     if (auto* exception = scope.exception()) [[unlikely]] {
         (void)scope.tryClearException();
-        Zig::GlobalObject::reportUncaughtExceptionAtEventLoop(globalObject, exception);
+        Bun__reportError(globalObject, JSValue::encode(exception));
         RETURN_IF_EXCEPTION(scope, {});
         return JSC::jsUndefined();
     }
@@ -5710,7 +5710,7 @@ static JSValue constructMainModuleProperty(VM& vm, JSObject* processObject)
     JSValue mainModule = requireMap->get(globalObject, mainValue);
     if (auto* exception = scope.exception()) [[unlikely]] {
         (void)scope.tryClearException();
-        Zig::GlobalObject::reportUncaughtExceptionAtEventLoop(globalObject, exception);
+        Bun__reportError(globalObject, JSValue::encode(exception));
         RETURN_IF_EXCEPTION(scope, {});
         return JSC::jsUndefined();
     }
@@ -5788,7 +5788,7 @@ JSValue Process::constructNextTickFn(JSC::VM& vm, Zig::GlobalObject* globalObjec
         if (JSC::AOT::isFunctionDisallowed(initializer))
             return {};
         (void)scope.tryClearException();
-        Zig::GlobalObject::reportUncaughtExceptionAtEventLoop(globalObject, exception);
+        Bun__reportError(globalObject, JSValue::encode(exception));
         RETURN_IF_EXCEPTION(scope, {});
         return JSC::jsUndefined();
     }

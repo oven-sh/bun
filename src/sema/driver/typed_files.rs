@@ -1668,7 +1668,7 @@ impl<'a, 's> Syntax<'a, 's> {
             };
             let Some(&variable) = variables
                 .get(self.word(object.pos))
-                .filter(|_| matches!(self.word(callee.pos), b"__export" | b"__exportGetters"))
+                .filter(|_| matches!(self.word(callee.pos), b"__export" | b"__exportSetters"))
             else {
                 continue;
             };

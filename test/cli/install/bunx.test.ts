@@ -1608,12 +1608,12 @@ it.skipIf(!isWindows)("should not crash on corrupted .bunx file with missing quo
   const corruptedData = Buffer.concat([binPath, corruptedQuote, nullChar, shebang, binLen, argsLen, flags]);
   await writeFile(bunxFile, corruptedData);
 
-  // `bun run tsc` first tries to launch the bin in-process from the .bunx
+  // `bun run --node tsc` first tries to launch the bin in-process from the .bunx
   // metadata (the BunXFastPath). On corrupt metadata it must fall through to
   // spawning tsc.exe, whose standalone copy of the same parser reports the
   // corruption and exits 255; bun then reports that exit like any other bin's.
   const subprocess2 = spawn({
-    cmd: [bunExe(), "run", "tsc", "--version"],
+    cmd: [bunExe(), "run", "--node", "tsc", "--version"],
     cwd: x_dir,
     stdout: "pipe",
     stderr: "pipe",

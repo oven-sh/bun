@@ -29,7 +29,7 @@ export const themselves = (names: string) => Object.fromEntries(names.split(" ")
 
 export const obeyed: Record<string, string[]> = {
   ...themselves(
-    "--silent --version -v --revision --bun -b --no-orphans --workspaces --parallel --sequential --no-exit-on-error",
+    "--silent --version -v --revision --bun -b --node --no-orphans --workspaces --parallel --sequential --no-exit-on-error",
   ),
   ...themselves("--no-clear-screen --smol --aot-huge-heap --interactive --check --aot"),
   ...themselves(

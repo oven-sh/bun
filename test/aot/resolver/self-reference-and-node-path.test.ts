@@ -67,7 +67,7 @@ const cases: ResolutionCase[] = [
       "self": "main.js",
       "self/feature": "lib/feature.js",
       "self/by-kind": ["esm.mjs", "cjs.cjs"],
-      "self/package.json": "package.json",
+      "self/package.json": null,
       // A subpath that "exports" does not list is not searched for in node_modules/self.
       "self/hidden": null,
       "self/hidden.js": null,

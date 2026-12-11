@@ -4789,7 +4789,7 @@ describe("bundler", () => {
       "/x.js": `export const a = "a"; export const b = "b";`,
     },
     stdout: "a,b",
-    expected: "__exportGetters(exports_x",
+    expected: "__export(exports_x",
   });
 
   itKeepsNamespace("CommonJS", {
@@ -4816,7 +4816,7 @@ describe("bundler", () => {
       "/x.js": `export const a = "a";`,
     },
     stdout: "object\na",
-    expected: "__exportGetters(exports_x",
+    expected: "__export(exports_x",
   });
 
   // A read with no local to bind (`(await import(x)).a`, `require(x).a`) reads
@@ -4833,7 +4833,7 @@ describe("bundler", () => {
       "/x.js": `export let b = 1; export function bump() { b++; }`,
     },
     stdout: "1 1\n2",
-    expected: "__exportGetters(exports_x",
+    expected: "__export(exports_x",
   });
 
   // A local that may hold either namespace, or null.
@@ -4843,7 +4843,7 @@ describe("bundler", () => {
       "/x.js": `export const a = "a";`,
     },
     stdout: "a",
-    expected: "__exportGetters(exports_x",
+    expected: "__export(exports_x",
   });
 
   // `require()` of an ES module reads `__esModule` off the `__toCommonJS()` copy.

@@ -718,7 +718,10 @@ impl RunCommand {
                             replaced = true;
                         }
                         _ if !made_dir => {
-                            let _ = bun_sys::mkdir_w(&nt_dir);
+                            // The temp directory itself need not exist.
+                            let mut utf8 = Vec::new();
+                            strings::to_utf8_append_to_list(&mut utf8, &dir);
+                            let _ = bun_sys::mkdir_recursive(&utf8);
                             made_dir = true;
                         }
                         _ => {

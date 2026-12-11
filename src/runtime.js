@@ -116,13 +116,13 @@ export var __name = (target, name) => {
   return target;
 };
 
-// `__exportGetters` with setters, for `deprecatedNamespaceObjectSetters: true`
+// `__export` with setters, for `deprecatedNamespaceObjectSetters: true`
 var __returnValue = v => v;
 function __exportSetter(name, newValue) {
   this[name] = __returnValue.bind(null, newValue);
 }
 
-export var __export = /* @__PURE__ */ (target, all) => {
+export var __exportSetters = /* @__PURE__ */ (target, all) => {
   for (var name in all)
     __defProp(target, name, {
       get: all[name],
@@ -133,7 +133,7 @@ export var __export = /* @__PURE__ */ (target, all) => {
 };
 
 // ESM export -> CJS export
-export var __exportGetters = /* @__PURE__ */ (target, all) => {
+export var __export = /* @__PURE__ */ (target, all) => {
   for (var name in all)
     __defProp(target, name, {
       get: all[name],

@@ -107,7 +107,7 @@ console.log(
   attempt(() => unmoved.call("text", round)),
   AtTheTop.value,
 );
-// `this` that is written at the top of a module is null in plain Bun. In a value that is assigned behind its class it is the module's own: undefined.
+// `this` that is written at the top of a module is undefined, also in a value that is assigned behind its class.
 console.log(String(AtTheTop.written), String(AtTheTop.inAnArrow), String(this), writtenIn.call("text"));
 
 export {};

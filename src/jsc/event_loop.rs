@@ -1171,7 +1171,8 @@ impl EventLoop {
             // The order spares a program that waits for ref'd work the longer look for unref'd work.
             if vm.is_event_loop_alive_despite_errors() {
                 self.auto_tick();
-            } else if vm.has_work_left() {
+            } else if vm.has_work_left() || crate::cpp::Bun__FFI__hasThreadsafeCallbacks() {
+                // Another thread can call a threadsafe `JSCallback` until it is closed.
                 self.auto_tick_asleep();
             } else if !crate::cpp::Bun__hasJobsForCheckpoint(vm.global()) {
                 return Err(TopLevelWaitError::NothingLeft);

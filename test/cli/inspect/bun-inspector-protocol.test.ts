@@ -104,9 +104,8 @@ test("the protocol snapshot in packages/bun-inspector-protocol matches what bun 
       console.log("hello");
       reportError(new Error("reported"));
       debugger;
-      setInterval(() => {}, 60_000);
-      // The reported error ends the process once the entry point has been evaluated, timers or not.
-      await new Promise(() => {});
+      // The reported error ends the process with this turn of the event loop.
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0);
     `,
     "dep.cjs": `module.exports = 1;`,
   });

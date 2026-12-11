@@ -2,7 +2,7 @@
 
 exports[`Bun.build Bun.write(BuildArtifact) 1`] = `
 "var __defProp = Object.defineProperty;
-var __exportGetters = (target, all) => {
+var __export = (target, all) => {
   for (var name in all)
     __defProp(target, name, {
       get: all[name],
@@ -13,7 +13,7 @@ var __exportGetters = (target, all) => {
 
 // test/bundler/fixtures/trivial/fn.js
 var exports_fn = {};
-__exportGetters(exports_fn, {
+__export(exports_fn, {
   fn: () => fn
 });
 function fn(a) {
@@ -30,7 +30,7 @@ NS.then(({ fn }) => {
 
 exports[`Bun.build outdir + reading out blobs works 1`] = `
 "var __defProp = Object.defineProperty;
-var __exportGetters = (target, all) => {
+var __export = (target, all) => {
   for (var name in all)
     __defProp(target, name, {
       get: all[name],
@@ -41,7 +41,7 @@ var __exportGetters = (target, all) => {
 
 // test/bundler/fixtures/trivial/fn.js
 var exports_fn = {};
-__exportGetters(exports_fn, {
+__export(exports_fn, {
   fn: () => fn
 });
 function fn(a) {
@@ -56,17 +56,17 @@ NS.then(({ fn }) => {
 "
 `;
 
-exports[`Bun.build BuildArtifact properties: hash 1`] = `"km7y5wvg"`;
+exports[`Bun.build BuildArtifact properties: hash 1`] = `"wazenkh2"`;
 
-exports[`Bun.build BuildArtifact properties + entry.naming: hash 1`] = `"0fc5q06t"`;
+exports[`Bun.build BuildArtifact properties + entry.naming: hash 1`] = `"q74mg4x6"`;
 
-exports[`Bun.build BuildArtifact properties sourcemap: hash index.js 1`] = `"km7y5wvg"`;
+exports[`Bun.build BuildArtifact properties sourcemap: hash index.js 1`] = `"wazenkh2"`;
 
 exports[`Bun.build BuildArtifact properties sourcemap: hash index.js.map 1`] = `"00000000"`;
 
 exports[`Bun.build new Response(BuildArtifact) sets content type: response text 1`] = `
 "var __defProp = Object.defineProperty;
-var __exportGetters = (target, all) => {
+var __export = (target, all) => {
   for (var name in all)
     __defProp(target, name, {
       get: all[name],
@@ -77,7 +77,7 @@ var __exportGetters = (target, all) => {
 
 // test/bundler/fixtures/trivial/fn.js
 var exports_fn = {};
-__exportGetters(exports_fn, {
+__export(exports_fn, {
   fn: () => fn
 });
 function fn(a) {

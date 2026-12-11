@@ -3189,9 +3189,9 @@ impl<'l, 'a> LinkerContext<'l, 'a> {
 
     pub(crate) fn export_runtime_function(&self) -> &'static [u8] {
         if self.options.deprecated_namespace_object_setters {
-            b"__export"
+            b"__exportSetters"
         } else {
-            b"__exportGetters"
+            b"__export"
         }
     }
 }

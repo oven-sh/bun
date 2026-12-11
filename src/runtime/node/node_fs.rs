@@ -7008,6 +7008,22 @@ impl NodeFS {
         if args.recursive {
             note_found_on_disk();
             let path = args.path.slice_z(&mut self.sync_error_buf);
+            #[cfg(windows)]
+            let resolved_path;
+            #[cfg(windows)]
+            let path: &ZStr = if paths::root(path.as_bytes()).is_empty()
+                && !matches!(paths::basename(path.as_bytes()), b"." | b"..")
+                && paths::components(path.as_bytes()).any(|part| part == b"..")
+            {
+                // NT relative names cannot walk above the directory handle.
+                let mut cwd_buf = paths::path_buffer_pool::get();
+                let cwd = sys::getcwd_z(&mut cwd_buf)
+                    .map_err(|err| err.with_path(args.path.slice()))?;
+                resolved_path = Path::resolve(&[cwd.as_bytes(), path.as_bytes()]);
+                &resolved_path
+            } else {
+                path
+            };
             if let Err(err) = zig_delete_tree(&sys::Dir::cwd(), path, sys::FileKind::File) {
                 if matches!(err, crate::Error::FileNotFound) {
                     if args.force {

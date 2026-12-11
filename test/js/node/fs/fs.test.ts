@@ -4042,6 +4042,41 @@ describe("rm", () => {
     expect(fs.existsSync(dir)).toBe(false);
   });
 
+  it.if(isWindows)("recursively removes relative paths with parent components", async () => {
+    using dir = tempDir("rm-relative-parent", {
+      "work/fixture.mjs": /* js */ `
+        import assert from "node:assert/strict";
+        import fs from "node:fs";
+        import { promisify } from "node:util";
+
+        const options = { recursive: true };
+        fs.rmSync("../sync", options);
+        await promisify(fs.rm)("../callback", options);
+        await fs.promises.rm(String.raw\`..\\promise\`, options);
+        for (const name of ["../sync", "../callback", "../promise"]) {
+          assert.equal(fs.existsSync(name), false, name);
+        }
+
+        fs.rmSync("../missing", { ...options, force: true });
+        assert.throws(() => fs.rmSync("../missing", options), { code: "ENOENT", syscall: "lstat" });
+        assert.equal(fs.readFileSync("../keep.txt", "utf8"), "keep");
+      `,
+      "sync/sub/file.txt": "",
+      "callback/sub/file.txt": "",
+      "promise/sub/file.txt": "",
+      "keep.txt": "keep",
+    });
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), "fixture.mjs"],
+      cwd: join(String(dir), "work"),
+      env: bunEnv,
+      stderr: "pipe",
+    });
+    const [stderr, exitCode] = await Promise.all([proc.stderr.text(), proc.exited]);
+    expect(stderr).toBe("");
+    expect(exitCode).toBe(0);
+  });
+
   // A recursive rm holds a view of the cwd for the whole walk. On Windows the
   // cwd is a real handle that process.chdir() closes and replaces, and the
   // closed value is reissued to the next object created. That view used to be

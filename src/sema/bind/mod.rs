@@ -1720,7 +1720,7 @@ pub struct BoundIn<S: Storage> {
     /// continues through. A `return` or falling off the end leads here. Sorted by function. See `exit_of`.
     pub exits: S::Few<(FnId, FlowId)>,
     /// Indexed by function. True if `requiresScopeChange` is true for some parameter, in which case
-    /// names in its parameters resolve to variables of its body.
+    /// names in its parameters resolve to variables and functions of its body.
     pub requires_scope_change: S::List<bool>,
     /// `node.Symbol`. For an unnamed function expression and for an arrow function, `NONE` means it
     /// hasn't been created yet. See `symbol_of_expando_initializer`.
@@ -2458,8 +2458,9 @@ impl<S: Storage> BoundIn<S> {
         if (meaning & flags).intersects(SymFlags::TYPE) {
             seen = flags.contains(SymFlags::TYPE_PARAMETER);
         }
-        if (meaning & flags).intersects(SymFlags::VARIABLE) {
-            // A parameter redeclared by a `var` still counts as a parameter.
+        if (meaning & flags).intersects(SymFlags::VARIABLE | SymFlags::FUNCTION) {
+            // A parameter redeclared by a `var` still counts as a parameter. A function never shares
+            // a symbol with a parameter, so it is always in the body.
             let in_body = !flags.contains(SymFlags::PARAMETER);
             // `useOuterVariableScopeInParameter`
             if matches!(from, ScopeKind::Param(_))

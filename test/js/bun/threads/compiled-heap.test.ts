@@ -59,6 +59,10 @@ describe.concurrent("out of memory", () => {
     );
   });
 
+  test("new Thread() throws while the cage is full", async () => {
+    expect(await run([executable, "threads in a full cage"], smallCage)).toEqual(printing(true, "RangeError", 320_000));
+  });
+
   // ASAN does not start under such a limit.
   test.skipIf(!isLinux || isASAN)("new Thread() throws where the limit on address space leaves no room", async () => {
     const limitInKB = Math.ceil(statSync(executable).size / 1024) + 1_600_000;

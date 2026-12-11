@@ -22,6 +22,7 @@ import {
   isASAN,
   isDebug,
   isLinux,
+  isMacOS,
   isRoot,
   isWindows,
   MAX_PATH_BYTES,
@@ -4145,6 +4146,19 @@ describe.concurrent("files", () => {
     ["main", { main: "index.js", files: ["dist"] }, {}, ["dist/a.js", "index.js"]],
     ["main that is ignored", { main: "lib/index.js" }, { ".npmignore": "*" }, ["lib/index.js"]],
     ["browser", { browser: "lib/web.js", files: ["dist"] }, {}, ["dist/a.js", "lib/web.js"]],
+    // The walk finds the same file under its own name.
+    [
+      "main in another letter case",
+      { main: "./Lib/Index.js" },
+      {},
+      ["dist/a.js", "index.js", "lib/index.js", "lib/web.js"],
+    ],
+    [
+      "files in another letter case",
+      { files: ["dist", "Lib/Web.js"] },
+      {},
+      isMacOS || isWindows ? ["dist/a.js", "lib/web.js"] : ["dist/a.js"],
+    ],
     ["main that does not exist", { main: "missing.js", files: ["dist"] }, {}, ["dist/a.js"]],
     ["main that is a directory", { main: "lib", files: ["dist"] }, {}, ["dist/a.js"]],
     [
@@ -4685,6 +4699,7 @@ describe.concurrent(".gitignore/.npmignore", () => {
       [name]: "node_modules\ndist\n",
       "packages/m/package.json": JSON.stringify({ name: "m", version: "1.0.0", main: "dist/index.js" }),
       "packages/m/dist/index.js": indexJs,
+      "packages/m/dist/other.js": indexJs,
       "packages/m/src/index.ts": indexJs,
     });
     const member = join(dir, "packages", "m");
@@ -4694,6 +4709,7 @@ describe.concurrent(".gitignore/.npmignore", () => {
     expect(tarballEntries(join(member, "m-1.0.0.tgz"))).toEqual([
       "package/package.json",
       "package/dist/index.js",
+      "package/dist/other.js",
       "package/src/index.ts",
     ]);
     expect(exitCode).toBe(0);

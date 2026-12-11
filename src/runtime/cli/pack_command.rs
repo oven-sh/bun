@@ -1456,6 +1456,7 @@ fn negation_reaches_below(pattern: &Pattern<'_>, dir_rel: &[u8]) -> bool {
 /// Adds the file at `path`, as written in package.json, if there is one that can be packed.
 fn add_named_file(
     pack_queue: &mut PackQueue,
+    root_dir: &Dir,
     root_path: &[u8],
     path: &[u8],
 ) -> Result<(), AllocError> {
@@ -1470,9 +1471,42 @@ fn add_named_file(
         && bin_kind_without_following_symlinks(root_path, path.as_bytes())
             == bun_sys::FileKind::File
     {
-        pack_queue.add(PackQueueItem { path })?;
+        pack_queue.add(PackQueueItem {
+            path: path_on_disk(root_dir, &path),
+        })?;
     }
     Ok(())
+}
+
+/// `path` with the letter case that the directories have, so that it is the path the walks queue.
+fn path_on_disk(root_dir: &Dir, path: &ZStr) -> ZBox {
+    let mut found: Vec<u8> = Vec::new();
+    for name in strings::split(path.as_bytes(), b"/") {
+        let dir_path = ZBox::from_bytes(if found.is_empty() {
+            b"."
+        } else {
+            found.as_slice()
+        });
+        let mut name_on_disk = name.to_vec();
+        if let Some(dir) = open_dir_if_present(root_dir, &dir_path) {
+            let mut iter = DirIterator::iterate(Fd::from_std_dir(&dir));
+            while let Some(entry) = next_dir_entry(&mut iter, &dir_path) {
+                let entry_name = entry.name.slice_u8();
+                if entry_name == name {
+                    name_on_disk = name.to_vec();
+                    break;
+                }
+                if entry_name.eq_ignore_ascii_case(name) {
+                    name_on_disk = entry_name.to_vec();
+                }
+            }
+        }
+        if !found.is_empty() {
+            found.push(b'/');
+        }
+        found.extend_from_slice(&name_on_disk);
+    }
+    ZBox::from_bytes(&found)
 }
 
 /// Like in npm, `null` is the same as no `files`.
@@ -1536,7 +1570,7 @@ pub(crate) fn published_files(
     // Like npm, pack the entry points whatever `files` and the ignore files say.
     for field in [b"main".as_slice(), b"browser"] {
         if let Some(value) = json_root.get(field).and_then(|it| it.as_string(bump)) {
-            add_named_file(&mut pack_queue, root_path, value)?;
+            add_named_file(&mut pack_queue, root_dir, root_path, value)?;
         }
     }
 
@@ -1568,7 +1602,7 @@ pub(crate) fn published_files(
             Some(parsed) if parsed.flags.contains(PatternFlags::NEGATED) => excludes.push(parsed),
             Some(parsed) => {
                 // Like in npm, nothing excludes a file that is listed by its path.
-                add_named_file(&mut pack_queue, root_path, entry)?;
+                add_named_file(&mut pack_queue, root_dir, root_path, entry)?;
                 includes.push(parsed);
                 trailing_excludes = excludes.len();
             }

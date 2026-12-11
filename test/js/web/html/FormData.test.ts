@@ -1,5 +1,6 @@
 import { describe, expect, it, test } from "bun:test";
-import { bunEnv, bunExe, isASAN, isDebug } from "harness";
+import { bunEnv, bunExe, isASAN, isDebug, tempDir } from "harness";
+import { totalmem } from "os";
 import { join } from "path";
 
 describe("FormData", () => {
@@ -378,6 +379,247 @@ describe("FormData", () => {
         expect(await file.text()).toBe("hello");
       });
     }
+  });
+
+  // A name and a file name are bytes of the body. A NUL byte is one of them.
+  describe("multipart name and filename with a NUL byte", () => {
+    const boundary = "nulname";
+    const contentType = `multipart/form-data; boundary=${boundary}`;
+    const headers = { "Content-Type": contentType };
+    const multipart = (...dispositions: string[]) =>
+      dispositions.map(d => `--${boundary}\r\nContent-Disposition: form-data; ${d}\r\n\r\nv\r\n`).join("") +
+      `--${boundary}--\r\n`;
+    const entriesOf = async (form: FormData | Promise<FormData>) =>
+      [...(await form)].map(([name, value]) => [name, typeof value === "string" ? value : { filename: value.name }]);
+    // @ts-expect-error
+    const fromMultipart: (input: string | Uint8Array | Blob, boundary: string) => FormData = FormData.from;
+    const streamOf = (body: string) =>
+      new ReadableStream({
+        start(controller) {
+          controller.enqueue(new TextEncoder().encode(body));
+          controller.close();
+        },
+      });
+
+    const parsers: [label: string, parse: (body: string) => Promise<unknown[]>][] = [
+      ["Response", body => entriesOf(new Response(body, { headers }).formData())],
+      ["Request", body => entriesOf(new Request("http://localhost/", { method: "POST", body, headers }).formData())],
+      ["Blob", body => entriesOf(new Blob([body], { type: contentType }).formData())],
+      ["FormData.from(string)", body => entriesOf(fromMultipart(body, boundary))],
+      ["FormData.from(bytes)", body => entriesOf(fromMultipart(new TextEncoder().encode(body), boundary))],
+      ["FormData.from(Blob)", body => entriesOf(fromMultipart(new Blob([body]), boundary))],
+      [
+        "Bun.file",
+        async body => {
+          using dir = tempDir("formdata-nul-name", { body });
+          return await entriesOf(Bun.file(join(String(dir), "body"), { type: contentType }).formData());
+        },
+      ],
+      ["Response with a ReadableStream body", body => entriesOf(new Response(streamOf(body), { headers }).formData())],
+      ["Bun.readableStreamToFormData", body => entriesOf(Bun.readableStreamToFormData(streamOf(body), boundary))],
+      [
+        "Bun.serve request",
+        async body => {
+          await using server = Bun.serve({
+            port: 0,
+            fetch: async req => Response.json(await entriesOf(req.formData())),
+          });
+          return (await (await fetch(server.url, { method: "POST", body, headers })).json()) as unknown[];
+        },
+      ],
+    ];
+
+    // NUL alone, first, inside and last, in names of 1 to 9 bytes.
+    const names = ["\0", "a\0b", "\0lead", "abcdef\0", "abc\0defg", "abcdefg\0", "a\0bcde\u00e9", "abcd\0efgh"];
+
+    describe.each(parsers)("%s", (_label, parse) => {
+      it("keeps every name whole and apart", async () => {
+        expect(await parse(multipart(...names.map(name => `name="${name}"`)))).toEqual(names.map(name => [name, "v"]));
+      });
+
+      it("keeps every file name whole", async () => {
+        expect(await parse(multipart(...names.map(name => `name="f"; filename="${name}"`)))).toEqual(
+          names.map(name => ["f", { filename: name }]),
+        );
+      });
+    });
+
+    it("round-trips through new Response(formData)", async () => {
+      const form = new FormData();
+      form.append("a\0b", "v");
+      form.append("a\0c", "w");
+      form.append("\0lead", new File(["x"], "n\0m.txt"));
+      const parsed = await new Response(form).formData();
+      expect(await entriesOf(parsed)).toEqual([
+        ["a\0b", "v"],
+        ["a\0c", "w"],
+        ["\0lead", { filename: "n\0m.txt" }],
+      ]);
+      expect(parsed.has("a\0b")).toBe(true);
+      expect(parsed.get("a\0c")).toBe("w");
+      // The whole file name has the extension that gives the type.
+      expect((parsed.get("\0lead") as File).type).toBe("text/plain;charset=utf-8");
+    });
+
+    it("gives a name the key that the URL-encoded parser gives it", async () => {
+      const urlEncoded = new Response("a%00b=v", { headers: { "Content-Type": "application/x-www-form-urlencoded" } });
+      const entries = [["a\0b", "v"]];
+      expect([
+        await entriesOf(new Response(multipart(`name="a\0b"`), { headers }).formData()),
+        await entriesOf(urlEncoded.formData()),
+      ]).toEqual([entries, entries]);
+    });
+
+    it("takes a NUL name as the name when another name follows the file name", async () => {
+      // The parameter scan stops at the first name once it has a file name.
+      const parse = (first: string) =>
+        entriesOf(new Response(multipart(`name="${first}"; filename="f"; name="later"`), { headers }).formData());
+      expect([await parse("a"), await parse("\0")]).toEqual([[["a", { filename: "f" }]], [["\0", { filename: "f" }]]]);
+    });
+
+    it.each([`name=""`, `name=`, `name=""; filename="f"`, `name="x"; name=""`])(
+      "still skips a part with the empty name: %s",
+      async disposition => {
+        const parsed = await new Response(multipart(disposition, `name="k"`), { headers }).formData();
+        expect(await entriesOf(parsed)).toEqual([["k", "v"]]);
+        // @ts-expect-error
+        expect(parsed.toJSON()).toEqual({ k: "v" });
+      },
+    );
+  });
+
+  // A part whose name, file name or value is too long for a JS string. The synthetic limit stands in
+  // for the 2 GiB one. Without the check the entry takes a null name, and reading it ends the process.
+  it("throws for a part that is too long for a string", async () => {
+    await using proc = Bun.spawn({
+      cmd: [
+        bunExe(),
+        "-e",
+        `
+          // The limit is 1 MiB, so each of these three parts is over it.
+          const long = Buffer.alloc(2 * 1024 * 1024, "a").toString();
+          const part = (disposition, value) =>
+            '--b\\r\\nContent-Disposition: form-data; ' + disposition + '\\r\\n\\r\\n' + value + '\\r\\n--b--\\r\\n';
+          const bodies = {
+            name: part('name="' + long + '"', "v"),
+            filename: part('name="k"; filename="' + long + '"', "v"),
+            value: part('name="k"', long),
+          };
+          const results = {};
+          for (const [which, body] of Object.entries(bodies)) {
+            try {
+              const form = FormData.from(Buffer.from(body), "b");
+              results[which] = "no error: " + JSON.stringify(form.toJSON());
+            } catch (e) {
+              results[which] = e.code;
+            }
+          }
+          console.log(JSON.stringify(results));
+        `,
+      ],
+      env: { ...bunEnv, BUN_FEATURE_FLAG_SYNTHETIC_MEMORY_LIMIT: String(1024 * 1024) },
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    expect({ stdout, stderr, exitCode }).toEqual({
+      stdout:
+        JSON.stringify({ name: "ERR_STRING_TOO_LONG", filename: "ERR_STRING_TOO_LONG", value: "ERR_STRING_TOO_LONG" }) +
+        "\n",
+      stderr: "",
+      exitCode: 0,
+    });
+  });
+
+  // The child holds the body: about 4.2 GiB, or 4.5 GiB under ASAN. In a container totalmem() is the host's RAM.
+  it.skipIf(Math.min(totalmem(), process.constrainedMemory() || Infinity) < 10 * 1024 ** 3)(
+    "reads the name, file name and type of a part that starts past 4 GiB",
+    async () => {
+      await using proc = Bun.spawn({
+        cmd: [
+          bunExe(),
+          "-e",
+          `
+            const part =
+              'Content-Disposition: form-data; name="name-past-4-gib"; filename="file-name-past-4-gib.bin"\\r\\n' +
+              "Content-Type: application/x-past-4-gib\\r\\n\\r\\nhello";
+            // The text before the first boundary is 2^32 bytes.
+            const chunk = new Uint8Array(64 * 1024 * 1024).fill(0x78);
+            const blob = new Blob([...Array(64).fill(chunk), "\\r\\n--b\\r\\n" + part + "\\r\\n--b--\\r\\n"], {
+              type: "multipart/form-data; boundary=b",
+            });
+            const entries = [];
+            for (const [name, file] of await blob.formData()) {
+              entries.push({ name, filename: file.name, type: file.type, text: await file.text() });
+            }
+            console.log(JSON.stringify(entries));
+          `,
+        ],
+        env: bunEnv,
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+      expect({ stdout, stderr, exitCode }).toEqual({
+        stdout:
+          JSON.stringify([
+            {
+              name: "name-past-4-gib",
+              filename: "file-name-past-4-gib.bin",
+              type: "application/x-past-4-gib",
+              text: "hello",
+            },
+          ]) + "\n",
+        stderr: "",
+        exitCode: 0,
+      });
+    },
+    120_000,
+  );
+
+  // The parser reads a name and a value more than once. The second read must find the same bytes.
+  it("FormData.from parses a SharedArrayBuffer that another thread writes to", async () => {
+    using dir = tempDir("formdata-shared-input", {
+      "fixture.mjs": `
+        import { Worker, isMainThread, parentPort, workerData } from "node:worker_threads";
+        // "\u00e9\u00e9" and "aaaa" are 4 bytes each, and 2 and 4 UTF-16 units.
+        const [wide, narrow] = [0xa9c3a9c3, 0x61616161];
+        if (!isMainThread) {
+          const words = new Uint32Array(workerData.shared);
+          parentPort.postMessage("go");
+          for (;;) {
+            words[workerData.name] = words[workerData.value] = narrow;
+            words[workerData.name] = words[workerData.value] = wide;
+          }
+        }
+        // "xxx" and "zzz" put the name and the value at an offset that 4 divides.
+        const body = new TextEncoder().encode(
+          'xxx\\r\\n--b\\r\\nContent-Disposition: form-data; name="\u00e9\u00e9"\\r\\n\\r\\nzzz\u00e9\u00e9\\r\\n--b--\\r\\n',
+        );
+        const name = body.indexOf(0xc3);
+        const value = body.indexOf(0xc3, name + 4);
+        if (name % 4 || value % 4) throw new Error("the name or the value is not aligned");
+        const shared = new SharedArrayBuffer(Math.ceil(body.length / 4) * 4);
+        const view = new Uint8Array(shared, 0, body.length);
+        view.set(body);
+        const worker = new Worker(import.meta.filename, { workerData: { shared, name: name / 4, value: value / 4 } });
+        worker.on("message", () => {
+          let entries = 0;
+          for (let i = 0; i < 20000; i++) entries += FormData.from(view, "b").length;
+          console.log("ok", entries === 20000);
+          process.exit(0);
+        });
+      `,
+    });
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), "fixture.mjs"],
+      env: bunEnv,
+      cwd: String(dir),
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    expect({ stdout, stderr, exitCode }).toEqual({ stdout: "ok true\n", stderr: "", exitCode: 0 });
   });
 
   test("FormData.from (URLSearchParams)", () => {

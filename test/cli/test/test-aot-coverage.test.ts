@@ -694,15 +694,53 @@ test("the code in a string is not counted", async () => {
 });
 
 test("an error quotes the branches that are counted", async () => {
-  const calls = [`o[true && "n"]()`, "o.n((0 || -1) ** 2)", "o.n(1 && 0 ? 1 : 2)", "o.n(!(false && o))", "o.n(1 ?? o)"];
+  const calls = [
+    `o[true && "n"]()`,
+    "o.n((0 || -1) ** 2)",
+    "o.n(1 && 0 ? 1 : 2)",
+    "o.n(!(false && o))",
+    "o.n(1 ?? o)",
+    "o.n(o.a ?? (o.b || 1))",
+    "o.n((o.a && 1)! ?? o)",
+  ];
+  const quoted = JSON.stringify(calls).replace(")!", ")");
   const project = {
-    "calls.js": `export default [${calls.map(it => `o => ${it}`)}];`,
+    "calls.ts": `export default [${calls.map(it => `(o: any) => ${it}`)}];`,
     "calls.test.js": fourTests(
-      `import { expect } from "bun:test"; import calls from "./calls.js";`,
-      `calls.forEach((call, i) => expect(() => call({})).toThrow("(In '" + ${JSON.stringify(calls)}[i] + "'"));`,
+      `import { expect } from "bun:test"; import calls from "./calls.ts";`,
+      `calls.forEach((call, i) => expect(() => call({})).toThrow("(In '" + ${quoted}[i] + "'"));`,
     ),
   };
   const [plain, compiled] = await Promise.all([report([], "", project), report(["--aot"], "", project)]);
+  expect(compiled).toEqual(plain);
+  expect(compiled.exitCode).toBe(0);
+});
+
+test("the text of a function that is counted does what the function does", async () => {
+  const project = {
+    "texts.ts": `// @ts-nocheck
+    export default [
+      a => DATA,
+      a => DATA!.x,
+      a => <any>{ a },
+      a => a && LIMIT!.toFixed(a),
+      a => (a ? OFFSET! ** 2 : 0),
+      a => String(a && <any>function () {}).at(-1),
+      function (a) { return!OFFSET||a },
+      function (a) { const b = a
+        DATA
+        return b },
+      function (a) { if (a) a = 2
+        DATA
+        return a },
+    ];`,
+    "texts.test.js": fourTests(
+      `import { expect } from "bun:test"; import texts from "./texts.ts";`,
+      `for (const it of texts) expect(new Function("return (" + it + ")")()(1)).toEqual(it(1));`,
+    ),
+  };
+  const flags = ["--define=OFFSET=-1", "--define=LIMIT=5", `--define=DATA={"x":1}`];
+  const [plain, compiled] = await Promise.all([report(flags, "", project), report(["--aot", ...flags], "", project)]);
   expect(compiled).toEqual(plain);
   expect(compiled.exitCode).toBe(0);
 });

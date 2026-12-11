@@ -13,6 +13,7 @@ use bun_sema_parser::{CompileParseOptions, parse_for_compile};
 use bun_sort::SortByNumber;
 use rustc_hash::{FxHashMap, FxHashSet};
 
+use super::text::EndsOfTexts;
 use crate::ir::generated::SourceRange;
 use crate::load::objects_created_below::is_created_below;
 use crate::load::test_runner_names::{skip_to_written_use, written_name_of_local};
@@ -682,6 +683,7 @@ pub(super) fn find_difference_in_kept_texts(
         !dead.hold(part.start) && !is_name_that_may_go && (is_kept || left_out.hold(part.start))
     };
     let texts = Stretches::new(texts);
+    let ends = EndsOfTexts::new(hir);
     let rewritten = hir
         .fns
         .iter()
@@ -709,7 +711,7 @@ pub(super) fn find_difference_in_kept_texts(
         };
         let original = &hir.text[start as usize..end as usize];
         let kept_start = ranges.map_start(start);
-        let text = &kept[kept_start as usize..ranges.map_end(end) as usize];
+        let text = &kept[kept_start as usize..ends.map(ranges, start, end) as usize];
         if rewritten.iter().any(|&at| start <= at && at < end) {
             return None;
         }

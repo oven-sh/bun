@@ -221,6 +221,18 @@ fn is_part_of_name(byte: u8) -> bool {
     byte == b'_' || byte == b'$' || byte >= 0x80 || byte.is_ascii_alphanumeric()
 }
 
+/// The name `café` is printed as `caf\u{e9}`.
+fn ends_in_name(text: &[u8]) -> bool {
+    match text {
+        [rest @ .., b'}'] => {
+            let digits = rest.iter().rev().take_while(|it| it.is_ascii_hexdigit());
+            rest[..rest.len() - digits.count()].ends_with(b"\\u{")
+        }
+        [.., last] => is_part_of_name(*last),
+        [] => false,
+    }
+}
+
 fn is_truthy(constant: Constant, is_empty: impl FnOnce(Atom) -> bool) -> Option<bool> {
     Some(match constant {
         Constant::Undefined | Constant::Null => false,
@@ -295,10 +307,7 @@ impl Printer<'_, '_, '_, '_, '_> {
     }
 
     fn space_before_name(&mut self) {
-        if self.text[self.start..]
-            .last()
-            .is_some_and(|&last| is_part_of_name(last))
-        {
+        if ends_in_name(&self.text[self.start..]) {
             self.text.push(b' ');
         }
     }
@@ -765,6 +774,34 @@ impl Printer<'_, '_, '_, '_, '_> {
         Some((constant, prints_right))
     }
 
+    /// `true ? a : b` and `true && a` are printed as `a`.
+    fn skip_to_printed_operand(&self, mut expression: ExprId) -> ExprId {
+        if self.keeps_branches() {
+            return self.file.skip_what_is_not_printed(expression);
+        }
+        let hir = self.file.hir;
+        let is_empty = |text: Atom| self.file.queries.atom_bytes(text).is_empty();
+        loop {
+            expression = self.file.skip_type_syntax(expression);
+            expression = match hir[expression].kind {
+                ExprKind::Cond { test, branches } => {
+                    let test = self.constant_of(self.file.skip_type_syntax(test));
+                    match test.and_then(|test| is_truthy(test, is_empty)) {
+                        Some(true) => hir.branches(branches).yes,
+                        Some(false) => hir.branches(branches).no,
+                        None => return expression,
+                    }
+                }
+                ExprKind::Binary { op, left, right } => match self.find_left_constant(op, left) {
+                    Some((_, true)) => right,
+                    Some((_, false)) => left,
+                    None => return expression,
+                },
+                _ => return expression,
+            };
+        }
+    }
+
     fn operators(&mut self, mut expression: ExprId, mut level: Level, mut around: Around) {
         let hir = self.file.hir;
         let mut open: SmallVec<[OpenOperator; 2]> = SmallVec::new();
@@ -802,7 +839,10 @@ impl Printer<'_, '_, '_, '_, '_> {
             }
             match self.find_left_constant(op, left) {
                 Some((_, true)) => {
-                    self.skip_replaced_texts_beside(right, expression);
+                    if self.skip_replaced_texts_beside(right, expression) {
+                        self.reference_as_value(right);
+                        break;
+                    }
                     expression = right;
                     continue;
                 }
@@ -848,7 +888,7 @@ impl Printer<'_, '_, '_, '_, '_> {
             }
             let is_and_or_or = |operand: ExprId| {
                 matches!(
-                    hir[self.file.skip_what_is_not_printed(operand)].kind,
+                    hir[self.skip_to_printed_operand(operand)].kind,
                     ExprKind::Binary {
                         op: BinOp::And | BinOp::Or,
                         ..
@@ -864,7 +904,7 @@ impl Printer<'_, '_, '_, '_, '_> {
                 }
             }
             if op == BinOp::Pow {
-                let base = self.file.skip_what_is_not_printed(left);
+                let base = self.skip_to_printed_operand(left);
                 let is_prefixed = matches!(
                     hir[base].kind,
                     ExprKind::Await(_)
@@ -1181,7 +1221,9 @@ impl Printer<'_, '_, '_, '_, '_> {
             {
                 let branches = hir.branches(branches);
                 let kept = if is_truthy { branches.yes } else { branches.no };
-                self.skip_replaced_texts_beside(kept, expression);
+                if self.skip_replaced_texts_beside(kept, expression) {
+                    return self.reference_as_value(kept);
+                }
                 return self.expression(kept, level, around);
             }
             ExprKind::Cond { test, branches } => {

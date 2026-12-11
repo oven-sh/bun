@@ -1835,8 +1835,10 @@ impl<'p, 's> Checker<'p, 's> {
             s.arg_check_mode = CheckMode::SKIP_CONTEXT_SENSITIVE;
         }
         let mut result = None;
-        s.is_recursive_resolution = self.call_resolution_stack.contains(&(file, call));
-        self.call_resolution_stack.push((file, call));
+        let is_decorator = matches!(node, CallLike::Decorator(_));
+        s.is_recursive_resolution =
+            (self.call_resolution_stack).contains(&(file, call, is_decorator));
+        self.call_resolution_stack.push((file, call, is_decorator));
         if s.candidates.len() > 1 {
             result = self.choose_overload(&mut s, Relation::Subtype);
         }
@@ -1853,7 +1855,6 @@ impl<'p, 's> Checker<'p, 's> {
         let resolved = self.resolved_to(file, call, sig, expects_return);
         if !is_chosen {
             // `resolvedSignature = result`, before the errors are reported.
-            let is_decorator = matches!(node, CallLike::Decorator(_));
             let outer = match is_decorator {
                 true => self.replace_resolved_decorator(file, call, Some(resolved)),
                 false => None,

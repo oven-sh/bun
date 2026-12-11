@@ -70,6 +70,21 @@ const programs: Record<string, [files: Record<string, string>, expected: string[
     },
     [`a.ts(1,19): ${unresolved}`, `a.ts(2,24): ${unresolved}`],
   ],
+  // The call is resolved again inside its own resolution. The decorator that it returns is resolved for the first time
+  // there, so TypeScript compares `T` with its constraint, which leads back to `v`.
+  "the constraint of a decorator that a call returns": [
+    {
+      "a.ts": `import { d } from "./c";\nexport const v = @d({ y: 1 }) class { z = 1 };\n`,
+      "c.ts": d(
+        "<A extends { y?: typeof v }>(x: A): <T extends new () => { z: typeof v }>(c: T) => void { return () => {}; }",
+      ),
+    },
+    [
+      `a.ts(2,14): ${implicit("v")}`,
+      "c.ts(2,31): error TS2502: 'y' is referenced directly or indirectly in its own type annotation.",
+      "c.ts(2,77): error TS2502: 'z' is referenced directly or indirectly in its own type annotation.",
+    ],
+  ],
 };
 
 test.concurrent.each(Object.keys(programs))("%s", async name => {

@@ -2,7 +2,7 @@ import { expect, test } from "bun:test";
 import { bunEnv, bunExe, isWindows, tempDir } from "harness";
 import { join } from "node:path";
 
-const program = /* js */ `
+const classes = /* js */ `
   function A() { this.a = 1; }
   A.prototype.m = function () { return 1; };
   function B() { A.call(this); }
@@ -28,19 +28,40 @@ const program = /* js */ `
   console.log(use());
 `;
 
-// Only a build with assertions reports the order of locks. The others check the answers.
-test("classes are defined and instances get prototypes in the order of the locks", async () => {
-  using dir = tempDir("threads-compiled-lock-order", { "main.mjs": program });
-  const executable = join(String(dir), isWindows ? "program.exe" : "program");
-  async function run(cmd: string[], env = bunEnv) {
-    await using proc = Bun.spawn({ cmd, cwd: String(dir), env, stderr: "pipe" });
-    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
-    return { stdout, stderr, exitCode };
+// Each parent exists before a thread first reads the lazy property that extends it.
+const lazyClasses = /* js */ `
+  const read = (holder, name) => holder[process.argv[9] ?? name];
+  const pairs = [[globalThis, "Buffer", "Uint8Array"], [Bun, "WebView", "EventTarget"], [globalThis, "CloseEvent", "Event"]];
+  const parents = pairs.map(([, , parent]) => read(globalThis, parent));
+  const { prototype } = read(globalThis, "Crypto");
+  function use() {
+    const extended = pairs.map(([holder, name], i) => Object.getPrototypeOf(read(holder, name)) === parents[i]);
+    return [...extended, typeof read(globalThis, "crypto").subtle, Object.hasOwn(prototype, "subtle")].join();
   }
-  expect(await run([bunExe(), "compile", "main.mjs", "--outfile", executable])).toMatchObject({ exitCode: 0 });
-  expect(await run([executable], { ...bunEnv, BUN_JSC_validateCellLocks: "1" })).toEqual({
-    stdout: "111111\n223333\n",
-    stderr: "",
-    exitCode: 0,
-  });
-}, 120_000);
+  console.log(...new Set([1, 2, 3, 4].map(() => new Thread(use)).map(thread => thread.join())));
+`;
+
+// Only a build with assertions reports the order of locks. The others check the answers.
+test.concurrent.each([
+  ["classes are defined and instances get prototypes", classes, "111111\n223333\n"],
+  ["lazy classes are initialized", lazyClasses, "true,true,true,object,true\n"],
+])(
+  "%s in the order of the locks",
+  async (_, program, stdout) => {
+    using dir = tempDir("threads-compiled-lock-order", { "main.mjs": program });
+    const executable = join(String(dir), isWindows ? "program.exe" : "program");
+    async function run(cmd: string[], env = bunEnv) {
+      await using proc = Bun.spawn({ cmd, cwd: String(dir), env, stderr: "pipe" });
+      const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+      return { stdout, stderr, exitCode };
+    }
+    expect(await run([bunExe(), "compile", "main.mjs", "--outfile", executable])).toMatchObject({ exitCode: 0 });
+    const env = { ...bunEnv, BUN_JSC_validateCellLocks: "1" };
+    const expected = { stdout, stderr: "", exitCode: 0 };
+    expect({
+      compiled: await run([executable], env),
+      interpreted: await run([bunExe(), "--useJSThreads", "main.mjs"], env),
+    }).toEqual({ compiled: expected, interpreted: expected });
+  },
+  120_000,
+);

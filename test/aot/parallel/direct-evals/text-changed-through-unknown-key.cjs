@@ -29,3 +29,28 @@ function throughGetter(addend) {
   return eval("(function () { return " + parts.join("+") + "; })")();
 }
 console.log(throughGetter(process.argv.length));
+
+// The getter runs ahead of the arguments of the call.
+Object.defineProperty(Array.prototype, "grow", {
+  get() {
+    this.push("x");
+    return Number;
+  },
+});
+function aheadOfArguments(key) {
+  var x = 5;
+  var parts = ["1"];
+  var count;
+  parts[key]((count = parts.length));
+  return eval("(function () { return x + " + count + "; })")();
+}
+console.log(aheadOfArguments(Buffer.from("grow").toString()));
+
+function aheadOfArgumentsOfKnownName() {
+  var x = 5;
+  var parts = ["1"];
+  var count;
+  parts.grow((count = parts.length));
+  return eval("(function () { return x + " + count + "; })")();
+}
+console.log(aheadOfArgumentsOfKnownName());

@@ -1461,9 +1461,17 @@ impl Settler<'_, '_> {
             _ => (None, None),
         };
         if let Some(receiver) = receiver {
+            let method = name.as_ref().filter(|it| is_locked_method(&receiver, it));
+            if method.is_none() {
+                // A getter runs ahead of the arguments.
+                match &name {
+                    Some(name) => self.property(&receiver, name),
+                    None => self.unknown_property(&receiver),
+                };
+            }
             let args = self.arguments(written)?;
-            if let (Some(name), Some(args)) = (&name, &args)
-                && let Some(value) = self.call_method(&receiver, name, args)?
+            if let (Some(method), Some(args)) = (method, &args)
+                && let Some(value) = self.call_method(&receiver, method, args)?
             {
                 return Some(value);
             }
@@ -1558,14 +1566,6 @@ impl Settler<'_, '_> {
         name: &[u8],
         args: &[Value],
     ) -> Option<Option<Value>> {
-        let holder = match receiver {
-            Value::String(_) => BuiltinId::StringPrototype,
-            _ => BuiltinId::ArrayPrototype,
-        };
-        let method = table::find_name(name).and_then(|name| table::own_member(holder, name));
-        if !method.is_some_and(table::is_locked) {
-            return Some(None);
-        }
         match receiver {
             Value::String(text) => {
                 let value = match name {
@@ -1679,6 +1679,15 @@ impl Settler<'_, '_> {
         };
         Some(Some(value))
     }
+}
+
+fn is_locked_method(receiver: &Value, name: &[u8]) -> bool {
+    let holder = match receiver {
+        Value::String(_) => BuiltinId::StringPrototype,
+        _ => BuiltinId::ArrayPrototype,
+    };
+    let method = table::find_name(name).and_then(|name| table::own_member(holder, name));
+    method.is_some_and(table::is_locked)
 }
 
 fn without_pattern(value: Value) -> Value {

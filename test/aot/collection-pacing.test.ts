@@ -168,4 +168,15 @@ describe.skipIf(isASAN || isDebug || locksEnvironment)("the collector of a compi
       .map(log => Math.max(...Array.from(log.matchAll(/ p=([\d.]+)ms/g), match => Number(match[1]))));
     expectAtMost("the longest pause of the quietest collection", Math.min(...longestPauses), 8, "ms");
   });
+
+  test("finishes marking although the large Map that a helper visits keeps changing", async () => {
+    const collections = await collectionsOf("largeMap", {
+      BUN_JSC_numberOfGCMarkers: "4",
+      BUN_JSC_useStochasticMutatorScheduler: "0",
+      BUN_JSC_useCollectionPacer: "0",
+      BUN_JSC_gcMaxHeapSize: String(16 << 20),
+    });
+    const rounds = collections.map(log => log.split("i#").length - 1);
+    expectAtMost("the longest collection", Math.max(...rounds), 12, "rounds of constraints");
+  });
 });

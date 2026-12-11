@@ -14,5 +14,6 @@ export function parallel(work) {
 export function measure(fn) {
   const start = performance.now();
   const checksum = fn();
-  console.log(JSON.stringify({ ms: performance.now() - start, checksum }));
+  const ms = performance.now() - start;
+  console.log(JSON.stringify({ ms, checksum, rss: process.resourceUsage().maxRSS / 1024 }));
 }

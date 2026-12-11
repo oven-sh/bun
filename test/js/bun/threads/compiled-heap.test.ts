@@ -39,7 +39,8 @@ describe.concurrent("a recursion that neither loops nor allocates", () => {
 });
 
 describe.concurrent.each(["useGC", "collectContinuously", "verifyGC"])("with %s", option => {
-  test.each(["young cells in old ones", "cells of other threads in frames"])("%s stay alive", async name => {
+  const names = ["young cells in old ones", "cells of other threads in frames", "trees that are passed around"];
+  test.each(names)("%s stay alive", async name => {
     expect(await run([executable, name], { ["BUN_JSC_" + option]: "1" })).toEqual(printing(0, 0, 0, 0));
   });
 });

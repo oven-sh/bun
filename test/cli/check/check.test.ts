@@ -31457,6 +31457,45 @@ y;
       expect(exitCode).toBe(1);
     });
 
+    // `nextToken` reports the escape in a keyword that it moves past, and `parseIdentifierName` moves on without it.
+    // The expected output is tsc's.
+    test("an escaped keyword that starts a JSDoc type is an error only where it is a keyword", async () => {
+      using dir = project({
+        "d.d.ts": `declare namespace type {
+  interface Option {
+    name: string;
+  }
+}
+declare namespace as {
+  type Option = "as";
+}
+`,
+        "a.js": String.raw`/** @type {\u0074ype.Option} */
+export const a = 1;
+/**
+ * @param {\u0061s.Option} x
+ * @returns {\u0074ype.Option}
+ */
+export function f(x) {
+  return x;
+}
+/** @typedef {\u0074ype.Option} T */
+/** @type {[T, \u0061s.Option]} */
+export const b = [a, 2];
+/** @type {\u0076oid} */
+export const c = undefined;
+`,
+      });
+      const { stdout, exitCode } = await check(dir, ["--allowJs", "--checkJs"]);
+      expect(stdout).toMatchInlineSnapshot(`
+        "a.js(2,14): error TS2322: Type 'number' is not assignable to type 'Option'.
+        a.js(8,3): error TS2322: Type 'string' is not assignable to type 'Option'.
+        a.js(12,22): error TS2322: Type 'number' is not assignable to type '"as"'.
+        a.js(13,12): error TS1260: Keywords cannot contain escape characters."
+      `);
+      expect(exitCode).toBe(1);
+    });
+
     // TypeScript 7.1.1 keeps nothing of decorators that no class follows. The missing identifier behind them can be the
     // parameter of an arrow function, so the `=>` is no error.
     test("an arrow function can follow decorators that no class follows", async () => {

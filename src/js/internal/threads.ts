@@ -25,12 +25,6 @@ const tickQueueOfSpawnedThread: () => any = $newCppFunction(
   "jsFunctionTickQueueOfSpawnedThread",
   0,
 );
-/** What the compiler makes of `$asyncContext`. */
-const asyncContextOfThisThread: () => typeof $asyncContext = $newCppFunction(
-  "InternalThreads.cpp",
-  "jsFunctionAsyncContextOfThisThread",
-  0,
-);
 /** In place of a change to Error.prepareStackTrace and Error.stackTraceLimit, which other threads would see. */
 const captureCallSites: (limit: number, below: Function) => any[] = $newCppFunction(
   "FormatStackTraceForJS.cpp",
@@ -64,7 +58,7 @@ function spawnedThread(): SpawnedThread | undefined {
   if (thread === undefined) {
     thread = {
       tickQueue,
-      asyncContext: asyncContextOfThisThread(),
+      asyncContext: $asyncContext,
       firstTick: undefined,
       lastTick: undefined,
       values: new SafeWeakMap(),
